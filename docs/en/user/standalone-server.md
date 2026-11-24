@@ -259,12 +259,10 @@ More parameter details are in [`../../llm/model-thinking-api.md`](../../zh-CN/ll
 |------|------|
 | **Reveal in Finder / the file manager** | The entry point is hidden; the only path still visible is the conversation context menu, and clicking it says "Reveal in Finder is not available on the web" |
 | **Opening a file with the default app** | There is no "Open with default app" button in the workspace; for local files outside the workspace it says "Web cannot open local files outside the workspace" |
-| **Local folder picker** | Creating a project means **typing the path by hand**, and it says "Folder picker is unavailable; enter the path manually" |
+| **OS-native folder picker** | Browsers have no system folder dialog; use the in-app chooser under the `workspaces` catalog (project subfolders; can create new ones). Creating a project by name alone also creates `workspaces/{slug}` |
 | **Updater** | The web has no notion of updating — what updates is `pointer-server` itself, by you redeploying it |
 | **Tray icon** | Desktop only; the browser has no equivalent |
 | **Cloud host shop** | There is no "Cloud host" section in Settings (that section only appears on the **desktop** and when it is **not standalone**) |
-
-> Creating a directory: the API layer is not implemented on the web (it is desktop-only), but the current UI **exposes no entry point** — you will not see a "cannot create a directory" error, there is simply nowhere to create one.
 
 ### Different, but usable
 

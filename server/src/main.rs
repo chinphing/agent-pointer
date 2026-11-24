@@ -1202,15 +1202,14 @@ async fn test_connection(State(state): State<ServerState>) -> Result<Json<u128>,
 
 async fn list_skills(State(state): State<ServerState>) -> Result<Json<Vec<SkillDef>>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(state.core.skills.list()))
+    Ok(Json(state.core.skills_for_ui(false)?))
 }
 
 async fn reload_skill_meta(
     State(state): State<ServerState>,
 ) -> Result<Json<Vec<SkillDef>>, ApiError> {
     require_platform_access(&state)?;
-    state.core.init_launch()?;
-    Ok(Json(state.core.skills.list()))
+    Ok(Json(state.core.skills_for_ui(true)?))
 }
 
 async fn import_skill_zip(
@@ -1218,7 +1217,7 @@ async fn import_skill_zip(
     body: axum::body::Bytes,
 ) -> Result<Json<SkillImportResult>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(state.core.skills.import_zip(&body)?))
+    Ok(Json(state.core.import_skill_zip_for_ui(&body)?))
 }
 
 async fn probe_external_skills(
@@ -2996,10 +2995,17 @@ async fn create_project(
     let cid = format!("browse-{uid}");
     let env =
         pointer_core::workspace_service::browse_env_for_user(&cid, &uid).map_err(ApiError::from)?;
+    let resolved_path = pointer_core::workspace_service::resolve_create_project_workspace(
+        &uid,
+        &input.name,
+        &input.workspace_root,
+        env.clone(),
+    )
+    .map_err(ApiError::from)?;
     let selected = pointer_core::workspace_service::select_workspace(
         &uid,
         &pointer_core::workspace_resolve::WorkspaceSelection {
-            path: input.workspace_root.clone(),
+            path: resolved_path,
         },
         env,
     )
@@ -4843,6 +4849,11 @@ async fn chat_stream(
     let sse_padding_enabled = pointer_core::server_config::sse_padding_enabled();
     let sse_padding_bytes = pointer_core::server_config::sse_padding_bytes();
     let stream = async_stream::stream! {
+        // Always emit a tiny first frame so buffering proxies (Vite / nginx)
+        // flush headers immediately. Without this, clients wait until the
+        // first keep-alive (15s) before `fetch` resolves — workspace terminal
+        // create hangs on ensureStream for that whole window.
+        yield Ok(Event::default().comment("connected"));
         if sse_padding_enabled && sse_padding_bytes > 0 {
             yield Ok(Event::default().comment("x".repeat(sse_padding_bytes)));
         }

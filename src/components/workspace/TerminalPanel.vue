@@ -133,12 +133,20 @@ function focusGroupPane(group: TerminalGroup) {
   focusPane(leaf?.id ?? null)
 }
 
-/** 新建独立 Shell：新建一个 group，全屏单窗格（拆分布局只由拆分按钮产生）。 */
-async function createTab(cwd?: string): Promise<WorkspaceConsoleTab | null> {
+/**
+ * 新建独立 Shell：新建一个 group，全屏单窗格（拆分布局只由拆分按钮产生）。
+ *
+ * `force: false`（默认，自动首开）：若已有进行中的 create，等它结束后不再重复开。
+ * `force: true`（用户点「新建」）：排队等当前 create 结束后仍继续开，避免「点了没反应」。
+ */
+async function createTab(
+  cwd?: string,
+  options?: { force?: boolean }
+): Promise<WorkspaceConsoleTab | null> {
   if (!hasWorkspace.value) return null
   if (opening) {
     await opening
-    return null
+    if (!options?.force) return null
   }
   let created: WorkspaceConsoleTab | null = null
   opening = (async () => {
@@ -428,7 +436,7 @@ onBeforeUnmount(() => {
           :title="t('workspace.newShell')"
           :aria-label="t('workspace.newShell')"
           :disabled="loading"
-          @click="createTab()"
+          @click="createTab(undefined, { force: true })"
         ><FolderPlus class="h-3.5 w-3.5" /></button>
       </div>
       <span v-if="loading" class="flex items-center gap-1 text-muted"><Loader2 class="h-3 w-3 animate-spin" />{{ t('workspace.starting') }}</span>
@@ -449,7 +457,7 @@ onBeforeUnmount(() => {
     <p v-if="!hasWorkspace" class="m-auto max-w-56 text-center text-xs text-muted">{{ t('workspace.terminalNeedProject') }}</p>
     <div v-else-if="groupsState.groups.length === 0 && !loading" class="m-auto flex flex-col items-center gap-3 text-center text-xs text-muted">
       <p>{{ t('workspace.terminalEmptyHint') }}</p>
-      <button type="button" class="console-create-first" @click="createTab()"><FolderPlus class="h-3.5 w-3.5" />{{ t('workspace.newTerminal') }}</button>
+      <button type="button" class="console-create-first" @click="createTab(undefined, { force: true })"><FolderPlus class="h-3.5 w-3.5" />{{ t('workspace.newTerminal') }}</button>
     </div>
     <p v-if="error" class="absolute inset-x-3 top-11 z-10 rounded border border-danger/40 bg-danger/10 p-2 text-xs text-danger">{{ error }}</p>
     <div

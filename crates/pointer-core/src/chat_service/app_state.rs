@@ -1031,26 +1031,98 @@ impl AppState {
         Ok(())
     }
 
-    /// 把当前登录用户的 home/data 绑到本线程，供插件导入和扫描使用。
-    fn bind_settings_user_env(&self) -> anyhow::Result<crate::env::EnvironmentGuard> {
+    fn deployment_is_sandbox_tier(uid: &str) -> bool {
+        let Ok(cfg) = crate::env::provider::ProviderConfig::from_env() else {
+            return false;
+        };
+        match cfg.resolve(if uid.is_empty() { None } else { Some(uid) }) {
+            Ok(resolved) => matches!(
+                resolved.tier,
+                crate::env::provider::Tier::Headless | crate::env::provider::Tier::Desktop
+            ),
+            Err(err) => {
+                log::warn!("skills: resolve tier for UI path mapping failed: {err:#}");
+                false
+            }
+        }
+    }
+
+    /// 把当前登录用户的 home/data 绑到本线程，供设置页技能 / 插件发现与导入使用。
+    ///
+    /// 技能 `skill_roots` 与插件 `current_plugin_scope` 都依赖 `current_env()`；
+    /// Web/桌面设置接口若不先绑定，列表会静默为空。
+    pub(crate) fn bind_settings_user_env(&self) -> anyhow::Result<crate::env::EnvironmentGuard> {
         let uid = self
             .active_platform_auth()
             .platform_user_id()
             .unwrap_or_default();
         let uid = uid.trim();
         if uid.is_empty() {
-            anyhow::bail!("请先登录后再管理插件");
+            anyhow::bail!("请先登录后再管理技能与插件");
         }
         let layout = crate::user_data_paths::ensure_user_layout(uid, "settings")?;
+        // Bring control-plane org cache into this user's home tree before discovery.
+        for kind in [
+            crate::skills::org_sync::PackageKind::Skill,
+            crate::skills::org_sync::PackageKind::Plugin,
+        ] {
+            if let Err(err) = crate::skills::org_sync::materialize_org_for_user(uid, kind) {
+                log::warn!(
+                    "settings: org materialize kind={} user={}: {err:#}",
+                    kind.segment(),
+                    crate::user_key::user_key(uid)
+                );
+            }
+        }
         let workspace = layout.data.join("workspaces");
         std::fs::create_dir_all(&workspace)?;
         let session =
             crate::env::SessionEnv::open_local_layout(uid, "settings", &layout, &workspace)?;
         log::info!(
-            "plugins: bind settings user env scope={}",
+            "settings: bind user env scope={}",
             session.scope().id
         );
         Ok(crate::env::EnvironmentGuard::enter(session))
+    }
+
+    /// 设置页技能列表：绑定用户环境后可选重扫，APP / Web 共用。
+    pub fn skills_for_ui(&self, rescan: bool) -> anyhow::Result<Vec<crate::models::SkillDef>> {
+        let _user_env = self.bind_settings_user_env()?;
+        if rescan {
+            self.init_launch()?;
+        } else if self.skills.list().is_empty() {
+            // 进程启动时 init_launch 尚无用户环境，注册表为空；首次打开设置页补扫。
+            log::info!("skills: ui list empty after bind, running init_launch");
+            self.init_launch()?;
+        }
+        let mut skills = self.skills.list();
+        // Settings bind LocalEnv (host paths). In sandbox deployments expose guest
+        // skill paths so "create project from skill" can pass container cwd checks.
+        let uid = self
+            .active_platform_auth()
+            .platform_user_id()
+            .unwrap_or_default();
+        if Self::deployment_is_sandbox_tier(uid.trim()) {
+            for skill in &mut skills {
+                if let Some(src) = skill.source.as_deref() {
+                    if let Some(guest) =
+                        crate::workspace_resolve::map_host_skill_path_to_guest(uid.trim(), src)
+                    {
+                        skill.source = Some(guest);
+                    }
+                }
+            }
+        }
+        Ok(skills)
+    }
+
+    /// 设置页 zip 导入：写入当前用户 `skills/user` 并刷新注册表。
+    pub fn import_skill_zip_for_ui(
+        &self,
+        bytes: &[u8],
+    ) -> anyhow::Result<crate::models::SkillImportResult> {
+        let _user_env = self.bind_settings_user_env()?;
+        self.skills.import_zip(bytes)
     }
 
     /// 从目录批量导入插件（写入该用户 `home/.pointer/plugins/user/<id>/`），随后重新扫描并装配。
@@ -1095,7 +1167,16 @@ impl AppState {
     }
 
     /// 列出插件记录（发现/授权/启用状态），供 server / Tauri 命令层返回。
+    ///
+    /// 先绑定设置页用户环境；该 scope 尚未扫描时再扫一次。
     pub fn plugin_list(&self) -> Vec<crate::plugins::registry::PluginRecord> {
+        let Ok(_user_env) = self.bind_settings_user_env() else {
+            log::warn!("plugins: list skipped, cannot bind settings user env");
+            return Vec::new();
+        };
+        if let Err(err) = self.plugins.ensure_scanned() {
+            log::warn!("plugins: settings ensure_scanned failed: {err:#}");
+        }
         self.plugins.list()
     }
 
@@ -3339,6 +3420,92 @@ mod user_runtime_settings_tests {
         assert_eq!(
             settings.terminal_env_overrides.get("POINTER_CONV_OWNER"),
             Some(&"1".to_string())
+        );
+    }
+}
+
+#[cfg(test)]
+mod skills_ui_bind_tests {
+    use super::AppState;
+    use crate::platform_auth::{PlatformSession, PlatformUserSummary};
+    use std::path::PathBuf;
+
+    struct TestDataDirGuard {
+        dir: PathBuf,
+        _tmp: tempfile::TempDir,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for TestDataDirGuard {
+        fn drop(&mut self) {
+            crate::storage::clear_test_app_data_dir();
+            std::env::remove_var("POINTER_SERVER_SKILLS_DIR");
+        }
+    }
+
+    fn isolate_app_data_dir() -> TestDataDirGuard {
+        let lock = crate::storage::test_app_data_dir_lock();
+        let tmp = tempfile::tempdir().expect("temp data dir");
+        crate::storage::set_test_app_data_dir(tmp.path().to_path_buf());
+        TestDataDirGuard {
+            dir: tmp.path().to_path_buf(),
+            _tmp: tmp,
+            _lock: lock,
+        }
+    }
+
+    fn desktop_state(user_id: &str) -> AppState {
+        let state = AppState::new();
+        state.platform_auth.set_session(PlatformSession {
+            access_token: "test-access".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: "test-agent".into(),
+            user: PlatformUserSummary {
+                id: user_id.into(),
+                nickname: None,
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+        state
+    }
+
+    fn write_minimal_skill(root: &std::path::Path, name: &str) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("skill dir");
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: ui bind test\n---\n\nbody\n"),
+        )
+        .expect("skill md");
+    }
+
+    #[test]
+    fn skills_for_ui_lists_system_skills_after_bind() {
+        let guard = isolate_app_data_dir();
+        let install = guard.dir.join("install-skills");
+        write_minimal_skill(&install, "ui-bind-demo");
+        // SAFETY: test-only; guarded by TestDataDirGuard::drop restore.
+        unsafe {
+            std::env::set_var("POINTER_SERVER_SKILLS_DIR", &install);
+        }
+
+        let state = desktop_state("skills-ui-user");
+        // Boot-time reload has no user env → demo skill not in registry yet.
+        assert!(
+            state.skills.get("ui-bind-demo").is_none(),
+            "boot registry must not see install skills without user env"
+        );
+
+        let listed = state
+            .skills_for_ui(true)
+            .expect("settings skills list after bind");
+        assert!(
+            listed.iter().any(|s| s.id == "ui-bind-demo"),
+            "expected ui-bind-demo in {listed:?}"
         );
     }
 }

@@ -19,7 +19,7 @@ pub enum SkillProvenanceKind {
     User,
     /// Codex / Agent `~/.agents/skills` compatibility path (read-only in Pointer).
     External,
-    /// 企业控制面下发（`{data_dir}/org-skills`，只读）。
+    /// 企业控制面下发（用户树 `skills/org`，只读策略）。
     Org,
 }
 
@@ -270,19 +270,13 @@ pub fn resolve_provenance_for_path(skill_id: &str, skill_dir: &Path) -> SkillPro
     if super::external::is_agents_skills_path(skill_dir) {
         return SkillProvenanceKind::External;
     }
-    if super::external::org_skills_dir()
-        .ok()
-        .is_some_and(|root| super::external::is_under(skill_dir, &root))
-    {
+    if super::external::is_org_skills_path(skill_dir) {
         return SkillProvenanceKind::Org;
     }
-    if system_skills_dir()
-        .ok()
-        .is_some_and(|root| skill_dir.starts_with(&root))
-        && is_system_bundled(skill_id)
-    {
+    if super::external::is_system_skills_path(skill_dir) {
         return SkillProvenanceKind::System;
     }
+    let _ = skill_id;
     SkillProvenanceKind::User
 }
 

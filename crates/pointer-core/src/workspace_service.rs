@@ -13,7 +13,8 @@ use crate::env::provider::{ProviderConfig, Tier};
 use crate::env::{Environment, LocalEnv};
 use crate::user_key::user_key;
 use crate::workspace_resolve::{
-    ensure_descendant_path, looks_like_host_absolute_path, reject_sandbox_host_path,
+    ensure_descendant_path, looks_like_host_absolute_path, normalize_sandbox_workspace_path,
+    reject_sandbox_host_path,
     sandbox_workspace_policy, ResolvedWorkspace, WorkspacePolicy, WorkspaceSelection,
     SANDBOX_DATA_ROOT,
 };
@@ -141,8 +142,19 @@ pub fn select_workspace(
     env: Option<Arc<dyn Environment>>,
 ) -> Result<WorkspaceSelectResult> {
     let policy = policy_for_user(session_user_id)?;
-    let path = selection.path.trim().to_string();
+    let path = normalize_incoming_workspace_path(session_user_id, selection.path.trim())?;
     ensure_allowed_selection(session_user_id, &policy, &path)?;
+
+    // Sandbox: catalog root is browsable but not a project cwd.
+    // Local: selection range stays unrestricted (including catalog root).
+    if crate::workspace_resolve::is_sandbox_workspaces_catalog(&path) {
+        let cfg = ProviderConfig::from_env()?;
+        let uid = session_user_id.trim();
+        let resolved = cfg.resolve(if uid.is_empty() { None } else { Some(uid) })?;
+        if matches!(resolved.tier, Tier::Headless | Tier::Desktop) {
+            bail!("请选择或新建 /data/workspaces 下的项目目录，不能使用总根");
+        }
+    }
 
     match env {
         Some(env) if env.kind() != crate::env::EnvKind::Local => {
@@ -170,6 +182,70 @@ pub fn select_workspace(
         path: path.clone(),
         display_path: path,
     })
+}
+
+/// Resolve the workspace path for "create project by name".
+///
+/// - Empty / sandbox catalog request → `{data_root}/workspaces/{slug}` (created).
+/// - Local with an explicit absolute path → keep it (selection range unrestricted).
+/// - Sandbox with an explicit child path → keep it (must already be under catalog).
+pub fn resolve_create_project_workspace(
+    session_user_id: &str,
+    name: &str,
+    requested: &str,
+    env: Option<Arc<dyn Environment>>,
+) -> Result<String> {
+    let slug = crate::workspace_resolve::project_slug_from_name(name)?;
+    let requested = normalize_incoming_workspace_path(session_user_id, requested.trim())?;
+    let cfg = ProviderConfig::from_env().context("read environment config")?;
+    let uid = session_user_id.trim();
+    let resolved = cfg.resolve(if uid.is_empty() { None } else { Some(uid) })?;
+
+    let use_catalog_child = match resolved.tier {
+        Tier::Local => requested.is_empty(),
+        Tier::Headless | Tier::Desktop => {
+            requested.is_empty()
+                || crate::workspace_resolve::is_sandbox_workspaces_catalog(&requested)
+        }
+    };
+
+    if !use_catalog_child {
+        return Ok(requested);
+    }
+
+    let path = match resolved.tier {
+        Tier::Local => {
+            let layout = crate::user_data_paths::ensure_user_layout(uid, "settings")?;
+            layout
+                .data
+                .join("workspaces")
+                .join(&slug)
+                .display()
+                .to_string()
+        }
+        Tier::Headless | Tier::Desktop => {
+            format!(
+                "{}/{slug}",
+                crate::workspace_resolve::SANDBOX_WORKSPACES_ROOT
+            )
+        }
+    };
+
+    match env {
+        Some(env) if env.kind() != crate::env::EnvKind::Local => {
+            env.create_dir_all(Path::new(&path))
+                .with_context(|| format!("create sandbox project dir {path}"))?;
+        }
+        _ => {
+            std::fs::create_dir_all(&path)
+                .with_context(|| format!("create project dir {path}"))?;
+        }
+    }
+    log::info!(
+        "workspace_service: ensured project dir user_key={} path={path}",
+        user_key(session_user_id)
+    );
+    Ok(path)
 }
 
 /// Build a ResolvedWorkspace for a conversation/project path.
@@ -217,6 +293,17 @@ fn resolve_list_parent(policy: &WorkspacePolicy, parent: Option<&str>) -> Result
             .cloned()
             .ok_or_else(|| anyhow!("当前账号没有可选工作区根")),
     }
+}
+
+
+fn normalize_incoming_workspace_path(session_user_id: &str, path: &str) -> Result<String> {
+    let cfg = ProviderConfig::from_env().context("read environment config")?;
+    let uid = session_user_id.trim();
+    let resolved = cfg.resolve(if uid.is_empty() { None } else { Some(uid) })?;
+    Ok(match resolved.tier {
+        Tier::Local => path.to_string(),
+        Tier::Headless | Tier::Desktop => normalize_sandbox_workspace_path(uid, path),
+    })
 }
 
 fn ensure_allowed_selection(
@@ -352,5 +439,22 @@ mod tests {
         let policy = sandbox_workspace_policy();
         assert!(validate_new_dir_name("attachments", &policy).is_err());
         assert!(validate_new_dir_name("demo", &policy).is_ok());
+    }
+
+    #[test]
+    fn resolve_create_project_uses_slug_under_catalog_when_empty() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(tmp.path().to_path_buf());
+        // Force local tier so we don't need a sandbox env.
+        std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "local");
+        let path = resolve_create_project_workspace("u-create", "Demo App", "", None).unwrap();
+        assert!(
+            path.replace('\\', "/").ends_with("workspaces/Demo-App"),
+            "got {path}"
+        );
+        assert!(std::path::Path::new(&path).is_dir());
+        std::env::remove_var("POINTER_SERVER_ENVIRONMENT_PROVIDER");
+        crate::storage::clear_test_app_data_dir();
     }
 }

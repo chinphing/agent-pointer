@@ -6,7 +6,8 @@ English | [简体中文](../../zh-CN/developer/skills-persistence.md)
 
 | Layer | Path | Source | How to modify |
 |------|------|------|----------|
-| **User library** | `~/.pointer/skills/` | `skill_import`, external one-click import, coder sub-agent edits | **`run_subagent` → coder** (`file_*`); **`skill_import`** installs only |
+| **User library** | `{home}/.pointer/skills/user/` (sandbox guest: `/home/pointer/.pointer/skills/user/`) | `skill_import`, external one-click import, coder sub-agent edits; can open via Create Project → skill directory | **`run_subagent` → coder** (`file_*`); **`skill_import`** installs only |
+| **Org library** | `{home}/.pointer/skills/org/` (control-plane cache: `{app_data}/org-skills/`, not mounted into the container) | Control-plane sync then materialize into the user tree | ❌ (policy read-only) |
 | **Compatibility library** | `~/.agents/skills/` | Codex / Agent standard directory (read-only load) | ❌ (`skill_import` copies into the user library, after which coder can edit) |
 | **System library** | `{data_dir}/PointerApp/skills/` | App bundled sync | ❌ (protected by `.bundled_manifest`) |
 
@@ -97,12 +98,25 @@ The repository `skills/` is packaged with the app; at startup it is synced to **
 [anthropics/skills](https://github.com/anthropics/skills) (MIT, with `SKILL.md` and `scripts/`)
 — see `skills/find-skills`. Do not hand-write a trimmed-down version in this repository, and do not sync it into the packaged directory `skills/`.
 
+## Settings UI list (APP / Web)
+
+Runtime discovery roots are the **bound user** tree
+`{home}/.pointer/skills/{user,org,system}` (see user-directory isolation).
+Process-start `init_launch` has no user environment yet, so an empty registry
+at boot is expected.
+
+Settings `list` / `reload-meta` / zip import must go through
+`AppState::skills_for_ui` / `import_skill_zip_for_ui`
+(internal `bind_settings_user_env`), shared by APP (Tauri) and Web (server).
+Otherwise the UI shows “All 0 / no matching skills”.
+
 ## Implementation entry points
 
 - `crates/pointer-core/src/agents/mod.rs` — `resolve_skill_ids` / `sub_agent_skill_ids`
 - `crates/pointer-core/src/chat_service/session.rs` — load overrides from settings
+- `crates/pointer-core/src/chat_service/app_state.rs` — `skills_for_ui` / `bind_settings_user_env`
 - `crates/pointer-core/src/skills/provenance.rs` — manifest, mutable determination
-- `crates/pointer-core/src/skills/external.rs` — dual-directory load, bundled sync
+- `crates/pointer-core/src/skills/external.rs` — user-tree load, bundled sync
 - `crates/pointer-core/src/skills/external_probe.rs` — first external probe and import
 - `crates/pointer-core/src/skills/curator.rs` — user library housekeeping
 - `src/components/skills/ExternalSkillsImportModal.vue` — first-import dialog

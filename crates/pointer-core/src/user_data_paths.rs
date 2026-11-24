@@ -236,7 +236,7 @@ pub fn ensure_user_layout_at(
     for name in ["org", "user"] {
         std::fs::create_dir_all(home.join(".pointer").join("skills").join(name))?;
     }
-    for name in ["system", "user"] {
+    for name in ["system", "org", "user"] {
         std::fs::create_dir_all(home.join(".pointer").join("plugins").join(name))?;
     }
     std::fs::create_dir_all(home.join(".pointer").join("agents").join("system"))?;

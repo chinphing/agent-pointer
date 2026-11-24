@@ -42,7 +42,7 @@ Client 与 Web 走同一套 `pointer-core` 逻辑。
 - 路径表限制的是文件 API。终端、hook、MCP、git、ffmpeg 走的是进程。本地档位若仍用宿主 `Command`，路径表挡不住 `cat` 或 Python 打开用户目录以外的文件。
 - 媒体解析用宿主绝对路径，宿主上 `stat` 成功就会跳过环境。`read_media_ref_bytes`、图片目录列举、预览、公开下载都还有这条短路。
 - 新附件的回退目录仍是未挂载的 `session-sandboxes/{原始用户 id}/`。截图、回合基线、worktree 在本地档位仍写在系统目录根上。
-- 技能运行时根是进程的 `~/.pointer/skills`、`{系统目录}/org-skills`、进程用户的 `~/.agents/skills`、以及系统目录里的内置副本。插件从进程家目录加载。内置智能体还会读进程用户的 `~/.agents` 和系统目录下的 `agents/`。`SKILL_DIR`、`POINTER_HOME`、`POINTER_SKILLS_DIR` 是进程级变量。
+- ~~技能运行时根曾指向进程 `~/.pointer/skills`、`{系统目录}/org-skills`、进程 `~/.agents/skills`。~~ **已收口**：会话只扫用户 `home/.pointer/skills|{plugins}/{user,org,system}`；`{app_data}/org-skills|org-plugins` 仅作控制面缓存并物化进用户树。`SKILL_DIR` / `POINTER_HOME` 在绑定会话后不再当会话根。
 - 插件授权有两份：`plugins/registry.rs` 写系统目录根上的 `plugin-auth.json`；`user_data_paths` 又写用户 home 的 `.pointer/plugin-auth.json`。密钥文件已经落在用户 home，但解析的是旧卷名，并且直接 `std::fs`。
 - 记忆在空用户 id 时共用一个匿名段，没有按会话拆开。用户运行时设置只有终端覆盖和并行度进了 `user-settings/{uid}.json`，模型密钥和界面偏好仍在全体共用的 `user_settings.json`。
 - 控制台、工作区读取、回合基线、视频处理在缺少环境时退回宿主。提权终端和 askpass 是宿主能力。公开下载令牌的 `rel` 相对整个系统目录。
@@ -97,6 +97,7 @@ Client 与 Web 走同一套 `pointer-core` 逻辑。
         user/                      用户自己添加的技能
       plugins/
         system/
+        org/                       组织下发时物化到这里
         user/
       agents/
         system/
@@ -129,7 +130,7 @@ Client 与 Web 走同一套 `pointer-core` 逻辑。
 - 终端变量：`home_root` 下 `.pointer/.env`
 - 全局指令：`home_root` 下 `.pointer/AGENTS.md`
 - 技能：`home_root` 下 `.pointer/skills/{system|org|user}/{name}`
-- 插件：`home_root` 下 `.pointer/plugins/{system|user}/{id}`
+- 插件：`home_root` 下 `.pointer/plugins/{system|org|user}/{id}`
 - 智能体：`home_root` 下 `.pointer/agents/system/{name}`
 - 插件数据、授权、密钥：`home_root` 下 `.pointer/plugin-data/`、`plugin-auth.json`、`plugin-secrets.enc.json`
 - 记忆：`data_root` 下 `memories/`
@@ -164,7 +165,7 @@ Client 与 Web 走同一套 `pointer-core` 逻辑。
 
 会话运行时只扫描该用户 `home/.pointer/skills`、`plugins`、`agents` 下的子目录。不再把下面这些当作会话根：进程的 `~/.pointer`、`POINTER_HOME`、`POINTER_SKILLS_DIR`、`{系统目录}/org-skills`、`{系统目录}/skills`、进程用户的 `~/.agents`。这些环境变量可以继续给测试和安装布局使用，会话绑定之后忽略它们。
 
-组织下发的技能拷进该用户的 `home/.pointer/skills/org/`，不另挂只读目录。策展、归档作用在这份用户拷贝上。
+组织下发先写入宿主控制面缓存 `{app_data}/org-skills` / `{app_data}/org-plugins`，再物化到该用户的 `home/.pointer/skills/org/` 与 `home/.pointer/plugins/org/`，不另挂只读目录。会话只扫用户树；Local 与容器相对布局相同。策展、归档不清理 org 桶。
 
 `AGENTS.md` 的全局文件是该用户 `home_root` 下的 `.pointer/AGENTS.md`，经环境读取。沿工作区向上的链条停在 `data_root` 或 `home_root`，不走到宿主的 git 根。
 
@@ -176,7 +177,7 @@ Client 与 Web 走同一套 `pointer-core` 逻辑。
 
 路径表能挡住文件 API，挡不住宿主进程。用户会话的 `exec`、`spawn`、`pty` 必须在只含这两个根的视图里跑。
 
-- headless、desktop：现有容器，挂载表只留 home 和 data。工作目录用 `data_root` 拼出的工作区，不再使用镜像里的 `/workspace`。
+- headless、desktop：现有容器，挂载 home（rw）+ data（rw）；并把安装树 `{app_data}/skills` 只读叠到 `/home/pointer/.pointer/skills/system`（盖住 home 里的 system 拷贝）。`skills/user` 仍可写。Local 档位不走这条 bind，不额外限制。工作目录用 `data_root` 拼出的工作区，不再使用镜像里的 `/workspace`。
 - 本地档位的用户会话：同样不能用无限制的宿主 `Command`。Linux 上用现有容器或等价的目录沙箱。macOS 上用容器或 seatbelt。Windows 上有 Docker 时走同一份挂载表；没有可用沙箱时，终端、hook、MCP、git 返回错误，不退成整机进程。这一点做不到静默兼容，界面上要给出明确失败。
 - 管理员维护系统目录的入口使用服务进程自己的宿主 IO，不把这棵系统目录绑进聊天环境。管理员自己的会话仍只使用管理员的用户目录。
 - 用户会话不提供宿主提权。`terminal_elevated` 和 askpass 在用户会话里返回错误。
@@ -219,9 +220,9 @@ ffmpeg、视频处理在该用户环境里执行，输入输出都在 `data_root
 
 ## 工作区
 
-用户明确选中的目录就是这次会话的工作区。Web 和桌面客户端在本地档位里，文件工具和终端都在这个目录读写。容器档位只能选容器里的目录，选中后工作区就是这个路径。宿主路径在容器档位会被拒绝，不会挂进容器。没有选中目录时，工作区仍是该用户的 `data/workspaces`。旧的 `session-sandboxes` 路径不会被当成选中目录。
+用户明确选中的目录就是这次会话的工作区。Web 和桌面客户端在本地档位里，文件工具和终端都在这个目录读写。容器档位只能选容器里的目录，选中后工作区就是这个路径。宿主路径在容器档位会被拒绝，不会挂进容器。没有选中目录时，工作区是该用户的 `data/workspaces/default`（`workspaces/` 总根只做索引，不当日常 cwd）。旧的 `session-sandboxes` 路径不会被当成选中目录。
 
-界面展示工具实际使用的工作区。本地是选中的那一个目录。容器里是 `/data/workspaces` 下选中的目录。
+界面展示工具实际使用的工作区。本地可以是用户选中的任意宿主目录，或应用内项目 `data/workspaces/{slug}`。容器里是 `/data/workspaces/{slug}`（不能把 `/data/workspaces` 总根当作项目 cwd），或可编辑用户技能 `/home/pointer/.pointer/skills/user/{id}`（新建项目「技能目录」入口；系统技能只读叠挂，不可当项目根）。
 
 ## 跨平台和两端
 

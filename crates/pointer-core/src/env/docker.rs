@@ -69,7 +69,7 @@ impl Default for DockerSpec {
             container: String::new(),
             image: String::new(),
             mounts: Vec::new(),
-            workdir: PathBuf::from(crate::env::mounts::GUEST_WORKSPACES_ROOT),
+            workdir: PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE),
             tier: super::provider::Tier::Headless,
             cpus: None,
             memory_mb: None,
@@ -152,7 +152,7 @@ impl DockerSpec {
 /// v8 → v9：镜像改成分层构建（base → headless → desktop），desktop 档位镜像名
 ///   `pointer-sandbox-desktop:latest`，内容变了但名字没变，必须靠版本号让旧容器重建。
 /// v9 → v10：文件 IO 改走容器内 envd（挂载二进制 + 映射 49983），与 RemoteEnv 共用客户端。
-const SPEC_VERSION: u32 = 10;
+const SPEC_VERSION: u32 = 11; // system skills :ro overlay on /home/pointer/.pointer/skills/system
 
 /// 构造 `docker run` 参数。
 ///
@@ -299,7 +299,7 @@ impl DockerEnv {
     pub(crate) fn fake_for_tests(container: &str) -> Self {
         Self {
             container: container.to_string(),
-            workdir: PathBuf::from(crate::env::mounts::GUEST_WORKSPACES_ROOT),
+            workdir: PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE),
             tier: super::provider::Tier::Desktop,
             vnc_password: None,
             map: PathMap::new(Vec::new()),

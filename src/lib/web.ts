@@ -1199,28 +1199,87 @@ export async function listTokenUsage(
   return await request<TokenUsageListResult>(`/api/token-usage${qs ? `?${qs}` : ''}`)
 }
 
+type StreamHandler = (e: StreamEvent) => void
+type StreamGapHandler = (reason: string) => void
+
+type SharedStream = {
+  handlers: Set<StreamHandler>
+  gapHandlers: Set<StreamGapHandler>
+  abort: AbortController | null
+  connectGeneration: number
+  stopped: boolean
+}
+
+/** One live SSE per conversation id — chat + console share `global`. */
+const sharedStreams = new Map<string, SharedStream>()
+
 /**
  * Subscribe to chat SSE. `onGap(reason)` fires when the browser must catch up
  * (broadcast lag, reconnect after drop, 502/504) — missed frames are not replayed.
+ *
+ * Multiple subscribers for the same `conversationId` share one fetch (workspace
+ * console used to open a second `/api/chat/global/stream`, reset the ready flag,
+ * and wait up to 15s behind a buffering Vite proxy).
  *
  * Resolves after the first successful SSE open (or timeout) so callers do not
  * POST /api/chat while the broadcast still has zero receivers.
  */
 export async function onStream(
-  handler: (e: StreamEvent) => void,
+  handler: StreamHandler,
   conversationId = 'global',
-  onGap?: (reason: string) => void
+  onGap?: StreamGapHandler
 ): Promise<() => void> {
-  let stopped = false
-  let abort: AbortController | null = null
-  let connectGeneration = 0
+  let shared = sharedStreams.get(conversationId)
+  if (!shared) {
+    shared = {
+      handlers: new Set(),
+      gapHandlers: new Set(),
+      abort: null,
+      connectGeneration: 0,
+      stopped: false
+    }
+    sharedStreams.set(conversationId, shared)
+    startSharedStream(conversationId, shared)
+  }
 
+  shared.handlers.add(handler)
+  if (onGap) shared.gapHandlers.add(onGap)
+
+  await waitForChatStreamReady(15_000)
+
+  return () => {
+    shared!.handlers.delete(handler)
+    if (onGap) shared!.gapHandlers.delete(onGap)
+    if (shared!.handlers.size > 0) return
+    // Last subscriber left — tear down the shared connection.
+    shared!.stopped = true
+    sharedStreams.delete(conversationId)
+    if (conversationId === 'global' || sharedStreams.size === 0) {
+      setChatStreamReady(false)
+    }
+    shared!.abort?.abort()
+  }
+}
+
+function startSharedStream(conversationId: string, shared: SharedStream) {
   const notifyGap = (reason: string) => {
     console.warn('[stream] SSE gap — client should resync', { reason, conversationId })
-    try {
-      onGap?.(reason)
-    } catch (err) {
-      console.error('[stream] onGap handler failed', err)
+    for (const gap of [...shared.gapHandlers]) {
+      try {
+        gap(reason)
+      } catch (err) {
+        console.error('[stream] onGap handler failed', err)
+      }
+    }
+  }
+
+  const dispatchEvent = (event: StreamEvent) => {
+    for (const h of [...shared.handlers]) {
+      try {
+        h(event)
+      } catch (err) {
+        console.error('[stream] handler failed', err)
+      }
     }
   }
 
@@ -1242,20 +1301,22 @@ export async function onStream(
     if (eventName !== 'message' || dataLines.length === 0) return
     const payload = dataLines.join('\n')
     if (!payload) return
-    handler(JSON.parse(payload) as StreamEvent)
+    dispatchEvent(JSON.parse(payload) as StreamEvent)
   }
 
   const connect = async () => {
-    if (stopped) return
-    const gen = ++connectGeneration
-    abort = new AbortController()
-    setChatStreamReady(false)
+    if (shared.stopped) return
+    const gen = ++shared.connectGeneration
+    shared.abort = new AbortController()
+    // Reconnect only: never clear ready on the first open — a second subscriber
+    // (console) joins the shared stream and must not bounce the ready latch.
+    if (gen > 1) setChatStreamReady(false)
     try {
       const res = await fetch(
         `${WEB_API_BASE}/api/chat/${encodeURIComponent(conversationId)}/stream`,
         {
           credentials: 'include',
-          signal: abort.signal,
+          signal: shared.abort.signal,
           headers: { Accept: 'text/event-stream' }
         }
       )
@@ -1270,7 +1331,7 @@ export async function onStream(
       const decoder = new TextDecoder()
       let buffer = ''
       let receivedFrames = false
-      while (!stopped) {
+      while (!shared.stopped) {
         const { done, value } = await reader.read()
         if (done) break
         buffer += decoder.decode(value, { stream: true })
@@ -1283,32 +1344,26 @@ export async function onStream(
         }
       }
       setChatStreamReady(false)
-      if (!stopped && gen === connectGeneration) {
+      if (!shared.stopped && gen === shared.connectGeneration) {
         // Proxy idle timeout / upstream close — catch up even if only keep-alives
         // were seen (Done may have been lost while the body stayed open).
         notifyGap(receivedFrames ? 'stream_ended' : 'stream_ended_idle')
         await new Promise(resolve => window.setTimeout(resolve, 1000))
-        if (!stopped) void connect()
+        if (!shared.stopped) void connect()
       }
     } catch (e) {
       setChatStreamReady(false)
-      if (stopped || (e instanceof DOMException && e.name === 'AbortError')) return
+      if (shared.stopped || (e instanceof DOMException && e.name === 'AbortError')) return
       const msg = e instanceof Error ? e.message : String(e)
       console.warn('[stream] SSE error, reconnecting', msg)
       // Always resync: generating can be set via POST /api/chat before any SSE frame.
       notifyGap(/stream 50[234]/.test(msg) ? 'stream_gateway_error' : 'stream_error')
       await new Promise(resolve => window.setTimeout(resolve, 1500))
-      if (!stopped) void connect()
+      if (!shared.stopped) void connect()
     }
   }
 
   void connect()
-  await waitForChatStreamReady(15_000)
-  return () => {
-    stopped = true
-    setChatStreamReady(false)
-    abort?.abort()
-  }
 }
 
 /** True once the web SSE body is open (receivers exist for stream broadcast). */

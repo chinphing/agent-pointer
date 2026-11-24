@@ -6,7 +6,8 @@
 
 | 层级 | 路径 | 来源 | 修改方式 |
 |------|------|------|----------|
-| **用户库** | `~/.pointer/skills/` | `skill_import`、外部一键导入、coder 子 agent 编辑 | **`run_subagent` → coder**（`file_*`）；**`skill_import`** 仅安装 |
+| **用户库** | `{home}/.pointer/skills/user/`（沙箱 guest：`/home/pointer/.pointer/skills/user/`） | `skill_import`、外部一键导入、coder 子 agent 编辑；可「技能目录」建项目打开 | **`run_subagent` → coder**（`file_*`）；**`skill_import`** 仅安装 |
+| **企业库** | `{home}/.pointer/skills/org/`（控制面缓存：`{app_data}/org-skills/`，不挂进容器） | 控制面 sync 后物化到用户树 | ❌（策略只读） |
 | **兼容库** | `~/.agents/skills/` | Codex / Agent 标准目录（只读加载） | ❌（`skill_import` 复制到用户库后可由 coder 改） |
 | **系统库** | `{data_dir}/PointerApp/skills/` | 应用内置 bundled 同步 | ❌（`.bundled_manifest` 保护） |
 
@@ -97,12 +98,24 @@ effective = merge missing bundled ids from defaultSkillIds
 [anthropics/skills](https://github.com/anthropics/skills)（MIT，含 `SKILL.md` 与 `scripts/`）
 安装，见 `skills/find-skills`。不要在本仓库手写精简版，也不要把它同步进打包目录 `skills/`。
 
+## 设置页列表（APP / Web）
+
+运行时发现根是**当前绑定用户**的
+`{home}/.pointer/skills/{user,org,system}`（见用户目录隔离）。
+进程启动时的 `init_launch` 尚无用户环境，注册表为空是预期行为。
+
+设置页 `list` / `reload-meta` / zip 导入必须经
+`AppState::skills_for_ui` / `import_skill_zip_for_ui`
+（内部 `bind_settings_user_env`），APP（Tauri）与 Web（server）共用，
+否则界面会显示「全部 0 / 没有匹配的技能」。
+
 ## 实现入口
 
 - `crates/pointer-core/src/agents/mod.rs` — `resolve_skill_ids` / `sub_agent_skill_ids`
 - `crates/pointer-core/src/chat_service/session.rs` — 从 settings 加载 overrides
+- `crates/pointer-core/src/chat_service/app_state.rs` — `skills_for_ui` / `bind_settings_user_env`
 - `crates/pointer-core/src/skills/provenance.rs` — manifest、mutable 判定
-- `crates/pointer-core/src/skills/external.rs` — 双目录加载、bundled sync
+- `crates/pointer-core/src/skills/external.rs` — 用户树加载、bundled sync
 - `crates/pointer-core/src/skills/external_probe.rs` — 首次外部探测与导入
 - `crates/pointer-core/src/skills/curator.rs` — 用户库保洁
 - `src/components/skills/ExternalSkillsImportModal.vue` — 首次导入弹窗

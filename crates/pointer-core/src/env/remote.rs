@@ -84,7 +84,7 @@ impl Default for RemoteSpec {
             control_url: DEFAULT_CONTROL_URL.to_string(),
             template: DEFAULT_TEMPLATE.to_string(),
             timeout_secs: 900,
-            workspace_root: PathBuf::from(crate::env::mounts::GUEST_WORKSPACES_ROOT),
+            workspace_root: PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE),
             skills_root: PathBuf::from("/skills"),
             home_root: PathBuf::from(crate::env::mounts::GUEST_HOME),
             mounts: Vec::new(),
@@ -1594,7 +1594,10 @@ mod tests {
     #[test]
     fn spec_defaults_match_light_layout() {
         let spec = RemoteSpec::default();
-        assert_eq!(spec.workspace_root, PathBuf::from(crate::env::mounts::GUEST_WORKSPACES_ROOT));
+        assert_eq!(
+            spec.workspace_root,
+            PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE)
+        );
         assert_eq!(spec.skills_root, PathBuf::from("/skills"));
         assert_eq!(spec.home_root, PathBuf::from("/home/pointer"));
         assert!(spec.mounts.is_empty());

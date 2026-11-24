@@ -682,16 +682,26 @@ fn local_workspace(layout: &crate::user_data_paths::UserLayout, fallback: &Path)
                     layout.home.join(rel)
                 }
             } else {
-                layout.data.join("workspaces")
+                crate::workspace_resolve::default_workspace_under_data(&layout.data)
             }
         }
-        WorkspaceChoice::Default => layout.data.join("workspaces"),
+        WorkspaceChoice::Default => {
+            let path =
+                crate::workspace_resolve::default_workspace_under_data(&layout.data);
+            if let Err(err) = std::fs::create_dir_all(&path) {
+                log::warn!(
+                    "bind_env: create default workspace {}: {err}",
+                    path.display()
+                );
+            }
+            path
+        }
     }
 }
 
 /// 容器工作区。只接受容器里的路径。宿主目录直接拒绝，不挂载。
 fn container_workspace(requested: Option<&Path>) -> Result<PathBuf> {
-    let default = PathBuf::from(crate::env::mounts::GUEST_WORKSPACES_ROOT);
+    let default = PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE);
     let Some(requested) = requested.filter(|path| !path.as_os_str().is_empty()) else {
         return Ok(default);
     };
@@ -699,11 +709,19 @@ fn container_workspace(requested: Option<&Path>) -> Result<PathBuf> {
         return Ok(default);
     }
     match choose_workspace(requested) {
-        WorkspaceChoice::Guest(path) => Ok(path),
-        WorkspaceChoice::Default | WorkspaceChoice::SelectedHost(_) => {
+        WorkspaceChoice::Guest(path) => {
+            let text = path.to_string_lossy();
+            // Catalog root is not a project cwd — fall back to default project.
+            if crate::workspace_resolve::is_sandbox_workspaces_catalog(&text) {
+                return Ok(default);
+            }
+            Ok(path)
+        }
+        WorkspaceChoice::Default => Ok(default),
+        WorkspaceChoice::SelectedHost(path) => {
             log::warn!(
                 "bind_env: container refused host workspace path={}",
-                requested.display()
+                path.display()
             );
             anyhow::bail!("沙箱工作区只能选择 /data/workspaces 下的目录")
         }
@@ -1641,12 +1659,19 @@ mod tests {
     }
 
     #[test]
-    fn skill_roots_map_to_named_read_only_mounts() {
+    fn session_mounts_keep_home_data_writable_system_skills_optional_ro() {
         let dir = tempfile::tempdir().unwrap();
         let mounts = MountPlan::for_session(dir.path(), "alice", "c-1", &[]).unwrap();
-        assert_eq!(mounts.len(), 2);
-        assert!(mounts.iter().all(|m| !m.read_only));
+        assert!(mounts.len() >= 2);
         assert!(mounts.iter().all(|m| !m.guest.starts_with("/skills")));
+        let writable = mounts.iter().filter(|m| !m.read_only).count();
+        assert_eq!(writable, 2, "home+data stay writable");
+        if let Some(system) = mounts.iter().find(|m| {
+            m.guest.ends_with(".pointer/skills/system")
+                || m.guest == std::path::Path::new(crate::env::mounts::GUEST_SYSTEM_SKILLS)
+        }) {
+            assert!(system.read_only);
+        }
     }
 
     #[test]

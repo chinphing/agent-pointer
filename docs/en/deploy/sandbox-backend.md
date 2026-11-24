@@ -151,9 +151,8 @@ are recreated. **Do not expose 49983 publicly** (no auth in that mode). Exec and
 directory listing still use `docker exec`; the control plane stays Docker, unrelated
 to `backend=envd`.
 
-Session mounts are only two volumes: `{users}/{key}/home` → `/home/pointer` and
-`{users}/{key}/data` → `/data`. Default cwd is `/data/workspaces` (or a selected
-`/data/...` path).
+Session mounts are primarily two volumes: `{users}/{key}/home` → `/home/pointer` (rw) and
+`{users}/{key}/data` → `/data` (rw); plus a read-only overlay of `{app_data}/skills` onto `/home/pointer/.pointer/skills/system` (local tier unrestricted). `{app_data}/org-skills` is **not** mounted — enterprise packages are materialized into the user tree (`home/.pointer/skills/org`, `plugins/org`) and appear via the home volume. Default cwd is `/data/workspaces/{slug}` (catalog root is not a project cwd). Editable user skills may also be opened as a project at `/home/pointer/.pointer/skills/user/{id}`.
 
 ### 2.2 Where the image comes from
 

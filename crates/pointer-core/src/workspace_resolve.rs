@@ -56,8 +56,119 @@ impl ResolvedWorkspace {
 
 /// Guest path of the selectable projects tree in sandbox Environments.
 pub const SANDBOX_WORKSPACES_ROOT: &str = "/data/workspaces";
+/// Default project under the catalog (guest). Catalog root itself is not a project cwd.
+pub const SANDBOX_DEFAULT_WORKSPACE: &str = "/data/workspaces/default";
+pub const DEFAULT_WORKSPACE_SLUG: &str = "default";
 /// Guest path of the persistent data root in sandbox Environments.
 pub const SANDBOX_DATA_ROOT: &str = "/data";
+/// Guest root for editable user skills (container home).
+pub const SANDBOX_USER_SKILLS_ROOT: &str = "/home/pointer/.pointer/skills/user";
+
+/// True when `path` is the sandbox workspaces catalog (not a project subdir).
+pub fn is_sandbox_workspaces_catalog(path: &str) -> bool {
+    let trimmed = path
+        .trim()
+        .trim_end_matches(['/', '\\'])
+        .replace('\\', "/");
+    trimmed == SANDBOX_WORKSPACES_ROOT
+}
+
+
+/// True when `path` is a concrete user-skill directory under the sandbox home
+/// (`/home/pointer/.pointer/skills/user/<id>`). The `user` catalog itself is not
+/// a project cwd.
+pub fn is_sandbox_user_skill_workspace(path: &str) -> bool {
+    let trimmed = path
+        .trim()
+        .trim_end_matches(['/', '\\'])
+        .replace('\\', "/");
+    let prefix = format!("{SANDBOX_USER_SKILLS_ROOT}/");
+    if !trimmed.starts_with(&prefix) {
+        return false;
+    }
+    let rest = &trimmed[prefix.len()..];
+    !rest.is_empty()
+        && !rest.contains("..")
+        && !rest.split('/').any(|s| s.is_empty())
+}
+
+/// Map a host path under `{user_home}/.pointer/skills/...` to the guest path
+/// `/home/pointer/.pointer/skills/...`. Returns `None` when the path is not
+/// under that user's skills tree.
+pub fn map_host_skill_path_to_guest(session_user_id: &str, path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Already a guest skills path — keep it.
+    let norm = trimmed.replace('\\', "/");
+    if norm == "/home/pointer/.pointer/skills"
+        || norm.starts_with("/home/pointer/.pointer/skills/")
+    {
+        return Some(norm.trim_end_matches('/').to_string());
+    }
+    let layout =
+        crate::user_data_paths::ensure_user_layout(session_user_id, "skills-path-map").ok()?;
+    let skills_home = layout.home.join(".pointer").join("skills");
+    let root = skills_home
+        .canonicalize()
+        .unwrap_or_else(|_| skills_home.clone());
+    let host = Path::new(trimmed);
+    let host = host
+        .canonicalize()
+        .unwrap_or_else(|_| host.to_path_buf());
+    if !host.starts_with(&root) {
+        return None;
+    }
+    let rel = host.strip_prefix(&root).ok()?;
+    let guest = Path::new("/home/pointer/.pointer/skills").join(rel);
+    Some(
+        guest
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string(),
+    )
+}
+
+/// Host or guest path of the default project under a data root.
+pub fn default_workspace_under_data(data_root: &Path) -> PathBuf {
+    data_root
+        .join("workspaces")
+        .join(DEFAULT_WORKSPACE_SLUG)
+}
+
+/// Sanitize a project display name into a single path segment under `workspaces/`.
+pub fn project_slug_from_name(name: &str) -> anyhow::Result<String> {
+    let raw = name.trim();
+    if raw.is_empty() {
+        anyhow::bail!("项目名称不能为空");
+    }
+    let mut slug = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            slug.push(c);
+        } else if c.is_whitespace() || c == '.' || c == '/' || c == '\\' {
+            if !slug.ends_with('-') {
+                slug.push('-');
+            }
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        anyhow::bail!("项目名称无法生成目录名");
+    }
+    if slug == "attachments"
+        || slug == "media"
+        || slug == "captures"
+        || slug == "worktrees"
+    {
+        anyhow::bail!("项目名称属于保留名: {slug}");
+    }
+    Ok(slug)
+}
 
 /// True when `path` is an absolute Unix guest path under `/data`.
 pub fn looks_like_sandbox_guest_path(path: &str) -> bool {
@@ -135,23 +246,53 @@ pub fn sandbox_workspace_policy() -> WorkspacePolicy {
     }
 }
 
-/// Reject sandbox selection payloads that smuggle host absolute paths.
+/// Reject sandbox selection payloads that are neither workspaces nor editable
+/// user-skill directories (guest paths).
 pub fn reject_sandbox_host_path(path: &str) -> Result<()> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         bail!("工作区路径不能为空");
     }
+    if is_sandbox_user_skill_workspace(trimmed) {
+        return Ok(());
+    }
     if looks_like_host_absolute_path(trimmed) {
         log::warn!("workspace: rejected host absolute path in sandbox selection");
-        bail!("沙箱工作区只能选择 /data/workspaces 下的目录");
+        bail!("沙箱工作区只能选择 /data/workspaces 或用户技能目录");
     }
-    if trimmed == SANDBOX_WORKSPACES_ROOT || trimmed.starts_with(&format!("{SANDBOX_WORKSPACES_ROOT}/")) {
+    if trimmed == SANDBOX_WORKSPACES_ROOT
+        || trimmed.starts_with(&format!("{SANDBOX_WORKSPACES_ROOT}/"))
+    {
         return Ok(());
     }
     // Relative names are resolved under the selectable root.
     ensure_descendant_path(Path::new(SANDBOX_WORKSPACES_ROOT), Path::new(trimmed))
         .with_context(|| format!("非法沙箱工作区路径: {trimmed}"))?;
     Ok(())
+}
+
+/// Normalize a sandbox workspace path: host skill dirs → guest skill dirs.
+///
+/// Only rewrites paths that land under the editable user-skill tree. Other
+/// host paths are left unchanged so [`reject_sandbox_host_path`] can refuse them.
+pub fn normalize_sandbox_workspace_path(session_user_id: &str, path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if is_sandbox_user_skill_workspace(trimmed) {
+        return trimmed.replace('\\', "/");
+    }
+    match map_host_skill_path_to_guest(session_user_id, trimmed) {
+        Some(guest) if is_sandbox_user_skill_workspace(&guest) => {
+            log::info!(
+                "workspace: mapped host skill path to guest user_key={} guest={guest}",
+                crate::user_key::user_key(session_user_id)
+            );
+            guest
+        }
+        _ => trimmed.to_string(),
+    }
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -383,7 +524,71 @@ mod tests {
         assert!(reject_sandbox_host_path("C:/Users/alice/project").is_err());
         assert!(reject_sandbox_host_path("/data/../etc/passwd").is_err());
         assert!(reject_sandbox_host_path("/data/workspaces/demo").is_ok());
+        assert!(reject_sandbox_host_path("/data/workspaces").is_ok());
         assert!(reject_sandbox_host_path("demo").is_ok());
+        assert!(reject_sandbox_host_path("/home/pointer/.pointer/skills/user/demo").is_ok());
+        assert!(reject_sandbox_host_path("/home/pointer/.pointer/skills/user").is_err());
+        assert!(reject_sandbox_host_path("/home/pointer/.pointer/skills/system/x").is_err());
+        assert!(is_sandbox_user_skill_workspace(
+            "/home/pointer/.pointer/skills/user/my-skill"
+        ));
+        assert!(!is_sandbox_user_skill_workspace(
+            "/home/pointer/.pointer/skills/user"
+        ));
+        assert!(!is_sandbox_user_skill_workspace(
+            "/home/pointer/.pointer/skills/user/../system/x"
+        ));
+    }
+
+    #[test]
+    fn normalize_keeps_guest_user_skill_and_leaves_foreign_host() {
+        let guest = "/home/pointer/.pointer/skills/user/demo";
+        assert_eq!(
+            normalize_sandbox_workspace_path("u-skill-map", guest),
+            guest
+        );
+        assert_eq!(
+            normalize_sandbox_workspace_path("u-skill-map", "/Users/alice/project"),
+            "/Users/alice/project"
+        );
+    }
+
+    #[test]
+    fn map_host_skill_path_to_guest_under_user_layout() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let layout =
+            crate::user_data_paths::ensure_user_layout("u-skill-map", "skills-path-map").unwrap();
+        let host_skill = layout
+            .home
+            .join(".pointer")
+            .join("skills")
+            .join("user")
+            .join("demo-skill");
+        std::fs::create_dir_all(&host_skill).unwrap();
+        let guest = map_host_skill_path_to_guest("u-skill-map", host_skill.to_str().unwrap())
+            .expect("host skill maps to guest");
+        assert_eq!(guest, "/home/pointer/.pointer/skills/user/demo-skill");
+        assert!(is_sandbox_user_skill_workspace(&guest));
+        assert_eq!(
+            normalize_sandbox_workspace_path("u-skill-map", host_skill.to_str().unwrap()),
+            guest
+        );
+        assert!(map_host_skill_path_to_guest("u-skill-map", "/tmp/not-skills").is_none());
+    }
+
+    #[test]
+    fn project_slug_and_default_paths() {
+        assert_eq!(project_slug_from_name("My App").unwrap(), "My-App");
+        assert!(project_slug_from_name("attachments").is_err());
+        assert!(is_sandbox_workspaces_catalog("/data/workspaces"));
+        assert!(is_sandbox_workspaces_catalog("/data/workspaces/"));
+        assert!(!is_sandbox_workspaces_catalog("/data/workspaces/demo"));
+        assert_eq!(
+            default_workspace_under_data(Path::new("/tmp/data")),
+            PathBuf::from("/tmp/data/workspaces/default")
+        );
     }
 
     #[test]

@@ -52,9 +52,27 @@ pub fn user_plugins_dir() -> Result<PathBuf> {
     }
     let dir = env.home_root().join(".pointer").join(USER_PLUGINS_DIR_NAME);
     crate::env::create_dir_all_in_session(&dir.join("system"))?;
+    crate::env::create_dir_all_in_session(&dir.join("org"))?;
     let user = dir.join("user");
     crate::env::create_dir_all_in_session(&user)?;
     Ok(user)
+}
+
+/// Bound-session org plugins bucket: `{home_root}/.pointer/plugins/org`.
+pub fn org_plugins_dir() -> Result<PathBuf> {
+    let Some(env) = crate::env::current_env() else {
+        anyhow::bail!("企业插件目录需要当前用户的执行环境");
+    };
+    if env.path_map().is_host_passthrough() {
+        anyhow::bail!("企业插件目录需要当前用户的执行环境");
+    }
+    let dir = env
+        .home_root()
+        .join(".pointer")
+        .join(USER_PLUGINS_DIR_NAME)
+        .join("org");
+    crate::env::create_dir_all_in_session(&dir)?;
+    Ok(dir)
 }
 
 /// 工作区级插件根目录 `<workspace>/.pointer/plugins`（不存在时创建）。
@@ -77,7 +95,7 @@ pub fn discover_plugin_dirs() -> Result<Vec<(PathBuf, bool)>> {
         log::warn!("plugins: user plugin dir {} has no parent", user.display());
         return Ok(out);
     };
-    for bucket in ["user", "system"] {
+    for bucket in ["user", "org", "system"] {
         let root = plugins.join(bucket);
         if !crate::env::path_is_dir_in_session(&root) {
             continue;

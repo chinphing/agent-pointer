@@ -140,7 +140,7 @@ desktop = "docker"
 旧容器会被强制重建。**不要把 49983 暴露到公网**（该模式无鉴权）。
 命令执行与列目录仍走 `docker exec`；控制面与 `backend=envd`（Cube / e2b-local）无关。
 
-会话挂载只有两卷：`{users}/{key}/home` → `/home/pointer`，`{users}/{key}/data` → `/data`。
+会话挂载以两卷为主：`{users}/{key}/home` → `/home/pointer`（rw），`{users}/{key}/data` → `/data`（rw）；另将安装树 `{app_data}/skills` 只读叠到 `/home/pointer/.pointer/skills/system`（Local 不限制）。**不**挂 `{app_data}/org-skills`：企业包物化进用户 `home/.pointer/skills/org` 与 `plugins/org` 后经 home 卷可见。项目 cwd 为 `/data/workspaces/{slug}`（总根不可当项目）；也可把可编辑用户技能 `/home/pointer/.pointer/skills/user/{id}` 建为项目打开。
 默认 cwd 为 `/data/workspaces`（或用户选中的 `/data/...`）。
 
 ### 2.2 镜像从哪来

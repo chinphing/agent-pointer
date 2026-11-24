@@ -12,8 +12,9 @@ const MAX_ZIP_SIZE: usize = 20 * 1024 * 1024;
 const MAX_ENTRY_SIZE: u64 = 5 * 1024 * 1024;
 const LEGACY_SKILLS_DIR: &str = "skills";
 const AGENTS_SKILLS_DIR: &str = ".agents/skills";
-/// 企业下发的技能库目录名（`{data_dir}/org-skills/`）。
-const ORG_SKILLS_DIR: &str = "org-skills";
+/// Control-plane download cache for org skills (`{app_data}/org-skills/`).
+/// Not a session root — sessions read `{home}/.pointer/skills/org` instead.
+const ORG_SKILLS_CACHE_DIR: &str = "org-skills";
 
 #[derive(Debug, Deserialize)]
 struct SkillManifest {
@@ -71,19 +72,70 @@ pub fn system_skills_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// User-managed imports (`~/.pointer/skills`).
+/// User-managed imports.
+///
+/// With a bound user environment this is `{home}/.pointer/skills/user`.
+/// Without one it falls back to process `~/.pointer/skills` (desktop / tests).
 pub fn skills_dir() -> Result<PathBuf> {
+    if let Some(base) = session_skills_dir() {
+        let dir = base.join("user");
+        fs::create_dir_all(&dir)?;
+        return Ok(dir);
+    }
     pointer_skills_dir()
 }
 
-/// 企业下发的技能库（`{data_dir}/org-skills/`）。
+/// Control-plane org-skill download cache (`{app_data}/org-skills/`).
 ///
-/// 单独一个目录，**不能放进 `~/.pointer/skills`**：
-/// 那边归 curator 管（90 天未用会被归档进 `.archive`），企业技能不能被自动清理。
-pub fn org_skills_dir() -> Result<PathBuf> {
-    let dir = storage::app_data_dir()?.join(ORG_SKILLS_DIR);
+/// Session discovery uses [`session_org_skills_dir`] / `skill_roots` under the
+/// user home tree. Curator archives only `skills/user`, not this cache and not
+/// the per-user `skills/org` copy.
+pub fn org_skills_cache_dir() -> Result<PathBuf> {
+    let dir = storage::app_data_dir()?.join(ORG_SKILLS_CACHE_DIR);
     fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// Backward-compatible alias for [`org_skills_cache_dir`].
+pub fn org_skills_dir() -> Result<PathBuf> {
+    org_skills_cache_dir()
+}
+
+/// Bound-session org skills bucket: `{home_root}/.pointer/skills/org`.
+pub fn session_org_skills_dir() -> Option<PathBuf> {
+    let base = session_skills_dir()?;
+    Some(base.join("org"))
+}
+
+/// True when `path` is under the session (or host-layout) `skills/org` bucket,
+/// or the legacy shared cache (for transition).
+pub fn is_org_skills_path(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    if norm.contains("/.pointer/skills/org/") || norm.ends_with("/.pointer/skills/org") {
+        return true;
+    }
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.windows(3).any(|w| w == [".pointer", "skills", "org"]) {
+        return true;
+    }
+    org_skills_cache_dir()
+        .ok()
+        .is_some_and(|root| is_under(path, &root))
+}
+
+/// True when `path` is under a user-home `skills/system` bucket or the install tree.
+pub fn is_system_skills_path(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    if norm.contains("/.pointer/skills/system/") || norm.ends_with("/.pointer/skills/system") {
+        return true;
+    }
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.windows(3).any(|w| w == [".pointer", "skills", "system"]) {
+        return true;
+    }
+    system_skills_dir()
+        .ok()
+        .is_some_and(|root| is_under(path, &root))
 }
 
 /// `path` 是否位于 `root` 之下（双方都做 canonicalize，容忍符号链接与相对路径）。

@@ -34,6 +34,7 @@ import {
 import { GIT_INITIALIZATION_TASK } from '../../lib/workspacePanel'
 import { applyProjectCreationResult, projectNameFromWorkspaceRoot } from '../../lib/projectCreation'
 import SkillDirectoryPicker from '../skills/SkillDirectoryPicker.vue'
+import WorkspaceChooserDialog from '../workspace/WorkspaceChooserDialog.vue'
 import { useWindowChrome } from '../../composables/useWindowChrome'
 import { useSidebarCollapse } from '../../composables/useSidebarCollapse'
 import { useSidebarProjectExpand } from '../../composables/useSidebarProjectExpand'
@@ -278,9 +279,14 @@ function toggleProjectMenu(project: Project, event: MouseEvent) {
   projectMenuId.value = project.id
 }
 
+const workspaceChooserOpen = ref(false)
+
 async function pickProjectDirectory() {
+  // Web / sandbox: in-app chooser against WorkspacePolicy roots (e.g. /data/workspaces).
+  // Desktop local: native OS folder dialog (can pick outside home; server still validates).
   if (!isTauriRuntime()) {
-    projectError.value = t('shell.dirPickUnsupported')
+    projectError.value = ''
+    workspaceChooserOpen.value = true
     return
   }
   try {
@@ -292,13 +298,20 @@ async function pickProjectDirectory() {
   }
 }
 
+function onWorkspaceChooserSelect(path: string) {
+  projectRoot.value = path.trim()
+  projectError.value = ''
+  workspaceChooserOpen.value = false
+}
+
 async function addProject() {
   const name = projectName.value.trim()
   const root = projectRoot.value.trim()
-  if (!name || !root) {
+  if (!name) {
     projectError.value = t('shell.projectFormIncomplete')
     return
   }
+  // Empty root: server creates {data_root}/workspaces/{slug} from the name.
   try {
     const result = await createProject(name, root)
     await applyProjectCreationResult(result, {
@@ -1085,7 +1098,7 @@ watch(searchQuery, q => {
                       <div>
                         <label class="block text-xs text-muted">{{ t('shell.projectDirectory') }}</label>
                         <div class="mt-1 flex gap-2">
-                          <input v-model="projectRoot" class="project-dialog-input min-w-0 flex-1" :placeholder="t('shell.chooseExistingDir')">
+                          <input v-model="projectRoot" class="project-dialog-input min-w-0 flex-1" :placeholder="t('workspace.projectDirOptionalHint')">
                           <button type="button" class="project-dialog-secondary shrink-0" :title="t('shell.chooseExistingDir')" @click="pickProjectDirectory"><FolderGit2 class="w-3.5 h-3.5" />{{ t('shell.pickDirectory') }}</button>
                         </div>
                         <div class="mt-2">
@@ -1101,12 +1114,18 @@ watch(searchQuery, q => {
                     <p v-if="projectError" class="mt-3 text-xs text-danger">{{ projectError }}</p>
                     <div class="mt-5 flex justify-end gap-2">
                       <button type="button" class="project-dialog-secondary" @click="showProjectCreator = false">{{ t('common.cancel') }}</button>
-                      <button type="submit" class="project-dialog-primary" :disabled="!projectName.trim() || !projectRoot.trim()">{{ t('shell.createProject') }}</button>
+                      <button type="submit" class="project-dialog-primary" :disabled="!projectName.trim()">{{ t('shell.createProject') }}</button>
                     </div>
                   </form>
                 </section>
               </div>
             </Teleport>
+            <WorkspaceChooserDialog
+              :open="workspaceChooserOpen"
+              :conversation-id="chat.current?.id"
+              @close="workspaceChooserOpen = false"
+              @select="onWorkspaceChooserSelect"
+            />
             <div
               v-show="!projectsSectionCollapsed"
               class="auto-hide-scrollbar sidebar-section-scroll max-h-[11.75rem] overflow-y-auto"

@@ -437,7 +437,11 @@ fn plugin_hook_script_is_not_a_separate_mount() {
             .all(|m| m.guest != std::path::Path::new("/plugins")),
         "插件不再单独挂载，应位于用户 home：{mounts:?}"
     );
-    assert_eq!(mounts.len(), 2);
+    assert_eq!(
+        mounts.iter().filter(|m| !m.read_only).count(),
+        2,
+        "home+data writable; plugins not mounted: {mounts:?}"
+    );
 }
 
 #[test]

@@ -206,6 +206,7 @@ docker:
 | 宿主 | 容器内 | 权限 |
 |---|---|---|
 | `{app_data}/users/{user_key}/home` | `/home/pointer` | rw |
+| `{app_data}/skills` | `/home/pointer/.pointer/skills/system` | ro（盖在 home 上；Local 不挂） |
 | `{app_data}/users/{user_key}/data` | `/data` | rw |
 | （技能 / 插件落在 home 下，不再单独挂 `/skills` / `/plugins`） | — | — |
 | `/tmp` | `/tmp` | rw |
@@ -949,7 +950,7 @@ scripts/dev-sandbox.sh down
 |---|---|---|
 | `RemoteEnv`：薄 REST 客户端（不引 e2b SDK），files API + Connect 帧执行 + find/rg 批量遍历 | `env/remote.rs`（新增） | ✅ |
 | provider 三层解析（账号覆盖 → admin 默认 local → 部署默认）+ headless 缺 `sandbox_url` 即报错 | `env/provider.rs`（新增） | ✅ |
-| 挂载表：`/home/pointer`、`/data`（按用户隔离；技能在 home 下） | `env/mounts.rs` | ✅ |
+| 挂载表：`/home/pointer`、`/data` + system skills `:ro` 叠挂（按用户隔离；技能在 home 下） | `env/mounts.rs` | ✅ |
 | 会话绑定：按会话缓存沙箱 + 30min 空闲回收 + `release` / `release_all`；挂载前凭证扫描 | `env/session_env.rs`（新增） | ✅ |
 | `[environment]` / `[auth] admins` 配置段 + 4 个访问器；`POINTER_SKILLS_DIR` 可覆盖技能根 | `server_config.rs`、`skills/external.rs` | ✅ |
 | 三处 thread-local 重放（沙箱档位工作区根为 guest `/data/workspaces…`） | `chat_service/session_inner.rs`、`dispatch/registry.rs`、`chat_service/sub_agent.rs` | ✅ |
@@ -1325,7 +1326,7 @@ pub fn for_session_with_plugins(
 **不再**把任意宿主项目目录 bind 成单独的 `/workspace` 卷；用户数据统一落在
 home/data 双卷里（见 `user-directory-isolation.md`）。
 
-> 已落地：`mounts.rs` 只挂 `/home/pointer` + `/data`；`session_env` / 面板路径按
+> 已落地：`mounts.rs` 挂 `/home/pointer` + `/data`，并把 `{app_data}/skills` 只读叠到 `/home/pointer/.pointer/skills/system`；`session_env` / 面板路径按
 > `data_root` 解析。Docker 与 envd 后端共用同一份挂载计划。
 
 #### 7.4.7 测试计划

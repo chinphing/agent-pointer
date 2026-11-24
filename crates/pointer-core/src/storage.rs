@@ -1898,10 +1898,13 @@ mod tests {
             tmp.path(),
             "插件侧必须跟着 POINTER_HOME 走"
         );
-        assert_eq!(
-            crate::skills::org_sync::plugins_root().unwrap(),
-            tmp.path().join(crate::plugins::USER_PLUGINS_DIR_NAME),
-            "企业下发的插件目录（含目录缓存）也必须在同一个 home 下"
+        // Enterprise plugin zips land in app_data cache, then materialize into
+        // each user's home/.pointer/plugins/org — not process ~/.pointer/plugins.
+        let plugins_cache = crate::skills::org_sync::plugins_root().unwrap();
+        assert!(
+            plugins_cache.ends_with("org-plugins"),
+            "org plugin cache should be under app_data/org-plugins, got {}",
+            plugins_cache.display()
         );
     }
 

@@ -65,6 +65,7 @@ onErrorCaptured(err => {
 // 系统设置页很长，切换分区时 main 滚动位置会残留；显式归零，
 // 避免切到内容较短的分区时视觉上停在旧滚动位置。
 watch(activeSection, () => {
+  renderError.value = ''
   nextTick(() => {
     if (mainEl.value) mainEl.value.scrollTop = 0
   })

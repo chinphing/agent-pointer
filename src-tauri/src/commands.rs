@@ -698,13 +698,12 @@ pub async fn test_connection(state: State<'_, Arc<AppState>>) -> Result<u128, St
 
 #[tauri::command]
 pub fn list_skills(state: State<'_, Arc<AppState>>) -> Result<Vec<SkillDef>, String> {
-    Ok(state.skills.list())
+    state.skills_for_ui(false).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn reload_skill_meta(state: State<'_, Arc<AppState>>) -> Result<Vec<SkillDef>, String> {
-    state.init_launch().map_err(|e| e.to_string())?;
-    Ok(state.skills.list())
+    state.skills_for_ui(true).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -713,8 +712,7 @@ pub fn import_skill_zip(
     zip_data: Vec<u8>,
 ) -> Result<SkillImportResult, String> {
     state
-        .skills
-        .import_zip(&zip_data)
+        .import_skill_zip_for_ui(&zip_data)
         .map_err(|e| e.to_string())
 }
 
@@ -1474,7 +1472,8 @@ pub async fn create_project(
         .active_platform_auth()
         .platform_user_id()
         .unwrap_or_default();
-    let selected = accept_workspace_path(uid.clone(), workspace_root).await?;
+    let resolved = resolve_create_project_path(uid.clone(), name.clone(), workspace_root).await?;
+    let selected = accept_workspace_path(uid.clone(), resolved).await?;
     storage::create_project(&name, &selected, &uid).map_err(|e| e.to_string())
 }
 
@@ -1524,6 +1523,27 @@ pub async fn update_project(
         is_archived,
     )
     .map_err(|e| e.to_string())
+}
+
+async fn resolve_create_project_path(
+    uid: String,
+    name: String,
+    workspace_root: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cid = format!("browse-{uid}");
+        let env = pointer_core::workspace_service::browse_env_for_user(&cid, &uid)
+            .map_err(|e| format!("{e:#}"))?;
+        pointer_core::workspace_service::resolve_create_project_workspace(
+            &uid,
+            &name,
+            &workspace_root,
+            env,
+        )
+        .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
 }
 
 async fn accept_workspace_path(uid: String, path: String) -> Result<String, String> {

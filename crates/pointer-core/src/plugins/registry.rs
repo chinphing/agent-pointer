@@ -246,6 +246,16 @@ impl PluginRegistry {
         v
     }
 
+    /// Scan once per settings/session scope; no-op when that bucket already exists.
+    pub fn ensure_scanned(&self) -> Result<usize> {
+        let scope = require_plugin_scope()?;
+        if self.inner.read().contains_key(&scope) {
+            let n = self.inner.read().get(&scope).map(|b| b.len()).unwrap_or(0);
+            return Ok(n);
+        }
+        self.scan()
+    }
+
     pub fn get(&self, id: &str) -> Option<PluginRecord> {
         let scope = current_plugin_scope()?;
         self.inner

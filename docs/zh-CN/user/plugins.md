@@ -52,7 +52,10 @@ my-plugin/
 └── .mcp.json                  # 可选：MCP 声明（Claude 约定，P2）
 ```
 
-插件 id 是**反向域名**（`com.example.demo`），安装到 `~/.pointer/plugins/<id>/`。
+插件 id 是**反向域名**（`com.example.demo`）。
+自行导入的插件落在用户目录
+`.pointer/plugins/user/<id>/`（沙箱 guest：`/home/pointer/.pointer/plugins/user/<id>/`）；
+企业下发物化到 `.pointer/plugins/org/<id>/`；系统拷贝在 `.pointer/plugins/system/`。
 
 ---
 
@@ -246,8 +249,10 @@ Pointer 不直接运行时加载 Codex / Claude 格式，而是**一次性转换
 
 | 项 | 说明 |
 |---|---|
-| 用户级插件 | `~/.pointer/plugins/<id>/` |
-| 授权状态 | `~/.pointer/plugins/.auth.json`（enabled / enabled_at / fingerprint） |
+| 用户级插件 | `.pointer/plugins/user/<id>/`（相对当前用户 home） |
+| 企业插件 | `.pointer/plugins/org/<id>/`（控制面缓存物化，只落盘不自动启用） |
+| 系统插件 | `.pointer/plugins/system/<id>/`（安装树拷贝） |
+| 授权状态 | `.pointer/plugin-auth.json`（enabled / enabled_at / fingerprint） |
 | 来源标注 | 技能面板徽标：`插件 · 插件名`；卸载后从启用列表移除 |
 | 幂等 | 重复导入同 id 会先删除旧目录再写入；重复启用安全 |
 | 快照语义 | 导入是一次性拷贝，源目录后续变更不会自动同步 |
@@ -281,4 +286,5 @@ enabled → uninstall（卸载：删目录 + 清授权 + 移除技能）
 hooks 执行器已实现（PreToolUse / PostToolUse / SessionStart / SessionEnd，sidecar 进程 + JSON 决策）；MCP 接入（P2）已完成。
 
 **Q: 插件更新了源目录，Pointer 里还是旧的？**
-插件是快照。请重新导入（同 id 覆盖）或手动更新 `~/.pointer/plugins/<id>/` 后重启/重新启用。
+插件是快照。请重新导入（同 id 覆盖）或手动更新
+`.pointer/plugins/user/<id>/` 后重启/重新启用。

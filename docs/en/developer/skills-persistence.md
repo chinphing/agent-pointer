@@ -8,10 +8,10 @@ English | [简体中文](../../zh-CN/developer/skills-persistence.md)
 |------|------|------|----------|
 | **User library** | `{home}/.pointer/skills/user/` (sandbox guest: `/home/pointer/.pointer/skills/user/`) | `skill_import`, external one-click import, coder sub-agent edits; can open via Create Project → skill directory | **`run_subagent` → coder** (`file_*`); **`skill_import`** installs only |
 | **Org library** | `{home}/.pointer/skills/org/` (control-plane cache: `{app_data}/org-skills/`, not mounted into the container) | Control-plane sync then materialize into the user tree | ❌ (policy read-only) |
-| **Compatibility library** | `~/.agents/skills/` | Codex / Agent standard directory (read-only load) | ❌ (`skill_import` copies into the user library, after which coder can edit) |
-| **System library** | `{data_dir}/PointerApp/skills/` | App bundled sync | ❌ (protected by `.bundled_manifest`) |
+| **System library** | `{home}/.pointer/skills/system/` (containers also overlay `{app_data}/skills` `:ro` onto the same guest path) | Install-tree copy / read-only overlay | ❌ |
+| **Compatibility library** | `~/.agents/skills/` | Probe/import source only when no session is bound; **not a session root after bind** | ❌ (`skill_import` copies into the user library, after which coder can edit) |
 
-Runtime load order: **user library** → **`~/.agents/skills`** → **system library**; for the same id, whichever is scanned first wins.
+After a session is bound, scan order is `skills/user` → `skills/org` → `skills/system` (`skill_roots`); for the same id, whichever is scanned first wins. Enterprise plugins mirror this: `{app_data}/org-plugins/` → `{home}/.pointer/plugins/org/`.
 
 System library sync rules (same shape as Hermes):
 
@@ -19,7 +19,7 @@ System library sync rules (same shape as Hermes):
 - Local hash **matches** the manifest → a new version may be pulled
 - **Mismatch** → treated as modified, overwrite skipped
 
-User library metadata: `~/.pointer/skills/.usage.json` (`agentCreated`, `pinned`, etc.).
+User library metadata: `{home}/.pointer/skills/.usage.json` (`agentCreated`, `pinned`, etc.; under the bound user home after session bind).
 
 ## First launch: external Skills probe
 

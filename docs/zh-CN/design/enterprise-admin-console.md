@@ -397,8 +397,9 @@ M2 需要「不同部门不同档位」时，改成多条 + `resource_grants`，
 档位改动同样参与 `model_catalog_hash`，员工下一轮对话生效。
 
 技能下发复用同一模式（M1）：`resources` 的 `skill` 行 + `dir_hash` → 员工端拉取 zip →
-落到 `{data_dir}/org-skills/` → `SkillProvenanceKind` 增加 `Org` 变体
-（现有只有 `System` / `User` / `External`，见 `crates/pointer-core/src/skills/provenance.rs:17-31`）。
+先写入宿主控制面缓存 `{app_data}/org-skills/`，再物化到该用户
+`home/.pointer/skills/org/`（容器不挂缓存卷，经 home 可见）→ provenance `Org`
+（见 `crates/pointer-core/src/skills/org_sync.rs` / `provenance.rs`）。
 
 ## 8. 接口
 
@@ -630,11 +631,11 @@ MySQL → `VARCHAR(n)`，SQLite / PostgreSQL → `TEXT`（不引入长度上限�
 | 审计流水 | 完成 | `GET /api/admin/audit` |
 | 前端工程 `admin/web/` | **完成**（6 页，hash 路由，产物由进程托管） | `npm run build` → `admin/web/dist` |
 | 技能 zip 版本下发（控制面侧） | **完成**：上传/发布/下载 + 路径穿越校验 | `POST /api/admin/resources/:id/versions`、`GET /auth/partner/skills` |
-| 技能 zip 版本下发（客户端侧 `org-skills`） | **完成**：目录 + provenance `org` + 后台同步 | `crates/pointer-core/src/skills/org_sync.rs` |
+| 技能 zip 版本下发（客户端侧） | **完成**：cache `{app_data}/org-skills` → 物化 `home/.../skills/org` + provenance `org` + 后台同步 | `crates/pointer-core/src/skills/org_sync.rs` |
 | 按角色下发档位 | **完成**：多条档位映射按「用户直授 > 角色 > 全员」取一条 | `admin/src/credentials.rs` |
 | 配额拦截 | **完成**：`over_action=block` 超限 → `token_quota_exhausted=true`，客户端 `ensure_llm_allowed` 已有 gate | `admin/src/oauth/partner.rs` |
 | 插件包下发（控制面侧） | **完成**：插件资源可传版本 + `GET /auth/partner/plugins` | `admin/src/oauth/partner.rs` |
-| 插件包下发（客户端侧） | **完成**：按 `pluginId` 落盘 `~/.pointer/plugins`，只下发不激活 | `crates/pointer-core/src/skills/org_sync.rs` |
+| 插件包下发（客户端侧） | **完成**：cache `{app_data}/org-plugins` → 物化 `home/.../plugins/org`（按 `pluginId`），只下发不激活 | `crates/pointer-core/src/skills/org_sync.rs` |
 
 已知取舍：
 
@@ -672,7 +673,8 @@ MySQL → `VARCHAR(n)`，SQLite / PostgreSQL → `TEXT`（不引入长度上限�
 - **下发是客户端拉取（pull），不是服务端推送**：没有 webhook、没有长连接。
   客户端启动后 15 秒拉一次，之后每 6 小时一次；管理员发布新版本后，
   员工端最长等 6 小时（或重启客户端）才看到。暂无「立即同步」入口（用户已接受该频率）。
-- **插件下发只落盘、不激活**：文件进 `~/.pointer/plugins`，是否启用仍走 `plugins/activation.rs`
+- **插件下发只落盘、不激活**：文件进该用户 `home/.pointer/plugins/org/`（先经
+  `{app_data}/org-plugins` 缓存），是否启用仍走 `plugins/activation.rs`
   的既有流程。理由：插件带工具、hooks、MCP，「下发即激活」等于把执行能力直接塞给客户端。
 - **插件资源必须带 `pluginId`**（payload 里 `pluginId` / `plugin_id` 均可）。缺了客户端直接拒绝下发，
   因为 `import_plugin_zip` 按插件自身 id 建目录，slug 对不上就无法判断目录归属、也无法安全覆盖/删除。

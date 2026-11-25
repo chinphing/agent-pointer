@@ -165,7 +165,7 @@ Client 与 Web 走同一套 `pointer-core` 逻辑。
 
 会话运行时只扫描该用户 `home/.pointer/skills`、`plugins`、`agents` 下的子目录。不再把下面这些当作会话根：进程的 `~/.pointer`、`POINTER_HOME`、`POINTER_SKILLS_DIR`、`{系统目录}/org-skills`、`{系统目录}/skills`、进程用户的 `~/.agents`。这些环境变量可以继续给测试和安装布局使用，会话绑定之后忽略它们。
 
-组织下发先写入宿主控制面缓存 `{app_data}/org-skills` / `{app_data}/org-plugins`，再物化到该用户的 `home/.pointer/skills/org/` 与 `home/.pointer/plugins/org/`，不另挂只读目录。会话只扫用户树；Local 与容器相对布局相同。策展、归档不清理 org 桶。
+组织下发先写入宿主控制面缓存 `{app_data}/org-skills` / `{app_data}/org-plugins`，再物化到该用户的 `home/.pointer/skills/org/` 与 `home/.pointer/plugins/org/`，不另挂只读目录。触发点：控制面 sync 成功后、设置页绑定用户环境时、以及本地 `open_local` / `materialize_env`、Docker / remote 建会话规格之前（best-effort，幂等）。会话只扫用户树；Local 与容器相对布局相同。策展、归档不清理 org 桶。
 
 `AGENTS.md` 的全局文件是该用户 `home_root` 下的 `.pointer/AGENTS.md`，经环境读取。沿工作区向上的链条停在 `data_root` 或 `home_root`，不走到宿主的 git 根。
 

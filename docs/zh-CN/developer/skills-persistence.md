@@ -8,10 +8,10 @@
 |------|------|------|----------|
 | **用户库** | `{home}/.pointer/skills/user/`（沙箱 guest：`/home/pointer/.pointer/skills/user/`） | `skill_import`、外部一键导入、coder 子 agent 编辑；可「技能目录」建项目打开 | **`run_subagent` → coder**（`file_*`）；**`skill_import`** 仅安装 |
 | **企业库** | `{home}/.pointer/skills/org/`（控制面缓存：`{app_data}/org-skills/`，不挂进容器） | 控制面 sync 后物化到用户树 | ❌（策略只读） |
-| **兼容库** | `~/.agents/skills/` | Codex / Agent 标准目录（只读加载） | ❌（`skill_import` 复制到用户库后可由 coder 改） |
-| **系统库** | `{data_dir}/PointerApp/skills/` | 应用内置 bundled 同步 | ❌（`.bundled_manifest` 保护） |
+| **系统库** | `{home}/.pointer/skills/system/`（容器另将 `{app_data}/skills` `:ro` 叠挂到同路径） | 安装树拷贝 / 只读叠挂 | ❌ |
+| **兼容库** | `~/.agents/skills/` | 仅未绑定会话时的探测/导入源；**绑定后不是会话根** | ❌（`skill_import` 复制到用户库后可由 coder 改） |
 
-运行时加载顺序：**用户库** → **`~/.agents/skills`** → **系统库**；同名 id 以先扫描到的为准。
+绑定会话后的扫描顺序：`skills/user` → `skills/org` → `skills/system`（见 `skill_roots`）；同名 id 以先扫描到的为准。企业插件对称：`{app_data}/org-plugins/` → `{home}/.pointer/plugins/org/`。
 
 系统库同步规则（与 Hermes 同型）：
 
@@ -19,7 +19,7 @@
 - 本地 hash 与 manifest **一致** → 可拉取新版本
 - **不一致** → 视为已修改，跳过覆盖
 
-用户库元数据：`~/.pointer/skills/.usage.json`（`agentCreated`、`pinned` 等）。
+用户库元数据：`{home}/.pointer/skills/.usage.json`（`agentCreated`、`pinned` 等；绑定会话后相对用户 home）。
 
 ## 首次启动：外部 Skills 探测
 

@@ -47,7 +47,7 @@
 - `plugins/mod.rs` 的 `user_plugins_dir` 改为该用户的 `home/.pointer/plugins`。`discover_plugin_dirs` 在已有用户环境时只扫这个目录。进程启动、尚未知道用户时不从操作系统家目录加载插件。
 - `agents/mod.rs` 的 `agent_roots` 只返回该用户 `home/.pointer/agents`。不再读进程用户的 `~/.agents` 和系统目录下的 `agents/`。
 - `plugins/agents_md.rs`：全局文件改为该用户 `home_root` 下的 `.pointer/AGENTS.md`，经环境读取。向上查找停在两个根。
-- `skills/org_sync.rs`、`skills/curator.rs`：组织技能和策展写入该用户的 `skills/org` 或用户拷贝，不再读写 `{系统目录}/org-skills` 作为会话根。
+- `skills/org_sync.rs`、`skills/curator.rs`：组织包先写 `{app_data}/org-skills|org-plugins` 缓存，再物化到该用户 `skills/org` / `plugins/org`；缓存不是会话根，也不挂进容器。
 - `chat_service/app_state.rs` 里按进程插件目录导入的调用改为当前用户的插件目录。
 
 完成标准：

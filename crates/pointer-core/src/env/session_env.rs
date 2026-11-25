@@ -579,12 +579,33 @@ fn remember_execution_context(
 
 /// 解析结果 → 真正要绑的环境。`None`（local 档位）绑一个工作区为 `fallback`
 /// 的 `LocalEnv` 并记进 [`local_cache`]，这样工具线程（`bind_cached`）能重放。
+fn materialize_org_packages_best_effort(session_user_id: &str) {
+    let uid = session_user_id.trim();
+    if uid.is_empty() {
+        return;
+    }
+    for kind in [
+        crate::skills::org_sync::PackageKind::Skill,
+        crate::skills::org_sync::PackageKind::Plugin,
+    ] {
+        if let Err(err) = crate::skills::org_sync::materialize_org_for_user(uid, kind) {
+            log::warn!(
+                "session_env: org materialize kind={} user={}: {err:#}",
+                kind.segment(),
+                crate::user_key::user_key(uid)
+            );
+        }
+    }
+}
+
 fn materialize_env(
     conversation_id: &str,
     session_user_id: &str,
     resolved: Option<Arc<dyn Environment>>,
     fallback: &Path,
 ) -> Result<SessionEnv> {
+    // Bring control-plane org cache into this user's home before tools scan skills/plugins.
+    materialize_org_packages_best_effort(session_user_id);
     let session = match resolved {
         Some(env) => SessionEnv::wrap(session_user_id, conversation_id, env)?,
         None => {
@@ -1081,6 +1102,8 @@ fn docker_spec_for(
 ) -> Result<crate::env::docker::DockerSpec> {
     let users_root = users_root_for_cfg(cfg)?;
     crate::user_data_paths::ensure_user_layout_at(&users_root, session_user_id, conversation_id)?;
+    // Before the container mounts home, copy org cache into this user's tree.
+    materialize_org_packages_best_effort(session_user_id);
     let mounts = MountPlan::for_session_with_plugins(
         &users_root,
         session_user_id,
@@ -1317,6 +1340,7 @@ fn acquire_remote(
         None => crate::user_data_paths::users_root()?,
     };
     crate::user_data_paths::ensure_user_layout_at(&users_root, session_user_id, conversation_id)?;
+    materialize_org_packages_best_effort(session_user_id);
     let mounts = MountPlan::for_session_with_plugins(
         &users_root,
         session_user_id,

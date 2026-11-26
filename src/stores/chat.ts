@@ -72,7 +72,14 @@ import {
   messagesForPersistAppend,
   persistedCandidateMessageIds
 } from '../lib/chatDispatchHistory'
-import { hasActiveTurn, peekActiveTurn, recordTurnDone, recordTurnStart } from '../lib/turnElapsed'
+import {
+  ensureActiveTurnTiming,
+  hasActiveTurn,
+  peekActiveTurn,
+  recordTurnDone,
+  recordTurnStart
+} from '../lib/turnElapsed'
+import { isRealUserTaskMessage } from '../lib/threadLayoutGlue'
 import {
   clearAllTurnExpandUiState,
   clearTurnExpandUiState
@@ -1251,11 +1258,16 @@ export const useChatStore = defineStore('chat', () => {
       }
 
       for (const convId of activeIds) {
-        if (isConversationGenerating(convId)) continue
+        const conv = conversations.value.find(c => c.id === convId)
+        if (isConversationGenerating(convId)) {
+          if (conv) ensureLiveTurnTiming(conv)
+          continue
+        }
         patchRunState(convId, {
           generating: true,
           activeMessageId: runStateFor(convId).activeMessageId,
         })
+        if (conv) ensureLiveTurnTiming(conv)
         console.info('[chat] syncRunStateFromDispatcherQueue: active', convId)
       }
 
@@ -1303,10 +1315,22 @@ export const useChatStore = defineStore('chat', () => {
 
   /**
    * Reconcile run flags with the dispatcher.
-   * Message catch-up (`force` hydrate) only when SSE actually dropped / lagged.
+   * Message catch-up (`force` hydrate) when SSE dropped / lagged, or when the
+   * tab returns / network recovers while the current turn is still generating
+   * (browser may keep a half-open stream without firing onGap).
    */
   function resyncAfterStreamGap(reason: string) {
-    const mode = streamGapNeedsMessageCatchUp(reason) ? 'catch_up' : 'flags'
+    let mode: 'flags' | 'catch_up' = streamGapNeedsMessageCatchUp(reason)
+      ? 'catch_up'
+      : 'flags'
+    if (
+      mode === 'flags'
+      && (reason === 'visibility' || reason === 'online')
+      && currentId.value
+      && isConversationGenerating(currentId.value)
+    ) {
+      mode = 'catch_up'
+    }
     console.info('[chat] resyncAfterStreamGap', reason, mode)
     if (streamGapResyncTimer != null) {
       window.clearTimeout(streamGapResyncTimer)
@@ -1320,7 +1344,8 @@ export const useChatStore = defineStore('chat', () => {
   function wireStreamGapRecovery() {
     if (streamGapWired || typeof window === 'undefined') return
     streamGapWired = true
-    // Online / visibility: fix stuck stop button only — do not re-fetch messages.
+    // Online / visibility: always reconcile flags; catch_up when current turn
+    // is still generating (see resyncAfterStreamGap).
     window.addEventListener('online', () => resyncAfterStreamGap('online'))
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
@@ -1329,12 +1354,32 @@ export const useChatStore = defineStore('chat', () => {
     })
   }
 
+  /**
+   * Re-arm the collapse-chip live clock after refresh / SSE restore / conversation
+   * switch. `recordTurnStart` only runs on dispatch, so without this the「工作」
+   * label falls back to a static createdAt span and appears frozen.
+   */
+  function ensureLiveTurnTiming(conv: Conversation) {
+    for (let i = conv.messages.length - 1; i >= 0; i--) {
+      const msg = conv.messages[i]
+      if (!msg || msg.role !== 'user' || !isRealUserTaskMessage(msg)) continue
+      ensureActiveTurnTiming(conv.id, msg.id, msg.createdAt)
+      return
+    }
+  }
+
   /** Restore run UI when switching back to a conversation still streaming in the background. */
   function reconcileRunStateForConversation(conversationId: string) {
     const convId = conversationId.trim()
-    if (!convId || isConversationGenerating(convId)) return
+    if (!convId) return
     const conv = conversations.value.find(c => c.id === convId)
     if (!conv) return
+    // Already flagged generating (e.g. after SSE restore): still re-arm the
+    // collapse-chip clock — memory timing does not survive a full page reload.
+    if (isConversationGenerating(convId)) {
+      ensureLiveTurnTiming(conv)
+      return
+    }
     for (let i = conv.messages.length - 1; i >= 0; i--) {
       const msg = conv.messages[i]
       if (msg.role !== 'assistant') continue
@@ -1345,6 +1390,7 @@ export const useChatStore = defineStore('chat', () => {
           msg.status = 'streaming'
         }
         patchRunState(convId, { generating: true, activeMessageId: msg.id })
+        ensureLiveTurnTiming(conv)
         console.info('[chat] reconcileRunState: restored generating', convId, msg.id)
         return
       }
@@ -1603,6 +1649,11 @@ export const useChatStore = defineStore('chat', () => {
       await ensureConversationProjectLoaded(bootConv)
       await syncRunStateFromDispatcherQueue()
       await ensureMessagesLoaded(bootConv.id)
+      // Full reload does not emit SSE onGap on the first open; if a turn is still
+      // running, force one catch_up so DB writes during unload/handshake land.
+      if (isConversationGenerating(bootConv.id)) {
+        void syncRunStateFromDispatcherQueue('catch_up')
+      }
       loadActiveComposerDraft(currentId.value)
     }
 
@@ -1841,11 +1892,15 @@ export const useChatStore = defineStore('chat', () => {
     const existing = messageHydrationPromises.get(convId)
     if (existing) {
       if (!options?.force) return existing
-      const aroundOk = await existing
-      // Around hydrate shares this map; after it lands we may still be in a
-      // hole window and must continue to the real tail.
-      if (!messagePageState(convId)?.hasMoreNewer) return aroundOk
-      console.info('[chat] ensureMessagesLoaded: force tail after around hydrate', convId)
+      // Wait out the in-flight load, then always start a fresh force fetch.
+      // Returning the raced snapshot here dropped SSE catch_up / boot reloads
+      // when another hydrate was already running (common right after refresh).
+      await existing
+      if (messagePageState(convId)?.hasMoreNewer) {
+        console.info('[chat] ensureMessagesLoaded: force tail after around hydrate', convId)
+      } else {
+        console.info('[chat] ensureMessagesLoaded: force refetch after in-flight hydrate', convId)
+      }
     }
 
     const hydration = (async (): Promise<boolean> => {

@@ -67,6 +67,33 @@ export function recordTurnStart(conversationId: string, turnId: string, startedA
   memoryState.active[conversationId] = { turnId, startedAt }
 }
 
+/**
+ * Re-arm in-memory live timing when the UI restores a still-running turn
+ * (page refresh, SSE gap, conversation switch) without going through
+ * `dispatchChatTurn`. No-op when this turn is already the active one.
+ *
+ * Prefer the user message `createdAt` as `startedAt` so the chip continues from
+ * wall-clock elapsed instead of resetting to 0s.
+ */
+export function ensureActiveTurnTiming(
+  conversationId: string,
+  turnId: string,
+  startedAt = Date.now()
+): void {
+  const id = conversationId.trim()
+  const tid = turnId.trim()
+  if (!id || !tid) return
+  const active = memoryState.active[id]
+  if (
+    active
+    && active.turnId === tid
+    && Number.isFinite(active.startedAt)
+  ) {
+    return
+  }
+  recordTurnStart(id, tid, startedAt)
+}
+
 /** True while a turn is open for this conversation (survives UI generating being cleared early). */
 export function hasActiveTurn(conversationId: string): boolean {
   return peekActiveTurn(conversationId) != null

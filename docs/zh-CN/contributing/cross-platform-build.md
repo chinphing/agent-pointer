@@ -199,6 +199,7 @@ npm run tauri:dev
 npm run icons
 npm run build:macos              # 不签名（本机 CPU 架构，与之前一致）
 npm run build:macos:universal    # 不签名，Universal Binary（Intel + Apple Silicon）
+npm run build:macos:aarch64      # 不签名，纯 Apple Silicon（aarch64）
 npm run build:macos:sign-only    # Universal + 仅签名，不公证（签名打包默认）
 npm run build:macos:signed       # Universal + Developer ID 签名 + 公证
 ```
@@ -211,25 +212,30 @@ npm run signing:macos:setup
 
 # 签名打包默认 Universal Binary（Intel + Apple Silicon）
 npm run build:macos:signed
+
+# 纯 arm64 签名包（体积更小，仅 Apple Silicon）
+MACOS_BUILD_ARCH=aarch64 npm run build:macos:signed
 ```
 
 详见 [`signing/macos/README.md`](../../../signing/macos/README.md)。  
 `signing.env`、`*.p12` 已 gitignore，勿提交仓库。
 
-签名 Universal 构建需 Rust 双架构 target（`build:macos:sign-only` / `build:macos:signed` 会自动 `rustup target add`）。不签名 Universal 需手动：
+签名 Universal 构建需 Rust 双架构 target（`build:macos:sign-only` / `build:macos:signed` 会自动 `rustup target add`）。不签名 Universal / aarch64 需手动：
 
 ```bash
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm run build:macos:universal
+npm run build:macos:aarch64
 ```
 
 **产物目录：**
 
 ```text
-target/release/bundle/                    # build:macos（本机架构）
-target/universal-apple-darwin/release/bundle/   # 签名打包 / build:macos:universal
+target/release/bundle/                          # build:macos（本机架构）
+target/universal-apple-darwin/release/bundle/   # build:macos:universal / 默认签名打包
+target/aarch64-apple-darwin/release/bundle/     # build:macos:aarch64 / MACOS_BUILD_ARCH=aarch64
 ├── macos/             # *.app
-└── dmg/               # Pointer_*_<arch>.dmg 或 Pointer_*_universal.dmg
+└── dmg/               # Pointer_*_aarch64.dmg 或 Pointer_*_universal.dmg
 ```
 
 ### 电脑操控权限
@@ -625,7 +631,7 @@ npm run icons
 | Runner | 产物 |
 |--------|------|
 | `windows-latest` | 社区版和官方版 Windows 客户端，两种 server zip |
-| `macos-latest` | 社区版和官方版 Universal macOS 客户端，两种 server zip |
+| `macos-latest` | 社区版和官方版 Universal + 纯 aarch64 macOS 客户端，两种 server zip |
 | `ubuntu-24.04` | 社区版和官方版 Linux deb + AppImage，两种 server zip + deb |
 
 **触发方式：**

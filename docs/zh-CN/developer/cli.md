@@ -96,6 +96,7 @@ pointer-server --machine-id        # 只要 fp1:… token
 | `tauri:build` | `node scripts/tauri-build.mjs` | 跨平台桌面打包（含签名私钥、Linux 特例） |
 | `build:windows` / `build:macos` / `build:linux` | `npm run tauri:build` | 平台别名 |
 | `build:macos:universal` | `… --target universal-apple-darwin` | 通用二进制 |
+| `build:macos:aarch64` | `… --target aarch64-apple-darwin` | 纯 Apple Silicon |
 | `build:macos:signed` / `build:macos:sign-only` | `node scripts/macos-signed-build.mjs` | 读 `signing/macos/signing.env` 做签名（+ 公证） |
 | `signing:macos:setup` | `node scripts/macos-signing-setup.mjs` | 交互式生成签名配置 |
 | `build:linux:appimage` | `… --bundles appimage` | 只出 AppImage |

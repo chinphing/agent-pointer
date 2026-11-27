@@ -93,7 +93,7 @@ Each platform builds four artifacts: the community client, the official client, 
 | Runner | Extra client arguments | Artifacts |
 |--------|----------|------|
 | `windows-latest` | — | Client MSI / NSIS, server zip |
-| `macos-latest` | `--target universal-apple-darwin` | Universal macOS client, server zip |
+| `macos-latest` | `--target universal-apple-darwin`, plus `--target aarch64-apple-darwin` | Universal + pure aarch64 macOS clients, server zip |
 | `ubuntu-24.04` | — | Client deb + AppImage, server zip + deb |
 
 Steps: checkout → Node 20 → Rust stable (two extra targets on macOS) → (install system dependencies on Linux) → **`npm install`** → `npm run icons` → `npm run tauri:build` / `npm run server:build` for the four packages → rename → upload a **Draft** Release.

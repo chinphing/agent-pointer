@@ -15,6 +15,9 @@ npm run build:macos:signed
 
 # 或：Universal + 仅签名，不公证（内测 / 本机分发）
 npm run build:macos:sign-only
+
+# 纯 Apple Silicon（体积更小）
+MACOS_BUILD_ARCH=aarch64 npm run build:macos:signed
 ```
 
 **签名打包**（`sign-only` / `signed`）默认 Universal，产物：
@@ -24,8 +27,14 @@ target/universal-apple-darwin/release/bundle/macos/*.app
 target/universal-apple-darwin/release/bundle/dmg/Pointer_*_universal.dmg
 ```
 
-不签名 `npm run build:macos` 仍为本机 CPU 架构，产物在 `target/release/bundle/`。
+`MACOS_BUILD_ARCH=aarch64` 时产物在：
 
+```text
+target/aarch64-apple-darwin/release/bundle/macos/*.app
+target/aarch64-apple-darwin/release/bundle/dmg/Pointer_*_aarch64.dmg
+```
+
+不签名：`npm run build:macos` 为本机架构；`npm run build:macos:aarch64` 为纯 arm64。
 ## 手动编辑配置
 
 ```bash
@@ -44,7 +53,7 @@ npm run build:macos:signed
 | `APPLE_TEAM_ID` | 10 位 Team ID（公证必填；仅签名可留空） |
 | `APPLE_ID` | Apple 账号邮箱（仅 `build:macos:signed` 需要） |
 | `APPLE_PASSWORD` | [App 专用密码](https://support.apple.com/zh-cn/HT204397)（仅公证需要） |
-| `MACOS_BUILD_ARCH` | 签名打包默认 `universal`（Intel + Apple Silicon）；`native` = 仅本机 CPU |
+| `MACOS_BUILD_ARCH` | 签名打包默认 `universal`（Intel + Apple Silicon）；`aarch64` / `arm64` = 纯 Apple Silicon；`native` = 本机 CPU |
 
 也可改用 App Store Connect API Key（见 `signing.env.example` 注释）。
 
@@ -54,8 +63,10 @@ npm run build:macos:signed
 |------|------|
 | `npm run build:macos` | 不签名，本机 CPU 架构 |
 | `npm run build:macos:universal` | 不签名，Universal Binary |
+| `npm run build:macos:aarch64` | 不签名，纯 Apple Silicon |
 | `npm run build:macos:sign-only` | **Universal + 仅签名**，不公证（默认） |
 | `npm run build:macos:signed` | **Universal + 签名 + 公证** |
+| `MACOS_BUILD_ARCH=aarch64 npm run build:macos:signed` | **纯 aarch64 + 签名 + 公证** |
 | `npm run build:macos:sign-only -- --icons` | 打包前重新生成图标 |
 | `npm run build:macos:signed -- --bundles dmg` | 仅打 DMG |
 | `npm run build:macos:signed -- --icons` | 打包前重新生成图标 |

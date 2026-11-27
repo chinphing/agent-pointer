@@ -96,6 +96,7 @@ pointer-server auth doctor --exchange           # also send one fake-code token 
 | `tauri:build` | `node scripts/tauri-build.mjs` | cross-platform desktop packaging (including the signing private key and the Linux special cases) |
 | `build:windows` / `build:macos` / `build:linux` | `npm run tauri:build` | platform aliases |
 | `build:macos:universal` | `… --target universal-apple-darwin` | universal binary |
+| `build:macos:aarch64` | `… --target aarch64-apple-darwin` | Apple Silicon only |
 | `build:macos:signed` / `build:macos:sign-only` | `node scripts/macos-signed-build.mjs` | reads `signing/macos/signing.env` and signs (+ notarizes) |
 | `signing:macos:setup` | `node scripts/macos-signing-setup.mjs` | interactively generate the signing configuration |
 | `build:linux:appimage` | `… --bundles appimage` | AppImage only |

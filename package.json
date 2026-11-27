@@ -51,6 +51,7 @@
     "build:macos:signed": "node scripts/macos-signed-build.mjs",
     "build:macos:sign-only": "node scripts/macos-signed-build.mjs --sign-only",
     "build:macos:universal": "node scripts/tauri-build.mjs --target universal-apple-darwin",
+    "build:macos:aarch64": "node scripts/tauri-build.mjs --target aarch64-apple-darwin",
     "signing:macos:setup": "node scripts/macos-signing-setup.mjs",
     "build:linux": "node scripts/tauri-build.mjs",
     "build:linux:appimage": "node scripts/tauri-build.mjs --bundles appimage",

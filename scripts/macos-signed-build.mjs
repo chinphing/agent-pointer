@@ -44,24 +44,30 @@ function resolveBuildArch(fileEnv) {
 }
 
 function bundleRootForArch(arch) {
-  return path.join(
-    REPO_ROOT,
-    'target',
-    arch === 'universal' ? 'universal-apple-darwin/release/bundle' : 'release/bundle',
-  );
+  if (arch === 'universal') {
+    return path.join(REPO_ROOT, 'target', 'universal-apple-darwin/release/bundle')
+  }
+  if (arch === 'aarch64' || arch === 'arm64') {
+    return path.join(REPO_ROOT, 'target', 'aarch64-apple-darwin/release/bundle')
+  }
+  return path.join(REPO_ROOT, 'target', 'release/bundle')
 }
 
-function ensureUniversalRustTargets(env) {
+function ensureRustTargets(env, targets) {
   const result = spawnSync('rustup', ['target', 'list', '--installed'], {
     encoding: 'utf8',
     env,
   });
   const installed = result.stdout || '';
-  for (const target of ['aarch64-apple-darwin', 'x86_64-apple-darwin']) {
+  for (const target of targets) {
     if (installed.includes(target)) continue;
     console.log(`[macos-signed-build] Installing Rust target ${target}...`);
     run('rustup', ['target', 'add', target], env);
   }
+}
+
+function ensureUniversalRustTargets(env) {
+  ensureRustTargets(env, ['aarch64-apple-darwin', 'x86_64-apple-darwin']);
 }
 
 function main() {
@@ -84,8 +90,13 @@ function main() {
     if (arch === 'universal') {
       ensureUniversalRustTargets(env);
       tauriArgs.push('--target', 'universal-apple-darwin');
+    } else if (arch === 'aarch64' || arch === 'arm64') {
+      ensureRustTargets(env, ['aarch64-apple-darwin']);
+      tauriArgs.push('--target', 'aarch64-apple-darwin');
     } else if (arch !== 'native') {
-      throw new Error(`Invalid MACOS_BUILD_ARCH=${arch}; use universal or native`);
+      throw new Error(
+        `Invalid MACOS_BUILD_ARCH=${arch}; use universal, aarch64, or native`,
+      );
     }
     tauriArgs.push(...extraArgs);
 
@@ -103,12 +114,13 @@ function main() {
       console.log('[macos-signed-build] Team ID:', env.APPLE_TEAM_ID);
       console.log('[macos-signed-build] Notarize via:', env.APPLE_ID ? 'Apple ID' : 'API key');
     }
-    console.log(
-      '[macos-signed-build] Target:',
+    const targetLabel =
       arch === 'universal'
         ? 'universal-apple-darwin (Intel + Apple Silicon)'
-        : 'native (host CPU only)',
-    );
+        : arch === 'aarch64' || arch === 'arm64'
+          ? 'aarch64-apple-darwin (Apple Silicon only)'
+          : 'native (host CPU only)';
+    console.log('[macos-signed-build] Target:', targetLabel);
     if (signOnly) {
       console.log('[macos-signed-build] Notarization skipped — users may still see Gatekeeper warnings.\n');
     } else {

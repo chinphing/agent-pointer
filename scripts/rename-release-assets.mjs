@@ -73,6 +73,7 @@ export function serverDebBaseName(version, arch, env) {
 const SEARCH_ROOTS = [
   'target/release/bundle',
   'target/universal-apple-darwin/release/bundle',
+  'target/aarch64-apple-darwin/release/bundle',
   'target/release/pointer-server-bundle',
 ]
 

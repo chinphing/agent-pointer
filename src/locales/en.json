@@ -610,7 +610,8 @@
       "showSubAgentTrace": "Show sub-agent frames",
       "showChildBoards": "Show child task boards",
       "execution": "Execution",
-      "collapseProcess": "Collapse process by default"
+      "collapseProcess": "Collapse process by default",
+      "showTurnFileChanges": "Show turn file changes"
     },
     "notify": {
       "heading": "Notifications",

@@ -75,7 +75,7 @@ Seven blocks, all on one page you scroll down:
 
 | Block | What is in it |
 | --- | --- |
-| **Display** | Interface language (System / Chinese / English); tool call display: show sidecar tool calls, show non-sidecar tool calls, show tool call cards, show tool call results; agent output: show reasoning, show task board, show sub-agent frames, show child task boards; execution: collapse to status bar while running, collapse process by default |
+| **Display** | Interface language (System / Chinese / English); tool call display: show sidecar tool calls, show non-sidecar tool calls, show tool call cards, show tool call results; agent output: show reasoning, show task board, show sub-agent frames, show child task boards; execution: collapse process by default, show turn file changes (on by default) |
 | **Notifications** | Play sound on finish (a short chime when a chat turn ends) |
 | **Desktop automation** | Human-like mouse (curved path with micro-jitter; off is straight uniform motion), follow active display (primary by default, follows the display the window is on after opening apps) |
 | **Media generation** | Pick a model for image generation and one for video generation; the default entry shows "Platform default ({model})", and a changed one is marked "Overridden" |

@@ -512,6 +512,8 @@ function createSettingsDialogForm(deps: {
   const computerAutoSwitchMonitor = ref(true)
   const computerAutoCompact = ref(false)
   const collapseProcessByDefault = ref(false)
+  /** Default on — matches historical always-on ChangeSummary. */
+  const showTurnFileChanges = ref(true)
   const userCodingRules = ref('')
   const debugSaveComputerCaptures = ref(false)
   const theme = ref<ThemePreference>('system')
@@ -718,6 +720,7 @@ function createSettingsDialogForm(deps: {
   computerAutoSwitchMonitor.value = s.settings.computerAutoSwitchMonitor !== false
   computerAutoCompact.value = s.userSettings.computerAutoCompact === true
   collapseProcessByDefault.value = s.userSettings.collapseProcessByDefault === true
+  showTurnFileChanges.value = s.userSettings.showTurnFileChanges !== false
   userCodingRules.value = s.userSettings.userCodingRules ?? ''
   debugSaveComputerCaptures.value = s.settings.debugSaveComputerCaptures === true
   theme.value = (s.settings.theme as ThemePreference) || 'system'
@@ -952,6 +955,7 @@ function createSettingsDialogForm(deps: {
   return {
     computerAutoCompact: computerAutoCompact.value,
     collapseProcessByDefault: collapseProcessByDefault.value,
+    showTurnFileChanges: showTurnFileChanges.value,
     userCodingRules: userCodingRules.value.trim(),
     toolApprovalMode: toolApprovalMode.value,
     computerHumanLike: computerHumanLike.value,
@@ -1035,6 +1039,7 @@ function createSettingsDialogForm(deps: {
     s.settings.agentUiOverrides = { ...payload.agentUiOverrides }
     s.userSettings.computerAutoCompact = payload.computerAutoCompact
     s.userSettings.collapseProcessByDefault = payload.collapseProcessByDefault
+    s.userSettings.showTurnFileChanges = payload.showTurnFileChanges
     s.userSettings.userCodingRules = payload.userCodingRules
     s.userSettings.toolApprovalMode = payload.toolApprovalMode
     s.userSettings.agentPerformanceModes = { ...payload.agentPerformanceModes }
@@ -1156,6 +1161,7 @@ function createSettingsDialogForm(deps: {
       computerAutoSwitchMonitor,
       computerAutoCompact,
       collapseProcessByDefault,
+      showTurnFileChanges,
       userCodingRules,
       rawContentViewEnabled,
       taskBoardShowChildBoards,
@@ -1227,6 +1233,7 @@ function createSettingsDialogForm(deps: {
     computerAutoSwitchMonitor,
     computerAutoCompact,
     collapseProcessByDefault,
+    showTurnFileChanges,
     userCodingRules,
     theme,
     debugMenusEnabled,

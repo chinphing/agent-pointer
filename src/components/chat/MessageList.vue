@@ -2474,7 +2474,9 @@ function rowMemoDeps(row: {
     showElapsed,
     // Only read the 1 Hz clock when the chip is actually on screen.
     elapsedLabel: showElapsed ? turnElapsedLabel(turn.id) : '',
-    files: turnFileChanges.value.get(turn.id) ?? null,
+    files: settings.userSettings.showTurnFileChanges !== false
+      ? (turnFileChanges.value.get(turn.id) ?? null)
+      : null,
     changeSummaryExpanded: changeSummaryExpanded(turn.id),
     spawnPlan: turnSpawnPlans.value.get(turn.id) ?? null,
     searchMatchIds: props.searchMatchIds,
@@ -2860,7 +2862,7 @@ function entrySpacing(
           </div>
         </template>
         <div
-          v-if="turnFileChanges?.get(row.turn.id)?.length"
+          v-if="settings.userSettings.showTurnFileChanges !== false && turnFileChanges?.get(row.turn.id)?.length"
           class="mt-1.5 min-w-0 max-w-full px-3"
         >
           <ChangeSummary

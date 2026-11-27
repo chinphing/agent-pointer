@@ -45,6 +45,7 @@ const {
   setDisplayUi,
   computerAutoCompact,
   collapseProcessByDefault,
+  showTurnFileChanges,
   taskBoardShowChildBoards,
   computerHumanLike,
   computerAutoSwitchMonitor,
@@ -327,6 +328,13 @@ async function onPlaySoundToggle(checked: boolean) {
             <h4 class="text-[12px] font-medium text-foreground">{{ t('settings.display.collapseProcess') }}</h4>
             <label class="relative inline-flex items-center cursor-pointer shrink-0">
               <input v-model="collapseProcessByDefault" type="checkbox" class="sr-only peer" />
+              <div class="settings-toggle-track" />
+            </label>
+          </div>
+          <div class="flex items-center justify-between gap-3">
+            <h4 class="text-[12px] font-medium text-foreground">{{ t('settings.display.showTurnFileChanges') }}</h4>
+            <label class="relative inline-flex items-center cursor-pointer shrink-0">
+              <input v-model="showTurnFileChanges" type="checkbox" class="sr-only peer" />
               <div class="settings-toggle-track" />
             </label>
           </div>

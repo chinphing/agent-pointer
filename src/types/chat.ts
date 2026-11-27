@@ -670,6 +670,11 @@ export interface UserSettings {
   mediaOss?: MediaOssConfig
   /** Collapse intermediate process entries by default; only show final output for completed turns. */
   collapseProcessByDefault?: boolean
+  /**
+   * Show the per-turn file-change summary under the chat turn (default true).
+   * Does not affect the workspace「变更文件」tab.
+   */
+  showTurnFileChanges?: boolean
   // --- Model-service config (user-owned; persisted in user_settings.json) ---
   providers?: ProviderConfig[]
   activeProviderId?: string

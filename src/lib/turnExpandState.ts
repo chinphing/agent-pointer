@@ -14,6 +14,16 @@
  * (`shouldAutoExpandTurn` / change-summary heuristics) is recomputed.
  */
 
+import {
+  dropLegacyUnscopedKey,
+  getUserStorageScope,
+  normalizeUserStorageScope,
+  onUserStorageScopeChange,
+  resetUserStorageScopeForTests,
+  setUserStorageScope,
+  userStorageKey
+} from './userStorageScope'
+
 export type TurnExpandUiState = {
   expandedTurnIds: ReadonlySet<string>
   manuallyCollapsedTurnIds: ReadonlySet<string>
@@ -61,10 +71,12 @@ const STORAGE_KEY_PREFIX = 'pointer.chat.turn-expand.v1'
 /** Soft cap so long-lived browsers do not grow unbounded. */
 const MAX_CONVERSATIONS = 80
 
-const ANON_SCOPE = 'anon'
-
 const byConversation = new Map<string, MutableTurnExpandUiState>()
-let activeScope = ANON_SCOPE
+
+// 换账号 / 登出时丢掉上一个账号的内存缓存；磁盘桶各自保留，下次登录还能读回。
+onUserStorageScopeChange(() => {
+  byConversation.clear()
+})
 
 /**
  * Conversations whose expand/collapse state is retained. Read-only: eviction
@@ -120,34 +132,28 @@ export function isEmptyTurnExpandUiState(state: TurnExpandUiState): boolean {
   )
 }
 
-/** Normalize platform user id into a localStorage-safe scope segment. */
-export function normalizeTurnExpandStorageScope(userId: string | null | undefined): string {
-  const id = userId?.trim()
-  if (!id) return ANON_SCOPE
-  return id.replace(/[^\w.@+-]/g, '_').slice(0, 200) || ANON_SCOPE
-}
+/**
+ * Normalize platform user id into a localStorage-safe scope segment.
+ * 与其它按账号隔离的 UI 偏好共用同一套规范化（见 `lib/userStorageScope`）。
+ */
+export const normalizeTurnExpandStorageScope = normalizeUserStorageScope
 
-export function turnExpandStorageKey(scope: string = activeScope): string {
-  return `${STORAGE_KEY_PREFIX}::${scope}`
+export function turnExpandStorageKey(scope: string = getUserStorageScope()): string {
+  return userStorageKey(STORAGE_KEY_PREFIX, scope)
 }
 
 export function getTurnExpandStorageScope(): string {
-  return activeScope
+  return getUserStorageScope()
 }
 
 /**
  * Bind expand prefs to the logged-in platform user (or anon when logged out).
- * Swapping scope clears the in-memory cache so another account cannot see
- * the previous user's overrides in this tab.
+ * 换作用域时由 `onUserStorageScopeChange` 清空内存缓存，另一个账号在本标签页里
+ * 看不到上一个账号的展开状态。
  */
 export function setTurnExpandStorageScope(userId: string | null | undefined): void {
-  const next = normalizeTurnExpandStorageScope(userId)
-  if (next === activeScope) {
-    dropLegacyBlobIfNeeded()
-    return
-  }
-  byConversation.clear()
-  activeScope = next
+  setUserStorageScope(userId)
+  // 即使作用域没变也要清一次：登录态刷新前可能残留改造前的旧 key。
   dropLegacyBlobIfNeeded()
 }
 
@@ -229,15 +235,7 @@ function writeBlob(blob: StoredBlob): void {
  * which `readBlobForKey` now refuses, so there is nothing to migrate: drop it.
  */
 function dropLegacyBlobIfNeeded(): void {
-  if (typeof localStorage === 'undefined') return
-  try {
-    if (localStorage.getItem(TURN_EXPAND_LEGACY_STORAGE_KEY) != null) {
-      localStorage.removeItem(TURN_EXPAND_LEGACY_STORAGE_KEY)
-      console.info('[turnExpandState] dropped legacy v1 expand prefs')
-    }
-  } catch (err) {
-    console.warn('[turnExpandState] legacy cleanup failed', err)
-  }
+  dropLegacyUnscopedKey(TURN_EXPAND_LEGACY_STORAGE_KEY, 'turnExpandState')
 }
 
 function evictLru(blob: StoredBlob, keepId?: string): void {
@@ -312,8 +310,10 @@ export function clearAllTurnExpandUiState(): void {
 
 /** Test helper: wipe every expand storage key (legacy + scoped) and reset scope. */
 export function resetTurnExpandUiStateForTests(): void {
+  // 作用域是共享的，复位时要通知别的模块一起回到 anon，否则后续用例会读到上一个用例的桶。
+  setUserStorageScope(null)
+  resetUserStorageScopeForTests()
   byConversation.clear()
-  activeScope = ANON_SCOPE
   if (typeof localStorage === 'undefined') return
   try {
     const keys: string[] = []

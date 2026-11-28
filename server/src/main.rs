@@ -4914,6 +4914,9 @@ async fn chat_stream(
     require_platform_access(&state)?;
     require_conversation_access(&state, &conversation_id)?;
     let viewer_uid = platform_session_user_id(&state);
+    // 管理员可以代看任意会话（`require_conversation_access` 已放行），SSE 也要跟着放行，
+    // 否则界面收不到该会话的实时帧。普通用户仍然按 owner 过滤。
+    let viewer_is_admin = state.core.is_admin_session();
     let mut rx = state.events.subscribe();
     let sse_padding_enabled = pointer_core::server_config::sse_padding_enabled();
     let sse_padding_bytes = pointer_core::server_config::sse_padding_bytes();
@@ -4932,6 +4935,7 @@ async fn chat_stream(
                     let belongs = pointer_core::stream_broadcast::sse_subscription_matches(
                         &conversation_id,
                         &viewer_uid,
+                        viewer_is_admin,
                         frame.conversation_id.as_deref(),
                         frame.session_user_id.as_deref(),
                         &frame.event,

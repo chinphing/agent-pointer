@@ -91,9 +91,15 @@ pub fn publish_stream(tx: &ChatStreamSender, ev: StreamEvent) {
 
 /// SSE fan-out: `global` is process-global events plus the viewer's own chats;
 /// a concrete conversation id only receives that conversation.
+///
+/// `viewer_is_admin` 打开「代看」：管理员在 Web 上能打开任意会话
+/// （见 `require_conversation_access`），所以 `global` 订阅也要收到这些会话的
+/// 实时帧，否则界面没有「思考中」、也没有流式回复，只能刷新才看到消息。
+/// 非管理员仍然必须 owner 匹配——不能因为这条分支把别人的会话流出去。
 pub fn sse_subscription_matches(
     subscription: &str,
     viewer_session_user_id: &str,
+    viewer_is_admin: bool,
     envelope_conversation_id: Option<&str>,
     envelope_session_user_id: Option<&str>,
     event: &StreamEvent,
@@ -106,6 +112,9 @@ pub fn sse_subscription_matches(
         return match conv {
             None => true,
             Some(_) => {
+                if viewer_is_admin {
+                    return true;
+                }
                 let viewer = viewer_session_user_id.trim();
                 !viewer.is_empty() && owner.as_deref() == Some(viewer)
             }
@@ -139,6 +148,7 @@ mod tests {
         assert!(sse_subscription_matches(
             "conv-a",
             "user-a",
+            false,
             Some("conv-a"),
             Some("user-a"),
             &ev
@@ -146,6 +156,7 @@ mod tests {
         assert!(!sse_subscription_matches(
             "conv-b",
             "user-a",
+            false,
             Some("conv-a"),
             Some("user-a"),
             &ev
@@ -153,6 +164,7 @@ mod tests {
         assert!(!sse_subscription_matches(
             "conv-b",
             "user-b",
+            false,
             Some("conv-a"),
             Some("user-a"),
             &delta()
@@ -169,11 +181,13 @@ mod tests {
             issued_at: 0,
         };
         assert!(sse_subscription_matches(
-            "global", "user-a", None, None, &pairing
+            "global", "user-a", false, None, None, &pairing
         ));
-        assert!(sse_subscription_matches("global", "", None, None, &pairing));
+        assert!(sse_subscription_matches(
+            "global", "", false, None, None, &pairing
+        ));
         assert!(!sse_subscription_matches(
-            "conv-a", "user-a", None, None, &pairing
+            "conv-a", "user-a", false, None, None, &pairing
         ));
     }
 
@@ -183,6 +197,7 @@ mod tests {
         assert!(sse_subscription_matches(
             "global",
             "user-a",
+            false,
             Some("conv-a"),
             Some("user-a"),
             &ev
@@ -190,6 +205,7 @@ mod tests {
         assert!(!sse_subscription_matches(
             "global",
             "user-b",
+            false,
             Some("conv-a"),
             Some("user-a"),
             &ev
@@ -197,8 +213,56 @@ mod tests {
         assert!(!sse_subscription_matches(
             "global",
             "",
+            false,
             Some("conv-a"),
             Some("user-a"),
+            &ev
+        ));
+    }
+
+    /// 管理员代看他人会话时，`global` 订阅必须能收到该会话的实时帧
+    /// （HTTP 侧 `require_conversation_access` 已放行，SSE 不能自己再拦一道）。
+    #[test]
+    fn global_admin_receives_other_users_chat_events() {
+        let ev = delta();
+        assert!(sse_subscription_matches(
+            "global",
+            "admin",
+            true,
+            Some("conv-a"),
+            Some("user-a"),
+            &ev
+        ));
+        // 具体会话订阅的语义不因管理员而改变：仍然只发这个会话。
+        assert!(!sse_subscription_matches(
+            "conv-b",
+            "admin",
+            true,
+            Some("conv-a"),
+            Some("user-a"),
+            &ev
+        ));
+    }
+
+    /// 同一个 `global` 订阅，非管理员仍然被 owner 校验挡住。
+    #[test]
+    fn global_non_admin_still_requires_owner_match() {
+        let ev = delta();
+        assert!(!sse_subscription_matches(
+            "global",
+            "user-b",
+            false,
+            Some("conv-a"),
+            Some("user-a"),
+            &ev
+        ));
+        // 归属为空的会话帧不算「无主广播」，普通用户不能凭空 owner 收到。
+        assert!(!sse_subscription_matches(
+            "global",
+            "user-b",
+            false,
+            Some("conv-a"),
+            None,
             &ev
         ));
     }
@@ -207,10 +271,10 @@ mod tests {
     fn empty_toast_conversation_is_process_global() {
         let ev = toast("");
         assert!(sse_subscription_matches(
-            "global", "user-a", None, None, &ev
+            "global", "user-a", false, None, None, &ev
         ));
         assert!(!sse_subscription_matches(
-            "conv-a", "user-a", None, None, &ev
+            "conv-a", "user-a", false, None, None, &ev
         ));
     }
 }

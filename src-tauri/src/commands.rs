@@ -729,7 +729,7 @@ pub fn import_external_skills(
 ) -> Result<SkillImportResult, String> {
     let result = pointer_core::skills::external_probe::import_external_skills(&source_ids)
         .map_err(|e| e.to_string())?;
-    state.skills.reload_meta().map_err(|e| e.to_string())?;
+    state.skills().reload_meta().map_err(|e| e.to_string())?;
     Ok(result)
 }
 
@@ -940,7 +940,7 @@ pub fn list_tools(state: State<'_, Arc<AppState>>) -> Result<Vec<ToolDef>, Strin
 
 #[tauri::command]
 pub fn list_agents(state: State<'_, Arc<AppState>>) -> Result<Vec<AgentDef>, String> {
-    Ok(state.agents.list())
+    Ok(state.agents().list())
 }
 
 #[tauri::command]

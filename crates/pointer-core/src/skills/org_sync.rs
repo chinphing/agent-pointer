@@ -1180,7 +1180,7 @@ pub fn start_background_loop(state: std::sync::Arc<crate::chat_service::AppState
                 match state.bind_settings_user_env() {
                     Ok(_guard) => {
                         if skills_changed {
-                            if let Err(err) = state.skills.reload_meta() {
+                            if let Err(err) = state.skills().reload_meta() {
                                 log::warn!("org skills: reload registry failed: {err:#}");
                             }
                         }

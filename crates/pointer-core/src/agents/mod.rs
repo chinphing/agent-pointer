@@ -29,6 +29,9 @@ pub use agent_ui::{
 pub mod prompt_profile;
 pub use prompt_profile::{LeadPromptOverride, PromptProfile, MINIMAL_SYSTEM_PROMPT};
 
+pub mod store;
+pub use store::AgentRegistryStore;
+
 pub const DEFAULT_AGENT_ID: &str = "general";
 /// Default worker used as the lead when `leadAgentId` is unset.
 pub const DEFAULT_LEAD_AGENT_ID: &str = "general";
@@ -555,12 +558,33 @@ impl AgentRegistry {
             .collect()
     }
 
+    /// Rescan external agent dirs for the bound user.
+    ///
+    /// Builtins and plugin-provided agents are preserved. Without a bound env,
+    /// skip so boot-time reloads do not clear another user's catalog.
     pub fn reload_external(&self) -> Result<usize> {
+        if crate::env::current_env().is_none() {
+            let kept = self
+                .inner
+                .read()
+                .values()
+                .filter(|a| !a.def().builtin && a.def().plugin_id.is_none())
+                .count();
+            log::info!(
+                "agent_registry: reload_external skipped (no bound user env); keeping {kept} external agent(s)"
+            );
+            return Ok(kept);
+        }
         let agents = load_external_agents()?;
         let count = agents.len();
+        {
+            let mut g = self.inner.write();
+            g.retain(|_, a| a.def().builtin || a.def().plugin_id.is_some());
+        }
         for agent in agents {
             self.register(agent);
         }
+        log::info!("agent_registry: reload_external loaded {count} external agent(s)");
         Ok(count)
     }
 

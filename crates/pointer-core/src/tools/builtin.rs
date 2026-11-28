@@ -1,6 +1,6 @@
 use super::ToolRegistry;
 use crate::agents::computer::ComputerState;
-use crate::skills::SkillRegistry;
+use crate::skills::SkillRegistryStore;
 use std::sync::Arc;
 
 pub fn register_all(reg: &ToolRegistry, task_board_store: Arc<crate::task_board::TaskBoardStore>) {
@@ -17,8 +17,8 @@ pub fn register_all(reg: &ToolRegistry, task_board_store: Arc<crate::task_board:
     crate::task_board::register_task_board_tool(reg, task_board_store.clone());
 }
 
-pub fn register_skill_tools(reg: &ToolRegistry, skills: Arc<SkillRegistry>) {
-    crate::tools::skill::register_all(reg, skills);
+pub fn register_skill_tools(reg: &ToolRegistry, skill_store: Arc<SkillRegistryStore>) {
+    crate::tools::skill::register_all(reg, skill_store);
 }
 
 pub fn register_computer_tools(reg: &ToolRegistry, state: Arc<ComputerState>) {

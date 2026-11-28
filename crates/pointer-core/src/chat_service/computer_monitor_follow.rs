@@ -9,7 +9,7 @@ use crate::models::{ModelSettings, StreamEvent};
 use serde_json::Value;
 
 fn computer_agent_show_monitor_picker(state: &AppState) -> bool {
-    let Some(exec) = state.agents.get("computer") else {
+    let Some(exec) = state.agents().get("computer") else {
         return false;
     };
     crate::agents::agent_ui::resolve_agent_ui(&exec.def()).show_computer_monitor_picker
@@ -107,7 +107,7 @@ fn computer_monitor_picker_enabled(state: &AppState, settings: &ModelSettings) -
     if !settings.computer_show_monitor_picker {
         return false;
     }
-    let Some(exec) = state.agents.get("computer") else {
+    let Some(exec) = state.agents().get("computer") else {
         return false;
     };
     let def = exec.def();

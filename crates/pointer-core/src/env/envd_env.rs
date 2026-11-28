@@ -286,28 +286,32 @@ impl EnvdEnv {
 
     /// Kill / signal a guest pid via envd (`process.Process/SendSignal`).
     fn send_signal(&self, pid: u32, signal: &str) -> Result<()> {
-        let resp = self
-            .http
-            .post(format!("{}/process.Process/SendSignal", self.envd_url))
-            .header("Content-Type", "application/json")
-            .header("Connect-Protocol-Version", "1")
-            .timeout(Duration::from_secs(30))
-            .body(serde_json::to_vec(&json!({
-                "process": { "pid": pid },
-                "signal": signal
-            }))?)
-            .send()
-            .map_err(|e| anyhow!("envd SendSignal 请求失败: {e}"))?;
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(());
-        }
-        let body = resp.bytes().unwrap_or_default().to_vec();
-        bail!(
-            "envd SendSignal 失败: HTTP {} {}",
-            status.as_u16(),
-            snippet(&body)
-        )
+        let http = self.http.clone();
+        let url = format!("{}/process.Process/SendSignal", self.envd_url);
+        let body = serde_json::to_vec(&json!({
+            "process": { "pid": pid },
+            "signal": signal
+        }))?;
+        super::run_blocking(move || {
+            let resp = http
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("Connect-Protocol-Version", "1")
+                .timeout(Duration::from_secs(30))
+                .body(body)
+                .send()
+                .map_err(|e| anyhow!("envd SendSignal 请求失败: {e}"))?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(());
+            }
+            let body = resp.bytes().unwrap_or_default().to_vec();
+            bail!(
+                "envd SendSignal 失败: HTTP {} {}",
+                status.as_u16(),
+                snippet(&body)
+            )
+        })
     }
 }
 
@@ -1172,25 +1176,32 @@ struct EnvdPty {
 
 impl EnvdPty {
     fn unary(&self, method: &str, body: Value) -> Result<()> {
-        let resp = self
-            .http
-            .post(format!("{}/process.Process/{}", self.envd_url, method))
-            .header("Content-Type", "application/json")
-            .header("Connect-Protocol-Version", "1")
-            .timeout(Duration::from_secs(30))
-            .body(serde_json::to_vec(&body)?)
-            .send()
-            .map_err(|e| anyhow!("envd pty {method} 请求失败: {e}"))?;
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(());
-        }
-        let body = resp.bytes().unwrap_or_default().to_vec();
-        bail!(
-            "envd pty {method} 失败: HTTP {} {}",
-            status.as_u16(),
-            snippet(&body)
-        );
+        // May be called from async registry tools / UI resize; never touch
+        // reqwest::blocking on a tokio worker.
+        let http = self.http.clone();
+        let url = format!("{}/process.Process/{}", self.envd_url, method);
+        let body = serde_json::to_vec(&body)?;
+        let method = method.to_string();
+        super::run_blocking(move || {
+            let resp = http
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("Connect-Protocol-Version", "1")
+                .timeout(Duration::from_secs(30))
+                .body(body)
+                .send()
+                .map_err(|e| anyhow!("envd pty {method} 请求失败: {e}"))?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(());
+            }
+            let body = resp.bytes().unwrap_or_default().to_vec();
+            bail!(
+                "envd pty {method} 失败: HTTP {} {}",
+                status.as_u16(),
+                snippet(&body)
+            )
+        })
     }
 }
 
@@ -1244,29 +1255,35 @@ impl PtyHandle for EnvdPty {
 
 impl EnvdChild {
     fn unary(&self, method: &str, body: Value) -> Result<()> {
-        let resp = self
-            .http
-            .post(format!("{}/process.Process/{}", self.envd_url, method))
-            .header("Content-Type", "application/json")
-            .header("Connect-Protocol-Version", "1")
-            .timeout(Duration::from_secs(30))
-            .body(serde_json::to_vec(&body)?)
-            .send()
-            .map_err(|e| anyhow!("envd {method} 请求失败: {e}"))?;
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(());
-        }
-        let body = resp.bytes().unwrap_or_default().to_vec();
-        let text = snippet(&body);
-        if status.as_u16() == 501 || text.contains("unimplemented") {
-            bail!(
-                "网关未实现 process.Process/{method}（HTTP {} {}）：                 常驻进程需要真 E2B 或 CubeSandbox，e2b-local shim 不支持",
-                status.as_u16(),
-                text
-            );
-        }
-        bail!("envd {method} 失败: HTTP {} {}", status.as_u16(), text);
+        // MCP / hooks / terminal may call ChildHandle from an async worker.
+        let http = self.http.clone();
+        let url = format!("{}/process.Process/{}", self.envd_url, method);
+        let body = serde_json::to_vec(&body)?;
+        let method = method.to_string();
+        super::run_blocking(move || {
+            let resp = http
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("Connect-Protocol-Version", "1")
+                .timeout(Duration::from_secs(30))
+                .body(body)
+                .send()
+                .map_err(|e| anyhow!("envd {method} 请求失败: {e}"))?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(());
+            }
+            let body = resp.bytes().unwrap_or_default().to_vec();
+            let text = snippet(&body);
+            if status.as_u16() == 501 || text.contains("unimplemented") {
+                bail!(
+                    "网关未实现 process.Process/{method}（HTTP {} {}）：常驻进程需要真 E2B 或 CubeSandbox，e2b-local shim 不支持",
+                    status.as_u16(),
+                    text
+                );
+            }
+            bail!("envd {method} 失败: HTTP {} {}", status.as_u16(), text)
+        })
     }
 }
 

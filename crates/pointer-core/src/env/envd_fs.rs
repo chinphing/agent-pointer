@@ -49,18 +49,23 @@ impl EnvdFs {
     pub(crate) fn wait_ready(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         let mut last = String::new();
+        let health = format!("{}/health", self.envd_url);
         while Instant::now() < deadline {
-            match self
-                .http
-                .get(format!("{}/health", self.envd_url))
-                .timeout(Duration::from_secs(2))
-                .send()
-            {
-                Ok(resp) if resp.status().is_success() => {
+            let http = self.http.clone();
+            let url = health.clone();
+            // connect 多半已在 run_blocking 里，这里再包一层，避免调用方漏包。
+            let probe = super::run_blocking(move || {
+                http.get(&url)
+                    .timeout(Duration::from_secs(2))
+                    .send()
+                    .map(|resp| (resp.status().is_success(), resp.status().as_u16()))
+            });
+            match probe {
+                Ok((true, _)) => {
                     log::info!("envd ready url={}", self.envd_url);
                     return Ok(());
                 }
-                Ok(resp) => last = format!("HTTP {}", resp.status().as_u16()),
+                Ok((_, code)) => last = format!("HTTP {code}"),
                 Err(e) => last = format!("{e:#}"),
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -169,24 +174,30 @@ impl RangeReader {
             return Ok(false);
         }
         let end = (self.offset + self.chunk - 1).min(self.total.saturating_sub(1));
-        let resp = self
-            .http
-            .get(&self.url)
-            .header("Range", format!("bytes={}-{}", self.offset, end))
-            .timeout(Duration::from_secs(120))
-            .send()
-            .map_err(|e| std::io::Error::other(format!("range read failed: {e}")))?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(std::io::Error::other(format!(
-                "range read failed: HTTP {}",
-                status.as_u16()
-            )));
-        }
-        let body = resp
-            .bytes()
-            .map_err(|e| std::io::Error::other(format!("range read body failed: {e}")))?
-            .to_vec();
+        let range = format!("bytes={}-{}", self.offset, end);
+        // file_read 在 async 工具线程上边读边解析行；reqwest::blocking 会在
+        // 内部建/丢 tokio Runtime，直接在 async 上下文会 panic：
+        // "Cannot drop a runtime in a context where blocking is not allowed"。
+        let http = self.http.clone();
+        let url = self.url.clone();
+        let body = super::run_blocking(move || {
+            let resp = http
+                .get(&url)
+                .header("Range", range)
+                .timeout(Duration::from_secs(120))
+                .send()
+                .map_err(|e| std::io::Error::other(format!("range read failed: {e}")))?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(std::io::Error::other(format!(
+                    "range read failed: HTTP {}",
+                    status.as_u16()
+                )));
+            }
+            resp.bytes()
+                .map_err(|e| std::io::Error::other(format!("range read body failed: {e}")))
+                .map(|b| b.to_vec())
+        })?;
         if body.is_empty() {
             return Ok(false);
         }

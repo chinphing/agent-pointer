@@ -157,7 +157,7 @@ async fn full_plugin_lifecycle_hooks_mcp_and_teardown() {
     state.plugin_enable("com.example.e2e").unwrap();
     assert!(state.tools.get_def("demo_hello").is_some(), "sidecar tool");
     assert!(
-        state.skills.get("demo-skill").is_some(),
+        state.skills().get("demo-skill").is_some(),
         "plugin skill registered"
     );
     assert!(
@@ -214,7 +214,7 @@ async fn full_plugin_lifecycle_hooks_mcp_and_teardown() {
         state.tools.get_def("mcp_echo").is_none(),
         "mcp tool removed"
     );
-    assert!(state.skills.get("demo-skill").is_none(), "skill removed");
+    assert!(state.skills().get("demo-skill").is_none(), "skill removed");
     assert!(
         !state.mcp_sessions.has_session("com.example.e2e"),
         "mcp session closed"

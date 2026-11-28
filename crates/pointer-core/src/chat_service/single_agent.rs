@@ -52,7 +52,7 @@ pub(super) async fn run_single_agent_loop(
     let lead_run_id = ctx.token_session.run_id.clone();
     let trace_bus = state.trace_bus.clone();
     let lead_profile = state
-        .agents
+        .agents()
         .get(&agent_plan.lead_agent_id)
         .map(|a| a.def().profile.clone())
         .unwrap_or(AgentProfile::General);

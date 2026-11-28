@@ -1755,7 +1755,7 @@ pub(super) async fn run_subagent_delegation(
             let explicit_workspace_root = parsed.explicit_workspace_root().map(str::to_string);
             let agent_id = parsed.agent_id;
             match crate::tools::run_subagent::validate_run_subagent_target(
-                &state.agents,
+                &*state.agents(),
                 allow_agents,
                 ctx.current_agent_id,
                 &agent_id,

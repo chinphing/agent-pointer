@@ -102,9 +102,11 @@ pub fn spawn_background_review(
     stream: StreamTx,
 ) {
     tokio::spawn(async move {
+        let review_uid =
+            crate::user_storage::session_user_id_for_conversation(&conversation_id);
         match run_background_review(
             state.memory_store.clone(),
-            state.skills.clone(),
+            state.skills_for(&review_uid),
             state.tools.clone(),
             provider,
             &conversation_id,

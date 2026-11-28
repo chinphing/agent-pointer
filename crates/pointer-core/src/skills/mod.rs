@@ -6,6 +6,9 @@ pub mod org_sync;
 pub mod provenance;
 pub mod runtime_dirs;
 pub mod shared_link;
+pub mod store;
+
+pub use store::SkillRegistryStore;
 
 /// Bundled skills shipped under repository `skills/`. Keep in sync with frontend `DEFAULT_ENABLED_SKILL_IDS`.
 pub const BUNDLED_SKILL_IDS: &[&str] = &[
@@ -42,7 +45,23 @@ impl SkillRegistry {
 
     /// Rescan skill directories and refresh external skill metadata in the registry.
     /// Plugin-provided skills (`plugin_id` set) are preserved across rescans.
+    ///
+    /// Without a bound user environment, discovery roots are empty — skip the
+    /// wipe so a boot-time or background reload does not erase skills loaded by
+    /// a prior settings/session bind (settings UI would otherwise stay empty).
     pub fn reload_meta(&self) -> anyhow::Result<usize> {
+        if crate::env::current_env().is_none() {
+            let kept = self
+                .inner
+                .read()
+                .values()
+                .filter(|s| !s.builtin && s.plugin_id.is_none())
+                .count();
+            log::info!(
+                "skill_registry: reload_meta skipped (no bound user env); keeping {kept} external skill(s)"
+            );
+            return Ok(kept);
+        }
         let external = external::load_external_skills()?;
         let count = external.len();
         let mut g = self.inner.write();
@@ -194,22 +213,30 @@ impl SkillRegistry {
         let root = Path::new(root);
         let full_path = safe_resource_join(root, Path::new(path))?;
         ensure_within_skill_dir(&full_path, root)?;
-        if !full_path.is_file() {
+        // Must use session IO: under Docker/remote, `skill.source` is a guest
+        // path (or a LocalEnv overlay onto `{app_data}/org-skills`). Host
+        // `Path::is_file` / `fs::read_to_string` miss the shared tree.
+        if !crate::env::path_is_file_in_session(&full_path) {
             return Err(anyhow!("Skill 资源不存在: {path}"));
         }
-        fs::read_to_string(&full_path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::InvalidData {
+        crate::env::read_text_in_session(&full_path).map_err(|e| {
+            let binary = e.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::InvalidData)
+            });
+            if binary {
                 anyhow!("Skill 资源不是文本文件: {path}")
             } else {
-                e.into()
+                e
             }
         })
     }
 }
 
 fn ensure_within_skill_dir(path: &Path, root: &Path) -> Result<()> {
-    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let path_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let root_canon = crate::env::canonicalize_in_session(root);
+    let path_canon = crate::env::canonicalize_in_session(path);
     if !path_canon.starts_with(&root_canon) {
         return Err(anyhow!("非法资源路径: {}", path.display()));
     }
@@ -475,6 +502,75 @@ mod tests {
             .read("demo-skill", "references/new.md")
             .expect("read resource");
         assert!(out.contains("fresh reference content"));
+    }
+
+    #[test]
+    fn read_resource_uses_session_overlay_for_empty_org_mount_point() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().expect("app data");
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let shared = app.path().join("org-skills").join("overlay-skill");
+        fs::create_dir_all(shared.join("references")).expect("shared skill");
+        fs::write(
+            shared.join("SKILL.md"),
+            "---\nname: overlay-skill\ndescription: d\n---\nbody\n",
+        )
+        .expect("manifest");
+        fs::write(shared.join("references/guide.md"), "overlay resource body")
+            .expect("resource");
+
+        let home = app.path().join("users").join("u1").join("home");
+        let data = app.path().join("users").join("u1").join("data");
+        let workspace = data.join("workspaces");
+        let empty_org = home.join(".pointer").join("skills").join("org");
+        fs::create_dir_all(&empty_org).expect("empty mount point");
+        fs::create_dir_all(&workspace).expect("workspace");
+        // Match LocalEnv PathMap guests (macOS /tmp → /private/tmp).
+        let home = fs::canonicalize(&home).expect("canon home");
+        let data = fs::canonicalize(&data).expect("canon data");
+        let workspace = fs::canonicalize(&workspace).expect("canon workspace");
+        let empty_org = home.join(".pointer").join("skills").join("org");
+
+        let session = crate::env::SessionEnv::open_with(
+            "u1/settings",
+            home.clone(),
+            data,
+            workspace,
+            None,
+        )
+        .expect("session env");
+        let _guard = crate::env::EnvironmentGuard::enter(session);
+
+        let skill_dir = empty_org.join("overlay-skill");
+        // Host mount point stays empty — content only via PathMap overlay.
+        assert!(
+            !skill_dir.join("references/guide.md").is_file(),
+            "host mount point must stay empty"
+        );
+
+        let reg = SkillRegistry::new();
+        reg.register(SkillDef {
+            id: "overlay-skill".into(),
+            name: "overlay-skill".into(),
+            description: "d".into(),
+            tags: vec![],
+            system_prompt: String::new(),
+            tool_names: vec![],
+            scenario: String::new(),
+            builtin: false,
+            resource_files: vec![],
+            source: Some(skill_dir.to_string_lossy().into_owned()),
+            provenance: "org".into(),
+            mutable: false,
+            plugin_id: None,
+            default_enabled: false,
+        });
+
+        let out = reg
+            .read("overlay-skill", "references/guide.md")
+            .expect("session overlay read");
+        assert!(out.contains("overlay resource body"), "{out}");
+        crate::storage::clear_test_app_data_dir();
     }
 
     #[test]

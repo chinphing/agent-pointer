@@ -330,8 +330,13 @@ pub(super) async fn run_chat_inner(
         &session_user_id,
         std::path::PathBuf::from(&effective_workspace),
     )?;
-    if let Err(error) = state.skills.reload_meta() {
+    let session_skills = state.skills_for(&session_user_id);
+    let session_agents = state.agents_for(&session_user_id);
+    if let Err(error) = session_skills.reload_meta() {
         log::warn!("skill_registry: reload for user={session_user_id} failed: {error:#}");
+    }
+    if let Err(error) = session_agents.reload_external() {
+        log::warn!("agent_registry: reload for user={session_user_id} failed: {error:#}");
     }
     if let Err(error) = state.plugins.scan() {
         log::warn!("plugins: scan for user={session_user_id} failed: {error:#}");
@@ -440,8 +445,8 @@ pub(super) async fn run_chat_inner(
         }
     }
     let agent_plan = AgentOrchestrator::build_plan(
-        &state.agents,
-        &state.skills,
+        &session_agents,
+        &session_skills,
         &state.tools,
         &[],
         &req.agent_skill_overrides,
@@ -461,7 +466,7 @@ pub(super) async fn run_chat_inner(
         agent_plan
             .system_prompts
             .push(crate::channel_outbound::im_session_commands_block(
-                &state.agents,
+                &session_agents,
             ));
     }
     // Cron: Hermes prepends guidance onto the user message in the scheduler;
@@ -473,7 +478,7 @@ pub(super) async fn run_chat_inner(
     }
     if !minimal_profile {
         if let Some(block) =
-            delegatable_sub_agents_system_block(&state.agents, &agent_plan.allow_agents)
+            delegatable_sub_agents_system_block(&session_agents, &agent_plan.allow_agents)
         {
             agent_plan.system_prompts.push(block);
         }

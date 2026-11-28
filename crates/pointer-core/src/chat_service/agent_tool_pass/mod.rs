@@ -1397,7 +1397,7 @@ async fn run_self_fork_wave(
                             pass.ctx.workspace_root,
                         ),
                     )
-                } else if let Some(exec) = pass.ctx.session.state.agents.get(&agent_id) {
+                } else if let Some(exec) = pass.ctx.session.state.agents().get(&agent_id) {
                     OwnedSubagentSource::Registered(exec.def())
                 } else {
                     OwnedSubagentSource::SelfFork(

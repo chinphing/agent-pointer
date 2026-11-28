@@ -1310,7 +1310,7 @@ async fn import_external_skills(
 ) -> Result<Json<SkillImportResult>, ApiError> {
     require_platform_access(&state)?;
     let result = pointer_core::skills::external_probe::import_external_skills(&body.source_ids)?;
-    state.core.skills.reload_meta()?;
+    state.core.skills().reload_meta()?;
     Ok(Json(result))
 }
 
@@ -1486,7 +1486,7 @@ async fn list_tools(State(state): State<ServerState>) -> Result<Json<Vec<ToolDef
 
 async fn list_agents(State(state): State<ServerState>) -> Result<Json<Vec<AgentDef>>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(state.core.agents.list()))
+    Ok(Json(state.core.agents().list()))
 }
 
 #[derive(Deserialize)]

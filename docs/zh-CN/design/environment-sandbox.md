@@ -1008,6 +1008,11 @@ scripts/dev-sandbox.sh down
    所以 worktree 配置被忽略。可选改进：headless + managed worktree 时打一条 warn，或在 UI 上提示。
 3. ~~`open_reader` 整文件下载~~ **已解决**：envd 的 `/files` 支持 `Range`（实测 206 + `Content-Range`），
    `RangeReader` 按 4 MiB 分块拉取；集成测试用 9 MiB 文件验证字节数一致。
+   **异步边界**：`file_read` / `file_grep` 在 tokio worker 上调用 `open_reader`；`reqwest::blocking`
+   不能在该线程收尾 Runtime。凡 envd HTTP（`RangeReader::fill`、`SendSignal`、Child/Pty `unary`、
+   `/health`）必须经 `env::run_blocking`。`read_file`/`write_file`/`exec` 一开始就包了；
+   流式读与 unary 曾漏包 → `Cannot drop a runtime…`（catch_unwind 成「工具执行异常」）。
+   Local 走 `std::fs` 无此问题；改 docker 文件面为 envd 后才暴露。
 4. **抽帧批量化（暂不做，2026-11-15 记录方案）**：现在一帧一次 `exec`（200 帧 ≈ 2–6 s 往返）。
    - **完整方案（4–6 h）**：新增 `StagedDir`（local 用 `tempfile::TempDir`；headless 用沙箱 `/tmp/pointer-media-<id>/`，
      `Environment` 已有 `create_dir_all` / `list_dir` / `remove_dir_all`，无需加方法）→ 一次

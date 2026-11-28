@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Mutex as TokioMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
-use crate::agents::register_builtin_agents;
 use crate::extensions::ExtensionRegistry;
 use crate::models::{DebugSessionSettings, EffectiveSettingsView, PlatformSettings, UserSettings};
 use crate::platform_auth::{PlatformLoginCredentials, SharedPlatformAuth};
@@ -535,8 +534,11 @@ pub struct GlobalMcpView {
 
 pub struct AppState {
     pub tools: Arc<ToolRegistry>,
-    pub skills: Arc<SkillRegistry>,
-    pub agents: Arc<crate::agents::AgentRegistry>,
+    /// Per-user skill catalogs (keyed by `user_key`). Prefer [`Self::skills_for`] /
+    /// [`Self::skills`] over holding a single process-global registry.
+    pub skill_store: Arc<crate::skills::SkillRegistryStore>,
+    /// Per-user agent catalogs (builtins seeded per bucket).
+    pub agent_store: Arc<crate::agents::AgentRegistryStore>,
     pub computer_state: Arc<crate::agents::computer::ComputerState>,
     pub platform_auth: SharedPlatformAuth,
     pub platform_config: SharedPlatformConfig,
@@ -642,25 +644,20 @@ impl AppState {
         let session_index = open_conversation_store_with_fallback();
         crate::session_search::register_session_search_tool(&tools, session_index.clone());
         crate::tools::cron_job::register(&tools, session_index.clone());
-        let skills = Arc::new(SkillRegistry::new());
-        crate::skills::builtin::register_all(&skills);
-        crate::tools::builtin::register_skill_tools(&tools, skills.clone());
-        if let Err(err) = skills.reload_meta() {
-            log::warn!("load external skills failed: {err}");
-        }
+        let skill_store = Arc::new(crate::skills::SkillRegistryStore::new());
+        crate::tools::builtin::register_skill_tools(&tools, skill_store.clone());
+        // Boot has no bound user env — do not populate a global catalog.
         let user_settings = storage::load_user_settings().unwrap_or_default();
         crate::tools::parallel::ParallelLimits::from_settings(
             &platform_mgr.effective_model_settings(&user_settings),
         )
         .log_startup(&platform_mgr.effective_model_settings(&user_settings));
-        let agents = Arc::new(crate::agents::AgentRegistry::new());
-        register_builtin_agents(&agents);
-        if let Err(err) = agents.reload_external() {
-            log::warn!("load external agents failed: {err}");
-        }
+        let agent_store = Arc::new(crate::agents::AgentRegistryStore::new());
+        // Seed computer pipeline config from builtins in the anon bucket.
+        let boot_agents = agent_store.for_user("");
         let platform_auth = Arc::new(crate::platform_auth::PlatformAuthManager::new());
         let computer_state = Arc::new(crate::agents::computer::ComputerState::new(
-            &agents,
+            &boot_agents,
             platform_auth.clone(),
             platform_config.clone(),
         ));
@@ -681,10 +678,11 @@ impl AppState {
         if let Err(err) = plugins.scan() {
             log::warn!("plugin scan failed: {err:#}");
         }
+        let boot_skills = skill_store.for_user("");
         apply_plugins(
             &tools,
-            &skills,
-            &agents,
+            &boot_skills,
+            &boot_agents,
             &extension_registry,
             &hooks,
             &plugins,
@@ -703,8 +701,8 @@ impl AppState {
 
         let state = Self {
             tools,
-            skills,
-            agents,
+            skill_store,
+            agent_store,
             computer_state,
             platform_auth,
             platform_config,
@@ -749,14 +747,38 @@ impl AppState {
         state
     }
 
+    /// Skill catalog for an explicit session user id.
+    pub fn skills_for(&self, session_user_id: &str) -> Arc<SkillRegistry> {
+        self.skill_store.for_user(session_user_id)
+    }
+
+    /// Skill catalog for the runtime settings user (session TL → platform owner).
+    pub fn skills(&self) -> Arc<SkillRegistry> {
+        let uid = self.runtime_settings_user_id().unwrap_or_default();
+        self.skill_store.for_user(&uid)
+    }
+
+    /// Agent catalog for an explicit session user id.
+    pub fn agents_for(&self, session_user_id: &str) -> Arc<crate::agents::AgentRegistry> {
+        self.agent_store.for_user(session_user_id)
+    }
+
+    /// Agent catalog for the runtime settings user.
+    pub fn agents(&self) -> Arc<crate::agents::AgentRegistry> {
+        let uid = self.runtime_settings_user_id().unwrap_or_default();
+        self.agent_store.for_user(&uid)
+    }
+
     /// 按 PluginRegistry 当前状态装配已启用插件（幂等）：对每个 `Enabled` 插件
     /// 注册能力到 tools/skills/agents/extensions；其余状态先按 plugin_id 注销。
     /// enable/disable/uninstall 后调用（由 server/Tauri 命令层驱动）。
     pub fn apply_plugins(&self) {
+        let skills = self.skills();
+        let agents = self.agents();
         apply_plugins(
             &self.tools,
-            &self.skills,
-            &self.agents,
+            &skills,
+            &agents,
             &self.extensions,
             &self.hooks,
             &self.plugins,
@@ -868,14 +890,18 @@ impl AppState {
     /// 加载」场景，使插件技能始终自动启用。
     /// server / Tauri 启动流程必须经此初始化，避免行为分叉。
     pub fn init_launch(&self) -> anyhow::Result<usize> {
-        let count = self.skills.reload_meta()?;
+        let skills = self.skills();
+        let count = skills.reload_meta()?;
+        if let Err(err) = self.agents().reload_external() {
+            log::warn!("init_launch: reload external agents failed: {err:#}");
+        }
         self.reconcile_enabled_plugin_skills()?;
         Ok(count)
     }
 
     /// 遍历当前 Enabled 插件，把其注册技能幂等合并进 general 的 agentSkillOverrides。
     fn reconcile_enabled_plugin_skills(&self) -> anyhow::Result<()> {
-        reconcile_enabled_plugin_skills(&self.skills, &self.plugins)
+        reconcile_enabled_plugin_skills(&self.skills(), &self.plugins)
     }
 
     /// 授权并启用插件（一次性完成授权 + enable + 装配 + 自动启用其技能）。
@@ -910,8 +936,8 @@ impl AppState {
             .ok_or_else(|| anyhow::anyhow!("插件 {id} 不存在"))?;
         crate::plugins::activation::activate_plugin(
             &self.tools,
-            &self.skills,
-            &self.agents,
+            &*self.skills(),
+            &*self.agents(),
             &self.extensions,
             &self.hooks,
             &record,
@@ -928,7 +954,7 @@ impl AppState {
     /// 幂等：仅追加不删除；插件技能未启用时也允许（如只有工具/规则）。
     fn auto_enable_plugin_skills(&self, plugin_id: &str) -> anyhow::Result<()> {
         let skill_ids: Vec<String> = self
-            .skills
+            .skills()
             .list()
             .iter()
             .filter(|s| s.plugin_id.as_deref() == Some(plugin_id))
@@ -965,8 +991,8 @@ impl AppState {
         self.plugins.disable(id)?;
         crate::plugins::activation::deactivate_plugin(
             &self.tools,
-            &self.skills,
-            &self.agents,
+            &*self.skills(),
+            &*self.agents(),
             &self.extensions,
             &self.hooks,
             id,
@@ -979,7 +1005,7 @@ impl AppState {
     pub fn plugin_uninstall(&self, id: &str) -> anyhow::Result<()> {
         // 卸载前收集该插件注册的技能 id（卸载后 registry 已注销，取不到）
         let plugin_skill_ids: Vec<String> = self
-            .skills
+            .skills()
             .list()
             .iter()
             .filter(|s| s.plugin_id.as_deref() == Some(id))
@@ -989,8 +1015,8 @@ impl AppState {
         // uninstall 已把记录从 registry 删除，apply_plugins 遍历不到 → 显式注销能力
         crate::plugins::activation::deactivate_plugin(
             &self.tools,
-            &self.skills,
-            &self.agents,
+            &*self.skills(),
+            &*self.agents(),
             &self.extensions,
             &self.hooks,
             id,
@@ -1074,17 +1100,16 @@ impl AppState {
         Ok(crate::env::EnvironmentGuard::enter(session))
     }
 
-    /// 设置页技能列表：绑定用户环境后可选重扫，APP / Web 共用。
+    /// 设置页技能列表：绑定用户环境后重扫，APP / Web 共用。
+    ///
+    /// Always rescan after bind for **this** user's catalog bucket.
     pub fn skills_for_ui(&self, rescan: bool) -> anyhow::Result<Vec<crate::models::SkillDef>> {
         let _user_env = self.bind_settings_user_env()?;
-        if rescan {
-            self.init_launch()?;
-        } else if self.skills.list().is_empty() {
-            // 进程启动时 init_launch 尚无用户环境，注册表为空；首次打开设置页补扫。
-            log::info!("skills: ui list empty after bind, running init_launch");
-            self.init_launch()?;
-        }
-        let mut skills = self.skills.list();
+        let _ = rescan;
+        let skills_reg = self.skills();
+        log::info!("skills: ui list after bind, running reload_meta");
+        skills_reg.reload_meta()?;
+        let mut skills = skills_reg.list();
         // Settings bind LocalEnv (host paths). In sandbox deployments expose guest
         // skill paths so "create project from skill" can pass container cwd checks.
         let uid = self
@@ -1111,7 +1136,7 @@ impl AppState {
         bytes: &[u8],
     ) -> anyhow::Result<crate::models::SkillImportResult> {
         let _user_env = self.bind_settings_user_env()?;
-        self.skills.import_zip(bytes)
+        self.skills().import_zip(bytes)
     }
 
     /// 从目录批量导入插件（写入该用户 `home/.pointer/plugins/user/<id>/`），随后重新扫描并装配。
@@ -2197,7 +2222,7 @@ mod active_main_task_board_tests {
 
         // 技能已注册且带 plugin_id
         let skill = state
-            .skills
+            .skills()
             .get("demo-skill")
             .expect("plugin skill registered");
         assert_eq!(skill.plugin_id.as_deref(), Some(plugin_id));
@@ -2243,7 +2268,7 @@ mod active_main_task_board_tests {
 
         state.plugins.scan().expect("scan");
         state.plugin_enable(plugin_id).expect("enable");
-        assert!(state.skills.get("demo-skill").is_some());
+        assert!(state.skills().get("demo-skill").is_some());
         assert!(state
             .load_user_settings()
             .agent_skill_overrides
@@ -2254,7 +2279,7 @@ mod active_main_task_board_tests {
 
         // 禁用：技能从 registry 注销；启用列表保留（设计：禁用不清理）
         state.plugin_disable(plugin_id).expect("disable");
-        assert!(state.skills.get("demo-skill").is_none());
+        assert!(state.skills().get("demo-skill").is_none());
         assert!(state
             .load_user_settings()
             .agent_skill_overrides
@@ -2265,7 +2290,7 @@ mod active_main_task_board_tests {
 
         // 重新启用：技能恢复注册 + 仍在启用列表（幂等不重复）
         state.plugin_enable(plugin_id).expect("enable again");
-        assert!(state.skills.get("demo-skill").is_some());
+        assert!(state.skills().get("demo-skill").is_some());
         let general = state
             .load_user_settings()
             .agent_skill_overrides
@@ -2320,7 +2345,7 @@ mod active_main_task_board_tests {
         state.plugin_uninstall(plugin_id).expect("uninstall");
 
         // 技能注册已注销
-        assert!(state.skills.get("demo-skill").is_none());
+        assert!(state.skills().get("demo-skill").is_none());
 
         // general / coder 中 demo-skill 均被移除，非插件技能保留
         let user = state.load_user_settings();
@@ -3517,11 +3542,14 @@ mod skills_ui_bind_tests {
         unsafe {
             std::env::set_var("POINTER_SERVER_SKILLS_DIR", &install);
         }
+        // Same path as pointer-server boot: sync install tree → `{app_data}/skills`.
+        crate::skills::external::install_deploy_bundled_skills()
+            .expect("sync install skills into app_data");
 
         let state = desktop_state("skills-ui-user");
         // Boot-time reload has no user env → demo skill not in registry yet.
         assert!(
-            state.skills.get("ui-bind-demo").is_none(),
+            state.skills().get("ui-bind-demo").is_none(),
             "boot registry must not see install skills without user env"
         );
 
@@ -3531,6 +3559,35 @@ mod skills_ui_bind_tests {
         assert!(
             listed.iter().any(|s| s.id == "ui-bind-demo"),
             "expected ui-bind-demo in {listed:?}"
+        );
+    }
+
+    #[test]
+    fn reload_meta_without_env_does_not_wipe_external_skills() {
+        let _guard = isolate_app_data_dir();
+        let state = desktop_state("keep-skills-user");
+        state.skills().register(crate::models::SkillDef {
+            id: "kept-org".into(),
+            name: "kept-org".into(),
+            description: "d".into(),
+            tags: vec![],
+            system_prompt: String::new(),
+            tool_names: vec![],
+            scenario: String::new(),
+            builtin: false,
+            resource_files: vec![],
+            source: Some("/tmp/kept-org".into()),
+            provenance: "org".into(),
+            mutable: false,
+            plugin_id: None,
+            default_enabled: false,
+        });
+        assert!(crate::env::current_env().is_none());
+        let kept = state.skills().reload_meta().expect("skip wipe");
+        assert_eq!(kept, 1);
+        assert!(
+            state.skills().get("kept-org").is_some(),
+            "no-env reload_meta must keep external skills"
         );
     }
 }

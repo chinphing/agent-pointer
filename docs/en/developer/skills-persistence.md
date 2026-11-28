@@ -98,12 +98,28 @@ The repository `skills/` is packaged with the app; at startup it is synced to **
 [anthropics/skills](https://github.com/anthropics/skills) (MIT, with `SKILL.md` and `scripts/`)
 — see `skills/find-skills`. Do not hand-write a trimmed-down version in this repository, and do not sync it into the packaged directory `skills/`.
 
+## In-process registry isolation (aligned with disk user settings)
+
+| Item | Disk | Memory | Rule |
+|------|------|--------|------|
+| `user_settings` / enable lists | Per-user file | **No process cache** (read by uid) | Already aligned |
+| Skill catalog `SkillRegistry` | Per-user trees + shared org/system | **`SkillRegistryStore` keyed by `user_key`** | No global singleton clobber |
+| External agents `AgentRegistry` | Per-user `agents/` | **`AgentRegistryStore` keyed by `user_key`** | Same as skills |
+| Plugin discovery `PluginRegistry` | Per-user trees | Already session-scope bucketed | Activation writes into **that user’s** skill/agent buckets |
+| Share / platform model defaults | Shared | Shared | Keep |
+| `ToolRegistry` / MCP | — | Process-wide tool surface | **Follow-up**: per-user or per-session views |
+
+Uid resolution matches `load_user_settings`: `current_session_user_id` first, else platform identity.
+
 ## Settings UI list (APP / Web)
 
 Runtime discovery roots are the **bound user** tree
 `{home}/.pointer/skills/{user,org,system}` (see user-directory isolation).
-Process-start `init_launch` has no user environment yet, so an empty registry
-at boot is expected.
+Boot-time `reload_meta` has no user environment — it must **not wipe**
+that user’s already-loaded external skills. Opening settings always rescans
+**that user’s** bucket after `bind_settings_user_env` (`skills_for_ui`);
+builtins alone make `list()` non-empty, so “rescan only when empty” would
+leave org/system invisible.
 
 System and org skills are one shared tree for every user: under each user home
 they are **symlinks** to `{app_data}/skills` and `{app_data}/org-skills`.
@@ -112,6 +128,10 @@ While a sandbox is up, host overlay mount points may carry `deny delete` ACLs
 so symlink replacement fails — settings LocalEnv then **overlays the shared
 trees in PathMap**, so lists still match the sandbox (no per-user copy).
 
+`skill_read` for bundled resources (anything other than `SKILL.md`) must use
+session IO (`path_is_file_in_session` / `read_text_in_session`), not host `fs`:
+in a sandbox `skill.source` is a guest path whose host mount point is empty.
+
 Settings `list` / `reload-meta` / zip import must go through
 `AppState::skills_for_ui` / `import_skill_zip_for_ui`
 (internal `bind_settings_user_env`), shared by APP (Tauri) and Web (server).
@@ -119,9 +139,12 @@ Otherwise the UI shows “All 0 / no matching skills”.
 
 ## Implementation entry points
 
+- `crates/pointer-core/src/skills/store.rs` — `SkillRegistryStore` (by `user_key`)
+- `crates/pointer-core/src/agents/store.rs` — `AgentRegistryStore` (by `user_key`)
+- `crates/pointer-core/src/tools/skill.rs` — `skill_read` / `skill_import` resolve the bucket at invoke via session uid
 - `crates/pointer-core/src/agents/mod.rs` — `resolve_skill_ids` / `sub_agent_skill_ids`
 - `crates/pointer-core/src/chat_service/session.rs` — load overrides from settings
-- `crates/pointer-core/src/chat_service/app_state.rs` — `skills_for_ui` / `bind_settings_user_env`
+- `crates/pointer-core/src/chat_service/app_state.rs` — `skills()` / `skills_for` / `skills_for_ui` / `bind_settings_user_env`
 - `crates/pointer-core/src/skills/provenance.rs` — manifest, mutable determination
 - `crates/pointer-core/src/skills/external.rs` — user-tree load, bundled sync
 - `crates/pointer-core/src/skills/external_probe.rs` — first external probe and import

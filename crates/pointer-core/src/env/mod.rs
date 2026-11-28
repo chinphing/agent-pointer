@@ -486,6 +486,11 @@ pub trait Environment: Send + Sync {
 /// `reqwest::blocking` 内部会创建/丢弃 tokio Runtime，直接在 async 线程上跑会 panic：
 /// `Cannot drop a runtime in a context where blocking is not allowed`。
 /// 异步上下文里一律丢到独立线程执行；同步上下文原地执行（不付线程开销）。
+///
+/// 必须包住的典型点（registry 工具跑在 tokio worker，**不会**像 terminal 那样
+/// `spawn_blocking`）：`EnvdFs::{read,write,fill,wait_ready}`、`EnvdEnv::send_signal`、
+/// `EnvdChild`/`EnvdPty` 的 unary、Remote 控制面 HTTP。漏包会出现在 `file_read` /
+/// `file_grep` / MCP spawn 收尾，而不是 Local 宿主 fs。
 pub(crate) fn run_blocking<T, F>(f: F) -> T
 where
     F: FnOnce() -> T + Send,

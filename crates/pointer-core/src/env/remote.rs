@@ -324,8 +324,12 @@ fn volume_names_for(volume_host_path: &Path, mounts: &[Mount]) -> Vec<Option<Str
 /// e2b-local 会创建卷目录并写注册信息；如果目录已存在但没注册，网关会拒绝
 /// （`refusing to use unmanaged docker local volume directory`），需要人工删掉残留目录。
 pub fn ensure_volume(control_url: &str, name: &str) -> Result<()> {
-    let http = build_client()?;
-    ensure_volume_with(&http, control_url, name)
+    let control_url = control_url.to_string();
+    let name = name.to_string();
+    super::run_blocking(move || {
+        let http = build_client()?;
+        ensure_volume_with(&http, &control_url, &name)
+    })
 }
 
 fn ensure_volume_with(

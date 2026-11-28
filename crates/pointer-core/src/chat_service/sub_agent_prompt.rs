@@ -217,9 +217,9 @@ pub(super) fn init_sub_agent_session(
         match definition_source {
             SubAgentDefinitionSource::Registered(source_task) => {
                 let agent = state
-                    .agents
+                    .agents()
                     .get(&source_task.agent_id)
-                    .or_else(|| state.agents.get(DEFAULT_AGENT_ID))
+                    .or_else(|| state.agents().get(DEFAULT_AGENT_ID))
                     .ok_or_else(|| anyhow!("未找到 Agent: {}", source_task.agent_id))?;
                 let def = agent.def().clone();
                 let skill_ids = crate::agents::sub_agent_skill_ids(
@@ -227,7 +227,7 @@ pub(super) fn init_sub_agent_session(
                     enabled_skill_ids,
                     agent_skill_overrides,
                 );
-                let (skill_prompts, session_tools) = state.skills.progressive_context(&skill_ids);
+                let (skill_prompts, session_tools) = state.skills().progressive_context(&skill_ids);
                 let allowed_tools = resolve_agent_tools(&def, &session_tools, &state.tools);
                 let allow_agents = normalize_allow_agents(&crate::agents::effective_allow_agents(
                     &def.allow_agents,
@@ -307,7 +307,7 @@ pub(super) fn init_sub_agent_session(
         &instance_scope.agent_instance_id,
     ));
     if spawn_capability == SubAgentSpawnCapability::Registered {
-        if let Some(block) = delegatable_sub_agents_system_block(&state.agents, &allow_agents) {
+        if let Some(block) = delegatable_sub_agents_system_block(&*state.agents(), &allow_agents) {
             session_extras.push(block);
         }
         if let Some(block) = crate::agents::computer_delegation_block(

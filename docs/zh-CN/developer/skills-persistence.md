@@ -98,17 +98,36 @@ effective = merge missing bundled ids from defaultSkillIds
 [anthropics/skills](https://github.com/anthropics/skills)（MIT，含 `SKILL.md` 与 `scripts/`）
 安装，见 `skills/find-skills`。不要在本仓库手写精简版，也不要把它同步进打包目录 `skills/`。
 
+## 进程内注册表隔离（对照磁盘用户设置）
+
+| 项 | 磁盘 | 内存 | 约定 |
+|----|------|------|------|
+| `user_settings` / 启用清单 | 每用户文件 | **无进程缓存**（按 uid 读盘） | 已对齐 |
+| 技能目录 `SkillRegistry` | 每用户树 + 共享 org/system | **`SkillRegistryStore` 按 `user_key` 分桶** | 禁止全局单例互相覆盖 |
+| 外部智能体 `AgentRegistry` | 每用户 `agents/` | **`AgentRegistryStore` 按 `user_key` 分桶** | 同技能 |
+| 插件发现 `PluginRegistry` | 每用户树 | 已按 session scope 分桶 | 装配写入**当前用户**的 skill/agent 桶 |
+| Share / 平台默认模型 | 共享 | 共享 | 保持 |
+| `ToolRegistry` / MCP | — | 进程级工具面 | **后续**：按用户或会话视图（本票不改） |
+
+uid 解析与 `load_user_settings` 相同：`current_session_user_id` 优先，否则平台登录身份。
+
 ## 设置页列表（APP / Web）
 
 运行时发现根是**当前绑定用户**的
 `{home}/.pointer/skills/{user,org,system}`（见用户目录隔离）。
-进程启动时的 `init_launch` 尚无用户环境，注册表为空是预期行为。
+进程启动时的 `reload_meta` 尚无用户环境——**不得清空**该用户桶内已有外部技能；
+设置页打开时 `skills_for_ui` 在 `bind_settings_user_env` 后**始终**再扫**当前用户**那一桶
+（仅靠 builtins 的 `list()` 非空不足以触发补扫，否则 org/system 会一直空）。
 
 系统 / 企业技能对所有用户是同一棵共享树：用户 home 下用**软链**指向
 `{app_data}/skills` 与 `{app_data}/org-skills`；Docker / remote 沙箱再把
 这两棵树 `:ro` 叠挂到 guest 同名路径。沙箱仍在跑时，宿主上的叠挂点可能
 带 `deny delete` ACL，软链替换会失败——此时设置页 LocalEnv 把共享树
 **叠挂进 PathMap**，列表仍与沙箱一致（不依赖每用户拷贝）。
+
+`skill_read` 读资源（非 `SKILL.md`）必须走会话 IO（`path_is_file_in_session` /
+`read_text_in_session`），不能用宿主 `fs`：沙箱里 `skill.source` 是 guest
+路径，宿主机上对应的是空叠挂点。
 
 设置页 `list` / `reload-meta` / zip 导入必须经
 `AppState::skills_for_ui` / `import_skill_zip_for_ui`
@@ -117,9 +136,12 @@ effective = merge missing bundled ids from defaultSkillIds
 
 ## 实现入口
 
+- `crates/pointer-core/src/skills/store.rs` — `SkillRegistryStore`（按 `user_key`）
+- `crates/pointer-core/src/agents/store.rs` — `AgentRegistryStore`（按 `user_key`）
+- `crates/pointer-core/src/tools/skill.rs` — `skill_read` / `skill_import` 调用时按会话 uid 取桶
 - `crates/pointer-core/src/agents/mod.rs` — `resolve_skill_ids` / `sub_agent_skill_ids`
 - `crates/pointer-core/src/chat_service/session.rs` — 从 settings 加载 overrides
-- `crates/pointer-core/src/chat_service/app_state.rs` — `skills_for_ui` / `bind_settings_user_env`
+- `crates/pointer-core/src/chat_service/app_state.rs` — `skills()` / `skills_for` / `skills_for_ui` / `bind_settings_user_env`
 - `crates/pointer-core/src/skills/provenance.rs` — manifest、mutable 判定
 - `crates/pointer-core/src/skills/external.rs` — 用户树加载、bundled sync
 - `crates/pointer-core/src/skills/external_probe.rs` — 首次外部探测与导入

@@ -243,7 +243,7 @@ impl DispatchService {
             resolve_active_desktop_id(&conv_id, &im_session)
         };
 
-        match detect_agent_switch(&state.agents, &user_text) {
+        match detect_agent_switch(&*state.agents(), &user_text) {
             Some(AgentSwitchAction::SwitchOnly(target)) => {
                 im_session.lead_agent_id = target
                     .lead_agent_id

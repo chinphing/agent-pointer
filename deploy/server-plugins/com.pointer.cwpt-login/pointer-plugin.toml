@@ -1,0 +1,5 @@
+[plugin]
+id = "com.pointer.cwpt-login"
+name = "CWPT Auto Login"
+version = "0.1.0"
+description = "登录 Pointer 后自动 SSO 登录财务报销平台，把会话 cookie 写入用户工作区"

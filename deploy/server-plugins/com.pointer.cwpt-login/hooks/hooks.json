@@ -1,0 +1,7 @@
+{
+  "hooks": {
+    "PostUserLogin": [
+      { "matcher": "*", "command": "hooks/cwpt_login.py", "timeout_ms": 30000 }
+    ]
+  }
+}

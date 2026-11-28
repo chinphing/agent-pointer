@@ -109,6 +109,8 @@ type TurnDiffPreviewTab = BasePreviewTab & {
   diffLines: DiffLine[]
   diffStats: { adds: number; dels: number }
   baselineMissing: boolean
+  /** True when this turn created the file (empty baseline → content). */
+  created: boolean
 }
 type PreviewTab = FilePreviewTab | DiffPreviewTab | TurnDiffPreviewTab
 type PrimaryView = 'terminal' | 'files' | 'changes' | 'desktop'
@@ -509,6 +511,7 @@ async function loadTurnDiffTab(tabItem: TurnDiffPreviewTab) {
       dels: result.diffStats?.dels ?? 0
     }
     tabItem.baselineMissing = Boolean(result.baselineMissing)
+    tabItem.created = Boolean(result.created)
     if (result.baselineMissing) {
       tabItem.error = t('workspace.snapshotMissing')
     }
@@ -544,7 +547,8 @@ function openTurnDiff(conversationId: string, turnId: string, path: string) {
     turnId,
     diffLines: [],
     diffStats: { adds: 0, dels: 0 },
-    baselineMissing: false
+    baselineMissing: false,
+    created: false
   }
   previewTabs.value.push(tabItem)
   const reactiveTab = previewTabs.value[previewTabs.value.length - 1] as TurnDiffPreviewTab
@@ -1492,6 +1496,10 @@ onBeforeUnmount(() => {
           <div v-else-if="previewTab.error && !previewTab.diffLines.length" class="text-xs text-danger break-words p-2">{{ previewTab.error }}</div>
           <template v-else>
             <p v-if="previewTab.error" class="text-[11px] text-muted px-1 pb-1">{{ previewTab.error }}</p>
+            <p
+              v-else-if="previewTab.created"
+              class="text-[11px] text-muted px-1 pb-1"
+            >{{ t('workspace.turnFileCreated') }}</p>
             <DiffView
               v-if="previewTab.diffLines.length"
               fill-height

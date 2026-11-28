@@ -93,7 +93,7 @@ if (isDevBuild && typeof document !== 'undefined') {
 }
 const brandIcon = resolveBrandIcon()
 const desktopSnapshotEnabled = resolveDesktopSnapshotEnabled()
-/** Settings entry: any logged-in user (or admin). Workspace / connections: platform admin only. */
+/** Settings + workspace: any logged-in user (or admin). Connections: platform admin only. */
 const canOpenSettings = useCanOpenSettings()
 const isPlatformAdmin = useIsPlatformAdmin()
 
@@ -126,15 +126,15 @@ const conversationsSectionCollapsed = computed(() => sectionCollapse.value.conve
 const workspacePanelOpen = computed(() => workspacePanel.open)
 
 function setWorkspacePanelOpen(open: boolean) {
-  if (!isPlatformAdmin.value) {
+  if (!canOpenSettings.value) {
     workspacePanel.setOpen(false)
     return
   }
   workspacePanel.setOpen(open)
 }
 
-watch(isPlatformAdmin, admin => {
-  if (!admin) workspacePanel.setOpen(false)
+watch(canOpenSettings, allowed => {
+  if (!allowed) workspacePanel.setOpen(false)
 })
 
 /**
@@ -1618,7 +1618,7 @@ watch(searchQuery, q => {
         >
           <template #actions>
             <button
-              v-if="isPlatformAdmin && !workspacePanelOpen"
+              v-if="canOpenSettings && !workspacePanelOpen"
               type="button"
               class="chrome-icon-btn"
               :title="t('shell.openWorkspace')"
@@ -1645,7 +1645,7 @@ watch(searchQuery, q => {
       </div>
 
       <WorkspacePanel
-        v-if="isPlatformAdmin && workspacePanelOpen"
+        v-if="canOpenSettings && workspacePanelOpen"
         :workspace-root="chat.current?.workspaceRoot ?? ''"
         :conversation-id="chat.current?.id ?? ''"
         @initialize-git="chat.sendUserMessage(GIT_INITIALIZATION_TASK)"

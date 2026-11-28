@@ -145,11 +145,13 @@ not ship envd.** Provide a Linux static binary:
 2. Auto-discover `.dev-sandbox/envd-bin/envd-linux-{arm64,amd64}` (extracted by `scripts/dev-sandbox.sh up`)
 
 On `docker run`, the binary is bind-mounted to `/usr/local/bin/pointer-envd` and
-`127.0.0.1::<ephemeral>→49983` is published; envd starts with `-isnotfc`. Container
-specs include `SPEC_VERSION` (currently **≥10** for the envd port); older containers
-are recreated. **Do not expose 49983 publicly** (no auth in that mode). Exec and
-directory listing still use `docker exec`; the control plane stays Docker, unrelated
-to `backend=envd`.
+`127.0.0.1::<ephemeral>→49983` is published. The container CMD auto-starts
+`sudo -n pointer-envd -isnotfc` (daemon as **root**, matching E2B; image `USER`
+stays `pointer` for agent `docker exec`). Do **not** start envd with a later
+`docker exec`. Spec fingerprint includes `SPEC_VERSION` (**≥15** for auto-start);
+older containers are recreated. **Do not expose 49983 publicly** (no auth in that
+mode). Exec and directory listing still use `docker exec`; the control plane stays
+Docker, unrelated to `backend=envd`.
 
 Session mounts are primarily two volumes: `{users}/{key}/home` → `/home/pointer` (rw) and
 `{users}/{key}/data` → `/data` (rw); plus overlays of `{app_data}/skills` and `{app_data}/org-skills` onto `/home/pointer/.pointer/skills/{system,org}`. Regular users get those overlays `:ro`; **admin sessions mount every volume rw** so they can create `.venv` under org skills for everyone to reuse. Local / host settings use **symlinks** from the user home buckets to those shared trees (copy fallback), with PathMap allowing the targets. Control-plane sync / zip import **preserves** existing `.venv` dirs. Python bytecode for read-only skills goes to `{home}/.cache/pycache`. Default cwd is `/data/workspaces/{slug}`.

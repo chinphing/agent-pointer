@@ -135,9 +135,11 @@ desktop = "docker"
 1. 环境变量 `POINTER_ENVD_BINARY`（绝对路径，**生产必配**）
 2. 自动查找 `.dev-sandbox/envd-bin/envd-linux-{arm64,amd64}`（`scripts/dev-sandbox.sh up` 会从 e2b-local 镜像抽出）
 
-`docker run` 时 bind 到 `/usr/local/bin/pointer-envd`，映射 `127.0.0.1::<随机>→49983`，
-以 `-isnotfc` 启动。容器规格指纹含 `SPEC_VERSION`（当前 **≥10** 才有 envd 端口）；
-旧容器会被强制重建。**不要把 49983 暴露到公网**（该模式无鉴权）。
+`docker run` 时 bind 到 `/usr/local/bin/pointer-envd`，映射 `127.0.0.1::<随机>→49983`。
+容器 CMD 用 `sudo -n pointer-envd -isnotfc` **自启**（daemon 为 root，与 E2B 一致；
+镜像仍保持 `USER=pointer`，agent 的 `docker exec` 不升权）。**不要**事后再
+`docker exec` 拉起 envd。规格指纹含 `SPEC_VERSION`（**≥15** 起为自启契约）；
+旧容器会重建。**不要把 49983 暴露到公网**（该模式无鉴权）。
 命令执行与列目录仍走 `docker exec`；控制面与 `backend=envd`（Cube / e2b-local）无关。
 
 会话挂载以两卷为主：`{users}/{key}/home` → `/home/pointer`（rw），`{users}/{key}/data` → `/data`（rw）；另将安装树 `{app_data}/skills` 与企业 `{app_data}/org-skills` 叠到 `/home/pointer/.pointer/skills/{system,org}`。普通用户这两层为 `:ro`；**admin 会话全部挂载 rw**，以便在 org 技能目录内执行 `python3 -m venv .venv`（员工只读复用同一宿主目录）。Local / 宿主设置页不叠挂，而是在用户 home 下对这两棵共享树建**软链**（失败则拷贝），PathMap 放行软链目标。`library=user` 与插件仍物化进用户树。只读技能的 Python 缓存写 `{home}/.cache/pycache`。控制面 sync / zip 导入会**保留**已有 `.venv`。项目 cwd 为 `/data/workspaces/{slug}`；也可把可编辑用户技能打开为项目。

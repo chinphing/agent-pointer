@@ -26,7 +26,7 @@ Two storage layers: `share_settings.json` (shared; admin-maintained, includes AP
 
 | Section | Sidebar description | What it manages |
 | --- | --- | --- |
-| **Agents** | Tiers and behavior | Which tier each of the three scenes uses, media understanding tiers, web search tiers, personalization rules |
+| **Agents** | Tiers, personalization, and behavior | Personalization rules (top of page), which tier each of the three scenes uses, media understanding tiers, web search tiers |
 | **Models** | Providers and tier mapping | Platform services and custom services, parameters and capabilities. See [Configuring model services](model-providers.md) |
 | **System** | UI, desktop, and runtime | Display, notifications, desktop automation, media generation, runtime, execution, tool permissions |
 | **Automation** | Schedules and webhooks | The scheduled task list and creation; webhook sources. See [scheduled-tasks.md](scheduled-tasks.md) |

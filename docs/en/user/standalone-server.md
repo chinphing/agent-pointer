@@ -279,7 +279,7 @@ More parameter details are in [`../../llm/model-thinking-api.md`](../../zh-CN/ll
 ### Two more that are easy to misjudge
 
 - **Platform-delivered items are read-only for non-administrators**: the "Platform services" under model configuration are read-only for every non-platform-administrator. This is **not a web-only limitation**; the desktop behaves the same way
-- **The workspace panel and the settings entry are gated by administrator rights**: when signing in with a platform account, a non-administrator on the web cannot see the workspace panel or the settings entry; a standalone administrator is not subject to this
+- **Shared settings and Connections stay admin-gated**: when signing in with a platform account, a non-administrator does not see Agents / Models / System / Connections / Debug; the **workspace panel and personal Preferences** are available to any signed-in user
 
 ---
 

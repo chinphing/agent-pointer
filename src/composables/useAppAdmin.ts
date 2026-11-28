@@ -16,10 +16,11 @@ export function useIsPlatformAdmin() {
 }
 
 /**
- * Whether the signed-in user may open Settings (personal sections at least).
+ * Whether the signed-in user may open Settings (personal sections at least)
+ * and the workspace panel.
  *
  * Any logged-in session, or a platform admin (including desktop local
- * operator with no web login). Workspace / connection shortcuts stay on
+ * operator with no web login). Connection shortcuts stay on
  * [`useIsPlatformAdmin`].
  */
 export function useCanOpenSettings() {
@@ -29,8 +30,8 @@ export function useCanOpenSettings() {
 }
 
 /**
- * Admin-gated surfaces that are not the settings entry (workspace panel,
- * connection shortcuts). Alias of [`useIsPlatformAdmin`].
+ * Alias of [`useIsPlatformAdmin`] for connection / share-admin surfaces.
+ * Workspace panel uses [`useCanOpenSettings`] (any signed-in user).
  */
 export function useIsAppAdmin() {
   return useIsPlatformAdmin()

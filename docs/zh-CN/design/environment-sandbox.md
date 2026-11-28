@@ -1262,7 +1262,8 @@ WARN 只陈述事实（「档位 `headless` 默认不带桌面，但配置显式
 
 envd 二进制：`POINTER_ENVD_BINARY` 或 `.dev-sandbox/envd-bin/envd-linux-*`，
 `docker run` 时 bind 到 `/usr/local/bin/pointer-envd`，映射 `127.0.0.1::49983`，
-容器内以 `-isnotfc` 常驻（无鉴权，勿对公网暴露）。`SPEC_VERSION` v10 起强制重建旧容器。
+容器 CMD 用 `sudo -n … -isnotfc` 自启 envd 为 root（无鉴权，勿对公网暴露）；不要事后
+`docker exec` 拉起。`SPEC_VERSION` v15 起为自启契约，旧容器强制重建。
 
 | 方法 | 实现 |
 |---|---|
@@ -1286,8 +1287,9 @@ docker run -d --name pointer-sbx-<conv> \
   -v <user_home_host>:/home/pointer \
   -v <envd_bin_host>:/usr/local/bin/pointer-envd:ro \
   -p 127.0.0.1::49983 \
-  --workdir /data/workspaces <template> sleep infinity
-# 容器内另起 pointer-envd -isnotfc；文件读写走 envd /files
+  --workdir /data/workspaces <template> \
+  sh -c 'sudo -n /usr/local/bin/pointer-envd -isnotfc >/tmp/pointer-envd.log 2>&1 & exec sleep infinity'
+# envd 随 CMD 自启为 root；文件读写走 envd /files
 
 docker rm -f pointer-sbx-<conv>   # destroy，幂等
 ```

@@ -579,7 +579,7 @@
     "languageEn": "English",
     "sections": {
       "assistant": "Agents",
-      "assistantDesc": "Tiers and behavior",
+      "assistantDesc": "Tiers, personalization, and behavior",
       "models": "Models",
       "modelsDesc": "Providers and tier mapping",
       "generation": "System",
@@ -1445,6 +1445,7 @@
     "refreshFailed": "Workspace refresh failed; content may be stale",
     "gitRefreshFailed": "Git changes refresh failed; content may be stale",
     "snapshotMissing": "Pre-turn snapshot not found; results may be incomplete",
+    "turnFileCreated": "Created this turn — full content shown as additions",
     "selectWorkspaceFirst": "Select a workspace first",
     "chooserTitle": "Choose folder",
     "chooserUp": "Parent folder",

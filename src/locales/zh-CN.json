@@ -579,7 +579,7 @@
     "languageEn": "English",
     "sections": {
       "assistant": "智能体",
-      "assistantDesc": "档位与行为",
+      "assistantDesc": "档位、个性化与行为",
       "models": "模型配置",
       "modelsDesc": "服务商与档位映射",
       "generation": "系统设置",
@@ -1445,6 +1445,7 @@
     "refreshFailed": "工作区刷新失败，显示的可能不是最新内容",
     "gitRefreshFailed": "Git 变更刷新失败，显示的可能不是最新内容",
     "snapshotMissing": "未找到本轮修改前快照，显示结果可能不完整",
+    "turnFileCreated": "本轮新建文件，以下为完整内容（全部为新增）",
     "selectWorkspaceFirst": "请先选择工作区",
     "chooserTitle": "选择目录",
     "chooserUp": "上级目录",

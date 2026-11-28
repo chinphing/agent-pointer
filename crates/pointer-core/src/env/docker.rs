@@ -20,8 +20,9 @@
 //! - 命令执行：`docker exec`
 //! - 交互终端：宿主 `portable_pty` 包一层 `docker exec -it`（tty 由 `-t` 分配）
 //!
-//! envd 二进制默认从 `POINTER_ENVD_BINARY` 或 `.dev-sandbox/envd-bin/` 挂进容器，
-//! 以 `-isnotfc` 常驻；端口只绑 `127.0.0.1`（无鉴权，勿对公网暴露）。
+//! envd 二进制默认从 `POINTER_ENVD_BINARY` 或 `.dev-sandbox/envd-bin/` 挂进容器；
+//! 容器 CMD 用 `sudo -n … -isnotfc` **自启为 root**（对齐 E2B），不再事后
+//! `docker exec` 拉起。端口只绑 `127.0.0.1`（无鉴权，勿对公网暴露）。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -152,7 +153,8 @@ impl DockerSpec {
 /// v8 → v9：镜像改成分层构建（base → headless → desktop），desktop 档位镜像名
 ///   `pointer-sandbox-desktop:latest`，内容变了但名字没变，必须靠版本号让旧容器重建。
 /// v9 → v10：文件 IO 改走容器内 envd（挂载二进制 + 映射 49983），与 RemoteEnv 共用客户端。
-const SPEC_VERSION: u32 = 14; // admin sessions: all skill overlays writable
+/// v14 → v15：envd 随容器自启（root via sudo），不再事后 `docker exec` 拉起。
+const SPEC_VERSION: u32 = 15; // envd auto-start as root at container boot
 
 /// 构造 `docker run` 参数。
 ///
@@ -224,8 +226,14 @@ fn run_args(
     args.push("--workdir".into());
     args.push(spec.workdir.display().to_string());
     args.push(spec.image.clone());
-    args.push("sleep".into());
-    args.push("infinity".into());
+    // Keep image USER=pointer for agent docker exec; elevate only to start envd
+    // (E2B-compatible: daemon as root, workload as pointer). Binary is bind-mounted
+    // at GUEST_ENVD_BIN before this CMD runs — no post-start `docker exec`.
+    args.push("sh".into());
+    args.push("-c".into());
+    args.push(format!(
+        "sudo -n {GUEST_ENVD_BIN} -isnotfc >/tmp/pointer-envd.log 2>&1 & exec sleep infinity"
+    ));
     args
 }
 
@@ -1179,29 +1187,15 @@ fn connect_envd_blocking(container: &str) -> Result<EnvdFs> {
     })?;
     let url = format!("http://127.0.0.1:{port}");
     let files = EnvdFs::new(&url)?;
-    if files.wait_ready(Duration::from_secs(1)).is_ok() {
-        return Ok(files);
-    }
-    log::info!("docker: starting envd in container={container} url={url}");
-    let out = Command::new("docker")
-        .args([
-            "exec",
-            "-d",
-            container,
-            GUEST_ENVD_BIN,
-            "-isnotfc",
-        ])
-        .output()
-        .context("docker exec 启动 envd")?;
-    if !out.status.success() {
-        bail!(
-            "docker: 启动 envd 失败 container={container}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    files
-        .wait_ready(Duration::from_secs(20))
-        .with_context(|| format!("docker: envd 未就绪 container={container} url={url}"))?;
+    // Envd is started by the container CMD (root via sudo). Only wait — do not
+    // `docker exec` a second copy (wrong user / duplicate listeners).
+    log::info!("docker: waiting for envd container={container} url={url}");
+    files.wait_ready(Duration::from_secs(20)).with_context(|| {
+        format!(
+            "docker: envd 未就绪 container={container} url={url} \
+             （应随容器自启；检查 /tmp/pointer-envd.log 与 {GUEST_ENVD_BIN} 挂载）"
+        )
+    })?;
     Ok(files)
 }
 
@@ -1411,6 +1405,14 @@ mod tests {
             "{args}"
         );
         assert!(args.contains(&format!("-p 127.0.0.1::{ENVD_PORT}")), "{args}");
+        assert!(
+            args.contains(&format!("sudo -n {GUEST_ENVD_BIN} -isnotfc")),
+            "envd must auto-start as root via sudo: {args}"
+        );
+        assert!(
+            args.contains("exec sleep infinity"),
+            "container stay-alive after envd: {args}"
+        );
     }
 
     #[test]

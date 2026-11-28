@@ -59,6 +59,7 @@ An enterprise intranet is a different story: it requires **deploying the control
 | [control-plane-ext-seam.md](control-plane-ext-seam.md) | Control-plane seam: backend `Ext` trait + frontend `@ext`; the open-source / private boundary |
 | [skills-compatibility.md](skills-compatibility.md) | `SKILL.md` format and Codex / Agent directory compatibility |
 | [skills-persistence.md](skills-persistence.md) | Load order, persistence, Curator (implementation-oriented) |
+| [user-settings-fields.md](user-settings-fields.md) | Adding settings fields: Rust `UserSettings` + share/personal layers so frontend-only changes do not lose persistence |
 
 For user import and enabling see [`../user/skills.md`](../user/skills.md).
 

@@ -2039,6 +2039,11 @@ fn default_collapse_process_by_default() -> bool {
     false
 }
 
+/// Default: show the per-turn file-change summary under chat turns.
+fn default_show_turn_file_changes() -> bool {
+    true
+}
+
 fn default_media_oss_key_prefix() -> String {
     "pointer-media-attachments/".to_string()
 }
@@ -2208,6 +2213,12 @@ pub struct UserSettings {
         rename = "collapseProcessByDefault"
     )]
     pub collapse_process_by_default: bool,
+    /// Show the per-turn file-change summary under chat turns (UI preference).
+    #[serde(
+        default = "default_show_turn_file_changes",
+        rename = "showTurnFileChanges"
+    )]
+    pub show_turn_file_changes: bool,
     #[serde(default, rename = "mediaOss")]
     pub media_oss: MediaOssConfig,
     // --- Model-service config (user-configurable; persisted in user_settings.json) ---
@@ -2428,6 +2439,7 @@ impl Default for UserSettings {
             computer_auto_compact: default_computer_auto_compact(),
             play_sound_on_finish: default_play_sound_on_finish(),
             collapse_process_by_default: default_collapse_process_by_default(),
+            show_turn_file_changes: default_show_turn_file_changes(),
             media_oss: MediaOssConfig::default(),
             providers: default_providers_empty(),
             active_provider_id: default_active_provider_id(),
@@ -5346,6 +5358,23 @@ mod effective_extra_body_tests {
         // Missing field falls back to the default (false) instead of erroring.
         let absent: UserSettings = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(!absent.collapse_process_by_default);
+    }
+
+    #[test]
+    fn show_turn_file_changes_round_trip_and_default_true() {
+        let default_user = UserSettings::default();
+        assert!(default_user.show_turn_file_changes);
+
+        let user: UserSettings = serde_json::from_value(serde_json::json!({
+            "showTurnFileChanges": false
+        }))
+        .unwrap();
+        assert!(!user.show_turn_file_changes);
+        let json = serde_json::to_value(user).unwrap();
+        assert_eq!(json["showTurnFileChanges"], serde_json::json!(false));
+
+        let absent: UserSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(absent.show_turn_file_changes);
     }
 
     #[test]

@@ -48,6 +48,7 @@ pub fn apply_share_onto_user(user: &mut UserSettings, share: &UserSettings) {
     user.curator_interval_days = share.curator_interval_days;
     user.computer_auto_compact = share.computer_auto_compact;
     user.collapse_process_by_default = share.collapse_process_by_default;
+    user.show_turn_file_changes = share.show_turn_file_changes;
     user.task_board_show_child_boards = share.task_board_show_child_boards;
     user.user_dynamic_inject_enabled = share.user_dynamic_inject_enabled;
     user.agent_default_models = share.agent_default_models.clone();

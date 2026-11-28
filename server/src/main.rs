@@ -116,12 +116,23 @@ async fn list_workspace_directory(
     Query(q): Query<WorkspacePathQuery>,
 ) -> Result<Json<Vec<pointer_core::workspace_read::WorkspaceEntry>>, ApiError> {
     require_platform_access(&state)?;
-    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &q.workspace_root)?;
-    Ok(Json(pointer_core::workspace_read::list_directory(
-        env.env(),
-        std::path::Path::new(&q.workspace_root),
-        q.relative_path.as_deref(),
-    )?))
+    let workspace_root = q.workspace_root.clone();
+    let relative_path = q.relative_path.clone();
+    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &workspace_root)?;
+    let env_arc = env.env_arc();
+    // Docker/envd FS uses reqwest::blocking — must not run on the tokio worker.
+    let entries = tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_read::list_directory(
+            env_arc.as_ref(),
+            std::path::Path::new(&workspace_root),
+            relative_path.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("workspace list task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    drop(env);
+    Ok(Json(entries))
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,13 +153,23 @@ async fn search_workspace_entries(
 ) -> Result<Json<Vec<pointer_core::workspace_read::WorkspaceEntry>>, ApiError> {
     require_platform_access(&state)?;
     let limit = q.limit.unwrap_or(80).clamp(1, 200) as usize;
-    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &q.workspace_root)?;
-    Ok(Json(pointer_core::workspace_read::search_entries(
-        env.env(),
-        std::path::Path::new(&q.workspace_root),
-        &q.query,
-        limit,
-    )?))
+    let workspace_root = q.workspace_root.clone();
+    let query = q.query.clone();
+    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &workspace_root)?;
+    let env_arc = env.env_arc();
+    let entries = tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_read::search_entries(
+            env_arc.as_ref(),
+            std::path::Path::new(&workspace_root),
+            &query,
+            limit,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("workspace search task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    drop(env);
+    Ok(Json(entries))
 }
 
 async fn read_workspace_file(
@@ -156,13 +177,23 @@ async fn read_workspace_file(
     Query(q): Query<WorkspacePathQuery>,
 ) -> Result<Json<pointer_core::workspace_read::WorkspaceFilePreview>, ApiError> {
     require_platform_access(&state)?;
-    let relative_path = q.relative_path.as_deref().unwrap_or("");
-    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &q.workspace_root)?;
-    Ok(Json(pointer_core::workspace_read::read_file(
-        env.env(),
-        std::path::Path::new(&q.workspace_root),
-        relative_path,
-    )?))
+    let workspace_root = q.workspace_root.clone();
+    let relative_path = q.relative_path.clone().unwrap_or_default();
+    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &workspace_root)?;
+    let env_arc = env.env_arc();
+    // Blocking HTTP Range reads panic if run on the async worker (nested runtime drop).
+    let preview = tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_read::read_file(
+            env_arc.as_ref(),
+            std::path::Path::new(&workspace_root),
+            &relative_path,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("workspace read task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    drop(env);
+    Ok(Json(preview))
 }
 
 /// Stream workspace file bytes for inline image/PDF preview in the web UI.
@@ -220,13 +251,21 @@ async fn delete_workspace_path(
     Query(q): Query<WorkspacePathQuery>,
 ) -> Result<StatusCode, ApiError> {
     require_platform_access(&state)?;
-    let relative_path = q.relative_path.as_deref().unwrap_or("");
-    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &q.workspace_root)?;
-    pointer_core::workspace_read::delete_path(
-        env.env(),
-        std::path::Path::new(&q.workspace_root),
-        relative_path,
-    )?;
+    let workspace_root = q.workspace_root.clone();
+    let relative_path = q.relative_path.clone().unwrap_or_default();
+    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &workspace_root)?;
+    let env_arc = env.env_arc();
+    tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_read::delete_path(
+            env_arc.as_ref(),
+            std::path::Path::new(&workspace_root),
+            &relative_path,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("workspace delete task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    drop(env);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -235,11 +274,20 @@ async fn get_workspace_git_status(
     Query(q): Query<WorkspacePathQuery>,
 ) -> Result<Json<pointer_core::workspace_read::GitStatusResponse>, ApiError> {
     require_platform_access(&state)?;
-    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &q.workspace_root)?;
-    Ok(Json(pointer_core::workspace_read::git_status_response(
-        env.env(),
-        std::path::Path::new(&q.workspace_root),
-    )?))
+    let workspace_root = q.workspace_root.clone();
+    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &workspace_root)?;
+    let env_arc = env.env_arc();
+    let status = tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_read::git_status_response(
+            env_arc.as_ref(),
+            std::path::Path::new(&workspace_root),
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("workspace git status task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    drop(env);
+    Ok(Json(status))
 }
 
 async fn get_workspace_git_diff(
@@ -247,14 +295,24 @@ async fn get_workspace_git_diff(
     Query(q): Query<WorkspacePathQuery>,
 ) -> Result<Json<pointer_core::workspace_read::GitDiff>, ApiError> {
     require_platform_access(&state)?;
-    let relative_path = q.relative_path.as_deref().unwrap_or("");
-    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &q.workspace_root)?;
-    Ok(Json(pointer_core::workspace_read::git_diff(
-        env.env(),
-        std::path::Path::new(&q.workspace_root),
-        relative_path,
-        q.status.as_deref(),
-    )?))
+    let workspace_root = q.workspace_root.clone();
+    let relative_path = q.relative_path.clone().unwrap_or_default();
+    let status = q.status.clone();
+    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &workspace_root)?;
+    let env_arc = env.env_arc();
+    let diff = tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_read::git_diff(
+            env_arc.as_ref(),
+            std::path::Path::new(&workspace_root),
+            &relative_path,
+            status.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("workspace git diff task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    drop(env);
+    Ok(Json(diff))
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,12 +331,23 @@ async fn get_turn_file_diff(
     Query(q): Query<TurnFileDiffQuery>,
 ) -> Result<Json<pointer_core::turn_file_baseline::TurnFileDiff>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(pointer_core::turn_file_baseline::turn_file_diff(
-        &q.conversation_id,
-        &q.turn_id,
-        std::path::Path::new(&q.workspace_root),
-        &q.path,
-    )?))
+    require_conversation_access(&state, &q.conversation_id)?;
+    let conversation_id = q.conversation_id.clone();
+    let turn_id = q.turn_id.clone();
+    let workspace_root = q.workspace_root.clone();
+    let path = q.path.clone();
+    let diff = tokio::task::spawn_blocking(move || {
+        pointer_core::turn_file_baseline::turn_file_diff(
+            &conversation_id,
+            &turn_id,
+            std::path::Path::new(&workspace_root),
+            &path,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("turn file diff task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    Ok(Json(diff))
 }
 
 #[derive(Debug, Deserialize)]

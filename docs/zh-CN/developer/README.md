@@ -59,6 +59,7 @@ npm run web:dev
 | [control-plane-ext-seam.md](control-plane-ext-seam.md) | 控制面扩展缝：后端 `Ext` trait + 前端 `@ext`，开源仓与私有仓的边界 |
 | [skills-compatibility.md](skills-compatibility.md) | `SKILL.md` 格式与 Codex / Agent 目录兼容 |
 | [skills-persistence.md](skills-persistence.md) | 加载顺序、持久化、Curator（实现向） |
+| [user-settings-fields.md](user-settings-fields.md) | 新增设置字段：Rust `UserSettings` + share/personal 分层，避免只改前端丢持久化 |
 
 用户导入与启用见 [`../user/skills.md`](../user/skills.md)。
 

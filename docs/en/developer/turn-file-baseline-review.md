@@ -6,6 +6,7 @@ English | [简体中文](../../zh-CN/developer/turn-file-baseline-review.md)
 
 1. **Tool result and UI are decoupled**: the tool result of `file_edit` / `file_write` **does not contain** `diff_lines` (`path` / `success` / `stats`; edit also has `replaced`, write also has `bytesWritten` / `created`). The Diff fragment on the tool row is computed on the fly by the frontend from the `oldString`/`newString` in the arguments; the whole-file net diff is computed lazily from the turn baseline.
 2. **Turn baseline**: within a **main-Agent user turn** of the same conversation, before the **first** `file_edit` / `file_write` on a path, the full text at that moment (empty if newly created) is written into the app data directory.
+   - Net turn diff is turn-start ↔ turn-end only; same-turn intermediate steps are ignored. Create-then-edit → empty baseline vs final content (whole file as additions) is expected.
    - `turn_id` must be the lead's user message id; a sub-Agent's host stub / scoped user row **must not** be used as the anchor (otherwise you get "no snapshot found for before this turn's changes").
    - A `file_edit` / `file_write` inside a sub-Agent also goes through the registry's `TurnBaselineGuard` and shares the above `turn_id` with the main Agent.
 3. **Conversation footer**: at the end of each turn it lists the files changed in that turn (including scoped sub-Agents).

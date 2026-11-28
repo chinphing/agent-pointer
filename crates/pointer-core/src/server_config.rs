@@ -104,11 +104,6 @@ struct ServerSection {
     /// `POINTER_SERVER_BRAND_ICON`. Empty → `/app-icon.png`.
     #[serde(default)]
     brand_icon: String,
-    /// Show the desktop snapshot button. Maps to
-    /// `POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED`. When unset, auto-detects
-    /// whether the host has a display (hide on headless / non-UI hosts).
-    #[serde(default)]
-    desktop_snapshot_enabled: Option<bool>,
     /// Platform user ids allowed to log in (maps to `POINTER_SERVER_ALLOWED_USER_IDS`).
     #[serde(default)]
     allowed_user_ids: Vec<String>,
@@ -643,12 +638,6 @@ fn parse_toml_file(path: &Path, base_dir: &Path) -> Result<Vec<(String, String)>
         base_dir,
         false,
     );
-    if let Some(enabled) = parsed.server.desktop_snapshot_enabled {
-        pairs.push((
-            "POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED".to_string(),
-            if enabled { "true" } else { "false" }.to_string(),
-        ));
-    }
     if !parsed.server.allowed_user_ids.is_empty() {
         let joined = parsed
             .server
@@ -1477,7 +1466,6 @@ turn_elapsed_active = "任务处理中"
 turn_elapsed_done = "任务已完成"
 brand_name = "Acme 助手"
 brand_icon = "/branding/logo.png"
-desktop_snapshot_enabled = false
 "#,
         )
         .unwrap();
@@ -1519,11 +1507,6 @@ desktop_snapshot_enabled = false
         assert_eq!(
             map.get("POINTER_SERVER_BRAND_ICON").map(String::as_str),
             Some("/branding/logo.png")
-        );
-        assert_eq!(
-            map.get("POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED")
-                .map(String::as_str),
-            Some("false")
         );
     }
 

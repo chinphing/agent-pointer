@@ -370,7 +370,6 @@ skills_dir = "skills"
 # turn_elapsed_done = "任务已完成"               # env POINTER_SERVER_TURN_ELAPSED_DONE
 # brand_name = "Acme 助手"                      # env POINTER_SERVER_BRAND_NAME
 # brand_icon = "/branding/logo.png"            # env POINTER_SERVER_BRAND_ICON (shared by top-left / bottom-left)
-# desktop_snapshot_enabled = false             # env POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED
 # (the in-progress collapse bar requires "collapse execution process by default" to be enabled in assistant settings; the server does not force it)
 
 # SSE first-frame padding comment frame (tunnels buffer-type firewalls; off by default)
@@ -425,7 +424,6 @@ skills_dir = "skills"
 | `turn_elapsed_done` | `POINTER_SERVER_TURN_ELAPSED_DONE` | Prefix for the elapsed time of a finished turn | `工作` (Working) |
 | `brand_name` | `POINTER_SERVER_BRAND_NAME` | Product name in the sidebar / top bar | `Pointer` |
 | `brand_icon` | `POINTER_SERVER_BRAND_ICON` | Logo shared by the top-left and bottom-left corners | `/app-icon.png` |
-| `desktop_snapshot_enabled` | `POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED` | Desktop screenshot button | auto-detect displays |
 | `app_data_dir` | `POINTER_APP_DATA_DIR` | Runtime data root directory | OS default (the same rule as the desktop `PointerApp`) |
 | `sse_padding_enabled` | `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE first-frame padding | `false` |
 | `sse_padding_bytes` | `POINTER_SERVER_SSE_PADDING_BYTES` | Padding byte count | `10240` |

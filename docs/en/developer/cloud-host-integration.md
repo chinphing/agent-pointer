@@ -59,7 +59,6 @@ Conversation → cloud pointer-server reports token usage with the partner sessi
 ## Web capabilities (same-origin pointer-server)
 
 - **Attachments**: `GET /api/chat/media-download` / `media-stream` for download and inline preview
-- **View desktop**: the sidebar's "View desktop" button → `POST /api/computer/manual-snapshot` (captures the screen of the host running pointer-server)
 
 ## Phase 2 (not implemented)
 

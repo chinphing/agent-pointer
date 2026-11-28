@@ -13,7 +13,7 @@ For **contributors to this repository and packaging maintainers**. To change the
 | [**docs-site.md**](docs-site.md) | **Docs site rules**: tiers, `SITE_EXCLUDES`, sidebar and routes, preview and link checks |
 | [**macos-window-chrome.md**](macos-window-chrome.md) | **macOS traffic lights and top-bar alignment** (reapply/repair, compact mode, constant sync, troubleshooting) |
 | [../../ui/visual-theme.md](../../zh-CN/ui/visual-theme.md) | **UI colour tokens** (greyscale surfaces + system blue; `slate-*` / hard-coded hex are forbidden; except Diff) |
-| [web-media-and-desktop-snapshot.md](web-media-and-desktop-snapshot.md) | Web media and desktop snapshots |
+| [web-media-and-desktop-snapshot.md](web-media-and-desktop-snapshot.md) | Web attachments and media |
 | [coder-agent-offline-eval-setup.md](coder-agent-offline-eval-setup.md) | Coder offline evaluation environment setup |
 
 > `macos-window-chrome.md` and `web-media-and-desktop-snapshot.md` are **UI implementation** docs; the sidebar lists them under **Internals → UI notes** (placement by config, files never move — see [docs site rules](docs-site.md)).

@@ -915,10 +915,6 @@ async fn run() -> anyhow::Result<()> {
             "/api/computer/round-screen-preview",
             get(preview_computer_round_screen),
         )
-        .route(
-            "/api/computer/manual-snapshot",
-            post(manual_computer_snapshot),
-        )
         .route("/api/computer/locate", post(locate_element_endpoint))
         .route("/api/computer/monitors", get(list_computer_monitors))
         .route(
@@ -1638,23 +1634,6 @@ async fn preview_computer_round_screen(
     Ok(Json(
         capture_debug::read_computer_capture_preview(&q.rel_path).map_err(ApiError::from)?,
     ))
-}
-
-async fn manual_computer_snapshot(State(state): State<ServerState>) -> Result<Response, ApiError> {
-    require_platform_access(&state)?;
-    let jpeg = capture_debug::capture_manual_desktop_snapshot_jpeg().map_err(ApiError::from)?;
-    let mut response = Response::new(jpeg.into());
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
-    response.headers_mut().insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_static("inline"),
-    );
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response)
 }
 
 async fn api_ready() -> Result<&'static str, StatusCode> {
@@ -2650,7 +2629,6 @@ mod conversation_access_tests {
         for handler in [
             "preview_computer_annotated_screen",
             "preview_computer_round_screen",
-            "manual_computer_snapshot",
             "list_computer_monitors",
             "set_computer_conversation_monitor",
             "confirm_computer_monitor_pick",
@@ -5254,7 +5232,6 @@ const TURN_ELAPSED_ACTIVE_META: &str = "pointer-turn-elapsed-active";
 const TURN_ELAPSED_DONE_META: &str = "pointer-turn-elapsed-done";
 const BRAND_NAME_META: &str = "pointer-brand-name";
 const BRAND_ICON_META: &str = "pointer-brand-icon";
-const DESKTOP_SNAPSHOT_META: &str = "pointer-desktop-snapshot";
 const DEFAULT_BRAND_NAME: &str = "Pointer";
 const DEFAULT_BRAND_ICON: &str = "/app-icon.png";
 
@@ -5371,45 +5348,6 @@ fn resolve_brand_icon() -> String {
         .unwrap_or_else(|| DEFAULT_BRAND_ICON.to_string())
 }
 
-/// `true` / `1` / `yes` / `on` → show; `false` / `0` / `no` / `off` → hide.
-/// When unset, auto-detect host displays (hide on headless / non-UI hosts).
-fn resolve_desktop_snapshot_enabled() -> bool {
-    match std::env::var("POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED") {
-        Ok(raw) => {
-            let v = raw.trim().to_ascii_lowercase();
-            if v.is_empty() {
-                return host_has_desktop_display();
-            }
-            matches!(v.as_str(), "1" | "true" | "yes" | "on")
-        }
-        Err(_) => host_has_desktop_display(),
-    }
-}
-
-fn host_has_desktop_display() -> bool {
-    use std::sync::OnceLock;
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        match pointer_core::agents::computer::screen::list_monitors() {
-            Ok(monitors) => {
-                let ok = !monitors.is_empty();
-                if !ok {
-                    log::info!(
-                        "pointer-server: no displays found; desktop snapshot button hidden (set POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED=true to force)"
-                    );
-                }
-                ok
-            }
-            Err(err) => {
-                log::info!(
-                    "pointer-server: display probe failed ({err:#}); desktop snapshot button hidden (set POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED=true to force)"
-                );
-                false
-            }
-        }
-    })
-}
-
 /// Rewrite SPA shell branding: tab `<title>`, composer placeholder, and optional
 /// welcome tip / turn-elapsed label overrides.
 fn apply_web_branding(html_bytes: &[u8]) -> String {
@@ -5449,15 +5387,6 @@ fn apply_web_branding(html_bytes: &[u8]) -> String {
         &out,
         BRAND_ICON_META,
         &html_escape_text(&resolve_brand_icon()),
-    );
-    out = replace_or_inject_meta(
-        &out,
-        DESKTOP_SNAPSHOT_META,
-        if resolve_desktop_snapshot_enabled() {
-            "1"
-        } else {
-            "0"
-        },
     );
     out
 }
@@ -5555,7 +5484,6 @@ mod page_title_tests {
         std::env::remove_var("POINTER_SERVER_TURN_ELAPSED_DONE");
         std::env::remove_var("POINTER_SERVER_BRAND_NAME");
         std::env::remove_var("POINTER_SERVER_BRAND_ICON");
-        std::env::remove_var("POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED");
     }
 
     #[test]
@@ -5646,12 +5574,11 @@ mod page_title_tests {
         );
     }
     #[test]
-    fn injects_brand_name_icon_and_snapshot_meta() {
+    fn injects_brand_name_and_icon_meta() {
         let _guard = env_guard();
         clear_branding_env();
         std::env::set_var("POINTER_SERVER_BRAND_NAME", "财务助手");
         std::env::set_var("POINTER_SERVER_BRAND_ICON", "/branding/logo.png");
-        std::env::set_var("POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED", "false");
         let html = "<head><title>old</title></head>";
         let out = apply_web_branding(html.as_bytes());
         assert!(
@@ -5660,10 +5587,6 @@ mod page_title_tests {
         );
         assert!(
             out.contains(r#"name="pointer-brand-icon" content="/branding/logo.png""#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"name="pointer-desktop-snapshot" content="0""#),
             "{out}"
         );
         clear_branding_env();

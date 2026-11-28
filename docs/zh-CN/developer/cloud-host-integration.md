@@ -59,7 +59,6 @@ WebView → 云实例 ?code= → 云 pointer-server 换码 → partner JWT + LLM
 ## Web 端能力（pointer-server 同源）
 
 - **附件**：`GET /api/chat/media-download` / `media-stream` 下载与 inline 预览
-- **查看桌面**：侧栏「查看桌面」按钮 → `POST /api/computer/manual-snapshot`（捕获 pointer-server 所在主机屏幕）
 
 ## 第二期（未实现）
 

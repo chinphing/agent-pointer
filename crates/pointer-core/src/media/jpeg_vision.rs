@@ -10,21 +10,13 @@ use super::apply::{HARD_IMAGE_MAX_BYTES, INLINE_IMAGE_MAX_BYTES};
 /// Longest side (px) sent to vision models — keeps OCR-readable text while reducing upload size.
 pub const VISION_IMAGE_MAX_LONG_EDGE: u32 = 1400;
 
-/// Longest side for web manual desktop preview (matches UI modal max width; 5s polling).
-pub const MANUAL_PREVIEW_MAX_LONG_EDGE: u32 = 1280;
-
 /// Target max encoded size per vision image; re-encode / shrink until under this when possible.
 pub const VISION_JPEG_MAX_BYTES: usize = INLINE_IMAGE_MAX_BYTES;
 
-/// Target max JPEG for manual desktop preview API (~5s refresh over WAN).
-pub const MANUAL_PREVIEW_JPEG_MAX_BYTES: usize = 100 * 1024;
-
 const MIN_LONG_EDGE: u32 = 640;
-const MANUAL_PREVIEW_MIN_LONG_EDGE: u32 = 480;
 const JPEG_QUALITIES: [u8; 4] = [85, 75, 65, 55];
 /// Desktop screenshot encode ladder (matches [`crate::agents::computer::vision::screen::SCREENSHOT_JPEG_QUALITY`]).
 const SCREENSHOT_JPEG_QUALITIES: [u8; 5] = [88, 85, 75, 65, 55];
-const MANUAL_PREVIEW_JPEG_QUALITIES: [u8; 4] = [68, 58, 48, 38];
 
 fn downscale_long_edge(img: DynamicImage, max_long_edge: u32, label: &str) -> DynamicImage {
     let (w0, h0) = img.dimensions();
@@ -115,27 +107,6 @@ pub fn prepare_jpeg_for_vision(bytes: &[u8], label: &str) -> Result<Vec<u8>> {
         VISION_JPEG_MAX_BYTES,
         MIN_LONG_EDGE,
         &JPEG_QUALITIES,
-    )
-}
-
-/// Downscale and re-encode a desktop JPEG for web manual preview (bandwidth-friendly polling).
-pub fn prepare_jpeg_for_manual_preview(bytes: &[u8]) -> Result<Vec<u8>> {
-    if bytes.is_empty() {
-        anyhow::bail!("vision jpeg manual-preview: empty input");
-    }
-    let img = image::load_from_memory(bytes).context("decode manual preview jpeg")?;
-    let (w0, h0) = img.dimensions();
-    if bytes.len() <= MANUAL_PREVIEW_JPEG_MAX_BYTES && w0.max(h0) <= MANUAL_PREVIEW_MAX_LONG_EDGE {
-        return Ok(bytes.to_vec());
-    }
-    prepare_image_with_limits(
-        img,
-        "manual-preview",
-        Some((bytes.len(), (w0, h0))),
-        MANUAL_PREVIEW_MAX_LONG_EDGE,
-        MANUAL_PREVIEW_JPEG_MAX_BYTES,
-        MANUAL_PREVIEW_MIN_LONG_EDGE,
-        &MANUAL_PREVIEW_JPEG_QUALITIES,
     )
 }
 
@@ -252,14 +223,5 @@ mod tests {
         let decoded = image::load_from_memory(&out).unwrap();
         assert!(decoded.width().max(decoded.height()) <= VISION_IMAGE_MAX_LONG_EDGE);
         assert!(out.len() <= VISION_JPEG_MAX_BYTES);
-    }
-
-    #[test]
-    fn manual_preview_downscales_and_caps_size() {
-        let input = solid_jpeg(2560, 1440);
-        let out = prepare_jpeg_for_manual_preview(&input).unwrap();
-        let img = image::load_from_memory(&out).unwrap();
-        assert!(img.width().max(img.height()) <= MANUAL_PREVIEW_MAX_LONG_EDGE);
-        assert!(out.len() <= MANUAL_PREVIEW_JPEG_MAX_BYTES);
     }
 }

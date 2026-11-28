@@ -42,14 +42,12 @@ import { showScrollbarWhileScrolling } from '../../lib/autoHideScrollbar'
 import { useSidebarSectionCollapse } from '../../composables/useSidebarSectionCollapse'
 import WindowControls from './WindowControls.vue'
 import WindowDragRegion from './WindowDragRegion.vue'
-import DesktopSnapshotButton from './DesktopSnapshotButton.vue'
 import AccountMenu from './AccountMenu.vue'
 import ChatTopBar from '../chat/ChatTopBar.vue'
 import { isTauriRuntime } from '../../lib/runtime'
 import {
   resolveBrandIcon,
-  resolveBrandName,
-  resolveDesktopSnapshotEnabled
+  resolveBrandName
 } from '../../lib/webBranding'
 import { OpenSettingsKey } from '../../lib/settingsDialogKey'
 import { useCanOpenSettings, useIsPlatformAdmin } from '../../composables/useAppAdmin'
@@ -92,7 +90,6 @@ if (isDevBuild && typeof document !== 'undefined') {
   document.title = 'Pointer Dev · AI 工作台'
 }
 const brandIcon = resolveBrandIcon()
-const desktopSnapshotEnabled = resolveDesktopSnapshotEnabled()
 /** Settings + workspace: any logged-in user (or admin). Connections: platform admin only. */
 const canOpenSettings = useCanOpenSettings()
 const isPlatformAdmin = useIsPlatformAdmin()
@@ -1600,7 +1597,6 @@ watch(searchQuery, q => {
 
           <!-- F: 侧栏底栏 -->
           <div class="p-2 border-t border-border flex shrink-0 items-center gap-1">
-            <DesktopSnapshotButton v-if="desktopSnapshotEnabled" />
             <AccountMenu @open-settings="section => $emit('open-settings', section)" />
           </div>
         </div>

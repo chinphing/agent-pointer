@@ -16,7 +16,6 @@ Standalone server 可覆盖空会话欢迎提示与「工作」耗时前缀，�
 | `turn_elapsed_done` | `POINTER_SERVER_TURN_ELAPSED_DONE` | `pointer-turn-elapsed-done` | `工作` |
 | `brand_name` | `POINTER_SERVER_BRAND_NAME` | `pointer-brand-name` | `Pointer` |
 | `brand_icon` | `POINTER_SERVER_BRAND_ICON` | `pointer-brand-icon` | `/app-icon.png` |
-| `desktop_snapshot_enabled` | `POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED` | `pointer-desktop-snapshot` (`1`/`0`) | 自动探测显示器；无桌面则隐藏截图按钮 |
 
 可选字段仅在非空时写入 meta。本地 Vite 可用同名 `VITE_*` 覆盖（优先于 meta）。
 
@@ -32,7 +31,6 @@ turn_elapsed_active = "任务处理中"
 turn_elapsed_done = "任务已完成"
 brand_name = "Acme 助手"
 brand_icon = "/branding/logo.png"
-desktop_snapshot_enabled = false
 ```
 
 ## 行为约定
@@ -41,8 +39,7 @@ desktop_snapshot_enabled = false
 2. **耗时前缀**：进行中用 active；结束后用 done。未知耗时为 `{prefix}耗时未知`（默认仍为 `工作耗时未知`）。
 3. **默认收缩执行过程**：不由 server 强制。定制部署若要在进行中看到收起条，请在助手设置打开「默认收缩执行过程」（见 [turn-elapsed.md](turn-elapsed.md)）。
 4. **品牌名 / 图标**：侧栏/顶栏品牌字与左上角、左下角 logo 读取 `brand_name` / `brand_icon`（两处共用同一图标）；未配置时保持产品默认 `Pointer` 与 `/app-icon.png`。
-5. **桌面截图按钮**：桌面客户端固定不显示，不读 meta 和环境变量。Web / standalone 由服务端写入 `pointer-desktop-snapshot`：有显示器为 `1`，无显示器为 `0`；未注入时不显示。可强制 `desktop_snapshot_enabled = true|false`，或用 `VITE_DESKTOP_SNAPSHOT_ENABLED` 覆盖网页端。
-6. **非管理员**：不能打开设置（账户菜单隐藏「设置」、相关入口与 `openSettings` 均拦截）；右侧工作区按钮与面板不显示。
+5. **非管理员**：不能打开设置（账户菜单隐藏「设置」、相关入口与 `openSettings` 均拦截）；右侧工作区按钮与面板不显示。
 
 ## 不做
 

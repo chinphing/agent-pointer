@@ -66,8 +66,6 @@ public_url = "https://pointer.example.com"
 # Brand name / logo (optional; top-left & bottom-left share brand_icon)
 # brand_name = "财务助手"
 # brand_icon = "/branding/logo.png"
-# Desktop snapshot button (optional; unset = auto-detect display)
-# desktop_snapshot_enabled = false
 # SSE 首帧 padding 注释帧（穿透缓冲型防火墙/反向代理；默认关闭，需要时显式开启 sse_padding_enabled = true）
 # sse_padding_enabled = false
 # sse_padding_bytes = 10240
@@ -96,7 +94,7 @@ sudo systemctl status pointer-server
 
 ### Web 品牌文案（可选）
 
-在 `[server]` 中可覆盖标签页标题、输入框占位、全新空会话欢迎 tip、回合耗时前缀、品牌名/图标与桌面截图开关（`page_title` / `composer_placeholder` / `welcome_tip_*` / `turn_elapsed_*` / `brand_name` / `brand_icon` / `desktop_snapshot_enabled`）。对应环境变量见下方「环境变量」表。行为说明见开发者文档旁的 [`../ui/web-branding-welcome-elapsed.md`](../ui/web-branding-welcome-elapsed.md)。
+在 `[server]` 中可覆盖标签页标题、输入框占位、全新空会话欢迎 tip、回合耗时前缀与品牌名/图标（`page_title` / `composer_placeholder` / `welcome_tip_*` / `turn_elapsed_*` / `brand_name` / `brand_icon`）。对应环境变量见下方「环境变量」表。行为说明见开发者文档旁的 [`../ui/web-branding-welcome-elapsed.md`](../ui/web-branding-welcome-elapsed.md)。
 
 ---
 
@@ -266,7 +264,7 @@ curl -X POST 'http://localhost:8787/api/auth/login/finish?provider=local_passwor
 | **附件** | 桌面端引用本地路径，Web 端改为 **multipart 上传**（同一套大小上限，默认 100 MB） |
 | **打开附件 / 媒体** | 桌面端交给系统默认应用；Web 端是**浏览器下载**或新窗口预览 |
 | **终端** | 可用，而且是真正的服务端 PTY。**但它跑在 `pointer-server` 所在主机的工作区目录里**，不是浏览器的本机 |
-| **电脑操控（computer）** | 可用，同样作用于 **`pointer-server` 主机**的桌面；Web 端还多一个「查看桌面」手动快照按钮（桌面端反而没有） |
+| **电脑操控（computer）** | 可用，同样作用于 **`pointer-server` 主机**的桌面 |
 | **插件导入** | 桌面端选目录 / zip；Web 端改为填路径或上传 zip |
 | **Webhook 入站** | 只在 Web / 服务端出现（桌面端的「自动化」里没有这一块） |
 | **登录态** | 桌面端存在本机凭据里；Web 端是**每浏览器一份 HttpOnly Cookie** —— 换个浏览器就要重新登录 |
@@ -314,7 +312,6 @@ curl -X POST 'http://localhost:8787/api/auth/login/finish?provider=local_passwor
 | `POINTER_SERVER_TURN_ELAPSED_DONE` | 已结束回合耗时前缀（可选） | `工作` |
 | `POINTER_SERVER_BRAND_NAME` | 侧栏/顶栏产品名（可选） | `Pointer` |
 | `POINTER_SERVER_BRAND_ICON` | 左上角与左下角共用 logo（可选） | `/app-icon.png` |
-| `POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED` | 桌面截图按钮（可选；未设则自动探测显示器） | 自动 |
 | `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE 首帧 padding（穿透缓冲型反代） | `false` |
 | `POINTER_SERVER_SSE_PADDING_BYTES` | padding 字节数 | `10240` |
 | `POINTER_APP_DATA_DIR` | 数据目录 | OS 默认 |

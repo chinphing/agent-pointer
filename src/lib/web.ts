@@ -724,10 +724,6 @@ export function chatMediaRefDownloadUrl(
   return `${WEB_API_BASE}/api/chat/media-ref-download?${params}`
 }
 
-export async function captureManualDesktopSnapshot(): Promise<Blob> {
-  return await requestBlob('/api/computer/manual-snapshot', { method: 'POST' })
-}
-
 export async function readLocalFileForAttachment(_path: string): Promise<import('./api').LocalFileAttachmentPayload> {
   throw new Error('readLocalFileForAttachment is not supported in web runtime')
 }

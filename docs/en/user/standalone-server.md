@@ -66,8 +66,6 @@ public_url = "https://pointer.example.com"
 # Brand name / logo (optional; top-left & bottom-left share brand_icon)
 # brand_name = "Finance Assistant"
 # brand_icon = "/branding/logo.png"
-# Desktop snapshot button (optional; unset = auto-detect display)
-# desktop_snapshot_enabled = false
 # SSE first-frame padding comment frame (to traverse buffering firewalls / reverse proxies; off by default, explicitly enable it with sse_padding_enabled = true when needed)
 # sse_padding_enabled = false
 # sse_padding_bytes = 10240
@@ -96,7 +94,7 @@ Model providers in Settings are the same as the desktop client's custom services
 
 ### Web branding copy (optional)
 
-In `[server]` you can override the browser tab title, the composer placeholder, the brand-new-empty-chat welcome tip, the turn elapsed prefixes, the brand name/icon and the desktop snapshot switch (`page_title` / `composer_placeholder` / `welcome_tip_*` / `turn_elapsed_*` / `brand_name` / `brand_icon` / `desktop_snapshot_enabled`). The matching environment variables are in the "Environment variables" table below. Behaviour is documented in [`../../ui/web-branding-welcome-elapsed.md`](../../zh-CN/ui/web-branding-welcome-elapsed.md) next to the developer docs.
+In `[server]` you can override the browser tab title, the composer placeholder, the brand-new-empty-chat welcome tip, the turn elapsed prefixes and the brand name/icon (`page_title` / `composer_placeholder` / `welcome_tip_*` / `turn_elapsed_*` / `brand_name` / `brand_icon`). The matching environment variables are in the "Environment variables" table below. Behaviour is documented in [`../../ui/web-branding-welcome-elapsed.md`](../../zh-CN/ui/web-branding-welcome-elapsed.md) next to the developer docs.
 
 ---
 
@@ -271,7 +269,7 @@ More parameter details are in [`../../llm/model-thinking-api.md`](../../zh-CN/ll
 | **Attachments** | The desktop references local paths; the web switches to **multipart upload** (the same size limit, 100 MB by default) |
 | **Opening attachments / media** | The desktop hands them to the system default app; the web uses a **browser download** or a new-window preview |
 | **Terminal** | Available, and it is a real server-side PTY. **But it runs in the workspace directory on the host where `pointer-server` lives**, not on the browser's own machine |
-| **Computer control (computer)** | Available, and it likewise acts on the desktop of the **`pointer-server` host**; the web also has an extra "View desktop" manual snapshot button (which the desktop does not) |
+| **Computer control (computer)** | Available, and it likewise acts on the desktop of the **`pointer-server` host** |
 | **Plugin import** | The desktop picks a folder / zip; the web switches to entering a path or uploading a zip |
 | **Webhook inbound** | Only appears on the web / server side (the desktop's "Automation" has no such block) |
 | **Sign-in state** | The desktop keeps it in local credentials; the web uses **one HttpOnly cookie per browser** — switch browsers and you sign in again |
@@ -319,7 +317,6 @@ More parameter details are in [`../../llm/model-thinking-api.md`](../../zh-CN/ll
 | `POINTER_SERVER_TURN_ELAPSED_DONE` | Prefix of the elapsed chip for a finished turn (optional) | `Work` |
 | `POINTER_SERVER_BRAND_NAME` | Product name in the sidebar / top bar (optional) | `Pointer` |
 | `POINTER_SERVER_BRAND_ICON` | Shared logo for top-left and bottom-left (optional) | `/app-icon.png` |
-| `POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED` | Desktop snapshot button (optional; unset = auto-detect displays) | automatic |
 | `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE first-frame padding (buffering reverse proxies) | `false` |
 | `POINTER_SERVER_SSE_PADDING_BYTES` | Number of padding bytes | `10240` |
 | `POINTER_APP_DATA_DIR` | Data directory | OS default |

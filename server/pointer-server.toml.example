@@ -100,11 +100,6 @@ skills_dir = "skills"
 # brand_icon = "/branding/logo.png"
 # Env: POINTER_SERVER_BRAND_ICON
 #
-# Desktop snapshot button (left sidebar). Unset = auto-detect displays
-# (hidden on headless / non-UI hosts). Set explicitly to force:
-# desktop_snapshot_enabled = false
-# Env: POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED
-#
 # Restrict platform OAuth to specific user ids (platform account id).
 # Leave empty to allow any platform user (development / trusted intranet only).
 # allowed_user_ids = ["your-platform-user-id"]

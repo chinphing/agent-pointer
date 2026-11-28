@@ -84,6 +84,7 @@ pub mod plugins;
 pub mod provider;
 pub mod shell_env;
 pub mod skills;
+pub mod share_settings;
 pub mod storage;
 pub mod storage_migration;
 pub mod stream_broadcast;

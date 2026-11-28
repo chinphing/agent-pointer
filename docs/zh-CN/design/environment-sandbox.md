@@ -207,7 +207,8 @@ docker:
 |---|---|---|
 | `{app_data}/users/{user_key}/home` | `/home/pointer` | rw |
 | `{app_data}/skills` | `/home/pointer/.pointer/skills/system` | ro（盖在 home 上；Local 不挂） |
-| （不挂）`{app_data}/org-skills` / `org-plugins` | — | 控制面缓存；物化进用户 `home/.pointer/{skills,plugins}/org` 后经 home 可见 |
+| `{app_data}/org-skills` | `/home/pointer/.pointer/skills/org` | ro（企业共享；Local 物化拷贝） |
+| （不挂）`{app_data}/org-plugins` / `user-skills-dist` | — | 控制面缓存；物化进用户 `plugins/org` 或 `skills/user` |
 | `{app_data}/users/{user_key}/data` | `/data` | rw |
 | （技能 / 插件落在 home 下，不再单独挂 `/skills` / `/plugins`） | — | — |
 | `/tmp` | `/tmp` | rw |

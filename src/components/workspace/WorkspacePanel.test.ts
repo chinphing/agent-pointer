@@ -148,6 +148,41 @@ describe('WorkspacePanel refresh behavior', () => {
     }
   })
 
+  it('reloads after conversationId arrives for an already-open workspace root', async () => {
+    // Headless sandbox rejects workspace APIs without conversationId; hydration can
+    // expose workspaceRoot first. When the id lands, reload must retry with it.
+    const { reactive, h } = await import('vue')
+    const props = reactive({
+      workspaceRoot: '/workspace',
+      conversationId: '',
+      open: true
+    })
+    apiMocks.listWorkspaceDirectory.mockRejectedValueOnce(new Error('missing conversationId'))
+    apiMocks.getWorkspaceGitStatus.mockRejectedValueOnce(new Error('missing conversationId'))
+
+    const host = document.createElement('div')
+    document.body.append(host)
+    const app = createApp({ render: () => h(WorkspacePanel, props) })
+    app.use(i18n)
+    mountedApps.push(app)
+    app.mount(host)
+    await settle()
+
+    apiMocks.listWorkspaceDirectory.mockClear()
+    apiMocks.getWorkspaceGitStatus.mockClear()
+    apiMocks.listWorkspaceDirectory.mockResolvedValue([
+      { name: 'README.md', path: 'README.md', kind: 'file', sizeBytes: 64 }
+    ])
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({ changes: [] })
+
+    props.conversationId = 'conversation-1'
+    await settle()
+
+    expect(apiMocks.listWorkspaceDirectory).toHaveBeenCalledWith('/workspace', undefined, 'conversation-1')
+    expect(apiMocks.getWorkspaceGitStatus).toHaveBeenCalledWith('/workspace', 'conversation-1')
+    expect(host.textContent).not.toContain(t('workspace.loadingWorkspace'))
+  })
+
   it('refreshes the tree and Git badge after the current turn writes a file', async () => {
     chatState.current = {
       id: 'conversation-1',

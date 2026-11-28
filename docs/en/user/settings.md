@@ -6,18 +6,21 @@ Almost every switch in Pointer lives in **Settings**. There are three ways in:
 
 | What you want to change | Where to go |
 | --- | --- |
-| Skills / scheduled tasks / connections | Click the matching entry directly in the sidebar workbench |
-| Agents (tiers, personalization) | The gear at the top right of the tier popover in the composer |
-| Full settings (12 sections) | The **Account** menu at the bottom left → **Settings** (admin account) |
+| Skills / scheduled tasks | Sidebar workbench (any signed-in user) |
+| Connections | Sidebar **Connections** (platform admin only) |
+| Agents (tiers, personalization) | Composer tier-popover gear (falls back to Preferences without admin) |
+| Full settings | **Account** → **Settings** (**any signed-in user**; admins see system sections) |
 
-The left sidebar splits the 12 sections into three groups, and three of them only appear once a condition is met:
+Sidebar **layout stays mostly the same**; visibility is role-gated:
 
 ```
 Settings
-├─ Agents · Models · System                          ← the everyday ones
-├─ Automation · Connections · Skills · Plugins · MCP ← integrations and extensions
-└─ Debug* · Cloud host* · Usage · About              ← * only appear once the condition is met
+├─ Agents · Models · System                          ← platform admin (shared)
+├─ Preferences* · Automation · Connections* · Skills · Plugins · MCP
+└─ Debug* · Usage · About                            ← * Connections/Debug: admin only
 ```
+
+Two storage layers: `share_settings.json` (shared; admin-maintained, includes API keys) and per-user `user_settings` (personal prefs; debug + terminal env are privileged user fields, admin-only for own file).
 
 ## The 12 sections at a glance
 
@@ -42,8 +45,8 @@ Not everyone has every section — if you cannot see one it is not broken, it ju
 
 | Section / button | Appears when |
 | --- | --- |
-| **Debug** | Platform admin, **or** the local operator of a standalone deployment (desktop app, local password login); members signing in through SSO on a standalone server are not admins |
-| **Cloud host** | **Desktop**, and **not** a standalone deployment |
+| **Agents / Models / System / Connections / Debug** | Platform admin (session ticket / allowlist / standalone **local operator**). Desktop is no longer “always admin”; SSO members match Web members |
+| **Preferences** | Any signed-in user (language, theme, nickname, completion sound) |
 | **About → "Check for updates"** | **Desktop** on a **managed** build; other builds only show the version number |
 
 The web build is missing one more thing: **webhook triggers** only appear on the server / web, and the desktop's **Automation** does not have them (see [scheduled-tasks.md](scheduled-tasks.md)).

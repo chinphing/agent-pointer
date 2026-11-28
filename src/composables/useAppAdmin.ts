@@ -1,39 +1,62 @@
 import { computed } from 'vue'
 import { usePlatformAuthStore } from '../stores/platformAuth'
 import { useSettingsStore } from '../stores/settings'
-import { isTauriRuntime } from '../lib/runtime'
 
 /**
- * Whether this surface may open the admin-gated UI (settings view, workspace panel).
+ * Platform-admin signal shared by App and Web — no Tauri shortcut.
  *
- * The desktop client always may. A single local operator owns that machine, and every
- * section it exposes writes to *user* settings — providers and tiers go through
- * `update_user_settings`, channels through the local `channels_config.json`. There is
- * no platform to administer, so gating it only locked the owner out of their own app.
- *
- * Platform deployments keep the gate: there a shared server holds the IM gateway and
- * the debug switches, and those stay with the platform admin.
+ * Same sources as backend `effective_settings_view().is_platform_admin`:
+ * session ticket / settings payload / standalone local operator (reported by
+ * the backend as admin). Desktop SSO members are ordinary members here.
  */
-export function useIsAppAdmin() {
+export function useIsPlatformAdmin() {
   const platformAuth = usePlatformAuthStore()
   const settings = useSettingsStore()
-  return computed(
-    () => isTauriRuntime() || platformAuth.isPlatformAdmin || settings.isPlatformAdmin
-  )
+  return computed(() => platformAuth.isPlatformAdmin || settings.isPlatformAdmin)
+}
+
+/**
+ * Whether the signed-in user may open Settings (personal sections at least).
+ *
+ * Any logged-in session, or a platform admin (including desktop local
+ * operator with no web login). Workspace / connection shortcuts stay on
+ * [`useIsPlatformAdmin`].
+ */
+export function useCanOpenSettings() {
+  const platformAuth = usePlatformAuthStore()
+  const isPlatformAdmin = useIsPlatformAdmin()
+  return computed(() => isPlatformAdmin.value || platformAuth.session.logged_in === true)
+}
+
+/**
+ * Admin-gated surfaces that are not the settings entry (workspace panel,
+ * connection shortcuts). Alias of [`useIsPlatformAdmin`].
+ */
+export function useIsAppAdmin() {
+  return useIsPlatformAdmin()
 }
 
 /**
  * Whether the settings dialog may show the admin-only debug section.
  *
- * Same policy as the backend `effective_settings_view().is_platform_admin`: the
- * session ticket flag, or the backend's verdict for this session. A standalone
- * deployment is **not** an admin signal by itself — an SSO user who signed in to a
- * standalone server is an ordinary member there, and the backend already reports
- * the desktop local operator (no web session) as an admin.
+ * Same policy as the backend `effective_settings_view().is_platform_admin`.
  */
 export function shouldShowAdminDebugSection(input: {
   settingsAdmin: boolean
   sessionAdmin: boolean
 }): boolean {
   return input.settingsAdmin || input.sessionAdmin
+}
+
+/** Sections visible only to platform admins (share + privileged). */
+export const ADMIN_ONLY_SETTINGS_SECTIONS = new Set([
+  'assistant',
+  'models',
+  'generation',
+  'channels',
+  'debug'
+])
+
+export function isAdminOnlySettingsSection(section: string): boolean {
+  return ADMIN_ONLY_SETTINGS_SECTIONS.has(section)
 }

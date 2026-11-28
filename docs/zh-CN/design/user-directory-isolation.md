@@ -42,7 +42,7 @@ Client 与 Web 走同一套 `pointer-core` 逻辑。
 - 路径表限制的是文件 API。终端、hook、MCP、git、ffmpeg 走的是进程。本地档位若仍用宿主 `Command`，路径表挡不住 `cat` 或 Python 打开用户目录以外的文件。
 - 媒体解析用宿主绝对路径，宿主上 `stat` 成功就会跳过环境。`read_media_ref_bytes`、图片目录列举、预览、公开下载都还有这条短路。
 - 新附件的回退目录仍是未挂载的 `session-sandboxes/{原始用户 id}/`。截图、回合基线、worktree 在本地档位仍写在系统目录根上。
-- ~~技能运行时根曾指向进程 `~/.pointer/skills`、`{系统目录}/org-skills`、进程 `~/.agents/skills`。~~ **已收口**：会话只扫用户 `home/.pointer/skills|{plugins}/{user,org,system}`；`{app_data}/org-skills|org-plugins` 仅作控制面缓存并物化进用户树。`SKILL_DIR` / `POINTER_HOME` 在绑定会话后不再当会话根。
+- ~~技能运行时根曾指向进程 `~/.pointer/skills`、`{系统目录}/org-skills`、进程 `~/.agents/skills`。~~ **已收口**：会话只扫用户 `home/.pointer/skills|{plugins}/{user,org,system}`。`skills/{system,org}` 软链到 `{app_data}/skills` / `org-skills`（失败则拷贝）；Docker / remote 再叠挂到 guest 同路径（普通用户 `:ro`，**admin 会话全部挂载 rw** 以便安装 `.venv`）。`library=user` 的技能进 `{app_data}/user-skills-dist` 再物化到 `skills/user`。`SKILL_DIR` / `POINTER_HOME` 在绑定会话后不再当会话根。
 - 插件授权有两份：`plugins/registry.rs` 写系统目录根上的 `plugin-auth.json`；`user_data_paths` 又写用户 home 的 `.pointer/plugin-auth.json`。密钥文件已经落在用户 home，但解析的是旧卷名，并且直接 `std::fs`。
 - 记忆在空用户 id 时共用一个匿名段，没有按会话拆开。用户运行时设置只有终端覆盖和并行度进了 `user-settings/{uid}.json`，模型密钥和界面偏好仍在全体共用的 `user_settings.json`。
 - 控制台、工作区读取、回合基线、视频处理在缺少环境时退回宿主。提权终端和 askpass 是宿主能力。公开下载令牌的 `rel` 相对整个系统目录。
@@ -165,11 +165,11 @@ Client 与 Web 走同一套 `pointer-core` 逻辑。
 
 会话运行时只扫描该用户 `home/.pointer/skills`、`plugins`、`agents` 下的子目录。不再把下面这些当作会话根：进程的 `~/.pointer`、`POINTER_HOME`、`POINTER_SKILLS_DIR`、`{系统目录}/org-skills`、`{系统目录}/skills`、进程用户的 `~/.agents`。这些环境变量可以继续给测试和安装布局使用，会话绑定之后忽略它们。
 
-组织下发先写入宿主控制面缓存 `{app_data}/org-skills` / `{app_data}/org-plugins`，再物化到该用户的 `home/.pointer/skills/org/` 与 `home/.pointer/plugins/org/`，不另挂只读目录。触发点：控制面 sync 成功后、设置页绑定用户环境时、以及本地 `open_local` / `materialize_env`、Docker / remote 建会话规格之前（best-effort，幂等）。会话只扫用户树；Local 与容器相对布局相同。策展、归档不清理 org 桶。
+组织下发按 `library` 分流：`org`（默认）→ `{app_data}/org-skills`；`user` → `{app_data}/user-skills-dist`；插件 → `{app_data}/org-plugins`。用户 home 下 `skills/{system,org}` 软链到共享树；Docker / remote 再把 `org-skills` 与安装树 `skills` 叠到 guest 对应桶（员工 `:ro`，admin rw）。控制面 sync / zip 导入会**保留**已有 `.venv`。`library=user` 与插件始终物化到用户树（`skills/user`、`plugins/org`）。只读技能旁的 Python 字节码写到 `{home}/.cache/pycache`（`PYTHONPYCACHEPREFIX`）。触发点：控制面 sync、设置页绑定、本地 `open_local` / `materialize_env`、建会话规格之前（best-effort，幂等）。策展、归档不清理 org 桶。
 
 `AGENTS.md` 的全局文件是该用户 `home_root` 下的 `.pointer/AGENTS.md`，经环境读取。沿工作区向上的链条停在 `data_root` 或 `home_root`，不走到宿主的 git 根。
 
-终端子进程的 `SKILL_DIR` 设为该用户环境里技能库的路径（`home_root` 拼 `.pointer/skills`），不设成进程家目录。
+终端子进程：`SKILL_DIR` → `{home}/.pointer/skills/org`，`SKILL_USER_DIR` → `{home}/.pointer/skills/user`（不设成进程家目录）。
 
 插件、stdio MCP、hook 在该用户环境里启动。进程启动、尚未知道用户时不加载插件。不把一个宿主 MCP 客户端交给其它用户的会话复用。插件授权只写该用户的 `plugin-auth.json`。密钥只写该用户的 `plugin-secrets.enc.json`。
 
@@ -177,7 +177,7 @@ Client 与 Web 走同一套 `pointer-core` 逻辑。
 
 路径表能挡住文件 API，挡不住宿主进程。用户会话的 `exec`、`spawn`、`pty` 必须在只含这两个根的视图里跑。
 
-- headless、desktop：现有容器，挂载 home（rw）+ data（rw）；并把安装树 `{app_data}/skills` 只读叠到 `/home/pointer/.pointer/skills/system`（盖住 home 里的 system 拷贝）。`skills/user` 仍可写。Local 档位不走这条 bind，不额外限制。工作目录用 `data_root` 拼出的工作区，不再使用镜像里的 `/workspace`。
+- headless、desktop：现有容器，挂载 home（rw）+ data（rw）；并把安装树 `{app_data}/skills` 与企业 `{app_data}/org-skills` 叠到 `/home/pointer/.pointer/skills/{system,org}`（员工 `:ro`，admin 会话全部 rw 以便在 org 技能下创建 `.venv`）。`skills/user` 仍可写。Local 档位不走这条 bind，不额外限制。工作目录用 `data_root` 拼出的工作区，不再使用镜像里的 `/workspace`。
 - 本地档位的用户会话：同样不能用无限制的宿主 `Command`。Linux 上用现有容器或等价的目录沙箱。macOS 上用容器或 seatbelt。Windows 上有 Docker 时走同一份挂载表；没有可用沙箱时，终端、hook、MCP、git 返回错误，不退成整机进程。这一点做不到静默兼容，界面上要给出明确失败。
 - 管理员维护系统目录的入口使用服务进程自己的宿主 IO，不把这棵系统目录绑进聊天环境。管理员自己的会话仍只使用管理员的用户目录。
 - 用户会话不提供宿主提权。`terminal_elevated` 和 askpass 在用户会话里返回错误。

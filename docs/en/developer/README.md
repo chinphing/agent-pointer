@@ -72,7 +72,7 @@ For user import and enabling see [`../user/skills.md`](../user/skills.md).
 | [file-tool-output-limits.md](file-tool-output-limits.md) | Read file / glob / list / search / terminal response caps and terminal timeouts (Settings → Content limits / Terminal timeouts) |
 | [web-search-tool.md](web-search-tool.md) | `web_search` tool: DashScope and DeepSeek web search |
 | [web-fetch-tool.md](web-fetch-tool.md) | `web_fetch` fetching public URLs (aligned with Hermes `web_extract`) |
-| [terminal-environment-variables.md](terminal-environment-variables.md) | **`terminal`** subprocess environment variables (`WORKING_DIR`, `SESSION_USER_ID`, `DATA_DIR`, `SKILL_DIR`) |
+| [terminal-environment-variables.md](terminal-environment-variables.md) | **`terminal`** subprocess environment variables (`WORKING_DIR`, `SESSION_USER_ID`, `DATA_DIR`, `SKILL_DIR`, `SKILL_USER_DIR`) |
 | [terminal-interactive-input.md](terminal-interactive-input.md) | Interactive input for SSH / sudo etc.: in-app password modal, ASKPASS, prompt conventions |
 | [session-search-output-limits.md](session-search-output-limits.md) | `session_search` / `session_read` hit truncation, dropping old responses by tool name, tool `matches[]` caps; the sidebar expands all hits |
 | [logging.md](logging.md) | Conventions for choosing info / debug in `run_chat` |

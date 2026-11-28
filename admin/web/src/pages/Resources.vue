@@ -45,6 +45,7 @@ const form = ref({
   secret: '',
   enabled: false,
   activation: 'optional',
+  library: 'org',
   visibility: 'all' as 'all' | 'specified',
 })
 
@@ -206,7 +207,7 @@ function openCreate() {
   editingRow.value = null
   form.value = {
     slug: '', name: '', description: '', payload: '{}', secret: '',
-    enabled: false, activation: 'optional', visibility: 'all',
+    enabled: false, activation: 'optional', library: 'org', visibility: 'all',
   }
   testResult.value = null
 }
@@ -224,6 +225,7 @@ function openEdit(row: any) {
     secret: row.secretMask || '',
     enabled: row.enabled,
     activation: row.activation || 'optional',
+    library: row.library || 'org',
     visibility: 'all',
   }
   testResult.value = null
@@ -255,6 +257,7 @@ async function submit() {
         secret: form.value.secret || undefined,
         enabled: form.value.enabled,
         activation: form.value.activation,
+        library: kind.value === 'skill' ? form.value.library : undefined,
       })
       flashNotice('资源已创建')
       // 建完直接给可见范围，省掉「建了但员工看不到」这一步（设计图 07）。
@@ -278,6 +281,9 @@ async function submit() {
         payload,
         enabled: form.value.enabled,
         activation: form.value.activation,
+      }
+      if (kind.value === 'skill') {
+        body.library = form.value.library
       }
       // 密钥规则与 ProviderForm 保持一致，只有一处判断
       const raw = form.value.secret.trim()
@@ -757,6 +763,15 @@ onMounted(async () => {
       </select>
       <p v-if="kind === 'skill' || kind === 'plugin'" class="small muted" style="margin: 4px 0 0">
         插件即使设为 default_on 也只落盘、不自动激活（插件带工具与 MCP，需显式授权）。
+      </p>
+
+      <label v-if="kind === 'skill'">{{ t('resources.library') }}</label>
+      <select v-if="kind === 'skill'" v-model="form.library">
+        <option value="org">{{ t('resources.libraryOrg') }}</option>
+        <option value="user">{{ t('resources.libraryUser') }}</option>
+      </select>
+      <p v-if="kind === 'skill'" class="small muted" style="margin: 4px 0 0">
+        {{ t('resources.libraryHint') }}
       </p>
 
       <div class="modal-actions">

@@ -43,11 +43,11 @@
 
 运行时发现改为用户目录：
 
-- `skills/external.rs` 的 `skill_roots` 接受用户标识，只返回该用户 `home/.pointer/skills` 的子目录。会话绑定后忽略 `POINTER_HOME`、`POINTER_SKILLS_DIR`。`apply_skill_dir_env` 把 `SKILL_DIR` 设为当前环境里的技能库路径。
+- `skills/external.rs` 的 `skill_roots` 接受用户标识，只返回该用户 `home/.pointer/skills` 的子目录。会话绑定后忽略 `POINTER_HOME`、`POINTER_SKILLS_DIR`。`apply_skill_dir_env` 设 `SKILL_DIR=…/skills/org`、`SKILL_USER_DIR=…/skills/user`。
 - `plugins/mod.rs` 的 `user_plugins_dir` 改为该用户的 `home/.pointer/plugins`。`discover_plugin_dirs` 在已有用户环境时只扫这个目录。进程启动、尚未知道用户时不从操作系统家目录加载插件。
 - `agents/mod.rs` 的 `agent_roots` 只返回该用户 `home/.pointer/agents`。不再读进程用户的 `~/.agents` 和系统目录下的 `agents/`。
 - `plugins/agents_md.rs`：全局文件改为该用户 `home_root` 下的 `.pointer/AGENTS.md`，经环境读取。向上查找停在两个根。
-- `skills/org_sync.rs`、`skills/curator.rs`：组织包先写 `{app_data}/org-skills|org-plugins` 缓存，再物化到该用户 `skills/org` / `plugins/org`；缓存不是会话根，也不挂进容器。
+- `skills/org_sync.rs`、`skills/curator.rs`：`library=org` 写 `{app_data}/org-skills`（容器 `:ro` 叠挂；Local 物化到 `skills/org`）；`library=user` 写 `{app_data}/user-skills-dist` 再物化到 `skills/user`；插件写 `{app_data}/org-plugins` 再物化到 `plugins/org`。
 - `chat_service/app_state.rs` 里按进程插件目录导入的调用改为当前用户的插件目录。
 
 完成标准：
@@ -55,7 +55,7 @@
 - 同一用户连续两次 `ensure_user_layout`，第二次不改已有文件。
 - 两个匿名会话得到两棵目录，记忆和设置不共用。
 - 挂载列表里没有技能根和插件根。本地与容器用各自的 `home_root` 都能读到同一份拷贝。
-- 会话内 `SKILL_DIR` 落在该用户的 home 根下。
+- 会话内 `SKILL_DIR` / `SKILL_USER_DIR` 落在该用户 home 下的 `skills/org` 与 `skills/user`。
 
 ## P2 新写入进 home 和 data
 

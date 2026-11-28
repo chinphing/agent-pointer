@@ -6,11 +6,14 @@
 //! |---|---|---|
 //! | `{base}/{user_key}-home` | `/home/pointer` | rw |
 //! | `{base}/{user_key}-data` | `/data` | rw |
-//! | `{app_data}/skills` | `/home/pointer/.pointer/skills/system` | ro（盖在 home 上） |
+//! | `{app_data}/skills` | `/home/pointer/.pointer/skills/system` | ro（admin 会话 rw） |
+//! | `{app_data}/org-skills` | `/home/pointer/.pointer/skills/org` | ro（admin 会话 rw） |
 //!
 //! 容器里的工作区是 `/data` 或 `/home/pointer` 下用户选中的目录。
 //! 没有选中目录时，工作区是 `/data/workspaces/default`。宿主目录不挂进容器。
-//! Local 档位不用这份 bind 表，系统技能拷贝仍可写；只在容器内叠只读层。
+//! Local 档位不用这份 bind 表（系统/企业技能靠物化）；只在容器内叠只读层。
+//! Admin（`is_admin_session`）会话：全部挂载 rw，便于在 org 树内安装 `.venv`。
+//! Python 字节码经 `PYTHONPYCACHEPREFIX` 写到 home 下可写缓存，避免只读技能旁建 `__pycache__`。
 
 use std::path::{Path, PathBuf};
 
@@ -31,6 +34,8 @@ pub const GUEST_WORKSPACES_ROOT: &str = "/data/workspaces";
 pub const GUEST_DEFAULT_WORKSPACE: &str = "/data/workspaces/default";
 /// Guest overlay for bundled system skills (read-only on top of home).
 pub const GUEST_SYSTEM_SKILLS: &str = "/home/pointer/.pointer/skills/system";
+/// Guest overlay for enterprise org skills cache (read-only on top of home).
+pub const GUEST_ORG_SKILLS: &str = "/home/pointer/.pointer/skills/org";
 pub const DEFAULT_WORKSPACE_SLUG: &str = "default";
 
 /// Layout directories created under the host data volume.
@@ -66,8 +71,7 @@ impl SkillRoot {
 pub struct MountPlan;
 
 impl MountPlan {
-    /// 用户级 home/data；容器内再把安装树 system skills 只读盖到
-    /// `/home/pointer/.pointer/skills/system`。
+    /// 用户级 home/data；容器内再把 system / org skills 只读盖到 home 下对应桶。
     ///
     /// `users_root` 是 `{系统目录}/users`（或部署指定的用户根）。
     /// `skill_roots` 保留参数以兼容旧调用，不再单独挂 `/skills/<name>`。
@@ -88,7 +92,7 @@ impl MountPlan {
     }
 
     /// Same as [`Self::for_session`]. Plugin roots are not mounted separately;
-    /// system skills may be overlaid read-only under home.
+    /// system and org skills are overlaid under home (`:ro` unless admin).
     ///
     /// `workspace_root` is ignored (legacy client host project path).
     pub fn for_session_with_plugins(
@@ -98,6 +102,23 @@ impl MountPlan {
         _skill_roots: &[SkillRoot],
         _plugin_root: Option<&Path>,
         workspace_root: Option<&Path>,
+    ) -> Result<Vec<Mount>> {
+        Self::for_session_with_options(
+            users_root,
+            session_user_id,
+            conversation_id,
+            workspace_root,
+            skill_overlays_writable_for(session_user_id),
+        )
+    }
+
+    /// Build mounts; when `overlays_writable` every mount is rw (admin skill maintainer).
+    pub fn for_session_with_options(
+        users_root: &Path,
+        session_user_id: &str,
+        conversation_id: &str,
+        workspace_root: Option<&Path>,
+        overlays_writable: bool,
     ) -> Result<Vec<Mount>> {
         if let Some(project) = workspace_root.filter(|dir| dir.is_dir()) {
             log::info!(
@@ -111,47 +132,103 @@ impl MountPlan {
         let data_host = user_data_host(users_root, session_user_id, conversation_id)?;
         std::fs::create_dir_all(&home_host)
             .with_context(|| format!("create home {}", home_host.display()))?;
+        // Writable Python bytecode cache (skills on ro overlays cannot write __pycache__).
+        let pycache = home_host.join(".cache").join("pycache");
+        if let Err(err) = std::fs::create_dir_all(&pycache) {
+            log::warn!(
+                "mounts: ensure PYTHONPYCACHEPREFIX dir {}: {err}",
+                pycache.display()
+            );
+        }
         ensure_data_layout(&data_host)?;
+
+        let overlay_ro = !overlays_writable;
+        if overlays_writable {
+            log::info!(
+                "mounts: admin session — all overlays writable user={}",
+                crate::user_key::user_key(session_user_id)
+            );
+        }
 
         let mut mounts = vec![
             Mount::new(home_host.clone(), GUEST_HOME, false),
             Mount::new(data_host, GUEST_DATA, false),
         ];
-        // Container sessions only: overlay install-tree system skills as :ro on top of
-        // the writable home copy. LocalEnv does not consume this bind table.
-        match crate::skills::external::system_skills_dir() {
-            Ok(system_host) if system_host.is_dir() => {
-                let overlay_dir = home_host
-                    .join(".pointer")
-                    .join("skills")
-                    .join("system");
-                if let Err(err) = std::fs::create_dir_all(&overlay_dir) {
-                    log::warn!(
-                        "mounts: ensure system skills overlay dir {}: {err}",
-                        overlay_dir.display()
-                    );
-                }
-                log::info!(
-                    "mounts: system skills read-only overlay host={} guest={}",
-                    system_host.display(),
-                    GUEST_SYSTEM_SKILLS
-                );
-                mounts.push(Mount::new(system_host, GUEST_SYSTEM_SKILLS, true));
-            }
-            Ok(path) => log::warn!(
-                "mounts: system skills dir missing, skip ro overlay path={}",
-                path.display()
-            ),
-            Err(err) => log::warn!(
-                "mounts: resolve system skills dir failed, skip ro overlay: {err:#}"
-            ),
-        }
+        // Container sessions only: overlay shared skill trees on top of home.
+        // LocalEnv does not consume this bind table.
+        push_skills_overlay(
+            &mut mounts,
+            &home_host,
+            "system",
+            GUEST_SYSTEM_SKILLS,
+            crate::skills::external::system_skills_dir(),
+            overlay_ro,
+        );
+        push_skills_overlay(
+            &mut mounts,
+            &home_host,
+            "org",
+            GUEST_ORG_SKILLS,
+            crate::skills::external::org_skills_cache_dir(),
+            overlay_ro,
+        );
         Ok(mounts)
     }
 
     /// 只读技能根（`/skills/**`），供凭证检查 / 发布前扫描使用。
     pub fn skill_mounts(mounts: &[Mount]) -> Vec<&Mount> {
         mounts.iter().filter(|m| m.read_only).collect()
+    }
+}
+
+/// Whether system/org overlays should be writable for this session user.
+///
+/// Uses [`crate::platform_auth::is_admin_session`] (ticket / `[auth] admins` /
+/// standalone local operator). Web requests pick up the scoped ticket via
+/// [`crate::web_request_auth::try_scoped_auth`].
+pub fn skill_overlays_writable_for(session_user_id: &str) -> bool {
+    let ticket_admin = crate::web_request_auth::try_scoped_auth()
+        .map(|auth| auth.is_platform_admin())
+        .unwrap_or(false);
+    crate::platform_auth::is_admin_session(
+        ticket_admin,
+        crate::deployment_mode::is_standalone(),
+        Some(session_user_id),
+    )
+}
+
+fn push_skills_overlay(
+    mounts: &mut Vec<Mount>,
+    home_host: &Path,
+    bucket: &str,
+    guest: &str,
+    host: Result<PathBuf>,
+    read_only: bool,
+) {
+    match host {
+        Ok(host_dir) if host_dir.is_dir() => {
+            let overlay_dir = home_host.join(".pointer").join("skills").join(bucket);
+            if let Err(err) = std::fs::create_dir_all(&overlay_dir) {
+                log::warn!(
+                    "mounts: ensure {bucket} skills overlay dir {}: {err}",
+                    overlay_dir.display()
+                );
+            }
+            let mode = if read_only { "read-only" } else { "read-write" };
+            log::info!(
+                "mounts: {bucket} skills {mode} overlay host={} guest={}",
+                host_dir.display(),
+                guest
+            );
+            mounts.push(Mount::new(host_dir, guest, read_only));
+        }
+        Ok(path) => log::warn!(
+            "mounts: {bucket} skills dir missing, skip overlay path={}",
+            path.display()
+        ),
+        Err(err) => log::warn!(
+            "mounts: resolve {bucket} skills dir failed, skip overlay: {err:#}"
+        ),
     }
 }
 
@@ -214,10 +291,57 @@ mod tests {
             assert!(system.read_only, "system skills overlay must be read-only");
             assert!(system.host.is_dir());
         }
+        let org = mounts.iter().find(|m| m.guest == PathBuf::from(GUEST_ORG_SKILLS));
+        if let Some(org) = org {
+            assert!(org.read_only, "org skills overlay must be read-only");
+            assert!(org.host.is_dir());
+        }
         assert!(
             mounts.iter().filter(|m| !m.read_only).count() == 2,
             "only home+data are writable"
         );
+    }
+
+    #[test]
+    fn admin_overlays_are_writable() {
+        let _app = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let skills = app.path().join("skills");
+        let org = app.path().join("org-skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::create_dir_all(&org).unwrap();
+
+        let users = tempfile::tempdir().unwrap();
+        let mounts = MountPlan::for_session_with_options(
+            users.path(),
+            "alice",
+            "c-1",
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(mounts.iter().all(|m| !m.read_only), "admin: every mount rw");
+        let org_m = mounts
+            .iter()
+            .find(|m| m.guest == PathBuf::from(GUEST_ORG_SKILLS))
+            .expect("org overlay");
+        assert!(!org_m.read_only);
+    }
+
+    #[test]
+    fn skill_overlays_writable_follows_admin_session_rules() {
+        // Standalone + local-admin id → writable; random SSO id → not.
+        let prev = std::env::var("POINTER_DEPLOYMENT_MODE").ok();
+        std::env::set_var("POINTER_DEPLOYMENT_MODE", "standalone");
+        crate::deployment_mode::init_from_env();
+        assert!(skill_overlays_writable_for(crate::local_auth::local_user_id()));
+        assert!(!skill_overlays_writable_for("dingtalk:member-1"));
+        match prev {
+            Some(v) => std::env::set_var("POINTER_DEPLOYMENT_MODE", v),
+            None => std::env::remove_var("POINTER_DEPLOYMENT_MODE"),
+        }
+        crate::deployment_mode::init_from_env();
     }
 
     #[test]

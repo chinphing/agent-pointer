@@ -7,7 +7,7 @@ import LoginPage from './components/auth/LoginPage.vue'
 import ComputerCompactBar from './components/chat/ComputerCompactBar.vue'
 import { useComputerCompactMode } from './composables/useComputerCompactMode'
 import { useChannelPairingPrompt } from './composables/useChannelPairingPrompt'
-import { useIsAppAdmin } from './composables/useAppAdmin'
+import { useCanOpenSettings, isAdminOnlySettingsSection } from './composables/useAppAdmin'
 import { useExternalSkillsImportPrompt } from './composables/useExternalSkillsImportPrompt'
 import { useAppUpdater } from './composables/useAppUpdater'
 import UpdateReadyBanner from './components/updater/UpdateReadyBanner.vue'
@@ -69,8 +69,8 @@ const settings = useSettingsStore()
 const skills = useSkillsStore()
 
 const showSettings = ref(false)
-const isAppAdmin = useIsAppAdmin()
-const settingsInitialSection = ref('assistant')
+const canOpenSettings = useCanOpenSettings()
+const settingsInitialSection = ref('preferences')
 const {
   open: pairingModalOpen,
   pendingItem: pairingModalPending,
@@ -163,12 +163,14 @@ onMounted(() => {
   }
 })
 
-function openSettings(section = 'assistant') {
-  if (!isAppAdmin.value) {
+function openSettings(section = 'preferences') {
+  if (!canOpenSettings.value) {
     console.warn('[app] settings stayed closed: sign in before the settings view can load')
     return
   }
-  settingsInitialSection.value = section
+  const admin = platformAuth.isPlatformAdmin || settings.isPlatformAdmin
+  settingsInitialSection.value =
+    isAdminOnlySettingsSection(section) && !admin ? 'preferences' : section
   showSettings.value = true
 }
 

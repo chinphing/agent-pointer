@@ -68,20 +68,7 @@ impl SessionEnv {
     /// 本地档位：创建用户目录并只看见这两棵树。
     pub fn open_local(session_user_id: &str, conversation_id: &str) -> Result<Self> {
         let layout = crate::user_data_paths::ensure_user_layout(session_user_id, conversation_id)?;
-        for kind in [
-            crate::skills::org_sync::PackageKind::Skill,
-            crate::skills::org_sync::PackageKind::Plugin,
-        ] {
-            if let Err(err) =
-                crate::skills::org_sync::materialize_org_for_user(session_user_id, kind)
-            {
-                log::warn!(
-                    "session env: org materialize kind={} user={}: {err:#}",
-                    kind.segment(),
-                    crate::user_key::user_key(session_user_id)
-                );
-            }
-        }
+        crate::skills::org_sync::materialize_all_for_user(session_user_id);
         Self::open_local_layout(
             session_user_id,
             conversation_id,

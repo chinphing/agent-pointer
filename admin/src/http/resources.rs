@@ -70,6 +70,7 @@ fn view(resource: &Resource) -> Value {
         // 脱敏值，给编辑界面回显用；明文仍只在 reveal 接口
         "secretMask": secret_mask(resource),
         "activation": resource.activation,
+        "library": resource.library,
         "createdAt": resource.created_at,
         "updatedAt": resource.updated_at,
     })
@@ -146,6 +147,9 @@ pub struct CreateBody {
     /// `optional`（默认）/ `default_on`：下发后客户端是否默认启用。
     #[serde(default)]
     pub activation: Option<String>,
+    /// Skill library: `org` (default) / `user`.
+    #[serde(default)]
+    pub library: Option<String>,
 }
 
 pub async fn create_resource(
@@ -186,6 +190,11 @@ pub async fn create_resource(
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
+    if let Some(library) = body.library.as_deref() {
+        resources::set_library(&state.store, &resource.id, library)
+            .await
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    }
 
     audit::record(
         &state.store,
@@ -222,6 +231,9 @@ pub struct UpdateBody {
     /// `optional` / `default_on`。
     #[serde(default)]
     pub activation: Option<String>,
+    /// Skill library: `org` / `user`.
+    #[serde(default)]
+    pub library: Option<String>,
 }
 
 pub async fn update_resource(
@@ -258,6 +270,11 @@ pub async fn update_resource(
     }
     if let Some(activation) = body.activation.as_deref() {
         resources::set_activation(&state.store, &id, activation)
+            .await
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    }
+    if let Some(library) = body.library.as_deref() {
+        resources::set_library(&state.store, &id, library)
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }

@@ -107,16 +107,36 @@ pub fn map_host_skill_path_to_guest(session_user_id: &str, path: &str) -> Option
     {
         return Some(norm.trim_end_matches('/').to_string());
     }
+    let host = Path::new(trimmed);
+    let host = host
+        .canonicalize()
+        .unwrap_or_else(|_| host.to_path_buf());
+
+    // Shared org cache (`{app_data}/org-skills`) mounts to guest `skills/org`.
+    // Settings LocalEnv may list skills from this host path under Docker.
+    if let Ok(org_cache) = crate::skills::external::org_skills_cache_dir() {
+        let org_root = org_cache
+            .canonicalize()
+            .unwrap_or_else(|_| org_cache.clone());
+        if host.starts_with(&org_root) {
+            let rel = host.strip_prefix(&org_root).ok()?;
+            let guest = Path::new("/home/pointer/.pointer/skills/org").join(rel);
+            return Some(
+                guest
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_end_matches('/')
+                    .to_string(),
+            );
+        }
+    }
+
     let layout =
         crate::user_data_paths::ensure_user_layout(session_user_id, "skills-path-map").ok()?;
     let skills_home = layout.home.join(".pointer").join("skills");
     let root = skills_home
         .canonicalize()
         .unwrap_or_else(|_| skills_home.clone());
-    let host = Path::new(trimmed);
-    let host = host
-        .canonicalize()
-        .unwrap_or_else(|_| host.to_path_buf());
     if !host.starts_with(&root) {
         return None;
     }
@@ -576,6 +596,20 @@ mod tests {
             guest
         );
         assert!(map_host_skill_path_to_guest("u-skill-map", "/tmp/not-skills").is_none());
+    }
+
+    #[test]
+    fn map_host_skill_path_to_guest_from_shared_org_cache() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let org_skill = crate::skills::external::org_skills_cache_dir()
+            .unwrap()
+            .join("shared-submit");
+        std::fs::create_dir_all(&org_skill).unwrap();
+        let guest = map_host_skill_path_to_guest("u-org-map", org_skill.to_str().unwrap())
+            .expect("org-skills cache maps to guest org");
+        assert_eq!(guest, "/home/pointer/.pointer/skills/org/shared-submit");
     }
 
     #[test]

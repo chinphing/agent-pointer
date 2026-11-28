@@ -16,7 +16,7 @@ pub(crate) use super::terminal_elevated::terminal_requests_elevation;
 pub use super::terminal_prompt::InputClass;
 use crate::dotenv::{
     apply_supplemental_env_files_for, default_user_env_file, parse_env_file_args,
-    resolve_env_file_path,
+    resolve_env_file_path, sandbox_terminal_env_overlays,
 };
 use anyhow::{anyhow, bail, Result};
 use log::{info, warn};
@@ -406,8 +406,14 @@ pub fn run_terminal_command_streaming(
                 }
             });
         }
+        // Same session / terminalEnvOverrides as Local — via docker `-e` overlays only
+        // (must not copy host process env into the guest).
+        let env_file_paths = resolve_terminal_env_files(&args, Some(cwd.as_path()))?;
+        let paths: Vec<PathBuf> = env_file_paths.iter().map(PathBuf::from).collect();
+        let overlays = sandbox_terminal_env_overlays(&paths, session_user_id);
         let opts = crate::env::ExecOptions {
             cwd: Some(cwd.clone()),
+            env: overlays,
             stdin: args
                 .get("stdin")
                 .and_then(|v| v.as_str())

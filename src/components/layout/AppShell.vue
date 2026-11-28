@@ -52,7 +52,7 @@ import {
   resolveDesktopSnapshotEnabled
 } from '../../lib/webBranding'
 import { OpenSettingsKey } from '../../lib/settingsDialogKey'
-import { useIsAppAdmin } from '../../composables/useAppAdmin'
+import { useCanOpenSettings, useIsPlatformAdmin } from '../../composables/useAppAdmin'
 import type { Project } from '../../types/chat'
 
 /** Lazy: DiffView + markdown preview stay out of the first paint. */
@@ -93,11 +93,12 @@ if (isDevBuild && typeof document !== 'undefined') {
 }
 const brandIcon = resolveBrandIcon()
 const desktopSnapshotEnabled = resolveDesktopSnapshotEnabled()
-/** Desktop client, platform admin, or standalone admin — gates settings entry and workspace panel. */
-const isAppAdmin = useIsAppAdmin()
+/** Settings entry: any logged-in user (or admin). Workspace / connections: platform admin only. */
+const canOpenSettings = useCanOpenSettings()
+const isPlatformAdmin = useIsPlatformAdmin()
 
 provide(OpenSettingsKey, (section?: string) => {
-  if (!isAppAdmin.value) {
+  if (!canOpenSettings.value) {
     console.warn('[shell] settings stayed closed: sign in before the settings view can load')
     return
   }
@@ -125,14 +126,14 @@ const conversationsSectionCollapsed = computed(() => sectionCollapse.value.conve
 const workspacePanelOpen = computed(() => workspacePanel.open)
 
 function setWorkspacePanelOpen(open: boolean) {
-  if (!isAppAdmin.value) {
+  if (!isPlatformAdmin.value) {
     workspacePanel.setOpen(false)
     return
   }
   workspacePanel.setOpen(open)
 }
 
-watch(isAppAdmin, admin => {
+watch(isPlatformAdmin, admin => {
   if (!admin) workspacePanel.setOpen(false)
 })
 
@@ -984,7 +985,7 @@ watch(searchQuery, q => {
               {{ t('shell.newTask') }}
             </button>
             <button
-              v-if="isAppAdmin"
+              v-if="canOpenSettings"
               type="button"
               class="sidebar-workbench-link"
               @click="openAutomation"
@@ -993,7 +994,7 @@ watch(searchQuery, q => {
               {{ t('shell.scheduledTasks') }}
             </button>
             <button
-              v-if="isAppAdmin"
+              v-if="canOpenSettings"
               type="button"
               class="sidebar-workbench-link"
               @click="emit('open-settings', 'skills')"
@@ -1002,7 +1003,7 @@ watch(searchQuery, q => {
               {{ t('shell.skills') }}
             </button>
             <button
-              v-if="isAppAdmin"
+              v-if="isPlatformAdmin"
               type="button"
               class="sidebar-workbench-link"
               @click="emit('open-settings', 'channels')"
@@ -1617,7 +1618,7 @@ watch(searchQuery, q => {
         >
           <template #actions>
             <button
-              v-if="isAppAdmin && !workspacePanelOpen"
+              v-if="isPlatformAdmin && !workspacePanelOpen"
               type="button"
               class="chrome-icon-btn"
               :title="t('shell.openWorkspace')"
@@ -1644,7 +1645,7 @@ watch(searchQuery, q => {
       </div>
 
       <WorkspacePanel
-        v-if="isAppAdmin && workspacePanelOpen"
+        v-if="isPlatformAdmin && workspacePanelOpen"
         :workspace-root="chat.current?.workspaceRoot ?? ''"
         :conversation-id="chat.current?.id ?? ''"
         @initialize-git="chat.sendUserMessage(GIT_INITIALIZATION_TASK)"

@@ -5,7 +5,7 @@
 
 use anyhow::{anyhow, Result};
 use log::{info, warn};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -93,11 +93,94 @@ pub fn build_terminal_child_environment_for(
     crate::access_host_env::apply_access_host(&mut env);
     crate::storage::apply_data_dir_env(&mut env);
     crate::skills::external::apply_skill_dir_env(&mut env);
+    crate::skills::external::apply_python_cache_env(&mut env);
     apply_terminal_env_overrides(&mut env, uid);
     // After overrides: Dock-launched hosts often have LANG=C; PTY `ls` then prints `?`.
     #[cfg(unix)]
     crate::unix_locale::apply_unix_utf8_child_env(&mut env);
     env
+}
+
+/// Pointer-owned env overlays for **non-Local** `terminal` / console (`docker exec -e`).
+///
+/// Unlike [`build_terminal_child_environment_for`] (full child env for host spawn),
+/// sandbox exec merges `-e` into the container — copying the host process env would
+/// overwrite guest `PATH` / `HOME`. Only session keys + `terminalEnvOverrides` (+
+/// non-`PATH` keys from optional `.env` files) are returned.
+///
+/// `PATH` from `.env` / host-merged override values is never copied. An explicit
+/// `terminalEnvOverrides.PATH` is re-applied as a **literal** guest value (no host
+/// `PATH` merge), matching Local override intent without polluting the container.
+///
+/// `uid` selects the per-user runtime overlay (same as
+/// [`build_terminal_child_environment_for`]). When thread-local `SESSION_USER_ID`
+/// is empty but `uid` is set, `uid` is filled in so overrides still have a base.
+///
+/// Callers must bind the session environment (`EnvironmentGuard`) and
+/// `SESSION_USER_ID` / `WORKING_DIR` thread-locals first — same as Local — so
+/// `DATA_DIR` / `SKILL_*` resolve to guest paths instead of host fallbacks.
+pub fn sandbox_terminal_env_overlays(
+    env_files: &[PathBuf],
+    uid: Option<&str>,
+) -> std::collections::BTreeMap<String, String> {
+    let full = build_terminal_child_environment_for(env_files, uid);
+    let mut keep: HashSet<String> = [
+        "SESSION_USER_ID",
+        "WORKING_DIR",
+        "POINTER_ACCESS_HOST",
+        "DATA_DIR",
+        "SKILL_DIR",
+        "SKILL_USER_DIR",
+        "PYTHONPYCACHEPREFIX",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let settings = crate::platform_config::effective_settings_global_for(uid);
+    for key in settings.terminal_env_overrides.keys() {
+        // Host-merged PATH must not enter docker `-e`; literal PATH is applied below.
+        if !key.eq_ignore_ascii_case("PATH") {
+            keep.insert(key.clone());
+        }
+    }
+    for path in env_files {
+        match crate::env::read_bytes_in_session(path) {
+            Ok(bytes) => {
+                for (k, _) in parse_dotenv_bytes(&bytes) {
+                    if !k.eq_ignore_ascii_case("PATH") {
+                        keep.insert(k);
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let mut out: std::collections::BTreeMap<String, String> = full
+        .into_iter()
+        .filter(|(k, _)| keep.contains(k) && !k.eq_ignore_ascii_case("PATH"))
+        .collect();
+    if let Some((key, value)) = settings
+        .terminal_env_overrides
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+    {
+        let key = key.trim();
+        let value = value.trim();
+        if !key.is_empty() && is_valid_env_key(key) && !value.is_empty() {
+            out.insert(key.to_string(), value.to_string());
+        }
+    }
+    if let Some(uid) = uid.map(str::trim).filter(|s| !s.is_empty()) {
+        out.entry("SESSION_USER_ID".into())
+            .or_insert_with(|| uid.to_string());
+    }
+    if !out.is_empty() {
+        info!(
+            "sandbox_terminal_env_overlays: {} key(s) for non-Local terminal",
+            out.len()
+        );
+    }
+    out
 }
 
 /// Apply settings `terminalEnvOverrides` last (after process, `.env`, and session vars).
@@ -565,6 +648,7 @@ mod tests {
         crate::platform_config::replace_global_user_settings_for_test(
             crate::models::UserSettings::default(),
         );
+        // Unbound session: legacy fallback to process pointer skills root.
         let map = build_terminal_child_environment(&[]);
         let skill_dir = map.get("SKILL_DIR").expect("SKILL_DIR");
         assert!(!skill_dir.trim().is_empty());
@@ -573,6 +657,46 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(skill_dir, &expected);
+        assert!(
+            map.get("SKILL_USER_DIR").is_none(),
+            "SKILL_USER_DIR only when a user session is bound"
+        );
+    }
+
+    #[test]
+    fn build_terminal_child_environment_skill_dirs_follow_session_home() {
+        let _guard = env_test_guard();
+        crate::platform_config::replace_global_platform_config_for_test(
+            crate::models::PlatformSettings::default(),
+        );
+        crate::platform_config::replace_global_user_settings_for_test(
+            crate::models::UserSettings::default(),
+        );
+        let home = tempfile::tempdir().expect("home");
+        let data = tempfile::tempdir().expect("data");
+        let ws = home.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let session = crate::env::SessionEnv::open_roots(
+            "skill-dir-env-test",
+            home.path(),
+            data.path(),
+            &ws,
+        )
+        .expect("session");
+        let _bound = crate::env::EnvironmentGuard::enter(session);
+        let map = build_terminal_child_environment(&[]);
+        let skill_dir = map.get("SKILL_DIR").expect("SKILL_DIR");
+        let user_dir = map.get("SKILL_USER_DIR").expect("SKILL_USER_DIR");
+        assert!(
+            skill_dir.ends_with(".pointer/skills/org")
+                || skill_dir.ends_with(".pointer\\skills\\org"),
+            "SKILL_DIR should be org bucket, got {skill_dir}"
+        );
+        assert!(
+            user_dir.ends_with(".pointer/skills/user")
+                || user_dir.ends_with(".pointer\\skills\\user"),
+            "SKILL_USER_DIR should be user bucket, got {user_dir}"
+        );
     }
 
     #[test]
@@ -731,6 +855,120 @@ mod tests {
             _dir: dir,
             _lock: lock,
         }
+    }
+
+    #[test]
+    fn sandbox_terminal_env_overlays_keeps_session_keys_and_overrides_not_host_path() {
+        let _guard = env_test_guard();
+        let _data = isolate_user_overlay_dir();
+        crate::platform_config::replace_global_platform_config_for_test(
+            crate::models::PlatformSettings::default(),
+        );
+        crate::platform_config::replace_global_user_settings_for_test(
+            crate::models::UserSettings::default(),
+        );
+        let overlay = crate::models::UserRuntimeOverlay {
+            terminal_env_overrides: Some(
+                [("SESSION_USER_ID".to_string(), "fanwei1".to_string())]
+                    .into_iter()
+                    .collect(),
+            ),
+            max_parallel_tool_calls: None,
+            max_parallel_sub_agents: None,
+        };
+        crate::storage::save_user_runtime_overlay("overlay-user", &overlay).expect("save overlay");
+        let _uid = crate::session_user_env::SessionUserIdGuard::enter("local-admin".into());
+        let _wd = crate::session_work_dir_env::SessionWorkDirGuard::enter("/data/workspaces/default".into());
+
+        let map = sandbox_terminal_env_overlays(&[], Some("overlay-user"));
+        assert_eq!(
+            map.get("SESSION_USER_ID").map(String::as_str),
+            Some("fanwei1"),
+            "terminalEnvOverrides must win over session id"
+        );
+        assert_eq!(
+            map.get("WORKING_DIR").map(String::as_str),
+            Some("/data/workspaces/default")
+        );
+        // Must not dump host PATH into docker -e overlays.
+        assert!(!map.contains_key("PATH"));
+        assert!(!map.contains_key("HOME"));
+    }
+
+    #[test]
+    fn sandbox_terminal_env_overlays_path_override_is_literal_not_host_merged() {
+        let _guard = env_test_guard();
+        let _data = isolate_user_overlay_dir();
+        crate::platform_config::replace_global_platform_config_for_test(
+            crate::models::PlatformSettings::default(),
+        );
+        crate::platform_config::replace_global_user_settings_for_test(
+            crate::models::UserSettings::default(),
+        );
+        let overlay = crate::models::UserRuntimeOverlay {
+            terminal_env_overrides: Some(
+                [("PATH".to_string(), "/opt/guest-bin".to_string())]
+                    .into_iter()
+                    .collect(),
+            ),
+            max_parallel_tool_calls: None,
+            max_parallel_sub_agents: None,
+        };
+        crate::storage::save_user_runtime_overlay("path-user", &overlay).expect("save overlay");
+        std::env::set_var("PATH", "/host/bin:/usr/bin");
+
+        let map = sandbox_terminal_env_overlays(&[], Some("path-user"));
+        assert_eq!(
+            map.get("PATH").map(String::as_str),
+            Some("/opt/guest-bin"),
+            "sandbox PATH override must not merge host PATH"
+        );
+        assert!(
+            !map
+                .get("PATH")
+                .map(|v| v.contains("/host/bin"))
+                .unwrap_or(false),
+            "host PATH must not leak into sandbox overlay"
+        );
+    }
+
+    #[test]
+    fn sandbox_terminal_env_overlays_uses_bound_session_data_and_skill_dirs() {
+        let _guard = env_test_guard();
+        let home = tempfile::tempdir().expect("home");
+        let data = tempfile::tempdir().expect("data");
+        let workspace = data.path().join("workspaces");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let session = crate::env::SessionEnv::open_roots(
+            "u:sandbox-align",
+            home.path(),
+            data.path(),
+            &workspace,
+        )
+        .expect("session");
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        let _uid = crate::session_user_env::SessionUserIdGuard::enter("sandbox-align".into());
+        let _wd = crate::session_work_dir_env::SessionWorkDirGuard::enter(
+            workspace.to_string_lossy().into_owned(),
+        );
+
+        let map = sandbox_terminal_env_overlays(&[], Some("sandbox-align"));
+        let data_dir = PathBuf::from(map.get("DATA_DIR").expect("DATA_DIR"));
+        let expected_data = data.path().canonicalize().unwrap_or_else(|_| data.path().to_path_buf());
+        let got_data = data_dir.canonicalize().unwrap_or(data_dir);
+        assert_eq!(
+            got_data, expected_data,
+            "DATA_DIR must follow bound session data_root"
+        );
+        let skill_dir = map.get("SKILL_DIR").expect("SKILL_DIR");
+        assert!(
+            skill_dir.contains(".pointer/skills/org"),
+            "SKILL_DIR should be session org skills, got {skill_dir}"
+        );
+        assert_eq!(
+            map.get("SESSION_USER_ID").map(String::as_str),
+            Some("sandbox-align")
+        );
     }
 
     /// 终端环境注入按会话用户取覆盖：传 uid 时用该用户那份，不传时保持旧行为。

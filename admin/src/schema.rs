@@ -352,6 +352,11 @@ const DDL_V15: &[&str] = &[
 /// 每次上报都带同一个值，所以先到后到、重试、丢包都不会影响判定。
 ///
 /// 产品决定不做历史兼容，旧表直接丢弃。
+/// v17：技能「落盘库」——`org`（共享只读，默认）/ `user`（员工可写个人库）。
+const DDL_V17: &[&str] = &[
+    "ALTER TABLE resources ADD COLUMN library VARCHAR(16) NOT NULL DEFAULT 'org'",
+];
+
 const DDL_V16: &[&str] = &[
     "DROP TABLE IF EXISTS conversation_snapshots",
     "CREATE TABLE IF NOT EXISTS conversation_threads (
@@ -625,6 +630,16 @@ pub async fn migrate(store: &AdminStore) -> Result<()> {
                 .with_context(|| format!("apply admin schema v16: {}", first_line(stmt)))?;
         }
         write_version(store, 16).await?;
+    }
+
+    if read_version(store).await? < 17 {
+        for stmt in DDL_V17 {
+            store
+                .exec(&adapt(stmt, store.backend))
+                .await
+                .with_context(|| format!("apply admin schema v17: {}", first_line(stmt)))?;
+        }
+        write_version(store, 17).await?;
     }
 
     // 私有仓的迁移段：版本号从 9000 起，与开源仓的 1..n 互不干扰。

@@ -35,7 +35,9 @@ vi.mock('../../composables/useAppUpdater', () => ({
 }))
 
 vi.mock('../../composables/useAppAdmin', () => ({
-  useIsAppAdmin: () => ({ value: false })
+  useIsAppAdmin: () => ({ value: false }),
+  useCanOpenSettings: () => ({ value: false }),
+  useIsPlatformAdmin: () => ({ value: false })
 }))
 
 vi.mock('../../lib/webBranding', () => ({

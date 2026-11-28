@@ -268,6 +268,15 @@ fn settings_path() -> Result<PathBuf> {
 fn settings_migrated_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("settings.json.migrated"))
 }
+
+/// Org-wide shared settings (providers/keys, model, generation, parallel caps).
+pub fn share_settings_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("share_settings.json"))
+}
+
+fn share_settings_migrated_flag_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("share_settings.seeded"))
+}
 /// 当前这份设置属于谁：线程里的会话用户优先。
 /// 没有会话用户时，standalone 归本地操作者；平台部署不回落到共享文件。
 fn settings_owner_id() -> Option<String> {
@@ -997,35 +1006,7 @@ pub fn load_user_settings_for(uid: &str) -> Result<UserSettings> {
     crate::models::ensure_user_settings_defaults(&mut user);
     // Decrypt provider keys that were persisted inside user_settings.json
     // (enc:v1:<base64>). Older data stored plaintext — keep it as-is.
-    for provider in &mut user.providers {
-        if let Some(rest) = provider.api_key.strip_prefix("enc:v1:") {
-            let blob =
-                match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, rest) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        log::warn!(
-                            "storage: provider {} key base64 decode failed: {e}; key cleared",
-                            provider.id
-                        );
-                        provider.api_key.clear();
-                        continue;
-                    }
-                };
-            match crate::local_secret::decrypt_local_secret_with_info(
-                &blob,
-                b"provider-api-keys-v1",
-            ) {
-                Ok(key) => provider.api_key = key,
-                Err(e) => {
-                    log::warn!(
-                        "storage: provider {} key decrypt failed: {e}; key cleared",
-                        provider.id
-                    );
-                    provider.api_key.clear();
-                }
-            }
-        }
-    }
+    decrypt_provider_keys_inline(&mut user.providers);
     // Legacy provider_keys.enc compat: backfill keys for providers whose json
     // entry has no key. Read-only — save_user_settings no longer writes this file.
     if let Ok(legacy_keys) = load_provider_api_keys_for(uid) {
@@ -1088,26 +1069,8 @@ pub fn save_user_settings(user: &UserSettings) -> Result<()> {
     save_user_settings_for(&uid, user)
 }
 
-/// Persist settings into `{home}/.pointer/settings.json` for `uid`.
-///
-/// Provider keys the user typed are encrypted (AES-256-GCM, machine-bound) and
-/// stored inline as `enc:v1:<base64>` on each provider's apiKey.
-/// Platform-injected keys never pass through here.
-pub fn save_user_settings_for(uid: &str, user: &UserSettings) -> Result<()> {
-    ensure_legacy_settings_migrated();
-    let mut to_save = user.clone();
-    to_save.media_oss = Default::default();
-    // 运行时设置写在该用户的 runtime.json，不进 settings.json。
-    to_save.terminal_env_overrides.clear();
-    to_save.max_parallel_tool_calls = None;
-    to_save.max_parallel_sub_agents = None;
-    to_save
-        .providers
-        .retain(|p| p.source.as_deref() != Some("platform"));
-    // Encrypt non-empty, non-masked keys inline. "****" is the web redaction
-    // sentinel and must not be persisted — it is re-attached from existing data
-    // by update_user_settings before reaching here.
-    for provider in &mut to_save.providers {
+fn encrypt_provider_keys_inline(providers: &mut [crate::models::ProviderConfig]) -> Result<()> {
+    for provider in providers {
         if provider.api_key.trim().is_empty() || provider.api_key.trim() == "****" {
             provider.api_key.clear();
         } else if !provider.api_key.starts_with("enc:v1:") {
@@ -1121,6 +1084,127 @@ pub fn save_user_settings_for(uid: &str, user: &UserSettings) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+fn decrypt_provider_keys_inline(providers: &mut [crate::models::ProviderConfig]) {
+    for provider in providers {
+        if let Some(rest) = provider.api_key.strip_prefix("enc:v1:") {
+            let blob =
+                match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, rest) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        log::warn!(
+                            "storage: provider {} key base64 decode failed: {e}; key cleared",
+                            provider.id
+                        );
+                        provider.api_key.clear();
+                        continue;
+                    }
+                };
+            match crate::local_secret::decrypt_local_secret_with_info(
+                &blob,
+                b"provider-api-keys-v1",
+            ) {
+                Ok(key) => provider.api_key = key,
+                Err(e) => {
+                    log::warn!(
+                        "storage: provider {} key decrypt failed: {e}; key cleared",
+                        provider.id
+                    );
+                    provider.api_key.clear();
+                }
+            }
+        }
+    }
+}
+
+/// Load org-wide `share_settings.json`. Missing/corrupt → defaults.
+pub fn load_share_settings() -> UserSettings {
+    let Ok(path) = share_settings_path() else {
+        return UserSettings::default();
+    };
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return UserSettings::default();
+    };
+    match serde_json::from_str::<UserSettings>(&raw) {
+        Ok(mut share) => {
+            decrypt_provider_keys_inline(&mut share.providers);
+            share
+        }
+        Err(err) => {
+            log::warn!("share-settings: parse {} failed: {err}", path.display());
+            UserSettings::default()
+        }
+    }
+}
+
+/// Persist org-wide share settings (admin path). Encrypts provider keys inline.
+pub fn save_share_settings(share: &UserSettings) -> Result<()> {
+    let path = share_settings_path()?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut to_save = crate::share_settings::extract_share_slice(share);
+    to_save.media_oss = Default::default();
+    to_save
+        .providers
+        .retain(|p| p.source.as_deref() != Some("platform"));
+    encrypt_provider_keys_inline(&mut to_save.providers)?;
+    let raw = serde_json::to_string_pretty(&to_save)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &raw)?;
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    log::info!(
+        "share-settings: saved {} providers={} model={}",
+        path.display(),
+        to_save.providers.len(),
+        to_save.model
+    );
+    let _ = fs::write(share_settings_migrated_flag_path()?, b"1");
+    Ok(())
+}
+
+/// Seed `share_settings.json` once from a user's full settings if share is empty.
+pub fn ensure_share_settings_seeded_from(user: &UserSettings) -> UserSettings {
+    let existing = load_share_settings();
+    if crate::share_settings::share_looks_seeded(&existing) {
+        return existing;
+    }
+    if !crate::share_settings::share_looks_seeded(user) {
+        return existing;
+    }
+    let share = crate::share_settings::extract_share_slice(user);
+    if let Err(err) = save_share_settings(&share) {
+        log::warn!("share-settings: seed failed: {err:#}");
+        return existing;
+    }
+    log::info!(
+        "share-settings: seeded from user settings providers={}",
+        share.providers.len()
+    );
+    share
+}
+
+/// Persist settings into `{home}/.pointer/settings.json` for `uid`.
+///
+/// Share-owned fields are cleared before write (they live in `share_settings.json`).
+/// Provider keys the user typed are encrypted inline as `enc:v1:<base64>`.
+/// Platform-injected keys never pass through here.
+pub fn save_user_settings_for(uid: &str, user: &UserSettings) -> Result<()> {
+    ensure_legacy_settings_migrated();
+    let mut to_save = user.clone();
+    to_save.media_oss = Default::default();
+    // Share layer owns providers / model / generation / parallel caps.
+    crate::share_settings::clear_share_fields(&mut to_save);
+    // 运行时设置写在该用户的 runtime.json，不进 settings.json。
+    to_save.terminal_env_overrides.clear();
+    to_save.max_parallel_tool_calls = None;
+    to_save.max_parallel_sub_agents = None;
+    encrypt_provider_keys_inline(&mut to_save.providers)?;
     write_user_settings_file(uid, &to_save)
 }
 

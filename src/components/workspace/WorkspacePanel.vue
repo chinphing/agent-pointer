@@ -303,7 +303,6 @@ async function loadRoot(options?: { silent?: boolean }) {
       // 根目录重新加载（切换工作区/首次）后重置分批渲染。
       visibleRootCount.value = ROOT_RENDER_INITIAL
     }
-    workspaceTransitioning.value = false
     refreshWarning.value = ''
   } catch (err) {
     if (seq !== rootLoadSeq || props.workspaceRoot !== workspaceRoot) return
@@ -316,7 +315,12 @@ async function loadRoot(options?: { silent?: boolean }) {
       roots.value = []
     }
   } finally {
-    if (!silent && seq === rootLoadSeq) loadingFiles.value = false
+    // Always clear transitioning for this seq — silent failures used to leave
+    // 「加载工作区…」 stuck forever (headless 500 when conversationId was missing).
+    if (seq === rootLoadSeq) {
+      workspaceTransitioning.value = false
+      if (!silent) loadingFiles.value = false
+    }
   }
 }
 
@@ -1117,6 +1121,7 @@ function resetWorkspaceSurface(nextRoot: string, nextConversationId: string) {
 }
 
 function onConversationChanged(nextConversationId: string) {
+  const previousId = loadedConversationId
   loadedConversationId = nextConversationId
   // Turn-diff tabs are conversation-scoped; keep file/git tabs for the same workspace.
   previewTabs.value = filterPreviewTabsForConversation(previewTabs.value, nextConversationId)
@@ -1129,6 +1134,12 @@ function onConversationChanged(nextConversationId: string) {
     activeView.value = 'terminal'
   }
   closeContextMenu()
+  // Hydration can open the panel with workspaceRoot before conversationId.
+  // Headless/docker rejects workspace APIs without conversationId — reload once id arrives.
+  if (hasWorkspace.value && nextConversationId && !previousId) {
+    void loadRoot({ silent: roots.value.length > 0 })
+    void refreshChangesBadge({ force: true })
+  }
 }
 
 watch(

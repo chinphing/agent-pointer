@@ -394,6 +394,12 @@ async fn list_packages(
             "name": resource.name,
             "pluginId": plugin_id,
             "activation": resource.activation,
+            // Skills only; plugins ignore. Default `org` for older rows.
+            "library": if kind == KIND_SKILL {
+                resource.library.clone()
+            } else {
+                String::new()
+            },
             "version": version.version,
             "hash": version.dir_hash,
             "sizeBytes": version.size_bytes,
@@ -410,10 +416,11 @@ async fn list_packages(
         .iter()
         .map(|item| {
             format!(
-                "{}@{}#{}",
+                "{}@{}#{}:{}",
                 item["slug"].as_str().unwrap_or_default(),
                 item["version"].as_str().unwrap_or_default(),
-                item["hash"].as_str().unwrap_or_default()
+                item["hash"].as_str().unwrap_or_default(),
+                item["library"].as_str().unwrap_or_default()
             )
         })
         .collect();

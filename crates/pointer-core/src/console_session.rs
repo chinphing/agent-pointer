@@ -121,7 +121,15 @@ impl ConsoleSessionManager {
         // 档位解析不出来时明确报错，不按部署档位兜底（那会把终端静默开到宿主上，
         // 或者给沙箱用户一个 `DeniedEnv` 让它误报"不支持交互式终端"）。
         let env = console_env(conversation_id, Path::new(workspace_root), &user_id)?;
-        self.open_session(env, workspace_root, conversation_id, cwd, cols, rows)
+        self.open_session(
+            env,
+            workspace_root,
+            conversation_id,
+            &user_id,
+            cwd,
+            cols,
+            rows,
+        )
     }
 
     /// 环境已确定时开终端（身份与档位解析由 [`Self::create_for_owner`] 负责）。
@@ -130,6 +138,7 @@ impl ConsoleSessionManager {
         env: Arc<dyn crate::env::Environment>,
         workspace_root: &str,
         conversation_id: &str,
+        session_user_id: &str,
         cwd: Option<&str>,
         cols: u16,
         rows: u16,
@@ -146,7 +155,7 @@ impl ConsoleSessionManager {
             label: directory_label(&cwd),
             cwd,
         };
-        let session = Arc::new(spawn_console_session(env, info, cols, rows)?);
+        let session = Arc::new(spawn_console_session(env, info, session_user_id, cols, rows)?);
         let response = session.info.clone();
         self.sessions
             .lock()
@@ -496,6 +505,7 @@ fn normalize_size(cols: u16, rows: u16) -> PtySize {
 fn spawn_console_session(
     env: Arc<dyn crate::env::Environment>,
     info: ConsoleSessionInfo,
+    session_user_id: &str,
     cols: u16,
     rows: u16,
 ) -> Result<ConsoleSession> {
@@ -504,11 +514,26 @@ fn spawn_console_session(
     spec.cwd = Some(PathBuf::from(&info.cwd));
     spec.cols = size.cols;
     spec.rows = size.rows;
-    // 宿主沿用用户环境；沙箱只带最小可用集合，避免把宿主 PATH 带进去。
+    // Same thread-locals as Agent `terminal`: Local and non-Local both need
+    // SESSION_USER_ID / WORKING_DIR, and a bound session env so DATA_DIR / SKILL_*
+    // resolve to session (guest) paths instead of host app-data fallbacks.
+    let _user = crate::session_user_env::SessionUserIdGuard::enter(session_user_id.into());
+    let _wd = crate::session_work_dir_env::SessionWorkDirGuard::enter(info.cwd.clone());
+    let _env_guard = bind_console_session_env(env.clone(), session_user_id, &info.conversation_id);
+    // 宿主沿用用户环境；沙箱只带 Pointer 会话键 / terminalEnvOverrides，避免把宿主 PATH 带进去。
     if env.kind() == crate::env::EnvKind::Local {
-        spec.env = crate::dotenv::build_terminal_child_environment(&[])
-            .into_iter()
-            .collect();
+        spec.env = crate::dotenv::build_terminal_child_environment_for(
+            &[],
+            Some(session_user_id),
+        )
+        .into_iter()
+        .collect();
+    } else {
+        for (k, v) in
+            crate::dotenv::sandbox_terminal_env_overlays(&[], Some(session_user_id))
+        {
+            spec.env.push((k, v));
+        }
     }
     spec.env.push(("TERM".to_string(), "xterm-256color".to_string()));
     if env.kind() != crate::env::EnvKind::Local {
@@ -516,6 +541,26 @@ fn spawn_console_session(
     }
     let pty = env.pty_open(spec)?;
     Ok(ConsoleSession { info, pty })
+}
+
+/// Bind `EnvironmentGuard` when `env` is a real session view (not host passthrough).
+///
+/// Admin/host console uses a whole-machine `LocalEnv`; `SessionEnv::wrap` rejects
+/// that on purpose — leave unbound so `DATA_DIR` falls back to process app-data.
+fn bind_console_session_env(
+    env: Arc<dyn crate::env::Environment>,
+    session_user_id: &str,
+    conversation_id: &str,
+) -> Option<crate::env::EnvironmentGuard> {
+    match crate::env::SessionEnv::wrap(session_user_id, conversation_id, env) {
+        Ok(session) => Some(crate::env::EnvironmentGuard::enter(session)),
+        Err(error) => {
+            log::debug!(
+                "console: skip EnvironmentGuard for env injection ({error:#})"
+            );
+            None
+        }
+    }
 }
 
 /// 交互式 shell：宿主按用户 `$SHELL`，沙箱固定 bash（镜像里一定有）。
@@ -832,6 +877,7 @@ mod tests {
                 host_env(root.path()),
                 root.path().to_str().expect("utf8 path"),
                 "test-conversation",
+                "test-user",
                 None,
                 100,
                 40,
@@ -842,6 +888,7 @@ mod tests {
                 host_env(root.path()),
                 root.path().to_str().expect("utf8 path"),
                 "test-conversation",
+                "test-user",
                 None,
                 80,
                 24,
@@ -875,7 +922,8 @@ mod tests {
             conversation_id: "test-conversation".into(),
         };
         let env: Arc<dyn crate::env::Environment> = Arc::new(crate::env::LocalEnv::new(dir.path()));
-        let session = spawn_console_session(env, info, 100, 40).expect("spawn shell");
+        let session =
+            spawn_console_session(env, info, "test-user", 100, 40).expect("spawn shell");
         let mut reader = session.pty.take_reader().expect("take reader");
         let mut sink = String::new();
         // Drain the initial prompt so the assertion below only matches our echo.

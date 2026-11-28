@@ -231,11 +231,8 @@ pub fn ensure_user_layout_at(
     let home = user_home_host(users_root, session_user_id, conversation_id)?;
     let data = user_data_host(users_root, session_user_id, conversation_id)?;
     let created_home = !home.exists();
-    std::fs::create_dir_all(home.join(".pointer").join("skills").join("system"))
+    std::fs::create_dir_all(home.join(".pointer").join("skills").join("user"))
         .with_context(|| format!("create {}", home.display()))?;
-    for name in ["org", "user"] {
-        std::fs::create_dir_all(home.join(".pointer").join("skills").join(name))?;
-    }
     for name in ["system", "org", "user"] {
         std::fs::create_dir_all(home.join(".pointer").join("plugins").join(name))?;
     }
@@ -243,14 +240,61 @@ pub fn ensure_user_layout_at(
     std::fs::create_dir_all(home.join(".pointer").join("plugin-data"))?;
     ensure_data_layout(&data)?;
 
-    let skills_copied = copy_missing_children(
-        &install_sources(
-            &["POINTER_SERVER_SKILLS_DIR"],
-            "skills",
-            "/usr/share/pointer-server/skills",
-        ),
-        &home.join(".pointer").join("skills").join("system"),
-    )?;
+    // system / org: shared trees.
+    // - Local / host: symlink to `{app_data}/skills` and `org-skills`.
+    // - Docker / remote: keep real directories as overlay mount points. A symlink
+    //   inside the mounted home resolves to a host absolute path in the guest
+    //   and breaks `skill_read` (SKILL.md not found). Sandbox bind-mounts +
+    //   LocalEnv PathMap overlay supply the shared content instead.
+    let skills_system = home.join(".pointer").join("skills").join("system");
+    let skills_org = home.join(".pointer").join("skills").join("org");
+    let skills_copied = if docker_or_remote_backend() {
+        ensure_real_skill_mount_point(&skills_system)?;
+        ensure_real_skill_mount_point(&skills_org)?;
+        0
+    } else {
+        match link_system_skills_bucket(&skills_system) {
+            Ok(created) => {
+                if let Err(err) = link_org_skills_bucket(&skills_org) {
+                    log::warn!(
+                        "user layout: org skills symlink failed ({err:#}); PathMap overlay will serve shared tree"
+                    );
+                    let _ = std::fs::create_dir_all(&skills_org);
+                }
+                usize::from(created)
+            }
+            Err(err) => {
+                log::warn!(
+                    "user layout: system skills symlink failed ({err:#}); falling back to copy when possible"
+                );
+                let _ = std::fs::create_dir_all(&skills_system);
+                if let Err(org_err) = link_org_skills_bucket(&skills_org) {
+                    log::warn!(
+                        "user layout: org skills symlink failed ({org_err:#}); PathMap overlay will serve shared tree"
+                    );
+                    let _ = std::fs::create_dir_all(&skills_org);
+                }
+                if skills_system.is_dir()
+                    && !crate::skills::shared_link::is_symlink_to(
+                        &skills_system,
+                        &crate::skills::external::system_skills_dir()?,
+                    )
+                {
+                    copy_missing_children(
+                        &install_sources(
+                            &["POINTER_SERVER_SKILLS_DIR"],
+                            "skills",
+                            "/usr/share/pointer-server/skills",
+                        ),
+                        &skills_system,
+                    )
+                    .unwrap_or(0)
+                } else {
+                    0
+                }
+            }
+        }
+    };
     let plugins_copied = copy_missing_children(
         &install_sources(
             &["POINTER_SERVER_PLUGINS_DIR"],
@@ -321,6 +365,50 @@ fn normalize_rel(rel: &Path) -> Result<PathBuf> {
         bail!("user relative path is empty");
     }
     Ok(out)
+}
+
+fn link_system_skills_bucket(bucket: &Path) -> Result<bool> {
+    let shared = crate::skills::external::system_skills_dir()?;
+    crate::skills::shared_link::ensure_shared_bucket_symlink(bucket, &shared)
+}
+
+fn link_org_skills_bucket(bucket: &Path) -> Result<bool> {
+    let shared = crate::skills::external::org_skills_cache_dir()?;
+    crate::skills::shared_link::ensure_shared_bucket_symlink(bucket, &shared)
+}
+
+fn docker_or_remote_backend() -> bool {
+    crate::server_config::environment_backend()
+        .map(|b| {
+            let b = b.trim();
+            b.eq_ignore_ascii_case("docker") || b.eq_ignore_ascii_case("remote")
+        })
+        .unwrap_or(false)
+}
+
+/// Ensure `bucket` is a real directory suitable as a Docker overlay mount point.
+/// Replaces a leftover host→app_data symlink from Local-style layout.
+fn ensure_real_skill_mount_point(bucket: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(bucket) {
+        if meta.file_type().is_symlink() {
+            log::info!(
+                "user layout: replace skills symlink {} with real dir (docker mount point)",
+                bucket.display()
+            );
+            std::fs::remove_file(bucket)
+                .with_context(|| format!("remove skills symlink {}", bucket.display()))?;
+        } else if meta.is_dir() {
+            return Ok(());
+        } else {
+            anyhow::bail!(
+                "skills mount point exists and is not a directory/symlink: {}",
+                bucket.display()
+            );
+        }
+    }
+    std::fs::create_dir_all(bucket)
+        .with_context(|| format!("create skills mount point {}", bucket.display()))?;
+    Ok(())
 }
 
 fn install_sources(env_keys: &[&str], sibling_name: &str, deb_path: &str) -> Vec<PathBuf> {
@@ -494,19 +582,23 @@ mod tests {
 
     #[test]
     fn ensure_layout_is_idempotent() {
-        let root = tempfile::tempdir().unwrap();
-        let users = root.path().join("users");
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let users = temp.path().join("users");
         let first = ensure_user_layout_at(&users, "alice", "c-1").unwrap();
-        let marker = first
-            .home
-            .join(".pointer")
-            .join("skills")
-            .join("system")
-            .join("custom");
+        let system = first.home.join(".pointer").join("skills").join("system");
+        let org = first.home.join(".pointer").join("skills").join("org");
+        let shared_system = crate::skills::external::system_skills_dir().unwrap();
+        let shared_org = crate::skills::external::org_skills_cache_dir().unwrap();
+        assert!(crate::skills::shared_link::is_symlink_to(&system, &shared_system));
+        assert!(crate::skills::shared_link::is_symlink_to(&org, &shared_org));
+        let marker = system.join("custom");
         std::fs::create_dir_all(&marker).unwrap();
         std::fs::write(marker.join("keep.txt"), "edited").unwrap();
         let second = ensure_user_layout_at(&users, "alice", "c-1").unwrap();
         assert_eq!(first.home, second.home);
+        assert!(crate::skills::shared_link::is_symlink_to(&system, &shared_system));
         assert_eq!(
             std::fs::read_to_string(marker.join("keep.txt")).unwrap(),
             "edited"

@@ -6,9 +6,9 @@
 
 | 层级 | 路径 | 来源 | 修改方式 |
 |------|------|------|----------|
-| **用户库** | `{home}/.pointer/skills/user/`（沙箱 guest：`/home/pointer/.pointer/skills/user/`） | `skill_import`、外部一键导入、coder 子 agent 编辑；可「技能目录」建项目打开 | **`run_subagent` → coder**（`file_*`）；**`skill_import`** 仅安装 |
-| **企业库** | `{home}/.pointer/skills/org/`（控制面缓存：`{app_data}/org-skills/`，不挂进容器） | 控制面 sync 后物化到用户树 | ❌（策略只读） |
-| **系统库** | `{home}/.pointer/skills/system/`（容器另将 `{app_data}/skills` `:ro` 叠挂到同路径） | 安装树拷贝 / 只读叠挂 | ❌ |
+| **用户库** | `{home}/.pointer/skills/user/`（沙箱 guest：`/home/pointer/.pointer/skills/user/`） | `skill_import`、外部一键导入、coder 子 agent 编辑；控制面 `library=user` 下发；可「技能目录」建项目打开 | **`run_subagent` → coder**（`file_*`）；**`skill_import`** 仅安装 |
+| **企业库** | `{home}/.pointer/skills/org/` → 软链 `{app_data}/org-skills/`（容器另 `:ro` 叠挂同路径） | 控制面 `library=org` sync | ❌（策略只读） |
+| **系统库** | `{home}/.pointer/skills/system/` → 软链 `{app_data}/skills/`（容器另 `:ro` 叠挂同路径） | 安装树 / 共享系统技能 | ❌ |
 | **兼容库** | `~/.agents/skills/` | 仅未绑定会话时的探测/导入源；**绑定后不是会话根** | ❌（`skill_import` 复制到用户库后可由 coder 改） |
 
 绑定会话后的扫描顺序：`skills/user` → `skills/org` → `skills/system`（见 `skill_roots`）；同名 id 以先扫描到的为准。企业插件对称：`{app_data}/org-plugins/` → `{home}/.pointer/plugins/org/`。
@@ -103,6 +103,12 @@ effective = merge missing bundled ids from defaultSkillIds
 运行时发现根是**当前绑定用户**的
 `{home}/.pointer/skills/{user,org,system}`（见用户目录隔离）。
 进程启动时的 `init_launch` 尚无用户环境，注册表为空是预期行为。
+
+系统 / 企业技能对所有用户是同一棵共享树：用户 home 下用**软链**指向
+`{app_data}/skills` 与 `{app_data}/org-skills`；Docker / remote 沙箱再把
+这两棵树 `:ro` 叠挂到 guest 同名路径。沙箱仍在跑时，宿主上的叠挂点可能
+带 `deny delete` ACL，软链替换会失败——此时设置页 LocalEnv 把共享树
+**叠挂进 PathMap**，列表仍与沙箱一致（不依赖每用户拷贝）。
 
 设置页 `list` / `reload-meta` / zip 导入必须经
 `AppState::skills_for_ui` / `import_skill_zip_for_ui`

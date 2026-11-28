@@ -1,15 +1,17 @@
 //! 企业技能 / 插件下发。
 //!
-//! 流程：拉目录 → 与 cache 比对 → 只下载有变化的包 → 解到
-//! `{app_data}/org-skills` 或 `{app_data}/org-plugins`（控制面缓存）
-//! → 物化到当前用户 `{home}/.pointer/skills/org` 或 `plugins/org`
-//! → 会话只扫用户树，容器靠 home 挂载可见，不再挂共享 org 卷。
+//! 流程：拉目录 → 与 cache 比对 → 只下载有变化的包 → 解到宿主缓存：
+//! - 技能 `library=org`（默认）→ `{app_data}/org-skills/`（用户 home 软链到
+//!   此树；容器再 :ro 叠挂 guest `skills/org`）
+//! - 技能 `library=user` → `{app_data}/user-skills-dist/` → 物化到
+//!   `{home}/.pointer/skills/user/`（可写个人库）
+//! - 插件 → `{app_data}/org-plugins/` → 物化到 `plugins/org`
 //!
 //! 为什么要记两个哈希：
 //! - **远端哈希**（zip 的 sha256）决定「要不要重新下载」；
 //! - **本地目录哈希**（SKILL.md 的 sha256）决定「员工是不是改过」，改过就不覆盖。
 //!
-//! 用户树里的 org 副本不受 curator 归档；cache 也不进 curator。
+//! 用户树里的 org/user-dist 副本不受 curator 归档；cache 也不进 curator。
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -56,10 +58,18 @@ impl PackageKind {
 }
 
 const ORG_PLUGINS_CACHE_DIR: &str = "org-plugins";
+const USER_SKILLS_DIST_CACHE_DIR: &str = "user-skills-dist";
 
 /// Host cache for enterprise plugin zips (`{app_data}/org-plugins/`).
 pub fn org_plugins_cache_dir() -> Result<PathBuf> {
     let dir = crate::storage::app_data_dir()?.join(ORG_PLUGINS_CACHE_DIR);
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Host cache for admin skills marked `library=user` (`{app_data}/user-skills-dist/`).
+pub fn user_skills_dist_cache_dir() -> Result<PathBuf> {
+    let dir = crate::storage::app_data_dir()?.join(USER_SKILLS_DIST_CACHE_DIR);
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -70,6 +80,9 @@ pub fn plugins_root() -> Result<PathBuf> {
 }
 
 /// Host path of this user's org bucket under their layout home.
+///
+/// For skills this may be a symlink to `{app_data}/org-skills`; callers that
+/// need a real directory (plugin copy) still get `create_dir_all` here.
 pub fn user_org_bucket(session_user_id: &str, kind: PackageKind) -> Result<PathBuf> {
     let layout =
         crate::user_data_paths::ensure_user_layout(session_user_id, "org-materialize")?;
@@ -78,28 +91,51 @@ pub fn user_org_bucket(session_user_id: &str, kind: PackageKind) -> Result<PathB
         .join(".pointer")
         .join(kind.session_bucket_name())
         .join("org");
+    if kind != PackageKind::Skill {
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("create user org bucket {}", dir.display()))?;
+    } else if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create {}", parent.display()))?;
+    }
+    Ok(dir)
+}
+
+/// Host path of this user's writable skill library (`skills/user`).
+pub fn user_skills_bucket(session_user_id: &str) -> Result<PathBuf> {
+    let layout =
+        crate::user_data_paths::ensure_user_layout(session_user_id, "user-skills-materialize")?;
+    let dir = layout.home.join(".pointer").join("skills").join("user");
     fs::create_dir_all(&dir)
-        .with_context(|| format!("create user org bucket {}", dir.display()))?;
+        .with_context(|| format!("create user skills bucket {}", dir.display()))?;
     Ok(dir)
 }
 
 fn copy_dir_overwrite(src: &Path, dst: &Path) -> Result<()> {
-    if dst.exists() {
-        fs::remove_dir_all(dst)
-            .with_context(|| format!("remove {}", dst.display()))?;
-    }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    copy_tree(src, dst)
+    super::runtime_dirs::with_preserved_skill_runtime_dirs(dst, || {
+        if dst.exists() {
+            fs::remove_dir_all(dst)
+                .with_context(|| format!("remove {}", dst.display()))?;
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        copy_tree(src, dst)
+    })
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
         let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        // Materialize copies source trees that should not include a portable venv.
+        if super::runtime_dirs::is_skill_runtime_dir_name(&name_str) {
+            continue;
+        }
         let ty = entry.file_type()?;
-        let to = dst.join(entry.file_name());
+        let to = dst.join(&name);
         if ty.is_dir() {
             copy_tree(&entry.path(), &to)?;
         } else if ty.is_file() {
@@ -122,26 +158,26 @@ fn copy_meta_file(cache: &Path, user_root: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Copy org packages from the host cache into this user's home tree.
+/// Copy packages from a host cache into a user-tree bucket.
 ///
 /// Skips a destination that diverges from both the cache and the last
 /// materialized hash (employee edited). Overwrites when missing or still
 /// matching the previous cache hash.
-pub fn materialize_org_for_user(session_user_id: &str, kind: PackageKind) -> Result<usize> {
+fn materialize_cache_into(
+    session_user_id: &str,
+    kind: PackageKind,
+    cache: &Path,
+    user_root: &Path,
+    label: &str,
+) -> Result<usize> {
     let uid = session_user_id.trim();
-    if uid.is_empty() {
-        log::info!("org materialize: skip empty user for {}", kind.segment());
-        return Ok(0);
-    }
-    let cache = kind.cache_root()?;
-    let user_root = user_org_bucket(uid, kind)?;
-    let cache_manifest = read_manifest(&cache);
-    let mut user_manifest = read_manifest(&user_root);
+    let cache_manifest = read_manifest(cache);
+    let mut user_manifest = read_manifest(user_root);
     let mut copied = 0usize;
     let mut dirty = false;
 
     if cache.is_dir() {
-        for entry in fs::read_dir(&cache).with_context(|| format!("read {}", cache.display()))? {
+        for entry in fs::read_dir(cache).with_context(|| format!("read {}", cache.display()))? {
             let entry = entry?;
             let path = entry.path();
             if !path.is_dir() {
@@ -158,7 +194,7 @@ pub fn materialize_org_for_user(session_user_id: &str, kind: PackageKind) -> Res
                 Ok(h) => h,
                 Err(err) => {
                     log::warn!(
-                        "org materialize: hash cache package {name} failed: {err:#}"
+                        "{label} materialize: hash cache package {name} failed: {err:#}"
                     );
                     continue;
                 }
@@ -180,7 +216,7 @@ pub fn materialize_org_for_user(session_user_id: &str, kind: PackageKind) -> Res
                 Ok(h) => h,
                 Err(err) => {
                     log::warn!(
-                        "org materialize: hash user package {name} failed: {err:#}"
+                        "{label} materialize: hash user package {name} failed: {err:#}"
                     );
                     continue;
                 }
@@ -201,19 +237,20 @@ pub fn materialize_org_for_user(session_user_id: &str, kind: PackageKind) -> Res
                 continue;
             }
             log::info!(
-                "org materialize: keep local edit user={} kind={} package={name}",
+                "{label} materialize: keep local edit user={} kind={} package={name}",
                 crate::user_key::user_key(uid),
                 kind.segment()
             );
         }
     }
 
-    // Drop user packages removed from cache when still unmodified.
+    // Drop tracked packages removed from cache when still unmodified.
+    // Handmade dirs (no manifest entry) are left alone.
     if user_root.is_dir() {
         let remote_keys: HashSet<String> = cache_manifest.keys().cloned().collect();
         let mut also_present = HashSet::new();
         if cache.is_dir() {
-            for entry in fs::read_dir(&cache).into_iter().flatten().flatten() {
+            for entry in fs::read_dir(cache).into_iter().flatten().flatten() {
                 if entry.path().is_dir() {
                     if let Some(name) = entry.file_name().to_str() {
                         if !name.starts_with('.') {
@@ -228,7 +265,7 @@ pub fn materialize_org_for_user(session_user_id: &str, kind: PackageKind) -> Res
         } else {
             remote_keys.union(&also_present).cloned().collect()
         };
-        for entry in fs::read_dir(&user_root)
+        for entry in fs::read_dir(user_root)
             .with_context(|| format!("read {}", user_root.display()))?
         {
             let entry = entry?;
@@ -249,13 +286,13 @@ pub fn materialize_org_for_user(session_user_id: &str, kind: PackageKind) -> Res
             if unmodified {
                 if let Err(err) = fs::remove_dir_all(&path) {
                     log::warn!(
-                        "org materialize: remove stale {name} failed: {err}"
+                        "{label} materialize: remove stale {name} failed: {err}"
                     );
                 } else {
                     user_manifest.remove(name);
                     dirty = true;
                     log::info!(
-                        "org materialize: removed stale package user={} kind={} package={name}",
+                        "{label} materialize: removed stale package user={} kind={} package={name}",
                         crate::user_key::user_key(uid),
                         kind.segment()
                     );
@@ -265,19 +302,103 @@ pub fn materialize_org_for_user(session_user_id: &str, kind: PackageKind) -> Res
     }
 
     // Keep the per-user manifest (tracks local edits); only mirror policy/catalog.
-    copy_meta_file(&cache, &user_root, POLICY_FILE)?;
-    copy_meta_file(&cache, &user_root, CATALOG_CACHE)?;
+    copy_meta_file(cache, user_root, POLICY_FILE)?;
+    copy_meta_file(cache, user_root, CATALOG_CACHE)?;
     if dirty {
-        write_manifest(&user_root, &user_manifest)?;
+        write_manifest(user_root, &user_manifest)?;
     }
 
     log::info!(
-        "org materialize: user={} kind={} copied={copied} dest={}",
+        "{label} materialize: user={} kind={} copied={copied} dest={}",
         crate::user_key::user_key(uid),
         kind.segment(),
         user_root.display()
     );
     Ok(copied)
+}
+
+/// Materialize org packages into this user's home tree.
+///
+/// Skills: symlink `{home}/.pointer/skills/org` → `{app_data}/org-skills`
+/// (same shared tree Docker overlays into the sandbox). Plugins still copy
+/// (no shared mount for plugins).
+pub fn materialize_org_for_user(session_user_id: &str, kind: PackageKind) -> Result<usize> {
+    let uid = session_user_id.trim();
+    if uid.is_empty() {
+        log::info!("org materialize: skip empty user for {}", kind.segment());
+        return Ok(0);
+    }
+    let cache = kind.cache_root()?;
+    let user_root = user_org_bucket(uid, kind)?;
+    if kind == PackageKind::Skill {
+        let dockerish = crate::server_config::environment_backend()
+            .map(|b| {
+                let b = b.trim();
+                b.eq_ignore_ascii_case("docker") || b.eq_ignore_ascii_case("remote")
+            })
+            .unwrap_or(false);
+        // Docker / remote: guest already bind-mounts `{app_data}/org-skills`.
+        // Do not symlink under the mounted home (host abs path breaks skill_read).
+        if dockerish {
+            log::info!(
+                "org materialize: skip skills symlink/copy (docker/remote shared overlay) user={}",
+                crate::user_key::user_key(uid)
+            );
+            return Ok(0);
+        }
+        match crate::skills::shared_link::ensure_shared_bucket_symlink(&user_root, &cache) {
+            Ok(created) => {
+                log::info!(
+                    "org materialize: skills symlink user={} created={created} dest={}",
+                    crate::user_key::user_key(uid),
+                    user_root.display()
+                );
+                return Ok(usize::from(created));
+            }
+            Err(err) => {
+                log::warn!(
+                    "org materialize: skills symlink failed ({err:#}); falling back to copy user={}",
+                    crate::user_key::user_key(uid)
+                );
+            }
+        }
+    }
+    materialize_cache_into(uid, kind, &cache, &user_root, "org")
+}
+
+/// Copy admin `library=user` skills into `{home}/.pointer/skills/user`.
+pub fn materialize_user_dist_for_user(session_user_id: &str) -> Result<usize> {
+    let uid = session_user_id.trim();
+    if uid.is_empty() {
+        log::info!("user-dist materialize: skip empty user");
+        return Ok(0);
+    }
+    let cache = user_skills_dist_cache_dir()?;
+    let user_root = user_skills_bucket(uid)?;
+    materialize_cache_into(uid, PackageKind::Skill, &cache, &user_root, "user-dist")
+}
+
+/// Best-effort: org (+ plugins) then user-library skill dist.
+pub fn materialize_all_for_user(session_user_id: &str) {
+    let uid = session_user_id.trim();
+    if uid.is_empty() {
+        return;
+    }
+    for kind in [PackageKind::Skill, PackageKind::Plugin] {
+        if let Err(err) = materialize_org_for_user(uid, kind) {
+            log::warn!(
+                "org materialize kind={} user={}: {err:#}",
+                kind.segment(),
+                crate::user_key::user_key(uid)
+            );
+        }
+    }
+    if let Err(err) = materialize_user_dist_for_user(uid) {
+        log::warn!(
+            "user-dist materialize user={}: {err:#}",
+            crate::user_key::user_key(uid)
+        );
+    }
 }
 
 /// 插件目录的内容哈希：所有文件的 (相对路径, 内容 sha256) 排序后再哈希。
@@ -350,13 +471,24 @@ pub struct RemoteSkill {
     /// `optional`（默认）/ `default_on`：控制面设置的启用策略。
     #[serde(default)]
     pub activation: String,
+    /// Skill library target: `org` (shared read-only, default) or `user` (per-user writable).
+    #[serde(default = "default_skill_library")]
+    pub library: String,
     /// 相对路径（admin 返回 `/auth/partner/skills/...`），客户端自行拼 base。
     pub url: String,
+}
+
+fn default_skill_library() -> String {
+    "org".to_string()
 }
 
 impl RemoteSkill {
     fn is_default_on(&self) -> bool {
         self.activation.trim() == "default_on"
+    }
+
+    fn is_user_library(&self) -> bool {
+        self.library.trim().eq_ignore_ascii_case("user")
     }
 }
 
@@ -560,23 +692,26 @@ pub fn apply(
         };
 
         let installed: Result<PathBuf> = match kind {
-            PackageKind::Skill => external::import_skill_zip_into(root, bytes).and_then(
-                |(dir_name, path)| {
-                    if dir_name == key {
-                        return Ok(path);
-                    }
-                    // zip 里的技能名与资源 slug 可能不同（中文名 vs 英文 slug），
-                    // 目录统一按 slug 命名，避免两套名字并存。
-                    let target = root.join(&key);
-                    if target.exists() {
-                        fs::remove_dir_all(&target)?;
-                    }
-                    fs::rename(&path, &target).with_context(|| {
-                        format!("重命名 {} -> {}", path.display(), target.display())
-                    })?;
-                    Ok(target)
-                },
-            ),
+            PackageKind::Skill => {
+                let target = root.join(&key);
+                // Preserve .venv on the final slug dir across zip replace / rename.
+                super::runtime_dirs::with_preserved_skill_runtime_dirs(&target, || {
+                    external::import_skill_zip_into(root, bytes).and_then(|(dir_name, path)| {
+                        if dir_name == key {
+                            return Ok(path);
+                        }
+                        // zip 里的技能名与资源 slug 可能不同（中文名 vs 英文 slug），
+                        // 目录统一按 slug 命名，避免两套名字并存。
+                        if target.exists() {
+                            fs::remove_dir_all(&target)?;
+                        }
+                        fs::rename(&path, &target).with_context(|| {
+                            format!("重命名 {} -> {}", path.display(), target.display())
+                        })?;
+                        Ok(target.clone())
+                    })
+                })
+            }
             PackageKind::Plugin => crate::plugins::importer::import_plugin_zip(bytes, root)
                 .map_err(|e| anyhow!(e.to_string()))
                 .and_then(|reports| {
@@ -670,9 +805,8 @@ fn read_policy(root: &Path) -> Vec<String> {
 type PolicyCache = std::sync::Mutex<Option<(std::time::SystemTime, u64, Vec<String>)>>;
 
 fn policy_root_for_default_on() -> Option<PathBuf> {
-    if let Some(dir) = external::session_org_skills_dir() {
-        return Some(dir);
-    }
+    // Always read the host control-plane cache: Docker mounts that tree `:ro`
+    // into the guest, so the agent process can still open the file on the host.
     external::org_skills_cache_dir().ok()
 }
 
@@ -726,17 +860,91 @@ fn write_catalog_cache(root: &Path, catalog: &Catalog) -> Result<()> {
     Ok(())
 }
 
-/// 读上次同步下来的目录（不联网）。UI 用它列出可安装的插件。
-pub fn read_catalog_cache(kind: PackageKind) -> Vec<RemoteSkill> {
-    let Ok(root) = kind.cache_root() else {
-        return Vec::new();
-    };
+fn read_catalog_cache_at(root: &Path) -> Vec<RemoteSkill> {
     let Ok(raw) = fs::read_to_string(root.join(CATALOG_CACHE)) else {
         return Vec::new();
     };
     serde_json::from_str::<Catalog>(&raw)
         .map(|c| c.skills)
         .unwrap_or_default()
+}
+
+/// 读上次同步下来的目录（不联网）。UI 用它列出可安装的插件。
+///
+/// Skills merge `org-skills` + `user-skills-dist` caches.
+pub fn read_catalog_cache(kind: PackageKind) -> Vec<RemoteSkill> {
+    match kind {
+        PackageKind::Plugin => {
+            let Ok(root) = kind.cache_root() else {
+                return Vec::new();
+            };
+            read_catalog_cache_at(&root)
+        }
+        PackageKind::Skill => {
+            let mut out = Vec::new();
+            if let Ok(root) = external::org_skills_cache_dir() {
+                out.extend(read_catalog_cache_at(&root));
+            }
+            if let Ok(root) = user_skills_dist_cache_dir() {
+                out.extend(read_catalog_cache_at(&root));
+            }
+            out.sort_by(|a, b| a.slug.cmp(&b.slug));
+            out
+        }
+    }
+}
+
+fn split_skill_catalog(catalog: &Catalog) -> (Catalog, Catalog) {
+    let mut org = Catalog {
+        catalog_hash: catalog.catalog_hash.clone(),
+        skills: Vec::new(),
+    };
+    let mut user = Catalog {
+        catalog_hash: catalog.catalog_hash.clone(),
+        skills: Vec::new(),
+    };
+    for skill in &catalog.skills {
+        if skill.is_user_library() {
+            user.skills.push(skill.clone());
+        } else {
+            org.skills.push(skill.clone());
+        }
+    }
+    (org, user)
+}
+
+fn merge_sync_reports(mut a: SyncReport, b: SyncReport) -> SyncReport {
+    a.installed.extend(b.installed);
+    a.unchanged.extend(b.unchanged);
+    a.removed.extend(b.removed);
+    a.deferred.extend(b.deferred);
+    a.failed.extend(b.failed);
+    a
+}
+
+async fn sync_root(
+    auth: &crate::platform_auth::PlatformAuthManager,
+    kind: PackageKind,
+    root: &Path,
+    catalog: &Catalog,
+) -> Result<SyncReport> {
+    let plan = plan(root, kind, catalog)?;
+    let mut packages: HashMap<String, Vec<u8>> = HashMap::new();
+    for skill in &plan.download {
+        match download_package(auth, &skill.url).await {
+            Ok(bytes) => {
+                packages.insert(skill.slug.clone(), bytes);
+            }
+            Err(err) => log::warn!(
+                "org {} {} 下载失败: {err:#}",
+                kind.segment(),
+                skill.slug
+            ),
+        }
+    }
+    let report = apply(root, kind, &plan, &packages)?;
+    write_catalog_cache(root, catalog)?;
+    Ok(report)
 }
 
 fn api_base() -> String {
@@ -800,39 +1008,42 @@ pub async fn sync(
     kind: PackageKind,
 ) -> Result<SyncReport> {
     let catalog = fetch_catalog(auth, kind).await?;
-    let root = kind.cache_root()?;
-    let plan = plan(&root, kind, &catalog)?;
 
-    let mut packages: HashMap<String, Vec<u8>> = HashMap::new();
-    for skill in &plan.download {
-        match download_package(auth, &skill.url).await {
-            Ok(bytes) => {
-                packages.insert(skill.slug.clone(), bytes);
-            }
-            Err(err) => log::warn!(
-                "org {} {} 下载失败: {err:#}",
-                kind.segment(),
-                skill.slug
-            ),
-        }
-    }
+    let report = if kind == PackageKind::Skill {
+        let (org_catalog, user_catalog) = split_skill_catalog(&catalog);
+        let org_root = external::org_skills_cache_dir()?;
+        let user_root = user_skills_dist_cache_dir()?;
 
-    let report = apply(&root, kind, &plan, &packages)?;
-    write_catalog_cache(&root, &catalog)?;
+        let org_report = sync_root(auth, kind, &org_root, &org_catalog).await?;
+        let user_report = sync_root(auth, kind, &user_root, &user_catalog).await?;
 
-    // 只有技能会按策略默认启用；插件带工具/hooks/MCP，仍需显式激活。
-    if kind == PackageKind::Skill {
+        // Merged default_on (both libraries) lives on the org cache so
+        // `is_default_on` keeps a single host-readable policy file.
         let default_on: Vec<String> = catalog
             .skills
             .iter()
             .filter(|item| item.is_default_on())
             .filter_map(|item| install_key(kind, item).ok())
             .collect();
-        write_policy(&root, default_on)?;
-    }
+        write_policy(&org_root, default_on)?;
+        let user_default_on: Vec<String> = user_catalog
+            .skills
+            .iter()
+            .filter(|item| item.is_default_on())
+            .filter_map(|item| install_key(kind, item).ok())
+            .collect();
+        write_policy(&user_root, user_default_on)?;
+
+        merge_sync_reports(org_report, user_report)
+    } else {
+        let root = kind.cache_root()?;
+        sync_root(auth, kind, &root, &catalog).await?
+    };
 
     if let Some(uid) = auth.platform_user_id() {
-        if let Err(err) = materialize_org_for_user(&uid, kind) {
+        if kind == PackageKind::Skill {
+            materialize_all_for_user(&uid);
+        } else if let Err(err) = materialize_org_for_user(&uid, kind) {
             log::warn!(
                 "org {} materialize after sync failed user={}: {err:#}",
                 kind.segment(),
@@ -858,8 +1069,6 @@ pub async fn install_package(
     slug: &str,
 ) -> Result<SyncReport> {
     let catalog = fetch_catalog(auth, kind).await?;
-    let root = kind.cache_root()?;
-    write_catalog_cache(&root, &catalog)?;
 
     let item = catalog
         .skills
@@ -868,17 +1077,42 @@ pub async fn install_package(
         .cloned()
         .ok_or_else(|| anyhow!("企业未提供该包：{slug}"))?;
 
+    let root = if kind == PackageKind::Skill && item.is_user_library() {
+        user_skills_dist_cache_dir()?
+    } else {
+        kind.cache_root()?
+    };
+
+    // Keep the slice of catalog that belongs on this root for UI listing.
+    if kind == PackageKind::Skill {
+        let (org_catalog, user_catalog) = split_skill_catalog(&catalog);
+        if item.is_user_library() {
+            write_catalog_cache(&root, &user_catalog)?;
+        } else {
+            write_catalog_cache(&root, &org_catalog)?;
+        }
+    } else {
+        write_catalog_cache(&root, &catalog)?;
+    }
+
     let mut packages = HashMap::new();
     packages.insert(item.slug.clone(), download_package(auth, &item.url).await?);
 
     // 只装这一个，不再过策略（员工是主动点的）。
     let plan = SyncPlan {
-        download: vec![item],
+        download: vec![item.clone()],
         ..Default::default()
     };
     let report = apply(&root, kind, &plan, &packages)?;
     if let Some(uid) = auth.platform_user_id() {
-        if let Err(err) = materialize_org_for_user(&uid, kind) {
+        if kind == PackageKind::Skill && item.is_user_library() {
+            if let Err(err) = materialize_user_dist_for_user(&uid) {
+                log::warn!(
+                    "user-dist materialize after install failed user={}: {err:#}",
+                    crate::user_key::user_key(&uid)
+                );
+            }
+        } else if let Err(err) = materialize_org_for_user(&uid, kind) {
             log::warn!(
                 "org {} materialize after install failed user={}: {err:#}",
                 kind.segment(),
@@ -891,10 +1125,15 @@ pub async fn install_package(
 
 /// 从台账里删掉一条（卸载 / 测试清理用）。目录本身由调用方删除。
 pub fn forget_package(kind: PackageKind, key: &str) -> Result<()> {
-    let root = kind.cache_root()?;
-    let mut manifest = read_manifest(&root);
-    if manifest.remove(key).is_some() {
-        write_manifest(&root, &manifest)?;
+    let mut roots = vec![kind.cache_root()?];
+    if kind == PackageKind::Skill {
+        roots.push(user_skills_dist_cache_dir()?);
+    }
+    for root in roots {
+        let mut manifest = read_manifest(&root);
+        if manifest.remove(key).is_some() {
+            write_manifest(&root, &manifest)?;
+        }
     }
     Ok(())
 }
@@ -1032,6 +1271,7 @@ fn remote(slug: &str, hash: &str) -> RemoteSkill {
         hash: hash.to_string(),
         size_bytes: 0,
         activation: "optional".to_string(),
+        library: "org".to_string(),
         url: format!("/auth/partner/skills/{slug}/1.0.0/download"),
     }
 }
@@ -1333,10 +1573,26 @@ mod tests {
         assert_eq!(catalog.catalog_hash, "abc123");
         assert_eq!(catalog.skills[0].slug, "travel");
         assert_eq!(catalog.skills[0].size_bytes, 2048);
+        assert_eq!(catalog.skills[0].library, "org", "missing library defaults to org");
     }
 
     #[test]
-    fn materialize_copies_cache_into_user_org_bucket() {
+    fn split_skill_catalog_by_library() {
+        let mut org = remote("travel", "h1");
+        org.library = "org".into();
+        let mut user = remote("notes", "h2");
+        user.library = "user".into();
+        let catalog = catalog_with(vec![org, user]);
+        let (org_c, user_c) = split_skill_catalog(&catalog);
+        assert_eq!(org_c.skills.len(), 1);
+        assert_eq!(org_c.skills[0].slug, "travel");
+        assert_eq!(user_c.skills.len(), 1);
+        assert_eq!(user_c.skills[0].slug, "notes");
+        assert!(user_c.skills[0].is_user_library());
+    }
+
+    #[test]
+    fn materialize_symlinks_cache_into_user_org_bucket() {
         let _guard = crate::storage::test_app_data_dir_lock();
         let temp = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
@@ -1364,14 +1620,52 @@ mod tests {
         write_policy(&cache, vec!["travel".into()]).unwrap();
 
         let n = materialize_org_for_user("u-org-mat", PackageKind::Skill).unwrap();
-        assert_eq!(n, 1);
+        // Symlink may already exist from ensure_user_layout (0) or be created here (1).
+        assert!(n <= 1, "unexpected materialize count {n}");
         let user_root = user_org_bucket("u-org-mat", PackageKind::Skill).unwrap();
+        assert!(
+            crate::skills::shared_link::is_symlink_to(&user_root, &cache),
+            "org bucket should symlink to shared cache"
+        );
         assert!(user_root.join("travel").join("SKILL.md").is_file());
         assert_eq!(read_policy(&user_root), vec!["travel".to_string()]);
         assert!(external::is_org_skills_path(&user_root.join("travel")));
 
-        // Second pass: unchanged copy → zero new copies.
+        // Second pass: symlink already correct → no refresh.
         let n2 = materialize_org_for_user("u-org-mat", PackageKind::Skill).unwrap();
         assert_eq!(n2, 0);
+    }
+
+    #[test]
+    fn materialize_user_dist_into_skills_user() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let cache = user_skills_dist_cache_dir().unwrap();
+        let skill = cache.join("notes");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: notes\ndescription: user dist\n---\nbody\n",
+        )
+        .unwrap();
+        let hash = provenance::skill_dir_hash(&skill).unwrap();
+        write_manifest(
+            &cache,
+            &HashMap::from([(
+                "notes".to_string(),
+                ManifestEntry {
+                    remote_hash: "remote-1".into(),
+                    local_hash: hash,
+                },
+            )]),
+        )
+        .unwrap();
+
+        let n = materialize_user_dist_for_user("u-user-mat").unwrap();
+        assert_eq!(n, 1);
+        let user_root = user_skills_bucket("u-user-mat").unwrap();
+        assert!(user_root.join("notes").join("SKILL.md").is_file());
     }
 }

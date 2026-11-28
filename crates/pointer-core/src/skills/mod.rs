@@ -4,6 +4,8 @@ pub mod external;
 pub mod external_probe;
 pub mod org_sync;
 pub mod provenance;
+pub mod runtime_dirs;
+pub mod shared_link;
 
 /// Bundled skills shipped under repository `skills/`. Keep in sync with frontend `DEFAULT_ENABLED_SKILL_IDS`.
 pub const BUNDLED_SKILL_IDS: &[&str] = &[

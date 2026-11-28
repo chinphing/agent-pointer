@@ -2997,7 +2997,14 @@ pub struct EffectiveSettingsView {
 /// can edit them in Settings and they must round-trip on GET/PUT. Do not list
 /// them here or non-admin saves will drop the user's value.
 const DEBUG_WEB_SETTINGS_JSON_KEYS: &[&str] = &[
+    // Privileged user-level (admin-only UI/write of own file)
     "terminalEnvOverrides",
+    "debugDumpLlmPrompts",
+    "rawContentViewEnabled",
+    "debugMenusEnabled",
+    "debugSaveComputerCaptures",
+    // Share-owned fields still stripped on non-admin GET so round-trip cannot
+    // clobber share via serde defaults (admin sections are hidden in UI).
     "taskBoardShowChildBoards",
     "agentUiOverrides",
     "computerPipelineLlm",
@@ -3127,12 +3134,16 @@ pub fn preserve_platform_debug_settings_in_user(
     incoming: &mut UserSettings,
     existing: &UserSettings,
 ) {
+    // Privileged user-level fields — non-admin GET omits them.
     incoming.terminal_env_overrides = existing.terminal_env_overrides.clone();
+    incoming.debug_dump_llm_prompts = existing.debug_dump_llm_prompts;
+    incoming.raw_content_view_enabled = existing.raw_content_view_enabled;
+    incoming.debug_menus_enabled = existing.debug_menus_enabled;
+    incoming.debug_save_computer_captures = existing.debug_save_computer_captures;
+    // Share-owned fields stripped on non-admin GET.
     incoming.task_board_show_child_boards = existing.task_board_show_child_boards;
     incoming.agent_ui_overrides = existing.agent_ui_overrides.clone();
     incoming.agent_task_board_history_trim = existing.agent_task_board_history_trim.clone();
-    // See `preserve_platform_debug_settings_in_model`: the delegation caps are user
-    // preferences (not stripped on GET), so the incoming values must win.
     incoming.computer_pipeline_llm = existing.computer_pipeline_llm.clone();
 }
 

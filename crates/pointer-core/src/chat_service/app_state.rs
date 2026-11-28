@@ -1061,19 +1061,8 @@ impl AppState {
             anyhow::bail!("请先登录后再管理技能与插件");
         }
         let layout = crate::user_data_paths::ensure_user_layout(uid, "settings")?;
-        // Bring control-plane org cache into this user's home tree before discovery.
-        for kind in [
-            crate::skills::org_sync::PackageKind::Skill,
-            crate::skills::org_sync::PackageKind::Plugin,
-        ] {
-            if let Err(err) = crate::skills::org_sync::materialize_org_for_user(uid, kind) {
-                log::warn!(
-                    "settings: org materialize kind={} user={}: {err:#}",
-                    kind.segment(),
-                    crate::user_key::user_key(uid)
-                );
-            }
-        }
+        // Bring control-plane caches into this user's home tree before discovery.
+        crate::skills::org_sync::materialize_all_for_user(uid);
         let workspace = layout.data.join("workspaces");
         std::fs::create_dir_all(&workspace)?;
         let session =
@@ -1311,13 +1300,26 @@ impl AppState {
     pub fn load_user_settings(&self) -> UserSettings {
         let Some(uid) = self.runtime_settings_user_id() else {
             log::info!("user-settings: no owner, using defaults");
-            return UserSettings::default();
+            let mut user = UserSettings::default();
+            let share = storage::load_share_settings();
+            crate::share_settings::apply_share_onto_user(&mut user, &share);
+            return user;
         };
         let mut user = storage::load_user_settings_for(&uid).unwrap_or_else(|err| {
             log::warn!("user-settings: load {uid} failed: {err:#}");
             UserSettings::default()
         });
+        // Seed share once from this user's legacy full settings (providers/keys).
+        let share = storage::ensure_share_settings_seeded_from(&user);
+        crate::share_settings::apply_share_onto_user(&mut user, &share);
         storage::apply_user_runtime_overlay(&mut user, &uid);
+        // Parallel caps live in share; prefer share over legacy per-user runtime.
+        if share.max_parallel_tool_calls.is_some() {
+            user.max_parallel_tool_calls = share.max_parallel_tool_calls;
+        }
+        if share.max_parallel_sub_agents.is_some() {
+            user.max_parallel_sub_agents = share.max_parallel_sub_agents;
+        }
         user
     }
 
@@ -1542,15 +1544,12 @@ impl AppState {
         Ok(self.effective_settings_view())
     }
 
-    /// 用户配置板块统一保存入口：前端发 UserSettings 快照（user 层全量 + 板块
-    /// patch），这里做两类保护后直接落盘——
-    /// 1. WEB 非 admin GET 会剥掉调试字段，回传 serde 默认值会清掉服务端调试
-    ///    配置；非 admin 保存时用现有 user 值强改回（admin round-trip 正常更新）。
-    ///    三档模型映射不是调试字段，非 admin PUT 必须保留 incoming 值。
-    /// 2. WEB 非 admin 的 providers apiKey 被脱敏成 "****"/空，不能因此清掉用户
-    ///    加密保存的 key；空/脱敏时回填现有用户 key。
-    /// 平台注入 key 不进入 user 层：`source=platform` 的服务商条目一律不落盘
-    /// （与服务商 id 无关；前端 fork 须标 `source=user`）。
+    /// 用户配置板块统一保存入口：前端仍发完整 UserSettings 快照；后端按角色拆写：
+    /// - 管理员：共享字段 → `share_settings.json`；个人 + 特权 → 本人 user 文件；
+    ///   `terminalEnvOverrides` → 本人 `runtime.json`（并行上限改走 share）。
+    /// - 非管理员：只接受个人字段；共享 / 特权从现有值保留，禁止写穿。
+    ///
+    /// 另保留原有保护：Web 脱敏回传、apiKey 空/"****" 回填、source=platform 不落盘。
     pub fn update_user_settings(
         &self,
         mut incoming: UserSettings,
@@ -1569,22 +1568,12 @@ impl AppState {
             }
         }
         let existing = self.load_user_settings();
-        // 只有 Web 响应会按 `DEBUG_WEB_SETTINGS_JSON_KEYS` 剥掉调试字段，
-        // 回传的 serde 默认值才会清掉服务端配置，所以兜底只在「确实经过
-        // 脱敏响应」的 Web 请求里生效。桌面端 `get_settings` 不脱敏，incoming
-        // 就是完整快照；继续强改回会让用户改动直接回弹（终端环境覆盖、
-        // 子任务看板开关、Agent UI 覆盖等一律存不进去）。
+        let is_admin = self.is_admin_session();
         let response_was_redacted = crate::web_request_auth::scoped_auth_kind().is_some();
-        // 与 GET 的脱敏判定同一个视角：`WebEffectiveSettingsView` 按
-        // `is_platform_admin` 决定是否剥掉调试字段，写回时也按同一口径判断
-        // 「回传的是否是被剥过的快照」，否则管理员自己改调试开关会被强改回。
-        if response_was_redacted && !self.is_admin_session() {
+        if response_was_redacted && !is_admin {
             crate::models::preserve_platform_debug_settings_in_user(&mut incoming, &existing);
         }
-        // 后端内存 key 池：user 层现有 key（load 时已从 json 解密回填到内存）
-        // + platform 内存注入 key（OAuth / 登录）。前端不回传原始 key：
-        // 用户没改提交空/"****"，这里从后端内存回填；用户显式输入的新 key
-        // 非空，直接落盘（不走回填）。
+
         let mut key_pool: HashMap<String, String> = existing
             .providers
             .iter()
@@ -1602,33 +1591,50 @@ impl AppState {
                 }
             }
         }
-        // 只按 source 分层：source=platform 永不进用户文件（与目录里有哪些
-        // id 无关）。用户 fork 必须标 source=user 才会落盘。
         incoming
             .providers
             .retain(|p| p.source.as_deref() != Some("platform"));
-        // 运行时设置（终端环境、并行上限）写进该用户 home 的 runtime.json。
-        // settings.json 不保存这三项。
+
+        // Build the disk-bound user slice from role rules.
+        let mut to_user = existing.clone();
+        crate::share_settings::copy_personal_fields(&incoming, &mut to_user);
+        if is_admin {
+            crate::share_settings::copy_privileged_fields(&incoming, &mut to_user);
+            let share = crate::share_settings::extract_share_slice(&incoming);
+            if let Err(err) = storage::save_share_settings(&share) {
+                log::error!("share-settings: save failed: {err:#}");
+                return Err(err);
+            }
+            log::info!(
+                "share-settings: admin saved providers={} model={}",
+                share.providers.len(),
+                share.model
+            );
+        } else {
+            // Non-admin cannot change privileged or share fields.
+            crate::share_settings::copy_privileged_fields(&existing, &mut to_user);
+            log::info!("user-settings: non-admin save kept share/privileged from server");
+        }
+
+        // terminalEnvOverrides stay per-user privileged in runtime.json.
+        // Parallel caps moved to share_settings (admin write above).
         let overlay = crate::models::UserRuntimeOverlay {
-            terminal_env_overrides: Some(incoming.terminal_env_overrides.clone()),
-            max_parallel_tool_calls: incoming.max_parallel_tool_calls,
-            max_parallel_sub_agents: incoming.max_parallel_sub_agents,
+            terminal_env_overrides: Some(to_user.terminal_env_overrides.clone()),
+            max_parallel_tool_calls: None,
+            max_parallel_sub_agents: None,
         };
         match self.runtime_settings_user_id() {
             Some(uid) => {
                 if let Err(err) = storage::save_user_runtime_overlay(&uid, &overlay) {
                     log::warn!("user-settings: save overlay for {uid} failed: {err:#}");
                 }
-                // 全局文件不保存这三项（`save_user_settings` 会清掉），
-                // 所以不需要还原旧值。
             }
-            // 身份缺失时不再静默丢弃：全局文件会清掉这三项，值就真的没了。
             None => log::warn!(
                 "user-settings: no owner user id for runtime settings; \
-                 terminal env / parallel limits not persisted"
+                 terminal env not persisted"
             ),
         }
-        self.save_user_settings(&incoming)?;
+        self.save_user_settings(&to_user)?;
         Ok(self.effective_settings_view())
     }
 

@@ -152,7 +152,7 @@ directory listing still use `docker exec`; the control plane stays Docker, unrel
 to `backend=envd`.
 
 Session mounts are primarily two volumes: `{users}/{key}/home` → `/home/pointer` (rw) and
-`{users}/{key}/data` → `/data` (rw); plus a read-only overlay of `{app_data}/skills` onto `/home/pointer/.pointer/skills/system` (local tier unrestricted). `{app_data}/org-skills` is **not** mounted — enterprise packages are materialized into the user tree (`home/.pointer/skills/org`, `plugins/org`) and appear via the home volume. Default cwd is `/data/workspaces/{slug}` (catalog root is not a project cwd). Editable user skills may also be opened as a project at `/home/pointer/.pointer/skills/user/{id}`.
+`{users}/{key}/data` → `/data` (rw); plus overlays of `{app_data}/skills` and `{app_data}/org-skills` onto `/home/pointer/.pointer/skills/{system,org}`. Regular users get those overlays `:ro`; **admin sessions mount every volume rw** so they can create `.venv` under org skills for everyone to reuse. Local / host settings use **symlinks** from the user home buckets to those shared trees (copy fallback), with PathMap allowing the targets. Control-plane sync / zip import **preserves** existing `.venv` dirs. Python bytecode for read-only skills goes to `{home}/.cache/pycache`. Default cwd is `/data/workspaces/{slug}`.
 
 ### 2.2 Where the image comes from
 

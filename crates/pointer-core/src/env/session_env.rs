@@ -580,22 +580,7 @@ fn remember_execution_context(
 /// 解析结果 → 真正要绑的环境。`None`（local 档位）绑一个工作区为 `fallback`
 /// 的 `LocalEnv` 并记进 [`local_cache`]，这样工具线程（`bind_cached`）能重放。
 fn materialize_org_packages_best_effort(session_user_id: &str) {
-    let uid = session_user_id.trim();
-    if uid.is_empty() {
-        return;
-    }
-    for kind in [
-        crate::skills::org_sync::PackageKind::Skill,
-        crate::skills::org_sync::PackageKind::Plugin,
-    ] {
-        if let Err(err) = crate::skills::org_sync::materialize_org_for_user(uid, kind) {
-            log::warn!(
-                "session_env: org materialize kind={} user={}: {err:#}",
-                kind.segment(),
-                crate::user_key::user_key(uid)
-            );
-        }
-    }
+    crate::skills::org_sync::materialize_all_for_user(session_user_id);
 }
 
 fn materialize_env(
@@ -1104,13 +1089,14 @@ fn docker_spec_for(
     crate::user_data_paths::ensure_user_layout_at(&users_root, session_user_id, conversation_id)?;
     // Before the container mounts home, copy org cache into this user's tree.
     materialize_org_packages_best_effort(session_user_id);
-    let mounts = MountPlan::for_session_with_plugins(
+    let overlays_writable =
+        crate::env::mounts::skill_overlays_writable_for(session_user_id);
+    let mounts = MountPlan::for_session_with_options(
         &users_root,
         session_user_id,
         conversation_id,
-        &[],
         None,
-        None,
+        overlays_writable,
     )?;
     let workdir = container_workspace(workspace_root)?;
 
@@ -1341,13 +1327,14 @@ fn acquire_remote(
     };
     crate::user_data_paths::ensure_user_layout_at(&users_root, session_user_id, conversation_id)?;
     materialize_org_packages_best_effort(session_user_id);
-    let mounts = MountPlan::for_session_with_plugins(
+    let overlays_writable =
+        crate::env::mounts::skill_overlays_writable_for(session_user_id);
+    let mounts = MountPlan::for_session_with_options(
         &users_root,
         session_user_id,
         conversation_id,
-        &[],
         None,
-        None,
+        overlays_writable,
     )?;
     let workspace_root_guest = container_workspace(workspace_root)?;
     if let Ok(mut map) = cache().lock() {

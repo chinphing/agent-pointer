@@ -52,6 +52,10 @@ impl LocalEnv {
     /// 用户会话的本地环境。可见范围是这个用户的 home、data，以及用户选中的工作区。
     ///
     /// `home_root()` / `data_root()` 就是这两棵目录的宿主路径。路径表未命中即拒绝。
+    ///
+    /// `skills/{system,org}` 是指向 `{app_data}/skills` / `org-skills` 的软链。
+    /// PathMap 会 `realpath` 跟出 home，因此必须把这两棵共享树挂进路径表，
+    /// 否则设置页 / Local 档位扫技能会因越狱检查失败而看不到系统与企业技能。
     pub fn for_user(
         home: impl Into<PathBuf>,
         data: impl Into<PathBuf>,
@@ -67,6 +71,22 @@ impl LocalEnv {
         if !path_is_under(&workspace, &home) && !path_is_under(&workspace, &data) {
             mounts.push(super::Mount::new(&workspace, &workspace, false));
         }
+        // Symlink targets (Local) and Docker host mount-points both need the
+        // shared trees visible: follow-symlink PathMap + optional guest overlay
+        // when the session bucket is still a real directory.
+        allow_shared_skill_roots(&mut mounts, &home, &data);
+        overlay_shared_skill_bucket(
+            &mut mounts,
+            &home,
+            "system",
+            crate::skills::external::system_skills_dir,
+        );
+        overlay_shared_skill_bucket(
+            &mut mounts,
+            &home,
+            "org",
+            crate::skills::external::org_skills_cache_dir,
+        );
         Self {
             skills_root: home.join(".pointer").join("skills"),
             home_root: home,
@@ -154,10 +174,9 @@ impl LocalEnv {
         let skills = self.home_root.join(".pointer").join("skills");
         let org = skills.join("org");
         let user = skills.join("user");
-        for dir in [&org, &user] {
-            if let Err(err) = std::fs::create_dir_all(dir) {
-                log::warn!("local env: ensure skill dir {}: {err}", dir.display());
-            }
+        // user is per-account writable; org/system are shared symlinks from layout.
+        if let Err(err) = std::fs::create_dir_all(&user) {
+            log::warn!("local env: ensure skill dir {}: {err}", user.display());
         }
         vec![
             ("HOME".into(), self.home_root.display().to_string()),
@@ -489,9 +508,17 @@ impl Environment for LocalEnv {
             .with_context(|| format!("无法列出目录: {}", path.display()))?;
         for entry in entries.flatten() {
             let file_type = entry.file_type().ok();
+            let host_path = entry.path();
+            // Non-identity overlays (e.g. shared org-skills → skills/org) must
+            // return env/guest paths so later session IO stays inside the map.
+            let env_path = if self.path_map.is_host_passthrough() {
+                host_path.clone()
+            } else {
+                self.path_map.to_agent(&host_path).unwrap_or(host_path.clone())
+            };
             out.push(DirEntry {
                 name: entry.file_name().to_string_lossy().into_owned(),
-                path: entry.path(),
+                path: env_path,
                 is_dir: file_type.as_ref().is_some_and(|t| t.is_dir()),
                 is_symlink: file_type.as_ref().is_some_and(|t| t.is_symlink()),
             });
@@ -680,6 +707,85 @@ fn existing_canonical(path: PathBuf) -> PathBuf {
     path.canonicalize().unwrap_or(path)
 }
 
+/// Allow PathMap to follow `skills/{system,org}` symlinks out of the user home.
+fn allow_shared_skill_roots(mounts: &mut Vec<super::Mount>, home: &Path, data: &Path) {
+    for (label, resolve) in [
+        (
+            "skills",
+            crate::skills::external::system_skills_dir as fn() -> anyhow::Result<PathBuf>,
+        ),
+        (
+            "org-skills",
+            crate::skills::external::org_skills_cache_dir as fn() -> anyhow::Result<PathBuf>,
+        ),
+    ] {
+        let Ok(root) = resolve() else {
+            continue;
+        };
+        let root = existing_canonical(root);
+        if !root.is_dir() {
+            continue;
+        }
+        if path_is_under(&root, home) || path_is_under(&root, data) {
+            continue;
+        }
+        mounts.push(super::Mount::new(&root, &root, true));
+        log::info!(
+            "local_env: allow shared {label} {} (ro, symlink target)",
+            root.display()
+        );
+    }
+}
+
+/// When `home/.../skills/{name}` is still a real directory (Docker overlay mount
+/// point that cannot be replaced with a symlink), map the shared tree onto it
+/// so settings LocalEnv lists the same packages the sandbox sees.
+fn overlay_shared_skill_bucket(
+    mounts: &mut Vec<super::Mount>,
+    home: &Path,
+    name: &str,
+    resolve: fn() -> anyhow::Result<PathBuf>,
+) {
+    let Ok(shared) = resolve() else {
+        return;
+    };
+    let shared = existing_canonical(shared);
+    if !shared.is_dir() {
+        return;
+    }
+    let guest = home.join(".pointer").join("skills").join(name);
+    if crate::skills::shared_link::is_symlink_to(&guest, &shared) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&guest);
+    let guest = existing_canonical(guest);
+    if guest == shared {
+        return;
+    }
+    mounts.push(super::Mount::new(&shared, &guest, true));
+    log::info!(
+        "local_env: overlay shared skills/{name} {} -> {} (ro)",
+        shared.display(),
+        guest.display()
+    );
+}
+
+fn shared_skill_root_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for resolve in [
+        crate::skills::external::system_skills_dir as fn() -> anyhow::Result<PathBuf>,
+        crate::skills::external::org_skills_cache_dir as fn() -> anyhow::Result<PathBuf>,
+    ] {
+        if let Ok(root) = resolve() {
+            let root = existing_canonical(root);
+            if root.is_dir() {
+                out.push(root);
+            }
+        }
+    }
+    out
+}
+
 fn bail_empty_exec() -> Result<Vec<String>> {
     anyhow::bail!("exec 需要非空 argv")
 }
@@ -705,6 +811,14 @@ fn macos_profile(home: &Path, data: &Path, workspace: &Path) -> String {
     } else {
         format!("\n    (subpath \"{}\")", workspace.display())
     };
+    // Symlink targets for shared skills live under app_data, outside home/data.
+    let mut shared_ro = String::new();
+    for root in shared_skill_root_paths() {
+        if path_is_under(&root, home) || path_is_under(&root, data) {
+            continue;
+        }
+        shared_ro.push_str(&format!("\n    (subpath \"{}\")", root.display()));
+    }
     // `(literal "/")` 只放行根目录这一项，用来解析 `/var`、`/tmp`、`/etc` 这些符号链接。
     // `/var` 只给元数据：`/usr/bin/git` 要能发现 `/var/select/developer_dir` 不存在，
     // 再读到 `/var/db/xcode_select_link`。不放行 `/var/folders` 的内容。
@@ -735,7 +849,7 @@ fn macos_profile(home: &Path, data: &Path, workspace: &Path) -> String {
     (subpath "/private/var/select")
     (subpath "/var/select")
     (literal "/var/db/xcode_select_link")
-    (literal "/private/var/db/xcode_select_link"))
+    (literal "/private/var/db/xcode_select_link"){shared_ro})
 (allow file-read* file-write*
     (subpath "{home_text}")
     (subpath "{data_text}"){extra}

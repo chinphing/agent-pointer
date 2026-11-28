@@ -30,6 +30,12 @@ pub fn scoped_auth(default: &Arc<PlatformAuthManager>) -> Arc<PlatformAuthManage
         .unwrap_or_else(|| default.clone())
 }
 
+/// Request-scoped auth when inside `run_scoped` / web middleware; `None` on desktop
+/// tool threads without a browser session override.
+pub fn try_scoped_auth() -> Option<Arc<PlatformAuthManager>> {
+    SCOPED_AUTH.try_with(Arc::clone).ok()
+}
+
 /// Login credentials injected for the current request (server web session).
 pub fn scoped_login_creds() -> Option<PlatformLoginCredentials> {
     SCOPED_CREDS.try_with(Clone::clone).ok()

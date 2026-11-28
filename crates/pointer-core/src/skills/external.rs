@@ -13,7 +13,8 @@ const MAX_ENTRY_SIZE: u64 = 5 * 1024 * 1024;
 const LEGACY_SKILLS_DIR: &str = "skills";
 const AGENTS_SKILLS_DIR: &str = ".agents/skills";
 /// Control-plane download cache for org skills (`{app_data}/org-skills/`).
-/// Not a session root — sessions read `{home}/.pointer/skills/org` instead.
+/// Sandbox overlays this onto `{home}/.pointer/skills/org`; settings LocalEnv
+/// falls back here when the session org bucket is empty (Docker skip-copy).
 const ORG_SKILLS_CACHE_DIR: &str = "org-skills";
 
 #[derive(Debug, Deserialize)]
@@ -145,18 +146,72 @@ pub fn is_under(path: &Path, root: &Path) -> bool {
     canon.starts_with(&root)
 }
 
-/// Inject `SKILL_DIR` into a terminal child env map.
+/// Inject skill library roots into a terminal child env map.
 ///
-/// A bound user environment uses that user's `home_root/.pointer/skills`.
-/// Without a user environment the variable is left unset.
+/// Bound session:
+/// - `SKILL_DIR` → `{home}/.pointer/skills/org` (enterprise shared library)
+/// - `SKILL_USER_DIR` → `{home}/.pointer/skills/user` (writable personal library)
+///
+/// Without a bound session, `SKILL_DIR` falls back to process
+/// [`pointer_skills_dir`] (desktop / tests); `SKILL_USER_DIR` is omitted.
 pub fn apply_skill_dir_env(env: &mut HashMap<String, String>) {
-    let Some(dir) = session_skills_dir() else {
+    if let Some(base) = session_skills_dir() {
+        let org = base.join("org");
+        let user = base.join("user");
+        if let Err(err) = crate::env::create_dir_all_in_session(&org) {
+            log::debug!(
+                "apply_skill_dir_env: ensure org dir {}: {err:#}",
+                org.display()
+            );
+        }
+        if let Err(err) = crate::env::create_dir_all_in_session(&user) {
+            log::debug!(
+                "apply_skill_dir_env: ensure user dir {}: {err:#}",
+                user.display()
+            );
+        }
+        let org_path = org.to_string_lossy();
+        let user_path = user.to_string_lossy();
+        if !org_path.is_empty() {
+            env.insert("SKILL_DIR".into(), org_path.into_owned());
+        }
+        if !user_path.is_empty() {
+            env.insert("SKILL_USER_DIR".into(), user_path.into_owned());
+        }
+        return;
+    }
+    if let Ok(dir) = pointer_skills_dir() {
+        let path = dir.to_string_lossy();
+        if !path.is_empty() {
+            env.insert("SKILL_DIR".into(), path.into_owned());
+        }
+    }
+}
+
+/// Point Python bytecode away from read-only skill overlays (`system` / `org`).
+///
+/// Without this, CPython tries to write `__pycache__` next to `.py` on :ro mounts
+/// and silently skips the cache. Bound sessions use `{home}/.cache/pycache`.
+pub fn apply_python_cache_env(env: &mut HashMap<String, String>) {
+    let Some(session) = crate::env::current_env() else {
         return;
     };
-    let path = dir.to_string_lossy();
-    if !path.is_empty() {
-        env.insert("SKILL_DIR".into(), path.into_owned());
+    if session.path_map().is_host_passthrough() {
+        return;
     }
+    let prefix = session.home_root().join(".cache").join("pycache");
+    if let Err(err) = crate::env::create_dir_all_in_session(&prefix) {
+        // Fall back to host create when session FS helpers are unavailable.
+        log::debug!(
+            "apply_python_cache_env: session mkdir {}: {err:#}",
+            prefix.display()
+        );
+        let _ = fs::create_dir_all(&prefix);
+    }
+    env.insert(
+        "PYTHONPYCACHEPREFIX".into(),
+        prefix.to_string_lossy().into_owned(),
+    );
 }
 
 fn session_skills_dir() -> Option<PathBuf> {
@@ -506,17 +561,19 @@ pub fn import_skill_zip_to(root: &Path, bytes: &[u8]) -> Result<SkillImportResul
         }
 
         let target = root.join(manifest.name.trim());
-        if target.exists() {
-            log::info!(
-                "skill_import: replacing existing user-library skill {}",
-                target.display()
-            );
-            fs::remove_dir_all(&target)?;
-        }
-        fs::create_dir_all(&target)?;
-
-        extract_skill_dir(&mut archive, &base, &target)?;
-        match manifest_to_skill(manifest, &target) {
+        let extract_result = super::runtime_dirs::with_preserved_skill_runtime_dirs(&target, || {
+            if target.exists() {
+                log::info!(
+                    "skill_import: replacing existing user-library skill {}",
+                    target.display()
+                );
+                fs::remove_dir_all(&target)?;
+            }
+            fs::create_dir_all(&target)?;
+            extract_skill_dir(&mut archive, &base, &target)?;
+            Ok(())
+        });
+        match extract_result.and_then(|_| manifest_to_skill(manifest, &target)) {
             Ok(skill) => {
                 super::provenance::mark_agent_created_at(root, &skill.id, Some("zip"));
                 imported.push(skill);
@@ -576,11 +633,14 @@ pub fn import_skill_zip_into(root: &Path, bytes: &[u8]) -> Result<(String, PathB
     // 允许两种布局：`SKILL.md` 在根（base 为空）或 `xxx/SKILL.md`（base 为 xxx）。
     let dir_name = manifest.name.trim().to_string();
     let target = root.join(&dir_name);
-    if target.exists() {
-        fs::remove_dir_all(&target)?;
-    }
-    fs::create_dir_all(&target)?;
-    extract_skill_dir(&mut archive, &base, &target)?;
+    super::runtime_dirs::with_preserved_skill_runtime_dirs(&target, || {
+        if target.exists() {
+            fs::remove_dir_all(&target)?;
+        }
+        fs::create_dir_all(&target)?;
+        extract_skill_dir(&mut archive, &base, &target)?;
+        Ok(())
+    })?;
     Ok((dir_name, target))
 }
 
@@ -683,10 +743,15 @@ fn install_skill_dir_internal(
             );
             return load_skill_from_dir(&target);
         }
-        fs::remove_dir_all(&target)?;
     }
-    fs::create_dir_all(&target.parent().unwrap_or(&target))?;
-    copy_dir_all(source, &target)?;
+    super::runtime_dirs::with_preserved_skill_runtime_dirs(&target, || {
+        if target.exists() {
+            fs::remove_dir_all(&target)?;
+        }
+        fs::create_dir_all(&target.parent().unwrap_or(&target))?;
+        copy_dir_all(source, &target)?;
+        Ok(())
+    })?;
     let skill = load_skill_from_dir(&target)?;
     super::provenance::mark_agent_created_at(root, &skill.id, imported_from);
     Ok(skill)
@@ -699,6 +764,10 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
         let path = entry.path();
         let rel = path.strip_prefix(src)?;
         if rel.as_os_str().is_empty() {
+            continue;
+        }
+        // Do not copy a source .venv into the install tree (host paths are not portable).
+        if super::runtime_dirs::path_starts_with_skill_runtime_dir(rel) {
             continue;
         }
         let target = dst.join(rel);
@@ -722,8 +791,12 @@ fn is_zip_file(path: &Path) -> bool {
 
 /// Runtime discovery roots for the bound user environment.
 ///
-/// Order: user-added skills, then org copies, then the install-tree copy.
+/// Order: user-added skills, then org, then system.
 /// Process home, `POINTER_HOME`, and `POINTER_SKILLS_DIR` are not session roots.
+///
+/// `org` / `system` are shared trees (Docker `:ro` overlay, or host symlink to
+/// `{app_data}/org-skills` / `{app_data}/skills`). LocalEnv PathMap includes
+/// those shared roots so discovery sees the same content for every user.
 pub(crate) fn skill_roots() -> Result<Vec<PathBuf>> {
     let Some(guest) = session_skills_dir() else {
         log::info!("skill_roots: no user environment, skipping process-home skill libraries");
@@ -824,6 +897,14 @@ fn extract_skill_dir<R: Read + std::io::Seek>(
             continue;
         };
         if rel.as_os_str().is_empty() {
+            continue;
+        }
+        // Never extract a packaged .venv (absolute paths / wrong OS).
+        if super::runtime_dirs::path_starts_with_skill_runtime_dir(&rel) {
+            log::info!(
+                "skill_import: skip zip runtime entry {}",
+                normalize_zip_entry_path(name)
+            );
             continue;
         }
         let out_path = safe_join(target, &rel)?;

@@ -584,6 +584,8 @@
       "modelsDesc": "Providers and tier mapping",
       "generation": "System",
       "generationDesc": "UI, desktop, and runtime",
+      "preferences": "Preferences",
+      "preferencesDesc": "Language, theme, and notifications",
       "automation": "Automation",
       "automationDesc": "Schedules and webhooks",
       "channels": "Connections",
@@ -595,12 +597,14 @@
       "mcp": "MCP",
       "mcpDesc": "External tool servers",
       "debug": "Debug",
-      "debugDesc": "Save chat requests",
+      "debugDesc": "Debug toggles and terminal env",
       "usage": "Usage",
       "usageDesc": "Token usage history",
       "about": "About",
       "aboutDesc": "Version and updates"
     },
+    "nickname": "Nickname",
+    "nicknameHint": "Shown for this account only",
     "display": {
       "heading": "Display",
       "toolCalls": "Tool calls",
@@ -619,6 +623,8 @@
       "playSoundHint": "Short chime when a chat turn ends"
     },
     "theme": {
+      "label": "Theme",
+      "hint": "Applies immediately",
       "light": "Light",
       "dark": "Dark",
       "system": "System"

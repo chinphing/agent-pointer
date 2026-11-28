@@ -6,9 +6,9 @@ English | [简体中文](../../zh-CN/developer/skills-persistence.md)
 
 | Layer | Path | Source | How to modify |
 |------|------|------|----------|
-| **User library** | `{home}/.pointer/skills/user/` (sandbox guest: `/home/pointer/.pointer/skills/user/`) | `skill_import`, external one-click import, coder sub-agent edits; can open via Create Project → skill directory | **`run_subagent` → coder** (`file_*`); **`skill_import`** installs only |
-| **Org library** | `{home}/.pointer/skills/org/` (control-plane cache: `{app_data}/org-skills/`, not mounted into the container) | Control-plane sync then materialize into the user tree | ❌ (policy read-only) |
-| **System library** | `{home}/.pointer/skills/system/` (containers also overlay `{app_data}/skills` `:ro` onto the same guest path) | Install-tree copy / read-only overlay | ❌ |
+| **User library** | `{home}/.pointer/skills/user/` (sandbox guest: `/home/pointer/.pointer/skills/user/`) | `skill_import`, external one-click import, coder sub-agent edits; control-plane `library=user` sync; can open via Create Project → skill directory | **`run_subagent` → coder** (`file_*`); **`skill_import`** installs only |
+| **Org library** | `{home}/.pointer/skills/org/` → symlink `{app_data}/org-skills/` (containers also `:ro` overlay the same path) | Control-plane `library=org` sync | ❌ (policy read-only) |
+| **System library** | `{home}/.pointer/skills/system/` → symlink `{app_data}/skills/` (containers also `:ro` overlay the same path) | Install tree / shared system skills | ❌ |
 | **Compatibility library** | `~/.agents/skills/` | Probe/import source only when no session is bound; **not a session root after bind** | ❌ (`skill_import` copies into the user library, after which coder can edit) |
 
 After a session is bound, scan order is `skills/user` → `skills/org` → `skills/system` (`skill_roots`); for the same id, whichever is scanned first wins. Enterprise plugins mirror this: `{app_data}/org-plugins/` → `{home}/.pointer/plugins/org/`.
@@ -104,6 +104,13 @@ Runtime discovery roots are the **bound user** tree
 `{home}/.pointer/skills/{user,org,system}` (see user-directory isolation).
 Process-start `init_launch` has no user environment yet, so an empty registry
 at boot is expected.
+
+System and org skills are one shared tree for every user: under each user home
+they are **symlinks** to `{app_data}/skills` and `{app_data}/org-skills`.
+Docker / remote sandboxes also `:ro` overlay those trees onto the guest paths.
+While a sandbox is up, host overlay mount points may carry `deny delete` ACLs
+so symlink replacement fails — settings LocalEnv then **overlays the shared
+trees in PathMap**, so lists still match the sandbox (no per-user copy).
 
 Settings `list` / `reload-meta` / zip import must go through
 `AppState::skills_for_ui` / `import_skill_zip_for_ui`

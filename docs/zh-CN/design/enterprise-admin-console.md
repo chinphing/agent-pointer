@@ -396,9 +396,11 @@ API 层面仍接受这三个原始字段（`credentials.rs` 按结构体全量�
 M2 需要「不同部门不同档位」时，改成多条 + `resource_grants`，表结构不变。
 档位改动同样参与 `model_catalog_hash`，员工下一轮对话生效。
 
-技能下发复用同一模式（M1）：`resources` 的 `skill` 行 + `dir_hash` → 员工端拉取 zip →
-先写入宿主控制面缓存 `{app_data}/org-skills/`，再物化到该用户
-`home/.pointer/skills/org/`（容器不挂缓存卷，经 home 可见）→ provenance `Org`
+技能下发复用同一模式（M1）：`resources` 的 `skill` 行 + `dir_hash` + `library`
+（`org` 默认 / `user`）→ 员工端拉取 zip →
+`library=org` 写入 `{app_data}/org-skills/`（Docker `:ro` 叠挂 guest `skills/org`；
+Local 物化到用户树）→ provenance `Org`；
+`library=user` 写入 `{app_data}/user-skills-dist/` 再物化到 `skills/user`
 （见 `crates/pointer-core/src/skills/org_sync.rs` / `provenance.rs`）。
 
 ## 8. 接口
@@ -631,7 +633,7 @@ MySQL → `VARCHAR(n)`，SQLite / PostgreSQL → `TEXT`（不引入长度上限�
 | 审计流水 | 完成 | `GET /api/admin/audit` |
 | 前端工程 `admin/web/` | **完成**（6 页，hash 路由，产物由进程托管） | `npm run build` → `admin/web/dist` |
 | 技能 zip 版本下发（控制面侧） | **完成**：上传/发布/下载 + 路径穿越校验 | `POST /api/admin/resources/:id/versions`、`GET /auth/partner/skills` |
-| 技能 zip 版本下发（客户端侧） | **完成**：cache `{app_data}/org-skills` → 物化 `home/.../skills/org` + provenance `org` + 后台同步 | `crates/pointer-core/src/skills/org_sync.rs` |
+| 技能 zip 版本下发（客户端侧） | **完成**：`library=org` → `{app_data}/org-skills`（容器 `:ro` / Local 物化）；`library=user` → `user-skills-dist` → `skills/user` | `crates/pointer-core/src/skills/org_sync.rs` |
 | 按角色下发档位 | **完成**：多条档位映射按「用户直授 > 角色 > 全员」取一条 | `admin/src/credentials.rs` |
 | 配额拦截 | **完成**：`over_action=block` 超限 → `token_quota_exhausted=true`，客户端 `ensure_llm_allowed` 已有 gate | `admin/src/oauth/partner.rs` |
 | 插件包下发（控制面侧） | **完成**：插件资源可传版本 + `GET /auth/partner/plugins` | `admin/src/oauth/partner.rs` |
@@ -656,6 +658,11 @@ MySQL → `VARCHAR(n)`，SQLite / PostgreSQL → `TEXT`（不引入长度上限�
   | --- | --- |
   | `optional`（默认） | 员工自己决定，下发不改变启用状态 |
   | `default_on` | 下发后默认启用；员工关掉后以他的选择为准，不再强开 |
+- 技能另有「落盘库」字段（schema v17）：
+  | `library` | 语义 |
+  | --- | --- |
+  | `org`（默认） | 企业共享只读桶（容器叠挂 / Local 物化到 `skills/org`） |
+  | `user` | 下发到员工可写个人库 `skills/user` |
   客户端落地：`sync` 写 `.org_policy.json`（`defaultOn` 列表），`manifest_to_skill` 标记
   `defaultEnabled`，`resolve_skill_ids` 在**没有 override** 时把默认启用项补进列表；
   前端 `agentDefaultSkillIds` 用同一规则，保证界面与运行时一致。

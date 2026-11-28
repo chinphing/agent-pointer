@@ -4,6 +4,7 @@ use super::timing::{
     SCROLL_NOTCH_STEP, SETTLE_AFTER_ABSOLUTE_MOVE_MS,
 };
 use anyhow::{anyhow, Result};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// After an absolute `move_to`, wait briefly so the OS / target app can update hit-testing (hover,
@@ -179,6 +180,21 @@ pub struct ActionExecutor {
     /// 两条滚动事件之间的间隔。默认 [`SCROLL_EVENT_GAP_MS`]；测试置 0，
     /// 免得一次滚到上限（1000 notches = 100 条事件）真睡 2 秒。
     scroll_gap_ms: u64,
+    /// 当前仍然按着的按键 / 鼠标键。`KEY_DOWN` / `MOUSE_DOWN` 是状态量，
+    /// 只有这里记过的输入才需要 [`Self::release_stranded_input`] 去释放。
+    ///
+    /// 不记状态、每次取消都无条件放掉 4 个修饰键 + 3 个鼠标键曾经把回合挂死：
+    /// 每次释放都是一次 macOS 主线程同步 hop（enigo 的 Text Input Source 只能在
+    /// 主线程调），而没有主 runloop 的进程（standalone server / headless）永远
+    /// 不会执行那个 block，于是 `dispatch_sync` 永久阻塞，run 停在 `running`。
+    held: Mutex<HeldInput>,
+}
+
+/// Pressed-but-not-yet-released input (see [`ActionExecutor::held`]).
+#[derive(Debug, Default)]
+struct HeldInput {
+    keys: Vec<String>,
+    buttons: Vec<MouseButton>,
 }
 
 impl std::fmt::Debug for ActionExecutor {
@@ -193,6 +209,7 @@ impl ActionExecutor {
         Self {
             backend,
             scroll_gap_ms: SCROLL_EVENT_GAP_MS,
+            held: Mutex::new(HeldInput::default()),
         }
     }
 
@@ -204,20 +221,74 @@ impl ActionExecutor {
         self
     }
 
-    /// Release every modifier key and all three mouse buttons.
+    /// `key_phase` that also tracks whether the key is now held down.
+    fn key_phase_tracked(&self, name: &str, phase: KeyPhase) -> Result<ActionResult> {
+        let out = self.backend.key_phase(name, phase)?;
+        self.note_key_state(name, phase);
+        Ok(out)
+    }
+
+    /// `mouse_phase` that also tracks whether the button is now held down.
+    fn mouse_phase_tracked(&self, button: MouseButton, phase: KeyPhase) -> Result<ActionResult> {
+        let out = self.backend.mouse_phase(button, phase)?;
+        self.note_button_state(button, phase);
+        Ok(out)
+    }
+
+    fn note_key_state(&self, name: &str, phase: KeyPhase) {
+        let key = name.trim().to_ascii_lowercase();
+        if let Ok(mut held) = self.held.lock() {
+            match phase {
+                KeyPhase::Press => {
+                    if !held.keys.iter().any(|k| k == &key) {
+                        held.keys.push(key);
+                    }
+                }
+                KeyPhase::Release => held.keys.retain(|k| k != &key),
+            }
+        }
+    }
+
+    fn note_button_state(&self, button: MouseButton, phase: KeyPhase) {
+        if let Ok(mut held) = self.held.lock() {
+            match phase {
+                KeyPhase::Press => {
+                    if !held.buttons.contains(&button) {
+                        held.buttons.push(button);
+                    }
+                }
+                KeyPhase::Release => held.buttons.retain(|b| *b != button),
+            }
+        }
+    }
+
+    /// Release the keys / mouse buttons this executor actually pressed and never
+    /// released.
     ///
     /// `MOUSE_DOWN` / `KEY_DOWN` are stateful: an unpaired press leaves the host
     /// holding a button or modifier. OSWorld calls the equivalent
     /// `release_stranded_input()`; without it the next click silently becomes
     /// "Ctrl+click" and the user's keyboard stays stuck.
     ///
+    /// Only what is tracked as held gets released. A turn that never touched the
+    /// keyboard / mouse must not synthesise input events at all: on macOS every
+    /// such event is a blocking main-thread hop, and a process without a main
+    /// runloop (standalone server, headless host) would block there forever.
+    ///
     /// Individual failures are ignored — a platform that cannot address the
     /// middle button must still get its modifiers released.
     pub fn release_stranded_input(&self) -> Result<()> {
-        for key in ["control", "alt", "shift", "meta"] {
-            let _ = self.backend.key_phase(key, KeyPhase::Release);
+        let (keys, buttons) = match self.held.lock() {
+            Ok(mut held) => (
+                std::mem::take(&mut held.keys),
+                std::mem::take(&mut held.buttons),
+            ),
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+        for key in keys {
+            let _ = self.backend.key_phase(&key, KeyPhase::Release);
         }
-        for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+        for button in buttons {
             let _ = self.backend.mouse_phase(button, KeyPhase::Release);
         }
         Ok(())
@@ -264,14 +335,12 @@ impl ActionExecutor {
         self.backend.move_to_with_profile(x1, y1, to_start)?;
         settle_after_absolute_move();
         std::thread::sleep(Duration::from_millis(50));
-        self.backend
-            .mouse_phase(MouseButton::Left, KeyPhase::Press)?;
+        self.mouse_phase_tracked(MouseButton::Left, KeyPhase::Press)?;
         std::thread::sleep(Duration::from_millis(50));
         self.backend
             .move_to_with_profile(x2, y2, MouseMoveProfile::drag_segment(human_like))?;
         std::thread::sleep(Duration::from_millis(50));
-        self.backend
-            .mouse_phase(MouseButton::Left, KeyPhase::Release)?;
+        self.mouse_phase_tracked(MouseButton::Left, KeyPhase::Release)?;
         settle_after_mouse_button();
         Ok(ActionResult::success("drag completed"))
     }
@@ -308,16 +377,14 @@ impl ActionExecutor {
         self.backend.move_to_with_profile(x1, y1, to_start)?;
         settle_after_absolute_move();
         std::thread::sleep(Duration::from_millis(50));
-        self.backend
-            .mouse_phase(MouseButton::Left, KeyPhase::Press)?;
+        self.mouse_phase_tracked(MouseButton::Left, KeyPhase::Press)?;
         std::thread::sleep(Duration::from_millis(50));
         for &(x, y) in &points[1..] {
             self.backend
                 .move_to_with_profile(x, y, MouseMoveProfile::drag_segment(human_like))?;
         }
         std::thread::sleep(Duration::from_millis(50));
-        self.backend
-            .mouse_phase(MouseButton::Left, KeyPhase::Release)?;
+        self.mouse_phase_tracked(MouseButton::Left, KeyPhase::Release)?;
         settle_after_mouse_button();
         Ok(ActionResult::success("drag completed"))
     }
@@ -337,7 +404,7 @@ impl ActionExecutor {
         } else {
             "ctrl"
         };
-        self.backend.key_phase(meta, KeyPhase::Press)?;
+        self.key_phase_tracked(meta, KeyPhase::Press)?;
         std::thread::sleep(Duration::from_millis(50));
         for &(x, y) in positions {
             self.backend.move_to_with_profile(x, y, profile)?;
@@ -346,7 +413,7 @@ impl ActionExecutor {
             settle_after_mouse_button();
             std::thread::sleep(Duration::from_millis(80));
         }
-        self.backend.key_phase(meta, KeyPhase::Release)?;
+        self.key_phase_tracked(meta, KeyPhase::Release)?;
         settle_after_mouse_button();
         Ok(ActionResult::success("multi-select clicks"))
     }
@@ -359,10 +426,10 @@ impl ActionExecutor {
         human_like: bool,
     ) -> Result<ActionResult> {
         self.click_at(first.0, first.1, human_like)?;
-        self.backend.key_phase("shift", KeyPhase::Press)?;
+        self.key_phase_tracked("shift", KeyPhase::Press)?;
         std::thread::sleep(Duration::from_millis(50));
         self.click_at(last.0, last.1, human_like)?;
-        self.backend.key_phase("shift", KeyPhase::Release)?;
+        self.key_phase_tracked("shift", KeyPhase::Release)?;
         settle_after_mouse_button();
         Ok(ActionResult::success("shift range click"))
     }
@@ -453,10 +520,8 @@ impl ActionExecutor {
                 self.backend
                     .move_to_with_profile(x, y, move_profile_for_human_like(human_like))?;
                 settle_after_absolute_move();
-                self.backend
-                    .mouse_phase(MouseButton::Middle, KeyPhase::Press)?;
-                self.backend
-                    .mouse_phase(MouseButton::Middle, KeyPhase::Release)?;
+                self.mouse_phase_tracked(MouseButton::Middle, KeyPhase::Press)?;
+                self.mouse_phase_tracked(MouseButton::Middle, KeyPhase::Release)?;
                 settle_after_mouse_button();
                 Ok(ActionResult::success("middle-click"))
             }
@@ -474,10 +539,8 @@ impl ActionExecutor {
             (MouseButton::Left, 2) => self.double_click_here(),
             (MouseButton::Right, 1) => self.right_click_here(),
             (MouseButton::Middle, 1) => {
-                self.backend
-                    .mouse_phase(MouseButton::Middle, KeyPhase::Press)?;
-                self.backend
-                    .mouse_phase(MouseButton::Middle, KeyPhase::Release)?;
+                self.mouse_phase_tracked(MouseButton::Middle, KeyPhase::Press)?;
+                self.mouse_phase_tracked(MouseButton::Middle, KeyPhase::Release)?;
                 settle_after_mouse_button();
                 Ok(ActionResult::success("middle-click"))
             }
@@ -583,10 +646,21 @@ impl ActionExecutor {
 
     /// Execute a hotkey combination.
     ///
-    /// # Arguments
-    /// * `keys` - A slice of key names.
+    /// The backend presses and releases the keys itself; if it fails half-way the
+    /// modifiers stay down. Track them so a later
+    /// [`Self::release_stranded_input`] (cancel / error teardown) still clears
+    /// them — the same safety net the old unconditional release provided.
     pub fn hotkey(&self, keys: &[&str]) -> Result<ActionResult> {
-        self.backend.hotkey(keys)
+        for key in keys {
+            self.note_key_state(key, KeyPhase::Press);
+        }
+        let out = self.backend.hotkey(keys);
+        if out.is_ok() {
+            for key in keys {
+                self.note_key_state(key, KeyPhase::Release);
+            }
+        }
+        out
     }
 
     /// Get the current cursor position.
@@ -679,21 +753,21 @@ impl ActionExecutor {
     /// Pass-through for the `MOUSE_DOWN` / `MOUSE_UP` control actions; the
     /// existing `click_*` helpers keep their own composite behaviour.
     pub fn mouse_phase(&self, button: MouseButton, phase: KeyPhase) -> Result<ActionResult> {
-        let out = self.backend.mouse_phase(button, phase)?;
+        let out = self.mouse_phase_tracked(button, phase)?;
         settle_after_mouse_button();
         Ok(out)
     }
 
     /// Press or release a named key.
     pub fn key_phase(&self, name: &str, phase: KeyPhase) -> Result<ActionResult> {
-        self.backend.key_phase(name, phase)
+        self.key_phase_tracked(name, phase)
     }
 
     /// Press then release a named key (`PRESS`).
     pub fn press_key(&self, name: &str) -> Result<ActionResult> {
-        self.backend.key_phase(name, KeyPhase::Press)?;
+        self.key_phase_tracked(name, KeyPhase::Press)?;
         composite_step_gap();
-        self.backend.key_phase(name, KeyPhase::Release)
+        self.key_phase_tracked(name, KeyPhase::Release)
     }
 }
 
@@ -795,27 +869,66 @@ mod tests {
     }
 
     #[test]
-    fn release_stranded_input_releases_every_modifier_and_button() {
+    fn release_stranded_input_releases_only_what_is_held() {
         let backend = MockBackend::default();
         let calls = backend.actions.clone();
         let executor = ActionExecutor::new(Box::new(backend));
+
+        executor.key_phase("shift", KeyPhase::Press).unwrap();
+        executor.mouse_phase(MouseButton::Right, KeyPhase::Press).unwrap();
+        calls.lock().unwrap().clear();
 
         executor.release_stranded_input().unwrap();
 
         let calls = calls.lock().unwrap();
         let joined = calls.join(" | ");
-        for key in ["control", "alt", "shift", "meta"] {
-            assert!(
-                joined.contains(&format!("key_phase({key},Release)")),
-                "modifier {key} was not released: {joined}"
-            );
-        }
-        for button in ["Left", "Middle", "Right"] {
-            assert!(
-                joined.contains(&format!("mouse_phase({button},Release)")),
-                "button {button} was not released: {joined}"
-            );
-        }
+        assert!(joined.contains("key_phase(shift,Release)"), "{joined}");
+        assert!(joined.contains("mouse_phase(Right,Release)"), "{joined}");
+        assert!(!joined.contains("control"), "{joined}");
+        assert!(!joined.contains("Left"), "{joined}");
+    }
+
+    /// 没按过任何键时释放必须一次平台调用都不发。
+    ///
+    /// macOS 上每次释放都是一次同步主线程 hop；没有主 runloop 的进程
+    /// （standalone server / headless）会永久阻塞在那里，把整回合卡在 `running`。
+    #[test]
+    fn release_stranded_input_is_a_noop_when_nothing_was_pressed() {
+        let backend = MockBackend::default();
+        let calls = backend.actions.clone();
+        let executor = ActionExecutor::new(Box::new(backend));
+
+        executor.release_stranded_input().unwrap();
+        executor.release_stranded_input().unwrap();
+
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "no synthetic input expected: {:?}",
+            calls.lock().unwrap()
+        );
+    }
+
+    /// 按下后没释放（`drag` 中途失败之类）的键仍要被兜底释放，且只释放一次。
+    #[test]
+    fn release_stranded_input_clears_held_state_after_release() {
+        let backend = MockBackend::default();
+        let calls = backend.actions.clone();
+        let executor = ActionExecutor::new(Box::new(backend));
+
+        executor.mouse_phase(MouseButton::Left, KeyPhase::Press).unwrap();
+        calls.lock().unwrap().clear();
+
+        executor.release_stranded_input().unwrap();
+        executor.release_stranded_input().unwrap();
+
+        let calls = calls.lock().unwrap();
+        let joined = calls.join(" | ");
+        assert!(joined.contains("mouse_phase(Left,Release)"), "{joined}");
+        assert_eq!(
+            joined.matches("mouse_phase(Left,Release)").count(),
+            1,
+            "{joined}"
+        );
     }
 
     /// A backend that cannot release one of the keys must not stop the rest.
@@ -886,8 +999,17 @@ mod tests {
         };
         let executor = ActionExecutor::new(Box::new(backend));
 
-        // `alt` fails inside the backend; the call must still succeed and the
-        // remaining modifiers and buttons must still be released.
+        // Hold a set of inputs, then release: `alt` fails inside the backend, but
+        // the call must still succeed and the remaining held inputs must still be
+        // released.
+        for key in ["control", "alt", "shift", "meta"] {
+            let _ = executor.key_phase(key, KeyPhase::Press);
+        }
+        executor
+            .mouse_phase(MouseButton::Right, KeyPhase::Press)
+            .unwrap();
+        actions.lock().unwrap().clear();
+
         executor.release_stranded_input().unwrap();
 
         let joined = actions.lock().unwrap().join(" | ");

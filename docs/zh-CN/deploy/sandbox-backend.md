@@ -128,8 +128,8 @@ desktop = "docker"
 
 > **镜像 ≠ 运行时**。有镜像还必须装 Docker——镜像是文件系统快照，跑起来要守护进程。
 
-**envd（文件数据面）**：Docker 后端的 `read_file` / `write_file` / `open_reader`
-与 `envd` 后端共用同一套 `/files` 客户端（`EnvdFs`）。**沙箱镜像不内置 envd**，
+**envd（共享数据面）**：Docker 与 `backend=envd` 共用 `EnvdEnv`
+（exec / spawn / pty / 文件 / 列目录）。**沙箱镜像不内置 envd**，
 宿主需提供 Linux 静态二进制，按优先级：
 
 1. 环境变量 `POINTER_ENVD_BINARY`（绝对路径，**生产必配**）
@@ -137,10 +137,10 @@ desktop = "docker"
 
 `docker run` 时 bind 到 `/usr/local/bin/pointer-envd`，映射 `127.0.0.1::<随机>→49983`。
 容器 CMD 用 `sudo -n pointer-envd -isnotfc` **自启**（daemon 为 root，与 E2B 一致；
-镜像仍保持 `USER=pointer`，agent 的 `docker exec` 不升权）。**不要**事后再
-`docker exec` 拉起 envd。规格指纹含 `SPEC_VERSION`（**≥15** 起为自启契约）；
-旧容器会重建。**不要把 49983 暴露到公网**（该模式无鉴权）。
-命令执行与列目录仍走 `docker exec`；控制面与 `backend=envd`（Cube / e2b-local）无关。
+镜像仍保持 `USER=pointer`）。**不要**事后再 `docker exec` 拉起 envd。
+规格指纹含 `SPEC_VERSION`（**≥15** 起为自启契约）；旧容器会重建。
+**不要把 49983 暴露到公网**（该模式无鉴权）。
+Docker 控制面只负责起停容器 / 挂载 / 端口；与 Cube / e2b-local 网关无关。
 
 会话挂载以两卷为主：`{users}/{key}/home` → `/home/pointer`（rw），`{users}/{key}/data` → `/data`（rw）；另将安装树 `{app_data}/skills` 与企业 `{app_data}/org-skills` 叠到 `/home/pointer/.pointer/skills/{system,org}`。普通用户这两层为 `:ro`；**admin 会话全部挂载 rw**，以便在 org 技能目录内执行 `python3 -m venv .venv`（员工只读复用同一宿主目录）。Local / 宿主设置页不叠挂，而是在用户 home 下对这两棵共享树建**软链**（失败则拷贝），PathMap 放行软链目标。`library=user` 与插件仍物化进用户树。只读技能的 Python 缓存写 `{home}/.cache/pycache`。控制面 sync / zip 导入会**保留**已有 `.venv`。项目 cwd 为 `/data/workspaces/{slug}`；也可把可编辑用户技能打开为项目。
 默认 cwd 为 `/data/workspaces`（或用户选中的 `/data/...`）。

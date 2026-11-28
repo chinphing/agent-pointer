@@ -506,6 +506,20 @@ export const useChatStore = defineStore('chat', () => {
       console.error('[chat] cancelChat failed', e)
     }
 
+    // Hard stop: clear occupancy + orphan「后台执行中」hosts even if the
+    // background_jobs stream event is missed (lead stream already gone).
+    if (cancelBackgroundJobs) {
+      setBackgroundJobCount(key, 0)
+      const stopped = conversations.value.find(c => c.id === key)
+      if (stopped && stopped.messages.length > 0) {
+        const n = finalizeOrphanBackgroundHosts(stopped)
+        if (n > 0) {
+          console.info('[chat] hard-stop finalized orphan background hosts', key, n)
+          markMetaDirty(key)
+        }
+      }
+    }
+
     // Host cancel is signaled; keep UI stopped even if a late stream event raced.
     patchRunState(key, {
       generating: false,

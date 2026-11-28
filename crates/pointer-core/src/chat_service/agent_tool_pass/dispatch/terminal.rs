@@ -442,10 +442,11 @@ async fn run_terminal_background(
     };
     let access_host = crate::access_host_scope::current();
     let job_id_for_task = job_id.clone();
-    tokio::spawn(crate::access_host_scope::run_scoped(
+    let join = tokio::spawn(crate::access_host_scope::run_scoped(
         access_host,
         move || run_background_terminal(job_id_for_task, spawn),
     ));
+    state.jobs.attach_abort(&job_id, join.abort_handle());
 
     let handle = background_job_handle_json(&job_id, JobStatus::Running, "terminal", None, None);
     // A large `blockUntilMs` must never park the parent turn: the job keeps

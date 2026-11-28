@@ -171,7 +171,7 @@ P0、P1 大约一个短迭代。P2 一个短迭代。P3 是主要工作量，按
 
 `CURRENT_ENV` 改成 `Option<Arc<dyn SessionEnv>>`。`EnvironmentGuard::enter` 只接受 `SessionEnv`。对外函数改名为 `current_session`、`require_session`。`host_env`、`host_env_at`、`effective_env`、`LocalEnv::new` 从公共接口删掉，不能再放进这个槽。
 
-Docker 会话内文件读写走容器内 envd `/files`（guest 路径）；列目录等仍 `docker exec`，不再把路径翻到宿主再读。
+Docker 会话内数据面走共享 `EnvdEnv`（guest 路径：`/files` + Process）；不再把路径翻到宿主再读。
 `PathMap` 仍用于建容器时的 `-v` 挂载；文件边界用 `PathMap::contains_guest`（词法匹配）。
 
 没有会话 id 的本地工作区请求不再调用 `local_env_for`。调用方必须带会话；没有会话就返回「缺少会话标识」。

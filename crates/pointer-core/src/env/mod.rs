@@ -16,6 +16,8 @@
 //! `chat_service/agent_tool_pass/dispatch/registry.rs`。
 
 pub mod docker;
+mod envd_backed;
+mod envd_env;
 mod envd_fs;
 mod local;
 pub mod mounts;
@@ -187,7 +189,7 @@ pub struct ExecOptions {
     pub timeout: Option<Duration>,
     /// 每条流的字节上限；超出部分丢弃并置 `*_truncated`。
     pub max_output_bytes: Option<usize>,
-    /// Cooperative cancel for blocking exec (docker / local wait loops).
+    /// Cooperative cancel for blocking exec (`LocalEnv` wait loops; envd 仅在启动前检查）。
     /// When set and true, the child is killed and `timed_out`/`cancelled` semantics apply.
     pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }

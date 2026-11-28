@@ -283,6 +283,8 @@ depth 1 的 48 行 `general` 是 **lead 自己的 self fork**。
 | 模型 | `JobRecord.owner_chain: Vec<String>`（`job_supervisor.rs:109`）；`chain(lead)=[]`，`chain(child)=chain(parent)+[child_id]`，job 以 `issuer_chain` 注册 |
 | 可见性 | `JobCaller { Lead, Instance }`（`:154`）+ `visible_to`（`:136`）：lead 全量；实例 = `owner_chain` 含自己 |
 | API | `list/status/cancel_ids/await_jobs` 全部按可见性过滤；`resolve_job_ids`（`:1549`）/`unclaimed_finished_conversation` 同步；越权显式 `jobIds` → `ERROR`；`cancel` 返回 `JobCancelOutcome{cancelled, denied}` |
+| 取消占用 | `cancel_ids` 在发 token 后立刻 `finish(Cancelled)`，占用计数清零；并带回 `CancelledJobHost` 供 `finalize_cancelled_job_hosts` 写 SQLite + 推 `ToolCallStatus`（worker 卡住也不会留下「后台执行中」）。硬停再 `publish_background_jobs`；前端硬停后乐观 `setBackgroundJobCount(0)` + `finalizeOrphanBackgroundHosts`。软停（结束等待）仍保留后台 job |
+| 取消收槽 | 后台 `tokio::spawn` 后 `attach_abort`；`cancel_ids` 在 finish 后对登记的 `AbortHandle` 调用 `abort()`，强制 drop `WorkerLease`（仅靠 token 时卡在不可取消 await 会漏根槽）。覆盖后台 subagent 与 terminal |
 | 不变 | `running_count_for_conversation` / `idle_slots` / `pool_running_roots` / `background_jobs_event`（会话级，UI 与槽位） |
 | 宿主自等 | `terminal_self_caller(owner_chain)` = `owner_chain.last()`，`blockUntilMs` 不受影响 |
 | 持久化 | scoped 行 `agentChain`；`worker_followup` 回读（缺省退化为自链） |

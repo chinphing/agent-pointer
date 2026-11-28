@@ -813,6 +813,54 @@ pub(crate) fn publish_background_jobs(
     crate::stream_broadcast::publish_global_stream(event);
 }
 
+/// Close host tool rows after `cancel_ids` finishes jobs as Cancelled.
+///
+/// Workers may still be stuck in a non-cancellable await and never call
+/// `complete_background_host_tool`; without this, SQLite + UI keep「后台执行中」
+/// even though occupancy is already 0.
+pub(crate) fn finalize_cancelled_job_hosts(
+    hosts: &[super::job_supervisor::CancelledJobHost],
+) {
+    for host in hosts {
+        let handle = background_job_handle_json(
+            &host.job_id,
+            super::job_supervisor::JobStatus::Cancelled,
+            host.kind,
+            host.agent_instance_id.as_deref(),
+            None,
+        );
+        let ui_status = host_ui_status_for_job(super::job_supervisor::JobStatus::Cancelled);
+        crate::stream_broadcast::publish_global_stream(StreamEvent::ToolCallStatus {
+            message_id: host.message_id.clone(),
+            tool_call_id: host.tool_call_id.clone(),
+            status: ui_status.into(),
+            result: Some(handle.clone()),
+            error: Some("cancelled".into()),
+            duration_ms: None,
+            display_label: None,
+            display_summary: None,
+            trace_id: None,
+            scoped_message_id: None,
+        });
+        persist_background_host_tool_finish(
+            &host.conversation_id,
+            &host.message_id,
+            &host.tool_call_id,
+            ui_status,
+            Some(handle),
+            Some("cancelled"),
+            None,
+        );
+        log::info!(
+            "run_subagent: finalized cancelled host conversation_id={} tool_call_id={} job_id={} kind={}",
+            host.conversation_id,
+            host.tool_call_id,
+            host.job_id,
+            host.kind
+        );
+    }
+}
+
 fn log_background_jobs_occupancy(event: &StreamEvent) {
     let StreamEvent::BackgroundJobs {
         conversation_id,
@@ -888,9 +936,13 @@ pub(crate) fn spawn_background_owned_subagent(spawn: BackgroundOwnedSpawn) -> St
     );
     let access_host = crate::access_host_scope::current();
     let job_id_for_task = job_id.clone();
-    tokio::spawn(crate::access_host_scope::run_scoped(access_host, move || {
+    let state_for_abort = Arc::clone(&spawn.state);
+    let join = tokio::spawn(crate::access_host_scope::run_scoped(access_host, move || {
         run_background_owned_subagent(job_id_for_task, spawn)
     }));
+    state_for_abort
+        .jobs
+        .attach_abort(&job_id, join.abort_handle());
     job_id
 }
 

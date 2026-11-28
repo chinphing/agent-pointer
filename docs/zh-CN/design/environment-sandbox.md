@@ -766,7 +766,7 @@ docker 后端同时承载 headless 与 desktop 两个档位，差别只在镜像
 
 1. **入口脚本**（`docker/entrypoint-container.sh`）：起 Xvfb → 轮询 `xdpyinfo` 等就绪 → 起 openbox → 执行 CMD。
    openbox 用 `DISPLAY=` 环境变量传显示器（它不接受 `--display` 参数）。
-2. **就绪等待**：`DockerEnv::create` 在 desktop 档位下轮询 `docker exec xdpyinfo`，最多 10s。
+2. **就绪等待**：`DockerEnv::create` 在 desktop 档位下经 envd Process 轮询 `xdpyinfo`，最多 10s。
    不等就会拿到 `cannot open display`——Xvfb 是异步起的。
 3. **DISPLAY 注入**：`exec` / `spawn` 时自动补 `DISPLAY=:99`，调用方不用手写。
 4. **规格指纹**：容器打 `pointer.spec=<hash>` 标签（**契约版本** + 镜像 + 档位 + 挂载 + 工作目录）。
@@ -1063,10 +1063,10 @@ scripts/dev-sandbox.sh down
 
 ### 7.3 沙箱内交互式终端（console PTY，已落地 2026-11-18）
 
-**落地情况**：三个后端都实现了 `pty_open`（宿主 `portable_pty`、envd 走
-`StartRequest.pty`、docker 包一层 `docker exec -it`），`console_session` 按会话解析
-环境后直接调用，**早期那个"沙箱档位不支持交互式终端"的门禁已经不存在**（文档之前
-一直没更新）。agent 的 `terminal` 工具走 `env.exec`，与这条路径无关。
+**落地情况**：三个后端都实现了 `pty_open`——`LocalEnv` 用宿主 `portable_pty`；
+Docker / Remote 共用 `EnvdEnv`（`StartRequest.pty` + `Process.Update` resize）。
+`console_session` 按会话解析环境后直接调用。agent 的 `terminal` 工具走 `env.exec`，
+与这条路径无关。
 
 **桌面档位实测**（`desktop_tier_it::console_pty_opens_inside_the_container`）：
 
@@ -1076,11 +1076,8 @@ scripts/dev-sandbox.sh down
 | 命令落在沙箱内 | `pwd` → `/data/workspaces`（或选中的 `/data/...`） ✅ |
 | resize 传到容器内 tty | `40 120` ✅ |
 
-**修掉的缺陷**：容器 PTY 的 resize 之前**只改宿主 pty**，`docker exec` 内层 tty 不变
-——容器里 `stty size` 永远是打开时的值，vim/htop 会按错的行列渲染。原因是不依赖
-SIGWINCH 传递。现在启动时用 `sh -c 'tty > /tmp/.pointer-pty-<token>; exec "$@"'`
-记下内层 pts 路径，resize 时额外 `docker exec <c> stty -F <pts> rows/cols`。
-envd 走 `Process.Update` 本来就没有这个问题。
+**历史缺陷（已随 Docker→EnvdEnv 消失）**：旧实现用 `docker exec -it` 时，宿主
+pty resize 传不进内层 tty；现在 Docker 与 Remote 一样走 `Process.Update`。
 
 **协议实测（2026-11-15，e2b-local，按官方 e2b SDK 2.10.2 的 `process.proto`）**：
 
@@ -1247,10 +1244,13 @@ WARN 只陈述事实（「档位 `headless` 默认不带桌面，但配置显式
 会话内路径保持 guest 视角（与 Hermes / `RemoteEnv` 一致）。这样不会在 macOS 上
 把容器 `/tmp` 翻成宿主 `/private/tmp` 后再撞挂载表。
 
-- **文件读写** → 容器内 **envd** `GET|POST /files`（与 `RemoteEnv` 共用 `EnvdFs`）
-- **列目录 / metadata / 删改** → 仍 `docker exec`（envd 无目录列举 REST）
-- **执行进容器** → `docker exec`（控制面仍是 Docker，不改走 envd Process）
-- **边界** → `PathMap::contains_guest`（词法匹配 guest 前缀，不做宿主 realpath）
+- **外壳** → `EnvdBackedEnv<DockerControl>`（`env/envd_backed.rs`）：一份
+  `Environment` 转发；控制面只实现 `SandboxControl`（destroy / desktop）
+- **数据面** → 共享 `EnvdEnv`：exec / spawn / pty / 文件 / 列目录 / walk
+- **控制面** → `DockerControl`：`docker run/rm`、挂载、端口、规格指纹、VNC
+- **边界** → `PathMap::contains_guest`（`EnvdEnv.enforce_guest_map=true`）
+- **扩展** → 新后端若也能给出 `envd_url`：实现 `SandboxControl` + `connect(EnvdEnv)`，
+  不必再抄 IO / Process
 - **挂载 host** → `Mount::new` 对已存在目录做 `canonicalize`（macOS `/tmp` → `/private/tmp`），
   与 `to_agent` / 媒体 `resolve` 同一口径；媒体解析在有会话时返回 guest 路径再经 envd 读
 - **媒体 vision 栈** → debug 下嵌套 `poll`（dispatch → run_chat → tool pass →
@@ -1267,14 +1267,11 @@ envd 二进制：`POINTER_ENVD_BINARY` 或 `.dev-sandbox/envd-bin/envd-linux-*`�
 
 | 方法 | 实现 |
 |---|---|
-| `exec` | `docker exec -i <name> <argv>`；`-w` 走 `ExecOptions.cwd`，env 用 `-e` |
-| `spawn` | `docker exec -i` 常驻进程，stdin/stdout 走管道 |
-| `pty_open` | 宿主 `portable_pty` 起 `docker exec -it <name> <shell>`（tty 由 `-t` 提供，与 OpenClaw 一致） |
-| `read_file` / `write_file` / `open_reader` | envd `/files`（`EnvdFs`；写前 `mkdir -p` 父目录） |
-| `list_dir` / `walk` | 容器内 `find`；`walk` 在需要 gitignore 时优先 `rg --files` |
-| `metadata` / `canonicalize` | 容器内 `stat` / `realpath` |
-| `remove_*` / `create_dir_all` / `set_executable` | 容器内 `rm` / `mkdir -p` / `chmod` |
-| `kind()` / `capabilities()` | `EnvKind::Headless` / `Capabilities::headless()` |
+| `exec` / `spawn` / `pty_open` | `EnvdEnv` → envd `process.Process/Start`（Connect；PTY 带 `StartRequest.pty`） |
+| `read_file` / `write_file` / `open_reader` | `EnvdEnv` → envd `/files`（写前 `mkdir -p`） |
+| `list_dir` / `walk` / `metadata` / … | `EnvdEnv` → 沙箱内 `find` / `rg` / `stat`（经 Process，不再 `docker exec`） |
+| `desktop_endpoint` | 控制面：宿主映射的 VNC / websockify 端口 |
+| `kind()` / `capabilities()` | 由档位写入 `EnvdEnvSpec` |
 
 挂载列表**复用 `MountPlan` 的输出**：`Mount { host, guest, read_only }` → `-v host:guest[:ro]`。
 Envd 与 Docker 两条后端共享同一份挂载计算，不各写一套。
@@ -1376,7 +1373,7 @@ P0 完成后旧配置行为完全不变，可随时停。
 | P0 档位/后端模型 | ✅ | `provider.rs`：`Tier` / `Backend` / `ResolvedEnv`；`resolve()` 返回二元组；后端缺省按档位推导；档位与后端不自洽时报错 |
 | P0 配置 | ✅ | 新增 `POINTER_SERVER_ENVIRONMENT_BACKEND`（`host`/`envd`/`docker`）；旧配置 `provider=headless` + `sandbox_url` 行为不变 |
 | P0 配置（增量） | ✅ | `[environment.backends]` 按档位配后端（`POINTER_SERVER_ENVIRONMENT_BACKENDS`）；`admin_tier` 收敛名单账号档位；`desktop` 改为**档位推导 + 显式覆盖**（矛盾只 WARN）。语义见 §7.4.3 |
-| P1 DockerEnv | ✅ | `env/docker.rs`：exec / spawn / pty_open / 文件 IO（`EnvdFs` `/files`）/ 容器生命周期；`SPEC_VERSION`≥10 |
+| P1 DockerEnv | ✅ | 控制面 `env/docker.rs` + 数据面 `env/envd_env.rs`（与 Remote 共用）；`SPEC_VERSION`≥15 |
 | P2 分派与缓存 | ✅ | `session_env::acquire_docker` + 会话级缓存 + 单飞锁；`env_for_conversation` 同时查两份缓存 |
 | P3 开发环境切换 | ✅ | `pointer.local.env` 加 `BACKEND=docker`；真机 `uname -s` → `Linux`，`pwd` → `/data/workspaces` |
 | P4 文档 | ✅ | 本节 |

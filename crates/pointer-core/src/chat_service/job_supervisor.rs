@@ -113,6 +113,9 @@ struct JobRecord {
     error: Option<String>,
     claimed: bool,
     cancel: CancellationToken,
+    /// Background tokio task — aborted on cancel so `WorkerLease` Drop frees the slot
+    /// even when the worker is stuck in a non-cancellable await.
+    abort: Option<tokio::task::AbortHandle>,
     /// Codex-style mailbox: mid-flight progress + status; drained by `await`.
     mailbox: Vec<JobMail>,
     mail_seq: u64,
@@ -262,6 +265,18 @@ pub struct JobAwaitResult {
     pub pool_running: usize,
 }
 
+/// Host tool row to close when a background job is cancelled (occupancy + UI).
+#[derive(Debug, Clone)]
+pub struct CancelledJobHost {
+    pub job_id: String,
+    pub conversation_id: String,
+    pub message_id: String,
+    pub tool_call_id: String,
+    /// `"subagent"` or `"terminal"`.
+    pub kind: &'static str,
+    pub agent_instance_id: Option<String>,
+}
+
 /// Result of `job.cancel`: what was cancelled, plus explicit ids the caller is
 /// not allowed to touch (another agent's subtree).
 #[derive(Debug, Clone, Default, Serialize)]
@@ -270,6 +285,9 @@ pub struct JobCancelOutcome {
     pub cancelled: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub denied: Vec<String>,
+    /// Host tool rows to mark failed/cancelled in SQLite + stream (not in tool JSON).
+    #[serde(skip)]
+    pub hosts: Vec<CancelledJobHost>,
 }
 
 #[derive(Debug, Clone)]
@@ -891,6 +909,7 @@ impl JobSupervisor {
             error: None,
             claimed: false,
             cancel,
+            abort: None,
             mailbox: Vec::new(),
             mail_seq: 0,
             last_progress_text: None,
@@ -1012,6 +1031,26 @@ impl JobSupervisor {
         );
         drop(inner);
         self.notify();
+    }
+
+    /// Attach the background worker's abort handle after `tokio::spawn`.
+    /// Cancel takes this and aborts so `WorkerLease` is dropped even if the
+    /// task never observes its `CancellationToken`.
+    pub fn attach_abort(&self, job_id: &str, handle: tokio::task::AbortHandle) {
+        let mut inner = self.inner.lock();
+        let Some(job) = inner.jobs.get_mut(job_id) else {
+            log::warn!("job_supervisor: attach_abort unknown job_id={job_id}");
+            handle.abort();
+            return;
+        };
+        if job.status.is_terminal() {
+            log::info!(
+                "job_supervisor: attach_abort on terminal job_id={job_id}; aborting immediately"
+            );
+            handle.abort();
+            return;
+        }
+        job.abort = Some(handle);
     }
 
     /// Record mid-flight progress mail. Does **not** wake `await`
@@ -1279,9 +1318,43 @@ impl JobSupervisor {
             .chain(cascade.iter())
             .map(|(id, _)| id.clone())
             .collect();
+        let hosts = {
+            let inner = self.inner.lock();
+            cancelled
+                .iter()
+                .filter_map(|id| inner.jobs.get(id).and_then(cancelled_job_host_from_record))
+                .collect::<Vec<_>>()
+        };
+        let aborts: Vec<(String, tokio::task::AbortHandle)> = {
+            let mut inner = self.inner.lock();
+            cancelled
+                .iter()
+                .filter_map(|id| {
+                    let job = inner.jobs.get_mut(id)?;
+                    job.abort.take().map(|h| (id.clone(), h))
+                })
+                .collect()
+        };
         for (id, token) in tokens.iter().chain(cascade.iter()) {
             log::info!("job_supervisor: cancelling job_id={id} conversation_id={conversation_id}");
             token.cancel();
+            // Occupancy must clear even when the spawned task is stuck in a
+            // non-cancellable await (LLM stream / tool). Soft-signal alone left
+            // jobs at `running` after hard-stop unwind timed out — UI kept
+            // showing「后台任务」+「后台执行中」. finish is idempotent if the
+            // task later observes cancel and finishes again.
+            let _ = self.finish(
+                id,
+                JobStatus::Cancelled,
+                None,
+                Some("cancelled".into()),
+            );
+        }
+        for (id, handle) in aborts {
+            log::info!(
+                "job_supervisor: aborting stuck worker job_id={id} conversation_id={conversation_id}"
+            );
+            handle.abort();
         }
         if !denied.is_empty() {
             log::warn!(
@@ -1289,7 +1362,11 @@ impl JobSupervisor {
             );
         }
         self.notify();
-        JobCancelOutcome { cancelled, denied }
+        JobCancelOutcome {
+            cancelled,
+            denied,
+            hosts,
+        }
     }
 
     /// Jobs to cancel on top of `tokens`: cancelling a sub-agent job cancels its
@@ -1345,17 +1422,15 @@ impl JobSupervisor {
         cascade
     }
 
-    pub fn cancel_conversation(&self, conversation_id: &str) -> usize {
-        let n = self
-            .cancel_ids(conversation_id, None, JobCaller::Lead)
-            .cancelled
-            .len();
-        if n > 0 {
+    pub fn cancel_conversation(&self, conversation_id: &str) -> JobCancelOutcome {
+        let outcome = self.cancel_ids(conversation_id, None, JobCaller::Lead);
+        if !outcome.cancelled.is_empty() {
             log::info!(
-                "job_supervisor: cancel_conversation conversation_id={conversation_id} jobs={n}"
+                "job_supervisor: cancel_conversation conversation_id={conversation_id} jobs={}",
+                outcome.cancelled.len()
             );
         }
-        n
+        outcome
     }
 
     /// Claim terminal results and drain leftover mailbox for `await`.
@@ -1655,6 +1730,27 @@ fn running_count_in(inner: &Inner, conversation_id: &str) -> usize {
                 .count()
         })
         .unwrap_or(0)
+}
+
+fn cancelled_job_host_from_record(job: &JobRecord) -> Option<CancelledJobHost> {
+    match &job.kind {
+        JobKind::Subagent(kind) => Some(CancelledJobHost {
+            job_id: job.id.clone(),
+            conversation_id: job.conversation_id.clone(),
+            message_id: kind.message_id.clone(),
+            tool_call_id: kind.tool_call_id.clone(),
+            kind: "subagent",
+            agent_instance_id: Some(kind.agent_instance_id.clone()).filter(|s| !s.trim().is_empty()),
+        }),
+        JobKind::Terminal(kind) => Some(CancelledJobHost {
+            job_id: job.id.clone(),
+            conversation_id: job.conversation_id.clone(),
+            message_id: kind.message_id.clone(),
+            tool_call_id: kind.tool_call_id.clone(),
+            kind: "terminal",
+            agent_instance_id: None,
+        }),
+    }
 }
 
 fn occupancy_items_in(inner: &Inner, conversation_id: &str) -> Vec<BackgroundJobView> {
@@ -2492,9 +2588,65 @@ mod tests {
         let sup = JobSupervisor::new();
         let token = CancellationToken::new();
         let id = sup.register("c1", kind(), token.clone(), "test-run", Vec::new());
-        assert_eq!(sup.cancel_conversation("c1"), 1);
+        let outcome = sup.cancel_conversation("c1");
+        assert_eq!(outcome.cancelled.len(), 1);
+        assert_eq!(outcome.hosts.len(), 1);
+        assert_eq!(outcome.hosts[0].tool_call_id, "tc1");
         assert!(token.is_cancelled());
         assert_eq!(sup.cancel_token(&id).unwrap().is_cancelled(), true);
+        // Cancel must clear occupancy even if the worker never observes the token.
+        assert_eq!(sup.running_count_for_conversation("c1"), 0);
+        assert!(sup.occupancy_items_for_conversation("c1").is_empty());
+        let listed = sup.list("c1", true, JobCaller::Lead);
+        let row = listed.iter().find(|j| j.job_id == id).unwrap();
+        assert_eq!(row.status, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_worker_and_releases_root_slot() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let sup = Arc::new(JobSupervisor::new());
+        let conv = "c-abort-slot";
+        let id = sup.register(conv, kind(), CancellationToken::new(), "run", Vec::new());
+        let held = Arc::new(AtomicBool::new(false));
+        let held2 = held.clone();
+        let sup2 = Arc::clone(&sup);
+        let join = tokio::spawn(async move {
+            let _lease = sup2
+                .acquire_root(conv, 1, &CancellationToken::new())
+                .await
+                .expect("root slot");
+            held2.store(true, Ordering::SeqCst);
+            // Park until abort drops this future (and the lease).
+            std::future::pending::<()>().await;
+        });
+        sup.attach_abort(&id, join.abort_handle());
+        // Wait until the worker holds the only root slot.
+        for _ in 0..200 {
+            if held.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(held.load(Ordering::SeqCst), "worker never acquired root slot");
+        assert_eq!(sup.pool_running_roots(conv), 1);
+
+        let outcome = sup.cancel_conversation(conv);
+        assert_eq!(outcome.cancelled, vec![id.clone()]);
+
+        // Abort should drop the lease so a new acquire can succeed under cap=1.
+        let next = tokio::time::timeout(
+            Duration::from_secs(2),
+            sup.acquire_root(conv, 1, &CancellationToken::new()),
+        )
+        .await
+        .expect("timed out waiting for slot after abort")
+        .expect("root after abort");
+        assert_eq!(sup.pool_running_roots(conv), 1);
+        drop(next);
+        assert_eq!(sup.pool_running_roots(conv), 0);
     }
 
     #[test]

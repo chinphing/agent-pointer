@@ -1753,12 +1753,23 @@ impl AppState {
         }
 
         if cancel_background_jobs {
-            let cancelled_jobs = self.jobs.cancel_conversation(conversation_id);
-            if cancelled_jobs > 0 {
+            let outcome = self.jobs.cancel_conversation(conversation_id);
+            if !outcome.cancelled.is_empty() {
                 log::info!(
-                    "app_state: cancel fan-out background jobs conversation_id={conversation_id} count={cancelled_jobs}"
+                    "app_state: cancel fan-out background jobs conversation_id={conversation_id} count={}",
+                    outcome.cancelled.len()
                 );
             }
+            crate::chat_service::run_subagent_delegation::finalize_cancelled_job_hosts(
+                &outcome.hosts,
+            );
+            // Always publish occupancy (often 0 after cancel_ids finishes jobs)
+            // so the composer「后台任务」bar and host「后台执行中」reconcile even
+            // when the lead stream is already gone (hard-stop / abort timeout).
+            crate::chat_service::run_subagent_delegation::publish_background_jobs(
+                conversation_id,
+                &self.jobs,
+            );
         } else {
             log::info!(
                 "app_state: soft cancel conversation_id={conversation_id} (background jobs kept)"
@@ -1779,7 +1790,7 @@ impl AppState {
             job_ids,
             crate::chat_service::job_supervisor::JobCaller::Lead,
         );
-        let cancelled = outcome.cancelled;
+        let cancelled = outcome.cancelled.clone();
         if !outcome.denied.is_empty() {
             log::warn!(
                 "app_state: cancel_background_jobs ignored foreign ids conversation_id={conversation_id} denied={:?}",
@@ -1790,6 +1801,9 @@ impl AppState {
             log::info!(
                 "app_state: cancel_background_jobs conversation_id={conversation_id} count={} ids={cancelled:?}",
                 cancelled.len()
+            );
+            crate::chat_service::run_subagent_delegation::finalize_cancelled_job_hosts(
+                &outcome.hosts,
             );
             crate::chat_service::run_subagent_delegation::publish_background_jobs(
                 conversation_id,

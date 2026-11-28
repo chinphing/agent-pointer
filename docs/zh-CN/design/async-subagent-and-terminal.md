@@ -87,6 +87,15 @@
 
 P0 起仅 `self` / `explore` 可后台，后放开 `coder`；其它 agentId 传 `background: true` 时工具失败并说明须前台 join。
 
+### `terminal` 超时语义（Local 与容器一致）
+
+| 参数 / 设置 | 含义 |
+|-------------|------|
+| `timeoutMs` / `terminalTimeoutSeconds`（默认 30s） | **空闲**：长时间无 stdout/stderr 才杀 |
+| `maxWallMs` / `terminalMaxWallHours`（默认 24h） | **墙钟**：从启动起的绝对上限 |
+
+容器路径走环境 `spawn` 流式读输出后按上表判定，不再把 `timeoutMs` 当成 envd 的墙钟。`blockUntilMs` 只决定父回合是否等待，不改变上述杀进程规则。
+
 ### `terminal.blockUntilMs`
 
 | 值 | 行为 | 对齐 |

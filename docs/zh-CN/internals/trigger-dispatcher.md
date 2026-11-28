@@ -68,7 +68,7 @@
 2. 最多等 **8s** 等 runner 自行落到终态。
 3. 超时则 **abort** runner 任务并再等最多 **2s** 让 lane permit drop，然后把仍非终态的行标为 `cancelled`。已终态的行不会被覆盖。
 4. 若 abort 后 JoinHandle 仍挂起（常见于 docker `exec` 阻塞在不可中断 wait），按 **run_id** **强制释放** session/global lane 槽位（`force_release_run`），避免 `active=1` 幽灵占坑导致后续消息只排队不执行。
-5. 非 Local 终端把 turn cancel / run abort 桥到 `ExecOptions.cancel_flag`；docker/local 的 `wait_interruptible` 会杀子进程并尽快返回。envd `exec` 用 streaming `Process/Start`，轮询到 `cancel_flag` / 墙钟超时后 `SendSignal SIGKILL`，避免容器内进程跑满 timeout。
+5. 非 Local 终端与 Local 对齐超时语义：`timeoutMs` = 空闲无输出，`maxWall` = 墙钟上限；容器走 `spawn` 流式读输出后按空闲/墙钟 `SendSignal`。turn cancel / run abort 同样杀子进程。一次性 `env.exec` 仍把 `ExecOptions.timeout` 当墙钟（给非 terminal 调用方）。
 
 `POST /api/runs/:id/cancel` 仍只发信号、不等待（外部 Runs API 自己 `wait` / SSE）。
 

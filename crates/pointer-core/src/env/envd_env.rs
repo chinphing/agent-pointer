@@ -469,9 +469,19 @@ impl Environment for EnvdEnv {
                 let (stderr, stderr_truncated) = cap_bytes(state.take_stderr(), cap);
                 let mut status = code;
                 let mut timed_out = timed_out || state.guest_timed_out();
-                if wall_guard.is_some() && (status == 124 || status == 137) {
+                // coreutils timeout → 124；SIGKILL → 137；流被掐断时常只剩 -1。
+                if wall_guard.is_some()
+                    && (status == 124 || status == 137 || (status == -1 && timed_out))
+                {
                     timed_out = true;
                     status = -1;
+                } else if !timed_out
+                    && wall_guard.is_some()
+                    && status == -1
+                    && started.elapsed() >= wall
+                {
+                    // 墙钟杀后 connect 流常先断，end 事件丢失 → exit=-1 且无 timeout 字样。
+                    timed_out = true;
                 }
                 return Ok(ExecOutput {
                     status,
@@ -1056,12 +1066,12 @@ fn pump_process_frames(
                         }
                     }
                 }
+                // stderr 也并进同一路字节流：terminal 空闲计时要看到 stderr，
+                // 否则「只有日志打到 stderr」的长命令会被误判为空闲超时。
                 if let Some(b64) = v.pointer("/event/data/stderr").and_then(|s| s.as_str()) {
                     if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                        let text = String::from_utf8_lossy(&bytes);
-                        let text = text.trim();
-                        if !text.is_empty() {
-                            log::debug!("envd spawn stderr: {text}");
+                        if !bytes.is_empty() && tx.send(bytes).is_err() {
+                            break;
                         }
                     }
                 }

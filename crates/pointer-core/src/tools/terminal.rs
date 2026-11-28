@@ -378,92 +378,23 @@ pub fn run_terminal_command_streaming(
 
     // headless/desktop 档位：命令在环境内执行，不经宿主 shell / PTY。
     // 宿主 spawn 会把命令跑在本机（工作区在沙箱里根本不存在）。
+    // 超时语义与 Local 对齐：timeoutMs = 空闲无输出；maxWall = 墙钟上限。
+    // 旧路径把 timeoutMs 塞进 ExecOptions.timeout（墙钟），静默长命令 30s 就被杀。
     let active_env = crate::env::require_env()?;
     if active_env.kind() != crate::env::EnvKind::Local {
-        let started = std::time::Instant::now();
-        // Bridge turn cancel / per-run abort into ExecOptions.cancel_flag so
-        // docker/envd wait loops can kill the child instead of blocking until
-        // natural exit (which held the session lane after Stop).
-        let cancel_flag = Arc::new(AtomicBool::new(
-            cancel.as_ref().is_some_and(|c| c.is_cancelled())
-                || run_abort.as_ref().is_some_and(|a| a.load(Ordering::SeqCst)),
-        ));
-        let watch_done = Arc::new(AtomicBool::new(false));
-        if !cancel_flag.load(Ordering::SeqCst) {
-            let flag = cancel_flag.clone();
-            let done = watch_done.clone();
-            let token = cancel.clone();
-            let abort = run_abort.clone();
-            thread::spawn(move || {
-                while !done.load(Ordering::SeqCst) && !flag.load(Ordering::SeqCst) {
-                    if token.as_ref().is_some_and(|c| c.is_cancelled())
-                        || abort.as_ref().is_some_and(|a| a.load(Ordering::SeqCst))
-                    {
-                        flag.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(25));
-                }
-            });
-        }
-        // Same session / terminalEnvOverrides as Local — via docker `-e` overlays only
-        // (must not copy host process env into the guest).
-        let env_file_paths = resolve_terminal_env_files(&args, Some(cwd.as_path()))?;
-        let paths: Vec<PathBuf> = env_file_paths.iter().map(PathBuf::from).collect();
-        let overlays = sandbox_terminal_env_overlays(&paths, session_user_id);
-        let opts = crate::env::ExecOptions {
-            cwd: Some(cwd.clone()),
-            env: overlays,
-            stdin: args
-                .get("stdin")
-                .and_then(|v| v.as_str())
-                .map(|s| s.as_bytes().to_vec()),
-            timeout: Some(Duration::from_millis(timeout_ms.max(1))),
-            max_output_bytes: Some(max_output_bytes),
-            cancel_flag: Some(cancel_flag.clone()),
-            ..Default::default()
-        };
-        let argv = vec![
-            "/bin/sh".to_string(),
-            "-lc".to_string(),
-            command.to_string(),
-        ];
-        let out = active_env.exec(&argv, opts);
-        watch_done.store(true, Ordering::SeqCst);
-        let out = out?;
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        if !stdout.is_empty() {
-            on_output(&stdout);
-        }
-        if !stderr.is_empty() {
-            on_output(&stderr);
-        }
-        let cancelled = out.cancelled || cancel.as_ref().is_some_and(|c| c.is_cancelled());
-        let run_aborted = run_abort
-            .as_ref()
-            .is_some_and(|a| a.load(Ordering::SeqCst));
-        let duration_ms = started.elapsed().as_millis() as u64;
-        return Ok(TerminalStreamingResult {
-            exit_code: Some(out.status),
-            success: out.status == 0 && !out.timed_out && !cancelled && !run_aborted,
-            timed_out: out.timed_out,
-            cancelled,
-            run_aborted,
-            elevation_denied: false,
-            needs_input_likely: false,
-            input_hint: None,
-            input_class: InputClass::Normal,
-            agent_retry_forbidden: false,
-            user_input_provided: false,
-            input_dismissed: false,
-            waited_for_input_ms: 0,
-            duration_ms,
-            stdout,
-            stderr,
-            stdout_truncated: out.stdout_truncated,
-            stderr_truncated: out.stderr_truncated,
-        });
+        return run_sandbox_terminal_streaming(
+            active_env.as_ref(),
+            command,
+            &cwd,
+            &args,
+            session_user_id,
+            timeout_ms,
+            wall_cap_ms,
+            max_output_bytes,
+            cancel,
+            run_abort,
+            on_output,
+        );
     }
 
     let wait_for_input_ms = args
@@ -1344,6 +1275,192 @@ pub(crate) fn truncate_output(bytes: &[u8], max_bytes: usize) -> (String, bool) 
         bytes.len().saturating_sub(start)
     );
     (format!("{MARKER}{tail}"), true)
+}
+
+/// Sandbox terminal with Local-aligned timeouts: idle `timeout_ms`, wall `wall_cap_ms`.
+fn run_sandbox_terminal_streaming(
+    env: &dyn crate::env::Environment,
+    command: &str,
+    cwd: &Path,
+    args: &serde_json::Value,
+    session_user_id: Option<&str>,
+    timeout_ms: u64,
+    wall_cap_ms: u64,
+    max_output_bytes: usize,
+    cancel: Option<CancellationToken>,
+    run_abort: Option<Arc<AtomicBool>>,
+    on_output: impl Fn(&str) + Send,
+) -> Result<TerminalStreamingResult> {
+    let started = Instant::now();
+    let cancel_flag = Arc::new(AtomicBool::new(
+        cancel.as_ref().is_some_and(|c| c.is_cancelled())
+            || run_abort.as_ref().is_some_and(|a| a.load(Ordering::SeqCst)),
+    ));
+    let watch_done = Arc::new(AtomicBool::new(false));
+    if !cancel_flag.load(Ordering::SeqCst) {
+        let flag = cancel_flag.clone();
+        let done = watch_done.clone();
+        let token = cancel.clone();
+        let abort = run_abort.clone();
+        thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) && !flag.load(Ordering::SeqCst) {
+                if token.as_ref().is_some_and(|c| c.is_cancelled())
+                    || abort.as_ref().is_some_and(|a| a.load(Ordering::SeqCst))
+                {
+                    flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+    }
+
+    let env_file_paths = resolve_terminal_env_files(args, Some(cwd))?;
+    let paths: Vec<PathBuf> = env_file_paths.iter().map(PathBuf::from).collect();
+    let overlays = sandbox_terminal_env_overlays(&paths, session_user_id);
+    let spawn_env: Vec<(String, String)> = overlays.into_iter().collect();
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-lc".to_string(),
+        command.to_string(),
+    ];
+    let mut child = env.spawn(
+        &argv,
+        crate::env::SpawnOptions {
+            cwd: Some(cwd.to_path_buf()),
+            env: spawn_env,
+        },
+    )?;
+
+    if let Some(stdin) = args.get("stdin").and_then(|v| v.as_str()) {
+        if !stdin.is_empty() {
+            let mut data = stdin.as_bytes().to_vec();
+            if !data.ends_with(b"\n") {
+                data.push(b'\n');
+            }
+            if let Err(e) = child.write_all(&data) {
+                warn!("sandbox terminal: stdin write failed: {e:#}");
+            }
+        }
+    }
+    if let Err(e) = child.close_stdin() {
+        // One-shot commands still run without CloseStdin on some shims.
+        warn!("sandbox terminal: close_stdin failed: {e:#}");
+    }
+
+    let mut reader = child.reader()?;
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut last_output_at = started;
+    let mut out_buf = Vec::new();
+    let mut timed_out = false;
+    let mut idle_timed_out = false;
+    let mut cancelled = false;
+    let mut run_aborted = false;
+    let exit_code;
+
+    loop {
+        while let Ok(chunk) = rx.try_recv() {
+            if chunk.is_empty() {
+                continue;
+            }
+            last_output_at = Instant::now();
+            let text = String::from_utf8_lossy(&chunk);
+            on_output(&text);
+            out_buf.extend_from_slice(&chunk);
+            if out_buf.len() > max_output_bytes.saturating_mul(2) {
+                // Keep a bounded working buffer; final truncate still applies.
+                let drop = out_buf.len() - max_output_bytes;
+                out_buf.drain(..drop);
+            }
+        }
+
+        if let Some(code) = child.try_wait()? {
+            while let Ok(chunk) = rx.try_recv() {
+                if !chunk.is_empty() {
+                    let text = String::from_utf8_lossy(&chunk);
+                    on_output(&text);
+                    out_buf.extend_from_slice(&chunk);
+                }
+            }
+            exit_code = code;
+            break;
+        }
+
+        if cancel_flag.load(Ordering::SeqCst) {
+            cancelled = cancel.as_ref().is_some_and(|c| c.is_cancelled());
+            run_aborted = run_abort
+                .as_ref()
+                .is_some_and(|a| a.load(Ordering::SeqCst))
+                && !cancelled;
+            let _ = child.kill();
+            exit_code = child.wait().unwrap_or(-1);
+            on_output("\n进程已因会话取消被终止\n");
+            break;
+        }
+
+        if started.elapsed() >= Duration::from_millis(wall_cap_ms) {
+            timed_out = true;
+            let _ = child.kill();
+            exit_code = child.wait().unwrap_or(-1);
+            on_output("\n进程已超时（达到墙钟上限），已终止执行\n");
+            break;
+        }
+
+        if last_output_at.elapsed() >= Duration::from_millis(timeout_ms.max(1)) {
+            timed_out = true;
+            idle_timed_out = true;
+            let _ = child.kill();
+            exit_code = child.wait().unwrap_or(-1);
+            on_output("\n进程已超时（长时间无输出），已终止执行\n");
+            break;
+        }
+
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    watch_done.store(true, Ordering::SeqCst);
+    let (stdout, stdout_truncated) = truncate_output(&out_buf, max_output_bytes);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if timed_out {
+        info!(
+            "sandbox terminal: timed_out idle={idle_timed_out} duration_ms={duration_ms} timeout_ms={timeout_ms} wall_cap_ms={wall_cap_ms}"
+        );
+    }
+    Ok(TerminalStreamingResult {
+        exit_code: Some(exit_code),
+        success: exit_code == 0 && !timed_out && !cancelled && !run_aborted,
+        timed_out,
+        cancelled,
+        run_aborted,
+        elevation_denied: false,
+        needs_input_likely: false,
+        input_hint: None,
+        input_class: InputClass::Normal,
+        agent_retry_forbidden: false,
+        user_input_provided: false,
+        input_dismissed: false,
+        waited_for_input_ms: 0,
+        duration_ms,
+        stdout,
+        stderr: String::new(),
+        stdout_truncated,
+        stderr_truncated: false,
+    })
 }
 
 /// Host-injected identity. Agent `terminal` must not mention this name in

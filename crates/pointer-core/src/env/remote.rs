@@ -393,6 +393,21 @@ impl Environment for RemoteEnv {
 
     fn exec(&self, argv: &[String], opts: ExecOptions) -> Result<ExecOutput> {
         super::run_blocking(|| {
+        if opts
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return Ok(ExecOutput {
+                status: -1,
+                stdout: Vec::new(),
+                stderr: b"cancelled before exec".to_vec(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                timed_out: false,
+                cancelled: true,
+            });
+        }
         if argv.is_empty() {
             bail!("exec: empty argv");
         }
@@ -490,6 +505,7 @@ impl Environment for RemoteEnv {
                     stdout_truncated: false,
                     stderr_truncated: false,
                     timed_out: true,
+                    cancelled: false,
                 });
             }
             Err(e) => return Err(anyhow!("envd exec request failed: {e}")),
@@ -513,6 +529,7 @@ impl Environment for RemoteEnv {
             stdout_truncated,
             stderr_truncated,
             timed_out,
+            cancelled: false,
         })
         })
     }

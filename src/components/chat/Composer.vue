@@ -1968,7 +1968,7 @@ onUnmounted(() => {
             </div>
 
             <button
-              v-if="generating || chat.hasBackgroundJobs(chat.current?.id ?? '')"
+              v-if="generating || chat.isConversationQueued(chat.current?.id ?? '') || chat.hasBackgroundJobs(chat.current?.id ?? '')"
               class="h-9 w-9 shrink-0 rounded-xl bg-danger/20 hover:bg-danger/30 text-danger flex items-center justify-center cursor-pointer transition md:h-10 md:w-10"
               @click="chat.stop()"
               :title="t('chat.stopTurn')"

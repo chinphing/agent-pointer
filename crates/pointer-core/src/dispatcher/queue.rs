@@ -9,6 +9,7 @@
 //! do not hold global slots while waiting for a session slot (or vice versa).
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -36,6 +37,9 @@ pub struct LaneQueueView {
     pub active: usize,
     pub waiting: usize,
     pub max_concurrent: usize,
+    /// Runs currently holding a slot (not just a count — used to tell running vs queued).
+    #[serde(default)]
+    pub active_runs: Vec<QueueWaiterView>,
     pub waiters: Vec<QueueWaiterView>,
 }
 
@@ -120,6 +124,8 @@ struct QueuedEntry {
     cancel: CancellationToken,
     waker: tokio::sync::oneshot::Sender<()>,
     meta: QueueWaitMeta,
+    /// Shared with the eventual [`LaneSlotGuard`] so force-release is idempotent.
+    force_released: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -129,9 +135,14 @@ struct QueueWaitMeta {
     trigger_source: TriggerSource,
 }
 
+struct ActiveHolder {
+    meta: QueueWaitMeta,
+    force_released: Arc<AtomicBool>,
+}
+
 struct LaneState {
     max_concurrent: usize,
-    active: usize,
+    holders: Vec<ActiveHolder>,
     queue: VecDeque<QueuedEntry>,
 }
 
@@ -139,9 +150,13 @@ impl LaneState {
     fn new(max_concurrent: usize) -> Self {
         Self {
             max_concurrent: max_concurrent.max(1),
-            active: 0,
+            holders: Vec::new(),
             queue: VecDeque::new(),
         }
+    }
+
+    fn active(&self) -> usize {
+        self.holders.len()
     }
 }
 
@@ -151,15 +166,22 @@ struct LaneRegistryInner {
     cron_max: Mutex<usize>,
 }
 
-/// RAII slot in one lane; drop decrements active and pumps the lane queue.
+/// RAII slot in one lane; drop releases this run's holder and pumps the lane.
 struct LaneSlotGuard {
     lane: String,
+    run_id: String,
+    force_released: Arc<AtomicBool>,
     registry: Arc<LaneRegistryInner>,
 }
 
 impl Drop for LaneSlotGuard {
     fn drop(&mut self) {
-        self.registry.release_and_pump(&self.lane);
+        // Already force-released (abort timeout) — do not double-decrement.
+        if self.force_released.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.registry
+            .release_run_and_pump(&self.lane, &self.run_id, /*mark_released*/ false);
     }
 }
 
@@ -254,9 +276,31 @@ impl RunQueue {
         })
     }
 
+    /// Force-release every lane slot held by `run_id` (session + global).
+    ///
+    /// Used when cancel abort times out and the runner task cannot drop its
+    /// [`Permit`]. Idempotent with a later real `Drop`.
+    pub fn force_release_run(&self, run_id: &str) {
+        let run_id = run_id.trim();
+        if run_id.is_empty() {
+            return;
+        }
+        self.inner.force_release_run(run_id);
+    }
+
+    /// Run ids currently holding any lane slot (observability / reconcile).
+    pub fn active_run_ids(&self) -> Vec<String> {
+        self.inner.active_run_ids()
+    }
+
     /// Runs currently holding any lane slot (session + global counted separately).
     pub fn active_count(&self) -> usize {
-        self.inner.lanes.lock().values().map(|s| s.active).sum()
+        self.inner
+            .lanes
+            .lock()
+            .values()
+            .map(|s| s.active())
+            .sum()
     }
 
     /// Runs waiting on any lane queue.
@@ -283,9 +327,9 @@ impl RunQueue {
     pub fn session_has_activity(&self, conversation_id: &str) -> bool {
         let lane = resolve_session_lane(conversation_id);
         let lanes = self.inner.lanes.lock();
-        lanes
-            .get(&lane)
-            .is_some_and(|s| s.active > 0 || s.queue.iter().any(|e| !e.cancel.is_cancelled()))
+        lanes.get(&lane).is_some_and(|s| {
+            s.active() > 0 || s.queue.iter().any(|e| !e.cancel.is_cancelled())
+        })
     }
 
     /// Active runs in `global:cron`.
@@ -335,7 +379,11 @@ impl LaneRegistryInner {
     }
 
     fn lane_active(&self, lane: &str) -> usize {
-        self.lanes.lock().get(lane).map(|s| s.active).unwrap_or(0)
+        self.lanes
+            .lock()
+            .get(lane)
+            .map(|s| s.active())
+            .unwrap_or(0)
     }
 
     fn lane_waiting(&self, lane: &str) -> usize {
@@ -344,6 +392,29 @@ impl LaneRegistryInner {
             .get(lane)
             .map(|s| s.queue.len())
             .unwrap_or(0)
+    }
+
+    fn active_run_ids(&self) -> Vec<String> {
+        let lanes = self.lanes.lock();
+        let mut ids: Vec<String> = lanes
+            .values()
+            .flat_map(|s| s.holders.iter().map(|h| h.meta.run_id.clone()))
+            .filter(|id| !id.is_empty())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    fn force_release_run(&self, run_id: &str) {
+        let lane_names: Vec<String> = {
+            let lanes = self.lanes.lock();
+            lanes.keys().cloned().collect()
+        };
+        for lane in lane_names {
+            self.release_run_and_pump(&lane, run_id, /*mark_released*/ true);
+        }
+        log::warn!("run_queue: force-released lane slots for run_id={run_id}");
     }
 
     fn snapshot(&self) -> QueueLanesSnapshot {
@@ -361,7 +432,7 @@ impl LaneRegistryInner {
             .filter(|k| k.starts_with("session:"))
             .filter(|k| {
                 let s = &lanes[*k];
-                s.active > 0 || s.queue.iter().any(|e| !e.cancel.is_cancelled())
+                s.active() > 0 || s.queue.iter().any(|e| !e.cancel.is_cancelled())
             })
             .cloned()
             .collect();
@@ -388,9 +459,15 @@ impl LaneRegistryInner {
                 active: 0,
                 waiting: 0,
                 max_concurrent,
+                active_runs: Vec::new(),
                 waiters: Vec::new(),
             };
         };
+        let active_runs: Vec<QueueWaiterView> = state
+            .holders
+            .iter()
+            .map(|h| QueueWaiterView::from(&h.meta))
+            .collect();
         let waiters: Vec<QueueWaiterView> = state
             .queue
             .iter()
@@ -399,9 +476,10 @@ impl LaneRegistryInner {
             .collect();
         LaneQueueView {
             lane: lane.to_string(),
-            active: state.active,
+            active: state.active(),
             waiting: waiters.len(),
             max_concurrent,
+            active_runs,
             waiters,
         }
     }
@@ -416,6 +494,7 @@ impl LaneRegistryInner {
             return Err(QueueError::Cancelled);
         }
 
+        let force_released = Arc::new(AtomicBool::new(false));
         let (tx, rx) = tokio::sync::oneshot::channel();
         let need_wait = {
             let mut lanes = self.lanes.lock();
@@ -424,14 +503,18 @@ impl LaneRegistryInner {
                 .entry(lane.to_string())
                 .or_insert_with(|| LaneState::new(max));
             state.max_concurrent = max;
-            if state.active < state.max_concurrent {
-                state.active += 1;
+            if state.active() < state.max_concurrent {
+                state.holders.push(ActiveHolder {
+                    meta: meta.clone(),
+                    force_released: force_released.clone(),
+                });
                 false
             } else {
                 state.queue.push_back(QueuedEntry {
                     cancel: cancel.clone(),
                     waker: tx,
-                    meta,
+                    meta: meta.clone(),
+                    force_released: force_released.clone(),
                 });
                 true
             }
@@ -440,6 +523,8 @@ impl LaneRegistryInner {
         if !need_wait {
             return Ok(LaneSlotGuard {
                 lane: lane.to_string(),
+                run_id: meta.run_id,
+                force_released,
                 registry: Arc::clone(self),
             });
         }
@@ -454,6 +539,8 @@ impl LaneRegistryInner {
                 Ok(()) => {
                     return Ok(LaneSlotGuard {
                         lane: lane.to_string(),
+                        run_id: meta.run_id,
+                        force_released,
                         registry: Arc::clone(self),
                     });
                 }
@@ -462,13 +549,26 @@ impl LaneRegistryInner {
         }
     }
 
-    fn release_and_pump(&self, lane: &str) {
+    /// Remove one holder for `run_id` from `lane` and wake the next waiter.
+    ///
+    /// When `mark_released` is true (force path), set the holder's flag so a
+    /// later `Drop` is a no-op.
+    fn release_run_and_pump(&self, lane: &str, run_id: &str, mark_released: bool) {
         {
             let mut lanes = self.lanes.lock();
-            if let Some(state) = lanes.get_mut(lane) {
-                if state.active > 0 {
-                    state.active -= 1;
-                }
+            let Some(state) = lanes.get_mut(lane) else {
+                return;
+            };
+            let Some(idx) = state
+                .holders
+                .iter()
+                .position(|h| h.meta.run_id == run_id)
+            else {
+                return;
+            };
+            let holder = state.holders.remove(idx);
+            if mark_released {
+                holder.force_released.store(true, Ordering::SeqCst);
             }
         }
         self.pump_lane(lane);
@@ -481,7 +581,7 @@ impl LaneRegistryInner {
                 let Some(state) = lanes.get_mut(lane) else {
                     return;
                 };
-                if state.active >= state.max_concurrent || state.queue.is_empty() {
+                if state.active() >= state.max_concurrent || state.queue.is_empty() {
                     return;
                 }
                 let mut next = None;
@@ -495,15 +595,17 @@ impl LaneRegistryInner {
                 let Some(entry) = next else {
                     return;
                 };
-                state.active += 1;
+                state.holders.push(ActiveHolder {
+                    meta: entry.meta,
+                    force_released: entry.force_released,
+                });
                 entry.waker
             };
             if waker.send(()).is_err() {
+                // Waiter gone — undo the holder we just pushed (last for this lane).
                 let mut lanes = self.lanes.lock();
                 if let Some(state) = lanes.get_mut(lane) {
-                    if state.active > 0 {
-                        state.active -= 1;
-                    }
+                    let _ = state.holders.pop();
                 }
                 continue;
             }
@@ -544,7 +646,7 @@ mod tests {
 
     fn req(lane: &str, source: TriggerSource) -> TriggerRequest {
         TriggerRequest {
-            run_id: None,
+            run_id: Some(format!("run-{lane}-{}", uuid::Uuid::new_v4())),
             idempotency_key: None,
             conversation_id: Some(lane.to_string()),
             trigger_source: source,
@@ -660,5 +762,53 @@ mod tests {
         drop(p1);
         let p2 = h.await.unwrap().unwrap();
         drop(p2);
+    }
+
+    #[tokio::test]
+    async fn force_release_run_frees_session_lane_for_waiter() {
+        let q = RunQueue::new(4);
+        let mut r1 = req("L", TriggerSource::Ipc);
+        r1.run_id = Some("stuck-run".into());
+        let p1 = q
+            .acquire(r1, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(q.session_has_activity("L"), true);
+
+        let q2 = q.clone();
+        let h = tokio::spawn(async move {
+            q2.acquire(req("L", TriggerSource::Ipc), CancellationToken::new())
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!h.is_finished());
+
+        // Simulate abort timeout: force-release without dropping Permit.
+        q.force_release_run("stuck-run");
+        let p2 = h.await.unwrap().unwrap();
+        assert!(q.snapshot().lanes.iter().any(|l| {
+            l.lane == "session:L" && l.active_runs.iter().any(|r| r.run_id != "stuck-run")
+        }));
+        // Real Drop after force-release must not double-free / panic.
+        drop(p1);
+        drop(p2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_lists_active_runs_by_id() {
+        let q = RunQueue::new(4);
+        let mut r = req("snap", TriggerSource::Ipc);
+        r.run_id = Some("active-1".into());
+        let p = q.acquire(r, CancellationToken::new()).await.unwrap();
+        let snap = q.snapshot();
+        let session = snap
+            .lanes
+            .iter()
+            .find(|l| l.lane == "session:snap")
+            .expect("session lane");
+        assert_eq!(session.active, 1);
+        assert_eq!(session.active_runs.len(), 1);
+        assert_eq!(session.active_runs[0].run_id, "active-1");
+        drop(p);
     }
 }

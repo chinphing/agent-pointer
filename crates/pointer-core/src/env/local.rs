@@ -3,12 +3,12 @@
 //! 这一层是**唯一**允许直接碰 `std::fs` / `Command::new` 的地方（设计文档 §4.4 验收）。
 
 use anyhow::{anyhow, Context, Result};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{
     Capabilities, ChildHandle, DirEntry, EnvKind, Environment, ExecOptions, ExecOutput,
@@ -144,9 +144,30 @@ impl LocalEnv {
         if self.path_map.is_host_passthrough() {
             return Vec::new();
         }
+        let pycache = self.home_root.join(".cache").join("pycache");
+        if let Err(err) = std::fs::create_dir_all(&pycache) {
+            log::warn!(
+                "local env: ensure PYTHONPYCACHEPREFIX {}: {err}",
+                pycache.display()
+            );
+        }
+        let skills = self.home_root.join(".pointer").join("skills");
+        let org = skills.join("org");
+        let user = skills.join("user");
+        for dir in [&org, &user] {
+            if let Err(err) = std::fs::create_dir_all(dir) {
+                log::warn!("local env: ensure skill dir {}: {err}", dir.display());
+            }
+        }
         vec![
             ("HOME".into(), self.home_root.display().to_string()),
             ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            (
+                "PYTHONPYCACHEPREFIX".into(),
+                pycache.display().to_string(),
+            ),
+            ("SKILL_DIR".into(), org.display().to_string()),
+            ("SKILL_USER_DIR".into(), user.display().to_string()),
         ]
     }
 }
@@ -332,11 +353,11 @@ impl Environment for LocalEnv {
         let out_handle = child
             .stdout
             .take()
-            .map(|pipe| std::thread::spawn(move || copy_limited(pipe, cap)));
+            .map(|pipe| std::thread::spawn(move || super::process::copy_limited(pipe, cap)));
         let err_handle = child
             .stderr
             .take()
-            .map(|pipe| std::thread::spawn(move || copy_limited(pipe, cap)));
+            .map(|pipe| std::thread::spawn(move || super::process::copy_limited(pipe, cap)));
         let stdin_handle = match (opts.stdin.clone(), child.stdin.take()) {
             (Some(data), Some(mut pipe)) => Some(std::thread::spawn(move || {
                 let _ = pipe.write_all(&data);
@@ -344,7 +365,11 @@ impl Environment for LocalEnv {
             _ => None,
         };
 
-        let (status, timed_out) = wait_with_timeout(&mut child, opts.timeout)?;
+        let (status, timed_out, cancelled) = super::process::wait_interruptible(
+            &mut child,
+            opts.timeout,
+            opts.cancel_flag.as_deref(),
+        )?;
         if let Some(handle) = stdin_handle {
             let _ = handle.join();
         }
@@ -357,6 +382,7 @@ impl Environment for LocalEnv {
             stdout_truncated,
             stderr_truncated,
             timed_out,
+            cancelled,
         })
     }
 
@@ -722,58 +748,6 @@ fn macos_profile(home: &Path, data: &Path, workspace: &Path) -> String {
     )
 }
 
-/// 读到上限就停，但继续把剩余字节读掉丢弃，避免子进程阻塞在写管道上。
-fn copy_limited<R: Read>(mut reader: R, cap: Option<usize>) -> (Vec<u8>, bool) {
-    let Some(cap) = cap else {
-        let mut buf = Vec::new();
-        let _ = reader.read_to_end(&mut buf);
-        return (buf, false);
-    };
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 16 * 1024];
-    let mut truncated = false;
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() < cap {
-                    let take = n.min(cap - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    (buf, truncated)
-}
-
-fn wait_with_timeout(
-    child: &mut std::process::Child,
-    timeout: Option<Duration>,
-) -> Result<(i32, bool)> {
-    let Some(limit) = timeout else {
-        let status = child.wait().context("等待命令结束失败")?;
-        return Ok((status.code().unwrap_or(-1), false));
-    };
-    let started = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().context("等待命令结束失败")? {
-            return Ok((status.code().unwrap_or(-1), false));
-        }
-        if started.elapsed() >= limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok((-1, true));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -907,6 +881,33 @@ mod tests {
         assert!(out.timed_out, "预期超时终止: {out:?}");
         assert_eq!(out.status, -1);
         assert!(!out.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_cancel_flag_kills_command() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_set = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            flag_set.store(true, Ordering::SeqCst);
+        });
+        let out = env
+            .exec(
+                &["sh".into(), "-c".into(), "sleep 5".into()],
+                ExecOptions::new()
+                    .with_timeout(Duration::from_secs(10))
+                    .with_cancel_flag(flag),
+            )
+            .expect("exec");
+        assert!(out.cancelled, "expected cooperative cancel: {out:?}");
+        assert!(!out.timed_out);
+        assert_eq!(out.status, -1);
     }
 
     #[cfg(unix)]

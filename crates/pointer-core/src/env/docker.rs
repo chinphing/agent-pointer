@@ -152,7 +152,7 @@ impl DockerSpec {
 /// v8 → v9：镜像改成分层构建（base → headless → desktop），desktop 档位镜像名
 ///   `pointer-sandbox-desktop:latest`，内容变了但名字没变，必须靠版本号让旧容器重建。
 /// v9 → v10：文件 IO 改走容器内 envd（挂载二进制 + 映射 49983），与 RemoteEnv 共用客户端。
-const SPEC_VERSION: u32 = 11; // system skills :ro overlay on /home/pointer/.pointer/skills/system
+const SPEC_VERSION: u32 = 14; // admin sessions: all skill overlays writable
 
 /// 构造 `docker run` 参数。
 ///
@@ -199,6 +199,14 @@ fn run_args(
             args.push(format!("POINTER_VNC_PASSWORD={password}"));
         }
     }
+    // Skill trees under system/org are :ro — keep Python bytecode off those mounts.
+    args.push("-e".into());
+    args.push("PYTHONPYCACHEPREFIX=/home/pointer/.cache/pycache".into());
+    // Same layout as terminal `apply_skill_dir_env` (guest paths).
+    args.push("-e".into());
+    args.push("SKILL_DIR=/home/pointer/.pointer/skills/org".into());
+    args.push("-e".into());
+    args.push("SKILL_USER_DIR=/home/pointer/.pointer/skills/user".into());
     if let Some(cpus) = spec.cpus {
         args.push("--cpus".into());
         args.push(format!("{cpus}"));
@@ -724,26 +732,40 @@ impl DockerEnv {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = cmd.spawn().context("docker exec 启动失败")?;
-        if let Some(input) = &opts.stdin {
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(input)?;
-            }
+        let cap = opts.max_output_bytes;
+        let out_handle = child
+            .stdout
+            .take()
+            .map(|pipe| std::thread::spawn(move || super::process::copy_limited(pipe, cap)));
+        let err_handle = child
+            .stderr
+            .take()
+            .map(|pipe| std::thread::spawn(move || super::process::copy_limited(pipe, cap)));
+        let stdin_handle = match (opts.stdin.clone(), child.stdin.take()) {
+            (Some(data), Some(mut pipe)) => Some(std::thread::spawn(move || {
+                let _ = pipe.write_all(&data);
+            })),
+            _ => None,
+        };
+
+        let (status, timed_out, cancelled) = super::process::wait_interruptible(
+            &mut child,
+            opts.timeout,
+            opts.cancel_flag.as_deref(),
+        )?;
+        if let Some(handle) = stdin_handle {
+            let _ = handle.join();
         }
-        let out = child.wait_with_output()?;
-        let limit = opts.max_output_bytes.unwrap_or(usize::MAX);
-        let mut stdout = out.stdout;
-        let mut stderr = out.stderr;
-        let stdout_truncated = stdout.len() > limit;
-        let stderr_truncated = stderr.len() > limit;
-        stdout.truncate(limit);
-        stderr.truncate(limit);
+        let (stdout, stdout_truncated) = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+        let (stderr, stderr_truncated) = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
         Ok(ExecOutput {
-            status: out.status.code().unwrap_or(-1),
+            status,
             stdout,
             stderr,
             stdout_truncated,
             stderr_truncated,
-            timed_out: false,
+            timed_out,
+            cancelled,
         })
     }
 }
@@ -789,18 +811,10 @@ impl Environment for DockerEnv {
     }
 
     fn exec(&self, argv: &[String], opts: ExecOptions) -> Result<ExecOutput> {
-        let started = Instant::now();
-        let out = self.exec_docker(argv, &opts)?;
-        if let Some(timeout) = opts.timeout {
-            if started.elapsed() > timeout {
-                return Ok(ExecOutput {
-                    timed_out: true,
-                    status: -1,
-                    ..out
-                });
-            }
-        }
-        Ok(out)
+        // Timeout / cancel are enforced inside `exec_docker` via interruptible wait
+        // (killing `docker exec` stops the guest process). Post-hoc elapsed checks
+        // used to leave a stuck child holding the host thread until natural exit.
+        self.exec_docker(argv, &opts)
     }
 
     fn spawn(&self, argv: &[String], opts: SpawnOptions) -> Result<Box<dyn ChildHandle>> {

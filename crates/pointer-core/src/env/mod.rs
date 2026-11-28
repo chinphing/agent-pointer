@@ -187,6 +187,9 @@ pub struct ExecOptions {
     pub timeout: Option<Duration>,
     /// 每条流的字节上限；超出部分丢弃并置 `*_truncated`。
     pub max_output_bytes: Option<usize>,
+    /// Cooperative cancel for blocking exec (docker / local wait loops).
+    /// When set and true, the child is killed and `timed_out`/`cancelled` semantics apply.
+    pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ExecOptions {
@@ -223,6 +226,14 @@ impl ExecOptions {
         self.max_output_bytes = Some(max);
         self
     }
+
+    pub fn with_cancel_flag(
+        mut self,
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.cancel_flag = Some(flag);
+        self
+    }
 }
 
 /// exec 结果。`status` 在无退出码（被信号杀死 / 超时终止）时为 `-1`。
@@ -235,6 +246,8 @@ pub struct ExecOutput {
     pub stderr_truncated: bool,
     /// 超时被终止（此时 `status == -1`，已捕获的输出保留）。
     pub timed_out: bool,
+    /// Cooperative cancel (`cancel_flag`) killed the child.
+    pub cancelled: bool,
 }
 
 impl ExecOutput {

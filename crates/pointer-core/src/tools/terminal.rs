@@ -381,6 +381,31 @@ pub fn run_terminal_command_streaming(
     let active_env = crate::env::require_env()?;
     if active_env.kind() != crate::env::EnvKind::Local {
         let started = std::time::Instant::now();
+        // Bridge turn cancel / per-run abort into ExecOptions.cancel_flag so
+        // docker/envd wait loops can kill the child instead of blocking until
+        // natural exit (which held the session lane after Stop).
+        let cancel_flag = Arc::new(AtomicBool::new(
+            cancel.as_ref().is_some_and(|c| c.is_cancelled())
+                || run_abort.as_ref().is_some_and(|a| a.load(Ordering::SeqCst)),
+        ));
+        let watch_done = Arc::new(AtomicBool::new(false));
+        if !cancel_flag.load(Ordering::SeqCst) {
+            let flag = cancel_flag.clone();
+            let done = watch_done.clone();
+            let token = cancel.clone();
+            let abort = run_abort.clone();
+            thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) && !flag.load(Ordering::SeqCst) {
+                    if token.as_ref().is_some_and(|c| c.is_cancelled())
+                        || abort.as_ref().is_some_and(|a| a.load(Ordering::SeqCst))
+                    {
+                        flag.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            });
+        }
         let opts = crate::env::ExecOptions {
             cwd: Some(cwd.clone()),
             stdin: args
@@ -389,6 +414,7 @@ pub fn run_terminal_command_streaming(
                 .map(|s| s.as_bytes().to_vec()),
             timeout: Some(Duration::from_millis(timeout_ms.max(1))),
             max_output_bytes: Some(max_output_bytes),
+            cancel_flag: Some(cancel_flag.clone()),
             ..Default::default()
         };
         let argv = vec![
@@ -396,7 +422,9 @@ pub fn run_terminal_command_streaming(
             "-lc".to_string(),
             command.to_string(),
         ];
-        let out = active_env.exec(&argv, opts)?;
+        let out = active_env.exec(&argv, opts);
+        watch_done.store(true, Ordering::SeqCst);
+        let out = out?;
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         if !stdout.is_empty() {
@@ -405,13 +433,17 @@ pub fn run_terminal_command_streaming(
         if !stderr.is_empty() {
             on_output(&stderr);
         }
+        let cancelled = out.cancelled || cancel.as_ref().is_some_and(|c| c.is_cancelled());
+        let run_aborted = run_abort
+            .as_ref()
+            .is_some_and(|a| a.load(Ordering::SeqCst));
         let duration_ms = started.elapsed().as_millis() as u64;
         return Ok(TerminalStreamingResult {
             exit_code: Some(out.status),
-            success: out.status == 0 && !out.timed_out,
+            success: out.status == 0 && !out.timed_out && !cancelled && !run_aborted,
             timed_out: out.timed_out,
-            cancelled: false,
-            run_aborted: false,
+            cancelled,
+            run_aborted,
             elevation_denied: false,
             needs_input_likely: false,
             input_hint: None,

@@ -9,7 +9,12 @@
 //! 届时这些编排会整体下沉，本模块是那个替换点。
 
 use std::ffi::OsStr;
+use std::io::Read;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -80,3 +85,69 @@ pub fn kill_group(pid: u32) {
 
 #[cfg(not(unix))]
 pub fn kill_group(_pid: u32) {}
+
+/// Read until EOF, keeping at most `cap` bytes (remainder discarded so the child
+/// cannot block forever on a full pipe).
+pub fn copy_limited<R: Read>(mut reader: R, cap: Option<usize>) -> (Vec<u8>, bool) {
+    let Some(cap) = cap else {
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        return (buf, false);
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (buf, truncated)
+}
+
+/// Wait for a child with optional wall timeout and cooperative cancel.
+///
+/// Returns `(exit_code, timed_out, cancelled)`. On timeout/cancel the process
+/// tree is killed and `exit_code` is `-1`.
+pub fn wait_interruptible(
+    child: &mut std::process::Child,
+    timeout: Option<Duration>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(i32, bool, bool)> {
+    if timeout.is_none() && cancel.is_none() {
+        let status = child.wait().context("等待命令结束失败")?;
+        return Ok((status.code().unwrap_or(-1), false, false));
+    }
+
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().context("等待命令结束失败")? {
+            return Ok((status.code().unwrap_or(-1), false, false));
+        }
+        if cancel.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            kill_tree(child);
+            let _ = child.wait();
+            return Ok((-1, false, true));
+        }
+        if let Some(limit) = timeout {
+            if started.elapsed() >= limit {
+                kill_tree(child);
+                let _ = child.wait();
+                return Ok((-1, true, false));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

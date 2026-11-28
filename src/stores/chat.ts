@@ -164,7 +164,12 @@ import {
   retainIncomingNewerMessages,
   uid
 } from './chat/helpers'
-import { activeConversationIdsFromQueueSnapshot, backgroundJobOccupancyFromQueueSnapshot } from './chat/dispatcherRunSync'
+import {
+  activeConversationIdsFromQueueSnapshot,
+  backgroundJobOccupancyFromQueueSnapshot,
+  queuedConversationIdsFromQueueSnapshot,
+  runningConversationIdsFromQueueSnapshot,
+} from './chat/dispatcherRunSync'
 
 /** Page rows entering the store: drop wire attachment bytes and oversized tool bodies. */
 function pageMessagesForMemory(messages: ChatMessage[]): ChatMessage[] {
@@ -264,6 +269,11 @@ interface ContextCompressingState {
 
 interface ConversationRunState {
   generating: boolean
+  /**
+   * Dispatcher has a run waiting for a lane (not executing yet).
+   * Distinct from `generating` so Stop/refresh do not show a fake spinner.
+   */
+  queued: boolean
   activeMessageId: string | null
   /** Ephemeral in-thread marker while context compression LLM runs. */
   contextCompressing: ContextCompressingState | null
@@ -441,6 +451,7 @@ export const useChatStore = defineStore('chat', () => {
     // Optimistic UI: hide stop button / show cancelled while host cancel runs.
     patchRunState(key, {
       generating: false,
+      queued: false,
       activeMessageId: null,
       contextCompressing: null
     })
@@ -498,6 +509,7 @@ export const useChatStore = defineStore('chat', () => {
     // Host cancel is signaled; keep UI stopped even if a late stream event raced.
     patchRunState(key, {
       generating: false,
+      queued: false,
       activeMessageId: null,
       contextCompressing: null
     })
@@ -911,6 +923,7 @@ export const useChatStore = defineStore('chat', () => {
     return (
       runByConversation.value[id] ?? {
         generating: false,
+        queued: false,
         activeMessageId: null,
         contextCompressing: null
       }
@@ -922,6 +935,7 @@ export const useChatStore = defineStore('chat', () => {
     if (!key) return
     patchRunState(key, {
       generating: false,
+      queued: false,
       activeMessageId: null,
       contextCompressing: null
     })
@@ -1001,6 +1015,7 @@ export const useChatStore = defineStore('chat', () => {
     if (turnId) recordTurnStart(conv.id, turnId)
     patchRunState(conv.id, {
       generating: true,
+      queued: false,
       activeMessageId: null,
       contextCompressing: null
     })
@@ -1081,6 +1096,10 @@ export const useChatStore = defineStore('chat', () => {
 
   function isConversationGenerating(id: string): boolean {
     return runStateFor(id).generating
+  }
+
+  function isConversationQueued(id: string): boolean {
+    return runStateFor(id).queued
   }
 
   function applyBackgroundOccupancy(id: string, jobs: BackgroundJobView[]) {
@@ -1232,20 +1251,22 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function isConversationBusy(id: string): boolean {
-    return isConversationGenerating(id) || hasBackgroundJobs(id)
+    return isConversationGenerating(id) || isConversationQueued(id) || hasBackgroundJobs(id)
   }
 
   /** Restore generating UI from server dispatcher queue after page refresh / SSE gap. */
   async function syncRunStateFromDispatcherQueue(mode: 'flags' | 'catch_up' = 'flags') {
     try {
       const snapshot = await getDispatcherQueueSnapshot()
+      const runningIds = runningConversationIdsFromQueueSnapshot(snapshot)
+      const queuedIds = queuedConversationIdsFromQueueSnapshot(snapshot)
       const activeIds = activeConversationIdsFromQueueSnapshot(snapshot)
       applyBackgroundJobOccupancyFromSnapshot(snapshot)
       const clearedStaleIds: string[] = []
 
       // Clear UI that still shows "running" after Done was dropped on a weak link.
       for (const [convId, state] of Object.entries(runByConversation.value)) {
-        if (!state.generating) continue
+        if (!state.generating && !state.queued) continue
         if (activeIds.has(convId)) continue
         clearRunState(convId)
         const conv = conversations.value.find(c => c.id === convId)
@@ -1257,18 +1278,32 @@ export const useChatStore = defineStore('chat', () => {
         console.info('[chat] syncRunStateFromDispatcherQueue: clear stale', convId)
       }
 
-      for (const convId of activeIds) {
+      for (const convId of runningIds) {
         const conv = conversations.value.find(c => c.id === convId)
         if (isConversationGenerating(convId)) {
+          if (runStateFor(convId).queued) patchRunState(convId, { queued: false })
           if (conv) ensureLiveTurnTiming(conv)
           continue
         }
         patchRunState(convId, {
           generating: true,
+          queued: false,
           activeMessageId: runStateFor(convId).activeMessageId,
         })
         if (conv) ensureLiveTurnTiming(conv)
         console.info('[chat] syncRunStateFromDispatcherQueue: active', convId)
+      }
+
+      for (const convId of queuedIds) {
+        if (runningIds.has(convId)) continue
+        const state = runStateFor(convId)
+        if (state.queued && !state.generating) continue
+        patchRunState(convId, {
+          generating: false,
+          queued: true,
+          activeMessageId: state.activeMessageId,
+        })
+        console.info('[chat] syncRunStateFromDispatcherQueue: queued', convId)
       }
 
       // Run finished on server but UI never saw stream frames (e.g. first message
@@ -1389,7 +1424,7 @@ export const useChatStore = defineStore('chat', () => {
         if (msg.status !== 'streaming' && msg.status !== 'pending') {
           msg.status = 'streaming'
         }
-        patchRunState(convId, { generating: true, activeMessageId: msg.id })
+        patchRunState(convId, { generating: true, queued: false, activeMessageId: msg.id })
         ensureLiveTurnTiming(conv)
         console.info('[chat] reconcileRunState: restored generating', convId, msg.id)
         return
@@ -4117,7 +4152,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   return {
-    conversations, projects, currentId, current, currentOutboundQueue, isCurrentConversationHydrating, generating, activeGeneratingMessageId, contextCompressing, isConversationGenerating, isConversationBusy, hasBackgroundJobs, backgroundJobCount, backgroundJobItems, isConversationAwaitingView, outboundQueueItems, outboundQueueCount, removeOutboundQueueItem, forceSendOutbound, uiToast, taskBoards,
+    conversations, projects, currentId, current, currentOutboundQueue, isCurrentConversationHydrating, generating, activeGeneratingMessageId, contextCompressing, isConversationGenerating, isConversationQueued, isConversationBusy, hasBackgroundJobs, backgroundJobCount, backgroundJobItems, isConversationAwaitingView, outboundQueueItems, outboundQueueCount, removeOutboundQueueItem, forceSendOutbound, uiToast, taskBoards,
     init, refreshProjects, loadMoreProjects, loadingMoreProjects, hasMoreProjects, projectById, ensureProjectLoaded, deleteProject, resetForPlatformLogout, newConversation, switchProject, openConversation, openCronConversation, openWebhookConversation, selectConversation, renameConversation, toggleConversationPin, deleteConversation,
     loadMoreConversations, loadProjectConversations, loadingMoreConversations, hasMoreConversations,
     ensureMessagesLoaded,

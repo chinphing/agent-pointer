@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { activeConversationIdsFromQueueSnapshot, backgroundJobOccupancyFromQueueSnapshot } from './dispatcherRunSync'
+import {
+  activeConversationIdsFromQueueSnapshot,
+  backgroundJobOccupancyFromQueueSnapshot,
+  queuedConversationIdsFromQueueSnapshot,
+  runningConversationIdsFromQueueSnapshot,
+} from './dispatcherRunSync'
 import type { RunQueueSnapshot } from '../../types/automation'
 
-describe('activeConversationIdsFromQueueSnapshot', () => {
-  it('collects active session lanes, waiters, and pending runs', () => {
+describe('runningConversationIdsFromQueueSnapshot', () => {
+  it('prefers activeRuns over waiters/pending', () => {
     const snapshot: RunQueueSnapshot = {
       maxConcurrentMain: 4,
       maxConcurrentCron: 4,
@@ -13,6 +18,13 @@ describe('activeConversationIdsFromQueueSnapshot', () => {
           active: 1,
           waiting: 0,
           maxConcurrent: 1,
+          activeRuns: [
+            {
+              runId: 'run-active',
+              conversationId: 'conv-active',
+              triggerSource: 'ipc',
+            },
+          ],
           waiters: [],
         },
         {
@@ -20,6 +32,7 @@ describe('activeConversationIdsFromQueueSnapshot', () => {
           active: 0,
           waiting: 1,
           maxConcurrent: 1,
+          activeRuns: [],
           waiters: [
             {
               runId: 'run-1',
@@ -39,13 +52,43 @@ describe('activeConversationIdsFromQueueSnapshot', () => {
       ],
     }
 
-    const ids = activeConversationIdsFromQueueSnapshot(snapshot)
-    expect(ids.has('conv-active')).toBe(true)
-    expect(ids.has('conv-queued')).toBe(true)
-    expect(ids.has('conv-pending')).toBe(true)
+    const running = runningConversationIdsFromQueueSnapshot(snapshot)
+    expect(running.has('conv-active')).toBe(true)
+    expect(running.has('conv-queued')).toBe(false)
+    expect(running.has('conv-pending')).toBe(false)
+
+    const queued = queuedConversationIdsFromQueueSnapshot(snapshot)
+    expect(queued.has('conv-queued')).toBe(true)
+    expect(queued.has('conv-pending')).toBe(true)
+    expect(queued.has('conv-active')).toBe(false)
+
+    const active = activeConversationIdsFromQueueSnapshot(snapshot)
+    expect(active.has('conv-active')).toBe(true)
+    expect(active.has('conv-queued')).toBe(true)
+    expect(active.has('conv-pending')).toBe(true)
   })
 
-  it('backgroundJobOccupancyFromQueueSnapshot treats missing field as unknown', () => {
+  it('falls back to active count when activeRuns missing', () => {
+    const snapshot: RunQueueSnapshot = {
+      maxConcurrentMain: 4,
+      maxConcurrentCron: 4,
+      lanes: [
+        {
+          lane: 'session:conv-legacy',
+          active: 1,
+          waiting: 0,
+          maxConcurrent: 1,
+          waiters: [],
+        },
+      ],
+      pendingRuns: [],
+    }
+    expect(runningConversationIdsFromQueueSnapshot(snapshot).has('conv-legacy')).toBe(true)
+  })
+})
+
+describe('backgroundJobOccupancyFromQueueSnapshot', () => {
+  it('treats missing field as unknown', () => {
     const snapshot: RunQueueSnapshot = {
       maxConcurrentMain: 4,
       maxConcurrentCron: 4,
@@ -55,7 +98,7 @@ describe('activeConversationIdsFromQueueSnapshot', () => {
     expect(backgroundJobOccupancyFromQueueSnapshot(snapshot)).toBeNull()
   })
 
-  it('backgroundJobOccupancyFromQueueSnapshot maps empty list to no occupancy', () => {
+  it('maps empty list to no occupancy', () => {
     const snapshot: RunQueueSnapshot = {
       maxConcurrentMain: 4,
       maxConcurrentCron: 4,
@@ -68,7 +111,7 @@ describe('activeConversationIdsFromQueueSnapshot', () => {
     expect(occupancy?.size).toBe(0)
   })
 
-  it('backgroundJobOccupancyFromQueueSnapshot keeps nested job titles', () => {
+  it('keeps nested job titles', () => {
     const snapshot: RunQueueSnapshot = {
       maxConcurrentMain: 4,
       maxConcurrentCron: 4,

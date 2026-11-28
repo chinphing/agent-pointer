@@ -348,6 +348,7 @@ mod tests {
                 stdout_truncated: false,
                 stderr_truncated: false,
                 timed_out: false,
+                cancelled: false,
             })
         }
         fn spawn(

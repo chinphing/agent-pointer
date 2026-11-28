@@ -1290,6 +1290,11 @@ impl AppState {
             Arc::new(hooks),
             max,
         );
+        // Live process: free ghost lane holders / cancel orphan queued rows.
+        // (DB queued/running from a prior process were already cleared by
+        // `runs_reconcile_interrupted` above.)
+        dispatcher.reconcile_lane_occupancy();
+        dispatcher.spawn_reconcile_loop();
         crate::chat_service::idle_job_push::install(&dispatcher);
         dispatcher
     }

@@ -743,8 +743,15 @@ pub fn dismiss_external_skills_prompt() -> Result<(), String> {
 
 #[tauri::command]
 pub fn list_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<PluginView>, String> {
-    Ok(state
-        .plugin_list()
+    // 服务端作用域插件只给管理员看（只读）：与 server 的 `/api/plugins` 对齐。
+    let mut records = state.plugin_list();
+    if state.is_admin_session() {
+        if let Err(err) = state.plugins.ensure_server_scanned() {
+            log::warn!("plugins: server scope scan failed: {err:#}");
+        }
+        records.extend(state.plugins.list_server());
+    }
+    Ok(records
         .iter()
         .map(|r| {
             let mut v = PluginView::from_record(r);

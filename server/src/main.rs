@@ -701,6 +701,14 @@ async fn run() -> anyhow::Result<()> {
     pointer_core::env::provider::ProviderConfig::from_env()?.validate_deployment()?;
     pointer_core::tls::ensure_rustls_crypto_provider();
 
+    // 服务端作用域插件目录启动校验：必须是绝对路径、不能落在用户树内、
+    // PostUserLogin 命令脚本必须存在且可执行。配错在这里退出，而不是等到
+    // 某个用户登录后才发现登录后钩子根本没跑。
+    match pointer_core::plugins::server_plugins_dir() {
+        Ok(dir) => pointer_core::login_hooks::validate_server_plugins_dir(&dir)?,
+        Err(err) => log::warn!("plugins: 服务端插件目录不可用: {err:#}"),
+    }
+
     if let Err(err) = pointer_core::skills::external::install_deploy_bundled_skills() {
         log::warn!("bundled skills install failed: {err:#}");
     }
@@ -1322,9 +1330,16 @@ async fn dismiss_external_skills_prompt(
 
 async fn list_plugins(State(state): State<ServerState>) -> Result<Json<Vec<PluginView>>, ApiError> {
     require_platform_access(&state)?;
-    let views = state
-        .core
-        .plugin_list()
+    // 服务端作用域插件只给管理员看（只读）：普通用户的插件列表里不出现。
+    let is_admin = state.core.is_admin_session();
+    let mut records = state.core.plugin_list();
+    if is_admin {
+        if let Err(err) = state.core.plugins.ensure_server_scanned() {
+            log::warn!("plugins: server scope scan failed: {err:#}");
+        }
+        records.extend(state.core.plugins.list_server());
+    }
+    let views = records
         .iter()
         .map(|r| {
             let mut v = PluginView::from_record(r);

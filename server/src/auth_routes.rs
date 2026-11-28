@@ -180,6 +180,9 @@ pub(crate) fn issue_session(
         crate::cookie_secure(),
     )?;
     crate::sync_automation_web_session(state);
+    // 登录后异步钩子（服务端作用域插件的 `PostUserLogin`）：cookie 已写、
+    // redirect 之前派发，**不 await**；脚本失败 / 超时都不影响登录结果。
+    pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
     Ok(issued)
 }
 

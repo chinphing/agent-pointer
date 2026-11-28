@@ -16,6 +16,8 @@ export interface PluginView {
   name: string
   version: string
   description: string
+  /** 作用域：`user` / `workspace` / `server`（服务端作用域只读）。 */
+  scope?: PluginScope
   isUserLevel: boolean
   status: PluginStatus
   statusReason?: string | null
@@ -24,6 +26,9 @@ export interface PluginView {
   /** 能力单元清单（skills/agents/rules/hooks/mcp_servers/tools(n)）。 */
   capabilities: string[]
 }
+
+/** 插件作用域。`server` = 运维投放在 `{app_data}/server-plugins`，只读。 */
+export type PluginScope = 'user' | 'workspace' | 'server'
 
 export interface ImportReport {
   pluginId: string

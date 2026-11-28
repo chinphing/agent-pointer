@@ -15,12 +15,15 @@
 //! `ToolRegistry` 保证）。
 
 use crate::plugins::manifest::{self, PluginManifest};
-use crate::plugins::{discover_plugin_dirs, fingerprint_plugin_files, load_manifest, sha256_hex};
+use crate::plugins::{
+    discover_plugin_dirs, fingerprint_plugin_files, load_manifest, sha256_hex, PluginScope,
+};
 use anyhow::{anyhow, Result};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 插件状态机状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,8 +46,10 @@ pub struct PluginRecord {
     pub id: String,
     /// 插件根目录（含 `pointer-plugin.toml`）。
     pub dir: PathBuf,
-    /// `true` = 用户级 `~/.pointer/plugins`；`false` = 工作区级 `<workspace>/.pointer/plugins`。
-    pub is_user_level: bool,
+    /// 作用域：`User` = `{home}/.pointer/plugins/{user,org,system}`；
+    /// `Workspace` = `<workspace>/.pointer/plugins`；
+    /// `Server` = `{app_data}/server-plugins`（只读，不进用户树）。
+    pub scope: PluginScope,
     pub manifest: PluginManifest,
     pub status: PluginStatus,
     /// `pointer-plugin.toml` 内容哈希。
@@ -53,6 +58,15 @@ pub struct PluginRecord {
     pub fingerprint: HashMap<String, String>,
     pub authorized: bool,
     pub enabled: bool,
+}
+
+impl PluginRecord {
+    /// `true` = 用户级 `~/.pointer/plugins`；`false` = 工作区级 / 服务端级。
+    ///
+    /// 兼容视图：前端与 Tauri 命令仍读这个布尔，真相来源是 [`Self::scope`]。
+    pub fn is_user_level(&self) -> bool {
+        self.scope.is_user_level()
+    }
 }
 
 /// 持久化授权记录（该用户 home 下的 `.pointer/plugin-auth.json`）。
@@ -75,6 +89,12 @@ pub(crate) struct AuthStore {
 pub struct PluginRegistry {
     /// 范围 id → 插件 id → 记录。扫描只替换当前用户这一桶。
     inner: RwLock<HashMap<String, HashMap<String, PluginRecord>>>,
+    /// 服务端作用域插件（进程级，不属于任何用户）。只读：不授权、不启停。
+    server: RwLock<HashMap<String, PluginRecord>>,
+    /// 服务端插件目录覆盖（测试用；默认 `[plugins] server_dir` 或 `{app_data}/server-plugins`）。
+    server_dir_override: Option<PathBuf>,
+    /// 服务端插件是否已扫过（进程内一次即可，除非显式重扫）。
+    server_scanned: AtomicBool,
     /// 授权状态文件路径覆盖（测试用；默认是当前用户 home 下的那份）。
     auth_path_override: Option<PathBuf>,
     /// 每个范围上次扫描见过的插件 id。
@@ -100,10 +120,19 @@ impl PluginRegistry {
     pub fn with_auth_path(path: PathBuf) -> Self {
         Self {
             inner: RwLock::new(HashMap::new()),
+            server: RwLock::new(HashMap::new()),
+            server_dir_override: None,
+            server_scanned: AtomicBool::new(false),
             auth_path_override: Some(path),
             seen_ids: RwLock::new(HashMap::new()),
             disappeared: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// 测试辅助：把服务端作用域插件根指向临时目录（不碰真实 `{app_data}`）。
+    pub fn with_server_dir(mut self, dir: PathBuf) -> Self {
+        self.server_dir_override = Some(dir);
+        self
     }
 
     /// 授权状态文件路径（用户 Home 状态目录，不在插件代码树内）。
@@ -163,7 +192,12 @@ impl PluginRegistry {
     }
 
     /// 扫描当前用户的插件目录。没有会话环境时不写入任何记录。
+    ///
+    /// 服务端作用域插件与用户无关，顺带做一次（进程内只做一次）。
     pub fn scan(&self) -> Result<usize> {
+        if let Err(err) = self.ensure_server_scanned() {
+            log::warn!("plugins: server scope scan failed: {err:#}");
+        }
         let Some(scope) = current_plugin_scope() else {
             log::info!("plugins: skip scan before a user environment is bound");
             return Ok(0);
@@ -172,24 +206,79 @@ impl PluginRegistry {
         self.scan_roots_in(&scope, &roots)
     }
 
-    /// 扫描给定插件根列表（`(dir, is_user_level)`）。测试可用临时目录注入。
-    pub fn scan_roots(&self, roots: &[(PathBuf, bool)]) -> Result<usize> {
+    /// 扫描给定插件根列表（`(dir, scope)`）。测试可用临时目录注入。
+    pub fn scan_roots(&self, roots: &[(PathBuf, PluginScope)]) -> Result<usize> {
         let scope = require_plugin_scope()?;
         self.scan_roots_in(&scope, roots)
     }
 
-    fn scan_roots_in(&self, scope: &str, roots: &[(PathBuf, bool)]) -> Result<usize> {
+    /// 服务端作用域插件扫描（进程内一次）。目录 = `[plugins] server_dir` 或默认。
+    pub fn ensure_server_scanned(&self) -> Result<usize> {
+        if self.server_scanned.load(Ordering::Relaxed) {
+            return Ok(self.server.read().len());
+        }
+        self.scan_server_plugins()
+    }
+
+    /// 强制重扫服务端作用域插件（运维改了目录内容后用）。
+    pub fn scan_server_plugins(&self) -> Result<usize> {
+        let dir = match &self.server_dir_override {
+            Some(p) => p.clone(),
+            None => crate::plugins::server_plugins_dir()?,
+        };
+        let count = self.scan_server_plugins_in(&dir)?;
+        self.server_scanned.store(true, Ordering::Relaxed);
+        Ok(count)
+    }
+
+    /// 从指定目录扫描服务端作用域插件（测试可注入临时目录）。
+    pub fn scan_server_plugins_in(&self, server_dir: &Path) -> Result<usize> {
+        let dirs = crate::plugins::discover_server_plugin_dirs(server_dir)?;
+        let mut records: HashMap<String, PluginRecord> = HashMap::new();
+        for dir in dirs {
+            let mut rec = build_record(&dir, PluginScope::Server, &AuthStore::default());
+            // 服务端插件由运维投放：没有「用户授权」这一步，能解析即视为启用；
+            // 解析失败保留 Rejected 原因，管理员在列表里能看到。
+            if !matches!(rec.status, PluginStatus::Rejected(_)) {
+                rec.status = PluginStatus::Enabled;
+                rec.authorized = true;
+                rec.enabled = true;
+            } else if let PluginStatus::Rejected(reason) = &rec.status {
+                log::warn!(
+                    "plugin: server-scope {} rejected: {reason}",
+                    rec.dir.display()
+                );
+            }
+            records.insert(rec.id.clone(), rec);
+        }
+        let count = records.len();
+        log::info!(
+            "plugins: scanned server scope count={count} dir={}",
+            server_dir.display()
+        );
+        *self.server.write() = records;
+        Ok(count)
+    }
+
+    /// 服务端作用域插件（管理员只读视图）。
+    pub fn list_server(&self) -> Vec<PluginRecord> {
+        let mut v: Vec<PluginRecord> = self.server.read().values().cloned().collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        v
+    }
+
+    fn scan_roots_in(&self, scope: &str, roots: &[(PathBuf, PluginScope)]) -> Result<usize> {
         let auth = self.load_auth();
         let mut records = HashMap::new();
         let mut count = 0usize;
 
-        for (dir, is_user_level) in roots {
+        for (dir, plugin_scope) in roots {
             let id = dir
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("unknown")
                 .to_string();
-            let record = build_record(dir, *is_user_level, &auth);
+            let record = build_record(dir, *plugin_scope, &auth);
             if matches!(record.status, PluginStatus::Rejected(_)) {
                 log::warn!(
                     "plugin: {} rejected: {:?}",
@@ -296,6 +385,7 @@ impl PluginRegistry {
 
     /// 启用插件（须先 `authorize`；哈希不匹配时报错要求重新授权）。
     pub fn enable(&self, id: &str) -> Result<()> {
+        self.reject_server_scope(id)?;
         let dir_key = self.auth_key_for(id)?;
         let mut auth = self.load_auth();
         let Some(entry) = auth.plugins.get_mut(&dir_key) else {
@@ -311,6 +401,7 @@ impl PluginRegistry {
 
     /// 禁用插件。
     pub fn disable(&self, id: &str) -> Result<()> {
+        self.reject_server_scope(id)?;
         let dir_key = self.auth_key_for(id)?;
         let mut auth = self.load_auth();
         if let Some(entry) = auth.plugins.get_mut(&dir_key) {
@@ -323,6 +414,7 @@ impl PluginRegistry {
 
     /// 卸载：删除插件目录 + 清除授权记录。
     pub fn uninstall(&self, id: &str) -> Result<()> {
+        self.reject_server_scope(id)?;
         let scope = require_plugin_scope()?;
         let dir = {
             let rec = self.record(id)?;
@@ -354,6 +446,16 @@ impl PluginRegistry {
             .ok_or_else(|| anyhow!("插件不存在: {id}"))
     }
 
+    /// 服务端作用域插件是运维投放的只读能力：授权 / 启停 / 卸载一律拒绝。
+    fn reject_server_scope(&self, id: &str) -> Result<()> {
+        if self.server.read().contains_key(id) {
+            return Err(anyhow!(
+                "插件 {id} 属于服务端作用域（只读）：请在 [plugins] server_dir 目录内维护"
+            ));
+        }
+        Ok(())
+    }
+
     /// 查询插件授权记录 key（= 插件目录字符串）。
     fn auth_key_for(&self, id: &str) -> Result<String> {
         Ok(self.record(id)?.dir.to_string_lossy().to_string())
@@ -383,6 +485,9 @@ pub struct PluginView {
     pub name: String,
     pub version: String,
     pub description: String,
+    /// 作用域：`user` / `workspace` / `server`。
+    pub scope: String,
+    /// 兼容视图（= `scope == "user"`）。前端旧字段，保留到前端全部迁到 `scope`。
     pub is_user_level: bool,
     pub status: String,
     pub status_reason: Option<String>,
@@ -406,7 +511,8 @@ impl PluginView {
             name: record.manifest.plugin.name.clone(),
             version: record.manifest.plugin.version.clone(),
             description: record.manifest.plugin.description.clone(),
-            is_user_level: record.is_user_level,
+            scope: record.scope.as_str().to_string(),
+            is_user_level: record.scope.is_user_level(),
             status,
             status_reason,
             is_authorized: record.authorized,
@@ -444,7 +550,7 @@ fn capability_summary(manifest: &PluginManifest) -> Vec<String> {
 }
 
 /// 解析并校验单个插件目录，结合授权记录得到状态。
-fn build_record(dir: &Path, is_user_level: bool, auth: &AuthStore) -> PluginRecord {
+fn build_record(dir: &Path, scope: PluginScope, auth: &AuthStore) -> PluginRecord {
     let id = dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -456,7 +562,7 @@ fn build_record(dir: &Path, is_user_level: bool, auth: &AuthStore) -> PluginReco
             return PluginRecord {
                 id,
                 dir: dir.to_path_buf(),
-                is_user_level,
+                scope,
                 manifest: dummy_manifest(),
                 manifest_hash: String::new(),
                 fingerprint: HashMap::new(),
@@ -471,7 +577,7 @@ fn build_record(dir: &Path, is_user_level: bool, auth: &AuthStore) -> PluginReco
     let record = PluginRecord {
         id,
         dir: dir.to_path_buf(),
-        is_user_level,
+        scope,
         manifest,
         manifest_hash,
         fingerprint,
@@ -570,7 +676,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         let _scope = bind_scope(user_root.path());
         let reg = PluginRegistry::with_auth_path(auth);
         let scanned = reg
-            .scan_roots(&[(user_dir.clone(), true), (ws_dir.clone(), false)])
+            .scan_roots(&[(user_dir.clone(), PluginScope::User), (ws_dir.clone(), PluginScope::Workspace)])
             .unwrap();
 
         assert_eq!(scanned, 2, "两个目录都被扫到了");
@@ -587,7 +693,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         let dir = tmp.path().join("com.example.bad");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("pointer-plugin.toml"), "not toml").unwrap();
-        let record = build_record(&dir, true, &AuthStore::default());
+        let record = build_record(&dir, PluginScope::User, &AuthStore::default());
         assert!(matches!(record.status, PluginStatus::Rejected(_)));
     }
 
@@ -595,7 +701,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
     fn build_record_discovered_without_auth() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = write_plugin(tmp.path(), VALID);
-        let record = build_record(&dir, true, &AuthStore::default());
+        let record = build_record(&dir, PluginScope::User, &AuthStore::default());
         assert_eq!(record.id, "com.example.demo");
         assert_eq!(record.status, PluginStatus::Discovered);
         assert!(!record.authorized);
@@ -609,7 +715,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
     fn auth_matching_enabled_resolves_enabled() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = write_plugin(tmp.path(), VALID);
-        let record = build_record(&dir, true, &AuthStore::default());
+        let record = build_record(&dir, PluginScope::User, &AuthStore::default());
         let mut auth = AuthStore::default();
         auth.plugins.insert(
             record.dir.to_string_lossy().to_string(),
@@ -629,7 +735,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
     fn manifest_change_requires_reauth() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = write_plugin(tmp.path(), VALID);
-        let record = build_record(&dir, true, &AuthStore::default());
+        let record = build_record(&dir, PluginScope::User, &AuthStore::default());
         let mut auth = AuthStore::default();
         auth.plugins.insert(
             record.dir.to_string_lossy().to_string(),
@@ -643,7 +749,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         );
         // 修改能力单元文件 → fingerprint 变化 → NeedsReauth
         fs::write(dir.join("skills/hello.md"), "# Changed\n").unwrap();
-        let changed = build_record(&dir, true, &auth);
+        let changed = build_record(&dir, PluginScope::User, &auth);
         assert_eq!(changed.status, PluginStatus::NeedsReauth);
     }
 
@@ -651,7 +757,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
     fn auth_enabled_false_resolves_disabled() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = write_plugin(tmp.path(), VALID);
-        let record = build_record(&dir, true, &AuthStore::default());
+        let record = build_record(&dir, PluginScope::User, &AuthStore::default());
         let mut auth = AuthStore::default();
         auth.plugins.insert(
             record.dir.to_string_lossy().to_string(),
@@ -676,21 +782,21 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         let reg = PluginRegistry::with_auth_path(auth_file);
 
         // 初始扫描：未授权 → Discovered
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
         let rec = reg.get("com.example.demo").unwrap();
         assert_eq!(rec.status, PluginStatus::Discovered);
         assert!(!rec.authorized);
 
         // authorize：记录哈希（enabled=false）
         reg.authorize("com.example.demo").unwrap();
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
         let rec = reg.get("com.example.demo").unwrap();
         assert_eq!(rec.status, PluginStatus::Disabled);
         assert!(rec.authorized);
 
         // enable → Enabled
         reg.enable("com.example.demo").unwrap();
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
         assert_eq!(
             reg.get("com.example.demo").unwrap().status,
             PluginStatus::Enabled
@@ -698,7 +804,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
 
         // 修改能力单元文件 → 哈希变化 → NeedsReauth
         fs::write(dir.join("skills/hello.md"), "# Hello changed\n").unwrap();
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
         assert_eq!(
             reg.get("com.example.demo").unwrap().status,
             PluginStatus::NeedsReauth
@@ -707,7 +813,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         // 重新授权后再次启用
         reg.authorize("com.example.demo").unwrap();
         reg.enable("com.example.demo").unwrap();
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
         assert_eq!(
             reg.get("com.example.demo").unwrap().status,
             PluginStatus::Enabled
@@ -715,7 +821,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
 
         // disable → Disabled
         reg.disable("com.example.demo").unwrap();
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
         assert_eq!(
             reg.get("com.example.demo").unwrap().status,
             PluginStatus::Disabled
@@ -749,7 +855,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         let reg = PluginRegistry::with_auth_path(tmp.path().join("auth.json"));
         let _scope = bind_scope(root);
         let dir = write_plugin(root, VALID);
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
         assert!(reg.get("com.example.demo").is_some());
         assert!(reg.take_disappeared().is_empty());
 
@@ -769,7 +875,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         let reg = PluginRegistry::with_auth_path(tmp.path().join("auth.json"));
         let _scope = bind_scope(root);
         let dir = write_plugin(root, VALID);
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
         reg.authorize("com.example.demo").unwrap();
         reg.enable("com.example.demo").unwrap();
         reg.uninstall("com.example.demo").unwrap();
@@ -795,7 +901,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         let reg = PluginRegistry::with_auth_path(tmp.path().join("auth.json"));
         let _scope = bind_scope(tmp.path());
         // 仅 a 在场：授权 + 启用 → 记录 key 是 dir_a
-        reg.scan_roots(&[(dir_a.clone(), true)]).unwrap();
+        reg.scan_roots(&[(dir_a.clone(), PluginScope::User)]).unwrap();
         reg.authorize("com.example.demo").unwrap();
         reg.enable("com.example.demo").unwrap();
         let auth = reg.load_auth();
@@ -803,7 +909,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         assert!(!auth.plugins.contains_key(&dir_b_key));
 
         // 仅 b 在场：同名插件仍是未授权（dir_a 的记录不串到 dir_b）
-        reg.scan_roots(&[(dir_b.clone(), false)]).unwrap();
+        reg.scan_roots(&[(dir_b.clone(), PluginScope::Workspace)]).unwrap();
         let rec = reg.get("com.example.demo").unwrap();
         assert_eq!(rec.status, PluginStatus::Discovered);
         assert!(!rec.authorized);
@@ -827,7 +933,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
             crate::env::SessionEnv::open_roots("plugin-a", tmp.path(), tmp.path(), tmp.path())
                 .expect("session a"),
         );
-        reg.scan_roots(&[(dir, true)]).unwrap();
+        reg.scan_roots(&[(dir, PluginScope::User)]).unwrap();
         assert!(reg.get("com.example.demo").is_some());
         drop(first);
         let _second = crate::env::EnvironmentGuard::enter(

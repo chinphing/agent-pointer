@@ -46,7 +46,7 @@ struct HooksFile {
 
 #[derive(Debug, Default, Deserialize)]
 #[allow(non_snake_case)] // 字段名 = hooks.json 协议 key（Claude 约定 PreToolUse/PostToolUse/SessionStart/SessionEnd）
-struct HooksDecl {
+pub(crate) struct HooksDecl {
     #[serde(default)]
     PreToolUse: Vec<HookEntry>,
     #[serde(default)]
@@ -58,39 +58,115 @@ struct HooksDecl {
     SessionStart: Vec<HookEntry>,
     #[serde(default)]
     SessionEnd: Vec<HookEntry>,
+    /// 登录成功后异步执行（**仅服务端作用域插件生效**，见 [`crate::login_hooks`]）。
+    ///
+    /// 用户级 / 工作区级插件声明了也会被忽略并 warn：登录发生在任何会话环境
+    /// 绑定之前，用户插件没有「已授权」这个前提。
+    #[serde(default)]
+    PostUserLogin: Vec<HookEntry>,
 }
 
-#[derive(Debug, Deserialize)]
-struct HookEntry {
+impl HooksDecl {
+    /// `PostUserLogin` 声明（登录后派发器使用）。
+    pub(crate) fn post_user_login(&self) -> &[HookEntry] {
+        &self.PostUserLogin
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct HookEntry {
     #[serde(default = "default_matcher")]
-    matcher: String,
-    command: String,
+    pub(crate) matcher: String,
+    pub(crate) command: String,
     /// 失败策略：true = fail-closed（脚本失败/超时/无效输出时阻断）；默认 false = fail-open。
     #[serde(default)]
-    fail_closed: bool,
+    pub(crate) fail_closed: bool,
+    /// 单次执行超时（毫秒）。缺省 [`DEFAULT_HOOK_TIMEOUT_MS`]。
+    #[serde(default)]
+    pub(crate) timeout_ms: Option<u64>,
+}
+
+impl HookEntry {
+    /// 生效超时（缺省 30s，0 视为缺省）。
+    pub(crate) fn timeout(&self) -> u64 {
+        self.timeout_ms
+            .filter(|ms| *ms > 0)
+            .unwrap_or(DEFAULT_HOOK_TIMEOUT_MS)
+    }
 }
 
 fn default_matcher() -> String {
     "*".to_string()
 }
 
-/// 注册插件 hooks（激活时调用）。无 `hooks/hooks.json` 时静默跳过；
-/// 重复注册按 override_key 替换（幂等）。
-pub fn register_plugin_hooks(hook_registry: &HookRegistry, record: &PluginRecord) -> Result<()> {
-    let hooks_path = record.dir.join(HOOKS_FILE);
+/// 解析插件目录下的 `hooks/hooks.json`。文件不存在返回 `Ok(None)`。
+///
+/// 解析器只有这一份：工具 hooks 注册与登录后派发都从这里拿 [`HooksDecl`]，
+/// 避免两套 schema 漂移。
+pub(crate) fn parse_hooks_file(plugin_dir: &Path) -> Result<Option<HooksDecl>> {
+    let hooks_path = plugin_dir.join(HOOKS_FILE);
     if !hooks_path.is_file() {
-        return Ok(());
+        return Ok(None);
     }
     let raw = std::fs::read_to_string(&hooks_path)
         .map_err(|e| anyhow!("读取 {} 失败: {e}", hooks_path.display()))?;
     let parsed: HooksFile = serde_json::from_str(&raw)
         .map_err(|e| anyhow!("解析 {} 失败: {e}", hooks_path.display()))?;
-    let n_pre = parsed.hooks.PreToolUse.len();
-    let n_post = parsed.hooks.PostToolUse.len();
-    let n_start = parsed.hooks.SessionStart.len();
-    let n_end = parsed.hooks.SessionEnd.len();
+    Ok(Some(parsed.hooks))
+}
 
-    for entry in parsed.hooks.PreToolUse {
+/// 服务端作用域插件的 `PostUserLogin` 声明。
+///
+/// 非服务端作用域一律返回空并 warn（登录发生在任何会话环境绑定之前，
+/// 用户级插件既没有「已授权」前提，也没有可解析的用户树）。
+pub(crate) fn post_user_login_entries(
+    plugin_dir: &Path,
+    scope: crate::plugins::PluginScope,
+) -> Result<Vec<HookEntry>> {
+    let Some(decl) = parse_hooks_file(plugin_dir)? else {
+        return Ok(Vec::new());
+    };
+    let entries = decl.post_user_login().to_vec();
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    if scope != crate::plugins::PluginScope::Server {
+        log::warn!(
+            "plugin {}: PostUserLogin 仅在服务端作用域生效，已忽略 {} 条（scope={}）",
+            plugin_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown"),
+            entries.len(),
+            scope.as_str()
+        );
+        return Ok(Vec::new());
+    }
+    Ok(entries)
+}
+
+/// 注册插件 hooks（激活时调用）。无 `hooks/hooks.json` 时静默跳过；
+/// 重复注册按 override_key 替换（幂等）。
+pub fn register_plugin_hooks(hook_registry: &HookRegistry, record: &PluginRecord) -> Result<()> {
+    let Some(parsed) = parse_hooks_file(&record.dir)? else {
+        return Ok(());
+    };
+    let n_pre = parsed.PreToolUse.len();
+    let n_post = parsed.PostToolUse.len();
+    let n_start = parsed.SessionStart.len();
+    let n_end = parsed.SessionEnd.len();
+    // PostUserLogin 只在服务端作用域生效（登录时没有任何用户会话环境，
+    // 用户插件也没有「已授权」前提）。这里显式忽略并 warn，不做静默丢弃。
+    if !parsed.PostUserLogin.is_empty() && record.scope != crate::plugins::PluginScope::Server {
+        log::warn!(
+            "plugin {}: PostUserLogin 仅在服务端作用域生效，已忽略 {} 条（scope={}）",
+            record.id,
+            parsed.PostUserLogin.len(),
+            record.scope.as_str()
+        );
+    }
+
+    for entry in parsed.PreToolUse {
         hook_registry.register_pre_tool_call(Arc::new(PluginPreToolCallHook {
             plugin_id: record.id.clone(),
             matcher: entry.matcher.clone(),
@@ -100,7 +176,7 @@ pub fn register_plugin_hooks(hook_registry: &HookRegistry, record: &PluginRecord
             fail_closed: entry.fail_closed,
         }));
     }
-    for entry in parsed.hooks.PostToolUse {
+    for entry in parsed.PostToolUse {
         hook_registry.register_post_tool_call(Arc::new(PluginPostToolCallHook {
             plugin_id: record.id.clone(),
             matcher: entry.matcher.clone(),
@@ -112,7 +188,7 @@ pub fn register_plugin_hooks(hook_registry: &HookRegistry, record: &PluginRecord
     // Run 级事件（§5 审查注 5.3）：SessionStart → on_run_started；
     // SessionEnd → on_run_finished/failed/cancelled（三槽位各注册一份，
     // 任一终态触发一次）。纯观察者，恒 fail-open。
-    for entry in parsed.hooks.SessionStart {
+    for entry in parsed.SessionStart {
         let hook = Arc::new(PluginRunStartedHook {
             plugin_id: record.id.clone(),
             command: entry.command.clone(),
@@ -121,7 +197,7 @@ pub fn register_plugin_hooks(hook_registry: &HookRegistry, record: &PluginRecord
         });
         hook_registry.register_on_run_started(hook);
     }
-    for entry in parsed.hooks.SessionEnd {
+    for entry in parsed.SessionEnd {
         let command = entry.command.clone();
         let plugin_dir = record.dir.clone();
         let plugin_id = record.id.clone();
@@ -557,7 +633,7 @@ enum HookDecision {
 }
 
 /// 解析命令路径：绝对路径直接用；相对路径相对插件根目录。
-fn resolve_hook_command(plugin_dir: &Path, command: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_hook_command(plugin_dir: &Path, command: &str) -> Result<PathBuf> {
     let p = Path::new(command);
     if p.is_absolute() {
         return Ok(p.to_path_buf());
@@ -570,6 +646,70 @@ fn resolve_hook_command(plugin_dir: &Path, command: &str) -> Result<PathBuf> {
         ));
     }
     Ok(candidate)
+}
+
+/// 一次性脚本执行规格（登录后 hook：无会话环境、无 stdin 协议）。
+pub(crate) struct ScriptRunSpec<'a> {
+    pub plugin_dir: &'a Path,
+    pub command: &'a str,
+    pub args: Vec<String>,
+    pub cwd: Option<&'a Path>,
+    pub env: Vec<(String, String)>,
+    pub timeout_ms: u64,
+}
+
+/// 一次性脚本执行结果。
+pub(crate) struct ScriptOutput {
+    /// 退出码（被信号杀死时为 `None`）。
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+/// 与 [`run_hook_command`] 同一套语义：命令路径相对插件根目录解析、限时执行、
+/// 超时即 kill（`kill_on_drop`）、stdout/stderr 全量捕获。
+///
+/// 与工具 hooks 的区别只在「怎么起进程」：工具 hooks 必须经
+/// [`crate::env::Environment::spawn`] 在用户沙箱里跑，而登录发生在任何会话环境
+/// 绑定之前，只能按宿主进程起（cwd / env 由调用方给全）。
+pub(crate) async fn run_script_with_timeout(spec: ScriptRunSpec<'_>) -> Result<ScriptOutput> {
+    let command_path = resolve_hook_command(spec.plugin_dir, spec.command)?;
+    let mut cmd = tokio::process::Command::new(&command_path);
+    cmd.args(&spec.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(cwd) = spec.cwd {
+        cmd.current_dir(cwd);
+    }
+    for (key, value) in &spec.env {
+        cmd.env(key, value);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("启动脚本失败 ({}): {e}", command_path.display()))?;
+    let timeout = Duration::from_millis(spec.timeout_ms.max(1));
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => Ok(ScriptOutput {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            timed_out: false,
+        }),
+        Ok(Err(e)) => Err(anyhow!(
+            "等待脚本退出失败 ({}): {e}",
+            command_path.display()
+        )),
+        // 超时：`wait_with_output` 的 future 被丢弃 → `kill_on_drop` 杀掉子进程。
+        Err(_) => Ok(ScriptOutput {
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+        }),
+    }
 }
 
 /// 异步执行：spawn 进程（kill_on_drop）→ 写 stdin JSON → 读 stdout → 超时 kill。
@@ -752,6 +892,7 @@ fn parse_hook_decision(stdout: &str, exit_code: i32) -> Result<HookDecision> {
 mod tests {
     use super::*;
     use crate::plugins::registry::PluginRegistry;
+    use crate::plugins::PluginScope;
     use std::fs;
 
     fn write_hooks_plugin(root: &Path, hooks_json: &str) -> PathBuf {
@@ -837,7 +978,7 @@ path = "hooks/"
 
         let auth_file = tmp.path().join("auth.json");
         let reg = PluginRegistry::with_auth_path(auth_file);
-        reg.scan_roots(&[(dir, true)]).unwrap();
+        reg.scan_roots(&[(dir, PluginScope::User)]).unwrap();
         let record = reg.get("com.example.hooks").unwrap();
 
         let hook_registry = HookRegistry::new();
@@ -974,7 +1115,7 @@ path = "hooks/"
 
         let auth_file = tmp.path().join("auth.json");
         let reg = PluginRegistry::with_auth_path(auth_file);
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
         let record = reg.get("com.example.hooks").unwrap();
 
         let hook_registry = HookRegistry::new();
@@ -1068,7 +1209,7 @@ path = "hooks/"
 
         let auth_file = tmp.path().join("auth.json");
         let reg = PluginRegistry::with_auth_path(auth_file);
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
         let record = reg.get("com.example.hooks").unwrap();
 
         let hook_registry = HookRegistry::new();

@@ -277,3 +277,88 @@ When implementing a new hook you must use `async_trait::async_trait` and guarant
 - Registry and traits: `crates/pointer-core/src/extensions/mod.rs`
 - Computer screen injection: `crates/pointer-core/src/agents/computer/extension_hooks/screen_inject.rs` (aggregated and registered by `extension_hooks/mod.rs`)
 - Call sites: `session_inner.rs`, `single_agent.rs`, `single_agent_prompt.rs`, `single_agent_stream.rs`, `agent_stream_round.rs`, `agent_post_stream.rs`, `agent_tool_pass.rs`, `sub_agent.rs`, `sub_agent_prompt.rs`, `sub_agent_stream.rs` (search for `run_message_loop_prompts_after`, `run_before_main_llm_call`, `run_sub_agent`)
+
+---
+
+## 12. Server-scope plugins and `PostUserLogin` (post-login hook)
+
+Plugin scope grew from two states ("user level / workspace level") to three
+(`PluginScope`: `User` / `Workspace` / `Server`):
+
+| Scope | Directory | Who sees it | Authorize / enable | Events |
+|---|---|---|---|---|
+| `user` | `{home}/.pointer/plugins/{user,org,system}` | that user | yes | PreToolUse / PostToolUse / SessionStart / SessionEnd |
+| `workspace` | `<workspace>/.pointer/plugins` | that workspace | yes | same |
+| `server` | `{app_data}/server-plugins` (override with `[plugins] server_dir`) | admins only (read-only) | **no** | `PostUserLogin` only |
+
+Server-scope plugins **belong to no user**: they are not copied into a user home, not part of
+the mount table, not hit by the per-user scan, and not assembled into ToolRegistry / skills
+(`PluginRegistry::list()` returns user + workspace records only; server records live in their
+own bucket and are visible through `list_server()`).
+
+### 12.1 `hooks.json` declaration
+
+```json
+{
+  "hooks": {
+    "PostUserLogin": [
+      { "command": "bin/on-login.sh", "timeout_ms": 15000 }
+    ]
+  }
+}
+```
+
+- `command`: relative to the plugin root (or absolute). The script must exist; on unix it must
+  also be executable.
+- `timeout_ms`: per-execution timeout, 30s by default.
+- `matcher` / `fail_closed` reuse the same entry shape but are meaningless for post-login hooks
+  (a login is not a tool call, so there is no "block" outcome).
+- **A `PostUserLogin` declared by a user- or workspace-scope plugin is ignored with a warning**:
+  login happens before any session environment is bound, so a user plugin has neither the
+  "authorized" premise nor a resolvable user tree.
+
+### 12.2 Dispatch timing and semantics
+
+`issue_session` in `server/src/auth_routes.rs` (the single session-creation exit) calls it after
+the cookie is written and before the redirect / JSON response:
+
+```rust
+pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
+```
+
+- **Not awaited**: it `tokio::spawn`s a background task, so login returns immediately; a failing
+  or slow script never affects the login result.
+- **Concurrency cap of 8** (`MAX_CONCURRENT_LOGIN_HOOKS`, `tokio::sync::Semaphore`): extra hooks
+  queue instead of being dropped.
+- **One process per hook**, cwd = the user's default workspace
+  `{app_data}/users/{user_key}/data/workspaces/default` (created when missing).
+- Extra environment: `POINTER_APP_ROOT` (`POINTER_SERVER_APP_ROOT` override, else the parent of
+  the binary directory), `POINTER_APP_DATA`, `POINTER_USER_ID` (raw uid), `POINTER_USER_KEY`
+  (readable directory name), `POINTER_WORKSPACE`.
+- Arguments: `--user-id <uid> --workspace <path>`; stdin is closed, stdout/stderr go to the
+  server log only.
+- Every execution writes one audit line:
+  `login_hooks: audit user=… plugin=… exit=… duration_ms=…`; non-zero exits and timeouts only warn.
+
+### 12.3 Hot reload (option B)
+
+Before each dispatch the `hooks/hooks.json` file and every command script are `stat`ed
+(mtime + length) to build a fingerprint; a change triggers a re-parse. A parse failure **keeps
+the previous working configuration** and warns — one broken edit must not break login.
+
+### 12.4 Startup validation
+
+`login_hooks::validate_server_plugins_dir` (called by `pointer-server` at startup; failure aborts
+startup):
+
+- `server_dir` must be an **absolute path**;
+- it must not sit inside any user tree (`{app_data}/users/**`), symlink targets included;
+- a directory mode other than `0700` only warns (operators may widen it on purpose);
+- every plugin's `PostUserLogin` command must exist (and be executable on unix).
+
+### 12.5 Debugging: the `SESSION_USER_ID` override
+
+When the `SESSION_USER_ID` environment variable is set **and the current login user is an admin**
+(`[auth] admins` list / local operator session), it replaces the session user id for this login
+(dispatch and user-tree resolution only). Non-admin logins ignore it with a warning — one
+environment variable must not point everybody's user tree at the same person.

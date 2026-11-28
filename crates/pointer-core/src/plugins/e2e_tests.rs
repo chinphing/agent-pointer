@@ -8,6 +8,7 @@
 use crate::chat_service::AppState;
 use crate::dispatcher::{HookOutcome, PreToolCallContext};
 use crate::plugins::registry::{PluginRegistry, PluginStatus};
+use crate::plugins::PluginScope;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -901,12 +902,12 @@ fn workspace_level_plugin_auth_does_not_leak_to_user_level() {
 
     let reg = PluginRegistry::with_auth_path(iso.plugins_home.path().join("auth.json"));
     // 用户级插件：授权 + 启用
-    reg.scan_roots(&[(user_dir.clone(), true)]).unwrap();
+    reg.scan_roots(&[(user_dir.clone(), PluginScope::User)]).unwrap();
     reg.authorize("com.example.same").unwrap();
     reg.enable("com.example.same").unwrap();
 
     // 工作区同名插件：未授权（用户级授权不串扰）
-    reg.scan_roots(&[(ws_dir.clone(), false)]).unwrap();
+    reg.scan_roots(&[(ws_dir.clone(), PluginScope::Workspace)]).unwrap();
     let rec = reg.get("com.example.same").unwrap();
     assert_eq!(rec.dir, ws_dir);
     assert_eq!(rec.status, PluginStatus::Discovered);

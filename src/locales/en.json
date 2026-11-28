@@ -1132,6 +1132,7 @@
       "empty": "No plugins yet. Import a Claude-format plugin folder into",
       "summary": "{total} plugins · {enabled} enabled",
       "workspace": "Workspace",
+      "serverScope": "Server",
       "noDesc": "(No description)",
       "details": "Details",
       "cannotEnable": "Cannot enable",

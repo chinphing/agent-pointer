@@ -29,6 +29,47 @@ pub const PLUGIN_MANIFEST_FILE: &str = "pointer-plugin.toml";
 pub const USER_PLUGINS_DIR_NAME: &str = "plugins";
 /// 工作区级插件目录 `.pointer/plugins`（随仓库分发，需项目显式启用）。
 pub const WORKSPACE_PLUGINS_DIR_NAME: &str = ".pointer/plugins";
+/// 服务端作用域插件目录名（`{app_data}/server-plugins`）。
+pub const SERVER_PLUGINS_DIR_NAME: &str = "server-plugins";
+
+/// 插件作用域：插件目录归属哪一层，决定它「谁能看见」与「能做什么」。
+///
+/// - [`PluginScope::User`]：`{home}/.pointer/plugins/{user,org,system}`，属于某个用户，
+///   随用户树进沙箱、可授权/启停。
+/// - [`PluginScope::Workspace`]：`<workspace>/.pointer/plugins`，属于某个工作区。
+/// - [`PluginScope::Server`]：`{app_data}/server-plugins`，属于**服务进程**。
+///   不进任何用户树、不进挂载表、不参与用户级扫描；普通用户的插件列表里看不到，
+///   管理员只读可见；唯一对外行为是 [`crate::login_hooks`] 的 `PostUserLogin`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PluginScope {
+    User,
+    Workspace,
+    Server,
+}
+
+impl PluginScope {
+    /// 稳定字符串（`PluginView.scope` / 日志 / 文档共用）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PluginScope::User => "user",
+            PluginScope::Workspace => "workspace",
+            PluginScope::Server => "server",
+        }
+    }
+
+    /// 是否属于「用户级」三桶（`user` / `org` / `system`）。
+    ///
+    /// 保留这个语义是因为 `PluginView.is_user_level` 已经在前端与 Tauri 命令里
+    /// 使用；作用域枚举落地后它只是一个派生视图，不再是真相来源。
+    pub fn is_user_level(self) -> bool {
+        matches!(self, PluginScope::User)
+    }
+
+    /// 是否由用户授权 / 启停。服务端作用域插件由运维投放，只读。
+    pub fn is_user_controllable(self) -> bool {
+        matches!(self, PluginScope::User | PluginScope::Workspace)
+    }
+}
 
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
@@ -84,9 +125,11 @@ pub fn workspace_plugins_dir() -> Result<PathBuf> {
 }
 
 /// 插件目录在用户级 / 工作区级根目录下的直接子目录（kebab-case 反向域名 id）。
-pub fn discover_plugin_dirs() -> Result<Vec<(PathBuf, bool)>> {
-    // (dir, is_user_level)
-    let mut out: Vec<(PathBuf, bool)> = Vec::new();
+///
+/// **只扫用户级与工作区级**。服务端作用域插件走 [`discover_server_plugin_dirs`]，
+/// 两条链路刻意分开：服务端目录既不在用户树里，也不该被「每回合按用户扫描」看到。
+pub fn discover_plugin_dirs() -> Result<Vec<(PathBuf, PluginScope)>> {
+    let mut out: Vec<(PathBuf, PluginScope)> = Vec::new();
     let Ok(user) = user_plugins_dir() else {
         log::info!("plugins: skip discovery before a user environment is bound");
         return Ok(out);
@@ -104,7 +147,7 @@ pub fn discover_plugin_dirs() -> Result<Vec<(PathBuf, bool)>> {
             if crate::env::path_is_dir_in_session(&path)
                 && crate::env::path_is_file_in_session(&path.join(PLUGIN_MANIFEST_FILE))
             {
-                out.push((path, true));
+                out.push((path, PluginScope::User));
             }
         }
     }
@@ -113,8 +156,40 @@ pub fn discover_plugin_dirs() -> Result<Vec<(PathBuf, bool)>> {
             if crate::env::path_is_dir_in_session(&path)
                 && crate::env::path_is_file_in_session(&path.join(PLUGIN_MANIFEST_FILE))
             {
-                out.push((path, false));
+                out.push((path, PluginScope::Workspace));
             }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// 服务端作用域插件根：`[plugins] server_dir` → `{app_data}/server-plugins`。
+///
+/// 这个目录**不属于任何用户**：不复制进用户 home、不进挂载表、不参与用户级扫描。
+pub fn server_plugins_dir() -> Result<PathBuf> {
+    if let Some(dir) = crate::server_config::plugins_server_dir_config() {
+        return Ok(dir);
+    }
+    Ok(crate::storage::app_data_dir()?.join(SERVER_PLUGINS_DIR_NAME))
+}
+
+/// 服务端作用域插件目录（直接子目录 + `pointer-plugin.toml`）。
+///
+/// 与用户级发现不同，这里用 `std::fs` 直接读宿主目录：该目录不在任何挂载点内，
+/// 也没有「当前用户执行环境」可依赖。
+pub fn discover_server_plugin_dirs(server_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    if !server_dir.is_dir() {
+        return Ok(out);
+    }
+    for entry in std::fs::read_dir(server_dir)
+        .map_err(|e| anyhow!("读取服务端插件目录 {} 失败: {e}", server_dir.display()))?
+    {
+        let entry = entry.map_err(|e| anyhow!("读取服务端插件目录项失败: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() && path.join(PLUGIN_MANIFEST_FILE).is_file() {
+            out.push(path);
         }
     }
     out.sort();

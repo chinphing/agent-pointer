@@ -184,6 +184,18 @@ struct ServerConfigToml {
     /// P2b 全局 MCP（非插件）：`[[mcp_servers.server]]`，结构复用插件 manifest。
     #[serde(default)]
     mcp_servers: crate::plugins::manifest::McpServersDecl,
+    /// 服务端作用域插件：`[plugins]`。
+    #[serde(default)]
+    plugins: PluginsSection,
+}
+
+/// `[plugins]`：服务端作用域插件（运维投放，只读，不参与用户级扫描）。
+#[derive(Debug, Default, Deserialize)]
+struct PluginsSection {
+    /// 服务端作用域插件根目录。必须是**绝对路径**，且不能落在
+    /// `{app_data}/users/**` 里（启动时校验，见 `crate::login_hooks`）。
+    #[serde(default)]
+    server_dir: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -253,6 +265,9 @@ struct EnvironmentSection {
 static PARSED_MCP: OnceLock<Option<(crate::plugins::manifest::McpServersDecl, PathBuf)>> =
     OnceLock::new();
 
+/// `[plugins] server_dir`：服务端作用域插件根（绝对路径）。缺省 `None`。
+static PARSED_PLUGINS_SERVER_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
 /// `[auth.providers.<id>]`（结构化配置，不走 env 映射）。
 static PARSED_AUTH_PROVIDERS: OnceLock<BTreeMap<String, AuthProviderConfig>> = OnceLock::new();
 static PARSED_AUTH_RATE_LIMIT: OnceLock<crate::auth_rate_limit::RateLimitConfig> = OnceLock::new();
@@ -294,7 +309,17 @@ pub fn load_server_config() -> Result<Option<ServerConfigLoadResult>> {
             if let Ok(parsed) = toml::from_str::<ServerConfigToml>(&text) {
                 let _ = PARSED_AUTH_PROVIDERS.set(parsed.auth.providers.clone());
                 let _ = PARSED_AUTH_RATE_LIMIT.set(parsed.auth.rate_limit.clone());
+                let _ = PARSED_PLUGINS_SERVER_DIR.set(
+                    parsed
+                        .plugins
+                        .server_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from),
+                );
                 let _ = PARSED_MCP.set(Some((parsed.mcp_servers, base_dir.clone())));
+
             }
         }
     }
@@ -790,6 +815,14 @@ pub fn reload_mcp_servers_config(
 pub fn parsed_auth_providers() -> BTreeMap<String, AuthProviderConfig> {
     PARSED_AUTH_PROVIDERS.get().cloned().unwrap_or_default()
 }
+
+/// `[plugins] server_dir`：服务端作用域插件根（已 trim，空值视为未配置）。
+///
+/// 只解析不映射 env：这是「目录在哪」的部署声明，不是给子进程的变量。
+pub fn plugins_server_dir_config() -> Option<PathBuf> {
+    PARSED_PLUGINS_SERVER_DIR.get().cloned().flatten()
+}
+
 
 /// 登录入口限流配置（`[auth.rate_limit]`）；没有配置文件时用默认值。
 pub fn auth_rate_limit() -> crate::auth_rate_limit::RateLimitConfig {

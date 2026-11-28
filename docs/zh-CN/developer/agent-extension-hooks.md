@@ -277,3 +277,79 @@ let extensions = Arc::new(registry);
 - 注册表与 trait：`crates/pointer-core/src/extensions/mod.rs`
 - Computer 屏幕注入：`crates/pointer-core/src/agents/computer/extension_hooks/screen_inject.rs`（由 `extension_hooks/mod.rs` 汇总注册）
 - 调用点：`session_inner.rs`、`single_agent.rs`、`single_agent_prompt.rs`、`single_agent_stream.rs`、`agent_stream_round.rs`、`agent_post_stream.rs`、`agent_tool_pass.rs`、`sub_agent.rs`、`sub_agent_prompt.rs`、`sub_agent_stream.rs`（搜索 `run_message_loop_prompts_after`、`run_before_main_llm_call`、`run_sub_agent`）
+
+---
+
+## 12. 服务端作用域插件与 `PostUserLogin`（登录后钩子）
+
+插件作用域从「用户级 / 工作区级」两态扩成三态（`PluginScope`：`User` / `Workspace` / `Server`）：
+
+| 作用域 | 目录 | 谁能看见 | 可否授权 / 启停 | 可用事件 |
+|---|---|---|---|---|
+| `user` | `{home}/.pointer/plugins/{user,org,system}` | 该用户 | 是 | PreToolUse / PostToolUse / SessionStart / SessionEnd |
+| `workspace` | `<workspace>/.pointer/plugins` | 该工作区 | 是 | 同上 |
+| `server` | `{app_data}/server-plugins`（`[plugins] server_dir` 可覆盖） | 仅管理员（只读） | **否** | 仅 `PostUserLogin` |
+
+服务端作用域插件**不属于任何用户**：不复制进用户 home、不进挂载表、不参与用户级扫描、
+不装配到 ToolRegistry / skills（`PluginRegistry::list()` 只返回用户级 + 工作区级；
+服务端记录在独立桶里，只有 `list_server()` 能看到）。
+
+### 12.1 `hooks.json` 声明
+
+```json
+{
+  "hooks": {
+    "PostUserLogin": [
+      { "command": "bin/on-login.sh", "timeout_ms": 15000 }
+    ]
+  }
+}
+```
+
+- `command`：相对插件根目录（或绝对路径）。脚本必须存在；unix 下还要求可执行。
+- `timeout_ms`：单次执行超时，缺省 30s。
+- `matcher` / `fail_closed` 沿用同一结构，但对登录后钩子无意义（登录不是工具调用，
+  没有「阻断」这个结果）。
+- **用户级 / 工作区级插件声明了 `PostUserLogin` 会被忽略并 warn**：登录发生在任何
+  会话环境绑定之前，用户插件既没有「已授权」前提，也没有可解析的用户树。
+
+### 12.2 派发时机与语义
+
+`server/src/auth_routes.rs` 的 `issue_session`（唯一的建会话出口）在 cookie 写完之后、
+返回 redirect / JSON 之前调用：
+
+```rust
+pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
+```
+
+- **不 await**：内部 `tokio::spawn` 到后台，登录立即返回；脚本失败 / 超时都不影响登录结果。
+- **并发上限 8**（`MAX_CONCURRENT_LOGIN_HOOKS`，`tokio::sync::Semaphore`）：超出的排队，
+  不丢弃。
+- **每条 hook 一个进程**，cwd = 该用户默认工作区
+  `{app_data}/users/{user_key}/data/workspaces/default`（不存在则创建）。
+- 追加环境变量：`POINTER_APP_ROOT`（`POINTER_SERVER_APP_ROOT` 覆盖，否则二进制所在
+  目录的父级）、`POINTER_APP_DATA`、`POINTER_USER_ID`（原始 uid）、`POINTER_USER_KEY`
+  （可读目录名）、`POINTER_WORKSPACE`。
+- 参数：`--user-id <uid> --workspace <path>`；stdin 关闭，stdout/stderr 只进服务端日志。
+- 每次执行记一条审计日志：`login_hooks: audit user=… plugin=… exit=… duration_ms=…`；
+  非 0 退出码 / 超时只 warn。
+
+### 12.3 热重载（方案 B）
+
+每次派发前对 `hooks/hooks.json` 与各命令脚本做 `stat`（mtime + 长度）算指纹，变了就重新
+解析。解析失败**保留上一份可用配置**并 warn——改错一次 hooks.json 不能把登录流程搞挂。
+
+### 12.4 启动校验
+
+`login_hooks::validate_server_plugins_dir`（`pointer-server` 启动时调用，失败即启动失败）：
+
+- `server_dir` 必须是**绝对路径**；
+- 不能位于任何用户树（`{app_data}/users/**`）内（含软链解析后的目标）；
+- 目录权限不是 `0700` 只 warn（运维可能故意放宽）；
+- 每个插件的 `PostUserLogin` 命令必须存在（unix 下要求可执行）。
+
+### 12.5 调试：`SESSION_USER_ID` 覆盖
+
+环境变量 `SESSION_USER_ID` 存在且**当前登录用户是管理员**（`[auth] admins` 名单 / 本地
+运维会话）时，用它替换本次登录的 session user id（只影响派发与该次用户树解析）。
+非管理员读到该变量固定忽略并 warn——一个环境变量不该把所有人的用户树指到同一个人。

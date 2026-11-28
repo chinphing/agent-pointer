@@ -1132,6 +1132,7 @@
       "empty": "暂无插件。可将 Claude 格式插件目录导入到",
       "summary": "{total} 个插件 · {enabled} 个已启用",
       "workspace": "工作区",
+      "serverScope": "服务端",
       "noDesc": "（无描述）",
       "details": "详情",
       "cannotEnable": "无法启用",

@@ -352,6 +352,7 @@ mod tests {
     use crate::extensions::{MessageLoopPromptsAfterContext, MessageLoopPromptsAfterHook};
     use crate::models::ChatMessage;
     use crate::plugins::registry::{PluginRegistry, PluginStatus};
+    use crate::plugins::PluginScope;
 
     fn build_registries() -> (
         ToolRegistry,
@@ -377,10 +378,10 @@ mod tests {
         let auth_file = tmp.path().join("auth.json");
         let reg = PluginRegistry::with_auth_path(auth_file);
 
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         reg.authorize("com.example.demo").unwrap();
         reg.enable("com.example.demo").unwrap();
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         let record = reg.get("com.example.demo").unwrap();
         assert_eq!(record.status, PluginStatus::Enabled);
 
@@ -440,10 +441,10 @@ mod tests {
         let auth_file = tmp.path().join("auth.json");
         let reg = PluginRegistry::with_auth_path(auth_file);
 
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         reg.authorize("com.example.demo").unwrap();
         reg.enable("com.example.demo").unwrap();
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         let record = reg.get("com.example.demo").unwrap();
 
         let (tools, skills, agents, extensions, hook_registry) = build_registries();
@@ -482,10 +483,10 @@ mod tests {
         let plugin_dir = write_example_plugin(&root, "com.example.demo").unwrap();
         let auth_file = tmp.path().join("auth.json");
         let reg = PluginRegistry::with_auth_path(auth_file);
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         reg.authorize("com.example.demo").unwrap();
         reg.enable("com.example.demo").unwrap();
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         let record = reg.get("com.example.demo").unwrap();
 
         let (tools, skills, agents, extensions, hook_registry) = build_registries();
@@ -520,10 +521,10 @@ mod tests {
         let plugin_dir = write_example_plugin(&root, "com.example.demo").unwrap();
         let auth_file = tmp.path().join("auth.json");
         let reg = PluginRegistry::with_auth_path(auth_file);
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         reg.authorize("com.example.demo").unwrap();
         reg.enable("com.example.demo").unwrap();
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
+        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         let record = reg.get("com.example.demo").unwrap();
 
         let (tools, skills, agents, extensions, hook_registry) = build_registries();

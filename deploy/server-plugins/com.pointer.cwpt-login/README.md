@@ -23,7 +23,7 @@ cp -R deploy/server-plugins/com.pointer.cwpt-login /var/lib/pointer/server-plugi
 
 | 来源 | 内容 |
 |---|---|
-| 环境变量 | `POINTER_USER_ID`、`POINTER_USER_KEY`、`POINTER_WORKSPACE`、`POINTER_APP_ROOT`、`POINTER_APP_DATA` |
+| 环境变量 | `POINTER_USER_ID`、`POINTER_USER_KEY`、`POINTER_WORKSPACE` |
 | 参数 | `--user-id <uid> --workspace <path>` |
 
 `login_id` 取 `POINTER_USER_ID` 去掉身份源前缀（`portal:fanwei1` → `fanwei1`）。

@@ -40,9 +40,6 @@ pub const MAX_CONCURRENT_LOGIN_HOOKS: usize = 8;
 /// 调试用的会话用户覆盖变量（只有管理员能用，见 [`resolve_session_user_id`]）。
 pub const SESSION_USER_ID_ENV: &str = "SESSION_USER_ID";
 
-/// 安装根覆盖变量（`POINTER_APP_ROOT` 的来源）。
-pub const APP_ROOT_ENV: &str = "POINTER_SERVER_APP_ROOT";
-
 /// 单条 hook 的执行结果（审计 / 单测观察用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginHookOutcome {
@@ -331,36 +328,12 @@ pub fn default_user_workspace(session_user_id: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// 安装根：`POINTER_SERVER_APP_ROOT` → 二进制所在目录的父级。
-fn install_root() -> PathBuf {
-    if let Ok(raw) = std::env::var(APP_ROOT_ENV) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| {
-            exe.parent()
-                .and_then(|bin| bin.parent())
-                .map(Path::to_path_buf)
-        })
-        .unwrap_or_default()
-}
-
 /// 追加给 hook 进程的环境变量（`POINTER_*`）。
+///
+/// 只给用户维度的三项：uid、可读目录名、工作区。安装根与应用数据目录**不**下发——
+/// 登录钩子是服务端作用域插件，拿到宿主目录只会鼓励它去读写别人的树。
 fn hook_env(user_id: &str, workspace: &Path) -> Vec<(String, String)> {
-    let app_data = crate::storage::app_data_dir().unwrap_or_default();
     vec![
-        (
-            "POINTER_APP_ROOT".to_string(),
-            install_root().to_string_lossy().to_string(),
-        ),
-        (
-            "POINTER_APP_DATA".to_string(),
-            app_data.to_string_lossy().to_string(),
-        ),
         ("POINTER_USER_ID".to_string(), user_id.to_string()),
         (
             "POINTER_USER_KEY".to_string(),
@@ -785,7 +758,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn concurrency_is_capped() {
-        let iso = isolate();
+        let _iso = isolate();
         let root = tempfile::tempdir().unwrap();
         let entries: Vec<String> = (0..10)
             .map(|i| format!(r#"{{"matcher":"{i}","command":"bin/step.sh"}}"#))
@@ -798,13 +771,16 @@ mod tests {
         write_script(
             &plugin,
             "bin/step.sh",
-            "#!/bin/sh\necho S >> \"$POINTER_APP_DATA/concurrency.log\"\nsleep 0.3\necho E >> \"$POINTER_APP_DATA/concurrency.log\"\n",
+            "#!/bin/sh\necho S >> \"$POINTER_WORKSPACE/concurrency.log\"\nsleep 0.3\necho E >> \"$POINTER_WORKSPACE/concurrency.log\"\n",
         );
 
         let outcomes = run_post_user_login_hooks(root.path(), "conc-user").await;
         assert_eq!(outcomes.len(), 10, "10 条 hook 都应执行（排队不丢弃）");
 
-        let log = fs::read_to_string(iso.app_data.path().join("concurrency.log")).unwrap();
+        let log_path = default_user_workspace("conc-user")
+            .unwrap()
+            .join("concurrency.log");
+        let log = fs::read_to_string(&log_path).unwrap();
         let mut running = 0i32;
         let mut peak = 0i32;
         let mut starts = 0;
@@ -825,6 +801,57 @@ mod tests {
             "并发峰值 {peak} 超过上限 {MAX_CONCURRENT_LOGIN_HOOKS}"
         );
         assert!(peak >= 2, "并发峰值 {peak}：没有真正并行执行");
+    }
+
+    /// 回归：hook 进程只拿到用户维度的三个 `POINTER_*`。
+    ///
+    /// 安装根（`POINTER_APP_ROOT`）与应用数据目录（`POINTER_APP_DATA`）不再下发——
+    /// 服务端作用域插件拿到宿主目录只会去读写别人的树。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_env_exposes_only_user_scoped_pointer_vars() {
+        let _iso = isolate();
+        let root = tempfile::tempdir().unwrap();
+        let plugin = write_plugin(
+            root.path(),
+            "com.example.env",
+            r#"{"hooks":{"PostUserLogin":[{"command":"bin/env.sh"}]}}"#,
+        );
+        write_script(
+            &plugin,
+            "bin/env.sh",
+            "#!/bin/sh\nenv | grep '^POINTER_' > \"$POINTER_WORKSPACE/hook-env.txt\"\n",
+        );
+
+        let outcomes = run_post_user_login_hooks(root.path(), "env-user").await;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].exit_code, Some(0));
+
+        let dump = default_user_workspace("env-user")
+            .unwrap()
+            .join("hook-env.txt");
+        let text = fs::read_to_string(&dump).unwrap();
+        let keys: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(key, _)| key))
+            .collect();
+        for expected in ["POINTER_USER_ID", "POINTER_USER_KEY", "POINTER_WORKSPACE"] {
+            assert!(
+                keys.contains(&expected),
+                "缺少 {expected}，实际环境: {text:?}"
+            );
+        }
+        // 父进程可能自带别的 POINTER_*（CI / 本机），只断言这三项没有下发。
+        for forbidden in [
+            "POINTER_APP_ROOT",
+            "POINTER_APP_DATA",
+            "POINTER_SERVER_APP_ROOT",
+        ] {
+            assert!(
+                !keys.contains(&forbidden),
+                "{forbidden} 不应下发给登录钩子，实际环境: {text:?}"
+            );
+        }
     }
 
     /// 热重载：改 hooks.json 后下一次派发读到新命令。

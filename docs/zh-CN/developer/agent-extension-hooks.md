@@ -327,9 +327,8 @@ pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
   不丢弃。
 - **每条 hook 一个进程**，cwd = 该用户默认工作区
   `{app_data}/users/{user_key}/data/workspaces/default`（不存在则创建）。
-- 追加环境变量：`POINTER_APP_ROOT`（`POINTER_SERVER_APP_ROOT` 覆盖，否则二进制所在
-  目录的父级）、`POINTER_APP_DATA`、`POINTER_USER_ID`（原始 uid）、`POINTER_USER_KEY`
-  （可读目录名）、`POINTER_WORKSPACE`。
+- 追加环境变量：`POINTER_USER_ID`（原始 uid）、`POINTER_USER_KEY`（可读目录名）、
+  `POINTER_WORKSPACE`。
 - 参数：`--user-id <uid> --workspace <path>`；stdin 关闭，stdout/stderr 只进服务端日志。
 - 每次执行记一条审计日志：`login_hooks: audit user=… plugin=… exit=… duration_ms=…`；
   非 0 退出码 / 超时只 warn。

@@ -332,9 +332,8 @@ pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
   queue instead of being dropped.
 - **One process per hook**, cwd = the user's default workspace
   `{app_data}/users/{user_key}/data/workspaces/default` (created when missing).
-- Extra environment: `POINTER_APP_ROOT` (`POINTER_SERVER_APP_ROOT` override, else the parent of
-  the binary directory), `POINTER_APP_DATA`, `POINTER_USER_ID` (raw uid), `POINTER_USER_KEY`
-  (readable directory name), `POINTER_WORKSPACE`.
+- Extra environment: `POINTER_USER_ID` (raw uid), `POINTER_USER_KEY` (readable directory name),
+  `POINTER_WORKSPACE`.
 - Arguments: `--user-id <uid> --workspace <path>`; stdin is closed, stdout/stderr go to the
   server log only.
 - Every execution writes one audit line:

@@ -67,6 +67,19 @@ pub const SANDBOX_DATA_ROOT: &str = "/data";
 pub const SANDBOX_USER_SKILLS_ROOT: &str = "/home/pointer/.pointer/skills/user";
 
 /// True when `path` is the sandbox workspaces catalog (not a project subdir).
+/// 路径形状是否就是「某个用户的默认工作区」：`.../data/workspaces/default`。
+///
+/// 去哈希之前写过带 `u<hash>` 用户目录的宿主默认工作区，换档位后这些行
+/// 的路径已经对不上当前用户 key，但形状没变——按形状归到默认工作区，
+/// 比按用户 key 反推更稳，也不会把用户自己选的项目目录误判进来。
+pub fn is_default_workspace_path(path: &str) -> bool {
+    let trimmed = path
+        .trim()
+        .trim_end_matches(['/', '\\'])
+        .replace('\\', "/");
+    trimmed.ends_with("/data/workspaces/default")
+}
+
 pub fn is_sandbox_workspaces_catalog(path: &str) -> bool {
     let trimmed = path
         .trim()

@@ -750,10 +750,9 @@ impl ConversationStore {
             if !unset {
                 return Ok(false);
             }
-            let Some((project_id, _root)) = ensure_default_project_for_user(conn, uid)? else {
+            let Some((project_id, display)) = ensure_default_project_for_user(conn, uid)? else {
                 return Ok(false);
             };
-            let display = crate::workspace_service::default_project_workspace_display(uid)?;
             let updated = conn.execute(
                 "UPDATE conversations SET workspace_root = ?2, project_id = ?1
                  WHERE id = ?3
@@ -1941,13 +1940,12 @@ fn reconcile_defaults_for_known_users(conn: &Connection) -> Result<()> {
 /// Ensure the signed-in user has exactly one default project, and adopt it for
 /// conversations that were created without a workspace.
 fn reconcile_default_project_for_user(conn: &Connection, session_user_id: &str) -> Result<()> {
-    let Some((project_id, root)) = ensure_default_project_for_user(conn, session_user_id)? else {
+    let Some((project_id, display)) = ensure_default_project_for_user(conn, session_user_id)? else {
         return Ok(());
     };
     let uid = session_user::normalize_session_user_id(session_user_id);
-    // 会话行上的工作区写法与界面选择工作区一致：本地档位宿主路径，沙箱档位
+    // `display` 与界面选择工作区同一口径：本地档位宿主路径，沙箱档位
     // guest `/data/workspaces/default`。写死宿主路径会让同一用户出现两种形态。
-    let display = crate::workspace_service::default_project_workspace_display(uid)?;
     // 接口创建的会话（POST /api/chat 等）没有工作区，右侧工作区面板因此空白。
     // 归属只认会话行自己的 `session_user_id`，绝不按当前登录者回填。
     let adopted = conn.execute(
@@ -1962,13 +1960,44 @@ fn reconcile_default_project_for_user(conn: &Connection, session_user_id: &str) 
              session_user_id={uid} workspace={display}"
         );
     }
+    // 历史上按「宿主路径」写进会话的默认工作区（沙箱档位下会被
+    // `SelectedHost` 拒掉）就地纠正成当前档位的写法。按路径形状认
+    // `.../data/workspaces/default`，用户自己选的项目目录不动。
+    {
+        let host_default = crate::user_data_paths::default_workspace_host_path(uid, "")?
+            .to_string_lossy()
+            .into_owned();
+        let mut fixed = 0;
+        if !host_default.is_empty() && host_default != display {
+            fixed += conn.execute(
+                "UPDATE conversations SET workspace_root = ?1
+                 WHERE workspace_root = ?2 AND trim(session_user_id) = ?3",
+                params![display, host_default, uid],
+            )?;
+        }
+        // 去哈希之前的行用的是 `u<hash>` 用户目录，路径对不上当前 key，只能按形状认。
+        fixed += conn.execute(
+            "UPDATE conversations SET workspace_root = ?1
+             WHERE trim(session_user_id) = ?2
+               AND workspace_root != ?1
+               AND (workspace_root LIKE '%/data/workspaces/default'
+                    OR workspace_root LIKE '%\\data\\workspaces\\default')",
+            params![display, uid],
+        )?;
+        if fixed > 0 {
+            log::info!(
+                "conversation_store: normalized {fixed} conversation workspace(s) \
+                 session_user_id={uid} -> {display}"
+            );
+        }
+    }
     conn.execute(
         "UPDATE conversations SET project_id = ?1
          WHERE workspace_root = ?2 AND trim(session_user_id) = ?3",
-        params![project_id, root, uid],
+        params![project_id, display, uid],
     )?;
     log::info!(
-        "conversation_store: reconciled default project session_user_id={uid} workspace={root}"
+        "conversation_store: reconciled default project session_user_id={uid} workspace={display}"
     );
     Ok(())
 }
@@ -1984,9 +2013,10 @@ fn ensure_default_project_for_user(
     if uid.is_empty() {
         return Ok(None);
     }
-    let root = crate::user_data_paths::default_workspace_host_path(uid, "")?
-        .to_string_lossy()
-        .into_owned();
+    // 默认项目存的是「界面看到的那个路径」：本地档位宿主路径，沙箱档位
+    // guest `/data/workspaces/default`。写死宿主路径会让沙箱档位下的新建
+    // 会话带着宿主路径进来，被 `SelectedHost` 校验直接拒掉。
+    let root = crate::workspace_service::default_project_workspace_display(uid)?;
     if root.is_empty() {
         return Ok(None);
     }

@@ -815,6 +815,11 @@ fn container_workspace(
         );
         return Ok(guest);
     }
+    // 旧行存的宿主默认工作区可能挂在别的用户目录下（去哈希之前写的），
+    // 按形状归到默认工作区，避免整轮对话被 `SelectedHost` 拒掉。
+    if crate::workspace_resolve::is_default_workspace_path(&requested.to_string_lossy()) {
+        return Ok(default);
+    }
     match choose_workspace(requested)? {
         WorkspaceChoice::Guest(path) => {
             let text = path.to_string_lossy();

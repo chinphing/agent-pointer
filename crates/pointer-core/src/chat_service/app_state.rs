@@ -2184,7 +2184,7 @@ impl AppState {
 #[cfg(test)]
 mod active_main_task_board_tests {
     use super::{AppState, FileWriteLockManager, ToolExecutionScope};
-    use crate::models::DebugSessionSettings;
+    use crate::models::{DebugSessionSettings, UserRuntimeOverlay, UserSettings};
     use crate::platform_auth::{PlatformSession, PlatformUserSummary};
     use crate::task_board::{
         main_turn_task_board_store_key, sub_agent_task_board_store_key, BoardDocument,
@@ -2644,6 +2644,74 @@ mod active_main_task_board_tests {
             .find(|p| p.id == "vllm-local")
             .unwrap();
         assert_eq!(p.api_key, "sk-user-new");
+    }
+
+    /// 共享层（org）provider 必须对所有用户可见，即使用户自己的 overlay 是空的。
+    ///
+    /// 现场故障：两个用户 SSO 登录后发消息，run 立刻 failed
+    /// 「尚未配置 API Key（deepseek）」。provider / 密钥属于**共享层**
+    /// （`share_settings.json`），用户层只存个人偏好；身份显式化（`*_for(uid)`）
+    /// 不能把「共享层 provider 对所有用户可见」这条语义弄丢。
+    ///
+    /// 这个用例不依赖人工起服务：共享层写一份 provider，用户层为空，
+    /// 直接断言有效设置（含合并后的模型设置）里拿得到 provider 与 key。
+    #[test]
+    fn shared_provider_visible_to_user_with_empty_overlay() {
+        let _guard = isolate_app_data_dir();
+        // 共享层：org 配好 deepseek + 密钥（落盘时加密，读回解密）。
+        let mut share = UserSettings::default();
+        share.providers = vec![provider_fixture("deepseek", "sk-share-org", None)];
+        share.active_provider_id = "deepseek".into();
+        share.model = "deepseek-chat".into();
+        crate::storage::save_share_settings(&share).expect("save share settings");
+
+        let state = AppState::new();
+        // 用户层为空：没有 settings.json，也没有 runtime overlay。
+        for uid in ["portal:admin", "portal:fanwei1"] {
+            let view = state.effective_settings_view_for(Some(uid));
+            assert_eq!(
+                view.user.providers.len(),
+                1,
+                "{uid}: 共享层 provider 必须出现在用户视图里"
+            );
+            assert_eq!(view.user.providers[0].id, "deepseek");
+            assert_eq!(
+                view.user.providers[0].api_key, "sk-share-org",
+                "{uid}: 共享层密钥必须解密后可见"
+            );
+            assert_eq!(view.user.active_provider_id, "deepseek");
+            assert_eq!(view.user.model, "deepseek-chat");
+
+            // run 实际用的合并设置同样要带 key（这是「尚未配置 API Key」的判定点）。
+            let merged = state.effective_settings_for(Some(uid));
+            assert_eq!(
+                merged.active_provider_id, "deepseek",
+                "{uid}: active provider 必须来自共享层"
+            );
+            assert_eq!(
+                merged.api_key, "sk-share-org",
+                "{uid}: run 拿到的有效设置必须含共享层密钥"
+            );
+        }
+
+        // 用户 overlay 只覆盖个人字段，不覆盖共享层 provider。
+        crate::storage::save_user_runtime_overlay(
+            "portal:fanwei1",
+            &UserRuntimeOverlay {
+                terminal_env_overrides: Some(
+                    [("POINTER_ONLY_ME".to_string(), "1".to_string())]
+                        .into_iter()
+                        .collect(),
+                ),
+                max_parallel_tool_calls: Some(2),
+                max_parallel_sub_agents: None,
+            },
+        )
+        .expect("save overlay");
+        let view = state.effective_settings_view_for(Some("portal:fanwei1"));
+        assert_eq!(view.user.providers.len(), 1);
+        assert_eq!(view.user.providers[0].api_key, "sk-share-org");
+        assert_eq!(view.user.max_parallel_tool_calls, Some(2));
     }
 
     /// 放进 `[auth] admins` 名单的测试账号（独占 uid，避免撞上并发测试）。

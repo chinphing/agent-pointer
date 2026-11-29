@@ -473,7 +473,15 @@ async fn run_async(args: RunArgs) -> Result<i32> {
     std::fs::write(&settings_path, serde_json::to_vec_pretty(&user_settings)?)
         .with_context(|| format!("failed to write {}", settings_path.display()))?;
 
-    let state = Arc::new(AppState::new());
+    // 入口层显式声明操作者：CLI 是 standalone 单用户，归属本地操作者。
+    // 库内部不再回落身份，`AppState::new` 读设置时必须靠这里赋值。
+    // guard 只包住同步构造：线程级作用域不能跨 `await` 持有。
+    let state = {
+        let _operator = pointer_core::session_user_env::SessionUserIdGuard::enter(
+            pointer_core::platform_auth::LOCAL_USER_ID.to_string(),
+        );
+        Arc::new(AppState::new())
+    };
     {
         let mut platform = state.platform_config.write();
         platform.providers = vec![ProviderConfig {

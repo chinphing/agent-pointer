@@ -315,15 +315,24 @@ mod tests {
 
     #[test]
     fn resolves_file_uri_as_local_path() {
-        let file = std::env::temp_dir().join(format!(
-            "pointer-outbound-resolve-{}.txt",
-            uuid::Uuid::new_v4()
-        ));
+        // 用户路径要经过会话映射才能交付：没有会话时 `accept_host_media_path`
+        // 直接拒绝。以前用 `std::env::temp_dir()` 且不绑会话，靠「宿主机上文件
+        // 存在」偶然通过，Linux 上必挂。
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _session = pointer_core::env::EnvironmentGuard::enter(
+            pointer_core::env::SessionEnv::open_roots(
+                "outbound-file-uri",
+                tmp.path(),
+                tmp.path(),
+                tmp.path(),
+            )
+            .expect("session"),
+        );
+        let file = tmp.path().join("hello.txt");
         std::fs::write(&file, b"hello").unwrap();
         let uri = format!("file://{}", file.display());
         let resolved = resolve_outbound_media(&uri).expect("resolve file uri");
         assert_eq!(resolved.media.bytes, b"hello");
-        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

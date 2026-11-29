@@ -392,18 +392,30 @@ impl WorktreeManager {
     }
 
     /// Whether `path` is one of this app's managed checkouts.
-    pub fn is_managed_path(&self, path: &Path) -> bool {
+    ///
+    /// The three answers are deliberately distinct:
+    ///
+    /// - **no bound environment** — `Err`: the caller must decide how to
+    ///   degrade; "I cannot know" is not the same as "not managed";
+    /// - **bound, but `path` is missing / unresolvable or outside the managed
+    ///   `{4hex}/{repo}` layout** — `Ok(false)`;
+    /// - **bound, inside the managed layout** — `Ok(true)`.
+    pub fn is_managed_path(&self, path: &Path) -> Result<bool> {
+        // Take the environment first: `canonicalize_path` fails both when there
+        // is no binding and when the path does not exist, and only the former
+        // is "unknown".
+        git::active_git_env().context("worktree 路径判断缺少绑定的执行环境")?;
         let Ok(canonical) = canonicalize_path(path) else {
-            return false;
+            return Ok(false);
         };
         let managed_root = canonicalize_path_or_original(&self.settings.root);
-        has_managed_layout(&managed_root, &canonical)
+        Ok(has_managed_layout(&managed_root, &canonical))
     }
 
     fn managed_checkout(&self, checkout: &Path) -> Result<PathBuf> {
         let canonical = canonicalize_path(checkout)
             .with_context(|| format!("cannot resolve worktree {}", checkout.display()))?;
-        if !self.is_managed_path(&canonical) {
+        if !self.is_managed_path(&canonical)? {
             bail!("{} is not a managed worktree", checkout.display());
         }
         Ok(canonical)
@@ -769,8 +781,36 @@ mod tests {
                     base: None,
                 })
                 .unwrap();
-            assert!(manager.is_managed_path(&created.root));
-            assert!(!manager.is_managed_path(&repo));
+            assert!(manager.is_managed_path(&created.root).unwrap());
+            assert!(!manager.is_managed_path(&repo).unwrap());
+        });
+    }
+
+    #[test]
+    fn is_managed_path_reports_a_missing_environment_instead_of_false() {
+        // 没有绑定执行环境：既不能回落到宿主，也不能谎称「不是托管」。
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager(&temp);
+        let error = manager
+            .is_managed_path(&temp.path().join("managed/0a1b/repo"))
+            .expect_err("unbound environment must be an error, not a silent false");
+        assert!(
+            format!("{error}").contains("缺少绑定的执行环境"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn is_managed_path_is_false_for_missing_and_unmanaged_paths() {
+        with_host_git(|| {
+            let (temp, repo) = init_repo();
+            let manager = manager(&temp);
+            // Bound, but the path never existed.
+            assert!(!manager
+                .is_managed_path(&temp.path().join("managed/0a1b/never-created"))
+                .unwrap());
+            // Bound, exists, but is not under the managed layout.
+            assert!(!manager.is_managed_path(&repo).unwrap());
         });
     }
 }

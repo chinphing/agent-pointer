@@ -6,7 +6,9 @@
 //! meant editing all of them and hoping they stayed aligned. The chain now lives here.
 //!
 //! `classify_workspace` is the read-only label used by the UI and the API; it never
-//! changes behaviour and is not on the tool hot path.
+//! changes behaviour and is not on the tool hot path. It returns an error when no
+//! execution environment is bound, because "managed worktree or not" cannot be
+//! answered without one.
 
 
 use std::path::{Component, Path, PathBuf};
@@ -362,18 +364,22 @@ impl WorkspaceKind {
     }
 }
 
-/// Label a workspace path. Unknown / missing paths are reported as [`WorkspaceKind::Project`].
-pub fn classify_workspace(path: &Path) -> WorkspaceKind {
+/// Label a workspace path.
+///
+/// Sandboxes are recognized without an execution environment. Every other
+/// answer depends on whether the path is a managed worktree, which needs one:
+/// an unbound caller gets `Err` instead of a silently wrong
+/// [`WorkspaceKind::Project`]. Missing paths under a bound environment are
+/// `Ok(WorkspaceKind::Project)`.
+pub fn classify_workspace(path: &Path) -> Result<WorkspaceKind> {
     if crate::session_sandbox::SessionSandbox::is_sandbox(path).unwrap_or(false) {
-        return WorkspaceKind::Sandbox;
+        return Ok(WorkspaceKind::Sandbox);
     }
-    let managed = crate::worktree::WorktreeManager::for_app()
-        .map(|manager| manager.is_managed_path(path))
-        .unwrap_or(false);
-    if managed {
-        return WorkspaceKind::Worktree;
+    let manager = crate::worktree::WorktreeManager::for_app()?;
+    if manager.is_managed_path(path)? {
+        return Ok(WorkspaceKind::Worktree);
     }
-    WorkspaceKind::Project
+    Ok(WorkspaceKind::Project)
 }
 
 
@@ -528,11 +534,46 @@ mod tests {
         crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
         let sandbox = temp.path().join("session-sandboxes").join("user-1");
         std::fs::create_dir_all(&sandbox).unwrap();
-        assert_eq!(classify_workspace(&sandbox), WorkspaceKind::Sandbox);
         assert_eq!(
-            classify_workspace(Path::new("/tmp/not-a-sandbox")),
-            WorkspaceKind::Project
+            classify_workspace(&sandbox).unwrap(),
+            WorkspaceKind::Sandbox
         );
+        // 非沙箱路径要看是不是托管 checkout，没有绑定环境时只能报错。
+        assert!(classify_workspace(Path::new("/tmp/not-a-sandbox")).is_err());
+    }
+
+    /// 托管判定需要执行环境：无绑定报错，绑定了才给出 Project / Worktree。
+    #[test]
+    fn classify_workspace_needs_an_environment_and_labels_managed_checkouts() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let plain = temp.path().join("plain-project");
+        std::fs::create_dir_all(&plain).unwrap();
+
+        let error =
+            classify_workspace(&plain).expect_err("unbound environment must be an error");
+        assert!(
+            format!("{error}").contains("缺少绑定的执行环境"),
+            "unexpected error: {error:#}"
+        );
+
+        crate::worktree::test_support::with_host_git(|| {
+            let (_repo_temp, repo) = crate::worktree::test_support::init_repo();
+            let manager = crate::worktree::WorktreeManager::for_app().unwrap();
+            let created = manager
+                .create(&crate::worktree::CreateWorktree {
+                    source_cwd: repo.clone(),
+                    base: None,
+                })
+                .unwrap();
+            assert_eq!(
+                classify_workspace(&created.root).unwrap(),
+                WorkspaceKind::Worktree
+            );
+            assert_eq!(classify_workspace(&repo).unwrap(), WorkspaceKind::Project);
+            assert_eq!(classify_workspace(&plain).unwrap(), WorkspaceKind::Project);
+        });
     }
 
     #[test]

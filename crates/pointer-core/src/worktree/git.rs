@@ -44,7 +44,10 @@ pub(crate) fn with_git_env<T>(env: Arc<dyn Environment>, body: impl FnOnce() -> 
 /// Resolved from the explicit binding only. When a session environment is
 /// already bound for this turn it is reused; otherwise this is a wiring bug and
 /// returns an error rather than falling back to the host.
-fn active_git_env() -> Result<Arc<dyn Environment>> {
+///
+/// Path predicates call this **before** canonicalizing so they can tell "no
+/// binding, I cannot know" apart from "bound, and this path is not managed".
+pub(crate) fn active_git_env() -> Result<Arc<dyn Environment>> {
     if let Some(env) = GIT_ENV.with(|slot| slot.borrow().clone()) {
         return Ok(env);
     }

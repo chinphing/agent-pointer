@@ -277,7 +277,8 @@ pub fn remove_for_conversation_with_manager(
         return Ok(None);
     }
     let root = PathBuf::from(path);
-    if !manager.is_managed_path(&root) {
+    // 缺少绑定环境时向上报错：静默跳过会留下一个删不掉的 checkout。
+    if !manager.is_managed_path(&root)? {
         return Ok(None);
     }
     // Never delete a checkout another conversation owns.

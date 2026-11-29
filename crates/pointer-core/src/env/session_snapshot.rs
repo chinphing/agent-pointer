@@ -140,6 +140,14 @@ pub fn current() -> Option<Arc<SessionSnapshot>> {
         .flatten()
 }
 
+/// 当前回合的标记：快照对象的地址，回合内稳定、跨回合不同。
+///
+/// 用来判定「线程槽里的值是不是本回合写的」。没有快照（设置页扫描、
+/// `spawn_blocking` 闭包）时返回 `0`，此时线程槽就是该作用域唯一的来源。
+pub fn token() -> usize {
+    current().map(|snapshot| Arc::as_ptr(&snapshot) as usize).unwrap_or(0)
+}
+
 /// 当前回合的会话身份（uid）。
 pub fn current_user_id() -> Option<String> {
     current().map(|snapshot| snapshot.session_user_id().to_string())

@@ -27,3 +27,41 @@ pub fn current_identity() -> Option<String> {
         .map(|uid| uid.trim().to_string())
         .filter(|uid| !uid.is_empty())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::session_snapshot::{self, SessionSnapshot};
+
+    fn session(dir: &std::path::Path, scope: &str) -> crate::env::SessionEnv {
+        crate::env::SessionEnv::open_roots(scope, dir, dir, dir).expect("session")
+    }
+
+    /// 另一个回合留在同一线程上的用户槽，不能顶掉本回合的快照。
+    #[tokio::test]
+    async fn stale_thread_slot_does_not_override_turn_user() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _stale = SessionUserIdGuard::enter("intruder".to_string());
+
+        let snapshot = SessionSnapshot::new("conv-1", "alice", session(dir.path(), "alice"), dir.path());
+        session_snapshot::run_scoped(snapshot, async {
+            assert_eq!(
+                current_session_user_id().as_deref(),
+                Some("alice"),
+                "读到的是 {:?}",
+                current_session_user_id()
+            );
+            assert_eq!(current_identity().as_deref(), Some("alice"));
+        })
+        .await;
+    }
+
+    /// 没有回合快照时（设置页扫描 / spawn_blocking），线程槽仍是唯一来源。
+    #[test]
+    fn thread_slot_still_answers_without_a_turn() {
+        let guard = SessionUserIdGuard::enter("bob".to_string());
+        assert_eq!(current_session_user_id().as_deref(), Some("bob"));
+        drop(guard);
+        assert!(current_session_user_id().is_none());
+    }
+}

@@ -917,19 +917,22 @@ pub fn workspace_dir_error(env: Option<&dyn Environment>, path: &Path) -> Option
 }
 
 thread_local! {
-    static CURRENT_ENV: RefCell<Option<SessionEnv>> = const { RefCell::new(None) };
+    // (写入时的回合标记, 环境)：标记与本回合不一致时直接忽略，
+    // 不让别的回合留在同一线程上的残留顶掉本回合的快照。
+    static CURRENT_ENV: RefCell<Option<(usize, SessionEnv)>> = const { RefCell::new(None) };
 }
 
 /// 会话级环境绑定。tokio 任务换线程后 thread-local 不会跟随，每个重新进入的分发点都要重放。
 ///
 /// 槽里只能是 [`SessionEnv`]。整机文件视图放不进来。
 pub struct EnvironmentGuard {
-    previous: Option<SessionEnv>,
+    previous: Option<(usize, SessionEnv)>,
 }
 
 impl EnvironmentGuard {
     pub fn enter(env: SessionEnv) -> Self {
-        let previous = CURRENT_ENV.with(|slot| slot.borrow_mut().replace(env));
+        let next = (session_snapshot::token(), env);
+        let previous = CURRENT_ENV.with(|slot| slot.borrow_mut().replace(next));
         Self { previous }
     }
 
@@ -961,8 +964,11 @@ impl Drop for EnvironmentGuard {
 /// 不再存在「整回合持有一个 thread-local guard」的形态，所以并发回合不会互相
 /// 覆盖，也不会把 `previous` 写到别的线程上。
 pub fn current_session() -> Option<SessionEnv> {
+    let token = session_snapshot::token();
     CURRENT_ENV
         .with(|slot| slot.borrow().clone())
+        .filter(|(owner, _)| *owner == token)
+        .map(|(_, env)| env)
         .or_else(|| session_snapshot::current().map(|snapshot| snapshot.session().clone()))
 }
 
@@ -1033,6 +1039,36 @@ mod tests {
             format!("{error:#}").contains("bad environment config"),
             "unexpected error: {error:#}"
         );
+    }
+
+    /// 并发回合共用工作线程时，另一个回合留在该线程上的绑定不能顶掉本回合。
+    #[tokio::test]
+    async fn stale_thread_slot_does_not_override_turn_snapshot() {
+        let other_dir = tempfile::tempdir().expect("tempdir");
+        let other = SessionEnv::open_roots("other", other_dir.path(), other_dir.path(), other_dir.path())
+            .expect("other session");
+        // 模拟「另一个回合在这个线程上绑过环境」：没有本回合快照时写入。
+        let _stale = EnvironmentGuard::enter(other.clone());
+
+        let mine_dir = tempfile::tempdir().expect("tempdir");
+        let mine = SessionEnv::open_roots("mine", mine_dir.path(), mine_dir.path(), mine_dir.path())
+            .expect("mine session");
+        let snapshot = session_snapshot::SessionSnapshot::new(
+            "conv-mine",
+            "user-mine",
+            mine.clone(),
+            mine_dir.path(),
+        );
+        session_snapshot::run_scoped(snapshot, async {
+            let current = current_session().expect("snapshot must answer");
+            assert_eq!(
+                current.scope().id,
+                mine.scope().id,
+                "本回合必须读到自己，读到的是 {}",
+                current.scope().id
+            );
+        })
+        .await;
     }
 
     #[test]

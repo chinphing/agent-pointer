@@ -27,14 +27,17 @@ macro_rules! scoped_env_slot {
         env_key: $env_key:literal,
         fallback: $fallback:expr,
     ) => {
+        // 槽里带上「写入时属于哪个回合」的标记：只有标记与本回合一致才算数。
+        // 并发回合共用工作线程时，另一个回合留下的值会被这条判定直接忽略，
+        // 而不是顶掉本回合的快照。
         thread_local! {
-            static $slot: ::std::cell::RefCell<Option<String>> =
+            static $slot: ::std::cell::RefCell<Option<(usize, String)>> =
                 const { ::std::cell::RefCell::new(None) };
         }
 
         $(#[$meta])*
         pub struct $guard {
-            previous: Option<String>,
+            previous: Option<(usize, String)>,
         }
 
         impl $guard {
@@ -44,7 +47,7 @@ macro_rules! scoped_env_slot {
                 let next = if trimmed.is_empty() {
                     None
                 } else {
-                    Some(trimmed.to_string())
+                    Some((crate::env::session_snapshot::token(), trimmed.to_string()))
                 };
                 let previous = $slot.with(|slot| {
                     let prev = slot.borrow().clone();
@@ -63,9 +66,17 @@ macro_rules! scoped_env_slot {
             }
         }
 
-        /// 线程紧作用域优先，其次回合快照（`fallback`）。两者都是显式归属的来源。
+        /// 本回合的线程槽优先，其次回合快照（`fallback`）。
+        ///
+        /// 线程槽只在**写入者与本回合相同**时才算数：槽里记着写入时的回合标记，
+        /// 与本回合标记不一致就当作没有（那是别的回合留在同一线程上的残留）。
         pub fn $current() -> Option<String> {
-            $slot.with(|slot| slot.borrow().clone()).or_else($fallback)
+            let token = crate::env::session_snapshot::token();
+            $slot
+                .with(|slot| slot.borrow().clone())
+                .filter(|(owner, _)| *owner == token)
+                .map(|(_, value)| value)
+                .or_else($fallback)
         }
 
         pub fn $apply(env: &mut ::std::collections::HashMap<String, String>) {

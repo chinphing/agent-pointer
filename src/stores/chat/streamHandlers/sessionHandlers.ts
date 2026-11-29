@@ -70,21 +70,23 @@ export function handleToolRoundsExhausted(_ctx: StreamHandlerContext, _e: ToolRo
   // on the assistant row; do not insert a second 【提示】 bubble.
 }
 
+/** 本次会话已经提示过「用的是默认工作区」，同一个会话只提示一次。 */
+const ephemeralWorkspaceNotified = new Set<string>()
+
 export function handleWorkspaceUpdated(ctx: StreamHandlerContext, e: WorkspaceUpdated) {
   const conv = ctx.conversations.value.find(c => c.id === e.conversationId)
   if (conv) {
-    const shouldPersist = e.isEphemeralSandbox || !isImConversation(e.conversationId)
+    // 临时工作区只提示、不改会话状态：`workspaceInheritDisabled` 一旦落库，
+    // 这个会话就被永久标成「已清空工作区」，界面上工作区一栏永远是空的。
+    const shouldPersist = !e.isEphemeralSandbox && !isImConversation(e.conversationId)
     if (shouldPersist) {
       conv.workspaceRoot = e.workspaceRoot
-      if (e.isEphemeralSandbox) {
-        conv.workspaceUserSet = false
-        conv.workspaceInheritDisabled = true
-      }
       conv.updatedAt = Date.now()
       ctx.markMetaDirty(e.conversationId)
     }
   }
-  if (e.isEphemeralSandbox) {
+  if (e.isEphemeralSandbox && !ephemeralWorkspaceNotified.has(e.conversationId)) {
+    ephemeralWorkspaceNotified.add(e.conversationId)
     ctx.showUiToast(t('chat.ephemeralWorkspaceToast'), 'warning')
   }
 }

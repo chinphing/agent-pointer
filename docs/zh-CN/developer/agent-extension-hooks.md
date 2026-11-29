@@ -327,10 +327,11 @@ pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
   不丢弃。
 - **每条 hook 一个进程**，cwd = 该用户默认工作区
   `{app_data}/users/{user_key}/data/workspaces/default`（不存在则创建）。
-- 追加环境变量：`POINTER_USER_ID`（原始 uid）、`POINTER_USER_KEY`（可读目录名）、
-  `POINTER_WORKSPACE`。
+- 追加环境变量：`POINTER_USER_ID`（登录身份；`SESSION_USER_ID` 覆盖生效时是覆盖值）、
+  `POINTER_USER_KEY`（可读目录名）、`POINTER_WORKSPACE`——后两项永远是**真实登录用户**的。
 - 参数：`--user-id <uid> --workspace <path>`；stdin 关闭，stdout/stderr 只进服务端日志。
-- 每次执行记一条审计日志：`login_hooks: audit user=… plugin=… exit=… duration_ms=…`；
+- 每次执行记一条审计日志：
+  `login_hooks: audit login_user=… effective_user=… plugin=… exit=… duration_ms=…`；
   非 0 退出码 / 超时只 warn。
 
 ### 12.3 热重载（方案 B）
@@ -352,3 +353,15 @@ pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
 环境变量 `SESSION_USER_ID` 存在且**当前登录用户是管理员**（`[auth] admins` 名单 / 本地
 运维会话）时，用它替换本次登录的 session user id（只影响派发与该次用户树解析）。
 非管理员读到该变量固定忽略并 warn——一个环境变量不该把所有人的用户树指到同一个人。
+
+**覆盖只改「登录外部系统用的身份」**，不改钩子写到哪个工作区：
+
+| 项 | 覆盖生效时 |
+|---|---|
+| `POINTER_USER_ID` / `--user-id` | 覆盖值（如 `fanwei1`） |
+| `POINTER_USER_KEY` / `POINTER_WORKSPACE` / `--workspace` / cwd | 真实登录用户（如 `local-admin`） |
+
+所以管理员设 `SESSION_USER_ID=fanwei1` 后，钩子用 `fanwei1` 的身份登录外部系统，但 token
+仍写进管理员自己的容器（`local-admin` 的工作区）——写进被覆盖者的树，管理员读不到。
+覆盖生效时打一条 INFO：`login_hooks: SESSION_USER_ID 覆盖生效 login=local-admin
+effective=fanwei1（工作区仍用 local-admin）`。

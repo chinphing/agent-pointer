@@ -20,6 +20,10 @@
 //! 2. **失败绝不影响登录**：脚本非零退出、超时、解析失败都只记日志（审计行）。
 //! 3. **热重载但不崩**：每次派发前 `stat` `hooks/hooks.json` 与命令脚本的
 //!    mtime/len；变了就重新解析，解析失败保留上一份可用配置并 warn。
+//! 4. **两个身份不混用**：`SESSION_USER_ID` 覆盖只改「登录外部系统用的身份」
+//!    （`POINTER_USER_ID` / `--user-id`）；`POINTER_USER_KEY`、`POINTER_WORKSPACE`
+//!    与进程 cwd 始终是**真实登录用户**的。否则管理员设了覆盖后，钩子会把 token
+//!    写进被覆盖者的工作区，管理员自己的容器里读不到。
 //!
 //! 进程执行复用 [`crate::plugins::hooks::run_script_with_timeout`]：同一套
 //! 「相对插件根目录解析命令 → 限时执行 → 超时 kill → 捕获 stdout/stderr」语义，
@@ -62,9 +66,11 @@ impl LoginHookOutcome {
 
 /// 登录成功后派发 `PostUserLogin`（**不 await**：登录立即返回）。
 ///
+/// `login_user_id` 是真实登录用户（工作区来源）；`SESSION_USER_ID` 覆盖只影响
+/// 钩子看到的登录身份，见 [`run_post_user_login_hooks`]。
 /// 目录取 `[plugins] server_dir` 或 `{app_data}/server-plugins`；没有 tokio
 /// runtime 时只 warn（不会把登录搞挂）。
-pub fn dispatch_post_user_login(session_user_id: &str) {
+pub fn dispatch_post_user_login(login_user_id: &str) {
     let server_dir = match crate::plugins::server_plugins_dir() {
         Ok(dir) => dir,
         Err(error) => {
@@ -72,22 +78,24 @@ pub fn dispatch_post_user_login(session_user_id: &str) {
             return;
         }
     };
-    dispatch_post_user_login_in(&server_dir, session_user_id);
+    dispatch_post_user_login_in(&server_dir, login_user_id);
 }
 
 /// [`dispatch_post_user_login`] 的可注入目录版本（单测用）。
-pub fn dispatch_post_user_login_in(server_dir: &Path, session_user_id: &str) {
-    let user_id = session_user_id.trim().to_string();
+pub fn dispatch_post_user_login_in(server_dir: &Path, login_user_id: &str) {
+    let login_user = login_user_id.trim().to_string();
     let server_dir = server_dir.to_path_buf();
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        log::warn!("login_hooks: 没有 tokio runtime，跳过 PostUserLogin 派发 user={user_id}");
+        log::warn!(
+            "login_hooks: 没有 tokio runtime，跳过 PostUserLogin 派发 login_user={login_user}"
+        );
         return;
     };
     handle.spawn(async move {
-        let outcomes = run_post_user_login_hooks(&server_dir, &user_id).await;
+        let outcomes = run_post_user_login_hooks(&server_dir, &login_user).await;
         log::info!(
-            "login_hooks: 派发完成 user={} hooks={}",
-            user_id,
+            "login_hooks: 派发完成 login_user={} hooks={}",
+            login_user,
             outcomes.len()
         );
     });
@@ -97,11 +105,16 @@ pub fn dispatch_post_user_login_in(server_dir: &Path, session_user_id: &str) {
 ///
 /// 每个 hook 一个 tokio 任务，用全局 [`Semaphore`] 把并发压在
 /// [`MAX_CONCURRENT_LOGIN_HOOKS`]，超出部分排队而不是丢弃。
+///
+/// `login_user_id` 是**真实登录用户**：工作区 / cwd / `POINTER_USER_KEY` 都取它。
+/// 只有「登录外部系统用的身份」（`POINTER_USER_ID` 与 `--user-id`）才允许被
+/// [`SESSION_USER_ID_ENV`] 覆盖成 [`effective_session_user_id`] 的结果。
 pub async fn run_post_user_login_hooks(
     server_dir: &Path,
     login_user_id: &str,
 ) -> Vec<LoginHookOutcome> {
-    let user_id = effective_session_user_id(login_user_id);
+    let login_user = login_user_id.trim().to_string();
+    let user_id = effective_session_user_id(&login_user);
     let plugin_dirs = match crate::plugins::discover_server_plugin_dirs(server_dir) {
         Ok(dirs) => dirs,
         Err(error) => {
@@ -115,14 +128,15 @@ pub async fn run_post_user_login_hooks(
     if plugin_dirs.is_empty() {
         return Vec::new();
     }
-    let workspace = match default_user_workspace(&user_id) {
+    // 工作区永远属于真实登录用户：覆盖身份只是「登录外部系统用谁」。
+    let workspace = match default_user_workspace(&login_user) {
         Ok(dir) => dir,
         Err(error) => {
-            log::warn!("login_hooks: 用户 {user_id} 默认工作区不可用: {error:#}");
+            log::warn!("login_hooks: 用户 {login_user} 默认工作区不可用: {error:#}");
             return Vec::new();
         }
     };
-    let env = hook_env(&user_id, &workspace);
+    let env = hook_env(&user_id, &login_user, &workspace);
     let workspace_arg = workspace.to_string_lossy().to_string();
 
     let mut jobs = Vec::new();
@@ -138,6 +152,7 @@ pub async fn run_post_user_login_hooks(
                 command: entry.command.clone(),
                 plugin_dir: plugin_dir.clone(),
                 timeout_ms: entry.timeout(),
+                login_user_id: login_user.clone(),
                 user_id: user_id.clone(),
                 args: vec![
                     "--user-id".to_string(),
@@ -154,7 +169,7 @@ pub async fn run_post_user_login_hooks(
         return Vec::new();
     }
     log::info!(
-        "login_hooks: 派发 user={user_id} jobs={} (cap={MAX_CONCURRENT_LOGIN_HOOKS})",
+        "login_hooks: 派发 login_user={login_user} effective_user={user_id} jobs={} (cap={MAX_CONCURRENT_LOGIN_HOOKS})",
         jobs.len()
     );
 
@@ -178,6 +193,9 @@ struct LoginHookJob {
     command: String,
     plugin_dir: PathBuf,
     timeout_ms: u64,
+    /// 真实登录用户（工作区 / cwd / `POINTER_USER_KEY` 的来源）。
+    login_user_id: String,
+    /// 登录外部系统用的身份（可能被 `SESSION_USER_ID` 覆盖）。
     user_id: String,
     args: Vec<String>,
     cwd: PathBuf,
@@ -202,22 +220,23 @@ async fn execute_login_hook(job: LoginHookJob) -> Option<LoginHookOutcome> {
     })
     .await;
     let duration_ms = started.elapsed().as_millis();
+    // 日志里两个身份同时出现：真实登录用户决定工作区，effective 只是登录身份。
+    let login_user = job.login_user_id.as_str();
+    let effective_user = job.user_id.as_str();
     match result {
         Ok(out) => {
             let stdout = out.stdout.trim();
             let stderr = out.stderr.trim();
             if !stdout.is_empty() {
                 log::info!(
-                    "login_hooks: plugin={} user={} stdout: {stdout}",
-                    job.plugin_id,
-                    job.user_id
+                    "login_hooks: plugin={} login_user={login_user} effective_user={effective_user} stdout: {stdout}",
+                    job.plugin_id
                 );
             }
             if !stderr.is_empty() {
                 log::warn!(
-                    "login_hooks: plugin={} user={} stderr: {stderr}",
-                    job.plugin_id,
-                    job.user_id
+                    "login_hooks: plugin={} login_user={login_user} effective_user={effective_user} stderr: {stderr}",
+                    job.plugin_id
                 );
             }
             let outcome = LoginHookOutcome {
@@ -229,17 +248,15 @@ async fn execute_login_hook(job: LoginHookJob) -> Option<LoginHookOutcome> {
             };
             if outcome.failed() {
                 log::warn!(
-                    "login_hooks: plugin={} user={} 失败（不影响登录）exit={:?} timed_out={} duration_ms={duration_ms}",
+                    "login_hooks: plugin={} login_user={login_user} effective_user={effective_user} 失败（不影响登录）exit={:?} timed_out={} duration_ms={duration_ms}",
                     job.plugin_id,
-                    job.user_id,
                     out.code,
                     out.timed_out
                 );
             }
-            // 审计：每次执行一条（uid / 插件 / 退出码 / 耗时）。
+            // 审计：每次执行一条（两个身份 / 插件 / 退出码 / 耗时）。
             log::info!(
-                "login_hooks: audit user={} plugin={} command={} exit={:?} timed_out={} duration_ms={duration_ms}",
-                job.user_id,
+                "login_hooks: audit login_user={login_user} effective_user={effective_user} plugin={} command={} exit={:?} timed_out={} duration_ms={duration_ms}",
                 job.plugin_id,
                 job.command,
                 out.code,
@@ -249,13 +266,11 @@ async fn execute_login_hook(job: LoginHookJob) -> Option<LoginHookOutcome> {
         }
         Err(error) => {
             log::warn!(
-                "login_hooks: plugin={} user={} 执行失败（不影响登录）: {error:#}",
-                job.plugin_id,
-                job.user_id
+                "login_hooks: plugin={} login_user={login_user} effective_user={effective_user} 执行失败（不影响登录）: {error:#}",
+                job.plugin_id
             );
             log::info!(
-                "login_hooks: audit user={} plugin={} command={} exit=None timed_out=false duration_ms={duration_ms}",
-                job.user_id,
+                "login_hooks: audit login_user={login_user} effective_user={effective_user} plugin={} command={} exit=None timed_out=false duration_ms={duration_ms}",
                 job.plugin_id,
                 job.command
             );
@@ -306,7 +321,9 @@ pub(crate) fn resolve_session_user_id(
         );
         return login.to_string();
     }
-    log::info!("login_hooks: {SESSION_USER_ID_ENV} 覆盖生效 user={login} -> {override_uid}");
+    log::info!(
+        "login_hooks: {SESSION_USER_ID_ENV} 覆盖生效 login={login} effective={override_uid}（工作区仍用 {login}）"
+    );
     override_uid.to_string()
 }
 
@@ -331,12 +348,24 @@ pub fn default_user_workspace(session_user_id: &str) -> Result<PathBuf> {
 ///
 /// 只给用户维度的三项：uid、可读目录名、工作区。安装根与应用数据目录**不**下发——
 /// 登录钩子是服务端作用域插件，拿到宿主目录只会鼓励它去读写别人的树。
-fn hook_env(user_id: &str, workspace: &Path) -> Vec<(String, String)> {
+///
+/// uid 与 key / 工作区**可以不是同一个人**：`SESSION_USER_ID` 覆盖时
+/// `effective_user_id` 是登录外部系统用的身份（如 `fanwei1`），而
+/// `POINTER_USER_KEY` / `POINTER_WORKSPACE` 仍取真实登录用户（如 `local-admin`），
+/// 这样钩子写进去的东西管理员自己的容器才读得到。
+fn hook_env(
+    effective_user_id: &str,
+    login_user_id: &str,
+    workspace: &Path,
+) -> Vec<(String, String)> {
     vec![
-        ("POINTER_USER_ID".to_string(), user_id.to_string()),
+        (
+            "POINTER_USER_ID".to_string(),
+            effective_user_id.to_string(),
+        ),
         (
             "POINTER_USER_KEY".to_string(),
-            crate::user_key::user_key(user_id),
+            crate::user_key::user_key(login_user_id),
         ),
         (
             "POINTER_WORKSPACE".to_string(),
@@ -851,6 +880,185 @@ mod tests {
                 "{forbidden} 不应下发给登录钩子，实际环境: {text:?}"
             );
         }
+    }
+
+    /// 环境变量守卫：`SESSION_USER_ID` / 管理员名单都是进程级状态，用完恢复。
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn set(pairs: &[(&'static str, &str)]) -> Self {
+            let saved = pairs
+                .iter()
+                .map(|(key, _)| (*key, std::env::var(key).ok()))
+                .collect();
+            for (key, value) in pairs {
+                std::env::set_var(key, value);
+            }
+            Self { saved }
+        }
+
+        fn unset(keys: &[&'static str]) -> Self {
+            let saved = keys
+                .iter()
+                .map(|key| (*key, std::env::var(key).ok()))
+                .collect();
+            for key in keys {
+                std::env::remove_var(key);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// 钩子把「看到的身份」写进 `$POINTER_WORKSPACE/identity.txt`：
+    /// 三个 `POINTER_*` + `--user-id` / `--workspace` 参数 + cwd。
+    const IDENTITY_SCRIPT: &str = "#!/bin/sh\n{\n  echo \"user_id=$POINTER_USER_ID\"\n  echo \"user_key=$POINTER_USER_KEY\"\n  echo \"workspace=$POINTER_WORKSPACE\"\n  echo \"arg1=$1\"\n  echo \"arg2=$2\"\n  echo \"arg3=$3\"\n  echo \"arg4=$4\"\n  echo \"cwd=$(pwd)\"\n} > \"$POINTER_WORKSPACE/identity.txt\"\n";
+
+    fn identity_plugin_root() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let plugin = write_plugin(
+            root.path(),
+            "com.example.identity",
+            r#"{"hooks":{"PostUserLogin":[{"command":"bin/id.sh"}]}}"#,
+        );
+        write_script(&plugin, "bin/id.sh", IDENTITY_SCRIPT);
+        root
+    }
+
+    fn read_identity(path: &Path) -> HashMap<String, String> {
+        let text = fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("读 {} 失败: {error}", path.display()));
+        text.lines()
+            .filter_map(|line| {
+                line.split_once('=')
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+            })
+            .collect()
+    }
+
+    fn field(identity: &HashMap<String, String>, key: &str) -> String {
+        identity
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| panic!("identity.txt 缺少 {key}: {identity:?}"))
+    }
+
+    /// 管理员 + `SESSION_USER_ID`：覆盖只改登录身份。
+    ///
+    /// `POINTER_USER_ID` / `--user-id` 是覆盖值；`POINTER_USER_KEY` /
+    /// `POINTER_WORKSPACE` / `--workspace` / cwd 仍是真实登录用户（`local-admin`）
+    /// 的——钩子写进 `local-admin` 的树，管理员自己的容器才读得到。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_user_id_override_keeps_login_user_workspace() {
+        let _iso = isolate();
+        let _env = EnvGuard::set(&[
+            ("POINTER_SERVER_ADMIN_ACCOUNTS", "local-admin"),
+            (SESSION_USER_ID_ENV, "fanwei1"),
+        ]);
+        let root = identity_plugin_root();
+
+        let outcomes = run_post_user_login_hooks(root.path(), "local-admin").await;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].exit_code, Some(0));
+
+        let login_ws = default_user_workspace("local-admin").unwrap();
+        let login_ws_str = login_ws.to_string_lossy().to_string();
+        let identity = read_identity(&login_ws.join("identity.txt"));
+
+        assert_eq!(field(&identity, "user_id"), "fanwei1", "登录身份应被覆盖");
+        assert_eq!(
+            field(&identity, "user_key"),
+            "local-admin",
+            "目录名必须还是真实登录用户"
+        );
+        assert_eq!(
+            field(&identity, "workspace"),
+            login_ws_str,
+            "工作区必须还是真实登录用户"
+        );
+        assert_eq!(field(&identity, "arg1"), "--user-id");
+        assert_eq!(field(&identity, "arg2"), "fanwei1", "--user-id 跟随覆盖值");
+        assert_eq!(field(&identity, "arg3"), "--workspace");
+        assert_eq!(
+            field(&identity, "arg4"),
+            login_ws_str,
+            "--workspace 跟随真实登录用户"
+        );
+        assert_eq!(
+            fs::canonicalize(field(&identity, "cwd")).unwrap(),
+            fs::canonicalize(&login_ws).unwrap(),
+            "cwd 应跟随真实登录用户的工作区"
+        );
+
+        // 回归：覆盖生效时也不能把文件写进被覆盖者（fanwei1）的树。
+        let overridden_ws = default_user_workspace("fanwei1").unwrap();
+        assert!(
+            !overridden_ws.join("identity.txt").exists(),
+            "钩子不应写进被覆盖者的工作区 {}",
+            overridden_ws.display()
+        );
+    }
+
+    /// 非管理员 + `SESSION_USER_ID`：覆盖完全忽略，三项都是自己的。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_user_id_override_ignored_for_non_admin_hook() {
+        let _iso = isolate();
+        let _env = EnvGuard::set(&[
+            ("POINTER_SERVER_ADMIN_ACCOUNTS", "local-admin"),
+            (SESSION_USER_ID_ENV, "fanwei1"),
+        ]);
+        let root = identity_plugin_root();
+
+        let outcomes = run_post_user_login_hooks(root.path(), "plain-user").await;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].exit_code, Some(0));
+
+        let own_ws = default_user_workspace("plain-user").unwrap();
+        let own_ws_str = own_ws.to_string_lossy().to_string();
+        let identity = read_identity(&own_ws.join("identity.txt"));
+
+        assert_eq!(field(&identity, "user_id"), "plain-user");
+        assert_eq!(field(&identity, "user_key"), "plain-user");
+        assert_eq!(field(&identity, "workspace"), own_ws_str);
+        assert_eq!(field(&identity, "arg2"), "plain-user");
+        assert_eq!(field(&identity, "arg4"), own_ws_str);
+    }
+
+    /// 没设覆盖：三项都是真实登录用户自己的（与改动前行为一致）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_env_without_override_uses_login_user() {
+        let _iso = isolate();
+        let _env = EnvGuard::unset(&[SESSION_USER_ID_ENV]);
+        let root = identity_plugin_root();
+
+        let outcomes = run_post_user_login_hooks(root.path(), "solo-user").await;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].exit_code, Some(0));
+
+        let own_ws = default_user_workspace("solo-user").unwrap();
+        let own_ws_str = own_ws.to_string_lossy().to_string();
+        let identity = read_identity(&own_ws.join("identity.txt"));
+
+        assert_eq!(field(&identity, "user_id"), "solo-user");
+        assert_eq!(field(&identity, "user_key"), "solo-user");
+        assert_eq!(field(&identity, "workspace"), own_ws_str);
+        assert_eq!(field(&identity, "arg2"), "solo-user");
+        assert_eq!(field(&identity, "arg4"), own_ws_str);
     }
 
     /// 热重载：改 hooks.json 后下一次派发读到新命令。

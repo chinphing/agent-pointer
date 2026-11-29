@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""PostUserLogin：SSO 登录 CWPT，把会话 cookie 写入用户工作区。
+"""PostUserLogin：SSO 登录 CWPT，把会话 cookie 写成技能同款 token.txt。
 
 输入（环境变量，由 Pointer 注入）：
   POINTER_USER_ID     原始会话用户 id，可能带身份源前缀（如 portal:fanwei1）
   POINTER_WORKSPACE   该用户默认工作区绝对路径
 
 输出：
-  {workspace}/.cwpt/token.json   0600，含 base_url / loginidweaver / cookies
+  {workspace}/token.txt   0600，单行 JSON，与技能 `_persist_session_cookie` 同格式
 """
 import json
 import os
@@ -81,19 +81,20 @@ def main() -> int:
         print(f"cwpt-login: no loginidweaver after activation (login_id={login_id})", file=sys.stderr)
         return 4
 
-    payload = {
-        "base_url": BASE_URL,
-        "login_id": login_id,
-        "loginidweaver": loginidweaver,
-        "cookies": {k: v for k, v in got.items() if k in ("ecology_JSessionid", "loginidweaver")},
-        "issued_at": int(time.time()),
-    }
-    out_dir = os.path.join(workspace, ".cwpt")
-    os.makedirs(out_dir, mode=0o700, exist_ok=True)
-    out_path = os.path.join(out_dir, "token.json")
+    # 与技能侧 `_persist_session_cookie` 完全一致的格式与文件名：
+    # {workspace}/token.txt，单行 JSON，字段 ecology_JSessionid / loginidweaver /
+    # languageidweaver / base_url。技能读它即认为已登录，不会再自己 SSO。
+    payload = {"ecology_JSessionid": got.get("ecology_JSessionid", ""),
+               "loginidweaver": loginidweaver}
+    languageid = got.get("languageidweaver", "")
+    if languageid:
+        payload["languageidweaver"] = languageid
+    payload["base_url"] = BASE_URL
+
+    out_path = os.path.join(workspace, "token.txt")
     tmp_path = out_path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+        json.dump(payload, f, ensure_ascii=False)
     os.chmod(tmp_path, 0o600)
     os.replace(tmp_path, out_path)
     print(f"cwpt-login: ok loginidweaver={loginidweaver} -> {out_path}")

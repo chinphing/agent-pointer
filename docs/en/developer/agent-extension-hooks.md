@@ -332,12 +332,14 @@ pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
   queue instead of being dropped.
 - **One process per hook**, cwd = the user's default workspace
   `{app_data}/users/{user_key}/data/workspaces/default` (created when missing).
-- Extra environment: `POINTER_USER_ID` (raw uid), `POINTER_USER_KEY` (readable directory name),
-  `POINTER_WORKSPACE`.
+- Extra environment: `POINTER_USER_ID` (login identity; the override value when the
+  `SESSION_USER_ID` override is active), `POINTER_USER_KEY` (readable directory name) and
+  `POINTER_WORKSPACE` — the last two always belong to the **real login user**.
 - Arguments: `--user-id <uid> --workspace <path>`; stdin is closed, stdout/stderr go to the
   server log only.
 - Every execution writes one audit line:
-  `login_hooks: audit user=… plugin=… exit=… duration_ms=…`; non-zero exits and timeouts only warn.
+  `login_hooks: audit login_user=… effective_user=… plugin=… exit=… duration_ms=…`;
+  non-zero exits and timeouts only warn.
 
 ### 12.3 Hot reload (option B)
 
@@ -361,3 +363,17 @@ When the `SESSION_USER_ID` environment variable is set **and the current login u
 (`[auth] admins` list / local operator session), it replaces the session user id for this login
 (dispatch and user-tree resolution only). Non-admin logins ignore it with a warning — one
 environment variable must not point everybody's user tree at the same person.
+
+**The override only changes the "login identity used against external systems"**, never the
+workspace the hooks write into:
+
+| Item | While the override is active |
+|---|---|
+| `POINTER_USER_ID` / `--user-id` | the override value (e.g. `fanwei1`) |
+| `POINTER_USER_KEY` / `POINTER_WORKSPACE` / `--workspace` / cwd | the real login user (e.g. `local-admin`) |
+
+So after an admin sets `SESSION_USER_ID=fanwei1`, the hook authenticates to the external system as
+`fanwei1` but still writes its token into the admin's own container (`local-admin`'s workspace) —
+a file written into the overridden user's tree is unreadable for the admin. While the override is
+active one INFO line is logged: `login_hooks: SESSION_USER_ID 覆盖生效 login=local-admin
+effective=fanwei1（工作区仍用 local-admin）`.

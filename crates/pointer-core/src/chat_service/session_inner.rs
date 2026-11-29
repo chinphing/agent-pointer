@@ -285,6 +285,22 @@ async fn run_chat_turn(
     }
     let session_user_id = state.session_index.session_user_id(conversation_id)?;
 
+    // 接口创建的会话（POST /api/chat、webhook/IM 壳）不带工作区，落库该会话自己
+    // 用户的默认项目，右侧工作区面板才不会空白。归属用会话行的 `session_user_id`，
+    // 不是当前登录者；已有工作区的会话不动（幂等）。
+    match state
+        .session_index
+        .adopt_default_project_if_unset(conversation_id, session_user_id.as_str())
+    {
+        Ok(true) => log::info!(
+            "session workspace: adopted default project conversation_id={conversation_id} user={session_user_id}"
+        ),
+        Ok(false) => {}
+        Err(e) => log::warn!(
+            "session workspace: adopt default project failed conversation_id={conversation_id}: {e:#}"
+        ),
+    }
+
     if let Err(e) = state.memory_store.ensure_loaded(session_user_id.as_str()) {
         log::warn!("memory: ensure session user failed conversation_id={conversation_id}: {e:#}");
     }
@@ -921,7 +937,11 @@ mod workspace_tests {
 
     #[test]
     fn workspace_baseline_uses_stored_when_inherit_disabled() {
-        let baseline = workspace_baseline_for_ui("c1", "", true, "user-1", false).unwrap();
+        // 库里没有这个会话、也没有存过工作区：inherit_disabled 下基线是空。
+        // 用唯一 id，避免撞上开发库里遗留的 `c1` 之类旧行——空工作区会话现在会被
+        // 回填成该用户的默认工作区（见 conversation_store 的默认项目 reconcile）。
+        let baseline =
+            workspace_baseline_for_ui("conv-baseline-empty", "", true, "user-1", false).unwrap();
         assert_eq!(baseline, "");
     }
 

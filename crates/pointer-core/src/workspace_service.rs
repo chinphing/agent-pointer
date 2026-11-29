@@ -326,6 +326,21 @@ fn normalize_incoming_workspace_path_for_tier(
     })
 }
 
+/// 会话行上保存的「默认项目」工作区写法。
+///
+/// 与界面选择工作区写回的口径一致：本地档位是宿主路径，沙箱档位是 guest
+/// `/data/workspaces/default`。空工作区回填（启动 reconcile / 会话创建）必须走
+/// 这里，不要自己拼第三种写法，否则同一用户的会话会出现两种路径形态。
+pub(crate) fn default_project_workspace_display(session_user_id: &str) -> Result<String> {
+    let uid = session_user_id.trim();
+    let host = crate::user_data_paths::default_workspace_host_path(uid, "")?
+        .to_string_lossy()
+        .into_owned();
+    let cfg = ProviderConfig::from_env().context("read environment config")?;
+    let resolved = cfg.resolve(if uid.is_empty() { None } else { Some(uid) })?;
+    normalize_incoming_workspace_path_for_tier(resolved.tier, uid, &host)
+}
+
 fn ensure_allowed_selection(
     session_user_id: &str,
     policy: &WorkspacePolicy,

@@ -264,6 +264,131 @@ mod tests {
             .is_none());
     }
 
+    /// 会话行上保存的默认工作区写法：本地档位宿主路径，沙箱档位 guest 形态。
+    fn assert_is_user_default_workspace(workspace_root: &str, uid: &str) {
+        let host = crate::user_data_paths::default_workspace_host_path(uid, "")
+            .unwrap()
+            .display()
+            .to_string();
+        assert!(
+            workspace_root == host
+                || workspace_root == crate::env::mounts::GUEST_DEFAULT_WORKSPACE,
+            "conversation workspace {workspace_root:?} is neither the host default ({host}) \
+             nor the guest default for {uid}"
+        );
+    }
+
+    /// 接口创建的会话（无工作区）在创建时就要挂上该用户自己的默认项目。
+    #[test]
+    fn adopt_default_project_fills_conversation_created_without_workspace() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let uid = "portal:fanwei1";
+
+        store.ensure_session_user_id("conv-api", uid).unwrap();
+        assert_eq!(store.workspace_root("conv-api").unwrap(), "");
+
+        assert!(store
+            .adopt_default_project_if_unset("conv-api", uid)
+            .unwrap());
+
+        let meta = store.load_meta("conv-api").unwrap().expect("conversation");
+        assert!(!meta.workspace_root.trim().is_empty());
+        assert_is_user_default_workspace(&meta.workspace_root, uid);
+        let project_id = meta.project_id.expect("project id");
+        let project = store
+            .load_project(&project_id, &ListScope::User(uid.into()))
+            .unwrap()
+            .expect("default project");
+        assert!(project.is_default);
+        assert_eq!(project.session_user_id, uid);
+
+        // 幂等：已有工作区的会话不再改写。
+        assert!(!store
+            .adopt_default_project_if_unset("conv-api", uid)
+            .unwrap());
+    }
+
+    /// 回填归属只认会话行自己的 `session_user_id`，不认调用方。
+    #[test]
+    fn adopt_default_project_never_crosses_users() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+
+        store
+            .ensure_session_user_id("conv-other", "portal:fanwei1")
+            .unwrap();
+        // 当前登录者是 admin，但这条会话属于 fanwei1。
+        assert!(!store
+            .adopt_default_project_if_unset("conv-other", "portal:admin")
+            .unwrap());
+        assert_eq!(store.workspace_root("conv-other").unwrap(), "");
+        assert!(store
+            .load_meta("conv-other")
+            .unwrap()
+            .expect("conversation")
+            .project_id
+            .is_none());
+    }
+
+    /// 启动 reconcile 把历史空工作区会话回填到各自用户的默认项目。
+    #[test]
+    fn startup_reconcile_backfills_empty_workspace_per_session_user() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let admin = "portal:admin";
+        let fanwei1 = "portal:fanwei1";
+
+        store.ensure_session_user_id("conv-dt-a", admin).unwrap();
+        store.ensure_session_user_id("conv-dt-f", fanwei1).unwrap();
+        assert_eq!(store.workspace_root("conv-dt-a").unwrap(), "");
+        assert_eq!(store.workspace_root("conv-dt-f").unwrap(), "");
+
+        store.reconcile_default_projects().unwrap();
+
+        let a = store.load_meta("conv-dt-a").unwrap().expect("admin conv");
+        let f = store
+            .load_meta("conv-dt-f")
+            .unwrap()
+            .expect("fanwei1 conv");
+        assert!(!a.workspace_root.trim().is_empty());
+        assert!(!f.workspace_root.trim().is_empty());
+        assert_is_user_default_workspace(&a.workspace_root, admin);
+        assert_is_user_default_workspace(&f.workspace_root, fanwei1);
+
+        let project_a = a.project_id.expect("admin project");
+        let project_f = f.project_id.expect("fanwei1 project");
+        assert_ne!(project_a, project_f, "each user gets its own default project");
+        let loaded_a = store
+            .load_project(&project_a, &ListScope::User(admin.into()))
+            .unwrap()
+            .expect("admin default project");
+        let loaded_f = store
+            .load_project(&project_f, &ListScope::User(fanwei1.into()))
+            .unwrap()
+            .expect("fanwei1 default project");
+        assert!(loaded_a.is_default);
+        assert!(loaded_f.is_default);
+        assert_eq!(loaded_a.session_user_id, admin);
+        assert_eq!(loaded_f.session_user_id, fanwei1);
+        // 归属没有串到别的用户。
+        assert!(store
+            .load_project(&project_a, &ListScope::User(fanwei1.into()))
+            .unwrap()
+            .is_none());
+
+        // 幂等：第二次启动不再改写。
+        store.reconcile_default_projects().unwrap();
+        assert_eq!(
+            store
+                .load_meta("conv-dt-a")
+                .unwrap()
+                .expect("admin conv")
+                .workspace_root,
+            a.workspace_root
+        );
+    }
+
     #[test]
     fn legacy_default_project_moves_to_default_workspace_once() {
         let _guard = crate::storage::test_app_data_dir_lock();

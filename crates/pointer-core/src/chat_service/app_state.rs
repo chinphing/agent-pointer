@@ -1354,7 +1354,12 @@ impl AppState {
         });
         // Seed share once from this user's legacy full settings (providers/keys).
         let share = storage::ensure_share_settings_seeded_from(&user);
-        crate::share_settings::apply_share_onto_user(&mut user, &share);
+        // 只有「已经种过」的共享设置才覆盖个人设置。空共享（`providers` 为空，
+        // 比如 CLI 把密钥放在平台层、个人层 providers 为 []）覆盖上去会把
+        // `activeProviderId` / `model` 清空 → `no active provider selected`。
+        if crate::share_settings::share_looks_seeded(&share) {
+            crate::share_settings::apply_share_onto_user(&mut user, &share);
+        }
         storage::apply_user_runtime_overlay(&mut user, &uid);
         // Parallel caps live in share; prefer share over legacy per-user runtime.
         if share.max_parallel_tool_calls.is_some() {
@@ -1445,17 +1450,7 @@ impl AppState {
     }
 
     pub fn effective_settings(&self) -> crate::models::ModelSettings {
-        let user = self.load_user_settings();
-        let platform = self.platform_config.read().clone();
-        let mut settings =
-            finalize_merged_settings(crate::models::merge_user_platform(&user, &platform));
-        if let Some(creds) = crate::web_request_auth::scoped_login_creds() {
-            crate::platform_config::apply_login_credentials_to_model_settings(
-                &mut settings,
-                &creds,
-            );
-        }
-        settings
+        self.effective_settings_for(self.runtime_settings_user_id().as_deref())
     }
 
     /// 带上指定用户运行时覆盖（`terminalEnvOverrides` / 并行上限）的有效设置。
@@ -1466,7 +1461,19 @@ impl AppState {
     /// 进程级 auth，等于跨用户取值。`uid = None` 与 [`Self::effective_settings`]
     /// 完全一致。
     pub fn effective_settings_for(&self, uid: Option<&str>) -> crate::models::ModelSettings {
-        let mut settings = self.effective_settings();
+        // 必须用传入的 uid 取用户设置。早先这里从 `effective_settings()`（thread-local
+        // 身份）起手、只用 uid 叠运行时覆盖——调用点显式给了 uid，读到的却是
+        // 当前线程的身份（拿不到就是默认值，`maxToolRounds` 变 5000）。
+        let user = self.load_user_settings_for(uid);
+        let platform = self.platform_config.read().clone();
+        let mut settings =
+            finalize_merged_settings(crate::models::merge_user_platform(&user, &platform));
+        if let Some(creds) = crate::web_request_auth::scoped_login_creds() {
+            crate::platform_config::apply_login_credentials_to_model_settings(
+                &mut settings,
+                &creds,
+            );
+        }
         if let Some(uid) = uid.map(str::trim).filter(|uid| !uid.is_empty()) {
             storage::apply_user_runtime_overlay_to_model_settings(&mut settings, uid);
         }

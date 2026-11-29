@@ -264,14 +264,20 @@ async fn run_chat_turn(
         return Err(anyhow!(msg));
     }
 
-    if platform_logged_in || is_local_session {
+    // standalone（CLI / 未绑定控制平面的本地运行）没有登录态也没有请求作用域
+    // auth，但整个进程只有一个操作者——会话行必须归属他，否则回合快照没有身份，
+    // 按需读设置会拿到默认值（空 activeProviderId）。
+    let standalone_owner = crate::deployment_mode::is_standalone();
+    if platform_logged_in || is_local_session || standalone_owner {
         // Prefer the logged-in session user id (SSO `sub`, OAuth id, or password `local-admin`).
         // Do not force `local-admin` for all Local Cookie sessions — that collapses multi-user SSO.
-        let uid = state
-            .active_platform_auth()
-            .platform_user_id()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_default();
+        // 身份规则只有一处：登录用户优先，standalone 回落到本地操作者。
+        // 直接用 `platform_user_id()` 会漏掉 standalone 的本地操作者，
+        // 会话行落成空 uid，回合快照也就没有身份（按需读设置直接拿到默认值）。
+        let uid = crate::platform_auth::owner_user_id(
+            state.active_platform_auth().as_ref(),
+        )
+        .unwrap_or_default();
         if !uid.is_empty() {
             if let Err(e) = state
                 .session_index

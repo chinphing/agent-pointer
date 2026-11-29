@@ -383,7 +383,11 @@ pub async fn run_chat(
             err.to_string().chars().count(),
         );
     }
-    let max_tr = state.effective_settings().max_tool_rounds;
+    // 回合结束时快照可能已卸载，不能靠 thread-local / 快照取身份：
+    // 用本会话的 owner 显式解析，否则拿到默认值（`maxToolRounds` 变 5000）。
+    let max_tr = state
+        .effective_settings_for_session(&conversation_id)
+        .max_tool_rounds;
     // Persist per-turn consumption only; the cap is evaluated from the latest
     // user prompt (each run_chat starts a fresh budget at 0).
     super::conversation_persist::patch_tool_rounds(

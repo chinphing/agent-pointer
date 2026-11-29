@@ -1140,13 +1140,21 @@ describe('renderPerf JSON.parse meter', () => {
 
   it('forwards the reviver and rethrows, exactly like the native call', () => {
     setRenderPerfEnabled(true, { persist: false })
+    // 计数器是全局的：同文件里别的用例、甚至宿主环境自己也会调 JSON.parse。
+    // 断言增量，不假定「这个用例是唯二的两次调用」。
+    // `jsonParse` 是就地更新的活对象，必须先取数值再比。
+    const snap = () => {
+      const j = renderPerfSnapshot(1000).jsonParse
+      return { calls: j.calls, failed: j.failed, slowTotal: j.slowTotal }
+    }
+    const before = snap()
     const reviver = (key: string, value: unknown) => (key === 'a' ? 2 : value)
     expect(JSON.parse('{"a":1}', reviver)).toEqual({ a: 2 })
     expect(() => JSON.parse('not json')).toThrow(SyntaxError)
-    const stats = renderPerfSnapshot(1000).jsonParse
-    expect(stats.calls).toBe(2)
-    expect(stats.failed).toBe(1)
-    expect(stats.slowTotal).toBe(0)
+    const after = snap()
+    expect(after.calls - before.calls).toBe(2)
+    expect(after.failed - before.failed).toBe(1)
+    expect(after.slowTotal - before.slowTotal).toBe(0)
   })
 
   it('lists the composer key path keys for the HUD rows', () => {

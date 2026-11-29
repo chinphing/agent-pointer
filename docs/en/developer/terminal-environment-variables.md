@@ -53,8 +53,8 @@ Enable **Debug mode** → Settings → **Runtime** → **Terminal environment**,
 
 ### `WORKING_DIR`
 
-1. **`run_chat` workspace** — user-selected project folder or default session sandbox (`session-sandboxes/{session_user_id}/` or `_anonymous/{conversation_id}/`). See [workspace-root.md](../../zh-CN/developer/workspace-root.md).
-2. **Per tool call** — for **`terminal`**, the runtime resolves workspace again on the blocking thread (settings override → conversation row → default sandbox), same as default **`cwd`**, then sets thread-local context before spawning the shell.
+1. **`run_chat` workspace** — user-selected project folder or the default workspace (`users/{user_key}/data/workspaces/default`, or `users/anon/{conversation_id}/data/workspaces/default` when anonymous). See [workspace-root.md](../../zh-CN/developer/workspace-root.md).
+2. **Per tool call** — for **`terminal`**, the runtime resolves workspace again on the blocking thread (settings override → conversation row → default workspace), same as default **`cwd`**, then sets thread-local context before spawning the shell.
 
 `WORKING_DIR` matches that resolved session workspace, not an arbitrary **`terminal`** **`cwd`** argument. If the model passes **`cwd`**, the shell starts in that directory but `WORKING_DIR` still points at the session workspace root.
 

@@ -49,7 +49,12 @@ pub fn upsert_meta(meta: &ConversationMeta) {
     }
 }
 
-/// Persist an auto-created session sandbox path so later chat runs reuse it.
+/// Persist an auto-created workspace path on the conversation row.
+///
+/// No longer called by the default-workspace path: the default workspace is
+/// derived from the identity (`user_data_paths::default_session_workspace`) on
+/// every run, so it does not need to be stored. Kept for callers that must pin
+/// a scratch path explicitly.
 pub fn patch_ephemeral_workspace(conversation_id: &str, workspace_root: &str) {
     let trimmed = workspace_root.trim();
     if trimmed.is_empty() {

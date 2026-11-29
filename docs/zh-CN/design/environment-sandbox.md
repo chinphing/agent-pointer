@@ -81,6 +81,10 @@ template.replace("{{workspace_root}}", vars.workspace_root)
 {session-sandboxes}/_anonymous/{conversation_id}/   用户为空时
 ```
 
+> 现状（已迁移）：默认工作区统一到 `users/{user_key}/data/workspaces/default`
+> （`user_data_paths::default_session_workspace`），容器里是 `/data/workspaces/default`。
+> `session-sandboxes/` 只用于识别历史路径，不再作为默认工作区来源。
+
 **结论**：per-user 目录已经是既有概念，沙箱化不需要重新发明。
 
 ### 1.4 真正的成本在 IO 层

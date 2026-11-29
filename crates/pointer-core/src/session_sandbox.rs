@@ -1,11 +1,17 @@
-//! Session sandbox directories under `{app_data}/session-sandboxes/`.
+//! Legacy session sandbox directories under `{app_data}/session-sandboxes/`.
 //!
-//! Default workspace (when the user did not pick a project folder):
+//! **Not a workspace source any more.** The default workspace (when the user did
+//! not pick a project folder) is the identity's `data/workspaces/default` — see
+//! [`crate::user_data_paths::default_session_workspace`]. This module is kept so
+//! historical paths can still be recognised:
+//!
 //! - `{session-sandboxes}/{session_user_id}/` when `session_user_id` is non-empty
 //! - `{session-sandboxes}/_anonymous/{conversation_id}/` when it is empty
 //!
-//! Legacy `{session-sandboxes}/{conversation_id}/` paths are removed on conversation
-//! delete only — not reused for new runs.
+//! A conversation or sub-agent setting that still points here falls back to the
+//! default workspace instead of recreating the old tree. Legacy
+//! `{session-sandboxes}/{conversation_id}/` paths are removed on conversation
+//! delete only.
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -27,7 +33,11 @@ impl SessionSandbox {
         Ok(base.join(cid))
     }
 
-    /// Default sandbox path for a run (may not exist yet).
+    /// Legacy per-user sandbox path for a run (may not exist yet).
+    ///
+    /// Kept for recognising historical conversation / delegation workspaces;
+    /// new default workspaces come from
+    /// [`crate::user_data_paths::default_session_workspace`].
     pub fn default_path(conversation_id: &str, session_user_id: &str) -> Result<PathBuf> {
         let base = Self::sandboxes_base()?;
         let uid = session_user_id.trim();
@@ -39,7 +49,7 @@ impl SessionSandbox {
         }
     }
 
-    /// Create the default sandbox directory when needed.
+    /// Create the legacy sandbox directory when needed (legacy callers only).
     pub fn ensure_default(conversation_id: &str, session_user_id: &str) -> Result<PathBuf> {
         let path = Self::default_path(conversation_id, session_user_id)?;
         if !path.exists() {

@@ -284,9 +284,9 @@ pub(super) async fn run_chat_inner(
         req.workspace_inherit_disabled == Some(true) || workspace_inherit_disabled(conversation_id);
 
     let workspace_t = Instant::now();
-    let default_path_before = crate::session_sandbox::SessionSandbox::default_path(
-        conversation_id,
+    let default_workspace_existed = crate::user_data_paths::default_workspace_host_path(
         session_user_id.as_str(),
+        conversation_id,
     )
     .ok()
     .map(|p| p.exists())
@@ -297,7 +297,7 @@ pub(super) async fn run_chat_inner(
         payload_workspace,
         inherit_disabled,
         session_user_id.as_str(),
-        default_path_before,
+        default_workspace_existed,
     );
 
     let effective_workspace = resolve_run_workspace(
@@ -364,11 +364,14 @@ pub(super) async fn run_chat_inner(
         effective_workspace.clone()
     };
     if shown_workspace.trim() != ui_workspace_before.trim() {
+        let shown_path = Path::new(shown_workspace.trim());
         let is_ephemeral = ui_workspace_before.trim().is_empty()
-            && crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(
-                shown_workspace.trim(),
-            ))
-            .unwrap_or(false);
+            && (crate::session_sandbox::SessionSandbox::is_sandbox(shown_path).unwrap_or(false)
+                || crate::user_data_paths::is_default_workspace_path(
+                    session_user_id.as_str(),
+                    conversation_id,
+                    shown_path,
+                ));
         emit(
             &stream,
             StreamEvent::WorkspaceUpdated {
@@ -605,10 +608,13 @@ pub(super) async fn run_chat_inner(
 /// Resolve workspace for a chat run.
 ///
 /// Priority:
-/// 1. User cleared workspace (`inherit_disabled`) → default sandbox
+/// 1. User cleared workspace (`inherit_disabled`) → default workspace
 /// 2. Non-empty payload from client → user project path
 /// 3. This conversation's persisted user pick (`workspace_user_set`)
-/// 4. Default sandbox `{session-sandboxes}/{session_user_id}/` or `_anonymous/{conversation_id}/`
+/// 4. Default workspace `users/{user_key}/data/workspaces/default`
+///    (`users/anon/{conversation_id}/data/workspaces/default` when anonymous).
+///    Legacy `session-sandboxes/...` records fall back here — the old tree is
+///    never recreated.
 fn resolve_run_workspace(
     conversation_id: &str,
     payload_workspace: &str,
@@ -616,7 +622,7 @@ fn resolve_run_workspace(
     session_user_id: &str,
 ) -> Result<String> {
     if inherit_disabled {
-        return default_sandbox_display(conversation_id, session_user_id, "user cleared workspace");
+        return default_workspace_display(conversation_id, session_user_id, "user cleared workspace");
     }
 
     let payload = payload_workspace.trim();
@@ -644,25 +650,24 @@ fn resolve_run_workspace(
                 && crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(stored))
                     .unwrap_or(false)
             {
-                return default_sandbox_display(
+                return default_workspace_display(
                     conversation_id,
                     session_user_id,
-                    "persisted sandbox",
+                    "persisted legacy sandbox",
                 );
             }
         }
     }
 
-    default_sandbox_display(conversation_id, session_user_id, "default sandbox")
+    default_workspace_display(conversation_id, session_user_id, "default workspace")
 }
 
-fn default_sandbox_display(
+fn default_workspace_display(
     conversation_id: &str,
     session_user_id: &str,
     reason: &str,
 ) -> Result<String> {
-    let path =
-        crate::session_sandbox::SessionSandbox::default_path(conversation_id, session_user_id)?;
+    let path = crate::user_data_paths::default_session_workspace(session_user_id, conversation_id)?;
     log::info!(
         "resolve_run_workspace: {reason} conversation_id={conversation_id} path={}",
         path.display()
@@ -689,7 +694,7 @@ fn workspace_baseline_for_ui(
     payload_workspace: &str,
     inherit_disabled: bool,
     session_user_id: &str,
-    default_sandbox_existed: bool,
+    default_workspace_existed: bool,
 ) -> String {
     if !inherit_disabled {
         return payload_workspace.trim().to_string();
@@ -698,10 +703,11 @@ fn workspace_baseline_for_ui(
     if !stored.trim().is_empty() {
         return stored;
     }
-    if default_sandbox_existed {
-        if let Ok(path) =
-            crate::session_sandbox::SessionSandbox::default_path(conversation_id, session_user_id)
-        {
+    if default_workspace_existed {
+        if let Ok(path) = crate::user_data_paths::default_workspace_host_path(
+            session_user_id,
+            conversation_id,
+        ) {
             return path.display().to_string();
         }
     }
@@ -715,7 +721,8 @@ fn workspace_inherit_disabled(conversation_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Create sandbox on disk when this run resolved to a sandbox path; persist ephemeral path.
+/// Create the default workspace when this run resolved to it; legacy sandbox
+/// paths fall back to it without recreating the old tree.
 fn ensure_workspace_at_run_start(
     conversation_id: &str,
     workspace: &str,
@@ -725,35 +732,31 @@ fn ensure_workspace_at_run_start(
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    if !crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(trimmed))? {
+    let legacy_sandbox = crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(trimmed))?;
+    // Host-side check: this run's effective workspace is always the host form here.
+    let default_workspace =
+        crate::user_data_paths::default_workspace_host_path(session_user_id, conversation_id)
+            .map(|expected| expected == Path::new(trimmed))
+            .unwrap_or(false);
+    if !legacy_sandbox && !default_workspace {
         return Ok(trimmed.to_string());
     }
-    let existed =
-        crate::session_sandbox::SessionSandbox::default_path(conversation_id, session_user_id)?
-            .exists();
-    let path =
-        crate::session_sandbox::SessionSandbox::ensure_default(conversation_id, session_user_id)?;
-    if !existed {
+    if legacy_sandbox {
         log::info!(
-            "ensure_workspace_at_run_start: created sandbox conversation_id={conversation_id}: {}",
-            path.display()
-        );
-        super::conversation_persist::patch_ephemeral_workspace(
-            conversation_id,
-            &path.display().to_string(),
-        );
-    } else {
-        log::debug!(
-            "ensure_workspace_at_run_start: reusing sandbox conversation_id={conversation_id}: {}",
-            path.display()
+            "ensure_workspace_at_run_start: legacy session sandbox conversation_id={conversation_id} path={trimmed}; using default workspace"
         );
     }
+    let path = crate::user_data_paths::default_session_workspace(session_user_id, conversation_id)?;
+    log::debug!(
+        "ensure_workspace_at_run_start: default workspace conversation_id={conversation_id}: {}",
+        path.display()
+    );
     Ok(path.display().to_string())
 }
 
 #[cfg(test)]
 mod workspace_tests {
-    use super::{choose_main_task_board_store_key, workspace_baseline_for_ui};
+    use super::{choose_main_task_board_store_key, resolve_run_workspace, workspace_baseline_for_ui};
     use crate::chat_service::app_state::AppState;
     use crate::models::ChatMessage;
 
@@ -761,6 +764,36 @@ mod workspace_tests {
         let mut message = ChatMessage::user_text(content);
         message.id = id.to_string();
         message
+    }
+
+    /// Legacy `session-sandboxes/...` records must resolve to the new default
+    /// workspace instead of being recreated.
+    #[test]
+    fn legacy_sandbox_workspace_falls_back_to_default_workspace() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let legacy = crate::session_sandbox::SessionSandbox::default_path(
+            "conv-legacy-ws",
+            "portal:fanwei1",
+        )
+        .unwrap();
+        let resolved = resolve_run_workspace(
+            "conv-legacy-ws",
+            &legacy.display().to_string(),
+            false,
+            "portal:fanwei1",
+        )
+        .unwrap();
+
+        let normalized = resolved.replace('\\', "/");
+        assert!(
+            normalized.ends_with("users/portal-fanwei1/data/workspaces/default"),
+            "legacy sandbox must fall back to the default workspace; got {resolved}"
+        );
+        assert!(!normalized.contains("session-sandboxes"));
+        assert!(!legacy.exists(), "legacy sandbox must not be recreated");
     }
 
     #[test]

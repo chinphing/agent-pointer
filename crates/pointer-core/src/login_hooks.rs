@@ -320,12 +320,11 @@ fn is_admin_user(session_user_id: &str) -> bool {
 }
 
 /// 用户默认工作区：`{app_data}/users/{user_key}/data/workspaces/default`（不存在则建）。
+///
+/// 路径的唯一来源是 [`crate::user_data_paths::default_user_workspace`]——默认项目、
+/// 会话回退、子代理委派都走同一处。
 pub fn default_user_workspace(session_user_id: &str) -> Result<PathBuf> {
-    let data = crate::user_data_paths::user_data_host_root(session_user_id, "")?;
-    let dir = data.join("workspaces").join("default");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| anyhow::anyhow!("创建默认工作区 {} 失败: {e}", dir.display()))?;
-    Ok(dir)
+    crate::user_data_paths::default_user_workspace(session_user_id)
 }
 
 /// 追加给 hook 进程的环境变量（`POINTER_*`）。

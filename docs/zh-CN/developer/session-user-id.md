@@ -70,10 +70,12 @@ harden IDOR separately if needed.
 - Create / update / delete remain scoped to the current platform user
   (`SSO sub` / OAuth id / `local-admin`).
 - Each non-empty user gets their own **默认项目** whose `workspaceRoot` is
-  `{session-sandboxes}/{session_user_id}/`.
+  `{app_data}/users/{user_key}/data/workspaces/default`.
 - Same folder path may create distinct projects for different users (no cross-user reuse).
 - Legacy unowned projects (`session_user_id=''`) remain visible only when the current uid is empty;
-  if such a row already points at a user's sandbox, the first reconcile for that user may claim it.
+  if such a row already points at a user's default workspace, the first reconcile for that user may claim it.
+- A default project written by an older build (`{session-sandboxes}/{session_user_id}/`) is moved to
+  the default workspace on the next reconcile — only `is_default = 1` rows are touched.
 
 Memory files live only under `memories/{session_user_id}/` (or `_anonymous/`). The in-process store keeps **one slot per user**; concurrent chats do not share a single snapshot. Root-level `memories/MEMORY.md` is not read.
 

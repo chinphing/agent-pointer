@@ -143,7 +143,7 @@ Payload：
 2. 新对话 `ensure_session_user_id` 写入该值（已有值不覆盖）
 3. `run_chat` 时线程局部注入；`terminal` 子进程环境变量 `SESSION_USER_ID=<sub>`
 4. 侧栏 **项目**（含默认项目与工作目录）按 `sub` 隔离；每人各自的
-   `{session-sandboxes}/{sub}/` 默认项目
+   `users/{user-key}/data/workspaces/default` 默认项目
 
 同一浏览器换人：先退出再打开新的 `ticket` 入口，否则仍用原 Cookie。
 

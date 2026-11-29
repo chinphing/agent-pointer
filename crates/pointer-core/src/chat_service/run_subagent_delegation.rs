@@ -1,7 +1,6 @@
 //! Lead-agent `run_subagent` tool: validate target, spawn sub loop, emit trace steps.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -13,7 +12,6 @@ use crate::llm_token_stats::ConversationLlmStats;
 use crate::models::ChatMessage;
 use crate::models::{AgentTrace, ComputerOperationTarget, StreamEvent};
 use crate::provider::OpenAIProvider;
-use crate::session_sandbox::SessionSandbox;
 use crate::tools::run_subagent::{
     resolve_computer_operation_target, validate_background_target, validate_run_subagent_workspace,
     validate_spawn_depth,
@@ -1571,7 +1569,7 @@ impl Drop for SubagentWorkspaceRestore {
             return;
         }
         let ephemeral =
-            SessionSandbox::is_sandbox(Path::new(self.prior_workspace.trim())).unwrap_or(false);
+            crate::workspace_delegation::is_ephemeral_workspace(&self.conversation_id, &self.prior_workspace);
         emit(
             &self.stream,
             StreamEvent::WorkspaceUpdated {

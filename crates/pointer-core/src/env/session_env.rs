@@ -706,13 +706,39 @@ fn local_workspace(layout: &crate::user_data_paths::UserLayout, fallback: &Path)
 }
 
 /// 容器工作区。只接受容器里的路径。宿主目录直接拒绝，不挂载。
-fn container_workspace(requested: Option<&Path>) -> Result<PathBuf> {
+///
+/// 例外：宿主用户数据目录（`{users_root}/{user_key}/data/...`）是 `/data` 的
+/// 宿主侧对应物，默认项目的工作区就存这个宿主路径。这里按挂载表映射成
+/// `/data/...`，否则「选默认项目」在沙箱档位会被当成宿主目录拒绝。
+fn container_workspace(
+    users_root: &Path,
+    session_user_id: &str,
+    conversation_id: &str,
+    requested: Option<&Path>,
+) -> Result<PathBuf> {
     let default = PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE);
     let Some(requested) = requested.filter(|path| !path.as_os_str().is_empty()) else {
         return Ok(default);
     };
     if crate::session_sandbox::SessionSandbox::is_sandbox(requested).unwrap_or(false) {
         return Ok(default);
+    }
+    if let Some(guest) = host_data_path_to_guest(
+        users_root,
+        session_user_id,
+        conversation_id,
+        requested,
+    ) {
+        let text = guest.to_string_lossy();
+        // Catalog root is not a project cwd — fall back to default project.
+        if crate::workspace_resolve::is_sandbox_workspaces_catalog(&text) {
+            return Ok(default);
+        }
+        log::info!(
+            "bind_env: mapped host user data workspace to guest path={text} host={}",
+            requested.display()
+        );
+        return Ok(guest);
     }
     match choose_workspace(requested) {
         WorkspaceChoice::Guest(path) => {
@@ -732,6 +758,41 @@ fn container_workspace(requested: Option<&Path>) -> Result<PathBuf> {
             anyhow::bail!("沙箱工作区只能选择 /data/workspaces 下的目录")
         }
     }
+}
+
+/// 宿主用户数据目录 → guest `/data/...`。`path` 不在该身份的数据根下时返回 `None`。
+///
+/// 同时试挂载表用的 `users_root`（可能是 `volume_host_path/users`）和应用数据目录，
+/// 因为默认项目里存的是后者。
+fn host_data_path_to_guest(
+    users_root: &Path,
+    session_user_id: &str,
+    conversation_id: &str,
+    path: &Path,
+) -> Option<PathBuf> {
+    let mut roots = vec![users_root.to_path_buf()];
+    if let Ok(app_users) = crate::user_data_paths::users_root() {
+        roots.push(app_users);
+    }
+    for root in roots {
+        let Ok(data) = crate::user_data_paths::user_data_host(&root, session_user_id, conversation_id)
+        else {
+            continue;
+        };
+        let data_canon = data.canonicalize().unwrap_or_else(|_| data.clone());
+        let path_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let rel = path_canon
+            .strip_prefix(&data_canon)
+            .or_else(|_| path.strip_prefix(&data))
+            .ok();
+        let Some(rel) = rel else { continue };
+        let mut guest = PathBuf::from(crate::env::mounts::GUEST_DATA);
+        if !rel.as_os_str().is_empty() {
+            guest.push(rel);
+        }
+        return Some(guest);
+    }
+    None
 }
 
 /// 工作区 / Git 面板这类 **UI 请求**的执行环境绑定。
@@ -1098,7 +1159,7 @@ fn docker_spec_for(
         None,
         overlays_writable,
     )?;
-    let workdir = container_workspace(workspace_root)?;
+    let workdir = container_workspace(&users_root, session_user_id, conversation_id, workspace_root)?;
 
     let (cpus, memory_mb, disk_mb) = sandbox_resource_limits();
     Ok(crate::env::docker::DockerSpec {
@@ -1336,7 +1397,8 @@ fn acquire_remote(
         None,
         overlays_writable,
     )?;
-    let workspace_root_guest = container_workspace(workspace_root)?;
+    let workspace_root_guest =
+        container_workspace(&users_root, session_user_id, conversation_id, workspace_root)?;
     if let Ok(mut map) = cache().lock() {
         if let Some(hit) = map.get_mut(&cache_id) {
             if remote_workspace_unchanged(&hit.env, &workspace_root_guest) {
@@ -1585,6 +1647,48 @@ mod tests {
     fn local_provider_returns_no_env() {
         let env = resolve_session_env(&local_cfg(), "conv-1", "alice", None).expect("resolve");
         assert!(env.is_none(), "local 不需要绑定环境");
+    }
+
+    /// 默认项目存的是宿主路径（`users/{key}/data/workspaces/default`）；沙箱档位必须
+    /// 按挂载表映射成 `/data/...`，否则「选默认项目」会被当成宿主目录拒绝。
+    #[test]
+    fn container_workspace_maps_host_user_data_paths() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().expect("app data");
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let users_root = crate::user_data_paths::users_root().expect("users root");
+        let conv = "conv-container-ws";
+        let uid = "portal:fanwei1";
+
+        let host_default =
+            crate::user_data_paths::default_session_workspace(uid, conv).expect("default ws");
+        assert_eq!(
+            container_workspace(&users_root, uid, conv, Some(&host_default)).unwrap(),
+            PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE)
+        );
+
+        // Legacy sandbox records also land on the default project.
+        let legacy = crate::session_sandbox::SessionSandbox::default_path(conv, uid).unwrap();
+        assert_eq!(
+            container_workspace(&users_root, uid, conv, Some(&legacy)).unwrap(),
+            PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE)
+        );
+
+        // Other host directories are still refused.
+        let other = tempfile::tempdir().expect("other");
+        assert!(container_workspace(&users_root, uid, conv, Some(other.path())).is_err());
+
+        // Guest paths pass through.
+        assert_eq!(
+            container_workspace(
+                &users_root,
+                uid,
+                conv,
+                Some(Path::new("/data/workspaces/demo"))
+            )
+            .unwrap(),
+            PathBuf::from("/data/workspaces/demo")
+        );
     }
 
     #[test]

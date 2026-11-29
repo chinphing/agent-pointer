@@ -406,7 +406,7 @@ fn first_sandbox_guest_candidate(conversation_id: &str, from_settings: &str) -> 
 /// Order (identical for every tool):
 /// 1. non-empty `from_settings` (already resolved at run start);
 /// 2. the conversation's persisted workspace;
-/// 3. the session sandbox, created on demand.
+/// 3. the identity default workspace, created on demand.
 ///
 /// `source` is only a log prefix (`registry`, `terminal`, …).
 pub fn resolve_tool_workspace(
@@ -463,17 +463,17 @@ pub fn resolve_tool_workspace(
             owned_user_id.as_str()
         }
     };
-    match crate::session_sandbox::SessionSandbox::ensure_default(conversation_id, user_id) {
+    match crate::user_data_paths::default_session_workspace(user_id, conversation_id) {
         Ok(path) => {
             let workspace = path.display().to_string();
             log::info!(
-                "{source}: workspace from session sandbox conversation_id={conversation_id}: {workspace}"
+                "{source}: workspace from default workspace conversation_id={conversation_id}: {workspace}"
             );
             workspace
         }
         Err(error) => {
             log::warn!(
-                "{source}: failed to ensure session sandbox conversation_id={conversation_id}: {error:#}"
+                "{source}: failed to resolve default workspace conversation_id={conversation_id}: {error:#}"
             );
             String::new()
         }
@@ -528,14 +528,17 @@ mod tests {
     }
 
     #[test]
-    fn empty_settings_fall_back_to_the_sandbox() {
+    fn empty_settings_fall_back_to_the_default_workspace() {
         let _guard = crate::storage::test_app_data_dir_lock();
         let temp = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
         let resolved = resolve_tool_workspace("conv-test", Some("user-1"), "  ", "test");
         assert!(!resolved.is_empty());
         assert!(PathBuf::from(&resolved).is_dir());
-        assert!(resolved.contains("session-sandboxes"));
+        assert!(
+            resolved.replace('\\', "/").ends_with("users/user-1/data/workspaces/default"),
+            "expected the identity default workspace; got {resolved}"
+        );
     }
 
     #[test]

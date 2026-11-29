@@ -126,6 +126,88 @@ pub fn user_data_host_root(session_user_id: &str, conversation_id: &str) -> Resu
     Ok(root)
 }
 
+/// Host path of the identity's default project workspace.
+///
+/// `{app_data}/users/{user_key}/data/workspaces/default` for a signed-in user,
+/// `{app_data}/users/anon/{conversation}/data/workspaces/default` when the user
+/// id is empty. Pure path math — the directory is **not** created.
+///
+/// This is the single source of "no project selected" workspace: default
+/// project rows, chat-run fallback and sub-agent delegation all derive from it.
+/// The guest counterpart inside a container is
+/// [`crate::env::mounts::GUEST_DEFAULT_WORKSPACE`].
+pub fn default_workspace_host_path(
+    session_user_id: &str,
+    conversation_id: &str,
+) -> Result<PathBuf> {
+    let data = user_data_host(&users_root()?, session_user_id, conversation_id)?;
+    Ok(crate::workspace_resolve::default_workspace_under_data(&data))
+}
+
+/// Same as [`default_workspace_host_path`], creating the directory when missing.
+pub fn default_session_workspace(
+    session_user_id: &str,
+    conversation_id: &str,
+) -> Result<PathBuf> {
+    let dir = default_workspace_host_path(session_user_id, conversation_id)?;
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("创建默认工作区 {} 失败", dir.display()))?;
+    Ok(dir)
+}
+
+/// Logged-in convenience wrapper: the user's default project workspace.
+///
+/// Anonymous sessions have no user tree — pass the conversation id to
+/// [`default_session_workspace`] instead.
+pub fn default_user_workspace(session_user_id: &str) -> Result<PathBuf> {
+    let uid = session_user_id.trim();
+    if uid.is_empty() {
+        bail!("默认工作区需要会话用户 id");
+    }
+    default_session_workspace(uid, "")
+}
+
+/// True when `path` is this identity's default project workspace.
+///
+/// Accepts the host form and the guest form (`/data/workspaces/default`) so the
+/// same conversation resolves identically in local and container tiers.
+pub fn is_default_workspace_path(
+    session_user_id: &str,
+    conversation_id: &str,
+    path: &Path,
+) -> bool {
+    let text = path.to_string_lossy();
+    let text = text.trim().trim_end_matches(['/', '\\']);
+    if text == crate::env::mounts::GUEST_DEFAULT_WORKSPACE {
+        return true;
+    }
+    let Ok(expected) = default_workspace_host_path(session_user_id, conversation_id) else {
+        return false;
+    };
+    if path == expected.as_path() {
+        return true;
+    }
+    match (path.canonicalize(), expected.canonicalize()) {
+        (Ok(actual), Ok(expected)) => actual == expected,
+        _ => false,
+    }
+}
+
+/// Layout-shape check for a default project workspace under any user tree
+/// (`…/users/{user_key}/data/workspaces/default`).
+///
+/// Used where only the path is available (IM outbound routing).
+pub fn looks_like_default_workspace_path(path: &Path) -> bool {
+    let parts: Vec<&str> = path
+        .components()
+        .filter_map(|part| part.as_os_str().to_str())
+        .collect();
+    let Some(tail) = parts.len().checked_sub(3).map(|start| &parts[start..]) else {
+        return false;
+    };
+    tail == ["data", "workspaces", "default"] && parts.contains(&"users")
+}
+
 pub fn attachments_host_dir(session_user_id: &str, conversation_id: &str) -> Result<PathBuf> {
     let root = user_data_host_root(session_user_id, conversation_id)?;
     let conv = crate::storage::sanitize_storage_dir_segment(conversation_id.trim());
@@ -578,6 +660,61 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.to_string_lossy().contains("anon"));
         assert!(user_home_host_root("", "").is_err());
+    }
+
+    #[test]
+    fn default_user_workspace_lives_in_user_data_tree() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let dir = default_user_workspace("portal:fanwei1").unwrap();
+        let rel = dir
+            .strip_prefix(temp.path())
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert_eq!(rel, "users/portal-fanwei1/data/workspaces/default");
+        assert!(dir.is_dir(), "default workspace must be created");
+
+        assert!(default_user_workspace("").is_err());
+        assert!(default_session_workspace("", "").is_err());
+    }
+
+    #[test]
+    fn default_workspace_matches_host_and_guest_forms() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let dir = default_session_workspace("portal:fanwei1", "conv-1").unwrap();
+        assert!(is_default_workspace_path("portal:fanwei1", "conv-1", &dir));
+        // Logged-in identities ignore the conversation id.
+        assert!(is_default_workspace_path("portal:fanwei1", "conv-2", &dir));
+        // Guest form inside a container.
+        assert!(is_default_workspace_path(
+            "portal:fanwei1",
+            "conv-1",
+            Path::new("/data/workspaces/default")
+        ));
+        assert!(!is_default_workspace_path(
+            "portal:fanwei1",
+            "conv-1",
+            Path::new("/tmp/other")
+        ));
+        assert!(!is_default_workspace_path(
+            "portal:other",
+            "conv-1",
+            &dir
+        ));
+
+        assert!(looks_like_default_workspace_path(&dir));
+        assert!(!looks_like_default_workspace_path(Path::new(
+            "/tmp/workspaces/default"
+        )));
+        assert!(!looks_like_default_workspace_path(Path::new(
+            "/tmp/users/a/data/workspaces/demo"
+        )));
     }
 
     #[test]

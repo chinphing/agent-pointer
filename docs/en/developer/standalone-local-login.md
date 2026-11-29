@@ -121,7 +121,7 @@ One stable, never-reused `sub` per person (employee id / email / IdP subject). A
 2. A new conversation writes that value through `ensure_session_user_id` (an existing value is not overwritten)
 3. Injected thread-locally during `run_chat`; the `terminal` child process gets the environment variable `SESSION_USER_ID=<provider-id>:<sub>`
 4. Sidebar **projects** (including the default project and working directory) are isolated per user id; each person gets their own
-   `{session-sandboxes}/{user-id}/` default project
+   `users/{user-key}/data/workspaces/default` default project
 
 Switching users in the same browser: log out first, then open a new callback URL with a fresh ticket — otherwise the original Cookie is still used.
 

@@ -1752,7 +1752,7 @@ fn migrate_projects_from_conversations(conn: &Connection) -> Result<()> {
         let default_root = if uid.is_empty() {
             String::new()
         } else {
-            crate::session_sandbox::SessionSandbox::default_path("", &uid)?
+            crate::user_data_paths::default_workspace_host_path(&uid, "")?
                 .to_string_lossy()
                 .into_owned()
         };
@@ -1842,19 +1842,39 @@ fn reconcile_defaults_for_known_users(conn: &Connection) -> Result<()> {
 }
 
 /// Ensure the signed-in user has exactly one default project pointing at their
-/// `{session-sandboxes}/{session_user_id}` directory.
+/// `users/{user_key}/data/workspaces/default` directory.
 fn reconcile_default_project_for_user(conn: &Connection, session_user_id: &str) -> Result<()> {
     let uid = session_user::normalize_session_user_id(session_user_id);
     if uid.is_empty() {
         return Ok(());
     }
-    let root = crate::session_sandbox::SessionSandbox::default_path("", uid)?
+    let root = crate::user_data_paths::default_workspace_host_path(uid, "")?
         .to_string_lossy()
         .into_owned();
     if root.is_empty() {
         return Ok(());
     }
     let now = chrono::Utc::now().timestamp_millis();
+
+    // One-shot alignment: an existing default project keeps its row id but moves
+    // to the current default workspace. Only `is_default = 1` rows are touched —
+    // folders the user picked themselves stay where they are. Idempotent.
+    let stale_default: Option<(String, String)> = conn
+        .query_row(
+            "SELECT id, workspace_root FROM projects
+             WHERE session_user_id = ?1 AND is_default = 1 AND workspace_root != ?2
+             LIMIT 1",
+            params![uid, root],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, old)) = stale_default {
+        conn.execute(
+            "UPDATE projects SET workspace_root = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![id, root, now],
+        )?;
+        log::info!("project: default workspace updated {uid} {old} -> {root}");
+    }
 
     let by_root: Option<String> = conn
         .query_row(
@@ -1941,7 +1961,7 @@ fn reconcile_default_project_for_user(conn: &Connection, session_user_id: &str) 
         params![project_id, root, uid],
     )?;
     log::info!(
-        "conversation_store: reconciled default project session_user_id={uid} sandbox={root}"
+        "conversation_store: reconciled default project session_user_id={uid} workspace={root}"
     );
     Ok(())
 }

@@ -248,10 +248,87 @@ mod tests {
         assert_ne!(projects_a[0].workspace_root, projects_b[0].workspace_root);
         assert!(projects_a[0].workspace_root.contains("user-a"));
         assert!(projects_b[0].workspace_root.contains("user-b"));
+        for project in [&projects_a[0], &projects_b[0]] {
+            assert!(
+                project
+                    .workspace_root
+                    .replace('\\', "/")
+                    .ends_with("/data/workspaces/default"),
+                "default project must point at the user data tree; got {}",
+                project.workspace_root
+            );
+        }
         assert!(store
             .load_project(&projects_a[0].id, &ListScope::User("user-b".into()))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn legacy_default_project_moves_to_default_workspace_once() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let uid = "portal:fanwei1";
+
+        let mut conv = sample_conv("conv-dw", "DW", "hi");
+        conv.session_user_id = uid.into();
+        conv.updated_at = 100;
+        store
+            .save_meta_all_with_platform_user(&[(&conv).into()], Some(uid))
+            .unwrap();
+
+        let projects = store
+            .load_projects(&ListScope::User(uid.into()), None, 20)
+            .unwrap()
+            .items;
+        assert_eq!(projects.len(), 1);
+        let default_id = projects[0].id.clone();
+        let expected_root = projects[0].workspace_root.clone();
+        assert!(!default_id.is_empty());
+        assert!(expected_root.replace('\\', "/").ends_with("users/portal-fanwei1/data/workspaces/default"));
+
+        // A folder the user picked themselves must never be rewritten.
+        let custom = store
+            .create_project("自己的项目", "/tmp/custom-project", uid)
+            .unwrap()
+            .project;
+
+        // Simulate a row written by the previous build (legacy sandbox root).
+        let legacy_root = crate::session_sandbox::SessionSandbox::default_path("", uid)
+            .unwrap()
+            .display()
+            .to_string();
+        store
+            .update_project(&default_id, uid, None, Some(&legacy_root), None, None)
+            .unwrap();
+
+        // Reconcile runs on every meta save; twice proves it is idempotent.
+        for round in 0..2 {
+            store
+                .save_meta_all_with_platform_user(&[(&conv).into()], Some(uid))
+                .unwrap();
+            let projects = store
+                .load_projects(&ListScope::User(uid.into()), None, 20)
+                .unwrap()
+                .items;
+            let default = projects
+                .iter()
+                .find(|p| p.is_default)
+                .expect("default project kept");
+            assert_eq!(
+                default.workspace_root, expected_root,
+                "round {round}: default project must move to the default workspace"
+            );
+            let custom_after = projects
+                .iter()
+                .find(|p| p.id == custom.id)
+                .expect("custom project kept");
+            assert_eq!(
+                custom_after.workspace_root, "/tmp/custom-project",
+                "round {round}: user-picked project must not be rewritten"
+            );
+        }
     }
 
     #[test]

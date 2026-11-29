@@ -148,8 +148,8 @@ pub fn is_im_conversation(conversation_id: &str) -> bool {
 
 /// Workspace root to pass into `run_chat` for an IM desktop session.
 ///
-/// Priority matches product docs: user-picked project folder → auto session sandbox.
-/// Ignores polluted non-sandbox paths left by the pre-fix inherit bug.
+/// Priority matches product docs: user-picked project folder → auto default workspace.
+/// Ignores polluted non-scratch paths left by the pre-fix inherit bug.
 pub fn resolve_im_run_workspace(stored_workspace: &str, workspace_user_set: bool) -> String {
     let trimmed = stored_workspace.trim();
     if trimmed.is_empty() {
@@ -158,11 +158,13 @@ pub fn resolve_im_run_workspace(stored_workspace: &str, workspace_user_set: bool
     if workspace_user_set {
         return trimmed.to_string();
     }
-    if SessionSandbox::is_sandbox(Path::new(trimmed)).unwrap_or(false) {
+    if SessionSandbox::is_sandbox(Path::new(trimmed)).unwrap_or(false)
+        || crate::user_data_paths::looks_like_default_workspace_path(Path::new(trimmed))
+    {
         return trimmed.to_string();
     }
     log::info!(
-        "resolve_im_run_workspace: ignoring stored non-user workspace {trimmed}; will use session sandbox"
+        "resolve_im_run_workspace: ignoring stored non-user workspace {trimmed}; will use default workspace"
     );
     String::new()
 }
@@ -328,6 +330,29 @@ mod tests {
             resolve_im_run_workspace("/tmp/my-project", true),
             "/tmp/my-project"
         );
+    }
+
+    #[test]
+    fn resolve_im_run_workspace_keeps_default_workspace() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        // New layout: the default project lives under the user's data tree.
+        let default_ws = crate::user_data_paths::default_workspace_host_path("portal:fanwei1", "")
+            .unwrap()
+            .display()
+            .to_string();
+        assert_eq!(
+            resolve_im_run_workspace(&default_ws, false),
+            default_ws,
+            "default workspace must not be dropped as a non-user path"
+        );
+        // Legacy sandbox records still resolve (and are rewritten on the next run).
+        let legacy = crate::session_sandbox::SessionSandbox::default_path("", "portal:fanwei1")
+            .unwrap()
+            .display()
+            .to_string();
+        assert_eq!(resolve_im_run_workspace(&legacy, false), legacy);
+        // Anything else is not a scratch workspace.
+        assert_eq!(resolve_im_run_workspace("/Users/alice/Desktop", false), "");
     }
 
     #[test]

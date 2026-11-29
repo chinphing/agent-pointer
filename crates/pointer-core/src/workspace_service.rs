@@ -300,10 +300,27 @@ fn normalize_incoming_workspace_path(session_user_id: &str, path: &str) -> Resul
     let cfg = ProviderConfig::from_env().context("read environment config")?;
     let uid = session_user_id.trim();
     let resolved = cfg.resolve(if uid.is_empty() { None } else { Some(uid) })?;
-    Ok(match resolved.tier {
+    Ok(normalize_incoming_workspace_path_for_tier(
+        resolved.tier,
+        uid,
+        path,
+    ))
+}
+
+/// 档位相关的归一化：沙箱档位把默认项目的宿主路径映射成 guest `/data/workspaces/default`。
+fn normalize_incoming_workspace_path_for_tier(tier: Tier, uid: &str, path: &str) -> String {
+    match tier {
         Tier::Local => path.to_string(),
-        Tier::Headless | Tier::Desktop => normalize_sandbox_workspace_path(uid, path),
-    })
+        Tier::Headless | Tier::Desktop => {
+            // The default project stores the host form of `data/workspaces/default`.
+            // Inside a sandbox that is the mounted `/data` tree.
+            if crate::user_data_paths::is_default_workspace_path(uid, "", Path::new(path)) {
+                crate::env::mounts::GUEST_DEFAULT_WORKSPACE.to_string()
+            } else {
+                normalize_sandbox_workspace_path(uid, path)
+            }
+        }
+    }
 }
 
 fn ensure_allowed_selection(
@@ -455,6 +472,28 @@ mod tests {
         );
         assert!(std::path::Path::new(&path).is_dir());
         std::env::remove_var("POINTER_SERVER_ENVIRONMENT_PROVIDER");
+        crate::storage::clear_test_app_data_dir();
+    }
+
+    #[test]
+    fn sandbox_selection_maps_default_project_to_guest() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(tmp.path().to_path_buf());
+        let host_default = crate::user_data_paths::default_workspace_host_path("portal:fanwei1", "")
+            .unwrap()
+            .display()
+            .to_string();
+        assert_eq!(
+            normalize_incoming_workspace_path_for_tier(Tier::Headless, "portal:fanwei1", &host_default),
+            crate::env::mounts::GUEST_DEFAULT_WORKSPACE,
+            "the default project's host path must map to the guest default project"
+        );
+        assert_eq!(
+            normalize_incoming_workspace_path_for_tier(Tier::Local, "portal:fanwei1", &host_default),
+            host_default,
+            "local tier keeps the host path"
+        );
         crate::storage::clear_test_app_data_dir();
     }
 }

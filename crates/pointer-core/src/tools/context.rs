@@ -137,19 +137,36 @@ thread_local! {
     static CURRENT_TOOL_CONTEXT: RefCell<Option<ToolContext>> = const { RefCell::new(None) };
 }
 
-/// 工具调用期间挂载上下文 + 环境绑定，`Drop` 时恢复原值。
+/// 工具调用期间挂载上下文 + 环境 + 身份绑定，`Drop` 时恢复原值。
+///
+/// 三样东西一起绑，是因为「工具调用的身份」只有这一个来源：`ToolContext` 已经
+/// 显式声明了 `session_user_id` / `SessionEnv` / `workspace_root`。此前这里只绑
+/// 环境，工具实现读 `current_session_user_id()` 恒为空，于是落到 anon 桶
+/// （现场症状 `tool: 未找到 Skill: …`）。
+///
+/// 作用域是**同步**的：`ToolRegistry::invoke` 是同步函数，工具体内部不跨 `await`，
+/// 所以这里用 thread-local 是安全的。回合级身份由 `env::session_snapshot` 承载。
 pub struct ToolContextGuard {
     previous: Option<ToolContext>,
     _env_guard: Option<EnvironmentGuard>,
+    _user_guard: crate::session_user_env::SessionUserIdGuard,
+    _work_dir_guard: crate::session_work_dir_env::SessionWorkDirGuard,
 }
 
 impl ToolContextGuard {
     pub fn enter(ctx: ToolContext) -> Self {
         let env_guard = EnvironmentGuard::enter(ctx.session());
+        let user_guard =
+            crate::session_user_env::SessionUserIdGuard::enter(ctx.session_user_id().to_string());
+        let work_dir_guard = crate::session_work_dir_env::SessionWorkDirGuard::enter(
+            ctx.workspace_root().display().to_string(),
+        );
         let previous = CURRENT_TOOL_CONTEXT.with(|slot| slot.borrow_mut().replace(ctx));
         Self {
             previous,
             _env_guard: Some(env_guard),
+            _user_guard: user_guard,
+            _work_dir_guard: work_dir_guard,
         }
     }
 }

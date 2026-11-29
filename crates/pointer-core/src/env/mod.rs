@@ -28,6 +28,7 @@ pub mod remote;
 pub mod sandbox_registry;
 pub mod session;
 pub mod session_env;
+pub mod session_snapshot;
 
 pub use local::LocalEnv;
 pub use pathmap::{Mount, MountSpec, PathMap};
@@ -938,9 +939,21 @@ impl Drop for EnvironmentGuard {
     }
 }
 
-/// 当前线程绑定的会话环境。
+/// 当前生效的会话环境：**线程紧作用域**优先，其次本回合的快照。
+///
+/// 两层都是显式的、有明确所有者的绑定：
+///
+/// - 线程槽只在同步紧作用域里被重放（`ToolContextGuard`、`spawn_blocking` 闭包），
+///   调用返回即恢复，不会跨 `await`；
+/// - 回合快照挂在 task 上（见 [`session_snapshot`]），跨 `await` / 跨线程都跟着
+///   task 走，回合结束由 `scope` 出栈。
+///
+/// 不再存在「整回合持有一个 thread-local guard」的形态，所以并发回合不会互相
+/// 覆盖，也不会把 `previous` 写到别的线程上。
 pub fn current_session() -> Option<SessionEnv> {
-    CURRENT_ENV.with(|slot| slot.borrow().clone())
+    CURRENT_ENV
+        .with(|slot| slot.borrow().clone())
+        .or_else(|| session_snapshot::current().map(|snapshot| snapshot.session().clone()))
 }
 
 /// 当前线程绑定的环境；未绑定时返回 `None`。
@@ -952,17 +965,28 @@ pub fn current_env() -> Option<Arc<dyn Environment>> {
 
 /// 是否已绑定非默认环境。
 pub fn is_bound() -> bool {
-    CURRENT_ENV.with(|slot| slot.borrow().is_some())
+    current_session().is_some()
 }
 
 /// 提示词 `{{workspace_root}}` 的取值来源。
 ///
-/// 优先当前线程上的会话环境，其次该会话缓存里的环境。
-/// 这两处都是会话内路径（容器里是 `/data/workspaces`）。
-/// 只有完全没有会话环境时才退回调用方给的值。
+/// 顺序全部是**显式归属**的来源，不再看裸 `current_env()`：
+///
+/// 1. 当前工具调用的上下文（同步紧作用域，最具体）；
+/// 2. 本回合的快照（`session_snapshot`）；
+/// 3. 该会话缓存里的环境（后台任务 / 阻塞线程）；
+/// 4. 调用方给的值。
+///
+/// 前三处都是会话内路径（容器里是 `/data/workspaces`）。
 pub fn prompt_workspace_root(conversation_id: &str, fallback: &str) -> String {
-    if let Some(env) = current_env() {
-        let path = env.workspace_root().display().to_string();
+    if let Some(ctx) = crate::tools::context::current_tool_context() {
+        let path = ctx.workspace_root().display().to_string();
+        if !path.trim().is_empty() {
+            return path;
+        }
+    }
+    if let Some(snapshot) = session_snapshot::current() {
+        let path = snapshot.workspace_root().display().to_string();
         if !path.trim().is_empty() {
             return path;
         }

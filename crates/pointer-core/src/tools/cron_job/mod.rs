@@ -184,13 +184,12 @@ fn create_job(store: &ConversationStore, args: &Value) -> Result<String> {
     let lead_ref = lead_agent_id.as_str();
     let deliver_ref = deliver.as_deref();
 
-    // Owner = the user whose session created the job. The tool handler runs
-    // with `SessionUserIdGuard` set by the tool dispatcher (same thread), so
-    // the thread-local is the creating session's user id — even across the
-    // blocking dispatch boundary. Empty → unknown owner (stored as NULL).
-    let owner_user_id = crate::session_user_env::current_session_user_id()
-        .map(|uid| uid.trim().to_string())
-        .filter(|uid| !uid.is_empty());
+    // Owner = the user whose session created the job. 身份来自显式来源
+    // （`ToolContext` → 同步紧作用域 → 回合快照），不直接读 thread-local。
+    // 拿不到身份就报错：定时任务会以 owner 身份运行，落成 NULL 等于变成
+    // 进程级任务，之后谁都可能读到别人的结果。
+    let owner_user_id = crate::session_user_env::current_identity()
+        .ok_or_else(|| anyhow!("cron 工具缺少会话身份（session_user_id），拒绝创建无主任务"))?;
 
     let new = NewCronJob {
         id: job_id_ref,
@@ -204,7 +203,7 @@ fn create_job(store: &ConversationStore, args: &Value) -> Result<String> {
         lead_agent_id: Some(lead_ref),
         enabled: true,
         deliver: deliver_ref,
-        owner_user_id: owner_user_id.as_deref(),
+        owner_user_id: Some(owner_user_id.as_str()),
     };
 
     let inserted = store.cron_jobs_insert(&new)?;
@@ -401,8 +400,15 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    /// 创建定时任务必须带会话身份（owner）：测试里显式绑定，等价于工具分发点的
+    /// 同步紧作用域。
+    fn bind_owner() -> crate::session_user_env::SessionUserIdGuard {
+        crate::session_user_env::SessionUserIdGuard::enter("test-owner".to_string())
+    }
+
     #[test]
     fn create_via_tool() {
+        let _owner = bind_owner();
         let dir = tempdir().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let out = dispatch(
@@ -421,6 +427,7 @@ mod tests {
 
     #[test]
     fn create_once_via_tool_then_soft_complete() {
+        let _owner = bind_owner();
         let dir = tempdir().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let out = dispatch(

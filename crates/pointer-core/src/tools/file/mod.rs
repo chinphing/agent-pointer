@@ -240,11 +240,21 @@ mod tests {
     use std::io::Write;
     use std::path::Path;
 
-    fn bind_user_tree(root: &Path) -> crate::env::EnvironmentGuard {
-        crate::env::EnvironmentGuard::enter(
-            crate::env::SessionEnv::open_roots("test-file", root, root, root)
-                .expect("test session"),
-        )
+    /// 绑定一个**有归属**的用户会话：环境 + 身份一起进，scope id 与 uid 一致
+    /// （`SessionScope::id_for`）。只绑环境不绑身份等于「残留环境」，写入路径解析
+    /// 会按设计拒绝。
+    fn bind_user_tree(
+        root: &Path,
+    ) -> (
+        crate::env::EnvironmentGuard,
+        crate::session_user_env::SessionUserIdGuard,
+    ) {
+        let scope = crate::env::SessionScope::id_for("test-file", "").expect("scope id");
+        let env = crate::env::EnvironmentGuard::enter(
+            crate::env::SessionEnv::open_roots(&scope, root, root, root).expect("test session"),
+        );
+        let user = crate::session_user_env::SessionUserIdGuard::enter("test-file".to_string());
+        (env, user)
     }
 
     #[test]

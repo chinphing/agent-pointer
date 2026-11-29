@@ -9,6 +9,11 @@
 //! 进入的工具分发点都必须重放 guard —— 见 `agent_tool_pass/dispatch/registry.rs`
 //! 与 `dispatch/terminal.rs` 里的注释。
 //!
+//! **只允许在同步紧作用域里用**：这些槽是线程级的，跨 `await` 持有必然出错
+//! （future 换了线程，guard 与读取点分离）。回合级的身份 / 环境走
+//! `env::session_snapshot`（task-local）；这里的槽只在工具调用与
+//! `spawn_blocking` 闭包里重放，作用域是紧的。
+//!
 //! 生成的公开 API 与手写版本逐字一致，调用方无需改动。
 
 macro_rules! scoped_env_slot {
@@ -20,6 +25,7 @@ macro_rules! scoped_env_slot {
         apply: $apply:ident,
         apply_to_command: $apply_cmd:ident,
         env_key: $env_key:literal,
+        fallback: $fallback:expr,
     ) => {
         thread_local! {
             static $slot: ::std::cell::RefCell<Option<String>> =
@@ -57,8 +63,9 @@ macro_rules! scoped_env_slot {
             }
         }
 
+        /// 线程紧作用域优先，其次回合快照（`fallback`）。两者都是显式归属的来源。
         pub fn $current() -> Option<String> {
-            $slot.with(|slot| slot.borrow().clone())
+            $slot.with(|slot| slot.borrow().clone()).or_else($fallback)
         }
 
         pub fn $apply(env: &mut ::std::collections::HashMap<String, String>) {

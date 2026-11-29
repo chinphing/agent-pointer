@@ -73,6 +73,27 @@ impl SkillRegistry {
         Ok(count)
     }
 
+    /// 按会话归属的用户重载：**环境必须属于该用户**，否则报错。
+    ///
+    /// [`Self::reload_meta`] 在「没有绑定环境」时静默保留旧列表（启动 / 设置页
+    /// 重扫需要这个语义）。回合里不能用那个语义：并发回合丢身份时它会保留上一个
+    /// 用户的技能列表，等于把别人的技能当成自己的。这里把归属核对做成前置条件，
+    /// 拿不到匹配的环境就显式失败，由调用方决定是否继续本回合。
+    pub fn reload_meta_for(&self, session_user_id: &str) -> anyhow::Result<usize> {
+        let Some(session) = crate::env::current_session() else {
+            anyhow::bail!(
+                "skill_registry: reload_meta_for 缺少会话执行环境（user={session_user_id}）"
+            );
+        };
+        if !crate::env::session_env::session_env_matches_user(&session, session_user_id) {
+            anyhow::bail!(
+                "skill_registry: reload_meta_for 的会话环境（{}）与用户 {session_user_id} 不一致",
+                session.scope().id
+            );
+        }
+        self.reload_meta()
+    }
+
     /// Remove every skill provided by a plugin (plugin disable/uninstall lifecycle).
     /// Returns the number of removed skills.
     pub fn unregister_by_plugin(&self, plugin_id: &str) -> usize {

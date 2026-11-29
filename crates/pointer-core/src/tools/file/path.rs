@@ -253,27 +253,54 @@ impl Drop for AgentWorkspaceGuard {
 
 /// 本机路径在没有用户、也没有会话时返回 `Ok(None)`。
 /// 已经带上用户或会话，或者路径在沙箱里时，必须拿到该会话的环境。
+///
+/// 环境只从**有明确所有者**的地方取：工具上下文 → 回合快照 → （阻塞边界上）
+/// 与线程身份一致的线程绑定 → 该会话的环境缓存。线程上残留的环境如果没有身份
+/// 与之对应，一律不当数。
 pub(super) fn runtime_env_for(path: &Path) -> Result<Option<Arc<dyn crate::env::Environment>>> {
     let tool_ctx = crate::tools::context::current_tool_context();
+    let snapshot = crate::env::session_snapshot::current();
     let session_user_id = tool_ctx
         .as_ref()
         .map(|ctx| ctx.session_user_id().to_string())
+        .or_else(|| snapshot.as_ref().map(|s| s.session_user_id().to_string()))
+        .or_else(crate::session_user_env::current_session_user_id)
         .unwrap_or_default();
     let conversation_id = tool_ctx
         .as_ref()
         .map(|ctx| ctx.conversation_id().to_string())
+        .or_else(|| snapshot.as_ref().map(|s| s.conversation_id().to_string()))
         .unwrap_or_default();
-    let suits = |env: &Arc<dyn crate::env::Environment>| {
-        session_user_id.is_empty()
-            || crate::env::session_env::env_matches_session_user(env.as_ref(), &session_user_id)
-    };
-    if let Some(env) = current_env().filter(&suits) {
-        return Ok(Some(env));
-    }
-    if current_env().is_some() {
+    // 有工具上下文 / 回合快照时，环境由它们直接给出，不需要再核对线程绑定。
+    if let Some(session) = tool_ctx
+        .as_ref()
+        .map(|ctx| ctx.session())
+        .or_else(|| snapshot.as_ref().map(|s| s.session().clone()))
+    {
+        if crate::env::session_env::session_env_matches_user(&session, &session_user_id) {
+            return Ok(Some(session.environment()));
+        }
         log::info!(
-            "file tool: thread-local env does not match user={session_user_id}, ignoring it"
+            "file tool: bound session scope={} does not match user={session_user_id}, ignoring it",
+            session.scope().id
         );
+    }
+    // 阻塞边界（`spawn_blocking`）只重放了线程局部：只有拿到身份时才认它。
+    // 沿用 `env_matches_session_user` 的口径（未给身份时按「调用方显式绑定」处理），
+    // 与工具线程上重放环境的既有约定一致。
+    let thread_identified = !session_user_id.trim().is_empty();
+    if thread_identified {
+        if let Some(session) = crate::env::current_session() {
+            if crate::env::session_env::env_matches_session_user(
+                session.environment().as_ref(),
+                &session_user_id,
+            ) {
+                return Ok(Some(session.environment()));
+            }
+            log::info!(
+                "file tool: thread-local env does not match user={session_user_id}, ignoring it"
+            );
+        }
     }
     let text = path.to_string_lossy();
     let guest = crate::workspace_resolve::looks_like_sandbox_guest_path(&text);
@@ -281,14 +308,17 @@ pub(super) fn runtime_env_for(path: &Path) -> Result<Option<Arc<dyn crate::env::
     if !guest && !identified {
         return Ok(None);
     }
-    if let Some(env) =
-        crate::env::session_env::env_for_conversation(&conversation_id).filter(&suits)
-    {
-        log::info!(
-            "file tool: using session environment conversation={conversation_id} path={}",
-            path.display()
-        );
-        return Ok(Some(env));
+    if let Some(session) = crate::env::session_env::bound_session(&conversation_id) {
+        if crate::env::session_env::env_matches_session_user(
+            session.environment().as_ref(),
+            &session_user_id,
+        ) {
+            log::info!(
+                "file tool: using session environment conversation={conversation_id} path={}",
+                path.display()
+            );
+            return Ok(Some(session.environment()));
+        }
     }
     if guest {
         log::warn!(
@@ -349,14 +379,33 @@ fn env_canonicalize(path: &Path) -> PathBuf {
     }
 }
 
+/// 工具层的工作区根：**只认显式归属的来源**。
+///
+/// 顺序：本线程的会话内覆盖（`set_runtime_workspace_root`，例如委派 coder 前换目录）
+/// → 当前工具上下文 → 本回合快照。**不再看裸 `current_env()`**：线程上残留的
+/// 环境可能是别的用户的（并发回合复用 worker 线程时的现场故障），把它当工作区
+/// 就是把别人的用户树当自己的。
 pub fn workspace_root_from_override_or_settings() -> String {
-    CONVERSATION_WORKSPACE_ROOT
-        .with(|c| c.borrow().clone())
-        .or_else(|| {
-            // 会话绑定环境时以环境的工作区为准（沙箱内路径）。
-            crate::env::current_env().map(|env| env.workspace_root().display().to_string())
-        })
-        .unwrap_or_default()
+    if let Some(root) = CONVERSATION_WORKSPACE_ROOT.with(|c| c.borrow().clone()) {
+        if !root.trim().is_empty() {
+            return root;
+        }
+    }
+    if let Some(ctx) = crate::tools::context::current_tool_context() {
+        return ctx.workspace_root().display().to_string();
+    }
+    if let Some(root) = crate::env::session_snapshot::current_workspace_root() {
+        return root.display().to_string();
+    }
+    // 同步紧作用域（`spawn_blocking` 闭包）：线程上绑着会话环境，而且能说清归属
+    // 才算数。没有身份的环境是别的回合留下的残留 —— 把它当工作区就是把别人的
+    // 用户树当自己的。
+    if crate::session_user_env::current_identity().is_some() {
+        if let Some(session) = crate::env::current_session() {
+            return session.workspace_root().display().to_string();
+        }
+    }
+    String::new()
 }
 
 /// Update the in-flight conversation workspace (e.g. before delegating to **coder**).
@@ -592,6 +641,24 @@ fn resolve_relative_under_workspace(root: &Path, user_path: &str) -> Result<Path
     Ok(acc)
 }
 
+/// 写入路径必须属于一个**能说清归属**的会话。
+///
+/// 线程上绑着会话环境、却没有任何身份 / 工具上下文 / 回合快照与之对应时，那份
+/// 环境就是别的回合留下的残留：拿它算写入根会把待写路径映射进别人的用户树。
+/// 完全没有绑定环境时保持既有语义（宿主直跑 / 未绑定的单元测试）。
+fn ensure_writable_session_is_attributable() -> Result<()> {
+    if crate::tools::context::current_tool_context().is_some()
+        || crate::env::session_snapshot::current().is_some()
+        || crate::session_user_env::current_session_user_id().is_some()
+        || crate::env::current_session().is_none()
+    {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "文件工具缺少当前用户的执行环境：线程上的会话环境没有归属，拒绝据此解析写入路径"
+    )
+}
+
 /// Resolve `user_path` for `file_write` / `file_edit`.
 ///
 /// Relative paths stay under the **conversation workspace** (`workspace_root` canonicalized).
@@ -601,6 +668,7 @@ fn resolve_relative_under_workspace(root: &Path, user_path: &str) -> Result<Path
 /// Absolute paths (including expanded `~`) may target workspace, user home, system temp,
 /// standard user data dirs, or Pointer app data.
 pub fn resolve_writable_path(workspace_root: &Path, user_path: &str) -> Result<PathBuf> {
+    ensure_writable_session_is_attributable()?;
     let roots = writable_path_roots(workspace_root)?;
     let workspace = env_canonicalize(workspace_root);
     let expanded = expand_user_path_for_file(user_path)?;
@@ -997,8 +1065,19 @@ mod resolve_root_tests {
     use super::*;
     use crate::env::{Capabilities, EnvironmentGuard, SessionEnv};
 
-    fn bind_dir(dir: &std::path::Path) -> EnvironmentGuard {
-        EnvironmentGuard::enter(SessionEnv::open_roots("test", dir, dir, dir).expect("session"))
+    /// 绑定「有归属」的会话（环境 + 身份）：没有身份的环境是残留，工作区解析会拒绝。
+    fn bind_dir(
+        dir: &std::path::Path,
+    ) -> (
+        EnvironmentGuard,
+        crate::session_user_env::SessionUserIdGuard,
+    ) {
+        let scope = crate::env::SessionScope::id_for("test", "").expect("scope id");
+        let env = EnvironmentGuard::enter(
+            SessionEnv::open_roots(&scope, dir, dir, dir).expect("session"),
+        );
+        let user = crate::session_user_env::SessionUserIdGuard::enter("test".to_string());
+        (env, user)
     }
 
     fn bind_caps(dir: &std::path::Path, caps: Capabilities) -> EnvironmentGuard {

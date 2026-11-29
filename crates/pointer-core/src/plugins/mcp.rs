@@ -131,7 +131,10 @@ impl McpClient {
             };
         let mut argv = vec![command_path.to_string_lossy().into_owned()];
         argv.extend(decl.args.iter().cloned());
-        let uid = crate::session_user_env::current_session_user_id().unwrap_or_default();
+        // 身份只从显式来源取（工具上下文 → 紧作用域 → 回合快照），不直接读
+        // thread-local：调用可能发生在 `spawn_blocking` / 后台任务里，那里的
+        // 线程槽是空的或残留的。空身份只影响 `{{secret}}` 解析（无密钥可注入）。
+        let uid = crate::session_user_env::current_identity().unwrap_or_default();
         let mut process_env: Vec<(String, String)> = decl
             .env
             .iter()

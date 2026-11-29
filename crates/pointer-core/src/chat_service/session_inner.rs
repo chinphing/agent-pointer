@@ -5,7 +5,6 @@ use crate::dispatcher::TriggerSource;
 use crate::llm_token_stats::ChatLlmTokenSession;
 use crate::models::{effective_reasoning_in_messages, ChatMessage, ModelSettings, StreamEvent};
 use crate::provider::OpenAIProvider;
-use crate::tools::file::ConversationWorkspaceGuard;
 use anyhow::{anyhow, Result};
 
 use super::app_state::AppState;
@@ -100,7 +99,21 @@ fn choose_main_task_board_store_key(
     key
 }
 
+/// 一个回合的入口。
+///
+/// 回合是跨数百个 `await` 的长 future，**不能**用 thread-local + RAII 在整回合
+/// 持有会话上下文（并发回合共用 worker 线程时单槽互相覆盖，`Drop` 又把
+/// `previous` 写回错误的线程）。这里只负责把回合钉在**自己的 task 作用域**里；
+/// 身份与环境由回合内部解析后 `install` 成不可变快照
+/// （见 `crate::env::session_snapshot`）。
 pub(super) async fn run_chat_inner(
+    ctx: &mut super::context::ChatRunContext<'_>,
+    req: &super::context::ChatRunRequest,
+) -> Result<()> {
+    crate::env::session_snapshot::run_turn(run_chat_turn(ctx, req)).await
+}
+
+async fn run_chat_turn(
     ctx: &mut super::context::ChatRunContext<'_>,
     req: &super::context::ChatRunRequest,
 ) -> Result<()> {
@@ -323,16 +336,32 @@ pub(super) async fn run_chat_inner(
         &format!("root={effective_workspace}"),
     );
 
-    // 执行环境绑定：沙箱档位下工作区根是 guest 路径 `/data/workspaces…`，
+    // 执行环境解析：沙箱档位下工作区根是 guest 路径 `/data/workspaces…`，
     // 宿主路径在沙箱里不存在；local 档位原样沿用。
-    let (_env_guard, tool_workspace) = crate::env::session_env::bind_and_resolve_workspace(
+    //
+    // 这里**不绑线程局部**：回合级上下文以不可变快照挂在 task 上（下一行 install），
+    // 跨 `await` / 跨线程都跟着 task 走。
+    let (turn_session, tool_workspace) = crate::env::session_env::resolve_turn_session(
         conversation_id,
         &session_user_id,
         std::path::PathBuf::from(&effective_workspace),
     )?;
+    let turn_snapshot = crate::env::session_snapshot::SessionSnapshot::new(
+        conversation_id,
+        session_user_id.clone(),
+        turn_session,
+        tool_workspace.clone(),
+    );
+    if !crate::env::session_snapshot::install(turn_snapshot) {
+        log::warn!(
+            "session env: turn snapshot not installed conversation_id={conversation_id} user={session_user_id} \
+             (run_chat_inner must be wrapped in session_snapshot::run_turn)"
+        );
+    }
     let session_skills = state.skills_for(&session_user_id);
     let session_agents = state.agents_for(&session_user_id);
-    if let Err(error) = session_skills.reload_meta() {
+    // 按会话归属重载：环境必须属于本回合用户，否则显式失败（不再静默保留旧列表）。
+    if let Err(error) = session_skills.reload_meta_for(&session_user_id) {
         log::warn!("skill_registry: reload for user={session_user_id} failed: {error:#}");
     }
     if let Err(error) = session_agents.reload_external() {
@@ -341,17 +370,16 @@ pub(super) async fn run_chat_inner(
     if let Err(error) = state.plugins.scan() {
         log::warn!("plugins: scan for user={session_user_id} failed: {error:#}");
     }
-    let _workspace_guard = ConversationWorkspaceGuard::enter(tool_workspace.clone());
-    let _work_dir_guard =
-        crate::session_work_dir_env::SessionWorkDirGuard::enter(tool_workspace.clone());
-
-    // 这里**不要**再进 `SessionWorkDirGuard` / `SessionUserIdGuard` /
-    // `AccessHostGuard`。它们会在整个回合的数百个 await 之间持有 thread-local：
-    // future 一旦被调度到别的 worker 线程，guard 和读取点就分离了，读到的是空值
-    // 或上一个回合留在该线程上的残留。三者都在真正的阻塞边界各自重入：
-    // - `dispatch/registry.rs`（同步工具分发）
-    // - `dispatch/terminal.rs` 的两处 `spawn_blocking` 闭包
-    // 请求域名由 `access_host_scope`（task-local）一路带到终端分发点。
+    // 这里**不要**再进 `ConversationWorkspaceGuard` / `SessionWorkDirGuard` /
+    // `SessionUserIdGuard` / `AccessHostGuard`。它们会在整个回合的数百个 await
+    // 之间持有 thread-local：future 一旦被调度到别的 worker 线程，guard 和读取点
+    // 就分离了，读到的是空值或上一个回合留在该线程上的残留。
+    //
+    // 现在的分工：
+    // - 回合级身份 / 环境 / 工作区 → `session_snapshot`（task-local，上一行 install）；
+    // - 同步工具分发与 `spawn_blocking` 闭包 → 各自的紧作用域重放
+    //   （`dispatch/registry.rs`、`dispatch/terminal.rs`、`ToolContextGuard`）；
+    // - 请求域名 → `access_host_scope`（task-local）。
 
     let shown_workspace = if tool_workspace != effective_workspace {
         log::info!(

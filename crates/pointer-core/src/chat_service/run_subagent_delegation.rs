@@ -933,11 +933,23 @@ pub(crate) fn spawn_background_owned_subagent(spawn: BackgroundOwnedSpawn) -> St
         spawn.task.id
     );
     let access_host = crate::access_host_scope::current();
+    // 后台子智能体是**新 task**：task-local 不会自动继承。请求域名与会话快照
+    // （身份 / 环境 / 工作区）必须在这里显式重放，否则沙箱会话的后台 worker
+    // 会读到空身份 —— 正是 `sandbox path has no session environment` 的来源。
+    let turn_snapshot = crate::env::session_snapshot::current();
     let job_id_for_task = job_id.clone();
     let state_for_abort = Arc::clone(&spawn.state);
-    let join = tokio::spawn(crate::access_host_scope::run_scoped(access_host, move || {
-        run_background_owned_subagent(job_id_for_task, spawn)
-    }));
+    let join = tokio::spawn(async move {
+        let run = crate::access_host_scope::run_scoped(access_host, move || {
+            run_background_owned_subagent(job_id_for_task, spawn)
+        });
+        match turn_snapshot {
+            Some(snapshot) => {
+                crate::env::session_snapshot::run_scoped((*snapshot).clone(), run).await
+            }
+            None => run.await,
+        }
+    });
     state_for_abort
         .jobs
         .attach_abort(&job_id, join.abort_handle());

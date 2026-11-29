@@ -767,8 +767,11 @@ async fn run_hook_command(
     let path = command_path.clone();
 
     let plugin_dir_owned = plugin_dir.to_path_buf();
+    // 身份由上面按会话解析好（`session_user_id`），显式带进阻塞闭包：
+    // 阻塞线程上没有任何回合上下文，读 thread-local 只会得到空值或别人的残留。
+    let hook_uid = session_user_id.clone();
     let out = tokio::task::spawn_blocking(move || {
-        run_hook_blocking(env, &path, &event_json, timeout, &plugin_dir_owned)
+        run_hook_blocking(env, &path, &event_json, timeout, &plugin_dir_owned, &hook_uid)
     })
     .await
     .map_err(|e| anyhow!("插件 hook 任务失败: {e}"))??;
@@ -789,11 +792,12 @@ fn run_hook_blocking(
     event_json: &str,
     timeout: Duration,
     plugin_dir: &Path,
+    session_user_id: &str,
 ) -> Result<HookOutput> {
     use crate::env::SpawnOptions;
 
     let argv = vec![command_path.to_string_lossy().into_owned()];
-    let uid = crate::session_user_env::current_session_user_id().unwrap_or_default();
+    let uid = session_user_id.trim().to_string();
     let plugin_id = plugin_dir
         .file_name()
         .and_then(|s| s.to_str())

@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use super::mounts::{MountPlan, SkillRoot};
 use super::provider::{Backend, ProviderConfig, ResolvedEnv, Tier};
 use super::remote::{RemoteEnv, RemoteSpec};
-use super::{current_env, current_session, Environment, EnvironmentGuard, SessionEnv};
+use super::{current_session, Environment, EnvironmentGuard, SessionEnv};
 
 /// 沙箱空闲多久后回收（下次同会话再来会重建）。
 const IDLE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -421,6 +421,58 @@ fn bind_and_resolve_workspace_with(
     bind_resolved_env(conversation_id, resolved, fallback, session_user_id)
 }
 
+/// 解析**本回合**的会话环境，返回 `(SessionEnv, 工具层工作区根)`。
+///
+/// 与 [`bind_and_resolve_workspace`] 的区别：**不写线程局部**。回合是跨数百个
+/// `await` 的长 future，thread-local + RAII 在整回合持有会被并发回合覆盖
+/// （见 `env::session_snapshot` 的模块注释）。这里只负责「解析 + 记缓存」，
+/// 结果交给 `session_snapshot::install` 挂到 task 上。
+///
+/// 同档位且本会话已有可重放环境时直接复用缓存，避免重复创建沙箱。
+pub fn resolve_turn_session(
+    conversation_id: &str,
+    session_user_id: &str,
+    fallback: impl Into<PathBuf>,
+) -> Result<(SessionEnv, String)> {
+    let cfg = ProviderConfig::from_env().context("读取执行环境配置失败")?;
+    let fallback: PathBuf = fallback.into();
+    let desired = cfg.resolve(Some(session_user_id)).with_context(|| {
+        format!("解析会话执行档位失败（conversation={conversation_id} user={session_user_id}）")
+    })?;
+    if let Some(session) = current_session() {
+        if thread_env_reusable(&session, desired.tier, conversation_id) {
+            let workspace = session.workspace_root().to_string_lossy().into_owned();
+            remember_execution_context(
+                conversation_id,
+                session_user_id,
+                &workspace,
+                session.environment().as_ref(),
+            );
+            return Ok((session, workspace));
+        }
+    }
+    let resolved = resolve_session_env(
+        &cfg,
+        conversation_id,
+        session_user_id,
+        Some(fallback.as_path()),
+    )?;
+    let session = materialize_env(
+        conversation_id,
+        session_user_id,
+        resolved,
+        fallback.as_path(),
+    )?;
+    let workspace = session.workspace_root().to_string_lossy().into_owned();
+    remember_execution_context(
+        conversation_id,
+        session_user_id,
+        &workspace,
+        session.environment().as_ref(),
+    );
+    Ok((session, workspace))
+}
+
 /// 工具线程上的环境绑定。缓存命中就重放；没有缓存时按当前用户重新解析。
 ///
 /// 阻塞线程没有上一段对话留下的 thread-local。只查缓存会在「本回合没把环境
@@ -443,6 +495,22 @@ pub fn bind_cached_or_resolve(
         );
     }
     Ok(guard)
+}
+
+/// 这份会话环境是否属于该用户。
+///
+/// uid 为空（匿名会话）时无法核对，按「调用方显式给出的会话」处理；
+/// 非空时必须与 `SessionScope::id_for(uid)` 一致。**不读任何线程局部**：
+/// 归属判断只能看显式传入的会话。
+pub fn session_env_matches_user(session: &SessionEnv, session_user_id: &str) -> bool {
+    let uid = session_user_id.trim();
+    if uid.is_empty() {
+        return true;
+    }
+    match super::SessionScope::id_for(uid, "") {
+        Ok(expected) => session.scope().id == expected,
+        Err(_) => false,
+    }
 }
 
 /// 这份环境是不是当前用户该用的档位。`DeniedEnv` 一律不算。
@@ -1552,6 +1620,7 @@ pub fn guest_workspace_root(env: &Arc<dyn Environment>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::env::current_env;
     use crate::env::provider::{Backend, Tier};
     use std::collections::BTreeMap;
 

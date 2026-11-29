@@ -1350,21 +1350,28 @@ impl AppState {
 
     /// 用户级运行时设置（终端环境 / 并行上限）的归属用户。
     ///
-    /// 线程内会话用户优先（Web 请求、会话执行），否则回落到当前平台身份
-    /// ——桌面端与 `require_platform_user_id` 同一套解析（standalone 为本地操作者）。
-    /// 读写两侧都用它，保证「保存到哪个用户」和「读哪个用户」是同一个答案。
+    /// 只认**有明确归属**的来源，按优先级：
+    ///
+    /// 1. 会话身份（`current_identity`：工具上下文 → 同步紧作用域 → 回合快照）；
+    /// 2. **请求作用域**的平台身份（Web 请求由 `web_request_auth::run_scoped` 挂上）；
+    /// 3. standalone 部署回落到本地操作者（桌面端单用户，`[auth] admins` 同一套解析）。
+    ///
+    /// platform 档位下**没有请求作用域、也没有会话身份**时返回 `None`：那正是
+    /// 「并发回合丢了身份」的现场，此时 `active_platform_auth()` 是进程级单值
+    /// （最后一个登录的人），把它当成归属就是让 B 用户读写 A 的设置。
+    /// 调用方必须显式处理 `None`（fail-closed），不要在这里猜。
     pub fn runtime_settings_user_id(&self) -> Option<String> {
-        match crate::session_user_env::current_session_user_id() {
-            Some(uid) => {
-                let uid = uid.trim();
-                if uid.is_empty() {
-                    None
-                } else {
-                    Some(uid.to_string())
-                }
-            }
-            None => crate::platform_auth::owner_user_id(self.active_platform_auth().as_ref()),
+        if let Some(uid) = crate::session_user_env::current_identity() {
+            return Some(uid);
         }
+        // 请求作用域里的 auth 是「这一个 HTTP 请求的调用者」，不是进程级登录态。
+        if crate::web_request_auth::try_scoped_auth().is_some() {
+            return crate::platform_auth::owner_user_id(self.active_platform_auth().as_ref());
+        }
+        if crate::deployment_mode::is_standalone() {
+            return crate::platform_auth::owner_user_id(self.active_platform_auth().as_ref());
+        }
+        None
     }
 
     /// Resolved UI locale from `UserSettings.ui_locale` (same rules as frontend `resolveUiLocale`).

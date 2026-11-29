@@ -9,9 +9,21 @@ const SKILL_DOC_SOURCE: &str = "tools/prompts/skill.md";
 /// Standalone schemas for flat skill tools (no `method` enum).
 const SKILL_SCHEMA_YAML: &str = include_str!("prompts/skill.schema.yaml");
 
-fn runtime_skills(store: &SkillRegistryStore) -> Arc<SkillRegistry> {
-    let uid = crate::session_user_env::current_session_user_id().unwrap_or_default();
-    store.for_user(&uid)
+/// 技能归属的用户：**工具上下文优先**（`ToolContext` 已显式声明这次调用属于谁），
+/// 其次同步紧作用域里的身份。
+///
+/// 拿不到身份就显式报错——绝不 `unwrap_or_default()` 落到 `for_user("")` 的匿名
+/// 空桶（现场症状：`tool: 未找到 Skill: cwpt-reimburse-submit`）。
+fn runtime_skills(store: &SkillRegistryStore) -> anyhow::Result<Arc<SkillRegistry>> {
+    let uid = crate::tools::context::current_tool_context()
+        .map(|ctx| ctx.session_user_id().to_string())
+        .or_else(crate::session_user_env::current_session_user_id)
+        .map(|uid| uid.trim().to_string())
+        .filter(|uid| !uid.is_empty())
+        .ok_or_else(|| {
+            anyhow!("技能工具缺少会话身份（session_user_id）：拒绝回落到匿名技能桶")
+        })?;
+    Ok(store.for_user(&uid))
 }
 
 pub fn register_all(reg: &ToolRegistry, skill_store: Arc<SkillRegistryStore>) {
@@ -41,7 +53,7 @@ pub fn register_all(reg: &ToolRegistry, skill_store: Arc<SkillRegistryStore>) {
                     .ok_or_else(|| {
                         anyhow!("缺少 path（读说明传 SKILL.md；读资源传 skill 相对路径）")
                     })?;
-                runtime_skills(&store).read(id, path)
+                runtime_skills(&store)?.read(id, path)
             }),
             "skill_import" => Arc::new(move |args| {
                 let path = args
@@ -49,7 +61,7 @@ pub fn register_all(reg: &ToolRegistry, skill_store: Arc<SkillRegistryStore>) {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow!("缺少 path"))?;
                 let resolved = SkillRegistry::resolve_import_source(path)?;
-                let result = runtime_skills(&store).import_path(&resolved)?;
+                let result = runtime_skills(&store)?.import_path(&resolved)?;
                 if result.imported.is_empty() {
                     let detail = if result.skipped.is_empty() {
                         "未导入任何 Skill".to_string()
@@ -122,7 +134,7 @@ mod tests {
 
         {
             let _g = SessionUserIdGuard::enter("bob".into());
-            let reg = runtime_skills(&store);
+            let reg = runtime_skills(&store).expect("session identity");
             assert!(reg.get("only-b").is_some());
             assert!(reg.get("only-a").is_none());
             assert_eq!(
@@ -132,7 +144,7 @@ mod tests {
         }
         {
             let _g = SessionUserIdGuard::enter("alice".into());
-            let reg = runtime_skills(&store);
+            let reg = runtime_skills(&store).expect("session identity");
             assert!(reg.get("only-a").is_some());
             assert!(reg.get("only-b").is_none());
         }

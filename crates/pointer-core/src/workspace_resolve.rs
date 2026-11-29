@@ -426,16 +426,24 @@ pub fn resolve_tool_workspace(
     // 已绑定远程环境时，工作区是**沙箱路径**（`/data/workspaces/...`）：settings / 会话存储
     // 里可能仍是宿主路径，在沙箱里根本不存在。优先使用 guest 绝对路径。
     //
-    // 必须看 `current_env()`（本线程实际绑定的环境），不能看 `effective_env()`：
-    // 后者在未绑定时会按**部署默认档位**返回 DeniedEnv，把 local 账号
-    // （`[auth] admins` 里的账号）也当成远程，工作区被错误地改成沙箱路径。
-    if let Some(env) = crate::env::current_env() {
-        if env.kind() != crate::env::EnvKind::Local {
+    // 环境只从**显式归属**的地方取（工具上下文 → 回合快照 → 线程紧作用域），并且
+    // 必须与该会话的用户对得上；不能看 `effective_env()`——后者在未绑定时会按
+    // **部署默认档位**返回 DeniedEnv，把 local 账号也当成远程。也不能无条件信任
+    // 线程局部：并发回合复用 worker 线程时那里可能残留别的用户的环境。
+    let bound_session = crate::tools::context::current_tool_context()
+        .map(|ctx| ctx.session())
+        .or_else(crate::env::current_session)
+        .filter(|session| match session_user_id {
+            Some(uid) => crate::env::session_env::session_env_matches_user(session, uid),
+            None => false,
+        });
+    if let Some(session) = bound_session {
+        if session.kind() != crate::env::EnvKind::Local {
             let candidate = first_sandbox_guest_candidate(conversation_id, from_settings);
             if let Some(path) = candidate {
                 return path;
             }
-            return env.workspace_root().display().to_string();
+            return session.workspace_root().display().to_string();
         }
     }
     let trimmed = from_settings.trim();

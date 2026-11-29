@@ -440,7 +440,6 @@
     "taskBoardFallback": "Task board",
     "terminalJob": "Terminal",
     "subtaskJob": "Subtask",
-    "ephemeralWorkspaceToast": "Using the default workspace. You can switch to a project folder below the input.",
     "imNewChat": "{label} · New chat",
     "imGroup": "{label} group",
     "imDm": "{label} DM",

@@ -440,7 +440,6 @@
     "taskBoardFallback": "任务板",
     "terminalJob": "终端",
     "subtaskJob": "子任务",
-    "ephemeralWorkspaceToast": "已使用默认工作区，可在输入框下方更换为项目目录",
     "imNewChat": "{label} · 新对话",
     "imGroup": "{label} 群聊",
     "imDm": "{label} 私信",

@@ -70,25 +70,21 @@ export function handleToolRoundsExhausted(_ctx: StreamHandlerContext, _e: ToolRo
   // on the assistant row; do not insert a second 【提示】 bubble.
 }
 
-/** 本次会话已经提示过「用的是默认工作区」，同一个会话只提示一次。 */
-const ephemeralWorkspaceNotified = new Set<string>()
-
 export function handleWorkspaceUpdated(ctx: StreamHandlerContext, e: WorkspaceUpdated) {
+  // 临时工作区（本次回落到默认目录）不提示、也不改会话状态：
+  // 项目工作区是配置一次就固定的，没有「让用户去换一个」的动作可做；
+  // 而 `workspaceInheritDisabled` 一旦落库，会话会被永久标成「已清空工作区」，
+  // 界面上工作区一栏永远是空的。
+  if (e.isEphemeralSandbox) {
+    return
+  }
   const conv = ctx.conversations.value.find(c => c.id === e.conversationId)
-  if (conv) {
-    // 临时工作区只提示、不改会话状态：`workspaceInheritDisabled` 一旦落库，
-    // 这个会话就被永久标成「已清空工作区」，界面上工作区一栏永远是空的。
-    const shouldPersist = !e.isEphemeralSandbox && !isImConversation(e.conversationId)
-    if (shouldPersist) {
-      conv.workspaceRoot = e.workspaceRoot
-      conv.updatedAt = Date.now()
-      ctx.markMetaDirty(e.conversationId)
-    }
+  if (!conv || isImConversation(e.conversationId)) {
+    return
   }
-  if (e.isEphemeralSandbox && !ephemeralWorkspaceNotified.has(e.conversationId)) {
-    ephemeralWorkspaceNotified.add(e.conversationId)
-    ctx.showUiToast(t('chat.ephemeralWorkspaceToast'), 'warning')
-  }
+  conv.workspaceRoot = e.workspaceRoot
+  conv.updatedAt = Date.now()
+  ctx.markMetaDirty(e.conversationId)
 }
 
 export function handleComputerMonitorPickRequired(

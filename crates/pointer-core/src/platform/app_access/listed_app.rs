@@ -93,7 +93,10 @@ pub fn recent_usage_cutoff_days(days: i64) -> NaiveDate {
     today - Duration::days(days)
 }
 
-#[cfg(target_os = "macos")]
+/// 解析 `mdls` 打印的日期（`2026-11-03 19:29:22 +0000` / RFC3339 / `2026-11-03`）。
+///
+/// 纯字符串解析，不依赖平台——门禁到 macOS 会让非 macOS 的测试目标编译失败
+/// （测试里引用了它，函数却不存在）。
 pub fn parse_mdls_date(raw: &str) -> Option<NaiveDate> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

@@ -9,6 +9,7 @@ use super::types::*;
 use crate::agent_instance_scope::AgentInstanceScope;
 use crate::models::{ChatMessage, ModelSettings, StreamEvent};
 use crate::provider::OpenAIProvider;
+use anyhow::Context;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -161,52 +162,57 @@ pub(crate) fn pending_fingerprint_matches(
     fingerprint_window_start(history, &pending.fingerprint_prefix_ids).is_some()
 }
 
+/// Session identity for compression work (pending splice apply, precompress job).
+///
+/// Kept as its own step so the "identity unavailable → `Err`" contract is
+/// asserted directly (the full apply path only reaches it once the store and
+/// working set already loaded).
+pub(super) fn compression_session_user(conversation_id: &str) -> anyhow::Result<String> {
+    crate::user_storage::session_user_id_for_conversation(conversation_id).with_context(|| {
+        format!("context_compress: session user unavailable conversation_id={conversation_id}")
+    })
+}
+
 /// Apply a queued precompress splice when the conversation is idle.
 /// Call after `cancels` is cleared for this conversation.
+///
+/// `Ok(false)` is the **normal negative**: no queued splice, still busy, or a
+/// stale fingerprint. `Err` means the context needed to apply a queued splice is
+/// unavailable (conversation store, working set, session identity) — that must
+/// not be reported as "nothing to apply".
 pub fn try_apply_pending_compression(
     state: &crate::chat_service::AppState,
     conversation_id: &str,
-) -> bool {
+) -> anyhow::Result<bool> {
     let id = conversation_id.trim();
     if id.is_empty() {
-        return false;
+        return Ok(false);
     }
     if state.cancels.lock().contains_key(id) {
         log::debug!("context_compress: pending apply skipped (still busy) conversation_id={id}");
-        return false;
+        return Ok(false);
     }
     let Some(pending) = PrecompressCoordinator::global().pending.lock().remove(id) else {
-        return false;
+        return Ok(false);
     };
-    let Ok(store) = crate::conversation_store::global_store() else {
-        log::warn!("context_compress: pending apply no store conversation_id={id}");
-        return false;
-    };
-    let (history, _db_messages) = match store.load_lead_working_messages(id) {
-        Ok((working, db_count)) => (working, db_count),
-        Err(e) => {
-            log::warn!("context_compress: pending apply load failed conversation_id={id}: {e:#}");
-            return false;
-        }
-    };
+    let store = crate::conversation_store::global_store().with_context(|| {
+        format!("context_compress: pending apply store unavailable conversation_id={id}")
+    })?;
+    let (history, _db_messages) = store
+        .load_lead_working_messages(id)
+        .with_context(|| {
+            format!("context_compress: pending apply load working set failed conversation_id={id}")
+        })?;
     if !pending_fingerprint_matches(&history, &pending) {
         log::warn!(
             "context_compress: pending splice stale, discarded conversation_id={id} prefix_ids={}",
             pending.fingerprint_prefix_ids.len()
         );
-        return false;
+        return Ok(false);
     }
-    // 这条收尾路径返回 bool（调用点已忽略返回值，无法向上传播）：身份查不出来就丢弃
-    // 本次 splice 并记日志，不再按匿名身份去发事件。
-    let session_user_id = match crate::user_storage::session_user_id_for_conversation(id) {
-        Ok(uid) => uid,
-        Err(error) => {
-            log::warn!(
-                "context_compress: pending splice dropped (session user unavailable) conversation_id={id}: {error:#}"
-            );
-            return false;
-        }
-    };
+    // Identity must resolve before the splice is persisted: an unavailable
+    // session user is `Err` (context missing), never "no pending splice".
+    let session_user_id = compression_session_user(id)?;
     crate::conversation_transcript::persist_compression_splice(
         id,
         &pending.excluded_for_persist,
@@ -256,7 +262,7 @@ pub fn try_apply_pending_compression(
         "context_compress: pending splice applied conversation_id={id} dropped={}",
         pending.dropped_count
     );
-    true
+    Ok(true)
 }
 
 pub(crate) fn persist_sub_agent_compression_splice(
@@ -739,35 +745,39 @@ pub(crate) fn spawn_precompress_if_soft_gate(
         llm.settings.model
     );
     tokio::spawn(async move {
-        let outcome = run_precompress_job(state, &id, llm).await;
-        log::info!(
-            "context_compress: precompress job finished conversation_id={id} applied={outcome}"
-        );
+        // Detached background job: there is no caller left to propagate to, so a
+        // failure is logged here and the inflight slot is always released.
+        match run_precompress_job(state, &id, llm).await {
+            Ok(applied) => log::info!(
+                "context_compress: precompress job finished conversation_id={id} applied={applied}"
+            ),
+            Err(err) => log::warn!(
+                "context_compress: precompress job failed conversation_id={id}: {err:#}"
+            ),
+        }
         let _ = done_tx.send(true);
         PrecompressCoordinator::global().inflight.lock().remove(&id);
     });
 }
 
+/// `Ok(false)` = nothing to compress (no api key / plan `Skip`): a normal
+/// negative. `Err` = the context the job needs is unavailable (store, working
+/// set, session identity) and must not be reported as "not needed".
 pub(crate) async fn run_precompress_job(
     state: Arc<crate::chat_service::AppState>,
     conversation_id: &str,
     llm: SessionLlmSnapshot,
-) -> bool {
-    let Ok(store) = crate::conversation_store::global_store() else {
-        log::warn!(
-            "context_compress: precompress skipped (no store) conversation_id={conversation_id}"
-        );
-        return false;
-    };
-    let (mut history, _db_messages) = match store.load_lead_working_messages(conversation_id) {
-        Ok((working, db_count)) => (working, db_count),
-        Err(e) => {
-            log::warn!(
-                "context_compress: precompress load_working failed conversation_id={conversation_id}: {e:#}"
-            );
-            return false;
-        }
-    };
+) -> anyhow::Result<bool> {
+    let store = crate::conversation_store::global_store().with_context(|| {
+        format!("context_compress: precompress store unavailable conversation_id={conversation_id}")
+    })?;
+    let (mut history, _db_messages) = store
+        .load_lead_working_messages(conversation_id)
+        .with_context(|| {
+            format!(
+                "context_compress: precompress load working set failed conversation_id={conversation_id}"
+            )
+        })?;
     crate::chat_service::sub_message::strip_scoped_from_lead_history(&mut history);
 
     let settings = llm.settings;
@@ -776,7 +786,7 @@ pub(crate) async fn run_precompress_job(
         log::info!(
             "context_compress: precompress skipped (no api key) conversation_id={conversation_id}"
         );
-        return false;
+        return Ok(false);
     }
     let budget = compress_budget_tokens(&settings);
     let keep_users = settings.context_keep_recent_user_turns.max(1) as usize;
@@ -790,22 +800,14 @@ pub(crate) async fn run_precompress_job(
             "context_compress: precompress not needed conversation_id={conversation_id} plan=Skip share={:.3}",
             current_turn_token_share(&history)
         );
-        return false;
+        return Ok(false);
     }
 
     let provider = OpenAIProvider::new(settings.clone(), api_key);
-    // 预压缩在后台任务里跑（返回 bool，无法向上传播）：身份查不出来就跳过本次压缩并
-    // 记日志，不再用匿名身份构造 stream sender。
-    let session_user_id = match crate::user_storage::session_user_id_for_conversation(conversation_id)
-    {
-        Ok(uid) => uid,
-        Err(error) => {
-            log::warn!(
-                "context_compress: precompress skipped (session user unavailable) conversation_id={conversation_id}: {error:#}"
-            );
-            return false;
-        }
-    };
+    // Identity must resolve before the summary is requested: an unavailable
+    // session user is `Err`, never "nothing to compress" and never an anonymous
+    // stream sender.
+    let session_user_id = compression_session_user(conversation_id)?;
     let stream_tx = crate::models::ChatStreamSender::unbound(conversation_id, session_user_id);
     let cancel = CancellationToken::new();
     let ui = match llm.agent_scope.clone() {
@@ -867,5 +869,5 @@ pub(crate) async fn run_precompress_job(
             log::warn!("memory: reload after precompress failed: {e:#}");
         }
     }
-    changed
+    Ok(changed)
 }

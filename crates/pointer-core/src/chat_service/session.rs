@@ -345,7 +345,16 @@ pub async fn run_chat(
     state.cancels.lock().remove(&conversation_id);
 
     // Idle: apply any precompress splice queued while this turn was active.
-    let _ = crate::context_compression::try_apply_pending_compression(&state, &conversation_id);
+    // 不能 `?` 上抛：这是回合收尾的旁路动作，提前返回会跳过下面的失败事件上报、
+    // tool_rounds 落库、task board finalize 和 run span 收尾。失败只记日志（缺会话库 /
+    // 缺身份 = 本次 splice 没应用，不当作「没有待应用压缩」）。
+    if let Err(err) =
+        crate::context_compression::try_apply_pending_compression(&state, &conversation_id)
+    {
+        log::warn!(
+            "context_compress: pending apply failed conversation_id={conversation_id}: {err:#}"
+        );
+    }
 
     if let Err(err) = &result {
         // Root cause is in `err` (often an HTTP/API message). `Backtrace::capture()` here only

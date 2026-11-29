@@ -219,6 +219,237 @@ fn run_args(
     args
 }
 
+/// 容器**生命周期**类 docker 调用的墙钟上限。
+///
+/// 只覆盖控制面命令（`run` / `inspect` / `port` / `rm` / `ps`）：镜像由管理员
+/// 预先构建，拉起容器 30 秒足够。引擎 wedged 时这些同步调用会永久阻塞，run 就
+/// 永远停在 `running`（实测两个回合各卡了 7 分钟），所以必须有上限。
+///
+/// **`docker exec` 不走这里**——那是用户命令的运行时长，由 exec 自己的超时管。
+const DOCKER_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// **整段**容器创建的总 deadline（从 `create` 进入开始计时）。
+///
+/// 与 [`DOCKER_LIFECYCLE_TIMEOUT`] 同值但含义不同：一个管单条命令，一个管整段创建。
+/// 只按单条命令限时的话，引擎 wedged 时 `inspect` 30s → `rm` 30s → `run` 22s，
+/// 加起来 82s 才落 failed；而用户的口径是「镜像由管理员预构建，拉起容器 30 秒足够」。
+const DOCKER_CREATE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// 创建超时后清理半成品容器的预算，从总 deadline 里**预留**（不是追加），
+/// 保证 `create` 整体仍在 30s 内返回。
+const DOCKER_CREATE_CLEANUP_GRACE: Duration = Duration::from_secs(3);
+
+/// 执行一条容器生命周期类 docker 命令，超过 [`DOCKER_LIFECYCLE_TIMEOUT`] 即杀进程并报错。
+fn docker_lifecycle(args: &[&str]) -> Result<std::process::Output> {
+    run_docker_cmd("docker", args, DOCKER_LIFECYCLE_TIMEOUT)
+}
+
+fn as_arg_refs(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+/// 带超时执行一条 docker 命令：超时 `kill` 子进程，返回可冒泡到 run 的错误。
+///
+/// 用 `spawn` + `try_wait` 轮询而不是 `output()`：只有拿到子进程句柄才杀得掉。
+/// stdout / stderr 各用一个读线程排空，避免管道写满把子进程堵住。
+///
+/// `program` 只为测试替身留口（生产恒为 `"docker"`）；`timeout` 生产恒为
+/// [`DOCKER_LIFECYCLE_TIMEOUT`]，测试传小值验证杀进程路径。
+fn run_docker_cmd(program: &str, args: &[&str], timeout: Duration) -> Result<std::process::Output> {
+    let label = docker_cmd_label(program, args);
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("启动 {label} 失败（docker 是否可用？）"))?;
+
+    let read_stdout = child.stdout.take().map(spawn_pipe_reader);
+    let read_stderr = child.stderr.take().map(spawn_pipe_reader);
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("{label} 状态查询失败：{error}");
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            // 读线程**不 join**：子进程（或它的孙进程）可能还占着管道，
+            // join 会把这里的超时又变成一次阻塞。
+            log::warn!("docker: 命令超时，已杀进程：{label}");
+            return Err(DockerTimeout(docker_timeout_message(program, args, timeout)).into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let stdout = read_stdout.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = read_stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn spawn_pipe_reader(
+    mut pipe: impl std::io::Read + Send + 'static,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+        buf
+    })
+}
+
+/// 错误信息里的命令名：`docker inspect -f '{{...}}' name` 只留动词和容器名。
+fn docker_cmd_label(program: &str, args: &[&str]) -> String {
+    let verb = args.first().copied().unwrap_or_default();
+    if verb.is_empty() {
+        return program.to_string();
+    }
+    let target = if verb == "run" {
+        // `docker run` 的目标是 `--name` 的值；末尾是容器内 CMD，抄进来只会是噪音。
+        args.windows(2).find(|w| w[0] == "--name").map(|w| w[1])
+    } else {
+        args.iter()
+            .skip(1)
+            .filter(|a| !a.starts_with('-') && !a.contains('{') && !a.contains('='))
+            .next_back()
+            .copied()
+    };
+    match target {
+        Some(target) => format!("{program} {verb} {target}"),
+        None => format!("{program} {verb}"),
+    }
+}
+
+fn docker_timeout_message(program: &str, args: &[&str], timeout: Duration) -> String {
+    // `docker run` 卡住的另一种可能：镜像没预拉取，正在拉。这条错误是给管理员看的。
+    let hint = if args.first().copied() == Some("run") {
+        "；镜像可能未预拉取（管理员应先构建/拉取镜像）"
+    } else {
+        ""
+    };
+    format!(
+        "docker 命令超时（{timeout:?}）：{}{hint}（Docker 引擎无响应）",
+        docker_cmd_label(program, args)
+    )
+}
+
+/// 生命周期命令**超时**（区别于命令本身失败）。
+///
+/// 单独成型是为了让 `create` 能识别「这条命令吃光了创建总预算」，
+/// 从而翻成面向用户的「容器创建超时」，而不是暴露单条命令的名字。
+#[derive(Debug)]
+struct DockerTimeout(String);
+
+impl std::fmt::Display for DockerTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DockerTimeout {}
+
+/// 容器创建的总预算：`create` 内所有控制面命令共享同一个 deadline。
+struct CreateBudget {
+    deadline: Instant,
+    /// 生产恒为 `"docker"`；测试用它指向替身脚本。
+    program: String,
+}
+
+impl CreateBudget {
+    fn new(limit: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + limit,
+            program: "docker".to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_program(limit: Duration, program: impl Into<String>) -> Self {
+        Self {
+            deadline: Instant::now() + limit,
+            program: program.into(),
+        }
+    }
+
+    /// 还能发给命令的时间（已扣掉给清理预留的那点）。
+    fn remaining(&self) -> Duration {
+        self.deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(DOCKER_CREATE_CLEANUP_GRACE)
+    }
+
+    /// 单条命令的可用时间：不超过单条上限，也不超过剩余预算。
+    fn slice(&self, per_call: Duration) -> Duration {
+        self.remaining().min(per_call)
+    }
+
+    /// 失败收尾（清理半成品）能用多少时间：预留的那点，且不超过真正剩下的时间。
+    fn cleanup_slice(&self) -> Duration {
+        self.deadline
+            .saturating_duration_since(Instant::now())
+            .min(DOCKER_CREATE_CLEANUP_GRACE)
+    }
+}
+
+fn create_timeout_message(container: &str) -> String {
+    format!(
+        "容器创建超时（{:?}）：{container}（Docker 引擎无响应或镜像未预拉取）",
+        DOCKER_CREATE_DEADLINE
+    )
+}
+
+/// `create` 内的一条生命周期命令：受总预算约束；超时一律报「容器创建超时」。
+fn lifecycle_step(
+    container: &str,
+    budget: &CreateBudget,
+    args: &[&str],
+) -> Result<std::process::Output> {
+    let slice = budget.slice(DOCKER_LIFECYCLE_TIMEOUT);
+    if slice.is_zero() {
+        return Err(DockerTimeout(create_timeout_message(container)).into());
+    }
+    run_docker_cmd(&budget.program, args, slice).map_err(|err| {
+        if err.downcast_ref::<DockerTimeout>().is_some() {
+            DockerTimeout(create_timeout_message(container)).into()
+        } else {
+            err
+        }
+    })
+}
+
+/// 指纹标签值 → 指纹（`<no value>` / 空 = 旧容器没打标签）。
+fn fingerprint_of(out: &std::process::Output) -> Option<String> {
+    if !out.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if value.is_empty() || value == "<no value>" {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn vnc_password_of(out: &std::process::Output) -> Option<String> {
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("POINTER_VNC_PASSWORD="))
+        .map(str::to_string)
+}
 
 /// Docker 控制面状态（容器名 / 档位 / VNC）。
 #[derive(Clone)]
@@ -239,11 +470,7 @@ impl std::fmt::Debug for DockerControl {
 
 impl SandboxControl for DockerControl {
     fn destroy(&self) -> Result<()> {
-        let _ = Command::new("docker")
-            .args(["rm", "-f", &self.container])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = docker_lifecycle(&["rm", "-f", self.container.as_str()]);
         Ok(())
     }
 
@@ -302,7 +529,7 @@ impl DockerEnv {
             container,
             workspace_host.display()
         );
-        let dataplane = connect_dataplane(&container, &spec)?;
+        let dataplane = connect_dataplane(&container, &spec, DOCKER_LIFECYCLE_TIMEOUT)?;
         Ok(Some(EnvdBackedEnv::new(
             DockerControl {
                 vnc_password: Self::container_vnc_password(&container),
@@ -317,7 +544,41 @@ impl DockerEnv {
         self.with_dataplane(self.dataplane().with_workspace_root(workdir))
     }
 
+    /// 建容器（或复用规格一致的现有容器）。
+    ///
+    /// 整段创建受 [`DOCKER_CREATE_DEADLINE`] 约束：引擎无响应时不会一条命令一条命令地
+    /// 各等 30s，而是在总预算耗尽时立刻失败，并把半成品容器丢掉。
     pub fn create(spec: DockerSpec) -> Result<Self> {
+        Self::create_using(spec, CreateBudget::new(DOCKER_CREATE_DEADLINE))
+    }
+
+    /// 与 [`Self::create`] 同一路径，只是预算由调用方给（测试注入替身 docker 用）。
+    fn create_using(spec: DockerSpec, budget: CreateBudget) -> Result<Self> {
+        let container = spec.container.clone();
+        let created = Self::create_within(spec, &budget);
+        if let Err(err) = &created {
+            if err.downcast_ref::<DockerTimeout>().is_some() {
+                Self::discard_partial_container(&container, &budget);
+            }
+        }
+        created
+    }
+
+    /// 创建超时后的收尾：半成品容器不能留着。
+    ///
+    /// 清理只拿总预算里**预留**的那点时间——否则又会 `rm` 等 30s，总时长翻倍。
+    fn discard_partial_container(container: &str, budget: &CreateBudget) {
+        let slice = budget.cleanup_slice();
+        if slice.is_zero() {
+            log::warn!("docker: 创建超时后已无预算，跳过清理容器 {container}");
+            return;
+        }
+        log::warn!("docker: 创建超时，清理半成品容器 {container}（预算 {slice:?}）");
+        let _ = run_docker_cmd(&budget.program, &["rm", "-f", container], slice);
+    }
+
+    /// `create` 的本体：所有控制面命令共享 `budget`，任一条吃光预算即报「容器创建超时」。
+    fn create_within(spec: DockerSpec, budget: &CreateBudget) -> Result<Self> {
         let workspace_host = spec
             .mounts
             .iter()
@@ -331,13 +592,14 @@ impl DockerEnv {
         );
 
         let fingerprint = spec.fingerprint();
-        let reusable = Self::container_running(&spec.container)
-            && Self::container_fingerprint(&spec.container).as_deref()
+        let container = spec.container.as_str();
+        let reusable = Self::container_running_within(container, budget)?
+            && Self::container_fingerprint_within(container, budget)?.as_deref()
                 == Some(fingerprint.as_str());
 
         let vnc_password = if spec.tier == super::provider::Tier::Desktop {
             if reusable {
-                Self::container_vnc_password(&spec.container)
+                Self::container_vnc_password_within(container, budget)?
             } else {
                 spec.vnc_password
                     .clone()
@@ -349,11 +611,7 @@ impl DockerEnv {
 
         if !reusable {
             let envd_host = resolve_envd_host_binary()?;
-            let _ = Command::new("docker")
-                .args(["rm", "-f", &spec.container])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let _ = lifecycle_step(container, budget, &["rm", "-f", container]);
 
             let mut args = run_args(
                 &spec,
@@ -362,10 +620,7 @@ impl DockerEnv {
                 true,
                 &envd_host,
             );
-            let mut out = Command::new("docker")
-                .args(&args)
-                .output()
-                .context("启动 docker 失败（docker 是否可用？）")?;
+            let mut out = lifecycle_step(container, budget, &as_arg_refs(&args))?;
 
             if !out.status.success() && spec.disk_mb.is_some() {
                 let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
@@ -373,11 +628,7 @@ impl DockerEnv {
                     log::warn!(
                         "docker: 当前平台不支持 --storage-opt size（磁盘限制不生效），已按不限磁盘创建容器"
                     );
-                    let _ = Command::new("docker")
-                        .args(["rm", "-f", &spec.container])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+                    let _ = lifecycle_step(container, budget, &["rm", "-f", container]);
                     args = run_args(
                         &spec,
                         &fingerprint,
@@ -385,10 +636,7 @@ impl DockerEnv {
                         false,
                         &envd_host,
                     );
-                    out = Command::new("docker")
-                        .args(&args)
-                        .output()
-                        .context("启动 docker 失败（docker 是否可用？）")?;
+                    out = lifecycle_step(container, budget, &as_arg_refs(&args))?;
                 }
             }
 
@@ -400,7 +648,12 @@ impl DockerEnv {
             }
         }
 
-        let dataplane = connect_dataplane(&spec.container, &spec)?;
+        // 端口查询也算创建的一部分：引擎 wedged 时 `docker port` 同样会挂住。
+        let port_timeout = budget.slice(DOCKER_LIFECYCLE_TIMEOUT);
+        if port_timeout.is_zero() {
+            return Err(DockerTimeout(create_timeout_message(container)).into());
+        }
+        let dataplane = connect_dataplane(&spec.container, &spec, port_timeout)?;
         let env = EnvdBackedEnv::new(
             DockerControl {
                 container: spec.container,
@@ -458,18 +711,16 @@ impl DockerEnv {
 
 
     pub fn cleanup_orphans() {
-        let out = Command::new("docker")
-            .args([
-                "ps",
-                "-a",
-                "--filter",
-                "name=pointer-sbx-",
-                "--filter",
-                "status=exited",
-                "--format",
-                "{{.Names}}",
-            ])
-            .output();
+        let out = docker_lifecycle(&[
+            "ps",
+            "-a",
+            "--filter",
+            "name=pointer-sbx-",
+            "--filter",
+            "status=exited",
+            "--format",
+            "{{.Names}}",
+        ]);
         let Ok(out) = out else { return };
         if !out.status.success() {
             return;
@@ -480,68 +731,78 @@ impl DockerEnv {
                 continue;
             }
             log::info!("docker: 清理残留沙箱容器 {name}");
-            let _ = Command::new("docker")
-                .args(["rm", "-f", name])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let _ = docker_lifecycle(&["rm", "-f", name]);
         }
     }
 
     fn container_fingerprint(name: &str) -> Option<String> {
-        let out = Command::new("docker")
-            .args([
+        docker_lifecycle(&[
+            "inspect",
+            "-f",
+            "{{index .Config.Labels \"pointer.spec\"}}",
+            name,
+        ])
+        .ok()
+        .as_ref()
+        .and_then(fingerprint_of)
+    }
+
+    /// 预算版：超时以 [`DockerTimeout`] 冒泡，`create` 会翻成「容器创建超时」。
+    fn container_fingerprint_within(name: &str, budget: &CreateBudget) -> Result<Option<String>> {
+        let out = lifecycle_step(
+            name,
+            budget,
+            &[
                 "inspect",
                 "-f",
                 "{{index .Config.Labels \"pointer.spec\"}}",
                 name,
-            ])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if value.is_empty() || value == "<no value>" {
-            None
-        } else {
-            Some(value)
-        }
+            ],
+        )?;
+        Ok(fingerprint_of(&out))
     }
 
     pub fn exists(container: &str) -> bool {
         matches!(
-            Command::new("docker")
-                .args(["inspect", "-f", "{{.Id}}", container])
-                .output(),
+            docker_lifecycle(&["inspect", "-f", "{{.Id}}", container]),
             Ok(o) if o.status.success()
         )
     }
 
     fn container_running(name: &str) -> bool {
-        let out = Command::new("docker")
-            .args(["inspect", "-f", "{{.State.Running}}", name])
-            .output();
+        let out = docker_lifecycle(&["inspect", "-f", "{{.State.Running}}", name]);
         matches!(out, Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
     }
 
+    fn container_running_within(name: &str, budget: &CreateBudget) -> Result<bool> {
+        let out = lifecycle_step(name, budget, &["inspect", "-f", "{{.State.Running}}", name])?;
+        Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
+    }
+
     fn container_vnc_password(name: &str) -> Option<String> {
-        let out = Command::new("docker")
-            .args([
+        docker_lifecycle(&[
+            "inspect",
+            "-f",
+            "{{range .Config.Env}}{{println .}}{{end}}",
+            name,
+        ])
+        .ok()
+        .as_ref()
+        .and_then(vnc_password_of)
+    }
+
+    fn container_vnc_password_within(name: &str, budget: &CreateBudget) -> Result<Option<String>> {
+        let out = lifecycle_step(
+            name,
+            budget,
+            &[
                 "inspect",
                 "-f",
                 "{{range .Config.Env}}{{println .}}{{end}}",
                 name,
-            ])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        text.lines()
-            .find_map(|line| line.trim().strip_prefix("POINTER_VNC_PASSWORD="))
-            .map(str::to_string)
+            ],
+        )?;
+        Ok(vnc_password_of(&out))
     }
 }
 
@@ -603,22 +864,27 @@ fn envd_binary_name() -> Result<&'static str> {
 }
 
 fn published_port_for(container: &str, container_port: &str) -> Option<u16> {
-    let out = Command::new("docker")
-        .args(["port", container, container_port])
-        .output()
-        .ok()?;
+    published_port_within(container, container_port, DOCKER_LIFECYCLE_TIMEOUT)
+        .ok()
+        .flatten()
+}
+
+/// `Ok(None)` = 容器在但没映射这个端口；`Err` = 命令本身跑不起来 / 超时。
+fn published_port_within(
+    container: &str,
+    container_port: &str,
+    timeout: Duration,
+) -> Result<Option<u16>> {
+    let out = run_docker_cmd("docker", &["port", container, container_port], timeout)?;
     if !out.status.success() {
-        return None;
+        return Ok(None);
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
-        .next()?
-        .trim()
-        .rsplit(':')
-        .next()?
-        .trim()
-        .parse()
-        .ok()
+    Ok(text
+        .lines()
+        .next()
+        .and_then(|line| line.trim().rsplit(':').next())
+        .and_then(|port| port.trim().parse().ok()))
 }
 
 
@@ -647,13 +913,18 @@ fn stub_dataplane(kind: EnvKind, capabilities: Capabilities) -> EnvdEnv {
     })
 }
 
-fn connect_dataplane(container: &str, spec: &DockerSpec) -> Result<EnvdEnv> {
+fn connect_dataplane(
+    container: &str,
+    spec: &DockerSpec,
+    port_timeout: Duration,
+) -> Result<EnvdEnv> {
     let container = container.to_string();
     let workdir = spec.workdir.clone();
     let mounts = spec.mounts.clone();
     let tier = spec.tier;
     super::run_blocking(move || {
-        let port = published_port_for(&container, &format!("{ENVD_PORT}/tcp")).ok_or_else(|| {
+        let port = published_port_within(&container, &format!("{ENVD_PORT}/tcp"), port_timeout)?
+            .ok_or_else(|| {
             anyhow!(
                 "docker: 容器 {container} 未映射 envd 端口 {ENVD_PORT}（规格过旧？会在下次 create 重建）"
             )
@@ -833,5 +1104,233 @@ mod tests {
             stub_dataplane(EnvKind::Headless, Capabilities::headless()),
         );
         assert!(headless.desktop_endpoint().is_none());
+    }
+
+    /// 假 docker：`exec sleep 60` 模拟引擎 wedged——子进程永远不返回，
+    /// 真 `kill` 也只有一个进程要杀（`exec` 替换掉 shell，不留孤儿）。
+    #[cfg(unix)]
+    fn fake_hung_docker(dir: &Path) -> PathBuf {
+        fake_docker_script(dir, "exec sleep 60")
+    }
+
+    #[cfg(unix)]
+    fn fake_docker_script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("docker");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// 生命周期上限就是 30s：用户拍的是「镜像预构建，拉起容器 30 秒足够」，
+    /// 不能悄悄放宽成 180s 那种。
+    #[test]
+    fn lifecycle_timeout_is_thirty_seconds() {
+        assert_eq!(DOCKER_LIFECYCLE_TIMEOUT, Duration::from_secs(30));
+    }
+
+    /// 真上限下的行为：挂死的 docker 在 30s 内被杀，错误带命令与超时值。
+    ///
+    /// 这是 run 卡在 `running` 的根因回归——之前 `Command::output()` 会永久阻塞。
+    ///
+    /// 真 30s 的杀进程路径由 [`create_fails_within_deadline_when_engine_hangs`] 覆盖
+    /// （跑的就是真实常量），这里用小超时跑同一条代码路径，避免全量测试再多等 30s
+    /// ——`env::local::tests::exec_*` 会被并行负载抖出假失败（既有问题）。
+    #[test]
+    #[cfg(unix)]
+    fn hung_docker_command_fails_at_lifecycle_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_hung_docker(dir.path());
+
+        let started = Instant::now();
+        let err = run_docker_cmd(
+            docker.to_str().unwrap(),
+            &["inspect", "-f", "{{.State.Running}}", "pointer-sbx-hung"],
+            Duration::from_secs(1),
+        )
+        .expect_err("挂死的 docker 必须超时失败");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "不该比上限更早返回: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "超时后必须立刻返回，实际 {elapsed:?}"
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("超时"), "{msg}");
+        assert!(msg.contains("1s"), "错误里要有超时值: {msg}");
+        assert!(
+            msg.contains("docker inspect pointer-sbx-hung"),
+            "错误里要有命令: {msg}"
+        );
+    }
+
+    /// 快测版：同一条杀进程路径，用小超时跑，避免每次 `cargo test` 都等 30s。
+    #[test]
+    #[cfg(unix)]
+    fn hung_docker_command_is_killed_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_hung_docker(dir.path());
+
+        let started = Instant::now();
+        let err = run_docker_cmd(
+            docker.to_str().unwrap(),
+            &["rm", "-f", "pointer-sbx-hung"],
+            Duration::from_millis(300),
+        )
+        .expect_err("挂死的 docker 必须超时失败");
+        assert!(started.elapsed() < Duration::from_secs(5), "{err:#}");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("300ms"), "错误里要有超时值: {msg}");
+        assert!(msg.contains("docker rm pointer-sbx-hung"), "{msg}");
+    }
+
+    /// 正常路径不受影响：命令照常返回 stdout / 退出码。
+    #[test]
+    #[cfg(unix)]
+    fn docker_command_success_still_returns_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker_script(dir.path(), "printf 'abc123\\n'");
+
+        let out = run_docker_cmd(
+            docker.to_str().unwrap(),
+            &["inspect", "-f", "{{.Id}}", "pointer-sbx-ok"],
+            DOCKER_LIFECYCLE_TIMEOUT,
+        )
+        .expect("正常命令不该失败");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "abc123");
+    }
+
+    /// `docker run` 超时要额外提示「镜像可能未预拉取」，其他命令不掺这句。
+    #[test]
+    fn timeout_message_hints_unpulled_image_only_for_run() {
+        let run = docker_timeout_message(
+            "docker",
+            &["run", "-d", "--name", "pointer-sbx-x", "img:latest"],
+            DOCKER_LIFECYCLE_TIMEOUT,
+        );
+        assert!(run.contains("docker run pointer-sbx-x"), "{run}");
+        assert!(run.contains("镜像可能未预拉取"), "{run}");
+
+        let inspect = docker_timeout_message(
+            "docker",
+            &["inspect", "-f", "{{.Id}}", "c1"],
+            DOCKER_LIFECYCLE_TIMEOUT,
+        );
+        assert!(!inspect.contains("镜像"), "{inspect}");
+        assert!(inspect.contains("docker inspect c1"), "{inspect}");
+    }
+
+    /// 错误里的命令名只留动词 + 容器名，不把 `-f` 模板整段抄进去。
+    #[test]
+    fn command_label_keeps_verb_and_target() {
+        assert_eq!(
+            docker_cmd_label("docker", &["inspect", "-f", "{{.Id}}", "pointer-sbx-a"]),
+            "docker inspect pointer-sbx-a"
+        );
+        assert_eq!(
+            docker_cmd_label(
+                "docker",
+                &[
+                    "ps",
+                    "-a",
+                    "--filter",
+                    "name=pointer-sbx-",
+                    "--format",
+                    "{{.Names}}"
+                ]
+            ),
+            "docker ps"
+        );
+        assert_eq!(
+            docker_cmd_label("docker", &["port", "c1", "5900/tcp"]),
+            "docker port 5900/tcp"
+        );
+    }
+
+    /// 单条命令拿不到满 30s：总预算里要先给清理留出时间；单条上限仍然生效。
+    #[test]
+    fn create_budget_reserves_cleanup_and_caps_slices() {
+        let budget = CreateBudget::new(DOCKER_CREATE_DEADLINE);
+        let slice = budget.slice(DOCKER_LIFECYCLE_TIMEOUT);
+        assert!(
+            slice <= DOCKER_CREATE_DEADLINE - DOCKER_CREATE_CLEANUP_GRACE,
+            "单条命令不能吃掉清理预留: {slice:?}"
+        );
+        assert!(
+            slice >= Duration::from_secs(25),
+            "预算不该被莫名其妙扣没: {slice:?}"
+        );
+        assert!(budget.cleanup_slice() <= DOCKER_CREATE_CLEANUP_GRACE);
+        // 单条上限照样生效（不能因为总预算大就把单条放宽）。
+        assert_eq!(budget.slice(Duration::from_secs(1)), Duration::from_secs(1));
+    }
+
+    /// 预算内的正常命令：照常拿到 stdout / 退出码，不因为加了 deadline 就变味。
+    #[test]
+    #[cfg(unix)]
+    fn budgeted_step_returns_output_for_fast_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker_script(dir.path(), "printf 'true\\n'");
+        let budget = CreateBudget::with_program(DOCKER_CREATE_DEADLINE, docker.to_str().unwrap());
+
+        let out = lifecycle_step(
+            "pointer-sbx-ok",
+            &budget,
+            &["inspect", "-f", "{{.State.Running}}", "pointer-sbx-ok"],
+        )
+        .expect("正常命令不该失败");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true");
+    }
+
+    /// 引擎 wedged 时，**整段创建**在总 deadline 内失败。
+    ///
+    /// 回归：只按单条命令限时的话是 `inspect` 30s → `rm` 30s → `run` 22s，82s 才落 failed。
+    /// 现在第一条命令就吃光总预算 → 立刻报「容器创建超时」，清理也只用预留的那点时间。
+    #[test]
+    #[cfg(unix)]
+    fn create_fails_within_deadline_when_engine_hangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let docker = fake_docker_script(
+            dir.path(),
+            &format!("echo \"$@\" >> '{}'\nexec sleep 60", calls.display()),
+        );
+        let mut spec = spec_for_args();
+        spec.container = "pointer-sbx-create-hung".into();
+
+        let started = Instant::now();
+        let err = DockerEnv::create_using(
+            spec,
+            CreateBudget::with_program(DOCKER_CREATE_DEADLINE, docker.to_str().unwrap()),
+        )
+        .expect_err("引擎挂死时创建必须失败");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed <= Duration::from_secs(35),
+            "整段创建必须在 35s 内失败（之前是 82s），实际 {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(25),
+            "失败得太早，不像撞上了总 deadline: {elapsed:?}"
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("容器创建超时"), "{msg}");
+        assert!(msg.contains("30s"), "错误里要有 deadline 值: {msg}");
+        assert!(msg.contains("pointer-sbx-create-hung"), "{msg}");
+
+        // 半成品容器要清理；清理自身也受预算约束，不会再多等 30s。
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            log.lines()
+                .any(|line| line.starts_with("rm -f pointer-sbx-create-hung")),
+            "创建超时后应尝试清理容器，实际调用：{log}"
+        );
     }
 }

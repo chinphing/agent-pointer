@@ -254,9 +254,19 @@ pub fn apply_supplemental_env_files_for(
 /// Resolve the value to set on a child process for one `.env` entry.
 pub fn env_value_for_child(key: &str, value: &str) -> String {
     if key.eq_ignore_ascii_case("PATH") {
-        let inherited = inherited_process_path();
-        let expanded = expand_path_value_placeholders(value, &inherited);
-        let merged = crate::shell_env::merge_path_entries(&inherited, &expanded);
+        return env_value_for_child_with(key, value, &inherited_process_path());
+    }
+    value.to_string()
+}
+
+/// Pure core of [`env_value_for_child`].
+///
+/// `inherited` stands in for the process `PATH`, so tests can cover PATH
+/// expansion/merging without mutating the global environment.
+fn env_value_for_child_with(key: &str, value: &str, inherited: &str) -> String {
+    if key.eq_ignore_ascii_case("PATH") {
+        let expanded = expand_path_value_placeholders(value, inherited);
+        let merged = crate::shell_env::merge_path_entries(inherited, &expanded);
         return crate::shell_env::demote_windows_app_execution_aliases(&merged);
     }
     value.to_string()
@@ -474,8 +484,8 @@ mod tests {
 
     /// Module env lock + shared PATH lock + process-global settings lock so
     /// `build_terminal_child_environment` tests (which mutate terminalEnvOverrides
-    /// via `replace_global_user_settings_for_test` and read/restore process `PATH`)
-    /// cannot race with `token_lookup`, `terminal_elevated`, or other tests that read
+    /// via `replace_global_user_settings_for_test` and mutate process env) cannot
+    /// race with `token_lookup`, `terminal_elevated`, or other tests that read
     /// the same globals.
     /// Fields are never read: the guards exist only to hold the three locks
     /// (drop order = declaration order), so they are underscore-prefixed.
@@ -490,25 +500,6 @@ mod tests {
             _path: crate::test_support::path_env_lock(),
             _env: ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
             _settings: crate::platform_config::settings_test_lock(),
-        }
-    }
-
-    /// Restore process PATH on drop so concurrent tests that spawn external
-    /// commands (workspace_read git, token_lookup sh) are not affected.
-    struct PathGuard(Option<String>);
-
-    impl PathGuard {
-        fn capture() -> Self {
-            Self(std::env::var("PATH").ok())
-        }
-    }
-
-    impl Drop for PathGuard {
-        fn drop(&mut self) {
-            match &self.0 {
-                Some(p) => std::env::set_var("PATH", p),
-                None => std::env::remove_var("PATH"),
-            }
         }
     }
 
@@ -544,39 +535,40 @@ mod tests {
         std::env::remove_var(key);
     }
 
+    /// PATH from `.env` is prepended ahead of the inherited process PATH.
+    /// Pure: the inherited PATH is injected, so no global env mutation (and no
+    /// race with concurrent tests that spawn `sh` / `git`).
     #[test]
     fn dotenv_path_prepends_before_inherited() {
-        let _guard = env_test_guard();
-        let _path_guard = PathGuard::capture();
         #[cfg(windows)]
         {
-            std::env::set_var("PATH", r"C:\Windows\System32");
             assert_eq!(
-                env_value_for_child("PATH", r"C:\Python314"),
+                env_value_for_child_with("PATH", r"C:\Python314", r"C:\Windows\System32"),
                 r"C:\Python314;C:\Windows\System32"
             );
         }
         #[cfg(not(windows))]
         {
-            std::env::set_var("PATH", "/usr/bin");
             assert_eq!(
-                env_value_for_child("PATH", "/opt/python/bin"),
+                env_value_for_child_with("PATH", "/opt/python/bin", "/usr/bin"),
                 "/opt/python/bin:/usr/bin"
             );
         }
     }
 
+    /// `%PATH%` / `$PATH` placeholders expand against the inherited PATH.
     #[test]
     fn dotenv_path_expands_percent_path_placeholder() {
-        let _guard = env_test_guard();
-        let _path_guard = PathGuard::capture();
-        std::env::set_var("PATH", "/usr/bin");
         assert_eq!(
-            env_value_for_child("PATH", "/opt/python:%PATH%"),
+            env_value_for_child_with("PATH", "/opt/python:%PATH%", "/usr/bin"),
             "/opt/python:/usr/bin"
         );
         assert_eq!(
-            env_value_for_child("PATH", "/opt/python:%PATH"),
+            env_value_for_child_with("PATH", "/opt/python:%PATH", "/usr/bin"),
+            "/opt/python:/usr/bin"
+        );
+        assert_eq!(
+            env_value_for_child_with("PATH", "/opt/python:$PATH", "/usr/bin"),
             "/opt/python:/usr/bin"
         );
     }
@@ -915,7 +907,8 @@ mod tests {
             max_parallel_sub_agents: None,
         };
         crate::storage::save_user_runtime_overlay("path-user", &overlay).expect("save overlay");
-        std::env::set_var("PATH", "/host/bin:/usr/bin");
+        // Host PATH is filtered out of sandbox overlays before the literal override is
+        // applied, so the assertion below holds without touching the process env.
 
         let map = sandbox_terminal_env_overlays(&[], Some("path-user"));
         assert_eq!(

@@ -136,18 +136,24 @@ impl DockerSpec {
 ///   `pointer-sandbox-desktop:latest`，内容变了但名字没变，必须靠版本号让旧容器重建。
 /// v9 → v10：文件 IO 改走容器内 envd（挂载二进制 + 映射 49983），与 RemoteEnv 共用客户端。
 /// v14 → v15：envd 随容器自启（root via sudo），不再事后 `docker exec` 拉起。
-const SPEC_VERSION: u32 = 15; // envd auto-start as root at container boot
+/// v15 → v16：浏览器固定开 CDP（只在容器内 `127.0.0.1:9222`，宿主不发布），
+///   并把宿主界面语言注入容器（`LANG` / `LANGUAGE` / `LC_ALL` / `POINTER_UI_LANG`）。
+const SPEC_VERSION: u32 = 16; // in-container CDP + host UI locale
 
 /// 构造 `docker run` 参数。
 ///
 /// `include_disk_limit` 单独拿出来，是因为 `--storage-opt size=` 只在
 /// Linux + overlay2/xfs(pquota) 上支持，macOS 会直接报错——调用方需要能重试。
+///
+/// `ui_locale` 是**宿主**界面语言（见 [`crate::ui_locale`]），容器创建时定死；
+/// `None` 表示解析不出来，那就一个环境变量都不注入。
 fn run_args(
     spec: &DockerSpec,
     fingerprint: &str,
     vnc_password: Option<&str>,
     include_disk_limit: bool,
     envd_host: &Path,
+    ui_locale: Option<&crate::ui_locale::UiLocale>,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "run".into(),
@@ -174,6 +180,8 @@ fn run_args(
         // 桌面观察 / 接管通道，都只绑 127.0.0.1 的宿主随机端口：
         //   5900 → x11vnc（系统屏幕共享直连）
         //   6080 → websockify（面板内 noVNC 走 WebSocket）
+        // 浏览器 CDP 不发布：新版 Chrome 只绑容器内 127.0.0.1（见 docker/browser.sh），
+        // 映射到宿主也连不上。
         args.push("-p".into());
         args.push("127.0.0.1::5900".into());
         args.push("-p".into());
@@ -181,6 +189,20 @@ fn run_args(
         if let Some(password) = vnc_password.filter(|p| !p.is_empty()) {
             args.push("-e".into());
             args.push(format!("POINTER_VNC_PASSWORD={password}"));
+        }
+    }
+    // 界面语言跟随宿主：镜像默认是 C.UTF-8（英文界面）。只在容器创建时注入，
+    // 已存在的容器不会变——重建容器才生效。
+    // 解析不出来就**不注入**：硬塞 en-US 会把中文宿主变成英文。
+    if let Some(locale) = ui_locale {
+        for (key, value) in [
+            ("LANG", locale.posix_utf8()),
+            ("LANGUAGE", locale.posix()),
+            ("LC_ALL", locale.posix_utf8()),
+            ("POINTER_UI_LANG", locale.bcp47().to_string()),
+        ] {
+            args.push("-e".into());
+            args.push(format!("{key}={value}"));
         }
     }
     // Skill trees under system/org are :ro — keep Python bytecode off those mounts.
@@ -475,16 +497,24 @@ impl SandboxControl for DockerControl {
     }
 
     fn desktop_endpoint(&self) -> Option<DesktopEndpoint> {
+        self.desktop_endpoint_with(|port| published_port_for(&self.container, port))
+    }
+}
+
+impl DockerControl {
+    /// 端点拼装与端口查询分开：测试可以喂假端口表，不必真跑 `docker port`。
+    fn desktop_endpoint_with(
+        &self,
+        published: impl Fn(&str) -> Option<u16>,
+    ) -> Option<DesktopEndpoint> {
         if self.tier != super::provider::Tier::Desktop {
             return None;
         }
-        let port = published_port_for(&self.container, "5900/tcp")?;
-        let vnc_url = format!("vnc://127.0.0.1:{port}");
-        let ws_url = published_port_for(&self.container, "6080/tcp")
-            .map(|p| format!("ws://127.0.0.1:{p}/websockify"));
+        // 5900 是桌面的存在条件；6080 缺了只说明镜像旧，降级成 None。
+        let port = published("5900/tcp")?;
         Some(DesktopEndpoint {
-            vnc_url,
-            ws_url,
+            vnc_url: format!("vnc://127.0.0.1:{port}"),
+            ws_url: published("6080/tcp").map(|p| format!("ws://127.0.0.1:{p}/websockify")),
             password: self.vnc_password.clone(),
         })
     }
@@ -613,12 +643,19 @@ impl DockerEnv {
             let envd_host = resolve_envd_host_binary()?;
             let _ = lifecycle_step(container, budget, &["rm", "-f", container]);
 
+            // 宿主界面语言只在这里读一次：注入后容器就固定了，重建才变。
+            let ui_locale = crate::ui_locale::host_ui_locale();
+            if let Some(locale) = &ui_locale {
+                log::info!("docker: container ui locale={}", locale.bcp47());
+            }
+
             let mut args = run_args(
                 &spec,
                 &fingerprint,
                 vnc_password.as_deref(),
                 true,
                 &envd_host,
+                ui_locale.as_ref(),
             );
             let mut out = lifecycle_step(container, budget, &as_arg_refs(&args))?;
 
@@ -635,6 +672,7 @@ impl DockerEnv {
                         vnc_password.as_deref(),
                         false,
                         &envd_host,
+                        ui_locale.as_ref(),
                     );
                     out = lifecycle_step(container, budget, &as_arg_refs(&args))?;
                 }
@@ -1055,7 +1093,7 @@ mod tests {
     fn run_args_carry_limits_and_mounts() {
         let spec = spec_for_args();
         let envd = std::env::temp_dir().join("pointer-envd-test-bin");
-        let args = run_args(&spec, "abc123", None, true, &envd).join(" ");
+        let args = run_args(&spec, "abc123", None, true, &envd, None).join(" ");
         assert!(args.contains("-v /host/data:/data"), "{args}");
         assert!(args.contains("--cpus 2"), "{args}");
         assert!(args.contains("--memory 2048m"), "{args}");
@@ -1077,7 +1115,7 @@ mod tests {
     fn disk_limit_can_be_dropped_for_unsupported_platforms() {
         let spec = spec_for_args();
         let envd = std::env::temp_dir().join("pointer-envd-test-bin");
-        let args = run_args(&spec, "abc123", None, false, &envd).join(" ");
+        let args = run_args(&spec, "abc123", None, false, &envd, None).join(" ");
         assert!(!args.contains("--storage-opt"), "{args}");
         assert!(args.contains("--memory 2048m"), "{args}");
     }
@@ -1087,10 +1125,78 @@ mod tests {
         let mut spec = spec_for_args();
         spec.tier = super::super::provider::Tier::Desktop;
         let envd = std::env::temp_dir().join("pointer-envd-test-bin");
-        let args = run_args(&spec, "h", Some("abcd2345"), true, &envd).join(" ");
+        let args = run_args(&spec, "h", Some("abcd2345"), true, &envd, None).join(" ");
         assert!(args.contains("-p 127.0.0.1::5900"), "{args}");
         assert!(args.contains("-p 127.0.0.1::6080"), "{args}");
         assert!(args.contains("-e POINTER_VNC_PASSWORD=abcd2345"), "{args}");
+    }
+
+    /// CDP 不发布到宿主：新版 Chrome 只绑容器内 `127.0.0.1`，映射出去也连不上，
+    /// 白占一个端口还容易让人以为宿主能直连浏览器。
+    #[test]
+    fn desktop_tier_does_not_publish_cdp() {
+        let mut spec = spec_for_args();
+        spec.tier = super::super::provider::Tier::Desktop;
+        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
+        let args = run_args(&spec, "h", None, true, &envd, None).join(" ");
+        assert!(!args.contains("9222"), "{args}");
+        assert!(!args.contains("0.0.0.0:9222"), "{args}");
+
+        // 无桌面档位没有浏览器，同样不该出现 9222。
+        let headless = run_args(&spec_for_args(), "h", None, true, &envd, None).join(" ");
+        assert!(!headless.contains("9222"), "{headless}");
+    }
+
+    /// 宿主界面语言注入：容器里 Chrome 的 `--lang` 读 `POINTER_UI_LANG`，
+    /// 命令行工具读 `LANG` / `LC_ALL`。
+    #[test]
+    fn run_args_inject_host_ui_locale() {
+        let spec = spec_for_args();
+        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
+        let locale = crate::ui_locale::UiLocale::parse("zh_CN.UTF-8").expect("zh_CN");
+        let args = run_args(&spec, "abc123", None, true, &envd, Some(&locale)).join(" ");
+        assert!(args.contains("-e LANG=zh_CN.UTF-8"), "{args}");
+        assert!(args.contains("-e LC_ALL=zh_CN.UTF-8"), "{args}");
+        assert!(args.contains("-e LANGUAGE=zh_CN"), "{args}");
+        assert!(args.contains("-e POINTER_UI_LANG=zh-CN"), "{args}");
+    }
+
+    /// 解析不出宿主语言时一个变量都不注入：硬塞 en-US 会把中文宿主变成英文。
+    #[test]
+    fn run_args_skip_locale_env_when_unknown() {
+        let spec = spec_for_args();
+        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
+        let args = run_args(&spec, "abc123", None, true, &envd, None).join(" ");
+        assert!(!args.contains("POINTER_UI_LANG"), "{args}");
+        assert!(!args.contains("-e LANG="), "{args}");
+    }
+
+    /// 桌面端点由 5900 / 6080 的宿主随机端口拼出来。
+    #[test]
+    fn desktop_endpoint_maps_vnc_and_ws() {
+        let control = DockerControl {
+            container: "c".into(),
+            tier: super::super::provider::Tier::Desktop,
+            vnc_password: Some("abcd2345".into()),
+        };
+        let endpoint = control
+            .desktop_endpoint_with(|port| match port {
+                "5900/tcp" => Some(5901),
+                "6080/tcp" => Some(6081),
+                _ => None,
+            })
+            .expect("desktop 档位应有端点");
+        assert_eq!(endpoint.vnc_url, "vnc://127.0.0.1:5901");
+        assert_eq!(endpoint.ws_url.as_deref(), Some("ws://127.0.0.1:6081/websockify"));
+
+        // 老镜像没有 websockify：桌面仍可用，只是没有面板内通道。
+        let legacy = control
+            .desktop_endpoint_with(|port| match port {
+                "5900/tcp" => Some(5901),
+                _ => None,
+            })
+            .expect("desktop 档位应有端点");
+        assert!(legacy.ws_url.is_none());
     }
 
     #[test]

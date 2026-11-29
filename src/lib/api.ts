@@ -231,7 +231,11 @@ export interface RuntimeApi {
   getSandboxDesktop(
     workspaceRoot: string,
     conversationId?: string
-  ): Promise<{ url: string; wsUrl: string | null; password: string | null } | null>
+  ): Promise<{
+    url: string
+    wsUrl: string | null
+    password: string | null
+  } | null>
   setSandboxDesktopActive(conversationId: string, active: boolean): Promise<void>
   /** 容器剪贴板（UTF-8）：RFB 只支持 Latin-1，中文必须走这条。 */
   getSandboxDesktopClipboard(conversationId: string): Promise<string>

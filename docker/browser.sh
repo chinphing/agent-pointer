@@ -40,6 +40,18 @@ IFS=$_OLDIFS
 # 浏览器实体：Ubuntu 24.04 的 chromium 是 snap 占位包（deb 里没有二进制），
 # 所以用 Google Chrome（同引擎）。`--class=chromium` 让窗口在 X 里的 class
 # 仍是 chromium——桌面规则、xdotool 查找、外部脚本都按这个名字来的。
+#
+# CDP：**只在容器内可用**——Chrome 固定监听 `127.0.0.1:9222`，宿主侧不发布这个
+# 端口（`DockerEnv` 不映射它）。容器里的工具直连 `http://127.0.0.1:9222` 即可。
+# 不写 `--remote-debugging-address=0.0.0.0`：新版 Chrome 会忽略它，照样只绑
+# loopback（实测 158），留着只会让人以为宿主能连。
+#
+# 界面语言：容器创建时由 pointer-core 注入 POINTER_UI_LANG（BCP-47，如 zh-CN）。
+# 没注入说明宿主语言解析不出来，那就交给 Chrome 默认（英文），不硬塞。
+if [ -n "${POINTER_UI_LANG:-}" ]; then
+    set -- "$@" "--lang=${POINTER_UI_LANG}"
+fi
+
 exec "${BROWSER_BIN:-/opt/google/chrome/chrome}" \
     --class=chromium \
     --disable-dev-shm-usage \
@@ -48,6 +60,7 @@ exec "${BROWSER_BIN:-/opt/google/chrome/chrome}" \
     --no-first-run \
     --no-default-browser-check \
     --disable-features=Translate,MediaRouter \
+    --remote-debugging-port="${POINTER_CDP_PORT:-9222}" \
     --window-size="$SIZE" \
     --window-position=0,0 \
     "$@"

@@ -67,7 +67,16 @@ RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \
         p7zip-full \
         unrar-free \
         sudo \
+        locales \
  && rm -rf /var/lib/apt/lists/*
+
+# 生成界面语言要用的 locale：容器创建时宿主语言会以 `LANG=zh_CN.UTF-8` 注入
+# （见 crates/pointer-core/src/ui_locale.rs）。Ubuntu 基础镜像只有 C / C.utf8，
+# 不生成的话 `locale`、`setlocale` 一路报 "Cannot set LC_ALL to default locale"，
+# 一些按 locale 选编码的程序会退回 ASCII。
+# 只生成产品支持的两门界面语言，其他语言的宿主靠 Chrome 的 `--lang` 翻译，
+# 但 glibc 那边会退回 C（可接受，见交接说明）。
+RUN locale-gen en_US.UTF-8 zh_CN.UTF-8
 
 COPY --from=gitbuild /usr/local/bin/git /usr/local/bin/git
 COPY --from=gitbuild /usr/local/libexec/git-core /usr/local/libexec/git-core

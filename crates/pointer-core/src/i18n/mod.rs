@@ -125,6 +125,14 @@ fn detect_system_ui_locale() -> UiLocale {
     }
 }
 
+/// 宿主系统语言标签（`zh-CN` / `en-US` 这类 BCP-47 近似值）。
+///
+/// 应用自身的 UI 只用它区分「中文 / 其他」（见 [`current_ui_locale`]）；容器里的
+/// 浏览器界面语言要完整标签，走 [`crate::ui_locale`]（它还会做严格校验）。
+pub fn os_language_tag() -> Option<String> {
+    detect_os_language_tag()
+}
+
 fn detect_os_language_tag() -> Option<String> {
     #[cfg(target_os = "macos")]
     {

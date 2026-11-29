@@ -290,7 +290,11 @@ function sandboxDesktopWsUrl(path: string): string {
 export async function getSandboxDesktop(
   _workspaceRoot: string,
   conversationId?: string
-): Promise<{ url: string; wsUrl: string | null; password: string | null } | null> {
+): Promise<{
+  url: string
+  wsUrl: string | null
+  password: string | null
+} | null> {
   const id = conversationId?.trim()
   if (!id) return null
   const res = await request<{

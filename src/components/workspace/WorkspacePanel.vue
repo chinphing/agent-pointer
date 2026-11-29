@@ -232,7 +232,11 @@ let changesRefreshQueued = false
  * Load the file tree.
  * `silent` keeps the previous tree visible (stale-while-revalidate) so clicks stay snappy.
  */
-const sandboxDesktop = ref<{ url: string; wsUrl: string | null; password: string | null } | null>(null)
+const sandboxDesktop = ref<{
+  url: string
+  wsUrl: string | null
+  password: string | null
+} | null>(null)
 const desktopAvailable = computed(() => !!sandboxDesktop.value)
 
 /**

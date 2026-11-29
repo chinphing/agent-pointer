@@ -331,12 +331,7 @@ pub fn materialize_org_for_user(session_user_id: &str, kind: PackageKind) -> Res
     let cache = kind.cache_root()?;
     let user_root = user_org_bucket(uid, kind)?;
     if kind == PackageKind::Skill {
-        let dockerish = crate::server_config::environment_backend()
-            .map(|b| {
-                let b = b.trim();
-                b.eq_ignore_ascii_case("docker") || b.eq_ignore_ascii_case("remote")
-            })
-            .unwrap_or(false);
+        let dockerish = crate::server_config::sandbox_tier_configured();
         // Docker / remote: guest already bind-mounts `{app_data}/org-skills`.
         // Do not symlink under the mounted home (host abs path breaks skill_read).
         if dockerish {

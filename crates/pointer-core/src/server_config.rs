@@ -896,6 +896,25 @@ pub fn environment_provider() -> Option<String> {
 
 /// 全局默认执行环境后端：`host` | `envd` | `docker`。缺省按档位推导；
 /// **不作用于 `local` 档位**（local 只能是 host）。
+/// 当前配置的执行档位是不是沙箱（`desktop` / `headless` / `docker` / `remote`）。
+///
+/// 判据是**档位**，不是后端字符串：`provider = "desktop"` 时后端可能留空，
+/// 只比 `docker`/`remote` 会把沙箱当成宿主，于是把宿主绝对路径的软链写进
+/// 用户 home —— 容器里那是个断链，技能扫描直接看不到。
+pub fn sandbox_tier_configured() -> bool {
+    let raw = match environment_provider() {
+        Some(raw) => raw,
+        None => return false,
+    };
+    match crate::env::provider::Tier::parse(&raw) {
+        Ok(tier) => tier != crate::env::provider::Tier::Local,
+        Err(err) => {
+            log::warn!("environment provider `{raw}` unparsable: {err:#}");
+            false
+        }
+    }
+}
+
 pub fn environment_backend() -> Option<String> {
     env_nonempty(ENV_ENVIRONMENT_BACKEND)
 }

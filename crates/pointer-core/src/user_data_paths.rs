@@ -463,12 +463,7 @@ fn link_org_skills_bucket(bucket: &Path) -> Result<bool> {
 }
 
 fn docker_or_remote_backend() -> bool {
-    crate::server_config::environment_backend()
-        .map(|b| {
-            let b = b.trim();
-            b.eq_ignore_ascii_case("docker") || b.eq_ignore_ascii_case("remote")
-        })
-        .unwrap_or(false)
+    crate::server_config::sandbox_tier_configured()
 }
 
 /// Ensure `bucket` is a real directory suitable as a Docker overlay mount point.

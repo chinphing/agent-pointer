@@ -816,7 +816,7 @@ pub(crate) fn skill_roots() -> Result<Vec<PathBuf>> {
         }
     }
     if roots.is_empty() && crate::env::path_is_dir_in_session(&base) {
-        roots.push(base);
+        roots.push(base.clone());
     }
     Ok(roots)
 }

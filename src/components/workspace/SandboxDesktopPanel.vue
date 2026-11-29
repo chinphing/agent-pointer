@@ -28,6 +28,31 @@
         <Hand v-if="!viewOnly" class="h-3.5 w-3.5" />
         <MousePointer v-else class="h-3.5 w-3.5" />
       </button>
+      <!--
+        远端 → 本地：只在真的收到过远端剪贴板内容后出现。写不进系统剪贴板时
+        （非 secure context / 权限被拒）这份缓存不丢，点一下用用户手势再试一次。
+      -->
+      <button
+        v-if="connected && remoteClipboard"
+        type="button"
+        class="workspace-tab desktop-toolbar-btn shrink-0"
+        :class="{ 'text-accent': remoteCopied }"
+        :title="remoteClipboardTitle"
+        @click="copyRemoteClipboard"
+      >
+        <Check v-if="remoteCopied" class="h-3.5 w-3.5" />
+        <ClipboardCopy v-else class="h-3.5 w-3.5" />
+      </button>
+      <!-- 本地 → 远端：预览态没有这个按钮（预览态下本地内容不该推到远端） -->
+      <button
+        v-if="connected && !viewOnly"
+        type="button"
+        class="workspace-tab desktop-toolbar-btn shrink-0"
+        :title="t('workspace.desktopClipboardSendLocal')"
+        @click="sendLocalClipboard"
+      >
+        <ClipboardPaste class="h-3.5 w-3.5" />
+      </button>
       <button
         v-if="connected || state === 'error'"
         type="button"
@@ -45,6 +70,42 @@
       >
         <Minimize2 v-if="fullscreen" class="h-3.5 w-3.5" />
         <Maximize2 v-else class="h-3.5 w-3.5" />
+      </button>
+    </div>
+
+    <!--
+      readText 读不到本地剪贴板（无权限 / 非 secure context）时的退化路径：
+      用户手动在这里粘一次，回车或点发送推给远端。
+    -->
+    <div
+      v-if="pasteFallbackOpen && connected && !viewOnly"
+      class="desktop-toolbar flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5"
+      :class="{ 'is-fullscreen': fullscreen }"
+    >
+      <input
+        ref="pasteFallbackInputRef"
+        v-model="pasteFallbackText"
+        type="text"
+        class="min-w-0 flex-1 rounded border border-border bg-transparent px-2 py-0.5 text-xs text-foreground outline-none focus:border-accent/60"
+        :placeholder="t('workspace.desktopClipboardPastePlaceholder')"
+        @keydown.enter.prevent="confirmFallbackPaste"
+        @keydown.esc.stop.prevent="closeFallbackPaste"
+      />
+      <button
+        type="button"
+        class="workspace-tab desktop-toolbar-btn shrink-0"
+        :title="t('workspace.desktopClipboardSend')"
+        @click="confirmFallbackPaste"
+      >
+        <Send class="h-3.5 w-3.5" />
+      </button>
+      <button
+        type="button"
+        class="workspace-tab desktop-toolbar-btn shrink-0"
+        :title="t('workspace.desktopClipboardCancel')"
+        @click="closeFallbackPaste"
+      >
+        <X class="h-3.5 w-3.5" />
       </button>
     </div>
 
@@ -87,7 +148,19 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Hand, Maximize2, Minimize2, Monitor, MousePointer, RotateCw } from 'lucide-vue-next'
+import {
+  Check,
+  ClipboardCopy,
+  ClipboardPaste,
+  Hand,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  MousePointer,
+  RotateCw,
+  Send,
+  X,
+} from 'lucide-vue-next'
 import RFB from '@novnc/novnc/lib/rfb.js'
 import { setSandboxDesktopActive } from '../../lib/api'
 import { detectDesktopOs } from '../../lib/desktopOs'
@@ -114,6 +187,21 @@ const errorText = ref('')
 const fullscreen = ref(false)
 /** 默认只读：避免和 agent 抢鼠标键盘，点一下才接管。 */
 const viewOnly = ref(true)
+
+/**
+ * 最近一次远端剪贴板内容（noVNC `clipboard` 事件推上来的）。
+ * 浏览器写不进系统剪贴板时（非 secure context / 用户拒绝），这份缓存就是唯一出口：
+ * 工具栏按钮点一下用「用户手势」再写一次，不静默丢文本。
+ */
+const remoteClipboard = ref('')
+/** 刚写成功：图标短暂变对勾，不弹 toast 打断操作。 */
+const remoteCopied = ref(false)
+/** 读不到本地剪贴板时的退化输入框。 */
+const pasteFallbackOpen = ref(false)
+const pasteFallbackText = ref('')
+const pasteFallbackInputRef = ref<HTMLInputElement | null>(null)
+
+let copiedTimer: ReturnType<typeof setTimeout> | null = null
 
 const isMac = detectDesktopOs() === 'macos'
 const fullscreenClass = computed(() =>
@@ -149,6 +237,130 @@ const statusClass = computed(() => {
   return 'text-muted'
 })
 
+/** 远端剪贴板的单行预览（按钮 title 用，别把整段文本塞进 tooltip）。 */
+const remoteClipboardPreview = computed(() => {
+  const flat = remoteClipboard.value.replace(/\s+/g, ' ').trim()
+  return flat.length > 40 ? `${flat.slice(0, 40)}…` : flat
+})
+
+const remoteClipboardTitle = computed(() =>
+  remoteCopied.value
+    ? t('workspace.desktopClipboardCopied')
+    : t('workspace.desktopClipboardCopyRemote', { preview: remoteClipboardPreview.value })
+)
+
+/** 写系统剪贴板：不可用（非 secure context）或被拒时抛错，交给调用方决定退化方式。 */
+function writeLocalClipboard(text: string): Promise<void> {
+  const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard
+  if (!clipboard?.writeText) return Promise.reject(new Error('clipboard unavailable'))
+  return clipboard.writeText(text)
+}
+
+function flashRemoteCopied() {
+  remoteCopied.value = true
+  if (copiedTimer) clearTimeout(copiedTimer)
+  copiedTimer = setTimeout(() => {
+    remoteCopied.value = false
+    copiedTimer = null
+  }, 1500)
+}
+
+/**
+ * 远端 → 本地。写不进系统剪贴板时不丢：文本留在 remoteClipboard，工具栏按钮可再试。
+ * （noVNC 自己会在 viewOnly 下压掉这个事件，所以这里只处理收到的情况。）
+ */
+function onRemoteClipboard(event: Event) {
+  const text = (event as CustomEvent<{ text?: string }>).detail?.text
+  if (typeof text !== 'string' || !text) return
+  remoteClipboard.value = text
+  void writeLocalClipboard(text).then(flashRemoteCopied, () => {
+    // 无权限 / 非 secure context：保留文本，等用户点按钮（用户手势）再写
+  })
+}
+
+/** 工具栏「复制远端剪贴板」：用户手势里重试一次写本地剪贴板。 */
+function copyRemoteClipboard() {
+  if (!remoteClipboard.value) return
+  void writeLocalClipboard(remoteClipboard.value).then(flashRemoteCopied, () => {
+    // 还是写不进去：内容仍留在按钮上，不静默丢
+  })
+}
+
+/** 只有接管态才往远端写；预览态下用户不该把自己的剪贴板塞给容器。 */
+function canSendToRemote() {
+  return !!rfb && state.value === 'connected' && !viewOnly.value
+}
+
+function sendTextToRemote(text: string) {
+  if (!text || !canSendToRemote()) return false
+  rfb!.clipboardPasteFrom(text)
+  return true
+}
+
+/** 页面里的输入框/可编辑区域要正常粘贴，不能被我们截走。 */
+function isEditableTarget(target: EventTarget | null) {
+  const el = target as HTMLElement | null
+  if (!el) return false
+  const tag = el.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable === true
+}
+
+/**
+ * Cmd/Ctrl+V：接管态把剪贴板文本推给远端，并吃掉默认行为（否则浏览器什么都不做，
+ * 用户会以为粘贴失败）。预览态、页面其它输入框一律放行。
+ */
+function onPaste(event: Event) {
+  if (!canSendToRemote()) return
+  if (isEditableTarget(event.target)) return
+  const text = (event as ClipboardEvent).clipboardData?.getData('text/plain') ?? ''
+  if (!sendTextToRemote(text)) return
+  event.preventDefault()
+}
+
+/**
+ * noVNC 的键盘处理器（挂在画布上）对每个 keydown 都 stopPropagation + preventDefault，
+ * 接管态下画布有焦点时，Cmd/Ctrl+V 的默认粘贴会被它吃掉，`paste` 事件根本不会派发。
+ * 所以在捕获阶段先把粘贴快捷键从 noVNC 手里抢下来：只阻断传播（远端不会额外收到一次
+ * Ctrl+V 去粘旧内容），**不** preventDefault，浏览器照常派发 paste，交给 onPaste。
+ */
+function onPasteShortcut(event: KeyboardEvent) {
+  if (!canSendToRemote()) return
+  if (isEditableTarget(event.target)) return
+  if (!(event.metaKey || event.ctrlKey) || event.altKey) return
+  if (event.key.toLowerCase() !== 'v') return
+  event.stopPropagation()
+}
+
+/** 工具栏「发送本地剪贴板」：先读系统剪贴板，读不到就退化成手动粘贴输入框。 */
+async function sendLocalClipboard() {
+  const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard
+  if (clipboard?.readText) {
+    try {
+      const text = await clipboard.readText()
+      if (text) {
+        sendTextToRemote(text)
+        return
+      }
+    } catch {
+      // 无权限 / 非 secure context：走下面的退化输入框
+    }
+  }
+  pasteFallbackOpen.value = true
+  // 打开就聚焦，用户可以直接 Cmd+V 进来（输入框里的 paste 不会被我们截走）
+  void nextTick(() => pasteFallbackInputRef.value?.focus())
+}
+
+function confirmFallbackPaste() {
+  if (sendTextToRemote(pasteFallbackText.value)) closeFallbackPaste()
+}
+
+function closeFallbackPaste() {
+  pasteFallbackOpen.value = false
+  pasteFallbackText.value = ''
+  // 焦点还给画布，键盘继续驱动远程桌面（预览态交给 applyInput 的 blur）
+  if (!viewOnly.value) rfb?.focus()
+}
+
 function applyScale() {
   if (!rfb) return
   // 整块桌面缩进面板，一屏看全（默认也是唯一视图，不再提供 1:1 切换）。
@@ -163,6 +375,7 @@ function teardown() {
   rfb.removeEventListener('connect', onConnect)
   rfb.removeEventListener('disconnect', onDisconnect)
   rfb.removeEventListener('securityfailure', onSecurityFailure)
+  rfb.removeEventListener('clipboard', onRemoteClipboard)
   try {
     rfb.disconnect()
   } catch {
@@ -183,6 +396,9 @@ function onConnect() {
 function onDisconnect() {
   if (state.value === 'error') return
   state.value = 'disconnected'
+  // 断连后兜底输入框发不出去，直接收掉，别留个能点但必然失败的框
+  pasteFallbackOpen.value = false
+  pasteFallbackText.value = ''
 }
 
 function onSecurityFailure(event: Event) {
@@ -209,6 +425,7 @@ function connect() {
     instance.addEventListener('connect', onConnect)
     instance.addEventListener('disconnect', onDisconnect)
     instance.addEventListener('securityfailure', onSecurityFailure)
+    instance.addEventListener('clipboard', onRemoteClipboard)
     instance.focusOnClick = !viewOnly.value
     instance.viewOnly = viewOnly.value
     rfb = instance
@@ -235,6 +452,8 @@ function takeControl() {
 
 function releaseControl() {
   viewOnly.value = true
+  // 退化输入框只在接管态有意义，释放时一并收掉
+  closeFallbackPaste()
   applyInput()
 }
 
@@ -271,11 +490,22 @@ onMounted(() => {
   // 接管期间别让空闲回收把容器干掉（面板轮询本身不刷新活跃时间）
   void setSandboxDesktopActive(props.conversationId, true)
   window.addEventListener('keydown', onKeydown)
+  // Cmd/Ctrl+V → 远端。挂在 window 上是为了画布没焦点时也能收到；处理函数自己
+  // 判断接管态和输入框，非接管态完全不干预（页面其它输入框照常粘贴）。
+  window.addEventListener('paste', onPaste)
+  // 捕获阶段先拦 Cmd/Ctrl+V，否则会被 noVNC 的键盘处理器 preventDefault 掉（见函数注释）
+  window.addEventListener('keydown', onPasteShortcut, true)
 })
 
 onBeforeUnmount(() => {
   teardown()
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('paste', onPaste)
+  window.removeEventListener('keydown', onPasteShortcut, true)
+  if (copiedTimer) {
+    clearTimeout(copiedTimer)
+    copiedTimer = null
+  }
   void setSandboxDesktopActive(props.conversationId, false)
 })
 

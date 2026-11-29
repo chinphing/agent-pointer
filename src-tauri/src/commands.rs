@@ -306,6 +306,40 @@ pub async fn set_sandbox_desktop_active(
     Ok(())
 }
 
+/// 读容器剪贴板（UTF-8）。空剪贴板返回空串。
+///
+/// RFB 剪贴板只支持 Latin-1，中文经 noVNC 过去会变成 `?`，所以网页/桌面面板都改走
+/// 容器内的 `xclip`——与网页端 `GET /api/sandbox/desktop/clipboard` 同一份实现。
+#[tauri::command]
+pub async fn get_sandbox_desktop_clipboard(
+    conversation_id: Option<String>,
+) -> Result<String, String> {
+    let Some(env) = desktop_env(conversation_id.as_deref()) else {
+        return Ok(String::new());
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        pointer_core::env::clipboard::read_clipboard(&*env).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
+}
+
+/// 写容器剪贴板（UTF-8，文本走 stdin）。没有桌面时直接报错，前端只出一次性提示。
+#[tauri::command]
+pub async fn set_sandbox_desktop_clipboard(
+    conversation_id: Option<String>,
+    text: String,
+) -> Result<(), String> {
+    let Some(env) = desktop_env(conversation_id.as_deref()) else {
+        return Err("sandbox_desktop_unavailable".to_string());
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        pointer_core::env::clipboard::write_clipboard(&*env, &text).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
+}
+
 #[tauri::command]
 pub async fn get_sandbox_desktop(
     conversation_id: Option<String>,

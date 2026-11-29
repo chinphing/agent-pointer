@@ -319,6 +319,34 @@ export async function setSandboxDesktopActive(
   })
 }
 
+/**
+ * 读容器剪贴板（UTF-8）。
+ *
+ * noVNC 的 `clipboardPasteFrom` 只支持 Latin-1（中文变 `?`），所以中文一律走这条：
+ * 服务端在容器里跑 `xclip -o`，拿到的就是客户机上的原文。
+ */
+export async function getSandboxDesktopClipboard(conversationId: string): Promise<string> {
+  const id = conversationId.trim()
+  if (!id) return ''
+  const res = await request<{ text: string } | null>(
+    `/api/sandbox/desktop/clipboard?conversationId=${encodeURIComponent(id)}`
+  )
+  return res?.text ?? ''
+}
+
+/** 写容器剪贴板（UTF-8）。文本走请求体，服务端再用 stdin 喂给 `xclip`。 */
+export async function setSandboxDesktopClipboard(
+  conversationId: string,
+  text: string
+): Promise<void> {
+  const id = conversationId.trim()
+  if (!id || !text) return
+  await request('/api/sandbox/desktop/clipboard', {
+    method: 'POST',
+    body: JSON.stringify({ conversationId: id, text })
+  })
+}
+
 export async function openSandboxDesktop(
   _workspaceRoot: string,
   _conversationId?: string

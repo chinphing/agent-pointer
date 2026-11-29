@@ -504,6 +504,8 @@ pub fn run() {
             commands::worktree_inspect,
             commands::get_sandbox_desktop,
             commands::set_sandbox_desktop_active,
+            commands::get_sandbox_desktop_clipboard,
+            commands::set_sandbox_desktop_clipboard,
             commands::open_sandbox_desktop,
             commands::get_workspace_git_status,
             commands::get_workspace_git_diff,

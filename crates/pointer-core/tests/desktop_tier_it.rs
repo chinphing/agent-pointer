@@ -1125,3 +1125,77 @@ fn browser_starts_after_container_recreation() {
             .status();
     }
 }
+
+/// 容器剪贴板必须能原样存取 UTF-8，且文本只走 stdin（不参与命令行解析）。
+///
+/// RFB 的剪贴板只支持 Latin-1（中文会被 noVNC 换成 `?`），所以中文一律走容器内
+/// `xclip`。这里在真容器里验证：写进去的中文能原样读回；带 shell 元字符的文本
+/// 只当数据，容器里不会真的执行它。
+#[test]
+#[ignore = "需要本机 docker"]
+fn desktop_clipboard_round_trips_utf8_through_xclip() {
+    if !docker_available() {
+        eprintln!("skip: docker 不可用");
+        return;
+    }
+
+    let cfg = ProviderConfig {
+        admin_tier: Default::default(),
+        tier: Some(Tier::Desktop),
+        backend: Some(Backend::Docker),
+        sandbox_url: None,
+        volume_host_path: None,
+        template: Some("pointer-sandbox-desktop:latest".to_string()),
+        admins: Vec::new(),
+        accounts: Default::default(),
+        tier_backends: Default::default(),
+        platform: true,
+    };
+    let env = resolve_session_env(&cfg, "it-desktop-clipboard", "tester", None)
+        .expect("resolve")
+        .expect("docker 后端应返回环境");
+
+    // 容器刚起来时 X 还没就绪，给 xclip 一点重试时间（不引入额外超时逻辑）。
+    let marker = "/tmp/pointer-clipboard-should-not-exist";
+    let text = format!("协和医院报销; rm -rf {marker}");
+    let mut last = String::new();
+    let mut written = false;
+    for _ in 0..20 {
+        match pointer_core::env::clipboard::write_clipboard(&*env, &text) {
+            Ok(()) => {
+                written = true;
+                break;
+            }
+            Err(err) => {
+                last = err.to_string();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+    }
+    assert!(written, "写容器剪贴板失败：{last}");
+
+    let read = pointer_core::env::clipboard::read_clipboard(&*env).expect("读容器剪贴板");
+    assert_eq!(read, text, "中文必须原样往返（RFB 那条路会变成 '?'）");
+
+    // 文本没有进命令行：元字符没被执行，文件不该存在。
+    let probe = env
+        .exec(
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("test -e {marker} && echo exists || echo absent"),
+            ],
+            ExecOptions::new(),
+        )
+        .expect("probe");
+    assert!(
+        String::from_utf8_lossy(&probe.stdout).contains("absent"),
+        "剪贴板文本被当成命令执行了"
+    );
+
+    let _ = std::process::Command::new("docker")
+        .args(["rm", "-f", "pointer-sbx-u-tester"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}

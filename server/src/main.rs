@@ -875,6 +875,12 @@ async fn run() -> anyhow::Result<()> {
             "/api/sandbox/desktop/active",
             post(sandbox_desktop::set_sandbox_desktop_active),
         )
+        // 剪贴板：RFB 只有 Latin-1，中文必须由服务端在容器里走 xclip。
+        .route(
+            "/api/sandbox/desktop/clipboard",
+            get(sandbox_desktop::get_sandbox_clipboard)
+                .post(sandbox_desktop::set_sandbox_clipboard),
+        )
         .route("/api/workspace/git/status", get(get_workspace_git_status))
         .route("/api/workspace/git/diff", get(get_workspace_git_diff))
         .route("/api/workspace/turn-file-diff", get(get_turn_file_diff))

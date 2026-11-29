@@ -70,10 +70,24 @@ class MockRfb {
 vi.mock('@novnc/novnc/lib/rfb.js', () => ({ default: MockRfb }))
 
 const pinCalls: Array<[string, boolean]> = []
+/** 容器剪贴板（xclip）的写入记录：非 Latin-1 文本必须走这条，不能走 RFB。 */
+const remoteWrites: Array<[string, string]> = []
+/** `GET clipboard` 的返回值（容器内 `xclip -o` 的权威文本）。 */
+let remoteClipboardText = ''
+/** 写容器剪贴板是否失败（没有容器 / xclip 报错）。 */
+let remoteWriteFails = false
+
 vi.mock('../../lib/api', () => ({
   setSandboxDesktopActive: (id: string, active: boolean) => {
     pinCalls.push([id, active])
     return Promise.resolve()
+  },
+  getSandboxDesktopClipboard: () => Promise.resolve(remoteClipboardText),
+  setSandboxDesktopClipboard: (id: string, text: string) => {
+    remoteWrites.push([id, text])
+    return remoteWriteFails
+      ? Promise.reject(new Error('sandbox_desktop_unavailable'))
+      : Promise.resolve()
   },
 }))
 
@@ -83,6 +97,9 @@ beforeEach(() => {
   applyUiLocale('zh-CN')
   rfbInstances.length = 0
   pinCalls.length = 0
+  remoteWrites.length = 0
+  remoteClipboardText = ''
+  remoteWriteFails = false
   MockRfb.lastOptions = null
 })
 
@@ -151,10 +168,6 @@ const CTRL_V_KEYS: Array<[number, string, boolean]> = [
   [0x76, 'KeyV', false],
   [0xffe3, 'ControlLeft', false],
 ]
-
-function buttonByTitle(host: HTMLElement, title: string) {
-  return [...host.querySelectorAll('button')].find((b) => b.getAttribute('title') === title)
-}
 
 function buttonContaining(host: HTMLElement, text: string) {
   return [...host.querySelectorAll('button')].find((b) => b.textContent?.includes(text))
@@ -313,61 +326,98 @@ describe('SandboxDesktopPanel', () => {
     expect(host.textContent).toContain(t('workspace.desktopDisconnected'))
   })
 
-  describe('剪贴板：远端 → 本地', () => {
-    it('收到远端 clipboard 事件就写进本地剪贴板', async () => {
+  describe('剪贴板：远端 → 本地（全自动）', () => {
+    it('收到远端 clipboard 事件就自动写进本地剪贴板，不留按钮', async () => {
       const writeText = vi.fn(() => Promise.resolve())
       stubClipboard({ writeText })
+      // 容器内 xclip 里的才是 UTF-8 原文；RFB 事件里那份已经被换成 '?'
+      remoteClipboardText = '协和医院报销'
       const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
       const rfb = rfbInstances[0]
       rfb.emit('connect')
       await nextTick()
 
-      rfb.emit('clipboard', new CustomEvent('clipboard', { detail: { text: 'from container' } }))
+      rfb.emit('clipboard', new CustomEvent('clipboard', { detail: { text: '??????' } }))
       await flush()
 
-      expect(writeText).toHaveBeenCalledWith('from container')
-      // 写成功后按钮短暂变「已复制」，title 就是轻量提示（不弹 toast）
-      expect(buttonByTitle(host, t('workspace.desktopClipboardCopied'))).toBeTruthy()
+      expect(writeText).toHaveBeenCalledWith('协和医院报销')
+      // 写成功就完事：工具栏不出现任何剪贴板图标
+      const toolbar = host.querySelector('.desktop-toolbar') as HTMLElement
+      expect(toolbar.textContent).not.toContain('剪贴板')
+      // 只剩 键鼠接管 / 重连 / 全屏 三个按钮
+      expect(toolbar.querySelectorAll('button')).toHaveLength(3)
     })
 
-    it('写不进本地剪贴板时保留文本，按钮点一下再试一次', async () => {
+    it('读不到容器剪贴板时退回事件里的文本', async () => {
+      const writeText = vi.fn(() => Promise.resolve())
+      stubClipboard({ writeText })
+      remoteClipboardText = ''
+      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+      const rfb = rfbInstances[0]
+      rfb.emit('connect')
+      await nextTick()
+
+      rfb.emit('clipboard', new CustomEvent('clipboard', { detail: { text: 'plain ascii' } }))
+      await flush()
+
+      expect(writeText).toHaveBeenCalledWith('plain ascii')
+      expect(host.textContent).not.toContain(t('workspace.desktopClipboardBlocked'))
+    })
+
+    it('自动写入失败只出一次性提示条，点一下用用户手势重试', async () => {
       const writeText = vi
         .fn<(text: string) => Promise<void>>()
         .mockRejectedValueOnce(new Error('NotAllowedError'))
         .mockResolvedValue(undefined)
       stubClipboard({ writeText })
+      remoteClipboardText = '协和医院报销'
       const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
       const rfb = rfbInstances[0]
       rfb.emit('connect')
       await nextTick()
 
-      rfb.emit('clipboard', new CustomEvent('clipboard', { detail: { text: 'keep me' } }))
+      rfb.emit('clipboard', new CustomEvent('clipboard', { detail: { text: '??????' } }))
       await flush()
       expect(writeText).toHaveBeenCalledTimes(1)
 
-      // 文本没丢：按钮还在，标题里就是那段内容
-      const btn = buttonByTitle(host, t('workspace.desktopClipboardCopyRemote', { preview: 'keep me' }))
-      expect(btn).toBeTruthy()
+      // 提示条：不是常驻图标，整条可点（用户手势才能写系统剪贴板）
+      expect(host.textContent).toContain(t('workspace.desktopClipboardBlocked'))
+      const retry = buttonContaining(host, t('workspace.desktopClipboardBlocked'))
+      expect(retry).toBeTruthy()
 
-      btn!.click()
+      retry!.click()
       await flush()
 
       expect(writeText).toHaveBeenCalledTimes(2)
-      expect(writeText).toHaveBeenLastCalledWith('keep me')
-      // 成功后只把图标/标题换一下，不弹 toast
-      await nextTick()
-      expect(btn!.getAttribute('title')).toBe(t('workspace.desktopClipboardCopied'))
+      expect(writeText).toHaveBeenLastCalledWith('协和医院报销')
+      // 成功后提示条收起，不留任何东西
+      expect(host.textContent).not.toContain(t('workspace.desktopClipboardBlocked'))
     })
 
-    it('没有远端内容时不显示复制按钮', async () => {
-      stubClipboard({ writeText: () => Promise.resolve() })
-      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
-      rfbInstances[0].emit('connect')
-      await nextTick()
+    it('提示条 3 秒后自己消失', async () => {
+      vi.useFakeTimers()
+      try {
+        const writeText = vi.fn(() => Promise.reject(new Error('NotAllowedError')))
+        stubClipboard({ writeText })
+        remoteClipboardText = 'keep me'
+        const { host } = await mountPanel({
+          wsUrl: 'ws://127.0.0.1:6123/websockify',
+          password: null,
+        })
+        const rfb = rfbInstances[0]
+        rfb.emit('connect')
+        await vi.advanceTimersByTimeAsync(0)
 
-      expect(
-        [...host.querySelectorAll('button')].some((b) => b.getAttribute('title')?.includes('复制远端剪贴板'))
-      ).toBe(false)
+        rfb.emit('clipboard', new CustomEvent('clipboard', { detail: { text: 'keep me' } }))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(host.textContent).toContain(t('workspace.desktopClipboardBlocked'))
+
+        await vi.advanceTimersByTimeAsync(3000)
+        await nextTick()
+        expect(host.textContent).not.toContain(t('workspace.desktopClipboardBlocked'))
+      } finally {
+        vi.useRealTimers()
+      }
     })
   })
 
@@ -400,8 +450,9 @@ describe('SandboxDesktopPanel', () => {
       expect(rfb.pasted).toEqual([])
       expect(rfb.keys).toEqual([])
       expect(event.defaultPrevented).toBe(false)
-      // 预览态连「发送本地剪贴板」按钮都不出现
-      expect(buttonByTitle(host, t('workspace.desktopClipboardSendLocal'))).toBeUndefined()
+      // 预览态也没有任何剪贴板按钮
+      const toolbar = host.querySelector('.desktop-toolbar') as HTMLElement
+      expect(toolbar.textContent).not.toContain('剪贴板')
     })
 
     it('Ctrl+Shift+V 交给客户机自己粘：不拦截、不转给接收器、不合成', async () => {
@@ -573,42 +624,52 @@ describe('SandboxDesktopPanel', () => {
       expect(event.defaultPrevented).toBe(false)
     })
 
-    it('读不到本地剪贴板时退化成手动粘贴输入框', async () => {
-      stubClipboard({ readText: () => Promise.reject(new Error('NotAllowedError')) })
+    it('中文走容器内 xclip，再合成 Ctrl+V', async () => {
       const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
       const rfb = await takeControl(host)
 
-      buttonByTitle(host, t('workspace.desktopClipboardSendLocal'))!.click()
+      const event = pasteEvent('协和医院报销')
+      document.body.dispatchEvent(event)
       await flush()
 
-      const input = host.querySelector<HTMLInputElement>('input')
-      expect(input).toBeTruthy()
-      input!.value = 'manual text'
-      input!.dispatchEvent(new Event('input'))
-      await nextTick()
-      input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
-      await nextTick()
-
-      expect(rfb.pasted).toEqual(['manual text'])
-      // 手动粘贴那条路只设置客户机剪贴板，不自动合成 Ctrl+V
-      expect(rfb.keys).toEqual([])
-      // 发出去后输入框收起
-      expect(host.querySelector('input')).toBeNull()
+      // RFB 剪贴板只支持 Latin-1（noVNC 会把中文换成 '?'）：必须走 xclip，不能用 clipboardPasteFrom
+      expect(rfb.pasted).toEqual([])
+      expect(remoteWrites).toEqual([['conv-1', '协和医院报销']])
+      expect(rfb.keys).toEqual(CTRL_V_KEYS)
+      expect(event.defaultPrevented).toBe(true)
     })
 
-    it('能读到本地剪贴板时直接发送，不弹输入框', async () => {
-      stubClipboard({ readText: () => Promise.resolve('from clipboard') })
+    it('纯 Latin-1 仍走 RFB 剪贴板，少一次请求', async () => {
       const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
       const rfb = await takeControl(host)
 
-      buttonByTitle(host, t('workspace.desktopClipboardSendLocal'))!.click()
+      const event = pasteEvent('plain ascii')
+      document.body.dispatchEvent(event)
       await flush()
 
-      expect(rfb.pasted).toEqual(['from clipboard'])
-      // 工具栏按钮只设置剪贴板，不合成 Ctrl+V（用户可能想稍后再粘）
-      expect(rfb.keys).toEqual([])
-      expect(host.querySelector('input')).toBeNull()
+      expect(rfb.pasted).toEqual(['plain ascii'])
+      expect(remoteWrites).toEqual([])
+      expect(rfb.keys).toEqual(CTRL_V_KEYS)
+      expect(event.defaultPrevented).toBe(true)
     })
+
+    it('写容器剪贴板失败只出一次性提示，不合成按键（免得粘出上一份内容）', async () => {
+      remoteWriteFails = true
+      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+      const rfb = await takeControl(host)
+
+      const event = pasteEvent('协和医院报销')
+      document.body.dispatchEvent(event)
+      await flush()
+
+      expect(remoteWrites).toEqual([['conv-1', '协和医院报销']])
+      expect(rfb.pasted).toEqual([])
+      expect(rfb.keys).toEqual([])
+      // 粘贴快捷键本身仍被吃掉：文本已经交给远端剪贴板接口，不该再落回页面
+      expect(event.defaultPrevented).toBe(true)
+      expect(host.textContent).toContain(t('workspace.desktopClipboardPasteFailed'))
+    })
+
   })
 
   it('卸载后解绑 paste 与远端剪贴板监听', async () => {

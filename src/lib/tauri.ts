@@ -152,6 +152,19 @@ export async function setSandboxDesktopActive(
   await invoke('set_sandbox_desktop_active', { conversationId, active })
 }
 
+/** 读容器剪贴板（UTF-8）。空剪贴板返回空串。 */
+export async function getSandboxDesktopClipboard(conversationId: string): Promise<string> {
+  return await invoke('get_sandbox_desktop_clipboard', { conversationId })
+}
+
+/** 写容器剪贴板（UTF-8）。文本走 stdin，不拼命令行。 */
+export async function setSandboxDesktopClipboard(
+  conversationId: string,
+  text: string
+): Promise<void> {
+  await invoke('set_sandbox_desktop_clipboard', { conversationId, text })
+}
+
 export async function openSandboxDesktop(
   workspaceRoot: string,
   conversationId?: string

@@ -7,12 +7,16 @@
 //! 1. `GET /api/sandbox/desktop?conversationId=…` 告诉前端「有没有桌面」，
 //!    并把 ws 地址改写成同源路径；
 //! 2. `GET /api/sandbox/desktop/ws?conversationId=…` 完成 WebSocket 升级后，
-//!    服务端去连上游 `ws://127.0.0.1:<port>/websockify`，双向转发帧。
+//!    服务端去连上游 `ws://127.0.0.1:<port>/websockify`，双向转发帧；
+//! 3. `GET/POST /api/sandbox/desktop/clipboard` 在容器内用 `xclip` 读写 X 剪贴板——
+//!    RFB 剪贴板只支持 Latin-1（中文全变 `?`），中文必须绕开协议走这条路。
 //!
 //! 鉴权与工作区面板同一口径：`require_platform_access`（登录 + 允许名单）+
 //! `require_conversation_access`（会话归属，管理员可跨会话）。升级握手在
 //! `web_session_middleware` 之后，所以 cookie `pointer_web_session` 已经解析成
 //! 请求身份；代理任务本身不再持有身份（升级前就把上游地址定下来了）。
+
+use std::sync::Arc;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -25,7 +29,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode as TsClos
 use tokio_tungstenite::tungstenite::protocol::CloseFrame as TsCloseFrame;
 use tokio_tungstenite::tungstenite::Message as TsMessage;
 
-use pointer_core::env::DesktopEndpoint;
+use pointer_core::env::{DesktopEndpoint, Environment};
 
 use crate::{
     platform_session_user_id, require_conversation_access, require_platform_access,
@@ -53,6 +57,23 @@ pub(crate) struct SandboxDesktopActiveBody {
     conversation_id: String,
     #[serde(default)]
     active: bool,
+}
+
+/// `POST /api/sandbox/desktop/clipboard` 的请求体。
+///
+/// `text` 是**网页传上来的**内容，只当数据用：它经 stdin 进容器，不参与任何命令行拼接。
+#[derive(Deserialize)]
+pub(crate) struct SandboxClipboardBody {
+    #[serde(rename = "conversationId")]
+    conversation_id: String,
+    #[serde(default)]
+    text: String,
+}
+
+/// 剪贴板读取的返回体。
+#[derive(Serialize)]
+pub(crate) struct SandboxClipboardView {
+    text: String,
 }
 
 /// 端点查询的返回体（与桌面端 `get_sandbox_desktop` 同形）。
@@ -129,22 +150,77 @@ async fn resolve_desktop_endpoint(
     state: &ServerState,
     conversation_id: &str,
 ) -> Option<DesktopEndpoint> {
+    resolve_desktop_env(state, conversation_id)
+        .await?
+        .desktop_endpoint()
+}
+
+/// 按会话解析容器环境（只认已在跑的容器，不抢建沙箱）。
+///
+/// 容器名按**会话归属 uid** 算（登录用户共用一个容器），与 `bind_workspace_env`
+/// 同口径：会话行没有 uid（历史 / IM / webhook 建的会话）时退回请求身份。
+async fn resolve_desktop_env(
+    state: &ServerState,
+    conversation_id: &str,
+) -> Option<Arc<dyn Environment>> {
     let id = conversation_id.trim().to_string();
     if id.is_empty() {
         return None;
     }
-    // 容器名按**会话归属 uid** 算（登录用户共用一个容器），与 `bind_workspace_env`
-    // 同口径：会话行没有 uid（历史 / IM / webhook 建的会话）时退回请求身份。
     let user = stored_conversation_user_id(&id).unwrap_or_else(|| platform_session_user_id(state));
     // `docker inspect`（以及必要时收养容器）都是阻塞调用，别占 tokio worker。
     tokio::task::spawn_blocking(move || {
         let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(user.clone());
-        pointer_core::env::session_env::desktop_env_for_conversation(&id, &user)?
-            .desktop_endpoint()
+        pointer_core::env::session_env::desktop_env_for_conversation(&id, &user)
     })
     .await
     .ok()
     .flatten()
+}
+
+/// `POST /api/sandbox/desktop/clipboard`：把网页文本写进容器剪贴板。
+///
+/// RFB 剪贴板只有 Latin-1，中文经 `clipboardPasteFrom` 会变成 `?`；这里在容器内跑
+/// `xclip`，UTF-8 原样。文本走 stdin（见 `pointer_core::env::clipboard`）。
+pub(crate) async fn set_sandbox_clipboard(
+    State(state): State<ServerState>,
+    Json(body): Json<SandboxClipboardBody>,
+) -> Result<Response, ApiError> {
+    require_platform_access(&state)?;
+    require_conversation_access(&state, &body.conversation_id)?;
+    let Some(env) = resolve_desktop_env(&state, &body.conversation_id).await else {
+        return Ok(status_text(
+            StatusCode::NOT_FOUND,
+            "sandbox_desktop_unavailable",
+        ));
+    };
+    let text = body.text;
+    tokio::task::spawn_blocking(move || pointer_core::env::clipboard::write_clipboard(&*env, &text))
+        .await
+        .map_err(|err| ApiError(anyhow::anyhow!("sandbox clipboard write task failed: {err}")))??;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `GET /api/sandbox/desktop/clipboard?conversationId=…`：读容器剪贴板的 UTF-8 文本。
+///
+/// 空剪贴板返回 `{"text": ""}`——那是正常状态，不是错误。
+pub(crate) async fn get_sandbox_clipboard(
+    State(state): State<ServerState>,
+    Query(q): Query<SandboxDesktopQuery>,
+) -> Result<Response, ApiError> {
+    require_platform_access(&state)?;
+    require_conversation_access(&state, &q.conversation_id)?;
+    let Some(env) = resolve_desktop_env(&state, &q.conversation_id).await else {
+        return Ok(status_text(
+            StatusCode::NOT_FOUND,
+            "sandbox_desktop_unavailable",
+        ));
+    };
+    let text =
+        tokio::task::spawn_blocking(move || pointer_core::env::clipboard::read_clipboard(&*env))
+            .await
+            .map_err(|err| ApiError(anyhow::anyhow!("sandbox clipboard read task failed: {err}")))??;
+    Ok(Json(SandboxClipboardView { text }).into_response())
 }
 
 /// 把容器端点改写成浏览器可用的形态：ws 走同源代理，端口只留在服务端。
@@ -297,6 +373,8 @@ mod tests {
             "get_sandbox_desktop",
             "sandbox_desktop_ws",
             "set_sandbox_desktop_active",
+            "set_sandbox_clipboard",
+            "get_sandbox_clipboard",
         ] {
             let marker = format!("async fn {handler}(");
             let start = source

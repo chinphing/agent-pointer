@@ -233,6 +233,9 @@ export interface RuntimeApi {
     conversationId?: string
   ): Promise<{ url: string; wsUrl: string | null; password: string | null } | null>
   setSandboxDesktopActive(conversationId: string, active: boolean): Promise<void>
+  /** 容器剪贴板（UTF-8）：RFB 只支持 Latin-1，中文必须走这条。 */
+  getSandboxDesktopClipboard(conversationId: string): Promise<string>
+  setSandboxDesktopClipboard(conversationId: string, text: string): Promise<void>
   openSandboxDesktop(workspaceRoot: string, conversationId?: string): Promise<string | null>
   getWorkspaceGitStatus(workspaceRoot: string, conversationId?: string): Promise<GitStatusResponse>
   getWorkspaceGitDiff(
@@ -414,6 +417,8 @@ export const readWorkspaceFile = api.readWorkspaceFile
 export const deleteWorkspacePath = api.deleteWorkspacePath
 export const getSandboxDesktop = api.getSandboxDesktop
 export const setSandboxDesktopActive = api.setSandboxDesktopActive
+export const getSandboxDesktopClipboard = api.getSandboxDesktopClipboard
+export const setSandboxDesktopClipboard = api.setSandboxDesktopClipboard
 export const openSandboxDesktop = api.openSandboxDesktop
 export const getWorkspaceGitStatus = api.getWorkspaceGitStatus
 export const getWorkspaceGitDiff = api.getWorkspaceGitDiff

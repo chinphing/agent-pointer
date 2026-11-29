@@ -7,6 +7,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Run `body` with git bound to the host environment.
+///
+/// Local-tier entry points bind the host explicitly (git has no implicit
+/// environment); tests that drive the manager directly stand in for those entry
+/// points, so they bind the same way.
+pub(crate) fn with_host_git<T>(body: impl FnOnce() -> T) -> T {
+    super::git::with_git_env(crate::env::host_env(), body)
+}
+
 /// Run git with a throwaway identity and assert success.
 pub(crate) fn git(cwd: &Path, args: &[&str]) -> String {
     let output = Command::new("git")

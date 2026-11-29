@@ -31,8 +31,9 @@ pub(crate) fn allocate_worktree_root(root: &Path, repository_name: &OsStr) -> Re
     bail!("all managed worktree identifiers are in use")
 }
 
-pub(crate) fn remove_empty_bucket(checkout: &Path) {
-    if let Some(bucket) = checkout.parent() {
-        remove_empty_dir(bucket);
-    }
+pub(crate) fn remove_empty_bucket(checkout: &Path) -> Result<()> {
+    let Some(bucket) = checkout.parent() else {
+        return Ok(());
+    };
+    remove_empty_dir(bucket)
 }

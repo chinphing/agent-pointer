@@ -1546,11 +1546,11 @@ mod tests {
         let host_patterns = ["host_env(", "host_env_at(", "LocalEnv::new("];
         // 「确实要按宿主执行」的位置：每条都要写理由，并且必须仍然存在。
         //
-        // `worktree/git.rs` 的 `active_git_env()` 在**没有任何会话绑定**时回落
-        // `host_env()`：git 元数据本来就在宿主仓库上（`git_on_host()` 就是问这个）。
-        // 它同时出现在上面的 fs 白名单里，同一条理由。
+        // `worktree/session.rs` 是本地档位的入口：它在调用 worktree 管理器的
+        // 地方显式 `with_git_env(host_env(), …)`。git 助手本身不再构造任何环境
+        // （`worktree/git.rs` 只解析绑定，没有绑定时报错），所以白名单收窄到入口。
         let host_allowed: &[(&str, &str)] =
-            &[("worktree/git.rs", "git 元数据在宿主仓库上，不进入会话环境")];
+            &[("worktree/session.rs", "本地档位入口显式绑定宿主 git，无隐式回落")];
         let mut fs_hits: Vec<String> = Vec::new();
         let mut host_hits: Vec<String> = Vec::new();
         let mut seen_fs: Vec<String> = Vec::new();

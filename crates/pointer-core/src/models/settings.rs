@@ -2992,15 +2992,14 @@ pub struct EffectiveSettingsView {
 /// Omitted from pointer-server Web API responses for **non-admin** users so
 /// casual clients do not round-trip session-only debug state.
 ///
-/// **Local debug switches are deliberately absent from the list below.**
-/// `debugDumpLlmPrompts`, `rawContentViewEnabled` and `debugMenusEnabled` are
-/// per-machine debugging preferences, not platform configuration. Gating them
-/// on a platform-admin identity meant the standalone desktop app wrote them to
-/// disk correctly and then never read them back:
-/// `strip_debug_keys_from_settings_object` removed the key from the response,
-/// the settings dialog read `undefined`, and the toggle reopened as "off" every
-/// time. Observed: `user_settings.json` held `debugDumpLlmPrompts: true` while
-/// the dialog showed it disabled.
+/// **The debug switches below are admin-only and server-retained.** They are
+/// listed on purpose: a non-admin GET omits them (so the Web client never sees
+/// or edits debug state), and a non-admin PUT runs
+/// [`preserve_platform_debug_settings_in_user`] /
+/// [`preserve_platform_debug_settings_in_model`], which copies the stored value
+/// over the incoming one. Clients that render the settings page must therefore
+/// treat these keys as read-only for non-admins: absent on read, unchanged on
+/// write. Admins round-trip them normally.
 ///
 /// Scene tier maps (`agentModeLlm` / `mediaUnderstanding` / `computerTierLlm`),
 /// tool-round caps (`maxToolRounds` / `maxSubAgentToolRounds`) and the
@@ -3134,14 +3133,12 @@ pub fn preserve_platform_debug_settings_in_model(
 /// Re-apply the values that belong to the platform layer, so a non-admin PUT
 /// cannot overwrite them.
 ///
-/// **Local debug switches are deliberately absent.** `debug_dump_llm_prompts`,
-/// `raw_content_view_enabled` and `debug_menus_enabled` live on the user's own
-/// machine; they are not platform state and nobody else administers them.
-/// Keeping them here meant the desktop app accepted the toggle, then quietly
-/// restored the previous value from disk before writing — the switch snapped
-/// back on every save, no matter how many times it was flipped.
-/// `debug_save_computer_captures` was never listed, which is exactly why that
-/// one always worked.
+/// **The debug switches are admin-only, so they are kept.** `debug_dump_llm_prompts`,
+/// `raw_content_view_enabled`, `debug_menus_enabled`, `debug_save_computer_captures`
+/// and `terminal_env_overrides` are stripped from a non-admin GET, which means the
+/// incoming PUT carries serde defaults for them, not user intent — restoring the
+/// stored value is the whole point. Admins round-trip these fields and callers
+/// skip this helper for them.
 pub fn preserve_platform_debug_settings_in_user(
     incoming: &mut UserSettings,
     existing: &UserSettings,
@@ -5077,8 +5074,6 @@ mod effective_extra_body_tests {
     }
 
     #[test]
-    #[ignore = "产品回退待定：非管理员 GET 现在会剥掉本地调试开关（350d20ed），\
-                与 884631f3 的「本地调试开关对所有调用方往返」相反"]
     fn web_effective_settings_view_redacts_secrets_for_non_admin() {
         let mut platform = PlatformSettings::default();
         platform
@@ -5090,6 +5085,9 @@ mod effective_extra_body_tests {
         user.raw_content_view_enabled = true;
         user.debug_dump_llm_prompts = true;
         user.debug_menus_enabled = true;
+        user.debug_save_computer_captures = true;
+        user.terminal_env_overrides
+            .insert("OPENAI_BASE_URL".into(), "http://localhost".into());
         let merged = merge_user_platform(&user, &platform);
         let view = EffectiveSettingsView {
             user,
@@ -5102,12 +5100,14 @@ mod effective_extra_body_tests {
         assert!(!json.contains("secret-auth"));
         assert!(!json.contains("sk-live-secret"));
         assert!(!json.contains("oss-secret"));
-        // Local debug switches round-trip for every caller, admin or not: they
-        // are per-machine preferences, and stripping them made the desktop app
-        // save a value it could never read back.
-        assert!(json.contains("rawContentViewEnabled"));
-        assert!(json.contains("debugDumpLlmPrompts"));
-        assert!(json.contains("debugMenusEnabled"));
+        // Admin-only debug switches: a non-admin GET omits them entirely, and the
+        // matching PUT restores the stored values (350d20ed). Seeing them here
+        // would mean the Web client can read debug state it cannot write.
+        assert!(!json.contains("rawContentViewEnabled"), "{json}");
+        assert!(!json.contains("debugDumpLlmPrompts"), "{json}");
+        assert!(!json.contains("debugMenusEnabled"), "{json}");
+        assert!(!json.contains("debugSaveComputerCaptures"), "{json}");
+        assert!(!json.contains("terminalEnvOverrides"), "{json}");
         assert!(json.contains("\"apiKey\":\"****\""));
     }
 
@@ -5210,30 +5210,35 @@ mod effective_extra_body_tests {
         );
     }
 
-    /// The debug classification itself: these keys must not be in the strip list,
-    /// while the genuinely debug-only ones must stay there.
-    ///
-    /// Local switches (`debugMenusEnabled`, `rawContentViewEnabled`,
-    /// `debugDumpLlmPrompts`) are **not** platform state — they belong to the
-    /// machine, so they must round-trip regardless of platform admin status.
+    /// The debug classification itself: the delegation caps are user preferences
+    /// and must never be stripped, while the admin-only debug switches must be.
     #[test]
-    #[ignore = "产品回退待定：350d20ed 把三个本地调试开关重新加进 DEBUG_WEB_SETTINGS_JSON_KEYS，\
-                与同文件文档注释「deliberately absent from the list below」相反；本用例断言的是 \
-                884631f3 的契约，修产品前先跳过"]
     fn delegation_caps_are_not_classified_as_debug_keys() {
         assert!(!DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"maxSubAgentSpawnDepth"));
         assert!(!DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"maxChildrenPerAgent"));
-        assert!(!DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"debugMenusEnabled"));
-        assert!(!DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"rawContentViewEnabled"));
-        assert!(!DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"debugDumpLlmPrompts"));
+        // Admin-only since 350d20ed: stripped from a non-admin GET, and restored
+        // from the stored user settings on a non-admin PUT.
+        assert!(DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"debugMenusEnabled"));
+        assert!(DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"rawContentViewEnabled"));
+        assert!(DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"debugDumpLlmPrompts"));
+        assert!(DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"debugSaveComputerCaptures"));
+        assert!(DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"terminalEnvOverrides"));
     }
 
+    /// Non-admin PUT: the admin-only debug switches keep the stored value (they
+    /// were stripped from GET, so the incoming field is a serde default, not
+    /// user intent), while the user's own scene tier maps still take the
+    /// incoming value.
     #[test]
-    #[ignore = "产品回退待定：preserve_platform_debug_settings_in_user 又恢复 existing 的三个本地调试开关\
-                （350d20ed），与 884631f3 的修复相反"]
-    fn preserve_user_debug_keeps_incoming_scene_tier_maps() {
+    fn preserve_user_debug_keeps_stored_switches_but_incoming_scene_tier_maps() {
         let mut existing = UserSettings::default();
         existing.debug_menus_enabled = true;
+        existing.raw_content_view_enabled = true;
+        existing.debug_dump_llm_prompts = true;
+        existing.debug_save_computer_captures = true;
+        existing
+            .terminal_env_overrides
+            .insert("OPENAI_BASE_URL".into(), "http://stored".into());
         existing.agent_mode_llm.insert(
             "general".into(),
             [(
@@ -5284,18 +5289,25 @@ mod effective_extra_body_tests {
         );
 
         preserve_platform_debug_settings_in_user(&mut incoming, &existing);
-        // Local debug switches are the user's own: `incoming` wins, even for a
-        // non-admin PUT. Restoring `existing` here is what made the settings
-        // toggle snap back to its previous value after every save.
-        assert!(!incoming.debug_menus_enabled);
+        // Admin-only switches: the incoming PUT cannot change them, so the stored
+        // values win (they were absent from the non-admin GET).
+        assert!(incoming.debug_menus_enabled);
+        assert!(incoming.raw_content_view_enabled);
+        assert!(incoming.debug_dump_llm_prompts);
+        assert!(incoming.debug_save_computer_captures);
+        assert_eq!(
+            incoming.terminal_env_overrides.get("OPENAI_BASE_URL"),
+            Some(&"http://stored".to_string())
+        );
+        // Scene tier maps are user preferences: the incoming value wins.
         let general = incoming.agent_mode_llm.get("general").expect("general");
         assert_eq!(general["fast"].model, "custom-fast");
         assert_eq!(general["standard"].model, "custom-standard");
     }
 
+    /// Non-admin GET keeps the user's scene tier maps but not the admin-only
+    /// debug switches: only the switches are stripped.
     #[test]
-    #[ignore = "产品回退待定：非管理员 GET 现在会剥掉 debugMenusEnabled（350d20ed），\
-                与 884631f3 的「本地调试开关对所有调用方往返」相反"]
     fn web_effective_settings_view_keeps_scene_tier_maps_for_non_admin() {
         let platform = PlatformSettings::default();
         let mut user = UserSettings::default();
@@ -5326,7 +5338,8 @@ mod effective_extra_body_tests {
         let json = serde_json::to_string(&WebEffectiveSettingsView(view)).unwrap();
         assert!(json.contains("custom-fast"));
         assert!(json.contains("agentModeLlm"));
-        assert!(json.contains("debugMenusEnabled"));
+        // The admin-only switch is stripped for non-admins; the tier map survives.
+        assert!(!json.contains("debugMenusEnabled"), "{json}");
     }
 
     #[test]

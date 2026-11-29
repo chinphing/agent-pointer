@@ -60,7 +60,7 @@ pub(crate) fn bind_thread(checkout: &Path, thread_id: &str) -> Result<()> {
         owner_thread_id: thread_id.to_owned(),
     };
     let bytes = serde_json::to_vec(&record)?;
-    if !super::git::git_on_host() {
+    if !super::git::git_on_host()? {
         super::git::write_bytes(&path, &bytes)?;
         return Ok(());
     }
@@ -96,40 +96,44 @@ fn metadata_path(checkout: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worktree::test_support::init_repo;
+    use crate::worktree::test_support::{init_repo, with_host_git};
 
     #[test]
     fn bind_is_idempotent_and_rejects_another_owner() {
-        let (temp, repo) = init_repo();
-        let manager = crate::worktree::WorktreeManager::with_root(temp.path().join("wt"));
-        let created = manager
-            .create(&crate::worktree::CreateWorktree {
-                source_cwd: repo.clone(),
-                base: None,
-            })
-            .unwrap();
+        with_host_git(|| {
+            let (temp, repo) = init_repo();
+            let manager = crate::worktree::WorktreeManager::with_root(temp.path().join("wt"));
+            let created = manager
+                .create(&crate::worktree::CreateWorktree {
+                    source_cwd: repo.clone(),
+                    base: None,
+                })
+                .unwrap();
 
-        manager.bind_thread(&created.root, "conv-a").unwrap();
-        manager.bind_thread(&created.root, "conv-a").unwrap();
-        assert_eq!(
-            manager.owner(&created.root).unwrap().as_deref(),
-            Some("conv-a")
-        );
-        assert!(manager.bind_thread(&created.root, "conv-b").is_err());
-        assert!(manager.bind_thread(&created.root, "  ").is_err());
+            manager.bind_thread(&created.root, "conv-a").unwrap();
+            manager.bind_thread(&created.root, "conv-a").unwrap();
+            assert_eq!(
+                manager.owner(&created.root).unwrap().as_deref(),
+                Some("conv-a")
+            );
+            assert!(manager.bind_thread(&created.root, "conv-b").is_err());
+            assert!(manager.bind_thread(&created.root, "  ").is_err());
+        });
     }
 
     #[test]
     fn owner_record_lives_outside_the_worktree() {
-        let (temp, repo) = init_repo();
-        let manager = crate::worktree::WorktreeManager::with_root(temp.path().join("wt"));
-        let created = manager
-            .create(&crate::worktree::CreateWorktree {
-                source_cwd: repo,
-                base: None,
-            })
-            .unwrap();
-        manager.bind_thread(&created.root, "conv-a").unwrap();
-        assert!(!created.root.join(OWNER_FILENAME).exists());
+        with_host_git(|| {
+            let (temp, repo) = init_repo();
+            let manager = crate::worktree::WorktreeManager::with_root(temp.path().join("wt"));
+            let created = manager
+                .create(&crate::worktree::CreateWorktree {
+                    source_cwd: repo,
+                    base: None,
+                })
+                .unwrap();
+            manager.bind_thread(&created.root, "conv-a").unwrap();
+            assert!(!created.root.join(OWNER_FILENAME).exists());
+        });
     }
 }

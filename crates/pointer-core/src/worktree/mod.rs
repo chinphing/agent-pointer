@@ -149,7 +149,8 @@ impl WorktreeManager {
             OsStr::new(head_sha.as_str()),
         ];
         if let Err(error) = git_output(&source_root, GitOperation::WorkingTree, args) {
-            remove_empty_bucket(&root);
+            // Best effort: the bucket we just allocated may still be empty.
+            let _ = remove_empty_bucket(&root);
             return Err(error).context("cannot create managed worktree");
         }
 
@@ -191,7 +192,7 @@ impl WorktreeManager {
         }
 
         let cwd = root.join(&relative_cwd);
-        if !is_safe_worktree_cwd(&root, &cwd) {
+        if !is_safe_worktree_cwd(&root, &cwd)? {
             remove_worktree(&source_root, &root)
                 .context("cannot roll back a worktree missing its working directory")?;
             bail!(
@@ -241,14 +242,14 @@ impl WorktreeManager {
                 continue;
             };
             // Reject aliases: both the checkout and its bucket must be real directories.
-            if !path_is_dir(bucket) {
+            if !path_is_dir(bucket)? {
                 continue;
             }
             let canonical_root = canonicalize_path_or_original(&root);
             if !has_managed_layout(&managed_root, &canonical_root) {
                 continue;
             }
-            let linked_git_file = path_is_file(&canonical_root.join(".git"));
+            let linked_git_file = path_is_file(&canonical_root.join(".git"))?;
             if !linked_git_file {
                 continue;
             }
@@ -258,7 +259,7 @@ impl WorktreeManager {
                 continue;
             }
             let cwd = canonical_root.join(&relative_cwd);
-            if !is_safe_worktree_cwd(&canonical_root, &cwd) {
+            if !is_safe_worktree_cwd(&canonical_root, &cwd)? {
                 continue;
             }
             let Some(head_sha) = head_sha else {
@@ -334,7 +335,7 @@ impl WorktreeManager {
                 checkout.root.as_os_str(),
             ],
         )?;
-        remove_empty_bucket(&checkout.root);
+        remove_empty_bucket(&checkout.root)?;
         Ok(())
     }
 
@@ -465,15 +466,20 @@ fn remove_worktree(source_root: &Path, root: &Path) -> Result<()> {
             root.as_os_str(),
         ],
     );
-    remove_empty_bucket(root);
+    if result.is_ok() {
+        remove_empty_bucket(root)?;
+    }
     result.map(|_| ())
 }
 
-fn is_safe_worktree_cwd(root: &Path, cwd: &Path) -> bool {
+fn is_safe_worktree_cwd(root: &Path, cwd: &Path) -> Result<bool> {
     let Ok(root) = canonicalize_path(root) else {
-        return false;
+        return Ok(false);
     };
-    canonicalize_path(cwd).is_ok_and(|resolved| path_is_dir(&resolved) && resolved.starts_with(&root))
+    let Ok(resolved) = canonicalize_path(cwd) else {
+        return Ok(false);
+    };
+    Ok(path_is_dir(&resolved)? && resolved.starts_with(&root))
 }
 
 fn modified_at(path: &Path) -> std::time::SystemTime {
@@ -515,7 +521,7 @@ fn parse_worktree_list(stdout: &[u8]) -> Vec<(PathBuf, Option<String>, Option<St
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{commit_file, git, init_repo};
+    use super::test_support::{commit_file, git, init_repo, with_host_git};
     use super::*;
 
     fn manager(temp: &tempfile::TempDir) -> WorktreeManager {
@@ -524,222 +530,247 @@ mod tests {
 
     #[test]
     fn create_makes_a_detached_checkout_under_the_managed_root() {
-        let (temp, repo) = init_repo();
-        let manager = manager(&temp);
-        let created = manager
-            .create(&CreateWorktree {
-                source_cwd: repo.clone(),
-                base: None,
-            })
-            .unwrap();
-
-        assert!(created.cwd.is_dir());
-        assert!(created.root.join(".git").is_file());
-        // Reported paths are canonical (macOS temp dirs resolve through /private).
-        assert!(created
-            .root
-            .starts_with(fs::canonicalize(temp.path().join("managed")).unwrap()));
-        assert_eq!(created.branch, None);
-        // Detached HEAD: the new tree must not occupy a branch.
-        assert_eq!(
-            git(&created.root, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
-            "HEAD"
-        );
-        assert_eq!(created.head_sha, git(&repo, &["rev-parse", "HEAD"]).trim());
-        assert!(created.root.join("README.md").is_file());
-    }
-
-    #[test]
-    fn create_defaults_to_the_current_head_not_the_default_branch() {
-        let (temp, repo) = init_repo();
-        commit_file(&repo, "second.txt", "second", "second commit");
-        let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
-
-        let manager = manager(&temp);
-        let created = manager
-            .create(&CreateWorktree {
-                source_cwd: repo,
-                base: None,
-            })
-            .unwrap();
-        assert_eq!(created.head_sha, head);
-        assert!(created.root.join("second.txt").is_file());
-    }
-
-    #[test]
-    fn create_mirrors_the_source_subdirectory() {
-        let (temp, repo) = init_repo();
-        let sub = repo.join("crates").join("app");
-        fs::create_dir_all(&sub).unwrap();
-        commit_file(&repo, "crates/app/main.rs", "fn main() {}", "add subdir");
-
-        let manager = manager(&temp);
-        let created = manager
-            .create(&CreateWorktree {
-                source_cwd: sub.clone(),
-                base: None,
-            })
-            .unwrap();
-        assert_eq!(created.cwd, created.root.join("crates").join("app"));
-        assert!(created.cwd.is_dir());
-    }
-
-    #[test]
-    fn create_rejects_a_non_repository_path() {
-        let temp = tempfile::tempdir().unwrap();
-        let plain = temp.path().join("plain");
-        fs::create_dir_all(&plain).unwrap();
-        let manager = manager(&temp);
-        assert!(manager
-            .create(&CreateWorktree {
-                source_cwd: plain,
-                base: None,
-            })
-            .is_err());
-    }
-
-    #[test]
-    fn create_rejects_an_unknown_base() {
-        let (temp, repo) = init_repo();
-        let manager = manager(&temp);
-        assert!(manager
-            .create(&CreateWorktree {
-                source_cwd: repo,
-                base: Some("no-such-ref".to_owned()),
-            })
-            .is_err());
-    }
-
-    #[test]
-    fn list_reports_only_managed_checkouts() {
-        let (temp, repo) = init_repo();
-        let manager = manager(&temp);
-        let created = manager
-            .create(&CreateWorktree {
-                source_cwd: repo.clone(),
-                base: None,
-            })
-            .unwrap();
-
-        // A hand-made worktree outside the managed root must stay invisible.
-        let manual = temp.path().join("manual");
-        git(
-            &repo,
-            &["worktree", "add", "--detach", manual.to_str().unwrap(), "HEAD"],
-        );
-
-        let listed = manager.list(&repo).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].root, created.root);
-        assert_eq!(listed[0].cwd, created.cwd);
-    }
-
-    #[test]
-    fn remove_refuses_uncommitted_changes_then_succeeds_when_clean() {
-        let (temp, repo) = init_repo();
-        let manager = manager(&temp);
-        let created = manager
-            .create(&CreateWorktree {
-                source_cwd: repo.clone(),
-                base: None,
-            })
-            .unwrap();
-
-        fs::write(created.root.join("README.md"), "dirty").unwrap();
-        assert!(manager.remove(&repo, &created.root).is_err());
-
-        git(&created.root, &["checkout", "--", "README.md"]);
-        manager.remove(&repo, &created.root).unwrap();
-        assert!(!created.root.exists());
-    }
-
-    #[test]
-    fn remove_refuses_a_worktree_with_ignored_files() {
-        let (temp, repo) = init_repo();
-        let manager = manager(&temp);
-        let created = manager
-            .create(&CreateWorktree {
-                source_cwd: repo.clone(),
-                base: None,
-            })
-            .unwrap();
-
-        fs::write(created.root.join(".gitignore"), "node_modules/\n").unwrap();
-        fs::create_dir_all(created.root.join("node_modules")).unwrap();
-        fs::write(created.root.join("node_modules/dep.js"), "x").unwrap();
-        git(&created.root, &["add", ".gitignore"]);
-        git(&created.root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "ignore"]);
-        assert!(manager.remove(&repo, &created.root).is_err());
-    }
-
-    #[test]
-    fn prune_keeps_the_newest_and_preserves_live_owners() {
-        let (temp, repo) = init_repo();
-        let manager = manager(&temp);
-        let mut created = Vec::new();
-        for index in 0..3 {
-            let checkout = manager
+        with_host_git(|| {
+            let (temp, repo) = init_repo();
+            let manager = manager(&temp);
+            let created = manager
                 .create(&CreateWorktree {
                     source_cwd: repo.clone(),
                     base: None,
                 })
                 .unwrap();
-            manager
-                .bind_thread(&checkout.root, &format!("conv-{index}"))
-                .unwrap();
-            created.push(checkout);
-            // Make mtimes strictly increasing so "newest" is deterministic.
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
 
-        let oldest = created[0].root.clone();
-        let middle = created[1].root.clone();
-        let report = manager
-            .prune(&repo, 1, |owner| owner == "conv-0")
-            .unwrap();
-        assert!(oldest.exists(), "live owner must survive pruning");
-        assert!(report.skipped.contains(&oldest));
-        assert!(!middle.exists(), "unowned-but-old checkout should be pruned");
+            assert!(created.cwd.is_dir());
+            assert!(created.root.join(".git").is_file());
+            // Reported paths are canonical (macOS temp dirs resolve through /private).
+            assert!(created
+                .root
+                .starts_with(fs::canonicalize(temp.path().join("managed")).unwrap()));
+            assert_eq!(created.branch, None);
+            // Detached HEAD: the new tree must not occupy a branch.
+            assert_eq!(
+                git(&created.root, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+                "HEAD"
+            );
+            assert_eq!(created.head_sha, git(&repo, &["rev-parse", "HEAD"]).trim());
+            assert!(created.root.join("README.md").is_file());
+        });
+    }
+
+    #[test]
+    fn create_defaults_to_the_current_head_not_the_default_branch() {
+        with_host_git(|| {
+            let (temp, repo) = init_repo();
+            commit_file(&repo, "second.txt", "second", "second commit");
+            let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+            let manager = manager(&temp);
+            let created = manager
+                .create(&CreateWorktree {
+                    source_cwd: repo,
+                    base: None,
+                })
+                .unwrap();
+            assert_eq!(created.head_sha, head);
+            assert!(created.root.join("second.txt").is_file());
+        });
+    }
+
+    #[test]
+    fn create_mirrors_the_source_subdirectory() {
+        with_host_git(|| {
+            let (temp, repo) = init_repo();
+            let sub = repo.join("crates").join("app");
+            fs::create_dir_all(&sub).unwrap();
+            commit_file(&repo, "crates/app/main.rs", "fn main() {}", "add subdir");
+
+            let manager = manager(&temp);
+            let created = manager
+                .create(&CreateWorktree {
+                    source_cwd: sub.clone(),
+                    base: None,
+                })
+                .unwrap();
+            assert_eq!(created.cwd, created.root.join("crates").join("app"));
+            assert!(created.cwd.is_dir());
+        });
+    }
+
+    #[test]
+    fn create_rejects_a_non_repository_path() {
+        with_host_git(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let plain = temp.path().join("plain");
+            fs::create_dir_all(&plain).unwrap();
+            let manager = manager(&temp);
+            assert!(manager
+                .create(&CreateWorktree {
+                    source_cwd: plain,
+                    base: None,
+                })
+                .is_err());
+        });
+    }
+
+    #[test]
+    fn create_rejects_an_unknown_base() {
+        with_host_git(|| {
+            let (temp, repo) = init_repo();
+            let manager = manager(&temp);
+            assert!(manager
+                .create(&CreateWorktree {
+                    source_cwd: repo,
+                    base: Some("no-such-ref".to_owned()),
+                })
+                .is_err());
+        });
+    }
+
+    #[test]
+    fn list_reports_only_managed_checkouts() {
+        with_host_git(|| {
+            let (temp, repo) = init_repo();
+            let manager = manager(&temp);
+            let created = manager
+                .create(&CreateWorktree {
+                    source_cwd: repo.clone(),
+                    base: None,
+                })
+                .unwrap();
+
+            // A hand-made worktree outside the managed root must stay invisible.
+            let manual = temp.path().join("manual");
+            git(
+                &repo,
+                &["worktree", "add", "--detach", manual.to_str().unwrap(), "HEAD"],
+            );
+
+            let listed = manager.list(&repo).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].root, created.root);
+            assert_eq!(listed[0].cwd, created.cwd);
+        });
+    }
+
+    #[test]
+    fn remove_refuses_uncommitted_changes_then_succeeds_when_clean() {
+        with_host_git(|| {
+            let (temp, repo) = init_repo();
+            let manager = manager(&temp);
+            let created = manager
+                .create(&CreateWorktree {
+                    source_cwd: repo.clone(),
+                    base: None,
+                })
+                .unwrap();
+
+            fs::write(created.root.join("README.md"), "dirty").unwrap();
+            assert!(manager.remove(&repo, &created.root).is_err());
+
+            git(&created.root, &["checkout", "--", "README.md"]);
+            manager.remove(&repo, &created.root).unwrap();
+            assert!(!created.root.exists());
+        });
+    }
+
+    #[test]
+    fn remove_refuses_a_worktree_with_ignored_files() {
+        with_host_git(|| {
+            let (temp, repo) = init_repo();
+            let manager = manager(&temp);
+            let created = manager
+                .create(&CreateWorktree {
+                    source_cwd: repo.clone(),
+                    base: None,
+                })
+                .unwrap();
+
+            fs::write(created.root.join(".gitignore"), "node_modules/\n").unwrap();
+            fs::create_dir_all(created.root.join("node_modules")).unwrap();
+            fs::write(created.root.join("node_modules/dep.js"), "x").unwrap();
+            git(&created.root, &["add", ".gitignore"]);
+            git(
+                &created.root,
+                &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "ignore"],
+            );
+            assert!(manager.remove(&repo, &created.root).is_err());
+        });
+    }
+
+    #[test]
+    fn prune_keeps_the_newest_and_preserves_live_owners() {
+        with_host_git(|| {
+            let (temp, repo) = init_repo();
+            let manager = manager(&temp);
+            let mut created = Vec::new();
+            for index in 0..3 {
+                let checkout = manager
+                    .create(&CreateWorktree {
+                        source_cwd: repo.clone(),
+                        base: None,
+                    })
+                    .unwrap();
+                manager
+                    .bind_thread(&checkout.root, &format!("conv-{index}"))
+                    .unwrap();
+                created.push(checkout);
+                // Make mtimes strictly increasing so "newest" is deterministic.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+
+            let oldest = created[0].root.clone();
+            let middle = created[1].root.clone();
+            let report = manager
+                .prune(&repo, 1, |owner| owner == "conv-0")
+                .unwrap();
+            assert!(oldest.exists(), "live owner must survive pruning");
+            assert!(report.skipped.contains(&oldest));
+            assert!(!middle.exists(), "unowned-but-old checkout should be pruned");
+        });
     }
 
     #[test]
     fn inspect_detects_a_linked_worktree_and_ignores_the_main_checkout() {
-        let (temp, repo) = init_repo();
-        let manager = manager(&temp);
-        let created = manager
-            .create(&CreateWorktree {
-                source_cwd: repo.clone(),
-                base: None,
-            })
-            .unwrap();
+        with_host_git(|| {
+            let (temp, repo) = init_repo();
+            let manager = manager(&temp);
+            let created = manager
+                .create(&CreateWorktree {
+                    source_cwd: repo.clone(),
+                    base: None,
+                })
+                .unwrap();
 
-        assert!(inspect(&repo).unwrap().is_none());
-        let info = inspect_with_root(&created.cwd, Some(&temp.path().join("managed")))
-            .unwrap()
-            .unwrap();
-        assert_eq!(info.root, created.root);
-        assert!(info.detached);
-        assert_eq!(info.head_sha, created.head_sha);
-        assert!(info.managed);
-        // Without the managed root the checkout is still recognized, just not ours.
-        assert!(!inspect(&created.cwd).unwrap().unwrap().managed);
-        assert_eq!(
-            fs::canonicalize(&info.source_root).unwrap(),
-            fs::canonicalize(&repo).unwrap()
-        );
+            assert!(inspect(&repo).unwrap().is_none());
+            let info = inspect_with_root(&created.cwd, Some(&temp.path().join("managed")))
+                .unwrap()
+                .unwrap();
+            assert_eq!(info.root, created.root);
+            assert!(info.detached);
+            assert_eq!(info.head_sha, created.head_sha);
+            assert!(info.managed);
+            // Without the managed root the checkout is still recognized, just not ours.
+            assert!(!inspect(&created.cwd).unwrap().unwrap().managed);
+            assert_eq!(
+                fs::canonicalize(&info.source_root).unwrap(),
+                fs::canonicalize(&repo).unwrap()
+            );
+        });
     }
 
     #[test]
     fn is_managed_path_matches_only_the_managed_root() {
-        let (temp, repo) = init_repo();
-        let manager = manager(&temp);
-        let created = manager
-            .create(&CreateWorktree {
-                source_cwd: repo.clone(),
-                base: None,
-            })
-            .unwrap();
-        assert!(manager.is_managed_path(&created.root));
-        assert!(!manager.is_managed_path(&repo));
+        with_host_git(|| {
+            let (temp, repo) = init_repo();
+            let manager = manager(&temp);
+            let created = manager
+                .create(&CreateWorktree {
+                    source_cwd: repo.clone(),
+                    base: None,
+                })
+                .unwrap();
+            assert!(manager.is_managed_path(&created.root));
+            assert!(!manager.is_managed_path(&repo));
+        });
     }
 }

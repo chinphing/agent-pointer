@@ -1940,13 +1940,15 @@ mod tests {
 
         let (repo_temp, repo) = crate::worktree::test_support::init_repo();
         let manager = crate::worktree::WorktreeManager::for_app().unwrap();
-        let created = crate::worktree::session::create_with_manager(
-            &manager,
-            "c1",
-            repo.to_str().unwrap(),
-            None,
-            |_| false,
-        )
+        let created = crate::worktree::test_support::with_host_git(|| {
+            crate::worktree::session::create_with_manager(
+                &manager,
+                "c1",
+                repo.to_str().unwrap(),
+                None,
+                |_| false,
+            )
+        })
         .unwrap();
 
         let dir = TempDir::new().unwrap();
@@ -1971,13 +1973,15 @@ mod tests {
 
         let (repo_temp, repo) = crate::worktree::test_support::init_repo();
         let manager = crate::worktree::WorktreeManager::for_app().unwrap();
-        let created = crate::worktree::session::create_with_manager(
-            &manager,
-            "c1",
-            repo.to_str().unwrap(),
-            None,
-            |_| false,
-        )
+        let created = crate::worktree::test_support::with_host_git(|| {
+            crate::worktree::session::create_with_manager(
+                &manager,
+                "c1",
+                repo.to_str().unwrap(),
+                None,
+                |_| false,
+            )
+        })
         .unwrap();
         std::fs::write(created.root.join("README.md"), "dirty").unwrap();
 

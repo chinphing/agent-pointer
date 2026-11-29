@@ -267,25 +267,63 @@ export async function deleteWorkspacePath(
   )
 }
 
-export async function getSandboxDesktop(
-  _workspaceRoot: string,
-  _conversationId?: string
-): Promise<{ url: string; wsUrl: string | null; password: string | null } | null> {
-  // 浏览器端没有容器桌面，直接返回 null。
-  return null
+/**
+ * 把服务端给的同源代理路径转成浏览器可连的绝对 ws(s) 地址。
+ *
+ * 同源部署（`WEB_API_BASE` 为空）时直接返回相对路径：`WebSocket` 构造函数会按
+ * 文档 base 解析，noVNC 也接受相对地址。跨源开发（`VITE_WEB_API_BASE`）才需要
+ * 拼上 API 源并把 http(s) 换成 ws(s)。
+ */
+function sandboxDesktopWsUrl(path: string): string {
+  if (!WEB_API_BASE) return path
+  const base = WEB_API_BASE.endsWith('/') ? WEB_API_BASE : `${WEB_API_BASE}/`
+  const url = new URL(path.replace(/^\//, ''), base)
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  return url.toString()
 }
 
+/**
+ * 容器桌面端点。容器端口只发布在宿主 `127.0.0.1`，浏览器连不上，所以网页端拿到的
+ * `wsUrl` 是服务端代理路径（同源、按 cookie 会话鉴权），`url` 留空（没有系统屏幕共享退路）。
+ * 没有容器 / 非 desktop 档位 / 镜像没有 websockify → `null`（不出「桌面」标签）。
+ */
+export async function getSandboxDesktop(
+  _workspaceRoot: string,
+  conversationId?: string
+): Promise<{ url: string; wsUrl: string | null; password: string | null } | null> {
+  const id = conversationId?.trim()
+  if (!id) return null
+  const res = await request<{
+    url: string
+    wsUrl: string | null
+    password: string | null
+  } | null>(`/api/sandbox/desktop?conversationId=${encodeURIComponent(id)}`)
+  if (!res) return null
+  return {
+    url: res.url ?? '',
+    wsUrl: res.wsUrl ? sandboxDesktopWsUrl(res.wsUrl) : null,
+    password: res.password ?? null
+  }
+}
+
+/** 接管页打开/关闭时 pin 住容器，避免 30 分钟空闲回收在用户看着画面时把容器收掉。 */
 export async function setSandboxDesktopActive(
-  _conversationId: string,
-  _active: boolean
+  conversationId: string,
+  active: boolean
 ): Promise<void> {
-  // 浏览器端没有容器沙箱，pin 无意义。
+  const id = conversationId.trim()
+  if (!id) return
+  await request('/api/sandbox/desktop/active', {
+    method: 'POST',
+    body: JSON.stringify({ conversationId: id, active })
+  })
 }
 
 export async function openSandboxDesktop(
   _workspaceRoot: string,
   _conversationId?: string
 ): Promise<string | null> {
+  // 浏览器端没有「系统屏幕共享」这条退路（那需要直连宿主端口）。
   return null
 }
 

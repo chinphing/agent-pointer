@@ -282,23 +282,14 @@ pub struct SandboxDesktop {
 /// 不能复用 `panel_binding`——它在 docker 后端故意返回宿主环境（面板读文件要的是同一份
 /// bind mount），而桌面必须拿到容器本身。
 ///
-/// 两步：
-/// 1. `env_for_conversation_peek` —— 只查不刷新活跃时间。面板每隔几秒轮询一次，
-///    用普通查询会把 `last_used` 一直顶到"刚用过"，30 分钟空闲回收永远不触发。
-/// 2. 缓存空（应用重启过）→ 收养已在跑的容器，避免"容器还在、按钮却没了"。
+/// 解析规则（peek 不刷活跃时间 → 缓存空再收养已在跑的容器）与网页端共用
+/// `pointer_core::env::session_env::desktop_env_for_conversation`，不要在这里复制一份。
+/// 桌面端本地模式没有会话 uid 概念，传空串（容器按会话命名）。
 fn desktop_env(
     conversation_id: Option<&str>,
 ) -> Option<std::sync::Arc<dyn pointer_core::env::Environment>> {
     let id = conversation_id.map(str::trim).filter(|id| !id.is_empty())?;
-    if let Some(env) = pointer_core::env::session_env::env_for_conversation_peek(id) {
-        return Some(env);
-    }
-    let cfg = pointer_core::env::provider::ProviderConfig::from_env().ok()?;
-    let resolved = cfg.resolve(None).ok()?;
-    if resolved.backend != pointer_core::env::provider::Backend::Docker {
-        return None;
-    }
-    pointer_core::env::session_env::adopt_docker_env(&cfg, id, "", None)
+    pointer_core::env::session_env::desktop_env_for_conversation(id, "")
 }
 
 /// 接管页打开/关闭时调用：pin 住容器，避免正在接管时被空闲回收掉。

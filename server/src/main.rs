@@ -44,6 +44,7 @@ mod captcha;
 mod captcha_glyphs;
 mod channels;
 mod client_ip;
+mod sandbox_desktop;
 mod web_session;
 
 use web_session::WebSessionStore;
@@ -861,6 +862,19 @@ async fn run() -> anyhow::Result<()> {
             get(stream_workspace_file_media),
         )
         .route("/api/workspace/path", delete(delete_workspace_path))
+        // 容器桌面：端点查询 + 同源 WebSocket 代理（容器端口只在服务端出现）。
+        .route(
+            "/api/sandbox/desktop",
+            get(sandbox_desktop::get_sandbox_desktop),
+        )
+        .route(
+            "/api/sandbox/desktop/ws",
+            get(sandbox_desktop::sandbox_desktop_ws),
+        )
+        .route(
+            "/api/sandbox/desktop/active",
+            post(sandbox_desktop::set_sandbox_desktop_active),
+        )
         .route("/api/workspace/git/status", get(get_workspace_git_status))
         .route("/api/workspace/git/diff", get(get_workspace_git_diff))
         .route("/api/workspace/turn-file-diff", get(get_turn_file_diff))
@@ -2310,13 +2324,13 @@ fn require_allowed_platform_user(state: &ServerState) -> Result<(), ApiError> {
     })
 }
 
-fn require_platform_access(state: &ServerState) -> Result<(), ApiError> {
+pub(crate) fn require_platform_access(state: &ServerState) -> Result<(), ApiError> {
     require_platform_login(state)?;
     require_allowed_platform_user(state)
 }
 
 /// Current browser session user id (SSO `sub` / OAuth id / `local-admin`), or empty.
-fn platform_session_user_id(state: &ServerState) -> String {
+pub(crate) fn platform_session_user_id(state: &ServerState) -> String {
     state
         .core
         .active_platform_auth()
@@ -2332,7 +2346,10 @@ fn platform_session_user_id(state: &ServerState) -> String {
 /// 就能以 A 的身份跑完整个回合。
 ///
 /// 规则见 [`conversation_access_decision`]；这里只负责取「会话行 uid」和「请求身份」。
-fn require_conversation_access(state: &ServerState, conversation_id: &str) -> Result<(), ApiError> {
+pub(crate) fn require_conversation_access(
+    state: &ServerState,
+    conversation_id: &str,
+) -> Result<(), ApiError> {
     let conversation_id = conversation_id.trim();
     if conversation_id.is_empty() {
         return Ok(());
@@ -2347,7 +2364,7 @@ fn require_conversation_access(state: &ServerState, conversation_id: &str) -> Re
 }
 
 /// 会话行 uid；没有这一行或读库失败都返回 `None`（等价于「归属为空」）。
-fn stored_conversation_user_id(conversation_id: &str) -> Option<String> {
+pub(crate) fn stored_conversation_user_id(conversation_id: &str) -> Option<String> {
     match pointer_core::conversation_store::global_store()
         .and_then(|store| store.session_user_id(conversation_id))
     {

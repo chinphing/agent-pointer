@@ -1312,6 +1312,36 @@ pub fn adopt_docker_env(
     Some(env as Arc<dyn Environment>)
 }
 
+/// 桌面接管入口的环境解析：只认**已经存在**的容器，不抢建沙箱。
+///
+/// 桌面端（Tauri `desktop_env`）与网页端（pointer-server 的端点查询 / WS 代理）共用
+/// 这一份，避免两边各写一套后行为漂移：
+///
+/// 1. `env_for_conversation_peek` —— 只查不刷新活跃时间。面板每隔几秒轮询一次，
+///    用普通查询会把 `last_used` 一直顶到「刚用过」，30 分钟空闲回收永远不触发。
+/// 2. 缓存空（进程重启过）→ 收养已在跑的容器，避免「容器还在、按钮却没了」。
+///
+/// `session_user_id` 决定容器名（登录用户共用一个容器，匿名按会话）：网页端要传
+/// **会话归属 uid**；桌面端本地模式传空串，与历史行为一致。
+pub fn desktop_env_for_conversation(
+    conversation_id: &str,
+    session_user_id: &str,
+) -> Option<Arc<dyn Environment>> {
+    let id = conversation_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    if let Some(env) = env_for_conversation_peek(id) {
+        return Some(env);
+    }
+    let cfg = ProviderConfig::from_env().ok()?;
+    let resolved = cfg.resolve(None).ok()?;
+    if resolved.backend != Backend::Docker {
+        return None;
+    }
+    adopt_docker_env(&cfg, id, session_user_id, None)
+}
+
 /// 创建或复用本地 Docker 容器作为会话环境。
 ///
 /// Docker 后端挂载用户级 `/home` + `/data`；会话 cwd 指向 `/data/workspaces/...`。

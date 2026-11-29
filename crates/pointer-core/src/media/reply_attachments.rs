@@ -216,6 +216,24 @@ mod tests {
         std::env::temp_dir().join("pointer-reply-att-tests")
     }
 
+    /// 这些用例把文件放在 `/tmp`，夹具就把该用户的 home 指向 `/tmp`：阶段 2 之后
+    /// 没有归属的宿主路径一律拒绝（`require_session` + `session_env_path`）。
+    fn bind_tmp_home() -> (
+        crate::env::EnvironmentGuard,
+        crate::session_user_env::SessionUserIdGuard,
+    ) {
+        crate::test_support::bind_user_home("media-reply-att-test", std::path::Path::new("/tmp"))
+    }
+
+    /// 解析结果按**规范化**路径返回（macOS 上 `/tmp` → `/private/tmp`）。
+    fn canonical_str(path: &str) -> String {
+        PathBuf::from(path)
+            .canonicalize()
+            .expect("canonical path")
+            .display()
+            .to_string()
+    }
+
     fn touch(path: &str) -> String {
         let p = PathBuf::from(path);
         if let Some(parent) = p.parent() {
@@ -232,10 +250,15 @@ mod tests {
 
     #[test]
     fn absolute_path_becomes_local_abs_path() {
+        let _session = bind_tmp_home();
         let path = touch("/tmp/pointer_test_baby.jpg");
         let atts = attachments_from_reply_paths(&[path.clone().into()]);
         assert_eq!(atts.len(), 1);
-        assert_eq!(atts[0].local_abs_path.as_deref(), Some(path.as_str()));
+        // 解析出的路径是**规范化**的（macOS 上 `/tmp` → `/private/tmp`）。
+        assert_eq!(
+            atts[0].local_abs_path.as_deref(),
+            Some(canonical_str(&path).as_str())
+        );
         assert_eq!(atts[0].kind, "image");
     }
 
@@ -261,6 +284,7 @@ mod tests {
 
     #[test]
     fn html_path_becomes_document_attachment() {
+        let _session = bind_tmp_home();
         let path = touch("/tmp/pointer_test_minesweeper.html");
         let atts = attachments_from_reply_paths(&[path.into()]);
         assert_eq!(atts.len(), 1);
@@ -270,6 +294,7 @@ mod tests {
 
     #[test]
     fn svg_path_becomes_document_attachment() {
+        let _session = bind_tmp_home();
         // SVG must NOT be treated as an inline image: chat clients cannot
         // render it in an <img> preview, which shows a broken/question icon.
         let path = touch("/tmp/pointer_test_diagram.svg");
@@ -281,11 +306,15 @@ mod tests {
 
     #[test]
     fn file_uri_normalizes_to_local_abs_path() {
+        let _session = bind_tmp_home();
         let path = touch("/tmp/pointer_test_game.html");
         let uri = format!("file://{path}");
         let atts = attachments_from_reply_paths(&[uri.into()]);
         assert_eq!(atts.len(), 1);
-        assert_eq!(atts[0].local_abs_path.as_deref(), Some(path.as_str()));
+        assert_eq!(
+            atts[0].local_abs_path.as_deref(),
+            Some(canonical_str(&path).as_str())
+        );
     }
 
     #[test]
@@ -318,6 +347,7 @@ mod tests {
 
     #[test]
     fn valid_temp_file_is_included() {
+        let _session = bind_tmp_home();
         let path = touch("/tmp/pointer_test_valid.png");
         let atts = attachments_from_reply_paths(&[path.into()]);
         assert_eq!(atts.len(), 1);

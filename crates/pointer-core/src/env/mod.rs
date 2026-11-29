@@ -1064,9 +1064,15 @@ mod tests {
         let _g = EnvironmentGuard::enter(temp_env(dir.path()));
         let env = require_env().expect("绑定后必须拿得到");
         assert_eq!(env.kind(), EnvKind::Local);
-        assert_eq!(env.workspace_root(), dir.path());
+        // `LocalEnv` 在构造时规范化路径（macOS 上 `/var` → `/private/var`）。
+        assert_eq!(env.workspace_root(), dir.path().canonicalize().unwrap());
     }
 
+    /// 线程紧作用域（`EnvironmentGuard`）只服务 `require_env` / `current_env`。
+    ///
+    /// 提示词的工作区**不再**把裸线程绑定当作归属依据：能决定「这是谁的工作区」的
+    /// 只有显式来源（工具上下文 / 回合快照 / 会话缓存）。这里同时锁住两件事：
+    /// 绑定期间 `require_env` 拿得到，而 `prompt_workspace_root` 仍取调用方的值。
     #[test]
     fn guard_binds_env_and_restores_on_drop() {
         let dir = tempfile::tempdir().unwrap();
@@ -1075,11 +1081,35 @@ mod tests {
             let _g = EnvironmentGuard::enter(env.clone());
             assert!(is_bound());
             assert_eq!(
-                prompt_workspace_root("", "/ignored"),
-                dir.path().display().to_string()
+                require_env().unwrap().workspace_root(),
+                dir.path().canonicalize().unwrap()
             );
+            assert_eq!(prompt_workspace_root("", "/ignored"), "/ignored");
         }
         assert!(!is_bound());
+        assert_eq!(prompt_workspace_root("", "/fallback"), "/fallback");
+    }
+
+    /// 回合快照才是提示词工作区的来源（跨 `await` / 跨线程都跟着 task 走）。
+    #[tokio::test]
+    async fn prompt_workspace_root_uses_the_turn_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = SessionScope::id_for("snapshot-user", "").expect("scope");
+        let session = SessionEnv::open_roots(&scope, dir.path(), dir.path(), dir.path())
+            .expect("session");
+        let snapshot = session_snapshot::SessionSnapshot::from_session(
+            "conv-snapshot",
+            "snapshot-user",
+            session,
+        );
+        let expected = dir.path().canonicalize().unwrap().display().to_string();
+        let got = session_snapshot::run_scoped(snapshot, async {
+            tokio::task::yield_now().await;
+            prompt_workspace_root("", "/fallback")
+        })
+        .await;
+        assert_eq!(got, expected);
+        // 回合结束：快照出栈，回到调用方给的值。
         assert_eq!(prompt_workspace_root("", "/fallback"), "/fallback");
     }
 
@@ -1090,9 +1120,15 @@ mod tests {
         let _outer = EnvironmentGuard::enter(temp_env(a.path()));
         {
             let _inner = EnvironmentGuard::enter(temp_env(b.path()));
-            assert_eq!(current_env().unwrap().workspace_root(), b.path());
+            assert_eq!(
+                current_env().unwrap().workspace_root(),
+                b.path().canonicalize().unwrap()
+            );
         }
-        assert_eq!(current_env().unwrap().workspace_root(), a.path());
+        assert_eq!(
+            current_env().unwrap().workspace_root(),
+            a.path().canonicalize().unwrap()
+        );
     }
 
     #[test]
@@ -1481,10 +1517,6 @@ mod tests {
                 "安装目录里的插件清单，不进入会话环境",
             ),
             (
-                "plugins/agents_md.rs",
-                "工作区说明文件的前缀检查，不进入会话环境",
-            ),
-            (
                 "plugins/external_probe.rs",
                 "探测本机已安装的外部插件，不进入会话环境",
             ),
@@ -1512,9 +1544,17 @@ mod tests {
             "std::process::Command",
         ];
         let host_patterns = ["host_env(", "host_env_at(", "LocalEnv::new("];
+        // 「确实要按宿主执行」的位置：每条都要写理由，并且必须仍然存在。
+        //
+        // `worktree/git.rs` 的 `active_git_env()` 在**没有任何会话绑定**时回落
+        // `host_env()`：git 元数据本来就在宿主仓库上（`git_on_host()` 就是问这个）。
+        // 它同时出现在上面的 fs 白名单里，同一条理由。
+        let host_allowed: &[(&str, &str)] =
+            &[("worktree/git.rs", "git 元数据在宿主仓库上，不进入会话环境")];
         let mut fs_hits: Vec<String> = Vec::new();
         let mut host_hits: Vec<String> = Vec::new();
         let mut seen_fs: Vec<String> = Vec::new();
+        let mut seen_host: Vec<String> = Vec::new();
         for target in [
             "agents",
             "plugins",
@@ -1532,10 +1572,15 @@ mod tests {
                 &fs_patterns,
                 &host_patterns,
                 &mut seen_fs,
+                &mut seen_host,
             );
         }
         let mut violations = Vec::new();
         for hit in &host_hits {
+            let file = hit.split(':').next().unwrap_or(hit);
+            if host_allowed.iter().any(|(allowed, _)| *allowed == file) {
+                continue;
+            }
             violations.push(format!("{hit} 构造了整机环境"));
         }
         for hit in &fs_hits {
@@ -1550,6 +1595,11 @@ mod tests {
         let mut stale = Vec::new();
         for (file, _) in fs_allowed {
             if !seen_fs.iter().any(|seen| seen == file) {
+                stale.push(*file);
+            }
+        }
+        for (file, _) in host_allowed {
+            if !seen_host.iter().any(|seen| seen == file) {
                 stale.push(*file);
             }
         }
@@ -1571,6 +1621,7 @@ mod tests {
         fs_patterns: &[&str],
         host_patterns: &[&str],
         seen_fs: &mut Vec<String>,
+        seen_host: &mut Vec<String>,
     ) {
         if target.is_dir() {
             let Ok(entries) = std::fs::read_dir(target) else {
@@ -1585,6 +1636,7 @@ mod tests {
                     fs_patterns,
                     host_patterns,
                     seen_fs,
+                    seen_host,
                 );
             }
             return;
@@ -1624,6 +1676,9 @@ mod tests {
             }
             if host_patterns.iter().any(|pat| line.contains(pat)) {
                 host_hits.push(format!("{rel}:{} 含宿主环境构造", idx + 1));
+                if !seen_host.iter().any(|seen| seen == &rel) {
+                    seen_host.push(rel.clone());
+                }
             }
         }
     }

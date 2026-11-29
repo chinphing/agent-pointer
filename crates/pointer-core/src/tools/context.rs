@@ -201,10 +201,13 @@ mod tests {
             let seen = current_tool_context().expect("上下文应可见");
             assert_eq!(seen.conversation_id(), "conv-1");
             assert!(!crate::env::effective_env().path_map().is_host_passthrough());
-            assert!(crate::env::effective_env()
+            // `LocalEnv` 构造时规范化路径（macOS `/var` → `/private/var`）。
+            let bound_root = crate::env::effective_env()
                 .workspace_root()
-                .starts_with(dir.path())
-                || dir.path().starts_with(crate::env::effective_env().workspace_root()));
+                .canonicalize()
+                .expect("canonical bound root");
+            let session_root = dir.path().canonicalize().expect("canonical session root");
+            assert!(bound_root.starts_with(&session_root) || session_root.starts_with(&bound_root));
         }
         assert!(current_tool_context().is_none());
         // 退出后环境绑定也恢复：不会把上一个会话的环境留给线程复用的下一轮

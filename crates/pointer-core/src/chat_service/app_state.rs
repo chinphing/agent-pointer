@@ -2296,18 +2296,30 @@ mod active_main_task_board_tests {
     ///
     /// 用 guard 持有临时目录、锁与恢复记录：POINTER_HOME 是进程级全局，
     /// 只设不恢复会泄漏给并行跑的技能用例（它们按 `$HOME/.pointer` 找文件）。
+    ///
+    /// 顺带绑定「当前用户的执行环境 + 身份」：插件目录与用户设置读写从阶段 2 起
+    /// 一律 fail-closed，没有身份就没有可比对的归属。
     struct PluginsHomeGuard {
         _tmp: tempfile::TempDir,
         _home: crate::storage::TestPointerHome,
+        _env: crate::env::EnvironmentGuard,
+        _user: crate::session_user_env::SessionUserIdGuard,
     }
 
     fn isolate_plugins_home() -> PluginsHomeGuard {
         let tmp = tempfile::tempdir().expect("temp plugins home");
         // 注入 pointer home：不再改写进程级 POINTER_HOME。
         let home = crate::storage::TestPointerHome::set(tmp.path());
+        let canonical = tmp.path().canonicalize().expect("canonical plugins home");
+        let (env, user) = crate::test_support::bind_user_home(
+            crate::platform_auth::LOCAL_USER_ID,
+            &canonical,
+        );
         PluginsHomeGuard {
             _tmp: tmp,
             _home: home,
+            _env: env,
+            _user: user,
         }
     }
 
@@ -3672,12 +3684,32 @@ mod user_runtime_settings_tests {
         assert!(overlay_path.is_file(), "{}", overlay_path.display());
     }
 
-    /// 写入侧：桌面端保存落到该用户 `home/.pointer/runtime.json`，全局文件不再保存这三项，
+    /// 写入侧：桌面端保存落到该用户 `home/.pointer/runtime.json`，全局文件不再保存这些项，
     /// 并且立刻能读回（保存不再静默丢失）。
+    ///
+    /// 桌面端的正常现场是**本机管理员**：特权运行时设置（终端环境变量）与共享层
+    /// 字段（并行上限）都只有管理员能写，所以这里用管理员会话驱动保存。
     #[test]
     fn desktop_save_writes_user_overlay_and_reads_back() {
         let guard = isolate_app_data_dir();
+        // 桌面端入口的等价写法：操作者由入口显式赋值（库内不再回落进程级登录态）。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter("desk-user".to_string());
         let state = desktop_state("desk-user");
+        state.platform_auth.set_session(PlatformSession {
+            access_token: "test-access".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: "test-agent".into(),
+            user: PlatformUserSummary {
+                id: "desk-user".into(),
+                nickname: None,
+                is_platform_admin: true,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+        assert!(state.is_admin_session(), "桌面端本机管理员现场");
 
         let mut incoming = UserSettings::default();
         incoming
@@ -3687,17 +3719,18 @@ mod user_runtime_settings_tests {
         incoming.max_parallel_sub_agents = Some(2);
 
         let view = state.update_user_settings(incoming).expect("save settings");
-        assert_eq!(view.user.max_parallel_tool_calls, Some(3));
-        assert_eq!(view.user.max_parallel_sub_agents, Some(2));
         assert_eq!(
             view.user.terminal_env_overrides.get("POINTER_TEST"),
             Some(&"1".to_string())
         );
+        // 并行上限归共享层：用户文件里不再有它，读回的视图从共享层合并出来。
+        assert_eq!(view.user.max_parallel_tool_calls, Some(3));
+        assert_eq!(view.user.max_parallel_sub_agents, Some(2));
+        assert_eq!(view.merged.max_parallel_tool_calls, Some(3));
+        assert_eq!(view.merged.max_parallel_sub_agents, Some(2));
 
-        // 覆盖文件按用户落盘
+        // 覆盖文件按用户落盘：终端环境变量写进 runtime.json，并行上限不写
         let overlay = crate::storage::load_user_runtime_overlay("desk-user");
-        assert_eq!(overlay.max_parallel_tool_calls, Some(3));
-        assert_eq!(overlay.max_parallel_sub_agents, Some(2));
         assert_eq!(
             overlay
                 .terminal_env_overrides
@@ -3705,6 +3738,8 @@ mod user_runtime_settings_tests {
                 .and_then(|m| m.get("POINTER_TEST")),
             Some(&"1".to_string())
         );
+        assert_eq!(overlay.max_parallel_tool_calls, None);
+        assert_eq!(overlay.max_parallel_sub_agents, None);
 
         // 该用户的 settings.json 不含这三项，系统目录也不再写这份文件
         let doc = user_settings_json("desk-user");
@@ -3724,9 +3759,14 @@ mod user_runtime_settings_tests {
             .unwrap_or(0);
         assert_eq!(env_overrides, 0, "global file must not keep env overrides");
 
-        // 再读一次（等价 get_settings）仍然读得回
+        // 再读一次（等价 get_settings）仍然读得回终端覆盖；
+        // 并行上限从共享层合并进来。
         let reread = state.effective_settings_view();
-        assert_eq!(reread.user.max_parallel_tool_calls, Some(3));
+        assert_eq!(
+            reread.user.terminal_env_overrides.get("POINTER_TEST"),
+            Some(&"1".to_string())
+        );
+        assert_eq!(reread.merged.max_parallel_tool_calls, Some(3));
     }
 
     /// 系统目录里的旧 `user_settings.json` 不再被读进来，也不会变成该用户的覆盖。

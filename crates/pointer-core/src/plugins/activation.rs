@@ -370,13 +370,27 @@ mod tests {
         )
     }
 
+    /// 插件注册表要求「当前用户的执行环境」才允许扫描/授权（阶段 2 fail-closed），
+    /// 而且授权文件是**新建**的——`PathMap::to_host` 只 canonicalize 已存在路径，
+    /// 所以用户树必须用规范化后的临时目录。
+    fn registry_fixture(
+        tmp: &tempfile::TempDir,
+    ) -> (PluginRegistry, PathBuf, crate::env::EnvironmentGuard) {
+        let base = tmp.path().canonicalize().expect("canonical temp dir");
+        let env = crate::env::EnvironmentGuard::enter(
+            crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+                .expect("session"),
+        );
+        let plugin_dir = write_example_plugin(&base.join("plugins"), "com.example.demo")
+            .expect("write example plugin");
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        (reg, plugin_dir, env)
+    }
+
     #[test]
     fn activate_plugin_registers_all_capabilities_with_plugin_id() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("plugins");
-        let plugin_dir = write_example_plugin(&root, "com.example.demo").unwrap();
-        let auth_file = tmp.path().join("auth.json");
-        let reg = PluginRegistry::with_auth_path(auth_file);
+        let (reg, plugin_dir, _env) = registry_fixture(&tmp);
 
         reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         reg.authorize("com.example.demo").unwrap();
@@ -404,12 +418,16 @@ mod tests {
             .tool_names_by_plugin("com.example.demo")
             .contains(&"demo_hello".to_string()));
         // 工具可执行：sidecar 进程 + JSON 协议
+        // 上下文必须带**本测试**的会话环境：`local_default()` 会换成另一个 home，
+        // 插件脚本落在它的沙箱范围外，exec 直接被拒（退出码 126）。
+        let tool_ctx = crate::tools::context::ToolContext::new(
+            "plugin-activation-test",
+            crate::platform_auth::LOCAL_USER_ID,
+            crate::env::require_session().expect("bound session"),
+            record.dir.clone(),
+        );
         let out = tools
-            .invoke(
-                &crate::tools::context::ToolContext::local_default(),
-                "demo_hello",
-                serde_json::json!({}),
-            )
+            .invoke(&tool_ctx, "demo_hello", serde_json::json!({}))
             .unwrap();
         assert_eq!(out, "hello");
 
@@ -436,10 +454,7 @@ mod tests {
     #[test]
     fn deactivate_plugin_removes_all_capabilities() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("plugins");
-        let plugin_dir = write_example_plugin(&root, "com.example.demo").unwrap();
-        let auth_file = tmp.path().join("auth.json");
-        let reg = PluginRegistry::with_auth_path(auth_file);
+        let (reg, plugin_dir, _env) = registry_fixture(&tmp);
 
         reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         reg.authorize("com.example.demo").unwrap();
@@ -479,10 +494,7 @@ mod tests {
     #[test]
     fn activate_plugin_is_idempotent() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("plugins");
-        let plugin_dir = write_example_plugin(&root, "com.example.demo").unwrap();
-        let auth_file = tmp.path().join("auth.json");
-        let reg = PluginRegistry::with_auth_path(auth_file);
+        let (reg, plugin_dir, _env) = registry_fixture(&tmp);
         reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         reg.authorize("com.example.demo").unwrap();
         reg.enable("com.example.demo").unwrap();
@@ -517,10 +529,7 @@ mod tests {
     #[tokio::test]
     async fn rules_hook_injects_content() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("plugins");
-        let plugin_dir = write_example_plugin(&root, "com.example.demo").unwrap();
-        let auth_file = tmp.path().join("auth.json");
-        let reg = PluginRegistry::with_auth_path(auth_file);
+        let (reg, plugin_dir, _env) = registry_fixture(&tmp);
         reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         reg.authorize("com.example.demo").unwrap();
         reg.enable("com.example.demo").unwrap();

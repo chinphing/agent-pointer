@@ -844,13 +844,14 @@ mod tests {
             console_env_plan(&cfg, &conversation, "admin"),
             ConsoleEnvPlan::Host
         );
-        let env = console_env_with(&cfg, &conversation, dir.path(), "admin")
+        let env = console_env_with(&cfg, &conversation, &dir.path().join("not-selected"), "admin")
             .expect("local 档位必须给用户环境");
         assert_eq!(env.kind(), crate::env::EnvKind::Local);
         assert!(
             !env.path_map().is_host_passthrough(),
             "admin 的终端也不能使用整机文件视图"
         );
+        // 没有用户选定的工作区时，默认工作区落在该用户 data 下（宿主目录不进来）。
         assert!(env.workspace_root().starts_with(env.data_root()));
         crate::env::session_env::release(&conversation);
         crate::storage::clear_test_app_data_dir();

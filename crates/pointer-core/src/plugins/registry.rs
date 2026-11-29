@@ -650,6 +650,15 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         )
     }
 
+    /// 临时目录的**规范化**路径。
+    ///
+    /// `SessionEnv` 的挂载表在构造时就 canonicalize 过（macOS 上 `/var` →
+    /// `/private/var`），而 `PathMap::to_host` 只对**已存在**的路径做 canonicalize。
+    /// 授权文件是新建的，所以夹具必须自己给规范路径，否则会被判成「不在用户树内」。
+    fn canonical_tmp(tmp: &tempfile::TempDir) -> PathBuf {
+        tmp.path().canonicalize().expect("canonical temp dir")
+    }
+
     fn write_plugin(root: &Path, manifest_text: &str) -> PathBuf {
         let dir = root.join("com.example.demo");
         fs::create_dir_all(dir.join("skills")).unwrap();
@@ -775,10 +784,11 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
     #[test]
     fn registry_full_lifecycle_with_temp_auth() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("plugins");
+        let root = canonical_tmp(&tmp);
+        let root = root.join("plugins");
         let dir = write_plugin(&root, VALID);
-        let auth_file = tmp.path().join("auth.json");
-        let _scope = bind_scope(tmp.path());
+        let auth_file = canonical_tmp(&tmp).join("auth.json");
+        let _scope = bind_scope(&canonical_tmp(&tmp));
         let reg = PluginRegistry::with_auth_path(auth_file);
 
         // 初始扫描：未授权 → Discovered
@@ -871,8 +881,9 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
     #[test]
     fn uninstall_does_not_count_as_disappeared() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let reg = PluginRegistry::with_auth_path(tmp.path().join("auth.json"));
+        let root = canonical_tmp(&tmp);
+        let root = root.as_path();
+        let reg = PluginRegistry::with_auth_path(root.join("auth.json"));
         let _scope = bind_scope(root);
         let dir = write_plugin(root, VALID);
         reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
@@ -889,8 +900,9 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         // 用户级与工作区级（或两个工作区）同名插件 id：授权记录按目录隔离，
         // 一个目录的授权/启用不会写入另一个目录的 key。
         let tmp = tempfile::tempdir().unwrap();
-        let root_a = tmp.path().join("user-level");
-        let root_b = tmp.path().join("workspace-level");
+        let base = canonical_tmp(&tmp);
+        let root_a = base.join("user-level");
+        let root_b = base.join("workspace-level");
         fs::create_dir_all(&root_a).unwrap();
         fs::create_dir_all(&root_b).unwrap();
         let dir_a = write_plugin(&root_a, VALID);
@@ -898,8 +910,8 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         let dir_a_key = dir_a.to_string_lossy().to_string();
         let dir_b_key = dir_b.to_string_lossy().to_string();
 
-        let reg = PluginRegistry::with_auth_path(tmp.path().join("auth.json"));
-        let _scope = bind_scope(tmp.path());
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let _scope = bind_scope(&base);
         // 仅 a 在场：授权 + 启用 → 记录 key 是 dir_a
         reg.scan_roots(&[(dir_a.clone(), PluginScope::User)]).unwrap();
         reg.authorize("com.example.demo").unwrap();

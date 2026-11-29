@@ -1686,15 +1686,17 @@ mod tests {
                 .as_nanos()
         );
         let (guard, workspace) =
-            bind_and_resolve_workspace_with(&cfg, &conv, "admin", dir.path().to_path_buf())
+            bind_and_resolve_workspace_with(&cfg, &conv, "admin", dir.path().join("not-selected"))
                 .expect("admin rebind");
         assert!(guard.is_some(), "档位不符时必须重新绑定，不能沿用残留环境");
         let bound = current_env().expect("admin 绑定后线程上有环境");
         assert_eq!(bound.kind(), super::super::EnvKind::Local);
         assert!(!bound.is_denied());
+        // 没有用户选定的工作区时，默认工作区落在该用户 data 下的 `workspaces/`，
+        // 不会把宿主临时目录当成工作区。
         assert!(
             workspace.contains("workspaces"),
-            "宿主目录不进入用户环境: {workspace}"
+            "默认工作区不在用户数据目录: {workspace}"
         );
         assert!(!bound.path_map().is_host_passthrough());
         drop(guard);
@@ -2222,9 +2224,13 @@ mod tests {
         let app = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(app.path().to_path_buf());
         let dir = tempfile::tempdir().unwrap();
-        let (guard, workspace) =
-            bind_resolved_env("conv-local-replay", None, dir.path().to_path_buf(), "admin")
-                .expect("bind");
+        let (guard, workspace) = bind_resolved_env(
+            "conv-local-replay",
+            None,
+            dir.path().join("not-selected"),
+            "admin",
+        )
+        .expect("bind");
         assert!(workspace.contains("workspaces"), "{workspace}");
         drop(guard);
 

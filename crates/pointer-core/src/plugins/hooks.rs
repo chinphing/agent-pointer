@@ -907,6 +907,30 @@ mod tests {
     use crate::plugins::PluginScope;
     use std::fs;
 
+    /// 插件注册表扫描/授权要求「当前用户的执行环境」，而授权文件是**新建**的：
+    /// `PathMap::to_host` 只对已存在路径做 canonicalize，所以用户树必须用规范化
+    /// 后的临时目录。返回 `(环境 guard, 身份 guard, 规范化后的根)`。
+    ///
+    /// 另外把 `conversation_id` 登记给该用户：插件 hook 在阻塞线程上按会话行取
+    /// 身份，拿不到就拒绝执行（阶段 1 起 fail-closed）。
+    fn bind_plugin_user_tree(
+        tmp: &tempfile::TempDir,
+        conversation_id: &str,
+    ) -> (
+        crate::env::EnvironmentGuard,
+        crate::session_user_env::SessionUserIdGuard,
+        PathBuf,
+    ) {
+        let base = tmp.path().canonicalize().expect("canonical temp dir");
+        let (env, user) =
+            crate::test_support::bind_user_home(crate::platform_auth::LOCAL_USER_ID, &base);
+        crate::conversation_store::global_store()
+            .expect("conversation store")
+            .set_session_user_id(conversation_id, crate::platform_auth::LOCAL_USER_ID)
+            .expect("bind conversation owner");
+        (env, user, base)
+    }
+
     fn write_hooks_plugin(root: &Path, hooks_json: &str) -> PathBuf {
         let dir = root.join("com.example.hooks");
         fs::create_dir_all(dir.join("hooks")).unwrap();
@@ -977,7 +1001,8 @@ path = "hooks/"
         let _home = crate::storage::TestPointerHome::set(plugins_home.path());
 
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
+        let (_env, _user, root) = bind_plugin_user_tree(&tmp, "c1");
+        let root = root.as_path();
         let dir = write_hooks_plugin(
             root,
             r#"{"hooks":{"PreToolUse":[{"matcher":"*","command":"bin/check.sh"}]}}"#,
@@ -988,7 +1013,7 @@ path = "hooks/"
             "#!/bin/sh\ncat >/dev/null\necho '{\"decision\":\"block\",\"reason\":\"no no\"}'\n",
         );
 
-        let auth_file = tmp.path().join("auth.json");
+        let auth_file = root.join("auth.json");
         let reg = PluginRegistry::with_auth_path(auth_file);
         reg.scan_roots(&[(dir, PluginScope::User)]).unwrap();
         let record = reg.get("com.example.hooks").unwrap();
@@ -1115,7 +1140,8 @@ path = "hooks/"
         let _home = crate::storage::TestPointerHome::set(plugins_home.path());
 
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
+        let (_env, _user, root) = bind_plugin_user_tree(&tmp, "c1");
+        let root = root.as_path();
         let dir = write_hooks_plugin(
             root,
             r#"{"hooks":{"SessionStart":[{"command":"bin/start.sh"}],"SessionEnd":[{"command":"bin/end.sh"}]}}"#,
@@ -1125,7 +1151,7 @@ path = "hooks/"
         fs::write(dir.join("bin/start.sh"), "placeholder").unwrap();
         fs::write(dir.join("bin/end.sh"), "placeholder").unwrap();
 
-        let auth_file = tmp.path().join("auth.json");
+        let auth_file = root.join("auth.json");
         let reg = PluginRegistry::with_auth_path(auth_file);
         reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
         let record = reg.get("com.example.hooks").unwrap();
@@ -1184,7 +1210,8 @@ path = "hooks/"
         let _home = crate::storage::TestPointerHome::set(plugins_home.path());
 
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
+        let (_env, _user, root) = bind_plugin_user_tree(&tmp, "c1");
+        let root = root.as_path();
         #[cfg(windows)]
         let hooks_json = r#"{"hooks":{"SessionStart":[{"command":"bin/start.bat"}],"SessionEnd":[{"command":"bin/end.bat"}]}}"#;
         #[cfg(not(windows))]
@@ -1219,7 +1246,7 @@ path = "hooks/"
             );
         }
 
-        let auth_file = tmp.path().join("auth.json");
+        let auth_file = root.join("auth.json");
         let reg = PluginRegistry::with_auth_path(auth_file);
         reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
         let record = reg.get("com.example.hooks").unwrap();

@@ -20,8 +20,42 @@ struct TestIsolation {
     _home: crate::storage::TestPointerHome,
     _data: tempfile::TempDir,
     _lock: std::sync::MutexGuard<'static, ()>,
-    plugins_home: tempfile::TempDir,
+    /// 只负责活到测试结束；插件根从 `user_plugins_root()` 取。
+    _plugins_home: tempfile::TempDir,
     workspace: tempfile::TempDir,
+    /// 规范化后的用户 home / 工作区（`SessionEnv` 的挂载表是规范化的）。
+    home: PathBuf,
+    workspace_root: PathBuf,
+    _env: crate::env::EnvironmentGuard,
+    _user: crate::session_user_env::SessionUserIdGuard,
+}
+
+impl TestIsolation {
+    /// 当前用户的插件根 `{home}/.pointer/plugins/user`（`user_plugins_dir()` 的落点）。
+    fn user_plugins_root(&self) -> PathBuf {
+        self.home.join(".pointer").join("plugins").join("user")
+    }
+
+    /// 把某个会话登记给当前用户。
+    ///
+    /// 插件 hook 在阻塞线程上按**会话行**取身份（没有回合上下文），拿不到就
+    /// 拒绝执行——所以夹具必须先把会话归属写进会话库。
+    fn own_conversation(&self, conversation_id: &str) {
+        crate::conversation_store::global_store()
+            .expect("conversation store")
+            .set_session_user_id(conversation_id, crate::platform_auth::LOCAL_USER_ID)
+            .expect("bind conversation owner");
+    }
+
+    /// 工具调用上下文：绑定本回合的会话环境（生产里由工具分发点显式给出）。
+    fn tool_context(&self, conversation_id: &str) -> crate::tools::context::ToolContext {
+        crate::tools::context::ToolContext::new(
+            conversation_id,
+            crate::platform_auth::LOCAL_USER_ID,
+            crate::env::require_session().expect("bound session"),
+            self.home.clone(),
+        )
+    }
 }
 
 fn isolate() -> TestIsolation {
@@ -32,12 +66,35 @@ fn isolate() -> TestIsolation {
     // 注入 pointer home（不碰 POINTER_HOME/HOME），drop 时自动恢复。
     let home = crate::storage::TestPointerHome::set(plugins_home.path());
     let workspace = tempfile::tempdir().expect("temp workspace");
+    // 插件注册表要「当前用户的执行环境」，身份也要显式（阶段 2 起库内不再兜底）。
+    let home_root = plugins_home
+        .path()
+        .canonicalize()
+        .expect("canonical plugins home");
+    let workspace_root = workspace.path().canonicalize().expect("canonical workspace");
+    let scope = crate::env::SessionScope::id_for(crate::platform_auth::LOCAL_USER_ID, "")
+        .expect("scope id");
+    let session = crate::env::SessionEnv::open_roots(
+        &scope,
+        &home_root,
+        &home_root,
+        &workspace_root,
+    )
+    .expect("session env");
+    let env = crate::env::EnvironmentGuard::enter(session);
+    let user = crate::session_user_env::SessionUserIdGuard::enter(
+        crate::platform_auth::LOCAL_USER_ID.to_string(),
+    );
     TestIsolation {
         _home: home,
         _data: data,
         _lock: lock,
-        plugins_home,
+        _plugins_home: plugins_home,
         workspace,
+        home: home_root,
+        workspace_root,
+        _env: env,
+        _user: user,
     }
 }
 
@@ -144,7 +201,7 @@ done
 #[tokio::test]
 async fn full_plugin_lifecycle_hooks_mcp_and_teardown() {
     let iso = isolate();
-    let plugins_root = iso.plugins_home.path().join("plugins");
+    let plugins_root = iso.user_plugins_root();
     fs::create_dir_all(&plugins_root).unwrap();
     let dir = write_full_plugin(&plugins_root, "com.example.e2e");
 
@@ -171,13 +228,12 @@ async fn full_plugin_lifecycle_hooks_mcp_and_teardown() {
     );
 
     // sidecar 工具可调用
+    // 工具分发点在生产里绑的是**本回合**的会话环境；`local_default()` 会换成
+    // 另一个 home，插件脚本落在它的沙箱范围外，exec 直接被拒。
+    let tool_ctx = iso.tool_context("e2e-conv");
     let out = state
         .tools
-        .invoke(
-            &crate::tools::context::ToolContext::local_default(),
-            "demo_hello",
-            serde_json::json!({}),
-        )
+        .invoke(&tool_ctx, "demo_hello", serde_json::json!({}))
         .expect("sidecar invoke");
     assert_eq!(out, "hello");
 
@@ -193,6 +249,7 @@ async fn full_plugin_lifecycle_hooks_mcp_and_teardown() {
     assert_eq!(mcp_out, "mcp-e2e-ok");
 
     // hooks 已注册：PreToolUse 触发 → 阻断 + reason 透出
+    iso.own_conversation("e2e-conv");
     let ctx = PreToolCallContext {
         run_id: "e2e-run",
         conversation_id: "e2e-conv",
@@ -266,7 +323,7 @@ async fn mcp_tool_meta_and_mcp_request_span() {
     use crate::observability::trace::SpanKind;
 
     let iso = isolate();
-    let plugins_root = iso.plugins_home.path().join("plugins");
+    let plugins_root = iso.user_plugins_root();
     fs::create_dir_all(&plugins_root).unwrap();
     let _dir = write_full_plugin(&plugins_root, "com.example.e2e");
 
@@ -360,7 +417,7 @@ async fn hook_execution_emits_hook_span() {
     use crate::observability::trace::SpanKind;
 
     let iso = isolate();
-    let plugins_root = iso.plugins_home.path().join("plugins");
+    let plugins_root = iso.user_plugins_root();
     fs::create_dir_all(&plugins_root).unwrap();
     let _dir = write_full_plugin(&plugins_root, "com.example.e2e");
 
@@ -374,6 +431,7 @@ async fn hook_execution_emits_hook_span() {
     state.plugin_enable("com.example.e2e").unwrap();
 
     // 触发 PreToolUse hook（block 脚本）→ Reject + Hook Span
+    iso.own_conversation("conv-hook");
     let ctx = PreToolCallContext {
         run_id: "run-hook",
         conversation_id: "conv-hook",
@@ -500,7 +558,7 @@ done
 async fn global_mcp_conflict_rejects_plugin_enable() {
     let iso = isolate();
     // 先写插件（AppState::new 启动扫描时需要能看到）
-    let plugins_root = iso.plugins_home.path().join("plugins");
+    let plugins_root = iso.user_plugins_root();
     fs::create_dir_all(&plugins_root).unwrap();
     let dir = write_full_plugin(&plugins_root, "com.example.e2e");
     let _ = dir;
@@ -773,7 +831,7 @@ done
 #[tokio::test]
 async fn mcp_crash_recovers_via_watchdog() {
     let iso = isolate();
-    let plugins_root = iso.plugins_home.path().join("plugins");
+    let plugins_root = iso.user_plugins_root();
     fs::create_dir_all(&plugins_root).unwrap();
     let _dir = write_full_plugin(&plugins_root, "com.example.e2e");
 
@@ -842,7 +900,7 @@ async fn mcp_crash_recovers_via_watchdog() {
 #[tokio::test]
 async fn mcp_degraded_stops_auto_restart() {
     let iso = isolate();
-    let plugins_root = iso.plugins_home.path().join("plugins");
+    let plugins_root = iso.user_plugins_root();
     fs::create_dir_all(&plugins_root).unwrap();
     let _dir = write_full_plugin(&plugins_root, "com.example.e2e");
 
@@ -895,16 +953,16 @@ async fn mcp_degraded_stops_auto_restart() {
 #[test]
 fn workspace_level_plugin_auth_does_not_leak_to_user_level() {
     let iso = isolate();
-    // 用户级：$POINTER_HOME/plugins/<id>
-    let user_root = iso.plugins_home.path().join("plugins");
+    // 用户级：{home}/.pointer/plugins/user/<id>
+    let user_root = iso.user_plugins_root();
     fs::create_dir_all(&user_root).unwrap();
     let user_dir = write_full_plugin(&user_root, "com.example.same");
     // 工作区级：<workspace>/.pointer/plugins/<id>（同名）
-    let ws_root = iso.workspace.path().join(".pointer/plugins");
+    let ws_root = iso.workspace_root.join(".pointer/plugins");
     fs::create_dir_all(&ws_root).unwrap();
     let ws_dir = write_full_plugin(&ws_root, "com.example.same");
 
-    let reg = PluginRegistry::with_auth_path(iso.plugins_home.path().join("auth.json"));
+    let reg = PluginRegistry::with_auth_path(iso.home.join("auth.json"));
     // 用户级插件：授权 + 启用
     reg.scan_roots(&[(user_dir.clone(), PluginScope::User)]).unwrap();
     reg.authorize("com.example.same").unwrap();

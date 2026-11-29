@@ -152,6 +152,12 @@ mod extract_assistant_persist_tests {
         use super::reply_attachments_from_assistant_raw;
         use std::fs;
 
+        // 媒体路径要「属于当前用户树」（阶段 2 fail-closed）：夹具把临时目录声明
+        // 成该用户的 home，而不是放宽产品判定。
+        let _session = crate::test_support::bind_user_home(
+            "content-extract-test",
+            &std::env::temp_dir(),
+        );
         let sandbox = std::env::temp_dir()
             .join(format!("PointerApp-repro-{}", uuid::Uuid::new_v4()))
             .join("session-sandboxes")

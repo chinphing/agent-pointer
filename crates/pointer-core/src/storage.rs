@@ -93,6 +93,35 @@ pub fn clear_test_app_data_dir() {
     *TEST_APP_DATA_DIR.lock().unwrap() = None;
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook: make [`data_dir`] fail on this thread, the way it does when
+    /// the OS data directory cannot be resolved or created.
+    ///
+    /// Thread-local on purpose: a global flag would also break unrelated tests
+    /// that resolve storage while this one runs.
+    static TEST_APP_DATA_UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook: fail [`app_data_dir`] on the current thread until dropped.
+#[cfg(test)]
+pub(crate) struct TestAppDataUnavailable;
+
+#[cfg(test)]
+impl TestAppDataUnavailable {
+    pub(crate) fn set() -> Self {
+        TEST_APP_DATA_UNAVAILABLE.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestAppDataUnavailable {
+    fn drop(&mut self) {
+        TEST_APP_DATA_UNAVAILABLE.with(|flag| flag.set(false));
+    }
+}
+
 static LEGACY_MIGRATION_ONCE: Once = Once::new();
 
 fn default_app_data_subdir() -> &'static str {
@@ -133,6 +162,9 @@ fn compute_app_data_dir() -> Result<PathBuf> {
 fn data_dir() -> Result<PathBuf> {
     #[cfg(test)]
     {
+        if TEST_APP_DATA_UNAVAILABLE.with(std::cell::Cell::get) {
+            return Err(anyhow!("无法获取数据目录（测试钩子：app data 不可用）"));
+        }
         if let Some(dir) = TEST_APP_DATA_DIR.lock().unwrap().clone() {
             return Ok(dir);
         }

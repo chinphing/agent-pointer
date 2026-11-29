@@ -26,8 +26,8 @@ pub(crate) mod test_support;
 
 use anyhow::{bail, Context, Result};
 use git::{
-    canonicalize_path, canonicalize_path_or_original, git_output, git_path, git_stdout, path_is_dir,
-    path_is_file, repository_root, resolve_git_path, rev_parse_commit,
+    active_git_env, canonicalize_path, canonicalize_path_or_original, git_output, git_path,
+    git_stdout, path_is_dir, path_is_file, repository_root, resolve_git_path, rev_parse_commit,
 };
 use git::{simplify_path, GitOperation};
 use paths::{allocate_worktree_root, remove_empty_bucket};
@@ -425,14 +425,21 @@ impl WorktreeManager {
 /// Describe any linked worktree without touching the app's managed state.
 ///
 /// Returns `Ok(None)` for a main checkout, a non-repository path, or a path that
-/// does not exist — callers use this to decide how to label a workspace.
+/// does not exist — callers use this to decide how to label a workspace. An
+/// unbound environment is `Err`: the answer would otherwise be a guess.
 pub fn inspect(cwd: &Path) -> Result<Option<WorktreeInfo>> {
     let managed_root = default_root().ok();
     inspect_with_root(cwd, managed_root.as_deref())
 }
 
 /// Same as [`inspect`], with an explicit managed root (tests, alternate profiles).
+///
+/// An unbound caller gets `Err` — "I cannot know" is not "not a worktree".
 pub fn inspect_with_root(cwd: &Path, managed_root: Option<&Path>) -> Result<Option<WorktreeInfo>> {
+    // Take the environment first: `canonicalize_path` fails both when there is
+    // no binding and when the path does not exist, and only the latter is a
+    // normal "no".
+    active_git_env().context("worktree 检查缺少绑定的执行环境")?;
     let Ok(canonical_cwd) = canonicalize_path(cwd) else {
         return Ok(None);
     };
@@ -485,6 +492,9 @@ fn remove_worktree(source_root: &Path, root: &Path) -> Result<()> {
 }
 
 fn is_safe_worktree_cwd(root: &Path, cwd: &Path) -> Result<bool> {
+    // Same split as `inspect_with_root`: no binding is a wiring bug, while a
+    // path that does not exist is an ordinary "not safe".
+    active_git_env().context("worktree cwd 判断缺少绑定的执行环境")?;
     let Ok(root) = canonicalize_path(root) else {
         return Ok(false);
     };
@@ -811,6 +821,60 @@ mod tests {
                 .unwrap());
             // Bound, exists, but is not under the managed layout.
             assert!(!manager.is_managed_path(&repo).unwrap());
+        });
+    }
+
+    #[test]
+    fn is_safe_worktree_cwd_reports_a_missing_environment_instead_of_false() {
+        // 没有绑定执行环境：不能谎称「不安全」。
+        let temp = tempfile::tempdir().unwrap();
+        let error = is_safe_worktree_cwd(temp.path(), temp.path())
+            .expect_err("unbound environment must be an error, not a silent false");
+        assert!(
+            format!("{error:#}").contains("缺少绑定的执行环境"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn is_safe_worktree_cwd_is_false_for_missing_paths_when_bound() {
+        with_host_git(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("root");
+            let inside = root.join("sub");
+            fs::create_dir_all(&inside).unwrap();
+
+            assert!(is_safe_worktree_cwd(&root, &inside).unwrap());
+            // 路径不存在 = 正常的否定答案，不是错误。
+            assert!(!is_safe_worktree_cwd(&root, &root.join("never-created")).unwrap());
+            assert!(!is_safe_worktree_cwd(&temp.path().join("no-root"), &inside).unwrap());
+            // 存在但在 root 之外。
+            assert!(!is_safe_worktree_cwd(&root, temp.path()).unwrap());
+        });
+    }
+
+    #[test]
+    fn inspect_reports_a_missing_environment_instead_of_none() {
+        // 没有绑定执行环境：不能当成「不是 worktree」。
+        let temp = tempfile::tempdir().unwrap();
+        let error =
+            inspect(temp.path()).expect_err("unbound environment must be an error, not None");
+        assert!(
+            format!("{error:#}").contains("缺少绑定的执行环境"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn inspect_is_none_for_missing_and_non_repository_paths_when_bound() {
+        with_host_git(|| {
+            let temp = tempfile::tempdir().unwrap();
+            // 路径不存在。
+            assert!(inspect(&temp.path().join("never-created")).unwrap().is_none());
+            // 存在但不是仓库。
+            let plain = temp.path().join("plain");
+            fs::create_dir_all(&plain).unwrap();
+            assert!(inspect(&plain).unwrap().is_none());
         });
     }
 }

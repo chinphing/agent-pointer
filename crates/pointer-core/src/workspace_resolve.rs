@@ -366,13 +366,14 @@ impl WorkspaceKind {
 
 /// Label a workspace path.
 ///
-/// Sandboxes are recognized without an execution environment. Every other
-/// answer depends on whether the path is a managed worktree, which needs one:
-/// an unbound caller gets `Err` instead of a silently wrong
-/// [`WorkspaceKind::Project`]. Missing paths under a bound environment are
-/// `Ok(WorkspaceKind::Project)`.
+/// Sandbox detection needs no execution environment, but it does need the app
+/// data root: when that cannot be resolved the answer is `Err` instead of a
+/// silent [`WorkspaceKind::Project`]. Every other answer depends on whether the
+/// path is a managed worktree, which needs an environment: an unbound caller
+/// gets `Err` instead of a silently wrong [`WorkspaceKind::Project`]. Missing
+/// paths under a bound environment are `Ok(WorkspaceKind::Project)`.
 pub fn classify_workspace(path: &Path) -> Result<WorkspaceKind> {
-    if crate::session_sandbox::SessionSandbox::is_sandbox(path).unwrap_or(false) {
+    if crate::session_sandbox::SessionSandbox::is_sandbox(path)? {
         return Ok(WorkspaceKind::Sandbox);
     }
     let manager = crate::worktree::WorktreeManager::for_app()?;
@@ -540,6 +541,18 @@ mod tests {
         );
         // 非沙箱路径要看是不是托管 checkout，没有绑定环境时只能报错。
         assert!(classify_workspace(Path::new("/tmp/not-a-sandbox")).is_err());
+    }
+
+    /// app data 不可用时，「是不是沙箱」无从判断——不能当成 Project。
+    #[test]
+    fn classify_workspace_reports_unavailable_app_data_instead_of_project() {
+        let _unavailable = crate::storage::TestAppDataUnavailable::set();
+        let error = classify_workspace(Path::new("/tmp/not-a-sandbox"))
+            .expect_err("unavailable app data must be an error, not Project");
+        assert!(
+            format!("{error:#}").contains("无法获取数据目录"),
+            "unexpected error: {error:#}"
+        );
     }
 
     /// 托管判定需要执行环境：无绑定报错，绑定了才给出 Project / Worktree。

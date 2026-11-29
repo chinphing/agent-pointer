@@ -1606,8 +1606,8 @@ impl AppState {
     /// 用户配置板块统一保存入口：前端仍发完整 UserSettings 快照；后端按角色拆写：
     /// - 管理员：共享字段 → `share_settings.json`；个人 + 特权 → 本人 user 文件；
     ///   `terminalEnvOverrides` → 本人 `runtime.json`（并行上限改走 share）。
-    ///   经 [`Self::update_user_settings_from_json`] 进来时，共享层按 payload 的
-    ///   字段存在性合并：没出现的键保留旧值，显式空值才清空。
+    ///   经 [`Self::update_user_settings_from_json`] 进来时，共享层**和**个人层都按
+    ///   payload 的字段存在性合并：没出现的键保留旧值，显式空值才清空。
     /// - 非管理员：只接受个人字段；共享 / 特权从现有值保留，禁止写穿。
     ///
     /// 另保留原有保护：Web 脱敏回传、apiKey 空/"****" 回填、source=platform 不落盘。
@@ -1660,17 +1660,25 @@ impl AppState {
         payload_keys: Option<&HashSet<String>>,
     ) -> anyhow::Result<EffectiveSettingsView> {
         let uid = uid.map(str::trim).filter(|uid| !uid.is_empty());
-        if incoming.theme.trim().is_empty() {
+        // 「提供了该键」：完整快照入口（`payload_keys == None`）所有字段都算提供。
+        let provided = |key: &str| match payload_keys {
+            Some(keys) => keys.contains(key),
+            None => true,
+        };
+        if incoming.theme.trim().is_empty() && provided("theme") {
             incoming.theme = "system".into();
         }
-        if incoming.ui_locale.trim().is_empty() {
-            log::warn!("i18n: uiLocale empty on save; falling back to system");
-            incoming.ui_locale = "system".into();
-        } else {
-            let normalized =
-                crate::i18n::normalize_ui_locale_preference(&incoming.ui_locale).to_string();
-            if normalized != incoming.ui_locale.trim() {
-                incoming.ui_locale = normalized;
+        // 未提供 `uiLocale` 是「这次没说」，不是「给了空值」：保留现值，也不告警。
+        if provided("uiLocale") {
+            if incoming.ui_locale.trim().is_empty() {
+                log::warn!("i18n: uiLocale empty on save; falling back to system");
+                incoming.ui_locale = "system".into();
+            } else {
+                let normalized =
+                    crate::i18n::normalize_ui_locale_preference(&incoming.ui_locale).to_string();
+                if normalized != incoming.ui_locale.trim() {
+                    incoming.ui_locale = normalized;
+                }
             }
         }
         let existing = self.load_user_settings_for(uid);
@@ -1702,8 +1710,18 @@ impl AppState {
             .retain(|p| p.source.as_deref() != Some("platform"));
 
         // Build the disk-bound user slice from role rules.
+        // 个人字段同样按 payload 的**键存在性**合并：只发 `{"theme":...}` 时
+        // `uiLocale` / `enabledSkillIds` / `agentSkillOverrides` / `globalMcpServers`
+        // 保留现值，显式 `[]` / `null` / `""` 才清空（字段清单只有 `copy_personal_fields` 一份）。
         let mut to_user = existing.clone();
-        crate::share_settings::copy_personal_fields(&incoming, &mut to_user);
+        match payload_keys {
+            Some(keys) => {
+                let personal =
+                    crate::share_settings::merge_personal_slice(&existing, &incoming, keys);
+                crate::share_settings::copy_personal_fields(&personal, &mut to_user);
+            }
+            None => crate::share_settings::copy_personal_fields(&incoming, &mut to_user),
+        }
         if is_admin {
             crate::share_settings::copy_privileged_fields(&incoming, &mut to_user);
             // 共享层：JSON 入口按字段存在性合并；完整快照入口整段覆盖。
@@ -2823,6 +2841,114 @@ mod active_main_task_board_tests {
         assert_eq!(replaced.providers[0].api_key, "sk-qwen");
         assert_eq!(replaced.active_provider_id, "qwen");
         assert_eq!(replaced.model, "qwen-plus");
+    }
+
+    /// 用户层（个人字段）同样按 payload 的**键存在性**合并。
+    ///
+    /// 现场故障：`PUT {"theme":"light"}` 让 `uiLocale` / `enabledSkillIds` /
+    /// `agentSkillOverrides` / `globalMcpServers` 全部回落到默认值（技能被重置、
+    /// 语言偏好被清）。现在只替换 payload 出现的键，显式 `[]` 仍然能清空。
+    #[test]
+    fn partial_settings_payload_keeps_personal_fields() {
+        let _guard = isolate_app_data_dir();
+        let uid = "portal:fanwei-partial-2";
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let state = AppState::new();
+        state
+            .platform_auth
+            .set_session(admin_scope_session(uid, false));
+        assert!(!state.is_admin_session(), "用例要求非管理员会话");
+
+        let mut seed = UserSettings::default();
+        seed.theme = "dark".into();
+        seed.ui_locale = "zh-CN".into();
+        seed.user_nickname = Some("阿伟".into());
+        seed.play_sound_on_finish = true;
+        seed.enabled_skill_ids = vec!["pdf".into()];
+        seed.agent_skill_overrides
+            .insert("general".into(), vec!["docx".into()]);
+        seed.global_mcp_servers = vec![crate::plugins::manifest::McpServerDecl {
+            name: "local-db".into(),
+            transport: "stdio".into(),
+            command: "db-mcp".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            url: None,
+            headers: None,
+        }];
+        state
+            .save_user_settings_for(Some(uid), &seed)
+            .expect("seed personal settings");
+
+        // 1. 只带 theme：主题更新，其余个人字段原样保留（uiLocale 不回落 system，
+        //    也不该打「uiLocale empty」告警——那条只在显式空值时触发）。
+        state
+            .update_user_settings_from_json(&serde_json::json!({ "theme": "light" }))
+            .expect("partial save");
+        let after = state.load_user_settings_for(Some(uid));
+        assert_eq!(after.theme, "light");
+        assert_eq!(
+            after.ui_locale, "zh-CN",
+            "未提供 uiLocale 必须保留现值，不得回落 system"
+        );
+        assert_eq!(after.user_nickname.as_deref(), Some("阿伟"));
+        assert!(after.play_sound_on_finish);
+        assert_eq!(
+            after.enabled_skill_ids,
+            vec!["pdf".to_string()],
+            "未提供 enabledSkillIds 不得重置成默认技能列表"
+        );
+        assert_eq!(
+            after.agent_skill_overrides.get("general"),
+            Some(&vec!["docx".to_string()])
+        );
+        assert_eq!(after.global_mcp_servers.len(), 1);
+        assert_eq!(after.global_mcp_servers[0].name, "local-db");
+
+        // 2. 显式 `"enabledSkillIds": []` 是主动清空 —— 只清这一个字段。
+        state
+            .update_user_settings_from_json(&serde_json::json!({ "enabledSkillIds": [] }))
+            .expect("clear enabled skills");
+        let cleared = state.load_user_settings_for(Some(uid));
+        assert!(
+            cleared.enabled_skill_ids.is_empty(),
+            "显式空数组必须能清空"
+        );
+        assert_eq!(cleared.theme, "light");
+        assert_eq!(cleared.ui_locale, "zh-CN");
+        assert_eq!(
+            cleared.agent_skill_overrides.get("general"),
+            Some(&vec!["docx".to_string()]),
+            "未提供的 agentSkillOverrides 仍保留"
+        );
+        assert_eq!(cleared.global_mcp_servers.len(), 1);
+
+        // 3. 完整个人字段 payload：正常替换。
+        state
+            .update_user_settings_from_json(&serde_json::json!({
+                "theme": "dark",
+                "uiLocale": "en",
+                "userNickname": "Bob",
+                "playSoundOnFinish": false,
+                "enabledSkillIds": ["xlsx"],
+                "agentSkillOverrides": { "general": ["pdf"] },
+                "globalMcpServers": []
+            }))
+            .expect("full personal save");
+        let replaced = state.load_user_settings_for(Some(uid));
+        assert_eq!(replaced.theme, "dark");
+        assert_eq!(replaced.ui_locale, "en");
+        assert_eq!(replaced.user_nickname.as_deref(), Some("Bob"));
+        assert!(!replaced.play_sound_on_finish);
+        assert_eq!(replaced.enabled_skill_ids, vec!["xlsx".to_string()]);
+        assert_eq!(
+            replaced.agent_skill_overrides.get("general"),
+            Some(&vec!["pdf".to_string()])
+        );
+        assert!(
+            replaced.global_mcp_servers.is_empty(),
+            "显式空数组必须能清空"
+        );
     }
 
     /// 放进 `[auth] admins` 名单的测试账号（独占 uid，避免撞上并发测试）。

@@ -96,11 +96,46 @@ pub fn merge_share_slice(
     incoming: &UserSettings,
     payload_keys: &std::collections::HashSet<String>,
 ) -> UserSettings {
+    merge_by_presence(existing_share, incoming, payload_keys, extract_share_slice)
+}
+
+/// Merge the **personal** slice of `incoming` into `existing_user`, with the same
+/// presence semantics as [`merge_share_slice`].
+///
+/// `PUT {"theme":"light"}` used to reset `uiLocale` / `enabledSkillIds` /
+/// `agentSkillOverrides` / `globalMcpServers` to their defaults, because the
+/// deserialized `incoming` carries a default for every omitted key. Here an
+/// omitted key keeps the stored value, while an explicit `[]` / `null` / `""`
+/// still clears the field.
+pub fn merge_personal_slice(
+    existing_user: &UserSettings,
+    incoming: &UserSettings,
+    payload_keys: &std::collections::HashSet<String>,
+) -> UserSettings {
+    merge_by_presence(existing_user, incoming, payload_keys, extract_personal_slice)
+}
+
+/// Personal (non-privileged) slice of `from`; share / privileged fields stay default.
+pub fn extract_personal_slice(from: &UserSettings) -> UserSettings {
+    let mut slice = UserSettings::default();
+    copy_personal_fields(from, &mut slice);
+    slice
+}
+
+/// Presence merge: a field replaces the stored value only when its JSON key
+/// appears in the request body; otherwise `existing` wins. The merged blob is
+/// then reduced by `extract` to the layer being written.
+fn merge_by_presence(
+    existing: &UserSettings,
+    incoming: &UserSettings,
+    payload_keys: &std::collections::HashSet<String>,
+    extract: fn(&UserSettings) -> UserSettings,
+) -> UserSettings {
     let (Ok(serde_json::Value::Object(mut merged)), Ok(serde_json::Value::Object(sent))) = (
-        serde_json::to_value(existing_share),
+        serde_json::to_value(existing),
         serde_json::to_value(incoming),
     ) else {
-        return extract_share_slice(incoming);
+        return extract(incoming);
     };
     for (key, value) in sent {
         if payload_keys.contains(&key) {
@@ -108,13 +143,12 @@ pub fn merge_share_slice(
         }
     }
     match serde_json::from_value::<UserSettings>(serde_json::Value::Object(merged)) {
-        Ok(merged) => extract_share_slice(&merged),
+        Ok(merged) => extract(&merged),
         Err(err) => {
             log::warn!(
-                "share-settings: presence merge failed ({err}); \
-                 falling back to full payload share slice"
+                "settings: presence merge failed ({err}); falling back to full payload slice"
             );
-            extract_share_slice(incoming)
+            extract(incoming)
         }
     }
 }
@@ -281,6 +315,52 @@ mod tests {
         assert_eq!(share.providers[0].id, "qwen");
         assert_eq!(share.providers[0].api_key, "sk-new");
         assert_eq!(share.model, "qwen-plus");
+    }
+
+    /// 个人层：只带 `theme` 的 payload 不得重置 locale / 技能 / MCP。
+    #[test]
+    fn personal_merge_keeps_fields_absent_from_payload() {
+        let mut existing = UserSettings::default();
+        existing.theme = "dark".into();
+        existing.ui_locale = "zh-CN".into();
+        existing.user_nickname = Some("阿伟".into());
+        existing.enabled_skill_ids = vec!["pdf".into()];
+        existing
+            .agent_skill_overrides
+            .insert("general".into(), vec!["docx".into()]);
+
+        let payload = serde_json::json!({ "theme": "light" });
+        let incoming: UserSettings = serde_json::from_value(payload.clone()).unwrap();
+        let keys = payload_keys(&payload);
+
+        let personal = merge_personal_slice(&existing, &incoming, &keys);
+        assert_eq!(personal.theme, "light");
+        assert_eq!(personal.ui_locale, "zh-CN");
+        assert_eq!(personal.user_nickname.as_deref(), Some("阿伟"));
+        assert_eq!(personal.enabled_skill_ids, vec!["pdf".to_string()]);
+        assert_eq!(
+            personal.agent_skill_overrides.get("general"),
+            Some(&vec!["docx".to_string()])
+        );
+        // 只取个人层：共享 / 特权字段仍是默认值。
+        assert!(personal.providers.is_empty());
+        assert!(!personal.debug_dump_llm_prompts);
+    }
+
+    /// 个人层：显式 `"enabledSkillIds": []` 必须清得掉，其它字段不受影响。
+    #[test]
+    fn personal_merge_honours_explicit_empty_skills() {
+        let mut existing = UserSettings::default();
+        existing.ui_locale = "zh-CN".into();
+        existing.enabled_skill_ids = vec!["pdf".into()];
+
+        let payload = serde_json::json!({ "enabledSkillIds": [] });
+        let incoming: UserSettings = serde_json::from_value(payload.clone()).unwrap();
+        let keys = payload_keys(&payload);
+
+        let personal = merge_personal_slice(&existing, &incoming, &keys);
+        assert!(personal.enabled_skill_ids.is_empty());
+        assert_eq!(personal.ui_locale, "zh-CN");
     }
 
     fn payload_keys(payload: &serde_json::Value) -> std::collections::HashSet<String> {

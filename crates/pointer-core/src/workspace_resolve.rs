@@ -80,6 +80,18 @@ pub fn is_default_workspace_path(path: &str) -> bool {
     trimmed.ends_with("/data/workspaces/default")
 }
 
+/// 是否是沙箱内的具体工作区路径（`/data/workspaces/<项目>`）。
+///
+/// 这类路径在宿主上不存在，`Path::is_dir()` 永远 false。判断「工作区是否可用」
+/// 时不能拿宿主文件系统去验它——存在性由容器里的 bind 阶段校验。
+pub fn is_guest_workspace_path(path: &str) -> bool {
+    let trimmed = path
+        .trim()
+        .trim_end_matches(['/', '\\'])
+        .replace('\\', "/");
+    trimmed.starts_with(SANDBOX_WORKSPACES_ROOT) && trimmed != SANDBOX_WORKSPACES_ROOT
+}
+
 pub fn is_sandbox_workspaces_catalog(path: &str) -> bool {
     let trimmed = path
         .trim()
@@ -510,6 +522,15 @@ pub fn resolve_tool_workspace(
 
 #[cfg(test)]
 mod tests {
+    /// 沙箱工作区路径：目录本身（catalog）不算，具体项目才算。
+    #[test]
+    fn guest_workspace_path_recognizes_projects_not_the_catalog() {
+        assert!(super::is_guest_workspace_path("/data/workspaces/projx"));
+        assert!(super::is_guest_workspace_path("/data/workspaces/default/"));
+        assert!(!super::is_guest_workspace_path("/data/workspaces"));
+        assert!(!super::is_guest_workspace_path("/Users/x/data/workspaces/projx"));
+        assert!(!super::is_guest_workspace_path(""));
+    }
     use super::*;
     use std::path::PathBuf;
 

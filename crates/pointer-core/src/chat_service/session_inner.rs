@@ -661,13 +661,16 @@ fn resolve_run_workspace(
     inherit_disabled: bool,
     session_user_id: &str,
 ) -> Result<String> {
-    if inherit_disabled {
-        return default_workspace_display(conversation_id, session_user_id, "user cleared workspace");
-    }
-
+    // 本次请求显式指定的工作区优先：`inherit_disabled` 的语义是「不要继承别的
+    // 会话的目录」，不是「忽略本次请求的选择」。顺序反了会让会话一旦被标成
+    // 「已清空」就永久锁在默认工作区，之后客户端传什么都无效。
     let payload = payload_workspace.trim();
     if !payload.is_empty() && is_existing_workspace_dir(payload) {
         return Ok(payload.to_string());
+    }
+
+    if inherit_disabled {
+        return default_workspace_display(conversation_id, session_user_id, "user cleared workspace");
     }
 
     let store = crate::conversation_store::global_store()?;
@@ -721,9 +724,23 @@ fn stored_conversation_workspace(conversation_id: &str) -> String {
         .to_string()
 }
 
+/// 工作区路径是否可用。
+///
+/// 沙箱档位下工作区是 **guest 路径**（`/data/workspaces/...`），宿主上不存在，
+/// 直接 `is_dir()` 会把用户选的项目判成「不存在」并静默退回默认工作区。
+/// 这类路径交给容器里的 bind 阶段校验存在性。
 fn is_existing_workspace_dir(path: &str) -> bool {
-    let p = Path::new(path.trim());
-    p.is_absolute() && p.is_dir()
+    let trimmed = path.trim();
+    let p = Path::new(trimmed);
+    if !p.is_absolute() {
+        return false;
+    }
+    if crate::server_config::sandbox_tier_configured()
+        && crate::workspace_resolve::is_guest_workspace_path(trimmed)
+    {
+        return true;
+    }
+    p.is_dir()
 }
 
 fn workspace_baseline_for_ui(

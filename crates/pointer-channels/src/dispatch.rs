@@ -356,7 +356,7 @@ impl DispatchService {
         let workspace_root = pointer_core::channel_outbound::resolve_im_run_workspace(
             &workspace_root,
             workspace_user_set,
-        );
+        )?;
 
         let channels_cfg = crate::config::load_channels_config().unwrap_or_default();
         let im_outbound_cfg = channels_cfg.meta.im_outbound.clone();

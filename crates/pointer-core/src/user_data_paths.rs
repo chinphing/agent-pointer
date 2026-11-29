@@ -167,30 +167,33 @@ pub fn default_user_workspace(session_user_id: &str) -> Result<PathBuf> {
     default_session_workspace(uid, "")
 }
 
-/// True when `path` is this identity's default project workspace.
+/// Whether `path` is this identity's default project workspace.
 ///
 /// Accepts the host form and the guest form (`/data/workspaces/default`) so the
 /// same conversation resolves identically in local and container tiers.
+///
+/// `Err` when the identity's default workspace cannot be resolved at all
+/// (app data unavailable / anonymous conversation without an id): an
+/// unresolvable expectation is **not** the same answer as "not the default
+/// workspace", and callers must not treat it as one.
 pub fn is_default_workspace_path(
     session_user_id: &str,
     conversation_id: &str,
     path: &Path,
-) -> bool {
+) -> Result<bool> {
     let text = path.to_string_lossy();
     let text = text.trim().trim_end_matches(['/', '\\']);
     if text == crate::env::mounts::GUEST_DEFAULT_WORKSPACE {
-        return true;
+        return Ok(true);
     }
-    let Ok(expected) = default_workspace_host_path(session_user_id, conversation_id) else {
-        return false;
-    };
+    let expected = default_workspace_host_path(session_user_id, conversation_id)?;
     if path == expected.as_path() {
-        return true;
+        return Ok(true);
     }
-    match (path.canonicalize(), expected.canonicalize()) {
+    Ok(match (path.canonicalize(), expected.canonicalize()) {
         (Ok(actual), Ok(expected)) => actual == expected,
         _ => false,
-    }
+    })
 }
 
 /// Layout-shape check for a default project workspace under any user tree
@@ -688,25 +691,28 @@ mod tests {
         crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
 
         let dir = default_session_workspace("portal:fanwei1", "conv-1").unwrap();
-        assert!(is_default_workspace_path("portal:fanwei1", "conv-1", &dir));
+        assert!(is_default_workspace_path("portal:fanwei1", "conv-1", &dir).unwrap());
         // Logged-in identities ignore the conversation id.
-        assert!(is_default_workspace_path("portal:fanwei1", "conv-2", &dir));
+        assert!(is_default_workspace_path("portal:fanwei1", "conv-2", &dir).unwrap());
         // Guest form inside a container.
         assert!(is_default_workspace_path(
             "portal:fanwei1",
             "conv-1",
             Path::new("/data/workspaces/default")
-        ));
+        )
+        .unwrap());
         assert!(!is_default_workspace_path(
             "portal:fanwei1",
             "conv-1",
             Path::new("/tmp/other")
-        ));
+        )
+        .unwrap());
         assert!(!is_default_workspace_path(
             "portal:other",
             "conv-1",
             &dir
-        ));
+        )
+        .unwrap());
 
         assert!(looks_like_default_workspace_path(&dir));
         assert!(!looks_like_default_workspace_path(Path::new(
@@ -715,6 +721,18 @@ mod tests {
         assert!(!looks_like_default_workspace_path(Path::new(
             "/tmp/users/a/data/workspaces/demo"
         )));
+    }
+
+    /// app data 不可用时，「是不是默认工作区」无从判断——不能当成 false。
+    #[test]
+    fn default_workspace_lookup_reports_unavailable_app_data_instead_of_false() {
+        let _unavailable = crate::storage::TestAppDataUnavailable::set();
+        let error = is_default_workspace_path("portal:fanwei1", "conv-1", Path::new("/tmp/x"))
+            .expect_err("unavailable app data must be an error, not `false`");
+        assert!(
+            format!("{error:#}").contains("无法获取数据目录"),
+            "unexpected error: {error:#}"
+        );
     }
 
     #[test]

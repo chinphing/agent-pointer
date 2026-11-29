@@ -283,27 +283,22 @@ async fn run_chat_turn(
             }
         }
     }
-    let session_user_id = state
-        .session_index
-        .session_user_id(conversation_id)
-        .unwrap_or_default();
+    let session_user_id = state.session_index.session_user_id(conversation_id)?;
 
     if let Err(e) = state.memory_store.ensure_loaded(session_user_id.as_str()) {
         log::warn!("memory: ensure session user failed conversation_id={conversation_id}: {e:#}");
     }
 
     let payload_workspace = workspace_root.trim();
-    let inherit_disabled =
-        req.workspace_inherit_disabled == Some(true) || workspace_inherit_disabled(conversation_id);
+    let inherit_disabled = req.workspace_inherit_disabled == Some(true)
+        || workspace_inherit_disabled(conversation_id)?;
 
     let workspace_t = Instant::now();
     let default_workspace_existed = crate::user_data_paths::default_workspace_host_path(
         session_user_id.as_str(),
         conversation_id,
-    )
-    .ok()
-    .map(|p| p.exists())
-    .unwrap_or(false);
+    )?
+    .exists();
 
     let ui_workspace_before = workspace_baseline_for_ui(
         conversation_id,
@@ -311,7 +306,7 @@ async fn run_chat_turn(
         inherit_disabled,
         session_user_id.as_str(),
         default_workspace_existed,
-    );
+    )?;
 
     let effective_workspace = resolve_run_workspace(
         conversation_id,
@@ -393,13 +388,14 @@ async fn run_chat_turn(
     };
     if shown_workspace.trim() != ui_workspace_before.trim() {
         let shown_path = Path::new(shown_workspace.trim());
+        let shown_is_sandbox = crate::session_sandbox::SessionSandbox::is_sandbox(shown_path)?;
         let is_ephemeral = ui_workspace_before.trim().is_empty()
-            && (crate::session_sandbox::SessionSandbox::is_sandbox(shown_path).unwrap_or(false)
+            && (shown_is_sandbox
                 || crate::user_data_paths::is_default_workspace_path(
                     session_user_id.as_str(),
                     conversation_id,
                     shown_path,
-                ));
+                )?);
         emit(
             &stream,
             StreamEvent::WorkspaceUpdated {
@@ -658,32 +654,29 @@ fn resolve_run_workspace(
         return Ok(payload.to_string());
     }
 
-    if let Ok(store) = crate::conversation_store::global_store() {
-        if store.workspace_user_set(conversation_id).unwrap_or(false) {
-            let stored = store.workspace_root(conversation_id).unwrap_or_default();
-            let stored = stored.trim();
-            if is_existing_workspace_dir(stored)
-                && !crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(stored))
-                    .unwrap_or(false)
-            {
-                log::info!(
-                    "resolve_run_workspace: conversation user pick conversation_id={conversation_id}: {stored}"
-                );
-                return Ok(stored.to_string());
-            }
-        } else {
-            let stored = store.workspace_root(conversation_id).unwrap_or_default();
-            let stored = stored.trim();
-            if is_existing_workspace_dir(stored)
-                && crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(stored))
-                    .unwrap_or(false)
-            {
-                return default_workspace_display(
-                    conversation_id,
-                    session_user_id,
-                    "persisted legacy sandbox",
-                );
-            }
+    let store = crate::conversation_store::global_store()?;
+    if store.workspace_user_set(conversation_id).unwrap_or(false) {
+        let stored = store.workspace_root(conversation_id).unwrap_or_default();
+        let stored = stored.trim();
+        if is_existing_workspace_dir(stored)
+            && !crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(stored))?
+        {
+            log::info!(
+                "resolve_run_workspace: conversation user pick conversation_id={conversation_id}: {stored}"
+            );
+            return Ok(stored.to_string());
+        }
+    } else {
+        let stored = store.workspace_root(conversation_id).unwrap_or_default();
+        let stored = stored.trim();
+        if is_existing_workspace_dir(stored)
+            && crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(stored))?
+        {
+            return default_workspace_display(
+                conversation_id,
+                session_user_id,
+                "persisted legacy sandbox",
+            );
         }
     }
 
@@ -723,30 +716,27 @@ fn workspace_baseline_for_ui(
     inherit_disabled: bool,
     session_user_id: &str,
     default_workspace_existed: bool,
-) -> String {
+) -> Result<String> {
     if !inherit_disabled {
-        return payload_workspace.trim().to_string();
+        return Ok(payload_workspace.trim().to_string());
     }
     let stored = stored_conversation_workspace(conversation_id);
     if !stored.trim().is_empty() {
-        return stored;
+        return Ok(stored);
     }
     if default_workspace_existed {
-        if let Ok(path) = crate::user_data_paths::default_workspace_host_path(
+        let path = crate::user_data_paths::default_workspace_host_path(
             session_user_id,
             conversation_id,
-        ) {
-            return path.display().to_string();
-        }
+        )?;
+        return Ok(path.display().to_string());
     }
-    String::new()
+    Ok(String::new())
 }
 
-fn workspace_inherit_disabled(conversation_id: &str) -> bool {
-    crate::conversation_store::global_store()
-        .ok()
-        .and_then(|store| store.workspace_inherit_disabled(conversation_id).ok())
-        .unwrap_or(false)
+fn workspace_inherit_disabled(conversation_id: &str) -> Result<bool> {
+    let store = crate::conversation_store::global_store()?;
+    Ok(store.workspace_inherit_disabled(conversation_id).unwrap_or(false))
 }
 
 /// Create the default workspace when this run resolved to it; legacy sandbox
@@ -762,10 +752,10 @@ fn ensure_workspace_at_run_start(
     }
     let legacy_sandbox = crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(trimmed))?;
     // Host-side check: this run's effective workspace is always the host form here.
-    let default_workspace =
-        crate::user_data_paths::default_workspace_host_path(session_user_id, conversation_id)
-            .map(|expected| expected == Path::new(trimmed))
-            .unwrap_or(false);
+    let default_workspace = crate::user_data_paths::default_workspace_host_path(
+        session_user_id,
+        conversation_id,
+    )? == Path::new(trimmed);
     if !legacy_sandbox && !default_workspace {
         return Ok(trimmed.to_string());
     }
@@ -784,7 +774,10 @@ fn ensure_workspace_at_run_start(
 
 #[cfg(test)]
 mod workspace_tests {
-    use super::{choose_main_task_board_store_key, resolve_run_workspace, workspace_baseline_for_ui};
+    use super::{
+        choose_main_task_board_store_key, ensure_workspace_at_run_start, resolve_run_workspace,
+        workspace_baseline_for_ui,
+    };
     use crate::chat_service::app_state::AppState;
     use crate::models::ChatMessage;
 
@@ -792,6 +785,18 @@ mod workspace_tests {
         let mut message = ChatMessage::user_text(content);
         message.id = id.to_string();
         message
+    }
+
+    /// app data 不可用时，「是不是旧沙箱工作区」无从判断——不能当成「不是」。
+    #[test]
+    fn workspace_start_check_reports_unavailable_app_data_instead_of_project() {
+        let _unavailable = crate::storage::TestAppDataUnavailable::set();
+        let error = ensure_workspace_at_run_start("conv-unavailable", "/tmp/some-project", "u")
+            .expect_err("unavailable app data must be an error, not a plain workspace");
+        assert!(
+            format!("{error:#}").contains("无法获取数据目录"),
+            "unexpected error: {error:#}"
+        );
     }
 
     /// Legacy `session-sandboxes/...` records must resolve to the new default
@@ -916,13 +921,14 @@ mod workspace_tests {
 
     #[test]
     fn workspace_baseline_uses_stored_when_inherit_disabled() {
-        let baseline = workspace_baseline_for_ui("c1", "", true, "user-1", false);
+        let baseline = workspace_baseline_for_ui("c1", "", true, "user-1", false).unwrap();
         assert_eq!(baseline, "");
     }
 
     #[test]
     fn workspace_baseline_uses_payload_when_inherit_enabled() {
-        let baseline = workspace_baseline_for_ui("c1", "/projects/foo", false, "user-1", false);
+        let baseline =
+            workspace_baseline_for_ui("c1", "/projects/foo", false, "user-1", false).unwrap();
         assert_eq!(baseline, "/projects/foo");
     }
 }

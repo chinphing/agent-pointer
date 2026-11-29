@@ -116,7 +116,7 @@ impl MemoryStore {
     }
 
     pub fn reload_snapshot_for_conversation(&self, conversation_id: &str) -> Result<()> {
-        let uid = crate::user_storage::session_user_id_for_conversation(conversation_id);
+        let uid = crate::user_storage::session_user_id_for_conversation(conversation_id)?;
         self.reload_snapshot_for(&uid)
     }
 

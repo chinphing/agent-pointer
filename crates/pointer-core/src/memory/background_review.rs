@@ -102,8 +102,19 @@ pub fn spawn_background_review(
     stream: StreamTx,
 ) {
     tokio::spawn(async move {
+        // Detached task (no return value to propagate into): if the identity cannot
+        // be read, skip this review and say so. Never fall back to the anonymous
+        // user — that would read/write another memory tree.
         let review_uid =
-            crate::user_storage::session_user_id_for_conversation(&conversation_id);
+            match crate::user_storage::session_user_id_for_conversation(&conversation_id) {
+                Ok(uid) => uid,
+                Err(error) => {
+                    log::warn!(
+                        "memory review: skipped (session user unavailable) conversation_id={conversation_id}: {error:#}"
+                    );
+                    return;
+                }
+            };
         match run_background_review(
             state.memory_store.clone(),
             state.skills_for(&review_uid),
@@ -171,7 +182,7 @@ async fn run_background_review(
     enabled_skill_ids: &[String],
     kind: ReviewKind,
 ) -> Result<Option<String>> {
-    let session_user_id = crate::user_storage::session_user_id_for_conversation(conversation_id);
+    let session_user_id = crate::user_storage::session_user_id_for_conversation(conversation_id)?;
     memory_store.ensure_loaded(&session_user_id)?;
     let allowed = allowed_tools_for(kind);
     let native_tools = tools.openai_tools(&allowed);

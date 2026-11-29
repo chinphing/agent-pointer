@@ -60,10 +60,16 @@ fn panel_binding(
             }
         }
     }
+    let session_user_id = match id {
+        Some(id) => Some(
+            pointer_core::user_storage::session_user_id_for_conversation(id)
+                .map_err(|err| format!("{err:#}"))?,
+        ),
+        None => None,
+    };
     pointer_core::env::session_env::bind_workspace_request(
         id,
-        id.map(pointer_core::user_storage::session_user_id_for_conversation)
-            .as_deref(),
+        session_user_id.as_deref(),
         Path::new(workspace_root),
     )
     .map_err(|err| format!("{err:#}"))

@@ -196,6 +196,17 @@ pub fn try_apply_pending_compression(
         );
         return false;
     }
+    // 这条收尾路径返回 bool（调用点已忽略返回值，无法向上传播）：身份查不出来就丢弃
+    // 本次 splice 并记日志，不再按匿名身份去发事件。
+    let session_user_id = match crate::user_storage::session_user_id_for_conversation(id) {
+        Ok(uid) => uid,
+        Err(error) => {
+            log::warn!(
+                "context_compress: pending splice dropped (session user unavailable) conversation_id={id}: {error:#}"
+            );
+            return false;
+        }
+    };
     crate::conversation_transcript::persist_compression_splice(
         id,
         &pending.excluded_for_persist,
@@ -207,10 +218,7 @@ pub fn try_apply_pending_compression(
     if let Err(e) = state.memory_store.reload_snapshot_for_conversation(id) {
         log::warn!("memory: reload after pending compression failed: {e:#}");
     }
-    let stream_tx = crate::models::ChatStreamSender::unbound(
-        id,
-        crate::user_storage::session_user_id_for_conversation(id),
-    );
+    let stream_tx = crate::models::ChatStreamSender::unbound(id, session_user_id);
     let ui = CompressionUiContext {
         scope: CompressionScope::Main,
         ..Default::default()
@@ -786,10 +794,19 @@ pub(crate) async fn run_precompress_job(
     }
 
     let provider = OpenAIProvider::new(settings.clone(), api_key);
-    let stream_tx = crate::models::ChatStreamSender::unbound(
-        conversation_id,
-        crate::user_storage::session_user_id_for_conversation(conversation_id),
-    );
+    // 预压缩在后台任务里跑（返回 bool，无法向上传播）：身份查不出来就跳过本次压缩并
+    // 记日志，不再用匿名身份构造 stream sender。
+    let session_user_id = match crate::user_storage::session_user_id_for_conversation(conversation_id)
+    {
+        Ok(uid) => uid,
+        Err(error) => {
+            log::warn!(
+                "context_compress: precompress skipped (session user unavailable) conversation_id={conversation_id}: {error:#}"
+            );
+            return false;
+        }
+    };
+    let stream_tx = crate::models::ChatStreamSender::unbound(conversation_id, session_user_id);
     let cancel = CancellationToken::new();
     let ui = match llm.agent_scope.clone() {
         Some(scope) => {

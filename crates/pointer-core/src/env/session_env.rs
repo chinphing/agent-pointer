@@ -664,7 +664,7 @@ fn materialize_env(
         None => {
             let layout =
                 crate::user_data_paths::ensure_user_layout(session_user_id, conversation_id)?;
-            let workspace = local_workspace(&layout, fallback);
+            let workspace = local_workspace(&layout, fallback)?;
             SessionEnv::open_local_layout(session_user_id, conversation_id, &layout, &workspace)?
         }
     };
@@ -695,9 +695,13 @@ enum WorkspaceChoice {
     SelectedHost(PathBuf),
 }
 
-fn choose_workspace(requested: &Path) -> WorkspaceChoice {
+/// 判定选中的目录属于哪一类。
+///
+/// 「是不是旧 `session-sandboxes` 目录」要查 app data；查不到时返回 `Err`，
+/// 不能把「判断不出来」当成「不是旧沙箱目录」而照原样当项目目录用。
+fn choose_workspace(requested: &Path) -> Result<WorkspaceChoice> {
     if requested.as_os_str().is_empty() {
-        return WorkspaceChoice::Default;
+        return Ok(WorkspaceChoice::Default);
     }
     let text = requested.to_string_lossy().replace('\\', "/");
     if text.split('/').any(|segment| segment == "..") {
@@ -705,10 +709,10 @@ fn choose_workspace(requested: &Path) -> WorkspaceChoice {
             "bind_env: workspace contains .. path={}",
             requested.display()
         );
-        return WorkspaceChoice::Default;
+        return Ok(WorkspaceChoice::Default);
     }
-    if crate::session_sandbox::SessionSandbox::is_sandbox(requested).unwrap_or(false) {
-        return WorkspaceChoice::Default;
+    if crate::session_sandbox::SessionSandbox::is_sandbox(requested)? {
+        return Ok(WorkspaceChoice::Default);
     }
     let guest = text == "/data"
         || text.starts_with("/data/")
@@ -719,25 +723,28 @@ fn choose_workspace(requested: &Path) -> WorkspaceChoice {
             "bind_env: selected container workspace path={}",
             requested.display()
         );
-        return WorkspaceChoice::Guest(PathBuf::from(text));
+        return Ok(WorkspaceChoice::Guest(PathBuf::from(text)));
     }
     if requested.is_dir() {
         log::info!("bind_env: selected workspace path={}", requested.display());
-        return WorkspaceChoice::SelectedHost(requested.to_path_buf());
+        return Ok(WorkspaceChoice::SelectedHost(requested.to_path_buf()));
     }
     log::warn!(
         "bind_env: selected workspace is not a directory path={}",
         requested.display()
     );
-    WorkspaceChoice::Default
+    Ok(WorkspaceChoice::Default)
 }
 
 fn remote_workspace_unchanged(env: &RemoteEnv, workdir: &Path) -> bool {
     env.workspace_root() == workdir
 }
 
-fn local_workspace(layout: &crate::user_data_paths::UserLayout, fallback: &Path) -> PathBuf {
-    match choose_workspace(fallback) {
+fn local_workspace(
+    layout: &crate::user_data_paths::UserLayout,
+    fallback: &Path,
+) -> Result<PathBuf> {
+    Ok(match choose_workspace(fallback)? {
         WorkspaceChoice::SelectedHost(path) => path,
         WorkspaceChoice::Guest(path) => {
             let text = path.to_string_lossy();
@@ -770,7 +777,7 @@ fn local_workspace(layout: &crate::user_data_paths::UserLayout, fallback: &Path)
             }
             path
         }
-    }
+    })
 }
 
 /// 容器工作区。只接受容器里的路径。宿主目录直接拒绝，不挂载。
@@ -788,7 +795,7 @@ fn container_workspace(
     let Some(requested) = requested.filter(|path| !path.as_os_str().is_empty()) else {
         return Ok(default);
     };
-    if crate::session_sandbox::SessionSandbox::is_sandbox(requested).unwrap_or(false) {
+    if crate::session_sandbox::SessionSandbox::is_sandbox(requested)? {
         return Ok(default);
     }
     if let Some(guest) = host_data_path_to_guest(
@@ -808,7 +815,7 @@ fn container_workspace(
         );
         return Ok(guest);
     }
-    match choose_workspace(requested) {
+    match choose_workspace(requested)? {
         WorkspaceChoice::Guest(path) => {
             let text = path.to_string_lossy();
             // Catalog root is not a project cwd — fall back to default project.
@@ -2539,5 +2546,20 @@ mod tests {
             "不能笼统报「未绑定」：{msg}"
         );
         assert!(current_env().is_none(), "失败不能留下线程绑定");
+    }
+
+    /// app data 不可用时，「是不是旧沙箱目录」无从判断——不能当成「不是」而
+    /// 把旧目录当项目目录绑定。
+    #[test]
+    fn choose_workspace_reports_unavailable_app_data_instead_of_selected_host() {
+        let _unavailable = crate::storage::TestAppDataUnavailable::set();
+        let error = match choose_workspace(Path::new("/tmp/legacy-or-project")) {
+            Ok(_) => panic!("unavailable app data must be an error, not SelectedHost"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("无法获取数据目录"),
+            "unexpected error: {error:#}"
+        );
     }
 }

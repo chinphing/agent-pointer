@@ -41,10 +41,10 @@ fn resolve_subagent_workspace(
 
     let session_ws = session_workspace.trim();
     let legacy_sandbox =
-        !session_ws.is_empty() && SessionSandbox::is_sandbox(Path::new(session_ws)).unwrap_or(false);
+        !session_ws.is_empty() && SessionSandbox::is_sandbox(Path::new(session_ws))?;
     if !session_ws.is_empty() && !legacy_sandbox {
         let path = resolve_explicit_workspace_root(session_ws)?;
-        let ephemeral = is_ephemeral_workspace(conversation_id, &path);
+        let ephemeral = is_ephemeral_workspace(conversation_id, &path)?;
         info!(
             "workspace_delegation: using session workspace for conversation_id={conversation_id}: {path} ephemeral={ephemeral}"
         );
@@ -56,7 +56,7 @@ fn resolve_subagent_workspace(
         );
     }
 
-    let uid = session_user_id_for_conversation(conversation_id);
+    let uid = crate::user_storage::session_user_id_for_conversation(conversation_id)?;
     let default_workspace =
         crate::user_data_paths::default_session_workspace(uid.as_str(), conversation_id)
             .map(|p| p.display().to_string())?;
@@ -68,24 +68,20 @@ fn resolve_subagent_workspace(
 
 /// Whether `path` is scratch default space for this conversation: the legacy
 /// `session-sandboxes` tree or the identity default workspace.
-pub fn is_ephemeral_workspace(conversation_id: &str, path: &str) -> bool {
+///
+/// `Err` when the sandbox tree / identity default workspace cannot be resolved
+/// (app data or identity unavailable) — "cannot tell" is not "not ephemeral".
+pub fn is_ephemeral_workspace(conversation_id: &str, path: &str) -> Result<bool> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
-        return false;
+        return Ok(false);
     }
     let path = Path::new(trimmed);
-    if SessionSandbox::is_sandbox(path).unwrap_or(false) {
-        return true;
+    if SessionSandbox::is_sandbox(path)? {
+        return Ok(true);
     }
-    let uid = session_user_id_for_conversation(conversation_id);
+    let uid = crate::user_storage::session_user_id_for_conversation(conversation_id)?;
     crate::user_data_paths::is_default_workspace_path(&uid, conversation_id, path)
-}
-
-fn session_user_id_for_conversation(conversation_id: &str) -> String {
-    crate::conversation_store::global_store()
-        .ok()
-        .and_then(|store| store.session_user_id(conversation_id).ok())
-        .unwrap_or_default()
 }
 
 /// Validate and canonicalize an explicit `workspaceRoot` from a subagent call.
@@ -251,5 +247,17 @@ mod tests {
                 .to_string()
         );
         assert!(ephemeral, "the default workspace is still scratch space");
+    }
+
+    /// app data 不可用时，「是不是临时工作区」无从判断——不能当成 false。
+    #[test]
+    fn ephemeral_check_reports_unavailable_app_data_instead_of_false() {
+        let _unavailable = crate::storage::TestAppDataUnavailable::set();
+        let error = is_ephemeral_workspace("conv_ephemeral_unavailable", "/tmp/not-a-sandbox")
+            .expect_err("unavailable app data must be an error, not `false`");
+        assert!(
+            format!("{error:#}").contains("无法获取数据目录"),
+            "unexpected error: {error:#}"
+        );
     }
 }

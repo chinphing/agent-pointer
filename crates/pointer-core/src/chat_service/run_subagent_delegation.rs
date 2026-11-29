@@ -1580,8 +1580,21 @@ impl Drop for SubagentWorkspaceRestore {
         if !self.restore {
             return;
         }
-        let ephemeral =
-            crate::workspace_delegation::is_ephemeral_workspace(&self.conversation_id, &self.prior_workspace);
+        // `Drop` 不能返回错误：解析失败时显式记日志并退化为非临时标记，
+        // 不再让「查不到」静默等同于「不是临时工作区」。
+        let ephemeral = match crate::workspace_delegation::is_ephemeral_workspace(
+            &self.conversation_id,
+            &self.prior_workspace,
+        ) {
+            Ok(ephemeral) => ephemeral,
+            Err(error) => {
+                log::warn!(
+                    "subagent workspace restore: ephemeral check failed conversation_id={}: {error:#}",
+                    self.conversation_id
+                );
+                false
+            }
+        };
         emit(
             &self.stream,
             StreamEvent::WorkspaceUpdated {

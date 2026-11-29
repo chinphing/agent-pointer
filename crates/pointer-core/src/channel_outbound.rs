@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use anyhow::Result;
+
 use crate::agents::{AgentDef, AgentRegistry};
 use crate::session_sandbox::SessionSandbox;
 
@@ -150,23 +152,29 @@ pub fn is_im_conversation(conversation_id: &str) -> bool {
 ///
 /// Priority matches product docs: user-picked project folder → auto default workspace.
 /// Ignores polluted non-scratch paths left by the pre-fix inherit bug.
-pub fn resolve_im_run_workspace(stored_workspace: &str, workspace_user_set: bool) -> String {
+///
+/// `Err` when the legacy-sandbox check cannot resolve app data: an unknown
+/// answer must not be read as "not a scratch workspace" and dropped.
+pub fn resolve_im_run_workspace(
+    stored_workspace: &str,
+    workspace_user_set: bool,
+) -> Result<String> {
     let trimmed = stored_workspace.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     if workspace_user_set {
-        return trimmed.to_string();
+        return Ok(trimmed.to_string());
     }
-    if SessionSandbox::is_sandbox(Path::new(trimmed)).unwrap_or(false)
+    if SessionSandbox::is_sandbox(Path::new(trimmed))?
         || crate::user_data_paths::looks_like_default_workspace_path(Path::new(trimmed))
     {
-        return trimmed.to_string();
+        return Ok(trimmed.to_string());
     }
     log::info!(
         "resolve_im_run_workspace: ignoring stored non-user workspace {trimmed}; will use default workspace"
     );
-    String::new()
+    Ok(String::new())
 }
 
 /// System-prompt block listing IM-only user commands (reset, agent switch).
@@ -327,7 +335,7 @@ mod tests {
     #[test]
     fn resolve_im_run_workspace_honors_user_pick() {
         assert_eq!(
-            resolve_im_run_workspace("/tmp/my-project", true),
+            resolve_im_run_workspace("/tmp/my-project", true).unwrap(),
             "/tmp/my-project"
         );
     }
@@ -341,7 +349,7 @@ mod tests {
             .display()
             .to_string();
         assert_eq!(
-            resolve_im_run_workspace(&default_ws, false),
+            resolve_im_run_workspace(&default_ws, false).unwrap(),
             default_ws,
             "default workspace must not be dropped as a non-user path"
         );
@@ -350,16 +358,31 @@ mod tests {
             .unwrap()
             .display()
             .to_string();
-        assert_eq!(resolve_im_run_workspace(&legacy, false), legacy);
+        assert_eq!(resolve_im_run_workspace(&legacy, false).unwrap(), legacy);
         // Anything else is not a scratch workspace.
-        assert_eq!(resolve_im_run_workspace("/Users/alice/Desktop", false), "");
+        assert_eq!(
+            resolve_im_run_workspace("/Users/alice/Desktop", false).unwrap(),
+            ""
+        );
     }
 
     #[test]
     fn resolve_im_run_workspace_ignores_polluted_project_path() {
         assert_eq!(
-            resolve_im_run_workspace("/Users/dev/pointer-app", false),
+            resolve_im_run_workspace("/Users/dev/pointer-app", false).unwrap(),
             ""
+        );
+    }
+
+    /// app data 不可用时，旧沙箱目录判定无从进行——不能当成「非临时目录」丢掉。
+    #[test]
+    fn resolve_im_run_workspace_reports_unavailable_app_data_instead_of_dropping() {
+        let _unavailable = crate::storage::TestAppDataUnavailable::set();
+        let error = resolve_im_run_workspace("/Users/alice/Desktop", false)
+            .expect_err("unavailable app data must be an error, not an empty workspace");
+        assert!(
+            format!("{error:#}").contains("无法获取数据目录"),
+            "unexpected error: {error:#}"
         );
     }
 }

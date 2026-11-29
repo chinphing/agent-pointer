@@ -622,15 +622,24 @@ pub(crate) fn test_light_env() -> Arc<dyn Environment> {
 }
 
 /// 部署档位是否为 headless/desktop（只读一次环境变量，进程内不变）。
-fn deployment_is_remote() -> bool {
+///
+/// 解析失败返回 `Err`：把「档位未知」当成 `local` 会让远程部署下未绑定环境的
+/// 会话在宿主上执行动作（`decide_host_execution` 的 None 分支）。
+fn deployment_is_remote() -> Result<bool> {
     static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        crate::env::provider::ProviderConfig::from_env()
-            .ok()
-            .and_then(|cfg| cfg.resolve(None).ok())
-            .map(|r| r.tier != crate::env::provider::Tier::Local)
-            .unwrap_or(false)
-    })
+    if let Some(remote) = CACHE.get() {
+        return Ok(*remote);
+    }
+    let remote = remote_tier_from_config(crate::env::provider::ProviderConfig::from_env())?;
+    // 只缓存成功结果：解析失败不能被记住成「local」。
+    let _ = CACHE.set(remote);
+    Ok(remote)
+}
+
+fn remote_tier_from_config(
+    cfg: anyhow::Result<crate::env::provider::ProviderConfig>,
+) -> Result<bool> {
+    Ok(cfg?.resolve(None)?.tier != crate::env::provider::Tier::Local)
 }
 
 /// 宿主侧执行准入的纯判定（便于单测，不读全局配置）。
@@ -671,7 +680,7 @@ pub(crate) fn decide_host_execution(
 /// 没有这一关时，沙箱会话的请求会静默回落到宿主（见设计文档 §3.3「不存在宿主侧例外」）。
 pub fn ensure_host_execution_allowed(conversation_id: &str, what: &str) -> Result<()> {
     let bound = session_env::env_for_conversation(conversation_id).map(|env| env.kind());
-    decide_host_execution(bound, deployment_is_remote(), what)
+    decide_host_execution(bound, deployment_is_remote()?, what)
 }
 
 /// 指定工作区的宿主环境。只用于本地档位：路径就是本机路径。
@@ -1012,6 +1021,17 @@ mod tests {
 
     fn temp_env(dir: &Path) -> SessionEnv {
         SessionEnv::open_roots("test", dir, dir, dir).expect("session")
+    }
+
+    /// 档位配置解析失败不能被当成 `local`：远程部署下那会放开宿主执行。
+    #[test]
+    fn remote_tier_from_config_reports_config_failure_instead_of_local() {
+        let error = remote_tier_from_config(Err(anyhow::anyhow!("bad environment config")))
+            .expect_err("config failure must be an error, not `false` (local)");
+        assert!(
+            format!("{error:#}").contains("bad environment config"),
+            "unexpected error: {error:#}"
+        );
     }
 
     #[test]

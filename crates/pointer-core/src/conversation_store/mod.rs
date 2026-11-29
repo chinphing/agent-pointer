@@ -1515,7 +1515,41 @@ impl ConversationStore {
     }
 }
 
+/// Test hook: make [`global_store`] fail on the current thread until dropped.
+///
+/// Mirrors [`crate::storage::TestAppDataUnavailable`]: thread-local, so a test can
+/// prove "store unavailable → `Err`, not an anonymous/empty answer" without
+/// disturbing tests running on other threads.
+#[cfg(test)]
+thread_local! {
+    static TEST_STORE_UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestStoreUnavailable;
+
+#[cfg(test)]
+impl TestStoreUnavailable {
+    pub(crate) fn set() -> Self {
+        TEST_STORE_UNAVAILABLE.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestStoreUnavailable {
+    fn drop(&mut self) {
+        TEST_STORE_UNAVAILABLE.with(|flag| flag.set(false));
+    }
+}
+
 pub fn global_store() -> Result<Arc<ConversationStore>> {
+    #[cfg(test)]
+    if TEST_STORE_UNAVAILABLE.with(std::cell::Cell::get) {
+        return Err(anyhow::anyhow!(
+            "会话库不可用（测试钩子：global store 不可用）"
+        ));
+    }
     if let Some(store) = GLOBAL.get() {
         return Ok(store.clone());
     }

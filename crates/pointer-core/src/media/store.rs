@@ -68,7 +68,7 @@ pub fn short_attachment_id_from_sandbox_rel(raw: &str) -> Option<String> {
 }
 
 fn sandbox_attachment_rel(conversation_id: &str) -> Result<(PathBuf, String)> {
-    let session_user_id = session_user_id_for_conversation(conversation_id);
+    let session_user_id = session_user_id_for_conversation(conversation_id)?;
     let dir = crate::user_data_paths::attachments_host_dir(&session_user_id, conversation_id)?;
     let conv = crate::storage::sanitize_storage_dir_segment(conversation_id.trim());
     let stored = crate::user_data_paths::UserRelPath::new(
@@ -217,7 +217,7 @@ fn resolve_user_rel_host(stored: &crate::user_data_paths::UserRelPath) -> Result
         let uid = if conv.is_empty() {
             crate::session_user_env::current_session_user_id().unwrap_or_default()
         } else {
-            session_user_id_for_conversation(&conv)
+            session_user_id_for_conversation(&conv)?
         };
         if uid.is_empty() && conv.is_empty() {
             log::warn!("media: user relative path has no session user");

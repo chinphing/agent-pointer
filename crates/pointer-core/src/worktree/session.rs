@@ -5,7 +5,7 @@
 //! - created from the conversation's current workspace (the source repository);
 //! - pruned after creation, but never while its conversation still exists.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 
 use std::sync::Arc;
@@ -135,24 +135,19 @@ fn resolve_source_for_conversation(
 }
 
 fn manager_for_conversation(conversation_id: &str) -> Result<WorktreeManager> {
-    let uid = crate::conversation_store::global_store()
-        .ok()
-        .and_then(|store| store.session_user_id(conversation_id).ok())
-        .unwrap_or_default();
+    let uid = crate::conversation_store::global_store()?.session_user_id(conversation_id)?;
     // Sandbox users: keep managed trees under the user data volume so guest
     // path `/data/worktrees/...` stays consistent. Local keeps app_data/worktrees.
-    let cfg = crate::env::provider::ProviderConfig::from_env().ok();
+    // 档位解析失败不能退回 local：那会把沙箱会话的托管 checkout 建到宿主目录。
+    let cfg = crate::env::provider::ProviderConfig::from_env()?;
     let is_sandbox = cfg
-        .and_then(|c| {
-            c.resolve(if uid.trim().is_empty() {
-                None
-            } else {
-                Some(uid.as_str())
-            })
-            .ok()
-        })
-        .map(|r| r.tier != crate::env::provider::Tier::Local)
-        .unwrap_or(false);
+        .resolve(if uid.trim().is_empty() {
+            None
+        } else {
+            Some(uid.as_str())
+        })?
+        .tier
+        != crate::env::provider::Tier::Local;
     if is_sandbox {
         let data = crate::user_data_paths::user_data_host_root(&uid, conversation_id)?;
         let root = data.join("worktrees");
@@ -303,38 +298,40 @@ pub fn remove_for_conversation_with_manager(
 
 /// Sandbox-tier conversations must not create worktrees from a client-supplied
 /// host path. The source must later come from the Environment project path.
+///
+/// Fail-closed: if the tier cannot be determined (unreadable identity, unreadable
+/// or unresolvable environment config) the client path is **rejected** instead of
+/// allowed. A normal local deployment resolves to `local` and is unaffected.
 fn reject_client_host_source_for_sandbox(conversation_id: &str, source: &str) -> Result<()> {
-    let session_user_id = crate::conversation_store::global_store()
-        .ok()
-        .and_then(|store| store.session_user_id(conversation_id).ok())
-        .unwrap_or_default();
-    let cfg = match crate::env::provider::ProviderConfig::from_env() {
-        Ok(cfg) => cfg,
-        Err(error) => {
-            log::warn!(
-                "worktree: failed to read environment config while guarding source conversation={conversation_id}: {error:#}"
-            );
-            return Ok(());
-        }
-    };
-    let uid = session_user_id.trim();
-    let resolved = match cfg.resolve(if uid.is_empty() { None } else { Some(uid) }) {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            log::warn!(
-                "worktree: failed to resolve tier while guarding source conversation={conversation_id}: {error:#}"
-            );
-            return Ok(());
-        }
-    };
-    if resolved.tier == crate::env::provider::Tier::Local {
+    let session_user_id =
+        crate::conversation_store::global_store()?.session_user_id(conversation_id)?;
+    let tier = source_guard_tier(
+        crate::env::provider::ProviderConfig::from_env(),
+        &session_user_id,
+    )
+    .with_context(|| format!("校验 worktree 来源 conversation={conversation_id}"))?;
+    if tier == crate::env::provider::Tier::Local {
         return Ok(());
     }
     log::warn!(
         "worktree: rejected host source for sandbox conversation conversation_id={conversation_id} tier={} source={source}",
-        resolved.tier.as_str()
+        tier.as_str()
     );
     bail!("沙箱会话不能使用宿主路径创建 worktree，请选择沙箱内的项目目录");
+}
+
+/// 守卫用档位。配置读不出 / 解析不出 → `Err`，由调用方拒绝（fail-closed），
+/// 不再当成 `local` 放行。
+fn source_guard_tier(
+    cfg: anyhow::Result<crate::env::provider::ProviderConfig>,
+    session_user_id: &str,
+) -> Result<crate::env::provider::Tier> {
+    let cfg = cfg.context("读取执行环境配置")?;
+    let uid = session_user_id.trim();
+    Ok(cfg
+        .resolve(if uid.is_empty() { None } else { Some(uid) })
+        .context("解析执行档位")?
+        .tier)
 }
 
 fn conversation_still_exists(conversation_id: &str) -> bool {
@@ -355,6 +352,20 @@ mod tests {
         let mut settings = WorktreeSettings::with_root(temp.path().join("managed"));
         settings.keep_count = keep;
         WorktreeManager::new(settings)
+    }
+
+    /// 守卫拿不到档位时必须拒绝（fail-closed），不能当成 `local` 放行。
+    #[test]
+    fn source_guard_reports_unknown_tier_instead_of_allowing() {
+        let error = source_guard_tier(
+            Err(anyhow::anyhow!("bad environment config")),
+            "portal:fanwei1",
+        )
+        .expect_err("unknown tier must reject the client host path, not allow it");
+        assert!(
+            format!("{error:#}").contains("bad environment config"),
+            "unexpected error: {error:#}"
+        );
     }
 
     #[test]

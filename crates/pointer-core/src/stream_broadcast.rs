@@ -44,7 +44,18 @@ fn resolve_session_user_id(
         return Some(uid);
     }
     let cid = conversation_id?;
-    nonempty(&crate::user_storage::session_user_id_for_conversation(cid))
+    // 广播是 fire-and-forget（没有返回值可以传播）：身份查不出来时显式记日志并返回
+    // `None`。`None` 只让非管理员的 SSE 订阅匹配失败（该帧不投递），不会把别人的
+    // 会话帧投给这个用户。
+    match crate::user_storage::session_user_id_for_conversation(cid) {
+        Ok(uid) => nonempty(&uid),
+        Err(error) => {
+            log::warn!(
+                "stream broadcast: session user unavailable conversation_id={cid}: {error:#}"
+            );
+            None
+        }
+    }
 }
 
 fn dispatch_item(item: StreamBroadcastItem) {

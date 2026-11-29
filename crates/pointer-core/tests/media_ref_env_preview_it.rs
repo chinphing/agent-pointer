@@ -338,8 +338,9 @@ fn chat_media_without_env_does_not_read_guest_path() {
     let err = read_chat_media_preview_in_env("v2/uabc/attachments/conv1/pic.png", None)
         .expect_err("no session environment");
     let message = format!("{err:#}");
+    // 没有会话环境、也没有显式身份：媒体守卫直接拒绝（不再静默放行去读宿主 / guest 路径）。
     assert!(
-        message.contains("media file not found") || message.contains("not found"),
+        message.contains("media access denied") || message.contains("not found"),
         "unexpected error: {message}"
     );
 }

@@ -9,8 +9,11 @@
 //!
 //! 结果：B 用户的回合读写到 A 用户的设置。
 //!
-//! 档位说明：standalone（桌面端）回落到本地操作者 `local` 是**预期行为**，所以这里只
-//! 针对 platform（多用户 server）档位断言「无回合身份 → 不得使用进程级登录态」。
+//! 阶段 2 之后这条回落链已经整体删除：两个入口都只认**显式**身份，拿不到就
+//! 返回 `None` / 报错（standalone 也不再回落 `local`，见
+//! `tests/standalone_no_local_identity.rs`）。本用例保留为「进程级登录态不得
+//! 被当成归属」的防回退断言。
+//!
 //! 因此它单独成一个测试二进制：`POINTER_DEPLOYMENT_MODE` / `POINTER_APP_DATA_DIR`
 //! 必须在 `deployment_mode` / `storage::data_dir` 的 `OnceLock` 首次初始化之前设置，
 //! 且本文件只放一个 `#[test]`（同一进程内 env 是全局的）。

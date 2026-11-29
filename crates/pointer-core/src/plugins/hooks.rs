@@ -729,10 +729,18 @@ async fn run_hook_command(
     // async 任务换线程后 thread-local 绑定会丢，因此先按会话重放（`env_for_conversation`）。
     // 两者都拿不到时，只有 standalone 部署才允许按宿主执行；远程部署直接拒绝，
     // 不能把「线程局部丢了」当成「在宿主跑」。
+    // 身份只从会话行显式取（阻塞线程上没有回合上下文，thread-local 只会是空值
+    // 或别人的残留）。拿不到就拒绝执行：空 uid 会让插件子进程缺
+    // `POINTER_PLUGIN_*` / secrets，等于在无主身份下跑用户插件。
     let session_user_id = crate::conversation_store::global_store()
-        .ok()
-        .and_then(|store| store.session_user_id(conversation_id).ok())
-        .unwrap_or_default();
+        .map_err(|e| anyhow!("插件 hook 无法打开会话存储: {e:#}"))?
+        .session_user_id(conversation_id)
+        .map_err(|e| anyhow!("插件 hook 无法解析会话身份: {e:#}"))?
+        .trim()
+        .to_string();
+    if session_user_id.is_empty() {
+        anyhow::bail!("插件 hook 缺少会话身份（session_user_id），拒绝执行");
+    }
     let suits = |env: &std::sync::Arc<dyn crate::env::Environment>| {
         crate::env::session_env::env_matches_session_user(env.as_ref(), &session_user_id)
     };
@@ -742,7 +750,7 @@ async fn run_hook_command(
     let Some(session) = session else {
         anyhow::bail!("插件 hook 缺少当前用户的执行环境");
     };
-    if !session_user_id.trim().is_empty() {
+    {
         let expected = crate::env::SessionScope::id_for(&session_user_id, conversation_id)?;
         if session.scope().id != expected {
             anyhow::bail!("插件 hook 的环境与当前用户不一致");

@@ -86,9 +86,13 @@ pub const LOCAL_USER_ID: &str = "local";
 
 /// 当前身份归属的用户 id：登录用户优先，standalone 回落到 [`LOCAL_USER_ID`]。
 ///
-/// 桌面端 `require_platform_user_id`、Web 端 `platform_session_user_id`
-/// 与用户级运行时设置（`user-settings/<uid>.json`）共用这一套解析，
-/// 不另起第二套「谁算当前用户」的规则。
+/// **只在入口层调用**：桌面端 `require_platform_user_id` / `enter_operator`、
+/// Web 端 `platform_session_user_id`、CLI 启动时显式解析操作者。解析结果必须
+/// 显式往下传（`SessionUserIdGuard` 或 `*_for(uid)`），库内部
+/// （`storage::settings_owner_id` / `AppState::runtime_settings_user_id`）不再
+/// 自己回落——拿不到身份就返回 `None` / 报错。
+///
+/// 这样「谁是当前用户」只有一处规则，且只在边界上回答。
 pub fn owner_user_id(auth: &PlatformAuthManager) -> Option<String> {
     if let Some(uid) = auth.platform_user_id() {
         let uid = uid.trim();

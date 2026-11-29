@@ -1685,7 +1685,10 @@ async fn preview_chat_media(
     require_media_rel_access(&state, &q.storage_rel_path)?;
     let env = media_ref_env(&state, q.conversation_id.as_deref())?;
     let storage_rel_path = q.storage_rel_path.clone();
+    // 归属已由 `require_media_rel_access` 判过；守卫要求显式操作者，带进阻塞闭包。
+    let media_actor = platform_session_user_id(&state);
     let preview = tokio::task::spawn_blocking(move || {
+        let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
         pointer_core::media::read_chat_media_preview_in_env(&storage_rel_path, env)
     })
     .await
@@ -1731,8 +1734,12 @@ async fn preview_media_ref(
     require_media_ref_access(&state, &q.media_ref)?;
     let env = media_ref_env(&state, q.conversation_id.as_deref())?;
     let media_ref = q.media_ref.clone();
+    // 媒体守卫要求显式操作者（库内不再静默放行）：归属已在
+    // `require_media_ref_access` 里判过，这里把同一个身份带进阻塞闭包。
+    let media_actor = platform_session_user_id(&state);
     // 远端后端的读取走网络（阻塞），丢到阻塞线程池，别卡住 tokio worker。
     let preview = tokio::task::spawn_blocking(move || {
+        let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
         pointer_core::media::read_media_ref_preview_in_env(&media_ref, env.as_deref())
     })
     .await
@@ -1749,7 +1756,9 @@ async fn download_media_ref(
     require_media_ref_access(&state, &q.media_ref)?;
     let env = media_ref_env(&state, q.conversation_id.as_deref())?;
     let media_ref = q.media_ref.clone();
+    let media_actor = platform_session_user_id(&state);
     let (body, mime_type, stored_name) = tokio::task::spawn_blocking(move || {
+        let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
         pointer_core::media::media_ref_body_in_env(
             &media_ref,
             env.as_deref(),
@@ -1911,7 +1920,9 @@ async fn download_chat_media(
     require_media_rel_access(&state, &q.storage_rel_path)?;
     let env = media_ref_env(&state, q.conversation_id.as_deref())?;
     let storage_rel_path = q.storage_rel_path.clone();
+    let media_actor = platform_session_user_id(&state);
     let (body, mime_type, stored_name) = tokio::task::spawn_blocking(move || {
+        let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
         pointer_core::media::chat_media_body_in_env(
             &storage_rel_path,
             env.as_deref(),
@@ -1945,7 +1956,9 @@ async fn stream_chat_media(
     require_media_rel_access(&state, &q.storage_rel_path)?;
     let env = media_ref_env(&state, q.conversation_id.as_deref())?;
     let storage_rel_path = q.storage_rel_path.clone();
+    let media_actor = platform_session_user_id(&state);
     let (body, mime_type, stored_name) = tokio::task::spawn_blocking(move || {
+        let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
         pointer_core::media::chat_media_body_in_env(
             &storage_rel_path,
             env.as_deref(),

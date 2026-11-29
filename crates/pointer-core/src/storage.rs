@@ -277,19 +277,14 @@ pub fn share_settings_path() -> Result<PathBuf> {
 fn share_settings_migrated_flag_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("share_settings.seeded"))
 }
-/// 当前这份设置属于谁：线程里的会话用户优先。
-/// 没有会话用户时，standalone 归本地操作者；平台部署不回落到共享文件。
+/// 当前这份设置属于谁：只认**显式**身份（工具上下文 → 同步紧作用域 → 回合快照）。
+///
+/// 库内部不再回落「本地操作者」：standalone 桌面端的操作者由入口层
+/// （Tauri 命令 / `pointer-cli`）用 [`crate::session_user_env::SessionUserIdGuard`]
+/// 显式赋值后再调进来。拿不到身份返回 `None`，调用方必须显式处理，
+/// 不要在这里猜一个 uid——多用户部署下猜出来的就是别人的账号。
 fn settings_owner_id() -> Option<String> {
-    if let Some(uid) = crate::session_user_env::current_session_user_id() {
-        let uid = uid.trim();
-        if !uid.is_empty() {
-            return Some(uid.to_string());
-        }
-    }
-    if crate::deployment_mode::is_standalone() {
-        return Some(crate::platform_auth::LOCAL_USER_ID.to_string());
-    }
-    None
+    crate::session_user_env::current_identity()
 }
 
 fn user_settings_path_for(uid: &str) -> Result<PathBuf> {
@@ -1740,6 +1735,10 @@ mod platform_model_catalog_cache_tests {
         let _lock = test_app_data_dir_lock();
         let dir = tempfile::tempdir().expect("temp data dir");
         set_test_app_data_dir(dir.path().to_path_buf());
+        // 桌面端入口的等价写法：操作者由入口显式赋值。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+            crate::platform_auth::LOCAL_USER_ID.to_string(),
+        );
         let catalog = HashMap::from([("aliyun_qwen".to_string(), vec!["qwen-next".to_string()])]);
 
         save_platform_model_catalog_cache(&catalog).expect("write catalog cache");
@@ -1854,6 +1853,10 @@ mod legacy_context_budget_tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         set_test_app_data_dir(dir.clone());
+        // 桌面端入口的等价写法：操作者由入口显式赋值（库内不再回落 "local"）。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+            crate::platform_auth::LOCAL_USER_ID.to_string(),
+        );
         let path = user_settings_path().expect("user settings path");
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("settings dir");
@@ -2075,6 +2078,10 @@ mod user_overlay_tests {
     #[test]
     fn global_file_never_stores_runtime_settings() {
         with_temp_data_dir(|| {
+            // 桌面端入口的等价写法：操作者由入口显式赋值。
+            let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+                crate::platform_auth::LOCAL_USER_ID.to_string(),
+            );
             let mut user = UserSettings::default();
             user.terminal_env_overrides = [("PATH".to_string(), "/global/bin".to_string())]
                 .into_iter()
@@ -2259,6 +2266,73 @@ mod user_overlay_tests {
                 Some(&"C.UTF-8".to_string())
             );
             assert!(!user_overlay_exists("kept-user"));
+        });
+    }
+}
+
+/// 空身份 fail-closed：库内部不再回落「本地操作者」。
+///
+/// 桌面端由入口层显式赋值（`SessionUserIdGuard`）；没有赋值时读设置只能拿到
+/// 默认值，写设置必须报错，且**不能**顺手在磁盘上造出 `users/local/`。
+#[cfg(test)]
+mod owner_identity_tests {
+    use super::*;
+
+    fn with_temp_data_dir<F: FnOnce(&std::path::Path)>(f: F) {
+        let _lock = test_app_data_dir_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "pointer-owner-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        set_test_app_data_dir(dir.clone());
+        f(&dir);
+        clear_test_app_data_dir();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_identity_reads_defaults_and_save_fails() {
+        with_temp_data_dir(|dir| {
+            // 当前线程没有任何显式身份。
+            assert_eq!(crate::session_user_env::current_identity(), None);
+            assert_eq!(settings_owner_id(), None);
+
+            let loaded = load_user_settings().expect("load with no owner");
+            assert!(loaded.providers.is_empty());
+            assert!(load_user_settings_global().is_ok());
+
+            let err = save_user_settings(&UserSettings::default())
+                .expect_err("save without owner must fail");
+            assert!(
+                format!("{err:#}").contains("缺少当前用户"),
+                "unexpected error: {err:#}"
+            );
+
+            // 不再静默生成本地操作者的用户树。
+            assert!(
+                !dir.join("users").join("local").exists(),
+                "no identity must not create users/local"
+            );
+        });
+    }
+
+    #[test]
+    fn explicit_identity_reads_and_writes_that_user() {
+        with_temp_data_dir(|_dir| {
+            let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+                crate::platform_auth::LOCAL_USER_ID.to_string(),
+            );
+            assert_eq!(
+                settings_owner_id().as_deref(),
+                Some(crate::platform_auth::LOCAL_USER_ID)
+            );
+
+            let mut user = UserSettings::default();
+            user.theme = "dark".into();
+            save_user_settings(&user).expect("save with explicit owner");
+            assert_eq!(load_user_settings().expect("load").theme, "dark");
         });
     }
 }

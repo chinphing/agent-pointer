@@ -95,16 +95,20 @@ pub fn parse_storage_rel(storage_rel_path: &str) -> Result<ParsedMediaRel> {
     }
 }
 
-/// When `SESSION_USER_ID` is active, reject cross-user media paths (new layout only).
-pub fn verify_storage_rel_access(storage_rel_path: &str) -> Result<()> {
-    let actor = crate::session_user_env::current_session_user_id();
-    let Some(ref actor) = actor else {
-        return Ok(());
-    };
+/// 校验媒体路径属于 `actor`（新布局路径）。`actor = None` → **拒绝**。
+///
+/// 这里不读 thread-local：身份由调用方显式给出（工具上下文 / 回合快照 / 入口层
+/// 解析出的操作者）。没有身份就没有可比对的归属，按 fail-closed 拒绝，
+/// 不再静默放行——放行等于让任意会话读到别人的附件。
+pub fn verify_storage_rel_access(actor: Option<&str>, storage_rel_path: &str) -> Result<()> {
     let parsed = parse_storage_rel(storage_rel_path)?;
     if parsed.legacy || parsed.user_segment == ANONYMOUS_SEGMENT {
         return Ok(());
     }
+    let actor = actor
+        .map(str::trim)
+        .filter(|actor| !actor.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("media access denied: no session user"))?;
     let expected_key = user_key(actor);
     let expected_seg = user_storage_segment(actor);
     if parsed.user_segment != expected_key && parsed.user_segment != expected_seg {
@@ -168,28 +172,35 @@ mod tests {
         assert!(parsed.versioned);
         assert_eq!(parsed.kind.as_deref(), Some("attachments"));
         assert_eq!(parsed.file_name, "a.png");
-        let _guard = crate::session_user_env::SessionUserIdGuard::enter("alice@x.com".into());
-        assert!(verify_storage_rel_access(&rel).is_ok());
+        assert!(verify_storage_rel_access(Some("alice@x.com"), &rel).is_ok());
     }
 
     #[test]
     fn verify_allows_anonymous_layout_for_logged_in_actor() {
         let rel = build_storage_rel("", "conv-1", "f.bin");
-        let _guard = crate::session_user_env::SessionUserIdGuard::enter("user-a".into());
-        assert!(verify_storage_rel_access(&rel).is_ok());
+        assert!(verify_storage_rel_access(Some("user-a"), &rel).is_ok());
     }
 
     #[test]
     fn verify_blocks_cross_user_new_layout() {
         let rel = build_storage_rel("user-b", "conv-1", "f.bin");
-        let _guard = crate::session_user_env::SessionUserIdGuard::enter("user-a".into());
-        assert!(verify_storage_rel_access(&rel).is_err());
+        assert!(verify_storage_rel_access(Some("user-a"), &rel).is_err());
     }
 
     #[test]
     fn verify_blocks_cross_user_v2_layout() {
         let rel = build_v2_storage_rel("user-b", "conv-1", "attachments", "f.bin");
-        let _guard = crate::session_user_env::SessionUserIdGuard::enter("user-a".into());
-        assert!(verify_storage_rel_access(&rel).is_err());
+        assert!(verify_storage_rel_access(Some("user-a"), &rel).is_err());
+    }
+
+    /// 空身份不再静默放行：用户作用域路径没有 actor 就是拒绝。
+    #[test]
+    fn verify_denies_user_scoped_path_without_actor() {
+        let rel = build_v2_storage_rel("user-a", "conv-1", "attachments", "f.bin");
+        assert!(verify_storage_rel_access(None, &rel).is_err());
+        assert!(verify_storage_rel_access(Some("   "), &rel).is_err());
+        // 匿名布局与 legacy 路径不涉及归属，保持放行。
+        let anon = build_storage_rel("", "conv-1", "f.bin");
+        assert!(verify_storage_rel_access(None, &anon).is_ok());
     }
 }

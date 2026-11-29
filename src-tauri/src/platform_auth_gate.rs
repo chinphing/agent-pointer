@@ -18,6 +18,22 @@ pub async fn require_logged_in(
     Ok(())
 }
 
+/// 桌面入口的显式操作者绑定：登录用户优先，standalone 归本地操作者。
+///
+/// 库内部（`storage::settings_owner_id` / `AppState::runtime_settings_user_id`）
+/// 不再回落身份，Tauri 命令必须在边界处解析一次再往下走——与
+/// `server/src/main.rs` 的 `SessionUserIdGuard::enter(platform_session_user_id(..))`
+/// 同一套写法。
+///
+/// 只用于**同步**命令：`SessionUserIdGuard` 是线程级的，跨 `await` 会丢。
+/// 拿不到身份时不绑定，下游按 fail-closed 处理。
+pub fn enter_operator(
+    state: &Arc<AppState>,
+) -> Option<pointer_core::session_user_env::SessionUserIdGuard> {
+    pointer_core::platform_auth::owner_user_id(state.active_platform_auth().as_ref())
+        .map(pointer_core::session_user_env::SessionUserIdGuard::enter)
+}
+
 /// Desktop attachment / session-scoped paths: refresh, logged_in, and platform user id.
 ///
 /// 身份规则集中在 `pointer_core::platform_auth::owner_user_id`（登录用户优先，

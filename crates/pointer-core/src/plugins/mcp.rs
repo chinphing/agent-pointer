@@ -104,11 +104,16 @@ impl McpClient {
     }
 
     /// 在指定环境里启动 stdio MCP。插件加载用宿主环境；沙箱会话调用时用会话环境。
+    ///
+    /// `session_user_id`：`Some(uid)` = 用户作用域（插件 MCP），必须非空，
+    /// 空身份直接报错；`None` = 进程级全局 MCP（`pointer-server.toml`），没有
+    /// 用户可归属，按声明环境启动。由调用方显式选择，这里不猜身份。
     pub fn connect_stdio_in(
         plugin_id: &str,
         plugin_dir: &Path,
         decl: &McpServerDecl,
         env: &Arc<dyn crate::env::Environment>,
+        session_user_id: Option<&str>,
     ) -> Result<Arc<McpClient>> {
         if decl.transport != "stdio" {
             return Err(anyhow!(
@@ -131,10 +136,22 @@ impl McpClient {
             };
         let mut argv = vec![command_path.to_string_lossy().into_owned()];
         argv.extend(decl.args.iter().cloned());
-        // 身份只从显式来源取（工具上下文 → 紧作用域 → 回合快照），不直接读
-        // thread-local：调用可能发生在 `spawn_blocking` / 后台任务里，那里的
-        // 线程槽是空的或残留的。空身份只影响 `{{secret}}` 解析（无密钥可注入）。
-        let uid = crate::session_user_env::current_identity().unwrap_or_default();
+        // 身份由调用方显式给出（工具上下文 / 回合快照 / 进程级 None）：
+        // 阻塞线程与后台任务上的 thread-local 是空的或残留的，不能读。
+        let uid = match session_user_id {
+            Some(uid) => {
+                let uid = uid.trim();
+                if uid.is_empty() {
+                    anyhow::bail!(
+                        "MCP server `{}` 缺少会话身份（session_user_id），拒绝启动",
+                        decl.name
+                    );
+                }
+                uid.to_string()
+            }
+            // 进程级全局 MCP：没有用户可归属，只按声明环境启动。
+            None => String::new(),
+        };
         let mut process_env: Vec<(String, String)> = decl
             .env
             .iter()
@@ -211,7 +228,9 @@ impl McpClient {
             anyhow::bail!("MCP 缺少当前用户的执行环境");
         }
         log::info!("mcp: spawn stdio in session {}", session.scope().id);
-        Self::connect_stdio_in(plugin_id, plugin_dir, decl, &session.environment())
+        let uid = crate::session_user_env::current_identity()
+            .ok_or_else(|| anyhow!("MCP 缺少会话身份（session_user_id），拒绝启动"))?;
+        Self::connect_stdio_in(plugin_id, plugin_dir, decl, &session.environment(), Some(&uid))
     }
 
     /// 连接远程 MCP 服务（streamable HTTP，客户端场景）。
@@ -940,7 +959,14 @@ fn activate_mcp_servers_with(
             McpClient::connect_http(plugin_id, decl)
         } else if plugin_id == GLOBAL_MCP_KEY {
             log::info!("mcp: spawn global stdio server {}", decl.name);
-            McpClient::connect_stdio_in(plugin_id, base_dir, decl, &crate::env::process_io())
+            // 全局 MCP 是进程级配置：没有用户可归属，显式传 None。
+            McpClient::connect_stdio_in(
+                plugin_id,
+                base_dir,
+                decl,
+                &crate::env::process_io(),
+                None,
+            )
         } else {
             McpClient::connect_stdio(plugin_id, base_dir, decl)
         };
@@ -1073,7 +1099,7 @@ fn register_mcp_tool(
                 session_decl.name
             );
             let session =
-                McpClient::connect_stdio_in(&plugin_id_owned, &plugin_dir, &session_decl, &env)?;
+                McpClient::connect_stdio_in(&plugin_id_owned, &plugin_dir, &session_decl, &env, Some(&session_user_id))?;
             return session.call_tool(&tool_name, args);
         }
         if stdio {
@@ -1162,6 +1188,8 @@ done
         let _session = crate::env::EnvironmentGuard::enter(
             crate::env::SessionEnv::open_roots("mcp-test", root, root, root).expect("session"),
         );
+        // 会话身份同样是显式来源：插件 MCP 必须有归属用户。
+        let _user = crate::session_user_env::SessionUserIdGuard::enter("mcp-test".into());
         let client = McpClient::connect_stdio("com.example.mcp", &dir, &mcp_decl).expect("connect");
         let tools = client.list_tools().expect("list tools");
         assert_eq!(tools.len(), 1);
@@ -1676,6 +1704,47 @@ done
             Some("sess-new"),
             "重连后应使用新会话 id"
         );
+        client.kill_child();
+    }
+
+    /// 用户作用域的 MCP 拿不到身份就直接拒绝；进程级全局 MCP（`None`）照旧启动。
+    #[test]
+    fn connect_stdio_in_rejects_empty_session_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = write_mcp_plugin(root, "{}");
+        write_server_script(
+            &dir,
+            "demo-mcp",
+            "#!/bin/bash\nwhile IFS= read -r line; do\n  if echo \"$line\" | grep -q '\"initialize\"'; then\n    echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"demo\",\"version\":\"1.0\"}}}'\n  elif echo \"$line\" | grep -q '\"tools/list\"'; then\n    echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}'\n  fi\ndone\n",
+        );
+        let mcp_decl = McpServerDecl {
+            name: "demo".into(),
+            transport: "stdio".into(),
+            command: "bin/demo-mcp".into(),
+            args: vec![],
+            env: HashMap::new(),
+            url: None,
+            headers: None,
+        };
+        let session = crate::env::SessionEnv::open_roots("mcp-test", root, root, root)
+            .expect("session");
+        let env = session.environment();
+
+        // 空身份：拒绝，不启进程。
+        let err = match McpClient::connect_stdio_in("com.example.mcp", &dir, &mcp_decl, &env, Some("  "))
+        {
+            Ok(_) => panic!("empty session user must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err:#}").contains("缺少会话身份"),
+            "unexpected error: {err:#}"
+        );
+
+        // 进程级全局 MCP 显式传 None：没有用户可归属，正常启动。
+        let client = McpClient::connect_stdio_in(GLOBAL_MCP_KEY, &dir, &mcp_decl, &env, None)
+            .expect("global mcp connect");
         client.kill_child();
     }
 }

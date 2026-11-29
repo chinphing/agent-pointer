@@ -350,11 +350,20 @@ pub fn run() {
             if let Err(err) = install_bundled_skills(app) {
                 log::warn!("install bundled skills failed: {err}");
             }
+            // 桌面端入口：显式声明本进程的操作者。standalone 单用户部署下
+            // 所有用户级设置都属于本地操作者（`"local"`）；库内部不再自行回落，
+            // 这里就是唯一赋值点。managed 桌面端未登录时无归属，按默认值启动。
+            let _boot_operator = pointer_core::deployment_mode::is_standalone().then(|| {
+                pointer_core::session_user_env::SessionUserIdGuard::enter(
+                    pointer_core::platform_auth::LOCAL_USER_ID.to_string(),
+                )
+            });
             let app_state = Arc::new(AppState::new());
             // 启动兜底（统一入口）：把已启用插件的技能合并进 general 启用列表（旧代码启用过的插件也能自动恢复）。
             if let Err(err) = app_state.init_launch() {
                 log::warn!("plugin skill reconcile at startup failed: {err}");
             }
+            drop(_boot_operator);
             let auth = app_state.platform_auth.clone();
             let app_for_creds = app_state.clone();
             tauri::async_runtime::spawn(async move {

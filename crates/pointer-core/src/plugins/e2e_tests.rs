@@ -565,6 +565,10 @@ done
     };
 
     // 界面保存（持久化到 user_settings）
+    // 桌面端入口的等价写法：操作者由入口显式赋值（库内不再回落 "local"）。
+    let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+        crate::platform_auth::LOCAL_USER_ID.to_string(),
+    );
     let state = Arc::new(AppState::new());
     let view = state.save_global_mcp_servers(vec![decl]).unwrap();
     assert_eq!(view.servers.len(), 1);

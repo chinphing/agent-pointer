@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::media::layout::parse_storage_rel;
 use crate::media::reply_attachments::{infer_attachment_kind, infer_attachment_mime};
 use crate::media::store::{
-    media_abs_path, save_attachment_bytes, short_attachment_id_from_sandbox_rel,
+    media_abs_path_unscoped, save_attachment_bytes, short_attachment_id_from_sandbox_rel,
     SESSION_SANDBOXES_PREFIX,
 };
 use crate::models::MediaAttachment;
@@ -114,7 +114,9 @@ pub fn validate_webhook_attachments(
                 )
             })?;
         validate_storage_rel_for_conversation(conversation_id, rel)?;
-        let path = media_abs_path(rel)?;
+        // webhook 入站没有会话身份；归属已由上面按 conversation 校验过，
+        // 这里显式走「不再校验用户」的解析，而不是靠媒体守卫静默放行。
+        let path = media_abs_path_unscoped(rel)?;
         if !path.is_file() {
             anyhow::bail!(
                 "attachment file not found: {} (upload first via POST /api/webhooks/:src/upload)",
@@ -229,7 +231,7 @@ mod tests {
             }],
         )
         .unwrap();
-        let abs = media_abs_path(&saved.storage_rel_path).unwrap();
+        let abs = media_abs_path_unscoped(&saved.storage_rel_path).unwrap();
         assert!(abs.is_file());
         assert!(
             saved.storage_rel_path.starts_with("data:attachments/"),

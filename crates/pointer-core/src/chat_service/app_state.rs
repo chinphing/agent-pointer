@@ -752,10 +752,16 @@ impl AppState {
         self.skill_store.for_user(session_user_id)
     }
 
-    /// Skill catalog for the runtime settings user (session TL → platform owner).
+    /// Skill catalog for the runtime settings user.
+    ///
+    /// 拿不到身份时用 **anon 桶**：那是「匿名会话」这个真实存在的作用域
+    /// （启动期装配、匿名会话回合），不是把身份猜成某个用户。入口层若已知
+    /// 操作者，请直接用 [`Self::skills_for`] 显式传 uid。
     pub fn skills(&self) -> Arc<SkillRegistry> {
-        let uid = self.runtime_settings_user_id().unwrap_or_default();
-        self.skill_store.for_user(&uid)
+        match self.runtime_settings_user_id() {
+            Some(uid) => self.skills_for(&uid),
+            None => self.skills_for(""),
+        }
     }
 
     /// Agent catalog for an explicit session user id.
@@ -764,9 +770,13 @@ impl AppState {
     }
 
     /// Agent catalog for the runtime settings user.
+    ///
+    /// 无身份时同 [`Self::skills`]，用 anon 桶。
     pub fn agents(&self) -> Arc<crate::agents::AgentRegistry> {
-        let uid = self.runtime_settings_user_id().unwrap_or_default();
-        self.agent_store.for_user(&uid)
+        match self.runtime_settings_user_id() {
+            Some(uid) => self.agents_for(&uid),
+            None => self.agents_for(""),
+        }
     }
 
     /// 按 PluginRegistry 当前状态装配已启用插件（幂等）：对每个 `Enabled` 插件
@@ -1323,13 +1333,21 @@ impl AppState {
     }
 
     pub fn load_user_settings(&self) -> UserSettings {
-        let Some(uid) = self.runtime_settings_user_id() else {
+        self.load_user_settings_for(self.runtime_settings_user_id().as_deref())
+    }
+
+    /// 显式归属用户的设置（`None` = 没有归属，返回默认值 + 共享设置）。
+    ///
+    /// 入口层（Tauri 命令 / 服务端 handler）解析出操作者后走这里，库内部不再猜身份。
+    pub fn load_user_settings_for(&self, uid: Option<&str>) -> UserSettings {
+        let Some(uid) = uid.map(str::trim).filter(|uid| !uid.is_empty()) else {
             log::info!("user-settings: no owner, using defaults");
             let mut user = UserSettings::default();
             let share = storage::load_share_settings();
             crate::share_settings::apply_share_onto_user(&mut user, &share);
             return user;
         };
+        let uid = uid.to_string();
         let mut user = storage::load_user_settings_for(&uid).unwrap_or_else(|err| {
             log::warn!("user-settings: load {uid} failed: {err:#}");
             UserSettings::default()
@@ -1353,22 +1371,17 @@ impl AppState {
     /// 只认**有明确归属**的来源，按优先级：
     ///
     /// 1. 会话身份（`current_identity`：工具上下文 → 同步紧作用域 → 回合快照）；
-    /// 2. **请求作用域**的平台身份（Web 请求由 `web_request_auth::run_scoped` 挂上）；
-    /// 3. standalone 部署回落到本地操作者（桌面端单用户，`[auth] admins` 同一套解析）。
+    /// 2. **请求作用域**的平台身份（Web 请求由 `web_request_auth::run_scoped` 挂上）。
     ///
-    /// platform 档位下**没有请求作用域、也没有会话身份**时返回 `None`：那正是
-    /// 「并发回合丢了身份」的现场，此时 `active_platform_auth()` 是进程级单值
-    /// （最后一个登录的人），把它当成归属就是让 B 用户读写 A 的设置。
-    /// 调用方必须显式处理 `None`（fail-closed），不要在这里猜。
+    /// 两者都没有时返回 `None`：库内部**不再**回落「本地操作者」。桌面端单用户
+    /// 身份由入口层显式赋值（`SessionUserIdGuard`），调用方必须显式处理 `None`
+    /// （fail-closed），不要在这里猜。
     pub fn runtime_settings_user_id(&self) -> Option<String> {
         if let Some(uid) = crate::session_user_env::current_identity() {
             return Some(uid);
         }
         // 请求作用域里的 auth 是「这一个 HTTP 请求的调用者」，不是进程级登录态。
         if crate::web_request_auth::try_scoped_auth().is_some() {
-            return crate::platform_auth::owner_user_id(self.active_platform_auth().as_ref());
-        }
-        if crate::deployment_mode::is_standalone() {
             return crate::platform_auth::owner_user_id(self.active_platform_auth().as_ref());
         }
         None
@@ -1415,10 +1428,20 @@ impl AppState {
     }
 
     pub fn save_user_settings(&self, user: &UserSettings) -> anyhow::Result<()> {
-        let uid = self
-            .runtime_settings_user_id()
+        self.save_user_settings_for(self.runtime_settings_user_id().as_deref(), user)
+    }
+
+    /// 显式归属用户的设置落盘；没有归属即报错（fail-closed，不猜 uid）。
+    pub fn save_user_settings_for(
+        &self,
+        uid: Option<&str>,
+        user: &UserSettings,
+    ) -> anyhow::Result<()> {
+        let uid = uid
+            .map(str::trim)
+            .filter(|uid| !uid.is_empty())
             .ok_or_else(|| anyhow::anyhow!("用户设置缺少当前用户"))?;
-        storage::save_user_settings_for(&uid, user)
+        storage::save_user_settings_for(uid, user)
     }
 
     pub fn effective_settings(&self) -> crate::models::ModelSettings {
@@ -1467,15 +1490,19 @@ impl AppState {
     }
 
     pub fn effective_settings_view(&self) -> EffectiveSettingsView {
-        let mut user = self.load_user_settings();
+        self.effective_settings_view_for(self.runtime_settings_user_id().as_deref())
+    }
+
+    /// 显式归属用户的设置视图（`None` = 无归属，只返回全局 + 共享设置）。
+    pub fn effective_settings_view_for(&self, uid: Option<&str>) -> EffectiveSettingsView {
+        let mut user = self.load_user_settings_for(uid);
         let platform = self.platform_config.read().clone();
         let mut merged = self.effective_settings();
-        // 运行时设置按用户覆盖：读取和保存同源。Web 请求里线程内会话用户优先；
-        // 桌面端没有线程内会话用户时按当前平台身份读回自己那份，否则设置面板
-        // 保存后读回来永远是全局默认值（全局文件不存这三项）。
-        if let Some(uid) = self.runtime_settings_user_id() {
-            storage::apply_user_runtime_overlay(&mut user, &uid);
-            storage::apply_user_runtime_overlay_to_model_settings(&mut merged, &uid);
+        // 运行时设置按用户覆盖：读取和保存同源。uid 由调用方显式给出，
+        // 后台线程 / 桌面命令线程上不再靠 thread-local 或进程级登录态猜。
+        if let Some(uid) = uid.map(str::trim).filter(|uid| !uid.is_empty()) {
+            storage::apply_user_runtime_overlay(&mut user, uid);
+            storage::apply_user_runtime_overlay_to_model_settings(&mut merged, uid);
         }
         // 管理员口径唯一入口 [`Self::is_admin_session`]：会话票 / `[auth] admins`
         // 名单 / standalone 本地运维会话三选一。设置入口可见性与会话列表可见范围、
@@ -1584,8 +1611,18 @@ impl AppState {
     /// 另保留原有保护：Web 脱敏回传、apiKey 空/"****" 回填、source=platform 不落盘。
     pub fn update_user_settings(
         &self,
+        incoming: UserSettings,
+    ) -> anyhow::Result<EffectiveSettingsView> {
+        self.update_user_settings_for(self.runtime_settings_user_id().as_deref(), incoming)
+    }
+
+    /// 显式归属用户的设置写入。`uid = None` 时读回全局默认值、写入直接报错。
+    pub fn update_user_settings_for(
+        &self,
+        uid: Option<&str>,
         mut incoming: UserSettings,
     ) -> anyhow::Result<EffectiveSettingsView> {
+        let uid = uid.map(str::trim).filter(|uid| !uid.is_empty());
         if incoming.theme.trim().is_empty() {
             incoming.theme = "system".into();
         }
@@ -1599,7 +1636,7 @@ impl AppState {
                 incoming.ui_locale = normalized;
             }
         }
-        let existing = self.load_user_settings();
+        let existing = self.load_user_settings_for(uid);
         let is_admin = self.is_admin_session();
         let response_was_redacted = crate::web_request_auth::scoped_auth_kind().is_some();
         if response_was_redacted && !is_admin {
@@ -1655,9 +1692,9 @@ impl AppState {
             max_parallel_tool_calls: None,
             max_parallel_sub_agents: None,
         };
-        match self.runtime_settings_user_id() {
+        match uid {
             Some(uid) => {
-                if let Err(err) = storage::save_user_runtime_overlay(&uid, &overlay) {
+                if let Err(err) = storage::save_user_runtime_overlay(uid, &overlay) {
                     log::warn!("user-settings: save overlay for {uid} failed: {err:#}");
                 }
             }
@@ -1666,8 +1703,8 @@ impl AppState {
                  terminal env not persisted"
             ),
         }
-        self.save_user_settings(&to_user)?;
-        Ok(self.effective_settings_view())
+        self.save_user_settings_for(uid, &to_user)?;
+        Ok(self.effective_settings_view_for(uid))
     }
 
     pub fn apply_login_credentials(&self, creds: &PlatformLoginCredentials) {
@@ -2422,6 +2459,10 @@ mod active_main_task_board_tests {
     #[test]
     fn update_user_settings_preserves_encrypted_user_key_on_masked_roundtrip() {
         let _guard = isolate_app_data_dir();
+        // 桌面端入口的等价写法：操作者由入口显式赋值，库内不再回落 "local"。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+            crate::platform_auth::LOCAL_USER_ID.to_string(),
+        );
         let state = AppState::new();
         // 1. User types a key → encrypted into provider_keys.enc.
         let mut user = state.load_user_settings();
@@ -2449,6 +2490,10 @@ mod active_main_task_board_tests {
     #[test]
     fn update_user_settings_empty_key_keeps_existing_encrypted_key() {
         let _guard = isolate_app_data_dir();
+        // 桌面端入口的等价写法：操作者由入口显式赋值，库内不再回落 "local"。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+            crate::platform_auth::LOCAL_USER_ID.to_string(),
+        );
         let state = AppState::new();
         let mut user = state.load_user_settings();
         user.providers
@@ -2497,6 +2542,10 @@ mod active_main_task_board_tests {
     #[test]
     fn custom_provider_key_survives_blank_resave() {
         let _guard = isolate_app_data_dir();
+        // 桌面端入口的等价写法：操作者由入口显式赋值，库内不再回落 "local"。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+            crate::platform_auth::LOCAL_USER_ID.to_string(),
+        );
         let state = AppState::new();
         // 1. First save: custom provider with key.
         let mut user = state.load_user_settings();
@@ -2529,6 +2578,10 @@ mod active_main_task_board_tests {
     #[test]
     fn platform_injected_provider_key_survives_blank_resave() {
         let _guard = isolate_app_data_dir();
+        // 桌面端入口的等价写法：操作者由入口显式赋值，库内不再回落 "local"。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+            crate::platform_auth::LOCAL_USER_ID.to_string(),
+        );
         let state = AppState::new();
         // Server.toml custom provider injected into platform (in-memory).
         state
@@ -2566,6 +2619,10 @@ mod active_main_task_board_tests {
     #[test]
     fn platform_provider_fork_with_new_key_persists_to_user_layer() {
         let _guard = isolate_app_data_dir();
+        // 桌面端入口的等价写法：操作者由入口显式赋值，库内不再回落 "local"。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+            crate::platform_auth::LOCAL_USER_ID.to_string(),
+        );
         let state = AppState::new();
         // Server.toml custom provider injected into platform (in-memory).
         state
@@ -3292,7 +3349,8 @@ mod user_runtime_settings_tests {
         )
         .expect("save overlay");
 
-        let view = state.effective_settings_view();
+        // 无 thread-local：身份由入口层解析后**显式传入**（库内不再回落身份）。
+        let view = state.effective_settings_view_for(Some("desk-user"));
         assert_eq!(view.user.max_parallel_tool_calls, Some(3));
         assert_eq!(view.user.max_parallel_sub_agents, Some(2));
         assert_eq!(
@@ -3477,6 +3535,35 @@ mod user_runtime_settings_tests {
         assert_eq!(
             settings.terminal_env_overrides.get("POINTER_CONV_OWNER"),
             Some(&"1".to_string())
+        );
+    }
+
+    /// 空身份 fail-closed：没有归属时读设置只拿默认值，写设置直接报错。
+    /// 桌面端由入口层显式赋值（`SessionUserIdGuard`），库内不再回落「本地操作者」。
+    #[test]
+    fn settings_fail_closed_without_owner() {
+        let _guard = isolate_app_data_dir();
+        let state = AppState::new();
+        assert_eq!(
+            state.runtime_settings_user_id(),
+            None,
+            "没有显式身份时不得猜一个归属用户"
+        );
+
+        let view = state.effective_settings_view_for(None);
+        assert!(view.user.providers.is_empty());
+
+        assert!(
+            state
+                .save_user_settings_for(None, &UserSettings::default())
+                .is_err(),
+            "save without owner must fail"
+        );
+        assert!(
+            state
+                .update_user_settings_for(None, UserSettings::default())
+                .is_err(),
+            "update without owner must fail"
         );
     }
 }

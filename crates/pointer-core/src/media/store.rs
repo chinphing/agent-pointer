@@ -352,6 +352,16 @@ pub fn conversation_media_root() -> Result<PathBuf> {
 }
 
 pub fn media_abs_path(storage_rel_path: &str) -> Result<PathBuf> {
+    let actor = crate::session_user_env::current_identity();
+    media_abs_path_for(actor.as_deref(), storage_rel_path)
+}
+
+/// 显式操作者的媒体路径解析（入口层已解析出身份时用这个）。
+///
+/// `actor = None` 时用户作用域路径会被 [`verify_storage_rel_access`] 拒绝；
+/// 已经有自己授权判定的入口（服务端 `require_media_rel_access`、webhook 的
+/// 会话校验）请显式用 [`media_abs_path_unscoped`]，不要靠这里放行。
+pub fn media_abs_path_for(actor: Option<&str>, storage_rel_path: &str) -> Result<PathBuf> {
     if crate::user_data_paths::is_host_absolute(storage_rel_path) {
         log::warn!("media: refuse host absolute path {}", storage_rel_path);
         anyhow::bail!("宿主绝对路径不能打开");
@@ -361,7 +371,7 @@ pub fn media_abs_path(storage_rel_path: &str) -> Result<PathBuf> {
     }
     let rel = storage_rel_path.trim().trim_start_matches('/');
     if rel.starts_with(&format!("{LAYOUT_VERSION_PREFIX}/")) {
-        if let Err(e) = verify_storage_rel_access(storage_rel_path) {
+        if let Err(e) = verify_storage_rel_access(actor, storage_rel_path) {
             log::info!("media_abs_path verify_storage_rel_access FAILED: {e:#}");
             return Err(e);
         }
@@ -378,7 +388,7 @@ pub fn media_abs_path(storage_rel_path: &str) -> Result<PathBuf> {
         }
         anyhow::bail!("media file not found under app data: {}", path.display());
     }
-    if let Err(e) = verify_storage_rel_access(storage_rel_path) {
+    if let Err(e) = verify_storage_rel_access(actor, storage_rel_path) {
         log::info!("media_abs_path verify_storage_rel_access FAILED: {e:#}");
         return Err(e);
     }

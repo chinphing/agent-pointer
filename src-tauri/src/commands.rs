@@ -522,9 +522,12 @@ pub fn create_console_session(
     cols: u16,
     rows: u16,
 ) -> Result<pointer_core::console_session::ConsoleSessionInfo, String> {
-    // 档位判定要用真实身份：桌面端就是本地操作者（`owner_user_id` 的 standalone 回落）。
+    // 档位判定要用真实身份：桌面端就是本地操作者（入口显式解析，库内不再回落）。
     // 取不到就给空串，交给 core 拒绝（既不在宿主执行，也不建沙箱）。
-    let session_user_id = state.runtime_settings_user_id().unwrap_or_default();
+    let session_user_id = pointer_core::platform_auth::owner_user_id(
+        state.active_platform_auth().as_ref(),
+    )
+    .unwrap_or_default();
     // 归属口径与 Web 路由一致：管理员可以打开别人的会话，档位仍按请求身份解析。
     let request_is_admin = state.is_admin_session();
     state
@@ -637,6 +640,8 @@ pub fn dismiss_terminal_input(
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, Arc<AppState>>) -> Result<EffectiveSettingsView, String> {
+    // 设置归属由入口显式解析（库内部不再回落「本地操作者」）。
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     Ok(state.effective_settings_view())
 }
 
@@ -645,6 +650,7 @@ pub fn update_user_settings(
     state: State<'_, Arc<AppState>>,
     user: UserSettings,
 ) -> Result<EffectiveSettingsView, String> {
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     state.update_user_settings(user).map_err(|e| e.to_string())
 }
 
@@ -727,6 +733,8 @@ pub fn import_external_skills(
     state: State<'_, Arc<AppState>>,
     source_ids: Vec<String>,
 ) -> Result<SkillImportResult, String> {
+    // 入口显式解析操作者：导入与刷新都落在**当前操作者**的技能目录，不落到匿名桶。
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     let result = pointer_core::skills::external_probe::import_external_skills(&source_ids)
         .map_err(|e| e.to_string())?;
     state.skills().reload_meta().map_err(|e| e.to_string())?;
@@ -947,6 +955,7 @@ pub fn list_tools(state: State<'_, Arc<AppState>>) -> Result<Vec<ToolDef>, Strin
 
 #[tauri::command]
 pub fn list_agents(state: State<'_, Arc<AppState>>) -> Result<Vec<AgentDef>, String> {
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     Ok(state.agents().list())
 }
 
@@ -997,9 +1006,11 @@ pub fn preview_computer_round_screen(rel_path: String) -> Result<ComputerAnnotat
 
 #[tauri::command]
 pub fn preview_chat_media(
+    state: State<'_, Arc<AppState>>,
     storage_rel_path: String,
     conversation_id: Option<String>,
 ) -> Result<ChatMediaPreview, String> {
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     let env = conversation_id
         .as_deref()
         .map(str::trim)
@@ -1012,9 +1023,11 @@ pub fn preview_chat_media(
 /// Absolute path for a saved conversation-media file (for desktop video preview via convertFileSrc).
 #[tauri::command]
 pub fn get_chat_media_local_path(
+    state: State<'_, Arc<AppState>>,
     storage_rel_path: String,
     conversation_id: Option<String>,
 ) -> Result<String, String> {
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     if let Some(id) = conversation_id
         .as_deref()
         .map(str::trim)
@@ -1213,7 +1226,11 @@ pub fn open_path_with_default_app(path: String) -> Result<(), String> {
 
 /// Open a saved chat attachment (`conversation-media/...`) with the OS default application.
 #[tauri::command]
-pub fn open_chat_media(storage_rel_path: String) -> Result<(), String> {
+pub fn open_chat_media(
+    state: State<'_, Arc<AppState>>,
+    storage_rel_path: String,
+) -> Result<(), String> {
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     let path = pointer_core::media::media_abs_path(&storage_rel_path).map_err(|e| e.to_string())?;
     open_path_with_system_default(&path)
 }

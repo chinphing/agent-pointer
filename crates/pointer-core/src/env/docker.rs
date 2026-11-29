@@ -934,6 +934,22 @@ fn tier_kind(tier: super::provider::Tier) -> EnvKind {
     }
 }
 
+/// 容器内命令的默认环境。
+///
+/// envd 以 root 启动，子进程沿用它的 `HOME=/root`，但命令实际以 `pointer`
+/// 身份执行（文件属主是 pointer）。不显式给 HOME，`~` 就指向 /root，
+/// 用户级缓存（npm / pip / git config）全会写到容器层，重建即丢。
+fn base_default_env(tier: super::provider::Tier) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), crate::env::mounts::GUEST_HOME.to_string());
+    env.insert("USER".to_string(), "pointer".to_string());
+    env.insert("LOGNAME".to_string(), "pointer".to_string());
+    if tier == super::provider::Tier::Desktop {
+        env.insert("DISPLAY".to_string(), ":99".to_string());
+    }
+    env
+}
+
 #[cfg(test)]
 fn stub_dataplane(kind: EnvKind, capabilities: Capabilities) -> EnvdEnv {
     EnvdEnv::stub_for_tests(EnvdEnvSpec {
@@ -969,10 +985,7 @@ fn connect_dataplane(
         })?;
         let url = format!("http://127.0.0.1:{port}");
         log::info!("docker: connecting envd dataplane container={container} url={url}");
-        let mut default_env = BTreeMap::new();
-        if tier == super::provider::Tier::Desktop {
-            default_env.insert("DISPLAY".into(), ":99".into());
-        }
+        let default_env = base_default_env(tier);
         let kind = tier_kind(tier);
         let capabilities = match tier {
             super::provider::Tier::Desktop => Capabilities::desktop(),
@@ -1172,6 +1185,19 @@ mod tests {
     }
 
     /// 桌面端点由 5900 / 6080 的宿主随机端口拼出来。
+    /// 命令以 pointer 身份跑，`HOME` 必须是它的 home，不能是 envd 的 /root。
+    #[test]
+    fn base_default_env_points_home_at_the_sandbox_user() {
+        let desktop = base_default_env(super::super::provider::Tier::Desktop);
+        assert_eq!(desktop.get("HOME").map(String::as_str), Some("/home/pointer"));
+        assert_eq!(desktop.get("USER").map(String::as_str), Some("pointer"));
+        assert_eq!(desktop.get("DISPLAY").map(String::as_str), Some(":99"));
+
+        let headless = base_default_env(super::super::provider::Tier::Headless);
+        assert_eq!(headless.get("HOME").map(String::as_str), Some("/home/pointer"));
+        assert!(headless.get("DISPLAY").is_none(), "无桌面档位不该有 DISPLAY");
+    }
+
     #[test]
     fn desktop_endpoint_maps_vnc_and_ws() {
         let control = DockerControl {

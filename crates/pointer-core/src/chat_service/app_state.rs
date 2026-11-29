@@ -1,5 +1,5 @@
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -1606,6 +1606,8 @@ impl AppState {
     /// 用户配置板块统一保存入口：前端仍发完整 UserSettings 快照；后端按角色拆写：
     /// - 管理员：共享字段 → `share_settings.json`；个人 + 特权 → 本人 user 文件；
     ///   `terminalEnvOverrides` → 本人 `runtime.json`（并行上限改走 share）。
+    ///   经 [`Self::update_user_settings_from_json`] 进来时，共享层按 payload 的
+    ///   字段存在性合并：没出现的键保留旧值，显式空值才清空。
     /// - 非管理员：只接受个人字段；共享 / 特权从现有值保留，禁止写穿。
     ///
     /// 另保留原有保护：Web 脱敏回传、apiKey 空/"****" 回填、source=platform 不落盘。
@@ -1616,11 +1618,46 @@ impl AppState {
         self.update_user_settings_for(self.runtime_settings_user_id().as_deref(), incoming)
     }
 
+    /// JSON 入口（Web `PUT /api/user-settings`）：额外带上请求体的**字段存在性**。
+    ///
+    /// 管理员保存共享层时必须区分「这次没提供该键」与「显式清空」：反序列化后的
+    /// `UserSettings` 里，payload 没出现的字段都是默认值，两者无法区分。历史缺陷：
+    /// `PUT {"theme":"dark"}` 用默认值全量覆盖了 `share_settings.json`，org 层
+    /// provider / 密钥被清空，所有用户立刻「尚未配置 API Key」。
+    pub fn update_user_settings_from_json(
+        &self,
+        payload: &serde_json::Value,
+    ) -> anyhow::Result<EffectiveSettingsView> {
+        let incoming: UserSettings = serde_json::from_value(payload.clone())
+            .map_err(|err| anyhow::anyhow!("invalid user settings payload: {err}"))?;
+        let keys: HashSet<String> = payload
+            .as_object()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        self.update_user_settings_for_payload(
+            self.runtime_settings_user_id().as_deref(),
+            incoming,
+            Some(&keys),
+        )
+    }
+
     /// 显式归属用户的设置写入。`uid = None` 时读回全局默认值、写入直接报错。
     pub fn update_user_settings_for(
         &self,
         uid: Option<&str>,
+        incoming: UserSettings,
+    ) -> anyhow::Result<EffectiveSettingsView> {
+        self.update_user_settings_for_payload(uid, incoming, None)
+    }
+
+    /// `payload_keys`：
+    /// - `Some(keys)`：管理员共享层按**字段存在性**合并（payload 出现的键才替换）。
+    /// - `None`：调用方给的是完整快照（桌面端 / 测试），沿用整段覆盖。
+    pub fn update_user_settings_for_payload(
+        &self,
+        uid: Option<&str>,
         mut incoming: UserSettings,
+        payload_keys: Option<&HashSet<String>>,
     ) -> anyhow::Result<EffectiveSettingsView> {
         let uid = uid.map(str::trim).filter(|uid| !uid.is_empty());
         if incoming.theme.trim().is_empty() {
@@ -1669,7 +1706,15 @@ impl AppState {
         crate::share_settings::copy_personal_fields(&incoming, &mut to_user);
         if is_admin {
             crate::share_settings::copy_privileged_fields(&incoming, &mut to_user);
-            let share = crate::share_settings::extract_share_slice(&incoming);
+            // 共享层：JSON 入口按字段存在性合并；完整快照入口整段覆盖。
+            let share = match payload_keys {
+                Some(keys) => crate::share_settings::merge_share_slice(
+                    &storage::load_share_settings(),
+                    &incoming,
+                    keys,
+                ),
+                None => crate::share_settings::extract_share_slice(&incoming),
+            };
             if let Err(err) = storage::save_share_settings(&share) {
                 log::error!("share-settings: save failed: {err:#}");
                 return Err(err);
@@ -2712,6 +2757,72 @@ mod active_main_task_board_tests {
         assert_eq!(view.user.providers.len(), 1);
         assert_eq!(view.user.providers[0].api_key, "sk-share-org");
         assert_eq!(view.user.max_parallel_tool_calls, Some(2));
+    }
+
+    /// 管理员部分字段保存（`PUT {"theme":"dark"}`）不得清空共享层 provider。
+    ///
+    /// 现场故障：脚本/客户端只发部分字段时，反序列化后的 `incoming` 里
+    /// providers / model / activeProviderId 都是默认值，旧实现整段覆盖
+    /// `share_settings.json`，于是所有用户立刻「尚未配置 API Key」。
+    /// 现在按 payload 的**字段存在性**合并：没出现的键保留，显式空值才清空。
+    #[test]
+    fn admin_partial_settings_payload_keeps_share_providers() {
+        let _guard = isolate_app_data_dir();
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+            "ops-partial-save-1".to_string(),
+        );
+        let state = AppState::new();
+        state
+            .platform_auth
+            .set_session(admin_scope_session("ops-partial-save-1", true));
+        assert!(state.is_admin_session(), "用例要求管理员会话");
+
+        let mut share = UserSettings::default();
+        share.providers = vec![provider_fixture("deepseek", "sk-share-org", None)];
+        share.active_provider_id = "deepseek".into();
+        share.model = "deepseek-chat".into();
+        crate::storage::save_share_settings(&share).expect("seed share settings");
+
+        // 1. 只带 theme：共享层 provider / model / activeProviderId 必须原样保留。
+        state
+            .update_user_settings_from_json(&serde_json::json!({ "theme": "dark" }))
+            .expect("partial save");
+        let kept = crate::storage::load_share_settings();
+        assert_eq!(kept.providers.len(), 1, "只带 theme 不得清空共享层 provider");
+        assert_eq!(kept.providers[0].id, "deepseek");
+        assert_eq!(kept.providers[0].api_key, "sk-share-org");
+        assert_eq!(kept.active_provider_id, "deepseek");
+        assert_eq!(kept.model, "deepseek-chat");
+        assert_eq!(state.load_user_settings().theme, "dark");
+
+        // 2. 显式 `"providers": []` 是主动清空 —— 必须清得掉。
+        state
+            .update_user_settings_from_json(&serde_json::json!({ "providers": [] }))
+            .expect("clear providers");
+        let cleared = crate::storage::load_share_settings();
+        assert!(cleared.providers.is_empty(), "显式空数组必须能清空");
+        assert_eq!(cleared.model, "deepseek-chat", "未提供的 model 仍保留");
+
+        // 3. 完整 providers payload：正常替换。
+        state
+            .update_user_settings_from_json(&serde_json::json!({
+                "providers": [{
+                    "id": "qwen",
+                    "name": "qwen",
+                    "baseUrl": "https://qwen.example.com/v1",
+                    "apiKey": "sk-qwen",
+                    "models": ["qwen-plus"]
+                }],
+                "activeProviderId": "qwen",
+                "model": "qwen-plus"
+            }))
+            .expect("full save");
+        let replaced = crate::storage::load_share_settings();
+        assert_eq!(replaced.providers.len(), 1);
+        assert_eq!(replaced.providers[0].id, "qwen");
+        assert_eq!(replaced.providers[0].api_key, "sk-qwen");
+        assert_eq!(replaced.active_provider_id, "qwen");
+        assert_eq!(replaced.model, "qwen-plus");
     }
 
     /// 放进 `[auth] admins` 名单的测试账号（独占 uid，避免撞上并发测试）。

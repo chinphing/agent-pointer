@@ -1114,6 +1114,67 @@ fn decrypt_provider_keys_inline(providers: &mut [crate::models::ProviderConfig])
     }
 }
 
+/// How many `share_settings.backup-<ts>.json` copies to keep.
+const SHARE_SETTINGS_BACKUP_KEEP: usize = 5;
+
+/// Copy the current `share_settings.json` aside before it is overwritten.
+///
+/// Best-effort by design: a failed backup never blocks the save (the admin's
+/// explicit action wins), it is only logged.
+fn backup_share_settings_file(path: &std::path::Path) {
+    if !path.is_file() {
+        return;
+    }
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let backup = dir.join(format!("share_settings.backup-{stamp}.json"));
+    if let Err(err) = fs::copy(path, &backup) {
+        log::warn!(
+            "share-settings: backup {} failed: {err}; continuing save",
+            backup.display()
+        );
+        return;
+    }
+    log::info!("share-settings: backup at {}", backup.display());
+    prune_share_settings_backups(dir);
+}
+
+/// Keep only the newest [`SHARE_SETTINGS_BACKUP_KEEP`] backups in `dir`.
+///
+/// The timestamp is `yyyymmdd-HHMMSS`, so plain name ordering is time ordering.
+fn prune_share_settings_backups(dir: &std::path::Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut backups: Vec<std::path::PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| {
+                    name.starts_with("share_settings.backup-") && name.ends_with(".json")
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    if backups.len() <= SHARE_SETTINGS_BACKUP_KEEP {
+        return;
+    }
+    backups.sort();
+    let excess = backups.len() - SHARE_SETTINGS_BACKUP_KEEP;
+    for stale in backups.into_iter().take(excess) {
+        if let Err(err) = fs::remove_file(&stale) {
+            log::warn!(
+                "share-settings: prune backup {} failed: {err}",
+                stale.display()
+            );
+        }
+    }
+}
+
 /// Load org-wide `share_settings.json`. Missing/corrupt → defaults.
 pub fn load_share_settings() -> UserSettings {
     let Ok(path) = share_settings_path() else {
@@ -1135,11 +1196,16 @@ pub fn load_share_settings() -> UserSettings {
 }
 
 /// Persist org-wide share settings (admin path). Encrypts provider keys inline.
+///
+/// The previous file is copied to `share_settings.backup-<yyyymmdd-HHMMSS>.json`
+/// first (last 5 kept): an admin partial save used to wipe org-wide providers,
+/// and without a backup the only copy of the keys was gone.
 pub fn save_share_settings(share: &UserSettings) -> Result<()> {
     let path = share_settings_path()?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    backup_share_settings_file(&path);
     let mut to_save = crate::share_settings::extract_share_slice(share);
     to_save.media_oss = Default::default();
     to_save
@@ -2333,6 +2399,110 @@ mod owner_identity_tests {
             user.theme = "dark".into();
             save_user_settings(&user).expect("save with explicit owner");
             assert_eq!(load_user_settings().expect("load").theme, "dark");
+        });
+    }
+}
+
+/// 共享层写前备份：管理员保存曾把 org 层 provider 全量覆盖成空，
+/// 没有备份就只能翻聊天记录找回密钥。
+#[cfg(test)]
+mod share_settings_backup_tests {
+    use super::*;
+
+    fn with_temp_data_dir<F: FnOnce(&std::path::Path)>(f: F) {
+        let _lock = test_app_data_dir_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "pointer-share-backup-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        set_test_app_data_dir(dir.clone());
+        f(&dir);
+        clear_test_app_data_dir();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn backup_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut names: Vec<std::path::PathBuf> = fs::read_dir(dir)
+            .expect("read data dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| {
+                        name.starts_with("share_settings.backup-") && name.ends_with(".json")
+                    })
+                    .unwrap_or(false)
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn save_keeps_previous_share_file_as_backup() {
+        with_temp_data_dir(|dir| {
+            let mut first = UserSettings::default();
+            first.providers.push(crate::models::ProviderConfig {
+                id: "deepseek".into(),
+                name: "deepseek".into(),
+                base_url: "https://deepseek.example.com/v1".into(),
+                api_key: "sk-org".into(),
+                models: vec!["deepseek-chat".into()],
+                reasoning_in_messages: None,
+                temperature: None,
+                top_p: None,
+                max_tokens: None,
+                context_budget_tokens: None,
+                model_configs: Default::default(),
+                enable_thinking: None,
+                thinking_budget: None,
+                reasoning_effort: None,
+                thinking_protocol: None,
+                thinking_intensity: None,
+                extra_body: None,
+                source: Some("user".into()),
+            });
+            save_share_settings(&first).expect("first save");
+            // 第一次保存时还没有文件 → 不产生备份。
+            assert!(backup_files(dir).is_empty());
+            let before = fs::read_to_string(share_settings_path().unwrap()).expect("read share");
+
+            // 第二次保存（这里模拟把 providers 写空）→ 旧内容必须留在备份里。
+            save_share_settings(&UserSettings::default()).expect("second save");
+            let backups = backup_files(dir);
+            assert_eq!(backups.len(), 1, "备份应生成一份: {backups:?}");
+            let backed_up = fs::read_to_string(&backups[0]).expect("read backup");
+            assert_eq!(backed_up, before, "备份必须是覆盖前的内容");
+            assert!(backed_up.contains("deepseek"));
+            // 备份名带时间戳，便于人工找回。
+            let name = backups[0].file_name().unwrap().to_string_lossy().to_string();
+            assert!(
+                name.starts_with("share_settings.backup-"),
+                "unexpected backup name: {name}"
+            );
+        });
+    }
+
+    #[test]
+    fn prune_keeps_newest_five_backups() {
+        with_temp_data_dir(|dir| {
+            for day in 1..=7 {
+                let name = format!("share_settings.backup-2024010{day}-120000.json");
+                fs::write(dir.join(name), "{}").expect("write synthetic backup");
+            }
+            prune_share_settings_backups(dir);
+            let names: Vec<String> = backup_files(dir)
+                .iter()
+                .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
+                .collect();
+            assert_eq!(names.len(), SHARE_SETTINGS_BACKUP_KEEP, "{names:?}");
+            // 保留的是最新的 5 份（03..07），最旧的两份被删掉。
+            assert!(!names.iter().any(|n| n.contains("20240101")));
+            assert!(!names.iter().any(|n| n.contains("20240102")));
+            assert!(names.iter().any(|n| n.contains("20240107")));
         });
     }
 }

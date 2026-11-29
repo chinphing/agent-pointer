@@ -26,7 +26,7 @@ use pointer_core::{
     models::{
         ChatMediaPreview, ComputerAnnotatedPreview, ComputerMonitor, Conversation,
         DebugSessionSettings, PlatformSettings, SendChatPayload, SkillDef, SkillImportResult,
-        StreamEvent, ToolDef, UserSettings, WebEffectiveSettingsView,
+        StreamEvent, ToolDef, WebEffectiveSettingsView,
     },
     platform_auth::PlatformSessionView,
     platform_config::apply_login_media_oss,
@@ -1212,13 +1212,18 @@ async fn get_settings(
 
 async fn update_user_settings(
     State(state): State<ServerState>,
-    Json(user): Json<UserSettings>,
+    Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<WebEffectiveSettingsView>, ApiError> {
     require_platform_access(&state)?;
     // 写入时也要带会话用户：运行时设置会按用户落到 user-settings/<uid>.json。
     let _user_guard =
         pointer_core::session_user_env::SessionUserIdGuard::enter(platform_session_user_id(&state));
-    let view = state.core.update_user_settings(user).map_err(ApiError)?;
+    // 传原始 JSON 而不是反序列化后的 `UserSettings`：管理员只发部分字段时，
+    // 后端要按「键是否存在」决定共享层字段是保留还是清空。
+    let view = state
+        .core
+        .update_user_settings_from_json(&payload)
+        .map_err(ApiError)?;
     Ok(Json(WebEffectiveSettingsView(view)))
 }
 
@@ -5465,7 +5470,9 @@ impl IntoResponse for ApiError {
             return (StatusCode::FORBIDDEN, msg).into_response();
         }
         // 客户端传的截图相对路径解析不出会话段：请求形状不对，不是权限问题。
-        if msg.contains("invalid_capture_rel_path") {
+        if msg.contains("invalid_capture_rel_path")
+            || msg.contains("invalid user settings payload")
+        {
             return (StatusCode::BAD_REQUEST, msg).into_response();
         }
         if msg.contains("download link expired")

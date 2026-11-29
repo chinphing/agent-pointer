@@ -80,6 +80,45 @@ pub fn extract_share_slice(from: &UserSettings) -> UserSettings {
     share
 }
 
+/// Merge the share-owned slice of `incoming` into `existing_share`, honouring
+/// **which keys the caller actually sent**.
+///
+/// `payload_keys` holds the top-level keys of the raw request body. A
+/// share-owned field is replaced only when its key appears in the payload, so an
+/// explicit `[]` / `null` / `""` still clears it, while an omitted key keeps the
+/// stored value.
+///
+/// Without this, `PUT {"theme":"dark"}` from an admin would overwrite the
+/// org-wide providers with the defaults produced by deserialization, and every
+/// user would immediately see "no API key configured".
+pub fn merge_share_slice(
+    existing_share: &UserSettings,
+    incoming: &UserSettings,
+    payload_keys: &std::collections::HashSet<String>,
+) -> UserSettings {
+    let (Ok(serde_json::Value::Object(mut merged)), Ok(serde_json::Value::Object(sent))) = (
+        serde_json::to_value(existing_share),
+        serde_json::to_value(incoming),
+    ) else {
+        return extract_share_slice(incoming);
+    };
+    for (key, value) in sent {
+        if payload_keys.contains(&key) {
+            merged.insert(key, value);
+        }
+    }
+    match serde_json::from_value::<UserSettings>(serde_json::Value::Object(merged)) {
+        Ok(merged) => extract_share_slice(&merged),
+        Err(err) => {
+            log::warn!(
+                "share-settings: presence merge failed ({err}); \
+                 falling back to full payload share slice"
+            );
+            extract_share_slice(incoming)
+        }
+    }
+}
+
 /// Clear share-owned fields on a user blob before persisting the per-user file.
 pub fn clear_share_fields(user: &mut UserSettings) {
     let defaults = UserSettings::default();
@@ -177,5 +216,100 @@ mod tests {
         assert_eq!(merged.model, "gpt-test");
         assert_eq!(merged.providers.len(), 1);
         assert_eq!(merged.theme, "dark");
+    }
+
+    /// 管理员只带 `theme` 的 payload（前端/脚本部分字段保存）：
+    /// 共享层 provider / model / activeProviderId 必须原样保留。
+    #[test]
+    fn merge_keeps_share_fields_absent_from_payload() {
+        let mut existing = UserSettings::default();
+        existing.providers.push(provider("deepseek", "sk-org"));
+        existing.active_provider_id = "deepseek".into();
+        existing.model = "deepseek-chat".into();
+
+        let payload = serde_json::json!({ "theme": "dark" });
+        let incoming: UserSettings = serde_json::from_value(payload.clone()).unwrap();
+        let keys = payload_keys(&payload);
+
+        let share = merge_share_slice(&existing, &incoming, &keys);
+        assert_eq!(share.providers.len(), 1);
+        assert_eq!(share.providers[0].id, "deepseek");
+        assert_eq!(share.providers[0].api_key, "sk-org");
+        assert_eq!(share.active_provider_id, "deepseek");
+        assert_eq!(share.model, "deepseek-chat");
+    }
+
+    /// 显式 `"providers": []` 是用户主动清空 —— 必须清得掉，不能被当成「没提供」。
+    #[test]
+    fn merge_honours_explicit_empty_providers() {
+        let mut existing = UserSettings::default();
+        existing.providers.push(provider("deepseek", "sk-org"));
+        existing.active_provider_id = "deepseek".into();
+
+        let payload = serde_json::json!({ "providers": [] });
+        let incoming: UserSettings = serde_json::from_value(payload.clone()).unwrap();
+        let keys = payload_keys(&payload);
+
+        let share = merge_share_slice(&existing, &incoming, &keys);
+        assert!(share.providers.is_empty());
+        // 未提供的字段仍然保留。
+        assert_eq!(share.active_provider_id, "deepseek");
+    }
+
+    /// 完整 providers payload：正常替换（含显式空串 key，由调用方回填后再落盘）。
+    #[test]
+    fn merge_replaces_providers_when_payload_carries_them() {
+        let mut existing = UserSettings::default();
+        existing.providers.push(provider("deepseek", "sk-org"));
+        existing.model = "deepseek-chat".into();
+
+        let payload = serde_json::json!({
+            "providers": [{
+                "id": "qwen",
+                "name": "qwen",
+                "baseUrl": "https://qwen.example.com/v1",
+                "apiKey": "sk-new",
+                "models": ["qwen-plus"]
+            }],
+            "model": "qwen-plus"
+        });
+        let incoming: UserSettings = serde_json::from_value(payload.clone()).unwrap();
+        let keys = payload_keys(&payload);
+
+        let share = merge_share_slice(&existing, &incoming, &keys);
+        assert_eq!(share.providers.len(), 1);
+        assert_eq!(share.providers[0].id, "qwen");
+        assert_eq!(share.providers[0].api_key, "sk-new");
+        assert_eq!(share.model, "qwen-plus");
+    }
+
+    fn payload_keys(payload: &serde_json::Value) -> std::collections::HashSet<String> {
+        payload
+            .as_object()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn provider(id: &str, api_key: &str) -> crate::models::ProviderConfig {
+        crate::models::ProviderConfig {
+            id: id.into(),
+            name: id.into(),
+            base_url: format!("https://{id}.example.com/v1"),
+            api_key: api_key.into(),
+            models: vec!["m".into()],
+            reasoning_in_messages: None,
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            context_budget_tokens: None,
+            model_configs: Default::default(),
+            enable_thinking: None,
+            thinking_budget: None,
+            reasoning_effort: None,
+            thinking_protocol: None,
+            thinking_intensity: None,
+            extra_body: None,
+            source: Some("user".into()),
+        }
     }
 }

@@ -109,8 +109,15 @@ impl EnvdEnv {
         let envd_url = spec.envd_url.trim_end_matches('/').to_string();
         let files = EnvdFs::new(&envd_url)?;
         files.wait_ready(READY_WAIT)?;
+        // `reqwest::blocking` 的 ClientBuilder **默认带 30 秒总超时**
+        // （`Timeout(Some(30s))`，作用于整个请求，含读 body）。Process/Start 是
+        // server-streaming：命令静默超过 30 秒，body 读取就会报
+        // `error decoding response body`，被当成进程退出 -1——命令其实还在跑。
+        // 这里关掉总超时：连接阶段由 connect_timeout 管，一元请求各自带
+        // `.timeout(30s)`，流式请求由墙钟/空闲/取消三道闸自己兜底。
         let http = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .timeout(None)
             .build()
             .context("build envd http client")?;
         let mut env = Self {

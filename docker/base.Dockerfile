@@ -24,6 +24,8 @@ ARG GIT_VERSION
 RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \
             s|archive.ubuntu.com|${APT_MIRROR}|g; \
             s|security.ubuntu.com|${APT_MIRROR}|g; \
+            s|mirrors.tuna.tsinghua.edu.cn|${APT_MIRROR}|g; \
+            s|mirrors.aliyun.com|${APT_MIRROR}|g; \
             s|deb.debian.org|${APT_MIRROR}|g" \
         /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true; \
     apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update \
@@ -49,6 +51,8 @@ ARG APT_MIRROR
 RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \
             s|archive.ubuntu.com|${APT_MIRROR}|g; \
             s|security.ubuntu.com|${APT_MIRROR}|g; \
+            s|mirrors.tuna.tsinghua.edu.cn|${APT_MIRROR}|g; \
+            s|mirrors.aliyun.com|${APT_MIRROR}|g; \
             s|deb.debian.org|${APT_MIRROR}|g" \
         /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true; \
     apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update \

@@ -138,7 +138,7 @@ impl DockerSpec {
 /// v14 → v15：envd 随容器自启（root via sudo），不再事后 `docker exec` 拉起。
 /// v15 → v16：浏览器固定开 CDP（只在容器内 `127.0.0.1:9222`，宿主不发布），
 ///   并把宿主界面语言注入容器（`LANG` / `LANGUAGE` / `LC_ALL` / `POINTER_UI_LANG`）。
-const SPEC_VERSION: u32 = 16; // in-container CDP + host UI locale
+const SPEC_VERSION: u32 = 17; // Node 24 + npm in the image
 
 /// 构造 `docker run` 参数。
 ///

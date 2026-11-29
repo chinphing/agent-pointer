@@ -13,6 +13,14 @@
 # （/etc/xdg/openbox/rc.xml）：Chromium 会把上次的窗口尺寸记进 profile，
 # 持久化 profile 之后 --window-size 会被记忆值覆盖，只有 WM 强制最大化才稳。
 # 这里的参数是 openbox 没起来时的兜底。
+# 以 root 调用时先降权到 pointer：Chrome 拒绝以 root 运行（除非拆掉沙箱），
+# 而容器里的 envd / 终端工具都是 root 身份，`open <url>` 会一路走到这里。
+# 用 sudo 转成 pointer 再执行自己，比给 root 加 --no-sandbox 安全得多。
+if [ "$(id -u)" = "0" ]; then
+    exec sudo -n -u pointer env DISPLAY="${DISPLAY:-:99}" HOME=/home/pointer \
+        "$0" "$@"
+fi
+
 SIZE=$(xdpyinfo 2>/dev/null | awk '/dimensions:/{print $2; exit}')
 [ -n "$SIZE" ] || SIZE=1600x1000
 

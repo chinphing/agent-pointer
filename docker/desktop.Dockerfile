@@ -86,7 +86,11 @@ RUN --mount=type=bind,from=chrome,source=google-chrome.deb,target=/tmp/chrome.de
 # 覆盖 /usr/bin/chromium，另给一个好记的名字 /usr/local/bin/browser。
 COPY docker/browser.sh /usr/bin/chromium
 RUN chmod +x /usr/bin/chromium \
- && ln -sf /usr/bin/chromium /usr/local/bin/browser
+ && ln -sf /usr/bin/chromium /usr/local/bin/browser \
+ && ln -sf /usr/bin/chromium /usr/bin/google-chrome-stable \
+ && ln -sf /usr/bin/chromium /usr/bin/google-chrome \
+ && sed -i 's|/usr/bin/google-chrome-stable|/usr/bin/chromium|g; s|/opt/google/chrome/google-chrome|/usr/bin/chromium|g' \
+        /usr/share/applications/*.desktop 2>/dev/null || true
 
 COPY docker/entrypoint-container.sh /usr/local/bin/entrypoint-container.sh
 RUN chmod +x /usr/local/bin/entrypoint-container.sh

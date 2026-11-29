@@ -24,6 +24,8 @@ ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
 RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \
             s|archive.ubuntu.com|${APT_MIRROR}|g; \
             s|security.ubuntu.com|${APT_MIRROR}|g; \
+            s|mirrors.tuna.tsinghua.edu.cn|${APT_MIRROR}|g; \
+            s|mirrors.aliyun.com|${APT_MIRROR}|g; \
             s|deb.debian.org|${APT_MIRROR}|g" \
         /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true; \
     apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update \
@@ -38,6 +40,23 @@ RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \
 # Ubuntu 24.04 的 pip 是 externally-managed：直接 `pip install` 会被拒。
 # 技能一律走自己的 venv（`python3 -m venv`），不受影响；需要装到系统环境时加
 # `--break-system-packages`。
+
+# Node 24：发行版的 `nodejs` 包只带运行时、不带 npm，而技能（如 agent-browser）
+# 全靠 npm 装。这里装官方二进制到 `/usr/local`——它排在 `PATH` 前面，
+# 覆盖 `/usr/bin/node`（18.x），npm/npx 随之自带。
+ARG NODE_VERSION=24.22.3
+ARG NODE_MIRROR=https://cdn.npmmirror.com/binaries/node
+RUN set -eux; \
+    case "$(dpkg --print-architecture)" in \
+        amd64) node_arch=x64 ;; \
+        arm64) node_arch=arm64 ;; \
+        *) echo "unsupported arch $(dpkg --print-architecture)"; exit 1 ;; \
+    esac; \
+    url="${NODE_MIRROR}/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
+    curl -fsSL --retry 3 --max-time 300 -o /tmp/node.tar.xz "$url"; \
+    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner; \
+    rm -f /tmp/node.tar.xz; \
+    node -v; npm -v; npx -v
 
 USER pointer
 WORKDIR /workspace

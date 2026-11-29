@@ -22,6 +22,8 @@ class MockRfb {
   disconnected = 0
   /** 往远端写的剪贴板文本（本地 → 远端）。 */
   pasted: string[] = []
+  /** 合成给客户机的按键：[keysym, code, down]。 */
+  keys: Array<[number, string | null, boolean]> = []
 
   constructor(
     public target: HTMLElement,
@@ -58,6 +60,10 @@ class MockRfb {
 
   clipboardPasteFrom(text: string) {
     this.pasted.push(text)
+  }
+
+  sendKey(keysym: number, code: string | null, down = true) {
+    this.keys.push([keysym, code, down])
   }
 }
 
@@ -131,6 +137,20 @@ function pasteEvent(text: string) {
 }
 
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+/**
+ * 合成 Ctrl+V 的完整按键序列：先松开宿主修饰键（macOS 的 Cmd 在客户机侧是 Super/Alt，
+ * Windows 的 Ctrl 是 Control），再 Ctrl+V —— 否则客户机看到的是 Super+Ctrl+V，不是粘贴。
+ */
+const CTRL_V_KEYS: Array<[number, string, boolean]> = [
+  [0xffeb, 'MetaLeft', false],
+  [0xffe9, 'AltLeft', false],
+  [0xffe3, 'ControlLeft', false],
+  [0xffe3, 'ControlLeft', true],
+  [0x76, 'KeyV', true],
+  [0x76, 'KeyV', false],
+  [0xffe3, 'ControlLeft', false],
+]
 
 function buttonByTitle(host: HTMLElement, title: string) {
   return [...host.querySelectorAll('button')].find((b) => b.getAttribute('title') === title)
@@ -352,7 +372,7 @@ describe('SandboxDesktopPanel', () => {
   })
 
   describe('剪贴板：本地 → 远端', () => {
-    it('接管态按 Cmd+V 推给远端并吃掉默认行为', async () => {
+    it('接管态按 Cmd+V 推给远端、合成 Ctrl+V 并吃掉默认行为', async () => {
       const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
       const rfb = await takeControl(host)
 
@@ -361,10 +381,12 @@ describe('SandboxDesktopPanel', () => {
       await nextTick()
 
       expect(rfb.pasted).toEqual(['local text'])
+      // 只设剪贴板不会触发客户机的粘贴动作：必须补一次 Ctrl+V（宿主 Cmd 也一样）
+      expect(rfb.keys).toEqual(CTRL_V_KEYS)
       expect(event.defaultPrevented).toBe(true)
     })
 
-    it('预览态按 Cmd+V 不往远端写，也不劫持默认行为', async () => {
+    it('预览态按 Cmd+V 不往远端写、不合成按键，也不劫持默认行为', async () => {
       const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
       const rfb = rfbInstances[0]
       rfb.emit('connect')
@@ -376,45 +398,168 @@ describe('SandboxDesktopPanel', () => {
       await nextTick()
 
       expect(rfb.pasted).toEqual([])
+      expect(rfb.keys).toEqual([])
       expect(event.defaultPrevented).toBe(false)
       // 预览态连「发送本地剪贴板」按钮都不出现
       expect(buttonByTitle(host, t('workspace.desktopClipboardSendLocal'))).toBeUndefined()
     })
 
-    it('接管态把 Cmd+V 从 noVNC 键盘手里抢下来，但不阻止浏览器粘贴', async () => {
+    it('Ctrl+Shift+V 交给客户机自己粘：不拦截、不转给接收器、不合成', async () => {
       const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
-      const rfb = rfbInstances[0]
-      rfb.emit('connect')
-      await nextTick()
+      const rfb = await takeControl(host)
+      const sink = host.querySelector('textarea') as HTMLTextAreaElement
 
-      // 模拟 noVNC 插进 .desktop-screen 的 canvas（它自己的 keydown 处理器挂在 canvas 上，
-      // 会 stopPropagation + preventDefault，把 Cmd+V 的默认粘贴吃掉）
+      // 模拟 noVNC 挂在画布上的 keydown：Shift 版必须原样到达它
       const screen = host.querySelector('.desktop-screen') as HTMLElement
       const canvas = document.createElement('canvas')
       screen.appendChild(canvas)
       const seen: KeyboardEvent[] = []
       canvas.addEventListener('keydown', (event) => seen.push(event as KeyboardEvent))
 
-      const shortcut = () =>
-        new KeyboardEvent('keydown', { key: 'v', metaKey: true, bubbles: true, cancelable: true })
-
-      // 预览态不干预键盘
-      const preview = shortcut()
-      canvas.dispatchEvent(preview)
-      expect(seen).toHaveLength(1)
-
-      // 接管态：不让 noVNC 看到，但也不 preventDefault（否则浏览器不会派发 paste）
-      const overlay = buttonContaining(host, t('workspace.desktopTakeControl'))
-      overlay!.click()
+      const down = new KeyboardEvent('keydown', {
+        key: 'v',
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      })
+      canvas.dispatchEvent(down)
       await nextTick()
-      const controlling = shortcut()
-      canvas.dispatchEvent(controlling)
 
       expect(seen).toHaveLength(1)
-      expect(controlling.defaultPrevented).toBe(false)
+      expect(down.defaultPrevented).toBe(false)
+      // 焦点没被挪走：noVNC 继续收键盘
+      expect(document.activeElement).not.toBe(sink)
+
+      // 浏览器随后派发的 paste 也不该被我们处理
+      const event = pasteEvent('terminal paste')
+      document.body.dispatchEvent(event)
+      await nextTick()
+
+      expect(rfb.pasted).toEqual([])
+      expect(rfb.keys).toEqual([])
+      expect(event.defaultPrevented).toBe(false)
     })
 
-    it('页面里的输入框粘贴照常走，不被截走', async () => {      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+    it('预览态 Cmd+V 不拦键盘、不转给接收器', async () => {
+      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+      const rfb = rfbInstances[0]
+      rfb.emit('connect')
+      await nextTick()
+      expect(rfb.viewOnly).toBe(true)
+      const sink = host.querySelector('textarea') as HTMLTextAreaElement
+
+      const screen = host.querySelector('.desktop-screen') as HTMLElement
+      const canvas = document.createElement('canvas')
+      screen.appendChild(canvas)
+      const seen: KeyboardEvent[] = []
+      canvas.addEventListener('keydown', (event) => seen.push(event as KeyboardEvent))
+
+      const down = new KeyboardEvent('keydown', {
+        key: 'v',
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      })
+      canvas.dispatchEvent(down)
+      await flush()
+
+      // 预览态完全不干预：键盘照常到 noVNC（只读态它自己也不发键）
+      expect(seen).toHaveLength(1)
+      expect(down.defaultPrevented).toBe(false)
+      expect(document.activeElement).not.toBe(sink)
+      expect(rfb.pasted).toEqual([])
+      expect(rfb.keys).toEqual([])
+    })
+
+    it('接管态按 Cmd+V 把粘贴转给接收器：推给客户机并合成 Ctrl+V', async () => {
+      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+      const rfb = await takeControl(host)
+      const sink = host.querySelector('textarea') as HTMLTextAreaElement
+      expect(sink).toBeTruthy()
+      const focusBefore = rfb.focused
+
+      const down = new KeyboardEvent('keydown', {
+        key: 'v',
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      })
+      document.body.dispatchEvent(down)
+      await nextTick()
+
+      // 画布不可编辑，浏览器不会给它派发 paste：快捷键把这次粘贴转给隐形接收器
+      expect(document.activeElement).toBe(sink)
+      expect(rfb.keys).toEqual([])
+
+      // 浏览器随后把这次 Cmd+V 的粘贴派发到接收器上
+      const paste = pasteEvent('pointer-paste-ok')
+      sink.dispatchEvent(paste)
+      await nextTick()
+
+      expect(rfb.pasted).toEqual(['pointer-paste-ok'])
+      expect(rfb.keys).toEqual(CTRL_V_KEYS)
+      expect(paste.defaultPrevented).toBe(true)
+      // 接收器不留内容，焦点还给画布继续驱远程桌面
+      expect(sink.value).toBe('')
+      expect(rfb.focused).toBe(focusBefore + 1)
+    })
+
+    it('Windows 的 Ctrl+V 走同一条路', async () => {
+      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+      const rfb = await takeControl(host)
+      const sink = host.querySelector('textarea') as HTMLTextAreaElement
+
+      document.body.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'v', ctrlKey: true, bubbles: true, cancelable: true })
+      )
+      await nextTick()
+      expect(document.activeElement).toBe(sink)
+
+      sink.dispatchEvent(pasteEvent('ctrl text'))
+      await nextTick()
+
+      expect(rfb.pasted).toEqual(['ctrl text'])
+      expect(rfb.keys.map(([keysym]) => keysym)).toEqual(CTRL_V_KEYS.map(([keysym]) => keysym))
+    })
+
+    it('接收器收到空粘贴时不合成按键，焦点仍还给画布', async () => {
+      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+      const rfb = await takeControl(host)
+      const sink = host.querySelector('textarea') as HTMLTextAreaElement
+      const focusBefore = rfb.focused
+
+      document.body.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'v', metaKey: true, bubbles: true, cancelable: true })
+      )
+      await nextTick()
+
+      const paste = pasteEvent('')
+      sink.dispatchEvent(paste)
+      await nextTick()
+
+      expect(rfb.pasted).toEqual([])
+      expect(rfb.keys).toEqual([])
+      expect(paste.defaultPrevented).toBe(false)
+      expect(rfb.focused).toBe(focusBefore + 1)
+    })
+
+    it('收到 paste 事件时同样推给远端并合成 Ctrl+V', async () => {
+      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+      const rfb = await takeControl(host)
+
+      const event = pasteEvent('local text')
+      document.body.dispatchEvent(event)
+      await nextTick()
+
+      expect(rfb.pasted).toEqual(['local text'])
+      // 只设剪贴板不会触发客户机的粘贴动作：必须补一次 Ctrl+V（宿主 Cmd 也一样）
+      expect(rfb.keys).toEqual(CTRL_V_KEYS)
+      expect(event.defaultPrevented).toBe(true)
+    })
+
+    it('页面里的输入框粘贴照常走，不被截走', async () => {
+      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
       const rfb = await takeControl(host)
 
       const input = document.createElement('input')
@@ -424,6 +569,7 @@ describe('SandboxDesktopPanel', () => {
       await nextTick()
 
       expect(rfb.pasted).toEqual([])
+      expect(rfb.keys).toEqual([])
       expect(event.defaultPrevented).toBe(false)
     })
 
@@ -444,6 +590,8 @@ describe('SandboxDesktopPanel', () => {
       await nextTick()
 
       expect(rfb.pasted).toEqual(['manual text'])
+      // 手动粘贴那条路只设置客户机剪贴板，不自动合成 Ctrl+V
+      expect(rfb.keys).toEqual([])
       // 发出去后输入框收起
       expect(host.querySelector('input')).toBeNull()
     })
@@ -457,6 +605,8 @@ describe('SandboxDesktopPanel', () => {
       await flush()
 
       expect(rfb.pasted).toEqual(['from clipboard'])
+      // 工具栏按钮只设置剪贴板，不合成 Ctrl+V（用户可能想稍后再粘）
+      expect(rfb.keys).toEqual([])
       expect(host.querySelector('input')).toBeNull()
     })
   })

@@ -115,6 +115,17 @@
       <div ref="screenRef" class="desktop-screen absolute inset-0 overflow-hidden" />
 
       <!--
+        画布不是可编辑元素，浏览器不会给它派发 paste 事件——Cmd/Ctrl+V 需要一个可编辑的
+        接收器。它只在粘贴那一刻临时拿焦点（见 onPasteShortcut），处理完立刻还给画布。
+      -->
+      <textarea
+        ref="pasteSinkRef"
+        aria-hidden="true"
+        tabindex="-1"
+        class="pointer-events-none absolute left-0 top-0 h-px w-px resize-none opacity-0"
+      />
+
+      <!--
         默认只读：容器桌面常常正在被 agent 操作，直接接管会互相抢鼠标。
         点这个半透明按钮才把键盘鼠标交给虚拟机；Esc 或工具栏「释放」退回只读。
       -->
@@ -200,6 +211,8 @@ const remoteCopied = ref(false)
 const pasteFallbackOpen = ref(false)
 const pasteFallbackText = ref('')
 const pasteFallbackInputRef = ref<HTMLInputElement | null>(null)
+/** 粘贴接收器：画布不可编辑，浏览器只会给可编辑元素派发 paste 事件。 */
+const pasteSinkRef = ref<HTMLTextAreaElement | null>(null)
 
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -297,6 +310,40 @@ function sendTextToRemote(text: string) {
   return true
 }
 
+/** Control_L / Super_L / Alt_L / 'v' 的 X keysym：合成 Ctrl+V 用。 */
+const KEYSYM_CONTROL_L = 0xffe3
+const KEYSYM_SUPER_L = 0xffeb
+const KEYSYM_ALT_L = 0xffe9
+const KEYSYM_V = 0x76
+
+/**
+ * 把文本推给客户机剪贴板，再合成一次 Ctrl+V —— 只设剪贴板不会触发客户机的粘贴动作，
+ * 用户按一次 Cmd+V 光标处什么都不会出现。宿主是 Cmd 还是 Ctrl 都一样发 Ctrl+V，
+ * 客户机行为一致（`sendKey(keysym, code, down)` 是 noVNC 公开 API）。
+ *
+ * 合成前先把宿主的修饰键在客户机侧松开：macOS 的 Cmd 早被 noVNC 转成了 Super（部分版本
+ * 映射成 Alt），Windows 的 Ctrl 是 Control，不清掉客户机看到的是 Super+Ctrl+V / Alt+Ctrl+V，
+ * 那不是粘贴（实测：客户机收到的 Super_L 还在按下状态时，xterm 不会响应 Ctrl+V）。
+ */
+function pasteTextToRemote(text: string) {
+  if (!sendTextToRemote(text)) return false
+  const target = rfb!
+  target.sendKey(KEYSYM_SUPER_L, 'MetaLeft', false)
+  target.sendKey(KEYSYM_ALT_L, 'AltLeft', false)
+  target.sendKey(KEYSYM_CONTROL_L, 'ControlLeft', false)
+  target.sendKey(KEYSYM_CONTROL_L, 'ControlLeft', true)
+  target.sendKey(KEYSYM_V, 'KeyV', true)
+  target.sendKey(KEYSYM_V, 'KeyV', false)
+  target.sendKey(KEYSYM_CONTROL_L, 'ControlLeft', false)
+  return true
+}
+
+/**
+ * 上一次粘贴快捷键是否带 Shift（`paste` 事件本身不带修饰键信息，只能从 keydown 记）。
+ * Ctrl+Shift+V 是终端里的粘贴，归客户机自己处理，我们不拦也不合成。
+ */
+let pasteWithShift = false
+
 /** 页面里的输入框/可编辑区域要正常粘贴，不能被我们截走。 */
 function isEditableTarget(target: EventTarget | null) {
   const el = target as HTMLElement | null
@@ -306,29 +353,56 @@ function isEditableTarget(target: EventTarget | null) {
 }
 
 /**
- * Cmd/Ctrl+V：接管态把剪贴板文本推给远端，并吃掉默认行为（否则浏览器什么都不做，
- * 用户会以为粘贴失败）。预览态、页面其它输入框一律放行。
+ * Cmd/Ctrl+V：接管态把剪贴板文本推给远端并合成 Ctrl+V（一次就粘上），
+ * 再吃掉默认行为（否则浏览器什么都不做，用户会以为粘贴失败）。
+ * 预览态、页面其它输入框、Ctrl/Cmd+Shift+V 一律放行。
  */
 function onPaste(event: Event) {
+  const shifted = pasteWithShift
+  pasteWithShift = false
   if (!canSendToRemote()) return
-  if (isEditableTarget(event.target)) return
+  const sink = pasteSinkRef.value
+  const fromSink = !!sink && event.target === sink
+  // 页面里真正的输入框照常粘贴；只有我们自己的粘贴接收器例外
+  if (!fromSink && isEditableTarget(event.target)) return
+  // Shift 版是客户机自己的粘贴（终端里 Ctrl+Shift+V），不推剪贴板也不合成
+  if (shifted) return
   const text = (event as ClipboardEvent).clipboardData?.getData('text/plain') ?? ''
-  if (!sendTextToRemote(text)) return
-  event.preventDefault()
+  if (pasteTextToRemote(text)) event.preventDefault()
+  if (fromSink) {
+    // 文本已经推给客户机了，接收器不留内容，焦点还给画布继续驱远程桌面
+    sink.value = ''
+    rfb?.focus()
+  }
 }
 
 /**
  * noVNC 的键盘处理器（挂在画布上）对每个 keydown 都 stopPropagation + preventDefault，
- * 接管态下画布有焦点时，Cmd/Ctrl+V 的默认粘贴会被它吃掉，`paste` 事件根本不会派发。
- * 所以在捕获阶段先把粘贴快捷键从 noVNC 手里抢下来：只阻断传播（远端不会额外收到一次
- * Ctrl+V 去粘旧内容），**不** preventDefault，浏览器照常派发 paste，交给 onPaste。
+ * 接管态下画布有焦点时，Cmd/Ctrl+V 会被它吃掉；更根本的是画布不可编辑，浏览器不会给
+ * 它派发 paste 事件。所以这里把这次粘贴转交给隐形接收器：
+ * 只 stopPropagation（远端不会多收一个空 Ctrl+V）、不 preventDefault，
+ * 浏览器照常把粘贴派发到接收器上，由 onPaste 处理。
+ *
+ * Ctrl/Cmd+Shift+V 例外：不拦，让 noVNC 原样转发给客户机（终端粘贴就是它）。
  */
 function onPasteShortcut(event: KeyboardEvent) {
   if (!canSendToRemote()) return
   if (isEditableTarget(event.target)) return
   if (!(event.metaKey || event.ctrlKey) || event.altKey) return
   if (event.key.toLowerCase() !== 'v') return
+  if (event.shiftKey) {
+    pasteWithShift = true
+    return
+  }
+  pasteWithShift = false
   event.stopPropagation()
+  const sink = pasteSinkRef.value
+  if (!sink) return
+  sink.focus()
+  // 兜底：这一轮没等到 paste（浏览器不派发）就把焦点还回去，别让键盘卡在接收器上
+  setTimeout(() => {
+    if (document.activeElement === sink) rfb?.focus()
+  }, 0)
 }
 
 /** 工具栏「发送本地剪贴板」：先读系统剪贴板，读不到就退化成手动粘贴输入框。 */
@@ -338,6 +412,7 @@ async function sendLocalClipboard() {
     try {
       const text = await clipboard.readText()
       if (text) {
+        // 只设置客户机剪贴板，不合成 Ctrl+V：用户可能想稍后再粘
         sendTextToRemote(text)
         return
       }
@@ -345,6 +420,10 @@ async function sendLocalClipboard() {
       // 无权限 / 非 secure context：走下面的退化输入框
     }
   }
+  openFallbackPaste()
+}
+
+function openFallbackPaste() {
   pasteFallbackOpen.value = true
   // 打开就聚焦，用户可以直接 Cmd+V 进来（输入框里的 paste 不会被我们截走）
   void nextTick(() => pasteFallbackInputRef.value?.focus())

@@ -2376,6 +2376,13 @@ mod tests {
 
     #[test]
     fn admin_panel_request_on_sandbox_deployment_binds_local_env() {
+        // 面板要真跑列目录与 git status，得走 LocalEnv 的目录沙箱；沙箱不可用时
+        // （例如 Ubuntu 24.04 默认禁止非特权用户命名空间）跳过并打印原因。
+        if crate::env::skip_test_without_sandbox(
+            "admin_panel_request_on_sandbox_deployment_binds_local_env",
+        ) {
+            return;
+        }
         // provider = desktop（非 local 档位）+ admin 身份 + 工作区路径：
         // 面板必须拿到 LocalEnv，列目录与 git status 都要成功。
         let cfg = sandbox_deployment_cfg();

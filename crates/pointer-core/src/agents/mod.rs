@@ -1520,6 +1520,28 @@ mod builtin_agent_tests {
     }
 
     #[test]
+    fn computer_os_prompts_avoid_retired_slots() {
+        // 注入器只发四个槽位；下面那条用例只检查当前平台的提示词，CI 跑 Linux 会漏掉
+        // macOS / Windows 的同类残留，所以三个平台各查一遍。
+        for (os, prompt) in [
+            ("macos", COMPUTER_OS_PROMPT_MACOS),
+            ("windows", COMPUTER_OS_PROMPT_WINDOWS),
+            ("linux", COMPUTER_OS_PROMPT_LINUX),
+        ] {
+            for retired in [
+                "[Annotated after action]",
+                "[Zoom pointer after action]",
+                "[Zoom bottom after action]",
+            ] {
+                assert!(
+                    !prompt.contains(retired),
+                    "{os} prompt still references retired slot {retired}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn computer_builtin_manifest_parses_and_loads() {
         let raw = include_str!("computer/AGENT.md");
         let comm = builtin_computer_communication();

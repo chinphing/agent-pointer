@@ -389,6 +389,12 @@ mod tests {
 
     #[test]
     fn activate_plugin_registers_all_capabilities_with_plugin_id() {
+        // sidecar 工具要在会话沙箱里真跑脚本，沙箱不可用时跳过。
+        if crate::env::skip_test_without_sandbox(
+            "activate_plugin_registers_all_capabilities_with_plugin_id",
+        ) {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let (reg, plugin_dir, _env) = registry_fixture(&tmp);
 

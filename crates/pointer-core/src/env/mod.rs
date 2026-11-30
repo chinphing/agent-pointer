@@ -32,6 +32,15 @@ pub mod session_env;
 pub mod session_snapshot;
 
 pub use local::LocalEnv;
+/// 测试用：沙箱不可用时打印原因并让用例提前返回（true = 已跳过）。
+#[cfg(test)]
+pub(crate) fn skip_test_without_sandbox(test_name: &str) -> bool {
+    if local::sandbox_exec_available() {
+        return false;
+    }
+    eprintln!("skip {test_name}: 当前平台没有可用的目录沙箱，无法真跑外部脚本");
+    true
+}
 pub use pathmap::{Mount, MountSpec, PathMap};
 pub use session::{SessionEnv, SessionScope};
 

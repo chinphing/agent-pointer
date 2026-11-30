@@ -1707,7 +1707,9 @@ mod unified_sub_agent_concurrency_tests {
 
     #[test]
     fn follows_the_single_visible_knob() {
-        assert_eq!(effective_sub_agent_concurrency(Some(50)), 50);
+        // 上限随机器核数变化（核数×10，夹在 32..=100），所以按 ceiling 断言，不写死 50。
+        let ceiling = max_children_per_agent_ceiling();
+        assert_eq!(effective_sub_agent_concurrency(Some(50)), 50.min(ceiling));
         assert_eq!(effective_sub_agent_concurrency(Some(0)), 1);
         assert_eq!(
             effective_sub_agent_concurrency(Some(u32::MAX)),
@@ -1735,7 +1737,7 @@ mod unified_sub_agent_concurrency_tests {
         );
         assert_eq!(
             effective_sub_agent_concurrency(legacy.max_parallel_sub_agents),
-            50,
+            50.min(max_children_per_agent_ceiling()),
             "a legacy maxChildrenPerAgent=8 must not pin the fan-out"
         );
     }

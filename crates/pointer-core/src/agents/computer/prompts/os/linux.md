@@ -83,7 +83,7 @@ Do **not** use the application search overlay, menu, or panel for that case whil
 
 7. **Panel / dock**
    - Single-click a pinned launcher on a bottom or side panel when visible in
-     **`[Zoom bottom after action]`** or the main screen.
+     **`[Screen after action]`** or the main screen.
 
 8. **Terminal (`xdg-open`)**
    - `xdg-open <path>` opens a file or URL with the default app.

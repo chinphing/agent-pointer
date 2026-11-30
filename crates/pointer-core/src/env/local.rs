@@ -655,7 +655,7 @@ fn confine_argv(
     if argv.is_empty() {
         bail_empty_exec()?;
     }
-    if cfg!(target_os = "linux") && command_on_path("bwrap") {
+    if cfg!(target_os = "linux") && bwrap_usable() {
         let mut wrapped = vec!["bwrap".to_string(), "--die-with-parent".to_string()];
         for spec in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/opt"] {
             let path = Path::new(spec);
@@ -691,7 +691,7 @@ fn confine_argv(
         log::info!("local env: confined exec via bwrap cwd={}", cwd.display());
         return Ok(wrapped);
     }
-    if cfg!(target_os = "macos") && command_on_path("sandbox-exec") {
+    if cfg!(target_os = "macos") && macos_sandbox_usable() {
         let profile = macos_profile(home, data, workspace);
         let mut wrapped = vec!["sandbox-exec".to_string(), "-p".into(), profile];
         wrapped.extend(argv.iter().cloned());
@@ -702,6 +702,81 @@ fn confine_argv(
         return Ok(wrapped);
     }
     anyhow::bail!("当前平台没有可用的目录沙箱，已拒绝在用户会话里执行命令")
+}
+
+/// bwrap 装了不等于能用：Ubuntu 24.04 默认禁止非特权用户命名空间，这时 bwrap
+/// 以退出码 1 收场且没有 stdout，每条命令都变成看不懂的失败。
+/// 探测一次并缓存：真跑一条最简命令，跑通才算可用。
+fn bwrap_usable() -> bool {
+    static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USABLE.get_or_init(|| {
+        if !command_on_path("bwrap") {
+            return false;
+        }
+        let ok = probe_sandbox(&[
+            "bwrap",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 0",
+        ]);
+        if !ok {
+            log::warn!("local env: bwrap 存在但无法建用户命名空间，按没有可用沙箱处理");
+        }
+        ok
+    })
+}
+
+/// 同上，macOS 的 `sandbox-exec` 也要真跑一次才算可用。
+fn macos_sandbox_usable() -> bool {
+    static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USABLE.get_or_init(|| {
+        if !command_on_path("sandbox-exec") {
+            return false;
+        }
+        let ok = probe_sandbox(&[
+            "sandbox-exec",
+            "-p",
+            "(version 1)(allow default)",
+            "/usr/bin/true",
+        ]);
+        if !ok {
+            log::warn!("local env: sandbox-exec 存在但跑不通，按没有可用沙箱处理");
+        }
+        ok
+    })
+}
+
+/// 真跑一条最简命令，退出码 0 才算沙箱可用。
+fn probe_sandbox(argv: &[&str]) -> bool {
+    let Some((program, args)) = argv.split_first() else {
+        return false;
+    };
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// 当前平台是否有**真正可用**的目录沙箱（探测过，不是只看装没装）。
+///
+/// 要真跑外部脚本的用例先问这个；不可用时跳过并打印原因，绝不无沙箱直跑。
+#[cfg(test)]
+pub(crate) fn sandbox_exec_available() -> bool {
+    if cfg!(target_os = "linux") {
+        return bwrap_usable();
+    }
+    if cfg!(target_os = "macos") {
+        return macos_sandbox_usable();
+    }
+    false
 }
 
 fn existing_canonical(path: PathBuf) -> PathBuf {
@@ -889,6 +964,14 @@ mod tests {
             }
         }
         panic!("exec 未达到预期（重试 4 次）: {last:?}");
+    }
+
+    #[test]
+    fn probe_sandbox_requires_zero_exit() {
+        // 探测只认退出码 0：跑不通的程序必须判为不可用，不能当成"装了就能用"。
+        assert!(probe_sandbox(&["/bin/sh", "-c", "exit 0"]));
+        assert!(!probe_sandbox(&["/bin/sh", "-c", "exit 1"]));
+        assert!(!probe_sandbox(&["/nonexistent/probe-binary"]));
     }
 
     #[test]

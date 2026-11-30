@@ -179,6 +179,16 @@ pub fn resolve_im_run_workspace(
 
 /// System-prompt block listing IM-only user commands (reset, agent switch).
 pub fn im_session_commands_block(registry: &AgentRegistry) -> String {
+    im_session_commands_block_for(registry, crate::i18n::current_ui_locale())
+}
+
+/// 同 [`im_session_commands_block`]，但界面语言由调用方给定。
+///
+/// 语言取自磁盘设置时，块里的代理名会在构建中途被别的写者换掉；测试需要固定语言。
+pub(crate) fn im_session_commands_block_for(
+    registry: &AgentRegistry,
+    locale: crate::i18n::UiLocale,
+) -> String {
     let mut lines = vec![
         "[IM Channel Session]".to_string(),
         "The user is chatting through an IM integration (Feishu, DingTalk, WeCom, or Weixin)."
@@ -195,7 +205,6 @@ pub fn im_session_commands_block(registry: &AgentRegistry) -> String {
         "Available agents:".to_string(),
     ];
 
-    let locale = crate::i18n::current_ui_locale();
     for def in im_visible_workers(registry) {
         let label = crate::agents::agent_display_label_for(&def, locale);
         lines.push(format!("- `{}` / `{}`", def.id, label));
@@ -271,14 +280,13 @@ mod tests {
 
     #[test]
     fn im_commands_block_lists_reset_and_visible_agents_only() {
-        // The block and the expected labels are both rendered with
-        // `current_ui_locale()`, which reads the app data dir from disk. Hold the
-        // data-dir lock so a concurrent test cannot swap that dir between the two
-        // reads (which flips the locale mid-test).
+        // 语言由测试显式传入：块与期望标签用同一份 locale。以前两边各自读磁盘上的
+        // uiLocale，并行测试换掉数据目录后两次读到的语言不同，断言就随机挂。
         let _data_dir_guard = crate::storage::test_app_data_dir_lock();
+        let locale = crate::i18n::UiLocale::ZhCn;
         let registry = crate::agents::AgentRegistry::new();
         crate::agents::register_builtin_agents(&registry);
-        let block = im_session_commands_block(&registry);
+        let block = im_session_commands_block_for(&registry, locale);
         assert!(block.contains("/new"));
         assert!(block.contains("新对话"));
         assert!(block.contains("final"));
@@ -286,7 +294,6 @@ mod tests {
         assert!(block.contains("general"));
         assert!(block.contains("coder"));
         assert!(block.contains("computer"));
-        let locale = crate::i18n::current_ui_locale();
         assert!(block.contains(&crate::i18n::t(locale, "agents.general")));
         assert!(block.contains(&crate::i18n::t(locale, "agents.coder")));
         assert!(block.contains(&crate::i18n::t(locale, "agents.computer")));

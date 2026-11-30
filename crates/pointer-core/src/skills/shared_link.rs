@@ -7,7 +7,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Ensure `link` is a directory symlink to `target`.
 ///

@@ -41,10 +41,6 @@ impl EnvdFs {
         Ok(Self { http, envd_url })
     }
 
-    pub(crate) fn envd_url(&self) -> &str {
-        &self.envd_url
-    }
-
     /// 轮询 `/health`，直到就绪或超时。
     pub(crate) fn wait_ready(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;

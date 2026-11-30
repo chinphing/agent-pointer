@@ -96,12 +96,6 @@ pub(crate) fn session_host_file(env: &dyn crate::env::Environment, path: &Path) 
     session_env_path(env, path)
 }
 
-/// 路径必须落在当前会话里。没有会话就拒绝。
-pub(crate) fn ensure_inside_user_env(path: &Path) -> Result<()> {
-    let session = crate::env::require_session()?;
-    session_env_path(session.environment().as_ref(), path).map(|_| ())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

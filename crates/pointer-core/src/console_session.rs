@@ -655,7 +655,7 @@ mod tests {
         cached_env_matches_plan, console_env_plan, console_env_with, normalize_directory,
         resolve_console_user_id, spawn_console_session, ConsoleEnvPlan, ConsoleSessionInfo,
     };
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::path::Path;
     use std::sync::Arc;
 

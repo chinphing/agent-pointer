@@ -6,7 +6,6 @@
 //! 协议要点见 `remote.rs` 模块头（Connect streaming、`/files`、PTY 字段层级）。
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -28,6 +27,7 @@ const START_EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 3600;
 const READY_WAIT: Duration = Duration::from_secs(30);
 
+#[cfg(test)]
 const BASE64: base64::engine::general_purpose::GeneralPurpose =
     base64::engine::general_purpose::STANDARD;
 
@@ -156,10 +156,6 @@ impl EnvdEnv {
 
     pub(crate) fn envd_url(&self) -> &str {
         &self.envd_url
-    }
-
-    pub(crate) fn files(&self) -> &EnvdFs {
-        &self.files
     }
 
     /// 只换工作区根（挂载不变时 Docker 复用容器）。
@@ -1361,6 +1357,7 @@ pub(crate) fn encode_connect_frame(payload: &[u8]) -> Vec<u8> {
 }
 
 /// 解 Connect 响应帧，返回 `(flags, body)`；遇到 `flags & 0x02`（流结束）后停止。
+#[cfg(test)]
 pub(crate) fn decode_connect_frames(raw: &[u8]) -> Vec<(u8, Vec<u8>)> {
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -1381,6 +1378,7 @@ pub(crate) fn decode_connect_frames(raw: &[u8]) -> Vec<(u8, Vec<u8>)> {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct ParsedExec {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -1389,6 +1387,7 @@ pub(crate) struct ParsedExec {
     pub timed_out: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn parse_exec_frames(raw: &[u8]) -> ParsedExec {
     let mut out = ParsedExec::default();
     for (flags, body) in decode_connect_frames(raw) {
@@ -1501,6 +1500,7 @@ fn unique_suffix() -> String {
 mod tests {
     use super::*;
 
+    #[test]
     fn connect_frame_roundtrip() {
         let payload = br#"{"process":{"cmd":"true"}}"#;
         let framed = encode_connect_frame(payload);
@@ -1617,6 +1617,7 @@ mod tests {
         assert!(!truncated);
     }
 
+    #[test]
     fn shell_quote_escapes_single_quotes() {
         assert_eq!(sh_quote(Path::new("/a b/c")), "'/a b/c'");
         assert_eq!(sh_quote(Path::new("/a'b")), "'/a'\\''b'");
@@ -1628,6 +1629,7 @@ mod tests {
         assert!(path_to_str(Path::new("/abs/x")).is_ok());
     }
 
+    #[test]
     fn read_connect_frame_parses_frames() {
         let mut raw = Vec::new();
         raw.extend(encode_connect_frame(

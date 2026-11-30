@@ -14,6 +14,7 @@ use std::time::Duration;
 /// caller — and with it the whole agent — forever.
 const MAIN_THREAD_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[cfg_attr(test, allow(dead_code))]
 pub fn run_on_main_thread_sync<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
     if unsafe { pthread_main_np() != 0 } {
         return f();

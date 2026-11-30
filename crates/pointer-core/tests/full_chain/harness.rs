@@ -185,6 +185,7 @@ fn system_prompt_slices() -> Result<Vec<String>> {
 /// Returns the bbox in **frame pixels**. The model answers in 0–1000 (the same
 /// unit production asks for), and the conversion here is the one production
 /// performs before handing the box to `locate`.
+#[allow(dead_code)]
 pub struct AgentHint {
     /// Submitted box, frame pixels.
     pub box_px: [f64; 4],

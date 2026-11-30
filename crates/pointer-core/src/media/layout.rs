@@ -135,7 +135,7 @@ pub fn resolve_v2_host_path(storage_rel_path: &str) -> Result<std::path::PathBuf
         format!("{}-data", parsed.user_segment)
     };
     let root = base.join(data_name);
-    crate::env::mounts::ensure_data_layout(&root);
+    let _ = crate::env::mounts::ensure_data_layout(&root);
     let path = root
         .join(kind)
         .join(&parsed.conversation_segment)

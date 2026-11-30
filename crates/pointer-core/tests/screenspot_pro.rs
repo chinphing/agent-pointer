@@ -169,6 +169,8 @@ fn load_dotenv() {
 }
 
 /// One row of `data/annotations/<app>.json`.
+// 数据集字段按原始 JSON 全量保留，未读到的字段也算夹具的一部分。
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 struct ScreenSpotCase {
     id: String,
@@ -521,6 +523,7 @@ fn build_agent_provider() -> Result<OpenAIProvider> {
     Ok(OpenAIProvider::new(settings, api_key))
 }
 
+#[allow(dead_code)]
 struct CaseOutcome {
     id: String,
     /// Returned point in original screenshot pixels, when the engine produced one.

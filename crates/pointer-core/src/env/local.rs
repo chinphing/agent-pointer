@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+#[cfg(test)]
 use std::time::Duration;
 
 use super::{
@@ -652,7 +653,7 @@ fn confine_argv(
     argv: &[String],
 ) -> Result<Vec<String>> {
     if argv.is_empty() {
-        bail_empty_exec();
+        bail_empty_exec()?;
     }
     if cfg!(target_os = "linux") && command_on_path("bwrap") {
         let mut wrapped = vec!["bwrap".to_string(), "--die-with-parent".to_string()];

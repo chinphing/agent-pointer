@@ -91,6 +91,7 @@ struct Row {
 }
 
 /// 一条样本跑完的结果。
+#[allow(dead_code)]
 struct Outcome {
     id: String,
     /// 操作族名（`scroll` / `pointer_click` …），用来分组统计。

@@ -74,7 +74,7 @@ fn console_pty_opens_inside_the_container() {
         }
     });
 
-    let mut drain = |needle: &str, secs: u64| -> String {
+    let drain = |needle: &str, secs: u64| -> String {
         let mut sink = String::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
         while std::time::Instant::now() < deadline {
@@ -309,7 +309,7 @@ fn lost_container_is_recreated_on_next_use() {
 #[ignore = "需要本机 docker"]
 fn typing_cjk_survives_in_container() {
     use pointer_core::agents::computer::control::ComputerControl;
-    use pointer_core::env::{Environment, ExecOptions};
+    use pointer_core::env::ExecOptions;
 
     if !docker_available() {
         eprintln!("skip: docker 不可用");
@@ -893,8 +893,6 @@ fn gui_task_navigates_and_screenshot_changes() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn capture_screen_reads_the_desktop() {
-    use pointer_core::agents::computer::state::ComputerState;
-    use pointer_core::env::EnvironmentGuard;
 
     if !docker_available() {
         eprintln!("skip: docker 不可用");

@@ -1583,10 +1583,6 @@ mod tests {
                 "plugins/registry.rs",
                 "用户树里的插件授权文件，不进入会话环境",
             ),
-            (
-                "workspace_service.rs",
-                "用户数据目录下创建工作区，不进入会话环境",
-            ),
             ("worktree/git.rs", "工作区 git 元数据，不进入会话环境"),
             ("worktree/session.rs", "工作区目录创建，不进入会话环境"),
         ];

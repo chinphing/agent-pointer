@@ -26,7 +26,6 @@ use crate::models::{SkillDef, SkillImportResult};
 use anyhow::{anyhow, Result};
 use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Default)]

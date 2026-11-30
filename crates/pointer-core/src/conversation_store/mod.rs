@@ -1577,12 +1577,12 @@ impl ConversationStore {
     }
 }
 
-/// Test hook: make [`global_store`] fail on the current thread until dropped.
-///
-/// Mirrors [`crate::storage::TestAppDataUnavailable`]: thread-local, so a test can
-/// prove "store unavailable → `Err`, not an anonymous/empty answer" without
-/// disturbing tests running on other threads.
 #[cfg(test)]
+// Test hook: make `global_store` fail on the current thread until dropped.
+//
+// Mirrors `crate::storage::TestAppDataUnavailable`: thread-local, so a test can
+// prove "store unavailable → `Err`, not an anonymous/empty answer" without
+// disturbing tests running on other threads.
 thread_local! {
     static TEST_STORE_UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

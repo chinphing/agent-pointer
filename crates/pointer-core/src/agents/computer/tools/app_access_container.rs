@@ -364,7 +364,6 @@ chromium\tChromium 重复\tchromium\n";
         assert_eq!(windows[1].title, "plank");
 
         // `comm` 被内核截到 15 字符，前缀比才稳。
-        let entries = parse_entries(SAMPLE);
         assert_eq!(window_for(&windows, "chromium %U").unwrap().pid, 75);
         assert!(window_for(&windows, "xterm").is_none());
         assert!(window_for(&windows, "plank").is_some());

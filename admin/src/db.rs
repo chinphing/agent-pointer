@@ -346,7 +346,6 @@ pub fn sha256_hex(data: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    #[test]
     /// 池参数按 Druid 语义钉死：min=2 / max=10 / 不因空闲关闭 / 30 分钟轮换 /
     /// 3 秒取连接超时 / 取连接前校验。改这些数字前先想清楚线上会怎样。
     #[test]

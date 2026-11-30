@@ -355,8 +355,8 @@ impl Drop for ArcGuard {
 #[test]
 #[ignore = "需要本地沙箱网关（scripts/dev-sandbox.sh up）"]
 fn remote_spawn_streams_stdin_and_stdout() {
-    use pointer_core::env::{ChildHandle, SpawnOptions};
-    use std::io::{BufRead, Write};
+    use pointer_core::env::SpawnOptions;
+    use std::io::BufRead;
 
     let Some(url) = control_url() else {
         eprintln!("skip: POINTER_SANDBOX_URL 未设置");

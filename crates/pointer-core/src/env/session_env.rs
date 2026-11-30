@@ -84,18 +84,6 @@ fn bindings_for_cache_id(cache_id: &str) -> usize {
         .unwrap_or(0)
 }
 
-fn sandbox_active_cwd(fallback: &Path, env: &dyn Environment) -> String {
-    let raw = fallback.to_string_lossy();
-    if crate::workspace_resolve::looks_like_sandbox_guest_path(&raw)
-        && (raw == crate::env::mounts::GUEST_WORKSPACES_ROOT
-            || raw.starts_with(&format!("{}/", crate::env::mounts::GUEST_WORKSPACES_ROOT))
-            || raw.starts_with("/data/worktrees/"))
-    {
-        return raw.into_owned();
-    }
-    env.workspace_root().to_string_lossy().into_owned()
-}
-
 /// 生效的沙箱配额。
 ///
 /// `POINTER_SERVER_ENVIRONMENT_{CPUS,MEMORY_MB,DISK_MB}` 覆盖默认值；

@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pointer_core::agents::computer::locate::{
-    locate_one, ChatLocateVision, LocateConfig, LocateFrame, LocateRequest, LocateVision, PxBox,
+    locate_one, ChatLocateVision, LocateConfig, LocateFrame, LocateRequest, PxBox,
 };
 use pointer_core::models::ModelSettings;
 use pointer_core::provider::OpenAIProvider;

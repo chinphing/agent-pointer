@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use pointer_core::env::{current_env, effective_env, session_env, EnvKind, Environment};
+use pointer_core::env::{current_env, effective_env, session_env, EnvKind};
 
 fn sandbox_url() -> String {
     std::env::var("POINTER_SANDBOX_URL")

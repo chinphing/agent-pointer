@@ -10,7 +10,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::env::provider::{ProviderConfig, Tier};
-use crate::env::{Environment, LocalEnv};
+use crate::env::Environment;
+#[cfg(test)]
+use crate::env::LocalEnv;
 use crate::user_key::user_key;
 use crate::workspace_resolve::{
     ensure_descendant_path, looks_like_host_absolute_path, normalize_sandbox_workspace_path,

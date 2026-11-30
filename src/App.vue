@@ -30,10 +30,21 @@ function normalizePath(pathname: string): string {
 }
 
 /** `?next=` is only honoured for same-origin absolute paths. */
+function toSafeSameOriginPath(target: string): string {
+  if (typeof window === 'undefined') return '/'
+  try {
+    const resolved = new URL(target, window.location.origin)
+    if (resolved.origin !== window.location.origin) return '/'
+    return `${resolved.pathname}${resolved.search}${resolved.hash}` || '/'
+  } catch {
+    return '/'
+  }
+}
+
 function readLoginNext(): string {
   if (typeof window === 'undefined') return '/'
   const raw = new URLSearchParams(window.location.search).get('next') ?? ''
-  return raw.startsWith('/') && !raw.startsWith('//') ? raw : '/'
+  return toSafeSameOriginPath(raw)
 }
 
 const onLoginRoute = ref(!isDesktopApp && normalizePath(window.location.pathname) === LOGIN_PATH)
@@ -45,7 +56,7 @@ function goToLogin() {
 }
 
 function leaveLoginPage() {
-  window.location.replace(loginNext.value)
+  window.location.replace(toSafeSameOriginPath(loginNext.value))
 }
 
 /** Lazy: keep first paint free of settings / modal / skills graphs. */

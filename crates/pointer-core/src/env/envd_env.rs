@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -44,6 +44,8 @@ pub(crate) struct EnvdEnvSpec {
     pub capabilities: Capabilities,
     /// Docker 后端：绝对路径必须落在挂载 guest 前缀内。
     pub enforce_guest_map: bool,
+    /// 已知的 guest OS 标签（Docker 镜像固定，直接给常量）；`None` = 需要探测。
+    pub guest_os_hint: Option<&'static str>,
     /// 每次 exec/spawn/pty 合并的默认环境（如桌面 `DISPLAY=:99`）。
     pub default_env: BTreeMap<String, String>,
 }
@@ -64,6 +66,11 @@ pub(crate) struct EnvdEnv {
     default_env: BTreeMap<String, String>,
     has_rg: bool,
     has_timeout: bool,
+    /// 已知的 guest OS 标签（Docker 常量）；`None` = 首次问的时候探测。
+    guest_os_hint: Option<&'static str>,
+    /// 探测结果缓存。每个会话一个实例，所以不用全局缓存；`Arc` 让
+    /// `with_workspace_root` 换根后不必再探一次。
+    guest_os: Arc<OnceLock<String>>,
 }
 
 impl std::fmt::Debug for EnvdEnv {
@@ -101,6 +108,8 @@ impl EnvdEnv {
             default_env: spec.default_env,
             has_rg: false,
             has_timeout: false,
+            guest_os_hint: spec.guest_os_hint,
+            guest_os: Arc::new(OnceLock::new()),
         }
     }
 
@@ -135,6 +144,8 @@ impl EnvdEnv {
             default_env: spec.default_env,
             has_rg: false,
             has_timeout: false,
+            guest_os_hint: spec.guest_os_hint,
+            guest_os: Arc::new(OnceLock::new()),
         };
         env.has_rg = env
             .run_sh("command -v rg >/dev/null 2>&1")
@@ -175,6 +186,27 @@ impl EnvdEnv {
             default_env: self.default_env.clone(),
             has_rg: self.has_rg,
             has_timeout: self.has_timeout,
+            guest_os_hint: self.guest_os_hint,
+            guest_os: self.guest_os.clone(),
+        }
+    }
+
+    /// guest 的 OS 标签：Docker 镜像固定给常量，其余探测一次后缓存。
+    ///
+    /// 探测失败（envd 还没起好 / `uname` 不在）回落宿主标签——提示词宁可退回
+    /// 现状，也不给模型一个猜出来的平台。
+    pub(crate) fn guest_os(&self) -> &str {
+        self.guest_os.get_or_init(|| match self.guest_os_hint {
+            Some(label) => label.to_string(),
+            None => self.probe_guest_os(),
+        })
+    }
+
+    fn probe_guest_os(&self) -> String {
+        let argv = vec!["uname".to_string(), "-s".to_string()];
+        match self.exec(&argv, ExecOptions::default()) {
+            Ok(out) if out.success() => super::normalize_os_name(out.stdout_str().trim()),
+            _ => super::host_os_label().to_string(),
         }
     }
 

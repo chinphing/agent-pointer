@@ -72,6 +72,10 @@ impl<C: SandboxControl> Environment for EnvdBackedEnv<C> {
     fn kind(&self) -> EnvKind {
         self.dataplane.kind()
     }
+    /// 沙箱档位：提示词里的「命令环境」是 guest，不是宿主。
+    fn guest_os(&self) -> Option<&str> {
+        Some(self.dataplane.guest_os())
+    }
     fn workspace_root(&self) -> &Path {
         self.dataplane.workspace_root()
     }

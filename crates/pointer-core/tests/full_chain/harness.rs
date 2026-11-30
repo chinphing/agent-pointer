@@ -170,10 +170,11 @@ fn system_prompt_slices() -> Result<Vec<String>> {
     out.push(format!("## Tools\n\n{mouse_doc}"));
 
     // 4. [Environment] — OS / locale / date. No screen size in it; the model
-    //    learns the frame from the image itself.
+    //    learns the frame from the image itself. `None` = 宿主执行环境（benchmark
+    //    跑在宿主上，没有会话沙箱）。
     out.push(format!(
         "[Environment]\n{}",
-        pointer_core::env_prompt::build_environment_system_prompt_slice()
+        pointer_core::env_prompt::build_environment_system_prompt_slice(None)
     ));
 
     out.retain(|s| !s.trim().is_empty());

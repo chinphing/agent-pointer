@@ -173,6 +173,8 @@ impl RemoteEnv {
                 kind: EnvKind::Headless,
                 capabilities: desktop_capabilities(spec.desktop),
                 enforce_guest_map: false,
+                // 远端镜像不固定，第一次问的时候探测 `uname -s`。
+                guest_os_hint: None,
                 default_env: Default::default(),
             })?;
             dataplane.prepare_dirs()?;
@@ -210,6 +212,8 @@ impl RemoteEnv {
             kind: EnvKind::Headless,
             capabilities: desktop_capabilities(spec.desktop),
             enforce_guest_map: false,
+            // 远端镜像不固定，第一次问的时候探测 `uname -s`。
+            guest_os_hint: None,
             default_env: Default::default(),
         })?;
         Ok(EnvdBackedEnv::new(

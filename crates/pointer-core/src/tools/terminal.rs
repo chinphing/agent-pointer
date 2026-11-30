@@ -1793,7 +1793,15 @@ mod process_tree_tests {
             .trim()
             .parse()
             .expect("pid");
-        let alive = process_is_alive(pid);
+        // `SIGKILL` 是异步投递：killpg 返回时目标进程可能还没被调度到退出，
+        // 立刻断言会随 CI 负载随机变红（本机快、CI 慢，正好是历史现象）。
+        // 给一个上限等它真的死掉，而不是把用例删掉或加环境门禁。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut alive = process_is_alive(pid);
+        while alive && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+            alive = process_is_alive(pid);
+        }
         if alive {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }

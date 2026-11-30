@@ -15,7 +15,9 @@ use std::time::Instant;
 use super::agent_tool_allowlist::{resolve_agent_tools, retain_inheritable_subagent_tools};
 use super::app_state::AppState;
 use super::emit::agent_trace_step_id;
-use super::prompts::{push_agent_role_cacheable_prompts, push_env_to_cacheable};
+use super::prompts::{
+    push_agent_role_cacheable_prompts, push_computer_os_to_cacheable, push_env_to_cacheable,
+};
 use super::self_fork::SelfForkSnapshot;
 use super::sub_agent_task_prompt::{
     build_subagent_initial_user_message, build_subagent_spawn_depth_block,
@@ -458,7 +460,10 @@ pub(super) async fn prepare_sub_agent_round_prompts(
     if !tools_system_appendix.is_empty() {
         cacheable.push(tools_system_appendix.to_string());
     }
-    push_env_to_cacheable(&mut cacheable);
+    // computer 的 OS 段在 `session_extras`（角色提示词）之后追加。
+    push_computer_os_to_cacheable(&mut cacheable, &def.profile, conversation_id);
+    let session_env = crate::env::prompt_session_env(conversation_id);
+    push_env_to_cacheable(&mut cacheable, session_env.as_deref());
     crate::plugins::agents_md::push_agents_md_to_cacheable(
         &mut cacheable,
         prompt_workspace_root.as_str(),

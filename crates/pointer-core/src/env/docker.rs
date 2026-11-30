@@ -963,6 +963,8 @@ fn stub_dataplane(kind: EnvKind, capabilities: Capabilities) -> EnvdEnv {
         kind,
         capabilities,
         enforce_guest_map: true,
+        // 镜像固定为 Linux 沙箱，不必再探一次。
+        guest_os_hint: Some("Linux"),
         default_env: BTreeMap::new(),
     })
 }
@@ -1001,6 +1003,8 @@ fn connect_dataplane(
             kind,
             capabilities,
             enforce_guest_map: true,
+            // 镜像固定为 Linux 沙箱，不必再探一次。
+            guest_os_hint: Some("Linux"),
             default_env,
         })
     })
@@ -1010,6 +1014,13 @@ fn connect_dataplane(
 mod tests {
     use super::*;
     use crate::env::Environment;
+
+    #[test]
+    fn docker_guest_os_is_the_image_constant() {
+        // Docker 镜像固定：不探测、不发起请求，直接给常量。
+        let env = stub_dataplane(EnvKind::Headless, Capabilities::headless());
+        assert_eq!(env.guest_os(), "Linux");
+    }
 
     #[test]
     fn container_name_is_docker_safe() {

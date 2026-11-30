@@ -7,7 +7,9 @@ use crate::models::{ChatMessage, SystemPromptSections};
 use anyhow::Result;
 use std::time::Instant;
 
-use super::prompts::{push_agent_role_cacheable_prompts, push_env_to_cacheable};
+use super::prompts::{
+    push_agent_role_cacheable_prompts, push_computer_os_to_cacheable, push_env_to_cacheable,
+};
 
 pub(super) struct SingleAgentRoundPrompts {
     /// Ephemeral API-only rows for this request (screen / task-board inject).
@@ -103,7 +105,9 @@ pub(super) async fn prepare_single_agent_round_prompts(
             conversation_id,
         );
     }
-    push_env_to_cacheable(&mut cacheable);
+    push_computer_os_to_cacheable(&mut cacheable, &lead_profile, conversation_id);
+    let session_env = crate::env::prompt_session_env(conversation_id);
+    push_env_to_cacheable(&mut cacheable, session_env.as_deref());
     let assemble_system_prompts_ms = t.elapsed().as_millis();
 
     let t = Instant::now();

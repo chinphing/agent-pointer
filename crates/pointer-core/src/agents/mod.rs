@@ -174,25 +174,52 @@ const BUILTIN_AGENT_BUNDLES: &[BuiltinAgentBundle] = &[
 ];
 
 fn computer_os_prompt_md_for_platform() -> &'static str {
-    if cfg!(target_os = "macos") {
-        COMPUTER_OS_PROMPT_MACOS
-    } else if cfg!(target_os = "windows") {
-        COMPUTER_OS_PROMPT_WINDOWS
-    } else {
-        COMPUTER_OS_PROMPT_LINUX
+    computer_os_prompt_md_for_os(crate::env::host_os_label())
+}
+
+/// 被控制的那块桌面是什么 OS，就用那份 prompt。
+///
+/// local 档位控制宿主桌面 → 宿主那份；Docker / envd 档位控制容器 / 远端桌面
+/// （`control/sandbox.rs` 用 `xdotool` 在容器里操作）→ guest 那份。
+pub fn computer_os_prompt_md_for_env(env: Option<&dyn crate::env::Environment>) -> &'static str {
+    computer_os_prompt_md_for_os(&crate::env_prompt::execution_os_label(env))
+}
+
+fn computer_os_prompt_md_for_os(os: &str) -> &'static str {
+    match os {
+        "macOS" => COMPUTER_OS_PROMPT_MACOS,
+        "Windows" => COMPUTER_OS_PROMPT_WINDOWS,
+        _ => COMPUTER_OS_PROMPT_LINUX,
     }
 }
 
+/// 注册用：只含平台无关段。
+///
+/// OS 段以前在注册时按宿主烘焙进 `AgentDef.system_prompt`，于是沙箱档位里
+/// 「控制容器桌面」的 computer 拿着宿主的窗口 / 快捷键说明。现在 OS 段改到拼
+/// prompt 时按会话执行环境追加（`chat_service::prompts::push_computer_os_to_cacheable`）。
 fn builtin_computer_communication() -> String {
-    computer_communication()
+    computer_communication_core()
 }
 
-/// Merged communication + OS slice for the computer agent (cacheable system prefix).
-pub fn computer_communication() -> String {
+/// 平台无关段：communication + UI 禁用控件。
+pub fn computer_communication_core() -> String {
     let mut parts: Vec<&str> = Vec::new();
     push_trimmed(&mut parts, COMPUTER_COMMUNICATION_PRIMARY);
     push_trimmed(&mut parts, COMPUTER_UI_DISABLED_CONTROLS);
-    push_trimmed(&mut parts, computer_os_prompt_md_for_platform());
+    parts.join("\n\n---\n\n")
+}
+
+/// Merged communication + host OS slice for the computer agent.
+///
+/// benchmark 入口（`computer_agent_role_prompt` / `computer_agent_system_prompt`）
+/// 用它保持输出与改动前等价：内部按宿主 OS 拼一次。
+pub fn computer_communication() -> String {
+    let mut parts = vec![computer_communication_core()];
+    let os_md = computer_os_prompt_md_for_platform().trim();
+    if !os_md.is_empty() {
+        parts.push(os_md.to_string());
+    }
     parts.join("\n\n---\n\n")
 }
 
@@ -1517,6 +1544,39 @@ mod builtin_agent_tests {
             !names.contains(&"mcp.查询技术文档.query-docs".to_string()),
             "denyTools 应能排除 MCP 工具，got: {names:?}"
         );
+    }
+
+    #[test]
+    fn computer_os_prompt_follows_the_controlled_desktop() {
+        // 沙箱档位控制的是容器 / 远端桌面：必须是 Linux 那份，不能跟着宿主走。
+        assert_eq!(
+            computer_os_prompt_md_for_os("Linux"),
+            COMPUTER_OS_PROMPT_LINUX
+        );
+        assert_eq!(
+            computer_os_prompt_md_for_os("macOS"),
+            COMPUTER_OS_PROMPT_MACOS
+        );
+        assert_eq!(
+            computer_os_prompt_md_for_os("Windows"),
+            COMPUTER_OS_PROMPT_WINDOWS
+        );
+        // local 档位（None）控制宿主桌面，跟宿主。
+        assert_eq!(
+            computer_os_prompt_md_for_env(None),
+            computer_os_prompt_md_for_platform()
+        );
+    }
+
+    #[test]
+    fn registered_computer_communication_has_no_os_slice() {
+        // 注册时不能烘焙 OS 段：它要在拼 prompt 时按会话执行环境追加，否则沙箱
+        // 档位里的 computer 会拿着宿主的窗口 / 快捷键说明去操作容器桌面。
+        let comm = builtin_computer_communication();
+        assert_eq!(comm, computer_communication_core());
+        assert!(!comm.contains(computer_os_prompt_md_for_platform().trim()));
+        // benchmark 入口仍按宿主拼一份，输出与改动前等价。
+        assert!(computer_communication().contains(computer_os_prompt_md_for_platform().trim()));
     }
 
     #[test]

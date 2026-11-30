@@ -400,6 +400,16 @@ pub trait Environment: Send + Sync {
         false
     }
 
+    /// 执行环境的操作系统标签（`Linux` / `macOS` / `Windows`）。
+    ///
+    /// `None` = 与宿主同 OS（local 档位）。沙箱档位返回 **guest** 的 OS：提示词里
+    /// 「命令怎么写」跟的是它，不是宿主。Docker 镜像固定，直接给常量；envd 远端
+    /// 探测一次后缓存在实例里——每个会话一个实例，不能用全局缓存，多会话可能连
+    /// 不同远端。
+    fn guest_os(&self) -> Option<&str> {
+        None
+    }
+
     /// Active project/worktree path in this Environment namespace.
     ///
     /// For sandboxes this is a compatibility default (`/data/workspaces`); the
@@ -629,6 +639,37 @@ impl Environment for DeniedEnv {
 #[cfg(test)]
 pub(crate) fn test_light_env() -> Arc<dyn Environment> {
     Arc::new(DeniedEnv::new())
+}
+
+/// 宿主 OS 的展示标签（`macOS` / `Windows` / `Linux`，其他原样）。
+pub fn host_os_label() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    }
+}
+
+/// 原始 OS 名（`uname -s` 的 `Darwin` 之类）→ 展示标签。
+pub fn normalize_os_name(raw: &str) -> String {
+    match raw.trim() {
+        "Darwin" => "macOS".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// prompt 组装用：本回合 / 本会话的执行环境。
+///
+/// 回合快照最准；子智能体轮次可能不在快照的 task 上，退回按会话查缓存。
+/// 都没有时返回 `None`，调用方按宿主处理（local 档位就是这样）。
+pub fn prompt_session_env(conversation_id: &str) -> Option<Arc<dyn Environment>> {
+    if let Some(snapshot) = session_snapshot::current() {
+        if snapshot.conversation_id() == conversation_id {
+            return Some(snapshot.env());
+        }
+    }
+    session_env::env_for_conversation(conversation_id)
 }
 
 /// 部署档位是否为 headless/desktop（只读一次环境变量，进程内不变）。

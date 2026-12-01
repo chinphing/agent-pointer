@@ -22,7 +22,7 @@ async fn role_map(state: &Shared) -> ApiResult<HashMap<String, Vec<String>>> {
         "SELECT ur.user_id, r.role_key FROM user_roles ur
          JOIN roles r ON r.id = ur.role_id ORDER BY r.role_key",
     );
-    let rows = sqlx::query::<Any>(&sql).fetch_all(state.store.pool()).await?;
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).fetch_all(state.store.pool()).await?;
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     for row in &rows {
         let user_id: String = row.try_get(0)?;
@@ -37,7 +37,7 @@ async fn wallet_map(state: &Shared) -> Result<HashMap<String, i64>, ApiError> {
     let sql = state
         .store
         .sql("SELECT user_id, balance_micro FROM wallets WHERE tenant_id = ?");
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&state.config.tenant_id)
         .fetch_all(state.store.pool())
         .await

@@ -677,14 +677,14 @@ async fn read_version(store: &AdminStore) -> Result<i64> {
 async fn write_version(store: &AdminStore, version: i64) -> Result<()> {
     // 不用 ON CONFLICT（MySQL 语法不同），先更新再按需插入。
     let sql = store.sql("UPDATE meta SET meta_value = ? WHERE meta_key = 'schema_version'");
-    let updated = sqlx::query::<Any>(&sql)
+    let updated = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(version.to_string())
         .execute(store.pool())
         .await?
         .rows_affected();
     if updated == 0 {
         let sql = store.sql("INSERT INTO meta (meta_key, meta_value) VALUES (?, ?)");
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind("schema_version")
             .bind(version.to_string())
             .execute(store.pool())
@@ -727,7 +727,7 @@ async fn migrate_ext(store: &AdminStore) -> Result<()> {
 
 async fn read_meta_i64(store: &AdminStore, key: &str) -> Result<i64> {
     let sql = store.sql("SELECT meta_value FROM meta WHERE meta_key = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(key)
         .fetch_optional(store.pool())
         .await?;
@@ -738,7 +738,7 @@ async fn read_meta_i64(store: &AdminStore, key: &str) -> Result<i64> {
 
 async fn write_meta_i64(store: &AdminStore, key: &str, version: i64) -> Result<()> {
     let sql = store.sql("UPDATE meta SET meta_value = ? WHERE meta_key = ?");
-    let updated = sqlx::query::<Any>(&sql)
+    let updated = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(version.to_string())
         .bind(key)
         .execute(store.pool())
@@ -746,7 +746,7 @@ async fn write_meta_i64(store: &AdminStore, key: &str, version: i64) -> Result<(
         .rows_affected();
     if updated == 0 {
         let sql = store.sql("INSERT INTO meta (meta_key, meta_value) VALUES (?, ?)");
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(key)
             .bind(version.to_string())
             .execute(store.pool())
@@ -763,7 +763,7 @@ async fn seed_default_tenant(store: &AdminStore) -> Result<()> {
         return Ok(());
     }
     let sql = store.sql("INSERT INTO tenants (id, name, status, created_at) VALUES (?, ?, 'active', ?)");
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(DEFAULT_TENANT)
         .bind("默认组织")
         .bind(now_ts())

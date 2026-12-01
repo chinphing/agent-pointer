@@ -149,7 +149,8 @@ fn pool_options(backend: Backend) -> AnyPoolOptions {
             .after_connect(|conn, _| {
                 Box::pin(async move {
                     for sql in SESSION_INIT_SQL {
-                        if let Err(e) = sqlx::query(sql).execute(&mut *conn).await {
+                        // 迭代得到的是 &&str，解引用后才是 &'static str（sqlx 0.9 要求静态字面量）。
+                        if let Err(e) = sqlx::query(*sql).execute(&mut *conn).await {
                             log::debug!("会话初始化语句被忽略（{sql}）：{e}");
                         }
                     }
@@ -275,7 +276,7 @@ impl AdminStore {
     /// 执行一条无参语句，返回受影响行数。
     pub async fn exec(&self, raw: &str) -> Result<u64> {
         let sql = self.sql(raw);
-        let result = sqlx::query::<Any>(&sql)
+        let result = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .execute(&self.pool)
             .await
             .with_context(|| format!("exec: {raw}"))?;
@@ -285,13 +286,13 @@ impl AdminStore {
     /// 执行并取全部行。
     pub async fn fetch_all(&self, raw: &str) -> Result<Vec<AnyRow>> {
         let sql = self.sql(raw);
-        Ok(sqlx::query::<Any>(&sql).fetch_all(&self.pool).await?)
+        Ok(sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).fetch_all(&self.pool).await?)
     }
 
     /// 执行并取首行。
     pub async fn fetch_optional(&self, raw: &str) -> Result<Option<AnyRow>> {
         let sql = self.sql(raw);
-        Ok(sqlx::query::<Any>(&sql)
+        Ok(sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .fetch_optional(&self.pool)
             .await?)
     }

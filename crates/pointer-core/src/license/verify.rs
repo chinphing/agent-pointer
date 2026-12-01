@@ -336,6 +336,15 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use rand::rngs::OsRng;
+    use rand::RngCore;
+
+    /// 生成随机签名密钥。
+    /// ed25519-dalek 3 去掉了内置 `generate`，改为用 32 字节随机种子构造。
+    fn random_signing_key() -> SigningKey {
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        SigningKey::from_bytes(&seed)
+    }
 
     fn sign_claims(signing_key: &SigningKey, claims: &LicenseClaims) -> String {
         let payload = serde_json::to_vec(claims).unwrap();
@@ -349,8 +358,7 @@ mod tests {
 
     #[test]
     fn verify_round_trip() {
-        let mut csprng = OsRng;
-        let signing = SigningKey::generate(&mut csprng);
+        let signing = random_signing_key();
         let verifying = signing.verifying_key();
         let b64 = URL_SAFE_NO_PAD.encode(verifying.to_bytes());
         let verifier = LicenseVerifier::from_base64_public_key(&b64).unwrap();
@@ -374,8 +382,7 @@ mod tests {
             verify_machine_binding_with_factors, MachineFactors, MachineFingerprints,
         };
 
-        let mut csprng = OsRng;
-        let signing = SigningKey::generate(&mut csprng);
+        let signing = random_signing_key();
         let verifying = signing.verifying_key();
         let b64 = URL_SAFE_NO_PAD.encode(verifying.to_bytes());
         let verifier = LicenseVerifier::from_base64_public_key(&b64).unwrap();
@@ -420,8 +427,7 @@ mod tests {
         static LOCK: Mutex<()> = Mutex::new(());
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        let mut csprng = OsRng;
-        let signing = SigningKey::generate(&mut csprng);
+        let signing = random_signing_key();
         let verifying = signing.verifying_key();
         let b64 = URL_SAFE_NO_PAD.encode(verifying.to_bytes());
         let prev = std::env::var(ENV_LICENSE_PUBLIC_KEY).ok();

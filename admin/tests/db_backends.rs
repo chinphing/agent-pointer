@@ -112,7 +112,7 @@ async fn smoke_against_configured_backend() {
     // 清理本次造的数据（usage_daily / wallet_ledger 没有外键级联，要自己删）。
     for table in ["usage_daily", "wallet_ledger"] {
         let sql = store.sql(&format!("DELETE FROM {table} WHERE user_id = ?"));
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&user.id)
             .execute(store.pool())
             .await
@@ -120,7 +120,7 @@ async fn smoke_against_configured_backend() {
     }
     // 清理本次建的用户（外键级联清掉 user_roles / sessions）。
     let sql = store.sql("DELETE FROM users WHERE id = ?");
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&user.id)
         .execute(store.pool())
         .await
@@ -139,7 +139,7 @@ async fn seed_usage_and_ledger(
              thinking_tokens, cached_tokens)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(random_id())
         .bind(tenant)
         .bind("2026-01-01")
@@ -159,7 +159,7 @@ async fn seed_usage_and_ledger(
              model, note, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(random_id())
         .bind(tenant)
         .bind(user_id)

@@ -116,7 +116,7 @@ pub async fn set_activation(
 ) -> Result<()> {
     let value = normalize_activation(activation)?;
     let sql = store.sql("UPDATE resources SET activation = ?, updated_at = ? WHERE id = ?");
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&value)
         .bind(now_ts())
         .bind(id)
@@ -128,7 +128,7 @@ pub async fn set_activation(
 pub async fn set_library(store: &AdminStore, id: &str, library: &str) -> Result<()> {
     let value = normalize_library(library)?;
     let sql = store.sql("UPDATE resources SET library = ?, updated_at = ? WHERE id = ?");
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&value)
         .bind(now_ts())
         .bind(id)
@@ -186,7 +186,7 @@ pub async fn create(
                                 enabled, payload_json, secret_enc, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
     );
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
         .bind(tenant_id)
         .bind(kind)
@@ -208,7 +208,7 @@ pub async fn create(
 
 pub async fn get(store: &AdminStore, id: &str) -> Result<Option<Resource>> {
     let sql = store.sql(&format!("SELECT {COLS} FROM resources WHERE id = ?"));
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .fetch_optional(store.pool())
         .await?;
@@ -227,7 +227,7 @@ pub async fn find_by_slug(
     let sql = store.sql(&format!(
         "SELECT {COLS} FROM resources WHERE tenant_id = ? AND kind = ? AND slug = ?"
     ));
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(kind)
         .bind(slug.trim())
@@ -258,7 +258,7 @@ pub async fn list(
             None,
         ),
     };
-    let mut query = sqlx::query::<Any>(&sql).bind(tenant_id);
+    let mut query = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).bind(tenant_id);
     if let Some(k) = kind_filter {
         query = query.bind(k);
     }
@@ -281,7 +281,7 @@ pub async fn update_meta(
         "UPDATE resources SET name = ?, description = ?, payload_json = ?, updated_at = ?
          WHERE id = ?",
     );
-    let changed = sqlx::query::<Any>(&sql)
+    let changed = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(name.trim())
         .bind(description.trim())
         .bind(payload_json)
@@ -298,7 +298,7 @@ pub async fn update_meta(
 
 pub async fn set_enabled(store: &AdminStore, id: &str, enabled: bool) -> Result<()> {
     let sql = store.sql("UPDATE resources SET enabled = ?, updated_at = ? WHERE id = ?");
-    let changed = sqlx::query::<Any>(&sql)
+    let changed = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(if enabled { 1i64 } else { 0 })
         .bind(now_ts())
         .bind(id)
@@ -317,7 +317,7 @@ pub async fn set_secret(
     secret: Option<&EncryptedSecret>,
 ) -> Result<()> {
     let sql = store.sql("UPDATE resources SET secret_enc = ?, updated_at = ? WHERE id = ?");
-    let changed = sqlx::query::<Any>(&sql)
+    let changed = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(secret.map(|s| s.as_str().to_string()))
         .bind(now_ts())
         .bind(id)
@@ -333,7 +333,7 @@ pub async fn set_secret(
 /// 取密文（不解密）。解密由 [`crate::crypto::decrypt_secret`] 完成。
 pub async fn secret(store: &AdminStore, id: &str) -> Result<Option<EncryptedSecret>> {
     let sql = store.sql("SELECT secret_enc FROM resources WHERE id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .fetch_optional(store.pool())
         .await?;
@@ -366,15 +366,15 @@ pub async fn delete(store: &AdminStore, id: &str) -> Result<bool> {
     // 先删子资源与授权，再删自己：老库没有外键，顺序反了会留孤儿
     for child in &children {
         let sql = store.sql("DELETE FROM resource_grants WHERE resource_id = ?");
-        sqlx::query::<Any>(&sql).bind(&child.id).execute(store.pool()).await?;
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).bind(&child.id).execute(store.pool()).await?;
         let sql = store.sql("DELETE FROM resources WHERE id = ?");
-        sqlx::query::<Any>(&sql).bind(&child.id).execute(store.pool()).await?;
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).bind(&child.id).execute(store.pool()).await?;
     }
     let sql = store.sql("DELETE FROM resource_grants WHERE resource_id = ?");
-    sqlx::query::<Any>(&sql).bind(id).execute(store.pool()).await?;
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).bind(id).execute(store.pool()).await?;
 
     let sql = store.sql("DELETE FROM resources WHERE id = ?");
-    Ok(sqlx::query::<Any>(&sql)
+    Ok(sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .execute(store.pool())
         .await?
@@ -384,7 +384,7 @@ pub async fn delete(store: &AdminStore, id: &str) -> Result<bool> {
 
 async fn slug_of(store: &AdminStore, id: &str) -> Result<Option<String>> {
     let sql = store.sql("SELECT slug FROM resources WHERE id = ?");
-    let row: Option<(String,)> = sqlx::query_as::<Any, (String,)>(&sql)
+    let row: Option<(String,)> = sqlx::query_as::<Any, (String,)>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .fetch_optional(store.pool())
         .await?;
@@ -393,7 +393,7 @@ async fn slug_of(store: &AdminStore, id: &str) -> Result<Option<String>> {
 
 async fn children_of(store: &AdminStore, id: &str) -> Result<Vec<ChildResource>> {
     let sql = store.sql("SELECT id, slug FROM resources WHERE parent_id = ?");
-    let rows: Vec<(String, String)> = sqlx::query_as::<Any, (String, String)>(&sql)
+    let rows: Vec<(String, String)> = sqlx::query_as::<Any, (String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .fetch_all(store.pool())
         .await?;
@@ -422,7 +422,7 @@ async fn referenced_by_tier_profiles(
         return Ok(Vec::new());
     }
     let sql = store.sql("SELECT slug, payload_json FROM resources WHERE kind = 'tier_profile'");
-    let payloads: Vec<(String, String)> = sqlx::query_as::<Any, (String, String)>(&sql)
+    let payloads: Vec<(String, String)> = sqlx::query_as::<Any, (String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
         .fetch_all(store.pool())
         .await?;
     let mut hits: Vec<String> = Vec::new();

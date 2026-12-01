@@ -24,7 +24,7 @@ pub async fn upsert(
     let hash = sha256_hex(secret.as_bytes());
     let uris = redirect_uris.join("\n");
     let sql = store.sql("SELECT client_id FROM oauth_clients WHERE client_id = ?");
-    let found = sqlx::query::<Any>(&sql)
+    let found = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(client_id)
         .fetch_optional(store.pool())
         .await?;
@@ -34,7 +34,7 @@ pub async fn upsert(
             "UPDATE oauth_clients SET client_secret_hash = ?, kind = ?, redirect_uris = ?
              WHERE client_id = ?",
         );
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&hash)
             .bind(kind)
             .bind(&uris)
@@ -46,7 +46,7 @@ pub async fn upsert(
             "INSERT INTO oauth_clients (client_id, client_secret_hash, kind, redirect_uris, created_at)
              VALUES (?, ?, ?, ?, ?)",
         );
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(client_id)
             .bind(&hash)
             .bind(kind)
@@ -60,7 +60,7 @@ pub async fn upsert(
 
 pub async fn exists(store: &AdminStore, client_id: &str) -> Result<bool> {
     let sql = store.sql("SELECT client_id FROM oauth_clients WHERE client_id = ?");
-    Ok(sqlx::query::<Any>(&sql)
+    Ok(sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(client_id)
         .fetch_optional(store.pool())
         .await?
@@ -75,7 +75,7 @@ pub async fn exists(store: &AdminStore, client_id: &str) -> Result<bool> {
 /// 任意端口，服务端按 `POINTER_ADMIN_SERVER_REDIRECT` 白名单），不在鉴权方式。
 pub async fn is_public_client(store: &AdminStore, client_id: &str) -> Result<bool> {
     let sql = store.sql("SELECT kind FROM oauth_clients WHERE client_id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(client_id)
         .fetch_optional(store.pool())
         .await?;
@@ -86,7 +86,7 @@ pub async fn is_public_client(store: &AdminStore, client_id: &str) -> Result<boo
 
 pub async fn verify_secret(store: &AdminStore, client_id: &str, secret: &str) -> Result<bool> {
     let sql = store.sql("SELECT client_secret_hash FROM oauth_clients WHERE client_id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(client_id)
         .fetch_optional(store.pool())
         .await?;
@@ -113,7 +113,7 @@ pub async fn redirect_allowed(
     redirect_uri: &str,
 ) -> Result<bool> {
     let sql = store.sql("SELECT kind, redirect_uris FROM oauth_clients WHERE client_id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(client_id)
         .fetch_optional(store.pool())
         .await?;

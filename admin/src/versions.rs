@@ -190,7 +190,7 @@ pub async fn add_version(
     let existing = store.sql(
         "SELECT id FROM resource_versions WHERE resource_id = ? AND version = ?",
     );
-    if sqlx::query::<Any>(&existing)
+    if sqlx::query::<Any>(sqlx::AssertSqlSafe(existing.as_str()))
         .bind(resource_id)
         .bind(&version)
         .fetch_optional(store.pool())
@@ -220,7 +220,7 @@ pub async fn add_version(
          (id, resource_id, version, dir_hash, blob_path, size_bytes, uploaded_by, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     );
-    sqlx::query::<Any>(&insert)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(insert.as_str()))
         .bind(&id)
         .bind(resource_id)
         .bind(&version)
@@ -252,7 +252,7 @@ pub async fn list_versions(
         "SELECT id, resource_id, version, dir_hash, size_bytes, uploaded_by, created_at
          FROM resource_versions WHERE resource_id = ? ORDER BY created_at DESC",
     );
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(resource_id)
         .fetch_all(store.pool())
         .await?;
@@ -283,7 +283,7 @@ pub async fn get_version(store: &AdminStore, version_id: &str) -> Result<Option<
         "SELECT id, resource_id, version, dir_hash, size_bytes, uploaded_by, created_at
          FROM resource_versions WHERE id = ?",
     );
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(version_id)
         .fetch_optional(store.pool())
         .await?;
@@ -316,7 +316,7 @@ pub async fn publish(store: &AdminStore, resource_id: &str, version_id: &str) ->
     let sql = store.sql(
         "UPDATE resources SET current_version_id = ?, enabled = 1, updated_at = ? WHERE id = ?",
     );
-    let changed = sqlx::query::<Any>(&sql)
+    let changed = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(version_id)
         .bind(now_ts())
         .bind(resource_id)
@@ -341,7 +341,7 @@ pub async fn delete_version(
         return Err(anyhow!("当前发布版本不能删除，请先发布其它版本"));
     }
     let sql = store.sql("SELECT blob_path FROM resource_versions WHERE id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(version_id)
         .fetch_optional(store.pool())
         .await?;
@@ -352,7 +352,7 @@ pub async fn delete_version(
         }
     }
     let del = store.sql("DELETE FROM resource_versions WHERE id = ?");
-    let changed = sqlx::query::<Any>(&del)
+    let changed = sqlx::query::<Any>(sqlx::AssertSqlSafe(del.as_str()))
         .bind(version_id)
         .execute(store.pool())
         .await?
@@ -362,7 +362,7 @@ pub async fn delete_version(
 
 pub async fn read_blob(data_dir: &Path, version_id: &str, store: &AdminStore) -> Result<Vec<u8>> {
     let sql = store.sql("SELECT blob_path FROM resource_versions WHERE id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(version_id)
         .fetch_optional(store.pool())
         .await?
@@ -388,7 +388,7 @@ pub async fn find_version(
     let sql = store.sql(
         "SELECT id FROM resource_versions WHERE resource_id = ? AND version = ?",
     );
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(resource_id)
         .bind(version)
         .fetch_optional(store.pool())

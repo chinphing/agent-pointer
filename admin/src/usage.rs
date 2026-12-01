@@ -133,7 +133,7 @@ async fn upsert_usage(
     };
     let sql = store.sql(&raw);
     // 占位符：插入值（带 id 时 9 个、不带 8 个）+ 4 个累加值。
-    let mut query = sqlx::query::<Any>(&sql);
+    let mut query = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()));
     if with_id {
         query = query.bind(random_id());
     }
@@ -180,7 +180,7 @@ pub async fn list(
             false,
         ),
     };
-    let mut query = sqlx::query::<Any>(&sql)
+    let mut query = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(from_day)
         .bind(to_day);
@@ -221,7 +221,7 @@ pub async fn totals(
         store.int_sum("COALESCE(SUM(cached_tokens), 0)"),
         user_filter_sql(user_id)
     ));
-    let mut query = sqlx::query::<Any>(&sql)
+    let mut query = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(from_day)
         .bind(to_day);
@@ -286,7 +286,7 @@ async fn aggregate_by_period(
         store.int_sum("COALESCE(SUM(cached_tokens), 0)"),
         user_filter_sql(user_id)
     ));
-    let mut query = sqlx::query::<Any>(&sql)
+    let mut query = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(from_period)
         .bind(to_period);
@@ -405,7 +405,7 @@ pub async fn get_quota(store: &AdminStore, user_id: &str) -> Result<Option<Quota
     let sql = store.sql(
         "SELECT user_id, monthly_token_limit, over_action FROM quotas WHERE user_id = ?",
     );
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(user_id)
         .fetch_optional(store.pool())
         .await?;
@@ -433,7 +433,7 @@ pub async fn set_quota(
             "UPDATE quotas SET monthly_token_limit = ?, over_action = ?, updated_at = ?
              WHERE user_id = ?",
         );
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(monthly_token_limit)
             .bind(over_action)
             .bind(now_ts())
@@ -445,7 +445,7 @@ pub async fn set_quota(
             "INSERT INTO quotas (user_id, tenant_id, monthly_token_limit, over_action, updated_at)
              VALUES (?, ?, ?, ?, ?)",
         );
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(user_id)
             .bind(tenant_id)
             .bind(monthly_token_limit)

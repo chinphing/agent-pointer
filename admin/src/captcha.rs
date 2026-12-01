@@ -157,7 +157,7 @@ pub async fn issue(store: &AdminStore) -> Result<(String, String)> {
         "INSERT INTO captchas (id, answer_hash, expires_at, used_at, created_at) \
          VALUES (?, ?, ?, NULL, ?)",
     );
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
         .bind(digest(&id, &code))
         .bind(now + CAPTCHA_TTL_SECS)
@@ -173,7 +173,7 @@ pub async fn issue(store: &AdminStore) -> Result<(String, String)> {
 /// 校验并作废。无论对错都标记已用——答错必须换一张图。
 pub async fn consume(store: &AdminStore, id: &str, answer: &str) -> Result<bool> {
     let sql = store.sql("SELECT answer_hash, expires_at, used_at FROM captchas WHERE id = ?");
-    let Some(row) = sqlx::query::<Any>(&sql)
+    let Some(row) = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .fetch_optional(store.pool())
         .await?
@@ -189,7 +189,7 @@ pub async fn consume(store: &AdminStore, id: &str, answer: &str) -> Result<bool>
     }
 
     let mark = store.sql("UPDATE captchas SET used_at = ? WHERE id = ? AND used_at IS NULL");
-    let changed = sqlx::query::<Any>(&mark)
+    let changed = sqlx::query::<Any>(sqlx::AssertSqlSafe(mark.as_str()))
         .bind(now_ts())
         .bind(id)
         .execute(store.pool())

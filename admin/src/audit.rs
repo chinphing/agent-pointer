@@ -35,7 +35,7 @@ pub async fn record(store: &AdminStore, tenant_id: &str, input: AuditInput<'_>) 
           before_json, after_json, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(random_id())
         .bind(tenant_id)
         .bind(input.actor_user_id)
@@ -57,7 +57,7 @@ pub async fn list(store: &AdminStore, tenant_id: &str, limit: i64) -> Result<Vec
                 before_json, after_json, created_at
          FROM audit_log WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?",
     );
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(limit.clamp(1, 500))
         .fetch_all(store.pool())

@@ -520,16 +520,22 @@ export const useChatStore = defineStore('chat', () => {
       }
     }
 
-    // Host cancel is signaled; keep UI stopped even if a late stream event raced.
-    patchRunState(key, {
-      generating: false,
-      queued: false,
-      activeMessageId: null,
-      contextCompressing: null
-    })
-    disarmTaskCompleteAudio()
-    if (drainQueue) {
-      await drainOutboundQueue(key)
+    // 取消回执期间，被打断回合的晚到 Done/Error 可能已经结算过一次并开出了新回合。
+    // 此时会话归新回合所有，这里既不能再改运行态，也不能再推进队列。
+    if (!turnStartedAfterInterrupt(key, interruptAt)) {
+      disarmTaskCompleteAudio()
+      if (drainQueue) {
+        // 回合结算的唯一入口：清运行态并推进队列。
+        clearRunState(key)
+      } else {
+        // Host cancel is signaled; keep UI stopped even if a late stream event raced.
+        patchRunState(key, {
+          generating: false,
+          queued: false,
+          activeMessageId: null,
+          contextCompressing: null
+        })
+      }
     }
 
     // If the cancelled run never emitted Done, drop the watch so the next turn's Done is kept.
@@ -944,6 +950,10 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
+  /**
+   * 回合结算的唯一入口：清运行态，再推进出站队列。
+   * 插队 / 停止 / 流事件结束都走这里，避免两处各自 drain 把队列发两次。
+   */
   function clearRunState(id: string) {
     const key = id.trim()
     if (!key) return
@@ -953,6 +963,7 @@ export const useChatStore = defineStore('chat', () => {
       activeMessageId: null,
       contextCompressing: null
     })
+    // 先让当前事件处理器把消息归一化完，再出队派发。
     queueMicrotask(() => {
       void drainOutboundQueue(key)
     })
@@ -966,12 +977,33 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  /** 正在「出队 + 派发」的会话。 */
   let drainingOutbound = new Set<string>()
+  /** 派发进行中又被要求推进的会话，派发结束后补跑一次。 */
+  let outboundDrainRequested = new Set<string>()
 
   async function drainOutboundQueue(conversationId: string) {
     const convId = conversationId.trim()
-    if (!convId || isConversationGenerating(convId) || drainingOutbound.has(convId)) return
+    if (!convId) return
+    // 同一会话同时只跑一次出队派发；进行中再触发就记下来，结束后补跑。
+    if (drainingOutbound.has(convId)) {
+      outboundDrainRequested.add(convId)
+      return
+    }
+    if (isConversationGenerating(convId)) return
 
+    drainingOutbound.add(convId)
+    try {
+      await drainOutboundQueueOnce(convId)
+    } finally {
+      drainingOutbound.delete(convId)
+    }
+    if (outboundDrainRequested.delete(convId)) {
+      void drainOutboundQueue(convId)
+    }
+  }
+
+  async function drainOutboundQueueOnce(convId: string) {
     const conv = conversations.value.find(c => c.id === convId)
     if (!conv) {
       console.warn('[chat] outbound drain paused: missing conversation', convId)
@@ -994,32 +1026,29 @@ export const useChatStore = defineStore('chat', () => {
         return
       }
     }
+    // 等历史加载期间可能已经开出新回合，出队前再确认一次空闲。
+    if (isConversationGenerating(convId)) return
 
     const item = dequeueOutbound(convId)
     if (!item) {
       return
     }
 
-    drainingOutbound.add(convId)
-    try {
-      // Use dispatch time, not enqueue time — otherwise turn elapsed / time chips
-      // include queue wait (especially visible after「立即发送」).
-      const userMsg: ChatMessage = {
-        id: item.id,
-        role: 'user',
-        content: item.content,
-        status: 'done',
-        createdAt: Date.now(),
-        ...(item.attachments?.length ? { attachments: item.attachments } : {})
-      }
-      conv.messages.push(userMsg)
-      markUserMessageViewed(convId, userMsg.id, userMsg.createdAt)
-      maybeUpdateConversationTitle(conv)
-      conv.updatedAt = Date.now()
-      await dispatchChatTurn(conv)
-    } finally {
-      drainingOutbound.delete(convId)
+    // Use dispatch time, not enqueue time — otherwise turn elapsed / time chips
+    // include queue wait (especially visible after「立即发送」).
+    const userMsg: ChatMessage = {
+      id: item.id,
+      role: 'user',
+      content: item.content,
+      status: 'done',
+      createdAt: Date.now(),
+      ...(item.attachments?.length ? { attachments: item.attachments } : {})
     }
+    conv.messages.push(userMsg)
+    markUserMessageViewed(convId, userMsg.id, userMsg.createdAt)
+    maybeUpdateConversationTitle(conv)
+    conv.updatedAt = Date.now()
+    await dispatchChatTurn(conv)
   }
 
   async function dispatchChatTurn(conv: Conversation) {
@@ -3681,14 +3710,19 @@ export const useChatStore = defineStore('chat', () => {
     }, 4500)
   }
 
+  /** 该会话是否已有 interruptAt 之后新开的回合接管（插队 / 停止后新回合已开跑）。 */
+  function turnStartedAfterInterrupt(conversationId: string, interruptAt: number): boolean {
+    const active = peekActiveTurn(conversationId.trim())
+    return !!active && active.startedAt >= interruptAt
+  }
+
   function isStaleStreamAfterInterrupt(conversationId: string): boolean {
     const key = conversationId.trim()
     if (!key) return false
     const interruptAt = pendingInterruptDoneAt.get(key)
     if (interruptAt == null) return false
-    const active = peekActiveTurn(key)
-    // Newer turn already opened after interrupt → late Error/Done is from the cancelled run.
-    return !!active && active.startedAt >= interruptAt
+    // 新回合已经开起来 → 晚到的 Error/Done 来自被打断的那次运行。
+    return turnStartedAfterInterrupt(key, interruptAt)
   }
 
   function consumeStaleDoneAfterInterrupt(conversationId: string): boolean {

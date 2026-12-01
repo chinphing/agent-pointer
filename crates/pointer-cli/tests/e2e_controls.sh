@@ -21,6 +21,15 @@ MOCK_PID=""
 PASS=0
 FAIL=0
 
+# Mock readiness: total wait for GET /health to answer 200, the gap between
+# probes, and the per-probe timeout (a stalled listener must not block the
+# loop past this, so it stays under MOCK_READY_TIMEOUT_MS).
+MOCK_READY_TIMEOUT_MS=10000
+MOCK_READY_POLL_MS=100
+MOCK_READY_PROBE_TIMEOUT_MS=500
+MOCK_READY_POLL_S="$(printf '%d.%03d' \
+  "$(( MOCK_READY_POLL_MS / 1000 ))" "$(( MOCK_READY_POLL_MS % 1000 ))")"
+
 cleanup() {
   stop_mock
   rm -rf "$WORK"
@@ -36,32 +45,57 @@ if [[ ! -x "$BIN" ]]; then
   (cd "$ROOT" && cargo build -p pointer-cli --no-default-features) || exit 1
 fi
 
+# now_ms -> wall clock in milliseconds (portable: BSD `date` has no %N).
+now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
+
+# mock_health_ok <port> -> 0 only when GET /health answers 200.
+mock_health_ok() {
+  python3 - "$1" "$MOCK_READY_PROBE_TIMEOUT_MS" <<'PY' 2>/dev/null
+import sys
+import urllib.request
+
+port, timeout = sys.argv[1], int(sys.argv[2]) / 1000.0
+try:
+    with urllib.request.urlopen(
+        "http://127.0.0.1:%s/health" % port, timeout=timeout
+    ) as resp:
+        sys.exit(0 if resp.status == 200 else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
 start_mock() {
   local mode="$1"
   : > "$MOCK_LOG"
   MOCK_MODE="$mode" MOCK_LOG="$MOCK_LOG" MOCK_PORT="$PORT" \
     python3 "$HERE/mock_provider.py" >"$WORK/mock.stderr" 2>&1 &
   MOCK_PID=$!
-  for _ in $(seq 1 50); do
-    if python3 - "$PORT" <<'PY' 2>/dev/null
-import socket, sys
-s = socket.socket(); s.settimeout(0.2)
-try:
-    s.connect(("127.0.0.1", int(sys.argv[1])))
-except Exception:
-    sys.exit(1)
-finally:
-    s.close()
-PY
-    then return 0; fi
-    sleep 0.1
+  local deadline
+  deadline=$(( $(now_ms) + MOCK_READY_TIMEOUT_MS ))
+  # Wait for a real answer, not just a listening socket: the port accepts
+  # connections as soon as it is bound, before the handler loop can serve one.
+  while :; do
+    if mock_health_ok "$PORT"; then return 0; fi
+    if ! kill -0 "$MOCK_PID" 2>/dev/null; then
+      log "mock provider exited before becoming ready"
+      cat "$WORK/mock.stderr"
+      exit 1
+    fi
+    if (( $(now_ms) >= deadline )); then
+      log "mock provider not ready after ${MOCK_READY_TIMEOUT_MS}ms"
+      cat "$WORK/mock.stderr"
+      exit 1
+    fi
+    sleep "$MOCK_READY_POLL_S"
   done
-  log "mock provider failed to start"; cat "$WORK/mock.stderr"; exit 1
 }
 
 stop_mock() {
   if [[ -n "$MOCK_PID" ]]; then
     kill "$MOCK_PID" 2>/dev/null || true
+    # Reap the child so the port is released and no stray process outlives the
+    # scenario.
     wait "$MOCK_PID" 2>/dev/null || true
     MOCK_PID=""
   fi
@@ -155,9 +189,9 @@ log "== scenario E: timeout interrupts an in-flight terminal tool call -> exit 1
 # Baseline: the terminal tool's own default timeout is 30s. A 5s --timeout that
 # returns in ~5s proves the cancel (not the tool timeout) ended the run.
 start_mock sleep_tool
-START_MS=$(date +%s%3N)
+START_MS=$(now_ms)
 run_agent "$WORK/outE" --instruction "sleep" --timeout 5
-END_MS=$(date +%s%3N)
+END_MS=$(now_ms)
 ELAPSED_MS=$(( END_MS - START_MS ))
 [[ $RC -eq 10 ]] && ok "timeout -> exit 10" || bad "timeout -> expected 10, got $RC"
 [[ $ELAPSED_MS -lt 15000 ]] \

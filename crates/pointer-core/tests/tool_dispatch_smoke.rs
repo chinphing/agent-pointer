@@ -1,7 +1,7 @@
-//! 端到端冒烟：走**真实** `ToolRegistry` + 真实 handler 包装 + thread-local 工作区 guard。
+//! 端到端冒烟：走**真实** `ToolRegistry` + 真实 handler 包装 + 显式执行快照。
 //!
 //! 为什么需要它：`tools/file/mod.rs` 里的单测直接调 `execute_file_*`，绕过了注册表、
-//! handler 闭包和 `resolve_tool_workspace_root()` 的 guard 重放。这三层任一断掉，工具会
+//! handler 闭包和 `resolve_tool_workspace_root()` 的工作区解析。这三层任一断掉，工具会
 //! 静默失效而单测全绿（例如 env 抽象接入后，handler 拿不到工作区）。
 //!
 //! 覆盖：`file_write` → `file_read` → `file_edit` → `file_list` → `file_glob` → `file_grep`
@@ -13,6 +13,18 @@ use pointer_core::tools::file::{self, AgentWorkspaceGuard};
 use pointer_core::tools::terminal;
 use pointer_core::tools::ToolRegistry;
 use serde_json::{json, Value};
+
+const SESSION_USER: &str = "tester";
+const CONVERSATION: &str = "smoke";
+
+/// 按生产规则构造执行快照：范围 id 必须由 `SessionScope::id_for` 算出，
+/// 工具侧用同一条规则核对归属，自造 id 会被判成「别人的会话」而拿不到环境。
+fn tool_context(dir: &std::path::Path) -> pointer_core::tools::context::ToolContext {
+    let scope =
+        pointer_core::env::SessionScope::id_for(SESSION_USER, CONVERSATION).expect("scope id");
+    let env = pointer_core::env::SessionEnv::open_roots(&scope, dir, dir, dir).expect("session");
+    pointer_core::tools::context::ToolContext::new(CONVERSATION, SESSION_USER, env, dir)
+}
 
 fn registry() -> ToolRegistry {
     let reg = ToolRegistry::new();
@@ -32,11 +44,8 @@ fn file_and_terminal_tools_work_through_the_registry() {
     // 真实分发链：会话工作区 + WORKING_DIR 两个 thread-local 都绑到临时目录。
     let _workspace = AgentWorkspaceGuard::enter(&ws);
     let _work_dir = SessionWorkDirGuard::enter(ws.clone());
-    // env 抽象接入后，工具调用需要显式的 ToolContext（会话 + 环境 + 工作区）。
-    let env = pointer_core::env::SessionEnv::open_roots("smoke", dir.path(), dir.path(), dir.path())
-        .expect("session");
-    let ctx = pointer_core::tools::context::ToolContext::new("smoke", "tester", env, ws.clone());
-    let _ctx_guard = pointer_core::tools::context::ToolContextGuard::enter(ctx.clone());
+    // 身份与环境走显式快照（`invoke` 期间挂到本线程），不再依赖调用方自己绑。
+    let ctx = tool_context(dir.path());
     let reg = registry();
 
     // 1. file_write（新建 + 自动建父目录）
@@ -160,11 +169,8 @@ fn read_lints_runs_through_the_registry() {
     let ws = dir.path().display().to_string();
     let _workspace = AgentWorkspaceGuard::enter(&ws);
     let _work_dir = SessionWorkDirGuard::enter(ws.clone());
-    // env 抽象接入后，工具调用需要显式的 ToolContext（会话 + 环境 + 工作区）。
-    let env = pointer_core::env::SessionEnv::open_roots("smoke", dir.path(), dir.path(), dir.path())
-        .expect("session");
-    let ctx = pointer_core::tools::context::ToolContext::new("smoke", "tester", env, ws.clone());
-    let _ctx_guard = pointer_core::tools::context::ToolContextGuard::enter(ctx.clone());
+    // 身份与环境走显式快照（`invoke` 期间挂到本线程），不再依赖调用方自己绑。
+    let ctx = tool_context(dir.path());
 
     let reg = ToolRegistry::new();
     pointer_core::agents::coder::read_lints::register_all(&reg);

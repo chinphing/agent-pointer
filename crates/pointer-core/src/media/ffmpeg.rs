@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+// Windows 走进程内 PATH 扫描，不构造 Command，因此只在非 Windows 平台导入。
+#[cfg(not(windows))]
 use std::process::Command;
 use std::sync::Arc;
 

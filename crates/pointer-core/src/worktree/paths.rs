@@ -8,7 +8,10 @@ use anyhow::{bail, Result};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use super::git::{create_dir_exclusive, ensure_dir_all, remove_empty_dir, write_bytes};
+use super::git::{create_dir_exclusive, ensure_dir_all, remove_empty_dir};
+// 只有 macOS 分支会写 Spotlight 跳过标记，其余平台不导入该函数，否则 Linux 上会报未使用导入。
+#[cfg(target_os = "macos")]
+use super::git::write_bytes;
 
 pub(crate) fn allocate_worktree_root(root: &Path, repository_name: &OsStr) -> Result<PathBuf> {
     ensure_dir_all(root)?;

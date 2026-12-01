@@ -1255,6 +1255,46 @@ mod tests {
         assert_eq!(env.read_file_capped(&path, 1024).unwrap().len(), 1024);
     }
 
+    /// PTY 输出搬到后台线程 + 通道，主线程才能给「等输出」设上限。
+    fn spawn_pty_pump(
+        mut reader: Box<dyn std::io::Read + Send>,
+    ) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        use std::io::Read;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    // 子进程退出后从 pty 读会拿到 EIO，按输出结束处理。
+                    Err(_) => break,
+                }
+            }
+        });
+        rx
+    }
+
+    /// 取下一段 PTY 输出：`Ok(Some)` 有新数据，`Ok(None)` 输出结束，`Err` 到点超时。
+    fn next_pty_chunk(
+        rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+        deadline: std::time::Instant,
+    ) -> std::result::Result<Option<Vec<u8>>, ()> {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(());
+        }
+        match rx.recv_timeout(left) {
+            Ok(chunk) => Ok(Some(chunk)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(()),
+        }
+    }
+
     #[test]
     fn pty_open_gives_a_real_tty_and_honors_resize() {
         let dir = tempfile::tempdir().unwrap();
@@ -1268,17 +1308,37 @@ mod tests {
         spec.cols = 100;
         spec.rows = 40;
         let pty = env.pty_open(spec).expect("open pty");
-        let mut reader = pty.take_reader().expect("reader");
-        // 中途改尺寸，第二次 `stty size` 应反映新值
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        pty.resize(120, 50).expect("resize");
+        let rx = spawn_pty_pump(pty.take_reader().expect("reader"));
         let mut out = String::new();
-        use std::io::Read;
-        reader.read_to_string(&mut out).expect("read pty");
-        assert!(out.contains("/dev/"), "应分配到真实 tty：{out}");
-        assert!(out.contains("40 100"), "初始尺寸应为 40 100：{out}");
-        assert!(out.contains("50 120"), "resize 后应为 50 120：{out}");
+        // 按输出同步：先看到初始尺寸那一行，再改尺寸，负载下也不会抢跑。
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !out.contains("40 100") {
+            match next_pty_chunk(&rx, deadline) {
+                Ok(Some(chunk)) => out.push_str(&String::from_utf8_lossy(&chunk)),
+                Ok(None) => break,
+                Err(()) => {
+                    let _ = pty.kill();
+                    panic!("等初始尺寸 40 100 超时，已读到：{out:?}");
+                }
+            }
+        }
+        assert!(out.contains("40 100"), "初始尺寸应为 40 100：{out:?}");
+        // 初始尺寸已确认，此刻改尺寸，第二次 `stty size` 必然是新值。
+        pty.resize(120, 50).expect("resize");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match next_pty_chunk(&rx, deadline) {
+                Ok(Some(chunk)) => out.push_str(&String::from_utf8_lossy(&chunk)),
+                Ok(None) => break,
+                Err(()) => {
+                    let _ = pty.kill();
+                    panic!("等 resize 后的输出超时，已读到：{out:?}");
+                }
+            }
+        }
         let _ = pty.kill();
+        assert!(out.contains("/dev/"), "应分配到真实 tty：{out}");
+        assert!(out.contains("50 120"), "resize 后应为 50 120：{out}");
     }
 
     #[test]

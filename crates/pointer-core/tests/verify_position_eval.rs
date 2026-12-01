@@ -572,6 +572,9 @@ async fn eval_verify_fixture() -> Result<()> {
     Ok(())
 }
 
+/// 排查 thinking 配置的入口：需要**真实模型端点**（`tests/locate_fixture/.env`）。
+/// 默认不跑，手动 `--ignored` 查看打印的 settings。
+#[ignore = "needs a real model endpoint (tests/locate_fixture/.env); run with --ignored"]
 #[test]
 fn debug_thinking_settings() {
     let p = build_provider().expect("provider");

@@ -396,7 +396,7 @@ async fn list_packages(
             "activation": resource.activation,
             // Skills only; plugins ignore. Default `org` for older rows.
             "library": if kind == KIND_SKILL {
-                resource.library.clone()
+                resource.skill_library.clone()
             } else {
                 String::new()
             },

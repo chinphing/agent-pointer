@@ -4,6 +4,8 @@
 //! 1. 字符串主键用 `VARCHAR(n)`（MySQL 的 `TEXT` 不能做主键）；
 //! 2. 时间戳用 `BIGINT` 存 unix 秒（不用各库不同的日期类型）；
 //! 3. 避开保留字：用 `meta_key` / `meta_value` / `role_key`，不写 `key`。
+//!    保留字以目标库的 `information_schema.KEYWORDS`（`RESERVED = 1`）为准，
+//!    不靠记忆——`library` 就是 MySQL 9 里踩过的一个。
 //!
 //! 多租户约定：业务表带 `tenant_id`，唯一约束含租户；单租户期恒为 `default`。
 
@@ -13,7 +15,7 @@ use sqlx::{Any, Row};
 use crate::db::{now_ts, AdminStore, Backend};
 use crate::rbac;
 
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 pub const DEFAULT_TENANT: &str = "default";
 
 const DDL_V1: &[&str] = &[
@@ -353,8 +355,11 @@ const DDL_V15: &[&str] = &[
 ///
 /// 产品决定不做历史兼容，旧表直接丢弃。
 /// v17：技能「落盘库」——`org`（共享只读，默认）/ `user`（员工可写个人库）。
+///
+/// 列名不能用 `library`：MySQL 9 把它列进 `information_schema.KEYWORDS`
+/// （`RESERVED = 1`），`ADD COLUMN library …` 直接报 1064 语法错误。
 const DDL_V17: &[&str] = &[
-    "ALTER TABLE resources ADD COLUMN library VARCHAR(16) NOT NULL DEFAULT 'org'",
+    "ALTER TABLE resources ADD COLUMN skill_library VARCHAR(16) NOT NULL DEFAULT 'org'",
 ];
 
 const DDL_V16: &[&str] = &[
@@ -642,6 +647,23 @@ pub async fn migrate(store: &AdminStore) -> Result<()> {
         write_version(store, 17).await?;
     }
 
+    if read_version(store).await? < 18 {
+        // v17 最初把列名写成 `library`，而 `library` 在 MySQL 9 是保留字，那条
+        // DDL 从来没能在 MySQL 上跑通；SQLite / PostgreSQL 的库却可能已经到 17。
+        //
+        // 判定用「列是否存在」，不吞异常：重复改名本身就是错误，吞掉会让版本号
+        // 往前跳、库留在对不上的状态。两条路径都能走通——
+        //   · 已到 v17 且有 `library`：改名成 `skill_library`；
+        //   · 停在 v16（MySQL 必然如此）或全新库：v17 刚建出 `skill_library`，跳过。
+        if column_exists(store, "resources", "library").await? {
+            store
+                .exec("ALTER TABLE resources RENAME COLUMN library TO skill_library")
+                .await
+                .context("apply admin schema v18: rename resources.library -> skill_library")?;
+        }
+        write_version(store, 18).await?;
+    }
+
     // 私有仓的迁移段：版本号从 9000 起，与开源仓的 1..n 互不干扰。
     migrate_ext(store).await?;
 
@@ -663,6 +685,29 @@ fn is_index_ddl(stmt: &str) -> bool {
 
 fn first_line(stmt: &str) -> &str {
     stmt.lines().next().unwrap_or(stmt).trim()
+}
+
+/// 表上是否已经有这一列。
+///
+/// 「改列名」这类迁移必须按可查状态决定要不要执行：重复执行本身就会报错，
+/// 靠 `let _ = exec(...)` 吞掉则会让版本号往前跳、库留在对不上的状态。
+async fn column_exists(store: &AdminStore, table: &str, column: &str) -> Result<bool> {
+    let sql = match store.backend {
+        // SQLite 没有 information_schema，用表值 pragma 函数查（3.16+）。
+        Backend::Sqlite => format!(
+            "SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{column}' LIMIT 1"
+        ),
+        // PostgreSQL / MySQL 共用 information_schema。
+        _ => format!(
+            "SELECT 1 FROM information_schema.columns \
+             WHERE table_name = '{table}' AND column_name = '{column}' LIMIT 1"
+        ),
+    };
+    let row = store
+        .fetch_optional(&sql)
+        .await
+        .with_context(|| format!("check column {table}.{column}"))?;
+    Ok(row.is_some())
 }
 
 async fn read_version(store: &AdminStore) -> Result<i64> {
@@ -803,6 +848,66 @@ mod tests {
         let store = store().await;
         migrate(&store).await.expect("second migrate");
         assert_eq!(read_version(&store).await.expect("version"), SCHEMA_VERSION);
+    }
+
+    /// v17 最初把技能落盘库列命名为 `library`，而它在 MySQL 9 是保留字，
+    /// 那条 DDL 从来没在 MySQL 上跑通过。已经升到 v17 的库（SQLite /
+    /// PostgreSQL）要能被 v18 改名，且不丢数据。
+    #[tokio::test]
+    async fn v18_renames_legacy_library_column() {
+        let store = store().await;
+        // 造一行带值的技能，用来验证改名不丢数据。
+        let skill = crate::resources::create(
+            &store,
+            DEFAULT_TENANT,
+            crate::resources::KIND_SKILL,
+            "legacy",
+            "老库技能",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("create skill");
+        crate::resources::set_library(&store, &skill.id, crate::resources::LIBRARY_USER)
+            .await
+            .expect("set library");
+
+        // 退回 v17 的样子：列名改回 `library`，版本号写回 17。
+        store
+            .exec("ALTER TABLE resources RENAME COLUMN skill_library TO library")
+            .await
+            .expect("simulate v17 column");
+        store
+            .exec("UPDATE meta SET meta_value = '17' WHERE meta_key = 'schema_version'")
+            .await
+            .expect("simulate v17 version");
+
+        migrate(&store).await.expect("v17 -> latest");
+
+        assert_eq!(read_version(&store).await.expect("version"), SCHEMA_VERSION);
+        assert!(
+            !column_exists(&store, "resources", "library")
+                .await
+                .expect("check old column"),
+            "旧列名应当已经被改掉"
+        );
+        assert!(
+            column_exists(&store, "resources", "skill_library")
+                .await
+                .expect("check new column"),
+            "新列名应当存在"
+        );
+        let reloaded = crate::resources::get(&store, &skill.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(
+            reloaded.skill_library,
+            crate::resources::LIBRARY_USER,
+            "改名后取值不变"
+        );
     }
 
     #[tokio::test]

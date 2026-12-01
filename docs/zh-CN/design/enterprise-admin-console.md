@@ -658,7 +658,7 @@ MySQL → `VARCHAR(n)`，SQLite / PostgreSQL → `TEXT`（不引入长度上限�
   | --- | --- |
   | `optional`（默认） | 员工自己决定，下发不改变启用状态 |
   | `default_on` | 下发后默认启用；员工关掉后以他的选择为准，不再强开 |
-- 技能另有「落盘库」字段（schema v17）：
+- 技能另有「落盘库」字段（JSON 字段 `library`；库列 `skill_library`，schema v17 建列、v18 改名）：
   | `library` | 语义 |
   | --- | --- |
   | `org`（默认） | 企业共享只读桶（容器叠挂 / Local 物化到 `skills/org`） |

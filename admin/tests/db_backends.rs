@@ -14,8 +14,8 @@
 //! 测试会建表、建用户，最后删掉自己建的用户；请勿指向生产库。
 
 use pointer_admin::db::{random_id, AdminStore, Backend};
-use pointer_admin::{rbac, schema, sessions, users};
-use sqlx::Any;
+use pointer_admin::{rbac, resources, schema, sessions, users};
+use sqlx::{Any, Row};
 
 #[tokio::test]
 async fn smoke_against_configured_backend() {
@@ -70,6 +70,85 @@ async fn smoke_against_configured_backend() {
     assert_eq!(session.user_id, user.id);
     assert!(sessions::revoke(&store, &token).await.expect("revoke"));
 
+    // 技能落盘库：列名从 `library` 改成 `skill_library`（`library` 在 MySQL 9
+    // 是保留字）。在真实后端上跑一遍读写，确认 SQL 与列名对得上。
+    let slug = format!("smoke-skill-{}", random_id());
+    let skill = resources::create(
+        &store,
+        tenant,
+        resources::KIND_SKILL,
+        &slug,
+        "冒烟技能",
+        "",
+        None,
+        "{}",
+        None,
+    )
+    .await
+    .expect("create skill resource");
+    // 建行时不写这一列，取的是列默认值。
+    assert_eq!(skill.skill_library, resources::LIBRARY_ORG);
+    resources::set_library(&store, &skill.id, resources::LIBRARY_USER)
+        .await
+        .expect("set skill library");
+    let reloaded = resources::get(&store, &skill.id)
+        .await
+        .expect("get skill")
+        .expect("skill row");
+    assert_eq!(reloaded.skill_library, resources::LIBRARY_USER);
+
+    // 老库模拟（一）：已经升到 v17 的库（SQLite / PostgreSQL 才可能），列名还是
+    // `library`。迁移要按「列是否存在」判定并改名，且不丢数据。
+    //
+    // MySQL 不做这一段：`library` 在 MySQL 是保留字，v17 那条 DDL 从来没能在
+    // MySQL 上建出这一列——MySQL 的库必然停在 v16，由下面第（二）段覆盖。
+    if store.backend() != Backend::MySql {
+        store
+            .exec("ALTER TABLE resources RENAME COLUMN skill_library TO library")
+            .await
+            .expect("simulate v17 column");
+        store
+            .exec("UPDATE meta SET meta_value = '17' WHERE meta_key = 'schema_version'")
+            .await
+            .expect("simulate v17 version");
+        schema::migrate(&store).await.expect("v17 -> latest");
+        let migrated = resources::get(&store, &skill.id)
+            .await
+            .expect("get after rename")
+            .expect("skill row after rename");
+        assert_eq!(
+            migrated.skill_library,
+            resources::LIBRARY_USER,
+            "改名后取值不变"
+        );
+        assert_eq!(
+            schema_version(&store).await,
+            schema::SCHEMA_VERSION.to_string()
+        );
+    }
+
+    // 老库模拟（二）：停在 v16 的库——现有 MySQL 部署必然是这个状态。列还没建，
+    // 迁移由 v17 建列、v18 判定无旧列后跳过。
+    store
+        .exec("ALTER TABLE resources DROP COLUMN skill_library")
+        .await
+        .expect("simulate v16: drop column");
+    store
+        .exec("UPDATE meta SET meta_value = '16' WHERE meta_key = 'schema_version'")
+        .await
+        .expect("simulate v16 version");
+    schema::migrate(&store).await.expect("v16 -> latest");
+    let rebuilt = resources::get(&store, &skill.id)
+        .await
+        .expect("get after rebuild")
+        .expect("skill row after rebuild");
+    // v16 上本来就没有这一列，重建后取列默认值。
+    assert_eq!(rebuilt.skill_library, resources::LIBRARY_ORG);
+    assert_eq!(
+        schema_version(&store).await,
+        schema::SCHEMA_VERSION.to_string()
+    );
+
     // 连接池：启动预热应已建出 min_connections 条空闲连接。
     assert!(
         store.pool().num_idle() >= 2,
@@ -118,6 +197,14 @@ async fn smoke_against_configured_backend() {
             .await
             .expect("cleanup seeded rows");
     }
+    // 清理本次建的技能（外键级联清掉版本 / 授权）。
+    let sql = store.sql("DELETE FROM resources WHERE id = ?");
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(&skill.id)
+        .execute(store.pool())
+        .await
+        .expect("cleanup skill resource");
+
     // 清理本次建的用户（外键级联清掉 user_roles / sessions）。
     let sql = store.sql("DELETE FROM users WHERE id = ?");
     sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
@@ -125,6 +212,16 @@ async fn smoke_against_configured_backend() {
         .execute(store.pool())
         .await
         .expect("cleanup user");
+}
+
+/// 读 `meta.schema_version` 的当前值。
+async fn schema_version(store: &AdminStore) -> String {
+    let row = store
+        .fetch_optional("SELECT meta_value FROM meta WHERE meta_key = 'schema_version'")
+        .await
+        .expect("read schema version")
+        .expect("schema version row");
+    row.try_get(0).expect("schema version value")
 }
 
 /// 造一行当日用量 + 一笔消费流水，供聚合读取断言。

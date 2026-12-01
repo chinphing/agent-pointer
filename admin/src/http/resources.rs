@@ -70,7 +70,7 @@ fn view(resource: &Resource) -> Value {
         // 脱敏值，给编辑界面回显用；明文仍只在 reveal 接口
         "secretMask": secret_mask(resource),
         "activation": resource.activation,
-        "library": resource.library,
+        "library": resource.skill_library,
         "createdAt": resource.created_at,
         "updatedAt": resource.updated_at,
     })

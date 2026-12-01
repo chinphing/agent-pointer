@@ -48,15 +48,17 @@ pub struct Resource {
     pub current_version_id: Option<String>,
     /// `optional`（默认）/ `default_on`：下发后客户端是否默认启用。
     pub activation: String,
-    /// Skill library target: `org` (shared read-only, default) / `user` (per-user writable).
-    pub library: String,
+    /// 技能落盘库：`org`（企业共享只读，默认）/ `user`（员工个人可写）。
+    ///
+    /// 列名是 `skill_library`：`library` 在 MySQL 9 是保留字，做不了列名。
+    pub skill_library: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 const COLS: &str = "id, tenant_id, kind, slug, name, description, parent_id, enabled, \
                     payload_json, secret_enc, current_version_id, created_at, updated_at, \
-                    activation, library";
+                    activation, skill_library";
 
 fn map_resource(row: &AnyRow) -> Result<Resource> {
     let enabled: i64 = row.try_get(7)?;
@@ -77,7 +79,7 @@ fn map_resource(row: &AnyRow) -> Result<Resource> {
         created_at: row.try_get(11)?,
         updated_at: row.try_get(12)?,
         activation: row.try_get(13)?,
-        library: row.try_get(14)?,
+        skill_library: row.try_get(14)?,
     })
 }
 
@@ -127,7 +129,7 @@ pub async fn set_activation(
 
 pub async fn set_library(store: &AdminStore, id: &str, library: &str) -> Result<()> {
     let value = normalize_library(library)?;
-    let sql = store.sql("UPDATE resources SET library = ?, updated_at = ? WHERE id = ?");
+    let sql = store.sql("UPDATE resources SET skill_library = ?, updated_at = ? WHERE id = ?");
     sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&value)
         .bind(now_ts())
@@ -590,13 +592,13 @@ mod tests {
     async fn library_defaults_org_and_is_validated() {
         let store = store().await;
         let skill = create_skill(&store, "notes").await;
-        assert_eq!(skill.library, LIBRARY_ORG);
+        assert_eq!(skill.skill_library, LIBRARY_ORG);
 
         set_library(&store, &skill.id, LIBRARY_USER)
             .await
             .expect("set");
         let reloaded = get(&store, &skill.id).await.expect("get").expect("some");
-        assert_eq!(reloaded.library, LIBRARY_USER);
+        assert_eq!(reloaded.skill_library, LIBRARY_USER);
 
         let err = set_library(&store, &skill.id, "shared")
             .await

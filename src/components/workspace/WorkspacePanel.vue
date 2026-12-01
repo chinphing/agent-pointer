@@ -35,6 +35,7 @@ import type { DiffLine } from '../chat/DiffView.vue'
 import type { GitChange, WorkspaceEntry, WorkspaceFilePreview as WorkspaceFilePreviewData } from '../../lib/api'
 import { isTauriRuntime } from '../../lib/runtime'
 import { lastTurnFileChanges } from '../../lib/lastTurnFileChanges'
+import { writeClipboardText } from '../../lib/clipboardText'
 import { useChatStore } from '../../stores/chat'
 import { useConsoleStore } from '../../stores/console'
 import { useWorkspacePanelStore } from '../../stores/workspacePanel'
@@ -801,9 +802,14 @@ function closeContextMenu() {
 
 async function runPathAction(path: string, action: 'copy-absolute' | 'copy-relative' | 'reveal') {
   const absolutePath = workspaceAbsolutePath(props.workspaceRoot, path)
-  if (action === 'copy-absolute') await navigator.clipboard.writeText(absolutePath)
-  else if (action === 'copy-relative') await navigator.clipboard.writeText(path)
-  else await revealInFinder(absolutePath)
+  if (action === 'reveal') {
+    await revealInFinder(absolutePath)
+    return
+  }
+  // 复制失败不抛给菜单的 catch：那里显示的是工作区错误，和剪贴板无关。
+  if (!(await writeClipboardText(action === 'copy-absolute' ? absolutePath : path))) {
+    chat.showUiToast(t('common.copyFailed'), 'error')
+  }
 }
 
 async function runTreeContextAction(

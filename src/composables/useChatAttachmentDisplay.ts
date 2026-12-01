@@ -8,6 +8,7 @@ import { prefetchAttachmentAbsPaths, resolveAttachmentAbsPath } from '../lib/att
 import { isUsableAttachmentPreviewUrl } from '../lib/attachmentSupport'
 import { downloadAttachment } from '../lib/openAttachment'
 import { revealInFinder } from '../lib/api'
+import { writeClipboardText } from '../lib/clipboardText'
 
 export function useChatAttachmentDisplay(
   attachmentsSource: WatchSource<RenderableAttachment[]>,
@@ -67,14 +68,11 @@ export function useChatAttachmentDisplay(
     }
   }
 
-  async function copyFilePath(att: RenderableAttachment) {
+  async function copyFilePath(att: RenderableAttachment): Promise<boolean> {
     const path = filePath(att) ?? (await resolveAttachmentAbsPath(att))
-    if (!path) return
-    try {
-      await navigator.clipboard.writeText(path)
-    } catch (e) {
-      console.warn('copy file path failed', e)
-    }
+    if (!path) return false
+    // 这里没有 UI：失败必须由调用方提示，静默会让用户以为已经复制了。
+    return writeClipboardText(path)
   }
 
   async function onRevealInFinder(att: RenderableAttachment) {

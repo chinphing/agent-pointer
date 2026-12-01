@@ -1,6 +1,7 @@
 import { nextTick, onBeforeUnmount, onMounted, watch, type Ref } from 'vue'
 import type { Chart as ChartInstance } from 'chart.js'
 import { t } from '../i18n'
+import { writeClipboardText } from '../lib/clipboardText'
 import {
   applyChartTheme,
   decodeChartConfigAttr,
@@ -327,16 +328,17 @@ export function useMarkdownCharts(
     }
   }
 
-  function flashButton(btn: HTMLButtonElement, okTitle: string) {
+  function flashButton(btn: HTMLButtonElement, title: string, ok = true) {
     const prev = btn.innerHTML
     const prevTitle = btn.title
-    btn.innerHTML = checkIconSvg
-    btn.title = okTitle
-    btn.classList.add('text-success')
+    const flashClass = ok ? 'text-success' : 'text-danger'
+    btn.innerHTML = ok ? checkIconSvg : copyIconSvg
+    btn.title = title
+    btn.classList.add(flashClass)
     window.setTimeout(() => {
       btn.innerHTML = prev
       btn.title = prevTitle
-      btn.classList.remove('text-success')
+      btn.classList.remove(flashClass)
     }, 1600)
   }
 
@@ -366,8 +368,8 @@ export function useMarkdownCharts(
       } catch {
         /* keep raw */
       }
-      void navigator.clipboard.writeText(text).then(() => flashButton(copyBtn, t('common.copied'))).catch(err => {
-        console.error('[markdownCharts] copy failed', err)
+      void writeClipboardText(text).then(ok => {
+        flashButton(copyBtn, ok ? t('common.copied') : t('common.copyFailed'), ok)
       })
     })
 

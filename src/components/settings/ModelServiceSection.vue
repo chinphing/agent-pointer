@@ -26,6 +26,7 @@ import {
   useRuntimeParams
 } from '../../composables/useRuntimeParams'
 import { resolvedModelCapabilities } from '../../lib/modelCapabilities'
+import { writeClipboardText } from '../../lib/clipboardText'
 import RuntimeParamsForm from './RuntimeParamsForm.vue'
 import ModelCapabilityForm from './ModelCapabilityForm.vue'
 import { useSettingsStore } from '../../stores/settings'
@@ -97,6 +98,7 @@ const editableTemplateOptions = computed(() => {
 })
 
 const copiedKey = ref(false)
+const copyFailedKey = ref(false)
 const editingProvider = ref<ProviderConfig | null>(null)
 const pendingProviderDeletion = ref<ProviderConfig | null>(null)
 const showAddProvider = ref(false)
@@ -265,13 +267,16 @@ function clearMaskedInput(e: Event) {
   ;(e.target as HTMLInputElement).value = ''
 }
 
-function copyOriginalKey() {
+async function copyOriginalKey() {
   const key = originalApiKey.value
   if (!key) return
-  navigator.clipboard.writeText(key).then(() => {
-    copiedKey.value = true
-    setTimeout(() => { copiedKey.value = false }, 2000)
-  }).catch(e => console.error(e))
+  if (!(await writeClipboardText(key))) {
+    copyFailedKey.value = true
+    setTimeout(() => { copyFailedKey.value = false }, 2000)
+    return
+  }
+  copiedKey.value = true
+  setTimeout(() => { copiedKey.value = false }, 2000)
 }
 
 function globalGenDefaults() {
@@ -779,7 +784,7 @@ defineExpose({
         <label class="block text-[12px] font-medium text-foreground mb-1.5" for="provider-api-key">{{ t('settings.models.apiKey') }}</label>
         <div class="flex items-center gap-2 h-10 px-3 rounded-lg bg-card border border-border transition-colors focus-within:border-accent/50">
           <input id="provider-api-key" :value="displayKey" :type="editingApiKey || showAddProvider ? 'password' : 'text'" class="flex-1 bg-transparent border-0 outline-none text-sm text-foreground placeholder:text-muted font-mono" :placeholder="inputPlaceholder" autofocus @focus="clearMaskedInput" @input="e => { editingApiKey = (e.target as HTMLInputElement).value }" />
-          <button v-if="!showAddProvider && originalApiKey" type="button" class="p-1 rounded hover:bg-hover cursor-pointer transition" :class="copiedKey ? 'text-success' : 'text-muted hover:text-foreground'" :title="copiedKey ? t('common.copied') : t('settings.models.copyRawKey')" @click="copyOriginalKey">
+          <button v-if="!showAddProvider && originalApiKey" type="button" class="p-1 rounded hover:bg-hover cursor-pointer transition" :class="copiedKey ? 'text-success' : copyFailedKey ? 'text-danger' : 'text-muted hover:text-foreground'" :title="copiedKey ? t('common.copied') : copyFailedKey ? t('common.copyFailed') : t('settings.models.copyRawKey')" @click="copyOriginalKey">
             <Check v-if="copiedKey" class="w-4 h-4" />
             <Copy v-else class="w-4 h-4" />
           </button>

@@ -45,6 +45,7 @@ import WindowDragRegion from './WindowDragRegion.vue'
 import AccountMenu from './AccountMenu.vue'
 import ChatTopBar from '../chat/ChatTopBar.vue'
 import { isTauriRuntime } from '../../lib/runtime'
+import { writeClipboardText } from '../../lib/clipboardText'
 import {
   resolveBrandIcon,
   resolveBrandName
@@ -721,13 +722,11 @@ async function copyText(label: string, text: string) {
     chat.showUiToast(t('shell.toastEmpty', { label }), 'warning')
     return
   }
-  try {
-    await navigator.clipboard.writeText(value)
-    chat.showUiToast(t('shell.toastCopied', { label }), 'success')
-  } catch (err) {
-    console.error('[sidebar] clipboard write failed', label, err)
+  if (!(await writeClipboardText(value))) {
     chat.showUiToast(t('shell.toastCopyFailed', { label }), 'error')
+    return
   }
+  chat.showUiToast(t('shell.toastCopied', { label }), 'success')
 }
 
 async function onConversationMenuPin() {

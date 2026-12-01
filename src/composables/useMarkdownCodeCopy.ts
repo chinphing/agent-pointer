@@ -1,5 +1,6 @@
 import { nextTick, onMounted, watch, type Ref } from 'vue'
 import { t } from '../i18n'
+import { writeClipboardText } from '../lib/clipboardText'
 
 const copyIconSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`
 const checkIconSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`
@@ -22,20 +23,18 @@ export function useMarkdownCodeCopy(rootRef: Ref<HTMLElement | null>, getTickSou
     if (!block) return
     const code = block.querySelector('code')
     const text = code?.textContent || block.textContent || ''
-    void navigator.clipboard
-      .writeText(text)
-      .then(() => {
-        const prevTitle = btn.title
-        btn.innerHTML = checkIconSvg
-        btn.title = t('common.copied')
-        btn.classList.add('text-success')
-        window.setTimeout(() => {
-          btn.innerHTML = copyIconSvg
-          btn.title = prevTitle
-          btn.classList.remove('text-success')
-        }, 2000)
-      })
-      .catch(e => console.error(e))
+    const prevTitle = btn.title
+    void writeClipboardText(text).then(ok => {
+      // 失败也要看得见：按钮当场变红、title 换成「复制失败」，2 秒后复原。
+      btn.innerHTML = ok ? checkIconSvg : copyIconSvg
+      btn.title = ok ? t('common.copied') : t('common.copyFailed')
+      btn.classList.add(ok ? 'text-success' : 'text-danger')
+      window.setTimeout(() => {
+        btn.innerHTML = copyIconSvg
+        btn.title = prevTitle
+        btn.classList.remove('text-success', 'text-danger')
+      }, 2000)
+    })
   }
 
   function attach() {

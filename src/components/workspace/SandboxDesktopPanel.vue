@@ -135,6 +135,7 @@ import {
   setSandboxDesktopClipboard,
 } from '../../lib/api'
 import { detectDesktopOs } from '../../lib/desktopOs'
+import { writeClipboardText } from '../../lib/clipboardText'
 
 /**
  * 面板内接管容器桌面。
@@ -203,13 +204,6 @@ const statusClass = computed(() => {
   return 'text-muted'
 })
 
-/** 写系统剪贴板：不可用（非 secure context）或被拒时抛错，交给调用方决定退化方式。 */
-function writeLocalClipboard(text: string): Promise<void> {
-  const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard
-  if (!clipboard?.writeText) return Promise.reject(new Error('clipboard unavailable'))
-  return clipboard.writeText(text)
-}
-
 /** 提示条：3 秒自动消失。`retry` 有值时可点（用户手势才能写系统剪贴板）。 */
 function showClipboardNotice(message: string, retry?: () => void) {
   clipboardNotice.value = { message, retry }
@@ -244,12 +238,12 @@ async function readRemoteClipboard(): Promise<string> {
   }
 }
 
-/** 写本机剪贴板；写不进（非 secure context / 权限被拒）只提示一次，不静默丢文本。 */
+/** 写本机剪贴板；两条路都失败才提示一次，提示本身可点（用户手势重试），不静默丢文本。 */
 function copyToLocalClipboard(text: string) {
-  void writeLocalClipboard(text).then(
-    () => {},
-    () => showClipboardNotice(t('workspace.desktopClipboardBlocked'), () => copyToLocalClipboard(text))
-  )
+  void writeClipboardText(text).then(ok => {
+    if (ok) return
+    showClipboardNotice(t('workspace.desktopClipboardBlocked'), () => copyToLocalClipboard(text))
+  })
 }
 
 /**

@@ -5,6 +5,7 @@ import { useI18n } from 'vue-i18n'
 defineOptions({ name: 'WorkspaceTerminalPanel' })
 import { Columns2, Copy, FolderPlus, Loader2, RotateCcw, Rows2, X } from 'lucide-vue-next'
 import { useConsoleStore, type WorkspaceConsoleTab } from '../../stores/console'
+import { writeClipboardText } from '../../lib/clipboardText'
 import {
   collectLeaves,
   findLeaf,
@@ -305,12 +306,8 @@ function installOutsideMenuListeners() {
 
 async function copyPath(group: TerminalGroup) {
   const tab = groupFocusedTab(group)
-  if (tab) {
-    try {
-      await navigator.clipboard.writeText(tab.cwd)
-    } catch (cause) {
-      showError(cause)
-    }
+  if (tab && !(await writeClipboardText(tab.cwd))) {
+    showError(new Error(t('common.copyFailed')))
   }
   closeContextMenu()
 }

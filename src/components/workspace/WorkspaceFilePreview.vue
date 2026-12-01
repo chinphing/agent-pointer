@@ -47,6 +47,7 @@ import {
   parseJsonPreview
 } from '../../lib/workspaceJsonPreview'
 import { buildHtmlPreviewSrcdoc, HTML_PREVIEW_SANDBOX } from '../../lib/workspaceHtmlPreview'
+import { writeClipboardText } from '../../lib/clipboardText'
 
 const FILE_PREVIEW_SEARCH_MARK_CLASS = 'file-preview-search-mark'
 
@@ -72,6 +73,8 @@ const htmlFrame = ref<HTMLIFrameElement | null>(null)
 
 const wrapLines = ref(false)
 const copied = ref(false)
+/** 复制失败：图标变红 1.2 秒，工具栏按钮没有别的地方能报错。 */
+const copyFailed = ref(false)
 const viewMode = ref<WorkspacePreviewViewMode>('preview')
 const jsonCollapsed = ref<Set<string>>(new Set())
 const searchOpen = ref(false)
@@ -295,7 +298,11 @@ function lineSearchParts(line: string, index: number): FilePreviewSearchPart[] {
 }
 
 async function copyPath() {
-  await navigator.clipboard.writeText(props.absolutePath)
+  if (!(await writeClipboardText(props.absolutePath))) {
+    copyFailed.value = true
+    window.setTimeout(() => { copyFailed.value = false }, 1200)
+    return
+  }
   copied.value = true
   window.setTimeout(() => { copied.value = false }, 1200)
 }
@@ -667,7 +674,12 @@ onBeforeUnmount(() => {
       >
         <WrapText />
       </button>
-      <button type="button" :title="t('workspace.copyAbsolutePath')" @click="copyPath">
+      <button
+        type="button"
+        :class="copyFailed ? 'text-danger' : copied ? 'text-success' : undefined"
+        :title="copied ? t('common.copied') : copyFailed ? t('common.copyFailed') : t('workspace.copyAbsolutePath')"
+        @click="copyPath"
+      >
         <Check v-if="copied" /><Copy v-else />
       </button>
     </div>

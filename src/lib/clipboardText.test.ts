@@ -60,13 +60,39 @@ describe('writeClipboardText', () => {
     stubClipboard({ writeText })
     const execCommand = vi.fn(() => true)
     stubExecCommand(execCommand)
+    let copied = ''
+    const appendChild = document.body.appendChild.bind(document.body)
+    vi.spyOn(document.body, 'appendChild').mockImplementation((node: Node) => {
+      if (node instanceof HTMLTextAreaElement) copied = node.value
+      return appendChild(node)
+    })
 
     await expect(writeClipboardText('the full HUD text')).resolves.toBe(true)
 
     expect(writeText).toHaveBeenCalledTimes(1)
     expect(execCommand).toHaveBeenCalledWith('copy')
+    // 被拒之后兜底拿到的必须是同一份文本，否则「复制成功」是假的。
+    expect(copied).toBe('the full HUD text')
     // The fallback copies what it was given, and leaves nothing behind.
     expect(textareas()).toEqual([])
+  })
+
+  it('restores focus and selection after the textarea fallback runs', async () => {
+    stubExecCommand(vi.fn(() => true))
+
+    const input = document.createElement('input')
+    input.value = 'workspace path'
+    document.body.appendChild(input)
+    input.focus()
+    input.setSelectionRange(2, 5)
+
+    await expect(writeClipboardText('copied text')).resolves.toBe(true)
+
+    // 兜底临时抢焦点：复制完必须还回去，否则用户光标和选区会跳走。
+    expect(document.activeElement).toBe(input)
+    expect(input.selectionStart).toBe(2)
+    expect(input.selectionEnd).toBe(5)
+    input.remove()
   })
 
   it('falls back when the API is missing altogether (insecure context)', async () => {

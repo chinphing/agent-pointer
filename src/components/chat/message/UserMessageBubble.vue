@@ -82,6 +82,11 @@ async function onOpenAttachment(att: RenderableAttachment) {
     console.warn('open attachment failed', e)
   }
 }
+
+/** 复制附件路径：失败要看得见，菜单按钮本身没有别的反馈位。 */
+async function onCopyFilePath(att: RenderableAttachment) {
+  if (!(await copyFilePath(att))) chat.showUiToast(t('common.copyFailed'), 'error')
+}
 </script>
 
 <template>
@@ -168,7 +173,7 @@ async function onOpenAttachment(att: RenderableAttachment) {
               <button
                 class="p-1 rounded-md hover:bg-muted transition-colors"
                 :title="t('chat.s_87f5fb')"
-                @click="copyFilePath(att)"
+                @click="onCopyFilePath(att)"
               >
                 <Clipboard class="h-3.5 w-3.5" />
               </button>

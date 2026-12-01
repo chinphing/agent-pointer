@@ -193,6 +193,120 @@ describe('chat forceSendOutbound', () => {
     expect(queuedContents(store, conv.id)).toEqual([])
   })
 
+  /**
+   * 取消没有终止事件：被打断回合始终不发 Done。
+   * 新回合的 Done 自带 startedAtMs >= 打断时刻，不能被当成残留吞掉。
+   */
+  it('被打断回合始终不发 Done 时，新回合的 Done 仍正常结算并推进队列', async () => {
+    const store = useChatStore()
+    await store.init()
+    await store.sendUserMessage('T1')
+    const conv = store.current!
+    await store.sendUserMessage('A')
+    await store.sendUserMessage('C')
+    const cId = store.outboundQueueItems(conv.id)[1]!.id
+    expect(queuedContents(store, conv.id)).toEqual(['A', 'C'])
+
+    // cancel 回执正常返回，被打断回合始终没有 Done。
+    await store.forceSendOutbound(conv.id, cId)
+    await flushAsync()
+    expect(sentContents()).toEqual(['T1', 'C'])
+    expect(queuedContents(store, conv.id)).toEqual(['A'])
+    expect(store.isConversationGenerating(conv.id)).toBe(true)
+
+    const startedAtMs = Date.now()
+    feedStream({ kind: 'done', conversationId: conv.id, startedAtMs, finishedAtMs: startedAtMs })
+    await flushAsync()
+
+    // 新回合的 Done 被处理 → 队列按序继续发 A。
+    expect(sentContents()).toEqual(['T1', 'C', 'A'])
+    expect(queuedContents(store, conv.id)).toEqual([])
+
+    // A 自己的 Done 结算后 generating 才真正清掉。
+    const aStartedAtMs = Date.now()
+    feedStream({ kind: 'done', conversationId: conv.id, startedAtMs: aStartedAtMs, finishedAtMs: aStartedAtMs })
+    await flushAsync()
+    expect(store.isConversationGenerating(conv.id)).toBe(false)
+  })
+
+  /** 残留 Done：新回合已开跑，晚到的 Done 时间戳早于打断时刻 → 必须被忽略。 */
+  it('新回合已开时，startedAtMs 早于打断的残留 Done 被忽略', async () => {
+    const store = useChatStore()
+    await store.init()
+    await store.sendUserMessage('T1')
+    const conv = store.current!
+    await store.sendUserMessage('A')
+    await store.sendUserMessage('C')
+    const cId = store.outboundQueueItems(conv.id)[1]!.id
+
+    const beforeInterrupt = Date.now()
+    await store.forceSendOutbound(conv.id, cId)
+    await flushAsync()
+    expect(sentContents()).toEqual(['T1', 'C'])
+    expect(store.isConversationGenerating(conv.id)).toBe(true)
+
+    feedStream({
+      kind: 'done',
+      conversationId: conv.id,
+      startedAtMs: beforeInterrupt - 5000,
+      finishedAtMs: beforeInterrupt - 4000
+    })
+    await flushAsync()
+
+    // 新回合状态不受影响，队列也没被提前推进。
+    expect(store.isConversationGenerating(conv.id)).toBe(true)
+    expect(sentContents()).toEqual(['T1', 'C'])
+    expect(queuedContents(store, conv.id)).toEqual(['A'])
+
+    // 新回合自己的 Done 仍然正常结算，队列继续发 A。
+    const startedAtMs = Date.now()
+    feedStream({ kind: 'done', conversationId: conv.id, startedAtMs, finishedAtMs: startedAtMs })
+    await flushAsync()
+    expect(sentContents()).toEqual(['T1', 'C', 'A'])
+    expect(queuedContents(store, conv.id)).toEqual([])
+
+    const aStartedAtMs = Date.now()
+    feedStream({ kind: 'done', conversationId: conv.id, startedAtMs: aStartedAtMs, finishedAtMs: aStartedAtMs })
+    await flushAsync()
+    expect(store.isConversationGenerating(conv.id)).toBe(false)
+  })
+
+  /** 后端未给 startedAtMs 的退化路径：按旧兜底判定，且 watch 只消费一次。 */
+  it('Done 缺少 startedAtMs 时按兜底判定且只消费一次 watch', async () => {
+    const store = useChatStore()
+    await store.init()
+    await store.sendUserMessage('T1')
+    const conv = store.current!
+    await store.sendUserMessage('A')
+    await store.sendUserMessage('C')
+    const cId = store.outboundQueueItems(conv.id)[1]!.id
+
+    let resolveCancel: () => void = () => {}
+    cancelChat.mockImplementation(() => new Promise<void>(resolve => { resolveCancel = resolve }))
+
+    const pending = store.forceSendOutbound(conv.id, cId)
+    await flushAsync()
+
+    // 新回合尚未开出 → 兜底判为「不是残留」，正常结算并消费 watch。
+    feedStream({ kind: 'done', conversationId: conv.id })
+    await flushAsync()
+    expect(sentContents()).toEqual(['T1', 'C'])
+
+    resolveCancel()
+    await pending
+    await flushAsync()
+
+    // watch 已消费：再来一个无时间戳 Done 必须正常结算，不能被当成残留吞掉。
+    feedStream({ kind: 'done', conversationId: conv.id })
+    await flushAsync()
+    expect(sentContents()).toEqual(['T1', 'C', 'A'])
+    expect(queuedContents(store, conv.id)).toEqual([])
+
+    feedStream({ kind: 'done', conversationId: conv.id })
+    await flushAsync()
+    expect(store.isConversationGenerating(conv.id)).toBe(false)
+  })
+
   /** 同源路径：两次「出队派发」撞在一起时，只有一次能出队。 */
   it('并发两次推进队列只出队一条', async () => {
     const store = useChatStore()

@@ -3725,13 +3725,22 @@ export const useChatStore = defineStore('chat', () => {
     return turnStartedAfterInterrupt(key, interruptAt)
   }
 
-  function consumeStaleDoneAfterInterrupt(conversationId: string): boolean {
+  function consumeStaleDoneAfterInterrupt(conversationId: string, startedAtMs?: number): boolean {
     const key = conversationId.trim()
     if (!key) return false
     const interruptAt = pendingInterruptDoneAt.get(key)
     if (interruptAt == null) return false
-    const stale = isStaleStreamAfterInterrupt(key)
-    // Done always consumes the watch so a later real Done is not skipped.
+    if (startedAtMs != null) {
+      // 事件自带运行开始时刻：早于打断时刻即属于被打断的那次运行，判残留并消费 watch。
+      if (startedAtMs < interruptAt) {
+        pendingInterruptDoneAt.delete(key)
+        return true
+      }
+      // 晚于打断时刻属于新回合，不能吞掉，watch 留给被打断那次（或等 3s 过期）。
+      return false
+    }
+    // 后端未给 startedAtMs 时的退化路径：按「新回合是否已开」判定并只消费一次 watch。
+    const stale = turnStartedAfterInterrupt(key, interruptAt)
     pendingInterruptDoneAt.delete(key)
     return stale
   }

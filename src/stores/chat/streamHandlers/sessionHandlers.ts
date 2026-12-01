@@ -315,7 +315,7 @@ export function handleDone(ctx: StreamHandlerContext, e: Done) {
   const turnId = activeTurn?.turnId ?? null
 
   // Force-send / interrupt: cancelled run's Done can arrive after the next turn started.
-  if (convId && ctx.consumeStaleDoneAfterInterrupt(convId)) {
+  if (convId && ctx.consumeStaleDoneAfterInterrupt(convId, e.startedAtMs)) {
     console.info('[chat] ignore stale Done after interrupt', { conversationId: convId })
     return
   }

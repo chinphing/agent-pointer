@@ -80,7 +80,7 @@ export function createMockStreamHandlerContext(
     loadActiveComposerDraft: noop,
     refreshConversationMessages: noop,
     isStaleStreamAfterInterrupt: () => false,
-    consumeStaleDoneAfterInterrupt: () => false,
+    consumeStaleDoneAfterInterrupt: (_conversationId: string, _startedAtMs?: number) => false,
     markConversationAwaitingView: noop,
     markUserMessageViewed: noop,
     notifyScopedStreamWrite: noop,

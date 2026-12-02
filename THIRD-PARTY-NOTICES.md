@@ -30,7 +30,7 @@ Generated from 165 JavaScript package(s) and 948 Rust crate(s).
 
 ### Apache-2.0 OR MIT — 1 package
 
-- @tauri-apps/api 2.11.0
+- @tauri-apps/api 2.12.5
 
 ### BSD-2-Clause — 1 package
 
@@ -201,7 +201,7 @@ Generated from 165 JavaScript package(s) and 948 Rust crate(s).
 
 - @tauri-apps/plugin-dialog 2.7.1
 - @tauri-apps/plugin-shell 2.3.5
-- @tauri-apps/plugin-updater 2.10.1
+- @tauri-apps/plugin-updater 2.14.1
 
 ### MPL-2.0 — 1 package
 

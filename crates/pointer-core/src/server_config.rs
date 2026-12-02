@@ -902,6 +902,10 @@ pub fn environment_provider() -> Option<String> {
 /// 只比 `docker`/`remote` 会把沙箱当成宿主，于是把宿主绝对路径的软链写进
 /// 用户 home —— 容器里那是个断链，技能扫描直接看不到。
 pub fn sandbox_tier_configured() -> bool {
+    // 桌面壳固定宿主直跑，不存在沙箱档位：不读服务端的档位开关。
+    if crate::process_entry::is_desktop_shell() {
+        return false;
+    }
     let raw = match environment_provider() {
         Some(raw) => raw,
         None => return false,

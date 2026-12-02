@@ -34,6 +34,7 @@ pub mod platform;
 pub mod platform_agents;
 pub mod platform_auth;
 pub mod platform_endpoints;
+pub mod process_entry;
 pub mod scheduler;
 pub mod server_access;
 pub mod server_config;

@@ -732,7 +732,7 @@ async fn run() -> anyhow::Result<()> {
         );
     }
 
-    let core = Arc::new(AppState::new());
+    let core = Arc::new(AppState::try_new()?);
     // 启动兜底（统一入口）：把已启用插件的技能合并进 general 启用列表（旧代码启用过的插件也能自动恢复）。
     if let Err(e) = core.init_launch() {
         log::warn!("plugin skill reconcile at startup failed: {e:#}");

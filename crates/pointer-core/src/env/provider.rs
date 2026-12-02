@@ -19,6 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Result};
 
+use crate::process_entry::ProcessEntry;
+
 /// 执行环境**档位**：决定语义与能力集（能不能桌面、能不能快照、读写范围）。
 ///
 /// 档位与实现分离：同一个档位可以由不同后端实现（见 [`Backend`]），
@@ -144,6 +146,22 @@ impl AdminTier {
     }
 }
 
+/// 部署默认档位：桌面壳固定 `local`，服务端壳按部署模式派生。
+///
+/// 入口是显式参数而不是读全局，单测可以两种入口都覆盖。
+fn deployment_default_tier_for(tier: Option<Tier>, platform: bool, entry: ProcessEntry) -> Tier {
+    // 桌面壳固定宿主直跑：服务端的档位开关与桌面无关。
+    if entry == ProcessEntry::Desktop {
+        return Tier::Local;
+    }
+    // 服务端壳沿用原有派生：显式值最高，缺省时平台部署 headless、standalone local。
+    tier.unwrap_or(if platform {
+        Tier::Headless
+    } else {
+        Tier::Local
+    })
+}
+
 /// provider 选择所需的全部配置。默认值 = 桌面端（local，无名单）。
 #[derive(Debug, Clone, Default)]
 pub struct ProviderConfig {
@@ -173,9 +191,15 @@ pub struct ProviderConfig {
 impl ProviderConfig {
     /// 从 server 配置 / 环境变量读取。值非法直接报错（不猜）。
     pub fn from_env() -> Result<Self> {
-        let tier = match crate::server_config::environment_provider() {
-            Some(raw) => Some(Tier::parse(&raw)?),
-            None => None,
+        let entry = crate::process_entry::current();
+        // 桌面壳不读服务端的档位开关：桌面端固定宿主直跑，日志里直接给出实际档位。
+        let tier = if entry == ProcessEntry::Desktop {
+            Some(Tier::Local)
+        } else {
+            match crate::server_config::environment_provider() {
+                Some(raw) => Some(Tier::parse(&raw)?),
+                None => None,
+            }
         };
         let backend = match crate::server_config::environment_backend() {
             Some(raw) => Some(Backend::parse(&raw)?),
@@ -213,7 +237,8 @@ impl ProviderConfig {
             platform: crate::deployment_mode::is_platform(),
         };
         log::info!(
-            "environment: tier={:?} backend={:?} tier_backends={:?} admin_tier={} sandbox_url={:?} volume={:?} template={:?} platform={} admins={}",
+            "environment: entry={} tier={:?} backend={:?} tier_backends={:?} admin_tier={} sandbox_url={:?} volume={:?} template={:?} platform={} admins={}",
+            entry.as_str(),
             cfg.tier,
             cfg.backend,
             cfg.tier_backends,
@@ -302,13 +327,9 @@ impl ProviderConfig {
         tiers
     }
 
-    /// 部署默认档位：`provider` 缺省时按部署模式派生（平台 → headless，standalone → local）。
+    /// 部署默认档位：桌面壳固定 `local`；服务端壳按部署模式派生（平台 → headless，standalone → local）。
     fn deployment_default_tier(&self) -> Tier {
-        self.tier.unwrap_or(if self.platform {
-            Tier::Headless
-        } else {
-            Tier::Local
-        })
+        deployment_default_tier_for(self.tier, self.platform, crate::process_entry::current())
     }
 
     fn validate(&self, resolved: ResolvedEnv, session_user_id: Option<&str>) -> Result<()> {
@@ -440,6 +461,36 @@ mod tests {
         assert!(
             !err.contains("light") && !err.contains("container"),
             "{err}"
+        );
+    }
+
+    /// 桌面壳：平台部署也不落到 headless，档位固定 local（后端随之 host）。
+    #[test]
+    fn desktop_entry_ignores_server_default_tier() {
+        assert_eq!(
+            deployment_default_tier_for(Some(Tier::Headless), true, ProcessEntry::Desktop),
+            Tier::Local
+        );
+        assert_eq!(
+            deployment_default_tier_for(None, true, ProcessEntry::Desktop),
+            Tier::Local
+        );
+    }
+
+    /// 服务端壳：显式值最高，缺省时平台 → headless、standalone → local（语义不变）。
+    #[test]
+    fn server_entry_keeps_platform_derivation() {
+        assert_eq!(
+            deployment_default_tier_for(None, true, ProcessEntry::Server),
+            Tier::Headless
+        );
+        assert_eq!(
+            deployment_default_tier_for(None, false, ProcessEntry::Server),
+            Tier::Local
+        );
+        assert_eq!(
+            deployment_default_tier_for(Some(Tier::Desktop), true, ProcessEntry::Server),
+            Tier::Desktop
         );
     }
 

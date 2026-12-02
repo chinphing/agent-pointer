@@ -220,6 +220,8 @@ fn configure_macos_window_chrome(app: &tauri::App) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 桌面壳入口：先声明进程形态，档位判定与库打开都按桌面口径。
+    pointer_core::process_entry::set(pointer_core::process_entry::ProcessEntry::Desktop);
     pointer_core::logging::init_backtrace_defaults();
     pointer_core::tls::ensure_rustls_crypto_provider();
 
@@ -365,7 +367,14 @@ pub fn run() {
                     pointer_core::platform_auth::LOCAL_USER_ID.to_string(),
                 )
             });
-            let app_state = Arc::new(AppState::new());
+            // 会话库打不开就让启动失败：不降级临时库，原因写进日志与错误信息。
+            let app_state = match AppState::try_new() {
+                Ok(state) => Arc::new(state),
+                Err(err) => {
+                    log::error!("Pointer 启动失败：会话库不可用：{err:#}");
+                    return Err(format!("Pointer 启动失败：会话库不可用：{err:#}").into());
+                }
+            };
             // 启动兜底（统一入口）：把已启用插件的技能合并进 general 启用列表（旧代码启用过的插件也能自动恢复）。
             if let Err(err) = app_state.init_launch() {
                 log::warn!("plugin skill reconcile at startup failed: {err}");

@@ -480,7 +480,7 @@ async fn run_async(args: RunArgs) -> Result<i32> {
         let _operator = pointer_core::session_user_env::SessionUserIdGuard::enter(
             pointer_core::platform_auth::LOCAL_USER_ID.to_string(),
         );
-        Arc::new(AppState::new())
+        Arc::new(AppState::try_new()?)
     };
     {
         let mut platform = state.platform_config.write();

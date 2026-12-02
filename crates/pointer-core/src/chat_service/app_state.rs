@@ -218,29 +218,6 @@ fn remove_terminal_input_by_request_id(
     }
 }
 
-fn open_conversation_store_with_fallback() -> Arc<crate::conversation_store::ConversationStore> {
-    match crate::conversation_store::global_store() {
-        Ok(store) => store,
-        Err(e) => {
-            log::warn!("conversation_store: open failed ({e:#}); using temp db");
-            let temp_path = std::env::temp_dir()
-                .join(format!("pointer-conversations-{}.db", uuid::Uuid::new_v4()));
-            match crate::conversation_store::ConversationStore::open(temp_path) {
-                Ok(store) => Arc::new(store),
-                Err(e2) => {
-                    log::error!("conversation_store: temp db failed ({e2:#}); using in-memory db");
-                    Arc::new(
-                        crate::conversation_store::ConversationStore::open(
-                            std::path::PathBuf::from(":memory:"),
-                        )
-                        .expect("conversation_store in-memory db"),
-                    )
-                }
-            }
-        }
-    }
-}
-
 /// 按 PluginRegistry 当前状态装配/注销插件能力（幂等）。
 /// - `Enabled` 插件 → [`crate::plugins::activation::activate_plugin`] 注册其工具/skill/agent/rule；
 /// - 其余（Discovered/Disabled/NeedsReauth/Rejected）→ 先按 plugin_id 注销（防止上次残留）。
@@ -599,7 +576,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new() -> Self {
+    /// 构造 AppState；会话库打不开就失败，启动阶段必须把原因报给调用方。
+    pub fn try_new() -> anyhow::Result<Self> {
         crate::shell_env::bootstrap_process_path_from_login_shell();
 
         let platform_mgr = PlatformConfigManager::new();
@@ -641,7 +619,9 @@ impl AppState {
         };
         crate::tools::builtin::register_all(&tools, task_board_store.clone());
         crate::memory::register_memory_tool(&tools, memory_store.clone());
-        let session_index = open_conversation_store_with_fallback();
+        // 会话库打不开就让构造失败：不降级临时库，也不退内存库。
+        let session_index = crate::conversation_store::global_store()
+            .map_err(|err| err.context("会话库打不开"))?;
         crate::session_search::register_session_search_tool(&tools, session_index.clone());
         crate::tools::cron_job::register(&tools, session_index.clone());
         let skill_store = Arc::new(crate::skills::SkillRegistryStore::new());
@@ -693,7 +673,7 @@ impl AppState {
         let global_mcp = Arc::new(RwLock::new(GlobalMcpConfig::from_server_config()));
         sync_global_mcp_sessions(&tools, &global_mcp, &mcp_sessions);
         // 注意：启动时的插件技能兜底（reconcile）由 server/Tauri 启动流程调用
-        // `init_launch` 完成，避免 AppState::new 写入
+        // `init_launch` 完成，避免 AppState::try_new 写入
         // user_settings（保持构造无副作用，测试隔离契约）。
 
         // AGENTS.md: `~/.pointer/AGENTS.md` then git-root → workspace (system cacheable).
@@ -744,7 +724,12 @@ impl AppState {
                 );
             }
         });
-        state
+        Ok(state)
+    }
+
+    /// 构造 AppState；失败即 panic，给测试与不需要向上传播的调用点用。
+    pub fn new() -> Self {
+        Self::try_new().expect("AppState 初始化失败")
     }
 
     /// Skill catalog for an explicit session user id.
@@ -2302,6 +2287,19 @@ mod active_main_task_board_tests {
             _dir: dir,
             _lock: lock,
         }
+    }
+
+    /// 会话库打不开时必须构造失败：不降级临时库，也不退内存库。
+    #[test]
+    fn try_new_fails_when_conversation_store_unavailable() {
+        let _guard = isolate_app_data_dir();
+        let _unavailable = crate::conversation_store::TestStoreUnavailable::set();
+        let err = match AppState::try_new() {
+            Ok(_) => panic!("会话库不可用必须让构造失败"),
+            Err(err) => err,
+        };
+        let text = format!("{err:#}");
+        assert!(text.contains("会话库不可用"), "{text}");
     }
 
     /// 把插件主目录指向临时目录（防测试污染真实 `~/.pointer/plugins`）。

@@ -814,6 +814,11 @@ impl AppState {
                 mcp_watchdog_cycle(&tools, &plugins, &sessions, &global_mcp);
             }
         });
+        // 启动证据：没有这行日志就无法区分「循环已起」与「上面提前 return」。
+        log::info!(
+            "app_state: mcp watchdog started interval_ms={}",
+            MCP_WATCHDOG_INTERVAL_MS
+        );
     }
 
     /// P2b：热重载全局 MCP 配置（管理 API / 测试用）：全量关闭旧会话 → 注销

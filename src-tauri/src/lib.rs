@@ -246,6 +246,13 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            // 整个 setup 都进入 Tauri 的 tokio 运行时上下文。
+            // core 的后台循环（lane reconcile / MCP watchdog / idle job push）用裸 `tokio::spawn` 启动。
+            // `.setup()` 跑在 UI 线程且没有运行时上下文，不进入就会 panic。
+            // `handle()` 返回临时值，必须先绑定再 `enter()`；guard 只作用于当前线程。
+            let rt = tauri::async_runtime::handle();
+            let _rt_guard = rt.inner().enter();
+
             popup_windows::create_main_window(app)
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
@@ -428,11 +435,9 @@ pub fn run() {
                 .map(|v| v != "0" && v.to_ascii_lowercase() != "false")
                 .unwrap_or(true);
             if scheduler_on {
-                // Spawn the ticker on Tauri's async runtime. `Scheduler::start`
-                // uses `tokio::spawn`, which panics here because Tauri's
-                // `setup` closure runs on the UI thread outside the tokio
-                // runtime context. `tauri::async_runtime::spawn` is the correct
-                // entry for desktop.
+                // ticker 走 `tauri::async_runtime::spawn`，而不是 `Scheduler::start`。
+                // 后者内部是裸 `tokio::spawn`，只在 setup 线程的运行时 guard 内有效。
+                // 跨线程 / 长生命周期的任务一律用 `tauri::async_runtime::spawn`。
                 let scheduler = Arc::new(pointer_core::scheduler::Scheduler::new(
                     app_state.clone(),
                     dispatcher.clone(),
@@ -452,8 +457,8 @@ pub fn run() {
             let monitor_handle =
                 channel_monitor::ChannelMonitorHandle::new();
             let monitor_supervisor = monitor_handle.supervisor();
-            // `MonitorSupervisor::start` must not call bare `tokio::spawn` here:
-            // `.setup()` runs on the UI thread with no Tokio runtime (see monitor_supervisor).
+            // `MonitorSupervisor::start` 自行解析运行时（`try_current` + 独立运行时兜底）。
+            // 因为它也可能在 setup 之外的线程被调用，不能只依赖 setup 线程的 guard。
             monitor_handle.start(channel_gateway.clone());
             app.manage(channel_gateway.clone());
             app.manage(Arc::new(monitor_handle));

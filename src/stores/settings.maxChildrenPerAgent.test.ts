@@ -85,7 +85,8 @@ describe('settings maxChildrenPerAgent', () => {
       platform: jsonClone(store.platformSettings),
       merged: { ...jsonClone(store.settings), maxChildrenPerAgent: ceiling + 1 },
       canEditPlatform: true,
-      isPlatformAdmin: true
+      isPlatformAdmin: true,
+      isLocalAdmin: true
     }
     getSettings.mockResolvedValue(view)
     await store.load()

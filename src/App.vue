@@ -179,7 +179,7 @@ function openSettings(section = 'preferences') {
     console.warn('[app] settings stayed closed: sign in before the settings view can load')
     return
   }
-  const admin = platformAuth.isPlatformAdmin || settings.isPlatformAdmin
+  const admin = platformAuth.isPlatformAdmin || settings.isPlatformAdmin || settings.isLocalAdmin
   settingsInitialSection.value =
     isAdminOnlySettingsSection(section) && !admin ? 'preferences' : section
   showSettings.value = true

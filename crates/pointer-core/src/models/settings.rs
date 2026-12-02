@@ -2986,8 +2986,13 @@ pub struct EffectiveSettingsView {
     pub merged: ModelSettings,
     #[serde(rename = "canEditPlatform")]
     pub can_edit_platform: bool,
+    /// 平台管理员：只认控制面签发的会话票，平台面（连接 / 分享）用它。
     #[serde(rename = "isPlatformAdmin")]
     pub is_platform_admin: bool,
+    /// 本地管理员：桌面壳恒真，或 `[auth] admins` 名单命中，或 standalone 运维会话。
+    /// 本机特权面（特权设置分区、调试面板、会话可见范围）用它。
+    #[serde(default, rename = "isLocalAdmin")]
+    pub is_local_admin: bool,
 }
 
 /// Debug-only settings (visible when debug menus are enabled).
@@ -3177,7 +3182,9 @@ impl serde::Serialize for WebEffectiveSettingsView {
         S: serde::Serializer,
     {
         let mut value = serde_json::to_value(&self.0).map_err(serde::ser::Error::custom)?;
-        let strip_debug = !self.0.is_platform_admin;
+        // 脱敏口径是「是不是这台机器上的管理员」：平台管理员与本地管理员都算，
+        // 与拆分前的 `is_platform_admin` 取值一致，Web 响应不变。
+        let strip_debug = !(self.0.is_platform_admin || self.0.is_local_admin);
         redact_settings_json_for_web_api(&mut value, strip_debug);
         value.serialize(serializer)
     }
@@ -5097,6 +5104,7 @@ mod effective_extra_body_tests {
             merged,
             can_edit_platform: false,
             is_platform_admin: false,
+            is_local_admin: false,
         };
         let json = serde_json::to_string(&WebEffectiveSettingsView(view)).unwrap();
         assert!(!json.contains("secret-auth"));
@@ -5131,6 +5139,7 @@ mod effective_extra_body_tests {
             merged,
             can_edit_platform: true,
             is_platform_admin: true,
+            is_local_admin: false,
         };
         let json = serde_json::to_string(&WebEffectiveSettingsView(view)).unwrap();
         assert!(json.contains("debugMenusEnabled"));
@@ -5203,6 +5212,7 @@ mod effective_extra_body_tests {
             merged,
             can_edit_platform: false,
             is_platform_admin: false,
+            is_local_admin: false,
         };
         let json = serde_json::to_string(&WebEffectiveSettingsView(view)).unwrap();
         assert!(json.contains("\"maxSubAgentSpawnDepth\":3"), "{json}");
@@ -5336,6 +5346,7 @@ mod effective_extra_body_tests {
             merged,
             can_edit_platform: false,
             is_platform_admin: false,
+            is_local_admin: false,
         };
         let json = serde_json::to_string(&WebEffectiveSettingsView(view)).unwrap();
         assert!(json.contains("custom-fast"));

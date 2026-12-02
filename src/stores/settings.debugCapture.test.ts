@@ -32,7 +32,8 @@ const view = (mergedExtra: Record<string, unknown>) => ({
     ...mergedExtra
   },
   canEditPlatform: true,
-  isPlatformAdmin: true
+  isPlatformAdmin: true,
+  isLocalAdmin: true
 })
 
 describe('settings store — debug capture switch', () => {

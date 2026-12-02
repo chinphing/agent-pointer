@@ -3,7 +3,7 @@ import { computed, nextTick, onErrorCaptured, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ArrowLeft, Bug, Sparkles, Bot, Cpu, MessageSquare, Clock, Info, Settings, Puzzle, Plug, Gauge, SlidersHorizontal } from 'lucide-vue-next'
 import { useWindowChrome } from '../../composables/useWindowChrome'
-import { shouldShowAdminDebugSection, useIsPlatformAdmin } from '../../composables/useAppAdmin'
+import { shouldShowAdminDebugSection, useIsAppAdmin } from '../../composables/useAppAdmin'
 import WindowDragRegion from '../layout/WindowDragRegion.vue'
 import WindowControls from '../layout/WindowControls.vue'
 import { useSettingsStore } from '../../stores/settings'
@@ -35,7 +35,9 @@ const props = withDefaults(defineProps<{
 
 const s = useSettingsStore()
 const platformAuth = usePlatformAuthStore()
-const isPlatformAdmin = useIsPlatformAdmin()
+// 特权分区（assistant / models / generation / channels / debug）是本机特权面：
+// 平台管理员与本地管理员都可见。平台连接入口另见 AppShell 的 `useIsPlatformAdmin`。
+const isAppAdmin = useIsAppAdmin()
 
 const activeSection = ref(props.initialSection)
 const mainEl = ref<HTMLElement | null>(null)
@@ -98,7 +100,7 @@ const {
 
 const showAdminDebugSection = computed(() =>
   shouldShowAdminDebugSection({
-    settingsAdmin: s.isPlatformAdmin,
+    settingsAdmin: s.isLocalAdmin || s.isPlatformAdmin,
     sessionAdmin: platformAuth.isPlatformAdmin
   })
 )
@@ -128,7 +130,7 @@ const sections = computed<SidebarGroup[]>(() => {
     return sectionItem(def.id, def.labelKey, def.descKey, def.icon)
   }
 
-  const admin = isPlatformAdmin.value
+  const admin = isAppAdmin.value
   const groups: SidebarGroup[] = []
 
   if (admin) {
@@ -160,7 +162,7 @@ const sections = computed<SidebarGroup[]>(() => {
 })
 
 watch(
-  () => [props.initialSection, isPlatformAdmin.value] as const,
+  () => [props.initialSection, isAppAdmin.value] as const,
   ([section, admin]) => {
     const adminOnly = new Set(['assistant', 'models', 'generation', 'channels', 'debug'])
     if (adminOnly.has(section) && !admin) {

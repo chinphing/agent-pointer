@@ -882,7 +882,10 @@ export interface EffectiveSettingsView {
   platform: PlatformSettings
   merged: ModelSettings
   canEditPlatform: boolean
+  /** 平台管理员：只认平台身份（会话票），平台连接 / 分享面用它。 */
   isPlatformAdmin: boolean
+  /** 本地管理员：后端按入口判定（桌面壳恒真 / 名单 / standalone 运维会话）。 */
+  isLocalAdmin: boolean
 }
 
 export interface ModelSettings {

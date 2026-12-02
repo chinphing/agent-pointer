@@ -52,7 +52,8 @@ describe('settings agent tier fallback mirror', () => {
       platform: jsonClone(store.platformSettings),
       merged: { ...jsonClone(store.settings), agentPerformanceModes: stored },
       canEditPlatform: true,
-      isPlatformAdmin: true
+      isPlatformAdmin: true,
+      isLocalAdmin: true
     } satisfies EffectiveSettingsView)
 
     await store.load()

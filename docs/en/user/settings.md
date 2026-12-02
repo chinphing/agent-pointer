@@ -45,7 +45,7 @@ Not everyone has every section — if you cannot see one it is not broken, it ju
 
 | Section / button | Appears when |
 | --- | --- |
-| **Agents / Models / System / Connections / Debug** | Platform admin (session ticket / allowlist / standalone **local operator**). Desktop is no longer “always admin”; SSO members match Web members |
+| **Agents / Models / System / Connections / Debug** | Admin. **Local admin**: desktop shell is always local admin, or `[auth] admins` allowlist hit, or standalone local operator. **Platform admin**: session ticket only. The two are independent and may both hold. SSO members stay ordinary members on server and Web |
 | **Preferences** | Any signed-in user (language, theme, nickname, completion sound) |
 | **About → "Check for updates"** | **Desktop** on a **managed** build; other builds only show the version number |
 

@@ -385,6 +385,7 @@ export const useSettingsStore = defineStore('settings', () => {
   } as ModelSettings)
   const canEditPlatform = ref(false)
   const isPlatformAdmin = ref(false)
+  const isLocalAdmin = ref(false)
   const loading = ref(false)
   const testing = ref(false)
   const testResult = ref<{ ok: boolean; latencyMs: number; message: string } | null>(null)
@@ -424,6 +425,7 @@ export const useSettingsStore = defineStore('settings', () => {
     }
     canEditPlatform.value = view.canEditPlatform
     isPlatformAdmin.value = view.isPlatformAdmin
+    isLocalAdmin.value = view.isLocalAdmin === true
     const activeId = mergedIn.activeProviderId || ''
     // 身份是 (source, id)：同名的用户服务商和平台服务商是两条独立记录，
     // 只按 id 匹配会把其中一条吞掉（平台服务商被显示成自定义服务）。
@@ -806,7 +808,8 @@ export const useSettingsStore = defineStore('settings', () => {
       platform: { ...platformSettings.value, ...cloneJson(applied) },
       merged: { ...settings.value, ...cloneJson(applied), hasKey },
       canEditPlatform: canEditPlatform.value,
-      isPlatformAdmin: isPlatformAdmin.value
+      isPlatformAdmin: isPlatformAdmin.value,
+      isLocalAdmin: isLocalAdmin.value
     })
   }
 
@@ -1056,6 +1059,7 @@ export const useSettingsStore = defineStore('settings', () => {
     platformSettings,
     canEditPlatform,
     isPlatformAdmin,
+    isLocalAdmin,
     loading,
     testing,
     testResult,

@@ -35,7 +35,8 @@ describe('settings debug-session save', () => {
       platform: jsonClone(store.platformSettings),
       merged: jsonClone(store.settings),
       canEditPlatform: true,
-      isPlatformAdmin: true
+      isPlatformAdmin: true,
+      isLocalAdmin: true
     }
     store.settings.model = 'qwen3.7-plus'
     const debugSnapshot = store.createDebugSessionSnapshot()
@@ -59,7 +60,8 @@ describe('settings debug-session save', () => {
       platform: jsonClone(store.platformSettings),
       merged: jsonClone(store.settings),
       canEditPlatform: true,
-      isPlatformAdmin: true
+      isPlatformAdmin: true,
+      isLocalAdmin: true
     }
     updateUserSettings.mockResolvedValue(view)
 
@@ -117,7 +119,8 @@ describe('settings debug-session save', () => {
         }))
       }),
       canEditPlatform: true,
-      isPlatformAdmin: true
+      isPlatformAdmin: true,
+      isLocalAdmin: true
     }
     updateUserSettings.mockResolvedValue(view)
 

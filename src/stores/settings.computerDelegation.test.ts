@@ -33,6 +33,7 @@ describe('computer delegation tier round-trip', () => {
       const view: EffectiveSettingsView = {
         canEditPlatform: false,
         isPlatformAdmin: false,
+        isLocalAdmin: false,
         user: { ...jsonClone(store.userSettings), ...snapshot },
         platform: jsonClone(store.platformSettings),
         merged: {
@@ -59,6 +60,7 @@ describe('computer delegation tier round-trip', () => {
       const view: EffectiveSettingsView = {
         canEditPlatform: false,
         isPlatformAdmin: false,
+        isLocalAdmin: false,
         user,
         platform: jsonClone(store.platformSettings),
         merged
@@ -77,6 +79,7 @@ describe('computer delegation tier round-trip', () => {
       const view: EffectiveSettingsView = {
         canEditPlatform: false,
         isPlatformAdmin: false,
+        isLocalAdmin: false,
         user: { ...jsonClone(store.userSettings), ...snapshot },
         platform: jsonClone(store.platformSettings),
         merged: {
@@ -95,6 +98,7 @@ describe('computer delegation tier round-trip', () => {
       const view: EffectiveSettingsView = {
         canEditPlatform: false,
         isPlatformAdmin: false,
+        isLocalAdmin: false,
         user: jsonClone(store.userSettings),
         platform: jsonClone(store.platformSettings),
         merged: {

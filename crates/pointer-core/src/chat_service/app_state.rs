@@ -573,6 +573,9 @@ pub struct AppState {
     pub jobs: super::job_supervisor::JobSupervisor,
     /// Parks token `finalize_run` until background jobs for that `run_id` finish.
     pub deferred_token_finalize: super::deferred_token_finalize::DeferredTokenFinalizeStore,
+    /// 进程入口形态：桌面壳恒为本地管理员。入口在启动时声明一次，构造时捕获，
+    /// 之后只读——判定不必每次再读进程级标记，测试也能按实例注入。
+    pub entry: crate::process_entry::ProcessEntry,
 }
 
 impl AppState {
@@ -713,6 +716,7 @@ impl AppState {
             jobs: super::job_supervisor::JobSupervisor::new(),
             deferred_token_finalize:
                 super::deferred_token_finalize::DeferredTokenFinalizeStore::new(),
+            entry: crate::process_entry::current(),
         };
         state.spawn_mcp_watchdog();
         let consoles = state.console_sessions.clone();
@@ -1405,21 +1409,39 @@ impl AppState {
         crate::web_request_auth::scoped_auth(&self.platform_auth)
     }
 
-    /// 当前请求视角是否管理员——[`crate::platform_auth::is_admin_session`] 的唯一装配点。
+    /// 当前请求视角是否平台管理员——只认控制面签发的会话票。
     ///
-    /// 会话列表可见范围（server / 桌面端 `platform_list_scope`）、设置入口可见性
-    /// （[`Self::effective_settings_view`]）、平台设置与调试设置写入
-    /// （[`Self::update_platform_settings`] / [`Self::update_debug_session_settings`]）
-    /// 全部调用它。判定规则本身只有一处，这里只负责把会话票、部署模式、会话用户
-    /// id 三个输入凑齐。
-    pub fn is_admin_session(&self) -> bool {
+    /// 平台连接 / 分享这类平台面用它。本机特权面（特权设置分区、调试面板、
+    /// 会话可见范围）用 [`Self::is_local_admin_session`]。
+    pub fn is_platform_admin_session(&self) -> bool {
+        crate::platform_auth::is_platform_admin_session(
+            self.active_platform_auth().is_platform_admin(),
+        )
+    }
+
+    /// 当前请求视角是否本地管理员——桌面壳恒真，或名单命中，或 standalone 运维会话。
+    ///
+    /// 规则本体在 [`crate::platform_auth::is_local_admin_session`]，这里只把入口形态、
+    /// 部署模式、会话用户 id 三个输入凑齐。
+    pub fn is_local_admin_session(&self) -> bool {
         let auth = self.active_platform_auth();
         let session_user_id = auth.platform_user_id();
-        crate::platform_auth::is_admin_session(
-            auth.is_platform_admin(),
+        crate::platform_auth::is_local_admin_session(
+            &crate::server_config::admin_accounts(),
             crate::deployment_mode::is_standalone(),
             session_user_id.as_deref(),
+            self.entry,
         )
+    }
+
+    /// 当前请求视角是否管理员——[`crate::platform_auth::is_admin_session`] 的唯一装配点。
+    ///
+    /// 会话列表可见范围（server / 桌面端 `platform_list_scope`）、平台设置与调试
+    /// 设置写入（[`Self::update_platform_settings`] /
+    /// [`Self::update_debug_session_settings`]）全部调用它。判定规则本身只有一处，
+    /// 这里只负责把会话票、部署模式、会话用户 id 三个输入凑齐。
+    pub fn is_admin_session(&self) -> bool {
+        self.is_platform_admin_session() || self.is_local_admin_session()
     }
 
     pub fn save_user_settings(&self, user: &UserSettings) -> anyhow::Result<()> {
@@ -1501,16 +1523,17 @@ impl AppState {
             storage::apply_user_runtime_overlay(&mut user, uid);
             storage::apply_user_runtime_overlay_to_model_settings(&mut merged, uid);
         }
-        // 管理员口径唯一入口 [`Self::is_admin_session`]：会话票 / `[auth] admins`
-        // 名单 / standalone 本地运维会话三选一。设置入口可见性与会话列表可见范围、
-        // 平台设置写入共用同一判定，避免「能进设置页但看不到别人会话」这类组合。
-        let is_platform_admin = self.is_admin_session();
+        // 两个身份各自独立：平台管理员只认会话票，本地管理员看入口 / 名单 /
+        // standalone 运维会话。`can_edit_platform` 是写入闸门，取两者之或。
+        let is_platform_admin = self.is_platform_admin_session();
+        let is_local_admin = self.is_local_admin_session();
         EffectiveSettingsView {
             user,
             platform,
             merged,
-            can_edit_platform: is_platform_admin,
+            can_edit_platform: is_platform_admin || is_local_admin,
             is_platform_admin,
+            is_local_admin,
         }
     }
 
@@ -3020,14 +3043,10 @@ mod active_main_task_board_tests {
         }
     }
 
-    /// 管理员口径回归：standalone 不等于「人人都是管理员」。
+    /// 两个管理员身份各自的回归：平台管理员只跟票走，本地管理员看入口 / 名单 /
+    /// standalone 运维会话。
     ///
-    /// 此前 `effective_settings_view` 在 standalone 下对**所有**会话返回管理员，
-    /// 于是接入这台机器的 SSO 用户也拿到了平台设置与调试开关。现在只有本地运维
-    /// 会话放行：桌面端（无 Web 会话）与本地密码登录会话；SSO 会话在任何部署模式
-    /// 下都是普通用户。
-    ///
-    /// 同时锁定「收敛」：会话列表、设置入口、平台设置写入、调试设置写入四个调用点
+    /// 同时锁定「收敛」：会话列表、设置视图、平台设置写入、调试设置写入四个调用点
     /// 必须给出同一个答案——这正是修复前会漏掉的组合（能进设置页但看不到别人会话、
     /// 或能进设置页但保存被拒）。
     #[test]
@@ -3036,19 +3055,26 @@ mod active_main_task_board_tests {
         let state = AppState::new();
         let standalone = crate::deployment_mode::is_standalone();
         let payload = debug_payload(&state);
+        assert_eq!(state.entry, crate::process_entry::ProcessEntry::Server);
 
         // SSO 会话：`federated_user_id` = provider:subject，票里非管理员。
         state
             .platform_auth
             .set_session(admin_scope_session("dingtalk:union-1", false));
-        assert_admin_sites(&state, &payload, false, "SSO 会话");
+        assert_admin_sites(&state, &payload, false, false, "SSO 会话");
 
         // 本地密码登录会话：`local_auth` 建会话时票里就是管理员。
         state.platform_auth.set_session(admin_scope_session(
             crate::local_auth::local_user_id(),
             true,
         ));
-        assert_admin_sites(&state, &payload, true, "本地密码登录（票管理员）");
+        assert_admin_sites(
+            &state,
+            &payload,
+            standalone,
+            true,
+            "本地密码登录（票管理员）",
+        );
 
         // 本地运维会话但票里没标记：standalone 由「本地运维」规则放行，
         // 平台模式不认本地运维会话。
@@ -3056,35 +3082,44 @@ mod active_main_task_board_tests {
             crate::local_auth::local_user_id(),
             false,
         ));
-        assert_admin_sites(&state, &payload, standalone, "本地运维会话（票非管理员）");
+        assert_admin_sites(
+            &state,
+            &payload,
+            standalone,
+            false,
+            "本地运维会话（票非管理员）",
+        );
 
-        // 桌面客户端：没有 Web 会话，standalone 下由机主自持；平台模式仍看票。
-        state.platform_auth.clear_session();
-        assert_admin_sites(&state, &payload, standalone, "桌面端无 Web 会话");
-
-        // `[auth] admins` 名单命中：两种部署模式都认（平台模式唯一的声明途径）。
+        // `[auth] admins` 名单命中：两种部署模式都算本地管理员，但都不是平台管理员。
         {
             let _env = with_admin_accounts(LISTED_ADMIN);
             state
                 .platform_auth
                 .set_session(admin_scope_session(LISTED_ADMIN, false));
-            assert_admin_sites(&state, &payload, true, "名单命中的会话");
+            assert_admin_sites(&state, &payload, true, false, "名单命中的会话");
         }
 
-        // 票管理员（不在名单里）仍是管理员。
+        // 票管理员（不在名单里）：平台管理员，服务端壳上不是本地管理员。
         state
             .platform_auth
             .set_session(admin_scope_session("u-1001", true));
-        assert_admin_sites(&state, &payload, true, "票管理员");
+        assert_admin_sites(&state, &payload, false, true, "票管理员");
+
+        // 桌面客户端：没有 Web 会话，standalone 下由机主自持；平台模式仍看票。
+        // 放在最后：`clear_session` 之后同一管理器不再接受新会话。
+        state.platform_auth.clear_session();
+        assert_admin_sites(&state, &payload, standalone, false, "桌面端无 Web 会话");
     }
 
     /// 四个管理员判定调用点必须同时给出同一个答案。
     fn assert_admin_sites(
         state: &AppState,
         payload: &DebugSessionSettings,
-        expected: bool,
+        expect_local: bool,
+        expect_platform: bool,
         ctx: &str,
     ) {
+        let expected = expect_local || expect_platform;
         let uid = state
             .active_platform_auth()
             .platform_user_id()
@@ -3096,6 +3131,16 @@ mod active_main_task_board_tests {
             expected,
             "is_admin_session: {ctx}"
         );
+        assert_eq!(
+            state.is_platform_admin_session(),
+            expect_platform,
+            "is_platform_admin_session: {ctx}"
+        );
+        assert_eq!(
+            state.is_local_admin_session(),
+            expect_local,
+            "is_local_admin_session: {ctx}"
+        );
         let scope =
             crate::conversation_store::ListScope::from_viewer(state.is_admin_session(), &uid);
         let want_scope = if expected {
@@ -3105,9 +3150,13 @@ mod active_main_task_board_tests {
         };
         assert_eq!(scope, want_scope, "会话列表可见范围: {ctx}");
 
-        // 2. 设置入口可见性。
+        // 2. 设置视图的两个布尔与写入闸门。
         let view = state.effective_settings_view();
-        assert_eq!(view.is_platform_admin, expected, "设置入口: {ctx}");
+        assert_eq!(
+            view.is_platform_admin, expect_platform,
+            "is_platform_admin: {ctx}"
+        );
+        assert_eq!(view.is_local_admin, expect_local, "is_local_admin: {ctx}");
         assert_eq!(view.can_edit_platform, expected, "can_edit_platform: {ctx}");
 
         // 3. 平台设置写入。
@@ -3125,6 +3174,53 @@ mod active_main_task_board_tests {
             expected,
             "调试设置写入: {ctx}"
         );
+    }
+
+    /// 真实入口路径：桌面壳声明入口后构造的 `AppState` 默认就是本地管理员，
+    /// 不需要任何名单，也不是平台管理员。
+    ///
+    /// 这里走的是 `AppState::new()` → `process_entry::current()` 的真实装配，
+    /// 而不是给实例注入入口；判定读的是进程标记本身。
+    #[test]
+    fn desktop_process_entry_defaults_to_local_admin() {
+        let _guard = isolate_app_data_dir();
+        let prev = crate::process_entry::current();
+        crate::process_entry::set(crate::process_entry::ProcessEntry::Desktop);
+        let state = AppState::new();
+        crate::process_entry::set(prev);
+
+        let view = state.effective_settings_view();
+        println!(
+            "desktop entry (no allowlist): isLocalAdmin={} isPlatformAdmin={} canEditPlatform={}",
+            view.is_local_admin, view.is_platform_admin, view.can_edit_platform
+        );
+        assert!(view.is_local_admin, "桌面壳默认即本地管理员");
+        assert!(!view.is_platform_admin, "桌面壳不是平台管理员");
+        assert!(view.can_edit_platform, "写入闸门取两者之或");
+    }
+
+    /// 设置视图的两个布尔必须分开：桌面壳是本地管理员但不是平台管理员；
+    /// 服务端壳的普通用户两者皆 false。
+    #[test]
+    fn effective_settings_view_separates_platform_and_local_admin() {
+        let _guard = isolate_app_data_dir();
+
+        let mut desktop = AppState::new();
+        desktop.entry = crate::process_entry::ProcessEntry::Desktop;
+        desktop.platform_auth.clear_session();
+        let view = desktop.effective_settings_view();
+        assert!(view.is_local_admin, "桌面端默认即本地管理员");
+        assert!(!view.is_platform_admin, "桌面壳不是平台管理员");
+        assert!(view.can_edit_platform, "写入闸门取两者之或");
+
+        let server = AppState::new();
+        server
+            .platform_auth
+            .set_session(admin_scope_session("u-plain-1", false));
+        let view = server.effective_settings_view();
+        assert!(!view.is_local_admin, "服务端普通用户不是本地管理员");
+        assert!(!view.is_platform_admin, "服务端普通用户不是平台管理员");
+        assert!(!view.can_edit_platform);
     }
 
     /// 会话级调试设置的最小可用负载（provider/model 自洽，能过校验）。
@@ -3697,29 +3793,21 @@ mod user_runtime_settings_tests {
     /// 写入侧：桌面端保存落到该用户 `home/.pointer/runtime.json`，全局文件不再保存这些项，
     /// 并且立刻能读回（保存不再静默丢失）。
     ///
-    /// 桌面端的正常现场是**本机管理员**：特权运行时设置（终端环境变量）与共享层
-    /// 字段（并行上限）都只有管理员能写，所以这里用管理员会话驱动保存。
+    /// 桌面端的正常现场是**本地管理员**：特权运行时设置（终端环境变量）与共享层
+    /// 字段（并行上限）都只有管理员能写。这里不塞票管理员标记，靠桌面壳本身拿到
+    /// 管理员身份——正是本轮拆分的口径。
     #[test]
     fn desktop_save_writes_user_overlay_and_reads_back() {
         let guard = isolate_app_data_dir();
         // 桌面端入口的等价写法：操作者由入口显式赋值（库内不再回落进程级登录态）。
         let _operator = crate::session_user_env::SessionUserIdGuard::enter("desk-user".to_string());
-        let state = desktop_state("desk-user");
-        state.platform_auth.set_session(PlatformSession {
-            access_token: "test-access".into(),
-            refresh_token: String::new(),
-            expires_at: i64::MAX,
-            agent_id: "test-agent".into(),
-            user: PlatformUserSummary {
-                id: "desk-user".into(),
-                nickname: None,
-                is_platform_admin: true,
-                included_tokens: 0,
-                consumed_tokens: 0,
-                token_quota_exhausted: false,
-            },
-        });
-        assert!(state.is_admin_session(), "桌面端本机管理员现场");
+        let mut state = desktop_state("desk-user");
+        state.entry = crate::process_entry::ProcessEntry::Desktop;
+        assert!(state.is_local_admin_session(), "桌面端本机管理员现场");
+        assert!(
+            !state.is_platform_admin_session(),
+            "桌面壳不是平台管理员"
+        );
 
         let mut incoming = UserSettings::default();
         incoming

@@ -6,6 +6,7 @@ vi.mock('../lib/runtime', () => ({ isTauriRuntime: () => false }))
 
 const platformAdmin = ref(false)
 const settingsAdmin = ref(false)
+const settingsLocalAdmin = ref(false)
 const loggedIn = ref(false)
 vi.mock('../stores/platformAuth', () => ({
   usePlatformAuthStore: () => ({
@@ -23,6 +24,9 @@ vi.mock('../stores/settings', () => ({
   useSettingsStore: () => ({
     get isPlatformAdmin() {
       return settingsAdmin.value
+    },
+    get isLocalAdmin() {
+      return settingsLocalAdmin.value
     }
   })
 }))
@@ -30,21 +34,42 @@ vi.mock('../stores/settings', () => ({
 const {
   useIsAppAdmin,
   useIsPlatformAdmin,
+  useIsLocalAdmin,
   useCanOpenSettings,
   shouldShowAdminDebugSection,
   isAdminOnlySettingsSection
 } = await import('./useAppAdmin')
 
-describe('useIsPlatformAdmin / useIsAppAdmin', () => {
+describe('useIsPlatformAdmin / useIsLocalAdmin / useIsAppAdmin', () => {
   beforeEach(() => {
     platformAdmin.value = false
     settingsAdmin.value = false
+    settingsLocalAdmin.value = false
     loggedIn.value = false
   })
 
-  it('does not treat desktop-only as admin (no Tauri shortcut)', () => {
-    expect(useIsAppAdmin().value).toBe(false)
+  it('本地管理员来自后端 isLocalAdmin，前端不做 Tauri 判断', () => {
+    settingsLocalAdmin.value = true
+    expect(useIsLocalAdmin().value).toBe(true)
     expect(useIsPlatformAdmin().value).toBe(false)
+    expect(useIsAppAdmin().value).toBe(true)
+  })
+
+  it('本地管理员 ≠ 平台管理员：本地管理员不开平台连接面', () => {
+    settingsLocalAdmin.value = true
+    expect(useIsPlatformAdmin().value).toBe(false)
+  })
+
+  it('平台管理员不等于本地管理员（服务端票管理员）', () => {
+    platformAdmin.value = true
+    expect(useIsPlatformAdmin().value).toBe(true)
+    expect(useIsLocalAdmin().value).toBe(false)
+  })
+
+  it('两个都不成立时是普通用户', () => {
+    expect(useIsLocalAdmin().value).toBe(false)
+    expect(useIsPlatformAdmin().value).toBe(false)
+    expect(useIsAppAdmin().value).toBe(false)
   })
 
   it('allows a platform admin', () => {
@@ -62,6 +87,7 @@ describe('useCanOpenSettings', () => {
   beforeEach(() => {
     platformAdmin.value = false
     settingsAdmin.value = false
+    settingsLocalAdmin.value = false
     loggedIn.value = false
   })
 
@@ -72,6 +98,11 @@ describe('useCanOpenSettings', () => {
 
   it('opens for platform admin without a logged_in flag', () => {
     settingsAdmin.value = true
+    expect(useCanOpenSettings().value).toBe(true)
+  })
+
+  it('opens for a local admin without a logged_in flag', () => {
+    settingsLocalAdmin.value = true
     expect(useCanOpenSettings().value).toBe(true)
   })
 
@@ -87,7 +118,7 @@ describe('shouldShowAdminDebugSection', () => {
     )
   })
 
-  it('shows it for the desktop local operator, which the backend reports as admin', () => {
+  it('shows it for the desktop local operator, which the backend reports as local admin', () => {
     expect(shouldShowAdminDebugSection({ settingsAdmin: true, sessionAdmin: false })).toBe(
       true
     )
@@ -109,6 +140,25 @@ describe('shouldShowAdminDebugSection', () => {
     const gate = sfc.slice(start, sfc.indexOf('interface SidebarItem', start))
     expect(gate).toContain('shouldShowAdminDebugSection({')
     expect(gate).not.toContain('isStandalone')
+  })
+})
+
+describe('privileged surfaces', () => {
+  it('settings dialog gates privileged sections on platform-or-local admin', () => {
+    const sfc = readFileSync(
+      new URL('../components/settings/SettingsDialog.vue', import.meta.url),
+      'utf8'
+    )
+    expect(sfc).toContain('useIsAppAdmin()')
+    expect(sfc).toContain('s.isLocalAdmin')
+  })
+
+  it('keeps the platform connection shortcut on the platform-admin signal', () => {
+    const sfc = readFileSync(
+      new URL('../components/layout/AppShell.vue', import.meta.url),
+      'utf8'
+    )
+    expect(sfc).toContain('useIsPlatformAdmin()')
   })
 })
 

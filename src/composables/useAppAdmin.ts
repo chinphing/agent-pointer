@@ -3,11 +3,10 @@ import { usePlatformAuthStore } from '../stores/platformAuth'
 import { useSettingsStore } from '../stores/settings'
 
 /**
- * Platform-admin signal shared by App and Web — no Tauri shortcut.
+ * 平台管理员：只认平台身份（会话票 / 后端 `isPlatformAdmin`）。
  *
- * Same sources as backend `effective_settings_view().is_platform_admin`:
- * session ticket / settings payload / standalone local operator (reported by
- * the backend as admin). Desktop SSO members are ordinary members here.
+ * 平台连接、分享这类**平台级**能力用它。桌面壳与 `[auth] admins` 名单都不是
+ * 平台管理员——那是本地管理员，见 [`useIsLocalAdmin`]。
  */
 export function useIsPlatformAdmin() {
   const platformAuth = usePlatformAuthStore()
@@ -16,31 +15,42 @@ export function useIsPlatformAdmin() {
 }
 
 /**
- * Whether the signed-in user may open Settings (personal sections at least)
- * and the workspace panel.
+ * 本地管理员：后端按进程入口判定的本机管理员（`isLocalAdmin`）。
  *
- * Any logged-in session, or a platform admin (including desktop local
- * operator with no web login). Connection shortcuts stay on
- * [`useIsPlatformAdmin`].
+ * 桌面壳恒真；服务端壳看 `[auth] admins` 名单与 standalone 本地运维会话。
+ * 判定全在后端，前端不做 Tauri 判断。
  */
-export function useCanOpenSettings() {
-  const platformAuth = usePlatformAuthStore()
-  const isPlatformAdmin = useIsPlatformAdmin()
-  return computed(() => isPlatformAdmin.value || platformAuth.session.logged_in === true)
+export function useIsLocalAdmin() {
+  const settings = useSettingsStore()
+  return computed(() => settings.isLocalAdmin === true)
 }
 
 /**
- * Alias of [`useIsPlatformAdmin`] for connection / share-admin surfaces.
- * Workspace panel uses [`useCanOpenSettings`] (any signed-in user).
+ * Whether the signed-in user may open Settings (personal sections at least)
+ * and the workspace panel.
+ *
+ * Any logged-in session, or an admin (platform or local). Connection
+ * shortcuts stay on [`useIsPlatformAdmin`].
+ */
+export function useCanOpenSettings() {
+  const platformAuth = usePlatformAuthStore()
+  const isAppAdmin = useIsAppAdmin()
+  return computed(() => isAppAdmin.value || platformAuth.session.logged_in === true)
+}
+
+/**
+ * 本机特权面（特权设置分区、调试面板、工作区面板）：平台管理员或本地管理员。
  */
 export function useIsAppAdmin() {
-  return useIsPlatformAdmin()
+  const isPlatformAdmin = useIsPlatformAdmin()
+  const isLocalAdmin = useIsLocalAdmin()
+  return computed(() => isPlatformAdmin.value || isLocalAdmin.value)
 }
 
 /**
  * Whether the settings dialog may show the admin-only debug section.
  *
- * Same policy as the backend `effective_settings_view().is_platform_admin`.
+ * 平台管理员或本地管理员都算。
  */
 export function shouldShowAdminDebugSection(input: {
   settingsAdmin: boolean
@@ -49,7 +59,7 @@ export function shouldShowAdminDebugSection(input: {
   return input.settingsAdmin || input.sessionAdmin
 }
 
-/** Sections visible only to platform admins (share + privileged). */
+/** Sections visible only to admins (share + privileged). */
 export const ADMIN_ONLY_SETTINGS_SECTIONS = new Set([
   'assistant',
   'models',

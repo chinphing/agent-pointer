@@ -24,18 +24,21 @@ if [ -d /etc/skel ]; then
     done
 fi
 
-# 浏览器 profile 的锁同理：SingletonLock 指向上一台容器的 hostname，
-# 新容器里 Chromium 会认为"profile 正被另一台机器使用"并直接拒绝启动。
-# 只在锁确实属于别的 hostname 时清理——同机多实例时保持原锁不动。
+# 浏览器 profile 的锁同理：Chrome 被强杀（容器停/重启）会在 profile 里留下
+# SingletonLock/Socket/Cookie，新进程看到锁就认定 profile 正被占用，直接
+# abort 退出（"Failed to create ... SingletonLock: File exists"）。
+# 判据是"有没有 chrome 进程在跑"，不是锁里记的 hostname：同一个容器重启后
+# hostname 不变（实测 SingletonLock 指向的就是本机 hostname-PID），靠 hostname
+# 比对识别不出残留锁，这条路径之前就是这么漏掉的。
+# 有进程说明锁是活的（多窗口共用同一个 profile），删了会破坏正在用的 profile，
+# 所以只跳过并记一行日志。
 BROWSER_PROFILE="${BROWSER_PROFILE:-/home/pointer/.config/chromium}"
-if [ -L "$BROWSER_PROFILE/SingletonLock" ]; then
-    LOCK_OWNER=$(readlink "$BROWSER_PROFILE/SingletonLock" 2>/dev/null || echo "")
-    LOCK_HOST=${LOCK_OWNER%-*}
-    if [ -n "$LOCK_HOST" ] && [ "$LOCK_HOST" != "$(hostname)" ]; then
-        rm -f "$BROWSER_PROFILE/SingletonLock" \
-              "$BROWSER_PROFILE/SingletonCookie" \
-              "$BROWSER_PROFILE/SingletonSocket" 2>/dev/null || true
-    fi
+if pgrep -u pointer chrome >/dev/null 2>&1; then
+    echo "entrypoint: 检测到 chrome 进程，保留浏览器 profile 锁" >&2
+else
+    rm -f "$BROWSER_PROFILE/SingletonLock" \
+          "$BROWSER_PROFILE/SingletonCookie" \
+          "$BROWSER_PROFILE/SingletonSocket" 2>/dev/null || true
 fi
 
 Xvfb ":${DISPLAY_NUM}" -screen 0 "${WIDTH}x${HEIGHT}x${DEPTH}" -nolisten tcp &

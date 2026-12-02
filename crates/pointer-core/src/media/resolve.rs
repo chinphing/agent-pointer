@@ -122,7 +122,7 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
 }
 
 /// 宿主上看得到，或者当前会话环境能 stat 到。容器里的 `/data` 在宿主上不是目录。
-fn path_visible_to_session(path: &std::path::Path) -> Result<bool> {
+pub(super) fn path_visible_to_session(path: &std::path::Path) -> Result<bool> {
     if path.is_file() || path.is_dir() {
         return Ok(true);
     }
@@ -139,6 +139,37 @@ fn path_visible_to_session(path: &std::path::Path) -> Result<bool> {
             Ok(false)
         }
     }
+}
+
+/// 会话环境里存在、宿主路径读不到时，翻成宿主路径（容器 `/data` 挂在宿主卷上）。
+///
+/// 返回 `None` = 会话环境里也没有这个文件。翻不出宿主映射时退回环境内路径，
+/// 由调用方决定能不能用——至少不再把它判成「不存在」。
+pub(super) fn resolve_through_session(path: &std::path::Path) -> Option<PathBuf> {
+    let session = crate::env::current_session()?;
+    let env = session.environment();
+    if !env.metadata(path).map(|m| m.is_file).unwrap_or(false) {
+        return None;
+    }
+    match env.path_map().to_host(path) {
+        Ok(host) if host.is_file() => Some(host),
+        _ => Some(path.to_path_buf()),
+    }
+}
+
+/// 「这个路径是文件吗」的会话口径，返回宿主可读路径。
+///
+/// 顺序：会话环境 → （只有 Local 档位 / 无绑定时才允许）宿主。沙箱档位下没有绑定
+/// 会话环境时 [`crate::env::path_is_file_in_session`] 记 warn 返回 false——不会
+/// 静默把容器路径判成宿主路径。容器产物（`MEDIA:out/x.png`）靠第一档救回来。
+pub(super) fn resolve_session_file(path: &std::path::Path) -> Option<PathBuf> {
+    if let Some(host) = resolve_through_session(path) {
+        return Some(host);
+    }
+    if crate::env::path_is_file_in_session(path) {
+        return Some(path.to_path_buf());
+    }
+    None
 }
 
 /// 已经按库存相对路径解析过的文件。有会话时翻成环境内路径（guest / 用户树）。

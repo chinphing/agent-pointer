@@ -236,7 +236,9 @@ impl SkillRegistry {
         // Must use session IO: under Docker/remote, `skill.source` is a guest
         // path (or a LocalEnv overlay onto `{app_data}/org-skills`). Host
         // `Path::is_file` / `fs::read_to_string` miss the shared tree.
-        if !crate::env::path_is_file_in_session(&full_path) {
+        // 没有会话环境时 `session_io` 直接报「没有会话环境」，不再伪装成「资源不存在」。
+        let io = crate::env::session_io(&full_path, "读取 Skill 资源")?;
+        if !io.is_file(&full_path) {
             return Err(anyhow!("Skill 资源不存在: {path}"));
         }
         crate::env::read_text_in_session(&full_path).map_err(|e| {

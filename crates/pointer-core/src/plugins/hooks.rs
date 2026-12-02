@@ -103,13 +103,30 @@ fn default_matcher() -> String {
 ///
 /// 解析器只有这一份：工具 hooks 注册与登录后派发都从这里拿 [`HooksDecl`]，
 /// 避免两套 schema 漂移。
-pub(crate) fn parse_hooks_file(plugin_dir: &Path) -> Result<Option<HooksDecl>> {
+///
+/// 读哪个文件系统由作用域决定：服务端插件装在安装目录（宿主），用户级 / 工作区级
+/// 插件在会话环境里（容器 home / 工作区）。以前一律用宿主 `is_file()`，容器里恒
+/// false → 返回 `Ok(None)` → **钩子静默不注册**（PreToolUse 拦截失效且没有日志）。
+pub(crate) fn parse_hooks_file(
+    plugin_dir: &Path,
+    scope: crate::plugins::PluginScope,
+) -> Result<Option<HooksDecl>> {
     let hooks_path = plugin_dir.join(HOOKS_FILE);
-    if !hooks_path.is_file() {
-        return Ok(None);
-    }
-    let raw = std::fs::read_to_string(&hooks_path)
-        .map_err(|e| anyhow!("读取 {} 失败: {e}", hooks_path.display()))?;
+    let raw = if scope == crate::plugins::PluginScope::Server {
+        if !hooks_path.is_file() {
+            return Ok(None);
+        }
+        std::fs::read_to_string(&hooks_path)
+            .map_err(|e| anyhow!("读取 {} 失败: {e}", hooks_path.display()))?
+    } else {
+        // 没有会话环境时报「没有会话环境」，不再把它伪装成「没有 hooks.json」。
+        let io = crate::env::session_io(&hooks_path, "读取插件钩子")?;
+        if !io.is_file(&hooks_path) {
+            return Ok(None);
+        }
+        crate::env::read_text_in_session(&hooks_path)
+            .map_err(|e| anyhow!("读取 {} 失败: {e}", hooks_path.display()))?
+    };
     let parsed: HooksFile = serde_json::from_str(&raw)
         .map_err(|e| anyhow!("解析 {} 失败: {e}", hooks_path.display()))?;
     Ok(Some(parsed.hooks))
@@ -123,32 +140,29 @@ pub(crate) fn post_user_login_entries(
     plugin_dir: &Path,
     scope: crate::plugins::PluginScope,
 ) -> Result<Vec<HookEntry>> {
-    let Some(decl) = parse_hooks_file(plugin_dir)? else {
-        return Ok(Vec::new());
-    };
-    let entries = decl.post_user_login().to_vec();
-    if entries.is_empty() {
-        return Ok(Vec::new());
-    }
+    // 登录发生在任何会话环境绑定之前：非服务端作用域直接返回空，不去碰文件系统
+    // （否则沙箱档位下会报「没有会话环境」，而这里本来就没有可解析的用户树）。
     if scope != crate::plugins::PluginScope::Server {
-        log::warn!(
-            "plugin {}: PostUserLogin 仅在服务端作用域生效，已忽略 {} 条（scope={}）",
+        log::debug!(
+            "plugin {}: PostUserLogin 仅在服务端作用域生效，已忽略（scope={}）",
             plugin_dir
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("unknown"),
-            entries.len(),
             scope.as_str()
         );
         return Ok(Vec::new());
     }
-    Ok(entries)
+    let Some(decl) = parse_hooks_file(plugin_dir, scope)? else {
+        return Ok(Vec::new());
+    };
+    Ok(decl.post_user_login().to_vec())
 }
 
 /// 注册插件 hooks（激活时调用）。无 `hooks/hooks.json` 时静默跳过；
 /// 重复注册按 override_key 替换（幂等）。
 pub fn register_plugin_hooks(hook_registry: &HookRegistry, record: &PluginRecord) -> Result<()> {
-    let Some(parsed) = parse_hooks_file(&record.dir)? else {
+    let Some(parsed) = parse_hooks_file(&record.dir, record.scope)? else {
         return Ok(());
     };
     let n_pre = parsed.PreToolUse.len();

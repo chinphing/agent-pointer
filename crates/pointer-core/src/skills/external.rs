@@ -871,8 +871,15 @@ fn manifest_to_skill(manifest: SkillManifest, dir: &Path) -> Result<SkillDef> {
 /// Read skill name + markdown body from disk (no registry cache).
 /// Used by `skill_read` so edits to `SKILL.md` take effect immediately.
 pub fn read_skill_instructions_from_dir(dir: &Path) -> Result<(String, String)> {
-    let manifest_path =
-        manifest_path_in_dir(dir).ok_or_else(|| anyhow!("未找到 SKILL.md 或 skill.md"))?;
+    let manifest_path = match manifest_path_in_dir(dir) {
+        Some(path) => path,
+        None => {
+            // 没有会话环境时先报真正的原因，不要报成「未找到 SKILL.md」——
+            // 沙箱档位下 `dir` 是 guest 路径，宿主上本来就看不到它。
+            crate::env::session_io(dir, "读取 Skill 说明")?;
+            return Err(anyhow!("未找到 SKILL.md 或 skill.md"));
+        }
+    };
     let raw = crate::env::read_text_in_session(&manifest_path)
         .with_context(|| format!("无法读取 {}", manifest_path.display()))?;
     let manifest = parse_skill_md(&raw)?;

@@ -363,6 +363,18 @@ fn env_exists(path: &Path) -> bool {
     }
 }
 
+/// 目录判定，**把失败原因交给调用方**。
+///
+/// 与 [`env_is_dir`] 的差别只在错误口径：`env_is_dir` 服务「存在吗」这类布尔
+/// 场景（失败记 warn 返回 false），这里服务 glob 前缀这类必须说清原因的场景——
+/// 沙箱路径没有会话环境时不能报成「前缀不存在」。
+pub(super) fn env_dir_state(path: &Path) -> Result<bool> {
+    match runtime_env_for(path)? {
+        Some(env) => Ok(env.metadata(path).map(|m| m.is_dir).unwrap_or(false)),
+        None => Ok(path.is_dir()),
+    }
+}
+
 fn env_canonicalize(path: &Path) -> PathBuf {
     match runtime_env_for(path) {
         Ok(Some(env)) => env

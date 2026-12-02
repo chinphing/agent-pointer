@@ -766,87 +766,206 @@ fn session_io_env() -> Option<Arc<dyn Environment>> {
     current_env().filter(|env| !env.is_denied())
 }
 
-/// 有会话环境就经它读文本；否则（单测 / 早期启动）才用宿主 `std::fs`。
-pub(crate) fn read_text_in_session(path: &Path) -> Result<String> {
-    if let Some(env) = session_io_env() {
-        return env.read_to_string(path);
-    }
-    std::fs::read_to_string(path).with_context(|| format!("读取失败: {}", path.display()))
+/// 会话 IO 的落点：绑定了环境就问它，只有 Local 档位才允许问宿主。
+///
+/// 判定路径是否存在**必须**经这里（或它持有的环境），不要再用裸
+/// `Path::exists()` / `is_file()` / `is_dir()` 问宿主——容器里那些路径不在宿主上。
+pub(crate) enum SessionIo {
+    /// 当前线程绑定的会话环境（容器与本地档位都走它）。
+    Bound(Arc<dyn Environment>),
+    /// 没有绑定，且部署是 Local 档位：路径就是宿主路径。
+    Host,
 }
 
-/// 有会话环境就经它读字节；否则才用宿主 `std::fs`。
-pub(crate) fn read_bytes_in_session(path: &Path) -> Result<Vec<u8>> {
-    if let Some(env) = session_io_env() {
-        return env.read_file(path);
+impl SessionIo {
+    pub(crate) fn is_file(&self, path: &Path) -> bool {
+        match self {
+            Self::Bound(env) => env.metadata(path).map(|m| m.is_file).unwrap_or(false),
+            Self::Host => path.is_file(),
+        }
     }
-    std::fs::read(path).with_context(|| format!("读取失败: {}", path.display()))
+
+    pub(crate) fn is_dir(&self, path: &Path) -> bool {
+        match self {
+            Self::Bound(env) => env.metadata(path).map(|m| m.is_dir).unwrap_or(false),
+            Self::Host => path.is_dir(),
+        }
+    }
+
+    pub(crate) fn exists(&self, path: &Path) -> bool {
+        match self {
+            Self::Bound(env) => env.exists(path),
+            Self::Host => path.exists(),
+        }
+    }
+
+    pub(crate) fn canonicalize(&self, path: &Path) -> PathBuf {
+        match self {
+            Self::Bound(env) => env.canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+            Self::Host => path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+        }
+    }
+}
+
+/// [`session_io`] 的纯判定结果（便于单测，不读全局部署配置）。
+pub(crate) enum SessionIoDecision {
+    Bound(Arc<dyn Environment>),
+    Host,
+    /// 非 Local 档位且没有绑定会话环境：调用方必须报错，不许回落宿主。
+    Unbound,
+}
+
+/// 会话 IO 落点的纯判定：绑定的环境 → Local 档位的宿主 → 未绑定。
+///
+/// `remote_deployment` = 部署档位不是 Local（headless / desktop / 远程）。
+pub(crate) fn decide_session_io(
+    bound: Option<Arc<dyn Environment>>,
+    remote_deployment: bool,
+) -> SessionIoDecision {
+    match (bound, remote_deployment) {
+        (Some(env), _) => SessionIoDecision::Bound(env),
+        (None, false) => SessionIoDecision::Host,
+        (None, true) => SessionIoDecision::Unbound,
+    }
+}
+
+/// 解析「这个路径该问谁」：绑定的环境 → Local 档位的宿主 → 报错。
+///
+/// 第三档是这次收口的关键：沙箱档位没有绑定时**不再静默回落宿主**，
+/// 而是明确告诉调用方「当前没有会话环境」。判定类助手没有错误通道时
+/// 用 [`SessionIo`] 的判定方法，需要把原因报给用户的入口直接 `?` 传播。
+pub(crate) fn session_io(path: &Path, op: &str) -> Result<SessionIo> {
+    // 档位解析失败按非 Local 处理（宁可报错，也不在宿主上猜）。
+    let remote_deployment = match deployment_is_remote() {
+        Ok(remote) => remote,
+        Err(error) => {
+            log::warn!("session io: 部署档位解析失败，按非 Local 处理: {error:#}");
+            true
+        }
+    };
+    match decide_session_io(session_io_env(), remote_deployment) {
+        SessionIoDecision::Bound(env) => Ok(SessionIo::Bound(env)),
+        SessionIoDecision::Host => Ok(SessionIo::Host),
+        SessionIoDecision::Unbound => {
+            log::warn!(
+                "session io refused: op={op} path={} (no bound session env, non-local deployment)",
+                path.display()
+            );
+            Err(anyhow::anyhow!(
+                "当前没有会话环境：{op} 无法执行（{}），沙箱部署下这个路径在容器里、宿主文件系统上看不到它",
+                path.display()
+            ))
+        }
+    }
+}
+
+/// 有会话环境就经它读文本；Local 档位没绑定（单测 / 早期启动）才用宿主 `std::fs`。
+pub(crate) fn read_text_in_session(path: &Path) -> Result<String> {
+    match session_io(path, "读取文本")? {
+        SessionIo::Bound(env) => env.read_to_string(path),
+        SessionIo::Host => {
+            std::fs::read_to_string(path).with_context(|| format!("读取失败: {}", path.display()))
+        }
+    }
+}
+
+/// 有会话环境就经它读字节；Local 档位没绑定才用宿主 `std::fs`。
+pub(crate) fn read_bytes_in_session(path: &Path) -> Result<Vec<u8>> {
+    match session_io(path, "读取文件")? {
+        SessionIo::Bound(env) => env.read_file(path),
+        SessionIo::Host => {
+            std::fs::read(path).with_context(|| format!("读取失败: {}", path.display()))
+        }
+    }
 }
 
 pub(crate) fn write_bytes_in_session(path: &Path, data: &[u8]) -> Result<()> {
-    if let Some(env) = session_io_env() {
-        return env.write_file(path, data);
-    }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("无法创建目录: {}", parent.display()))?;
+    match session_io(path, "写入文件")? {
+        SessionIo::Bound(env) => env.write_file(path, data),
+        SessionIo::Host => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("无法创建目录: {}", parent.display()))?;
+                }
+            }
+            std::fs::write(path, data).with_context(|| format!("写入失败: {}", path.display()))
         }
     }
-    std::fs::write(path, data).with_context(|| format!("写入失败: {}", path.display()))
 }
 
 pub(crate) fn create_dir_all_in_session(path: &Path) -> Result<()> {
-    if let Some(env) = session_io_env() {
-        return env.create_dir_all(path);
+    match session_io(path, "创建目录")? {
+        SessionIo::Bound(env) => env.create_dir_all(path),
+        SessionIo::Host => std::fs::create_dir_all(path)
+            .with_context(|| format!("无法创建目录: {}", path.display())),
     }
-    std::fs::create_dir_all(path).with_context(|| format!("无法创建目录: {}", path.display()))
 }
 
+/// 判定类助手没有错误通道：沙箱档位没有会话环境时打 warn 并返回否定结果
+/// （**不会**回落到宿主文件系统）。需要把原因报给用户的入口用 [`session_io`]。
 pub(crate) fn path_is_dir_in_session(path: &Path) -> bool {
-    if let Some(env) = session_io_env() {
-        return env.metadata(path).map(|m| m.is_dir).unwrap_or(false);
+    match session_io(path, "判断目录") {
+        Ok(io) => io.is_dir(path),
+        Err(error) => {
+            log::warn!("{error:#}");
+            false
+        }
     }
-    path.is_dir()
 }
 
 pub(crate) fn path_is_file_in_session(path: &Path) -> bool {
-    if let Some(env) = session_io_env() {
-        return env.metadata(path).map(|m| m.is_file).unwrap_or(false);
+    match session_io(path, "判断文件") {
+        Ok(io) => io.is_file(path),
+        Err(error) => {
+            log::warn!("{error:#}");
+            false
+        }
     }
-    path.is_file()
 }
 
 pub(crate) fn path_exists_in_session(path: &Path) -> bool {
-    if let Some(env) = session_io_env() {
-        return env.exists(path);
+    match session_io(path, "判断路径是否存在") {
+        Ok(io) => io.exists(path),
+        Err(error) => {
+            log::warn!("{error:#}");
+            false
+        }
     }
-    path.exists()
 }
 
 pub(crate) fn canonicalize_in_session(path: &Path) -> PathBuf {
-    if let Some(env) = session_io_env() {
-        return env
-            .canonicalize(path)
-            .unwrap_or_else(|_| path.to_path_buf());
+    match session_io(path, "解析绝对路径") {
+        Ok(SessionIo::Bound(env)) => {
+            env.canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        Ok(SessionIo::Host) => path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+        Err(error) => {
+            log::warn!("{error:#}");
+            path.to_path_buf()
+        }
     }
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// 列目录：返回子项的完整路径（含文件与目录）。
 pub(crate) fn list_child_paths_in_session(path: &Path) -> Result<Vec<PathBuf>> {
-    if let Some(env) = session_io_env() {
-        let mut out: Vec<PathBuf> = env.list_dir(path)?.into_iter().map(|e| e.path).collect();
-        out.sort();
-        return Ok(out);
+    match session_io(path, "列出目录")? {
+        SessionIo::Bound(env) => {
+            let mut out: Vec<PathBuf> = env.list_dir(path)?.into_iter().map(|e| e.path).collect();
+            out.sort();
+            Ok(out)
+        }
+        SessionIo::Host => {
+            let mut out = Vec::new();
+            for entry in std::fs::read_dir(path)
+                .with_context(|| format!("无法列出目录: {}", path.display()))?
+            {
+                out.push(entry?.path());
+            }
+            out.sort();
+            Ok(out)
+        }
     }
-    let mut out = Vec::new();
-    for entry in
-        std::fs::read_dir(path).with_context(|| format!("无法列出目录: {}", path.display()))?
-    {
-        out.push(entry?.path());
-    }
-    out.sort();
-    Ok(out)
 }
 
 /// 当前生效的环境：本线程绑过就用绑定的，否则**按部署档位兜底**。
@@ -1317,6 +1436,31 @@ mod tests {
         assert!(denied.is_denied());
         let dir = tempfile::tempdir().unwrap();
         assert!(!LocalEnv::new(dir.path()).is_denied());
+    }
+
+    #[test]
+    fn session_io_decision_never_falls_back_to_host_when_unbound() {
+        // 沙箱档位 + 没有绑定会话环境：必须判「未绑定」，不能回落到宿主。
+        assert!(matches!(
+            decide_session_io(None, true),
+            SessionIoDecision::Unbound
+        ));
+        // Local 档位没绑定：路径就是宿主路径（单测 / 早期启动）。
+        assert!(matches!(
+            decide_session_io(None, false),
+            SessionIoDecision::Host
+        ));
+        // 绑定了环境就问它，与部署档位无关。
+        let dir = tempfile::tempdir().unwrap();
+        let bound: Arc<dyn Environment> = Arc::new(LocalEnv::new(dir.path()));
+        assert!(matches!(
+            decide_session_io(Some(bound.clone()), true),
+            SessionIoDecision::Bound(_)
+        ));
+        assert!(matches!(
+            decide_session_io(Some(bound), false),
+            SessionIoDecision::Bound(_)
+        ));
     }
 
     #[test]

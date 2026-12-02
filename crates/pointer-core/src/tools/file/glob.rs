@@ -78,12 +78,14 @@ fn split_absolute_glob_pattern(pattern: &str) -> Result<Option<(PathBuf, String)
     };
 
     let mut walk = literal;
-    while !walk.as_os_str().is_empty() && !walk.is_dir() {
+    // 绝对路径前缀是 guest 路径（容器 `/data/...`）时宿主 `is_dir()` 恒 false，
+    // 必须问会话环境；没有会话环境时报「没有会话环境」，不要报成「前缀不存在」。
+    while !walk.as_os_str().is_empty() && !super::path::env_dir_state(&walk)? {
         if !walk.pop() {
             break;
         }
     }
-    if !walk.is_dir() {
+    if !super::path::env_dir_state(&walk)? {
         return Err(anyhow!(
             "glob pattern 绝对路径前缀不存在或不是目录: {expanded}"
         ));
@@ -225,4 +227,34 @@ pub(crate) fn execute_file_glob_payload(args: &serde_json::Value, root: &Path) -
         "truncated": truncated
     })
     .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 容器里的绝对路径前缀（`/data/...`）在宿主上不存在。没有会话环境时必须报
+    /// 「没有会话环境」，不能报成「前缀不存在」——后者会把配置问题伪装成路径问题。
+    #[test]
+    fn absolute_guest_prefix_reports_missing_session_env() {
+        let err = split_absolute_glob_pattern("/data/workspaces/default/**/*.rs")
+            .expect_err("guest prefix without session env must fail");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("没有会话环境"),
+            "expected missing-session message, got: {text}"
+        );
+    }
+
+    /// Local 档位 / 已绑定会话时行为不变：前缀就是真实目录。
+    #[test]
+    fn absolute_host_prefix_still_resolves() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let pattern = format!("{}/**/*.rs", dir.path().display());
+        let (root, rel) = split_absolute_glob_pattern(&pattern)
+            .expect("host prefix")
+            .expect("absolute pattern");
+        assert_eq!(root, dir.path());
+        assert_eq!(rel, "**/*.rs");
+    }
 }

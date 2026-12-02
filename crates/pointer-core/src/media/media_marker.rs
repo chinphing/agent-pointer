@@ -71,6 +71,9 @@ pub fn workspace_root_for_media() -> Option<PathBuf> {
 }
 
 /// Resolve a MEDIA path (absolute, `pointer-media://`, or WORKING_DIR-relative).
+///
+/// 容器产物（`MEDIA:out/x.png`）在宿主上不存在：宿主判定为 false 后必须再问会话
+/// 环境，并翻成宿主可读的挂载路径，否则容器里的文件会被一律判成「不存在」。
 pub fn resolve_media_marker_path(path: &str) -> Option<PathBuf> {
     let (path, _) = split_attachment_id_query(path);
     let trimmed = path.trim();
@@ -78,13 +81,13 @@ pub fn resolve_media_marker_path(path: &str) -> Option<PathBuf> {
         return None;
     }
     if let Ok(p) = crate::media::media_ref::resolve_media_ref(trimmed) {
-        if p.is_file() {
-            return Some(p);
+        if let Some(file) = super::resolve::resolve_session_file(&p) {
+            return Some(file);
         }
     }
     let root = workspace_root_for_media()?;
     match resolve_within_workspace_root(&root, trimmed) {
-        Ok(p) if p.is_file() => Some(p),
+        Ok(p) => super::resolve::resolve_session_file(&p),
         _ => None,
     }
 }

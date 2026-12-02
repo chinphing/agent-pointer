@@ -37,10 +37,12 @@ fn attachment_from_media_ref(raw: &str) -> Option<MediaAttachment> {
     let (mut storage_rel_path, local_abs_path) = classify_media_ref(rel);
 
     // Prefer WORKING_DIR-aware resolve (absolute / pointer-media / relative).
+    // 结果已经过会话口径判定（容器产物在宿主上不存在也算命中），不能再拿宿主
+    // `is_file()` 复核一遍——那会把刚救回来的容器产物又丢掉。
     let mut resolved = match resolve_media_marker_path(trimmed)
         .or_else(|| resolve_media_marker_path(&path_only))
     {
-        Some(p) if p.is_file() => p,
+        Some(p) => p,
         _ => {
             let check_path = local_abs_path.as_deref().or(storage_rel_path.as_deref())?;
             match resolve_local_media_path(check_path) {

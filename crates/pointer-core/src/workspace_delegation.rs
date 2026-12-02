@@ -1,6 +1,6 @@
 //! Workspace resolution when a lead agent delegates to a sub-agent (especially **coder**).
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use log::{info, warn};
 use std::path::{Path, PathBuf};
 
@@ -88,6 +88,11 @@ pub fn is_ephemeral_workspace(conversation_id: &str, path: &str) -> Result<bool>
 ///
 /// Registered workers and self forks share this policy: an explicit directory
 /// overrides the parent session workspace.
+///
+/// 容器档位下工作区是 **guest 路径**（`/data/workspaces/<项目>`）：宿主上没有这个
+/// 目录，`Path::exists()` / `is_dir()` 恒 false，`run_subagent` 会一律报
+/// 「workspace path does not exist」，computer / explore / self fork 全起不来。
+/// 存在性由容器里的 bind 阶段校验，这里不能拿宿主文件系统去验。
 pub fn resolve_explicit_workspace_root(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     let path = if trimmed.starts_with('~') {
@@ -98,15 +103,30 @@ pub fn resolve_explicit_workspace_root(raw: &str) -> Result<String> {
     if !path.is_absolute() {
         return Err(anyhow!("workspace path must be absolute: {raw}"));
     }
-    if !path.exists() {
+    if crate::workspace_resolve::is_guest_workspace_path(&path.to_string_lossy()) {
+        info!(
+            "workspace_delegation: guest workspace path accepted without host fs check: {raw}"
+        );
+        return Ok(normalize_guest_path(&path));
+    }
+    // 没有会话环境时 `session_io` 直接报「没有会话环境」——不能把原因说成
+    // 「路径不存在」，否则容器档位下这条错误会掩盖真正的问题。
+    let io = crate::env::session_io(&path, "校验子智能体工作区")?;
+    if !io.exists(&path) {
         return Err(anyhow!("workspace path does not exist: {raw}"));
     }
-    if !path.is_dir() {
+    if !io.is_dir(&path) {
         return Err(anyhow!("workspace path is not a directory: {raw}"));
     }
-    path.canonicalize()
-        .map(|p| p.display().to_string())
-        .with_context(|| format!("cannot canonicalize workspace path: {raw}"))
+    Ok(io.canonicalize(&path).display().to_string())
+}
+
+/// guest 路径只做字面规范化（去尾部 `/`、统一分隔符），不碰宿主文件系统。
+fn normalize_guest_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
 }
 
 #[cfg(test)]

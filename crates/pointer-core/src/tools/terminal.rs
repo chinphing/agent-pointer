@@ -1025,10 +1025,15 @@ pub(crate) fn parse_terminal_cwd(value: Option<&serde_json::Value>) -> Result<Op
         return Ok(None);
     }
     let path = PathBuf::from(raw);
-    if !path.exists() {
+    // 容器档位下 `cwd` 是 guest 路径（`/data/...`）：宿主 `exists()` / `is_dir()`
+    // 恒 false，显式 cwd 会被判成「不存在」。判定必须问会话环境；没有会话环境时
+    // 明确报错，不再回落到宿主文件系统（默认 cwd 走 `effective_terminal_cwd`，
+    // 那里本来就要求显式绑定）。
+    let io = crate::env::session_io(&path, "校验 cwd")?;
+    if !io.exists(&path) {
         return Err(anyhow!("cwd 不存在: {raw}"));
     }
-    if !path.is_dir() {
+    if !io.is_dir(&path) {
         return Err(anyhow!("cwd 不是目录: {raw}"));
     }
     Ok(Some(path))

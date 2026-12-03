@@ -2167,6 +2167,12 @@ mod desktop_tests {
     use super::*;
     use pointer_core::env::provider::{Backend, ProviderConfig, Tier};
 
+    /// 测试入口定型：`pointer-core` 的 `cfg(test)` 例外只覆盖它自己的单测构建，
+    /// 这里作为独立 crate 走正式路径，档位未定型时读取会 panic。
+    fn init_deployment_mode() {
+        pointer_core::deployment_mode::init_from_env();
+    }
+
     fn docker_available() -> bool {
         std::process::Command::new("docker")
             .arg("info")
@@ -2185,6 +2191,7 @@ mod desktop_tests {
     #[tokio::test]
     #[ignore = "需要本机 docker"]
     async fn get_sandbox_desktop_returns_ws_when_container_running() {
+        init_deployment_mode();
         if !docker_available() {
             eprintln!("skip: docker 不可用");
             return;
@@ -2255,6 +2262,7 @@ mod desktop_tests {
     /// 没有容器时必须返回 `None`，不能顺手把沙箱建起来。
     #[tokio::test]
     async fn get_sandbox_desktop_is_none_without_container() {
+        init_deployment_mode();
         let got = get_sandbox_desktop(Some("no-such-conversation".to_string()), String::new())
             .await
             .expect("命令不应报错");

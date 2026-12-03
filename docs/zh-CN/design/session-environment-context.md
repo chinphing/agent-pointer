@@ -95,22 +95,32 @@ Codex 与 Hermes 的共同点：**没有「当前环境」这种隐式单例**�
 
 ### 4.2 类型
 
+三层上下文，**嵌套委托**，不是三个平行类型：
+
 ```rust
-/// 进程级上下文：进程启动时构造一次，无身份。
+/// 进程级：进程启动时构造一次，无身份。
 pub struct ProcessCtx {
-    env: Arc<dyn Environment>,
+    env: Arc<dyn Environment>,   // 宿主环境
 }
 
-/// 会话级上下文：每回合 / 每请求构造。
-pub struct SessionCtx {
-    env: Arc<dyn Environment>,
+/// 用户级：某个用户的执行环境（容器档位是容器，本地档位就是宿主）。
+pub struct UserCtx {
+    process: Arc<ProcessCtx>,
     user_id: String,
+    env: Arc<dyn Environment>,   // 该用户的环境
+}
+
+/// 会话级：每回合 / 每请求构造。
+pub struct SessionCtx {
+    user: Arc<UserCtx>,
     conversation_id: String,
     workspace: PathBuf,
 }
 ```
 
-两者都通过同一个 `Environment` trait 操作文件与命令：
+规则只有一条：**从内层往外层找，能用内层就不用外层**。`SessionCtx.io()` 委托给 `user.env`，`UserCtx.home_root()` 委托给 `user.env`，只有读宿主专属资源时才用 `ProcessCtx`。
+
+**三层 ctx ≠ 三个环境**。环境只有两个实例：宿主环境、用户环境。会话不换环境，只加会话信息。所以 `SessionCtx` 不需要重复持 `user_id`——从 `user` 取。
 
 ```rust
 trait Environment {
@@ -123,6 +133,41 @@ trait Environment {
     // ...
 }
 ```
+
+### 4.2a 选哪个 ctx：按路径侧，不按资源类型
+
+同一份内容在宿主和容器里各有一个路径，内容相同，路径不通用。选错必失败。
+
+| 资源 | 宿主路径 | guest 路径 |
+|---|---|---|
+| system 技能 | `{app_data}/skills` | `/home/pointer/.pointer/skills/system` |
+| org 技能 | `{app_data}/org-skills` | `/home/pointer/.pointer/skills/org` |
+| user 技能 | `{app_data}/users/<key>/home/.pointer/skills` | `/home/pointer/.pointer/skills/user` |
+| 用户插件 | 同上 user home 下 | 同上 |
+| app data / 日志 / 配置 | 宿主专属 | 无 |
+
+规则：
+
+```rust
+// 手里是 guest 路径 → 会话 / 用户 ctx
+ctx.io().read("/home/pointer/.pointer/skills/system/x/SKILL.md")
+
+// 手里是宿主路径 → ProcessCtx
+process_ctx.io().read("{app_data}/skills/x/SKILL.md")
+```
+
+**共享技能不是"永远只读"**：挂载是 `ro`，但 **admin 会话是 rw**（`env/mounts.rs:115`）。所以管理员改 system/org 技能，走的也是会话环境——他容器里那份是读写挂载，改的就是宿主 `{app_data}/skills`。
+
+**资源归属与可用 ctx**：
+
+| 操作对象 | 用哪个 ctx | 说明 |
+|---|---|---|
+| app data、日志、配置、安装目录、server 插件 | `ProcessCtx` | 宿主专属，不在任何挂载点内 |
+| system/org 技能（读，或 admin 写） | `SessionCtx` / `UserCtx` | 容器里已挂载，零映射 |
+| user 技能、用户插件、用户 MCP | 该用户的 `UserCtx` | 不能借别人的身份 |
+| 工作区、会话附件、回合产物 | `SessionCtx` | 会话内路径 |
+
+**"借用用户身份"只在只读共享这一格成立，而且被 `ProcessCtx` 替代更好**——借用会把"读系统资源"绑死在"有人在线"上，是假依赖。
 
 ### 4.3 三个不变量
 
@@ -216,9 +261,38 @@ trait Environment {
 
 **验收**：守卫测试红→绿双向验证通过；测试全绿；`media/store.rs` 的 5 处保留并注明阶段 3.4 出处。
 
-### 阶段 3：传参（1–2 周）
+### 阶段 3：传参（分六个子阶段）
 
-**试点结果**（2026-12-03，仅 `tools/`）：可做，但成本比预估高约 3 倍。
+试点只覆盖 `tools/`。剩余工作按"风险从低到高"拆成六个子阶段，每个独立可回滚。
+
+| 子阶段 | 内容 | 依赖 | 估时 |
+|---|---|---|---|
+| **3A** | `UserCtx` 原语：`env_for_user()` + `UserCtx` + 按用户缓存 + 登录预热 / 登出清理 | 无 | 4–6 天 |
+| **3B** | A 类工具处理器：`agents/computer`、`session_search`、`task_board`、`read_lints` 改用现成 ctx | 无 | 2–3 天 |
+| **3C** | B1 有身份入口：插件 `enable`/`disable`/`uninstall`、设置页改走 `UserCtx` | 3A | 1–2 天 |
+| **3D** | B2 后台循环：curator、插件段 MCP watchdog 改成按用户遍历 | 3A | 2–3 天 |
+| **3E** | `media/`、`worktree/` 收口（`media/store.rs` 的 5 处 per-call 作用域） | 3A | 2–3 天 |
+| **3F** | 删除隐式绑定：`current_env` / `*_in_session` / `EnvironmentGuard` / `TURN_SNAPSHOT` / `decide_session_io`，并清掉 `path.rs`、`terminal.rs` 的过渡 `None` 分支 | 3B–3E | 3–4 天 |
+
+合计 **15–20 人日**。
+
+#### 3A：UserCtx 原语
+
+| 步 | 内容 |
+|---|---|
+| 3A.1 | `session_env::env_for_user(user_key)`：按 `u:<user_key>` 前缀查缓存（或维护 user→cache_id 映射） |
+| 3A.2 | `UserCtx { process: Arc<ProcessCtx>, user_id, env }`，`SessionCtx` 改为持有 `Arc<UserCtx>` 并去掉重复的 `user_id` |
+| 3A.3 | `user_ctx::get_or_create(uid)` + 按用户缓存；拿不到环境即**报错**，不回落 |
+| 3A.4 | `warm(uid)` 登录预热（失败退回懒创建）、`evict(uid)` 登出清理 |
+| 3A.5 | 测试：缓存一致性、并发、登出清理、容器建失败 |
+
+#### 3D 的关键判断
+
+`mcp_watchdog_cycle` 里混了两类：全局 MCP（进程级，**不需要身份**，保持现状）与插件声明的 MCP（用户树，需要按用户）。拆分而不是整体加身份。
+
+curator 只在桌面端有意义（服务端用户看不到归档结果，且每 30 分钟为每个用户起一次容器访问成本不低），**服务端直接禁用**，桌面保留。
+
+#### 阶段 3 的试点结论（已完成部分）
 
 | 指标 | 预估 | 实际 |
 |---|---|---|
@@ -226,29 +300,15 @@ trait Environment {
 | 改动文件 | 「tools/ 全部」 | **41**（其中 14 个在 `tools/` 外） |
 | 代码改动 | — | 601 插入 / 394 删除 + 新增 269 行 |
 
-**关键发现**：`ToolHandler` 的类型是 `Arc<dyn Fn(Value) -> Result<String>>`，要显式传 ctx 就必须改这个类型，而它在 `tools/` 之外还有 14 个注册点（`agents/computer`、`plugins`、`memory`、`session_search`、`task_board`、`read_lints`、`pointer-channels`）。所以「只改 `tools/`」在物理上不成立。
-
-迁移后工具执行路径上的隐式查找为 **0**；剩余 4 处是过渡期 `None` 分支（`terminal.rs` 2 处 `require_env`、`path.rs` 2 处 `current_session`），服务 `tools/` 之外的 4 个公开 API 调用点，随 3.5 一并删除。
-
-**全线估算修正**：`tools/` 之外共 90 处 / 22 个文件，但不能线性外推：
-
-| 类别 | 处数 | 成本 |
-|---|---|---|
-| A. 有现成 ctx（工具处理器） | ~20 | 与试点同价，机械 |
-| B. 回合外入口（插件 enable/disable、MCP watchdog、curator） | ~35 | **贵**：要先建「按用户缓存的 SessionCtx」，是新能力 |
-| C. 已有显式 env 参数（media/store.rs 等） | ~10 | 中等 |
-| D. 宿主专属（storage、dotenv） | ~5 | 改走 `host::` |
-| E. 异步分派（media 生成/理解） | ~10 | 中等，`Arc` 持有 |
-
-合计 **15–20 人日**，比原估的「1–2 周」偏上限。建议顺序：A 类 → `media/` → `plugins/`+`skills/`（需先建 3.6 的回合外构造）→ `worktree/`+宿主资源 → 一次性删隐式绑定。
+`ToolHandler` 是 `Arc<dyn Fn(Value) -> Result<String>>`，要显式传 ctx 就必须改类型，而它在 `tools/` 之外还有 14 个注册点，所以「只改 tools/」在物理上不成立。迁移后工具执行路径上的隐式查找为 0。
 
 **试点的三个决策**：
 
 1. `ToolHandler` 签名变更**接受**——双轨（另加 `session_handler`）会长期更难维护。
-2. 过渡期 `None` 分支**接受**，作为 3.1 收尾的欠账。
-3. `SessionCtx` 保持持有裸 `Arc<dyn Environment>`，**不**持有 `SessionEnv`——后者正是 3.5 要删除的隐式绑定机制，依赖它等于把旧结构焊进新边界。
+2. 过渡期 `None` 分支**接受**，作为 3F 的欠账。
+3. `SessionCtx` 不持有 `SessionEnv`——后者正是 3F 要删除的隐式绑定机制。
 
-**验收**：
+**最终验收**：
 
 - 全仓 `current_env()` 与 `*_in_session` 归零。
 - 容器真机：`run_subagent`、带显式 `cwd` 的 terminal、绝对路径 glob、插件 hooks、`MEDIA:` 产物五项全部正常。
@@ -283,21 +343,21 @@ trait Environment {
 
 ## 9. 附录：13 处问题与阶段映射
 
-| # | 位置 | 机理 | 阶段 |
+| # | 位置 | 机理 | 子阶段 |
 |---|---|---|---|
-| 1.1 | `app_state.rs:913/994/1009` 插件 enable/disable/uninstall | 回合外 | 3.3 |
-| 1.2 | `app_state.rs:794` MCP watchdog | 回合外 | 3.3 |
-| 1.3 | `skills/curator.rs:36` | 回合外 | 3.2 |
-| 1.4 | `plugins/external_probe.rs:41` | 回合外 | 3.3 |
-| 2.1 | `dispatch/terminal.rs:445` 后台 job | 传播缺失 | 3.1 |
-| 3.1 | `session_inner.rs:300` memory 早于环境解析 | 解析时机 | 2.1 |
-| 3.2 | `tools/file/path.rs:660` 无绑定直接放行 | 解析时机 | 3.1 |
-| 4.1 | `skills/external.rs:80/504/595/718` 导入链 | 路径未接入 | 3.2 |
-| 4.2 | `agents/mod.rs:1126` 资源清单 | 路径未接入 | 3.3 |
-| 4.3 | `plugins/activation.rs:96/134/190/205` | 路径未接入 | 3.3 |
-| 4.5 | `plugins/tool_provider.rs:85/149` | 路径未接入 | 3.3 |
-| 4.6 | `read_lints/mod.rs:301-316` | 路径未接入 | 3.1 |
-| 4.7 | `worktree/mod.rs:507` | 路径未接入 | 3.4 |
-| 4.8 | `skills/provenance.rs` 多处 | 路径未接入 | 3.2 |
+| 1.1 | `app_state.rs:913/994/1009` 插件 enable/disable/uninstall | 回合外 | **3C** |
+| 1.2 | `app_state.rs:794` MCP watchdog | 回合外 | **3D** |
+| 1.3 | `skills/curator.rs:36` | 回合外 | **3D** |
+| 1.4 | `plugins/external_probe.rs:41` | 回合外 | **3C** |
+| 2.1 | `dispatch/terminal.rs:445` 后台 job | 传播缺失 | **3B** |
+| 3.1 | `session_inner.rs:300` memory 早于环境解析 | 解析时机 | **3F** |
+| 3.2 | `tools/file/path.rs:660` 无绑定直接放行 | 解析时机 | **3F** |
+| 4.1 | `skills/external.rs:80/504/595/718` 导入链 | 路径未接入 | **3E** |
+| 4.2 | `agents/mod.rs:1126` 资源清单 | 路径未接入 | **3B** |
+| 4.3 | `plugins/activation.rs:96/134/190/205` | 路径未接入 | **3C** |
+| 4.5 | `plugins/tool_provider.rs:85/149` | 路径未接入 | **3C** |
+| 4.6 | `read_lints/mod.rs:301-316` | 路径未接入 | **3B** |
+| 4.7 | `worktree/mod.rs:507` | 路径未接入 | **3E** |
+| 4.8 | `skills/provenance.rs` 多处 | 路径未接入 | **3E** |
 
 > 已修的 5 处 P0（`workspace_delegation`、`parse_terminal_cwd`、`resolve_absolute_glob_prefix`、`parse_hooks_file`、`media` 的 `MEDIA:` 产物）不在此表，它们由 2026-12-03 的 `fix(session-io)` 提交处理。

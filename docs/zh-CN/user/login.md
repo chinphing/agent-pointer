@@ -119,7 +119,7 @@
 - **改完重启服务。** 配置在启动时读取，不重启不生效。
 - **只支持单实例。** 不要多副本，也不要在前面挂负载均衡：在一个实例上发起的登录，另一个实例接不住，用户会被弹回登录页。重启服务同样会让所有在线的人掉线。
 
-票怎么签、换票接口怎么回、字段怎么映射：见 [standalone 本地登录](../developer/standalone-local-login.md) 与 [独立部署](../developer/standalone-deployment.md)。直接交给对接方看的是 [第三方平台登录对接](../developer/third-party-sso-integration.md)。
+票怎么签、换票接口怎么回、字段怎么映射：见 [standalone 本地登录](../developer/standalone-local-login.md) 与 [独立部署](../developer/standalone-deployment.md)。直接交给对接方看的有两页：[带票跳转对接](../developer/login-ticket-integration.md)（门户发起、带票进来）与 [OAuth2 / OIDC 对接](../developer/login-oauth-integration.md)（企业统一身份，Pointer 登录页发起）。
 
 ## 相关文档
 

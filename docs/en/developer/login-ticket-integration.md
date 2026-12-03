@@ -1,6 +1,6 @@
-# Third-party sign-in integration
+# Third-party sign-in: ticket redirect
 
-English | [简体中文](../../zh-CN/developer/third-party-sso-integration.md)
+English | [简体中文](../../zh-CN/developer/login-ticket-integration.md)
 
 For **portal and IdP integrators**: the user is already signed in on your side and should land in Pointer from one entry, without entering a separate Pointer account and password.
 
@@ -9,6 +9,8 @@ Before you start: `pointer-server` is deployed, `public_url` is reachable from u
 The contract in one sentence: **the browser opens the entry address with a short-lived ticket, Pointer validates it, sets the session cookie and redirects to the home page**. Pointer starts no login and renders no button; how the ticket is produced is up to you.
 
 > The overview of all login methods, the per-scenario sequence diagrams and the full table of 15 failure codes are in [login.md](login.md). This page is the integrator-facing part of that contract and matches section 3 there.
+>
+> OAuth2 / OIDC integration — the flow the Pointer sign-in page starts by sending the browser to the IdP — is a separate path: [login-oauth-integration.md](login-oauth-integration.md).
 
 ## 1. Who does what
 
@@ -311,6 +313,7 @@ The specific reason (including the first 200 characters of the upstream response
 | Document | Description |
 |----------|-------------|
 | [login.md](login.md) | All six login methods; section 3 is this scenario, section 9 is the full failure-code table |
+| [login-oauth-integration.md](login-oauth-integration.md) | The other integration path: OAuth2 / OIDC, started by the Pointer sign-in page and redirected to the IdP |
 | [standalone-local-login.md](standalone-local-login.md) | Configuration and a Java signing sample |
 | [standalone-deployment.md](standalone-deployment.md) | `[auth.providers.<id>]` field reference and defaults |
 | [../user/login.md](../user/login.md) | The end-user and administrator view |

@@ -119,7 +119,7 @@ Three more things after configuring:
 - **Restart the service.** Configuration is read at startup; nothing takes effect until you restart.
 - **Single instance only.** No replicas and no load balancer in front: a sign-in started on one instance cannot be completed by another, and the user is bounced back to the sign-in page. A restart also signs everyone out.
 
-How tickets are signed, what the exchange endpoint returns, how fields are mapped: see [standalone local sign-in](../developer/standalone-local-login.md) and [standalone deployment](../developer/standalone-deployment.md). The page to hand to the integrating team is [third-party sign-in integration](../developer/third-party-sso-integration.md).
+How tickets are signed, what the exchange endpoint returns, how fields are mapped: see [standalone local sign-in](../developer/standalone-local-login.md) and [standalone deployment](../developer/standalone-deployment.md). Two pages are written for the integrating team: [ticket redirect integration](../developer/login-ticket-integration.md) (the portal starts it and redirects with a ticket) and [OAuth2 / OIDC integration](../developer/login-oauth-integration.md) (corporate SSO started from the Pointer sign-in page).
 
 ## Related
 

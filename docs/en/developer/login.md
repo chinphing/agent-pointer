@@ -15,14 +15,14 @@ Every method comes from the provider registry (`[auth.providers.<id>]`): the log
 
 ### Capability matrix
 
-| `kind` | Started by | Does the browser leave Pointer | Identity source | Typical use |
-|--------|------------|-------------------------------|-----------------|-------------|
-| `platform` | The login page's "platform account" entry; the server hands the browser to the control plane | Yes, to the control plane's `/oauth/authorize` | The user id in the control plane session ticket | Official site / cloud computer / managed deployments |
-| `oidc` | The login page, `POST /api/auth/login/start` | Yes, to the IdP | The ID token's `subject_path` (default `/sub`) | Corporate SSO with discovery |
-| `oauth2_userinfo` | The login page, `POST /api/auth/login/start` | Yes, to `authorize.url` | The userinfo response's `subject_path` | IdPs with only authorize / token / userinfo, e.g. DingTalk |
-| `local_password` | The login page form, straight to `POST /api/auth/login/finish` | No | Fixed `local-admin` | The standalone break-glass entry |
-| `token_lookup` | A third-party portal sends the browser to the callback | Yes, authentication happens on the portal | The ticket's `sub`, or the lookup response's `subject_path` | Portal SSO, a third party redirecting with a ticket |
-| `platform` (desktop loopback) | The desktop client | Yes, the system browser goes to the control plane | The control plane user id, stored in the local `auth.dat` | Tauri desktop app login |
+| `kind` | Started by | Does the browser leave Pointer | Identity source | Typical use | Integration doc |
+|--------|------------|-------------------------------|-----------------|-------------|-----------------|
+| `platform` | The login page's "platform account" entry; the server hands the browser to the control plane | Yes, to the control plane's `/oauth/authorize` | The user id in the control plane session ticket | Official site / cloud computer / managed deployments | None |
+| `oidc` | The login page, `POST /api/auth/login/start` | Yes, to the IdP | The ID token's `subject_path` (default `/sub`) | Corporate SSO with discovery | [OAuth2 / OIDC integration](login-oauth-integration.md) |
+| `oauth2_userinfo` | The login page, `POST /api/auth/login/start` | Yes, to `authorize.url` | The userinfo response's `subject_path` | IdPs with only authorize / token / userinfo, e.g. DingTalk | [OAuth2 / OIDC integration](login-oauth-integration.md) |
+| `local_password` | The login page form, straight to `POST /api/auth/login/finish` | No | Fixed `local-admin` | The standalone break-glass entry | None |
+| `token_lookup` | A third-party portal sends the browser to the callback | Yes, authentication happens on the portal | The ticket's `sub`, or the lookup response's `subject_path` | Portal SSO, a third party redirecting with a ticket | [Ticket redirect integration](login-ticket-integration.md) |
+| `platform` (desktop loopback) | The desktop client | Yes, the system browser goes to the control plane | The control plane user id, stored in the local `auth.dat` | Tauri desktop app login | None |
 
 The first five rows are provider `kind` values; the sixth is the desktop shape of `platform`: no browser session cookie,
 a loopback callback on this machine plus a local credential file.
@@ -107,7 +107,7 @@ sequenceDiagram
 short-lived ticket. Pointer starts nothing and renders no button; it only turns the ticket into a session at the callback.
 The two verification shapes are **mutually exclusive** and chosen by configuration.
 For the integrator-facing contract (ticket format, lookup endpoint requirements, error codes and go-live checklist)
-see [third-party-sso-integration.md](third-party-sso-integration.md).
+see [login-ticket-integration.md](login-ticket-integration.md).
 
 ### 3.1 Signed ticket (`signing.secret`)
 
@@ -178,6 +178,7 @@ sequenceDiagram
 
 **When this applies**: the corporate IdP publishes OIDC discovery and you want the identity confirmed by the ID token rather
 than a userinfo endpoint.
+The integrator-facing configuration, signature checks and field adaptation are in [login-oauth-integration.md](login-oauth-integration.md).
 
 ```mermaid
 sequenceDiagram
@@ -233,6 +234,7 @@ sequenceDiagram
 
 **When this applies**: the IdP has no discovery and only authorize / token / userinfo, or it does not follow RFC 6749
 (DingTalk and friends) and needs field-level adaptation.
+Concrete configuration for DingTalk and Feishu, and why WeCom cannot be connected, are in [login-oauth-integration.md](login-oauth-integration.md).
 
 ```mermaid
 sequenceDiagram

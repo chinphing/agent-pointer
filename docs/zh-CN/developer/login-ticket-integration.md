@@ -1,6 +1,6 @@
-# 第三方平台登录对接
+# 第三方登录对接：带票跳转
 
-[English](../../en/developer/third-party-sso-integration.md) | 简体中文
+[English](../../en/developer/login-ticket-integration.md) | 简体中文
 
 写给**门户 / IdP 对接方**：用户已经在你们那边登录，希望点一个入口就直接进 Pointer，不再输一遍 Pointer 的账号密码。
 
@@ -9,6 +9,8 @@
 契约一句话：**浏览器带着一张短时票打开入口地址，Pointer 验票后写入会话 Cookie 并跳回首页**。Pointer 不发起登录、不渲染按钮；票怎么产生由你们决定。
 
 > 登录方式总览、逐场景时序图与 15 个失败码全表在 [login.md](login.md)。本页只讲对接方要落地的那部分契约，与 `login.md` 第三节口径一致。
+>
+> 由 Pointer 登录页发起、把浏览器跳到 IdP 的 OAuth2 / OIDC 对接是另一条路径，见 [login-oauth-integration.md](login-oauth-integration.md)。
 
 ## 一、责任划分
 
@@ -311,6 +313,7 @@ curl -sS -X POST 'https://portal.example.com/api/sso/verify' \
 | 文档 | 说明 |
 |------|------|
 | [login.md](login.md) | 六种登录方式总览；第三节是本场景，第九节是失败码全表 |
+| [login-oauth-integration.md](login-oauth-integration.md) | 另一条对接路径：OAuth2 / OIDC，由 Pointer 登录页发起并跳 IdP |
 | [standalone-local-login.md](standalone-local-login.md) | 配置写法与 Java 签发样例 |
 | [standalone-deployment.md](standalone-deployment.md) | `[auth.providers.<id>]` 字段表与默认值 |
 | [../user/login.md](../user/login.md) | 员工与管理员视角的操作说明 |

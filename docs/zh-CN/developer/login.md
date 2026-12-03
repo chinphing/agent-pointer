@@ -13,14 +13,14 @@
 
 ### 能力矩阵
 
-| `kind` | 谁发起 | 浏览器是否离开 Pointer | 身份来源 | 典型场景 |
-|--------|--------|------------------------|----------|----------|
-| `platform` | 登录页点「平台账号」，服务端把浏览器交给控制面 | 是，跳控制面 `/oauth/authorize` | 控制面会话票里的 user id | 官网 / 云电脑 / managed 部署 |
-| `oidc` | 登录页，`POST /api/auth/login/start` | 是，跳 IdP | ID token 的 `subject_path`（默认 `/sub`） | 有 discovery 的企业统一身份 |
-| `oauth2_userinfo` | 登录页，`POST /api/auth/login/start` | 是，跳 `authorize.url` | userinfo 响应的 `subject_path` | 只有 authorize / token / userinfo 三段端点的 IdP，如钉钉 |
-| `local_password` | 登录页表单，直接 `POST /api/auth/login/finish` | 否 | 固定 `local-admin` | 独立部署的运维备用入口 |
-| `token_lookup` | 第三方门户，直接把浏览器打到回调地址 | 是，认证在门户侧完成 | 票里的 `sub`，或换票响应的 `subject_path` | 门户单点、第三方平台带票跳转 |
-| `platform`（桌面 loopback） | 桌面客户端 | 是，系统浏览器跳控制面 | 控制面 user id，落在本机 `auth.dat` | Tauri 桌面 App 登录 |
+| `kind` | 谁发起 | 浏览器是否离开 Pointer | 身份来源 | 典型场景 | 对接文档 |
+|--------|--------|------------------------|----------|----------|----------|
+| `platform` | 登录页点「平台账号」，服务端把浏览器交给控制面 | 是，跳控制面 `/oauth/authorize` | 控制面会话票里的 user id | 官网 / 云电脑 / managed 部署 | 无 |
+| `oidc` | 登录页，`POST /api/auth/login/start` | 是，跳 IdP | ID token 的 `subject_path`（默认 `/sub`） | 有 discovery 的企业统一身份 | [OAuth2 / OIDC 对接](login-oauth-integration.md) |
+| `oauth2_userinfo` | 登录页，`POST /api/auth/login/start` | 是，跳 `authorize.url` | userinfo 响应的 `subject_path` | 只有 authorize / token / userinfo 三段端点的 IdP，如钉钉 | [OAuth2 / OIDC 对接](login-oauth-integration.md) |
+| `local_password` | 登录页表单，直接 `POST /api/auth/login/finish` | 否 | 固定 `local-admin` | 独立部署的运维备用入口 | 无 |
+| `token_lookup` | 第三方门户，直接把浏览器打到回调地址 | 是，认证在门户侧完成 | 票里的 `sub`，或换票响应的 `subject_path` | 门户单点、第三方平台带票跳转 | [带票跳转对接](login-ticket-integration.md) |
+| `platform`（桌面 loopback） | 桌面客户端 | 是，系统浏览器跳控制面 | 控制面 user id，落在本机 `auth.dat` | Tauri 桌面 App 登录 | 无 |
 
 前五行是 provider `kind`，第六行是 `platform` 的桌面形态：它不走浏览器会话 Cookie，而是本机 loopback 回调 + 本地凭证文件。
 `token_lookup` 永远不是登录页的主入口（`primary_provider_id` 把它排除，前端也不渲染它）。
@@ -100,7 +100,7 @@ sequenceDiagram
 
 **适用场景**：用户在第三方门户里已经完成认证，门户用一张短时票把浏览器送到 Pointer。
 Pointer 不发起登录、不渲染按钮，只在回调地址上把票换成会话。两种形态**互斥**，由配置决定走哪一种。
-给对接方看的完整契约（票格式、换票接口要求、错误码与联调清单）见 [third-party-sso-integration.md](third-party-sso-integration.md)。
+给对接方看的完整契约（票格式、换票接口要求、错误码与联调清单）见 [login-ticket-integration.md](login-ticket-integration.md)。
 
 ### 3.1 签名票（`signing.secret`）
 
@@ -170,6 +170,7 @@ sequenceDiagram
 ## 四、场景 3：`oidc`
 
 **适用场景**：企业 IdP 提供 OIDC discovery，希望用 ID token 而不是 userinfo 端点确认身份。
+对接方要落地的配置、验签要点与字段适配见 [login-oauth-integration.md](login-oauth-integration.md)。
 
 ```mermaid
 sequenceDiagram
@@ -224,6 +225,7 @@ sequenceDiagram
 ## 五、场景 4：`oauth2_userinfo`
 
 **适用场景**：IdP 没有 discovery，只有 authorize / token / userinfo 三段端点；或者实现不按 RFC 6749（钉钉这类），靠字段适配。
+钉钉、飞书、企业微信的具体配置与「企微为什么接不了」见 [login-oauth-integration.md](login-oauth-integration.md)。
 
 ```mermaid
 sequenceDiagram

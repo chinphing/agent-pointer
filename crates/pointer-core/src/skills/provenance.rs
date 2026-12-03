@@ -110,8 +110,9 @@ pub fn upsert_bundled_manifest_entry(root: &Path, skill_id: &str, hash: &str) ->
 
 /// 显式注入环境的版本。
 ///
-/// 系统技能桶的初始化（`host_env()` 构造期间）必须走这里：`io_for_path` 对宿主
-/// 路径会回落到 `process_io()`，而那个 `process_io()` 就是正在构造的 `host_env()`。
+/// 系统技能桶的初始化（`ensure_user_layout` → 技能桶软链）必须走这里：`io_for_path`
+/// 对宿主路径会回落到 `process_io()`，那条路要重新推导一次环境，不如由调用方把已经
+/// 拿到的宿主 IO 直接传进来。
 pub(crate) fn upsert_bundled_manifest_entry_in(
     io: &dyn crate::env::Environment,
     root: &Path,

@@ -1077,10 +1077,31 @@ fn migrate_legacy_settings_if_needed() -> Result<()> {
     Ok(())
 }
 
+/// 测试门禁：初始化期（`host_env()` 构造）不得读设置。
+///
+/// `host_env()` 只算路径。它一旦回头读生效设置，就会经用户布局再要一个宿主 IO，
+/// 在 `OnceLock` 里同线程二次 `get_or_init` 直接挂死。子进程测试
+/// `env::tests::host_env_construction_does_not_read_settings` 打开这个开关再构造
+/// `host_env()`：任何设置读取都会立刻 panic 在调用点，不用等看门狗超时。
+#[cfg(test)]
+pub(crate) const FORBID_SETTINGS_READ_ENV: &str = "POINTER_TEST_FORBID_SETTINGS_READ";
+
+/// 见 [`FORBID_SETTINGS_READ_ENV`]。
+#[cfg(test)]
+pub(crate) fn forbid_settings_read(what: &str) {
+    if std::env::var_os(FORBID_SETTINGS_READ_ENV).is_some() {
+        panic!("初始化期读了设置（{what}）：host_env 构造只允许算路径");
+    }
+}
+
 /// 读取当前用户的设置，并叠上该用户的运行时覆盖。
 ///
 /// 没有可归属的用户时返回默认值，不读取系统目录里的 `user_settings.json`。
 pub fn load_user_settings() -> Result<UserSettings> {
+    #[cfg(test)]
+    {
+        forbid_settings_read("storage::load_user_settings");
+    }
     let Some(uid) = settings_owner_id() else {
         log::info!("user-settings: no current user, using defaults");
         return Ok(UserSettings::default());

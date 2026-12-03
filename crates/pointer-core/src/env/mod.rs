@@ -761,19 +761,22 @@ pub fn host_env_at(root: &std::path::Path) -> Arc<dyn Environment> {
     Arc::new(local::LocalEnv::new(root.to_path_buf()))
 }
 
-/// 宿主路径的 IO 门面：只做宿主上的文件操作，**不读任何设置**。
+/// 宿主本机环境（**固定**，不随部署档位变化）。
 ///
-/// [`host_env`] 的构造会读生效设置（`LocalEnv::from_settings`），而读设置会走到
-/// 用户布局（`UserTree::open` → `ensure_user_layout` → 系统 / 组织技能桶的共享软链），
-/// 那条路径又要一个宿主 IO。用 [`process_io`] 去要这个 IO 就是同线程对同一个
-/// `OnceLock` 二次 `get_or_init`——直接挂死（单跑
-/// `console_session::tests::workspace_supports_independent_console_sessions` 的复现）。
+/// 给本地档位和进程自身的数据整理用。沙箱会话里的 git、文件工具和 stdio MCP
+/// 走会话环境，不要用这个去执行容器里的路径。
 ///
-/// 所以 `host_env()` 构造期间只能走这里：它只做 `LocalEnv::new`（纯路径推导），
-/// 不会绕回 [`host_env`]。不进入会话槽，也不能当作某个用户的文件视图。
-pub(crate) fn host_io() -> Arc<dyn Environment> {
-    static IO: OnceLock<Arc<dyn Environment>> = OnceLock::new();
-    IO.get_or_init(|| {
+/// **构造只算路径，不读任何设置**：`workspace_root` 固定是宿主 home。
+///
+/// 读设置会走到用户布局（`UserTree::open` → `ensure_user_layout` → 系统 / 组织
+/// 技能桶的共享软链），那条路径又要一个宿主 IO；它要是回头再要 `host_env()`，
+/// 同线程对同一个 `OnceLock` 二次 `get_or_init` 就挂死。初始化期本来也没有身份
+/// （`load_user_settings` 只会给默认值），读设置拿不到任何有用信息——所以这里直接
+/// `LocalEnv::new(home)`。`env::tests::host_env_construction_does_not_read_settings`
+/// 在子进程里装「设置加载即 panic」的探针守住这条边界。
+pub fn host_env() -> Arc<dyn Environment> {
+    static HOST: OnceLock<Arc<dyn Environment>> = OnceLock::new();
+    HOST.get_or_init(|| {
         Arc::new(LocalEnv::new(
             dirs::home_dir().unwrap_or_else(std::env::temp_dir),
         )) as Arc<dyn Environment>
@@ -781,17 +784,10 @@ pub(crate) fn host_io() -> Arc<dyn Environment> {
     .clone()
 }
 
-/// 宿主本机环境（**固定**，不随部署档位变化）。
-///
-/// 给本地档位和进程自身的数据整理用。沙箱会话里的 git、文件工具和 stdio MCP
-/// 走会话环境，不要用这个去执行容器里的路径。
-pub fn host_env() -> Arc<dyn Environment> {
-    static HOST: OnceLock<Arc<dyn Environment>> = OnceLock::new();
-    HOST.get_or_init(|| Arc::new(LocalEnv::from_settings()) as Arc<dyn Environment>)
-        .clone()
-}
-
 /// 进程自己的命令和临时文件。不进入会话槽，也不能当作某个用户的文件视图。
+///
+/// 就是 [`host_env`] 的同一个实例：两个名字只区分语义（宿主资源 / 进程自身），
+/// 没有第二套实现。
 pub fn process_io() -> Arc<dyn Environment> {
     host_env()
 }
@@ -1163,10 +1159,10 @@ mod tests {
     /// 所以起一个子进程、在里面先碰它；看门狗 60s（挂死时整个测试进程会一起卡住，
     /// CI 只会看到超时，这里先自己失败）。
     ///
-    /// 子进程里先把四个**技能路径函数**逐个碰一遍，再碰 `host_env()`：它们目前
-    /// 不在 `host_env()` 的初始化链上（`pointer_skills_dir` 仍走 `process_io()`），
-    /// 但将来谁把它们拉进去，同线程 `OnceLock` 二次初始化就会挂死——这条测试会
-    /// 立刻超时变红。路径函数本身不读设置，所以按顺序触碰是安全的。
+    /// 子进程里先把四个**技能路径函数**逐个碰一遍，再碰 `host_env()`：`host_env()`
+    /// 的构造只算路径（不读设置），路径函数里再要宿主 IO 也不会绕回初始化闭包，
+    /// 所以按顺序触碰是安全的。顺序本身仍是回归约束：路径函数一旦被拉进构造闭包，
+    /// 同线程 `OnceLock` 二次初始化就会挂死，这条测试会立刻超时变红。
     #[test]
     fn host_env_constructs_as_first_host_touch() {
         const MARKER: &str = "POINTER_HOST_ENV_FIRST_CHILD";
@@ -1218,6 +1214,64 @@ mod tests {
                     assert!(
                         status.success(),
                         "子进程里的 host_env() 没构造完（{status}）"
+                    );
+                    return;
+                }
+                None if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "host_env() 在空进程里 60s 没返回：初始化路径又绕回 host_env() 了"
+                    );
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+    }
+
+    /// `host_env()` 的构造**不得读设置**：只算路径。
+    ///
+    /// 读设置会走到用户布局（`UserTree::open` → `ensure_user_layout` → 系统 / 组织
+    /// 技能桶），那条路径又要一个宿主 IO；它要是回头再要 `host_env()`，同线程
+    /// `OnceLock` 二次 `get_or_init` 就挂死。父进程里 `host_env` 早被初始化过，
+    /// 测不出构造期的读取，所以起子进程、打开「设置加载即 panic」的探针再构造。
+    ///
+    /// 两条断言：
+    /// 1. 探针真的装上了（直接读一次设置会 panic）——否则绿灯是假的；
+    /// 2. `host_env()` 构造成功，探针没被触发。
+    #[test]
+    fn host_env_construction_does_not_read_settings() {
+        const MARKER: &str = "POINTER_HOST_ENV_NO_SETTINGS_CHILD";
+        const CHILD_TEST: &str = "env::tests::host_env_construction_does_not_read_settings";
+        if std::env::var_os(MARKER).is_some() {
+            let armed = std::panic::catch_unwind(|| {
+                crate::platform_config::effective_settings_global();
+            });
+            assert!(
+                armed.is_err(),
+                "设置门禁没装上：子进程里读设置应当 panic（{} 未生效）",
+                crate::storage::FORBID_SETTINGS_READ_ENV
+            );
+            let env = host_env();
+            assert_eq!(env.kind(), EnvKind::Local);
+            return;
+        }
+        let exe = std::env::current_exe().expect("定位当前测试二进制");
+        let mut child = std::process::Command::new(exe)
+            .args([CHILD_TEST, "--exact", "--nocapture"])
+            .env(MARKER, "1")
+            .env(crate::storage::FORBID_SETTINGS_READ_ENV, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("启动子进程");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            match child.try_wait().expect("等待子进程") {
+                Some(status) => {
+                    assert!(
+                        status.success(),
+                        "子进程里的 host_env() 构造期读了设置（{status}）"
                     );
                     return;
                 }

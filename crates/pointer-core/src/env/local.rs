@@ -108,22 +108,6 @@ impl LocalEnv {
         self
     }
 
-    /// 从生效设置取工作区（`settings.workspaceRoot`）；为空时退回 home。
-    ///
-    /// 注意：**不**读会话级 override（那是 `tools::file::path` 的 thread-local），
-    /// 会话绑定时由调用方显式传工作区。
-    pub fn from_settings() -> Self {
-        let raw = crate::platform_config::effective_settings_global()
-            .workspace_root
-            .trim()
-            .to_string();
-        if raw.is_empty() {
-            Self::new(dirs::home_dir().unwrap_or_else(std::env::temp_dir))
-        } else {
-            Self::new(raw)
-        }
-    }
-
     /// 整机恒等映射直接放行。用户会话先把路径收进 home/data，再执行。
     fn visible(&self, path: &Path) -> Result<PathBuf> {
         if self.path_map.is_host_passthrough() {

@@ -45,6 +45,10 @@ pub fn effective_settings_global() -> ModelSettings {
 /// [`effective_settings_global`] 完全一致（不额外做身份解析，避免回落到进程级
 /// auth 造成跨用户取值）。
 pub fn effective_settings_global_for(uid: Option<&str>) -> ModelSettings {
+    #[cfg(test)]
+    {
+        storage::forbid_settings_read("platform_config::effective_settings_global_for");
+    }
     let mut user = test_user_settings_or_default();
     if let Some(uid) = uid.map(str::trim).filter(|uid| !uid.is_empty()) {
         storage::apply_user_runtime_overlay(&mut user, uid);

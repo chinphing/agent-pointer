@@ -288,11 +288,11 @@ process_ctx.io().read("{app_data}/skills/x/SKILL.md")
 | 事项 | 状态 | 说明 |
 |---|---|---|
 | 身份显式化 | ✅ 已完成 | 下游改显式传参；插件注册表 12 个方法收显式 `scope`，`current_plugin_scope` 删除。只剩入口（`scan_bound` / `AppState::plugin_scope`）与测试辅助读绑定 |
-| `env::host_env()` 可重入死锁 | ✅ 已修复 | 新增 `host_io()`（只算路径、不读设置），初始化链不再回到 `host_env`。子进程回归测试覆盖四个路径函数 |
+| `env::host_env()` 可重入死锁 | ✅ 已修复 | `host_env()` 构造只算路径（`LocalEnv::new(home)`），不读设置，初始化链不会回到自身；临时的 `host_io()` 已合并删除。子进程门禁测试在「设置加载即 panic」的探针下构造 `host_env()` |
 | 单测兜底目录残留 | ✅ 已修复 | 挪到 `{target}/pointer-core-test-app-data/<pid>`，`cargo clean` 一并清掉 |
 | `apply_plugins` 8 个参数 | 不处理 | 6 个是不同 registry，天然并列；收成结构体只是换写法，读起来多一层跳转 |
 | server 缺 MCP `degraded` 叠加 | ✅ 已修复 | 抽出 `PluginView::from_record_with_degraded` + `AppState::plugin_view`，tauri 与 server 共用 |
-| `pointer_skills_dir()` 仍走 `process_io()` | 已加防回归 | 不在初始化路径上；改用 `host_io()` 会丢 `POINTER_HOME`，故只加测试不改编实现 |
+| `pointer_skills_dir()` 仍走 `process_io()` | 已加防回归 | 不在初始化路径上；`process_io()` 就是 `host_env()`（只算路径），故只加测试不改编实现 |
 
 
 试点只覆盖 `tools/`。剩余工作按"风险从低到高"拆成六个子阶段，每个独立可回滚。

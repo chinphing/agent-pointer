@@ -67,10 +67,10 @@ pub fn pointer_skills_dir() -> Result<PathBuf> {
 /// System bundled skills (`{data_dir}/PointerApp/skills/`), immutable via manifest.
 pub fn system_skills_dir() -> Result<PathBuf> {
     let dir = storage::app_data_dir()?.join(LEGACY_SKILLS_DIR);
-    // 宿主路径 IO，**不能**用 `process_io()`：`host_env()` 的构造会读设置，读设置
-    // 又会走到用户布局（`ensure_user_layout` → 本函数建系统技能桶软链），回头再要
-    // `host_env()` 就是同线程 `OnceLock` 二次初始化，直接挂死。`host_io()` 只算路径。
-    let io = crate::env::host_io();
+    // 宿主路径 IO 就是 `host_env()`：它只算路径、不读设置，所以在用户布局
+    // （`ensure_user_layout` → 本函数建系统技能桶软链）里调用既不会绕回设置，
+    // 也不会造成同线程 `OnceLock` 二次初始化。
+    let io = crate::env::host_env();
     io.create_dir_all(&dir)?;
     migrate_system_skills_layout_if_needed(io.as_ref())?;
     Ok(dir)
@@ -98,8 +98,8 @@ pub fn skills_dir(env: &dyn crate::env::Environment) -> Result<PathBuf> {
 pub fn org_skills_cache_dir() -> Result<PathBuf> {
     let dir = storage::app_data_dir()?.join(ORG_SKILLS_CACHE_DIR);
     // 同 `system_skills_dir`：`ensure_user_layout` 建组织技能桶软链时会走到这里，
-    // 构造期只能用不读设置的宿主 IO。
-    crate::env::host_io().create_dir_all(&dir)?;
+    // 所以只能用不读设置的宿主 IO（`host_env()` 只算路径）。
+    crate::env::host_env().create_dir_all(&dir)?;
     Ok(dir)
 }
 

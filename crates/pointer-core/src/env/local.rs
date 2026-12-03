@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-#[cfg(test)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{
     Capabilities, ChildHandle, DirEntry, EnvKind, Environment, ExecOptions, ExecOutput,
@@ -717,12 +716,67 @@ fn confine_argv(
     anyhow::bail!("当前平台没有可用的目录沙箱，已拒绝在用户会话里执行命令")
 }
 
+/// 探测失败的退避窗口：窗口内复用上次的失败结论，窗口外重新探测。
+///
+/// 探测要真跑一条子进程，失败后立刻重试只会白跑命令；但也不能像以前那样
+/// 把失败永久缓存住——受限环境解除、命令超时恢复之后，进程内必须还能重新探测。
+const SANDBOX_PROBE_BACKOFF: Duration = Duration::from_secs(30);
+
+/// 沙箱可用性探测缓存：**只缓存成功**，失败只做短退避。
+struct SandboxProbe {
+    state: Mutex<ProbeState>,
+}
+
+struct ProbeState {
+    /// 探测成功即置 true 并永久复用。
+    usable: bool,
+    /// 上次失败时刻；`None` 表示还没失败过（或已经成功）。
+    last_failure: Option<Instant>,
+}
+
+impl SandboxProbe {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(ProbeState {
+                usable: false,
+                last_failure: None,
+            }),
+        }
+    }
+
+    fn usable(&self, probe: impl FnOnce() -> bool) -> bool {
+        self.usable_with_backoff(SANDBOX_PROBE_BACKOFF, probe)
+    }
+
+    /// 持锁探测 = 单飞：并发首次调用排队，后到者直接读缓存结果，
+    /// 不会各探一次得出不同结论。
+    fn usable_with_backoff(&self, backoff: Duration, probe: impl FnOnce() -> bool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.usable {
+            return true;
+        }
+        if let Some(failed_at) = state.last_failure {
+            if failed_at.elapsed() < backoff {
+                return false;
+            }
+        }
+        if probe() {
+            state.usable = true;
+            state.last_failure = None;
+            true
+        } else {
+            state.last_failure = Some(Instant::now());
+            false
+        }
+    }
+}
+
 /// bwrap 装了不等于能用：Ubuntu 24.04 默认禁止非特权用户命名空间，这时 bwrap
 /// 以退出码 1 收场且没有 stdout，每条命令都变成看不懂的失败。
-/// 探测一次并缓存：真跑一条最简命令，跑通才算可用。
+/// 真跑一条最简命令，跑通才算可用；**只缓存成功**，失败退避一段时间后重试。
 fn bwrap_usable() -> bool {
-    static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *USABLE.get_or_init(|| {
+    static PROBE: SandboxProbe = SandboxProbe::new();
+    PROBE.usable(|| {
         if !command_on_path("bwrap") {
             return false;
         }
@@ -745,8 +799,8 @@ fn bwrap_usable() -> bool {
 
 /// 同上，macOS 的 `sandbox-exec` 也要真跑一次才算可用。
 fn macos_sandbox_usable() -> bool {
-    static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *USABLE.get_or_init(|| {
+    static PROBE: SandboxProbe = SandboxProbe::new();
+    PROBE.usable(|| {
         if !command_on_path("sandbox-exec") {
             return false;
         }
@@ -954,6 +1008,7 @@ fn macos_profile(home: &Path, data: &Path, workspace: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     fn env_for(dir: &Path) -> LocalEnv {
         LocalEnv::new(dir)
@@ -985,6 +1040,71 @@ mod tests {
         assert!(probe_sandbox(&["/bin/sh", "-c", "exit 0"]));
         assert!(!probe_sandbox(&["/bin/sh", "-c", "exit 1"]));
         assert!(!probe_sandbox(&["/nonexistent/probe-binary"]));
+    }
+
+    /// 探测失败不能永久缓存：第一次失败后，第二次调用必须重新探测。
+    #[test]
+    fn sandbox_probe_retries_after_failure() {
+        let probe = SandboxProbe::new();
+        let calls = AtomicUsize::new(0);
+
+        assert!(!probe.usable_with_backoff(Duration::ZERO, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        assert!(
+            probe.usable_with_backoff(Duration::ZERO, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+            "第二次调用必须重新探测，不能沿用第一次的失败结论"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 成功之后才缓存：后续调用不再跑探测。
+        assert!(probe.usable_with_backoff(Duration::ZERO, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "成功结论要缓存");
+    }
+
+    /// 失败退避窗口内不重复跑探测命令。
+    #[test]
+    fn sandbox_probe_backoff_suppresses_retry() {
+        let probe = SandboxProbe::new();
+        let calls = AtomicUsize::new(0);
+        let backoff = Duration::from_secs(60);
+
+        assert!(!probe.usable_with_backoff(backoff, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        assert!(!probe.usable_with_backoff(backoff, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "退避窗口内不重试");
+    }
+
+    /// 并发首次调用单飞：只探测一次，各线程结论一致。
+    #[test]
+    fn sandbox_probe_is_single_flight() {
+        let probe = SandboxProbe::new();
+        let calls = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    assert!(probe.usable(|| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        true
+                    }));
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "并发首次调用只探测一次");
     }
 
     #[test]

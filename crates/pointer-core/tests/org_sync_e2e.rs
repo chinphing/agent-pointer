@@ -367,6 +367,8 @@ async fn client_syncs_skills_and_plugins_from_control_plane() {
     std::env::set_var("POINTER_API_BASE", &base);
     std::env::set_var("POINTER_DEPLOYMENT_MODE", "platform");
     std::env::set_var("POINTER_APP_DATA_DIR", &data_dir);
+    // 本用例没有启动引导：环境变量设好后显式定型档位。
+    pointer_core::deployment_mode::init_from_env();
 
     let admin = Admin::login(&base, "admin", &admin_password())
         .await

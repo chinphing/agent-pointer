@@ -242,6 +242,11 @@ pub fn run() {
         pointer_core::logging::install_panic_hook();
     }
 
+    // 桌面壳的部署输入（`POINTER_API_BASE` / 构建期注入的控制面地址）在进程启动时就已就绪：
+    // 这里显式定型档位，`setup()` 之后所有档位读取都在定型之后。
+    // 少了这一步，档位会停在「未定型」，任何读取都会报错而不是猜成 standalone。
+    pointer_core::deployment_mode::init_from_env();
+
     pointer_core::provider::set_llm_user_agent("pointer-app")
         .expect("static desktop LLM User-Agent must be valid");
 

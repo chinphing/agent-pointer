@@ -28,6 +28,8 @@ fn isolate_app_data() -> std::path::PathBuf {
     // platform 模式下没有登录态就不读本地设置 → `no active provider selected`。
     // 本用例只关心 dispatcher 的终态落盘，强制 standalone 以便读到 mock provider。
     std::env::set_var("POINTER_DEPLOYMENT_MODE", "standalone");
+    // 档位不在首次读取时定型：本用例没有启动引导，必须显式定型。
+    pointer_core::deployment_mode::init_from_env();
     let dir = std::env::temp_dir().join(format!("pointer-llm-fail-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     std::env::set_var("POINTER_APP_DATA_DIR", dir.to_string_lossy().as_ref());

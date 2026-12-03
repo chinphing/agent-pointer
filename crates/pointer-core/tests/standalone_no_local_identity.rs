@@ -18,8 +18,10 @@ use pointer_core::models::UserSettings;
 
 #[test]
 fn standalone_boot_without_identity_does_not_become_local() {
-    // 必须在任何 deployment_mode / data_dir 解析之前设置（OnceLock 只初始化一次）。
+    // 部署环境变量必须先设好，再显式定型档位：档位不会在首次读取时定型，
+    // 定型前读取会报错（`deployment_mode::init_from_env` 是唯一的定型点）。
     std::env::set_var("POINTER_DEPLOYMENT_MODE", "standalone");
+    pointer_core::deployment_mode::init_from_env();
     let data_dir = tempfile::tempdir().expect("temp app data dir");
     std::env::set_var("POINTER_APP_DATA_DIR", data_dir.path());
 

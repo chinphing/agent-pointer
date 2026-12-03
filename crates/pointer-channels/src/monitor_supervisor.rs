@@ -73,6 +73,8 @@ mod tests {
 
     #[test]
     fn start_does_not_panic_without_tokio_runtime() {
+        // 档位不在首次读取时定型：本 crate 的测试没有启动引导，先显式定型。
+        pointer_core::deployment_mode::init_from_env();
         // Tauri `.setup()` and sync IPC commands have no Tokio context.
         let supervisor = MonitorSupervisor::new();
         let core = pointer_core::chat_service::AppState::new();

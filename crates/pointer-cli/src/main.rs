@@ -390,6 +390,8 @@ async fn run_async(args: RunArgs) -> Result<i32> {
     std::env::set_var("POINTER_APP_DATA_DIR", &data_dir);
     std::env::set_var("POINTER_HOME", data_dir.join("home"));
     std::env::set_var("POINTER_DEPLOYMENT_MODE", "standalone");
+    // 部署环境变量是 CLI 唯一的部署配置来源，设置完即定型（否则档位停在未定型）。
+    pointer_core::deployment_mode::init_from_env();
 
     let api_key = std::env::var(&args.api_key_env)
         .ok()

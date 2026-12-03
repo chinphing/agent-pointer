@@ -41,6 +41,8 @@ async fn webhook_trigger_completes_assistant_reply_with_local_api_key() {
     let dir = std::env::temp_dir().join(format!("pointer-webhook-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     std::env::set_var("POINTER_APP_DATA_DIR", dir.to_string_lossy().as_ref());
+    // 本用例没有启动引导：先定型档位（否则回合里的档位读取会报错）。
+    pointer_core::deployment_mode::init_from_env();
     // Isolate from real user settings: `UserSettings::default()` carries
     // built-in providers with real base URLs/keys, and merged settings prefer
     // user-owned providers over the platform list below (so the real qwen

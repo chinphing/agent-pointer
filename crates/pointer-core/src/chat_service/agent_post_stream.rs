@@ -120,7 +120,10 @@ pub(super) fn build_final_reply_delivery_message(
     agent_instance_id: Option<String>,
     _state: &AppState,
 ) -> ChatMessage {
-    let (content, attachments) = persist_assistant_content_and_attachments(tool_output);
+    let (content, attachments) = persist_assistant_content_and_attachments(
+        tool_output,
+        crate::session_ctx::legacy_bound_env().as_deref(),
+    );
     ChatMessage {
         turn_elapsed_ms: None,
         id: assistant_id.to_string(),
@@ -167,7 +170,10 @@ pub(super) fn build_lead_assistant_message_after_stream(
     agent_trace: &[AgentTrace],
     state: &AppState,
 ) -> ChatMessage {
-    let (content, attachments) = persist_assistant_content_and_attachments(raw_content_buf);
+    let (content, attachments) = persist_assistant_content_and_attachments(
+        raw_content_buf,
+        crate::session_ctx::legacy_bound_env().as_deref(),
+    );
     ChatMessage {
         turn_elapsed_ms: None,
         id: assistant_id.to_string(),

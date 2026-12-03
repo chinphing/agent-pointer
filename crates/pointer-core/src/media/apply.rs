@@ -155,7 +155,12 @@ pub async fn apply_media_to_history(
             }
         }
 
-        msg.content = crate::media::ensure_user_content_media_markers(&msg.content, &attachments);
+        let env = crate::env::session_env::env_for_conversation(conversation_id);
+        msg.content = crate::media::ensure_user_content_media_markers(
+            &msg.content,
+            &attachments,
+            env.as_deref(),
+        );
         msg.attachments = Some(attachments);
     }
     Ok(())

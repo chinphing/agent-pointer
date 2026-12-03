@@ -1201,6 +1201,7 @@ mod tests {
                 is_dir: false,
                 is_symlink: false,
                 len: bytes.len() as u64,
+                modified: None,
             })
         }
         fn canonicalize(&self, path: &Path) -> Result<PathBuf> {

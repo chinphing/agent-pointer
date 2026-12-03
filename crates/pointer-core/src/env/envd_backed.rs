@@ -139,6 +139,9 @@ impl<C: SandboxControl> Environment for EnvdBackedEnv<C> {
     fn remove_dir_all(&self, path: &Path) -> Result<()> {
         self.dataplane.remove_dir_all(path)
     }
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        self.dataplane.rename(from, to)
+    }
     fn set_executable(&self, path: &Path) -> Result<()> {
         self.dataplane.set_executable(path)
     }

@@ -33,7 +33,6 @@ use git::{simplify_path, GitOperation};
 use paths::{allocate_worktree_root, remove_empty_bucket};
 use serde::Serialize;
 use std::ffi::OsStr;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use settings::{
@@ -505,8 +504,14 @@ fn is_safe_worktree_cwd(root: &Path, cwd: &Path) -> Result<bool> {
 }
 
 fn modified_at(path: &Path) -> std::time::SystemTime {
-    fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
+    // worktree 根在会话环境里（容器档位是 guest 路径）：mtime 必须问环境，
+    // 否则宿主 `fs::metadata` 一律失败 → 全部 `UNIX_EPOCH` → prune 排序塌陷。
+    let Ok(env) = active_git_env() else {
+        return std::time::UNIX_EPOCH;
+    };
+    env.metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified)
         .unwrap_or(std::time::UNIX_EPOCH)
 }
 
@@ -545,6 +550,8 @@ fn parse_worktree_list(stdout: &[u8]) -> Vec<(PathBuf, Option<String>, Option<St
 mod tests {
     use super::test_support::{commit_file, git, init_repo, with_host_git};
     use super::*;
+    use std::fs;
+    use std::sync::Arc;
 
     fn manager(temp: &tempfile::TempDir) -> WorktreeManager {
         WorktreeManager::with_root(temp.path().join("managed"))
@@ -876,5 +883,127 @@ mod tests {
             fs::create_dir_all(&plain).unwrap();
             assert!(inspect(&plain).unwrap().is_none());
         });
+    }
+
+    /// 容器档位下 worktree 根是 guest 路径：mtime 必须问环境。
+    ///
+    /// 这些路径在宿主上不存在，宿主 `fs::metadata` 只会给 `UNIX_EPOCH`——
+    /// 那样 prune 会按「全部一样旧」排序，淘汰错 checkout。
+    #[test]
+    fn modified_at_reads_mtime_from_the_session_environment() {
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        let new = std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000);
+        let env = Arc::new(FixedMtimeEnv {
+            times: vec![
+                (PathBuf::from("/data/worktrees/aaaa/repo"), old),
+                (PathBuf::from("/data/worktrees/bbbb/repo"), new),
+            ],
+            map: crate::env::PathMap::identity(),
+        }) as Arc<dyn crate::env::Environment>;
+        let (old_seen, new_seen) = super::git::with_git_env(env, || {
+            (
+                modified_at(Path::new("/data/worktrees/aaaa/repo")),
+                modified_at(Path::new("/data/worktrees/bbbb/repo")),
+            )
+        });
+        assert_eq!(old_seen, old, "旧 checkout 的 mtime 要来自环境");
+        assert_eq!(new_seen, new, "新 checkout 的 mtime 要来自环境");
+        assert!(new_seen > old_seen, "prune 排序依赖真实 mtime");
+    }
+
+    /// 只回答 `metadata` 的假环境：路径在宿主上并不存在。
+    struct FixedMtimeEnv {
+        times: Vec<(PathBuf, std::time::SystemTime)>,
+        map: crate::env::PathMap,
+    }
+
+    impl crate::env::Environment for FixedMtimeEnv {
+        fn kind(&self) -> crate::env::EnvKind {
+            crate::env::EnvKind::Headless
+        }
+        fn workspace_root(&self) -> &Path {
+            Path::new("/data/workspaces")
+        }
+        fn skills_root(&self) -> &Path {
+            Path::new("/home/pointer/.pointer/skills")
+        }
+        fn home_root(&self) -> &Path {
+            Path::new("/home/pointer")
+        }
+        fn data_root(&self) -> &Path {
+            Path::new("/data")
+        }
+        fn capabilities(&self) -> crate::env::Capabilities {
+            crate::env::Capabilities::headless()
+        }
+        fn path_map(&self) -> &crate::env::PathMap {
+            &self.map
+        }
+        fn exec(
+            &self,
+            _argv: &[String],
+            _opts: crate::env::ExecOptions,
+        ) -> Result<crate::env::ExecOutput> {
+            anyhow::bail!("FixedMtimeEnv: exec not used")
+        }
+        fn spawn(
+            &self,
+            _argv: &[String],
+            _opts: crate::env::SpawnOptions,
+        ) -> Result<Box<dyn crate::env::ChildHandle>> {
+            anyhow::bail!("FixedMtimeEnv: spawn not used")
+        }
+        fn read_file(&self, _path: &Path) -> Result<Vec<u8>> {
+            anyhow::bail!("FixedMtimeEnv: read_file not used")
+        }
+        fn write_file(&self, _path: &Path, _data: &[u8]) -> Result<()> {
+            anyhow::bail!("FixedMtimeEnv: write_file not used")
+        }
+        fn list_dir(&self, _path: &Path) -> Result<Vec<crate::env::DirEntry>> {
+            anyhow::bail!("FixedMtimeEnv: list_dir not used")
+        }
+        fn metadata(&self, path: &Path) -> Result<crate::env::FileMetadata> {
+            let modified = self
+                .times
+                .iter()
+                .find(|(known, _)| known == path)
+                .map(|(_, time)| *time)
+                .ok_or_else(|| anyhow::anyhow!("FixedMtimeEnv: unknown path {}", path.display()))?;
+            Ok(crate::env::FileMetadata {
+                is_file: false,
+                is_dir: true,
+                is_symlink: false,
+                len: 0,
+                modified: Some(modified),
+            })
+        }
+        fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
+            Ok(path.to_path_buf())
+        }
+        fn create_dir_all(&self, _path: &Path) -> Result<()> {
+            anyhow::bail!("FixedMtimeEnv: create_dir_all not used")
+        }
+        fn read_to_string(&self, _path: &Path) -> Result<String> {
+            anyhow::bail!("FixedMtimeEnv: read_to_string not used")
+        }
+        fn open_reader(&self, _path: &Path) -> Result<Box<dyn std::io::Read + Send>> {
+            anyhow::bail!("FixedMtimeEnv: open_reader not used")
+        }
+        fn walk(
+            &self,
+            _root: &Path,
+            _opts: crate::env::WalkOptions,
+        ) -> Result<Vec<crate::env::WalkEntry>> {
+            anyhow::bail!("FixedMtimeEnv: walk not used")
+        }
+        fn remove_file(&self, _path: &Path) -> Result<()> {
+            anyhow::bail!("FixedMtimeEnv: remove_file not used")
+        }
+        fn remove_dir_all(&self, _path: &Path) -> Result<()> {
+            anyhow::bail!("FixedMtimeEnv: remove_dir_all not used")
+        }
+        fn set_executable(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
     }
 }

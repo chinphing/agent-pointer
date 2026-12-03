@@ -3,6 +3,7 @@ use base64::Engine;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::host::app_data;
@@ -204,31 +205,27 @@ fn conversation_segment_from_user_rel(rel: &crate::user_data_paths::UserRelPath)
     }
 }
 
-/// Host file for a stored `home:` / `data:` path. The user comes from the
-/// bound session, otherwise from the conversation id inside the relative segment.
+/// Host file for a stored `home:` / `data:` path.
+///
+/// 用户树从**相对段里自带的会话 id** 推出（登录用户忽略会话 id），不再问线程绑定：
+/// 这里要的是宿主路径，而线程绑定描述的是「本次调用属于谁」，回合外（后台 / 面板 /
+/// 历史附件）根本拿不到它。
 fn resolve_user_rel_host(stored: &crate::user_data_paths::UserRelPath) -> Result<PathBuf> {
-    let (home, data) = if let Some(session) = crate::env::current_session() {
-        (
-            session.scope().home_host.clone(),
-            session.scope().data_host.clone(),
-        )
+    let conv = conversation_segment_from_user_rel(stored);
+    let uid = if conv.is_empty() {
+        crate::session_user_env::current_session_user_id().unwrap_or_default()
     } else {
-        let conv = conversation_segment_from_user_rel(stored);
-        let uid = if conv.is_empty() {
-            crate::session_user_env::current_session_user_id().unwrap_or_default()
-        } else {
-            session_user_id_for_conversation(&conv)?
-        };
-        if uid.is_empty() && conv.is_empty() {
-            log::warn!("media: user relative path has no session user");
-            anyhow::bail!("媒体路径缺少当前用户");
-        }
-        let users = crate::user_data_paths::users_root()?;
-        (
-            crate::user_data_paths::user_home_host(&users, &uid, &conv)?,
-            crate::user_data_paths::user_data_host(&users, &uid, &conv)?,
-        )
+        session_user_id_for_conversation(&conv)?
     };
+    if uid.is_empty() && conv.is_empty() {
+        log::warn!("media: user relative path has no session user");
+        anyhow::bail!("媒体路径缺少当前用户");
+    }
+    let users = crate::user_data_paths::users_root()?;
+    let (home, data) = (
+        crate::user_data_paths::user_home_host(&users, &uid, &conv)?,
+        crate::user_data_paths::user_data_host(&users, &uid, &conv)?,
+    );
     let root = match stored.root {
         crate::user_data_paths::UserRootKind::Home => &home,
         crate::user_data_paths::UserRootKind::Data => &data,
@@ -265,14 +262,32 @@ fn resolve_user_rel_host(stored: &crate::user_data_paths::UserRelPath) -> Result
 /// Stored keys join the session root. A path already inside the session is
 /// returned unchanged. A host path is translated into the session. Anything
 /// that does not map is refused, so a host absolute path is not shown.
+///
+/// 环境按**显式会话 id** 查（`env_for_conversation`）；调用方已经持有会话环境时用
+/// [`model_visible_path_in`]，不要再按 id 猜一次。
 pub fn model_visible_path(conversation_id: &str, raw: &str) -> Result<String> {
+    model_visible_path_in(None, conversation_id, raw)
+}
+
+/// [`model_visible_path`] 的显式环境版本。
+pub fn model_visible_path_in(
+    env: Option<&dyn crate::env::Environment>,
+    conversation_id: &str,
+    raw: &str,
+) -> Result<String> {
     let raw = raw.trim();
     if raw.is_empty() {
         anyhow::bail!("媒体路径为空");
     }
-    let env = crate::env::current_env()
-        .or_else(|| crate::env::session_env::env_for_conversation(conversation_id))
-        .context("媒体路径缺少当前用户的执行环境")?;
+    let owned;
+    let env = match env {
+        Some(env) => env,
+        None => {
+            owned = crate::env::session_env::env_for_conversation(conversation_id)
+                .context("媒体路径缺少当前用户的执行环境")?;
+            owned.as_ref()
+        }
+    };
     if env.is_denied() || env.path_map().is_host_passthrough() {
         log::warn!(
             "media: model path refused passthrough conversation={}",
@@ -327,24 +342,61 @@ pub fn model_visible_path(conversation_id: &str, raw: &str) -> Result<String> {
 }
 
 /// Path the model should see: the current session root plus the relative segment.
+///
+/// 会话环境按**相对路径里自带的会话 id** 查；调用方持有环境时用
+/// [`session_display_path_in`]。
 pub fn session_display_path(storage_rel_path: &str) -> Result<String> {
+    session_display_path_in(None, storage_rel_path)
+}
+
+/// [`session_display_path`] 的显式环境版本。
+pub fn session_display_path_in(
+    env: Option<&dyn crate::env::Environment>,
+    storage_rel_path: &str,
+) -> Result<String> {
     if crate::user_data_paths::is_host_absolute(storage_rel_path) {
         log::warn!("media: model path refused host absolute path");
         anyhow::bail!("宿主绝对路径不能打开");
     }
-    let session = crate::env::current_session().context("媒体路径缺少当前用户的执行环境")?;
+    let owned;
+    let env = match env {
+        Some(env) => env,
+        None => {
+            owned = session_env_for_storage_rel(storage_rel_path)
+                .context("媒体路径缺少当前用户的执行环境")?;
+            owned.as_ref()
+        }
+    };
     if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(storage_rel_path) {
         let root = match stored.root {
-            crate::user_data_paths::UserRootKind::Home => session.home_root(),
-            crate::user_data_paths::UserRootKind::Data => session.data_root(),
+            crate::user_data_paths::UserRootKind::Home => env.home_root(),
+            crate::user_data_paths::UserRootKind::Data => env.data_root(),
         };
         return Ok(root.join(&stored.rel).display().to_string());
     }
     let host = media_abs_path(storage_rel_path)?;
-    session
-        .path_map()
+    env.path_map()
         .to_agent(&host)
         .map(|path| path.display().to_string())
+}
+
+/// 媒体相对路径里编码的会话 id → 该会话的环境（只查缓存，不建沙箱）。
+fn session_env_for_storage_rel(storage_rel_path: &str) -> Option<Arc<dyn crate::env::Environment>> {
+    let conv = conversation_segment_from_storage_rel(storage_rel_path)?;
+    crate::env::session_env::env_for_conversation(&conv)
+}
+
+fn conversation_segment_from_storage_rel(storage_rel_path: &str) -> Option<String> {
+    if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(storage_rel_path) {
+        let conv = conversation_segment_from_user_rel(&stored);
+        if !conv.is_empty() {
+            return Some(conv);
+        }
+    }
+    parse_storage_rel(storage_rel_path)
+        .ok()
+        .map(|parsed| parsed.conversation_segment)
+        .filter(|conv| !conv.is_empty())
 }
 
 pub fn conversation_media_root() -> Result<PathBuf> {
@@ -724,7 +776,7 @@ pub fn read_chat_media_preview_in_env(
         anyhow::bail!("沙箱媒体只支持用户 data 卷路径，拒绝回落宿主");
     }
     let path = media_abs_path(storage_rel_path)?;
-    read_file_preview(&path)
+    read_file_preview(&path, env.as_ref())
 }
 
 /// 聊天附件下载 / 流式播放的字节来源。规则同 [`read_chat_media_preview_in_env`]。
@@ -852,7 +904,7 @@ pub fn read_media_ref_preview(media_ref: &str) -> Result<ChatMediaPreview> {
 
     let path = resolve_local_media_path(rel)?;
     assert_app_media_preview_allowed(&path)?;
-    read_file_preview(&path)
+    read_file_preview(&path, None)
 }
 
 /// 沙箱档位下媒体引用预览的整段读上限（32 MB，与工作区在线预览同一口径）。
@@ -964,16 +1016,23 @@ pub fn read_media_ref_preview_in_env(
     }
 }
 
-fn ensure_preview_stays_in_session(path: &Path) -> Result<()> {
-    let Some(session) = crate::env::current_session() else {
+fn ensure_preview_stays_in_session(
+    path: &Path,
+    env: Option<&dyn crate::env::Environment>,
+) -> Result<()> {
+    // 没有会话环境 = 这条路径本来就是宿主路径（Local 档位），不需要越界检查。
+    let Some(env) = env else {
         return Ok(());
     };
-    crate::media::media_ref::session_host_file(session.environment().as_ref(), path).map(|_| ())
+    crate::media::media_ref::session_host_file(env, path).map(|_| ())
 }
 
-fn read_file_preview(path: &Path) -> Result<ChatMediaPreview> {
+fn read_file_preview(
+    path: &Path,
+    env: Option<&std::sync::Arc<dyn crate::env::Environment>>,
+) -> Result<ChatMediaPreview> {
     assert_app_media_preview_allowed(path)?;
-    ensure_preview_stays_in_session(path)?;
+    ensure_preview_stays_in_session(path, env.map(|env| env.as_ref()))?;
     if let Some(wav_path) = wav_sibling_abs_path(path) {
         let bytes = fs::read(&wav_path)
             .with_context(|| format!("read persisted wav {}", wav_path.display()))?;
@@ -995,9 +1054,7 @@ fn read_file_preview(path: &Path) -> Result<ChatMediaPreview> {
         .unwrap_or("attachment")
         .to_string();
     let mime_type = mime_from_path(path);
-    let env = crate::env::current_session()
-        .map(|session| session.environment())
-        .unwrap_or_else(crate::env::process_io);
+    let env = env.cloned().unwrap_or_else(crate::env::process_io);
     finish_media_preview(bytes, &file_name, &mime_type, Some(path), &env)
 }
 

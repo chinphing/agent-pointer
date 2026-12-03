@@ -502,6 +502,21 @@ impl Environment for LocalEnv {
         std::fs::write(&path, data).with_context(|| format!("写入失败: {}", path.display()))
     }
 
+    /// 宿主复制保留权限位：随包技能里的脚本靠可执行位直接运行。
+    fn copy_file(&self, from: &Path, to: &Path) -> Result<()> {
+        let from = self.visible(from)?;
+        let to = self.visible(to)?;
+        if let Some(parent) = to.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("无法创建目录: {}", parent.display()))?;
+            }
+        }
+        std::fs::copy(&from, &to)
+            .with_context(|| format!("复制失败: {} -> {}", from.display(), to.display()))?;
+        Ok(())
+    }
+
     fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>> {
         let path = self.visible(path)?;
         let mut out = Vec::new();
@@ -545,6 +560,7 @@ impl Environment for LocalEnv {
             is_dir: effective.is_dir(),
             is_symlink,
             len: effective.len(),
+            modified: effective.modified().ok(),
         })
     }
 
@@ -619,6 +635,19 @@ impl Environment for LocalEnv {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(anyhow!("删除目录失败 {}: {e}", path.display())),
         }
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        let from = self.visible(from)?;
+        let to = self.visible(to)?;
+        if let Some(parent) = to.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("无法创建目录: {}", parent.display()))?;
+            }
+        }
+        std::fs::rename(&from, &to)
+            .with_context(|| format!("重命名失败: {} -> {}", from.display(), to.display()))
     }
 
     fn set_executable(&self, path: &Path) -> Result<()> {

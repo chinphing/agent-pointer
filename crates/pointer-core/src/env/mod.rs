@@ -293,6 +293,8 @@ pub struct FileMetadata {
     pub is_dir: bool,
     pub is_symlink: bool,
     pub len: u64,
+    /// 最后修改时间。环境拿不到时是 `None`（调用方按「未知」处理，不要当纪元）。
+    pub modified: Option<std::time::SystemTime>,
 }
 
 /// 目录遍历选项。
@@ -464,6 +466,12 @@ pub trait Environment: Send + Sync {
         self.read_file(path)
     }
     fn write_file(&self, path: &Path, data: &[u8]) -> Result<()>;
+
+    /// 复制单个文件。默认读 + 写；宿主实现保留权限位（脚本的可执行位不能丢）。
+    fn copy_file(&self, from: &Path, to: &Path) -> Result<()> {
+        let bytes = self.read_file(from)?;
+        self.write_file(to, &bytes)
+    }
     fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>>;
 
     /// 元数据。不存在 / 无权限时返回 `Err`。
@@ -494,6 +502,14 @@ pub trait Environment: Send + Sync {
 
     /// 递归删除目录（不存在视为成功）。
     fn remove_dir_all(&self, path: &Path) -> Result<()>;
+
+    /// 重命名 / 移动（同侧路径）。默认不支持：需要原子替换的调用方要求真实实现。
+    fn rename(&self, _from: &Path, _to: &Path) -> Result<()> {
+        Err(anyhow::anyhow!(
+            "当前执行环境（{:?}）不支持 rename",
+            self.kind()
+        ))
+    }
 
     /// 标记为可执行（unix 0o700；其他平台 no-op）。
     fn set_executable(&self, path: &Path) -> Result<()>;
@@ -630,6 +646,9 @@ impl Environment for DeniedEnv {
     fn remove_dir_all(&self, _path: &Path) -> Result<()> {
         Err(Self::deny("remove_dir_all"))
     }
+    fn rename(&self, _from: &Path, _to: &Path) -> Result<()> {
+        Err(Self::deny("rename"))
+    }
     fn set_executable(&self, _path: &Path) -> Result<()> {
         Err(Self::deny("set_executable"))
     }
@@ -760,6 +779,67 @@ pub fn process_io() -> Arc<dyn Environment> {
 /// 进程在宿主上打开伪终端时用的工作目录。不进入会话槽。
 pub fn process_io_at(root: &std::path::Path) -> Arc<dyn Environment> {
     host_env_at(root)
+}
+
+/// 按**路径侧**选环境（设计稿 4.2a）：guest 路径走会话环境，宿主专属路径走宿主。
+///
+/// 同一份内容在宿主和容器里各有一个路径，内容相同、路径不通用；拿 guest 路径去问
+/// 宿主文件系统（或反过来）必然失败。这里只看**路径落在哪一侧**，不看资源类型：
+/// 用户技能库 / 导入源在 guest 侧，app data / 安装目录 / 进程 home 在宿主侧。
+///
+/// 没有会话绑定：宿主侧照旧给宿主环境（Local 档位下两者是同一条路径），guest 侧在
+/// 非 Local 档位直接报错，不回落宿主。
+pub(crate) fn io_for_path(path: &Path) -> Result<Arc<dyn Environment>> {
+    if let Some(env) = session_io_env() {
+        if path_is_guest_side(env.as_ref(), path) {
+            return Ok(env);
+        }
+        if path_is_host_owned(path) || !deployment_is_remote().unwrap_or(true) {
+            return Ok(process_io());
+        }
+        anyhow::bail!(
+            "路径既不在会话环境内、也不在宿主资源内：{}（不猜测该用哪个环境）",
+            path.display()
+        )
+    }
+    if path_is_host_owned(path) {
+        return Ok(process_io());
+    }
+    match session_io(path, "文件操作")? {
+        SessionIo::Bound(env) => Ok(env),
+        SessionIo::Host => Ok(process_io()),
+    }
+}
+
+/// 路径是否落在会话环境这一侧（`home` / `data` / 路径表里的 guest 挂载点）。
+fn path_is_guest_side(env: &dyn Environment, path: &Path) -> bool {
+    if env.path_map().is_host_passthrough() {
+        return false;
+    }
+    if path.starts_with(env.home_root()) {
+        return true;
+    }
+    let data = env.data_root();
+    if !data.as_os_str().is_empty() && path.starts_with(data) {
+        return true;
+    }
+    env.path_map().contains_guest(path)
+}
+
+/// 路径是否落在宿主专属根下（app data / 安装目录 / 进程 home）。
+fn path_is_host_owned(path: &Path) -> bool {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(app) = crate::host::app_data() {
+        roots.push(app);
+    }
+    if let Ok(install) = crate::host::install() {
+        roots.push(install);
+    }
+    let home = process_io().home_root().to_path_buf();
+    if !home.as_os_str().is_empty() {
+        roots.push(home);
+    }
+    roots.iter().any(|root| path.starts_with(root))
 }
 
 fn session_io_env() -> Option<Arc<dyn Environment>> {
@@ -1199,6 +1279,141 @@ mod tests {
         SessionEnv::open_roots("test", dir, dir, dir).expect("session")
     }
 
+    /// 只实现「按路径表写宿主」的假环境：用来证明 guest 路径不会被当成宿主路径。
+    struct MappedWriteEnv {
+        map: PathMap,
+        home: PathBuf,
+        data: PathBuf,
+        workspace: PathBuf,
+    }
+
+    impl Environment for MappedWriteEnv {
+        fn kind(&self) -> EnvKind {
+            EnvKind::Headless
+        }
+        fn workspace_root(&self) -> &Path {
+            &self.workspace
+        }
+        fn skills_root(&self) -> &Path {
+            Path::new("/home/pointer/.pointer/skills")
+        }
+        fn home_root(&self) -> &Path {
+            &self.home
+        }
+        fn data_root(&self) -> &Path {
+            &self.data
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::headless()
+        }
+        fn path_map(&self) -> &PathMap {
+            &self.map
+        }
+        fn exec(&self, _argv: &[String], _opts: ExecOptions) -> Result<ExecOutput> {
+            anyhow::bail!("MappedWriteEnv: exec not used")
+        }
+        fn spawn(&self, _argv: &[String], _opts: SpawnOptions) -> Result<Box<dyn ChildHandle>> {
+            anyhow::bail!("MappedWriteEnv: spawn not used")
+        }
+        fn read_file(&self, _path: &Path) -> Result<Vec<u8>> {
+            anyhow::bail!("MappedWriteEnv: read_file not used")
+        }
+        fn write_file(&self, path: &Path, data: &[u8]) -> Result<()> {
+            let host = self.map.to_host(path)?;
+            if let Some(parent) = host.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&host, data)?;
+            Ok(())
+        }
+        fn list_dir(&self, _path: &Path) -> Result<Vec<DirEntry>> {
+            anyhow::bail!("MappedWriteEnv: list_dir not used")
+        }
+        fn metadata(&self, path: &Path) -> Result<FileMetadata> {
+            let host = self.map.to_host(path)?;
+            let meta = std::fs::symlink_metadata(&host)?;
+            Ok(FileMetadata {
+                is_file: meta.is_file(),
+                is_dir: meta.is_dir(),
+                is_symlink: meta.file_type().is_symlink(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        }
+        fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
+            Ok(path.to_path_buf())
+        }
+        fn create_dir_all(&self, path: &Path) -> Result<()> {
+            std::fs::create_dir_all(self.map.to_host(path)?)?;
+            Ok(())
+        }
+        fn read_to_string(&self, _path: &Path) -> Result<String> {
+            anyhow::bail!("MappedWriteEnv: read_to_string not used")
+        }
+        fn open_reader(&self, _path: &Path) -> Result<Box<dyn std::io::Read + Send>> {
+            anyhow::bail!("MappedWriteEnv: open_reader not used")
+        }
+        fn walk(&self, _root: &Path, _opts: WalkOptions) -> Result<Vec<WalkEntry>> {
+            anyhow::bail!("MappedWriteEnv: walk not used")
+        }
+        fn remove_file(&self, _path: &Path) -> Result<()> {
+            anyhow::bail!("MappedWriteEnv: remove_file not used")
+        }
+        fn remove_dir_all(&self, _path: &Path) -> Result<()> {
+            anyhow::bail!("MappedWriteEnv: remove_dir_all not used")
+        }
+        fn set_executable(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 按**路径侧**选环境：guest 路径走会话环境，宿主专属路径走进程环境（设计稿 4.2a）。
+    ///
+    /// 容器档位下 guest 路径（`/home/pointer/...`）在宿主上并不存在：写它必须经过
+    /// 会话环境，落到挂载表指向的宿主目录，而不是在宿主上凭空造 `/home/pointer`。
+    #[test]
+    fn io_for_path_routes_guest_paths_to_the_session_and_host_paths_to_the_process() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let host_home = tmp.path().join("home");
+        let host_data = tmp.path().join("data");
+        let host_ws = tmp.path().join("ws");
+        for dir in [&host_home, &host_data, &host_ws] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        let map = PathMap::new(vec![
+            Mount::new(&host_home, "/home/pointer", false),
+            Mount::new(&host_data, "/data", false),
+        ]);
+        let inner = Arc::new(MappedWriteEnv {
+            map,
+            home: PathBuf::from("/home/pointer"),
+            data: PathBuf::from("/data"),
+            workspace: host_ws,
+        });
+        let session = SessionEnv::wrap("io-for-path", "conv-io-path", inner).expect("session");
+        let _guard = EnvironmentGuard::enter(session);
+
+        let guest = Path::new("/home/pointer/.pointer/skills/user");
+        let io = io_for_path(guest).expect("guest path resolves");
+        assert!(
+            !Arc::ptr_eq(&io, &process_io()),
+            "guest 路径必须走会话环境，不能落到宿主"
+        );
+        io.create_dir_all(guest).expect("mkdir through env");
+        assert!(
+            host_home.join(".pointer/skills/user").is_dir(),
+            "guest 目录要落到挂载表指向的宿主目录"
+        );
+
+        // 宿主专属路径（app data）走进程环境。
+        let app = crate::host::app_data().expect("app data").join("io-for-path");
+        let host_io = io_for_path(&app).expect("host path resolves");
+        assert!(
+            Arc::ptr_eq(&host_io, &process_io()),
+            "宿主专属路径必须走进程环境"
+        );
+    }
+
     /// 档位配置解析失败不能被当成 `local`：远程部署下那会放开宿主执行。
     #[test]
     fn remote_tier_from_config_reports_config_failure_instead_of_local() {
@@ -1610,11 +1825,9 @@ mod tests {
         ("session_sandbox.rs", "host::app_data", "沙箱根目录", 5),
         ("shell_env.rs", "宿主登录 shell", "`/etc/shells` 与 `which` 探测宿主 shell", 3),
         ("skills/curator.rs", "host::skills_root", "技能库保洁扫描与元数据", 8),
-        ("skills/external.rs", "host::skills_root", "技能导入 / 同步 / 随包技能定位（`host::install`）", 34),
         ("skills/external_probe.rs", "host::user_home", "扫 `~/.claude` / `~/.codex` 技能源", 6),
         ("skills/mod.rs", "host::user_home", "`~/` 前缀展开成宿主主目录", 1),
         ("skills/org_sync.rs", "host::skills_root", "组织技能 / 插件同步（含 `host::plugins_root`）", 26),
-        ("skills/provenance.rs", "host::skills_root", "技能清单与使用记录", 9),
         ("skills/runtime_dirs.rs", "host::skills_root", "技能运行时目录暂存 / 恢复", 4),
         ("skills/shared_link.rs", "host::skills_root", "共享桶符号链接", 5),
         ("storage.rs", "host::app_data", "应用数据目录的推导与创建——`host::app_data()` 的实现来源", 27),
@@ -1636,7 +1849,6 @@ mod tests {
         ("workspace_service.rs", "host::user_home", "本地档位工作区策略的默认可写根（宿主主目录）", 7),
         ("worktree/git.rs", "Environment", "托管 worktree 的 git 读写；阶段 3 迁 Environment", 9),
         ("worktree/metadata.rs", "Environment::write", "`pointer-thread.json` 原子写用 `tempfile::NamedTempFile`；阶段 3 迁 Environment", 1),
-        ("worktree/mod.rs", "Environment::metadata", "托管 worktree 的 mtime 读取（设计稿附录 4.7）；阶段 3 迁 Environment", 1),
         ("worktree/session.rs", "host::user_home", "沙箱档位 worktree 根在用户数据树", 1),
     ];
 
@@ -2077,9 +2289,8 @@ mod tests {
     /// 阶段 2 审计结论：前三个子系统一处都没有（`ConversationStore::open(path)`、
     /// `TaskBoardSqlite::open(path)`、`init_runtime_logging(log_dir)` 都是路径入参，
     /// 由调用方给）；`media/store.rs` 的 5 处是**按会话**算路径（`model_visible_path` /
-    /// `session_display_path` / 预览守卫），属于设计稿 5.3 步骤 3.4（`media/` 收口，
-    /// 改 `&SessionCtx`）——在那里注入一个进程级环境是错的，那会把宿主路径视图塞进
-    /// 会话命名空间。所以这里冻结处数：多一处就红，迁走一处要同步改 `FROZEN`。
+    /// `session_display_path` / 预览守卫），阶段 3E 已改成显式参数（环境由调用方给，
+    /// 或按路径里自带的会话 id 显式查），因此这里全部冻结为 0：新增一处隐式查询就红。
     #[test]
     fn long_lived_subsystems_do_not_look_up_the_session_env() {
         const SUBSYSTEMS: &[&str] = &[
@@ -2089,11 +2300,11 @@ mod tests {
             "task_board/",
         ];
         // (模块路径, 冻结处数, 为什么还不能删)
-        const FROZEN: &[(&str, usize, &str)] = &[(
-            "media/store.rs",
-            5,
-            "按会话算路径（model_visible_path / session_display_path / 预览守卫），设计稿 5.3 步骤 3.4 改 &SessionCtx",
-        )];
+        //
+        // 阶段 3E：`media/store.rs` 的 5 处 per-call 会话作用域已改成显式参数
+        // （`model_visible_path_in` / `session_display_path_in` / 预览函数收 `Option<&dyn Environment>`），
+        // 冻结数归零——回退一处就红。
+        const FROZEN: &[(&str, usize, &str)] = &[];
         // 只认「隐式查环境」：线程局部绑定，以及按当前绑定的兜底。按 `conversation_id`
         // 的显式查询（`env_for_conversation`）不在内——那是调用方给了身份。
         const PATTERNS: &[&str] = &[

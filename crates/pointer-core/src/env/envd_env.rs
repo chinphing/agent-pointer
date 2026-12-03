@@ -764,7 +764,7 @@ impl Environment for EnvdEnv {
     fn metadata(&self, path: &Path) -> Result<FileMetadata> {
         self.ensure_guest_mapped(path)?;
         super::run_blocking(|| {
-            let script = format!("stat -c '%F|%s' -- {}", sh_quote(path));
+            let script = format!("stat -c '%F|%s|%Y' -- {}", sh_quote(path));
             let out = self.run_sh(&script)?;
             if !out.success() {
                 bail!(
@@ -775,7 +775,10 @@ impl Environment for EnvdEnv {
             }
             let text = out.stdout_str();
             let line = text.lines().next().unwrap_or("");
-            let (kind, len) = line.rsplit_once('|').ok_or_else(|| {
+            let mut parts = line.rsplitn(3, '|');
+            let mtime = parts.next().unwrap_or("").trim().parse::<u64>().ok();
+            let len = parts.next().unwrap_or("");
+            let kind = parts.next().ok_or_else(|| {
                 anyhow!("unexpected stat output for {}: {line}", path.display())
             })?;
             Ok(FileMetadata {
@@ -783,6 +786,9 @@ impl Environment for EnvdEnv {
                 is_dir: kind.starts_with("directory"),
                 is_symlink: kind.contains("symbolic link"),
                 len: len.trim().parse().unwrap_or(0),
+                modified: mtime.map(|secs| {
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+                }),
             })
         })
     }
@@ -927,6 +933,43 @@ impl Environment for EnvdEnv {
                 bail!(
                     "set_executable {} failed: {}",
                     path.display(),
+                    out.stderr_str().trim()
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        self.ensure_guest_mapped(from)?;
+        self.ensure_guest_mapped(to)?;
+        super::run_blocking(|| {
+            let script = format!("mkdir -p -- {} && mv -f -- {} {}", sh_quote(to.parent().unwrap_or(to)), sh_quote(from), sh_quote(to));
+            let out = self.run_sh(&script)?;
+            if !out.success() {
+                bail!(
+                    "rename {} -> {} failed: {}",
+                    from.display(),
+                    to.display(),
+                    out.stderr_str().trim()
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// 容器内复制保留权限位（技能脚本的可执行位不能丢）。
+    fn copy_file(&self, from: &Path, to: &Path) -> Result<()> {
+        self.ensure_guest_mapped(from)?;
+        self.ensure_guest_mapped(to)?;
+        super::run_blocking(|| {
+            let script = format!("mkdir -p -- {} && cp -p -- {} {}", sh_quote(to.parent().unwrap_or(to)), sh_quote(from), sh_quote(to));
+            let out = self.run_sh(&script)?;
+            if !out.success() {
+                bail!(
+                    "copy_file {} -> {} failed: {}",
+                    from.display(),
+                    to.display(),
                     out.stderr_str().trim()
                 );
             }

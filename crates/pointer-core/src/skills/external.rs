@@ -3,7 +3,6 @@ use crate::storage;
 use anyhow::{anyhow, Context, Result};
 use serde::{de, Deserialize, Deserializer};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use zip::ZipArchive;
@@ -48,8 +47,6 @@ pub fn pointer_home_dir() -> Result<PathBuf> {
     crate::storage::pointer_home_dir()
 }
 
-// 宿主访问例外：技能宿主根 `host::skills_root()` 推导（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Curator-managed skill library (`~/.pointer/skills`).
 ///
 /// `POINTER_SKILLS_DIR` 可显式覆盖（测试隔离 / 平台发布目录）。
@@ -58,27 +55,23 @@ pub fn pointer_skills_dir() -> Result<PathBuf> {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let dir = PathBuf::from(trimmed);
-            fs::create_dir_all(&dir)?;
+            crate::env::process_io().create_dir_all(&dir)?;
             return Ok(dir);
         }
     }
     let dir = pointer_home_dir()?.join("skills");
-    fs::create_dir_all(&dir)?;
+    crate::env::process_io().create_dir_all(&dir)?;
     Ok(dir)
 }
 
-// 宿主访问例外：技能宿主根 `host::skills_root()` 推导（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// System bundled skills (`{data_dir}/PointerApp/skills/`), immutable via manifest.
 pub fn system_skills_dir() -> Result<PathBuf> {
     let dir = storage::app_data_dir()?.join(LEGACY_SKILLS_DIR);
-    fs::create_dir_all(&dir)?;
+    crate::env::process_io().create_dir_all(&dir)?;
     migrate_system_skills_layout_if_needed()?;
     Ok(dir)
 }
 
-// 宿主访问例外：技能宿主根 `host::skills_root()` 推导（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// User-managed imports.
 ///
 /// With a bound user environment this is `{home}/.pointer/skills/user`.
@@ -86,14 +79,13 @@ pub fn system_skills_dir() -> Result<PathBuf> {
 pub fn skills_dir() -> Result<PathBuf> {
     if let Some(base) = session_skills_dir() {
         let dir = base.join("user");
-        fs::create_dir_all(&dir)?;
+        // guest 路径：容器档位下只有会话环境能建这个目录。
+        crate::env::io_for_path(&dir)?.create_dir_all(&dir)?;
         return Ok(dir);
     }
     pointer_skills_dir()
 }
 
-// 宿主访问例外：技能宿主根 `host::skills_root()` 推导（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Control-plane org-skill download cache (`{app_data}/org-skills/`).
 ///
 /// Session discovery uses [`session_org_skills_dir`] / `skill_roots` under the
@@ -101,7 +93,7 @@ pub fn skills_dir() -> Result<PathBuf> {
 /// the per-user `skills/org` copy.
 pub fn org_skills_cache_dir() -> Result<PathBuf> {
     let dir = storage::app_data_dir()?.join(ORG_SKILLS_CACHE_DIR);
-    fs::create_dir_all(&dir)?;
+    crate::env::process_io().create_dir_all(&dir)?;
     Ok(dir)
 }
 
@@ -147,12 +139,15 @@ pub fn is_system_skills_path(path: &Path) -> bool {
         .is_some_and(|root| is_under(path, &root))
 }
 
-// 宿主访问例外：技能根与目标的前缀判定（`host::skills_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// `path` 是否位于 `root` 之下（双方都做 canonicalize，容忍符号链接与相对路径）。
+///
+/// 两侧都是宿主路径（app data 下的共享技能桶 / 安装目录），所以走宿主环境。
 pub fn is_under(path: &Path, root: &Path) -> bool {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let io = crate::env::process_io();
+    let root = io.canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon = io
+        .canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf());
     canon.starts_with(&root)
 }
 
@@ -198,8 +193,6 @@ pub fn apply_skill_dir_env(env: &mut HashMap<String, String>) {
     }
 }
 
-// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Point Python bytecode away from read-only skill overlays (`system` / `org`).
 ///
 /// Without this, CPython tries to write `__pycache__` next to `.py` on :ro mounts
@@ -212,13 +205,12 @@ pub fn apply_python_cache_env(env: &mut HashMap<String, String>) {
         return;
     }
     let prefix = session.home_root().join(".cache").join("pycache");
-    if let Err(err) = crate::env::create_dir_all_in_session(&prefix) {
-        // Fall back to host create when session FS helpers are unavailable.
+    if let Err(err) = session.create_dir_all(&prefix) {
+        // 不回落宿主：容器档位下 `prefix` 是 guest 路径，宿主上建出来的是无关目录。
         log::debug!(
             "apply_python_cache_env: session mkdir {}: {err:#}",
             prefix.display()
         );
-        let _ = fs::create_dir_all(&prefix);
     }
     env.insert(
         "PYTHONPYCACHEPREFIX".into(),
@@ -239,11 +231,13 @@ fn session_skills_dir() -> Option<PathBuf> {
     }
 }
 
-// 宿主访问例外：`~/.agents/skills` 宿主技能源（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Codex / Agent standard user skill library (`~/.agents/skills`).
 pub fn home_agents_skills_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| agents_skills_dir_under(&home))
+    let home = crate::env::process_io().home_root().to_path_buf();
+    if home.as_os_str().is_empty() {
+        return None;
+    }
+    Some(agents_skills_dir_under(&home))
 }
 
 /// `~/.agents/skills` for an explicit home. Pure — no env read, so callers that
@@ -252,42 +246,41 @@ pub fn agents_skills_dir_under(home: &Path) -> PathBuf {
     home.join(AGENTS_SKILLS_DIR)
 }
 
-// 宿主访问例外：`~/.agents/skills` 归属判定（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// True when `path` is under `~/.agents/skills`.
+///
+/// 两侧都是宿主路径（进程 home 下的兼容技能源），所以走宿主环境。
 pub fn is_agents_skills_path(path: &Path) -> bool {
     let Some(root) = home_agents_skills_dir() else {
         return false;
     };
-    let root = root.canonicalize().unwrap_or(root);
-    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let io = crate::env::process_io();
+    let root = io.canonicalize(&root).unwrap_or(root);
+    let canon = io
+        .canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf());
     canon.starts_with(&root)
 }
 
-// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn migrate_system_skills_layout_if_needed() -> Result<()> {
+    let io = crate::env::process_io();
     let marker = storage::app_data_dir()?.join(".skills_system_layout_v2");
-    if marker.exists() {
+    if io.exists(&marker) {
         return Ok(());
     }
     let system = storage::app_data_dir()?.join(LEGACY_SKILLS_DIR);
-    if system.is_dir() {
-        for entry in fs::read_dir(&system)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_dir() || is_ignored_skill_dir(path.file_name()) {
+    if io.metadata(&system).map(|meta| meta.is_dir).unwrap_or(false) {
+        for entry in io.list_dir(&system)? {
+            if !entry.is_dir || is_ignored_skill_dir(Some(std::ffi::OsStr::new(&entry.name))) {
                 continue;
             }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
+            let path = entry.path;
+            let name = entry.name.as_str();
             if let Ok(hash) = super::provenance::skill_dir_hash(&path) {
                 let _ = super::provenance::upsert_bundled_manifest_entry(&system, name, &hash);
             }
         }
     }
-    fs::write(&marker, b"")?;
+    io.write_file(&marker, b"")?;
     Ok(())
 }
 
@@ -299,32 +292,31 @@ fn is_manifest_basename(name: &str) -> bool {
     name.eq_ignore_ascii_case("SKILL.md") || name.eq_ignore_ascii_case("skill.md")
 }
 
-// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Copy bundled skill directories into `{data_dir}/skills/` with `.bundled_manifest`.
+///
+/// 源（安装目录 / 随包 `skills/`）与目标（`{app_data}/skills`）都是宿主路径。
 pub fn sync_bundled_skill_dirs(sources: &[PathBuf]) -> Result<Vec<String>> {
     let target_root = system_skills_dir()?;
     let mut installed = Vec::new();
     let mut seen = HashSet::new();
 
     for source_root in sources {
-        if !source_root.exists() {
+        let source_io = crate::env::process_io();
+        if !source_io.exists(source_root) {
             continue;
         }
-        for entry in fs::read_dir(source_root)? {
-            let entry = entry?;
-            let source = entry.path();
-            if !source.is_dir() || is_ignored_skill_dir(source.file_name()) {
+        for entry in source_io.list_dir(source_root)? {
+            if !entry.is_dir || is_ignored_skill_dir(Some(std::ffi::OsStr::new(&entry.name))) {
                 continue;
             }
-            let Some(name) = source.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
+            let name = entry.name.as_str();
             if !seen.insert(name.to_string()) {
                 continue;
             }
-            let target = target_root.join(entry.file_name());
-            if target.exists() {
+            let source = entry.path;
+            let target = target_root.join(name);
+            let target_io = crate::env::io_for_path(&target)?;
+            if target_io.exists(&target) {
                 if let Ok(local_hash) = super::provenance::skill_dir_hash(&target) {
                     if let Some(origin) =
                         super::provenance::read_bundled_origin_hash(&target_root, name)
@@ -333,7 +325,7 @@ pub fn sync_bundled_skill_dirs(sources: &[PathBuf]) -> Result<Vec<String>> {
                             log::info!("bundled skill skipped (modified): {name}");
                             continue;
                         }
-                        fs::remove_dir_all(&target)?;
+                        target_io.remove_dir_all(&target)?;
                     } else {
                         continue;
                     }
@@ -355,8 +347,6 @@ pub fn sync_bundled_skill_dirs(sources: &[PathBuf]) -> Result<Vec<String>> {
 /// Deb / FHS install path for bundled skills (see `scripts/build-server-deb.mjs`).
 pub const DEB_SHARE_SKILLS_DIR: &str = "/usr/share/pointer-server/skills";
 
-// 宿主访问例外：随包技能源定位（`host::install()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Bundled skill source directories for pointer-server deploy.
 ///
 /// Search order:
@@ -365,17 +355,19 @@ pub const DEB_SHARE_SKILLS_DIR: &str = "/usr/share/pointer-server/skills";
 /// 3. `{exe_dir}/../../skills` (cargo `target/*/pointer-server` → repo `skills/`)
 /// 4. `{cwd}/skills`
 /// 5. `/usr/share/pointer-server/skills` (Linux `.deb` layout)
+///
+/// 全部是宿主路径（安装目录 / 进程 cwd），走宿主环境。
 pub fn resolve_deploy_bundled_skill_sources() -> Vec<PathBuf> {
     let mut sources = Vec::new();
     let mut seen = HashSet::new();
+    let io = crate::env::process_io();
 
     let mut push_dir = |path: PathBuf| {
-        if !path.is_dir() {
-            return;
-        }
-        let key = path.canonicalize().unwrap_or(path.clone());
-        if seen.insert(key) {
-            sources.push(path);
+        if io.metadata(&path).map(|meta| meta.is_dir).unwrap_or(false) {
+            let key = io.canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.insert(key) {
+                sources.push(path);
+            }
         }
     };
 
@@ -418,18 +410,21 @@ pub fn install_deploy_bundled_skills() -> Result<()> {
     Ok(())
 }
 
-// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+/// 递归复制目录树（源与目标同一侧：随包技能同步都是宿主路径）。
 fn copy_dir_recursive(source: &Path, target: &Path) -> Result<()> {
-    fs::create_dir_all(target)?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let source_path = entry.path();
-        let target_path = target.join(entry.file_name());
-        if source_path.is_dir() {
-            copy_dir_recursive(&source_path, &target_path)?;
-        } else if source_path.is_file() {
-            fs::copy(&source_path, &target_path)?;
+    let io = crate::env::io_for_path(target)?;
+    io.create_dir_all(target)?;
+    for entry in io.list_dir(source)? {
+        let target_path = target.join(&entry.name);
+        // 符号链接按目标类型处理（与 `Path::is_dir` / `Path::is_file` 一致）。
+        let is_dir = io
+            .metadata(&entry.path)
+            .map(|meta| meta.is_dir)
+            .unwrap_or(entry.is_dir);
+        if is_dir {
+            copy_dir_recursive(&entry.path, &target_path)?;
+        } else {
+            io.copy_file(&entry.path, &target_path)?;
         }
     }
     Ok(())
@@ -473,14 +468,16 @@ pub fn import_skill_path(source: &Path) -> Result<SkillImportResult> {
     import_skill_path_to(&skills_dir()?, source)
 }
 
-// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Same as [`import_skill_path`], into an explicit user-library root.
+///
+/// `root` 可能是 guest 侧用户技能库，也可能是宿主侧企业技能缓存；`source` 是用户给的
+/// 路径（容器档位下是 guest 路径）。两侧各按路径侧选环境。
 pub fn import_skill_path_to(root: &Path, source: &Path) -> Result<SkillImportResult> {
-    if !source.exists() {
-        return Err(anyhow!("路径不存在: {}", source.display()));
-    }
-    if source.is_file() {
+    let source_io = crate::env::io_for_path(source)?;
+    let meta = source_io
+        .metadata(source)
+        .map_err(|_| anyhow!("路径不存在: {}", source.display()))?;
+    if meta.is_file {
         return import_skill_zip_file_to(root, source);
     }
     import_skill_dir_to(root, source)
@@ -531,8 +528,6 @@ pub fn import_skill_zip(bytes: &[u8]) -> Result<SkillImportResult> {
     import_skill_zip_to(&skills_dir()?, bytes)
 }
 
-// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Same as [`import_skill_zip`], into an explicit user-library root.
 pub fn import_skill_zip_to(root: &Path, bytes: &[u8]) -> Result<SkillImportResult> {
     if bytes.len() > MAX_ZIP_SIZE {
@@ -544,13 +539,15 @@ pub fn import_skill_zip_to(root: &Path, bytes: &[u8]) -> Result<SkillImportResul
 
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
-        if file.is_dir() || file.size() > MAX_ENTRY_SIZE {
-            continue;
-        }
         // zip 9 起 name() 返回 Result<Cow<str>, ZipError>；名字读不出来的条目直接跳过
         let Ok(entry_name) = file.name() else {
             continue;
         };
+        // 目录条目按名字尾部的 `/` 判定（`ZipFile::is_dir` 也是这个语义），
+        // 不走 `Path::is_dir`：那问的是宿主文件系统。
+        if entry_name.ends_with('/') || file.size() > MAX_ENTRY_SIZE {
+            continue;
+        }
         let name = normalize_zip_entry_path(&entry_name);
         if is_manifest_path(&name) {
             let mut raw = String::new();
@@ -589,16 +586,17 @@ pub fn import_skill_zip_to(root: &Path, bytes: &[u8]) -> Result<SkillImportResul
         }
 
         let target = root.join(manifest.name.trim());
+        let target_io = crate::env::io_for_path(&target)?;
         let extract_result = super::runtime_dirs::with_preserved_skill_runtime_dirs(&target, || {
-            if target.exists() {
+            if target_io.exists(&target) {
                 log::info!(
                     "skill_import: replacing existing user-library skill {}",
                     target.display()
                 );
-                fs::remove_dir_all(&target)?;
+                target_io.remove_dir_all(&target)?;
             }
-            fs::create_dir_all(&target)?;
-            extract_skill_dir(&mut archive, &base, &target)?;
+            target_io.create_dir_all(&target)?;
+            extract_skill_dir(&mut archive, &base, &target, target_io.as_ref())?;
             Ok(())
         });
         match extract_result.and_then(|_| manifest_to_skill(manifest, &target)) {
@@ -607,7 +605,7 @@ pub fn import_skill_zip_to(root: &Path, bytes: &[u8]) -> Result<SkillImportResul
                 imported.push(skill);
             }
             Err(err) => {
-                let _ = fs::remove_dir_all(&target);
+                let _ = target_io.remove_dir_all(&target);
                 skipped.push(err.to_string());
             }
         }
@@ -616,8 +614,6 @@ pub fn import_skill_zip_to(root: &Path, bytes: &[u8]) -> Result<SkillImportResul
     Ok(SkillImportResult { imported, skipped })
 }
 
-// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 把 zip 解到指定根目录（企业技能下发用），返回 `(目录名, 路径)`。
 ///
 /// 与 [`import_skill_zip`] 的差别：不写用户库、不标记 agent 创建、不静默跳过。
@@ -631,13 +627,15 @@ pub fn import_skill_zip_into(root: &Path, bytes: &[u8]) -> Result<(String, PathB
     let mut manifests = Vec::new();
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
-        if file.is_dir() || file.size() > MAX_ENTRY_SIZE {
-            continue;
-        }
         // zip 9 起 name() 返回 Result<Cow<str>, ZipError>；名字读不出来的条目直接跳过
         let Ok(entry_name) = file.name() else {
             continue;
         };
+        // 目录条目按名字尾部的 `/` 判定（`ZipFile::is_dir` 也是这个语义），
+        // 不走 `Path::is_dir`：那问的是宿主文件系统。
+        if entry_name.ends_with('/') || file.size() > MAX_ENTRY_SIZE {
+            continue;
+        }
         let name = normalize_zip_entry_path(&entry_name);
         if is_manifest_path(&name) {
             let mut raw = String::new();
@@ -663,19 +661,18 @@ pub fn import_skill_zip_into(root: &Path, bytes: &[u8]) -> Result<(String, PathB
     // 允许两种布局：`SKILL.md` 在根（base 为空）或 `xxx/SKILL.md`（base 为 xxx）。
     let dir_name = manifest.name.trim().to_string();
     let target = root.join(&dir_name);
+    let target_io = crate::env::io_for_path(&target)?;
     super::runtime_dirs::with_preserved_skill_runtime_dirs(&target, || {
-        if target.exists() {
-            fs::remove_dir_all(&target)?;
+        if target_io.exists(&target) {
+            target_io.remove_dir_all(&target)?;
         }
-        fs::create_dir_all(&target)?;
-        extract_skill_dir(&mut archive, &base, &target)?;
+        target_io.create_dir_all(&target)?;
+        extract_skill_dir(&mut archive, &base, &target, target_io.as_ref())?;
         Ok(())
     })?;
     Ok((dir_name, target))
 }
 
-// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn import_skill_zip_file_to(root: &Path, path: &Path) -> Result<SkillImportResult> {
     if !is_zip_file(path) {
         return Err(anyhow!(
@@ -683,20 +680,21 @@ fn import_skill_zip_file_to(root: &Path, path: &Path) -> Result<SkillImportResul
             path.display()
         ));
     }
-    let bytes = fs::read(path).with_context(|| format!("无法读取文件: {}", path.display()))?;
+    let bytes = crate::env::io_for_path(path)?
+        .read_file(path)
+        .with_context(|| format!("无法读取文件: {}", path.display()))?;
     import_skill_zip_to(root, &bytes)
 }
 
-// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn import_skill_dir_to(root: &Path, source: &Path) -> Result<SkillImportResult> {
     let mut imported = Vec::new();
     let mut skipped = Vec::new();
     let mut seen = HashSet::new();
 
+    let source_io = crate::env::io_for_path(source)?;
     for skill_dir in discover_skill_dirs(source) {
-        let key = skill_dir
-            .canonicalize()
+        let key = source_io
+            .canonicalize(&skill_dir)
             .unwrap_or_else(|_| skill_dir.clone())
             .to_string_lossy()
             .to_string();
@@ -717,24 +715,32 @@ fn import_skill_dir_to(root: &Path, source: &Path) -> Result<SkillImportResult> 
     Ok(SkillImportResult { imported, skipped })
 }
 
-// 宿主访问例外：技能库目录遍历（`host::skills_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+/// 扫描导入源里的技能目录（`root` 是用户给的路径，容器档位下是 guest 路径）。
 fn discover_skill_dirs(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if manifest_path_in_dir(root).is_some() {
         out.push(root.to_path_buf());
         return out;
     }
-    for entry in walkdir::WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .flatten()
-    {
-        let path = entry.path();
-        if !path.is_file() || !is_manifest_file(path) {
+    let Ok(io) = crate::env::io_for_path(root) else {
+        log::warn!("skill import: no environment for {}", root.display());
+        return out;
+    };
+    let opts = crate::env::WalkOptions::new(64)
+        .with_hidden(true)
+        .with_git_metadata(false);
+    let entries = match io.walk(root, opts) {
+        Ok(entries) => entries,
+        Err(error) => {
+            log::warn!("skill import: walk {} failed: {error:#}", root.display());
+            return out;
+        }
+    };
+    for entry in entries {
+        if entry.is_dir || !is_manifest_file(&entry.path) {
             continue;
         }
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = entry.path.parent() {
             out.push(parent.to_path_buf());
         }
     }
@@ -760,8 +766,6 @@ pub fn install_skill_dir_to(root: &Path, source: &Path) -> Result<SkillDef> {
     install_skill_dir_internal(root, source, None)
 }
 
-// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn install_skill_dir_internal(
     root: &Path,
     source: &Path,
@@ -769,11 +773,15 @@ fn install_skill_dir_internal(
 ) -> Result<SkillDef> {
     let preview = load_skill_from_dir(source)?;
     let target = root.join(&preview.id);
-    let source_canon = source
-        .canonicalize()
+    let source_io = crate::env::io_for_path(source)?;
+    let target_io = crate::env::io_for_path(&target)?;
+    let source_canon = source_io
+        .canonicalize(source)
         .unwrap_or_else(|_| source.to_path_buf());
-    if target.exists() {
-        let target_canon = target.canonicalize().unwrap_or_else(|_| target.clone());
+    if target_io.exists(&target) {
+        let target_canon = target_io
+            .canonicalize(&target)
+            .unwrap_or_else(|_| target.clone());
         if source_canon == target_canon {
             log::info!(
                 "skill_import: path already installed at {}",
@@ -783,10 +791,10 @@ fn install_skill_dir_internal(
         }
     }
     super::runtime_dirs::with_preserved_skill_runtime_dirs(&target, || {
-        if target.exists() {
-            fs::remove_dir_all(&target)?;
+        if target_io.exists(&target) {
+            target_io.remove_dir_all(&target)?;
         }
-        fs::create_dir_all(&target.parent().unwrap_or(&target))?;
+        target_io.create_dir_all(target.parent().unwrap_or(&target))?;
         copy_dir_all(source, &target)?;
         Ok(())
     })?;
@@ -795,29 +803,35 @@ fn install_skill_dir_internal(
     Ok(skill)
 }
 
-// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+/// 整目录复制（源与目标各自按路径侧选环境：导入源在 guest 侧，目标在用户库）。
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in walkdir::WalkDir::new(src) {
-        let entry = entry?;
-        let path = entry.path();
-        let rel = path.strip_prefix(src)?;
+    let src_io = crate::env::io_for_path(src)?;
+    let dst_io = crate::env::io_for_path(dst)?;
+    dst_io.create_dir_all(dst)?;
+    let opts = crate::env::WalkOptions::new(64)
+        .with_hidden(true)
+        .with_git_metadata(false);
+    for entry in src_io.walk(src, opts)? {
+        let rel = entry
+            .path
+            .strip_prefix(src)
+            .unwrap_or(&entry.path)
+            .to_path_buf();
         if rel.as_os_str().is_empty() {
             continue;
         }
         // Do not copy a source .venv into the install tree (host paths are not portable).
-        if super::runtime_dirs::path_starts_with_skill_runtime_dir(rel) {
+        if super::runtime_dirs::path_starts_with_skill_runtime_dir(&rel) {
             continue;
         }
-        let target = dst.join(rel);
-        if entry.file_type().is_dir() {
-            fs::create_dir_all(&target)?;
+        let target = dst.join(&rel);
+        if entry.is_dir {
+            dst_io.create_dir_all(&target)?;
         } else {
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+                dst_io.create_dir_all(parent)?;
             }
-            fs::copy(path, &target)?;
+            dst_io.copy_file(&entry.path, &target)?;
         }
     }
     Ok(())
@@ -927,12 +941,11 @@ pub fn read_skill_instructions_from_dir(dir: &Path) -> Result<(String, String)> 
     Ok((manifest.name, manifest.body))
 }
 
-// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn extract_skill_dir<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     base: &Path,
     target: &Path,
+    io: &dyn crate::env::Environment,
 ) -> Result<()> {
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
@@ -958,17 +971,19 @@ fn extract_skill_dir<R: Read + std::io::Seek>(
         }
         let out_path = safe_join(target, &rel)?;
 
-        if file.is_dir() {
-            fs::create_dir_all(&out_path)?;
+        // 目录条目按名字尾部的 `/` 判定，不走 `Path::is_dir`（那问的是宿主）。
+        if name.ends_with('/') {
+            io.create_dir_all(&out_path)?;
         } else {
             if file.size() > MAX_ENTRY_SIZE {
                 return Err(anyhow!("zip 条目过大: {}", normalize_zip_entry_path(name)));
             }
             if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)?;
+                io.create_dir_all(parent)?;
             }
-            let mut out = fs::File::create(&out_path)?;
-            std::io::copy(&mut file, &mut out)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            io.write_file(&out_path, &bytes)?;
         }
     }
     Ok(())
@@ -1414,6 +1429,39 @@ mod tests {
         assert!(target.join("assets/icon.svg").is_file());
         let script = fs::read_to_string(target.join("scripts/helper.py")).unwrap();
         assert!(script.contains("print('hi')"));
+    }
+
+    /// 容器档位症状：导入「成功」但技能不出现。
+    ///
+    /// 有会话环境时用户库是 `{home}/.pointer/skills/user`（guest 路径），
+    /// 导入必须写进会话环境，且发现链（`skill_roots`）能看到同一份。
+    #[test]
+    fn import_skill_zip_writes_into_the_session_user_library() {
+        let home = tempfile::tempdir().expect("home");
+        let (env, user) = crate::test_support::bind_user_home("skill-import-session", home.path());
+        let zip_bytes = zip_skill_bytes("session-pack", "Body", &[("note.txt", b"hi")]);
+
+        let result = import_skill_zip(&zip_bytes).expect("import into session library");
+        assert_eq!(result.imported.len(), 1, "{:?}", result.skipped);
+
+        let target = home.path().join(".pointer/skills/user/session-pack");
+        assert!(target.join("SKILL.md").is_file(), "{}", target.display());
+        assert!(target.join("note.txt").is_file(), "{}", target.display());
+
+        // 发现链读同一份：容器档位下「导入成功但技能不出现」就是这两步不同源。
+        let roots = skill_roots().expect("skill roots");
+        assert!(
+            roots.iter().any(|root| root.ends_with(".pointer/skills/user")),
+            "roots: {roots:?}"
+        );
+        let found = load_external_skills_from(&roots).expect("scan session library");
+        assert!(
+            found.iter().any(|skill| skill.id == "session-pack"),
+            "found: {:?}",
+            found.iter().map(|s| s.id.as_str()).collect::<Vec<_>>()
+        );
+        drop(env);
+        drop(user);
     }
 
     #[test]

@@ -379,6 +379,7 @@ mod tests {
                 is_dir: meta.is_dir(),
                 is_symlink: meta.file_type().is_symlink(),
                 len: meta.len(),
+                modified: meta.modified().ok(),
             })
         }
         fn canonicalize(&self, path: &Path) -> Result<PathBuf> {

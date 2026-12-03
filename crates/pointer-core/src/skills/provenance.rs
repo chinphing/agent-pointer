@@ -1,11 +1,10 @@
 //! Skill provenance and mutation policy (Hermes-aligned).
 
-use super::external::{manifest_path_in_dir, pointer_skills_dir, system_skills_dir};
+use super::external::{manifest_path_in_dir, system_skills_dir};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 const BUNDLED_MANIFEST: &str = ".bundled_manifest";
@@ -50,24 +49,23 @@ struct UsageStore {
     skills: HashMap<String, UsageRecord>,
 }
 
-// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn skill_dir_hash(skill_dir: &Path) -> Result<String> {
     let manifest = manifest_path_in_dir(skill_dir)
         .ok_or_else(|| anyhow!("missing SKILL.md in {}", skill_dir.display()))?;
-    let bytes = fs::read(&manifest)?;
+    let bytes = crate::env::io_for_path(&manifest)?.read_file(&manifest)?;
     let digest = Sha256::digest(bytes);
     Ok(format!("{:x}", digest))
 }
 
-// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn read_bundled_manifest_names(root: &Path) -> HashSet<String> {
     let path = root.join(BUNDLED_MANIFEST);
-    if !path.exists() {
+    let Ok(io) = crate::env::io_for_path(&path) else {
+        return HashSet::new();
+    };
+    if !io.exists(&path) {
         return HashSet::new();
     }
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(raw) = io.read_to_string(&path) else {
         return HashSet::new();
     };
     raw.lines()
@@ -81,11 +79,12 @@ pub fn read_bundled_manifest_names(root: &Path) -> HashSet<String> {
         .collect()
 }
 
-// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn read_bundled_origin_hash(root: &Path, skill_id: &str) -> Option<String> {
     let path = root.join(BUNDLED_MANIFEST);
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = crate::env::io_for_path(&path)
+        .ok()?
+        .read_to_string(&path)
+        .ok()?;
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -100,12 +99,11 @@ pub fn read_bundled_origin_hash(root: &Path, skill_id: &str) -> Option<String> {
     None
 }
 
-// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn upsert_bundled_manifest_entry(root: &Path, skill_id: &str, hash: &str) -> Result<()> {
     let path = root.join(BUNDLED_MANIFEST);
-    let mut lines: Vec<String> = if path.exists() {
-        fs::read_to_string(&path)?
+    let io = crate::env::io_for_path(&path)?;
+    let mut lines: Vec<String> = if io.exists(&path) {
+        io.read_to_string(&path)?
             .lines()
             .map(str::to_string)
             .collect()
@@ -140,21 +138,22 @@ pub fn upsert_bundled_manifest_entry(root: &Path, skill_id: &str, hash: &str) ->
     Ok(())
 }
 
-// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let io = crate::env::io_for_path(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("invalid path: {}", path.display()))?;
-    fs::create_dir_all(parent)?;
+    io.create_dir_all(parent)?;
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+    io.write_file(&tmp, bytes)?;
+    io.rename(&tmp, path)?;
     Ok(())
 }
 
 fn usage_path() -> Result<PathBuf> {
-    Ok(pointer_skills_dir()?.join(USAGE_JSON))
+    // 使用记录跟着**用户技能库**走：导入写的是 `skills_dir()`，读也必须读同一份，
+    // 否则容器 / 多用户档位下用户 pin 与 agent-created 标记永远读不到。
+    Ok(super::external::skills_dir()?.join(USAGE_JSON))
 }
 
 /// Usage store for an explicit skills root — the same directory imports write
@@ -170,13 +169,14 @@ fn load_usage() -> UsageStore {
     load_usage_at_path(&path)
 }
 
-// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn load_usage_at_path(path: &Path) -> UsageStore {
-    if !path.exists() {
+    let Ok(io) = crate::env::io_for_path(path) else {
+        return UsageStore::default();
+    };
+    if !io.exists(path) {
         return UsageStore::default();
     }
-    fs::read_to_string(path)
+    io.read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
@@ -186,12 +186,14 @@ fn save_usage(store: &UsageStore) -> Result<()> {
     save_usage_at_path(&usage_path()?, store)
 }
 
-// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn save_usage_at_path(path: &Path, store: &UsageStore) -> Result<()> {
+    let io = crate::env::io_for_path(path)?;
+    if let Some(parent) = path.parent() {
+        io.create_dir_all(parent)?;
+    }
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(store)?)?;
-    fs::rename(&tmp, path)?;
+    io.write_file(&tmp, serde_json::to_string_pretty(store)?.as_bytes())?;
+    io.rename(&tmp, path)?;
     Ok(())
 }
 
@@ -223,15 +225,15 @@ fn mark_in_store(store: &mut UsageStore, skill_id: &str, imported_from: Option<&
     }
 }
 
-// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 从 origin manifest 里删掉一条（技能下架时用）。
 pub fn remove_manifest_entry(root: &Path, skill_id: &str) -> Result<()> {
     let path = root.join(BUNDLED_MANIFEST);
-    if !path.exists() {
+    let io = crate::env::io_for_path(&path)?;
+    if !io.exists(&path) {
         return Ok(());
     }
-    let kept: Vec<String> = fs::read_to_string(&path)?
+    let kept: Vec<String> = io
+        .read_to_string(&path)?
         .lines()
         .filter(|line| {
             let trimmed = line.trim();
@@ -243,7 +245,7 @@ pub fn remove_manifest_entry(root: &Path, skill_id: &str) -> Result<()> {
         .map(str::to_string)
         .collect();
     if kept.iter().all(|line| line.trim().is_empty()) {
-        let _ = fs::remove_file(&path);
+        let _ = io.remove_file(&path);
         return Ok(());
     }
     let mut body = kept.join("\n");
@@ -263,8 +265,6 @@ pub fn is_system_bundled(skill_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn is_agent_created(skill_id: &str) -> bool {
     if is_system_bundled(skill_id) {
         return false;
@@ -274,10 +274,14 @@ pub fn is_agent_created(skill_id: &str) -> bool {
         return true;
     }
     // Under user dir and not in bundled manifest => treat as user/agent skill.
-    pointer_skills_dir()
+    let Ok(root) = super::external::skills_dir() else {
+        return false;
+    };
+    let dir = root.join(skill_id);
+    crate::env::io_for_path(&dir)
         .ok()
-        .map(|root| root.join(skill_id).is_dir())
-        .unwrap_or(false)
+        .and_then(|io| io.metadata(&dir).ok())
+        .is_some_and(|meta| meta.is_dir)
 }
 
 pub fn is_curation_eligible(skill_id: &str) -> bool {
@@ -311,12 +315,11 @@ pub fn external_probe_marker_path() -> Result<PathBuf> {
     Ok(super::external::pointer_home_dir()?.join(EXTERNAL_PROBE_MARKER))
 }
 
-// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn should_prompt_external_import() -> bool {
     external_probe_marker_path()
         .ok()
-        .is_some_and(|p| !p.exists())
+        .and_then(|p| crate::env::io_for_path(&p).ok().map(|io| !io.exists(&p)))
+        .unwrap_or(false)
 }
 
 pub fn mark_external_import_prompt_done() -> Result<()> {
@@ -361,5 +364,22 @@ mod tests {
             read_bundled_origin_hash(root, "alpha").as_deref(),
             Some("hash1")
         );
+    }
+
+    /// 使用记录跟着**用户技能库**走：导入写进去的那份，`is_agent_created` 必须读得到。
+    ///
+    /// 以前读的是进程 `~/.pointer/skills/.usage.json`，而导入写的是会话用户库——
+    /// 容器 / 多用户档位下「agent 创建」标记永远读不到（用户 pin 同样丢）。
+    #[test]
+    fn usage_record_lives_in_the_session_user_library() {
+        let home = tempfile::TempDir::new().unwrap();
+        let (env, user) =
+            crate::test_support::bind_user_home("provenance-session-user", home.path());
+        mark_agent_created("session-usage-skill", Some("zip"));
+        let usage = home.path().join(".pointer/skills/user/.usage.json");
+        assert!(usage.is_file(), "{}", usage.display());
+        assert!(is_agent_created("session-usage-skill"));
+        drop(env);
+        drop(user);
     }
 }

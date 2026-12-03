@@ -124,14 +124,20 @@ fn attachment_abs_path(att: &MediaAttachment) -> Option<PathBuf> {
 /// A stored attachment is the current session root plus the relative segment.
 /// The host file location stays on `local_abs_path` for server IO and is not
 /// copied into the message. Without a session, the marker is omitted.
-pub fn media_marker_path_for_attachment(att: &MediaAttachment) -> Option<String> {
+///
+/// `env` 是**这一次调用**的会话环境（回合边界显式给出）；为 `None` 时按存储相对
+/// 路径里的会话 id 查一次。没有会话就不写 marker，不拿宿主路径冒充会话路径。
+pub fn media_marker_path_for_attachment(
+    att: &MediaAttachment,
+    env: Option<&dyn crate::env::Environment>,
+) -> Option<String> {
     if let Some(rel) = att
         .storage_rel_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        match crate::media::store::session_display_path(rel) {
+        match crate::media::store::session_display_path_in(env, rel) {
             Ok(path) => {
                 log::info!(
                     "media marker: session path attachment={} path={path}",
@@ -151,7 +157,7 @@ pub fn media_marker_path_for_attachment(att: &MediaAttachment) -> Option<String>
     let Some(abs) = attachment_abs_path(att) else {
         return None;
     };
-    match crate::media::store::model_visible_path("", &abs.display().to_string()) {
+    match crate::media::store::model_visible_path_in(env, "", &abs.display().to_string()) {
         Ok(path) => {
             log::info!(
                 "media marker: session path attachment={} path={path}",
@@ -170,14 +176,17 @@ pub fn media_marker_path_for_attachment(att: &MediaAttachment) -> Option<String>
 }
 
 /// Build `MEDIA:…?attachmentId=` lines for user-upload attachments.
-pub fn format_media_markers_for_attachments(attachments: &[MediaAttachment]) -> String {
+pub fn format_media_markers_for_attachments(
+    attachments: &[MediaAttachment],
+    env: Option<&dyn crate::env::Environment>,
+) -> String {
     let mut lines = Vec::new();
     for att in attachments {
         let id = att.id.trim();
         if id.is_empty() {
             continue;
         }
-        let Some(path) = media_marker_path_for_attachment(att) else {
+        let Some(path) = media_marker_path_for_attachment(att, env) else {
             continue;
         };
         lines.push(format_media_marker(&path, id));
@@ -186,7 +195,11 @@ pub fn format_media_markers_for_attachments(attachments: &[MediaAttachment]) -> 
 }
 
 /// Ensure user `content` includes MEDIA markers for each attachment (idempotent by id).
-pub fn ensure_user_content_media_markers(content: &str, attachments: &[MediaAttachment]) -> String {
+pub fn ensure_user_content_media_markers(
+    content: &str,
+    attachments: &[MediaAttachment],
+    env: Option<&dyn crate::env::Environment>,
+) -> String {
     if attachments.is_empty() {
         return content.to_string();
     }
@@ -203,7 +216,7 @@ pub fn ensure_user_content_media_markers(content: &str, attachments: &[MediaAtta
         if id.is_empty() || existing_ids.contains(id) {
             continue;
         }
-        let Some(path) = media_marker_path_for_attachment(att) else {
+        let Some(path) = media_marker_path_for_attachment(att, env) else {
             continue;
         };
         extra.push(format_media_marker(&path, id));
@@ -223,6 +236,7 @@ pub fn ensure_user_content_media_markers(content: &str, attachments: &[MediaAtta
 pub fn rewrite_media_markers_with_attachment_ids(
     content: &str,
     attachments: &[MediaAttachment],
+    env: Option<&dyn crate::env::Environment>,
 ) -> String {
     if attachments.is_empty() {
         return content.to_string();
@@ -271,7 +285,7 @@ pub fn rewrite_media_markers_with_attachment_ids(
             out_lines.push(line.to_string());
             continue;
         };
-        let path = media_marker_path_for_attachment(att)
+        let path = media_marker_path_for_attachment(att, env)
             .unwrap_or_else(|| media_marker_path_for_file(Path::new(&path_part), root.as_deref()));
         out_lines.push(format_media_marker(&path, att.id.trim()));
     }
@@ -309,7 +323,7 @@ mod tests {
             oss_object_key: None,
         };
         // No resolvable file → no marker appended.
-        let out = ensure_user_content_media_markers("hello", &[att]);
+        let out = ensure_user_content_media_markers("hello", &[att], None);
         assert_eq!(out, "hello");
     }
 
@@ -342,7 +356,7 @@ mod tests {
         let content = format!(
             "| 生成时间 | 交付时间 |\n| --- | --- |\n最终版就是下面这份 ——\n\nMEDIA:{path}"
         );
-        let out = rewrite_media_markers_with_attachment_ids(&content, &[att]);
+        let out = rewrite_media_markers_with_attachment_ids(&content, &[att], None);
         assert!(out.contains("attachmentId=9f2f0b9a8b7c"));
         assert!(out.contains("| 生成时间 |"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -367,25 +381,25 @@ mod tests {
     #[test]
     fn stored_attachment_marker_uses_session_root_not_host_path() {
         let tmp = tempfile::tempdir().expect("tmp");
-        let _session = crate::env::EnvironmentGuard::enter(
-            crate::env::SessionEnv::open_roots("marker-local", tmp.path(), tmp.path(), tmp.path())
-                .expect("session"),
-        );
+        // 会话环境按路径里自带的会话 id 查（阶段 3E 起不再问线程绑定）。
+        crate::env::session_env::remember_local_for_test("conv-marker-local", tmp.path());
         let att = attachment(
-            Some("data:attachments/conv/b172aa7ed528_note.txt"),
+            Some("data:attachments/conv-marker-local/b172aa7ed528_note.txt"),
             Some("/etc/passwd"),
         );
-        let out = ensure_user_content_media_markers("请看附件", &[att]);
-        let want = crate::env::current_session()
-            .expect("session")
-            .data_root()
-            .join("attachments/conv/b172aa7ed528_note.txt");
+        let out = ensure_user_content_media_markers("请看附件", &[att], None);
+        let want = tmp
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| tmp.path().to_path_buf())
+            .join("attachments/conv-marker-local/b172aa7ed528_note.txt");
         assert!(
             out.contains(&want.display().to_string()),
             "{out} missing {}",
             want.display()
         );
         assert!(!out.contains("/etc/passwd"), "{out}");
+        crate::env::session_env::release("conv-marker-local");
     }
 
     #[test]
@@ -393,21 +407,23 @@ mod tests {
         let inner = std::sync::Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
             "marker-docker",
         ));
-        let session =
-            crate::env::SessionEnv::wrap("local-admin", "conv", inner).expect("docker session");
-        let _guard = crate::env::EnvironmentGuard::enter(session);
+        crate::env::session_env::remember_env_for_test(
+            "conv-marker-docker",
+            inner.clone() as std::sync::Arc<dyn crate::env::Environment>,
+        );
         let att = attachment(
-            Some("data:attachments/conv/b172aa7ed528_note.txt"),
+            Some("data:attachments/conv-marker-docker/b172aa7ed528_note.txt"),
             Some("/private/tmp/pointer-chat-verify/docker-data/users/u/data/note.txt"),
         );
-        let out = ensure_user_content_media_markers("请看附件", &[att]);
+        let out = ensure_user_content_media_markers("请看附件", &[att], None);
         assert!(
             out.contains(
-                "MEDIA:/data/attachments/conv/b172aa7ed528_note.txt?attachmentId=b172aa7ed528"
+                "MEDIA:/data/attachments/conv-marker-docker/b172aa7ed528_note.txt?attachmentId=b172aa7ed528"
             ),
             "{out}"
         );
         assert!(!out.contains("pointer-chat-verify"), "{out}");
+        crate::env::session_env::release("conv-marker-docker");
     }
 
     #[test]
@@ -416,7 +432,7 @@ mod tests {
             Some("data:attachments/conv/b172aa7ed528_note.txt"),
             Some("/etc/passwd"),
         );
-        let out = ensure_user_content_media_markers("请看附件", &[att]);
+        let out = ensure_user_content_media_markers("请看附件", &[att], None);
         assert_eq!(out, "请看附件");
     }
 
@@ -434,7 +450,7 @@ mod tests {
             .expect("session"),
         );
         let att = attachment(None, Some(outside.path().to_str().expect("utf8")));
-        let out = ensure_user_content_media_markers("请看附件", &[att]);
+        let out = ensure_user_content_media_markers("请看附件", &[att], None);
         assert_eq!(out, "请看附件");
         assert!(
             !out.contains(outside.path().to_str().expect("utf8")),

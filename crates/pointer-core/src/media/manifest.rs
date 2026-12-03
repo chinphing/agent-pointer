@@ -434,17 +434,15 @@ mod tests {
     #[test]
     fn model_path_uses_the_session_data_root() {
         let tmp = tempfile::tempdir().expect("tmp");
-        let _session = crate::env::EnvironmentGuard::enter(
-            crate::env::SessionEnv::open_roots("model-path", tmp.path(), tmp.path(), tmp.path())
-                .expect("session"),
-        );
+        // 会话环境按**路径里自带的会话 id** 查（阶段 3E 起不再问线程绑定）。
+        crate::env::session_env::remember_local_for_test("conv-manifest", tmp.path());
         let att = MediaAttachment {
             id: "0a1b2c3d4e5f".into(),
             kind: "document".into(),
             mime_type: "application/pdf".into(),
             file_name: "report.pdf".into(),
             size_bytes: 1,
-            storage_rel_path: Some("data:attachments/conv/0a1b2c3d4e5f_report.pdf".into()),
+            storage_rel_path: Some("data:attachments/conv-manifest/0a1b2c3d4e5f_report.pdf".into()),
             content_base64: None,
             derived_text: None,
             local_abs_path: Some("/etc/passwd".into()),
@@ -456,9 +454,10 @@ mod tests {
             .path()
             .canonicalize()
             .unwrap_or_else(|_| tmp.path().to_path_buf())
-            .join("attachments/conv/0a1b2c3d4e5f_report.pdf");
+            .join("attachments/conv-manifest/0a1b2c3d4e5f_report.pdf");
         assert_eq!(std::path::Path::new(&shown), want.as_path(), "{shown}");
         assert!(!shown.contains("/etc/passwd"), "{shown}");
+        crate::env::session_env::release("conv-manifest");
     }
 
     #[test]

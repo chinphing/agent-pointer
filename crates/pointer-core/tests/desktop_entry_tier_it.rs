@@ -12,6 +12,9 @@ fn desktop_entry_ignores_server_provider_env() {
     std::env::set_var("POINTER_DEPLOYMENT_MODE", "platform");
     std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "headless");
     std::env::set_var("POINTER_SERVER_ENVIRONMENT_BACKENDS", "headless=docker");
+    // 集成测试是独立 crate，`pointer-core` 的 `cfg(test)` 例外不适用：
+    // `ProviderConfig::from_env()` 会读档位，未定型即 panic。
+    pointer_core::deployment_mode::init_from_env();
 
     // 服务端壳：沿用部署配置（headless + docker），语义不变。
     process_entry::set(ProcessEntry::Server);

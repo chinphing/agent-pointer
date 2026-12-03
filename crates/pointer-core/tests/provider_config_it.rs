@@ -23,6 +23,8 @@ fn reset_env() {
 #[test]
 fn tier_values_drive_startup_and_legacy_values_fail_fast() {
     reset_env();
+    // 集成测试是独立 crate，`pointer-core` 的 `cfg(test)` 例外不适用。
+    pointer_core::deployment_mode::init_from_env();
     std::env::set_var(
         "POINTER_SERVER_ENVIRONMENT_SANDBOX_URL",
         "http://127.0.0.1:3000",

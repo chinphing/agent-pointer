@@ -273,7 +273,7 @@ process_ctx.io().read("{app_data}/skills/x/SKILL.md")
 | 3D 后台循环按用户 | ✅ | watchdog 拆全局/插件两段；curator 服务端禁用、桌面按用户 |
 | 3E skills/media/worktree | ✅ | `external.rs` 34→0、`provenance.rs` 9→0、`media/store.rs` 5 处隐式查询→0、`worktree` 时间戳 |
 | 3F-1 工具路径收尾 | ✅ | `tools/` 生产代码隐式查找归零；删 `Option<&SessionCtx>` 与过渡 `None` 分支 |
-| 3F-2 其余模块迁移 | 待做 | `skills` 6、`plugins` 6、`chat_service` 3、`agents` 2、`worktree` 1、`storage` 1 |
+| 3F-2 其余模块迁移 | ✅ | `env/` 外 `*_in_session` 64→0、`current_env`/`require_env` 17→0（剩余全在测试体） |
 | 3F-3 删除环境侧死代码 | ✅ | 删 `*_in_session` 9 个、`decide_session_io` / `SessionIoDecision`、`require_env`；`current_env` / `SessionIo` 仍有生产调用，保留 |
 
 3F-3 只清**环境侧**零调用 API。`current_session` / `EnvironmentGuard` / `TURN_SNAPSHOT` 承载的是**身份**
@@ -282,6 +282,14 @@ process_ctx.io().read("{app_data}/skills/x/SKILL.md")
 删它们属于独立的「身份显式化」改造，不在 3F-3 范围内。
 
 附录里 13 处问题**全部覆盖**（3B/3C/3D/3E）。3F-2/3F-3 是纯收尾，消除回归风险，不修具体缺陷。
+
+**残留事项**（3F 之后仍存在，需单独立项）：
+
+| 事项 | 说明 |
+|---|---|
+| 身份显式化 | `current_session` / `EnvironmentGuard` / `TURN_SNAPSHOT` 承载 `session_user_id` 与回合快照。删除它们是独立改造，不在 3F 范围 |
+| `env::host_env()` 可重入死锁 | `host_env` → `LocalEnv::from_settings` → … → `system_skills_dir` → `process_io()` → `host_env`，同线程二次 `get_or_init` 会挂死。只有该用例是进程内第一个用 `host_env` 时才触发 |
+| 单测残留目录 | 进程级兜底 app data 目录按 pid 命名，进程退出无法自删（std 静态不析构），下次运行开头清理 |
 
 
 试点只覆盖 `tools/`。剩余工作按"风险从低到高"拆成六个子阶段，每个独立可回滚。

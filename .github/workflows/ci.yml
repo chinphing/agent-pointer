@@ -84,6 +84,15 @@ jobs:
       - name: Rust tests
         run: cargo test --workspace
 
+      - name: Host access gate (clippy)
+        # 门禁在源码里：tools/ skills/ plugins/ 三个模块各自 `#![deny(clippy::
+        # disallowed_methods, disallowed_types)]`，违规会让 clippy 直接报 error。
+        # 这里不加 `-D warnings`：仓库还有存量 clippy 告警，且测试代码合法使用
+        # 临时目录。见 docs/zh-CN/design/session-environment-context.md「6. 门禁」
+        run: |
+          rustup component add clippy
+          cargo clippy -p pointer-core --all-targets
+
       - name: Dependency audit (Rust)
         # Reads .cargo/audit.toml, which ignores only the two quick-xml advisories
         # that ossify 0.4.2 pins us to — see that file for the reason and the

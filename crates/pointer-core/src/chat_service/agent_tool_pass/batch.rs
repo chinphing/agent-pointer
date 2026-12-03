@@ -36,6 +36,8 @@ pub struct PlanToolBatchInput<'a> {
     pub batch: &'a [ToolCall],
     pub parsed_args: &'a [Value],
     pub tool_ids: &'a [String],
+    /// 冲突键解析要会话环境：由调用方（工具分发入口）构造一次。
+    pub ctx: &'a crate::session_ctx::SessionCtx,
     pub workspace_root: &'a str,
     pub conversation_id: &'a str,
     pub force_serial: bool,
@@ -152,6 +154,7 @@ pub fn plan_tool_batch(input: PlanToolBatchInput<'_>) -> ToolBatchPlan {
         }
 
         let keys = conflict_keys_for_invocation(
+            input.ctx,
             tool_id,
             &input.parsed_args[i],
             input.workspace_root,
@@ -204,6 +207,7 @@ pub fn plan_tool_batch(input: PlanToolBatchInput<'_>) -> ToolBatchPlan {
 
 fn wave_keys(input: &PlanToolBatchInput<'_>, index: usize) -> HashSet<String> {
     conflict_keys_for_invocation(
+        input.ctx,
         &input.tool_ids[index],
         &input.parsed_args[index],
         input.workspace_root,
@@ -280,6 +284,14 @@ mod tests {
         r
     }
 
+    /// 冲突键解析要显式 ctx（分发点构造一次）：测试按同一契约构造。
+    fn test_ctx(root: &str) -> crate::session_ctx::SessionCtx {
+        let dir = std::path::PathBuf::from(if root.is_empty() { "." } else { root });
+        let session = crate::env::SessionEnv::open_roots("test", &dir, &dir, &dir)
+            .expect("test session");
+        crate::session_ctx::SessionCtx::new(session.environment(), "test", "c1", dir)
+    }
+
     #[test]
     fn plan_parallel_different_files() {
         let dir = tempdir().unwrap();
@@ -298,6 +310,7 @@ mod tests {
             batch: &batch,
             parsed_args: &parsed,
             tool_ids: &ids,
+            ctx: &test_ctx(&root),
             workspace_root: &root,
             conversation_id: "c1",
             force_serial: false,
@@ -331,6 +344,7 @@ mod tests {
             batch: &batch,
             parsed_args: &parsed,
             tool_ids: &ids,
+            ctx: &test_ctx(&root),
             workspace_root: &root,
             conversation_id: "c1",
             force_serial: false,
@@ -354,6 +368,7 @@ mod tests {
             batch: &batch,
             parsed_args: &parsed,
             tool_ids: &ids,
+            ctx: &test_ctx("."),
             workspace_root: ".",
             conversation_id: "c1",
             force_serial: true,
@@ -376,6 +391,7 @@ mod tests {
             batch: &batch,
             parsed_args: &parsed,
             tool_ids: &ids,
+            ctx: &test_ctx("."),
             workspace_root: ".",
             conversation_id: "c1",
             force_serial: false,
@@ -407,6 +423,7 @@ mod tests {
             batch: &batch,
             parsed_args: &parsed,
             tool_ids: &ids,
+            ctx: &test_ctx("."),
             workspace_root: ".",
             conversation_id: "c1",
             force_serial,

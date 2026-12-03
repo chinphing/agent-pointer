@@ -8,7 +8,7 @@ mod parsers;
 use crate::env::Environment;
 use crate::session_ctx::SessionCtx;
 use crate::tools::file::{
-    resolve_tool_workspace_root_with_ctx, resolve_within_workspace_root_with_ctx,
+    resolve_tool_workspace_root, resolve_within_workspace_root,
 };
 use crate::tools::{ToolEntry, ToolHandler, ToolRegistry};
 use anyhow::{anyhow, Result};
@@ -105,7 +105,7 @@ fn parse_paths_filter(ctx: &SessionCtx, root: &Path, args: &Value) -> Result<Vec
         let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        match resolve_within_workspace_root_with_ctx(Some(ctx), root, s) {
+        match resolve_within_workspace_root(ctx, root, s) {
             Ok(p) => out.push(p),
             Err(e) => warn!("read_lints: skip invalid filter path {s:?}: {e}"),
         }
@@ -1071,7 +1071,7 @@ fn run_read_lints(ctx: &SessionCtx, args: Value) -> Result<String> {
     // 会话上下文由工具分发点（`ToolRegistry::invoke`）构造一次并传进来：
     // `ctx.io()` 就是这次调用唯一的执行环境，不再查线程绑定，也不按部署档位回落。
     let env = ctx.io();
-    let root = resolve_tool_workspace_root_with_ctx(Some(ctx))?;
+    let root = resolve_tool_workspace_root(ctx)?;
     let mode = parse_stack_mode(&args);
     let wall_total = wall_ms_from_args(&args);
     let filters = parse_paths_filter(ctx, &root, &args)?;

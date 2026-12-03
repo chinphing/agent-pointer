@@ -130,7 +130,10 @@ impl SkillRegistry {
         Ok(result)
     }
 
-    pub fn resolve_import_source(path: &str) -> anyhow::Result<PathBuf> {
+    pub fn resolve_import_source(
+        ctx: &crate::session_ctx::SessionCtx,
+        path: &str,
+    ) -> anyhow::Result<PathBuf> {
         let trimmed = path.trim();
         if trimmed.is_empty() {
             return Err(anyhow!("path 不能为空"));
@@ -139,7 +142,7 @@ impl SkillRegistry {
         if p.is_absolute() {
             return Ok(p.to_path_buf());
         }
-        let root = crate::tools::file::resolve_tool_workspace_root()?;
+        let root = crate::tools::file::resolve_tool_workspace_root(ctx)?;
         Ok(root.join(p))
     }
 

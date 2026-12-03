@@ -2383,7 +2383,13 @@ mod tests {
         assert!(!env.path_map().is_host_passthrough());
 
         // 回归：以前工具线程拿到的是 DeniedEnv，这里报「工作区目录无效或不存在」。
-        let cwd = crate::tools::terminal::effective_terminal_cwd(None, None, &workspace)
+        let ctx = crate::session_ctx::SessionCtx::new(
+            env.clone(),
+            "admin",
+            "conv-admin-bind",
+            PathBuf::from(&workspace),
+        );
+        let cwd = crate::tools::terminal::effective_terminal_cwd(&ctx, None, &workspace)
             .expect("admin 的用户工作区必须可用");
         assert_eq!(cwd, PathBuf::from(&workspace).canonicalize().unwrap());
 
@@ -2428,12 +2434,19 @@ mod tests {
         let cwd = std::thread::spawn(move || {
             assert!(current_env().is_none(), "新线程不该有 thread-local 绑定");
             let _g = bind_cached("conv-local-replay").expect("local 档位必须能按会话重放");
+            let env = current_env().expect("重放后必须能读到环境");
             assert_eq!(
-                current_env().unwrap().kind(),
+                env.kind(),
                 crate::env::EnvKind::Local,
                 "重放出来的必须是 LocalEnv"
             );
-            crate::tools::terminal::effective_terminal_cwd(None, None, &ws)
+            let ctx = crate::session_ctx::SessionCtx::new(
+                env,
+                "admin",
+                "conv-local-replay",
+                PathBuf::from(&ws),
+            );
+            crate::tools::terminal::effective_terminal_cwd(&ctx, None, &ws)
         })
         .join()
         .unwrap()

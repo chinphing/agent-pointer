@@ -72,49 +72,6 @@ pub(super) async fn dispatch_registry_invoke_with_profile(
         .unwrap_or_default();
     let resolved_workspace =
         resolve_workspace_root(conversation_id, &session_user_id, workspace_root);
-    let _write_guard = if matches!(tool_id, "file_write" | "file_edit") {
-        let path = args_value
-            .get("path")
-            .or_else(|| args_value.get("file"))
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| anyhow::anyhow!("缺少 path"))?;
-        let target =
-            resolve_writable_path(Path::new(&resolved_workspace), path).map_err(|error| {
-                log::warn!(
-                    "file_lock: path resolution failed tool={} path={} {} error={error:#}",
-                    tool_id,
-                    path,
-                    execution_scope.log_fields()
-                );
-                error
-            })?;
-        let (guard, waited, normalized) =
-            state
-                .file_write_locks
-                .lock_path(&target)
-                .await
-                .map_err(|error| {
-                    log::warn!(
-                        "file_lock: acquisition failed tool={} path={} {} error={error:#}",
-                        tool_id,
-                        target.display(),
-                        execution_scope.log_fields()
-                    );
-                    error
-                })?;
-        if !waited.is_zero() {
-            log::info!(
-                "file_lock: acquired tool={} path={} wait_us={} {}",
-                tool_id,
-                normalized.display(),
-                waited.as_micros(),
-                execution_scope.log_fields()
-            );
-        }
-        Some(guard)
-    } else {
-        None
-    };
     let _file_tool_profile_guard = FileToolLeadProfileGuard::enter(file_profile.clone());
 
     // Re-establish thread-local workspace root: tokio may have moved us to a
@@ -153,6 +110,52 @@ pub(super) async fn dispatch_registry_invoke_with_profile(
         &session_user_id,
         tool_workspace,
     )?;
+    // 写锁的路径解析要会话环境：ctx 由分发点构造一次，这里直接用（不再查线程绑定）。
+    let session_ctx = tool_ctx.to_session_ctx();
+    let _write_guard = if matches!(tool_id, "file_write" | "file_edit") {
+        let path = args_value
+            .get("path")
+            .or_else(|| args_value.get("file"))
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| anyhow::anyhow!("缺少 path"))?;
+        let target =
+            resolve_writable_path(&session_ctx, Path::new(&resolved_workspace), path).map_err(
+                |error| {
+                    log::warn!(
+                        "file_lock: path resolution failed tool={} path={} {} error={error:#}",
+                        tool_id,
+                        path,
+                        execution_scope.log_fields()
+                    );
+                    error
+                },
+            )?;
+        let (guard, waited, normalized) = state
+            .file_write_locks
+            .lock_path(&session_ctx, &target)
+            .await
+            .map_err(|error| {
+                log::warn!(
+                    "file_lock: acquisition failed tool={} path={} {} error={error:#}",
+                    tool_id,
+                    target.display(),
+                    execution_scope.log_fields()
+                );
+                error
+            })?;
+        if !waited.is_zero() {
+            log::info!(
+                "file_lock: acquired tool={} path={} wait_us={} {}",
+                tool_id,
+                normalized.display(),
+                waited.as_micros(),
+                execution_scope.log_fields()
+            );
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let result = state
         .tools
         .invoke(&tool_ctx, tool_id, args_value)

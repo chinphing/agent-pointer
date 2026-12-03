@@ -60,19 +60,15 @@ fn session_path_is_dir(env: &dyn Environment, path: &std::path::Path) -> Result<
 /// 本次工具调用的执行环境。
 ///
 /// 分发点（`ToolRegistry::invoke`）已经构造过 `SessionCtx`；`None` 只出现在
-/// chat_service 的异步媒体分派路径上（那条链还没有 ctx），此时退回
-/// `session_ctx` 的过渡期解析——**不按部署档位兜底**：拿不到就报错，
-/// 宁可不跑，也不在宿主上处理沙箱里的媒体。
+/// chat_service 的异步媒体分派路径上（那条链还没有 ctx）。这里**不回落宿主**：
+/// 拿不到就报错，宁可不跑，也不在宿主上处理沙箱里的媒体。
 fn media_env(ctx: Option<&crate::session_ctx::SessionCtx>) -> Result<Arc<dyn Environment>> {
-    match ctx {
-        Some(ctx) => Ok(ctx.io_arc()),
-        None => crate::session_ctx::legacy_bound_env().ok_or_else(|| {
-            anyhow!(
-                "media_understand requires a bound execution environment; none on this thread \
-                 (refusing to guess — media files may live inside the sandbox)"
-            )
-        }),
-    }
+    ctx.map(|ctx| ctx.io_arc()).ok_or_else(|| {
+        anyhow!(
+            "media_understand requires a bound execution environment; none on this thread \
+             (refusing to guess — media files may live inside the sandbox)"
+        )
+    })
 }
 
 fn resolve_api_key(settings: &ModelSettings) -> Result<String> {

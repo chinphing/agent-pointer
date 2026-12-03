@@ -1,6 +1,7 @@
 //! Parallel tool-call metadata, conflict keys, and default concurrency limits.
 
 use crate::agents::computer::input::timing::desktop_tool_family_id;
+use crate::session_ctx::SessionCtx;
 use crate::tools::file::{
     resolve_accessible_path, resolve_within_workspace_root, resolve_writable_path,
 };
@@ -72,17 +73,17 @@ pub fn infer_parallel_metadata(name: &str, is_sidecar: bool) -> (bool, ToolConfl
     }
 }
 
-fn conflict_resolved_file_path(root: &Path, path_str: &str) -> Option<PathBuf> {
+fn conflict_resolved_file_path(ctx: &SessionCtx, root: &Path, path_str: &str) -> Option<PathBuf> {
     let trimmed = path_str.trim();
     if trimmed.is_empty() {
         return None;
     }
     // Prefer writable resolution so relative paths stay under the conversation workspace
     // (including nested tempdirs) and absolute/`~` write targets share one key space.
-    if let Ok(p) = resolve_writable_path(root, trimmed) {
+    if let Ok(p) = resolve_writable_path(ctx, root, trimmed) {
         return Some(p);
     }
-    if let Ok(p) = resolve_accessible_path(root, trimmed) {
+    if let Ok(p) = resolve_accessible_path(ctx, root, trimmed) {
         return Some(p);
     }
     None
@@ -104,6 +105,7 @@ fn path_arg_from_file_tool(args: &Value) -> Option<String> {
 
 /// Resource keys for conflict detection within one assistant tool batch.
 pub fn conflict_keys_for_invocation(
+    ctx: &SessionCtx,
     tool_id: &str,
     args: &Value,
     workspace_root: &str,
@@ -112,7 +114,7 @@ pub fn conflict_keys_for_invocation(
     let mut keys = HashSet::new();
     let root = Path::new(workspace_root.trim());
     let push_file = |keys: &mut HashSet<String>, path_str: &str| {
-        if let Some(p) = conflict_resolved_file_path(root, path_str) {
+        if let Some(p) = conflict_resolved_file_path(ctx, root, path_str) {
             keys.insert(format!("file:{}", p.display()));
         }
     };
@@ -131,8 +133,8 @@ pub fn conflict_keys_for_invocation(
                 .or_else(|| args.get("pattern"))
                 .and_then(|v| v.as_str())
                 .unwrap_or(".");
-            if let Some(p) = conflict_resolved_file_path(root, path_key)
-                .or_else(|| resolve_within_workspace_root(root, path_key).ok())
+            if let Some(p) = conflict_resolved_file_path(ctx, root, path_key)
+                .or_else(|| resolve_within_workspace_root(ctx, root, path_key).ok())
             {
                 keys.insert(format!("dir:{}", p.display()));
             }
@@ -205,6 +207,13 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    /// 显式上下文：冲突键解析要求 `&SessionCtx`（分发点构造一次）。
+    fn test_ctx(dir: &Path) -> SessionCtx {
+        let session =
+            crate::env::SessionEnv::open_roots("test", dir, dir, dir).expect("session");
+        SessionCtx::new(session.environment(), "test", "", dir)
+    }
+
     #[test]
     fn default_parallel_limit_is_capped() {
         let n = default_parallel_limit();
@@ -237,11 +246,12 @@ mod tests {
     fn conflict_keys_same_file_overlap() {
         let dir = tempdir().unwrap();
         let root = dir.path().to_string_lossy().into_owned();
+        let ctx = test_ctx(dir.path());
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let args_a = serde_json::json!({"path": "a.txt"});
         let args_b = serde_json::json!({"path": "a.txt"});
-        let ka = conflict_keys_for_invocation("file_write", &args_a, &root, "c1");
-        let kb = conflict_keys_for_invocation("file_read", &args_b, &root, "c1");
+        let ka = conflict_keys_for_invocation(&ctx, "file_write", &args_a, &root, "c1");
+        let kb = conflict_keys_for_invocation(&ctx, "file_read", &args_b, &root, "c1");
         assert!(!ka.is_empty());
         assert!(keys_overlap(&ka, &kb));
     }
@@ -250,14 +260,15 @@ mod tests {
     fn conflict_keys_edit_overlaps_write_same_path() {
         let dir = tempdir().unwrap();
         let root = dir.path().to_string_lossy().into_owned();
+        let ctx = test_ctx(dir.path());
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
-        let ka = conflict_keys_for_invocation(
+        let ka = conflict_keys_for_invocation(&ctx, 
             "file_write",
             &serde_json::json!({"path": "a.txt"}),
             &root,
             "c1",
         );
-        let kb = conflict_keys_for_invocation(
+        let kb = conflict_keys_for_invocation(&ctx, 
             "file_edit",
             &serde_json::json!({
                 "path": "a.txt",
@@ -274,15 +285,16 @@ mod tests {
     fn conflict_keys_different_files_no_overlap() {
         let dir = tempdir().unwrap();
         let root = dir.path().to_string_lossy().into_owned();
+        let ctx = test_ctx(dir.path());
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         std::fs::write(dir.path().join("b.txt"), "y").unwrap();
-        let ka = conflict_keys_for_invocation(
+        let ka = conflict_keys_for_invocation(&ctx, 
             "file_read",
             &serde_json::json!({"path": "a.txt"}),
             &root,
             "c1",
         );
-        let kb = conflict_keys_for_invocation(
+        let kb = conflict_keys_for_invocation(&ctx, 
             "file_read",
             &serde_json::json!({"path": "b.txt"}),
             &root,
@@ -293,10 +305,12 @@ mod tests {
 
     #[test]
     fn conflict_keys_media_understand_calls_do_not_overlap() {
+        let dir = tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
         let args_a = serde_json::json!({"mode": "image", "refs": ["a.png"], "goal": "a"});
         let args_b = serde_json::json!({"mode": "image", "refs": ["b.png"], "goal": "b"});
-        let ka = conflict_keys_for_invocation("media_understand", &args_a, ".", "c1");
-        let kb = conflict_keys_for_invocation("media_understand", &args_b, ".", "c1");
+        let ka = conflict_keys_for_invocation(&ctx, "media_understand", &args_a, ".", "c1");
+        let kb = conflict_keys_for_invocation(&ctx, "media_understand", &args_b, ".", "c1");
         assert!(ka.is_empty());
         assert!(kb.is_empty());
         assert!(!keys_overlap(&ka, &kb));

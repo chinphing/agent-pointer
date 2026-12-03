@@ -505,7 +505,8 @@ async fn turn_identity_leaves_no_residue_on_worker_threads() {
 /// 在 guard 之前解析路径的现场）时，工作区解析不能把线程上残留的**别人**的环境
 /// 当成当前回合的工作区。
 ///
-/// 这是 `runtime_env_for()` 的公开入口之一（`runtime_env_for` 本身是 `pub(super)`）。
+/// 3F-1 之后工具路径只认分发点给出的 `&SessionCtx`；这里验的是**构造点**
+/// （`session_ctx::ctx_for_entry`）不会借用残留环境。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workspace_resolution_does_not_borrow_another_users_residual_env() {
     let other = TurnFixture::new("portal:fanwei1");
@@ -516,22 +517,21 @@ async fn workspace_resolution_does_not_borrow_another_users_residual_env() {
         "本用例前提：线程上没有工具上下文"
     );
 
-    let resolved = pointer_core::tools::file::resolve_tool_workspace_root();
-    match resolved {
+    match pointer_core::session_ctx::ctx_for_entry(std::path::Path::new(".")) {
         // 期望方向之一：无身份 → fail-closed 明确报错。
         Err(_) => {}
         // 期望方向之二：按 conversation 重新解析（不会落到 other 的用户树）。
-        Ok(path) => assert!(
-            path != other.workspace,
+        Ok(ctx) => assert!(
+            ctx.workspace() != other.workspace,
             "没有工具上下文时不得把线程上残留的 other 用户环境当成当前工作区：\
              期望 Err（fail-closed）或按 conversation 解析，实际返回了 other 的工作区 {}",
-            path.display()
+            ctx.workspace().display()
         ),
     }
 }
 
-/// 同一现场的路径解析面（`resolve_writable_path` → `runtime_env_for`）：
-/// 无工具上下文时不得把待写路径映射进别人的用户树。
+/// 同一现场的路径解析面（`resolve_writable_path`）：无工具上下文时不得把待写
+/// 路径映射进别人的用户树。
 ///
 /// 当前是绿的（写权限收口走 `WriteScope::User`，没绑定时直接报错），保留作为
 /// 防回退用例：任何「借用残留环境」的改动都会在这里变红。
@@ -544,7 +544,10 @@ async fn writable_path_resolution_does_not_map_into_another_users_tree() {
         "本用例前提：线程上没有工具上下文"
     );
 
-    match pointer_core::tools::file::resolve_writable_path(&other.workspace, "notes.md") {
+    let Ok(ctx) = pointer_core::session_ctx::ctx_for_entry(&other.workspace) else {
+        return;
+    };
+    match pointer_core::tools::file::resolve_writable_path(&ctx, &other.workspace, "notes.md") {
         Err(_) => {}
         Ok(path) => assert!(
             !path.starts_with(&other.home) && !path.starts_with(&other.data),

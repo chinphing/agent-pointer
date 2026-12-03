@@ -1,5 +1,5 @@
 use super::json_str;
-use super::path::{path_display_abs, resolve_writable_path_with_ctx};
+use super::path::{path_display_abs, resolve_writable_path};
 use super::tool_env;
 use crate::text_diff::compute_diff_lines;
 use anyhow::{anyhow, Result};
@@ -102,7 +102,7 @@ fn file_edit_apply_one(
     if old_s.is_empty() {
         return Err(anyhow!("oldString 不能为空"));
     }
-    let full = resolve_writable_path_with_ctx(Some(ctx), root, path)?;
+    let full = resolve_writable_path(ctx, root, path)?;
     let env = tool_env(ctx, root)?;
     if !env.exists(&full) {
         return Err(anyhow!("路径不存在: {}", full.display()));
@@ -122,7 +122,7 @@ fn file_edit_apply_one(
     if let Err(error) = crate::turn_file_baseline::ensure_baseline(env.as_ref(), &full, &text) {
         log::warn!(
             "file_edit: turn baseline save failed path={}: {error:#}",
-            path_display_abs(Some(ctx), &full)
+            path_display_abs(ctx, &full)
         );
     }
     let updated = try_unique_text_replace(&text, old_s, new_s)?;
@@ -167,7 +167,7 @@ pub(crate) fn execute_file_edit_payload(
     // Keep tool result small for model history; UI recomputes snippet diff from args.
     let (_diff_lines, stats) = compute_diff_lines(&old_s, &new_s);
     Ok(serde_json::json!({
-        "path": path_display_abs(Some(ctx), &full),
+        "path": path_display_abs(ctx, &full),
         "success": true,
         "replaced": 1,
         "stats": stats,

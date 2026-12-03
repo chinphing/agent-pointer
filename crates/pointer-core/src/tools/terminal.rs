@@ -159,7 +159,7 @@ fn register_terminal(reg: &ToolRegistry) {
 // 宿主访问例外：显式 cwd / Local 档位工作区的宿主规范化（`env::require_env` 已先行校验）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub(crate) fn effective_terminal_cwd(
-    ctx: Option<&crate::session_ctx::SessionCtx>,
+    ctx: &crate::session_ctx::SessionCtx,
     explicit: Option<PathBuf>,
     session_workspace: &str,
 ) -> Result<PathBuf> {
@@ -174,10 +174,7 @@ pub(crate) fn effective_terminal_cwd(
         //
         // 三种失败必须分开报：环境没绑定 ≠ 沙箱里没这个路径 ≠ 宿主目录不存在。
         // 以前一律报「工作区目录无效或不存在」，把"漏绑定"藏成"路径不对"。
-        let env = match ctx {
-            Some(ctx) => ctx.io_arc(),
-            None => crate::env::require_env()?,
-        };
+        let env = ctx.io_arc();
         if let Some(err) = crate::env::workspace_dir_error(Some(env.as_ref()), &p) {
             return Err(err);
         }
@@ -254,18 +251,18 @@ fn run_terminal_command(
         .filter(|v| !v.is_empty())
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow!("缺少 command"))?;
-    let session_workspace = crate::tools::file::workspace_root_from_override_or_settings();
+    let session_workspace = crate::tools::file::workspace_root_from_override(ctx);
     let cwd = effective_terminal_cwd(
-        Some(ctx),
-        parse_terminal_cwd(Some(ctx), args.get("cwd"))?,
+        ctx,
+        parse_terminal_cwd(ctx, args.get("cwd"))?,
         &session_workspace,
     )?;
     let max_output_bytes = resolve_max_output_bytes(&args);
     let (shell, _) = terminal_shell_command(&command);
-    let env_files = resolve_terminal_env_files(&args, Some(cwd.as_path()))?;
+    let env_files = resolve_terminal_env_files(ctx, &args, Some(cwd.as_path()))?;
 
     let r = run_terminal_command_streaming(
-        Some(ctx),
+        ctx,
         args,
         session_workspace,
         |_| {},
@@ -355,7 +352,7 @@ pub struct TerminalStreamingResult {
 // 只是把同一个调用点搬进结构体字面量，可读性不会更好。
 #[allow(clippy::too_many_arguments)]
 pub fn run_terminal_command_streaming(
-    ctx: Option<&crate::session_ctx::SessionCtx>,
+    ctx: &crate::session_ctx::SessionCtx,
     args: serde_json::Value,
     session_workspace: String,
     on_output: impl Fn(&str) + Send,
@@ -409,12 +406,10 @@ pub fn run_terminal_command_streaming(
     // 宿主 spawn 会把命令跑在本机（工作区在沙箱里根本不存在）。
     // 超时语义与 Local 对齐：timeoutMs = 空闲无输出；maxWall = 墙钟上限。
     // 旧路径把 timeoutMs 塞进 ExecOptions.timeout（墙钟），静默长命令 30s 就被杀。
-    let active_env = match ctx {
-        Some(ctx) => ctx.io_arc(),
-        None => crate::env::require_env()?,
-    };
+    let active_env = ctx.io_arc();
     if active_env.kind() != crate::env::EnvKind::Local {
         return run_sandbox_terminal_streaming(
+            ctx,
             active_env.as_ref(),
             command,
             &cwd,
@@ -435,7 +430,7 @@ pub fn run_terminal_command_streaming(
         .unwrap_or(TERMINAL_DEFAULT_WAIT_FOR_INPUT_MS)
         .clamp(1_000, TERMINAL_MAX_WAIT_FOR_INPUT_MS);
 
-    let env_file_paths = resolve_terminal_env_files(&args, Some(cwd.as_path()))?;
+    let env_file_paths = resolve_terminal_env_files(ctx, &args, Some(cwd.as_path()))?;
 
     // 只在 Host 档位刷新进程 PATH：headless/desktop 的命令跑在环境里，
     // 宿主 PATH 与它无关（Windows 注册表刷新是进程级副作用）。
@@ -1023,11 +1018,17 @@ fn drain_pipe_chunks(
     }
 }
 
-fn workspace_root_dir() -> Option<PathBuf> {
-    crate::tools::file::resolve_tool_workspace_root().ok()
+fn workspace_root_dir(ctx: &crate::session_ctx::SessionCtx) -> Option<PathBuf> {
+    let workspace = crate::tools::file::workspace_root_from_override(ctx);
+    let trimmed = workspace.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
 }
 
 pub(crate) fn resolve_terminal_env_files(
+    ctx: &crate::session_ctx::SessionCtx,
     args: &serde_json::Value,
     cwd: Option<&Path>,
 ) -> Result<Vec<String>> {
@@ -1037,7 +1038,7 @@ pub(crate) fn resolve_terminal_env_files(
             .map(|p| vec![p.display().to_string()])
             .unwrap_or_default());
     }
-    let workspace = workspace_root_dir();
+    let workspace = workspace_root_dir(ctx);
     let mut resolved = Vec::new();
     for raw in raw_paths {
         let path = resolve_env_file_path(&raw, cwd, workspace.as_deref())?;
@@ -1050,7 +1051,7 @@ pub(crate) fn resolve_terminal_env_files(
 }
 
 pub(crate) fn parse_terminal_cwd(
-    ctx: Option<&crate::session_ctx::SessionCtx>,
+    ctx: &crate::session_ctx::SessionCtx,
     value: Option<&serde_json::Value>,
 ) -> Result<Option<PathBuf>> {
     let Some(raw) = value.and_then(|v| v.as_str()).map(str::trim) else {
@@ -1061,19 +1062,10 @@ pub(crate) fn parse_terminal_cwd(
     }
     let path = PathBuf::from(raw);
     // 容器档位下 `cwd` 是 guest 路径（`/data/...`）：宿主 `exists()` / `is_dir()`
-    // 恒 false，显式 cwd 会被判成「不存在」。判定必须问会话环境；没有会话环境时
-    // 明确报错，不再回落到宿主文件系统（默认 cwd 走 `effective_terminal_cwd`，
-    // 那里本来就要求显式绑定）。
-    let (exists, is_dir) = match ctx {
-        Some(ctx) => (
-            ctx.io().exists(&path),
-            ctx.io().metadata(&path).map(|m| m.is_dir).unwrap_or(false),
-        ),
-        None => {
-            let io = crate::env::session_io(&path, "校验 cwd")?;
-            (io.exists(&path), io.is_dir(&path))
-        }
-    };
+    // 恒 false，显式 cwd 会被判成「不存在」。判定只问分发点给出的会话环境，
+    // 不回落宿主文件系统。
+    let exists = ctx.io().exists(&path);
+    let is_dir = ctx.io().metadata(&path).map(|m| m.is_dir).unwrap_or(false);
     if !exists {
         return Err(anyhow!("cwd 不存在: {raw}"));
     }
@@ -1328,6 +1320,7 @@ pub(crate) fn truncate_output(bytes: &[u8], max_bytes: usize) -> (String, bool) 
 
 /// Sandbox terminal with Local-aligned timeouts: idle `timeout_ms`, wall `wall_cap_ms`.
 fn run_sandbox_terminal_streaming(
+    ctx: &crate::session_ctx::SessionCtx,
     env: &dyn crate::env::Environment,
     command: &str,
     cwd: &Path,
@@ -1364,7 +1357,7 @@ fn run_sandbox_terminal_streaming(
         });
     }
 
-    let env_file_paths = resolve_terminal_env_files(args, Some(cwd))?;
+    let env_file_paths = resolve_terminal_env_files(ctx, args, Some(cwd))?;
     let paths: Vec<PathBuf> = env_file_paths.iter().map(PathBuf::from).collect();
     let overlays = sandbox_terminal_env_overlays(&paths, session_user_id);
     let spawn_env: Vec<(String, String)> = overlays.into_iter().collect();
@@ -1687,28 +1680,19 @@ mod cwd_tests {
         .unwrap();
     }
 
+    /// 显式上下文：terminal 入口一律要求 `&SessionCtx`（分发点构造一次）。
+    fn test_ctx(dir: &std::path::Path) -> crate::session_ctx::SessionCtx {
+        let session = crate::env::SessionEnv::open_roots("test", dir, dir, dir).expect("session");
+        crate::session_ctx::SessionCtx::new(session.environment(), "test", "", dir)
+    }
+
     #[test]
     fn effective_terminal_cwd_defaults_to_workspace_root() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().display().to_string();
-        // 执行路径上分发点已经绑过环境；严格入口要求显式绑定。
-        let _g = crate::env::EnvironmentGuard::enter(
-            crate::env::SessionEnv::open_roots("test", dir.path(), dir.path(), dir.path())
-                .expect("session"),
-        );
-        let cwd = effective_terminal_cwd(None, None, &ws).unwrap();
+        let ctx = test_ctx(dir.path());
+        let cwd = effective_terminal_cwd(&ctx, None, &ws).unwrap();
         assert_eq!(cwd, dir.path().canonicalize().unwrap());
-    }
-
-    #[test]
-    fn effective_terminal_cwd_reports_unbound_env_not_missing_workspace() {
-        // 部署是沙箱档位、本线程却没绑定环境时，必须说「执行环境未绑定」。
-        // 以前这里报「工作区目录无效或不存在」——把漏绑定藏成路径问题，排查方向全错。
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().display().to_string();
-        let err = effective_terminal_cwd(None, None, &ws).unwrap_err().to_string();
-        assert!(err.contains("执行环境未绑定"), "{err}");
-        assert!(!err.contains("工作区目录无效"), "{err}");
     }
 
     #[test]
@@ -1716,11 +1700,8 @@ mod cwd_tests {
         // admin（local 档位）在沙箱档位部署里：绑的是 LocalEnv，工作区是宿主路径。
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().display().to_string();
-        let _g = crate::env::EnvironmentGuard::enter(
-            crate::env::SessionEnv::open_roots("test", dir.path(), dir.path(), dir.path())
-                .expect("session"),
-        );
-        let cwd = effective_terminal_cwd(None, None, &ws).unwrap();
+        let ctx = test_ctx(dir.path());
+        let cwd = effective_terminal_cwd(&ctx, None, &ws).unwrap();
         assert_eq!(cwd, dir.path().canonicalize().unwrap());
     }
 
@@ -1728,8 +1709,9 @@ mod cwd_tests {
     fn effective_terminal_cwd_prefers_explicit_path() {
         let ws_dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(ws_dir.path());
         let cwd = effective_terminal_cwd(
-            None,
+            &ctx,
             Some(other.path().to_path_buf()),
             ws_dir.path().to_str().unwrap(),
         )
@@ -1744,12 +1726,9 @@ mod cwd_tests {
         let ws = dir.path().display().to_string();
         let other_root = other.path().to_path_buf();
         let resolved = std::thread::spawn(move || {
-            // 绑一个**工作区不同**的环境：cwd 必须来自入参，不能来自线程绑定。
-            let _g = crate::env::EnvironmentGuard::enter(
-                crate::env::SessionEnv::open_roots("other", &other_root, &other_root, &other_root)
-                    .expect("session"),
-            );
-            effective_terminal_cwd(None, None, &ws).unwrap()
+            // ctx 的工作区与入参不同：cwd 必须来自入参，不能来自 ctx / 线程绑定。
+            let ctx = test_ctx(&other_root);
+            effective_terminal_cwd(&ctx, None, &ws).unwrap()
         })
         .join()
         .unwrap();
@@ -1761,7 +1740,9 @@ mod cwd_tests {
 
     #[test]
     fn effective_terminal_cwd_errors_without_workspace() {
-        let err = effective_terminal_cwd(None, None, "").unwrap_err().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let err = effective_terminal_cwd(&ctx, None, "").unwrap_err().to_string();
         assert!(err.contains("未设置工作区"), "{err}");
     }
 }
@@ -1774,6 +1755,12 @@ mod process_tree_tests {
     // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
+
+    /// 显式上下文：terminal 入口一律要求 `&SessionCtx`。
+    fn test_ctx(dir: &std::path::Path) -> crate::session_ctx::SessionCtx {
+        let session = crate::env::SessionEnv::open_roots("test", dir, dir, dir).expect("session");
+        crate::session_ctx::SessionCtx::new(session.environment(), "test", "", dir)
+    }
 
     /// Exists and has not been reaped into a zombie (a container whose PID 1 does
     /// not reap orphans would otherwise keep reporting `Z` entries as alive).
@@ -1805,6 +1792,7 @@ mod process_tree_tests {
             crate::env::SessionEnv::open_roots("test", dir.path(), dir.path(), dir.path())
                 .expect("session"),
         );
+        let ctx = test_ctx(dir.path());
         let ws = dir.path().display().to_string();
         let pidfile = dir.path().join("grandchild.pid");
         // `&` forces the shell to fork, so the recorded pid is a grandchild of the
@@ -1826,7 +1814,7 @@ mod process_tree_tests {
         });
 
         let result = run_terminal_command_streaming(
-            None,
+            &ctx,
             serde_json::json!({
                 "command": command,
                 "cwd": ws.clone(),

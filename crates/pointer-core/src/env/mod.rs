@@ -1834,7 +1834,7 @@ mod tests {
         ("storage_migration.rs", "host::app_data", "应用数据目录迁移", 3),
         ("task_board/persistence/sqlite.rs", "host::app_data", "任务看板库目录", 1),
         ("token_usage_store.rs", "host::app_data", "用量统计库", 5),
-        ("tools/file/path.rs", "env::path_*_in_session", "未绑定会话环境时的宿主兜底分支；阶段 3 迁 Environment", 17),
+        ("tools/file/path.rs", "env::path_*_in_session", "未绑定会话环境时的宿主兜底分支；阶段 3 迁 Environment（3F-1 已删 4 处 None 分支：17→13）", 13),
         ("tools/media_understand.rs", "host::media_store", "媒体 hints 落成宿主路径后判目录", 2),
         ("tools/terminal.rs", "Environment::canonicalize", "显式 cwd / Local 档位工作区规范化；阶段 3 迁 Environment", 2),
         ("tools/terminal_askpass.rs", "host::temp", "口令桥接仍在文件里，用户会话入口已拒绝", 1),

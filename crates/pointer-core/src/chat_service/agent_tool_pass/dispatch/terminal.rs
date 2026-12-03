@@ -351,8 +351,12 @@ async fn run_terminal_foreground(
             let _access_host_guard = crate::access_host_env::AccessHostGuard::enter(
                 access_host_for_blocking.clone().unwrap_or_default(),
             );
+            // 阻塞线程上没有 tokio 线程局部：会话上下文在环境 / 身份都重放之后
+            // 构造一次，terminal 只认它（不再自己查 require_env）。
+            let session_ctx =
+                crate::session_ctx::ctx_for_entry(std::path::Path::new(&session_workspace))?;
             run_terminal_command_streaming(
-                None,
+                &session_ctx,
                 args_value,
                 session_workspace,
                 move |output| {
@@ -651,8 +655,11 @@ async fn run_background_terminal(job_id: String, spawn: BackgroundTerminalSpawn)
         let _access_host_guard = crate::access_host_env::AccessHostGuard::enter(
             access_host_for_blocking.unwrap_or_default(),
         );
+        // 环境 / 身份已在上面重放：会话上下文在这里构造一次并显式下传。
+        let session_ctx =
+            crate::session_ctx::ctx_for_entry(std::path::Path::new(&session_workspace))?;
         run_terminal_command_streaming(
-            None,
+            &session_ctx,
             args_value,
             session_workspace,
             move |output| {

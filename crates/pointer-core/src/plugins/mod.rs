@@ -122,8 +122,8 @@ pub fn org_plugins_dir() -> Result<PathBuf> {
 }
 
 /// 工作区级插件根目录 `<workspace>/.pointer/plugins`（不存在时创建）。
-pub fn workspace_plugins_dir() -> Result<PathBuf> {
-    let root = crate::tools::file::resolve_tool_workspace_root()?;
+pub fn workspace_plugins_dir(ctx: &crate::session_ctx::SessionCtx) -> Result<PathBuf> {
+    let root = crate::tools::file::resolve_tool_workspace_root(ctx)?;
     let dir = root.join(WORKSPACE_PLUGINS_DIR_NAME);
     crate::env::create_dir_all_in_session(&dir)?;
     Ok(dir)
@@ -160,7 +160,9 @@ pub(crate) fn env_view_path(
 ///
 /// **只扫用户级与工作区级**。服务端作用域插件走 [`discover_server_plugin_dirs`]，
 /// 两条链路刻意分开：服务端目录既不在用户树里，也不该被「每回合按用户扫描」看到。
-pub fn discover_plugin_dirs() -> Result<Vec<(PathBuf, PluginScope)>> {
+pub fn discover_plugin_dirs(
+    ctx: &crate::session_ctx::SessionCtx,
+) -> Result<Vec<(PathBuf, PluginScope)>> {
     let mut out: Vec<(PathBuf, PluginScope)> = Vec::new();
     let Ok(user) = user_plugins_dir() else {
         log::info!("plugins: skip discovery before a user environment is bound");
@@ -183,7 +185,7 @@ pub fn discover_plugin_dirs() -> Result<Vec<(PathBuf, PluginScope)>> {
             }
         }
     }
-    if let Ok(workspace) = workspace_plugins_dir() {
+    if let Ok(workspace) = workspace_plugins_dir(ctx) {
         for path in crate::env::list_child_paths_in_session(&workspace)? {
             if crate::env::path_is_dir_in_session(&path)
                 && crate::env::path_is_file_in_session(&path.join(PLUGIN_MANIFEST_FILE))

@@ -106,11 +106,14 @@ pub struct FileWriteLockManager {
 }
 
 impl FileWriteLockManager {
-    fn normalize_existing_or_future_path(path: &Path) -> anyhow::Result<PathBuf> {
+    fn normalize_existing_or_future_path(
+        ctx: &crate::session_ctx::SessionCtx,
+        path: &Path,
+    ) -> anyhow::Result<PathBuf> {
         let absolute = if path.is_absolute() {
             path.to_path_buf()
         } else {
-            let root = crate::tools::file::resolve_tool_workspace_root()
+            let root = crate::tools::file::resolve_tool_workspace_root(ctx)
                 .map_err(|error| anyhow::anyhow!("无法解析文件锁工作目录: {error}"))?;
             root.join(path)
         };
@@ -176,9 +179,10 @@ impl FileWriteLockManager {
 
     pub async fn lock_path(
         &self,
+        ctx: &crate::session_ctx::SessionCtx,
         path: &Path,
     ) -> anyhow::Result<(OwnedMutexGuard<()>, Duration, PathBuf)> {
-        let normalized = Self::normalize_existing_or_future_path(path)?;
+        let normalized = Self::normalize_existing_or_future_path(ctx, path)?;
         let lock = {
             let mut locks = self.locks.lock().await;
             locks
@@ -2407,6 +2411,13 @@ mod active_main_task_board_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    /// 文件锁的路径规范化要显式 ctx（生产入口由分发点构造）。
+    fn lock_ctx(dir: &std::path::Path) -> crate::session_ctx::SessionCtx {
+        let session =
+            crate::env::SessionEnv::open_roots("test", dir, dir, dir).expect("session");
+        crate::session_ctx::SessionCtx::new(session.environment(), "test", "", dir)
+    }
+
     fn seed_running_child_board(state: &AppState, conv: &str, turn: &str, task_id: &str) -> String {
         let parent = main_turn_task_board_store_key(conv, turn);
         let child = sub_agent_task_board_store_key(&parent, task_id);
@@ -3752,13 +3763,15 @@ mod active_main_task_board_tests {
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let mut tasks = Vec::new();
+        let ctx = lock_ctx(tmp.path());
 
         for path in aliases {
             let manager = manager.clone();
             let active = active.clone();
             let peak = peak.clone();
+            let ctx = ctx.clone();
             tasks.push(tokio::spawn(async move {
-                let (_guard, _, _) = manager.lock_path(&path).await.expect("lock");
+                let (_guard, _, _) = manager.lock_path(&ctx, &path).await.expect("lock");
                 let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3778,10 +3791,17 @@ mod active_main_task_board_tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let direct = tmp.path().join("future.txt");
         let alias = tmp.path().join(".").join("future.txt");
+        let ctx = lock_ctx(tmp.path());
 
-        let (first_guard, _, first_key) = manager.lock_path(&direct).await.expect("first lock");
+        let (first_guard, _, first_key) = manager
+            .lock_path(&ctx, &direct)
+            .await
+            .expect("first lock");
         drop(first_guard);
-        let (_second_guard, _, second_key) = manager.lock_path(&alias).await.expect("second lock");
+        let (_second_guard, _, second_key) = manager
+            .lock_path(&ctx, &alias)
+            .await
+            .expect("second lock");
 
         assert_eq!(first_key, second_key);
         assert!(first_key.is_absolute());
@@ -3795,9 +3815,10 @@ mod active_main_task_board_tests {
         let nested = tmp.path().join("nested");
         std::fs::create_dir_all(&nested).expect("nested");
         let sneaky = nested.join("..").join("..").join("outside.txt");
+        let ctx = lock_ctx(tmp.path());
 
         let err = manager
-            .lock_path(&sneaky)
+            .lock_path(&ctx, &sneaky)
             .await
             .expect_err("parent components must not bypass lock normalization");
         let message = format!("{err:#}");
@@ -3816,14 +3837,16 @@ mod active_main_task_board_tests {
         let peak = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let mut tasks = Vec::new();
+        let ctx = lock_ctx(tmp.path());
 
         for path in paths {
             let manager = manager.clone();
             let active = active.clone();
             let peak = peak.clone();
             let barrier = barrier.clone();
+            let ctx = ctx.clone();
             tasks.push(tokio::spawn(async move {
-                let (_guard, _, _) = manager.lock_path(&path).await.expect("lock");
+                let (_guard, _, _) = manager.lock_path(&ctx, &path).await.expect("lock");
                 let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
                 barrier.wait().await;

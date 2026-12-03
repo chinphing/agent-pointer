@@ -55,6 +55,16 @@ pub(super) async fn dispatch_media_understand(
     let run_id = lead_run_id
         .or(sub_run_id)
         .ok_or_else(|| anyhow!("media_understand requires lead or sub scope"))?;
+    // 这条分派链没有工具 ctx：与改动前一致，取线程绑定环境构造一次（拿不到就是
+    // None，`media_env` 会明确报错，不回落宿主）。
+    let session_ctx = crate::env::current_session().map(|session| {
+        crate::session_ctx::SessionCtx::new(
+            session.environment(),
+            crate::session_user_env::current_session_user_id().unwrap_or_default(),
+            conversation_id,
+            session.workspace_root(),
+        )
+    });
     dispatch_media_understand_async(MediaUnderstandDispatchContext {
         settings: &provider.settings,
         conversation_id,
@@ -64,7 +74,7 @@ pub(super) async fn dispatch_media_understand(
         stream: stream.clone(),
         message_id: message_id.to_string(),
         tool_call_id: tc.id.clone(),
-        session: None,
+        session: session_ctx.as_ref(),
     })
     .await
 }

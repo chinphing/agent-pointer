@@ -181,7 +181,7 @@ fn grep_one_path_with_searcher(
         Ok(r) => r,
         Err(_) => return Ok(()),
     };
-    let path_abs = path_display_abs(Some(ctx), file_path);
+    let path_abs = path_display_abs(ctx, file_path);
     let mut sink = GrepJsonSink {
         path_abs,
         results,
@@ -344,12 +344,12 @@ pub(crate) fn execute_file_grep_payload_with(
     }
 
     let scope = {
-        let p = resolve_existing_read_path(Some(ctx), &root, path_arg, "grep")?;
+        let p = resolve_existing_read_path(ctx, &root, path_arg, "grep")?;
         let meta = env
             .metadata(&p)
             .map_err(|e| {
                 path_error_with_hints(
-                    Some(ctx),
+                    ctx,
                     &root,
                     path_arg,
                     format!("grep path 无效: {e}"),
@@ -365,7 +365,7 @@ pub(crate) fn execute_file_grep_payload_with(
             GrepScope::SingleFile { file: p }
         } else {
             return Err(path_error_with_hints(
-                Some(ctx),
+                ctx,
                 &root,
                 path_arg,
                 format!("grep path 必须是已存在的文件或目录: {}", p.display()),
@@ -378,8 +378,8 @@ pub(crate) fn execute_file_grep_payload_with(
     let mut output_capped = false;
     let mut skipped_large: usize = 0;
     let (root_field, single_file) = match &scope {
-        GrepScope::Walk { start, .. } => (path_display_abs(Some(ctx), start), false),
-        GrepScope::SingleFile { file } => (path_display_abs(Some(ctx), file), true),
+        GrepScope::Walk { start, .. } => (path_display_abs(ctx, start), false),
+        GrepScope::SingleFile { file } => (path_display_abs(ctx, file), true),
     };
 
     match scope {

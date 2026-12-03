@@ -1,4 +1,4 @@
-use super::path::{path_display_abs, resolve_writable_path_with_ctx};
+use super::path::{path_display_abs, resolve_writable_path};
 use super::tool_env;
 use crate::text_diff::compute_diff_lines;
 use anyhow::{anyhow, Result};
@@ -32,7 +32,7 @@ pub(crate) fn execute_file_write_payload(
         .ok_or_else(|| anyhow!("缺少 path"))?;
     let content = resolve_file_write_content(args.get("content"))?;
 
-    let full = resolve_writable_path_with_ctx(Some(ctx), root, path)?;
+    let full = resolve_writable_path(ctx, root, path)?;
     let env = tool_env(ctx, root)?;
     let old_content = if env.exists(&full) {
         env.read_to_string(&full)
@@ -40,7 +40,7 @@ pub(crate) fn execute_file_write_payload(
     } else {
         info!(
             "file_write: creating new file path={}",
-            path_display_abs(Some(ctx), &full)
+            path_display_abs(ctx, &full)
         );
         String::new()
     };
@@ -49,7 +49,7 @@ pub(crate) fn execute_file_write_payload(
     {
         log::warn!(
             "file_write: turn baseline save failed path={}: {error:#}",
-            path_display_abs(Some(ctx), &full)
+            path_display_abs(ctx, &full)
         );
     }
     if let Some(parent) = full.parent() {
@@ -59,7 +59,7 @@ pub(crate) fn execute_file_write_payload(
     env.write_file(&full, content.as_bytes())
         .map_err(|e| anyhow!("写入失败: {e}"))?;
     let (_diff_lines, stats) = compute_diff_lines(&old_content, &content);
-    let display = path_display_abs(Some(ctx), &full);
+    let display = path_display_abs(ctx, &full);
     let created = old_content.is_empty();
     info!(
         "file_write: path={}, bytes={}, created={}",

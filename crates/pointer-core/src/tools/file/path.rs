@@ -2,29 +2,18 @@ use anyhow::{anyhow, Result};
 use globset::{Glob, GlobSetBuilder};
 use std::cell::RefCell;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 use crate::env::{ReadScope, WriteScope};
 use crate::session_ctx::SessionCtx;
 
-/// 当前生效的读权限范围。`ctx` 为 `None` 时走过渡期解析（`tools/` 外的公开入口）。
-fn effective_read_scope(ctx: Option<&SessionCtx>) -> ReadScope {
-    match ctx {
-        Some(ctx) => ctx.read_scope(),
-        None => crate::session_ctx::legacy_bound_env()
-            .map(|env| env.capabilities().read_scope)
-            .unwrap_or(ReadScope::Host),
-    }
+/// 当前生效的读权限范围：只认分发点给出的 `ctx`。
+fn effective_read_scope(ctx: &SessionCtx) -> ReadScope {
+    ctx.read_scope()
 }
 
-/// 当前生效的写权限范围。`ctx` 为 `None` 时走过渡期解析（`tools/` 外的公开入口）。
-fn effective_write_scope(ctx: Option<&SessionCtx>) -> WriteScope {
-    match ctx {
-        Some(ctx) => ctx.write_scope(),
-        None => crate::session_ctx::legacy_bound_env()
-            .map(|env| env.capabilities().write_scope)
-            .unwrap_or(WriteScope::Host),
-    }
+/// 当前生效的写权限范围：只认分发点给出的 `ctx`。
+fn effective_write_scope(ctx: &SessionCtx) -> WriteScope {
+    ctx.write_scope()
 }
 
 // Predefined file type globs (align with ripgrep; small curated set).
@@ -115,22 +104,19 @@ pub(crate) fn build_glob_set(globs: Option<&[String]>) -> Result<Option<globset:
 }
 
 /// Expand `~` / `~/…` to the session user's home directory.
-fn session_home_for_tilde(ctx: Option<&SessionCtx>) -> Option<std::path::PathBuf> {
-    if let Some(ctx) = ctx {
-        let home = ctx.home_root().to_path_buf();
-        return if home.as_os_str().is_empty() {
-            None
-        } else {
-            Some(home)
-        };
+fn session_home_for_tilde(ctx: &SessionCtx) -> Option<std::path::PathBuf> {
+    let home = ctx.home_root().to_path_buf();
+    if home.as_os_str().is_empty() {
+        None
+    } else {
+        Some(home)
     }
-    crate::session_ctx::legacy_home_root()
 }
 
 // 宿主访问例外：`~/` 展开成宿主主目录（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub(crate) fn expand_user_path_for_file(
-    ctx: Option<&SessionCtx>,
+    ctx: &SessionCtx,
     user_path: &str,
 ) -> Result<String> {
     let session_home = session_home_for_tilde(ctx);
@@ -258,112 +244,45 @@ impl Drop for AgentWorkspaceGuard {
 // 因此非 Local 档位一律走 `Environment`，且不再做宿主 canonicalize（沙箱路径已规范化）。
 // ---------------------------------------------------------------------------
 
-/// 路径该问哪个环境。`Some(ctx)` 是工具执行路径的唯一答案（分发点已构造）；
-/// `None` 是过渡期解析（`tools/` 外的公开入口），走
-/// [`crate::session_ctx::resolve_for_path`] 的显式归属链。
-///
-/// 返回 `Ok(None)` 表示「本机路径，且既没有用户也没有会话」——按宿主处理。
-pub(super) fn runtime_env_for(
-    ctx: Option<&SessionCtx>,
-    path: &Path,
-) -> Result<Option<Arc<dyn crate::env::Environment>>> {
-    match ctx {
-        Some(ctx) => Ok(Some(ctx.io_arc())),
-        None => Ok(crate::session_ctx::resolve_for_path(path)?.map(|ctx| ctx.io_arc())),
-    }
+/// 路径是否存在：只问分发点给出的环境。
+fn env_exists(ctx: &SessionCtx, path: &Path) -> bool {
+    ctx.io().exists(path)
 }
 
-// 宿主访问例外：未绑定会话环境时的宿主兜底（`env::path_is_dir_in_session` 的 `Ok(None)` 分支）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn env_is_dir(ctx: Option<&SessionCtx>, path: &Path) -> bool {
-    match runtime_env_for(ctx, path) {
-        Ok(None) => path.is_dir(),
-        Ok(Some(env)) => env.metadata(path).map(|m| m.is_dir).unwrap_or(false),
-        Err(error) => {
-            log::warn!(
-                "file tool: is_dir refused for {}: {error:#}",
-                path.display()
-            );
-            false
-        }
-    }
+/// 路径是否是目录：只问分发点给出的环境。
+fn env_is_dir(ctx: &SessionCtx, path: &Path) -> bool {
+    ctx.io().metadata(path).map(|m| m.is_dir).unwrap_or(false)
 }
 
-// 宿主访问例外：未绑定会话环境时的宿主兜底（`env::path_exists_in_session` 的 `Ok(None)` 分支）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn env_exists(ctx: Option<&SessionCtx>, path: &Path) -> bool {
-    match runtime_env_for(ctx, path) {
-        Ok(None) => path.exists(),
-        Ok(Some(env)) => env.exists(path),
-        Err(error) => {
-            log::warn!(
-                "file tool: exists refused for {}: {error:#}",
-                path.display()
-            );
-            false
-        }
-    }
-}
-
-// 宿主访问例外：未绑定会话环境时的宿主兜底（`env::path_is_dir_in_session` 的 `Ok(None)` 分支）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 目录判定，**把失败原因交给调用方**。
 ///
 /// 与 [`env_is_dir`] 的差别只在错误口径：`env_is_dir` 服务「存在吗」这类布尔
-/// 场景（失败记 warn 返回 false），这里服务 glob 前缀这类必须说清原因的场景——
-/// 沙箱路径没有会话环境时不能报成「前缀不存在」。
-pub(super) fn env_dir_state(ctx: Option<&SessionCtx>, path: &Path) -> Result<bool> {
-    match runtime_env_for(ctx, path)? {
-        Some(env) => Ok(env.metadata(path).map(|m| m.is_dir).unwrap_or(false)),
-        None => Ok(path.is_dir()),
-    }
+/// 场景（失败返回 false），这里服务 glob 前缀这类必须说清原因的场景——沙箱路径
+/// 没有会话环境时不能报成「前缀不存在」。
+pub(super) fn env_dir_state(ctx: &SessionCtx, path: &Path) -> Result<bool> {
+    Ok(env_is_dir(ctx, path))
 }
 
-// 宿主访问例外：未绑定会话环境时的宿主兜底（`env::canonicalize_in_session` 的 `Ok(None)` 分支）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn env_canonicalize(ctx: Option<&SessionCtx>, path: &Path) -> PathBuf {
-    match runtime_env_for(ctx, path) {
-        Ok(Some(env)) => env
-            .canonicalize(path)
-            .unwrap_or_else(|_| path.to_path_buf()),
-        Ok(None) => path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
-        Err(error) => {
-            log::warn!(
-                "file tool: canonicalize refused for {}: {error:#}",
-                path.display()
-            );
-            path.to_path_buf()
-        }
-    }
+/// 路径规范化：只问分发点给出的环境；失败时保留原样（调用方要的是展示/比较）。
+fn env_canonicalize(ctx: &SessionCtx, path: &Path) -> PathBuf {
+    ctx.io()
+        .canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// 工具层的工作区根：**只认显式归属的来源**。
 ///
 /// 顺序：本线程的会话内覆盖（`set_runtime_workspace_root`，例如委派 coder 前换目录）
-/// → 当前工具上下文 → 本回合快照。**不再看裸 `current_env()`**：线程上残留的
-/// 环境可能是别的用户的（并发回合复用 worker 线程时的现场故障），把它当工作区
-/// 就是把别人的用户树当自己的。
-pub fn workspace_root_from_override_or_settings() -> String {
+/// → 分发点给出的 `ctx` 的工作区。**不再查任何环境**：线程上残留的环境可能是别的
+/// 用户的（并发回合复用 worker 线程时的现场故障），把它当工作区就是把别人的用户树
+/// 当自己的。
+pub fn workspace_root_from_override(ctx: &SessionCtx) -> String {
     if let Some(root) = CONVERSATION_WORKSPACE_ROOT.with(|c| c.borrow().clone()) {
         if !root.trim().is_empty() {
             return root;
         }
     }
-    if let Some(ctx) = crate::tools::context::current_tool_context() {
-        return ctx.workspace_root().display().to_string();
-    }
-    if let Some(root) = crate::env::session_snapshot::current_workspace_root() {
-        return root.display().to_string();
-    }
-    // 同步紧作用域（`spawn_blocking` 闭包）：线程上绑着会话环境，而且能说清归属
-    // 才算数。没有身份的环境是别的回合留下的残留 —— 把它当工作区就是把别人的
-    // 用户树当自己的。
-    if crate::session_user_env::current_identity().is_some() {
-        if let Some(session) = crate::env::current_session() {
-            return session.workspace_root().display().to_string();
-        }
-    }
-    String::new()
+    ctx.workspace().display().to_string()
 }
 
 /// Update the in-flight conversation workspace (e.g. before delegating to **coder**).
@@ -378,20 +297,14 @@ pub fn set_runtime_workspace_root(root: String) {
     });
 }
 
-/// Workspace root for file/terminal tools: conversation override, else the bound
-/// environment's root.
+/// Workspace root for file/terminal tools: conversation override, else `ctx`'s workspace.
 ///
 /// **不再回落到用户设置**：工作区是会话级概念，`UserSettings::workspace_root` 是
 /// 桌面端遗留的「默认目录」，Web 多用户下既没有界面维护、又是进程级单文件，一旦
-/// 残留沙箱路径就会顶替真实工作区。返回空串表示本线程没有工作区上下文，由
-/// [`resolve_tool_workspace_root`] 报出可操作的错误。
-pub fn resolve_tool_workspace_root() -> Result<PathBuf> {
-    resolve_tool_workspace_root_with_ctx(None)
-}
-
-/// 显式上下文版本：工具执行路径一律用这个（`Some(ctx)`）。
-pub fn resolve_tool_workspace_root_with_ctx(ctx: Option<&SessionCtx>) -> Result<PathBuf> {
-    let raw = workspace_root_from_override_or_settings();
+/// 残留沙箱路径就会顶替真实工作区。返回空串表示没有工作区上下文，由本函数报出
+/// 可操作的错误。
+pub fn resolve_tool_workspace_root(ctx: &SessionCtx) -> Result<PathBuf> {
+    let raw = workspace_root_from_override(ctx);
     let raw = raw.trim();
     if raw.is_empty() {
         return Err(anyhow!(
@@ -400,11 +313,8 @@ pub fn resolve_tool_workspace_root_with_ctx(ctx: Option<&SessionCtx>) -> Result<
     }
     let p = PathBuf::from(raw);
     // 三种失败分开报：环境没绑定 ≠ 沙箱里没这个路径 ≠ 宿主目录不存在。
-    // `Some(ctx)` 时环境由分发点给出；`None` 时按过渡期链路解析，未绑定时按宿主判断，
-    // 与 `env_is_dir` 同一套约定——不能换成 `effective_env()`，后者在未绑定时会按
-    // 部署档位返回 `DeniedEnv`，把 local 账号的宿主路径一律判成不存在。
-    let bound = runtime_env_for(ctx, &p)?;
-    if let Some(err) = crate::env::workspace_dir_error(bound.as_deref(), &p) {
+    // 环境只有一个来源——分发点给出的 `ctx`。
+    if let Some(err) = crate::env::workspace_dir_error(Some(ctx.io()), &p) {
         return Err(err);
     }
     if is_filesystem_root(&p) {
@@ -444,16 +354,6 @@ fn push_writable_root(roots: &mut Vec<PathBuf>, path: PathBuf, pinned: Option<&P
 
 // 宿主访问例外：可写根清单含宿主标准目录（`host::user_home` / `host::app_data`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-/// 权限范围查询用的环境句柄。`Some(ctx)` 时就是分发点给出的那一个。
-fn bound_env_for_scope(ctx: Option<&SessionCtx>) -> Option<Arc<dyn crate::env::Environment>> {
-    match ctx {
-        Some(ctx) => Some(ctx.io_arc()),
-        None => crate::session_ctx::legacy_bound_env(),
-    }
-}
-
-// 宿主访问例外：可写根清单含宿主标准目录（`host::user_home` / `host::app_data`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Allowed write roots for `file_write` / `file_edit`: workspace, home, temp, and common user data dirs.
 ///
 /// The conversation workspace is always kept as the first entry and is never removed when
@@ -461,7 +361,7 @@ fn bound_env_for_scope(ctx: Option<&SessionCtx>) -> Option<Arc<dyn crate::env::E
 /// disappear from the list and break any consumer that assumes `roots[0]` is the workspace.
 #[cfg_attr(not(test), allow(dead_code))] // 仅测试直接调用；工具路径走 `writable_path_roots_at`
 pub fn writable_path_roots(
-    ctx: Option<&SessionCtx>,
+    ctx: &SessionCtx,
     workspace_root: &Path,
 ) -> Result<Vec<PathBuf>> {
     writable_path_roots_at(ctx, workspace_root, dirs::home_dir().as_deref())
@@ -471,7 +371,7 @@ pub fn writable_path_roots(
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Same as [`writable_path_roots`], with an explicit home entry (no env read).
 pub fn writable_path_roots_at(
-    ctx: Option<&SessionCtx>,
+    ctx: &SessionCtx,
     workspace_root: &Path,
     home: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
@@ -482,10 +382,7 @@ pub fn writable_path_roots_at(
         WriteScope::None => return Err(anyhow!("当前环境不允许写文件")),
         WriteScope::Workspace => return Ok(vec![ws]),
         WriteScope::User => {
-            let Some(env) = bound_env_for_scope(ctx) else {
-                log::warn!("file tool: user write scope without a session");
-                return Err(anyhow!("文件工具缺少当前用户的执行环境"));
-            };
+            let env = ctx.io_arc();
             if env.is_denied() || env.path_map().is_host_passthrough() {
                 log::warn!("file tool: user write scope refused a passthrough environment");
                 return Err(anyhow!("文件工具缺少当前用户的执行环境"));
@@ -552,7 +449,7 @@ fn path_under_any_root(candidate: &Path, roots: &[PathBuf]) -> bool {
 }
 
 fn resolve_absolute_under_roots(
-    ctx: Option<&SessionCtx>,
+    ctx: &SessionCtx,
     roots: &[PathBuf],
     abs: &Path,
 ) -> Result<PathBuf> {
@@ -632,28 +529,6 @@ fn resolve_relative_under_workspace(root: &Path, user_path: &str) -> Result<Path
     Ok(acc)
 }
 
-/// 写入路径必须属于一个**能说清归属**的会话。
-///
-/// 线程上绑着会话环境、却没有任何身份 / 工具上下文 / 回合快照与之对应时，那份
-/// 环境就是别的回合留下的残留：拿它算写入根会把待写路径映射进别人的用户树。
-/// 完全没有绑定环境时保持既有语义（宿主直跑 / 未绑定的单元测试）。
-fn ensure_writable_session_is_attributable(ctx: Option<&SessionCtx>) -> Result<()> {
-    // 显式上下文本身就是「归属证明」：分发点已经说清这次写属于哪个会话。
-    if ctx.is_some() {
-        return Ok(());
-    }
-    if crate::tools::context::current_tool_context().is_some()
-        || crate::env::session_snapshot::current().is_some()
-        || crate::session_user_env::current_session_user_id().is_some()
-        || crate::env::current_session().is_none()
-    {
-        return Ok(());
-    }
-    anyhow::bail!(
-        "文件工具缺少当前用户的执行环境：线程上的会话环境没有归属，拒绝据此解析写入路径"
-    )
-}
-
 /// Resolve `user_path` for `file_write` / `file_edit`.
 ///
 /// Relative paths stay under the **conversation workspace** (`workspace_root` canonicalized).
@@ -662,17 +537,14 @@ fn ensure_writable_session_is_attributable(ctx: Option<&SessionCtx>) -> Result<(
 ///
 /// Absolute paths (including expanded `~`) may target workspace, user home, system temp,
 /// standard user data dirs, or Pointer app data.
-pub fn resolve_writable_path(workspace_root: &Path, user_path: &str) -> Result<PathBuf> {
-    resolve_writable_path_with_ctx(None, workspace_root, user_path)
-}
-
-/// 显式上下文版本：工具执行路径一律用这个（`Some(ctx)`）。
-pub fn resolve_writable_path_with_ctx(
-    ctx: Option<&SessionCtx>,
+///
+/// 归属证明就是 `ctx` 本身：分发点已经说清这次写属于哪个会话，这里不再向线程局部
+/// 追问「有没有身份」。
+pub fn resolve_writable_path(
+    ctx: &SessionCtx,
     workspace_root: &Path,
     user_path: &str,
 ) -> Result<PathBuf> {
-    ensure_writable_session_is_attributable(ctx)?;
     let roots = writable_path_roots(ctx, workspace_root)?;
     let workspace = env_canonicalize(ctx, workspace_root);
     let expanded = expand_user_path_for_file(ctx, user_path)?;
@@ -703,7 +575,7 @@ pub fn resolve_writable_path_with_ctx(
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn resolve_writable_path_at(
-    ctx: Option<&SessionCtx>,
+    ctx: &SessionCtx,
     workspace_root: &Path,
     user_path: &str,
     home: Option<&Path>,
@@ -736,7 +608,7 @@ pub fn resolve_writable_path_at(
 /// Resolve an **absolute** path for `file:write` / `file:edit`: must stay under canonical `root`.
 /// The target file (or missing parent dirs) may not exist yet; resolution walks up to an
 fn resolve_absolute_under_workspace(
-    ctx: Option<&SessionCtx>,
+    ctx: &SessionCtx,
     root: &Path,
     abs: &Path,
 ) -> Result<PathBuf> {
@@ -745,13 +617,8 @@ fn resolve_absolute_under_workspace(
 
 /// Resolve `user_path` (relative to root, or absolute but must stay under canonical `root`).
 /// Rejects traversal outside root.
-pub fn resolve_within_workspace_root(root: &Path, user_path: &str) -> Result<PathBuf> {
-    resolve_within_workspace_root_with_ctx(None, root, user_path)
-}
-
-/// 显式上下文版本：工具执行路径一律用这个（`Some(ctx)`）。
-pub fn resolve_within_workspace_root_with_ctx(
-    ctx: Option<&SessionCtx>,
+pub fn resolve_within_workspace_root(
+    ctx: &SessionCtx,
     root: &Path,
     user_path: &str,
 ) -> Result<PathBuf> {
@@ -796,7 +663,7 @@ pub fn resolve_within_workspace_root_with_ctx(
 }
 
 /// Absolute path string for tool JSON responses. Prefer [`Path::canonicalize`] when it succeeds.
-pub(crate) fn path_display_abs(ctx: Option<&SessionCtx>, path: &Path) -> String {
+pub(crate) fn path_display_abs(ctx: &SessionCtx, path: &Path) -> String {
     env_canonicalize(ctx, path).display().to_string()
 }
 
@@ -848,7 +715,7 @@ fn path_name_similarity(want: &str, candidate: &str) -> u32 {
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Parent directory to list when `user_path` does not exist, plus the missing final name.
 fn listing_base_for_missing_path(
-    ctx: Option<&SessionCtx>,
+    ctx: &SessionCtx,
     workspace_root: &Path,
     user_path: &str,
 ) -> Option<(PathBuf, String)> {
@@ -884,7 +751,7 @@ fn listing_base_for_missing_path(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .and_then(|parent| {
-                resolve_within_workspace_root_with_ctx(ctx, &root, parent.to_str()?).ok()
+                resolve_within_workspace_root(ctx, &root, parent.to_str()?).ok()
             })
             .filter(|p| p.exists() && p.is_dir())
             .map(|p| p.canonicalize().unwrap_or(p))
@@ -894,7 +761,7 @@ fn listing_base_for_missing_path(
 }
 
 fn collect_path_hints(
-    ctx: Option<&SessionCtx>,
+    ctx: &SessionCtx,
     workspace_root: &Path,
     user_path: &str,
 ) -> Vec<String> {
@@ -902,20 +769,14 @@ fn collect_path_hints(
     else {
         return Vec::new();
     };
-    // 提示只需要一个能列目录的句柄：有会话环境就用它，没绑定（测试 / 工具自检）
-    // 就显式按宿主处理。不能用 `effective_env()`——沙箱部署下那是 `DeniedEnv`，
-    // 连提示都列不出来，用户只看到一句干巴巴的「路径不存在」。
-    let env = match runtime_env_for(ctx, workspace_root) {
-        Ok(Some(env)) if !env.path_map().is_host_passthrough() && !env.is_denied() => env,
-        Ok(Some(_)) | Ok(None) => {
-            log::warn!("file tool: path hints skipped, no user environment");
-            return Vec::new();
-        }
-        Err(error) => {
-            log::warn!("file tool: path hints skipped: {error:#}");
-            return Vec::new();
-        }
-    };
+    // 提示只需要一个能列目录的句柄，就是分发点给出的那一个。不能用
+    // `effective_env()`——沙箱部署下那是 `DeniedEnv`，连提示都列不出来，
+    // 用户只看到一句干巴巴的「路径不存在」。
+    let env = ctx.io_arc();
+    if env.path_map().is_host_passthrough() || env.is_denied() {
+        log::warn!("file tool: path hints skipped, no user environment");
+        return Vec::new();
+    }
     let Ok(entries) = env.list_dir(&list_base) else {
         return Vec::new();
     };
@@ -967,7 +828,7 @@ fn collect_path_hints(
 
 /// 路径提示只需要一个能列目录的环境句柄（见 [`collect_path_hints`]）。
 pub(crate) fn path_error_with_hints(
-    ctx: Option<&SessionCtx>,
+    ctx: &SessionCtx,
     workspace_root: &Path,
     user_path: &str,
     message: impl std::fmt::Display,
@@ -982,12 +843,12 @@ pub(crate) fn path_error_with_hints(
 
 /// Resolve a path for read-only tools that require an existing file or directory.
 pub(crate) fn resolve_existing_read_path(
-    ctx: Option<&SessionCtx>,
+    ctx: &SessionCtx,
     workspace_root: &Path,
     user_path: &str,
     purpose: &str,
 ) -> Result<PathBuf> {
-    let p = resolve_accessible_path_with_ctx(ctx, workspace_root, user_path).map_err(|e| {
+    let p = resolve_accessible_path(ctx, workspace_root, user_path).map_err(|e| {
         path_error_with_hints(
             ctx,
             workspace_root,
@@ -1009,11 +870,11 @@ pub(crate) fn resolve_existing_read_path(
 
 /// Best-effort absolute display for a user-supplied path in read errors (batch budget skips, etc.).
 pub(crate) fn path_display_for_read_request(
-    ctx: Option<&SessionCtx>,
+    ctx: &SessionCtx,
     workspace_root: &Path,
     path_str: &str,
 ) -> String {
-    resolve_accessible_path_with_ctx(ctx, workspace_root, path_str)
+    resolve_accessible_path(ctx, workspace_root, path_str)
         .map(|p| path_display_abs(ctx, &p))
         .unwrap_or_else(|_| path_str.to_string())
 }
@@ -1022,13 +883,8 @@ pub(crate) fn path_display_for_read_request(
 /// **Absolute** paths are canonicalized as-is so other projects can be read when the user provides them.
 ///
 /// 绑定非 Host 读权限的环境时，绝对路径必须落在允许范围内（工作区 / 用户目录）。
-pub fn resolve_accessible_path(workspace_root: &Path, user_path: &str) -> Result<PathBuf> {
-    resolve_accessible_path_with_ctx(None, workspace_root, user_path)
-}
-
-/// 显式上下文版本：工具执行路径一律用这个（`Some(ctx)`）。
-pub fn resolve_accessible_path_with_ctx(
-    ctx: Option<&SessionCtx>,
+pub fn resolve_accessible_path(
+    ctx: &SessionCtx,
     workspace_root: &Path,
     user_path: &str,
 ) -> Result<PathBuf> {
@@ -1042,7 +898,7 @@ pub fn resolve_accessible_path_with_ctx(
     }
     let path = Path::new(user_path.as_str());
     if path.is_absolute() {
-        // 存在性按分发点给出的环境判断；`None` 时按过渡期链路（与 `env_exists` 同约定）。
+        // 存在性按分发点给出的环境判断。
         if !env_exists(ctx, path) {
             return Err(anyhow!("路径无效或不存在: {}", path.display()));
         }
@@ -1052,7 +908,7 @@ pub fn resolve_accessible_path_with_ctx(
         }
         return Ok(resolved);
     }
-    resolve_within_workspace_root_with_ctx(ctx, &workspace_root, user_path.as_str())
+    resolve_within_workspace_root(ctx, &workspace_root, user_path.as_str())
 }
 
 /// Same as [`resolve_accessible_path`], with an explicit home for `~`.
@@ -1061,7 +917,7 @@ pub fn resolve_accessible_path_with_ctx(
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn resolve_accessible_path_at(
-    ctx: Option<&SessionCtx>,
+    ctx: &SessionCtx,
     workspace_root: &Path,
     user_path: &str,
     home: Option<&Path>,
@@ -1078,7 +934,6 @@ pub fn resolve_accessible_path_at(
     }
     let path = Path::new(user_path.as_str());
     if path.is_absolute() {
-        // 同上：`None` 时按过渡期链路判断存在性。
         if !env_exists(ctx, path) {
             return Err(anyhow!("路径无效或不存在: {}", path.display()));
         }
@@ -1088,19 +943,16 @@ pub fn resolve_accessible_path_at(
         }
         return Ok(resolved);
     }
-    resolve_within_workspace_root(&workspace_root, user_path.as_str())
+    resolve_within_workspace_root(ctx, &workspace_root, user_path.as_str())
 }
 
-fn read_allowed(ctx: Option<&SessionCtx>, resolved: &Path, workspace_root: &Path) -> bool {
+fn read_allowed(ctx: &SessionCtx, resolved: &Path, workspace_root: &Path) -> bool {
     match effective_read_scope(ctx) {
         ReadScope::Host => true,
         ReadScope::None => false,
         ReadScope::Workspace => resolved.starts_with(workspace_root),
         ReadScope::User => {
-            let Some(env) = bound_env_for_scope(ctx) else {
-                log::warn!("file tool: user read scope without a session");
-                return false;
-            };
+            let env = ctx.io_arc();
             if env.is_denied() || env.path_map().is_host_passthrough() {
                 log::warn!("file tool: user read scope refused a passthrough environment");
                 return false;
@@ -1115,34 +967,27 @@ mod resolve_root_tests {
     // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
-    use crate::env::{Capabilities, EnvironmentGuard, SessionEnv};
+    use crate::env::{Capabilities, SessionEnv};
 
-    /// 绑定「有归属」的会话（环境 + 身份）：没有身份的环境是残留，工作区解析会拒绝。
-    fn bind_dir(
-        dir: &std::path::Path,
-    ) -> (
-        EnvironmentGuard,
-        crate::session_user_env::SessionUserIdGuard,
-    ) {
-        let scope = crate::env::SessionScope::id_for("test", "").expect("scope id");
-        let env = EnvironmentGuard::enter(
-            SessionEnv::open_roots(&scope, dir, dir, dir).expect("session"),
-        );
-        let user = crate::session_user_env::SessionUserIdGuard::enter("test".to_string());
-        (env, user)
+    /// 显式上下文：工具入口一律要求 `&SessionCtx`，测试按同一契约构造，
+    /// 不再依赖线程局部的隐式绑定。
+    fn ctx_for(dir: &std::path::Path) -> SessionCtx {
+        let session = SessionEnv::open_roots("test", dir, dir, dir).expect("session");
+        SessionCtx::new(session.environment(), "test", "", dir)
     }
 
-    fn bind_caps(dir: &std::path::Path, caps: Capabilities) -> EnvironmentGuard {
-        EnvironmentGuard::enter(
-            SessionEnv::open_with("test", dir, dir, dir, Some(caps)).expect("session"),
-        )
+    fn ctx_with_caps(dir: &std::path::Path, caps: Capabilities) -> SessionCtx {
+        let session =
+            SessionEnv::open_with("test", dir, dir, dir, Some(caps)).expect("session");
+        SessionCtx::new(session.environment(), "test", "", dir)
     }
 
     #[test]
     fn resolve_tool_workspace_root_uses_conversation_guard() {
         let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_for(dir.path());
         let _g = ConversationWorkspaceGuard::enter(dir.path().display().to_string());
-        let got = resolve_tool_workspace_root().unwrap();
+        let got = resolve_tool_workspace_root(&ctx).unwrap();
         assert_eq!(got, dir.path().canonicalize().unwrap());
     }
 
@@ -1151,26 +996,28 @@ mod resolve_root_tests {
         if !cfg!(unix) {
             return;
         }
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_for(dir.path());
         let _g = ConversationWorkspaceGuard::enter("/".into());
-        let err = resolve_tool_workspace_root().unwrap_err().to_string();
+        let err = resolve_tool_workspace_root(&ctx).unwrap_err().to_string();
         assert!(err.contains("文件系统根"), "{err}");
     }
 
     #[test]
-    fn resolve_tool_workspace_root_prefers_bound_environment() {
+    fn resolve_tool_workspace_root_uses_ctx_workspace() {
         let dir = tempfile::tempdir().unwrap();
-        let _g = bind_dir(dir.path());
-        let got = resolve_tool_workspace_root().unwrap();
+        let ctx = ctx_for(dir.path());
+        let got = resolve_tool_workspace_root(&ctx).unwrap();
         assert_eq!(got, dir.path().canonicalize().unwrap());
     }
 
     #[test]
-    fn conversation_override_still_wins_over_bound_environment() {
+    fn conversation_override_still_wins_over_ctx_workspace() {
         let env_dir = tempfile::tempdir().unwrap();
         let override_dir = tempfile::tempdir().unwrap();
-        let _env = bind_dir(env_dir.path());
+        let ctx = ctx_for(env_dir.path());
         let _g = ConversationWorkspaceGuard::enter(override_dir.path().display().to_string());
-        let got = resolve_tool_workspace_root().unwrap();
+        let got = resolve_tool_workspace_root(&ctx).unwrap();
         let want = override_dir.path().canonicalize().unwrap();
         assert_eq!(got.canonicalize().unwrap_or(got), want);
     }
@@ -1184,7 +1031,7 @@ mod resolve_root_tests {
         let inside_file = ws.path().join("inside.txt");
         std::fs::write(&inside_file, b"y").unwrap();
 
-        let _g = bind_caps(
+        let ctx = ctx_with_caps(
             ws.path(),
             Capabilities {
                 read_scope: ReadScope::Workspace,
@@ -1192,8 +1039,8 @@ mod resolve_root_tests {
             },
         );
 
-        assert!(resolve_accessible_path(ws.path(), inside_file.to_str().unwrap()).is_ok());
-        let err = resolve_accessible_path(ws.path(), outside_file.to_str().unwrap())
+        assert!(resolve_accessible_path(&ctx, ws.path(), inside_file.to_str().unwrap()).is_ok());
+        let err = resolve_accessible_path(&ctx, ws.path(), outside_file.to_str().unwrap())
             .unwrap_err()
             .to_string();
         // 会话环境看不见用户树外的宿主文件，读请求在存在性检查就被拒绝。
@@ -1206,40 +1053,48 @@ mod resolve_root_tests {
     #[test]
     fn workspace_write_scope_narrows_writable_roots_to_workspace() {
         let ws = tempfile::tempdir().unwrap();
-        let _g = bind_caps(
+        let ctx = ctx_with_caps(
             ws.path(),
             Capabilities {
                 write_scope: WriteScope::Workspace,
                 ..Capabilities::local()
             },
         );
-        let roots = writable_path_roots(None, ws.path()).unwrap();
+        let roots = writable_path_roots(&ctx, ws.path()).unwrap();
         assert_eq!(roots, vec![ws.path().canonicalize().unwrap()]);
         // 工作区外的绝对路径不再可写。
         let outside = tempfile::tempdir().unwrap();
         let outside_file = outside.path().join("x.txt");
-        assert!(resolve_writable_path(ws.path(), outside_file.to_str().unwrap()).is_err());
+        assert!(resolve_writable_path(&ctx, ws.path(), outside_file.to_str().unwrap()).is_err());
     }
 
     #[test]
     fn write_scope_none_rejects_all_writes() {
         let ws = tempfile::tempdir().unwrap();
-        let _g = bind_caps(
+        let ctx = ctx_with_caps(
             ws.path(),
             Capabilities {
                 write_scope: WriteScope::None,
                 ..Capabilities::local()
             },
         );
-        let err = writable_path_roots(None, ws.path()).unwrap_err().to_string();
+        let err = writable_path_roots(&ctx, ws.path()).unwrap_err().to_string();
         assert!(err.contains("不允许写"), "{err}");
     }
 
+    /// Host 写权限档位仍然列出宿主写入根（工作区固定在首位）。
     #[test]
-    fn unbound_environment_keeps_host_write_roots() {
+    fn host_write_scope_keeps_host_write_roots() {
         let ws = tempfile::tempdir().unwrap();
-        let roots = writable_path_roots(None, ws.path()).unwrap();
-        assert!(roots.len() > 1, "未绑定环境时应保持宿主写入根: {roots:?}");
+        let ctx = ctx_with_caps(
+            ws.path(),
+            Capabilities {
+                write_scope: WriteScope::Host,
+                ..Capabilities::local()
+            },
+        );
+        let roots = writable_path_roots(&ctx, ws.path()).unwrap();
+        assert!(roots.len() > 1, "Host 档位应保留宿主写入根: {roots:?}");
         assert_eq!(roots[0], ws.path().canonicalize().unwrap());
     }
 }
@@ -1250,11 +1105,15 @@ mod workspace_context_tests {
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
 
-    /// 没有会话覆盖、也没有绑定环境时，不再回落到用户设置，而是报出可操作的错。
+    /// 没有会话覆盖、`ctx` 也没有工作区时，不再回落到用户设置，而是报出可操作的错。
     #[test]
     fn workspace_root_errors_without_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = crate::env::SessionEnv::open_roots("test", dir.path(), dir.path(), dir.path())
+            .expect("session");
+        let ctx = SessionCtx::new(session.environment(), "test", "", "");
         // 确保本线程没有覆盖（测试线程独立，正常为空）。
-        let err = resolve_tool_workspace_root().expect_err("must fail without context");
+        let err = resolve_tool_workspace_root(&ctx).expect_err("must fail without context");
         let msg = format!("{err:#}");
         assert!(msg.contains("未设置工作区"), "unexpected message: {msg}");
         assert!(

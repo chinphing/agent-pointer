@@ -6,10 +6,9 @@
 //! （[`crate::tools::ToolRegistry::invoke`]）构造一次，随调用传给工具实现；工具
 //! 子树内不再向线程局部或回合快照要环境。拿不到上下文就报错，不按部署档位回落。
 //!
-//! 本模块同时承载**过渡期**的隐式解析（[`resolve_for_path`] / [`legacy_bound_env`]）：
-//! 这两条链路只服务 `tools/` 之外的公开入口（`chat_service` / `plugins` /
-//! `read_lints` 复用 `tools::file::path` 的公开函数），工具执行路径不得调用。
-//! 阶段 3.5 删除隐式绑定时一并删除。
+//! 本模块同时承载**唯一的构造点** [`ctx_for_entry`]：只服务 `MEDIA:` 交付链这类
+//! 没有 ctx 参数的入口。工具执行路径必须用分发点给出的 `&SessionCtx`，不得调用它。
+//! 阶段 3F-2 删除隐式绑定时一并删除。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -133,45 +132,17 @@ impl SessionCtx {
 }
 
 // ---------------------------------------------------------------------------
-// 过渡期：`tools/` 之外的公开入口仍需要「没有 ctx 也能解析环境」。
+// 构造点（3F-1）：`tools/` 之外的入口没有显式 ctx 可传。
 //
-// 这两条链路的来源是**显式归属**的（工具上下文 → 回合快照 → 带身份校验的线程绑定
-// → 该会话的环境缓存），不是按部署档位兜底。工具执行路径（`Some(ctx)`）不会走到
-// 这里：分发点已经给出了唯一答案，再解析一次只会把漏传 ctx 藏起来。
+// 归属链是**显式**的（工具上下文 → 回合快照 → 与线程身份一致的线程绑定 → 该会话
+// 的环境缓存），不是按部署档位兜底；拿不到就报错，**不再有「宿主兜底」这一档**。
+//
+// 只服务 `MEDIA:` 交付链（`media/media_marker.rs`）这类没有 ctx 参数的入口；
+// 工具执行路径必须用分发点给出的 `&SessionCtx`。3F-2 删除本函数。
 // ---------------------------------------------------------------------------
 
-/// 线程上绑定且归属可核对的会话环境（过渡期，供 `tools/` 外的调用方使用）。
-pub(crate) fn legacy_bound_env() -> Option<Arc<dyn Environment>> {
-    crate::env::current_env()
-}
-
-/// 过渡期：按会话解析 `~` 的展开根。
-pub(crate) fn legacy_home_root() -> Option<PathBuf> {
-    if let Some(session) = crate::env::current_session() {
-        let home = session.home_root().to_path_buf();
-        if !home.as_os_str().is_empty() {
-            return Some(home);
-        }
-    }
-    let ctx = crate::tools::context::current_tool_context()?;
-    let env = crate::env::session_env::env_for_conversation(ctx.conversation_id())?;
-    let home = env.home_root().to_path_buf();
-    if home.as_os_str().is_empty() {
-        None
-    } else {
-        Some(home)
-    }
-}
-
-/// 过渡期：为一条路径解析出会话上下文（原 `tools::file::path::runtime_env_for`）。
-///
-/// 返回 `Ok(None)` 表示「本机路径，且既没有用户也没有会话」——调用方按宿主处理。
-/// 已经带上用户或会话，或者路径在沙箱里时，必须拿到该会话的环境，否则报错。
-///
-/// 环境只从**有明确所有者**的地方取：工具上下文 → 回合快照 → （阻塞边界上）与线程
-/// 身份一致的线程绑定 → 该会话的环境缓存。线程上残留的环境如果没有身份与之对应，
-/// 一律不当数。
-pub(crate) fn resolve_for_path(path: &Path) -> Result<Option<SessionCtx>> {
+/// 为一条路径构造会话上下文；拿不到就报错。
+pub fn ctx_for_entry(path: &Path) -> Result<SessionCtx> {
     let tool_ctx = crate::tools::context::current_tool_context();
     let snapshot = crate::env::session_snapshot::current();
     let session_user_id = tool_ctx
@@ -192,12 +163,12 @@ pub(crate) fn resolve_for_path(path: &Path) -> Result<Option<SessionCtx>> {
         .or_else(|| snapshot.as_ref().map(|s| s.session().clone()))
     {
         if crate::env::session_env::session_env_matches_user(&session, &session_user_id) {
-            return Ok(Some(SessionCtx::new(
+            return Ok(SessionCtx::new(
                 session.environment(),
                 session_user_id,
                 conversation_id,
                 session.workspace_root(),
-            )));
+            ));
         }
         log::info!(
             "session ctx: bound session scope={} does not match user={session_user_id}, ignoring it",
@@ -212,23 +183,17 @@ pub(crate) fn resolve_for_path(path: &Path) -> Result<Option<SessionCtx>> {
                 session.environment().as_ref(),
                 &session_user_id,
             ) {
-                return Ok(Some(SessionCtx::new(
+                return Ok(SessionCtx::new(
                     session.environment(),
                     session_user_id,
                     conversation_id,
                     session.workspace_root(),
-                )));
+                ));
             }
             log::info!(
                 "session ctx: thread-local env does not match user={session_user_id}, ignoring it"
             );
         }
-    }
-    let text = path.to_string_lossy();
-    let guest = crate::workspace_resolve::looks_like_sandbox_guest_path(&text);
-    let identified = !session_user_id.trim().is_empty() || !conversation_id.trim().is_empty();
-    if !guest && !identified {
-        return Ok(None);
     }
     if let Some(session) = crate::env::session_env::bound_session(&conversation_id) {
         if crate::env::session_env::env_matches_session_user(
@@ -239,27 +204,26 @@ pub(crate) fn resolve_for_path(path: &Path) -> Result<Option<SessionCtx>> {
                 "session ctx: using session environment conversation={conversation_id} path={}",
                 path.display()
             );
-            return Ok(Some(SessionCtx::new(
+            return Ok(SessionCtx::new(
                 session.environment(),
                 session_user_id,
                 conversation_id,
                 session.workspace_root(),
-            )));
+            ));
         }
     }
-    if guest {
+    if crate::workspace_resolve::looks_like_sandbox_guest_path(&path.to_string_lossy()) {
         log::warn!(
             "session ctx: sandbox path has no session environment conversation={conversation_id} path={}",
             path.display()
         );
         anyhow::bail!("工作区在沙箱内（{}），但当前没有会话环境", path.display())
-    } else {
-        log::warn!(
-            "session ctx: host path has no session environment user={session_user_id} conversation={conversation_id} path={}",
-            path.display()
-        );
-        anyhow::bail!("文件工具缺少当前用户的执行环境")
     }
+    log::warn!(
+        "session ctx: host path has no session environment user={session_user_id} conversation={conversation_id} path={}",
+        path.display()
+    );
+    anyhow::bail!("文件工具缺少当前用户的执行环境")
 }
 
 #[cfg(test)]

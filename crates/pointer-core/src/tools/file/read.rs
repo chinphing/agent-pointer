@@ -1,5 +1,5 @@
 use super::path::{
-    path_display_abs, path_display_for_read_request, resolve_accessible_path_with_ctx,
+    path_display_abs, path_display_for_read_request, resolve_accessible_path,
 };
 use super::tool_env;
 use super::{json_u64_opt_keys, FileToolLimits};
@@ -72,16 +72,16 @@ fn file_read_one_json(
     max_bytes: usize,
     line_max_bytes: usize,
 ) -> serde_json::Value {
-    let full = match resolve_accessible_path_with_ctx(Some(ctx), root, path_str) {
+    let full = match resolve_accessible_path(ctx, root, path_str) {
         Ok(p) => p,
         Err(e) => {
             return serde_json::json!({
-                "path": path_display_for_read_request(Some(ctx), root, path_str),
+                "path": path_display_for_read_request(ctx, root, path_str),
                 "error": e.to_string(),
             });
         }
     };
-    let full_display = path_display_abs(Some(ctx), &full);
+    let full_display = path_display_abs(ctx, &full);
     let env = match tool_env(ctx, root) {
         Ok(env) => env,
         Err(error) => {

@@ -55,12 +55,12 @@ pub fn register_all(reg: &ToolRegistry, skill_store: Arc<SkillRegistryStore>) {
                     })?;
                 runtime_skills(&store)?.read(id, path)
             }),
-            "skill_import" => Arc::new(move |_ctx, args| {
+            "skill_import" => Arc::new(move |ctx, args| {
                 let path = args
                     .get("path")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow!("缺少 path"))?;
-                let resolved = SkillRegistry::resolve_import_source(path)?;
+                let resolved = SkillRegistry::resolve_import_source(ctx, path)?;
                 let result = runtime_skills(&store)?.import_path(&resolved)?;
                 if result.imported.is_empty() {
                     let detail = if result.skipped.is_empty() {

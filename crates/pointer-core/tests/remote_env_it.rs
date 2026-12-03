@@ -317,12 +317,22 @@ fn media_pipeline_runs_inside_sandbox() {
 
     // 文件工具的路径判定必须走环境：宿主上根本没有 `/data/workspaces`，
     // 用 Path::is_dir()/canonicalize() 会误判成"工作区不存在"。
-    let ws = pointer_core::tools::file::resolve_tool_workspace_root()
+    // 工具执行路径显式持有 ctx（分发点构造）；这里按同一契约构造一次。
+    let ctx = pointer_core::session_ctx::SessionCtx::new(
+        env.clone(),
+        "it-user",
+        "it-conv",
+        Path::new("/data/workspaces"),
+    );
+    let ws = pointer_core::tools::file::resolve_tool_workspace_root(&ctx)
         .expect("headless 下工作区解析应成功");
     assert_eq!(ws, Path::new("/data/workspaces"));
-    let resolved =
-        pointer_core::tools::file::resolve_within_workspace_root(Path::new("/data/workspaces"), "sub/a.txt")
-            .expect("headless 下相对路径解析应成功");
+    let resolved = pointer_core::tools::file::resolve_within_workspace_root(
+        &ctx,
+        Path::new("/data/workspaces"),
+        "sub/a.txt",
+    )
+    .expect("headless 下相对路径解析应成功");
     assert_eq!(resolved, Path::new("/data/workspaces/sub/a.txt"));
 
     let input = MediaInput::existing("/data/workspaces/in.mp4");
@@ -523,8 +533,14 @@ fn terminal_tool_runs_inside_sandbox() {
     let args = serde_json::json!({
         "command": "uname -s; echo HOME=$HOME; pwd"
     });
+    let ctx = pointer_core::session_ctx::SessionCtx::new(
+        env.clone() as std::sync::Arc<dyn pointer_core::env::Environment>,
+        "it-user",
+        "it-conv",
+        Path::new("/data/workspaces"),
+    );
     let result = pointer_core::tools::terminal::run_terminal_command_streaming(
-        None,
+        &ctx,
         args,
         "/data/workspaces".to_string(),
         |_| {},

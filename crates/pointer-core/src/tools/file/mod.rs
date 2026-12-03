@@ -15,9 +15,8 @@ use log::warn;
 use std::sync::Arc;
 
 pub use path::{
-    resolve_accessible_path, resolve_tool_workspace_root, resolve_tool_workspace_root_with_ctx,
-    resolve_within_workspace_root, resolve_within_workspace_root_with_ctx, resolve_writable_path,
-    workspace_root_from_override_or_settings,
+    resolve_accessible_path, resolve_tool_workspace_root, resolve_within_workspace_root,
+    resolve_writable_path, workspace_root_from_override,
 };
 pub use path::{set_runtime_workspace_root, AgentWorkspaceGuard, ConversationWorkspaceGuard};
 
@@ -130,25 +129,25 @@ pub fn register_all(reg: &ToolRegistry) {
 
         let handler: ToolHandler = match name.as_str() {
             "file_read" => Arc::new(move |ctx, args| {
-                let root = resolve_tool_workspace_root_with_ctx(Some(ctx))?;
+                let root = resolve_tool_workspace_root(ctx)?;
                 execute_file_read_with(ctx, &args, &root, &FileToolLimits::from_saved_user())
             }),
             "file_write" => Arc::new(move |ctx, args| {
-                let root = resolve_tool_workspace_root_with_ctx(Some(ctx))?;
+                let root = resolve_tool_workspace_root(ctx)?;
                 explore_guard(&args, "file_write")?;
                 execute_file_write_payload(ctx, &args, &root)
             }),
             "file_edit" => Arc::new(move |ctx, args| {
-                let root = resolve_tool_workspace_root_with_ctx(Some(ctx))?;
+                let root = resolve_tool_workspace_root(ctx)?;
                 explore_guard(&args, "file_edit")?;
                 execute_file_edit_payload(ctx, &args, &root)
             }),
             "file_glob" => Arc::new(move |ctx, args| {
-                let root = resolve_tool_workspace_root_with_ctx(Some(ctx))?;
+                let root = resolve_tool_workspace_root(ctx)?;
                 execute_file_glob_payload(ctx, &args, &root)
             }),
             "file_grep" => Arc::new(move |ctx, args| {
-                let root = resolve_tool_workspace_root_with_ctx(Some(ctx))?;
+                let root = resolve_tool_workspace_root(ctx)?;
                 execute_file_grep_payload_with(
                     ctx,
                     &args,
@@ -157,7 +156,7 @@ pub fn register_all(reg: &ToolRegistry) {
                 )
             }),
             "file_list" => Arc::new(move |ctx, args| {
-                let root = resolve_tool_workspace_root_with_ctx(Some(ctx))?;
+                let root = resolve_tool_workspace_root(ctx)?;
                 execute_file_list_payload(ctx, &args, &root)
             }),
             _ => panic!("Unknown file tool: {name}"),
@@ -293,6 +292,15 @@ mod tests {
     #[allow(dead_code)] // 显式保留：需要「拒绝执行」形态的用例用它
     fn denied_ctx(root: &Path) -> crate::session_ctx::SessionCtx {
         crate::session_ctx::SessionCtx::new(crate::env::effective_env(), "test-file", "", root)
+    }
+
+    /// 宿主档位上下文（读/写范围都是 Host、路径表恒等映射）：原本「没有绑定环境
+    /// = 宿主」的用例现在必须显式说出这一档，不能再靠隐式回落。
+    fn host_ctx(root: &Path) -> crate::session_ctx::SessionCtx {
+        let env: std::sync::Arc<dyn crate::env::Environment> = std::sync::Arc::new(
+            crate::env::LocalEnv::with_roots(root, root, root),
+        );
+        crate::session_ctx::SessionCtx::new(env, "test-file", "", root)
     }
 
     #[test]
@@ -524,7 +532,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path();
         let _session = bind_user_tree(root);
-        let got = resolve_writable_path(root, "z.txt").expect("relative");
+        let got = resolve_writable_path(&test_ctx(), root, "z.txt").expect("relative");
         let want = root.canonicalize().expect("canon ws").join("z.txt");
         assert_eq!(got, want);
         let home = dirs::home_dir().expect("home");
@@ -539,7 +547,7 @@ mod tests {
     fn writable_path_roots_keeps_nested_temp_workspace_first() {
         let tmp = tempfile::tempdir().expect("tmp");
         let ws = tmp.path().canonicalize().expect("canon");
-        let roots = writable_path_roots(None, tmp.path()).expect("roots");
+        let roots = writable_path_roots(&host_ctx(tmp.path()), tmp.path()).expect("roots");
         assert_eq!(roots.first(), Some(&ws));
         let temp_root = std::env::temp_dir()
             .canonicalize()
@@ -982,7 +990,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path();
         let _session = bind_user_tree(root);
-        let err = resolve_within_workspace_root(root, "../outside").unwrap_err();
+        let err = resolve_within_workspace_root(&test_ctx(), root, "../outside").unwrap_err();
         assert!(err.to_string().contains("工作区") || err.to_string().contains("越出"));
     }
 
@@ -992,7 +1000,7 @@ mod tests {
         let root = tmp.path();
         let _session = bind_user_tree(root);
         let abs = root.join("nested").join("new.txt");
-        let got = resolve_within_workspace_root(root, abs.to_str().unwrap()).unwrap();
+        let got = resolve_within_workspace_root(&test_ctx(), root, abs.to_str().unwrap()).unwrap();
         let root_c = root.canonicalize().unwrap();
         assert!(got.starts_with(&root_c));
         assert!(got.ends_with("new.txt"));
@@ -1006,7 +1014,7 @@ mod tests {
         let p = root.join("z.txt");
         fs::write(&p, "z").unwrap();
         let abs = p.canonicalize().unwrap();
-        let got = resolve_within_workspace_root(root, abs.to_str().unwrap()).unwrap();
+        let got = resolve_within_workspace_root(&test_ctx(), root, abs.to_str().unwrap()).unwrap();
         assert_eq!(got, abs);
     }
 
@@ -1017,7 +1025,7 @@ mod tests {
         let f = other.path().join("x.txt");
         fs::write(&f, "x").unwrap();
         let abs = f.canonicalize().unwrap();
-        let err = resolve_within_workspace_root(ws.path(), abs.to_str().unwrap()).unwrap_err();
+        let err = resolve_within_workspace_root(&host_ctx(ws.path()), ws.path(), abs.to_str().unwrap()).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("工作区") || msg.contains("不在"),
@@ -1033,7 +1041,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("out.txt");
         fs::write(&target, "").unwrap();
-        let got = resolve_writable_path(ws.path(), target.to_str().unwrap()).expect("temp write");
+        let got = resolve_writable_path(&host_ctx(ws.path()), ws.path(), target.to_str().unwrap()).expect("temp write");
         assert_eq!(got.canonicalize().unwrap(), target.canonicalize().unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1052,7 +1060,7 @@ mod tests {
             .unwrap_or_else(|_| dir.clone())
             .join("note.txt");
         let got = super::path::resolve_writable_path_at(
-            None,
+            &host_ctx(ws.path()),
             ws.path(),
             "~/.pointer-writable-test/note.txt",
             Some(home.path()),
@@ -1068,7 +1076,7 @@ mod tests {
         let outside = "/etc/hosts";
         #[cfg(windows)]
         let outside = "C:\\Windows\\System32\\drivers\\etc\\hosts";
-        let err = resolve_writable_path(ws.path(), outside).unwrap_err();
+        let err = resolve_writable_path(&host_ctx(ws.path()), ws.path(), outside).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("写入") || msg.contains("允许"),
@@ -1081,7 +1089,7 @@ mod tests {
         // Injected home (see `writable_path_accepts_tilde_home_file`).
         let ws = tempfile::tempdir().expect("tmp");
         let home = tempfile::tempdir().expect("home");
-        let got = super::path::resolve_accessible_path_at(None, ws.path(), "~", Some(home.path()))
+        let got = super::path::resolve_accessible_path_at(&host_ctx(ws.path()), ws.path(), "~", Some(home.path()))
             .expect("tilde");
         let want = home
             .path()
@@ -1097,7 +1105,7 @@ mod tests {
         let f = other.path().join("out.txt");
         fs::write(&f, "x").unwrap();
         let abs = f.canonicalize().unwrap();
-        let got = resolve_accessible_path(ws.path(), abs.to_str().unwrap()).unwrap();
+        let got = resolve_accessible_path(&host_ctx(ws.path()), ws.path(), abs.to_str().unwrap()).unwrap();
         assert_eq!(got, abs);
     }
 
@@ -1135,7 +1143,7 @@ mod tests {
         let mut file = fs::File::create(&f).unwrap();
         writeln!(file, "hi").unwrap();
 
-        let got = resolve_within_workspace_root(root, "a/b/x.txt").unwrap();
+        let got = resolve_within_workspace_root(&test_ctx(), root, "a/b/x.txt").unwrap();
         assert_eq!(got, f.canonicalize().unwrap());
     }
 

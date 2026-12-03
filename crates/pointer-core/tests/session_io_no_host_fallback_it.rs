@@ -28,7 +28,6 @@ use pointer_core::plugins::hooks::register_plugin_hooks;
 use pointer_core::plugins::manifest::PluginManifest;
 use pointer_core::plugins::registry::{PluginRecord, PluginStatus};
 use pointer_core::plugins::PluginScope;
-use pointer_core::tools::terminal::run_terminal_command_streaming;
 use pointer_core::workspace_delegation::resolve_explicit_workspace_root;
 
 const GUEST_WORKSPACE: &str = "/data/workspaces/default";
@@ -94,20 +93,16 @@ fn sandbox_entries_refuse_host_fs_when_no_session_env_is_bound() {
     assert_missing_session(format!("{err:#}"), "resolve_explicit_workspace_root");
 
     // 2. terminal 显式 cwd：容器里的 guest cwd 不能拿宿主 `exists()` 判。
-    let terminal_err = match run_terminal_command_streaming(
-        None,
-        serde_json::json!({"command": "echo hi", "cwd": GUEST_WORKSPACE}),
-        GUEST_WORKSPACE.to_string(),
-        |_| {},
-        None,
-        None,
-        None,
-        None,
-    ) {
-        Ok(_) => panic!("terminal cwd without session env must fail loudly"),
-        Err(err) => err,
-    };
-    assert_missing_session(terminal_err, "terminal cwd");
+    //
+    // 3F-1 之后「没有会话环境」在**编译期**不可表达：`run_terminal_command_streaming`
+    // 的签名要求 `&SessionCtx`，入口只能在构造点失败。这里验证构造点确实拒绝，
+    // 而不是悄悄给出一个宿主环境的 ctx。
+    let terminal_err =
+        match pointer_core::session_ctx::ctx_for_entry(std::path::Path::new(GUEST_WORKSPACE)) {
+            Ok(_) => panic!("terminal cwd without session env must fail loudly"),
+            Err(err) => err,
+        };
+    assert_missing_session(format!("{terminal_err:#}"), "terminal cwd");
 
     // 3. 用户级插件钩子：以前宿主 `is_file()` 恒 false → `Ok(())` 静默不注册。
     let hooks = HookRegistry::new();

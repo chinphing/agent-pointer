@@ -1,7 +1,6 @@
 //! `MEDIA:<path>[?attachmentId=<id>]` — wire format for chat history and model I/O.
 
 use crate::models::MediaAttachment;
-use crate::tools::file::{resolve_tool_workspace_root, resolve_within_workspace_root};
 use std::path::{Path, PathBuf};
 
 pub const ATTACHMENT_ID_QUERY_KEY: &str = "attachmentId";
@@ -66,8 +65,17 @@ pub fn media_marker_path_for_file(abs: &Path, workspace_root: Option<&Path>) -> 
     abs.display().to_string()
 }
 
+/// 交付链（`MEDIA:` 标记解析）没有 `&SessionCtx`：按构造点显式解析一次。
+///
+/// 拿不到就放弃——**不回落宿主**：沙箱里的产物在宿主上不存在，回落只会把
+/// 「没绑定环境」伪装成「文件不存在」。
+fn media_entry_ctx() -> Option<crate::session_ctx::SessionCtx> {
+    crate::session_ctx::ctx_for_entry(Path::new("")).ok()
+}
+
 pub fn workspace_root_for_media() -> Option<PathBuf> {
-    resolve_tool_workspace_root().ok()
+    let ctx = media_entry_ctx()?;
+    crate::tools::file::resolve_tool_workspace_root(&ctx).ok()
 }
 
 /// Resolve a MEDIA path (absolute, `pointer-media://`, or WORKING_DIR-relative).
@@ -85,8 +93,9 @@ pub fn resolve_media_marker_path(path: &str) -> Option<PathBuf> {
             return Some(file);
         }
     }
-    let root = workspace_root_for_media()?;
-    match resolve_within_workspace_root(&root, trimmed) {
+    let ctx = media_entry_ctx()?;
+    let root = crate::tools::file::resolve_tool_workspace_root(&ctx).ok()?;
+    match crate::tools::file::resolve_within_workspace_root(&ctx, &root, trimmed) {
         Ok(p) => super::resolve::resolve_session_file(&p),
         _ => None,
     }

@@ -200,11 +200,20 @@ impl PluginRegistry {
         if let Err(err) = self.ensure_server_scanned() {
             log::warn!("plugins: server scope scan failed: {err:#}");
         }
-        let Some(scope) = current_plugin_scope() else {
+        let Some(session) = crate::env::current_session() else {
             log::info!("plugins: skip scan before a user environment is bound");
             return Ok(0);
         };
-        let roots = discover_plugin_dirs()?;
+        // 扫描入口自己构造会话上下文（回合外入口的明确构造路径）：
+        // 工作区插件根要按会话环境解析，不能再靠隐式查找。
+        let scope = session.scope().id.clone();
+        let ctx = crate::session_ctx::SessionCtx::new(
+            session.environment(),
+            crate::session_user_env::current_session_user_id().unwrap_or_default(),
+            "",
+            session.workspace_root(),
+        );
+        let roots = discover_plugin_dirs(&ctx)?;
         self.scan_roots_in(&scope, &roots)
     }
 

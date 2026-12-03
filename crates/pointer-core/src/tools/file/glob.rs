@@ -27,17 +27,14 @@ fn build_glob_set(pattern: &str) -> Result<globset::GlobSet> {
 
 /// When `pattern` is absolute / `~/…`, split into (search root, relative glob).
 fn split_absolute_glob_pattern(
-    ctx: Option<&crate::session_ctx::SessionCtx>,
+    ctx: &crate::session_ctx::SessionCtx,
     pattern: &str,
 ) -> Result<Option<(PathBuf, String)>> {
     let trimmed = pattern.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let expanded = match ctx {
-        Some(ctx) => expand_user_path_for_file(Some(ctx), trimmed)?,
-        None => expand_user_path_for_file(None, trimmed)?,
-    };
+    let expanded = expand_user_path_for_file(ctx, trimmed)?;
     let path = PathBuf::from(&expanded);
     if !path.is_absolute() {
         return Ok(None);
@@ -149,7 +146,7 @@ pub(crate) fn execute_file_glob_payload(
         .unwrap_or(false);
 
     let (walk_root, pattern) =
-        if let Some((abs_root, rel)) = split_absolute_glob_pattern(Some(ctx), pattern_raw)? {
+        if let Some((abs_root, rel)) = split_absolute_glob_pattern(ctx, pattern_raw)? {
             (abs_root, rel)
         } else {
             let walk_root = if let Some(b) = args
@@ -160,7 +157,7 @@ pub(crate) fn execute_file_glob_payload(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let p = resolve_existing_read_path(Some(ctx), root, b, "glob")?;
+                let p = resolve_existing_read_path(ctx, root, b, "glob")?;
                 let env = tool_env(ctx, root)?;
                 let meta = env
                     .metadata(&p)
@@ -216,7 +213,7 @@ pub(crate) fn execute_file_glob_payload(
         if !set.is_match(Path::new(rel_to_walk_norm.as_str())) {
             continue;
         }
-        matches.push(path_display_abs(Some(ctx), canon_p.as_path()));
+        matches.push(path_display_abs(ctx, canon_p.as_path()));
     }
 
     info!(
@@ -245,16 +242,18 @@ mod tests {
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
 
-    /// 容器里的绝对路径前缀（`/data/...`）在宿主上不存在。没有会话环境时必须报
-    /// 「没有会话环境」，不能报成「前缀不存在」——后者会把配置问题伪装成路径问题。
+    /// 容器里的绝对路径前缀（`/data/...`）在宿主环境上不存在：必须报「前缀不存在」，
+    /// 不能悄悄按宿主路径继续走（那会把配置问题伪装成 glob 没命中）。
     #[test]
-    fn absolute_guest_prefix_reports_missing_session_env() {
-        let err = split_absolute_glob_pattern(None, "/data/workspaces/default/**/*.rs")
-            .expect_err("guest prefix without session env must fail");
+    fn absolute_guest_prefix_is_rejected_without_a_matching_environment() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ctx = test_ctx(dir.path());
+        let err = split_absolute_glob_pattern(&ctx, "/data/workspaces/default/**/*.rs")
+            .expect_err("guest prefix must not resolve on the host environment");
         let text = format!("{err:#}");
         assert!(
-            text.contains("没有会话环境"),
-            "expected missing-session message, got: {text}"
+            text.contains("前缀不存在"),
+            "expected missing-prefix message, got: {text}"
         );
     }
 
@@ -262,11 +261,18 @@ mod tests {
     #[test]
     fn absolute_host_prefix_still_resolves() {
         let dir = tempfile::tempdir().expect("tmp");
+        let ctx = test_ctx(dir.path());
         let pattern = format!("{}/**/*.rs", dir.path().display());
-        let (root, rel) = split_absolute_glob_pattern(None, &pattern)
+        let (root, rel) = split_absolute_glob_pattern(&ctx, &pattern)
             .expect("host prefix")
             .expect("absolute pattern");
         assert_eq!(root, dir.path());
         assert_eq!(rel, "**/*.rs");
+    }
+
+    /// 显式上下文：glob 的路径判定一律用分发点给出的环境。
+    fn test_ctx(dir: &std::path::Path) -> crate::session_ctx::SessionCtx {
+        let session = crate::env::SessionEnv::open_roots("test", dir, dir, dir).expect("session");
+        crate::session_ctx::SessionCtx::new(session.environment(), "test", "", dir)
     }
 }

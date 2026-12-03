@@ -106,6 +106,8 @@ sequenceDiagram
 **When this applies**: the user is already authenticated on a third-party portal, which sends the browser to Pointer with a
 short-lived ticket. Pointer starts nothing and renders no button; it only turns the ticket into a session at the callback.
 The two verification shapes are **mutually exclusive** and chosen by configuration.
+For the integrator-facing contract (ticket format, lookup endpoint requirements, error codes and go-live checklist)
+see [third-party-sso-integration.md](third-party-sso-integration.md).
 
 ### 3.1 Signed ticket (`signing.secret`)
 
@@ -165,10 +167,10 @@ sequenceDiagram
 | `ticket_missing` | The callback lacks the `ticket_param` parameter, or it is empty |
 | `ticket_expired` | `exp` has passed (clock skew included) |
 | `ticket_replayed` | That ticket id was already redeemed |
-| `ticket_signature_invalid` | Not a three-part JWS, header is not base64url JSON, `alg` is not `HS256`, or the signature does not match |
+| `ticket_signature_invalid` | Not a three-part JWS, header is not base64url JSON, `alg` is not `HS256`, the signature does not match, or the lookup response is not JSON |
 | `ticket_invalid` | No `sub`, or `aud` does not match `signing.audience` |
-| `upstream_error` | The lookup request could not be sent, timed out, or hit a connection / DNS error |
-| `exchange_failed` | The lookup endpoint answered non-2xx or non-JSON, or another unclassified failure |
+| `upstream_error` | The lookup request could not be sent, timed out, hit a connection / DNS error, or the endpoint answered non-2xx |
+| `exchange_failed` | Another unclassified failure (for example `iat` in the future) |
 | `provider_disabled` / `unknown_provider` | The callback hit a disabled or unknown provider |
 | `server_access_denied` | The identity is not in `allowed_user_ids` |
 
@@ -439,9 +441,9 @@ Details: [`session-user-id.md`](session-user-id.md).
 | `ticket_missing` | The callback lacks the ticket parameter, or the ticket is empty |
 | `ticket_expired` | The ticket has expired |
 | `ticket_replayed` | The ticket was already redeemed |
-| `ticket_signature_invalid` | The ticket / ID token is malformed or its signature is invalid |
+| `ticket_signature_invalid` | The ticket / ID token is malformed or its signature is invalid; the lookup response is not JSON |
 | `ticket_invalid` | The ticket has no `sub`, or `aud` does not match |
-| `upstream_error` | The upstream request could not be sent, timed out, or hit DNS / connection errors |
+| `upstream_error` | The upstream request could not be sent, timed out, hit DNS / connection errors, or the lookup endpoint answered non-2xx |
 
 The first six and the last two are shared by every kind; `ticket_*` codes come mostly from `token_lookup`, though
 `ticket_signature_invalid` also covers a failed OIDC signature (the classifier is shared and keys off the failure text; the

@@ -111,6 +111,7 @@ For user-side IM summaries see [`../user/im-channels.md`](../user/im-channels.md
 |------|------|
 | [cli.md](cli.md) | `pointer-server` arguments, npm scripts, deployment scripts and which packages have a bin |
 | [login.md](login.md) | All six login methods: capability matrix, per-scenario sequence diagrams, session and identity mapping, failure-code reference, troubleshooting |
+| [third-party-sso-integration.md](third-party-sso-integration.md) | Third-party sign-in integration (integrator view): the two ticket types, entry contract, lookup endpoint requirements, validation and replay, error codes, go-live checklist |
 | [standalone-local-login.md](standalone-local-login.md) | Standalone login via the provider registry: `local_password` username/password + `token_lookup` third-party ticket |
 | [standalone-deployment.md](standalone-deployment.md) | pointer-server configuration reference: `[auth.providers.<id>]` login providers, License (enforced only for managed builds), access control, `[server]` branding parameters and CORS, config discovery order (listed under Deployment in the sidebar) |
 

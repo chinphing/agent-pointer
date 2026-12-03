@@ -100,6 +100,7 @@ sequenceDiagram
 
 **适用场景**：用户在第三方门户里已经完成认证，门户用一张短时票把浏览器送到 Pointer。
 Pointer 不发起登录、不渲染按钮，只在回调地址上把票换成会话。两种形态**互斥**，由配置决定走哪一种。
+给对接方看的完整契约（票格式、换票接口要求、错误码与联调清单）见 [third-party-sso-integration.md](third-party-sso-integration.md)。
 
 ### 3.1 签名票（`signing.secret`）
 
@@ -159,10 +160,10 @@ sequenceDiagram
 | `ticket_missing` | 回调里没有 `ticket_param` 指定的参数，或值为空 |
 | `ticket_expired` | `exp` 已过（含时钟偏移） |
 | `ticket_replayed` | 该票 id 已被兑换过 |
-| `ticket_signature_invalid` | 不是三段 JWS、header 不是 base64url JSON、`alg` 不是 `HS256`、签名不匹配 |
+| `ticket_signature_invalid` | 不是三段 JWS、header 不是 base64url JSON、`alg` 不是 `HS256`、签名不匹配；换票响应不是 JSON |
 | `ticket_invalid` | 取不到 `sub`，或 `aud` 与 `signing.audience` 不一致 |
-| `upstream_error` | 换票请求发不出去、超时、连接 / DNS 失败 |
-| `exchange_failed` | 换票端点返回非 2xx 或非 JSON，以及其他未分类失败 |
+| `upstream_error` | 换票请求发不出去、超时、连接 / DNS 失败，或换票端点返回非 2xx |
+| `exchange_failed` | 其他未归类失败（例如票的 `iat` 晚于当前时间） |
 | `provider_disabled` / `unknown_provider` | 回调打到一个被停用或不存在的 provider |
 | `server_access_denied` | 身份不在 `allowed_user_ids` 里 |
 
@@ -425,9 +426,9 @@ sequenceDiagram
 | `ticket_missing` | 回调缺票参数或票为空 |
 | `ticket_expired` | 票已过期 |
 | `ticket_replayed` | 票已被兑换过 |
-| `ticket_signature_invalid` | 票 / ID token 的格式或签名不合法 |
+| `ticket_signature_invalid` | 票 / ID token 的格式或签名不合法；换票响应不是 JSON |
 | `ticket_invalid` | 票缺 `sub`，或 `aud` 不匹配 |
-| `upstream_error` | 上游请求发不出去 / 超时 / DNS / 连接失败 |
+| `upstream_error` | 上游请求发不出去 / 超时 / DNS / 连接失败，或换票端点返回非 2xx |
 
 前六个与后两个由所有 kind 共用；`ticket_*` 主要出现在 `token_lookup`，其中 `ticket_signature_invalid` 也会被 OIDC 验签失败命中（分类器按失败文案共用，日志里带 provider 与原因）。
 

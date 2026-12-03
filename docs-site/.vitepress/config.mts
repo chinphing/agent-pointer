@@ -100,6 +100,7 @@ const ZH_DEV_TOOLS = [
 
 const ZH_DEV_INTEGRATION = [
   'zh-CN/developer/login.md',
+  'zh-CN/developer/third-party-sso-integration.md',
   'zh-CN/developer/channel-integration.md',
   'zh-CN/developer/cloud-host-integration.md',
   'zh-CN/developer/desktop-oauth-web-integration.md',
@@ -158,6 +159,7 @@ const EN_DEV_TOOLS = [
 
 const EN_DEV_INTEGRATION = [
   'en/developer/login.md',
+  'en/developer/third-party-sso-integration.md',
   'en/developer/channel-integration.md',
   'en/developer/cloud-host-integration.md',
   'en/developer/desktop-oauth-web-integration.md',

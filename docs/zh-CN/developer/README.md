@@ -111,6 +111,7 @@ npm run web:dev
 |------|------|
 | [cli.md](cli.md) | `pointer-server` 参数、npm scripts、部署脚本与哪些包有 bin |
 | [login.md](login.md) | 六种登录方式总览：能力矩阵、逐场景时序图、会话与身份映射、失败码总表与排查 |
+| [third-party-sso-integration.md](third-party-sso-integration.md) | 第三方平台登录对接（对接方视角）：票的两种形态、入口契约、换票接口要求、校验与重放、错误码、联调清单 |
 | [standalone-local-login.md](standalone-local-login.md) | Standalone `local_password` + `token_lookup` 本地验签登录 |
 | [standalone-deployment.md](standalone-deployment.md) | pointer-server 配置参考：本地认证与 SSO、License（仅 managed 口味强制）、访问控制、`[server]` 品牌参数与 CORS、配置文件发现顺序（侧栏里在「部署」分区） |
 

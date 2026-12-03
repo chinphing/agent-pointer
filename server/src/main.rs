@@ -436,6 +436,10 @@ pub(crate) struct ServerState {
 /// Entry point: expected failures (bad config, guard tripped) print one line
 /// and exit non-zero — no `Error: …` + backtrace dump.
 fn main() -> std::process::ExitCode {
+    // 先按进程环境定型档位（可能是临时值：`.env` / `pointer-server.toml` 还没读）。
+    // `load_server_config` 会在配置就绪后再定型一次（后者覆盖前者），所以这里
+    // 的作用是保证「任何早于配置加载的读取都不会遇到未定型」——不依赖调用顺序。
+    pointer_core::deployment_mode::init_from_env();
     pointer_core::logging::init_backtrace_defaults();
     // 进程级上下文：宿主资源的唯一来源（docs/zh-CN/design/session-environment-context.md 4.2）。
     pointer_core::host::init_process_ctx();

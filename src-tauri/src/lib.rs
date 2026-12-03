@@ -220,6 +220,11 @@ fn configure_macos_window_chrome(app: &tauri::App) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 档位定型放在第一句：桌面壳不加载 `.env`，进程启动时 `POINTER_API_BASE` /
+    // `POINTER_DEPLOYMENT_MODE` 已就绪，不存在"读到半套配置"的窗口。
+    // 放在这里而不是 setup 之前，是为了让「任何代码都不可能在定型前读档位」
+    // 由调用顺序变成结构性事实——不依赖后续维护者记得别在前面加读取。
+    pointer_core::deployment_mode::init_from_env();
     // 桌面壳入口：先声明进程形态，档位判定与库打开都按桌面口径。
     pointer_core::process_entry::set(pointer_core::process_entry::ProcessEntry::Desktop);
     pointer_core::logging::init_backtrace_defaults();
@@ -241,11 +246,6 @@ pub fn run() {
         pointer_core::logging::init_stderr_only_logging(default_log_filter);
         pointer_core::logging::install_panic_hook();
     }
-
-    // 桌面壳的部署输入（`POINTER_API_BASE` / 构建期注入的控制面地址）在进程启动时就已就绪：
-    // 这里显式定型档位，`setup()` 之后所有档位读取都在定型之后。
-    // 少了这一步，档位会停在「未定型」，任何读取都会报错而不是猜成 standalone。
-    pointer_core::deployment_mode::init_from_env();
 
     pointer_core::provider::set_llm_user_agent("pointer-app")
         .expect("static desktop LLM User-Agent must be valid");

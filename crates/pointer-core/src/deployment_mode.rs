@@ -220,4 +220,42 @@ mod tests {
         assert!(!should_skip_platform_refresh(true, true, false));
         assert!(should_skip_platform_refresh(true, true, true));
     }
+
+    /// 入口必须在**任何**档位读取之前定型。
+    ///
+    /// 定型挪到入口第一句之后，"未定型"在正式构建里不可达——但前提是没人把读取
+    /// 插到它前面。这条测试钉住顺序：两个入口文件里，第一次 `init_from_env()` 的
+    /// 行号必须早于第一次 `is_standalone()` / `is_platform()`。
+    #[test]
+    fn entry_points_initialize_deployment_mode_before_any_read() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf();
+        let files = [
+            root.join("src-tauri/src/lib.rs"),
+            root.join("server/src/main.rs"),
+        ];
+        for path in files {
+            let Ok(src) = std::fs::read_to_string(&path) else {
+                // 只跑 pointer-core 单测的裁剪检出可能没有兄弟 crate；跳过而不是假绿。
+                eprintln!("skip: {} not found", path.display());
+                continue;
+            };
+            let first_init = src
+                .find("deployment_mode::init_from_env()")
+                .unwrap_or_else(|| panic!("{} 必须在入口调用 init_from_env()", path.display()));
+            for read in ["deployment_mode::is_standalone()", "deployment_mode::is_platform()"] {
+                if let Some(pos) = src.find(read) {
+                    assert!(
+                        first_init < pos,
+                        "{}：{} 出现在 init_from_env() 之前，会在定型前读档位",
+                        path.display(),
+                        read
+                    );
+                }
+            }
+        }
+    }
 }

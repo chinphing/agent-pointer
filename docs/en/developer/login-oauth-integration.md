@@ -20,9 +20,9 @@ Before you start:
 |----------------------|--------------|----------------|
 | OIDC discovery (`.well-known/openid-configuration`), an ID token, and a public JWKS | `oidc` | Endpoints are discovered automatically; the identity comes from the ID token; Pointer verifies the signature locally and checks `iss` / `aud` / `nonce` |
 | Only authorize / token / userinfo, or an implementation that does not fully follow RFC 6749 | `oauth2_userinfo` | The three URLs are entered by hand, there is no discovery; the identity comes from the userinfo response's `subject_path` |
-| Identity requires sending `code` and `access_token` together (e.g. WeCom web authorization) | Neither applies | See section 7 |
+| Identity requires sending `code` and `access_token` together (e.g. WeCom web authorization) | `oauth2_userinfo` + `userinfo.code_param` | See section 7 |
 
-In one line: **an ID token plus a public JWKS → `oidc`; anything else → `oauth2_userinfo`.** When neither fits, do not force it — take the alternative in section 7.
+In one line: **an ID token plus a public JWKS → `oidc`; anything else → `oauth2_userinfo`.** When userinfo needs both the access token and the code, send the code with `userinfo.code_param` (section 7 is the full WeCom example). If even that does not fit, do not force it — take ticket redirect.
 
 ## 2. Flow
 
@@ -53,7 +53,7 @@ sequenceDiagram
 | Your authorization endpoint | The browser | The user authenticates; it then redirects back to `redirect_uri?code=…&state=…` |
 | `GET /api/auth/callback/<id>?code=&state=` | The browser | The unified callback; `callback_path` overrides it |
 | Your token endpoint | pointer-server | Exchanges the `code` for an `access_token` / `id_token` |
-| Your userinfo endpoint | pointer-server | `oauth2_userinfo` only; **carries the access token, never the code** |
+| Your userinfo endpoint | pointer-server | `oauth2_userinfo` only; carries the access token, plus the `code` when `userinfo.code_param` is configured |
 
 Success and failure are both a **307**: success lands on `/?auth=success` (with `Set-Cookie: pointer_web_session`, `HttpOnly`, `SameSite=Lax`, 30 days, `Secure` when `public_url` is https); failure lands on `/?platform_login_error=<code>`. The browser only ever sees the code; the reason goes to the server log (prefix `auth provider:`).
 
@@ -181,7 +181,7 @@ Key fields:
 
 Vendor endpoints and fields: always confirm against the official documentation.
 
-## 7. WeCom: not supported today
+## 7. WeCom
 
 WeCom web authorization is a **three-step** chain, and the third step needs both `code` and `access_token`:
 
@@ -193,14 +193,68 @@ WeCom web authorization is a **three-step** chain, and the third step needs both
 
 Docs: <https://developer.work.weixin.qq.com/document/path/96442>.
 
-**Why it does not fit**: Pointer's `userinfo` step carries only the `access_token` and **never sends the `code` along** (`oauth2_userinfo` is modelled as "exchange the code for an access token at the token endpoint, then fetch the identity with the access token alone"). So step 1 (authorize) and step 2 (gettoken) both work, and the chain breaks at step 3. This is not a configuration problem, and no field adaptation fixes it.
+**Why it fits**: Pointer's `userinfo` step carries only the `access_token` by default; with `userinfo.code_param` set it also sends the `code` from this login under that parameter name. WeCom's third step — one call carrying `access_token` and `code` — is exactly that shape, so all three steps work and no relay endpoint is needed.
 
-Two alternatives:
+The full configuration (endpoints as documented by the vendor, secrets as placeholders):
 
-1. **A relay endpoint of your own plus ticket redirect (no Pointer change)**. You finish web authorization inside WeCom, call `auth/getuserinfo` yourself with `access_token` + `code` to get the `userid`, then sign a short-lived ticket and send the browser to Pointer's `token_lookup` callback (the `lookup.url` shape or a signed ticket). Your side owns the identity; Pointer only validates the ticket. See [ticket redirect](login-ticket-integration.md).
-2. **Add "send the code with the request" to `userinfo`**. That is a Pointer code change; this version does not have it and it is not a configuration option on this page. Raise it for version planning if native support is required.
+```toml
+[auth.providers.wecom]
+kind = "oauth2_userinfo"
+display_name = "WeCom"
+issuer = "https://qyapi.weixin.qq.com"
 
-Until native support exists, do not promise a "direct integration" on the WeCom side — state plainly that a relay endpoint is required.
+[auth.providers.wecom.authorize]
+# the trailing #wechat_redirect marker is required by WeCom; Pointer keeps it last
+url = "https://open.weixin.qq.com/connect/oauth2/authorize#wechat_redirect"
+scope = "snsapi_base"
+extra_params = { appid = "replace-with-corp-id", agentid = "1000002" }
+
+[auth.providers.wecom.token]
+url = "https://qyapi.weixin.qq.com/cgi-bin/gettoken"
+method = "get"
+auth = "none"                                    # gettoken has no OAuth2 client auth
+grant_type_param = ""                            # no grant_type
+code_param = ""                                  # no code either: empty means "do not send"
+client_id_param = ""
+redirect_uri_param = ""
+access_token_path = "/access_token"
+expires_in_path = "/expires_in"
+error = { kind = "path_not_equal", path = "/errcode", ok_value = "0" }
+error_code_path = "/errcode"
+error_message_path = "/errmsg"
+extra_params = { corpid = "replace-with-corp-id", corpsecret = "replace-with-corp-secret" }
+
+[auth.providers.wecom.userinfo]
+url = "https://qyapi.weixin.qq.com/cgi-bin/auth/getuserinfo"
+method = "get"
+token_auth = "query"
+token_name = "access_token"
+token_prefix = ""
+code_param = "code"                              # the key line: send the code with userinfo
+subject_path = "/userid"
+error = { kind = "path_not_equal", path = "/errcode", ok_value = "0" }
+error_code_path = "/errcode"
+error_message_path = "/errmsg"
+```
+
+| Setting | Why |
+|---------|-----|
+| `userinfo.code_param = "code"` | Turns on "send the code with userinfo": Pointer sends this login's `code` under that parameter name. **Without it only the access token is sent**, which is the default for every other vendor |
+| `userinfo.code_auth` (not set here) | Where the code goes; defaults to `token_auth`. Both WeCom calls are GET + query, so it follows query. Set `code_auth = "header"` / `"body"` explicitly to move it (`body` requires `method = "post"`, otherwise **startup fails**) |
+| `token.method = "get"` + `token.auth = "none"` | gettoken is not an OAuth2 exchange: GET query, only `corpid` / `corpsecret`, no client authentication |
+| `token.code_param = ""` | gettoken takes no `code`; empty means **do not send**. Same for `grant_type_param` / `client_id_param` / `redirect_uri_param` |
+| `token.extra_params` | `corpid` / `corpsecret` are fixed extra parameters, passed through `extra_params` |
+| `error = { kind = "path_not_equal", path = "/errcode", ok_value = "0" }` | WeCom answers HTTP 200 for both success and failure and signals with `errcode`; set it on both steps |
+| `authorize.extra_params` | The authorization page needs the fixed `appid` (CorpID) and `agentid` parameters; `scope = "snsapi_base"` is silent authorization, `snsapi_privateinfo` is needed for sensitive fields (and then `agentid` is mandatory) |
+| `#wechat_redirect` at the end of `authorize.url` | The WeCom client uses that marker to decide whether to attach the identity; it is required, and Pointer keeps it last when appending the query |
+| `userinfo.subject_path = "/userid"` | A member comes back as `userid`; a non-member (external contact) comes back as `openid`, a different field |
+
+Go-live notes:
+
+- **Register the callback**: `{public_url}/api/auth/callback/wecom` must be in the app's trusted domain list ("web authorization and JS-SDK trusted domain") in the WeCom admin console.
+- **`userid` and `openid` are not the same thing**: keep `subject_path = "/userid"` when only employees sign in; if both kinds must sign in, use two providers or prefix the `subject` with the kind.
+- **The code is a one-shot, short-lived credential** (up to 512 bytes) — never log it or reuse it.
+- **If you would rather not hand `corpsecret` to Pointer**, the relay path still works: exchange the code for a `userid` on your side and send a signed ticket into `token_lookup`; see [ticket redirect](login-ticket-integration.md).
 
 ## 8. Field adaptation for non-standard implementations
 
@@ -213,6 +267,8 @@ Until native support exists, do not promise a "direct integration" on the WeCom 
 | The token endpoint needs fixed extra parameters | `token.extra_params` |
 | The token goes in a custom header | `userinfo.token_name` + `userinfo.token_prefix` (`""` sends the raw token) |
 | The token goes in the query or body | `userinfo.token_auth = "query"` / `"body"`; `body` requires `method = "post"`, otherwise **startup fails** |
+| userinfo also needs the `code` (e.g. WeCom) | `userinfo.code_param = "code"` — use the parameter name from the vendor's docs; without it only the access token is sent |
+| The code and the token travel in different places | `userinfo.code_auth = "header"` / `"query"` / `"body"`, defaulting to `token_auth`; `body` also requires `method = "post"` |
 | The identity field is not `sub` | `userinfo.subject_path` (e.g. `/unionId`, `/data/union_id`) |
 | Token fields are not at the response top level | `access_token_path` / `refresh_token_path` / `expires_in_path` / `id_token_path` |
 | Failure is not signalled by the HTTP status | `error = { kind = "path_not_equal", path = "/code", ok_value = "0" }` or `path_present`; locate the error with `error_code_path` / `error_message_path` |
@@ -234,7 +290,7 @@ The full field list with defaults is in the `[auth.providers.<id>]` section of [
 Choosing the subject:
 
 - **Pick an id that is stable across apps.** For Feishu use `union_id` (stable across apps under one developer), not `open_id` (app-scoped); for DingTalk use `unionId`, not the app-scoped `openId`; for OIDC use `sub`, not `email` (which changes and may repeat).
-- **A WeCom relay decides its own convention**: `userid` identifies a member and `openid` a non-member. The two are semantically different — either split them into separate providers or prefix the `subject` with the kind.
+- **For WeCom** use `subject_path = "/userid"` for an employee id; `openid` is a non-member id. The two are semantically different — either split them into separate providers or prefix the `subject` with the kind.
 - Write the allowlist entry as `corp:1001`, never just `1001`.
 
 ## 10. Failure codes and troubleshooting

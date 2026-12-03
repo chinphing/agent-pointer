@@ -234,7 +234,7 @@ sequenceDiagram
 
 **When this applies**: the IdP has no discovery and only authorize / token / userinfo, or it does not follow RFC 6749
 (DingTalk and friends) and needs field-level adaptation.
-Concrete configuration for DingTalk and Feishu, and why WeCom cannot be connected, are in [login-oauth-integration.md](login-oauth-integration.md).
+Concrete configuration for DingTalk, Feishu and WeCom is in [login-oauth-integration.md](login-oauth-integration.md).
 
 ```mermaid
 sequenceDiagram
@@ -251,7 +251,7 @@ sequenceDiagram
     S->>S: check the state cookie and the pending entry
     S->>I: POST token.url, exchange the code for an access_token
     I-->>S: access_token
-    S->>I: GET userinfo.url with the access token
+    S->>I: GET userinfo.url with the access token (plus the code when code_param is set)
     I-->>S: identity JSON
     S->>S: read the stable id from subject_path
     S-->>B: 307 /?auth=success + Set-Cookie pointer_web_session
@@ -265,7 +265,7 @@ sequenceDiagram
 | Exchange request | `token.url`; `token.method` defaults to `post`; `token.encoding` defaults to `json`, so a standard endpoint needs `form`; `token.auth` defaults to `client_secret_post`, with `client_secret_basic` / `none` as alternatives |
 | Parameter names | Overridable one by one: `grant_type_param` / `code_param` / `client_id_param` / `client_secret_param` / `redirect_uri_param` / `code_verifier_param`; `""` means **do not send** that parameter |
 | Token extraction | `access_token_path` defaults to `/access_token`; `refresh_token_path` / `expires_in_path` / `id_token_path` are optional |
-| Userinfo request | `userinfo.method` defaults to `get`; `token_auth` defaults to `header` (`Authorization: Bearer <token>`), with `query` / `body` (`body` requires `post`); `token_name` / `token_prefix` can be renamed, and `token_prefix = ""` sends the raw token |
+| Userinfo request | `userinfo.method` defaults to `get`; `token_auth` defaults to `header` (`Authorization: Bearer <token>`), with `query` / `body` (`body` requires `post`); `token_name` / `token_prefix` can be renamed, and `token_prefix = ""` sends the raw token; a non-empty `code_param` also sends this login's `code` (WeCom), placed by `code_auth`, which defaults to `token_auth` |
 | Identity | `userinfo.subject_path` defaults to `/sub` and accepts vendor fields such as `/unionId` → `{provider_id}:{subject}` |
 | Failure detection | `error` defaults to `http_status` (non-2xx fails) and can be `path_not_equal` (e.g. `{ path = "/errcode", ok_value = "0" }`) or `path_present`; `error_code_path` / `error_message_path` locate the error fields |
 | Timeout | 20 s per request |

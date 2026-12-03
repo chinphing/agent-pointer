@@ -383,9 +383,8 @@ impl TokenEndpointConfig {
         if self.auth != ClientAuth::None && self.client_secret.trim().is_empty() {
             bail!("{what}.client_secret is required (use auth = \"none\" for a public client)");
         }
-        if self.code_param().is_empty() {
-            bail!("{what}.code_param must not be empty");
-        }
+        // `code_param = ""` is legal: the endpoint takes no code (WeCom
+        // `gettoken` reads its own app credentials instead).
         validate_optional_path(&format!("{what}.access_token_path"), Some(self.access_token_path()))?;
         validate_optional_path(&format!("{what}.refresh_token_path"), Some(&self.refresh_token_path))?;
         validate_optional_path(&format!("{what}.expires_in_path"), Some(&self.expires_in_path))?;
@@ -417,6 +416,14 @@ pub struct UserinfoEndpointConfig {
     /// Only used when `token_auth = "body"`; defaults to `form`.
     #[serde(default)]
     pub encoding: Option<ParamEncoding>,
+    /// Parameter name that carries the authorization code on the userinfo call
+    /// (WeCom: `code`). `None` or blank → the code is not sent.
+    #[serde(default)]
+    pub code_param: Option<String>,
+    /// Where the code travels: `header` / `query` / `body`. `None` → follows
+    /// `token_auth`.
+    #[serde(default)]
+    pub code_auth: Option<TokenAuth>,
     /// Restricted pointer to the stable subject (DingTalk: `/unionId`). Default `/sub`.
     #[serde(default)]
     pub subject_path: Option<String>,
@@ -455,6 +462,19 @@ impl UserinfoEndpointConfig {
         self.encoding.unwrap_or(ParamEncoding::Form)
     }
 
+    /// Parameter name for the authorization code; `None` when unset or blank.
+    pub fn code_param(&self) -> Option<&str> {
+        self.code_param
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Placement of the code; defaults to wherever the token goes.
+    pub fn code_auth(&self) -> TokenAuth {
+        self.code_auth.unwrap_or(self.token_auth)
+    }
+
     pub fn subject_path(&self) -> &str {
         self.subject_path.as_deref().unwrap_or("/sub")
     }
@@ -466,6 +486,9 @@ impl UserinfoEndpointConfig {
         }
         if self.token_auth == TokenAuth::Body && self.method() != HttpMethod::Post {
             bail!("{what}: token_auth = \"body\" requires method = \"post\"");
+        }
+        if self.code_auth() == TokenAuth::Body && self.method() != HttpMethod::Post {
+            bail!("{what}: code_auth = \"body\" requires method = \"post\"");
         }
         if self.subject_path().trim().is_empty() {
             bail!("{what}.subject_path must not be empty");

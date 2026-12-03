@@ -545,6 +545,8 @@ scopes = ["profile", "email"]
 | `token_name` | `header` → `Authorization`; `query` / `body` → `access_token` | Field carrying the token |
 | `token_prefix` | `header` → `Bearer `; otherwise empty | `""` sends the **raw token** (e.g. `x-acs-dingtalk-access-token`) |
 | `encoding` | `form` | Only used when `token_auth = "body"` |
+| `code_param` | empty | When set, the authorization `code` is sent to the userinfo endpoint under this name (WeCom: `"code"`); empty = not sent |
+| `code_auth` | follows `token_auth` | Where the code goes: `header` / `query` / `body`; `body` requires `method = "post"` or **startup fails** |
 | `subject_path` | `/sub` | Stable user id; must not be empty |
 | `issuer_path` | empty | Optional issuer claim pointer; falls back to the provider `issuer` |
 | `error` / `error_code_path` / `error_message_path` | same as `token` | Failure rule and error pointers |
@@ -571,7 +573,7 @@ url = "https://idp.example.com/oauth2/userinfo"
 subject_path = "/sub"
 ```
 
-Vendors that ignore RFC 6749 are handled with fields, not code: `token.auth = "none"` for a public client; `token.extra_params` for fixed parameters; `userinfo.token_name = "x-acs-dingtalk-access-token"` plus `userinfo.token_prefix = ""` to send the raw token; `userinfo.subject_path = "/unionId"` for a vendor-specific stable id; and `error = { kind = "path_not_equal", path = "/errcode", ok_value = "0" }` when failures are not plain non-2xx statuses.
+Vendors that ignore RFC 6749 are handled with fields, not code: `token.auth = "none"` for a public client; `token.extra_params` for fixed parameters; `userinfo.token_name = "x-acs-dingtalk-access-token"` plus `userinfo.token_prefix = ""` to send the raw token; `userinfo.subject_path = "/unionId"` for a vendor-specific stable id; `userinfo.code_param = "code"` when the userinfo call also needs the authorization code (WeCom); and `error = { kind = "path_not_equal", path = "/errcode", ok_value = "0" }` when failures are not plain non-2xx statuses.
 
 > Callback URLs are built from `public_url`: **never add a trailing `/`**, or you get `//api/auth/callback/<id>`, which matches no route — the user bounces back to the login page and the server log shows no callback request.
 

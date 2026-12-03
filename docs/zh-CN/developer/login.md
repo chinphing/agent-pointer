@@ -225,7 +225,7 @@ sequenceDiagram
 ## 五、场景 4：`oauth2_userinfo`
 
 **适用场景**：IdP 没有 discovery，只有 authorize / token / userinfo 三段端点；或者实现不按 RFC 6749（钉钉这类），靠字段适配。
-钉钉、飞书、企业微信的具体配置与「企微为什么接不了」见 [login-oauth-integration.md](login-oauth-integration.md)。
+钉钉、飞书、企业微信的具体配置见 [login-oauth-integration.md](login-oauth-integration.md)。
 
 ```mermaid
 sequenceDiagram
@@ -242,7 +242,7 @@ sequenceDiagram
     S->>S: 校验 state Cookie 与 pending
     S->>I: POST token.url 用 code 换 access_token
     I-->>S: access_token
-    S->>I: GET userinfo.url，带 access_token
+    S->>I: GET userinfo.url，带 access_token（配了 code_param 时并带 code）
     I-->>S: 身份 JSON
     S->>S: 按 subject_path 取稳定 id
     S-->>B: 307 /?auth=success + Set-Cookie pointer_web_session
@@ -256,7 +256,7 @@ sequenceDiagram
 | 换码请求 | `token.url`；`token.method` 默认 `post`；`token.encoding` 默认 `json`，标准端点写 `form`；`token.auth` 默认 `client_secret_post`，另有 `client_secret_basic` / `none` |
 | 参数名 | 逐个可覆盖：`grant_type_param` / `code_param` / `client_id_param` / `client_secret_param` / `redirect_uri_param` / `code_verifier_param`；置 `""` 表示**不发送**该参数 |
 | token 取值 | `access_token_path` 默认 `/access_token`；`refresh_token_path` / `expires_in_path` / `id_token_path` 可选 |
-| userinfo 请求 | `userinfo.method` 默认 `get`；`token_auth` 默认 `header`（`Authorization: Bearer <token>`），另有 `query` / `body`（`body` 必须 `post`）；`token_name` / `token_prefix` 可改，`token_prefix = ""` 发裸 token |
+| userinfo 请求 | `userinfo.method` 默认 `get`；`token_auth` 默认 `header`（`Authorization: Bearer <token>`），另有 `query` / `body`（`body` 必须 `post`）；`token_name` / `token_prefix` 可改，`token_prefix = ""` 发裸 token；`code_param` 非空时把本次授权的 `code` 一起发出去（企业微信），落点由 `code_auth` 决定，缺省跟随 `token_auth` |
 | 身份 | `userinfo.subject_path` 默认 `/sub`，可写 `/unionId` 这类厂商字段 → `{provider_id}:{subject}` |
 | 失败判定 | `error` 默认 `http_status`（非 2xx 即失败），可改 `path_not_equal`（如 `{ path = "/errcode", ok_value = "0" }`）或 `path_present`；错误字段用 `error_code_path` / `error_message_path` 定位 |
 | 超时 | 每个请求 20 秒 |

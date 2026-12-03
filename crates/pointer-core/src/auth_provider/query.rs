@@ -19,8 +19,17 @@ pub fn percent_encode(value: &str) -> String {
 
 /// Append `params` to `base`, keeping any query the base URL already carries.
 /// Empty names and empty values are skipped.
+///
+/// A fragment in `base` stays last: `…/authorize#wechat_redirect?appid=…` would
+/// put the parameters *inside* the fragment, which vendors such as WeCom that
+/// require a trailing `#wechat_redirect` marker do not parse.
 pub fn with_params(base: &str, params: &[(&str, String)]) -> String {
-    let mut url = base.trim().to_string();
+    let trimmed = base.trim();
+    let (head, fragment) = match trimmed.split_once('#') {
+        Some((head, fragment)) => (head, Some(fragment)),
+        None => (trimmed, None),
+    };
+    let mut url = head.to_string();
     let mut separator = if url.contains('?') { '&' } else { '?' };
     for (name, value) in params {
         let name = name.trim();
@@ -32,6 +41,10 @@ pub fn with_params(base: &str, params: &[(&str, String)]) -> String {
         url.push_str(&percent_encode(name));
         url.push('=');
         url.push_str(&percent_encode(value));
+    }
+    if let Some(fragment) = fragment {
+        url.push('#');
+        url.push_str(fragment);
     }
     url
 }
@@ -62,5 +75,18 @@ mod tests {
         // Base URL that already has a query keeps a single `?`.
         let url = with_params("https://idp.example/auth?x=1", &[("state", "s".into())]);
         assert_eq!(url, "https://idp.example/auth?x=1&state=s");
+    }
+
+    #[test]
+    fn fragment_stays_after_the_query() {
+        // WeCom requires the trailing `#wechat_redirect` marker.
+        let url = with_params(
+            "https://open.weixin.qq.com/connect/oauth2/authorize#wechat_redirect",
+            &[("appid", "corp".into())],
+        );
+        assert_eq!(
+            url,
+            "https://open.weixin.qq.com/connect/oauth2/authorize?appid=corp#wechat_redirect"
+        );
     }
 }

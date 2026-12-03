@@ -530,6 +530,8 @@ scopes = ["profile", "email"]
 | `token_name` | `header` → `Authorization`；`query` / `body` → `access_token` | 承载 token 的字段名 |
 | `token_prefix` | `header` → `Bearer `；其余为空 | 置 `""` 表示发**裸 token**（如 `x-acs-dingtalk-access-token`） |
 | `encoding` | `form` | 只在 `token_auth = "body"` 时生效 |
+| `code_param` | 空 | 非空时把本次授权的 `code` 以该参数名一起发到 userinfo 端点（企业微信用 `"code"`）；空 = 不发 |
+| `code_auth` | 跟随 `token_auth` | code 的落点：`header` / `query` / `body`；`body` 必须配 `method = "post"`，否则**启动失败** |
 | `subject_path` | `/sub` | 稳定用户 id，不能为空 |
 | `issuer_path` | 空 | 可选 issuer claim 指针；留空用 provider 层 `issuer` |
 | `error` / `error_code_path` / `error_message_path` | 同 `token` | 失败判定与错误字段 |
@@ -556,7 +558,7 @@ url = "https://idp.example.com/oauth2/userinfo"
 subject_path = "/sub"
 ```
 
-国内实现常不按 RFC 6749 来，靠字段微调即可，不用改代码：`token.auth = "none"` 表示公共客户端；`token.extra_params` 补固定参数；`userinfo.token_name = "x-acs-dingtalk-access-token"` + `userinfo.token_prefix = ""` 发裸 token；`userinfo.subject_path = "/unionId"` 取厂商自己的稳定 id；失败判定不是非 2xx 时用 `error = { kind = "path_not_equal", path = "/errcode", ok_value = "0" }`。
+国内实现常不按 RFC 6749 来，靠字段微调即可，不用改代码：`token.auth = "none"` 表示公共客户端；`token.extra_params` 补固定参数；`userinfo.token_name = "x-acs-dingtalk-access-token"` + `userinfo.token_prefix = ""` 发裸 token；`userinfo.subject_path = "/unionId"` 取厂商自己的稳定 id；userinfo 需要同时带授权 `code` 时用 `userinfo.code_param = "code"`（企业微信）；失败判定不是非 2xx 时用 `error = { kind = "path_not_equal", path = "/errcode", ok_value = "0" }`。
 
 > 回调地址由 `public_url` 拼出：**不要给 `public_url` 加结尾 `/`**，否则得到 `//api/auth/callback/<id>`，路由匹配不到，表现为「从门户点进来又回到登录页」，服务端日志里看不到回调请求。
 

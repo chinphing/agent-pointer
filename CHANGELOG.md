@@ -9,6 +9,10 @@ Versions follow the root `VERSION` file.
 ### Added
 
 - Build editions via `POINTER_EDITION` (`managed` or unset).
+- `oauth2_userinfo` can send the authorization `code` on the userinfo call
+  (`userinfo.code_param`, placement via `userinfo.code_auth`), so providers that
+  need the token *and* the code in one call — WeCom's `auth/getuserinfo` — can be
+  wired natively. Unset by default; existing providers are unchanged.
 - Open-source repository files: license, security policy, contributing guide,
   code of conduct, and GitHub issue / PR templates.
 

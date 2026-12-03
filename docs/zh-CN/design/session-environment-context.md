@@ -263,6 +263,22 @@ process_ctx.io().read("{app_data}/skills/x/SKILL.md")
 
 ### 阶段 3：传参（分六个子阶段）
 
+**实施进度**（2026-12-03）：
+
+| 子阶段 | 状态 | 结果 |
+|---|---|---|
+| 3A UserCtx 原语 | ✅ | `env_for_user` + `UserCtx` + 按用户缓存 + warm/evict；`SessionCtx` 改嵌套持有 |
+| 3B A 类工具处理器 | ✅ | `read_lints` 5→0、`computer` 4→0、资源清单 4→0；后台 terminal 带 ctx |
+| 3C 插件回合外入口 | ✅ | 五个入口接 `UserCtx`；修复 Local 档位也报「插件不存在」的回归 |
+| 3D 后台循环按用户 | ✅ | watchdog 拆全局/插件两段；curator 服务端禁用、桌面按用户 |
+| 3E skills/media/worktree | ✅ | `external.rs` 34→0、`provenance.rs` 9→0、`media/store.rs` 5 处隐式查询→0、`worktree` 时间戳 |
+| 3F-1 工具路径收尾 | ✅ | `tools/` 生产代码隐式查找归零；删 `Option<&SessionCtx>` 与过渡 `None` 分支 |
+| 3F-2 其余模块迁移 | 待做 | `skills` 6、`plugins` 6、`chat_service` 3、`agents` 2、`worktree` 1、`storage` 1 |
+| 3F-3 删除隐式绑定 API | 待做 | `current_env` / `*_in_session` / `EnvironmentGuard` / `TURN_SNAPSHOT` / `decide_session_io` |
+
+附录里 13 处问题**全部覆盖**（3B/3C/3D/3E）。3F-2/3F-3 是纯收尾，消除回归风险，不修具体缺陷。
+
+
 试点只覆盖 `tools/`。剩余工作按"风险从低到高"拆成六个子阶段，每个独立可回滚。
 
 | 子阶段 | 内容 | 依赖 | 估时 |

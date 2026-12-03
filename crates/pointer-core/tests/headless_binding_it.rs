@@ -24,6 +24,8 @@ fn sandbox_url() -> String {
 #[test]
 #[ignore = "需要 e2b-local 网关；手动跑"]
 fn headless_binding_end_to_end() {
+    pointer_core::deployment_mode::init_from_env();
+
     // 部署默认 headless；admin 名单里只有 admin。
     std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "headless");
     std::env::set_var("POINTER_SERVER_ENVIRONMENT_SANDBOX_URL", sandbox_url());
@@ -123,6 +125,8 @@ fn headless_binding_end_to_end() {
 #[test]
 #[ignore = "需要 e2b-local 网关；手动跑"]
 fn headless_sandbox_registry_tracks_lifecycle() {
+    pointer_core::deployment_mode::init_from_env();
+
     use pointer_core::env::provider::{Backend, ProviderConfig, Tier};
 
     let dir = tempfile::tempdir().expect("tempdir");

@@ -355,6 +355,8 @@ fn plugin_zip(plugin_id: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn client_syncs_skills_and_plugins_from_control_plane() {
+    pointer_core::deployment_mode::init_from_env();
+
     let Some(base) = base() else {
         eprintln!("skipped: POINTER_ADMIN_E2E_BASE 未设置");
         return;
@@ -518,6 +520,8 @@ async fn client_syncs_skills_and_plugins_from_control_plane() {
 /// 目录缓存要能让 UI 列出「企业提供了什么」。
 #[tokio::test]
 async fn catalog_cache_lists_available_packages() {
+    pointer_core::deployment_mode::init_from_env();
+
     let Some(base) = base() else {
         eprintln!("skipped: POINTER_ADMIN_E2E_BASE 未设置");
         return;

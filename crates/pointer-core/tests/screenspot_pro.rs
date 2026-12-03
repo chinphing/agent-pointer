@@ -545,6 +545,8 @@ struct CaseOutcome {
 #[tokio::test]
 #[ignore = "calls a real vision model; run with --ignored"]
 async fn screenspot_pro() -> Result<()> {
+    pointer_core::deployment_mode::init_from_env();
+
     let _ = env_logger::builder()
         .format_timestamp_millis()
         .is_test(false)

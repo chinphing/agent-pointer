@@ -117,6 +117,8 @@ fn build_request(conv: &str, text: &str) -> TriggerRequest {
 
 #[tokio::test]
 async fn second_turn_llm_http_error_marks_run_failed() {
+    pointer_core::deployment_mode::init_from_env();
+
     let dir = isolate_app_data();
 
     let mock = MockServer::start().await;

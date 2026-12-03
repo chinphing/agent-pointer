@@ -118,6 +118,8 @@ fn responses_fixture(answer: &str) -> serde_json::Value {
 #[tokio::test]
 #[ignore = "过时：provider 识别按域名(dashscope.aliyuncs.com)判断，wiremock 本地 URL 无法通过；需重构为注入式 HTTP 单测"]
 async fn web_search_happy_path_parses_sources() {
+    pointer_core::deployment_mode::init_from_env();
+
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(
@@ -146,6 +148,8 @@ async fn web_search_happy_path_parses_sources() {
 
 #[tokio::test]
 async fn web_search_missing_key_returns_error() {
+    pointer_core::deployment_mode::init_from_env();
+
     let settings = dashscope_settings("", "https://dashscope.aliyuncs.com/compatible-mode/v1");
     let req = WebSearchRequest {
         query: "test".into(),
@@ -161,6 +165,8 @@ async fn web_search_missing_key_returns_error() {
 #[tokio::test]
 #[ignore = "过时：provider 识别按域名(dashscope.aliyuncs.com)判断，wiremock 本地 URL 无法通过；需重构为注入式 HTTP 单测"]
 async fn web_search_http_error_surfaces_status() {
+    pointer_core::deployment_mode::init_from_env();
+
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(401).set_body_string("Unauthorized"))
@@ -185,6 +191,8 @@ async fn web_search_http_error_surfaces_status() {
 #[tokio::test]
 #[ignore = "过时：provider 识别按域名(dashscope.aliyuncs.com)判断，wiremock 本地 URL 无法通过；需重构为注入式 HTTP 单测"]
 async fn web_search_generation_sse_streams_sources_then_answer() {
+    pointer_core::deployment_mode::init_from_env();
+
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(
@@ -218,6 +226,8 @@ async fn web_search_generation_sse_streams_sources_then_answer() {
 #[tokio::test]
 #[ignore = "过时：provider 识别按域名(dashscope.aliyuncs.com)判断，wiremock 本地 URL 无法通过；需重构为注入式 HTTP 单测"]
 async fn web_search_generation_stream_entry_parses_answer() {
+    pointer_core::deployment_mode::init_from_env();
+
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(
@@ -249,6 +259,8 @@ async fn web_search_generation_stream_entry_parses_answer() {
 #[tokio::test]
 #[ignore = "过时：provider 识别按域名(dashscope.aliyuncs.com)判断，wiremock 本地 URL 无法通过；且函数已改名为 execute_generation_web_search；需重构为注入式 HTTP 单测"]
 async fn research_responses_path_parses_sources() {
+    pointer_core::deployment_mode::init_from_env();
+
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(

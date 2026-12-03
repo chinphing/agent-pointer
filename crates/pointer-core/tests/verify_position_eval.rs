@@ -271,6 +271,8 @@ fn read_image(path: &Path) -> Result<LocateImage> {
 #[ignore = "needs a real model + external pointer-eval-data; run with --ignored (see the doc comment)"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn eval_verify_fixture() -> Result<()> {
+    pointer_core::deployment_mode::init_from_env();
+
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
     let rows: Vec<Row> = load_rows()?;
@@ -577,6 +579,8 @@ async fn eval_verify_fixture() -> Result<()> {
 #[ignore = "needs a real model endpoint (tests/locate_fixture/.env); run with --ignored"]
 #[test]
 fn debug_thinking_settings() {
+    pointer_core::deployment_mode::init_from_env();
+
     let p = build_provider().expect("provider");
     let s = &p.settings;
     println!("round_enable_thinking={:?}", s.round_enable_thinking);

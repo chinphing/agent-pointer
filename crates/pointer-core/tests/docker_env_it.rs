@@ -82,6 +82,8 @@ impl Drop for Guard {
 #[test]
 #[ignore = "需要本机 docker"]
 fn docker_env_runs_commands_inside_container() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -108,6 +110,8 @@ fn docker_env_runs_commands_inside_container() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn docker_env_file_io_goes_through_envd() {
+    pointer_core::deployment_mode::init_from_env();
+
     use std::path::PathBuf;
 
     if !docker_available() {
@@ -138,6 +142,8 @@ fn docker_env_file_io_goes_through_envd() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn docker_env_pdf_bytes_via_envd() {
+    pointer_core::deployment_mode::init_from_env();
+
     use std::path::PathBuf;
     if !docker_available() {
         eprintln!("skip: docker 不可用");
@@ -161,6 +167,8 @@ fn docker_env_pdf_bytes_via_envd() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn docker_env_media_understand_pdf_path() {
+    pointer_core::deployment_mode::init_from_env();
+
     use pointer_core::env::{EnvironmentGuard, SessionEnv};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -209,6 +217,8 @@ fn docker_env_media_understand_pdf_path() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn docker_env_host_sees_container_writes() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -230,6 +240,8 @@ fn docker_env_host_sees_container_writes() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn docker_env_pty_gets_a_tty() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -255,6 +267,8 @@ fn docker_env_pty_gets_a_tty() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn desktop_tier_has_desktop_and_can_screenshot() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -298,6 +312,8 @@ fn desktop_tier_has_desktop_and_can_screenshot() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn desktop_tier_applies_resource_limits() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -318,6 +334,8 @@ fn desktop_tier_applies_resource_limits() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn disk_limit_degrades_gracefully_when_unsupported() {
+    pointer_core::deployment_mode::init_from_env();
+
     use pointer_core::env::docker::DockerSpec;
 
     if !docker_available() {
@@ -368,6 +386,8 @@ fn disk_limit_degrades_gracefully_when_unsupported() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn docker_env_pty_reports_exit_code() {
+    pointer_core::deployment_mode::init_from_env();
+
     use pointer_core::env::PtySpec;
 
     if !docker_available() {
@@ -405,6 +425,8 @@ fn docker_env_pty_reports_exit_code() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn docker_env_git_status_and_diff_work() {
+    pointer_core::deployment_mode::init_from_env();
+
     use pointer_core::env::EnvironmentGuard;
 
     if !docker_available() {
@@ -468,6 +490,8 @@ fn docker_env_git_status_and_diff_work() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn stale_spec_container_is_recreated() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -515,6 +539,8 @@ fn stale_spec_container_is_recreated() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn container_gets_resource_limits() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;

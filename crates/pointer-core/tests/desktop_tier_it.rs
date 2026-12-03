@@ -25,6 +25,8 @@ fn docker_available() -> bool {
 #[test]
 #[ignore = "需要本机 docker"]
 fn console_pty_opens_inside_the_container() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -116,6 +118,8 @@ fn console_pty_opens_inside_the_container() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn desktop_tier_through_provider_config() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -174,6 +178,8 @@ fn desktop_tier_through_provider_config() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn adopt_existing_container_after_cache_loss() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -229,6 +235,8 @@ fn adopt_existing_container_after_cache_loss() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn lost_container_is_recreated_on_next_use() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -308,6 +316,8 @@ fn lost_container_is_recreated_on_next_use() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn typing_cjk_survives_in_container() {
+    pointer_core::deployment_mode::init_from_env();
+
     use pointer_core::agents::computer::control::ComputerControl;
     use pointer_core::env::ExecOptions;
 
@@ -386,6 +396,8 @@ fn typing_cjk_survives_in_container() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn stale_container_is_recreated_on_adopt() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -449,6 +461,8 @@ fn stale_container_is_recreated_on_adopt() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn desktop_password_matches_container_env() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -500,6 +514,8 @@ fn desktop_password_matches_container_env() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn desktop_endpoint_exposes_websockify() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -594,6 +610,8 @@ fn desktop_endpoint_exposes_websockify() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn docker_control_drives_the_desktop() {
+    pointer_core::deployment_mode::init_from_env();
+
     use pointer_core::agents::computer::control::{ComputerControl, SandboxControl};
     use pointer_core::agents::computer::input::actions::MouseButton;
 
@@ -651,6 +669,8 @@ fn docker_control_drives_the_desktop() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn desktop_has_gui_apps_and_clipboard() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -756,6 +776,8 @@ fn desktop_has_gui_apps_and_clipboard() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn gui_task_navigates_and_screenshot_changes() {
+    pointer_core::deployment_mode::init_from_env();
+
     use pointer_core::agents::computer::control::{ComputerControl, SandboxControl};
     use pointer_core::agents::computer::input::actions::MouseButton;
 
@@ -893,6 +915,8 @@ fn gui_task_navigates_and_screenshot_changes() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn capture_screen_reads_the_desktop() {
+    pointer_core::deployment_mode::init_from_env();
+
 
     if !docker_available() {
         eprintln!("skip: docker 不可用");
@@ -961,6 +985,8 @@ fn capture_screen_reads_the_desktop() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn keyboard_lands_after_focus_is_lost() {
+    pointer_core::deployment_mode::init_from_env();
+
     use pointer_core::agents::computer::control::{ComputerControl, SandboxControl};
 
     if !docker_available() {
@@ -1044,6 +1070,8 @@ fn keyboard_lands_after_focus_is_lost() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn browser_starts_after_container_recreation() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;
@@ -1132,6 +1160,8 @@ fn browser_starts_after_container_recreation() {
 #[test]
 #[ignore = "需要本机 docker"]
 fn desktop_clipboard_round_trips_utf8_through_xclip() {
+    pointer_core::deployment_mode::init_from_env();
+
     if !docker_available() {
         eprintln!("skip: docker 不可用");
         return;

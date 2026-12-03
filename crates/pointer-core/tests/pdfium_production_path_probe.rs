@@ -6,6 +6,8 @@ use std::time::Instant;
 
 #[test]
 fn production_pdf_path_in_one_spawn_blocking() {
+    pointer_core::deployment_mode::init_from_env();
+
     let Ok(path) = std::env::var("POINTER_PDFIUM_PROBE_PDF") else {
         return;
     };

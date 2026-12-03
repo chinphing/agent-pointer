@@ -38,6 +38,8 @@ fn chat_completion_sse_body(content: &str) -> String {
 
 #[tokio::test]
 async fn webhook_trigger_completes_assistant_reply_with_local_api_key() {
+    pointer_core::deployment_mode::init_from_env();
+
     let dir = std::env::temp_dir().join(format!("pointer-webhook-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     std::env::set_var("POINTER_APP_DATA_DIR", dir.to_string_lossy().as_ref());

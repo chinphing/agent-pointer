@@ -39,6 +39,8 @@ impl Drop for Guard {
 #[test]
 #[ignore = "需要 e2b-local 网关（dev-sandbox.sh 已配 volume_host_path）；手动跑"]
 fn remote_env_mounts_host_directories_bidirectionally() {
+    pointer_core::deployment_mode::init_from_env();
+
     use pointer_core::env::mounts::{MountPlan, SkillRoot};
 
     let Some(url) = control_url() else {
@@ -114,6 +116,8 @@ fn remote_env_mounts_host_directories_bidirectionally() {
 #[test]
 #[ignore = "需要 e2b-local 网关；设 POINTER_SANDBOX_URL 后手动跑"]
 fn remote_env_roundtrip_against_e2b_local() {
+    pointer_core::deployment_mode::init_from_env();
+
     let Some(url) = control_url() else {
         eprintln!("skip: POINTER_SANDBOX_URL 未设置");
         return;
@@ -260,6 +264,8 @@ fn remote_env_roundtrip_against_e2b_local() {
 #[test]
 #[ignore = "需要 e2b-local + pointer-sandbox-headless 镜像；手动跑"]
 fn media_pipeline_runs_inside_sandbox() {
+    pointer_core::deployment_mode::init_from_env();
+
     use pointer_core::env::{Environment, EnvironmentGuard};
     use pointer_core::media::exec::MediaInput;
     use pointer_core::media::video::{
@@ -365,6 +371,8 @@ impl Drop for ArcGuard {
 #[test]
 #[ignore = "需要本地沙箱网关（scripts/dev-sandbox.sh up）"]
 fn remote_spawn_streams_stdin_and_stdout() {
+    pointer_core::deployment_mode::init_from_env();
+
     use pointer_core::env::SpawnOptions;
     use std::io::BufRead;
 
@@ -427,6 +435,8 @@ impl Drop for Guard2<'_> {
 
 #[test]
 fn plugin_hook_script_is_not_a_separate_mount() {
+    pointer_core::deployment_mode::init_from_env();
+
     use pointer_core::env::mounts::MountPlan;
 
     let volumes = tempfile::tempdir().expect("volumes");
@@ -457,6 +467,8 @@ fn plugin_hook_script_is_not_a_separate_mount() {
 #[test]
 #[ignore = "需要本地沙箱网关（scripts/dev-sandbox.sh up）"]
 fn remote_env_is_safe_inside_async_context() {
+    pointer_core::deployment_mode::init_from_env();
+
     // 回归：reqwest::blocking 在 tokio 线程上跑会 panic
     // 「Cannot drop a runtime in a context where blocking is not allowed」。
     // 真实链路里 bind_and_resolve_workspace / 工具调用都在 async 上下文，
@@ -496,6 +508,8 @@ fn remote_env_is_safe_inside_async_context() {
 #[test]
 #[ignore = "需要本地沙箱网关（scripts/dev-sandbox.sh up）"]
 fn terminal_tool_runs_inside_sandbox() {
+    pointer_core::deployment_mode::init_from_env();
+
     // 回归：terminal 曾经直连宿主 std::process::Command，headless 下仍跑在本机。
     let Some(url) = control_url() else {
         eprintln!("skip: POINTER_SANDBOX_URL 未设置");
@@ -569,6 +583,8 @@ fn terminal_tool_runs_inside_sandbox() {
 #[test]
 #[ignore = "需要本地沙箱网关（scripts/dev-sandbox.sh up）"]
 fn remote_pty_gives_a_tty_and_supports_resize() {
+    pointer_core::deployment_mode::init_from_env();
+
     use pointer_core::env::PtySpec;
 
     let Some(url) = control_url() else {

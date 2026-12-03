@@ -151,6 +151,8 @@ async fn enter_and_read_after_yields(
 /// 现场形态：A enter → 让出 → B enter（覆盖单槽）→ A 恢复读取，读到的是 B 的身份。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_turns_keep_their_own_session_identity() {
+    pointer_core::deployment_mode::init_from_env();
+
     let local = tokio::task::LocalSet::new();
     let (admin_seen, portal_seen, admin_ws, portal_ws) = local
         .run_until(async {
@@ -207,6 +209,8 @@ async fn concurrent_turns_keep_their_own_session_identity() {
 /// 直到 A 读完，排除「B 先 drop 把槽还原」这种假绿。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn turn_identity_is_not_overwritten_while_guards_are_held() {
+    pointer_core::deployment_mode::init_from_env();
+
     let local = tokio::task::LocalSet::new();
     let (admin_seen, portal_seen, admin_ws, portal_ws) = local
         .run_until(async {
@@ -300,6 +304,8 @@ async fn turn_identity_is_not_overwritten_while_guards_are_held() {
 /// 技能查找落到 anon 空桶（`tool: 未找到 Skill: …`）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_turns_route_tool_invokes_to_their_own_user() {
+    pointer_core::deployment_mode::init_from_env();
+
     let registry = Arc::new(ToolRegistry::new());
     registry.register(ToolEntry::new(
         "probe_identity",
@@ -409,6 +415,8 @@ async fn concurrent_turns_route_tool_invokes_to_their_own_user() {
 /// 这条绿是为了把红的那条钉死在「跨线程 Drop」上，而不是「槽根本清不掉」。
 #[test]
 fn same_thread_guard_lifecycle_leaves_no_residue() {
+    pointer_core::deployment_mode::init_from_env();
+
     {
         let _user = SessionUserIdGuard::enter("local-admin".to_string());
         let fixture = TurnFixture::new("local-admin");
@@ -440,6 +448,8 @@ fn same_thread_guard_lifecycle_leaves_no_residue() {
 /// 修复后回合上下文挂在 task 上，出作用域即消失，与「在哪条线程上收尾」无关。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn turn_identity_leaves_no_residue_on_worker_threads() {
+    pointer_core::deployment_mode::init_from_env();
+
     let fixture = TurnFixture::new("portal:fanwei1");
     let workspace = fixture.workspace.clone();
     let snapshot = SessionSnapshot::new(
@@ -509,6 +519,8 @@ async fn turn_identity_leaves_no_residue_on_worker_threads() {
 /// （`session_ctx::ctx_for_entry`）不会借用残留环境。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workspace_resolution_does_not_borrow_another_users_residual_env() {
+    pointer_core::deployment_mode::init_from_env();
+
     let other = TurnFixture::new("portal:fanwei1");
     // 复刻线程复用现场：本线程上留着 other 用户的会话环境，但没有工具上下文。
     let _residue = EnvironmentGuard::enter(other.session.clone());
@@ -537,6 +549,8 @@ async fn workspace_resolution_does_not_borrow_another_users_residual_env() {
 /// 防回退用例：任何「借用残留环境」的改动都会在这里变红。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writable_path_resolution_does_not_map_into_another_users_tree() {
+    pointer_core::deployment_mode::init_from_env();
+
     let other = TurnFixture::new("portal:fanwei1");
     let _residue = EnvironmentGuard::enter(other.session.clone());
     assert!(
@@ -573,6 +587,8 @@ async fn writable_path_resolution_does_not_map_into_another_users_tree() {
 /// `SessionUserIdGuard` 的分支。
 #[test]
 fn tool_invoke_propagates_session_identity_to_handlers() {
+    pointer_core::deployment_mode::init_from_env();
+
     let fixture = TurnFixture::new("local-admin");
     let registry = ToolRegistry::new();
     registry.register(ToolEntry::new(
@@ -626,6 +642,8 @@ fn tool_invoke_propagates_session_identity_to_handlers() {
 /// ②无身份时显式报「缺少会话身份」。**不允许**「查 anon 空桶 → 未找到 Skill」。
 #[test]
 fn skill_lookup_does_not_fall_back_to_the_anon_bucket() {
+    pointer_core::deployment_mode::init_from_env();
+
     let fixture = TurnFixture::new("local-admin");
     let store = Arc::new(SkillRegistryStore::new());
     store

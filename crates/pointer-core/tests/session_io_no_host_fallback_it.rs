@@ -79,6 +79,8 @@ version = "1.0.0"
 
 #[test]
 fn sandbox_entries_refuse_host_fs_when_no_session_env_is_bound() {
+    pointer_core::deployment_mode::init_from_env();
+
     enter_headless_without_session();
 
     // 1. run_subagent 的显式工作区：guest 路径不再拿宿主 `exists()` 去验，

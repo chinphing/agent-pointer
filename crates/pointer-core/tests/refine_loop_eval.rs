@@ -164,6 +164,8 @@ fn load_rows() -> Result<Vec<Row>> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "需要真实模型；POINTER_REFINE_EVAL_CONCURRENCY 控制并发"]
 async fn refine_loop_eval() -> Result<()> {
+    pointer_core::deployment_mode::init_from_env();
+
     let mut rows = load_rows()?;
 
     // 变体过滤

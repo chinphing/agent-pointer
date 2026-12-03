@@ -143,6 +143,8 @@ fn decode(preview: &pointer_core::models::ChatMediaPreview) -> Vec<u8> {
 
 #[test]
 fn sandbox_media_ref_preview_reads_from_session_env() {
+    pointer_core::deployment_mode::init_from_env();
+
     // 云端 envd：宿主上没有 `/data/workspaces/pic.png`，只有环境里有。
     let env = SandboxEnv::new(Vec::new());
     env.put("/data/workspaces/pic.png", PNG_BYTES);
@@ -157,6 +159,8 @@ fn sandbox_media_ref_preview_reads_from_session_env() {
 
 #[test]
 fn sandbox_media_ref_preview_strips_pointer_media_scheme() {
+    pointer_core::deployment_mode::init_from_env();
+
     let env = SandboxEnv::new(Vec::new());
     env.put("/data/workspaces/pic.png", PNG_BYTES);
 
@@ -168,6 +172,8 @@ fn sandbox_media_ref_preview_strips_pointer_media_scheme() {
 
 #[test]
 fn sandbox_media_ref_body_uses_env_even_when_host_mount_present() {
+    pointer_core::deployment_mode::init_from_env();
+
     // Docker 也经 Environment（envd `/files`），有 bind mount 也不走宿主 fs。
     let host_ws = tempfile::tempdir().expect("temp workspace");
     let host_file = host_ws.path().join("workspaces").join("pic.png");
@@ -190,6 +196,8 @@ fn sandbox_media_ref_body_uses_env_even_when_host_mount_present() {
 
 #[test]
 fn sandbox_media_ref_body_reads_env_bytes_when_host_has_no_file() {
+    pointer_core::deployment_mode::init_from_env();
+
     let host_ws = tempfile::tempdir().expect("temp workspace");
     let env = SandboxEnv::new(vec![Mount::new(host_ws.path(), "/data", false)]);
     env.put("/data/workspaces/pic.png", PNG_BYTES);
@@ -206,6 +214,8 @@ fn sandbox_media_ref_body_reads_env_bytes_when_host_has_no_file() {
 
 #[test]
 fn media_ref_without_env_keeps_host_error() {
+    pointer_core::deployment_mode::init_from_env();
+
     // 没有会话环境（缺 conversationId / 环境没建）：维持宿主读取，报宿主错误。
     let err = read_media_ref_preview_in_env("/data/workspaces/pic.png", None)
         .expect_err("host has no such file");
@@ -224,6 +234,8 @@ fn media_ref_without_env_keeps_host_error() {
 
 #[test]
 fn relative_media_ref_is_not_resolved_inside_env() {
+    pointer_core::deployment_mode::init_from_env();
+
     // 存储 rel 路径是应用数据里的附件：宿主解析不到就是真没有，不拿到环境里猜。
     let env = SandboxEnv::new(Vec::new());
     env.put("conv/pic.png", PNG_BYTES);
@@ -238,6 +250,8 @@ fn relative_media_ref_is_not_resolved_inside_env() {
 
 #[test]
 fn host_media_ref_still_previews_with_env() {
+    pointer_core::deployment_mode::init_from_env();
+
     // local 档位：宿主路径优先；同时传入沙箱 env 也不该抢走宿主命中。
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("shot.png");
@@ -260,6 +274,8 @@ fn host_media_ref_still_previews_with_env() {
 
 #[test]
 fn reference_image_resolves_sandbox_workspace_path() {
+    pointer_core::deployment_mode::init_from_env();
+
     // `image_generate` / `video_generate` 的参考图可以是工作区路径。
     let env = SandboxEnv::new(Vec::new());
     env.put("/data/workspaces/ref.png", PNG_BYTES);
@@ -282,6 +298,8 @@ fn reference_image_resolves_sandbox_workspace_path() {
 
 #[test]
 fn sandbox_chat_media_preview_reads_data_volume_from_env() {
+    pointer_core::deployment_mode::init_from_env();
+
     let env = SandboxEnv::new(Vec::new());
     env.put("/data/attachments/conv1/pic.png", PNG_BYTES);
     let arc: Arc<dyn Environment> = Arc::new(env);
@@ -300,6 +318,8 @@ fn sandbox_chat_media_preview_reads_data_volume_from_env() {
 
 #[test]
 fn sandbox_chat_media_body_reads_env_when_host_mount_has_no_file() {
+    pointer_core::deployment_mode::init_from_env();
+
     let host = tempfile::tempdir().expect("temp data");
     let env = SandboxEnv::new(vec![Mount::new(host.path(), "/data", false)]);
     env.put("/data/media/chat/conv1/clip.mp4", b"fake-mp4");
@@ -319,6 +339,8 @@ fn sandbox_chat_media_body_reads_env_when_host_mount_has_no_file() {
 
 #[test]
 fn sandbox_chat_media_body_uses_env_even_when_host_mount_present() {
+    pointer_core::deployment_mode::init_from_env();
+
     let host = tempfile::tempdir().expect("temp data");
     let host_file = host.path().join("attachments").join("conv1").join("pic.png");
     std::fs::create_dir_all(host_file.parent().expect("parent")).expect("dirs");
@@ -339,6 +361,8 @@ fn sandbox_chat_media_body_uses_env_even_when_host_mount_present() {
 
 #[test]
 fn chat_media_without_env_does_not_read_guest_path() {
+    pointer_core::deployment_mode::init_from_env();
+
     let err = read_chat_media_preview_in_env(None, "v2/uabc/attachments/conv1/pic.png", None)
         .expect_err("no session environment");
     let message = format!("{err:#}");
@@ -351,6 +375,8 @@ fn chat_media_without_env_does_not_read_guest_path() {
 
 #[test]
 fn reference_image_passes_through_http_without_env() {
+    pointer_core::deployment_mode::init_from_env();
+
     let url = "https://example.com/a.png";
     assert_eq!(
         pointer_core::media_generation::resolve_reference_image_for_api_in_env(url, None)

@@ -17,6 +17,8 @@ use pointer_core::env::{current_env, effective_env, session_env, EnvKind};
 
 #[test]
 fn admin_on_desktop_deployment_binds_a_replayable_host_env() {
+    pointer_core::deployment_mode::init_from_env();
+
     // 部署档位 desktop + docker 后端：admin 走 local，所以不会真的起容器。
     std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "desktop");
     std::env::set_var("POINTER_SERVER_ENVIRONMENT_BACKEND", "docker");

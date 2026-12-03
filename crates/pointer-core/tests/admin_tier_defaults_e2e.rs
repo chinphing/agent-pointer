@@ -21,6 +21,8 @@ fn apply_fixture() -> ModelSettings {
 
 #[test]
 fn payload_creates_the_three_platform_providers() {
+    pointer_core::deployment_mode::init_from_env();
+
     let s = apply_fixture();
     let mut ids: Vec<&str> = s.providers.iter().map(|p| p.id.as_str()).collect();
     ids.sort_unstable();
@@ -29,6 +31,8 @@ fn payload_creates_the_three_platform_providers() {
 
 #[test]
 fn media_understanding_resolves_one_model_per_kind() {
+    pointer_core::deployment_mode::init_from_env();
+
     let s = apply_fixture();
     for (kind, provider, model) in [
         ("image", "qwen", "qwen3.7-flash"),
@@ -46,6 +50,8 @@ fn media_understanding_resolves_one_model_per_kind() {
 
 #[test]
 fn media_understanding_has_no_tier_layer_left() {
+    pointer_core::deployment_mode::init_from_env();
+
     let s = apply_fixture();
     // 旧形状是 HashMap<类型, HashMap<档位, cfg>>；收敛后外层值的类型不再有档位键。
     // 这里用行为断言：任何档位名都不该被当成媒体类型解析出模型。
@@ -61,6 +67,8 @@ fn media_understanding_has_no_tier_layer_left() {
 
 #[test]
 fn agent_tiers_carry_thinking_intensity() {
+    pointer_core::deployment_mode::init_from_env();
+
     let s = apply_fixture();
 
     let general_fast = resolve_agent_mode_llm_config_for_mode(&s, "general", "fast")
@@ -85,6 +93,8 @@ fn agent_tiers_carry_thinking_intensity() {
 
 #[test]
 fn computer_pipeline_by_tier_lands_in_settings() {
+    pointer_core::deployment_mode::init_from_env();
+
     let s = apply_fixture();
     let by_tier = &s.computer_pipeline_llm.by_tier;
     let expert = by_tier.get("expert").expect("expert 档流水线应存在");
@@ -101,6 +111,8 @@ fn computer_pipeline_by_tier_lands_in_settings() {
 /// 联网搜索只有一个模型，默认 deepseek-flash；档位层已经不存在。
 #[test]
 fn web_search_resolves_single_deepseek_model() {
+    pointer_core::deployment_mode::init_from_env();
+
     let s = apply_fixture();
     assert_eq!(s.web_search_llm.provider_id, "deepseek");
     assert_eq!(effective_web_search_model(&s, None), "deepseek-flash");

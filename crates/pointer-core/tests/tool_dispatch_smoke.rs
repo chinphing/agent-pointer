@@ -39,6 +39,8 @@ fn parse(raw: &str) -> Value {
 
 #[test]
 fn file_and_terminal_tools_work_through_the_registry() {
+    pointer_core::deployment_mode::init_from_env();
+
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path().display().to_string();
     // 真实分发链：工作区随 `ctx` 显式下传，WORKING_DIR 是另一个（终端）槽。
@@ -152,6 +154,8 @@ fn file_and_terminal_tools_work_through_the_registry() {
 #[test]
 #[ignore = "runs a real linter; opt-in"]
 fn read_lints_runs_through_the_registry() {
+    pointer_core::deployment_mode::init_from_env();
+
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("Cargo.toml"),

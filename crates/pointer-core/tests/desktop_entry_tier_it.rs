@@ -8,6 +8,8 @@ use pointer_core::process_entry::{self, ProcessEntry};
 
 #[test]
 fn desktop_entry_ignores_server_provider_env() {
+    pointer_core::deployment_mode::init_from_env();
+
     // 平台部署 + 服务端写着 headless：桌面壳仍必须落到 local + host。
     std::env::set_var("POINTER_DEPLOYMENT_MODE", "platform");
     std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "headless");

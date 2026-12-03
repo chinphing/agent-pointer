@@ -349,7 +349,7 @@ mod tests {
 
     #[test]
     fn resolve_im_run_workspace_keeps_default_workspace() {
-        let _guard = crate::storage::test_app_data_dir_lock();
+        let _guard = crate::test_support::isolate_app_data_dir();
         // New layout: the default project lives under the user's data tree.
         let default_ws = crate::user_data_paths::default_workspace_host_path("portal:fanwei1", "")
             .unwrap()
@@ -375,6 +375,7 @@ mod tests {
 
     #[test]
     fn resolve_im_run_workspace_ignores_polluted_project_path() {
+        let _data = crate::test_support::isolate_app_data_dir();
         assert_eq!(
             resolve_im_run_workspace("/Users/dev/pointer-app", false).unwrap(),
             ""

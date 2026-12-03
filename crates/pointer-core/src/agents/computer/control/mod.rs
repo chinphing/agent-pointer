@@ -157,6 +157,7 @@ mod tests {
     /// 不能让 `SandboxControl` 去宿主上跑 `xdotool` / `import`。
     #[test]
     fn local_session_is_not_a_sandbox_desktop() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let dir = tempfile::tempdir().unwrap();
         crate::env::session_env::remember_local_for_test("conv-local-control", dir.path());
         assert!(
@@ -241,6 +242,7 @@ mod tests {
     /// 负向：headless 会话（无桌面）请求键鼠时必须失败，绝不能回落到宿主 fallback。
     #[test]
     fn headless_session_refuses_host_control_fallback() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let cid = "conv-headless-control-refused";
         crate::env::session_env::remember_env_for_test(cid, crate::env::test_light_env());
         let fallback: std::sync::Arc<dyn ComputerControl> = std::sync::Arc::new(NoopControl);
@@ -252,6 +254,7 @@ mod tests {
     /// 正向：local 会话的宿主桌面就是 fallback，应当原样放行。
     #[test]
     fn local_session_uses_host_control_fallback() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let cid = "conv-local-control-allowed";
         let dir = tempfile::tempdir().unwrap();
         crate::env::session_env::remember_local_for_test(cid, dir.path());

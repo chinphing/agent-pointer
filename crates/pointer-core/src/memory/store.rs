@@ -631,30 +631,12 @@ pub fn skill_review_due(cumulative_tool_iters: u32, interval: u32) -> bool {
 mod tests {
     use super::*;
     use crate::models::{ChatMessage, Role};
+    use crate::test_support::isolate_app_data_dir;
 
-    struct AppDataGuard {
-        _dir: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl Drop for AppDataGuard {
-        fn drop(&mut self) {
-            crate::storage::clear_test_app_data_dir();
-        }
-    }
-
-    fn isolated_store() -> (AppDataGuard, MemoryStore) {
-        let lock = crate::storage::test_app_data_dir_lock();
-        let dir = tempfile::tempdir().unwrap();
-        crate::storage::set_test_app_data_dir(dir.path().to_path_buf());
+    fn isolated_store() -> (crate::test_support::AppDataDirGuard, MemoryStore) {
+        let guard = isolate_app_data_dir();
         let store = MemoryStore::open_default().unwrap();
-        (
-            AppDataGuard {
-                _dir: dir,
-                _lock: lock,
-            },
-            store,
-        )
+        (guard, store)
     }
 
     #[test]

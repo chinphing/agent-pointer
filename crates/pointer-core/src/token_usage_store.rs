@@ -1391,6 +1391,7 @@ mod tests {
 
     #[test]
     fn list_token_usage_skips_zero_rows() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let conn = open_migrated_db();
         conn.execute(
             "INSERT INTO usage_accum (
@@ -1412,6 +1413,7 @@ mod tests {
 
     #[test]
     fn migrates_v1_token_usage_schema() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let conn = Connection::open_in_memory().expect("in-memory db");
         conn.execute_batch(
             "CREATE TABLE usage_accum (

@@ -1390,6 +1390,7 @@ mod builtin_agent_tests {
 
     #[test]
     fn stale_override_does_not_block_org_default_on() {
+        let _data = crate::test_support::isolate_app_data_dir();
         // 老员工的 override 列表建于技能下发之前：里面没有 travel，
         // 但这不代表他关掉了它——企业默认仍应生效。
         let mut overrides: HashMap<String, Vec<String>> = HashMap::new();
@@ -1410,6 +1411,7 @@ mod builtin_agent_tests {
 
     #[test]
     fn resolve_skill_ids_uses_override_or_defaults_not_enabled_list() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let general = default_agent_def();
         // Legacy enabled list is ignored when overrides are empty.
         let ignored_enabled = vec!["my-skill".into()];
@@ -1429,6 +1431,7 @@ mod builtin_agent_tests {
 
     #[test]
     fn lead_plan_captures_effective_state_from_overrides() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let agents = AgentRegistry::new();
         register_builtin_agents(&agents);
         let skills = SkillRegistry::new();
@@ -2212,6 +2215,7 @@ mod builtin_agent_tests {
     /// 桌面委派规则块。
     #[test]
     fn off_tier_injects_no_computer_text() {
+        let _data = crate::test_support::isolate_app_data_dir();
         fn lead_prompts(lead: &str, mode: ComputerDelegation) -> String {
             let agents = AgentRegistry::new();
             register_builtin_agents(&agents);
@@ -2326,6 +2330,7 @@ mod builtin_agent_tests {
     /// `off` 档下 general / coder 的计划里都不能再有 computer，且列表仍有序。
     #[test]
     fn build_plan_drops_computer_when_delegation_is_off() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let agents = AgentRegistry::new();
         register_builtin_agents(&agents);
         let skills = SkillRegistry::new();
@@ -2500,6 +2505,7 @@ mod builtin_agent_tests {
 
     #[test]
     fn sub_agent_skill_ids_for_coder_uses_defaults_only() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let coder = load_builtin_agent(
             "coder",
             include_str!("coder/AGENT.md"),
@@ -2606,6 +2612,7 @@ mod builtin_agent_tests {
 
     #[test]
     fn resolve_skill_ids_uses_coder_defaults_only() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let coder = load_builtin_agent(
             "coder",
             include_str!("coder/AGENT.md"),

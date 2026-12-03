@@ -2415,6 +2415,7 @@ mod active_main_task_board_tests {
     use crate::task_board::{
         main_turn_task_board_store_key, sub_agent_task_board_store_key, BoardDocument,
     };
+    use crate::test_support::isolate_app_data_dir;
     use serde_json::json;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2443,23 +2444,6 @@ mod active_main_task_board_tests {
             )
             .expect("init child");
         child
-    }
-
-    /// Point `storage::data_dir()` at a fresh temp dir so AppState tests never
-    /// read/write the developer's real user_settings.json / provider_keys.enc.
-    struct TestDataDirGuard {
-        _dir: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    fn isolate_app_data_dir() -> TestDataDirGuard {
-        let lock = crate::storage::test_app_data_dir_lock();
-        let dir = tempfile::tempdir().expect("temp data dir");
-        crate::storage::set_test_app_data_dir(dir.path().to_path_buf());
-        TestDataDirGuard {
-            _dir: dir,
-            _lock: lock,
-        }
     }
 
     /// 会话库打不开时必须构造失败：不降级临时库，也不退内存库。
@@ -3876,24 +3860,8 @@ mod automation_execution_auth_tests {
     use super::AppState;
     use crate::local_auth::{create_local_auth_manager, empty_local_credentials};
     use crate::platform_auth::PlatformLoginCredentials;
+    use crate::test_support::isolate_app_data_dir;
     use crate::web_request_auth::{WebSessionAuth, WebSessionAuthKind};
-
-    /// Point `storage::data_dir()` at a fresh temp dir so AppState tests never
-    /// read/write the developer's real user_settings.json / provider_keys.enc.
-    struct TestDataDirGuard {
-        _dir: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    fn isolate_app_data_dir() -> TestDataDirGuard {
-        let lock = crate::storage::test_app_data_dir_lock();
-        let dir = tempfile::tempdir().expect("temp data dir");
-        crate::storage::set_test_app_data_dir(dir.path().to_path_buf());
-        TestDataDirGuard {
-            _dir: dir,
-            _lock: lock,
-        }
-    }
 
     #[test]
     fn automation_execution_auth_returns_local_session_without_platform_llm_keys() {
@@ -3936,30 +3904,7 @@ mod user_runtime_settings_tests {
     use super::AppState;
     use crate::models::{UserRuntimeOverlay, UserSettings};
     use crate::platform_auth::{PlatformSession, PlatformUserSummary};
-    use std::path::PathBuf;
-
-    struct TestDataDirGuard {
-        dir: PathBuf,
-        _tmp: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl Drop for TestDataDirGuard {
-        fn drop(&mut self) {
-            crate::storage::clear_test_app_data_dir();
-        }
-    }
-
-    fn isolate_app_data_dir() -> TestDataDirGuard {
-        let lock = crate::storage::test_app_data_dir_lock();
-        let tmp = tempfile::tempdir().expect("temp data dir");
-        crate::storage::set_test_app_data_dir(tmp.path().to_path_buf());
-        TestDataDirGuard {
-            dir: tmp.path().to_path_buf(),
-            _tmp: tmp,
-            _lock: lock,
-        }
-    }
+    use crate::test_support::isolate_app_data_dir;
 
     /// 桌面端等价现场：进程级平台登录态已就绪，但没有线程内会话用户。
     fn desktop_state(user_id: &str) -> AppState {
@@ -4079,7 +4024,7 @@ mod user_runtime_settings_tests {
 
         // 该用户的 settings.json 不含这三项，系统目录也不再写这份文件
         let doc = user_settings_json("desk-user");
-        assert!(!guard.dir.join("user_settings.json").exists());
+        assert!(!guard.dir().join("user_settings.json").exists());
         assert!(
             doc.get("maxParallelToolCalls").is_none(),
             "global file must not keep maxParallelToolCalls: {doc}"
@@ -4117,7 +4062,7 @@ mod user_runtime_settings_tests {
             .insert("POINTER_TEST".into(), "legacy".into());
         legacy.max_parallel_tool_calls = Some(5);
         std::fs::write(
-            guard.dir.join("user_settings.json"),
+            guard.dir().join("user_settings.json"),
             serde_json::to_vec_pretty(&legacy).expect("legacy json"),
         )
         .expect("write legacy system settings");
@@ -4253,29 +4198,15 @@ mod user_runtime_settings_tests {
 mod skills_ui_bind_tests {
     use super::AppState;
     use crate::platform_auth::{PlatformSession, PlatformUserSummary};
-    use std::path::PathBuf;
+    use crate::test_support::isolate_app_data_dir;
 
-    struct TestDataDirGuard {
-        dir: PathBuf,
-        _tmp: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
+    /// 撤掉本模块设置的进程级 `POINTER_SERVER_SKILLS_DIR`（app data 的隔离由
+    /// `isolate_app_data_dir` 负责）。
+    struct ServerSkillsDirEnvGuard;
 
-    impl Drop for TestDataDirGuard {
+    impl Drop for ServerSkillsDirEnvGuard {
         fn drop(&mut self) {
-            crate::storage::clear_test_app_data_dir();
             std::env::remove_var("POINTER_SERVER_SKILLS_DIR");
-        }
-    }
-
-    fn isolate_app_data_dir() -> TestDataDirGuard {
-        let lock = crate::storage::test_app_data_dir_lock();
-        let tmp = tempfile::tempdir().expect("temp data dir");
-        crate::storage::set_test_app_data_dir(tmp.path().to_path_buf());
-        TestDataDirGuard {
-            dir: tmp.path().to_path_buf(),
-            _tmp: tmp,
-            _lock: lock,
         }
     }
 
@@ -4310,10 +4241,11 @@ mod skills_ui_bind_tests {
 
     #[test]
     fn skills_for_ui_lists_system_skills_after_bind() {
+        let _env = ServerSkillsDirEnvGuard;
         let guard = isolate_app_data_dir();
-        let install = guard.dir.join("install-skills");
+        let install = guard.dir().join("install-skills");
         write_minimal_skill(&install, "ui-bind-demo");
-        // SAFETY: test-only; guarded by TestDataDirGuard::drop restore.
+        // SAFETY: test-only; `ServerSkillsDirEnvGuard` removes it on drop.
         unsafe {
             std::env::set_var("POINTER_SERVER_SKILLS_DIR", &install);
         }

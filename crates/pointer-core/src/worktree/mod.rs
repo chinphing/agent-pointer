@@ -760,6 +760,7 @@ mod tests {
 
     #[test]
     fn inspect_detects_a_linked_worktree_and_ignores_the_main_checkout() {
+        let _data = crate::test_support::isolate_app_data_dir();
         with_host_git(|| {
             let (temp, repo) = init_repo();
             let manager = manager(&temp);
@@ -862,6 +863,7 @@ mod tests {
 
     #[test]
     fn inspect_reports_a_missing_environment_instead_of_none() {
+        let _data = crate::test_support::isolate_app_data_dir();
         // 没有绑定执行环境：不能当成「不是 worktree」。
         let temp = tempfile::tempdir().unwrap();
         let error =
@@ -874,6 +876,7 @@ mod tests {
 
     #[test]
     fn inspect_is_none_for_missing_and_non_repository_paths_when_bound() {
+        let _data = crate::test_support::isolate_app_data_dir();
         with_host_git(|| {
             let temp = tempfile::tempdir().unwrap();
             // 路径不存在。

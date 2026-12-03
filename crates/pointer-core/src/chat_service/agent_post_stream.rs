@@ -443,8 +443,8 @@ mod tests {
     #[test]
     fn assistant_tool_calls_fill_display_fields_for_file_read() {
         // Tool labels are localized from the app data dir on disk; hold the
-        // data-dir lock so the locale cannot flip between the build and the assert.
-        let _data_dir_guard = crate::storage::test_app_data_dir_lock();
+        // app-data guard (lock + temp dir) so the locale cannot flip between the build and the assert.
+        let _data_dir_guard = crate::test_support::isolate_app_data_dir();
         let state = AppState::new();
         let tool_calls = vec![sample_tool_call(
             "file_read",
@@ -501,7 +501,7 @@ mod tests {
 
     #[test]
     fn assistant_tool_calls_fill_display_fields_for_terminal() {
-        let _data_dir_guard = crate::storage::test_app_data_dir_lock();
+        let _data_dir_guard = crate::test_support::isolate_app_data_dir();
         let state = AppState::new();
         let tool_calls = vec![sample_tool_call("terminal", r#"{"command":"npm test"}"#)];
         let plan = AgentPlan {
@@ -559,7 +559,7 @@ mod tests {
         // model on the next request. Storage must not depend on it: a run that
         // is never replayed still has to be diagnosable afterwards, and the
         // buffer also feeds the reasoning-only length stop.
-        let _data_dir_guard = crate::storage::test_app_data_dir_lock();
+        let _data_dir_guard = crate::test_support::isolate_app_data_dir();
         let state = AppState::new();
         let plan = AgentPlan {
             lead_agent_id: "coder".into(),
@@ -613,7 +613,7 @@ mod tests {
 
     #[test]
     fn empty_reasoning_stays_none() {
-        let _data_dir_guard = crate::storage::test_app_data_dir_lock();
+        let _data_dir_guard = crate::test_support::isolate_app_data_dir();
         let state = AppState::new();
         let plan = AgentPlan {
             lead_agent_id: "coder".into(),

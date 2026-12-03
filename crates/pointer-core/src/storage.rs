@@ -88,9 +88,78 @@ pub fn set_test_app_data_dir(dir: PathBuf) {
 /// unrelated tests resolve their storage into a directory that no longer exists
 /// (observed: `webhook_attachment::tests::save_and_validate_roundtrip` passed
 /// alone but failed in the full run).
+///
+/// 「清掉」在测试里等于回到进程兜底目录（[`test_app_data_dir_fallback`]），
+/// **不是**开发者真实的 app data。
 #[cfg(test)]
 pub fn clear_test_app_data_dir() {
     *TEST_APP_DATA_DIR.lock().unwrap() = None;
+}
+
+/// 测试进程兜底 app data 目录名前缀（`{tmp}/pointer-core-test-app-data-<pid>`）。
+#[cfg(test)]
+const TEST_APP_DATA_FALLBACK_PREFIX: &str = "pointer-core-test-app-data-";
+
+/// 当前测试进程的兜底 app data 根。
+///
+/// 没有用例显式隔离时（`TEST_APP_DATA_DIR` 为空）也**绝不能**落到开发者真实目录：
+/// 桌面 App 正开着同一个 `conversations.db`，并发打开会让 fts5 指针取不到
+/// （`automatic extension loading failed: cannot get fts5_api pointer`），测试也会往
+/// 真实设置 / 会话库里写。按 pid 命名、进程内只建一次，目录活到进程退出。
+#[cfg(test)]
+fn test_app_data_dir_fallback() -> PathBuf {
+    static FALLBACK: OnceLock<PathBuf> = OnceLock::new();
+    FALLBACK
+        .get_or_init(|| {
+            let base = std::env::temp_dir();
+            // 上一次测试进程退出后目录还在：顺手清掉已退出进程的，别越攒越多。
+            if let Ok(entries) = fs::read_dir(&base) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(pid) = name
+                        .to_str()
+                        .and_then(|n| n.strip_prefix(TEST_APP_DATA_FALLBACK_PREFIX))
+                        .and_then(|n| n.parse::<u32>().ok())
+                    else {
+                        continue;
+                    };
+                    if pid != std::process::id() && !test_process_is_alive(pid) {
+                        let _ = fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+            let dir = base.join(format!("{TEST_APP_DATA_FALLBACK_PREFIX}{}", std::process::id()));
+            let _ = fs::create_dir_all(&dir);
+            dir
+        })
+        .clone()
+}
+
+/// `kill -0`：进程还在就成功。拿不到 `kill` 时保守当作「还活着」，不删目录。
+#[cfg(test)]
+fn test_process_is_alive(pid: u32) -> bool {
+    match std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(_) => true,
+    }
+}
+
+/// `data_dir()` 的测试侧解析：显式覆盖优先，否则兜底目录。
+///
+/// 第一次问就装上兜底目录（写回 `TEST_APP_DATA_DIR`），之后 `clear` 也会重新装上。
+#[cfg(test)]
+fn test_app_data_dir_override() -> Option<PathBuf> {
+    let mut slot = TEST_APP_DATA_DIR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_none() {
+        *slot = Some(test_app_data_dir_fallback());
+    }
+    slot.clone()
 }
 
 #[cfg(test)]
@@ -165,7 +234,7 @@ fn data_dir() -> Result<PathBuf> {
         if TEST_APP_DATA_UNAVAILABLE.with(std::cell::Cell::get) {
             return Err(anyhow!("无法获取数据目录（测试钩子：app data 不可用）"));
         }
-        if let Some(dir) = TEST_APP_DATA_DIR.lock().unwrap().clone() {
+        if let Some(dir) = test_app_data_dir_override() {
             return Ok(dir);
         }
     }
@@ -2070,8 +2139,9 @@ mod tests {
     #[test]
     fn all_modules_resolve_the_same_pointer_home() {
         // Injected pointer home: no `POINTER_HOME`/`HOME` mutation, so a
-        // concurrent test cannot observe (or move) this root.
-        let _lock = test_app_data_dir_lock();
+        // concurrent test cannot observe (or move) this root. The app-data
+        // guard also serializes against tests that swap the data dir.
+        let _data = crate::test_support::isolate_app_data_dir();
         let tmp = tempfile::tempdir().unwrap();
         let _home = TestPointerHome::set(tmp.path());
 

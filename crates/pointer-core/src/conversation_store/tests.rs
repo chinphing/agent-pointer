@@ -2488,6 +2488,7 @@ mod tests {
 
     #[test]
     fn load_scoped_prefers_agent_instance_id() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let mut conv = sample_conv("scoped-inst", "Scoped", "hi");

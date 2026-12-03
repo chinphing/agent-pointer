@@ -743,6 +743,7 @@ mod tests {
 
     #[test]
     fn file_grep_include_hidden() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path();
         let _session = bind_user_tree(root);
@@ -768,6 +769,7 @@ mod tests {
 
     #[test]
     fn file_grep_fixed_string() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path();
         let _session = bind_user_tree(root);
@@ -781,6 +783,7 @@ mod tests {
 
     #[test]
     fn file_grep_ignore_case() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path();
         let _session = bind_user_tree(root);
@@ -803,6 +806,7 @@ mod tests {
 
     #[test]
     fn file_grep_file_types() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path();
         let _session = bind_user_tree(root);
@@ -822,6 +826,7 @@ mod tests {
 
     #[test]
     fn file_grep_file_types_rs_alias() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path();
         let _session = bind_user_tree(root);
@@ -841,6 +846,7 @@ mod tests {
 
     #[test]
     fn file_grep_file_types_yaml_and_cpp_aliases() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path();
         let _session = bind_user_tree(root);
@@ -869,6 +875,7 @@ mod tests {
 
     #[test]
     fn file_grep_include_exclude_globs() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path();
         let _session = bind_user_tree(root);
@@ -900,6 +907,7 @@ mod tests {
 
     #[test]
     fn file_grep_clips_overlong_match_line() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path();
         let _session = bind_user_tree(root);
@@ -1233,6 +1241,7 @@ mod tests {
 
     #[test]
     fn file_glob_skips_under_hidden_dir_without_include_hidden() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path();
         let _session = bind_user_tree(root);

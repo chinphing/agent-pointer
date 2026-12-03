@@ -9,7 +9,58 @@
 //! Roots (home, app data) are injected instead of mutated wherever a test needs
 //! isolation — see `storage::TestPointerHome` / `set_test_app_data_dir`.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+
+/// RAII 隔离：给用例一个**全新**的 app data 目录，`Drop` 时撤销覆盖。
+///
+/// `TEST_APP_DATA_DIR` 是进程级全局，`cargo test` 的 lib 用例又在**同一进程的多个
+/// 线程**里跑。隔离分两层：
+/// 1. `storage::data_dir()` 的测试侧兜底（`test_app_data_dir_fallback`）——没有用例
+///    覆盖时也只会落到本进程的临时目录，**绝不**碰开发者真实 app data；
+/// 2. 这个 guard —— 需要干净起点的用例（用户设置、会话库、任务板）拿独占的临时目录，
+///    期间进程级锁保证别的用例排队，不会读到彼此写下的文件。
+///
+/// 真实目录为什么危险：桌面 App 正开着同一个 `conversations.db`，并发打开会让
+/// `sqlite3_auto_extension` 里的 cjk 扩展取不到 fts5 指针
+/// （`cannot get fts5_api pointer`），测试还会往真实设置里写。
+///
+/// **必须**在 `Drop` 里 clear：只设不恢复会把「已删除的临时路径」留给后续用例
+/// （曾出现 `webhook_attachment` 单独跑通过、全量跑失败）。
+pub(crate) struct AppDataDirGuard {
+    dir: PathBuf,
+    _tmp: tempfile::TempDir,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl AppDataDirGuard {
+    /// 隔离后的 app data 根（`user-settings/`、`conversations.db` 都落在下面）。
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for AppDataDirGuard {
+    fn drop(&mut self) {
+        // 先撤销覆盖，再删目录、放锁（字段按声明顺序析构，`_lock` 最后放）。
+        crate::storage::clear_test_app_data_dir();
+    }
+}
+
+/// 拿一个全新的 app data 目录，返回的 guard 活到用例结束。
+///
+/// 加锁顺序：先取别的测试锁（env / PATH / 全局设置），再取这个 —— `dotenv::tests`
+/// 就是 `env_test_guard()` 在前。反过来会和它们形成 ABBA 死锁。
+pub(crate) fn isolate_app_data_dir() -> AppDataDirGuard {
+    let lock = crate::storage::test_app_data_dir_lock();
+    let dir = tempfile::tempdir().expect("temp data dir");
+    crate::storage::set_test_app_data_dir(dir.path().to_path_buf());
+    AppDataDirGuard {
+        dir: dir.path().to_path_buf(),
+        _tmp: dir,
+        _lock: lock,
+    }
+}
 
 /// Serializes tests that mutate **or read** `PATH`.
 ///
@@ -52,6 +103,18 @@ pub(crate) fn bind_user_home(
 /// wipes entries another test just inserted, which silently falls back to the
 /// configured budget.
 pub(crate) fn remembered_model_window_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Serializes SQLite connection opens against the **same** database file.
+///
+/// `sqlite3_auto_extension` 注册的 `cjk_bigram` 扩展在 `sqlite3_open` 内部就要
+/// `SELECT fts5(?1)` 读 schema。另一条连接同时在跑 `init_schema`（写锁）时，这次
+/// prepare 会拿到 SQLITE_BUSY → fts5 指针为空 → 打开失败：
+/// `automatic extension loading failed: cannot get fts5_api pointer`。
+/// 生产里会话库只开一次（`GLOBAL`），只有测试进程会并发打开同一个库。
+pub(crate) fn sqlite_open_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }

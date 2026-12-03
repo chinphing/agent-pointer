@@ -618,6 +618,7 @@ mod tests {
 
     #[test]
     fn reveal_source_token_only_per_source_not_legacy() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let s = store();
         cleanup_test_secrets(&s);
         let blob = crate::local_secret::encrypt_local_secret("legacy-global").unwrap();
@@ -635,6 +636,7 @@ mod tests {
 
     #[test]
     fn per_source_first_write_and_verify() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let s = store();
         cleanup_test_secrets(&s);
         let ts = WebhookTokenStore::new(&s);
@@ -664,6 +666,7 @@ mod tests {
 
     #[test]
     fn legacy_fallback_when_no_per_source() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let s = store();
         cleanup_test_secrets(&s);
         let blob = crate::local_secret::encrypt_local_secret("legacy-global").unwrap();
@@ -675,6 +678,7 @@ mod tests {
 
     #[test]
     fn custom_auth_header_name_stored_and_used_for_extract() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let s = store();
         cleanup_test_secrets(&s);
         let ts = WebhookTokenStore::new(&s);

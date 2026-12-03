@@ -661,6 +661,7 @@ mod tests {
 
     #[test]
     fn normalize_keeps_guest_user_skill_and_leaves_foreign_host() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let guest = "/home/pointer/.pointer/skills/user/demo";
         assert_eq!(
             normalize_sandbox_workspace_path("u-skill-map", guest),

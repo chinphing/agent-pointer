@@ -220,6 +220,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_one_of_two_keeps_park_until_last() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let state = AppState::new();
         let run_id = "run-partial-cancel";
         let conv = "conv-partial-cancel";

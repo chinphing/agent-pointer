@@ -410,6 +410,7 @@ mod tests {
 
     #[test]
     fn create_via_tool() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let _owner = bind_owner();
         let dir = tempdir().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
@@ -429,6 +430,7 @@ mod tests {
 
     #[test]
     fn create_once_via_tool_then_soft_complete() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let _owner = bind_owner();
         let dir = tempdir().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();

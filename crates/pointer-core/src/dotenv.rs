@@ -512,6 +512,7 @@ fn is_valid_env_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::isolate_app_data_dir;
     use std::sync::{Mutex, MutexGuard};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -632,6 +633,7 @@ mod tests {
     #[test]
     fn build_terminal_child_environment_injects_session_user_id() {
         let _guard = env_test_guard();
+        let _data = isolate_app_data_dir();
         crate::platform_config::replace_global_platform_config_for_test(
             crate::models::PlatformSettings::default(),
         );
@@ -649,6 +651,7 @@ mod tests {
     #[test]
     fn build_terminal_child_environment_injects_data_dir() {
         let _guard = env_test_guard();
+        let _data = isolate_app_data_dir();
         crate::platform_config::replace_global_platform_config_for_test(
             crate::models::PlatformSettings::default(),
         );
@@ -668,6 +671,7 @@ mod tests {
     #[test]
     fn build_terminal_child_environment_injects_skill_dir() {
         let _guard = env_test_guard();
+        let _data = isolate_app_data_dir();
         crate::platform_config::replace_global_platform_config_for_test(
             crate::models::PlatformSettings::default(),
         );
@@ -692,6 +696,7 @@ mod tests {
     #[test]
     fn build_terminal_child_environment_skill_dirs_follow_session_home() {
         let _guard = env_test_guard();
+        let _data = isolate_app_data_dir();
         crate::platform_config::replace_global_platform_config_for_test(
             crate::models::PlatformSettings::default(),
         );
@@ -728,6 +733,7 @@ mod tests {
     #[test]
     fn build_terminal_child_environment_injects_work_dir() {
         let _guard = env_test_guard();
+        let _data = isolate_app_data_dir();
         crate::platform_config::replace_global_platform_config_for_test(
             crate::models::PlatformSettings::default(),
         );
@@ -746,6 +752,7 @@ mod tests {
     #[test]
     fn build_terminal_child_environment_injects_session_context() {
         let _guard = env_test_guard();
+        let _data = isolate_app_data_dir();
         crate::platform_config::replace_global_platform_config_for_test(
             crate::models::PlatformSettings::default(),
         );
@@ -769,6 +776,7 @@ mod tests {
     #[test]
     fn build_terminal_child_environment_injects_access_host() {
         let _guard = env_test_guard();
+        let _data = isolate_app_data_dir();
         crate::platform_config::replace_global_user_settings_for_test(
             crate::models::UserSettings::default(),
         );
@@ -784,6 +792,7 @@ mod tests {
     #[test]
     fn build_terminal_child_environment_omits_access_host_when_absent() {
         let _guard = env_test_guard();
+        let _data = isolate_app_data_dir();
         crate::platform_config::replace_global_user_settings_for_test(
             crate::models::UserSettings::default(),
         );
@@ -817,6 +826,7 @@ mod tests {
     #[test]
     fn build_terminal_child_environment_overlays_dotenv_on_process() {
         let _guard = env_test_guard();
+        let _data = isolate_app_data_dir();
         let dir = tempfile::tempdir().unwrap();
         let env_path = dir.path().join(".env");
         std::fs::write(&env_path, "POINTER_DOTENV_TEST_ONLY=from_file\n").unwrap();
@@ -861,32 +871,10 @@ mod tests {
         );
     }
 
-    /// 隔离 app data dir：用户覆盖落在 `user-settings/<uid>.json`。
-    struct UserOverlayDirGuard {
-        _dir: tempfile::TempDir,
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl Drop for UserOverlayDirGuard {
-        fn drop(&mut self) {
-            crate::storage::clear_test_app_data_dir();
-        }
-    }
-
-    fn isolate_user_overlay_dir() -> UserOverlayDirGuard {
-        let lock = crate::storage::test_app_data_dir_lock();
-        let dir = tempfile::tempdir().expect("temp data dir");
-        crate::storage::set_test_app_data_dir(dir.path().to_path_buf());
-        UserOverlayDirGuard {
-            _dir: dir,
-            _lock: lock,
-        }
-    }
-
     #[test]
     fn sandbox_terminal_env_overlays_keeps_session_keys_and_overrides_not_host_path() {
         let _guard = env_test_guard();
-        let _data = isolate_user_overlay_dir();
+        let _data = isolate_app_data_dir();
         crate::platform_config::replace_global_platform_config_for_test(
             crate::models::PlatformSettings::default(),
         );
@@ -924,7 +912,7 @@ mod tests {
     #[test]
     fn sandbox_terminal_env_overlays_path_override_is_literal_not_host_merged() {
         let _guard = env_test_guard();
-        let _data = isolate_user_overlay_dir();
+        let _data = isolate_app_data_dir();
         crate::platform_config::replace_global_platform_config_for_test(
             crate::models::PlatformSettings::default(),
         );
@@ -962,6 +950,7 @@ mod tests {
     #[test]
     fn sandbox_terminal_env_overlays_uses_bound_session_data_and_skill_dirs() {
         let _guard = env_test_guard();
+        let _data = isolate_app_data_dir();
         let home = tempfile::tempdir().expect("home");
         let data = tempfile::tempdir().expect("data");
         let workspace = data.path().join("workspaces");
@@ -1002,7 +991,6 @@ mod tests {
     #[test]
     fn build_terminal_child_environment_for_applies_user_overlay() {
         let _guard = env_test_guard();
-        let _data = isolate_user_overlay_dir();
         crate::platform_config::replace_global_platform_config_for_test(
             crate::models::PlatformSettings::default(),
         );
@@ -1035,6 +1023,7 @@ mod tests {
     #[test]
     fn build_terminal_child_environment_overrides_session_vars() {
         let _guard = env_test_guard();
+        let _data = isolate_app_data_dir();
         let _uid = crate::session_user_env::SessionUserIdGuard::enter("session-uid".into());
         let _wd = crate::session_work_dir_env::SessionWorkDirGuard::enter("/session/work".into());
         let mut u = crate::models::UserSettings::default();

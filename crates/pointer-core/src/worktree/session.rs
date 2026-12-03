@@ -437,6 +437,7 @@ mod tests {
 
     #[test]
     fn remove_for_conversation_deletes_the_owned_checkout() {
+        let _data = crate::test_support::isolate_app_data_dir();
         with_host_git(|| {
             let (temp, repo) = init_repo();
             let manager = manager_keeping(&temp, 15);
@@ -488,6 +489,7 @@ mod tests {
 
     #[test]
     fn remove_for_conversation_refuses_uncommitted_changes() {
+        let _data = crate::test_support::isolate_app_data_dir();
         with_host_git(|| {
             let (temp, repo) = init_repo();
             let manager = manager_keeping(&temp, 15);

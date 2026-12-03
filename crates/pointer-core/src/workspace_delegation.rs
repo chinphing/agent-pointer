@@ -135,11 +135,11 @@ mod tests {
     use std::path::Path;
 
     /// These tests create real sandboxes under the process-global app-data dir.
-    /// Other tests swap that dir via `set_test_app_data_dir`, so we must hold the
-    /// same lock they do — otherwise a concurrent swap makes `sandboxes_base()`
-    /// point somewhere else mid-test and `ensure_default` fails.
-    fn sandbox_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        crate::storage::test_app_data_dir_lock()
+    /// Give each one its own temp dir (and hold the lock) so a concurrent test
+    /// cannot move `sandboxes_base()` mid-test, and nothing lands in the real
+    /// app data.
+    fn sandbox_test_guard() -> crate::test_support::AppDataDirGuard {
+        crate::test_support::isolate_app_data_dir()
     }
 
     fn settings_with_workspace(ws: &str) -> ModelSettings {
@@ -170,6 +170,7 @@ mod tests {
 
     #[test]
     fn ensure_uses_session_workspace_when_set() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().display().to_string();
         let mut settings = settings_with_workspace(&ws);

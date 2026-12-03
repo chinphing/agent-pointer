@@ -294,6 +294,7 @@ mod tests {
 
     #[test]
     fn plan_parallel_different_files() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let dir = tempdir().unwrap();
         let root = dir.path().to_string_lossy().into_owned();
         std::fs::write(dir.path().join("a.txt"), "a").unwrap();
@@ -325,6 +326,7 @@ mod tests {
 
     #[test]
     fn plan_serial_same_file_write_edit() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let dir = tempdir().unwrap();
         let root = dir.path().to_string_lossy().into_owned();
         std::fs::write(dir.path().join("a.txt"), "a").unwrap();
@@ -356,6 +358,7 @@ mod tests {
 
     #[test]
     fn plan_force_serial_computer() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let reg = reg_with_file_tools();
         let batch = vec![tc("1", "file_read"), tc("2", "file_read")];
         let parsed = vec![
@@ -379,6 +382,7 @@ mod tests {
 
     #[test]
     fn plan_parallel_multiple_media_understand() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let reg = reg_with_file_tools();
         let batch = vec![tc("1", "media_understand"), tc("2", "media_understand")];
         let parsed = vec![
@@ -433,6 +437,7 @@ mod tests {
 
     #[test]
     fn plan_groups_consecutive_self_forks_in_dedicated_wave() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["self", "self"], false, 8);
 
         assert!(matches!(
@@ -443,6 +448,7 @@ mod tests {
 
     #[test]
     fn plan_keeps_all_consecutive_self_forks_in_one_wave_above_runtime_limit() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["self", "self", "self"], false, 2);
 
         assert!(matches!(
@@ -453,6 +459,7 @@ mod tests {
 
     #[test]
     fn plan_groups_self_and_explore_in_one_parallel_wave() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["self", "explore"], false, 8);
 
         assert!(matches!(
@@ -463,6 +470,7 @@ mod tests {
 
     #[test]
     fn plan_groups_consecutive_explore_in_parallel_wave() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["explore", "explore"], false, 8);
 
         assert!(matches!(
@@ -473,6 +481,7 @@ mod tests {
 
     #[test]
     fn plan_keeps_explore_and_writer_subagents_on_serial_boundaries() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["explore", "coder"], false, 8);
 
         assert!(matches!(
@@ -484,6 +493,7 @@ mod tests {
 
     #[test]
     fn plan_keeps_writer_registered_subagents_serial() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["coder", "coder"], false, 8);
 
         assert!(plan
@@ -494,6 +504,7 @@ mod tests {
 
     #[test]
     fn plan_keeps_self_and_computer_on_serial_boundaries() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["self", "computer"], false, 8);
 
         assert!(matches!(
@@ -505,6 +516,7 @@ mod tests {
 
     #[test]
     fn plan_force_serial_keeps_self_forks_serial() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["self", "self"], true, 8);
 
         assert!(plan

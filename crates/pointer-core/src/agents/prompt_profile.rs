@@ -192,6 +192,7 @@ mod tests {
 
     #[test]
     fn unset_environment_is_inactive_and_leaves_the_plan_untouched() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let ov = LeadPromptOverride::from_lookup(|_| None);
         assert!(!ov.is_active());
         assert_eq!(ov.profile, PromptProfile::Default);
@@ -206,6 +207,7 @@ mod tests {
 
     #[test]
     fn minimal_profile_swaps_in_the_embedded_short_prompt() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let ov = LeadPromptOverride::from_lookup(|key| {
             (key == ENV_PROMPT_PROFILE).then(|| "minimal".to_string())
         });
@@ -229,6 +231,7 @@ mod tests {
 
     #[test]
     fn inline_system_prompt_replaces_the_role_prompt_verbatim() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let ov = LeadPromptOverride::from_lookup(|key| {
             (key == ENV_SYSTEM_PROMPT).then(|| "  You are a tiny agent.  ".to_string())
         });

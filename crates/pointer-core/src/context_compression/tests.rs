@@ -1241,6 +1241,7 @@ fn try_apply_pending_compression_without_pending_splice_is_ok_false() {
 /// 「会话库查不出来」必须是 `Err`：不能被当成「没有待应用压缩」。
 #[test]
 fn try_apply_pending_compression_reports_unavailable_store_as_err() {
+    let _data = crate::test_support::isolate_app_data_dir();
     let state = crate::chat_service::AppState::new();
     let conv = "conv-pending-store-unavailable";
     enqueue_pending_splice(pending_splice_fixture(conv));

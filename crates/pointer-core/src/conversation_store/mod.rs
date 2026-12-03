@@ -110,6 +110,11 @@ impl ConversationStore {
     }
 
     pub fn open(path: PathBuf) -> Result<Self> {
+        // 测试进程会并发打开同一个库；`sqlite3_auto_extension` 的 cjk 扩展在
+        // `sqlite3_open` 内部读 schema，撞上别人的 `init_schema` 写锁就报
+        // `cannot get fts5_api pointer`。生产只有一个 `GLOBAL` 连接，不会并发。
+        #[cfg(test)]
+        let _serialize = crate::test_support::sqlite_open_lock();
         cjk_fts::ensure_registered()?;
         let db = db::DbHandle::open(&path)?;
         {

@@ -3196,29 +3196,8 @@ mod slot_cap_tests {
     use super::background_subagent_slot_cap;
     use crate::chat_service::app_state::AppState;
     use crate::models::UserRuntimeOverlay;
-    use std::sync::{Arc, MutexGuard};
-
-    /// 隔离 app data dir：用户覆盖落在 `user-settings/<uid>.json`。
-    struct DataDirGuard {
-        _dir: tempfile::TempDir,
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl Drop for DataDirGuard {
-        fn drop(&mut self) {
-            crate::storage::clear_test_app_data_dir();
-        }
-    }
-
-    fn isolate_app_data_dir() -> DataDirGuard {
-        let lock = crate::storage::test_app_data_dir_lock();
-        let dir = tempfile::tempdir().expect("temp data dir");
-        crate::storage::set_test_app_data_dir(dir.path().to_path_buf());
-        DataDirGuard {
-            _dir: dir,
-            _lock: lock,
-        }
-    }
+    use crate::test_support::isolate_app_data_dir;
+    use std::sync::Arc;
 
     fn overlay_sub_agents(limit: u32) -> UserRuntimeOverlay {
         UserRuntimeOverlay {

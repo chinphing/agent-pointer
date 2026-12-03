@@ -872,6 +872,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn workspace_supports_independent_console_sessions() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let root = tempfile::tempdir().expect("workspace");
         let manager = ConsoleSessionManager::default();
         let first = manager

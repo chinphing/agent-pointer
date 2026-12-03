@@ -1374,14 +1374,7 @@ async fn list_plugins(State(state): State<ServerState>) -> Result<Json<Vec<Plugi
     }
     let views = records
         .iter()
-        .map(|r| {
-            let mut v = PluginView::from_record(r);
-            // P2③：MCP 连续重启失败进入 degraded（UI 插件状态显示）。
-            if state.core.mcp_sessions.is_degraded(&r.id) {
-                v.status = "degraded".to_string();
-            }
-            v
-        })
+        .map(|r| state.core.plugin_view(&r.id, r))
         .collect();
     Ok(Json(views))
 }
@@ -1471,7 +1464,7 @@ async fn enable_plugin(
 ) -> Result<Json<PluginView>, ApiError> {
     require_platform_access(&state)?;
     let record = state.core.plugin_enable(&plugin_id)?;
-    Ok(Json(PluginView::from_record(&record)))
+    Ok(Json(state.core.plugin_view(&plugin_id, &record)))
 }
 
 async fn disable_plugin(
@@ -1480,7 +1473,7 @@ async fn disable_plugin(
 ) -> Result<Json<PluginView>, ApiError> {
     require_platform_access(&state)?;
     let record = state.core.plugin_disable(&plugin_id)?;
-    Ok(Json(PluginView::from_record(&record)))
+    Ok(Json(state.core.plugin_view(&plugin_id, &record)))
 }
 
 async fn uninstall_plugin(

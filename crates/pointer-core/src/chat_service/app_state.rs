@@ -1386,6 +1386,22 @@ impl AppState {
         self.plugins.list(&bound_plugin_scope())
     }
 
+    /// 用插件记录构造前端视图（叠加 MCP degraded 状态）。
+    ///
+    /// 桌面端命令层与 server HTTP 层共用这一份，避免两端状态映射漂移。
+    /// 记录来自 `plugin_enable` / `plugin_disable` 的返回值——返回后再
+    /// `plugins.get(&self.plugin_scope(), ..)` 会因环境 guard 已 drop 而取不到。
+    pub fn plugin_view(
+        &self,
+        plugin_id: &str,
+        record: &crate::plugins::registry::PluginRecord,
+    ) -> crate::plugins::registry::PluginView {
+        crate::plugins::registry::PluginView::from_record_with_degraded(
+            record,
+            self.mcp_sessions.is_degraded(plugin_id),
+        )
+    }
+
     /// 探测本机外部插件来源（Claude Code / Codex），供「导入」入口列出可导入项。
     pub fn plugin_probe_external(
         &self,

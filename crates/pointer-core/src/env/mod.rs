@@ -1162,6 +1162,11 @@ mod tests {
     /// 单跑时挂住的原因。父进程里 `host_env` 早被别人初始化过，测不出这个顺序，
     /// 所以起一个子进程、在里面先碰它；看门狗 60s（挂死时整个测试进程会一起卡住，
     /// CI 只会看到超时，这里先自己失败）。
+    ///
+    /// 子进程里先把四个**技能路径函数**逐个碰一遍，再碰 `host_env()`：它们目前
+    /// 不在 `host_env()` 的初始化链上（`pointer_skills_dir` 仍走 `process_io()`），
+    /// 但将来谁把它们拉进去，同线程 `OnceLock` 二次初始化就会挂死——这条测试会
+    /// 立刻超时变红。路径函数本身不读设置，所以按顺序触碰是安全的。
     #[test]
     fn host_env_constructs_as_first_host_touch() {
         const MARKER: &str = "POINTER_HOST_ENV_FIRST_CHILD";
@@ -1169,6 +1174,31 @@ mod tests {
         if std::env::var_os(MARKER).is_some() {
             // 有身份才会走到用户布局（没有身份时 `load_user_settings` 直接给默认值）。
             let _uid = crate::session_user_env::SessionUserIdGuard::enter("host-env-first".into());
+            let probes: [(&str, fn() -> Result<PathBuf>); 4] = [
+                (
+                    "pointer_skills_dir",
+                    crate::skills::external::pointer_skills_dir,
+                ),
+                (
+                    "pointer_home_dir",
+                    crate::skills::external::pointer_home_dir,
+                ),
+                (
+                    "system_skills_dir",
+                    crate::skills::external::system_skills_dir,
+                ),
+                (
+                    "org_skills_cache_dir",
+                    crate::skills::external::org_skills_cache_dir,
+                ),
+            ];
+            for (name, probe) in probes {
+                let path = probe().unwrap_or_else(|err| panic!("{name}() 失败: {err:#}"));
+                assert!(
+                    !path.as_os_str().is_empty(),
+                    "{name}() 返回了空路径"
+                );
+            }
             let env = host_env();
             assert_eq!(env.kind(), EnvKind::Local);
             return;

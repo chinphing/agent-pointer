@@ -572,6 +572,18 @@ impl PluginView {
             capabilities: capability_summary(&record.manifest),
         }
     }
+
+    /// 记录视图 + MCP degraded 叠加。
+    ///
+    /// server 与 Tauri 命令层共用这一份，避免两端各写一遍状态叠加而漂移。
+    /// `degraded` 为 false 时与 [`Self::from_record`] 完全等价。
+    pub fn from_record_with_degraded(record: &PluginRecord, degraded: bool) -> Self {
+        let mut view = Self::from_record(record);
+        if degraded {
+            view.status = "degraded".to_string();
+        }
+        view
+    }
 }
 
 /// 汇总 manifest 声明的能力单元（供 UI 展示「插件提供什么」）。
@@ -919,6 +931,33 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         assert_eq!(record.manifest.plugin.name, "Demo");
         assert!(!record.manifest_hash.is_empty());
         assert!(record.fingerprint.contains_key("skills/hello.md"));
+    }
+
+    /// degraded 叠加只改 `status`，其余字段与 `from_record` 一致；未 degraded 时
+    /// 两者完全等价（桌面端行为不能因为抽到 core 而变）。
+    #[test]
+    fn plugin_view_overlays_degraded_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = write_plugin(tmp.path(), VALID);
+        let record = build_record(
+            crate::env::process_io().as_ref(),
+            &dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+        let plain = PluginView::from_record(&record);
+        assert_eq!(plain.status, "discovered");
+
+        let degraded = PluginView::from_record_with_degraded(&record, true);
+        assert_eq!(degraded.status, "degraded");
+        assert_eq!(degraded.plugin_id, plain.plugin_id);
+        assert_eq!(degraded.name, plain.name);
+        assert_eq!(degraded.scope, plain.scope);
+        assert_eq!(degraded.is_enabled, plain.is_enabled);
+        assert_eq!(degraded.capabilities, plain.capabilities);
+
+        let not_degraded = PluginView::from_record_with_degraded(&record, false);
+        assert_eq!(not_degraded.status, plain.status);
     }
 
     #[test]

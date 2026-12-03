@@ -191,6 +191,8 @@ curl -X POST http://localhost:8787/api/license/reload
 
 ## 管理员登录
 
+> 员工和管理员日常怎么登录、登录不进去怎么查，见 [登录 Pointer](login.md)；这一节是配置与接口层面的细节。
+
 Standalone **不走**官网云电脑 `code/state` 换码。支持：
 
 1. **第三方 SSO**：门户签发短时票后打开 `https://{public_url}/api/auth/callback/portal?ticket=<ticket>`（配置见开发者文档 [standalone-local-login.md](../developer/standalone-local-login.md)）。

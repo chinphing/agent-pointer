@@ -191,6 +191,8 @@ Customer side                       Issuer (administrator)
 
 ## Administrator sign-in
 
+> For how staff and administrators sign in day to day, and how to debug a failed sign-in, see [Signing in to Pointer](login.md); this section covers configuration and endpoint details.
+
 Standalone does **not** go through the official-site cloud PC `code/state` exchange. It supports:
 
 1. **Third-party SSO**: the portal issues a short-lived ticket and then opens `https://{public_url}/api/auth/callback/portal?ticket=<ticket>` (configuration is in the developer doc [standalone-local-login.md](../developer/standalone-local-login.md)).

@@ -14,6 +14,7 @@ The tables below are the operating notes.
 | Document | Description |
 |------|------|
 | [getting-started.md](getting-started.md) | Website install, community install, or compile it yourself |
+| [login.md](login.md) | Signing in: desktop app, browser, portal entry, and what to do when it fails |
 | [model-providers.md](model-providers.md) | Your own model address and API Key |
 
 ## Other ways in

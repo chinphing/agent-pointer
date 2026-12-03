@@ -14,6 +14,7 @@
 | 文档 | 说明 |
 |------|------|
 | [getting-started.md](getting-started.md) | 官网安装、社区版安装、自行编译安装 |
+| [login.md](login.md) | 登录：桌面客户端、浏览器、门户入口，以及登录不进去怎么办 |
 | [model-providers.md](model-providers.md) | 自己的模型地址和 API Key |
 
 ## 其他入口

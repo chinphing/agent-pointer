@@ -393,3 +393,25 @@ curator 只在桌面端有意义（服务端用户看不到归档结果，且每
 | 4.8 | `skills/provenance.rs` 多处 | 路径未接入 | **3E** |
 
 > 已修的 5 处 P0（`workspace_delegation`、`parse_terminal_cwd`、`resolve_absolute_glob_prefix`、`parse_hooks_file`、`media` 的 `MEDIA:` 产物）不在此表，它们由 2026-12-03 的 `fix(session-io)` 提交处理。
+
+## 10. 同类结构问题（2026-12-03 扫描）
+
+`host_env` 那个环暴露的是三类结构性毛病，全仓扫过一遍（60+ 处静态初始化逐个看）：
+
+| 类型 | 判据 | 处置 |
+|---|---|---|
+| **A. 惰性初始化依赖运行时状态** | 初始化体读设置 / 身份 / 用户布局 / 环境对象 | A1 迁移 Once 被烧掉 ✅、A2 档位首次读取定型 ✅、A3 字体缓存 Err ✅、A4 沙箱探测缓存失败 ✅ |
+| **B. 路径函数带副作用或要环境对象** | 名字是 `*_dir()` 却建目录 / 读设置 / 调 `process_io()` | B1 `pointer_skills_dir` 拆纯路径 ✅ |
+| **C. 单例 + 线程级身份** | 全局缓存内容取决于当时线程绑定 | C1 跨 await 的 `thread_local` 工作区 ✅、C2 `media_abs_path` 隐式身份 ✅ |
+
+**仍存在、已知未修**：
+
+| 事项 | 说明 |
+|---|---|
+| `pointer_home_dir()` 仍会建 `~/.pointer` | 与 B1 同类；动它要改 `POINTER_HOME` 语义面，单独立项 |
+| `sub_agent.rs` 的 `_env_guard` 跨整个子 agent 循环持有 | 与 C1 同类气味，本次只处理了 workspace |
+| `token_usage_store` 单库无 user 列 | 多租户下无法按用户归属用量，属设计缺口，需产品确认 |
+| `env::deployment_is_remote()` 的 `OnceLock` | 与 A2 同族，但只缓存成功值、不读设置/身份，已收口 |
+| `pointer-channels` 3 条图表用例在本机（macOS 缺字体/渲染器）失败 | 改动前即红，与结构问题无关 |
+
+**判据固化**：新增惰性初始化时，初始化体**只能**做纯计算（读 env var、拼路径、读编译期常量）；一旦需要设置 / 身份 / IO，必须改成显式参数或在 bootstrap 里按序完成。

@@ -47,20 +47,34 @@ pub fn pointer_home_dir() -> Result<PathBuf> {
     crate::storage::pointer_home_dir()
 }
 
-/// Curator-managed skill library (`~/.pointer/skills`).
+/// Curator-managed skill library (`~/.pointer/skills`) —— **只算路径**。
 ///
 /// `POINTER_SKILLS_DIR` 可显式覆盖（测试隔离 / 平台发布目录）。
+///
+/// 纯路径：不建目录，也不碰 `process_io()` / `host_env()` / `current_env()`。
+/// 名字叫「路径」的函数一旦顺手建目录，任何只想算路径的地方都被迫触发 IO 与
+/// 环境构造——同线程对 `host_env()` 的 `OnceLock` 二次 `get_or_init` 会挂死。
+/// 需要「一个可用的目录」的调用方显式走 [`ensure_pointer_skills_dir`]。
 pub fn pointer_skills_dir() -> Result<PathBuf> {
     if let Ok(raw) = std::env::var("POINTER_SKILLS_DIR") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            let dir = PathBuf::from(trimmed);
-            crate::env::process_io().create_dir_all(&dir)?;
-            return Ok(dir);
+            return Ok(PathBuf::from(trimmed));
         }
     }
-    let dir = pointer_home_dir()?.join("skills");
-    crate::env::process_io().create_dir_all(&dir)?;
+    // `pointer_home_dir()` 会建 `~/.pointer`；这里连那个副作用也不要。
+    crate::storage::pointer_home_dir_no_create()
+        .map(|home| home.join("skills"))
+        .ok_or_else(|| anyhow!("无法解析用户主目录"))
+}
+
+/// [`pointer_skills_dir`] 的「确保存在」版本：算路径，再用调用方的 IO 建出来。
+///
+/// `env` 决定在哪个文件系统上建（宿主传 `process_io()`，容器传会话环境）。
+/// 建目录是调用方的动作，不是路径函数的行为。
+pub fn ensure_pointer_skills_dir(env: &dyn crate::env::Environment) -> Result<PathBuf> {
+    let dir = pointer_skills_dir()?;
+    env.create_dir_all(&dir)?;
     Ok(dir)
 }
 
@@ -79,7 +93,8 @@ pub fn system_skills_dir() -> Result<PathBuf> {
 /// User-managed imports.
 ///
 /// With a bound user environment this is `{home}/.pointer/skills/user`.
-/// Without one it falls back to process `~/.pointer/skills` (desktop / tests).
+/// Without one it falls back to process `~/.pointer/skills` (desktop / tests)
+/// and ensures it exists.
 pub fn skills_dir(env: &dyn crate::env::Environment) -> Result<PathBuf> {
     if let Some(base) = session_skills_dir(env) {
         let dir = base.join("user");
@@ -87,7 +102,8 @@ pub fn skills_dir(env: &dyn crate::env::Environment) -> Result<PathBuf> {
         env.create_dir_all(&dir)?;
         return Ok(dir);
     }
-    pointer_skills_dir()
+    // 无会话环境：回落宿主口径，与旧行为一致（目录要存在）。
+    ensure_pointer_skills_dir(crate::env::process_io().as_ref())
 }
 
 /// Control-plane org-skill download cache (`{app_data}/org-skills/`).
@@ -164,7 +180,8 @@ pub fn is_under(path: &Path, root: &Path) -> bool {
 /// - `SKILL_USER_DIR` → `{home}/.pointer/skills/user` (writable personal library)
 ///
 /// Without a bound session, `SKILL_DIR` falls back to process
-/// [`pointer_skills_dir`] (desktop / tests); `SKILL_USER_DIR` is omitted.
+/// [`pointer_skills_dir`] (desktop / tests), ensured through `io`; `SKILL_USER_DIR`
+/// is omitted.
 pub fn apply_skill_dir_env(
     env: &mut HashMap<String, String>,
     io: &dyn crate::env::Environment,
@@ -194,7 +211,7 @@ pub fn apply_skill_dir_env(
         }
         return;
     }
-    if let Ok(dir) = pointer_skills_dir() {
+    if let Ok(dir) = ensure_pointer_skills_dir(io) {
         let path = dir.to_string_lossy();
         if !path.is_empty() {
             env.insert("SKILL_DIR".into(), path.into_owned());
@@ -1426,6 +1443,55 @@ mod tests {
             agents_skills_dir_under(home),
             Path::new("/tmp/pointer-test-home/.agents/skills")
         );
+    }
+
+    // ── 路径函数只算路径 / 确保版本才建目录 ──
+
+    /// 进程环境里若显式设了 `POINTER_SKILLS_DIR`，路径就不由注入的临时 home 决定，
+    /// 「调用前后都不存在」也就无从断言——跳过而不是假绿。
+    fn temp_pointer_skills_target(home: &Path) -> Option<PathBuf> {
+        let overridden = std::env::var("POINTER_SKILLS_DIR")
+            .map(|raw| !raw.trim().is_empty())
+            .unwrap_or(false);
+        if overridden {
+            eprintln!("skip: POINTER_SKILLS_DIR 已在进程环境里设置");
+            return None;
+        }
+        Some(home.join("skills"))
+    }
+
+    #[test]
+    fn pointer_skills_dir_only_computes_the_path() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("pointer-home");
+        let _home = crate::storage::TestPointerHome::set(home.clone());
+        let Some(expected) = temp_pointer_skills_target(&home) else {
+            return;
+        };
+
+        let dir = pointer_skills_dir().expect("pointer_skills_dir");
+
+        assert_eq!(dir, expected);
+        assert!(!dir.exists(), "纯路径函数不得创建技能目录");
+        assert!(!home.exists(), "纯路径函数不得创建 ~/.pointer");
+    }
+
+    #[test]
+    fn ensure_pointer_skills_dir_creates_the_directory() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("pointer-home");
+        let _home = crate::storage::TestPointerHome::set(home.clone());
+        let Some(expected) = temp_pointer_skills_target(&home) else {
+            return;
+        };
+        let env = crate::env::host_env_at(tmp.path());
+
+        let dir = ensure_pointer_skills_dir(env.as_ref()).expect("ensure_pointer_skills_dir");
+
+        assert_eq!(dir, expected);
+        assert!(dir.is_dir(), "确保版本必须把技能目录建出来");
     }
 
     #[test]

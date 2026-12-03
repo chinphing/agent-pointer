@@ -292,7 +292,7 @@ process_ctx.io().read("{app_data}/skills/x/SKILL.md")
 | 单测兜底目录残留 | ✅ 已修复 | 挪到 `{target}/pointer-core-test-app-data/<pid>`，`cargo clean` 一并清掉 |
 | `apply_plugins` 8 个参数 | 不处理 | 6 个是不同 registry，天然并列；收成结构体只是换写法，读起来多一层跳转 |
 | server 缺 MCP `degraded` 叠加 | ✅ 已修复 | 抽出 `PluginView::from_record_with_degraded` + `AppState::plugin_view`，tauri 与 server 共用 |
-| `pointer_skills_dir()` 仍走 `process_io()` | 已加防回归 | 不在初始化路径上；`process_io()` 就是 `host_env()`（只算路径），故只加测试不改编实现 |
+| `pointer_skills_dir()` 仍走 `process_io()` | ✅ 已修复 | 拆成纯路径 `pointer_skills_dir()`（只读 `POINTER_SKILLS_DIR` / `POINTER_HOME` / home，不建目录、不碰环境）与 `ensure_pointer_skills_dir(env)`；`host::skills_root()` 与 `skills_dir` / `apply_skill_dir_env` 的宿主回落显式走确保版本 |
 
 
 试点只覆盖 `tools/`。剩余工作按"风险从低到高"拆成六个子阶段，每个独立可回滚。

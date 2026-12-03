@@ -75,10 +75,11 @@ pub fn media_store() -> Result<PathBuf> {
 
 /// 技能宿主根：`~/.pointer/skills`（`POINTER_SKILLS_DIR` 可覆盖）。
 ///
-/// 沿用 [`crate::skills::external::pointer_skills_dir`] 的语义：该函数会确保
-/// 目录存在。这是宿主侧的技能库，不是会话内的 `{home}/.pointer/skills`。
+/// 语义是「给我一个可用的目录」，所以走 [`crate::skills::external::ensure_pointer_skills_dir`]：
+/// 路径由 `pointer_skills_dir()` 算，目录用宿主 IO 建。这是宿主侧的技能库，
+/// 不是会话内的 `{home}/.pointer/skills`。
 pub fn skills_root() -> Result<PathBuf> {
-    crate::skills::external::pointer_skills_dir()
+    crate::skills::external::ensure_pointer_skills_dir(crate::env::process_io().as_ref())
 }
 
 /// 插件宿主根：`~/.pointer/plugins`（用户级三桶 `user` / `org` / `system` 的父目录）。

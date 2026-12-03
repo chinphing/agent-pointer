@@ -210,10 +210,13 @@ fn conversation_segment_from_user_rel(rel: &crate::user_data_paths::UserRelPath)
 /// 用户树从**相对段里自带的会话 id** 推出（登录用户忽略会话 id），不再问线程绑定：
 /// 这里要的是宿主路径，而线程绑定描述的是「本次调用属于谁」，回合外（后台 / 面板 /
 /// 历史附件）根本拿不到它。
-fn resolve_user_rel_host(stored: &crate::user_data_paths::UserRelPath) -> Result<PathBuf> {
+fn resolve_user_rel_host(
+    stored: &crate::user_data_paths::UserRelPath,
+    actor: Option<&str>,
+) -> Result<PathBuf> {
     let conv = conversation_segment_from_user_rel(stored);
     let uid = if conv.is_empty() {
-        crate::session_user_env::current_session_user_id().unwrap_or_default()
+        actor.unwrap_or_default().to_string()
     } else {
         session_user_id_for_conversation(&conv)?
     };
@@ -419,7 +422,7 @@ pub fn media_abs_path_for(actor: Option<&str>, storage_rel_path: &str) -> Result
         anyhow::bail!("宿主绝对路径不能打开");
     }
     if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(storage_rel_path) {
-        return resolve_user_rel_host(&stored);
+        return resolve_user_rel_host(&stored, actor);
     }
     let rel = storage_rel_path.trim().trim_start_matches('/');
     if rel.starts_with(&format!("{LAYOUT_VERSION_PREFIX}/")) {
@@ -454,7 +457,9 @@ pub fn media_abs_path_unscoped(storage_rel_path: &str) -> Result<PathBuf> {
         anyhow::bail!("宿主绝对路径不能打开");
     }
     if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(storage_rel_path) {
-        return resolve_user_rel_host(&stored);
+        // 无会话作用域的入口：身份在这里取一次（与改动前同一来源），helper 显式收 actor。
+        let actor = crate::session_user_env::current_identity();
+        return resolve_user_rel_host(&stored, actor.as_deref());
     }
     let rel = storage_rel_path.trim().trim_start_matches('/');
     if rel.is_empty() || rel.contains("..") {

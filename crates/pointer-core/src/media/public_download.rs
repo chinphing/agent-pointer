@@ -357,7 +357,10 @@ fn locate_host_file(path: &std::path::Path) -> Result<(String, String, String)> 
     ))
 }
 
-fn locate_for_issue(path_or_rel: &str) -> Result<(String, String, String, PathBuf)> {
+fn locate_for_issue(
+    path_or_rel: &str,
+    session: Option<&crate::env::SessionEnv>,
+) -> Result<(String, String, String, PathBuf)> {
     if crate::user_data_paths::is_host_absolute(path_or_rel) {
         let (user, root, rel) = locate_host_file(std::path::Path::new(path_or_rel))?;
         let path = std::path::PathBuf::from(path_or_rel)
@@ -366,7 +369,7 @@ fn locate_for_issue(path_or_rel: &str) -> Result<(String, String, String, PathBu
         return Ok((user, root, rel, path));
     }
     if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(path_or_rel) {
-        let session = crate::env::current_session().context("公开下载缺少当前用户的执行环境")?;
+        let session = session.context("公开下载缺少当前用户的执行环境")?;
         let user = if let Some(key) = session.scope().id.strip_prefix("u:") {
             key.to_string()
         } else if let Some(conv) = session.scope().id.strip_prefix("c:") {
@@ -406,7 +409,8 @@ pub fn issue_download_token(
     file_name: Option<&str>,
     ttl_secs: u64,
 ) -> Result<String> {
-    let (user, root, rel, abs) = locate_for_issue(path_or_rel)?;
+    let session = crate::env::current_session();
+    let (user, root, rel, abs) = locate_for_issue(path_or_rel, session.as_ref())?;
     if !abs.is_file() {
         bail!("media file not found for public download");
     }

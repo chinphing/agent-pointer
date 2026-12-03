@@ -34,6 +34,9 @@ pub fn is_storage_rel_path(raw: &str) -> bool {
 /// Order: user path → storage rel → explicit `./`/`../` workspace rel → `{app_data}/…`.
 /// Does **not** fall back to `cwd` for storage rel paths.
 pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
+    // 会话环境在**这个入口**取一次，显式传给下面的判定 helper；helper 不再回读
+    // 线程绑定（与改动前同源同点，行为不变）。
+    let session = crate::env::current_session();
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         anyhow::bail!("empty media path");
@@ -44,8 +47,8 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
 
     if is_user_filesystem_path(trimmed) {
         let path = normalize_user_path(trimmed)?;
-        if path_visible_to_session(&path)? {
-            return accept_host_media_path(path);
+        if path_visible_to_session(session.as_ref(), &path)? {
+            return accept_host_media_path(session.as_ref(), path);
         }
         if let Some(nested) = recover_nested_absolute_path(&path) {
             log::warn!(
@@ -53,7 +56,7 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
                 nested.display(),
                 path.display()
             );
-            return accept_host_media_path(nested);
+            return accept_host_media_path(session.as_ref(), nested);
         }
         anyhow::bail!("media file not found: {trimmed}");
     }
@@ -62,7 +65,7 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
         let rel = trimmed.trim_start_matches('/');
         let path = app_data_dir()?.join(rel);
         if path.is_file() || path.is_dir() {
-            return accept_stored_media_path(path);
+            return accept_stored_media_path(session.as_ref(), path);
         }
         anyhow::bail!("media file not found under app data: {}", path.display());
     }
@@ -88,7 +91,7 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
             }
         };
         if path.is_file() || path.is_dir() {
-            return accept_stored_media_path(path);
+            return accept_stored_media_path(session.as_ref(), path);
         }
         log::warn!(
             "resolve_local_media_path file NOT FOUND: trimmed={trimmed} resolved={}",
@@ -100,7 +103,7 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
     if trimmed.starts_with("./") || trimmed.starts_with("../") {
         let path = normalize_user_path(trimmed)?;
         if path.is_file() || path.is_dir() {
-            return accept_host_media_path(path);
+            return accept_host_media_path(session.as_ref(), path);
         }
         anyhow::bail!("media file not found: {trimmed}");
     }
@@ -108,25 +111,28 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
     if let Ok(data_dir) = app_data_dir() {
         let under_data = data_dir.join(trimmed.trim_start_matches('/'));
         if under_data.is_file() || under_data.is_dir() {
-            return accept_stored_media_path(under_data);
+            return accept_stored_media_path(session.as_ref(), under_data);
         }
         let under_media = data_dir
             .join(CONVERSATION_MEDIA_DIR)
             .join(trimmed.trim_start_matches('/'));
         if under_media.is_file() || under_media.is_dir() {
-            return accept_stored_media_path(under_media);
+            return accept_stored_media_path(session.as_ref(), under_media);
         }
     }
 
     anyhow::bail!("media file not found: {trimmed}")
 }
 
-/// 宿主上看得到，或者当前会话环境能 stat 到。容器里的 `/data` 在宿主上不是目录。
-pub(super) fn path_visible_to_session(path: &std::path::Path) -> Result<bool> {
+/// 宿主上看得到，或者给定会话环境能 stat 到。容器里的 `/data` 在宿主上不是目录。
+pub(super) fn path_visible_to_session(
+    session: Option<&crate::env::SessionEnv>,
+    path: &std::path::Path,
+) -> Result<bool> {
     if path.is_file() || path.is_dir() {
         return Ok(true);
     }
-    let Some(session) = crate::env::current_session() else {
+    let Some(session) = session else {
         return Ok(false);
     };
     match session.environment().metadata(path) {
@@ -145,8 +151,11 @@ pub(super) fn path_visible_to_session(path: &std::path::Path) -> Result<bool> {
 ///
 /// 返回 `None` = 会话环境里也没有这个文件。翻不出宿主映射时退回环境内路径，
 /// 由调用方决定能不能用——至少不再把它判成「不存在」。
-pub(super) fn resolve_through_session(path: &std::path::Path) -> Option<PathBuf> {
-    let session = crate::env::current_session()?;
+pub(super) fn resolve_through_session(
+    session: Option<&crate::env::SessionEnv>,
+    path: &std::path::Path,
+) -> Option<PathBuf> {
+    let session = session?;
     let env = session.environment();
     if !env.metadata(path).map(|m| m.is_file).unwrap_or(false) {
         return None;
@@ -166,7 +175,8 @@ pub(super) fn resolve_session_file(
     env: &dyn crate::env::Environment,
     path: &std::path::Path,
 ) -> Option<PathBuf> {
-    if let Some(host) = resolve_through_session(path) {
+    let session = crate::env::current_session();
+    if let Some(host) = resolve_through_session(session.as_ref(), path) {
         return Some(host);
     }
     if env.metadata(path).map(|m| m.is_file).unwrap_or(false) {
@@ -176,16 +186,31 @@ pub(super) fn resolve_session_file(
 }
 
 /// 已经按库存相对路径解析过的文件。有会话时翻成环境内路径（guest / 用户树）。
-fn accept_stored_media_path(path: PathBuf) -> Result<PathBuf> {
-    if let Some(session) = crate::env::current_session() {
+fn accept_stored_media_path(
+    session: Option<&crate::env::SessionEnv>,
+    path: PathBuf,
+) -> Result<PathBuf> {
+    if let Some(session) = session {
         return crate::media::media_ref::session_env_path(session.environment().as_ref(), &path);
     }
     Ok(path)
 }
 
 /// 调用方直接给出的宿主路径。翻成会话环境路径；没有会话或未映射则拒绝。
-fn accept_host_media_path(path: PathBuf) -> Result<PathBuf> {
-    let session = crate::env::require_session()?;
+fn accept_host_media_path(
+    session: Option<&crate::env::SessionEnv>,
+    path: PathBuf,
+) -> Result<PathBuf> {
+    let session = match session {
+        Some(session) => session,
+        None => {
+            // 没有显式会话：用 env 层统一的「未绑定」错误文案（此时必然 Err）。
+            if let Err(error) = crate::env::require_session() {
+                return Err(error);
+            }
+            anyhow::bail!("媒体路径缺少当前用户的执行环境");
+        }
+    };
     crate::media::media_ref::session_env_path(session.environment().as_ref(), &path)
 }
 

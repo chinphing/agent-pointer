@@ -327,8 +327,12 @@ fn strip_utf8_bom(content: &[u8]) -> &[u8] {
     content.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(content)
 }
 
-fn session_env_present() -> bool {
-    if crate::env::current_session().is_some() {
+/// 调用方是否已经带着一个会话环境。
+///
+/// 显式收环境参数：`default_user_env_file` 的调用方（终端工具）已经拿到 `ctx.io()`，
+/// 不再回头读线程绑定。`env` 为空时才按工具上下文所属会话查已建好的环境。
+fn session_env_present(env: Option<&dyn crate::env::Environment>) -> bool {
+    if env.is_some() {
         return true;
     }
     crate::tools::context::current_tool_context()
@@ -364,7 +368,7 @@ pub fn default_user_env_file(env: Option<&dyn crate::env::Environment>) -> Optio
     if let Some(path) = session_pointer_env_file(env) {
         return Some(path);
     }
-    if session_env_present() {
+    if session_env_present(env) {
         log::info!("dotenv: session .pointer/.env not present");
         return None;
     }

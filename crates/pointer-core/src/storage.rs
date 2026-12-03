@@ -481,14 +481,6 @@ pub fn save_user_runtime_overlay(
     Ok(())
 }
 
-/// 当前线程绑定的会话用户的覆盖（没有会话用户时为空）。
-pub fn current_user_runtime_overlay() -> crate::models::UserRuntimeOverlay {
-    match crate::session_user_env::current_session_user_id() {
-        Some(uid) if !uid.trim().is_empty() => load_user_runtime_overlay(&uid),
-        _ => Default::default(),
-    }
-}
-
 /// 该用户是否已有覆盖文件。
 fn user_overlay_exists(uid: &str) -> bool {
     user_overlay_path(uid).map(|p| p.exists()).unwrap_or(false)

@@ -998,16 +998,12 @@ fn workspace_level_plugin_auth_does_not_leak_to_user_level() {
     assert_eq!(rec.status, PluginStatus::Discovered);
     assert!(!rec.authorized);
 
-    // 授权后：auth store 同时存在两条记录（dir 隔离）
+    // 授权后：auth store 同时存在两条记录（作用域隔离）
     reg.authorize(crate::env::process_io().as_ref(), "com.example.same").unwrap();
     let auth = reg.load_auth(crate::env::process_io().as_ref());
     assert_eq!(auth.plugins.len(), 2);
-    assert!(auth
-        .plugins
-        .contains_key(&user_dir.to_string_lossy().to_string()));
-    assert!(auth
-        .plugins
-        .contains_key(&ws_dir.to_string_lossy().to_string()));
+    assert!(auth.plugins.contains_key("user:com.example.same"));
+    assert!(auth.plugins.contains_key("workspace:com.example.same"));
 }
 
 /// 后台循环的真实形态：**线程上没有绑定**，只有磁盘上的用户树。

@@ -222,9 +222,22 @@ fn remove_terminal_input_by_request_id(
     }
 }
 
+/// 当前线程绑定的插件作用域 id；没有绑定就返回空串。
+///
+/// 注册表不再自己查线程绑定：入口读一次这里再显式下传。空串与旧实现
+/// 「没有作用域 → 空桶 → 空列表 / 插件不存在」等价，不 panic。
+fn bound_plugin_scope() -> String {
+    crate::env::current_session()
+        .map(|session| session.scope().id.clone())
+        .unwrap_or_default()
+}
+
 /// 按 PluginRegistry 当前状态装配/注销插件能力（幂等）。
 /// - `Enabled` 插件 → [`crate::plugins::activation::activate_plugin`] 注册其工具/skill/agent/rule；
 /// - 其余（Discovered/Disabled/NeedsReauth/Rejected）→ 先按 plugin_id 注销（防止上次残留）。
+// 参数是「5 个注册表 + 注册表 + 作用域 + 环境」，都是装配必需的显式输入；收成结构体
+// 只是把同一份东西换个名字，反而让调用点更难读。
+#[allow(clippy::too_many_arguments)]
 fn apply_plugins(
     tools: &crate::tools::ToolRegistry,
     skills: &crate::skills::SkillRegistry,
@@ -232,15 +245,16 @@ fn apply_plugins(
     extensions: &crate::extensions::ExtensionRegistry,
     hooks: &crate::dispatcher::HookRegistry,
     plugins: &crate::plugins::registry::PluginRegistry,
+    scope: &str,
     env: Option<&std::sync::Arc<dyn crate::env::Environment>>,
 ) {
     // 目录被外部删除的插件已从 registry 消失（遍历不到），先注销其残留能力。
-    for id in plugins.take_disappeared() {
+    for id in plugins.take_disappeared(scope) {
         crate::plugins::activation::deactivate_plugin(
             tools, skills, agents, extensions, hooks, &id,
         );
     }
-    for record in plugins.list() {
+    for record in plugins.list(scope) {
         if record.status == crate::plugins::registry::PluginStatus::Enabled {
             // 装配要读插件目录：没有用户环境就没法判定路径属于哪一侧，跳过而不是按宿主读。
             let Some(env) = env else {
@@ -270,8 +284,9 @@ fn sync_mcp_sessions(
     tools: &crate::tools::ToolRegistry,
     plugins: &crate::plugins::registry::PluginRegistry,
     sessions: &crate::plugins::mcp::McpSessionManager,
+    scope: &str,
 ) {
-    for record in plugins.list() {
+    for record in plugins.list(scope) {
         if record.status == crate::plugins::registry::PluginStatus::Enabled {
             if sessions.has_session(&record.id) {
                 continue;
@@ -404,7 +419,8 @@ fn restart_plugin_mcp_sessions_for_current_user(
     now_ms: u64,
 ) {
     use crate::plugins::registry::PluginStatus;
-    for record in plugins.list() {
+    let scope = bound_plugin_scope();
+    for record in plugins.list(&scope) {
         if record.status != PluginStatus::Enabled {
             continue;
         }
@@ -490,9 +506,10 @@ fn restart_global_mcp_session(
 fn reconcile_enabled_plugin_skills(
     skills: &crate::skills::SkillRegistry,
     plugins: &crate::plugins::registry::PluginRegistry,
+    scope: &str,
 ) -> anyhow::Result<()> {
     let enabled_ids: Vec<String> = plugins
-        .list()
+        .list(scope)
         .iter()
         .filter(|r| r.status == crate::plugins::registry::PluginStatus::Enabled)
         .map(|r| r.id.clone())
@@ -737,6 +754,7 @@ impl AppState {
         }
         let boot_skills = skill_store.for_user("");
         // 构造期没有用户身份：装配留给 `init_launch` / 设置页入口（它们有绑定的环境）。
+        let boot_scope = bound_plugin_scope();
         apply_plugins(
             &tools,
             &boot_skills,
@@ -744,10 +762,11 @@ impl AppState {
             &extension_registry,
             &hooks,
             &plugins,
+            &boot_scope,
             None,
         );
         let mcp_sessions = Arc::new(crate::plugins::mcp::McpSessionManager::new());
-        sync_mcp_sessions(&tools, &plugins, &mcp_sessions);
+        sync_mcp_sessions(&tools, &plugins, &mcp_sessions, &boot_scope);
         // P2b：全局（非插件）MCP——pointer-server.toml 装配；不绑定插件状态。
         let global_mcp = Arc::new(RwLock::new(GlobalMcpConfig::from_server_config()));
         sync_global_mcp_sessions(&tools, &global_mcp, &mcp_sessions);
@@ -853,6 +872,7 @@ impl AppState {
     pub fn apply_plugins(&self, env: Option<&Arc<dyn crate::env::Environment>>) {
         let skills = self.skills();
         let agents = self.agents();
+        let scope = bound_plugin_scope();
         apply_plugins(
             &self.tools,
             &skills,
@@ -860,14 +880,23 @@ impl AppState {
             &self.extensions,
             &self.hooks,
             &self.plugins,
+            &scope,
             env,
         );
     }
 
+    /// 入口用：当前线程绑定的插件作用域 id，绑定后读一次再显式下传给注册表。
+    ///
+    /// 没有绑定返回空串——与注册表旧实现「没有作用域 → 找不到记录」等价，
+    /// 调用方（命令层 / HTTP 层）不需要自己认识 `current_session`。
+    pub fn plugin_scope(&self) -> String {
+        bound_plugin_scope()
+    }
+
     /// 回合外插件入口（enable / disable / uninstall / 探测 / 外部导入）绑定用户执行环境。
     ///
-    /// 这些入口没有会话上下文，而注册表的作用域（`PluginRegistry::current_plugin_scope`）、
-    /// 插件目录发现、授权文件位置都取自当前环境：没有绑定就一律返回空，表现为
+    /// 这些入口没有会话上下文，而注册表的作用域（入口读一次 `current_session().scope().id`
+    /// 再显式下传）、插件目录发现、授权文件位置都取自当前环境：没有绑定就一律返回空，表现为
     /// 「插件 {id} 不存在」。已经有绑定（设置页刚绑过 / 回合内）就沿用它，否则按
     /// [`crate::user_ctx::get_or_create`] 取该用户的环境——容器档位是容器，local 档位
     /// 是用户树。**拿不到就报错，不回落宿主。**
@@ -1032,14 +1061,15 @@ impl AppState {
 
     /// 遍历当前 Enabled 插件，把其注册技能幂等合并进 general 的 agentSkillOverrides。
     fn reconcile_enabled_plugin_skills(&self) -> anyhow::Result<()> {
-        reconcile_enabled_plugin_skills(&self.skills(), &self.plugins)
+        reconcile_enabled_plugin_skills(&self.skills(), &self.plugins, &bound_plugin_scope())
     }
 
     /// 授权并启用插件（一次性完成授权 + enable + 装配 + 自动启用其技能）。
     /// 粒度化：只装配目标插件，避免全量重装配影响其他插件。
     pub fn plugin_enable(&self, id: &str) -> anyhow::Result<()> {
         let (env, _user_env) = self.bind_plugin_user_env()?;
-        let status = self.plugins.get(id).map(|r| r.status.clone());
+        let scope = bound_plugin_scope();
+        let status = self.plugins.get(&scope, id).map(|r| r.status.clone());
         if let Some(crate::plugins::registry::PluginStatus::Rejected(reason)) = status {
             return Err(anyhow::anyhow!("插件 {id} 校验失败: {reason}"));
         }
@@ -1047,7 +1077,7 @@ impl AppState {
         {
             let global = self.global_mcp.read();
             if !global.decls.is_empty() {
-                let Some(record) = self.plugins.get(id) else {
+                let Some(record) = self.plugins.get(&scope, id) else {
                     return Err(anyhow::anyhow!("插件 {id} 不存在"));
                 };
                 for decl in &record.manifest.mcp_servers.server {
@@ -1060,11 +1090,11 @@ impl AppState {
                 }
             }
         }
-        self.plugins.authorize(env.as_ref(), id)?;
-        self.plugins.enable(env.as_ref(), id)?;
+        self.plugins.authorize(env.as_ref(), &scope, id)?;
+        self.plugins.enable(env.as_ref(), &scope, id)?;
         let record = self
             .plugins
-            .get(id)
+            .get(&scope, id)
             .ok_or_else(|| anyhow::anyhow!("插件 {id} 不存在"))?;
         crate::plugins::activation::activate_plugin(
             &self.tools,
@@ -1075,7 +1105,7 @@ impl AppState {
             &record,
             &env,
         )?;
-        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions);
+        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
         self.auto_enable_plugin_skills(id)?;
         Ok(())
     }
@@ -1122,7 +1152,8 @@ impl AppState {
     /// 禁用插件并注销其能力（粒度化：只注销目标插件，不动其他插件）。
     pub fn plugin_disable(&self, id: &str) -> anyhow::Result<()> {
         let (env, _user_env) = self.bind_plugin_user_env()?;
-        self.plugins.disable(env.as_ref(), id)?;
+        let scope = bound_plugin_scope();
+        self.plugins.disable(env.as_ref(), &scope, id)?;
         crate::plugins::activation::deactivate_plugin(
             &self.tools,
             &*self.skills(),
@@ -1131,13 +1162,14 @@ impl AppState {
             &self.hooks,
             id,
         );
-        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions);
+        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
         Ok(())
     }
 
     /// 卸载插件并注销其能力，同时从其技能启用列表中移除插件技能。
     pub fn plugin_uninstall(&self, id: &str) -> anyhow::Result<()> {
         let (env, _user_env) = self.bind_plugin_user_env()?;
+        let scope = bound_plugin_scope();
         // 卸载前收集该插件注册的技能 id（卸载后 registry 已注销，取不到）
         let plugin_skill_ids: Vec<String> = self
             .skills()
@@ -1146,7 +1178,7 @@ impl AppState {
             .filter(|s| s.plugin_id.as_deref() == Some(id))
             .map(|s| s.id.clone())
             .collect();
-        self.plugins.uninstall(env.as_ref(), id)?;
+        self.plugins.uninstall(env.as_ref(), &scope, id)?;
         // uninstall 已把记录从 registry 删除，apply_plugins 遍历不到 → 显式注销能力
         crate::plugins::activation::deactivate_plugin(
             &self.tools,
@@ -1156,7 +1188,7 @@ impl AppState {
             &self.hooks,
             id,
         );
-        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions);
+        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
         self.remove_plugin_skills_from_overrides(id, &plugin_skill_ids)?;
         Ok(())
     }
@@ -1210,7 +1242,7 @@ impl AppState {
 
     /// 把当前登录用户的 home/data 绑到本线程，供设置页技能 / 插件发现与导入使用。
     ///
-    /// 技能 `skill_roots` 与插件 `current_plugin_scope` 都依赖 `current_env()`；
+    /// 技能 `skill_roots` 与插件作用域都依赖 `current_env()`；
     /// Web/桌面设置接口若不先绑定，列表会静默为空。
     pub(crate) fn bind_settings_user_env(&self) -> anyhow::Result<crate::env::EnvironmentGuard> {
         self.settings_user_env().map(|(_, guard)| guard)
@@ -1336,7 +1368,7 @@ impl AppState {
         if let Err(err) = self.plugins.scan_bound() {
             log::warn!("plugins: settings ensure_scanned failed: {err:#}");
         }
-        self.plugins.list()
+        self.plugins.list(&bound_plugin_scope())
     }
 
     /// 探测本机外部插件来源（Claude Code / Codex），供「导入」入口列出可导入项。
@@ -2409,7 +2441,7 @@ impl AppState {
 
 #[cfg(test)]
 mod active_main_task_board_tests {
-    use super::{AppState, FileWriteLockManager, ToolExecutionScope};
+    use super::{AppState, FileWriteLockManager, ToolExecutionScope, bound_plugin_scope};
     use crate::models::{DebugSessionSettings, UserRuntimeOverlay, UserSettings};
     use crate::platform_auth::{PlatformSession, PlatformUserSummary};
     use crate::task_board::{
@@ -2520,8 +2552,8 @@ mod active_main_task_board_tests {
     /// 回合外入口：线程上没有绑定环境时，`plugin_enable` 也要能取到作用域。
     ///
     /// 真实链路是「设置页列插件（`plugin_list` 绑定环境后扫描）→ 用户点启用」，
-    /// 启用走的是另一个请求，线程上没有环境。以前 `PluginRegistry::get()` 的
-    /// `current_plugin_scope()` 拿不到作用域 → 直接报「插件 {id} 不存在」。
+    /// 启用走的是另一个请求，线程上没有环境。以前 `PluginRegistry::get()` 自己查
+    /// 线程绑定，拿不到作用域 → 直接报「插件 {id} 不存在」。
     /// 现在入口按 `user_ctx::get_or_create` 取该用户的环境并绑定。
     #[test]
     fn plugin_enable_binds_user_ctx_when_no_session_is_bound() {
@@ -2551,7 +2583,7 @@ mod active_main_task_board_tests {
             let (_env, _user) = crate::test_support::bind_user_home(uid, &home.root);
             state.plugins.scan_bound().expect("scan");
             assert!(
-                state.plugins.get(plugin_id).is_some(),
+                state.plugins.get(&bound_plugin_scope(), plugin_id).is_some(),
                 "扫描后应能看到插件"
             );
         }

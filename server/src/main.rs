@@ -1474,7 +1474,7 @@ async fn enable_plugin(
     let record = state
         .core
         .plugins
-        .get(&plugin_id)
+        .get(&state.core.plugin_scope(), &plugin_id)
         .ok_or_else(|| ApiError(anyhow::anyhow!("插件不存在: {plugin_id}")))?;
     Ok(Json(PluginView::from_record(&record)))
 }
@@ -1488,7 +1488,7 @@ async fn disable_plugin(
     let record = state
         .core
         .plugins
-        .get(&plugin_id)
+        .get(&state.core.plugin_scope(), &plugin_id)
         .ok_or_else(|| ApiError(anyhow::anyhow!("插件不存在: {plugin_id}")))?;
     Ok(Json(PluginView::from_record(&record)))
 }

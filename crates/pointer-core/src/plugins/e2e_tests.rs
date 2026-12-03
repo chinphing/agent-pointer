@@ -16,6 +16,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// 注册表要显式作用域：测试从当前线程绑定里取（与原 `current_plugin_scope` 同源）。
+fn scope() -> String {
+    crate::env::current_session()
+        .map(|session| session.scope().id.clone())
+        .unwrap_or_default()
+}
+
 /// 隔离 storage 数据目录 + 插件主目录（防测试污染真实 `~/.pointer`）。
 struct TestIsolation {
     // 字段按声明顺序 drop：override 必须先于 `_lock` 撤销，否则锁一放，
@@ -214,7 +221,7 @@ async fn full_plugin_lifecycle_hooks_mcp_and_teardown() {
 
     // AppState 启动即扫描 POINTER_HOME 插件
     let state = Arc::new(AppState::new());
-    let rec = state.plugins.get("com.example.e2e").expect("scanned");
+    let rec = state.plugins.get(&scope(), "com.example.e2e").expect("scanned");
     assert_eq!(rec.status, PluginStatus::Discovered);
     assert_eq!(rec.dir, dir);
 
@@ -987,19 +994,19 @@ fn workspace_level_plugin_auth_does_not_leak_to_user_level() {
 
     let reg = PluginRegistry::with_auth_path(iso.home.join("auth.json"));
     // 用户级插件：授权 + 启用
-    reg.scan_roots(&[(user_dir.clone(), PluginScope::User)]).unwrap();
-    reg.authorize(crate::env::process_io().as_ref(), "com.example.same").unwrap();
-    reg.enable(crate::env::process_io().as_ref(), "com.example.same").unwrap();
+    reg.scan_roots(&scope(), &[(user_dir.clone(), PluginScope::User)]).unwrap();
+    reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.same").unwrap();
+    reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.same").unwrap();
 
     // 工作区同名插件：未授权（用户级授权不串扰）
-    reg.scan_roots(&[(ws_dir.clone(), PluginScope::Workspace)]).unwrap();
-    let rec = reg.get("com.example.same").unwrap();
+    reg.scan_roots(&scope(), &[(ws_dir.clone(), PluginScope::Workspace)]).unwrap();
+    let rec = reg.get(&scope(), "com.example.same").unwrap();
     assert_eq!(rec.dir, ws_dir);
     assert_eq!(rec.status, PluginStatus::Discovered);
     assert!(!rec.authorized);
 
     // 授权后：auth store 同时存在两条记录（作用域隔离）
-    reg.authorize(crate::env::process_io().as_ref(), "com.example.same").unwrap();
+    reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.same").unwrap();
     let auth = reg.load_auth(crate::env::process_io().as_ref());
     assert_eq!(auth.plugins.len(), 2);
     assert!(auth.plugins.contains_key("user:com.example.same"));

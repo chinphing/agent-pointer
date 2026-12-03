@@ -429,6 +429,13 @@ mod tests {
         (reg, plugin_dir, env, env_handle)
     }
 
+    /// 注册表要显式作用域：测试从当前线程绑定里取（与原 `current_plugin_scope` 同源）。
+    fn scope() -> String {
+        crate::env::current_session()
+            .map(|session| session.scope().id.clone())
+            .unwrap_or_default()
+    }
+
     #[test]
     fn activate_plugin_registers_all_capabilities_with_plugin_id() {
         // sidecar 工具要在会话沙箱里真跑脚本，沙箱不可用时跳过。
@@ -440,11 +447,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (reg, plugin_dir, _env, env) = registry_fixture(&tmp);
 
-        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
-        reg.authorize(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
-        reg.enable(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
-        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
-        let record = reg.get("com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        let record = reg.get(&scope(), "com.example.demo").unwrap();
         assert_eq!(record.status, PluginStatus::Enabled);
 
         let (tools, skills, agents, extensions, hook_registry) = build_registries();
@@ -505,11 +512,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (reg, plugin_dir, _env, env) = registry_fixture(&tmp);
 
-        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
-        reg.authorize(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
-        reg.enable(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
-        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
-        let record = reg.get("com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        let record = reg.get(&scope(), "com.example.demo").unwrap();
 
         let (tools, skills, agents, extensions, hook_registry) = build_registries();
         activate_plugin(
@@ -545,11 +552,11 @@ mod tests {
     fn activate_plugin_is_idempotent() {
         let tmp = tempfile::tempdir().unwrap();
         let (reg, plugin_dir, _env, env) = registry_fixture(&tmp);
-        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
-        reg.authorize(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
-        reg.enable(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
-        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
-        let record = reg.get("com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        let record = reg.get(&scope(), "com.example.demo").unwrap();
 
         let (tools, skills, agents, extensions, hook_registry) = build_registries();
         activate_plugin(
@@ -582,11 +589,11 @@ mod tests {
     async fn rules_hook_injects_content() {
         let tmp = tempfile::tempdir().unwrap();
         let (reg, plugin_dir, _env, env) = registry_fixture(&tmp);
-        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
-        reg.authorize(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
-        reg.enable(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
-        reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
-        let record = reg.get("com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        let record = reg.get(&scope(), "com.example.demo").unwrap();
 
         let (tools, skills, agents, extensions, hook_registry) = build_registries();
         activate_plugin(

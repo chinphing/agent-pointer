@@ -960,6 +960,13 @@ mod tests {
         (env, user, base)
     }
 
+    /// 注册表要显式作用域：测试从当前线程绑定里取（与原 `current_plugin_scope` 同源）。
+    fn scope() -> String {
+        crate::env::current_session()
+            .map(|session| session.scope().id.clone())
+            .unwrap_or_default()
+    }
+
     fn write_hooks_plugin(root: &Path, hooks_json: &str) -> PathBuf {
         let dir = root.join("com.example.hooks");
         fs::create_dir_all(dir.join("hooks")).unwrap();
@@ -1049,8 +1056,8 @@ path = "hooks/"
 
         let auth_file = root.join("auth.json");
         let reg = PluginRegistry::with_auth_path(auth_file);
-        reg.scan_roots(&[(dir, PluginScope::User)]).unwrap();
-        let record = reg.get("com.example.hooks").unwrap();
+        reg.scan_roots(&scope(), &[(dir, PluginScope::User)]).unwrap();
+        let record = reg.get(&scope(), "com.example.hooks").unwrap();
 
         let hook_registry = HookRegistry::new();
         register_plugin_hooks(crate::env::process_io().as_ref(), &hook_registry, &record).unwrap();
@@ -1187,8 +1194,8 @@ path = "hooks/"
 
         let auth_file = root.join("auth.json");
         let reg = PluginRegistry::with_auth_path(auth_file);
-        reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
-        let record = reg.get("com.example.hooks").unwrap();
+        reg.scan_roots(&scope(), &[(dir.clone(), PluginScope::User)]).unwrap();
+        let record = reg.get(&scope(), "com.example.hooks").unwrap();
 
         let hook_registry = HookRegistry::new();
         register_plugin_hooks(crate::env::process_io().as_ref(), &hook_registry, &record).unwrap();
@@ -1286,8 +1293,8 @@ path = "hooks/"
 
         let auth_file = root.join("auth.json");
         let reg = PluginRegistry::with_auth_path(auth_file);
-        reg.scan_roots(&[(dir.clone(), PluginScope::User)]).unwrap();
-        let record = reg.get("com.example.hooks").unwrap();
+        reg.scan_roots(&scope(), &[(dir.clone(), PluginScope::User)]).unwrap();
+        let record = reg.get(&scope(), "com.example.hooks").unwrap();
 
         let hook_registry = HookRegistry::new();
         register_plugin_hooks(crate::env::process_io().as_ref(), &hook_registry, &record).unwrap();

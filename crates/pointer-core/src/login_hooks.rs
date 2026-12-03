@@ -607,6 +607,13 @@ mod tests {
         plugins_home: tempfile::TempDir,
     }
 
+    /// 注册表要显式作用域：测试从当前线程绑定里取（与原 `current_plugin_scope` 同源）。
+    fn scope() -> String {
+        crate::env::current_session()
+            .map(|session| session.scope().id.clone())
+            .unwrap_or_default()
+    }
+
     fn isolate() -> Iso {
         let serial = test_lock();
         let data_lock = crate::storage::test_app_data_dir_lock();
@@ -675,26 +682,26 @@ mod tests {
         );
 
         // 用户级扫描：只看用户 home，服务端目录不在其中。
-        reg.scan_roots(&[(user_plugin, PluginScope::User)]).unwrap();
-        assert!(reg.get("com.example.user").is_some());
+        reg.scan_roots(&scope(), &[(user_plugin, PluginScope::User)]).unwrap();
+        assert!(reg.get(&scope(), "com.example.user").is_some());
         assert!(
-            reg.get("com.example.server").is_none(),
+            reg.get(&scope(), "com.example.server").is_none(),
             "服务端插件不应出现在用户级扫描结果里"
         );
-        assert!(reg.list().iter().all(|r| r.scope != PluginScope::Server));
+        assert!(reg.list(&scope()).iter().all(|r| r.scope != PluginScope::Server));
 
         // 服务端扫描：只进 server 桶，用户列表仍然看不到。
         assert_eq!(reg.scan_server_plugins_in(server_root.path()).unwrap(), 1);
         assert_eq!(reg.list_server().len(), 1);
         assert_eq!(reg.list_server()[0].id, "com.example.server");
         assert_eq!(reg.list_server()[0].scope, PluginScope::Server);
-        assert_eq!(reg.list().len(), 1, "普通用户列表不应出现服务端插件");
-        assert!(reg.get("com.example.server").is_none());
+        assert_eq!(reg.list(&scope()).len(), 1, "普通用户列表不应出现服务端插件");
+        assert!(reg.get(&scope(), "com.example.server").is_none());
 
         // 只读：授权 / 启停 / 卸载一律拒绝。
-        assert!(reg.enable(crate::env::process_io().as_ref(), "com.example.server").is_err());
-        assert!(reg.disable(crate::env::process_io().as_ref(), "com.example.server").is_err());
-        assert!(reg.uninstall(crate::env::process_io().as_ref(), "com.example.server").is_err());
+        assert!(reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.server").is_err());
+        assert!(reg.disable(crate::env::process_io().as_ref(), &scope(), "com.example.server").is_err());
+        assert!(reg.uninstall(crate::env::process_io().as_ref(), &scope(), "com.example.server").is_err());
     }
 
     /// `PostUserLogin` 只在服务端作用域生效。
@@ -741,8 +748,8 @@ mod tests {
             )
             .expect("session"),
         );
-        reg.scan_roots(&[(user_plugin, PluginScope::User)]).unwrap();
-        let record = reg.get("com.example.userlogin").unwrap();
+        reg.scan_roots(&scope(), &[(user_plugin, PluginScope::User)]).unwrap();
+        let record = reg.get(&scope(), "com.example.userlogin").unwrap();
         crate::plugins::hooks::register_plugin_hooks(crate::env::process_io().as_ref(), &hook_registry, &record).unwrap();
     }
 

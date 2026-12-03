@@ -873,7 +873,7 @@ pub async fn install_org_plugin(
 fn view_plugin(state: &AppState, plugin_id: &str) -> Result<PluginView, String> {
     let record = state
         .plugins
-        .get(plugin_id)
+        .get(&state.plugin_scope(), plugin_id)
         .ok_or_else(|| format!("插件不存在: {plugin_id}"))?;
     let mut v = PluginView::from_record(&record);
     if state.mcp_sessions.is_degraded(plugin_id) {

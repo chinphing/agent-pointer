@@ -1789,7 +1789,7 @@ mod tests {
         ("conversation_snapshot.rs", "host::app_data", "会话快照文件落在应用数据", 1),
         ("conversation_store/db.rs", "host::app_data", "会话库文件目录", 1),
         ("conversation_store/migrate.rs", "host::app_data", "旧版 JSON 会话库迁移", 5),
-        ("dotenv.rs", "host::install", "`.env` 查找走进程 cwd / 可执行文件旁", 5),
+        ("dotenv.rs", "host::install", "`.env` 查找走进程 cwd / 可执行文件旁；`read_env_file` 在没有会话环境时按宿主读（3F-2）", 6),
         ("i18n/mod.rs", "宿主界面语言", "`defaults read` 读宿主语言", 1),
         ("license/fingerprint.rs", "宿主硬件指纹", "`/sys/class/dmi` / `dmidecode` / `powershell` 取机器指纹", 3),
         ("llm_prompt_dump.rs", "host::app_data", "提示词调试转储目录", 2),

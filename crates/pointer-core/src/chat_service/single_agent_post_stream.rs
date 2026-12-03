@@ -18,6 +18,7 @@ pub(super) fn build_assistant_message_after_stream(
     agent_instance_id: Option<String>,
     agent_trace: &[AgentTrace],
     state: &AppState,
+    env: Option<&dyn crate::env::Environment>,
 ) -> ChatMessage {
     super::agent_post_stream::build_lead_assistant_message_after_stream(
         assistant_id,
@@ -30,6 +31,7 @@ pub(super) fn build_assistant_message_after_stream(
         agent_instance_id,
         agent_trace,
         state,
+        env,
     )
 }
 
@@ -39,6 +41,7 @@ pub(super) fn build_final_reply_delivery_message(
     agent_plan: &AgentPlan,
     agent_instance_id: Option<String>,
     state: &AppState,
+    env: Option<&dyn crate::env::Environment>,
 ) -> ChatMessage {
     super::agent_post_stream::build_final_reply_delivery_message(
         assistant_id,
@@ -46,6 +49,7 @@ pub(super) fn build_final_reply_delivery_message(
         agent_plan,
         agent_instance_id,
         state,
+        env,
     )
 }
 

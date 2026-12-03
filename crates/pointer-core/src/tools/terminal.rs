@@ -475,7 +475,7 @@ pub fn run_terminal_command_streaming(
         #[cfg(not(unix))]
         let askpass_ref: Option<&[(String, String)]> = None;
 
-        match try_spawn_terminal_pty(command, &cwd, &paths, askpass_ref, session_user_id) {
+        match try_spawn_terminal_pty(command, &cwd, ctx.io(), &paths, askpass_ref, session_user_id) {
             Ok((pty_child, sink, pty_rx)) => {
                 let tx_bridge = tx.clone();
                 thread::spawn(move || {
@@ -512,7 +512,7 @@ pub fn run_terminal_command_streaming(
         let (_shell, mut cmd) = terminal_shell_command(command);
         cmd.current_dir(&cwd);
         configure_terminal_process_group(&mut cmd);
-        apply_supplemental_env_files_for(&mut cmd, &paths, session_user_id);
+        apply_supplemental_env_files_for(Some(ctx.io()), &mut cmd, &paths, session_user_id);
         stdin_piped = want_stdin_pipe;
         cmd.stdin(if want_stdin_pipe {
             Stdio::piped()
@@ -1034,7 +1034,7 @@ pub(crate) fn resolve_terminal_env_files(
 ) -> Result<Vec<String>> {
     let raw_paths = parse_env_file_args(args);
     if raw_paths.is_empty() {
-        return Ok(default_user_env_file()
+        return Ok(default_user_env_file(Some(ctx.io()))
             .map(|p| vec![p.display().to_string()])
             .unwrap_or_default());
     }
@@ -1359,7 +1359,7 @@ fn run_sandbox_terminal_streaming(
 
     let env_file_paths = resolve_terminal_env_files(ctx, args, Some(cwd))?;
     let paths: Vec<PathBuf> = env_file_paths.iter().map(PathBuf::from).collect();
-    let overlays = sandbox_terminal_env_overlays(&paths, session_user_id);
+    let overlays = sandbox_terminal_env_overlays(Some(ctx.io()), &paths, session_user_id);
     let spawn_env: Vec<(String, String)> = overlays.into_iter().collect();
     let argv = vec![
         "/bin/sh".to_string(),

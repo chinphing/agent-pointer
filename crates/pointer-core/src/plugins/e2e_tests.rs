@@ -988,8 +988,8 @@ fn workspace_level_plugin_auth_does_not_leak_to_user_level() {
     let reg = PluginRegistry::with_auth_path(iso.home.join("auth.json"));
     // 用户级插件：授权 + 启用
     reg.scan_roots(&[(user_dir.clone(), PluginScope::User)]).unwrap();
-    reg.authorize("com.example.same").unwrap();
-    reg.enable("com.example.same").unwrap();
+    reg.authorize(crate::env::process_io().as_ref(), "com.example.same").unwrap();
+    reg.enable(crate::env::process_io().as_ref(), "com.example.same").unwrap();
 
     // 工作区同名插件：未授权（用户级授权不串扰）
     reg.scan_roots(&[(ws_dir.clone(), PluginScope::Workspace)]).unwrap();
@@ -999,8 +999,8 @@ fn workspace_level_plugin_auth_does_not_leak_to_user_level() {
     assert!(!rec.authorized);
 
     // 授权后：auth store 同时存在两条记录（dir 隔离）
-    reg.authorize("com.example.same").unwrap();
-    let auth = reg.load_auth();
+    reg.authorize(crate::env::process_io().as_ref(), "com.example.same").unwrap();
+    let auth = reg.load_auth(crate::env::process_io().as_ref());
     assert_eq!(auth.plugins.len(), 2);
     assert!(auth
         .plugins
@@ -1054,7 +1054,7 @@ async fn watchdog_restarts_plugin_mcp_from_disk_user_tree_without_binding() {
     // 有身份入口（设置页 / 登录）：插件扫描 + 启用 + MCP 会话都在这里建立。
     {
         let _bound = crate::test_support::bind_user_home(uid, &user_home);
-        state.plugins.scan().expect("plugin scan");
+        state.plugins.scan_bound().expect("plugin scan");
         state.plugin_enable("com.example.e2e").unwrap();
     }
     assert!(state.mcp_sessions.has_session("com.example.e2e"));

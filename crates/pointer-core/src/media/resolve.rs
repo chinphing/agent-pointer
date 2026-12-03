@@ -162,11 +162,14 @@ pub(super) fn resolve_through_session(path: &std::path::Path) -> Option<PathBuf>
 /// 顺序：会话环境 → （只有 Local 档位 / 无绑定时才允许）宿主。沙箱档位下没有绑定
 /// 会话环境时 [`crate::env::path_is_file_in_session`] 记 warn 返回 false——不会
 /// 静默把容器路径判成宿主路径。容器产物（`MEDIA:out/x.png`）靠第一档救回来。
-pub(super) fn resolve_session_file(path: &std::path::Path) -> Option<PathBuf> {
+pub(super) fn resolve_session_file(
+    env: &dyn crate::env::Environment,
+    path: &std::path::Path,
+) -> Option<PathBuf> {
     if let Some(host) = resolve_through_session(path) {
         return Some(host);
     }
-    if crate::env::path_is_file_in_session(path) {
+    if env.metadata(path).map(|m| m.is_file).unwrap_or(false) {
         return Some(path.to_path_buf());
     }
     None

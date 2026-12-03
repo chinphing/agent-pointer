@@ -692,9 +692,9 @@ mod tests {
         assert!(reg.get("com.example.server").is_none());
 
         // 只读：授权 / 启停 / 卸载一律拒绝。
-        assert!(reg.enable("com.example.server").is_err());
-        assert!(reg.disable("com.example.server").is_err());
-        assert!(reg.uninstall("com.example.server").is_err());
+        assert!(reg.enable(crate::env::process_io().as_ref(), "com.example.server").is_err());
+        assert!(reg.disable(crate::env::process_io().as_ref(), "com.example.server").is_err());
+        assert!(reg.uninstall(crate::env::process_io().as_ref(), "com.example.server").is_err());
     }
 
     /// `PostUserLogin` 只在服务端作用域生效。
@@ -743,7 +743,7 @@ mod tests {
         );
         reg.scan_roots(&[(user_plugin, PluginScope::User)]).unwrap();
         let record = reg.get("com.example.userlogin").unwrap();
-        crate::plugins::hooks::register_plugin_hooks(&hook_registry, &record).unwrap();
+        crate::plugins::hooks::register_plugin_hooks(crate::env::process_io().as_ref(), &hook_registry, &record).unwrap();
     }
 
     /// 派发不阻塞：登录立即返回，脚本在后台跑完。

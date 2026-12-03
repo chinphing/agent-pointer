@@ -1325,7 +1325,9 @@ async fn probe_external_skills(
 ) -> Result<Json<pointer_core::skills::external_probe::ExternalSkillsProbeResult>, ApiError> {
     require_platform_access(&state)?;
     Ok(Json(
-        pointer_core::skills::external_probe::probe_external_skill_sources()?,
+        pointer_core::skills::external_probe::probe_external_skill_sources(
+            pointer_core::env::process_io().as_ref(),
+        )?,
     ))
 }
 
@@ -1340,8 +1342,12 @@ async fn import_external_skills(
     Json(body): Json<ImportExternalSkillsBody>,
 ) -> Result<Json<SkillImportResult>, ApiError> {
     require_platform_access(&state)?;
-    let result = pointer_core::skills::external_probe::import_external_skills(&body.source_ids)?;
-    state.core.skills().reload_meta()?;
+    let host = pointer_core::env::process_io();
+    let result = pointer_core::skills::external_probe::import_external_skills(
+        host.as_ref(),
+        &body.source_ids,
+    )?;
+    state.core.skills().reload_meta(Some(host.as_ref()))?;
     Ok(Json(result))
 }
 

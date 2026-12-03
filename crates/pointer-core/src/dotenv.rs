@@ -23,11 +23,25 @@ pub fn parse_dotenv_bytes(content: &[u8]) -> HashMap<String, String> {
     out
 }
 
+/// 读一个 `.env` 文件。
+///
+/// `env` 由调用方显式给出：终端子进程的 `.env` 可能落在会话（guest）侧，宿主
+/// `std::fs` 看不到。没有环境（启动早期 / 单测）才按宿主读。
+fn read_env_file(env: Option<&dyn crate::env::Environment>, path: &Path) -> Result<Vec<u8>> {
+    match env {
+        Some(env) => env.read_file(path),
+        None => std::fs::read(path).map_err(|e| anyhow!("读取失败: {}: {e}", path.display())),
+    }
+}
+
 /// Load one or more `.env` files (in order) into a merged map for child processes.
-pub fn merged_env_from_files(env_files: &[PathBuf]) -> HashMap<String, String> {
+pub fn merged_env_from_files(
+    env: Option<&dyn crate::env::Environment>,
+    env_files: &[PathBuf],
+) -> HashMap<String, String> {
     let mut merged: HashMap<String, String> = HashMap::new();
     for path in env_files {
-        match crate::env::read_bytes_in_session(path) {
+        match read_env_file(env, path) {
             Ok(bytes) => {
                 for (k, v) in parse_dotenv_bytes(&bytes) {
                     let applied = env_value_for_child(&k, &v);
@@ -50,8 +64,11 @@ pub fn merged_env_from_files(env_files: &[PathBuf]) -> HashMap<String, String> {
 ///
 /// `uid = None` 与旧行为一致；调用方拿到会话用户时应改用
 /// [`build_terminal_child_environment_for`]。
-pub fn build_terminal_child_environment(env_files: &[PathBuf]) -> HashMap<String, String> {
-    build_terminal_child_environment_for(env_files, None)
+pub fn build_terminal_child_environment(
+    env: Option<&dyn crate::env::Environment>,
+    env_files: &[PathBuf],
+) -> HashMap<String, String> {
+    build_terminal_child_environment_for(env, env_files, None)
 }
 
 /// [`build_terminal_child_environment`] 加上指定用户的运行时覆盖。
@@ -59,6 +76,7 @@ pub fn build_terminal_child_environment(env_files: &[PathBuf]) -> HashMap<String
 /// 终端工具可能跑在阻塞线程池里（thread-local 会话用户为空），所以 uid 由分发点
 /// 显式传入，这里不再解析身份。
 pub fn build_terminal_child_environment_for(
+    session: Option<&dyn crate::env::Environment>,
     env_files: &[PathBuf],
     uid: Option<&str>,
 ) -> HashMap<String, String> {
@@ -66,7 +84,7 @@ pub fn build_terminal_child_environment_for(
         .filter(|(k, _)| !is_sensitive_env_key(k))
         .collect();
     for path in env_files {
-        match crate::env::read_bytes_in_session(path) {
+        match read_env_file(session, path) {
             Ok(bytes) => {
                 info!("dotenv: loaded {}", path.display());
                 for (k, v) in parse_dotenv_bytes(&bytes) {
@@ -91,9 +109,20 @@ pub fn build_terminal_child_environment_for(
     crate::session_user_env::apply_session_user_id(&mut env);
     crate::session_work_dir_env::apply_session_work_dir(&mut env);
     crate::access_host_env::apply_access_host(&mut env);
-    crate::storage::apply_data_dir_env(&mut env);
-    crate::skills::external::apply_skill_dir_env(&mut env);
-    crate::skills::external::apply_python_cache_env(&mut env);
+    match session {
+        Some(io) => {
+            crate::storage::apply_data_dir_env(Some(io), &mut env);
+            crate::skills::external::apply_skill_dir_env(&mut env, io);
+            crate::skills::external::apply_python_cache_env(&mut env, io);
+        }
+        None => {
+            // 没有会话环境（启动早期 / 单测）：这些 overlay 按宿主口径算。
+            let io = crate::env::process_io();
+            crate::storage::apply_data_dir_env(None, &mut env);
+            crate::skills::external::apply_skill_dir_env(&mut env, io.as_ref());
+            crate::skills::external::apply_python_cache_env(&mut env, io.as_ref());
+        }
+    }
     apply_terminal_env_overrides(&mut env, uid);
     // After overrides: Dock-launched hosts often have LANG=C; PTY `ls` then prints `?`.
     #[cfg(unix)]
@@ -120,10 +149,11 @@ pub fn build_terminal_child_environment_for(
 /// `SESSION_USER_ID` / `WORKING_DIR` thread-locals first — same as Local — so
 /// `DATA_DIR` / `SKILL_*` resolve to guest paths instead of host fallbacks.
 pub fn sandbox_terminal_env_overlays(
+    env: Option<&dyn crate::env::Environment>,
     env_files: &[PathBuf],
     uid: Option<&str>,
 ) -> std::collections::BTreeMap<String, String> {
-    let full = build_terminal_child_environment_for(env_files, uid);
+    let full = build_terminal_child_environment_for(env, env_files, uid);
     let mut keep: HashSet<String> = [
         "SESSION_USER_ID",
         "WORKING_DIR",
@@ -144,7 +174,7 @@ pub fn sandbox_terminal_env_overlays(
         }
     }
     for path in env_files {
-        match crate::env::read_bytes_in_session(path) {
+        match read_env_file(env, path) {
             Ok(bytes) => {
                 for (k, _) in parse_dotenv_bytes(&bytes) {
                     if !k.eq_ignore_ascii_case("PATH") {
@@ -230,17 +260,22 @@ pub fn is_sensitive_env_key(key: &str) -> bool {
 }
 
 /// Load one or more `.env` files (in order) and apply them to a child `Command`.
-pub fn apply_supplemental_env_files(cmd: &mut Command, env_files: &[PathBuf]) -> Vec<String> {
-    apply_supplemental_env_files_for(cmd, env_files, None)
+pub fn apply_supplemental_env_files(
+    env: Option<&dyn crate::env::Environment>,
+    cmd: &mut Command,
+    env_files: &[PathBuf],
+) -> Vec<String> {
+    apply_supplemental_env_files_for(env, cmd, env_files, None)
 }
 
 /// [`apply_supplemental_env_files`] 加上指定用户的运行时覆盖（uid 由调用方显式传入）。
 pub fn apply_supplemental_env_files_for(
+    env: Option<&dyn crate::env::Environment>,
     cmd: &mut Command,
     env_files: &[PathBuf],
     uid: Option<&str>,
 ) -> Vec<String> {
-    let child_env = build_terminal_child_environment_for(env_files, uid);
+    let child_env = build_terminal_child_environment_for(env, env_files, uid);
     let loaded: Vec<String> = env_files
         .iter()
         .filter(|p| p.is_file())
@@ -301,11 +336,10 @@ fn session_env_present() -> bool {
         .is_some()
 }
 
-fn session_pointer_env_file() -> Option<PathBuf> {
-    let env = crate::env::current_env().or_else(|| {
-        crate::tools::context::current_tool_context()
-            .and_then(|ctx| crate::env::session_env::env_for_conversation(ctx.conversation_id()))
-    })?;
+fn session_pointer_env_file(
+    env: Option<&dyn crate::env::Environment>,
+) -> Option<PathBuf> {
+    let env = env?;
     if env.is_denied() || env.path_map().is_host_passthrough() {
         log::warn!("dotenv: session env refused for .env");
         return None;
@@ -314,7 +348,7 @@ fn session_pointer_env_file() -> Option<PathBuf> {
     if guest.as_os_str().is_empty() {
         return None;
     }
-    if crate::env::path_is_file_in_session(&guest) {
+    if env.metadata(&guest).map(|m| m.is_file).unwrap_or(false) {
         log::info!("dotenv: using session .pointer/.env");
         Some(guest)
     } else {
@@ -326,8 +360,8 @@ fn session_pointer_env_file() -> Option<PathBuf> {
 ///
 /// A bound session uses `~/.pointer/.env` inside that session.
 /// Without a session, the process-level app data `.env` remains.
-pub fn default_user_env_file() -> Option<PathBuf> {
-    if let Some(path) = session_pointer_env_file() {
+pub fn default_user_env_file(env: Option<&dyn crate::env::Environment>) -> Option<PathBuf> {
+    if let Some(path) = session_pointer_env_file(env) {
         return Some(path);
     }
     if session_env_present() {
@@ -605,7 +639,7 @@ mod tests {
             crate::models::UserSettings::default(),
         );
         let _user_guard = crate::session_user_env::SessionUserIdGuard::enter("user-42".into());
-        let map = build_terminal_child_environment(&[]);
+        let map = build_terminal_child_environment(Some(crate::env::process_io().as_ref()), &[]);
         assert_eq!(
             map.get("SESSION_USER_ID").map(String::as_str),
             Some("user-42")
@@ -621,7 +655,7 @@ mod tests {
         crate::platform_config::replace_global_user_settings_for_test(
             crate::models::UserSettings::default(),
         );
-        let map = build_terminal_child_environment(&[]);
+        let map = build_terminal_child_environment(Some(crate::env::process_io().as_ref()), &[]);
         let data_dir = map.get("DATA_DIR").expect("DATA_DIR");
         assert!(!data_dir.trim().is_empty());
         let expected = crate::storage::app_data_dir()
@@ -641,7 +675,7 @@ mod tests {
             crate::models::UserSettings::default(),
         );
         // Unbound session: legacy fallback to process pointer skills root.
-        let map = build_terminal_child_environment(&[]);
+        let map = build_terminal_child_environment(Some(crate::env::process_io().as_ref()), &[]);
         let skill_dir = map.get("SKILL_DIR").expect("SKILL_DIR");
         assert!(!skill_dir.trim().is_empty());
         let expected = crate::skills::external::pointer_skills_dir()
@@ -676,7 +710,7 @@ mod tests {
         )
         .expect("session");
         let _bound = crate::env::EnvironmentGuard::enter(session);
-        let map = build_terminal_child_environment(&[]);
+        let map = build_terminal_child_environment(Some(crate::env::require_env().expect("bound session").as_ref()), &[]);
         let skill_dir = map.get("SKILL_DIR").expect("SKILL_DIR");
         let user_dir = map.get("SKILL_USER_DIR").expect("SKILL_USER_DIR");
         assert!(
@@ -702,7 +736,7 @@ mod tests {
         );
         let _dir_guard =
             crate::session_work_dir_env::SessionWorkDirGuard::enter("/tmp/pointer-ws".into());
-        let map = build_terminal_child_environment(&[]);
+        let map = build_terminal_child_environment(Some(crate::env::process_io().as_ref()), &[]);
         assert_eq!(
             map.get("WORKING_DIR").map(String::as_str),
             Some("/tmp/pointer-ws")
@@ -721,7 +755,7 @@ mod tests {
         let _user_guard = crate::session_user_env::SessionUserIdGuard::enter("user-42".into());
         let _dir_guard =
             crate::session_work_dir_env::SessionWorkDirGuard::enter("/tmp/pointer-ws".into());
-        let map = build_terminal_child_environment(&[]);
+        let map = build_terminal_child_environment(Some(crate::env::process_io().as_ref()), &[]);
         assert_eq!(
             map.get("SESSION_USER_ID").map(String::as_str),
             Some("user-42")
@@ -740,7 +774,7 @@ mod tests {
         );
         let _host_guard =
             crate::access_host_env::AccessHostGuard::enter("pointer.hospital.internal".into());
-        let map = build_terminal_child_environment(&[]);
+        let map = build_terminal_child_environment(Some(crate::env::process_io().as_ref()), &[]);
         assert_eq!(
             map.get("POINTER_ACCESS_HOST").map(String::as_str),
             Some("pointer.hospital.internal")
@@ -753,7 +787,7 @@ mod tests {
         crate::platform_config::replace_global_user_settings_for_test(
             crate::models::UserSettings::default(),
         );
-        let map = build_terminal_child_environment(&[]);
+        let map = build_terminal_child_environment(Some(crate::env::process_io().as_ref()), &[]);
         assert!(
             !map.contains_key("POINTER_ACCESS_HOST"),
             "没有请求上下文时不应凭空产生域名"
@@ -771,7 +805,7 @@ mod tests {
             let _host = crate::access_host_env::AccessHostGuard::enter(
                 crate::access_host_scope::current().unwrap_or_default(),
             );
-            build_terminal_child_environment(&[])
+            build_terminal_child_environment(Some(crate::env::process_io().as_ref()), &[])
         })
         .await;
         assert_eq!(
@@ -788,7 +822,7 @@ mod tests {
         std::fs::write(&env_path, "POINTER_DOTENV_TEST_ONLY=from_file\n").unwrap();
         std::env::set_var("POINTER_DOTENV_TEST_ONLY", "from_process");
         std::env::set_var("POINTER_DOTENV_PROCESS_ONLY", "keep");
-        let map = build_terminal_child_environment(&[env_path]);
+        let map = build_terminal_child_environment(Some(crate::env::process_io().as_ref()), &[env_path]);
         assert_eq!(
             map.get("POINTER_DOTENV_TEST_ONLY").map(|s| s.as_str()),
             Some("from_file")
@@ -812,7 +846,7 @@ mod tests {
         u.terminal_env_overrides
             .insert("POINTER_OVERRIDE_NEW".into(), "added".into());
         crate::platform_config::replace_global_user_settings_for_test(u);
-        let map = build_terminal_child_environment(&[]);
+        let map = build_terminal_child_environment(Some(crate::env::process_io().as_ref()), &[]);
         assert_eq!(
             map.get("POINTER_OVERRIDE_BASE").map(String::as_str),
             Some("from_settings")
@@ -872,7 +906,7 @@ mod tests {
         let _uid = crate::session_user_env::SessionUserIdGuard::enter("local-admin".into());
         let _wd = crate::session_work_dir_env::SessionWorkDirGuard::enter("/data/workspaces/default".into());
 
-        let map = sandbox_terminal_env_overlays(&[], Some("overlay-user"));
+        let map = sandbox_terminal_env_overlays(Some(crate::env::process_io().as_ref()), &[], Some("overlay-user"));
         assert_eq!(
             map.get("SESSION_USER_ID").map(String::as_str),
             Some("fanwei1"),
@@ -910,7 +944,7 @@ mod tests {
         // Host PATH is filtered out of sandbox overlays before the literal override is
         // applied, so the assertion below holds without touching the process env.
 
-        let map = sandbox_terminal_env_overlays(&[], Some("path-user"));
+        let map = sandbox_terminal_env_overlays(Some(crate::env::process_io().as_ref()), &[], Some("path-user"));
         assert_eq!(
             map.get("PATH").map(String::as_str),
             Some("/opt/guest-bin"),
@@ -945,7 +979,7 @@ mod tests {
             workspace.to_string_lossy().into_owned(),
         );
 
-        let map = sandbox_terminal_env_overlays(&[], Some("sandbox-align"));
+        let map = sandbox_terminal_env_overlays(Some(crate::env::require_env().expect("bound session").as_ref()), &[], Some("sandbox-align"));
         let data_dir = PathBuf::from(map.get("DATA_DIR").expect("DATA_DIR"));
         let expected_data = data.path().canonicalize().unwrap_or_else(|_| data.path().to_path_buf());
         let got_data = data_dir.canonicalize().unwrap_or(data_dir);
@@ -987,14 +1021,14 @@ mod tests {
         crate::storage::save_user_runtime_overlay("dotenv-user", &overlay).expect("save overlay");
 
         // 传了 uid：注入该用户的覆盖
-        let with_uid = build_terminal_child_environment_for(&[], Some("dotenv-user"));
+        let with_uid = build_terminal_child_environment_for(Some(crate::env::process_io().as_ref()), &[], Some("dotenv-user"));
         assert_eq!(
             with_uid.get("POINTER_UID_ONLY").map(String::as_str),
             Some("from_user")
         );
 
         // 没传 uid：与今天一致，不注入别人的值
-        let without_uid = build_terminal_child_environment(&[]);
+        let without_uid = build_terminal_child_environment(Some(crate::env::process_io().as_ref()), &[]);
         assert!(!without_uid.contains_key("POINTER_UID_ONLY"));
     }
 
@@ -1010,7 +1044,7 @@ mod tests {
         u.terminal_env_overrides
             .insert("WORKING_DIR".into(), "/override/work".into());
         crate::platform_config::replace_global_user_settings_for_test(u);
-        let map = build_terminal_child_environment(&[]);
+        let map = build_terminal_child_environment(Some(crate::env::process_io().as_ref()), &[]);
         assert_eq!(
             map.get("SESSION_USER_ID").map(String::as_str),
             Some("override-uid")
@@ -1032,7 +1066,7 @@ mod tests {
         u.terminal_env_overrides
             .insert("POINTER_OVERRIDE_NEW".into(), "added".into());
         crate::platform_config::replace_global_user_settings_for_test(u);
-        let map = build_terminal_child_environment(&[]);
+        let map = build_terminal_child_environment(Some(crate::env::process_io().as_ref()), &[]);
         assert_eq!(
             map.get("POINTER_OVERRIDE_NEW").map(String::as_str),
             Some("added")

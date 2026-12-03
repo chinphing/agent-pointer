@@ -241,8 +241,11 @@ fn resolve_pointer_home_no_create(raw: Option<&str>) -> Option<PathBuf> {
 ///
 /// A bound session gets that session's data root (container: `/data`).
 /// Without a session, the process app-data directory remains.
-pub fn apply_data_dir_env(env: &mut HashMap<String, String>) {
-    if let Some(session_env) = crate::env::current_env() {
+pub fn apply_data_dir_env(
+    session_env: Option<&dyn crate::env::Environment>,
+    env: &mut HashMap<String, String>,
+) {
+    if let Some(session_env) = session_env {
         if session_env.is_denied() || session_env.path_map().is_host_passthrough() {
             log::warn!("DATA_DIR: refused passthrough session env");
         } else {

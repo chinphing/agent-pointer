@@ -97,7 +97,7 @@ mod tests {
         a.register(sample("only-a", "/host/alice/skill"));
         b.register(sample("only-b", "/guest/bob/skill"));
         // No env bound → reload_meta skips wipe; either way B must keep its entry.
-        let _ = a.reload_meta();
+        let _ = a.reload_meta(None);
         assert!(
             b.get("only-b").is_some(),
             "alice reload must not clear bob's skill catalog"

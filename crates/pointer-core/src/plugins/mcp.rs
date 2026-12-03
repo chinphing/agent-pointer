@@ -1075,27 +1075,18 @@ fn register_mcp_tool(
     let stdio = client.is_stdio();
     // 宿主上的 stdio 进程只给本地档位用。沙箱会话在自己的环境里另起一份，
     // 不能借宿主进程执行命令。HTTP MCP 连的是远端服务，不经过宿主进程。
-    let handler: ToolHandler = Arc::new(move |_ctx, args: Value| -> Result<String> {
-        let tool_ctx = crate::tools::context::current_tool_context();
-        let cid = tool_ctx
-            .as_ref()
-            .map(|ctx| ctx.conversation_id().to_string())
-            .unwrap_or_default();
-        let session_user_id = tool_ctx
-            .as_ref()
-            .map(|ctx| ctx.session_user_id().to_string())
-            .unwrap_or_default();
-        let suits = |env: &std::sync::Arc<dyn crate::env::Environment>| {
-            crate::env::session_env::env_matches_session_user(env.as_ref(), &session_user_id)
-        };
-        let env = crate::env::current_env()
-            .filter(&suits)
-            .or_else(|| crate::env::session_env::env_for_conversation(&cid).filter(&suits));
-        let sandbox = env.as_ref().is_some_and(|env| {
-            !env.is_denied() && !env.path_map().is_host_passthrough()
-        });
+    // 环境由工具分发点给出的 `&SessionCtx` 显式提供：这里不再查线程绑定，
+    // 也不按会话 id 兜底——拿到的就是这一次调用的环境。
+    let handler: ToolHandler = Arc::new(move |ctx, args: Value| -> Result<String> {
+        let cid = ctx.conversation_id().to_string();
+        let session_user_id = crate::tools::context::current_tool_context()
+            .map(|tc| tc.session_user_id().to_string())
+            .unwrap_or_else(|| ctx.user_id().to_string());
+        let env = ctx.io_arc();
+        // 环境必须属于这次调用的会话用户：身份为空时按宿主口径处理（与原行为一致）。
+        let suits = crate::env::session_env::env_matches_session_user(env.as_ref(), &session_user_id);
+        let sandbox = suits && !env.is_denied() && !env.path_map().is_host_passthrough();
         if sandbox && stdio {
-            let env = env.expect("sandbox env checked above");
             log::info!(
                 "mcp: stdio call in session environment conversation={cid} server={} tool={tool_name}",
                 session_decl.name

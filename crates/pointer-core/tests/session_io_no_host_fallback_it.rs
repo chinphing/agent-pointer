@@ -106,7 +106,8 @@ fn sandbox_entries_refuse_host_fs_when_no_session_env_is_bound() {
 
     // 3. 用户级插件钩子：以前宿主 `is_file()` 恒 false → `Ok(())` 静默不注册。
     let hooks = HookRegistry::new();
-    let err = register_plugin_hooks(&hooks, &guard_plugin_record())
+    let unbound = pointer_core::env::effective_env();
+    let err = register_plugin_hooks(unbound.as_ref(), &hooks, &guard_plugin_record())
         .expect_err("plugin hooks without session env must not silently skip");
     assert_missing_session(format!("{err:#}"), "register_plugin_hooks");
 

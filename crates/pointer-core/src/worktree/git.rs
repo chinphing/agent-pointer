@@ -51,12 +51,7 @@ pub(crate) fn active_git_env() -> Result<Arc<dyn Environment>> {
     if let Some(env) = GIT_ENV.with(|slot| slot.borrow().clone()) {
         return Ok(env);
     }
-    // 会话环境已绑定但漏了 with_git_env 时，仍用会话环境；绝不回落到宿主。
-    if let Some(env) = crate::env::current_env() {
-        if !env.is_denied() && !env.path_map().is_host_passthrough() {
-            return Ok(env);
-        }
-    }
+    // 只认显式绑定：入口必须 `with_git_env`。这里不再查线程绑定，也不回落宿主。
     bail!("worktree git 缺少绑定的执行环境（入口需用 with_git_env 显式绑定）")
 }
 

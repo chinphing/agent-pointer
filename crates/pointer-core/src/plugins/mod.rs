@@ -89,26 +89,20 @@ pub fn pointer_home_dir() -> Result<PathBuf> {
 /// 当前用户环境里的插件根 `home/.pointer/plugins`。
 ///
 /// 还没有用户环境时返回错误，避免把进程家目录里的插件装进所有会话。
-pub fn user_plugins_dir() -> Result<PathBuf> {
-    let Some(env) = crate::env::current_env() else {
-        anyhow::bail!("插件目录需要当前用户的执行环境");
-    };
+pub fn user_plugins_dir(env: &dyn crate::env::Environment) -> Result<PathBuf> {
     if env.path_map().is_host_passthrough() {
         anyhow::bail!("插件目录需要当前用户的执行环境");
     }
     let dir = env.home_root().join(".pointer").join(USER_PLUGINS_DIR_NAME);
-    crate::env::create_dir_all_in_session(&dir.join("system"))?;
-    crate::env::create_dir_all_in_session(&dir.join("org"))?;
+    env.create_dir_all(&dir.join("system"))?;
+    env.create_dir_all(&dir.join("org"))?;
     let user = dir.join("user");
-    crate::env::create_dir_all_in_session(&user)?;
+    env.create_dir_all(&user)?;
     Ok(user)
 }
 
 /// Bound-session org plugins bucket: `{home_root}/.pointer/plugins/org`.
-pub fn org_plugins_dir() -> Result<PathBuf> {
-    let Some(env) = crate::env::current_env() else {
-        anyhow::bail!("企业插件目录需要当前用户的执行环境");
-    };
+pub fn org_plugins_dir(env: &dyn crate::env::Environment) -> Result<PathBuf> {
     if env.path_map().is_host_passthrough() {
         anyhow::bail!("企业插件目录需要当前用户的执行环境");
     }
@@ -117,7 +111,7 @@ pub fn org_plugins_dir() -> Result<PathBuf> {
         .join(".pointer")
         .join(USER_PLUGINS_DIR_NAME)
         .join("org");
-    crate::env::create_dir_all_in_session(&dir)?;
+    env.create_dir_all(&dir)?;
     Ok(dir)
 }
 
@@ -125,7 +119,7 @@ pub fn org_plugins_dir() -> Result<PathBuf> {
 pub fn workspace_plugins_dir(ctx: &crate::session_ctx::SessionCtx) -> Result<PathBuf> {
     let root = crate::tools::file::resolve_tool_workspace_root(ctx)?;
     let dir = root.join(WORKSPACE_PLUGINS_DIR_NAME);
-    crate::env::create_dir_all_in_session(&dir)?;
+    ctx.io().create_dir_all(&dir)?;
     Ok(dir)
 }
 
@@ -163,8 +157,9 @@ pub(crate) fn env_view_path(
 pub fn discover_plugin_dirs(
     ctx: &crate::session_ctx::SessionCtx,
 ) -> Result<Vec<(PathBuf, PluginScope)>> {
+    let io = ctx.io();
     let mut out: Vec<(PathBuf, PluginScope)> = Vec::new();
-    let Ok(user) = user_plugins_dir() else {
+    let Ok(user) = user_plugins_dir(io) else {
         log::info!("plugins: skip discovery before a user environment is bound");
         return Ok(out);
     };
@@ -174,22 +169,18 @@ pub fn discover_plugin_dirs(
     };
     for bucket in ["user", "org", "system"] {
         let root = plugins.join(bucket);
-        if !crate::env::path_is_dir_in_session(&root) {
+        if !path_is_dir(io, &root) {
             continue;
         }
-        for path in crate::env::list_child_paths_in_session(&root)? {
-            if crate::env::path_is_dir_in_session(&path)
-                && crate::env::path_is_file_in_session(&path.join(PLUGIN_MANIFEST_FILE))
-            {
+        for path in list_child_paths(io, &root)? {
+            if path_is_dir(io, &path) && path_is_file(io, &path.join(PLUGIN_MANIFEST_FILE)) {
                 out.push((path, PluginScope::User));
             }
         }
     }
     if let Ok(workspace) = workspace_plugins_dir(ctx) {
-        for path in crate::env::list_child_paths_in_session(&workspace)? {
-            if crate::env::path_is_dir_in_session(&path)
-                && crate::env::path_is_file_in_session(&path.join(PLUGIN_MANIFEST_FILE))
-            {
+        for path in list_child_paths(io, &workspace)? {
+            if path_is_dir(io, &path) && path_is_file(io, &path.join(PLUGIN_MANIFEST_FILE)) {
                 out.push((path, PluginScope::Workspace));
             }
         }
@@ -233,26 +224,30 @@ pub fn discover_server_plugin_dirs(server_dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// 递归收集插件目录下全部文件（相对路径 → 内容哈希），用于授权留痕。
-pub fn fingerprint_plugin_files(plugin_dir: &Path) -> Result<HashMap<String, String>> {
+pub fn fingerprint_plugin_files(
+    env: &dyn crate::env::Environment,
+    plugin_dir: &Path,
+) -> Result<HashMap<String, String>> {
     let mut out = HashMap::new();
-    collect_dir_fingerprint(plugin_dir, plugin_dir, &mut out)?;
+    collect_dir_fingerprint(env, plugin_dir, plugin_dir, &mut out)?;
     Ok(out)
 }
 
 fn collect_dir_fingerprint(
+    env: &dyn crate::env::Environment,
     base: &Path,
     dir: &Path,
     out: &mut HashMap<String, String>,
 ) -> Result<()> {
-    for path in crate::env::list_child_paths_in_session(dir)? {
-        if crate::env::path_is_dir_in_session(&path) {
-            collect_dir_fingerprint(base, &path, out)?;
-        } else if crate::env::path_is_file_in_session(&path) {
+    for path in list_child_paths(env, dir)? {
+        if path_is_dir(env, &path) {
+            collect_dir_fingerprint(env, base, &path, out)?;
+        } else if path_is_file(env, &path) {
             let rel = path
                 .strip_prefix(base)
                 .map_err(|e| anyhow!("插件文件路径异常: {e}"))?;
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let bytes = crate::env::read_bytes_in_session(&path)?;
+            let bytes = env.read_file(&path)?;
             out.insert(rel_str, sha256_hex(&bytes));
         }
     }
@@ -268,10 +263,14 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// 解析 `pointer-plugin.toml` 并做结构校验；返回 `(PluginManifest, 原始文本)`。
-pub fn load_manifest(dir: &Path) -> Result<(manifest::PluginManifest, String)> {
+pub fn load_manifest(
+    env: &dyn crate::env::Environment,
+    dir: &Path,
+) -> Result<(manifest::PluginManifest, String)> {
     let path = dir.join(PLUGIN_MANIFEST_FILE);
-    let raw =
-        crate::env::read_text_in_session(&path).map_err(|e| anyhow!("读取 {path:?} 失败: {e}"))?;
+    let raw = env
+        .read_to_string(&path)
+        .map_err(|e| anyhow!("读取 {path:?} 失败: {e}"))?;
     let parsed = manifest::parse(&raw)?;
     Ok((parsed, raw))
 }
@@ -283,4 +282,26 @@ pub fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+// 会话口径的路径判定：一律经调用方给的 `env`。
+fn path_is_dir(env: &dyn crate::env::Environment, path: &Path) -> bool {
+    env.metadata(path).map(|m| m.is_dir).unwrap_or(false)
+}
+
+fn path_is_file(env: &dyn crate::env::Environment, path: &Path) -> bool {
+    env.metadata(path).map(|m| m.is_file).unwrap_or(false)
+}
+
+fn list_child_paths(
+    env: &dyn crate::env::Environment,
+    path: &Path,
+) -> Result<Vec<PathBuf>> {
+    let mut out: Vec<PathBuf> = env
+        .list_dir(path)?
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect();
+    out.sort();
+    Ok(out)
 }

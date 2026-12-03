@@ -139,7 +139,7 @@ pub fn import_external_plugin(
     if !env.metadata(&dir).map(|meta| meta.is_dir).unwrap_or(false) {
         return Err(anyhow!("来源目录不存在: {}", dir.display()));
     }
-    let target_root = crate::plugins::user_plugins_dir()?;
+    let target_root = crate::plugins::user_plugins_dir(env.as_ref())?;
     import_claude_plugin(&dir, &target_root)
 }
 

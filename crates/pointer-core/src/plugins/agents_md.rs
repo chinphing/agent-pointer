@@ -42,8 +42,8 @@ fn pointer_home_dir_no_create() -> Option<PathBuf> {
     crate::storage::pointer_home_dir_no_create()
 }
 
-fn same_dir(a: &Path, b: &Path) -> bool {
-    crate::env::canonicalize_in_session(a) == crate::env::canonicalize_in_session(b)
+fn same_dir(env: &dyn crate::env::Environment, a: &Path, b: &Path) -> bool {
+    normalized_dir(env, a) == normalized_dir(env, b)
 }
 
 fn posix_rel(root: &Path, file: &Path) -> String {
@@ -57,39 +57,51 @@ fn posix_rel(root: &Path, file: &Path) -> String {
     }
 }
 
-fn path_has_git_marker(dir: &Path) -> bool {
-    crate::env::path_exists_in_session(&dir.join(".git"))
+fn path_has_git_marker(env: &dyn crate::env::Environment, dir: &Path) -> bool {
+    env.exists(&dir.join(".git"))
 }
 
-fn normalized_dir(path: &Path) -> PathBuf {
-    crate::env::canonicalize_in_session(path)
+fn normalized_dir(env: &dyn crate::env::Environment, path: &Path) -> PathBuf {
+    env.canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn within_root(path: &Path, root: &Path) -> bool {
-    let path = normalized_dir(path);
-    let root = normalized_dir(root);
+fn within_root(env: &dyn crate::env::Environment, path: &Path, root: &Path) -> bool {
+    let path = normalized_dir(env, path);
+    let root = normalized_dir(env, root);
     path == root || path.starts_with(&root)
 }
 
 /// `None` keeps the old unbounded walk (tests). `Some` stops at those session roots.
-fn parent_inside_bounds(parent: &Path, bounds: Option<&[PathBuf]>) -> bool {
+fn parent_inside_bounds(
+    env: &dyn crate::env::Environment,
+    parent: &Path,
+    bounds: Option<&[PathBuf]>,
+) -> bool {
     match bounds {
         None => true,
-        Some(roots) => roots.iter().any(|root| within_root(parent, root)),
+        Some(roots) => roots.iter().any(|root| within_root(env, parent, root)),
     }
 }
 
-fn workspace_inside_bounds(cwd: &Path, bounds: Option<&[PathBuf]>) -> bool {
+fn workspace_inside_bounds(
+    env: &dyn crate::env::Environment,
+    cwd: &Path,
+    bounds: Option<&[PathBuf]>,
+) -> bool {
     match bounds {
         None => true,
         Some(roots) if roots.is_empty() => false,
-        Some(roots) => roots.iter().any(|root| within_root(cwd, root)),
+        Some(roots) => roots.iter().any(|root| within_root(env, cwd, root)),
     }
 }
 
 /// Walk up from `start` until `.git` exists. Filesystem root is never a git root.
 /// Session bounds stop the walk at the user's data or home.
-fn find_git_root(start: &Path, bounds: Option<&[PathBuf]>) -> Option<PathBuf> {
+fn find_git_root(
+    env: &dyn crate::env::Environment,
+    start: &Path,
+    bounds: Option<&[PathBuf]>,
+) -> Option<PathBuf> {
     let mut cursor = start.to_path_buf();
     for depth in 0..=MAX_ANCESTORS {
         if is_filesystem_root(&cursor) {
@@ -99,7 +111,7 @@ fn find_git_root(start: &Path, bounds: Option<&[PathBuf]>) -> Option<PathBuf> {
             );
             return None;
         }
-        if path_has_git_marker(&cursor) {
+        if path_has_git_marker(env, &cursor) {
             log::info!(
                 "agents_md: git root={} depth={} start={}",
                 cursor.display(),
@@ -109,7 +121,7 @@ fn find_git_root(start: &Path, bounds: Option<&[PathBuf]>) -> Option<PathBuf> {
             return Some(cursor);
         }
         match cursor.parent() {
-            Some(parent) if parent_inside_bounds(parent, bounds) => {
+            Some(parent) if parent_inside_bounds(env, parent, bounds) => {
                 cursor = parent.to_path_buf();
             }
             Some(_) => {
@@ -133,7 +145,11 @@ fn find_git_root(start: &Path, bounds: Option<&[PathBuf]>) -> Option<PathBuf> {
 // 宿主访问例外：AGENTS.md 搜索沿宿主 cwd 上溯（`host::user_home` 子树）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Directories from git root down to cwd (inclusive). No git → cwd only. Never walks siblings.
-fn project_search_dirs(cwd: &Path, bounds: Option<&[PathBuf]>) -> (Option<PathBuf>, Vec<PathBuf>) {
+fn project_search_dirs(
+    env: &dyn crate::env::Environment,
+    cwd: &Path,
+    bounds: Option<&[PathBuf]>,
+) -> (Option<PathBuf>, Vec<PathBuf>) {
     if is_filesystem_root(cwd) {
         log::warn!(
             "agents_md: skip filesystem root workspace={}",
@@ -158,14 +174,14 @@ fn project_search_dirs(cwd: &Path, bounds: Option<&[PathBuf]>) -> (Option<PathBu
         );
         return (None, Vec::new());
     }
-    if !workspace_inside_bounds(&cwd, bounds) {
+    if !workspace_inside_bounds(env, &cwd, bounds) {
         log::warn!(
             "agents_md: workspace is outside the session home and data path={}",
             cwd.display()
         );
         return (None, Vec::new());
     }
-    let Some(git_root) = find_git_root(&cwd, bounds) else {
+    let Some(git_root) = find_git_root(env, &cwd, bounds) else {
         log::info!("agents_md: no git root, cwd only cwd={}", cwd.display());
         return (None, vec![cwd]);
     };
@@ -209,16 +225,16 @@ fn project_search_dirs(cwd: &Path, bounds: Option<&[PathBuf]>) -> (Option<PathBu
 }
 
 /// 目录下的 `AGENTS.md`（文件或指向文件的符号链接）。目录 / 非常规文件记 warn。
-fn agents_md_in_dir(dir: &Path) -> Option<PathBuf> {
+fn agents_md_in_dir(env: &dyn crate::env::Environment, dir: &Path) -> Option<PathBuf> {
     if is_filesystem_root(dir) {
         log::warn!("agents_md: skip filesystem root root={}", dir.display());
         return None;
     }
     let path = dir.join(AGENTS_MD);
-    if crate::env::path_is_file_in_session(&path) {
+    if env.metadata(&path).map(|m| m.is_file).unwrap_or(false) {
         return Some(path);
     }
-    if crate::env::path_is_dir_in_session(&path) {
+    if env.metadata(&path).map(|m| m.is_dir).unwrap_or(false) {
         log::warn!(
             "agents_md: skip, path is a directory path={}",
             path.display()
@@ -227,39 +243,45 @@ fn agents_md_in_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn already_have(out: &[(String, PathBuf)], path: &Path) -> bool {
-    out.iter().any(|(_, p)| p == path || same_dir(p, path))
+fn already_have(
+    env: &dyn crate::env::Environment,
+    out: &[(String, PathBuf)],
+    path: &Path,
+) -> bool {
+    out.iter().any(|(_, p)| p == path || same_dir(env, p, path))
 }
 
 /// 全局 + git 根→工作区路径。`pointer_home` 为 `None` 时跳过全局层。
 pub fn discover_agents_md_chain(
+    env: &dyn crate::env::Environment,
     workspace_root: Option<&Path>,
     pointer_home: Option<&Path>,
 ) -> Vec<(String, PathBuf)> {
-    discover_agents_md_chain_bounded(workspace_root, pointer_home, None)
+    discover_agents_md_chain_bounded(env, workspace_root, pointer_home, None)
 }
 
 fn discover_agents_md_chain_bounded(
+    env: &dyn crate::env::Environment,
     workspace_root: Option<&Path>,
     pointer_home: Option<&Path>,
     bounds: Option<&[PathBuf]>,
 ) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     if let Some(home) = pointer_home {
-        if let Some(path) = agents_md_in_dir(home) {
+        if let Some(path) = agents_md_in_dir(env, home) {
             out.push((GLOBAL_LABEL.to_string(), path));
         }
     }
     let Some(cwd) = workspace_root else {
         return out;
     };
-    let (git_root, dirs) = project_search_dirs(cwd, bounds);
+    let (git_root, dirs) = project_search_dirs(env, cwd, bounds);
     let label_root = git_root.as_deref().unwrap_or(cwd);
     for dir in dirs {
-        let Some(path) = agents_md_in_dir(&dir) else {
+        let Some(path) = agents_md_in_dir(env, &dir) else {
             continue;
         };
-        if already_have(&out, &path) {
+        if already_have(env, &out, &path) {
             continue;
         }
         let label = if git_root.is_some() {
@@ -273,8 +295,12 @@ fn discover_agents_md_chain_bounded(
 }
 
 /// 工作区根 + 本机 `~/.pointer`（生产发现入口）。
-pub fn discover_agents_md(workspace_root: &Path) -> Vec<PathBuf> {
+pub fn discover_agents_md(
+    env: &dyn crate::env::Environment,
+    workspace_root: &Path,
+) -> Vec<PathBuf> {
     discover_agents_md_chain(
+        env,
         Some(workspace_root),
         pointer_home_dir_no_create().as_deref(),
     )
@@ -283,16 +309,20 @@ pub fn discover_agents_md(workspace_root: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
-fn read_agents_md_file(path: &Path) -> Result<String> {
-    let content =
-        crate::env::read_text_in_session(path).map_err(|e| anyhow!("读取 {path:?} 失败: {e}"))?;
+fn read_agents_md_file(env: &dyn crate::env::Environment, path: &Path) -> Result<String> {
+    let content = env
+        .read_to_string(path)
+        .map_err(|e| anyhow!("读取 {path:?} 失败: {e}"))?;
     Ok(content.trim().to_string())
 }
 
-fn merge_labeled_files(files: &[(String, PathBuf)]) -> Result<String> {
+fn merge_labeled_files(
+    env: &dyn crate::env::Environment,
+    files: &[(String, PathBuf)],
+) -> Result<String> {
     let mut parts = Vec::new();
     for (label, path) in files {
-        let body = read_agents_md_file(path)?;
+        let body = read_agents_md_file(env, path)?;
         if body.is_empty() {
             log::info!("agents_md: skip empty file path={}", path.display());
             continue;
@@ -303,12 +333,16 @@ fn merge_labeled_files(files: &[(String, PathBuf)]) -> Result<String> {
 }
 
 /// 读取全局 + 工作区根并合并。任一层缺失则跳过该层。
-pub fn read_merged_agents_md(workspace_root: &Path) -> Result<String> {
+pub fn read_merged_agents_md(
+    env: &dyn crate::env::Environment,
+    workspace_root: &Path,
+) -> Result<String> {
     let files = discover_agents_md_chain(
+        env,
         Some(workspace_root),
         pointer_home_dir_no_create().as_deref(),
     );
-    merge_labeled_files(&files)
+    merge_labeled_files(env, &files)
 }
 
 // 宿主访问例外：`~/.pointer` 宿主主目录解析（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
@@ -336,9 +370,7 @@ fn format_project_context_block(merged: &str) -> String {
 }
 
 fn session_ancestor_bounds(conversation_id: &str) -> Option<Vec<PathBuf>> {
-    let Some(env) = crate::env::session_env::env_for_conversation(conversation_id)
-        .or_else(crate::env::current_env)
-    else {
+    let Some(env) = crate::env::session_env::env_for_conversation(conversation_id) else {
         log::warn!(
             "agents_md: no session environment, ancestor walk stopped conversation_id={conversation_id}"
         );
@@ -364,8 +396,7 @@ fn session_ancestor_bounds(conversation_id: &str) -> Option<Vec<PathBuf>> {
 }
 
 fn session_pointer_home(conversation_id: &str) -> Option<PathBuf> {
-    let env = crate::env::session_env::env_for_conversation(conversation_id)
-        .or_else(crate::env::current_env)?;
+    let env = crate::env::session_env::env_for_conversation(conversation_id)?;
     if env.is_denied() || env.path_map().is_host_passthrough() {
         log::warn!("agents_md: skip host home conversation_id={conversation_id}");
         return None;
@@ -379,14 +410,17 @@ fn session_pointer_home(conversation_id: &str) -> Option<PathBuf> {
     Some(guest)
 }
 
-fn workspace_dir_for_agents(conversation_id: &str, raw: &str) -> Option<PathBuf> {
+fn workspace_dir_for_agents(
+    env: &dyn crate::env::Environment,
+    conversation_id: &str,
+    raw: &str,
+) -> Option<PathBuf> {
     let root = PathBuf::from(raw);
-    if crate::env::path_is_dir_in_session(&root) {
+    // 快路径：调用方给的环境里它就是个目录（宿主 / 会话两侧都对）。
+    if env.metadata(&root).map(|m| m.is_dir).unwrap_or(false) {
         return Some(root);
     }
-    let Some(env) = crate::env::session_env::env_for_conversation(conversation_id)
-        .or_else(crate::env::current_env)
-    else {
+    let Some(env) = crate::env::session_env::env_for_conversation(conversation_id) else {
         log::warn!(
             "agents_md: workspace is not a directory conversation_id={conversation_id} root={raw}"
         );
@@ -412,17 +446,19 @@ fn workspace_dir_for_agents(conversation_id: &str, raw: &str) -> Option<PathBuf>
 /// Append Hermes-style `# Project Context` from the AGENTS.md chain
 /// (system cacheable).
 pub fn push_agents_md_to_cacheable(
+    env: &dyn crate::env::Environment,
     cacheable: &mut Vec<String>,
     workspace_root: &str,
     conversation_id: &str,
 ) {
-    push_agents_md_to_cacheable_with_home(cacheable, workspace_root, conversation_id, None);
+    push_agents_md_to_cacheable_with_home(env, cacheable, workspace_root, conversation_id, None);
 }
 
 // 宿主访问例外：`~/.pointer/AGENTS.md` 读取（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Same as [`push_agents_md_to_cacheable`] with a test `~/.pointer` directory.
 pub fn push_agents_md_to_cacheable_with_home(
+    env: &dyn crate::env::Environment,
     cacheable: &mut Vec<String>,
     workspace_root: &str,
     conversation_id: &str,
@@ -451,16 +487,17 @@ pub fn push_agents_md_to_cacheable_with_home(
         log::info!("agents_md: skip empty workspace conversation_id={conversation_id}");
         None
     } else {
-        workspace_dir_for_agents(conversation_id, raw)
+        workspace_dir_for_agents(env, conversation_id, raw)
     };
 
     let files = discover_agents_md_chain_bounded(
+        env,
         workspace_root.as_deref(),
         pointer_home.as_deref(),
         ancestor_bounds.as_deref(),
     );
     let mut injected = false;
-    match merge_labeled_files(&files) {
+    match merge_labeled_files(env, &files) {
         Ok(content) if content.is_empty() => {}
         Ok(content) => {
             cacheable.push(format_project_context_block(&content));
@@ -484,7 +521,7 @@ pub fn push_agents_md_to_cacheable_with_home(
         workspace_root
             .as_ref()
             .and_then(|p| p.canonicalize().ok())
-            .and_then(|c| find_git_root(&c, ancestor_bounds.as_deref()))
+            .and_then(|c| find_git_root(env, &c, ancestor_bounds.as_deref()))
     };
     let elapsed_ms = started.elapsed().as_millis();
     let labels: Vec<&str> = files.iter().map(|(l, _)| l.as_str()).collect();
@@ -531,7 +568,7 @@ mod tests {
 
         let root_s = root.to_str().expect("utf-8 temp path");
         let mut cacheable = Vec::new();
-        push_agents_md_to_cacheable_with_home(&mut cacheable, root_s, "test", Some(&home));
+        push_agents_md_to_cacheable_with_home(crate::env::process_io().as_ref(), &mut cacheable, root_s, "test", Some(&home));
         assert_eq!(cacheable.len(), 1);
         assert!(cacheable[0].starts_with("# Project Context\n"));
         assert!(cacheable[0].contains("have been loaded and should be followed"));
@@ -551,7 +588,7 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::write(home.join("AGENTS.md"), "global only\n").unwrap();
         let mut cacheable = Vec::new();
-        push_agents_md_to_cacheable_with_home(&mut cacheable, "", "test", Some(&home));
+        push_agents_md_to_cacheable_with_home(crate::env::process_io().as_ref(), &mut cacheable, "", "test", Some(&home));
         assert_eq!(cacheable.len(), 1);
         assert!(cacheable[0].starts_with("# Project Context\n"));
         assert!(cacheable[0].contains("global only"));
@@ -564,7 +601,7 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let root_s = tmp.path().to_str().expect("utf-8 temp path");
         let mut cacheable = Vec::new();
-        push_agents_md_to_cacheable_with_home(&mut cacheable, root_s, "test", Some(&home));
+        push_agents_md_to_cacheable_with_home(crate::env::process_io().as_ref(), &mut cacheable, root_s, "test", Some(&home));
         assert!(cacheable.is_empty());
     }
 
@@ -579,7 +616,7 @@ mod tests {
         fs::write(root.join("AGENTS.md"), "  \n").unwrap();
         let root_s = root.to_str().expect("utf-8 temp path");
         let mut cacheable = Vec::new();
-        push_agents_md_to_cacheable_with_home(&mut cacheable, root_s, "test", Some(&home));
+        push_agents_md_to_cacheable_with_home(crate::env::process_io().as_ref(), &mut cacheable, root_s, "test", Some(&home));
         assert!(cacheable.is_empty());
     }
 
@@ -598,10 +635,10 @@ mod tests {
         fs::write(root.join("AGENTS.md"), "root rules\n").unwrap();
         fs::write(root.join("src/AGENTS.md"), "src rules\n").unwrap();
 
-        let files = discover_agents_md_chain(Some(&root), Some(&home));
+        let files = discover_agents_md_chain(crate::env::process_io().as_ref(), Some(&root), Some(&home));
         let labels: Vec<&str> = files.iter().map(|(l, _)| l.as_str()).collect();
         assert_eq!(labels, vec![GLOBAL_LABEL, WORKSPACE_LABEL]);
-        let merged = merge_labeled_files(&files).unwrap();
+        let merged = merge_labeled_files(crate::env::process_io().as_ref(), &files).unwrap();
         let g = merged.find("global rules").expect("global");
         let r = merged.find("root rules").expect("root");
         assert!(g < r);
@@ -616,7 +653,7 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("AGENTS.md"), "root rules\n").unwrap();
-        let files = discover_agents_md_chain(Some(&root), Some(&home));
+        let files = discover_agents_md_chain(crate::env::process_io().as_ref(), Some(&root), Some(&home));
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, WORKSPACE_LABEL);
     }
@@ -627,7 +664,7 @@ mod tests {
         let home = tmp.path().join("pointer-home");
         fs::create_dir_all(&home).unwrap();
         fs::write(home.join("AGENTS.md"), "once\n").unwrap();
-        let files = discover_agents_md_chain(Some(&home), Some(&home));
+        let files = discover_agents_md_chain(crate::env::process_io().as_ref(), Some(&home), Some(&home));
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, GLOBAL_LABEL);
     }
@@ -648,7 +685,7 @@ mod tests {
         fs::write(web.join("AGENTS.md"), "web rules\n").unwrap();
         fs::write(repo.join("packages/api/AGENTS.md"), "api rules\n").unwrap();
 
-        let files = discover_agents_md_chain(Some(&web), Some(&home));
+        let files = discover_agents_md_chain(crate::env::process_io().as_ref(), Some(&web), Some(&home));
         let labels: Vec<&str> = files.iter().map(|(l, _)| l.as_str()).collect();
         assert_eq!(
             labels,
@@ -659,7 +696,7 @@ mod tests {
                 "packages/web/AGENTS.md",
             ]
         );
-        let merged = merge_labeled_files(&files).unwrap();
+        let merged = merge_labeled_files(crate::env::process_io().as_ref(), &files).unwrap();
         assert!(merged.find("global rules").unwrap() < merged.find("repo rules").unwrap());
         assert!(merged.find("repo rules").unwrap() < merged.find("packages rules").unwrap());
         assert!(merged.find("packages rules").unwrap() < merged.find("web rules").unwrap());
@@ -675,7 +712,7 @@ mod tests {
         fs::write(repo.join(".git"), "gitdir: /tmp/fake.git\n").unwrap();
         fs::write(repo.join("AGENTS.md"), "repo\n").unwrap();
         fs::write(nested.join("AGENTS.md"), "pkg\n").unwrap();
-        let labels: Vec<String> = discover_agents_md_chain(Some(&nested), None)
+        let labels: Vec<String> = discover_agents_md_chain(crate::env::process_io().as_ref(), Some(&nested), None)
             .into_iter()
             .map(|(l, _)| l)
             .collect();
@@ -690,7 +727,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("pointer-home");
         fs::create_dir_all(&home).unwrap();
-        assert!(discover_agents_md_chain(Some(tmp.path()), Some(&home)).is_empty());
+        assert!(discover_agents_md_chain(crate::env::process_io().as_ref(), Some(tmp.path()), Some(&home)).is_empty());
     }
 
     #[test]
@@ -698,7 +735,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         fs::create_dir_all(root.join("AGENTS.md")).unwrap();
-        assert!(discover_agents_md_chain(Some(root), None).is_empty());
+        assert!(discover_agents_md_chain(crate::env::process_io().as_ref(), Some(root), None).is_empty());
     }
 
     #[test]
@@ -713,22 +750,24 @@ mod tests {
         fs::write(workspace.join("AGENTS.md"), "inside\n").unwrap();
 
         let stopped = discover_agents_md_chain_bounded(
+        crate::env::process_io().as_ref(),
             Some(&workspace),
             None,
             Some(std::slice::from_ref(&data)),
         );
-        let stopped_text = merge_labeled_files(&stopped).unwrap();
+        let stopped_text = merge_labeled_files(crate::env::process_io().as_ref(), &stopped).unwrap();
         assert!(stopped_text.contains("inside"));
         assert!(!stopped_text.contains("HOST-LEAK"));
 
         init_git(&data);
         fs::write(data.join("AGENTS.md"), "data rules\n").unwrap();
         let kept = discover_agents_md_chain_bounded(
+        crate::env::process_io().as_ref(),
             Some(&workspace),
             None,
             Some(std::slice::from_ref(&data)),
         );
-        let kept_text = merge_labeled_files(&kept).unwrap();
+        let kept_text = merge_labeled_files(crate::env::process_io().as_ref(), &kept).unwrap();
         assert!(kept_text.contains("data rules"));
         assert!(kept_text.contains("inside"));
         assert!(!kept_text.contains("HOST-LEAK"));
@@ -739,6 +778,6 @@ mod tests {
         if !cfg!(unix) {
             return;
         }
-        assert!(discover_agents_md_chain(Some(Path::new("/")), None).is_empty());
+        assert!(discover_agents_md_chain(crate::env::process_io().as_ref(), Some(Path::new("/")), None).is_empty());
     }
 }

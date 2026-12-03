@@ -30,13 +30,17 @@ pub struct MaintenanceReport {
     pub archived: Vec<String>,
 }
 
-pub fn record_skill_usage(skill_id: &str) {
-    let Ok(mut meta) = load_meta() else {
+/// 记录一次技能使用（写该用户 home 树下的 curator 元数据）。
+///
+/// `env` 由调用方显式给出：技能使用记录属于**那个用户**的树。没有环境就跳过——
+/// 不写宿主 home，也不猜一个用户的树出来。
+pub fn record_skill_usage(env: Option<&dyn crate::env::Environment>, skill_id: &str) {
+    let Ok(mut meta) = load_meta(env) else {
         return;
     };
     meta.skill_usage_ms
         .insert(skill_id.trim().to_string(), now_ms());
-    if let Err(e) = save_meta(&meta) {
+    if let Err(e) = save_meta(env, &meta) {
         log::warn!("curator: record_skill_usage save failed: {e:#}");
     }
 }
@@ -94,20 +98,21 @@ fn maintain_user_library(uid: &str) -> Result<MaintenanceReport> {
     }
     let session = crate::env::SessionEnv::wrap(uid, "", user.io_arc())?;
     let _identity = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+    let env_handle = session.environment();
     let _env = crate::env::EnvironmentGuard::enter(session);
-    maintain_bound_user_library()
+    maintain_bound_user_library(env_handle.as_ref())
 }
 
 /// 当前绑定用户的技能库保洁：根与技能发现 / 导入同一个（`skills/user`）。
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // 技能库在该用户 home 树（UserCtx）下，归档是宿主侧目录搬迁。
-fn maintain_bound_user_library() -> Result<MaintenanceReport> {
-    let root = skills_dir()?;
+fn maintain_bound_user_library(env: &dyn crate::env::Environment) -> Result<MaintenanceReport> {
+    let root = skills_dir(env)?;
     let archive_root = root
         .parent()
         .map(|base| base.join(".archive"))
         .ok_or_else(|| anyhow!("技能库 {} 没有父目录，无法定位归档目录", root.display()))?;
     fs::create_dir_all(&archive_root)?;
-    let mut meta = load_meta()?;
+    let mut meta = load_meta(Some(env))?;
     let now = now_ms();
     let mut report = MaintenanceReport::default();
 
@@ -123,7 +128,7 @@ fn maintain_bound_user_library() -> Result<MaintenanceReport> {
         if name.starts_with('.') {
             continue;
         }
-        if !is_managed_skill_dir(&path) {
+        if !is_managed_skill_dir(env, &path) {
             continue;
         }
         let last_used = meta
@@ -152,7 +157,7 @@ fn maintain_bound_user_library() -> Result<MaintenanceReport> {
     }
 
     meta.last_maintenance_ms = now;
-    save_meta(&meta)?;
+    save_meta(Some(env), &meta)?;
     if !report.stale_marked.is_empty() || !report.archived.is_empty() {
         log::info!(
             "curator: maintenance stale={} archived={}",
@@ -163,21 +168,21 @@ fn maintain_bound_user_library() -> Result<MaintenanceReport> {
     Ok(report)
 }
 
-fn is_managed_skill_dir(dir: &Path) -> bool {
-    super::external::is_skill_package_dir(dir)
+fn is_managed_skill_dir(env: &dyn crate::env::Environment, dir: &Path) -> bool {
+    super::external::is_skill_package_dir(env, dir)
 }
 
 // 宿主访问例外：技能元数据落在用户 home 树（`UserCtx`）的 `.pointer` 下，与技能库同归属。
-fn meta_path() -> Result<PathBuf> {
-    let env = crate::env::current_env()
+fn meta_path(env: Option<&dyn crate::env::Environment>) -> Result<PathBuf> {
+    let env = env
         .ok_or_else(|| anyhow!("技能库元数据需要绑定用户环境（没有环境就不写宿主 home）"))?;
     Ok(env.home_root().join(".pointer").join(CURATOR_META_FILE))
 }
 
 // 宿主访问例外：技能元数据文件在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn load_meta() -> Result<CuratorMeta> {
-    let path = meta_path()?;
+fn load_meta(env: Option<&dyn crate::env::Environment>) -> Result<CuratorMeta> {
+    let path = meta_path(env)?;
     if !path.exists() {
         return Ok(CuratorMeta::default());
     }
@@ -187,8 +192,8 @@ fn load_meta() -> Result<CuratorMeta> {
 
 // 宿主访问例外：技能元数据文件在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn save_meta(meta: &CuratorMeta) -> Result<()> {
-    let path = meta_path()?;
+fn save_meta(env: Option<&dyn crate::env::Environment>, meta: &CuratorMeta) -> Result<()> {
+    let path = meta_path(env)?;
     let tmp = path.with_extension("json.tmp");
     let raw = serde_json::to_string_pretty(meta)?;
     fs::write(&tmp, raw)?;

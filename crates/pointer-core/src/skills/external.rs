@@ -76,11 +76,11 @@ pub fn system_skills_dir() -> Result<PathBuf> {
 ///
 /// With a bound user environment this is `{home}/.pointer/skills/user`.
 /// Without one it falls back to process `~/.pointer/skills` (desktop / tests).
-pub fn skills_dir() -> Result<PathBuf> {
-    if let Some(base) = session_skills_dir() {
+pub fn skills_dir(env: &dyn crate::env::Environment) -> Result<PathBuf> {
+    if let Some(base) = session_skills_dir(env) {
         let dir = base.join("user");
         // guest 路径：容器档位下只有会话环境能建这个目录。
-        crate::env::io_for_path(&dir)?.create_dir_all(&dir)?;
+        env.create_dir_all(&dir)?;
         return Ok(dir);
     }
     pointer_skills_dir()
@@ -103,8 +103,8 @@ pub fn org_skills_dir() -> Result<PathBuf> {
 }
 
 /// Bound-session org skills bucket: `{home_root}/.pointer/skills/org`.
-pub fn session_org_skills_dir() -> Option<PathBuf> {
-    let base = session_skills_dir()?;
+pub fn session_org_skills_dir(env: &dyn crate::env::Environment) -> Option<PathBuf> {
+    let base = session_skills_dir(env)?;
     Some(base.join("org"))
 }
 
@@ -159,17 +159,20 @@ pub fn is_under(path: &Path, root: &Path) -> bool {
 ///
 /// Without a bound session, `SKILL_DIR` falls back to process
 /// [`pointer_skills_dir`] (desktop / tests); `SKILL_USER_DIR` is omitted.
-pub fn apply_skill_dir_env(env: &mut HashMap<String, String>) {
-    if let Some(base) = session_skills_dir() {
+pub fn apply_skill_dir_env(
+    env: &mut HashMap<String, String>,
+    io: &dyn crate::env::Environment,
+) {
+    if let Some(base) = session_skills_dir(io) {
         let org = base.join("org");
         let user = base.join("user");
-        if let Err(err) = crate::env::create_dir_all_in_session(&org) {
+        if let Err(err) = io.create_dir_all(&org) {
             log::debug!(
                 "apply_skill_dir_env: ensure org dir {}: {err:#}",
                 org.display()
             );
         }
-        if let Err(err) = crate::env::create_dir_all_in_session(&user) {
+        if let Err(err) = io.create_dir_all(&user) {
             log::debug!(
                 "apply_skill_dir_env: ensure user dir {}: {err:#}",
                 user.display()
@@ -197,10 +200,10 @@ pub fn apply_skill_dir_env(env: &mut HashMap<String, String>) {
 ///
 /// Without this, CPython tries to write `__pycache__` next to `.py` on :ro mounts
 /// and silently skips the cache. Bound sessions use `{home}/.cache/pycache`.
-pub fn apply_python_cache_env(env: &mut HashMap<String, String>) {
-    let Some(session) = crate::env::current_env() else {
-        return;
-    };
+pub fn apply_python_cache_env(
+    env: &mut HashMap<String, String>,
+    session: &dyn crate::env::Environment,
+) {
     if session.path_map().is_host_passthrough() {
         return;
     }
@@ -218,8 +221,7 @@ pub fn apply_python_cache_env(env: &mut HashMap<String, String>) {
     );
 }
 
-fn session_skills_dir() -> Option<PathBuf> {
-    let env = crate::env::current_env()?;
+fn session_skills_dir(env: &dyn crate::env::Environment) -> Option<PathBuf> {
     if env.path_map().is_host_passthrough() {
         return None;
     }
@@ -275,7 +277,8 @@ fn migrate_system_skills_layout_if_needed() -> Result<()> {
             }
             let path = entry.path;
             let name = entry.name.as_str();
-            if let Ok(hash) = super::provenance::skill_dir_hash(&path) {
+            // 随包系统技能在宿主 app data 下：按宿主口径算哈希，与会话无关。
+            if let Ok(hash) = super::provenance::skill_dir_hash(io.as_ref(), &path) {
                 let _ = super::provenance::upsert_bundled_manifest_entry(&system, name, &hash);
             }
         }
@@ -317,7 +320,7 @@ pub fn sync_bundled_skill_dirs(sources: &[PathBuf]) -> Result<Vec<String>> {
             let target = target_root.join(name);
             let target_io = crate::env::io_for_path(&target)?;
             if target_io.exists(&target) {
-                if let Ok(local_hash) = super::provenance::skill_dir_hash(&target) {
+                if let Ok(local_hash) = super::provenance::skill_dir_hash(target_io.as_ref(), &target) {
                     if let Some(origin) =
                         super::provenance::read_bundled_origin_hash(&target_root, name)
                     {
@@ -334,7 +337,7 @@ pub fn sync_bundled_skill_dirs(sources: &[PathBuf]) -> Result<Vec<String>> {
                 }
             }
             copy_dir_recursive(&source, &target)?;
-            if let Ok(hash) = super::provenance::skill_dir_hash(&target) {
+            if let Ok(hash) = super::provenance::skill_dir_hash(target_io.as_ref(), &target) {
                 super::provenance::upsert_bundled_manifest_entry(&target_root, name, &hash)?;
             }
             installed.push(name.to_string());
@@ -431,28 +434,30 @@ fn copy_dir_recursive(source: &Path, target: &Path) -> Result<()> {
 }
 
 /// Scan the configured external skill roots (env-derived).
-pub fn load_external_skills() -> Result<Vec<SkillDef>> {
-    load_external_skills_from(&skill_roots()?)
+pub fn load_external_skills(env: &dyn crate::env::Environment) -> Result<Vec<SkillDef>> {
+    load_external_skills_from(env, &skill_roots(env)?)
 }
 
 /// Scan an explicit list of roots, in order.
 ///
 /// The env-derived roots live in [`load_external_skills`]; this half is pure, so
 /// a caller (or a test) can point at any directory without touching process env.
-pub fn load_external_skills_from(roots: &[PathBuf]) -> Result<Vec<SkillDef>> {
+pub fn load_external_skills_from(
+    env: &dyn crate::env::Environment,
+    roots: &[PathBuf],
+) -> Result<Vec<SkillDef>> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
     for root in roots {
-        if !crate::env::path_exists_in_session(root) {
+        if !path_exists(env, root) {
             continue;
         }
-        for path in crate::env::list_child_paths_in_session(root)? {
-            if !crate::env::path_is_dir_in_session(&path) || is_ignored_skill_dir(path.file_name())
-            {
+        for path in list_child_paths(env, root)? {
+            if !path_is_dir(env, &path) || is_ignored_skill_dir(path.file_name()) {
                 continue;
             }
-            if let Ok(skill) = load_skill_from_dir(&path) {
+            if let Ok(skill) = load_skill_from_dir(env, &path) {
                 if seen.insert(skill.id.clone()) {
                     out.push(skill);
                 }
@@ -464,15 +469,22 @@ pub fn load_external_skills_from(roots: &[PathBuf]) -> Result<Vec<SkillDef>> {
 }
 
 /// Import from a `.zip` file or a skill directory (single skill dir or parent of many).
-pub fn import_skill_path(source: &Path) -> Result<SkillImportResult> {
-    import_skill_path_to(&skills_dir()?, source)
+pub fn import_skill_path(
+    env: &dyn crate::env::Environment,
+    source: &Path,
+) -> Result<SkillImportResult> {
+    import_skill_path_to(env, &skills_dir(env)?, source)
 }
 
 /// Same as [`import_skill_path`], into an explicit user-library root.
 ///
 /// `root` 可能是 guest 侧用户技能库，也可能是宿主侧企业技能缓存；`source` 是用户给的
 /// 路径（容器档位下是 guest 路径）。两侧各按路径侧选环境。
-pub fn import_skill_path_to(root: &Path, source: &Path) -> Result<SkillImportResult> {
+pub fn import_skill_path_to(
+    env: &dyn crate::env::Environment,
+    root: &Path,
+    source: &Path,
+) -> Result<SkillImportResult> {
     let source_io = crate::env::io_for_path(source)?;
     let meta = source_io
         .metadata(source)
@@ -480,7 +492,7 @@ pub fn import_skill_path_to(root: &Path, source: &Path) -> Result<SkillImportRes
     if meta.is_file {
         return import_skill_zip_file_to(root, source);
     }
-    import_skill_dir_to(root, source)
+    import_skill_dir_to(env, root, source)
 }
 
 fn normalize_zip_entry_path(name: &str) -> String {
@@ -524,12 +536,19 @@ fn zip_entry_relative_to_base(entry: &str, base: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(&entry_norm[prefix.len()..]))
 }
 
-pub fn import_skill_zip(bytes: &[u8]) -> Result<SkillImportResult> {
-    import_skill_zip_to(&skills_dir()?, bytes)
+pub fn import_skill_zip(
+    env: &dyn crate::env::Environment,
+    bytes: &[u8],
+) -> Result<SkillImportResult> {
+    import_skill_zip_to(env, &skills_dir(env)?, bytes)
 }
 
 /// Same as [`import_skill_zip`], into an explicit user-library root.
-pub fn import_skill_zip_to(root: &Path, bytes: &[u8]) -> Result<SkillImportResult> {
+pub fn import_skill_zip_to(
+    env: &dyn crate::env::Environment,
+    root: &Path,
+    bytes: &[u8],
+) -> Result<SkillImportResult> {
     if bytes.len() > MAX_ZIP_SIZE {
         return Err(anyhow!("Skills zip 文件过大，最大支持 20MB"));
     }
@@ -599,7 +618,7 @@ pub fn import_skill_zip_to(root: &Path, bytes: &[u8]) -> Result<SkillImportResul
             extract_skill_dir(&mut archive, &base, &target, target_io.as_ref())?;
             Ok(())
         });
-        match extract_result.and_then(|_| manifest_to_skill(manifest, &target)) {
+        match extract_result.and_then(|_| manifest_to_skill(env, manifest, &target)) {
             Ok(skill) => {
                 super::provenance::mark_agent_created_at(root, &skill.id, Some("zip"));
                 imported.push(skill);
@@ -683,16 +702,21 @@ fn import_skill_zip_file_to(root: &Path, path: &Path) -> Result<SkillImportResul
     let bytes = crate::env::io_for_path(path)?
         .read_file(path)
         .with_context(|| format!("无法读取文件: {}", path.display()))?;
-    import_skill_zip_to(root, &bytes)
+    let io = crate::env::io_for_path(root)?;
+    import_skill_zip_to(io.as_ref(), root, &bytes)
 }
 
-fn import_skill_dir_to(root: &Path, source: &Path) -> Result<SkillImportResult> {
+fn import_skill_dir_to(
+    env: &dyn crate::env::Environment,
+    root: &Path,
+    source: &Path,
+) -> Result<SkillImportResult> {
     let mut imported = Vec::new();
     let mut skipped = Vec::new();
     let mut seen = HashSet::new();
 
     let source_io = crate::env::io_for_path(source)?;
-    for skill_dir in discover_skill_dirs(source) {
+    for skill_dir in discover_skill_dirs(env, source) {
         let key = source_io
             .canonicalize(&skill_dir)
             .unwrap_or_else(|_| skill_dir.clone())
@@ -701,7 +725,7 @@ fn import_skill_dir_to(root: &Path, source: &Path) -> Result<SkillImportResult> 
         if !seen.insert(key) {
             continue;
         }
-        match install_skill_dir_to(root, &skill_dir) {
+        match install_skill_dir_to(env, root, &skill_dir) {
             Ok(skill) => imported.push(skill),
             Err(err) => skipped.push(format!("{}: {err}", skill_dir.display())),
         }
@@ -716,9 +740,9 @@ fn import_skill_dir_to(root: &Path, source: &Path) -> Result<SkillImportResult> 
 }
 
 /// 扫描导入源里的技能目录（`root` 是用户给的路径，容器档位下是 guest 路径）。
-fn discover_skill_dirs(root: &Path) -> Vec<PathBuf> {
+fn discover_skill_dirs(env: &dyn crate::env::Environment, root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if manifest_path_in_dir(root).is_some() {
+    if manifest_path_in_dir(env, root).is_some() {
         out.push(root.to_path_buf());
         return out;
     }
@@ -749,29 +773,41 @@ fn discover_skill_dirs(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-pub fn discover_skill_dirs_in(root: &Path) -> Vec<PathBuf> {
-    discover_skill_dirs(root)
+pub fn discover_skill_dirs_in(env: &dyn crate::env::Environment, root: &Path) -> Vec<PathBuf> {
+    discover_skill_dirs(env, root)
 }
 
-pub fn install_skill_dir(source: &Path) -> Result<SkillDef> {
-    install_skill_dir_internal(&skills_dir()?, source, None)
+pub fn install_skill_dir(
+    env: &dyn crate::env::Environment,
+    source: &Path,
+) -> Result<SkillDef> {
+    install_skill_dir_internal(env, &skills_dir(env)?, source, None)
 }
 
-pub fn install_skill_dir_with_provenance(source: &Path, imported_from: &str) -> Result<SkillDef> {
-    install_skill_dir_internal(&skills_dir()?, source, Some(imported_from))
+pub fn install_skill_dir_with_provenance(
+    env: &dyn crate::env::Environment,
+    source: &Path,
+    imported_from: &str,
+) -> Result<SkillDef> {
+    install_skill_dir_internal(env, &skills_dir(env)?, source, Some(imported_from))
 }
 
 /// Install into an explicit user-library root (no env read).
-pub fn install_skill_dir_to(root: &Path, source: &Path) -> Result<SkillDef> {
-    install_skill_dir_internal(root, source, None)
+pub fn install_skill_dir_to(
+    env: &dyn crate::env::Environment,
+    root: &Path,
+    source: &Path,
+) -> Result<SkillDef> {
+    install_skill_dir_internal(env, root, source, None)
 }
 
 fn install_skill_dir_internal(
+    env: &dyn crate::env::Environment,
     root: &Path,
     source: &Path,
     imported_from: Option<&str>,
 ) -> Result<SkillDef> {
-    let preview = load_skill_from_dir(source)?;
+    let preview = load_skill_from_dir(env, source)?;
     let target = root.join(&preview.id);
     let source_io = crate::env::io_for_path(source)?;
     let target_io = crate::env::io_for_path(&target)?;
@@ -787,7 +823,7 @@ fn install_skill_dir_internal(
                 "skill_import: path already installed at {}",
                 target.display()
             );
-            return load_skill_from_dir(&target);
+            return load_skill_from_dir(env, &target);
         }
     }
     super::runtime_dirs::with_preserved_skill_runtime_dirs(&target, || {
@@ -798,7 +834,7 @@ fn install_skill_dir_internal(
         copy_dir_all(source, &target)?;
         Ok(())
     })?;
-    let skill = load_skill_from_dir(&target)?;
+    let skill = load_skill_from_dir(env, &target)?;
     super::provenance::mark_agent_created_at(root, &skill.id, imported_from);
     Ok(skill)
 }
@@ -851,25 +887,19 @@ fn is_zip_file(path: &Path) -> bool {
 /// `org` / `system` are shared trees (Docker `:ro` overlay, or host symlink to
 /// `{app_data}/org-skills` / `{app_data}/skills`). LocalEnv PathMap includes
 /// those shared roots so discovery sees the same content for every user.
-pub(crate) fn skill_roots() -> Result<Vec<PathBuf>> {
-    let Some(guest) = session_skills_dir() else {
+pub(crate) fn skill_roots(env: &dyn crate::env::Environment) -> Result<Vec<PathBuf>> {
+    let Some(base) = session_skills_dir(env) else {
         log::info!("skill_roots: no user environment, skipping process-home skill libraries");
         return Ok(Vec::new());
     };
-    let Some(env) = crate::env::current_env() else {
-        log::warn!("skill_roots: session skills path disappeared before mapping");
-        return Err(anyhow!("技能目录缺少当前用户的执行环境"));
-    };
-    let _ = env;
-    let base = guest;
     let mut roots = Vec::new();
     for name in ["user", "org", "system"] {
         let dir = base.join(name);
-        if crate::env::path_is_dir_in_session(&dir) {
+        if path_is_dir(env, &dir) {
             roots.push(dir);
         }
     }
-    if roots.is_empty() && crate::env::path_is_dir_in_session(&base) {
+    if roots.is_empty() && path_is_dir(env, &base) {
         roots.push(base.clone());
     }
     Ok(roots)
@@ -886,21 +916,25 @@ pub fn is_ignored_skill_dir(name: Option<&std::ffi::OsStr>) -> bool {
     name.eq_ignore_ascii_case("skills-cursor") || name.eq_ignore_ascii_case(".archive")
 }
 
-pub fn load_skill_from_dir(dir: &Path) -> Result<SkillDef> {
+pub fn load_skill_from_dir(env: &dyn crate::env::Environment, dir: &Path) -> Result<SkillDef> {
     let manifest_path =
-        manifest_path_in_dir(dir).ok_or_else(|| anyhow!("未找到 SKILL.md 或 skill.md"))?;
+        manifest_path_in_dir(env, dir).ok_or_else(|| anyhow!("未找到 SKILL.md 或 skill.md"))?;
 
-    let raw = crate::env::read_text_in_session(&manifest_path)?;
+    let raw = env.read_to_string(&manifest_path)?;
     let manifest = parse_skill_md(&raw)?;
-    manifest_to_skill(manifest, dir)
+    manifest_to_skill(env, manifest, dir)
 }
 
-fn manifest_to_skill(manifest: SkillManifest, dir: &Path) -> Result<SkillDef> {
+fn manifest_to_skill(
+    env: &dyn crate::env::Environment,
+    manifest: SkillManifest,
+    dir: &Path,
+) -> Result<SkillDef> {
     validate_manifest(&manifest)?;
 
     let id = manifest.name.clone();
     let provenance = super::provenance::resolve_provenance_for_path(&id, dir);
-    let mutable = super::provenance::is_mutable(&id, dir);
+    let mutable = super::provenance::is_mutable(env, &id, dir);
     let default_enabled = super::org_sync::is_default_on(&id);
     Ok(SkillDef {
         id,
@@ -924,17 +958,18 @@ fn manifest_to_skill(manifest: SkillManifest, dir: &Path) -> Result<SkillDef> {
 
 /// Read skill name + markdown body from disk (no registry cache).
 /// Used by `skill_read` so edits to `SKILL.md` take effect immediately.
-pub fn read_skill_instructions_from_dir(dir: &Path) -> Result<(String, String)> {
-    let manifest_path = match manifest_path_in_dir(dir) {
+pub fn read_skill_instructions_from_dir(
+    env: &dyn crate::env::Environment,
+    dir: &Path,
+) -> Result<(String, String)> {
+    let manifest_path = match manifest_path_in_dir(env, dir) {
         Some(path) => path,
         None => {
-            // 没有会话环境时先报真正的原因，不要报成「未找到 SKILL.md」——
-            // 沙箱档位下 `dir` 是 guest 路径，宿主上本来就看不到它。
-            crate::env::session_io(dir, "读取 Skill 说明")?;
             return Err(anyhow!("未找到 SKILL.md 或 skill.md"));
         }
     };
-    let raw = crate::env::read_text_in_session(&manifest_path)
+    let raw = env
+        .read_to_string(&manifest_path)
         .with_context(|| format!("无法读取 {}", manifest_path.display()))?;
     let manifest = parse_skill_md(&raw)?;
     validate_manifest(&manifest)?;
@@ -1114,27 +1149,56 @@ fn validate_skill_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn is_skill_package_dir(dir: &Path) -> bool {
-    manifest_path_in_dir(dir).is_some()
+pub fn is_skill_package_dir(env: &dyn crate::env::Environment, dir: &Path) -> bool {
+    manifest_path_in_dir(env, dir).is_some()
 }
 
-pub fn manifest_path_in_dir(dir: &Path) -> Option<PathBuf> {
+pub fn manifest_path_in_dir(
+    env: &dyn crate::env::Environment,
+    dir: &Path,
+) -> Option<PathBuf> {
     for name in ["SKILL.md", "skill.md"] {
         let path = dir.join(name);
-        if crate::env::path_is_file_in_session(&path) {
+        if path_is_file(env, &path) {
             return Some(path);
         }
     }
-    crate::env::list_child_paths_in_session(dir)
-        .ok()
-        .and_then(|entries| {
-            for path in entries {
-                if crate::env::path_is_file_in_session(&path) && is_manifest_file(&path) {
-                    return Some(path);
-                }
+    list_child_paths(env, dir).ok().and_then(|entries| {
+        for path in entries {
+            if path_is_file(env, &path) && is_manifest_file(&path) {
+                return Some(path);
             }
-            None
-        })
+        }
+        None
+    })
+}
+
+/// 会话口径的「路径是否存在 / 是文件 / 是目录 / 列子项」。
+///
+/// 全部经调用方给的 `env`：不再按线程绑定或部署档位猜，也不回落宿主。
+pub(crate) fn path_exists(env: &dyn crate::env::Environment, path: &Path) -> bool {
+    env.exists(path)
+}
+
+pub(crate) fn path_is_dir(env: &dyn crate::env::Environment, path: &Path) -> bool {
+    env.metadata(path).map(|m| m.is_dir).unwrap_or(false)
+}
+
+pub(crate) fn path_is_file(env: &dyn crate::env::Environment, path: &Path) -> bool {
+    env.metadata(path).map(|m| m.is_file).unwrap_or(false)
+}
+
+pub(crate) fn list_child_paths(
+    env: &dyn crate::env::Environment,
+    path: &Path,
+) -> Result<Vec<PathBuf>> {
+    let mut out: Vec<PathBuf> = env
+        .list_dir(path)?
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect();
+    out.sort();
+    Ok(out)
 }
 
 fn is_manifest_file(path: &Path) -> bool {
@@ -1329,7 +1393,7 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = load_external_skills_from(&[skills_root.clone()]).unwrap();
+        let loaded = load_external_skills_from(crate::env::process_io().as_ref(), &[skills_root.clone()]).unwrap();
         let skill = loaded
             .iter()
             .find(|s| s.id == "agents-demo")
@@ -1338,12 +1402,12 @@ mod tests {
 
         // A directory without SKILL.md is skipped, not an error.
         fs::create_dir_all(skills_root.join("not-a-skill")).unwrap();
-        let loaded = load_external_skills_from(&[skills_root.clone()]).unwrap();
+        let loaded = load_external_skills_from(crate::env::process_io().as_ref(), &[skills_root.clone()]).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, "agents-demo");
 
         // Missing roots are skipped, not errors.
-        assert!(load_external_skills_from(&[tmp.path().join("nope")])
+        assert!(load_external_skills_from(crate::env::process_io().as_ref(), &[tmp.path().join("nope")])
             .unwrap()
             .is_empty());
     }
@@ -1421,7 +1485,7 @@ mod tests {
             ],
         );
         let (_tmp, root) = temp_library();
-        let result = import_skill_zip_to(&root, &zip_bytes).expect("import zip");
+        let result = import_skill_zip_to(crate::env::process_io().as_ref(), &root, &zip_bytes).expect("import zip");
         let target = root.join("zip-pack");
         assert_eq!(result.imported.len(), 1);
         assert_eq!(result.imported[0].id, "zip-pack");
@@ -1441,7 +1505,7 @@ mod tests {
         let (env, user) = crate::test_support::bind_user_home("skill-import-session", home.path());
         let zip_bytes = zip_skill_bytes("session-pack", "Body", &[("note.txt", b"hi")]);
 
-        let result = import_skill_zip(&zip_bytes).expect("import into session library");
+        let result = import_skill_zip(crate::env::require_env().expect("bound session").as_ref(), &zip_bytes).expect("import into session library");
         assert_eq!(result.imported.len(), 1, "{:?}", result.skipped);
 
         let target = home.path().join(".pointer/skills/user/session-pack");
@@ -1449,12 +1513,12 @@ mod tests {
         assert!(target.join("note.txt").is_file(), "{}", target.display());
 
         // 发现链读同一份：容器档位下「导入成功但技能不出现」就是这两步不同源。
-        let roots = skill_roots().expect("skill roots");
+        let roots = skill_roots(crate::env::require_env().expect("bound session").as_ref()).expect("skill roots");
         assert!(
             roots.iter().any(|root| root.ends_with(".pointer/skills/user")),
             "roots: {roots:?}"
         );
-        let found = load_external_skills_from(&roots).expect("scan session library");
+        let found = load_external_skills_from(crate::env::require_env().expect("bound session").as_ref(), &roots).expect("scan session library");
         assert!(
             found.iter().any(|skill| skill.id == "session-pack"),
             "found: {:?}",
@@ -1469,8 +1533,8 @@ mod tests {
         let first = zip_skill_bytes("zip-pack", "v1", &[("note.txt", b"old")]);
         let second = zip_skill_bytes("zip-pack", "v2", &[("note.txt", b"new")]);
         let (_tmp, root) = temp_library();
-        let first_result = import_skill_zip_to(&root, &first).expect("first import");
-        let second_result = import_skill_zip_to(&root, &second).expect("re-import");
+        let first_result = import_skill_zip_to(crate::env::process_io().as_ref(), &root, &first).expect("first import");
+        let second_result = import_skill_zip_to(crate::env::process_io().as_ref(), &root, &second).expect("re-import");
         let note = fs::read_to_string(root.join("zip-pack/note.txt")).expect("replaced file");
         assert_eq!(first_result.imported.len(), 1);
         assert!(first_result.skipped.is_empty());
@@ -1494,7 +1558,7 @@ mod tests {
             "---\nname: direct-pack\ndescription: Already on disk.\n---\nBody\n",
         )
         .unwrap();
-        let result = import_skill_path_to(&root, &dir).expect("import existing library dir");
+        let result = import_skill_path_to(crate::env::process_io().as_ref(), &root, &dir).expect("import existing library dir");
         assert_eq!(result.imported.len(), 1);
         assert_eq!(result.imported[0].id, "direct-pack");
         assert!(
@@ -1521,7 +1585,7 @@ mod tests {
             )
             .unwrap();
         }
-        let skill = load_skill_from_dir(&skill_dir).expect("load fat skill");
+        let skill = load_skill_from_dir(crate::env::process_io().as_ref(), &skill_dir).expect("load fat skill");
         assert_eq!(skill.id, "fat-skill");
         assert!(
             skill.resource_files.is_empty(),

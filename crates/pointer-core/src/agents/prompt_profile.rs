@@ -159,6 +159,7 @@ mod tests {
         AgentOrchestrator::build_plan(
             &agents,
             &skills,
+            crate::env::process_io().as_ref(),
             &tools,
             &[],
             &std::collections::HashMap::new(),

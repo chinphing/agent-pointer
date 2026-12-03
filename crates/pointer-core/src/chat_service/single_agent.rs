@@ -487,6 +487,7 @@ pub(super) async fn run_single_agent_loop(
                 lead_instance_id.clone(),
                 &agent_trace,
                 state.as_ref(),
+                crate::env::session_env::env_for_conversation(conversation_id).as_deref(),
             );
         // Never copy prior-round `tool_raw_output` onto this message: it is
         // ephemeral/debug-only and must not accumulate across the agent loop.
@@ -610,6 +611,7 @@ pub(super) async fn run_single_agent_loop(
                         agent_plan,
                         lead_instance_id,
                         state.as_ref(),
+                        crate::env::session_env::env_for_conversation(conversation_id).as_deref(),
                     );
                 super::single_agent_post_stream::commit_assistant_turn(
                     &stream,

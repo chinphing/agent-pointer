@@ -756,7 +756,10 @@ pub fn import_skill_zip(
 #[tauri::command]
 pub fn probe_external_skills(
 ) -> Result<pointer_core::skills::external_probe::ExternalSkillsProbeResult, String> {
-    pointer_core::skills::external_probe::probe_external_skill_sources().map_err(|e| e.to_string())
+    pointer_core::skills::external_probe::probe_external_skill_sources(
+        pointer_core::env::process_io().as_ref(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -766,9 +769,16 @@ pub fn import_external_skills(
 ) -> Result<SkillImportResult, String> {
     // 入口显式解析操作者：导入与刷新都落在**当前操作者**的技能目录，不落到匿名桶。
     let _operator = crate::platform_auth_gate::enter_operator(state.inner());
-    let result = pointer_core::skills::external_probe::import_external_skills(&source_ids)
+    let host = pointer_core::env::process_io();
+    let result = pointer_core::skills::external_probe::import_external_skills(
+        host.as_ref(),
+        &source_ids,
+    )
         .map_err(|e| e.to_string())?;
-    state.skills().reload_meta().map_err(|e| e.to_string())?;
+    state
+        .skills()
+        .reload_meta(Some(host.as_ref()))
+        .map_err(|e| e.to_string())?;
     Ok(result)
 }
 
@@ -854,8 +864,9 @@ pub async fn install_org_plugin(
     install_package(state.platform_auth.as_ref(), PackageKind::Plugin, &slug)
         .await
         .map_err(|e| e.to_string())?;
-    state.plugins.scan().map_err(|e| e.to_string())?;
-    state.apply_plugins();
+    let (env, _user_env) = state.settings_user_env().map_err(|e| e.to_string())?;
+    state.plugins.scan_bound().map_err(|e| e.to_string())?;
+    state.apply_plugins(Some(&env));
     Ok(())
 }
 

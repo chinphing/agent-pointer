@@ -49,10 +49,13 @@ struct UsageStore {
     skills: HashMap<String, UsageRecord>,
 }
 
-pub fn skill_dir_hash(skill_dir: &Path) -> Result<String> {
-    let manifest = manifest_path_in_dir(skill_dir)
+pub fn skill_dir_hash(
+    env: &dyn crate::env::Environment,
+    skill_dir: &Path,
+) -> Result<String> {
+    let manifest = manifest_path_in_dir(env, skill_dir)
         .ok_or_else(|| anyhow!("missing SKILL.md in {}", skill_dir.display()))?;
-    let bytes = crate::env::io_for_path(&manifest)?.read_file(&manifest)?;
+    let bytes = env.read_file(&manifest)?;
     let digest = Sha256::digest(bytes);
     Ok(format!("{:x}", digest))
 }
@@ -150,10 +153,10 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn usage_path() -> Result<PathBuf> {
-    // 使用记录跟着**用户技能库**走：导入写的是 `skills_dir()`，读也必须读同一份，
+fn usage_path(env: &dyn crate::env::Environment) -> Result<PathBuf> {
+    // 使用记录跟着**用户技能库**走：导入写的是 `skills_dir(env)`，读也必须读同一份，
     // 否则容器 / 多用户档位下用户 pin 与 agent-created 标记永远读不到。
-    Ok(super::external::skills_dir()?.join(USAGE_JSON))
+    Ok(super::external::skills_dir(env)?.join(USAGE_JSON))
 }
 
 /// Usage store for an explicit skills root — the same directory imports write
@@ -162,8 +165,8 @@ fn usage_path_at(root: &Path) -> PathBuf {
     root.join(USAGE_JSON)
 }
 
-fn load_usage() -> UsageStore {
-    let Ok(path) = usage_path() else {
+fn load_usage(env: &dyn crate::env::Environment) -> UsageStore {
+    let Ok(path) = usage_path(env) else {
         return UsageStore::default();
     };
     load_usage_at_path(&path)
@@ -182,8 +185,8 @@ fn load_usage_at_path(path: &Path) -> UsageStore {
         .unwrap_or_default()
 }
 
-fn save_usage(store: &UsageStore) -> Result<()> {
-    save_usage_at_path(&usage_path()?, store)
+fn save_usage(env: &dyn crate::env::Environment, store: &UsageStore) -> Result<()> {
+    save_usage_at_path(&usage_path(env)?, store)
 }
 
 fn save_usage_at_path(path: &Path, store: &UsageStore) -> Result<()> {
@@ -197,12 +200,16 @@ fn save_usage_at_path(path: &Path, store: &UsageStore) -> Result<()> {
     Ok(())
 }
 
-pub fn mark_agent_created(skill_id: &str, imported_from: Option<&str>) {
-    let Ok(mut store) = (|| -> Result<UsageStore> { Ok(load_usage()) })() else {
+pub fn mark_agent_created(
+    env: &dyn crate::env::Environment,
+    skill_id: &str,
+    imported_from: Option<&str>,
+) {
+    let Ok(mut store) = (|| -> Result<UsageStore> { Ok(load_usage(env)) })() else {
         return;
     };
     mark_in_store(&mut store, skill_id, imported_from);
-    if let Err(e) = save_usage(&store) {
+    if let Err(e) = save_usage(env, &store) {
         log::warn!("provenance: save usage failed for {skill_id}: {e:#}");
     }
 }
@@ -254,8 +261,11 @@ pub fn remove_manifest_entry(root: &Path, skill_id: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn is_pinned(skill_id: &str) -> bool {
-    load_usage().skills.get(skill_id).is_some_and(|r| r.pinned)
+pub fn is_pinned(env: &dyn crate::env::Environment, skill_id: &str) -> bool {
+    load_usage(env)
+        .skills
+        .get(skill_id)
+        .is_some_and(|r| r.pinned)
 }
 
 pub fn is_system_bundled(skill_id: &str) -> bool {
@@ -265,16 +275,16 @@ pub fn is_system_bundled(skill_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn is_agent_created(skill_id: &str) -> bool {
+pub fn is_agent_created(env: &dyn crate::env::Environment, skill_id: &str) -> bool {
     if is_system_bundled(skill_id) {
         return false;
     }
-    let usage = load_usage();
+    let usage = load_usage(env);
     if usage.skills.get(skill_id).is_some_and(|r| r.agent_created) {
         return true;
     }
     // Under user dir and not in bundled manifest => treat as user/agent skill.
-    let Ok(root) = super::external::skills_dir() else {
+    let Ok(root) = super::external::skills_dir(env) else {
         return false;
     };
     let dir = root.join(skill_id);
@@ -284,8 +294,8 @@ pub fn is_agent_created(skill_id: &str) -> bool {
         .is_some_and(|meta| meta.is_dir)
 }
 
-pub fn is_curation_eligible(skill_id: &str) -> bool {
-    is_agent_created(skill_id) && !is_pinned(skill_id)
+pub fn is_curation_eligible(env: &dyn crate::env::Environment, skill_id: &str) -> bool {
+    is_agent_created(env, skill_id) && !is_pinned(env, skill_id)
 }
 
 pub fn resolve_provenance_for_path(skill_id: &str, skill_dir: &Path) -> SkillProvenanceKind {
@@ -302,12 +312,16 @@ pub fn resolve_provenance_for_path(skill_id: &str, skill_dir: &Path) -> SkillPro
     SkillProvenanceKind::User
 }
 
-pub fn is_mutable(skill_id: &str, skill_dir: &Path) -> bool {
+pub fn is_mutable(
+    env: &dyn crate::env::Environment,
+    skill_id: &str,
+    skill_dir: &Path,
+) -> bool {
     match resolve_provenance_for_path(skill_id, skill_dir) {
         SkillProvenanceKind::System
         | SkillProvenanceKind::External
         | SkillProvenanceKind::Org => false,
-        SkillProvenanceKind::User => !is_pinned(skill_id),
+        SkillProvenanceKind::User => !is_pinned(env, skill_id),
     }
 }
 
@@ -329,11 +343,12 @@ pub fn mark_external_import_prompt_done() -> Result<()> {
 }
 
 pub fn sync_bundled_entry_if_unchanged(
+    env: &dyn crate::env::Environment,
     root: &Path,
     skill_id: &str,
     skill_dir: &Path,
 ) -> Result<bool> {
-    let hash = skill_dir_hash(skill_dir)?;
+    let hash = skill_dir_hash(env, skill_dir)?;
     if let Some(origin) = read_bundled_origin_hash(root, skill_id) {
         if origin != hash {
             log::info!("bundled skill user-modified, skip sync: {skill_id}");
@@ -375,10 +390,10 @@ mod tests {
         let home = tempfile::TempDir::new().unwrap();
         let (env, user) =
             crate::test_support::bind_user_home("provenance-session-user", home.path());
-        mark_agent_created("session-usage-skill", Some("zip"));
+        mark_agent_created(crate::env::require_env().expect("bound session").as_ref(), "session-usage-skill", Some("zip"));
         let usage = home.path().join(".pointer/skills/user/.usage.json");
         assert!(usage.is_file(), "{}", usage.display());
-        assert!(is_agent_created("session-usage-skill"));
+        assert!(is_agent_created(crate::env::require_env().expect("bound session").as_ref(), "session-usage-skill"));
         drop(env);
         drop(user);
     }

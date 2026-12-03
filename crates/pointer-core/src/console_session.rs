@@ -523,6 +523,7 @@ fn spawn_console_session(
     // 宿主沿用用户环境；沙箱只带 Pointer 会话键 / terminalEnvOverrides，避免把宿主 PATH 带进去。
     if env.kind() == crate::env::EnvKind::Local {
         spec.env = crate::dotenv::build_terminal_child_environment_for(
+            Some(env.as_ref()),
             &[],
             Some(session_user_id),
         )
@@ -530,7 +531,7 @@ fn spawn_console_session(
         .collect();
     } else {
         for (k, v) in
-            crate::dotenv::sandbox_terminal_env_overlays(&[], Some(session_user_id))
+            crate::dotenv::sandbox_terminal_env_overlays(Some(env.as_ref()), &[], Some(session_user_id))
         {
             spec.env.push((k, v));
         }

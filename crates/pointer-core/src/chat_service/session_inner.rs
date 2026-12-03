@@ -363,6 +363,7 @@ async fn run_chat_turn(
         &session_user_id,
         std::path::PathBuf::from(&effective_workspace),
     )?;
+    let turn_env = turn_session.environment();
     let turn_snapshot = crate::env::session_snapshot::SessionSnapshot::new(
         conversation_id,
         session_user_id.clone(),
@@ -378,13 +379,13 @@ async fn run_chat_turn(
     let session_skills = state.skills_for(&session_user_id);
     let session_agents = state.agents_for(&session_user_id);
     // 按会话归属重载：环境必须属于本回合用户，否则显式失败（不再静默保留旧列表）。
-    if let Err(error) = session_skills.reload_meta_for(&session_user_id) {
+    if let Err(error) = session_skills.reload_meta_for(&session_user_id, turn_env.as_ref()) {
         log::warn!("skill_registry: reload for user={session_user_id} failed: {error:#}");
     }
-    if let Err(error) = session_agents.reload_external() {
+    if let Err(error) = session_agents.reload_external(Some(turn_env.as_ref())) {
         log::warn!("agent_registry: reload for user={session_user_id} failed: {error:#}");
     }
-    if let Err(error) = state.plugins.scan() {
+    if let Err(error) = state.plugins.scan_bound() {
         log::warn!("plugins: scan for user={session_user_id} failed: {error:#}");
     }
     // 这里**不要**再进 `ConversationWorkspaceGuard` / `SessionWorkDirGuard` /
@@ -496,6 +497,7 @@ async fn run_chat_turn(
     let agent_plan = AgentOrchestrator::build_plan(
         &session_agents,
         &session_skills,
+        turn_env.as_ref(),
         &state.tools,
         &[],
         &req.agent_skill_overrides,

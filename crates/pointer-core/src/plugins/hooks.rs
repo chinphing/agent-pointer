@@ -110,9 +110,13 @@ fn default_matcher() -> String {
 /// 插件在会话环境里（容器 home / 工作区）。以前一律用宿主 `is_file()`，容器里恒
 /// false → 返回 `Ok(None)` → **钩子静默不注册**（PreToolUse 拦截失效且没有日志）。
 pub(crate) fn parse_hooks_file(
+    env: &dyn crate::env::Environment,
     plugin_dir: &Path,
     scope: crate::plugins::PluginScope,
 ) -> Result<Option<HooksDecl>> {
+    if env.is_denied() {
+        anyhow::bail!("插件钩子读取需要当前用户的执行环境（环境未绑定）");
+    }
     let hooks_path = plugin_dir.join(HOOKS_FILE);
     let raw = if scope == crate::plugins::PluginScope::Server {
         if !hooks_path.is_file() {
@@ -121,12 +125,11 @@ pub(crate) fn parse_hooks_file(
         std::fs::read_to_string(&hooks_path)
             .map_err(|e| anyhow!("读取 {} 失败: {e}", hooks_path.display()))?
     } else {
-        // 没有会话环境时报「没有会话环境」，不再把它伪装成「没有 hooks.json」。
-        let io = crate::env::session_io(&hooks_path, "读取插件钩子")?;
-        if !io.is_file(&hooks_path) {
+        // 用户树里的 hooks 清单：一律走调用方给的会话环境。
+        if !env.metadata(&hooks_path).map(|m| m.is_file).unwrap_or(false) {
             return Ok(None);
         }
-        crate::env::read_text_in_session(&hooks_path)
+        env.read_to_string(&hooks_path)
             .map_err(|e| anyhow!("读取 {} 失败: {e}", hooks_path.display()))?
     };
     let parsed: HooksFile = serde_json::from_str(&raw)
@@ -155,7 +158,9 @@ pub(crate) fn post_user_login_entries(
         );
         return Ok(Vec::new());
     }
-    let Some(decl) = parse_hooks_file(plugin_dir, scope)? else {
+    // 登录发生在任何用户会话绑定之前：服务端作用域插件在宿主安装目录。
+    let host = crate::env::process_io();
+    let Some(decl) = parse_hooks_file(host.as_ref(), plugin_dir, scope)? else {
         return Ok(Vec::new());
     };
     Ok(decl.post_user_login().to_vec())
@@ -163,8 +168,12 @@ pub(crate) fn post_user_login_entries(
 
 /// 注册插件 hooks（激活时调用）。无 `hooks/hooks.json` 时静默跳过；
 /// 重复注册按 override_key 替换（幂等）。
-pub fn register_plugin_hooks(hook_registry: &HookRegistry, record: &PluginRecord) -> Result<()> {
-    let Some(parsed) = parse_hooks_file(&record.dir, record.scope)? else {
+pub fn register_plugin_hooks(
+    env: &dyn crate::env::Environment,
+    hook_registry: &HookRegistry,
+    record: &PluginRecord,
+) -> Result<()> {
+    let Some(parsed) = parse_hooks_file(env, &record.dir, record.scope)? else {
         return Ok(());
     };
     let n_pre = parsed.PreToolUse.len();
@@ -1044,7 +1053,7 @@ path = "hooks/"
         let record = reg.get("com.example.hooks").unwrap();
 
         let hook_registry = HookRegistry::new();
-        register_plugin_hooks(&hook_registry, &record).unwrap();
+        register_plugin_hooks(crate::env::process_io().as_ref(), &hook_registry, &record).unwrap();
         let state = crate::chat_service::AppState::new();
         let ctx = PreToolCallContext {
             run_id: "r1",
@@ -1182,7 +1191,7 @@ path = "hooks/"
         let record = reg.get("com.example.hooks").unwrap();
 
         let hook_registry = HookRegistry::new();
-        register_plugin_hooks(&hook_registry, &record).unwrap();
+        register_plugin_hooks(crate::env::process_io().as_ref(), &hook_registry, &record).unwrap();
 
         // SessionStart → on_run_started 槽位；SessionEnd → finished/failed/cancelled 三槽位
         assert_eq!(
@@ -1203,7 +1212,7 @@ path = "hooks/"
         );
 
         // 重新注册后，unregister_plugin_hooks 应全部移除
-        register_plugin_hooks(&hook_registry, &record).unwrap();
+        register_plugin_hooks(crate::env::process_io().as_ref(), &hook_registry, &record).unwrap();
         unregister_plugin_hooks(&hook_registry, "com.example.hooks");
         assert_eq!(
             hook_registry.remove_on_run_started_by_prefix("plugin:com.example.hooks:hooks:start"),
@@ -1281,7 +1290,7 @@ path = "hooks/"
         let record = reg.get("com.example.hooks").unwrap();
 
         let hook_registry = HookRegistry::new();
-        register_plugin_hooks(&hook_registry, &record).unwrap();
+        register_plugin_hooks(crate::env::process_io().as_ref(), &hook_registry, &record).unwrap();
 
         let state = Arc::new(crate::chat_service::AppState::new());
         let start_ctx = RunStartedContext {

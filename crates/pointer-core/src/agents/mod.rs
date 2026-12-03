@@ -588,8 +588,8 @@ impl AgentRegistry {
     ///
     /// Builtins and plugin-provided agents are preserved. Without a bound env,
     /// skip so boot-time reloads do not clear another user's catalog.
-    pub fn reload_external(&self) -> Result<usize> {
-        if crate::env::current_env().is_none() {
+    pub fn reload_external(&self, env: Option<&dyn crate::env::Environment>) -> Result<usize> {
+        if env.is_none() {
             let kept = self
                 .inner
                 .read()
@@ -601,7 +601,7 @@ impl AgentRegistry {
             );
             return Ok(kept);
         }
-        let agents = load_external_agents()?;
+        let agents = load_external_agents(env.expect("checked above"))?;
         let count = agents.len();
         {
             let mut g = self.inner.write();
@@ -743,6 +743,7 @@ impl AgentOrchestrator {
     pub fn build_plan(
         agents: &AgentRegistry,
         skills: &SkillRegistry,
+        env: &dyn crate::env::Environment,
         tools: &ToolRegistry,
         enabled_skill_ids: &[String],
         agent_skill_overrides: &HashMap<String, Vec<String>>,
@@ -775,7 +776,8 @@ impl AgentOrchestrator {
             }
         }
         let session_skill_ids = resolve_skill_ids(&agent, enabled_skill_ids, agent_skill_overrides);
-        let (skill_prompts, session_tools) = skills.progressive_context(&session_skill_ids);
+        let (skill_prompts, session_tools) =
+            skills.progressive_context(env, &session_skill_ids);
         let allowed_tool_names = resolve_tools(&agent.access_policy, &session_tools, tools);
         let lead_prompt = agents.get(&agent.id).map(|a| a.system_prompt());
         let mut system_prompts = vec![agent_prompt(&agent, lead_prompt)];
@@ -862,25 +864,27 @@ fn load_builtin_agent(id: &str, raw: &str, communication: &str) -> Result<BaseAg
         "explore" => explore::composed_system_body(),
         _ => manifest.body,
     };
-    let mut agent = manifest_to_agent(manifest, None, communication)?;
+    // 内置 agent 的提示词随包分发（无目录、不扫资源文件）：给宿主 IO 即可。
+    let io = crate::env::process_io();
+    let mut agent = manifest_to_agent(io.as_ref(), manifest, None, communication)?;
     agent.def.builtin = true;
     agent.def.source = Some(format!("builtin://{id}"));
     Ok(agent)
 }
 
-pub fn load_external_agents() -> Result<Vec<BaseAgent>> {
+pub fn load_external_agents(env: &dyn crate::env::Environment) -> Result<Vec<BaseAgent>> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    for root in agent_roots()? {
-        if !crate::env::path_exists_in_session(&root) {
+    for root in agent_roots(env) {
+        if !path_exists(env, &root) {
             continue;
         }
-        for path in crate::env::list_child_paths_in_session(&root)? {
-            if !crate::env::path_is_dir_in_session(&path) {
+        for path in list_child_paths(env, &root)? {
+            if !path_is_dir(env, &path) {
                 continue;
             }
-            match load_agent_from_dir(&path) {
+            match load_agent_from_dir(env, &path) {
                 Ok(agent) if seen.insert(agent.def.id.clone()) => out.push(agent),
                 Ok(_) => {}
                 Err(err) => log::warn!("load external agent failed: {}: {err}", path.display()),
@@ -891,28 +895,26 @@ pub fn load_external_agents() -> Result<Vec<BaseAgent>> {
     Ok(out)
 }
 
-fn agent_roots() -> Result<Vec<PathBuf>> {
-    let Some(env) = crate::env::current_env() else {
-        log::info!("agent_roots: no user environment, skipping process-home agents");
-        return Ok(Vec::new());
-    };
+fn agent_roots(env: &dyn crate::env::Environment) -> Vec<PathBuf> {
     if env.path_map().is_host_passthrough() {
         log::info!("agent_roots: host environment is not a user session");
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let guest = env.home_root().join(".pointer").join(AGENTS_DIR);
-    let _ = env;
     let mut roots = Vec::new();
     for name in ["system", "user"] {
         let dir = guest.join(name);
-        if crate::env::path_is_dir_in_session(&dir) {
+        if path_is_dir(env, &dir) {
             roots.push(dir);
         }
     }
-    Ok(roots)
+    roots
 }
 
-pub(crate) fn load_agent_from_dir(dir: &Path) -> Result<BaseAgent> {
+pub(crate) fn load_agent_from_dir(
+    env: &dyn crate::env::Environment,
+    dir: &Path,
+) -> Result<BaseAgent> {
     if !is_kebab_case_dir(dir) {
         return Err(anyhow!(
             "Agent 目录名必须使用 kebab-case: {}",
@@ -920,31 +922,34 @@ pub(crate) fn load_agent_from_dir(dir: &Path) -> Result<BaseAgent> {
         ));
     }
     let manifest_path = dir.join(AGENT_MANIFEST);
-    if !crate::env::path_is_file_in_session(&manifest_path) {
+    if !path_is_file(env, &manifest_path) {
         return Err(anyhow!("未找到 {}", AGENT_MANIFEST));
     }
 
-    let raw = crate::env::read_text_in_session(&manifest_path)?;
+    let raw = env.read_to_string(&manifest_path)?;
     let manifest = parse_agent_md(&raw)?;
     let mut communication = if manifest.id == "computer" {
-        load_external_computer_communication(dir)?
-    } else if crate::env::path_is_file_in_session(&dir.join(AGENT_COMMUNICATION)) {
-        crate::env::read_text_in_session(&dir.join(AGENT_COMMUNICATION))?
+        load_external_computer_communication(env, dir)?
+    } else if path_is_file(env, &dir.join(AGENT_COMMUNICATION)) {
+        env.read_to_string(&dir.join(AGENT_COMMUNICATION))?
     } else {
         String::new()
     };
     let inject_path = dir.join(AGENT_SESSION_INJECT);
-    if crate::env::path_is_file_in_session(&inject_path) {
-        let inj = crate::env::read_text_in_session(&inject_path)?;
+    if path_is_file(env, &inject_path) {
+        let inj = env.read_to_string(&inject_path)?;
         if !inj.trim().is_empty() {
             communication = merge_legacy_session_into_communication(&inj, communication.trim());
         }
     }
-    manifest_to_agent(manifest, Some(dir), &communication)
+    manifest_to_agent(env, manifest, Some(dir), &communication)
 }
 
 /// External `computer` agent dir: `prompts/communication.md`, then legacy root filenames.
-fn load_external_computer_communication(dir: &Path) -> Result<String> {
+fn load_external_computer_communication(
+    env: &dyn crate::env::Environment,
+    dir: &Path,
+) -> Result<String> {
     let comm_candidates = [
         dir.join("prompts/communication.md"),
         dir.join("COMMUNICATION.md"),
@@ -952,8 +957,8 @@ fn load_external_computer_communication(dir: &Path) -> Result<String> {
     ];
     let mut communication = String::new();
     for path in comm_candidates {
-        if crate::env::path_is_file_in_session(&path) {
-            communication = crate::env::read_text_in_session(&path)?;
+        if path_is_file(env, &path) {
+            communication = env.read_to_string(&path)?;
             break;
         }
     }
@@ -992,6 +997,7 @@ fn compose_system_prompt(body: &str, public: &str, communication: &str) -> Strin
 }
 
 fn manifest_to_agent(
+    env: &dyn crate::env::Environment,
     manifest: AgentManifest,
     dir: Option<&Path>,
     communication: &str,
@@ -1022,10 +1028,10 @@ fn manifest_to_agent(
         enabled: manifest.enabled,
         tool_names,
         source: dir.map(|path| path.to_string_lossy().to_string()),
-        resource_files: dir
-            .map(collect_agent_resource_files)
-            .transpose()?
-            .unwrap_or_default(),
+        resource_files: match dir {
+            Some(dir) => collect_agent_resource_files(env, dir)?,
+            None => Vec::new(),
+        },
         allow_agents: normalize_allow_agents(&manifest.allow_agents),
         config: manifest.config,
         ui: manifest.ui,
@@ -1122,7 +1128,10 @@ fn validate_agent_manifest(manifest: &AgentManifest) -> Result<()> {
     Ok(())
 }
 
-fn collect_agent_resource_files(dir: &Path) -> Result<Vec<String>> {
+fn collect_agent_resource_files(
+    env: &dyn crate::env::Environment,
+    dir: &Path,
+) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for root_name in [
         "tools",
@@ -1133,8 +1142,8 @@ fn collect_agent_resource_files(dir: &Path) -> Result<Vec<String>> {
         "scripts",
     ] {
         let root = dir.join(root_name);
-        if crate::env::path_is_dir_in_session(&root) {
-            collect_agent_resource_files_inner(dir, &root, &mut out)?;
+        if path_is_dir(env, &root) {
+            collect_agent_resource_files_inner(env, dir, &root, &mut out)?;
         }
     }
     out.sort();
@@ -1145,14 +1154,15 @@ fn collect_agent_resource_files(dir: &Path) -> Result<Vec<String>> {
 /// `resourceFiles` 会恒为空。判定与列目录都用 `*_in_session`，与
 /// [`load_agent_from_dir`] 读清单时用的是同一个视图。
 fn collect_agent_resource_files_inner(
+    env: &dyn crate::env::Environment,
     base: &Path,
     dir: &Path,
     out: &mut Vec<String>,
 ) -> Result<()> {
-    for path in crate::env::list_child_paths_in_session(dir)? {
-        if crate::env::path_is_dir_in_session(&path) {
-            collect_agent_resource_files_inner(base, &path, out)?;
-        } else if crate::env::path_is_file_in_session(&path) {
+    for path in list_child_paths(env, dir)? {
+        if path_is_dir(env, &path) {
+            collect_agent_resource_files_inner(env, base, &path, out)?;
+        } else if path_is_file(env, &path) {
             out.push(
                 path.strip_prefix(base)?
                     .to_string_lossy()
@@ -1430,6 +1440,7 @@ mod builtin_agent_tests {
         let plan = AgentOrchestrator::build_plan(
             &agents,
             &skills,
+            crate::env::process_io().as_ref(),
             &tools,
             &[],
             &overrides,
@@ -2211,6 +2222,7 @@ mod builtin_agent_tests {
             let plan = AgentOrchestrator::build_plan(
                 &agents,
                 &skills,
+                crate::env::process_io().as_ref(),
                 &tools,
                 &[],
                 &HashMap::new(),
@@ -2325,6 +2337,7 @@ mod builtin_agent_tests {
             let on = AgentOrchestrator::build_plan(
                 &agents,
                 &skills,
+                crate::env::process_io().as_ref(),
                 &tools,
                 &[],
                 &HashMap::new(),
@@ -2339,6 +2352,7 @@ mod builtin_agent_tests {
             let off = AgentOrchestrator::build_plan(
                 &agents,
                 &skills,
+                crate::env::process_io().as_ref(),
                 &tools,
                 &[],
                 &HashMap::new(),
@@ -2753,4 +2767,30 @@ mod builtin_agent_tests {
             );
         }
     }
+}
+
+// 会话口径的路径判定：一律经调用方给的 `env`，不查线程绑定、不回落宿主。
+fn path_exists(env: &dyn crate::env::Environment, path: &Path) -> bool {
+    env.exists(path)
+}
+
+fn path_is_dir(env: &dyn crate::env::Environment, path: &Path) -> bool {
+    env.metadata(path).map(|m| m.is_dir).unwrap_or(false)
+}
+
+fn path_is_file(env: &dyn crate::env::Environment, path: &Path) -> bool {
+    env.metadata(path).map(|m| m.is_file).unwrap_or(false)
+}
+
+fn list_child_paths(
+    env: &dyn crate::env::Environment,
+    path: &Path,
+) -> Result<Vec<PathBuf>> {
+    let mut out: Vec<PathBuf> = env
+        .list_dir(path)?
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect();
+    out.sort();
+    Ok(out)
 }

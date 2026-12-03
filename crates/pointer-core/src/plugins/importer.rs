@@ -520,7 +520,8 @@ fn strip_common_top_dir(dir: &Path) -> PathBuf {
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Pointer 原生插件：复制整个目录到 target_root/<id>/，并校验 manifest。
 fn import_pointer_plugin(source: &Path, target_root: &Path) -> Result<ImportReport> {
-    let (manifest, _) = crate::plugins::load_manifest(source)?;
+    let host = crate::env::process_io();
+    let (manifest, _) = crate::plugins::load_manifest(host.as_ref(), source)?;
     let plugin_id = manifest.plugin.id.clone();
     let target = target_root.join(&plugin_id);
     if target.exists() {

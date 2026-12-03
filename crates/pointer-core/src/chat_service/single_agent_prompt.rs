@@ -99,11 +99,15 @@ pub(super) async fn prepare_single_agent_round_prompts(
             &mut cacheable,
             &settings.user_coding_rules,
         );
-        crate::plugins::agents_md::push_agents_md_to_cacheable(
-            &mut cacheable,
-            prompt_workspace_root.as_str(),
-            conversation_id,
-        );
+        match crate::env::session_env::env_for_conversation(conversation_id) {
+            Some(env) => crate::plugins::agents_md::push_agents_md_to_cacheable(
+                env.as_ref(),
+                &mut cacheable,
+                prompt_workspace_root.as_str(),
+                conversation_id,
+            ),
+            None => log::warn!("agents_md: skip, no session environment conversation_id={conversation_id}"),
+        }
     }
     push_computer_os_to_cacheable(&mut cacheable, &lead_profile, conversation_id);
     let session_env = crate::env::prompt_session_env(conversation_id);

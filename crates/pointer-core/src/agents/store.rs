@@ -51,7 +51,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&a, &b));
         let b_before = b.list().len();
         // Reload on A must not drop B's builtins / membership.
-        let _ = a.reload_external();
+        let _ = a.reload_external(None);
         assert!(b.list().iter().any(|d| d.builtin));
         assert_eq!(
             b.list().len(),

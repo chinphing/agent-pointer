@@ -40,7 +40,7 @@ pub fn register_all(reg: &ToolRegistry, skill_store: Arc<SkillRegistryStore>) {
             ("low", false)
         };
         let handler: ToolHandler = match name.as_str() {
-            "skill_read" => Arc::new(move |_ctx, args| {
+            "skill_read" => Arc::new(move |ctx, args| {
                 let id = args
                     .get("skill_id")
                     .and_then(|v| v.as_str())
@@ -53,7 +53,7 @@ pub fn register_all(reg: &ToolRegistry, skill_store: Arc<SkillRegistryStore>) {
                     .ok_or_else(|| {
                         anyhow!("缺少 path（读说明传 SKILL.md；读资源传 skill 相对路径）")
                     })?;
-                runtime_skills(&store)?.read(id, path)
+                runtime_skills(&store)?.read(ctx.io(), id, path)
             }),
             "skill_import" => Arc::new(move |ctx, args| {
                 let path = args
@@ -61,7 +61,7 @@ pub fn register_all(reg: &ToolRegistry, skill_store: Arc<SkillRegistryStore>) {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow!("缺少 path"))?;
                 let resolved = SkillRegistry::resolve_import_source(ctx, path)?;
-                let result = runtime_skills(&store)?.import_path(&resolved)?;
+                let result = runtime_skills(&store)?.import_path(ctx.io(), &resolved)?;
                 if result.imported.is_empty() {
                     let detail = if result.skipped.is_empty() {
                         "未导入任何 Skill".to_string()

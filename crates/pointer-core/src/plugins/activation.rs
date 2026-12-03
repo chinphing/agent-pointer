@@ -43,7 +43,7 @@ pub fn activate_plugin(
     activate_skills(skills, record, env)?;
     activate_agents(agents, record, env)?;
     activate_rules(extensions, record, env)?;
-    crate::plugins::hooks::register_plugin_hooks(hook_registry, record)?;
+    crate::plugins::hooks::register_plugin_hooks(env.as_ref(), hook_registry, record)?;
     log::info!(
         "plugin activated: {} (dir={})",
         record.id,
@@ -110,7 +110,7 @@ fn activate_skills(
             continue;
         }
         let path = entry.path;
-        match load_skill_from_dir(&path) {
+        match load_skill_from_dir(env.as_ref(), &path) {
             Ok(mut def) => {
                 def.plugin_id = Some(record.id.clone());
                 def.provenance = "external".to_string();
@@ -151,7 +151,7 @@ fn activate_agents(
             continue;
         }
         let path = entry.path;
-        match crate::agents::load_agent_from_dir(&path) {
+        match crate::agents::load_agent_from_dir(env.as_ref(), &path) {
             Ok(mut agent) => {
                 agent.def.plugin_id = Some(record.id.clone());
                 agents.register(agent);
@@ -419,11 +419,10 @@ mod tests {
         Arc<dyn crate::env::Environment>,
     ) {
         let base = tmp.path().canonicalize().expect("canonical temp dir");
-        let env = crate::env::EnvironmentGuard::enter(
-            crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
-                .expect("session"),
-        );
-        let env_handle = crate::env::require_env().expect("bound session");
+        let session = crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+            .expect("session");
+        let env_handle = session.environment();
+        let env = crate::env::EnvironmentGuard::enter(session);
         let plugin_dir = write_example_plugin(&base.join("plugins"), "com.example.demo")
             .expect("write example plugin");
         let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
@@ -442,8 +441,8 @@ mod tests {
         let (reg, plugin_dir, _env, env) = registry_fixture(&tmp);
 
         reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
-        reg.authorize("com.example.demo").unwrap();
-        reg.enable("com.example.demo").unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
         reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         let record = reg.get("com.example.demo").unwrap();
         assert_eq!(record.status, PluginStatus::Enabled);
@@ -507,8 +506,8 @@ mod tests {
         let (reg, plugin_dir, _env, env) = registry_fixture(&tmp);
 
         reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
-        reg.authorize("com.example.demo").unwrap();
-        reg.enable("com.example.demo").unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
         reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         let record = reg.get("com.example.demo").unwrap();
 
@@ -547,8 +546,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (reg, plugin_dir, _env, env) = registry_fixture(&tmp);
         reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
-        reg.authorize("com.example.demo").unwrap();
-        reg.enable("com.example.demo").unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
         reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         let record = reg.get("com.example.demo").unwrap();
 
@@ -584,8 +583,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (reg, plugin_dir, _env, env) = registry_fixture(&tmp);
         reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
-        reg.authorize("com.example.demo").unwrap();
-        reg.enable("com.example.demo").unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), "com.example.demo").unwrap();
         reg.scan_roots(&[(plugin_dir.clone(), PluginScope::User)]).unwrap();
         let record = reg.get("com.example.demo").unwrap();
 

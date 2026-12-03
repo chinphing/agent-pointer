@@ -28,7 +28,10 @@ fn attachment_from_media_ref(raw: &str) -> Option<MediaAttachment> {
     }
 
     let (path_only, marker_id) = split_attachment_id_query(trimmed);
-    let normalized = strip_file_uri(&path_only).unwrap_or_else(|| path_only.clone());
+    let normalized: String = match strip_file_uri(&path_only) {
+        Some(stripped) => stripped.to_string(),
+        None => path_only.to_string(),
+    };
     let rel = normalized
         .strip_prefix(MEDIA_URI_SCHEME)
         .map(str::trim)

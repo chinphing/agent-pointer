@@ -732,7 +732,7 @@ impl AppState {
 
         // Pointer 原生插件（P1）：扫描 + 装配已启用插件到 tools/skills/agents/extensions。
         let plugins = Arc::new(crate::plugins::registry::PluginRegistry::new());
-        if let Err(err) = plugins.scan() {
+        if let Err(err) = plugins.scan_bound() {
             log::warn!("plugin scan failed: {err:#}");
         }
         let boot_skills = skill_store.for_user("");
@@ -847,16 +847,12 @@ impl AppState {
     /// 按 PluginRegistry 当前状态装配已启用插件（幂等）：对每个 `Enabled` 插件
     /// 注册能力到 tools/skills/agents/extensions；其余状态先按 plugin_id 注销。
     /// enable/disable/uninstall 后调用（由 server/Tauri 命令层驱动）。
-    pub fn apply_plugins(&self) {
+    ///
+    /// `env` 由调用方显式给出（入口刚绑定的那份）：这里不再查线程绑定，
+    /// 也不按部署档位兜底。
+    pub fn apply_plugins(&self, env: Option<&Arc<dyn crate::env::Environment>>) {
         let skills = self.skills();
         let agents = self.agents();
-        // 装配要读插件目录：环境由调用方先绑定（enable / 导入 / 设置页入口），
-        // 这里只搬当前线程上那份，不按部署档位兜底。
-        let env = crate::env::current_env();
-        if env.is_none() {
-            log::warn!("plugins: 跳过装配（当前线程没有用户执行环境）");
-            return;
-        }
         apply_plugins(
             &self.tools,
             &skills,
@@ -864,7 +860,7 @@ impl AppState {
             &self.extensions,
             &self.hooks,
             &self.plugins,
-            env.as_ref(),
+            env,
         );
     }
 
@@ -1022,8 +1018,12 @@ impl AppState {
     /// server / Tauri 启动流程必须经此初始化，避免行为分叉。
     pub fn init_launch(&self) -> anyhow::Result<usize> {
         let skills = self.skills();
-        let count = skills.reload_meta()?;
-        if let Err(err) = self.agents().reload_external() {
+        // 启动兜底可能早于登录：拿不到用户环境就沿用「跳过重扫、保留旧列表」的语义，
+        // 不按部署档位回落宿主。
+        let bound = self.settings_user_env().ok();
+        let env = bound.as_ref().map(|(env, _)| env.as_ref());
+        let count = skills.reload_meta(env)?;
+        if let Err(err) = self.agents().reload_external(env) {
             log::warn!("init_launch: reload external agents failed: {err:#}");
         }
         self.reconcile_enabled_plugin_skills()?;
@@ -1060,8 +1060,8 @@ impl AppState {
                 }
             }
         }
-        self.plugins.authorize(id)?;
-        self.plugins.enable(id)?;
+        self.plugins.authorize(env.as_ref(), id)?;
+        self.plugins.enable(env.as_ref(), id)?;
         let record = self
             .plugins
             .get(id)
@@ -1121,8 +1121,8 @@ impl AppState {
 
     /// 禁用插件并注销其能力（粒度化：只注销目标插件，不动其他插件）。
     pub fn plugin_disable(&self, id: &str) -> anyhow::Result<()> {
-        let (_env, _user_env) = self.bind_plugin_user_env()?;
-        self.plugins.disable(id)?;
+        let (env, _user_env) = self.bind_plugin_user_env()?;
+        self.plugins.disable(env.as_ref(), id)?;
         crate::plugins::activation::deactivate_plugin(
             &self.tools,
             &*self.skills(),
@@ -1137,7 +1137,7 @@ impl AppState {
 
     /// 卸载插件并注销其能力，同时从其技能启用列表中移除插件技能。
     pub fn plugin_uninstall(&self, id: &str) -> anyhow::Result<()> {
-        let (_env, _user_env) = self.bind_plugin_user_env()?;
+        let (env, _user_env) = self.bind_plugin_user_env()?;
         // 卸载前收集该插件注册的技能 id（卸载后 registry 已注销，取不到）
         let plugin_skill_ids: Vec<String> = self
             .skills()
@@ -1146,7 +1146,7 @@ impl AppState {
             .filter(|s| s.plugin_id.as_deref() == Some(id))
             .map(|s| s.id.clone())
             .collect();
-        self.plugins.uninstall(id)?;
+        self.plugins.uninstall(env.as_ref(), id)?;
         // uninstall 已把记录从 registry 删除，apply_plugins 遍历不到 → 显式注销能力
         crate::plugins::activation::deactivate_plugin(
             &self.tools,
@@ -1213,6 +1213,15 @@ impl AppState {
     /// 技能 `skill_roots` 与插件 `current_plugin_scope` 都依赖 `current_env()`；
     /// Web/桌面设置接口若不先绑定，列表会静默为空。
     pub(crate) fn bind_settings_user_env(&self) -> anyhow::Result<crate::env::EnvironmentGuard> {
+        self.settings_user_env().map(|(_, guard)| guard)
+    }
+
+    /// 同 [`Self::bind_settings_user_env`]，同时交出这次绑定的环境。
+    ///
+    /// 需要往下传环境（装配插件、读用户树）的入口用它，而不是绑完再回头查线程绑定。
+    pub fn settings_user_env(
+        &self,
+    ) -> anyhow::Result<(Arc<dyn crate::env::Environment>, crate::env::EnvironmentGuard)> {
         let uid = self
             .active_platform_auth()
             .platform_user_id()
@@ -1232,18 +1241,19 @@ impl AppState {
             "settings: bind user env scope={}",
             session.scope().id
         );
-        Ok(crate::env::EnvironmentGuard::enter(session))
+        let env = session.environment();
+        Ok((env, crate::env::EnvironmentGuard::enter(session)))
     }
 
     /// 设置页技能列表：绑定用户环境后重扫，APP / Web 共用。
     ///
     /// Always rescan after bind for **this** user's catalog bucket.
     pub fn skills_for_ui(&self, rescan: bool) -> anyhow::Result<Vec<crate::models::SkillDef>> {
-        let _user_env = self.bind_settings_user_env()?;
+        let (env, _user_env) = self.settings_user_env()?;
         let _ = rescan;
         let skills_reg = self.skills();
         log::info!("skills: ui list after bind, running reload_meta");
-        skills_reg.reload_meta()?;
+        skills_reg.reload_meta(Some(env.as_ref()))?;
         let mut skills = skills_reg.list();
         // Settings bind LocalEnv (host paths). In sandbox deployments expose guest
         // skill paths so "create project from skill" can pass container cwd checks.
@@ -1270,8 +1280,8 @@ impl AppState {
         &self,
         bytes: &[u8],
     ) -> anyhow::Result<crate::models::SkillImportResult> {
-        let _user_env = self.bind_settings_user_env()?;
-        self.skills().import_zip(bytes)
+        let (env, _user_env) = self.settings_user_env()?;
+        self.skills().import_zip(env.as_ref(), bytes)
     }
 
     /// 从目录批量导入插件（写入该用户 `home/.pointer/plugins/user/<id>/`），随后重新扫描并装配。
@@ -1281,16 +1291,16 @@ impl AppState {
         &self,
         source: &std::path::Path,
     ) -> anyhow::Result<Vec<crate::plugins::importer::ImportReport>> {
-        let _user_env = self.bind_settings_user_env()?;
-        let target_root = crate::plugins::user_plugins_dir()?;
+        let (env, _user_env) = self.settings_user_env()?;
+        let target_root = crate::plugins::user_plugins_dir(env.as_ref())?;
         if source.is_file() {
             let bytes = std::fs::read(source)
                 .map_err(|e| anyhow::anyhow!("无法读取文件 {}: {e}", source.display()))?;
             return self.plugin_import_zip(&bytes);
         }
         let reports = crate::plugins::importer::import_plugin_directory_all(source, &target_root)?;
-        self.plugins.scan()?;
-        self.apply_plugins();
+        self.plugins.scan_bound()?;
+        self.apply_plugins(Some(&env));
         Ok(reports)
     }
 
@@ -1299,11 +1309,11 @@ impl AppState {
         &self,
         bytes: &[u8],
     ) -> anyhow::Result<Vec<crate::plugins::importer::ImportReport>> {
-        let _user_env = self.bind_settings_user_env()?;
-        let target_root = crate::plugins::user_plugins_dir()?;
+        let (env, _user_env) = self.settings_user_env()?;
+        let target_root = crate::plugins::user_plugins_dir(env.as_ref())?;
         let reports = crate::plugins::importer::import_plugin_zip(bytes, &target_root)?;
-        self.plugins.scan()?;
-        self.apply_plugins();
+        self.plugins.scan_bound()?;
+        self.apply_plugins(Some(&env));
         Ok(reports)
     }
 
@@ -1323,7 +1333,7 @@ impl AppState {
             log::warn!("plugins: list skipped, cannot bind settings user env");
             return Vec::new();
         };
-        if let Err(err) = self.plugins.ensure_scanned() {
+        if let Err(err) = self.plugins.scan_bound() {
             log::warn!("plugins: settings ensure_scanned failed: {err:#}");
         }
         self.plugins.list()
@@ -1344,8 +1354,8 @@ impl AppState {
     ) -> anyhow::Result<crate::plugins::importer::ImportReport> {
         let (env, _user_env) = self.bind_plugin_user_env()?;
         let report = crate::plugins::external_probe::import_external_plugin(source_id, &env)?;
-        self.plugins.scan()?;
-        self.apply_plugins();
+        self.plugins.scan_bound()?;
+        self.apply_plugins(Some(&env));
         Ok(report)
     }
 
@@ -2555,7 +2565,7 @@ mod active_main_task_board_tests {
         // 1) 设置页：绑定环境后扫描（等价 `plugin_list`）
         {
             let (_env, _user) = crate::test_support::bind_user_home(uid, &home.root);
-            state.plugins.scan().expect("scan");
+            state.plugins.scan_bound().expect("scan");
             assert!(
                 state.plugins.get(plugin_id).is_some(),
                 "扫描后应能看到插件"
@@ -2581,11 +2591,11 @@ mod active_main_task_board_tests {
         let state = AppState::new();
 
         // 构造示例插件（含 skills/demo-skill）到用户插件目录
-        let plugins_dir = crate::plugins::user_plugins_dir().expect("plugins dir");
+        let plugins_dir = crate::plugins::user_plugins_dir(crate::env::require_env().expect("bound session").as_ref()).expect("plugins dir");
         let plugin_id = "com.example.auto";
         crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id).expect("write");
 
-        state.plugins.scan().expect("scan");
+        state.plugins.scan_bound().expect("scan");
         state.plugin_enable(plugin_id).expect("enable");
 
         // 技能已注册且带 plugin_id
@@ -2630,11 +2640,11 @@ mod active_main_task_board_tests {
         let _plugins_home = isolate_plugins_home();
         let state = AppState::new();
 
-        let plugins_dir = crate::plugins::user_plugins_dir().expect("plugins dir");
+        let plugins_dir = crate::plugins::user_plugins_dir(crate::env::require_env().expect("bound session").as_ref()).expect("plugins dir");
         let plugin_id = "com.example.auto";
         crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id).expect("write");
 
-        state.plugins.scan().expect("scan");
+        state.plugins.scan_bound().expect("scan");
         state.plugin_enable(plugin_id).expect("enable");
         assert!(state.skills().get("demo-skill").is_some());
         assert!(state
@@ -2684,11 +2694,11 @@ mod active_main_task_board_tests {
         let _plugins_home = isolate_plugins_home();
         let state = AppState::new();
 
-        let plugins_dir = crate::plugins::user_plugins_dir().expect("plugins dir");
+        let plugins_dir = crate::plugins::user_plugins_dir(crate::env::require_env().expect("bound session").as_ref()).expect("plugins dir");
         let plugin_id = "com.example.auto";
         crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id).expect("write");
 
-        state.plugins.scan().expect("scan");
+        state.plugins.scan_bound().expect("scan");
         state.plugin_enable(plugin_id).expect("enable");
 
         // 预置：general 已有 demo-skill；给 coder 也手动加一个
@@ -4348,7 +4358,7 @@ mod skills_ui_bind_tests {
             default_enabled: false,
         });
         assert!(crate::env::current_env().is_none());
-        let kept = state.skills().reload_meta().expect("skip wipe");
+        let kept = state.skills().reload_meta(None).expect("skip wipe");
         assert_eq!(kept, 1);
         assert!(
             state.skills().get("kept-org").is_some(),

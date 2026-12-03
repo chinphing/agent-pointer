@@ -53,8 +53,11 @@ impl SkillRegistry {
     /// Without a bound user environment, discovery roots are empty — skip the
     /// wipe so a boot-time or background reload does not erase skills loaded by
     /// a prior settings/session bind (settings UI would otherwise stay empty).
-    pub fn reload_meta(&self) -> anyhow::Result<usize> {
-        if crate::env::current_env().is_none() {
+    pub fn reload_meta(
+        &self,
+        env: Option<&dyn crate::env::Environment>,
+    ) -> anyhow::Result<usize> {
+        if env.is_none() {
             let kept = self
                 .inner
                 .read()
@@ -66,7 +69,7 @@ impl SkillRegistry {
             );
             return Ok(kept);
         }
-        let external = external::load_external_skills()?;
+        let external = external::load_external_skills(env.expect("checked above"))?;
         let count = external.len();
         let mut g = self.inner.write();
         g.retain(|_, s| s.builtin || s.plugin_id.is_some());
@@ -83,19 +86,17 @@ impl SkillRegistry {
     /// 重扫需要这个语义）。回合里不能用那个语义：并发回合丢身份时它会保留上一个
     /// 用户的技能列表，等于把别人的技能当成自己的。这里把归属核对做成前置条件，
     /// 拿不到匹配的环境就显式失败，由调用方决定是否继续本回合。
-    pub fn reload_meta_for(&self, session_user_id: &str) -> anyhow::Result<usize> {
-        let Some(session) = crate::env::current_session() else {
+    pub fn reload_meta_for(
+        &self,
+        session_user_id: &str,
+        env: &dyn crate::env::Environment,
+    ) -> anyhow::Result<usize> {
+        if !crate::env::session_env::env_matches_session_user(env, session_user_id) {
             anyhow::bail!(
-                "skill_registry: reload_meta_for 缺少会话执行环境（user={session_user_id}）"
-            );
-        };
-        if !crate::env::session_env::session_env_matches_user(&session, session_user_id) {
-            anyhow::bail!(
-                "skill_registry: reload_meta_for 的会话环境（{}）与用户 {session_user_id} 不一致",
-                session.scope().id
+                "skill_registry: reload_meta_for 的执行环境与用户 {session_user_id} 不一致"
             );
         }
-        self.reload_meta()
+        self.reload_meta(Some(env))
     }
 
     /// Remove every skill provided by a plugin (plugin disable/uninstall lifecycle).
@@ -114,19 +115,30 @@ impl SkillRegistry {
         n
     }
 
-    pub fn reload_external(&self) -> anyhow::Result<()> {
-        self.reload_meta().map(|_| ())
+    pub fn reload_external(
+        &self,
+        env: Option<&dyn crate::env::Environment>,
+    ) -> anyhow::Result<()> {
+        self.reload_meta(env).map(|_| ())
     }
 
-    pub fn import_zip(&self, bytes: &[u8]) -> anyhow::Result<SkillImportResult> {
-        let result = external::import_skill_zip(bytes)?;
-        self.reload_meta()?;
+    pub fn import_zip(
+        &self,
+        env: &dyn crate::env::Environment,
+        bytes: &[u8],
+    ) -> anyhow::Result<SkillImportResult> {
+        let result = external::import_skill_zip(env, bytes)?;
+        self.reload_meta(Some(env))?;
         Ok(result)
     }
 
-    pub fn import_path(&self, source: &Path) -> anyhow::Result<SkillImportResult> {
-        let result = external::import_skill_path(source)?;
-        self.reload_meta()?;
+    pub fn import_path(
+        &self,
+        env: &dyn crate::env::Environment,
+        source: &Path,
+    ) -> anyhow::Result<SkillImportResult> {
+        let result = external::import_skill_path(env, source)?;
+        self.reload_meta(Some(env))?;
         Ok(result)
     }
 
@@ -157,12 +169,16 @@ impl SkillRegistry {
         self.inner.read().get(id).cloned()
     }
 
-    pub fn progressive_context(&self, ids: &[String]) -> (Vec<String>, Vec<String>) {
+    pub fn progressive_context(
+        &self,
+        env: &dyn crate::env::Environment,
+        ids: &[String],
+    ) -> (Vec<String>, Vec<String>) {
         let g = self.inner.read();
         let selected: Vec<_> = ids.iter().filter_map(|id| g.get(id)).collect();
         let mut prompts = Vec::new();
         if !ids.is_empty() {
-            prompts.push(build_available_skills_prompt(&g, ids));
+            prompts.push(build_available_skills_prompt(env, &g, ids));
         }
 
         let mut tools = vec!["skill_import".to_string(), "skill_read".to_string()];
@@ -180,7 +196,12 @@ impl SkillRegistry {
     ///
     /// `path` is required: `SKILL.md` (or equivalent manifest name) for instructions;
     /// otherwise a skill-relative bundled resource path.
-    pub fn read(&self, id: &str, path: &str) -> Result<String> {
+    pub fn read(
+        &self,
+        env: &dyn crate::env::Environment,
+        id: &str,
+        path: &str,
+    ) -> Result<String> {
         let path = path.trim();
         if path.is_empty() {
             return Err(anyhow!(
@@ -188,13 +209,13 @@ impl SkillRegistry {
             ));
         }
         if external::is_skill_manifest_path(path) {
-            self.load_instructions(id)
+            self.load_instructions(env, id)
         } else {
-            self.read_resource(id, path)
+            self.read_resource(env, id, path)
         }
     }
 
-    fn load_instructions(&self, id: &str) -> Result<String> {
+    fn load_instructions(&self, env: &dyn crate::env::Environment, id: &str) -> Result<String> {
         let (fallback_name, skill_dir, track_usage, cached_body) = {
             let g = self.inner.read();
             let skill = g.get(id).ok_or_else(|| anyhow!("未找到 Skill: {id}"))?;
@@ -210,7 +231,7 @@ impl SkillRegistry {
             )
         };
         if track_usage {
-            curator::record_skill_usage(id);
+            curator::record_skill_usage(Some(env), id);
         }
 
         // Hermes-aligned: re-read SKILL.md from disk each call so edits apply immediately.
@@ -220,7 +241,7 @@ impl SkillRegistry {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(dir) => external::read_skill_instructions_from_dir(Path::new(dir))
+            Some(dir) => external::read_skill_instructions_from_dir(env, Path::new(dir))
                 .map_err(|e| anyhow!("读取 Skill 失败 ({id}): {e:#}"))?,
             None => (fallback_name, cached_body),
         };
@@ -232,7 +253,12 @@ impl SkillRegistry {
         Ok(format!("【Skill：{}】\n{}", name, body))
     }
 
-    fn read_resource(&self, id: &str, path: &str) -> Result<String> {
+    fn read_resource(
+        &self,
+        env: &dyn crate::env::Environment,
+        id: &str,
+        path: &str,
+    ) -> Result<String> {
         let g = self.inner.read();
         let skill = g.get(id).ok_or_else(|| anyhow!("未找到 Skill: {id}"))?;
         let Some(root) = skill.source.as_deref() else {
@@ -240,16 +266,13 @@ impl SkillRegistry {
         };
         let root = Path::new(root);
         let full_path = safe_resource_join(root, Path::new(path))?;
-        ensure_within_skill_dir(&full_path, root)?;
-        // Must use session IO: under Docker/remote, `skill.source` is a guest
-        // path (or a LocalEnv overlay onto `{app_data}/org-skills`). Host
-        // `Path::is_file` / `fs::read_to_string` miss the shared tree.
-        // 没有会话环境时 `session_io` 直接报「没有会话环境」，不再伪装成「资源不存在」。
-        let io = crate::env::session_io(&full_path, "读取 Skill 资源")?;
-        if !io.is_file(&full_path) {
+        ensure_within_skill_dir(env, &full_path, root)?;
+        // 一律走调用方给的 `env`：容器档位下 `skill.source` 是 guest 路径，
+        // 宿主 `Path::is_file` / `fs::read_to_string` 看不到那棵树。
+        if !env.metadata(&full_path).map(|m| m.is_file).unwrap_or(false) {
             return Err(anyhow!("Skill 资源不存在: {path}"));
         }
-        crate::env::read_text_in_session(&full_path).map_err(|e| {
+        env.read_to_string(&full_path).map_err(|e| {
             let binary = e.chain().any(|cause| {
                 cause
                     .downcast_ref::<std::io::Error>()
@@ -264,9 +287,15 @@ impl SkillRegistry {
     }
 }
 
-fn ensure_within_skill_dir(path: &Path, root: &Path) -> Result<()> {
-    let root_canon = crate::env::canonicalize_in_session(root);
-    let path_canon = crate::env::canonicalize_in_session(path);
+fn ensure_within_skill_dir(
+    env: &dyn crate::env::Environment,
+    path: &Path,
+    root: &Path,
+) -> Result<()> {
+    let root_canon = env.canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let path_canon = env
+        .canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf());
     if !path_canon.starts_with(&root_canon) {
         return Err(anyhow!("非法资源路径: {}", path.display()));
     }
@@ -286,12 +315,15 @@ fn safe_resource_join(root: &Path, rel: &Path) -> Result<std::path::PathBuf> {
 }
 
 /// Absolute path to a skill's `SKILL.md` manifest (when `source` is the skill root dir).
-pub fn skill_manifest_path(skill: &SkillDef) -> Option<PathBuf> {
+pub fn skill_manifest_path(
+    env: &dyn crate::env::Environment,
+    skill: &SkillDef,
+) -> Option<PathBuf> {
     let source = skill.source.as_deref()?.trim();
     if source.is_empty() {
         return None;
     }
-    external::manifest_path_in_dir(Path::new(source))
+    external::manifest_path_in_dir(env, Path::new(source))
         .or_else(|| Some(Path::new(source).join("SKILL.md")))
 }
 
@@ -311,14 +343,15 @@ fn resolve_compact_home_prefixes() -> Vec<PathBuf> {
 
 /// 技能索引里的 `<location>`：非 Host 档位要换成沙箱挂载点（`/skills/<name>/…`），
 /// 否则 agent 会拿着宿主路径去 `terminal` 里读，沙箱内根本不存在。
-fn map_skill_location(manifest: &Path, compact: String) -> String {
+fn map_skill_location(
+    env: &dyn crate::env::Environment,
+    manifest: &Path,
+    compact: String,
+) -> String {
     // 与 `tools::file::path::env_is_dir` 同一套约定：本线程绑定了会话环境就按它映射，
     // 没绑定（宿主侧拼 prompt / 单元测试）就保持宿主 compact 路径。
     // 不能用 `effective_env()`：沙箱部署下未绑定会拿到 `DeniedEnv`，映射表是空的，
     // 技能路径会被换成错的（或原样漏出宿主路径）。
-    let Some(env) = crate::env::current_env() else {
-        return compact;
-    };
     if env.kind() == crate::env::EnvKind::Local {
         return compact;
     }
@@ -358,7 +391,11 @@ fn escape_xml_attr(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn build_available_skills_prompt(registry: &HashMap<String, SkillDef>, ids: &[String]) -> String {
+fn build_available_skills_prompt(
+    env: &dyn crate::env::Environment,
+    registry: &HashMap<String, SkillDef>,
+    ids: &[String],
+) -> String {
     let mut lines = vec![
         "Available skills (layer 1: frontmatter index).".to_string(),
         "Before replying: scan <available_skills> entries.".to_string(),
@@ -385,8 +422,8 @@ fn build_available_skills_prompt(registry: &HashMap<String, SkillDef>, ids: &[St
             "    <description>{}</description>",
             escape_xml_attr(&skill.description)
         ));
-        if let Some(manifest) = skill_manifest_path(skill) {
-            let location = map_skill_location(&manifest, compact_skill_location(&manifest));
+        if let Some(manifest) = skill_manifest_path(env, skill) {
+            let location = map_skill_location(env, &manifest, compact_skill_location(&manifest));
             lines.push(format!(
                 "    <location>{}</location>",
                 escape_xml_attr(&location)
@@ -465,7 +502,7 @@ mod tests {
             default_enabled: false,
         };
         assert_eq!(
-            skill_manifest_path(&skill).map(|p| p.to_string_lossy().into_owned()),
+            skill_manifest_path(crate::env::process_io().as_ref(), &skill).map(|p| p.to_string_lossy().into_owned()),
             Some("/tmp/skills/pdf/SKILL.md".into())
         );
     }
@@ -489,7 +526,7 @@ mod tests {
             plugin_id: None,
             default_enabled: false,
         });
-        let (prompts, tools) = reg.progressive_context(&["demo".into()]);
+        let (prompts, tools) = reg.progressive_context(crate::env::process_io().as_ref(), &["demo".into()]);
         assert_eq!(tools.len(), 2);
         let block = &prompts[0];
         assert!(block.contains("<available_skills>"));
@@ -533,7 +570,7 @@ mod tests {
         });
 
         let out = reg
-            .read("demo-skill", "references/new.md")
+            .read(crate::env::process_io().as_ref(), "demo-skill", "references/new.md")
             .expect("read resource");
         assert!(out.contains("fresh reference content"));
     }
@@ -601,7 +638,7 @@ mod tests {
         });
 
         let out = reg
-            .read("overlay-skill", "references/guide.md")
+            .read(crate::env::require_env().expect("bound session").as_ref(), "overlay-skill", "references/guide.md")
             .expect("session overlay read");
         assert!(out.contains("overlay resource body"), "{out}");
         crate::storage::clear_test_app_data_dir();
@@ -637,7 +674,7 @@ mod tests {
         });
 
         let err = reg
-            .read("demo-skill", "../outside.md")
+            .read(crate::env::process_io().as_ref(), "demo-skill", "../outside.md")
             .expect_err("traversal");
         assert!(err.to_string().contains("非法"));
     }
@@ -671,7 +708,7 @@ mod tests {
             default_enabled: false,
         });
 
-        let out1 = reg.read("live-skill", "SKILL.md").expect("read v1");
+        let out1 = reg.read(crate::env::process_io().as_ref(), "live-skill", "SKILL.md").expect("read v1");
         assert!(out1.contains("version one"));
         assert!(!out1.contains("stale cached body"));
 
@@ -680,7 +717,7 @@ mod tests {
             "---\nname: live-skill\ndescription: d\n---\nversion two\n",
         )
         .expect("write v2");
-        let out2 = reg.read("live-skill", "SKILL.md").expect("read v2");
+        let out2 = reg.read(crate::env::process_io().as_ref(), "live-skill", "SKILL.md").expect("read v2");
         assert!(out2.contains("version two"));
         assert!(!out2.contains("version one"));
     }
@@ -713,7 +750,7 @@ mod tests {
             plugin_id: None,
             default_enabled: false,
         });
-        let out = reg.read("vid", "SKILL.md").expect("read");
+        let out = reg.read(crate::env::process_io().as_ref(), "vid", "SKILL.md").expect("read");
         let expected = format!("{}/scripts/frame.sh", skill_dir.display());
         assert!(out.contains(&expected), "expected {expected} in {out}");
     }
@@ -737,7 +774,7 @@ mod tests {
             plugin_id: None,
             default_enabled: false,
         });
-        let err = reg.read("vid", "  ").expect_err("empty path");
+        let err = reg.read(crate::env::process_io().as_ref(), "vid", "  ").expect_err("empty path");
         assert!(err.to_string().contains("缺少 path"));
     }
 

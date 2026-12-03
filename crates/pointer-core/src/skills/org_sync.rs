@@ -462,7 +462,7 @@ fn install_key(kind: PackageKind, remote: &RemoteSkill) -> Result<String> {
 
 fn dir_hash(kind: PackageKind, dir: &Path) -> Result<String> {
     match kind {
-        PackageKind::Skill => provenance::skill_dir_hash(dir),
+        PackageKind::Skill => provenance::skill_dir_hash(crate::env::process_io().as_ref(), dir),
         PackageKind::Plugin => plugin_dir_hash(dir),
     }
 }
@@ -1208,17 +1208,17 @@ pub fn start_background_loop(state: std::sync::Arc<crate::chat_service::AppState
                 }
             }
             if skills_changed || plugins_changed {
-                match state.bind_settings_user_env() {
-                    Ok(_guard) => {
+                match state.settings_user_env() {
+                    Ok((env, _guard)) => {
                         if skills_changed {
-                            if let Err(err) = state.skills().reload_meta() {
+                            if let Err(err) = state.skills().reload_meta(Some(env.as_ref())) {
                                 log::warn!("org skills: reload registry failed: {err:#}");
                             }
                         }
                         if plugins_changed {
                             // 插件落了盘还要重扫 + 装配；只扫不激活。
-                            match state.plugins.scan() {
-                                Ok(_) => state.apply_plugins(),
+                            match state.plugins.scan_bound() {
+                                Ok(_) => state.apply_plugins(Some(&env)),
                                 Err(err) => log::warn!("org plugins: rescan failed: {err:#}"),
                             }
                         }
@@ -1356,7 +1356,7 @@ mod tests {
         assert_eq!(entry.remote_hash, "zip-hash-v1");
         assert_eq!(
             entry.local_hash,
-            provenance::skill_dir_hash(&root.join("travel")).expect("dir hash")
+            provenance::skill_dir_hash(crate::env::process_io().as_ref(), &root.join("travel")).expect("dir hash")
         );
 
         // 第二次：两个哈希都没变 → 不下载
@@ -1646,7 +1646,7 @@ mod tests {
             "---\nname: travel\ndescription: org travel\n---\nbody\n",
         )
         .unwrap();
-        let hash = provenance::skill_dir_hash(&skill).unwrap();
+        let hash = provenance::skill_dir_hash(crate::env::process_io().as_ref(), &skill).unwrap();
         write_manifest(
             &cache,
             &HashMap::from([(
@@ -1691,7 +1691,7 @@ mod tests {
             "---\nname: notes\ndescription: user dist\n---\nbody\n",
         )
         .unwrap();
-        let hash = provenance::skill_dir_hash(&skill).unwrap();
+        let hash = provenance::skill_dir_hash(crate::env::process_io().as_ref(), &skill).unwrap();
         write_manifest(
             &cache,
             &HashMap::from([(

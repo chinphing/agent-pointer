@@ -198,11 +198,12 @@ fn shell_command_builder(command: &str) -> CommandBuilder {
 
 fn apply_env_to_builder(
     builder: &mut CommandBuilder,
+    env: &dyn crate::env::Environment,
     env_files: &[PathBuf],
     askpass_env: Option<&[(String, String)]>,
     session_user_id: Option<&str>,
 ) {
-    for (key, value) in build_terminal_child_environment_for(env_files, session_user_id) {
+    for (key, value) in build_terminal_child_environment_for(Some(env), env_files, session_user_id) {
         builder.env(key, value);
     }
     if let Some(pairs) = askpass_env {
@@ -249,6 +250,7 @@ where
 pub fn try_spawn_terminal_pty(
     command: &str,
     cwd: &Path,
+    env: &dyn crate::env::Environment,
     env_files: &[PathBuf],
     askpass_env: Option<&[(String, String)]>,
     session_user_id: Option<&str>,
@@ -269,7 +271,7 @@ pub fn try_spawn_terminal_pty(
 
     let mut builder = shell_command_builder(command);
     builder.cwd(cwd);
-    apply_env_to_builder(&mut builder, env_files, askpass_env, session_user_id);
+    apply_env_to_builder(&mut builder, env, env_files, askpass_env, session_user_id);
     builder.env("TERM", "xterm-256color");
 
     let child = pair

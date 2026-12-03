@@ -73,7 +73,17 @@ fn media_entry_ctx() -> Option<crate::session_ctx::SessionCtx> {
     crate::session_ctx::ctx_for_entry(Path::new("")).ok()
 }
 
-pub fn workspace_root_for_media() -> Option<PathBuf> {
+/// MEDIA 交付链的显式环境：有工具上下文就用它，否则用唯一构造点 `ctx_for_entry`。
+fn media_entry_env(path: &Path) -> std::sync::Arc<dyn crate::env::Environment> {
+    match media_entry_ctx() {
+        Some(ctx) => ctx.io_arc(),
+        None => crate::session_ctx::ctx_for_entry(path)
+            .map(|ctx| ctx.io_arc())
+            .unwrap_or_else(|_| crate::env::process_io()),
+    }
+}
+
+fn workspace_root_for_media() -> Option<PathBuf> {
     let ctx = media_entry_ctx()?;
     crate::tools::file::resolve_tool_workspace_root(&ctx).ok()
 }
@@ -89,14 +99,15 @@ pub fn resolve_media_marker_path(path: &str) -> Option<PathBuf> {
         return None;
     }
     if let Ok(p) = crate::media::media_ref::resolve_media_ref(trimmed) {
-        if let Some(file) = super::resolve::resolve_session_file(&p) {
+        let io = media_entry_env(&p);
+        if let Some(file) = super::resolve::resolve_session_file(io.as_ref(), &p) {
             return Some(file);
         }
     }
     let ctx = media_entry_ctx()?;
     let root = crate::tools::file::resolve_tool_workspace_root(&ctx).ok()?;
     match crate::tools::file::resolve_within_workspace_root(&ctx, &root, trimmed) {
-        Ok(p) => super::resolve::resolve_session_file(&p),
+        Ok(p) => super::resolve::resolve_session_file(ctx.io(), &p),
         _ => None,
     }
 }

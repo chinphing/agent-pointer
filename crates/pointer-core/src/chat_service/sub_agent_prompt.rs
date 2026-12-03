@@ -229,7 +229,11 @@ pub(super) fn init_sub_agent_session(
                     enabled_skill_ids,
                     agent_skill_overrides,
                 );
-                let (skill_prompts, session_tools) = state.skills().progressive_context(&skill_ids);
+                // 技能注入按会话显式查环境（给了 conversation_id，不是线程绑定）。
+                let skill_env = crate::env::session_env::env_for_conversation(conversation_id);
+                let (skill_prompts, session_tools) = state
+                    .skills()
+                    .progressive_context(skill_env.as_deref().unwrap_or(crate::env::process_io().as_ref()), &skill_ids);
                 let allowed_tools = resolve_agent_tools(&def, &session_tools, &state.tools);
                 let allow_agents = normalize_allow_agents(&crate::agents::effective_allow_agents(
                     &def.allow_agents,
@@ -464,11 +468,15 @@ pub(super) async fn prepare_sub_agent_round_prompts(
     push_computer_os_to_cacheable(&mut cacheable, &def.profile, conversation_id);
     let session_env = crate::env::prompt_session_env(conversation_id);
     push_env_to_cacheable(&mut cacheable, session_env.as_deref());
-    crate::plugins::agents_md::push_agents_md_to_cacheable(
-        &mut cacheable,
-        prompt_workspace_root.as_str(),
-        conversation_id,
-    );
+    match crate::env::session_env::env_for_conversation(conversation_id) {
+        Some(env) => crate::plugins::agents_md::push_agents_md_to_cacheable(
+            env.as_ref(),
+            &mut cacheable,
+            prompt_workspace_root.as_str(),
+            conversation_id,
+        ),
+        None => log::warn!("agents_md: skip, no session environment conversation_id={conversation_id}"),
+    }
     let assemble_system_prompts_ms = t.elapsed().as_millis();
 
     let t = Instant::now();

@@ -761,6 +761,26 @@ pub fn host_env_at(root: &std::path::Path) -> Arc<dyn Environment> {
     Arc::new(local::LocalEnv::new(root.to_path_buf()))
 }
 
+/// 宿主路径的 IO 门面：只做宿主上的文件操作，**不读任何设置**。
+///
+/// [`host_env`] 的构造会读生效设置（`LocalEnv::from_settings`），而读设置会走到
+/// 用户布局（`UserTree::open` → `ensure_user_layout` → 系统 / 组织技能桶的共享软链），
+/// 那条路径又要一个宿主 IO。用 [`process_io`] 去要这个 IO 就是同线程对同一个
+/// `OnceLock` 二次 `get_or_init`——直接挂死（单跑
+/// `console_session::tests::workspace_supports_independent_console_sessions` 的复现）。
+///
+/// 所以 `host_env()` 构造期间只能走这里：它只做 `LocalEnv::new`（纯路径推导），
+/// 不会绕回 [`host_env`]。不进入会话槽，也不能当作某个用户的文件视图。
+pub(crate) fn host_io() -> Arc<dyn Environment> {
+    static IO: OnceLock<Arc<dyn Environment>> = OnceLock::new();
+    IO.get_or_init(|| {
+        Arc::new(LocalEnv::new(
+            dirs::home_dir().unwrap_or_else(std::env::temp_dir),
+        )) as Arc<dyn Environment>
+    })
+    .clone()
+}
+
 /// 宿主本机环境（**固定**，不随部署档位变化）。
 ///
 /// 给本地档位和进程自身的数据整理用。沙箱会话里的 git、文件工具和 stdio MCP
@@ -1132,6 +1152,56 @@ pub fn prompt_workspace_root(conversation_id: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `host_env()` 在**进程内第一个**碰宿主环境时也必须能构造完。
+    ///
+    /// 构造会读生效设置 → 用户布局（`UserTree::open` → `ensure_user_layout` →
+    /// 系统 / 组织技能桶），那条路径要一个宿主 IO。它要是回头再要 `host_env()`，
+    /// 同线程对同一个 `OnceLock` 二次 `get_or_init` 就挂死——这正是
+    /// `console_session::tests::workspace_supports_independent_console_sessions`
+    /// 单跑时挂住的原因。父进程里 `host_env` 早被别人初始化过，测不出这个顺序，
+    /// 所以起一个子进程、在里面先碰它；看门狗 60s（挂死时整个测试进程会一起卡住，
+    /// CI 只会看到超时，这里先自己失败）。
+    #[test]
+    fn host_env_constructs_as_first_host_touch() {
+        const MARKER: &str = "POINTER_HOST_ENV_FIRST_CHILD";
+        const CHILD_TEST: &str = "env::tests::host_env_constructs_as_first_host_touch";
+        if std::env::var_os(MARKER).is_some() {
+            // 有身份才会走到用户布局（没有身份时 `load_user_settings` 直接给默认值）。
+            let _uid = crate::session_user_env::SessionUserIdGuard::enter("host-env-first".into());
+            let env = host_env();
+            assert_eq!(env.kind(), EnvKind::Local);
+            return;
+        }
+        let exe = std::env::current_exe().expect("定位当前测试二进制");
+        let mut child = std::process::Command::new(exe)
+            .args([CHILD_TEST, "--exact", "--nocapture"])
+            .env(MARKER, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("启动子进程");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            match child.try_wait().expect("等待子进程") {
+                Some(status) => {
+                    assert!(
+                        status.success(),
+                        "子进程里的 host_env() 没构造完（{status}）"
+                    );
+                    return;
+                }
+                None if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "host_env() 在空进程里 60s 没返回：初始化路径又绕回 host_env() 了"
+                    );
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+    }
 
     fn temp_env(dir: &Path) -> SessionEnv {
         SessionEnv::open_roots("test", dir, dir, dir).expect("session")

@@ -67,8 +67,12 @@ pub fn pointer_skills_dir() -> Result<PathBuf> {
 /// System bundled skills (`{data_dir}/PointerApp/skills/`), immutable via manifest.
 pub fn system_skills_dir() -> Result<PathBuf> {
     let dir = storage::app_data_dir()?.join(LEGACY_SKILLS_DIR);
-    crate::env::process_io().create_dir_all(&dir)?;
-    migrate_system_skills_layout_if_needed()?;
+    // 宿主路径 IO，**不能**用 `process_io()`：`host_env()` 的构造会读设置，读设置
+    // 又会走到用户布局（`ensure_user_layout` → 本函数建系统技能桶软链），回头再要
+    // `host_env()` 就是同线程 `OnceLock` 二次初始化，直接挂死。`host_io()` 只算路径。
+    let io = crate::env::host_io();
+    io.create_dir_all(&dir)?;
+    migrate_system_skills_layout_if_needed(io.as_ref())?;
     Ok(dir)
 }
 
@@ -93,7 +97,9 @@ pub fn skills_dir(env: &dyn crate::env::Environment) -> Result<PathBuf> {
 /// the per-user `skills/org` copy.
 pub fn org_skills_cache_dir() -> Result<PathBuf> {
     let dir = storage::app_data_dir()?.join(ORG_SKILLS_CACHE_DIR);
-    crate::env::process_io().create_dir_all(&dir)?;
+    // 同 `system_skills_dir`：`ensure_user_layout` 建组织技能桶软链时会走到这里，
+    // 构造期只能用不读设置的宿主 IO。
+    crate::env::host_io().create_dir_all(&dir)?;
     Ok(dir)
 }
 
@@ -263,8 +269,7 @@ pub fn is_agents_skills_path(path: &Path) -> bool {
     canon.starts_with(&root)
 }
 
-fn migrate_system_skills_layout_if_needed() -> Result<()> {
-    let io = crate::env::process_io();
+fn migrate_system_skills_layout_if_needed(io: &dyn crate::env::Environment) -> Result<()> {
     let marker = storage::app_data_dir()?.join(".skills_system_layout_v2");
     if io.exists(&marker) {
         return Ok(());
@@ -278,8 +283,9 @@ fn migrate_system_skills_layout_if_needed() -> Result<()> {
             let path = entry.path;
             let name = entry.name.as_str();
             // 随包系统技能在宿主 app data 下：按宿主口径算哈希，与会话无关。
-            if let Ok(hash) = super::provenance::skill_dir_hash(io.as_ref(), &path) {
-                let _ = super::provenance::upsert_bundled_manifest_entry(&system, name, &hash);
+            if let Ok(hash) = super::provenance::skill_dir_hash(io, &path) {
+                let _ =
+                    super::provenance::upsert_bundled_manifest_entry_in(io, &system, name, &hash);
             }
         }
     }

@@ -105,6 +105,20 @@ pub fn read_bundled_origin_hash(root: &Path, skill_id: &str) -> Option<String> {
 pub fn upsert_bundled_manifest_entry(root: &Path, skill_id: &str, hash: &str) -> Result<()> {
     let path = root.join(BUNDLED_MANIFEST);
     let io = crate::env::io_for_path(&path)?;
+    upsert_bundled_manifest_entry_in(io.as_ref(), root, skill_id, hash)
+}
+
+/// 显式注入环境的版本。
+///
+/// 系统技能桶的初始化（`host_env()` 构造期间）必须走这里：`io_for_path` 对宿主
+/// 路径会回落到 `process_io()`，而那个 `process_io()` 就是正在构造的 `host_env()`。
+pub(crate) fn upsert_bundled_manifest_entry_in(
+    io: &dyn crate::env::Environment,
+    root: &Path,
+    skill_id: &str,
+    hash: &str,
+) -> Result<()> {
+    let path = root.join(BUNDLED_MANIFEST);
     let mut lines: Vec<String> = if io.exists(&path) {
         io.read_to_string(&path)?
             .lines()
@@ -137,12 +151,16 @@ pub fn upsert_bundled_manifest_entry(root: &Path, skill_id: &str, hash: &str) ->
     if !out.is_empty() {
         out.push('\n');
     }
-    atomic_write(&path, out.as_bytes())?;
+    atomic_write_in(io, &path, out.as_bytes())?;
     Ok(())
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let io = crate::env::io_for_path(path)?;
+    atomic_write_in(io.as_ref(), path, bytes)
+}
+
+fn atomic_write_in(io: &dyn crate::env::Environment, path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("invalid path: {}", path.display()))?;

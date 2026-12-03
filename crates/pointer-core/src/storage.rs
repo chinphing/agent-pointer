@@ -96,9 +96,26 @@ pub fn clear_test_app_data_dir() {
     *TEST_APP_DATA_DIR.lock().unwrap() = None;
 }
 
-/// 测试进程兜底 app data 目录名前缀（`{tmp}/pointer-core-test-app-data-<pid>`）。
+/// 测试进程兜底 app data 目录名前缀（`{target}/pointer-core-test-app-data/<pid>`）。
 #[cfg(test)]
-const TEST_APP_DATA_FALLBACK_PREFIX: &str = "pointer-core-test-app-data-";
+const TEST_APP_DATA_FALLBACK_PREFIX: &str = "pointer-core-test-app-data";
+
+/// 兜底目录的父目录：cargo 的 `target/`。
+///
+/// 放 `target/` 而不是系统临时目录：进程退出时 std 的静态不会析构，目录没法自删，
+/// 只能下次运行开头清理；落在 `target/` 下 `cargo clean` 一并清掉，也不往 `/tmp` 里攒。
+#[cfg(test)]
+fn test_app_data_fallback_root() -> PathBuf {
+    // 单测二进制在 `{target}/[<triple>/]debug/deps/`：往上三层就是 `target/`。
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf)) // deps
+        .and_then(|dir| dir.parent().map(Path::to_path_buf)) // debug
+        .and_then(|dir| dir.parent().map(Path::to_path_buf)) // target
+        .map(|target| target.join(TEST_APP_DATA_FALLBACK_PREFIX))
+        // 定位不到构建目录（非常规布局）时退回临时目录，与旧版行为一致。
+        .unwrap_or_else(|| std::env::temp_dir().join(TEST_APP_DATA_FALLBACK_PREFIX))
+}
 
 /// 当前测试进程的兜底 app data 根。
 ///
@@ -111,16 +128,12 @@ fn test_app_data_dir_fallback() -> PathBuf {
     static FALLBACK: OnceLock<PathBuf> = OnceLock::new();
     FALLBACK
         .get_or_init(|| {
-            let base = std::env::temp_dir();
+            let base = test_app_data_fallback_root();
             // 上一次测试进程退出后目录还在：顺手清掉已退出进程的，别越攒越多。
             if let Ok(entries) = fs::read_dir(&base) {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
-                    let Some(pid) = name
-                        .to_str()
-                        .and_then(|n| n.strip_prefix(TEST_APP_DATA_FALLBACK_PREFIX))
-                        .and_then(|n| n.parse::<u32>().ok())
-                    else {
+                    let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
                         continue;
                     };
                     if pid != std::process::id() && !test_process_is_alive(pid) {
@@ -128,7 +141,7 @@ fn test_app_data_dir_fallback() -> PathBuf {
                     }
                 }
             }
-            let dir = base.join(format!("{TEST_APP_DATA_FALLBACK_PREFIX}{}", std::process::id()));
+            let dir = base.join(std::process::id().to_string());
             let _ = fs::create_dir_all(&dir);
             dir
         })

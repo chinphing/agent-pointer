@@ -1066,7 +1066,14 @@ impl AppState {
 
     /// 授权并启用插件（一次性完成授权 + enable + 装配 + 自动启用其技能）。
     /// 粒度化：只装配目标插件，避免全量重装配影响其他插件。
-    pub fn plugin_enable(&self, id: &str) -> anyhow::Result<()> {
+    ///
+    /// 返回**装配后的插件记录**：调用方（命令层 / HTTP 层）用返回值构造视图，
+    /// 不要再 `plugins.get(&self.plugin_scope(), ..)` 二次查询——本方法返回时
+    /// 绑定的环境 guard 已 drop，作用域变成空串，二次查询只会得到「插件不存在」。
+    pub fn plugin_enable(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<crate::plugins::registry::PluginRecord> {
         let (env, _user_env) = self.bind_plugin_user_env()?;
         let scope = bound_plugin_scope();
         let status = self.plugins.get(&scope, id).map(|r| r.status.clone());
@@ -1107,7 +1114,7 @@ impl AppState {
         )?;
         sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
         self.auto_enable_plugin_skills(id)?;
-        Ok(())
+        Ok(record)
     }
 
     /// 插件启用后，把该插件注册的技能自动加入通用助手的启用列表并落盘，
@@ -1150,7 +1157,12 @@ impl AppState {
     }
 
     /// 禁用插件并注销其能力（粒度化：只注销目标插件，不动其他插件）。
-    pub fn plugin_disable(&self, id: &str) -> anyhow::Result<()> {
+    ///
+    /// 返回**禁用后的插件记录**（`status = Disabled`），调用方不再二次 `get`。
+    pub fn plugin_disable(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<crate::plugins::registry::PluginRecord> {
         let (env, _user_env) = self.bind_plugin_user_env()?;
         let scope = bound_plugin_scope();
         self.plugins.disable(env.as_ref(), &scope, id)?;
@@ -1163,7 +1175,10 @@ impl AppState {
             id,
         );
         sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
-        Ok(())
+        // 仍在 guard 有效期内取记录：禁用只改状态，记录本身保留。
+        self.plugins
+            .get(&scope, id)
+            .ok_or_else(|| anyhow::anyhow!("插件 {id} 不存在"))
     }
 
     /// 卸载插件并注销其能力，同时从其技能启用列表中移除插件技能。
@@ -2596,6 +2611,68 @@ mod active_main_task_board_tests {
             .plugin_enable(plugin_id)
             .expect("无绑定环境下 enable 必须成功");
         assert!(state.skills().get("demo-skill").is_some());
+    }
+
+    /// `plugin_enable` / `plugin_disable` 直接返回更新后的记录：调用方不必二次 `get`。
+    ///
+    /// 复现真实链路：回合外入口（线程上没有绑定环境）→ 方法内部临时绑定环境 →
+    /// 方法返回时 guard 已 drop。旧调用方在这之后 `plugins.get(&plugin_scope(), id)`
+    /// 拿到 `None`，直接报「插件不存在」。现在记录随返回值带出。
+    #[test]
+    fn plugin_enable_disable_return_updated_record() {
+        let _guard = isolate_app_data_dir();
+        let home = isolate_pointer_home_only();
+        let uid = crate::platform_auth::LOCAL_USER_ID;
+        let _evict = UserCtxEvict(uid);
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let plugin_id = "com.example.offturn";
+        crate::plugins::activation::write_example_plugin(
+            &home.root.join(".pointer/plugins/user"),
+            plugin_id,
+        )
+        .expect("write example plugin");
+        crate::env::session_env::remember_user_env_for_test(
+            uid,
+            &home.root,
+            &home.root.join(".pointer-test-data"),
+            &home.root,
+        );
+        let state = AppState::new();
+        // 设置页：绑定环境后扫描（等价 `plugin_list`）
+        {
+            let (_env, _user) = crate::test_support::bind_user_home(uid, &home.root);
+            state.plugins.scan_bound().expect("scan");
+        }
+
+        // 1) enable 的返回值里直接有记录（无需二次 get）
+        let enabled = state.plugin_enable(plugin_id).expect("enable");
+        assert_eq!(enabled.id, plugin_id);
+        assert_eq!(
+            enabled.status,
+            crate::plugins::registry::PluginStatus::Enabled,
+            "返回值应是启用后的记录"
+        );
+        assert!(enabled.enabled, "返回值应标记 enabled");
+
+        // 2) 返回后环境已解绑：旧调用方那条「二次 get」必然取不到记录
+        assert!(
+            crate::env::current_env().is_none(),
+            "用例前提：enable 返回后不应残留绑定"
+        );
+        assert!(
+            state.plugins.get(&state.plugin_scope(), plugin_id).is_none(),
+            "二次 get 取不到记录（这正是旧调用点报「插件不存在」的原因）"
+        );
+
+        // 3) disable 同样返回更新后的记录
+        let disabled = state.plugin_disable(plugin_id).expect("disable");
+        assert_eq!(disabled.id, plugin_id);
+        assert_eq!(
+            disabled.status,
+            crate::plugins::registry::PluginStatus::Disabled,
+            "返回值应是禁用后的记录"
+        );
+        assert!(!disabled.enabled, "返回值应标记未启用");
     }
 
     /// 插件启用后：其技能自动加入 general 的 agentSkillOverrides（落盘），

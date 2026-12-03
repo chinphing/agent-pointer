@@ -11,7 +11,7 @@ use pointer_core::models::{
     ProjectCreationResult, ProjectCursor, ProjectPage, SendChatPayload, SkillDef,
     SkillImportResult, ToolDef, UserSettings,
 };
-use pointer_core::plugins::registry::PluginView;
+use pointer_core::plugins::registry::{PluginRecord, PluginView};
 
 use base64::Engine;
 use pointer_core::provider::OpenAIProvider;
@@ -870,16 +870,20 @@ pub async fn install_org_plugin(
     Ok(())
 }
 
-fn view_plugin(state: &AppState, plugin_id: &str) -> Result<PluginView, String> {
-    let record = state
-        .plugins
-        .get(&state.plugin_scope(), plugin_id)
-        .ok_or_else(|| format!("插件不存在: {plugin_id}"))?;
-    let mut v = PluginView::from_record(&record);
+/// 用插件记录构造前端视图（叠加 MCP degraded 状态）。
+///
+/// 记录来自 `plugin_enable` / `plugin_disable` 的返回值——返回后再
+/// `plugins.get(&state.plugin_scope(), ..)` 会因环境 guard 已 drop 而取不到。
+fn plugin_view_from_record(
+    state: &AppState,
+    plugin_id: &str,
+    record: &PluginRecord,
+) -> PluginView {
+    let mut v = PluginView::from_record(record);
     if state.mcp_sessions.is_degraded(plugin_id) {
         v.status = "degraded".to_string();
     }
-    Ok(v)
+    v
 }
 
 #[tauri::command]
@@ -887,8 +891,8 @@ pub fn enable_plugin(
     state: State<'_, Arc<AppState>>,
     plugin_id: String,
 ) -> Result<PluginView, String> {
-    state.plugin_enable(&plugin_id).map_err(|e| e.to_string())?;
-    view_plugin(&state, &plugin_id)
+    let record = state.plugin_enable(&plugin_id).map_err(|e| e.to_string())?;
+    Ok(plugin_view_from_record(&state, &plugin_id, &record))
 }
 
 #[tauri::command]
@@ -896,10 +900,10 @@ pub fn disable_plugin(
     state: State<'_, Arc<AppState>>,
     plugin_id: String,
 ) -> Result<PluginView, String> {
-    state
+    let record = state
         .plugin_disable(&plugin_id)
         .map_err(|e| e.to_string())?;
-    view_plugin(&state, &plugin_id)
+    Ok(plugin_view_from_record(&state, &plugin_id, &record))
 }
 
 #[tauri::command]

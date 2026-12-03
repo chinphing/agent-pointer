@@ -1470,12 +1470,7 @@ async fn enable_plugin(
     Path(plugin_id): Path<String>,
 ) -> Result<Json<PluginView>, ApiError> {
     require_platform_access(&state)?;
-    state.core.plugin_enable(&plugin_id)?;
-    let record = state
-        .core
-        .plugins
-        .get(&state.core.plugin_scope(), &plugin_id)
-        .ok_or_else(|| ApiError(anyhow::anyhow!("插件不存在: {plugin_id}")))?;
+    let record = state.core.plugin_enable(&plugin_id)?;
     Ok(Json(PluginView::from_record(&record)))
 }
 
@@ -1484,12 +1479,7 @@ async fn disable_plugin(
     Path(plugin_id): Path<String>,
 ) -> Result<Json<PluginView>, ApiError> {
     require_platform_access(&state)?;
-    state.core.plugin_disable(&plugin_id)?;
-    let record = state
-        .core
-        .plugins
-        .get(&state.core.plugin_scope(), &plugin_id)
-        .ok_or_else(|| ApiError(anyhow::anyhow!("插件不存在: {plugin_id}")))?;
+    let record = state.core.plugin_disable(&plugin_id)?;
     Ok(Json(PluginView::from_record(&record)))
 }
 

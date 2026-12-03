@@ -1,3 +1,8 @@
+// 宿主访问门禁（docs/zh-CN/design/session-environment-context.md 阶段 1）：
+// 工具层子树禁止裸碰宿主 fs / Path 判定 / dirs / tempfile，一律走 host:: 具名资源
+// 或持有 Environment。合法例外必须在使用点 #[allow] 并写清用的是哪个资源。
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 pub mod ask_user;
 pub mod builtin;
 pub mod context;

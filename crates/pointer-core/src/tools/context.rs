@@ -104,6 +104,8 @@ impl ToolContext {
     ///
     /// 只在测试构建里存在：生产路径一律走 [`Self::for_conversation`]，
     /// 免得「没有会话上下文」变成一条静默落到宿主的入口。
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     #[cfg(test)]
     pub fn local_default() -> Self {
         let dir = std::env::temp_dir().join("pointer-tool-context");
@@ -187,6 +189,8 @@ pub fn current_tool_context() -> Option<ToolContext> {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
 
     #[test]

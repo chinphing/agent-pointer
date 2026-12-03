@@ -437,6 +437,8 @@ pub(crate) struct ServerState {
 /// and exit non-zero — no `Error: …` + backtrace dump.
 fn main() -> std::process::ExitCode {
     pointer_core::logging::init_backtrace_defaults();
+    // 进程级上下文：宿主资源的唯一来源（docs/zh-CN/design/session-environment-context.md 4.2）。
+    pointer_core::host::init_process_ctx();
     match run_with_runtime() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {

@@ -9,6 +9,8 @@ use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::Path;
 
+// 宿主访问例外：共享桶符号链接在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Ensure `link` is a directory symlink to `target`.
 ///
 /// Returns `true` when a new link was created or refreshed.
@@ -122,6 +124,8 @@ fn symlink_dir(target: &Path, link: &Path) -> Result<()> {
     }
 }
 
+// 宿主访问例外：共享桶符号链接在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// True when `path` is a symlink whose ultimate target is `expected` (or under it).
 pub fn is_symlink_to(path: &Path, expected: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
@@ -149,6 +153,8 @@ pub fn is_symlink_to(path: &Path, expected: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
 
     #[test]

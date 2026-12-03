@@ -87,6 +87,8 @@ impl Drop for McpClient {
 }
 
 impl McpClient {
+    // 宿主访问例外：MCP 命令路径相对插件根判定（`host::plugins_root()` 子树）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     /// 解析命令路径：绝对路径直接用；相对路径相对插件根目录。
     fn resolve_command(plugin_dir: &Path, command: &str) -> Result<std::path::PathBuf> {
         let p = Path::new(command);
@@ -1119,6 +1121,8 @@ fn register_mcp_tool(
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use crate::plugins::manifest;
     use std::fs;

@@ -58,6 +58,8 @@ pub fn infer_mode_from_name(name: &str) -> Option<&'static str> {
     }
 }
 
+// 宿主访问例外：媒体 hints 落成宿主路径后判目录（`host::media_store`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn infer_mode_from_hints(name_hints: &[String]) -> Result<Option<String>> {
     if name_hints.is_empty() {
         return Ok(None);
@@ -357,6 +359,8 @@ pub fn register_all(reg: &ToolRegistry) {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use crate::tools::json_schema_from_markdown;
     use serde_json::json;

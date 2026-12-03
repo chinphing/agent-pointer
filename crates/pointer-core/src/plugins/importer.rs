@@ -63,6 +63,8 @@ pub struct DiscoveredPlugin {
     pub description: String,
 }
 
+// 宿主访问例外：插件导入源/目标都在宿主插件目录（`host::plugins_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 检测目录的插件类型与插件根。
 /// 优先级（用户指定）：Pointer 原生 → Codex → Claude。
 pub fn detect_plugin_package(dir: &Path) -> Result<Option<(PluginKind, PathBuf, PathBuf)>> {
@@ -108,6 +110,8 @@ pub fn detect_plugin_package(dir: &Path) -> Result<Option<(PluginKind, PathBuf, 
     Ok(None)
 }
 
+// 宿主访问例外：插件导入源/目标都在宿主插件目录（`host::plugins_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 扫描目录（含一层直接子目录），列出所有可导入插件包候选。
 /// 每个候选按 kind 标注；同一目录多平台（如 superpowers 同时有 claude/codex）会各列一条。
 pub fn discover_plugin_packages(dir: &Path) -> Result<Vec<DiscoveredPlugin>> {
@@ -146,6 +150,8 @@ pub fn discover_plugin_packages(dir: &Path) -> Result<Vec<DiscoveredPlugin>> {
     Ok(out)
 }
 
+// 宿主访问例外：插件导入源/目标都在宿主插件目录（`host::plugins_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn push_discovered(
     dir: &Path,
     out: &mut Vec<DiscoveredPlugin>,
@@ -352,6 +358,8 @@ pub fn import_claude_plugin(source: &Path, target_root: &Path) -> Result<ImportR
     import_external_plugin_kind(source, target_root, None)
 }
 
+// 宿主访问例外：插件导入源/目标都在宿主插件目录（`host::plugins_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 统一导入入口：检测目录插件类型并按类型分发。
 /// 优先级：Pointer 原生 → Codex → Claude；未知则报错。
 ///
@@ -374,6 +382,8 @@ pub fn import_plugin_directory(source: &Path, target_root: &Path) -> Result<Impo
     }
 }
 
+// 宿主访问例外：插件导入源/目标都在宿主插件目录（`host::plugins_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 批量导入：扫描顶层目录（含一层子目录）中全部插件候选，按优先级
 /// （Pointer → Codex → Claude）逐个自动导入，返回全部导入报告。
 /// 单个候选失败只记日志不阻断其余候选。
@@ -404,6 +414,8 @@ pub fn import_plugin_directory_all(source: &Path, target_root: &Path) -> Result<
     Ok(reports)
 }
 
+// 宿主访问例外：zip 解包到 `host::temp()` 下的暂存目录（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 从 zip 字节导入插件：解压到临时目录后复用目录导入逻辑。
 /// zip 结构可以是「插件根目录」或「含多个插件子目录的包」；
 /// 自动按 Pointer → Codex → Claude 优先级识别，返回全部导入报告。
@@ -477,6 +489,8 @@ fn normalize_zip_entry_path(name: &str) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
+// 宿主访问例外：插件导入源/目标都在宿主插件目录（`host::plugins_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 若临时目录根没有插件元数据、且恰好只有一个直接子目录，则返回该子目录
 /// （剥掉 zip 打包的公共顶层目录层）；否则原样返回。
 fn strip_common_top_dir(dir: &Path) -> PathBuf {
@@ -502,6 +516,8 @@ fn strip_common_top_dir(dir: &Path) -> PathBuf {
     dir.to_path_buf()
 }
 
+// 宿主访问例外：插件导入源/目标都在宿主插件目录（`host::plugins_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Pointer 原生插件：复制整个目录到 target_root/<id>/，并校验 manifest。
 fn import_pointer_plugin(source: &Path, target_root: &Path) -> Result<ImportReport> {
     let (manifest, _) = crate::plugins::load_manifest(source)?;
@@ -521,6 +537,8 @@ fn import_pointer_plugin(source: &Path, target_root: &Path) -> Result<ImportRepo
     })
 }
 
+// 宿主访问例外：插件导入源/目标都在宿主插件目录（`host::plugins_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 转换导入 Codex / Claude 插件。`kind=None` 时自动检测（兼容 `import_claude_plugin`）。
 fn import_external_plugin_kind(
     source: &Path,
@@ -650,6 +668,8 @@ fn import_external_plugin_kind(
     Ok(report)
 }
 
+// 宿主访问例外：插件导入源/目标都在宿主插件目录（`host::plugins_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 定位外部插件（Codex / Claude）：返回 `(manifest_path, plugin_root)`。
 ///
 /// 规则：
@@ -696,6 +716,8 @@ fn find_external_plugin_root(
     ))
 }
 
+// 宿主访问例外：插件导入源/目标都在宿主插件目录（`host::plugins_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// commands/*.md → skills/<command-name>/SKILL.md（`disable-model-invocation` 语义）。
 fn convert_commands(commands_dir: &Path, skills_target: &Path) -> Result<usize> {
     let mut count = 0usize;
@@ -822,6 +844,8 @@ fn escape_toml(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
+// 宿主访问例外：插件导入源/目标都在宿主插件目录（`host::plugins_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     if !src.is_dir() {
         return Ok(());
@@ -842,6 +866,8 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use std::fs;
 

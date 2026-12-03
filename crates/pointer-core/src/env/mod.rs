@@ -1531,21 +1531,143 @@ mod tests {
             .is_none());
     }
 
-    /// 递归收集被守卫文件里的宿主直连。
+    /// 守卫匹配的宿主直连模式（正则）。
+    ///
+    /// 用正则而不是 `contains`：`dirs::` 会被 `super::runtime_dirs::` 这类标识符
+    /// 命中，`\b` 词边界能避开；`fs::read` 也要求前后是边界，不会吃到
+    /// `tokio_fs::read_all`。
+    const BYPASS_PATTERNS: &[&str] = &[
+        r"\bstd::fs::",
+        r"\btokio::fs::",
+        r"\bfs::(?:read|write|metadata|read_dir)\b",
+        r"\bCommand::new\b",
+        r"\bstd::process::Command\b",
+        r"\.exists\(\)",
+        r"\.is_file\(\)",
+        r"\.is_dir\(\)",
+        r"\.canonicalize\(\)",
+        r"\bdirs::",
+        r"\btempfile::",
+    ];
+
+    /// 宿主访问豁免表：(模块路径, 具名资源, 理由, 登记处数)。
+    ///
+    /// 路径以 `/` 结尾按**目录前缀**匹配，否则按文件精确匹配。
+    ///
+    /// 第二列必须指向 [`crate::host`] 里的具名资源或某个 `Environment` 方法：写不出
+    /// 具体资源的，说明这条访问该在阶段 3 迁走，而不是留在表里。第三列写「这一层为什么
+    /// 需要宿主」，不要写「历史原因」。
+    ///
+    /// 第四列是这个模块里**当前**的宿主直连处数。守卫逐模块比对：多一处（新泄漏）或
+    /// 少一处（迁移走没改清单）都会失败。所以豁免表冻结的是**存量清单**，不是许可——
+    /// 在豁免文件里再加一行 `std::fs::write` 一样过不了。
+    ///
+    /// 不在表里的文件必须走 `host::` 具名资源，或持有 `Arc<dyn Environment>` /
+    /// `&SessionCtx`。
+    const HOST_ACCESS_EXEMPTIONS: &[(&str, &str, &str, usize)] = &[
+        ("agents/coder/read_lints/", "Environment::metadata", "工具链探测读会话工作区里的 package.json / lockfile；阶段 3 迁 Environment", 19),
+        ("agents/computer/", "宿主桌面能力", "屏幕采集、合成输入与 osascript 都是宿主桌面能力，不进会话环境", 4),
+        ("agents/mod.rs", "host::user_home", "agent 资源清单扫 `{home}/.pointer/agents` 子树", 4),
+        ("agents/prompt_profile.rs", "host::user_home", "agent 提示词文件读 `{home}/.pointer/agents`", 1),
+        ("chat_service/app_state.rs", "Environment::create_dir_all", "建工作区与复制源文件走宿主路径；阶段 3 迁 Environment", 5),
+        ("chat_service/session_inner.rs", "Environment::metadata", "默认工作区存在性判定问的是宿主；阶段 3 迁 Environment", 2),
+        ("client_env.rs", "宿主 OS 探测", "`sw_vers` / `/etc/os-release` 描述的是宿主，不是会话", 4),
+        ("console_session.rs", "host::user_home", "控制台会话选定的目录由运维在宿主上给出", 3),
+        ("conversation_snapshot.rs", "host::app_data", "会话快照文件落在应用数据", 1),
+        ("conversation_store/db.rs", "host::app_data", "会话库文件目录", 1),
+        ("conversation_store/migrate.rs", "host::app_data", "旧版 JSON 会话库迁移", 5),
+        ("dotenv.rs", "host::install", "`.env` 查找走进程 cwd / 可执行文件旁", 5),
+        ("i18n/mod.rs", "宿主界面语言", "`defaults read` 读宿主语言", 1),
+        ("license/fingerprint.rs", "宿主硬件指纹", "`/sys/class/dmi` / `dmidecode` / `powershell` 取机器指纹", 3),
+        ("llm_prompt_dump.rs", "host::app_data", "提示词调试转储目录", 2),
+        ("logging.rs", "host::logs", "日志目录创建", 1),
+        ("login_hooks.rs", "host::user_home", "登录钩子扫服务端用户树", 9),
+        ("media/access.rs", "host::media_store", "媒体库访问控制里的路径规范化与存在性判定", 5),
+        ("media/apply.rs", "host::media_store", "媒体产物路径判定", 2),
+        ("media/exec.rs", "host::temp", "local 档位把附件暂存成临时文件再读回（remote 分支已走 env）", 4),
+        ("media/ffmpeg.rs", "host::install", "仅 local 档位走宿主 which；headless 已走 env.exec", 5),
+        ("media/filename.rs", "host::media_store", "媒体库文件名去重", 1),
+        ("media/media_marker.rs", "host::media_store", "媒体标记路径判定", 4),
+        ("media/media_ref.rs", "host::media_store", "附件本体路径", 1),
+        ("media/oss.rs", "host::app_data", "上传缓存", 2),
+        ("media/public_download.rs", "host::media_store", "公开下载把媒体库引用解析成宿主文件并做存在性 / 规范化判定；阶段 3 迁 Environment", 13),
+        ("media/reply_attachments.rs", "host::media_store", "回复附件本体", 1),
+        ("media/resolve.rs", "host::media_store", "媒体引用解析成落盘路径", 9),
+        ("media/store.rs", "host::media_store", "媒体库落盘在应用数据目录", 28),
+        ("media_generation/save.rs", "Environment::write", "生成图片落盘到会话工作区；阶段 3 迁 Environment", 1),
+        ("memory/store.rs", "host::user_home", "记忆文件在用户数据树", 2),
+        ("platform/app_access/", "宿主桌面能力", "定位并启动宿主桌面应用（mdfind / open / wmctrl / 开始菜单）", 47),
+        ("platform_auth.rs", "host::temp", "历史归档 zip 读入上传；打开浏览器走宿主命令", 4),
+        ("plugins/activation.rs", "host::plugins_root", "插件能力目录在 `record.dir` 下：用户树 `host::plugins_root()` 或 `host::app_data()/server-plugins`", 10),
+        ("plugins/agents_md.rs", "host::user_home", "`~/.pointer/AGENTS.md` 与 git 根探测", 3),
+        ("plugins/external_probe.rs", "host::user_home", "扫 `~/.claude` / `~/.codex` 插件源（只读探测）", 11),
+        ("plugins/hooks.rs", "host::plugins_root", "插件 hooks 清单与命令在 `record.dir` 下：用户树或 `host::app_data()/server-plugins`", 4),
+        ("plugins/importer.rs", "host::plugins_root", "插件导入源与目标都在宿主插件目录，zip 解到 `host::temp`", 34),
+        ("plugins/mcp.rs", "host::plugins_root", "sidecar 命令相对插件根目录判定", 1),
+        ("plugins/mod.rs", "host::app_data", "服务端作用域插件目录 `{app_data}/server-plugins` 扫描（该目录不在任何用户挂载点内）", 3),
+        ("plugins/registry.rs", "host::user_home", "授权状态文件在用户 Home 的 `.pointer` 状态目录；卸载删 `record.dir`（用户树或服务端插件根）", 3),
+        ("plugins/tool_provider.rs", "host::plugins_root", "sidecar 可执行文件相对插件根判定", 1),
+        ("provider.rs", "宿主诊断开关", "`POINTER_DUMP_STREAM_BODY` 指定的请求体转储（默认关闭）", 1),
+        ("scoped_env_slot.rs", "宿主进程环境", "宏展开里给子进程设置环境变量，不碰文件系统", 1),
+        ("secret_store.rs", "host::app_data", "密钥库文件", 1),
+        ("server_config.rs", "host::config", "服务器配置文件读写", 7),
+        ("server_workspace.rs", "host::app_data", "服务端工作区目录", 3),
+        ("session_sandbox.rs", "host::app_data", "沙箱根目录", 5),
+        ("shell_env.rs", "宿主登录 shell", "`/etc/shells` 与 `which` 探测宿主 shell", 3),
+        ("skills/curator.rs", "host::skills_root", "技能库保洁扫描与元数据", 8),
+        ("skills/external.rs", "host::skills_root", "技能导入 / 同步 / 随包技能定位（`host::install`）", 34),
+        ("skills/external_probe.rs", "host::user_home", "扫 `~/.claude` / `~/.codex` 技能源", 6),
+        ("skills/mod.rs", "host::user_home", "`~/` 前缀展开成宿主主目录", 1),
+        ("skills/org_sync.rs", "host::skills_root", "组织技能 / 插件同步（含 `host::plugins_root`）", 26),
+        ("skills/provenance.rs", "host::skills_root", "技能清单与使用记录", 9),
+        ("skills/runtime_dirs.rs", "host::skills_root", "技能运行时目录暂存 / 恢复", 4),
+        ("skills/shared_link.rs", "host::skills_root", "共享桶符号链接", 5),
+        ("storage.rs", "host::app_data", "应用数据目录的推导与创建——`host::app_data()` 的实现来源", 27),
+        ("storage_migration.rs", "host::app_data", "应用数据目录迁移", 3),
+        ("task_board/persistence/sqlite.rs", "host::app_data", "任务看板库目录", 1),
+        ("token_usage_store.rs", "host::app_data", "用量统计库", 5),
+        ("tools/file/path.rs", "env::path_*_in_session", "未绑定会话环境时的宿主兜底分支；阶段 3 迁 Environment", 17),
+        ("tools/media_understand.rs", "host::media_store", "媒体 hints 落成宿主路径后判目录", 2),
+        ("tools/terminal.rs", "Environment::canonicalize", "显式 cwd / Local 档位工作区规范化；阶段 3 迁 Environment", 2),
+        ("tools/terminal_askpass.rs", "host::temp", "口令桥接仍在文件里，用户会话入口已拒绝", 1),
+        ("turn_file_baseline.rs", "Environment::canonicalize", "回合文件基线的工作区规范化；阶段 3 迁 Environment", 3),
+        ("ui_locale.rs", "宿主界面语言", "`defaults` 读宿主语言", 1),
+        ("unix_locale.rs", "宿主区域设置", "`locale` / `defaults` 探测宿主区域设置", 2),
+        ("user_data_paths.rs", "host::user_home", "用户数据树（`{app_data}/users/{key}`）", 38),
+        ("user_tree.rs", "host::user_home", "用户树边界校验", 5),
+        ("webhook_attachment.rs", "host::media_store", "webhook 入站附件本体", 1),
+        ("workspace_read.rs", "Environment::canonicalize", "工作区路径规范化；阶段 3 迁 Environment", 2),
+        ("workspace_resolve.rs", "Environment::canonicalize", "工作区路径规范化；阶段 3 迁 Environment", 3),
+        ("workspace_service.rs", "host::user_home", "本地档位工作区策略的默认可写根（宿主主目录）", 7),
+        ("worktree/git.rs", "Environment", "托管 worktree 的 git 读写；阶段 3 迁 Environment", 9),
+        ("worktree/metadata.rs", "Environment::write", "`pointer-thread.json` 原子写用 `tempfile::NamedTempFile`；阶段 3 迁 Environment", 1),
+        ("worktree/mod.rs", "Environment::metadata", "托管 worktree 的 mtime 读取（设计稿附录 4.7）；阶段 3 迁 Environment", 1),
+        ("worktree/session.rs", "host::user_home", "沙箱档位 worktree 根在用户数据树", 1),
+    ];
+
+    /// 递归收集 `src/` 里的宿主直连，跳过环境实现、具名资源定义与测试代码。
     fn scan_bypass(
         dir: &Path,
         root: &Path,
-        allowed: &[(&str, &str)],
-        patterns: &[&str],
-        out: &mut Vec<String>,
+        patterns: &[regex::Regex],
+        out: &mut Vec<(String, usize)>,
     ) {
+        let rel_dir = dir
+            .strip_prefix(root)
+            .unwrap_or(dir)
+            .to_string_lossy()
+            .replace('\\', "/");
+        // `env/` 是 Environment 的实现，`host/` 是具名资源的定义：它们就是宿主边界本身。
+        if rel_dir == "env" || rel_dir == "host" {
+            return;
+        }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                scan_bypass(&path, root, allowed, patterns, out);
+                scan_bypass(&path, root, patterns, out);
                 continue;
             }
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
@@ -1556,75 +1678,396 @@ mod tests {
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if allowed.iter().any(|(f, _)| *f == rel) {
+            // 整文件只在 `#[cfg(test)]` 下编译的模块（`#[cfg(test)] mod x;`）：测试代码
+            // 直接用宿主临时目录，不进会话环境。
+            if is_test_only_module(&rel, root) {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            // 只看非测试代码：从第一个 `#[cfg(test)]` 起截断
-            let prod = match text.find("#[cfg(test)]") {
-                Some(i) => &text[..i],
-                None => &text[..],
-            };
-            for (idx, line_text) in prod.lines().enumerate() {
-                let trimmed = line_text.trim_start();
-                // 注释里提到 API 名字不算违规
-                if trimmed.starts_with("//") {
+            // 只看非测试代码：屏蔽 `#[cfg(test)]` 门控的条目（属性行 + 条目本体）。
+            let lines: Vec<&str> = text.lines().collect();
+            let structural = structural_lines(&text);
+            let masked = cfg_test_mask(&lines, &structural);
+            for (idx, line_text) in lines.iter().enumerate() {
+                if masked[idx] {
                     continue;
                 }
-                for pat in patterns {
-                    if line_text.contains(pat) {
-                        out.push(format!("{rel}:{} 含 `{pat}`", idx + 1));
-                        break;
-                    }
+                // 注释里提到 API 名字不算违规
+                if line_text.trim_start().starts_with("//") {
+                    continue;
+                }
+                if patterns.iter().any(|p| p.is_match(line_text)) {
+                    out.push((rel.clone(), idx + 1));
                 }
             }
         }
     }
 
-    /// 架构守卫：工具层 / 媒体层 / coder 技能不得绕过 `Environment` 直连宿主。
+    /// 标出属于 `#[cfg(test)]` 门控条目的行（属性行 + 条目本体）。
     ///
-    /// 白名单里的文件都是「本来就该在宿主上」的：应用数据、附件本体、提权交互。
-    /// 新增白名单必须在理由里写清楚，否则下次泄露没人能追。
+    /// 不能简单按第一个 `#[cfg(test)]` 截断：`#[cfg(test)] use std::io::Write;`
+    /// 常出现在文件开头，按它截断会让守卫对文件后半段永久失明
+    /// （`plugins/mcp.rs` 的 1762 行里只会扫到前 20 行）。而 `#[cfg(test)]` 门控的
+    /// 函数体是测试夹具，也不能算泄漏。所以按**条目**屏蔽，而不是按位置截断。
+    fn cfg_test_mask(lines: &[&str], structural: &[String]) -> Vec<bool> {
+        let mut masked = vec![false; lines.len()];
+        let mut i = 0;
+        while i < lines.len() {
+            if !is_cfg_test_attr(lines[i].trim()) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            // 跳过属性（含内层 `#![…]`）/ 注释 / 空行，找到条目头。
+            let mut j = i + 1;
+            while j < lines.len() {
+                let t = lines[j].trim();
+                if t.is_empty()
+                    || t.starts_with("#[")
+                    || t.starts_with("#![")
+                    || t.starts_with("//")
+                    || structural[j].trim().is_empty()
+                {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            let mut end = j.min(lines.len().saturating_sub(1));
+            if j < lines.len() {
+                // `;` 结尾的声明到本行结束；带模块体的一路配到大括号闭合。
+                let mut depth = 0i32;
+                let mut opened = false;
+                let mut k = j;
+                loop {
+                    let code = structural[k].trim();
+                    depth += code.matches('{').count() as i32;
+                    depth -= code.matches('}').count() as i32;
+                    if code.contains('{') {
+                        opened = true;
+                    }
+                    if opened {
+                        if depth <= 0 {
+                            break;
+                        }
+                    } else if code.ends_with(';') {
+                        break;
+                    }
+                    if k + 1 >= lines.len() {
+                        break;
+                    }
+                    k += 1;
+                }
+                end = k;
+            }
+            for flag in masked.iter_mut().take(end + 1).skip(start) {
+                *flag = true;
+            }
+            i = end + 1;
+        }
+        masked
+    }
+
+    /// 抽出每个物理行的**结构字符**：字符串、字符字面量与注释都抹掉，只留大括号等。
+    ///
+    /// 必须**跨行**维持字符串状态：测试夹具里常见多行原始字符串
+    /// `r#"{\n  "mcpServers": {\n … }\n}"#`，逐行独立解析会把里面的 `{` `}` 当成
+    /// 结构字符，括号计数提前归零，屏蔽范围就断在半路（`plugins/importer.rs`
+    /// 的 `mod tests` 会在第 914 行被误判结束）。
+    fn structural_lines(text: &str) -> Vec<String> {
+        // 0 = 代码，1 = 普通字符串，2 = 原始字符串（`raw_hashes` 个 `#`）。
+        // 逐行处理但**状态跨行**：多行字符串里的大括号不能当结构字符。
+        let mut state = 0u8;
+        let mut raw_hashes = 0usize;
+        let mut out: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let cs: Vec<char> = line.chars().collect();
+            let mut cur = String::new();
+            let mut i = 0;
+            while i < cs.len() {
+                let c = cs[i];
+                match state {
+                    1 => {
+                        if c == '\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if c == '"' {
+                            state = 0;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    2 => {
+                        if c == '"' {
+                            let mut h = 0usize;
+                            while h < raw_hashes && cs.get(i + 1 + h) == Some(&'#') {
+                                h += 1;
+                            }
+                            if h == raw_hashes {
+                                state = 0;
+                                i += 1 + raw_hashes;
+                                continue;
+                            }
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+                if c == '/' && cs.get(i + 1) == Some(&'/') {
+                    break;
+                }
+                // 原始字符串起始：`r"…"` / `r#"…"#` / `br#"…"#`
+                let raw_at = if c == 'r' {
+                    Some(i)
+                } else if c == 'b' && cs.get(i + 1) == Some(&'r') {
+                    Some(i + 1)
+                } else {
+                    None
+                };
+                if let Some(rpos) = raw_at {
+                    let mut j = rpos + 1;
+                    let mut hashes = 0usize;
+                    while cs.get(j) == Some(&'#') {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if cs.get(j) == Some(&'"') {
+                        state = 2;
+                        raw_hashes = hashes;
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                if c == '"' {
+                    state = 1;
+                    i += 1;
+                    continue;
+                }
+                // 字符字面量 `'{'` / `'\''`；生命周期 `'a` 不是字面量，原样保留。
+                if c == '\'' {
+                    if cs.get(i + 1) == Some(&'\\') {
+                        let mut j = i + 2;
+                        while j < cs.len() && cs[j] != '\'' {
+                            j += 1;
+                        }
+                        if j < cs.len() {
+                            i = j + 1;
+                            continue;
+                        }
+                    } else if cs.get(i + 2) == Some(&'\'') {
+                        i += 3;
+                        continue;
+                    }
+                }
+                cur.push(c);
+                i += 1;
+            }
+            out.push(cur);
+        }
+        out
+    }
+
+    /// 属性行是不是「测试专用」：`#[cfg(test)]`、`#[cfg(all(test, unix))]` 等。
+    ///
+    /// 只认 `#[cfg(...)]` 里独立的 `test` 词元：`#[cfg(feature = "test-utils")]`
+    /// 不是测试代码，`#[cfg(not(test))]` 恰恰相反。
+    fn is_cfg_test_attr(trimmed: &str) -> bool {
+        let Some(rest) = trimmed.strip_prefix("#[cfg(") else {
+            return false;
+        };
+        let cs: Vec<char> = rest.chars().collect();
+        let needle = ['t', 'e', 's', 't'];
+        let mut i = 0;
+        while i + needle.len() <= cs.len() {
+            if cs[i..i + needle.len()] == needle {
+                let before_ok = i == 0 || !is_ident_char(cs[i - 1]);
+                let after_ok = cs
+                    .get(i + needle.len())
+                    .is_none_or(|c| !is_ident_char(*c));
+                if before_ok && after_ok {
+                    // 前面若是 `not` 词元，说明是「非测试」条件
+                    let mut j = i;
+                    while j > 0 && (cs[j - 1] == ' ' || cs[j - 1] == '(') {
+                        j -= 1;
+                    }
+                    let mut k = j;
+                    while k > 0 && is_ident_char(cs[k - 1]) {
+                        k -= 1;
+                    }
+                    let prev: String = cs[k..j].iter().collect();
+                    if prev != "not" {
+                        return true;
+                    }
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn is_ident_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    /// 模块路径是否命中豁免条目：以 `/` 结尾按目录前缀，否则按文件精确匹配。
+    fn module_matches(module: &str, rel: &str) -> bool {
+        match module.strip_suffix('/') {
+            Some(prefix) => rel
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/')),
+            None => rel == module,
+        }
+    }
+
+    /// 查豁免表：目录前缀（以 `/` 结尾）或文件精确匹配。
+    fn exemption_for(
+        rel: &str,
+    ) -> Option<&'static (&'static str, &'static str, &'static str, usize)> {
+        HOST_ACCESS_EXEMPTIONS
+            .iter()
+            .find(|(module, ..)| module_matches(module, rel))
+    }
+
+    /// `rel` 这个文件是不是「只在 `#[cfg(test)]` 下编译」的模块。
+    ///
+    /// 判据是父模块文件里的声明（`#[cfg(test)] mod x;`）——文件自己的内容不可靠：
+    /// `plugins/e2e_tests.rs` 通篇是测试代码，但文件里没有 `#[cfg(test)]` 字样。
+    fn is_test_only_module(rel: &str, root: &Path) -> bool {
+        let rel_path = Path::new(rel);
+        let Some(stem) = rel_path.file_stem().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        // `lib.rs` / `mod.rs` 自己就是父模块文件，不是被声明的子模块。
+        if stem == "lib" || stem == "mod" {
+            return false;
+        }
+        let parent = rel_path.parent().unwrap_or(Path::new(""));
+        let candidates: Vec<std::path::PathBuf> = if parent.as_os_str().is_empty() {
+            vec![root.join("lib.rs")]
+        } else {
+            vec![
+                root.join(parent).join("mod.rs"),
+                root.join(parent).with_extension("rs"),
+            ]
+        };
+        let declaration = format!("mod {stem};");
+        for candidate in candidates {
+            let Ok(text) = std::fs::read_to_string(&candidate) else {
+                continue;
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                let trimmed = line.trim();
+                let Some(head) = trimmed.strip_suffix(&declaration) else {
+                    continue;
+                };
+                // 声明行必须是 `mod x;` / `pub mod x;` / `pub(crate) mod x;`
+                if !(head.is_empty() || head.starts_with("pub")) {
+                    continue;
+                }
+                let mut j = idx;
+                while j > 0 {
+                    let prev = lines[j - 1].trim();
+                    if !prev.starts_with("#[") {
+                        break;
+                    }
+                    if prev == "#[cfg(test)]" {
+                        return true;
+                    }
+                    j -= 1;
+                }
+            }
+        }
+        false
+    }
+
+    /// 架构守卫：全 `src/` 不得绕过 `Environment` 直连宿主。
+    ///
+    /// 扫描范围是**整个 `src/`**，只有三类例外：
+    /// - `env/`：`Environment` 的实现，宿主访问本来就写在这里；
+    /// - `host/`：具名资源的定义，回答「宿主上的这类东西在哪」；
+    /// - 测试代码：整文件 `#[cfg(test)]` 的模块，以及文件内第一个 `#[cfg(test)]`
+    ///   之后的部分（测试直接在宿主临时目录里造夹具）。
+    ///
+    /// 存量泄漏（阶段 3 才迁）列在 [`HOST_ACCESS_EXEMPTIONS`]，每条都写明具名资源、
+    /// 理由与**登记处数**。逐模块比对处数：新增一处泄漏或迁走一处没改清单，都会失败。
     #[test]
     fn tool_and_media_layers_do_not_bypass_environment() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let allowed: &[(&str, &str)] = &[
-            ("media/store.rs", "媒体库落盘在应用数据目录"),
-            ("media/oss.rs", "上传缓存，宿主侧"),
-            ("media/public_download.rs", "媒体库文件读写"),
-            ("media/media_ref.rs", "附件本体路径"),
-            ("media/exec.rs", "local 档位暂存读回（remote 分支已走 env）"),
-            (
-                "tools/terminal_askpass.rs",
-                "口令桥接实现仍在文件里，用户会话入口已拒绝",
-            ),
-            (
-                "media/ffmpeg.rs",
-                "仅 local 档位走宿主 which；headless 已走 env.exec",
-            ),
-        ];
-        let patterns = [
-            "std::fs::",
-            "tokio::fs::",
-            "fs::read",
-            "fs::write",
-            "fs::metadata",
-            "fs::read_dir",
-            "Command::new",
-            "std::process::Command",
-        ];
-        let mut violations = Vec::new();
-        for dir in ["tools", "media", "agents/coder"] {
-            scan_bypass(&root.join(dir), &root, allowed, &patterns, &mut violations);
+        let patterns: Vec<regex::Regex> = BYPASS_PATTERNS
+            .iter()
+            .map(|p| regex::Regex::new(p).expect("守卫正则必须可编译"))
+            .collect();
+        let mut hits: Vec<(String, usize)> = Vec::new();
+        scan_bypass(&root, &root, &patterns, &mut hits);
+
+        let mut by_file: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (rel, line) in hits {
+            by_file.entry(rel).or_default().push(line);
         }
-        violations.sort();
-        violations.dedup();
+
+        let mut problems: Vec<String> = Vec::new();
+        // 1) 没登记的模块：一处都不许有。
+        for (rel, lines) in &by_file {
+            if exemption_for(rel).is_none() {
+                problems.push(format!(
+                    "{rel} 有 {} 处宿主直连（行 {:?}）：请改走 host:: 具名资源或持有 Environment",
+                    lines.len(),
+                    lines
+                ));
+            }
+        }
+        // 2) 登记过的模块：处数必须与清单一致（多 = 新泄漏，少 = 迁移完没改清单）。
+        for (module, resource, _, expected) in HOST_ACCESS_EXEMPTIONS {
+            let (actual, lines): (usize, Vec<usize>) = by_file
+                .iter()
+                .filter(|(rel, _)| module_matches(module, rel))
+                .fold((0, Vec::new()), |(n, mut acc), (_, ls)| {
+                    acc.extend(ls.iter().copied());
+                    (n + ls.len(), acc)
+                });
+            if actual != *expected {
+                problems.push(format!(
+                    "{module}（{resource}）：豁免表登记 {expected} 处，实际 {actual} 处（行 {lines:?}）"
+                ));
+            }
+        }
+
         assert!(
-            violations.is_empty(),
-            "以下位置绕过 Environment 直连宿主（请改走 env::effective_env() 或加入白名单并写明理由）：\n{}",
-            violations.join("\n")
+            problems.is_empty(),
+            "宿主访问门禁不通过：\n{}\n\n说明：新代码走 host:: 具名资源或 Environment；\
+             存量泄漏改了处数就同步改 HOST_ACCESS_EXEMPTIONS 的第四列并说明原因。",
+            problems.join("\n")
+        );
+    }
+
+    /// 豁免表不许有失效条目：每个模块路径都必须真的存在。
+    ///
+    /// 迁移走之后忘删条目，守卫就会对那个文件永久失明。
+    #[test]
+    fn host_access_exemptions_point_at_existing_modules() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stale = Vec::new();
+        for (module, ..) in HOST_ACCESS_EXEMPTIONS {
+            if let Some(dir) = module.strip_suffix('/') {
+                if !root.join(dir).is_dir() {
+                    stale.push(format!("{module} 目录不存在"));
+                }
+                continue;
+            }
+            if !root.join(module).is_file() {
+                stale.push(format!("{module} 文件不存在"));
+            }
+        }
+        assert!(
+            stale.is_empty(),
+            "豁免表里有失效条目（文件已删或改名，请删掉对应行）：\n{}",
+            stale.join("\n")
         );
     }
 
@@ -1757,7 +2200,10 @@ mod tests {
                 "agents/computer/vision/screen.rs",
                 "桌面截屏是宿主能力，不进入会话环境",
             ),
-            ("agents/mod.rs", "安装目录里的智能体定义，不进入会话环境"),
+            (
+                "agents/mod.rs",
+                "用户树里的智能体定义（`{home}/.pointer/agents`），不进入会话环境",
+            ),
             (
                 "agents/prompt_profile.rs",
                 "进程启动时读提示词文件，不进入会话环境",
@@ -1765,13 +2211,16 @@ mod tests {
             ("memory/store.rs", "用户树上的记忆文件，不进入会话环境"),
             (
                 "plugins/activation.rs",
-                "安装目录里的插件清单，不进入会话环境",
+                "用户树里的插件能力目录（`{home}/.pointer/plugins`），不进入会话环境",
             ),
             (
                 "plugins/external_probe.rs",
                 "探测本机已安装的外部插件，不进入会话环境",
             ),
-            ("plugins/hooks.rs", "安装目录里的钩子定义，不进入会话环境"),
+            (
+                "plugins/hooks.rs",
+                "用户树里的插件 hooks 清单（`{home}/.pointer/plugins`），不进入会话环境",
+            ),
             ("plugins/importer.rs", "一次性安装拷贝，不进入会话环境"),
             (
                 "plugins/registry.rs",

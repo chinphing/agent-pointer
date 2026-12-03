@@ -226,6 +226,8 @@ pub(crate) fn json_u64_opt_keys<'a>(
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::edit::try_unique_text_replace;
     use super::grep::execute_file_grep_payload;
     use super::path::writable_path_roots;

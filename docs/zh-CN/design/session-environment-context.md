@@ -1,0 +1,276 @@
+# 执行环境收口设计稿：ProcessCtx / SessionCtx
+
+> **状态**：设计定稿，按阶段实施。阶段 1 进行中。
+
+## 1. 背景
+
+### 1.1 问题
+
+容器档位下，模型循环、工具调度、子智能体 spawn 都在**宿主进程**里跑，只有 shell 命令和文件读写被转发进容器。于是「这个路径在不在」这类判断，问的是宿主文件系统，而路径可能是容器内的 guest 路径。
+
+这个错配不会在本地档位暴露：本地档位下「没有会话环境」恰好等于「用宿主 fs」，而文件本来就在宿主上。所以本地测试全绿，容器才炸。
+
+2026-12-03 的一次审计确认了 **13 处**仍会撞上该问题，其中 5 处是硬失败（`run_subagent` 工作区校验、terminal 显式 cwd、绝对路径 glob、插件 hooks、`MEDIA:` 产物）。这 5 处已修，但**根因未除**。
+
+### 1.2 根因
+
+当前绑定模型有两层：
+
+```rust
+thread_local! { static CURRENT_ENV: ... }        // 同步紧作用域内有效
+tokio::task_local! { static TURN_SNAPSHOT: ... } // 挂在 task 上，跨 await 有效
+```
+
+- `current_session()` = 线程槽（token 匹配）→ 回合快照 → 都没有返回 `None`。
+- **全仓只有一处安装快照**：`chat_service/session_inner.rs:113` 的 `run_turn`。
+
+因此空档有四类机理：
+
+| 类 | 机理 | 实例 |
+|---|---|---|
+| 1 | **生命周期错配**：绑定挂在回合上，工作在回合外 | 插件 PostUserLogin 钩子、设置页保存、插件 enable/disable/uninstall、MCP watchdog、curator 后台保洁 |
+| 2 | **传播缺失**：`tokio::task_local` 不跨任务继承 | 80 处 `tokio::spawn` / `spawn_blocking` 中重放者屈指可数 |
+| 3 | **解析时机**：环境在回合开头才解析 | 回合早期、沙箱尚未创建时的首批调用 |
+| 4 | **路径没接进来**：历史代码只考虑本机档位 | 5 处 P0 全部属于此类 |
+
+结论：**只要上下文靠「查」而不是「传」，空档就会持续存在**；静默回落则保证这些空档在本地永远看不见。
+
+### 1.3 参照系
+
+| | Codex | Hermes | Pointer |
+|---|---|---|---|
+| 形态 | 单用户本地 | 单用户 CLI + 网关 | 桌面单用户 **+** 服务端多租户 |
+| 一个进程服务几个用户 | 1 | 1 | N |
+| 沙箱 | 每条命令一个 OS 沙箱 | backend 抽象，按会话选 | 每用户常驻容器 + 桌面 |
+| 上下文传递 | `Session` 对象显式传 | `session_id` 参数 + 状态显式重建 | 隐式绑定 + 回落 |
+
+Codex 与 Hermes 的共同点：**没有「当前环境」这种隐式单例**。它们的「会话」在一个进程内天然唯一，所以显式传参几乎无成本。Pointer 的难点是桌面与服务端共用一套代码，一个进程里可能同时存在 N 个用户环境。
+
+### 1.4 术语
+
+| 术语 | 含义 |
+|---|---|
+| 宿主（host） | 运行 pointer-server / 桌面 App 的那台机器 |
+| 会话环境（session env） | 某个用户会话的执行环境：本地档位是宿主，容器档位是容器 |
+| guest 路径 | 只在会话环境内成立的路径，如 `/data/workspaces/default`、`/home/pointer/.pointer` |
+| 环境对象 | `Arc<dyn Environment>`，文件与命令操作的唯一入口 |
+
+## 2. 现状（代码事实）
+
+| 项 | 数量/位置 |
+|---|---|
+| `*_in_session` 调用点 | 62 |
+| `current_env()` / `require_env()` 调用点 | 61 |
+| `tokio::spawn` / `spawn_blocking` | 80 |
+| 裸宿主 fs 调用（含测试） | 约 640 |
+| 已有架构守卫 | `env/mod.rs:1586` `tool_and_media_layers_do_not_bypass_environment` |
+| 守卫扫描范围 | 仅 `tools`、`media`、`agents/coder` |
+| 守卫匹配模式 | `std::fs::`、`tokio::fs::`、`fs::read`…**缺 `Path::exists` / `is_dir` / `is_file` / `canonicalize`** |
+| 守卫豁免粒度 | 文件级 + 文字理由 |
+
+已有守卫是最接近目标的机制，本方案**扩展它**，不另起一套。
+
+## 3. 目标与非目标
+
+### 3.1 目标
+
+1. 任何文件/命令操作都必须持有一个环境对象，**不存在绕过通道**。
+2. 「没有环境」在编译期不可表达，而不是运行期返回 `None` 后回落。
+3. 回合外入口（登录、设置页、后台循环）有明确的构造路径。
+4. 新增代码不可能再引入同类问题，且有门禁证明。
+
+### 3.2 非目标
+
+- 不引入第二套沙箱机制。
+- 不改桌面端的单用户语义。
+- 不在本方案内处理 P1 的功能缺陷（`read_lints` 工具链探测等），它们随阶段 3 顺带修。
+
+## 4. 设计
+
+### 4.1 核心原则
+
+> **一次执行只有一个环境，且必须显式持有；环境只有一个来源——`Environment` 实现。**
+
+宿主不是「绕过环境的通道」，而是**环境的一种实现**。因此不存在 `Ctx::Host` 分支，只有「哪个环境实例」。
+
+### 4.2 类型
+
+```rust
+/// 进程级上下文：进程启动时构造一次，无身份。
+pub struct ProcessCtx {
+    env: Arc<dyn Environment>,
+}
+
+/// 会话级上下文：每回合 / 每请求构造。
+pub struct SessionCtx {
+    env: Arc<dyn Environment>,
+    user_id: String,
+    conversation_id: String,
+    workspace: PathBuf,
+}
+```
+
+两者都通过同一个 `Environment` trait 操作文件与命令：
+
+```rust
+trait Environment {
+    fn read(&self, path: &Path) -> Result<Vec<u8>>;
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<()>;
+    fn metadata(&self, path: &Path) -> Result<Metadata>;
+    fn list_dir(&self, path: &Path) -> Result<Vec<PathBuf>>;
+    fn canonicalize(&self, path: &Path) -> Result<PathBuf>;
+    fn exec(&self, cmd: &Command) -> Result<Output>;
+    // ...
+}
+```
+
+### 4.3 三个不变量
+
+| # | 不变量 | 强制方式 |
+|---|---|---|
+| 1 | `std::fs` / `tokio::fs` / `Path::exists` 等只允许出现在 `env/` 实现内 | clippy `disallowed_methods`，crate 根 `deny`，`env/` 内 `allow` |
+| 2 | `ProcessCtx` 只能在 `bootstrap` 构造 | 构造函数 `pub(crate)`，全仓唯一调用点 |
+| 3 | `ProcessCtx` 只暴露具名资源，不暴露通用读写 | API 面快照测试 |
+
+### 4.4 ProcessCtx 的边界
+
+允许的具名资源（首批）：
+
+| 资源 | 用途 |
+|---|---|
+| `app_data()` | 应用数据根 |
+| `logs()` | 日志目录 |
+| `config()` | 服务器配置文件 |
+| `user_home(user_id)` | 用户数据树根（宿主侧） |
+| `cache()` | 缓存目录 |
+| `temp()` | 临时目录 |
+| `install()` | 安装目录 / 可执行文件定位 |
+| `media_store()` | 媒体库 |
+| `skills_root()` | 技能宿主根 |
+| `plugins_root()` | 插件宿主根 |
+
+**不接受** `ProcessCtx::read(path)` 这类通用接口——一旦开放，所有代码都会走它，等同于没有收口。
+
+### 4.5 长生命周期子系统：构造时注入
+
+```rust
+ConversationStore::new(env: Arc<dyn Environment>)
+MediaStore::new(env: Arc<dyn Environment>)
+TaskBoardStore::new(env: Arc<dyn Environment>)
+Logger::new(env: Arc<dyn Environment>)
+```
+
+这些子系统生命周期长于任何回合，按调用传 ctx 会污染所有签名；构造时注入一次，内部不再查环境。
+
+### 4.6 与现有 API 的关系
+
+| 现有 | 处置 |
+|---|---|
+| `env::current_env()` / `current_session()` | 阶段 3 删除 |
+| `env::*_in_session()` 系列 | 阶段 3 删除，改 `ctx.io()` |
+| `EnvironmentGuard` / `TURN_SNAPSHOT` | 阶段 3 删除 |
+| `env::effective_env()` | 保留，作为 `ProcessCtx` 的构造来源 |
+| `decide_session_io()`（2026-12-03 新增） | 阶段 1 保留，作为过渡期的显式失败点；阶段 3 随 `*_in_session` 一并删除 |
+
+## 5. 分阶段实施
+
+### 阶段 1：封宿主（3–4 天）
+
+**目标**：让「裸碰宿主」在工具层不可能，并让清单可见。
+
+| 步 | 内容 |
+|---|---|
+| 1.1 | 新建 `crates/pointer-core/src/host/`，实现上表 10 个具名资源，全部返回 `PathBuf` 或 `Arc<dyn Environment>`，不含通用读写 |
+| 1.2 | `bootstrap` 构造唯一 `ProcessCtx`，`pub(crate)` 构造函数 |
+| 1.3 | `clippy.toml` 增加 `disallowed-methods`：`std::fs::*`、`std::path::Path::exists/is_file/is_dir/canonicalize`、`tokio::fs::*`、`dirs::*`、`tempfile::*` |
+| 1.4 | `lib.rs` 加 `#![deny(clippy::disallowed_methods)]`；`env/` 与 `host/` 模块内 `allow` |
+| 1.5 | 扩展守卫测试：扫描范围扩到全 `src/`；模式补齐 `Path` 方法；豁免改为**模块路径 + 具名资源** |
+| 1.6 | 加 API 面快照测试，冻结 `host` 模块的公开函数列表 |
+
+**验收**：
+
+- `cargo clippy --workspace --all-targets -- -D warnings` 通过（CI 需新增 clippy 步骤）。
+- 守卫测试在全 `src/` 上通过，且故意在 `skills/` 里加一行 `std::fs::write` 会让它失败（红→绿验证）。
+- `host` 模块公开函数集合与快照一致。
+- 现有测试全绿，无行为变化。
+
+**回滚**：只新增门禁与模块，不改业务逻辑，可单独 revert。
+
+### 阶段 2：注入（3–5 天）
+
+**目标**：长生命周期子系统不再查环境。
+
+| 步 | 内容 |
+|---|---|
+| 2.1 | `ConversationStore` / `MediaStore` / `TaskBoardStore` / 日志 改为构造注入 |
+| 2.2 | 对应初始化点传入 `ProcessCtx.env()` |
+| 2.3 | 删除这些子系统内部的 `current_env()` 调用 |
+
+**验收**：上述子系统内 `current_env()` 归零；测试全绿。
+
+### 阶段 3：传参（1–2 周）
+
+**目标**：删除隐式绑定，工具层全部显式 `&SessionCtx`。
+
+| 步 | 内容 |
+|---|---|
+| 3.1 | `tools/` 全部改成接收 `&SessionCtx`（15 处 `current_env` + 相关 `*_in_session`） |
+| 3.2 | `skills/` 整层纳入收口（curator、provenance、external） |
+| 3.3 | `plugins/` 收口（activation、registry、importer、tool_provider、mcp watchdog） |
+| 3.4 | `media/`、`worktree/` 收口 |
+| 3.5 | 删除 `current_env` / `*_in_session` / `EnvironmentGuard` / `TURN_SNAPSHOT` / `decide_session_io` |
+| 3.6 | 回合外入口：登录时构造并缓存 `SessionCtx`（按用户），设置页与后台循环从缓存取；取不到即明确报错 |
+
+**验收**：
+
+- 全仓 `current_env()` 与 `*_in_session` 归零。
+- 容器真机：`run_subagent`、带显式 `cwd` 的 terminal、绝对路径 glob、插件 hooks、`MEDIA:` 产物五项全部正常。
+- 守卫测试在 `deny` 下编译通过。
+
+## 6. 门禁
+
+| 层 | 机制 | 覆盖 |
+|---|---|---|
+| 编译期 | clippy `disallowed_methods` + crate 根 `deny` | 新代码写不出裸宿主调用 |
+| 测试期 | 扩展后的架构守卫测试 | 存量泄漏、clippy 看不见的宏内调用 |
+| 评审期 | `host` API 面快照 | 新增宿主资源必须显式评审 |
+
+## 7. 风险与对策
+
+| 风险 | 对策 |
+|---|---|
+| clippy 漏掉宏内或别名调用 | 补 `disallowed-types`（`File`、`OpenOptions`）；守卫测试兜底 |
+| `tokio::fs` 被漏禁 | 单独列入 `disallowed-methods`，不依赖 `std::fs` 覆盖 |
+| 测试代码大量临时文件 | 按模块 `#[cfg(test)]` 内 `allow` |
+| `ProcessCtx` 变成新后门 | 构造点唯一 + 只给具名资源 + API 面快照 |
+| 阶段 3 期间测试长期红 | 按模块拆 PR，每 PR 独立可回滚 |
+| 门禁过严导致开发效率下降 | 阶段 1 只对 `tools/ skills/ plugins/` 强制，其余模块阶段 3 再开 |
+
+## 8. 整体验收
+
+1. `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+2. `cargo test -p pointer-core --lib` 全绿，架构守卫测试覆盖全 `src/`。
+3. 容器真机五项验证通过（见 5.3 验收）。
+4. 全仓 `current_env()` / `*_in_session` / `TURN_SNAPSHOT` 归零。
+5. 桌面端单用户行为不变：`entry=desktop` 时 `SessionCtx` 由宿主环境构造，行为与今日一致。
+
+## 9. 附录：13 处问题与阶段映射
+
+| # | 位置 | 机理 | 阶段 |
+|---|---|---|---|
+| 1.1 | `app_state.rs:913/994/1009` 插件 enable/disable/uninstall | 回合外 | 3.3 |
+| 1.2 | `app_state.rs:794` MCP watchdog | 回合外 | 3.3 |
+| 1.3 | `skills/curator.rs:36` | 回合外 | 3.2 |
+| 1.4 | `plugins/external_probe.rs:41` | 回合外 | 3.3 |
+| 2.1 | `dispatch/terminal.rs:445` 后台 job | 传播缺失 | 3.1 |
+| 3.1 | `session_inner.rs:300` memory 早于环境解析 | 解析时机 | 2.1 |
+| 3.2 | `tools/file/path.rs:660` 无绑定直接放行 | 解析时机 | 3.1 |
+| 4.1 | `skills/external.rs:80/504/595/718` 导入链 | 路径未接入 | 3.2 |
+| 4.2 | `agents/mod.rs:1126` 资源清单 | 路径未接入 | 3.3 |
+| 4.3 | `plugins/activation.rs:96/134/190/205` | 路径未接入 | 3.3 |
+| 4.5 | `plugins/tool_provider.rs:85/149` | 路径未接入 | 3.3 |
+| 4.6 | `read_lints/mod.rs:301-316` | 路径未接入 | 3.1 |
+| 4.7 | `worktree/mod.rs:507` | 路径未接入 | 3.4 |
+| 4.8 | `skills/provenance.rs` 多处 | 路径未接入 | 3.2 |
+
+> 已修的 5 处 P0（`workspace_delegation`、`parse_terminal_cwd`、`resolve_absolute_glob_prefix`、`parse_hooks_file`、`media` 的 `MEDIA:` 产物）不在此表，它们由 2026-12-03 的 `fix(session-io)` 提交处理。

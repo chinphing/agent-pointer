@@ -121,3 +121,16 @@ libc = "0.2"
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication"] }
+
+[lints.clippy]
+# 宿主访问门禁（docs/zh-CN/design/session-environment-context.md 阶段 1）。
+#
+# 规则写在 `clippy.toml`（`disallowed-methods` / `disallowed-types`）。这里把两个 lint
+# 在**包级**设为 allow，覆盖 lib 之外的 target：集成测试（`tests/**`）与 example 在宿主
+# 临时目录里造夹具，天生要直接读写宿主文件系统。
+#
+# lib 内部的分层由源码属性决定（源码属性优先级高于包级设置）：
+# - `src/lib.rs` 的 `#![allow(...)]`：阶段 1 只强制三个模块；
+# - `src/{tools,skills,plugins}/mod.rs` 的 `#![deny(...)]`：三个模块子树强制门禁。
+disallowed_methods = "allow"
+disallowed_types = "allow"

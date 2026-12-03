@@ -125,6 +125,8 @@ fn session_home_for_tilde() -> Option<std::path::PathBuf> {
     }
 }
 
+// 宿主访问例外：`~/` 展开成宿主主目录（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub(crate) fn expand_user_path_for_file(user_path: &str) -> Result<String> {
     let session_home = session_home_for_tilde();
     let os_home = dirs::home_dir();
@@ -335,6 +337,8 @@ pub(super) fn runtime_env_for(path: &Path) -> Result<Option<Arc<dyn crate::env::
     }
 }
 
+// 宿主访问例外：未绑定会话环境时的宿主兜底（`env::path_is_dir_in_session` 的 `Ok(None)` 分支）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn env_is_dir(path: &Path) -> bool {
     match runtime_env_for(path) {
         Ok(None) => path.is_dir(),
@@ -349,6 +353,8 @@ fn env_is_dir(path: &Path) -> bool {
     }
 }
 
+// 宿主访问例外：未绑定会话环境时的宿主兜底（`env::path_exists_in_session` 的 `Ok(None)` 分支）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn env_exists(path: &Path) -> bool {
     match runtime_env_for(path) {
         Ok(None) => path.exists(),
@@ -363,6 +369,8 @@ fn env_exists(path: &Path) -> bool {
     }
 }
 
+// 宿主访问例外：未绑定会话环境时的宿主兜底（`env::path_is_dir_in_session` 的 `Ok(None)` 分支）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 目录判定，**把失败原因交给调用方**。
 ///
 /// 与 [`env_is_dir`] 的差别只在错误口径：`env_is_dir` 服务「存在吗」这类布尔
@@ -375,6 +383,8 @@ pub(super) fn env_dir_state(path: &Path) -> Result<bool> {
     }
 }
 
+// 宿主访问例外：未绑定会话环境时的宿主兜底（`env::canonicalize_in_session` 的 `Ok(None)` 分支）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn env_canonicalize(path: &Path) -> PathBuf {
     match runtime_env_for(path) {
         Ok(Some(env)) => env
@@ -473,6 +483,8 @@ fn is_filesystem_root(path: &Path) -> bool {
     }
 }
 
+// 宿主访问例外：可写根清单含宿主标准目录（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn push_writable_root(roots: &mut Vec<PathBuf>, path: PathBuf, pinned: Option<&Path>) {
     if path.as_os_str().is_empty() {
         return;
@@ -489,6 +501,8 @@ fn push_writable_root(roots: &mut Vec<PathBuf>, path: PathBuf, pinned: Option<&P
     roots.push(canon);
 }
 
+// 宿主访问例外：可写根清单含宿主标准目录（`host::user_home` / `host::app_data`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Allowed write roots for `file_write` / `file_edit`: workspace, home, temp, and common user data dirs.
 ///
 /// The conversation workspace is always kept as the first entry and is never removed when
@@ -498,6 +512,8 @@ pub fn writable_path_roots(workspace_root: &Path) -> Result<Vec<PathBuf>> {
     writable_path_roots_at(workspace_root, dirs::home_dir().as_deref())
 }
 
+// 宿主访问例外：可写根清单含宿主标准目录（`host::user_home` / `host::app_data`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Same as [`writable_path_roots`], with an explicit home entry (no env read).
 pub fn writable_path_roots_at(workspace_root: &Path, home: Option<&Path>) -> Result<Vec<PathBuf>> {
     let mut roots = Vec::new();
@@ -707,6 +723,8 @@ pub fn resolve_writable_path(workspace_root: &Path, user_path: &str) -> Result<P
 /// Same as [`resolve_writable_path`], with an explicit home for `~` and for the
 /// allowed home root — no process env involved.
 // 只在测试里被调用（显式注入 home，不改进程 env）。
+// 宿主访问例外：未绑定会话环境时的宿主兜底（路径规范化与存在性判定）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn resolve_writable_path_at(
     workspace_root: &Path,
@@ -836,6 +854,8 @@ fn path_name_similarity(want: &str, candidate: &str) -> u32 {
     }
 }
 
+// 宿主访问例外：未绑定会话环境时的宿主兜底（路径规范化与存在性判定）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Parent directory to list when `user_path` does not exist, plus the missing final name.
 fn listing_base_for_missing_path(
     workspace_root: &Path,
@@ -1022,6 +1042,8 @@ pub fn resolve_accessible_path(workspace_root: &Path, user_path: &str) -> Result
 
 /// Same as [`resolve_accessible_path`], with an explicit home for `~`.
 // 同上：测试用的显式 home 版本。
+// 宿主访问例外：未绑定会话环境时的宿主兜底（路径规范化与存在性判定）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn resolve_accessible_path_at(
     workspace_root: &Path,
@@ -1074,6 +1096,8 @@ fn read_allowed(resolved: &Path, workspace_root: &Path) -> bool {
 
 #[cfg(test)]
 mod resolve_root_tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use crate::env::{Capabilities, EnvironmentGuard, SessionEnv};
 
@@ -1206,6 +1230,8 @@ mod resolve_root_tests {
 
 #[cfg(test)]
 mod workspace_context_tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
 
     /// 没有会话覆盖、也没有绑定环境时，不再回落到用户设置，而是报出可操作的错。

@@ -41,6 +41,8 @@ pub fn record_skill_usage(skill_id: &str) {
     }
 }
 
+// 宿主访问例外：技能库保洁扫描 `host::skills_root()`（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn run_auto_maintenance() -> Result<MaintenanceReport> {
     let root = pointer_skills_dir()?;
     let archive_root = root.join(".archive");
@@ -109,6 +111,8 @@ fn meta_path() -> Result<PathBuf> {
     Ok(pointer_home_dir()?.join(CURATOR_META_FILE))
 }
 
+// 宿主访问例外：技能元数据文件在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn load_meta() -> Result<CuratorMeta> {
     let path = meta_path()?;
     if !path.exists() {
@@ -118,6 +122,8 @@ fn load_meta() -> Result<CuratorMeta> {
     Ok(serde_json::from_str(&raw).unwrap_or_default())
 }
 
+// 宿主访问例外：技能元数据文件在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn save_meta(meta: &CuratorMeta) -> Result<()> {
     let path = meta_path()?;
     let tmp = path.with_extension("json.tmp");
@@ -127,6 +133,8 @@ fn save_meta(meta: &CuratorMeta) -> Result<()> {
     Ok(())
 }
 
+// 宿主访问例外：技能元数据文件在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn dir_mtime_ms(path: &Path) -> Option<i64> {
     let modified = fs::metadata(path).ok()?.modified().ok()?;
     modified

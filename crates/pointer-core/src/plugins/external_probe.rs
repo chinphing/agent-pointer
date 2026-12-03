@@ -33,6 +33,8 @@ pub struct ExternalPluginsProbeResult {
     pub total: u32,
 }
 
+// 宿主访问例外：扫描 `~/.claude` / `~/.codex` 插件源（`host::user_home`），只读探测（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 探测 `~/.claude/plugins` 及其子目录（含 `.claude-plugin/plugin.json` 或根 `plugin.json`）。
 pub fn probe_external_plugin_sources() -> Result<ExternalPluginsProbeResult> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("无法解析用户主目录"))?;
@@ -122,6 +124,8 @@ pub fn probe_external_plugin_sources() -> Result<ExternalPluginsProbeResult> {
     Ok(ExternalPluginsProbeResult { sources, total })
 }
 
+// 宿主访问例外：导入目标在 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 按来源 id 导入一个外部插件（转原生格式并装配）。
 pub fn import_external_plugin(source_id: &str) -> Result<ImportReport> {
     let probe = probe_external_plugin_sources()?;
@@ -148,6 +152,8 @@ fn codex_home_dir(home: &Path) -> PathBuf {
     home.join(".codex")
 }
 
+// 宿主访问例外：`~/.claude-plugin/plugin.json` 判定（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 在目录内定位 Claude plugin.json（`.claude-plugin/plugin.json` 或根 `plugin.json`）。
 fn find_claude_manifest_in(dir: &Path) -> Option<PathBuf> {
     let candidates = [
@@ -159,6 +165,8 @@ fn find_claude_manifest_in(dir: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use std::fs;
 

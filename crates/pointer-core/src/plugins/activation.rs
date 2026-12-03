@@ -79,6 +79,8 @@ fn activate_tools(tools: &ToolRegistry, record: &PluginRecord) -> Result<()> {
     Ok(())
 }
 
+// 宿主访问例外：插件能力目录在 `record.dir` 下——用户树 `host::plugins_root()`，服务端作用域在 `host::app_data()/server-plugins`（阶段 1 只加门禁；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 注册 `[skills] path` 目录下的每个 skill 子目录（含 SKILL.md）。
 fn activate_skills(skills: &SkillRegistry, record: &PluginRecord) -> Result<()> {
     let Some(dir_ref) = &record.manifest.skills else {
@@ -117,6 +119,8 @@ fn activate_skills(skills: &SkillRegistry, record: &PluginRecord) -> Result<()> 
     Ok(())
 }
 
+// 宿主访问例外：插件能力目录在 `record.dir` 下——用户树 `host::plugins_root()`，服务端作用域在 `host::app_data()/server-plugins`（阶段 1 只加门禁；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 注册 `[agents] path` 目录下的每个 agent 子目录（含 AGENT.md）。
 fn activate_agents(agents: &AgentRegistry, record: &PluginRecord) -> Result<()> {
     let Some(dir_ref) = &record.manifest.agents else {
@@ -154,6 +158,8 @@ fn activate_agents(agents: &AgentRegistry, record: &PluginRecord) -> Result<()> 
     Ok(())
 }
 
+// 宿主访问例外：插件能力目录在 `record.dir` 下——用户树 `host::plugins_root()`，服务端作用域在 `host::app_data()/server-plugins`（阶段 1 只加门禁；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 注册 `[rules] path` 目录下的规则文件（.md / .mdc）为 MessageLoopPromptsAfter hook。
 fn activate_rules(extensions: &ExtensionRegistry, record: &PluginRecord) -> Result<()> {
     let Some(dir_ref) = &record.manifest.rules else {
@@ -186,6 +192,8 @@ fn resolve_plugin_relative(plugin_dir: &Path, rel: &str) -> Result<PathBuf> {
     Ok(plugin_dir.join(p))
 }
 
+// 宿主访问例外：插件能力目录在 `record.dir` 下——用户树 `host::plugins_root()`，服务端作用域在 `host::app_data()/server-plugins`（阶段 1 只加门禁；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn collect_rule_files(root: &Path, out: &mut Vec<RuleFile>) -> Result<()> {
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
@@ -283,6 +291,8 @@ impl MessageLoopPromptsAfterHook for PluginRulesHook {
 }
 
 /// 便捷函数：根据 manifest 构建示例插件目录结构（测试用）。
+// 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #[cfg(test)]
 pub(crate) fn write_example_plugin(root: &Path, plugin_id: &str) -> Result<PathBuf> {
     use std::fs;
@@ -346,6 +356,8 @@ exec = {{ command = "bin/demo-tool", transport = "sidecar" }}
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use crate::agents::computer::ComputerState;
     use crate::agents::AgentProfile;

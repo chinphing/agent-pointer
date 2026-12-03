@@ -10,6 +10,11 @@
 //! 设计铁律：发现 ≠ 执行；授权留痕（manifest + 能力单元文件清单哈希）；
 //! 插件工具与内置工具走同一审批链路。
 
+// 宿主访问门禁（docs/zh-CN/design/session-environment-context.md 阶段 1）：
+// 插件层子树禁止裸碰宿主 fs / Path 判定 / dirs / tempfile，一律走 host:: 具名资源
+// 或持有 Environment。合法例外必须在使用点 #[allow] 并写清用的是哪个资源。
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 pub mod activation;
 pub mod agents_md;
 pub mod external_probe;
@@ -174,6 +179,8 @@ pub fn server_plugins_dir() -> Result<PathBuf> {
     Ok(crate::storage::app_data_dir()?.join(SERVER_PLUGINS_DIR_NAME))
 }
 
+// 宿主访问例外：服务端插件目录扫描（`{app_data}/server-plugins`，`host::app_data()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 服务端作用域插件目录（直接子目录 + `pointer-plugin.toml`）。
 ///
 /// 与用户级发现不同，这里用 `std::fs` 直接读宿主目录：该目录不在任何挂载点内，

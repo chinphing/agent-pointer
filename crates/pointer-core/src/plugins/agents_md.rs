@@ -130,6 +130,8 @@ fn find_git_root(start: &Path, bounds: Option<&[PathBuf]>) -> Option<PathBuf> {
     None
 }
 
+// 宿主访问例外：AGENTS.md 搜索沿宿主 cwd 上溯（`host::user_home` 子树）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Directories from git root down to cwd (inclusive). No git → cwd only. Never walks siblings.
 fn project_search_dirs(cwd: &Path, bounds: Option<&[PathBuf]>) -> (Option<PathBuf>, Vec<PathBuf>) {
     if is_filesystem_root(cwd) {
@@ -309,6 +311,8 @@ pub fn read_merged_agents_md(workspace_root: &Path) -> Result<String> {
     merge_labeled_files(&files)
 }
 
+// 宿主访问例外：`~/.pointer` 宿主主目录解析（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn resolved_pointer_home(override_home: Option<&Path>) -> Option<PathBuf> {
     if let Some(home) = override_home {
         return Some(home.to_path_buf());
@@ -415,6 +419,8 @@ pub fn push_agents_md_to_cacheable(
     push_agents_md_to_cacheable_with_home(cacheable, workspace_root, conversation_id, None);
 }
 
+// 宿主访问例外：`~/.pointer/AGENTS.md` 读取（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Same as [`push_agents_md_to_cacheable`] with a test `~/.pointer` directory.
 pub fn push_agents_md_to_cacheable_with_home(
     cacheable: &mut Vec<String>,
@@ -507,6 +513,8 @@ pub fn log_agents_md_startup() {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use std::fs;
 

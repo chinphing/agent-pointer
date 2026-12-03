@@ -1,0 +1,88 @@
+# 宿主访问门禁（docs/zh-CN/design/session-environment-context.md 阶段 1）。
+#
+# 这些 API 直接读写**宿主**文件系统，在容器档位下会把 guest 路径当宿主路径判断。
+# 合法用法只有两类：
+#   1. 环境实现自身：`src/env/**`（Environment 的实现）；
+#   2. 宿主资源定义：`src/host/**`、`src/storage.rs` 这类「回答宿主资源在哪」的代码。
+# 其余位置请走 `host::` 具名资源，或持有 `Arc<dyn Environment>` / `&SessionCtx`。
+#
+# 生效范围：crate 根 `lib.rs` 对两个 lint 都是 `#![allow(...)]`（阶段 1 只强制三个模块），
+# `tools/mod.rs` / `skills/mod.rs` / `plugins/mod.rs` 各自
+# `#![deny(clippy::disallowed_methods, clippy::disallowed_types)]` 覆盖它。
+# 阶段 3 逐个模块打开。
+#
+# 例外必须写在**使用点**：`#[allow(clippy::disallowed_methods)]` + 一行理由，
+# 说明用的是哪个具名资源；不要写「历史原因」。测试代码在 `#[cfg(test)]` 模块内
+# 统一 allow 并注明「测试代码直接建宿主临时目录」。
+
+disallowed-methods = [
+    # --- std::fs：读写与目录操作 ---
+    { path = "std::fs::read", reason = "宿主文件读写请走 host:: 具名资源或 Environment::read" },
+    { path = "std::fs::read_to_string", reason = "宿主文件读写请走 host:: 具名资源或 Environment::read" },
+    { path = "std::fs::write", reason = "宿主文件写入请走 host:: 具名资源或 Environment::write" },
+    { path = "std::fs::create_dir", reason = "宿主目录创建请走 host:: 具名资源或 Environment::create_dir" },
+    { path = "std::fs::create_dir_all", reason = "宿主目录创建请走 host:: 具名资源或 Environment::create_dir_all" },
+    { path = "std::fs::remove_file", reason = "宿主删除请走 host:: 具名资源或 Environment::remove" },
+    { path = "std::fs::remove_dir", reason = "宿主删除请走 host:: 具名资源或 Environment::remove" },
+    { path = "std::fs::remove_dir_all", reason = "宿主删除请走 host:: 具名资源或 Environment::remove" },
+    { path = "std::fs::metadata", reason = "宿主元数据请走 host:: 具名资源或 Environment::metadata" },
+    { path = "std::fs::symlink_metadata", reason = "宿主元数据请走 host:: 具名资源或 Environment::metadata" },
+    { path = "std::fs::read_dir", reason = "宿主目录遍历请走 host:: 具名资源或 Environment::list_dir" },
+    { path = "std::fs::copy", reason = "宿主文件复制请走 host:: 具名资源或 Environment::copy" },
+    { path = "std::fs::rename", reason = "宿主文件改名请走 host:: 具名资源或 Environment::rename" },
+    { path = "std::fs::set_permissions", reason = "宿主权限修改请走 host:: 具名资源或 Environment::set_permissions" },
+    { path = "std::fs::canonicalize", reason = "宿主路径解析请走 host:: 具名资源或 Environment::canonicalize" },
+    { path = "std::fs::exists", reason = "路径是否存在必须问会话环境（容器档位下宿主看不见 guest 路径）" },
+    # `std::fs::try_exists` 不列：clippy 解析不到这个路径（报 "does not refer to a reachable
+    # function"），列了也只是一条警告。方法形态 `Path::try_exists` 下面已单列。
+    { path = "std::fs::read_link", reason = "宿主符号链接读取请走 host:: 具名资源或 Environment::read_link" },
+    # `std::fs::symlink` 不列：没有这个函数（unix 上是 `std::os::unix::fs::symlink`），
+    # 列了只会产生一条 "does not refer to a reachable function" 警告。
+    { path = "std::fs::hard_link", reason = "宿主硬链接创建请走 host:: 具名资源或 Environment::hard_link" },
+
+    # --- std::path::Path 判定类方法 ---
+    # 这几条是 2026-12-03 审计里最常见的一类：`path.exists()` 问的是宿主。
+    { path = "std::path::Path::exists", reason = "路径是否存在必须问会话环境（env::path_exists_in_session 或 Environment::metadata）" },
+    { path = "std::path::Path::try_exists", reason = "路径是否存在必须问会话环境（env::path_exists_in_session 或 Environment::metadata）" },
+    { path = "std::path::Path::is_file", reason = "是不是文件必须问会话环境（env::path_is_file_in_session）" },
+    { path = "std::path::Path::is_dir", reason = "是不是目录必须问会话环境（env::path_is_dir_in_session）" },
+    { path = "std::path::Path::canonicalize", reason = "路径规范化必须问会话环境（Environment::canonicalize）" },
+
+    # --- tokio::fs：异步版本，单独列，不依赖 std::fs 覆盖 ---
+    { path = "tokio::fs::read", reason = "宿主异步读写请走 host:: 具名资源或 Environment::read" },
+    { path = "tokio::fs::read_to_string", reason = "宿主异步读写请走 host:: 具名资源或 Environment::read" },
+    { path = "tokio::fs::write", reason = "宿主异步写入请走 host:: 具名资源或 Environment::write" },
+    { path = "tokio::fs::create_dir", reason = "宿主异步建目录请走 host:: 具名资源或 Environment::create_dir" },
+    { path = "tokio::fs::create_dir_all", reason = "宿主异步建目录请走 host:: 具名资源或 Environment::create_dir_all" },
+    { path = "tokio::fs::remove_file", reason = "宿主异步删除请走 host:: 具名资源或 Environment::remove" },
+    { path = "tokio::fs::remove_dir", reason = "宿主异步删除请走 host:: 具名资源或 Environment::remove" },
+    { path = "tokio::fs::remove_dir_all", reason = "宿主异步删除请走 host:: 具名资源或 Environment::remove" },
+    { path = "tokio::fs::metadata", reason = "宿主异步元数据请走 host:: 具名资源或 Environment::metadata" },
+    { path = "tokio::fs::read_dir", reason = "宿主异步遍历请走 host:: 具名资源或 Environment::list_dir" },
+    { path = "tokio::fs::copy", reason = "宿主异步复制请走 host:: 具名资源或 Environment::copy" },
+    { path = "tokio::fs::rename", reason = "宿主异步改名请走 host:: 具名资源或 Environment::rename" },
+
+    # --- dirs：整机用户目录 ---
+    { path = "dirs::home_dir", reason = "整机主目录不是会话视图；宿主主目录请走 host::install()/host::skills_root() 等具名资源" },
+    { path = "dirs::data_dir", reason = "整机数据目录请走 host::app_data()" },
+    { path = "dirs::data_local_dir", reason = "整机数据目录请走 host::app_data()" },
+    { path = "dirs::cache_dir", reason = "整机缓存目录请走 host::cache()" },
+    { path = "dirs::config_dir", reason = "整机配置目录请走 host::config()" },
+    { path = "dirs::desktop_dir", reason = "宿主桌面目录属于宿主能力，不进会话环境" },
+    { path = "dirs::document_dir", reason = "宿主文档目录属于宿主能力，不进会话环境" },
+
+    # --- tempfile：测试与一次性暂存 ---
+    { path = "tempfile::tempdir", reason = "临时目录请走 host::temp()；测试里按模块 allow 并注明是测试" },
+    { path = "tempfile::tempdir_in", reason = "临时目录请走 host::temp()；测试里按模块 allow 并注明是测试" },
+    # `NamedTempFile` / `Builder` / `TempDir` 是**类型**，只能进 `disallowed-types`：
+    # 写在方法清单里 clippy 会报 "expected a function, found a struct"，等于没禁。
+]
+
+disallowed-types = [
+    # 设计稿 7 的风险项：宏内或别名调用可能绕过方法级检查，类型级再兜一层。
+    { path = "std::fs::File", reason = "宿主文件句柄请走 host:: 具名资源或 Environment 的读写接口" },
+    { path = "std::fs::OpenOptions", reason = "宿主文件句柄请走 host:: 具名资源或 Environment 的读写接口" },
+    { path = "tempfile::TempDir", reason = "临时目录请走 host::temp()；测试里按模块 allow 并注明是测试" },
+    { path = "tempfile::NamedTempFile", reason = "临时文件请走 host::temp()；测试里按模块 allow 并注明是测试" },
+    { path = "tempfile::Builder", reason = "临时文件请走 host::temp()；测试里按模块 allow 并注明是测试" },
+]

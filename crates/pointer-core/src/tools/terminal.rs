@@ -156,6 +156,8 @@ fn register_terminal(reg: &ToolRegistry) {
     reg.register(ToolEntry::new("terminal", DOC_SOURCE, "high", true, doc, h));
 }
 
+// 宿主访问例外：显式 cwd / Local 档位工作区的宿主规范化（`env::require_env` 已先行校验）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub(crate) fn effective_terminal_cwd(
     explicit: Option<PathBuf>,
     session_workspace: &str,
@@ -1491,6 +1493,8 @@ fn reject_session_user_id_keyword_in_terminal_args(args: &serde_json::Value) -> 
 
 #[cfg(test)]
 mod cwd_tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
 
     #[test]
@@ -1724,6 +1728,8 @@ mod cwd_tests {
 /// the long-lived process in a *grandchild* position.
 #[cfg(all(test, unix))]
 mod process_tree_tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
 
     /// Exists and has not been reaped into a zombie (a container whose PID 1 does

@@ -364,6 +364,17 @@ pub fn load_server_config() -> Result<Option<ServerConfigLoadResult>> {
     }))
 }
 
+/// 服务器配置文件路径（宿主资源，见 [`crate::host::config`]）。
+///
+/// 解析顺序与 [`resolve_config_path`] 一致；都没有时给默认位置
+/// `{app_data}/pointer-server.toml`（不检查是否存在）。
+pub fn config_file_path() -> Result<PathBuf> {
+    if let Some(path) = resolve_config_path()? {
+        return Ok(path);
+    }
+    Ok(crate::storage::app_data_dir()?.join("pointer-server.toml"))
+}
+
 fn resolve_config_path() -> Result<Option<PathBuf>> {
     if let Ok(raw) = std::env::var("POINTER_SERVER_CONFIG") {
         let trimmed = raw.trim();

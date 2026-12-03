@@ -5,6 +5,9 @@
 //! 覆盖单测没有接线的路径：`AppState::plugin_enable` 完整装配（tools/skills/
 //! hooks/MCP 会话）+ `plugin_disable` 完整注销。
 
+// 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use crate::chat_service::AppState;
 use crate::dispatcher::{HookOutcome, PreToolCallContext};
 use crate::plugins::registry::{PluginRegistry, PluginStatus};

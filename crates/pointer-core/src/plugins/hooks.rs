@@ -99,6 +99,8 @@ fn default_matcher() -> String {
     "*".to_string()
 }
 
+// 宿主访问例外：插件 hooks 清单与命令在 `record.dir` 下——用户树 `host::plugins_root()`，服务端作用域在 `host::app_data()/server-plugins`（阶段 1 只加门禁；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 解析插件目录下的 `hooks/hooks.json`。文件不存在返回 `Ok(None)`。
 ///
 /// 解析器只有这一份：工具 hooks 注册与登录后派发都从这里拿 [`HooksDecl`]，
@@ -646,6 +648,8 @@ enum HookDecision {
     Block(String),
 }
 
+// 宿主访问例外：插件 hooks 清单与命令在 `record.dir` 下——用户树 `host::plugins_root()`，服务端作用域在 `host::app_data()/server-plugins`（阶段 1 只加门禁；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 解析命令路径：绝对路径直接用；相对路径相对插件根目录。
 pub(crate) fn resolve_hook_command(plugin_dir: &Path, command: &str) -> Result<PathBuf> {
     let p = Path::new(command);
@@ -916,6 +920,8 @@ fn parse_hook_decision(stdout: &str, exit_code: i32) -> Result<HookDecision> {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use crate::plugins::registry::PluginRegistry;
     use crate::plugins::PluginScope;

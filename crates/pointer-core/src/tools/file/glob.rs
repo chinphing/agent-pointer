@@ -231,6 +231,8 @@ pub(crate) fn execute_file_glob_payload(args: &serde_json::Value, root: &Path) -
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
 
     /// 容器里的绝对路径前缀（`/data/...`）在宿主上不存在。没有会话环境时必须报

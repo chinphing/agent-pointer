@@ -67,6 +67,8 @@ fn already_loaded_ids() -> HashSet<String> {
         .collect()
 }
 
+// 宿主访问例外：扫描 `~/.claude` / `~/.codex` 技能源（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn list_importable_in_root(root: &Path, loaded: &HashSet<String>) -> Vec<String> {
     let mut out = Vec::new();
     if !root.is_dir() {
@@ -88,6 +90,8 @@ fn list_importable_in_root(root: &Path, loaded: &HashSet<String>) -> Vec<String>
     out
 }
 
+// 宿主访问例外：扫描 `~/.claude` / `~/.codex` 技能源（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn probe_external_skill_sources() -> Result<ExternalSkillsProbeResult> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("无法解析用户主目录"))?;
     let loaded = already_loaded_ids();
@@ -121,6 +125,8 @@ pub fn dismiss_external_skills_prompt() -> Result<()> {
     mark_external_import_prompt_done()
 }
 
+// 宿主访问例外：扫描 `~/.claude` / `~/.codex` 技能源（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn import_external_skills(source_ids: &[String]) -> Result<SkillImportResult> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("无法解析用户主目录"))?;
     let specs: Vec<_> = external_source_specs(&home);

@@ -223,6 +223,8 @@ pub fn run() {
     // 桌面壳入口：先声明进程形态，档位判定与库打开都按桌面口径。
     pointer_core::process_entry::set(pointer_core::process_entry::ProcessEntry::Desktop);
     pointer_core::logging::init_backtrace_defaults();
+    // 进程级上下文：宿主资源的唯一来源（docs/zh-CN/design/session-environment-context.md 4.2）。
+    pointer_core::host::init_process_ctx();
     pointer_core::tls::ensure_rustls_crypto_provider();
 
     // 上次异常退出可能留下已停止的沙箱容器；只清 `status=exited` 的，不动在跑的。

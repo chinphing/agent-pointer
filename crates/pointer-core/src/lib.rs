@@ -1,3 +1,9 @@
+// 宿主访问门禁（docs/zh-CN/design/session-environment-context.md 阶段 1）：
+// `crates/pointer-core/clippy.toml` 的 `disallowed-methods` / `disallowed-types`
+// 全 crate 生效，但阶段 1 只强制 `tools/` `skills/` `plugins/` 三个模块——它们各自的
+// `mod.rs` 用 `#![deny(...)]` 覆盖这里的 allow。其余模块保持现状，阶段 3 逐个打开。
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 pub mod agent_events;
 pub mod agent_instance_scope;
 pub mod agents;
@@ -22,6 +28,7 @@ pub mod dotenv;
 pub mod edition;
 pub mod env;
 pub mod env_prompt;
+pub mod host;
 pub mod i18n;
 pub mod extensions;
 pub mod im_ask_user;

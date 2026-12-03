@@ -48,6 +48,8 @@ pub fn pointer_home_dir() -> Result<PathBuf> {
     crate::storage::pointer_home_dir()
 }
 
+// 宿主访问例外：技能宿主根 `host::skills_root()` 推导（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Curator-managed skill library (`~/.pointer/skills`).
 ///
 /// `POINTER_SKILLS_DIR` 可显式覆盖（测试隔离 / 平台发布目录）。
@@ -65,6 +67,8 @@ pub fn pointer_skills_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+// 宿主访问例外：技能宿主根 `host::skills_root()` 推导（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// System bundled skills (`{data_dir}/PointerApp/skills/`), immutable via manifest.
 pub fn system_skills_dir() -> Result<PathBuf> {
     let dir = storage::app_data_dir()?.join(LEGACY_SKILLS_DIR);
@@ -73,6 +77,8 @@ pub fn system_skills_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+// 宿主访问例外：技能宿主根 `host::skills_root()` 推导（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// User-managed imports.
 ///
 /// With a bound user environment this is `{home}/.pointer/skills/user`.
@@ -86,6 +92,8 @@ pub fn skills_dir() -> Result<PathBuf> {
     pointer_skills_dir()
 }
 
+// 宿主访问例外：技能宿主根 `host::skills_root()` 推导（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Control-plane org-skill download cache (`{app_data}/org-skills/`).
 ///
 /// Session discovery uses [`session_org_skills_dir`] / `skill_roots` under the
@@ -139,6 +147,8 @@ pub fn is_system_skills_path(path: &Path) -> bool {
         .is_some_and(|root| is_under(path, &root))
 }
 
+// 宿主访问例外：技能根与目标的前缀判定（`host::skills_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// `path` 是否位于 `root` 之下（双方都做 canonicalize，容忍符号链接与相对路径）。
 pub fn is_under(path: &Path, root: &Path) -> bool {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
@@ -188,6 +198,8 @@ pub fn apply_skill_dir_env(env: &mut HashMap<String, String>) {
     }
 }
 
+// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Point Python bytecode away from read-only skill overlays (`system` / `org`).
 ///
 /// Without this, CPython tries to write `__pycache__` next to `.py` on :ro mounts
@@ -227,6 +239,8 @@ fn session_skills_dir() -> Option<PathBuf> {
     }
 }
 
+// 宿主访问例外：`~/.agents/skills` 宿主技能源（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Codex / Agent standard user skill library (`~/.agents/skills`).
 pub fn home_agents_skills_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|home| agents_skills_dir_under(&home))
@@ -238,6 +252,8 @@ pub fn agents_skills_dir_under(home: &Path) -> PathBuf {
     home.join(AGENTS_SKILLS_DIR)
 }
 
+// 宿主访问例外：`~/.agents/skills` 归属判定（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// True when `path` is under `~/.agents/skills`.
 pub fn is_agents_skills_path(path: &Path) -> bool {
     let Some(root) = home_agents_skills_dir() else {
@@ -248,6 +264,8 @@ pub fn is_agents_skills_path(path: &Path) -> bool {
     canon.starts_with(&root)
 }
 
+// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn migrate_system_skills_layout_if_needed() -> Result<()> {
     let marker = storage::app_data_dir()?.join(".skills_system_layout_v2");
     if marker.exists() {
@@ -281,6 +299,8 @@ fn is_manifest_basename(name: &str) -> bool {
     name.eq_ignore_ascii_case("SKILL.md") || name.eq_ignore_ascii_case("skill.md")
 }
 
+// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Copy bundled skill directories into `{data_dir}/skills/` with `.bundled_manifest`.
 pub fn sync_bundled_skill_dirs(sources: &[PathBuf]) -> Result<Vec<String>> {
     let target_root = system_skills_dir()?;
@@ -335,6 +355,8 @@ pub fn sync_bundled_skill_dirs(sources: &[PathBuf]) -> Result<Vec<String>> {
 /// Deb / FHS install path for bundled skills (see `scripts/build-server-deb.mjs`).
 pub const DEB_SHARE_SKILLS_DIR: &str = "/usr/share/pointer-server/skills";
 
+// 宿主访问例外：随包技能源定位（`host::install()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Bundled skill source directories for pointer-server deploy.
 ///
 /// Search order:
@@ -396,6 +418,8 @@ pub fn install_deploy_bundled_skills() -> Result<()> {
     Ok(())
 }
 
+// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn copy_dir_recursive(source: &Path, target: &Path) -> Result<()> {
     fs::create_dir_all(target)?;
     for entry in fs::read_dir(source)? {
@@ -449,6 +473,8 @@ pub fn import_skill_path(source: &Path) -> Result<SkillImportResult> {
     import_skill_path_to(&skills_dir()?, source)
 }
 
+// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Same as [`import_skill_path`], into an explicit user-library root.
 pub fn import_skill_path_to(root: &Path, source: &Path) -> Result<SkillImportResult> {
     if !source.exists() {
@@ -505,6 +531,8 @@ pub fn import_skill_zip(bytes: &[u8]) -> Result<SkillImportResult> {
     import_skill_zip_to(&skills_dir()?, bytes)
 }
 
+// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Same as [`import_skill_zip`], into an explicit user-library root.
 pub fn import_skill_zip_to(root: &Path, bytes: &[u8]) -> Result<SkillImportResult> {
     if bytes.len() > MAX_ZIP_SIZE {
@@ -588,6 +616,8 @@ pub fn import_skill_zip_to(root: &Path, bytes: &[u8]) -> Result<SkillImportResul
     Ok(SkillImportResult { imported, skipped })
 }
 
+// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 把 zip 解到指定根目录（企业技能下发用），返回 `(目录名, 路径)`。
 ///
 /// 与 [`import_skill_zip`] 的差别：不写用户库、不标记 agent 创建、不静默跳过。
@@ -644,6 +674,8 @@ pub fn import_skill_zip_into(root: &Path, bytes: &[u8]) -> Result<(String, PathB
     Ok((dir_name, target))
 }
 
+// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn import_skill_zip_file_to(root: &Path, path: &Path) -> Result<SkillImportResult> {
     if !is_zip_file(path) {
         return Err(anyhow!(
@@ -655,6 +687,8 @@ fn import_skill_zip_file_to(root: &Path, path: &Path) -> Result<SkillImportResul
     import_skill_zip_to(root, &bytes)
 }
 
+// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn import_skill_dir_to(root: &Path, source: &Path) -> Result<SkillImportResult> {
     let mut imported = Vec::new();
     let mut skipped = Vec::new();
@@ -683,6 +717,8 @@ fn import_skill_dir_to(root: &Path, source: &Path) -> Result<SkillImportResult> 
     Ok(SkillImportResult { imported, skipped })
 }
 
+// 宿主访问例外：技能库目录遍历（`host::skills_root()`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn discover_skill_dirs(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if manifest_path_in_dir(root).is_some() {
@@ -724,6 +760,8 @@ pub fn install_skill_dir_to(root: &Path, source: &Path) -> Result<SkillDef> {
     install_skill_dir_internal(root, source, None)
 }
 
+// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn install_skill_dir_internal(
     root: &Path,
     source: &Path,
@@ -757,6 +795,8 @@ fn install_skill_dir_internal(
     Ok(skill)
 }
 
+// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in walkdir::WalkDir::new(src) {
@@ -887,6 +927,8 @@ pub fn read_skill_instructions_from_dir(dir: &Path) -> Result<(String, String)> 
     Ok((manifest.name, manifest.body))
 }
 
+// 宿主访问例外：技能导入/同步整目录拷贝到 `host::skills_root()`（阶段 3 改走 Environment）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn extract_skill_dir<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     base: &Path,
@@ -1107,6 +1149,8 @@ fn safe_join(root: &Path, rel: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use std::fs;
     use std::path::Path;

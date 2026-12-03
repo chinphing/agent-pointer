@@ -57,6 +57,8 @@ pub fn with_preserved_skill_runtime_dirs<T>(
     result
 }
 
+// 宿主访问例外：技能运行时目录暂存/恢复在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn stash_runtime_dirs(skill_dir: &Path) -> Result<Vec<Stash>> {
     let mut out = Vec::new();
     if !skill_dir.is_dir() {
@@ -101,6 +103,8 @@ fn stash_runtime_dirs(skill_dir: &Path) -> Result<Vec<Stash>> {
     Ok(out)
 }
 
+// 宿主访问例外：技能运行时目录暂存/恢复在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn restore_stash(item: Stash, replace_existing: bool) {
     let Stash { stash, restore_to } = item;
     if !stash.is_dir() {
@@ -139,6 +143,8 @@ fn restore_stash(item: Stash, replace_existing: bool) {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
 
     #[test]

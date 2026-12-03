@@ -60,6 +60,8 @@ impl PackageKind {
 const ORG_PLUGINS_CACHE_DIR: &str = "org-plugins";
 const USER_SKILLS_DIST_CACHE_DIR: &str = "user-skills-dist";
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Host cache for enterprise plugin zips (`{app_data}/org-plugins/`).
 pub fn org_plugins_cache_dir() -> Result<PathBuf> {
     let dir = crate::storage::app_data_dir()?.join(ORG_PLUGINS_CACHE_DIR);
@@ -67,6 +69,8 @@ pub fn org_plugins_cache_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Host cache for admin skills marked `library=user` (`{app_data}/user-skills-dist/`).
 pub fn user_skills_dist_cache_dir() -> Result<PathBuf> {
     let dir = crate::storage::app_data_dir()?.join(USER_SKILLS_DIST_CACHE_DIR);
@@ -79,6 +83,8 @@ pub fn plugins_root() -> Result<PathBuf> {
     org_plugins_cache_dir()
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Host path of this user's org bucket under their layout home.
 ///
 /// For skills this may be a symlink to `{app_data}/org-skills`; callers that
@@ -101,6 +107,8 @@ pub fn user_org_bucket(session_user_id: &str, kind: PackageKind) -> Result<PathB
     Ok(dir)
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Host path of this user's writable skill library (`skills/user`).
 pub fn user_skills_bucket(session_user_id: &str) -> Result<PathBuf> {
     let layout =
@@ -111,6 +119,8 @@ pub fn user_skills_bucket(session_user_id: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn copy_dir_overwrite(src: &Path, dst: &Path) -> Result<()> {
     super::runtime_dirs::with_preserved_skill_runtime_dirs(dst, || {
         if dst.exists() {
@@ -124,6 +134,8 @@ fn copy_dir_overwrite(src: &Path, dst: &Path) -> Result<()> {
     })
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
@@ -147,6 +159,8 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn copy_meta_file(cache: &Path, user_root: &Path, name: &str) -> Result<()> {
     let src = cache.join(name);
     if !src.is_file() {
@@ -158,6 +172,8 @@ fn copy_meta_file(cache: &Path, user_root: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Copy packages from a host cache into a user-tree bucket.
 ///
 /// Skips a destination that diverges from both the cache and the last
@@ -396,6 +412,8 @@ pub fn materialize_all_for_user(session_user_id: &str) {
     }
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 插件目录的内容哈希：所有文件的 (相对路径, 内容 sha256) 排序后再哈希。
 /// 技能用 `SKILL.md` 单文件哈希就够，插件没有统一入口文件，只能整目录算。
 pub fn plugin_dir_hash(dir: &Path) -> Result<String> {
@@ -503,6 +521,8 @@ struct ManifestEntry {
     local_hash: String,
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn read_manifest(root: &Path) -> HashMap<String, ManifestEntry> {
     let mut out = HashMap::new();
     let Ok(raw) = fs::read_to_string(root.join(ORG_MANIFEST)) else {
@@ -530,6 +550,8 @@ fn read_manifest(root: &Path) -> HashMap<String, ManifestEntry> {
     out
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn write_manifest(root: &Path, entries: &HashMap<String, ManifestEntry>) -> Result<()> {
     let path = root.join(ORG_MANIFEST);
     let mut slugs: Vec<&String> = entries.keys().collect();
@@ -570,6 +592,8 @@ pub struct SyncReport {
     pub failed: Vec<(String, String)>,
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 纯计算：对比本地目录与远端清单，决定要下载/删除什么。不碰网络。
 pub fn plan(root: &Path, kind: PackageKind, catalog: &Catalog) -> Result<SyncPlan> {
     let mut out = SyncPlan::default();
@@ -654,6 +678,8 @@ pub fn plan(root: &Path, kind: PackageKind, catalog: &Catalog) -> Result<SyncPla
     Ok(out)
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 把计划落到磁盘。`packages` 里是要下载的包的字节（key = 安装目录名）。
 pub fn apply(
     root: &Path,
@@ -776,6 +802,8 @@ struct Policy {
     default_on: Vec<String>,
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn write_policy(root: &Path, default_on: Vec<String>) -> Result<()> {
     let path = root.join(POLICY_FILE);
     let body = serde_json::to_vec_pretty(&Policy { default_on })?;
@@ -785,6 +813,8 @@ fn write_policy(root: &Path, default_on: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn read_policy(root: &Path) -> Vec<String> {
     let Ok(raw) = fs::read_to_string(root.join(POLICY_FILE)) else {
         return Vec::new();
@@ -805,6 +835,8 @@ fn policy_root_for_default_on() -> Option<PathBuf> {
     external::org_skills_cache_dir().ok()
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn cached_default_on() -> Vec<String> {
     use std::sync::OnceLock;
 
@@ -846,6 +878,8 @@ pub fn default_on_skill_ids() -> Vec<String> {
 /// 目录缓存：让 UI 能列出「企业提供了哪些插件、哪些还没装」。
 const CATALOG_CACHE: &str = ".org_catalog.json";
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn write_catalog_cache(root: &Path, catalog: &Catalog) -> Result<()> {
     let path = root.join(CATALOG_CACHE);
     let body = serde_json::to_vec_pretty(catalog)?;
@@ -855,6 +889,8 @@ fn write_catalog_cache(root: &Path, catalog: &Catalog) -> Result<()> {
     Ok(())
 }
 
+// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn read_catalog_cache_at(root: &Path) -> Vec<RemoteSkill> {
     let Ok(raw) = fs::read_to_string(root.join(CATALOG_CACHE)) else {
         return Vec::new();
@@ -1203,6 +1239,8 @@ pub fn start_background_loop(state: std::sync::Arc<crate::chat_service::AppState
     });
 }
 
+// 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #[cfg(test)]
 fn temp_root(tag: &str) -> std::path::PathBuf {
     let mut path = std::env::temp_dir();
@@ -1218,6 +1256,8 @@ fn temp_root(tag: &str) -> std::path::PathBuf {
     path
 }
 
+// 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #[cfg(test)]
 fn build_zip(manifest_name: &str, body: &str) -> Vec<u8> {
     use std::io::Write;
@@ -1236,6 +1276,8 @@ fn build_zip(manifest_name: &str, body: &str) -> Vec<u8> {
     buffer
 }
 
+// 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #[cfg(test)]
 fn build_plugin_zip(plugin_id: &str) -> Vec<u8> {
     use std::io::Write;
@@ -1256,6 +1298,8 @@ fn build_plugin_zip(plugin_id: &str) -> Vec<u8> {
     buffer
 }
 
+// 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #[cfg(test)]
 fn remote(slug: &str, hash: &str) -> RemoteSkill {
     RemoteSkill {
@@ -1273,6 +1317,8 @@ fn remote(slug: &str, hash: &str) -> RemoteSkill {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
 
     fn catalog_with(skills: Vec<RemoteSkill>) -> Catalog {

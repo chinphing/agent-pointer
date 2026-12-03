@@ -50,6 +50,8 @@ struct UsageStore {
     skills: HashMap<String, UsageRecord>,
 }
 
+// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn skill_dir_hash(skill_dir: &Path) -> Result<String> {
     let manifest = manifest_path_in_dir(skill_dir)
         .ok_or_else(|| anyhow!("missing SKILL.md in {}", skill_dir.display()))?;
@@ -58,6 +60,8 @@ pub fn skill_dir_hash(skill_dir: &Path) -> Result<String> {
     Ok(format!("{:x}", digest))
 }
 
+// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn read_bundled_manifest_names(root: &Path) -> HashSet<String> {
     let path = root.join(BUNDLED_MANIFEST);
     if !path.exists() {
@@ -77,6 +81,8 @@ pub fn read_bundled_manifest_names(root: &Path) -> HashSet<String> {
         .collect()
 }
 
+// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn read_bundled_origin_hash(root: &Path, skill_id: &str) -> Option<String> {
     let path = root.join(BUNDLED_MANIFEST);
     let raw = fs::read_to_string(path).ok()?;
@@ -94,6 +100,8 @@ pub fn read_bundled_origin_hash(root: &Path, skill_id: &str) -> Option<String> {
     None
 }
 
+// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn upsert_bundled_manifest_entry(root: &Path, skill_id: &str, hash: &str) -> Result<()> {
     let path = root.join(BUNDLED_MANIFEST);
     let mut lines: Vec<String> = if path.exists() {
@@ -132,6 +140,8 @@ pub fn upsert_bundled_manifest_entry(root: &Path, skill_id: &str, hash: &str) ->
     Ok(())
 }
 
+// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -160,6 +170,8 @@ fn load_usage() -> UsageStore {
     load_usage_at_path(&path)
 }
 
+// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn load_usage_at_path(path: &Path) -> UsageStore {
     if !path.exists() {
         return UsageStore::default();
@@ -174,6 +186,8 @@ fn save_usage(store: &UsageStore) -> Result<()> {
     save_usage_at_path(&usage_path()?, store)
 }
 
+// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn save_usage_at_path(path: &Path, store: &UsageStore) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, serde_json::to_string_pretty(store)?)?;
@@ -209,6 +223,8 @@ fn mark_in_store(store: &mut UsageStore, skill_id: &str, imported_from: Option<&
     }
 }
 
+// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 从 origin manifest 里删掉一条（技能下架时用）。
 pub fn remove_manifest_entry(root: &Path, skill_id: &str) -> Result<()> {
     let path = root.join(BUNDLED_MANIFEST);
@@ -247,6 +263,8 @@ pub fn is_system_bundled(skill_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn is_agent_created(skill_id: &str) -> bool {
     if is_system_bundled(skill_id) {
         return false;
@@ -293,6 +311,8 @@ pub fn external_probe_marker_path() -> Result<PathBuf> {
     Ok(super::external::pointer_home_dir()?.join(EXTERNAL_PROBE_MARKER))
 }
 
+// 宿主访问例外：技能清单/使用记录落在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn should_prompt_external_import() -> bool {
     external_probe_marker_path()
         .ok()
@@ -323,6 +343,8 @@ pub fn sync_bundled_entry_if_unchanged(
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use tempfile::TempDir;
 

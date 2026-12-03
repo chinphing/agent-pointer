@@ -1,3 +1,8 @@
+// 宿主访问门禁（docs/zh-CN/design/session-environment-context.md 阶段 1）：
+// 技能层子树禁止裸碰宿主 fs / Path 判定 / dirs / tempfile，一律走 host:: 具名资源
+// 或持有 Environment。合法例外必须在使用点 #[allow] 并写清用的是哪个资源。
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 pub mod builtin;
 pub mod curator;
 pub mod external;
@@ -287,6 +292,8 @@ pub fn skill_manifest_path(skill: &SkillDef) -> Option<PathBuf> {
         .or_else(|| Some(Path::new(source).join("SKILL.md")))
 }
 
+// 宿主访问例外：`~/` 前缀展开成宿主主目录（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn resolve_compact_home_prefixes() -> Vec<PathBuf> {
     let mut homes = Vec::new();
     if let Some(home) = dirs::home_dir() {
@@ -412,6 +419,8 @@ fn substitute_base_dir_in_skill_body(body: &str, skill_dir: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use std::fs;
     use std::path::Path;

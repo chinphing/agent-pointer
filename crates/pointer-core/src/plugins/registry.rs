@@ -135,6 +135,8 @@ impl PluginRegistry {
         self
     }
 
+    // 宿主访问例外：授权状态文件在用户 Home 的 `.pointer` 状态目录（`host::user_home`）；卸载删的是 `record.dir`，用户树 `host::plugins_root()` 或 `host::app_data()/server-plugins`（阶段 1 只加门禁；阶段 3 迁移时删除）。
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     /// 授权状态文件路径（用户 Home 状态目录，不在插件代码树内）。
     fn auth_path(&self) -> Result<PathBuf> {
         match &self.auth_path_override {
@@ -412,6 +414,8 @@ impl PluginRegistry {
         Ok(())
     }
 
+    // 宿主访问例外：授权状态文件在用户 Home 的 `.pointer` 状态目录（`host::user_home`）；卸载删的是 `record.dir`，用户树 `host::plugins_root()` 或 `host::app_data()/server-plugins`（阶段 1 只加门禁；阶段 3 迁移时删除）。
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     /// 卸载：删除插件目录 + 清除授权记录。
     pub fn uninstall(&self, id: &str) -> Result<()> {
         self.reject_server_scope(id)?;
@@ -622,6 +626,8 @@ fn dummy_manifest() -> PluginManifest {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use std::fs;
 

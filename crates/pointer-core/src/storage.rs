@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Once, OnceLock};
+use std::sync::OnceLock;
 
 /// Production subfolder under the OS user data directory (`dirs::data_dir()`).
 pub const APP_DATA_SUBDIR: &str = "PointerApp";
@@ -203,8 +203,6 @@ impl Drop for TestAppDataUnavailable {
         TEST_APP_DATA_UNAVAILABLE.with(|flag| flag.set(false));
     }
 }
-
-static LEGACY_MIGRATION_ONCE: Once = Once::new();
 
 fn default_app_data_subdir() -> &'static str {
     if cfg!(debug_assertions) {
@@ -977,20 +975,78 @@ fn default_debug_menus_enabled() -> bool {
     false
 }
 
-/// Run once per process: migrate legacy `settings.json` theme → `user_settings.json`,
-/// then lift a legacy `contextBudgetTokens` on disk.
+/// 旧数据迁移入口（按**当前身份**幂等）。
+///
+/// 拿不到身份时什么都不做，也**不留任何「已迁移」标记**：启动期
+/// （[`crate::chat_service::AppState::try_new`]）还没有身份，这里烧掉标记会让
+/// 整个进程此后永不迁移（server / managed 桌面就是这样）。身份确定后由
+/// 回合入口或 [`ensure_legacy_settings_migrated_for`] 的调用点再跑一次。
 pub fn ensure_legacy_settings_migrated() {
-    LEGACY_MIGRATION_ONCE.call_once(|| {
-        if let Err(e) = migrate_legacy_settings_if_needed() {
-            log::warn!("storage: legacy settings migration failed: {e}");
-        }
-        if let Err(e) = migrate_legacy_context_budget_on_disk() {
-            log::warn!("storage: legacy context budget migration failed: {e}");
-        }
-    });
+    match settings_owner_id() {
+        Some(uid) => ensure_legacy_settings_migrated_for(&uid),
+        None => log::info!("storage: skip legacy migration, no current user"),
+    }
 }
 
-/// Rewrite a legacy `contextBudgetTokens` on disk, once per process.
+/// 为指定用户跑旧数据迁移：旧 `settings.json` → 该用户 home 的 `settings.json`，
+/// 再把磁盘上遗留的 `contextBudgetTokens` 抬到当前默认值。
+///
+/// 幂等靠**每用户标记文件**（[`legacy_migration_marker_path_for`]），不靠进程级
+/// 内存状态：同一用户在一个进程内重复调用只跑一次，跨进程也只跑一次。
+/// 迁移失败不写标记——下次调用（或下次启动）会重试；失败只记日志，不阻塞调用方。
+pub fn ensure_legacy_settings_migrated_for(uid: &str) {
+    let uid = uid.trim();
+    if uid.is_empty() {
+        return;
+    }
+    let marker = match legacy_migration_marker_path_for(uid) {
+        Ok(path) => path,
+        Err(e) => {
+            log::warn!("storage: legacy migration skipped for {uid}: {e:#}");
+            return;
+        }
+    };
+    if marker.exists() {
+        return;
+    }
+    let mut migrated = true;
+    if let Err(e) = migrate_legacy_settings_if_needed_for(uid) {
+        log::warn!("storage: legacy settings migration failed for {uid}: {e}");
+        migrated = false;
+    }
+    if let Err(e) = migrate_legacy_context_budget_for(uid) {
+        log::warn!("storage: legacy context budget migration failed for {uid}: {e}");
+        migrated = false;
+    }
+    if !migrated {
+        return;
+    }
+    if let Some(parent) = marker.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            log::warn!("storage: create {} failed: {e}", parent.display());
+            return;
+        }
+    }
+    if let Err(e) = fs::write(&marker, b"1\n") {
+        log::warn!("storage: write {} failed: {e}", marker.display());
+    }
+}
+
+/// 每用户「旧数据迁移已完成」标记：`{home}/.pointer/legacy_settings_migration.done`。
+///
+/// 纯路径计算，不建目录；标记本身由 [`ensure_legacy_settings_migrated_for`] 写。
+fn legacy_migration_marker_path_for(uid: &str) -> Result<PathBuf> {
+    let uid = uid.trim();
+    if uid.is_empty() {
+        anyhow::bail!("旧数据迁移缺少当前用户");
+    }
+    let home = crate::user_data_paths::user_home_host_root(uid, "")?;
+    Ok(home
+        .join(".pointer")
+        .join("legacy_settings_migration.done"))
+}
+
+/// Rewrite a legacy `contextBudgetTokens` in one user's `settings.json`.
 ///
 /// `contextBudgetTokens` used to default to 100k–120k. `migrate_legacy_context_budget_tokens`
 /// lifts those to 256k, but it only ever ran on the merged **in-memory** copy:
@@ -1000,16 +1056,7 @@ pub fn ensure_legacy_settings_migrated() {
 ///
 /// This edits the JSON in place instead of round-tripping through `UserSettings`:
 /// `load_user_settings` decrypts `enc:v1:` provider keys, so writing that struct back would put
-/// plaintext keys on disk, and `save_user_settings` calls this function's own `Once` cell
-/// (`ensure_legacy_settings_migrated`) and would deadlock. Only one number changes here.
-fn migrate_legacy_context_budget_on_disk() -> Result<()> {
-    let Some(uid) = settings_owner_id() else {
-        log::info!("storage: skip context budget migration, no current user");
-        return Ok(());
-    };
-    migrate_legacy_context_budget_for(&uid)
-}
-
+/// plaintext keys on disk. Only one number changes here.
 fn migrate_legacy_context_budget_for(uid: &str) -> Result<()> {
     let path = user_settings_path_for(uid)?;
     if !path.exists() {
@@ -1044,16 +1091,16 @@ fn migrate_context_budget_field(doc: &mut serde_json::Value) -> Option<(u32, u32
     Some((current, migrated))
 }
 
-fn migrate_legacy_settings_if_needed() -> Result<()> {
+/// 把旧 `settings.json` 迁到指定用户 home，并把它改名为 `settings.json.migrated`。
+///
+/// 这一步本身是全局一次性的（`settings.json.migrated` 就是它的标记）：第一个拿到
+/// 身份的用户接收这份旧设置，之后的用户不会再被覆盖。
+fn migrate_legacy_settings_if_needed_for(uid: &str) -> Result<()> {
     let legacy = settings_path()?;
     let migrated = settings_migrated_path()?;
     if !legacy.exists() || migrated.exists() {
         return Ok(());
     }
-    let Some(uid) = settings_owner_id() else {
-        log::warn!("storage: skip legacy settings.json migration, no current user");
-        return Ok(());
-    };
     log::info!("storage: migrating legacy settings.json → {uid} home settings");
     let raw = fs::read_to_string(&legacy)?;
     let stored: StoredSettings = serde_json::from_str(&raw).unwrap_or_default();
@@ -1061,7 +1108,7 @@ fn migrate_legacy_settings_if_needed() -> Result<()> {
     if user.theme.trim().is_empty() {
         user.theme = default_theme();
     }
-    write_user_settings_file(&uid, &user)?;
+    write_user_settings_file(uid, &user)?;
     fs::rename(&legacy, &migrated)?;
     log::info!(
         "storage: legacy settings.json renamed to {}",
@@ -1114,7 +1161,7 @@ pub fn load_user_settings() -> Result<UserSettings> {
 /// 读取某个用户 `home/.pointer/settings.json`，不叠加运行时覆盖。
 /// 文件不存在时用默认值，不读取系统目录里的旧文件。
 pub fn load_user_settings_for(uid: &str) -> Result<UserSettings> {
-    ensure_legacy_settings_migrated();
+    ensure_legacy_settings_migrated_for(uid);
     if let Err(error) = migrate_legacy_context_budget_for(uid) {
         log::warn!("storage: context budget migration failed for {uid}: {error:#}");
     }
@@ -1386,7 +1433,7 @@ pub fn ensure_share_settings_seeded_from(user: &UserSettings) -> UserSettings {
 /// Provider keys the user typed are encrypted inline as `enc:v1:<base64>`.
 /// Platform-injected keys never pass through here.
 pub fn save_user_settings_for(uid: &str, user: &UserSettings) -> Result<()> {
-    ensure_legacy_settings_migrated();
+    ensure_legacy_settings_migrated_for(uid);
     let mut to_save = user.clone();
     to_save.media_oss = Default::default();
     // Share layer owns providers / model / generation / parallel caps.
@@ -2071,7 +2118,7 @@ mod legacy_context_budget_tests {
             "legacy migration must not read the system user_settings.json"
         );
 
-        migrate_legacy_context_budget_on_disk().expect("migrate");
+        migrate_legacy_context_budget_for(crate::platform_auth::LOCAL_USER_ID).expect("migrate");
 
         let after: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
@@ -2081,7 +2128,8 @@ mod legacy_context_budget_tests {
         // Idempotent: a second call must not rewrite the file.
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        migrate_legacy_context_budget_on_disk().expect("second migrate");
+        migrate_legacy_context_budget_for(crate::platform_auth::LOCAL_USER_ID)
+            .expect("second migrate");
         let mtime_after = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         assert_eq!(mtime, mtime_after, "second run must be a no-op");
 
@@ -2103,7 +2151,8 @@ mod legacy_context_budget_tests {
         let before: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
         let before_value = before["contextBudgetTokens"].clone();
-        migrate_legacy_context_budget_on_disk().expect("migrate");
+        let uid = settings_owner_id().expect("identity");
+        migrate_legacy_context_budget_for(&uid).expect("migrate");
         let after: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
         println!(
@@ -2114,6 +2163,131 @@ mod legacy_context_budget_tests {
             after["contextBudgetTokens"].as_u64().unwrap() != 122_880,
             "legacy value must be gone"
         );
+    }
+}
+
+#[cfg(test)]
+mod legacy_migration_tests {
+    use super::*;
+
+    fn with_temp_data_dir<F: FnOnce(&Path)>(f: F) {
+        let _lock = test_app_data_dir_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "pointer-legacy-migration-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        set_test_app_data_dir(dir.clone());
+        f(&dir);
+        clear_test_app_data_dir();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_json(path: &Path, value: &serde_json::Value) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("settings dir");
+        }
+        fs::write(path, serde_json::to_vec_pretty(value).expect("json")).expect("write");
+    }
+
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(path).expect("read")).expect("parse")
+    }
+
+    /// 回归：server 启动期（`AppState::try_new`）没有身份，那次调用不能把
+    /// 「已迁移」状态烧掉——登录后的第一个回合必须还能真正迁移。
+    #[test]
+    fn migration_still_runs_after_a_no_identity_startup_call() {
+        with_temp_data_dir(|_dir| {
+            assert!(settings_owner_id().is_none(), "precondition: no identity");
+            let legacy = settings_path().expect("legacy path");
+            // `StoredSettings` 没有给 providers/model/temperature/maxTokens 默认值，
+            // 少一个就整体解析失败 → 落回默认值。这里写一份能解析的旧配置。
+            write_json(
+                &legacy,
+                &serde_json::json!({
+                    "providers": [],
+                    "model": "gpt-4o",
+                    "temperature": 0.7,
+                    "max_tokens": 4096,
+                    "theme": "dark"
+                }),
+            );
+
+            // 启动期：还没有身份。
+            ensure_legacy_settings_migrated();
+            assert!(legacy.exists(), "无身份时不能动旧 settings.json");
+            assert!(
+                !legacy_migration_marker_path_for("alice")
+                    .expect("marker path")
+                    .exists(),
+                "无身份时不能写「已迁移」标记"
+            );
+
+            // 登录后的第一个回合：身份已知。
+            let _operator =
+                crate::session_user_env::SessionUserIdGuard::enter("alice".to_string());
+            ensure_legacy_settings_migrated();
+
+            assert!(
+                !legacy.exists(),
+                "有身份后必须真的迁移（旧 settings.json 应改名）"
+            );
+            assert!(settings_migrated_path().expect("migrated path").exists());
+            let user_settings =
+                read_json(&user_settings_path_for("alice").expect("user settings path"));
+            assert_eq!(user_settings["theme"], serde_json::json!("dark"));
+        });
+    }
+
+    /// 同一用户重复调用只迁移一次：标记已经写了，之后即使文件里又出现旧值也不再改写。
+    /// （幂等靠每用户标记，不靠「内容看起来像旧的」。）
+    #[test]
+    fn second_call_for_the_same_user_does_not_migrate_again() {
+        with_temp_data_dir(|_dir| {
+            let path = user_settings_path_for("alice").expect("user settings path");
+            write_json(&path, &serde_json::json!({ "contextBudgetTokens": 122_880 }));
+
+            ensure_legacy_settings_migrated_for("alice");
+            assert_eq!(read_json(&path)["contextBudgetTokens"], serde_json::json!(256 * 1024));
+            assert!(legacy_migration_marker_path_for("alice")
+                .expect("marker path")
+                .exists());
+
+            // 用户/旧版本又把旧值写回来：标记在，就不能再被迁移。
+            write_json(&path, &serde_json::json!({ "contextBudgetTokens": 122_880 }));
+            ensure_legacy_settings_migrated_for("alice");
+            assert_eq!(
+                read_json(&path)["contextBudgetTokens"],
+                serde_json::json!(122_880),
+                "第二次调用必须什么都不做"
+            );
+        });
+    }
+
+    /// 每个用户各自迁移自己的 `settings.json`，互不影响。
+    #[test]
+    fn each_user_migrates_their_own_settings() {
+        with_temp_data_dir(|_dir| {
+            let alice = user_settings_path_for("alice").expect("alice settings path");
+            let bob = user_settings_path_for("bob").expect("bob settings path");
+            write_json(&alice, &serde_json::json!({ "contextBudgetTokens": 122_880 }));
+            write_json(&bob, &serde_json::json!({ "contextBudgetTokens": 100_000 }));
+
+            ensure_legacy_settings_migrated_for("alice");
+            ensure_legacy_settings_migrated_for("bob");
+
+            assert_eq!(read_json(&alice)["contextBudgetTokens"], serde_json::json!(256 * 1024));
+            assert_eq!(read_json(&bob)["contextBudgetTokens"], serde_json::json!(256 * 1024));
+            assert!(legacy_migration_marker_path_for("alice")
+                .expect("alice marker")
+                .exists());
+            assert!(legacy_migration_marker_path_for("bob")
+                .expect("bob marker")
+                .exists());
+        });
     }
 }
 

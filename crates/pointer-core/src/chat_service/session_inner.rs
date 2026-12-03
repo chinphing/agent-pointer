@@ -291,6 +291,11 @@ async fn run_chat_turn(
     }
     let session_user_id = state.session_index.session_user_id(conversation_id)?;
 
+    // 旧数据迁移按用户幂等：身份在这里第一次确定。server / managed 桌面启动期
+    // （`AppState::try_new`）还没有身份，那次调用不会写「已迁移」标记，所以登录后的
+    // 第一个回合必须在这里补上。重复调用只命中每用户标记，不会重复写。
+    crate::storage::ensure_legacy_settings_migrated_for(&session_user_id);
+
     // 接口创建的会话（POST /api/chat、webhook/IM 壳）不带工作区，落库该会话自己
     // 用户的默认项目，右侧工作区面板才不会空白。归属用会话行的 `session_user_id`，
     // 不是当前登录者；已有工作区的会话不动（幂等）。

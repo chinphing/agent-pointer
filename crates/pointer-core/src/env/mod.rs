@@ -1817,7 +1817,7 @@ mod tests {
         ("skills/org_sync.rs", "host::skills_root", "组织技能 / 插件同步（含 `host::plugins_root`）", 26),
         ("skills/runtime_dirs.rs", "host::skills_root", "技能运行时目录暂存 / 恢复", 4),
         ("skills/shared_link.rs", "host::skills_root", "共享桶符号链接", 5),
-        ("storage.rs", "host::app_data", "应用数据目录的推导与创建——`host::app_data()` 的实现来源", 27),
+        ("storage.rs", "host::app_data", "应用数据目录的推导与创建——`host::app_data()` 的实现来源；旧数据迁移的每用户标记文件（`{home}/.pointer/legacy_settings_migration.done`）也落在这里", 29),
         ("storage_migration.rs", "host::app_data", "应用数据目录迁移", 3),
         ("task_board/persistence/sqlite.rs", "host::app_data", "任务看板库目录", 1),
         ("token_usage_store.rs", "host::app_data", "用量统计库", 5),

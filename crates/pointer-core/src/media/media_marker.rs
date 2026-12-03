@@ -130,7 +130,8 @@ fn attachment_abs_path(att: &MediaAttachment) -> Option<PathBuf> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Ok(p) = crate::media::store::media_abs_path(rel) {
+        // 附件记录自带会话段：不读线程身份，后台/换线程结果一致。
+        if let Ok(p) = crate::media::store::media_abs_path_unscoped(rel) {
             if p.is_file() {
                 return Some(p);
             }

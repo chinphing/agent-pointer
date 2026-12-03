@@ -510,7 +510,7 @@ pub fn bind_cached(conversation_id: &str) -> Option<EnvironmentGuard> {
 /// 线程上残留的是另一个用户的沙箱（或 `DeniedEnv`）时，按当前用户重新绑定，
 /// 不把 admin 的本机执行留在上一个用户的环境里。
 ///
-/// 返回 `String` 是为了对齐现有 `ConversationWorkspaceGuard` / `SessionWorkDirGuard` 的入参类型。
+/// 返回 `String` 是为了对齐 `SessionWorkDirGuard` 的入参类型。
 pub fn bind_and_resolve_workspace(
     conversation_id: &str,
     session_user_id: &str,

@@ -292,7 +292,8 @@ mod tests {
         }
 
         fn local_abs_path(&self) -> String {
-            crate::media::store::media_abs_path(&self.rel)
+            // actor 显式给出（夹具绑定的是这个 uid），不再依赖线程身份。
+            crate::media::store::media_abs_path(Some("delegation-test-user"), &self.rel)
                 .expect("media abs path")
                 .display()
                 .to_string()

@@ -287,6 +287,7 @@ fn sandbox_chat_media_preview_reads_data_volume_from_env() {
     let arc: Arc<dyn Environment> = Arc::new(env);
 
     let preview = read_chat_media_preview_in_env(
+        None,
         "v2/uabc/attachments/conv1/pic.png",
         Some(arc),
     )
@@ -304,6 +305,7 @@ fn sandbox_chat_media_body_reads_env_when_host_mount_has_no_file() {
     env.put("/data/media/chat/conv1/clip.mp4", b"fake-mp4");
 
     let (body, mime, name) = chat_media_body_in_env(
+        None,
         "v2/uabc/media/chat/conv1/clip.mp4",
         Some(&env),
         MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
@@ -325,6 +327,7 @@ fn sandbox_chat_media_body_uses_env_even_when_host_mount_present() {
     env.put("/data/attachments/conv1/pic.png", PNG_BYTES);
 
     let (body, _, _) = chat_media_body_in_env(
+        None,
         "v2/uabc/attachments/conv1/pic.png",
         Some(&env),
         MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
@@ -336,7 +339,7 @@ fn sandbox_chat_media_body_uses_env_even_when_host_mount_present() {
 
 #[test]
 fn chat_media_without_env_does_not_read_guest_path() {
-    let err = read_chat_media_preview_in_env("v2/uabc/attachments/conv1/pic.png", None)
+    let err = read_chat_media_preview_in_env(None, "v2/uabc/attachments/conv1/pic.png", None)
         .expect_err("no session environment");
     let message = format!("{err:#}");
     // 没有会话环境、也没有显式身份：媒体守卫直接拒绝（不再静默放行去读宿主 / guest 路径）。

@@ -393,8 +393,8 @@ async fn run_chat_turn(
     if let Err(error) = state.plugins.scan_bound() {
         log::warn!("plugins: scan for user={session_user_id} failed: {error:#}");
     }
-    // 这里**不要**再进 `ConversationWorkspaceGuard` / `SessionWorkDirGuard` /
-    // `SessionUserIdGuard` / `AccessHostGuard`。它们会在整个回合的数百个 await
+    // 这里**不要**再进 `SessionWorkDirGuard` / `SessionUserIdGuard` /
+    // `AccessHostGuard` 这类线程槽。它们会在整个回合的数百个 await
     // 之间持有 thread-local：future 一旦被调度到别的 worker 线程，guard 和读取点
     // 就分离了，读到的是空值或上一个回合留在该线程上的残留。
     //

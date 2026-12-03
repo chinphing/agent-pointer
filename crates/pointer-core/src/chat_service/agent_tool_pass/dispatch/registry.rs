@@ -1,7 +1,7 @@
 //! Default registry invoke with file/computer profile guards.
 
 use crate::agents::{AgentProfile, FileToolLeadProfileGuard};
-use crate::tools::file::{resolve_writable_path, ConversationWorkspaceGuard};
+use crate::tools::file::resolve_writable_path;
 use std::path::Path;
 
 use super::super::super::app_state::{AppState, ToolExecutionScope};
@@ -74,17 +74,14 @@ pub(super) async fn dispatch_registry_invoke_with_profile(
         resolve_workspace_root(conversation_id, &session_user_id, workspace_root);
     let _file_tool_profile_guard = FileToolLeadProfileGuard::enter(file_profile.clone());
 
-    // Re-establish thread-local workspace root: tokio may have moved us to a
-    // different worker thread since `ConversationWorkspaceGuard::enter` was set
-    // in `run_chat_inner`, so the thread-local is empty here.
     // 执行环境绑定（§3.4）：tokio 可能换了工作线程，这里按会话重放；
     // 沙箱档位下工作区根是 guest 路径 `/data/workspaces…`。
+    // 工作区不再写线程局部：下面的 `ToolContext` 显式携带它，工具只认 `ctx`。
     let (_env_guard, tool_workspace) = crate::env::session_env::bind_and_resolve_workspace(
         conversation_id,
         &session_user_id,
         resolved_workspace.clone(),
     )?;
-    let _workspace_guard = ConversationWorkspaceGuard::enter(tool_workspace.clone());
     let _work_dir_guard =
         crate::session_work_dir_env::SessionWorkDirGuard::enter(tool_workspace.clone());
     let _session_user_guard =

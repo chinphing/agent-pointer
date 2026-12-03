@@ -4,7 +4,7 @@ use crate::models::MediaAttachment;
 use serde_json::{json, Value};
 
 use super::path_hint::MEDIA_URI_SCHEME;
-use super::store::media_abs_path;
+use super::store::media_abs_path_unscoped;
 
 pub const USER_ATTACHMENTS_MARKER: &str = "<!-- pointer-user-attachments -->";
 pub const DELIVERED_ATTACHMENTS_MARKER: &str = "<!-- pointer-delivered-attachments -->";
@@ -66,7 +66,8 @@ pub fn attachment_local_abs_path(att: &MediaAttachment) -> Option<String> {
             log::warn!("attachment: refuse host absolute storage path");
             return None;
         }
-        return media_abs_path(rel)
+        // 附件记录本身属于本会话：归属由 rel 自带的会话段决定，不读线程身份。
+        return media_abs_path_unscoped(rel)
             .ok()
             .map(|p| p.display().to_string())
             .filter(|s| !s.is_empty());

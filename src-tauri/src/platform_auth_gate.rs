@@ -30,8 +30,14 @@ pub async fn require_logged_in(
 pub fn enter_operator(
     state: &Arc<AppState>,
 ) -> Option<pointer_core::session_user_env::SessionUserIdGuard> {
+    operator_user_id(state).map(pointer_core::session_user_env::SessionUserIdGuard::enter)
+}
+
+/// 当前桌面操作者的 uid（与 [`enter_operator`] 同一来源）。
+///
+/// 需要**显式 actor** 的调用（媒体路径解析）用它，而不是让下游去读线程身份。
+pub fn operator_user_id(state: &Arc<AppState>) -> Option<String> {
     pointer_core::platform_auth::owner_user_id(state.active_platform_auth().as_ref())
-        .map(pointer_core::session_user_env::SessionUserIdGuard::enter)
 }
 
 /// Desktop attachment / session-scoped paths: refresh, logged_in, and platform user id.

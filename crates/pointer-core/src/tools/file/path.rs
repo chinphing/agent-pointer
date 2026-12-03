@@ -1,6 +1,5 @@
 use anyhow::{anyhow, Result};
 use globset::{Glob, GlobSetBuilder};
-use std::cell::RefCell;
 use std::path::{Component, Path, PathBuf};
 
 use crate::env::{ReadScope, WriteScope};
@@ -172,70 +171,6 @@ pub(crate) const SKIP_EXT: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "zip", "gz", "7z", "rar", "exe", "dll",
     "so", "dylib", "wasm", "mp3", "mp4", "avi", "mkv", "ttf", "woff", "woff2", "eot",
 ];
-thread_local! {
-    static CONVERSATION_WORKSPACE_ROOT: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
-/// Thread-local workspace override for an in-flight chat run (set for the whole `run_chat`).
-pub struct ConversationWorkspaceGuard {
-    previous: Option<String>,
-}
-
-impl ConversationWorkspaceGuard {
-    pub fn enter(workspace: String) -> Self {
-        let previous = CONVERSATION_WORKSPACE_ROOT.with(|c| {
-            let mut g = c.borrow_mut();
-            let next = if workspace.trim().is_empty() {
-                None
-            } else {
-                Some(workspace)
-            };
-            std::mem::replace(&mut *g, next)
-        });
-        Self { previous }
-    }
-}
-
-impl Drop for ConversationWorkspaceGuard {
-    fn drop(&mut self) {
-        CONVERSATION_WORKSPACE_ROOT.with(|c| {
-            *c.borrow_mut() = self.previous.take();
-        });
-    }
-}
-
-/// Lightweight save/restore guard for sub-agent execution.
-///
-/// Wraps a single agent run (lead or sub-agent): saves the current thread-local
-/// workspace root, sets it to `agent_workspace_root`, and restores the original
-/// on drop.  This prevents sub-agents from contaminating the parent's workspace
-/// in `CONVERSATION_WORKSPACE_ROOT`.
-pub struct AgentWorkspaceGuard {
-    previous: Option<String>,
-}
-
-impl AgentWorkspaceGuard {
-    pub fn enter(agent_workspace_root: &str) -> Self {
-        let trimmed = agent_workspace_root.trim();
-        let next = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        };
-        let previous =
-            CONVERSATION_WORKSPACE_ROOT.with(|c| std::mem::replace(&mut *c.borrow_mut(), next));
-        Self { previous }
-    }
-}
-
-impl Drop for AgentWorkspaceGuard {
-    fn drop(&mut self) {
-        CONVERSATION_WORKSPACE_ROOT.with(|c| {
-            *c.borrow_mut() = self.previous.take();
-        });
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 环境感知的路径判定
 //
@@ -270,41 +205,25 @@ fn env_canonicalize(ctx: &SessionCtx, path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// 工具层的工作区根：**只认显式归属的来源**。
+/// 工具层的工作区根：**只认分发点给出的 `ctx`**。
 ///
-/// 顺序：本线程的会话内覆盖（`set_runtime_workspace_root`，例如委派 coder 前换目录）
-/// → 分发点给出的 `ctx` 的工作区。**不再查任何环境**：线程上残留的环境可能是别的
-/// 用户的（并发回合复用 worker 线程时的现场故障），把它当工作区就是把别人的用户树
-/// 当自己的。
-pub fn workspace_root_from_override(ctx: &SessionCtx) -> String {
-    if let Some(root) = CONVERSATION_WORKSPACE_ROOT.with(|c| c.borrow().clone()) {
-        if !root.trim().is_empty() {
-            return root;
-        }
-    }
+/// 不再有线程级覆盖：回合级的身份 / 环境 / 工作区由 `env::session_snapshot`
+/// （task-local）承载，跨 `await`、跨线程都跟着 task 走；子 agent 换工作区时
+/// 由它自己的回合快照（`session_snapshot::run_scoped`）承载，而不是改写线程局部。
+/// 线程上残留的环境可能是别的用户的（并发回合复用 worker 线程时的现场故障），
+/// 把它当工作区就是把别人的用户树当自己的。
+pub fn workspace_root_from_ctx(ctx: &SessionCtx) -> String {
     ctx.workspace().display().to_string()
 }
 
-/// Update the in-flight conversation workspace (e.g. before delegating to **coder**).
-pub fn set_runtime_workspace_root(root: String) {
-    let trimmed = root.trim();
-    CONVERSATION_WORKSPACE_ROOT.with(|c| {
-        *c.borrow_mut() = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        };
-    });
-}
-
-/// Workspace root for file/terminal tools: conversation override, else `ctx`'s workspace.
+/// Workspace root for file/terminal tools: `ctx`'s workspace, nothing else.
 ///
-/// **不再回落到用户设置**：工作区是会话级概念，`UserSettings::workspace_root` 是
+/// **不回落到用户设置**：工作区是会话级概念，`UserSettings::workspace_root` 是
 /// 桌面端遗留的「默认目录」，Web 多用户下既没有界面维护、又是进程级单文件，一旦
-/// 残留沙箱路径就会顶替真实工作区。返回空串表示没有工作区上下文，由本函数报出
-/// 可操作的错误。
+/// 残留沙箱路径就会顶替真实工作区。`ctx` 的工作区为空表示没有工作区上下文，由本
+/// 函数报出可操作的错误。
 pub fn resolve_tool_workspace_root(ctx: &SessionCtx) -> Result<PathBuf> {
-    let raw = workspace_root_from_override(ctx);
+    let raw = workspace_root_from_ctx(ctx);
     let raw = raw.trim();
     if raw.is_empty() {
         return Err(anyhow!(
@@ -983,22 +902,15 @@ mod resolve_root_tests {
     }
 
     #[test]
-    fn resolve_tool_workspace_root_uses_conversation_guard() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = ctx_for(dir.path());
-        let _g = ConversationWorkspaceGuard::enter(dir.path().display().to_string());
-        let got = resolve_tool_workspace_root(&ctx).unwrap();
-        assert_eq!(got, dir.path().canonicalize().unwrap());
-    }
-
-    #[test]
     fn resolve_tool_workspace_root_rejects_unix_filesystem_root() {
         if !cfg!(unix) {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let ctx = ctx_for(dir.path());
-        let _g = ConversationWorkspaceGuard::enter("/".into());
+        let session = SessionEnv::open_roots("test", dir.path(), dir.path(), dir.path())
+            .expect("session");
+        // 工作区只来自 `ctx`：显式把它设成文件系统根，解析必须拒绝。
+        let ctx = SessionCtx::new(session.environment(), "test", "", "/");
         let err = resolve_tool_workspace_root(&ctx).unwrap_err().to_string();
         assert!(err.contains("文件系统根"), "{err}");
     }
@@ -1009,17 +921,6 @@ mod resolve_root_tests {
         let ctx = ctx_for(dir.path());
         let got = resolve_tool_workspace_root(&ctx).unwrap();
         assert_eq!(got, dir.path().canonicalize().unwrap());
-    }
-
-    #[test]
-    fn conversation_override_still_wins_over_ctx_workspace() {
-        let env_dir = tempfile::tempdir().unwrap();
-        let override_dir = tempfile::tempdir().unwrap();
-        let ctx = ctx_for(env_dir.path());
-        let _g = ConversationWorkspaceGuard::enter(override_dir.path().display().to_string());
-        let got = resolve_tool_workspace_root(&ctx).unwrap();
-        let want = override_dir.path().canonicalize().unwrap();
-        assert_eq!(got.canonicalize().unwrap_or(got), want);
     }
 
     #[test]
@@ -1105,14 +1006,13 @@ mod workspace_context_tests {
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
 
-    /// 没有会话覆盖、`ctx` 也没有工作区时，不再回落到用户设置，而是报出可操作的错。
+    /// `ctx` 没有工作区时，不回落用户设置，也不读线程局部，而是报出可操作的错。
     #[test]
     fn workspace_root_errors_without_context() {
         let dir = tempfile::tempdir().unwrap();
         let session = crate::env::SessionEnv::open_roots("test", dir.path(), dir.path(), dir.path())
             .expect("session");
         let ctx = SessionCtx::new(session.environment(), "test", "", "");
-        // 确保本线程没有覆盖（测试线程独立，正常为空）。
         let err = resolve_tool_workspace_root(&ctx).expect_err("must fail without context");
         let msg = format!("{err:#}");
         assert!(msg.contains("未设置工作区"), "unexpected message: {msg}");
@@ -1120,5 +1020,45 @@ mod workspace_context_tests {
             !msg.contains("settings.workspaceRoot"),
             "不应再提示用户设置字段"
         );
+    }
+
+    fn snapshot_for(
+        uid: &str,
+        dir: &std::path::Path,
+    ) -> crate::env::session_snapshot::SessionSnapshot {
+        let scope = crate::env::SessionScope::id_for(uid, "").expect("scope");
+        let session = crate::env::SessionEnv::open_roots(&scope, dir, dir, dir).expect("session");
+        crate::env::session_snapshot::SessionSnapshot::from_session("conv-ws", uid, session)
+    }
+
+    /// 子 agent 的工作区由**嵌套回合快照**（task-local）承载：作用域内读到子工作区，
+    /// 出栈后恢复父工作区。这条路径替代了原来跨 `await` 持有的 thread-local。
+    #[tokio::test]
+    async fn nested_snapshot_scopes_and_restores_the_workspace() {
+        let parent = tempfile::tempdir().unwrap();
+        let child = tempfile::tempdir().unwrap();
+        let parent_want = parent.path().canonicalize().unwrap();
+        let child_want = child.path().canonicalize().unwrap();
+        let parent_dir = parent.path().to_path_buf();
+        let child_dir = child.path().to_path_buf();
+
+        fn read_workspace() -> std::path::PathBuf {
+            let ctx =
+                crate::session_ctx::ctx_for_entry(std::path::Path::new("")).expect("entry ctx");
+            resolve_tool_workspace_root(&ctx).expect("workspace")
+        }
+
+        crate::env::session_snapshot::run_scoped(snapshot_for("alice", &parent_dir), async {
+            assert_eq!(read_workspace(), parent_want, "父作用域");
+            crate::env::session_snapshot::run_scoped(snapshot_for("alice", &child_dir), async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(read_workspace(), child_want, "子作用域（跨 await）");
+            })
+            .await;
+            assert_eq!(read_workspace(), parent_want, "出栈后恢复父工作区");
+        })
+        .await;
     }
 }

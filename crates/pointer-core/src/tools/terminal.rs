@@ -251,7 +251,7 @@ fn run_terminal_command(
         .filter(|v| !v.is_empty())
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow!("缺少 command"))?;
-    let session_workspace = crate::tools::file::workspace_root_from_override(ctx);
+    let session_workspace = crate::tools::file::workspace_root_from_ctx(ctx);
     let cwd = effective_terminal_cwd(
         ctx,
         parse_terminal_cwd(ctx, args.get("cwd"))?,
@@ -1019,7 +1019,7 @@ fn drain_pipe_chunks(
 }
 
 fn workspace_root_dir(ctx: &crate::session_ctx::SessionCtx) -> Option<PathBuf> {
-    let workspace = crate::tools::file::workspace_root_from_override(ctx);
+    let workspace = crate::tools::file::workspace_root_from_ctx(ctx);
     let trimmed = workspace.trim();
     if trimmed.is_empty() {
         return None;

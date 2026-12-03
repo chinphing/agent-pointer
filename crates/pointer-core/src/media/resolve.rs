@@ -72,7 +72,9 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
 
     if is_storage_rel_path(trimmed) {
         let rel = trimmed.trim_start_matches('/');
-        let path = match media_abs_path(rel) {
+        // 本入口没有 actor：先按「无身份」解析（用户作用域 rel 会被拒绝），
+        // 再走 unscoped 兜底——同一 rel 的结果不再取决于线程有没有绑定身份。
+        let path = match media_abs_path(None, rel) {
             Ok(p) if p.is_file() || p.is_dir() => p,
             Ok(p) => match media_abs_path_unscoped(rel) {
                 Ok(p2) if p2.is_file() || p2.is_dir() => p2,

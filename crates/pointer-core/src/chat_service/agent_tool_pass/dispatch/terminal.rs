@@ -8,7 +8,6 @@ use crate::chat_service::run_subagent_delegation::{
 };
 use crate::models::{StreamEvent, ToolCall};
 use crate::stream_broadcast::publish_stream;
-use crate::tools::file::ConversationWorkspaceGuard;
 use crate::tools::parallel::ParallelLimits;
 use crate::tools::terminal::InputClass;
 use crate::tools::terminal::{
@@ -341,7 +340,6 @@ async fn run_terminal_foreground(
                 );
             });
 
-            let _workspace_guard = ConversationWorkspaceGuard::enter(session_workspace.clone());
             let _work_dir_guard = crate::session_work_dir_env::SessionWorkDirGuard::enter(
                 session_work_dir_for_blocking.clone(),
             );
@@ -647,7 +645,6 @@ async fn run_background_terminal(job_id: String, spawn: BackgroundTerminalSpawn)
 
     let join = tokio::task::spawn_blocking(move || {
         let _env_guard = crate::env::EnvironmentGuard::enter(session_for_blocking);
-        let _workspace_guard = ConversationWorkspaceGuard::enter(session_workspace.clone());
         let _work_dir_guard =
             crate::session_work_dir_env::SessionWorkDirGuard::enter(session_work_dir_for_blocking);
         let _session_user_guard =

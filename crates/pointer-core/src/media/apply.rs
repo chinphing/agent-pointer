@@ -108,7 +108,8 @@ pub async fn apply_media_to_history(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    match crate::media::store::media_abs_path(rel) {
+                    // 该附件属于本条消息（rel 自带会话段），不读线程身份。
+                    match crate::media::store::media_abs_path_unscoped(rel) {
                         Ok(path) if path.is_file() => {
                             att.local_abs_path = Some(path.display().to_string());
                         }
@@ -147,7 +148,7 @@ pub async fn apply_media_to_history(
             {
                 // Host location for server IO. The model marker is built from
                 // the storage key and the current session root, not this path.
-                if let Ok(path) = crate::media::store::media_abs_path(rel) {
+                if let Ok(path) = crate::media::store::media_abs_path_unscoped(rel) {
                     if path.is_file() {
                         att.local_abs_path = Some(path.display().to_string());
                     }

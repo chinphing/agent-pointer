@@ -1703,9 +1703,14 @@ async fn preview_chat_media(
     let storage_rel_path = q.storage_rel_path.clone();
     // 归属已由 `require_media_rel_access` 判过；守卫要求显式操作者，带进阻塞闭包。
     let media_actor = platform_session_user_id(&state);
+    let actor = media_actor.clone();
     let preview = tokio::task::spawn_blocking(move || {
         let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
-        pointer_core::media::read_chat_media_preview_in_env(&storage_rel_path, env)
+        pointer_core::media::read_chat_media_preview_in_env(
+            Some(actor.as_str()),
+            &storage_rel_path,
+            env,
+        )
     })
     .await
     .map_err(|e| ApiError(anyhow::anyhow!("chat media preview task failed: {e}")))?
@@ -1937,9 +1942,11 @@ async fn download_chat_media(
     let env = media_ref_env(&state, q.conversation_id.as_deref())?;
     let storage_rel_path = q.storage_rel_path.clone();
     let media_actor = platform_session_user_id(&state);
+    let actor = media_actor.clone();
     let (body, mime_type, stored_name) = tokio::task::spawn_blocking(move || {
         let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
         pointer_core::media::chat_media_body_in_env(
+            Some(actor.as_str()),
             &storage_rel_path,
             env.as_deref(),
             pointer_core::media::MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
@@ -1973,9 +1980,11 @@ async fn stream_chat_media(
     let env = media_ref_env(&state, q.conversation_id.as_deref())?;
     let storage_rel_path = q.storage_rel_path.clone();
     let media_actor = platform_session_user_id(&state);
+    let actor = media_actor.clone();
     let (body, mime_type, stored_name) = tokio::task::spawn_blocking(move || {
         let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
         pointer_core::media::chat_media_body_in_env(
+            Some(actor.as_str()),
             &storage_rel_path,
             env.as_deref(),
             pointer_core::media::MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,

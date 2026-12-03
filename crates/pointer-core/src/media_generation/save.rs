@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::media::store::{media_abs_path, save_attachment_bytes};
+use crate::media::store::{media_abs_path_unscoped, save_attachment_bytes};
 
 pub struct SavedGeneratedFile {
     pub rel: String,
@@ -17,7 +17,8 @@ pub fn save_generated_bytes(
     file_name: &str,
 ) -> Result<SavedGeneratedFile> {
     let rel = save_attachment_bytes(conversation_id, "generated", bytes, file_name)?;
-    let path = media_abs_path(&rel)?;
+    // 刚写入的产物：归属由 rel 自带的会话段决定，不需要（也不应该）读线程身份。
+    let path = media_abs_path_unscoped(&rel)?;
     log::info!("generated media saved conversation={conversation_id} rel={rel}");
     Ok(SavedGeneratedFile { rel, path })
 }

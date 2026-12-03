@@ -377,7 +377,8 @@ pub fn session_display_path_in(
         };
         return Ok(root.join(&stored.rel).display().to_string());
     }
-    let host = media_abs_path(storage_rel_path)?;
+    // 只用于展示：路径归属由 rel 自带的会话段决定，不读线程身份。
+    let host = media_abs_path_unscoped(storage_rel_path)?;
     env.path_map()
         .to_agent(&host)
         .map(|path| path.display().to_string())
@@ -406,9 +407,13 @@ pub fn conversation_media_root() -> Result<PathBuf> {
     Ok(app_data()?.join(CONVERSATION_MEDIA_DIR))
 }
 
-pub fn media_abs_path(storage_rel_path: &str) -> Result<PathBuf> {
-    let actor = crate::session_user_env::current_identity();
-    media_abs_path_for(actor.as_deref(), storage_rel_path)
+/// 会话作用域的媒体路径解析：**actor 必须由调用方显式给出**。
+///
+/// 这里不读任何线程身份（`current_identity` / 线程槽）：同一 rel 在后台线程和
+/// 回合线程上必须得到同一个结果。`actor = None` 时用户作用域路径会被
+/// [`verify_storage_rel_access`] fail-closed 拒绝。
+pub fn media_abs_path(actor: Option<&str>, storage_rel_path: &str) -> Result<PathBuf> {
+    media_abs_path_for(actor, storage_rel_path)
 }
 
 /// 显式操作者的媒体路径解析（入口层已解析出身份时用这个）。
@@ -457,9 +462,10 @@ pub fn media_abs_path_unscoped(storage_rel_path: &str) -> Result<PathBuf> {
         anyhow::bail!("宿主绝对路径不能打开");
     }
     if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(storage_rel_path) {
-        // 无会话作用域的入口：身份在这里取一次（与改动前同一来源），helper 显式收 actor。
-        let actor = crate::session_user_env::current_identity();
-        return resolve_user_rel_host(&stored, actor.as_deref());
+        // 真的不读身份：归属只从 rel 自带的会话段推出（`resolve_user_rel_host`）。
+        // 没有会话段的路径（例如 `data:memories/…`）在这里解析不出来——调用方要
+        // 么先自己确认归属，要么显式用 `media_abs_path_for(Some(actor), …)`。
+        return resolve_user_rel_host(&stored, None);
     }
     let rel = storage_rel_path.trim().trim_start_matches('/');
     if rel.is_empty() || rel.contains("..") {
@@ -629,8 +635,10 @@ pub fn save_attachment_from_path(
     Ok(rel)
 }
 
+/// 读取媒体字节。**不读线程身份**：先按「无 actor」解析，被拒后再走 unscoped
+/// （归属由 rel 自带的会话段决定），因此后台线程与回合线程结果一致。
 pub fn read_media_bytes(storage_rel_path: &str) -> Result<Vec<u8>> {
-    let path = match media_abs_path(storage_rel_path) {
+    let path = match media_abs_path(None, storage_rel_path) {
         Ok(p) => p,
         Err(e) if e.to_string().contains("media access denied") => {
             log::info!(
@@ -644,8 +652,13 @@ pub fn read_media_bytes(storage_rel_path: &str) -> Result<Vec<u8>> {
 }
 
 /// Absolute path, MIME, and file name for HTTP download/stream handlers (storage rel).
-pub fn chat_media_file_meta(storage_rel_path: &str) -> Result<(PathBuf, String, String)> {
-    let path = media_abs_path(storage_rel_path)?;
+///
+/// `actor` 由 HTTP 入口显式给出（请求已认证的用户）；没有 fallback，拿不到就拒绝。
+pub fn chat_media_file_meta(
+    actor: Option<&str>,
+    storage_rel_path: &str,
+) -> Result<(PathBuf, String, String)> {
+    let path = media_abs_path(actor, storage_rel_path)?;
     media_file_meta_from_path(&path)
 }
 
@@ -684,7 +697,8 @@ pub fn stored_wav_sibling_rel(storage_rel_path: &str) -> Option<String> {
         return None;
     }
     let wav_rel = format!("{}wav", &rel[..rel.len() - 3]);
-    let path = match media_abs_path(&wav_rel) {
+    // 同目录的 wav 兄弟文件：归属由 rel 自带，不读线程身份。
+    let path = match media_abs_path_unscoped(&wav_rel) {
         Ok(p) => p,
         Err(_) => return None,
     };
@@ -739,7 +753,8 @@ fn wav_sibling_abs_path(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn read_chat_media_preview(storage_rel_path: &str) -> Result<ChatMediaPreview> {
-    read_chat_media_preview_in_env(storage_rel_path, None)
+    // 兼容包装：没有 actor 来源，用户作用域路径会被拒绝（调用方应改用 `_in_env`）。
+    read_chat_media_preview_in_env(None, storage_rel_path, None)
 }
 
 /// 聊天附件预览。
@@ -748,6 +763,7 @@ pub fn read_chat_media_preview(storage_rel_path: &str) -> Result<ChatMediaPrevie
 /// 取字节再交给浏览器。本地档位、没有会话环境、以及仍在应用数据目录里的旧路径，
 /// 继续读本机文件。
 pub fn read_chat_media_preview_in_env(
+    actor: Option<&str>,
     storage_rel_path: &str,
     env: Option<std::sync::Arc<dyn crate::env::Environment>>,
 ) -> Result<ChatMediaPreview> {
@@ -780,12 +796,13 @@ pub fn read_chat_media_preview_in_env(
         );
         anyhow::bail!("沙箱媒体只支持用户 data 卷路径，拒绝回落宿主");
     }
-    let path = media_abs_path(storage_rel_path)?;
+    let path = media_abs_path(actor, storage_rel_path)?;
     read_file_preview(&path, env.as_ref())
 }
 
 /// 聊天附件下载 / 流式播放的字节来源。规则同 [`read_chat_media_preview_in_env`]。
 pub fn chat_media_body_in_env(
+    actor: Option<&str>,
     storage_rel_path: &str,
     env: Option<&dyn crate::env::Environment>,
     max_bytes: u64,
@@ -821,7 +838,7 @@ pub fn chat_media_body_in_env(
             }
         }
     }
-    let (path, mime_type, file_name) = chat_media_file_meta(storage_rel_path)?;
+    let (path, mime_type, file_name) = chat_media_file_meta(actor, storage_rel_path)?;
     Ok((
         crate::workspace_read::WorkspaceMediaBody::HostPath(path),
         mime_type,
@@ -1208,7 +1225,7 @@ mod tests {
         assert!(rel.contains("attachments/"));
         assert!(rel.ends_with("_photo.png") || rel.contains("_photo.png"));
 
-        let dest = media_abs_path(&rel).expect("resolve");
+        let dest = media_abs_path(None, &rel).expect("resolve");
         assert_eq!(fs::read(&dest).expect("read dest"), payload);
 
         let _ = fs::remove_dir_all(data.path());
@@ -1234,7 +1251,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let secret = tmp.path().join("secret.txt");
         fs::write(&secret, b"host-secret").expect("write");
-        let err = media_abs_path(&secret.display().to_string()).unwrap_err();
+        let err = media_abs_path(None, &secret.display().to_string()).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("宿主绝对路径不能打开"), "{msg}");
         assert!(!msg.contains("host-secret"), "{msg}");

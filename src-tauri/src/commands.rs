@@ -1033,13 +1033,14 @@ pub fn preview_chat_media(
     storage_rel_path: String,
     conversation_id: Option<String>,
 ) -> Result<ChatMediaPreview, String> {
+    let operator = crate::platform_auth_gate::operator_user_id(state.inner());
     let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     let env = conversation_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .and_then(pointer_core::env::session_env::env_for_conversation);
-    pointer_core::media::read_chat_media_preview_in_env(&storage_rel_path, env)
+    pointer_core::media::read_chat_media_preview_in_env(operator.as_deref(), &storage_rel_path, env)
         .map_err(|e| e.to_string())
 }
 
@@ -1050,6 +1051,7 @@ pub fn get_chat_media_local_path(
     storage_rel_path: String,
     conversation_id: Option<String>,
 ) -> Result<String, String> {
+    let operator = crate::platform_auth_gate::operator_user_id(state.inner());
     let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     if let Some(id) = conversation_id
         .as_deref()
@@ -1068,7 +1070,8 @@ pub fn get_chat_media_local_path(
             }
         }
     }
-    let path = pointer_core::media::media_abs_path(&storage_rel_path).map_err(|e| e.to_string())?;
+    let path = pointer_core::media::media_abs_path(operator.as_deref(), &storage_rel_path)
+        .map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err(format!("媒体文件不存在: {}", path.display()));
     }
@@ -1253,8 +1256,10 @@ pub fn open_chat_media(
     state: State<'_, Arc<AppState>>,
     storage_rel_path: String,
 ) -> Result<(), String> {
+    let operator = crate::platform_auth_gate::operator_user_id(state.inner());
     let _operator = crate::platform_auth_gate::enter_operator(state.inner());
-    let path = pointer_core::media::media_abs_path(&storage_rel_path).map_err(|e| e.to_string())?;
+    let path = pointer_core::media::media_abs_path(operator.as_deref(), &storage_rel_path)
+        .map_err(|e| e.to_string())?;
     open_path_with_system_default(&path)
 }
 

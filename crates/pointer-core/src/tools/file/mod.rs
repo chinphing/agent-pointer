@@ -16,9 +16,8 @@ use std::sync::Arc;
 
 pub use path::{
     resolve_accessible_path, resolve_tool_workspace_root, resolve_within_workspace_root,
-    resolve_writable_path, workspace_root_from_override,
+    resolve_writable_path, workspace_root_from_ctx,
 };
-pub use path::{set_runtime_workspace_root, AgentWorkspaceGuard, ConversationWorkspaceGuard};
 
 use edit::execute_file_edit_payload;
 use glob::execute_file_glob_payload;

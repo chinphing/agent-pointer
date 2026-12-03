@@ -9,7 +9,7 @@
 //! `read_lints` 会真的调 linter，见文件末尾的 opt-in 用例。
 
 use pointer_core::session_work_dir_env::SessionWorkDirGuard;
-use pointer_core::tools::file::{self, AgentWorkspaceGuard};
+use pointer_core::tools::file;
 use pointer_core::tools::terminal;
 use pointer_core::tools::ToolRegistry;
 use serde_json::{json, Value};
@@ -41,8 +41,7 @@ fn parse(raw: &str) -> Value {
 fn file_and_terminal_tools_work_through_the_registry() {
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path().display().to_string();
-    // 真实分发链：会话工作区 + WORKING_DIR 两个 thread-local 都绑到临时目录。
-    let _workspace = AgentWorkspaceGuard::enter(&ws);
+    // 真实分发链：工作区随 `ctx` 显式下传，WORKING_DIR 是另一个（终端）槽。
     let _work_dir = SessionWorkDirGuard::enter(ws.clone());
     // 身份与环境走显式快照（`invoke` 期间挂到本线程），不再依赖调用方自己绑。
     let ctx = tool_context(dir.path());
@@ -167,7 +166,6 @@ fn read_lints_runs_through_the_registry() {
     .unwrap();
 
     let ws = dir.path().display().to_string();
-    let _workspace = AgentWorkspaceGuard::enter(&ws);
     let _work_dir = SessionWorkDirGuard::enter(ws.clone());
     // 身份与环境走显式快照（`invoke` 期间挂到本线程），不再依赖调用方自己绑。
     let ctx = tool_context(dir.path());

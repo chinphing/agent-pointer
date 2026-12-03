@@ -1567,7 +1567,7 @@ fn persist_background_host_tool_finish(
 }
 
 /// Emits `WorkspaceUpdated` on drop so the parent workspace is restored in the UI
-/// after sub-agent delegation (thread-local is already restored by `AgentWorkspaceGuard`).
+/// after sub-agent delegation (the sub-agent's turn snapshot is already popped).
 struct SubagentWorkspaceRestore {
     stream: super::StreamTx,
     conversation_id: String,

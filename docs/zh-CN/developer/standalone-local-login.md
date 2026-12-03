@@ -110,15 +110,16 @@ display_name = "SSO"
 [auth.providers.portal.token_lookup]
 ticket_param = "ticket"
 subject_path = "/sub"
-nickname_path = "/name"
 
 [auth.providers.portal.token_lookup.signing]
 secret = "long-random-shared-with-idp"
 # secret_prev = "previous-secret"   # 轮换窗口可选
-audience = "https://agent.example.com"   # 须与票里 aud 一致，建议用 public_url
+audience = "https://agent.example.com"   # 与 audience_path 都非空才校验 aud，建议用 public_url
 ```
 
 验签密钥只走 TOML（`signing.*`），没有环境变量形式；`enabled = false` 可停用该 provider。
+`token_lookup` 有两种互斥形态：**签名票**（`signing.secret`）与**换票**（`lookup.url`），二选一；
+两者都配或都不配都会**启动失败**（换票形态的请求形状与字段映射见 [login.md](login.md) 场景 2）。
 `--mint-sso-ticket` 造票时缺省读 `POINTER_SERVER_SSO_SECRET` / `POINTER_SERVER_SSO_AUDIENCE`。
 
 ### Ticket 格式
@@ -132,7 +133,7 @@ Payload：
 | 字段 | 说明 |
 |------|------|
 | `sub` | 用户稳定 id → 对话 `session_user_id` → terminal `SESSION_USER_ID` |
-| `aud` | 须等于本实例 `audience` |
+| `aud` | 仅当 `signing.audience` 与 `audience_path`（默认空）都非空时校验，须等于 `audience` |
 | `iat` / `exp` | 签发与过期（建议 TTL 60–120 秒） |
 | `jti` | 随机一次性 id（服务端内存防重放） |
 | `name` | 可选昵称 |
@@ -158,7 +159,13 @@ pointer-server --mint-sso-ticket --sub 'user-42' --name 'Alice' --ttl 120
 
 ### 失败
 
-验签失败等统一 302 `/?sso_error=invalid`（或 `not_configured` / `not_standalone` / `missing`），细节只打服务端 warn 日志。
+验签失败等统一 **307** 回跳 `/?platform_login_error=<code>`，成功则 307 到 `/?auth=success`。`code` 是闭合集合：
+
+`missing_code`、`invalid_state`、`unknown_provider`、`provider_disabled`、`provider_denied`、`exchange_failed`、
+`server_access_denied`、`password_login_required`、`ticket_entry_only`、`ticket_missing`、`ticket_expired`、
+`ticket_replayed`、`ticket_signature_invalid`、`ticket_invalid`、`upstream_error`。
+
+浏览器只拿到码，细节只打服务端 warn 日志；逐码含义见 [login.md](login.md) 第九节。
 
 ## 企业 OIDC 登录
 

@@ -328,7 +328,6 @@ password_hmac = "...."
 # [auth.providers.portal.token_lookup]
 # ticket_param = "ticket"              # 入口查询参数名
 # subject_path = "/sub"                # 稳定用户 id 的 claim
-# nickname_path = "/name"              # 可选显示名 claim
 # [auth.providers.portal.token_lookup.signing]
 # secret = "shared-with-portal"        # 票签名密钥（env 无对应项）
 # secret_prev = "rotating-old-secret"  # 轮换窗口内仍接受的上一版密钥
@@ -464,7 +463,6 @@ skills_dir = "skills"
 |------|------|------|
 | `ticket_param` | `ticket` | 入口查询参数名 |
 | `subject_path` | `/sub` | 稳定用户 id 的 claim |
-| `nickname_path` | 空 | 可选显示名 claim |
 | `signing.secret` / `signing.secret_prev` / `signing.audience` | 空 | 本地 HS256 验签；`audience` 须与票的 `aud` 一致 |
 | `lookup.url` / `lookup.param` / `lookup.token` | 空 | 配了则改为不透明票回查 |
 

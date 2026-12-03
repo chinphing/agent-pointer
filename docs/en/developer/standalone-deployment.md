@@ -335,7 +335,6 @@ password_hmac = "...."
 # [auth.providers.portal.token_lookup]
 # ticket_param = "ticket"               # query parameter carrying the ticket
 # subject_path = "/sub"                 # stable user id claim
-# nickname_path = "/name"               # optional display name claim
 #
 # [auth.providers.portal.token_lookup.signing]
 # secret = "shared-with-portal"
@@ -476,7 +475,6 @@ Default `icon` per `kind`: `platform` → `building`, `local_password` → `key`
 |------|----------|------|
 | `ticket_param` | `ticket` | Query parameter carrying the ticket |
 | `subject_path` | `/sub` | Stable user id claim |
-| `nickname_path` | empty | Optional display-name claim |
 | `clock_skew_secs` | `30` | Tolerance for `exp` / `iat` |
 | `lookup.url` | empty | Server-to-server verification of an **opaque** ticket; mutually exclusive with `signing.secret` |
 | `signing.secret` | empty | HMAC secret for a **signed** JWT ticket |

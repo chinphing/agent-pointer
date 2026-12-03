@@ -26,7 +26,6 @@
 # [auth.providers.portal.token_lookup]
 # ticket_param = "ticket"      # query parameter carrying the ticket
 # subject_path = "/sub"        # stable user id claim
-# nickname_path = "/name"      # optional display name claim
 #
 # [auth.providers.portal.token_lookup.signing]
 # secret = "replace-with-shared-hmac-secret"

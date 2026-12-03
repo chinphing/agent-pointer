@@ -600,9 +600,6 @@ pub struct TokenLookupConfig {
     /// Restricted pointer to the stable subject. Default `/sub`.
     #[serde(default)]
     pub subject_path: Option<String>,
-    /// Optional pointer to a display name.
-    #[serde(default)]
-    pub nickname_path: String,
     /// Optional pointer to the issuer claim; falls back to the provider `issuer`.
     #[serde(default)]
     pub issuer_path: String,
@@ -632,10 +629,6 @@ impl TokenLookupConfig {
 
     pub fn subject_path(&self) -> &str {
         self.subject_path.as_deref().unwrap_or("/sub")
-    }
-
-    pub fn nickname_path(&self) -> &str {
-        self.nickname_path.trim()
     }
 
     pub fn audience_path(&self) -> &str {
@@ -691,7 +684,6 @@ impl TokenLookupConfig {
         }
         for (name, path) in [
             ("subject_path", self.subject_path()),
-            ("nickname_path", self.nickname_path()),
             ("issuer_path", self.issuer_path.trim()),
             ("audience_path", self.audience_path()),
             ("expires_at_path", self.expires_at_path()),

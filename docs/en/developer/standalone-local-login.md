@@ -86,7 +86,6 @@ display_name = "SSO"                        # optional; defaults to the provider
 [auth.providers.portal.token_lookup]
 ticket_param = "ticket"        # query parameter carrying the ticket (default)
 subject_path = "/sub"          # stable user id claim (default)
-nickname_path = "/name"        # optional display name claim
 # clock_skew_secs = 30         # tolerance for exp / iat (default 30)
 
 [auth.providers.portal.token_lookup.signing]

@@ -2071,6 +2071,102 @@ mod tests {
         );
     }
 
+    /// 长生命周期子系统不得自己查会话环境（设计稿 4.5 / 阶段 2）。
+    ///
+    /// `conversation_store`、`task_board`、`logging` 与媒体库活得比任何回合都久：
+    /// 它们要的是**宿主**上的固定位置（`host::app_data()` 这类具名资源），不是
+    /// 「本回合是哪个用户的哪个沙箱」。一旦它们开始读线程上的会话绑定，回合外调用
+    /// （启动迁移、后台保洁、删会话）就会读到 `None` 或读到别人的环境——正是设计稿
+    /// §1.2 的机理 1。
+    ///
+    /// 阶段 2 审计结论：前三个子系统一处都没有（`ConversationStore::open(path)`、
+    /// `TaskBoardSqlite::open(path)`、`init_runtime_logging(log_dir)` 都是路径入参，
+    /// 由调用方给）；`media/store.rs` 的 5 处是**按会话**算路径（`model_visible_path` /
+    /// `session_display_path` / 预览守卫），属于设计稿 5.3 步骤 3.4（`media/` 收口，
+    /// 改 `&SessionCtx`）——在那里注入一个进程级环境是错的，那会把宿主路径视图塞进
+    /// 会话命名空间。所以这里冻结处数：多一处就红，迁走一处要同步改 `FROZEN`。
+    #[test]
+    fn long_lived_subsystems_do_not_look_up_the_session_env() {
+        const SUBSYSTEMS: &[&str] = &[
+            "conversation_store/",
+            "logging.rs",
+            "media/store.rs",
+            "task_board/",
+        ];
+        // (模块路径, 冻结处数, 为什么还不能删)
+        const FROZEN: &[(&str, usize, &str)] = &[(
+            "media/store.rs",
+            5,
+            "按会话算路径（model_visible_path / session_display_path / 预览守卫），设计稿 5.3 步骤 3.4 改 &SessionCtx",
+        )];
+        // 只认「隐式查环境」：线程局部绑定，以及按当前绑定的兜底。按 `conversation_id`
+        // 的显式查询（`env_for_conversation`）不在内——那是调用方给了身份。
+        const PATTERNS: &[&str] = &[
+            r"\bcurrent_env\(\)",
+            r"\bcurrent_session\(\)",
+            r"\beffective_env\(\)",
+            r"\brequire_env\(\)",
+        ];
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let patterns: Vec<regex::Regex> = PATTERNS
+            .iter()
+            .map(|p| regex::Regex::new(p).expect("守卫正则必须可编译"))
+            .collect();
+        let mut hits: Vec<(String, usize)> = Vec::new();
+        scan_bypass(&root, &root, &patterns, &mut hits);
+
+        let mut by_module: std::collections::BTreeMap<&str, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (rel, line) in hits {
+            if let Some(module) = SUBSYSTEMS.iter().find(|m| module_matches(m, &rel)) {
+                by_module.entry(*module).or_default().push(line);
+            }
+        }
+
+        let mut problems: Vec<String> = Vec::new();
+        for module in SUBSYSTEMS {
+            let lines = by_module.get(module).cloned().unwrap_or_default();
+            let frozen = FROZEN.iter().find(|(path, ..)| path == module);
+            let expected = frozen.map_or(0, |(_, count, _)| *count);
+            if lines.len() != expected {
+                let why = frozen.map_or(
+                    "长生命周期子系统必须由构造入参拿到宿主资源，不许查回合绑定",
+                    |(_, _, why)| *why,
+                );
+                problems.push(format!(
+                    "{module}：期望 {expected} 处，实际 {} 处（行 {lines:?}）——{why}",
+                    lines.len()
+                ));
+            }
+        }
+
+        assert!(
+            problems.is_empty(),
+            "长生命周期子系统查了会话环境：\n{}\n\n说明：这些子系统活得比回合久，环境必须\
+             构造时注入（或由调用方给路径）；新增查询等于把回合外的空档重新引进来。",
+            problems.join("\n")
+        );
+
+        // 宿主资源只有一个来源：这四个子系统的应用数据根一律走 `host::app_data()`。
+        // 直连 `storage::app_data_dir()` 会让「宿主资源入口」分裂成两条——阶段 2 已把
+        // 它们全部换掉，这里冻结为 0：回退一处就红。
+        let app_data_direct = [regex::Regex::new(r"\bapp_data_dir\b").expect("守卫正则必须可编译")];
+        let mut app_data_hits: Vec<(String, usize)> = Vec::new();
+        scan_bypass(&root, &root, &app_data_direct, &mut app_data_hits);
+        let direct: Vec<String> = app_data_hits
+            .iter()
+            .filter(|(rel, _)| SUBSYSTEMS.iter().any(|m| module_matches(m, rel)))
+            .map(|(rel, line)| format!("{rel}:{line}"))
+            .collect();
+        assert!(
+            direct.is_empty(),
+            "长生命周期子系统直连了 `storage::app_data_dir`：\n{}\n\n说明：宿主资源只有\
+             一个来源——应用数据根请走 `host::app_data()`。",
+            direct.join("\n")
+        );
+    }
+
     /// 递归收集「生产代码里出现 `symbol`」的位置（文件 + 行号）。
     ///
     /// `target` 可以是文件也可以是目录；只扫 `.rs`。生产代码 = 第一个**行首**

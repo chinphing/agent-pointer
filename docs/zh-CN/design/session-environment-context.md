@@ -153,14 +153,22 @@ trait Environment {
 
 ### 4.5 长生命周期子系统：构造时注入
 
-```rust
-ConversationStore::new(env: Arc<dyn Environment>)
-MediaStore::new(env: Arc<dyn Environment>)
-TaskBoardStore::new(env: Arc<dyn Environment>)
-Logger::new(env: Arc<dyn Environment>)
-```
+**实施时的修正**（2026-12-03，阶段 2 审计）：本节原先假设这四个子系统会查环境，实际不成立。
 
-这些子系统生命周期长于任何回合，按调用传 ctx 会污染所有签名；构造时注入一次，内部不再查环境。
+| 子系统 | `current_env()` | 实际的注入形状 |
+|---|---|---|
+| `conversation_store/` | 0 | `ConversationStore::open(path)`，路径由调用方给 |
+| `task_board/` | 0 | `TaskBoardSqlite::open(path)` + `with_persistence(db)`，已是构造注入 |
+| `logging` | 0 | `init_runtime_logging(log_dir)`，目录由调用方给 |
+| `media/store.rs` | 5 | **per-call 会话作用域**，不是进程级资源，归阶段 3.4 |
+
+所以「注入 `Arc<dyn Environment>`」在这里是错的目标：给它们塞一个 `ProcessCtx::env()`（即宿主环境）会把宿主路径视图带进会话命名空间，正是 §1.1 要消灭的错配。
+
+**真正的注入点是 app_data 根**：四个子系统目前都直接调 `storage::app_data_dir()`（共约 18 处 / 6 个文件），应统一走 `host::app_data()`，行为完全等价，且把「宿主资源只有一个来源」落到实际调用上。
+
+`media/store.rs` 的 5 处（`model_visible_path`、`session_display_path`、`resolve_user_rel_host`、`ensure_preview_stays_in_session`、`read_file_preview`）要的是**这一次调用的**会话环境，随阶段 3.4 改成显式 `&SessionCtx`。
+
+门禁：`env/mod.rs` 的 `long_lived_subsystems_do_not_look_up_the_session_env` 冻结现状——前三个子系统期望 0（新增一处即红），`media/store.rs` 冻结 5 处并注明阶段 3.4 的出处。
 
 ### 4.6 与现有 API 的关系
 
@@ -198,15 +206,15 @@ Logger::new(env: Arc<dyn Environment>)
 
 ### 阶段 2：注入（3–5 天）
 
-**目标**：长生命周期子系统不再查环境。
+**实施结果**（2026-12-03）：目标按 §4.5 修正——注入点是 **app_data 根**，不是 `Environment`。
 
 | 步 | 内容 |
 |---|---|
-| 2.1 | `ConversationStore` / `MediaStore` / `TaskBoardStore` / 日志 改为构造注入 |
-| 2.2 | 对应初始化点传入 `ProcessCtx.env()` |
-| 2.3 | 删除这些子系统内部的 `current_env()` 调用 |
+| 2.1 | 审计四个子系统的环境查询：三个为 0，`media/store.rs` 的 5 处属会话作用域 |
+| 2.2 | 四个子系统改走 `host::app_data()`（约 18 处 / 6 个文件），行为等价 |
+| 2.3 | 守卫测试冻结现状：前三个期望 0，`media/store.rs` 冻结 5 处 |
 
-**验收**：上述子系统内 `current_env()` 归零；测试全绿。
+**验收**：守卫测试红→绿双向验证通过；测试全绿；`media/store.rs` 的 5 处保留并注明阶段 3.4 出处。
 
 ### 阶段 3：传参（1–2 周）
 

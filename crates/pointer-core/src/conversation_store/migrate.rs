@@ -5,8 +5,8 @@ use rusqlite::{Connection, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::host::app_data;
 use crate::models::Conversation;
-use crate::storage::app_data_dir;
 
 use super::im_session;
 use super::persist;
@@ -50,7 +50,7 @@ pub fn migrate_json_if_needed(conn: &Connection, json_path: &Path) -> Result<()>
 }
 
 pub fn default_json_path() -> Result<PathBuf> {
-    Ok(crate::storage::app_data_dir()?.join("conversations.json"))
+    Ok(app_data()?.join("conversations.json"))
 }
 
 fn meta_flag(conn: &Connection, key: &str) -> Result<bool> {
@@ -78,7 +78,7 @@ pub fn migrate_channel_histories_if_needed(conn: &Connection) -> Result<()> {
     if meta_flag(conn, "channel_histories_migrated")? {
         return Ok(());
     }
-    let dir = app_data_dir()?.join("channel_histories");
+    let dir = app_data()?.join("channel_histories");
     if dir.is_dir() {
         let deprecated = dir.with_file_name("channel_histories.deprecated");
         if deprecated.exists() {

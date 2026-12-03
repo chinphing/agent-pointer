@@ -32,11 +32,11 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+use crate::host::app_data;
 use crate::models::{
     ChatMessage, Conversation, ConversationMeta, ConversationOutlineItem, ConversationSearchHit,
     Project, ProjectCreationResult, ProjectCursor, ProjectPage,
 };
-use crate::storage::app_data_dir;
 
 const DB_FILE: &str = "conversations.db";
 const SCHEMA_VERSION: i32 = 28;
@@ -101,7 +101,7 @@ pub struct ConversationStore {
 
 impl ConversationStore {
     pub fn open_default() -> Result<Arc<Self>> {
-        let path = app_data_dir()?.join(DB_FILE);
+        let path = app_data()?.join(DB_FILE);
         let store = Self::open(path).map(Arc::new)?;
         // Detached: startup only pays one `store_meta` primary-key read. The
         // repair itself runs chunked in the background (no-op once flagged).
@@ -121,7 +121,7 @@ impl ConversationStore {
             ensure_messages_au_trigger(&conn)?;
         }
         let store = Self { db };
-        let canonical = app_data_dir()?.join(DB_FILE);
+        let canonical = app_data()?.join(DB_FILE);
         if path == canonical {
             let conn = store.db.conn.lock();
             migrate::migrate_json_if_needed(&conn, &migrate::default_json_path()?)?;

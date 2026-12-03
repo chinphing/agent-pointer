@@ -50,7 +50,7 @@ mod tests;
 
 /// Open SQLite persistence under app data dir when available.
 pub fn open_default_persistence() -> Option<std::sync::Arc<TaskBoardSqlite>> {
-    let dir = crate::storage::app_data_dir().ok()?;
+    let dir = crate::host::app_data().ok()?;
     let path = dir.join("task_boards.db");
     TaskBoardSqlite::open(path).ok()
 }

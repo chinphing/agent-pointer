@@ -5,9 +5,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+use crate::host::app_data;
 use crate::models::ChatMediaPreview;
 use crate::session_sandbox::ANONYMOUS_SEGMENT;
-use crate::storage::app_data_dir;
 use crate::user_storage::session_user_id_for_conversation;
 
 use super::access::{assert_app_media_preview_allowed, path_has_traversal};
@@ -88,7 +88,7 @@ fn sandbox_attachment_rel(conversation_id: &str) -> Result<(PathBuf, String)> {
 }
 
 fn sandbox_attachment_dir_for_path(path: &Path) -> Result<Option<PathBuf>> {
-    let root = app_data_dir()?;
+    let root = app_data()?;
     let rel = match path.strip_prefix(&root) {
         Ok(rel) => rel,
         Err(_) => return Ok(None),
@@ -348,7 +348,7 @@ pub fn session_display_path(storage_rel_path: &str) -> Result<String> {
 }
 
 pub fn conversation_media_root() -> Result<PathBuf> {
-    Ok(app_data_dir()?.join(CONVERSATION_MEDIA_DIR))
+    Ok(app_data()?.join(CONVERSATION_MEDIA_DIR))
 }
 
 pub fn media_abs_path(storage_rel_path: &str) -> Result<PathBuf> {
@@ -382,7 +382,7 @@ pub fn media_abs_path_for(actor: Option<&str>, storage_rel_path: &str) -> Result
         anyhow::bail!("media file not found under user data: {}", path.display());
     }
     if is_app_data_subtree_rel(storage_rel_path) {
-        let path = app_data_dir()?.join(rel);
+        let path = app_data()?.join(rel);
         if path.exists() {
             return Ok(path);
         }
@@ -430,7 +430,7 @@ pub fn media_abs_path_unscoped(storage_rel_path: &str) -> Result<PathBuf> {
         }
     }
     // `generated-media/…` and other app-data subtrees (not under conversation-media/).
-    if let Ok(data_dir) = app_data_dir() {
+    if let Ok(data_dir) = app_data() {
         let under_data = data_dir.join(rel);
         if under_data.is_file() {
             return Ok(under_data);
@@ -441,7 +441,7 @@ pub fn media_abs_path_unscoped(storage_rel_path: &str) -> Result<PathBuf> {
 
 /// True when `path` resolves under the Pointer app data directory.
 pub fn path_under_app_data(path: &Path) -> Result<bool> {
-    let root = app_data_dir()?.canonicalize().context("app data dir")?;
+    let root = app_data()?.canonicalize().context("app data dir")?;
     let canonical = path
         .canonicalize()
         .with_context(|| format!("resolve media path {}", path.display()))?;
@@ -457,16 +457,14 @@ pub fn path_is_under_app_data(path: &Path) -> bool {
                 "path_is_under_app_data canonicalize failed path={}: {e:#}; trying prefix check",
                 path.display()
             );
-            app_data_dir()
-                .ok()
-                .is_some_and(|root| path.starts_with(&root))
+            app_data().ok().is_some_and(|root| path.starts_with(&root))
         }
     }
 }
 
 /// Map an on-disk file under app data to a storage rel path for API / IM delivery.
 pub fn app_data_media_rel_from_abs(path: &Path) -> Option<String> {
-    let data_dir = app_data_dir().ok()?;
+    let data_dir = app_data().ok()?;
     let abs = path.canonicalize().ok()?;
     let root = data_dir.canonicalize().ok()?;
     let rel = abs.strip_prefix(&root).ok()?;

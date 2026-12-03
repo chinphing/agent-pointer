@@ -226,9 +226,9 @@ pub fn default_runtime_log_filter() -> &'static str {
     }
 }
 
-/// 桌面端：与 [`crate::storage::app_data_dir`] 一致的数据目录下的 `logs`。
+/// 桌面端：与 [`crate::host::app_data`] 一致的数据目录下的 `logs`。
 pub fn desktop_log_dir() -> PathBuf {
-    crate::storage::app_data_dir()
+    crate::host::app_data()
         .map(|d| d.join("logs"))
         .unwrap_or_else(|_| std::env::temp_dir().join("PointerApp").join("logs"))
 }

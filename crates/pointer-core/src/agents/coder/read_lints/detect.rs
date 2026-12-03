@@ -1,5 +1,10 @@
 //! Detect which built-in lint stacks apply to a workspace root.
+//!
+//! 所有判定都经 [`Environment`]：headless / desktop 档位下工作区在容器里，宿主
+//! `std::fs` 看不到这些路径。环境由工具入口（`run_read_lints`）从 `SessionCtx`
+//! 取出来显式传下来，这里**不查**线程绑定，也不按部署档位回落宿主。
 
+use crate::env::Environment;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,54 +32,45 @@ pub fn config_file_path(root: &Path) -> PathBuf {
     root.join(".pointer").join("lint.toml")
 }
 
-/// 探测用的执行环境。
-///
-/// 与 `tools::file::path::env_is_dir` 同一套约定：**本线程绑定了就用绑定**，
-/// 没绑定（直接调探测函数的单元测试 / 工具自检）显式按宿主探测。
-///
-/// 不能用 `effective_env()`：它在未绑定时按**部署档位**兜底，沙箱部署下给
-/// `DeniedEnv`，把「线程上没绑定」伪装成「工作区里没有 linter 配置」——
-/// 报告 `skipped_no_matching_stack` 却查的是错的那份文件系统。
-fn probe_env() -> std::sync::Arc<dyn crate::env::Environment> {
-    crate::env::current_env().unwrap_or_else(crate::env::host_env)
-}
-
 /// 环境感知的读取：headless/desktop 档位下工作区在沙箱里，宿主 `fs` 看不到。
-fn env_read_text(path: &Path) -> Option<String> {
-    probe_env().read_to_string(path).ok()
+pub(super) fn env_read_text(env: &dyn Environment, path: &Path) -> Option<String> {
+    env.read_to_string(path).ok()
 }
 
-fn env_is_file(path: &Path) -> bool {
-    probe_env()
-        .metadata(path)
-        .map(|m| m.is_file)
-        .unwrap_or(false)
+/// 环境感知的存在性判定。
+pub(super) fn env_is_file(env: &dyn Environment, path: &Path) -> bool {
+    env.metadata(path).map(|m| m.is_file).unwrap_or(false)
+}
+
+/// 符号链接解析也走环境：容器里的路径在宿主上解析不出来。
+fn env_canonicalize(env: &dyn Environment, path: &Path) -> PathBuf {
+    env.canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn package_json_path(root: &Path) -> PathBuf {
     root.join("package.json")
 }
 
-fn read_package_json(root: &Path) -> Option<serde_json::Value> {
+fn read_package_json(env: &dyn Environment, root: &Path) -> Option<serde_json::Value> {
     let p = package_json_path(root);
-    let s = env_read_text(&p)?;
+    let s = env_read_text(env, &p)?;
     serde_json::from_str(&s).ok()
 }
 
-fn has_eslint_signal(root: &Path) -> bool {
-    if env_is_file(&root.join("eslint.config.js"))
-        || env_is_file(&root.join("eslint.config.mjs"))
-        || env_is_file(&root.join("eslint.config.cjs"))
-        || env_is_file(&root.join("eslint.config.ts"))
-        || env_is_file(&root.join(".eslintrc.js"))
-        || env_is_file(&root.join(".eslintrc.cjs"))
-        || env_is_file(&root.join(".eslintrc.json"))
-        || env_is_file(&root.join(".eslintrc.yaml"))
-        || env_is_file(&root.join(".eslintrc.yml"))
+fn has_eslint_signal(env: &dyn Environment, root: &Path) -> bool {
+    if env_is_file(env, &root.join("eslint.config.js"))
+        || env_is_file(env, &root.join("eslint.config.mjs"))
+        || env_is_file(env, &root.join("eslint.config.cjs"))
+        || env_is_file(env, &root.join("eslint.config.ts"))
+        || env_is_file(env, &root.join(".eslintrc.js"))
+        || env_is_file(env, &root.join(".eslintrc.cjs"))
+        || env_is_file(env, &root.join(".eslintrc.json"))
+        || env_is_file(env, &root.join(".eslintrc.yaml"))
+        || env_is_file(env, &root.join(".eslintrc.yml"))
     {
         return true;
     }
-    let Some(pkg) = read_package_json(root) else {
+    let Some(pkg) = read_package_json(env, root) else {
         return false;
     };
     for key in ["devDependencies", "dependencies", "peerDependencies"] {
@@ -87,19 +83,19 @@ fn has_eslint_signal(root: &Path) -> bool {
     false
 }
 
-pub fn detect_node_eslint(root: &Path) -> bool {
-    package_json_path(root).is_file() && has_eslint_signal(root)
+pub fn detect_node_eslint(env: &dyn Environment, root: &Path) -> bool {
+    env_is_file(env, &package_json_path(root)) && has_eslint_signal(env, root)
 }
 
-fn has_oxlint_signal(root: &Path) -> bool {
-    if env_is_file(&root.join(".oxlintrc.json"))
-        || env_is_file(&root.join(".oxlintrc.jsonc"))
-        || env_is_file(&root.join("oxlint.config.json"))
-        || env_is_file(&root.join("oxlint.config.jsonc"))
+fn has_oxlint_signal(env: &dyn Environment, root: &Path) -> bool {
+    if env_is_file(env, &root.join(".oxlintrc.json"))
+        || env_is_file(env, &root.join(".oxlintrc.jsonc"))
+        || env_is_file(env, &root.join("oxlint.config.json"))
+        || env_is_file(env, &root.join("oxlint.config.jsonc"))
     {
         return true;
     }
-    let Some(pkg) = read_package_json(root) else {
+    let Some(pkg) = read_package_json(env, root) else {
         return false;
     };
     for key in ["devDependencies", "dependencies", "peerDependencies"] {
@@ -112,18 +108,17 @@ fn has_oxlint_signal(root: &Path) -> bool {
     false
 }
 
-pub fn detect_node_oxlint(root: &Path) -> bool {
-    package_json_path(root).is_file() && has_oxlint_signal(root)
+pub fn detect_node_oxlint(env: &dyn Environment, root: &Path) -> bool {
+    env_is_file(env, &package_json_path(root)) && has_oxlint_signal(env, root)
 }
 
 /// Nearest directory from `cwd` up to `workspace` with `pnpm-lock.yaml` or `yarn.lock`.
-pub fn find_node_lock_root(cwd: &Path, workspace: &Path) -> PathBuf {
-    let workspace = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf());
-    let mut cur = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+pub fn find_node_lock_root(env: &dyn Environment, cwd: &Path, workspace: &Path) -> PathBuf {
+    let workspace = env_canonicalize(env, workspace);
+    let mut cur = env_canonicalize(env, cwd);
     loop {
-        if env_is_file(&cur.join("pnpm-lock.yaml")) || env_is_file(&cur.join("yarn.lock")) {
+        if env_is_file(env, &cur.join("pnpm-lock.yaml")) || env_is_file(env, &cur.join("yarn.lock"))
+        {
             return cur;
         }
         if cur == workspace {
@@ -136,24 +131,23 @@ pub fn find_node_lock_root(cwd: &Path, workspace: &Path) -> PathBuf {
 }
 
 fn find_node_tool_project_root(
+    env: &dyn Environment,
     start: &Path,
     workspace: &Path,
-    detect: fn(&Path) -> bool,
+    detect: fn(&dyn Environment, &Path) -> bool,
 ) -> Option<PathBuf> {
-    let workspace = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf());
-    let mut cur = if start.is_file() {
+    let workspace = env_canonicalize(env, workspace);
+    let mut cur = if env_is_file(env, start) {
         start.parent()?.to_path_buf()
     } else {
         start.to_path_buf()
     };
     loop {
-        let cur_canon = cur.canonicalize().unwrap_or_else(|_| cur.clone());
+        let cur_canon = env_canonicalize(env, &cur);
         if !cur_canon.starts_with(&workspace) {
             return None;
         }
-        if detect(&cur_canon) {
+        if detect(env, &cur_canon) {
             return Some(cur_canon);
         }
         if cur_canon == workspace {
@@ -166,13 +160,14 @@ fn find_node_tool_project_root(
 }
 
 fn node_tool_project_roots_from_filters(
+    env: &dyn Environment,
     workspace: &Path,
     filters: &[PathBuf],
-    detect: fn(&Path) -> bool,
+    detect: fn(&dyn Environment, &Path) -> bool,
 ) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for f in filters {
-        let Some(pkg) = find_node_tool_project_root(f, workspace, detect) else {
+        let Some(pkg) = find_node_tool_project_root(env, f, workspace, detect) else {
             continue;
         };
         if !out.iter().any(|p| p == &pkg) {
@@ -183,18 +178,26 @@ fn node_tool_project_roots_from_filters(
 }
 
 /// Monorepos: when workspace root has no ESLint, infer package roots from `paths` filters.
-pub fn eslint_project_roots_from_filters(workspace: &Path, filters: &[PathBuf]) -> Vec<PathBuf> {
-    node_tool_project_roots_from_filters(workspace, filters, detect_node_eslint)
+pub fn eslint_project_roots_from_filters(
+    env: &dyn Environment,
+    workspace: &Path,
+    filters: &[PathBuf],
+) -> Vec<PathBuf> {
+    node_tool_project_roots_from_filters(env, workspace, filters, detect_node_eslint)
 }
 
 /// Monorepos: infer Oxlint package roots from `paths` filters.
-pub fn oxlint_project_roots_from_filters(workspace: &Path, filters: &[PathBuf]) -> Vec<PathBuf> {
-    node_tool_project_roots_from_filters(workspace, filters, detect_node_oxlint)
+pub fn oxlint_project_roots_from_filters(
+    env: &dyn Environment,
+    workspace: &Path,
+    filters: &[PathBuf],
+) -> Vec<PathBuf> {
+    node_tool_project_roots_from_filters(env, workspace, filters, detect_node_oxlint)
 }
 
-pub fn pyproject_has_ruff_section(root: &Path) -> bool {
+pub fn pyproject_has_ruff_section(env: &dyn Environment, root: &Path) -> bool {
     let p = root.join("pyproject.toml");
-    let Some(s) = env_read_text(&p) else {
+    let Some(s) = env_read_text(env, &p) else {
         return false;
     };
     s.lines().any(|l| {
@@ -203,121 +206,122 @@ pub fn pyproject_has_ruff_section(root: &Path) -> bool {
     })
 }
 
-pub fn detect_python_ruff(root: &Path) -> bool {
-    env_is_file(&root.join("ruff.toml")) || pyproject_has_ruff_section(root)
+pub fn detect_python_ruff(env: &dyn Environment, root: &Path) -> bool {
+    env_is_file(env, &root.join("ruff.toml")) || pyproject_has_ruff_section(env, root)
 }
 
-pub fn detect_rust_clippy(root: &Path) -> bool {
-    env_is_file(&root.join("Cargo.toml"))
+pub fn detect_rust_clippy(env: &dyn Environment, root: &Path) -> bool {
+    env_is_file(env, &root.join("Cargo.toml"))
 }
 
-pub fn detect_go(root: &Path) -> bool {
-    env_is_file(&root.join("go.mod"))
+pub fn detect_go(env: &dyn Environment, root: &Path) -> bool {
+    env_is_file(env, &root.join("go.mod"))
 }
 
 /// Prefer Maven when `pom.xml` exists; otherwise Gradle when build scripts exist.
-pub fn pick_java_stack(root: &Path) -> Option<BuiltinStack> {
-    if env_is_file(&root.join("pom.xml")) {
+pub fn pick_java_stack(env: &dyn Environment, root: &Path) -> Option<BuiltinStack> {
+    if env_is_file(env, &root.join("pom.xml")) {
         return Some(BuiltinStack::JavaMaven);
     }
-    if env_is_file(&root.join("build.gradle")) || env_is_file(&root.join("build.gradle.kts")) {
+    if env_is_file(env, &root.join("build.gradle"))
+        || env_is_file(env, &root.join("build.gradle.kts"))
+    {
         return Some(BuiltinStack::JavaGradle);
     }
     None
 }
 
-pub fn detect_java_maven(root: &Path) -> bool {
-    env_is_file(&root.join("pom.xml"))
+pub fn detect_java_maven(env: &dyn Environment, root: &Path) -> bool {
+    env_is_file(env, &root.join("pom.xml"))
 }
 
-pub fn detect_java_gradle(root: &Path) -> bool {
-    !env_is_file(&root.join("pom.xml"))
-        && (env_is_file(&root.join("build.gradle")) || env_is_file(&root.join("build.gradle.kts")))
+pub fn detect_java_gradle(env: &dyn Environment, root: &Path) -> bool {
+    !env_is_file(env, &root.join("pom.xml"))
+        && (env_is_file(env, &root.join("build.gradle"))
+            || env_is_file(env, &root.join("build.gradle.kts")))
 }
 
-fn root_has_dotnet_marker(root: &Path) -> bool {
-    let Ok(rd) = root.read_dir() else {
+fn root_has_dotnet_marker(env: &dyn Environment, root: &Path) -> bool {
+    let Ok(entries) = env.list_dir(root) else {
         return false;
     };
-    for e in rd.flatten() {
-        let name = e.file_name();
-        let s = name.to_string_lossy();
-        if s.ends_with(".sln") || s.ends_with(".csproj") {
-            return true;
-        }
-    }
-    false
+    entries
+        .iter()
+        .any(|e| e.name.ends_with(".sln") || e.name.ends_with(".csproj"))
 }
 
-pub fn detect_dotnet(root: &Path) -> bool {
-    root_has_dotnet_marker(root)
+pub fn detect_dotnet(env: &dyn Environment, root: &Path) -> bool {
+    root_has_dotnet_marker(env, root)
 }
 
-pub fn detect_phpstan(root: &Path) -> bool {
-    if !env_is_file(&root.join("composer.json")) {
+pub fn detect_phpstan(env: &dyn Environment, root: &Path) -> bool {
+    if !env_is_file(env, &root.join("composer.json")) {
         return false;
     }
-    if env_is_file(&root.join("phpstan.neon")) || env_is_file(&root.join("phpstan.dist.neon")) {
+    if env_is_file(env, &root.join("phpstan.neon"))
+        || env_is_file(env, &root.join("phpstan.dist.neon"))
+    {
         return true;
     }
-    let Some(s) = env_read_text(&root.join("composer.json")) else {
+    let Some(s) = env_read_text(env, &root.join("composer.json")) else {
         return false;
     };
     s.contains("phpstan/phpstan") || s.contains("\"phpstan\"") || s.contains("'phpstan'")
 }
 
-pub fn detect_rubocop(root: &Path) -> bool {
-    if !env_is_file(&root.join("Gemfile")) {
+pub fn detect_rubocop(env: &dyn Environment, root: &Path) -> bool {
+    if !env_is_file(env, &root.join("Gemfile")) {
         return false;
     }
-    if env_is_file(&root.join(".rubocop.yml")) || env_is_file(&root.join(".rubocop_todo.yml")) {
+    if env_is_file(env, &root.join(".rubocop.yml")) || env_is_file(env, &root.join(".rubocop_todo.yml"))
+    {
         return true;
     }
-    env_read_text(&root.join("Gemfile")).is_some_and(|s| s.contains("rubocop"))
+    env_read_text(env, &root.join("Gemfile")).is_some_and(|s| s.contains("rubocop"))
 }
 
-pub fn detect_swift_pm(root: &Path) -> bool {
-    env_is_file(&root.join("Package.swift"))
+pub fn detect_swift_pm(env: &dyn Environment, root: &Path) -> bool {
+    env_is_file(env, &root.join("Package.swift"))
 }
 
-pub fn detect_dart_pub(root: &Path) -> bool {
-    env_is_file(&root.join("pubspec.yaml"))
+pub fn detect_dart_pub(env: &dyn Environment, root: &Path) -> bool {
+    env_is_file(env, &root.join("pubspec.yaml"))
 }
 
 /// Default discovery order: lighter / faster tools before heavier compiles.
-pub fn detect_builtin_stacks(root: &Path) -> Vec<BuiltinStack> {
+pub fn detect_builtin_stacks(env: &dyn Environment, root: &Path) -> Vec<BuiltinStack> {
     let mut v = Vec::new();
-    if detect_node_eslint(root) {
+    if detect_node_eslint(env, root) {
         v.push(BuiltinStack::NodeEslint);
     }
-    if detect_node_oxlint(root) {
+    if detect_node_oxlint(env, root) {
         v.push(BuiltinStack::NodeOxlint);
     }
-    if detect_python_ruff(root) {
+    if detect_python_ruff(env, root) {
         v.push(BuiltinStack::PythonRuff);
     }
-    if detect_rust_clippy(root) {
+    if detect_rust_clippy(env, root) {
         v.push(BuiltinStack::RustClippy);
     }
-    if detect_go(root) {
+    if detect_go(env, root) {
         v.push(BuiltinStack::GoGolangci);
     }
-    if let Some(j) = pick_java_stack(root) {
+    if let Some(j) = pick_java_stack(env, root) {
         v.push(j);
     }
-    if detect_dotnet(root) {
+    if detect_dotnet(env, root) {
         v.push(BuiltinStack::Dotnet);
     }
-    if detect_phpstan(root) {
+    if detect_phpstan(env, root) {
         v.push(BuiltinStack::PhpStan);
     }
-    if detect_rubocop(root) {
+    if detect_rubocop(env, root) {
         v.push(BuiltinStack::Rubocop);
     }
-    if detect_swift_pm(root) {
+    if detect_swift_pm(env, root) {
         v.push(BuiltinStack::SwiftPm);
     }
-    if detect_dart_pub(root) {
+    if detect_dart_pub(env, root) {
         v.push(BuiltinStack::DartAnalyze);
     }
     v

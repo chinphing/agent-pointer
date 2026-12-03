@@ -1565,9 +1565,7 @@ mod tests {
     /// 不在表里的文件必须走 `host::` 具名资源，或持有 `Arc<dyn Environment>` /
     /// `&SessionCtx`。
     const HOST_ACCESS_EXEMPTIONS: &[(&str, &str, &str, usize)] = &[
-        ("agents/coder/read_lints/", "Environment::metadata", "工具链探测读会话工作区里的 package.json / lockfile；阶段 3 迁 Environment", 19),
         ("agents/computer/", "宿主桌面能力", "屏幕采集、合成输入与 osascript 都是宿主桌面能力，不进会话环境", 4),
-        ("agents/mod.rs", "host::user_home", "agent 资源清单扫 `{home}/.pointer/agents` 子树", 4),
         ("agents/prompt_profile.rs", "host::user_home", "agent 提示词文件读 `{home}/.pointer/agents`", 1),
         ("chat_service/app_state.rs", "Environment::create_dir_all", "建工作区与复制源文件走宿主路径；阶段 3 迁 Environment", 5),
         ("chat_service/session_inner.rs", "Environment::metadata", "默认工作区存在性判定问的是宿主；阶段 3 迁 Environment", 2),
@@ -2295,10 +2293,6 @@ mod tests {
             (
                 "agents/computer/vision/screen.rs",
                 "桌面截屏是宿主能力，不进入会话环境",
-            ),
-            (
-                "agents/mod.rs",
-                "用户树里的智能体定义（`{home}/.pointer/agents`），不进入会话环境",
             ),
             (
                 "agents/prompt_profile.rs",

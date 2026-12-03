@@ -2,12 +2,14 @@
 
 use super::args_util::require_non_empty_str;
 use crate::agents::computer::verify::VerifyHintGenerator;
+use crate::env::Environment;
 use crate::platform::app_access::{
     self, render_list, AppOpenOptions, AppOpenResult, ListAppsOptions,
 };
 use anyhow::{anyhow, Result};
 use log::info;
 use serde_json::Value;
+use std::sync::Arc;
 
 pub struct AppAccessTool {
     verify: VerifyHintGenerator,
@@ -15,19 +17,16 @@ pub struct AppAccessTool {
 
 /// §3.3：GUI 自动化只能在本机跑。headless/desktop 没有桌面会话时直接拒绝，
 /// 绝不能让 agent 的请求落到宿主桌面。
-fn require_desktop() -> Result<()> {
-    // 分发点（`ToolRegistry::invoke`）已绑定会话环境，这里要求显式绑定：
-    // 拿不到就报错，不按部署档位回落——沙箱部署下兜底拿到的是 `DeniedEnv`，
-    // 桌面能力判定会变成「没有桌面」，把漏绑定伪装成能力缺失。
-    let env = crate::env::require_env()?;
+fn require_desktop(env: &dyn Environment) -> Result<()> {
+    // 环境由工具分发点（`ToolRegistry::invoke`）从 `SessionCtx` 传下来：
+    // 拿不到就不该走到这里（ctx 是必填参数），不按部署档位回落。
     ensure_desktop(env.capabilities().desktop, env.kind())
 }
 
 /// 桌面由执行环境提供时必须落到那里：宿主的 app_access 读的是 Mac 装了哪些
 /// 应用，在那里 launch 会打开宿主的同名程序，窗口根本不在沙箱桌面上。
-fn sandbox_env() -> Result<Option<std::sync::Arc<dyn crate::env::Environment>>> {
-    let env = crate::env::require_env()?;
-    Ok(env.capabilities().desktop.then_some(env))
+fn sandbox_env(env: &Arc<dyn Environment>) -> Option<Arc<dyn Environment>> {
+    env.capabilities().desktop.then(|| env.clone())
 }
 
 fn ensure_desktop(desktop: bool, kind: crate::env::EnvKind) -> Result<()> {
@@ -44,7 +43,7 @@ impl AppAccessTool {
         }
     }
 
-    pub fn execute_list_apps(&self, args: &Value) -> Result<String> {
+    pub fn execute_list_apps(&self, env: &Arc<dyn Environment>, args: &Value) -> Result<String> {
         require_non_empty_str(args, "goal")?;
 
         let include_all = args
@@ -52,10 +51,10 @@ impl AppAccessTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let options = ListAppsOptions { include_all };
-        let apps = match sandbox_env()? {
+        let apps = match sandbox_env(env) {
             Some(env) => super::app_access_container::list(&env, include_all)?,
             None => {
-                require_desktop()?;
+                require_desktop(env.as_ref())?;
                 app_access::list_apps(options)?
             }
         };
@@ -85,7 +84,7 @@ impl AppAccessTool {
         ))
     }
 
-    pub fn execute_launch_app(&self, args: &Value) -> Result<String> {
+    pub fn execute_launch_app(&self, env: &Arc<dyn Environment>, args: &Value) -> Result<String> {
         require_non_empty_str(args, "goal")?;
         let app = args
             .get("app")
@@ -107,10 +106,10 @@ impl AppAccessTool {
         };
         options.validate().map_err(anyhow::Error::msg)?;
 
-        let result = match sandbox_env()? {
+        let result = match sandbox_env(env) {
             Some(env) => super::app_access_container::launch(&env, app, options)?,
             None => {
-                require_desktop()?;
+                require_desktop(env.as_ref())?;
                 app_access::launch_app(app, options)?
             }
         };

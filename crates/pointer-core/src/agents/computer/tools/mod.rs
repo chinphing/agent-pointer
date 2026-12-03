@@ -222,12 +222,10 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                 "low",
                 false,
                 doc,
-                Arc::new(move |_ctx, args| {
+                Arc::new(move |ctx, args| {
                     let hotkey_state = hotkey_state.clone();
+                    let cid = ctx.conversation_id().to_string();
                     run_synthetic_input(move || {
-                        let cid = crate::tools::context::current_tool_context()
-                            .map(|ctx| ctx.conversation_id().to_string())
-                            .unwrap_or_default();
                         let control = crate::agents::computer::control::control_for_conversation(
                             &hotkey_state.control,
                             &cid,
@@ -321,10 +319,8 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
             let tool_name = name.to_string();
             let method = name.to_string();
 
-            let handler: ToolHandler = Arc::new(move |_ctx, args| {
-                let cid = crate::tools::context::current_tool_context()
-                    .map(|ctx| ctx.conversation_id().to_string())
-                    .unwrap_or_default();
+            let handler: ToolHandler = Arc::new(move |ctx, args| {
+                let cid = ctx.conversation_id().to_string();
                 let control =
                     crate::agents::computer::control::control_for_conversation(&st.control, &cid)?;
                 let tool = tool_keyboard::KeyboardTool::new(control);
@@ -539,8 +535,9 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                 "low",
                 false,
                 list_doc,
-                Arc::new(move |_ctx, args| {
-                    tool_app_access::AppAccessTool::new().execute_list_apps(&args)
+                Arc::new(move |ctx, args| {
+                    tool_app_access::AppAccessTool::new()
+                        .execute_list_apps(&ctx.io_arc(), &args)
                 }),
             )
             .with_schema(list_schema)
@@ -556,8 +553,9 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                 "low",
                 false,
                 launch_doc,
-                Arc::new(move |_ctx, args| {
-                    tool_app_access::AppAccessTool::new().execute_launch_app(&args)
+                Arc::new(move |ctx, args| {
+                    tool_app_access::AppAccessTool::new()
+                        .execute_launch_app(&ctx.io_arc(), &args)
                 }),
             )
             .with_schema(launch_schema)

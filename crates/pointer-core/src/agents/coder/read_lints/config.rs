@@ -1,5 +1,6 @@
 //! Optional workspace file `.pointer/lint.toml` for extra shell-based lint commands.
 
+use crate::env::Environment;
 use anyhow::{anyhow, Result};
 use log::warn;
 use serde::Deserialize;
@@ -27,12 +28,11 @@ fn default_parser() -> String {
     "text-on-failure".to_string()
 }
 
-pub fn load_lint_config(root: &Path) -> Result<Option<LintFile>> {
+pub fn load_lint_config(env: &dyn Environment, root: &Path) -> Result<Option<LintFile>> {
     let path = config_file_path(root);
     // 走执行环境：headless 档位下配置文件在沙箱工作区里，宿主路径不存在。
-    // 工具入口（`run_read_lints`）在分发点已绑定环境，这里要求显式绑定：
-    // 拿不到就报错，不按部署档位回落到 `DeniedEnv` / 宿主。
-    let env = crate::env::require_env()?;
+    // 环境由工具入口（`run_read_lints`）从 `SessionCtx` 取出来显式传下来，
+    // 这里不查线程绑定，也不按部署档位回落到 `DeniedEnv` / 宿主。
     if !env.exists(&path) {
         return Ok(None);
     }

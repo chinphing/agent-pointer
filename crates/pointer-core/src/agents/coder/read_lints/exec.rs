@@ -4,7 +4,7 @@
 //! 直接 `Command::new`，换后端（Cube / 远端 envd）时只改环境实现。
 //! 超时与输出上限由 `ExecOptions` 表达，`ExecOutput` 回传 `timed_out` / `*_truncated`。
 
-use crate::env::ExecOptions;
+use crate::env::{Environment, ExecOptions};
 use anyhow::{anyhow, Result};
 use std::ffi::OsStr;
 use std::path::Path;
@@ -35,6 +35,7 @@ fn to_captured(out: crate::env::ExecOutput) -> CapturedOutput {
 
 /// Run `program` + `args` in `cwd` with wall-clock timeout. Merged stdout cap for line consumers.
 pub fn run_argv_capture_lines(
+    env: &dyn Environment,
     program: impl AsRef<OsStr>,
     args: &[String],
     cwd: &Path,
@@ -45,7 +46,7 @@ pub fn run_argv_capture_lines(
     argv.push(program.as_ref().to_string_lossy().into_owned());
     argv.extend(args.iter().cloned());
 
-    let out = crate::env::require_env()?.exec(
+    let out = env.exec(
         &argv,
         ExecOptions::new()
             .with_cwd(cwd)
@@ -60,6 +61,7 @@ pub fn run_argv_capture_lines(
 
 /// Run a shell one-liner (same spirit as `terminal` tool: `cmd /C` on Windows, `sh -lc` elsewhere).
 pub fn run_shell_capture(
+    env: &dyn Environment,
     cwd: &Path,
     shell_cmd: &str,
     wall_ms: u64,
@@ -75,7 +77,7 @@ pub fn run_shell_capture(
         vec!["sh".to_string(), "-lc".to_string(), shell_cmd.to_string()]
     };
 
-    let out = crate::env::require_env()?
+    let out = env
         .exec(
             &argv,
             ExecOptions::new()

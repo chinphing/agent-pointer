@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 pub use path::{
     resolve_accessible_path, resolve_tool_workspace_root, resolve_tool_workspace_root_with_ctx,
-    resolve_within_workspace_root, resolve_writable_path, workspace_root_from_override_or_settings,
+    resolve_within_workspace_root, resolve_within_workspace_root_with_ctx, resolve_writable_path,
+    workspace_root_from_override_or_settings,
 };
 pub use path::{set_runtime_workspace_root, AgentWorkspaceGuard, ConversationWorkspaceGuard};
 

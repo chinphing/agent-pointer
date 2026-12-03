@@ -182,6 +182,13 @@ struct BackgroundTerminalSpawn {
     args_value: serde_json::Value,
     session_workspace: String,
     session_user_id: String,
+    /// 派发线程上**已绑定**的会话环境快照。
+    ///
+    /// 后台 job 跑在独立 tokio 任务 + 阻塞线程上：回合快照（task-local）与线程局部
+    /// 都跟不过去。以前在阻塞线程里按会话缓存重建（`bind_cached_or_resolve`），
+    /// 缓存里可能已经是别的档位 / 已释放的容器，命令就跑在了错误的执行环境上。
+    /// 这里在 spawn 之前取一次，随闭包带过去，不再重建。
+    session: crate::env::SessionEnv,
     execution_scope: ToolExecutionScope,
     cancel: CancellationToken,
     host_trace_id: Option<String>,
@@ -426,6 +433,10 @@ async fn run_terminal_background(
         .session_index
         .session_user_id(conversation_id)
         .unwrap_or_default();
+    // 会话环境在 spawn 之前取一次：派发点（`bind_dispatch_env`）已绑定，这里拿到的
+    // 就是这次调用该用的那一个。拿不到就报错——不按部署档位回落，也不在阻塞线程里
+    // 按缓存重建（缓存可能是别的档位 / 已释放的容器）。
+    let session = crate::env::require_session()?;
     let spawn = BackgroundTerminalSpawn {
         stream: stream.clone(),
         state: state_arc,
@@ -435,6 +446,7 @@ async fn run_terminal_background(
         args_value,
         session_workspace,
         session_user_id,
+        session,
         execution_scope,
         cancel: job_cancel,
         host_trace_id: trace_id,
@@ -625,19 +637,12 @@ async fn run_background_terminal(job_id: String, spawn: BackgroundTerminalSpawn)
     let scoped_message_id_for_terminal = trace_id_opt(spawn.host_scoped_message_id.as_deref());
     let session_work_dir_for_blocking = session_workspace.clone();
     let access_host_for_blocking = crate::access_host_scope::current();
-    // 阻塞线程上没有 tokio 线程局部：与前台一致，按会话缓存重放；没有缓存就按当前用户解析。
-    // 不重放的话 `env::require_env()` 在这里必然失败（后台 terminal 全线报未绑定）。
-    let conversation_id_for_blocking = spawn.conversation_id.clone();
+    // 阻塞线程上没有 tokio 线程局部：环境随 spawn 快照带进来，在这里重放。
+    // 不再按会话缓存重建——缓存里可能已经是别的档位或已释放的容器。
+    let session_for_blocking = spawn.session.clone();
 
     let join = tokio::task::spawn_blocking(move || {
-        let _env_guard = match crate::env::session_env::bind_cached_or_resolve(
-            &conversation_id_for_blocking,
-            &session_user_id,
-            std::path::PathBuf::from(&session_work_dir_for_blocking),
-        ) {
-            Ok(guard) => guard,
-            Err(error) => return Err(error),
-        };
+        let _env_guard = crate::env::EnvironmentGuard::enter(session_for_blocking);
         let _workspace_guard = ConversationWorkspaceGuard::enter(session_workspace.clone());
         let _work_dir_guard =
             crate::session_work_dir_env::SessionWorkDirGuard::enter(session_work_dir_for_blocking);

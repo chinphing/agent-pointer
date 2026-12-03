@@ -6,7 +6,6 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1134,7 +1133,7 @@ fn collect_agent_resource_files(dir: &Path) -> Result<Vec<String>> {
         "scripts",
     ] {
         let root = dir.join(root_name);
-        if root.exists() {
+        if crate::env::path_is_dir_in_session(&root) {
             collect_agent_resource_files_inner(dir, &root, &mut out)?;
         }
     }
@@ -1142,17 +1141,18 @@ fn collect_agent_resource_files(dir: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// 递归清单走**会话环境**：容器档位下 agent 目录在容器里，宿主 `fs` 看不到它，
+/// `resourceFiles` 会恒为空。判定与列目录都用 `*_in_session`，与
+/// [`load_agent_from_dir`] 读清单时用的是同一个视图。
 fn collect_agent_resource_files_inner(
     base: &Path,
     dir: &Path,
     out: &mut Vec<String>,
 ) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
+    for path in crate::env::list_child_paths_in_session(dir)? {
+        if crate::env::path_is_dir_in_session(&path) {
             collect_agent_resource_files_inner(base, &path, out)?;
-        } else if path.is_file() {
+        } else if crate::env::path_is_file_in_session(&path) {
             out.push(
                 path.strip_prefix(base)?
                     .to_string_lossy()

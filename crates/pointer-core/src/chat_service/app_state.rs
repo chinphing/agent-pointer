@@ -2591,7 +2591,7 @@ mod active_main_task_board_tests {
         let state = AppState::new();
 
         // 构造示例插件（含 skills/demo-skill）到用户插件目录
-        let plugins_dir = crate::plugins::user_plugins_dir(crate::env::require_env().expect("bound session").as_ref()).expect("plugins dir");
+        let plugins_dir = crate::plugins::user_plugins_dir(crate::env::require_session().expect("bound session").environment().as_ref()).expect("plugins dir");
         let plugin_id = "com.example.auto";
         crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id).expect("write");
 
@@ -2640,7 +2640,7 @@ mod active_main_task_board_tests {
         let _plugins_home = isolate_plugins_home();
         let state = AppState::new();
 
-        let plugins_dir = crate::plugins::user_plugins_dir(crate::env::require_env().expect("bound session").as_ref()).expect("plugins dir");
+        let plugins_dir = crate::plugins::user_plugins_dir(crate::env::require_session().expect("bound session").environment().as_ref()).expect("plugins dir");
         let plugin_id = "com.example.auto";
         crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id).expect("write");
 
@@ -2694,7 +2694,7 @@ mod active_main_task_board_tests {
         let _plugins_home = isolate_plugins_home();
         let state = AppState::new();
 
-        let plugins_dir = crate::plugins::user_plugins_dir(crate::env::require_env().expect("bound session").as_ref()).expect("plugins dir");
+        let plugins_dir = crate::plugins::user_plugins_dir(crate::env::require_session().expect("bound session").environment().as_ref()).expect("plugins dir");
         let plugin_id = "com.example.auto";
         crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id).expect("write");
 

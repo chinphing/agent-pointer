@@ -638,7 +638,7 @@ mod tests {
         });
 
         let out = reg
-            .read(crate::env::require_env().expect("bound session").as_ref(), "overlay-skill", "references/guide.md")
+            .read(crate::env::require_session().expect("bound session").environment().as_ref(), "overlay-skill", "references/guide.md")
             .expect("session overlay read");
         assert!(out.contains("overlay resource body"), "{out}");
         crate::storage::clear_test_app_data_dir();

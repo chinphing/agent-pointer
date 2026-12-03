@@ -710,7 +710,7 @@ mod tests {
         )
         .expect("session");
         let _bound = crate::env::EnvironmentGuard::enter(session);
-        let map = build_terminal_child_environment(Some(crate::env::require_env().expect("bound session").as_ref()), &[]);
+        let map = build_terminal_child_environment(Some(crate::env::require_session().expect("bound session").environment().as_ref()), &[]);
         let skill_dir = map.get("SKILL_DIR").expect("SKILL_DIR");
         let user_dir = map.get("SKILL_USER_DIR").expect("SKILL_USER_DIR");
         assert!(
@@ -979,7 +979,7 @@ mod tests {
             workspace.to_string_lossy().into_owned(),
         );
 
-        let map = sandbox_terminal_env_overlays(Some(crate::env::require_env().expect("bound session").as_ref()), &[], Some("sandbox-align"));
+        let map = sandbox_terminal_env_overlays(Some(crate::env::require_session().expect("bound session").environment().as_ref()), &[], Some("sandbox-align"));
         let data_dir = PathBuf::from(map.get("DATA_DIR").expect("DATA_DIR"));
         let expected_data = data.path().canonicalize().unwrap_or_else(|_| data.path().to_path_buf());
         let got_data = data_dir.canonicalize().unwrap_or(data_dir);

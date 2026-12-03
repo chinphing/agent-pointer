@@ -1505,7 +1505,7 @@ mod tests {
         let (env, user) = crate::test_support::bind_user_home("skill-import-session", home.path());
         let zip_bytes = zip_skill_bytes("session-pack", "Body", &[("note.txt", b"hi")]);
 
-        let result = import_skill_zip(crate::env::require_env().expect("bound session").as_ref(), &zip_bytes).expect("import into session library");
+        let result = import_skill_zip(crate::env::require_session().expect("bound session").environment().as_ref(), &zip_bytes).expect("import into session library");
         assert_eq!(result.imported.len(), 1, "{:?}", result.skipped);
 
         let target = home.path().join(".pointer/skills/user/session-pack");
@@ -1513,12 +1513,12 @@ mod tests {
         assert!(target.join("note.txt").is_file(), "{}", target.display());
 
         // 发现链读同一份：容器档位下「导入成功但技能不出现」就是这两步不同源。
-        let roots = skill_roots(crate::env::require_env().expect("bound session").as_ref()).expect("skill roots");
+        let roots = skill_roots(crate::env::require_session().expect("bound session").environment().as_ref()).expect("skill roots");
         assert!(
             roots.iter().any(|root| root.ends_with(".pointer/skills/user")),
             "roots: {roots:?}"
         );
-        let found = load_external_skills_from(crate::env::require_env().expect("bound session").as_ref(), &roots).expect("scan session library");
+        let found = load_external_skills_from(crate::env::require_session().expect("bound session").environment().as_ref(), &roots).expect("scan session library");
         assert!(
             found.iter().any(|skill| skill.id == "session-pack"),
             "found: {:?}",

@@ -390,10 +390,10 @@ mod tests {
         let home = tempfile::TempDir::new().unwrap();
         let (env, user) =
             crate::test_support::bind_user_home("provenance-session-user", home.path());
-        mark_agent_created(crate::env::require_env().expect("bound session").as_ref(), "session-usage-skill", Some("zip"));
+        mark_agent_created(crate::env::require_session().expect("bound session").environment().as_ref(), "session-usage-skill", Some("zip"));
         let usage = home.path().join(".pointer/skills/user/.usage.json");
         assert!(usage.is_file(), "{}", usage.display());
-        assert!(is_agent_created(crate::env::require_env().expect("bound session").as_ref(), "session-usage-skill"));
+        assert!(is_agent_created(crate::env::require_session().expect("bound session").environment().as_ref(), "session-usage-skill"));
         drop(env);
         drop(user);
     }

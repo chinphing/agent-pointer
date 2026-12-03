@@ -160,8 +160,8 @@ pub(super) fn resolve_through_session(path: &std::path::Path) -> Option<PathBuf>
 /// 「这个路径是文件吗」的会话口径，返回宿主可读路径。
 ///
 /// 顺序：会话环境 → （只有 Local 档位 / 无绑定时才允许）宿主。沙箱档位下没有绑定
-/// 会话环境时 [`crate::env::path_is_file_in_session`] 记 warn 返回 false——不会
-/// 静默把容器路径判成宿主路径。容器产物（`MEDIA:out/x.png`）靠第一档救回来。
+/// 会话环境时 [`resolve_through_session`] 拿不到会话（`current_session()` 为 `None`），
+/// 不会静默把容器路径判成宿主路径。容器产物（`MEDIA:out/x.png`）靠第一档救回来。
 pub(super) fn resolve_session_file(
     env: &dyn crate::env::Environment,
     path: &std::path::Path,

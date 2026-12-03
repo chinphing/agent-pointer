@@ -274,7 +274,12 @@ process_ctx.io().read("{app_data}/skills/x/SKILL.md")
 | 3E skills/media/worktree | ✅ | `external.rs` 34→0、`provenance.rs` 9→0、`media/store.rs` 5 处隐式查询→0、`worktree` 时间戳 |
 | 3F-1 工具路径收尾 | ✅ | `tools/` 生产代码隐式查找归零；删 `Option<&SessionCtx>` 与过渡 `None` 分支 |
 | 3F-2 其余模块迁移 | 待做 | `skills` 6、`plugins` 6、`chat_service` 3、`agents` 2、`worktree` 1、`storage` 1 |
-| 3F-3 删除隐式绑定 API | 待做 | `current_env` / `*_in_session` / `EnvironmentGuard` / `TURN_SNAPSHOT` / `decide_session_io` |
+| 3F-3 删除环境侧死代码 | ✅ | 删 `*_in_session` 9 个、`decide_session_io` / `SessionIoDecision`、`require_env`；`current_env` / `SessionIo` 仍有生产调用，保留 |
+
+3F-3 只清**环境侧**零调用 API。`current_session` / `EnvironmentGuard` / `TURN_SNAPSHOT` 承载的是**身份**
+（`session_user_id`）与回合快照，不只是执行环境；`current_env` 是 `effective_env` / `session_io_env` 的取值原语；
+`SessionIo` / `session_io` 仍被 `workspace_delegation::resolve_explicit_workspace_root` 与 `io_for_path` 的生产路径调用。
+删它们属于独立的「身份显式化」改造，不在 3F-3 范围内。
 
 附录里 13 处问题**全部覆盖**（3B/3C/3D/3E）。3F-2/3F-3 是纯收尾，消除回归风险，不修具体缺陷。
 

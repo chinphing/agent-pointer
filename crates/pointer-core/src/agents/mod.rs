@@ -1151,8 +1151,8 @@ fn collect_agent_resource_files(
 }
 
 /// 递归清单走**会话环境**：容器档位下 agent 目录在容器里，宿主 `fs` 看不到它，
-/// `resourceFiles` 会恒为空。判定与列目录都用 `*_in_session`，与
-/// [`load_agent_from_dir`] 读清单时用的是同一个视图。
+/// `resourceFiles` 会恒为空。判定与列目录都走传入的 `env`（`path_is_dir` /
+/// `list_child_paths`），与 [`load_agent_from_dir`] 读清单时用的是同一个视图。
 fn collect_agent_resource_files_inner(
     env: &dyn crate::env::Environment,
     base: &Path,

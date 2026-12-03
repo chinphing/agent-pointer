@@ -623,7 +623,7 @@ pub fn resolve_turn_session(
 /// 工具线程上的环境绑定。缓存命中就重放；没有缓存时按当前用户重新解析。
 ///
 /// 阻塞线程没有上一段对话留下的 thread-local。只查缓存会在「本回合没把环境
-/// 记进会话」时让 `require_env()` 失败。这里补上解析，admin 的本机环境也能建出来。
+/// 记进会话」时让 `require_session()` 失败。这里补上解析，admin 的本机环境也能建出来。
 pub fn bind_cached_or_resolve(
     conversation_id: &str,
     session_user_id: &str,

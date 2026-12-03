@@ -352,7 +352,7 @@ async fn run_terminal_foreground(
                 access_host_for_blocking.clone().unwrap_or_default(),
             );
             // 阻塞线程上没有 tokio 线程局部：会话上下文在环境 / 身份都重放之后
-            // 构造一次，terminal 只认它（不再自己查 require_env）。
+            // 构造一次，terminal 只认它（不再自己查线程绑定）。
             let session_ctx =
                 crate::session_ctx::ctx_for_entry(std::path::Path::new(&session_workspace))?;
             run_terminal_command_streaming(

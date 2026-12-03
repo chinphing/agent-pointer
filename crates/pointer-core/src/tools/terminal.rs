@@ -156,7 +156,7 @@ fn register_terminal(reg: &ToolRegistry) {
     reg.register(ToolEntry::new("terminal", DOC_SOURCE, "high", true, doc, h));
 }
 
-// 宿主访问例外：显式 cwd / Local 档位工作区的宿主规范化（`env::require_env` 已先行校验）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
+// 宿主访问例外：显式 cwd / Local 档位工作区的宿主规范化（`env::require_session` 已先行校验）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub(crate) fn effective_terminal_cwd(
     ctx: &crate::session_ctx::SessionCtx,

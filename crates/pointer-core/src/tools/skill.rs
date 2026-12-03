@@ -40,7 +40,7 @@ pub fn register_all(reg: &ToolRegistry, skill_store: Arc<SkillRegistryStore>) {
             ("low", false)
         };
         let handler: ToolHandler = match name.as_str() {
-            "skill_read" => Arc::new(move |args| {
+            "skill_read" => Arc::new(move |_ctx, args| {
                 let id = args
                     .get("skill_id")
                     .and_then(|v| v.as_str())
@@ -55,7 +55,7 @@ pub fn register_all(reg: &ToolRegistry, skill_store: Arc<SkillRegistryStore>) {
                     })?;
                 runtime_skills(&store)?.read(id, path)
             }),
-            "skill_import" => Arc::new(move |args| {
+            "skill_import" => Arc::new(move |_ctx, args| {
                 let path = args
                     .get("path")
                     .and_then(|v| v.as_str())

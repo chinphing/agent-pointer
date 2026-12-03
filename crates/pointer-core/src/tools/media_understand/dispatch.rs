@@ -41,6 +41,8 @@ pub struct MediaUnderstandDispatchContext<'a> {
     pub stream: StreamTx,
     pub message_id: String,
     pub tool_call_id: String,
+    /// 显式会话上下文；`None` 时走 `session_ctx` 的过渡期解析（见 [`media_env`]）。
+    pub session: Option<&'a crate::session_ctx::SessionCtx>,
 }
 
 /// 本次工具调用绑定的执行环境。
@@ -55,13 +57,22 @@ fn session_path_is_dir(env: &dyn Environment, path: &std::path::Path) -> Result<
     Ok(meta.is_dir)
 }
 
-fn media_env() -> Result<Arc<dyn Environment>> {
-    crate::env::current_env().ok_or_else(|| {
-        anyhow!(
-            "media_understand requires a bound execution environment; none on this thread \
-             (refusing to guess — media files may live inside the sandbox)"
-        )
-    })
+/// 本次工具调用的执行环境。
+///
+/// 分发点（`ToolRegistry::invoke`）已经构造过 `SessionCtx`；`None` 只出现在
+/// chat_service 的异步媒体分派路径上（那条链还没有 ctx），此时退回
+/// `session_ctx` 的过渡期解析——**不按部署档位兜底**：拿不到就报错，
+/// 宁可不跑，也不在宿主上处理沙箱里的媒体。
+fn media_env(ctx: Option<&crate::session_ctx::SessionCtx>) -> Result<Arc<dyn Environment>> {
+    match ctx {
+        Some(ctx) => Ok(ctx.io_arc()),
+        None => crate::session_ctx::legacy_bound_env().ok_or_else(|| {
+            anyhow!(
+                "media_understand requires a bound execution environment; none on this thread \
+                 (refusing to guess — media files may live inside the sandbox)"
+            )
+        }),
+    }
 }
 
 fn resolve_api_key(settings: &ModelSettings) -> Result<String> {
@@ -610,7 +621,7 @@ pub async fn dispatch_media_understand_async(
 ) -> Result<(String, bool, Option<String>)> {
     // 环境在进入异步体时就抓下来：之后可能在别的线程上被 poll，thread-local 绑定会丢，
     // 所以一路显式往下传（Arc 跟得住线程迁移）。
-    let env = media_env()?;
+    let env = media_env(ctx.session)?;
     let loose_inputs = parse_ref_inputs_loose(&ctx.args)?;
     let name_hints = mode_name_hints(ctx.conversation_id, &loose_inputs)?;
     let mode = resolve_mode(&ctx.args, &name_hints)?;

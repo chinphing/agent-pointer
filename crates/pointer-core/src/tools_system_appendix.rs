@@ -54,7 +54,7 @@ mod tests {
                 "low",
                 false,
                 shared,
-                Arc::new(|_| Ok(String::new())),
+                Arc::new(|_ctx, _| Ok(String::new())),
             ));
         }
 
@@ -78,7 +78,7 @@ mod tests {
             "low",
             false,
             "Alpha description.",
-            Arc::new(|_| Ok(String::new())),
+            Arc::new(|_ctx, _| Ok(String::new())),
         ));
         reg.register(ToolEntry::new(
             "beta",
@@ -86,7 +86,7 @@ mod tests {
             "low",
             false,
             "Beta description.",
-            Arc::new(|_| Ok(String::new())),
+            Arc::new(|_ctx, _| Ok(String::new())),
         ));
 
         let allow = vec!["alpha".into(), "beta".into()];
@@ -108,7 +108,7 @@ mod tests {
             "low",
             false,
             text,
-            Arc::new(|_| Ok(String::new())),
+            Arc::new(|_ctx, _| Ok(String::new())),
         ));
         reg.register(ToolEntry::new(
             "tool_b",
@@ -116,7 +116,7 @@ mod tests {
             "low",
             false,
             text,
-            Arc::new(|_| Ok(String::new())),
+            Arc::new(|_ctx, _| Ok(String::new())),
         ));
 
         let allow = vec!["tool_a".into(), "tool_b".into()];

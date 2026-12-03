@@ -1075,7 +1075,7 @@ fn register_mcp_tool(
     let stdio = client.is_stdio();
     // 宿主上的 stdio 进程只给本地档位用。沙箱会话在自己的环境里另起一份，
     // 不能借宿主进程执行命令。HTTP MCP 连的是远端服务，不经过宿主进程。
-    let handler: ToolHandler = Arc::new(move |args: Value| -> Result<String> {
+    let handler: ToolHandler = Arc::new(move |_ctx, args: Value| -> Result<String> {
         let tool_ctx = crate::tools::context::current_tool_context();
         let cid = tool_ctx
             .as_ref()

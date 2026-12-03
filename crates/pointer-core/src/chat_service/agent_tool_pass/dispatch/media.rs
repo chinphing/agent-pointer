@@ -64,6 +64,7 @@ pub(super) async fn dispatch_media_understand(
         stream: stream.clone(),
         message_id: message_id.to_string(),
         tool_call_id: tc.id.clone(),
+        session: None,
     })
     .await
 }

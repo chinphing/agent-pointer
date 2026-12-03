@@ -307,7 +307,7 @@ async fn concurrent_turns_route_tool_invokes_to_their_own_user() {
         "low",
         false,
         "probe",
-        Arc::new(|_args: serde_json::Value| {
+        Arc::new(|_ctx, _args: serde_json::Value| {
             Ok(serde_json::json!({
                 "uid": current_session_user_id().unwrap_or_default(),
                 "workspace": current_env()
@@ -578,7 +578,7 @@ fn tool_invoke_propagates_session_identity_to_handlers() {
         "low",
         false,
         "probe",
-        Arc::new(|_args: serde_json::Value| {
+        Arc::new(|_ctx, _args: serde_json::Value| {
             Ok(serde_json::json!({
                 "uid": current_session_user_id().unwrap_or_default(),
                 "workspace": current_env()

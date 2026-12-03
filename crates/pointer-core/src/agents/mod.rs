@@ -1484,7 +1484,7 @@ mod builtin_agent_tests {
     fn resolve_tools_includes_global_mcp_tools_by_default() {
         let tools = crate::tools::ToolRegistry::new();
         // 注册一个全局 MCP 工具（plugin_id = __global__，register_mcp_tool 的真实形态）
-        let handler: crate::tools::ToolHandler = Arc::new(|_| Ok("ok".to_string()));
+        let handler: crate::tools::ToolHandler = Arc::new(|_ctx, _| Ok("ok".to_string()));
         tools.register(
             crate::tools::ToolEntry::new(
                 "mcp.查询技术文档.query-docs",
@@ -1497,7 +1497,7 @@ mod builtin_agent_tests {
             .with_plugin_id(crate::plugins::mcp::GLOBAL_MCP_KEY),
         );
         // 插件裸名工具不应被默认加入（仅全局 MCP 有 `mcp.` 前缀）
-        let plugin_handler: crate::tools::ToolHandler = Arc::new(|_| Ok("ok".to_string()));
+        let plugin_handler: crate::tools::ToolHandler = Arc::new(|_ctx, _| Ok("ok".to_string()));
         tools.register(
             crate::tools::ToolEntry::new(
                 "plugin_tool",

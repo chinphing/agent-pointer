@@ -2224,7 +2224,7 @@ mod tests {
         assert!(!env.path_map().is_host_passthrough());
 
         // 回归：以前工具线程拿到的是 DeniedEnv，这里报「工作区目录无效或不存在」。
-        let cwd = crate::tools::terminal::effective_terminal_cwd(None, &workspace)
+        let cwd = crate::tools::terminal::effective_terminal_cwd(None, None, &workspace)
             .expect("admin 的用户工作区必须可用");
         assert_eq!(cwd, PathBuf::from(&workspace).canonicalize().unwrap());
 
@@ -2274,7 +2274,7 @@ mod tests {
                 crate::env::EnvKind::Local,
                 "重放出来的必须是 LocalEnv"
             );
-            crate::tools::terminal::effective_terminal_cwd(None, &ws)
+            crate::tools::terminal::effective_terminal_cwd(None, None, &ws)
         })
         .join()
         .unwrap()

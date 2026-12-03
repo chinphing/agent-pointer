@@ -133,6 +133,19 @@ impl ToolContext {
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }
+
+    /// 转成显式会话上下文：分发点用它构造一次，随调用传给工具实现。
+    ///
+    /// 只做字段搬运，不再解析环境——`ToolContext` 本身已经是「这个工具属于哪个会话」
+    /// 的唯一来源。
+    pub fn to_session_ctx(&self) -> crate::session_ctx::SessionCtx {
+        crate::session_ctx::SessionCtx::new(
+            self.env.environment(),
+            self.session_user_id.clone(),
+            self.conversation_id.clone(),
+            self.workspace_root.clone(),
+        )
+    }
 }
 
 thread_local! {

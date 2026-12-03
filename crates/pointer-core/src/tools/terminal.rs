@@ -159,6 +159,7 @@ fn register_terminal(reg: &ToolRegistry) {
 // 宿主访问例外：显式 cwd / Local 档位工作区的宿主规范化（`env::require_env` 已先行校验）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub(crate) fn effective_terminal_cwd(
+    ctx: Option<&crate::session_ctx::SessionCtx>,
     explicit: Option<PathBuf>,
     session_workspace: &str,
 ) -> Result<PathBuf> {
@@ -173,7 +174,10 @@ pub(crate) fn effective_terminal_cwd(
         //
         // 三种失败必须分开报：环境没绑定 ≠ 沙箱里没这个路径 ≠ 宿主目录不存在。
         // 以前一律报「工作区目录无效或不存在」，把"漏绑定"藏成"路径不对"。
-        let env = crate::env::require_env()?;
+        let env = match ctx {
+            Some(ctx) => ctx.io_arc(),
+            None => crate::env::require_env()?,
+        };
         if let Some(err) = crate::env::workspace_dir_error(Some(env.as_ref()), &p) {
             return Err(err);
         }
@@ -239,7 +243,10 @@ fn configure_terminal_process_group(cmd: &mut Command) {
     crate::env::process::configure_process_group(cmd);
 }
 
-fn run_terminal_command(args: serde_json::Value) -> Result<String> {
+fn run_terminal_command(
+    ctx: &crate::session_ctx::SessionCtx,
+    args: serde_json::Value,
+) -> Result<String> {
     let command = args
         .get("command")
         .and_then(|v| v.as_str())
@@ -248,13 +255,25 @@ fn run_terminal_command(args: serde_json::Value) -> Result<String> {
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow!("缺少 command"))?;
     let session_workspace = crate::tools::file::workspace_root_from_override_or_settings();
-    let cwd = effective_terminal_cwd(parse_terminal_cwd(args.get("cwd"))?, &session_workspace)?;
+    let cwd = effective_terminal_cwd(
+        Some(ctx),
+        parse_terminal_cwd(Some(ctx), args.get("cwd"))?,
+        &session_workspace,
+    )?;
     let max_output_bytes = resolve_max_output_bytes(&args);
     let (shell, _) = terminal_shell_command(&command);
     let env_files = resolve_terminal_env_files(&args, Some(cwd.as_path()))?;
 
-    let r =
-        run_terminal_command_streaming(args, session_workspace, |_| {}, None, None, None, None)?;
+    let r = run_terminal_command_streaming(
+        Some(ctx),
+        args,
+        session_workspace,
+        |_| {},
+        None,
+        None,
+        None,
+        None,
+    )?;
 
     let conversation_id = crate::tools::context::current_tool_context()
         .map(|ctx| ctx.conversation_id().to_string())
@@ -332,7 +351,11 @@ pub struct TerminalStreamingResult {
 /// - `cancel`: whole turn stopped (e.g. user "stop generation").
 /// - `run_abort`: only this subprocess should stop (`Arc<AtomicBool>` set by host).
 /// - `input_hooks`: UI popup path for interactive stdin (streaming dispatch only).
+// 参数多是因为「显式上下文 + 流式回调 + 三种取消/输入通道」各自独立；收进结构体
+// 只是把同一个调用点搬进结构体字面量，可读性不会更好。
+#[allow(clippy::too_many_arguments)]
 pub fn run_terminal_command_streaming(
+    ctx: Option<&crate::session_ctx::SessionCtx>,
     args: serde_json::Value,
     session_workspace: String,
     on_output: impl Fn(&str) + Send,
@@ -368,7 +391,11 @@ pub fn run_terminal_command_streaming(
         warn!("terminal askpass: refused in a user session");
         return Err(anyhow!("用户会话不提供宿主口令助手"));
     }
-    let cwd = effective_terminal_cwd(parse_terminal_cwd(args.get("cwd"))?, &session_workspace)?;
+    let cwd = effective_terminal_cwd(
+        ctx,
+        parse_terminal_cwd(ctx, args.get("cwd"))?,
+        &session_workspace,
+    )?;
     let timeout_ms = resolve_timeout_ms(&args);
     let wall_cap_ms = resolve_max_wall_ms(&args);
     let max_output_bytes = resolve_max_output_bytes(&args);
@@ -382,7 +409,10 @@ pub fn run_terminal_command_streaming(
     // 宿主 spawn 会把命令跑在本机（工作区在沙箱里根本不存在）。
     // 超时语义与 Local 对齐：timeoutMs = 空闲无输出；maxWall = 墙钟上限。
     // 旧路径把 timeoutMs 塞进 ExecOptions.timeout（墙钟），静默长命令 30s 就被杀。
-    let active_env = crate::env::require_env()?;
+    let active_env = match ctx {
+        Some(ctx) => ctx.io_arc(),
+        None => crate::env::require_env()?,
+    };
     if active_env.kind() != crate::env::EnvKind::Local {
         return run_sandbox_terminal_streaming(
             active_env.as_ref(),
@@ -1019,7 +1049,10 @@ pub(crate) fn resolve_terminal_env_files(
     Ok(resolved)
 }
 
-pub(crate) fn parse_terminal_cwd(value: Option<&serde_json::Value>) -> Result<Option<PathBuf>> {
+pub(crate) fn parse_terminal_cwd(
+    ctx: Option<&crate::session_ctx::SessionCtx>,
+    value: Option<&serde_json::Value>,
+) -> Result<Option<PathBuf>> {
     let Some(raw) = value.and_then(|v| v.as_str()).map(str::trim) else {
         return Ok(None);
     };
@@ -1031,11 +1064,20 @@ pub(crate) fn parse_terminal_cwd(value: Option<&serde_json::Value>) -> Result<Op
     // 恒 false，显式 cwd 会被判成「不存在」。判定必须问会话环境；没有会话环境时
     // 明确报错，不再回落到宿主文件系统（默认 cwd 走 `effective_terminal_cwd`，
     // 那里本来就要求显式绑定）。
-    let io = crate::env::session_io(&path, "校验 cwd")?;
-    if !io.exists(&path) {
+    let (exists, is_dir) = match ctx {
+        Some(ctx) => (
+            ctx.io().exists(&path),
+            ctx.io().metadata(&path).map(|m| m.is_dir).unwrap_or(false),
+        ),
+        None => {
+            let io = crate::env::session_io(&path, "校验 cwd")?;
+            (io.exists(&path), io.is_dir(&path))
+        }
+    };
+    if !exists {
         return Err(anyhow!("cwd 不存在: {raw}"));
     }
-    if !io.is_dir(&path) {
+    if !is_dir {
         return Err(anyhow!("cwd 不是目录: {raw}"));
     }
     Ok(Some(path))
@@ -1654,7 +1696,7 @@ mod cwd_tests {
             crate::env::SessionEnv::open_roots("test", dir.path(), dir.path(), dir.path())
                 .expect("session"),
         );
-        let cwd = effective_terminal_cwd(None, &ws).unwrap();
+        let cwd = effective_terminal_cwd(None, None, &ws).unwrap();
         assert_eq!(cwd, dir.path().canonicalize().unwrap());
     }
 
@@ -1664,7 +1706,7 @@ mod cwd_tests {
         // 以前这里报「工作区目录无效或不存在」——把漏绑定藏成路径问题，排查方向全错。
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().display().to_string();
-        let err = effective_terminal_cwd(None, &ws).unwrap_err().to_string();
+        let err = effective_terminal_cwd(None, None, &ws).unwrap_err().to_string();
         assert!(err.contains("执行环境未绑定"), "{err}");
         assert!(!err.contains("工作区目录无效"), "{err}");
     }
@@ -1678,7 +1720,7 @@ mod cwd_tests {
             crate::env::SessionEnv::open_roots("test", dir.path(), dir.path(), dir.path())
                 .expect("session"),
         );
-        let cwd = effective_terminal_cwd(None, &ws).unwrap();
+        let cwd = effective_terminal_cwd(None, None, &ws).unwrap();
         assert_eq!(cwd, dir.path().canonicalize().unwrap());
     }
 
@@ -1687,6 +1729,7 @@ mod cwd_tests {
         let ws_dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let cwd = effective_terminal_cwd(
+            None,
             Some(other.path().to_path_buf()),
             ws_dir.path().to_str().unwrap(),
         )
@@ -1706,7 +1749,7 @@ mod cwd_tests {
                 crate::env::SessionEnv::open_roots("other", &other_root, &other_root, &other_root)
                     .expect("session"),
             );
-            effective_terminal_cwd(None, &ws).unwrap()
+            effective_terminal_cwd(None, None, &ws).unwrap()
         })
         .join()
         .unwrap();
@@ -1718,7 +1761,7 @@ mod cwd_tests {
 
     #[test]
     fn effective_terminal_cwd_errors_without_workspace() {
-        let err = effective_terminal_cwd(None, "").unwrap_err().to_string();
+        let err = effective_terminal_cwd(None, None, "").unwrap_err().to_string();
         assert!(err.contains("未设置工作区"), "{err}");
     }
 }
@@ -1783,6 +1826,7 @@ mod process_tree_tests {
         });
 
         let result = run_terminal_command_streaming(
+            None,
             serde_json::json!({
                 "command": command,
                 "cwd": ws.clone(),

@@ -12,7 +12,7 @@ const MEMORY_DOC_SOURCE: &str = "memory/prompts/memory_tool.md";
 pub fn register(reg: &ToolRegistry, store: Arc<MemoryStore>) {
     let doc = MEMORY_MD.trim();
     let st = store.clone();
-    let handler: ToolHandler = Arc::new(move |args: Value| -> Result<String> {
+    let handler: ToolHandler = Arc::new(move |_ctx, args: Value| -> Result<String> {
         let mut args = args;
         if let Ok(user) = crate::storage::load_user_settings() {
             inject_memory_limits(&mut args, user.memory_char_limit, user.user_char_limit);

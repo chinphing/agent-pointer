@@ -524,6 +524,7 @@ fn terminal_tool_runs_inside_sandbox() {
         "command": "uname -s; echo HOME=$HOME; pwd"
     });
     let result = pointer_core::tools::terminal::run_terminal_command_streaming(
+        None,
         args,
         "/data/workspaces".to_string(),
         |_| {},

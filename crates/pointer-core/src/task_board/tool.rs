@@ -25,7 +25,7 @@ pub fn register(reg: &ToolRegistry, store: Arc<TaskBoardStore>) {
             .unwrap_or(&name)
             .to_string();
 
-        let handler: ToolHandler = Arc::new(move |args| {
+        let handler: ToolHandler = Arc::new(move |_ctx, args| {
             let cid = args
                 .get("_conversation_id")
                 .and_then(|v| v.as_str())

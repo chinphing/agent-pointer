@@ -43,7 +43,7 @@ pub fn register(reg: &ToolRegistry, store: Arc<ConversationStore>) {
     let doc = CRON_JOB_MD.trim();
     let st = store.clone();
     let handler: ToolHandler =
-        Arc::new(move |args: Value| -> Result<String> { dispatch(&st, &args) });
+        Arc::new(move |_ctx, args: Value| -> Result<String> { dispatch(&st, &args) });
 
     reg.register(
         ToolEntry::new("cron_job", CRON_JOB_DOC_SOURCE, "low", false, doc, handler)

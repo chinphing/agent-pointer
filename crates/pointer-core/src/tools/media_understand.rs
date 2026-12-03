@@ -339,7 +339,7 @@ pub(crate) fn prepend_scope_notice(body: &str, notice: &str) -> String {
 }
 
 fn stub_handler() -> ToolHandler {
-    Arc::new(|_| {
+    Arc::new(|_ctx, _| {
         Err(anyhow!(
             "media_understand runs on the async chat runtime path"
         ))

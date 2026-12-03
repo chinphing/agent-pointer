@@ -95,6 +95,7 @@ fn sandbox_entries_refuse_host_fs_when_no_session_env_is_bound() {
 
     // 2. terminal 显式 cwd：容器里的 guest cwd 不能拿宿主 `exists()` 判。
     let terminal_err = match run_terminal_command_streaming(
+        None,
         serde_json::json!({"command": "echo hi", "cwd": GUEST_WORKSPACE}),
         GUEST_WORKSPACE.to_string(),
         |_| {},

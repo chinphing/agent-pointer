@@ -52,7 +52,7 @@ pub fn build_sidecar_tool_entry(
     let env = exec.env.clone();
     let timeout_ms = exec.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
 
-    let handler: ToolHandler = Arc::new(move |call_args: serde_json::Value| -> Result<String> {
+    let handler: ToolHandler = Arc::new(move |_ctx, call_args: serde_json::Value| -> Result<String> {
         run_sidecar(
             &command_path,
             &tool_name_for_handler,

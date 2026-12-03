@@ -345,6 +345,7 @@ async fn run_terminal_foreground(
                 access_host_for_blocking.clone().unwrap_or_default(),
             );
             run_terminal_command_streaming(
+                None,
                 args_value,
                 session_workspace,
                 move |output| {
@@ -646,6 +647,7 @@ async fn run_background_terminal(job_id: String, spawn: BackgroundTerminalSpawn)
             access_host_for_blocking.unwrap_or_default(),
         );
         run_terminal_command_streaming(
+            None,
             args_value,
             session_workspace,
             move |output| {

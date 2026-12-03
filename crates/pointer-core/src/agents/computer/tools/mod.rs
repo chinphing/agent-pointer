@@ -168,7 +168,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
             let backend_method = *backend_method;
 
             let err_name = tool_name.clone();
-            let handler: ToolHandler = Arc::new(move |args| {
+            let handler: ToolHandler = Arc::new(move |_ctx, args| {
                 let cid = conversation_id_from_args(&args)
                     .unwrap_or_default()
                     .to_string();
@@ -222,7 +222,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                 "low",
                 false,
                 doc,
-                Arc::new(move |args| {
+                Arc::new(move |_ctx, args| {
                     let hotkey_state = hotkey_state.clone();
                     run_synthetic_input(move || {
                         let cid = crate::tools::context::current_tool_context()
@@ -268,7 +268,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                 .unwrap_or_else(|| panic!("input.schema.yaml missing entry for {name}"));
 
             let err_name = tool_name.clone();
-            let handler: ToolHandler = Arc::new(move |args| {
+            let handler: ToolHandler = Arc::new(move |_ctx, args| {
                 let cid = conversation_id_from_args(&args)
                     .unwrap_or_default()
                     .to_string();
@@ -321,7 +321,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
             let tool_name = name.to_string();
             let method = name.to_string();
 
-            let handler: ToolHandler = Arc::new(move |args| {
+            let handler: ToolHandler = Arc::new(move |_ctx, args| {
                 let cid = crate::tools::context::current_tool_context()
                     .map(|ctx| ctx.conversation_id().to_string())
                     .unwrap_or_default();
@@ -389,7 +389,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
             let method = method.to_string();
 
             let err_name = tool_name.clone();
-            let handler: ToolHandler = Arc::new(move |args| {
+            let handler: ToolHandler = Arc::new(move |_ctx, args| {
                 let cid = conversation_id_from_args(&args)
                     .unwrap_or_default()
                     .to_string();
@@ -439,7 +439,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                 "low",
                 false,
                 doc,
-                Arc::new(move |args| {
+                Arc::new(move |_ctx, args| {
                     let tool = tool_wait::WaitTool::new();
                     tool.execute("wait", &args)
                 }),
@@ -467,7 +467,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
             let tool_name = name.to_string();
             let method = method.to_string();
 
-            let handler: ToolHandler = Arc::new(move |args| {
+            let handler: ToolHandler = Arc::new(move |_ctx, args| {
                 let tool = tool_clipboard::ClipboardTool::new();
                 tool.execute(&method, &args)
             });
@@ -539,7 +539,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                 "low",
                 false,
                 list_doc,
-                Arc::new(move |args| {
+                Arc::new(move |_ctx, args| {
                     tool_app_access::AppAccessTool::new().execute_list_apps(&args)
                 }),
             )
@@ -556,7 +556,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                 "low",
                 false,
                 launch_doc,
-                Arc::new(move |args| {
+                Arc::new(move |_ctx, args| {
                     tool_app_access::AppAccessTool::new().execute_launch_app(&args)
                 }),
             )
@@ -585,7 +585,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                 "low",
                 false,
                 use_screen_doc,
-                Arc::new(|args| tool_use_screen::UseScreenTool::new().execute(&args)),
+                Arc::new(|_ctx, args| tool_use_screen::UseScreenTool::new().execute(&args)),
             )
             .with_schema(use_screen_schema)
             .with_description(use_screen_description)

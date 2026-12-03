@@ -15,7 +15,11 @@ pub(crate) fn list_entry_type_allowed(is_dir: bool, type_filter: &str) -> bool {
     }
 }
 
-pub(crate) fn execute_file_list_payload(args: &serde_json::Value, root: &Path) -> Result<String> {
+pub(crate) fn execute_file_list_payload(
+    ctx: &crate::session_ctx::SessionCtx,
+    args: &serde_json::Value,
+    root: &Path,
+) -> Result<String> {
     let path_str = args
         .get("path")
         .or_else(|| args.get("directory"))
@@ -54,8 +58,8 @@ pub(crate) fn execute_file_list_payload(args: &serde_json::Value, root: &Path) -
         .and_then(|v| v.as_str())
         .unwrap_or("all");
 
-    let base = resolve_existing_read_path(root, path_str, "list")?;
-    let env = tool_env(root)?;
+    let base = resolve_existing_read_path(Some(ctx), root, path_str, "list")?;
+    let env = tool_env(ctx, root)?;
     if !env.metadata(&base).map(|m| m.is_dir).unwrap_or(false) {
         return Err(anyhow!("不是目录: {}", base.display()));
     }
@@ -84,7 +88,7 @@ pub(crate) fn execute_file_list_payload(args: &serde_json::Value, root: &Path) -
             if !list_entry_type_allowed(is_dir, type_filter) {
                 continue;
             }
-            let path_abs = path_display_abs(&entry.path);
+            let path_abs = path_display_abs(Some(ctx), &entry.path);
             entries.push(serde_json::json!({
                 "path": path_abs,
                 "kind": if is_dir { "directory" } else { "file" }
@@ -115,7 +119,7 @@ pub(crate) fn execute_file_list_payload(args: &serde_json::Value, root: &Path) -
             if !list_entry_type_allowed(is_dir, type_filter) {
                 continue;
             }
-            let path_abs = path_display_abs(&wd.path);
+            let path_abs = path_display_abs(Some(ctx), &wd.path);
             entries.push(serde_json::json!({
                 "path": path_abs,
                 "kind": if is_dir { "directory" } else { "file" }

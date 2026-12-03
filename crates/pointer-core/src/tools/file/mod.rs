@@ -15,8 +15,8 @@ use log::warn;
 use std::sync::Arc;
 
 pub use path::{
-    resolve_accessible_path, resolve_tool_workspace_root, resolve_within_workspace_root,
-    resolve_writable_path, workspace_root_from_override_or_settings,
+    resolve_accessible_path, resolve_tool_workspace_root, resolve_tool_workspace_root_with_ctx,
+    resolve_within_workspace_root, resolve_writable_path, workspace_root_from_override_or_settings,
 };
 pub use path::{set_runtime_workspace_root, AgentWorkspaceGuard, ConversationWorkspaceGuard};
 
@@ -27,22 +27,22 @@ use list::execute_file_list_payload;
 use read::execute_file_read_with;
 use write::execute_file_write_payload;
 
-/// 文件工具执行路径用的执行环境。没有当前用户的会话环境就返回错误。
-pub(super) fn tool_env(root: &std::path::Path) -> Result<Arc<dyn crate::env::Environment>> {
-    if let Some(env) = path::runtime_env_for(root)? {
-        if !env.path_map().is_host_passthrough() && !env.is_denied() {
-            return Ok(env);
-        }
-        log::warn!(
-            "file tool: ignoring host passthrough for {}",
-            root.display()
-        );
+/// 文件工具执行路径用的执行环境。`ctx` 是分发点给出的唯一答案。
+///
+/// 宿主的「直通」环境（整机恒等映射）在这里仍然被拒：工具拿到的必须是会话环境，
+/// 否则 `~/` 展开与写入根都会落到整机文件视图上。
+pub(super) fn tool_env(
+    ctx: &crate::session_ctx::SessionCtx,
+    root: &std::path::Path,
+) -> Result<Arc<dyn crate::env::Environment>> {
+    let env = ctx.io_arc();
+    if !env.path_map().is_host_passthrough() && !env.is_denied() {
+        return Ok(env);
     }
-    if let Some(session) = crate::env::current_session() {
-        if !session.is_denied() && !session.path_map().is_host_passthrough() {
-            return Ok(session.environment());
-        }
-    }
+    log::warn!(
+        "file tool: ignoring host passthrough for {}",
+        root.display()
+    );
     anyhow::bail!("文件工具缺少当前用户的执行环境")
 }
 
@@ -128,31 +128,36 @@ pub fn register_all(reg: &ToolRegistry) {
         let prompt = prompt.clone();
 
         let handler: ToolHandler = match name.as_str() {
-            "file_read" => Arc::new(move |args| {
-                let root = resolve_tool_workspace_root()?;
-                execute_file_read_with(&args, &root, &FileToolLimits::from_saved_user())
+            "file_read" => Arc::new(move |ctx, args| {
+                let root = resolve_tool_workspace_root_with_ctx(Some(ctx))?;
+                execute_file_read_with(ctx, &args, &root, &FileToolLimits::from_saved_user())
             }),
-            "file_write" => Arc::new(move |args| {
-                let root = resolve_tool_workspace_root()?;
+            "file_write" => Arc::new(move |ctx, args| {
+                let root = resolve_tool_workspace_root_with_ctx(Some(ctx))?;
                 explore_guard(&args, "file_write")?;
-                execute_file_write_payload(&args, &root)
+                execute_file_write_payload(ctx, &args, &root)
             }),
-            "file_edit" => Arc::new(move |args| {
-                let root = resolve_tool_workspace_root()?;
+            "file_edit" => Arc::new(move |ctx, args| {
+                let root = resolve_tool_workspace_root_with_ctx(Some(ctx))?;
                 explore_guard(&args, "file_edit")?;
-                execute_file_edit_payload(&args, &root)
+                execute_file_edit_payload(ctx, &args, &root)
             }),
-            "file_glob" => Arc::new(move |args| {
-                let root = resolve_tool_workspace_root()?;
-                execute_file_glob_payload(&args, &root)
+            "file_glob" => Arc::new(move |ctx, args| {
+                let root = resolve_tool_workspace_root_with_ctx(Some(ctx))?;
+                execute_file_glob_payload(ctx, &args, &root)
             }),
-            "file_grep" => Arc::new(move |args| {
-                let root = resolve_tool_workspace_root()?;
-                execute_file_grep_payload_with(&args, &root, &FileToolLimits::from_saved_user())
+            "file_grep" => Arc::new(move |ctx, args| {
+                let root = resolve_tool_workspace_root_with_ctx(Some(ctx))?;
+                execute_file_grep_payload_with(
+                    ctx,
+                    &args,
+                    &root,
+                    &FileToolLimits::from_saved_user(),
+                )
             }),
-            "file_list" => Arc::new(move |args| {
-                let root = resolve_tool_workspace_root()?;
-                execute_file_list_payload(&args, &root)
+            "file_list" => Arc::new(move |ctx, args| {
+                let root = resolve_tool_workspace_root_with_ctx(Some(ctx))?;
+                execute_file_list_payload(ctx, &args, &root)
             }),
             _ => panic!("Unknown file tool: {name}"),
         };
@@ -259,11 +264,41 @@ mod tests {
         (env, user)
     }
 
+    /// 测试用显式上下文：环境来自 `bind_user_tree` 绑好的会话。
+    ///
+    /// 工具入口现在要求 `&SessionCtx`（分发点构造一次），测试按同一契约显式构造，
+    /// 不再依赖线程局部的隐式查找。
+    ///
+    /// 没绑定会话的用例（参数校验 / 「无会话不得读宿主文件」）拿到的是
+    /// `effective_env()` 的 `DeniedEnv`——与生产里「沙箱档位没绑环境」同一形态。
+    fn test_ctx() -> crate::session_ctx::SessionCtx {
+        match crate::env::require_session() {
+            Ok(session) => crate::session_ctx::SessionCtx::new(
+                session.environment(),
+                "test-file",
+                "",
+                session.workspace_root(),
+            ),
+            Err(_) => crate::session_ctx::SessionCtx::new(
+                crate::env::effective_env(),
+                "test-file",
+                "",
+                Path::new("/"),
+            ),
+        }
+    }
+
+    /// 没有会话环境时的上下文：未绑定时 `effective_env()` 给的是 `DeniedEnv`。
+    #[allow(dead_code)] // 显式保留：需要「拒绝执行」形态的用例用它
+    fn denied_ctx(root: &Path) -> crate::session_ctx::SessionCtx {
+        crate::session_ctx::SessionCtx::new(crate::env::effective_env(), "test-file", "", root)
+    }
+
     #[test]
     fn file_read_without_session_does_not_return_host_file() {
         let tmp = tempfile::tempdir().expect("tmp");
         fs::write(tmp.path().join("secret.txt"), "host-secret\n").unwrap();
-        let err = execute_file_read(&json!({ "path": "secret.txt" }), tmp.path()).unwrap_err();
+        let err = execute_file_read(&test_ctx(), &json!({ "path": "secret.txt" }), tmp.path()).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("文件工具缺少当前用户的执行环境"), "{msg}");
         assert!(!msg.contains("host-secret"), "{msg}");
@@ -275,7 +310,7 @@ mod tests {
         let root = tmp.path();
         let _session = bind_user_tree(root);
         fs::write(root.join("solo.txt"), "only\n").unwrap();
-        let out = execute_file_read(&json!({ "path": "solo.txt" }), root).expect("read");
+        let out = execute_file_read(&test_ctx(), &json!({ "path": "solo.txt" }), root).expect("read");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert!(v["content"].as_str().unwrap().contains("only"));
         assert_eq!(v["offset"], 1);
@@ -290,7 +325,7 @@ mod tests {
         let root = tmp.path();
         let _session = bind_user_tree(root);
         fs::write(root.join("x.txt"), "p1\np2\np3\np4\n").unwrap();
-        let out = execute_file_read(&json!({ "file": "x.txt", "offset": 2, "limit": 2 }), root)
+        let out = execute_file_read(&test_ctx(), &json!({ "file": "x.txt", "offset": 2, "limit": 2 }), root)
             .expect("read");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["content"].as_str().unwrap(), "p2\np3");
@@ -309,7 +344,7 @@ mod tests {
             body.push_str(&format!("L{i}\n"));
         }
         fs::write(root.join("long.txt"), &body).unwrap();
-        let out = execute_file_read(&json!({ "path": "long.txt" }), root).expect("read");
+        let out = execute_file_read(&test_ctx(), &json!({ "path": "long.txt" }), root).expect("read");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let content = v["content"].as_str().unwrap();
         let lines: Vec<&str> = content.lines().collect();
@@ -332,7 +367,7 @@ mod tests {
         let root = tmp.path();
         let _session = bind_user_tree(root);
         fs::write(root.join("x.txt"), "p1\np2\np3\np4\n").unwrap();
-        let out = execute_file_read(
+        let out = execute_file_read(&test_ctx(), 
             &json!({ "path": "x.txt", "lineStart": 2, "lineEnd": 4 }),
             root,
         )
@@ -355,7 +390,7 @@ mod tests {
             body.push_str(&format!("L{i}\n"));
         }
         fs::write(root.join("huge.txt"), &body).unwrap();
-        let out = execute_file_read(&json!({ "path": "huge.txt", "limit": 99_999 }), root)
+        let out = execute_file_read(&test_ctx(), &json!({ "path": "huge.txt", "limit": 99_999 }), root)
             .expect("clamped limit");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let lines: Vec<&str> = v["content"].as_str().unwrap().lines().collect();
@@ -374,7 +409,7 @@ mod tests {
         body.push_str(&"x".repeat(20_000));
         body.push_str("\ntail-a\ntail-b\n");
         fs::write(root.join("big.txt"), &body).unwrap();
-        let out = execute_file_read(
+        let out = execute_file_read(&test_ctx(), 
             &json!({
                 "path": "big.txt",
                 "offset": 1,
@@ -399,7 +434,7 @@ mod tests {
         let mut body = "x".repeat(20_000);
         body.push_str("\ntail\n");
         fs::write(root.join("wide.txt"), &body).unwrap();
-        let out = execute_file_read(&json!({ "path": "wide.txt" }), root).expect("read");
+        let out = execute_file_read(&test_ctx(), &json!({ "path": "wide.txt" }), root).expect("read");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["truncated"], true);
         let content = v["content"].as_str().unwrap();
@@ -418,7 +453,7 @@ mod tests {
         let root = tmp.path();
         let _session = bind_user_tree(root);
         fs::write(root.join("ok.txt"), "hello\n").unwrap();
-        let out = execute_file_read(&json!({ "path": "ok.txt", "maxBytes": 99_000_000 }), root)
+        let out = execute_file_read(&test_ctx(), &json!({ "path": "ok.txt", "maxBytes": 99_000_000 }), root)
             .expect("clamped maxBytes must still read small files");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert!(v["content"].as_str().unwrap().contains("hello"));
@@ -428,7 +463,7 @@ mod tests {
     fn file_read_rejects_paths_array() {
         let tmp = tempfile::tempdir().expect("tmp");
         let err =
-            execute_file_read(&json!({ "paths": [{ "path": "a.txt" }] }), tmp.path()).unwrap_err();
+            execute_file_read(&test_ctx(), &json!({ "paths": [{ "path": "a.txt" }] }), tmp.path()).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("path") && msg.contains("paths"), "{msg}");
     }
@@ -436,7 +471,7 @@ mod tests {
     #[test]
     fn file_read_missing_path_errors() {
         let tmp = tempfile::tempdir().expect("tmp");
-        let err = execute_file_read(&json!({}), tmp.path()).unwrap_err();
+        let err = execute_file_read(&test_ctx(), &json!({}), tmp.path()).unwrap_err();
         assert!(err.to_string().contains("path"));
     }
 
@@ -448,7 +483,7 @@ mod tests {
         assert!(serde_json::from_str::<serde_json::Value>(raw).is_err());
         let args = parse_tool_call_arguments(raw);
         assert!(args.is_null());
-        let err = execute_file_read(&args, tempfile::tempdir().unwrap().path()).unwrap_err();
+        let err = execute_file_read(&test_ctx(), &args, tempfile::tempdir().unwrap().path()).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("不是合法 JSON") || msg.contains("正斜杠"),
@@ -462,7 +497,7 @@ mod tests {
         let root = tmp.path();
         let _session = bind_user_tree(root);
         fs::write(root.join("z.txt"), "foo\n").unwrap();
-        let out = execute_file_edit_payload(
+        let out = execute_file_edit_payload(&test_ctx(), 
             &json!({
                 "path": "z.txt",
                 "oldString": "foo",
@@ -503,7 +538,7 @@ mod tests {
     fn writable_path_roots_keeps_nested_temp_workspace_first() {
         let tmp = tempfile::tempdir().expect("tmp");
         let ws = tmp.path().canonicalize().expect("canon");
-        let roots = writable_path_roots(tmp.path()).expect("roots");
+        let roots = writable_path_roots(None, tmp.path()).expect("roots");
         assert_eq!(roots.first(), Some(&ws));
         let temp_root = std::env::temp_dir()
             .canonicalize()
@@ -528,7 +563,7 @@ mod tests {
             .expect("utf8")
             .to_string();
         abs.push('/');
-        let out = execute_file_edit_payload(
+        let out = execute_file_edit_payload(&test_ctx(), 
             &json!({
                 "path": abs,
                 "oldString": "foo",
@@ -548,7 +583,7 @@ mod tests {
     #[test]
     fn file_edit_rejects_edits_array() {
         let tmp = tempfile::tempdir().expect("tmp");
-        let err = execute_file_edit_payload(
+        let err = execute_file_edit_payload(&test_ctx(), 
             &json!({
                 "edits": [
                     { "path": "z.txt", "oldString": "foo", "newString": "bar" }
@@ -573,7 +608,7 @@ mod tests {
             "path": "one.rs",
             "limit": 20,
         });
-        let out = execute_file_grep_payload(&args, root).expect("grep");
+        let out = execute_file_grep_payload(&test_ctx(), &args, root).expect("grep");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["singleFile"], true);
         let results = v["results"].as_array().unwrap();
@@ -595,7 +630,7 @@ mod tests {
             "path": "pkg/a.java",
             "limit": 20,
         });
-        let out = execute_file_grep_payload(&args, root).expect("grep");
+        let out = execute_file_grep_payload(&test_ctx(), &args, root).expect("grep");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["singleFile"], true);
         let results = v["results"].as_array().unwrap();
@@ -620,7 +655,7 @@ mod tests {
             "path": "pkg",
             "limit": 20,
         });
-        let out = execute_file_grep_payload(&args, root).expect("grep");
+        let out = execute_file_grep_payload(&test_ctx(), &args, root).expect("grep");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert!(v.get("singleFile").is_none() || v["singleFile"] == false);
         let results = v["results"].as_array().unwrap();
@@ -643,7 +678,7 @@ mod tests {
             "path": abs_ui.to_str().unwrap(),
             "limit": 20,
         });
-        let err = execute_file_grep_payload(&args, root).unwrap_err();
+        let err = execute_file_grep_payload(&test_ctx(), &args, root).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("可能的路径"),
@@ -660,7 +695,7 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         let _session = bind_user_tree(root);
         let args = json!({"pattern": "foo", "path": "ui", "limit": 20});
-        let err = execute_file_grep_payload(&args, root).unwrap_err();
+        let err = execute_file_grep_payload(&test_ctx(), &args, root).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("可能的路径"), "{msg}");
         assert!(msg.contains("src"), "{msg}");
@@ -676,14 +711,14 @@ mod tests {
             "pattern": "a",
             "subdir": "x.txt",
         });
-        let err = execute_file_grep_payload(&args, root).unwrap_err();
+        let err = execute_file_grep_payload(&test_ctx(), &args, root).unwrap_err();
         assert!(err.to_string().contains("subdir"));
         let args_ok = json!({
             "pattern": "a",
             "path": "x.txt",
             "limit": 20,
         });
-        execute_file_grep_payload(&args_ok, root).expect("grep with path");
+        execute_file_grep_payload(&test_ctx(), &args_ok, root).expect("grep with path");
     }
 
     #[test]
@@ -693,7 +728,7 @@ mod tests {
         let _session = bind_user_tree(root);
         fs::write(root.join("x.txt"), "a\n").unwrap();
         let args = json!({"pattern": "a", "limit": 20});
-        let err = execute_file_grep_payload(&args, root).unwrap_err();
+        let err = execute_file_grep_payload(&test_ctx(), &args, root).unwrap_err();
         assert!(err.to_string().contains("缺少 path"), "{}", err);
     }
 
@@ -707,7 +742,7 @@ mod tests {
         fs::write(root.join(".hidden_dir").join("file.txt"), "secret\n").unwrap();
         // by default, hidden files are skipped
         let args_default = json!({"pattern": "secret", "path": ".", "limit": 20});
-        let out = execute_file_grep_payload(&args_default, root).expect("grep");
+        let out = execute_file_grep_payload(&test_ctx(), &args_default, root).expect("grep");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["count"], 0, "hidden should be skipped by default");
         // includeHidden: true should find
@@ -717,7 +752,7 @@ mod tests {
             "includeHidden": true,
             "limit": 20
         });
-        let out2 = execute_file_grep_payload(&args_include, root).expect("grep");
+        let out2 = execute_file_grep_payload(&test_ctx(), &args_include, root).expect("grep");
         let v2: serde_json::Value = serde_json::from_str(&out2).unwrap();
         assert_eq!(v2["count"], 1, "includeHidden should include hidden");
     }
@@ -730,7 +765,7 @@ mod tests {
         fs::write(root.join("f.txt"), "x.y)\n").unwrap();
         // regex would treat '.' as any char and ')' as literal (needs escape). But with fixedString it's literal.
         let args = json!({"pattern": "x.y)", "path": "f.txt", "fixedString": true, "limit": 20});
-        let out = execute_file_grep_payload(&args, root).expect("grep");
+        let out = execute_file_grep_payload(&test_ctx(), &args, root).expect("grep");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["count"], 1, "fixedString should match literal");
     }
@@ -743,7 +778,7 @@ mod tests {
         fs::write(root.join("case.txt"), "Hello World\n").unwrap();
         // default case sensitive should not match lowercase
         let args_sensitive = json!({"pattern": "hello", "path": "case.txt", "limit": 20});
-        let out1 = execute_file_grep_payload(&args_sensitive, root).expect("grep");
+        let out1 = execute_file_grep_payload(&test_ctx(), &args_sensitive, root).expect("grep");
         let v1: serde_json::Value = serde_json::from_str(&out1).unwrap();
         assert_eq!(
             v1["count"], 0,
@@ -752,7 +787,7 @@ mod tests {
         // ignoreCase: true should match
         let args_ignore =
             json!({"pattern": "hello", "path": "case.txt", "ignoreCase": true, "limit": 20});
-        let out2 = execute_file_grep_payload(&args_ignore, root).expect("grep");
+        let out2 = execute_file_grep_payload(&test_ctx(), &args_ignore, root).expect("grep");
         let v2: serde_json::Value = serde_json::from_str(&out2).unwrap();
         assert_eq!(v2["count"], 1, "ignoreCase should match");
     }
@@ -767,7 +802,7 @@ mod tests {
         // fileTypes ["rust"] should only scan .rs files and not .py
         let args =
             json!({"pattern": "rust|python", "path": ".", "fileTypes": ["rust"], "limit": 20});
-        let out = execute_file_grep_payload(&args, root).expect("grep");
+        let out = execute_file_grep_payload(&test_ctx(), &args, root).expect("grep");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let results = v["results"].as_array().unwrap();
         // should only have one result from a.rs
@@ -784,7 +819,7 @@ mod tests {
         fs::write(root.join("a.rs"), "rust\n").unwrap();
         fs::write(root.join("a.py"), "python\n").unwrap();
         let args = json!({"pattern": "rust|python", "path": ".", "fileTypes": ["rs"], "limit": 20});
-        let out = execute_file_grep_payload(&args, root).expect("grep");
+        let out = execute_file_grep_payload(&test_ctx(), &args, root).expect("grep");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let results = v["results"].as_array().unwrap();
         assert_eq!(
@@ -805,7 +840,7 @@ mod tests {
         fs::write(root.join("readme.md"), "key: val\n").unwrap();
 
         let args_yaml = json!({"pattern": "key:", "path": ".", "fileTypes": ["yml"], "limit": 20});
-        let out_yaml = execute_file_grep_payload(&args_yaml, root).expect("grep yaml");
+        let out_yaml = execute_file_grep_payload(&test_ctx(), &args_yaml, root).expect("grep yaml");
         let v_yaml: serde_json::Value = serde_json::from_str(&out_yaml).unwrap();
         assert_eq!(v_yaml["count"], 1);
         assert!(v_yaml["results"][0]["path"]
@@ -814,7 +849,7 @@ mod tests {
             .ends_with("cfg.yml"));
 
         let args_cpp = json!({"pattern": "main", "path": ".", "fileTypes": ["c++"], "limit": 20});
-        let out_cpp = execute_file_grep_payload(&args_cpp, root).expect("grep cpp");
+        let out_cpp = execute_file_grep_payload(&test_ctx(), &args_cpp, root).expect("grep cpp");
         let v_cpp: serde_json::Value = serde_json::from_str(&out_cpp).unwrap();
         assert_eq!(v_cpp["count"], 1);
         assert!(v_cpp["results"][0]["path"]
@@ -839,7 +874,7 @@ mod tests {
             "includeGlobs": ["src/**/*"],
             "limit": 20
         });
-        let out1 = execute_file_grep_payload(&args_inc, root).expect("grep");
+        let out1 = execute_file_grep_payload(&test_ctx(), &args_inc, root).expect("grep");
         let v1: serde_json::Value = serde_json::from_str(&out1).unwrap();
         assert_eq!(v1["count"], 1, "includeGlobs should filter");
         // exclude glob: test/**/*
@@ -849,7 +884,7 @@ mod tests {
             "excludeGlobs": ["test/**/*"],
             "limit": 20
         });
-        let out2 = execute_file_grep_payload(&args_exc, root).expect("grep");
+        let out2 = execute_file_grep_payload(&test_ctx(), &args_exc, root).expect("grep");
         let v2: serde_json::Value = serde_json::from_str(&out2).unwrap();
         assert_eq!(v2["count"], 1, "excludeGlobs should filter");
     }
@@ -863,7 +898,7 @@ mod tests {
         line.push_str(&"x".repeat(8_000));
         line.push('\n');
         fs::write(root.join("wide.txt"), &line).unwrap();
-        let out = execute_file_grep_payload(
+        let out = execute_file_grep_payload(&test_ctx(), 
             &json!({
                 "pattern": "NEEDLE",
                 "path": "wide.txt",
@@ -894,7 +929,7 @@ mod tests {
             body.push_str(&format!("HIT{i} {}\n", "y".repeat(2_000)));
         }
         fs::write(root.join("many.txt"), &body).unwrap();
-        let out = execute_file_grep_payload_with(
+        let out = execute_file_grep_payload_with(&test_ctx(), 
             &json!({
                 "pattern": "HIT",
                 "path": "many.txt",
@@ -926,7 +961,7 @@ mod tests {
         let mut huge = String::from("UNIQUE_TOKEN ");
         huge.push_str(&"z".repeat(super::MAX_GREP_FILE_BYTES + 64));
         fs::write(root.join("huge.txt"), &huge).unwrap();
-        let out = execute_file_grep_payload(
+        let out = execute_file_grep_payload(&test_ctx(), 
             &json!({
                 "pattern": "UNIQUE_TOKEN",
                 "path": "huge.txt",
@@ -1016,6 +1051,7 @@ mod tests {
             .unwrap_or_else(|_| dir.clone())
             .join("note.txt");
         let got = super::path::resolve_writable_path_at(
+            None,
             ws.path(),
             "~/.pointer-writable-test/note.txt",
             Some(home.path()),
@@ -1044,7 +1080,7 @@ mod tests {
         // Injected home (see `writable_path_accepts_tilde_home_file`).
         let ws = tempfile::tempdir().expect("tmp");
         let home = tempfile::tempdir().expect("home");
-        let got = super::path::resolve_accessible_path_at(ws.path(), "~", Some(home.path()))
+        let got = super::path::resolve_accessible_path_at(None, ws.path(), "~", Some(home.path()))
             .expect("tilde");
         let want = home
             .path()
@@ -1073,7 +1109,7 @@ mod tests {
         fs::write(root.join("sub").join("a.txt"), "1").unwrap();
         fs::write(root.join("b.txt"), "2").unwrap();
         let args = json!({"path": ".", "recursive": false, "entryType": "all"});
-        let out = execute_file_list_payload(&args, root).expect("list");
+        let out = execute_file_list_payload(&test_ctx(), &args, root).expect("list");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let paths: Vec<&str> = v["entries"]
             .as_array()
@@ -1141,7 +1177,7 @@ mod tests {
             "pattern": "**/*",
             "limit": 50
         });
-        let out = execute_file_glob_payload(&args, root).expect("glob");
+        let out = execute_file_glob_payload(&test_ctx(), &args, root).expect("glob");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["entryType"], "file");
         let matches: Vec<&str> = v["matches"]
@@ -1168,7 +1204,7 @@ mod tests {
             "includeHidden": true,
             "limit": 20
         });
-        let out = execute_file_glob_payload(&args, root).expect("glob");
+        let out = execute_file_glob_payload(&test_ctx(), &args, root).expect("glob");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["entryType"], "dir");
         assert_eq!(v["includeHidden"], true);
@@ -1198,7 +1234,7 @@ mod tests {
             "pattern": "**/leaf.txt",
             "limit": 20
         });
-        let out = execute_file_glob_payload(&args, root).expect("glob");
+        let out = execute_file_glob_payload(&test_ctx(), &args, root).expect("glob");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["count"], 0);
 
@@ -1207,7 +1243,7 @@ mod tests {
             "includeHidden": true,
             "limit": 20
         });
-        let out2 = execute_file_glob_payload(&args_inc, root).expect("glob");
+        let out2 = execute_file_glob_payload(&test_ctx(), &args_inc, root).expect("glob");
         let v2: serde_json::Value = serde_json::from_str(&out2).unwrap();
         assert_eq!(v2["count"], 1);
     }
@@ -1224,7 +1260,7 @@ mod tests {
             "pattern": ".pointer/skills/demo/**/*.md",
             "limit": 20
         });
-        let out = execute_file_glob_payload(&args, root).expect("glob");
+        let out = execute_file_glob_payload(&test_ctx(), &args, root).expect("glob");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["count"], 0);
 
@@ -1233,7 +1269,7 @@ mod tests {
             "includeHidden": true,
             "limit": 20
         });
-        let out2 = execute_file_glob_payload(&args_inc, root).expect("glob");
+        let out2 = execute_file_glob_payload(&test_ctx(), &args_inc, root).expect("glob");
         let v2: serde_json::Value = serde_json::from_str(&out2).unwrap();
         assert_eq!(v2["count"], 1, "matches={}", v2["matches"]);
     }
@@ -1255,7 +1291,7 @@ mod tests {
             "base": root.display().to_string(),
             "limit": 20
         });
-        let out = execute_file_glob_payload(&args, root).expect("glob");
+        let out = execute_file_glob_payload(&test_ctx(), &args, root).expect("glob");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["count"], 1, "matches={}", v["matches"]);
         assert_eq!(v["pattern"], "**/*.md");
@@ -1272,7 +1308,7 @@ mod tests {
             "entryType": "bogus",
             "limit": 10
         });
-        let err = execute_file_glob_payload(&args, root).unwrap_err();
+        let err = execute_file_glob_payload(&test_ctx(), &args, root).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("entryType") || msg.contains("无效"),
@@ -1289,7 +1325,7 @@ mod tests {
             "path": "out.txt",
             "content": "hello\n"
         });
-        execute_file_write_payload(&args, root).expect("write");
+        execute_file_write_payload(&test_ctx(), &args, root).expect("write");
         assert_eq!(fs::read_to_string(root.join("out.txt")).unwrap(), "hello\n");
     }
 
@@ -1302,7 +1338,7 @@ mod tests {
             "path": "out.txt",
             "content": "hello\nworld\n"
         });
-        let raw = execute_file_write_payload(&args, root).expect("write");
+        let raw = execute_file_write_payload(&test_ctx(), &args, root).expect("write");
         let parsed: serde_json::Value = serde_json::from_str(&raw).expect("json");
         assert_eq!(parsed["success"], true);
         assert_eq!(parsed["created"], true);
@@ -1323,7 +1359,7 @@ mod tests {
                 "version": "0.1.0"
             }
         });
-        execute_file_write_payload(&args, root).expect("write");
+        execute_file_write_payload(&test_ctx(), &args, root).expect("write");
         let written: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(root.join("package.json")).unwrap()).unwrap();
         assert_eq!(written["name"], "llm-chat");

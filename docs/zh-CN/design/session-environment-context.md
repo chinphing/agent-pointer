@@ -218,16 +218,35 @@ trait Environment {
 
 ### 阶段 3：传参（1–2 周）
 
-**目标**：删除隐式绑定，工具层全部显式 `&SessionCtx`。
+**试点结果**（2026-12-03，仅 `tools/`）：可做，但成本比预估高约 3 倍。
 
-| 步 | 内容 |
-|---|---|
-| 3.1 | `tools/` 全部改成接收 `&SessionCtx`（15 处 `current_env` + 相关 `*_in_session`） |
-| 3.2 | `skills/` 整层纳入收口（curator、provenance、external） |
-| 3.3 | `plugins/` 收口（activation、registry、importer、tool_provider、mcp watchdog） |
-| 3.4 | `media/`、`worktree/` 收口 |
-| 3.5 | 删除 `current_env` / `*_in_session` / `EnvironmentGuard` / `TURN_SNAPSHOT` / `decide_session_io` |
-| 3.6 | 回合外入口：登录时构造并缓存 `SessionCtx`（按用户），设置页与后台循环从缓存取；取不到即明确报错 |
+| 指标 | 预估 | 实际 |
+|---|---|---|
+| `tools/` 环境调用点 | 15 | 15（9 `current_env` + 6 `require_env`） |
+| 改动文件 | 「tools/ 全部」 | **41**（其中 14 个在 `tools/` 外） |
+| 代码改动 | — | 601 插入 / 394 删除 + 新增 269 行 |
+
+**关键发现**：`ToolHandler` 的类型是 `Arc<dyn Fn(Value) -> Result<String>>`，要显式传 ctx 就必须改这个类型，而它在 `tools/` 之外还有 14 个注册点（`agents/computer`、`plugins`、`memory`、`session_search`、`task_board`、`read_lints`、`pointer-channels`）。所以「只改 `tools/`」在物理上不成立。
+
+迁移后工具执行路径上的隐式查找为 **0**；剩余 4 处是过渡期 `None` 分支（`terminal.rs` 2 处 `require_env`、`path.rs` 2 处 `current_session`），服务 `tools/` 之外的 4 个公开 API 调用点，随 3.5 一并删除。
+
+**全线估算修正**：`tools/` 之外共 90 处 / 22 个文件，但不能线性外推：
+
+| 类别 | 处数 | 成本 |
+|---|---|---|
+| A. 有现成 ctx（工具处理器） | ~20 | 与试点同价，机械 |
+| B. 回合外入口（插件 enable/disable、MCP watchdog、curator） | ~35 | **贵**：要先建「按用户缓存的 SessionCtx」，是新能力 |
+| C. 已有显式 env 参数（media/store.rs 等） | ~10 | 中等 |
+| D. 宿主专属（storage、dotenv） | ~5 | 改走 `host::` |
+| E. 异步分派（media 生成/理解） | ~10 | 中等，`Arc` 持有 |
+
+合计 **15–20 人日**，比原估的「1–2 周」偏上限。建议顺序：A 类 → `media/` → `plugins/`+`skills/`（需先建 3.6 的回合外构造）→ `worktree/`+宿主资源 → 一次性删隐式绑定。
+
+**试点的三个决策**：
+
+1. `ToolHandler` 签名变更**接受**——双轨（另加 `session_handler`）会长期更难维护。
+2. 过渡期 `None` 分支**接受**，作为 3.1 收尾的欠账。
+3. `SessionCtx` 保持持有裸 `Arc<dyn Environment>`，**不**持有 `SessionEnv`——后者正是 3.5 要删除的隐式绑定机制，依赖它等于把旧结构焊进新边界。
 
 **验收**：
 

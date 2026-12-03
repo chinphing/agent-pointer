@@ -70,7 +70,7 @@ pub fn build_video_request(args: &Value) -> Result<crate::media_generation::Vide
 }
 
 fn stub_handler() -> ToolHandler {
-    Arc::new(|_| {
+    Arc::new(|_ctx, _| {
         Err(anyhow!(
             "media generation tools run on the async chat runtime path"
         ))

@@ -26,12 +26,18 @@ fn build_glob_set(pattern: &str) -> Result<globset::GlobSet> {
 }
 
 /// When `pattern` is absolute / `~/…`, split into (search root, relative glob).
-fn split_absolute_glob_pattern(pattern: &str) -> Result<Option<(PathBuf, String)>> {
+fn split_absolute_glob_pattern(
+    ctx: Option<&crate::session_ctx::SessionCtx>,
+    pattern: &str,
+) -> Result<Option<(PathBuf, String)>> {
     let trimmed = pattern.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let expanded = expand_user_path_for_file(trimmed)?;
+    let expanded = match ctx {
+        Some(ctx) => expand_user_path_for_file(Some(ctx), trimmed)?,
+        None => expand_user_path_for_file(None, trimmed)?,
+    };
     let path = PathBuf::from(&expanded);
     if !path.is_absolute() {
         return Ok(None);
@@ -80,12 +86,12 @@ fn split_absolute_glob_pattern(pattern: &str) -> Result<Option<(PathBuf, String)
     let mut walk = literal;
     // 绝对路径前缀是 guest 路径（容器 `/data/...`）时宿主 `is_dir()` 恒 false，
     // 必须问会话环境；没有会话环境时报「没有会话环境」，不要报成「前缀不存在」。
-    while !walk.as_os_str().is_empty() && !super::path::env_dir_state(&walk)? {
+    while !walk.as_os_str().is_empty() && !super::path::env_dir_state(ctx, &walk)? {
         if !walk.pop() {
             break;
         }
     }
-    if !super::path::env_dir_state(&walk)? {
+    if !super::path::env_dir_state(ctx, &walk)? {
         return Err(anyhow!(
             "glob pattern 绝对路径前缀不存在或不是目录: {expanded}"
         ));
@@ -110,7 +116,11 @@ fn parse_glob_entry_type(args: &serde_json::Value) -> Result<&'static str> {
     }
 }
 
-pub(crate) fn execute_file_glob_payload(args: &serde_json::Value, root: &Path) -> Result<String> {
+pub(crate) fn execute_file_glob_payload(
+    ctx: &crate::session_ctx::SessionCtx,
+    args: &serde_json::Value,
+    root: &Path,
+) -> Result<String> {
     let pattern_raw = args
         .get("pattern")
         .and_then(|v| v.as_str())
@@ -139,7 +149,7 @@ pub(crate) fn execute_file_glob_payload(args: &serde_json::Value, root: &Path) -
         .unwrap_or(false);
 
     let (walk_root, pattern) =
-        if let Some((abs_root, rel)) = split_absolute_glob_pattern(pattern_raw)? {
+        if let Some((abs_root, rel)) = split_absolute_glob_pattern(Some(ctx), pattern_raw)? {
             (abs_root, rel)
         } else {
             let walk_root = if let Some(b) = args
@@ -150,8 +160,8 @@ pub(crate) fn execute_file_glob_payload(args: &serde_json::Value, root: &Path) -
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let p = resolve_existing_read_path(root, b, "glob")?;
-                let env = tool_env(root)?;
+                let p = resolve_existing_read_path(Some(ctx), root, b, "glob")?;
+                let env = tool_env(ctx, root)?;
                 let meta = env
                     .metadata(&p)
                     .map_err(|e| anyhow!("glob 搜索根无效: {e}"))?;
@@ -164,7 +174,7 @@ pub(crate) fn execute_file_glob_payload(args: &serde_json::Value, root: &Path) -
             };
             (walk_root, pattern_raw.to_string())
         };
-    let env = tool_env(root)?;
+    let env = tool_env(ctx, root)?;
     let walk_root = env
         .canonicalize(&walk_root)
         .map_err(|e| anyhow!("glob 搜索根路径无效: {e}"))?;
@@ -206,7 +216,7 @@ pub(crate) fn execute_file_glob_payload(args: &serde_json::Value, root: &Path) -
         if !set.is_match(Path::new(rel_to_walk_norm.as_str())) {
             continue;
         }
-        matches.push(path_display_abs(canon_p.as_path()));
+        matches.push(path_display_abs(Some(ctx), canon_p.as_path()));
     }
 
     info!(
@@ -239,7 +249,7 @@ mod tests {
     /// 「没有会话环境」，不能报成「前缀不存在」——后者会把配置问题伪装成路径问题。
     #[test]
     fn absolute_guest_prefix_reports_missing_session_env() {
-        let err = split_absolute_glob_pattern("/data/workspaces/default/**/*.rs")
+        let err = split_absolute_glob_pattern(None, "/data/workspaces/default/**/*.rs")
             .expect_err("guest prefix without session env must fail");
         let text = format!("{err:#}");
         assert!(
@@ -253,7 +263,7 @@ mod tests {
     fn absolute_host_prefix_still_resolves() {
         let dir = tempfile::tempdir().expect("tmp");
         let pattern = format!("{}/**/*.rs", dir.path().display());
-        let (root, rel) = split_absolute_glob_pattern(&pattern)
+        let (root, rel) = split_absolute_glob_pattern(None, &pattern)
             .expect("host prefix")
             .expect("absolute pattern");
         assert_eq!(root, dir.path());

@@ -285,11 +285,14 @@ process_ctx.io().read("{app_data}/skills/x/SKILL.md")
 
 **残留事项**（3F 之后仍存在，需单独立项）：
 
-| 事项 | 说明 |
-|---|---|
-| 身份显式化 | `current_session` / `EnvironmentGuard` / `TURN_SNAPSHOT` 承载 `session_user_id` 与回合快照。删除它们是独立改造，不在 3F 范围 |
-| `env::host_env()` 可重入死锁 | `host_env` → `LocalEnv::from_settings` → … → `system_skills_dir` → `process_io()` → `host_env`，同线程二次 `get_or_init` 会挂死。只有该用例是进程内第一个用 `host_env` 时才触发 |
-| 单测残留目录 | 进程级兜底 app data 目录按 pid 命名，进程退出无法自删（std 静态不析构），下次运行开头清理 |
+| 事项 | 状态 | 说明 |
+|---|---|---|
+| 身份显式化 | ✅ 已完成 | 下游改显式传参；插件注册表 12 个方法收显式 `scope`，`current_plugin_scope` 删除。只剩入口（`scan_bound` / `AppState::plugin_scope`）与测试辅助读绑定 |
+| `env::host_env()` 可重入死锁 | ✅ 已修复 | 新增 `host_io()`（只算路径、不读设置），初始化链不再回到 `host_env`。子进程回归测试覆盖四个路径函数 |
+| 单测兜底目录残留 | ✅ 已修复 | 挪到 `{target}/pointer-core-test-app-data/<pid>`，`cargo clean` 一并清掉 |
+| `apply_plugins` 8 个参数 | 不处理 | 6 个是不同 registry，天然并列；收成结构体只是换写法，读起来多一层跳转 |
+| server 缺 MCP `degraded` 叠加 | ✅ 已修复 | 抽出 `PluginView::from_record_with_degraded` + `AppState::plugin_view`，tauri 与 server 共用 |
+| `pointer_skills_dir()` 仍走 `process_io()` | 已加防回归 | 不在初始化路径上；改用 `host_io()` 会丢 `POINTER_HOME`，故只加测试不改编实现 |
 
 
 试点只覆盖 `tools/`。剩余工作按"风险从低到高"拆成六个子阶段，每个独立可回滚。

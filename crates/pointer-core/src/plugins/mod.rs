@@ -129,6 +129,33 @@ pub fn workspace_plugins_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// 把插件记录里的路径翻到当前环境自己的一侧。
+///
+/// 注册表的桶按用户作用域共享：`record.dir` 可能来自宿主视图（设置页用 `LocalEnv`
+/// 扫描），也可能来自环境视图（回合内用容器环境扫描）。读文件 / 起进程必须用**当前
+/// 环境**那一侧——容器环境只接受 guest 路径，宿主视图的路径会被判 `PATH_NOT_MAPPED`。
+pub(crate) fn env_view_path(
+    env: &dyn crate::env::Environment,
+    path: &Path,
+) -> PathBuf {
+    if env.kind() == crate::env::EnvKind::Local || env.path_map().is_host_passthrough() {
+        return path.to_path_buf();
+    }
+    if env.path_map().contains_guest(path) {
+        return path.to_path_buf();
+    }
+    match env.path_map().to_agent(path) {
+        Ok(mapped) => mapped,
+        Err(error) => {
+            log::warn!(
+                "plugins: 路径不在当前环境可见范围内 {}: {error:#}",
+                path.display()
+            );
+            path.to_path_buf()
+        }
+    }
+}
+
 /// 插件目录在用户级 / 工作区级根目录下的直接子目录（kebab-case 反向域名 id）。
 ///
 /// **只扫用户级与工作区级**。服务端作用域插件走 [`discover_server_plugin_dirs`]，

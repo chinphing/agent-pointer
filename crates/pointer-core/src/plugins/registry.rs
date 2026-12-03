@@ -414,21 +414,27 @@ impl PluginRegistry {
         Ok(())
     }
 
-    // 宿主访问例外：授权状态文件在用户 Home 的 `.pointer` 状态目录（`host::user_home`）；卸载删的是 `record.dir`，用户树 `host::plugins_root()` 或 `host::app_data()/server-plugins`（阶段 1 只加门禁；阶段 3 迁移时删除）。
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     /// 卸载：删除插件目录 + 清除授权记录。
+    ///
+    /// 删目录走**当前用户环境**：容器档位下 `record.dir` 是 guest 路径，宿主 `std::fs`
+    /// 既删不掉，也绝不该碰。
     pub fn uninstall(&self, id: &str) -> Result<()> {
         self.reject_server_scope(id)?;
         let scope = require_plugin_scope()?;
-        let dir = {
+        let env = crate::env::require_env()?;
+        let (dir, auth_key) = {
             let rec = self.record(id)?;
-            rec.dir.clone()
+            (
+                crate::plugins::env_view_path(env.as_ref(), &rec.dir),
+                rec.dir.to_string_lossy().to_string(),
+            )
         };
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).map_err(|e| anyhow!("删除插件目录 {dir:?} 失败: {e}"))?;
+        if env.exists(&dir) {
+            env.remove_dir_all(&dir)
+                .map_err(|e| anyhow!("删除插件目录 {dir:?} 失败: {e}"))?;
         }
         let mut auth = self.load_auth();
-        auth.plugins.remove(&dir.to_string_lossy().to_string());
+        auth.plugins.remove(&auth_key);
         self.save_auth(&auth)?;
         self.inner
             .write()

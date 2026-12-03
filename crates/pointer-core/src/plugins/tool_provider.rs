@@ -22,10 +22,13 @@ use std::time::Duration;
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 
 /// 根据 manifest `[[tools.tool]]` 声明构建一个 `ToolEntry`（sidecar 执行载体）。
+///
+/// `env` 是装配时的执行环境：可执行文件的存在性按它判定（容器档位只认 guest 路径）。
 pub fn build_sidecar_tool_entry(
     plugin_id: &str,
     plugin_dir: &Path,
     decl: &PluginToolDecl,
+    env: &Arc<dyn crate::env::Environment>,
 ) -> Result<ToolEntry> {
     let exec = decl
         .exec
@@ -40,7 +43,7 @@ pub fn build_sidecar_tool_entry(
     }
 
     // 解析可执行命令：相对插件根目录或绝对路径。
-    let command_path = resolve_command_path(plugin_dir, &exec.command)?;
+    let command_path = resolve_command_path(env, plugin_dir, &exec.command)?;
 
     // doc_source 使用动态唯一 key，避免与内置工具的静态路径冲突。
     let doc_source: std::borrow::Cow<'static, str> =
@@ -49,15 +52,20 @@ pub fn build_sidecar_tool_entry(
 
     let tool_name_for_handler = decl.name.clone();
     let args = exec.args.clone();
-    let env = exec.env.clone();
+    let env_vars = exec.env.clone();
     let timeout_ms = exec.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    let plugin_id_for_handler = plugin_id.to_string();
+    let plugin_dir_for_handler = plugin_dir.to_path_buf();
 
-    let handler: ToolHandler = Arc::new(move |_ctx, call_args: serde_json::Value| -> Result<String> {
+    let handler: ToolHandler = Arc::new(move |ctx, call_args: serde_json::Value| -> Result<String> {
         run_sidecar(
+            ctx,
+            &plugin_id_for_handler,
+            &plugin_dir_for_handler,
             &command_path,
             &tool_name_for_handler,
             &args,
-            &env,
+            &env_vars,
             call_args,
             timeout_ms,
         )
@@ -81,16 +89,23 @@ pub fn build_sidecar_tool_entry(
     Ok(entry)
 }
 
-// 宿主访问例外：sidecar 可执行文件相对插件根判定（`host::plugins_root()` 子树）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 解析命令路径：绝对路径直接用；相对路径相对插件根目录。
-fn resolve_command_path(plugin_dir: &Path, command: &str) -> Result<std::path::PathBuf> {
+///
+/// 存在性判定走**传入的环境**：容器档位下插件目录是 guest 路径，宿主 `Path::exists`
+/// 永远为假（以前这里一律报「可执行文件不存在」）。
+fn resolve_command_path(
+    env: &Arc<dyn crate::env::Environment>,
+    plugin_dir: &Path,
+    command: &str,
+) -> Result<std::path::PathBuf> {
     let p = Path::new(command);
-    if p.is_absolute() {
-        return Ok(p.to_path_buf());
-    }
-    let candidate = plugin_dir.join(p);
-    if !candidate.exists() {
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        plugin_dir.join(p)
+    };
+    let candidate = crate::plugins::env_view_path(env.as_ref(), &candidate);
+    if !env.exists(&candidate) {
         return Err(anyhow!(
             "插件工具可执行文件不存在: {}（相对插件根目录 {plugin_dir:?}）",
             command
@@ -129,28 +144,57 @@ fn indent_yaml(yaml: &str) -> String {
 }
 
 /// 执行 sidecar：写 stdin JSON → 读 stdout JSON → 解析 `{ok, result|error}`。
+///
+/// 环境取自**调用方给的 `SessionCtx`**（工具分发点构造），不再查线程绑定：
+/// 插件记录里的路径可能是宿主视图，起进程前要翻到环境自己那一侧。
+#[allow(clippy::too_many_arguments)]
 fn run_sidecar(
+    ctx: &crate::session_ctx::SessionCtx,
+    plugin_id: &str,
+    plugin_dir: &Path,
     command_path: &Path,
     tool_name: &str,
     args: &[String],
-    env: &std::collections::HashMap<String, String>,
+    env_vars: &std::collections::HashMap<String, String>,
     call_args: serde_json::Value,
     timeout_ms: u64,
 ) -> Result<String> {
+    let env = ctx.io_arc();
+    let exec_path = crate::plugins::env_view_path(env.as_ref(), command_path);
     let request = serde_json::json!({
         "tool": tool_name,
         "args": call_args,
     });
 
-    let mut argv = vec![command_path.to_string_lossy().into_owned()];
+    let mut argv = vec![exec_path.to_string_lossy().into_owned()];
     argv.extend(args.iter().cloned());
+    let mut process_env: Vec<(String, String)> = env_vars
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    // 与插件 MCP 同源的身份变量（POINTER_PLUGIN_ROOT / POINTER_PLUGIN_DATA）。
+    let uid = ctx.user_id().trim().to_string();
+    if uid.is_empty() {
+        log::warn!("插件工具 {tool_name}: 缺少会话身份，跳过 POINTER_PLUGIN_* 注入");
+    } else {
+        match crate::secret_store::plugin_process_env(&uid, plugin_id, plugin_dir, None) {
+            Ok(extra) => {
+                for (k, v) in extra {
+                    if !process_env.iter().any(|(ek, _)| ek == &k) {
+                        process_env.push((k, v));
+                    }
+                }
+            }
+            Err(e) => log::warn!("plugin tool: plugin process env unavailable: {e:#}"),
+        }
+    }
     let opts = crate::env::SpawnOptions {
         cwd: None,
-        env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        env: process_env,
     };
-    let mut child = crate::env::require_env()?
+    let mut child = env
         .spawn(&argv, opts)
-        .map_err(|e| anyhow!("启动插件工具失败 ({}): {e}", command_path.display()))?;
+        .map_err(|e| anyhow!("启动插件工具失败 ({}): {e}", exec_path.display()))?;
 
     child
         .write_all(request.to_string().as_bytes())
@@ -191,7 +235,7 @@ fn run_sidecar(
             // 超时：尽力终止子进程（PID 已随 child 移动，无法直接 kill；记录日志）
             log::warn!(
                 "插件工具超时 ({timeout_ms}ms): {} {}",
-                command_path.display(),
+                exec_path.display(),
                 tool_name
             );
             waiter.join().ok();
@@ -248,18 +292,23 @@ mod tests {
     #[test]
     fn resolve_command_path_absolute_and_relative() {
         let tmp = tempfile::tempdir().unwrap();
-        let plugin = tmp.path().join("com.example.demo");
+        let base = tmp.path().canonicalize().unwrap();
+        let scope = crate::env::SessionScope::id_for("tool-provider-test", "").expect("scope");
+        let env = crate::env::SessionEnv::open_roots(&scope, &base, &base, &base)
+            .expect("session env")
+            .environment();
+        let plugin = base.join("com.example.demo");
         fs::create_dir_all(plugin.join("bin")).unwrap();
         let tool = plugin.join("bin/demo-tool");
         fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
 
-        let abs = resolve_command_path(&plugin, tool.to_str().unwrap()).unwrap();
+        let abs = resolve_command_path(&env, &plugin, tool.to_str().unwrap()).unwrap();
         assert_eq!(abs, tool);
 
-        let rel = resolve_command_path(&plugin, "bin/demo-tool").unwrap();
+        let rel = resolve_command_path(&env, &plugin, "bin/demo-tool").unwrap();
         assert_eq!(rel, tool);
 
-        assert!(resolve_command_path(&plugin, "missing-tool").is_err());
+        assert!(resolve_command_path(&env, &plugin, "missing-tool").is_err());
     }
 
     #[test]

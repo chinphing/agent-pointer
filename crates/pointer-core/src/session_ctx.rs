@@ -17,15 +17,18 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::env::{Capabilities, Environment, EnvKind, ReadScope, WriteScope};
+use crate::user_ctx::UserCtx;
 
 /// 会话级上下文：每回合 / 每请求构造。
 ///
 /// 只承载「这一次执行属于谁、用哪个环境、工作区在哪」。文件与命令一律经
 /// [`Self::io`] 走 [`Environment`]，不存在 `Ctx::Host` 分支——宿主只是环境的一种实现。
+///
+/// 嵌套委托：用户身份与环境来自 [`UserCtx`]，会话只加 `conversation_id` / 工作区。
+/// **不重复持 `user_id`**——从 `user` 取（设计稿 4.2）。
 #[derive(Clone)]
 pub struct SessionCtx {
-    env: Arc<dyn Environment>,
-    user_id: String,
+    user: Arc<UserCtx>,
     conversation_id: String,
     workspace: PathBuf,
 }
@@ -33,15 +36,19 @@ pub struct SessionCtx {
 impl std::fmt::Debug for SessionCtx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionCtx")
-            .field("user_id", &self.user_id)
+            .field("user_id", &self.user.user_id())
             .field("conversation_id", &self.conversation_id)
-            .field("env_kind", &self.env.kind())
+            .field("env_kind", &self.user.kind())
             .field("workspace", &self.workspace)
             .finish()
     }
 }
 
 impl SessionCtx {
+    /// 用显式给出的环境构造。
+    ///
+    /// 环境由调用方（工具分发点 / 过渡期解析）确定，这里只搬进 [`UserCtx`]：**不**去
+    /// 按用户缓存里另找一个环境，否则调用方给的环境和实际用的可能不是同一个。
     pub fn new(
         env: Arc<dyn Environment>,
         user_id: impl Into<String>,
@@ -49,25 +56,47 @@ impl SessionCtx {
         workspace: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            env,
-            user_id: user_id.into(),
+            user: Arc::new(UserCtx::new(env, user_id)),
             conversation_id: conversation_id.into(),
             workspace: workspace.into(),
         }
     }
 
+    /// 用已建好的用户上下文构造（登录预热 / 按用户缓存命中时用）。
+    pub fn from_user(
+        user: Arc<UserCtx>,
+        conversation_id: impl Into<String>,
+        workspace: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            user,
+            conversation_id: conversation_id.into(),
+            workspace: workspace.into(),
+        }
+    }
+
+    /// 用户级上下文（用户技能 / 用户插件 / 用户 MCP 这类资源用它）。
+    pub fn user(&self) -> &UserCtx {
+        self.user.as_ref()
+    }
+
+    /// 需要跨 `await` 持有用户上下文时用。
+    pub fn user_arc(&self) -> Arc<UserCtx> {
+        self.user.clone()
+    }
+
     /// 文件与命令操作的唯一入口。
     pub fn io(&self) -> &dyn Environment {
-        self.env.as_ref()
+        self.user.io()
     }
 
     /// 需要持有环境句柄（跨 `await` / 放进 `spawn_blocking`）时用。
     pub fn io_arc(&self) -> Arc<dyn Environment> {
-        self.env.clone()
+        self.user.io_arc()
     }
 
     pub fn user_id(&self) -> &str {
-        &self.user_id
+        self.user.user_id()
     }
 
     pub fn conversation_id(&self) -> &str {
@@ -79,27 +108,27 @@ impl SessionCtx {
     }
 
     pub fn home_root(&self) -> &Path {
-        self.env.home_root()
+        self.user.home_root()
     }
 
     pub fn data_root(&self) -> &Path {
-        self.env.data_root()
+        self.user.data_root()
     }
 
     pub fn kind(&self) -> EnvKind {
-        self.env.kind()
+        self.user.kind()
     }
 
     pub fn capabilities(&self) -> Capabilities {
-        self.env.capabilities()
+        self.user.capabilities()
     }
 
     pub fn read_scope(&self) -> ReadScope {
-        self.env.capabilities().read_scope
+        self.user.read_scope()
     }
 
     pub fn write_scope(&self) -> WriteScope {
-        self.env.capabilities().write_scope
+        self.user.write_scope()
     }
 }
 
@@ -271,5 +300,21 @@ mod tests {
         let ctx = SessionCtx::new(session.environment(), "u", "c", &workspace);
         assert_eq!(ctx.home_root(), session.home_root());
         assert_eq!(ctx.data_root(), session.data_root());
+    }
+
+    /// 会话层嵌套用户层：身份与环境都从 `UserCtx` 取，会话只加会话信息。
+    #[test]
+    fn ctx_nests_user_ctx() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = SessionEnv::open_roots("c:conv-3", dir.path(), dir.path(), dir.path())
+            .expect("session env");
+        let user = Arc::new(UserCtx::new(session.environment(), "user-3"));
+        let ctx = SessionCtx::from_user(user.clone(), "conv-3", dir.path());
+        assert!(Arc::ptr_eq(&ctx.user_arc(), &user));
+        assert_eq!(ctx.user_id(), "user-3");
+        assert_eq!(ctx.conversation_id(), "conv-3");
+        assert_eq!(ctx.io().kind(), user.kind());
+        assert!(Arc::ptr_eq(&ctx.io_arc(), &user.io_arc()));
+        assert_eq!(ctx.home_root(), user.home_root());
     }
 }

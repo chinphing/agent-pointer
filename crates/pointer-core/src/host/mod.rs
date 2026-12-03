@@ -117,20 +117,23 @@ impl ProcessCtx {
     }
 }
 
-static PROCESS_CTX: OnceLock<ProcessCtx> = OnceLock::new();
+static PROCESS_CTX: OnceLock<Arc<ProcessCtx>> = OnceLock::new();
 
 /// 进程启动时安装进程上下文：服务端 `main` 与桌面 App `run` 各调用一次。
 ///
 /// 幂等：重复调用保留第一次的结果（测试里也会重复进进程）。
 pub fn init_process_ctx() {
-    let _ = PROCESS_CTX.set(ProcessCtx::new());
+    let _ = PROCESS_CTX.set(Arc::new(ProcessCtx::new()));
 }
 
 /// 已安装的进程上下文。
 ///
 /// 未初始化直接报错，不在这里补造一个——启动顺序错了要显式暴露。
-pub fn process_ctx() -> Result<&'static ProcessCtx> {
-    PROCESS_CTX.get().ok_or_else(|| {
+///
+/// 返回 `Arc` 而不是 `&'static`：用户级上下文（[`crate::user_ctx::UserCtx`]）要**持有**
+/// 进程上下文，句柄必须是可克隆的所有权值。这里仍只交出同一个实例，不新建。
+pub fn process_ctx() -> Result<Arc<ProcessCtx>> {
+    PROCESS_CTX.get().cloned().ok_or_else(|| {
         anyhow::anyhow!("进程上下文未初始化：bootstrap 需先调用 host::init_process_ctx()")
     })
 }

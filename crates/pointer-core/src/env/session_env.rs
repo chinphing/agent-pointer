@@ -68,6 +68,15 @@ fn remember_binding(conversation_id: &str, cache_id: &str) {
     if let Ok(mut map) = conversation_bindings().lock() {
         map.insert(conversation_id.to_string(), cache_id.to_string());
     }
+    // 会话绑定与用户绑定同源：`cache_id` 只由 [`sandbox_cache_id`] 生成，登录用户的
+    // 形状是 `u:<user_key>:...`（`user_key` 已归一成 `[a-z0-9_-]`，不含分隔符）。
+    // 在这里顺手登记用户索引，避免在每个建/复用点各写一遍、也避免查询时扫全表猜归属。
+    if let Some(key) = cache_id
+        .strip_prefix("u:")
+        .and_then(|rest| rest.split(':').next())
+    {
+        remember_user_binding(key, cache_id);
+    }
 }
 
 fn binding_for(conversation_id: &str) -> Option<String> {
@@ -185,6 +194,156 @@ fn cached_local(conversation_id: &str) -> Option<SessionEnv> {
         .lock()
         .ok()
         .and_then(|map| map.get(conversation_id).cloned())
+}
+
+// ---------------------------------------------------------------------------
+// 用户级：不经过会话，直接按用户查已建好的环境（设计稿 3A.1）。
+// ---------------------------------------------------------------------------
+
+/// `user_key` → 该用户沙箱的缓存键（`u:<key>:<backend>:<tier>:<template>`）。
+///
+/// 为什么不用「查缓存时扫键前缀」：那要靠字符串形状推断归属，键格式一变（或
+/// `user_key` 里出现分隔符）就会把别人的环境认成自己的，而且每查一次要扫全表。
+/// 这里改成显式映射：写入点只有一个（[`remember_binding`] 在真正建/复用沙箱时被
+/// 调用，键由 [`sandbox_cache_id`] 生成），查询是纯查表 O(1)，归属由写入点决定。
+/// 键本身仍然只有 [`sandbox_cache_id`] 一种（不另建 key）。
+fn user_env_bindings() -> &'static Mutex<HashMap<String, String>> {
+    static BINDINGS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    BINDINGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_user_binding(user_key: &str, cache_id: &str) {
+    let key = user_key.trim();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = user_env_bindings().lock() {
+        map.insert(key.to_string(), cache_id.to_string());
+    }
+}
+
+fn user_binding_for(user_key: &str) -> Option<String> {
+    user_env_bindings()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(user_key).cloned())
+}
+
+/// 用户级 local 档位环境：`home` / `data` 固定是该用户树，工作区是该用户 `data`
+/// 下的默认工作区。
+///
+/// 与 [`local_cache`] 分开存：会话环境带的是**这个会话**选中的工作区，用户级取的
+/// 是默认工作区——同一用户的两个会话可能选不同目录，用户级不能借用其中一个。
+fn user_local_cache() -> &'static Mutex<HashMap<String, SessionEnv>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, SessionEnv>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_user_local(session_user_id: &str, session: SessionEnv) {
+    let uid = session_user_id.trim();
+    if uid.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = user_local_cache().lock() {
+        map.insert(crate::user_key::user_key(uid), session);
+    }
+}
+
+/// 按用户查已建好的执行环境（**不依赖会话、不依赖线程局部**）。
+///
+/// 容器档位查沙箱缓存（缓存键在登录用户下与会话无关），local 档位查用户级
+/// `LocalEnv`。都没有返回 `None`——调用方（[`crate::user_ctx::get_or_create`]）据此
+/// 决定是否新建，**不允许**回落宿主。
+///
+/// 命中会刷新沙箱活跃时间（和 [`env_for_conversation`] 一致）：按用户查是一次真实
+/// 访问，不是面板轮询。轮询场景要用只读版本时再单独加 `*_peek`。
+pub fn env_for_user(user_key: &str) -> Option<Arc<dyn Environment>> {
+    let key = user_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(session) = user_local_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(key).cloned())
+    {
+        return Some(session.environment());
+    }
+    let cache_id = user_binding_for(key)?;
+    if let Ok(mut map) = cache().lock() {
+        if let Some(hit) = map.get_mut(&cache_id) {
+            hit.last_used = Instant::now();
+            return Some(hit.env.clone() as Arc<dyn Environment>);
+        }
+    }
+    if let Ok(mut map) = docker_cache().lock() {
+        evict_idle_docker(&mut map, Instant::now());
+        if let Some((hit, last_used)) = map.get_mut(&cache_id) {
+            *last_used = Instant::now();
+            return Some(hit.clone() as Arc<dyn Environment>);
+        }
+    }
+    None
+}
+
+/// 建/取某个用户的执行环境；拿不到就报错，**不回落宿主**。
+///
+/// local 档位直接建用户树的 `LocalEnv`（不碰网络）；容器档位只能复用**已存在**的
+/// 沙箱——新建容器需要会话上下文（工作区、会话级绑定），属于 3D 按用户遍历时的
+/// 职责，这里不擅自起容器。
+pub(crate) fn ensure_user_env(user_id: &str) -> Result<Arc<dyn Environment>> {
+    let uid = user_id.trim();
+    if uid.is_empty() {
+        anyhow::bail!("无法确定用户（空用户 id）的执行环境");
+    }
+    let key = crate::user_key::user_key(uid);
+    if let Some(env) = env_for_user(&key) {
+        return Ok(env);
+    }
+    let cfg = ProviderConfig::from_env().context("读取执行环境配置失败")?;
+    let desired = cfg.resolve(Some(uid)).with_context(|| {
+        format!("解析用户执行档位失败（user={uid}）")
+    })?;
+    if desired.tier != Tier::Local {
+        anyhow::bail!(
+            "无法确定用户 {uid} 的执行环境：{} 档位下该用户还没有已创建的沙箱",
+            desired.tier.as_str()
+        );
+    }
+    let session = SessionEnv::open_local(uid, "")?;
+    remember_user_local(uid, session.clone());
+    Ok(session.environment())
+}
+
+/// 用户登出 / 用户树失效：摘掉用户级缓存条目。
+///
+/// 只清「按用户查」这条索引与用户级 `LocalEnv`；沙箱容器本身归会话生命周期管
+/// （[`release`] / 空闲淘汰），这里不销毁——登出时可能还有会话在跑。
+pub(crate) fn forget_user_env(user_key: &str) {
+    let key = user_key.trim();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = user_env_bindings().lock() {
+        map.remove(key);
+    }
+    if let Ok(mut map) = user_local_cache().lock() {
+        map.remove(key);
+    }
+}
+
+/// 测试用：把一个 local 档位的用户环境登记进用户索引（不起沙箱、不碰真实用户树）。
+#[cfg(test)]
+pub(crate) fn remember_user_env_for_test(
+    session_user_id: &str,
+    home: &Path,
+    data: &Path,
+    workspace: &Path,
+) -> SessionEnv {
+    let scope = super::SessionScope::id_for(session_user_id, "").expect("test scope");
+    let session = SessionEnv::open_roots(&scope, home, data, workspace).expect("test session");
+    remember_user_local(session_user_id, session.clone());
+    session
 }
 
 /// 解析本会话应使用的环境；`None` = **local 档位**（宿主直跑）。
@@ -2591,5 +2750,49 @@ mod tests {
             format!("{error:#}").contains("无法获取数据目录"),
             "unexpected error: {error:#}"
         );
+    }
+
+    /// 按用户查环境：登记过才命中，登出清理后回到未命中（不回落宿主）。
+    #[test]
+    fn env_for_user_hits_only_registered_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = "env-for-user-1";
+        let key = crate::user_key::user_key(uid);
+        assert!(env_for_user(&key).is_none(), "没登记的用户不能命中");
+        let session = remember_user_env_for_test(uid, dir.path(), dir.path(), dir.path());
+        let hit = env_for_user(&key).expect("registered user env");
+        assert_eq!(hit.kind(), session.kind());
+        assert_eq!(hit.home_root(), session.home_root());
+        forget_user_env(&key);
+        assert!(env_for_user(&key).is_none(), "清理后不能命中");
+    }
+
+    /// 缓存键仍是 `sandbox_cache_id` 那一种，用户索引只是它的反向查找。
+    #[test]
+    fn user_binding_uses_the_same_cache_id() {
+        let cache_id = sandbox_cache_id(
+            "portal:fanwei1",
+            "conv-1",
+            crate::env::provider::Backend::Envd,
+            Tier::Headless,
+            "base",
+        );
+        assert_eq!(cache_id, "u:portal-fanwei1:envd:headless:base");
+        remember_binding("conv-1", &cache_id);
+        assert_eq!(
+            user_binding_for("portal-fanwei1").as_deref(),
+            Some(cache_id.as_str())
+        );
+        // 匿名会话（`c:` 前缀）不进用户索引。
+        let anon = sandbox_cache_id(
+            "",
+            "conv-2",
+            crate::env::provider::Backend::Envd,
+            Tier::Headless,
+            "base",
+        );
+        remember_binding("conv-2", &anon);
+        assert!(user_binding_for("anon").is_none());
+        forget_user_env("portal-fanwei1");
     }
 }

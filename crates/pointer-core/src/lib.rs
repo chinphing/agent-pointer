@@ -60,6 +60,7 @@ pub mod thinking_strategy;
 pub mod token_usage_store;
 pub mod turn_file_baseline;
 pub mod ui_locale;
+pub mod user_ctx;
 pub mod user_data_paths;
 pub mod user_tree;
 pub mod user_key;

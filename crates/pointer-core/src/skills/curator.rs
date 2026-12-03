@@ -1,8 +1,8 @@
 //! Skill library curator: auto maintenance of ~/.pointer/skills (stale markers / archive).
 
-use super::external::{pointer_home_dir, pointer_skills_dir};
+use super::external::skills_dir;
 use crate::chat_service::AppState;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,11 +41,71 @@ pub fn record_skill_usage(skill_id: &str) {
     }
 }
 
-// 宿主访问例外：技能库保洁扫描 `host::skills_root()`（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+/// 技能库保洁只在桌面端有意义（设计稿 §3D）：服务端用户看不到归档结果，而每 30
+/// 分钟为每个用户跑一次环境访问成本不低。判据用现有入口形态，不新造开关。
+fn maintenance_runs_on(entry: crate::process_entry::ProcessEntry) -> bool {
+    entry == crate::process_entry::ProcessEntry::Desktop
+}
+
+/// 一轮技能库保洁：按用户遍历，每个用户扫**自己的**技能库。
+///
+/// 服务端直接跳过（见 [`maintenance_runs_on`]）。桌面单用户下只有一个用户树，
+/// 行为与「扫进程 home」时期一致，只是根换成该用户自己的库（技能发现 / 导入用的
+/// 也是这个根）。
 pub fn run_auto_maintenance() -> Result<MaintenanceReport> {
-    let root = pointer_skills_dir()?;
-    let archive_root = root.join(".archive");
+    let entry = crate::process_entry::current();
+    if !maintenance_runs_on(entry) {
+        log::debug!(
+            "curator: entry={} 不跑技能库保洁（桌面端专属）",
+            entry.as_str()
+        );
+        return Ok(MaintenanceReport::default());
+    }
+    Ok(run_maintenance_for_users(
+        &crate::user_ctx::known_users_including_bound(),
+    ))
+}
+
+/// 对每个用户跑一轮；单个用户环境建不出来时只记日志并跳过该用户——不能中断
+/// 其余用户，也不能回落到宿主 home。
+fn run_maintenance_for_users(users: &[String]) -> MaintenanceReport {
+    let mut report = MaintenanceReport::default();
+    for uid in users {
+        match maintain_user_library(uid) {
+            Ok(user_report) => {
+                report.stale_marked.extend(user_report.stale_marked);
+                report.archived.extend(user_report.archived);
+            }
+            Err(error) => log::warn!("curator: 用户 {uid} 技能库保洁失败: {error:#}"),
+        }
+    }
+    report
+}
+
+/// 单个用户：绑定其执行环境，再扫该用户的技能库。
+fn maintain_user_library(uid: &str) -> Result<MaintenanceReport> {
+    let user = crate::user_ctx::get_or_create(uid)?;
+    if user.kind() != crate::env::EnvKind::Local {
+        // 归档是宿主侧目录搬迁；沙箱档位下 home_root 是 guest 路径，搬不动。
+        return Err(anyhow!(
+            "技能库保洁只支持本机档位（当前 {:?}）",
+            user.kind()
+        ));
+    }
+    let session = crate::env::SessionEnv::wrap(uid, "", user.io_arc())?;
+    let _identity = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+    let _env = crate::env::EnvironmentGuard::enter(session);
+    maintain_bound_user_library()
+}
+
+/// 当前绑定用户的技能库保洁：根与技能发现 / 导入同一个（`skills/user`）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // 技能库在该用户 home 树（UserCtx）下，归档是宿主侧目录搬迁。
+fn maintain_bound_user_library() -> Result<MaintenanceReport> {
+    let root = skills_dir()?;
+    let archive_root = root
+        .parent()
+        .map(|base| base.join(".archive"))
+        .ok_or_else(|| anyhow!("技能库 {} 没有父目录，无法定位归档目录", root.display()))?;
     fs::create_dir_all(&archive_root)?;
     let mut meta = load_meta()?;
     let now = now_ms();
@@ -107,8 +167,11 @@ fn is_managed_skill_dir(dir: &Path) -> bool {
     super::external::is_skill_package_dir(dir)
 }
 
+// 宿主访问例外：技能元数据落在用户 home 树（`UserCtx`）的 `.pointer` 下，与技能库同归属。
 fn meta_path() -> Result<PathBuf> {
-    Ok(pointer_home_dir()?.join(CURATOR_META_FILE))
+    let env = crate::env::current_env()
+        .ok_or_else(|| anyhow!("技能库元数据需要绑定用户环境（没有环境就不写宿主 home）"))?;
+    Ok(env.home_root().join(".pointer").join(CURATOR_META_FILE))
 }
 
 // 宿主访问例外：技能元数据文件在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
@@ -165,4 +228,146 @@ pub fn start_background_loop(state: Arc<AppState>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    // 测试代码直接建宿主临时目录（用户树 / 技能库夹具）。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
+    use super::*;
+
+    fn seed_user(uid: &str) -> (tempfile::TempDir, PathBuf) {
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("home");
+        let data = base.path().join("data");
+        let workspace = base.path().join("workspace");
+        for dir in [&home, &data, &workspace] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::create_dir_all(home.join(".pointer").join("skills").join("user")).unwrap();
+        // 登记该用户的 local 环境：`user_ctx::get_or_create` 直接命中，不碰真实用户树。
+        let _ = crate::env::session_env::remember_user_env_for_test(uid, &home, &data, &workspace);
+        (base, home)
+    }
+
+    fn write_skill(skills: &Path, id: &str) {
+        let dir = skills.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {id}\ndescription: demo\n---\n"),
+        )
+        .unwrap();
+    }
+
+    fn write_usage(home: &Path, entries: &[(&str, i64)]) {
+        let pointer = home.join(".pointer");
+        std::fs::create_dir_all(&pointer).unwrap();
+        let usage: std::collections::BTreeMap<&str, i64> = entries.iter().copied().collect();
+        let raw = serde_json::json!({ "skillUsageMs": usage });
+        std::fs::write(
+            pointer.join(CURATOR_META_FILE),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// 桌面端才跑：判据是进程入口形态（服务端用户看不到归档结果）。
+    #[test]
+    fn maintenance_is_desktop_only() {
+        use crate::process_entry::ProcessEntry;
+        assert!(maintenance_runs_on(ProcessEntry::Desktop));
+        assert!(!maintenance_runs_on(ProcessEntry::Server));
+    }
+
+    /// 每个用户扫自己的库：A 的「30 天未用」标记落在 A 的树里，B 的「90 天未用」
+    /// 归档到 B 的树里，互不串树，也不写进程 home。
+    #[test]
+    fn maintenance_runs_per_user_on_their_own_library() {
+        let stale_uid = "curator-stale-user";
+        let old_uid = "curator-archive-user";
+        let (_stale_base, stale_home) = seed_user(stale_uid);
+        let (_old_base, old_home) = seed_user(old_uid);
+        let stale_skills = stale_home.join(".pointer").join("skills").join("user");
+        let old_skills = old_home.join(".pointer").join("skills").join("user");
+        write_skill(&stale_skills, "stale-skill");
+        write_skill(&old_skills, "old-skill");
+        write_skill(&old_skills, "fresh-skill");
+        write_usage(&stale_home, &[("stale-skill", now_ms() - 40 * DAY_MS)]);
+        write_usage(
+            &old_home,
+            &[
+                ("old-skill", now_ms() - 100 * DAY_MS),
+                ("fresh-skill", now_ms()),
+            ],
+        );
+
+        let report = run_maintenance_for_users(&[stale_uid.to_string(), old_uid.to_string()]);
+        crate::user_ctx::evict(stale_uid);
+        crate::user_ctx::evict(old_uid);
+
+        assert_eq!(report.stale_marked, vec!["stale-skill".to_string()]);
+        assert_eq!(report.archived, vec!["old-skill".to_string()]);
+        assert!(
+            stale_skills.join("stale-skill").join(".pointer-stale").exists(),
+            "A 的过期技能应标记在 A 的库里"
+        );
+        assert!(
+            !old_skills.join("old-skill").exists(),
+            "B 的超期技能应被归档出 B 的库"
+        );
+        assert!(
+            old_home
+                .join(".pointer")
+                .join("skills")
+                .join(".archive")
+                .join("old-skill")
+                .exists(),
+            "归档目录在 B 自己的技能库下"
+        );
+        assert!(
+            !old_skills.join("fresh-skill").join(".pointer-stale").exists(),
+            "在用技能不应被标记"
+        );
+        assert!(
+            !stale_home
+                .join(".pointer")
+                .join("skills")
+                .join(".archive")
+                .join("old-skill")
+                .exists(),
+            "B 的归档不应落到 A 的树里"
+        );
+    }
+
+    /// 服务端（`entry=server`）不跑技能库保洁：进程 home 下的技能库一个字节都不碰。
+    ///
+    /// 用例即判据：旧实现扫的是进程 home（`~/.pointer/skills`），会在那里建
+    /// `.archive` 并写 `curator_meta.json`。
+    #[test]
+    fn server_entry_does_not_touch_the_process_home_library() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::storage::TestPointerHome::set(home.path());
+        let skills = home.path().join("skills");
+        std::fs::create_dir_all(skills.join("legacy-skill")).unwrap();
+        std::fs::write(
+            skills.join("legacy-skill").join("SKILL.md"),
+            "---\nname: legacy-skill\ndescription: demo\n---\n",
+        )
+        .unwrap();
+
+        let report = run_auto_maintenance().expect("maintenance");
+
+        assert!(report.stale_marked.is_empty() && report.archived.is_empty());
+        assert!(
+            !skills.join(".archive").exists(),
+            "服务端不应在进程 home 下建归档目录"
+        );
+        assert!(
+            !home.path().join("curator_meta.json").exists(),
+            "服务端不应写宿主技能元数据"
+        );
+    }
 }

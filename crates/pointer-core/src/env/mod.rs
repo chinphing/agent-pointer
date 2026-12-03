@@ -1628,7 +1628,7 @@ mod tests {
         ("turn_file_baseline.rs", "Environment::canonicalize", "回合文件基线的工作区规范化；阶段 3 迁 Environment", 3),
         ("ui_locale.rs", "宿主界面语言", "`defaults` 读宿主语言", 1),
         ("unix_locale.rs", "宿主区域设置", "`locale` / `defaults` 探测宿主区域设置", 2),
-        ("user_data_paths.rs", "host::user_home", "用户数据树（`{app_data}/users/{key}`）", 38),
+        ("user_data_paths.rs", "host::user_home", "用户数据树（`{app_data}/users/{key}`）；`known_users` 只读列举 `users/*` 目录", 41),
         ("user_tree.rs", "host::user_home", "用户树边界校验", 5),
         ("webhook_attachment.rs", "host::media_store", "webhook 入站附件本体", 1),
         ("workspace_read.rs", "Environment::canonicalize", "工作区路径规范化；阶段 3 迁 Environment", 2),

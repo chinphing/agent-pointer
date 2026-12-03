@@ -331,10 +331,11 @@ fn sync_global_mcp_sessions_locked(
 /// MCP watchdog 轮询间隔（毫秒）。
 const MCP_WATCHDOG_INTERVAL_MS: u64 = 2_000;
 
-/// MCP watchdog 单轮：对已启用且声明了 MCP server 的插件，若会话不存在或
-/// 全部进程已退出，则（受指数退避约束）重建会话：关旧进程 → 注销 MCP 工具
-/// （保留 sidecar 工具）→ 重新启动 + 注册。连续失败达上限进入 degraded。
-/// P2b：同样处理全局（非插件）MCP 会话（key = `__global__`）。
+/// MCP watchdog 单轮，分两段（设计稿 §3D）：
+///
+/// 1. **插件段**——插件声明的 MCP server 是用户树资源，按用户逐个绑定环境后重启；
+/// 2. **全局段**——`__global__` 是进程级配置，不需要身份，保持原样。
+///
 /// pub(crate)：供 e2e 测试手动驱动一轮。
 pub(crate) fn mcp_watchdog_cycle(
     tools: &crate::tools::ToolRegistry,
@@ -342,12 +343,63 @@ pub(crate) fn mcp_watchdog_cycle(
     sessions: &crate::plugins::mcp::McpSessionManager,
     global_mcp: &RwLock<GlobalMcpConfig>,
 ) {
-    use crate::plugins::mcp::GLOBAL_MCP_KEY;
-    use crate::plugins::registry::PluginStatus;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    restart_plugin_mcp_sessions(tools, plugins, sessions, now_ms);
+    restart_global_mcp_session(tools, sessions, global_mcp, now_ms);
+}
+
+/// 插件段：对每个已知用户绑定其执行环境，再跑一次「已启用插件的 MCP 会话」检查。
+///
+/// 用户来源见 [`crate::user_ctx::known_users_including_bound`]（磁盘已知用户 +
+/// 当前线程已绑定的用户）。单个用户环境建不出来（容器档位下沙箱没起）时只记日志
+/// 并跳过该用户——不能让整个循环 panic 或中断，也不能回落到宿主环境。
+fn restart_plugin_mcp_sessions(
+    tools: &crate::tools::ToolRegistry,
+    plugins: &crate::plugins::registry::PluginRegistry,
+    sessions: &crate::plugins::mcp::McpSessionManager,
+    now_ms: u64,
+) {
+    for uid in crate::user_ctx::known_users_including_bound() {
+        // 已绑定的同一用户沿用它（设置页 / 回合内 / 测试驱动），不再建第二份环境。
+        let bound = crate::env::current_session()
+            .filter(|session| crate::env::session_env::session_env_matches_user(session, &uid));
+        let session = match bound {
+            Some(session) => session,
+            None => match crate::user_ctx::get_or_create(&uid) {
+                Ok(user) => match crate::env::SessionEnv::wrap(&uid, "", user.io_arc()) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        log::warn!("mcp watchdog: 用户 {uid} 的环境不可绑定: {error:#}");
+                        continue;
+                    }
+                },
+                // 每 2 秒一轮，失败用户（容器档位没有运行中的沙箱）只记 debug，避免刷屏。
+                Err(error) => {
+                    log::debug!("mcp watchdog: 跳过用户 {uid}（没有可用的执行环境）: {error:#}");
+                    continue;
+                }
+            },
+        };
+        let _identity = crate::session_user_env::SessionUserIdGuard::enter(uid.clone());
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        restart_plugin_mcp_sessions_for_current_user(tools, plugins, sessions, now_ms);
+    }
+}
+
+/// 对**当前绑定用户**的已启用插件做一轮 MCP 会话检查。
+///
+/// 会话不存在或全部进程已退出时（受指数退避约束）重建：关旧进程 → 注销 MCP 工具
+/// （保留 sidecar 工具）→ 重新启动 + 注册。连续失败达上限进入 degraded。
+fn restart_plugin_mcp_sessions_for_current_user(
+    tools: &crate::tools::ToolRegistry,
+    plugins: &crate::plugins::registry::PluginRegistry,
+    sessions: &crate::plugins::mcp::McpSessionManager,
+    now_ms: u64,
+) {
+    use crate::plugins::registry::PluginStatus;
     for record in plugins.list() {
         if record.status != PluginStatus::Enabled {
             continue;
@@ -384,10 +436,19 @@ pub(crate) fn mcp_watchdog_cycle(
             }
         }
     }
+}
 
-    // P2b：全局（非插件）MCP。写锁贯穿 检查→重建→注册 全程，与
-    // `reload_global_mcp` 互斥；否则并发 reload 会在本循环装配途中
-    // （或反之）注销工具/关闭会话，造成工具短暂丢失的竞态。
+/// 全局段（进程级，不需要身份）：`__global__` 会话的检查与重建。
+///
+/// 写锁贯穿 检查→重建→注册 全程，与 `reload_global_mcp` 互斥；否则并发 reload
+/// 会在本循环装配途中（或反之）注销工具/关闭会话，造成工具短暂丢失的竞态。
+fn restart_global_mcp_session(
+    tools: &crate::tools::ToolRegistry,
+    sessions: &crate::plugins::mcp::McpSessionManager,
+    global_mcp: &RwLock<GlobalMcpConfig>,
+    now_ms: u64,
+) {
+    use crate::plugins::mcp::GLOBAL_MCP_KEY;
     let cfg = global_mcp.write();
     if cfg.decls.is_empty() {
         return;

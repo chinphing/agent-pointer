@@ -1009,3 +1009,93 @@ fn workspace_level_plugin_auth_does_not_leak_to_user_level() {
         .plugins
         .contains_key(&ws_dir.to_string_lossy().to_string()));
 }
+
+/// 后台循环的真实形态：**线程上没有绑定**，只有磁盘上的用户树。
+///
+/// 插件段的用户来源必须是「已知用户树」（设计稿 §3D）。旧实现直接
+/// `plugins.list()`，无绑定 → 空列表 → 每轮静默跳过，掉线的插件 MCP 永不重启。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // 用例全程持有 app data 覆盖锁（进程全局），否则并行测试会改写同一目录。
+async fn watchdog_restarts_plugin_mcp_from_disk_user_tree_without_binding() {
+    // 插件 MCP 要在会话沙箱里真跑脚本，沙箱不可用时跳过。
+    if crate::env::skip_test_without_sandbox(
+        "watchdog_restarts_plugin_mcp_from_disk_user_tree_without_binding",
+    ) {
+        return;
+    }
+    let _lock = crate::storage::test_app_data_dir_lock();
+    let data = tempfile::tempdir().unwrap();
+    crate::storage::set_test_app_data_dir(data.path().to_path_buf());
+    let pointer_home = tempfile::tempdir().unwrap();
+    let _home = crate::storage::TestPointerHome::set(pointer_home.path());
+
+    // 磁盘用户树：`{app_data}/users/{user_key}/{home,data}`。
+    // 用 `LOCAL_USER_ID`：`plugin_enable` 的身份入口就是它（`owner_user_id`）。
+    let uid = crate::platform_auth::LOCAL_USER_ID;
+    let key = crate::user_key::user_key(uid);
+    let user_home = data.path().join("users").join(&key).join("home");
+    let user_data = data.path().join("users").join(&key).join("data");
+    let workspace = user_data.join("workspaces").join("default");
+    for dir in [&user_home, &user_data, &workspace] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let plugins_root = user_home.join(".pointer").join("plugins").join("user");
+    fs::create_dir_all(&plugins_root).unwrap();
+    let _dir = write_full_plugin(&plugins_root, "com.example.e2e");
+    // 登记这棵树的 local 环境：解绑后 `user_ctx::get_or_create` 仍解析回同一棵树。
+    let _ = crate::env::session_env::remember_user_env_for_test(
+        uid,
+        &user_home,
+        &user_data,
+        &workspace,
+    );
+
+    let state = Arc::new(AppState::new());
+    // 有身份入口（设置页 / 登录）：插件扫描 + 启用 + MCP 会话都在这里建立。
+    {
+        let _bound = crate::test_support::bind_user_home(uid, &user_home);
+        state.plugins.scan().expect("plugin scan");
+        state.plugin_enable("com.example.e2e").unwrap();
+    }
+    assert!(state.mcp_sessions.has_session("com.example.e2e"));
+
+    // 触发崩溃：脚本收到含 "crash" 的调用后退出（stdout EOF → alive=false）。
+    let _ = state.tools.invoke(
+        &crate::tools::context::ToolContext::local_default(),
+        "mcp_echo",
+        serde_json::json!({ "crash": true }),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.mcp_sessions.any_alive("com.example.e2e") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "MCP server 未在预期时间内标记崩溃"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // 后台循环形态：没有绑定，只有磁盘用户树。
+    assert!(
+        crate::env::current_env().is_none(),
+        "夹具应已解绑（否则测不到后台循环）"
+    );
+    crate::chat_service::app_state::mcp_watchdog_cycle(
+        &state.tools,
+        &state.plugins,
+        &state.mcp_sessions,
+        &state.global_mcp,
+    );
+    assert!(
+        state.mcp_sessions.any_alive("com.example.e2e"),
+        "watchdog 应按磁盘用户树取到插件并重启 MCP"
+    );
+    assert!(
+        state.tools.get_def("mcp_echo").is_some(),
+        "重启后 MCP 工具应重新注册"
+    );
+
+    // 清理：关会话 + 摘用户上下文 + 撤销 app data 覆盖。
+    state.mcp_sessions.shutdown_plugin("com.example.e2e");
+    crate::user_ctx::evict(uid);
+    crate::storage::clear_test_app_data_dir();
+}

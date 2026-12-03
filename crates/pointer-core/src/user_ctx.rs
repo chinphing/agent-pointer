@@ -221,6 +221,32 @@ pub fn evict(user_id: &str) {
     }
 }
 
+/// 后台循环要遍历的用户：磁盘上的已知用户树 + 当前线程已绑定的用户。
+///
+/// 后台循环（MCP watchdog 的插件段 / 技能库 curator）没有绑定，只能看磁盘
+/// （[`crate::user_data_paths::known_users`]）；直接驱动一轮的调用方（e2e / 运维
+/// 脚本）可能已经绑定了某个用户，这一轮就一并算上，避免「有绑定反而漏掉」。
+///
+/// 两者都是 `user_key` 形态，交给 [`get_or_create`] 会解析回同一棵树。只读列举，
+/// 不是用户注册表。
+pub fn known_users_including_bound() -> Vec<String> {
+    let mut ids = match crate::user_data_paths::known_users() {
+        Ok(users) => users,
+        Err(error) => {
+            log::warn!("user ctx: 列举已知用户失败: {error:#}");
+            Vec::new()
+        }
+    };
+    if let Some(session) = crate::env::current_session() {
+        if let Some(key) = session.scope().id.strip_prefix("u:") {
+            if !ids.iter().any(|id| id == key) {
+                ids.push(key.to_string());
+            }
+        }
+    }
+    ids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +344,42 @@ mod tests {
         let rebuilt = get_or_create_with(uid, |_| Ok(env.clone())).expect("rebuilt ctx");
         assert!(!Arc::ptr_eq(&first, &rebuilt), "evict 之后必须是新的 ctx");
         evict(uid);
+    }
+
+    /// 后台循环要遍历的用户 = 磁盘已知用户 + 当前绑定的用户（去重）。
+    ///
+    /// 只读列举：`anon` / 隐藏目录不算用户，绑定的人也不重复算两次。
+    #[test]
+    fn known_users_including_bound_reads_disk_and_bound_identity() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let data = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(data.path().to_path_buf());
+        let users = data.path().join("users");
+        for name in ["alice", "bob", "anon", ".hidden"] {
+            std::fs::create_dir_all(users.join(name)).unwrap();
+        }
+        let on_disk = known_users_including_bound();
+
+        // 绑定磁盘上已有的用户：不重复算一次。
+        let home = tempfile::tempdir().unwrap();
+        let (env, user) = crate::test_support::bind_user_home("alice", home.path());
+        let bound_existing = known_users_including_bound();
+        drop((env, user));
+
+        // 绑定磁盘上还没有的用户：也要算上（直接驱动一轮的调用方）。
+        let home2 = tempfile::tempdir().unwrap();
+        let (env2, user2) = crate::test_support::bind_user_home("carol", home2.path());
+        let bound_new = known_users_including_bound();
+        drop((env2, user2));
+        crate::storage::clear_test_app_data_dir();
+
+        assert_eq!(on_disk, vec!["alice".to_string(), "bob".to_string()]);
+        assert_eq!(bound_existing, vec!["alice".to_string(), "bob".to_string()]);
+        assert!(bound_new.contains(&"carol".to_string()));
+        assert_eq!(
+            bound_new.iter().filter(|id| *id == "alice").count(),
+            1,
+            "磁盘已列出的用户不应重复"
+        );
     }
 }

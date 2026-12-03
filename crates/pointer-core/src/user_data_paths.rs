@@ -82,6 +82,40 @@ pub fn users_root_under(base: &Path) -> PathBuf {
     base.join("users")
 }
 
+/// 已知用户：`{app_data}/users/*` 下的目录名（`user_key` 形态）。
+///
+/// 后台循环（MCP watchdog 的插件段 / 技能库 curator）没有会话上下文，但需要按用户
+/// 遍历，所以只能从磁盘上看「有哪些用户树」。目录名就是 [`crate::user_key::user_key`]
+/// 的结果，而它对 key 形态的输入幂等，因此把它当会话用户 id 交给
+/// [`crate::user_ctx::get_or_create`] 会解析回同一棵树（同 home / data / scope）。
+///
+/// 只读：不建目录、不写任何登记表。`anon` 是匿名会话的共享桶（其下还有会话层），
+/// 不属于任何登录用户，跳过。
+pub fn known_users() -> Result<Vec<String>> {
+    let root = users_root()?;
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut users = Vec::new();
+    for entry in std::fs::read_dir(&root).with_context(|| format!("read {}", root.display()))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name == crate::user_key::ANON_USER_KEY || name.starts_with('.') {
+            continue;
+        }
+        users.push(name.to_string());
+    }
+    users.sort();
+    users.dedup();
+    Ok(users)
+}
+
 /// Host directory for one identity: `{users}/{user_key}` or `{users}/anon/{conversation}`.
 pub fn user_tree_dir(
     users_root: &Path,

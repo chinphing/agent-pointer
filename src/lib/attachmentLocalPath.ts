@@ -2,21 +2,6 @@ import type { RenderableAttachment } from './messageNormalizer'
 import { getChatMediaLocalPath } from './tauri'
 import { isTauriRuntime } from './runtime'
 
-/**
- * 容器档位里 agent 看到的挂载点（guest 坐标），宿主上没有这些目录。
- *
- * 来源：`crates/pointer-core/src/env/mounts.rs` 的 `GUEST_DATA`（`/data`）与
- * `GUEST_HOME`（`/home/pointer`）。附件里出现这两个前缀时是**容器内**坐标，
- * 本机打不开、也定位不到，不能当本机路径用。
- */
-const GUEST_CONTAINER_ROOTS = ['/data', '/home/pointer'] as const
-
-/** 是否是容器内挂载点路径（guest 坐标，不是本机路径）。 */
-export function isGuestContainerPath(path: string): boolean {
-  const t = path.trim()
-  return GUEST_CONTAINER_ROOTS.some(root => t === root || t.startsWith(`${root}/`))
-}
-
 export function isUserFilesystemPath(path: string): boolean {
   const t = path.trim()
   if (t === '~' || t.startsWith('~/') || t.startsWith('~\\')) return true
@@ -27,13 +12,12 @@ export function isUserFilesystemPath(path: string): boolean {
 /**
  * 桌面端能当「本机路径」用的绝对路径。
  *
- * 容器档位的 guest 坐标（`/data/...`、`/home/pointer/...`）在这台机器上不存在，
- * 直接算「没有本机路径」，让调用方走会话侧解析，而不是点了才报错。
+ * 只判断「是不是绝对路径」：这个字段由后端给，后端只在**宿主档位**（`EnvKind::Local`）
+ * 才填 `localAbsPath`；容器档位下它一定是空的。前端不再自己按 `/data`、
+ * `/home/pointer` 这些前缀猜环境——那套前缀表已经删掉，判定只有一处。
  */
 export function isLocalAbsPath(path: string): boolean {
-  if (!isUserFilesystemPath(path)) return false
-  if (isTauriRuntime() && isGuestContainerPath(path)) return false
-  return true
+  return isUserFilesystemPath(path)
 }
 
 /** Resolve a chat attachment to an absolute on-disk path (desktop only). */

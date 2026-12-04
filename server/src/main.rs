@@ -1708,7 +1708,7 @@ async fn preview_chat_media(
 ) -> Result<Json<ChatMediaPreview>, ApiError> {
     require_platform_access(&state)?;
     require_media_rel_access(&state, &q.storage_rel_path)?;
-    let env = media_ref_env(&state, q.conversation_id.as_deref())?;
+    let env = chat_media_env(&state, q.conversation_id.as_deref())?;
     let storage_rel_path = q.storage_rel_path.clone();
     // 归属已由 `require_media_rel_access` 判过；守卫要求显式操作者，带进阻塞闭包。
     let media_actor = platform_session_user_id(&state);
@@ -1718,7 +1718,7 @@ async fn preview_chat_media(
         pointer_core::media::read_chat_media_preview_in_env(
             Some(actor.as_str()),
             &storage_rel_path,
-            env,
+            &env,
         )
     })
     .await
@@ -1754,6 +1754,33 @@ fn media_ref_env(
     // 会话 id 是客户端可传的：先确认归属，否则普通用户能拿别人的 id 读别人的沙箱。
     require_conversation_access(state, id)?;
     Ok(pointer_core::env::session_env::env_for_conversation(id))
+}
+
+/// 聊天附件请求的执行环境：**必填**，既不按路径猜、也不回落宿主。
+///
+/// - 带会话 → 该会话已建好的环境（[`media_ref_env`]，只取不建沙箱）；
+/// - 不带会话（或会话还没跑过回合、沙箱已被空闲淘汰）→ 该用户**数据卷的宿主视图**
+///   （[`pointer_core::env::session_env::user_host_view_env`]）。附件本来就在这个
+///   用户的卷里，docker / desktop 档位下 guest `/home` / `/data` 就是这两棵宿主目录
+///   的挂载源，宿主视图读的是同一份字节；它只挂该用户 home / data 两棵树，不整机直通。
+///   这里**不能**用 `user_ctx::get_or_create`：容器档位下它走 `ensure_user_env`
+///   （不建容器），会话没跑过回合 / 容器被淘汰时直接报「还没有已创建的沙箱」，
+///   附件预览就整片 500 了；而为了读一张图去建容器是 GET 不该有的副作用。
+/// - 解析不出来 → 明确报错。回落宿主（整机直通）只会让「容器里才有的路径」在宿主上
+///   读成「文件不存在」，错误方向完全错。
+fn chat_media_env(
+    state: &ServerState,
+    conversation_id: Option<&str>,
+) -> Result<std::sync::Arc<dyn pointer_core::env::Environment>, ApiError> {
+    if let Some(env) = media_ref_env(state, conversation_id)? {
+        return Ok(env);
+    }
+    let user_id = platform_session_user_id(state);
+    pointer_core::env::session_env::user_host_view_env(&user_id).map_err(|error| {
+        ApiError(anyhow::anyhow!(
+            "聊天附件缺少可用的执行环境（user={user_id}）：{error:#}"
+        ))
+    })
 }
 
 async fn preview_media_ref(
@@ -1948,7 +1975,7 @@ async fn download_chat_media(
 ) -> Result<Response, ApiError> {
     require_platform_access(&state)?;
     require_media_rel_access(&state, &q.storage_rel_path)?;
-    let env = media_ref_env(&state, q.conversation_id.as_deref())?;
+    let env = chat_media_env(&state, q.conversation_id.as_deref())?;
     let storage_rel_path = q.storage_rel_path.clone();
     let media_actor = platform_session_user_id(&state);
     let actor = media_actor.clone();
@@ -1957,7 +1984,7 @@ async fn download_chat_media(
         pointer_core::media::chat_media_body_in_env(
             Some(actor.as_str()),
             &storage_rel_path,
-            env.as_deref(),
+            env.as_ref(),
             pointer_core::media::MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
         )
     })
@@ -1986,7 +2013,7 @@ async fn stream_chat_media(
 ) -> Result<Response, ApiError> {
     require_platform_access(&state)?;
     require_media_rel_access(&state, &q.storage_rel_path)?;
-    let env = media_ref_env(&state, q.conversation_id.as_deref())?;
+    let env = chat_media_env(&state, q.conversation_id.as_deref())?;
     let storage_rel_path = q.storage_rel_path.clone();
     let media_actor = platform_session_user_id(&state);
     let actor = media_actor.clone();
@@ -1995,7 +2022,7 @@ async fn stream_chat_media(
         pointer_core::media::chat_media_body_in_env(
             Some(actor.as_str()),
             &storage_rel_path,
-            env.as_deref(),
+            env.as_ref(),
             pointer_core::media::MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
         )
     })
@@ -2887,6 +2914,30 @@ mod conversation_access_tests {
         let err = media_segment_decision("user-a/conv-1/a.png", Some("user-a"), "user-b", false)
             .expect_err("cross-user media read must be rejected");
         assert_eq!(status_of(err), StatusCode::FORBIDDEN);
+    }
+
+    /// 附件 GET 的回落必须是「该用户数据卷的宿主视图」。
+    ///
+    /// 回归背景：曾回落 `user_ctx::get_or_create`，容器档位下它走 `ensure_user_env`
+    /// （不建容器），会话没跑过回合 / 沙箱被空闲淘汰时直接报「还没有已创建的沙箱」，
+    /// 附件预览 / 下载 / 流播整片 500。这里锁住回落形态，防止再改回去。
+    #[test]
+    fn chat_media_env_falls_back_to_the_user_volume_host_view() {
+        let source = include_str!("main.rs");
+        let start = source
+            .find("fn chat_media_env(")
+            .expect("chat_media_env 不在 main.rs 里了");
+        let body = &source[start..];
+        let end = body.find("\n}\n").map(|end| end + 3).unwrap_or(body.len());
+        let body = &body[..end];
+        assert!(
+            body.contains("user_host_view_env("),
+            "回落必须是用户数据卷的宿主视图（只挂该用户 home / data）"
+        );
+        assert!(
+            !body.contains("get_or_create"),
+            "回落不能建环境：容器档位下 `get_or_create` 报「还没有已创建的沙箱」→ 500"
+        );
     }
 
     #[test]

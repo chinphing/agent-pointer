@@ -308,6 +308,40 @@ pub(crate) fn ensure_user_env_for_warm(user_id: &str) -> Result<Arc<dyn Environm
     ensure_user_env_impl(user_id, true)
 }
 
+/// 该用户数据卷的**宿主视图**：`home` / `data` 两棵树在宿主上的 `LocalEnv`。
+///
+/// 只给**只读**入口用（聊天附件预览 / 下载 / 流播）：会话没有沙箱时，文件本来就在
+/// 该用户的卷里。docker / desktop 档位下 guest `/home`、`/data` 就是这两棵宿主目录的
+/// bind mount 源（[`MountPlan::for_session_with_options`]），所以宿主视图读到的是
+/// **同一份字节**；远端 envd 档位没有这层同源关系，回落只会得到「文件不存在」——
+/// 那也比拿宿主同名文件冒充、或者为一次 GET 去建沙箱要好。
+///
+/// 三条边界，缺一条就会变成另一个东西：
+///
+/// - **不建容器**：一次 GET 不该有 `docker run` 这种副作用。要建容器的只有登录预热
+///   （[`ensure_user_env_for_warm`]）；[`ensure_user_env`] 在容器档位下会直接报
+///   「还没有已创建的沙箱」，所以不能拿它当只读回落。
+/// - **不是整机直通**：[`crate::env::LocalEnv::for_user`] 只挂该用户的 home / data
+///   （外加该用户 `data/workspaces`），不是 [`crate::env::LocalEnv::new`] 的恒等映射。
+/// - **不越权**：`home_root` / `data_root` 只指向这个 `user_id` 的树，不是别人的；
+///   路径归属仍由原有两层判——rel 自带的会话段 / 显式 actor（`media_abs_path`），
+///   以及入口层的 `require_media_rel_access`（跨用户 403）。这份视图不放大任何一层。
+pub fn user_host_view_env(user_id: &str) -> Result<Arc<dyn Environment>> {
+    let uid = user_id.trim();
+    if uid.is_empty() {
+        anyhow::bail!("无法确定用户（空用户 id）的数据卷宿主视图");
+    }
+    let layout = crate::user_data_paths::ensure_user_layout(uid, "")?;
+    let workspace = layout.data.join("workspaces");
+    std::fs::create_dir_all(&workspace)
+        .with_context(|| format!("create workspace {}", workspace.display()))?;
+    Ok(Arc::new(crate::env::LocalEnv::for_user(
+        layout.home,
+        layout.data,
+        workspace,
+    )))
+}
+
 fn ensure_user_env_impl(
     user_id: &str,
     allow_container_create: bool,
@@ -2788,6 +2822,10 @@ mod tests {
 
     #[test]
     fn panel_request_ignores_leaked_thread_local() {
+        // admin 面板切回宿主要建该用户的 home / data 树，落在**进程级** app data 根上；
+        // 同模块里凡是覆盖 app data 根的用例都拿这把锁，这里不拿就会撞上「临时根被删」，
+        // `create_dir_all` 报 `File exists`。锁只串行化，不改这条用例的语义。
+        let _app_lock = crate::storage::test_app_data_dir_lock();
         let cfg = sandbox_deployment_cfg();
         let dir = tempfile::tempdir().unwrap();
         let conv = format!("conv-panel-leak-{}", std::process::id());
@@ -3107,5 +3145,88 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "第二次不能再建容器");
         assert!(Arc::ptr_eq(&first, &second), "同一用户复用同一个环境");
         forget_user_env(&key);
+    }
+
+    /// 会话没有沙箱时（首回合没跑过 / 容器被空闲淘汰）附件仍要能读：
+    /// 回落的是**该用户数据卷的宿主视图**——不建容器、不整机直通、不跨用户。
+    ///
+    /// 回归背景：附件 GET 曾回落 `user_ctx::get_or_create`，容器档位下它走
+    /// `ensure_user_env`（不建容器），沙箱被空闲淘汰后直接报「还没有已创建的沙箱」，
+    /// 预览 / 下载 / 流播整片 500。
+    #[test]
+    fn user_host_view_reads_own_volume_without_a_sandbox() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let owner = "portal:fanwei1";
+        let other = "portal:admin";
+        let conv = "conv-host-view-own";
+        crate::user_storage::ensure_conversation_session_user(conv, owner).expect("conv owner");
+
+        // 走真实保存路径：附件落在该用户 data 卷的 `attachments/{conv}/` 下。
+        let rel = crate::media::save_attachment_bytes(conv, "", b"fanwei1-bytes", "fw.txt")
+            .expect("save attachment");
+        assert!(rel.starts_with("data:attachments/"), "{rel}");
+
+        // 没有沙箱，只有该用户 home / data 的宿主视图。
+        let env = user_host_view_env(owner).expect("host view");
+        assert_eq!(env.kind(), crate::env::EnvKind::Local);
+        assert!(
+            !env.path_map().is_host_passthrough(),
+            "宿主视图不是整机直通（只挂该用户两棵树）"
+        );
+        let users = crate::user_data_paths::users_root().expect("users root");
+        let expected_data = crate::user_data_paths::user_data_host(&users, owner, "")
+            .expect("owner data")
+            .canonicalize()
+            .expect("canonical data root");
+        assert_eq!(
+            env.data_root(),
+            expected_data,
+            "data_root 只指向该用户的数据卷"
+        );
+        assert!(
+            env.workspace_root().starts_with(&expected_data),
+            "工作区落在该用户 data 下: {}",
+            env.workspace_root().display()
+        );
+
+        // 读自己卷里的附件：字节一致（不经过任何容器）。
+        let preview = crate::media::read_chat_media_preview_in_env(Some(owner), &rel, &env)
+            .expect("own attachment readable without a sandbox");
+        assert!(
+            preview.file_name.ends_with("_fw.txt"),
+            "unexpected file name: {}",
+            preview.file_name
+        );
+        let bytes = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(&preview.data_base64)
+                .expect("decode preview")
+        };
+        assert_eq!(bytes, b"fanwei1-bytes");
+
+        // 别的用户拿到的宿主视图只指向自己的卷：同一份宿主文件读不到，
+        // 因为无会话段的用户路径按 actor 解析，只会落在 actor 自己的树里。
+        // （附件形状 `data:attachments/{conv}/…` 的归属由入口层
+        // `require_media_rel_access` 判——跨用户 403，见 server 的
+        // `user_volume_media_is_owned_by_the_conversation_owner`；这里不重复造那层。）
+        let other_env = user_host_view_env(other).expect("other host view");
+        assert_ne!(other_env.data_root(), env.data_root());
+        let secret = crate::user_data_paths::memories_host_dir(owner, "")
+            .expect("owner memories dir")
+            .join("secret.md");
+        std::fs::write(&secret, b"owner-secret").expect("write secret");
+        crate::media::read_chat_media_preview_in_env(Some(owner), "data:memories/secret.md", &env)
+            .expect("owner reads own data file");
+        let error = crate::media::read_chat_media_preview_in_env(
+            Some(other),
+            "data:memories/secret.md",
+            &other_env,
+        )
+        .expect_err("另一个用户的宿主视图读不到别人的卷");
+        assert!(
+            !format!("{error:#}").contains("owner-secret"),
+            "错误里不能带出别人的内容: {error:#}"
+        );
     }
 }

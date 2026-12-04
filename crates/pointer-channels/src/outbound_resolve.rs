@@ -199,10 +199,13 @@ trait OutboundMediaIo {
     fn read(&self, path: &Path) -> Result<Vec<u8>>;
 }
 
-/// 生产实现：绑定了会话环境就走会话环境，没有会话时退回宿主文件系统。
+/// 生产实现：**按环境档位**选读取面，不按路径长相猜。
 ///
 /// 容器档位下 [`resolve_local_media_path`] 交回的是**环境内**路径（`/data/...`），
-/// 宿主 `std::fs` 读不到；Local 档位的环境就是宿主（passthrough），两条路径等价。
+/// 宿主 `std::fs` 读不到，只能走会话环境；Local 档位（宿主直跑 / 用户树）才是宿主读。
+///
+/// 两条路径**不互相回落**：沙箱里读不到就报错，绝不拿同一个路径去问宿主——
+/// 那会把「容器里没有」伪装成「宿主上也没有」，或者更糟：读到宿主上一个同名文件。
 struct SessionOrHostIo {
     env: Option<Arc<dyn Environment>>,
 }
@@ -215,31 +218,30 @@ impl SessionOrHostIo {
                 .filter(|env| !env.is_denied()),
         }
     }
+
+    /// 需要经环境读写的那份（非 Local 档位）。
+    fn sandbox(&self) -> Option<&dyn Environment> {
+        self.env
+            .as_deref()
+            .filter(|env| env.kind() != pointer_core::env::EnvKind::Local)
+    }
 }
 
 impl OutboundMediaIo for SessionOrHostIo {
     fn is_dir(&self, path: &Path) -> bool {
-        if let Some(env) = self.env.as_deref() {
-            if let Ok(meta) = env.metadata(path) {
-                return meta.is_dir;
-            }
+        match self.sandbox() {
+            Some(env) => env.metadata(path).map(|meta| meta.is_dir).unwrap_or(false),
+            None => path.is_dir(),
         }
-        path.is_dir()
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>> {
-        if let Some(env) = self.env.as_deref() {
-            match env.read_file(path) {
-                Ok(bytes) => return Ok(bytes),
-                // 会话环境里没有这个路径（例如宿主 app data 文件没映射进容器）时
-                // 退回宿主；Local 档位的环境就是宿主，不会走到这条分支。
-                Err(error) => log::debug!(
-                    "outbound media: session env read failed for {} ({error:#}); falling back to host fs",
-                    path.display()
-                ),
-            }
+        match self.sandbox() {
+            Some(env) => env.read_file(path).with_context(|| {
+                format!("read outbound media from environment {}", path.display())
+            }),
+            None => Ok(std::fs::read(path)?),
         }
-        Ok(std::fs::read(path)?)
     }
 }
 
@@ -271,8 +273,9 @@ fn resolve_outbound_target(raw: &str) -> Result<(String, PathBuf)> {
 
 /// 读取已解析的出站文件：目录检查、可投递性、字节、MIME。
 ///
-/// 字节来源由 `io` 决定（会话环境优先 / 宿主兜底）——`path` 可能是 guest 坐标，
-/// 直接 `std::fs::read` 在容器档位必然失败。
+/// 字节来源由 `io` 按**环境档位**决定（Local → 宿主 fs；沙箱 → 会话环境），
+/// 两条路径互不回落——`path` 可能是 guest 坐标，直接 `std::fs::read` 在容器档位
+/// 必然失败，而拿宿主上的同名文件顶上则是更严重的错误。
 fn read_outbound_target(
     io: &dyn OutboundMediaIo,
     rel: &str,
@@ -574,7 +577,7 @@ mod tests {
         assert!(err.to_string().contains("is a directory"), "{err}");
     }
 
-    /// 没有会话（Local 档位 / 发送侧没有上下文）时退回宿主文件系统。
+    /// 没有会话（Local 档位 / 发送侧没有上下文）时读宿主文件系统。
     #[test]
     fn host_fallback_reads_local_file_without_session() {
         let io = SessionOrHostIo::for_current_session();
@@ -591,6 +594,56 @@ mod tests {
             .expect("host media prepares");
         assert_eq!(prepared.bytes, b"host-bytes");
         assert_eq!(prepared.file_name, "report.pdf");
+    }
+
+    /// 沙箱档位读不到就报错，**不回落宿主**：宿主上的同名文件不能顶替。
+    #[test]
+    fn sandbox_read_failure_does_not_fall_back_to_host() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let decoy = tmp.path().join("clip.mp4");
+        fs::write(&decoy, b"host-decoy").unwrap();
+
+        // 非 Local 档位的数据面：这里借 `effective_env()`（线程上没有绑定时是
+        // 「拒绝一切 IO」的 Headless 占位）当沙箱，验证读取面的**选择**。
+        let io = SessionOrHostIo {
+            env: Some(pointer_core::env::effective_env()),
+        };
+        assert!(
+            io.sandbox().is_some(),
+            "非 Local 档位必须走环境，不能按路径长相退回宿主"
+        );
+        let err = io
+            .read(&decoy)
+            .expect_err("sandbox read must not hit host fs");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("read outbound media from environment"),
+            "unexpected error: {message}"
+        );
+    }
+
+    /// Local 档位（用户树）仍然读宿主：路径就是本机路径。
+    #[test]
+    fn local_session_reads_host_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("clip.mp4");
+        fs::write(&file, b"host-bytes").unwrap();
+        let session = pointer_core::env::SessionEnv::open_roots(
+            "outbound-local",
+            tmp.path(),
+            tmp.path().join("data"),
+            tmp.path(),
+        )
+        .expect("local session");
+        let _guard = pointer_core::env::EnvironmentGuard::enter(session);
+
+        let io = SessionOrHostIo::for_current_session();
+        assert!(
+            io.sandbox().is_none(),
+            "Local 档位不该走环境读取面（宿主就是环境）"
+        );
+        assert!(!io.is_dir(&file));
+        assert_eq!(io.read(&file).expect("host read"), b"host-bytes");
     }
 
     #[test]

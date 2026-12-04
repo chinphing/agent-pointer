@@ -1293,6 +1293,99 @@ mod tests {
         SessionEnv::open_roots("test", dir, dir, dir).expect("session")
     }
 
+    /// 生产环境实现的档位不变量：**非 Local 档位不得配整机直通**。
+    ///
+    /// 媒体（`read_chat_media_preview_in_env` / `chat_media_body_in_env`）与出站
+    /// （`SessionOrHostIo`）现在按 `kind()` 选读取面，不看路径长相。一旦有人给沙箱
+    /// （docker / envd / desktop）配上 `PathMap::identity()`，这两层就会拿 guest
+    /// 坐标去问宿主——读到宿主上的同名文件，或者把「容器里没有」说成「文件不存在」。
+    /// 这条用例把生产实现逐类过一遍，配错立刻红。
+    ///
+    /// 两处**刻意**的例外，也在这里锁住：
+    ///
+    /// - `LocalEnv::for_user`（Local 档位的用户树）不是直通：它只挂该用户的
+    ///   home / data。所以「Local ⟺ 直通」并不成立，别为了对称把用户树改成整机视图。
+    /// - [`DeniedEnv`]（环境没绑定）是 `Headless` + 恒等映射，但它拒绝一切 IO，
+    ///   不是「沙箱配了直通」——用 `is_denied()` 区分，不要比 `kind()`。
+    #[test]
+    fn host_passthrough_only_in_local_kind() {
+        use super::envd_backed::{EnvdBackedEnv, SandboxControl};
+        use super::envd_env::{EnvdEnv, EnvdEnvSpec};
+
+        struct NoopControl;
+        impl SandboxControl for NoopControl {
+            fn destroy(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        fn sandbox_dataplane(
+            tmp: &Path,
+            kind: EnvKind,
+            capabilities: Capabilities,
+        ) -> EnvdEnv {
+            EnvdEnv::stub_for_tests(EnvdEnvSpec {
+                envd_url: "http://127.0.0.1:9".into(),
+                workspace_root: PathBuf::from(super::mounts::GUEST_WORKSPACES_ROOT),
+                skills_root: PathBuf::from("/home/pointer/.pointer/skills"),
+                home_root: PathBuf::from(super::mounts::GUEST_HOME),
+                data_root: PathBuf::from(super::mounts::GUEST_DATA),
+                path_map: PathMap::new(vec![Mount::new(tmp, super::mounts::GUEST_DATA, false)]),
+                kind,
+                capabilities,
+                enforce_guest_map: true,
+                guest_os_hint: Some("Linux"),
+                default_env: std::collections::BTreeMap::new(),
+            })
+        }
+
+        let tmp = tempfile::tempdir().expect("tmp");
+
+        // 1. 宿主直跑：整机恒等映射，Local 档位。
+        let host = LocalEnv::new(tmp.path());
+        assert_eq!(host.kind(), EnvKind::Local);
+        assert!(host.path_map().is_host_passthrough());
+
+        // 2. Local 档位的用户树：kind 仍是 Local，但不是整机视图。
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).expect("data dir");
+        let user_tree = SessionEnv::open_roots("env-invariant-user", tmp.path(), &data, tmp.path())
+            .expect("user tree session");
+        assert_eq!(user_tree.kind(), EnvKind::Local);
+        assert!(
+            !user_tree.path_map().is_host_passthrough(),
+            "Local 用户树不能是整机直通视图"
+        );
+
+        // 3. 沙箱：docker headless / desktop / envd 数据面（enforce_guest_map）。
+        let docker_headless = EnvdBackedEnv::new(
+            NoopControl,
+            sandbox_dataplane(tmp.path(), EnvKind::Headless, Capabilities::headless()),
+        );
+        let desktop = EnvdBackedEnv::new(
+            NoopControl,
+            sandbox_dataplane(tmp.path(), EnvKind::Desktop, Capabilities::desktop()),
+        );
+        let envd = sandbox_dataplane(tmp.path(), EnvKind::Headless, Capabilities::headless());
+        let sandboxes: [(&str, &dyn Environment); 3] = [
+            ("docker-headless", &docker_headless),
+            ("desktop", &desktop),
+            ("envd", &envd),
+        ];
+        for (label, env) in sandboxes {
+            assert_ne!(env.kind(), EnvKind::Local, "{label}: 沙箱档位不能报 Local");
+            assert!(
+                !env.path_map().is_host_passthrough(),
+                "{label}: 非 Local 档位不能配整机直通——媒体/出站会拿 guest 坐标去问宿主"
+            );
+        }
+
+        // 4. 未绑定占位：唯一允许「非 Local + 恒等映射」的实现，它拒绝一切 IO。
+        let denied = denied_placeholder();
+        assert!(denied.is_denied());
+        assert_ne!(denied.kind(), EnvKind::Local);
+    }
+
     /// 只实现「按路径表写宿主」的假环境：用来证明 guest 路径不会被当成宿主路径。
     struct MappedWriteEnv {
         map: PathMap,

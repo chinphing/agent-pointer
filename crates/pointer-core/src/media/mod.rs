@@ -94,7 +94,7 @@ pub use store::{
     composer_attachment_max_bytes,
     ensure_composer_attachment_size, is_app_data_subtree_rel, media_abs_path, media_abs_path_for,
     media_path_in_env, media_ref_body_in_env, media_ref_env_path, path_is_under_app_data,
-    read_chat_media_preview, read_chat_media_preview_in_env,
+    read_chat_media_preview_in_env,
     read_media_bytes, read_media_ref_preview, read_media_ref_preview_in_env, save_attachment_bytes,
     save_attachment_from_path, MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES, MEDIA_REF_ENV_PREVIEW_MAX_BYTES,
 };

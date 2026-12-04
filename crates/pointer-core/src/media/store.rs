@@ -808,84 +808,83 @@ fn wav_sibling_abs_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
-pub fn read_chat_media_preview(storage_rel_path: &str) -> Result<ChatMediaPreview> {
-    // 兼容包装：没有 actor 来源，用户作用域路径会被拒绝（调用方应改用 `_in_env`）。
-    read_chat_media_preview_in_env(None, storage_rel_path, None)
-}
-
 /// 聊天附件预览。
 ///
-/// 沙箱环境（docker / envd）下 `storage_rel_path` 一律解成**容器坐标**再经该环境读
-/// （见 [`media_path_in_env`]：`data:` / `home:` 用户卷编码、历史 v2 键、路径表翻译），
-/// 解不出来就报错、**不回落宿主直读**。本地档位、没有会话环境时继续读本机文件。
+/// `env` **必填**：环境由调用方按身份解析（有会话 → `env_for_conversation`；没有 →
+/// 当前用户的环境）。这里不再按路径长相「猜」环境，也不再有「宿主读失败再试环境」
+/// 之类的跨档位回落。
+///
+/// 档位只按 [`crate::env::EnvKind`] 判：
+///
+/// - `Local`：`storage_rel_path` 解成宿主路径直读（附件就在这台机器上）；
+/// - 其余档位（docker / envd / 桌面容器）：一律解成**容器坐标**再经该环境读
+///   （见 [`media_path_in_env`]：`data:` / `home:` 用户卷编码、历史 v2 键、路径表翻译），
+///   读不到就报错、**不回落宿主直读**。
 pub fn read_chat_media_preview_in_env(
     actor: Option<&str>,
     storage_rel_path: &str,
-    env: Option<std::sync::Arc<dyn crate::env::Environment>>,
+    env: &std::sync::Arc<dyn crate::env::Environment>,
 ) -> Result<ChatMediaPreview> {
-    let sandbox = env.as_ref().filter(|env| is_sandbox_data_env(env.as_ref()));
-    if let Some(env) = sandbox {
-        let guest = media_path_in_env(env.as_ref(), storage_rel_path).map_err(|error| {
-            log::warn!(
-                "chat media preview: sandbox refuses host fallback rel={storage_rel_path}: {error:#}"
-            );
-            error
-        })?;
-        let path = wav_sibling_in_env(env.as_ref(), &guest);
-        log::info!(
-            "chat media preview via environment rel={storage_rel_path} guest={}",
-            path.display()
-        );
-        let body = crate::workspace_read::media_body_for_streaming(
-            env.as_ref(),
-            &path,
-            MEDIA_REF_ENV_PREVIEW_MAX_BYTES,
-        )
-        .with_context(|| format!("read chat media {storage_rel_path} via environment"))?;
-        let bytes = read_media_body(body)?;
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| !n.is_empty())
-            .unwrap_or("attachment")
-            .to_string();
-        let mime_type = mime_from_path(&path);
-        return finish_media_preview(bytes, &file_name, &mime_type, None, env);
+    if env.kind() == crate::env::EnvKind::Local {
+        let path = media_abs_path(actor, storage_rel_path)?;
+        return read_file_preview(&path, None);
     }
-    let path = media_abs_path(actor, storage_rel_path)?;
-    read_file_preview(&path, env.as_ref())
+    let guest = media_path_in_env(env.as_ref(), storage_rel_path).map_err(|error| {
+        log::warn!(
+            "chat media preview: sandbox refuses host fallback rel={storage_rel_path}: {error:#}"
+        );
+        error
+    })?;
+    let path = wav_sibling_in_env(env.as_ref(), &guest);
+    log::info!(
+        "chat media preview via environment rel={storage_rel_path} guest={}",
+        path.display()
+    );
+    let body = crate::workspace_read::media_body_for_streaming(
+        env.as_ref(),
+        &path,
+        MEDIA_REF_ENV_PREVIEW_MAX_BYTES,
+    )
+    .with_context(|| format!("read chat media {storage_rel_path} via environment"))?;
+    let bytes = read_media_body(body)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("attachment")
+        .to_string();
+    let mime_type = mime_from_path(&path);
+    finish_media_preview(bytes, &file_name, &mime_type, None, env)
 }
 
 /// 聊天附件下载 / 流式播放的字节来源。规则同 [`read_chat_media_preview_in_env`]。
 pub fn chat_media_body_in_env(
     actor: Option<&str>,
     storage_rel_path: &str,
-    env: Option<&dyn crate::env::Environment>,
+    env: &dyn crate::env::Environment,
     max_bytes: u64,
 ) -> Result<(crate::workspace_read::WorkspaceMediaBody, String, String)> {
-    if let Some(env) = env {
-        if is_sandbox_data_env(env) {
-            let guest = media_path_in_env(env, storage_rel_path).map_err(|error| {
-                log::warn!(
-                    "chat media body: sandbox refuses host fallback rel={storage_rel_path}: {error:#}"
-                );
-                error
-            })?;
-            log::info!(
-                "chat media body via environment rel={storage_rel_path} guest={}",
-                guest.display()
+    if env.kind() != crate::env::EnvKind::Local {
+        let guest = media_path_in_env(env, storage_rel_path).map_err(|error| {
+            log::warn!(
+                "chat media body: sandbox refuses host fallback rel={storage_rel_path}: {error:#}"
             );
-            let body = crate::workspace_read::media_body_for_streaming(env, &guest, max_bytes)
-                .with_context(|| format!("read chat media {storage_rel_path} via environment"))?;
-            let file_name = guest
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| !n.is_empty())
-                .unwrap_or("attachment")
-                .to_string();
-            let mime_type = mime_from_path(&guest);
-            return Ok((body, mime_type, file_name));
-        }
+            error
+        })?;
+        log::info!(
+            "chat media body via environment rel={storage_rel_path} guest={}",
+            guest.display()
+        );
+        let body = crate::workspace_read::media_body_for_streaming(env, &guest, max_bytes)
+            .with_context(|| format!("read chat media {storage_rel_path} via environment"))?;
+        let file_name = guest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("attachment")
+            .to_string();
+        let mime_type = mime_from_path(&guest);
+        return Ok((body, mime_type, file_name));
     }
     let (path, mime_type, file_name) = chat_media_file_meta(actor, storage_rel_path)?;
     Ok((
@@ -940,13 +939,6 @@ pub fn media_path_in_env(
     env.path_map()
         .to_agent(&host)
         .with_context(|| format!("文件不在会话数据卷内: {storage_rel_path}"))
-}
-
-/// Docker / Remote：guest data 根是 `/data`。LocalEnv::for_user 的 data 是宿主路径，不算沙箱。
-fn is_sandbox_data_env(env: &dyn crate::env::Environment) -> bool {
-    !env.is_denied()
-        && !env.path_map().is_host_passthrough()
-        && env.data_root() == Path::new(crate::env::mounts::GUEST_DATA)
 }
 
 /// v2 `storage_rel_path` → guest `/data/{kind}/{conversation}/{file}`.

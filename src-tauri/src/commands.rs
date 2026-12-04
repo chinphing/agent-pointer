@@ -1060,13 +1060,32 @@ pub fn preview_chat_media(
 ) -> Result<ChatMediaPreview, String> {
     let operator = crate::platform_auth_gate::operator_user_id(state.inner());
     let _operator = crate::platform_auth_gate::enter_operator(state.inner());
-    let env = conversation_id
+    let env = match conversation_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .and_then(pointer_core::env::session_env::env_for_conversation);
-    pointer_core::media::read_chat_media_preview_in_env(operator.as_deref(), &storage_rel_path, env)
-        .map_err(|e| e.to_string())
+        .and_then(pointer_core::env::session_env::env_for_conversation)
+    {
+        Some(env) => env,
+        // 没有会话（或会话环境还没建好）：用**该用户数据卷的宿主视图**。附件本来就在
+        // 这个用户的卷里，宿主视图读的是同一份字节；只挂该用户 home / data 两棵树，
+        // 不整机直通，也不为一次预览去建容器（`user_ctx::get_or_create` 在容器档位下
+        // 会报「还没有已创建的沙箱」）。
+        None => {
+            let uid = operator
+                .clone()
+                .filter(|uid| !uid.trim().is_empty())
+                .ok_or_else(|| "聊天附件缺少可用的执行环境：无法确定当前用户".to_string())?;
+            pointer_core::env::session_env::user_host_view_env(&uid)
+                .map_err(|e| format!("聊天附件缺少可用的执行环境（user={uid}）：{e:#}"))?
+        }
+    };
+    pointer_core::media::read_chat_media_preview_in_env(
+        operator.as_deref(),
+        &storage_rel_path,
+        &env,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Absolute path for a saved conversation-media file (for desktop video preview via convertFileSrc).

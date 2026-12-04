@@ -116,7 +116,7 @@ fn attachment_from_media_ref(raw: &str) -> Option<MediaAttachment> {
                 .and_then(short_attachment_id_from_sandbox_rel)
         })
         .unwrap_or_else(|| format!("reply-media-{}", Uuid::new_v4()));
-    let local_abs_path = Some(resolved.display().to_string());
+    let local_abs_path = host_visible_media_path().then(|| resolved.display().to_string());
 
     let file_name = file_name_from_ref(rel, local_abs_path.as_deref());
     let kind = kind_from_file_name(&file_name);
@@ -155,6 +155,20 @@ fn user_volume_media_rel_from_abs(resolved: &Path) -> Option<String> {
             None
         }
     }
+}
+
+/// 附件里的「本机绝对路径」对用户是否可见：**只有 Local 档位**才可见。
+///
+/// 容器档位解析出来的是 guest 坐标（`/data/...`、`/home/pointer/...`）或服务端的
+/// 宿主路径——客户端这台机器上没有，填进 `local_abs_path` 只会让「在访达中显示 /
+/// 复制路径」点成错误。判定只看环境档位，不看路径长相。
+///
+/// 没有绑定会话时 `resolve_media_marker_path` 用的是宿主环境（`process_io`），
+/// 解析出来的就是宿主路径，因此按 Local 处理。
+fn host_visible_media_path() -> bool {
+    crate::env::current_session()
+        .map(|session| session.kind() == crate::env::EnvKind::Local)
+        .unwrap_or(true)
 }
 
 fn classify_media_ref(rel: &str) -> (Option<String>, Option<String>) {
@@ -530,6 +544,12 @@ mod tests {
             Some("data:workspaces/x/f4755a4a7c9e_fw.txt")
         );
         assert_eq!(atts[0].id, "f4755a4a7c9e");
+        // 容器档位没有「本机路径」：guest 坐标在客户端这台机器上打不开。
+        assert!(
+            atts[0].local_abs_path.is_none(),
+            "container attachments must not expose a local path: {:?}",
+            atts[0].local_abs_path
+        );
         // 文件已经在卷里：没有复制出第二份。
         assert_eq!(
             fs::read_dir(workspace.join("x")).expect("dir").count(),

@@ -307,7 +307,7 @@ fn sandbox_chat_media_preview_reads_data_volume_from_env() {
     let preview = read_chat_media_preview_in_env(
         None,
         "v2/uabc/attachments/conv1/pic.png",
-        Some(arc),
+        &arc,
     )
     .expect("env preview");
 
@@ -327,7 +327,7 @@ fn sandbox_chat_media_body_reads_env_when_host_mount_has_no_file() {
     let (body, mime, name) = chat_media_body_in_env(
         None,
         "v2/uabc/media/chat/conv1/clip.mp4",
-        Some(&env),
+        &env,
         MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
     )
     .expect("env body");
@@ -351,7 +351,7 @@ fn sandbox_chat_media_body_uses_env_even_when_host_mount_present() {
     let (body, _, _) = chat_media_body_in_env(
         None,
         "v2/uabc/attachments/conv1/pic.png",
-        Some(&env),
+        &env,
         MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
     )
     .expect("mounted body");
@@ -359,18 +359,83 @@ fn sandbox_chat_media_body_uses_env_even_when_host_mount_present() {
     assert_eq!(body, WorkspaceMediaBody::Inline(PNG_BYTES.to_vec()));
 }
 
+/// 沙箱档位读不到就是读不到：**不回落宿主**。
+///
+/// 宿主上放一份同名诱饵（容器数据卷的宿主侧映射），环境里没有这个文件——
+/// 断言拿到的是错误，而不是诱饵字节。
 #[test]
-fn chat_media_without_env_does_not_read_guest_path() {
+fn sandbox_chat_media_missing_file_does_not_fall_back_to_host() {
     pointer_core::deployment_mode::init_from_env();
 
-    let err = read_chat_media_preview_in_env(None, "v2/uabc/attachments/conv1/pic.png", None)
-        .expect_err("no session environment");
-    let message = format!("{err:#}");
-    // 没有会话环境、也没有显式身份：媒体守卫直接拒绝（不再静默放行去读宿主 / guest 路径）。
+    let host = tempfile::tempdir().expect("temp data");
+    let decoy = host.path().join("attachments").join("conv1").join("pic.png");
+    std::fs::create_dir_all(decoy.parent().expect("parent")).expect("dirs");
+    std::fs::write(&decoy, b"host-decoy").expect("write decoy");
+    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/data", false)]);
+    let arc: Arc<dyn Environment> = Arc::new(env);
+
+    let preview_err = read_chat_media_preview_in_env(None, "data:attachments/conv1/pic.png", &arc)
+        .expect_err("sandbox env has no such file");
+    let message = format!("{preview_err:#}");
     assert!(
-        message.contains("media access denied") || message.contains("not found"),
+        message.contains("not found") || message.contains("does not exist"),
         "unexpected error: {message}"
     );
+
+    let body_err = chat_media_body_in_env(
+        None,
+        "data:attachments/conv1/pic.png",
+        arc.as_ref(),
+        MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
+    )
+    .expect_err("sandbox env has no such file");
+    let message = format!("{body_err:#}");
+    assert!(
+        message.contains("not found") || message.contains("does not exist"),
+        "unexpected error: {message}"
+    );
+}
+
+/// Local 档位仍然读宿主：`storage_rel_path` 解成宿主路径后用 `std::fs` 读。
+#[test]
+fn local_chat_media_still_reads_host_file() {
+    pointer_core::deployment_mode::init_from_env();
+
+    let uid = "chat-media-local-test";
+    let rel = "data:notes/pic.png";
+    let data_root = pointer_core::user_data_paths::user_data_host_root(uid, "").expect("user data");
+    let user_dir = data_root.parent().expect("user dir").to_path_buf();
+    let target = data_root.join("notes").join("pic.png");
+    std::fs::create_dir_all(target.parent().expect("parent")).expect("dirs");
+    std::fs::write(&target, PNG_BYTES).expect("write host file");
+
+    let tmp = tempfile::tempdir().expect("tmp");
+    let env: Arc<dyn Environment> = Arc::new(pointer_core::env::LocalEnv::new(tmp.path()));
+    assert_eq!(env.kind(), EnvKind::Local);
+
+    // rel → 宿主路径的映射就是端点用的那一个。
+    assert_eq!(
+        pointer_core::media::media_abs_path(Some(uid), rel).expect("host path"),
+        target
+    );
+
+    let preview = read_chat_media_preview_in_env(Some(uid), rel, &env)
+        .expect("local preview reads the host file");
+    assert_eq!(decode(&preview), PNG_BYTES);
+    assert_eq!(preview.file_name, "pic.png");
+
+    let (body, mime, name) = chat_media_body_in_env(
+        Some(uid),
+        rel,
+        env.as_ref(),
+        MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
+    )
+    .expect("local body");
+    assert_eq!(body, WorkspaceMediaBody::HostPath(target.clone()));
+    assert_eq!(mime, "image/png");
+    assert_eq!(name, "pic.png");
+
+    let _ = std::fs::remove_dir_all(&user_dir);
 }
 
 #[test]
@@ -474,7 +539,7 @@ fn sandbox_chat_media_preview_reads_user_volume_data_path() {
     let preview = read_chat_media_preview_in_env(
         None,
         "data:attachments/conv1/pic.png",
-        Some(arc),
+        &arc,
     )
     .expect("user-volume preview");
 
@@ -491,7 +556,7 @@ fn sandbox_chat_media_preview_reads_user_volume_home_path() {
     env.put("/home/pointer/notes/pic.png", PNG_BYTES);
     let arc: Arc<dyn Environment> = Arc::new(env);
 
-    let preview = read_chat_media_preview_in_env(None, "home:notes/pic.png", Some(arc))
+    let preview = read_chat_media_preview_in_env(None, "home:notes/pic.png", &arc)
         .expect("home-volume preview");
 
     assert_eq!(decode(&preview), PNG_BYTES);
@@ -509,7 +574,7 @@ fn sandbox_chat_media_body_reads_user_volume_data_path() {
     let (body, mime, name) = chat_media_body_in_env(
         None,
         "data:media/chat/conv1/clip.mp4",
-        Some(&env),
+        &env,
         MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
     )
     .expect("user-volume body");
@@ -534,7 +599,7 @@ fn sandbox_chat_media_body_uses_env_for_user_volume_even_when_host_mount_present
     let (body, _, _) = chat_media_body_in_env(
         None,
         "data:attachments/conv1/pic.png",
-        Some(&env),
+        &env,
         MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
     )
     .expect("env body");

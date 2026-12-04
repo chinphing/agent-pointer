@@ -79,16 +79,11 @@ afterEach(() => {
 })
 
 describe('ChatMessageMediaGallery local-file menu', () => {
-  it('hides the menu when the attachment only has container (guest) coordinates', async () => {
-    const host = mountGallery([
-      attachment({
-        localAbsPath: '/data/media/chat/a.png',
-        storageRelPath: 'conv/a.png'
-      })
-    ])
+  it('hides the menu when the attachment has no local path (sandbox conversation)', async () => {
+    const host = mountGallery([attachment({ storageRelPath: 'conv/a.png' })])
     await flush()
 
-    // 容器档位：没有本机路径 → 菜单项一开始就不出现（不是点了才报错）。
+    // 容器档位：后端不给 localAbsPath，会话侧也拿不到本机地址 → 菜单项一开始就不出现。
     expect(menuHost(host)).toBeNull()
     expect(host.textContent).toContain('a.png')
   })

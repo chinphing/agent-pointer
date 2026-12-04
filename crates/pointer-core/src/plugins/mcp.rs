@@ -226,7 +226,7 @@ impl McpClient {
         let Some(session) = crate::env::current_session() else {
             anyhow::bail!("MCP 缺少当前用户的执行环境");
         };
-        if session.is_denied() || session.path_map().is_host_passthrough() {
+        if session.path_map().is_host_passthrough() {
             anyhow::bail!("MCP 缺少当前用户的执行环境");
         }
         log::info!("mcp: spawn stdio in session {}", session.scope().id);
@@ -1085,7 +1085,7 @@ fn register_mcp_tool(
         let env = ctx.io_arc();
         // 环境必须属于这次调用的会话用户：身份为空时按宿主口径处理（与原行为一致）。
         let suits = crate::env::session_env::env_matches_session_user(env.as_ref(), &session_user_id);
-        let sandbox = suits && !env.is_denied() && !env.path_map().is_host_passthrough();
+        let sandbox = suits && !env.path_map().is_host_passthrough();
         if sandbox && stdio {
             log::info!(
                 "mcp: stdio call in session environment conversation={cid} server={} tool={tool_name}",

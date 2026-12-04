@@ -376,7 +376,7 @@ fn session_ancestor_bounds(conversation_id: &str) -> Option<Vec<PathBuf>> {
         );
         return Some(Vec::new());
     };
-    if env.is_denied() || env.path_map().is_host_passthrough() {
+    if env.path_map().is_host_passthrough() {
         log::warn!("agents_md: session bounds refused conversation_id={conversation_id}");
         return Some(Vec::new());
     }
@@ -397,7 +397,7 @@ fn session_ancestor_bounds(conversation_id: &str) -> Option<Vec<PathBuf>> {
 
 fn session_pointer_home(conversation_id: &str) -> Option<PathBuf> {
     let env = crate::env::session_env::env_for_conversation(conversation_id)?;
-    if env.is_denied() || env.path_map().is_host_passthrough() {
+    if env.path_map().is_host_passthrough() {
         log::warn!("agents_md: skip host home conversation_id={conversation_id}");
         return None;
     }
@@ -426,7 +426,7 @@ fn workspace_dir_for_agents(
         );
         return None;
     };
-    if env.is_denied() || env.path_map().is_host_passthrough() {
+    if env.path_map().is_host_passthrough() {
         log::warn!("agents_md: workspace refused conversation_id={conversation_id} root={raw}");
         return None;
     }

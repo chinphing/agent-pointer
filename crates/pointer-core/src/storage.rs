@@ -326,7 +326,7 @@ pub fn apply_data_dir_env(
     env: &mut HashMap<String, String>,
 ) {
     if let Some(session_env) = session_env {
-        if session_env.is_denied() || session_env.path_map().is_host_passthrough() {
+        if session_env.path_map().is_host_passthrough() {
             log::warn!("DATA_DIR: refused passthrough session env");
         } else {
             let data = session_env.data_root();

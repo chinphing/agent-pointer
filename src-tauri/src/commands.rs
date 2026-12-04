@@ -1103,8 +1103,7 @@ pub fn get_chat_media_local_path(
         .filter(|id| !id.is_empty())
     {
         if let Some(env) = pointer_core::env::session_env::env_for_conversation(id) {
-            if !env.is_denied()
-                && env.kind() != pointer_core::env::EnvKind::Local
+            if env.kind() != pointer_core::env::EnvKind::Local
                 && !env.path_map().is_host_passthrough()
             {
                 log::info!(

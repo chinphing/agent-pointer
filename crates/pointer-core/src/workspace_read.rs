@@ -379,7 +379,7 @@ pub fn media_body_for_streaming(
     path: &Path,
     max_bytes: u64,
 ) -> Result<WorkspaceMediaBody> {
-    if !env.is_denied() && env.path_map().is_host_passthrough() {
+    if env.path_map().is_host_passthrough() {
         return Ok(WorkspaceMediaBody::HostPath(path.to_path_buf()));
     }
     let meta = env

@@ -344,7 +344,7 @@ fn session_pointer_env_file(
     env: Option<&dyn crate::env::Environment>,
 ) -> Option<PathBuf> {
     let env = env?;
-    if env.is_denied() || env.path_map().is_host_passthrough() {
+    if env.path_map().is_host_passthrough() {
         log::warn!("dotenv: session env refused for .env");
         return None;
     }

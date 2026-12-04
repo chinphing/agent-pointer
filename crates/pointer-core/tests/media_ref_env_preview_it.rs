@@ -236,23 +236,23 @@ fn media_ref_without_env_keeps_host_error() {
 fn relative_media_ref_is_not_resolved_inside_env() {
     pointer_core::deployment_mode::init_from_env();
 
-    // 存储 rel 路径是应用数据里的附件：宿主解析不到就是真没有，不拿到环境里猜。
+    // 存储 rel 路径是宿主应用数据里的附件：环境里没有对应的绝对路径，直接报错。
     let env = SandboxEnv::new(Vec::new());
     env.put("conv/pic.png", PNG_BYTES);
 
     let err = read_media_ref_preview_in_env("conv/pic.png", Some(&env))
         .expect_err("storage rel must not be env-resolved");
     assert!(
-        err.to_string().contains("media file not found"),
+        err.to_string().contains("is not an absolute path"),
         "unexpected error: {err:#}"
     );
 }
 
 #[test]
-fn host_media_ref_still_previews_with_env() {
+fn host_media_ref_still_previews_with_local_env() {
     pointer_core::deployment_mode::init_from_env();
 
-    // local 档位：宿主路径优先；同时传入沙箱 env 也不该抢走宿主命中。
+    // local 档位：kind() == Local → 宿主口径，宿主文件直接读。
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("shot.png");
     std::fs::write(&file, PNG_BYTES).expect("write file");
@@ -263,10 +263,10 @@ fn host_media_ref_still_previews_with_env() {
         dir.path(),
     )
     .expect("local session");
+    let env = session.environment();
     let _guard = pointer_core::env::EnvironmentGuard::enter(session);
-    let sandbox = SandboxEnv::new(Vec::new());
 
-    let preview = read_media_ref_preview_in_env(&file.to_string_lossy(), Some(&sandbox))
+    let preview = read_media_ref_preview_in_env(&file.to_string_lossy(), Some(env.as_ref()))
         .expect("host preview");
     assert_eq!(decode(&preview), PNG_BYTES);
     assert_eq!(preview.file_name, "shot.png");

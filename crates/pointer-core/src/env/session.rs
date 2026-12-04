@@ -41,11 +41,8 @@ pub struct SessionEnv {
 }
 
 impl SessionEnv {
-    /// 只接受带路径表、且 `data_root` 非空的环境。恒等映射和未绑定占位会被拒绝。
+    /// 只接受带路径表、且 `data_root` 非空的环境。恒等映射会被拒绝。
     pub fn try_new(inner: Arc<dyn Environment>, scope: SessionScope) -> Result<Self> {
-        if inner.is_denied() {
-            bail!("会话环境未绑定");
-        }
         if inner.path_map().is_host_passthrough() {
             bail!("会话环境不能使用整机文件视图");
         }

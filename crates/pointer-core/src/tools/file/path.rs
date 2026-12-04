@@ -302,7 +302,7 @@ pub fn writable_path_roots_at(
         WriteScope::Workspace => return Ok(vec![ws]),
         WriteScope::User => {
             let env = ctx.io_arc();
-            if env.is_denied() || env.path_map().is_host_passthrough() {
+            if env.path_map().is_host_passthrough() {
                 log::warn!("file tool: user write scope refused a passthrough environment");
                 return Err(anyhow!("文件工具缺少当前用户的执行环境"));
             }
@@ -692,7 +692,7 @@ fn collect_path_hints(
     // `effective_env()`——沙箱部署下那是 `DeniedEnv`，连提示都列不出来，
     // 用户只看到一句干巴巴的「路径不存在」。
     let env = ctx.io_arc();
-    if env.path_map().is_host_passthrough() || env.is_denied() {
+    if env.path_map().is_host_passthrough() {
         log::warn!("file tool: path hints skipped, no user environment");
         return Vec::new();
     }
@@ -872,7 +872,7 @@ fn read_allowed(ctx: &SessionCtx, resolved: &Path, workspace_root: &Path) -> boo
         ReadScope::Workspace => resolved.starts_with(workspace_root),
         ReadScope::User => {
             let env = ctx.io_arc();
-            if env.is_denied() || env.path_map().is_host_passthrough() {
+            if env.path_map().is_host_passthrough() {
                 log::warn!("file tool: user read scope refused a passthrough environment");
                 return false;
             }

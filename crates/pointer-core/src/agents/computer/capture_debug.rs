@@ -208,9 +208,6 @@ fn capture_store(conversation_id: &str) -> Result<CaptureStore> {
         bail!("缺少会话 id，无法保存电脑操控截图");
     }
     if let Some(env) = crate::env::session_env::env_for_conversation(id) {
-        if env.is_denied() {
-            bail!("沙箱会话的执行环境不可用，无法保存电脑操控截图（conversation={id}）");
-        }
         if env.path_map().is_host_passthrough() || env.data_root().as_os_str().is_empty() {
             bail!("电脑操控截图缺少当前用户的执行环境（conversation={id}）");
         }

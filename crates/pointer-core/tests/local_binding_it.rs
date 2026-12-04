@@ -47,10 +47,6 @@ fn admin_on_desktop_deployment_binds_a_replayable_host_env() {
         EnvKind::Local
     );
     assert!(
-        !current_env().expect("绑定后线程上必须有会话环境").is_denied(),
-        "local 档位不是「环境未绑定」"
-    );
-    assert!(
         session_env::cached_sandbox_id(conv).is_none(),
         "admin 是 local 档位，不该建沙箱"
     );
@@ -63,7 +59,6 @@ fn admin_on_desktop_deployment_binds_a_replayable_host_env() {
         let _g = session_env::bind_cached(&replay_conv)
             .expect("回归：local 档位必须能按会话重放（以前返回 None，工具线程只能拿到未绑定占位）");
         assert_eq!(current_env().unwrap().kind(), EnvKind::Local);
-        assert!(!current_env().expect("重放后线程上必须有会话环境").is_denied());
         current_env()
             .expect("重放后线程上必须有会话环境")
             .workspace_root()

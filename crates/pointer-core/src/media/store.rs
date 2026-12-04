@@ -295,7 +295,7 @@ pub fn model_visible_path_in(
             owned.as_ref()
         }
     };
-    if env.is_denied() || env.path_map().is_host_passthrough() {
+    if env.path_map().is_host_passthrough() {
         log::warn!(
             "media: model path refused passthrough conversation={}",
             conversation_id.trim()
@@ -553,7 +553,7 @@ pub fn app_data_media_rel_from_abs(path: &Path) -> Option<String> {
 /// `/data/workspaces/x/a.txt` 与宿主 `users/{key}/data/workspaces/x/a.txt` 编码出
 /// 同一个键——容器重建后键仍然指向同一份文件。
 ///
-/// 恒等映射（整机视图）与未绑定环境一律返回 `None`：那两棵根不是用户卷。
+/// 恒等映射（整机视图）一律返回 `None`：那两棵根不是用户卷。
 /// `abs_host_path` 先 canonicalize 再比前缀，`..` 与符号链接都逃不出卷根。
 pub fn user_volume_rel_from_abs(
     env: &dyn crate::env::Environment,
@@ -561,7 +561,7 @@ pub fn user_volume_rel_from_abs(
 ) -> Option<String> {
     use crate::user_data_paths::{UserRelPath, UserRootKind};
 
-    if env.is_denied() || env.path_map().is_host_passthrough() {
+    if env.path_map().is_host_passthrough() {
         return None;
     }
     // 宿主口径的 realpath：`..` 与符号链接在这里被解开，之后才比卷根前缀。
@@ -1094,39 +1094,50 @@ pub fn media_ref_body_in_env(
     }
 }
 
-/// 同 [`read_media_ref_preview`]，宿主上找不到时按**会话环境**再读一次。
+/// 同 [`read_media_ref_preview`]，但按**会话环境**决定读哪一侧。
 ///
-/// `env = None` 时行为与 [`read_media_ref_preview`] 完全一致（宿主读取），
-/// 不因为缺会话参数而失败。
+/// - `env = None` 或 `kind() == Local`：宿主口径（[`read_media_ref_preview`]）；
+/// - 其余档位（`Headless` / `Desktop`）：只走会话环境。沙箱里的 `MEDIA:` 引用是
+///   环境内路径（`/data/...`），宿主上没有这个文件——先试宿主只会把「容器里有」
+///   读成「文件不存在」。
+///
+/// 不做「先宿主、失败再环境」的两段式：应用数据里的历史附件（`conversation-media/`
+/// 这类相对路径）在沙箱档位下不在环境里，读不到就报错，不回落宿主。
 pub fn read_media_ref_preview_in_env(
     media_ref: &str,
     env: Option<&dyn crate::env::Environment>,
 ) -> Result<ChatMediaPreview> {
-    match read_media_ref_preview(media_ref) {
-        Ok(preview) => Ok(preview),
-        Err(host_err) => {
-            let Some(env) = env else {
-                return Err(host_err);
-            };
-            // 相对 / 存储 rel 路径只在宿主应用数据目录里有意义：环境里没得猜，
-            // 保持宿主错误原文（缺会话参数时也走这里，行为与以前一致）。
-            if media_ref_env_path(media_ref).is_err() {
-                return Err(host_err);
-            }
-            let (body, mime_type, file_name) =
-                media_ref_body_in_env(media_ref, Some(env), MEDIA_REF_ENV_PREVIEW_MAX_BYTES)?;
-            let bytes = match body {
-                crate::workspace_read::WorkspaceMediaBody::HostPath(host) => fs::read(&host)
-                    .with_context(|| format!("read media file {}", host.display()))?,
-                crate::workspace_read::WorkspaceMediaBody::Inline(bytes) => bytes,
-            };
-            Ok(ChatMediaPreview {
-                data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
-                mime_type,
-                file_name,
-            })
-        }
+    let Some(env) = env else {
+        return read_media_ref_preview(media_ref);
+    };
+    if env.kind() == crate::env::EnvKind::Local {
+        return read_media_ref_preview(media_ref);
     }
+    // 只有绝对路径是环境内路径；相对 / 存储 rel 路径是宿主应用数据里的附件，
+    // 环境里没有对应的文件。
+    let path = media_ref_env_path(media_ref)?;
+    let body = crate::workspace_read::media_body_for_streaming(
+        env,
+        &path,
+        MEDIA_REF_ENV_PREVIEW_MAX_BYTES,
+    )
+    .with_context(|| format!("read media ref {media_ref} from session env"))?;
+    let bytes = match body {
+        crate::workspace_read::WorkspaceMediaBody::HostPath(host) => {
+            fs::read(&host).with_context(|| format!("read media file {}", host.display()))?
+        }
+        crate::workspace_read::WorkspaceMediaBody::Inline(bytes) => bytes,
+    };
+    Ok(ChatMediaPreview {
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        mime_type: mime_from_path(&path),
+        file_name: path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("attachment")
+            .to_string(),
+    })
 }
 
 fn read_file_preview(

@@ -59,7 +59,7 @@ pub fn read_media_ref_bytes(raw: &str) -> Result<Vec<u8>> {
 ///
 /// 不再返回宿主路径供 `std::fs` 使用——调用方应经 [`Environment`] 读写。
 pub(crate) fn session_env_path(env: &dyn crate::env::Environment, path: &Path) -> Result<PathBuf> {
-    if env.is_denied() || env.path_map().is_host_passthrough() {
+    if env.path_map().is_host_passthrough() {
         log::warn!(
             "media: refuse passthrough environment for {}",
             path.display()

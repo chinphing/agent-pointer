@@ -35,7 +35,7 @@ pub(super) fn tool_env(
     root: &std::path::Path,
 ) -> Result<Arc<dyn crate::env::Environment>> {
     let env = ctx.io_arc();
-    if !env.path_map().is_host_passthrough() && !env.is_denied() {
+    if !env.path_map().is_host_passthrough() {
         return Ok(env);
     }
     log::warn!(

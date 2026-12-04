@@ -101,7 +101,7 @@ fn current_ctx() -> Option<(String, String)> {
 }
 
 fn sandbox_baseline_env(env: &dyn crate::env::Environment) -> bool {
-    !env.is_denied() && !env.path_map().is_host_passthrough()
+    !env.path_map().is_host_passthrough()
 }
 
 /// 基线目录跟着执行环境走。沙箱写在自己的 `/data/turn-baselines`，本地写应用数据目录。
@@ -143,12 +143,6 @@ fn child_path(root: &Path, name: &str) -> PathBuf {
 /// 页脚和 diff 用的环境。沙箱没缓存到会话环境就报错，不读本机应用数据目录。
 fn env_for_baseline_store(conversation_id: &str) -> Result<Arc<dyn crate::env::Environment>> {
     if let Some(env) = crate::env::session_env::env_for_conversation(conversation_id) {
-        if env.is_denied() {
-            warn!(
-                "turn_file_baseline: session environment unusable conversation_id={conversation_id}"
-            );
-            bail!("沙箱会话的执行环境不可用，无法读写回合基线（conversation={conversation_id}）");
-        }
         if sandbox_baseline_env(&*env) {
             info!("turn_file_baseline: session environment conversation_id={conversation_id}");
         }
@@ -466,9 +460,6 @@ pub fn ensure_baseline(
         );
         return Ok(());
     }
-    if env.is_denied() {
-        bail!("执行环境不可用，无法保存回合基线（conversation={conversation_id}）");
-    }
     let stored_path = encode_changed_path(env, abs_path)?;
     let root = baseline_root(env, &conversation_id, &turn_id)?;
     env.create_dir_all(&root)
@@ -593,7 +584,7 @@ fn strip_root(root: &Path, path: &Path) -> Option<String> {
 }
 
 fn encode_changed_path(env: &dyn crate::env::Environment, path: &Path) -> Result<String> {
-    if env.is_denied() || env.path_map().is_host_passthrough() {
+    if env.path_map().is_host_passthrough() {
         log::warn!(
             "turn_file_baseline: refuse passthrough environment for {}",
             path.display()
@@ -682,7 +673,7 @@ fn env_for_turn_file_diff(
 ) -> Result<Arc<dyn crate::env::Environment>> {
     let guest = path_needs_session_env(workspace_root, path);
     if let Some(env) = crate::env::session_env::env_for_conversation(conversation_id) {
-        let sandbox = !env.is_denied() && !env.path_map().is_host_passthrough();
+        let sandbox = !env.path_map().is_host_passthrough();
         if guest {
             if !sandbox {
                 warn!(
@@ -699,9 +690,7 @@ fn env_for_turn_file_diff(
             );
             return Ok(env);
         }
-        if env.kind() == crate::env::EnvKind::Local
-            || (env.path_map().is_host_passthrough() && !env.is_denied())
-        {
+        if env.kind() == crate::env::EnvKind::Local || env.path_map().is_host_passthrough() {
             info!(
                 "turn_file_diff: session environment conversation_id={conversation_id} workspace={} path={path}",
                 workspace_root.display()

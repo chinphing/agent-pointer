@@ -114,9 +114,6 @@ pub(crate) fn parse_hooks_file(
     plugin_dir: &Path,
     scope: crate::plugins::PluginScope,
 ) -> Result<Option<HooksDecl>> {
-    if env.is_denied() {
-        anyhow::bail!("插件钩子读取没有会话环境（当前用户的执行环境未绑定）");
-    }
     let hooks_path = plugin_dir.join(HOOKS_FILE);
     let raw = if scope == crate::plugins::PluginScope::Server {
         if !hooks_path.is_file() {

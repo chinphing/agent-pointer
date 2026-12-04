@@ -33,7 +33,7 @@ pub fn create_for_conversation(
                 "沙箱会话还没有执行环境，无法在容器里创建 worktree（conversation={conversation_id}）"
             )
         })?;
-        if env.is_denied() || env.path_map().is_host_passthrough() {
+        if env.path_map().is_host_passthrough() {
             bail!("沙箱会话的执行环境不可用，无法在容器里创建 worktree");
         }
         log::info!(
@@ -212,7 +212,7 @@ pub fn inspect_workspace(
     let env = crate::env::session_env::env_for_conversation(conversation_id).ok_or_else(|| {
         anyhow::anyhow!("沙箱会话还没有执行环境，无法检查 worktree（conversation={conversation_id}）")
     })?;
-    if env.is_denied() || env.path_map().is_host_passthrough() {
+    if env.path_map().is_host_passthrough() {
         bail!("沙箱会话的执行环境不可用，无法检查 worktree");
     }
     log::info!(
@@ -241,7 +241,7 @@ pub fn remove_for_conversation(
                 "沙箱会话还没有执行环境，无法删除 worktree（conversation={conversation_id}）"
             )
         })?;
-        if env.is_denied() || env.path_map().is_host_passthrough() {
+        if env.path_map().is_host_passthrough() {
             bail!("沙箱会话的执行环境不可用，无法删除 worktree");
         }
         log::info!(

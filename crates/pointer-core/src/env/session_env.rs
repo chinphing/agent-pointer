@@ -813,7 +813,7 @@ pub fn session_env_matches_user(session: &SessionEnv, session_user_id: &str) -> 
 /// 身份为空时无法核对档位，只拒绝「未绑定」占位。配置读不出来或档位解析失败时
 /// 也不把残留环境当成匹配。
 pub fn env_matches_session_user(env: &dyn Environment, session_user_id: &str) -> bool {
-    if env.is_denied() || env.path_map().is_host_passthrough() {
+    if env.path_map().is_host_passthrough() {
         return false;
     }
     let uid = session_user_id.trim();
@@ -858,9 +858,9 @@ fn env_kind_matches_tier(kind: super::EnvKind, tier: Tier) -> bool {
 /// 本线程上的环境能否直接给这个用户用。
 ///
 /// 档位要对上，而且这个会话已经有一份可重放的环境。线程上残留的
-/// `DeniedEnv` 或另一个档位的环境不能算。
+/// 另一个档位的环境不能算。
 fn thread_env_reusable(session: &SessionEnv, tier: Tier, conversation_id: &str) -> bool {
-    if session.is_denied() || !env_kind_matches_tier(session.kind(), tier) {
+    if !env_kind_matches_tier(session.kind(), tier) {
         return false;
     }
     match cached_local(conversation_id) {
@@ -1212,7 +1212,6 @@ impl std::fmt::Debug for WorkspaceRequestEnv {
             .debug_struct("WorkspaceRequestEnv")
             .field("kind", &self.env.kind())
             .field("workspace_root", &self.env.workspace_root())
-            .field("denied", &self.env.is_denied())
             .finish()
     }
 }
@@ -1283,7 +1282,7 @@ fn bind_workspace_request_inner(
             }
             None => false,
         };
-        if user_ok && !session.is_denied() && env_kind_matches_tier(session.kind(), desired.tier) {
+        if user_ok && env_kind_matches_tier(session.kind(), desired.tier) {
             return Ok(WorkspaceRequestEnv::enter(session));
         }
         log::info!(
@@ -1298,7 +1297,7 @@ fn bind_workspace_request_inner(
     if let Some(conv) = conv {
         // 该会话已经建好、且档位相符的环境直接复用，不重复解析 / 不抢建沙箱。
         if let Some(session) = cached_local(conv) {
-            if !session.is_denied() && env_kind_matches_tier(session.kind(), desired.tier) {
+            if env_kind_matches_tier(session.kind(), desired.tier) {
                 return Ok(WorkspaceRequestEnv::enter(session));
             }
             log::info!(
@@ -2028,7 +2027,6 @@ mod tests {
         assert!(guard.is_some(), "档位不符时必须重新绑定，不能沿用残留环境");
         let bound = current_env().expect("admin 绑定后线程上有环境");
         assert_eq!(bound.kind(), super::super::EnvKind::Local);
-        assert!(!bound.is_denied());
         // 没有用户选定的工作区时，默认工作区落在该用户 data 下的 `workspaces/`，
         // 不会把宿主临时目录当成工作区。
         assert!(
@@ -2527,7 +2525,6 @@ mod tests {
         let env = current_env().expect("绑定后必须能读到环境");
         assert_eq!(env.kind(), crate::env::EnvKind::Local);
         assert_eq!(env.workspace_root().to_string_lossy(), workspace);
-        assert!(!env.is_denied(), "local 档位不是「未绑定」");
         assert!(!env.path_map().is_host_passthrough());
 
         // 回归：以前工具线程拿到的是 DeniedEnv，这里报「工作区目录无效或不存在」。
@@ -2720,7 +2717,6 @@ mod tests {
                 .expect("admin 的面板请求不能报错");
 
         assert_eq!(bound.env().kind(), crate::env::EnvKind::Local);
-        assert!(!bound.env().is_denied(), "admin 不是「未绑定」");
         let workspace = bound.env().workspace_root().to_path_buf();
         init_repo_with_untracked(&workspace);
 
@@ -2767,7 +2763,6 @@ mod tests {
             crate::env::EnvKind::Local,
             "普通用户不能绑到宿主"
         );
-        assert!(!bound.env().is_denied(), "拿到的是真沙箱，不是「未绑定」");
         assert_eq!(bound.env().workspace_root(), Path::new("/data/workspaces"));
 
         drop(bound);
@@ -2846,7 +2841,6 @@ mod tests {
             bind_workspace_request_inner(&cfg, Some(&conv), Some("admin"), dir.path(), &acquire)
                 .expect("admin 面板要切回宿主");
         assert_eq!(bound.env().kind(), crate::env::EnvKind::Local);
-        assert!(!bound.env().is_denied());
         drop(bound);
         drop(leaked);
         release(&conv);
@@ -2979,7 +2973,7 @@ mod tests {
         crate::user_ctx::evict(uid);
 
         let calls = AtomicUsize::new(0);
-        let env = ensure_user_env_with(
+        ensure_user_env_with(
             &cfg,
             uid,
             true,
@@ -3002,7 +2996,6 @@ mod tests {
         .expect("容器档位下预热要建容器");
 
         assert_eq!(calls.load(Ordering::SeqCst), 1, "必须调用一次建容器");
-        assert!(!env.is_denied(), "拿到的不能是「未绑定」占位");
         forget_user_env(&key);
     }
 

@@ -394,17 +394,6 @@ pub struct DesktopEndpoint {
 pub trait Environment: Send + Sync {
     fn kind(&self) -> EnvKind;
 
-    /// 是否是「环境没绑定」的占位实现。
-    ///
-    /// 生产代码不再构造这种环境（没有会话环境时入口直接失败），只剩
-    /// `#[cfg(test)]` 的 [`test_denied_env`] 用它覆盖「拒绝执行而不是回落宿主」
-    /// 的那批守卫分支。占位实现的 `kind()` 报 `Headless` 是**刻意**的：调用方靠
-    /// `kind() != Local` 决定"不要碰宿主"。但只凭 kind 分不出"沙箱环境"和
-    /// "环境压根没绑定"，需要区分时问这里，别去比对 `kind()`。
-    fn is_denied(&self) -> bool {
-        false
-    }
-
     /// 执行环境的操作系统标签（`Linux` / `macOS` / `Windows`）。
     ///
     /// `None` = 与宿主同 OS（local 档位）。沙箱档位返回 **guest** 的 OS：提示词里
@@ -548,10 +537,10 @@ where
 
 /// 测试用的**拒绝执行**环境：`kind = Headless`、恒等映射，但拒绝一切 IO。
 ///
-/// 生产代码不再有「未绑定占位」环境：没有会话环境时，入口一律显式失败
+/// 生产代码没有「未绑定占位」环境：没有会话环境时，入口一律显式失败
 /// （`require_session` / `ctx_for_entry` / `Option<&dyn Environment>`），不存在
-/// 「按部署档位兜底」这一档。这里留一份夹具，让「拒绝执行而不是回落宿主」的那批
-/// 守卫分支仍能被覆盖。
+/// 「按部署档位兜底」这一档。这里留一份夹具，给需要「当前没有绑定执行环境」
+/// 这一形态的用例**显式**使用：IO 一律报错，碰不到宿主。
 #[cfg(test)]
 struct TestDeniedEnv {
     workspace: PathBuf,
@@ -584,10 +573,6 @@ impl TestDeniedEnv {
 impl Environment for TestDeniedEnv {
     fn kind(&self) -> EnvKind {
         EnvKind::Headless
-    }
-    /// 让调用方能区分「沙箱环境」和「环境没绑定」（见 [`Environment::is_denied`]）。
-    fn is_denied(&self) -> bool {
-        true
     }
     /// 别让默认实现报「不支持交互式终端」——真正原因是环境没绑定。
     fn pty_open(&self, _spec: PtySpec) -> Result<Box<dyn PtyHandle>> {
@@ -868,7 +853,7 @@ fn path_is_host_owned(path: &Path) -> bool {
 }
 
 fn session_io_env() -> Option<Arc<dyn Environment>> {
-    current_env().filter(|env| !env.is_denied())
+    current_env()
 }
 
 /// 会话 IO 的落点：绑定了环境就问它，只有 Local 档位才允许问宿主。
@@ -942,7 +927,7 @@ pub(crate) fn session_io(path: &Path, op: &str) -> Result<SessionIo> {
 /// 环境，兜底只会把漏绑定藏成别处的错误——沙箱部署下报「工作区不存在」，local
 /// 部署下把命令跑到宿主上。
 ///
-/// 错误文案刻意**不复用**工作区那套（[`WorkspaceDirState::Unbound`]）：那是
+/// 错误文案刻意**不复用**工作区那套（[`WorkspaceDirState`]）：那是
 /// 「工作区不可用」的措辞，这里是「调用方要求显式绑定」的契约问题，指向不同。
 pub fn require_session() -> Result<SessionEnv> {
     current_session().ok_or_else(|| {
@@ -955,18 +940,14 @@ pub fn require_session() -> Result<SessionEnv> {
 
 /// 工作区目录的检查结果。
 ///
-/// 三种失败必须分开：以前"环境没绑定"和"沙箱里没有这个路径"都被报成
-/// 「工作区目录无效或不存在」，可实际查的是**宿主**路径——报错把人带到完全
-/// 错误的方向（见 `docs` 里 admin + 沙箱档位部署的排查记录）。
+/// 以前「环境没绑定」和「沙箱里没有这个路径」都被报成「工作区目录无效或不存在」，
+/// 可实际查的是**宿主**路径——报错把人带到完全错误的方向（见 `docs` 里 admin +
+/// 沙箱档位部署的排查记录）。现在「没绑定」由调用方显式表达（`env = None`），
+/// 这里只剩「在 / 不在」两种结果，`error()` 再按档位选文案。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceDirState {
     /// 目录可用。
     Present,
-    /// 本线程没有绑定执行环境（`env.is_denied()` 的占位环境）。
-    ///
-    /// 生产入口已经不会拿到这种环境（没有会话环境时入口直接失败）；保留这个
-    /// 分支是为了让「拒绝执行」形态的守卫与夹具仍能被覆盖。
-    Unbound,
     /// 环境里确实没有这个目录。
     Missing,
 }
@@ -978,9 +959,6 @@ impl WorkspaceDirState {
     pub fn error(self, kind: EnvKind, workspace: &Path) -> Option<anyhow::Error> {
         match self {
             Self::Present => None,
-            Self::Unbound => Some(anyhow::anyhow!(
-                "执行环境未绑定：本部署配置了沙箱档位，但当前会话没有绑定执行环境"
-            )),
             Self::Missing if kind == EnvKind::Local => Some(anyhow::anyhow!(
                 "工作区目录无效或不存在: {}",
                 workspace.display()
@@ -1006,9 +984,6 @@ pub fn workspace_dir_state(env: Option<&dyn Environment>, path: &Path) -> Worksp
             WorkspaceDirState::Missing
         };
     };
-    if env.is_denied() {
-        return WorkspaceDirState::Unbound;
-    }
     let present = if env.kind() == EnvKind::Local {
         path.is_dir()
     } else {
@@ -1291,9 +1266,9 @@ mod tests {
     ///
     /// - `LocalEnv::for_user`（Local 档位的用户树）不是直通：它只挂该用户的
     ///   home / data。所以「Local ⟺ 直通」并不成立，别为了对称把用户树改成整机视图。
-    /// - 未绑定占位（`#[cfg(test)]` 的 [`test_denied_env`]）是 `Headless` + 恒等映射，
-    ///   但它拒绝一切 IO，不是「沙箱配了直通」——用 `is_denied()` 区分，不要比 `kind()`。
-    ///   生产代码不再构造它，所以下面的不变量在生产实现上是无例外的。
+    /// - 测试夹具 [`test_denied_env`] 是 `Headless` + 恒等映射，但它拒绝一切 IO，
+    ///   不是「沙箱配了直通」。生产代码不构造它，所以下面的不变量在生产实现上是
+    ///   无例外的。
     #[test]
     fn host_passthrough_only_in_local_kind() {
         use super::envd_backed::{EnvdBackedEnv, SandboxControl};
@@ -1367,10 +1342,9 @@ mod tests {
             );
         }
 
-        // 4. 未绑定占位：唯一允许「非 Local + 恒等映射」的实现，它拒绝一切 IO。
-        //    生产代码不再构造它（没有会话环境时入口直接失败），这里只剩夹具。
+        // 4. 测试夹具：唯一允许「非 Local + 恒等映射」的实现，它拒绝一切 IO。
+        //    生产代码不构造它（没有会话环境时入口直接失败），这里只剩夹具。
         let denied = test_denied_env();
-        assert!(denied.is_denied());
         assert_ne!(denied.kind(), EnvKind::Local);
     }
 
@@ -1740,16 +1714,7 @@ mod tests {
     }
 
     #[test]
-    fn denied_env_is_identifiable() {
-        // 光看 kind() 分不出"沙箱"和"没绑定"——必须能问出来。
-        let denied = test_denied_env();
-        assert!(denied.is_denied());
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!LocalEnv::new(dir.path()).is_denied());
-    }
-
-    #[test]
-    fn workspace_dir_state_separates_unbound_from_missing() {
+    fn workspace_dir_state_matches_host_for_none_and_local() {
         let dir = tempfile::tempdir().unwrap();
         let present = dir.path();
         let missing = dir.path().join("nope");
@@ -1774,25 +1739,11 @@ mod tests {
             workspace_dir_state(Some(&local), &missing),
             WorkspaceDirState::Missing
         );
-
-        // 没绑定的沙箱档位：必须报「未绑定」，不能报「不存在」。
-        let denied = test_denied_env();
-        assert_eq!(
-            workspace_dir_state(Some(denied.as_ref()), present),
-            WorkspaceDirState::Unbound
-        );
     }
 
     #[test]
     fn workspace_dir_error_names_the_real_cause() {
         let ws = Path::new("/tmp/pointer-ws-error-text");
-        let unbound = WorkspaceDirState::Unbound
-            .error(EnvKind::Headless, ws)
-            .unwrap()
-            .to_string();
-        assert!(unbound.contains("执行环境未绑定"), "{unbound}");
-        assert!(!unbound.contains("工作区目录无效"), "{unbound}");
-
         let missing_sandbox = WorkspaceDirState::Missing
             .error(EnvKind::Headless, ws)
             .unwrap()
@@ -2484,26 +2435,33 @@ mod tests {
         }
     }
 
-    /// 架构守卫：`effective_env` / `DeniedEnv` / `denied_placeholder` 已经不存在。
+    /// 架构守卫：`effective_env` / `DeniedEnv` / `denied_placeholder` / `is_denied` 已经不存在。
     ///
-    /// 这三个符号曾经实现「按部署档位兜底」：本线程没绑定时给出一个与会话无关的
+    /// 前三个符号曾经实现「按部署档位兜底」：本线程没绑定时给出一个与会话无关的
     /// 环境（沙箱部署下是 `DeniedEnv`，把漏绑定伪装成「沙箱里没这个路径」；local
     /// 部署下是一个与当前会话无关的 `LocalEnv`，命令可能跑到宿主上）。
+    /// `Environment::is_denied` 是配套的「这份环境是不是未绑定占位」探针，生产实现
+    /// 已经没有「未绑定占位」这一档，探针本身也就没有意义了。
     ///
     /// 现在没有会话环境的入口一律显式失败（[`require_session`] /
     /// `session_ctx::ctx_for_entry` / `Option<&dyn Environment>`），环境只能由调用方
     /// 给。所以守卫的目标从「别调用」变成「**这个符号不存在**」：全仓生产代码
-    /// （含集成测试）出现这三个名字就红。注释行不算——历史说明留在这里无害。
+    /// （含集成测试）出现这些名字就红。注释行不算——历史说明留在这里无害。
     ///
-    /// 扫描范围是 `crates/`、`server/`、`src-tauri/` 全量：这三个符号原本散落在工具层、
+    /// 扫描范围是 `crates/`、`server/`、`src-tauri/` 全量：这些符号原本散落在工具层、
     /// 媒体管线、通道出站与 UI 入口，只扫某几层会留下回潮的口子。
     /// `scan_symbol_hits` 只看第一个行首 `#[cfg(test)]` 之前的部分，所以本测试自己的
     /// 字符串字面量与单测夹具不会被算成命中。
     #[test]
-    fn effective_env_and_denied_env_are_gone() {
+    fn removed_env_fallback_symbols_stay_gone() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut hits: Vec<(String, usize)> = Vec::new();
-        for symbol in ["effective_env", "DeniedEnv", "denied_placeholder"] {
+        for symbol in [
+            "effective_env",
+            "DeniedEnv",
+            "denied_placeholder",
+            "is_denied",
+        ] {
             for target in ["crates", "server", "src-tauri"] {
                 scan_symbol_hits(&repo.join(target), &repo, symbol, &mut hits);
             }
@@ -2511,7 +2469,7 @@ mod tests {
 
         assert!(
             hits.is_empty(),
-            "这三个符号已经删除（没有会话环境时入口显式失败，不再有部署档位兜底）：\n{}\n\n\
+            "这些符号已经删除（没有会话环境时入口显式失败，不再有部署档位兜底）：\n{}\n\n\
              说明：需要环境就从调用方拿（`&SessionCtx` / `&Arc<dyn Environment>` /\n\
              `env::require_session()`）；确实要宿主能力就显式写 `host_env()` 并说明理由。",
             hits.iter()

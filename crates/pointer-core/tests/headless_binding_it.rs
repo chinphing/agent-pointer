@@ -109,7 +109,6 @@ fn headless_binding_end_to_end() {
         current_env().expect("绑定后线程上必须有会话环境").kind(),
         EnvKind::Local
     );
-    assert!(!current_env().expect("绑定后线程上必须有会话环境").is_denied());
     assert!(session_env::cached_sandbox_id(admin_conv).is_none());
     drop(admin_guard);
     session_env::release(admin_conv);

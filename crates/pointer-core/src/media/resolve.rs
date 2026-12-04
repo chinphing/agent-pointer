@@ -72,6 +72,11 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
 
     if is_storage_rel_path(trimmed) {
         let rel = trimmed.trim_start_matches('/');
+        // 用户卷编码（`home:` / `data:`）里没有会话段时（`workspaces/…`、`memories/…`），
+        // 宿主侧推不出归属；只有当前会话的卷根能给出它。落在自己的卷里就认。
+        if let Some(path) = resolve_user_rel_under_session(session.as_ref(), rel) {
+            return accept_stored_media_path(session.as_ref(), path);
+        }
         // 本入口没有 actor：先按「无身份」解析（用户作用域 rel 会被拒绝），
         // 再走 unscoped 兜底——同一 rel 的结果不再取决于线程有没有绑定身份。
         let path = match media_abs_path(None, rel) {
@@ -198,6 +203,45 @@ fn accept_stored_media_path(
     Ok(path)
 }
 
+/// `home:` / `data:` 相对键在**当前会话卷内**解析。
+///
+/// 带会话段的键（`attachments/{conv}/…`）由 [`super::store::media_abs_path`] 自己
+/// 推用户；`workspaces/…`、`memories/…` 这类没有会话段的键推不出来，只能靠当前会话
+/// 的两棵卷根。canonicalize 后必须仍在卷根内，`..` / 符号链接逃逸一律拒绝。
+fn resolve_user_rel_under_session(
+    session: Option<&crate::env::SessionEnv>,
+    raw: &str,
+) -> Option<PathBuf> {
+    use crate::user_data_paths::{UserRelPath, UserRootKind};
+
+    let session = session?;
+    let stored = UserRelPath::decode(raw).ok()?;
+    let scope = session.scope();
+    let root = match stored.root {
+        UserRootKind::Home => &scope.home_host,
+        UserRootKind::Data => &scope.data_host,
+    };
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    // 宿主口径的 realpath：`..` / 符号链接解开后必须仍在卷根内。
+    let host = crate::env::process_io();
+    let canonical = host.canonicalize(&root.join(&stored.rel)).ok()?;
+    let root_canonical = host.canonicalize(root).unwrap_or_else(|_| root.clone());
+    if !canonical.starts_with(&root_canonical) {
+        log::warn!(
+            "resolve_local_media_path: user rel escaped session root {} -> {}",
+            root.display(),
+            canonical.display()
+        );
+        return None;
+    }
+    match host.metadata(&canonical) {
+        Ok(meta) if meta.is_file || meta.is_dir => Some(canonical),
+        _ => None,
+    }
+}
+
 /// 调用方直接给出的宿主路径。翻成会话环境路径；没有会话或未映射则拒绝。
 fn accept_host_media_path(
     session: Option<&crate::env::SessionEnv>,
@@ -303,5 +347,40 @@ mod tests {
             "{msg}"
         );
         let _ = fs::remove_file(&real);
+    }
+
+    /// 用户卷编码里没有会话段（`workspaces/…`）时，宿主侧推不出用户；
+    /// 当前会话的卷根能给出归属，同一个键必须能读回同一份字节。
+    #[test]
+    fn user_volume_rel_without_conversation_segment_resolves_in_session() {
+        use std::fs;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let workspace = data.join("workspaces");
+        for dir in [&home, &data, &workspace] {
+            fs::create_dir_all(dir).expect("dir");
+        }
+        let file = workspace.join("x").join("a.txt");
+        fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+        fs::write(&file, b"container-bytes").expect("write");
+
+        let session =
+            crate::env::SessionEnv::open_roots("u:volume-resolve", &home, &data, &workspace)
+                .expect("session");
+        let _guard = crate::env::EnvironmentGuard::enter(session);
+
+        let resolved = resolve_local_media_path("data:workspaces/x/a.txt").expect("resolve");
+        assert_eq!(fs::read(&resolved).expect("read"), b"container-bytes");
+
+        assert!(resolve_local_media_path("data:workspaces/x/missing.txt").is_err());
+        // `..` 由 UserRelPath 拒绝，绝不落地到卷根之外。
+        assert!(resolve_local_media_path("data:../outside.txt").is_err());
+    }
+
+    /// 没有会话时同一个键解析不出来——不静默退化成宿主路径。
+    #[test]
+    fn user_volume_rel_needs_a_session() {
+        assert!(resolve_local_media_path("data:workspaces/x/a.txt").is_err());
     }
 }

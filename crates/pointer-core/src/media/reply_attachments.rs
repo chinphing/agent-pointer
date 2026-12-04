@@ -11,7 +11,8 @@ use super::media_marker::{resolve_media_marker_path, split_attachment_id_query};
 use super::path_hint::MEDIA_URI_SCHEME;
 use super::resolve::resolve_local_media_path;
 use super::store::{
-    app_data_media_rel_from_abs, register_sandbox_output_file, short_attachment_id_from_sandbox_rel,
+    app_data_media_rel_from_abs, register_sandbox_output_file,
+    short_attachment_id_from_sandbox_rel, user_volume_rel_from_abs,
 };
 
 pub fn attachments_from_reply_paths(paths: &[String]) -> Vec<MediaAttachment> {
@@ -73,7 +74,10 @@ fn attachment_from_media_ref(raw: &str) -> Option<MediaAttachment> {
         .and_then(short_attachment_id_from_sandbox_rel)
         .is_none()
     {
-        storage_rel_path = app_data_media_rel_from_abs(&resolved);
+        // 用户卷（home / data）内的文件优先编码成 `home:` / `data:` 相对键：
+        // 容器产物落在用户卷里，历史 app-data 目录一个都认不出，只能退化成宿主绝对路径。
+        storage_rel_path = user_volume_media_rel_from_abs(&resolved)
+            .or_else(|| app_data_media_rel_from_abs(&resolved));
     }
     if storage_rel_path
         .as_deref()
@@ -131,6 +135,26 @@ fn attachment_from_media_ref(raw: &str) -> Option<MediaAttachment> {
         remote_url: None,
         oss_object_key: None,
     })
+}
+
+/// 用户卷（`home` / `data`）内的文件 → `home:` / `data:` 相对键。
+///
+/// 容器产物落在用户卷里：历史 app-data 目录（`conversation-media/` 等）一个都认不出，
+/// 只能退化成宿主绝对路径——容器重建就断。这里按**当前会话**的卷根编码，再用既有
+/// [`resolve_local_media_path`] 校验一次能解回来；解不回来就不登记这个键。
+fn user_volume_media_rel_from_abs(resolved: &Path) -> Option<String> {
+    let session = crate::env::current_session()?;
+    let rel = user_volume_rel_from_abs(session.environment().as_ref(), resolved)?;
+    match resolve_local_media_path(&rel) {
+        Ok(_) => Some(rel),
+        Err(e) => {
+            log::warn!(
+                "reply attachment: user volume rel {rel} for {} not readable: {e:#}",
+                resolved.display()
+            );
+            None
+        }
+    }
 }
 
 fn classify_media_ref(rel: &str) -> (Option<String>, Option<String>) {
@@ -358,5 +382,168 @@ mod tests {
         assert_eq!(atts.len(), 1);
         assert_eq!(atts[0].kind, "image");
         assert_eq!(atts[0].file_name, "pointer_test_valid.png");
+    }
+
+    /// 容器档位的最小环境：guest `/home/pointer`、`/data` 落到宿主两棵目录。
+    struct VolumeEnv {
+        map: crate::env::PathMap,
+        home: PathBuf,
+        data: PathBuf,
+        workspace: PathBuf,
+    }
+
+    impl crate::env::Environment for VolumeEnv {
+        fn kind(&self) -> crate::env::EnvKind {
+            crate::env::EnvKind::Headless
+        }
+        fn workspace_root(&self) -> &std::path::Path {
+            &self.workspace
+        }
+        fn skills_root(&self) -> &std::path::Path {
+            std::path::Path::new("/home/pointer/.pointer/skills")
+        }
+        fn home_root(&self) -> &std::path::Path {
+            &self.home
+        }
+        fn data_root(&self) -> &std::path::Path {
+            &self.data
+        }
+        fn capabilities(&self) -> crate::env::Capabilities {
+            crate::env::Capabilities::headless()
+        }
+        fn path_map(&self) -> &crate::env::PathMap {
+            &self.map
+        }
+        fn exec(
+            &self,
+            _argv: &[String],
+            _opts: crate::env::ExecOptions,
+        ) -> anyhow::Result<crate::env::ExecOutput> {
+            anyhow::bail!("VolumeEnv: exec not used")
+        }
+        fn spawn(
+            &self,
+            _argv: &[String],
+            _opts: crate::env::SpawnOptions,
+        ) -> anyhow::Result<Box<dyn crate::env::ChildHandle>> {
+            anyhow::bail!("VolumeEnv: spawn not used")
+        }
+        fn read_file(&self, path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+            Ok(fs::read(self.map.to_host(path)?)?)
+        }
+        fn write_file(&self, path: &std::path::Path, data: &[u8]) -> anyhow::Result<()> {
+            let host = self.map.to_host(path)?;
+            if let Some(parent) = host.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(host, data)?;
+            Ok(())
+        }
+        fn list_dir(&self, _path: &std::path::Path) -> anyhow::Result<Vec<crate::env::DirEntry>> {
+            anyhow::bail!("VolumeEnv: list_dir not used")
+        }
+        fn metadata(&self, path: &std::path::Path) -> anyhow::Result<crate::env::FileMetadata> {
+            let host = self.map.to_host(path)?;
+            let meta = fs::metadata(&host)?;
+            Ok(crate::env::FileMetadata {
+                is_file: meta.is_file(),
+                is_dir: meta.is_dir(),
+                is_symlink: meta.file_type().is_symlink(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        }
+        fn canonicalize(&self, path: &std::path::Path) -> anyhow::Result<PathBuf> {
+            Ok(path.to_path_buf())
+        }
+        fn create_dir_all(&self, path: &std::path::Path) -> anyhow::Result<()> {
+            fs::create_dir_all(self.map.to_host(path)?)?;
+            Ok(())
+        }
+        fn read_to_string(&self, path: &std::path::Path) -> anyhow::Result<String> {
+            Ok(String::from_utf8(self.read_file(path)?)?)
+        }
+        fn open_reader(
+            &self,
+            _path: &std::path::Path,
+        ) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
+            anyhow::bail!("VolumeEnv: open_reader not used")
+        }
+        fn walk(
+            &self,
+            _root: &std::path::Path,
+            _opts: crate::env::WalkOptions,
+        ) -> anyhow::Result<Vec<crate::env::WalkEntry>> {
+            anyhow::bail!("VolumeEnv: walk not used")
+        }
+        fn remove_file(&self, path: &std::path::Path) -> anyhow::Result<()> {
+            Ok(fs::remove_file(self.map.to_host(path)?)?)
+        }
+        fn remove_dir_all(&self, path: &std::path::Path) -> anyhow::Result<()> {
+            Ok(fs::remove_dir_all(self.map.to_host(path)?)?)
+        }
+        fn set_executable(&self, _path: &std::path::Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// S7：容器里写到 `/data/workspaces/...` 的产物要登记成 `data:` 相对键 + 短 ID，
+    /// 而不是退化成宿主绝对路径（容器重建即断）。
+    #[test]
+    fn container_data_volume_output_becomes_data_rel_with_short_id() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home_host = tmp.path().join("users/u/home");
+        let data_host = tmp.path().join("users/u/data");
+        let workspace = data_host.join("workspaces");
+        for dir in [&home_host, &data_host, &workspace] {
+            fs::create_dir_all(dir).expect("dir");
+        }
+        let inner = VolumeEnv {
+            map: crate::env::PathMap::new(vec![
+                crate::env::Mount::new(&home_host, "/home/pointer", false),
+                crate::env::Mount::new(&data_host, "/data", false),
+            ]),
+            home: PathBuf::from("/home/pointer"),
+            data: PathBuf::from("/data"),
+            workspace: PathBuf::from("/data/workspaces"),
+        };
+        let session = crate::env::SessionEnv::try_new(
+            std::sync::Arc::new(inner),
+            crate::env::SessionScope {
+                id: "u:reply-volume".into(),
+                home_host: home_host.clone(),
+                data_host: data_host.clone(),
+            },
+        )
+        .expect("session");
+        let _guard = crate::env::EnvironmentGuard::enter(session);
+
+        let bytes = b"container bytes";
+        let host_file = workspace.join("x").join("f4755a4a7c9e_fw.txt");
+        fs::create_dir_all(host_file.parent().expect("parent")).expect("dir");
+        fs::write(&host_file, bytes).expect("write");
+
+        let atts = attachments_from_reply_paths(&["/data/workspaces/x/f4755a4a7c9e_fw.txt".into()]);
+        assert_eq!(atts.len(), 1);
+        assert_eq!(
+            atts[0].storage_rel_path.as_deref(),
+            Some("data:workspaces/x/f4755a4a7c9e_fw.txt")
+        );
+        assert_eq!(atts[0].id, "f4755a4a7c9e");
+        // 文件已经在卷里：没有复制出第二份。
+        assert_eq!(
+            fs::read_dir(workspace.join("x")).expect("dir").count(),
+            1,
+            "user volume output must not be copied"
+        );
+
+        let rel = atts[0].storage_rel_path.clone().expect("rel");
+        let resolved = resolve_local_media_path(&rel).expect("rel resolves");
+        let read_back = crate::env::current_session()
+            .expect("session")
+            .environment()
+            .read_file(&resolved)
+            .expect("read");
+        assert_eq!(read_back, bytes);
     }
 }

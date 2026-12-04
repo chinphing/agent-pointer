@@ -546,6 +546,58 @@ pub fn app_data_media_rel_from_abs(path: &Path) -> Option<String> {
     None
 }
 
+/// 宿主绝对路径 → 用户卷相对键（`home:{rel}` / `data:{rel}`）。
+///
+/// 卷根取**给定会话环境**的两棵根：容器里 `home_root` / `data_root` 是 guest
+/// `/home/pointer` / `/data`，经路径表翻成宿主上的挂载目录。所以容器里写下的
+/// `/data/workspaces/x/a.txt` 与宿主 `users/{key}/data/workspaces/x/a.txt` 编码出
+/// 同一个键——容器重建后键仍然指向同一份文件。
+///
+/// 恒等映射（整机视图）与未绑定环境一律返回 `None`：那两棵根不是用户卷。
+/// `abs_host_path` 先 canonicalize 再比前缀，`..` 与符号链接都逃不出卷根。
+pub fn user_volume_rel_from_abs(
+    env: &dyn crate::env::Environment,
+    abs_host_path: &Path,
+) -> Option<String> {
+    use crate::user_data_paths::{UserRelPath, UserRootKind};
+
+    if env.is_denied() || env.path_map().is_host_passthrough() {
+        return None;
+    }
+    // 宿主口径的 realpath：`..` 与符号链接在这里被解开，之后才比卷根前缀。
+    let host = crate::env::process_io();
+    let abs = host.canonicalize(abs_host_path).ok()?;
+    // home 与 data 在真实布局里是兄弟目录；万一被指到同一棵树上，取更深的那条根。
+    let mut best: Option<(usize, UserRelPath)> = None;
+    for root in [UserRootKind::Home, UserRootKind::Data] {
+        let guest_root = match root {
+            UserRootKind::Home => env.home_root(),
+            UserRootKind::Data => env.data_root(),
+        };
+        if guest_root.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(host_root) = env.path_map().to_host(guest_root) else {
+            continue;
+        };
+        let host_root = host.canonicalize(&host_root).unwrap_or(host_root);
+        let Ok(rel) = abs.strip_prefix(&host_root) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(stored) = UserRelPath::new(root, rel) else {
+            continue;
+        };
+        let depth = host_root.components().count();
+        if best.as_ref().is_none_or(|(current, _)| depth > *current) {
+            best = Some((depth, stored));
+        }
+    }
+    best.map(|(_, stored)| stored.encode())
+}
+
 pub fn save_attachment_bytes(
     conversation_id: &str,
     _attachment_id: &str,
@@ -1299,5 +1351,76 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("宿主绝对路径不能打开"), "{msg}");
         assert!(!msg.contains("host-secret"), "{msg}");
+    }
+
+    fn volume_env(root: &Path) -> (crate::env::LocalEnv, PathBuf, PathBuf) {
+        let home = root.join("home");
+        let data = root.join("data");
+        let workspace = data.join("workspaces");
+        for dir in [&home, &data, &workspace] {
+            fs::create_dir_all(dir).expect("dir");
+        }
+        (
+            crate::env::LocalEnv::for_user(&home, &data, &workspace),
+            home,
+            data,
+        )
+    }
+
+    #[test]
+    fn user_volume_rel_encodes_data_and_home_roots() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (env, home, data) = volume_env(tmp.path());
+
+        let in_data = data
+            .join("workspaces")
+            .join("x")
+            .join("f4755a4a7c9e_fw.txt");
+        fs::create_dir_all(in_data.parent().expect("parent")).expect("dir");
+        fs::write(&in_data, b"data-bytes").expect("write");
+        let rel = user_volume_rel_from_abs(&env, &in_data).expect("data rel");
+        assert_eq!(rel, "data:workspaces/x/f4755a4a7c9e_fw.txt");
+        // 短 ID 沿用文件名里已有的 12 位前缀，不另起规则。
+        assert_eq!(
+            short_attachment_id_from_sandbox_rel(&rel).as_deref(),
+            Some("f4755a4a7c9e")
+        );
+
+        let in_home = home.join(".pointer").join("notes").join("a.txt");
+        fs::create_dir_all(in_home.parent().expect("parent")).expect("dir");
+        fs::write(&in_home, b"home-bytes").expect("write");
+        assert_eq!(
+            user_volume_rel_from_abs(&env, &in_home).as_deref(),
+            Some("home:.pointer/notes/a.txt")
+        );
+
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"x").expect("write");
+        assert!(user_volume_rel_from_abs(&env, &outside).is_none());
+    }
+
+    /// 符号链接指向卷外时，canonicalize 后不再落在卷根下 → 不编码。
+    #[cfg(unix)]
+    #[test]
+    fn user_volume_rel_rejects_symlink_escape() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (env, _home, data) = volume_env(tmp.path());
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"secret").expect("write");
+        let link = data.join("workspaces").join("leak.txt");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+        assert!(user_volume_rel_from_abs(&env, &link).is_none());
+    }
+
+    /// 整机恒等映射 / 未绑定环境没有「用户卷」，一律不编码。
+    #[test]
+    fn user_volume_rel_refuses_host_passthrough_env() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let env = crate::env::LocalEnv::new(tmp.path());
+        let file = tmp.path().join("a.txt");
+        fs::write(&file, b"x").expect("write");
+        assert!(user_volume_rel_from_abs(&env, &file).is_none());
+        let process = crate::env::process_io();
+        assert!(user_volume_rel_from_abs(process.as_ref(), &file).is_none());
     }
 }

@@ -63,19 +63,34 @@ impl Default for DockerSpec {
 }
 
 impl DockerSpec {
-    /// 规格指纹：镜像 + 档位 + 挂载 + 工作目录。
+    /// 规格指纹：镜像**内容** + 档位 + 挂载 + 工作目录。
     ///
     /// 容器名按会话固定，但规格会变（换镜像、换档位、换项目目录）。
     /// 复用时必须比对指纹，否则会拿旧镜像的容器继续用——表现为
     /// "改了配置没生效"。这是 OpenClaw 的 `configHash` 思路。
-    pub fn fingerprint(&self) -> String {
+    ///
+    /// `image_id` 是 [`resolve_image_id`] 解析出的镜像 ID（`sha256:...`，内容寻址）。
+    /// 镜像名（`:latest`）重建后**不变**，只 hash 名字的话「重建镜像 → 旧容器被复用
+    /// → 用户看到的还是旧桌面」。ID 拿不到（镜像还没构建 / inspect 失败）时回落镜像名：
+    /// 创建流程不因此报错，后面的 `docker run` 会给出明确错误。
+    pub fn fingerprint(&self, image_id: Option<&str>) -> String {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         let mut hasher = DefaultHasher::new();
         // 契约版本：改了入口脚本、注入的环境变量、挂载语义就 +1。
         // 不这么做的话，改完配置旧容器会被继续复用，表现为"改了没生效"。
         SPEC_VERSION.hash(&mut hasher);
-        self.image.hash(&mut hasher);
+        // 来源标记：区分「镜像 ID」和「镜像名」，避免两者偶然同串时算出同一个指纹。
+        match image_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => {
+                true.hash(&mut hasher);
+                id.hash(&mut hasher);
+            }
+            None => {
+                false.hash(&mut hasher);
+                self.image.hash(&mut hasher);
+            }
+        }
         format!("{:?}", self.tier).hash(&mut hasher);
         self.workdir.hash(&mut hasher);
         // 配额变了也要重建：旧容器没有 --memory，复用等于配额不生效。
@@ -138,6 +153,9 @@ impl DockerSpec {
 /// v14 → v15：envd 随容器自启（root via sudo），不再事后 `docker exec` 拉起。
 /// v15 → v16：浏览器固定开 CDP（只在容器内 `127.0.0.1:9222`，宿主不发布），
 ///   并把宿主界面语言注入容器（`LANG` / `LANGUAGE` / `LC_ALL` / `POINTER_UI_LANG`）。
+///
+/// 现在镜像**内容**（`docker image inspect` 的 ID）也进指纹（见
+/// [`DockerSpec::fingerprint`]），重建镜像不必再 +1；这个常量只管容器契约。
 const SPEC_VERSION: u32 = 17; // Node 24 + npm in the image
 
 /// 构造 `docker run` 参数。
@@ -499,6 +517,46 @@ fn probe_engine(program: &str, timeout: Duration) -> Result<()> {
     Err(DockerEngineUnresponsive(engine_unresponsive_message(timeout, &detail)).into())
 }
 
+/// 解析镜像 ID（`sha256:...`）——内容寻址，镜像重建就变。
+///
+/// 创建 / 复用判定前读一次即可（每次创建一次，不是每次工具调用）。复用
+/// [`run_docker_cmd`] 的超时与杀进程逻辑，不另起一套进程管理。
+///
+/// 取不到就返回 `None`（镜像还没构建、inspect 失败、创建预算已耗尽）：
+/// 指纹回落镜像名字，创建流程**不**因此报错——后续 `docker run` 会给出
+/// 「镜像不存在」这类明确错误，比在这里吞掉更好定位。
+fn resolve_image_id(program: &str, image: &str, timeout: Duration) -> Option<String> {
+    if timeout.is_zero() {
+        log::info!("docker: 创建预算已耗尽，跳过镜像 ID 解析；指纹回落镜像名 {image}");
+        return None;
+    }
+    let args = ["image", "inspect", "--format", "{{.Id}}", image];
+    match run_docker_cmd(program, &args, timeout) {
+        Ok(out) if out.status.success() => {
+            let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if id.is_empty() {
+                log::info!("docker: 镜像 {image} 的 ID 为空；指纹回落镜像名");
+                None
+            } else {
+                log::info!("docker: 镜像 {image} → id {id}（参与容器指纹）");
+                Some(id)
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            log::info!(
+                "docker: 解析镜像 {image} 的 ID 失败（退出码 {:?}：{stderr}）；指纹回落镜像名",
+                out.status.code()
+            );
+            None
+        }
+        Err(error) => {
+            log::info!("docker: 解析镜像 {image} 的 ID 出错（{error:#}）；指纹回落镜像名");
+            None
+        }
+    }
+}
+
 /// `create` 内的一条生命周期命令：受总预算约束；超时一律报「容器创建超时」。
 fn lifecycle_step(
     container: &str,
@@ -612,7 +670,10 @@ impl DockerEnv {
         if !Self::container_running(&container) {
             return Ok(None);
         }
-        let fingerprint = spec.fingerprint();
+        // 镜像 ID 是内容寻址：重建镜像后 ID 变 → 指纹变 → 认不回旧容器。
+        // 取不到（镜像被删 / inspect 失败）回落镜像名，交给创建路径处理。
+        let image_id = resolve_image_id("docker", &spec.image, DOCKER_LIFECYCLE_TIMEOUT);
+        let fingerprint = spec.fingerprint(image_id.as_deref());
         if Self::container_fingerprint(&container).as_deref() != Some(fingerprint.as_str()) {
             return Ok(None);
         }
@@ -695,7 +756,15 @@ impl DockerEnv {
             workspace_host.display()
         );
 
-        let fingerprint = spec.fingerprint();
+        // 创建 / 复用判定前读一次镜像 ID（内容寻址：重建镜像 → ID 变 → 指纹变
+        // → 复用判定失败 → `rm -f` 旧容器 + 用新镜像重建）。
+        // 拿不到就回落镜像名，不在这里报错——`docker run` 会给出明确错误。
+        let image_id = resolve_image_id(
+            &budget.program,
+            &spec.image,
+            budget.slice(DOCKER_LIFECYCLE_TIMEOUT),
+        );
+        let fingerprint = spec.fingerprint(image_id.as_deref());
         let container = spec.container.as_str();
         let reusable = Self::container_running_within(container, budget)?
             && Self::container_fingerprint_within(container, budget)?.as_deref()
@@ -1119,7 +1188,111 @@ mod tests {
         };
         let mut tighter = base.clone();
         tighter.memory_mb = Some(1024);
-        assert_ne!(base.fingerprint(), tighter.fingerprint());
+        assert_ne!(base.fingerprint(None), tighter.fingerprint(None));
+    }
+
+    /// 核心回归：镜像**名字**不变、内容重建（ID 变）→ 指纹必须变。
+    ///
+    /// 事故现场：改了 `docker/` 下的文件、重建 `pointer-sandbox-desktop:latest`
+    /// 之后，指纹只 hash 名字所以没变 → 旧容器被复用 → 用户看到的还是旧桌面。
+    #[test]
+    fn image_id_changes_fingerprint_even_when_name_is_unchanged() {
+        let spec = spec_for_args();
+        let old = spec.fingerprint(Some("sha256:1111111111111111111111111111111111111111"));
+        let rebuilt = spec.fingerprint(Some("sha256:2222222222222222222222222222222222222222"));
+        assert_ne!(old, rebuilt, "同名字不同镜像 ID 必须算出不同指纹");
+        assert_eq!(spec.image, spec_for_args().image, "前提：镜像名没变");
+    }
+
+    /// 同一镜像 ID 多次计算稳定（容器复用判定不能抖）。
+    #[test]
+    fn fingerprint_is_stable_for_the_same_image_id() {
+        let spec = spec_for_args();
+        let id = Some("sha256:3333333333333333333333333333333333333333");
+        assert_eq!(spec.fingerprint(id), spec.fingerprint(id));
+        assert_eq!(spec.fingerprint(id), spec_for_args().fingerprint(id));
+    }
+
+    /// ID 拿不到（镜像还没构建 / inspect 失败）回落镜像名：不 panic，且与
+    /// 「有 ID」的指纹不同（不会误判成同一份内容）。
+    #[test]
+    fn fingerprint_falls_back_to_image_name_without_id() {
+        let spec = spec_for_args();
+        let by_name = spec.fingerprint(None);
+        assert_eq!(by_name, spec.fingerprint(None), "回落路径也必须稳定");
+        assert_eq!(by_name, spec.fingerprint(Some("   ")), "空 ID 视同拿不到");
+        assert_ne!(
+            by_name,
+            spec.fingerprint(Some("sha256:4444444444444444444444444444444444444444")),
+            "名字回落的指纹不能和有 ID 的指纹撞车"
+        );
+
+        // 回落时镜像名照旧参与哈希：换镜像名仍然要重建。
+        let mut other = spec.clone();
+        other.image = "pointer-sandbox-other:latest".into();
+        assert_ne!(by_name, other.fingerprint(None));
+    }
+
+    /// `docker image inspect --format {{.Id}}` 的输出带换行：解析要 trim。
+    #[test]
+    #[cfg(unix)]
+    fn resolve_image_id_trims_inspect_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker_script(dir.path(), "echo 'sha256:abc123'");
+        let id = resolve_image_id(
+            docker.to_str().unwrap(),
+            "pointer-sandbox-headless:latest",
+            DOCKER_LIFECYCLE_TIMEOUT,
+        );
+        assert_eq!(id.as_deref(), Some("sha256:abc123"));
+    }
+
+    /// inspect 失败（镜像还没构建）→ `None`，不 panic、不冒错：创建流程继续，
+    /// 由后续 `docker run` 报「镜像不存在」。
+    #[test]
+    #[cfg(unix)]
+    fn resolve_image_id_returns_none_when_inspect_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker_script(
+            dir.path(),
+            "echo 'Error: No such image: pointer-sandbox-headless:latest' >&2\\nexit 1",
+        );
+        assert!(
+            resolve_image_id(
+                docker.to_str().unwrap(),
+                "pointer-sandbox-headless:latest",
+                DOCKER_LIFECYCLE_TIMEOUT,
+            )
+            .is_none(),
+            "inspect 失败必须回落（None），不能 panic 也不能冒错"
+        );
+
+        // 输出为空同样回落。
+        let dir = tempfile::tempdir().unwrap();
+        let empty = fake_docker_script(dir.path(), "exit 0");
+        assert!(resolve_image_id(
+            empty.to_str().unwrap(),
+            "pointer-sandbox-headless:latest",
+            DOCKER_LIFECYCLE_TIMEOUT,
+        )
+        .is_none());
+    }
+
+    /// 预算耗尽时不去 inspect（免得再等一次超时），直接回落镜像名。
+    #[test]
+    #[cfg(unix)]
+    fn resolve_image_id_skips_inspect_when_budget_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let docker = fake_docker_script(
+            dir.path(),
+            &format!("echo \"$@\" >> '{}'\\nprintf 'sha256:never\\\\n'", calls.display()),
+        );
+        assert!(resolve_image_id(docker.to_str().unwrap(), "img:latest", Duration::ZERO).is_none());
+        assert!(
+            !calls.exists(),
+            "预算为 0 时不该真的跑 docker image inspect"
+        );
     }
 
     #[test]

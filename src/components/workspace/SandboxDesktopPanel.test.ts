@@ -145,6 +145,7 @@ afterEach(() => {
   for (const app of mountedApps.splice(0)) app.unmount()
   document.body.innerHTML = ''
   restoreClipboard()
+  restoreFullscreenApi()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -201,6 +202,76 @@ function restoreClipboard() {
     Object.defineProperty(navigator, 'clipboard', originalClipboard)
   } else {
     delete (navigator as unknown as Record<string, unknown>).clipboard
+  }
+}
+
+/**
+ * 模拟浏览器 Fullscreen API（happy-dom 没实现）：给元素补 `requestFullscreen`，
+ * 给 document 补 `fullscreenElement` / `exitFullscreen`。
+ *
+ * 组件判断「是否真全屏」看的是 `document.fullscreenElement === 面板根元素`，所以这里
+ * 用一个可写的 `fullscreenTarget` 充当浏览器侧状态——测试里也能直接清掉它来模拟用户
+ * 按 Esc / F11 退出（浏览器只会派发 fullscreenchange，不会回调我们的代码）。
+ */
+let fullscreenTarget: Element | null = null
+let requestFullscreenCalls = 0
+let exitFullscreenCalls = 0
+let requestFullscreenRejects = false
+
+const originalRequestFullscreen = Object.getOwnPropertyDescriptor(
+  HTMLElement.prototype,
+  'requestFullscreen'
+)
+const originalFullscreenElement = Object.getOwnPropertyDescriptor(document, 'fullscreenElement')
+const originalExitFullscreen = Object.getOwnPropertyDescriptor(document, 'exitFullscreen')
+
+function stubFullscreenApi() {
+  fullscreenTarget = null
+  requestFullscreenCalls = 0
+  exitFullscreenCalls = 0
+  requestFullscreenRejects = false
+  Object.defineProperty(HTMLElement.prototype, 'requestFullscreen', {
+    configurable: true,
+    writable: true,
+    value: function (this: Element) {
+      requestFullscreenCalls += 1
+      if (requestFullscreenRejects) return Promise.reject(new Error('NotAllowedError'))
+      fullscreenTarget = this
+      return Promise.resolve()
+    },
+  })
+  Object.defineProperty(document, 'fullscreenElement', {
+    configurable: true,
+    get: () => fullscreenTarget,
+  })
+  Object.defineProperty(document, 'exitFullscreen', {
+    configurable: true,
+    writable: true,
+    value: () => {
+      exitFullscreenCalls += 1
+      // 浏览器退出全屏后一定会派发 fullscreenchange
+      fullscreenTarget = null
+      document.dispatchEvent(new Event('fullscreenchange'))
+      return Promise.resolve()
+    },
+  })
+}
+
+function restoreFullscreenApi() {
+  if (originalRequestFullscreen) {
+    Object.defineProperty(HTMLElement.prototype, 'requestFullscreen', originalRequestFullscreen)
+  } else {
+    delete (HTMLElement.prototype as unknown as Record<string, unknown>).requestFullscreen
+  }
+  if (originalFullscreenElement) {
+    Object.defineProperty(document, 'fullscreenElement', originalFullscreenElement)
+  } else {
+    delete (document as unknown as Record<string, unknown>).fullscreenElement
+  }
+  if (originalExitFullscreen) {
+    Object.defineProperty(document, 'exitFullscreen', originalExitFullscreen)
+  } else {
+    delete (document as unknown as Record<string, unknown>).exitFullscreen
   }
 }
 
@@ -487,7 +558,8 @@ describe('SandboxDesktopPanel', () => {
     ).toBe(false)
   })
 
-  it('全屏只铺满顶栏以下，不盖住窗口标题栏', async () => {
+  it('Fullscreen API 不可用时回落成 CSS 覆盖层：只铺满顶栏以下，不盖住窗口标题栏', async () => {
+    // happy-dom 没有 requestFullscreen —— 正好走「API 不可用」这条回落路径
     const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
     const root = host.firstElementChild as HTMLElement
     const btn = host.querySelector<HTMLElement>(`[title="${t('workspace.desktopFullscreen')}"]`)
@@ -496,8 +568,8 @@ describe('SandboxDesktopPanel', () => {
     btn!.click()
     await nextTick()
 
-    // 回归：全屏必须给窗口控件让出顶部 40px，否则「已接管」那行会被红绿灯/标题压住。
-    // macOS 用 pt-10（红绿灯是原生浮层），其它平台用 top-10（保住自绘窗口按钮）。
+    // 回归：回落态铺满的是应用窗口，必须给窗口控件让出顶部 40px，否则「已接管」那行会被
+    // 红绿灯/标题压住。macOS 用 pt-10（红绿灯是原生浮层），其它平台用 top-10（保住自绘窗口按钮）。
     expect(root.className).toContain('fixed')
     expect(root.className).toMatch(/\b(pt-10|top-10)\b/)
 
@@ -508,6 +580,112 @@ describe('SandboxDesktopPanel', () => {
     const btns = [...toolbar.querySelectorAll('button')]
     expect(btns.length).toBeGreaterThan(0)
     for (const b of btns) expect(b.className).toContain('desktop-toolbar-btn')
+  })
+
+  describe('全屏：Fullscreen API 优先，CSS 覆盖层兜底', () => {
+    /** 工具栏的全屏 / 退出全屏按钮（title 跟着状态变）。 */
+    function fullscreenBtn(host: HTMLElement, title: string) {
+      return host.querySelector<HTMLElement>(`[title="${title}"]`)
+    }
+
+    it('点全屏走 Fullscreen API：真全屏铺满显示器，不再给窗口控件留 40px', async () => {
+      stubFullscreenApi()
+      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+      const root = host.firstElementChild as HTMLElement
+      const enter = fullscreenBtn(host, t('workspace.desktopFullscreen'))
+      expect(enter).toBeTruthy()
+
+      enter!.click()
+      await nextTick()
+      await flush()
+
+      // 请求打在面板根元素上：全屏元素就是它自己（铺满整个显示器）
+      expect(requestFullscreenCalls).toBe(1)
+      expect(fullscreenTarget).toBe(root)
+      // 真全屏没有浏览器 chrome，也没有窗口控件要避让：不留 pt-10 / top-10
+      expect(root.className).toContain('fixed')
+      expect(root.className).not.toMatch(/\b(pt-10|top-10)\b/)
+      // 图标切成「退出全屏」
+      expect(fullscreenBtn(host, t('workspace.desktopExitFullscreen'))).toBeTruthy()
+    })
+
+    it('requestFullscreen 被拒时回落到 CSS 覆盖层，状态仍是全屏', async () => {
+      stubFullscreenApi()
+      requestFullscreenRejects = true
+      const info = vi.spyOn(console, 'info').mockImplementation(() => {})
+      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+      const root = host.firstElementChild as HTMLElement
+
+      fullscreenBtn(host, t('workspace.desktopFullscreen'))!.click()
+      await nextTick()
+      await flush()
+
+      expect(requestFullscreenCalls).toBe(1)
+      // 没进真全屏：回到覆盖层，重新给窗口控件让出顶部 40px
+      expect(fullscreenTarget).toBeNull()
+      expect(root.className).toContain('fixed')
+      expect(root.className).toMatch(/\b(pt-10|top-10)\b/)
+      // 仍然算全屏（按钮是「退出全屏」），只是不铺满显示器
+      expect(fullscreenBtn(host, t('workspace.desktopExitFullscreen'))).toBeTruthy()
+      // 回落只记一条 info，不弹错误
+      expect(info).toHaveBeenCalledTimes(1)
+      expect(host.textContent).not.toContain(t('workspace.desktopError'))
+    })
+
+    it('浏览器侧退出全屏（Esc / F11）时把状态同步回来', async () => {
+      stubFullscreenApi()
+      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+      const root = host.firstElementChild as HTMLElement
+
+      fullscreenBtn(host, t('workspace.desktopFullscreen'))!.click()
+      await nextTick()
+      await flush()
+      expect(root.className).toContain('fixed')
+
+      // 浏览器自己退（Esc / F11 / 系统手势）：只改自己的状态，然后派发 fullscreenchange
+      fullscreenTarget = null
+      document.dispatchEvent(new Event('fullscreenchange'))
+      await nextTick()
+
+      expect(root.className).not.toContain('fixed')
+      expect(fullscreenBtn(host, t('workspace.desktopFullscreen'))).toBeTruthy()
+    })
+
+    it('真全屏下 Esc 不重复翻转状态（交给浏览器 + fullscreenchange）', async () => {
+      stubFullscreenApi()
+      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+      const root = host.firstElementChild as HTMLElement
+
+      fullscreenBtn(host, t('workspace.desktopFullscreen'))!.click()
+      await nextTick()
+      await flush()
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      await nextTick()
+
+      // 我们不动状态：仍是全屏，等浏览器的 fullscreenchange 回来再复位
+      expect(root.className).toContain('fixed')
+      expect(fullscreenBtn(host, t('workspace.desktopExitFullscreen'))).toBeTruthy()
+      expect(exitFullscreenCalls).toBe(0)
+    })
+
+    it('再点一次全屏按钮走 document.exitFullscreen 并复位', async () => {
+      stubFullscreenApi()
+      const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+      const root = host.firstElementChild as HTMLElement
+
+      fullscreenBtn(host, t('workspace.desktopFullscreen'))!.click()
+      await nextTick()
+      await flush()
+
+      fullscreenBtn(host, t('workspace.desktopExitFullscreen'))!.click()
+      await nextTick()
+      await flush()
+
+      expect(exitFullscreenCalls).toBe(1)
+      expect(fullscreenTarget).toBeNull()
+      expect(root.className).not.toContain('fixed')
+    })
   })
 
   it('点半透明按钮才接管键鼠，Esc/释放退回只读', async () => {

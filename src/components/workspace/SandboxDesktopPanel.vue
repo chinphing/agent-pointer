@@ -1,11 +1,14 @@
 <template>
   <!--
-    全屏铺满整个窗口，但顶部 40px（2.5rem）让给窗口自己的控件，否则「已接管」那行
-    会被红绿灯和窗口标题压住。让位方式分平台：
-    · macOS：红绿灯是原生浮层，盖不住，所以用 pt-10 把内容整体下移（底色仍铺满）；
-    · 其它平台：窗口按钮是应用自绘的，直接 top-10 保住标题栏，不然全屏时关不掉窗口。
+    全屏分两种：
+    · 真全屏（Fullscreen API，`nativeFullscreen`）：铺满整个显示器，没有浏览器标签栏 /
+      地址栏，也没有窗口控件要避让，所以直接 inset-0 不留白；
+    · 回落态（API 不存在 / 被浏览器拒绝）：原来的 CSS 覆盖层，铺满应用窗口，但顶部
+      40px（2.5rem）要让给窗口自己的控件，否则「已接管」那行会被红绿灯和窗口标题压住。
+      让位方式分平台：macOS 红绿灯是原生浮层、盖不住，用 pt-10 下移内容；其它平台窗口
+      按钮是应用自绘的，用 top-10 保住标题栏，不然全屏时关不掉窗口。
   -->
-  <div :class="fullscreen ? fullscreenClass : 'flex min-h-0 flex-1 flex-col'">
+  <div ref="rootRef" :class="fullscreen ? fullscreenClass : 'flex min-h-0 flex-1 flex-col'">
     <div
       class="desktop-toolbar flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5"
       :class="{ 'is-fullscreen': fullscreen }"
@@ -155,9 +158,17 @@ const emit = defineEmits<{ reconnect: [] }>()
 const { t } = useI18n()
 
 const screenRef = ref<HTMLElement | null>(null)
+/** 面板根元素：`requestFullscreen()` 的目标（真全屏时它自己就是全屏元素）。 */
+const rootRef = ref<HTMLElement | null>(null)
 const state = ref<'connecting' | 'connected' | 'disconnected' | 'error'>('connecting')
 const errorText = ref('')
 const fullscreen = ref(false)
+/**
+ * 是否由 Fullscreen API 进入的真全屏。
+ * 真全屏铺满显示器、没有浏览器 chrome，也就不必给窗口控件留 40px（见 `fullscreenClass`）；
+ * 回落态（CSS 覆盖层）仍要给窗口控件让位。
+ */
+const nativeFullscreen = ref(false)
 /** 默认只读：避免和 agent 抢鼠标键盘，点一下才接管。 */
 const viewOnly = ref(true)
 
@@ -172,11 +183,14 @@ const pasteSinkRef = ref<HTMLTextAreaElement | null>(null)
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
 
 const isMac = detectDesktopOs() === 'macos'
-const fullscreenClass = computed(() =>
-  isMac
+const fullscreenClass = computed(() => {
+  // 真全屏：浏览器已经把整个显示器给了我们，没有标签栏也没有窗口按钮，直接铺满
+  if (nativeFullscreen.value) return 'fixed inset-0 z-50 flex flex-col bg-black'
+  // 回落态：只是盖住应用窗口，顶部 40px 仍要让给窗口控件
+  return isMac
     ? 'fixed inset-0 z-50 flex flex-col bg-black pt-10'
     : 'fixed inset-x-0 bottom-0 top-10 z-50 flex flex-col bg-black'
-)
+})
 
 let rfb: RFB | null = null
 
@@ -589,13 +603,113 @@ function toggleControl() {
   viewOnly.value ? takeControl() : releaseControl()
 }
 
+/** Fullscreen API 的兼容面：Safari / 旧 WebKit 只有 `webkit` 前缀版本。 */
+type FullscreenElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void
+}
+type FullscreenDocument = Document & {
+  webkitFullscreenElement?: Element | null
+  webkitExitFullscreen?: () => Promise<void> | void
+}
+
+/** 当前全屏元素（标准属性 + WebKit 前缀兜底）。 */
+function fullscreenElement(): Element | null {
+  const doc = document as FullscreenDocument
+  return doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null
+}
+
+/** root 的进全屏函数；浏览器不支持时返回 null（调用方退回 CSS 覆盖层）。 */
+function nativeRequest(): (() => Promise<void> | void) | null {
+  const el = rootRef.value as FullscreenElement | null
+  if (!el) return null
+  return el.requestFullscreen?.bind(el) ?? el.webkitRequestFullscreen?.bind(el) ?? null
+}
+
+/** 全屏 API 不可用只记一次：这是回落，不是错误，重复点按钮不必刷日志。 */
+let nativeFullscreenFallbackLogged = false
+
 /**
- * 全屏：把面板铺满应用窗口（CSS 覆盖层，不用 Fullscreen API——WKWebView 对
- * `requestFullscreen` 支持不稳）。Esc 退出。
+ * 进入全屏：优先 Fullscreen API 真全屏（铺满整个显示器，没有浏览器 chrome）。
+ *
+ * `requestFullscreen()` 是异步的，而且可能被浏览器拒绝（策略 / 权限 / WKWebView 支持
+ * 不全），所以先按真全屏置位，被拒再退回原来的 CSS 覆盖层——状态仍是「全屏」，只是
+ * 铺满的是应用窗口。
+ */
+function enterFullscreen() {
+  const request = nativeRequest()
+  if (!request) {
+    // 没有这个 API：行为与改造前完全一致（CSS 覆盖层）
+    fullscreen.value = true
+    nativeFullscreen.value = false
+    applyLayoutChange()
+    return
+  }
+  fullscreen.value = true
+  nativeFullscreen.value = true
+  // 尺寸变了：noVNC 重新适配，后端也要跟着改桌面尺寸
+  applyLayoutChange()
+  void (async () => {
+    try {
+      await request()
+      // 布局变更在 resolve 之后才稳定：再量一次（同尺寸会被去重，不会多发请求）
+      if (fullscreen.value) applyLayoutChange()
+    } catch (err) {
+      if (!nativeFullscreenFallbackLogged) {
+        nativeFullscreenFallbackLogged = true
+        console.info(
+          'sandbox desktop: Fullscreen API unavailable, falling back to CSS overlay',
+          err
+        )
+      }
+      // 退回覆盖层：仍算全屏，只是重新给窗口控件让出 40px
+      nativeFullscreen.value = false
+      if (fullscreen.value) applyLayoutChange()
+    }
+  })()
+}
+
+/** 退出全屏：真全屏交给浏览器退，回落态只清本地状态。 */
+async function exitFullscreen() {
+  if (fullscreenElement() === rootRef.value && rootRef.value) {
+    const doc = document as FullscreenDocument
+    const exit = doc.exitFullscreen?.bind(doc) ?? doc.webkitExitFullscreen?.bind(doc)
+    try {
+      await exit?.()
+    } catch (err) {
+      // 退不掉也要复位本地状态，否则按钮永远停在「退出全屏」
+      console.info('sandbox desktop: exitFullscreen failed', err)
+    }
+  }
+  fullscreen.value = false
+  nativeFullscreen.value = false
+  applyLayoutChange()
+}
+
+/**
+ * 全屏：真全屏优先（Fullscreen API），不可用时回落到 CSS 覆盖层。
+ * 退出交给 `document.exitFullscreen()`；用户自己按 Esc / F11 退出的情况由
+ * `fullscreenchange` 监听同步状态。
  */
 function toggleFullscreen() {
-  fullscreen.value = !fullscreen.value
-  // 尺寸变了：noVNC 重新适配，后端也要跟着改桌面尺寸
+  if (fullscreen.value) void exitFullscreen()
+  else enterFullscreen()
+}
+
+/**
+ * 浏览器侧退出全屏（Esc / F11 / 系统手势）只改浏览器自己的状态：同步回面板状态，
+ * 否则按钮图标会和实际状态对不上，再点一下还以为自己在全屏里。
+ */
+function onFullscreenChange() {
+  if (rootRef.value && fullscreenElement() === rootRef.value) {
+    fullscreen.value = true
+    nativeFullscreen.value = true
+    applyLayoutChange()
+    return
+  }
+  // 回落态（CSS 覆盖层）跟浏览器全屏无关：别被别的元素的全屏事件带跑
+  if (!fullscreen.value || !nativeFullscreen.value) return
+  fullscreen.value = false
+  nativeFullscreen.value = false
   applyLayoutChange()
 }
 
@@ -606,7 +720,9 @@ function onKeydown(event: KeyboardEvent) {
     releaseControl()
     return
   }
-  if (event.key === 'Escape' && fullscreen.value) {
+  // 真全屏下 Esc 由浏览器自己退出并触发 fullscreenchange，这里不重复翻转状态；
+  // 只有回落态（CSS 覆盖层）需要我们自己关。
+  if (event.key === 'Escape' && fullscreen.value && !nativeFullscreen.value) {
     event.stopPropagation()
     fullscreen.value = false
     applyLayoutChange()
@@ -629,6 +745,9 @@ onMounted(() => {
   window.addEventListener('paste', onPaste)
   // 捕获阶段先拦 Cmd/Ctrl+V，否则会被 noVNC 的键盘处理器 preventDefault 掉（见函数注释）
   window.addEventListener('keydown', onPasteShortcut, true)
+  // 用户按 Esc / F11 退出真全屏时把状态同步回来（Safari 只发前缀事件）
+  document.addEventListener('fullscreenchange', onFullscreenChange)
+  document.addEventListener('webkitfullscreenchange', onFullscreenChange)
 })
 
 onBeforeUnmount(() => {
@@ -644,6 +763,16 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('paste', onPaste)
   window.removeEventListener('keydown', onPasteShortcut, true)
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
+  document.removeEventListener('webkitfullscreenchange', onFullscreenChange)
+  // 面板关掉时还停在真全屏：退出，否则用户会留在一整屏黑底上（root 已不存在，不用再复位样式）
+  if (nativeFullscreen.value && fullscreenElement() === rootRef.value) {
+    const doc = document as FullscreenDocument
+    const exit = doc.exitFullscreen?.bind(doc) ?? doc.webkitExitFullscreen?.bind(doc)
+    void Promise.resolve()
+      .then(() => exit?.())
+      .catch(() => {})
+  }
   if (noticeTimer) {
     clearTimeout(noticeTimer)
     noticeTimer = null

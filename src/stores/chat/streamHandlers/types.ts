@@ -22,6 +22,8 @@ export interface ConversationRunStatePatch {
   generating?: boolean
   activeMessageId?: string | null
   contextCompressing?: ContextCompressingState | null
+  /** Ephemeral run-status line for the live turn; `null` clears it. */
+  runStatusText?: string | null
 }
 
 export interface StreamHandlerContext {

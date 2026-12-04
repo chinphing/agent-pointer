@@ -278,6 +278,11 @@ interface ConversationRunState {
   activeMessageId: string | null
   /** Ephemeral in-thread marker while context compression LLM runs. */
   contextCompressing: ContextCompressingState | null
+  /**
+   * Ephemeral status line for the live turn (e.g. host retrying a failed
+   * environment binding). Never persisted; cleared when the turn settles.
+   */
+  runStatusText: string | null
 }
 
 export const useChatStore = defineStore('chat', () => {
@@ -454,7 +459,8 @@ export const useChatStore = defineStore('chat', () => {
       generating: false,
       queued: false,
       activeMessageId: null,
-      contextCompressing: null
+      contextCompressing: null,
+      runStatusText: null
     })
 
     if (conv && msgId) {
@@ -534,7 +540,8 @@ export const useChatStore = defineStore('chat', () => {
           generating: false,
           queued: false,
           activeMessageId: null,
-          contextCompressing: null
+          contextCompressing: null,
+          runStatusText: null
         })
       }
     }
@@ -946,7 +953,8 @@ export const useChatStore = defineStore('chat', () => {
         generating: false,
         queued: false,
         activeMessageId: null,
-        contextCompressing: null
+        contextCompressing: null,
+        runStatusText: null
       }
     )
   }
@@ -962,7 +970,8 @@ export const useChatStore = defineStore('chat', () => {
       generating: false,
       queued: false,
       activeMessageId: null,
-      contextCompressing: null
+      contextCompressing: null,
+      runStatusText: null
     })
     // 先让当前事件处理器把消息归一化完，再出队派发。
     queueMicrotask(() => {
@@ -1061,7 +1070,8 @@ export const useChatStore = defineStore('chat', () => {
       generating: true,
       queued: false,
       activeMessageId: null,
-      contextCompressing: null
+      contextCompressing: null,
+      runStatusText: null
     })
     clearConversationAwaitingView(conv.id)
     await flushPersistMeta()
@@ -1506,6 +1516,15 @@ export const useChatStore = defineStore('chat', () => {
   const contextCompressing = computed(() => {
     const id = currentId.value
     return id ? runStateFor(id).contextCompressing : null
+  })
+
+  /**
+   * Current conversation's ephemeral run-status line (host retry / reconnect
+   * progress). Empty unless the live turn reported one; cleared on Done/Error.
+   */
+  const runStatusText = computed(() => {
+    const id = currentId.value
+    return id ? runStateFor(id).runStatusText : null
   })
 
   function effectiveConversationLeadAgentId(conv?: Conversation | null): string {
@@ -4228,7 +4247,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   return {
-    conversations, projects, currentId, current, currentOutboundQueue, isCurrentConversationHydrating, generating, activeGeneratingMessageId, contextCompressing, isConversationGenerating, isConversationQueued, isConversationBusy, hasBackgroundJobs, backgroundJobCount, backgroundJobItems, isConversationAwaitingView, outboundQueueItems, outboundQueueCount, removeOutboundQueueItem, forceSendOutbound, uiToast, taskBoards,
+    conversations, projects, currentId, current, currentOutboundQueue, isCurrentConversationHydrating, generating, activeGeneratingMessageId, contextCompressing, runStatusText, isConversationGenerating, isConversationQueued, isConversationBusy, hasBackgroundJobs, backgroundJobCount, backgroundJobItems, isConversationAwaitingView, outboundQueueItems, outboundQueueCount, removeOutboundQueueItem, forceSendOutbound, uiToast, taskBoards,
     init, refreshProjects, loadMoreProjects, loadingMoreProjects, hasMoreProjects, projectById, ensureProjectLoaded, deleteProject, resetForPlatformLogout, newConversation, switchProject, openConversation, openCronConversation, openWebhookConversation, selectConversation, renameConversation, toggleConversationPin, deleteConversation,
     loadMoreConversations, loadProjectConversations, loadingMoreConversations, hasMoreConversations,
     ensureMessagesLoaded,

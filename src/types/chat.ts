@@ -1217,6 +1217,13 @@ export type StreamEvent =
     }
   | { kind: 'context_compressed'; conversationId: string; messageId: string; compression: ContextCompressionInfo }
   | { kind: 'tool_rounds_exhausted'; conversationId: string; maxRounds: number; message: string; willRetryAfterCompress: boolean }
+  /**
+   * Ephemeral run status for the live turn (e.g. environment-binding retry).
+   * `messageId` is empty because the status arrives before `message_start` — the
+   * line belongs to the conversation run state, never to a message row or history.
+   * Empty `text` clears it.
+   */
+  | { kind: 'run_status'; conversationId: string; messageId: string; text: string }
   /** Ephemeral UI only; not saved as a chat message or sent to the model. */
   | { kind: 'ui_toast'; conversationId: string; message: string; level: string }
   /** IM DM pairing code issued — UI may prompt approval (poll only while armed). */

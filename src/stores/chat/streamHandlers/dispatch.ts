@@ -34,6 +34,7 @@ import {
   handleUserMessageAttachmentsUpdated,
   handleWorkspaceUpdated
 } from './sessionHandlers'
+import { handleRunStatus } from './statusHandlers'
 import {
   handleTaskBoardUpdated,
   handleTerminalOutputDelta,
@@ -62,6 +63,9 @@ export function dispatchStreamEvent(ctx: StreamHandlerContext, e: StreamEvent): 
       break
     case 'ui_toast':
       handleUiToast(ctx, e)
+      break
+    case 'run_status':
+      handleRunStatus(ctx, e)
       break
     case 'channel_pairing_pending':
       handleChannelPairingPending(e)

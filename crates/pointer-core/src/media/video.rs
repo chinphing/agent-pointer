@@ -193,6 +193,11 @@ pub fn remux_video_faststart(
     file_name: &str,
 ) -> Vec<u8> {
     let Some(ffmpeg) = crate::media::ffmpeg::resolve_ffmpeg(env) else {
+        // 环境里没有 ffmpeg（沙箱镜像默认不装）：原字节照发，只留一条 debug。
+        log::debug!(
+            "video faststart: no ffmpeg in {:?} env, sending original bytes for {file_name}",
+            env.kind()
+        );
         return bytes.to_vec();
     };
     let program = ffmpeg.to_string_lossy().into_owned();

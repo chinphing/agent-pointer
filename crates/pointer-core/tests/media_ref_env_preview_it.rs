@@ -249,6 +249,43 @@ fn relative_media_ref_is_not_resolved_inside_env() {
 }
 
 #[test]
+fn sandbox_download_refuses_host_file_instead_of_falling_back() {
+    pointer_core::deployment_mode::init_from_env();
+
+    // 宿主上**确实存在**这个文件，而且绑了宿主会话——旧的两段式会把它当命中、
+    // 返回 `HostPath`。沙箱档位下绝对路径是环境内坐标：容器里没有就报错，不回落宿主。
+    let host_dir = tempfile::tempdir().expect("temp host dir");
+    let host_file = host_dir.path().join("pic.png");
+    std::fs::write(&host_file, PNG_BYTES).expect("write host file");
+    let session = pointer_core::env::SessionEnv::open_roots(
+        "media-ref-download-sandbox",
+        host_dir.path(),
+        host_dir.path(),
+        host_dir.path(),
+    )
+    .expect("host session");
+    let _guard = pointer_core::env::EnvironmentGuard::enter(session);
+    let ref_str = host_file.display().to_string();
+
+    let env = SandboxEnv::new(Vec::new());
+    let err = media_ref_body_in_env(&ref_str, Some(&env), MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES)
+        .expect_err("sandbox download must not read the host file");
+    assert!(
+        err.to_string().contains("read media ref") || err.to_string().contains("not found"),
+        "unexpected error: {err:#}"
+    );
+
+    // 同一份字节放进环境里就能读到——判定按档位，不按「哪边有」。
+    env.put(&ref_str, PNG_BYTES);
+    let (body, mime, name) =
+        media_ref_body_in_env(&ref_str, Some(&env), MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES)
+            .expect("env body");
+    assert_eq!(body, WorkspaceMediaBody::Inline(PNG_BYTES.to_vec()));
+    assert_eq!(mime, "image/png");
+    assert_eq!(name, "pic.png");
+}
+
+#[test]
 fn host_media_ref_still_previews_with_local_env() {
     pointer_core::deployment_mode::init_from_env();
 

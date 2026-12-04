@@ -84,7 +84,12 @@ pub fn resolve_outbound_media(
         &prepared.file_name,
         &prepared.mime_type,
     )?;
-    let bytes = maybe_remux(prepared.bytes, &prepared.mime_type, &prepared.file_name);
+    let bytes = maybe_remux(
+        prepared.bytes,
+        &prepared.mime_type,
+        &prepared.file_name,
+        env,
+    );
     Ok(ResolvedOutboundMedia {
         media: OutboundMedia {
             file_name: prepared.file_name,
@@ -103,7 +108,12 @@ pub fn resolve_im_outbound_media(
     let prepared = prepare_outbound_file(raw, env)?;
     let direct_max = im_direct_send_max_bytes(&prepared.kind, &prepared.file_name, &prepared.mime_type);
     if prepared.bytes.len() <= direct_max {
-        let bytes = maybe_remux(prepared.bytes, &prepared.mime_type, &prepared.file_name);
+        let bytes = maybe_remux(
+            prepared.bytes,
+            &prepared.mime_type,
+            &prepared.file_name,
+            env,
+        );
         return Ok(ImOutboundMediaDelivery::Direct(OutboundMedia {
             file_name: prepared.file_name,
             mime_type: prepared.mime_type,
@@ -347,14 +357,25 @@ fn read_outbound_target(
     })
 }
 
-fn maybe_remux(bytes: Vec<u8>, mime_type: &str, file_name: &str) -> Vec<u8> {
+/// faststart 重封装：**用调用方解析好的环境**，不按部署档位或「哪边有 ffmpeg」猜。
+///
+/// 容器档位下字节在容器里（guest 路径宿主上没有），ffmpeg 也得由**同一个环境**
+/// 提供（镜像默认不装，媒体类技能自己装）——拿宿主环境去 remux 一个 guest 路径
+/// 必然失败，还会把宿主 ffmpeg 拖进来做一次无意义的转封装。宿主档位由调用方
+/// 传入宿主环境。
+///
+/// 环境里没有 ffmpeg 或 remux 失败 → 返回原字节（best-effort，不让发送失败）。
+fn maybe_remux(
+    bytes: Vec<u8>,
+    mime_type: &str,
+    file_name: &str,
+    env: &Arc<dyn Environment>,
+) -> Vec<u8> {
     // AI-generated videos often have the moov atom at the end, causing IM platforms
     // (Feishu, etc.) to show "0s" duration in previews. Remux with +faststart to move
     // the moov atom to the beginning — a fast stream-copy, no re-encoding.
     if should_remux_for_im_preview(mime_type, file_name) {
-        // 出站媒体是宿主上的文件（发送侧没有会话上下文）：显式按宿主环境 remux。
-        let env = pointer_core::env::host_env();
-        remux_video_faststart(&env, &bytes, file_name)
+        remux_video_faststart(env, &bytes, file_name)
     } else {
         bytes
     }
@@ -405,6 +426,10 @@ mod tests {
         SESSION_SANDBOXES_PREFIX,
     };
     use pointer_core::storage::app_data_dir;
+    use pointer_core::env::{
+        Capabilities, ChildHandle, DirEntry, ExecOptions, ExecOutput, FileMetadata, PathMap,
+        SpawnOptions, WalkEntry, WalkOptions,
+    };
     use std::fs;
 
     #[test]
@@ -688,5 +713,225 @@ mod tests {
         );
         // 21.12 MB must not go Direct — would hit WeCom 40006.
         assert!(21_123_393 > IM_DIRECT_SEND_MAX_BYTES);
+    }
+
+    /// 最小沙箱假环境：`exec` 只认 `ffmpeg`，其余方法够 `StagedFile` 走完一轮。
+    ///
+    /// 真实 [`Environment`] 有二十多个方法，用例里不值得整套伪造——这里只实现
+    /// remux 用到的那几个，其余一律报错（碰不到宿主）。
+    struct FakeSandboxEnv {
+        map: PathMap,
+        files: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        execs: std::sync::Mutex<Vec<String>>,
+        remux_output: Option<Vec<u8>>,
+    }
+
+    impl FakeSandboxEnv {
+        /// 容器里装了 ffmpeg：`exec` 把 `remux_output` 写到输出路径。
+        fn with_ffmpeg(remux_output: &[u8]) -> Arc<Self> {
+            Arc::new(Self {
+                map: PathMap::new(Vec::new()),
+                files: Default::default(),
+                execs: Default::default(),
+                remux_output: Some(remux_output.to_vec()),
+            })
+        }
+
+        /// 容器里没有 ffmpeg（沙箱镜像默认不装）：`exec` 报命令不存在。
+        fn without_ffmpeg() -> Arc<Self> {
+            Arc::new(Self {
+                map: PathMap::new(Vec::new()),
+                files: Default::default(),
+                execs: Default::default(),
+                remux_output: None,
+            })
+        }
+
+        /// 交给被测函数的 trait 对象视图（用例自己还留着具体类型做断言）。
+        fn as_env(self: &Arc<Self>) -> Arc<dyn Environment> {
+            self.clone()
+        }
+
+        fn recorded_execs(&self) -> Vec<String> {
+            self.execs.lock().expect("execs").clone()
+        }
+
+        /// 被搬进容器的路径（`write_file` 落盘的那些）。
+        fn staged_files(&self) -> Vec<String> {
+            self.files.lock().expect("files").keys().cloned().collect()
+        }
+    }
+
+    impl Environment for FakeSandboxEnv {
+        fn kind(&self) -> EnvKind {
+            EnvKind::Headless
+        }
+        fn workspace_root(&self) -> &Path {
+            Path::new("/data/workspaces")
+        }
+        fn skills_root(&self) -> &Path {
+            Path::new("/skills")
+        }
+        fn home_root(&self) -> &Path {
+            Path::new("/home/pointer")
+        }
+        fn data_root(&self) -> &Path {
+            Path::new("/data")
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::headless()
+        }
+        fn path_map(&self) -> &PathMap {
+            &self.map
+        }
+        fn exec(&self, argv: &[String], _opts: ExecOptions) -> Result<ExecOutput> {
+            let program = argv.first().cloned().unwrap_or_default();
+            self.execs.lock().expect("execs").push(program.clone());
+            let has_ffmpeg = self.remux_output.is_some();
+            let status = match program.as_str() {
+                // 可用性探测：`/bin/sh -c "command -v ffmpeg"`。
+                // 容器里到底有没有 ffmpeg 由 `remux_output` 决定（镜像默认不装）。
+                "/bin/sh" => i32::from(!has_ffmpeg),
+                "ffmpeg" => {
+                    let Some(output) = self.remux_output.as_ref() else {
+                        anyhow::bail!("sandbox env: ffmpeg: command not found");
+                    };
+                    // 约定：输出路径是最后一个参数（与 `remux_video_faststart` 一致）。
+                    if let Some(out_path) = argv.last() {
+                        self.files
+                            .lock()
+                            .expect("files")
+                            .insert(out_path.clone(), output.clone());
+                    }
+                    0
+                }
+                other => anyhow::bail!("sandbox env: {other}: unexpected program"),
+            };
+            Ok(ExecOutput {
+                status,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                timed_out: false,
+                cancelled: false,
+            })
+        }
+        fn spawn(&self, _argv: &[String], _opts: SpawnOptions) -> Result<Box<dyn ChildHandle>> {
+            anyhow::bail!("sandbox env: spawn not supported")
+        }
+        fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+            self.files
+                .lock()
+                .expect("files")
+                .get(&path.to_string_lossy().into_owned())
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("sandbox env: not found: {}", path.display()))
+        }
+        fn write_file(&self, path: &Path, data: &[u8]) -> Result<()> {
+            self.files
+                .lock()
+                .expect("files")
+                .insert(path.to_string_lossy().into_owned(), data.to_vec());
+            Ok(())
+        }
+        fn list_dir(&self, _path: &Path) -> Result<Vec<DirEntry>> {
+            Ok(Vec::new())
+        }
+        fn metadata(&self, path: &Path) -> Result<FileMetadata> {
+            let files = self.files.lock().expect("files");
+            let bytes = files
+                .get(&path.to_string_lossy().into_owned())
+                .ok_or_else(|| anyhow::anyhow!("sandbox env: not found: {}", path.display()))?;
+            Ok(FileMetadata {
+                is_file: true,
+                is_dir: false,
+                is_symlink: false,
+                len: bytes.len() as u64,
+                modified: None,
+            })
+        }
+        fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
+            Ok(path.to_path_buf())
+        }
+        fn create_dir_all(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn read_to_string(&self, path: &Path) -> Result<String> {
+            Ok(String::from_utf8(self.read_file(path)?)?)
+        }
+        fn open_reader(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>> {
+            Ok(Box::new(std::io::Cursor::new(self.read_file(path)?)))
+        }
+        fn walk(&self, _root: &Path, _opts: WalkOptions) -> Result<Vec<WalkEntry>> {
+            Ok(Vec::new())
+        }
+        fn remove_file(&self, path: &Path) -> Result<()> {
+            self.files
+                .lock()
+                .expect("files")
+                .remove(&path.to_string_lossy().into_owned());
+            Ok(())
+        }
+        fn remove_dir_all(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn set_executable(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 沙箱档位：remux 在**会话环境**里跑（容器内 ffmpeg、容器内字节），
+    /// 不拿宿主 ffmpeg 去转一个 guest 路径（宿主上没有这个文件）。
+    #[test]
+    fn sandbox_env_remux_runs_inside_session_env() {
+        let env = FakeSandboxEnv::with_ffmpeg(b"remuxed-bytes");
+        let bytes = maybe_remux(
+            b"original-video".to_vec(),
+            "video/mp4",
+            "clip.mp4",
+            &env.as_env(),
+        );
+        assert_eq!(bytes, b"remuxed-bytes");
+        assert_eq!(
+            env.recorded_execs(),
+            vec!["/bin/sh".to_string(), "ffmpeg".to_string()],
+            "先探容器里有没有 ffmpeg，再在容器里 remux"
+        );
+    }
+
+    /// 容器里没有 ffmpeg：**先探测，不搬字节**，原字节照发（best-effort），不让发送失败。
+    ///
+    /// 改造前这里会先把整段字节写进容器 `/tmp` 再跑一次注定失败的 exec——
+    /// 判定撒谎的代价是每个出站 MP4 都白搬一遍。
+    #[test]
+    fn sandbox_env_without_ffmpeg_returns_original_bytes_without_staging() {
+        let env = FakeSandboxEnv::without_ffmpeg();
+        let bytes = maybe_remux(
+            b"original-video".to_vec(),
+            "video/mp4",
+            "clip.mp4",
+            &env.as_env(),
+        );
+        assert_eq!(bytes, b"original-video");
+        assert_eq!(
+            env.recorded_execs(),
+            vec!["/bin/sh".to_string()],
+            "只探一次可用性，不再跑注定失败的 ffmpeg"
+        );
+        assert!(
+            env.staged_files().is_empty(),
+            "没有 ffmpeg 就不该把字节搬进容器，实际 {:?}",
+            env.staged_files()
+        );
+    }
+
+    /// 非 MP4/MOV 不动：一次环境调用都不该发生。
+    #[test]
+    fn non_remuxable_media_skips_env_exec() {
+        let env = FakeSandboxEnv::with_ffmpeg(b"remuxed-bytes");
+        let bytes = maybe_remux(b"pdf-bytes".to_vec(), "application/pdf", "a.pdf", &env.as_env());
+        assert_eq!(bytes, b"pdf-bytes");
+        assert!(env.recorded_execs().is_empty());
     }
 }

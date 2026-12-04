@@ -1052,46 +1052,58 @@ pub fn media_ref_env_path(media_ref: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// 媒体引用的字节来源：宿主上找不到时按**会话环境**再解析一次。
+/// 媒体引用的字节来源：按**环境档位**决定读哪一侧，不按「哪边读得到」兜底。
 ///
-/// 沙箱档位下 `MEDIA:` 引用是**环境内路径**（`/data/...`），宿主上没有这个
-/// 文件，只有取到该会话的环境才读得到。`env = None` 时直接返回宿主错误——这条
-/// 路由的调用方可能来自非工作区场景，缺会话参数**不 fail-closed**，维持宿主读取。
+/// - `env = None` 或 `kind() == Local`：宿主口径（[`chat_media_ref_file_meta`]），
+///   交回 [`crate::workspace_read::WorkspaceMediaBody::HostPath`] 走宿主流式；
+/// - 其余档位（`Headless` / `Desktop`）：只走会话环境。沙箱里的 `MEDIA:` 引用是
+///   环境内路径（`/data/...`），宿主上没有这个文件——先试宿主只会把「容器里有」
+///   读成「文件不存在」。
 ///
-/// 字节来源判定复用 [`crate::workspace_read::media_body_for_streaming`]：
-/// local 恒等 → 宿主流式；沙箱档位一律经环境读（有上限）。
+/// 不做「先宿主、失败再环境」的两段式：应用数据里的历史附件（`conversation-media/`
+/// 这类相对路径）在沙箱档位下不在环境里，读不到就报错，不回落宿主。
+///
+/// 字节来源判定复用 [`crate::workspace_read::media_body_for_streaming`]：local 恒等
+/// → 宿主流式；沙箱档位一律经环境读（有上限）。
 pub fn media_ref_body_in_env(
     media_ref: &str,
     env: Option<&dyn crate::env::Environment>,
     max_bytes: u64,
 ) -> Result<(crate::workspace_read::WorkspaceMediaBody, String, String)> {
-    match chat_media_ref_file_meta(media_ref) {
-        Ok((path, mime_type, file_name)) => Ok((
-            crate::workspace_read::WorkspaceMediaBody::HostPath(path),
-            mime_type,
-            file_name,
-        )),
-        Err(host_err) => {
-            let Some(env) = env else {
-                return Err(host_err);
-            };
-            // 相对 / 存储 rel 路径只在宿主应用数据目录里有意义：环境里没得猜，
-            // 保持宿主错误原文（缺会话参数时也走这里，行为与以前一致）。
-            let Ok(path) = media_ref_env_path(media_ref) else {
-                return Err(host_err);
-            };
-            let body = crate::workspace_read::media_body_for_streaming(env, &path, max_bytes)
-                .with_context(|| format!("read media ref {media_ref} from session env"))?;
-            let file_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| !n.is_empty())
-                .unwrap_or("attachment")
-                .to_string();
-            let mime_type = mime_from_path(&path);
-            Ok((body, mime_type, file_name))
-        }
+    let Some(env) = env else {
+        return media_ref_body_on_host(media_ref);
+    };
+    if env.kind() == crate::env::EnvKind::Local {
+        return media_ref_body_on_host(media_ref);
     }
+    // 只有绝对路径是环境内路径；相对 / 存储 rel 路径是宿主应用数据里的附件，
+    // 环境里没有对应的文件——报错，不回落宿主。
+    let path = media_ref_env_path(media_ref).map_err(|error| {
+        log::warn!("media ref body: sandbox refuses host fallback ref={media_ref}: {error:#}");
+        error
+    })?;
+    let body = crate::workspace_read::media_body_for_streaming(env, &path, max_bytes)
+        .with_context(|| format!("read media ref {media_ref} from session env"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("attachment")
+        .to_string();
+    let mime_type = mime_from_path(&path);
+    Ok((body, mime_type, file_name))
+}
+
+/// 宿主口径的媒体引用字节：只在 `env = None` / `Local` 档位用（宿主流式，不进内存）。
+fn media_ref_body_on_host(
+    media_ref: &str,
+) -> Result<(crate::workspace_read::WorkspaceMediaBody, String, String)> {
+    let (path, mime_type, file_name) = chat_media_ref_file_meta(media_ref)?;
+    Ok((
+        crate::workspace_read::WorkspaceMediaBody::HostPath(path),
+        mime_type,
+        file_name,
+    ))
 }
 
 /// 同 [`read_media_ref_preview`]，但按**会话环境**决定读哪一侧。

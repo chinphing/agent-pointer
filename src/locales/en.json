@@ -151,6 +151,8 @@
     "stop": "Stop",
     "stopped": "Generation stopped",
     "generateFailed": "Generation failed",
+    "retryTurn": "Retry",
+    "retryingTurn": "Retrying…",
     "attach": "Attach",
     "newConversation": "New chat",
     "thinking": "Thinking…",

@@ -110,6 +110,7 @@ import {
   releaseComposerAttachment
 } from '../lib/attachmentPayloadStore'
 import type { ComposerAttachment, ComposerDraft } from '../types/chat'
+import { chatRetryPayload } from '../lib/chatRetry'
 import {
   createTaskBoardManager,
   type ConversationTaskBoardState
@@ -3983,6 +3984,24 @@ export const useChatStore = defineStore('chat', () => {
     await dispatchChatTurn(conv)
   }
 
+  /**
+   * Replay the user turn a failed assistant row belongs to: same text, same
+   * attachment references (no re-upload, no new attachment entities).
+   *
+   * Returns `false` — without sending anything — when the turn is already
+   * running, when the failed row has no user turn in front of it, or when that
+   * user turn carries neither text nor attachments.
+   */
+  async function retryFailedTurn(failedMessageId: string): Promise<boolean> {
+    const conv = current.value
+    if (!conv) return false
+    if (isConversationGenerating(conv.id)) return false
+    const payload = chatRetryPayload(conv.messages, failedMessageId)
+    if (!payload) return false
+    await sendUserMessage(payload.content, payload.attachments)
+    return true
+  }
+
   async function stop() {
     if (!current.value) return
     await interruptActiveTurn(current.value.id, {
@@ -4224,7 +4243,7 @@ export const useChatStore = defineStore('chat', () => {
     messagePageByConv,
     pendingFocusMessage, clearPendingFocusMessage,
     visibleNavMessageId, setVisibleNavMessageId,
-    sendUserMessage, stop, endWaitKeepBackground, abortTerminalOnly, cancelBackgroundJob, approve,
+    sendUserMessage, retryFailedTurn, stop, endWaitKeepBackground, abortTerminalOnly, cancelBackgroundJob, approve,
     refreshTaskBoard, refreshSubAgentTaskBoards, taskBoardForConversation, activeParentBoardDocument, activeParentBoardBinding, compactTaskBoardDocument, parentBoardsBoundToMessage,
     childBoardBindingForTrace, childBoardsForParent, lookupChildTaskBoard,
     setConversationWorkspace, setConversationProject, setConversationAgent,

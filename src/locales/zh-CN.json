@@ -151,6 +151,8 @@
     "stop": "停止",
     "stopped": "已停止生成",
     "generateFailed": "生成失败",
+    "retryTurn": "重试",
+    "retryingTurn": "重试中…",
     "attach": "附件",
     "newConversation": "新会话",
     "thinking": "思考中…",

@@ -1,23 +1,52 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { AlertCircle } from 'lucide-vue-next'
+import { AlertCircle, Loader2, RotateCcw } from 'lucide-vue-next'
 import type { ChatMessage } from '../../../../types/chat'
 import MessageFooterActions from '../MessageFooterActions.vue'
 import { isBalanceExhaustedMessage, openPlatformBillingPage } from '../../../../lib/platformUrls'
 import { usePlatformAuthStore } from '../../../../stores/platformAuth'
+import { useChatStore } from '../../../../stores/chat'
+import { chatRetryPayload } from '../../../../lib/chatRetry'
 
 const { t } = useI18n()
 
 
 const props = defineProps<{ message: ChatMessage }>()
 const platformAuth = usePlatformAuthStore()
+const chat = useChatStore()
 
 const showRecharge = computed(
   () =>
     !platformAuth.isStandalone &&
     isBalanceExhaustedMessage(props.message.errorMessage)
 )
+
+/**
+ * Retry replays the user turn this row failed on. Resolved from the live
+ * message list, so a failure whose user turn is no longer loaded (older
+ * trimmed history) gets no button instead of a dead entry.
+ */
+const retryPayload = computed(() =>
+  chat.current ? chatRetryPayload(chat.current.messages, props.message.id) : null
+)
+const canRetry = computed(() => retryPayload.value != null)
+
+const retrying = ref(false)
+/** One turn at a time: a running turn (or this click already in flight) blocks the entry. */
+const retryBlocked = computed(() => retrying.value || chat.generating)
+
+async function onRetry() {
+  if (!canRetry.value || retryBlocked.value) return
+  retrying.value = true
+  try {
+    await chat.retryFailedTurn(props.message.id)
+  } catch (e) {
+    console.warn('[chat] retry failed turn error', e)
+  } finally {
+    retrying.value = false
+  }
+}
 
 async function onOpenBilling() {
   try {
@@ -44,14 +73,28 @@ async function onOpenBilling() {
               : message.errorMessage || t('chat.generateFailed')
           }}
         </div>
-        <button
-          v-if="showRecharge"
-          type="button"
-          class="mt-2 inline-flex rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-accent-foreground hover:opacity-90 cursor-pointer"
-          @click="onOpenBilling"
-        >
-          {{ t('chat.goRecharge') }}
-        </button>
+        <div v-if="showRecharge || canRetry" class="mt-2 flex flex-wrap items-center gap-2">
+          <button
+            v-if="showRecharge"
+            type="button"
+            class="inline-flex rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-accent-foreground hover:opacity-90 cursor-pointer"
+            @click="onOpenBilling"
+          >
+            {{ t('chat.goRecharge') }}
+          </button>
+          <button
+            v-if="canRetry"
+            type="button"
+            data-testid="assistant-error-retry"
+            class="inline-flex items-center gap-1 rounded-lg border border-danger/40 bg-background/60 px-2.5 py-1 text-xs font-medium text-foreground hover:bg-danger/10 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            :disabled="retryBlocked"
+            @click="onRetry"
+          >
+            <Loader2 v-if="retrying" class="w-3 h-3 animate-spin" />
+            <RotateCcw v-else class="w-3 h-3" />
+            {{ retrying ? t('chat.retryingTurn') : t('chat.retryTurn') }}
+          </button>
+        </div>
       </div>
     </div>
     <MessageFooterActions

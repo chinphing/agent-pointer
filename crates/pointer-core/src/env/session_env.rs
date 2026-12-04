@@ -288,10 +288,30 @@ pub fn env_for_user(user_key: &str) -> Option<Arc<dyn Environment>> {
 
 /// 建/取某个用户的执行环境；拿不到就报错，**不回落宿主**。
 ///
-/// local 档位直接建用户树的 `LocalEnv`（不碰网络）；容器档位只能复用**已存在**的
-/// 沙箱——新建容器需要会话上下文（工作区、会话级绑定），属于 3D 按用户遍历时的
-/// 职责，这里不擅自起容器。
+/// local 档位直接建用户树的 `LocalEnv`（不碰网络）；容器档位只**复用**已存在的
+/// 沙箱（登录预热建好的那份，或会话建好的那份），不在这里起容器——后台循环
+/// （MCP watchdog / 技能 curator）会遍历磁盘上所有已知用户，在这里建容器等于
+/// 给每个用户都拉一个沙箱。
+///
+/// 需要「真的把容器建出来」的只有登录预热，走 [`ensure_user_env_for_warm`]。
+///
+/// 远程 envd 档位仍然拿不到（沙箱地址按会话分配），保持报错、不擅自起沙箱。
 pub(crate) fn ensure_user_env(user_id: &str) -> Result<Arc<dyn Environment>> {
+    ensure_user_env_impl(user_id, false)
+}
+
+/// 登录预热用：容器档位下按用户把沙箱容器**建出来**（[`crate::user_ctx::warm`] 专用）。
+///
+/// 与 [`ensure_user_env`] 的唯一差别就是容器档位允许新建；拿到之后写进沙箱缓存与
+/// 用户索引，首回合 [`acquire_docker`] 直接复用同一个容器。
+pub(crate) fn ensure_user_env_for_warm(user_id: &str) -> Result<Arc<dyn Environment>> {
+    ensure_user_env_impl(user_id, true)
+}
+
+fn ensure_user_env_impl(
+    user_id: &str,
+    allow_container_create: bool,
+) -> Result<Arc<dyn Environment>> {
     let uid = user_id.trim();
     if uid.is_empty() {
         anyhow::bail!("无法确定用户（空用户 id）的执行环境");
@@ -301,18 +321,112 @@ pub(crate) fn ensure_user_env(user_id: &str) -> Result<Arc<dyn Environment>> {
         return Ok(env);
     }
     let cfg = ProviderConfig::from_env().context("读取执行环境配置失败")?;
-    let desired = cfg.resolve(Some(uid)).with_context(|| {
-        format!("解析用户执行档位失败（user={uid}）")
-    })?;
-    if desired.tier != Tier::Local {
-        anyhow::bail!(
+    ensure_user_env_with(
+        &cfg,
+        uid,
+        allow_container_create,
+        |cfg, uid| cfg.resolve(Some(uid)),
+        ensure_user_docker_env,
+    )
+}
+
+/// [`ensure_user_env`] 的本体：档位解析与建容器都可注入（单测不碰真 docker / 全局配置）。
+fn ensure_user_env_with<R, C>(
+    cfg: &ProviderConfig,
+    user_id: &str,
+    allow_container_create: bool,
+    resolve: R,
+    create_docker: C,
+) -> Result<Arc<dyn Environment>>
+where
+    R: FnOnce(&ProviderConfig, &str) -> Result<ResolvedEnv>,
+    C: FnOnce(&ProviderConfig, &str, Tier) -> Result<Arc<dyn Environment>>,
+{
+    let uid = user_id.trim();
+    let desired =
+        resolve(cfg, uid).with_context(|| format!("解析用户执行档位失败（user={uid}）"))?;
+    match (desired.tier, desired.backend) {
+        (Tier::Local, _) => {
+            let session = SessionEnv::open_local(uid, "")?;
+            remember_user_local(uid, session.clone());
+            Ok(session.environment())
+        }
+        (tier, Backend::Docker) if allow_container_create => create_docker(cfg, uid, tier),
+        (tier, Backend::Docker) => anyhow::bail!(
             "无法确定用户 {uid} 的执行环境：{} 档位下该用户还没有已创建的沙箱",
-            desired.tier.as_str()
-        );
+            tier.as_str()
+        ),
+        (tier, _) => anyhow::bail!(
+            "无法确定用户 {uid} 的执行环境：{} 档位下该用户还没有已创建的沙箱（按用户预建只支持 local / docker 后端）",
+            tier.as_str()
+        ),
     }
-    let session = SessionEnv::open_local(uid, "")?;
-    remember_user_local(uid, session.clone());
-    Ok(session.environment())
+}
+
+/// 按用户建/复用沙箱容器（**不需要会话 id**）。
+///
+/// 登录用户的容器名是 `pointer-sbx-u-{user_key}`、挂载只有该用户的 `/home` + `/data`、
+/// 工作区是默认项目——三样都与会话无关（`user_data_paths` 对已登录用户忽略
+/// `conversation_id`，见 [`crate::user_data_paths::user_home_host`]）。所以登录预热用
+/// 「无会话」形态就能建出**会话真正会复用的那个容器**，不需要伪造一个假会话 id。
+///
+/// 会话首回合走 [`acquire_docker`]：缓存键同源（[`sandbox_cache_id`] 对登录用户忽略
+/// 会话），命中这份环境；工作区不同只更新数据面 cwd，不重建容器。
+fn ensure_user_docker_env(
+    cfg: &ProviderConfig,
+    user_id: &str,
+    tier: Tier,
+) -> Result<Arc<dyn Environment>> {
+    ensure_user_docker_env_with(cfg, user_id, tier, |spec| {
+        crate::env::docker::DockerEnv::create(spec).map(Arc::new)
+    })
+}
+
+/// [`ensure_user_docker_env`] 的本体：建容器动作可注入（单测断言被调用，不真起容器）。
+fn ensure_user_docker_env_with<F>(
+    cfg: &ProviderConfig,
+    user_id: &str,
+    tier: Tier,
+    create: F,
+) -> Result<Arc<dyn Environment>>
+where
+    F: FnOnce(crate::env::docker::DockerSpec) -> Result<Arc<crate::env::docker::DockerEnv>>,
+{
+    let uid = user_id.trim();
+    let key = crate::user_key::user_key(uid);
+    if let Some(env) = env_for_user(&key) {
+        return Ok(env);
+    }
+    let template = cfg
+        .template
+        .clone()
+        .unwrap_or_else(|| crate::env::remote::DEFAULT_TEMPLATE.to_string());
+    let cache_id = sandbox_cache_id(
+        uid,
+        "",
+        crate::env::provider::Backend::Docker,
+        tier,
+        &template,
+    );
+    let creation_lock = conversation_creation_lock(&cache_id);
+    let _creating = creation_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // 单飞后再查一次：另一个线程可能刚建好（登录预热与首回合撞车）。
+    if let Some(env) = env_for_user(&key) {
+        return Ok(env);
+    }
+    let spec = docker_spec_for(cfg, "", uid, None, tier)?;
+    let env = create(spec)?;
+    if let Ok(mut map) = docker_cache().lock() {
+        map.insert(cache_id.clone(), (env.clone(), Instant::now()));
+    }
+    remember_user_binding(&key, &cache_id);
+    log::info!(
+        "sandbox warmed (docker) user={uid} cache_id={cache_id} container={}",
+        env.container_name()
+    );
+    Ok(env)
 }
 
 /// 用户登出 / 用户树失效：摘掉用户级缓存条目。
@@ -2807,5 +2921,191 @@ mod tests {
         remember_binding("conv-2", &anon);
         assert!(user_binding_for("anon").is_none());
         forget_user_env("portal-fanwei1");
+    }
+
+    /// 登录预热在**容器档位**下必须真的去建容器——不是只建目录、也不是直接报错。
+    ///
+    /// 事故背景：`ensure_user_env` 以前在非 local 档位直接 bail，`warm()` 只打一条
+    /// warn，登录预热在容器部署里等于没做。
+    #[test]
+    fn warm_creates_container_in_container_tier() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cfg = ProviderConfig {
+            tier: Some(Tier::Headless),
+            backend: Some(Backend::Docker),
+            ..Default::default()
+        };
+        let uid = "warm-container-user";
+        let key = crate::user_key::user_key(uid);
+        forget_user_env(&key);
+        crate::user_ctx::evict(uid);
+
+        let calls = AtomicUsize::new(0);
+        let env = ensure_user_env_with(
+            &cfg,
+            uid,
+            true,
+            |_, _| {
+                Ok(ResolvedEnv {
+                    tier: Tier::Headless,
+                    backend: Backend::Docker,
+                })
+            },
+            |cfg, uid, tier| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(uid, "warm-container-user");
+                assert_eq!(tier, Tier::Headless);
+                assert_eq!(cfg.backend, Some(Backend::Docker));
+                Ok(Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+                    "pointer-sbx-u-warm-container-user",
+                )) as Arc<dyn Environment>)
+            },
+        )
+        .expect("容器档位下预热要建容器");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "必须调用一次建容器");
+        assert!(!env.is_denied(), "拿到的不能是 DeniedEnv");
+        forget_user_env(&key);
+    }
+
+    /// 非登录路径（后台循环遍历已知用户）**不建容器**：容器档位下没有现成沙箱就报错。
+    ///
+    /// 否则 MCP watchdog / 技能 curator 每轮都会给磁盘上每个用户拉一个 2C4G 的容器。
+    #[test]
+    fn ensure_user_env_does_not_create_container_for_background_users() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cfg = ProviderConfig::default();
+        let uid = "bg-container-user";
+        let key = crate::user_key::user_key(uid);
+        forget_user_env(&key);
+        crate::user_ctx::evict(uid);
+
+        let calls = AtomicUsize::new(0);
+        let error = match ensure_user_env_with(
+            &cfg,
+            uid,
+            false,
+            |_, _| {
+                Ok(ResolvedEnv {
+                    tier: Tier::Headless,
+                    backend: Backend::Docker,
+                })
+            },
+            |_, _, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+                    "pointer-sbx-u-bg-container-user",
+                )) as Arc<dyn Environment>)
+            },
+        ) {
+            Ok(_) => panic!("没有现成沙箱时必须报错"),
+            Err(error) => error,
+        };
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "后台路径不该建容器");
+        let text = format!("{error:#}");
+        assert!(text.contains("还没有已创建的沙箱"), "{text}");
+    }
+
+    /// 远程 envd 档位仍按原样报错：按用户预建只支持 local / docker。
+    #[test]
+    fn ensure_user_env_still_refuses_remote_tier() {
+        let cfg = ProviderConfig::default();
+        let uid = "warm-remote-user";
+        forget_user_env(&crate::user_key::user_key(uid));
+        let error = match ensure_user_env_with(
+            &cfg,
+            uid,
+            true,
+            |_, _| {
+                Ok(ResolvedEnv {
+                    tier: Tier::Headless,
+                    backend: Backend::Envd,
+                })
+            },
+            |_, _, _| panic!("envd 档位不该走建容器路径"),
+        ) {
+            Ok(_) => panic!("envd 档位拿不到沙箱必须报错"),
+            Err(error) => error,
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains("还没有已创建的沙箱"), "{text}");
+    }
+
+    /// 按用户建容器**不需要会话 id**：容器名按用户、挂载只有该用户的 home/data、
+    /// cwd 是默认项目——所以登录预热不用伪造一个假会话。
+    #[test]
+    fn user_docker_spec_is_user_scoped_without_conversation() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().expect("app data");
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let cfg = ProviderConfig::default();
+        let spec = docker_spec_for(&cfg, "", "warm-spec-user", None, Tier::Headless)
+            .expect("按用户出容器规格");
+
+        assert_eq!(spec.container, "pointer-sbx-u-warm-spec-user");
+        assert_eq!(
+            spec.workdir,
+            PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE),
+            "没有会话时工作区就是默认项目"
+        );
+        let user_root = app
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| app.path().to_path_buf())
+            .join("users")
+            .join("warm-spec-user");
+        for guest in [
+            crate::env::mounts::GUEST_HOME,
+            crate::env::mounts::GUEST_DATA,
+        ] {
+            let mount = spec
+                .mounts
+                .iter()
+                .find(|m| m.guest == Path::new(guest))
+                .unwrap_or_else(|| panic!("缺少 {guest} 挂载"));
+            assert!(
+                mount.host.starts_with(&user_root),
+                "{guest} 必须是该用户的目录: {}",
+                mount.host.display()
+            );
+        }
+    }
+
+    /// 建出来的容器要进用户索引：首回合 `env_for_user` 直接复用，不再建第二个容器。
+    #[test]
+    fn user_docker_env_registers_binding_and_reuses_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().expect("app data");
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let cfg = ProviderConfig::default();
+        let uid = "warm-bind-user";
+        let key = crate::user_key::user_key(uid);
+        forget_user_env(&key);
+
+        let calls = AtomicUsize::new(0);
+        let first = ensure_user_docker_env_with(&cfg, uid, Tier::Headless, |spec| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(spec.container, "pointer-sbx-u-warm-bind-user");
+            Ok(Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+                &spec.container,
+            )))
+        })
+        .expect("按用户建容器");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            env_for_user(&key).is_some(),
+            "建好后要登记到用户索引（首回合才复用得到）"
+        );
+
+        // 第二次（模拟首回合）：命中用户索引，不再建容器。
+        let second = ensure_user_docker_env_with(&cfg, uid, Tier::Headless, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::anyhow!("不该再建一次容器"))
+        })
+        .expect("应命中已建环境");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "第二次不能再建容器");
+        assert!(Arc::ptr_eq(&first, &second), "同一用户复用同一个环境");
+        forget_user_env(&key);
     }
 }

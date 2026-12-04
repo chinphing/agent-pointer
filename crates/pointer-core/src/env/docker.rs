@@ -261,6 +261,13 @@ const DOCKER_CREATE_DEADLINE: Duration = Duration::from_secs(30);
 /// 保证 `create` 整体仍在 30s 内返回。
 const DOCKER_CREATE_CLEANUP_GRACE: Duration = Duration::from_secs(3);
 
+/// 创建前的引擎探活上限。
+///
+/// 引擎「假活」（socket 能连、不回包）时，连 `docker version` 都不会返回；3 秒
+/// 足够判死——健康引擎这条命令是几十毫秒。探活**独立于** [`DOCKER_CREATE_DEADLINE`]：
+/// 探不通立刻失败，不让用户白等 30 秒。
+const DOCKER_ENGINE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// 执行一条容器生命周期类 docker 命令，超过 [`DOCKER_LIFECYCLE_TIMEOUT`] 即杀进程并报错。
 fn docker_lifecycle(args: &[&str]) -> Result<std::process::Output> {
     run_docker_cmd("docker", args, DOCKER_LIFECYCLE_TIMEOUT)
@@ -431,6 +438,63 @@ fn create_timeout_message(container: &str) -> String {
     )
 }
 
+fn engine_unresponsive_message(timeout: Duration, detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        format!("Docker 引擎未响应（{timeout:?} 无响应）；请确认 Docker 已启动")
+    } else {
+        format!("Docker 引擎未响应（{timeout:?} 无响应）；请确认 Docker 已启动：{detail}")
+    }
+}
+
+/// 引擎探活失败（假活 / 未启动 / CLI 不可用）。
+///
+/// 单独成型是为了让 `create_using` 区分「还没开始建就失败」和
+/// [`DockerTimeout`]（后者要清理半成品容器）——探活失败时什么都没建，
+/// 不能再花预算去 `rm -f`。
+#[derive(Debug)]
+struct DockerEngineUnresponsive(String);
+
+impl std::fmt::Display for DockerEngineUnresponsive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DockerEngineUnresponsive {}
+
+/// 容器创建**入口**的引擎探活：`docker version --format {{.Server.Version}}`。
+///
+/// 只在创建路径调一次（不是每条命令都探，避免给正常路径加延迟）。超时 / 非零退出 /
+/// 空版本都算「引擎未响应」，错误里带上原始原因（stderr 或超时文案）。
+///
+/// 复用 [`run_docker_cmd`] 的超时与杀进程逻辑，不另起一套进程管理；
+/// `timeout` 生产恒为 [`DOCKER_ENGINE_PROBE_TIMEOUT`]，测试传小值。
+fn probe_engine(program: &str, timeout: Duration) -> Result<()> {
+    let args = ["version", "--format", "{{.Server.Version}}"];
+    let detail = match run_docker_cmd(program, &args, timeout) {
+        Ok(out) if out.status.success() => {
+            let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if version.is_empty() {
+                "`docker version` 没有返回 Server 版本".to_string()
+            } else {
+                log::debug!("docker: 引擎探活通过 server={version}");
+                return Ok(());
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if stderr.is_empty() {
+                format!("`docker version` 退出码 {:?}", out.status.code())
+            } else {
+                stderr
+            }
+        }
+        Err(error) => format!("{error:#}"),
+    };
+    Err(DockerEngineUnresponsive(engine_unresponsive_message(timeout, &detail)).into())
+}
+
 /// `create` 内的一条生命周期命令：受总预算约束；超时一律报「容器创建超时」。
 fn lifecycle_step(
     container: &str,
@@ -576,6 +640,9 @@ impl DockerEnv {
 
     /// 建容器（或复用规格一致的现有容器）。
     ///
+    /// 入口先做一次引擎探活（[`DOCKER_ENGINE_PROBE_TIMEOUT`]）：引擎假活时立刻失败，
+    /// 不让用户白等整个 [`DOCKER_CREATE_DEADLINE`]。
+    ///
     /// 整段创建受 [`DOCKER_CREATE_DEADLINE`] 约束：引擎无响应时不会一条命令一条命令地
     /// 各等 30s，而是在总预算耗尽时立刻失败，并把半成品容器丢掉。
     pub fn create(spec: DockerSpec) -> Result<Self> {
@@ -585,6 +652,9 @@ impl DockerEnv {
     /// 与 [`Self::create`] 同一路径，只是预算由调用方给（测试注入替身 docker 用）。
     fn create_using(spec: DockerSpec, budget: CreateBudget) -> Result<Self> {
         let container = spec.container.clone();
+        // 先探引擎：假活时第一条控制面命令就会吃光总预算，用户干等 30 秒才看到
+        // 「容器创建超时」。探不通直接返回（此时还没建任何东西，不需要清理）。
+        probe_engine(&budget.program, DOCKER_ENGINE_PROBE_TIMEOUT)?;
         let created = Self::create_within(spec, &budget);
         if let Err(err) = &created {
             if err.downcast_ref::<DockerTimeout>().is_some() {
@@ -1435,6 +1505,9 @@ mod tests {
     ///
     /// 回归：只按单条命令限时的话是 `inspect` 30s → `rm` 30s → `run` 22s，82s 才落 failed。
     /// 现在第一条命令就吃光总预算 → 立刻报「容器创建超时」，清理也只用预留的那点时间。
+    ///
+    /// 探活（`docker version`）放行，专测「探活通过后引擎在控制面命令上挂死」——
+    /// 探活本身失败的情况由 [`create_fails_fast_when_engine_is_zombie`] 覆盖。
     #[test]
     #[cfg(unix)]
     fn create_fails_within_deadline_when_engine_hangs() {
@@ -1442,7 +1515,11 @@ mod tests {
         let calls = dir.path().join("calls.log");
         let docker = fake_docker_script(
             dir.path(),
-            &format!("echo \"$@\" >> '{}'\nexec sleep 60", calls.display()),
+            &format!(
+                "if [ \"$1\" = \"version\" ]; then printf '27.0.0\\n'; exit 0; fi\n\
+                 echo \"$@\" >> '{}'\nexec sleep 60",
+                calls.display()
+            ),
         );
         let mut spec = spec_for_args();
         spec.container = "pointer-sbx-create-hung".into();
@@ -1474,6 +1551,108 @@ mod tests {
             log.lines()
                 .any(|line| line.starts_with("rm -f pointer-sbx-create-hung")),
             "创建超时后应尝试清理容器，实际调用：{log}"
+        );
+    }
+
+    /// 探活上限就是 3 秒：用户口径是「引擎假活 3 秒内报错」，不能悄悄放宽。
+    #[test]
+    fn engine_probe_timeout_is_three_seconds() {
+        assert_eq!(DOCKER_ENGINE_PROBE_TIMEOUT, Duration::from_secs(3));
+    }
+
+    /// 健康引擎：`docker version` 给出 Server 版本，探活通过。
+    #[test]
+    #[cfg(unix)]
+    fn probe_engine_passes_when_server_version_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker_script(dir.path(), "printf '27.0.0\\n'");
+
+        probe_engine(docker.to_str().unwrap(), DOCKER_ENGINE_PROBE_TIMEOUT)
+            .expect("有 Server 版本就该通过");
+    }
+
+    /// 引擎没起来（CLI 在、daemon 不在）：报错要带原始 stderr，不吞原因。
+    #[test]
+    #[cfg(unix)]
+    fn probe_engine_reports_daemon_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker_script(
+            dir.path(),
+            "echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock' >&2\nexit 1",
+        );
+
+        let err = probe_engine(docker.to_str().unwrap(), DOCKER_ENGINE_PROBE_TIMEOUT)
+            .expect_err("daemon 不在时必须失败");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Docker 引擎未响应"), "{msg}");
+        assert!(msg.contains("请确认 Docker 已启动"), "{msg}");
+        assert!(
+            msg.contains("Cannot connect to the Docker daemon"),
+            "错误里要有原始原因: {msg}"
+        );
+    }
+
+    /// 引擎假活：命令不返回，探活到上限立刻失败（小超时跑同一条代码路径）。
+    #[test]
+    #[cfg(unix)]
+    fn probe_engine_fails_fast_when_engine_hangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_hung_docker(dir.path());
+
+        let started = Instant::now();
+        let err = probe_engine(docker.to_str().unwrap(), Duration::from_millis(300))
+            .expect_err("挂死的引擎必须探活失败");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "探活超时后必须立刻返回，实际 {elapsed:?}"
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Docker 引擎未响应"), "{msg}");
+        assert!(msg.contains("300ms"), "错误里要有探活上限: {msg}");
+    }
+
+    /// 端到端回归：引擎假活时 `create` 在探活上限内失败，**不吃** 30 秒预算。
+    ///
+    /// 事故现场：引擎能连不回包，用户发一条消息干等 30 秒才看到「容器创建超时」。
+    #[test]
+    #[cfg(unix)]
+    fn create_fails_fast_when_engine_is_zombie() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let docker = fake_docker_script(
+            dir.path(),
+            &format!("echo \"$@\" >> '{}'\nexec sleep 60", calls.display()),
+        );
+        let mut spec = spec_for_args();
+        spec.container = "pointer-sbx-engine-zombie".into();
+
+        let started = Instant::now();
+        let err = DockerEnv::create_using(
+            spec,
+            CreateBudget::with_program(DOCKER_CREATE_DEADLINE, docker.to_str().unwrap()),
+        )
+        .expect_err("引擎假活时创建必须快速失败");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "不该跳过探活直接失败: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "探活必须快速失败（远小于 30s 预算），实际 {elapsed:?}"
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Docker 引擎未响应"), "{msg}");
+        assert!(msg.contains("请确认 Docker 已启动"), "{msg}");
+        assert!(msg.contains("3s"), "错误里要有探活上限: {msg}");
+        // 探活失败时还没建任何东西：不能再去 `rm -f`（那会再等一次超时）。
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            !log.lines().any(|line| line.starts_with("rm -f")),
+            "探活失败不该触发清理，实际调用：{log}"
         );
     }
 }

@@ -31,6 +31,11 @@ pub async fn open_platform_login(
         .await
         .map_err(|e| e.to_string())?;
     app.apply_login_credentials(&creds);
+    // 登录预热用户执行环境（**不阻塞登录**）：桌面端是 local 档位，这里建的是该用户
+    // 的 home / data 树；服务端容器档位由 server 的登录出口预热沙箱容器。
+    if let Some(uid) = app.platform_auth.platform_user_id() {
+        pointer_core::user_ctx::warm_async(&uid);
+    }
     Ok(app.platform_auth.session_view())
 }
 

@@ -183,6 +183,9 @@ pub(crate) fn issue_session(
     // 登录后异步钩子（服务端作用域插件的 `PostUserLogin`）：cookie 已写、
     // redirect 之前派发，**不 await**；脚本失败 / 超时都不影响登录结果。
     pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
+    // 登录预热用户执行环境：容器档位下把该用户的沙箱建出来，首个请求不必等
+    // `docker run`。同样**不 await**，失败只记日志（退回首次使用时懒创建）。
+    pointer_core::user_ctx::warm_async(&issued.user_id);
     Ok(issued)
 }
 

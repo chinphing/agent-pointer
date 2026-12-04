@@ -192,10 +192,38 @@ where
 
 /// 登录预热：先把用户环境建出来，首个请求不必等。
 ///
+/// 与普通 [`get_or_create`] 的差别只有一处：**容器档位下真的把该用户的沙箱容器建出来**
+/// （[`crate::env::session_env::ensure_user_env_for_warm`]），首个回合不必等 `docker run`。
+/// 容器按用户固定（`pointer-sbx-u-{user_key}`）、挂载只有该用户的 `/home` + `/data`，
+/// 不依赖会话——所以不需要伪造会话 id。
+///
 /// 失败只记日志、**不缓存失败**：下次 [`get_or_create`] 会重新尝试（懒创建）。
 pub fn warm(user_id: &str) {
-    if let Err(error) = get_or_create(user_id) {
+    if let Err(error) =
+        get_or_create_with(user_id, crate::env::session_env::ensure_user_env_for_warm)
+    {
         log::warn!("user ctx: warm failed user={user_id}: {error:#}（退回首次使用时懒创建）");
+    }
+}
+
+/// 登录成功后的异步预热：**不阻塞登录**，失败只记日志。
+///
+/// 容器档位下这一步会真的把该用户的沙箱容器建出来（`docker run`，几秒），所以必须
+/// 离开登录请求线程：有 tokio runtime 用 `spawn_blocking`（容器创建是同步子进程调用，
+/// 直接扔进 async 任务会堵住工作线程）；没有 runtime（CLI / 单测）就起一条普通线程，
+/// 同样不阻塞调用方。
+pub fn warm_async(user_id: &str) {
+    let uid = user_id.trim().to_string();
+    if uid.is_empty() {
+        return;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(move || warm(&uid));
+        }
+        Err(_) => {
+            std::thread::spawn(move || warm(&uid));
+        }
     }
 }
 

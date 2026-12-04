@@ -395,11 +395,13 @@ function onPasteShortcut(event: KeyboardEvent) {
  * 在 Xvfb 上走不通——Xvfb 只注册了一个 1920×1080 模式，x11vnc 直接回
  * `resize prohibited`，noVNC 之后就不再发了。
  *
- * 上下限与后端同一口径：小于 320×240 视为布局塌陷（标签页切走 / 面板折叠会读到 0×0），
- * 不发请求；超过上限由服务端夹到 1920×1080。
+ * 只有面板**够大**才改桌面尺寸：Chromium 有最小窗口宽度（约 500px），桌面被改成比它还窄
+ * 时窗口不跟着缩，右侧直接被裁掉——用户只能看到一部分。低于阈值就保持默认 1920×1080，
+ * 交给 `scaleViewport` 整块缩放（一屏看全，宁可缩小也不裁切）。
+ * 超过上限由服务端夹到 1920×1080。
  */
-const MIN_DESKTOP_WIDTH = 320
-const MIN_DESKTOP_HEIGHT = 240
+const MIN_RESIZE_WIDTH = 800
+const MIN_RESIZE_HEIGHT = 600
 /** Xvfb 的启动分辨率（`docker/entrypoint-container.sh` 的 `-screen 0 1920x1080x24`）。 */
 const DEFAULT_DESKTOP_WIDTH = 1920
 const DEFAULT_DESKTOP_HEIGHT = 1080
@@ -422,7 +424,7 @@ function panelSize(): { width: number; height: number } | null {
 }
 
 /**
- * 把面板尺寸告诉后端，让容器桌面改成同样大小。
+ * 把面板尺寸告诉后端，让容器桌面改成同样大小（面板太窄时改回默认尺寸，见下）。
  *
  * 失败只记日志：预览还有 `scaleViewport` 兜底，画面照旧能看全，不值得打断用户。
  */
@@ -430,10 +432,15 @@ function syncDesktopSize() {
   if (!rfb || state.value !== 'connected') return
   const size = panelSize()
   if (!size) return
-  // 布局塌陷（标签页切走 / 面板折叠）读到 0×0：发过去等于把远端桌面缩成一条线
-  if (size.width < MIN_DESKTOP_WIDTH || size.height < MIN_DESKTOP_HEIGHT) return
-  const width = Math.min(size.width, MAX_DESKTOP_WIDTH)
-  const height = Math.min(size.height, MAX_DESKTOP_HEIGHT)
+  // 布局塌陷（标签页切走 / 面板折叠）读到 0×0：测到的不是真实尺寸，别据此发请求
+  if (size.width <= 0 || size.height <= 0) return
+  // 面板不够大就不按面板尺寸改桌面：桌面比 Chrome 的最小窗口宽度（约 500px）还窄时窗口
+  // 不跟着缩，右侧会被裁掉。窄面板保持默认尺寸、走缩放，反而一屏看全。
+  // 注意这里取默认值而不是直接 return：从全屏退回窄面板时要把桌面改回默认尺寸，否则会
+  // 停在刚才的大尺寸上，桌面比面板还大、只能看一角。
+  const resizable = size.width >= MIN_RESIZE_WIDTH && size.height >= MIN_RESIZE_HEIGHT
+  const width = resizable ? Math.min(size.width, MAX_DESKTOP_WIDTH) : DEFAULT_DESKTOP_WIDTH
+  const height = resizable ? Math.min(size.height, MAX_DESKTOP_HEIGHT) : DEFAULT_DESKTOP_HEIGHT
   const target = `${width}x${height}`
   if (target === lastRequestedSize) return
   lastRequestedSize = target
@@ -508,7 +515,8 @@ function onConnect() {
   state.value = 'connected'
   errorText.value = ''
   applyScale()
-  // 连上后立刻按面板尺寸改桌面：预览态（默认态）也要改，上下黑边就是这里出来的
+  // 连上后立刻同步桌面尺寸（够大才改，窄面板保持默认走缩放）：预览态（默认态）也要发，
+  // 上下黑边就是这里出来的
   syncDesktopSize()
   // 只读态不抢焦点；接管态才把键盘交给画布
   if (!viewOnly.value) rfb?.focus()

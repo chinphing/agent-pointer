@@ -267,21 +267,51 @@ describe('SandboxDesktopPanel', () => {
     expect(sizeCalls).toEqual([])
   })
 
-  it('连上后按面板尺寸通知后端改桌面：预览态也发，且不接管键鼠', async () => {
+  it('窄面板不改桌面尺寸（Chrome 最小窗口宽度会裁掉右侧），保持默认 1920×1080 走缩放', async () => {
     const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
     const rfb = rfbInstances[0]
-    // 竖长条面板（就是「只显示一小条」的那个尺寸）
+    // 竖长条面板（就是「只显示一小条」的那个尺寸）：桌面改成 359 宽后，Chromium 窗口仍按
+    // 最小宽度（约 500）渲染，右侧被切掉，还不如整块缩放
     stubScreenSize(host, 359, 712)
 
     rfb.emit('connect')
     await nextTick()
 
-    // 桌面由服务端在容器里 `xrandr --fb` 改：预览态（默认态）也要改，否则永远 1920×1080
-    expect(sizeCalls).toEqual([['conv-1', 359, 712]])
+    // 低于 800×600 的门槛：桌面保持默认尺寸，交给 scaleViewport 缩放
+    expect(sizeCalls).toEqual([['conv-1', 1920, 1080]])
     // 只是改分辨率，键鼠仍然在用户手里
     expect(rfb.viewOnly).toBe(true)
-    // 兜底不丢：面板大于 Xvfb 上限（1920×1080）时还要靠缩放显示
+    // 一屏看全：整块桌面缩进面板，不裁切
     expect(rfb.scaleViewport).toBe(true)
+  })
+
+  it('从全屏退回窄面板时把桌面改回 1920×1080（不会停在大尺寸上只看一角）', async () => {
+    vi.useFakeTimers()
+    try {
+      const { host } = await mountPanel({
+        wsUrl: 'ws://127.0.0.1:6123/websockify',
+        password: null,
+      })
+      const rfb = rfbInstances[0]
+      // 全屏：面板 1800×917，桌面 1:1 铺满
+      stubScreenSize(host, 1800, 917)
+      rfb.emit('connect')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(sizeCalls).toEqual([['conv-1', 1800, 917]])
+
+      // 退出全屏后只剩一条窄面板：桌面必须改回默认尺寸（不是跳过），否则比面板还大
+      const observer = MockResizeObserver.instances[MockResizeObserver.instances.length - 1]!
+      stubScreenSize(host, 359, 712)
+      observer.trigger()
+      await vi.advanceTimersByTimeAsync(300)
+
+      expect(sizeCalls).toEqual([
+        ['conv-1', 1800, 917],
+        ['conv-1', 1920, 1080],
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('面板尺寸变化时防抖后通知后端，同尺寸不重复发', async () => {

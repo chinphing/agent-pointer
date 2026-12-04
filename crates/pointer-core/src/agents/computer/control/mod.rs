@@ -244,7 +244,7 @@ mod tests {
     fn headless_session_refuses_host_control_fallback() {
         let _data = crate::test_support::isolate_app_data_dir();
         let cid = "conv-headless-control-refused";
-        crate::env::session_env::remember_env_for_test(cid, crate::env::test_light_env());
+        crate::env::session_env::remember_env_for_test(cid, crate::env::test_denied_env());
         let fallback: std::sync::Arc<dyn ComputerControl> = std::sync::Arc::new(NoopControl);
         let result = control_for_conversation(&fallback, cid);
         crate::env::session_env::release(cid);

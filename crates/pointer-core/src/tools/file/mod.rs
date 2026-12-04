@@ -269,7 +269,8 @@ mod tests {
     /// 不再依赖线程局部的隐式查找。
     ///
     /// 没绑定会话的用例（参数校验 / 「无会话不得读宿主文件」）拿到的是
-    /// `effective_env()` 的 `DeniedEnv`——与生产里「沙箱档位没绑环境」同一形态。
+    /// `test_denied_env()`——与生产里「拿不到会话环境」同一形态：拒绝一切 IO，
+    /// 不碰宿主。
     fn test_ctx() -> crate::session_ctx::SessionCtx {
         match crate::env::require_session() {
             Ok(session) => crate::session_ctx::SessionCtx::new(
@@ -279,7 +280,7 @@ mod tests {
                 session.workspace_root(),
             ),
             Err(_) => crate::session_ctx::SessionCtx::new(
-                crate::env::effective_env(),
+                crate::env::test_denied_env(),
                 "test-file",
                 "",
                 Path::new("/"),
@@ -287,10 +288,10 @@ mod tests {
         }
     }
 
-    /// 没有会话环境时的上下文：未绑定时 `effective_env()` 给的是 `DeniedEnv`。
+    /// 没有会话环境时的上下文：`test_denied_env()` 拒绝一切 IO。
     #[allow(dead_code)] // 显式保留：需要「拒绝执行」形态的用例用它
     fn denied_ctx(root: &Path) -> crate::session_ctx::SessionCtx {
-        crate::session_ctx::SessionCtx::new(crate::env::effective_env(), "test-file", "", root)
+        crate::session_ctx::SessionCtx::new(crate::env::test_denied_env(), "test-file", "", root)
     }
 
     /// 宿主档位上下文（读/写范围都是 Host、路径表恒等映射）：原本「没有绑定环境

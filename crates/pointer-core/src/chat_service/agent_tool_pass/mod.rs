@@ -1989,7 +1989,7 @@ mod self_fork_wave_tests {
             parsed_args: &parsed,
             tool_ids: &tool_ids,
             ctx: &crate::session_ctx::SessionCtx::new(
-                crate::env::effective_env(),
+                crate::env::test_denied_env(),
                 "test",
                 "conversation",
                 ".",

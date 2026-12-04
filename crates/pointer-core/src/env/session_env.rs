@@ -3002,7 +3002,7 @@ mod tests {
         .expect("容器档位下预热要建容器");
 
         assert_eq!(calls.load(Ordering::SeqCst), 1, "必须调用一次建容器");
-        assert!(!env.is_denied(), "拿到的不能是 DeniedEnv");
+        assert!(!env.is_denied(), "拿到的不能是「未绑定」占位");
         forget_user_env(&key);
     }
 

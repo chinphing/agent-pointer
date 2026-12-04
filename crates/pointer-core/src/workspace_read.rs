@@ -1264,7 +1264,7 @@ mod tests {
     #[test]
     fn panel_does_not_read_host_workspace_when_environment_is_light() {
         // headless 档位下没有绑定/绑定为沙箱时，面板绝不能去读宿主目录。
-        let env = crate::env::test_light_env();
+        let env = crate::env::test_denied_env();
         let host_dir = std::env::temp_dir();
         let err = list_directory(env.as_ref(), &host_dir, None)
             .expect_err("headless 环境不应读到宿主目录");

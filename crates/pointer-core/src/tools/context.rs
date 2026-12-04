@@ -217,9 +217,13 @@ mod tests {
             let _g = ToolContextGuard::enter(ctx);
             let seen = current_tool_context().expect("上下文应可见");
             assert_eq!(seen.conversation_id(), "conv-1");
-            assert!(!crate::env::effective_env().path_map().is_host_passthrough());
+            assert!(!crate::env::current_env()
+                .expect("上下文绑定后本线程必须有会话环境")
+                .path_map()
+                .is_host_passthrough());
             // `LocalEnv` 构造时规范化路径（macOS `/var` → `/private/var`）。
-            let bound_root = crate::env::effective_env()
+            let bound_root = crate::env::current_env()
+                .expect("上下文绑定后本线程必须有会话环境")
                 .workspace_root()
                 .canonicalize()
                 .expect("canonical bound root");

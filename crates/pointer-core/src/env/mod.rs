@@ -394,12 +394,13 @@ pub struct DesktopEndpoint {
 pub trait Environment: Send + Sync {
     fn kind(&self) -> EnvKind;
 
-    /// 是否是「环境没绑定」的占位实现（[`DeniedEnv`]）。
+    /// 是否是「环境没绑定」的占位实现。
     ///
-    /// `DeniedEnv::kind()` 报 `Headless` 是**刻意**的：调用方靠 `kind() != Local`
-    /// 决定"不要碰宿主"。但只凭 kind 分不出"沙箱环境"和"环境压根没绑定"，
-    /// 于是漏绑定会被说成"沙箱里没有这个路径"——错误信息指向完全错误的方向。
-    /// 需要区分时问这里，别去比对 `kind()`。
+    /// 生产代码不再构造这种环境（没有会话环境时入口直接失败），只剩
+    /// `#[cfg(test)]` 的 [`test_denied_env`] 用它覆盖「拒绝执行而不是回落宿主」
+    /// 的那批守卫分支。占位实现的 `kind()` 报 `Headless` 是**刻意**的：调用方靠
+    /// `kind() != Local` 决定"不要碰宿主"。但只凭 kind 分不出"沙箱环境"和
+    /// "环境压根没绑定"，需要区分时问这里，别去比对 `kind()`。
     fn is_denied(&self) -> bool {
         false
     }
@@ -545,13 +546,14 @@ where
     }
 }
 
-/// 未绑定环境时的**拒绝执行**环境。
+/// 测试用的**拒绝执行**环境：`kind = Headless`、恒等映射，但拒绝一切 IO。
 ///
-/// headless/desktop 档位下，一旦某个线程没有会话绑定（tokio 换线程、
-/// `spawn_blocking`、新起的后台任务…），旧实现会静默回落到 `LocalEnv`——
-/// 命令跑到宿主、工作区指向宿主路径，属于**数据泄露级**的错误。
-/// 这里改为显式失败：宁可报错，也不在宿主执行。
-struct DeniedEnv {
+/// 生产代码不再有「未绑定占位」环境：没有会话环境时，入口一律显式失败
+/// （`require_session` / `ctx_for_entry` / `Option<&dyn Environment>`），不存在
+/// 「按部署档位兜底」这一档。这里留一份夹具，让「拒绝执行而不是回落宿主」的那批
+/// 守卫分支仍能被覆盖。
+#[cfg(test)]
+struct TestDeniedEnv {
     workspace: PathBuf,
     home: PathBuf,
     data: PathBuf,
@@ -559,7 +561,8 @@ struct DeniedEnv {
     map: PathMap,
 }
 
-impl DeniedEnv {
+#[cfg(test)]
+impl TestDeniedEnv {
     fn new() -> Self {
         Self {
             workspace: PathBuf::from("/data/workspaces"),
@@ -577,7 +580,8 @@ impl DeniedEnv {
     }
 }
 
-impl Environment for DeniedEnv {
+#[cfg(test)]
+impl Environment for TestDeniedEnv {
     fn kind(&self) -> EnvKind {
         EnvKind::Headless
     }
@@ -656,10 +660,13 @@ impl Environment for DeniedEnv {
     }
 }
 
-/// 测试用：一个 kind=Headless 但不触碰宿主的环境（所有 IO 都拒绝）。
+/// 测试用：一个 `kind = Headless` 但不触碰宿主的环境（所有 IO 都拒绝）。
+///
+/// 用它表达「当前没有绑定执行环境」这一形态：需要它的用例**显式传入**，不再靠
+/// 线程上碰运气拿一个未绑定占位。
 #[cfg(test)]
-pub(crate) fn test_light_env() -> Arc<dyn Environment> {
-    Arc::new(DeniedEnv::new())
+pub(crate) fn test_denied_env() -> Arc<dyn Environment> {
+    Arc::new(TestDeniedEnv::new())
 }
 
 /// 宿主 OS 的展示标签（`macOS` / `Windows` / `Linux`，其他原样）。
@@ -929,35 +936,11 @@ pub(crate) fn session_io(path: &Path, op: &str) -> Result<SessionIo> {
     }
 }
 
-/// 当前生效的环境：本线程绑过就用绑定的，否则**按部署档位兜底**。
-///
-/// 兜底出来的实例可能与会话无关（local 部署 → 与当前会话无关的 `LocalEnv`；
-/// 沙箱部署 → [`DeniedEnv`]）。所以工具执行路径一律用 [`require_session`]：
-/// 分发点已经绑过环境，兜底只会把「漏绑定」伪装成另一个错误。
-///
-/// 仍然合法的用途：UI 面板 / 宿主专属能力 / 还没解析会话档位的早期阶段。
-/// **工具层不允许新增调用**（守卫见 `tests::tool_and_chat_layers_do_not_fall_back_to_effective_env`）。
-pub fn effective_env() -> Arc<dyn Environment> {
-    if let Some(env) = current_env() {
-        return env;
-    }
-    // 未绑定一律拒绝，本地部署也不再回落到整机文件视图。
-    denied_placeholder()
-}
-
-fn denied_placeholder() -> Arc<dyn Environment> {
-    static DENIED: OnceLock<Arc<dyn Environment>> = OnceLock::new();
-    DENIED
-        .get_or_init(|| Arc::new(DeniedEnv::new()) as Arc<dyn Environment>)
-        .clone()
-}
-
 /// 当前线程上的会话环境。没绑定就返回错误，不回落到整机。
 ///
-/// 与 [`effective_env`] 的唯一区别就是「没绑定时怎么办」：这里直接失败。
-/// 工具执行路径（terminal / file / media …）在分发点已经绑过环境，兜底只会把
-/// 漏绑定藏成别处的错误——沙箱部署下是 `DeniedEnv` 报「工作区不存在」，local
-/// 部署下是一个与会话无关的 `LocalEnv`，把命令跑到宿主上。
+/// 这是工具执行路径（terminal / file / media …）唯一的取环境方式：分发点已经绑过
+/// 环境，兜底只会把漏绑定藏成别处的错误——沙箱部署下报「工作区不存在」，local
+/// 部署下把命令跑到宿主上。
 ///
 /// 错误文案刻意**不复用**工作区那套（[`WorkspaceDirState::Unbound`]）：那是
 /// 「工作区不可用」的措辞，这里是「调用方要求显式绑定」的契约问题，指向不同。
@@ -979,7 +962,10 @@ pub fn require_session() -> Result<SessionEnv> {
 pub enum WorkspaceDirState {
     /// 目录可用。
     Present,
-    /// 本线程没有绑定执行环境，而部署是沙箱档位（[`DeniedEnv`]）。
+    /// 本线程没有绑定执行环境（`env.is_denied()` 的占位环境）。
+    ///
+    /// 生产入口已经不会拿到这种环境（没有会话环境时入口直接失败）；保留这个
+    /// 分支是为了让「拒绝执行」形态的守卫与夹具仍能被覆盖。
     Unbound,
     /// 环境里确实没有这个目录。
     Missing,
@@ -1010,8 +996,8 @@ impl WorkspaceDirState {
 /// 判定工作区目录是否可用。
 ///
 /// `env` 传 `None` 表示"本线程没有绑定环境，按宿主判断"——与
-/// `tools::file::path::env_is_dir` 同一套约定，不能在这里自作主张换成
-/// [`effective_env`]：后者在未绑定时按**部署默认档位**返回 [`DeniedEnv`]。
+/// `tools::file::path::env_is_dir` 同一套约定：调用方明确说出「没有会话环境」，
+/// 这里不替它猜一个环境（也就不存在按部署档位兜底的那一档）。
 pub fn workspace_dir_state(env: Option<&dyn Environment>, path: &Path) -> WorkspaceDirState {
     let Some(env) = env else {
         return if path.is_dir() {
@@ -1305,8 +1291,9 @@ mod tests {
     ///
     /// - `LocalEnv::for_user`（Local 档位的用户树）不是直通：它只挂该用户的
     ///   home / data。所以「Local ⟺ 直通」并不成立，别为了对称把用户树改成整机视图。
-    /// - [`DeniedEnv`]（环境没绑定）是 `Headless` + 恒等映射，但它拒绝一切 IO，
-    ///   不是「沙箱配了直通」——用 `is_denied()` 区分，不要比 `kind()`。
+    /// - 未绑定占位（`#[cfg(test)]` 的 [`test_denied_env`]）是 `Headless` + 恒等映射，
+    ///   但它拒绝一切 IO，不是「沙箱配了直通」——用 `is_denied()` 区分，不要比 `kind()`。
+    ///   生产代码不再构造它，所以下面的不变量在生产实现上是无例外的。
     #[test]
     fn host_passthrough_only_in_local_kind() {
         use super::envd_backed::{EnvdBackedEnv, SandboxControl};
@@ -1381,7 +1368,8 @@ mod tests {
         }
 
         // 4. 未绑定占位：唯一允许「非 Local + 恒等映射」的实现，它拒绝一切 IO。
-        let denied = denied_placeholder();
+        //    生产代码不再构造它（没有会话环境时入口直接失败），这里只剩夹具。
+        let denied = test_denied_env();
         assert!(denied.is_denied());
         assert_ne!(denied.kind(), EnvKind::Local);
     }
@@ -1715,7 +1703,7 @@ mod tests {
     #[test]
     fn headless_conversation_cannot_reach_host_desktop() {
         let cid = "env-mod-headless-host-guard";
-        session_env::remember_env_for_test(cid, test_light_env());
+        session_env::remember_env_for_test(cid, test_denied_env());
         assert!(
             ensure_host_execution_allowed(cid, "键盘操作").is_err(),
             "headless 会话不能被放行到宿主"
@@ -1736,7 +1724,7 @@ mod tests {
     #[test]
     fn denied_env_refuses_host_io_instead_of_leaking() {
         // headless 档位下没绑定会话环境时，绝不能静默回落宿主。
-        let env = DeniedEnv::new();
+        let env = test_denied_env();
         assert_eq!(env.kind(), EnvKind::Headless);
         assert_eq!(env.workspace_root(), Path::new("/data/workspaces"));
         let err = env
@@ -1754,7 +1742,7 @@ mod tests {
     #[test]
     fn denied_env_is_identifiable() {
         // 光看 kind() 分不出"沙箱"和"没绑定"——必须能问出来。
-        let denied = DeniedEnv::new();
+        let denied = test_denied_env();
         assert!(denied.is_denied());
         let dir = tempfile::tempdir().unwrap();
         assert!(!LocalEnv::new(dir.path()).is_denied());
@@ -1788,9 +1776,9 @@ mod tests {
         );
 
         // 没绑定的沙箱档位：必须报「未绑定」，不能报「不存在」。
-        let denied = DeniedEnv::new();
+        let denied = test_denied_env();
         assert_eq!(
-            workspace_dir_state(Some(&denied), present),
+            workspace_dir_state(Some(denied.as_ref()), present),
             WorkspaceDirState::Unbound
         );
     }
@@ -2389,11 +2377,7 @@ mod tests {
         const FROZEN: &[(&str, usize, &str)] = &[];
         // 只认「隐式查环境」：线程局部绑定，以及按当前绑定的兜底。按 `conversation_id`
         // 的显式查询（`env_for_conversation`）不在内——那是调用方给了身份。
-        const PATTERNS: &[&str] = &[
-            r"\bcurrent_env\(\)",
-            r"\bcurrent_session\(\)",
-            r"\beffective_env\(\)",
-        ];
+        const PATTERNS: &[&str] = &[r"\bcurrent_env\(\)", r"\bcurrent_session\(\)"];
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let patterns: Vec<regex::Regex> = PATTERNS
@@ -2500,72 +2484,40 @@ mod tests {
         }
     }
 
-    /// 架构守卫：工具层 / 会话层不得回落到 `effective_env()`。
+    /// 架构守卫：`effective_env` / `DeniedEnv` / `denied_placeholder` 已经不存在。
     ///
-    /// `effective_env()` 在「本线程没绑定」时会按**部署档位**兜底：沙箱部署下给出
-    /// `DeniedEnv`（把漏绑定伪装成「沙箱里没这个路径」），local 部署下给出一个与
-    /// 会话无关的 `LocalEnv`（命令可能跑到宿主上）。工具执行路径上分发点已经绑过
-    /// 环境，所以这些入口一律用 [`require_session`]：拿不到就显式失败。
+    /// 这三个符号曾经实现「按部署档位兜底」：本线程没绑定时给出一个与会话无关的
+    /// 环境（沙箱部署下是 `DeniedEnv`，把漏绑定伪装成「沙箱里没这个路径」；local
+    /// 部署下是一个与当前会话无关的 `LocalEnv`，命令可能跑到宿主上）。
     ///
-    /// 白名单是「确实要按部署档位兜底」的位置，每条都要写理由；并且**必须仍然存在**
-    /// ——迁移走之后忘删白名单，守卫就静默失效了。
+    /// 现在没有会话环境的入口一律显式失败（[`require_session`] /
+    /// `session_ctx::ctx_for_entry` / `Option<&dyn Environment>`），环境只能由调用方
+    /// 给。所以守卫的目标从「别调用」变成「**这个符号不存在**」：全仓生产代码
+    /// （含集成测试）出现这三个名字就红。注释行不算——历史说明留在这里无害。
     ///
-    /// 扫描范围含 `agents/` 与 `plugins/`：前者是工具实现（`read_lints` / `computer`），
-    /// 后者是插件 / MCP / hook 的子进程 spawn 点，都在工具执行路径或会话回合上。
-    /// `skills/mod.rs`（技能加载）与 `turn_file_baseline.rs`（回合文件基线）同属会话
-    /// 回合路径，一并扫，防迁移后回潮。
-    ///
-    /// 注意 `env/docker.rs` 里的 `self.effective_env(&opts.env)` 是**同名方法**
-    /// （环境变量合并），与本主题无关；`env/` 不在扫描目标里，不会被误判。
+    /// 扫描范围是 `crates/`、`server/`、`src-tauri/` 全量：这三个符号原本散落在工具层、
+    /// 媒体管线、通道出站与 UI 入口，只扫某几层会留下回潮的口子。
+    /// `scan_symbol_hits` 只看第一个行首 `#[cfg(test)]` 之前的部分，所以本测试自己的
+    /// 字符串字面量与单测夹具不会被算成命中。
     #[test]
-    fn tool_and_chat_layers_do_not_fall_back_to_effective_env() {
+    fn effective_env_and_denied_env_are_gone() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        // 白名单：**空**。工具层 / 会话层已经全部改成显式环境
-        // （`SessionCtx` / `env::require_session()` 或显式宿主 / 显式拒绝），不再有
-        // 「按部署档位兜底」的合法位置。新增条目必须先写清为什么这条**必须**兜底。
-        let allowed: &[(&str, &str)] = &[];
         let mut hits: Vec<(String, usize)> = Vec::new();
-        for target in [
-            "crates/pointer-core/src/tools",
-            "crates/pointer-core/src/chat_service",
-            "crates/pointer-core/src/agents",
-            "crates/pointer-core/src/plugins",
-            "crates/pointer-core/src/console_session.rs",
-            // 技能加载 / 回合文件基线也是会话回合路径，曾经各自回落到
-            // `effective_env()`；已迁到显式环境，列进来防回潮。
-            "crates/pointer-core/src/skills/mod.rs",
-            "crates/pointer-core/src/turn_file_baseline.rs",
-            "src-tauri/src",
-        ] {
-            scan_symbol_hits(&repo.join(target), &repo, "effective_env", &mut hits);
-        }
-
-        let mut violations: Vec<String> = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
-        for (file, line) in &hits {
-            if !seen.contains(file) {
-                seen.push(file.clone());
-            }
-            if allowed.iter().any(|(f, _)| f == file) {
-                continue;
-            }
-            violations.push(format!(
-                "{file}:{line} 调用了 effective_env（改用 SessionCtx / env::require_session()，或在白名单登记并写理由）"
-            ));
-        }
-        let mut stale: Vec<&str> = Vec::new();
-        for (file, _) in allowed {
-            if !seen.iter().any(|s| s == file) {
-                stale.push(file);
+        for symbol in ["effective_env", "DeniedEnv", "denied_placeholder"] {
+            for target in ["crates", "server", "src-tauri"] {
+                scan_symbol_hits(&repo.join(target), &repo, symbol, &mut hits);
             }
         }
 
         assert!(
-            violations.is_empty() && stale.is_empty(),
-            "工具/会话层不得回落到 effective_env()（未绑定时会按部署档位兜底，把漏绑定藏成别的错误）\n\
-             违规：\n{}\n白名单里已不存在（请删除该条）：{:?}",
-            violations.join("\n"),
-            stale
+            hits.is_empty(),
+            "这三个符号已经删除（没有会话环境时入口显式失败，不再有部署档位兜底）：\n{}\n\n\
+             说明：需要环境就从调用方拿（`&SessionCtx` / `&Arc<dyn Environment>` /\n\
+             `env::require_session()`）；确实要宿主能力就显式写 `host_env()` 并说明理由。",
+            hits.iter()
+                .map(|(file, line)| format!("{file}:{line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
         );
     }
 

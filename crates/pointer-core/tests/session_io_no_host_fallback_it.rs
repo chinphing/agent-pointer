@@ -107,9 +107,9 @@ fn sandbox_entries_refuse_host_fs_when_no_session_env_is_bound() {
     assert_missing_session(format!("{terminal_err:#}"), "terminal cwd");
 
     // 3. 用户级插件钩子：以前宿主 `is_file()` 恒 false → `Ok(())` 静默不注册。
+    //    现在「拿不到会话环境」在类型上就是 `None`：必须显式报错，不能回落宿主。
     let hooks = HookRegistry::new();
-    let unbound = pointer_core::env::effective_env();
-    let err = register_plugin_hooks(unbound.as_ref(), &hooks, &guard_plugin_record())
+    let err = register_plugin_hooks(None, &hooks, &guard_plugin_record())
         .expect_err("plugin hooks without session env must not silently skip");
     assert_missing_session(format!("{err:#}"), "register_plugin_hooks");
 

@@ -13,7 +13,7 @@
 //!
 //! 现在 local 档位也显式绑 `LocalEnv`（工作区 = 宿主路径），并进会话缓存供重放。
 
-use pointer_core::env::{current_env, effective_env, session_env, EnvKind};
+use pointer_core::env::{current_env, session_env, EnvKind};
 
 #[test]
 fn admin_on_desktop_deployment_binds_a_replayable_host_env() {
@@ -42,8 +42,14 @@ fn admin_on_desktop_deployment_binds_a_replayable_host_env() {
         bound, selected,
         "用户选中的目录就是这次会话的工作区：{workspace}"
     );
-    assert_eq!(effective_env().kind(), EnvKind::Local);
-    assert!(!effective_env().is_denied(), "local 档位不是「环境未绑定」");
+    assert_eq!(
+        current_env().expect("绑定后线程上必须有会话环境").kind(),
+        EnvKind::Local
+    );
+    assert!(
+        !current_env().expect("绑定后线程上必须有会话环境").is_denied(),
+        "local 档位不是「环境未绑定」"
+    );
     assert!(
         session_env::cached_sandbox_id(conv).is_none(),
         "admin 是 local 档位，不该建沙箱"
@@ -55,10 +61,14 @@ fn admin_on_desktop_deployment_binds_a_replayable_host_env() {
     let replayed_workspace = std::thread::spawn(move || {
         assert!(current_env().is_none(), "新线程不该有 thread-local 绑定");
         let _g = session_env::bind_cached(&replay_conv)
-            .expect("回归：local 档位必须能按会话重放（以前返回 None → DeniedEnv）");
+            .expect("回归：local 档位必须能按会话重放（以前返回 None，工具线程只能拿到未绑定占位）");
         assert_eq!(current_env().unwrap().kind(), EnvKind::Local);
-        assert!(!effective_env().is_denied());
-        effective_env().workspace_root().display().to_string()
+        assert!(!current_env().expect("重放后线程上必须有会话环境").is_denied());
+        current_env()
+            .expect("重放后线程上必须有会话环境")
+            .workspace_root()
+            .display()
+            .to_string()
     })
     .join()
     .expect("join");

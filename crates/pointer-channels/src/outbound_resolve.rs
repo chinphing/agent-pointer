@@ -1,7 +1,7 @@
-//! Resolve outbound media path references to readable local files.
+//! 出站媒体路径引用 → 可读本地文件。
 
 use anyhow::{Context, Result};
-use pointer_core::env::{current_session, Environment};
+use pointer_core::env::{Environment, EnvKind};
 use pointer_core::media::path_hint::MEDIA_URI_SCHEME;
 use pointer_core::media::public_download::{
     configured_ttl_secs, issue_download_token, PUBLIC_DOWNLOAD_MAX_BYTES,
@@ -72,8 +72,11 @@ pub enum ImOutboundMediaDelivery {
     },
 }
 
-pub fn resolve_outbound_media(raw: &str) -> Result<ResolvedOutboundMedia> {
-    let prepared = prepare_outbound_file(raw)?;
+pub fn resolve_outbound_media(
+    raw: &str,
+    env: &Arc<dyn Environment>,
+) -> Result<ResolvedOutboundMedia> {
+    let prepared = prepare_outbound_file(raw, env)?;
     enforce_max_bytes_for_kind(
         &prepared.bytes,
         "outbound media",
@@ -93,8 +96,11 @@ pub fn resolve_outbound_media(raw: &str) -> Result<ResolvedOutboundMedia> {
 }
 
 /// Resolve media for IM: direct upload when small enough, else signed public download URL.
-pub fn resolve_im_outbound_media(raw: &str) -> Result<ImOutboundMediaDelivery> {
-    let prepared = prepare_outbound_file(raw)?;
+pub fn resolve_im_outbound_media(
+    raw: &str,
+    env: &Arc<dyn Environment>,
+) -> Result<ImOutboundMediaDelivery> {
+    let prepared = prepare_outbound_file(raw, env)?;
     let direct_max = im_direct_send_max_bytes(&prepared.kind, &prepared.file_name, &prepared.mime_type);
     if prepared.bytes.len() <= direct_max {
         let bytes = maybe_remux(prepared.bytes, &prepared.mime_type, &prepared.file_name);
@@ -145,8 +151,11 @@ pub fn resolve_im_outbound_media(raw: &str) -> Result<ImOutboundMediaDelivery> {
 }
 
 /// Force a public download link for an already-resolved path (upload failure fallback).
-pub fn try_im_download_link_for_path(raw: &str) -> Result<ImOutboundMediaDelivery> {
-    let prepared = prepare_outbound_file(raw)?;
+pub fn try_im_download_link_for_path(
+    raw: &str,
+    env: &Arc<dyn Environment>,
+) -> Result<ImOutboundMediaDelivery> {
+    let prepared = prepare_outbound_file(raw, env)?;
     if prepared.bytes.len() as u64 > PUBLIC_DOWNLOAD_MAX_BYTES {
         anyhow::bail!(
             "outbound media exceeds public download limit ({} MB)",
@@ -199,6 +208,19 @@ trait OutboundMediaIo {
     fn read(&self, path: &Path) -> Result<Vec<u8>>;
 }
 
+/// 出站媒体该用哪个环境：**调用方显式解析**，不在读取层按线程本地猜。
+///
+/// 有会话就按会话环境（沙箱档位下附件在容器里，宿主 `std::fs` 读不到）；没有会话
+/// 用宿主环境——IM 出站是系统功能（webhook 入站回复 / 手动 API / 定时任务），
+/// 不属于任何回合，附件落在宿主应用数据目录。理由写在调用点，不藏在读取层。
+pub fn outbound_media_env(conversation_id: Option<&str>) -> Arc<dyn Environment> {
+    conversation_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(pointer_core::env::session_env::env_for_conversation)
+        .unwrap_or_else(pointer_core::env::host_env)
+}
+
 /// 生产实现：**按环境档位**选读取面，不按路径长相猜。
 ///
 /// 容器档位下 [`resolve_local_media_path`] 交回的是**环境内**路径（`/data/...`），
@@ -206,28 +228,24 @@ trait OutboundMediaIo {
 ///
 /// 两条路径**不互相回落**：沙箱里读不到就报错，绝不拿同一个路径去问宿主——
 /// 那会把「容器里没有」伪装成「宿主上也没有」，或者更糟：读到宿主上一个同名文件。
-struct SessionOrHostIo {
-    env: Option<Arc<dyn Environment>>,
+struct OutboundIo {
+    env: Arc<dyn Environment>,
 }
 
-impl SessionOrHostIo {
-    fn for_current_session() -> Self {
+impl OutboundIo {
+    fn new(env: &Arc<dyn Environment>) -> Self {
         Self {
-            env: current_session()
-                .map(|session| session.environment())
-                .filter(|env| !env.is_denied()),
+            env: Arc::clone(env),
         }
     }
 
     /// 需要经环境读写的那份（非 Local 档位）。
     fn sandbox(&self) -> Option<&dyn Environment> {
-        self.env
-            .as_deref()
-            .filter(|env| env.kind() != pointer_core::env::EnvKind::Local)
+        (self.env.kind() != EnvKind::Local).then(|| self.env.as_ref())
     }
 }
 
-impl OutboundMediaIo for SessionOrHostIo {
+impl OutboundMediaIo for OutboundIo {
     fn is_dir(&self, path: &Path) -> bool {
         match self.sandbox() {
             Some(env) => env.metadata(path).map(|meta| meta.is_dir).unwrap_or(false),
@@ -245,9 +263,12 @@ impl OutboundMediaIo for SessionOrHostIo {
     }
 }
 
-fn prepare_outbound_file(raw: &str) -> Result<PreparedOutboundFile> {
+fn prepare_outbound_file(
+    raw: &str,
+    env: &Arc<dyn Environment>,
+) -> Result<PreparedOutboundFile> {
     let (rel, path) = resolve_outbound_target(raw)?;
-    let io = SessionOrHostIo::for_current_session();
+    let io = OutboundIo::new(env);
     read_outbound_target(&io, &rel, path)
 }
 
@@ -388,12 +409,12 @@ mod tests {
 
     #[test]
     fn rejects_empty_path() {
-        assert!(resolve_outbound_media("").is_err());
+        assert!(resolve_outbound_media("", &pointer_core::env::host_env()).is_err());
     }
 
     #[test]
     fn rejects_traversal() {
-        assert!(resolve_outbound_media("../secret.pdf").is_err());
+        assert!(resolve_outbound_media("../secret.pdf", &pointer_core::env::host_env()).is_err());
     }
 
     #[test]
@@ -414,7 +435,8 @@ mod tests {
         let file = tmp.path().join("hello.txt");
         std::fs::write(&file, b"hello").unwrap();
         let uri = format!("file://{}", file.display());
-        let resolved = resolve_outbound_media(&uri).expect("resolve file uri");
+        let resolved = resolve_outbound_media(&uri, &pointer_core::env::host_env())
+            .expect("resolve file uri");
         assert_eq!(resolved.media.bytes, b"hello");
     }
 
@@ -429,7 +451,8 @@ mod tests {
         fs::write(&file, b"png-bytes").unwrap();
 
         let raw = format!("{MEDIA_URI_SCHEME}{rel}");
-        let resolved = resolve_outbound_media(&raw).expect("resolve generated media");
+        let resolved = resolve_outbound_media(&raw, &pointer_core::env::host_env())
+            .expect("resolve generated media");
         assert_eq!(resolved.media.bytes, b"png-bytes");
         assert_eq!(resolved.media.file_name, "img.png");
 
@@ -577,11 +600,14 @@ mod tests {
         assert!(err.to_string().contains("is a directory"), "{err}");
     }
 
-    /// 没有会话（Local 档位 / 发送侧没有上下文）时读宿主文件系统。
+    /// 没有会话（发送侧没有上下文）时，调用方显式给宿主环境：读宿主文件系统。
     #[test]
-    fn host_fallback_reads_local_file_without_session() {
-        let io = SessionOrHostIo::for_current_session();
-        assert!(io.env.is_none(), "用例线程上不该有会话环境绑定");
+    fn host_env_reads_local_file_without_session() {
+        let io = OutboundIo::new(&pointer_core::env::host_env());
+        assert!(
+            io.sandbox().is_none(),
+            "宿主环境是 Local 档位，读宿主文件系统"
+        );
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let file = tmp.path().join("report.pdf");
@@ -603,18 +629,24 @@ mod tests {
         let decoy = tmp.path().join("clip.mp4");
         fs::write(&decoy, b"host-decoy").unwrap();
 
-        // 非 Local 档位的数据面：这里借 `effective_env()`（线程上没有绑定时是
-        // 「拒绝一切 IO」的 Headless 占位）当沙箱，验证读取面的**选择**。
-        let io = SessionOrHostIo {
-            env: Some(pointer_core::env::effective_env()),
+        // 数据面读失败（容器里没有这个文件）：错误必须往上抛，不能拿宿主同名文件顶上。
+        struct FailingSandbox;
+        impl OutboundMediaIo for FailingSandbox {
+            fn is_dir(&self, _path: &Path) -> bool {
+                false
+            }
+            fn read(&self, path: &Path) -> Result<Vec<u8>> {
+                anyhow::bail!("read outbound media from environment {}", path.display())
+            }
+        }
+        let err = match read_outbound_target(
+            &FailingSandbox,
+            &decoy.display().to_string(),
+            decoy.clone(),
+        ) {
+            Ok(_) => panic!("sandbox read must not hit host fs"),
+            Err(err) => err,
         };
-        assert!(
-            io.sandbox().is_some(),
-            "非 Local 档位必须走环境，不能按路径长相退回宿主"
-        );
-        let err = io
-            .read(&decoy)
-            .expect_err("sandbox read must not hit host fs");
         let message = format!("{err:#}");
         assert!(
             message.contains("read outbound media from environment"),
@@ -635,9 +667,10 @@ mod tests {
             tmp.path(),
         )
         .expect("local session");
+        let env = session.environment();
         let _guard = pointer_core::env::EnvironmentGuard::enter(session);
 
-        let io = SessionOrHostIo::for_current_session();
+        let io = OutboundIo::new(&env);
         assert!(
             io.sandbox().is_none(),
             "Local 档位不该走环境读取面（宿主就是环境）"

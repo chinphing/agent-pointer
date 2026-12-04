@@ -9,7 +9,7 @@ use crate::chart_outbound::materialize_chartjs_fences_for_im;
 use crate::config::ImOutboundConfig;
 use crate::outbound_reply::{im_outbound_reply_source, split_reply_media};
 use crate::outbound_resolve::{
-    format_im_download_link_message, resolve_im_outbound_media,
+    format_im_download_link_message, outbound_media_env, resolve_im_outbound_media,
     try_im_download_link_for_path, ImOutboundMediaDelivery,
 };
 use crate::traits::{ChannelPlugin, OutboundContext};
@@ -200,12 +200,15 @@ impl<'a> ImStreamOutbound<'a> {
     }
 
     async fn send_media_refs(&mut self, media_refs: &[String]) -> Result<bool> {
+        // 出站媒体的读取面按**会话**解析（沙箱档位下附件在容器里）；解析不到会话
+        // 才用宿主环境——IM 出站是系统功能，见 `outbound_media_env`。
+        let env = outbound_media_env(Some(self.conv_id.as_str()));
         let mut sent_any = false;
         for raw_path in media_refs {
             if !self.sent_media.insert(raw_path.clone()) {
                 continue;
             }
-            match resolve_im_outbound_media(raw_path) {
+            match resolve_im_outbound_media(raw_path, &env) {
                 Ok(ImOutboundMediaDelivery::Direct(media)) => {
                     if let Err(e) = self
                         .plugin
@@ -221,7 +224,7 @@ impl<'a> ImStreamOutbound<'a> {
                             url,
                             file_name,
                             size_bytes,
-                        }) = try_im_download_link_for_path(raw_path)
+                        }) = try_im_download_link_for_path(raw_path, &env)
                         {
                             let line =
                                 format_im_download_link_message(&file_name, size_bytes, &url);

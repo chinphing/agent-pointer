@@ -175,17 +175,18 @@ pub(super) fn resolve_through_session(
 
 /// 「这个路径是文件吗」的会话口径，返回宿主可读路径。
 ///
-/// 顺序：会话环境 → （只有 Local 档位 / 无绑定时才允许）宿主。沙箱档位下没有绑定
-/// 会话环境时 [`resolve_through_session`] 拿不到会话（`current_session()` 为 `None`），
-/// 不会静默把容器路径判成宿主路径。容器产物（`MEDIA:out/x.png`）靠第一档救回来。
+/// 顺序：会话环境 → 调用方显式给的环境。`env = None` 表示调用方拿不到任何环境：
+/// 这时只认会话映射，**不问宿主**——宿主上的同名文件不是会话产物，拿它顶上会把
+/// 「没有会话环境」伪装成「文件存在」。
 pub(super) fn resolve_session_file(
-    env: &dyn crate::env::Environment,
+    env: Option<&dyn crate::env::Environment>,
     path: &std::path::Path,
 ) -> Option<PathBuf> {
     let session = crate::env::current_session();
     if let Some(host) = resolve_through_session(session.as_ref(), path) {
         return Some(host);
     }
+    let env = env?;
     if env.metadata(path).map(|m| m.is_file).unwrap_or(false) {
         return Some(path.to_path_buf());
     }

@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use pointer_core::env::{current_env, effective_env, session_env, EnvKind};
+use pointer_core::env::{current_env, session_env, EnvKind};
 
 fn sandbox_url() -> String {
     std::env::var("POINTER_SANDBOX_URL")
@@ -62,14 +62,17 @@ fn headless_binding_end_to_end() {
         workspace, "/data/workspaces/default",
         "headless 下默认工作区是 guest 项目目录"
     );
-    assert_eq!(effective_env().kind(), EnvKind::Headless);
+    assert_eq!(
+        current_env().expect("绑定后线程上必须有会话环境").kind(),
+        EnvKind::Headless
+    );
     assert!(current_env().is_some());
 
     let sandbox_id = session_env::cached_sandbox_id(conv).expect("沙箱应被缓存");
     eprintln!("sandbox={sandbox_id}");
 
     // 文件写入真的落在沙箱里
-    let env = effective_env();
+    let env = current_env().expect("绑定后线程上必须有会话环境");
     let path = std::path::Path::new("/data/workspaces/binding.txt");
     env.write_file(path, b"from-headless").expect("write in sandbox");
     assert_eq!(env.read_file(path).expect("read back"), b"from-headless");
@@ -102,8 +105,11 @@ fn headless_binding_end_to_end() {
     // 「工作区目录无效或不存在」。绑了才能"admin 走宿主 + 普通用户走沙箱"并存。
     assert!(admin_guard.is_some(), "admin 是 local 档位，必须绑定 LocalEnv");
     assert_eq!(admin_workspace, "/host/admin-workspace", "local 档位工作区是宿主路径");
-    assert_eq!(effective_env().kind(), EnvKind::Local);
-    assert!(!effective_env().is_denied());
+    assert_eq!(
+        current_env().expect("绑定后线程上必须有会话环境").kind(),
+        EnvKind::Local
+    );
+    assert!(!current_env().expect("绑定后线程上必须有会话环境").is_denied());
     assert!(session_env::cached_sandbox_id(admin_conv).is_none());
     drop(admin_guard);
     session_env::release(admin_conv);

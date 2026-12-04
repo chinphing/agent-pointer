@@ -43,7 +43,7 @@ pub fn activate_plugin(
     activate_skills(skills, record, env)?;
     activate_agents(agents, record, env)?;
     activate_rules(extensions, record, env)?;
-    crate::plugins::hooks::register_plugin_hooks(env.as_ref(), hook_registry, record)?;
+    crate::plugins::hooks::register_plugin_hooks(Some(env.as_ref()), hook_registry, record)?;
     log::info!(
         "plugin activated: {} (dir={})",
         record.id,

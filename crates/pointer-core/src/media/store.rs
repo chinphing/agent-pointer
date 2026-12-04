@@ -827,7 +827,7 @@ pub fn read_chat_media_preview_in_env(
 ) -> Result<ChatMediaPreview> {
     if env.kind() == crate::env::EnvKind::Local {
         let path = media_abs_path(actor, storage_rel_path)?;
-        return read_file_preview(&path, None);
+        return read_file_preview(&path, env);
     }
     let guest = media_path_in_env(env.as_ref(), storage_rel_path).map_err(|error| {
         log::warn!(
@@ -1014,7 +1014,10 @@ pub fn read_media_ref_preview(media_ref: &str) -> Result<ChatMediaPreview> {
 
     let path = resolve_local_media_path(rel)?;
     assert_app_media_preview_allowed(&path)?;
-    read_file_preview(&path, None)
+    // 这条路径解析出来的是**宿主应用数据**里的附件（`resolve_local_media_path`）：
+    // 读取与转码显式给宿主环境，不按部署档位猜。沙箱档位的 guest 路径由
+    // [`read_media_ref_preview_in_env`] 的 env 分支接手。
+    read_file_preview(&path, &crate::env::host_env())
 }
 
 /// 沙箱档位下媒体引用预览的整段读上限（32 MB，与工作区在线预览同一口径）。
@@ -1126,23 +1129,11 @@ pub fn read_media_ref_preview_in_env(
     }
 }
 
-fn ensure_preview_stays_in_session(
-    path: &Path,
-    env: Option<&dyn crate::env::Environment>,
-) -> Result<()> {
-    // 没有会话环境 = 这条路径本来就是宿主路径（Local 档位），不需要越界检查。
-    let Some(env) = env else {
-        return Ok(());
-    };
-    crate::media::media_ref::session_host_file(env, path).map(|_| ())
-}
-
 fn read_file_preview(
     path: &Path,
-    env: Option<&std::sync::Arc<dyn crate::env::Environment>>,
+    env: &std::sync::Arc<dyn crate::env::Environment>,
 ) -> Result<ChatMediaPreview> {
     assert_app_media_preview_allowed(path)?;
-    ensure_preview_stays_in_session(path, env.map(|env| env.as_ref()))?;
     if let Some(wav_path) = wav_sibling_abs_path(path) {
         let bytes = fs::read(&wav_path)
             .with_context(|| format!("read persisted wav {}", wav_path.display()))?;
@@ -1164,8 +1155,7 @@ fn read_file_preview(
         .unwrap_or("attachment")
         .to_string();
     let mime_type = mime_from_path(path);
-    let env = env.cloned().unwrap_or_else(crate::env::process_io);
-    finish_media_preview(bytes, &file_name, &mime_type, Some(path), &env)
+    finish_media_preview(bytes, &file_name, &mime_type, Some(path), env)
 }
 
 fn finish_media_preview(

@@ -750,7 +750,7 @@ mod tests {
         );
         reg.scan_roots(&scope(), &[(user_plugin, PluginScope::User)]).unwrap();
         let record = reg.get(&scope(), "com.example.userlogin").unwrap();
-        crate::plugins::hooks::register_plugin_hooks(crate::env::process_io().as_ref(), &hook_registry, &record).unwrap();
+        crate::plugins::hooks::register_plugin_hooks(Some(crate::env::process_io().as_ref()), &hook_registry, &record).unwrap();
     }
 
     /// 派发不阻塞：登录立即返回，脚本在后台跑完。

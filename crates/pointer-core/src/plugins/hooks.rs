@@ -168,11 +168,18 @@ pub(crate) fn post_user_login_entries(
 
 /// 注册插件 hooks（激活时调用）。无 `hooks/hooks.json` 时静默跳过；
 /// 重复注册按 override_key 替换（幂等）。
+///
+/// `env` 是调用方**显式**给出的执行环境。`None` = 拿不到会话环境：直接报错，
+/// 不回落到宿主文件系统（容器里插件目录不在宿主上，回落只会把「没绑定环境」
+/// 说成「没有 hooks 文件」，钩子静默失效）。
 pub fn register_plugin_hooks(
-    env: &dyn crate::env::Environment,
+    env: Option<&dyn crate::env::Environment>,
     hook_registry: &HookRegistry,
     record: &PluginRecord,
 ) -> Result<()> {
+    let Some(env) = env else {
+        anyhow::bail!("插件钩子读取没有会话环境（当前用户的执行环境未绑定）");
+    };
     let Some(parsed) = parse_hooks_file(env, &record.dir, record.scope)? else {
         return Ok(());
     };
@@ -1060,7 +1067,7 @@ path = "hooks/"
         let record = reg.get(&scope(), "com.example.hooks").unwrap();
 
         let hook_registry = HookRegistry::new();
-        register_plugin_hooks(crate::env::process_io().as_ref(), &hook_registry, &record).unwrap();
+        register_plugin_hooks(Some(crate::env::process_io().as_ref()), &hook_registry, &record).unwrap();
         let state = crate::chat_service::AppState::new();
         let ctx = PreToolCallContext {
             run_id: "r1",
@@ -1198,7 +1205,7 @@ path = "hooks/"
         let record = reg.get(&scope(), "com.example.hooks").unwrap();
 
         let hook_registry = HookRegistry::new();
-        register_plugin_hooks(crate::env::process_io().as_ref(), &hook_registry, &record).unwrap();
+        register_plugin_hooks(Some(crate::env::process_io().as_ref()), &hook_registry, &record).unwrap();
 
         // SessionStart → on_run_started 槽位；SessionEnd → finished/failed/cancelled 三槽位
         assert_eq!(
@@ -1219,7 +1226,7 @@ path = "hooks/"
         );
 
         // 重新注册后，unregister_plugin_hooks 应全部移除
-        register_plugin_hooks(crate::env::process_io().as_ref(), &hook_registry, &record).unwrap();
+        register_plugin_hooks(Some(crate::env::process_io().as_ref()), &hook_registry, &record).unwrap();
         unregister_plugin_hooks(&hook_registry, "com.example.hooks");
         assert_eq!(
             hook_registry.remove_on_run_started_by_prefix("plugin:com.example.hooks:hooks:start"),
@@ -1297,7 +1304,7 @@ path = "hooks/"
         let record = reg.get(&scope(), "com.example.hooks").unwrap();
 
         let hook_registry = HookRegistry::new();
-        register_plugin_hooks(crate::env::process_io().as_ref(), &hook_registry, &record).unwrap();
+        register_plugin_hooks(Some(crate::env::process_io().as_ref()), &hook_registry, &record).unwrap();
 
         let state = Arc::new(crate::chat_service::AppState::new());
         let start_ctx = RunStartedContext {

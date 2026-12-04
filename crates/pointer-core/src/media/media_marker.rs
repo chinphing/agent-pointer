@@ -73,13 +73,21 @@ fn media_entry_ctx() -> Option<crate::session_ctx::SessionCtx> {
     crate::session_ctx::ctx_for_entry(Path::new("")).ok()
 }
 
-/// MEDIA 交付链的显式环境：有工具上下文就用它，否则用唯一构造点 `ctx_for_entry`。
-fn media_entry_env(path: &Path) -> std::sync::Arc<dyn crate::env::Environment> {
-    match media_entry_ctx() {
-        Some(ctx) => ctx.io_arc(),
-        None => crate::session_ctx::ctx_for_entry(path)
-            .map(|ctx| ctx.io_arc())
-            .unwrap_or_else(|_| crate::env::process_io()),
+/// MEDIA 交付链的显式环境：有工具上下文就用它；否则用线程上绑定的会话环境
+/// （`current_session()` 是**会话绑定**，不是宿主回落）；再否则按**部署档位**决定
+/// （[`crate::env::session_io`]）——Local 部署里这条路径本来就是宿主路径，沙箱部署
+/// 没有绑定时直接放弃，**不拿宿主上的同名文件顶替**。
+fn media_entry_env(path: &Path) -> Option<std::sync::Arc<dyn crate::env::Environment>> {
+    if let Some(ctx) = media_entry_ctx() {
+        return Some(ctx.io_arc());
+    }
+    if let Some(session) = crate::env::current_session() {
+        return Some(session.environment());
+    }
+    match crate::env::session_io(path, "MEDIA 交付路径") {
+        Ok(crate::env::SessionIo::Bound(env)) => Some(env),
+        Ok(crate::env::SessionIo::Host) => Some(crate::env::host_env()),
+        Err(_) => None,
     }
 }
 
@@ -100,14 +108,14 @@ pub fn resolve_media_marker_path(path: &str) -> Option<PathBuf> {
     }
     if let Ok(p) = crate::media::media_ref::resolve_media_ref(trimmed) {
         let io = media_entry_env(&p);
-        if let Some(file) = super::resolve::resolve_session_file(io.as_ref(), &p) {
+        if let Some(file) = super::resolve::resolve_session_file(io.as_deref(), &p) {
             return Some(file);
         }
     }
     let ctx = media_entry_ctx()?;
     let root = crate::tools::file::resolve_tool_workspace_root(&ctx).ok()?;
     match crate::tools::file::resolve_within_workspace_root(&ctx, &root, trimmed) {
-        Ok(p) => super::resolve::resolve_session_file(ctx.io(), &p),
+        Ok(p) => super::resolve::resolve_session_file(Some(ctx.io()), &p),
         _ => None,
     }
 }

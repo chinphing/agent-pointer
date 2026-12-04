@@ -91,11 +91,6 @@ pub(crate) fn session_env_path(env: &dyn crate::env::Environment, path: &Path) -
     )
 }
 
-/// 兼容旧名：校验路径在会话内，返回环境路径（非宿主旁路）。
-pub(crate) fn session_host_file(env: &dyn crate::env::Environment, path: &Path) -> Result<PathBuf> {
-    session_env_path(env, path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

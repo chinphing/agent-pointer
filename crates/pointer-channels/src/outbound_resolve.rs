@@ -135,8 +135,7 @@ pub fn resolve_im_outbound_media(
             direct_max / (1024 * 1024)
         );
     }
-    let path_for_token = app_data_media_rel_from_abs(&prepared.path)
-        .unwrap_or_else(|| prepared.path.display().to_string());
+    let path_for_token = token_path_for(&prepared, env.as_ref());
     let token = issue_download_token(
         &path_for_token,
         Some(&prepared.file_name),
@@ -177,8 +176,7 @@ pub fn try_im_download_link_for_path(
             "no public URL configured (set POINTER_SERVER_PUBLIC_URL or channels publicBaseUrl)"
         );
     };
-    let path_for_token = app_data_media_rel_from_abs(&prepared.path)
-        .unwrap_or_else(|| prepared.path.display().to_string());
+    let path_for_token = token_path_for(&prepared, env.as_ref());
     let token = issue_download_token(
         &path_for_token,
         Some(&prepared.file_name),
@@ -207,6 +205,31 @@ struct PreparedOutboundFile {
     mime_type: String,
     kind: String,
     bytes: Vec<u8>,
+}
+
+/// 签发下载 token 时用的路径：必须是**宿主能打开**的形态。
+///
+/// 容器档位下 [`PreparedOutboundFile::path`] 是 guest 坐标（`/data/...`），宿主上
+/// 根本不存在；签发端（`public_download::locate_for_issue`）只认宿主绝对路径或用户
+/// 卷编码，拿 guest 坐标去签只会落到「文件不存在」。这里按档位选形态：
+///
+/// 1. 非 Local 档位：经环境路径表把 guest 路径翻回宿主路径（同一块数据卷，宿主可读）；
+/// 2. Local 档位：口径不变——app data rel（`generated-media/…` 等）优先，退化为绝对路径。
+///
+/// 不用 `data:` / `home:` 会话相对路径签：签发端那条分支要求当前线程/任务绑定了
+/// 会话环境，而 IM 出站跑在 dispatch 的 `collect` 循环里（回合快照作用域之外），
+/// 走那条路只会把「文件不存在」换成「缺少当前用户的执行环境」。
+///
+/// 不在这里 canonicalize guest 路径，也不拿宿主上的同名文件顶替：翻不出映射就保留
+/// 原样，让签发端如实报错。
+fn token_path_for(prepared: &PreparedOutboundFile, env: &dyn Environment) -> String {
+    if env.kind() != EnvKind::Local {
+        if let Ok(host) = env.path_map().to_host(&prepared.path) {
+            return host.display().to_string();
+        }
+    }
+    app_data_media_rel_from_abs(&prepared.path)
+        .unwrap_or_else(|| prepared.path.display().to_string())
 }
 
 /// 出站媒体的最小读取面：目录判定 + 读字节。
@@ -747,6 +770,16 @@ mod tests {
             })
         }
 
+        /// 带挂载表的容器档位（`/data` → 宿主上的用户数据卷）。
+        fn with_mounts(map: PathMap) -> Arc<Self> {
+            Arc::new(Self {
+                map,
+                files: Default::default(),
+                execs: Default::default(),
+                remux_output: None,
+            })
+        }
+
         /// 交给被测函数的 trait 对象视图（用例自己还留着具体类型做断言）。
         fn as_env(self: &Arc<Self>) -> Arc<dyn Environment> {
             self.clone()
@@ -933,5 +966,108 @@ mod tests {
         let bytes = maybe_remux(b"pdf-bytes".to_vec(), "application/pdf", "a.pdf", &env.as_env());
         assert_eq!(bytes, b"pdf-bytes");
         assert!(env.recorded_execs().is_empty());
+    }
+
+    /// 解码签发出来的下载 token 的 payload（`payload_b64.sig`）。
+    fn token_payload_json(token: &str) -> serde_json::Value {
+        use base64::Engine as _;
+        let payload_b64 = token
+            .rsplit_once('.')
+            .expect("token has payload and signature")
+            .0;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .expect("decode token payload");
+        serde_json::from_slice(&bytes).expect("payload json")
+    }
+
+    /// 容器档位：>20MB 的出站文件签 token 时必须用**宿主路径**，不能是 guest 坐标。
+    ///
+    /// 缺陷复现：guest `/data/...` 在宿主上不存在，签发端既认不出用户卷编码也打不开
+    /// 文件，最终报「media file not found for public download」，IM 侧只能丢消息。
+    #[test]
+    fn guest_oversized_file_issues_token_from_host_path() {
+        use pointer_core::env::Mount;
+
+        let app_data = app_data_dir().expect("app data dir");
+        let key = "_outbound_token_test";
+        let conv = "conv-token";
+        let data_host = app_data.join("users").join(key).join("data");
+        let host_file = data_host.join("attachments").join(conv).join("big.mp4");
+        fs::create_dir_all(host_file.parent().expect("parent")).expect("create dirs");
+        fs::write(&host_file, b"video-bytes").expect("write host file");
+
+        // 容器档位：`/data` 挂的就是用户数据卷，guest 路径在宿主上不存在。
+        let env = FakeSandboxEnv::with_mounts(PathMap::new(vec![Mount::new(
+            data_host.clone(),
+            "/data",
+            false,
+        )]));
+        let guest = PathBuf::from(format!("/data/attachments/{conv}/big.mp4"));
+        assert!(!guest.exists(), "宿主上不该有 guest 路径");
+
+        struct GuestIo;
+        impl OutboundMediaIo for GuestIo {
+            fn is_dir(&self, _path: &Path) -> bool {
+                false
+            }
+            fn read(&self, _path: &Path) -> Result<Vec<u8>> {
+                Ok(b"video-bytes".to_vec())
+            }
+        }
+        let rel = format!("data:attachments/{conv}/big.mp4");
+        let prepared =
+            read_outbound_target(&GuestIo, &rel, guest.clone()).expect("prepare guest file");
+
+        let path_for_token = token_path_for(&prepared, env.as_env().as_ref());
+        assert!(
+            !path_for_token.starts_with("/data/"),
+            "token 路径不能是 guest 坐标: {path_for_token}"
+        );
+
+        let token =
+            issue_download_token(&path_for_token, Some("big.mp4"), 600).expect("issue token");
+        let payload = token_payload_json(&token);
+        assert_eq!(payload["root"], "data");
+        assert_eq!(payload["rel"], format!("attachments/{conv}/big.mp4"));
+        assert_eq!(payload["user"], key);
+
+        let _ = fs::remove_dir_all(app_data.join("users").join(key));
+    }
+
+    /// Local 档位：token 路径口径不变（app data rel 优先，退化绝对路径）。
+    #[test]
+    fn local_tier_token_path_keeps_app_data_rel() {
+        let root = app_data_dir().expect("app data dir");
+        let rel = format!("{GENERATED_MEDIA_PREFIX}_token_test/u/c/a.png");
+        let file = root.join(&rel);
+        fs::create_dir_all(file.parent().expect("parent")).unwrap();
+        fs::write(&file, b"png").unwrap();
+
+        let prepared = PreparedOutboundFile {
+            path: file.clone(),
+            file_name: "a.png".into(),
+            mime_type: "image/png".into(),
+            kind: "file".into(),
+            bytes: b"png".to_vec(),
+        };
+        let env = pointer_core::env::host_env();
+        assert_eq!(token_path_for(&prepared, env.as_ref()), rel);
+
+        let _ = fs::remove_file(&file);
+        let _ = fs::remove_dir_all(root.join(format!("{GENERATED_MEDIA_PREFIX}_token_test")));
+    }
+
+    /// 为什么不用 `data:` / `home:` 会话相对路径签 token：签发端那条分支要求当前
+    /// 线程/任务绑定了会话环境；IM 出站跑在 dispatch 的 `collect` 循环里（回合快照
+    /// 作用域之外），走那条路只会把「文件不存在」换成「缺少当前用户的执行环境」。
+    #[test]
+    fn data_rel_token_issue_requires_bound_session() {
+        let err = issue_download_token("data:attachments/conv-token/big.mp4", Some("big.mp4"), 600)
+            .expect_err("无会话时 data: rel 签不出 token");
+        assert!(
+            format!("{err:#}").contains("执行环境"),
+            "unexpected error: {err:#}"
+        );
     }
 }

@@ -377,8 +377,10 @@ fn docker_timeout_message(program: &str, args: &[&str], timeout: Duration) -> St
 ///
 /// 单独成型是为了让 `create` 能识别「这条命令吃光了创建总预算」，
 /// 从而翻成面向用户的「容器创建超时」，而不是暴露单条命令的名字。
+///
+/// `pub(crate)` 是为了让 `env::bind_retry` 能按类型判断「这条错误值得重试」。
 #[derive(Debug)]
-struct DockerTimeout(String);
+pub(crate) struct DockerTimeout(pub(crate) String);
 
 impl std::fmt::Display for DockerTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -452,8 +454,10 @@ fn engine_unresponsive_message(timeout: Duration, detail: &str) -> String {
 /// 单独成型是为了让 `create_using` 区分「还没开始建就失败」和
 /// [`DockerTimeout`]（后者要清理半成品容器）——探活失败时什么都没建，
 /// 不能再花预算去 `rm -f`。
+///
+/// `pub(crate)` 是为了让 `env::bind_retry` 能按类型判断「这条错误值得重试」。
 #[derive(Debug)]
-struct DockerEngineUnresponsive(String);
+pub(crate) struct DockerEngineUnresponsive(pub(crate) String);
 
 impl std::fmt::Display for DockerEngineUnresponsive {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

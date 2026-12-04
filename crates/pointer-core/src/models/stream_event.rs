@@ -532,6 +532,17 @@ pub enum StreamEvent {
         #[serde(rename = "isEphemeralSandbox")]
         is_ephemeral_sandbox: bool,
     },
+    /// Ephemeral run-level status line (e.g. 「正在重试连接（2/3）…」).
+    ///
+    /// 空 `text` 表示清除上一条状态。环境绑定发生在 `MessageStart` 之前，
+    /// 那时还没有助手消息 id，所以 `message_id` 是空串，前端按 `conversationId` 归属。
+    RunStatus {
+        #[serde(rename = "conversationId")]
+        conversation_id: String,
+        #[serde(rename = "messageId")]
+        message_id: String,
+        text: String,
+    },
     /// Sub-agent computer delegation blocked until the user picks a monitor.
     ComputerMonitorPickRequired {
         #[serde(rename = "conversationId")]
@@ -643,6 +654,9 @@ impl StreamEvent {
             }
             | Self::BackgroundJobs {
                 conversation_id, ..
+            }
+            | Self::RunStatus {
+                conversation_id, ..
             } => nonempty_id(conversation_id),
             Self::Delta { .. }
             | Self::RawContentDelta { .. }
@@ -743,6 +757,20 @@ mod tests {
         assert_eq!(v["conversationId"], "conv-a");
         assert_eq!(v["message"], "boom");
         assert!(v.get("messageId").is_none());
+    }
+
+    #[test]
+    fn run_status_serializes_camel_case() {
+        let ev = StreamEvent::RunStatus {
+            conversation_id: "conv-a".into(),
+            message_id: String::new(),
+            text: "正在重试连接（2/3）…".into(),
+        };
+        let v = serde_json::to_value(&ev).expect("serialize");
+        assert_eq!(v["kind"], "run_status");
+        assert_eq!(v["conversationId"], "conv-a");
+        assert_eq!(v["messageId"], "");
+        assert_eq!(v["text"], "正在重试连接（2/3）…");
     }
 
     #[test]

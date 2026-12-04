@@ -15,6 +15,7 @@
 //! `POINTER_ACCESS_HOST`）同一套模式：绑定在分发点重放，见
 //! `chat_service/agent_tool_pass/dispatch/registry.rs`。
 
+pub(crate) mod bind_retry;
 pub mod clipboard;
 pub mod docker;
 mod envd_backed;

@@ -363,11 +363,61 @@ async fn run_chat_turn(
     //
     // 这里**不绑线程局部**：回合级上下文以不可变快照挂在 task 上（下一行 install），
     // 跨 `await` / 跨线程都跟着 task 走。
-    let (turn_session, tool_workspace) = crate::env::session_env::resolve_turn_session(
-        conversation_id,
-        &session_user_id,
-        std::path::PathBuf::from(&effective_workspace),
-    )?;
+    //
+    // 这是回合里唯一「还没产生副作用」的阶段，所以自动重试只包住这一处
+    // （引擎假活 / 创建超时 / 连接类瞬时失败）；工具跑过之后再重试就是重复提交。
+    let bind_progress = std::sync::atomic::AtomicU32::new(0);
+    let bind_result = crate::env::bind_retry::with_bind_retry(
+        crate::env::bind_retry::ENV_BIND_MAX_ATTEMPTS,
+        || {
+            if cancel.is_cancelled() {
+                return Err(anyhow!("已取消"));
+            }
+            crate::env::session_env::resolve_turn_session(
+                conversation_id,
+                &session_user_id,
+                std::path::PathBuf::from(&effective_workspace),
+            )
+        },
+        |failed, max_attempts, error| {
+            let next = failed + 1;
+            log::warn!(
+                "session env: bind attempt {failed}/{max_attempts} failed conversation_id={conversation_id}: {error:#}"
+            );
+            bind_progress.store(next, std::sync::atomic::Ordering::Relaxed);
+            emit(
+                &stream,
+                StreamEvent::RunStatus {
+                    conversation_id: conversation_id.to_string(),
+                    message_id: String::new(),
+                    text: crate::env::bind_retry::retry_progress_text(next, max_attempts),
+                },
+            );
+        },
+        |delay| {
+            let cancel = cancel.clone();
+            async move {
+                // 取消时不要等满退避：下一轮 attempt 会立刻返回「已取消」。
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = cancel.cancelled() => {}
+                }
+            }
+        },
+    )
+    .await;
+    if bind_progress.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        // 进度文案是临时的：成功或最终失败都清掉。
+        emit(
+            &stream,
+            StreamEvent::RunStatus {
+                conversation_id: conversation_id.to_string(),
+                message_id: String::new(),
+                text: String::new(),
+            },
+        );
+    }
+    let (turn_session, tool_workspace) = bind_result?;
     let turn_env = turn_session.environment();
     let turn_snapshot = crate::env::session_snapshot::SessionSnapshot::new(
         conversation_id,

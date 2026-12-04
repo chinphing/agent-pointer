@@ -1,6 +1,7 @@
 //! Resolve outbound media path references to readable local files.
 
 use anyhow::{Context, Result};
+use pointer_core::env::{current_session, Environment};
 use pointer_core::media::path_hint::MEDIA_URI_SCHEME;
 use pointer_core::media::public_download::{
     configured_ttl_secs, issue_download_token, PUBLIC_DOWNLOAD_MAX_BYTES,
@@ -19,6 +20,9 @@ use crate::media::attachment::{
     CHANNEL_MEDIA_MAX_BYTES,
 };
 use crate::traits::OutboundMedia;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Outbound kind hint for size limits (video uses Composer OSS ceiling).
 fn outbound_media_kind(mime_type: &str, file_name: &str) -> &'static str {
@@ -186,7 +190,70 @@ struct PreparedOutboundFile {
     bytes: Vec<u8>,
 }
 
+/// 出站媒体的最小读取面：目录判定 + 读字节。
+///
+/// 抽成一层薄接口是为了让「容器档位读 guest 路径」能被单测覆盖：真实的
+/// [`Environment`] 有二十多个方法，用例里不值得整套伪造。
+trait OutboundMediaIo {
+    fn is_dir(&self, path: &Path) -> bool;
+    fn read(&self, path: &Path) -> Result<Vec<u8>>;
+}
+
+/// 生产实现：绑定了会话环境就走会话环境，没有会话时退回宿主文件系统。
+///
+/// 容器档位下 [`resolve_local_media_path`] 交回的是**环境内**路径（`/data/...`），
+/// 宿主 `std::fs` 读不到；Local 档位的环境就是宿主（passthrough），两条路径等价。
+struct SessionOrHostIo {
+    env: Option<Arc<dyn Environment>>,
+}
+
+impl SessionOrHostIo {
+    fn for_current_session() -> Self {
+        Self {
+            env: current_session()
+                .map(|session| session.environment())
+                .filter(|env| !env.is_denied()),
+        }
+    }
+}
+
+impl OutboundMediaIo for SessionOrHostIo {
+    fn is_dir(&self, path: &Path) -> bool {
+        if let Some(env) = self.env.as_deref() {
+            if let Ok(meta) = env.metadata(path) {
+                return meta.is_dir;
+            }
+        }
+        path.is_dir()
+    }
+
+    fn read(&self, path: &Path) -> Result<Vec<u8>> {
+        if let Some(env) = self.env.as_deref() {
+            match env.read_file(path) {
+                Ok(bytes) => return Ok(bytes),
+                // 会话环境里没有这个路径（例如宿主 app data 文件没映射进容器）时
+                // 退回宿主；Local 档位的环境就是宿主，不会走到这条分支。
+                Err(error) => log::debug!(
+                    "outbound media: session env read failed for {} ({error:#}); falling back to host fs",
+                    path.display()
+                ),
+            }
+        }
+        Ok(std::fs::read(path)?)
+    }
+}
+
 fn prepare_outbound_file(raw: &str) -> Result<PreparedOutboundFile> {
+    let (rel, path) = resolve_outbound_target(raw)?;
+    let io = SessionOrHostIo::for_current_session();
+    read_outbound_target(&io, &rel, path)
+}
+
+/// 解析出站引用 →（原始 rel，解析后的路径）。
+///
+/// 容器档位下这里拿到的是**环境内**路径（`/data/...`、`/home/pointer/...`），
+/// 所以字节读取必须交给会话环境，不能拿它去问宿主。
+fn resolve_outbound_target(raw: &str) -> Result<(String, PathBuf)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         anyhow::bail!("empty media path");
@@ -199,7 +266,19 @@ fn prepare_outbound_file(raw: &str) -> Result<PreparedOutboundFile> {
 
     let path = resolve_local_media_path(rel)
         .with_context(|| format!("resolve outbound media {trimmed}"))?;
-    if path.is_dir() {
+    Ok((rel.to_string(), path))
+}
+
+/// 读取已解析的出站文件：目录检查、可投递性、字节、MIME。
+///
+/// 字节来源由 `io` 决定（会话环境优先 / 宿主兜底）——`path` 可能是 guest 坐标，
+/// 直接 `std::fs::read` 在容器档位必然失败。
+fn read_outbound_target(
+    io: &dyn OutboundMediaIo,
+    rel: &str,
+    path: PathBuf,
+) -> Result<PreparedOutboundFile> {
+    if io.is_dir(&path) {
         anyhow::bail!("outbound media path is a directory: {}", path.display());
     }
     if !is_deliverable_outbound_media(rel, &path) {
@@ -214,7 +293,8 @@ fn prepare_outbound_file(raw: &str) -> Result<PreparedOutboundFile> {
         .and_then(|n| n.to_str())
         .unwrap_or("attachment.bin")
         .to_string();
-    let bytes = std::fs::read(&path)
+    let bytes = io
+        .read(&path)
         .with_context(|| format!("read outbound media {}", path.display()))?;
 
     let mut mime_type = mime_guess::from_path(&file_name)
@@ -439,6 +519,78 @@ mod tests {
             msg,
             "📎 [a\\[b\\].zip](https://example.com/api/media/public-download?token=x) (2 KB)"
         );
+    }
+
+    /// 容器档位：出站路径是 guest 坐标（`/data/...`），字节必须从会话环境读，
+    /// 不能落到宿主 `std::fs`（宿主上这个路径根本不存在，读必然失败）。
+    #[test]
+    fn guest_outbound_path_is_read_through_session_io() {
+        struct FakeGuestIo {
+            reads: std::cell::RefCell<Vec<PathBuf>>,
+        }
+        impl OutboundMediaIo for FakeGuestIo {
+            fn is_dir(&self, _path: &Path) -> bool {
+                false
+            }
+            fn read(&self, path: &Path) -> Result<Vec<u8>> {
+                self.reads.borrow_mut().push(path.to_path_buf());
+                Ok(b"guest-bytes".to_vec())
+            }
+        }
+
+        let guest = PathBuf::from("/data/media/chat/guest.png");
+        assert!(
+            !guest.exists(),
+            "宿主上不该有 guest 路径，宿主读不可能拿到字节"
+        );
+
+        let io = FakeGuestIo {
+            reads: std::cell::RefCell::new(Vec::new()),
+        };
+        let prepared = read_outbound_target(&io, "/data/media/chat/guest.png", guest.clone())
+            .expect("guest media resolves through the session environment");
+        assert_eq!(prepared.bytes, b"guest-bytes");
+        assert_eq!(prepared.file_name, "guest.png");
+        assert_eq!(io.reads.borrow().len(), 1);
+        assert_eq!(io.reads.borrow()[0], guest);
+    }
+
+    /// 目录判定同样走环境：guest 目录在宿主上不是目录，只有环境知道。
+    #[test]
+    fn guest_directory_is_rejected_through_session_io() {
+        struct DirIo;
+        impl OutboundMediaIo for DirIo {
+            fn is_dir(&self, _path: &Path) -> bool {
+                true
+            }
+            fn read(&self, _path: &Path) -> Result<Vec<u8>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let err = read_outbound_target(&DirIo, "/data/media/chat", PathBuf::from("/data/media/chat"))
+            .err()
+            .expect("directory must be rejected");
+        assert!(err.to_string().contains("is a directory"), "{err}");
+    }
+
+    /// 没有会话（Local 档位 / 发送侧没有上下文）时退回宿主文件系统。
+    #[test]
+    fn host_fallback_reads_local_file_without_session() {
+        let io = SessionOrHostIo::for_current_session();
+        assert!(io.env.is_none(), "用例线程上不该有会话环境绑定");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("report.pdf");
+        fs::write(&file, b"host-bytes").unwrap();
+
+        assert!(!io.is_dir(&file));
+        assert_eq!(io.read(&file).expect("host read"), b"host-bytes");
+
+        let prepared = read_outbound_target(&io, &file.display().to_string(), file.clone())
+            .expect("host media prepares");
+        assert_eq!(prepared.bytes, b"host-bytes");
+        assert_eq!(prepared.file_name, "report.pdf");
     }
 
     #[test]

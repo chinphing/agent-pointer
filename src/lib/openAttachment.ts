@@ -1,5 +1,5 @@
 import type { RenderableAttachment } from './messageNormalizer'
-import { isUserFilesystemPath } from './attachmentLocalPath'
+import { isLocalAbsPath } from './attachmentLocalPath'
 import { openPathWithDefaultApp, openChatMedia, downloadChatMedia, downloadChatMediaRef } from './api'
 import { isTauriRuntime } from './runtime'
 
@@ -31,7 +31,9 @@ export async function openAttachmentWithSystemDefault(
   conversationId?: string | null
 ): Promise<void> {
   if (isTauriRuntime()) {
-    if (att.localAbsPath) {
+    // 容器档位下 `localAbsPath` / `mediaRef` 可能是 guest 坐标（`/data/...`）：
+    // 本机没有这个文件，跳过它们，按 storage rel 交给后端（后端按会话解析或明确拒绝）。
+    if (att.localAbsPath && isLocalAbsPath(att.localAbsPath)) {
       await openPathWithDefaultApp(att.localAbsPath)
       return
     }
@@ -40,7 +42,7 @@ export async function openAttachmentWithSystemDefault(
       return
     }
     const ref = att.mediaRef?.trim()
-    if (ref && isUserFilesystemPath(ref)) {
+    if (ref && isLocalAbsPath(ref)) {
       await openPathWithDefaultApp(ref)
       return
     }

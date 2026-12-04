@@ -4,7 +4,7 @@ import {
   resolveEagerPreviewUrl,
   shouldEagerLoadPreview
 } from '../lib/chatAttachmentLoad'
-import { prefetchAttachmentAbsPaths, resolveAttachmentAbsPath } from '../lib/attachmentLocalPath'
+import { prefetchAttachmentAbsPaths, isLocalAbsPath, resolveAttachmentAbsPath } from '../lib/attachmentLocalPath'
 import { isUsableAttachmentPreviewUrl } from '../lib/attachmentSupport'
 import { downloadAttachment } from '../lib/openAttachment'
 import { revealInFinder } from '../lib/api'
@@ -56,8 +56,16 @@ export function useChatAttachmentDisplay(
     return loadedPreviews.value[att.id] ?? null
   }
 
+  /**
+   * 本机绝对路径（容器档位的 guest 坐标不算）。
+   *
+   * 菜单里的「复制路径 / 在访达中显示」只看它：没有本机路径时这些项一开始就不出现，
+   * 不会出现「点了才报错」。
+   */
   function filePath(att: RenderableAttachment): string | undefined {
-    return resolvedAbsPaths.value[att.id] ?? att.localAbsPath
+    const path = resolvedAbsPaths.value[att.id] ?? att.localAbsPath
+    if (!path || !isLocalAbsPath(path)) return undefined
+    return path
   }
 
   async function onDownloadAttachment(att: RenderableAttachment) {

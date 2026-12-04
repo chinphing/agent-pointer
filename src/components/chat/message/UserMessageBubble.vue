@@ -167,7 +167,7 @@ async function onCopyFilePath(att: RenderableAttachment) {
               <span class="truncate max-w-[240px]" :title="att.fileName">{{ att.fileName }}</span>
             </div>
             <div
-              v-if="(filePath(att) || att.storageRelPath) && (att.kind === 'image' || att.kind === 'video')"
+              v-if="filePath(att) && (att.kind === 'image' || att.kind === 'video')"
               class="absolute top-2 right-2 hidden group-hover/media-attachment:flex gap-1 bg-background/80 backdrop-blur-sm rounded-lg p-1 shadow border border-border"
             >
               <button

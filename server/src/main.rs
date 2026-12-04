@@ -2463,7 +2463,14 @@ fn require_media_rel_access(state: &ServerState, rel: &str) -> Result<(), ApiErr
     let user_segment = match media_rel_user_segment(rel) {
         Ok(segment) => segment,
         // 解析不了就不是会话媒体路径（下游的路径校验会拒绝），不在这里猜。
-        Err(_) => return Ok(()),
+        Err(MediaRelSegmentError::NotMedia) => return Ok(()),
+        // 是用户卷路径但查不到会话归属：读路径同样查不到，这里直接拒绝，不猜。
+        Err(MediaRelSegmentError::UnresolvedOwner(error)) => {
+            log::warn!("media access: 会话归属查询失败 rel={rel}: {error:#}");
+            return Err(ApiError(anyhow::anyhow!(
+                "conversation_access_denied: 无法确认媒体归属（rel={rel}）"
+            )));
+        }
     };
     media_segment_decision(
         rel,
@@ -2497,13 +2504,25 @@ fn require_media_ref_access(state: &ServerState, media_ref: &str) -> Result<(), 
     }
 }
 
+/// 媒体相对路径的分类失败原因。
+#[derive(Debug)]
+enum MediaRelSegmentError {
+    /// 不是可分类的会话媒体路径（下游路径校验会拒绝）。
+    NotMedia,
+    /// 是用户卷路径，但会话归属查不出来（存储不可用）→ 必须拒绝。
+    UnresolvedOwner(anyhow::Error),
+}
+
 /// 从媒体相对路径里取出身份段（`None` = 没有身份段，按历史数据放行）。
-fn media_rel_user_segment(rel: &str) -> Result<Option<String>, ()> {
+///
+/// `data:` / `home:` 用户卷路径（附件写入格式）没有「身份段」：第 1 段是根类型
+/// （`data:attachments`）。这类路径的归属在 rel 自带的**会话段**上，按会话查所有者。
+fn media_rel_user_segment(rel: &str) -> Result<Option<String>, MediaRelSegmentError> {
     use pointer_core::media::store::{
         is_app_data_subtree_rel, GENERATED_MEDIA_PREFIX, SESSION_SANDBOXES_PREFIX,
     };
     if rel.is_empty() {
-        return Err(());
+        return Err(MediaRelSegmentError::NotMedia);
     }
     if rel.starts_with(GENERATED_MEDIA_PREFIX) {
         return Ok(None);
@@ -2516,13 +2535,41 @@ fn media_rel_user_segment(rel: &str) -> Result<Option<String>, ()> {
             .map(str::to_string));
     }
     if is_app_data_subtree_rel(rel) {
-        return Err(());
+        return Err(MediaRelSegmentError::NotMedia);
     }
-    let parsed = pointer_core::media::layout::parse_storage_rel(rel).map_err(|_| ())?;
+    if let Ok(stored) = pointer_core::user_data_paths::UserRelPath::decode(rel) {
+        return user_rel_owner_segment(&stored).map_err(MediaRelSegmentError::UnresolvedOwner);
+    }
+    let parsed = pointer_core::media::layout::parse_storage_rel(rel)
+        .map_err(|_| MediaRelSegmentError::NotMedia)?;
     if parsed.legacy {
         return Ok(None);
     }
     Ok(Some(parsed.user_segment))
+}
+
+/// 用户卷路径（`data:` / `home:`）的归属段。
+///
+/// `Ok(None)` = rel 里没有会话段（例如 `data:memories/…`）：维持「无身份段」语义，
+/// 不改变其它行为。有会话段时按会话查所有者，返回其 `user_storage_segment`
+/// ——匿名会话（所有者 uid 为空）得到 `_anonymous`，与既有共享语义一致。
+fn user_rel_owner_segment(
+    stored: &pointer_core::user_data_paths::UserRelPath,
+) -> anyhow::Result<Option<String>> {
+    user_rel_owner_segment_with(stored, pointer_core::user_storage::session_user_id_for_conversation)
+}
+
+/// [`user_rel_owner_segment`] 的显式查表版本（测试用，避免依赖会话库）。
+fn user_rel_owner_segment_with(
+    stored: &pointer_core::user_data_paths::UserRelPath,
+    lookup: impl FnOnce(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<Option<String>> {
+    let conv = pointer_core::media::store::conversation_segment_from_user_rel(stored);
+    if conv.is_empty() {
+        return Ok(None);
+    }
+    let uid = lookup(&conv)?;
+    Ok(Some(pointer_core::user_storage::user_storage_segment(&uid)))
 }
 
 /// 媒体身份段判定（纯函数）。`None` / `_anonymous` / 本人 / 管理员 → 放行。
@@ -2753,6 +2800,86 @@ mod conversation_access_tests {
             None
         );
         assert!(media_rel_user_segment("").is_err());
+    }
+
+    /// `data:` / `home:` 用户卷路径：第 1 段是根类型，归属在会话段上。
+    #[test]
+    fn user_rel_owner_segment_follows_the_conversation_segment() {
+        use pointer_core::user_data_paths::UserRelPath;
+        use pointer_core::user_storage::user_storage_segment;
+
+        let owner = user_storage_segment("user-a");
+        for (rel, expected_conv) in [
+            ("data:attachments/conv-a/pic.png", "conv-a"),
+            ("data:media/chat/conv-a/clip.mp4", "conv-a"),
+            ("data:media/generated/conv-a/out.png", "conv-a"),
+            ("data:captures/2026-01-01/conv-a/shot.png", "conv-a"),
+            ("home:attachments/conv-a/pic.png", "conv-a"),
+        ] {
+            let stored = UserRelPath::decode(rel).expect("decode user rel");
+            let segment = user_rel_owner_segment_with(&stored, |conv| {
+                assert_eq!(conv, expected_conv, "会话段取错 rel={rel}");
+                Ok("user-a".to_string())
+            })
+            .expect("owner segment");
+            assert_eq!(segment.as_deref(), Some(owner.as_str()), "rel={rel}");
+        }
+
+        // 没有会话段（`data:memories/…`）：保持「无身份段」语义，且不查库。
+        let stored = UserRelPath::decode("data:memories/x.md").expect("decode");
+        assert_eq!(
+            user_rel_owner_segment_with(&stored, |_| panic!("不该查会话归属")).expect("none"),
+            None
+        );
+    }
+
+    /// 用户卷路径不再被 `parse_storage_rel` 误判成「第 1 段是身份」。
+    ///
+    /// 回归背景：`data:attachments/{conv}/{file}` 曾解析出身份段 `data:attachments`，
+    /// 非管理员读自己的附件被判 403。真实归属查询要会话库（单测里没有），
+    /// 会话段→身份段的换算由 [`user_rel_owner_segment_follows_the_conversation_segment`] 覆盖。
+    #[test]
+    fn user_rel_is_not_read_as_its_own_identity_segment() {
+        assert_eq!(
+            media_rel_user_segment("data:memories/x.md").unwrap(),
+            None,
+            "无会话段的用户卷路径必须按「无身份段」处理"
+        );
+    }
+
+    /// A 的会话附件：A 放行、B 403、管理员放行、空身份拒绝。
+    #[test]
+    fn user_volume_media_is_owned_by_the_conversation_owner() {
+        use pointer_core::user_data_paths::UserRelPath;
+
+        let rel = "data:attachments/conv-a/pic.png";
+        let stored = UserRelPath::decode(rel).expect("decode");
+        let segment = user_rel_owner_segment_with(&stored, |conv| {
+            assert_eq!(conv, "conv-a");
+            Ok("user-a".to_string())
+        })
+        .expect("owner")
+        .expect("segment");
+
+        assert!(media_segment_decision(rel, Some(&segment), "user-a", false).is_ok());
+        assert_eq!(
+            status_of(
+                media_segment_decision(rel, Some(&segment), "user-b", false)
+                    .expect_err("cross-user user-volume read must be rejected")
+            ),
+            StatusCode::FORBIDDEN
+        );
+        assert!(media_segment_decision(rel, Some(&segment), "admin", true).is_ok());
+        assert!(media_segment_decision(rel, Some(&segment), "", false).is_err());
+        // 匿名会话的所有者段仍是共享语义。
+        let anon = user_rel_owner_segment_with(&stored, |_| Ok(String::new()))
+            .expect("anon")
+            .expect("segment");
+        assert_eq!(
+            anon,
+            pointer_core::session_sandbox::ANONYMOUS_SEGMENT.to_string()
+        );
+        assert!(media_segment_decision(rel, Some(&anon), "user-b", false).is_ok());
     }
 
     #[test]

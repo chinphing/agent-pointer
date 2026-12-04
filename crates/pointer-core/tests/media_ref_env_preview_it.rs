@@ -384,3 +384,161 @@ fn reference_image_passes_through_http_without_env() {
         url
     );
 }
+
+// ---- `data:` / `home:` 用户卷路径（附件写入格式）在沙箱档位下 ----
+
+#[test]
+fn media_path_in_env_decodes_user_volume_paths() {
+    pointer_core::deployment_mode::init_from_env();
+
+    let env = SandboxEnv::new(Vec::new());
+    assert_eq!(
+        pointer_core::media::media_path_in_env(&env, "data:attachments/conv1/pic.png")
+            .expect("data path"),
+        PathBuf::from("/data/attachments/conv1/pic.png")
+    );
+    assert_eq!(
+        pointer_core::media::media_path_in_env(&env, "home:notes/pic.png").expect("home path"),
+        PathBuf::from("/home/pointer/notes/pic.png")
+    );
+    // 历史 v2 键仍然解到 guest `/data`。
+    assert_eq!(
+        pointer_core::media::media_path_in_env(&env, "v2/uabc/attachments/conv1/pic.png")
+            .expect("v2 path"),
+        PathBuf::from("/data/attachments/conv1/pic.png")
+    );
+}
+
+#[test]
+fn media_path_in_env_rejects_traversal_and_host_absolute() {
+    pointer_core::deployment_mode::init_from_env();
+
+    let env = SandboxEnv::new(Vec::new());
+    for rel in [
+        "data:attachments/../../etc/passwd",
+        "data:../etc/passwd",
+        "home:../../etc/passwd",
+    ] {
+        let err = pointer_core::media::media_path_in_env(&env, rel)
+            .expect_err("traversal must be rejected");
+        assert!(
+            format!("{err:#}").contains("escapes"),
+            "unexpected error for {rel}: {err:#}"
+        );
+    }
+    assert!(pointer_core::media::media_path_in_env(&env, "/data/attachments/conv1/pic.png").is_err());
+}
+
+#[test]
+fn media_path_in_env_local_tier_keeps_host_path() {
+    pointer_core::deployment_mode::init_from_env();
+
+    let home = tempfile::tempdir().expect("home");
+    let data = tempfile::tempdir().expect("data");
+    let session = pointer_core::env::SessionEnv::open_roots(
+        "media-path-local",
+        home.path(),
+        data.path(),
+        home.path(),
+    )
+    .expect("local session");
+
+    let path = pointer_core::media::media_path_in_env(&*session, "data:attachments/conv1/pic.png")
+        .expect("local user volume path");
+    assert_eq!(path, session.data_root().join("attachments/conv1/pic.png"));
+    assert!(path.starts_with(session.data_root()));
+}
+
+#[test]
+fn sandbox_media_path_refuses_host_only_path() {
+    pointer_core::deployment_mode::init_from_env();
+
+    // 应用数据目录里的旧路径没有挂进容器：拒绝，不回落宿主直读。
+    let env = SandboxEnv::new(Vec::new());
+    let err = pointer_core::media::media_path_in_env(&env, "conversation-media/conv1/pic.png")
+        .expect_err("host-only path must be refused");
+    assert!(
+        format!("{err:#}").contains("文件不在会话数据卷内"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn sandbox_chat_media_preview_reads_user_volume_data_path() {
+    pointer_core::deployment_mode::init_from_env();
+
+    let env = SandboxEnv::new(Vec::new());
+    env.put("/data/attachments/conv1/pic.png", PNG_BYTES);
+    let arc: Arc<dyn Environment> = Arc::new(env);
+
+    let preview = read_chat_media_preview_in_env(
+        None,
+        "data:attachments/conv1/pic.png",
+        Some(arc),
+    )
+    .expect("user-volume preview");
+
+    assert_eq!(decode(&preview), PNG_BYTES);
+    assert_eq!(preview.mime_type, "image/png");
+    assert_eq!(preview.file_name, "pic.png");
+}
+
+#[test]
+fn sandbox_chat_media_preview_reads_user_volume_home_path() {
+    pointer_core::deployment_mode::init_from_env();
+
+    let env = SandboxEnv::new(Vec::new());
+    env.put("/home/pointer/notes/pic.png", PNG_BYTES);
+    let arc: Arc<dyn Environment> = Arc::new(env);
+
+    let preview = read_chat_media_preview_in_env(None, "home:notes/pic.png", Some(arc))
+        .expect("home-volume preview");
+
+    assert_eq!(decode(&preview), PNG_BYTES);
+    assert_eq!(preview.file_name, "pic.png");
+}
+
+#[test]
+fn sandbox_chat_media_body_reads_user_volume_data_path() {
+    pointer_core::deployment_mode::init_from_env();
+
+    let host = tempfile::tempdir().expect("temp data");
+    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/data", false)]);
+    env.put("/data/media/chat/conv1/clip.mp4", b"fake-mp4");
+
+    let (body, mime, name) = chat_media_body_in_env(
+        None,
+        "data:media/chat/conv1/clip.mp4",
+        Some(&env),
+        MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
+    )
+    .expect("user-volume body");
+
+    assert_eq!(body, WorkspaceMediaBody::Inline(b"fake-mp4".to_vec()));
+    assert_eq!(mime, "video/mp4");
+    assert_eq!(name, "clip.mp4");
+}
+
+#[test]
+fn sandbox_chat_media_body_uses_env_for_user_volume_even_when_host_mount_present() {
+    pointer_core::deployment_mode::init_from_env();
+
+    // 宿主侧那份（同路径）内容是诱饵：沙箱档位必须读容器里的字节。
+    let host = tempfile::tempdir().expect("temp data");
+    let host_file = host.path().join("attachments").join("conv1").join("pic.png");
+    std::fs::create_dir_all(host_file.parent().expect("parent")).expect("dirs");
+    std::fs::write(&host_file, b"host-decoy").expect("write host file");
+    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/data", false)]);
+    env.put("/data/attachments/conv1/pic.png", PNG_BYTES);
+
+    let (body, _, _) = chat_media_body_in_env(
+        None,
+        "data:attachments/conv1/pic.png",
+        Some(&env),
+        MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
+    )
+    .expect("env body");
+
+    assert_eq!(body, WorkspaceMediaBody::Inline(PNG_BYTES.to_vec()));
+}
+

@@ -189,7 +189,11 @@ fn create_sandbox_attachment_file(
     anyhow::bail!("unable to allocate a unique 12-character attachment ID")
 }
 
-fn conversation_segment_from_user_rel(rel: &crate::user_data_paths::UserRelPath) -> String {
+/// 用户卷相对段里自带的会话 id（`attachments/{conv}/…`、`media/chat/{conv}/…` 等）。
+///
+/// 没有会话段（`memories/…`）返回空串。宿主解析与入口层的归属校验共用这一处判定，
+/// 避免两边对「会话段在哪」有不同理解。
+pub fn conversation_segment_from_user_rel(rel: &crate::user_data_paths::UserRelPath) -> String {
     let parts: Vec<&str> = rel
         .rel
         .components()
@@ -759,9 +763,9 @@ pub fn read_chat_media_preview(storage_rel_path: &str) -> Result<ChatMediaPrevie
 
 /// 聊天附件预览。
 ///
-/// 沙箱环境且路径是 v2（用户 data 卷，guest `/data/...`）时，用该环境的读文件接口
-/// 取字节再交给浏览器。本地档位、没有会话环境、以及仍在应用数据目录里的旧路径，
-/// 继续读本机文件。
+/// 沙箱环境（docker / envd）下 `storage_rel_path` 一律解成**容器坐标**再经该环境读
+/// （见 [`media_path_in_env`]：`data:` / `home:` 用户卷编码、历史 v2 键、路径表翻译），
+/// 解不出来就报错、**不回落宿主直读**。本地档位、没有会话环境时继续读本机文件。
 pub fn read_chat_media_preview_in_env(
     actor: Option<&str>,
     storage_rel_path: &str,
@@ -769,32 +773,32 @@ pub fn read_chat_media_preview_in_env(
 ) -> Result<ChatMediaPreview> {
     let sandbox = env.as_ref().filter(|env| is_sandbox_data_env(env.as_ref()));
     if let Some(env) = sandbox {
-        if let Ok(guest) = v2_guest_data_path(storage_rel_path) {
-            let path = wav_sibling_in_env(env.as_ref(), &guest);
-            log::info!(
-                "chat media preview via environment rel={storage_rel_path} guest={}",
-                path.display()
+        let guest = media_path_in_env(env.as_ref(), storage_rel_path).map_err(|error| {
+            log::warn!(
+                "chat media preview: sandbox refuses host fallback rel={storage_rel_path}: {error:#}"
             );
-            let body = crate::workspace_read::media_body_for_streaming(
-                env.as_ref(),
-                &path,
-                MEDIA_REF_ENV_PREVIEW_MAX_BYTES,
-            )
-            .with_context(|| format!("read chat media {storage_rel_path} via environment"))?;
-            let bytes = read_media_body(body)?;
-            let file_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| !n.is_empty())
-                .unwrap_or("attachment")
-                .to_string();
-            let mime_type = mime_from_path(&path);
-            return finish_media_preview(bytes, &file_name, &mime_type, None, env);
-        }
-        log::warn!(
-            "chat media preview: sandbox refuses host fallback for non-v2 path rel={storage_rel_path}"
+            error
+        })?;
+        let path = wav_sibling_in_env(env.as_ref(), &guest);
+        log::info!(
+            "chat media preview via environment rel={storage_rel_path} guest={}",
+            path.display()
         );
-        anyhow::bail!("沙箱媒体只支持用户 data 卷路径，拒绝回落宿主");
+        let body = crate::workspace_read::media_body_for_streaming(
+            env.as_ref(),
+            &path,
+            MEDIA_REF_ENV_PREVIEW_MAX_BYTES,
+        )
+        .with_context(|| format!("read chat media {storage_rel_path} via environment"))?;
+        let bytes = read_media_body(body)?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("attachment")
+            .to_string();
+        let mime_type = mime_from_path(&path);
+        return finish_media_preview(bytes, &file_name, &mime_type, None, env);
     }
     let path = media_abs_path(actor, storage_rel_path)?;
     read_file_preview(&path, env.as_ref())
@@ -809,33 +813,26 @@ pub fn chat_media_body_in_env(
 ) -> Result<(crate::workspace_read::WorkspaceMediaBody, String, String)> {
     if let Some(env) = env {
         if is_sandbox_data_env(env) {
-            match v2_guest_data_path(storage_rel_path) {
-                Ok(guest) => {
-                    log::info!(
-                        "chat media body via environment rel={storage_rel_path} guest={}",
-                        guest.display()
-                    );
-                    let body =
-                        crate::workspace_read::media_body_for_streaming(env, &guest, max_bytes)
-                            .with_context(|| {
-                                format!("read chat media {storage_rel_path} via environment")
-                            })?;
-                    let file_name = guest
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or("attachment")
-                        .to_string();
-                    let mime_type = mime_from_path(&guest);
-                    return Ok((body, mime_type, file_name));
-                }
-                Err(error) => {
-                    log::warn!(
-                        "chat media body: sandbox refuses host fallback rel={storage_rel_path}: {error:#}"
-                    );
-                    anyhow::bail!("沙箱媒体只支持用户 data 卷路径，拒绝回落宿主");
-                }
-            }
+            let guest = media_path_in_env(env, storage_rel_path).map_err(|error| {
+                log::warn!(
+                    "chat media body: sandbox refuses host fallback rel={storage_rel_path}: {error:#}"
+                );
+                error
+            })?;
+            log::info!(
+                "chat media body via environment rel={storage_rel_path} guest={}",
+                guest.display()
+            );
+            let body = crate::workspace_read::media_body_for_streaming(env, &guest, max_bytes)
+                .with_context(|| format!("read chat media {storage_rel_path} via environment"))?;
+            let file_name = guest
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or("attachment")
+                .to_string();
+            let mime_type = mime_from_path(&guest);
+            return Ok((body, mime_type, file_name));
         }
     }
     let (path, mime_type, file_name) = chat_media_file_meta(actor, storage_rel_path)?;
@@ -844,6 +841,53 @@ pub fn chat_media_body_in_env(
         mime_type,
         file_name,
     ))
+}
+
+/// 沙箱档位下把 `storage_rel_path` 解成**环境内路径**（容器坐标）。
+///
+/// 附件写入用的是 `data:attachments/{conv}/{file}`（[`crate::user_data_paths::UserRelPath::encode`]），
+/// 这类路径本来就在容器里可见（`users/{key}/data` → `/data`，`users/{key}/home` → `/home/pointer`），
+/// 只是没被解码。回落顺序：
+///
+/// 1. `data:` / `home:` 用户卷编码 → `env.data_root()` / `env.home_root()` 拼上 rel 自带段
+///    （`..`、绝对路径由 [`crate::user_data_paths::UserRelPath::decode`] 拒绝）。
+/// 2. 历史 v2 键 `v2/{user}/{kind}/{conv}/{file}` → guest `/data/...`（[`v2_guest_data_path`]，逻辑不变）。
+/// 3. 其余（`conversation-media/…`、`generated-media/…`）→ 宿主路径再经路径表翻成环境路径；
+///    映射不出来就报「文件不在会话数据卷内」，**不回落宿主直读**。
+pub fn media_path_in_env(
+    env: &dyn crate::env::Environment,
+    storage_rel_path: &str,
+) -> Result<PathBuf> {
+    if crate::user_data_paths::is_host_absolute(storage_rel_path) {
+        log::warn!("media: refuse host absolute path {storage_rel_path}");
+        anyhow::bail!("宿主绝对路径不能打开");
+    }
+    let raw = storage_rel_path.trim();
+    let declared_user_rel = raw.starts_with("data:") || raw.starts_with("home:");
+    if declared_user_rel || crate::user_data_paths::UserRelPath::decode(raw).is_ok() {
+        // 声明成用户卷的路径解析失败就拒绝，不再改判成别的布局（`..` / 绝对段一律不落地）。
+        let stored = crate::user_data_paths::UserRelPath::decode(raw)
+            .with_context(|| format!("无效的用户卷路径: {storage_rel_path}"))?;
+        let root = match stored.root {
+            crate::user_data_paths::UserRootKind::Home => env.home_root(),
+            crate::user_data_paths::UserRootKind::Data => env.data_root(),
+        };
+        if root.as_os_str().is_empty() {
+            anyhow::bail!("会话环境缺少目录根: {storage_rel_path}");
+        }
+        let path = root.join(&stored.rel);
+        if !path.starts_with(root) {
+            anyhow::bail!("文件不在会话数据卷内: {storage_rel_path}");
+        }
+        return Ok(path);
+    }
+    if let Ok(guest) = v2_guest_data_path(storage_rel_path) {
+        return Ok(guest);
+    }
+    let host = media_abs_path_unscoped(storage_rel_path)?;
+    env.path_map()
+        .to_agent(&host)
+        .with_context(|| format!("文件不在会话数据卷内: {storage_rel_path}"))
 }
 
 /// Docker / Remote：guest data 根是 `/data`。LocalEnv::for_user 的 data 是宿主路径，不算沙箱。

@@ -237,6 +237,15 @@ export interface RuntimeApi {
     password: string | null
   } | null>
   setSandboxDesktopActive(conversationId: string, active: boolean): Promise<void>
+  /**
+   * 改容器桌面分辨率（服务端在容器里跑 `xrandr --fb WxH`，x11vnc 广播给 noVNC）。
+   * 尺寸由服务端钳制，超出 Xvfb 上限会被夹到 1920×1080。
+   */
+  setSandboxDesktopSize(
+    conversationId: string,
+    width: number,
+    height: number
+  ): Promise<void>
   /** 容器剪贴板（UTF-8）：RFB 只支持 Latin-1，中文必须走这条。 */
   getSandboxDesktopClipboard(conversationId: string): Promise<string>
   setSandboxDesktopClipboard(conversationId: string, text: string): Promise<void>
@@ -421,6 +430,7 @@ export const readWorkspaceFile = api.readWorkspaceFile
 export const deleteWorkspacePath = api.deleteWorkspacePath
 export const getSandboxDesktop = api.getSandboxDesktop
 export const setSandboxDesktopActive = api.setSandboxDesktopActive
+export const setSandboxDesktopSize = api.setSandboxDesktopSize
 export const getSandboxDesktopClipboard = api.getSandboxDesktopClipboard
 export const setSandboxDesktopClipboard = api.setSandboxDesktopClipboard
 export const openSandboxDesktop = api.openSandboxDesktop

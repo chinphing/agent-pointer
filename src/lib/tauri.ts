@@ -152,6 +152,19 @@ export async function setSandboxDesktopActive(
   await invoke('set_sandbox_desktop_active', { conversationId, active })
 }
 
+/** 改容器桌面分辨率（容器内 `xrandr --fb`，与网页端同一份实现）。 */
+export async function setSandboxDesktopSize(
+  conversationId: string,
+  width: number,
+  height: number
+): Promise<void> {
+  await invoke('set_sandbox_desktop_size', {
+    conversationId,
+    width: Math.floor(width),
+    height: Math.floor(height)
+  })
+}
+
 /** 读容器剪贴板（UTF-8）。空剪贴板返回空串。 */
 export async function getSandboxDesktopClipboard(conversationId: string): Promise<string> {
   return await invoke('get_sandbox_desktop_clipboard', { conversationId })

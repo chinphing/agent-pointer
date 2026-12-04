@@ -887,6 +887,11 @@ async fn run() -> anyhow::Result<()> {
             get(sandbox_desktop::get_sandbox_clipboard)
                 .post(sandbox_desktop::set_sandbox_clipboard),
         )
+        // 改桌面尺寸：服务端在容器里跑 `xrandr --fb`，x11vnc 把新尺寸广播给 noVNC。
+        .route(
+            "/api/sandbox/desktop/size",
+            post(sandbox_desktop::set_sandbox_desktop_size),
+        )
         .route("/api/workspace/git/status", get(get_workspace_git_status))
         .route("/api/workspace/git/diff", get(get_workspace_git_diff))
         .route("/api/workspace/turn-file-diff", get(get_turn_file_diff))

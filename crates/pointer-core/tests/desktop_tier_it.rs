@@ -752,6 +752,13 @@ fn desktop_has_gui_apps_and_clipboard() {
         "x11vnc 没用 -rfbauth 启动：{}",
         String::from_utf8_lossy(&x11vnc.stdout)
     );
+    // 接管面板改桌面尺寸时，服务端在容器里跑 `xrandr --fb WxH`；没有 -xrandr 时
+    // x11vnc 不会把 RANDR 变更广播给客户端，画面停在旧尺寸上（只能缩放）。
+    assert!(
+        String::from_utf8_lossy(&x11vnc.stdout).contains("-xrandr"),
+        "x11vnc 没带 -xrandr，客户端改不了分辨率：{}",
+        String::from_utf8_lossy(&x11vnc.stdout)
+    );
 
     // 容器剪贴板能写能读
     let clip = env

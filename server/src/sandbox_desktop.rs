@@ -9,7 +9,9 @@
 //! 2. `GET /api/sandbox/desktop/ws?conversationId=…` 完成 WebSocket 升级后，
 //!    服务端去连上游 `ws://127.0.0.1:<port>/websockify`，双向转发帧；
 //! 3. `GET/POST /api/sandbox/desktop/clipboard` 在容器内用 `xclip` 读写 X 剪贴板——
-//!    RFB 剪贴板只支持 Latin-1（中文全变 `?`），中文必须绕开协议走这条路。
+//!    RFB 剪贴板只支持 Latin-1（中文全变 `?`），中文必须绕开协议走这条路；
+//! 4. `POST /api/sandbox/desktop/size` 在容器内跑 `xrandr --fb WxH`，让远端桌面跟着
+//!    面板尺寸变（x11vnc 的 `-xrandr` 会把新尺寸广播给 noVNC）。
 //!
 //! 鉴权与工作区面板同一口径：`require_platform_access`（登录 + 允许名单）+
 //! `require_conversation_access`（会话归属，管理员可跨会话）。升级握手在
@@ -74,6 +76,20 @@ pub(crate) struct SandboxClipboardBody {
 #[derive(Serialize)]
 pub(crate) struct SandboxClipboardView {
     text: String,
+}
+
+/// `POST /api/sandbox/desktop/size` 的请求体：面板的 CSS 像素尺寸（取整）。
+///
+/// 用 `i64` 而不是 `u32`：负数 / 0 是**请求形状不对**，要回 400 说清楚，而不是被
+/// serde 变成 422 的裸反序列化错误。
+#[derive(Deserialize)]
+pub(crate) struct SandboxDesktopSizeBody {
+    #[serde(rename = "conversationId")]
+    conversation_id: String,
+    #[serde(default)]
+    width: i64,
+    #[serde(default)]
+    height: i64,
 }
 
 /// 端点查询的返回体（与桌面端 `get_sandbox_desktop` 同形）。
@@ -221,6 +237,56 @@ pub(crate) async fn get_sandbox_clipboard(
             .await
             .map_err(|err| ApiError(anyhow::anyhow!("sandbox clipboard read task failed: {err}")))??;
     Ok(Json(SandboxClipboardView { text }).into_response())
+}
+
+/// `POST /api/sandbox/desktop/size`：把容器桌面改成面板尺寸。
+///
+/// 面板尺寸 → 容器内 `xrandr --fb WxH`，x11vnc（`-xrandr`）把新尺寸广播给 noVNC，
+/// 画面 1:1 铺满面板。客户端发 SetDesktopSize 在 Xvfb 上走不通（只有一个模式，
+/// x11vnc 回 `resize prohibited`），所以改尺寸由服务端做，见
+/// `pointer_core::env::desktop_size`。
+///
+/// 幂等：同一尺寸重复请求直接 204，不重复执行（见 `desktop_size::resize`）。
+/// 鉴权与其它桌面接口同一口径：登录 + 会话归属，尺寸只落在调用者自己的容器里。
+pub(crate) async fn set_sandbox_desktop_size(
+    State(state): State<ServerState>,
+    Json(body): Json<SandboxDesktopSizeBody>,
+) -> Result<Response, ApiError> {
+    require_platform_access(&state)?;
+    require_conversation_access(&state, &body.conversation_id)?;
+    // 钳制在服务端做：前端传的是布局尺寸，可能比 Xvfb 上限大，也可能是 0×0（塌陷）。
+    let Some((width, height)) = pointer_core::env::desktop_size::clamp_size(body.width, body.height)
+    else {
+        return Ok(status_text(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "invalid desktop size {}x{} (width/height must be positive)",
+                body.width, body.height
+            ),
+        ));
+    };
+    let Some(env) = resolve_desktop_env(&state, &body.conversation_id).await else {
+        return Ok(status_text(
+            StatusCode::NOT_FOUND,
+            "sandbox_desktop_unavailable",
+        ));
+    };
+    match tokio::task::spawn_blocking(move || {
+        pointer_core::env::desktop_size::resize(&*env, width, height)
+    })
+    .await
+    {
+        Ok(Ok(_)) => Ok(StatusCode::NO_CONTENT.into_response()),
+        // 容器在、但 xrandr 失败（X 没起来 / 尺寸超上限）：把 xrandr 自己的话带出去，
+        // 不要 500 裸错——前端只 warn，但日志里得能看出是哪一步挂了。
+        Ok(Err(err)) => Ok(status_text(
+            StatusCode::BAD_GATEWAY,
+            &format!("sandbox_desktop_resize_failed: {err:#}"),
+        )),
+        Err(err) => Err(ApiError(anyhow::anyhow!(
+            "sandbox desktop resize task failed: {err}"
+        ))),
+    }
 }
 
 /// 把容器端点改写成浏览器可用的形态：ws 走同源代理，端口只留在服务端。
@@ -375,6 +441,7 @@ mod tests {
             "set_sandbox_desktop_active",
             "set_sandbox_clipboard",
             "get_sandbox_clipboard",
+            "set_sandbox_desktop_size",
         ] {
             let marker = format!("async fn {handler}(");
             let start = source

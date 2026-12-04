@@ -153,10 +153,12 @@ impl DockerSpec {
 /// v14 → v15：envd 随容器自启（root via sudo），不再事后 `docker exec` 拉起。
 /// v15 → v16：浏览器固定开 CDP（只在容器内 `127.0.0.1:9222`，宿主不发布），
 ///   并把宿主界面语言注入容器（`LANG` / `LANGUAGE` / `LC_ALL` / `POINTER_UI_LANG`）。
+/// v17 → v18：x11vnc 加 `-xrandr`，接管面板才能让远端桌面分辨率跟随面板尺寸
+///   （不加就永远固定 1920x1080，面板是竖长条时上下全是黑边）。
 ///
 /// 现在镜像**内容**（`docker image inspect` 的 ID）也进指纹（见
 /// [`DockerSpec::fingerprint`]），重建镜像不必再 +1；这个常量只管容器契约。
-const SPEC_VERSION: u32 = 17; // Node 24 + npm in the image
+const SPEC_VERSION: u32 = 18; // Node 24 + npm in the image；v18 起 x11vnc 带 -xrandr
 
 /// 构造 `docker run` 参数。
 ///

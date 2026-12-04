@@ -306,6 +306,31 @@ pub async fn set_sandbox_desktop_active(
     Ok(())
 }
 
+/// 改容器桌面分辨率：容器内跑 `xrandr --fb WxH`，x11vnc 把新尺寸广播给 noVNC。
+///
+/// 与网页端 `POST /api/sandbox/desktop/size` 同一份实现：钳制、幂等、错误文案都在
+/// `pointer_core::env::desktop_size` 里，别在这里复制一份。
+#[tauri::command]
+pub async fn set_sandbox_desktop_size(
+    conversation_id: Option<String>,
+    width: i64,
+    height: i64,
+) -> Result<(), String> {
+    let Some((width, height)) = pointer_core::env::desktop_size::clamp_size(width, height) else {
+        return Err("invalid desktop size".to_string());
+    };
+    let Some(env) = desktop_env(conversation_id.as_deref()) else {
+        return Err("sandbox_desktop_unavailable".to_string());
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        pointer_core::env::desktop_size::resize(&*env, width, height)
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
+}
+
 /// 读容器剪贴板（UTF-8）。空剪贴板返回空串。
 ///
 /// RFB 剪贴板只支持 Latin-1，中文经 noVNC 过去会变成 `?`，所以网页/桌面面板都改走

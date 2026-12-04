@@ -324,6 +324,26 @@ export async function setSandboxDesktopActive(
 }
 
 /**
+ * 改容器桌面分辨率：服务端在容器里跑 `xrandr --fb WxH`，x11vnc（`-xrandr`）把新尺寸
+ * 广播给 noVNC，画面 1:1 铺满面板。
+ *
+ * 客户端发 SetDesktopSize 在 Xvfb 上走不通（只有一个 1920×1080 模式，x11vnc 直接回
+ * `resize prohibited`），所以改尺寸只能由服务端做。钳制与幂等都在服务端。
+ */
+export async function setSandboxDesktopSize(
+  conversationId: string,
+  width: number,
+  height: number
+): Promise<void> {
+  const id = conversationId.trim()
+  if (!id || width <= 0 || height <= 0) return
+  await request('/api/sandbox/desktop/size', {
+    method: 'POST',
+    body: JSON.stringify({ conversationId: id, width: Math.floor(width), height: Math.floor(height) })
+  })
+}
+
+/**
  * 读容器剪贴板（UTF-8）。
  *
  * noVNC 的 `clipboardPasteFrom` 只支持 Latin-1（中文变 `?`），所以中文一律走这条：

@@ -17,6 +17,7 @@
 
 pub(crate) mod bind_retry;
 pub mod clipboard;
+pub mod desktop_size;
 pub mod docker;
 mod envd_backed;
 mod envd_env;

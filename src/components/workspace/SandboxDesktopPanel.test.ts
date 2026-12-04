@@ -70,6 +70,10 @@ class MockRfb {
 vi.mock('@novnc/novnc/lib/rfb.js', () => ({ default: MockRfb }))
 
 const pinCalls: Array<[string, boolean]> = []
+/** 下发给后端的改桌面尺寸请求：[conversationId, width, height]。 */
+const sizeCalls: Array<[string, number, number]> = []
+/** 改尺寸请求是否失败（容器没了 / xrandr 报错）。 */
+let sizeFails = false
 /** 容器剪贴板（xclip）的写入记录：非 Latin-1 文本必须走这条，不能走 RFB。 */
 const remoteWrites: Array<[string, string]> = []
 /** `GET clipboard` 的返回值（容器内 `xclip -o` 的权威文本）。 */
@@ -82,6 +86,13 @@ vi.mock('../../lib/api', () => ({
     pinCalls.push([id, active])
     return Promise.resolve()
   },
+  /** 改桌面尺寸：后端在容器里跑 `xrandr --fb`，前端只负责报尺寸。 */
+  setSandboxDesktopSize: (id: string, width: number, height: number) => {
+    sizeCalls.push([id, width, height])
+    return sizeFails
+      ? Promise.reject(new Error('sandbox_desktop_resize_failed'))
+      : Promise.resolve()
+  },
   getSandboxDesktopClipboard: () => Promise.resolve(remoteClipboardText),
   setSandboxDesktopClipboard: (id: string, text: string) => {
     remoteWrites.push([id, text])
@@ -93,20 +104,48 @@ vi.mock('../../lib/api', () => ({
 
 const mountedApps: Array<ReturnType<typeof createApp>> = []
 
+/**
+ * happy-dom 的 ResizeObserver 不会真的触发（也不做布局）。这里换成可手动触发的假实现，
+ * 才能断言「面板尺寸变了 → 防抖后通知后端」。
+ */
+class MockResizeObserver {
+  static instances: MockResizeObserver[] = []
+  observed: Element[] = []
+  constructor(public callback: ResizeObserverCallback) {
+    MockResizeObserver.instances.push(this)
+  }
+  observe(el: Element) {
+    this.observed.push(el)
+  }
+  unobserve() {}
+  disconnect() {
+    this.observed = []
+  }
+  /** 模拟一次尺寸变化。 */
+  trigger() {
+    this.callback([], this as unknown as ResizeObserver)
+  }
+}
+
 beforeEach(() => {
   applyUiLocale('zh-CN')
   rfbInstances.length = 0
   pinCalls.length = 0
+  sizeCalls.length = 0
+  sizeFails = false
   remoteWrites.length = 0
   remoteClipboardText = ''
   remoteWriteFails = false
   MockRfb.lastOptions = null
+  MockResizeObserver.instances = []
+  vi.stubGlobal('ResizeObserver', MockResizeObserver)
 })
 
 afterEach(() => {
   for (const app of mountedApps.splice(0)) app.unmount()
   document.body.innerHTML = ''
   restoreClipboard()
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
@@ -124,6 +163,27 @@ async function mountPanel(props: {
   app.mount(host)
   await nextTick()
   return { host, app }
+}
+
+/**
+ * happy-dom 不做布局，`getBoundingClientRect()` 永远是 0×0。测「按面板尺寸通知后端」
+ * 需要手动给画布容器一个尺寸。
+ */
+function stubScreenSize(host: HTMLElement, width: number, height: number) {
+  const screen = host.querySelector('.desktop-screen') as HTMLElement
+  screen.getBoundingClientRect = () =>
+    ({
+      width,
+      height,
+      top: 0,
+      left: 0,
+      right: width,
+      bottom: height,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    }) as DOMRect
+  return screen
 }
 
 /** happy-dom 没实现剪贴板，测试里按需替换成可控实现。 */
@@ -203,6 +263,144 @@ describe('SandboxDesktopPanel', () => {
     expect(rfbInstances[0].focused).toBe(0)
     // 整块桌面缩进面板：一屏看全
     expect(rfbInstances[0].scaleViewport).toBe(true)
+    // 面板塌成 0×0（happy-dom 不做布局）时不发改尺寸请求
+    expect(sizeCalls).toEqual([])
+  })
+
+  it('连上后按面板尺寸通知后端改桌面：预览态也发，且不接管键鼠', async () => {
+    const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+    const rfb = rfbInstances[0]
+    // 竖长条面板（就是「只显示一小条」的那个尺寸）
+    stubScreenSize(host, 359, 712)
+
+    rfb.emit('connect')
+    await nextTick()
+
+    // 桌面由服务端在容器里 `xrandr --fb` 改：预览态（默认态）也要改，否则永远 1920×1080
+    expect(sizeCalls).toEqual([['conv-1', 359, 712]])
+    // 只是改分辨率，键鼠仍然在用户手里
+    expect(rfb.viewOnly).toBe(true)
+    // 兜底不丢：面板大于 Xvfb 上限（1920×1080）时还要靠缩放显示
+    expect(rfb.scaleViewport).toBe(true)
+  })
+
+  it('面板尺寸变化时防抖后通知后端，同尺寸不重复发', async () => {
+    vi.useFakeTimers()
+    try {
+      const { host } = await mountPanel({
+        wsUrl: 'ws://127.0.0.1:6123/websockify',
+        password: null,
+      })
+      const rfb = rfbInstances[0]
+      stubScreenSize(host, 1200, 800)
+      rfb.emit('connect')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(sizeCalls).toEqual([['conv-1', 1200, 800]])
+
+      const observer = MockResizeObserver.instances[MockResizeObserver.instances.length - 1]!
+      // 拖窗口：连续三次尺寸变化只该合并成一次请求（300ms 防抖）
+      stubScreenSize(host, 1100, 760)
+      observer.trigger()
+      stubScreenSize(host, 1050, 740)
+      observer.trigger()
+      stubScreenSize(host, 1000, 720)
+      observer.trigger()
+      await vi.advanceTimersByTimeAsync(299)
+      expect(sizeCalls).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(sizeCalls).toEqual([
+        ['conv-1', 1200, 800],
+        ['conv-1', 1000, 720],
+      ])
+
+      // 尺寸没变：不重复发（每次改尺寸所有客户端都要重绘一遍）
+      observer.trigger()
+      await vi.advanceTimersByTimeAsync(300)
+      expect(sizeCalls).toHaveLength(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('画布过小时不通知后端（切标签页/折叠会把容器塌成 0×0）', async () => {
+    const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+    const rfb = rfbInstances[0]
+    stubScreenSize(host, 0, 0)
+
+    rfb.emit('connect')
+    await nextTick()
+
+    // 发 0×0 等于把远端桌面缩成一条线，切回来还得再改一次
+    expect(sizeCalls).toEqual([])
+    // 但缩放开关照旧打开，尺寸恢复后立刻能看全
+    expect(rfb.scaleViewport).toBe(true)
+
+    // 尺寸恢复正常后要能补上（全屏切换走这条路，ResizeObserver 也会兜住）
+    stubScreenSize(host, 1200, 793)
+    const fullscreen = host.querySelector<HTMLElement>(`[title="${t('workspace.desktopFullscreen')}"]`)
+    fullscreen!.click()
+    await nextTick()
+    await nextTick()
+
+    expect(sizeCalls).toEqual([['conv-1', 1200, 793]])
+  })
+
+  it('面板尺寸超过 Xvfb 上限时夹到 1920×1080（服务端还会再钳一次）', async () => {
+    const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+    stubScreenSize(host, 2560, 1440)
+
+    rfbInstances[0].emit('connect')
+    await nextTick()
+
+    // xrandr --fb 超过 Xvfb 的 maximum 会直接失败，前端先夹一次省掉一次失败请求
+    expect(sizeCalls).toEqual([['conv-1', 1920, 1080]])
+  })
+
+  it('改尺寸请求失败只记日志，不影响预览（scaleViewport 兜底）', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    sizeFails = true
+    const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+    const rfb = rfbInstances[0]
+    stubScreenSize(host, 900, 600)
+
+    rfb.emit('connect')
+    await nextTick()
+    await flush()
+
+    expect(sizeCalls).toEqual([['conv-1', 900, 600]])
+    expect(warn).toHaveBeenCalled()
+    // 预览照旧：整块桌面缩进面板，不出错误提示
+    expect(rfb.scaleViewport).toBe(true)
+    expect(host.textContent).not.toContain(t('workspace.desktopError'))
+  })
+
+  it('卸载时把桌面恢复成 1920×1080（agent 截图要整块桌面）', async () => {
+    const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+    stubScreenSize(host, 800, 600)
+    rfbInstances[0].emit('connect')
+    await nextTick()
+    expect(sizeCalls).toEqual([['conv-1', 800, 600]])
+
+    for (const app of mountedApps.splice(0)) app.unmount()
+    await flush()
+
+    expect(sizeCalls).toEqual([
+      ['conv-1', 800, 600],
+      ['conv-1', 1920, 1080],
+    ])
+  })
+
+  it('从没改过尺寸时卸载不发恢复请求（桌面本来就是默认值）', async () => {
+    const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+    stubScreenSize(host, 0, 0)
+    rfbInstances[0].emit('connect')
+    await nextTick()
+    expect(sizeCalls).toEqual([])
+
+    for (const app of mountedApps.splice(0)) app.unmount()
+    await flush()
+
+    expect(sizeCalls).toEqual([])
   })
 
   it('没有 ws 地址时不建连接，并说明镜像不支持', async () => {

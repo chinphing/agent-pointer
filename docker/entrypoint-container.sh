@@ -102,8 +102,12 @@ if command -v x11vnc >/dev/null 2>&1; then
     #
     # 模式用 `most` 而不是 `arrow`：`arrow` 永远画同一个箭头，鼠标移到输入框
     # 也不会变成工字形、移到链接上也不变手形，用户没法从光标判断能点什么。
+    #
+    # `-xrandr` 必须加：接管面板改桌面尺寸时，服务端在容器里跑 `xrandr --fb WxH`，
+    # x11vnc 靠 RANDR 事件把新尺寸广播给所有客户端（noVNC 收到后画布跟着变）。
+    # 不加这个开关，改完 framebuffer 客户端收不到通知，画面会停在旧尺寸上（只能缩放）。
     x11vnc -display ":${DISPLAY_NUM}" -forever $AUTH_ARGS -shared -rfbport 5900 \
-        -nocursorshape -cursor most -bg -o /tmp/x11vnc.log >/dev/null 2>&1 || true
+        -xrandr -nocursorshape -cursor most -bg -o /tmp/x11vnc.log >/dev/null 2>&1 || true
 fi
 
 # 面板「接管电脑」通道：把 5900 的 RFB 包成 WebSocket，前端用 noVNC 直连。

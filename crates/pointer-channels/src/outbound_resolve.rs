@@ -868,6 +868,10 @@ mod tests {
                 .insert(path.to_string_lossy().into_owned(), data.to_vec());
             Ok(())
         }
+        /// 夹具不承载「只允许一个写者」的落位：`create_new` 不该被调用。
+        fn create_new(&self, path: &Path, _data: &[u8]) -> Result<()> {
+            anyhow::bail!("sandbox env: create_new not supported: {}", path.display())
+        }
         fn list_dir(&self, _path: &Path) -> Result<Vec<DirEntry>> {
             Ok(Vec::new())
         }

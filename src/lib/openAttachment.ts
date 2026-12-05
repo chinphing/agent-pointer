@@ -31,8 +31,9 @@ export async function openAttachmentWithSystemDefault(
   conversationId?: string | null
 ): Promise<void> {
   if (isTauriRuntime()) {
-    // 容器档位下 `localAbsPath` / `mediaRef` 可能是 guest 坐标（`/data/...`）：
-    // 本机没有这个文件，跳过它们，按 storage rel 交给后端（后端按会话解析或明确拒绝）。
+    // `localAbsPath` 只由后端在**宿主档位**填（容器档位是空的），所以有值就是本机路径。
+    // 容器档位的 `mediaRef` 仍是 guest 坐标（`/data/...`），本机没有这个文件：先按
+    // storage rel 交给后端（后端按会话解析或明确拒绝），最后才试 mediaRef。
     if (att.localAbsPath && isLocalAbsPath(att.localAbsPath)) {
       await openPathWithDefaultApp(att.localAbsPath)
       return

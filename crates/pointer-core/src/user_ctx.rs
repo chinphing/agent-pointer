@@ -199,10 +199,36 @@ where
 ///
 /// 失败只记日志、**不缓存失败**：下次 [`get_or_create`] 会重新尝试（懒创建）。
 pub fn warm(user_id: &str) {
-    if let Err(error) =
-        get_or_create_with(user_id, crate::env::session_env::ensure_user_env_for_warm)
-    {
-        log::warn!("user ctx: warm failed user={user_id}: {error:#}（退回首次使用时懒创建）");
+    warm_then(user_id, || {});
+}
+
+/// 预热 + **预热成功后**在同一线程执行 `after`。
+///
+/// 登录出口装配已启用插件走这条：容器档位下预热是真的 `docker run`，而装配
+/// （`AppState::apply_plugins_for_user`）要先拿到该用户的执行环境——分开跑（预热
+/// 异步、装配同步）时装配会先到，只能报「还没有已创建的沙箱」。
+///
+/// 预热失败**不执行** `after`：回调是照「环境已就绪」写的，再跑一次同样的解析只会
+/// 再报一次同样的错。失败仍只记 warn（原因随错误带出）、不缓存失败，下次
+/// [`get_or_create`] 重新懒创建。
+pub fn warm_then<F>(user_id: &str, after: F)
+where
+    F: FnOnce(),
+{
+    warm_then_with(user_id, crate::env::session_env::ensure_user_env_for_warm, after);
+}
+
+/// [`warm_then`] 的本体：建环境可注入（单测用它模拟容器档位成功 / 失败）。
+fn warm_then_with<C, F>(user_id: &str, create: C, after: F)
+where
+    C: FnOnce(&str) -> Result<Arc<dyn Environment>>,
+    F: FnOnce(),
+{
+    match get_or_create_with(user_id, create) {
+        Ok(_) => after(),
+        Err(error) => {
+            log::warn!("user ctx: warm failed user={user_id}: {error:#}（退回首次使用时懒创建）");
+        }
     }
 }
 
@@ -213,16 +239,41 @@ pub fn warm(user_id: &str) {
 /// 直接扔进 async 任务会堵住工作线程）；没有 runtime（CLI / 单测）就起一条普通线程，
 /// 同样不阻塞调用方。
 pub fn warm_async(user_id: &str) {
+    warm_async_then(user_id, || {});
+}
+
+/// 异步预热，**预热成功后**在同一个后台任务里执行 `after`。
+///
+/// 登录出口用它把「建沙箱」和「装配插件」串成一个后台任务：装配必须等沙箱就绪，
+/// 但两者都不能堵住登录请求线程。失败语义同 [`warm_then`]：预热失败时 `after` 被
+/// 跳过，只留一条 warn（不静默）。
+pub fn warm_async_then<F>(user_id: &str, after: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    warm_async_then_with(
+        user_id,
+        crate::env::session_env::ensure_user_env_for_warm,
+        after,
+    );
+}
+
+fn warm_async_then_with<C, F>(user_id: &str, create: C, after: F)
+where
+    C: FnOnce(&str) -> Result<Arc<dyn Environment>> + Send + 'static,
+    F: FnOnce() + Send + 'static,
+{
     let uid = user_id.trim().to_string();
     if uid.is_empty() {
+        log::warn!("user ctx: warm skipped（空用户 id），预热后的回调不执行");
         return;
     }
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
-            handle.spawn_blocking(move || warm(&uid));
+            handle.spawn_blocking(move || warm_then_with(&uid, create, after));
         }
         Err(_) => {
-            std::thread::spawn(move || warm(&uid));
+            std::thread::spawn(move || warm_then_with(&uid, create, after));
         }
     }
 }
@@ -409,5 +460,135 @@ mod tests {
             1,
             "磁盘已列出的用户不应重复"
         );
+    }
+
+    /// 容器档位：预热（`docker run`）成功之后才装配——回调里环境必须已经就绪。
+    #[test]
+    fn warm_then_assembles_only_after_the_environment_is_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = "user-ctx-warm-then-ok";
+        evict(uid);
+        let key = crate::user_key::user_key(uid);
+        let path = dir.path().to_path_buf();
+        let assembled = Arc::new(AtomicUsize::new(0));
+        let flag = assembled.clone();
+        warm_then_with(
+            uid,
+            move |uid| {
+                // 容器档位下这一格就是 `docker run`：建完才登记环境。
+                Ok(remember_user_env_for_test(uid, &path, &path, &path).environment())
+            },
+            move || {
+                assert!(cached(&key).is_some(), "装配必须排在预热之后（环境已就绪）");
+                flag.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(
+            assembled.load(Ordering::SeqCst),
+            1,
+            "预热成功后必须装配一次"
+        );
+        evict(uid);
+    }
+
+    /// 容器档位预热失败（沙箱建不出来）：**不装配**，但留一条带原因的 warn。
+    #[test]
+    fn warm_then_skips_assembly_and_warns_when_warm_fails() {
+        let uid = "user-ctx-warm-then-fail";
+        evict(uid);
+        log_capture::install();
+        let assembled = Arc::new(AtomicUsize::new(0));
+        let flag = assembled.clone();
+        warm_then_with(
+            uid,
+            |_| Err(anyhow::anyhow!("docker 档位下该用户还没有已创建的沙箱")),
+            move || {
+                flag.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let warns = log_capture::warn_lines_containing(uid);
+        assert_eq!(assembled.load(Ordering::SeqCst), 0, "预热失败时不许装配");
+        assert!(
+            cached(&crate::user_key::user_key(uid)).is_none(),
+            "失败不能留下缓存"
+        );
+        assert!(!warns.is_empty(), "预热失败必须留 warn（不静默）");
+        assert!(
+            warns.iter().any(|line| line.contains("还没有已创建的沙箱")),
+            "warn 要带原因: {warns:?}"
+        );
+    }
+
+    /// 登录出口用的异步入口：回调在后台阻塞任务里、预热之后执行（`spawn_blocking` 分支）。
+    #[tokio::test]
+    async fn warm_async_then_assembles_after_warm_in_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = "user-ctx-warm-async-then";
+        evict(uid);
+        let key = crate::user_key::user_key(uid);
+        let path = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        warm_async_then_with(
+            uid,
+            move |uid| Ok(remember_user_env_for_test(uid, &path, &path, &path).environment()),
+            move || {
+                assert!(cached(&key).is_some(), "后台装配也要等预热完成");
+                let _ = tx.send(());
+            },
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("预热成功后后台任务必须装配");
+        evict(uid);
+    }
+
+    /// 断言「失败路径留下 warn」用的日志捕获。
+    ///
+    /// 全局 logger 只能装一次，且各测试并行写同一条缓冲，所以断言一律按**本次测试
+    /// 独有的 user id** 过滤，互不干扰。
+    mod log_capture {
+        use std::sync::{Mutex, OnceLock};
+
+        static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static INSTALL: OnceLock<()> = OnceLock::new();
+
+        struct Capture;
+
+        impl log::Log for Capture {
+            fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+                true
+            }
+
+            fn log(&self, record: &log::Record<'_>) {
+                if let Ok(mut lines) = LINES.lock() {
+                    if lines.len() >= 4096 {
+                        lines.remove(0);
+                    }
+                    lines.push(format!("{} {}", record.level(), record.args()));
+                }
+            }
+
+            fn flush(&self) {}
+        }
+
+        pub(super) fn install() {
+            INSTALL.get_or_init(|| {
+                // 已有别的 logger 就沿用它：断言会直接失败，而不是假装通过。
+                let _ = log::set_boxed_logger(Box::new(Capture));
+                log::set_max_level(log::LevelFilter::Trace);
+            });
+        }
+
+        pub(super) fn warn_lines_containing(needle: &str) -> Vec<String> {
+            LINES
+                .lock()
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .filter(|line| line.starts_with("WARN") && line.contains(needle))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
     }
 }

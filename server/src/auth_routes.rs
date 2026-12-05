@@ -187,13 +187,17 @@ pub(crate) fn issue_session(
     pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
     // 登录预热用户执行环境：容器档位下把该用户的沙箱建出来，首个请求不必等
     // `docker run`。同样**不 await**，失败只记日志（退回首次使用时懒创建）。
-    pointer_core::user_ctx::warm_async(&issued.user_id);
     // 登录出口装配已启用插件（工具 / 技能 / 钩子）：服务重启后不必再点一次「启用」。
-    // 拿不到用户执行环境（容器档位沙箱未就绪）只记 warn，原因随错误带出；
-    // 不回落宿主环境。
-    if let Err(err) = state.core.apply_plugins_for_user(&owner) {
-        log::warn!("plugins: assemble after login failed user={owner}: {err:#}");
-    }
+    // 装配依赖用户执行环境——容器档位下沙箱没就绪时 `apply_plugins_for_user` 只会
+    // 报「还没有已创建的沙箱」，所以装配排在预热**之后**、与预热同一个后台阻塞任务：
+    // 谁先谁后由这里定死，登录出口本身仍然不等（`docker run` 也不占 async 工作线程）。
+    // 装配失败仍然 warn（原因随错误带出），不静默、不回落宿主环境。
+    let core = state.core.clone();
+    pointer_core::user_ctx::warm_async_then(&issued.user_id, move || {
+        if let Err(err) = core.apply_plugins_for_user(&owner) {
+            log::warn!("plugins: assemble after login failed user={owner}: {err:#}");
+        }
+    });
     Ok(issued)
 }
 

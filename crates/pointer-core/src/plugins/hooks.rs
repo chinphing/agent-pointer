@@ -99,36 +99,26 @@ fn default_matcher() -> String {
     "*".to_string()
 }
 
-// 宿主访问例外：插件 hooks 清单与命令在 `record.dir` 下——用户树 `host::plugins_root()`，服务端作用域在 `host::app_data()/server-plugins`（阶段 1 只加门禁；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 解析插件目录下的 `hooks/hooks.json`。文件不存在返回 `Ok(None)`。
 ///
 /// 解析器只有这一份：工具 hooks 注册与登录后派发都从这里拿 [`HooksDecl`]，
 /// 避免两套 schema 漂移。
 ///
-/// 读哪个文件系统由作用域决定：服务端插件装在安装目录（宿主），用户级 / 工作区级
-/// 插件在会话环境里（容器 home / 工作区）。以前一律用宿主 `is_file()`，容器里恒
-/// false → 返回 `Ok(None)` → **钩子静默不注册**（PreToolUse 拦截失效且没有日志）。
+/// 读哪个文件系统由**调用方给的环境**决定：用户级 / 工作区级插件在会话环境里
+/// （容器 home / 工作区），服务端作用域插件由登录钩子传宿主环境
+/// （`{app_data}/server-plugins` 不在任何挂载点内）。以前一律用宿主 `is_file()`，
+/// 容器里恒 false → 返回 `Ok(None)` → **钩子静默不注册**（PreToolUse 拦截失效且没有日志）。
 pub(crate) fn parse_hooks_file(
     env: &dyn crate::env::Environment,
     plugin_dir: &Path,
-    scope: crate::plugins::PluginScope,
 ) -> Result<Option<HooksDecl>> {
     let hooks_path = plugin_dir.join(HOOKS_FILE);
-    let raw = if scope == crate::plugins::PluginScope::Server {
-        if !hooks_path.is_file() {
-            return Ok(None);
-        }
-        std::fs::read_to_string(&hooks_path)
-            .map_err(|e| anyhow!("读取 {} 失败: {e}", hooks_path.display()))?
-    } else {
-        // 用户树里的 hooks 清单：一律走调用方给的会话环境。
-        if !env.metadata(&hooks_path).map(|m| m.is_file).unwrap_or(false) {
-            return Ok(None);
-        }
-        env.read_to_string(&hooks_path)
-            .map_err(|e| anyhow!("读取 {} 失败: {e}", hooks_path.display()))?
-    };
+    if !env.metadata(&hooks_path).map(|m| m.is_file).unwrap_or(false) {
+        return Ok(None);
+    }
+    let raw = env
+        .read_to_string(&hooks_path)
+        .map_err(|e| anyhow!("读取 {} 失败: {e}", hooks_path.display()))?;
     let parsed: HooksFile = serde_json::from_str(&raw)
         .map_err(|e| anyhow!("解析 {} 失败: {e}", hooks_path.display()))?;
     Ok(Some(parsed.hooks))
@@ -157,7 +147,7 @@ pub(crate) fn post_user_login_entries(
     }
     // 登录发生在任何用户会话绑定之前：服务端作用域插件在宿主安装目录。
     let host = crate::env::process_io();
-    let Some(decl) = parse_hooks_file(host.as_ref(), plugin_dir, scope)? else {
+    let Some(decl) = parse_hooks_file(host.as_ref(), plugin_dir)? else {
         return Ok(Vec::new());
     };
     Ok(decl.post_user_login().to_vec())
@@ -177,7 +167,7 @@ pub fn register_plugin_hooks(
     let Some(env) = env else {
         anyhow::bail!("插件钩子读取没有会话环境（当前用户的执行环境未绑定）");
     };
-    let Some(parsed) = parse_hooks_file(env, &record.dir, record.scope)? else {
+    let Some(parsed) = parse_hooks_file(env, &record.dir)? else {
         return Ok(());
     };
     let n_pre = parsed.PreToolUse.len();
@@ -661,16 +651,21 @@ enum HookDecision {
     Block(String),
 }
 
-// 宿主访问例外：插件 hooks 清单与命令在 `record.dir` 下——用户树 `host::plugins_root()`，服务端作用域在 `host::app_data()/server-plugins`（阶段 1 只加门禁；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 解析命令路径：绝对路径直接用；相对路径相对插件根目录。
-pub(crate) fn resolve_hook_command(plugin_dir: &Path, command: &str) -> Result<PathBuf> {
+///
+/// `env` 是插件目录所在侧的环境：用户级 / 工作区级插件给会话环境，服务端作用域插件
+/// 由登录钩子给宿主环境。
+pub(crate) fn resolve_hook_command(
+    env: &dyn crate::env::Environment,
+    plugin_dir: &Path,
+    command: &str,
+) -> Result<PathBuf> {
     let p = Path::new(command);
     if p.is_absolute() {
         return Ok(p.to_path_buf());
     }
     let candidate = plugin_dir.join(p);
-    if !candidate.exists() {
+    if !env.exists(&candidate) {
         return Err(anyhow!(
             "插件 hook 命令不存在: {}（相对插件根目录 {plugin_dir:?}）",
             command
@@ -681,6 +676,9 @@ pub(crate) fn resolve_hook_command(plugin_dir: &Path, command: &str) -> Result<P
 
 /// 一次性脚本执行规格（登录后 hook：无会话环境、无 stdin 协议）。
 pub(crate) struct ScriptRunSpec<'a> {
+    /// 插件目录所在侧的环境：登录钩子发生在任何用户会话绑定之前，服务端作用域插件
+    /// 在宿主安装目录，只能由调用方显式给宿主环境。
+    pub io: &'a dyn crate::env::Environment,
     pub plugin_dir: &'a Path,
     pub command: &'a str,
     pub args: Vec<String>,
@@ -705,8 +703,8 @@ pub(crate) struct ScriptOutput {
 /// [`crate::env::Environment::spawn`] 在用户沙箱里跑，而登录发生在任何会话环境
 /// 绑定之前，只能按宿主进程起（cwd / env 由调用方给全）。
 pub(crate) async fn run_script_with_timeout(spec: ScriptRunSpec<'_>) -> Result<ScriptOutput> {
-    let command_path = resolve_hook_command(spec.plugin_dir, spec.command)?;
-    let mut cmd = tokio::process::Command::new(&command_path);
+    let command_path = resolve_hook_command(spec.io, spec.plugin_dir, spec.command)?;
+    let mut cmd = crate::env::process::async_command(&command_path);
     cmd.args(&spec.args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -753,7 +751,6 @@ async fn run_hook_command(
     timeout_ms: u64,
     conversation_id: &str,
 ) -> Result<HookDecision> {
-    let command_path = resolve_hook_command(plugin_dir, command)?;
     // §3.3：hook 是 agent 可触发的进程，必须经 `Environment::spawn` 在环境内跑。
     // 环境是**线程局部**绑定的，所以要在进阻塞线程之前取出来。
     //
@@ -789,6 +786,7 @@ async fn run_hook_command(
     }
     let _ = suits;
     let env = session.environment();
+    let command_path = resolve_hook_command(env.as_ref(), plugin_dir, command)?;
     // 非 Host 档位：插件目录是宿主路径，要换成沙箱里的挂载点（`/plugins/...`
     // 或工作区内的 `.pointer/plugins/...`）。映射不到就明确报错，不猜。
     let command_path = if env.kind() == crate::env::EnvKind::Local {

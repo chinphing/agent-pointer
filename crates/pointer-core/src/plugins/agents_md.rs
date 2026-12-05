@@ -142,8 +142,6 @@ fn find_git_root(
     None
 }
 
-// 宿主访问例外：AGENTS.md 搜索沿宿主 cwd 上溯（`host::user_home` 子树）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Directories from git root down to cwd (inclusive). No git → cwd only. Never walks siblings.
 fn project_search_dirs(
     env: &dyn crate::env::Environment,
@@ -157,7 +155,7 @@ fn project_search_dirs(
         );
         return (None, Vec::new());
     }
-    let cwd = match cwd.canonicalize() {
+    let cwd = match env.canonicalize(cwd) {
         Ok(p) => p,
         Err(e) => {
             log::warn!(
@@ -345,19 +343,21 @@ pub fn read_merged_agents_md(
     merge_labeled_files(env, &files)
 }
 
-// 宿主访问例外：`~/.pointer` 宿主主目录解析（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn resolved_pointer_home(override_home: Option<&Path>) -> Option<PathBuf> {
+/// `~/.pointer` 的宿主兜底：只在没有会话环境（`conversation_id` 为空）时用，
+/// 且 `~` 由调用方给的环境回答——不再读进程家目录。
+fn resolved_pointer_home(
+    env: &dyn crate::env::Environment,
+    override_home: Option<&Path>,
+) -> Option<PathBuf> {
     if let Some(home) = override_home {
         return Some(home.to_path_buf());
     }
-    match dirs::home_dir() {
-        Some(h) => Some(h.join(".pointer")),
-        None => {
-            log::warn!("agents_md: 无法解析用户主目录，跳过 ~/.pointer/AGENTS.md");
-            None
-        }
+    let home = env.home_root();
+    if home.as_os_str().is_empty() {
+        log::warn!("agents_md: 执行环境没有 home 根，跳过 ~/.pointer/AGENTS.md");
+        return None;
     }
+    Some(home.join(".pointer"))
 }
 
 const PROJECT_CONTEXT_PREAMBLE: &str = concat!(
@@ -369,28 +369,24 @@ fn format_project_context_block(merged: &str) -> String {
     format!("{PROJECT_CONTEXT_PREAMBLE}{merged}")
 }
 
-fn session_ancestor_bounds(conversation_id: &str) -> Option<Vec<PathBuf>> {
-    let Some(env) = crate::env::session_env::env_for_conversation(conversation_id) else {
-        log::warn!(
-            "agents_md: no session environment, ancestor walk stopped conversation_id={conversation_id}"
-        );
-        return Some(Vec::new());
-    };
+/// 上溯边界：由**调用方给的环境**回答，不再回头查会话线程绑定。
+///
+/// - 宿主直通环境（`LocalEnv::new`）没有比整机更窄的边界，返回 `None`（不设边界）；
+/// - 用户环境返回 `data` / `home` / `workspace` 三个根：上溯到这三个根就停，
+///   宿主上同名 `AGENTS.md` / `.git` 不会被读到。
+fn session_ancestor_bounds(env: &dyn crate::env::Environment) -> Option<Vec<PathBuf>> {
     if env.path_map().is_host_passthrough() {
-        log::warn!("agents_md: session bounds refused conversation_id={conversation_id}");
-        return Some(Vec::new());
+        return None;
     }
     let mut bounds = Vec::new();
-    for root in [env.data_root(), env.home_root()] {
+    for root in [env.data_root(), env.home_root(), env.workspace_root()] {
         if root.as_os_str().is_empty() {
             continue;
         }
         bounds.push(root.to_path_buf());
     }
     if bounds.is_empty() {
-        log::warn!(
-            "agents_md: session has no home or data bound conversation_id={conversation_id}"
-        );
+        log::warn!("agents_md: 执行环境没有 home / data / workspace 根，上溯不设边界");
     }
     Some(bounds)
 }
@@ -466,16 +462,12 @@ pub fn push_agents_md_to_cacheable_with_home(
 ) {
     let started = Instant::now();
     let raw = workspace_root.trim();
-    let ancestor_bounds = if pointer_home.is_some() {
-        None
-    } else {
-        session_ancestor_bounds(conversation_id)
-    };
+    let ancestor_bounds = session_ancestor_bounds(env);
     let pointer_home = match pointer_home {
         Some(home) => Some(home.to_path_buf()),
         None => session_pointer_home(conversation_id).or_else(|| {
             if conversation_id.trim().is_empty() {
-                resolved_pointer_home(None)
+                resolved_pointer_home(env, None)
             } else {
                 log::warn!("agents_md: skip process home conversation_id={conversation_id}");
                 None
@@ -520,7 +512,7 @@ pub fn push_agents_md_to_cacheable_with_home(
     } else {
         workspace_root
             .as_ref()
-            .and_then(|p| p.canonicalize().ok())
+            .and_then(|p| env.canonicalize(p).ok())
             .and_then(|c| find_git_root(env, &c, ancestor_bounds.as_deref()))
     };
     let elapsed_ms = started.elapsed().as_millis();
@@ -779,5 +771,38 @@ mod tests {
             return;
         }
         assert!(discover_agents_md_chain(crate::env::process_io().as_ref(), Some(Path::new("/")), None).is_empty());
+    }
+
+    /// ② 上溯边界由**传入环境**的根回答：工作区在会话环境里，宿主上它父目录那份
+    /// `AGENTS.md`（诱饵）与 `.git` 都不该被读到。
+    #[test]
+    fn workspace_walk_stops_at_env_roots_and_ignores_host_agents_md() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = home.join("data");
+        let workspace = tmp.path().join("host/ws");
+        fs::create_dir_all(&workspace).unwrap();
+        // 诱饵：宿主上的同名文件与 git 根，都在会话根之外
+        fs::write(tmp.path().join("host/AGENTS.md"), "HOST-LEAK\n").unwrap();
+        init_git(&tmp.path().join("host"));
+        // 工作区自己那份要读到
+        fs::write(workspace.join("AGENTS.md"), "inside\n").unwrap();
+
+        let session =
+            crate::env::SessionEnv::open_roots("agents-md-decoy", &home, &data, &workspace).unwrap();
+        let env = session.environment();
+        let mut cacheable = Vec::new();
+        push_agents_md_to_cacheable(
+            env.as_ref(),
+            &mut cacheable,
+            workspace.to_str().expect("utf-8 temp path"),
+            "",
+        );
+        let text = cacheable.join("\n");
+        assert!(text.contains("inside"), "cacheable={cacheable:?}");
+        assert!(
+            !text.contains("HOST-LEAK"),
+            "宿主同名 AGENTS.md 被读进来了：{cacheable:?}"
+        );
     }
 }

@@ -87,16 +87,17 @@ impl Drop for McpClient {
 }
 
 impl McpClient {
-    // 宿主访问例外：MCP 命令路径相对插件根判定（`host::plugins_root()` 子树）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-    /// 解析命令路径：绝对路径直接用；相对路径相对插件根目录。
-    fn resolve_command(plugin_dir: &Path, command: &str) -> Result<std::path::PathBuf> {
+    fn resolve_command(
+        env: &dyn crate::env::Environment,
+        plugin_dir: &Path,
+        command: &str,
+    ) -> Result<std::path::PathBuf> {
         let p = Path::new(command);
         if p.is_absolute() {
             return Ok(p.to_path_buf());
         }
         let candidate = plugin_dir.join(p);
-        if !candidate.exists() {
+        if !env.exists(&candidate) {
             return Err(anyhow!(
                 "插件 MCP server 命令不存在: {}（相对插件根目录 {plugin_dir:?}）",
                 command
@@ -124,7 +125,7 @@ impl McpClient {
                 decl.transport
             ));
         }
-        let command_path = Self::resolve_command(plugin_dir, &decl.command)?;
+        let command_path = Self::resolve_command(env.as_ref(), plugin_dir, &decl.command)?;
         let command_path =
             if env.kind() == crate::env::EnvKind::Local || env.path_map().is_host_passthrough() {
                 command_path

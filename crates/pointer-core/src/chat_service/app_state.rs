@@ -1401,7 +1401,8 @@ impl AppState {
                 .map_err(|e| anyhow::anyhow!("无法读取文件 {}: {e}", source.display()))?;
             return self.plugin_import_zip(&bytes);
         }
-        let reports = crate::plugins::importer::import_plugin_directory_all(source, &target_root)?;
+        let reports =
+            crate::plugins::importer::import_plugin_directory_all(env.as_ref(), source, &target_root)?;
         self.plugins.scan_bound()?;
         self.apply_plugins(Some(&env));
         Ok(reports)
@@ -1414,7 +1415,7 @@ impl AppState {
     ) -> anyhow::Result<Vec<crate::plugins::importer::ImportReport>> {
         let (env, _user_env) = self.settings_user_env()?;
         let target_root = crate::plugins::user_plugins_dir(env.as_ref())?;
-        let reports = crate::plugins::importer::import_plugin_zip(bytes, &target_root)?;
+        let reports = crate::plugins::importer::import_plugin_zip(env.as_ref(), bytes, &target_root)?;
         self.plugins.scan_bound()?;
         self.apply_plugins(Some(&env));
         Ok(reports)

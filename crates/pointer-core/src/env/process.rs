@@ -24,6 +24,15 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     Command::new(program)
 }
 
+/// 构造 **tokio 异步**子进程命令。
+///
+/// 登录后 hook（`PostUserLogin`）发生在任何用户会话环境绑定之前，跑的是宿主进程，
+/// 且调用方在 async 上下文里——用不了阻塞的 `Environment::exec`。构造点仍然收在
+/// `env/` 里，业务模块不直接写 `tokio::process::Command::new`。
+pub fn async_command(program: impl AsRef<OsStr>) -> tokio::process::Command {
+    tokio::process::Command::new(program)
+}
+
 /// 让子进程成为独立进程组组长（unix），使取消 / 超时能一次终止整棵树。
 pub fn configure_process_group(cmd: &mut Command) {
     #[cfg(unix)]

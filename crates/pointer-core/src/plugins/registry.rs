@@ -133,14 +133,14 @@ impl PluginRegistry {
         self
     }
 
-    // 宿主访问例外：授权状态文件在用户 Home 的 `.pointer` 状态目录（`host::user_home`）；卸载删的是 `record.dir`，用户树 `host::plugins_root()` 或 `host::app_data()/server-plugins`（阶段 1 只加门禁；阶段 3 迁移时删除）。
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     /// 授权状态文件路径（用户 Home 状态目录，不在插件代码树内）。
     fn auth_path(&self, env: &dyn crate::env::Environment) -> Result<PathBuf> {
         match &self.auth_path_override {
+            // 覆盖路径是测试注入的宿主路径（`with_auth_path`），没有对应的会话视图，
+            // 按宿主环境建目录。
             Some(p) => {
                 if let Some(parent) = p.parent() {
-                    std::fs::create_dir_all(parent)?;
+                    crate::env::process_io().create_dir_all(parent)?;
                 }
                 Ok(p.clone())
             }

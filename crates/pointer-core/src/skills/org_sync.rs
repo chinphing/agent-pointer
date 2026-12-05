@@ -875,7 +875,7 @@ pub fn apply(
                     })
                 })
             }
-            PackageKind::Plugin => crate::plugins::importer::import_plugin_zip(bytes, root)
+            PackageKind::Plugin => crate::plugins::importer::import_plugin_zip(io.as_ref(), bytes, root)
                 .map_err(|e| anyhow!(e.to_string()))
                 .and_then(|reports| {
                     if reports.len() != 1 {

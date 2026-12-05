@@ -140,7 +140,7 @@ pub fn import_external_plugin(
         return Err(anyhow!("来源目录不存在: {}", dir.display()));
     }
     let target_root = crate::plugins::user_plugins_dir(env.as_ref())?;
-    import_claude_plugin(&dir, &target_root)
+    import_claude_plugin(env.as_ref(), &dir, &target_root)
 }
 
 fn codex_home_dir(home: &Path) -> PathBuf {

@@ -210,7 +210,11 @@ async fn execute_login_hook(job: LoginHookJob) -> Option<LoginHookOutcome> {
         return None;
     };
     let started = Instant::now();
+    // 登录后 hook 跑在宿主进程上（登录发生在任何用户会话绑定之前），插件目录在
+    // `{app_data}/server-plugins`，按宿主环境解析命令路径与执行。
+    let host_io = crate::env::process_io();
     let result = run_script_with_timeout(crate::plugins::hooks::ScriptRunSpec {
+        io: host_io.as_ref(),
         plugin_dir: &job.plugin_dir,
         command: &job.command,
         args: job.args.clone(),
@@ -529,7 +533,11 @@ fn validate_plugin_login_scripts(plugin_dir: &Path) -> Result<()> {
         .unwrap_or("unknown");
     let entries = post_user_login_entries(plugin_dir, PluginScope::Server)?;
     for entry in entries {
-        let path = crate::plugins::hooks::resolve_hook_command(plugin_dir, &entry.command)?;
+        let path = crate::plugins::hooks::resolve_hook_command(
+            crate::env::process_io().as_ref(),
+            plugin_dir,
+            &entry.command,
+        )?;
         if !path.is_file() {
             bail!(
                 "服务端插件 {plugin_id} 的 PostUserLogin 命令不是文件: {}",

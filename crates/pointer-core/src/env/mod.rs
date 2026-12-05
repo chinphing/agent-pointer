@@ -1892,12 +1892,7 @@ mod tests {
         ("media_generation/save.rs", UserVolume, "会话工作区（用户选定目录）", "生成图片落盘到会话工作区；阶段 3 迁 Environment", "落盘走 `Environment::write`，根由 `env.workspace_root()` 给", 1),
         ("platform/app_access/", System, "宿主桌面（`mdfind` / `open` / `wmctrl` / 开始菜单 / `~/Applications` / `~/.local/share/applications`）", "定位并启动宿主桌面应用", "", 54),
         ("platform_auth.rs", System, "`host::temp` 下的历史归档 zip + `open` / `xdg-open` / `rundll32`", "历史归档 zip 读入上传；打开浏览器走宿主命令", "", 4),
-        ("plugins/agents_md.rs", UserVolume, "宿主 cwd 上溯的 `AGENTS.md`、`~/.pointer/AGENTS.md`", "AGENTS.md 是用户可见的指令文件", "cwd 上溯按 `env.workspace_root()` 走；`~/.pointer` 由 `env.home_root()` 给", 3),
-        ("plugins/hooks.rs", UserVolume, "`~/.pointer/plugins/{bucket}/…/hooks.json`、`{app_data}/server-plugins/…`", "插件 hooks 清单与命令在 `record.dir` 下：用户树或 `{app_data}/server-plugins`", "插件根改由会话 env 给，清单读取走 `Environment::read`", 4),
-        ("plugins/importer.rs", UserVolume, "`~/.pointer/plugins/{bucket}/…`（zip 解到 `host::temp`）", "插件导入源与目标都在宿主插件目录", "导入是长生命周期操作，要注入 `Environment` 才能按会话落盘；解包暂存可继续用 `host::temp`", 51),
-        ("plugins/mcp.rs", UserVolume, "`~/.pointer/plugins/…` 下的 sidecar 命令", "sidecar 命令相对插件根目录判定", "相对根判定改成在会话 env 里 `canonicalize`", 1),
         ("plugins/mod.rs", System, "`{app_data}/server-plugins`", "服务端作用域插件目录扫描（该目录不在任何用户挂载点内）", "", 3),
-        ("plugins/registry.rs", UserVolume, "授权状态文件（`~/.pointer/…` 或 override 指定的绝对路径）", "授权状态文件在用户 Home 的 `.pointer` 状态目录", "状态文件属于用户：`env.home_root()` + `Environment::write`；卸载删目录同理", 1),
         ("provider.rs", System, "`POINTER_DUMP_STREAM_BODY` 指定的转储文件", "请求体转储（默认关闭）", "", 1),
         ("scoped_env_slot.rs", System, "子进程环境变量（无路径）", "宏展开里给子进程设置环境变量，不碰文件系统", "", 1),
         ("secret_store.rs", UserVolume, "`{app_data}/users/{key}/home/.pointer/{STORE_FILE}`", "密钥库文件在用户 Home 状态目录", "改成 `env.home_root()/.pointer` + `Environment::write`；密钥库要能按会话用户构造", 4),
@@ -2381,9 +2376,14 @@ mod tests {
         // `media/public_download.rs`、`media/reply_attachments.rs`、`media/resolve.rs`、
         // `tools/media_understand.rs`（存在性 / 规范化 / 去重全部走 `Environment` 或
         // `env::session_io`），36 → 28。
+        //
+        // 阶段 3 步 5 收尾：插件层 5 个模块迁完删行——`plugins/importer.rs`（导入源按
+        // `io_for_path` 选环境、目标走调用方的用户环境、zip 解包到目标插件根下的暂存目录）、
+        // `plugins/hooks.rs`、`plugins/agents_md.rs`、`plugins/mcp.rs`、`plugins/registry.rs`
+        // （授权状态文件走 `env.home_root()` + `Environment::write`），28 → 23。
         assert_eq!(
             user_volume_host_access_count(),
-            28,
+            23,
             "用户卷（UserVolume）宿主直连的条目数变了：新增请先确认写的是用户文件，\
              并把迁移说明写进 HOST_ACCESS_EXEMPTIONS；迁移走请删行。"
         );
@@ -3109,15 +3109,6 @@ mod tests {
             (
                 "agents/prompt_profile.rs",
                 "进程启动时读提示词文件，不进入会话环境",
-            ),
-            (
-                "plugins/hooks.rs",
-                "用户树里的插件 hooks 清单（`{home}/.pointer/plugins`），不进入会话环境",
-            ),
-            ("plugins/importer.rs", "一次性安装拷贝，不进入会话环境"),
-            (
-                "plugins/registry.rs",
-                "用户树里的插件授权文件，不进入会话环境",
             ),
             ("worktree/git.rs", "工作区 git 元数据，不进入会话环境"),
             ("worktree/session.rs", "工作区目录创建，不进入会话环境"),

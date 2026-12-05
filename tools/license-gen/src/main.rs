@@ -10,6 +10,7 @@ use pointer_core::license::{
     MachineIdentityView,
 };
 use rand::rngs::OsRng;
+use rand::RngCore;
 use std::fs;
 use std::path::PathBuf;
 
@@ -84,8 +85,10 @@ fn main() -> Result<()> {
 }
 
 fn gen_keypair(private_path: &PathBuf, public_path: &PathBuf) -> Result<()> {
-    let mut csprng = OsRng;
-    let signing = SigningKey::generate(&mut csprng);
+    // ed25519-dalek 3 去掉了内置 `generate`，改用 32 字节随机种子构造。
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    let signing = SigningKey::from_bytes(&seed);
     let verifying = signing.verifying_key();
     let priv_b64 = URL_SAFE_NO_PAD.encode(signing.to_bytes());
     let pub_b64 = URL_SAFE_NO_PAD.encode(verifying.to_bytes());

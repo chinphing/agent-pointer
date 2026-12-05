@@ -1,0 +1,1614 @@
+//! `local` 档位实现：宿主真实路径 + `std::fs` + `Command`。
+//!
+//! 这一层是**唯一**允许直接碰 `std::fs` / `Command::new` 的地方（设计文档 §4.4 验收）。
+
+use anyhow::{anyhow, Context, Result};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use super::{
+    Capabilities, ChildHandle, DirEntry, EnvKind, Environment, ExecOptions, ExecOutput,
+    FileMetadata, PathMap, SpawnOptions, WalkEntry, WalkOptions,
+};
+
+/// 宿主本机环境。路径映射恒等。
+#[derive(Debug, Clone)]
+pub struct LocalEnv {
+    workspace_root: PathBuf,
+    skills_root: PathBuf,
+    home_root: PathBuf,
+    data_root: PathBuf,
+    path_map: PathMap,
+    capabilities: Capabilities,
+    /// 本视图里 `skills/{system,org}` 是容器挂载点（沙箱档位下的宿主视图）。
+    shared_skill_buckets_are_mount_points: bool,
+}
+
+impl LocalEnv {
+    /// 用工作区构造，skills / home 取宿主默认值。
+    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+        let home_root = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+        let skills_root = home_root.join(".pointer").join("skills");
+        Self::with_roots(workspace_root, skills_root, home_root)
+    }
+
+    pub fn with_roots(
+        workspace_root: impl Into<PathBuf>,
+        skills_root: impl Into<PathBuf>,
+        home_root: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            skills_root: skills_root.into(),
+            home_root: home_root.into(),
+            data_root: PathBuf::new(),
+            path_map: PathMap::identity(),
+            capabilities: Capabilities::local(),
+            shared_skill_buckets_are_mount_points: false,
+        }
+    }
+
+    /// 用户会话的本地环境。可见范围是这个用户的 home、data，以及用户选中的工作区。
+    ///
+    /// `home_root()` / `data_root()` 就是这两棵目录的宿主路径。路径表未命中即拒绝。
+    ///
+    /// `skills/{system,org}` 是指向 `{app_data}/skills` / `org-skills` 的软链。
+    /// PathMap 会 `realpath` 跟出 home，因此必须把这两棵共享树挂进路径表，
+    /// 否则设置页 / Local 档位扫技能会因越狱检查失败而看不到系统与企业技能。
+    pub fn for_user(
+        home: impl Into<PathBuf>,
+        data: impl Into<PathBuf>,
+        workspace: impl Into<PathBuf>,
+    ) -> Self {
+        let home = existing_canonical(home.into());
+        let data = existing_canonical(data.into());
+        let workspace = existing_canonical(workspace.into());
+        let mut mounts = vec![
+            super::Mount::new(&home, &home, false),
+            super::Mount::new(&data, &data, false),
+        ];
+        if !path_is_under(&workspace, &home) && !path_is_under(&workspace, &data) {
+            mounts.push(super::Mount::new(&workspace, &workspace, false));
+        }
+        // Symlink targets (Local) and Docker host mount-points both need the
+        // shared trees visible: follow-symlink PathMap + optional guest overlay
+        // when the session bucket is still a real directory.
+        allow_shared_skill_roots(&mut mounts, &home, &data);
+        overlay_shared_skill_bucket(
+            &mut mounts,
+            &home,
+            "system",
+            crate::skills::external::system_skills_dir,
+        );
+        overlay_shared_skill_bucket(
+            &mut mounts,
+            &home,
+            "org",
+            crate::skills::external::org_skills_cache_dir,
+        );
+        Self {
+            skills_root: home.join(".pointer").join("skills"),
+            home_root: home,
+            data_root: data,
+            workspace_root: workspace,
+            path_map: PathMap::new(mounts),
+            capabilities: Capabilities {
+                read_scope: super::ReadScope::User,
+                write_scope: super::WriteScope::User,
+                ..Capabilities::local()
+            },
+            // 宿主侧用户树的桶形态由档位决定：沙箱档位下这两棵目录是容器挂载点。
+            // 判据只在这里（与 `ensure_user_layout` 的入参同源），构造方可以再覆写。
+            shared_skill_buckets_are_mount_points: super::host_view_skill_bucket_mode()
+                .is_mount_point(),
+        }
+    }
+
+    /// 声明本视图里共享技能桶是容器挂载点。
+    ///
+    /// 建布局与建视图必须是**同一个**形态：`open_local_layout` 用它把
+    /// `ensure_user_layout` 收到的模式同步到视图上，避免宿主目录是挂载点、
+    /// 能力位却说「看得见」。
+    pub fn with_shared_skill_buckets_as_mount_points(mut self, yes: bool) -> Self {
+        self.shared_skill_buckets_are_mount_points = yes;
+        self
+    }
+
+    /// 覆盖能力集。测试与非 Host 权限档位（如「只允许工作区读写」）用它收口路径策略。
+    pub fn with_capabilities(mut self, capabilities: Capabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// 整机恒等映射直接放行。用户会话先把路径收进 home/data，再执行。
+    fn visible(&self, path: &Path) -> Result<PathBuf> {
+        if self.path_map.is_host_passthrough() {
+            return Ok(path.to_path_buf());
+        }
+        self.path_map
+            .to_host(path)
+            .with_context(|| format!("路径不在当前用户的 home 或 data 内: {}", path.display()))
+    }
+
+    fn prepare_process(
+        &self,
+        argv: &[String],
+        cwd: Option<&Path>,
+    ) -> Result<(Vec<String>, PathBuf)> {
+        if self.path_map.is_host_passthrough() {
+            let cwd = cwd
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.workspace_root.clone());
+            return Ok((argv.to_vec(), cwd));
+        }
+        let requested = cwd
+            .map(Path::to_path_buf)
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| self.workspace_root.clone());
+        let cwd = self.visible(&requested)?;
+        let argv = confine_argv(
+            &self.home_root,
+            &self.data_root,
+            &self.workspace_root,
+            &cwd,
+            argv,
+        )?;
+        Ok((argv, cwd))
+    }
+
+    /// 用户会话里的进程使用这份 home，避免读到操作系统用户的家目录。
+    fn confined_env_pairs(&self) -> Vec<(String, String)> {
+        if self.path_map.is_host_passthrough() {
+            return Vec::new();
+        }
+        let pycache = self.home_root.join(".cache").join("pycache");
+        if let Err(err) = std::fs::create_dir_all(&pycache) {
+            log::warn!(
+                "local env: ensure PYTHONPYCACHEPREFIX {}: {err}",
+                pycache.display()
+            );
+        }
+        let skills = self.home_root.join(".pointer").join("skills");
+        let org = skills.join("org");
+        let user = skills.join("user");
+        // user is per-account writable; org/system are shared symlinks from layout.
+        if let Err(err) = std::fs::create_dir_all(&user) {
+            log::warn!("local env: ensure skill dir {}: {err}", user.display());
+        }
+        vec![
+            ("HOME".into(), self.home_root.display().to_string()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            (
+                "PYTHONPYCACHEPREFIX".into(),
+                pycache.display().to_string(),
+            ),
+            ("SKILL_DIR".into(), org.display().to_string()),
+            ("SKILL_USER_DIR".into(), user.display().to_string()),
+        ]
+    }
+}
+
+/// `local` 档位的常驻子进程：直接包一层 `std::process::Child`。
+struct LocalChild {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: Option<std::process::ChildStdout>,
+}
+
+impl ChildHandle for LocalChild {
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow!("子进程 stdin 已关闭"))?;
+        stdin.write_all(data)?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    fn close_stdin(&mut self) -> Result<()> {
+        self.stdin = None;
+        Ok(())
+    }
+
+    fn reader(&mut self) -> Result<Box<dyn std::io::BufRead + Send>> {
+        let stdout = self
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("子进程 stdout 已被取走"))?;
+        Ok(Box::new(std::io::BufReader::new(stdout)))
+    }
+
+    fn try_wait(&mut self) -> Result<Option<i32>> {
+        Ok(self.child.try_wait()?.map(|s| s.code().unwrap_or(-1)))
+    }
+
+    fn wait(&mut self) -> Result<i32> {
+        Ok(self.child.wait()?.code().unwrap_or(-1))
+    }
+
+    fn kill(&mut self) -> Result<()> {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        Ok(())
+    }
+}
+
+/// 宿主 PTY 句柄（portable_pty）。
+struct LocalPty {
+    pid: u32,
+    child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
+    master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
+    writer: Mutex<Box<dyn std::io::Write + Send>>,
+    reader_taken: AtomicBool,
+}
+
+impl crate::env::PtyHandle for LocalPty {
+    fn id(&self) -> u32 {
+        self.pid
+    }
+    fn write(&self, data: &[u8]) -> Result<()> {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.write_all(data)?;
+        writer.flush()?;
+        Ok(())
+    }
+    fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        self.master
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resize(portable_pty::PtySize {
+                cols: cols.max(1),
+                rows: rows.max(1),
+                pixel_width: 0,
+                pixel_height: 0,
+            })?;
+        Ok(())
+    }
+    fn take_reader(&self) -> Result<Box<dyn std::io::Read + Send>> {
+        if self.reader_taken.swap(true, Ordering::SeqCst) {
+            anyhow::bail!("pty 输出流只能取一次");
+        }
+        let reader = self
+            .master
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_clone_reader()?;
+        Ok(reader)
+    }
+    fn try_wait(&self) -> Result<Option<i32>> {
+        match self
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_wait()
+        {
+            Ok(Some(status)) => Ok(Some(status.exit_code() as i32)),
+            Ok(None) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+    fn kill(&self) -> Result<()> {
+        self.child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kill()
+            .map_err(|e| anyhow!("kill pty: {e}"))
+    }
+}
+
+impl Environment for LocalEnv {
+    fn kind(&self) -> EnvKind {
+        EnvKind::Local
+    }
+
+    /// 宿主直跑：存储就是宿主文件系统本身，没有第二处。
+    ///
+    /// `LocalEnv::for_user` 也是 LocalEnv，同样为 true——它只是把作用域由 `path_map`
+    /// 收窄到该用户的两棵树，字节仍然落在宿主上。
+    fn uses_host_filesystem(&self) -> bool {
+        true
+    }
+
+    fn shared_skill_buckets_are_mount_points(&self) -> bool {
+        self.shared_skill_buckets_are_mount_points
+    }
+
+    fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    fn skills_root(&self) -> &Path {
+        &self.skills_root
+    }
+
+    fn home_root(&self) -> &Path {
+        &self.home_root
+    }
+
+    fn data_root(&self) -> &Path {
+        &self.data_root
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities
+    }
+
+    fn path_map(&self) -> &PathMap {
+        &self.path_map
+    }
+
+    fn exec(&self, argv: &[String], opts: ExecOptions) -> Result<ExecOutput> {
+        let (argv, cwd) = self.prepare_process(argv, opts.cwd.as_deref())?;
+        let mut opts = opts;
+        opts.cwd = Some(cwd);
+        for (key, value) in self.confined_env_pairs() {
+            opts.env.entry(key).or_insert(value);
+        }
+        let (program, args) = argv
+            .split_first()
+            .ok_or_else(|| anyhow!("exec 需要非空 argv"))?;
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        if let Some(cwd) = &opts.cwd {
+            cmd.current_dir(cwd);
+        }
+        for (key, value) in &opts.env {
+            cmd.env(key, value);
+        }
+        for key in &opts.env_remove {
+            cmd.env_remove(key);
+        }
+        // Windows 上不能弹控制台窗口（所有工具共用的语义）。
+        crate::env::process::suppress_console_window(&mut cmd);
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(if opts.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("无法启动命令: {program}"))?;
+
+        // 管道必须并发读，否则子进程写满缓冲区后永远不退出。
+        let cap = opts.max_output_bytes;
+        let out_handle = child
+            .stdout
+            .take()
+            .map(|pipe| std::thread::spawn(move || super::process::copy_limited(pipe, cap)));
+        let err_handle = child
+            .stderr
+            .take()
+            .map(|pipe| std::thread::spawn(move || super::process::copy_limited(pipe, cap)));
+        let stdin_handle = match (opts.stdin.clone(), child.stdin.take()) {
+            (Some(data), Some(mut pipe)) => Some(std::thread::spawn(move || {
+                let _ = pipe.write_all(&data);
+            })),
+            _ => None,
+        };
+
+        let (status, timed_out, cancelled) = super::process::wait_interruptible(
+            &mut child,
+            opts.timeout,
+            opts.cancel_flag.as_deref(),
+        )?;
+        if let Some(handle) = stdin_handle {
+            let _ = handle.join();
+        }
+        let (stdout, stdout_truncated) = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+        let (stderr, stderr_truncated) = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+        Ok(ExecOutput {
+            status,
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            timed_out,
+            cancelled,
+        })
+    }
+
+    fn spawn(&self, argv: &[String], opts: SpawnOptions) -> Result<Box<dyn ChildHandle>> {
+        let (argv, cwd) = self.prepare_process(argv, opts.cwd.as_deref())?;
+        let program = argv
+            .first()
+            .ok_or_else(|| anyhow!("spawn 需要可执行文件"))?;
+        let mut cmd = Command::new(program);
+        cmd.args(&argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .current_dir(&cwd);
+        for (k, v) in self.confined_env_pairs() {
+            cmd.env(k, v);
+        }
+        for (k, v) in &opts.env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().with_context(|| format!("spawn {program}"))?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        // stderr 在后台排空：不阻塞管道，也不会让子进程写 stderr 时拿到 EPIPE。
+        if let Some(mut stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = std::io::Read::read(&mut stderr, &mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+        Ok(Box::new(LocalChild {
+            child,
+            stdin,
+            stdout,
+        }))
+    }
+
+    fn pty_open(&self, spec: crate::env::PtySpec) -> Result<Box<dyn crate::env::PtyHandle>> {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        let (argv, cwd) = self.prepare_process(&spec.argv, spec.cwd.as_deref())?;
+        let mut spec = spec;
+        spec.argv = argv;
+        spec.cwd = Some(cwd);
+        for pair in self.confined_env_pairs() {
+            spec.env.push(pair);
+        }
+        let program = spec
+            .argv
+            .first()
+            .ok_or_else(|| anyhow!("pty 需要可执行文件"))?;
+        let pair = native_pty_system().openpty(PtySize {
+            cols: spec.cols.max(1),
+            rows: spec.rows.max(1),
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+        let mut builder = CommandBuilder::new(program);
+        for arg in &spec.argv[1..] {
+            builder.arg(arg);
+        }
+        if let Some(cwd) = &spec.cwd {
+            builder.cwd(cwd.clone());
+        }
+        for (k, v) in &spec.env {
+            builder.env(k, v);
+        }
+        let child = pair.slave.spawn_command(builder)?;
+        drop(pair.slave);
+        let writer = pair.master.take_writer()?;
+        Ok(Box::new(LocalPty {
+            pid: child.process_id().unwrap_or(0),
+            child: Mutex::new(child),
+            master: Mutex::new(pair.master),
+            writer: Mutex::new(writer),
+            reader_taken: AtomicBool::new(false),
+        }))
+    }
+
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+        let path = self.visible(path)?;
+        std::fs::read(&path).with_context(|| format!("读取失败: {}", path.display()))
+    }
+
+    /// 与现有 `file_write` 语义一致：父目录不存在时自动创建。
+    fn write_file(&self, path: &Path, data: &[u8]) -> Result<()> {
+        let path = self.visible(path)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("无法创建目录: {}", parent.display()))?;
+            }
+        }
+        std::fs::write(&path, data).with_context(|| format!("写入失败: {}", path.display()))
+    }
+
+    /// 写 + fsync：内容与目录项都要落到稳定存储，进程被 kill / 断电后还能读回。
+    ///
+    /// 目录项也要 sync：新文件先在页缓存里，父目录的元数据不落地，重启后文件可能
+    /// 整个消失（内容 sync 了也没用）。目录 sync 失败只告警——文件内容已经落地，
+    /// 这里不该把一次成功的写入变成失败。
+    fn write_file_sync(&self, path: &Path, data: &[u8]) -> Result<()> {
+        let path = self.visible(path)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("无法创建目录: {}", parent.display()))?;
+            }
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .with_context(|| format!("写入失败: {}", path.display()))?;
+        file.write_all(data)
+            .with_context(|| format!("写入失败: {}", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("fsync 失败: {}", path.display()))?;
+        drop(file);
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            match std::fs::File::open(parent) {
+                Ok(dir) => {
+                    if let Err(err) = dir.sync_all() {
+                        log::warn!("fsync 目录 {} 失败: {err}", parent.display());
+                    }
+                }
+                Err(err) => log::warn!("打开目录 {} 失败: {err}", parent.display()),
+            }
+        }
+        Ok(())
+    }
+
+    /// 原子创建：`create_new` 走 `O_EXCL`，目标已存在时内核直接拒绝，不会截断原文件。
+    fn create_new(&self, path: &Path, data: &[u8]) -> Result<()> {
+        let path = self.visible(path)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("无法创建目录: {}", parent.display()))?;
+            }
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("写入失败: {}", path.display()))?;
+        file.write_all(data)
+            .with_context(|| format!("写入失败: {}", path.display()))
+    }
+
+    /// 宿主复制保留权限位：随包技能里的脚本靠可执行位直接运行。
+    fn copy_file(&self, from: &Path, to: &Path) -> Result<()> {
+        let from = self.visible(from)?;
+        let to = self.visible(to)?;
+        if let Some(parent) = to.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("无法创建目录: {}", parent.display()))?;
+            }
+        }
+        std::fs::copy(&from, &to)
+            .with_context(|| format!("复制失败: {} -> {}", from.display(), to.display()))?;
+        Ok(())
+    }
+
+    fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>> {
+        let path = self.visible(path)?;
+        let mut out = Vec::new();
+        let entries = std::fs::read_dir(&path)
+            .with_context(|| format!("无法列出目录: {}", path.display()))?;
+        for entry in entries.flatten() {
+            let file_type = entry.file_type().ok();
+            let host_path = entry.path();
+            // Non-identity overlays (e.g. shared org-skills → skills/org) must
+            // return env/guest paths so later session IO stays inside the map.
+            let env_path = if self.path_map.is_host_passthrough() {
+                host_path.clone()
+            } else {
+                self.path_map.to_agent(&host_path).unwrap_or(host_path.clone())
+            };
+            out.push(DirEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                path: env_path,
+                is_dir: file_type.as_ref().is_some_and(|t| t.is_dir()),
+                is_symlink: file_type.as_ref().is_some_and(|t| t.is_symlink()),
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    fn metadata(&self, path: &Path) -> Result<FileMetadata> {
+        let path = self.visible(path)?;
+        let meta = std::fs::symlink_metadata(&path)
+            .with_context(|| format!("读取元数据失败: {}", path.display()))?;
+        let is_symlink = meta.file_type().is_symlink();
+        // 符号链接按目标类型判定（与 `Path::is_file` / `is_dir` 一致）。
+        let resolved = if is_symlink {
+            std::fs::metadata(&path).ok()
+        } else {
+            None
+        };
+        let effective = resolved.as_ref().unwrap_or(&meta);
+        Ok(FileMetadata {
+            is_file: effective.is_file(),
+            is_dir: effective.is_dir(),
+            is_symlink,
+            len: effective.len(),
+            modified: effective.modified().ok(),
+        })
+    }
+
+    fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
+        let path = self.visible(path)?;
+        std::fs::canonicalize(&path).with_context(|| format!("无法解析路径: {}", path.display()))
+    }
+
+    fn create_dir_all(&self, path: &Path) -> Result<()> {
+        let path = self.visible(path)?;
+        std::fs::create_dir_all(&path).with_context(|| format!("无法创建目录: {}", path.display()))
+    }
+
+    fn read_to_string(&self, path: &Path) -> Result<String> {
+        let path = self.visible(path)?;
+        std::fs::read_to_string(&path).with_context(|| format!("读取失败: {}", path.display()))
+    }
+
+    fn open_reader(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>> {
+        let path = self.visible(path)?;
+        let file =
+            std::fs::File::open(&path).with_context(|| format!("读取失败: {}", path.display()))?;
+        Ok(Box::new(file))
+    }
+
+    fn walk(&self, root: &Path, opts: WalkOptions) -> Result<Vec<WalkEntry>> {
+        let root = self.visible(root)?;
+        let mut builder = ignore::WalkBuilder::new(&root);
+        builder.max_depth(Some(opts.max_depth.max(1)));
+        builder.hidden(!opts.include_hidden);
+        // grep 需要 .gitignore 语义；glob 只需要目录遍历，关掉以免结果与既有行为不同。
+        builder.git_ignore(opts.respect_gitignore);
+        builder.git_global(opts.respect_gitignore);
+        builder.git_exclude(opts.respect_gitignore);
+        builder.ignore(opts.respect_gitignore);
+        builder.parents(opts.respect_gitignore);
+        let mut out = Vec::new();
+        for entry in builder.build().filter_map(|e| e.ok()) {
+            if entry.depth() == 0 {
+                continue;
+            }
+            let path = entry.path();
+            // `.git` 元数据目录：grep / glob 跳过，`file_list` 不跳（保持"列目录所见即所得"）。
+            if opts.exclude_git_metadata
+                && path.to_string_lossy().replace('\\', "/").contains("/.git/")
+            {
+                continue;
+            }
+            let file_type = entry.file_type();
+            out.push(WalkEntry {
+                path: path.to_path_buf(),
+                is_dir: file_type.is_some_and(|t| t.is_dir()),
+                is_symlink: file_type.is_some_and(|t| t.is_symlink()),
+            });
+        }
+        Ok(out)
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<()> {
+        let path = self.visible(path)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(anyhow!("删除失败 {}: {e}", path.display())),
+        }
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> Result<()> {
+        let path = self.visible(path)?;
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(anyhow!("删除目录失败 {}: {e}", path.display())),
+        }
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        let from = self.visible(from)?;
+        let to = self.visible(to)?;
+        if let Some(parent) = to.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("无法创建目录: {}", parent.display()))?;
+            }
+        }
+        std::fs::rename(&from, &to)
+            .with_context(|| format!("重命名失败: {} -> {}", from.display(), to.display()))
+    }
+
+    fn set_executable(&self, path: &Path) -> Result<()> {
+        let path = self.visible(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("设置权限失败: {}", path.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+        }
+        Ok(())
+    }
+}
+
+/// 把用户会话的命令包进只含 home 与 data 的视图。没有可用沙箱时拒绝执行。
+fn path_is_under(path: &Path, root: &Path) -> bool {
+    if root.as_os_str().is_empty() {
+        return false;
+    }
+    path == root || path.starts_with(root)
+}
+
+fn confine_argv(
+    home: &Path,
+    data: &Path,
+    workspace: &Path,
+    cwd: &Path,
+    argv: &[String],
+) -> Result<Vec<String>> {
+    if argv.is_empty() {
+        bail_empty_exec()?;
+    }
+    if cfg!(target_os = "linux") && bwrap_usable() {
+        let mut wrapped = vec!["bwrap".to_string(), "--die-with-parent".to_string()];
+        for spec in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/opt"] {
+            let path = Path::new(spec);
+            if path.is_dir() {
+                wrapped.push("--ro-bind".into());
+                wrapped.push(spec.into());
+                wrapped.push(spec.into());
+            }
+        }
+        wrapped.extend([
+            "--dev".into(),
+            "/dev".into(),
+            "--proc".into(),
+            "/proc".into(),
+            "--tmpfs".into(),
+            "/tmp".into(),
+            "--bind".into(),
+            home.display().to_string(),
+            home.display().to_string(),
+            "--bind".into(),
+            data.display().to_string(),
+            data.display().to_string(),
+        ]);
+        if !path_is_under(workspace, home) && !path_is_under(workspace, data) {
+            wrapped.extend([
+                "--bind".into(),
+                workspace.display().to_string(),
+                workspace.display().to_string(),
+            ]);
+        }
+        wrapped.extend(["--chdir".into(), cwd.display().to_string(), "--".into()]);
+        wrapped.extend(argv.iter().cloned());
+        log::info!("local env: confined exec via bwrap cwd={}", cwd.display());
+        return Ok(wrapped);
+    }
+    if cfg!(target_os = "macos") && macos_sandbox_usable() {
+        let profile = macos_profile(home, data, workspace);
+        let mut wrapped = vec!["sandbox-exec".to_string(), "-p".into(), profile];
+        wrapped.extend(argv.iter().cloned());
+        log::info!(
+            "local env: confined exec via sandbox-exec cwd={}",
+            cwd.display()
+        );
+        return Ok(wrapped);
+    }
+    anyhow::bail!("当前平台没有可用的目录沙箱，已拒绝在用户会话里执行命令")
+}
+
+/// 探测失败的退避窗口：窗口内复用上次的失败结论，窗口外重新探测。
+///
+/// 探测要真跑一条子进程，失败后立刻重试只会白跑命令；但也不能像以前那样
+/// 把失败永久缓存住——受限环境解除、命令超时恢复之后，进程内必须还能重新探测。
+const SANDBOX_PROBE_BACKOFF: Duration = Duration::from_secs(30);
+
+/// 沙箱可用性探测缓存：**只缓存成功**，失败只做短退避。
+struct SandboxProbe {
+    state: Mutex<ProbeState>,
+}
+
+struct ProbeState {
+    /// 探测成功即置 true 并永久复用。
+    usable: bool,
+    /// 上次失败时刻；`None` 表示还没失败过（或已经成功）。
+    last_failure: Option<Instant>,
+}
+
+impl SandboxProbe {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(ProbeState {
+                usable: false,
+                last_failure: None,
+            }),
+        }
+    }
+
+    fn usable(&self, probe: impl FnOnce() -> bool) -> bool {
+        self.usable_with_backoff(SANDBOX_PROBE_BACKOFF, probe)
+    }
+
+    /// 持锁探测 = 单飞：并发首次调用排队，后到者直接读缓存结果，
+    /// 不会各探一次得出不同结论。
+    fn usable_with_backoff(&self, backoff: Duration, probe: impl FnOnce() -> bool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.usable {
+            return true;
+        }
+        if let Some(failed_at) = state.last_failure {
+            if failed_at.elapsed() < backoff {
+                return false;
+            }
+        }
+        if probe() {
+            state.usable = true;
+            state.last_failure = None;
+            true
+        } else {
+            state.last_failure = Some(Instant::now());
+            false
+        }
+    }
+}
+
+/// bwrap 装了不等于能用：Ubuntu 24.04 默认禁止非特权用户命名空间，这时 bwrap
+/// 以退出码 1 收场且没有 stdout，每条命令都变成看不懂的失败。
+/// 真跑一条最简命令，跑通才算可用；**只缓存成功**，失败退避一段时间后重试。
+fn bwrap_usable() -> bool {
+    static PROBE: SandboxProbe = SandboxProbe::new();
+    PROBE.usable(|| {
+        if !command_on_path("bwrap") {
+            return false;
+        }
+        let ok = probe_sandbox(&[
+            "bwrap",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 0",
+        ]);
+        if !ok {
+            log::warn!("local env: bwrap 存在但无法建用户命名空间，按没有可用沙箱处理");
+        }
+        ok
+    })
+}
+
+/// 同上，macOS 的 `sandbox-exec` 也要真跑一次才算可用。
+fn macos_sandbox_usable() -> bool {
+    static PROBE: SandboxProbe = SandboxProbe::new();
+    PROBE.usable(|| {
+        if !command_on_path("sandbox-exec") {
+            return false;
+        }
+        let ok = probe_sandbox(&[
+            "sandbox-exec",
+            "-p",
+            "(version 1)(allow default)",
+            "/usr/bin/true",
+        ]);
+        if !ok {
+            log::warn!("local env: sandbox-exec 存在但跑不通，按没有可用沙箱处理");
+        }
+        ok
+    })
+}
+
+/// 真跑一条最简命令，退出码 0 才算沙箱可用。
+fn probe_sandbox(argv: &[&str]) -> bool {
+    let Some((program, args)) = argv.split_first() else {
+        return false;
+    };
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// 当前平台是否有**真正可用**的目录沙箱（探测过，不是只看装没装）。
+///
+/// 要真跑外部脚本的用例先问这个；不可用时跳过并打印原因，绝不无沙箱直跑。
+#[cfg(test)]
+pub(crate) fn sandbox_exec_available() -> bool {
+    if cfg!(target_os = "linux") {
+        return bwrap_usable();
+    }
+    if cfg!(target_os = "macos") {
+        return macos_sandbox_usable();
+    }
+    false
+}
+
+fn existing_canonical(path: PathBuf) -> PathBuf {
+    path.canonicalize().unwrap_or(path)
+}
+
+/// Allow PathMap to follow `skills/{system,org}` symlinks out of the user home.
+fn allow_shared_skill_roots(mounts: &mut Vec<super::Mount>, home: &Path, data: &Path) {
+    for (label, resolve) in [
+        (
+            "skills",
+            crate::skills::external::system_skills_dir as fn() -> anyhow::Result<PathBuf>,
+        ),
+        (
+            "org-skills",
+            crate::skills::external::org_skills_cache_dir as fn() -> anyhow::Result<PathBuf>,
+        ),
+    ] {
+        let Ok(root) = resolve() else {
+            continue;
+        };
+        let root = existing_canonical(root);
+        if !root.is_dir() {
+            continue;
+        }
+        if path_is_under(&root, home) || path_is_under(&root, data) {
+            continue;
+        }
+        mounts.push(super::Mount::new(&root, &root, true));
+        log::info!(
+            "local_env: allow shared {label} {} (ro, symlink target)",
+            root.display()
+        );
+    }
+}
+
+/// When `home/.../skills/{name}` is still a real directory (Docker overlay mount
+/// point that cannot be replaced with a symlink), map the shared tree onto it
+/// so settings LocalEnv lists the same packages the sandbox sees.
+fn overlay_shared_skill_bucket(
+    mounts: &mut Vec<super::Mount>,
+    home: &Path,
+    name: &str,
+    resolve: fn() -> anyhow::Result<PathBuf>,
+) {
+    let Ok(shared) = resolve() else {
+        return;
+    };
+    let shared = existing_canonical(shared);
+    if !shared.is_dir() {
+        return;
+    }
+    let guest = home.join(".pointer").join("skills").join(name);
+    if crate::skills::shared_link::is_symlink_to(&guest, &shared) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&guest);
+    let guest = existing_canonical(guest);
+    if guest == shared {
+        return;
+    }
+    mounts.push(super::Mount::new(&shared, &guest, true));
+    log::info!(
+        "local_env: overlay shared skills/{name} {} -> {} (ro)",
+        shared.display(),
+        guest.display()
+    );
+}
+
+fn shared_skill_root_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for resolve in [
+        crate::skills::external::system_skills_dir as fn() -> anyhow::Result<PathBuf>,
+        crate::skills::external::org_skills_cache_dir as fn() -> anyhow::Result<PathBuf>,
+    ] {
+        if let Ok(root) = resolve() {
+            let root = existing_canonical(root);
+            if root.is_dir() {
+                out.push(root);
+            }
+        }
+    }
+    out
+}
+
+fn bail_empty_exec() -> Result<Vec<String>> {
+    anyhow::bail!("exec 需要非空 argv")
+}
+
+fn command_on_path(name: &str) -> bool {
+    let Ok(path) = std::env::var("PATH") else {
+        return false;
+    };
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    path.split(sep).any(|dir| {
+        if dir.is_empty() {
+            return false;
+        }
+        Path::new(dir).join(name).is_file()
+    })
+}
+
+fn macos_profile(home: &Path, data: &Path, workspace: &Path) -> String {
+    let home_text = home.display().to_string();
+    let data_text = data.display().to_string();
+    let extra = if path_is_under(workspace, home) || path_is_under(workspace, data) {
+        String::new()
+    } else {
+        format!("\n    (subpath \"{}\")", workspace.display())
+    };
+    // Symlink targets for shared skills live under app_data, outside home/data.
+    let mut shared_ro = String::new();
+    for root in shared_skill_root_paths() {
+        if path_is_under(&root, home) || path_is_under(&root, data) {
+            continue;
+        }
+        shared_ro.push_str(&format!("\n    (subpath \"{}\")", root.display()));
+    }
+    // `(literal "/")` 只放行根目录这一项，用来解析 `/var`、`/tmp`、`/etc` 这些符号链接。
+    // `/var` 只给元数据：`/usr/bin/git` 要能发现 `/var/select/developer_dir` 不存在，
+    // 再读到 `/var/db/xcode_select_link`。不放行 `/var/folders` 的内容。
+    // `/dev/null` 需要读写，git 会打开它。
+    format!(
+        r#"(version 1)
+(deny default)
+(allow process*)
+(allow signal)
+(allow sysctl-read)
+(allow file-read* (literal "/"))
+(allow file-read-metadata
+    (subpath "/var")
+    (subpath "/private/var")
+    (subpath "/etc")
+    (subpath "/tmp"))
+(allow file-read*
+    (subpath "/usr")
+    (subpath "/bin")
+    (subpath "/sbin")
+    (subpath "/System")
+    (subpath "/Library")
+    (subpath "/opt")
+    (subpath "/dev")
+    (subpath "/private/etc")
+    (subpath "/etc")
+    (subpath "/.vol")
+    (subpath "/private/var/select")
+    (subpath "/var/select")
+    (literal "/var/db/xcode_select_link")
+    (literal "/private/var/db/xcode_select_link"){shared_ro})
+(allow file-read* file-write*
+    (subpath "{home_text}")
+    (subpath "{data_text}"){extra}
+    (subpath "/private/tmp")
+    (subpath "/tmp")
+    (literal "/dev/null"))
+(allow file-ioctl)
+(allow network*)
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn env_for(dir: &Path) -> LocalEnv {
+        LocalEnv::new(dir)
+    }
+
+    /// 并行跑整套测试时 fork/线程创建偶发失败（EAGAIN / fd 压力），会把环境噪声
+    /// 当成产品回归。exec 类用例统一走这个小重试；断言逻辑本身不放宽。
+    fn retry_exec(
+        env: &LocalEnv,
+        argv: &[String],
+        opts: ExecOptions,
+        check: impl Fn(&ExecOutput) -> bool,
+    ) -> ExecOutput {
+        let mut last: Option<ExecOutput> = None;
+        for _ in 0..4 {
+            if let Ok(out) = env.exec(argv, opts.clone()) {
+                if check(&out) {
+                    return out;
+                }
+                last = Some(out);
+            }
+        }
+        panic!("exec 未达到预期（重试 4 次）: {last:?}");
+    }
+
+    #[test]
+    fn probe_sandbox_requires_zero_exit() {
+        // 探测只认退出码 0：跑不通的程序必须判为不可用，不能当成"装了就能用"。
+        assert!(probe_sandbox(&["/bin/sh", "-c", "exit 0"]));
+        assert!(!probe_sandbox(&["/bin/sh", "-c", "exit 1"]));
+        assert!(!probe_sandbox(&["/nonexistent/probe-binary"]));
+    }
+
+    /// 探测失败不能永久缓存：第一次失败后，第二次调用必须重新探测。
+    #[test]
+    fn sandbox_probe_retries_after_failure() {
+        let probe = SandboxProbe::new();
+        let calls = AtomicUsize::new(0);
+
+        assert!(!probe.usable_with_backoff(Duration::ZERO, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        assert!(
+            probe.usable_with_backoff(Duration::ZERO, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+            "第二次调用必须重新探测，不能沿用第一次的失败结论"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 成功之后才缓存：后续调用不再跑探测。
+        assert!(probe.usable_with_backoff(Duration::ZERO, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "成功结论要缓存");
+    }
+
+    /// 失败退避窗口内不重复跑探测命令。
+    #[test]
+    fn sandbox_probe_backoff_suppresses_retry() {
+        let probe = SandboxProbe::new();
+        let calls = AtomicUsize::new(0);
+        let backoff = Duration::from_secs(60);
+
+        assert!(!probe.usable_with_backoff(backoff, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        assert!(!probe.usable_with_backoff(backoff, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "退避窗口内不重试");
+    }
+
+    /// 并发首次调用单飞：只探测一次，各线程结论一致。
+    #[test]
+    fn sandbox_probe_is_single_flight() {
+        let probe = SandboxProbe::new();
+        let calls = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    assert!(probe.usable(|| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        true
+                    }));
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "并发首次调用只探测一次");
+    }
+
+    #[test]
+    fn reports_local_kind_and_identity_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        assert_eq!(env.kind(), EnvKind::Local);
+        assert_eq!(env.workspace_root(), dir.path());
+        assert!(env.path_map().is_host_passthrough());
+        assert_eq!(env.capabilities().read_scope, super::super::ReadScope::Host);
+    }
+
+    #[test]
+    fn write_then_read_roundtrips_and_creates_parent_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        let target = dir.path().join("nested/deep/note.txt");
+        env.write_file(&target, b"hello").unwrap();
+        assert_eq!(env.read_file(&target).unwrap(), b"hello");
+    }
+
+    /// `write_file_sync`：内容正确、能覆盖已存在文件（fsync 之后字节仍在）。
+    ///
+    /// 记忆写盘用它：「写一次必须落地」，不能只进页缓存。
+    #[test]
+    fn write_file_sync_writes_and_overwrites_durably() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        let target = dir.path().join("nested/deep/memory.md");
+        env.write_file_sync(&target, b"first\n").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first\n");
+        env.write_file_sync(&target, b"second\n").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second\n");
+        assert_eq!(env.read_file(&target).unwrap(), b"second\n");
+    }
+
+    /// `create_new` 是「只允许一个写者」的落位：目标不存在时写成，父目录顺带建好。
+    #[test]
+    fn create_new_writes_when_target_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        let target = dir.path().join("nested/deep/pointer-thread.json");
+        env.create_new(&target, b"first").unwrap();
+        assert_eq!(env.read_file(&target).unwrap(), b"first");
+    }
+
+    /// 目标已存在时 `create_new` 必须失败（`O_EXCL`），而且原文件一个字节都不能动。
+    #[test]
+    fn create_new_refuses_to_overwrite_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        let target = dir.path().join("pointer-thread.json");
+        env.create_new(&target, b"first").unwrap();
+
+        let error = env
+            .create_new(&target, b"second")
+            .expect_err("must not clobber");
+        assert!(
+            crate::env::is_already_exists(&error),
+            "期望 AlreadyExists: {error:#}"
+        );
+        assert_eq!(env.read_file(&target).unwrap(), b"first");
+    }
+
+    #[test]
+    fn read_missing_file_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        assert!(env.read_file(&dir.path().join("absent.txt")).is_err());
+    }
+
+    #[test]
+    fn list_dir_is_sorted_and_marks_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        env.write_file(&dir.path().join("b.txt"), b"b").unwrap();
+        let names: Vec<String> = env
+            .list_dir(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, vec!["b.txt".to_string(), "sub".to_string()]);
+        let sub = env
+            .list_dir(dir.path())
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "sub")
+            .unwrap();
+        assert!(sub.is_dir && !sub.is_symlink);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_captures_stdout_and_exit_code() {
+        // 其他用例会临时改写 PATH（dotenv / terminal_elevated），
+        // 不持锁就可能在 `Command::new("sh")` 上偶发失败。
+        let _path_lock = crate::test_support::path_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        let out = env
+            .exec(
+                &["sh".into(), "-c".into(), "echo hi; exit 3".into()],
+                ExecOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(out.status, 3);
+        assert_eq!(out.stdout_str().trim(), "hi");
+        assert!(!out.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_honours_cwd_and_env_and_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        let cwd_display = dir.path().canonicalize().unwrap().display().to_string();
+        let out = retry_exec(
+            &env,
+            &["sh".into(), "-c".into(), "pwd; echo $POINTER_T; cat".into()],
+            ExecOptions::new()
+                .with_cwd(dir.path())
+                .with_env("POINTER_T", "42")
+                .with_stdin("from-stdin"),
+            |out| {
+                let s = out.stdout_str();
+                s.contains(&cwd_display) && s.contains("42") && s.contains("from-stdin")
+            },
+        );
+        let stdout = out.stdout_str();
+        assert!(stdout.contains(&cwd_display), "{stdout}");
+        assert!(stdout.contains("42"), "{stdout}");
+        assert!(stdout.contains("from-stdin"), "{stdout}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_timeout_kills_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        let out = retry_exec(
+            &env,
+            &["sh".into(), "-c".into(), "sleep 5".into()],
+            ExecOptions::new().with_timeout(Duration::from_millis(120)),
+            |out| out.timed_out,
+        );
+        assert!(out.timed_out, "预期超时终止: {out:?}");
+        assert_eq!(out.status, -1);
+        assert!(!out.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_cancel_flag_kills_command() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_set = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            flag_set.store(true, Ordering::SeqCst);
+        });
+        let out = env
+            .exec(
+                &["sh".into(), "-c".into(), "sleep 5".into()],
+                ExecOptions::new()
+                    .with_timeout(Duration::from_secs(10))
+                    .with_cancel_flag(flag),
+            )
+            .expect("exec");
+        assert!(out.cancelled, "expected cooperative cancel: {out:?}");
+        assert!(!out.timed_out);
+        assert_eq!(out.status, -1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_caps_output_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        let out = retry_exec(
+            &env,
+            &["sh".into(), "-c".into(), "printf 'aaaaaaaaaa'".into()],
+            ExecOptions::new().with_max_output_bytes(4),
+            |out| out.stdout.len() == 4 && out.stdout_truncated,
+        );
+        assert_eq!(out.stdout.len(), 4);
+        assert!(out.stdout_truncated);
+        assert!(!out.stderr_truncated);
+    }
+
+    #[test]
+    fn metadata_reports_kind_and_len() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        env.write_file(&dir.path().join("f.txt"), b"abc").unwrap();
+        let meta = env.metadata(&dir.path().join("f.txt")).unwrap();
+        assert!(meta.is_file && !meta.is_dir && !meta.is_symlink);
+        assert_eq!(meta.len, 3);
+        assert!(env.metadata(dir.path()).unwrap().is_dir);
+        assert!(env.metadata(&dir.path().join("missing")).is_err());
+        assert!(env.exists(dir.path()));
+    }
+
+    #[test]
+    fn walk_batches_entries_and_skips_hidden_and_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        env.write_file(&dir.path().join("a.txt"), b"a").unwrap();
+        env.write_file(&dir.path().join("sub/b.txt"), b"b").unwrap();
+        env.write_file(&dir.path().join(".hidden.txt"), b"h")
+            .unwrap();
+        env.write_file(&dir.path().join(".git/config"), b"g")
+            .unwrap();
+
+        let entries = env.walk(dir.path(), WalkOptions::new(4)).unwrap();
+        let rel: Vec<String> = entries
+            .iter()
+            .map(|e| {
+                e.path
+                    .strip_prefix(dir.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert!(rel.contains(&"a.txt".to_string()), "{rel:?}");
+        assert!(rel.contains(&"sub/b.txt".to_string()), "{rel:?}");
+        assert!(!rel.iter().any(|p| p.contains("hidden")), "{rel:?}");
+        assert!(!rel.iter().any(|p| p.starts_with(".git")), "{rel:?}");
+        assert!(entries.iter().any(|e| e.is_dir && e.path.ends_with("sub")));
+
+        let with_hidden = env
+            .walk(dir.path(), WalkOptions::new(4).with_hidden(true))
+            .unwrap();
+        assert!(with_hidden.iter().any(|e| e.path.ends_with(".hidden.txt")));
+    }
+
+    #[test]
+    fn read_to_string_and_reader_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        let target = dir.path().join("t.txt");
+        env.write_file(&target, b"line1\nline2\n").unwrap();
+        assert_eq!(env.read_to_string(&target).unwrap(), "line1\nline2\n");
+        let mut reader = env.open_reader(&target).unwrap();
+        let mut buf = String::new();
+        reader.read_to_string(&mut buf).unwrap();
+        assert_eq!(buf, "line1\nline2\n");
+    }
+
+    #[test]
+    fn exec_rejects_empty_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        assert!(env.exec(&[], ExecOptions::default()).is_err());
+    }
+
+    #[test]
+    fn spawn_echo_child_roundtrips_lines() {
+        use std::io::BufRead;
+        let dir = tempfile::tempdir().unwrap();
+        let env = LocalEnv::new(dir.path());
+        let argv: Vec<String> = ["/bin/sh", "-c", "cat"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut child = env
+            .spawn(&argv, SpawnOptions::default())
+            .expect("spawn cat");
+        child.write_all(b"hello\n").expect("write");
+        let mut reader = child.reader().expect("reader");
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read line");
+        assert_eq!(line, "hello\n");
+        child.kill().expect("kill");
+        assert!(child.try_wait().expect("wait").is_some(), "kill 后应已退出");
+    }
+
+    #[test]
+    fn spawn_respects_env_and_cwd() {
+        use std::io::BufRead;
+        let dir = tempfile::tempdir().unwrap();
+        let env = LocalEnv::new(dir.path());
+        let argv: Vec<String> = ["/bin/sh", "-c", "echo $PT_SPAWN_PROBE; pwd"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let opts = SpawnOptions {
+            cwd: Some(dir.path().to_path_buf()),
+            env: vec![("PT_SPAWN_PROBE".into(), "probe-ok".into())],
+        };
+        let mut child = env.spawn(&argv, opts).expect("spawn sh");
+        let mut reader = child.reader().expect("reader");
+        let mut first = String::new();
+        reader.read_line(&mut first).expect("read env line");
+        assert_eq!(first.trim(), "probe-ok");
+        let mut second = String::new();
+        reader.read_line(&mut second).expect("read cwd line");
+        assert!(second.trim().ends_with(
+            &dir.path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        ));
+        child.kill().expect("kill");
+    }
+
+    #[test]
+    fn read_file_capped_rejects_oversize() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = LocalEnv::new(dir.path());
+        let path = dir.path().join("big.bin");
+        std::fs::write(&path, vec![0u8; 1024]).unwrap();
+        let err = env
+            .read_file_capped(&path, 512)
+            .expect_err("超过上限应报错");
+        assert!(err.to_string().contains("超过单次读取上限"), "{err}");
+        assert_eq!(env.read_file_capped(&path, 1024).unwrap().len(), 1024);
+    }
+
+    /// PTY 输出搬到后台线程 + 通道，主线程才能给「等输出」设上限。
+    fn spawn_pty_pump(
+        mut reader: Box<dyn std::io::Read + Send>,
+    ) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        use std::io::Read;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    // 子进程退出后从 pty 读会拿到 EIO，按输出结束处理。
+                    Err(_) => break,
+                }
+            }
+        });
+        rx
+    }
+
+    /// 取下一段 PTY 输出：`Ok(Some)` 有新数据，`Ok(None)` 输出结束，`Err` 到点超时。
+    fn next_pty_chunk(
+        rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+        deadline: std::time::Instant,
+    ) -> std::result::Result<Option<Vec<u8>>, ()> {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(());
+        }
+        match rx.recv_timeout(left) {
+            Ok(chunk) => Ok(Some(chunk)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(()),
+        }
+    }
+
+    #[test]
+    fn pty_open_gives_a_real_tty_and_honors_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = LocalEnv::new(dir.path());
+        let mut spec = crate::env::PtySpec::new(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "tty; stty size; sleep 0.4; stty size".to_string(),
+        ]);
+        spec.cwd = Some(dir.path().to_path_buf());
+        spec.cols = 100;
+        spec.rows = 40;
+        let pty = env.pty_open(spec).expect("open pty");
+        let rx = spawn_pty_pump(pty.take_reader().expect("reader"));
+        let mut out = String::new();
+        // 按输出同步：先看到初始尺寸那一行，再改尺寸，负载下也不会抢跑。
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !out.contains("40 100") {
+            match next_pty_chunk(&rx, deadline) {
+                Ok(Some(chunk)) => out.push_str(&String::from_utf8_lossy(&chunk)),
+                Ok(None) => break,
+                Err(()) => {
+                    let _ = pty.kill();
+                    panic!("等初始尺寸 40 100 超时，已读到：{out:?}");
+                }
+            }
+        }
+        assert!(out.contains("40 100"), "初始尺寸应为 40 100：{out:?}");
+        // 初始尺寸已确认，此刻改尺寸，第二次 `stty size` 必然是新值。
+        pty.resize(120, 50).expect("resize");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match next_pty_chunk(&rx, deadline) {
+                Ok(Some(chunk)) => out.push_str(&String::from_utf8_lossy(&chunk)),
+                Ok(None) => break,
+                Err(()) => {
+                    let _ = pty.kill();
+                    panic!("等 resize 后的输出超时，已读到：{out:?}");
+                }
+            }
+        }
+        let _ = pty.kill();
+        assert!(out.contains("/dev/"), "应分配到真实 tty：{out}");
+        assert!(out.contains("50 120"), "resize 后应为 50 120：{out}");
+    }
+
+    #[test]
+    fn pty_reader_can_only_be_taken_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = LocalEnv::new(dir.path());
+        let spec = crate::env::PtySpec::new(vec!["/bin/sh".to_string()]);
+        let pty = env.pty_open(spec).expect("open pty");
+        assert!(pty.take_reader().is_ok());
+        assert!(pty.take_reader().is_err(), "第二次取 reader 必须失败");
+        let _ = pty.kill();
+    }
+}

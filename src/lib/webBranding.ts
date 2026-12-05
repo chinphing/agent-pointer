@@ -1,5 +1,4 @@
 import { t } from '../i18n'
-import { isTauriRuntime } from './runtime'
 
 /** Default composer prompt when no server / Vite override is present. */
 export function defaultComposerPlaceholder(): string {
@@ -22,7 +21,6 @@ const TURN_ELAPSED_ACTIVE_META = 'pointer-turn-elapsed-active'
 const TURN_ELAPSED_DONE_META = 'pointer-turn-elapsed-done'
 const BRAND_NAME_META = 'pointer-brand-name'
 const BRAND_ICON_META = 'pointer-brand-icon'
-const DESKTOP_SNAPSHOT_META = 'pointer-desktop-snapshot'
 
 /** Stock Chinese placeholders that must not override the UI locale catalog. */
 const STOCK_ZH_COMPOSER_PLACEHOLDERS = new Set([
@@ -44,15 +42,6 @@ function readMeta(name: string): string | null {
 function readViteString(key: string): string | null {
   const value = (import.meta.env as Record<string, unknown>)[key]
   if (typeof value === 'string' && value.trim()) return value.trim()
-  return null
-}
-
-function parseBoolFlag(raw: string | null): boolean | null {
-  if (raw == null) return null
-  const v = raw.trim().toLowerCase()
-  if (!v) return null
-  if (v === '1' || v === 'true' || v === 'yes' || v === 'on') return true
-  if (v === '0' || v === 'false' || v === 'no' || v === 'off') return false
   return null
 }
 
@@ -132,18 +121,4 @@ export function resolveBrandIcon(): string {
     ?? readMeta(BRAND_ICON_META)
     ?? DEFAULT_BRAND_ICON
   )
-}
-
-/**
- * Whether the desktop snapshot button should show.
- * The desktop app never shows it. Web / standalone follow
- * `pointer-desktop-snapshot` (`1`/`0`, headless hosts get `0`); unset → hide.
- */
-export function resolveDesktopSnapshotEnabled(): boolean {
-  if (isTauriRuntime()) return false
-  const fromVite = parseBoolFlag(readViteString('VITE_DESKTOP_SNAPSHOT_ENABLED'))
-  if (fromVite != null) return fromVite
-  const fromMeta = parseBoolFlag(readMeta(DESKTOP_SNAPSHOT_META))
-  if (fromMeta != null) return fromMeta
-  return false
 }

@@ -6,6 +6,7 @@ English | [简体中文](../../zh-CN/developer/turn-file-baseline-review.md)
 
 1. **Tool result and UI are decoupled**: the tool result of `file_edit` / `file_write` **does not contain** `diff_lines` (`path` / `success` / `stats`; edit also has `replaced`, write also has `bytesWritten` / `created`). The Diff fragment on the tool row is computed on the fly by the frontend from the `oldString`/`newString` in the arguments; the whole-file net diff is computed lazily from the turn baseline.
 2. **Turn baseline**: within a **main-Agent user turn** of the same conversation, before the **first** `file_edit` / `file_write` on a path, the full text at that moment (empty if newly created) is written into the app data directory.
+   - Net turn diff is turn-start ↔ turn-end only; same-turn intermediate steps are ignored. Create-then-edit → empty baseline vs final content (whole file as additions) is expected.
    - `turn_id` must be the lead's user message id; a sub-Agent's host stub / scoped user row **must not** be used as the anchor (otherwise you get "no snapshot found for before this turn's changes").
    - A `file_edit` / `file_write` inside a sub-Agent also goes through the registry's `TurnBaselineGuard` and shares the above `turn_id` with the main Agent.
 3. **Conversation footer**: at the end of each turn it lists the files changed in that turn (including scoped sub-Agents).
@@ -21,7 +22,11 @@ English | [简体中文](../../zh-CN/developer/turn-file-baseline-review.md)
 
 ## Storage
 
-`{app_data}/turn-baselines/{conversation_id}/{turn_id}/{sha256(path)}.txt`
+Local tier: `{app_data}/turn-baselines/{conversation_id}/{turn_id}/{sha256(path)}.txt`
+
+Sandbox tier: `/data/turn-baselines/{conversation_id}/{turn_id}/{sha256(path)}.txt` under that environment's data root.
+
+Reads and writes go through the current execution environment. A sandbox conversation with no cached environment is an error: the full text is not written to host app data, and the host mount of the data volume is not read. Web and the desktop client share these functions.
 
 - `turn_id` = that turn's lead user message id (the same anchor as the task board main turn; `latest_real_user_message_id` skips scoped / synthetic user rows)
 - Per-file cap 5MB; over the cap it is skipped with a warn
@@ -79,7 +84,7 @@ For the footer display strategy see the "Performance" section of [`../ui/turn-ch
 
 ## Cross-platform
 
-Desktop and web share the same core logic and API; both must be able to reach the conversation workspace's disk path.
+Desktop and web share `turn_file_diff`, baseline capture, and the footer list. Local snapshots live in app data. Sandbox snapshots live in that environment's `/data/turn-baselines`. Relative paths join the caller-supplied project directory. A missing session environment is an error. Both entry points only pass the conversation, project directory, and file path.
 
 ## Known issues (not addressed for now)
 

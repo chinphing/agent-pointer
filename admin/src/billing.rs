@@ -93,14 +93,14 @@ pub async fn set_base_price_micro_per_mb(store: &AdminStore, value: i64) -> Resu
     let sql = store.sql(&format!(
         "UPDATE meta SET meta_value = ? WHERE meta_key = '{META_BASE_PRICE}'"
     ));
-    let updated = sqlx::query::<Any>(&sql)
+    let updated = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(value.to_string())
         .execute(store.pool())
         .await?
         .rows_affected();
     if updated == 0 {
         let sql = store.sql("INSERT INTO meta (meta_key, meta_value) VALUES (?, ?)");
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(META_BASE_PRICE)
             .bind(value.to_string())
             .execute(store.pool())
@@ -114,7 +114,7 @@ pub async fn price_for(store: &AdminStore, tenant_id: &str, model: &str) -> Resu
     let sql = store.sql(
         "SELECT ratio_micro FROM model_prices WHERE tenant_id = ? AND model = ?",
     );
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(model)
         .fetch_optional(store.pool())
@@ -138,7 +138,7 @@ pub async fn set_price(
         return Err(anyhow!("model must not be empty"));
     }
     let existing = store.sql("SELECT 1 FROM model_prices WHERE tenant_id = ? AND model = ?");
-    let found = sqlx::query::<Any>(&existing)
+    let found = sqlx::query::<Any>(sqlx::AssertSqlSafe(existing.as_str()))
         .bind(tenant_id)
         .bind(model)
         .fetch_optional(store.pool())
@@ -149,7 +149,7 @@ pub async fn set_price(
                 SET ratio_micro = ?, updated_at = ?
               WHERE tenant_id = ? AND model = ?",
         );
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(ratio.ratio_micro)
             .bind(now_ts())
             .bind(tenant_id)
@@ -164,7 +164,7 @@ pub async fn set_price(
              VALUES (?, ?, 0, 0, 0, ?, ?)",
         );
         // 老的三列（两档价 + 换算价）保留但不再读；权威只有 ratio_micro。
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(tenant_id)
             .bind(model)
             .bind(ratio.ratio_micro)
@@ -179,7 +179,7 @@ pub async fn list_prices(store: &AdminStore, tenant_id: &str) -> Result<Vec<(Str
     let sql = store.sql(
         "SELECT model, ratio_micro FROM model_prices WHERE tenant_id = ? ORDER BY model",
     );
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .fetch_all(store.pool())
         .await?;
@@ -201,7 +201,7 @@ pub async fn delete_price(store: &AdminStore, tenant_id: &str, model: &str) -> R
         return Err(anyhow!("model must not be empty"));
     }
     let sql = store.sql("DELETE FROM model_prices WHERE tenant_id = ? AND model = ?");
-    let res = sqlx::query::<Any>(&sql)
+    let res = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(model)
         .execute(store.pool())
@@ -212,7 +212,7 @@ pub async fn delete_price(store: &AdminStore, tenant_id: &str, model: &str) -> R
 /// 读余额；钱包不存在时返回 `None`（调用方决定要不要开户）。
 pub async fn balance_micro(store: &AdminStore, user_id: &str) -> Result<Option<i64>> {
     let sql = store.sql("SELECT balance_micro FROM wallets WHERE user_id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(user_id)
         .fetch_optional(store.pool())
         .await?;
@@ -230,7 +230,7 @@ pub async fn ensure_wallet(store: &AdminStore, tenant_id: &str, user_id: &str) -
     let sql = store.sql(
         "INSERT INTO wallets (user_id, tenant_id, balance_micro, updated_at) VALUES (?, ?, ?, ?)",
     );
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(user_id)
         .bind(tenant_id)
         .bind(DEFAULT_GRANT_MICRO)
@@ -274,7 +274,7 @@ async fn insert_ledger_on(
              model, prompt_tokens, completion_tokens, note, external_ref, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(random_id())
         .bind(tenant_id)
         .bind(user_id)
@@ -326,7 +326,7 @@ async fn write_ledger(
 /// 在给定连接上读余额（事务内用，保证与写入看到同一快照）。
 async fn balance_on(conn: &mut sqlx::AnyConnection, store: &AdminStore, user_id: &str) -> Result<i64> {
     let sql = store.sql("SELECT balance_micro FROM wallets WHERE user_id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(user_id)
         .fetch_one(&mut *conn)
         .await?;
@@ -383,7 +383,7 @@ pub async fn credit_with_ref(
     let mut tx = store.pool().begin().await?;
     let sql = store
         .sql("UPDATE wallets SET balance_micro = balance_micro + ?, updated_at = ? WHERE user_id = ?");
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(amount_micro)
         .bind(now_ts())
         .bind(user_id)
@@ -453,7 +453,7 @@ async fn balance_for_ref(
         "SELECT balance_after_micro FROM wallet_ledger
           WHERE tenant_id = ? AND external_ref = ? LIMIT 1",
     );
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(external_ref)
         .fetch_optional(store.pool())
@@ -505,7 +505,7 @@ pub async fn charge_with_ref(
     let mut tx = store.pool().begin().await?;
     let sql = store
         .sql("UPDATE wallets SET balance_micro = balance_micro - ?, updated_at = ? WHERE user_id = ?");
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(cost)
         .bind(now_ts())
         .bind(user_id)
@@ -569,7 +569,7 @@ pub async fn spend_in_range(
           WHERE user_id = ? AND kind = ? AND created_at >= ? AND created_at < ?",
         store.int_sum("COALESCE(SUM(amount_micro), 0)")
     ));
-    let row = sqlx::query::<sqlx::Any>(&sql)
+    let row = sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(user_id)
         .bind(KIND_CHARGE)
         .bind(from_ts)
@@ -629,7 +629,7 @@ mod spend_tests {
             ("l2", KIND_CHARGE, -2_500_000, 1_800_050_000),
             ("l3", KIND_GRANT, 10_000_000, 1_800_060_000),
         ] {
-            sqlx::query::<sqlx::Any>(&sql)
+            sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(id)
                 .bind(tenant)
                 .bind("u1")

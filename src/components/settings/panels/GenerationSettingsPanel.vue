@@ -3,13 +3,10 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { SettingsDialogForm } from '../../../composables/useSettingsDialogForm'
 import type { LaneQueueView, RunQueueSnapshot } from '../../../types/automation'
-import type { UiLocalePreference } from '../../../types/chat'
-import { ChevronRight, CircleHelp, Film, Languages, Monitor, Plus, Sparkles, Terminal, Users, Volume2, Wrench, X } from 'lucide-vue-next'
+import { ChevronRight, CircleHelp, Monitor, Sparkles, Users, Wrench, X } from 'lucide-vue-next'
 import { getDispatcherQueueSnapshot } from '../../../lib/api'
-import { playTaskCompleteSound, primeTaskCompleteAudio } from '../../../lib/taskCompleteSound'
 import { laneQueueLabel, shortId, triggerSourceLabel } from '../../../lib/dispatcherQueueLabels'
 import { isSameTierRef, platformMediaGenerationDefault } from '../../../lib/platformTierDefaults'
-import { applyUiLocale, normalizeUiLocalePreference } from '../../../lib/uiLocale'
 import { useSettingsStore } from '../../../stores/settings'
 
 const { t } = useI18n()
@@ -45,6 +42,7 @@ const {
   setDisplayUi,
   computerAutoCompact,
   collapseProcessByDefault,
+  showTurnFileChanges,
   taskBoardShowChildBoards,
   computerHumanLike,
   computerAutoSwitchMonitor,
@@ -68,16 +66,6 @@ const {
   commitMaxParallelToolCalls,
   commitMaxParallelSubAgents,
   commitMaxParallelMediaJobs,
-  mediaDeps,
-  ffmpegStatusLabel,
-  ffmpegStatusDetail,
-  ffmpegNeedsInstall,
-  refreshMediaDeps,
-  askAssistantInstallFfmpeg,
-  terminalEnvRows,
-  addTerminalEnvRow,
-  removeTerminalEnvRow,
-  saveTerminalEnvRows,
   activeSection,
   toolApprovalMode,
   computerDelegation
@@ -155,7 +143,6 @@ watch(activeSection, section => {
 }, { immediate: true })
 
 const queueModalOpen = ref(false)
-const mediaDepsModalOpen = ref(false)
 
 const queueBusy = computed(() => pendingRunCount.value > 0 || totalLaneWaiting.value > 0)
 
@@ -167,78 +154,9 @@ const queueStatusTitle = computed(() => {
   return t('settings.queue.empty')
 })
 
-const soundSaving = ref(false)
-const playSoundOnFinish = ref(s.userSettings.playSoundOnFinish !== false)
-
-const localeSaving = ref(false)
-const uiLocale = ref<UiLocalePreference>(
-  normalizeUiLocalePreference(s.userSettings.uiLocale) as UiLocalePreference
-)
-
-watch(
-  () => s.userSettings.uiLocale,
-  v => {
-    uiLocale.value = normalizeUiLocalePreference(v) as UiLocalePreference
-  }
-)
-
-const localeOptions: { value: UiLocalePreference; labelKey: string }[] = [
-  { value: 'system', labelKey: 'settings.languageSystem' },
-  { value: 'zh-CN', labelKey: 'settings.languageZhCN' },
-  { value: 'en', labelKey: 'settings.languageEn' }
-]
-
-async function onUiLocaleChange(next: UiLocalePreference) {
-  const prev = uiLocale.value
-  uiLocale.value = next
-  applyUiLocale(next)
-  localeSaving.value = true
-  try {
-    await s.saveUser({ uiLocale: next })
-    console.info('[settings] uiLocale=%s', next)
-  } catch (err) {
-    uiLocale.value = prev
-    applyUiLocale(prev)
-    console.error('[settings] failed to save uiLocale', err)
-  } finally {
-    localeSaving.value = false
-  }
-}
-
-let terminalEnvSaveTimer: ReturnType<typeof setTimeout> | null = null
-function onTerminalEnvRowChanged() {
-  if (terminalEnvSaveTimer) clearTimeout(terminalEnvSaveTimer)
-  terminalEnvSaveTimer = setTimeout(() => {
-    terminalEnvSaveTimer = null
-    saveTerminalEnvRows()
-  }, 300)
-}
-
 onUnmounted(() => {
   if (queuePollTimer) clearInterval(queuePollTimer)
-  if (terminalEnvSaveTimer) {
-    clearTimeout(terminalEnvSaveTimer)
-    saveTerminalEnvRows()
-  }
 })
-
-async function onPlaySoundToggle(checked: boolean) {
-  playSoundOnFinish.value = checked
-  soundSaving.value = true
-  try {
-    await s.saveUser({ playSoundOnFinish: checked })
-    console.info('[settings] playSoundOnFinish=%s', checked)
-    if (checked) {
-      primeTaskCompleteAudio()
-      void playTaskCompleteSound()
-    }
-  } catch (err) {
-    playSoundOnFinish.value = s.userSettings.playSoundOnFinish !== false
-    console.error('[settings] failed to save playSoundOnFinish', err)
-  } finally {
-    soundSaving.value = false
-  }
-}
 </script>
 
 <template>
@@ -248,29 +166,6 @@ async function onPlaySoundToggle(checked: boolean) {
       <div class="flex items-center gap-2 px-1 pt-2 pb-1">
         <h4 id="system-display-heading" class="text-[11px] font-semibold uppercase tracking-wider text-muted/80">{{ t('settings.display.heading') }}</h4>
         <div class="flex-1 h-px bg-border/60" />
-      </div>
-
-      <!-- Language -->
-      <div class="rounded-xl border border-border bg-[hsl(var(--card-elevated))] p-5 space-y-3">
-        <div class="flex items-center justify-between gap-4">
-          <div class="min-w-0">
-            <p class="text-sm font-medium text-foreground flex items-center gap-2">
-              <Languages class="w-4 h-4 text-accent" />{{ t('settings.language') }}
-            </p>
-            <p class="mt-1 text-sm text-muted">{{ t('settings.languageHint') }}</p>
-          </div>
-          <select
-            class="h-9 min-w-[8.5rem] shrink-0 rounded-lg border border-border bg-card px-3 text-sm text-foreground outline-none focus:border-accent/50 cursor-pointer disabled:opacity-50"
-            :value="uiLocale"
-            :disabled="localeSaving"
-            :aria-label="t('settings.language')"
-            @change="onUiLocaleChange(($event.target as HTMLSelectElement).value as UiLocalePreference)"
-          >
-            <option v-for="opt in localeOptions" :key="opt.value" :value="opt.value">
-              {{ t(opt.labelKey) }}
-            </option>
-          </select>
-        </div>
       </div>
 
       <!-- 工具调用 -->
@@ -337,35 +232,13 @@ async function onPlaySoundToggle(checked: boolean) {
               <div class="settings-toggle-track" />
             </label>
           </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 通知 -->
-    <section class="space-y-4" aria-labelledby="system-notify-heading">
-      <div class="flex items-center gap-2 px-1 pt-2 pb-1">
-        <h4 id="system-notify-heading" class="text-[11px] font-semibold uppercase tracking-wider text-muted/80">{{ t('settings.notify.heading') }}</h4>
-        <div class="flex-1 h-px bg-border/60" />
-      </div>
-
-      <div class="rounded-xl border border-border bg-[hsl(var(--card-elevated))] p-5 space-y-3">
-        <div class="flex items-center justify-between gap-4">
-          <div class="min-w-0">
-            <p class="text-sm font-medium text-foreground flex items-center gap-2">
-              <Volume2 class="w-4 h-4 text-accent" />{{ t('settings.notify.playSound') }}
-            </p>
-            <p class="mt-1 text-sm text-muted">{{ t('settings.notify.playSoundHint') }}</p>
+          <div class="flex items-center justify-between gap-3">
+            <h4 class="text-[12px] font-medium text-foreground">{{ t('settings.display.showTurnFileChanges') }}</h4>
+            <label class="relative inline-flex items-center cursor-pointer shrink-0">
+              <input v-model="showTurnFileChanges" type="checkbox" class="sr-only peer" />
+              <div class="settings-toggle-track" />
+            </label>
           </div>
-          <label class="relative inline-flex items-center cursor-pointer shrink-0">
-            <input
-              type="checkbox"
-              class="sr-only peer"
-              :checked="playSoundOnFinish"
-              :disabled="soundSaving"
-              @change="onPlaySoundToggle(($event.target as HTMLInputElement).checked)"
-            />
-            <div class="settings-toggle-track" />
-          </label>
         </div>
       </div>
     </section>
@@ -527,94 +400,6 @@ async function onPlaySoundToggle(checked: boolean) {
                 {{ item.providerName }} / {{ item.model }}
               </option>
             </select>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 运行环境 -->
-    <section class="space-y-4" aria-labelledby="system-runtime-heading">
-      <div class="flex items-center gap-2 px-1 pt-2 pb-1">
-        <h4 id="system-runtime-heading" class="text-[11px] font-semibold uppercase tracking-wider text-muted/80">{{ t('settings.runtime.heading') }}</h4>
-        <div class="flex-1 h-px bg-border/60" />
-      </div>
-
-      <div class="rounded-xl border border-border bg-[hsl(var(--card-elevated))] p-5 space-y-3">
-        <div class="flex items-center justify-between gap-2">
-          <h4 class="text-sm font-medium text-foreground flex items-center gap-2">
-            <Film class="w-4 h-4 text-accent" />{{ t('settings.runtime.mediaUnderstanding') }}
-          </h4>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-accent/10 text-[11px] font-medium text-accent hover:bg-accent/20 cursor-pointer transition-colors shrink-0"
-            @click="mediaDepsModalOpen = true"
-          >
-            {{ t('settings.runtime.manage') }}
-            <ChevronRight class="w-3 h-3" />
-          </button>
-        </div>
-        <div class="flex items-center gap-2 rounded-lg border border-border bg-card/50 px-3 py-2.5">
-          <span
-            class="h-2 w-2 rounded-full shrink-0"
-            :class="mediaDeps?.status === 'ready' ? 'bg-success' : 'bg-warning'"
-            aria-hidden="true"
-          />
-          <span class="text-[12px] text-foreground">{{ ffmpegStatusLabel }}</span>
-          <span class="ml-auto text-[11px] text-muted">ffmpeg / ffprobe</span>
-        </div>
-      </div>
-
-      <div class="rounded-xl border border-border bg-[hsl(var(--card-elevated))] p-5 space-y-3">
-        <div class="flex items-center justify-between gap-2">
-          <h4 class="text-sm font-medium text-foreground flex items-center gap-2">
-            <Terminal class="w-4 h-4 text-accent" />{{ t('settings.runtime.terminalEnv') }}
-          </h4>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-accent/10 text-[11px] font-medium text-accent hover:bg-accent/20 cursor-pointer transition-colors shrink-0"
-            @click="addTerminalEnvRow(); onTerminalEnvRowChanged()"
-          >
-            {{ t('settings.runtime.add') }}
-            <Plus class="w-3 h-3" />
-          </button>
-        </div>
-        <p class="text-[11px] text-muted">{{ t('settings.runtime.terminalEnvHint') }}</p>
-
-        <div v-if="terminalEnvRows.length === 0" class="rounded-lg border border-dashed border-border bg-card/40 px-3 py-4 text-center text-[11px] text-muted">
-          {{ t('settings.runtime.terminalEnvEmpty') }}
-        </div>
-
-        <div v-else class="space-y-2">
-          <div
-            v-for="row in terminalEnvRows"
-            :key="row.id"
-            class="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-2 items-center"
-          >
-            <input
-              v-model="row.key"
-              type="text"
-              spellcheck="false"
-              :placeholder="t('settings.keyAPITOKEN_105c40')"
-              class="h-8 px-2.5 rounded-lg bg-card border border-border text-[12px] text-foreground font-mono outline-none focus:border-accent/50 transition-colors min-w-0"
-              @input="onTerminalEnvRowChanged"
-            />
-            <input
-              v-model="row.value"
-              type="text"
-              spellcheck="false"
-              placeholder="VALUE"
-              class="h-8 px-2.5 rounded-lg bg-card border border-border text-[12px] text-foreground font-mono outline-none focus:border-accent/50 transition-colors min-w-0"
-              @input="onTerminalEnvRowChanged"
-            />
-            <button
-              type="button"
-              class="p-1.5 rounded-lg text-muted hover:text-destructive hover:bg-destructive/10 cursor-pointer transition-colors shrink-0"
-              :title="t('settings.runtime.deleteEnv', { key: row.key || t('settings.runtime.envVarFallback') })"
-              :aria-label="t('settings.runtime.deleteEnvAria')"
-              @click="removeTerminalEnvRow(row.id); onTerminalEnvRowChanged()"
-            >
-              <X class="w-3.5 h-3.5" />
-            </button>
           </div>
         </div>
       </div>
@@ -1105,66 +890,6 @@ async function onPlaySoundToggle(checked: boolean) {
             <p v-else-if="!queueSnapshot && !queueLoading" class="text-[11px] text-muted text-center py-4">
               {{ t('settings.queue.unavailable') }}
             </p>
-          </div>
-        </div>
-      </div>
-    </Teleport>
-
-    <!-- ffmpeg modal -->
-    <Teleport to="body">
-      <div
-        v-if="mediaDepsModalOpen"
-        class="pointer-events-auto fixed inset-0 z-[10001] flex items-center justify-center bg-foreground/32 p-4"
-        role="presentation"
-        @click.self="mediaDepsModalOpen = false"
-      >
-        <div class="w-full max-w-md rounded-xl border border-border bg-card shadow-2xl p-5 space-y-4" @click.stop>
-          <div class="flex items-start justify-between gap-2">
-            <div class="min-w-0">
-              <h4 class="text-sm font-semibold text-foreground">{{ t('settings.ffmpeg.modalTitle') }}</h4>
-              <p class="mt-0.5 text-[11px] text-muted">{{ t('settings.ffmpeg.modalHint') }}</p>
-            </div>
-            <button
-              type="button"
-              class="p-1.5 rounded-lg hover:bg-hover text-muted cursor-pointer transition-colors shrink-0"
-              :aria-label="t('common.close')"
-              @click="mediaDepsModalOpen = false"
-            >
-              <X class="w-4 h-4" />
-            </button>
-          </div>
-          <div class="rounded-lg border border-border bg-card/50 px-3 py-2.5 space-y-1">
-            <p class="text-[12px] font-medium text-foreground">ffmpeg / ffprobe</p>
-            <p class="text-[11px] text-muted">{{ t('settings.ffmpeg.needInstall') }}</p>
-            <p
-              class="text-[11px] mt-1"
-              :class="mediaDeps?.status === 'ready' ? 'text-success' : 'text-warning'"
-            >
-              {{ ffmpegStatusLabel }}
-            </p>
-            <p v-if="ffmpegStatusDetail" class="text-[10px] text-muted mt-0.5 break-all">
-              {{ ffmpegStatusDetail }}
-            </p>
-            <p v-if="mediaDeps?.status === 'ready'" class="text-[10px] text-muted mt-0.5">
-              {{ t('settings.ffmpeg.frameFailNote') }}
-            </p>
-          </div>
-          <div class="flex items-center justify-end gap-2">
-            <button
-              type="button"
-              class="h-8 px-3 rounded-lg border border-border text-xs text-foreground hover:bg-muted/50 cursor-pointer transition-colors"
-              @click="refreshMediaDeps()"
-            >
-              {{ t('settings.ffmpeg.redetect') }}
-            </button>
-            <button
-              v-if="ffmpegNeedsInstall"
-              type="button"
-              class="h-8 px-3 rounded-lg bg-accent text-accent-foreground text-xs hover:opacity-90 cursor-pointer transition-colors"
-              @click="askAssistantInstallFfmpeg()"
-            >
-              {{ t('settings.ffmpeg.askInstall') }}
-            </button>
           </div>
         </div>
       </div>

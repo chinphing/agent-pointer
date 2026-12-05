@@ -23,7 +23,7 @@ import { usePlatformAuthStore } from '../../stores/platformAuth'
 import { resolveBrandIcon } from '../../lib/webBranding'
 import { usePlatformBalance } from '../../composables/usePlatformBalance'
 import { useAppUpdater } from '../../composables/useAppUpdater'
-import { useIsAppAdmin } from '../../composables/useAppAdmin'
+import { useCanOpenSettings } from '../../composables/useAppAdmin'
 import { openPlatformBillingPage } from '../../lib/platformUrls'
 import PlatformLoginActions from '../auth/PlatformLoginActions.vue'
 
@@ -36,7 +36,7 @@ const emit = defineEmits<{
 const s = useSettingsStore()
 const platformAuth = usePlatformAuthStore()
 const brandIcon = resolveBrandIcon()
-const isAppAdmin = useIsAppAdmin()
+const canOpenSettings = useCanOpenSettings()
 
 const updater = useAppUpdater()
 const {
@@ -272,13 +272,13 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <!-- 设置（仅管理员） -->
+        <!-- 设置（已登录或管理员） -->
         <button
-          v-if="isAppAdmin"
+          v-if="canOpenSettings"
           type="button"
           role="menuitem"
           class="w-full flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] text-foreground hover:bg-hover transition-colors cursor-pointer"
-          @click="menuOpen = false; emit('open-settings', 'assistant')"
+          @click="menuOpen = false; emit('open-settings', 'preferences')"
         >
           <Settings class="h-[18px] w-[18px] shrink-0 text-muted" aria-hidden="true" />
           <span class="flex-1">{{ t('common.settings') }}</span>

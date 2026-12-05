@@ -36,6 +36,8 @@ pub struct PlanToolBatchInput<'a> {
     pub batch: &'a [ToolCall],
     pub parsed_args: &'a [Value],
     pub tool_ids: &'a [String],
+    /// 冲突键解析要会话环境：由调用方（工具分发入口）构造一次。
+    pub ctx: &'a crate::session_ctx::SessionCtx,
     pub workspace_root: &'a str,
     pub conversation_id: &'a str,
     pub force_serial: bool,
@@ -152,6 +154,7 @@ pub fn plan_tool_batch(input: PlanToolBatchInput<'_>) -> ToolBatchPlan {
         }
 
         let keys = conflict_keys_for_invocation(
+            input.ctx,
             tool_id,
             &input.parsed_args[i],
             input.workspace_root,
@@ -204,6 +207,7 @@ pub fn plan_tool_batch(input: PlanToolBatchInput<'_>) -> ToolBatchPlan {
 
 fn wave_keys(input: &PlanToolBatchInput<'_>, index: usize) -> HashSet<String> {
     conflict_keys_for_invocation(
+        input.ctx,
         &input.tool_ids[index],
         &input.parsed_args[index],
         input.workspace_root,
@@ -280,8 +284,17 @@ mod tests {
         r
     }
 
+    /// 冲突键解析要显式 ctx（分发点构造一次）：测试按同一契约构造。
+    fn test_ctx(root: &str) -> crate::session_ctx::SessionCtx {
+        let dir = std::path::PathBuf::from(if root.is_empty() { "." } else { root });
+        let session = crate::env::SessionEnv::open_roots("test", &dir, &dir, &dir)
+            .expect("test session");
+        crate::session_ctx::SessionCtx::new(session.environment(), "test", "c1", dir)
+    }
+
     #[test]
     fn plan_parallel_different_files() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let dir = tempdir().unwrap();
         let root = dir.path().to_string_lossy().into_owned();
         std::fs::write(dir.path().join("a.txt"), "a").unwrap();
@@ -298,6 +311,7 @@ mod tests {
             batch: &batch,
             parsed_args: &parsed,
             tool_ids: &ids,
+            ctx: &test_ctx(&root),
             workspace_root: &root,
             conversation_id: "c1",
             force_serial: false,
@@ -312,6 +326,7 @@ mod tests {
 
     #[test]
     fn plan_serial_same_file_write_edit() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let dir = tempdir().unwrap();
         let root = dir.path().to_string_lossy().into_owned();
         std::fs::write(dir.path().join("a.txt"), "a").unwrap();
@@ -331,6 +346,7 @@ mod tests {
             batch: &batch,
             parsed_args: &parsed,
             tool_ids: &ids,
+            ctx: &test_ctx(&root),
             workspace_root: &root,
             conversation_id: "c1",
             force_serial: false,
@@ -342,6 +358,7 @@ mod tests {
 
     #[test]
     fn plan_force_serial_computer() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let reg = reg_with_file_tools();
         let batch = vec![tc("1", "file_read"), tc("2", "file_read")];
         let parsed = vec![
@@ -354,6 +371,7 @@ mod tests {
             batch: &batch,
             parsed_args: &parsed,
             tool_ids: &ids,
+            ctx: &test_ctx("."),
             workspace_root: ".",
             conversation_id: "c1",
             force_serial: true,
@@ -364,6 +382,7 @@ mod tests {
 
     #[test]
     fn plan_parallel_multiple_media_understand() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let reg = reg_with_file_tools();
         let batch = vec![tc("1", "media_understand"), tc("2", "media_understand")];
         let parsed = vec![
@@ -376,6 +395,7 @@ mod tests {
             batch: &batch,
             parsed_args: &parsed,
             tool_ids: &ids,
+            ctx: &test_ctx("."),
             workspace_root: ".",
             conversation_id: "c1",
             force_serial: false,
@@ -407,6 +427,7 @@ mod tests {
             batch: &batch,
             parsed_args: &parsed,
             tool_ids: &ids,
+            ctx: &test_ctx("."),
             workspace_root: ".",
             conversation_id: "c1",
             force_serial,
@@ -416,6 +437,7 @@ mod tests {
 
     #[test]
     fn plan_groups_consecutive_self_forks_in_dedicated_wave() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["self", "self"], false, 8);
 
         assert!(matches!(
@@ -426,6 +448,7 @@ mod tests {
 
     #[test]
     fn plan_keeps_all_consecutive_self_forks_in_one_wave_above_runtime_limit() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["self", "self", "self"], false, 2);
 
         assert!(matches!(
@@ -436,6 +459,7 @@ mod tests {
 
     #[test]
     fn plan_groups_self_and_explore_in_one_parallel_wave() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["self", "explore"], false, 8);
 
         assert!(matches!(
@@ -446,6 +470,7 @@ mod tests {
 
     #[test]
     fn plan_groups_consecutive_explore_in_parallel_wave() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["explore", "explore"], false, 8);
 
         assert!(matches!(
@@ -456,6 +481,7 @@ mod tests {
 
     #[test]
     fn plan_keeps_explore_and_writer_subagents_on_serial_boundaries() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["explore", "coder"], false, 8);
 
         assert!(matches!(
@@ -467,6 +493,7 @@ mod tests {
 
     #[test]
     fn plan_keeps_writer_registered_subagents_serial() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["coder", "coder"], false, 8);
 
         assert!(plan
@@ -477,6 +504,7 @@ mod tests {
 
     #[test]
     fn plan_keeps_self_and_computer_on_serial_boundaries() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["self", "computer"], false, 8);
 
         assert!(matches!(
@@ -488,6 +516,7 @@ mod tests {
 
     #[test]
     fn plan_force_serial_keeps_self_forks_serial() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let plan = plan_subagents(&["self", "self"], true, 8);
 
         assert!(plan

@@ -2,18 +2,19 @@
 
 use crate::chat_service::StreamTx;
 use crate::media::audio::{prepare_audio_bytes_for_asr_cached, AudioStorageContext};
+use crate::media::exec::MediaInput;
 use crate::media::jpeg_vision::prepare_jpeg_for_vision;
 use crate::media::manifest::{attachment_local_abs_path, attachment_ref_uri};
 use crate::media::store::{conversation_media_abs_to_rel, parse_conversation_media_ids};
 use crate::media::token::MediaTokenContext;
 use crate::media::{
-    conversation_user_attachments, describe_image_with_model, describe_images_with_model,
-    describe_pdf_pages_with_model, describe_video_with_model, download_video_from_url,
-    extract_video_frame_base64s_with_range, ffmpeg_available, find_attachment_by_id,
-    find_attachment_by_media_ref, format_image_dir_scope_notice, format_multi_refs_scope_notice,
-    format_pdf_scope_notice, format_video_scope_notice, is_video_file_name,
-    list_image_files_in_dir, prepare_video_bytes_for_range, probe_video_duration,
-    read_media_ref_bytes, resolve_media_ref, transcribe_audio_with_model,
+    clip_video_for_range, conversation_user_attachments, describe_image_with_model,
+    describe_images_with_model, describe_pdf_pages_with_model, describe_video_with_model,
+    download_video_from_url, extract_video_frames_with_range, ffmpeg_available,
+    find_attachment_by_id, find_attachment_by_media_ref, format_image_dir_scope_notice,
+    format_multi_refs_scope_notice, format_pdf_scope_notice, format_video_scope_notice,
+    is_video_file_name, list_image_files_in_dir, probe_video_duration_at, read_media_ref_bytes,
+    resolve_media_ref, transcribe_audio_with_model,
 };
 use crate::mode_llm::resolve_media_understanding_model;
 use crate::models::ModelSettings;
@@ -26,7 +27,10 @@ use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde_json::Value;
 use std::path::Path;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+use crate::env::Environment;
 
 pub struct MediaUnderstandDispatchContext<'a> {
     pub settings: &'a ModelSettings,
@@ -37,6 +41,34 @@ pub struct MediaUnderstandDispatchContext<'a> {
     pub stream: StreamTx,
     pub message_id: String,
     pub tool_call_id: String,
+    /// 显式会话上下文；`None` 时走 `session_ctx` 的过渡期解析（见 [`media_env`]）。
+    pub session: Option<&'a crate::session_ctx::SessionCtx>,
+}
+
+/// 本次工具调用绑定的执行环境。
+///
+/// 工具分派点（`agent_tool_pass::dispatch`）在调用前已按会话重放过环境绑定
+/// （`session_env::bind_cached`），所以线程上一定有——这里**不兜底**：
+/// 拿不到就报错，宁可不跑，也不在宿主上处理沙箱里的媒体。
+fn session_path_is_dir(env: &dyn Environment, path: &std::path::Path) -> Result<bool> {
+    let meta = env
+        .metadata(path)
+        .with_context(|| format!("stat media path {}", path.display()))?;
+    Ok(meta.is_dir)
+}
+
+/// 本次工具调用的执行环境。
+///
+/// 分发点（`ToolRegistry::invoke`）已经构造过 `SessionCtx`；`None` 只出现在
+/// chat_service 的异步媒体分派路径上（那条链还没有 ctx）。这里**不回落宿主**：
+/// 拿不到就报错，宁可不跑，也不在宿主上处理沙箱里的媒体。
+fn media_env(ctx: Option<&crate::session_ctx::SessionCtx>) -> Result<Arc<dyn Environment>> {
+    ctx.map(|ctx| ctx.io_arc()).ok_or_else(|| {
+        anyhow!(
+            "media_understand requires a bound execution environment; none on this thread \
+             (refusing to guess — media files may live inside the sandbox)"
+        )
+    })
 }
 
 fn resolve_api_key(settings: &ModelSettings) -> Result<String> {
@@ -137,6 +169,12 @@ fn mode_name_hints(conversation_id: &str, inputs: &[MediaRefInput]) -> Result<Ve
     Ok(hints)
 }
 
+/// True for a lone file name (no path separators / URI scheme), as models often emit.
+fn is_bare_media_file_name(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty() && !t.contains('/') && !t.contains('\\') && !t.contains(':')
+}
+
 fn resolve_ref_inputs(conversation_id: &str, args: &Value, mode: &str) -> Result<Vec<String>> {
     let inputs = validate_ref_inputs_for_mode(parse_ref_inputs_loose(args)?, mode)?;
     inputs
@@ -154,10 +192,27 @@ fn resolve_ref_inputs(conversation_id: &str, args: &Value, mode: &str) -> Result
                 })
             }
             MediaRefInput::Ref(raw) => {
-                if resolve_media_ref(&raw).is_ok()
-                    || find_attachment_by_media_ref(conversation_id, &raw)?.is_some()
-                {
+                // Models often pass a bare file name. Remap attachments first so
+                // we do not probe `resolve_media_ref` (and warn) on expected misses.
+                if is_bare_media_file_name(&raw) {
+                    if let Some(att) =
+                        find_attachment_by_media_ref(conversation_id, &raw)?
+                    {
+                        return attachment_media_ref(&att).ok_or_else(|| {
+                            anyhow!(
+                                "media ref {raw} matched an attachment without a storage path"
+                            )
+                        });
+                    }
+                }
+                if resolve_media_ref(&raw).is_ok() {
                     Ok(raw)
+                } else if let Some(att) =
+                    find_attachment_by_media_ref(conversation_id, &raw)?
+                {
+                    attachment_media_ref(&att).ok_or_else(|| {
+                        anyhow!("media ref {raw} matched an attachment without a storage path")
+                    })
                 } else {
                     Err(anyhow!(
                         "media ref not found: {raw}{}",
@@ -226,6 +281,7 @@ async fn understand_image_file(
 }
 
 async fn understand_image_directory(
+    env: &Arc<dyn Environment>,
     settings: &ModelSettings,
     api_key: &str,
     dir: &Path,
@@ -234,7 +290,7 @@ async fn understand_image_directory(
     token_ctx: &MediaTokenContext,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    let files = list_image_files_in_dir(dir).context("list images in directory")?;
+    let files = list_image_files_in_dir(env.as_ref(), dir).context("list images in directory")?;
     let total = files.len();
     let range = parse_image_dir_range(args, total)?;
     let notice = format_image_dir_scope_notice(&range, total, &dir.display().to_string());
@@ -251,8 +307,9 @@ async fn understand_image_directory(
             .and_then(|n| n.to_str())
             .unwrap_or("image")
             .to_string();
-        let bytes =
-            std::fs::read(&path).with_context(|| format!("read image {}", path.display()))?;
+        let bytes = env
+            .read_file(&path)
+            .with_context(|| format!("read image {}", path.display()))?;
         let (prepared, _mime) = maybe_downscale_image_jpeg(&bytes, &file_name)?;
         images_base64.push(base64::engine::general_purpose::STANDARD.encode(&prepared));
         labels.push(file_name);
@@ -282,6 +339,7 @@ async fn understand_image_directory(
 }
 
 async fn understand_image_refs(
+    env: &Arc<dyn Environment>,
     settings: &ModelSettings,
     api_key: &str,
     refs: &[String],
@@ -296,7 +354,7 @@ async fn understand_image_refs(
         let media_ref = &refs[0];
         let path = resolve_media_ref(media_ref)
             .with_context(|| format!("resolve media ref {media_ref}"))?;
-        if path.is_dir() {
+        if session_path_is_dir(env.as_ref(), &path)? {
             anyhow::bail!(
                 "image ref is a directory; pass refs with one directory path and use pageStart/pageEnd"
             );
@@ -319,7 +377,7 @@ async fn understand_image_refs(
     for media_ref in refs {
         let path = resolve_media_ref(media_ref)
             .with_context(|| format!("resolve media ref {media_ref}"))?;
-        if path.is_dir() {
+        if session_path_is_dir(env.as_ref(), &path)? {
             anyhow::bail!(
                 "refs entry {media_ref} is a directory; pass one directory path in refs with pageStart/pageEnd"
             );
@@ -354,6 +412,7 @@ async fn understand_image_refs(
 }
 
 async fn understand_audio(
+    env: &Arc<dyn Environment>,
     settings: &ModelSettings,
     api_key: &str,
     path: &Path,
@@ -374,7 +433,7 @@ async fn understand_audio(
         }
     });
     let prepared =
-        prepare_audio_bytes_for_asr_cached(&bytes, &mime, file_name, storage_ctx.as_ref())
+        prepare_audio_bytes_for_asr_cached(env, &bytes, &mime, file_name, storage_ctx.as_ref())
             .context("prepare audio for ASR")?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&prepared.bytes);
     let audio_model = resolve_media_understanding_model(settings, "audio");
@@ -392,10 +451,16 @@ async fn understand_audio(
     .await
 }
 
+/// 单次整段读入的上限：超过就只传路径，交给环境内处理（设计文档 §7.2）。
+const MEDIA_INLINE_READ_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// 音频要整段送 ASR，上限放宽（IM 入站 30 MB + 转码余量）。
+const AUDIO_INLINE_READ_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
 async fn understand_video(
+    env: &Arc<dyn Environment>,
     settings: &ModelSettings,
     api_key: &str,
-    bytes: Option<&[u8]>,
+    source: Option<&MediaInput>,
     remote_url: Option<&str>,
     file_name: &str,
     goal: &str,
@@ -404,8 +469,8 @@ async fn understand_video(
     cancel: &CancellationToken,
 ) -> Result<String> {
     let video_model = resolve_media_understanding_model(settings, "video");
-    let duration = if let Some(b) = bytes {
-        probe_video_duration(b, file_name).context("probe video duration")?
+    let duration = if let Some(input) = source {
+        probe_video_duration_at(env, input).context("probe video duration")?
     } else {
         3600.0
     };
@@ -414,57 +479,75 @@ async fn understand_video(
         format_video_scope_notice(&range, duration, frame_count, native, native_via_oss)
     };
 
-    if let Some(url) = remote_url.filter(|s| !s.trim().is_empty()) {
-        log::info!("media_understand video {file_name}: native video_url via OSS remoteUrl");
-        match crate::media::dashscope_video::understand_video_dashscope_url(
-            settings,
-            &video_model,
-            api_key,
-            url,
-            bytes.map(|b| b.len()).unwrap_or(0),
-            "OSS attachment",
-            goal,
-            range.frames_per_second,
-            token_ctx,
-            cancel,
-        )
-        .await
-        {
-            Ok(Some(text)) => {
-                return Ok(prepend_scope_notice(&text, &scope_notice(true, true, 0)));
-            }
-            Ok(None) => {
-                log::info!(
-                    "media_understand video {file_name}: DashScope OSS URL unavailable; fallback"
-                );
-            }
-            Err(e) => {
-                log::warn!(
-                    "media_understand video {file_name}: OSS URL native failed ({e:#}); fallback"
-                );
+    // 小视频走原生 video_url（Base64 data URL）：模型自己按 fps 看全片，不抽帧、质量最好。
+    // 超过 Base64 上限时 `understand_video_dashscope` 返回 Ok(None)，自然落到抽帧路径。
+    if let Some(input) = source {
+        let mime = crate::media::video::video_mime_from_file_name(file_name);
+        let raw_limit = crate::media::video::max_raw_bytes_for_native_video_api(mime) as u64;
+        let size = input.len_bytes(env).unwrap_or(u64::MAX);
+        if size > raw_limit {
+            log::info!(
+                "media_understand video {file_name}: {size} 字节超过原生上限 {raw_limit}，直接抽帧"
+            );
+        } else {
+            let bytes = input.read(env).context("read video for native data url")?;
+            match crate::media::dashscope_video::understand_video_dashscope(
+                settings,
+                &video_model,
+                api_key,
+                &bytes,
+                mime,
+                goal,
+                range.frames_per_second,
+                token_ctx,
+                cancel,
+            )
+            .await
+            {
+                Ok(Some(text)) => {
+                    return Ok(prepend_scope_notice(&text, &scope_notice(true, false, 0)));
+                }
+                Ok(None) => {
+                    log::info!(
+                        "media_understand video {file_name}: 超过 Base64 上限或非 DashScope 兼容，改抽帧"
+                    );
+                }
+                Err(e) => {
+                    log::warn!(
+                        "media_understand video {file_name}: 原生 video_url 失败 ({e:#})；改抽帧"
+                    );
+                }
             }
         }
     }
 
-    let bytes = if let Some(b) = bytes {
-        b.to_vec()
+    // 大文件只传路径：不把整片搬进宿主内存（设计文档 §7.2）。
+    let downloaded;
+    let input: &MediaInput = if let Some(input) = source {
+        input
     } else if let Some(url) = remote_url {
-        download_video_from_url(url, cancel)
-            .await
-            .context("download video from remoteUrl")?
+        downloaded = MediaInput::from_bytes(
+            env,
+            &download_video_from_url(url, cancel)
+                .await
+                .context("download video from remoteUrl")?,
+            ".mp4",
+        )?;
+        &downloaded
     } else {
-        anyhow::bail!("video requires remoteUrl or local file bytes");
+        anyhow::bail!("video requires remoteUrl or a readable file path");
     };
 
-    let clip_bytes = prepare_video_bytes_for_range(&bytes, file_name, &range, duration)
+    let clipped = clip_video_for_range(env, input, file_name, &range, duration)
         .context("prepare video clip")?;
+    let frames_input = clipped.as_ref().unwrap_or(input);
 
-    if !ffmpeg_available() {
+    if !ffmpeg_available(env) {
         anyhow::bail!(
-            "video understanding requires DashScope-compatible provider with OSS URL or ffmpeg"
+            "video understanding requires ffmpeg in the execution environment (no OSS fallback)"
         );
     }
-    let (frames, meta) = extract_video_frame_base64s_with_range(&clip_bytes, file_name, &range)
+    let (frames, meta) = extract_video_frames_with_range(env, frames_input, file_name, &range)
         .context("extract video frames")?;
     let body = describe_video_with_model(
         settings,
@@ -532,6 +615,9 @@ async fn understand_pdf(
 pub async fn dispatch_media_understand_async(
     ctx: MediaUnderstandDispatchContext<'_>,
 ) -> Result<(String, bool, Option<String>)> {
+    // 环境在进入异步体时就抓下来：之后可能在别的线程上被 poll，thread-local 绑定会丢，
+    // 所以一路显式往下传（Arc 跟得住线程迁移）。
+    let env = media_env(ctx.session)?;
     let loose_inputs = parse_ref_inputs_loose(&ctx.args)?;
     let name_hints = mode_name_hints(ctx.conversation_id, &loose_inputs)?;
     let mode = resolve_mode(&ctx.args, &name_hints)?;
@@ -554,10 +640,13 @@ pub async fn dispatch_media_understand_async(
                 "dispatch_media_understand_async mode=image refs={refs:?} goal={goal_preview}"
             );
             if refs.len() == 1 {
-                let path = resolve_media_ref(&refs[0])
+                let resolved = resolve_media_ref(&refs[0])
                     .with_context(|| format!("resolve media ref {}", refs[0]))?;
-                if path.is_dir() {
+                let path = crate::media::media_ref::session_env_path(env.as_ref(), &resolved)
+                    .unwrap_or(resolved);
+                if session_path_is_dir(env.as_ref(), &path)? {
                     understand_image_directory(
+                        &env,
                         ctx.settings,
                         &api_key,
                         &path,
@@ -569,6 +658,7 @@ pub async fn dispatch_media_understand_async(
                     .await?
                 } else {
                     understand_image_refs(
+                        &env,
                         ctx.settings,
                         &api_key,
                         &refs,
@@ -580,6 +670,7 @@ pub async fn dispatch_media_understand_async(
                 }
             } else {
                 understand_image_refs(
+                    &env,
                     ctx.settings,
                     &api_key,
                     &refs,
@@ -596,6 +687,7 @@ pub async fn dispatch_media_understand_async(
                 .next()
                 .ok_or_else(|| anyhow!("missing refs"))?;
             dispatch_single_ref_media(
+                &env,
                 ctx,
                 mode.as_str(),
                 &media_ref,
@@ -612,6 +704,7 @@ pub async fn dispatch_media_understand_async(
 }
 
 async fn dispatch_single_ref_media(
+    env: &Arc<dyn Environment>,
     ctx: MediaUnderstandDispatchContext<'_>,
     mode: &str,
     media_ref: &str,
@@ -637,25 +730,51 @@ async fn dispatch_single_ref_media(
                 .unwrap_or("attachment")
                 .to_string()
         });
-    let path = if mode == "video" && remote_url.is_some() {
+    let resolved = if mode == "video" && remote_url.is_some() {
         resolve_media_ref(media_ref).unwrap_or_else(|_| std::path::PathBuf::from(&file_name))
     } else {
         resolve_media_ref(media_ref).with_context(|| format!("resolve media ref {media_ref}"))?
     };
-    let bytes = if path.is_file() {
-        Some(
-            read_media_ref_bytes(media_ref)
-                .with_context(|| format!("read media bytes for {media_ref}"))?,
-        )
-    } else {
-        None
-    };
+    // resolve 可能给出宿主绝对路径；沙箱里 IO 必须用 guest（envd / docker exec）。
+    let path = crate::media::media_ref::session_env_path(env.as_ref(), &resolved)
+        .unwrap_or(resolved);
+    // 只接受普通文件：FIFO / 设备文件会让读取一直卡到超时（Codex 同款补丁）。
+    let mut source: Option<MediaInput> = None;
+    let mut bytes: Option<Vec<u8>> = None;
+    if env.exists(&path) {
+        let meta = env
+            .metadata(&path)
+            .with_context(|| format!("stat media ref {media_ref}"))?;
+        if !meta.is_file {
+            anyhow::bail!("{} 不是普通文件，无法作为媒体输入", path.display());
+        }
+        if meta.len <= MEDIA_INLINE_READ_MAX_BYTES {
+            bytes = Some(
+                env.read_file(&path)
+                    .with_context(|| format!("read media bytes for {media_ref}"))?,
+            );
+        } else {
+            log::info!(
+                "media_understand: {} 有 {} 字节，走路径模式（不读入宿主内存）",
+                path.display(),
+                meta.len
+            );
+        }
+        source = Some(MediaInput::existing(path.clone()));
+    }
 
     match mode {
         "audio" => {
-            let bytes = bytes
-                .as_deref()
-                .ok_or_else(|| anyhow!("audio ref must be a file"))?;
+            let owned;
+            let bytes = match bytes.as_deref() {
+                Some(b) => b,
+                None => {
+                    owned = env
+                        .read_file_capped(&path, AUDIO_INLINE_READ_MAX_BYTES)
+                        .with_context(|| format!("read audio bytes for {media_ref}"))?;
+                    &owned
+                }
+            };
             if attachment.as_ref().is_some_and(|a| a.kind == "video")
                 || is_video_file_name(&file_name)
             {
@@ -664,6 +783,7 @@ async fn dispatch_single_ref_media(
                 );
             }
             understand_audio(
+                env,
                 ctx.settings,
                 api_key,
                 &path,
@@ -676,13 +796,14 @@ async fn dispatch_single_ref_media(
             .await
         }
         "video" => {
-            if bytes.is_none() && remote_url.is_none() {
+            if source.is_none() && remote_url.is_none() {
                 anyhow::bail!("video ref has no local file or remoteUrl");
             }
             understand_video(
+                env,
                 ctx.settings,
                 api_key,
-                bytes.as_deref(),
+                source.as_ref(),
                 remote_url,
                 &file_name,
                 goal_block,
@@ -693,9 +814,16 @@ async fn dispatch_single_ref_media(
             .await
         }
         "pdf" => {
-            let bytes = bytes
-                .as_deref()
-                .ok_or_else(|| anyhow!("pdf ref must be a file"))?;
+            let owned;
+            let bytes = match bytes.as_deref() {
+                Some(b) => b,
+                None => {
+                    owned = env
+                        .read_file_capped(&path, MEDIA_INLINE_READ_MAX_BYTES)
+                        .with_context(|| format!("read pdf bytes for {media_ref}"))?;
+                    &owned
+                }
+            };
             understand_pdf(
                 ctx.settings,
                 api_key,

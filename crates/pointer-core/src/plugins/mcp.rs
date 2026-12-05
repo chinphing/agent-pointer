@@ -8,6 +8,7 @@
 //! `McpSessionManager::shutdown_plugin` 关闭进程。MCP 工具与 sidecar 工具
 //! 共用 `ToolRegistry` 注册与审批链路。
 
+use crate::env::{ChildHandle, SpawnOptions};
 use crate::plugins::manifest::McpServerDecl;
 use crate::plugins::registry::PluginRecord;
 use crate::tools::{ToolEntry, ToolHandler};
@@ -16,9 +17,10 @@ use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+#[cfg(test)]
+use std::io::Write;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,8 +52,10 @@ pub struct McpClient {
 enum Transport {
     /// stdio：本地子进程（插件自带 / 本机命令）。
     Stdio {
-        stdin: Mutex<ChildStdin>,
-        child: Arc<Mutex<Option<Child>>>,
+        /// 子进程句柄。当前由宿主 `host_env().spawn` 常驻；调用侧靠
+        /// `ensure_host_execution_allowed` 限制为 local 会话。目标是按会话经
+        /// `Environment::spawn` 起进程（设计文档 §3.3），尚未完成。
+        child: Arc<Mutex<Box<dyn ChildHandle>>>,
         /// 存活标记：读线程在 stdout EOF（进程退出）时置 false。
         alive: Arc<AtomicBool>,
     },
@@ -70,6 +74,12 @@ enum Transport {
     },
 }
 
+impl McpClient {
+    fn is_stdio(&self) -> bool {
+        matches!(self.transport, Transport::Stdio { .. })
+    }
+}
+
 impl Drop for McpClient {
     fn drop(&mut self) {
         self.kill_child();
@@ -77,14 +87,17 @@ impl Drop for McpClient {
 }
 
 impl McpClient {
-    /// 解析命令路径：绝对路径直接用；相对路径相对插件根目录。
-    fn resolve_command(plugin_dir: &Path, command: &str) -> Result<std::path::PathBuf> {
+    fn resolve_command(
+        env: &dyn crate::env::Environment,
+        plugin_dir: &Path,
+        command: &str,
+    ) -> Result<std::path::PathBuf> {
         let p = Path::new(command);
         if p.is_absolute() {
             return Ok(p.to_path_buf());
         }
         let candidate = plugin_dir.join(p);
-        if !candidate.exists() {
+        if !env.exists(&candidate) {
             return Err(anyhow!(
                 "插件 MCP server 命令不存在: {}（相对插件根目录 {plugin_dir:?}）",
                 command
@@ -93,11 +106,17 @@ impl McpClient {
         Ok(candidate)
     }
 
-    /// 启动 stdio MCP server 并完成握手；失败时清理子进程。
-    pub fn connect_stdio(
+    /// 在指定环境里启动 stdio MCP。插件加载用宿主环境；沙箱会话调用时用会话环境。
+    ///
+    /// `session_user_id`：`Some(uid)` = 用户作用域（插件 MCP），必须非空，
+    /// 空身份直接报错；`None` = 进程级全局 MCP（`pointer-server.toml`），没有
+    /// 用户可归属，按声明环境启动。由调用方显式选择，这里不猜身份。
+    pub fn connect_stdio_in(
         plugin_id: &str,
         plugin_dir: &Path,
         decl: &McpServerDecl,
+        env: &Arc<dyn crate::env::Environment>,
+        session_user_id: Option<&str>,
     ) -> Result<Arc<McpClient>> {
         if decl.transport != "stdio" {
             return Err(anyhow!(
@@ -106,38 +125,77 @@ impl McpClient {
                 decl.transport
             ));
         }
-        let command_path = Self::resolve_command(plugin_dir, &decl.command)?;
-        let mut child = Command::new(&command_path)
-            .args(&decl.args)
-            .envs(&decl.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| anyhow!("启动 MCP server 失败 ({}): {e}", command_path.display()))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("无法打开 MCP server stdin"))?;
+        let command_path = Self::resolve_command(env.as_ref(), plugin_dir, &decl.command)?;
+        let command_path =
+            if env.kind() == crate::env::EnvKind::Local || env.path_map().is_host_passthrough() {
+                command_path
+            } else {
+                env.path_map().to_agent(&command_path).map_err(|error| {
+                    anyhow!(
+                        "MCP 命令不在会话环境可见范围内（{}）：{error:#}",
+                        command_path.display()
+                    )
+                })?
+            };
+        let mut argv = vec![command_path.to_string_lossy().into_owned()];
+        argv.extend(decl.args.iter().cloned());
+        // 身份由调用方显式给出（工具上下文 / 回合快照 / 进程级 None）：
+        // 阻塞线程与后台任务上的 thread-local 是空的或残留的，不能读。
+        let uid = match session_user_id {
+            Some(uid) => {
+                let uid = uid.trim();
+                if uid.is_empty() {
+                    anyhow::bail!(
+                        "MCP server `{}` 缺少会话身份（session_user_id），拒绝启动",
+                        decl.name
+                    );
+                }
+                uid.to_string()
+            }
+            // 进程级全局 MCP：没有用户可归属，只按声明环境启动。
+            None => String::new(),
+        };
+        let mut process_env: Vec<(String, String)> = decl
+            .env
+            .iter()
+            .map(|(k, v)| {
+                let resolved = crate::secret_store::resolve_secret_placeholders(&uid, plugin_id, v)
+                    .unwrap_or_else(|e| {
+                        log::warn!("mcp: secret resolve failed for {k}: {e:#}");
+                        v.clone()
+                    });
+                (k.clone(), resolved)
+            })
+            .collect();
+        match crate::secret_store::plugin_process_env(&uid, plugin_id, plugin_dir, None) {
+            Ok(extra) => {
+                for (k, v) in extra {
+                    if !process_env.iter().any(|(ek, _)| ek == &k) {
+                        process_env.push((k, v));
+                    }
+                }
+            }
+            Err(e) => log::warn!("mcp: plugin process env unavailable: {e:#}"),
+        }
+        let opts = SpawnOptions {
+            cwd: None,
+            env: process_env,
+        };
+        let mut child = spawn_stdio_child(&command_path, &argv, opts, env)?;
         let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("无法打开 MCP server stdout"))?;
-
+            .reader()
+            .map_err(|e| anyhow!("无法读取 MCP server stdout: {e}"))?;
         let client = Arc::new(McpClient {
             plugin_id: plugin_id.to_string(),
             server_name: decl.name.clone(),
             next_id: AtomicU64::new(1),
             transport: Transport::Stdio {
-                stdin: Mutex::new(stdin),
-                child: Arc::new(Mutex::new(Some(child))),
+                child: Arc::new(Mutex::new(child)),
                 alive: Arc::new(AtomicBool::new(true)),
             },
             pending: Arc::new(Mutex::new(HashMap::new())),
         });
         client.spawn_reader(stdout);
-
-        // initialize 握手
         let init_result: Value = client
             .request(
                 "initialize",
@@ -156,9 +214,26 @@ impl McpClient {
                 decl.name
             );
         }
-        // notifications/initialized（无 id）
         client.notify("notifications/initialized", json!({}))?;
         Ok(client)
+    }
+
+    /// 在当前用户的会话环境里启动 stdio MCP。没有会话环境就返回错误。
+    pub fn connect_stdio(
+        plugin_id: &str,
+        plugin_dir: &Path,
+        decl: &McpServerDecl,
+    ) -> Result<Arc<McpClient>> {
+        let Some(session) = crate::env::current_session() else {
+            anyhow::bail!("MCP 缺少当前用户的执行环境");
+        };
+        if session.path_map().is_host_passthrough() {
+            anyhow::bail!("MCP 缺少当前用户的执行环境");
+        }
+        log::info!("mcp: spawn stdio in session {}", session.scope().id);
+        let uid = crate::session_user_env::current_identity()
+            .ok_or_else(|| anyhow!("MCP 缺少会话身份（session_user_id），拒绝启动"))?;
+        Self::connect_stdio_in(plugin_id, plugin_dir, decl, &session.environment(), Some(&uid))
     }
 
     /// 连接远程 MCP 服务（streamable HTTP，客户端场景）。
@@ -226,7 +301,7 @@ impl McpClient {
         Ok(mcp)
     }
 
-    fn spawn_reader(&self, stdout: ChildStdout) {
+    fn spawn_reader<R: std::io::Read + Send + 'static>(&self, stdout: R) {
         let Transport::Stdio { alive, .. } = &self.transport else {
             return;
         };
@@ -283,17 +358,17 @@ impl McpClient {
             "params": params,
         });
         match &self.transport {
-            Transport::Stdio { stdin, .. } => {
+            Transport::Stdio { child, .. } => {
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.pending.lock().insert(id, tx);
                 {
-                    let mut stdin = stdin.lock();
-                    serde_json::to_writer(&mut *stdin, &payload)
+                    let mut handle = child.lock();
+                    let mut frame = serde_json::to_vec(&payload)
                         .map_err(|e| anyhow!("写入 MCP 请求失败: {e}"))?;
-                    writeln!(stdin).map_err(|e| anyhow!("写入 MCP 请求换行失败: {e}"))?;
-                    stdin
-                        .flush()
-                        .map_err(|e| anyhow!("刷新 MCP stdin 失败: {e}"))?;
+                    frame.push(b'\n');
+                    handle
+                        .write_all(&frame)
+                        .map_err(|e| anyhow!("写入 MCP 请求失败: {e}"))?;
                 }
                 match rx.recv_timeout(timeout) {
                     Ok(v) => {
@@ -541,14 +616,14 @@ impl McpClient {
             "params": params,
         });
         match &self.transport {
-            Transport::Stdio { stdin, .. } => {
-                let mut stdin = stdin.lock();
-                serde_json::to_writer(&mut *stdin, &payload)
+            Transport::Stdio { child, .. } => {
+                let mut handle = child.lock();
+                let mut frame =
+                    serde_json::to_vec(&payload).map_err(|e| anyhow!("写入 MCP 通知失败: {e}"))?;
+                frame.push(b'\n');
+                handle
+                    .write_all(&frame)
                     .map_err(|e| anyhow!("写入 MCP 通知失败: {e}"))?;
-                writeln!(stdin).map_err(|e| anyhow!("写入 MCP 通知换行失败: {e}"))?;
-                stdin
-                    .flush()
-                    .map_err(|e| anyhow!("刷新 MCP stdin 失败: {e}"))?;
                 Ok(())
             }
             Transport::Http {
@@ -641,11 +716,8 @@ impl McpClient {
     fn kill_child(&self) {
         match &self.transport {
             Transport::Stdio { child, .. } => {
-                let mut guard = child.lock();
-                if let Some(mut child) = guard.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
+                let mut handle = child.lock();
+                let _ = handle.kill();
             }
             Transport::Http { alive, .. } => {
                 alive.store(false, Ordering::SeqCst);
@@ -660,14 +732,11 @@ impl McpClient {
                 if !alive.load(Ordering::SeqCst) {
                     return false;
                 }
-                let mut guard = child.lock();
-                let exited = match guard.as_mut() {
-                    Some(child) => match child.try_wait() {
-                        Ok(Some(_)) => true,
-                        Ok(None) => false,
-                        Err(_) => true,
-                    },
-                    None => true,
+                let mut handle = child.lock();
+                let exited = match handle.try_wait() {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    Err(_) => true,
                 };
                 if exited {
                     alive.store(false, Ordering::SeqCst);
@@ -891,6 +960,16 @@ fn activate_mcp_servers_with(
     for decl in decls {
         let client = if decl.transport == "http" {
             McpClient::connect_http(plugin_id, decl)
+        } else if plugin_id == GLOBAL_MCP_KEY {
+            log::info!("mcp: spawn global stdio server {}", decl.name);
+            // 全局 MCP 是进程级配置：没有用户可归属，显式传 None。
+            McpClient::connect_stdio_in(
+                plugin_id,
+                base_dir,
+                decl,
+                &crate::env::process_io(),
+                None,
+            )
         } else {
             McpClient::connect_stdio(plugin_id, base_dir, decl)
         };
@@ -898,7 +977,7 @@ fn activate_mcp_servers_with(
             Ok(client) => match client.list_tools() {
                 Ok(tool_infos) => {
                     for info in tool_infos {
-                        register_mcp_tool(tools, plugin_id, decl, &client, info);
+                        register_mcp_tool(tools, plugin_id, base_dir, decl, &client, info);
                     }
                     clients.push(client);
                 }
@@ -950,9 +1029,20 @@ fn sanitize_mcp_wire_name(server: &str, tool: &str) -> String {
     }
 }
 
+fn spawn_stdio_child(
+    command_path: &Path,
+    argv: &[String],
+    opts: SpawnOptions,
+    env: &Arc<dyn crate::env::Environment>,
+) -> Result<Box<dyn ChildHandle>> {
+    env.spawn(argv, opts)
+        .map_err(|e| anyhow!("启动 MCP server 失败 ({}): {e}", command_path.display()))
+}
+
 fn register_mcp_tool(
     tools: &crate::tools::ToolRegistry,
     plugin_id: &str,
+    plugin_dir: &Path,
     decl: &McpServerDecl,
     client: &Arc<McpClient>,
     info: McpToolInfo,
@@ -980,8 +1070,37 @@ fn register_mcp_tool(
     } else {
         tool_name.clone()
     };
-    let handler: ToolHandler =
-        Arc::new(move |args: Value| -> Result<String> { client.call_tool(&tool_name, args) });
+    let plugin_dir = plugin_dir.to_path_buf();
+    let session_decl = decl.clone();
+    let plugin_id_owned = plugin_id.to_string();
+    let stdio = client.is_stdio();
+    // 宿主上的 stdio 进程只给本地档位用。沙箱会话在自己的环境里另起一份，
+    // 不能借宿主进程执行命令。HTTP MCP 连的是远端服务，不经过宿主进程。
+    // 环境由工具分发点给出的 `&SessionCtx` 显式提供：这里不再查线程绑定，
+    // 也不按会话 id 兜底——拿到的就是这一次调用的环境。
+    let handler: ToolHandler = Arc::new(move |ctx, args: Value| -> Result<String> {
+        let cid = ctx.conversation_id().to_string();
+        let session_user_id = crate::tools::context::current_tool_context()
+            .map(|tc| tc.session_user_id().to_string())
+            .unwrap_or_else(|| ctx.user_id().to_string());
+        let env = ctx.io_arc();
+        // 环境必须属于这次调用的会话用户：身份为空时按宿主口径处理（与原行为一致）。
+        let suits = crate::env::session_env::env_matches_session_user(env.as_ref(), &session_user_id);
+        let sandbox = suits && !env.path_map().is_host_passthrough();
+        if sandbox && stdio {
+            log::info!(
+                "mcp: stdio call in session environment conversation={cid} server={} tool={tool_name}",
+                session_decl.name
+            );
+            let session =
+                McpClient::connect_stdio_in(&plugin_id_owned, &plugin_dir, &session_decl, &env, Some(&session_user_id))?;
+            return session.call_tool(&tool_name, args);
+        }
+        if stdio {
+            crate::env::ensure_host_execution_allowed(&cid, "MCP 工具调用")?;
+        }
+        client.call_tool(&tool_name, args)
+    });
 
     let mut entry = ToolEntry::new(entry_name, doc_source, "low", false, description, handler)
         .with_plugin_id(plugin_id.to_string());
@@ -994,6 +1113,8 @@ fn register_mcp_tool(
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use crate::plugins::manifest;
     use std::fs;
@@ -1029,6 +1150,10 @@ api_version = "v1"
 
     #[test]
     fn mcp_connect_list_and_call() {
+        // MCP server 脚本要在会话沙箱里真跑，沙箱不可用时跳过。
+        if crate::env::skip_test_without_sandbox("mcp_connect_list_and_call") {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let dir = write_mcp_plugin(root, "{}");
@@ -1060,6 +1185,11 @@ done
             headers: None,
         };
 
+        let _session = crate::env::EnvironmentGuard::enter(
+            crate::env::SessionEnv::open_roots("mcp-test", root, root, root).expect("session"),
+        );
+        // 会话身份同样是显式来源：插件 MCP 必须有归属用户。
+        let _user = crate::session_user_env::SessionUserIdGuard::enter("mcp-test".into());
         let client = McpClient::connect_stdio("com.example.mcp", &dir, &mcp_decl).expect("connect");
         let tools = client.list_tools().expect("list tools");
         assert_eq!(tools.len(), 1);
@@ -1486,7 +1616,13 @@ done
         );
 
         // 通过注册名调用 → 底层应调用原始工具名 query-docs
-        tools.invoke(name, json!({ "q": "tokio" })).expect("invoke");
+        tools
+            .invoke(
+                &crate::tools::context::ToolContext::local_default(),
+                name,
+                json!({ "q": "tokio" }),
+            )
+            .expect("invoke");
         std::thread::sleep(Duration::from_millis(300));
         let seen = seen.lock();
         let call = seen
@@ -1568,6 +1704,51 @@ done
             Some("sess-new"),
             "重连后应使用新会话 id"
         );
+        client.kill_child();
+    }
+
+    /// 用户作用域的 MCP 拿不到身份就直接拒绝；进程级全局 MCP（`None`）照旧启动。
+    #[test]
+    fn connect_stdio_in_rejects_empty_session_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = write_mcp_plugin(root, "{}");
+        write_server_script(
+            &dir,
+            "demo-mcp",
+            "#!/bin/bash\nwhile IFS= read -r line; do\n  if echo \"$line\" | grep -q '\"initialize\"'; then\n    echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"demo\",\"version\":\"1.0\"}}}'\n  elif echo \"$line\" | grep -q '\"tools/list\"'; then\n    echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}'\n  fi\ndone\n",
+        );
+        let mcp_decl = McpServerDecl {
+            name: "demo".into(),
+            transport: "stdio".into(),
+            command: "bin/demo-mcp".into(),
+            args: vec![],
+            env: HashMap::new(),
+            url: None,
+            headers: None,
+        };
+        let session = crate::env::SessionEnv::open_roots("mcp-test", root, root, root)
+            .expect("session");
+        let env = session.environment();
+
+        // 空身份：拒绝，不启进程。
+        let err = match McpClient::connect_stdio_in("com.example.mcp", &dir, &mcp_decl, &env, Some("  "))
+        {
+            Ok(_) => panic!("empty session user must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err:#}").contains("缺少会话身份"),
+            "unexpected error: {err:#}"
+        );
+
+        // 进程级全局 MCP 显式传 None：没有用户可归属，正常启动。
+        // 这一段要真起子进程（会话沙箱），沙箱不可用时跳过；上面的拒绝断言不依赖沙箱。
+        if crate::env::skip_test_without_sandbox("connect_stdio_in_rejects_empty_session_user") {
+            return;
+        }
+        let client = McpClient::connect_stdio_in(GLOBAL_MCP_KEY, &dir, &mcp_decl, &env, None)
+            .expect("global mcp connect");
         client.kill_child();
     }
 }

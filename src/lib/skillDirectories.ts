@@ -6,11 +6,11 @@ export interface SkillDirectoryCandidate {
 }
 
 /**
- * User skill directories (`~/.pointer/skills` / `~/.agents/skills`, i.e. anything
- * that is not a bundled `system` skill) that can be turned into a project.
+ * Editable user skill directories that can be turned into a project.
  *
- * Already-existing project roots are excluded so the candidate list stays focused
- * on directories that still need a project.
+ * Excludes system / org / external (non-mutable) skills and roots that already
+ * have a project. Sandbox deployments expose guest paths under
+ * `/home/pointer/.pointer/skills/user/...`.
  */
 export function userSkillDirectoryCandidates(
   skills: readonly SkillDef[],
@@ -26,7 +26,14 @@ export function userSkillDirectoryCandidates(
   const out: SkillDirectoryCandidate[] = []
   for (const skill of skills) {
     const path = skill.source?.trim()
-    if (!path || skill.provenance === 'system' || skill.provenance === 'org' || existingRoots.has(path)) {
+    if (
+      !path ||
+      skill.provenance === 'system' ||
+      skill.provenance === 'org' ||
+      skill.provenance === 'external' ||
+      skill.mutable === false ||
+      existingRoots.has(path)
+    ) {
       continue
     }
     out.push({ name: skill.name, path })

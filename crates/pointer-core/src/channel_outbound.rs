@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use anyhow::Result;
+
 use crate::agents::{AgentDef, AgentRegistry};
 use crate::session_sandbox::SessionSandbox;
 
@@ -148,27 +150,45 @@ pub fn is_im_conversation(conversation_id: &str) -> bool {
 
 /// Workspace root to pass into `run_chat` for an IM desktop session.
 ///
-/// Priority matches product docs: user-picked project folder → auto session sandbox.
-/// Ignores polluted non-sandbox paths left by the pre-fix inherit bug.
-pub fn resolve_im_run_workspace(stored_workspace: &str, workspace_user_set: bool) -> String {
+/// Priority matches product docs: user-picked project folder → auto default workspace.
+/// Ignores polluted non-scratch paths left by the pre-fix inherit bug.
+///
+/// `Err` when the legacy-sandbox check cannot resolve app data: an unknown
+/// answer must not be read as "not a scratch workspace" and dropped.
+pub fn resolve_im_run_workspace(
+    stored_workspace: &str,
+    workspace_user_set: bool,
+) -> Result<String> {
     let trimmed = stored_workspace.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     if workspace_user_set {
-        return trimmed.to_string();
+        return Ok(trimmed.to_string());
     }
-    if SessionSandbox::is_sandbox(Path::new(trimmed)).unwrap_or(false) {
-        return trimmed.to_string();
+    if SessionSandbox::is_sandbox(Path::new(trimmed))?
+        || crate::user_data_paths::looks_like_default_workspace_path(Path::new(trimmed))
+    {
+        return Ok(trimmed.to_string());
     }
     log::info!(
-        "resolve_im_run_workspace: ignoring stored non-user workspace {trimmed}; will use session sandbox"
+        "resolve_im_run_workspace: ignoring stored non-user workspace {trimmed}; will use default workspace"
     );
-    String::new()
+    Ok(String::new())
 }
 
 /// System-prompt block listing IM-only user commands (reset, agent switch).
 pub fn im_session_commands_block(registry: &AgentRegistry) -> String {
+    im_session_commands_block_for(registry, crate::i18n::current_ui_locale())
+}
+
+/// 同 [`im_session_commands_block`]，但界面语言由调用方给定。
+///
+/// 语言取自磁盘设置时，块里的代理名会在构建中途被别的写者换掉；测试需要固定语言。
+pub(crate) fn im_session_commands_block_for(
+    registry: &AgentRegistry,
+    locale: crate::i18n::UiLocale,
+) -> String {
     let mut lines = vec![
         "[IM Channel Session]".to_string(),
         "The user is chatting through an IM integration (Feishu, DingTalk, WeCom, or Weixin)."
@@ -185,7 +205,6 @@ pub fn im_session_commands_block(registry: &AgentRegistry) -> String {
         "Available agents:".to_string(),
     ];
 
-    let locale = crate::i18n::current_ui_locale();
     for def in im_visible_workers(registry) {
         let label = crate::agents::agent_display_label_for(&def, locale);
         lines.push(format!("- `{}` / `{}`", def.id, label));
@@ -198,7 +217,10 @@ pub fn im_session_commands_block(registry: &AgentRegistry) -> String {
             .to_string(),
     );
     lines.push(
-        "For attachments, end the reply with `MEDIA:<absolute-path>` (one file per line)."
+        "For attachments, end the reply with `MEDIA:<path>` (one file per line).".to_string(),
+    );
+    lines.push(
+        "The path must be inside this session: workspace, session home, or session data."
             .to_string(),
     );
     lines.push("There is no separate delivery tool — do not expect a desktop chat UI.".to_string());
@@ -258,14 +280,13 @@ mod tests {
 
     #[test]
     fn im_commands_block_lists_reset_and_visible_agents_only() {
-        // The block and the expected labels are both rendered with
-        // `current_ui_locale()`, which reads the app data dir from disk. Hold the
-        // data-dir lock so a concurrent test cannot swap that dir between the two
-        // reads (which flips the locale mid-test).
+        // 语言由测试显式传入：块与期望标签用同一份 locale。以前两边各自读磁盘上的
+        // uiLocale，并行测试换掉数据目录后两次读到的语言不同，断言就随机挂。
         let _data_dir_guard = crate::storage::test_app_data_dir_lock();
+        let locale = crate::i18n::UiLocale::ZhCn;
         let registry = crate::agents::AgentRegistry::new();
         crate::agents::register_builtin_agents(&registry);
-        let block = im_session_commands_block(&registry);
+        let block = im_session_commands_block_for(&registry, locale);
         assert!(block.contains("/new"));
         assert!(block.contains("新对话"));
         assert!(block.contains("final"));
@@ -273,7 +294,6 @@ mod tests {
         assert!(block.contains("general"));
         assert!(block.contains("coder"));
         assert!(block.contains("computer"));
-        let locale = crate::i18n::current_ui_locale();
         assert!(block.contains(&crate::i18n::t(locale, "agents.general")));
         assert!(block.contains(&crate::i18n::t(locale, "agents.coder")));
         assert!(block.contains(&crate::i18n::t(locale, "agents.computer")));
@@ -322,16 +342,55 @@ mod tests {
     #[test]
     fn resolve_im_run_workspace_honors_user_pick() {
         assert_eq!(
-            resolve_im_run_workspace("/tmp/my-project", true),
+            resolve_im_run_workspace("/tmp/my-project", true).unwrap(),
             "/tmp/my-project"
         );
     }
 
     #[test]
-    fn resolve_im_run_workspace_ignores_polluted_project_path() {
+    fn resolve_im_run_workspace_keeps_default_workspace() {
+        let _guard = crate::test_support::isolate_app_data_dir();
+        // New layout: the default project lives under the user's data tree.
+        let default_ws = crate::user_data_paths::default_workspace_host_path("portal:fanwei1", "")
+            .unwrap()
+            .display()
+            .to_string();
         assert_eq!(
-            resolve_im_run_workspace("/Users/dev/pointer-app", false),
+            resolve_im_run_workspace(&default_ws, false).unwrap(),
+            default_ws,
+            "default workspace must not be dropped as a non-user path"
+        );
+        // Legacy sandbox records still resolve (and are rewritten on the next run).
+        let legacy = crate::session_sandbox::SessionSandbox::default_path("", "portal:fanwei1")
+            .unwrap()
+            .display()
+            .to_string();
+        assert_eq!(resolve_im_run_workspace(&legacy, false).unwrap(), legacy);
+        // Anything else is not a scratch workspace.
+        assert_eq!(
+            resolve_im_run_workspace("/Users/alice/Desktop", false).unwrap(),
             ""
+        );
+    }
+
+    #[test]
+    fn resolve_im_run_workspace_ignores_polluted_project_path() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        assert_eq!(
+            resolve_im_run_workspace("/Users/dev/pointer-app", false).unwrap(),
+            ""
+        );
+    }
+
+    /// app data 不可用时，旧沙箱目录判定无从进行——不能当成「非临时目录」丢掉。
+    #[test]
+    fn resolve_im_run_workspace_reports_unavailable_app_data_instead_of_dropping() {
+        let _unavailable = crate::storage::TestAppDataUnavailable::set();
+        let error = resolve_im_run_workspace("/Users/alice/Desktop", false)
+            .expect_err("unavailable app data must be an error, not an empty workspace");
+        assert!(
+            format!("{error:#}").contains("无法获取数据目录"),
+            "unexpected error: {error:#}"
         );
     }
 }

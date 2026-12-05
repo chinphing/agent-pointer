@@ -18,6 +18,7 @@ import {
 } from '../lib/channels'
 import { isTauriRuntime } from '../lib/runtime'
 import { t } from '../i18n'
+import { writeClipboardText } from '../lib/clipboardText'
 import {
   normalizeConnectionMode,
   preferConnectionMode,
@@ -466,7 +467,7 @@ export function useChannelSettingsForm() {
     try {
       const url = await getChannelWebhookUrl(channel, accountId)
       webhookUrls.value[urlKey(channel, accountId)] = url
-      await navigator.clipboard.writeText(url)
+      if (!(await writeClipboardText(url))) error.value = t('common.copyFailed')
     } catch (e) {
       error.value = e instanceof Error ? e.message : String(e)
     }

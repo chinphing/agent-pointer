@@ -20,4 +20,8 @@ regexes = [
   '''MDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmY=''',
   '''ABEiM0RVZneImaq7zN3u/w==''',
   '''a409631f3b56ec7e1ad97c8f9f6117f5f4fea00a19551b1cf46cbb91881d00af''',
+  # 文档里的占位符示例（`Bearer replace-with-portal-api-token`、
+  # `secret = "replace-with-shared-hmac-secret"`）。`curl-auth-header` 规则会
+  # 整行命中，即使是占位符也会被报出来。只放行 `replace-with-…` 这一种命名。
+  '''replace-with-[a-z0-9-]+''',
 ]

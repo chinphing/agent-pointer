@@ -36,7 +36,7 @@ use std::sync::Arc;
 pub fn register_all(reg: &ToolRegistry) {
     const DOC_SOURCE: &str = "tools/prompts/web_search.md";
     let doc = include_str!("../prompts/web_search.md").trim();
-    let h: ToolHandler = Arc::new(|args| run_web_search_sync(args));
+    let h: ToolHandler = Arc::new(|_ctx, args| run_web_search_sync(args));
     reg.register(ToolEntry::new(
         "web_search",
         DOC_SOURCE,

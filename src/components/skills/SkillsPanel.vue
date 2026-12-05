@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Search, Wrench, Upload } from 'lucide-vue-next'
+import { Download, Loader2, Search, Wrench, Upload } from 'lucide-vue-next'
 import { useSkillsStore } from '../../stores/skills'
 import { listPlugins } from '../../lib/api'
-import type { SkillDef } from '../../types/chat'
+import type { AvailableOrgSkill, SkillDef } from '../../types/chat'
 
 const { t } = useI18n()
 
@@ -152,6 +152,46 @@ function toggleSkill(skill: SkillDef) {
   skills.toggleForAgent(currentAgentId.value, skill.id)
 }
 
+// ── 可启用（企业目录里有、还没下载）──
+
+/** 未下载的技能没有标签/工具名，只有目录元数据；按来源与搜索词过滤。 */
+const filteredAvailable = computed(() => {
+  if (sourceFilter.value !== 'all' && sourceFilter.value !== 'org') return []
+  const keyword = q.value.trim().toLowerCase()
+  return skills.available.filter(item => {
+    if (!keyword) return true
+    return (
+      item.name.toLowerCase().includes(keyword) ||
+      item.slug.toLowerCase().includes(keyword) ||
+      item.description.toLowerCase().includes(keyword)
+    )
+  })
+})
+
+function availableEnabled(item: AvailableOrgSkill): boolean {
+  return skills.availableEnabled(currentAgentId.value, item)
+}
+
+function availableBusy(item: AvailableOrgSkill): boolean {
+  return skills.isDownloading(item.id)
+}
+
+async function toggleAvailable(item: AvailableOrgSkill) {
+  if (availableBusy(item)) return
+  try {
+    await skills.setAvailableEnabled(currentAgentId.value, item, !availableEnabled(item))
+  } catch (err: unknown) {
+    importMessage.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+/** 目录里的 `sizeBytes` → 人类可读；未知（0）不显示。 */
+function formatSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return ''
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`
+}
+
 async function onImportFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
@@ -249,6 +289,62 @@ async function onImportFile(event: Event) {
           :placeholder="t('skills.searchPlaceholder')"
           class="flex-1 border-0 bg-transparent text-sm text-foreground outline-none placeholder:text-muted"
         />
+      </div>
+    </div>
+
+    <!-- 企业目录里还没下载的技能：勾选即下载并启用（已下载的在下方列表里）。 -->
+    <div v-if="filteredAvailable.length" class="rounded-2xl border border-border panel p-5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <p class="inline-flex items-center gap-1.5 text-sm font-semibold text-foreground">
+          <Download class="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+          {{ t('skills.availableTitle') }}
+          <span class="rounded-full bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent tabular-nums">
+            {{ filteredAvailable.length }}
+          </span>
+        </p>
+        <p class="text-xs text-muted">{{ t('skills.availableHint') }}</p>
+      </div>
+      <div class="mt-3 grid grid-cols-1 gap-3 xl:grid-cols-2">
+        <button
+          v-for="item in filteredAvailable"
+          :key="item.id"
+          type="button"
+          class="rounded-xl border p-4 text-left transition-all"
+          :class="[
+            availableBusy(item) ? 'cursor-wait' : 'cursor-pointer',
+            availableEnabled(item)
+              ? 'border-accent/30 bg-accent/5'
+              : 'border-dashed border-border bg-card hover:bg-hover'
+          ]"
+          :aria-busy="availableBusy(item)"
+          @click="toggleAvailable(item)"
+        >
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="truncate text-[15px] font-semibold text-foreground">{{ item.name }}</span>
+            <span class="shrink-0 rounded px-1.5 py-0.5 text-[10px] bg-accent/15 text-accent">
+              {{ t('skills.sourceOrg') }}
+            </span>
+            <span v-if="formatSize(item.sizeBytes)" class="shrink-0 text-[10px] text-muted tabular-nums">
+              {{ formatSize(item.sizeBytes) }}
+            </span>
+            <span
+              class="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px]"
+              :class="availableEnabled(item) ? 'bg-accent/15 text-accent' : 'bg-[hsl(var(--code-bg))] text-muted'"
+            >
+              <Loader2 v-if="availableBusy(item)" class="h-3 w-3 animate-spin" aria-hidden="true" />
+              {{
+                availableBusy(item)
+                  ? t('skills.downloading')
+                  : availableEnabled(item)
+                    ? t('skills.enabled')
+                    : t('skills.notDownloaded')
+              }}
+            </span>
+          </div>
+          <p class="mt-1.5 line-clamp-3 text-[12px] leading-5 text-muted">
+            {{ item.description || item.slug }}
+          </p>
+        </button>
       </div>
     </div>
 

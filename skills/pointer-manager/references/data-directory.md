@@ -23,12 +23,12 @@
 | `logs/` | 运行时日志目录 | 见下节 |
 | `logs/pointer_*.log` | 应用日志，按日轮转，保留约 7 个文件 | ✅ 可删旧文件腾空间 |
 | `logs/llm_prompts/{会话ID}/` | 调试分区开启「保存每轮对话请求」后的 LLM 请求落盘；按会话分子目录 | ✅ 可整目录清理 |
-| `computer-captures/` | 电脑操控调试截图；**仅调试分区开启「保存截图到本地」时**才会写入 | ✅ 可删；启动时自动清理 7 天前 |
+| `computer-captures/` | 本地档位的电脑操控调试截图；**仅调试分区开启「保存截图到本地」时**才会写入。沙箱会话写在该环境的 `/data/captures/`，不在这个目录 | ✅ 可删；仅影响本地档位。启动时清理本机 7 天前的日期目录 |
 | `conversation-media/` | 会话附件与聊天媒体缓存 | ⚠️ 删后部分附件需重新获取 |
 | `generated-media/` | AI 生成图片/视频等输出 | ⚠️ 按需清理 |
 | `memories/` | 持久化记忆存储 | ❌ 除非用户明确要求清空记忆 |
 | `session-sandboxes/` | 每个会话的隔离工作目录（`_anonymous`、会话 ID、项目名） | ⚠️ 删后该会话的工作区文件丢失 |
-| `turn-baselines/` | 每轮改动前的文件内容快照，供「变更审阅」对比 diff | ✅ 可删；仅影响历史 diff 展示 |
+| `turn-baselines/` | 本地档位每轮改动前的文件快照，供「变更审阅」对比 diff。沙箱档位的快照在该环境的 `/data/turn-baselines/`，不在这个目录 | ✅ 可删；仅影响本地档位的历史 diff |
 | `worktrees/` | 项目托管 git worktree | ❌ 删后需重新创建 |
 | `agents/` | 用户自定义智能体覆盖（`AGENT.md` / `COMMUNICATION.md`） | ❌ 有内容时不可删 |
 | `skills/` | 应用内置 Skill 同步副本（带 `.bundled_manifest`） | ❌ 由应用维护 |

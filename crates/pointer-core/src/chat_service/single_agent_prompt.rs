@@ -7,7 +7,9 @@ use crate::models::{ChatMessage, SystemPromptSections};
 use anyhow::Result;
 use std::time::Instant;
 
-use super::prompts::{push_agent_role_cacheable_prompts, push_env_to_cacheable};
+use super::prompts::{
+    push_agent_role_cacheable_prompts, push_computer_os_to_cacheable, push_env_to_cacheable,
+};
 
 pub(super) struct SingleAgentRoundPrompts {
     /// Ephemeral API-only rows for this request (screen / task-board inject).
@@ -30,6 +32,8 @@ pub(super) async fn prepare_single_agent_round_prompts(
     let tools_system_appendix = ctx.tools_system_appendix;
     let _tools_appendix_enabled = ctx.tools_appendix_enabled;
     let round_prep = Instant::now();
+    let prompt_workspace_root =
+        crate::env::prompt_workspace_root(conversation_id, settings.workspace_root.trim());
     let mut injected_tail = Vec::new();
     let mut prompts_after_ctx = MessageLoopPromptsAfterContext {
         computer_state: state.computer_state.as_ref(),
@@ -43,7 +47,7 @@ pub(super) async fn prepare_single_agent_round_prompts(
         task_board_store: state.task_board_store.clone(),
         task_board_store_key: main_task_board_store_key,
         user_dynamic_inject_enabled: settings.user_dynamic_inject_enabled,
-        workspace_root: settings.workspace_root.trim(),
+        workspace_root: prompt_workspace_root.as_str(),
     };
     let t = Instant::now();
     state
@@ -55,7 +59,7 @@ pub(super) async fn prepare_single_agent_round_prompts(
     let t = Instant::now();
     let mut cacheable = Vec::new();
     let session_vars = SessionInjectVars {
-        workspace_root: settings.workspace_root.trim(),
+        workspace_root: &prompt_workspace_root,
     };
     let non_computer_prompts = agent_plan.system_prompts.as_slice();
     // Minimal profile (headless / benchmark): one short role prompt + the
@@ -82,10 +86,12 @@ pub(super) async fn prepare_single_agent_round_prompts(
         if !tools_system_appendix.is_empty() {
             cacheable.push(tools_system_appendix);
         }
+        let memory_session_user_id =
+            crate::user_storage::session_user_id_for_conversation(conversation_id)?;
         crate::memory::push_memory_to_cacheable(
             &mut cacheable,
             &state.memory_store,
-            crate::user_storage::session_user_id_for_conversation(conversation_id).as_str(),
+            memory_session_user_id.as_str(),
             settings.memory_enabled,
             settings.user_profile_enabled,
         );
@@ -93,13 +99,19 @@ pub(super) async fn prepare_single_agent_round_prompts(
             &mut cacheable,
             &settings.user_coding_rules,
         );
-        crate::plugins::agents_md::push_agents_md_to_cacheable(
-            &mut cacheable,
-            settings.workspace_root.trim(),
-            conversation_id,
-        );
+        match crate::env::session_env::env_for_conversation(conversation_id) {
+            Some(env) => crate::plugins::agents_md::push_agents_md_to_cacheable(
+                env.as_ref(),
+                &mut cacheable,
+                prompt_workspace_root.as_str(),
+                conversation_id,
+            ),
+            None => log::warn!("agents_md: skip, no session environment conversation_id={conversation_id}"),
+        }
     }
-    push_env_to_cacheable(&mut cacheable);
+    push_computer_os_to_cacheable(&mut cacheable, &lead_profile, conversation_id);
+    let session_env = crate::env::prompt_session_env(conversation_id);
+    push_env_to_cacheable(&mut cacheable, session_env.as_deref());
     let assemble_system_prompts_ms = t.elapsed().as_millis();
 
     let t = Instant::now();

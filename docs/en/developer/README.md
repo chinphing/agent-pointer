@@ -59,6 +59,7 @@ An enterprise intranet is a different story: it requires **deploying the control
 | [control-plane-ext-seam.md](control-plane-ext-seam.md) | Control-plane seam: backend `Ext` trait + frontend `@ext`; the open-source / private boundary |
 | [skills-compatibility.md](skills-compatibility.md) | `SKILL.md` format and Codex / Agent directory compatibility |
 | [skills-persistence.md](skills-persistence.md) | Load order, persistence, Curator (implementation-oriented) |
+| [user-settings-fields.md](user-settings-fields.md) | Adding settings fields: Rust `UserSettings` + share/personal layers so frontend-only changes do not lose persistence |
 
 For user import and enabling see [`../user/skills.md`](../user/skills.md).
 
@@ -72,7 +73,7 @@ For user import and enabling see [`../user/skills.md`](../user/skills.md).
 | [file-tool-output-limits.md](file-tool-output-limits.md) | Read file / glob / list / search / terminal response caps and terminal timeouts (Settings → Content limits / Terminal timeouts) |
 | [web-search-tool.md](web-search-tool.md) | `web_search` tool: DashScope and DeepSeek web search |
 | [web-fetch-tool.md](web-fetch-tool.md) | `web_fetch` fetching public URLs (aligned with Hermes `web_extract`) |
-| [terminal-environment-variables.md](terminal-environment-variables.md) | **`terminal`** subprocess environment variables (`WORKING_DIR`, `SESSION_USER_ID`, `DATA_DIR`, `SKILL_DIR`) |
+| [terminal-environment-variables.md](terminal-environment-variables.md) | **`terminal`** subprocess environment variables (`WORKING_DIR`, `SESSION_USER_ID`, `DATA_DIR`, `SKILL_DIR`, `SKILL_USER_DIR`) |
 | [terminal-interactive-input.md](terminal-interactive-input.md) | Interactive input for SSH / sudo etc.: in-app password modal, ASKPASS, prompt conventions |
 | [session-search-output-limits.md](session-search-output-limits.md) | `session_search` / `session_read` hit truncation, dropping old responses by tool name, tool `matches[]` caps; the sidebar expands all hits |
 | [logging.md](logging.md) | Conventions for choosing info / debug in `run_chat` |
@@ -109,6 +110,9 @@ For user-side IM summaries see [`../user/im-channels.md`](../user/im-channels.md
 | Document | Description |
 |------|------|
 | [cli.md](cli.md) | `pointer-server` arguments, npm scripts, deployment scripts and which packages have a bin |
+| [login.md](login.md) | All six login methods: capability matrix, per-scenario sequence diagrams, session and identity mapping, failure-code reference, troubleshooting |
+| [login-ticket-integration.md](login-ticket-integration.md) | Third-party sign-in: ticket redirect (integrator view): the two ticket types, entry contract, lookup endpoint requirements, validation and replay, error codes, go-live checklist |
+| [login-oauth-integration.md](login-oauth-integration.md) | Third-party sign-in: OAuth2 / OIDC (integrator view): choosing a kind, endpoint contract, OIDC verification, DingTalk / Feishu configuration, the WeCom limitation, field adaptation, failure codes, go-live checklist |
 | [standalone-local-login.md](standalone-local-login.md) | Standalone login via the provider registry: `local_password` username/password + `token_lookup` third-party ticket |
 | [standalone-deployment.md](standalone-deployment.md) | pointer-server configuration reference: `[auth.providers.<id>]` login providers, License (enforced only for managed builds), access control, `[server]` branding parameters and CORS, config discovery order (listed under Deployment in the sidebar) |
 

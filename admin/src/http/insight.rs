@@ -344,7 +344,7 @@ pub async fn overview(
     let sql = state
         .store
         .sql("SELECT status, COUNT(*) FROM users WHERE tenant_id = ? GROUP BY status");
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&state.config.tenant_id)
         .fetch_all(state.store.pool())
         .await?;
@@ -362,7 +362,7 @@ pub async fn overview(
     let sql = state.store.sql(
         "SELECT kind, COUNT(*) FROM resources WHERE tenant_id = ? GROUP BY kind",
     );
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&state.config.tenant_id)
         .fetch_all(state.store.pool())
         .await?;
@@ -394,7 +394,7 @@ pub async fn overview(
                 .store
                 .int_sum("COALESCE(SUM(prompt_tokens + completion_tokens), 0)")
         ));
-        let sum: i64 = sqlx::query::<Any>(&sql)
+        let sum: i64 = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&state.config.tenant_id)
             .bind(&day)
             .fetch_one(state.store.pool())
@@ -408,7 +408,7 @@ pub async fn overview(
         "SELECT action, actor_name, target_type, created_at FROM audit_log \
          WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 5",
     );
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&state.config.tenant_id)
         .fetch_all(state.store.pool())
         .await?;

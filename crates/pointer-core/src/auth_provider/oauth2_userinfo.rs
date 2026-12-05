@@ -184,32 +184,60 @@ impl Oauth2UserinfoDriver {
     }
 
     /// Read the identity for an access token already obtained from the provider.
-    pub async fn fetch_userinfo(&self, access_token: &str) -> Result<Identity> {
+    ///
+    /// `code` is the authorization code from the same login. It is sent only when
+    /// the provider configures `userinfo.code_param` — some providers (WeCom)
+    /// need the token and the code on one userinfo call.
+    pub async fn fetch_userinfo(&self, access_token: &str, code: Option<&str>) -> Result<Identity> {
         let token = access_token.trim();
         if token.is_empty() {
             bail!("auth provider `{}`: access token is empty", self.provider_id);
         }
         let cfg = &self.config.userinfo;
         let url = cfg.url.trim();
-        let name = cfg.token_name();
-        let value = format!("{}{}", cfg.token_prefix(), token);
+
+        // Collect first, apply once: token and code may share the body, and a
+        // second `.json()` / `.form()` call would overwrite the first.
+        let mut headers: Vec<(String, String)> = Vec::new();
+        let mut query: Vec<(String, String)> = Vec::new();
+        let mut body: Vec<(String, String)> = Vec::new();
+
+        let token_pair = (
+            cfg.token_name().to_string(),
+            format!("{}{}", cfg.token_prefix(), token),
+        );
+        match cfg.token_auth {
+            TokenAuth::Header => headers.push(token_pair),
+            TokenAuth::Query => query.push(token_pair),
+            TokenAuth::Body => body.push(token_pair),
+        }
+        if let Some(name) = cfg.code_param() {
+            if let Some(code) = code.map(str::trim).filter(|code| !code.is_empty()) {
+                let code_pair = (name.to_string(), code.to_string());
+                match cfg.code_auth() {
+                    TokenAuth::Header => headers.push(code_pair),
+                    TokenAuth::Query => query.push(code_pair),
+                    TokenAuth::Body => body.push(code_pair),
+                }
+            }
+        }
 
         let mut builder = match cfg.method() {
             HttpMethod::Get => self.http.get(url),
             HttpMethod::Post => self.http.post(url),
         };
-        builder = match cfg.token_auth {
-            TokenAuth::Header => builder.header(name, value.as_str()),
-            TokenAuth::Query => builder.query(&[(name, value.as_str())]),
-            TokenAuth::Body => {
-                let mut body = Map::new();
-                body.insert(name.to_string(), Value::String(value.clone()));
-                match cfg.body_encoding() {
-                    ParamEncoding::Json => builder.json(&Value::Object(body)),
-                    ParamEncoding::Form => builder.form(&[(name, value.as_str())]),
-                }
-            }
-        };
+        for (name, value) in &headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        if !query.is_empty() {
+            builder = builder.query(&query);
+        }
+        if !body.is_empty() {
+            builder = match cfg.body_encoding() {
+                ParamEncoding::Json => builder.json(&params_json(&body)),
+                ParamEncoding::Form => builder.form(&body),
+            };
+        }
 
         let stage = "userinfo";
         let (status, text) = self.send(builder, stage).await?;
@@ -287,7 +315,8 @@ impl AuthProviderDriver for Oauth2UserinfoDriver {
 
     async fn authenticate(&self, request: AuthCodeRequest<'_>) -> Result<Identity> {
         let token = self.exchange_code(&request).await?;
-        self.fetch_userinfo(&token.access_token).await
+        self.fetch_userinfo(&token.access_token, Some(request.code))
+            .await
     }
 }
 
@@ -668,7 +697,7 @@ error = {{ kind = "path_present", path = "/error" }}
 
         let driver = Oauth2UserinfoDriver::new("idp", config).expect("driver builds");
         let identity = driver
-            .fetch_userinfo("tok-2")
+            .fetch_userinfo("tok-2", None)
             .await
             .expect("userinfo succeeds");
         assert_eq!(identity.subject, "4242");
@@ -776,7 +805,7 @@ subject_path = "/unionId"
 
         let driver = Oauth2UserinfoDriver::new("idp", config).expect("driver builds");
         let err = driver
-            .fetch_userinfo("tok")
+            .fetch_userinfo("tok", None)
             .await
             .expect_err("missing subject fails");
         assert!(err.to_string().contains("/unionId"), "{err}");
@@ -812,9 +841,266 @@ url = "{base}/userinfo"
 
         let driver = Oauth2UserinfoDriver::new("idp", config).expect("driver builds");
         let err = driver
-            .fetch_userinfo("tok")
+            .fetch_userinfo("tok", None)
             .await
             .expect_err("non-JSON fails");
         assert!(err.to_string().contains("not JSON"), "{err}");
+    }
+
+    /// WeCom: `gettoken` ignores the code, `auth/getuserinfo` needs the token
+    /// *and* the code on the same call.
+    #[tokio::test]
+    async fn wecom_flow_sends_token_and_code_to_userinfo() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/cgi-bin/gettoken"))
+            .and(query_param("corpid", "ww-corp-id"))
+            .and(query_param("corpsecret", "corp-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errcode": 0,
+                "errmsg": "ok",
+                "access_token": "tok-corp",
+                "expires_in": 7200
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/cgi-bin/auth/getuserinfo"))
+            .and(query_param("access_token", "tok-corp"))
+            .and(query_param("code", "code-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errcode": 0,
+                "errmsg": "ok",
+                "userid": "zhangsan"
+            })))
+            .mount(&server)
+            .await;
+
+        let config: AuthProviderConfig = toml::from_str(&format!(
+            r#"
+kind = "oauth2_userinfo"
+display_name = "企业微信"
+issuer = "https://qyapi.weixin.qq.com"
+
+[authorize]
+url = "https://open.weixin.qq.com/connect/oauth2/authorize#wechat_redirect"
+scope = "snsapi_base"
+extra_params = {{ appid = "ww-corp-id", agentid = "1000002" }}
+
+[token]
+url = "{base}/cgi-bin/gettoken"
+method = "get"
+auth = "none"
+grant_type_param = ""
+code_param = ""
+client_id_param = ""
+redirect_uri_param = ""
+access_token_path = "/access_token"
+expires_in_path = "/expires_in"
+error = {{ kind = "path_not_equal", path = "/errcode", ok_value = "0" }}
+error_code_path = "/errcode"
+error_message_path = "/errmsg"
+extra_params = {{ corpid = "ww-corp-id", corpsecret = "corp-secret" }}
+
+[userinfo]
+url = "{base}/cgi-bin/auth/getuserinfo"
+method = "get"
+token_auth = "query"
+token_name = "access_token"
+token_prefix = ""
+code_param = "code"
+subject_path = "/userid"
+error = {{ kind = "path_not_equal", path = "/errcode", ok_value = "0" }}
+error_code_path = "/errcode"
+error_message_path = "/errmsg"
+"#,
+            base = server.uri()
+        ))
+        .expect("wecom config parses");
+
+        let driver = Oauth2UserinfoDriver::new("wecom", config).expect("driver builds");
+
+        // Step 1: the authorize URL keeps `#wechat_redirect` last and carries
+        // the corp app parameters WeCom requires.
+        let authorize_url = driver
+            .authorize_url(&AuthorizeRequest {
+                redirect_uri: "https://pointer.example.com/api/auth/callback/wecom",
+                state: "state-1",
+                code_challenge: None,
+                nonce: None,
+            })
+            .await
+            .expect("authorize url builds")
+            .expect("provider has an authorize url");
+        assert!(authorize_url.ends_with("#wechat_redirect"), "{authorize_url}");
+        assert!(authorize_url.contains("appid=ww-corp-id"), "{authorize_url}");
+        assert!(authorize_url.contains("agentid=1000002"), "{authorize_url}");
+        assert!(authorize_url.contains("scope=snsapi_base"), "{authorize_url}");
+        assert!(
+            !authorize_url.contains("client_id"),
+            "an empty client_id is skipped: {authorize_url}"
+        );
+
+        let identity = driver
+            .authenticate(request("code-1", "https://pointer.example.com/cb"))
+            .await
+            .expect("wecom login succeeds");
+
+        assert_eq!(identity.provider_id, "wecom");
+        assert_eq!(identity.subject, "zhangsan");
+        assert_eq!(
+            identity.issuer.as_deref(),
+            Some("https://qyapi.weixin.qq.com")
+        );
+
+        // `gettoken` authenticates with the corp secret, not the code:
+        // `token.code_param = ""` keeps the code off that request.
+        let requests = server
+            .received_requests()
+            .await
+            .expect("mock server records requests");
+        let gettoken = requests
+            .iter()
+            .find(|request| request.url.path() == "/cgi-bin/gettoken")
+            .expect("gettoken request was made");
+        let names: Vec<String> = gettoken
+            .url
+            .query_pairs()
+            .map(|(name, _)| name.into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["corpid".to_string(), "corpsecret".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn code_is_not_sent_without_code_param() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/userinfo"))
+            .and(query_param("access_token", "tok-4"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sub": "user-4"})))
+            .mount(&server)
+            .await;
+
+        let config: AuthProviderConfig = toml::from_str(&format!(
+            r#"
+kind = "oauth2_userinfo"
+
+[authorize]
+url = "{base}/authorize"
+
+[token]
+url = "{base}/token"
+client_id = "id"
+client_secret = "secret"
+
+[userinfo]
+url = "{base}/userinfo"
+token_auth = "query"
+"#,
+            base = server.uri()
+        ))
+        .expect("config parses");
+
+        let driver = Oauth2UserinfoDriver::new("idp", config).expect("driver builds");
+        let identity = driver
+            .fetch_userinfo("tok-4", Some("code-4"))
+            .await
+            .expect("userinfo succeeds");
+        assert_eq!(identity.subject, "user-4");
+
+        // The code is only sent when `code_param` names a parameter.
+        let requests = server
+            .received_requests()
+            .await
+            .expect("mock server records requests");
+        let userinfo = requests
+            .iter()
+            .find(|request| request.url.path() == "/userinfo")
+            .expect("userinfo request was made");
+        let names: Vec<String> = userinfo
+            .url
+            .query_pairs()
+            .map(|(name, _)| name.into_owned())
+            .collect();
+        assert_eq!(names, vec!["access_token".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn token_and_code_share_one_form_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/userinfo"))
+            .and(wiremock::matchers::body_string_contains(
+                "access_token=tok-5",
+            ))
+            .and(wiremock::matchers::body_string_contains("code=code-5"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sub": "user-5"})))
+            .mount(&server)
+            .await;
+
+        let config: AuthProviderConfig = toml::from_str(&format!(
+            r#"
+kind = "oauth2_userinfo"
+
+[authorize]
+url = "{base}/authorize"
+
+[token]
+url = "{base}/token"
+client_id = "id"
+client_secret = "secret"
+
+[userinfo]
+url = "{base}/userinfo"
+method = "post"
+token_auth = "body"
+token_name = "access_token"
+code_param = "code"
+code_auth = "body"
+"#,
+            base = server.uri()
+        ))
+        .expect("config parses");
+
+        let driver = Oauth2UserinfoDriver::new("idp", config).expect("driver builds");
+        let identity = driver
+            .fetch_userinfo("tok-5", Some("code-5"))
+            .await
+            .expect("userinfo succeeds");
+        assert_eq!(identity.subject, "user-5");
+    }
+
+    #[test]
+    fn code_auth_body_requires_post() {
+        let config: AuthProviderConfig = toml::from_str(
+            r#"
+kind = "oauth2_userinfo"
+
+[authorize]
+url = "https://idp.example.com/authorize"
+
+[token]
+url = "https://idp.example.com/token"
+client_id = "id"
+client_secret = "secret"
+
+[userinfo]
+url = "https://idp.example.com/userinfo"
+code_param = "code"
+code_auth = "body"
+"#,
+        )
+        .expect("config parses");
+
+        let err = match Oauth2UserinfoDriver::new("idp", config) {
+            Ok(_) => panic!("code_auth = body on a GET must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("code_auth"), "{err}");
     }
 }

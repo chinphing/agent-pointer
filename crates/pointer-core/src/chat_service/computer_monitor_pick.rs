@@ -13,6 +13,14 @@ use super::computer_monitor_follow::{
 use super::emit::emit;
 use super::StreamTx;
 
+/// 这个会话的桌面是不是宿主桌面。
+///
+/// 容器 / 远程沙箱的桌面由执行环境自己提供，只有一块虚拟屏：宿主那套显示器枚举
+/// 与选择流程对它既无意义，又会在没有显示服务器的服务端进程上失败。
+fn session_desktop_is_host(conversation_id: &str) -> bool {
+    crate::agents::computer::control::sandbox_env_for(conversation_id).is_none()
+}
+
 /// Resolve monitor for a computer sub-agent; may block on UI pick.
 pub async fn ensure_computer_monitor_for_subagent(
     stream: &StreamTx,
@@ -23,6 +31,19 @@ pub async fn ensure_computer_monitor_for_subagent(
     tool_call_id: &str,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    // 桌面由执行环境自己提供时（容器 / 远程沙箱），屏幕是那一块虚拟屏，编号由
+    // 采集侧固定。这里如果照常枚举宿主显示器，用户看到的是 Mac 的屏，选完还会把
+    // 会话的采集编号改成宿主编号 —— 下一帧仍然是容器桌面，选择等于无效。
+    // 更要紧的是宿主的 `xcap` 枚举在没有显示服务器的服务端进程上直接失败，
+    // 子代理会因为「未检测到可用屏幕」起不来。
+    if !session_desktop_is_host(conversation_id) {
+        log::info!(
+            "computer_monitor_pick: container desktop has a single display, skipping picker \
+             conversation_id={conversation_id}"
+        );
+        return Ok(());
+    }
+
     if !computer_subagent_monitor_flow_required(state, settings) {
         if settings.computer_auto_switch_monitor {
             ensure_primary_monitor_when_auto(stream, state, settings, conversation_id)?;
@@ -98,7 +119,32 @@ fn emit_monitor_updated(stream: &StreamTx, conversation_id: &str, monitor_id: Op
 #[cfg(test)]
 mod tests {
     use super::super::computer_monitor_follow::computer_subagent_monitor_flow_required;
-    use super::AppState;
+    use super::*;
+    use crate::chat_service::AppState;
+
+    /// 容器桌面会话不走宿主显示器流程：只有一块虚拟屏，宿主枚举对它无意义，
+    /// 在没有显示服务器的服务端上还会直接失败。
+    #[test]
+    fn container_session_does_not_need_the_host_monitor_flow() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let cid = "conv-container-monitor-pick";
+        crate::agents::computer::tools::test_env::ContainerTestEnv::bind(cid);
+        let host = session_desktop_is_host(cid);
+        crate::env::session_env::release(cid);
+        assert!(!host, "容器桌面会话不该去枚举宿主显示器");
+    }
+
+    /// 宿主会话（local 档位）仍然要走宿主显示器流程。
+    #[test]
+    fn local_session_needs_the_host_monitor_flow() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let cid = "conv-local-monitor-pick";
+        crate::env::session_env::remember_local_for_test(cid, dir.path());
+        let host = session_desktop_is_host(cid);
+        crate::env::session_env::release(cid);
+        assert!(host, "local 会话的桌面就是宿主桌面");
+    }
 
     #[test]
     fn picker_disabled_when_platform_flag_off() {

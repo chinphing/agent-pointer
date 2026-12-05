@@ -1,6 +1,3 @@
-use serde::{Deserialize, Serialize};
-
-use super::ffmpeg::{probe_ffmpeg_tools, FfmpegToolStatus};
 use super::filename::recovery_mode_for_filename;
 use super::path_hint::append_recovery_paths;
 
@@ -108,32 +105,6 @@ pub fn image_understanding_failed_hint(
         file_name,
         storage_rel_path,
     )
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MediaDepsStatus {
-    /// True only when ffmpeg and ffprobe are found and respond to `-version`.
-    pub ffmpeg_available: bool,
-    pub status: FfmpegToolStatus,
-    pub ffprobe_available: bool,
-    pub ffmpeg_path: Option<String>,
-    pub ffprobe_path: Option<String>,
-    pub detail: Option<String>,
-}
-
-impl MediaDepsStatus {
-    pub fn probe() -> Self {
-        let tools = probe_ffmpeg_tools();
-        Self {
-            ffmpeg_available: tools.ffmpeg_available,
-            status: tools.status,
-            ffprobe_available: tools.ffprobe_available,
-            ffmpeg_path: tools.ffmpeg_path,
-            ffprobe_path: tools.ffprobe_path,
-            detail: tools.detail,
-        }
-    }
 }
 
 pub fn video_ffmpeg_missing(file_name: &str, storage_rel_path: Option<&str>) -> String {

@@ -1,9 +1,10 @@
 //! Optional workspace file `.pointer/lint.toml` for extra shell-based lint commands.
 
+use crate::env::Environment;
 use anyhow::{anyhow, Result};
 use log::warn;
 use serde::Deserialize;
-use std::fs;
+
 use std::path::Path;
 
 use super::detect::config_file_path;
@@ -27,23 +28,26 @@ fn default_parser() -> String {
     "text-on-failure".to_string()
 }
 
-pub fn load_lint_config(root: &Path) -> Option<LintFile> {
+pub fn load_lint_config(env: &dyn Environment, root: &Path) -> Result<Option<LintFile>> {
     let path = config_file_path(root);
-    if !path.is_file() {
-        return None;
+    // 走执行环境：headless 档位下配置文件在沙箱工作区里，宿主路径不存在。
+    // 环境由工具入口（`run_read_lints`）从 `SessionCtx` 取出来显式传下来，
+    // 这里不查线程绑定，也不按部署档位回落到 `DeniedEnv` / 宿主。
+    if !env.exists(&path) {
+        return Ok(None);
     }
-    let raw = match fs::read_to_string(&path) {
+    let raw = match env.read_to_string(&path) {
         Ok(s) => s,
         Err(e) => {
             warn!("read_lints: failed to read {}: {e}", path.display());
-            return None;
+            return Ok(None);
         }
     };
     match toml::from_str::<LintFile>(&raw) {
-        Ok(f) => Some(f),
+        Ok(f) => Ok(Some(f)),
         Err(e) => {
             warn!("read_lints: invalid TOML in {}: {e}", path.display());
-            None
+            Ok(None)
         }
     }
 }

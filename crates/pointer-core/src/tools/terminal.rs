@@ -15,7 +15,8 @@ use super::{ToolEntry, ToolHandler, ToolRegistry};
 pub(crate) use super::terminal_elevated::terminal_requests_elevation;
 pub use super::terminal_prompt::InputClass;
 use crate::dotenv::{
-    apply_supplemental_env_files, default_user_env_file, parse_env_file_args, resolve_env_file_path,
+    apply_supplemental_env_files_for, default_user_env_file, parse_env_file_args,
+    resolve_env_file_path, sandbox_terminal_env_overlays,
 };
 use anyhow::{anyhow, bail, Result};
 use log::{info, warn};
@@ -156,20 +157,29 @@ fn register_terminal(reg: &ToolRegistry) {
 }
 
 pub(crate) fn effective_terminal_cwd(
+    ctx: &crate::session_ctx::SessionCtx,
     explicit: Option<PathBuf>,
     session_workspace: &str,
 ) -> Result<PathBuf> {
     if let Some(path) = explicit {
-        return Ok(normalize_terminal_cwd(path.canonicalize().unwrap_or(path)));
+        // 规范化问环境：宿主 cwd 在宿主上 realpath，guest cwd 在容器里 realpath。
+        let canon = ctx.io().canonicalize(&path).unwrap_or(path);
+        return Ok(normalize_terminal_cwd(canon));
     }
     let trimmed = session_workspace.trim();
     if !trimmed.is_empty() {
         let p = PathBuf::from(trimmed);
-        if !p.is_dir() {
-            return Err(anyhow!("工作区目录无效或不存在: {trimmed}"));
+        // headless/desktop：工作区是沙箱路径（`/data/...`），宿主上不存在，
+        // 判定必须走 Environment，否则每次 terminal 都报"工作区不存在"。
+        //
+        // 三种失败必须分开报：环境没绑定 ≠ 沙箱里没这个路径 ≠ 宿主目录不存在。
+        // 以前一律报「工作区目录无效或不存在」，把"漏绑定"藏成"路径不对"。
+        let env = ctx.io_arc();
+        if let Some(err) = crate::env::workspace_dir_error(Some(env.as_ref()), &p) {
+            return Err(err);
         }
-        return p
-            .canonicalize()
+        return env
+            .canonicalize(&p)
             .map(normalize_terminal_cwd)
             .map_err(|e| anyhow!("无法解析工作区路径: {e}"));
     }
@@ -210,19 +220,7 @@ pub(crate) fn strip_windows_extended_path_prefix(path: String) -> String {
 /// 因此对**进程组**发 `SIGKILL` 才能连同孙进程一起终止 —— `sh -lc` 会为管道、
 /// 后台任务、常驻服务等 fork 出子进程，只杀 shell 会把它们变成孤儿。
 pub(crate) fn kill_terminal_child_tree_best_effort(child: &mut std::process::Child) {
-    #[cfg(windows)]
-    {
-        let pid = child.id();
-        if pid > 0 {
-            let _ = Command::new("taskkill.exe")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-        }
-    }
-    #[cfg(unix)]
-    kill_unix_process_group(child.id());
-    let _ = child.kill();
+    crate::env::process::kill_tree(child);
 }
 
 /// `SIGKILL` 整个进程组。terminal 子进程是该组的组长（`process_group(0)` /
@@ -230,27 +228,19 @@ pub(crate) fn kill_terminal_child_tree_best_effort(child: &mut std::process::Chi
 /// `ESRCH`，忽略即可。
 #[cfg(unix)]
 pub(crate) fn kill_unix_process_group(pid: u32) {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return;
-    }
-    // SAFETY: negative pid = "signal the process group"; no memory is touched.
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
-    }
+    crate::env::process::kill_group(pid);
 }
 
 /// 让 terminal 子进程成为独立进程组的组长，使取消/超时能一次终止整棵树
 /// （见 `kill_terminal_child_tree_best_effort`）。
-#[cfg(unix)]
 fn configure_terminal_process_group(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    cmd.process_group(0);
+    crate::env::process::configure_process_group(cmd);
 }
 
-#[cfg(not(unix))]
-fn configure_terminal_process_group(_cmd: &mut Command) {}
-
-fn run_terminal_command(args: serde_json::Value) -> Result<String> {
+fn run_terminal_command(
+    ctx: &crate::session_ctx::SessionCtx,
+    args: serde_json::Value,
+) -> Result<String> {
     let command = args
         .get("command")
         .and_then(|v| v.as_str())
@@ -258,18 +248,53 @@ fn run_terminal_command(args: serde_json::Value) -> Result<String> {
         .filter(|v| !v.is_empty())
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow!("缺少 command"))?;
-    let session_workspace = crate::tools::file::workspace_root_from_override_or_settings();
-    let cwd = effective_terminal_cwd(parse_terminal_cwd(args.get("cwd"))?, &session_workspace)?;
+    let session_workspace = crate::tools::file::workspace_root_from_ctx(ctx);
+    let cwd = effective_terminal_cwd(
+        ctx,
+        parse_terminal_cwd(ctx, args.get("cwd"))?,
+        &session_workspace,
+    )?;
     let max_output_bytes = resolve_max_output_bytes(&args);
     let (shell, _) = terminal_shell_command(&command);
-    let env_files = resolve_terminal_env_files(&args, Some(cwd.as_path()))?;
+    let env_files = resolve_terminal_env_files(ctx, &args, Some(cwd.as_path()))?;
 
-    let r = run_terminal_command_streaming(args, session_workspace, |_| {}, None, None, None)?;
+    let r = run_terminal_command_streaming(
+        ctx,
+        args,
+        session_workspace,
+        |_| {},
+        None,
+        None,
+        None,
+        None,
+    )?;
+
+    let conversation_id = crate::tools::context::current_tool_context()
+        .map(|ctx| ctx.conversation_id().to_string())
+        .unwrap_or_default();
+    let visible_cwd =
+        crate::media::store::model_visible_path(&conversation_id, &cwd.display().to_string())
+            .unwrap_or_else(|error| {
+                log::warn!("terminal: cwd not in session: {error:#}");
+                String::new()
+            });
+    let visible_env_files: Vec<String> = env_files
+        .iter()
+        .filter_map(
+            |path| match crate::media::store::model_visible_path(&conversation_id, path) {
+                Ok(visible) => Some(visible),
+                Err(error) => {
+                    log::warn!("terminal: env file not in session: {error:#}");
+                    None
+                }
+            },
+        )
+        .collect();
 
     Ok(serde_json::json!({
         "command": command.as_str(),
-        "cwd": cwd.display().to_string(),
-        "envFiles": env_files,
+        "cwd": visible_cwd,
+        "envFiles": visible_env_files,
         "shell": shell,
         "exitCode": r.exit_code,
         "success": r.success,
@@ -320,13 +345,18 @@ pub struct TerminalStreamingResult {
 /// - `cancel`: whole turn stopped (e.g. user "stop generation").
 /// - `run_abort`: only this subprocess should stop (`Arc<AtomicBool>` set by host).
 /// - `input_hooks`: UI popup path for interactive stdin (streaming dispatch only).
+// 参数多是因为「显式上下文 + 流式回调 + 三种取消/输入通道」各自独立；收进结构体
+// 只是把同一个调用点搬进结构体字面量，可读性不会更好。
+#[allow(clippy::too_many_arguments)]
 pub fn run_terminal_command_streaming(
+    ctx: &crate::session_ctx::SessionCtx,
     args: serde_json::Value,
     session_workspace: String,
     on_output: impl Fn(&str) + Send,
     cancel: Option<CancellationToken>,
     run_abort: Option<Arc<AtomicBool>>,
     input_hooks: Option<TerminalInputHooks>,
+    session_user_id: Option<&str>,
 ) -> Result<TerminalStreamingResult> {
     // Server-only optional guard (pointer-server.toml). Desktop leaves this off.
     // Workspace Console PTY is a separate path and is never checked here.
@@ -341,6 +371,7 @@ pub fn run_terminal_command_streaming(
             on_output,
             cancel,
             run_abort,
+            session_user_id,
         );
     }
 
@@ -350,7 +381,15 @@ pub fn run_terminal_command_streaming(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| anyhow!("缺少 command"))?;
-    let cwd = effective_terminal_cwd(parse_terminal_cwd(args.get("cwd"))?, &session_workspace)?;
+    if super::terminal_askpass::command_wants_ssh_askpass(command) {
+        warn!("terminal askpass: refused in a user session");
+        return Err(anyhow!("用户会话不提供宿主口令助手"));
+    }
+    let cwd = effective_terminal_cwd(
+        ctx,
+        parse_terminal_cwd(ctx, args.get("cwd"))?,
+        &session_workspace,
+    )?;
     let timeout_ms = resolve_timeout_ms(&args);
     let wall_cap_ms = resolve_max_wall_ms(&args);
     let max_output_bytes = resolve_max_output_bytes(&args);
@@ -360,15 +399,41 @@ pub fn run_terminal_command_streaming(
         max_output_bytes
     );
 
+    // headless/desktop 档位：命令在环境内执行，不经宿主 shell / PTY。
+    // 宿主 spawn 会把命令跑在本机（工作区在沙箱里根本不存在）。
+    // 超时语义与 Local 对齐：timeoutMs = 空闲无输出；maxWall = 墙钟上限。
+    // 旧路径把 timeoutMs 塞进 ExecOptions.timeout（墙钟），静默长命令 30s 就被杀。
+    let active_env = ctx.io_arc();
+    if active_env.kind() != crate::env::EnvKind::Local {
+        return run_sandbox_terminal_streaming(
+            ctx,
+            active_env.as_ref(),
+            command,
+            &cwd,
+            &args,
+            session_user_id,
+            timeout_ms,
+            wall_cap_ms,
+            max_output_bytes,
+            cancel,
+            run_abort,
+            on_output,
+        );
+    }
+
     let wait_for_input_ms = args
         .get("waitForInputMs")
         .and_then(|v| v.as_u64())
         .unwrap_or(TERMINAL_DEFAULT_WAIT_FOR_INPUT_MS)
         .clamp(1_000, TERMINAL_MAX_WAIT_FOR_INPUT_MS);
 
-    let env_file_paths = resolve_terminal_env_files(&args, Some(cwd.as_path()))?;
+    let env_file_paths = resolve_terminal_env_files(ctx, &args, Some(cwd.as_path()))?;
 
-    crate::shell_env::refresh_process_path_from_registry();
+    // 只在 Host 档位刷新进程 PATH：headless/desktop 的命令跑在环境里，
+    // 宿主 PATH 与它无关（Windows 注册表刷新是进程级副作用）。
+    if active_env.kind() == crate::env::EnvKind::Local {
+        crate::shell_env::refresh_process_path_from_registry();
+    }
 
     let paths: Vec<PathBuf> = env_file_paths.iter().map(PathBuf::from).collect();
     let stdin_text = args
@@ -407,7 +472,7 @@ pub fn run_terminal_command_streaming(
         #[cfg(not(unix))]
         let askpass_ref: Option<&[(String, String)]> = None;
 
-        match try_spawn_terminal_pty(command, &cwd, &paths, askpass_ref) {
+        match try_spawn_terminal_pty(command, &cwd, ctx.io(), &paths, askpass_ref, session_user_id) {
             Ok((pty_child, sink, pty_rx)) => {
                 let tx_bridge = tx.clone();
                 thread::spawn(move || {
@@ -444,7 +509,7 @@ pub fn run_terminal_command_streaming(
         let (_shell, mut cmd) = terminal_shell_command(command);
         cmd.current_dir(&cwd);
         configure_terminal_process_group(&mut cmd);
-        apply_supplemental_env_files(&mut cmd, &paths);
+        apply_supplemental_env_files_for(Some(ctx.io()), &mut cmd, &paths, session_user_id);
         stdin_piped = want_stdin_pipe;
         cmd.stdin(if want_stdin_pipe {
             Stdio::piped()
@@ -950,21 +1015,27 @@ fn drain_pipe_chunks(
     }
 }
 
-fn workspace_root_dir() -> Option<PathBuf> {
-    crate::tools::file::resolve_tool_workspace_root().ok()
+fn workspace_root_dir(ctx: &crate::session_ctx::SessionCtx) -> Option<PathBuf> {
+    let workspace = crate::tools::file::workspace_root_from_ctx(ctx);
+    let trimmed = workspace.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
 }
 
 pub(crate) fn resolve_terminal_env_files(
+    ctx: &crate::session_ctx::SessionCtx,
     args: &serde_json::Value,
     cwd: Option<&Path>,
 ) -> Result<Vec<String>> {
     let raw_paths = parse_env_file_args(args);
     if raw_paths.is_empty() {
-        return Ok(default_user_env_file()
+        return Ok(default_user_env_file(Some(ctx.io()))
             .map(|p| vec![p.display().to_string()])
             .unwrap_or_default());
     }
-    let workspace = workspace_root_dir();
+    let workspace = workspace_root_dir(ctx);
     let mut resolved = Vec::new();
     for raw in raw_paths {
         let path = resolve_env_file_path(&raw, cwd, workspace.as_deref())?;
@@ -976,7 +1047,10 @@ pub(crate) fn resolve_terminal_env_files(
     Ok(resolved)
 }
 
-pub(crate) fn parse_terminal_cwd(value: Option<&serde_json::Value>) -> Result<Option<PathBuf>> {
+pub(crate) fn parse_terminal_cwd(
+    ctx: &crate::session_ctx::SessionCtx,
+    value: Option<&serde_json::Value>,
+) -> Result<Option<PathBuf>> {
     let Some(raw) = value.and_then(|v| v.as_str()).map(str::trim) else {
         return Ok(None);
     };
@@ -984,10 +1058,15 @@ pub(crate) fn parse_terminal_cwd(value: Option<&serde_json::Value>) -> Result<Op
         return Ok(None);
     }
     let path = PathBuf::from(raw);
-    if !path.exists() {
+    // 容器档位下 `cwd` 是 guest 路径（`/data/...`）：宿主 `exists()` / `is_dir()`
+    // 恒 false，显式 cwd 会被判成「不存在」。判定只问分发点给出的会话环境，
+    // 不回落宿主文件系统。
+    let exists = ctx.io().exists(&path);
+    let is_dir = ctx.io().metadata(&path).map(|m| m.is_dir).unwrap_or(false);
+    if !exists {
         return Err(anyhow!("cwd 不存在: {raw}"));
     }
-    if !path.is_dir() {
+    if !is_dir {
         return Err(anyhow!("cwd 不是目录: {raw}"));
     }
     Ok(Some(path))
@@ -1115,21 +1194,21 @@ fn terminal_shell_command(command: &str) -> (&'static str, Command) {
     };
 
     if let Some((flag, script)) = parse_direct_cmd_invocation(command) {
-        let mut cmd = Command::new("cmd.exe");
+        let mut cmd = crate::env::process::command("cmd.exe");
         cmd.arg(flag).arg(prefix_cmd_utf8_codepage(&script));
         return ("cmd.exe (direct /C)", cmd);
     }
     if let Some((exe, args)) = parse_direct_powershell_invocation(command) {
-        let mut cmd = Command::new(exe);
+        let mut cmd = crate::env::process::command(exe);
         cmd.args(wrap_powershell_args_with_utf8(args));
         return ("powershell (direct)", cmd);
     }
     if windows_command_uses_explicit_shell(command) {
-        let mut cmd = Command::new("cmd.exe");
+        let mut cmd = crate::env::process::command("cmd.exe");
         cmd.arg("/C").arg(prefix_cmd_utf8_codepage(command));
         return ("cmd.exe /C (explicit shell fallback)", cmd);
     }
-    let mut cmd = Command::new("powershell");
+    let mut cmd = crate::env::process::command("powershell");
     cmd.arg("-ExecutionPolicy")
         .arg("Bypass")
         .arg("-Command")
@@ -1139,7 +1218,7 @@ fn terminal_shell_command(command: &str) -> (&'static str, Command) {
 
 #[cfg(not(windows))]
 fn terminal_shell_command(command: &str) -> (&'static str, Command) {
-    let mut cmd = Command::new("sh");
+    let mut cmd = crate::env::process::command("sh");
     cmd.arg("-lc").arg(command);
     ("sh -lc", cmd)
 }
@@ -1236,6 +1315,193 @@ pub(crate) fn truncate_output(bytes: &[u8], max_bytes: usize) -> (String, bool) 
     (format!("{MARKER}{tail}"), true)
 }
 
+/// Sandbox terminal with Local-aligned timeouts: idle `timeout_ms`, wall `wall_cap_ms`.
+fn run_sandbox_terminal_streaming(
+    ctx: &crate::session_ctx::SessionCtx,
+    env: &dyn crate::env::Environment,
+    command: &str,
+    cwd: &Path,
+    args: &serde_json::Value,
+    session_user_id: Option<&str>,
+    timeout_ms: u64,
+    wall_cap_ms: u64,
+    max_output_bytes: usize,
+    cancel: Option<CancellationToken>,
+    run_abort: Option<Arc<AtomicBool>>,
+    on_output: impl Fn(&str) + Send,
+) -> Result<TerminalStreamingResult> {
+    let started = Instant::now();
+    let cancel_flag = Arc::new(AtomicBool::new(
+        cancel.as_ref().is_some_and(|c| c.is_cancelled())
+            || run_abort.as_ref().is_some_and(|a| a.load(Ordering::SeqCst)),
+    ));
+    let watch_done = Arc::new(AtomicBool::new(false));
+    if !cancel_flag.load(Ordering::SeqCst) {
+        let flag = cancel_flag.clone();
+        let done = watch_done.clone();
+        let token = cancel.clone();
+        let abort = run_abort.clone();
+        thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) && !flag.load(Ordering::SeqCst) {
+                if token.as_ref().is_some_and(|c| c.is_cancelled())
+                    || abort.as_ref().is_some_and(|a| a.load(Ordering::SeqCst))
+                {
+                    flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+    }
+
+    let env_file_paths = resolve_terminal_env_files(ctx, args, Some(cwd))?;
+    let paths: Vec<PathBuf> = env_file_paths.iter().map(PathBuf::from).collect();
+    let overlays = sandbox_terminal_env_overlays(Some(ctx.io()), &paths, session_user_id);
+    let spawn_env: Vec<(String, String)> = overlays.into_iter().collect();
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-lc".to_string(),
+        command.to_string(),
+    ];
+    let mut child = env.spawn(
+        &argv,
+        crate::env::SpawnOptions {
+            cwd: Some(cwd.to_path_buf()),
+            env: spawn_env,
+        },
+    )?;
+
+    if let Some(stdin) = args.get("stdin").and_then(|v| v.as_str()) {
+        if !stdin.is_empty() {
+            let mut data = stdin.as_bytes().to_vec();
+            if !data.ends_with(b"\n") {
+                data.push(b'\n');
+            }
+            if let Err(e) = child.write_all(&data) {
+                warn!("sandbox terminal: stdin write failed: {e:#}");
+            }
+        }
+    }
+    if let Err(e) = child.close_stdin() {
+        // One-shot commands still run without CloseStdin on some shims.
+        warn!("sandbox terminal: close_stdin failed: {e:#}");
+    }
+
+    let mut reader = child.reader()?;
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut last_output_at = started;
+    let mut out_buf = Vec::new();
+    let mut timed_out = false;
+    let mut idle_timed_out = false;
+    let mut cancelled = false;
+    let mut run_aborted = false;
+    let exit_code;
+
+    loop {
+        while let Ok(chunk) = rx.try_recv() {
+            if chunk.is_empty() {
+                continue;
+            }
+            last_output_at = Instant::now();
+            let text = String::from_utf8_lossy(&chunk);
+            on_output(&text);
+            out_buf.extend_from_slice(&chunk);
+            if out_buf.len() > max_output_bytes.saturating_mul(2) {
+                // Keep a bounded working buffer; final truncate still applies.
+                let drop = out_buf.len() - max_output_bytes;
+                out_buf.drain(..drop);
+            }
+        }
+
+        if let Some(code) = child.try_wait()? {
+            while let Ok(chunk) = rx.try_recv() {
+                if !chunk.is_empty() {
+                    let text = String::from_utf8_lossy(&chunk);
+                    on_output(&text);
+                    out_buf.extend_from_slice(&chunk);
+                }
+            }
+            exit_code = code;
+            break;
+        }
+
+        if cancel_flag.load(Ordering::SeqCst) {
+            cancelled = cancel.as_ref().is_some_and(|c| c.is_cancelled());
+            run_aborted = run_abort
+                .as_ref()
+                .is_some_and(|a| a.load(Ordering::SeqCst))
+                && !cancelled;
+            let _ = child.kill();
+            exit_code = child.wait().unwrap_or(-1);
+            on_output("\n进程已因会话取消被终止\n");
+            break;
+        }
+
+        if started.elapsed() >= Duration::from_millis(wall_cap_ms) {
+            timed_out = true;
+            let _ = child.kill();
+            exit_code = child.wait().unwrap_or(-1);
+            on_output("\n进程已超时（达到墙钟上限），已终止执行\n");
+            break;
+        }
+
+        if last_output_at.elapsed() >= Duration::from_millis(timeout_ms.max(1)) {
+            timed_out = true;
+            idle_timed_out = true;
+            let _ = child.kill();
+            exit_code = child.wait().unwrap_or(-1);
+            on_output("\n进程已超时（长时间无输出），已终止执行\n");
+            break;
+        }
+
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    watch_done.store(true, Ordering::SeqCst);
+    let (stdout, stdout_truncated) = truncate_output(&out_buf, max_output_bytes);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if timed_out {
+        info!(
+            "sandbox terminal: timed_out idle={idle_timed_out} duration_ms={duration_ms} timeout_ms={timeout_ms} wall_cap_ms={wall_cap_ms}"
+        );
+    }
+    Ok(TerminalStreamingResult {
+        exit_code: Some(exit_code),
+        success: exit_code == 0 && !timed_out && !cancelled && !run_aborted,
+        timed_out,
+        cancelled,
+        run_aborted,
+        elevation_denied: false,
+        needs_input_likely: false,
+        input_hint: None,
+        input_class: InputClass::Normal,
+        agent_retry_forbidden: false,
+        user_input_provided: false,
+        input_dismissed: false,
+        waited_for_input_ms: 0,
+        duration_ms,
+        stdout,
+        stderr: String::new(),
+        stdout_truncated,
+        stderr_truncated: false,
+    })
+}
+
 /// Host-injected identity. Agent `terminal` must not mention this name in
 /// `command` / `stdin` (blocks `SESSION_USER_ID=…` overrides and related probes).
 const TERMINAL_FORBIDDEN_SESSION_USER_ID_KEYWORD: &str = "SESSION_USER_ID";
@@ -1259,6 +1525,8 @@ fn reject_session_user_id_keyword_in_terminal_args(args: &serde_json::Value) -> 
 
 #[cfg(test)]
 mod cwd_tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
 
     #[test]
@@ -1339,7 +1607,10 @@ mod cwd_tests {
         assert_eq!(effective_block_until_ms(0), 0);
         assert_eq!(effective_block_until_ms(1), 1);
         assert_eq!(effective_block_until_ms(5_000), 5_000);
-        assert_eq!(effective_block_until_ms(MAX_BLOCK_UNTIL_MS), MAX_BLOCK_UNTIL_MS);
+        assert_eq!(
+            effective_block_until_ms(MAX_BLOCK_UNTIL_MS),
+            MAX_BLOCK_UNTIL_MS
+        );
         // 15 minutes must not park the parent turn for 15 minutes.
         assert_eq!(effective_block_until_ms(900_000), MAX_BLOCK_UNTIL_MS);
         assert_eq!(effective_block_until_ms(u64::MAX), MAX_BLOCK_UNTIL_MS);
@@ -1406,33 +1677,69 @@ mod cwd_tests {
         .unwrap();
     }
 
+    /// 显式上下文：terminal 入口一律要求 `&SessionCtx`（分发点构造一次）。
+    fn test_ctx(dir: &std::path::Path) -> crate::session_ctx::SessionCtx {
+        let session = crate::env::SessionEnv::open_roots("test", dir, dir, dir).expect("session");
+        crate::session_ctx::SessionCtx::new(session.environment(), "test", "", dir)
+    }
+
     #[test]
     fn effective_terminal_cwd_defaults_to_workspace_root() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().display().to_string();
-        let cwd = effective_terminal_cwd(None, &ws).unwrap();
+        let ctx = test_ctx(dir.path());
+        let cwd = effective_terminal_cwd(&ctx, None, &ws).unwrap();
+        assert_eq!(cwd, dir.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn effective_terminal_cwd_accepts_host_workspace_under_local_binding() {
+        // admin（local 档位）在沙箱档位部署里：绑的是 LocalEnv，工作区是宿主路径。
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().display().to_string();
+        let ctx = test_ctx(dir.path());
+        let cwd = effective_terminal_cwd(&ctx, None, &ws).unwrap();
         assert_eq!(cwd, dir.path().canonicalize().unwrap());
     }
 
     #[test]
     fn effective_terminal_cwd_prefers_explicit_path() {
         let ws_dir = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
+        // 显式 cwd 必须在会话环境看得见的范围内：规范化问的是 `ctx.io()`。
+        let other = ws_dir.path().join("explicit");
+        std::fs::create_dir_all(&other).unwrap();
+        let ctx = test_ctx(ws_dir.path());
         let cwd = effective_terminal_cwd(
-            Some(other.path().to_path_buf()),
+            &ctx,
+            Some(other.clone()),
             ws_dir.path().to_str().unwrap(),
         )
         .unwrap();
-        assert_eq!(cwd, other.path().canonicalize().unwrap());
+        assert_eq!(cwd, other.canonicalize().unwrap());
     }
 
     #[test]
     fn effective_terminal_cwd_uses_session_workspace_not_thread_local() {
         let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
         let ws = dir.path().display().to_string();
-        let resolved = std::thread::spawn(move || effective_terminal_cwd(None, &ws).unwrap())
-            .join()
-            .unwrap();
+        let other_root = other.path().to_path_buf();
+        // 环境覆盖入参工作区，`ctx` 自己的工作区另给一个：cwd 必须来自入参。
+        let env_root = dir.path().to_path_buf();
+        let resolved = std::thread::spawn(move || {
+            let session =
+                crate::env::SessionEnv::open_roots("test", &env_root, &env_root, &env_root)
+                    .expect("session");
+            let ctx = crate::session_ctx::SessionCtx::new(
+                session.environment(),
+                "test",
+                "",
+                &other_root,
+            );
+            effective_terminal_cwd(&ctx, None, &ws).unwrap()
+        })
+        .join()
+        .unwrap();
         let expected = dir.path().canonicalize().unwrap();
         #[cfg(windows)]
         let expected = normalize_terminal_cwd(expected);
@@ -1441,7 +1748,9 @@ mod cwd_tests {
 
     #[test]
     fn effective_terminal_cwd_errors_without_workspace() {
-        let err = effective_terminal_cwd(None, "").unwrap_err().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let err = effective_terminal_cwd(&ctx, None, "").unwrap_err().to_string();
         assert!(err.contains("未设置工作区"), "{err}");
     }
 }
@@ -1451,7 +1760,15 @@ mod cwd_tests {
 /// the long-lived process in a *grandchild* position.
 #[cfg(all(test, unix))]
 mod process_tree_tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
+
+    /// 显式上下文：terminal 入口一律要求 `&SessionCtx`。
+    fn test_ctx(dir: &std::path::Path) -> crate::session_ctx::SessionCtx {
+        let session = crate::env::SessionEnv::open_roots("test", dir, dir, dir).expect("session");
+        crate::session_ctx::SessionCtx::new(session.environment(), "test", "", dir)
+    }
 
     /// Exists and has not been reaped into a zombie (a container whose PID 1 does
     /// not reap orphans would otherwise keep reporting `Z` entries as alive).
@@ -1478,6 +1795,12 @@ mod process_tree_tests {
     fn cancel_kills_forked_grandchild() {
         let _path_lock = crate::test_support::path_env_lock();
         let dir = tempfile::tempdir().unwrap();
+        // 执行路径上分发点已经绑过环境；严格入口要求显式绑定。
+        let _env_guard = crate::env::EnvironmentGuard::enter(
+            crate::env::SessionEnv::open_roots("test", dir.path(), dir.path(), dir.path())
+                .expect("session"),
+        );
+        let ctx = test_ctx(dir.path());
         let ws = dir.path().display().to_string();
         let pidfile = dir.path().join("grandchild.pid");
         // `&` forces the shell to fork, so the recorded pid is a grandchild of the
@@ -1499,6 +1822,7 @@ mod process_tree_tests {
         });
 
         let result = run_terminal_command_streaming(
+            &ctx,
             serde_json::json!({
                 "command": command,
                 "cwd": ws.clone(),
@@ -1507,6 +1831,7 @@ mod process_tree_tests {
             ws,
             |_| {},
             Some(cancel),
+            None,
             None,
             None,
         )
@@ -1519,7 +1844,15 @@ mod process_tree_tests {
             .trim()
             .parse()
             .expect("pid");
-        let alive = process_is_alive(pid);
+        // `SIGKILL` 是异步投递：killpg 返回时目标进程可能还没被调度到退出，
+        // 立刻断言会随 CI 负载随机变红（本机快、CI 慢，正好是历史现象）。
+        // 给一个上限等它真的死掉，而不是把用例删掉或加环境门禁。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut alive = process_is_alive(pid);
+        while alive && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+            alive = process_is_alive(pid);
+        }
         if alive {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }

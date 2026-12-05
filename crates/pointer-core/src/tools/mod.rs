@@ -1,5 +1,11 @@
+// 宿主访问门禁（docs/zh-CN/design/session-environment-context.md 阶段 1）：
+// 工具层子树禁止裸碰宿主 fs / Path 判定 / dirs / tempfile，一律走 host:: 具名资源
+// 或持有 Environment。合法例外必须在使用点 #[allow] 并写清用的是哪个资源。
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 pub mod ask_user;
 pub mod builtin;
+pub mod context;
 pub mod cron_job;
 pub mod display;
 pub mod file;
@@ -35,7 +41,24 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub type ToolHandler = Arc<dyn Fn(serde_json::Value) -> Result<String> + Send + Sync>;
+/// 工具实现：**显式接收会话上下文**。
+///
+/// 签名里带 `&SessionCtx` 是这次收口的关键：环境由分发点
+/// （[`ToolRegistry::invoke`]）构造一次并传下来，工具子树不再向线程局部 /
+/// 回合快照要环境（见 `docs/zh-CN/design/session-environment-context.md` §4.2）。
+/// 拿不到上下文就报错，不按部署档位回落宿主。
+pub type ToolHandler =
+    Arc<dyn Fn(&crate::session_ctx::SessionCtx, serde_json::Value) -> Result<String> + Send + Sync>;
+
+/// 不需要会话上下文的处理器（工具自检 / 纯计算 / 已有自己的宿主状态）。
+///
+/// 显式声明「这里确实不用环境」，而不是让签名里多一个被忽略的参数。
+pub fn plain_handler<F>(handler: F) -> ToolHandler
+where
+    F: Fn(serde_json::Value) -> Result<String> + Send + Sync + 'static,
+{
+    Arc::new(move |_ctx: &crate::session_ctx::SessionCtx, args| handler(args))
+}
 
 /// Parse model/provider `function.arguments` into a JSON value for tool handlers.
 ///
@@ -682,7 +705,20 @@ impl ToolRegistry {
         out
     }
 
-    pub fn invoke(&self, name: &str, args: serde_json::Value) -> Result<String> {
+    pub fn invoke(
+        &self,
+        ctx: &crate::tools::context::ToolContext,
+        name: &str,
+        args: serde_json::Value,
+    ) -> Result<String> {
+        // 会话上下文在分发点构造**一次**，随调用传给工具实现。工具体不再查线程局部
+        // / 回合快照要环境（`ctx.io()` 就是唯一答案）。
+        //
+        // `ToolContextGuard` 仍然保留：它负责身份（`session_user_id`）与工作区覆盖，
+        // 这些还是线程局部；`tools/` 之外的层（`media` / `skills` / `plugins`）也还在
+        // 读它。等阶段 3 全线推完再删。
+        let session_ctx = ctx.to_session_ctx();
+        let _ctx_guard = crate::tools::context::ToolContextGuard::enter(ctx.clone());
         let g = self.inner.read();
         let entry = g
             .get(name)
@@ -692,7 +728,9 @@ impl ToolRegistry {
         // A handler panic must not unwind into the agent loop: it would kill the run
         // task before it can write a terminal status, leaving the session stuck with
         // no error surfaced. Convert it into a normal tool failure instead.
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(args))) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handler(&session_ctx, args)
+        })) {
             Ok(result) => result,
             Err(payload) => {
                 let detail = crate::logging::panic_payload_message(payload.as_ref());
@@ -958,7 +996,7 @@ mod openai_tools_schema_tests {
                 "medium",
                 true,
                 "doc",
-                Arc::new(|_| Ok(String::new())),
+                Arc::new(|_ctx, _| Ok(String::new())),
             )
             .with_final_reply(true),
         );
@@ -992,7 +1030,7 @@ mod openai_tools_schema_tests {
                 "low",
                 false,
                 doc,
-                Arc::new(|_| Ok(String::new())),
+                Arc::new(|_ctx, _| Ok(String::new())),
             )
             .with_schema(serde_json::json!({
                 "type": "object",
@@ -1020,7 +1058,7 @@ mod openai_tools_schema_tests {
                 "high",
                 true,
                 doc,
-                Arc::new(|_| Ok(String::new())),
+                Arc::new(|_ctx, _| Ok(String::new())),
             )
             .with_schema(serde_json::json!({
                 "type": "object",
@@ -1045,7 +1083,7 @@ mod openai_tools_schema_tests {
                 "low",
                 false,
                 "### `skill_read`\n-",
-                Arc::new(|_| Ok(String::new())),
+                Arc::new(|_ctx, _| Ok(String::new())),
             )
             .with_schema(serde_json::json!({
                 "type": "object",
@@ -1067,7 +1105,7 @@ mod openai_tools_schema_tests {
                 "low",
                 false,
                 "### `task_board_patch`\n-",
-                Arc::new(|_| Ok(String::new())),
+                Arc::new(|_ctx, _| Ok(String::new())),
             )
             .with_schema(serde_json::json!({
                 "type": "object",
@@ -1228,7 +1266,7 @@ mod openai_tools_schema_tests {
                     "low",
                     false,
                     doc,
-                    Arc::new(|_| Ok(String::new())),
+                    Arc::new(|_ctx, _| Ok(String::new())),
                 )
                 .with_schema(schema),
             );
@@ -1269,7 +1307,7 @@ mod openai_tools_schema_tests {
                     "low",
                     false,
                     shared,
-                    Arc::new(|_| Ok(String::new())),
+                    Arc::new(|_ctx, _| Ok(String::new())),
                 )
                 .with_schema(serde_json::json!({
                     "type": "object",
@@ -1319,7 +1357,7 @@ mod openai_tools_schema_tests {
                 "high",
                 false,
                 "plain doc without schema fence",
-                Arc::new(|_| Ok(String::new())),
+                Arc::new(|_ctx, _| Ok(String::new())),
             )
             .with_schema(schema),
         );
@@ -1385,7 +1423,7 @@ mod subagent_inheritance_tests {
             "low",
             false,
             "test doc",
-            Arc::new(|_| Ok(String::new())),
+            Arc::new(|_ctx, _| Ok(String::new())),
         )
     }
 
@@ -1421,7 +1459,7 @@ mod invoke_panic_tests {
     #[test]
     fn handler_panic_becomes_tool_error() {
         let registry = ToolRegistry::new();
-        let handler: ToolHandler = Arc::new(|_args| panic!("boom inside handler"));
+        let handler: ToolHandler = Arc::new(|_ctx, _args| panic!("boom inside handler"));
         registry.register(ToolEntry::new(
             "panicking_tool",
             "test",
@@ -1432,7 +1470,7 @@ mod invoke_panic_tests {
         ));
 
         let err = registry
-            .invoke("panicking_tool", serde_json::json!({}))
+            .invoke(&crate::tools::context::ToolContext::local_default(),"panicking_tool", serde_json::json!({}))
             .expect_err("panic must surface as an error, not unwind");
         let text = err.to_string();
         assert!(text.contains("panicking_tool"), "{text}");
@@ -1442,8 +1480,8 @@ mod invoke_panic_tests {
     #[test]
     fn registry_stays_usable_after_handler_panic() {
         let registry = ToolRegistry::new();
-        let panicking: ToolHandler = Arc::new(|_args| panic!("boom"));
-        let healthy: ToolHandler = Arc::new(|_args| Ok("ok".to_string()));
+        let panicking: ToolHandler = Arc::new(|_ctx, _args| panic!("boom"));
+        let healthy: ToolHandler = Arc::new(|_ctx, _args| Ok("ok".to_string()));
         registry.register(ToolEntry::new(
             "panicking_tool",
             "test",
@@ -1462,11 +1500,11 @@ mod invoke_panic_tests {
         ));
 
         assert!(registry
-            .invoke("panicking_tool", serde_json::json!({}))
+            .invoke(&crate::tools::context::ToolContext::local_default(),"panicking_tool", serde_json::json!({}))
             .is_err());
         assert_eq!(
             registry
-                .invoke("healthy_tool", serde_json::json!({}))
+                .invoke(&crate::tools::context::ToolContext::local_default(),"healthy_tool", serde_json::json!({}))
                 .expect("healthy tool"),
             "ok"
         );

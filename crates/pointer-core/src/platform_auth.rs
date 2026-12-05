@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::platform_endpoints;
+use crate::process_entry::ProcessEntry;
 use crate::storage;
 
 const DEFAULT_LOOPBACK_PORT: u16 = 19427;
@@ -79,6 +80,33 @@ struct CachedBalance {
 /// A cached balance younger than this serves the chat gate without any HTTP.
 /// Missing, older, or exhausted snapshots fall back to `GET /auth/partner/balance`.
 const BALANCE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// 本地操作者 id：standalone 部署没有控制面时，会话 / 附件 / 用户级设置
+/// 都归属于这一个本地身份（桌面端单用户）。
+pub const LOCAL_USER_ID: &str = "local";
+
+/// 当前身份归属的用户 id：登录用户优先，standalone 回落到 [`LOCAL_USER_ID`]。
+///
+/// **只在入口层调用**：桌面端 `require_platform_user_id` / `enter_operator`、
+/// Web 端 `platform_session_user_id`、CLI 启动时显式解析操作者。解析结果必须
+/// 显式往下传（`SessionUserIdGuard` 或 `*_for(uid)`），库内部
+/// （`storage::settings_owner_id` / `AppState::runtime_settings_user_id`）不再
+/// 自己回落——拿不到身份就返回 `None` / 报错。
+///
+/// 这样「谁是当前用户」只有一处规则，且只在边界上回答。
+pub fn owner_user_id(auth: &PlatformAuthManager) -> Option<String> {
+    if let Some(uid) = auth.platform_user_id() {
+        let uid = uid.trim();
+        if !uid.is_empty() {
+            return Some(uid.to_string());
+        }
+    }
+    if crate::deployment_mode::is_standalone() {
+        Some(LOCAL_USER_ID.to_string())
+    } else {
+        None
+    }
+}
 
 #[derive(Debug)]
 pub struct PlatformAuthManager {
@@ -461,8 +489,25 @@ impl PlatformAuthManager {
         code_challenge: &str,
         state: &str,
     ) -> String {
+        Self::build_authorize_url_for_redirect_as(
+            &Self::client_id(),
+            redirect_uri,
+            code_challenge,
+            state,
+        )
+    }
+
+    /// 同 [`Self::build_authorize_url_for_redirect`]，但 client_id 由调用方指定。
+    ///
+    /// 服务端（pointer-server）用自己的客户端 id（默认 `pointer-server`），
+    /// 与桌面端的 `pointer-desktop` 区分开——两者的 redirect_uri 规则不同。
+    pub fn build_authorize_url_for_redirect_as(
+        client_id: &str,
+        redirect_uri: &str,
+        code_challenge: &str,
+        state: &str,
+    ) -> String {
         let web = Self::api_base();
-        let client_id = Self::client_id();
         format!(
             "{web}/oauth/authorize?client_id={client_id}&redirect_uri={}&code_challenge={code_challenge}&code_challenge_method=S256&state={state}",
             urlencoding_encode(redirect_uri),
@@ -485,8 +530,11 @@ impl PlatformAuthManager {
         (verifier, challenge)
     }
 
+    /// `client_id` 必须与发起授权时用的一致——控制面把授权码绑定到客户端，
+    /// 换码时换了 id 会被判「授权码与客户端不匹配」。
     pub async fn exchange_authorization_code(
         &self,
+        client_id: &str,
         code: &str,
         code_verifier: &str,
         state: &str,
@@ -495,7 +543,7 @@ impl PlatformAuthManager {
         let client_env = crate::client_env::collect_login_client_env();
         let body = serde_json::json!({
             "grant_type": "authorization_code",
-            "client_id": Self::client_id(),
+            "client_id": client_id,
             "code": code,
             "code_verifier": code_verifier,
             "redirect_uri": redirect_uri,
@@ -1638,7 +1686,13 @@ async fn run_platform_login_flow_inner(
 
     log::info!("platform_auth: exchange start");
     let result = auth
-        .exchange_authorization_code(&code, &verifier, state, &redirect_uri)
+        .exchange_authorization_code(
+            &crate::platform_endpoints::oauth_client_id(),
+            &code,
+            &verifier,
+            state,
+            &redirect_uri,
+        )
         .await;
     match &result {
         Ok(_) => log::info!("platform_auth: exchange done ok"),
@@ -1653,9 +1707,323 @@ async fn run_platform_login_flow_inner(
     result
 }
 
+/// 管理员判定：**唯一入口**。会话列表可见范围、设置入口可见性、平台设置写入
+/// 全部走这里，不要再各自拼规则（那样会出现「能进设置页但看不到别人的会话」）。
+///
+/// 两个身份各自独立判定，这里是两者之或：
+/// - 平台管理员——只认控制面签发的会话票，见 [`is_platform_admin_session`]。
+/// - 本地管理员——这台机器上的管理员（桌面壳 / 名单 / 本地运维会话），
+///   见 [`is_local_admin_session`]。
+///
+/// **不包含执行环境档位**：`env::provider::ProviderConfig::is_admin` 只看
+/// `[auth] admins` 名单，不要改成调用本函数。平台模式是多租户，管理员身份由
+/// 控制面签发，不等于可以在这台机器上绕过沙箱；把票管理员降级成「宿主直跑」
+/// 是安全回退。这条边界是刻意的，不是遗漏。
+pub fn is_admin_session(
+    ticket_is_admin: bool,
+    standalone: bool,
+    session_user_id: Option<&str>,
+) -> bool {
+    is_admin_session_with(
+        &crate::server_config::admin_accounts(),
+        ticket_is_admin,
+        standalone,
+        session_user_id,
+        crate::process_entry::current(),
+    )
+}
+
+/// [`is_admin_session`] 的纯函数形态：管理员名单与入口形态由调用方给出，
+/// 便于矩阵单测。
+pub(crate) fn is_admin_session_with(
+    admin_accounts: &[String],
+    ticket_is_admin: bool,
+    standalone: bool,
+    session_user_id: Option<&str>,
+    entry: ProcessEntry,
+) -> bool {
+    is_platform_admin_session(ticket_is_admin)
+        || is_local_admin_session(admin_accounts, standalone, session_user_id, entry)
+}
+
+/// 平台管理员：只认控制面签发的会话票。
+///
+/// 权限面是平台连接、分享这类**平台级**能力。票里的身份由控制面维护，本机不做
+/// 二次推断——名单与桌面壳都不是平台管理员。
+pub fn is_platform_admin_session(ticket_is_admin: bool) -> bool {
+    ticket_is_admin
+}
+
+/// 本地管理员：这台机器上的管理员。
+///
+/// 三条规则取并集：
+/// 1. 桌面壳恒真（[`ProcessEntry::Desktop`]）——装在自己电脑上的客户端，
+///    机主就是管理员，不需要额外声明名单。
+/// 2. `[auth] admins` 名单命中（[`crate::server_config::is_admin_account`]）——
+///    部署方声明的「这台机器的管理员」，两种部署模式都认。平台模式下控制面把
+///    `is_platform_admin` 固定为 false（admin 侧 `user_json` 还没接角色表），
+///    名单是部署方唯一的声明途径。
+/// 3. `standalone` + 本地运维会话（桌面端无 Web 会话 / 本地密码登录）——
+///    见 [`is_local_operator_session`]。放行的只是机主，不是所有连上来的人：
+///    SSO 会话的 user id 是 `provider:subject`（`server/src/auth_routes.rs` 的
+///    `federated_user_id`，且会话票里写死非管理员），他们只是这台机器接入的普通
+///    成员，改不了平台级设置与调试开关。standalone 只是没有控制面，不是没有身份。
+///
+/// 不含会话票：平台管理员身份不等于能改这台机器的特权设置。
+pub fn is_local_admin_session(
+    admin_accounts: &[String],
+    standalone: bool,
+    session_user_id: Option<&str>,
+    entry: ProcessEntry,
+) -> bool {
+    entry == ProcessEntry::Desktop
+        || session_user_id
+            .map(|uid| crate::server_config::admin_account_matches(admin_accounts, uid))
+            .unwrap_or(false)
+        || (standalone && is_local_operator_session(session_user_id))
+}
+
+/// 本地运维会话：没有 Web 会话（桌面客户端），或本地密码登录会话。
+///
+/// 桌面客户端不经过 `web_request_auth` 的请求作用域，`platform_user_id()` 为空，
+/// 机主就是运维者；本地密码登录由 `local_auth` 建会话，user id 固定是
+/// [`crate::local_auth::local_user_id`]。其他任何 id（含 SSO 的 `provider:subject`）
+/// 都不算。
+pub fn is_local_operator_session(session_user_id: Option<&str>) -> bool {
+    match session_user_id.map(str::trim) {
+        None | Some("") => true,
+        Some(id) => id == crate::local_auth::local_user_id(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LISTED_ADMIN: &str = "ops-listed-1";
+
+    fn admin_list() -> Vec<String> {
+        vec![LISTED_ADMIN.to_string()]
+    }
+
+    /// 管理员判定的完整矩阵：`(会话形态) × (票) × (部署模式) × (入口)`。
+    ///
+    /// 会话形态覆盖：桌面端无 Web 会话、空白 id、本地密码登录、SSO、名单命中、
+    /// 普通平台账号。6 × 票 2 × 部署模式 2 × 入口 2 = 48 组，每组同时校验两个
+    /// 布尔：平台管理员只跟票走，本地管理员看入口 / 名单 / standalone 运维会话。
+    #[test]
+    fn admin_session_matrix_covers_every_viewer_shape() {
+        let list = admin_list();
+        let cases: Vec<(&str, Option<&str>, bool, bool)> = vec![
+            // (形态, 会话 id, standalone 下是本地管理员?, platform 下是本地管理员?)
+            ("桌面端无 Web 会话", None, true, false),
+            ("空白会话 id", Some("   "), true, false),
+            ("本地密码登录", Some(crate::local_auth::local_user_id()), true, false),
+            ("SSO 会话", Some("dingtalk:union-1"), false, false),
+            ("名单命中", Some(LISTED_ADMIN), true, true),
+            ("普通平台账号", Some("u-1001"), false, false),
+        ];
+        let mut checked = 0;
+        for entry in [ProcessEntry::Desktop, ProcessEntry::Server] {
+            for standalone in [true, false] {
+                for ticket in [true, false] {
+                    for (shape, uid, local_standalone, local_platform) in &cases {
+                        // 桌面壳恒为本地管理员；服务端壳按部署模式给出答案。
+                        let expected_local = entry == ProcessEntry::Desktop
+                            || if standalone {
+                                *local_standalone
+                            } else {
+                                *local_platform
+                            };
+                        let expected_platform = ticket;
+                        let ctx = format!(
+                            "shape={shape} ticket={ticket} standalone={standalone} entry={entry:?} uid={uid:?}"
+                        );
+                        assert_eq!(
+                            is_platform_admin_session(ticket),
+                            expected_platform,
+                            "平台管理员: {ctx}"
+                        );
+                        assert_eq!(
+                            is_local_admin_session(&list, standalone, *uid, entry),
+                            expected_local,
+                            "本地管理员: {ctx}"
+                        );
+                        assert_eq!(
+                            is_admin_session_with(&list, ticket, standalone, *uid, entry),
+                            expected_local || expected_platform,
+                            "管理员（两者之或）: {ctx}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 48, "矩阵必须覆盖 6 形态 × 票 2 × 部署模式 2 × 入口 2");
+    }
+
+    /// 桌面壳恒为本地管理员：票 false、名单空、SSO 会话也一样。
+    ///
+    /// 同一会话在服务端壳上仍不是管理员——服务端 / Web 的判定不变。
+    #[test]
+    fn desktop_shell_is_local_admin_even_for_sso_users() {
+        let empty: Vec<String> = Vec::new();
+        let sso = Some("dingtalk:union-1");
+        assert!(is_local_admin_session(
+            &empty,
+            false,
+            sso,
+            ProcessEntry::Desktop
+        ));
+        assert!(!is_local_admin_session(
+            &empty,
+            false,
+            sso,
+            ProcessEntry::Server
+        ));
+        assert!(!is_platform_admin_session(false));
+    }
+
+    /// 名单命中在两种部署模式都算本地管理员——平台模式没有别的声明途径。
+    #[test]
+    fn listed_admin_is_local_admin_in_both_deployment_modes() {
+        let list = admin_list();
+        assert!(is_local_admin_session(
+            &list,
+            false,
+            Some(LISTED_ADMIN),
+            ProcessEntry::Server
+        ));
+        assert!(is_local_admin_session(
+            &list,
+            true,
+            Some(LISTED_ADMIN),
+            ProcessEntry::Server
+        ));
+        // 名单是精确匹配：前缀 / 大小写都不算。
+        assert!(!is_local_admin_session(
+            &list,
+            false,
+            Some("ops-listed"),
+            ProcessEntry::Server
+        ));
+        assert!(!is_local_admin_session(
+            &list,
+            false,
+            Some("OPS-LISTED-1"),
+            ProcessEntry::Server
+        ));
+        assert!(!is_local_admin_session(
+            &list,
+            false,
+            None,
+            ProcessEntry::Server
+        ));
+    }
+
+    /// 回归：standalone + SSO 用户 → 不是管理员（上一轮刚修的结论不能回退）。
+    #[test]
+    fn platform_admin_session_keeps_sso_users_out_of_standalone_admin() {
+        let list = admin_list();
+        assert!(!is_local_admin_session(
+            &list,
+            true,
+            Some("dingtalk:union-1"),
+            ProcessEntry::Server
+        ));
+        assert!(!is_local_admin_session(
+            &list,
+            true,
+            Some("u-1001"),
+            ProcessEntry::Server
+        ));
+        assert!(is_local_admin_session(
+            &list,
+            true,
+            Some(crate::local_auth::local_user_id()),
+            ProcessEntry::Server
+        ));
+        // 桌面客户端没有 Web 会话，机主就是本地运维者。
+        assert!(is_local_admin_session(
+            &list,
+            true,
+            None,
+            ProcessEntry::Server
+        ));
+        assert!(is_local_admin_session(
+            &list,
+            true,
+            Some("   "),
+            ProcessEntry::Server
+        ));
+    }
+
+    /// 服务端壳的本地管理员：只看名单与 standalone 运维会话，不看票。
+    #[test]
+    fn server_shell_local_admin_reads_list_and_operator_only() {
+        let list = admin_list();
+        assert!(!is_local_admin_session(
+            &list,
+            false,
+            Some(crate::local_auth::local_user_id()),
+            ProcessEntry::Server
+        ));
+        assert!(!is_local_admin_session(
+            &list,
+            false,
+            None,
+            ProcessEntry::Server
+        ));
+        assert!(is_local_admin_session(
+            &list,
+            true,
+            Some(crate::local_auth::local_user_id()),
+            ProcessEntry::Server
+        ));
+        assert!(is_local_admin_session(
+            &list,
+            false,
+            Some(LISTED_ADMIN),
+            ProcessEntry::Server
+        ));
+    }
+
+    /// 票管理员只买到平台面：服务端壳上他不是本地管理员。
+    #[test]
+    fn ticket_admin_is_platform_surface_only() {
+        let list = admin_list();
+        assert!(is_platform_admin_session(true));
+        assert!(!is_platform_admin_session(false));
+        assert!(!is_local_admin_session(
+            &list,
+            false,
+            Some("u-1001"),
+            ProcessEntry::Server
+        ));
+        assert!(!is_local_admin_session(
+            &list,
+            true,
+            Some("u-1001"),
+            ProcessEntry::Server
+        ));
+        // 两个布尔可以同时为真：桌面壳上的票管理员。
+        assert!(is_local_admin_session(
+            &list,
+            true,
+            Some("u-1001"),
+            ProcessEntry::Desktop
+        ));
+    }
+
+    #[test]
+    fn local_operator_session_matches_only_the_local_user_id() {
+        assert!(is_local_operator_session(None));
+        assert!(is_local_operator_session(Some("")));
+        assert!(is_local_operator_session(Some(
+            crate::local_auth::local_user_id()
+        )));
+        assert!(!is_local_operator_session(Some("oidc:alice@example.com")));
+    }
 
     #[test]
     fn refresh_auth_failure_uses_http_status_not_proxy_noise() {
@@ -1895,6 +2263,14 @@ mod tests {
             PlatformAuthManager::api_base()
         )));
         assert!(url.contains("client_id=pointer-desktop"));
+        // 服务端走自己的 client_id，桌面端默认值不受影响
+        let server_url = PlatformAuthManager::build_authorize_url_for_redirect_as(
+            "pointer-server",
+            "https://pointer-server-01.example.com/api/auth/oauth/callback",
+            "challenge",
+            "state",
+        );
+        assert!(server_url.contains("client_id=pointer-server"));
         assert!(url.contains("code_challenge=challenge_abc"));
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("state=pointer-app"));

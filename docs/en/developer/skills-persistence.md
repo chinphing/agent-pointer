@@ -6,11 +6,12 @@ English | [简体中文](../../zh-CN/developer/skills-persistence.md)
 
 | Layer | Path | Source | How to modify |
 |------|------|------|----------|
-| **User library** | `~/.pointer/skills/` | `skill_import`, external one-click import, coder sub-agent edits | **`run_subagent` → coder** (`file_*`); **`skill_import`** installs only |
-| **Compatibility library** | `~/.agents/skills/` | Codex / Agent standard directory (read-only load) | ❌ (`skill_import` copies into the user library, after which coder can edit) |
-| **System library** | `{data_dir}/PointerApp/skills/` | App bundled sync | ❌ (protected by `.bundled_manifest`) |
+| **User library** | `{home}/.pointer/skills/user/` (sandbox guest: `/home/pointer/.pointer/skills/user/`) | `skill_import`, external one-click import, coder sub-agent edits; control-plane `library=user` sync; can open via Create Project → skill directory | **`run_subagent` → coder** (`file_*`); **`skill_import`** installs only |
+| **Org library** | `{home}/.pointer/skills/org/` → symlink `{app_data}/org-skills/` (containers also `:ro` overlay the same path) | Control-plane `library=org` sync | ❌ (policy read-only) |
+| **System library** | `{home}/.pointer/skills/system/` → symlink `{app_data}/skills/` (containers also `:ro` overlay the same path) | Install tree / shared system skills | ❌ |
+| **Compatibility library** | `~/.agents/skills/` | Probe/import source only when no session is bound; **not a session root after bind** | ❌ (`skill_import` copies into the user library, after which coder can edit) |
 
-Runtime load order: **user library** → **`~/.agents/skills`** → **system library**; for the same id, whichever is scanned first wins.
+After a session is bound, scan order is `skills/user` → `skills/org` → `skills/system` (`skill_roots`); for the same id, whichever is scanned first wins. Enterprise plugins mirror this: `{app_data}/org-plugins/` → `{home}/.pointer/plugins/org/`.
 
 System library sync rules (same shape as Hermes):
 
@@ -18,7 +19,7 @@ System library sync rules (same shape as Hermes):
 - Local hash **matches** the manifest → a new version may be pulled
 - **Mismatch** → treated as modified, overwrite skipped
 
-User library metadata: `~/.pointer/skills/.usage.json` (`agentCreated`, `pinned`, etc.).
+User library metadata: `{home}/.pointer/skills/.usage.json` (`agentCreated`, `pinned`, etc.; under the bound user home after session bind).
 
 ## First launch: external Skills probe
 
@@ -97,12 +98,55 @@ The repository `skills/` is packaged with the app; at startup it is synced to **
 [anthropics/skills](https://github.com/anthropics/skills) (MIT, with `SKILL.md` and `scripts/`)
 — see `skills/find-skills`. Do not hand-write a trimmed-down version in this repository, and do not sync it into the packaged directory `skills/`.
 
+## In-process registry isolation (aligned with disk user settings)
+
+| Item | Disk | Memory | Rule |
+|------|------|--------|------|
+| `user_settings` / enable lists | Per-user file | **No process cache** (read by uid) | Already aligned |
+| Skill catalog `SkillRegistry` | Per-user trees + shared org/system | **`SkillRegistryStore` keyed by `user_key`** | No global singleton clobber |
+| External agents `AgentRegistry` | Per-user `agents/` | **`AgentRegistryStore` keyed by `user_key`** | Same as skills |
+| Plugin discovery `PluginRegistry` | Per-user trees | Already session-scope bucketed | Activation writes into **that user’s** skill/agent buckets |
+| Share / platform model defaults | Shared | Shared | Keep |
+| `ToolRegistry` / MCP | — | Process-wide tool surface | **Follow-up**: per-user or per-session views |
+
+Uid resolution matches `load_user_settings`: `current_session_user_id` first, else platform identity.
+
+## Settings UI list (APP / Web)
+
+Runtime discovery roots are the **bound user** tree
+`{home}/.pointer/skills/{user,org,system}` (see user-directory isolation).
+Boot-time `reload_meta` has no user environment — it must **not wipe**
+that user’s already-loaded external skills. Opening settings always rescans
+**that user’s** bucket after `bind_settings_user_env` (`skills_for_ui`);
+builtins alone make `list()` non-empty, so “rescan only when empty” would
+leave org/system invisible.
+
+System and org skills are one shared tree for every user: under each user home
+they are **symlinks** to `{app_data}/skills` and `{app_data}/org-skills`.
+Docker / remote sandboxes also `:ro` overlay those trees onto the guest paths.
+While a sandbox is up, host overlay mount points may carry `deny delete` ACLs
+so symlink replacement fails — settings LocalEnv then **overlays the shared
+trees in PathMap**, so lists still match the sandbox (no per-user copy).
+
+`skill_read` for bundled resources (anything other than `SKILL.md`) must use
+session IO (`path_is_file_in_session` / `read_text_in_session`), not host `fs`:
+in a sandbox `skill.source` is a guest path whose host mount point is empty.
+
+Settings `list` / `reload-meta` / zip import must go through
+`AppState::skills_for_ui` / `import_skill_zip_for_ui`
+(internal `bind_settings_user_env`), shared by APP (Tauri) and Web (server).
+Otherwise the UI shows “All 0 / no matching skills”.
+
 ## Implementation entry points
 
+- `crates/pointer-core/src/skills/store.rs` — `SkillRegistryStore` (by `user_key`)
+- `crates/pointer-core/src/agents/store.rs` — `AgentRegistryStore` (by `user_key`)
+- `crates/pointer-core/src/tools/skill.rs` — `skill_read` / `skill_import` resolve the bucket at invoke via session uid
 - `crates/pointer-core/src/agents/mod.rs` — `resolve_skill_ids` / `sub_agent_skill_ids`
 - `crates/pointer-core/src/chat_service/session.rs` — load overrides from settings
+- `crates/pointer-core/src/chat_service/app_state.rs` — `skills()` / `skills_for` / `skills_for_ui` / `bind_settings_user_env`
 - `crates/pointer-core/src/skills/provenance.rs` — manifest, mutable determination
-- `crates/pointer-core/src/skills/external.rs` — dual-directory load, bundled sync
+- `crates/pointer-core/src/skills/external.rs` — user-tree load, bundled sync
 - `crates/pointer-core/src/skills/external_probe.rs` — first external probe and import
 - `crates/pointer-core/src/skills/curator.rs` — user library housekeeping
 - `src/components/skills/ExternalSkillsImportModal.vue` — first-import dialog

@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onErrorCaptured, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ArrowLeft, Bug, Sparkles, Bot, Cpu, MessageSquare, Clock, Info, Settings, Puzzle, Plug, Gauge } from 'lucide-vue-next'
-import { isTauriRuntime } from '../../lib/runtime'
+import { ArrowLeft, Bug, Sparkles, Bot, Cpu, MessageSquare, Clock, Info, Settings, Puzzle, Plug, Gauge, SlidersHorizontal } from 'lucide-vue-next'
 import { useWindowChrome } from '../../composables/useWindowChrome'
+import { shouldShowAdminDebugSection, useIsAppAdmin } from '../../composables/useAppAdmin'
 import WindowDragRegion from '../layout/WindowDragRegion.vue'
 import WindowControls from '../layout/WindowControls.vue'
 import { useSettingsStore } from '../../stores/settings'
@@ -14,6 +14,7 @@ import AssistantSettingsPanel from './panels/AssistantSettingsPanel.vue'
 import GenerationSettingsPanel from './panels/GenerationSettingsPanel.vue'
 import ModelSettingsPanel from './panels/ModelSettingsPanel.vue'
 import DebugSettingsPanel from './panels/DebugSettingsPanel.vue'
+import PreferencesSettingsPanel from './panels/PreferencesSettingsPanel.vue'
 import AutomationSettingsPanel from './panels/AutomationSettingsPanel.vue'
 import AboutSettingsPanel from './panels/AboutSettingsPanel.vue'
 import UsageSettingsPanel from './panels/UsageSettingsPanel.vue'
@@ -29,11 +30,14 @@ const emit = defineEmits<{
 const props = withDefaults(defineProps<{
   initialSection?: string
 }>(), {
-  initialSection: 'assistant'
+  initialSection: 'preferences'
 })
 
 const s = useSettingsStore()
 const platformAuth = usePlatformAuthStore()
+// 特权分区（assistant / models / generation / channels / debug）是本机特权面：
+// 平台管理员与本地管理员都可见。平台连接入口另见 AppShell 的 `useIsPlatformAdmin`。
+const isAppAdmin = useIsAppAdmin()
 
 const activeSection = ref(props.initialSection)
 const mainEl = ref<HTMLElement | null>(null)
@@ -64,12 +68,14 @@ onErrorCaptured(err => {
 // 系统设置页很长，切换分区时 main 滚动位置会残留；显式归零，
 // 避免切到内容较短的分区时视觉上停在旧滚动位置。
 watch(activeSection, () => {
+  renderError.value = ''
   nextTick(() => {
     if (mainEl.value) mainEl.value.scrollTop = 0
   })
 })
 
 const alwaysSectionDefs = [
+  { id: 'preferences', labelKey: 'settings.sections.preferences', descKey: 'settings.sections.preferencesDesc', icon: SlidersHorizontal },
   { id: 'automation', labelKey: 'settings.sections.automation', descKey: 'settings.sections.automationDesc', icon: Clock },
   { id: 'channels', labelKey: 'settings.sections.channels', descKey: 'settings.sections.channelsDesc', icon: MessageSquare },
   { id: 'skills', labelKey: 'settings.sections.skills', descKey: 'settings.sections.skillsDesc', icon: Sparkles },
@@ -93,7 +99,10 @@ const {
 } = form
 
 const showAdminDebugSection = computed(() =>
-  s.isPlatformAdmin || platformAuth.isPlatformAdmin || platformAuth.isStandalone
+  shouldShowAdminDebugSection({
+    settingsAdmin: s.isLocalAdmin || s.isPlatformAdmin,
+    sessionAdmin: platformAuth.isPlatformAdmin
+  })
 )
 
 interface SidebarItem {
@@ -121,23 +130,24 @@ const sections = computed<SidebarGroup[]>(() => {
     return sectionItem(def.id, def.labelKey, def.descKey, def.icon)
   }
 
-  const groups: SidebarGroup[] = [
-    {
+  const admin = isAppAdmin.value
+  const groups: SidebarGroup[] = []
+
+  if (admin) {
+    groups.push({
       items: [byId('assistant'), byId('models'), byId('generation')]
-    },
-    {
-      items: [byId('automation'), byId('channels'), byId('skills'), byId('plugins'), byId('mcp')]
-    }
-  ]
+    })
+  }
+
+  const mid: SidebarItem[] = [byId('preferences'), byId('automation')]
+  if (admin) mid.push(byId('channels'))
+  mid.push(byId('skills'), byId('plugins'), byId('mcp'))
+  groups.push({ items: mid })
 
   const systemItems: SidebarItem[] = []
   if (showAdminDebugSection.value) {
     systemItems.push(
       sectionItem('debug', 'settings.sections.debug', 'settings.sections.debugDesc', Bug)
-    )
-  }
-  if (isTauriRuntime() && !platformAuth.isStandalone) {
-    systemItems.push(
     )
   }
   systemItems.push(
@@ -150,6 +160,19 @@ const sections = computed<SidebarGroup[]>(() => {
 
   return groups
 })
+
+watch(
+  () => [props.initialSection, isAppAdmin.value] as const,
+  ([section, admin]) => {
+    const adminOnly = new Set(['assistant', 'models', 'generation', 'channels', 'debug'])
+    if (adminOnly.has(section) && !admin) {
+      activeSection.value = 'preferences'
+      return
+    }
+    activeSection.value = section
+  },
+  { immediate: true }
+)
 
 onMounted(() => {
   initFormFromStore()
@@ -231,6 +254,10 @@ onMounted(() => {
             >
               {{ t('settings.renderError', { error: renderError }) }}
             </div>
+            <section v-if="activeSection === 'preferences'" class="min-h-full flex flex-col">
+              <PreferencesSettingsPanel />
+            </section>
+
             <!-- 保挂载：模型服务编辑在途状态切换分区不丢失（独立于 v-if 链） -->
             <section v-show="activeSection === 'assistant'" class="min-h-full flex flex-col">
               <AssistantSettingsPanel :form="form" />

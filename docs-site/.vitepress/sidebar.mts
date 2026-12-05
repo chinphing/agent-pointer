@@ -44,7 +44,7 @@ export interface SectionSpec {
 /** Preferred order inside a directory; anything not listed follows alphabetically. */
 const PRIORITY: Record<string, string[]> = {
   'zh-CN/user': [
-    'README.md', 'getting-started.md', 'model-providers.md',
+    'README.md', 'getting-started.md', 'login.md', 'model-providers.md',
     'settings.md', 'rules.md', 'workspace.md', 'scheduled-tasks.md', 'cloud-host.md',
     'skills.md', 'im-channels.md', 'subagents.md', 'mcp.md', 'plugins.md',
     'webhook.md', 'standalone-server.md', 'which-build.md', 'project-lint.md',
@@ -59,7 +59,7 @@ const PRIORITY: Record<string, string[]> = {
   'zh-CN/internals': ['README.md', 'llm-prompt-assembly-order.md', 'agent-task-board-and-verification.md'],
   'zh-CN/ui': ['README.md'],
   'en/user': [
-    'README.md', 'getting-started.md', 'model-providers.md',
+    'README.md', 'getting-started.md', 'login.md', 'model-providers.md',
     'settings.md', 'rules.md', 'workspace.md', 'scheduled-tasks.md', 'cloud-host.md',
     'skills.md', 'im-channels.md', 'subagents.md', 'mcp.md', 'plugins.md',
     'webhook.md', 'standalone-server.md', 'which-build.md', 'project-lint.md',

@@ -84,6 +84,7 @@ mod tests {
 
     #[test]
     fn last_assistant_skips_empty_and_tool_roles() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let s = store();
         let conv = "webhook:test";
         let mut empty = ChatMessage::user_text("placeholder");
@@ -104,6 +105,7 @@ mod tests {
 
     #[test]
     fn webhook_run_view_rejects_foreign_source() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let s = store();
         let meta = TriggerMeta {
             webhook_source: Some("other".into()),

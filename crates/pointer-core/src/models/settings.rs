@@ -1707,7 +1707,9 @@ mod unified_sub_agent_concurrency_tests {
 
     #[test]
     fn follows_the_single_visible_knob() {
-        assert_eq!(effective_sub_agent_concurrency(Some(50)), 50);
+        // 上限随机器核数变化（核数×10，夹在 32..=100），所以按 ceiling 断言，不写死 50。
+        let ceiling = max_children_per_agent_ceiling();
+        assert_eq!(effective_sub_agent_concurrency(Some(50)), 50.min(ceiling));
         assert_eq!(effective_sub_agent_concurrency(Some(0)), 1);
         assert_eq!(
             effective_sub_agent_concurrency(Some(u32::MAX)),
@@ -1735,7 +1737,7 @@ mod unified_sub_agent_concurrency_tests {
         );
         assert_eq!(
             effective_sub_agent_concurrency(legacy.max_parallel_sub_agents),
-            50,
+            50.min(max_children_per_agent_ceiling()),
             "a legacy maxChildrenPerAgent=8 must not pin the fan-out"
         );
     }
@@ -2039,6 +2041,11 @@ fn default_collapse_process_by_default() -> bool {
     false
 }
 
+/// Default: show the per-turn file-change summary under chat turns.
+fn default_show_turn_file_changes() -> bool {
+    true
+}
+
 fn default_media_oss_key_prefix() -> String {
     "pointer-media-attachments/".to_string()
 }
@@ -2104,6 +2111,35 @@ impl MediaOssConfig {
     pub fn wants_upload(&self) -> bool {
         self.enabled && !self.bucket.trim().is_empty() && !self.region.trim().is_empty()
     }
+}
+
+/// 按用户隔离的运行时设置。
+///
+/// 这几项决定「我这一次运行/我的终端」长什么样，多用户共用一个
+/// `user_settings.json` 时一个用户改了会影响所有人。因此单独存到
+/// `user-settings/<uid>.json`，读取时覆盖全局值。
+///
+/// 全局文件里的同名项仍然有效，作为「没设置过的用户的默认值」。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UserRuntimeOverlay {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "terminalEnvOverrides"
+    )]
+    pub terminal_env_overrides: Option<std::collections::HashMap<String, String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "maxParallelToolCalls"
+    )]
+    pub max_parallel_tool_calls: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "maxParallelSubAgents"
+    )]
+    pub max_parallel_sub_agents: Option<u32>,
 }
 
 /// Persisted user preferences (theme, optional UI cache).
@@ -2179,6 +2215,12 @@ pub struct UserSettings {
         rename = "collapseProcessByDefault"
     )]
     pub collapse_process_by_default: bool,
+    /// Show the per-turn file-change summary under chat turns (UI preference).
+    #[serde(
+        default = "default_show_turn_file_changes",
+        rename = "showTurnFileChanges"
+    )]
+    pub show_turn_file_changes: bool,
     #[serde(default, rename = "mediaOss")]
     pub media_oss: MediaOssConfig,
     // --- Model-service config (user-configurable; persisted in user_settings.json) ---
@@ -2194,8 +2236,8 @@ pub struct UserSettings {
     pub max_tokens: u32,
     #[serde(default = "default_tool_approval_mode", rename = "toolApprovalMode")]
     pub tool_approval_mode: String,
-    #[serde(default, rename = "workspaceRoot")]
-    pub workspace_root: String,
+    // `workspaceRoot` 已移除：工作区是会话级概念，持久化在 `conversations` 表。
+    // 老 `user_settings.json` 里若还留着这个键，serde 会忽略（无 deny_unknown_fields）。
     #[serde(default = "default_lead_agent_id", rename = "leadAgentId")]
     pub lead_agent_id: String,
     #[serde(
@@ -2399,6 +2441,7 @@ impl Default for UserSettings {
             computer_auto_compact: default_computer_auto_compact(),
             play_sound_on_finish: default_play_sound_on_finish(),
             collapse_process_by_default: default_collapse_process_by_default(),
+            show_turn_file_changes: default_show_turn_file_changes(),
             media_oss: MediaOssConfig::default(),
             providers: default_providers_empty(),
             active_provider_id: default_active_provider_id(),
@@ -2406,7 +2449,6 @@ impl Default for UserSettings {
             temperature: platform_default_temperature(),
             max_tokens: platform_default_max_tokens(),
             tool_approval_mode: default_tool_approval_mode(),
-            workspace_root: default_workspace_root(),
             lead_agent_id: default_lead_agent_id(),
             context_compression_enabled: platform_default_context_compression_enabled(),
             context_budget_tokens: platform_default_context_budget_tokens(),
@@ -2944,23 +2986,27 @@ pub struct EffectiveSettingsView {
     pub merged: ModelSettings,
     #[serde(rename = "canEditPlatform")]
     pub can_edit_platform: bool,
+    /// 平台管理员：只认控制面签发的会话票，平台面（连接 / 分享）用它。
     #[serde(rename = "isPlatformAdmin")]
     pub is_platform_admin: bool,
+    /// 本地管理员：桌面壳恒真，或 `[auth] admins` 名单命中，或 standalone 运维会话。
+    /// 本机特权面（特权设置分区、调试面板、会话可见范围）用它。
+    #[serde(default, rename = "isLocalAdmin")]
+    pub is_local_admin: bool,
 }
 
 /// Debug-only settings (visible when debug menus are enabled).
 /// Omitted from pointer-server Web API responses for **non-admin** users so
 /// casual clients do not round-trip session-only debug state.
 ///
-/// **Local debug switches are deliberately absent from the list below.**
-/// `debugDumpLlmPrompts`, `rawContentViewEnabled` and `debugMenusEnabled` are
-/// per-machine debugging preferences, not platform configuration. Gating them
-/// on a platform-admin identity meant the standalone desktop app wrote them to
-/// disk correctly and then never read them back:
-/// `strip_debug_keys_from_settings_object` removed the key from the response,
-/// the settings dialog read `undefined`, and the toggle reopened as "off" every
-/// time. Observed: `user_settings.json` held `debugDumpLlmPrompts: true` while
-/// the dialog showed it disabled.
+/// **The debug switches below are admin-only and server-retained.** They are
+/// listed on purpose: a non-admin GET omits them (so the Web client never sees
+/// or edits debug state), and a non-admin PUT runs
+/// [`preserve_platform_debug_settings_in_user`] /
+/// [`preserve_platform_debug_settings_in_model`], which copies the stored value
+/// over the incoming one. Clients that render the settings page must therefore
+/// treat these keys as read-only for non-admins: absent on read, unchanged on
+/// write. Admins round-trip them normally.
 ///
 /// Scene tier maps (`agentModeLlm` / `mediaUnderstanding` / `computerTierLlm`),
 /// tool-round caps (`maxToolRounds` / `maxSubAgentToolRounds`) and the
@@ -2969,7 +3015,14 @@ pub struct EffectiveSettingsView {
 /// can edit them in Settings and they must round-trip on GET/PUT. Do not list
 /// them here or non-admin saves will drop the user's value.
 const DEBUG_WEB_SETTINGS_JSON_KEYS: &[&str] = &[
+    // Privileged user-level (admin-only UI/write of own file)
     "terminalEnvOverrides",
+    "debugDumpLlmPrompts",
+    "rawContentViewEnabled",
+    "debugMenusEnabled",
+    "debugSaveComputerCaptures",
+    // Share-owned fields still stripped on non-admin GET so round-trip cannot
+    // clobber share via serde defaults (admin sections are hidden in UI).
     "taskBoardShowChildBoards",
     "agentUiOverrides",
     "computerPipelineLlm",
@@ -3087,24 +3140,26 @@ pub fn preserve_platform_debug_settings_in_model(
 /// Re-apply the values that belong to the platform layer, so a non-admin PUT
 /// cannot overwrite them.
 ///
-/// **Local debug switches are deliberately absent.** `debug_dump_llm_prompts`,
-/// `raw_content_view_enabled` and `debug_menus_enabled` live on the user's own
-/// machine; they are not platform state and nobody else administers them.
-/// Keeping them here meant the desktop app accepted the toggle, then quietly
-/// restored the previous value from disk before writing — the switch snapped
-/// back on every save, no matter how many times it was flipped.
-/// `debug_save_computer_captures` was never listed, which is exactly why that
-/// one always worked.
+/// **The debug switches are admin-only, so they are kept.** `debug_dump_llm_prompts`,
+/// `raw_content_view_enabled`, `debug_menus_enabled`, `debug_save_computer_captures`
+/// and `terminal_env_overrides` are stripped from a non-admin GET, which means the
+/// incoming PUT carries serde defaults for them, not user intent — restoring the
+/// stored value is the whole point. Admins round-trip these fields and callers
+/// skip this helper for them.
 pub fn preserve_platform_debug_settings_in_user(
     incoming: &mut UserSettings,
     existing: &UserSettings,
 ) {
+    // Privileged user-level fields — non-admin GET omits them.
     incoming.terminal_env_overrides = existing.terminal_env_overrides.clone();
+    incoming.debug_dump_llm_prompts = existing.debug_dump_llm_prompts;
+    incoming.raw_content_view_enabled = existing.raw_content_view_enabled;
+    incoming.debug_menus_enabled = existing.debug_menus_enabled;
+    incoming.debug_save_computer_captures = existing.debug_save_computer_captures;
+    // Share-owned fields stripped on non-admin GET.
     incoming.task_board_show_child_boards = existing.task_board_show_child_boards;
     incoming.agent_ui_overrides = existing.agent_ui_overrides.clone();
     incoming.agent_task_board_history_trim = existing.agent_task_board_history_trim.clone();
-    // See `preserve_platform_debug_settings_in_model`: the delegation caps are user
-    // preferences (not stripped on GET), so the incoming values must win.
     incoming.computer_pipeline_llm = existing.computer_pipeline_llm.clone();
 }
 
@@ -3127,7 +3182,9 @@ impl serde::Serialize for WebEffectiveSettingsView {
         S: serde::Serializer,
     {
         let mut value = serde_json::to_value(&self.0).map_err(serde::ser::Error::custom)?;
-        let strip_debug = !self.0.is_platform_admin;
+        // 脱敏口径是「是不是这台机器上的管理员」：平台管理员与本地管理员都算，
+        // 与拆分前的 `is_platform_admin` 取值一致，Web 响应不变。
+        let strip_debug = !(self.0.is_platform_admin || self.0.is_local_admin);
         redact_settings_json_for_web_api(&mut value, strip_debug);
         value.serialize(serializer)
     }
@@ -3197,7 +3254,8 @@ pub fn merge_user_platform(user: &UserSettings, platform: &PlatformSettings) -> 
         has_key: platform.providers.iter().any(|p| !p.api_key.is_empty()),
         debug_save_computer_captures: user.debug_save_computer_captures,
         tool_approval_mode: user.tool_approval_mode.clone(),
-        workspace_root: user.workspace_root.clone(),
+        // 工作区不再从用户设置继承：每回合由 `run_chat_inner` 注入会话工作区。
+        workspace_root: String::new(),
         lead_agent_id: user.lead_agent_id.clone(),
         context_compression_enabled: true,
         context_budget_tokens: user.context_budget_tokens,
@@ -5036,6 +5094,9 @@ mod effective_extra_body_tests {
         user.raw_content_view_enabled = true;
         user.debug_dump_llm_prompts = true;
         user.debug_menus_enabled = true;
+        user.debug_save_computer_captures = true;
+        user.terminal_env_overrides
+            .insert("OPENAI_BASE_URL".into(), "http://localhost".into());
         let merged = merge_user_platform(&user, &platform);
         let view = EffectiveSettingsView {
             user,
@@ -5043,17 +5104,20 @@ mod effective_extra_body_tests {
             merged,
             can_edit_platform: false,
             is_platform_admin: false,
+            is_local_admin: false,
         };
         let json = serde_json::to_string(&WebEffectiveSettingsView(view)).unwrap();
         assert!(!json.contains("secret-auth"));
         assert!(!json.contains("sk-live-secret"));
         assert!(!json.contains("oss-secret"));
-        // Local debug switches round-trip for every caller, admin or not: they
-        // are per-machine preferences, and stripping them made the desktop app
-        // save a value it could never read back.
-        assert!(json.contains("rawContentViewEnabled"));
-        assert!(json.contains("debugDumpLlmPrompts"));
-        assert!(json.contains("debugMenusEnabled"));
+        // Admin-only debug switches: a non-admin GET omits them entirely, and the
+        // matching PUT restores the stored values (350d20ed). Seeing them here
+        // would mean the Web client can read debug state it cannot write.
+        assert!(!json.contains("rawContentViewEnabled"), "{json}");
+        assert!(!json.contains("debugDumpLlmPrompts"), "{json}");
+        assert!(!json.contains("debugMenusEnabled"), "{json}");
+        assert!(!json.contains("debugSaveComputerCaptures"), "{json}");
+        assert!(!json.contains("terminalEnvOverrides"), "{json}");
         assert!(json.contains("\"apiKey\":\"****\""));
     }
 
@@ -5075,6 +5139,7 @@ mod effective_extra_body_tests {
             merged,
             can_edit_platform: true,
             is_platform_admin: true,
+            is_local_admin: false,
         };
         let json = serde_json::to_string(&WebEffectiveSettingsView(view)).unwrap();
         assert!(json.contains("debugMenusEnabled"));
@@ -5147,6 +5212,7 @@ mod effective_extra_body_tests {
             merged,
             can_edit_platform: false,
             is_platform_admin: false,
+            is_local_admin: false,
         };
         let json = serde_json::to_string(&WebEffectiveSettingsView(view)).unwrap();
         assert!(json.contains("\"maxSubAgentSpawnDepth\":3"), "{json}");
@@ -5156,25 +5222,35 @@ mod effective_extra_body_tests {
         );
     }
 
-    /// The debug classification itself: these keys must not be in the strip list,
-    /// while the genuinely debug-only ones must stay there.
-    ///
-    /// Local switches (`debugMenusEnabled`, `rawContentViewEnabled`,
-    /// `debugDumpLlmPrompts`) are **not** platform state — they belong to the
-    /// machine, so they must round-trip regardless of platform admin status.
+    /// The debug classification itself: the delegation caps are user preferences
+    /// and must never be stripped, while the admin-only debug switches must be.
     #[test]
     fn delegation_caps_are_not_classified_as_debug_keys() {
         assert!(!DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"maxSubAgentSpawnDepth"));
         assert!(!DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"maxChildrenPerAgent"));
-        assert!(!DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"debugMenusEnabled"));
-        assert!(!DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"rawContentViewEnabled"));
-        assert!(!DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"debugDumpLlmPrompts"));
+        // Admin-only since 350d20ed: stripped from a non-admin GET, and restored
+        // from the stored user settings on a non-admin PUT.
+        assert!(DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"debugMenusEnabled"));
+        assert!(DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"rawContentViewEnabled"));
+        assert!(DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"debugDumpLlmPrompts"));
+        assert!(DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"debugSaveComputerCaptures"));
+        assert!(DEBUG_WEB_SETTINGS_JSON_KEYS.contains(&"terminalEnvOverrides"));
     }
 
+    /// Non-admin PUT: the admin-only debug switches keep the stored value (they
+    /// were stripped from GET, so the incoming field is a serde default, not
+    /// user intent), while the user's own scene tier maps still take the
+    /// incoming value.
     #[test]
-    fn preserve_user_debug_keeps_incoming_scene_tier_maps() {
+    fn preserve_user_debug_keeps_stored_switches_but_incoming_scene_tier_maps() {
         let mut existing = UserSettings::default();
         existing.debug_menus_enabled = true;
+        existing.raw_content_view_enabled = true;
+        existing.debug_dump_llm_prompts = true;
+        existing.debug_save_computer_captures = true;
+        existing
+            .terminal_env_overrides
+            .insert("OPENAI_BASE_URL".into(), "http://stored".into());
         existing.agent_mode_llm.insert(
             "general".into(),
             [(
@@ -5225,15 +5301,24 @@ mod effective_extra_body_tests {
         );
 
         preserve_platform_debug_settings_in_user(&mut incoming, &existing);
-        // Local debug switches are the user's own: `incoming` wins, even for a
-        // non-admin PUT. Restoring `existing` here is what made the settings
-        // toggle snap back to its previous value after every save.
-        assert!(!incoming.debug_menus_enabled);
+        // Admin-only switches: the incoming PUT cannot change them, so the stored
+        // values win (they were absent from the non-admin GET).
+        assert!(incoming.debug_menus_enabled);
+        assert!(incoming.raw_content_view_enabled);
+        assert!(incoming.debug_dump_llm_prompts);
+        assert!(incoming.debug_save_computer_captures);
+        assert_eq!(
+            incoming.terminal_env_overrides.get("OPENAI_BASE_URL"),
+            Some(&"http://stored".to_string())
+        );
+        // Scene tier maps are user preferences: the incoming value wins.
         let general = incoming.agent_mode_llm.get("general").expect("general");
         assert_eq!(general["fast"].model, "custom-fast");
         assert_eq!(general["standard"].model, "custom-standard");
     }
 
+    /// Non-admin GET keeps the user's scene tier maps but not the admin-only
+    /// debug switches: only the switches are stripped.
     #[test]
     fn web_effective_settings_view_keeps_scene_tier_maps_for_non_admin() {
         let platform = PlatformSettings::default();
@@ -5261,11 +5346,13 @@ mod effective_extra_body_tests {
             merged,
             can_edit_platform: false,
             is_platform_admin: false,
+            is_local_admin: false,
         };
         let json = serde_json::to_string(&WebEffectiveSettingsView(view)).unwrap();
         assert!(json.contains("custom-fast"));
         assert!(json.contains("agentModeLlm"));
-        assert!(json.contains("debugMenusEnabled"));
+        // The admin-only switch is stripped for non-admins; the tier map survives.
+        assert!(!json.contains("debugMenusEnabled"), "{json}");
     }
 
     #[test]
@@ -5306,6 +5393,23 @@ mod effective_extra_body_tests {
         // Missing field falls back to the default (false) instead of erroring.
         let absent: UserSettings = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(!absent.collapse_process_by_default);
+    }
+
+    #[test]
+    fn show_turn_file_changes_round_trip_and_default_true() {
+        let default_user = UserSettings::default();
+        assert!(default_user.show_turn_file_changes);
+
+        let user: UserSettings = serde_json::from_value(serde_json::json!({
+            "showTurnFileChanges": false
+        }))
+        .unwrap();
+        assert!(!user.show_turn_file_changes);
+        let json = serde_json::to_value(user).unwrap();
+        assert_eq!(json["showTurnFileChanges"], serde_json::json!(false));
+
+        let absent: UserSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(absent.show_turn_file_changes);
     }
 
     #[test]

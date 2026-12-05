@@ -137,7 +137,7 @@ async fn artifacts_for(store: &AdminStore, release_id: &str) -> Result<Vec<Artif
         "SELECT id, kind, filename, size, signature, created_at, stored_as, sha256
          FROM app_release_artifacts WHERE release_id = ? ORDER BY kind",
     );
-    let rows = sqlx::query::<sqlx::Any>(&sql)
+    let rows = sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(release_id)
         .fetch_all(store.pool())
         .await?;
@@ -149,7 +149,7 @@ pub async fn list_releases(store: &AdminStore, tenant_id: &str) -> Result<Vec<Re
         "SELECT id, version, notes, published, published_at, created_at
          FROM app_releases WHERE tenant_id = ? ORDER BY created_at DESC",
     );
-    let rows = sqlx::query::<sqlx::Any>(&sql)
+    let rows = sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .fetch_all(store.pool())
         .await?;
@@ -180,7 +180,7 @@ pub async fn create_release(
         anyhow::bail!("版本号格式应为 1.2.3（可带 -beta.1 后缀）");
     }
     let existing = store.sql("SELECT id FROM app_releases WHERE tenant_id = ? AND version = ?");
-    if sqlx::query::<sqlx::Any>(&existing)
+    if sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(existing.as_str()))
         .bind(tenant_id)
         .bind(version)
         .fetch_optional(store.pool())
@@ -195,7 +195,7 @@ pub async fn create_release(
         "INSERT INTO app_releases (id, tenant_id, version, notes, published, published_at, created_at)
          VALUES (?, ?, ?, ?, 0, NULL, ?)",
     );
-    sqlx::query::<sqlx::Any>(&sql)
+    sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
         .bind(tenant_id)
         .bind(version)
@@ -216,13 +216,13 @@ pub async fn create_release(
 
 pub async fn delete_release(store: &AdminStore, tenant_id: &str, id: &str) -> Result<()> {
     let sql = store.sql("DELETE FROM app_releases WHERE id = ? AND tenant_id = ?");
-    sqlx::query::<sqlx::Any>(&sql)
+    sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .bind(tenant_id)
         .execute(store.pool())
         .await?;
     let sql = store.sql("DELETE FROM app_release_artifacts WHERE release_id = ?");
-    sqlx::query::<sqlx::Any>(&sql)
+    sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .execute(store.pool())
         .await?;
@@ -238,7 +238,7 @@ pub async fn set_published(
     let sql = store.sql(
         "UPDATE app_releases SET published = ?, published_at = ? WHERE id = ? AND tenant_id = ?",
     );
-    sqlx::query::<sqlx::Any>(&sql)
+    sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(if published { 1 } else { 0 })
         .bind(if published { Some(now_ts()) } else { None })
         .bind(id)
@@ -264,7 +264,7 @@ pub async fn add_artifact(
            (id, release_id, kind, filename, stored_as, size, signature, created_at, sha256)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
-    sqlx::query::<sqlx::Any>(&sql)
+    sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
         .bind(release_id)
         .bind(kind)
@@ -289,7 +289,7 @@ pub async fn find_stored_by_sha(store: &AdminStore, sha256: &str) -> Result<Opti
     let sql = store.sql(
         "SELECT stored_as FROM app_release_artifacts WHERE sha256 = ? LIMIT 1",
     );
-    let row = sqlx::query::<sqlx::Any>(&sql)
+    let row = sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(sha256)
         .fetch_optional(store.pool())
         .await?;
@@ -301,7 +301,7 @@ pub async fn stored_as_referenced(store: &AdminStore, stored_as: &str) -> Result
     let sql = store.sql(
         "SELECT COUNT(*) AS n FROM app_release_artifacts WHERE stored_as = ?",
     );
-    let row = sqlx::query::<sqlx::Any>(&sql)
+    let row = sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(stored_as)
         .fetch_one(store.pool())
         .await?;
@@ -324,7 +324,7 @@ pub async fn reuse_artifacts(
         let sql = store.sql(
             "SELECT COUNT(*) AS n FROM app_release_artifacts WHERE release_id = ? AND kind = ?",
         );
-        let row = sqlx::query::<sqlx::Any>(&sql)
+        let row = sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(to_release)
             .bind(&a.kind)
             .fetch_one(store.pool())
@@ -351,7 +351,7 @@ pub async fn reuse_artifacts(
 
 pub async fn delete_artifact(store: &AdminStore, release_id: &str, kind: &str) -> Result<()> {
     let sql = store.sql("DELETE FROM app_release_artifacts WHERE release_id = ? AND kind = ?");
-    sqlx::query::<sqlx::Any>(&sql)
+    sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(release_id)
         .bind(kind)
         .execute(store.pool())
@@ -488,7 +488,7 @@ pub async fn downloads_list(
           ORDER BY published_at DESC, created_at DESC
           LIMIT ?",
     );
-    let rows = sqlx::query::<sqlx::Any>(&sql)
+    let rows = sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&state.config.tenant_id)
         .bind(limit)
         .fetch_all(state.store.pool())
@@ -564,7 +564,7 @@ async fn latest_response(
          WHERE tenant_id = ? AND published = 1
          ORDER BY published_at DESC, created_at DESC",
     );
-    let row = sqlx::query::<sqlx::Any>(&sql)
+    let row = sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&state.config.tenant_id)
         .fetch_optional(store.pool())
         .await?;
@@ -585,7 +585,7 @@ async fn latest_response(
     let sql = store.sql(
         "SELECT id, kind, filename, signature FROM app_release_artifacts WHERE release_id = ?",
     );
-    let rows = sqlx::query::<sqlx::Any>(&sql)
+    let rows = sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
         .fetch_all(store.pool())
         .await?;
@@ -616,7 +616,7 @@ pub async fn download_file(
 ) -> Response {
     let store = &state.store;
     let sql = store.sql("SELECT stored_as, filename FROM app_release_artifacts WHERE id = ?");
-    let row = match sqlx::query::<sqlx::Any>(&sql)
+    let row = match sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
         .fetch_optional(store.pool())
         .await

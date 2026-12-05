@@ -15,7 +15,9 @@ use std::time::Instant;
 use super::agent_tool_allowlist::{resolve_agent_tools, retain_inheritable_subagent_tools};
 use super::app_state::AppState;
 use super::emit::agent_trace_step_id;
-use super::prompts::{push_agent_role_cacheable_prompts, push_env_to_cacheable};
+use super::prompts::{
+    push_agent_role_cacheable_prompts, push_computer_os_to_cacheable, push_env_to_cacheable,
+};
 use super::self_fork::SelfForkSnapshot;
 use super::sub_agent_task_prompt::{
     build_subagent_initial_user_message, build_subagent_spawn_depth_block,
@@ -217,9 +219,9 @@ pub(super) fn init_sub_agent_session(
         match definition_source {
             SubAgentDefinitionSource::Registered(source_task) => {
                 let agent = state
-                    .agents
+                    .agents()
                     .get(&source_task.agent_id)
-                    .or_else(|| state.agents.get(DEFAULT_AGENT_ID))
+                    .or_else(|| state.agents().get(DEFAULT_AGENT_ID))
                     .ok_or_else(|| anyhow!("未找到 Agent: {}", source_task.agent_id))?;
                 let def = agent.def().clone();
                 let skill_ids = crate::agents::sub_agent_skill_ids(
@@ -227,7 +229,11 @@ pub(super) fn init_sub_agent_session(
                     enabled_skill_ids,
                     agent_skill_overrides,
                 );
-                let (skill_prompts, session_tools) = state.skills.progressive_context(&skill_ids);
+                // 技能注入按会话显式查环境（给了 conversation_id，不是线程绑定）。
+                let skill_env = crate::env::session_env::env_for_conversation(conversation_id);
+                let (skill_prompts, session_tools) = state
+                    .skills()
+                    .progressive_context(skill_env.as_deref().unwrap_or(crate::env::process_io().as_ref()), &skill_ids);
                 let allowed_tools = resolve_agent_tools(&def, &session_tools, &state.tools);
                 let allow_agents = normalize_allow_agents(&crate::agents::effective_allow_agents(
                     &def.allow_agents,
@@ -277,8 +283,9 @@ pub(super) fn init_sub_agent_session(
         task,
         &instance_scope.agent_instance_id,
     );
+    let prompt_workspace_root = crate::env::prompt_workspace_root(conversation_id, &workspace_root);
     let session_vars = SessionInjectVars {
-        workspace_root: workspace_root.as_str(),
+        workspace_root: prompt_workspace_root.as_str(),
     };
     let allowed_tools_line = if allowed_tools.is_empty() {
         "none".into()
@@ -306,7 +313,7 @@ pub(super) fn init_sub_agent_session(
         &instance_scope.agent_instance_id,
     ));
     if spawn_capability == SubAgentSpawnCapability::Registered {
-        if let Some(block) = delegatable_sub_agents_system_block(&state.agents, &allow_agents) {
+        if let Some(block) = delegatable_sub_agents_system_block(&*state.agents(), &allow_agents) {
             session_extras.push(block);
         }
         if let Some(block) = crate::agents::computer_delegation_block(
@@ -318,8 +325,11 @@ pub(super) fn init_sub_agent_session(
         }
     }
     session_extras.extend(skill_prompts.clone());
-    let mut task_dynamic_blocks =
-        build_subagent_task_system_blocks(&task.goal, &task.context, workspace_root.as_str());
+    let mut task_dynamic_blocks = build_subagent_task_system_blocks(
+        &task.goal,
+        &task.context,
+        prompt_workspace_root.as_str(),
+    );
     task_dynamic_blocks.push(build_subagent_spawn_depth_block(
         spawn_depth,
         max_spawn_depth,
@@ -413,6 +423,8 @@ pub(super) async fn prepare_sub_agent_round_prompts(
     let workspace_root = ctx.workspace_root;
     let user_dynamic_inject_enabled = ctx.user_dynamic_inject_enabled;
     let round_prep = Instant::now();
+    let prompt_workspace_root =
+        crate::env::prompt_workspace_root(conversation_id, workspace_root.trim());
     let mut injected_tail = Vec::new();
     let mut prompts_after_ctx = MessageLoopPromptsAfterContext {
         computer_state: state.computer_state.as_ref(),
@@ -426,7 +438,7 @@ pub(super) async fn prepare_sub_agent_round_prompts(
         task_board_store: state.task_board_store.clone(),
         task_board_store_key: sub_task_board_key,
         user_dynamic_inject_enabled,
-        workspace_root: workspace_root.trim(),
+        workspace_root: prompt_workspace_root.as_str(),
     };
     let t = Instant::now();
     state
@@ -438,7 +450,7 @@ pub(super) async fn prepare_sub_agent_round_prompts(
     let t = Instant::now();
     let mut cacheable = Vec::new();
     let session_vars = SessionInjectVars {
-        workspace_root: workspace_root.trim(),
+        workspace_root: prompt_workspace_root.as_str(),
     };
     push_agent_role_cacheable_prompts(
         &mut cacheable,
@@ -452,12 +464,19 @@ pub(super) async fn prepare_sub_agent_round_prompts(
     if !tools_system_appendix.is_empty() {
         cacheable.push(tools_system_appendix.to_string());
     }
-    push_env_to_cacheable(&mut cacheable);
-    crate::plugins::agents_md::push_agents_md_to_cacheable(
-        &mut cacheable,
-        workspace_root.trim(),
-        conversation_id,
-    );
+    // computer 的 OS 段在 `session_extras`（角色提示词）之后追加。
+    push_computer_os_to_cacheable(&mut cacheable, &def.profile, conversation_id);
+    let session_env = crate::env::prompt_session_env(conversation_id);
+    push_env_to_cacheable(&mut cacheable, session_env.as_deref());
+    match crate::env::session_env::env_for_conversation(conversation_id) {
+        Some(env) => crate::plugins::agents_md::push_agents_md_to_cacheable(
+            env.as_ref(),
+            &mut cacheable,
+            prompt_workspace_root.as_str(),
+            conversation_id,
+        ),
+        None => log::warn!("agents_md: skip, no session environment conversation_id={conversation_id}"),
+    }
     let assemble_system_prompts_ms = t.elapsed().as_millis();
 
     let t = Instant::now();
@@ -599,7 +618,8 @@ mod definition_source_tests {
 
         let source = SubAgentDefinitionSource::Snapshot(&snapshot);
         let instance_scope = source.new_instance_scope("run", "conversation");
-        let linkage = build_sub_agent_linkage("anchor", &task, &snapshot.def, &instance_scope, 1, &[]);
+        let linkage =
+            build_sub_agent_linkage("anchor", &task, &snapshot.def, &instance_scope, 1, &[]);
 
         assert_eq!(
             linkage.trace_id,
@@ -701,8 +721,7 @@ mod definition_source_tests {
         let allowed_tools = vec!["terminal".to_string(), "run_subagent".to_string()];
         let allow_agents = vec!["explore".to_string()];
 
-        let capability =
-            resolve_subagent_spawn_capability(&allowed_tools, &allow_agents, 2, 2);
+        let capability = resolve_subagent_spawn_capability(&allowed_tools, &allow_agents, 2, 2);
 
         assert_eq!(
             capability,
@@ -715,8 +734,7 @@ mod definition_source_tests {
         let allowed_tools = vec!["terminal".to_string(), "run_subagent".to_string()];
         let allow_agents = vec!["explore".to_string()];
 
-        let capability =
-            resolve_subagent_spawn_capability(&allowed_tools, &allow_agents, 1, 2);
+        let capability = resolve_subagent_spawn_capability(&allowed_tools, &allow_agents, 1, 2);
 
         assert_eq!(
             capability,
@@ -741,8 +759,7 @@ mod definition_source_tests {
         let snapshot = snapshot();
         let mut allowed_tools = snapshot.allowed_tools.clone();
 
-        let allow_agents =
-            restore_fork_spawn_tools(&mut allowed_tools, &snapshot, 1, 2);
+        let allow_agents = restore_fork_spawn_tools(&mut allowed_tools, &snapshot, 1, 2);
 
         assert!(allowed_tools.iter().any(|tool| tool == "run_subagent"));
         assert_eq!(allow_agents, vec!["explore".to_string()]);
@@ -757,8 +774,7 @@ mod definition_source_tests {
         let snapshot = snapshot();
         let mut allowed_tools = snapshot.allowed_tools.clone();
 
-        let allow_agents =
-            restore_fork_spawn_tools(&mut allowed_tools, &snapshot, 2, 2);
+        let allow_agents = restore_fork_spawn_tools(&mut allowed_tools, &snapshot, 2, 2);
 
         assert!(!allowed_tools.iter().any(|tool| tool == "run_subagent"));
         assert_eq!(

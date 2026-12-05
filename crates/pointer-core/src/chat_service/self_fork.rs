@@ -92,7 +92,7 @@ mod tests {
                 "low",
                 false,
                 "test",
-                Arc::new(|_| Ok(String::new())),
+                Arc::new(|_ctx, _| Ok(String::new())),
             )
             .with_subagent_inheritance(inheritable),
         );

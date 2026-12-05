@@ -49,35 +49,8 @@ pub fn upsert_meta(meta: &ConversationMeta) {
     }
 }
 
-/// Persist an auto-created session sandbox path so later chat runs reuse it.
-pub fn patch_ephemeral_workspace(conversation_id: &str, workspace_root: &str) {
-    let trimmed = workspace_root.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    let Some(store) = store() else {
-        return;
-    };
-    // Read only this conversation's meta row (O(log n) via PK). The previous
-    // implementation called store.load_all(), which deserialized every
-    // conversation and every message on every chat send — catastrophic at scale.
-    let Ok(Some(conv)) = store.load_meta(conversation_id) else {
-        log::warn!(
-            "conversation_persist: patch_ephemeral_workspace missing conversation_id={conversation_id}"
-        );
-        return;
-    };
-    if conv.workspace_root.trim() == trimmed {
-        return;
-    }
-    let mut meta = conv;
-    meta.workspace_root = trimmed.to_string();
-    meta.workspace_user_set = false;
-    meta.workspace_inherit_disabled = true;
-    meta.updated_at = chrono::Utc::now().timestamp_millis();
-    upsert_meta(&meta);
-}
-
+/// Persist an auto-created workspace path on the conversation row.
+///
 pub fn patch_tool_rounds(
     conversation_id: &str,
     tool_rounds_used: u32,

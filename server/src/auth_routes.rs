@@ -170,6 +170,8 @@ pub(crate) fn issue_session(
     kind: WebSessionAuthKind,
     provider_kind: AuthProviderKind,
 ) -> Result<IssuedSession, LoginError> {
+    // 装配用的用户身份在 `auth` 被移进会话库之前取一次（standalone 档位回落本地操作者）。
+    let owner = pointer_core::platform_auth::owner_user_id(&auth).unwrap_or_default();
     let issued = issue_session_into(
         &state.web_sessions,
         headers,
@@ -180,6 +182,22 @@ pub(crate) fn issue_session(
         crate::cookie_secure(),
     )?;
     crate::sync_automation_web_session(state);
+    // 登录后异步钩子（服务端作用域插件的 `PostUserLogin`）：cookie 已写、
+    // redirect 之前派发，**不 await**；脚本失败 / 超时都不影响登录结果。
+    pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
+    // 登录预热用户执行环境：容器档位下把该用户的沙箱建出来，首个请求不必等
+    // `docker run`。同样**不 await**，失败只记日志（退回首次使用时懒创建）。
+    // 登录出口装配已启用插件（工具 / 技能 / 钩子）：服务重启后不必再点一次「启用」。
+    // 装配依赖用户执行环境——容器档位下沙箱没就绪时 `apply_plugins_for_user` 只会
+    // 报「还没有已创建的沙箱」，所以装配排在预热**之后**、与预热同一个后台阻塞任务：
+    // 谁先谁后由这里定死，登录出口本身仍然不等（`docker run` 也不占 async 工作线程）。
+    // 装配失败仍然 warn（原因随错误带出），不静默、不回落宿主环境。
+    let core = state.core.clone();
+    pointer_core::user_ctx::warm_async_then(&issued.user_id, move || {
+        if let Err(err) = core.apply_plugins_for_user(&owner) {
+            log::warn!("plugins: assemble after login failed user={owner}: {err:#}");
+        }
+    });
     Ok(issued)
 }
 
@@ -228,15 +246,23 @@ pub async fn start_login(
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, String)> {
     let client = client_key(&state, peer.as_ref().map(|info| info.0), &headers);
-    match state.login_limiter.check_start(&client, auth_rate_limit::now_ms()) {
+    match state
+        .login_limiter
+        .check_start(&client, auth_rate_limit::now_ms())
+    {
         StartVerdict::Allow => {}
         StartVerdict::RateLimited { retry_after_secs } => {
-            log::warn!("auth: login/start rate limited client={client} retry_after={retry_after_secs}s");
+            log::warn!(
+                "auth: login/start rate limited client={client} retry_after={retry_after_secs}s"
+            );
             return Err((StatusCode::TOO_MANY_REQUESTS, "rate_limited".to_string()));
         }
         StartVerdict::Backoff { retry_after_secs } => {
             log::warn!("auth: login/start during failure backoff client={client} retry_after={retry_after_secs}s");
-            return Err((StatusCode::TOO_MANY_REQUESTS, "too_many_attempts".to_string()));
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_attempts".to_string(),
+            ));
         }
     }
     match state.auth_providers.login_entry(q.provider.as_deref()) {
@@ -269,8 +295,13 @@ pub async fn finish_login(
     let client = client_key(&state, peer.as_ref().map(|info| info.0), &headers);
     let now = auth_rate_limit::now_ms();
     if let Some(retry_after_secs) = state.login_limiter.in_backoff(&client, now) {
-        log::warn!("auth: login/finish during backoff client={client} retry_after={retry_after_secs}s");
-        return Err((StatusCode::TOO_MANY_REQUESTS, "too_many_attempts".to_string()));
+        log::warn!(
+            "auth: login/finish during backoff client={client} retry_after={retry_after_secs}s"
+        );
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts".to_string(),
+        ));
     }
     let result = match state.auth_providers.login_entry(q.provider.as_deref()) {
         LoginEntry::LocalPassword { id } => local_password_finish(&state, id, input).await,
@@ -302,11 +333,7 @@ pub async fn finish_login(
 
 /// Rate-limit bucket for this request (trusted proxies decide whether the
 /// forwarded header is read at all — see `client_ip`).
-fn client_key(
-    state: &ServerState,
-    peer: Option<SocketAddr>,
-    headers: &HeaderMap,
-) -> String {
+fn client_key(state: &ServerState, peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
     let trusted = &state.login_limiter.config().trusted_proxies;
     crate::client_ip::client_key(crate::client_ip::resolve_client_ip(
         peer.map(|addr| addr.ip()),
@@ -315,7 +342,10 @@ fn client_key(
     ))
 }
 
-fn pending_start_error(provider_id: &str, error: auth_pending::PendingError) -> (StatusCode, String) {
+fn pending_start_error(
+    provider_id: &str,
+    error: auth_pending::PendingError,
+) -> (StatusCode, String) {
     match error {
         auth_pending::PendingError::AtCapacity => {
             log::warn!("auth: in-flight login capacity reached provider={provider_id}");
@@ -405,15 +435,23 @@ fn start_platform_login(
     let redirect_uri = format!("{public_url}{}", callback_path(state, provider_id));
     let (verifier, challenge) = PlatformAuthManager::generate_pkce();
     let state_token = auth_pending::random_token();
+    // 服务端用自己的 client_id（默认 pointer-server）：桌面端的 pointer-desktop
+    // 只接受 loopback 回跳，服务端的外部地址会被拒。
+    //
+    // 这个 id 要随 pending 一起存下来——控制面把授权码绑定到客户端，换码时
+    // 换成别的 id 会被判「授权码与客户端不匹配」。
+    let client_id = pointer_core::platform_endpoints::server_oauth_client_id();
     state
         .oauth_pending
         .start_capped(
             &state_token,
-            PendingLogin::new(provider_id, verifier, redirect_uri.clone()),
+            PendingLogin::new(provider_id, verifier, redirect_uri.clone())
+                .with_client_id(client_id.clone()),
             max_pending,
         )
         .map_err(|e| pending_start_error(provider_id, e))?;
-    let url = PlatformAuthManager::build_authorize_url_for_redirect(
+    let url = PlatformAuthManager::build_authorize_url_for_redirect_as(
+        &client_id,
         &redirect_uri,
         &challenge,
         &state_token,
@@ -437,7 +475,8 @@ fn callback_path(state: &ServerState, provider_id: &str) -> String {
         .unwrap_or_else(|| pointer_core::auth_provider::default_callback_path(provider_id))
 }
 
-fn public_url() -> Result<String, (StatusCode, String)> {    crate::resolve_server_public_url().ok_or_else(|| {
+fn public_url() -> Result<String, (StatusCode, String)> {
+    crate::resolve_server_public_url().ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "POINTER_SERVER_PUBLIC_URL 未配置；请在 pointer-server.toml [server].public_url 设置外部可达地址"
@@ -489,11 +528,18 @@ async fn code_callback(
     let pending = match redeem_pending(state, headers, params, provider_id) {
         Ok(pending) => pending,
         Err(err) => {
-            log::warn!("auth provider: callback rejected provider={provider_id} code={}", err.as_code());
+            log::warn!(
+                "auth provider: callback rejected provider={provider_id} code={}",
+                err.as_code()
+            );
             return err.redirect();
         }
     };
-    if let Some(error) = params.get("error").map(|value| value.trim()).filter(|v| !v.is_empty()) {
+    if let Some(error) = params
+        .get("error")
+        .map(|value| value.trim())
+        .filter(|v| !v.is_empty())
+    {
         log::warn!("auth provider: provider={provider_id} returned error={error}");
         return LoginError::ProviderDenied.redirect();
     }
@@ -529,7 +575,13 @@ async fn code_callback(
         }
     };
     let kind = driver.kind();
-    finish_federated_login(state, &identity.provider_id, &identity.subject, identity_nickname(&identity.claims), kind)
+    finish_federated_login(
+        state,
+        &identity.provider_id,
+        &identity.subject,
+        identity_nickname(&identity.claims),
+        kind,
+    )
 }
 
 /// Finish the cloud control-plane flow.
@@ -554,7 +606,13 @@ async fn platform_callback(
     let state_token = params.get("state").map(String::as_str).unwrap_or_default();
     let auth = Arc::new(PlatformAuthManager::new());
     let (session, creds) = match auth
-        .exchange_authorization_code(code, &pending.verifier, state_token, &pending.redirect_uri)
+        .exchange_authorization_code(
+            &pending.client_id,
+            code,
+            &pending.verifier,
+            state_token,
+            &pending.redirect_uri,
+        )
         .await
     {
         Ok(result) => result,
@@ -635,11 +693,8 @@ fn finish_federated_login(
     provider_kind: AuthProviderKind,
 ) -> Response {
     let user_id = federated_user_id(provider_id, subject);
-    let auth = pointer_core::local_auth::create_local_auth_manager_for_user(
-        &user_id,
-        nickname,
-        false,
-    );
+    let auth =
+        pointer_core::local_auth::create_local_auth_manager_for_user(&user_id, nickname, false);
     let creds = pointer_core::local_auth::empty_local_credentials();
     let mut resp = success_redirect();
     match issue_session(
@@ -677,13 +732,31 @@ fn redeem_pending(
     let state_token = params.get("state").map(String::as_str).unwrap_or_default();
     let cookie_state = auth_pending::state_from_headers(headers);
     if !auth_pending::state_cookie_matches(cookie_state.as_deref(), state_token) {
+        // 两种原因都报 invalid_state，日志里必须能分开：浏览器没带回 cookie
+        // （换了窗口/设备、被第三方 cookie 策略拦掉），还是 cookie 与 query 的
+        // state 不一致（页面被并发发起过两次）。
+        // 不打印 state 本身——它等同于一次性的登录凭据。
+        log::warn!(
+            "platform_auth: invalid_state reason=cookie provider={provider_id} \
+             cookie_present={} cookie_matches_query={} query_state_present={}",
+            cookie_state.is_some(),
+            cookie_state
+                .as_deref()
+                .is_some_and(|c| c.trim() == state_token.trim()),
+            !state_token.is_empty()
+        );
         return Err(LoginError::InvalidState);
     }
     match state.oauth_pending.take(state_token, provider_id) {
         Ok(pending) => Ok(pending),
-        Err(auth_pending::PendingError::ProviderMismatch)
-        | Err(auth_pending::PendingError::AtCapacity) => Err(LoginError::InvalidState),
-        Err(auth_pending::PendingError::InvalidState) => Err(LoginError::InvalidState),
+        Err(err) => {
+            // InvalidState = 内存里没有这条（过期 / 已被兑换 / 服务重启）
+            // ProviderMismatch = 发起与回调解析到不同的 provider id
+            log::warn!(
+                "platform_auth: invalid_state reason=pending err={err:?} provider={provider_id}"
+            );
+            Err(LoginError::InvalidState)
+        }
     }
 }
 
@@ -874,7 +947,10 @@ mod tests {
 
         let entry = store.get(&issued.session_id).expect("session stored");
         assert_eq!(entry.kind, WebSessionAuthKind::Local);
-        assert_eq!(entry.auth.platform_user_id().as_deref(), Some("local-admin"));
+        assert_eq!(
+            entry.auth.platform_user_id().as_deref(),
+            Some("local-admin")
+        );
     }
 
     #[test]
@@ -959,7 +1035,10 @@ mod ticket_failure_tests {
         let cases = [
             ("auth provider `portal`: ticket is empty", "ticket_missing"),
             ("auth provider `portal`: ticket expired", "ticket_expired"),
-            ("auth provider `portal`: ticket was already used", "ticket_replayed"),
+            (
+                "auth provider `portal`: ticket was already used",
+                "ticket_replayed",
+            ),
             (
                 "auth provider `portal`: ticket signature is not valid",
                 "ticket_signature_invalid",
@@ -980,7 +1059,10 @@ mod ticket_failure_tests {
                 "auth provider `portal`: ticket lookup failed (HTTP 502): bad gateway",
                 "upstream_error",
             ),
-            ("auth provider `oidc`: discovery document has no `token_endpoint`", "exchange_failed"),
+            (
+                "auth provider `oidc`: discovery document has no `token_endpoint`",
+                "exchange_failed",
+            ),
         ];
         for (message, expected) in cases {
             let code = classify_provider_failure(message).as_code();
@@ -1002,6 +1084,10 @@ mod ticket_failure_tests {
         let mut unique = codes.to_vec();
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), codes.len(), "duplicate login error codes: {codes:?}");
+        assert_eq!(
+            unique.len(),
+            codes.len(),
+            "duplicate login error codes: {codes:?}"
+        );
     }
 }

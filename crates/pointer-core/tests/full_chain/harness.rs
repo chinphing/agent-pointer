@@ -170,10 +170,11 @@ fn system_prompt_slices() -> Result<Vec<String>> {
     out.push(format!("## Tools\n\n{mouse_doc}"));
 
     // 4. [Environment] — OS / locale / date. No screen size in it; the model
-    //    learns the frame from the image itself.
+    //    learns the frame from the image itself. `None` = 宿主执行环境（benchmark
+    //    跑在宿主上，没有会话沙箱）。
     out.push(format!(
         "[Environment]\n{}",
-        pointer_core::env_prompt::build_environment_system_prompt_slice()
+        pointer_core::env_prompt::build_environment_system_prompt_slice(None)
     ));
 
     out.retain(|s| !s.trim().is_empty());
@@ -185,6 +186,7 @@ fn system_prompt_slices() -> Result<Vec<String>> {
 /// Returns the bbox in **frame pixels**. The model answers in 0–1000 (the same
 /// unit production asks for), and the conversion here is the one production
 /// performs before handing the box to `locate`.
+#[allow(dead_code)]
 pub struct AgentHint {
     /// Submitted box, frame pixels.
     pub box_px: [f64; 4],
@@ -373,7 +375,7 @@ pub async fn agent_hint(
     // Production preamble now carries the screenshot's pixel dimensions (see
     // `build_cur_screen_preamble`), so the harness must not append its own copy:
     // two sources of truth is exactly the bug this change removes.
-    let preamble = build_cur_screen_preamble(&cap, None);
+    let preamble = build_cur_screen_preamble(&cap, None, &[]);
     // The minimal arm has no `AGENT.md` behind it, so it states the contract
     // itself. The full arm relies on `AGENT.md` → **Locating targets**.
     let preamble = if std::env::var("POINTER_E2E_MINIMAL_PROMPT").as_deref() == Ok("1") {

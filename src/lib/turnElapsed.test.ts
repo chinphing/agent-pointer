@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   activeTurnStartedAt,
   elapsedBetweenTimestamps,
+  ensureActiveTurnTiming,
   formatTurnElapsed,
   hasActiveTurn,
   peekActiveTurn,
@@ -103,6 +104,14 @@ describe('turn elapsed', () => {
 
     recordTurnDone('conv-1', 20_000)
     expect(activeTurnStartedAt('conv-1', 'user-1')).toBeNull()
+  })
+
+  it('ensureActiveTurnTiming re-arms after memory was cleared without resetting same turn', () => {
+    ensureActiveTurnTiming('conv-arm', 'user-1', 5_000)
+    expect(activeTurnStartedAt('conv-arm', 'user-1')).toBe(5_000)
+    // Same turn: keep the original start (do not jump to a later fallback).
+    ensureActiveTurnTiming('conv-arm', 'user-1', 9_000)
+    expect(activeTurnStartedAt('conv-arm', 'user-1')).toBe(5_000)
   })
 
   it('derives elapsed time from persisted message timestamps', () => {

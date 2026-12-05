@@ -68,3 +68,6 @@ token.txt
 /tmp/portal-doc/
 /tmp/login-design/
 /tmp/e2e-shots/
+
+# 本地测试现场（双账号服务器数据、浏览器 profile、venv）
+/tmp/

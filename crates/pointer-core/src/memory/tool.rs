@@ -12,12 +12,16 @@ const MEMORY_DOC_SOURCE: &str = "memory/prompts/memory_tool.md";
 pub fn register(reg: &ToolRegistry, store: Arc<MemoryStore>) {
     let doc = MEMORY_MD.trim();
     let st = store.clone();
-    let handler: ToolHandler = Arc::new(move |args: Value| -> Result<String> {
+    let handler: ToolHandler = Arc::new(move |_ctx, args: Value| -> Result<String> {
         let mut args = args;
         if let Ok(user) = crate::storage::load_user_settings() {
             inject_memory_limits(&mut args, user.memory_char_limit, user.user_char_limit);
         }
-        let uid = crate::session_user_env::current_session_user_id().unwrap_or_default();
+        // 身份只从显式来源取（工具上下文 → 紧作用域 → 回合快照）。拿不到就报错，
+        // 不再静默落到匿名记忆桶（那会把 A 的笔记写进公共空间）。
+        let uid = crate::session_user_env::current_identity().ok_or_else(|| {
+            anyhow::anyhow!("memory 工具缺少会话身份（session_user_id）")
+        })?;
         st.dispatch_tool(&uid, &args)
     });
 

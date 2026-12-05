@@ -17,11 +17,14 @@ import {
   openAttachmentWithSystemDefault
 } from '../../../lib/openAttachment'
 import { isTauriRuntime } from '../../../lib/runtime'
+import { useChatStore } from '../../../stores/chat'
 
 const props = defineProps<{
   attachments: RenderableAttachment[]
   align?: 'start' | 'end'
 }>()
+
+const chat = useChatStore()
 
 const {
   mediaSrc,
@@ -29,14 +32,19 @@ const {
   onDownloadAttachment,
   copyFilePath,
   onRevealInFinder
-} = useChatAttachmentDisplay(() => props.attachments)
+} = useChatAttachmentDisplay(() => props.attachments, () => chat.currentId)
 
 async function onOpenAttachment(att: RenderableAttachment) {
   try {
-    await openAttachmentWithSystemDefault(att, mediaSrc(att))
+    await openAttachmentWithSystemDefault(att, mediaSrc(att), chat.currentId)
   } catch (e) {
     console.warn('open attachment failed', e)
   }
+}
+
+/** 复制附件路径：失败要看得见，菜单按钮本身没有别的反馈位。 */
+async function onCopyFilePath(att: RenderableAttachment) {
+  if (!(await copyFilePath(att))) chat.showUiToast(t('common.copyFailed'), 'error')
 }
 
 const alignClass = computed(() =>
@@ -109,13 +117,13 @@ const alignClass = computed(() =>
           <span class="truncate max-w-[240px]" :title="att.fileName">{{ att.fileName }}</span>
         </div>
         <div
-          v-if="(filePath(att) || att.storageRelPath) && (att.kind === 'image' || att.kind === 'video')"
+          v-if="filePath(att) && (att.kind === 'image' || att.kind === 'video')"
           class="absolute top-2 right-2 hidden group-hover/media-attachment:flex gap-1 bg-background/80 backdrop-blur-sm rounded-lg p-1 shadow border border-border"
         >
           <button
             class="p-1 rounded-md hover:bg-muted transition-colors"
             :title="t('chat.s_87f5fb')"
-            @click="copyFilePath(att)"
+            @click="onCopyFilePath(att)"
           >
             <Clipboard class="h-3.5 w-3.5" />
           </button>

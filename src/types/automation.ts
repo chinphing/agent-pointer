@@ -140,6 +140,8 @@ export interface LaneQueueView {
   active: number
   waiting: number
   maxConcurrent: number
+  /** Runs holding a lane slot (running). Prefer over `active` count when present. */
+  activeRuns?: QueueWaiterView[]
   waiters: QueueWaiterView[]
 }
 

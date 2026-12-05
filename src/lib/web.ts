@@ -20,7 +20,6 @@ import type {
   ConversationSearchHit,
   DebugSessionSettings,
   EffectiveSettingsView,
-  MediaDepsStatus,
   PlatformSettings,
   SkillDef,
   SkillImportResult,
@@ -203,28 +202,37 @@ function workspaceQuery(
 
 export async function listWorkspaceDirectory(
   workspaceRoot: string,
-  relativePath?: string
+  relativePath?: string,
+  conversationId?: string
 ): Promise<import('./api').WorkspaceEntry[]> {
-  return await request(`/api/workspace/directory?${workspaceQuery(workspaceRoot, relativePath)}`)
+  return await request(
+    `/api/workspace/directory?${workspaceQuery(workspaceRoot, relativePath, { conversationId })}`
+  )
 }
 
 export async function searchWorkspaceEntries(
   workspaceRoot: string,
   query: string,
-  limit?: number
+  limit?: number,
+  conversationId?: string
 ): Promise<import('./api').WorkspaceEntry[]> {
   const params = new URLSearchParams()
   params.set('workspace_root', workspaceRoot)
   params.set('query', query)
   if (limit != null) params.set('limit', String(limit))
+  // 服务端按会话解析执行环境（local 档位走宿主，沙箱档位走该会话的沙箱）。
+  if (conversationId) params.set('conversationId', conversationId)
   return await request(`/api/workspace/search?${params.toString()}`)
 }
 
 export async function readWorkspaceFile(
   workspaceRoot: string,
-  relativePath: string
+  relativePath: string,
+  conversationId?: string
 ): Promise<import('./api').WorkspaceFilePreview> {
-  return await request(`/api/workspace/file?${workspaceQuery(workspaceRoot, relativePath)}`)
+  return await request(
+    `/api/workspace/file?${workspaceQuery(workspaceRoot, relativePath, { conversationId })}`
+  )
 }
 
 /**
@@ -233,10 +241,11 @@ export async function readWorkspaceFile(
  */
 export async function workspaceFileMediaObjectUrl(
   workspaceRoot: string,
-  relativePath: string
+  relativePath: string,
+  conversationId?: string
 ): Promise<string> {
   const blob = await requestBlob(
-    `/api/workspace/file-media?${workspaceQuery(workspaceRoot, relativePath)}`,
+    `/api/workspace/file-media?${workspaceQuery(workspaceRoot, relativePath, { conversationId })}`,
     {
       timeoutMs: UPLOAD_TIMEOUT_MS,
       timeoutMessage: `加载工作区预览超时（>${UPLOAD_TIMEOUT_MS / 1000}s）`
@@ -247,24 +256,150 @@ export async function workspaceFileMediaObjectUrl(
 
 export async function deleteWorkspacePath(
   workspaceRoot: string,
-  relativePath: string
+  relativePath: string,
+  conversationId?: string
 ): Promise<void> {
-  await request(`/api/workspace/path?${workspaceQuery(workspaceRoot, relativePath)}`, {
-    method: 'DELETE'
+  await request(
+    `/api/workspace/path?${workspaceQuery(workspaceRoot, relativePath, { conversationId })}`,
+    {
+      method: 'DELETE'
+    }
+  )
+}
+
+/**
+ * 把服务端给的代理路径转成浏览器可连的**绝对** ws(s) 地址。
+ *
+ * 同源部署（`WEB_API_BASE` 为空）时也不能返回相对路径：Firefox 的
+ * `new WebSocket("/api/…")` 会直接抛 `SyntaxError`（Chrome 会按文档基址补全），
+ * noVNC 建连随之失败，面板就只剩「连接失败」。所以同源时用当前页面的 origin 补全，
+ * 跨源开发（`VITE_WEB_API_BASE`）时拼上 API 源，最后把 http(s) 换成 ws(s)。
+ */
+function sandboxDesktopWsUrl(path: string): string {
+  const base = WEB_API_BASE
+    ? WEB_API_BASE.endsWith('/')
+      ? WEB_API_BASE
+      : `${WEB_API_BASE}/`
+    : `${window.location.origin}/`
+  const url = new URL(path.replace(/^\//, ''), base)
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  return url.toString()
+}
+
+/**
+ * 容器桌面端点。容器端口只发布在宿主 `127.0.0.1`，浏览器连不上，所以网页端拿到的
+ * `wsUrl` 是服务端代理路径（同源、按 cookie 会话鉴权），`url` 留空（没有系统屏幕共享退路）。
+ * 没有容器 / 非 desktop 档位 / 镜像没有 websockify → `null`（不出「桌面」标签）。
+ */
+export async function getSandboxDesktop(
+  _workspaceRoot: string,
+  conversationId?: string
+): Promise<{
+  url: string
+  wsUrl: string | null
+  password: string | null
+} | null> {
+  const id = conversationId?.trim()
+  if (!id) return null
+  const res = await request<{
+    url: string
+    wsUrl: string | null
+    password: string | null
+  } | null>(`/api/sandbox/desktop?conversationId=${encodeURIComponent(id)}`)
+  if (!res) return null
+  return {
+    url: res.url ?? '',
+    wsUrl: res.wsUrl ? sandboxDesktopWsUrl(res.wsUrl) : null,
+    password: res.password ?? null
+  }
+}
+
+/** 接管页打开/关闭时 pin 住容器，避免 30 分钟空闲回收在用户看着画面时把容器收掉。 */
+export async function setSandboxDesktopActive(
+  conversationId: string,
+  active: boolean
+): Promise<void> {
+  const id = conversationId.trim()
+  if (!id) return
+  await request('/api/sandbox/desktop/active', {
+    method: 'POST',
+    body: JSON.stringify({ conversationId: id, active })
   })
 }
 
-export async function getWorkspaceGitStatus(workspaceRoot: string): Promise<import('./api').GitStatusResponse> {
-  return await request(`/api/workspace/git/status?${workspaceQuery(workspaceRoot)}`)
+/**
+ * 改容器桌面分辨率：服务端在容器里跑 `xrandr --fb WxH`，x11vnc（`-xrandr`）把新尺寸
+ * 广播给 noVNC，画面 1:1 铺满面板。
+ *
+ * 客户端发 SetDesktopSize 在 Xvfb 上走不通（只有一个 1920×1080 模式，x11vnc 直接回
+ * `resize prohibited`），所以改尺寸只能由服务端做。钳制与幂等都在服务端。
+ */
+export async function setSandboxDesktopSize(
+  conversationId: string,
+  width: number,
+  height: number
+): Promise<void> {
+  const id = conversationId.trim()
+  if (!id || width <= 0 || height <= 0) return
+  await request('/api/sandbox/desktop/size', {
+    method: 'POST',
+    body: JSON.stringify({ conversationId: id, width: Math.floor(width), height: Math.floor(height) })
+  })
+}
+
+/**
+ * 读容器剪贴板（UTF-8）。
+ *
+ * noVNC 的 `clipboardPasteFrom` 只支持 Latin-1（中文变 `?`），所以中文一律走这条：
+ * 服务端在容器里跑 `xclip -o`，拿到的就是客户机上的原文。
+ */
+export async function getSandboxDesktopClipboard(conversationId: string): Promise<string> {
+  const id = conversationId.trim()
+  if (!id) return ''
+  const res = await request<{ text: string } | null>(
+    `/api/sandbox/desktop/clipboard?conversationId=${encodeURIComponent(id)}`
+  )
+  return res?.text ?? ''
+}
+
+/** 写容器剪贴板（UTF-8）。文本走请求体，服务端再用 stdin 喂给 `xclip`。 */
+export async function setSandboxDesktopClipboard(
+  conversationId: string,
+  text: string
+): Promise<void> {
+  const id = conversationId.trim()
+  if (!id || !text) return
+  await request('/api/sandbox/desktop/clipboard', {
+    method: 'POST',
+    body: JSON.stringify({ conversationId: id, text })
+  })
+}
+
+export async function openSandboxDesktop(
+  _workspaceRoot: string,
+  _conversationId?: string
+): Promise<string | null> {
+  // 浏览器端没有「系统屏幕共享」这条退路（那需要直连宿主端口）。
+  return null
+}
+
+export async function getWorkspaceGitStatus(
+  workspaceRoot: string,
+  conversationId?: string
+): Promise<import('./api').GitStatusResponse> {
+  return await request(
+    `/api/workspace/git/status?${workspaceQuery(workspaceRoot, undefined, { conversationId })}`
+  )
 }
 
 export async function getWorkspaceGitDiff(
   workspaceRoot: string,
   relativePath: string,
-  status?: string
+  status?: string,
+  conversationId?: string
 ): Promise<import('./api').GitDiff> {
   return await request(
-    `/api/workspace/git/diff?${workspaceQuery(workspaceRoot, relativePath, { status })}`
+    `/api/workspace/git/diff?${workspaceQuery(workspaceRoot, relativePath, { status, conversationId })}`
   )
 }
 
@@ -426,6 +561,12 @@ export async function reloadSkillMeta(): Promise<SkillDef[]> {
   return await request<SkillDef[]>('/api/skills/reload-meta', { method: 'POST' })
 }
 
+export async function listAvailableOrgSkills(): Promise<
+  import('../types/chat').AvailableOrgSkill[]
+> {
+  return await request<import('../types/chat').AvailableOrgSkill[]>('/api/skills/available')
+}
+
 export async function importSkillZip(file: File): Promise<SkillImportResult> {
   return await request<SkillImportResult>('/api/skills', {
     method: 'POST',
@@ -548,13 +689,24 @@ export async function previewComputerRoundScreen(relPath: string): Promise<Compu
   return await request<ComputerAnnotatedPreview>(`/api/computer/round-screen-preview?${q}`)
 }
 
-export async function previewChatMedia(storageRelPath: string): Promise<ChatMediaPreview> {
+export async function previewChatMedia(
+  storageRelPath: string,
+  conversationId?: string | null
+): Promise<ChatMediaPreview> {
   const q = new URLSearchParams({ storageRelPath })
+  const conv = conversationId?.trim()
+  if (conv) q.set('conversationId', conv)
   return await request<ChatMediaPreview>(`/api/chat/media-preview?${q}`)
 }
 
-export async function previewMediaRef(mediaRef: string): Promise<ChatMediaPreview> {
+export async function previewMediaRef(
+  mediaRef: string,
+  conversationId?: string | null
+): Promise<ChatMediaPreview> {
   const q = new URLSearchParams({ mediaRef })
+  // 沙箱档位下 mediaRef 是环境内路径，服务端要按会话取环境才读得到。
+  const conv = conversationId?.trim()
+  if (conv) q.set('conversationId', conv)
   return await request<ChatMediaPreview>(`/api/chat/media-ref-preview?${q}`)
 }
 
@@ -585,10 +737,6 @@ export async function saveChatAttachment(
   return res.storageRelPath
 }
 
-export async function checkMediaDeps(): Promise<MediaDepsStatus> {
-  return await request<MediaDepsStatus>('/api/media/deps')
-}
-
 export async function revealInFinder(_path: string): Promise<void> {
   // Web 端不支持在 Finder 中显示
   throw new Error('revealInFinder is not supported in web runtime')
@@ -609,21 +757,30 @@ export async function openChatMedia(storageRelPath: string, fileName?: string): 
  */
 export async function downloadChatMedia(
   storageRelPath: string,
-  fileName?: string
+  fileName?: string,
+  conversationId?: string | null
 ): Promise<void> {
   const params = new URLSearchParams({ storageRelPath: storageRelPath.trim() })
   const name = fileName?.trim()
   if (name) params.set('fileName', name)
+  const conv = conversationId?.trim()
+  if (conv) params.set('conversationId', conv)
   triggerNativeDownload(
     `${WEB_API_BASE}/api/chat/media-download?${params}`,
     name || 'attachment'
   )
 }
 
-export async function downloadChatMediaRef(mediaRef: string, fileName?: string): Promise<void> {
+export async function downloadChatMediaRef(
+  mediaRef: string,
+  fileName?: string,
+  conversationId?: string | null
+): Promise<void> {
   const params = new URLSearchParams({ mediaRef: mediaRef.trim() })
   const name = fileName?.trim()
   if (name) params.set('fileName', name)
+  const conv = conversationId?.trim()
+  if (conv) params.set('conversationId', conv)
   triggerNativeDownload(
     `${WEB_API_BASE}/api/chat/media-ref-download?${params}`,
     name || 'attachment'
@@ -631,8 +788,13 @@ export async function downloadChatMediaRef(mediaRef: string, fileName?: string):
 }
 
 /** Inline video preview URL with auth (object URL; revoke when the element unmounts). */
-export async function chatMediaStreamObjectUrl(storageRelPath: string): Promise<string> {
+export async function chatMediaStreamObjectUrl(
+  storageRelPath: string,
+  conversationId?: string | null
+): Promise<string> {
   const q = new URLSearchParams({ storageRelPath: storageRelPath.trim() })
+  const conv = conversationId?.trim()
+  if (conv) q.set('conversationId', conv)
   const blob = await requestBlob(`/api/chat/media-stream?${q}`)
   return URL.createObjectURL(blob)
 }
@@ -649,15 +811,17 @@ export function chatMediaStreamUrl(storageRelPath: string): string {
   return `${WEB_API_BASE}/api/chat/media-stream?storageRelPath=${q}`
 }
 
-export function chatMediaRefDownloadUrl(mediaRef: string, fileName?: string): string {
+export function chatMediaRefDownloadUrl(
+  mediaRef: string,
+  fileName?: string,
+  conversationId?: string | null
+): string {
   const params = new URLSearchParams({ mediaRef: mediaRef.trim() })
   const name = fileName?.trim()
   if (name) params.set('fileName', name)
+  const conv = conversationId?.trim()
+  if (conv) params.set('conversationId', conv)
   return `${WEB_API_BASE}/api/chat/media-ref-download?${params}`
-}
-
-export async function captureManualDesktopSnapshot(): Promise<Blob> {
-  return await requestBlob('/api/computer/manual-snapshot', { method: 'POST' })
 }
 
 export async function readLocalFileForAttachment(_path: string): Promise<import('./api').LocalFileAttachmentPayload> {
@@ -851,28 +1015,76 @@ export async function createProject(name: string, workspaceRoot: string): Promis
 /** Create a managed git worktree for a conversation (base defaults to HEAD). */
 export async function createWorktree(
   conversationId: string,
-  sourceWorkspaceRoot: string,
+  sourceWorkspaceRoot?: string,
   base?: string
 ): Promise<ManagedWorktree> {
   return await request<ManagedWorktree>('/api/worktrees', {
     method: 'POST',
     body: JSON.stringify({
       conversation_id: conversationId,
-      source_workspace_root: sourceWorkspaceRoot,
+      source_workspace_root: sourceWorkspaceRoot?.trim() || null,
       base: base ?? null
     })
   })
 }
 
 /** Describe a workspace when it is a linked worktree; null for a main checkout. */
-export async function inspectWorktree(workspaceRoot: string): Promise<WorktreeInfo | null> {
-  return await request<WorktreeInfo | null>(
-    `/api/worktrees/inspect?workspaceRoot=${encodeURIComponent(workspaceRoot)}`
-  )
+export async function inspectWorktree(
+  workspaceRoot: string,
+  conversationId?: string | null
+): Promise<WorktreeInfo | null> {
+  const params = new URLSearchParams({ workspaceRoot })
+  const id = conversationId?.trim()
+  if (id) params.set('conversationId', id)
+  return await request<WorktreeInfo | null>(`/api/worktrees/inspect?${params.toString()}`)
 }
 
-export async function createDirectory(_parentPath: string, _name: string): Promise<string> {
-  throw new Error('当前网页环境不支持创建目录，请先在系统中创建目录后选择')
+export async function createDirectory(parentPath: string, name: string): Promise<string> {
+  const entry = await createWorkspaceChooserDir(parentPath, name)
+  return entry.path
+}
+
+export async function getWorkspacePolicy(): Promise<import('../types/chat').WorkspacePolicy> {
+  return await request('/api/workspace/policy')
+}
+
+export async function listWorkspaceChooserDirs(
+  parent?: string,
+  conversationId?: string
+): Promise<import('../types/chat').WorkspaceListResult> {
+  const params = new URLSearchParams()
+  if (parent) params.set('parent', parent)
+  if (conversationId) params.set('conversation_id', conversationId)
+  const q = params.toString()
+  return await request(`/api/workspace/dirs${q ? `?${q}` : ''}`)
+}
+
+export async function createWorkspaceChooserDir(
+  parent: string,
+  name: string,
+  conversationId?: string
+): Promise<import('../types/chat').WorkspaceChooserEntry> {
+  return await request('/api/workspace/dirs', {
+    method: 'POST',
+    body: JSON.stringify({
+      parent,
+      name,
+      conversation_id: conversationId ?? null
+    })
+  })
+}
+
+export async function selectWorkspacePath(
+  path: string,
+  conversationId?: string
+): Promise<import('../types/chat').WorkspaceSelectResult> {
+  return await request('/api/workspace/select', {
+    method: 'POST',
+    body: JSON.stringify({
+      path,
+      conversation_id: conversationId ?? null
+    })
+  })
 }
 
 export async function updateProject(
@@ -1083,28 +1295,87 @@ export async function listTokenUsage(
   return await request<TokenUsageListResult>(`/api/token-usage${qs ? `?${qs}` : ''}`)
 }
 
+type StreamHandler = (e: StreamEvent) => void
+type StreamGapHandler = (reason: string) => void
+
+type SharedStream = {
+  handlers: Set<StreamHandler>
+  gapHandlers: Set<StreamGapHandler>
+  abort: AbortController | null
+  connectGeneration: number
+  stopped: boolean
+}
+
+/** One live SSE per conversation id — chat + console share `global`. */
+const sharedStreams = new Map<string, SharedStream>()
+
 /**
  * Subscribe to chat SSE. `onGap(reason)` fires when the browser must catch up
  * (broadcast lag, reconnect after drop, 502/504) — missed frames are not replayed.
+ *
+ * Multiple subscribers for the same `conversationId` share one fetch (workspace
+ * console used to open a second `/api/chat/global/stream`, reset the ready flag,
+ * and wait up to 15s behind a buffering Vite proxy).
  *
  * Resolves after the first successful SSE open (or timeout) so callers do not
  * POST /api/chat while the broadcast still has zero receivers.
  */
 export async function onStream(
-  handler: (e: StreamEvent) => void,
+  handler: StreamHandler,
   conversationId = 'global',
-  onGap?: (reason: string) => void
+  onGap?: StreamGapHandler
 ): Promise<() => void> {
-  let stopped = false
-  let abort: AbortController | null = null
-  let connectGeneration = 0
+  let shared = sharedStreams.get(conversationId)
+  if (!shared) {
+    shared = {
+      handlers: new Set(),
+      gapHandlers: new Set(),
+      abort: null,
+      connectGeneration: 0,
+      stopped: false
+    }
+    sharedStreams.set(conversationId, shared)
+    startSharedStream(conversationId, shared)
+  }
 
+  shared.handlers.add(handler)
+  if (onGap) shared.gapHandlers.add(onGap)
+
+  await waitForChatStreamReady(15_000)
+
+  return () => {
+    shared!.handlers.delete(handler)
+    if (onGap) shared!.gapHandlers.delete(onGap)
+    if (shared!.handlers.size > 0) return
+    // Last subscriber left — tear down the shared connection.
+    shared!.stopped = true
+    sharedStreams.delete(conversationId)
+    if (conversationId === 'global' || sharedStreams.size === 0) {
+      setChatStreamReady(false)
+    }
+    shared!.abort?.abort()
+  }
+}
+
+function startSharedStream(conversationId: string, shared: SharedStream) {
   const notifyGap = (reason: string) => {
     console.warn('[stream] SSE gap — client should resync', { reason, conversationId })
-    try {
-      onGap?.(reason)
-    } catch (err) {
-      console.error('[stream] onGap handler failed', err)
+    for (const gap of [...shared.gapHandlers]) {
+      try {
+        gap(reason)
+      } catch (err) {
+        console.error('[stream] onGap handler failed', err)
+      }
+    }
+  }
+
+  const dispatchEvent = (event: StreamEvent) => {
+    for (const h of [...shared.handlers]) {
+      try {
+        h(event)
+      } catch (err) {
+        console.error('[stream] handler failed', err)
+      }
     }
   }
 
@@ -1126,20 +1397,22 @@ export async function onStream(
     if (eventName !== 'message' || dataLines.length === 0) return
     const payload = dataLines.join('\n')
     if (!payload) return
-    handler(JSON.parse(payload) as StreamEvent)
+    dispatchEvent(JSON.parse(payload) as StreamEvent)
   }
 
   const connect = async () => {
-    if (stopped) return
-    const gen = ++connectGeneration
-    abort = new AbortController()
-    setChatStreamReady(false)
+    if (shared.stopped) return
+    const gen = ++shared.connectGeneration
+    shared.abort = new AbortController()
+    // Reconnect only: never clear ready on the first open — a second subscriber
+    // (console) joins the shared stream and must not bounce the ready latch.
+    if (gen > 1) setChatStreamReady(false)
     try {
       const res = await fetch(
         `${WEB_API_BASE}/api/chat/${encodeURIComponent(conversationId)}/stream`,
         {
           credentials: 'include',
-          signal: abort.signal,
+          signal: shared.abort.signal,
           headers: { Accept: 'text/event-stream' }
         }
       )
@@ -1154,7 +1427,7 @@ export async function onStream(
       const decoder = new TextDecoder()
       let buffer = ''
       let receivedFrames = false
-      while (!stopped) {
+      while (!shared.stopped) {
         const { done, value } = await reader.read()
         if (done) break
         buffer += decoder.decode(value, { stream: true })
@@ -1167,32 +1440,26 @@ export async function onStream(
         }
       }
       setChatStreamReady(false)
-      if (!stopped && gen === connectGeneration) {
+      if (!shared.stopped && gen === shared.connectGeneration) {
         // Proxy idle timeout / upstream close — catch up even if only keep-alives
         // were seen (Done may have been lost while the body stayed open).
         notifyGap(receivedFrames ? 'stream_ended' : 'stream_ended_idle')
         await new Promise(resolve => window.setTimeout(resolve, 1000))
-        if (!stopped) void connect()
+        if (!shared.stopped) void connect()
       }
     } catch (e) {
       setChatStreamReady(false)
-      if (stopped || (e instanceof DOMException && e.name === 'AbortError')) return
+      if (shared.stopped || (e instanceof DOMException && e.name === 'AbortError')) return
       const msg = e instanceof Error ? e.message : String(e)
       console.warn('[stream] SSE error, reconnecting', msg)
       // Always resync: generating can be set via POST /api/chat before any SSE frame.
       notifyGap(/stream 50[234]/.test(msg) ? 'stream_gateway_error' : 'stream_error')
       await new Promise(resolve => window.setTimeout(resolve, 1500))
-      if (!stopped) void connect()
+      if (!shared.stopped) void connect()
     }
   }
 
   void connect()
-  await waitForChatStreamReady(15_000)
-  return () => {
-    stopped = true
-    setChatStreamReady(false)
-    abort?.abort()
-  }
 }
 
 /** True once the web SSE body is open (receivers exist for stream broadcast). */

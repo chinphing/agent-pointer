@@ -2,17 +2,17 @@ use super::path::{
     build_glob_set, deduplicate_globs, expand_file_types, path_display_abs, path_error_with_hints,
     resolve_existing_read_path, SKIP_EXT,
 };
+use super::tool_env;
 use super::{json_str, json_u64_opt_keys};
 use super::{FileToolLimits, CONTEXT_LINES, MAX_GREP_FILE_BYTES, MAX_WALK_DEPTH};
+use crate::env::{Environment, WalkOptions};
 use crate::text_util::truncate_bytes;
 use anyhow::{anyhow, Result};
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{
     BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish, SinkMatch,
 };
-use ignore::WalkBuilder;
 use log::{info, warn};
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -145,6 +145,8 @@ impl Sink for GrepJsonSink<'_> {
 }
 
 fn grep_one_path_with_searcher(
+    ctx: &crate::session_ctx::SessionCtx,
+    env: &dyn Environment,
     searcher: &mut Searcher,
     matcher: &grep_regex::RegexMatcher,
     file_path: &Path,
@@ -161,21 +163,25 @@ fn grep_one_path_with_searcher(
     if should_skip_grep(file_path) {
         return Ok(());
     }
-    let meta = match fs::metadata(file_path) {
-        Ok(m) => m,
-        Err(_) => return Ok(()),
+    let meta = match env.metadata(file_path) {
+        Ok(m) if m.is_file => m,
+        _ => return Ok(()),
     };
-    if meta.len() > MAX_GREP_FILE_BYTES as u64 {
+    if meta.len > MAX_GREP_FILE_BYTES as u64 {
         *skipped_large += 1;
         warn!(
             "file_grep: skip oversized file bytes={} cap={} path={}",
-            meta.len(),
+            meta.len,
             MAX_GREP_FILE_BYTES,
             file_path.display()
         );
         return Ok(());
     }
-    let path_abs = path_display_abs(file_path);
+    let reader = match env.open_reader(file_path) {
+        Ok(r) => r,
+        Err(_) => return Ok(()),
+    };
+    let path_abs = path_display_abs(ctx, file_path);
     let mut sink = GrepJsonSink {
         path_abs,
         results,
@@ -189,22 +195,28 @@ fn grep_one_path_with_searcher(
         pending_match_text: None,
     };
     searcher
-        .search_path(matcher, file_path, &mut sink)
+        .search_reader(matcher, reader, &mut sink)
         .map_err(|e| anyhow!("grep 搜索失败: {e}"))
 }
 
 #[allow(dead_code)] // 仅 #[cfg(test)] 引用（cargo check 不编译 tests）
-pub(crate) fn execute_file_grep_payload(args: &serde_json::Value, root: &Path) -> Result<String> {
-    execute_file_grep_payload_with(args, root, &FileToolLimits::default())
+pub(crate) fn execute_file_grep_payload(
+    ctx: &crate::session_ctx::SessionCtx,
+    args: &serde_json::Value,
+    root: &Path,
+) -> Result<String> {
+    execute_file_grep_payload_with(ctx, args, root, &FileToolLimits::default())
 }
 
 pub(crate) fn execute_file_grep_payload_with(
+    ctx: &crate::session_ctx::SessionCtx,
     args: &serde_json::Value,
     root: &Path,
     limits: &FileToolLimits,
 ) -> Result<String> {
-    let root = root
-        .canonicalize()
+    let env = tool_env(ctx, root)?;
+    let root = env
+        .canonicalize(root)
         .map_err(|e| anyhow!("工作区根无效: {e}"))?;
     let pattern = args
         .get("pattern")
@@ -332,17 +344,28 @@ pub(crate) fn execute_file_grep_payload_with(
     }
 
     let scope = {
-        let p = resolve_existing_read_path(&root, path_arg, "grep")?;
-        if p.is_dir() {
+        let p = resolve_existing_read_path(ctx, &root, path_arg, "grep")?;
+        let meta = env
+            .metadata(&p)
+            .map_err(|e| {
+                path_error_with_hints(
+                    ctx,
+                    &root,
+                    path_arg,
+                    format!("grep path 无效: {e}"),
+                )
+            })?;
+        if meta.is_dir {
             GrepScope::Walk {
                 start: p,
                 max_depth,
             }
-        } else if p.is_file() {
+        } else if meta.is_file {
             info!("file:grep: single file {}", p.display());
             GrepScope::SingleFile { file: p }
         } else {
             return Err(path_error_with_hints(
+                ctx,
                 &root,
                 path_arg,
                 format!("grep path 必须是已存在的文件或目录: {}", p.display()),
@@ -355,13 +378,15 @@ pub(crate) fn execute_file_grep_payload_with(
     let mut output_capped = false;
     let mut skipped_large: usize = 0;
     let (root_field, single_file) = match &scope {
-        GrepScope::Walk { start, .. } => (path_display_abs(start), false),
-        GrepScope::SingleFile { file } => (path_display_abs(file), true),
+        GrepScope::Walk { start, .. } => (path_display_abs(ctx, start), false),
+        GrepScope::SingleFile { file } => (path_display_abs(ctx, file), true),
     };
 
     match scope {
         GrepScope::SingleFile { file } => {
             grep_one_path_with_searcher(
+                ctx,
+                env.as_ref(),
                 &mut searcher,
                 &matcher,
                 &file,
@@ -374,26 +399,24 @@ pub(crate) fn execute_file_grep_payload_with(
             )?;
         }
         GrepScope::Walk { start, max_depth } => {
-            let mut walk = WalkBuilder::new(&start);
-            walk.git_ignore(true);
-            walk.hidden(!include_hidden);
-            walk.max_depth(Some(max_depth));
-            walk.filter_entry(|e| !should_skip_grep(e.path()));
-            for entry in walk.build() {
+            // 一次批量遍历（环境内部实现）：local 走进程内 walker，
+            // 远端 provider 可换成一条 `rg --files` 之类的 exec。
+            let walked = env
+                .walk(
+                    &start,
+                    WalkOptions::new(max_depth)
+                        .with_hidden(include_hidden)
+                        .with_gitignore(true),
+                )
+                .map_err(|e| anyhow!("grep 遍历失败: {e}"))?;
+            for entry in walked {
                 if output_capped || results.len() >= max_results {
                     break;
                 }
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(err) => {
-                        warn!("file:grep walk: {err}");
-                        continue;
-                    }
-                };
-                if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                if entry.is_dir {
                     continue;
                 }
-                let p = entry.path();
+                let p = entry.path;
                 // Apply glob filters
                 if let Ok(rel) = p.strip_prefix(&start) {
                     if let Some(ref set) = exclude_set {
@@ -408,9 +431,11 @@ pub(crate) fn execute_file_grep_payload_with(
                     }
                 }
                 grep_one_path_with_searcher(
+                    ctx,
+                    env.as_ref(),
                     &mut searcher,
                     &matcher,
-                    p,
+                    &p,
                     &mut results,
                     max_results,
                     &mut output_bytes,

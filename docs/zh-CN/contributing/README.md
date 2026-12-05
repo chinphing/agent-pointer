@@ -13,7 +13,7 @@
 | [**docs-site.md**](docs-site.md) | **文档站规则**：三层分区、`SITE_EXCLUDES`、侧栏与路由、预览与链接校验 |
 | [**macos-window-chrome.md**](macos-window-chrome.md) | **macOS 红绿灯与顶栏对齐**（reapply/repair、紧凑模式、常量同步、排查） |
 | [../ui/visual-theme.md](../ui/visual-theme.md) | **界面颜色 token**（灰阶表面 + 系统蓝；禁止 `slate-*` / 硬编码 hex；Diff 除外） |
-| [web-media-and-desktop-snapshot.md](web-media-and-desktop-snapshot.md) | Web 媒体与桌面快照 |
+| [web-media-and-desktop-snapshot.md](web-media-and-desktop-snapshot.md) | Web 附件与媒体 |
 | [coder-agent-offline-eval-setup.md](coder-agent-offline-eval-setup.md) | Coder 离线评测环境搭建 |
 
 > `macos-window-chrome.md` 与 `web-media-and-desktop-snapshot.md` 讲的是 **UI 实现**，侧栏里归入 **维护者笔记 → UI 笔记**（归位改配置、不改路径，见 [文档站规则](docs-site.md)）。

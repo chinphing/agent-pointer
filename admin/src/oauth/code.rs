@@ -44,7 +44,7 @@ pub async fn issue(
 
     // 顺手清掉过期码：没有后台清理任务，就在发码时做，成本可忽略。
     let cleanup = store.sql("DELETE FROM oauth_codes WHERE expires_at <= ?");
-    let _ = sqlx::query::<Any>(&cleanup)
+    let _ = sqlx::query::<Any>(sqlx::AssertSqlSafe(cleanup.as_str()))
         .bind(now)
         .execute(store.pool())
         .await;
@@ -53,7 +53,7 @@ pub async fn issue(
         "INSERT INTO oauth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, \
          expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
     );
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(hash_code(&code))
         .bind(client_id)
         .bind(user_id)
@@ -81,7 +81,7 @@ pub async fn consume(store: &AdminStore, code: &str) -> Result<Option<PendingCod
     let claim = store.sql(
         "UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?",
     );
-    let claimed = sqlx::query::<Any>(&claim)
+    let claimed = sqlx::query::<Any>(sqlx::AssertSqlSafe(claim.as_str()))
         .bind(now)
         .bind(&code_hash)
         .bind(now)
@@ -96,7 +96,7 @@ pub async fn consume(store: &AdminStore, code: &str) -> Result<Option<PendingCod
         "SELECT client_id, user_id, redirect_uri, code_challenge, expires_at \
          FROM oauth_codes WHERE code_hash = ?",
     );
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&code_hash)
         .fetch_optional(store.pool())
         .await?;
@@ -195,7 +195,7 @@ mod tests {
 
         // 直接把过期时间改到过去，模拟 5 分钟已过。
         let sql = store.sql("UPDATE oauth_codes SET expires_at = ? WHERE code_hash = ?");
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(now_ts() - 1)
             .bind(hash_code(&code))
             .execute(store.pool())

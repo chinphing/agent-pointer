@@ -65,7 +65,7 @@ pub async fn replace_grants(
 
     // 事务外先确认资源存在：SQLite 只有一条连接，事务内再查池会自锁。
     let exists_sql = store.sql("SELECT id FROM resources WHERE id = ?");
-    if sqlx::query::<Any>(&exists_sql)
+    if sqlx::query::<Any>(sqlx::AssertSqlSafe(exists_sql.as_str()))
         .bind(resource_id)
         .fetch_optional(store.pool())
         .await?
@@ -76,7 +76,7 @@ pub async fn replace_grants(
 
     let mut tx = store.pool().begin().await?;
     let delete_sql = store.sql("DELETE FROM resource_grants WHERE resource_id = ?");
-    sqlx::query::<Any>(&delete_sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(delete_sql.as_str()))
         .bind(resource_id)
         .execute(&mut *tx)
         .await?;
@@ -87,7 +87,7 @@ pub async fn replace_grants(
     );
     for principal in unique {
         let (kind, id) = principal.parts();
-        sqlx::query::<Any>(&insert_sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(insert_sql.as_str()))
             .bind(random_id())
             .bind(resource_id)
             .bind(kind)
@@ -104,7 +104,7 @@ pub async fn grants(store: &AdminStore, resource_id: &str) -> Result<Vec<Princip
         "SELECT principal_type, principal_id FROM resource_grants
          WHERE resource_id = ? ORDER BY principal_type, principal_id",
     );
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(resource_id)
         .fetch_all(store.pool())
         .await?;
@@ -119,7 +119,7 @@ pub async fn grants(store: &AdminStore, resource_id: &str) -> Result<Vec<Princip
 
 pub async fn clear_grants(store: &AdminStore, resource_id: &str) -> Result<u64> {
     let sql = store.sql("DELETE FROM resource_grants WHERE resource_id = ?");
-    Ok(sqlx::query::<Any>(&sql)
+    Ok(sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(resource_id)
         .execute(store.pool())
         .await?
@@ -145,7 +145,7 @@ pub async fn visible_resource_ids(
            )
          ORDER BY r.id",
     );
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(user_id)
         .bind(user_id)
@@ -169,7 +169,7 @@ pub async fn can_see(store: &AdminStore, resource_id: &str, user_id: &str) -> Re
              OR (g.principal_type = 'user' AND g.principal_id = ?)
            )",
     );
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(resource_id)
         .bind(user_id)
         .bind(user_id)

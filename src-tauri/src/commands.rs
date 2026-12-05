@@ -19,27 +19,120 @@ use pointer_core::storage;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, State};
 
 pub const STREAM_EVENT: &str = "chat://stream";
 
 fn platform_list_scope(state: &AppState) -> pointer_core::conversation_store::ListScope {
     let auth = state.active_platform_auth();
+    // 与 Web 端 `platform_list_scope` 同一判定：`AppState::is_admin_session`。
     pointer_core::conversation_store::ListScope::from_viewer(
-        auth.is_platform_admin(),
+        state.is_admin_session(),
         &auth.platform_user_id().unwrap_or_default(),
     )
 }
 
+/// 面板命令的执行环境：按会话解析并绑定（沙箱档位下工作区在沙箱里）。
+///
+/// 与 Web 端 `/api/workspace/*` 走同一个入口
+/// （[`pointer_core::env::session_env::bind_workspace_request`]）。面板请求不是对话
+/// 回合，线程上没有会话绑定，**不能**退回 `effective_env()`——沙箱档位部署下那是
+/// 「拒绝执行」环境，连解析成 local 档位的 admin 都会报「执行环境未绑定」。
+///
+/// 没有会话 id 时由同一入口按身份 + 部署档位解析：local 档位照旧用宿主，
+/// 沙箱档位显式报错（无法凭空定位沙箱），绝不静默读宿主。
+fn panel_binding(
+    conversation_id: Option<&str>,
+    workspace_root: &str,
+) -> Result<pointer_core::env::session_env::WorkspaceRequestEnv, String> {
+    let id = conversation_id.map(str::trim).filter(|id| !id.is_empty());
+    if let Some(id) = id {
+        if pointer_core::env::session_env::env_for_conversation(id).is_none() {
+            let cfg = pointer_core::env::provider::ProviderConfig::from_env();
+            if let Ok(cfg) = cfg {
+                if let Ok(resolved) = cfg.resolve(None) {
+                    if resolved.backend == pointer_core::env::provider::Backend::Docker {
+                        return Err(
+                            "会话环境还没有建立，无法打开工作区。请先发送一条消息。".to_string()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let session_user_id = match id {
+        Some(id) => Some(
+            pointer_core::user_storage::session_user_id_for_conversation(id)
+                .map_err(|err| format!("{err:#}"))?,
+        ),
+        None => None,
+    };
+    pointer_core::env::session_env::bind_workspace_request(
+        id,
+        session_user_id.as_deref(),
+        Path::new(workspace_root),
+    )
+    .map_err(|err| format!("{err:#}"))
+}
+
 #[tauri::command]
 pub async fn list_workspace_directory(
+    conversation_id: Option<String>,
     workspace_root: String,
     relative_path: Option<String>,
 ) -> Result<Vec<pointer_core::workspace_read::WorkspaceEntry>, String> {
+    let session = {
+        let bound = panel_binding(conversation_id.as_deref(), &workspace_root)?;
+        bound.session()
+    };
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = pointer_core::env::EnvironmentGuard::enter(session.clone());
         pointer_core::workspace_read::list_directory(
+            &*session,
             Path::new(&workspace_root),
             relative_path.as_deref(),
+        )
+        .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?;
+    result
+}
+
+#[tauri::command]
+pub fn search_workspace_entries(
+    conversation_id: Option<String>,
+    workspace_root: String,
+    query: String,
+    limit: Option<u32>,
+) -> Result<Vec<pointer_core::workspace_read::WorkspaceEntry>, String> {
+    let limit = limit.unwrap_or(80).clamp(1, 200) as usize;
+    let bound = panel_binding(conversation_id.as_deref(), &workspace_root)?;
+    pointer_core::workspace_read::search_entries(
+        bound.env(),
+        Path::new(&workspace_root),
+        &query,
+        limit,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn read_workspace_file(
+    conversation_id: Option<String>,
+    workspace_root: String,
+    relative_path: String,
+) -> Result<pointer_core::workspace_read::WorkspaceFilePreview, String> {
+    let session = {
+        let bound = panel_binding(conversation_id.as_deref(), &workspace_root)?;
+        bound.session()
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = pointer_core::env::EnvironmentGuard::enter(session.clone());
+        pointer_core::workspace_read::read_file(
+            &*session,
+            Path::new(&workspace_root),
+            &relative_path,
         )
         .map_err(|e| e.to_string())
     })
@@ -49,46 +142,103 @@ pub async fn list_workspace_directory(
 }
 
 #[tauri::command]
-pub fn search_workspace_entries(
-    workspace_root: String,
-    query: String,
-    limit: Option<u32>,
-) -> Result<Vec<pointer_core::workspace_read::WorkspaceEntry>, String> {
-    let limit = limit.unwrap_or(80).clamp(1, 200) as usize;
-    pointer_core::workspace_read::search_entries(Path::new(&workspace_root), &query, limit)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn read_workspace_file(
+pub fn delete_workspace_path(
+    conversation_id: Option<String>,
     workspace_root: String,
     relative_path: String,
-) -> Result<pointer_core::workspace_read::WorkspaceFilePreview, String> {
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        pointer_core::workspace_read::read_file(Path::new(&workspace_root), &relative_path)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("spawn_blocking failed: {e}"))?;
-    result
+) -> Result<(), String> {
+    let bound = panel_binding(conversation_id.as_deref(), &workspace_root)?;
+    pointer_core::workspace_read::delete_path(
+        bound.env(),
+        Path::new(&workspace_root),
+        &relative_path,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn delete_workspace_path(workspace_root: String, relative_path: String) -> Result<(), String> {
-    pointer_core::workspace_read::delete_path(Path::new(&workspace_root), &relative_path)
-        .map_err(|e| e.to_string())
+pub async fn workspace_policy() -> Result<pointer_core::workspace_resolve::WorkspacePolicy, String>
+{
+    let uid = pointer_core::session_user_env::current_session_user_id().unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        pointer_core::workspace_service::policy_for_user(&uid).map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn workspace_list_dirs(
+    parent: Option<String>,
+    conversation_id: Option<String>,
+) -> Result<pointer_core::workspace_service::WorkspaceListResult, String> {
+    let uid = pointer_core::session_user_env::current_session_user_id().unwrap_or_default();
+    let cid = conversation_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("browse-{uid}"));
+    tauri::async_runtime::spawn_blocking(move || {
+        let env = pointer_core::workspace_service::browse_env_for_user(&cid, &uid)
+            .map_err(|e| format!("{e:#}"))?;
+        pointer_core::workspace_service::list_directories(&uid, parent.as_deref(), env)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn workspace_create_dir(
+    parent: String,
+    name: String,
+    conversation_id: Option<String>,
+) -> Result<pointer_core::workspace_service::WorkspaceDirEntry, String> {
+    let uid = pointer_core::session_user_env::current_session_user_id().unwrap_or_default();
+    let cid = conversation_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("browse-{uid}"));
+    tauri::async_runtime::spawn_blocking(move || {
+        let env = pointer_core::workspace_service::browse_env_for_user(&cid, &uid)
+            .map_err(|e| format!("{e:#}"))?;
+        pointer_core::workspace_service::create_directory(&uid, &parent, &name, env)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn workspace_select(
+    path: String,
+    conversation_id: Option<String>,
+) -> Result<pointer_core::workspace_service::WorkspaceSelectResult, String> {
+    let uid = pointer_core::session_user_env::current_session_user_id().unwrap_or_default();
+    let cid = conversation_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("browse-{uid}"));
+    tauri::async_runtime::spawn_blocking(move || {
+        let env = pointer_core::workspace_service::browse_env_for_user(&cid, &uid)
+            .map_err(|e| format!("{e:#}"))?;
+        pointer_core::workspace_service::select_workspace(
+            &uid,
+            &pointer_core::workspace_resolve::WorkspaceSelection { path },
+            env,
+        )
+        .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
 }
 
 #[tauri::command]
 pub async fn worktree_create(
     conversation_id: String,
-    source_workspace_root: String,
+    source_workspace_root: Option<String>,
     base: Option<String>,
 ) -> Result<pointer_core::worktree::ManagedWorktree, String> {
     tauri::async_runtime::spawn_blocking(move || {
         pointer_core::worktree::session::create_for_conversation(
             &conversation_id,
-            &source_workspace_root,
+            source_workspace_root.as_deref(),
             base.as_deref(),
         )
         .map_err(|e| e.to_string())
@@ -100,21 +250,179 @@ pub async fn worktree_create(
 #[tauri::command]
 pub async fn worktree_inspect(
     workspace_root: String,
+    conversation_id: Option<String>,
 ) -> Result<Option<pointer_core::worktree::WorktreeInfo>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        pointer_core::worktree::session::inspect_workspace(&workspace_root).map_err(|e| e.to_string())
+        pointer_core::worktree::session::inspect_workspace(
+            &workspace_root,
+            conversation_id.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
+}
+
+/// 沙箱桌面入口（容器档位）。没有桌面时返回 `None`。
+///
+/// `rename_all = "camelCase"`：前端读的是 `wsUrl`。少了这条，`ws_url` 会以
+/// snake_case 发过去，前端拿到 `undefined`，误判成「镜像不支持接管」。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxDesktop {
+    /// `vnc://127.0.0.1:<port>`，交给系统屏幕共享。
+    pub url: String,
+    /// `ws://127.0.0.1:<port>/websockify`，面板内 noVNC 直连。
+    pub ws_url: Option<String>,
+    pub password: Option<String>,
+}
+
+/// 桌面类命令专用的环境解析：只认**已经存在**的容器，不抢建沙箱。
+///
+/// 不能复用 `panel_binding`——它在 docker 后端故意返回宿主环境（面板读文件要的是同一份
+/// bind mount），而桌面必须拿到容器本身。
+///
+/// 解析规则（peek 不刷活跃时间 → 缓存空再收养已在跑的容器）与网页端共用
+/// `pointer_core::env::session_env::desktop_env_for_conversation`，不要在这里复制一份。
+/// 桌面端本地模式没有会话 uid 概念，传空串（容器按会话命名）。
+fn desktop_env(
+    conversation_id: Option<&str>,
+) -> Option<std::sync::Arc<dyn pointer_core::env::Environment>> {
+    let id = conversation_id.map(str::trim).filter(|id| !id.is_empty())?;
+    pointer_core::env::session_env::desktop_env_for_conversation(id, "")
+}
+
+/// 接管页打开/关闭时调用：pin 住容器，避免正在接管时被空闲回收掉。
+#[tauri::command]
+pub async fn set_sandbox_desktop_active(
+    conversation_id: String,
+    active: bool,
+) -> Result<(), String> {
+    let id = conversation_id.trim();
+    if id.is_empty() {
+        return Ok(());
+    }
+    pointer_core::env::session_env::set_pinned(id, active);
+    Ok(())
+}
+
+/// 改容器桌面分辨率：容器内跑 `xrandr --fb WxH`，x11vnc 把新尺寸广播给 noVNC。
+///
+/// 与网页端 `POST /api/sandbox/desktop/size` 同一份实现：钳制、幂等、错误文案都在
+/// `pointer_core::env::desktop_size` 里，别在这里复制一份。
+#[tauri::command]
+pub async fn set_sandbox_desktop_size(
+    conversation_id: Option<String>,
+    width: i64,
+    height: i64,
+) -> Result<(), String> {
+    let Some((width, height)) = pointer_core::env::desktop_size::clamp_size(width, height) else {
+        return Err("invalid desktop size".to_string());
+    };
+    let Some(env) = desktop_env(conversation_id.as_deref()) else {
+        return Err("sandbox_desktop_unavailable".to_string());
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        pointer_core::env::desktop_size::resize(&*env, width, height)
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
+}
+
+/// 读容器剪贴板（UTF-8）。空剪贴板返回空串。
+///
+/// RFB 剪贴板只支持 Latin-1，中文经 noVNC 过去会变成 `?`，所以网页/桌面面板都改走
+/// 容器内的 `xclip`——与网页端 `GET /api/sandbox/desktop/clipboard` 同一份实现。
+#[tauri::command]
+pub async fn get_sandbox_desktop_clipboard(
+    conversation_id: Option<String>,
+) -> Result<String, String> {
+    let Some(env) = desktop_env(conversation_id.as_deref()) else {
+        return Ok(String::new());
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        pointer_core::env::clipboard::read_clipboard(&*env).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
+}
+
+/// 写容器剪贴板（UTF-8，文本走 stdin）。没有桌面时直接报错，前端只出一次性提示。
+#[tauri::command]
+pub async fn set_sandbox_desktop_clipboard(
+    conversation_id: Option<String>,
+    text: String,
+) -> Result<(), String> {
+    let Some(env) = desktop_env(conversation_id.as_deref()) else {
+        return Err("sandbox_desktop_unavailable".to_string());
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        pointer_core::env::clipboard::write_clipboard(&*env, &text).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("spawn_blocking failed: {e}"))?
 }
 
 #[tauri::command]
+pub async fn get_sandbox_desktop(
+    conversation_id: Option<String>,
+    _workspace_root: String,
+) -> Result<Option<SandboxDesktop>, String> {
+    let Some(env) = desktop_env(conversation_id.as_deref()) else {
+        return Ok(None);
+    };
+    Ok(env.desktop_endpoint().map(|ep| SandboxDesktop {
+        url: ep.vnc_url,
+        ws_url: ep.ws_url,
+        password: ep.password,
+    }))
+}
+
+/// 打开沙箱桌面（macOS 用「屏幕共享」）。面板内接管连不上时的退路。
+#[tauri::command]
+pub async fn open_sandbox_desktop(
+    conversation_id: Option<String>,
+    _workspace_root: String,
+) -> Result<Option<String>, String> {
+    let Some(env) = desktop_env(conversation_id.as_deref()) else {
+        return Ok(None);
+    };
+    let Some(endpoint) = env.desktop_endpoint() else {
+        return Ok(None);
+    };
+    let url = endpoint.vnc_url;
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(&url)
+        .spawn()
+        .map_err(|e| format!("打开桌面失败: {e}"))?;
+    Ok(Some(url))
+}
+
+#[tauri::command]
 pub async fn get_workspace_git_status(
+    conversation_id: Option<String>,
     workspace_root: String,
 ) -> Result<pointer_core::workspace_read::GitStatusResponse, String> {
+    let session = {
+        let bound = panel_binding(conversation_id.as_deref(), &workspace_root)?;
+        bound.session()
+    };
     let result = tauri::async_runtime::spawn_blocking(move || {
-        pointer_core::workspace_read::git_status_response(Path::new(&workspace_root))
-            .map_err(|e| e.to_string())
+        let _guard = pointer_core::env::EnvironmentGuard::enter(session.clone());
+        pointer_core::workspace_read::git_status_response(
+            &*session,
+            Path::new(&workspace_root),
+        )
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("spawn_blocking failed: {e}"))?;
@@ -123,12 +431,19 @@ pub async fn get_workspace_git_status(
 
 #[tauri::command]
 pub async fn get_workspace_git_diff(
+    conversation_id: Option<String>,
     workspace_root: String,
     relative_path: String,
     status: Option<String>,
 ) -> Result<pointer_core::workspace_read::GitDiff, String> {
+    let session = {
+        let bound = panel_binding(conversation_id.as_deref(), &workspace_root)?;
+        bound.session()
+    };
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = pointer_core::env::EnvironmentGuard::enter(session.clone());
         pointer_core::workspace_read::git_diff(
+            &*session,
             Path::new(&workspace_root),
             &relative_path,
             status.as_deref(),
@@ -263,11 +578,21 @@ pub fn create_console_session(
     cols: u16,
     rows: u16,
 ) -> Result<pointer_core::console_session::ConsoleSessionInfo, String> {
+    // 档位判定要用真实身份：桌面端就是本地操作者（入口显式解析，库内不再回落）。
+    // 取不到就给空串，交给 core 拒绝（既不在宿主执行，也不建沙箱）。
+    let session_user_id = pointer_core::platform_auth::owner_user_id(
+        state.active_platform_auth().as_ref(),
+    )
+    .unwrap_or_default();
+    // 归属口径与 Web 路由一致：管理员可以打开别人的会话，档位仍按请求身份解析。
+    let request_is_admin = state.is_admin_session();
     state
         .console_sessions
         .create(
             &workspace_root,
             &conversation_id,
+            &session_user_id,
+            request_is_admin,
             cwd.as_deref(),
             cols,
             rows,
@@ -371,6 +696,8 @@ pub fn dismiss_terminal_input(
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, Arc<AppState>>) -> Result<EffectiveSettingsView, String> {
+    // 设置归属由入口显式解析（库内部不再回落「本地操作者」）。
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     Ok(state.effective_settings_view())
 }
 
@@ -379,6 +706,7 @@ pub fn update_user_settings(
     state: State<'_, Arc<AppState>>,
     user: UserSettings,
 ) -> Result<EffectiveSettingsView, String> {
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     state.update_user_settings(user).map_err(|e| e.to_string())
 }
 
@@ -432,13 +760,22 @@ pub async fn test_connection(state: State<'_, Arc<AppState>>) -> Result<u128, St
 
 #[tauri::command]
 pub fn list_skills(state: State<'_, Arc<AppState>>) -> Result<Vec<SkillDef>, String> {
-    Ok(state.skills.list())
+    state.skills_for_ui(false).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn reload_skill_meta(state: State<'_, Arc<AppState>>) -> Result<Vec<SkillDef>, String> {
-    state.init_launch().map_err(|e| e.to_string())?;
-    Ok(state.skills.list())
+    state.skills_for_ui(true).map_err(|e| e.to_string())
+}
+
+/// 企业目录里「有、但本地还没下载」的平台技能（设置页「可启用」区）。
+#[tauri::command]
+pub fn list_available_org_skills(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<pointer_core::skills::org_sync::AvailableOrgSkill>, String> {
+    state
+        .available_org_skills_for_ui()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -447,15 +784,17 @@ pub fn import_skill_zip(
     zip_data: Vec<u8>,
 ) -> Result<SkillImportResult, String> {
     state
-        .skills
-        .import_zip(&zip_data)
+        .import_skill_zip_for_ui(&zip_data)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn probe_external_skills(
 ) -> Result<pointer_core::skills::external_probe::ExternalSkillsProbeResult, String> {
-    pointer_core::skills::external_probe::probe_external_skill_sources().map_err(|e| e.to_string())
+    pointer_core::skills::external_probe::probe_external_skill_sources(
+        pointer_core::env::process_io().as_ref(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -463,9 +802,18 @@ pub fn import_external_skills(
     state: State<'_, Arc<AppState>>,
     source_ids: Vec<String>,
 ) -> Result<SkillImportResult, String> {
-    let result = pointer_core::skills::external_probe::import_external_skills(&source_ids)
+    // 入口显式解析操作者：导入与刷新都落在**当前操作者**的技能目录，不落到匿名桶。
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
+    let host = pointer_core::env::process_io();
+    let result = pointer_core::skills::external_probe::import_external_skills(
+        host.as_ref(),
+        &source_ids,
+    )
         .map_err(|e| e.to_string())?;
-    state.skills.reload_meta().map_err(|e| e.to_string())?;
+    state
+        .skills()
+        .reload_meta(Some(host.as_ref()))
+        .map_err(|e| e.to_string())?;
     Ok(result)
 }
 
@@ -479,17 +827,17 @@ pub fn dismiss_external_skills_prompt() -> Result<(), String> {
 
 #[tauri::command]
 pub fn list_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<PluginView>, String> {
-    Ok(state
-        .plugin_list()
+    // 服务端作用域插件只给管理员看（只读）：与 server 的 `/api/plugins` 对齐。
+    let mut records = state.plugin_list();
+    if state.is_admin_session() {
+        if let Err(err) = state.plugins.ensure_server_scanned() {
+            log::warn!("plugins: server scope scan failed: {err:#}");
+        }
+        records.extend(state.plugins.list_server());
+    }
+    Ok(records
         .iter()
-        .map(|r| {
-            let mut v = PluginView::from_record(r);
-            // P2③：MCP 连续重启失败进入 degraded（UI 插件状态显示）。
-            if state.mcp_sessions.is_degraded(&r.id) {
-                v.status = "degraded".to_string();
-            }
-            v
-        })
+        .map(|r| state.plugin_view(&r.id, r))
         .collect())
 }
 
@@ -544,20 +892,10 @@ pub async fn install_org_plugin(
     install_package(state.platform_auth.as_ref(), PackageKind::Plugin, &slug)
         .await
         .map_err(|e| e.to_string())?;
-    state.plugins.scan().map_err(|e| e.to_string())?;
-    state.apply_plugins();
+    let (env, _user_env) = state.settings_user_env().map_err(|e| e.to_string())?;
+    state.plugins.scan_bound().map_err(|e| e.to_string())?;
+    state.apply_plugins(Some(&env));
     Ok(())
-}
-
-fn view_plugin(state: &AppState, plugin_id: &str) -> Result<PluginView, String> {    let record = state
-        .plugins
-        .get(plugin_id)
-        .ok_or_else(|| format!("插件不存在: {plugin_id}"))?;
-    let mut v = PluginView::from_record(&record);
-    if state.mcp_sessions.is_degraded(plugin_id) {
-        v.status = "degraded".to_string();
-    }
-    Ok(v)
 }
 
 #[tauri::command]
@@ -565,8 +903,8 @@ pub fn enable_plugin(
     state: State<'_, Arc<AppState>>,
     plugin_id: String,
 ) -> Result<PluginView, String> {
-    state.plugin_enable(&plugin_id).map_err(|e| e.to_string())?;
-    view_plugin(&state, &plugin_id)
+    let record = state.plugin_enable(&plugin_id).map_err(|e| e.to_string())?;
+    Ok(state.plugin_view(&plugin_id, &record))
 }
 
 #[tauri::command]
@@ -574,10 +912,10 @@ pub fn disable_plugin(
     state: State<'_, Arc<AppState>>,
     plugin_id: String,
 ) -> Result<PluginView, String> {
-    state
+    let record = state
         .plugin_disable(&plugin_id)
         .map_err(|e| e.to_string())?;
-    view_plugin(&state, &plugin_id)
+    Ok(state.plugin_view(&plugin_id, &record))
 }
 
 #[tauri::command]
@@ -675,7 +1013,8 @@ pub fn list_tools(state: State<'_, Arc<AppState>>) -> Result<Vec<ToolDef>, Strin
 
 #[tauri::command]
 pub fn list_agents(state: State<'_, Arc<AppState>>) -> Result<Vec<AgentDef>, String> {
-    Ok(state.agents.list())
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
+    Ok(state.agents().list())
 }
 
 #[tauri::command]
@@ -724,14 +1063,68 @@ pub fn preview_computer_round_screen(rel_path: String) -> Result<ComputerAnnotat
 }
 
 #[tauri::command]
-pub fn preview_chat_media(storage_rel_path: String) -> Result<ChatMediaPreview, String> {
-    pointer_core::media::read_chat_media_preview(&storage_rel_path).map_err(|e| e.to_string())
+pub fn preview_chat_media(
+    state: State<'_, Arc<AppState>>,
+    storage_rel_path: String,
+    conversation_id: Option<String>,
+) -> Result<ChatMediaPreview, String> {
+    let operator = crate::platform_auth_gate::operator_user_id(state.inner());
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
+    let env = match conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(pointer_core::env::session_env::env_for_conversation)
+    {
+        Some(env) => env,
+        // 没有会话（或会话环境还没建好）：用**该用户数据卷的宿主视图**。附件本来就在
+        // 这个用户的卷里，宿主视图读的是同一份字节；只挂该用户 home / data 两棵树，
+        // 不整机直通，也不为一次预览去建容器（`user_ctx::get_or_create` 在容器档位下
+        // 会报「还没有已创建的沙箱」）。
+        None => {
+            let uid = operator
+                .clone()
+                .filter(|uid| !uid.trim().is_empty())
+                .ok_or_else(|| "聊天附件缺少可用的执行环境：无法确定当前用户".to_string())?;
+            pointer_core::env::session_env::user_host_view_env(&uid)
+                .map_err(|e| format!("聊天附件缺少可用的执行环境（user={uid}）：{e:#}"))?
+        }
+    };
+    pointer_core::media::read_chat_media_preview_in_env(
+        operator.as_deref(),
+        &storage_rel_path,
+        &env,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Absolute path for a saved conversation-media file (for desktop video preview via convertFileSrc).
 #[tauri::command]
-pub fn get_chat_media_local_path(storage_rel_path: String) -> Result<String, String> {
-    let path = pointer_core::media::media_abs_path(&storage_rel_path).map_err(|e| e.to_string())?;
+pub fn get_chat_media_local_path(
+    state: State<'_, Arc<AppState>>,
+    storage_rel_path: String,
+    conversation_id: Option<String>,
+) -> Result<String, String> {
+    let operator = crate::platform_auth_gate::operator_user_id(state.inner());
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
+    if let Some(id) = conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        if let Some(env) = pointer_core::env::session_env::env_for_conversation(id) {
+            if env.kind() != pointer_core::env::EnvKind::Local
+                && !env.path_map().is_host_passthrough()
+            {
+                log::info!(
+                    "chat media local path refused: sandbox environment conversation={id} rel={storage_rel_path}"
+                );
+                return Err("沙箱里的媒体没有本机文件地址".into());
+            }
+        }
+    }
+    let path = pointer_core::media::media_abs_path(operator.as_deref(), &storage_rel_path)
+        .map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err(format!("媒体文件不存在: {}", path.display()));
     }
@@ -912,209 +1305,15 @@ pub fn open_path_with_default_app(path: String) -> Result<(), String> {
 
 /// Open a saved chat attachment (`conversation-media/...`) with the OS default application.
 #[tauri::command]
-pub fn open_chat_media(storage_rel_path: String) -> Result<(), String> {
-    let path = pointer_core::media::media_abs_path(&storage_rel_path).map_err(|e| e.to_string())?;
+pub fn open_chat_media(
+    state: State<'_, Arc<AppState>>,
+    storage_rel_path: String,
+) -> Result<(), String> {
+    let operator = crate::platform_auth_gate::operator_user_id(state.inner());
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
+    let path = pointer_core::media::media_abs_path(operator.as_deref(), &storage_rel_path)
+        .map_err(|e| e.to_string())?;
     open_path_with_system_default(&path)
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VideoOssUploadResult {
-    pub remote_url: String,
-    pub oss_object_key: String,
-    pub storage_rel_path: Option<String>,
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MediaOssUploadStatus {
-    pub configured: bool,
-    pub message: Option<String>,
-}
-
-/// Whether the backend can upload Composer videos to OSS (same check as upload commands).
-#[tauri::command]
-pub fn get_media_oss_upload_status(state: State<'_, Arc<AppState>>) -> MediaOssUploadStatus {
-    use pointer_core::media::resolve_media_oss_config;
-
-    let settings = state.effective_settings_view().merged;
-    if resolve_media_oss_config(&settings.media_oss).is_some() {
-        return MediaOssUploadStatus {
-            configured: true,
-            message: None,
-        };
-    }
-    MediaOssUploadStatus {
-        configured: false,
-        message: Some(
-            "视频上传需要平台 OSS 配置，请登录 Pointer 账户或联系管理员在官网配置 OSS".into(),
-        ),
-    }
-}
-
-/// Upload a Composer video attachment to OSS (path-based; emits progress events).
-#[tauri::command]
-pub async fn upload_composer_video_to_oss(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    conversation_id: String,
-    attachment_id: String,
-    path: String,
-    file_name: String,
-    mime_type: String,
-    compress: bool,
-) -> Result<VideoOssUploadResult, String> {
-    use pointer_core::media::{resolve_media_oss_config, upload_composer_video_from_path};
-    use serde_json::json;
-
-    log::info!(
-        "upload_composer_video_to_oss: attachment={attachment_id} path={path} file={file_name} compress={compress}"
-    );
-    let settings = state.effective_settings_view().merged;
-    if resolve_media_oss_config(&settings.media_oss).is_none() {
-        log::warn!(
-            "upload_composer_video_to_oss: rejected attachment={attachment_id} — OSS not configured"
-        );
-        return Err("OSS 未配置，请登录 Pointer 账户或联系管理员在官网配置 OSS".into());
-    }
-    let path_buf = pointer_core::media::access::normalize_user_path(&path).map_err(|e| {
-        log::warn!("upload_composer_video_to_oss: invalid path {path}: {e}");
-        e.to_string()
-    })?;
-    if !path_buf.is_file() {
-        log::warn!(
-            "upload_composer_video_to_oss: file missing attachment={attachment_id} path={}",
-            path_buf.display()
-        );
-        return Err(format!("文件不存在: {}", path_buf.display()));
-    }
-    let last_pct = std::sync::Arc::new(std::sync::Mutex::new(0u32));
-    let aid = attachment_id.clone();
-    let app_handle = app.clone();
-    let on_progress: std::sync::Arc<dyn Fn(u64, u64) + Send + Sync> =
-        std::sync::Arc::new(move |loaded: u64, total: u64| {
-            let pct = if total == 0 {
-                0
-            } else {
-                ((loaded.saturating_mul(100)) / total).min(100) as u32
-            };
-            let mut last = last_pct.lock().expect("progress mutex");
-            if pct != *last {
-                *last = pct;
-                let _ = app_handle.emit(
-                    "composer-video-oss-progress",
-                    json!({
-                        "attachmentId": aid,
-                        "loaded": loaded,
-                        "total": total,
-                        "percent": pct,
-                    }),
-                );
-            }
-        });
-    let result = upload_composer_video_from_path(
-        &settings.media_oss,
-        &attachment_id,
-        &path_buf,
-        &file_name,
-        &mime_type,
-        compress,
-        Some(conversation_id.trim()).filter(|c| !c.is_empty()),
-        on_progress,
-    )
-    .await
-    .map_err(format_video_oss_upload_error)?;
-    Ok(VideoOssUploadResult {
-        remote_url: result.remote_url,
-        oss_object_key: result.object_key,
-        storage_rel_path: result.storage_rel_path,
-    })
-}
-
-fn format_video_oss_upload_error(e: impl std::fmt::Display) -> String {
-    let msg = e.to_string();
-    if msg.contains("NoSuchBucket") {
-        return format!(
-            "OSS Bucket 不存在，请在阿里云创建对应 Bucket 或将 Endpoint 配置为「https://<bucket>.oss-<region>.aliyuncs.com」格式。详情：{msg}"
-        );
-    }
-    if msg.contains("InvalidAccessKeyId") || msg.contains("SignatureDoesNotMatch") {
-        return format!("OSS 凭据无效，请检查官网 OSS 配置中的 AccessKey。详情：{msg}");
-    }
-    if msg.to_ascii_lowercase().contains("timeout") || msg.contains("timed out") {
-        return format!("视频上传超时，请检查网络后重试。详情：{msg}");
-    }
-    msg
-}
-
-/// Upload Composer video bytes to OSS (web file picker on desktop).
-#[tauri::command]
-pub async fn upload_composer_video_bytes_to_oss(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    conversation_id: String,
-    attachment_id: String,
-    file_name: String,
-    mime_type: String,
-    bytes: Vec<u8>,
-    compress: bool,
-) -> Result<VideoOssUploadResult, String> {
-    use pointer_core::media::{resolve_media_oss_config, upload_composer_video_bytes};
-    use serde_json::json;
-
-    log::info!(
-        "upload_composer_video_bytes_to_oss: attachment={attachment_id} file={file_name} bytes={} compress={compress}",
-        bytes.len()
-    );
-    let settings = state.effective_settings_view().merged;
-    if resolve_media_oss_config(&settings.media_oss).is_none() {
-        log::warn!(
-            "upload_composer_video_bytes_to_oss: rejected attachment={attachment_id} — OSS not configured"
-        );
-        return Err("OSS 未配置，请登录 Pointer 账户或联系管理员在官网配置 OSS".into());
-    }
-    let last_pct = std::sync::Arc::new(std::sync::Mutex::new(0u32));
-    let aid = attachment_id.clone();
-    let app_handle = app.clone();
-    let on_progress: std::sync::Arc<dyn Fn(u64, u64) + Send + Sync> =
-        std::sync::Arc::new(move |loaded: u64, total: u64| {
-            let pct = if total == 0 {
-                0
-            } else {
-                ((loaded.saturating_mul(100)) / total).min(100) as u32
-            };
-            let mut last = last_pct.lock().expect("progress mutex");
-            if pct != *last {
-                *last = pct;
-                let _ = app_handle.emit(
-                    "composer-video-oss-progress",
-                    json!({
-                        "attachmentId": aid,
-                        "loaded": loaded,
-                        "total": total,
-                        "percent": pct,
-                    }),
-                );
-            }
-        });
-    let result = upload_composer_video_bytes(
-        &settings.media_oss,
-        &attachment_id,
-        &bytes,
-        &file_name,
-        &mime_type,
-        compress,
-        Some(conversation_id.trim()).filter(|c| !c.is_empty()),
-        0,
-        on_progress,
-    )
-    .await
-    .map_err(format_video_oss_upload_error)?;
-    Ok(VideoOssUploadResult {
-        remote_url: result.remote_url,
-        oss_object_key: result.object_key,
-        storage_rel_path: result.storage_rel_path,
-    })
 }
 
 /// Read a user-selected local file for composer attachment upload (any directory).
@@ -1164,8 +1363,20 @@ pub fn read_local_file_for_attachment(path: String) -> Result<LocalFileAttachmen
 }
 
 #[tauri::command]
-pub fn preview_media_ref(media_ref: String) -> Result<ChatMediaPreview, String> {
-    pointer_core::media::read_media_ref_preview(&media_ref).map_err(|e| e.to_string())
+pub fn preview_media_ref(
+    media_ref: String,
+    conversation_id: Option<String>,
+) -> Result<ChatMediaPreview, String> {
+    // 沙箱档位下媒体引用是环境内路径（`/data/...`），宿主上没有这个文件。
+    // 这里只**取会话已建好的环境**（不新建沙箱）：会话在跑时一定在缓存里，
+    // 取不到就按宿主读——与 Web 端 `/api/chat/media-ref-preview` 同一口径。
+    let env = conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(pointer_core::env::session_env::env_for_conversation);
+    pointer_core::media::read_media_ref_preview_in_env(&media_ref, env.as_deref())
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -1227,11 +1438,6 @@ pub async fn save_chat_attachment_from_path(
     .await
     .map_err(|e| format!("save attachment from path join: {e}"))?
     .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn check_media_deps() -> pointer_core::media::MediaDepsStatus {
-    pointer_core::media::MediaDepsStatus::probe()
 }
 
 #[tauri::command]
@@ -1362,7 +1568,7 @@ pub fn load_project_conversation_metas(
 }
 
 #[tauri::command]
-pub fn create_project(
+pub async fn create_project(
     state: State<'_, Arc<AppState>>,
     name: String,
     workspace_root: String,
@@ -1371,7 +1577,9 @@ pub fn create_project(
         .active_platform_auth()
         .platform_user_id()
         .unwrap_or_default();
-    storage::create_project(&name, &workspace_root, &uid).map_err(|e| e.to_string())
+    let resolved = resolve_create_project_path(uid.clone(), name.clone(), workspace_root).await?;
+    let selected = accept_workspace_path(uid.clone(), resolved).await?;
+    storage::create_project(&name, &selected, &uid).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1395,7 +1603,7 @@ pub fn create_directory(parent_path: String, name: String) -> Result<String, Str
 }
 
 #[tauri::command]
-pub fn update_project(
+pub async fn update_project(
     state: State<'_, Arc<AppState>>,
     id: String,
     name: Option<String>,
@@ -1407,6 +1615,10 @@ pub fn update_project(
         .active_platform_auth()
         .platform_user_id()
         .unwrap_or_default();
+    let workspace_root = match workspace_root {
+        Some(path) => Some(accept_workspace_path(uid.clone(), path).await?),
+        None => None,
+    };
     storage::update_project(
         &id,
         &uid,
@@ -1416,6 +1628,44 @@ pub fn update_project(
         is_archived,
     )
     .map_err(|e| e.to_string())
+}
+
+async fn resolve_create_project_path(
+    uid: String,
+    name: String,
+    workspace_root: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cid = format!("browse-{uid}");
+        let env = pointer_core::workspace_service::browse_env_for_user(&cid, &uid)
+            .map_err(|e| format!("{e:#}"))?;
+        pointer_core::workspace_service::resolve_create_project_workspace(
+            &uid,
+            &name,
+            &workspace_root,
+            env,
+        )
+        .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
+}
+
+async fn accept_workspace_path(uid: String, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cid = format!("browse-{uid}");
+        let env = pointer_core::workspace_service::browse_env_for_user(&cid, &uid)
+            .map_err(|e| format!("{e:#}"))?;
+        pointer_core::workspace_service::select_workspace(
+            &uid,
+            &pointer_core::workspace_resolve::WorkspaceSelection { path },
+            env,
+        )
+        .map(|selected| selected.path)
+        .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1738,6 +1988,11 @@ pub fn create_cron_job(
         deliver.as_deref(),
         &channel_gateway.config(),
     )?;
+    let owner_user_id = state
+        .active_platform_auth()
+        .platform_user_id()
+        .map(|uid| uid.trim().to_string())
+        .filter(|uid| !uid.is_empty());
     let new = pointer_core::conversation_store::cron_jobs::NewCronJob {
         id: &args.id,
         label: &args.label,
@@ -1750,6 +2005,10 @@ pub fn create_cron_job(
         lead_agent_id: args.lead_agent_id.as_deref(),
         enabled: args.enabled,
         deliver: deliver.as_deref(),
+        // Owner = the desktop operator's platform identity. The scheduler
+        // copies it onto the job's cron session row so the run resolves the
+        // creator's environment tier / settings / memory.
+        owner_user_id: owner_user_id.as_deref(),
     };
     let inserted = state
         .session_index
@@ -1954,4 +2213,112 @@ pub fn clear_webhook_source_token(
 pub fn clear_webhook_legacy_token(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
     let store = pointer_core::webhook_config::WebhookTokenStore::new(&state.session_index);
     store.clear_legacy_token().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+    use pointer_core::env::provider::{Backend, ProviderConfig, Tier};
+
+    /// 测试入口定型：`pointer-core` 的 `cfg(test)` 例外只覆盖它自己的单测构建，
+    /// 这里作为独立 crate 走正式路径，档位未定型时读取会 panic。
+    fn init_deployment_mode() {
+        pointer_core::deployment_mode::init_from_env();
+    }
+
+    fn docker_available() -> bool {
+        std::process::Command::new("docker")
+            .arg("info")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// 容器在跑时，`get_sandbox_desktop` 必须返回带 ws 地址的端点。
+    ///
+    /// 回归的是「命令层拿错环境」这个 bug：原来走 `panel_binding` 的前身，
+    /// docker 后端下它故意返回宿主 LocalEnv（面板读文件要同一份 bind mount），
+    /// 桌面命令因此永远拿到 `None`，面板按钮根本不出现。
+    #[tokio::test]
+    #[ignore = "需要本机 docker"]
+    async fn get_sandbox_desktop_returns_ws_when_container_running() {
+        init_deployment_mode();
+        if !docker_available() {
+            eprintln!("skip: docker 不可用");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pointer-cmd-desktop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = ProviderConfig {
+            tier: Some(Tier::Desktop),
+            admin_tier: Default::default(),
+            backend: Some(Backend::Docker),
+            sandbox_url: None,
+            volume_host_path: None,
+            template: Some("pointer-sandbox-desktop:latest".to_string()),
+            admins: Vec::new(),
+            accounts: Default::default(),
+            tier_backends: Default::default(),
+            platform: true,
+        };
+        pointer_core::env::session_env::resolve_session_env(
+            &cfg,
+            "it-cmd-desktop",
+            "tester",
+            Some(&dir),
+        )
+        .expect("resolve")
+        .expect("docker 后端应返回环境");
+
+        let got = get_sandbox_desktop(Some("it-cmd-desktop".to_string()), String::new())
+            .await
+            .expect("命令不应报错")
+            .expect("容器在跑时必须返回桌面端点");
+
+        assert!(
+            got.url.starts_with("vnc://127.0.0.1:"),
+            "vnc 地址形态不对：{}",
+            got.url
+        );
+        let ws = got.ws_url.expect("应带 ws 地址");
+        assert!(
+            ws.starts_with("ws://127.0.0.1:") && ws.ends_with("/websockify"),
+            "ws 地址形态不对：{ws}"
+        );
+        assert!(got.password.is_some(), "容器档位应带 VNC 密码");
+
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "-f", "pointer-sbx-it-cmd-desktop"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 序列化必须是 camelCase：前端读 `wsUrl`，用 snake_case 会拿到 undefined，
+    /// 表现成「镜像不支持接管」——这个坑真踩过（2026-11-18 手工验收）。
+    #[test]
+    fn sandbox_desktop_serializes_camel_case() {
+        let desktop = SandboxDesktop {
+            url: "vnc://127.0.0.1:1".to_string(),
+            ws_url: Some("ws://127.0.0.1:2/websockify".to_string()),
+            password: Some("abcd2345".to_string()),
+        };
+        let json = serde_json::to_string(&desktop).expect("serialize");
+        assert!(json.contains("\"wsUrl\""), "{json}");
+        assert!(!json.contains("ws_url"), "{json}");
+    }
+
+    /// 没有容器时必须返回 `None`，不能顺手把沙箱建起来。
+    #[tokio::test]
+    async fn get_sandbox_desktop_is_none_without_container() {
+        init_deployment_mode();
+        let got = get_sandbox_desktop(Some("no-such-conversation".to_string()), String::new())
+            .await
+            .expect("命令不应报错");
+        assert!(got.is_none(), "没有容器时不能返回端点");
+    }
 }

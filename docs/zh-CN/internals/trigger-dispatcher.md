@@ -67,8 +67,16 @@
 1. 对会话内所有非终态 run 发取消 token（与原先 `cancel_conversation` 相同）。
 2. 最多等 **8s** 等 runner 自行落到终态。
 3. 超时则 **abort** runner 任务并再等最多 **2s** 让 lane permit drop，然后把仍非终态的行标为 `cancelled`。已终态的行不会被覆盖。
+4. 若 abort 后 JoinHandle 仍挂起（常见于 docker `exec` 阻塞在不可中断 wait），按 **run_id** **强制释放** session/global lane 槽位（`force_release_run`），避免 `active=1` 幽灵占坑导致后续消息只排队不执行。
+5. 非 Local 终端与 Local 对齐超时语义：`timeoutMs` = 空闲无输出，`maxWall` = 墙钟上限；容器走 `spawn` 流式读输出后按空闲/墙钟 `SendSignal`。turn cancel / run abort 同样杀子进程。一次性 `env.exec` 仍把 `ExecOptions.timeout` 当墙钟（给非 terminal 调用方）。
 
 `POST /api/runs/:id/cancel` 仍只发信号、不等待（外部 Runs API 自己 `wait` / SSE）。
+
+**accept 时落库**：`dispatch` 在插入 `runs` 行后立刻 `append_missing` 用户消息，不等 lane 空闲、`run_chat` 才开始。刷新时排队中的 follow-up 不会丢字。
+
+**队列快照**：每 lane 带 `activeRuns`（持槽 run）与 `waiters`（排队）；前端只把 `activeRuns` / `active>0` 标成 generating，waiters / `pendingRuns` 标成 queued，避免刷新后假「执行中」。
+
+**孤儿 reconcile**：服务启动与每 30s 扫一遍——终态仍占槽则 `force_release_run`；DB 仍为 `queued` 但内存无 cancel token / waiter 的行标为 `cancelled`。
 
 子智能体：用户取消时 `run_subagent` 必须让父 tool pass `Err("已停止生成")`，不能把取消收成 `ERROR` 文本再开下一轮 LLM。并行 self-fork 在取消后不再阻塞在子智能体并发信号量上。
 

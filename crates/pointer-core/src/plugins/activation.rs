@@ -26,6 +26,9 @@ fn plugin_rules_hook_key(plugin_id: &str) -> String {
 
 /// 激活一个插件：注册其声明的工具 / skill / agent / rule / hooks 到现有 Registry。
 /// 幂等：先按 plugin_id 注销再注册，重复调用安全。
+///
+/// `env` 是**调用方显式给出**的执行环境：插件目录的文件读写与 sidecar 可执行文件
+/// 判定都走它，不再用宿主 `std::fs`（容器档位下宿主视图看不到插件目录）。
 pub fn activate_plugin(
     tools: &ToolRegistry,
     skills: &SkillRegistry,
@@ -33,13 +36,14 @@ pub fn activate_plugin(
     extensions: &ExtensionRegistry,
     hook_registry: &HookRegistry,
     record: &PluginRecord,
+    env: &Arc<dyn crate::env::Environment>,
 ) -> Result<()> {
     deactivate_plugin(tools, skills, agents, extensions, hook_registry, &record.id);
-    activate_tools(tools, record)?;
-    activate_skills(skills, record)?;
-    activate_agents(agents, record)?;
-    activate_rules(extensions, record)?;
-    crate::plugins::hooks::register_plugin_hooks(hook_registry, record)?;
+    activate_tools(tools, record, env)?;
+    activate_skills(skills, record, env)?;
+    activate_agents(agents, record, env)?;
+    activate_rules(extensions, record, env)?;
+    crate::plugins::hooks::register_plugin_hooks(Some(env.as_ref()), hook_registry, record)?;
     log::info!(
         "plugin activated: {} (dir={})",
         record.id,
@@ -70,9 +74,13 @@ pub fn deactivate_plugin(
 }
 
 /// 注册 `[[tools.tool]]` 声明的 sidecar 工具。
-fn activate_tools(tools: &ToolRegistry, record: &PluginRecord) -> Result<()> {
+fn activate_tools(
+    tools: &ToolRegistry,
+    record: &PluginRecord,
+    env: &Arc<dyn crate::env::Environment>,
+) -> Result<()> {
     for decl in &record.manifest.tools.tool {
-        let entry = build_sidecar_tool_entry(&record.id, &record.dir, decl)
+        let entry = build_sidecar_tool_entry(&record.id, &record.dir, decl, env)
             .with_context(|| format!("插件工具注册失败: {}", decl.name))?;
         tools.register(entry);
     }
@@ -80,12 +88,16 @@ fn activate_tools(tools: &ToolRegistry, record: &PluginRecord) -> Result<()> {
 }
 
 /// 注册 `[skills] path` 目录下的每个 skill 子目录（含 SKILL.md）。
-fn activate_skills(skills: &SkillRegistry, record: &PluginRecord) -> Result<()> {
+fn activate_skills(
+    skills: &SkillRegistry,
+    record: &PluginRecord,
+    env: &Arc<dyn crate::env::Environment>,
+) -> Result<()> {
     let Some(dir_ref) = &record.manifest.skills else {
         return Ok(());
     };
-    let root = resolve_plugin_relative(&record.dir, &dir_ref.path)?;
-    if !root.exists() {
+    let root = plugin_dir_in_env(env, record, &dir_ref.path);
+    if !env.exists(&root) {
         log::warn!(
             "plugin {}: skills 目录不存在: {}",
             record.id,
@@ -93,13 +105,12 @@ fn activate_skills(skills: &SkillRegistry, record: &PluginRecord) -> Result<()> 
         );
         return Ok(());
     }
-    for entry in std::fs::read_dir(&root)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_dir() {
+    for entry in env.list_dir(&root)? {
+        if !entry.is_dir {
             continue;
         }
-        match load_skill_from_dir(&path) {
+        let path = entry.path;
+        match load_skill_from_dir(env.as_ref(), &path) {
             Ok(mut def) => {
                 def.plugin_id = Some(record.id.clone());
                 def.provenance = "external".to_string();
@@ -118,12 +129,16 @@ fn activate_skills(skills: &SkillRegistry, record: &PluginRecord) -> Result<()> 
 }
 
 /// 注册 `[agents] path` 目录下的每个 agent 子目录（含 AGENT.md）。
-fn activate_agents(agents: &AgentRegistry, record: &PluginRecord) -> Result<()> {
+fn activate_agents(
+    agents: &AgentRegistry,
+    record: &PluginRecord,
+    env: &Arc<dyn crate::env::Environment>,
+) -> Result<()> {
     let Some(dir_ref) = &record.manifest.agents else {
         return Ok(());
     };
-    let root = resolve_plugin_relative(&record.dir, &dir_ref.path)?;
-    if !root.exists() {
+    let root = plugin_dir_in_env(env, record, &dir_ref.path);
+    if !env.exists(&root) {
         log::warn!(
             "plugin {}: agents 目录不存在: {}",
             record.id,
@@ -131,13 +146,12 @@ fn activate_agents(agents: &AgentRegistry, record: &PluginRecord) -> Result<()> 
         );
         return Ok(());
     }
-    for entry in std::fs::read_dir(&root)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_dir() {
+    for entry in env.list_dir(&root)? {
+        if !entry.is_dir {
             continue;
         }
-        match crate::agents::load_agent_from_dir(&path) {
+        let path = entry.path;
+        match crate::agents::load_agent_from_dir(env.as_ref(), &path) {
             Ok(mut agent) => {
                 agent.def.plugin_id = Some(record.id.clone());
                 agents.register(agent);
@@ -155,17 +169,21 @@ fn activate_agents(agents: &AgentRegistry, record: &PluginRecord) -> Result<()> 
 }
 
 /// 注册 `[rules] path` 目录下的规则文件（.md / .mdc）为 MessageLoopPromptsAfter hook。
-fn activate_rules(extensions: &ExtensionRegistry, record: &PluginRecord) -> Result<()> {
+fn activate_rules(
+    extensions: &ExtensionRegistry,
+    record: &PluginRecord,
+    env: &Arc<dyn crate::env::Environment>,
+) -> Result<()> {
     let Some(dir_ref) = &record.manifest.rules else {
         return Ok(());
     };
-    let root = resolve_plugin_relative(&record.dir, &dir_ref.path)?;
-    if !root.exists() {
+    let root = plugin_dir_in_env(env, record, &dir_ref.path);
+    if !env.exists(&root) {
         log::warn!("plugin {}: rules 目录不存在: {}", record.id, root.display());
         return Ok(());
     }
     let mut contents = Vec::new();
-    collect_rule_files(&root, &mut contents)?;
+    collect_rule_files(env, &root, &mut contents)?;
     if contents.is_empty() {
         return Ok(());
     }
@@ -178,20 +196,30 @@ fn activate_rules(extensions: &ExtensionRegistry, record: &PluginRecord) -> Resu
     Ok(())
 }
 
-fn resolve_plugin_relative(plugin_dir: &Path, rel: &str) -> Result<PathBuf> {
+/// 能力目录的路径，翻到 `env` 自己那一侧（`record.dir` 可能是宿主视图或环境视图）。
+fn plugin_dir_in_env(
+    env: &Arc<dyn crate::env::Environment>,
+    record: &PluginRecord,
+    rel: &str,
+) -> PathBuf {
+    let dir = crate::plugins::env_view_path(env.as_ref(), &record.dir);
     let p = Path::new(rel);
     if p.is_absolute() {
-        return Ok(p.to_path_buf());
+        crate::plugins::env_view_path(env.as_ref(), p)
+    } else {
+        dir.join(p)
     }
-    Ok(plugin_dir.join(p))
 }
 
-fn collect_rule_files(root: &Path, out: &mut Vec<RuleFile>) -> Result<()> {
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_rule_files(&path, out)?;
+fn collect_rule_files(
+    env: &Arc<dyn crate::env::Environment>,
+    root: &Path,
+    out: &mut Vec<RuleFile>,
+) -> Result<()> {
+    for entry in env.list_dir(root)? {
+        let path = entry.path;
+        if entry.is_dir {
+            collect_rule_files(env, &path, out)?;
         } else {
             let name = path
                 .file_name()
@@ -202,7 +230,8 @@ fn collect_rule_files(root: &Path, out: &mut Vec<RuleFile>) -> Result<()> {
             if !(lower.ends_with(".md") || lower.ends_with(".mdc")) {
                 continue;
             }
-            let content = std::fs::read_to_string(&path)
+            let content = env
+                .read_to_string(&path)
                 .with_context(|| format!("读取规则文件失败: {}", path.display()))?;
             out.push(RuleFile { name, content });
         }
@@ -283,6 +312,8 @@ impl MessageLoopPromptsAfterHook for PluginRulesHook {
 }
 
 /// 便捷函数：根据 manifest 构建示例插件目录结构（测试用）。
+// 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #[cfg(test)]
 pub(crate) fn write_example_plugin(root: &Path, plugin_id: &str) -> Result<PathBuf> {
     use std::fs;
@@ -346,12 +377,15 @@ exec = {{ command = "bin/demo-tool", transport = "sidecar" }}
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use crate::agents::computer::ComputerState;
     use crate::agents::AgentProfile;
     use crate::extensions::{MessageLoopPromptsAfterContext, MessageLoopPromptsAfterHook};
     use crate::models::ChatMessage;
     use crate::plugins::registry::{PluginRegistry, PluginStatus};
+    use crate::plugins::PluginScope;
 
     fn build_registries() -> (
         ToolRegistry,
@@ -369,19 +403,55 @@ mod tests {
         )
     }
 
+    /// 插件注册表要求「当前用户的执行环境」才允许扫描/授权（阶段 2 fail-closed），
+    /// 而且授权文件是**新建**的——`PathMap::to_host` 只 canonicalize 已存在路径，
+    /// 所以用户树必须用规范化后的临时目录。
+    ///
+    /// 返回值里的 `Arc<dyn Environment>` 就是刚绑定的那份环境：装配层现在**显式**收
+    /// 环境，不再自己查线程绑定。
+    #[allow(clippy::type_complexity)]
+    fn registry_fixture(
+        tmp: &tempfile::TempDir,
+    ) -> (
+        PluginRegistry,
+        PathBuf,
+        crate::env::EnvironmentGuard,
+        Arc<dyn crate::env::Environment>,
+    ) {
+        let base = tmp.path().canonicalize().expect("canonical temp dir");
+        let session = crate::env::SessionEnv::open_roots("plugin-activation-test", &base, &base, &base)
+            .expect("session");
+        let env_handle = session.environment();
+        let env = crate::env::EnvironmentGuard::enter(session);
+        let plugin_dir = write_example_plugin(&base.join("plugins"), "com.example.demo")
+            .expect("write example plugin");
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        (reg, plugin_dir, env, env_handle)
+    }
+
+    /// 注册表要显式作用域：测试从当前线程绑定里取（与原 `current_plugin_scope` 同源）。
+    fn scope() -> String {
+        crate::env::current_session()
+            .map(|session| session.scope().id.clone())
+            .unwrap_or_default()
+    }
+
     #[test]
     fn activate_plugin_registers_all_capabilities_with_plugin_id() {
+        // sidecar 工具要在会话沙箱里真跑脚本，沙箱不可用时跳过。
+        if crate::env::skip_test_without_sandbox(
+            "activate_plugin_registers_all_capabilities_with_plugin_id",
+        ) {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("plugins");
-        let plugin_dir = write_example_plugin(&root, "com.example.demo").unwrap();
-        let auth_file = tmp.path().join("auth.json");
-        let reg = PluginRegistry::with_auth_path(auth_file);
+        let (reg, plugin_dir, _env, env) = registry_fixture(&tmp);
 
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
-        reg.authorize("com.example.demo").unwrap();
-        reg.enable("com.example.demo").unwrap();
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
-        let record = reg.get("com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        let record = reg.get(&scope(), "com.example.demo").unwrap();
         assert_eq!(record.status, PluginStatus::Enabled);
 
         let (tools, skills, agents, extensions, hook_registry) = build_registries();
@@ -392,6 +462,7 @@ mod tests {
             &extensions,
             &hook_registry,
             &record,
+            &env,
         )
         .unwrap();
 
@@ -403,7 +474,17 @@ mod tests {
             .tool_names_by_plugin("com.example.demo")
             .contains(&"demo_hello".to_string()));
         // 工具可执行：sidecar 进程 + JSON 协议
-        let out = tools.invoke("demo_hello", serde_json::json!({})).unwrap();
+        // 上下文必须带**本测试**的会话环境：`local_default()` 会换成另一个 home，
+        // 插件脚本落在它的沙箱范围外，exec 直接被拒（退出码 126）。
+        let tool_ctx = crate::tools::context::ToolContext::new(
+            "plugin-activation-test",
+            crate::platform_auth::LOCAL_USER_ID,
+            crate::env::require_session().expect("bound session"),
+            record.dir.clone(),
+        );
+        let out = tools
+            .invoke(&tool_ctx, "demo_hello", serde_json::json!({}))
+            .unwrap();
         assert_eq!(out, "hello");
 
         // skill：demo-skill 注册且带 plugin_id
@@ -429,16 +510,13 @@ mod tests {
     #[test]
     fn deactivate_plugin_removes_all_capabilities() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("plugins");
-        let plugin_dir = write_example_plugin(&root, "com.example.demo").unwrap();
-        let auth_file = tmp.path().join("auth.json");
-        let reg = PluginRegistry::with_auth_path(auth_file);
+        let (reg, plugin_dir, _env, env) = registry_fixture(&tmp);
 
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
-        reg.authorize("com.example.demo").unwrap();
-        reg.enable("com.example.demo").unwrap();
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
-        let record = reg.get("com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        let record = reg.get(&scope(), "com.example.demo").unwrap();
 
         let (tools, skills, agents, extensions, hook_registry) = build_registries();
         activate_plugin(
@@ -448,6 +526,7 @@ mod tests {
             &extensions,
             &hook_registry,
             &record,
+            &env,
         )
         .unwrap();
         assert!(tools.get_def("demo_hello").is_some());
@@ -472,15 +551,12 @@ mod tests {
     #[test]
     fn activate_plugin_is_idempotent() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("plugins");
-        let plugin_dir = write_example_plugin(&root, "com.example.demo").unwrap();
-        let auth_file = tmp.path().join("auth.json");
-        let reg = PluginRegistry::with_auth_path(auth_file);
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
-        reg.authorize("com.example.demo").unwrap();
-        reg.enable("com.example.demo").unwrap();
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
-        let record = reg.get("com.example.demo").unwrap();
+        let (reg, plugin_dir, _env, env) = registry_fixture(&tmp);
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        let record = reg.get(&scope(), "com.example.demo").unwrap();
 
         let (tools, skills, agents, extensions, hook_registry) = build_registries();
         activate_plugin(
@@ -490,6 +566,7 @@ mod tests {
             &extensions,
             &hook_registry,
             &record,
+            &env,
         )
         .unwrap();
         activate_plugin(
@@ -499,6 +576,7 @@ mod tests {
             &extensions,
             &hook_registry,
             &record,
+            &env,
         )
         .unwrap();
         assert!(tools.get_def("demo_hello").is_some());
@@ -510,15 +588,12 @@ mod tests {
     #[tokio::test]
     async fn rules_hook_injects_content() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("plugins");
-        let plugin_dir = write_example_plugin(&root, "com.example.demo").unwrap();
-        let auth_file = tmp.path().join("auth.json");
-        let reg = PluginRegistry::with_auth_path(auth_file);
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
-        reg.authorize("com.example.demo").unwrap();
-        reg.enable("com.example.demo").unwrap();
-        reg.scan_roots(&[(plugin_dir.clone(), true)]).unwrap();
-        let record = reg.get("com.example.demo").unwrap();
+        let (reg, plugin_dir, _env, env) = registry_fixture(&tmp);
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        let record = reg.get(&scope(), "com.example.demo").unwrap();
 
         let (tools, skills, agents, extensions, hook_registry) = build_registries();
         activate_plugin(
@@ -528,6 +603,7 @@ mod tests {
             &extensions,
             &hook_registry,
             &record,
+            &env,
         )
         .unwrap();
 

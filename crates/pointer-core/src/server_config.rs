@@ -104,11 +104,6 @@ struct ServerSection {
     /// `POINTER_SERVER_BRAND_ICON`. Empty → `/app-icon.png`.
     #[serde(default)]
     brand_icon: String,
-    /// Show the desktop snapshot button. Maps to
-    /// `POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED`. When unset, auto-detects
-    /// whether the host has a display (hide on headless / non-UI hosts).
-    #[serde(default)]
-    desktop_snapshot_enabled: Option<bool>,
     /// Platform user ids allowed to log in (maps to `POINTER_SERVER_ALLOWED_USER_IDS`).
     #[serde(default)]
     allowed_user_ids: Vec<String>,
@@ -140,10 +135,12 @@ struct ServerSection {
 
 #[derive(Debug, Default, Deserialize)]
 struct PointerSection {
+    /// 控制面地址。平台登录的授权页 / 换码端点都从它派生。
     #[serde(default)]
     api_base: String,
-    #[serde(default)]
-    oauth_client_secret: String,
+    // 曾经的 `oauth_client_secret`（控制面共享密钥）已随 `cloud_agent_auth` 模块
+    // 一起删除（35a090c5）：平台登录走 PKCE 公共客户端，不需要共享密钥。
+    // 老配置文件里若还留着这个键，serde 会忽略——本结构体没有 deny_unknown_fields。
 }
 
 /// Optional webhook ingress configuration. Maps to env
@@ -164,6 +161,9 @@ struct ServerConfigToml {
     server: ServerSection,
     #[serde(default)]
     auth: AuthToml,
+    /// `[environment]`：执行环境档位 + 账号级覆盖（设计文档 §3.4）。
+    #[serde(default)]
+    environment: EnvironmentSection,
     #[serde(default)]
     license: LicenseSection,
     #[serde(default)]
@@ -184,12 +184,27 @@ struct ServerConfigToml {
     /// P2b 全局 MCP（非插件）：`[[mcp_servers.server]]`，结构复用插件 manifest。
     #[serde(default)]
     mcp_servers: crate::plugins::manifest::McpServersDecl,
+    /// 服务端作用域插件：`[plugins]`。
+    #[serde(default)]
+    plugins: PluginsSection,
+}
+
+/// `[plugins]`：服务端作用域插件（运维投放，只读，不参与用户级扫描）。
+#[derive(Debug, Default, Deserialize)]
+struct PluginsSection {
+    /// 服务端作用域插件根目录。必须是**绝对路径**，且不能落在
+    /// `{app_data}/users/**` 里（启动时校验，见 `crate::login_hooks`）。
+    #[serde(default)]
+    server_dir: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct AuthToml {
     #[serde(default)]
     local: AuthLocalSection,
+    /// admin 账号名单（`session_user_id`）。命中者默认走 `local`（设计文档 §3.4）。
+    #[serde(default)]
+    admins: Option<Vec<String>>,
     /// 登录入口限流：`[auth.rate_limit]`。缺省 = 默认开启、保守阈值。
     #[serde(default)]
     rate_limit: crate::auth_rate_limit::RateLimitConfig,
@@ -200,9 +215,58 @@ struct AuthToml {
     providers: BTreeMap<String, AuthProviderConfig>,
 }
 
+/// `[environment]`：执行环境档位（设计文档 §3.4）。
+///
+/// `deny_unknown_fields`：写了不存在的键就**启动报错**。以前静默忽略，
+/// 拼错的键（`provder` / `bakend`）看起来生效其实没生效，是最难查的一类故障。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct EnvironmentSection {
+    /// `local` | `headless` | `desktop`。缺省按 `[deployment] mode` 派生。
+    #[serde(default)]
+    provider: Option<String>,
+    /// 全局默认后端：`host` | `envd` | `docker`。**不作用于 `local` 档位**。
+    #[serde(default)]
+    backend: Option<String>,
+    /// 按档位覆盖后端：`[environment.backends] headless = "docker"`。
+    #[serde(default)]
+    backends: BTreeMap<String, String>,
+    /// `provider = "headless"` 时必填的沙箱控制面地址。
+    #[serde(default)]
+    sandbox_url: Option<String>,
+    /// e2b-local 的卷宿主目录（`docker.volume_host_path`）。有值走 `volumeMounts`。
+    #[serde(default)]
+    volume_host_path: Option<String>,
+    /// 沙箱模板镜像（e2b-local 的 `templateID`，Cube 的镜像名）。缺省 `debian:bookworm-slim`。
+    #[serde(default)]
+    template: Option<String>,
+    /// 命中 `[auth] admins` 名单时给什么档位：`local`（缺省）| `inherit`。
+    #[serde(default)]
+    admin_tier: Option<String>,
+    /// 每沙箱 CPU 核数（`0` / 不填 = 不映射，走默认值）。整数或小数都接受。
+    #[serde(default)]
+    cpus: Option<f64>,
+    /// 每沙箱内存 MB。
+    #[serde(default)]
+    memory_mb: Option<u32>,
+    /// 每沙箱磁盘 MB（仅 Linux + overlay2/xfs 生效）。
+    #[serde(default)]
+    disk_mb: Option<u32>,
+    /// 桌面能力。**不配 = 由档位推导**（`desktop` 有、`headless` 无）；配了就覆盖，
+    /// 与档位矛盾时只 WARN。仅作用于 `envd` 后端——`docker` 的能力位只读档位。
+    #[serde(default)]
+    desktop: Option<bool>,
+    /// 账号级覆盖：`admin = "local"`、`alice = "headless"`。
+    #[serde(default)]
+    accounts: HashMap<String, String>
+}
+
 /// P2b：全局 MCP server 声明 + 配置文件所在目录（相对 command 的解析基准）。
 static PARSED_MCP: OnceLock<Option<(crate::plugins::manifest::McpServersDecl, PathBuf)>> =
     OnceLock::new();
+
+/// `[plugins] server_dir`：服务端作用域插件根（绝对路径）。缺省 `None`。
+static PARSED_PLUGINS_SERVER_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// `[auth.providers.<id>]`（结构化配置，不走 env 映射）。
 static PARSED_AUTH_PROVIDERS: OnceLock<BTreeMap<String, AuthProviderConfig>> = OnceLock::new();
@@ -245,7 +309,17 @@ pub fn load_server_config() -> Result<Option<ServerConfigLoadResult>> {
             if let Ok(parsed) = toml::from_str::<ServerConfigToml>(&text) {
                 let _ = PARSED_AUTH_PROVIDERS.set(parsed.auth.providers.clone());
                 let _ = PARSED_AUTH_RATE_LIMIT.set(parsed.auth.rate_limit.clone());
+                let _ = PARSED_PLUGINS_SERVER_DIR.set(
+                    parsed
+                        .plugins
+                        .server_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from),
+                );
                 let _ = PARSED_MCP.set(Some((parsed.mcp_servers, base_dir.clone())));
+
             }
         }
     }
@@ -256,8 +330,7 @@ pub fn load_server_config() -> Result<Option<ServerConfigLoadResult>> {
         eprintln!("pointer-server: config file has no recognized keys");
     }
     for (key, value) in &applied {
-        if key == "POINTER_OAUTH_CLIENT_SECRET"
-            || key == "POINTER_WEBHOOK_BEARER_TOKEN"
+        if key == "POINTER_WEBHOOK_BEARER_TOKEN"
             || key == "POINTER_SERVER_ADMIN_TOKEN"
             || key == "POINTER_SERVER_ADMIN_PASSWORD_HMAC"
             || key == "POINTER_SERVER_AUTH_HMAC_SECRET"
@@ -270,8 +343,7 @@ pub fn load_server_config() -> Result<Option<ServerConfigLoadResult>> {
     }
     for key in &skipped_env {
         let current = std::env::var(key).unwrap_or_default();
-        if key == "POINTER_OAUTH_CLIENT_SECRET"
-            || key == "POINTER_WEBHOOK_BEARER_TOKEN"
+        if key == "POINTER_WEBHOOK_BEARER_TOKEN"
             || key == "POINTER_SERVER_ADMIN_TOKEN"
             || key == "POINTER_SERVER_ADMIN_PASSWORD_HMAC"
             || key == "POINTER_SERVER_AUTH_HMAC_SECRET"
@@ -290,6 +362,17 @@ pub fn load_server_config() -> Result<Option<ServerConfigLoadResult>> {
         applied,
         skipped_env,
     }))
+}
+
+/// 服务器配置文件路径（宿主资源，见 [`crate::host::config`]）。
+///
+/// 解析顺序与 [`resolve_config_path`] 一致；都没有时给默认位置
+/// `{app_data}/pointer-server.toml`（不检查是否存在）。
+pub fn config_file_path() -> Result<PathBuf> {
+    if let Some(path) = resolve_config_path()? {
+        return Ok(path);
+    }
+    Ok(crate::storage::app_data_dir()?.join("pointer-server.toml"))
 }
 
 fn resolve_config_path() -> Result<Option<PathBuf>> {
@@ -348,6 +431,119 @@ fn parse_toml_file(path: &Path, base_dir: &Path) -> Result<Vec<(String, String)>
         base_dir,
         false,
     );
+    push_mapped(
+        &mut pairs,
+        ENV_ENVIRONMENT_PROVIDER,
+        parsed.environment.provider.as_deref().unwrap_or(""),
+        base_dir,
+        false,
+    );
+    push_mapped(
+        &mut pairs,
+        ENV_ENVIRONMENT_BACKEND,
+        parsed.environment.backend.as_deref().unwrap_or(""),
+        base_dir,
+        false,
+    );
+    if !parsed.environment.backends.is_empty() {
+        pairs.push((
+            ENV_ENVIRONMENT_BACKENDS.to_string(),
+            join_key_value_pairs(&parsed.environment.backends),
+        ));
+    }
+    push_mapped(
+        &mut pairs,
+        ENV_ENVIRONMENT_SANDBOX_URL,
+        parsed.environment.sandbox_url.as_deref().unwrap_or(""),
+        base_dir,
+        false,
+    );
+    push_mapped(
+        &mut pairs,
+        ENV_ENVIRONMENT_VOLUME_HOST_PATH,
+        parsed.environment.volume_host_path.as_deref().unwrap_or(""),
+        base_dir,
+        false,
+    );
+    push_mapped(
+        &mut pairs,
+        ENV_ENVIRONMENT_TEMPLATE,
+        parsed.environment.template.as_deref().unwrap_or(""),
+        base_dir,
+        false,
+    );
+    push_mapped(
+        &mut pairs,
+        ENV_ENVIRONMENT_ADMIN_TIER,
+        parsed.environment.admin_tier.as_deref().unwrap_or(""),
+        base_dir,
+        false,
+    );
+    if let Some(cpus) = parsed.environment.cpus.filter(|v| *v > 0.0) {
+        push_mapped(
+            &mut pairs,
+            ENV_ENVIRONMENT_CPUS,
+            &format!("{cpus}"),
+            base_dir,
+            false,
+        );
+    }
+    if let Some(memory_mb) = parsed.environment.memory_mb.filter(|v| *v > 0) {
+        push_mapped(
+            &mut pairs,
+            ENV_ENVIRONMENT_MEMORY_MB,
+            &memory_mb.to_string(),
+            base_dir,
+            false,
+        );
+    }
+    if let Some(disk_mb) = parsed.environment.disk_mb.filter(|v| *v > 0) {
+        push_mapped(
+            &mut pairs,
+            ENV_ENVIRONMENT_DISK_MB,
+            &disk_mb.to_string(),
+            base_dir,
+            false,
+        );
+    }
+    if let Some(desktop) = parsed.environment.desktop {
+        push_mapped(
+            &mut pairs,
+            ENV_ENVIRONMENT_DESKTOP,
+            if desktop { "1" } else { "0" },
+            base_dir,
+            false,
+        );
+    }
+    if let Some(admins) = parsed.auth.admins.as_ref() {
+        let joined = admins
+            .iter()
+            .map(|a| a.trim())
+            .filter(|a| !a.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !joined.is_empty() {
+            pairs.push(("POINTER_SERVER_ADMIN_ACCOUNTS".to_string(), joined));
+        }
+    }
+    if !parsed.environment.accounts.is_empty() {
+        let mut names: Vec<&String> = parsed.environment.accounts.keys().collect();
+        names.sort();
+        let joined = names
+            .into_iter()
+            .filter_map(|k| {
+                parsed
+                    .environment
+                    .accounts
+                    .get(k)
+                    .map(|v| format!("{}={}", k.trim(), v.trim()))
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        if !joined.is_empty() {
+            pairs.push(("POINTER_SERVER_ENVIRONMENT_ACCOUNTS".to_string(), joined));
+        }
+    }
     push_mapped(
         &mut pairs,
         "POINTER_SERVER_ADMIN_USERNAME",
@@ -478,12 +674,6 @@ fn parse_toml_file(path: &Path, base_dir: &Path) -> Result<Vec<(String, String)>
         base_dir,
         false,
     );
-    if let Some(enabled) = parsed.server.desktop_snapshot_enabled {
-        pairs.push((
-            "POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED".to_string(),
-            if enabled { "true" } else { "false" }.to_string(),
-        ));
-    }
     if !parsed.server.allowed_user_ids.is_empty() {
         let joined = parsed
             .server
@@ -538,13 +728,6 @@ fn parse_toml_file(path: &Path, base_dir: &Path) -> Result<Vec<(String, String)>
         &mut pairs,
         "POINTER_API_BASE",
         &parsed.pointer.api_base,
-        base_dir,
-        false,
-    );
-    push_mapped(
-        &mut pairs,
-        "POINTER_OAUTH_CLIENT_SECRET",
-        &parsed.pointer.oauth_client_secret,
         base_dir,
         false,
     );
@@ -644,6 +827,14 @@ pub fn parsed_auth_providers() -> BTreeMap<String, AuthProviderConfig> {
     PARSED_AUTH_PROVIDERS.get().cloned().unwrap_or_default()
 }
 
+/// `[plugins] server_dir`：服务端作用域插件根（已 trim，空值视为未配置）。
+///
+/// 只解析不映射 env：这是「目录在哪」的部署声明，不是给子进程的变量。
+pub fn plugins_server_dir_config() -> Option<PathBuf> {
+    PARSED_PLUGINS_SERVER_DIR.get().cloned().flatten()
+}
+
+
 /// 登录入口限流配置（`[auth.rate_limit]`）；没有配置文件时用默认值。
 pub fn auth_rate_limit() -> crate::auth_rate_limit::RateLimitConfig {
     PARSED_AUTH_RATE_LIMIT
@@ -686,6 +877,180 @@ pub fn forbid_session_user_id_in_terminal() -> bool {
     std::env::var("POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL")
         .map(|v| v != "0" && v.to_ascii_lowercase() != "false")
         .unwrap_or(false)
+}
+
+const ENV_ENVIRONMENT_PROVIDER: &str = "POINTER_SERVER_ENVIRONMENT_PROVIDER";
+const ENV_ENVIRONMENT_BACKEND: &str = "POINTER_SERVER_ENVIRONMENT_BACKEND";
+const ENV_ENVIRONMENT_BACKENDS: &str = "POINTER_SERVER_ENVIRONMENT_BACKENDS";
+const ENV_ENVIRONMENT_SANDBOX_URL: &str = "POINTER_SERVER_ENVIRONMENT_SANDBOX_URL";
+const ENV_ENVIRONMENT_VOLUME_HOST_PATH: &str = "POINTER_SERVER_ENVIRONMENT_VOLUME_HOST_PATH";
+const ENV_ENVIRONMENT_TEMPLATE: &str = "POINTER_SERVER_ENVIRONMENT_TEMPLATE";
+const ENV_ENVIRONMENT_ADMIN_TIER: &str = "POINTER_SERVER_ENVIRONMENT_ADMIN_TIER";
+const ENV_ENVIRONMENT_CPUS: &str = "POINTER_SERVER_ENVIRONMENT_CPUS";
+const ENV_ENVIRONMENT_MEMORY_MB: &str = "POINTER_SERVER_ENVIRONMENT_MEMORY_MB";
+const ENV_ENVIRONMENT_DISK_MB: &str = "POINTER_SERVER_ENVIRONMENT_DISK_MB";
+const ENV_ENVIRONMENT_DESKTOP: &str = "POINTER_SERVER_ENVIRONMENT_DESKTOP";
+const ENV_ADMIN_ACCOUNTS: &str = "POINTER_SERVER_ADMIN_ACCOUNTS";
+const ENV_ENVIRONMENT_ACCOUNTS: &str = "POINTER_SERVER_ENVIRONMENT_ACCOUNTS";
+
+fn env_nonempty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// 部署默认执行环境档位（`local` | `headless`）。`None` = 按 `[deployment] mode` 派生。
+pub fn environment_provider() -> Option<String> {
+    env_nonempty(ENV_ENVIRONMENT_PROVIDER)
+}
+
+/// 全局默认执行环境后端：`host` | `envd` | `docker`。缺省按档位推导；
+/// **不作用于 `local` 档位**（local 只能是 host）。
+/// 当前配置的执行档位是不是沙箱（`desktop` / `headless` / `docker` / `remote`）。
+///
+/// 判据是**档位**，不是后端字符串：`provider = "desktop"` 时后端可能留空，
+/// 只比 `docker`/`remote` 会把沙箱当成宿主，于是把宿主绝对路径的软链写进
+/// 用户 home —— 容器里那是个断链，技能扫描直接看不到。
+pub fn sandbox_tier_configured() -> bool {
+    // 桌面壳固定宿主直跑，不存在沙箱档位：不读服务端的档位开关。
+    if crate::process_entry::is_desktop_shell() {
+        return false;
+    }
+    let raw = match environment_provider() {
+        Some(raw) => raw,
+        None => return false,
+    };
+    match crate::env::provider::Tier::parse(&raw) {
+        Ok(tier) => tier != crate::env::provider::Tier::Local,
+        Err(err) => {
+            log::warn!("environment provider `{raw}` unparsable: {err:#}");
+            false
+        }
+    }
+}
+
+pub fn environment_backend() -> Option<String> {
+    env_nonempty(ENV_ENVIRONMENT_BACKEND)
+}
+
+/// 按档位的后端覆盖：`local=host,headless=docker`（来自 `[environment.backends]`）。
+pub fn environment_backends() -> Vec<(String, String)> {
+    env_nonempty(ENV_ENVIRONMENT_BACKENDS)
+        .map(|raw| parse_key_value_pairs(&raw))
+        .unwrap_or_default()
+}
+
+/// `provider = "headless"` 时必填的沙箱控制面地址。
+pub fn environment_sandbox_url() -> Option<String> {
+    env_nonempty(ENV_ENVIRONMENT_SANDBOX_URL)
+}
+
+/// e2b-local 的卷宿主目录（`docker.volume_host_path`）。配了就发 `volumeMounts`。
+pub fn environment_volume_host_path() -> Option<String> {
+    env_nonempty(ENV_ENVIRONMENT_VOLUME_HOST_PATH)
+}
+
+/// 沙箱模板镜像名。缺省由 `RemoteSpec::default()` 给 `debian:bookworm-slim`。
+pub fn environment_template() -> Option<String> {
+    env_nonempty(ENV_ENVIRONMENT_TEMPLATE)
+}
+
+/// 命中 admin 名单时的档位策略：`local`（缺省，宿主直跑）| `inherit`（跟随部署默认）。
+/// 取值合法性由 [`crate::env::provider::AdminTier::parse`] 校验。
+pub fn environment_admin_tier() -> Option<String> {
+    env_nonempty(ENV_ENVIRONMENT_ADMIN_TIER)
+}
+
+/// 沙箱资源配额：CPU 核数。缺省 `DEFAULT_SANDBOX_CPUS`。
+///
+/// 不给配额时单个容器能吃满宿主——一个用户跑飞就拖垮所有人。
+pub fn environment_cpus() -> Option<f32> {
+    env_nonempty(ENV_ENVIRONMENT_CPUS)
+        .and_then(|raw| raw.trim().parse::<f32>().ok())
+        .filter(|v| *v > 0.0)
+}
+
+/// 沙箱资源配额：内存 MB。缺省 `DEFAULT_SANDBOX_MEMORY_MB`。
+pub fn environment_memory_mb() -> Option<u32> {
+    env_nonempty(ENV_ENVIRONMENT_MEMORY_MB)
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|v| *v > 0)
+}
+
+/// 沙箱资源配额：磁盘 MB（仅 Linux + overlay2/xfs 生效）。缺省 `DEFAULT_SANDBOX_DISK_MB`。
+pub fn environment_disk_mb() -> Option<u32> {
+    env_nonempty(ENV_ENVIRONMENT_DISK_MB)
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|v| *v > 0)
+}
+
+/// 显式配置的桌面能力（`POINTER_SERVER_ENVIRONMENT_DESKTOP`）。
+///
+/// `None` = 没配 → 由档位决定（`desktop` 有桌面，其余没有），见
+/// `session_env::remote_desktop`；`Some(_)` = 显式覆盖，与档位矛盾时只告警。
+/// 取值 `1/true/yes/on` 为真，其余（含 `0/false/no/off`）为假。
+pub fn environment_desktop_override() -> Option<bool> {
+    env_nonempty(ENV_ENVIRONMENT_DESKTOP).map(|raw| desktop_flag(&raw))
+}
+
+fn desktop_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// admin 账号名单（`session_user_id`，逗号分隔）。命中者默认走 `local`。
+pub fn admin_accounts() -> Vec<String> {
+    env_nonempty(ENV_ADMIN_ACCOUNTS)
+        .map(|raw| parse_cors_origins(&raw))
+        .unwrap_or_default()
+}
+
+/// 该账号是否在本部署的 admin 名单里（`[auth] admins`）。
+///
+/// 平台模式下控制面返回的 `is_platform_admin` 恒为 false（admin 侧 `user_json`
+/// 还没接角色表），本名单是部署方声明「谁是这台机器的管理员」的唯一途径，
+/// 因此也用来决定 Web 端是否显示设置入口。
+pub fn is_admin_account(uid: &str) -> bool {
+    admin_account_matches(&admin_accounts(), uid)
+}
+
+/// 纯匹配逻辑，便于单测（不读环境变量）。
+pub(crate) fn admin_account_matches(list: &[String], uid: &str) -> bool {
+    let uid = uid.trim();
+    if uid.is_empty() {
+        return false;
+    }
+    list.iter().any(|entry| entry.trim() == uid)
+}
+
+/// 账号级 provider 覆盖：`alice=headless,bob=local`。
+pub fn environment_accounts() -> Vec<(String, String)> {
+    env_nonempty(ENV_ENVIRONMENT_ACCOUNTS)
+        .map(|raw| parse_key_value_pairs(&raw))
+        .unwrap_or_default()
+}
+
+/// `k=v,k2=v2` → 键值对（账号覆盖 / 档位后端覆盖共用）。空键空值丢弃。
+fn parse_key_value_pairs(raw: &str) -> Vec<(String, String)> {
+    parse_cors_origins(raw)
+        .into_iter()
+        .filter_map(|pair| {
+            pair.split_once('=')
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        })
+        .collect()
+}
+
+/// 反向：`[environment.backends]` 的 map → `k=v,k2=v2`（键排序，日志与测试稳定）。
+fn join_key_value_pairs(map: &BTreeMap<String, String>) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{}={}", k.trim(), v.trim()))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 const ENV_CORS_ORIGINS: &str = "POINTER_SERVER_CORS_ORIGINS";
@@ -846,6 +1211,200 @@ public_url = "https://pointer.example.com"
     }
 
     #[test]
+    fn toml_maps_environment_admin_tier_to_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+[environment]
+provider = "headless"
+admin_tier = "inherit"
+"#,
+        )
+        .unwrap();
+        let pairs = parse_toml_file(&cfg, dir.path()).unwrap();
+        let map: HashMap<_, _> = pairs.into_iter().collect();
+        assert_eq!(
+            map.get("POINTER_SERVER_ENVIRONMENT_ADMIN_TIER")
+                .map(String::as_str),
+            Some("inherit")
+        );
+    }
+
+    /// 回归：`admin_tier` 曾在 `parse_toml_file` 里被映射两次（常量 + 字面量各一次），
+    /// 第二次会命中 `apply_config_pairs` 的「已被 OS 环境变量设置」分支，
+    /// 打一条误导性的 skipped 日志。映射必须只出现一次。
+    #[test]
+    fn toml_environment_admin_tier_mapped_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.toml");
+        std::fs::write(&cfg, "[environment]\nadmin_tier = \"inherit\"\n").unwrap();
+        let pairs = parse_toml_file(&cfg, dir.path()).unwrap();
+        let hits = pairs
+            .iter()
+            .filter(|(k, _)| k == "POINTER_SERVER_ENVIRONMENT_ADMIN_TIER")
+            .count();
+        assert_eq!(hits, 1, "admin_tier 只能映射一次，实际 {hits} 次: {pairs:?}");
+    }
+
+    /// 同一环境变量名在整个 `parse_toml_file` 输出里只允许出现一次。
+    #[test]
+    fn toml_environment_keys_are_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+[environment]
+provider = "desktop"
+backend = "docker"
+sandbox_url = "http://cube:3000"
+volume_host_path = "/data/pointer/volumes"
+template = "pointer-sandbox-desktop:latest"
+admin_tier = "inherit"
+cpus = 2
+memory_mb = 4096
+disk_mb = 10240
+desktop = true
+
+[environment.backends]
+headless = "docker"
+"#,
+        )
+        .unwrap();
+        let pairs = parse_toml_file(&cfg, dir.path()).unwrap();
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for (k, _) in &pairs {
+            *seen.entry(k.as_str()).or_default() += 1;
+        }
+        let dups: Vec<_> = seen.iter().filter(|(_, n)| **n > 1).collect();
+        assert!(dups.is_empty(), "重复映射的环境变量: {dups:?}");
+    }
+
+    #[test]
+    fn desktop_flag_parses_known_values() {
+        for truthy in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(desktop_flag(truthy), "{truthy} 应当为真");
+        }
+        for falsy in ["0", "false", "no", "off", "anything"] {
+            assert!(!desktop_flag(falsy), "{falsy} 应当为假");
+        }
+    }
+
+    /// 文档（`docs/{zh-CN,en}/deploy/sandbox-backend.md`）里列的每个 `[environment]`
+    /// 键都必须真的映射到环境变量——这条测试是防「文档与实现再次脱节」的护栏。
+    #[test]
+    fn toml_environment_maps_every_documented_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+[environment]
+provider = "desktop"
+backend = "docker"
+sandbox_url = "http://cube:3000"
+volume_host_path = "/data/pointer/volumes"
+template = "pointer-sandbox-desktop:latest"
+cpus = 2
+memory_mb = 4096
+disk_mb = 10240
+desktop = true
+
+[environment.backends]
+local = "host"
+headless = "docker"
+desktop = "docker"
+"#,
+        )
+        .unwrap();
+        let map: HashMap<_, _> = parse_toml_file(&cfg, dir.path())
+            .unwrap()
+            .into_iter()
+            .collect();
+        let expected = [
+            ("POINTER_SERVER_ENVIRONMENT_PROVIDER", "desktop"),
+            ("POINTER_SERVER_ENVIRONMENT_BACKEND", "docker"),
+            ("POINTER_SERVER_ENVIRONMENT_SANDBOX_URL", "http://cube:3000"),
+            (
+                "POINTER_SERVER_ENVIRONMENT_VOLUME_HOST_PATH",
+                "/data/pointer/volumes",
+            ),
+            (
+                "POINTER_SERVER_ENVIRONMENT_TEMPLATE",
+                "pointer-sandbox-desktop:latest",
+            ),
+            ("POINTER_SERVER_ENVIRONMENT_CPUS", "2"),
+            ("POINTER_SERVER_ENVIRONMENT_MEMORY_MB", "4096"),
+            ("POINTER_SERVER_ENVIRONMENT_DISK_MB", "10240"),
+            ("POINTER_SERVER_ENVIRONMENT_DESKTOP", "1"),
+            (
+                "POINTER_SERVER_ENVIRONMENT_BACKENDS",
+                "desktop=docker,headless=docker,local=host",
+            ),
+        ];
+        for (key, value) in expected {
+            assert_eq!(map.get(key).map(String::as_str), Some(value), "缺少映射 {key}");
+        }
+        // 反向：映射出来的值必须能被读取侧解析回同样的键值对（顺序按 key 排序）。
+        let backends = map
+            .get("POINTER_SERVER_ENVIRONMENT_BACKENDS")
+            .map(|raw| parse_key_value_pairs(raw))
+            .unwrap();
+        assert_eq!(
+            backends,
+            vec![
+                ("desktop".to_string(), "docker".to_string()),
+                ("headless".to_string(), "docker".to_string()),
+                ("local".to_string(), "host".to_string()),
+            ]
+        );
+    }
+
+    /// 写错键名必须启动即报，且错误信息指出是哪个键（以前是静默忽略）。
+    #[test]
+    fn toml_environment_rejects_unknown_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.toml");
+        std::fs::write(&cfg, "[environment]\nprovder = \"headless\"\n").unwrap();
+        let err = format!("{:#}", parse_toml_file(&cfg, dir.path()).unwrap_err());
+        assert!(err.contains("provder"), "错误信息要指出是哪个键: {err}");
+    }
+
+    #[test]
+    fn toml_environment_accepts_float_cpus_and_skips_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.toml");
+        std::fs::write(&cfg, "[environment]\ncpus = 1.5\nmemory_mb = 0\n").unwrap();
+        let map: HashMap<_, _> = parse_toml_file(&cfg, dir.path())
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            map.get("POINTER_SERVER_ENVIRONMENT_CPUS").map(String::as_str),
+            Some("1.5")
+        );
+        // 0 = 不限制 → 不映射，交给默认值
+        assert!(!map.contains_key("POINTER_SERVER_ENVIRONMENT_MEMORY_MB"));
+    }
+
+    #[test]
+    fn toml_environment_desktop_false_maps_to_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.toml");
+        std::fs::write(&cfg, "[environment]\ndesktop = false\n").unwrap();
+        let map: HashMap<_, _> = parse_toml_file(&cfg, dir.path())
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            map.get("POINTER_SERVER_ENVIRONMENT_DESKTOP").map(String::as_str),
+            Some("0")
+        );
+    }
+
+    #[test]
     fn toml_env_section_maps_otel_keys() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("pointer-server.toml");
@@ -974,7 +1533,6 @@ turn_elapsed_active = "任务处理中"
 turn_elapsed_done = "任务已完成"
 brand_name = "Acme 助手"
 brand_icon = "/branding/logo.png"
-desktop_snapshot_enabled = false
 "#,
         )
         .unwrap();
@@ -1016,11 +1574,6 @@ desktop_snapshot_enabled = false
         assert_eq!(
             map.get("POINTER_SERVER_BRAND_ICON").map(String::as_str),
             Some("/branding/logo.png")
-        );
-        assert_eq!(
-            map.get("POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED")
-                .map(String::as_str),
-            Some("false")
         );
     }
 
@@ -1124,6 +1677,7 @@ skills_dir = "skills"
 
 [pointer]
 api_base = "https://api.example.com"
+# 老配置残留：该键已删除，解析时忽略（无 deny_unknown_fields）
 oauth_client_secret = "secret"
 
 [env]
@@ -1148,6 +1702,11 @@ POINTER_WEB_SEARCH_MODEL = "gpt-4o-mini"
         assert_eq!(
             map.get("POINTER_API_BASE").map(String::as_str),
             Some("https://api.example.com")
+        );
+        // 共享密钥时代遗留的键：字段已删除，解析时忽略，不能悄悄又变成有效配置。
+        assert!(
+            !map.contains_key("POINTER_OAUTH_CLIENT_SECRET"),
+            "oauth_client_secret 已移除，不应再映射成环境变量"
         );
         assert_eq!(
             map.get("POINTER_WEB_SEARCH_MODEL").map(String::as_str),
@@ -1228,5 +1787,20 @@ models = ["ignored-model"]
         );
         assert!(!map.contains_key("POINTER_LLM_ACTIVE_PROVIDER"));
         assert!(!map.values().any(|v| v.contains("sk-should-not-apply")));
+    }
+}
+
+#[cfg(test)]
+mod admin_account_tests {
+    use super::*;
+
+    #[test]
+    fn matches_only_exact_non_empty_ids() {
+        let list = vec!["alice".to_string(), " bob ".to_string()];
+        assert!(admin_account_matches(&list, "alice"));
+        assert!(admin_account_matches(&list, "  bob  "));
+        assert!(!admin_account_matches(&list, "alice2"));
+        assert!(!admin_account_matches(&list, ""));
+        assert!(!admin_account_matches(&[], "alice"));
     }
 }

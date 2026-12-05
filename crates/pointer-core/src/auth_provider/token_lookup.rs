@@ -437,7 +437,6 @@ issuer = "https://portal.example.com"
 [token_lookup]
 ticket_param = "sso"
 subject_path = "/sub"
-nickname_path = "/name"
 audience_path = "/aud"
 expires_at_path = "/exp"
 issued_at_path = "/iat"
@@ -560,7 +559,6 @@ kind = "token_lookup"
 [token_lookup]
 ticket_param = "ticket"
 subject_path = "/data/userId"
-nickname_path = "/data/name"
 
 [token_lookup.lookup]
 url = "{base}/sso/verify"

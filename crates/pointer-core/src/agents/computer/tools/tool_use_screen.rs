@@ -8,7 +8,7 @@
 //! 的采集显示器改成这里解析出来的那块，下一帧 `[CUR_SCREEN]` 就是它。
 
 use super::args_util::{display_id_from_args, require_non_empty_str};
-use crate::agents::computer::vision::screen;
+use crate::agents::computer::ComputerState;
 use anyhow::Result;
 use serde_json::Value;
 
@@ -19,15 +19,38 @@ impl UseScreenTool {
         Self
     }
 
-    pub fn execute(&self, args: &Value) -> Result<String> {
+    pub fn execute(&self, state: &ComputerState, args: &Value) -> Result<String> {
         require_non_empty_str(args, "goal")?;
         let goal = args["goal"].as_str().unwrap_or("").trim();
+
+        // 容器会话只有一块屏（`container:desktop`）。这里如果去枚举宿主显示器，
+        // 列出来的是 Mac 的屏，模型会照着一个不存在的编号去切，下一帧还是容器桌面。
+        if let Some(id) = args.get("_conversation_id").and_then(|v| v.as_str()) {
+            if crate::agents::computer::control::sandbox_env_for(id).is_some() {
+                {
+                    return Ok(format!(
+                        "Goal: {goal}. This conversation's desktop is a single container display \
+                         (`container:desktop`) — there is nothing to switch to. Every `[CUR_SCREEN]` \
+                         frame is that display. No capture change was made."
+                    ));
+                }
+            }
+        }
+        // 走到这里就是宿主显示器：沙箱会话（无桌面）必须拒绝，不能枚举或切换 Mac 的屏。
+        let cid = args
+            .get("_conversation_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        crate::env::ensure_host_execution_allowed(cid, "屏幕切换")?;
         // 编号来自 `launch_app` 的返回（`display 3 …`），这里不再重新找应用：
         // 重新解析一遍既慢，又可能因为窗口刚移动而和刚才那块屏不一致。
         //
         // 参数名统一是 `display`（模型可见层）；代码里的 `monitor` 是 xcap 的
-        // 类型名，两者不混用。值可能是字符串 `"3"` 或数字 `3`，两种都收。
-        let monitors = screen::list_monitors()?;
+        // 类型名，两者不混用。
+        //
+        // 清单按会话取（`Control::monitors()`）：宿主会话是宿主显示器，容器会话
+        // 在上一段就返回了。直接问 `vision::screen` 等于问宿主。
+        let monitors = state.desktop_monitors_for_conversation(cid)?;
         // 任何一条失败路径都带上真实编号：模型据此自我纠正，不必再问一轮。
         let known = monitors
             .iter()
@@ -116,11 +139,108 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// 容器会话只有一块屏：不能去枚举宿主显示器，否则模型照着不存在的编号切屏。
+    #[test]
+    #[ignore = "需要本机 docker"]
+    fn container_session_refuses_to_switch_host_monitors() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::env::provider::ProviderConfig {
+            tier: Some(crate::env::provider::Tier::Desktop),
+            backend: Some(crate::env::provider::Backend::Docker),
+            admin_tier: Default::default(),
+            sandbox_url: None,
+            volume_host_path: None,
+            template: Some("pointer-sandbox-desktop:latest".to_string()),
+            admins: Vec::new(),
+            accounts: Default::default(),
+            tier_backends: Default::default(),
+            platform: true,
+        };
+        // 用户 id 每次唯一：容器名按用户派生（`pointer-sbx-u-{user_key}`），写死会让
+        // 并行跑的用例共用同一个容器，互相踩。
+        let user = crate::test_support::unique_test_user_id("usescreen");
+        let _ = crate::env::session_env::resolve_session_env(
+            &cfg,
+            "it-usescreen",
+            &user,
+            Some(dir.path()),
+        )
+        .expect("resolve")
+        .expect("容器环境");
+
+        let reply = UseScreenTool::new()
+            .execute(
+                &ComputerState::default_for_test(),
+                &json!({"goal": "切到主屏", "_conversation_id": "it-usescreen"}),
+            )
+            .expect("use_screen");
+        assert!(
+            reply.contains("container:desktop"),
+            "回复里没有容器屏：{reply}"
+        );
+        assert!(!reply.contains("Displays:"), "不该列宿主显示器：{reply}");
+
+        // 清理本用例自己的容器：名字按用户派生，写死会漏删（真实名字是
+        // `pointer-sbx-u-{user_key}`，不是会话名）。
+        let container =
+            crate::env::docker::DockerSpec::container_name_for_identity(&user, "it-usescreen");
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "-f", container.as_str()])
+            .output();
+    }
+
     /// `goal` 是必填：没有目标就没法判断该切哪块屏。
     #[test]
     fn requires_goal() {
-        let err = UseScreenTool::new().execute(&json!({})).unwrap_err();
+        let err = UseScreenTool::new()
+            .execute(&ComputerState::default_for_test(), &json!({}))
+            .unwrap_err();
         assert!(err.to_string().contains("goal"), "旧字段名也要出现在报错里");
+    }
+
+    /// 容器档位（不需要 docker）：`use_screen` 立即返回，不枚举宿主显示器、
+    /// 不触达宿主平台层。
+    #[test]
+    fn container_use_screen_never_touches_host_layer() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let cid = "conv-container-use-screen";
+        crate::agents::computer::tools::test_env::ContainerTestEnv::bind(cid);
+        super::super::tool_app_access::host_platform_probes::reset();
+
+        let reply = UseScreenTool::new()
+            .execute(
+                &ComputerState::default_for_test(),
+                &json!({
+                    "goal": "切到主屏",
+                    "display": "3",
+                    "_conversation_id": cid,
+                }),
+            )
+            .expect("容器档位 use_screen 必须返回");
+
+        assert_eq!(
+            super::super::tool_app_access::host_platform_probes::count(),
+            0,
+            "容器档位 use_screen 落到了宿主平台层"
+        );
+        assert!(reply.contains("container:desktop"), "回复里没有容器屏：{reply}");
+        assert!(!reply.contains("Displays:"), "不该列宿主显示器：{reply}");
+        assert!(
+            !reply.contains("No display with id"),
+            "容器里没有可切的屏，不该按宿主编号报错：{reply}"
+        );
+        crate::env::session_env::release(cid);
+    }
+
+    /// 容器档位的换屏解析结果恒为 `None`：采集编号由 `capture_screen` 固定，
+    /// 没有「切到某块宿主屏」这回事。
+    #[test]
+    fn container_display_id_resolves_to_nothing() {
+        let args = json!({ "goal": "看 Chrome", "display": "3" });
+        assert_eq!(
+            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args, true),
+            None
+        );
     }
 
     /// 换屏直接用 `launch_app` 报回来的编号，**不重新找应用**：
@@ -129,7 +249,7 @@ mod tests {
     fn monitor_id_is_taken_verbatim() {
         let args = json!({ "goal": "看 Chrome", "display": "3" });
         assert_eq!(
-            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args),
+            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args, false),
             Some("3".to_string())
         );
     }
@@ -139,7 +259,7 @@ mod tests {
     fn monitor_id_is_trimmed() {
         let args = json!({ "goal": "看 Chrome", "display": " 3 " });
         assert_eq!(
-            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args),
+            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args, false),
             Some("3".to_string())
         );
     }
@@ -150,7 +270,7 @@ mod tests {
     fn numeric_display_id_is_accepted() {
         let args = json!({ "goal": "看 Chrome", "display": 3 });
         assert_eq!(
-            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args),
+            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args, false),
             Some("3".to_string())
         );
     }
@@ -203,7 +323,7 @@ mod tests {
     fn missing_monitor_resolves_to_nothing() {
         let args = json!({ "goal": "看 Chrome" });
         assert_eq!(
-            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args),
+            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args, false),
             None
         );
     }

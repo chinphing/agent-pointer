@@ -59,6 +59,7 @@ npm run web:dev
 | [control-plane-ext-seam.md](control-plane-ext-seam.md) | 控制面扩展缝：后端 `Ext` trait + 前端 `@ext`，开源仓与私有仓的边界 |
 | [skills-compatibility.md](skills-compatibility.md) | `SKILL.md` 格式与 Codex / Agent 目录兼容 |
 | [skills-persistence.md](skills-persistence.md) | 加载顺序、持久化、Curator（实现向） |
+| [user-settings-fields.md](user-settings-fields.md) | 新增设置字段：Rust `UserSettings` + share/personal 分层，避免只改前端丢持久化 |
 
 用户导入与启用见 [`../user/skills.md`](../user/skills.md)。
 
@@ -72,7 +73,7 @@ npm run web:dev
 | [file-tool-output-limits.md](file-tool-output-limits.md) | 读文件 / glob / 列举 / 搜索 / 终端回包上限与终端超时（设置 → 内容上限 / 终端超时；`file_read` 行数、`file_glob` / `file_list` 条数为实现常量） |
 | [web-search-tool.md](web-search-tool.md) | `web_search`：DashScope 与 DeepSeek 网页搜索 |
 | [web-fetch-tool.md](web-fetch-tool.md) | `web_fetch` 抓取公开 URL（Hermes `web_extract` 对齐） |
-| [terminal-environment-variables.md](terminal-environment-variables.md) | **`terminal`** 子进程环境变量（`WORKING_DIR`、`SESSION_USER_ID`、`DATA_DIR`、`SKILL_DIR`） |
+| [terminal-environment-variables.md](terminal-environment-variables.md) | **`terminal`** 子进程环境变量（`WORKING_DIR`、`SESSION_USER_ID`、`DATA_DIR`、`SKILL_DIR`、`SKILL_USER_DIR`） |
 | [terminal-interactive-input.md](terminal-interactive-input.md) | SSH / sudo 等交互输入：应用内密码弹窗、ASKPASS、提示词约定 |
 | [session-search-output-limits.md](session-search-output-limits.md) | `session_search` / `session_read` 命中截断、按工具名剔除旧回包、工具 `matches[]` 上限；侧栏展开全部命中 |
 | [logging.md](logging.md) | `run_chat` 相关 info / debug 选用约定 |
@@ -109,6 +110,9 @@ npm run web:dev
 | 文档 | 说明 |
 |------|------|
 | [cli.md](cli.md) | `pointer-server` 参数、npm scripts、部署脚本与哪些包有 bin |
+| [login.md](login.md) | 六种登录方式总览：能力矩阵、逐场景时序图、会话与身份映射、失败码总表与排查 |
+| [login-ticket-integration.md](login-ticket-integration.md) | 第三方登录对接：带票跳转（对接方视角）：票的两种形态、入口契约、换票接口要求、校验与重放、错误码、联调清单 |
+| [login-oauth-integration.md](login-oauth-integration.md) | 第三方登录对接：OAuth2 / OIDC（对接方视角）：选型、端点契约、OIDC 验签、钉钉 / 飞书配置、企业微信限制、字段适配、失败码、联调清单 |
 | [standalone-local-login.md](standalone-local-login.md) | Standalone `local_password` + `token_lookup` 本地验签登录 |
 | [standalone-deployment.md](standalone-deployment.md) | pointer-server 配置参考：本地认证与 SSO、License（仅 managed 口味强制）、访问控制、`[server]` 品牌参数与 CORS、配置文件发现顺序（侧栏里在「部署」分区） |
 

@@ -22,7 +22,6 @@ import type {
   ConversationSearchHit,
   DebugSessionSettings,
   EffectiveSettingsView,
-  MediaDepsStatus,
   PlatformSettings,
   SkillDef,
   SkillImportResult,
@@ -81,17 +80,24 @@ export async function cancelBackgroundJobs(
 
 export async function listWorkspaceDirectory(
   workspaceRoot: string,
-  relativePath?: string
+  relativePath?: string,
+  conversationId?: string
 ): Promise<import('./api').WorkspaceEntry[]> {
-  return await invoke('list_workspace_directory', { workspaceRoot, relativePath: relativePath ?? null })
+  return await invoke('list_workspace_directory', {
+    conversationId: conversationId ?? null,
+    workspaceRoot,
+    relativePath: relativePath ?? null
+  })
 }
 
 export async function searchWorkspaceEntries(
   workspaceRoot: string,
   query: string,
-  limit?: number
+  limit?: number,
+  conversationId?: string
 ): Promise<import('./api').WorkspaceEntry[]> {
   return await invoke('search_workspace_entries', {
+    conversationId: conversationId ?? null,
     workspaceRoot,
     query,
     limit: limit ?? null
@@ -100,28 +106,106 @@ export async function searchWorkspaceEntries(
 
 export async function readWorkspaceFile(
   workspaceRoot: string,
-  relativePath: string
+  relativePath: string,
+  conversationId?: string
 ): Promise<import('./api').WorkspaceFilePreview> {
-  return await invoke('read_workspace_file', { workspaceRoot, relativePath })
+  return await invoke('read_workspace_file', {
+    conversationId: conversationId ?? null,
+    workspaceRoot,
+    relativePath
+  })
 }
 
 export async function deleteWorkspacePath(
   workspaceRoot: string,
-  relativePath: string
+  relativePath: string,
+  conversationId?: string
 ): Promise<void> {
-  await invoke('delete_workspace_path', { workspaceRoot, relativePath })
+  await invoke('delete_workspace_path', {
+    conversationId: conversationId ?? null,
+    workspaceRoot,
+    relativePath
+  })
 }
 
-export async function getWorkspaceGitStatus(workspaceRoot: string): Promise<import('./api').GitStatusResponse> {
-  return await invoke('get_workspace_git_status', { workspaceRoot })
+export interface SandboxDesktop {
+  url: string
+  /** websockify 的 WS 地址，面板内 noVNC 用。老镜像没有，为 null。 */
+  wsUrl: string | null
+  password: string | null
+}
+
+export async function getSandboxDesktop(
+  workspaceRoot: string,
+  conversationId?: string
+): Promise<SandboxDesktop | null> {
+  return await invoke('get_sandbox_desktop', {
+    conversationId: conversationId ?? null,
+    workspaceRoot
+  })
+}
+
+export async function setSandboxDesktopActive(
+  conversationId: string,
+  active: boolean
+): Promise<void> {
+  await invoke('set_sandbox_desktop_active', { conversationId, active })
+}
+
+/** 改容器桌面分辨率（容器内 `xrandr --fb`，与网页端同一份实现）。 */
+export async function setSandboxDesktopSize(
+  conversationId: string,
+  width: number,
+  height: number
+): Promise<void> {
+  await invoke('set_sandbox_desktop_size', {
+    conversationId,
+    width: Math.floor(width),
+    height: Math.floor(height)
+  })
+}
+
+/** 读容器剪贴板（UTF-8）。空剪贴板返回空串。 */
+export async function getSandboxDesktopClipboard(conversationId: string): Promise<string> {
+  return await invoke('get_sandbox_desktop_clipboard', { conversationId })
+}
+
+/** 写容器剪贴板（UTF-8）。文本走 stdin，不拼命令行。 */
+export async function setSandboxDesktopClipboard(
+  conversationId: string,
+  text: string
+): Promise<void> {
+  await invoke('set_sandbox_desktop_clipboard', { conversationId, text })
+}
+
+export async function openSandboxDesktop(
+  workspaceRoot: string,
+  conversationId?: string
+): Promise<string | null> {
+  return await invoke('open_sandbox_desktop', {
+    conversationId: conversationId ?? null,
+    workspaceRoot
+  })
+}
+
+export async function getWorkspaceGitStatus(
+  workspaceRoot: string,
+  conversationId?: string
+): Promise<import('./api').GitStatusResponse> {
+  return await invoke('get_workspace_git_status', {
+    conversationId: conversationId ?? null,
+    workspaceRoot
+  })
 }
 
 export async function getWorkspaceGitDiff(
   workspaceRoot: string,
   relativePath: string,
-  status?: string
+  status?: string,
+  conversationId?: string
 ): Promise<import('./api').GitDiff> {
   return await invoke('get_workspace_git_diff', {
+    conversationId: conversationId ?? null,
     workspaceRoot,
     relativePath,
     status: status || null
@@ -261,6 +345,12 @@ export async function reloadSkillMeta(): Promise<SkillDef[]> {
   return await invoke<SkillDef[]>('reload_skill_meta')
 }
 
+export async function listAvailableOrgSkills(): Promise<
+  import('../types/chat').AvailableOrgSkill[]
+> {
+  return await invoke<import('../types/chat').AvailableOrgSkill[]>('list_available_org_skills')
+}
+
 export async function importSkillZip(file: File): Promise<SkillImportResult> {
   const data = Array.from(new Uint8Array(await file.arrayBuffer()))
   return await invoke<SkillImportResult>('import_skill_zip', { zipData: data })
@@ -356,16 +446,34 @@ export async function previewComputerRoundScreen(relPath: string): Promise<Compu
   return await invoke<ComputerAnnotatedPreview>('preview_computer_round_screen', { relPath })
 }
 
-export async function previewChatMedia(storageRelPath: string): Promise<ChatMediaPreview> {
-  return await invoke<ChatMediaPreview>('preview_chat_media', { storageRelPath })
+export async function previewChatMedia(
+  storageRelPath: string,
+  conversationId?: string | null
+): Promise<ChatMediaPreview> {
+  return await invoke<ChatMediaPreview>('preview_chat_media', {
+    storageRelPath,
+    conversationId: conversationId?.trim() || null
+  })
 }
 
-export async function getChatMediaLocalPath(storageRelPath: string): Promise<string> {
-  return await invoke<string>('get_chat_media_local_path', { storageRelPath })
+export async function getChatMediaLocalPath(
+  storageRelPath: string,
+  conversationId?: string | null
+): Promise<string> {
+  return await invoke<string>('get_chat_media_local_path', {
+    storageRelPath,
+    conversationId: conversationId?.trim() || null
+  })
 }
 
-export async function previewMediaRef(mediaRef: string): Promise<ChatMediaPreview> {
-  return await invoke<ChatMediaPreview>('preview_media_ref', { mediaRef })
+export async function previewMediaRef(
+  mediaRef: string,
+  conversationId?: string | null
+): Promise<ChatMediaPreview> {
+  return await invoke<ChatMediaPreview>('preview_media_ref', {
+    mediaRef,
+    conversationId: conversationId?.trim() || null
+  })
 }
 
 export async function saveChatAttachment(
@@ -406,10 +514,6 @@ export async function saveChatAttachment(
   }
   onProgress?.({ loaded: 1, total: 1, percent: 100 })
   return rel
-}
-
-export async function checkMediaDeps(): Promise<MediaDepsStatus> {
-  return await invoke<MediaDepsStatus>('check_media_deps')
 }
 
 export async function listComputerMonitors(): Promise<ComputerMonitor[]> {
@@ -543,19 +647,55 @@ export async function createProject(name: string, workspaceRoot: string): Promis
 /** Create a managed git worktree for a conversation (base defaults to HEAD). */
 export async function createWorktree(
   conversationId: string,
-  sourceWorkspaceRoot: string,
+  sourceWorkspaceRoot?: string,
   base?: string
 ): Promise<ManagedWorktree> {
   return await invoke<ManagedWorktree>('worktree_create', {
     conversationId,
-    sourceWorkspaceRoot,
+    sourceWorkspaceRoot: sourceWorkspaceRoot?.trim() || null,
     base: base ?? null
   })
 }
 
 /** Describe a workspace when it is a linked worktree; null for a main checkout. */
-export async function inspectWorktree(workspaceRoot: string): Promise<WorktreeInfo | null> {
-  return await invoke<WorktreeInfo | null>('worktree_inspect', { workspaceRoot })
+export async function inspectWorktree(
+  workspaceRoot: string,
+  conversationId?: string | null
+): Promise<WorktreeInfo | null> {
+  return await invoke<WorktreeInfo | null>('worktree_inspect', {
+    workspaceRoot,
+    conversationId: conversationId?.trim() || null
+  })
+}
+
+export async function getWorkspacePolicy(): Promise<import('../types/chat').WorkspacePolicy> {
+  return await invoke('workspace_policy')
+}
+
+export async function listWorkspaceChooserDirs(
+  parent?: string,
+  conversationId?: string
+): Promise<import('../types/chat').WorkspaceListResult> {
+  return await invoke('workspace_list_dirs', { parent: parent ?? null, conversationId: conversationId ?? null })
+}
+
+export async function createWorkspaceChooserDir(
+  parent: string,
+  name: string,
+  conversationId?: string
+): Promise<import('../types/chat').WorkspaceChooserEntry> {
+  return await invoke('workspace_create_dir', {
+    parent,
+    name,
+    conversationId: conversationId ?? null
+  })
+}
+
+export async function selectWorkspacePath(
+  path: string,
+  conversationId?: string
+): Promise<import('../types/chat').WorkspaceSelectResult> {
+  return await invoke('workspace_select', { path, conversationId: conversationId ?? null })
 }
 
 export async function createDirectory(parentPath: string, name: string): Promise<string> {

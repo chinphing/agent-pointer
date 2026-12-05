@@ -37,7 +37,7 @@ const IM_SEND_DOC_SOURCE: &str = "tools/im_send/prompts/im_send.md";
 pub fn register(reg: &ToolRegistry, gateway: Arc<ChannelGateway>) {
     let doc = IM_SEND_MD.trim();
     let gw = gateway.clone();
-    let handler: ToolHandler = Arc::new(move |args: Value| -> Result<String> {
+    let handler: ToolHandler = Arc::new(move |_ctx, args: Value| -> Result<String> {
         dispatch(gw.clone(), &args)
     });
 

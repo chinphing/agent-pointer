@@ -15,7 +15,7 @@ anyhow = "1"
 base64 = "0.22"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 pointer-core = { path = "../../crates/pointer-core" }
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }

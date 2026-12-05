@@ -74,7 +74,7 @@ The two may be identical (as they currently are for the Computer screen injectio
 | `round_screen_dump_prefix` | Optional; the file name prefix used when dumping a debug image to disk; defaults to the same value as `round_assistant_message_id`. Each sub-agent iteration uses its own id, to avoid mixing with the parent message id. |
 | `workspace_root` | This round's conversation workspace (after `ensure_workspace_at_run_start`). Hooks such as plugin rules may read it; **`AGENTS.md` is no longer injected through this extension point** (see [`workspace-root.md`](workspace-root.md)). |
 
-**`StreamEvent::AssistantRoundScreen`** carries only `annotatedRelPath` (relative to `PointerApp/computer-captures/` under the same application data root as settings/skills; written to disk **only in `debugMenusEnabled` debug mode**), avoiding pushing a large image's base64 into the stream and memory; the UI reads from disk when the user clicks to preview: **Tauri** uses `preview_computer_round_screen`, **pointer-server** uses `GET /api/computer/round-screen-preview?relPath=…` (corresponding to `GET /api/computer/annotated-preview` on Tauri's `preview_computer_annotated_screen`). **On both desktop and server startup** the same **7-day** screenshot directory cleanup runs (`capture_debug::CAPTURE_RETENTION_DAYS`); if anything was deleted, a **`UiToast`** is sent to the event bus (`conversationId` empty = global "expired screenshots cleaned up").
+**`StreamEvent::AssistantRoundScreen`** carries only `annotatedRelPath` (`{YYYY-MM-DD}/{conversation_id}/{file}`. Local sessions store it under `computer-captures/` in application data; sandbox sessions store it at `/data/captures/` in that environment. Written to disk **only in `debugMenusEnabled` debug mode**), avoiding pushing a large image's base64 into the stream and memory; the UI reads that relative path when the user clicks to preview: **Tauri** uses `preview_computer_round_screen`, **pointer-server** uses `GET /api/computer/round-screen-preview?relPath=…` (corresponding to `GET /api/computer/annotated-preview` on Tauri's `preview_computer_annotated_screen`). **On both desktop and server startup** local `computer-captures/` folders older than **7 days** are removed (`capture_debug::CAPTURE_RETENTION_DAYS`). Sandbox folders are cleaned the next time that session writes a capture. If anything was deleted, a **`UiToast`** is sent to the event bus (`conversationId` empty = global "expired screenshots cleaned up").
 
 **`BeforeMainLlmCallContext`**
 
@@ -277,3 +277,103 @@ When implementing a new hook you must use `async_trait::async_trait` and guarant
 - Registry and traits: `crates/pointer-core/src/extensions/mod.rs`
 - Computer screen injection: `crates/pointer-core/src/agents/computer/extension_hooks/screen_inject.rs` (aggregated and registered by `extension_hooks/mod.rs`)
 - Call sites: `session_inner.rs`, `single_agent.rs`, `single_agent_prompt.rs`, `single_agent_stream.rs`, `agent_stream_round.rs`, `agent_post_stream.rs`, `agent_tool_pass.rs`, `sub_agent.rs`, `sub_agent_prompt.rs`, `sub_agent_stream.rs` (search for `run_message_loop_prompts_after`, `run_before_main_llm_call`, `run_sub_agent`)
+
+---
+
+## 12. Server-scope plugins and `PostUserLogin` (post-login hook)
+
+Plugin scope grew from two states ("user level / workspace level") to three
+(`PluginScope`: `User` / `Workspace` / `Server`):
+
+| Scope | Directory | Who sees it | Authorize / enable | Events |
+|---|---|---|---|---|
+| `user` | `{home}/.pointer/plugins/{user,org,system}` | that user | yes | PreToolUse / PostToolUse / SessionStart / SessionEnd |
+| `workspace` | `<workspace>/.pointer/plugins` | that workspace | yes | same |
+| `server` | `{app_data}/server-plugins` (override with `[plugins] server_dir`) | admins only (read-only) | **no** | `PostUserLogin` only |
+
+Server-scope plugins **belong to no user**: they are not copied into a user home, not part of
+the mount table, not hit by the per-user scan, and not assembled into ToolRegistry / skills
+(`PluginRegistry::list()` returns user + workspace records only; server records live in their
+own bucket and are visible through `list_server()`).
+
+### 12.1 `hooks.json` declaration
+
+```json
+{
+  "hooks": {
+    "PostUserLogin": [
+      { "command": "bin/on-login.sh", "timeout_ms": 15000 }
+    ]
+  }
+}
+```
+
+- `command`: relative to the plugin root (or absolute). The script must exist; on unix it must
+  also be executable.
+- `timeout_ms`: per-execution timeout, 30s by default.
+- `matcher` / `fail_closed` reuse the same entry shape but are meaningless for post-login hooks
+  (a login is not a tool call, so there is no "block" outcome).
+- **A `PostUserLogin` declared by a user- or workspace-scope plugin is ignored with a warning**:
+  login happens before any session environment is bound, so a user plugin has neither the
+  "authorized" premise nor a resolvable user tree.
+
+### 12.2 Dispatch timing and semantics
+
+`issue_session` in `server/src/auth_routes.rs` (the single session-creation exit) calls it after
+the cookie is written and before the redirect / JSON response:
+
+```rust
+pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
+```
+
+- **Not awaited**: it `tokio::spawn`s a background task, so login returns immediately; a failing
+  or slow script never affects the login result.
+- **Concurrency cap of 8** (`MAX_CONCURRENT_LOGIN_HOOKS`, `tokio::sync::Semaphore`): extra hooks
+  queue instead of being dropped.
+- **One process per hook**, cwd = the user's default workspace
+  `{app_data}/users/{user_key}/data/workspaces/default` (created when missing).
+- Extra environment: `POINTER_USER_ID` (login identity; the override value when the
+  `SESSION_USER_ID` override is active), `POINTER_USER_KEY` (readable directory name) and
+  `POINTER_WORKSPACE` — the last two always belong to the **real login user**.
+- Arguments: `--user-id <uid> --workspace <path>`; stdin is closed, stdout/stderr go to the
+  server log only.
+- Every execution writes one audit line:
+  `login_hooks: audit login_user=… effective_user=… plugin=… exit=… duration_ms=…`;
+  non-zero exits and timeouts only warn.
+
+### 12.3 Hot reload (option B)
+
+Before each dispatch the `hooks/hooks.json` file and every command script are `stat`ed
+(mtime + length) to build a fingerprint; a change triggers a re-parse. A parse failure **keeps
+the previous working configuration** and warns — one broken edit must not break login.
+
+### 12.4 Startup validation
+
+`login_hooks::validate_server_plugins_dir` (called by `pointer-server` at startup; failure aborts
+startup):
+
+- `server_dir` must be an **absolute path**;
+- it must not sit inside any user tree (`{app_data}/users/**`), symlink targets included;
+- a directory mode other than `0700` only warns (operators may widen it on purpose);
+- every plugin's `PostUserLogin` command must exist (and be executable on unix).
+
+### 12.5 Debugging: the `SESSION_USER_ID` override
+
+When the `SESSION_USER_ID` environment variable is set **and the current login user is an admin**
+(`[auth] admins` list / local operator session), it replaces the session user id for this login
+(dispatch and user-tree resolution only). Non-admin logins ignore it with a warning — one
+environment variable must not point everybody's user tree at the same person.
+
+**The override only changes the "login identity used against external systems"**, never the
+workspace the hooks write into:
+
+| Item | While the override is active |
+|---|---|
+| `POINTER_USER_ID` / `--user-id` | the override value (e.g. `fanwei1`) |
+| `POINTER_USER_KEY` / `POINTER_WORKSPACE` / `--workspace` / cwd | the real login user (e.g. `local-admin`) |
+
+So after an admin sets `SESSION_USER_ID=fanwei1`, the hook authenticates to the external system as
+`fanwei1` but still writes its token into the admin's own container (`local-admin`'s workspace) —
+a file written into the overridden user's tree is unreadable for the admin. While the override is
+active one INFO line is logged: `login_hooks: SESSION_USER_ID 覆盖生效 login=local-admin
+effective=fanwei1（工作区仍用 local-admin）`.

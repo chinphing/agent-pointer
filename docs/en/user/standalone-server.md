@@ -66,8 +66,6 @@ public_url = "https://pointer.example.com"
 # Brand name / logo (optional; top-left & bottom-left share brand_icon)
 # brand_name = "Finance Assistant"
 # brand_icon = "/branding/logo.png"
-# Desktop snapshot button (optional; unset = auto-detect display)
-# desktop_snapshot_enabled = false
 # SSE first-frame padding comment frame (to traverse buffering firewalls / reverse proxies; off by default, explicitly enable it with sse_padding_enabled = true when needed)
 # sse_padding_enabled = false
 # sse_padding_bytes = 10240
@@ -96,7 +94,7 @@ Model providers in Settings are the same as the desktop client's custom services
 
 ### Web branding copy (optional)
 
-In `[server]` you can override the browser tab title, the composer placeholder, the brand-new-empty-chat welcome tip, the turn elapsed prefixes, the brand name/icon and the desktop snapshot switch (`page_title` / `composer_placeholder` / `welcome_tip_*` / `turn_elapsed_*` / `brand_name` / `brand_icon` / `desktop_snapshot_enabled`). The matching environment variables are in the "Environment variables" table below. Behaviour is documented in [`../../ui/web-branding-welcome-elapsed.md`](../../zh-CN/ui/web-branding-welcome-elapsed.md) next to the developer docs.
+In `[server]` you can override the browser tab title, the composer placeholder, the brand-new-empty-chat welcome tip, the turn elapsed prefixes and the brand name/icon (`page_title` / `composer_placeholder` / `welcome_tip_*` / `turn_elapsed_*` / `brand_name` / `brand_icon`). The matching environment variables are in the "Environment variables" table below. Behaviour is documented in [`../../ui/web-branding-welcome-elapsed.md`](../../zh-CN/ui/web-branding-welcome-elapsed.md) next to the developer docs.
 
 ---
 
@@ -193,6 +191,8 @@ Customer side                       Issuer (administrator)
 
 ## Administrator sign-in
 
+> For how staff and administrators sign in day to day, and how to debug a failed sign-in, see [Signing in to Pointer](login.md); this section covers configuration and endpoint details.
+
 Standalone does **not** go through the official-site cloud PC `code/state` exchange. It supports:
 
 1. **Third-party SSO**: the portal issues a short-lived ticket and then opens `https://{public_url}/api/auth/callback/portal?ticket=<ticket>` (configuration is in the developer doc [standalone-local-login.md](../developer/standalone-local-login.md)).
@@ -259,12 +259,10 @@ More parameter details are in [`../../llm/model-thinking-api.md`](../../zh-CN/ll
 |------|------|
 | **Reveal in Finder / the file manager** | The entry point is hidden; the only path still visible is the conversation context menu, and clicking it says "Reveal in Finder is not available on the web" |
 | **Opening a file with the default app** | There is no "Open with default app" button in the workspace; for local files outside the workspace it says "Web cannot open local files outside the workspace" |
-| **Local folder picker** | Creating a project means **typing the path by hand**, and it says "Folder picker is unavailable; enter the path manually" |
+| **OS-native folder picker** | Browsers have no system folder dialog; use the in-app chooser under the `workspaces` catalog (project subfolders; can create new ones). Creating a project by name alone also creates `workspaces/{slug}` |
 | **Updater** | The web has no notion of updating — what updates is `pointer-server` itself, by you redeploying it |
 | **Tray icon** | Desktop only; the browser has no equivalent |
 | **Cloud host shop** | There is no "Cloud host" section in Settings (that section only appears on the **desktop** and when it is **not standalone**) |
-
-> Creating a directory: the API layer is not implemented on the web (it is desktop-only), but the current UI **exposes no entry point** — you will not see a "cannot create a directory" error, there is simply nowhere to create one.
 
 ### Different, but usable
 
@@ -273,7 +271,7 @@ More parameter details are in [`../../llm/model-thinking-api.md`](../../zh-CN/ll
 | **Attachments** | The desktop references local paths; the web switches to **multipart upload** (the same size limit, 100 MB by default) |
 | **Opening attachments / media** | The desktop hands them to the system default app; the web uses a **browser download** or a new-window preview |
 | **Terminal** | Available, and it is a real server-side PTY. **But it runs in the workspace directory on the host where `pointer-server` lives**, not on the browser's own machine |
-| **Computer control (computer)** | Available, and it likewise acts on the desktop of the **`pointer-server` host**; the web also has an extra "View desktop" manual snapshot button (which the desktop does not) |
+| **Computer control (computer)** | Available, and it likewise acts on the desktop of the **`pointer-server` host** |
 | **Plugin import** | The desktop picks a folder / zip; the web switches to entering a path or uploading a zip |
 | **Webhook inbound** | Only appears on the web / server side (the desktop's "Automation" has no such block) |
 | **Sign-in state** | The desktop keeps it in local credentials; the web uses **one HttpOnly cookie per browser** — switch browsers and you sign in again |
@@ -281,7 +279,7 @@ More parameter details are in [`../../llm/model-thinking-api.md`](../../zh-CN/ll
 ### Two more that are easy to misjudge
 
 - **Platform-delivered items are read-only for non-administrators**: the "Platform services" under model configuration are read-only for every non-platform-administrator. This is **not a web-only limitation**; the desktop behaves the same way
-- **The workspace panel and the settings entry are gated by administrator rights**: when signing in with a platform account, a non-administrator on the web cannot see the workspace panel or the settings entry; a standalone administrator is not subject to this
+- **Shared settings and Connections stay admin-gated**: when signing in with a platform account, a non-administrator does not see Agents / Models / System / Connections / Debug; the **workspace panel and personal Preferences** are available to any signed-in user
 
 ---
 
@@ -321,7 +319,6 @@ More parameter details are in [`../../llm/model-thinking-api.md`](../../zh-CN/ll
 | `POINTER_SERVER_TURN_ELAPSED_DONE` | Prefix of the elapsed chip for a finished turn (optional) | `Work` |
 | `POINTER_SERVER_BRAND_NAME` | Product name in the sidebar / top bar (optional) | `Pointer` |
 | `POINTER_SERVER_BRAND_ICON` | Shared logo for top-left and bottom-left (optional) | `/app-icon.png` |
-| `POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED` | Desktop snapshot button (optional; unset = auto-detect displays) | automatic |
 | `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE first-frame padding (buffering reverse proxies) | `false` |
 | `POINTER_SERVER_SSE_PADDING_BYTES` | Number of padding bytes | `10240` |
 | `POINTER_APP_DATA_DIR` | Data directory | OS default |

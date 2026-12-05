@@ -169,7 +169,7 @@ async fn ensure_thread(
         "SELECT id FROM conversation_threads
           WHERE tenant_id = ? AND conversation_id = ? AND agent_instance_id = ?",
     );
-    if let Some(row) = sqlx::query::<Any>(&find)
+    if let Some(row) = sqlx::query::<Any>(sqlx::AssertSqlSafe(find.as_str()))
         .bind(tenant_id)
         .bind(conversation_id)
         .bind(agent_instance_id)
@@ -188,7 +188,7 @@ async fn ensure_thread(
           first_at, last_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
     );
-    let result = sqlx::query::<Any>(&insert)
+    let result = sqlx::query::<Any>(sqlx::AssertSqlSafe(insert.as_str()))
         .bind(&id)
         .bind(tenant_id)
         .bind(user_id)
@@ -206,7 +206,7 @@ async fn ensure_thread(
     if let Err(e) = result {
         // 并发上报同一个会话时唯一索引会挡住后来的插入，这不是错误——
         // 重新读一次拿到先插入的那条。
-        if let Some(row) = sqlx::query::<Any>(&find)
+        if let Some(row) = sqlx::query::<Any>(sqlx::AssertSqlSafe(find.as_str()))
             .bind(tenant_id)
             .bind(conversation_id)
             .bind(agent_instance_id)
@@ -289,7 +289,7 @@ pub async fn record(
             "UPDATE conversation_threads SET lead_agent_instance_id = ?
               WHERE id = ? AND lead_agent_instance_id = ''",
         );
-        sqlx::query::<Any>(&fill)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(fill.as_str()))
             .bind(&lead_agent_instance_id)
             .bind(&thread_id)
             .execute(store.pool())
@@ -300,7 +300,7 @@ pub async fn record(
     let exists = store.sql(
         "SELECT id FROM conversation_turns WHERE thread_id = ? AND run_id = ? LIMIT 1",
     );
-    if sqlx::query::<Any>(&exists)
+    if sqlx::query::<Any>(sqlx::AssertSqlSafe(exists.as_str()))
         .bind(&thread_id)
         .bind(&run_id)
         .fetch_optional(store.pool())
@@ -322,7 +322,7 @@ pub async fn record(
     let mut tx = store.pool().begin().await?;
     let seq_sql =
         store.sql("SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_turns WHERE thread_id = ?");
-    let seq: i64 = sqlx::query::<Any>(&seq_sql)
+    let seq: i64 = sqlx::query::<Any>(sqlx::AssertSqlSafe(seq_sql.as_str()))
         .bind(&thread_id)
         .fetch_one(&mut *tx)
         .await?
@@ -334,7 +334,7 @@ pub async fn record(
           blob_path, size_bytes, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
-    if let Err(e) = sqlx::query::<Any>(&insert)
+    if let Err(e) = sqlx::query::<Any>(sqlx::AssertSqlSafe(insert.as_str()))
         .bind(&id)
         .bind(&thread_id)
         .bind(tenant_id)
@@ -366,7 +366,7 @@ pub async fn record(
            model         = CASE WHEN ? <> '' THEN ? ELSE model END
          WHERE id = ?",
     );
-    sqlx::query::<Any>(&bump)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(bump.as_str()))
         .bind(message_count)
         .bind(turn_at)
         .bind(turn_at)
@@ -449,8 +449,8 @@ pub async fn list(
     ));
     let page_sql = store.sql(&conversations_page_sql(store.backend(), &where_sql));
 
-    let mut count_query = sqlx::query::<Any>(&count_sql).bind(tenant_id);
-    let mut page_query = sqlx::query::<Any>(&page_sql).bind(tenant_id);
+    let mut count_query = sqlx::query::<Any>(sqlx::AssertSqlSafe(count_sql.as_str())).bind(tenant_id);
+    let mut page_query = sqlx::query::<Any>(sqlx::AssertSqlSafe(page_sql.as_str())).bind(tenant_id);
     if let Some(uid) = filter.user_id {
         count_query = count_query.bind(uid);
         page_query = page_query.bind(uid);
@@ -506,7 +506,7 @@ async fn enrich(
           WHERE tenant_id = ? AND conversation_id IN ({placeholders})
           ORDER BY first_at ASC"
     ));
-    let mut query = sqlx::query::<Any>(&sql).bind(tenant_id);
+    let mut query = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).bind(tenant_id);
     for row in rows.iter() {
         query = query.bind(&row.conversation_id);
     }
@@ -552,7 +552,7 @@ async fn enrich(
     let sql = store.sql(&format!(
         "SELECT id, COALESCE(display_name, username, id) FROM users WHERE id IN ({placeholders})"
     ));
-    let mut query = sqlx::query::<Any>(&sql);
+    let mut query = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()));
     for id in &user_ids {
         query = query.bind(id);
     }
@@ -585,7 +585,7 @@ pub async fn threads(
           WHERE tenant_id = ? AND conversation_id = ?
           ORDER BY first_at ASC",
     );
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(conversation_id)
         .fetch_all(store.pool())
@@ -638,7 +638,7 @@ pub async fn turns(
     let count_sql = store.sql(
         "SELECT COUNT(*) FROM conversation_turns WHERE tenant_id = ? AND thread_id = ?",
     );
-    let total: i64 = sqlx::query::<Any>(&count_sql)
+    let total: i64 = sqlx::query::<Any>(sqlx::AssertSqlSafe(count_sql.as_str()))
         .bind(tenant_id)
         .bind(thread_id)
         .fetch_one(store.pool())
@@ -652,7 +652,7 @@ pub async fn turns(
           ORDER BY seq DESC
           LIMIT ? OFFSET ?",
     );
-    let rows = sqlx::query::<Any>(&page_sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(page_sql.as_str()))
         .bind(tenant_id)
         .bind(thread_id)
         .bind(limit)
@@ -685,7 +685,7 @@ pub async fn turn_messages(
         "SELECT id, thread_id, seq, turn_at, preview, message_count, size_bytes, blob_path
            FROM conversation_turns WHERE tenant_id = ? AND id = ?",
     );
-    let Some(row) = sqlx::query::<Any>(&sql)
+    let Some(row) = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(turn_id)
         .fetch_optional(store.pool())

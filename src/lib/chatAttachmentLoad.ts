@@ -5,7 +5,8 @@ import { resolveAttachmentAbsPath } from './attachmentLocalPath'
 import { isUsableAttachmentPreviewUrl } from './attachmentSupport'
 import {
   resolveVideoPreviewUrl,
-  videoPreviewUrlFromLocalPath
+  videoPreviewUrlFromLocalPath,
+  videoPreviewUrlFromStorage
 } from './chatMediaPreview'
 import { isTauriRuntime } from './runtime'
 
@@ -21,19 +22,20 @@ export function showsWebDownloadOnly(att: Pick<RenderableAttachment, 'kind'>): b
 }
 
 export async function resolveImagePreviewDataUrl(
-  att: RenderableAttachment
+  att: RenderableAttachment,
+  conversationId?: string | null
 ): Promise<string | null> {
   if (isUsableAttachmentPreviewUrl(att.previewUrl)) return att.previewUrl!.trim()
 
   let preview
   if (att.mediaRef && !att.storageRelPath) {
-    preview = await previewMediaRef(att.mediaRef)
+    preview = await previewMediaRef(att.mediaRef, conversationId)
   } else if (att.localAbsPath) {
-    preview = await previewMediaRef(att.localAbsPath)
+    preview = await previewMediaRef(att.localAbsPath, conversationId)
   } else if (att.storageRelPath) {
-    preview = await previewChatMedia(att.storageRelPath)
+    preview = await previewChatMedia(att.storageRelPath, conversationId)
   } else if (att.mediaRef) {
-    preview = await previewMediaRef(att.mediaRef)
+    preview = await previewMediaRef(att.mediaRef, conversationId)
   } else {
     return null
   }
@@ -45,26 +47,31 @@ export async function resolveImagePreviewDataUrl(
   return `data:${mime};base64,${preview.dataBase64}`
 }
 
-/** Desktop local file URL for inline video/audio playback (no preview API). */
+/** Desktop playback URL. Local files use a file URL; sandbox media is read through the session. */
 export async function resolveDesktopPlaybackUrl(
-  att: RenderableAttachment
+  att: RenderableAttachment,
+  conversationId?: string | null
 ): Promise<string | null> {
   if (!isTauriRuntime()) return null
 
   if (att.kind === 'video') {
-    const fromStorage = await resolveVideoPreviewUrl(att)
+    const fromStorage = await resolveVideoPreviewUrl(att, conversationId)
     if (fromStorage) return fromStorage
     if (att.localAbsPath?.trim()) {
       return videoPreviewUrlFromLocalPath(att.localAbsPath)
     }
-    const abs = await resolveAttachmentAbsPath(att)
+    const abs = await resolveAttachmentAbsPath(att, conversationId)
     if (abs) return convertFileSrc(abs)
     return null
   }
 
   if (att.kind === 'audio') {
     if (isUsableAttachmentPreviewUrl(att.previewUrl)) return att.previewUrl!.trim()
-    const abs = await resolveAttachmentAbsPath(att)
+    if (att.storageRelPath?.trim()) {
+      const fromStorage = await videoPreviewUrlFromStorage(att.storageRelPath, conversationId)
+      if (fromStorage) return fromStorage
+    }
+    const abs = await resolveAttachmentAbsPath(att, conversationId)
     if (abs) return convertFileSrc(abs)
     return null
   }
@@ -73,11 +80,12 @@ export async function resolveDesktopPlaybackUrl(
 }
 
 export async function resolveEagerPreviewUrl(
-  att: RenderableAttachment
+  att: RenderableAttachment,
+  conversationId?: string | null
 ): Promise<string | null> {
-  if (att.kind === 'image') return resolveImagePreviewDataUrl(att)
+  if (att.kind === 'image') return resolveImagePreviewDataUrl(att, conversationId)
   if (isTauriRuntime() && (att.kind === 'video' || att.kind === 'audio')) {
-    return resolveDesktopPlaybackUrl(att)
+    return resolveDesktopPlaybackUrl(att, conversationId)
   }
   return null
 }

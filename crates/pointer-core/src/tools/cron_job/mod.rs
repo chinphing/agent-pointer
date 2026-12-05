@@ -43,7 +43,7 @@ pub fn register(reg: &ToolRegistry, store: Arc<ConversationStore>) {
     let doc = CRON_JOB_MD.trim();
     let st = store.clone();
     let handler: ToolHandler =
-        Arc::new(move |args: Value| -> Result<String> { dispatch(&st, &args) });
+        Arc::new(move |_ctx, args: Value| -> Result<String> { dispatch(&st, &args) });
 
     reg.register(
         ToolEntry::new("cron_job", CRON_JOB_DOC_SOURCE, "low", false, doc, handler)
@@ -184,6 +184,13 @@ fn create_job(store: &ConversationStore, args: &Value) -> Result<String> {
     let lead_ref = lead_agent_id.as_str();
     let deliver_ref = deliver.as_deref();
 
+    // Owner = the user whose session created the job. 身份来自显式来源
+    // （`ToolContext` → 同步紧作用域 → 回合快照），不直接读 thread-local。
+    // 拿不到身份就报错：定时任务会以 owner 身份运行，落成 NULL 等于变成
+    // 进程级任务，之后谁都可能读到别人的结果。
+    let owner_user_id = crate::session_user_env::current_identity()
+        .ok_or_else(|| anyhow!("cron 工具缺少会话身份（session_user_id），拒绝创建无主任务"))?;
+
     let new = NewCronJob {
         id: job_id_ref,
         label: label_ref,
@@ -196,6 +203,7 @@ fn create_job(store: &ConversationStore, args: &Value) -> Result<String> {
         lead_agent_id: Some(lead_ref),
         enabled: true,
         deliver: deliver_ref,
+        owner_user_id: Some(owner_user_id.as_str()),
     };
 
     let inserted = store.cron_jobs_insert(&new)?;
@@ -389,11 +397,21 @@ fn format_next_run(ms: Option<i64>) -> Value {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use tempfile::tempdir;
 
+    /// 创建定时任务必须带会话身份（owner）：测试里显式绑定，等价于工具分发点的
+    /// 同步紧作用域。
+    fn bind_owner() -> crate::session_user_env::SessionUserIdGuard {
+        crate::session_user_env::SessionUserIdGuard::enter("test-owner".to_string())
+    }
+
     #[test]
     fn create_via_tool() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let _owner = bind_owner();
         let dir = tempdir().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let out = dispatch(
@@ -412,6 +430,8 @@ mod tests {
 
     #[test]
     fn create_once_via_tool_then_soft_complete() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let _owner = bind_owner();
         let dir = tempdir().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let out = dispatch(

@@ -9,10 +9,160 @@
 //!
 //! This mirrors the hardening OpenAI Codex applies in `codex-rs/worktree/src/git.rs`.
 
+use crate::env::{Environment, ExecOptions, ExecOutput};
 use anyhow::{bail, Context, Result};
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::sync::Arc;
+
+thread_local! {
+    static GIT_ENV: RefCell<Option<Arc<dyn Environment>>> = const { RefCell::new(None) };
+}
+
+/// Run `body` with git and worktree path checks bound to `env`.
+///
+/// Binding is mandatory and always explicit: local-tier entry points pass
+/// [`crate::env::host_env`], sandbox sessions pass the conversation environment
+/// so `git` runs inside the container. There is no implicit host fallback — an
+/// unbound call fails instead of quietly touching the host filesystem.
+pub(crate) fn with_git_env<T>(env: Arc<dyn Environment>, body: impl FnOnce() -> T) -> T {
+    struct Guard(Option<Arc<dyn Environment>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            GIT_ENV.with(|slot| *slot.borrow_mut() = prev);
+        }
+    }
+    let prev = GIT_ENV.with(|slot| slot.replace(Some(env)));
+    let _guard = Guard(prev);
+    body()
+}
+
+/// Environment git and worktree path checks run in.
+///
+/// Resolved from the explicit binding only. When a session environment is
+/// already bound for this turn it is reused; otherwise this is a wiring bug and
+/// returns an error rather than falling back to the host.
+///
+/// Path predicates call this **before** canonicalizing so they can tell "no
+/// binding, I cannot know" apart from "bound, and this path is not managed".
+pub(crate) fn active_git_env() -> Result<Arc<dyn Environment>> {
+    if let Some(env) = GIT_ENV.with(|slot| slot.borrow().clone()) {
+        return Ok(env);
+    }
+    // 只认显式绑定：入口必须 `with_git_env`。这里不再查线程绑定，也不回落宿主。
+    bail!("worktree git 缺少绑定的执行环境（入口需用 with_git_env 显式绑定）")
+}
+
+/// 当前绑定的是不是宿主环境（`local` 档位）。
+///
+/// 生产路径不再用它分支：所有路径判定都直接问环境。保留给用例断言「绑定是按作用域
+/// 生效的」——宿主 / 沙箱的差别现在只体现在 `Environment` 的实现里。
+#[cfg(test)]
+pub(crate) fn git_on_host() -> Result<bool> {
+    Ok(active_git_env()?.path_map().is_host_passthrough())
+}
+
+pub(crate) fn canonicalize_path(path: &Path) -> Result<PathBuf> {
+    // 档位不在这里判：宿主环境与容器环境都实现 `canonicalize`，问环境即可。
+    active_git_env()?
+        .canonicalize(path)
+        .with_context(|| format!("cannot resolve {}", path.display()))
+}
+
+pub(crate) fn canonicalize_path_or_original(path: &Path) -> PathBuf {
+    match canonicalize_path(path) {
+        Ok(path) => path,
+        Err(error) => {
+            log::warn!(
+                "worktree: canonicalize failed for {}: {error:#}",
+                path.display()
+            );
+            path.to_path_buf()
+        }
+    }
+}
+
+pub(crate) fn path_is_dir(path: &Path) -> Result<bool> {
+    Ok(active_git_env()?
+        .metadata(path)
+        .map(|meta| meta.is_dir)
+        .unwrap_or(false))
+}
+
+pub(crate) fn path_is_file(path: &Path) -> Result<bool> {
+    Ok(active_git_env()?
+        .metadata(path)
+        .map(|meta| meta.is_file)
+        .unwrap_or(false))
+}
+
+pub(crate) fn ensure_dir_all(path: &Path) -> Result<()> {
+    active_git_env()?
+        .create_dir_all(path)
+        .with_context(|| format!("cannot create directory {}", path.display()))
+}
+
+/// Create `path` only when it does not exist. `Ok(true)` means this call created it.
+pub(crate) fn create_dir_exclusive(path: &Path) -> Result<bool> {
+    let env = active_git_env()?;
+    if env.metadata(path).is_ok() {
+        return Ok(false);
+    }
+    env.create_dir_all(path)
+        .with_context(|| format!("cannot create directory {}", path.display()))?;
+    Ok(true)
+}
+
+pub(crate) fn remove_empty_dir(path: &Path) -> Result<()> {
+    let env = active_git_env()?;
+    match env.list_dir(path) {
+        Ok(entries) if entries.is_empty() => {
+            if let Err(error) = env.remove_dir_all(path) {
+                log::warn!(
+                    "worktree: failed to remove empty directory {}: {error:#}",
+                    path.display()
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            log::warn!(
+                "worktree: cannot inspect directory {} before removal: {error:#}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let env = active_git_env().map_err(io_other)?;
+    if env.metadata(path).is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("not found: {}", path.display()),
+        ));
+    }
+    env.read_file(path)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, format!("{error:#}")))
+}
+
+/// Surface a missing git binding as an I/O error (the callers of the byte
+/// helpers are `std::io::Result` shaped).
+fn io_other(error: anyhow::Error) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Other, format!("{error:#}"))
+}
+
+pub(crate) fn write_bytes(path: &Path, data: &[u8]) -> Result<()> {
+    let env = active_git_env()?;
+    if let Some(parent) = path.parent() {
+        env.create_dir_all(parent)?;
+    }
+    env.write_file(path, data)
+        .with_context(|| format!("cannot write {}", path.display()))
+}
 
 const DISABLED_HOOKS_PATH: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
@@ -44,28 +194,31 @@ pub(crate) enum GitOperation {
     WorkingTree,
 }
 
-pub(crate) fn git_output<I, S>(cwd: &Path, operation: GitOperation, args: I) -> Result<Output>
+pub(crate) fn git_output<I, S>(cwd: &Path, operation: GitOperation, args: I) -> Result<ExecOutput>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut command = base_command(cwd);
+    let mut argv = git_argv();
     if operation == GitOperation::WorkingTree {
         for filter in configured_filters(cwd)? {
-            command
-                .arg("-c")
-                .arg(format!("filter.{filter}.process="))
-                .arg("-c")
-                .arg(format!("filter.{filter}.clean="))
-                .arg("-c")
-                .arg(format!("filter.{filter}.smudge="))
-                .arg("-c")
-                .arg(format!("filter.{filter}.required=false"));
+            argv.push("-c".to_string());
+            argv.push(format!("filter.{filter}.process="));
+            argv.push("-c".to_string());
+            argv.push(format!("filter.{filter}.clean="));
+            argv.push("-c".to_string());
+            argv.push(format!("filter.{filter}.smudge="));
+            argv.push("-c".to_string());
+            argv.push(format!("filter.{filter}.required=false"));
         }
     }
-    let output = command
-        .args(args)
-        .output()
+    argv.extend(
+        args.into_iter()
+            .map(|a| a.as_ref().to_string_lossy().into_owned()),
+    );
+    // 宿主档位由入口显式绑定 host_env；沙箱档位由 `with_git_env` 绑到会话环境。
+    let output = active_git_env()?
+        .exec(&argv, git_options(cwd))
         .context("failed to start git (is git installed?)")?;
     ensure_success(&output)?;
     Ok(output)
@@ -88,10 +241,7 @@ where
     S: AsRef<OsStr>,
 {
     let output = git_output(cwd, GitOperation::Metadata, args)?;
-    let bytes = output
-        .stdout
-        .strip_suffix(b"\n")
-        .unwrap_or(&output.stdout);
+    let bytes = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
     #[cfg(windows)]
     let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
     path_from_bytes(bytes)
@@ -118,7 +268,7 @@ pub(crate) fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
 pub(crate) fn repository_root(cwd: &Path) -> Result<PathBuf> {
     let raw = git_path(cwd, ["rev-parse", "--show-toplevel"])
         .with_context(|| format!("{} is not inside a git repository", cwd.display()))?;
-    std::fs::canonicalize(&raw)
+    canonicalize_path(&raw)
         .with_context(|| format!("cannot resolve repository root {}", raw.display()))
 }
 
@@ -161,51 +311,56 @@ pub(crate) fn resolve_git_path(cwd: &Path, argument: &str) -> Result<PathBuf> {
             }
         }
     };
-    std::fs::canonicalize(&raw)
-        .with_context(|| format!("cannot resolve git path {}", raw.display()))
+    canonicalize_path(&raw).with_context(|| format!("cannot resolve git path {}", raw.display()))
 }
 
-fn base_command(cwd: &Path) -> Command {
-    let mut command = Command::new("git");
+/// git 加固参数：禁止仓库配置执行用户代码（hooks / fsmonitor / attributes / filters）。
+fn git_argv() -> Vec<String> {
+    vec![
+        "git".to_string(),
+        "-c".to_string(),
+        format!("core.hooksPath={DISABLED_HOOKS_PATH}"),
+        "-c".to_string(),
+        "core.fsmonitor=".to_string(),
+        "-c".to_string(),
+        "attr.tree=".to_string(),
+        "-c".to_string(),
+        "core.attributesFile=".to_string(),
+    ]
+}
+
+/// 每次 git 调用都清掉会改写仓库选择的环境变量，并且不提示凭证、不 smudge LFS。
+fn git_options(cwd: &Path) -> ExecOptions {
+    let mut opts = ExecOptions::new()
+        .with_cwd(cwd)
+        .with_env("GIT_LFS_SKIP_SMUDGE", "1")
+        .with_env("GIT_TERMINAL_PROMPT", "0");
     for name in SCRUBBED_ENV {
-        command.env_remove(name);
+        opts = opts.without_env(*name);
     }
-    command
-        .current_dir(cwd)
-        .arg("-c")
-        .arg("core.hooksPath=".to_owned() + DISABLED_HOOKS_PATH)
-        .arg("-c")
-        .arg("core.fsmonitor=")
-        .arg("-c")
-        .arg("attr.tree=")
-        .arg("-c")
-        .arg("core.attributesFile=")
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command
+    opts
 }
 
 /// Drivers that configure a content filter; creation must not run them.
 fn configured_filters(cwd: &Path) -> Result<Vec<String>> {
-    let output = base_command(cwd)
-        .args([
+    let mut argv = git_argv();
+    argv.extend(
+        [
             "config",
             "--null",
             "--name-only",
             "--get-regexp",
             "^filter\\.",
-        ])
-        .output()
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    let output = active_git_env()?
+        .exec(&argv, git_options(cwd))
         .context("failed to inspect git filter configuration")?;
-    if !output.status.success() {
+    if output.status != 0 {
         // Exit code 1 means "no matching config", which is the common case.
-        if output.status.code() == Some(1) {
+        if output.status == 1 {
             return Ok(Vec::new());
         }
         ensure_success(&output)?;
@@ -230,8 +385,8 @@ fn configured_filters(cwd: &Path) -> Result<Vec<String>> {
     Ok(drivers)
 }
 
-fn ensure_success(output: &Output) -> Result<()> {
-    if output.status.success() {
+fn ensure_success(output: &ExecOutput) -> Result<()> {
+    if output.status == 0 {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -258,4 +413,42 @@ pub(crate) fn simplify_path(path: &Path) -> PathBuf {
 #[cfg(not(windows))]
 pub(crate) fn simplify_path(path: &Path) -> PathBuf {
     path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worktree::test_support::init_repo;
+
+    /// 没有绑定就没有 git：入口必须显式 `with_git_env`，不能静默回落宿主。
+    #[test]
+    fn unbound_git_env_is_an_error() {
+        let error = match active_git_env() {
+            Ok(_) => panic!("unbound git env must fail"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("绑定的执行环境"), "{error:#}");
+        assert!(git_on_host().is_err());
+    }
+
+    /// 显式绑定宿主后 git 正常跑，并且绑定只在作用域内有效。
+    #[test]
+    fn explicit_host_binding_runs_git_and_is_scoped() {
+        let (_temp, repo) = init_repo();
+        let host = crate::env::host_env();
+        with_git_env(host.clone(), || {
+            assert!(git_on_host().unwrap());
+            let root = repository_root(&repo).unwrap();
+            assert_eq!(root, canonicalize_path(&repo).unwrap());
+            assert!(path_is_dir(&root).unwrap());
+            assert!(path_is_file(&root.join("README.md")).unwrap());
+            // Nested bindings restore the outer one instead of clearing it.
+            with_git_env(host.clone(), || assert!(git_on_host().unwrap()));
+            assert!(git_on_host().unwrap());
+        });
+        assert!(
+            git_on_host().is_err(),
+            "binding must not leak out of its scope"
+        );
+    }
 }

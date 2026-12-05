@@ -24,7 +24,7 @@ fn family_doc() -> String {
 pub fn register(reg: &ToolRegistry, store: Arc<ConversationStore>) {
     let search_store = store.clone();
     let search_handler: ToolHandler =
-        Arc::new(move |args: Value| -> Result<String> { search_store.dispatch_search_tool(&args) });
+        Arc::new(move |_ctx, args: Value| -> Result<String> { search_store.dispatch_search_tool(&args) });
     reg.register(
         ToolEntry::new(
             "session_search",
@@ -75,7 +75,7 @@ pub fn register(reg: &ToolRegistry, store: Arc<ConversationStore>) {
     );
 
     let read_handler: ToolHandler =
-        Arc::new(move |args: Value| -> Result<String> { store.dispatch_read_tool(&args) });
+        Arc::new(move |_ctx, args: Value| -> Result<String> { store.dispatch_read_tool(&args) });
     reg.register(
         ToolEntry::new(
             "session_read",

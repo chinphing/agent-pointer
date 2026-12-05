@@ -6,6 +6,10 @@ Only the subset the agent loop actually reads is implemented: an SSE body of
 ``data: [DONE]``. Every request body is appended to ``MOCK_LOG`` (one JSON
 object per line) so the caller can assert on the advertised ``tools`` list.
 
+``GET /health`` answers ``200 ok`` once the handler loop is serving; any other
+GET path is a 404. Callers poll it instead of probing the TCP port, because a
+listening socket accepts connections before the server can answer anything.
+
 Environment:
   MOCK_MODE   text_only | tool_then_text | tool_forever | sleep_tool |
               exec_sleep_tool | fork_sleep_tool |
@@ -13,16 +17,23 @@ Environment:
               (default: tool_then_text)
   MOCK_LOG    file to append one JSON line per received request (optional)
   MOCK_PORT   listen port (default: 8731)
+  MOCK_STARTUP_DELAY_MS
+              test hook: bind/listen, then stall this many ms before accepting
+              any connection. Models a slow-booting provider so a readiness
+              check can be proven to wait for /health instead of the socket.
+              (default: 0, no delay)
 """
 
 import json
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODE = os.environ.get("MOCK_MODE", "tool_then_text")
 LOG = os.environ.get("MOCK_LOG", "")
 PORT = int(os.environ.get("MOCK_PORT", "8731"))
+STARTUP_DELAY_MS = int(os.environ.get("MOCK_STARTUP_DELAY_MS", "0"))
 
 _lock = threading.Lock()
 _count = 0
@@ -131,6 +142,23 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # keep stderr quiet
         pass
 
+    def do_GET(self):
+        # Readiness probe. A 200 here is the first point at which the agent's
+        # real POST can be served, so callers gate on it instead of on the
+        # socket being connectable.
+        if self.path.split("?", 1)[0].rstrip("/") == "/health":
+            body = b"ok\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_POST(self):
         global _count
         length = int(self.headers.get("Content-Length") or 0)
@@ -212,7 +240,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    # Bind + listen happen in the constructor, so the port is already
+    # connectable here; the optional stall is what makes that gap observable.
+    if STARTUP_DELAY_MS > 0:
+        time.sleep(STARTUP_DELAY_MS / 1000.0)
+    server.serve_forever()
 
 
 if __name__ == "__main__":

@@ -1,9 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
-vi.mock('./runtime', () => ({
-  isTauriRuntime: vi.fn(() => false)
-}))
 import { i18n } from '../i18n'
 import {
   DEFAULT_BRAND_ICON,
@@ -11,12 +8,10 @@ import {
   resolveBrandIcon,
   resolveBrandName,
   resolveComposerPlaceholder,
-  resolveDesktopSnapshotEnabled,
   resolveTurnElapsedPrefix,
   resolveWelcomeTip
 } from './webBranding'
 import { formatTurnElapsed } from './turnElapsed'
-import { isTauriRuntime } from './runtime'
 
 beforeAll(() => {
   i18n.global.locale.value = 'zh-CN'
@@ -43,9 +38,7 @@ afterEach(() => {
   clearMeta('pointer-turn-elapsed-done')
   clearMeta('pointer-brand-name')
   clearMeta('pointer-brand-icon')
-  clearMeta('pointer-desktop-snapshot')
   clearMeta('pointer-composer-placeholder')
-  vi.mocked(isTauriRuntime).mockReturnValue(false)
   vi.unstubAllEnvs()
   i18n.global.locale.value = 'zh-CN'
 })
@@ -110,19 +103,10 @@ describe('formatTurnElapsed branding', () => {
   })
 })
 
-describe('web branding name / icons / snapshot', () => {
+describe('web branding name / icons', () => {
   it('defaults brand name and icon', () => {
     expect(resolveBrandName()).toBe(DEFAULT_BRAND_NAME)
     expect(resolveBrandIcon()).toBe(DEFAULT_BRAND_ICON)
-  })
-
-  it('hides desktop snapshot when unset', () => {
-    expect(resolveDesktopSnapshotEnabled()).toBe(false)
-  })
-
-  it('shows desktop snapshot when meta is 1', () => {
-    setMeta('pointer-desktop-snapshot', '1')
-    expect(resolveDesktopSnapshotEnabled()).toBe(true)
   })
 
   it('reads brand name and icon from meta', () => {
@@ -130,17 +114,5 @@ describe('web branding name / icons / snapshot', () => {
     setMeta('pointer-brand-icon', '/branding/logo.png')
     expect(resolveBrandName()).toBe('财务助手')
     expect(resolveBrandIcon()).toBe('/branding/logo.png')
-  })
-
-  it('hides desktop snapshot when meta is 0', () => {
-    setMeta('pointer-desktop-snapshot', '0')
-    expect(resolveDesktopSnapshotEnabled()).toBe(false)
-  })
-
-  it('hides desktop snapshot in the desktop app even when enabled', () => {
-    vi.mocked(isTauriRuntime).mockReturnValue(true)
-    vi.stubEnv('VITE_DESKTOP_SNAPSHOT_ENABLED', '1')
-    setMeta('pointer-desktop-snapshot', '1')
-    expect(resolveDesktopSnapshotEnabled()).toBe(false)
   })
 })

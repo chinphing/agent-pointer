@@ -6,24 +6,27 @@ Almost every switch in Pointer lives in **Settings**. There are three ways in:
 
 | What you want to change | Where to go |
 | --- | --- |
-| Skills / scheduled tasks / connections | Click the matching entry directly in the sidebar workbench |
-| Agents (tiers, personalization) | The gear at the top right of the tier popover in the composer |
-| Full settings (12 sections) | The **Account** menu at the bottom left → **Settings** (admin account) |
+| Skills / scheduled tasks | Sidebar workbench (any signed-in user) |
+| Connections | Sidebar **Connections** (platform admin only) |
+| Agents (tiers, personalization) | Composer tier-popover gear (falls back to Preferences without admin) |
+| Full settings | **Account** → **Settings** (**any signed-in user**; admins see system sections) |
 
-The left sidebar splits the 12 sections into three groups, and three of them only appear once a condition is met:
+Sidebar **layout stays mostly the same**; visibility is role-gated:
 
 ```
 Settings
-├─ Agents · Models · System                          ← the everyday ones
-├─ Automation · Connections · Skills · Plugins · MCP ← integrations and extensions
-└─ Debug* · Cloud host* · Usage · About              ← * only appear once the condition is met
+├─ Agents · Models · System                          ← platform admin (shared)
+├─ Preferences* · Automation · Connections* · Skills · Plugins · MCP
+└─ Debug* · Usage · About                            ← * Connections/Debug: admin only
 ```
+
+Two storage layers: `share_settings.json` (shared; admin-maintained, includes API keys) and per-user `user_settings` (personal prefs; debug + terminal env are privileged user fields, admin-only for own file).
 
 ## The 12 sections at a glance
 
 | Section | Sidebar description | What it manages |
 | --- | --- | --- |
-| **Agents** | Tiers and behavior | Which tier each of the three scenes uses, media understanding tiers, web search tiers, personalization rules |
+| **Agents** | Tiers, personalization, and behavior | Personalization rules (top of page), which tier each of the three scenes uses, media understanding tiers, web search tiers |
 | **Models** | Providers and tier mapping | Platform services and custom services, parameters and capabilities. See [Configuring model services](model-providers.md) |
 | **System** | UI, desktop, and runtime | Display, notifications, desktop automation, media generation, runtime, execution, tool permissions |
 | **Automation** | Schedules and webhooks | The scheduled task list and creation; webhook sources. See [scheduled-tasks.md](scheduled-tasks.md) |
@@ -42,8 +45,8 @@ Not everyone has every section — if you cannot see one it is not broken, it ju
 
 | Section / button | Appears when |
 | --- | --- |
-| **Debug** | Platform admin, **or** a standalone deployment |
-| **Cloud host** | **Desktop**, and **not** a standalone deployment |
+| **Agents / Models / System / Connections / Debug** | Admin. **Local admin**: desktop shell is always local admin, or `[auth] admins` allowlist hit, or standalone local operator. **Platform admin**: session ticket only. The two are independent and may both hold. SSO members stay ordinary members on server and Web |
+| **Preferences** | Any signed-in user (language, theme, nickname, completion sound) |
 | **About → "Check for updates"** | **Desktop** on a **managed** build; other builds only show the version number |
 
 The web build is missing one more thing: **webhook triggers** only appear on the server / web, and the desktop's **Automation** does not have them (see [scheduled-tasks.md](scheduled-tasks.md)).
@@ -75,11 +78,11 @@ Seven blocks, all on one page you scroll down:
 
 | Block | What is in it |
 | --- | --- |
-| **Display** | Interface language (System / Chinese / English); tool call display: show sidecar tool calls, show non-sidecar tool calls, show tool call cards, show tool call results; agent output: show reasoning, show task board, show sub-agent frames, show child task boards; execution: collapse to status bar while running, collapse process by default |
+| **Display** | Interface language (System / Chinese / English); tool call display: show sidecar tool calls, show non-sidecar tool calls, show tool call cards, show tool call results; agent output: show reasoning, show task board, show sub-agent frames, show child task boards; execution: collapse process by default, show turn file changes (on by default) |
 | **Notifications** | Play sound on finish (a short chime when a chat turn ends) |
 | **Desktop automation** | Human-like mouse (curved path with micro-jitter; off is straight uniform motion), follow active display (primary by default, follows the display the window is on after opening apps) |
 | **Media generation** | Pick a model for image generation and one for video generation; the default entry shows "Platform default ({model})", and a changed one is marked "Overridden" |
-| **Runtime** | **Media understanding**: whether ffmpeg is ready; click **Manage** for details, **Check again**, or **Ask assistant to install**; **Terminal environment**: `KEY→VALUE` overrides for the agent's terminal subprocesses |
+| **Runtime** | **Terminal environment**: `KEY→VALUE` overrides for the agent's terminal subprocesses |
 | **Execution** | Parallelism and limits, content limits, terminal timeouts — see the tables below |
 | **Tool permissions** | **Auto-run** (the AI runs tools straight away) or **Confirm sensitive actions** (ask you first for file, command and similar actions) |
 
@@ -161,10 +164,6 @@ Those three are required for a custom service; you cannot save if one is missing
 **"Provider not found; cancel and edit again"**
 
 The service was deleted while you were editing it. Cancel the dialog, refresh the list and edit it again.
-
-**"Not found" / "Not ready: missing components"**
-
-Media understanding under Runtime is not ready. Click **Manage** for details; you can **Check again**, or **Ask assistant to install** and let it install itself. **IM video and frame extraction depend on a local ffmpeg**; an individual video can still fail to extract frames because of its codec or a corrupt file, and that does not mean the install is broken.
 
 **"No overrides yet. Click Add to create one."**
 

@@ -44,7 +44,8 @@ describe('settings parallel preference round-trip', () => {
           maxConcurrentRuns: snapshot.maxConcurrentRuns
         },
         canEditPlatform: true,
-        isPlatformAdmin: true
+        isPlatformAdmin: true,
+        isLocalAdmin: true
       }
       return view
     })
@@ -75,7 +76,8 @@ describe('settings parallel preference round-trip', () => {
         platform: jsonClone(store.platformSettings),
         merged: { ...jsonClone(store.settings), ...snapshot },
         canEditPlatform: true,
-        isPlatformAdmin: true
+        isPlatformAdmin: true,
+        isLocalAdmin: true
       }
       return view
     })
@@ -120,7 +122,8 @@ describe('settings parallel preference round-trip', () => {
       platform: jsonClone(store.platformSettings),
       merged: { ...jsonClone(store.settings), ...snapshot },
       canEditPlatform: true,
-      isPlatformAdmin: true
+      isPlatformAdmin: true,
+      isLocalAdmin: true
     }))
 
     await store.saveUser({ theme: 'dark' })
@@ -150,7 +153,8 @@ describe('settings parallel preference round-trip', () => {
         platform: jsonClone(store.platformSettings),
         merged,
         canEditPlatform: true,
-        isPlatformAdmin: true
+        isPlatformAdmin: true,
+        isLocalAdmin: true
       }
       return view
     })

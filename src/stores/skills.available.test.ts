@@ -1,0 +1,114 @@
+// 设置页「可启用」区：勾选企业目录里还没下载的技能，必须落到
+// `agentSkillOverrides`（后端保存设置时据此触发按需下载）。
+import { createPinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { AvailableOrgSkill } from '../types/chat'
+
+const listSkills = vi.hoisted(() => vi.fn())
+const reloadSkillMeta = vi.hoisted(() => vi.fn())
+const listAvailableOrgSkills = vi.hoisted(() => vi.fn())
+const updateUserSettings = vi.hoisted(() => vi.fn())
+const ensureAgentsCatalog = vi.hoisted(() => vi.fn())
+
+vi.mock('../lib/theme', () => ({ applyTheme: vi.fn() }))
+vi.mock('../lib/api', () => ({
+  getSettings: vi.fn(),
+  updateUserSettings,
+  updatePlatformSettings: vi.fn(),
+  updateDebugSessionSettings: vi.fn(),
+  setApiKey: vi.fn(),
+  clearApiKey: vi.fn(),
+  testConnection: vi.fn(),
+  listSkills,
+  reloadSkillMeta,
+  importSkillZip: vi.fn(),
+  listAvailableOrgSkills
+}))
+vi.mock('../composables/useAgentUi', () => ({
+  agentsCache: { value: [] },
+  ensureAgentsCatalog
+}))
+
+import { useSettingsStore } from './settings'
+import { useSkillsStore } from './skills'
+
+function orgSkill(overrides: Partial<AvailableOrgSkill> = {}): AvailableOrgSkill {
+  return {
+    id: 'travel',
+    slug: 'travel',
+    name: 'travel',
+    description: '差旅费报销',
+    library: 'org',
+    version: '1.0.0',
+    sizeBytes: 2048,
+    enabled: false,
+    ...overrides
+  }
+}
+
+describe('skills store 可启用清单', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    ensureAgentsCatalog.mockResolvedValue(undefined)
+    listSkills.mockResolvedValue([])
+    reloadSkillMeta.mockResolvedValue([])
+    listAvailableOrgSkills.mockResolvedValue([orgSkill()])
+    updateUserSettings.mockImplementation(async (patch: Record<string, unknown>) => {
+      const settings = useSettingsStore()
+      return {
+        user: { ...JSON.parse(JSON.stringify(settings.userSettings)), ...patch },
+        platform: JSON.parse(JSON.stringify(settings.platformSettings)),
+        merged: JSON.parse(JSON.stringify(settings.settings)),
+        canEditPlatform: true,
+        isPlatformAdmin: true,
+        isLocalAdmin: true
+      }
+    })
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('勾选未下载的企业技能会写进 agentSkillOverrides', async () => {
+    vi.useFakeTimers()
+    const store = useSkillsStore()
+    await store.load()
+    expect(store.available).toHaveLength(1)
+
+    const item = store.available[0]
+    // 下载完成后它会离开「可启用」清单（进入注册表）。
+    listAvailableOrgSkills.mockResolvedValue([])
+    await store.setAvailableEnabled('general', item, true)
+
+    expect(updateUserSettings).toHaveBeenCalledTimes(1)
+    const saved = updateUserSettings.mock.calls[0][0] as {
+      agentSkillOverrides: Record<string, string[]>
+    }
+    expect(saved.agentSkillOverrides.general).toContain('travel')
+    // 后端下载是异步的：勾选后先给 loading，轮询到落盘再收掉。
+    expect(store.isDownloading('travel')).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(store.available).toHaveLength(0)
+    expect(store.isDownloading('travel')).toBe(false)
+  })
+
+  it('取消勾选会把它从 agentSkillOverrides 里去掉', async () => {
+    const store = useSkillsStore()
+    const settings = useSettingsStore()
+    // 已启用（并集里含 travel），但包还没落盘。
+    settings.userSettings.agentSkillOverrides = { general: ['travel'] }
+    listAvailableOrgSkills.mockResolvedValue([orgSkill({ enabled: true })])
+    await store.load()
+
+    await store.setAvailableEnabled('general', store.available[0], false)
+
+    const saved = updateUserSettings.mock.calls[0][0] as {
+      agentSkillOverrides: Record<string, string[]>
+    }
+    expect(saved.agentSkillOverrides.general ?? []).not.toContain('travel')
+    expect(store.isDownloading('travel')).toBe(false)
+  })
+})

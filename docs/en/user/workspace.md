@@ -69,7 +69,7 @@ In the selector you can pick "Local folder" (the desktop opens a folder picker) 
 
 > One gotcha: **clicking the already-selected project = deselect** (clears the workspace), not "re-select".
 
-"**Open workspace**" on the right of the header expands the right-hand panel (shown for desktop + admin account only).
+"**Open workspace**" on the right of the header expands the right-hand panel (**any signed-in user**; not limited to platform admin).
 
 ## Composer
 

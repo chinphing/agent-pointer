@@ -274,7 +274,7 @@ async fn ledger_page(
         Some(_) => store.sql("SELECT COUNT(*) FROM wallet_ledger WHERE user_id = ? AND kind = ?"),
         None => store.sql("SELECT COUNT(*) FROM wallet_ledger WHERE user_id = ?"),
     };
-    let mut count_query = sqlx::query::<sqlx::Any>(&count_sql).bind(user_id);
+    let mut count_query = sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(count_sql.as_str())).bind(user_id);
     if let Some(kind) = kind {
         count_query = count_query.bind(kind);
     }
@@ -299,7 +299,7 @@ async fn ledger_page(
               ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
         ),
     };
-    let mut page_query = sqlx::query::<sqlx::Any>(&page_sql).bind(user_id);
+    let mut page_query = sqlx::query::<sqlx::Any>(sqlx::AssertSqlSafe(page_sql.as_str())).bind(user_id);
     if let Some(kind) = kind {
         page_query = page_query.bind(kind);
     }

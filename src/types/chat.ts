@@ -284,18 +284,6 @@ export interface MediaModelOverrides {
   videoGeneration?: AgentModelRef
 }
 
-export type FfmpegToolStatus = 'ready' | 'not_found' | 'partial' | 'not_executable'
-
-export interface MediaDepsStatus {
-  /** True only when ffmpeg and ffprobe are found and respond to `-version`. */
-  ffmpegAvailable: boolean
-  status: FfmpegToolStatus
-  ffprobeAvailable: boolean
-  ffmpegPath?: string
-  ffprobePath?: string
-  detail?: string
-}
-
 /** Pending composer attachment (metadata + optional preview URL). */
 export interface ComposerAttachment extends MediaAttachment {
   previewUrl?: string
@@ -351,7 +339,7 @@ export interface ChatMessage {
   agentInstanceId?: string
   agentName?: string
   agentTrace?: AgentTrace[]
-  /** Annotated PNG path under app `computer-captures/` (lazy load on preview); persisted when the stream emits it. */
+  /** Capture key `data:captures/...` (older date/conversation/file keys still load). */
   computerRoundScreenRelPath?: string
   /** UI mount hints (e.g. TaskBoard anchor). */
   uiBindings?: MessageUiBindings
@@ -682,6 +670,11 @@ export interface UserSettings {
   mediaOss?: MediaOssConfig
   /** Collapse intermediate process entries by default; only show final output for completed turns. */
   collapseProcessByDefault?: boolean
+  /**
+   * Show the per-turn file-change summary under the chat turn (default true).
+   * Does not affect the workspace「变更文件」tab.
+   */
+  showTurnFileChanges?: boolean
   // --- Model-service config (user-owned; persisted in user_settings.json) ---
   providers?: ProviderConfig[]
   activeProviderId?: string
@@ -723,7 +716,7 @@ export interface UserSettings {
   debugDumpLlmPrompts?: boolean
   terminalEnvOverrides?: Record<string, string>
   debugMenusEnabled?: boolean
-  /** Write every desktop screenshot bundle to app data `computer-captures/` (debug). */
+  /** Save each desktop screenshot into the user data directory (debug). */
   debugSaveComputerCaptures?: boolean
   taskBoardShowChildBoards?: boolean
   userDynamicInjectEnabled?: boolean
@@ -889,7 +882,10 @@ export interface EffectiveSettingsView {
   platform: PlatformSettings
   merged: ModelSettings
   canEditPlatform: boolean
+  /** 平台管理员：只认平台身份（会话票），平台连接 / 分享面用它。 */
   isPlatformAdmin: boolean
+  /** 本地管理员：后端按入口判定（桌面壳恒真 / 名单 / standalone 运维会话）。 */
+  isLocalAdmin: boolean
 }
 
 export interface ModelSettings {
@@ -941,7 +937,7 @@ export interface ModelSettings {
   terminalEnvOverrides?: Record<string, string>
   /** Settings dialog debug sections toggle (independent of rawContentView / dump prompts) */
   debugMenusEnabled?: boolean
-  /** Write every desktop screenshot bundle to app data `computer-captures/` (debug). */
+  /** Save each desktop screenshot into the user data directory (debug). */
   debugSaveComputerCaptures?: boolean
   /** Debug: show child task boards under parent board panel. */
   taskBoardShowChildBoards?: boolean
@@ -994,6 +990,24 @@ export interface SkillDef {
   mutable?: boolean
   /** Set when the skill is provided by a plugin (P1). */
   pluginId?: string
+}
+
+/**
+ * 企业目录里「有、但本地还没下载」的平台技能（设置页「可启用」区）。
+ *
+ * `id` 与 `SkillDef.id` 同口径：勾选后写进 `agentSkillOverrides`，后端保存设置时
+ * 触发按需下载。
+ */
+export interface AvailableOrgSkill {
+  id: string
+  slug: string
+  name: string
+  description: string
+  library: string
+  version: string
+  sizeBytes: number
+  /** 该用户当前是否已启用：`true` 但不在技能列表里 = 正在下载。 */
+  enabled: boolean
 }
 
 export interface ExternalSkillSource {
@@ -1221,6 +1235,13 @@ export type StreamEvent =
     }
   | { kind: 'context_compressed'; conversationId: string; messageId: string; compression: ContextCompressionInfo }
   | { kind: 'tool_rounds_exhausted'; conversationId: string; maxRounds: number; message: string; willRetryAfterCompress: boolean }
+  /**
+   * Ephemeral run status for the live turn (e.g. environment-binding retry).
+   * `messageId` is empty because the status arrives before `message_start` — the
+   * line belongs to the conversation run state, never to a message row or history.
+   * Empty `text` clears it.
+   */
+  | { kind: 'run_status'; conversationId: string; messageId: string; text: string }
   /** Ephemeral UI only; not saved as a chat message or sent to the model. */
   | { kind: 'ui_toast'; conversationId: string; message: string; level: string }
   /** IM DM pairing code issued — UI may prompt approval (poll only while armed). */
@@ -1232,7 +1253,7 @@ export type StreamEvent =
       senderId: string
       issuedAt: number
     }
-  /** Annotated screen for one assistant message (path under computer-captures/). */
+  /** Annotated screen for one assistant message (`data:captures/...`). */
   | { kind: 'assistant_round_screen'; conversationId: string; messageId: string; annotatedRelPath: string }
   | { kind: 'task_board_updated'; conversationId: string; storeKey: string; anchorMessageId?: string; document: TaskBoardDocument }
   | { kind: 'skills_updated'; conversationId: string; importedIds: string[]; enabledIds?: string[] }
@@ -1319,4 +1340,28 @@ export interface TaskBoardDocument {
   item_milestones?: TaskBoardItem[]
   /** Legacy v3 alias of `global_milestones`. */
   board?: TaskBoardItem[]
+}
+
+
+/** Shared workspace chooser policy returned by WorkspaceService. */
+export interface WorkspacePolicy {
+  selectableRoots: string[]
+  canCreateDirectories: boolean
+  reservedNames: string[]
+}
+
+export interface WorkspaceChooserEntry {
+  name: string
+  path: string
+  isDir: boolean
+}
+
+export interface WorkspaceListResult {
+  parent: string
+  entries: WorkspaceChooserEntry[]
+}
+
+export interface WorkspaceSelectResult {
+  path: string
+  displayPath: string
 }

@@ -71,22 +71,20 @@ export function handleToolRoundsExhausted(_ctx: StreamHandlerContext, _e: ToolRo
 }
 
 export function handleWorkspaceUpdated(ctx: StreamHandlerContext, e: WorkspaceUpdated) {
-  const conv = ctx.conversations.value.find(c => c.id === e.conversationId)
-  if (conv) {
-    const shouldPersist = e.isEphemeralSandbox || !isImConversation(e.conversationId)
-    if (shouldPersist) {
-      conv.workspaceRoot = e.workspaceRoot
-      if (e.isEphemeralSandbox) {
-        conv.workspaceUserSet = false
-        conv.workspaceInheritDisabled = true
-      }
-      conv.updatedAt = Date.now()
-      ctx.markMetaDirty(e.conversationId)
-    }
-  }
+  // 临时工作区（本次回落到默认目录）不提示、也不改会话状态：
+  // 项目工作区是配置一次就固定的，没有「让用户去换一个」的动作可做；
+  // 而 `workspaceInheritDisabled` 一旦落库，会话会被永久标成「已清空工作区」，
+  // 界面上工作区一栏永远是空的。
   if (e.isEphemeralSandbox) {
-    ctx.showUiToast(t('chat.ephemeralWorkspaceToast'), 'warning')
+    return
   }
+  const conv = ctx.conversations.value.find(c => c.id === e.conversationId)
+  if (!conv || isImConversation(e.conversationId)) {
+    return
+  }
+  conv.workspaceRoot = e.workspaceRoot
+  conv.updatedAt = Date.now()
+  ctx.markMetaDirty(e.conversationId)
 }
 
 export function handleComputerMonitorPickRequired(
@@ -317,7 +315,7 @@ export function handleDone(ctx: StreamHandlerContext, e: Done) {
   const turnId = activeTurn?.turnId ?? null
 
   // Force-send / interrupt: cancelled run's Done can arrive after the next turn started.
-  if (convId && ctx.consumeStaleDoneAfterInterrupt(convId)) {
+  if (convId && ctx.consumeStaleDoneAfterInterrupt(convId, e.startedAtMs)) {
     console.info('[chat] ignore stale Done after interrupt', { conversationId: convId })
     return
   }

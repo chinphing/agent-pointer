@@ -253,6 +253,64 @@ mod tests {
     use crate::models::Role;
     use serde_json::json;
 
+    /// 附件落在 `storage_rel_path` 上（宿主绝对路径会被 `attachment_local_abs_path`
+    /// 拒绝转发），所以夹具要真的在 app data 里建出这份文件，并把当前用户树绑定出来。
+    struct AttachmentStore {
+        _app: tempfile::TempDir,
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _env: crate::env::EnvironmentGuard,
+        _user: crate::session_user_env::SessionUserIdGuard,
+        rel: String,
+    }
+
+    impl AttachmentStore {
+        fn new() -> Self {
+            let lock = crate::storage::test_app_data_dir_lock();
+            let app = tempfile::tempdir().expect("app data");
+            crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+            let uid = "delegation-test-user".to_string();
+            let home = app.path().join("users").join(crate::user_key::user_key(&uid));
+            std::fs::create_dir_all(&home).expect("user home");
+            let (env, user) = crate::test_support::bind_user_home(&uid, &home);
+            // 旧布局（非 v2）仍然可读：`{user}/{conv}/{file}`。
+            let rel = format!(
+                "{}/conv-delegation/book.xlsx",
+                crate::user_storage::user_storage_segment(&uid)
+            );
+            let path = crate::media::store::conversation_media_root()
+                .expect("media root")
+                .join(&rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("media dir");
+            std::fs::write(&path, b"xlsx").expect("write media");
+            Self {
+                _app: app,
+                _lock: lock,
+                _env: env,
+                _user: user,
+                rel,
+            }
+        }
+
+        fn local_abs_path(&self) -> String {
+            // actor 显式给出（夹具绑定的是这个 uid），不再依赖线程身份。
+            crate::media::store::media_abs_path(Some("delegation-test-user"), &self.rel)
+                .expect("media abs path")
+                .display()
+                .to_string()
+        }
+
+        fn message(&self, id: &str) -> ChatMessage {
+            let mut msg = user_with_attachment(id, "book.xlsx", "");
+            let att = msg.attachments.as_mut().expect("attachments").remove(0);
+            msg.attachments = Some(vec![MediaAttachment {
+                storage_rel_path: Some(self.rel.clone()),
+                local_abs_path: None,
+                ..att
+            }]);
+            msg
+        }
+    }
+
     fn user_with_attachment(id: &str, file: &str, local: &str) -> ChatMessage {
         ChatMessage {
             turn_elapsed_ms: None,
@@ -322,7 +380,8 @@ mod tests {
 
     #[test]
     fn resolve_by_id_from_history() {
-        let hist = vec![user_with_attachment("att_x", "book.xlsx", "/tmp/book.xlsx")];
+        let store = AttachmentStore::new();
+        let hist = vec![store.message("att_x")];
         let resolved = resolve_attachment_specs(
             "conv",
             Some(&hist),
@@ -337,20 +396,24 @@ mod tests {
 
     #[test]
     fn merge_skips_duplicate_local_path() {
-        let att = user_with_attachment("att_x", "book.xlsx", "/tmp/book.xlsx")
+        let store = AttachmentStore::new();
+        let att = store
+            .message("att_x")
             .attachments
             .unwrap()
             .into_iter()
             .next()
             .unwrap();
-        let ctx = "Lead context:\nlocalPath: /tmp/book.xlsx";
-        let merged = merge_attachments_into_context(ctx, std::slice::from_ref(&att));
+        let ctx = format!("Lead context:\nlocalPath: {}", store.local_abs_path());
+        let merged = merge_attachments_into_context(&ctx, std::slice::from_ref(&att));
         assert_eq!(merged.trim(), ctx.trim());
     }
 
     #[test]
     fn merge_appends_delegation_block() {
-        let att = user_with_attachment("att_x", "book.xlsx", "/tmp/book.xlsx")
+        let store = AttachmentStore::new();
+        let att = store
+            .message("att_x")
             .attachments
             .unwrap()
             .into_iter()
@@ -361,6 +424,11 @@ mod tests {
         assert!(merged.contains(DELEGATION_ATTACHMENTS_HEADER));
         assert!(merged.contains("global_milestones"));
         assert!(merged.contains("book.xlsx"));
-        assert!(merged.contains("/tmp/book.xlsx"));
+        // 宿主绝对路径不进委派上下文：模型拿到的是 `pointer-media://` 引用。
+        assert!(
+            merged.contains(MEDIA_URI_SCHEME),
+            "expected a media ref, got:\n{merged}"
+        );
+        assert!(!merged.contains(&store.local_abs_path()), "{merged}");
     }
 }

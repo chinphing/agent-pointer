@@ -6,6 +6,7 @@
 
 1. **工具结果与 UI 拆开**：`file_edit` / `file_write` 的 tool result **不含** `diff_lines`（`path` / `success` / `stats`；edit 另有 `replaced`，write 另有 `bytesWritten` / `created`）。工具行片段 Diff 由前端用参数里的 `oldString`/`newString` 现算；整文件净 diff 由 turn baseline 懒算。
 2. **轮次基线**：同一会话**主 Agent 用户轮次**内，某路径**第一次** `file_edit` / `file_write` 前，把当时全文（新建则为空）写入应用数据目录。
+   - 本轮净 diff 只比「轮初 ↔ 轮末」，同轮中间步骤忽略。先新建再编辑 → 空基线对照最终全文（整文件新增），这是预期行为。
    - `turn_id` 必须是 lead 用户消息 id；子 Agent 的 host stub / scoped 用户行**不能**当作锚点（否则会出现「未找到本轮修改前快照」）。
    - 子 Agent 内的 `file_edit` / `file_write` 同样走 registry 的 `TurnBaselineGuard`，与主 Agent 共用上述 `turn_id`。
 3. **对话页脚**：每一轮结尾列出该轮改过的文件（含 scoped 子 Agent）。
@@ -21,7 +22,11 @@
 
 ## 存储
 
-`{app_data}/turn-baselines/{conversation_id}/{turn_id}/{sha256(path)}.txt`
+本地档位：`{app_data}/turn-baselines/{conversation_id}/{turn_id}/{sha256(path)}.txt`
+
+沙箱档位：该环境数据根下的 `/data/turn-baselines/{conversation_id}/{turn_id}/{sha256(path)}.txt`
+
+读写都走当前执行环境。沙箱会话的环境还没缓存时直接报错，不把全文写进本机应用数据目录，也不读宿主上的 data 卷挂载。Web 和 Client 共用这组函数。
 
 - `turn_id` = 该轮 lead 用户消息 id（与 task board main-turn 锚点一致；`latest_real_user_message_id` 会跳过 scoped / 合成用户行）
 - 单文件上限 5MB；超限跳过并打 warn
@@ -79,7 +84,7 @@
 
 ## 跨端
 
-桌面与 Web 共用同一 core 逻辑与 API；两端都需能访问会话工作区磁盘路径。
+桌面与 Web 共用 `turn_file_diff`、基线写入和页脚列表。本地档位的快照在应用数据目录，沙箱档位的快照在该环境的 `/data/turn-baselines`。相对路径拼调用方传来的项目目录。会话环境还没缓存时直接报错。两端入口只传会话、项目目录和文件路径。
 
 ## 已知问题（先不做）
 

@@ -86,6 +86,7 @@ import { type TurnExpandUiState } from '../../lib/turnExpandState'
 import { createTurnExpandSession } from '../../lib/turnExpandSession'
 import {
   activeTurnStartedAt,
+  ensureActiveTurnTiming,
   formatTurnElapsed,
   resolveTurnElapsedMs,
   turnMessageCreatedAtSpan
@@ -662,6 +663,7 @@ onMounted(() => {
     stampVisibleUserMessagesViewed()
     maybeTrimConversationHistory()
   }, TRIM_HISTORY_TICK_MS)
+  document.addEventListener('visibilitychange', onElapsedVisibilityChange)
 })
 
 onBeforeUnmount(() => {
@@ -1889,13 +1891,37 @@ watch(hasActiveConversationTurn, active => {
     clearInterval(elapsedTicker)
     elapsedTicker = null
   }
+  // Collapse chip may render before store reconcile re-arms memory timing
+  // (refresh / SSE). Seed from the active turn's user createdAt so the 1s
+  // ticker has a real startedAt instead of a static createdAt span.
+  if (active) {
+    const conversationId = chat.currentId?.trim()
+    if (conversationId) {
+      const turn = conversationTurns.value.find(item => item.state === 'active')
+      if (turn) {
+        const { userCreatedAt } = turnMessageCreatedAtSpan(pageWindowMessages.value, turn.id)
+        if (userCreatedAt != null) {
+          ensureActiveTurnTiming(conversationId, turn.id, userCreatedAt)
+        }
+      }
+    }
+  }
 }, { immediate: true })
+
+function onElapsedVisibilityChange() {
+  if (document.visibilityState !== 'visible') return
+  // Browsers throttle background timers; catch up the chip when the tab returns.
+  if (hasActiveConversationTurn.value) {
+    nowTick.value = Date.now()
+  }
+}
 
 function stopElapsedTicker() {
   if (elapsedTicker != null) {
     clearInterval(elapsedTicker)
     elapsedTicker = null
   }
+  document.removeEventListener('visibilitychange', onElapsedVisibilityChange)
 }
 
 function turnIsExpanded(turnId: string): boolean {
@@ -2209,9 +2235,15 @@ function turnElapsedLabel(turnId: string): string {
     return formatTurnElapsed(Math.max(0, nowTick.value - startedAt), 'active')
   }
   const turn = conversationTurns.value.find(item => item.id === turnId)
-  const phase = turn?.state === 'active' ? 'active' : 'done'
   const { userCreatedAt, lastMessageCreatedAt, recordedTurnElapsedMs } =
     turnMessageCreatedAtSpan(pageWindowMessages.value, turnId)
+  // Web refresh / SSE restore often leaves the turn `active` with a collapse
+  // chip but no in-memory start (recordTurnStart only runs on dispatch). Fall
+  // back to ticking from the user message createdAt so the label still moves.
+  if (turn?.state === 'active' && userCreatedAt != null) {
+    return formatTurnElapsed(Math.max(0, nowTick.value - userCreatedAt), 'active')
+  }
+  const phase = turn?.state === 'active' ? 'active' : 'done'
   return formatTurnElapsed(
     resolveTurnElapsedMs({
       conversationId,
@@ -2442,7 +2474,9 @@ function rowMemoDeps(row: {
     showElapsed,
     // Only read the 1 Hz clock when the chip is actually on screen.
     elapsedLabel: showElapsed ? turnElapsedLabel(turn.id) : '',
-    files: turnFileChanges.value.get(turn.id) ?? null,
+    files: settings.userSettings.showTurnFileChanges !== false
+      ? (turnFileChanges.value.get(turn.id) ?? null)
+      : null,
     changeSummaryExpanded: changeSummaryExpanded(turn.id),
     spawnPlan: turnSpawnPlans.value.get(turn.id) ?? null,
     searchMatchIds: props.searchMatchIds,
@@ -2828,7 +2862,7 @@ function entrySpacing(
           </div>
         </template>
         <div
-          v-if="turnFileChanges?.get(row.turn.id)?.length"
+          v-if="settings.userSettings.showTurnFileChanges !== false && turnFileChanges?.get(row.turn.id)?.length"
           class="mt-1.5 min-w-0 max-w-full px-3"
         >
           <ChangeSummary

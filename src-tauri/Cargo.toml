@@ -19,7 +19,8 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["protocol-asset", "tray-icon", "image-png"] }
 tauri-plugin-shell = "2"
 tauri-plugin-dialog = "2"
-tauri-plugin-updater = "2"
+# 2.14.1 起 Windows 侧 zip 依赖升到 9，低于此版本会拉回存在解压逃逸漏洞的 zip 4。
+tauri-plugin-updater = "2.14.1"
 pointer-core = { path = "../crates/pointer-core" }
 pointer-channels = { path = "../crates/pointer-channels" }
 serde = { version = "1", features = ["derive"] }

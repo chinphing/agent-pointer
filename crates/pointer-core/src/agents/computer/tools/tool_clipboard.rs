@@ -1,14 +1,19 @@
 //! System clipboard plain text (PyProjects `clipboard.py` alignment).
 
 use super::args_util::require_non_empty_str;
+use crate::agents::computer::control::ComputerControl;
+use crate::agents::computer::ComputerState;
 use anyhow::{anyhow, Result};
 use log::{info, warn};
 use serde_json::Value;
+use std::sync::Arc;
 
 const CLIPBOARD_MAX_RETURN_CHARS: usize = 100_000;
 
 /// Clipboard tool: `read` / `write` (XML: **`clipboard.read`**, **`clipboard.write`**).
-pub struct ClipboardTool;
+pub struct ClipboardTool {
+    state: Arc<ComputerState>,
+}
 
 /// The reply `clipboard_write` sends back to the model.
 ///
@@ -25,9 +30,22 @@ fn write_reply(text: &str) -> String {
     )
 }
 
+/// 容器会话的剪贴板是容器内的 X 选择区，和宿主 Mac 的粘贴板是两套东西。
+///
+/// 所以这里**只有一条路**：按会话取 `Control`。容器会话拿到 `SandboxControl`
+/// （xclip），宿主会话拿到 `LocalControl`（`platform::clipboard`）；headless 等
+/// 没有桌面的沙箱档位直接报错——不回落宿主，读出的会是 Mac 上用户复制的内容。
 impl ClipboardTool {
-    pub fn new() -> Self {
-        Self
+    pub fn new(state: Arc<ComputerState>) -> Self {
+        Self { state }
+    }
+
+    fn control(&self, args: &Value) -> Result<Arc<dyn ComputerControl>> {
+        let id = args
+            .get("_conversation_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        crate::agents::computer::control::control_for_conversation(&self.state.control, id)
     }
 
     pub fn execute(&self, method: &str, args: &Value) -> Result<String> {
@@ -44,7 +62,7 @@ impl ClipboardTool {
 
     fn read_clipboard(&self, args: &Value) -> Result<String> {
         let goal = args["goal"].as_str().unwrap_or("").trim();
-        let text = clipboard_read_text()?;
+        let text = self.control(args)?.get_clipboard_text()?.unwrap_or_default();
         let (body, truncated) = truncate_clipboard_reply(&text);
         let note = if truncated {
             " (truncated in reply)"
@@ -73,7 +91,7 @@ impl ClipboardTool {
             .get("text")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("Missing 'text' in tool_args for write_clipboard"))?;
-        clipboard_write_text(text)?;
+        self.control(args)?.set_clipboard_text(text)?;
         info!(
             "clipboard write_clipboard: goal_len={} chars_written={}",
             goal.chars().count(),
@@ -81,18 +99,6 @@ impl ClipboardTool {
         );
         Ok(write_reply(text))
     }
-}
-
-/// Read the system clipboard as plain text.
-///
-/// Goes through [`crate::platform::clipboard`], which owns the main-thread dispatch.
-fn clipboard_read_text() -> Result<String> {
-    crate::platform::clipboard::read_text()
-}
-
-/// Write plain text to the system clipboard.
-fn clipboard_write_text(text: &str) -> Result<()> {
-    crate::platform::clipboard::write_text(text)
 }
 
 /// Host verify shortcut — skip Verify LLM when the outcome is unambiguous.
@@ -163,15 +169,64 @@ fn truncate_clipboard_reply(text: &str) -> (&str, bool) {
     (&text[..end], true)
 }
 
-impl Default for ClipboardTool {
-    fn default() -> Self {
-        Self
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// 容器会话的剪贴板读写必须落在容器里，不能读写 Mac 的粘贴板。
+    #[test]
+    #[ignore = "需要本机 docker"]
+    fn container_clipboard_round_trips_inside_the_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::env::provider::ProviderConfig {
+            tier: Some(crate::env::provider::Tier::Desktop),
+            backend: Some(crate::env::provider::Backend::Docker),
+            admin_tier: Default::default(),
+            sandbox_url: None,
+            volume_host_path: None,
+            template: Some("pointer-sandbox-desktop:latest".to_string()),
+            admins: Vec::new(),
+            accounts: Default::default(),
+            tier_backends: Default::default(),
+            platform: true,
+        };
+        // 用户 id 每次唯一：容器名按用户派生（`pointer-sbx-u-{user_key}`），写死会让
+        // 并行跑的用例共用同一个容器，互相踩。
+        let user = crate::test_support::unique_test_user_id("clip-tool");
+        let _ = crate::env::session_env::resolve_session_env(
+            &cfg,
+            "it-clip-tool",
+            &user,
+            Some(dir.path()),
+        )
+        .expect("resolve")
+        .expect("容器环境");
+
+        let tool = ClipboardTool::new(std::sync::Arc::new(ComputerState::default_for_test()));
+        let text = "容器剪贴板 0700";
+        tool.execute(
+            "write",
+            &json!({"goal": "写入", "text": text, "_conversation_id": "it-clip-tool"}),
+        )
+        .expect("写容器剪贴板");
+
+        let reply = tool
+            .execute(
+                "read",
+                &json!({"goal": "读回", "_conversation_id": "it-clip-tool"}),
+            )
+            .expect("读容器剪贴板");
+        assert!(reply.contains(text), "读回来的不是刚写的内容：{reply}");
+
+        // 清理本用例自己的容器：名字按用户派生，写死会漏删（真实名字是
+        // `pointer-sbx-u-{user_key}`，不是会话名）。
+        let container =
+            crate::env::docker::DockerSpec::container_name_for_identity(&user, "it-clip-tool");
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "-f", container.as_str()])
+            .output();
+    }
 
     #[test]
     fn extract_read_body_non_empty() {

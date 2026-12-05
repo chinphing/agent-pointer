@@ -1,9 +1,11 @@
-use super::path::{path_display_abs, path_display_for_read_request, resolve_accessible_path};
+use super::path::{
+    path_display_abs, path_display_for_read_request, resolve_accessible_path,
+};
+use super::tool_env;
 use super::{json_u64_opt_keys, FileToolLimits};
 use crate::text_util::truncate_bytes;
 use anyhow::{anyhow, Result};
 use log::{info, warn};
-use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
@@ -62,6 +64,7 @@ fn read_line_capped<R: BufRead>(
 }
 
 fn file_read_one_json(
+    ctx: &crate::session_ctx::SessionCtx,
     root: &Path,
     path_str: &str,
     offset: usize,
@@ -69,23 +72,41 @@ fn file_read_one_json(
     max_bytes: usize,
     line_max_bytes: usize,
 ) -> serde_json::Value {
-    let full = match resolve_accessible_path(root, path_str) {
+    let full = match resolve_accessible_path(ctx, root, path_str) {
         Ok(p) => p,
         Err(e) => {
             return serde_json::json!({
-                "path": path_display_for_read_request(root, path_str),
+                "path": path_display_for_read_request(ctx, root, path_str),
                 "error": e.to_string(),
             });
         }
     };
-    let full_display = path_display_abs(&full);
-    if !full.is_file() {
-        return serde_json::json!({
-            "path": full_display,
-            "error": format!("不是文件: {}", full.display()),
-        });
+    let full_display = path_display_abs(ctx, &full);
+    let env = match tool_env(ctx, root) {
+        Ok(env) => env,
+        Err(error) => {
+            return serde_json::json!({
+                "path": full_display,
+                "error": format!("{error:#}"),
+            });
+        }
+    };
+    match env.metadata(&full) {
+        Ok(meta) if meta.is_file => {}
+        Ok(_) => {
+            return serde_json::json!({
+                "path": full_display,
+                "error": format!("不是文件: {}", full.display()),
+            });
+        }
+        Err(_) => {
+            return serde_json::json!({
+                "path": full_display,
+                "error": format!("不是文件: {}", full.display()),
+            });
+        }
     }
-    let file = match fs::File::open(&full) {
+    let file = match env.open_reader(&full) {
         Ok(f) => f,
         Err(e) => {
             return serde_json::json!({
@@ -195,11 +216,16 @@ fn resolve_file_read_path(args: &serde_json::Value) -> Result<String> {
 
 /// Core logic for `file_read` (one file per call). Tests use default caps.
 #[allow(dead_code)] // 仅 #[cfg(test)] 引用（cargo check 不编译 tests）
-pub(crate) fn execute_file_read(args: &serde_json::Value, root: &Path) -> Result<String> {
-    execute_file_read_with(args, root, &FileToolLimits::default())
+pub(crate) fn execute_file_read(
+    ctx: &crate::session_ctx::SessionCtx,
+    args: &serde_json::Value,
+    root: &Path,
+) -> Result<String> {
+    execute_file_read_with(ctx, args, root, &FileToolLimits::default())
 }
 
 pub(crate) fn execute_file_read_with(
+    ctx: &crate::session_ctx::SessionCtx,
     args: &serde_json::Value,
     root: &Path,
     limits: &FileToolLimits,
@@ -244,7 +270,15 @@ pub(crate) fn execute_file_read_with(
     }
     let max_bytes = requested_max.unwrap_or(ceiling).min(ceiling) as usize;
 
-    let v = file_read_one_json(root, &path, offset, limit, max_bytes, limits.line_max_bytes);
+    let v = file_read_one_json(
+        ctx,
+        root,
+        &path,
+        offset,
+        limit,
+        max_bytes,
+        limits.line_max_bytes,
+    );
     if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
         return Err(anyhow!("{err}"));
     }

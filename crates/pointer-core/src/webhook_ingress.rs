@@ -324,6 +324,7 @@ mod tests {
 
     #[test]
     fn append_mode_loads_history_and_new_text() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let s = store();
         let conv = "webhook:github:20260628";
         s.append_missing_messages(conv, &[ChatMessage::user_text("prior")])
@@ -346,6 +347,7 @@ mod tests {
 
     #[test]
     fn full_history_override_does_not_read_stored_transcript() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let s = store();
         let conv = "webhook:override";
         s.append_missing_messages(conv, &[ChatMessage::user_text("prior")])
@@ -378,6 +380,7 @@ mod tests {
 
     #[test]
     fn github_push_payload_falls_back_to_raw_json() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let raw = br#"{"ref":"refs/heads/main","repository":{"full_name":"org/repo"},"pusher":{"name":"alice"}}"#;
         let parsed = parse_webhook_body(raw, "github").unwrap();
         assert!(parsed.used_raw_body_fallback);
@@ -420,6 +423,7 @@ mod tests {
 
     #[test]
     fn text_with_attachments_metadata() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let raw = br#"{
             "text":"see file",
             "attachments":[{
@@ -444,6 +448,7 @@ mod tests {
 
     #[test]
     fn attachments_only_without_text() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let raw = br#"{
             "attachments":[{
                 "id":"a1",

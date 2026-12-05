@@ -67,6 +67,9 @@ const CANCEL_UNWIND_TIMEOUT: Duration = Duration::from_secs(8);
 /// After abort, wait this long for the runner task to drop its lane permit.
 const CANCEL_ABORT_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How often to sweep ghost lane holders / orphan queued rows while the process lives.
+const LANE_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Resolve dispatcher global cap from merged user settings (1..=64).
 pub fn resolve_max_concurrent_runs(settings: &crate::models::ModelSettings) -> usize {
     settings.max_concurrent_runs.clamp(1, 64) as usize
@@ -217,6 +220,73 @@ impl RunDispatcher {
             pending_runs,
             background_jobs,
         }
+    }
+
+    /// Free lane slots held by runs that are already terminal in the DB, and
+    /// cancel DB `queued` rows that have no in-memory cancel token / waiter
+    /// (orphans after a stuck abort or lost task).
+    pub fn reconcile_lane_occupancy(&self) {
+        let holders = self.inner.queue.active_run_ids();
+        for run_id in &holders {
+            let terminal = self
+                .inner
+                .state
+                .session_index
+                .runs_get(run_id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| crate::conversation_store::runs::is_terminal_status_str(&r.status));
+            if terminal {
+                log::warn!(
+                    "dispatch: reconcile force-releasing terminal run still holding lane run_id={run_id}"
+                );
+                self.inner.queue.force_release_run(run_id);
+                self.inner.cancels.lock().remove(run_id);
+            }
+        }
+
+        let live_cancels: std::collections::HashSet<String> =
+            self.inner.cancels.lock().keys().cloned().collect();
+        let queued = self
+            .inner
+            .state
+            .session_index
+            .runs_list_queued(128)
+            .unwrap_or_default();
+        for rec in queued {
+            if live_cancels.contains(&rec.run_id) {
+                continue;
+            }
+            // No in-memory runner / waiter for this queued row — mark cancelled
+            // so refresh UI does not treat it as live work.
+            log::warn!(
+                "dispatch: reconcile cancelling orphan queued run_id={} conversation_id={}",
+                rec.run_id,
+                rec.conversation_id
+            );
+            let _ = self.inner.state.session_index.runs_set_status(
+                &rec.run_id,
+                RunStatus::Cancelled,
+                Some("reconciled: orphan queued run with no live runner"),
+            );
+        }
+    }
+
+    /// Background sweep for ghost lane holders / orphan queued rows.
+    pub fn spawn_reconcile_loop(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(LANE_RECONCILE_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                this.reconcile_lane_occupancy();
+            }
+        });
+        log::info!(
+            "dispatch: lane reconcile loop started interval_secs={}",
+            LANE_RECONCILE_INTERVAL.as_secs()
+        );
     }
 
     /// Update global run concurrency cap (see [`RunQueue::set_max_concurrent`]).
@@ -394,6 +464,19 @@ impl RunDispatcher {
             });
         }
 
+        // Persist inbound messages at accept time (not only when the runner
+        // starts). Otherwise a queued follow-up is lost on refresh if the lane
+        // never frees and run_chat never runs.
+        if !req.messages.is_empty() {
+            if let Err(e) =
+                crate::conversation_session::append_missing(&conversation_id, &req.messages)
+            {
+                log::warn!(
+                    "dispatch: persist messages at accept failed conversation_id={conversation_id} run_id={run_id}: {e:#}"
+                );
+            }
+        }
+
         self.inner.events.emit(AgentEvent::RunQueued {
             run_id: run_id.clone(),
             seq: 0,
@@ -423,15 +506,24 @@ impl RunDispatcher {
         let conv_id_task = conversation_id.clone();
         let web_session_auth = req.web_session_auth.clone();
         let access_host = req.access_host.clone();
+        // Heap-pin each scope boundary so access_host → web_session →
+        // run_runner does not nest as one giant debug `poll` chain.
         let join = tokio::spawn(async move {
-            crate::access_host_scope::run_scoped(access_host, || async move {
-                crate::web_request_auth::run_with_optional_web_session(
-                    web_session_auth,
-                    || async move {
-                        this.run_runner(req, run_id_task, conv_id_task, cancel)
-                            .await
-                    },
-                )
+            Box::pin(async move {
+                crate::access_host_scope::run_scoped(access_host, || {
+                    Box::pin(async move {
+                        crate::web_request_auth::run_with_optional_web_session(
+                            web_session_auth,
+                            || {
+                                Box::pin(async move {
+                                    this.run_runner(req, run_id_task, conv_id_task, cancel)
+                                        .await
+                                })
+                            },
+                        )
+                        .await
+                    })
+                })
                 .await
             })
             .await;
@@ -578,7 +670,7 @@ impl RunDispatcher {
         // A panic anywhere in the agent loop must still produce a terminal status:
         // otherwise the run stays `running` forever and every waiter (UI stream, IM
         // reply, `wait()`) hangs with no error to show.
-        let run = run_chat(
+        let run = Box::pin(run_chat(
             tx,
             self.inner.state.clone(),
             conversation_id.clone(),
@@ -593,7 +685,7 @@ impl RunDispatcher {
             Some(req.trigger_source),
             im_auto_deliver,
             Some(run_id.clone()),
-        );
+        ));
         let result = match std::panic::AssertUnwindSafe(run).catch_unwind().await {
             Ok(result) => result,
             Err(payload) => {
@@ -869,16 +961,24 @@ impl RunDispatcher {
                 Ok(Err(e)) => log::info!(
                     "dispatch: stuck runner aborted run_id={run_id} conversation_id={conversation_id}: {e}"
                 ),
-                Err(_) => log::error!(
-                    "dispatch: runner still blocked after abort run_id={run_id} conversation_id={conversation_id}; session lane may stay occupied"
-                ),
+                Err(_) => {
+                    log::error!(
+                        "dispatch: runner still blocked after abort run_id={run_id} conversation_id={conversation_id}; force-releasing lane slots"
+                    );
+                    // Permit Drop may never run — free session/global slots so the
+                    // next send is not stuck behind a ghost active=1.
+                    self.inner.queue.force_release_run(run_id);
+                }
             }
         } else {
             log::warn!(
                 "dispatch: stuck run has no abort handle run_id={run_id} conversation_id={conversation_id}"
             );
+            self.inner.queue.force_release_run(run_id);
         }
         self.inner.state.cancels.lock().remove(conversation_id);
+        // Also drop per-run cancel registry entry (keyed by run_id).
+        self.inner.cancels.lock().remove(run_id);
         self.finalize_terminal(
             run_id,
             conversation_id,

@@ -8,7 +8,6 @@ use crate::chat_service::run_subagent_delegation::{
 };
 use crate::models::{StreamEvent, ToolCall};
 use crate::stream_broadcast::publish_stream;
-use crate::tools::file::ConversationWorkspaceGuard;
 use crate::tools::parallel::ParallelLimits;
 use crate::tools::terminal::InputClass;
 use crate::tools::terminal::{
@@ -28,6 +27,11 @@ use super::super::super::StreamTx;
 use super::super::types::ToolExecResult;
 
 fn resolve_terminal_session_workspace(conversation_id: &str, from_settings: String) -> String {
+    // headless/desktop：该会话已经建过沙箱 → 直接用沙箱工作区。
+    // 这里必须按 conversation_id 查，不能靠 thread-local（分派线程上可能已丢绑定）。
+    if let Some(env) = crate::env::session_env::env_for_conversation(conversation_id) {
+        return env.workspace_root().display().to_string();
+    }
     // Shared with file tools so both always agree on the directory.
     crate::workspace_resolve::resolve_tool_workspace(
         conversation_id,
@@ -177,6 +181,13 @@ struct BackgroundTerminalSpawn {
     args_value: serde_json::Value,
     session_workspace: String,
     session_user_id: String,
+    /// 派发线程上**已绑定**的会话环境快照。
+    ///
+    /// 后台 job 跑在独立 tokio 任务 + 阻塞线程上：回合快照（task-local）与线程局部
+    /// 都跟不过去。以前在阻塞线程里按会话缓存重建（`bind_cached_or_resolve`），
+    /// 缓存里可能已经是别的档位 / 已释放的容器，命令就跑在了错误的执行环境上。
+    /// 这里在 spawn 之前取一次，随闭包带过去，不再重建。
+    session: crate::env::SessionEnv,
     execution_scope: ToolExecutionScope,
     cancel: CancellationToken,
     host_trace_id: Option<String>,
@@ -296,9 +307,20 @@ async fn run_terminal_foreground(
     // 的任务里跑，future 可能已经被调度到别的 worker 线程，读 thread-local 会拿到
     // 空值或上一个回合的残留。取值后进闭包再落成 thread-local。
     let access_host_for_blocking = crate::access_host_scope::current();
+    // 会话 id 走 spawn_blocking 闭包，用于重放环境绑定（阻塞线程没有 tokio 局部）。
+    let conversation_id_for_blocking = conversation_id.to_string();
     let join = tokio::task::spawn_blocking(move || {
         let state = unsafe { &*(state_ptr as *const AppState) };
         let stream = unsafe { &*(stream_ptr as *const StreamTx) };
+        // 阻塞线程上没有 tokio 的线程局部：按会话缓存重放；没有缓存就按当前用户解析。
+        let _env_guard = match crate::env::session_env::bind_cached_or_resolve(
+            &conversation_id_for_blocking,
+            &session_user_id_for_blocking,
+            std::path::PathBuf::from(&session_work_dir_for_blocking),
+        ) {
+            Ok(guard) => guard,
+            Err(error) => return Err(error),
+        };
 
         let (prompt_tx, prompt_rx) = std::sync::mpsc::channel::<TerminalNeedsInputPrompt>();
         let (res_tx, res_rx) = std::sync::mpsc::channel::<TerminalInputResolution>();
@@ -318,7 +340,6 @@ async fn run_terminal_foreground(
                 );
             });
 
-            let _workspace_guard = ConversationWorkspaceGuard::enter(session_workspace.clone());
             let _work_dir_guard = crate::session_work_dir_env::SessionWorkDirGuard::enter(
                 session_work_dir_for_blocking.clone(),
             );
@@ -328,7 +349,12 @@ async fn run_terminal_foreground(
             let _access_host_guard = crate::access_host_env::AccessHostGuard::enter(
                 access_host_for_blocking.clone().unwrap_or_default(),
             );
+            // 阻塞线程上没有 tokio 线程局部：会话上下文在环境 / 身份都重放之后
+            // 构造一次，terminal 只认它（不再自己查线程绑定）。
+            let session_ctx =
+                crate::session_ctx::ctx_for_entry(std::path::Path::new(&session_workspace))?;
             run_terminal_command_streaming(
+                &session_ctx,
                 args_value,
                 session_workspace,
                 move |output| {
@@ -349,6 +375,7 @@ async fn run_terminal_foreground(
                     prompt_tx,
                     resolution_rx: res_rx,
                 }),
+                Some(session_user_id_for_blocking.as_str()),
             )
         })
         .map(|r| {
@@ -408,6 +435,10 @@ async fn run_terminal_background(
         .session_index
         .session_user_id(conversation_id)
         .unwrap_or_default();
+    // 会话环境在 spawn 之前取一次：派发点（`bind_dispatch_env`）已绑定，这里拿到的
+    // 就是这次调用该用的那一个。拿不到就报错——不按部署档位回落，也不在阻塞线程里
+    // 按缓存重建（缓存可能是别的档位 / 已释放的容器）。
+    let session = crate::env::require_session()?;
     let spawn = BackgroundTerminalSpawn {
         stream: stream.clone(),
         state: state_arc,
@@ -417,6 +448,7 @@ async fn run_terminal_background(
         args_value,
         session_workspace,
         session_user_id,
+        session,
         execution_scope,
         cancel: job_cancel,
         host_trace_id: trace_id,
@@ -425,9 +457,11 @@ async fn run_terminal_background(
     };
     let access_host = crate::access_host_scope::current();
     let job_id_for_task = job_id.clone();
-    tokio::spawn(crate::access_host_scope::run_scoped(access_host, move || {
-        run_background_terminal(job_id_for_task, spawn)
-    }));
+    let join = tokio::spawn(crate::access_host_scope::run_scoped(
+        access_host,
+        move || run_background_terminal(job_id_for_task, spawn),
+    ));
+    state.jobs.attach_abort(&job_id, join.abort_handle());
 
     let handle = background_job_handle_json(&job_id, JobStatus::Running, "terminal", None, None);
     // A large `blockUntilMs` must never park the parent turn: the job keeps
@@ -446,7 +480,8 @@ async fn run_terminal_background(
     }
 
     let slot_cap = JobSupervisor::slot_cap_from(
-        ParallelLimits::from_settings(&state.effective_settings()).max_parallel_sub_agents,
+        ParallelLimits::from_settings(&state.effective_settings_for_session(conversation_id))
+            .max_parallel_sub_agents,
     );
     log::info!(
         "terminal background waiting job_id={job_id} conversation_id={conversation_id} block_until_ms={block_until_ms} wait_ms={wait_ms}"
@@ -541,7 +576,12 @@ fn status_from_wire(status: &str) -> JobStatus {
 
 async fn run_background_terminal(job_id: String, spawn: BackgroundTerminalSpawn) {
     let cap = JobSupervisor::slot_cap_from(
-        ParallelLimits::from_settings(&spawn.state.effective_settings()).max_parallel_sub_agents,
+        ParallelLimits::from_settings(
+            &spawn
+                .state
+                .effective_settings_for_session(&spawn.conversation_id),
+        )
+        .max_parallel_sub_agents,
     );
     let Some(_lease) = spawn
         .state
@@ -590,6 +630,7 @@ async fn run_background_terminal(job_id: String, spawn: BackgroundTerminalSpawn)
     let abort_flag = spawn.abort_flag.clone();
     let session_workspace = spawn.session_workspace.clone();
     let session_user_id = spawn.session_user_id.clone();
+    let session_user_id_for_terminal = session_user_id.clone();
     let args_value = spawn.args_value.clone();
     let stream_for_terminal = spawn.stream.clone();
     let msg_id_for_stream = spawn.message_id.clone();
@@ -598,9 +639,12 @@ async fn run_background_terminal(job_id: String, spawn: BackgroundTerminalSpawn)
     let scoped_message_id_for_terminal = trace_id_opt(spawn.host_scoped_message_id.as_deref());
     let session_work_dir_for_blocking = session_workspace.clone();
     let access_host_for_blocking = crate::access_host_scope::current();
+    // 阻塞线程上没有 tokio 线程局部：环境随 spawn 快照带进来，在这里重放。
+    // 不再按会话缓存重建——缓存里可能已经是别的档位或已释放的容器。
+    let session_for_blocking = spawn.session.clone();
 
     let join = tokio::task::spawn_blocking(move || {
-        let _workspace_guard = ConversationWorkspaceGuard::enter(session_workspace.clone());
+        let _env_guard = crate::env::EnvironmentGuard::enter(session_for_blocking);
         let _work_dir_guard =
             crate::session_work_dir_env::SessionWorkDirGuard::enter(session_work_dir_for_blocking);
         let _session_user_guard =
@@ -608,7 +652,11 @@ async fn run_background_terminal(job_id: String, spawn: BackgroundTerminalSpawn)
         let _access_host_guard = crate::access_host_env::AccessHostGuard::enter(
             access_host_for_blocking.unwrap_or_default(),
         );
+        // 环境 / 身份已在上面重放：会话上下文在这里构造一次并显式下传。
+        let session_ctx =
+            crate::session_ctx::ctx_for_entry(std::path::Path::new(&session_workspace))?;
         run_terminal_command_streaming(
+            &session_ctx,
             args_value,
             session_workspace,
             move |output| {
@@ -626,6 +674,7 @@ async fn run_background_terminal(job_id: String, spawn: BackgroundTerminalSpawn)
             Some(cancel_terminal),
             Some(abort_flag),
             None,
+            Some(session_user_id_for_terminal.as_str()),
         )
     })
     .await;
@@ -704,8 +753,8 @@ async fn run_background_terminal(job_id: String, spawn: BackgroundTerminalSpawn)
 #[cfg(test)]
 mod tests {
     use super::{
-        job_status_from_terminal, terminal_job_title, terminal_self_caller, InputClass,
-        JobStatus, TerminalStreamingResult,
+        job_status_from_terminal, terminal_job_title, terminal_self_caller, InputClass, JobStatus,
+        TerminalStreamingResult,
     };
     use crate::chat_service::job_supervisor::JobCaller;
     use serde_json::json;

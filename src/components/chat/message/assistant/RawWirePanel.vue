@@ -5,6 +5,8 @@ const { t } = useI18n()
 
 import { computed, ref } from 'vue'
 import { Check, Copy } from 'lucide-vue-next'
+import { writeClipboardText } from '../../../../lib/clipboardText'
+import { useChatStore } from '../../../../stores/chat'
 
 const props = defineProps<{
   /** API `reasoning_content` 流（与正文分开通道）；仅在此面板内展示，不写入主气泡。 */
@@ -20,6 +22,7 @@ const emit = defineEmits<{
 }>()
 
 const copied = ref(false)
+const chat = useChatStore()
 
 const reasoningText = computed(() => props.reasoning?.trim() ?? '')
 const outputText = computed(() => props.rawContent ?? '')
@@ -42,7 +45,11 @@ const hasAnything = computed(() => combinedRawText.value.length > 0)
 
 function copyAll() {
   if (!combinedRawText.value) return
-  void navigator.clipboard.writeText(combinedRawText.value).then(() => {
+  void writeClipboardText(combinedRawText.value).then(ok => {
+    if (!ok) {
+      chat.showUiToast(t('common.copyFailed'), 'error')
+      return
+    }
     copied.value = true
     window.setTimeout(() => {
       copied.value = false

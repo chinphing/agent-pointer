@@ -87,10 +87,57 @@ fn sub_agent_execution_provider(
     }
 }
 
+/// 子 agent 入口：用**回合快照**（task-local）承载它自己的工作区。
+///
+/// 子 agent 的工作区可能与父回合不同。以前这里在整段循环里持有一个
+/// `thread_local` 覆盖：tokio 把 future 挪到别的 worker 线程后，读取点看到空值，
+/// `Drop` 又把 `previous` 写回**另一条**线程。现在改成回合快照——它跟着 task 走，
+/// 跨 `await` / 跨线程都成立，作用域出栈即恢复，不存在「在别的线程 Drop」。
 pub(crate) async fn run_sub_agent(
     ctx: &mut super::context::SubAgentLoopContext<'_>,
 ) -> Result<AgentRunResult> {
-    let provider = ctx.provider;
+    let sub_provider = sub_agent_execution_provider(
+        ctx.provider,
+        &ctx.definition_source,
+        ctx.performance_mode,
+    );
+    let conversation_id = ctx.session.conversation_id.to_string();
+    let session_user_id = ctx
+        .session
+        .state
+        .session_index
+        .session_user_id(&conversation_id)
+        .unwrap_or_default();
+    // 执行环境绑定：沙箱档位下工作区根是 guest 路径 `/data/workspaces…`。
+    let (_env_guard, sub_workspace) = crate::env::session_env::bind_and_resolve_workspace(
+        &conversation_id,
+        &session_user_id,
+        std::path::PathBuf::from(&sub_provider.settings.workspace_root),
+    )?;
+    let snapshot = crate::env::current_session().map(|session| {
+        crate::env::session_snapshot::SessionSnapshot::new(
+            conversation_id,
+            session_user_id,
+            session,
+            sub_workspace,
+        )
+    });
+    match snapshot {
+        Some(snapshot) => {
+            crate::env::session_snapshot::run_scoped(
+                snapshot,
+                run_sub_agent_inner(ctx, sub_provider),
+            )
+            .await
+        }
+        None => run_sub_agent_inner(ctx, sub_provider).await,
+    }
+}
+
+async fn run_sub_agent_inner(
+    ctx: &mut super::context::SubAgentLoopContext<'_>,
+    sub_provider: crate::provider::OpenAIProvider,
+) -> Result<AgentRunResult> {
     let state = ctx.session.state;
     let stream = ctx.session.stream;
     let conversation_id = ctx.session.conversation_id;
@@ -99,11 +146,6 @@ pub(crate) async fn run_sub_agent(
     let message_id = ctx.message_id;
     let task = ctx.task;
     let cancel = ctx.session.cancel.clone();
-    let sub_provider = sub_agent_execution_provider(
-        provider,
-        &ctx.definition_source,
-        ctx.performance_mode,
-    );
     let reasoning_in_messages = effective_reasoning_in_messages(&sub_provider.settings);
     let session = init_sub_agent_session(
         state,
@@ -170,10 +212,7 @@ pub(crate) async fn run_sub_agent(
     // retry; cleared once a round completes normally.
     let mut length_output_override: Option<u32> = None;
 
-    // Set thread-local for this sub-agent's tool calls; restore parent on exit.
-    let _agent_guard =
-        crate::tools::file::AgentWorkspaceGuard::enter(&sub_provider.settings.workspace_root);
-
+    // 工作区由外层 `run_sub_agent` 的回合快照承载（task-local，跨 await 成立）。
     let is_computer = def.profile == AgentProfile::Computer;
     let work_items_enabled = is_computer;
 

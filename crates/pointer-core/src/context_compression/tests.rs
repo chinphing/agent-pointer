@@ -1205,3 +1205,72 @@ async fn empty_drop_window_does_not_emit_started_or_insert_summary() {
     }
     assert!(!saw_started);
 }
+
+fn pending_splice_fixture(conversation_id: &str) -> PendingCompressionSplice {
+    PendingCompressionSplice {
+        queue_key: conversation_id.to_string(),
+        conversation_id: conversation_id.to_string(),
+        ui: CompressionUiContext::default(),
+        fingerprint_prefix_ids: vec!["old".into()],
+        insert_before_message_id: "keep".into(),
+        excluded_for_persist: Vec::new(),
+        summary_msg: u("summary"),
+        preview_for_disk: String::new(),
+        dropped_count: 1,
+        keep_users: 1,
+        apply_reason: "budget".into(),
+        summary_failed: false,
+    }
+}
+
+/// 「没有待应用的压缩」是正常否定：`Ok(false)`，不能当成错误。
+#[test]
+fn try_apply_pending_compression_without_pending_splice_is_ok_false() {
+    let state = crate::chat_service::AppState::new();
+
+    let applied = try_apply_pending_compression(&state, "conv-no-pending-splice")
+        .expect("no queued splice is a normal negative, not an error");
+    assert!(!applied);
+
+    // 空会话 id 同样没有可应用的 splice（不是「缺身份」）。
+    let applied = try_apply_pending_compression(&state, "   ")
+        .expect("empty conversation id has nothing to apply");
+    assert!(!applied);
+}
+
+/// 「会话库查不出来」必须是 `Err`：不能被当成「没有待应用压缩」。
+#[test]
+fn try_apply_pending_compression_reports_unavailable_store_as_err() {
+    let _data = crate::test_support::isolate_app_data_dir();
+    let state = crate::chat_service::AppState::new();
+    let conv = "conv-pending-store-unavailable";
+    enqueue_pending_splice(pending_splice_fixture(conv));
+
+    let unavailable = crate::conversation_store::TestStoreUnavailable::set();
+    let error = try_apply_pending_compression(&state, conv)
+        .expect_err("unavailable store must be Err, not Ok(false)");
+    assert!(
+        format!("{error:#}").contains("pending apply store unavailable"),
+        "unexpected error: {error:#}"
+    );
+    drop(unavailable);
+
+    // 失败的这次已经取走 splice：不会在后续空闲回合被重复应用。
+    assert!(
+        !try_apply_pending_compression(&state, conv).expect("no pending splice left"),
+        "the failed apply must not leave the splice queued"
+    );
+}
+
+/// 「身份查不出来」必须是 `Err`：不能退回匿名身份继续发事件。
+#[test]
+fn compression_session_user_reports_unavailable_identity_as_err() {
+    let _unavailable = crate::conversation_store::TestStoreUnavailable::set();
+
+    let error = super::precompress::compression_session_user("conv-identity-unavailable")
+        .expect_err("unavailable session identity must be Err");
+    assert!(
+        format!("{error:#}").contains("session user unavailable"),
+        "unexpected error: {error:#}"
+    );
+}

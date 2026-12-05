@@ -105,6 +105,8 @@ mod tests {
 
     #[test]
     fn mirror_appends_assistant_into_peer_session() {
+        // 档位不在首次读取时定型：本 crate 的测试没有启动引导，先显式定型。
+        pointer_core::deployment_mode::init_from_env();
         let (_dir, store) = open_store();
         // Feishu inbound uses chat_id in conversation_key; home binding uses open_id.
         let base = "feishu:default:feishu:dm:oc_chat123:ou_user1";

@@ -8,6 +8,7 @@ pub mod dashscope_audio;
 pub mod dashscope_video;
 pub mod delegation;
 pub mod deps_hint;
+pub mod exec;
 pub mod ffmpeg;
 pub mod filename;
 pub mod image_dir;
@@ -45,7 +46,6 @@ pub use delegation::{
     merge_attachments_into_context, parse_attachment_specs_from_args, resolve_attachment_specs,
     AttachmentRefSpec,
 };
-pub use deps_hint::MediaDepsStatus;
 pub use ffmpeg::{ffmpeg_available, probe_ffmpeg_tools, FfmpegToolProbe, FfmpegToolStatus};
 pub use filename::{
     merge_inbound_filename, normalize_inbound_filename, recovery_mode_for_filename,
@@ -90,19 +90,25 @@ pub use public_download::{
 pub use reply_attachments::attachments_from_reply_paths;
 pub use resolve::{is_storage_rel_path, resolve_local_media_path};
 pub use store::{
-    chat_media_file_meta, chat_media_ref_file_meta, composer_attachment_max_bytes,
-    ensure_composer_attachment_size, is_app_data_subtree_rel, media_abs_path,
-    path_is_under_app_data, read_chat_media_preview, read_media_bytes, read_media_ref_preview,
-    save_attachment_bytes, save_attachment_from_path,
+    chat_media_body_in_env, chat_media_file_meta, chat_media_ref_file_meta,
+    composer_attachment_max_bytes,
+    ensure_composer_attachment_size, is_app_data_subtree_rel, media_abs_path, media_abs_path_for,
+    media_path_in_env, media_ref_body_in_env, media_ref_env_path, path_is_under_app_data,
+    read_chat_media_preview_in_env,
+    read_media_bytes, read_media_ref_preview, read_media_ref_preview_in_env, save_attachment_bytes,
+    save_attachment_bytes_in, save_attachment_from_path, save_attachment_from_path_in,
+    MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES, MEDIA_REF_ENV_PREVIEW_MAX_BYTES,
 };
 pub use understand::{
     describe_image_with_model, describe_images_with_model, describe_pdf_pages_with_model,
     describe_video_with_model, transcribe_audio_with_model,
 };
 pub use video::{
-    download_video_from_url, extract_video_frame_base64s, extract_video_frame_base64s_with_range,
+    clip_video_for_range, download_video_from_url, extract_video_frame_base64s,
+    extract_video_frame_base64s_with_range, extract_video_frames_with_range,
     format_video_scope_notice, format_video_shrink_notice, is_video_file_name,
     max_raw_bytes_for_native_video_api, prepare_video_bytes_for_range, probe_video_duration,
+    probe_video_duration_at,
     remux_video_faststart, shrink_video_to_max, video_data_url_encoded_len,
     video_mime_from_file_name, VideoShrinkReport, VideoTimeRange, COMPOSER_VIDEO_ADVISORY_BYTES,
     DEFAULT_FRAMES_PER_SECOND, MAX_VIDEO_API_BASE64_BYTES, MAX_VIDEO_BYTES,

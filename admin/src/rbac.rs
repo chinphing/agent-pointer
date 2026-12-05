@@ -110,7 +110,7 @@ pub async fn seed_builtin_roles(store: &AdminStore, tenant_id: &str) -> Result<(
                 continue;
             }
             let sql = store.sql("INSERT INTO role_permissions (role_id, permission) VALUES (?, ?)");
-            sqlx::query::<Any>(&sql)
+            sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(&role_id)
                 .bind(perm)
                 .execute(store.pool())
@@ -122,7 +122,7 @@ pub async fn seed_builtin_roles(store: &AdminStore, tenant_id: &str) -> Result<(
 
 async fn permission_exists(store: &AdminStore, role_id: &str, perm: &str) -> Result<bool> {
     let sql = store.sql("SELECT role_id FROM role_permissions WHERE role_id = ? AND permission = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(role_id)
         .bind(perm)
         .fetch_optional(store.pool())
@@ -145,7 +145,7 @@ pub async fn ensure_role(
         "INSERT INTO roles (id, tenant_id, role_key, name, builtin, created_at)
          VALUES (?, ?, ?, ?, ?, ?)",
     );
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
         .bind(tenant_id)
         .bind(key)
@@ -163,7 +163,7 @@ pub async fn find_role_id(
     key: &str,
 ) -> Result<Option<String>> {
     let sql = store.sql("SELECT id FROM roles WHERE tenant_id = ? AND role_key = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(key)
         .fetch_optional(store.pool())
@@ -181,7 +181,7 @@ pub async fn role_keys_for_user(store: &AdminStore, user_id: &str) -> Result<Vec
          WHERE ur.user_id = ?
          ORDER BY r.role_key",
     );
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(user_id)
         .fetch_all(store.pool())
         .await?;
@@ -196,7 +196,7 @@ pub async fn role_keys_for_user(store: &AdminStore, user_id: &str) -> Result<Vec
 /// 某个角色的权限（自定义角色用）。
 pub async fn permissions_for_role(store: &AdminStore, role_id: &str) -> Result<Vec<String>> {
     let sql = store.sql("SELECT permission FROM role_permissions WHERE role_id = ?");
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(role_id)
         .fetch_all(store.pool())
         .await?;
@@ -214,13 +214,13 @@ pub async fn replace_role_permissions(
     permissions: &[String],
 ) -> Result<()> {
     let sql = store.sql("DELETE FROM role_permissions WHERE role_id = ?");
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(role_id)
         .execute(store.pool())
         .await?;
     for perm in permissions {
         let sql = store.sql("INSERT INTO role_permissions (role_id, permission) VALUES (?, ?)");
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(role_id)
             .bind(perm)
             .execute(store.pool())
@@ -242,7 +242,7 @@ pub async fn permissions_for_user(
          JOIN role_permissions rp ON rp.role_id = ur.role_id
          WHERE ur.user_id = ?",
     );
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(user_id)
         .fetch_all(store.pool())
         .await?;
@@ -271,7 +271,7 @@ pub async fn assign_role(
         .await?
         .ok_or_else(|| anyhow!("unknown role: {role_key}"))?;
     let exists_sql = store.sql("SELECT user_id FROM user_roles WHERE user_id = ? AND role_id = ?");
-    if sqlx::query::<Any>(&exists_sql)
+    if sqlx::query::<Any>(sqlx::AssertSqlSafe(exists_sql.as_str()))
         .bind(user_id)
         .bind(&role_id)
         .fetch_optional(store.pool())
@@ -281,7 +281,7 @@ pub async fn assign_role(
         return Ok(());
     }
     let sql = store.sql("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)");
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(user_id)
         .bind(&role_id)
         .execute(store.pool())
@@ -308,13 +308,13 @@ pub async fn replace_roles(
 
     let mut tx = store.pool().begin().await?;
     let delete_sql = store.sql("DELETE FROM user_roles WHERE user_id = ?");
-    sqlx::query::<Any>(&delete_sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(delete_sql.as_str()))
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
     let insert_sql = store.sql("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)");
     for role_id in &role_ids {
-        sqlx::query::<Any>(&insert_sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(insert_sql.as_str()))
             .bind(user_id)
             .bind(role_id)
             .execute(&mut *tx)
@@ -464,7 +464,7 @@ mod tests {
             .await
             .expect("role");
         let sql = store.sql("INSERT INTO role_permissions (role_id, permission) VALUES (?, 'skill:read')");
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&role_id)
             .execute(store.pool())
             .await

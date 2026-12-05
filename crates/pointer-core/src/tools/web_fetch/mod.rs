@@ -27,7 +27,7 @@ const CHROME_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 
 pub fn register_all(reg: &ToolRegistry) {
-    let h: ToolHandler = Arc::new(|args| run_web_fetch(args));
+    let h: ToolHandler = Arc::new(|_ctx, args| run_web_fetch(args));
     reg.register(
         ToolEntry::new("web_fetch", DOC_SOURCE, "medium", false, DOC, h)
             .with_subagent_inheritance(true),

@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
 
@@ -18,14 +18,51 @@ pub struct ImChartFont {
     pub identity: String,
 }
 
-static FONT: OnceLock<Result<ImChartFont, String>> = OnceLock::new();
+/// 字体缓存：**只缓存成功**。
+///
+/// 以前这里缓存的是 `Result`，首次失败（宿主没装 CJK 字体 / override 写错）
+/// 就成了进程级永久失败：之后补装字体、改好 `POINTER_IM_CHART_FONT` 都不会
+/// 重试。现在失败不写缓存，下次调用重新探测；成功才落进 `OnceLock`。
+struct FontCache {
+    font: OnceLock<ImChartFont>,
+    /// 初始化锁：并发首次调用只有一个线程真去读盘，其余线程等它出结果，
+    /// 不会各自探测出不同结论。
+    init: Mutex<()>,
+}
+
+impl FontCache {
+    const fn new() -> Self {
+        Self {
+            font: OnceLock::new(),
+            init: Mutex::new(()),
+        }
+    }
+
+    fn get(&self, load: impl FnOnce() -> Result<ImChartFont>) -> Result<&ImChartFont> {
+        if let Some(font) = self.font.get() {
+            return Ok(font);
+        }
+        let _guard = self.init.lock().unwrap_or_else(|e| e.into_inner());
+        // 等锁期间别的线程可能已经装好了。
+        if let Some(font) = self.font.get() {
+            return Ok(font);
+        }
+        let font = load()?;
+        let _ = self.font.set(font);
+        self.font
+            .get()
+            .ok_or_else(|| anyhow!("font cache lost its just-initialized value"))
+    }
+}
+
+static FONT: FontCache = FontCache::new();
 
 /// Return the cached system CJK font, loading on first use.
+///
+/// 加载失败不缓存：字体补装或 override 改好后，下一次调用会重新探测。
 pub fn im_chart_font() -> Result<&'static ImChartFont> {
-    match FONT.get_or_init(|| try_load_im_chart_font().map_err(|e| format!("{e:#}"))) {
-        Ok(font) => Ok(font),
-        Err(msg) => Err(anyhow!("im chart font: {msg}")),
-    }
+    FONT.get(try_load_im_chart_font)
+        .map_err(|e| anyhow!("im chart font: {e:#}"))
 }
 
 fn try_load_im_chart_font() -> Result<ImChartFont> {
@@ -139,6 +176,70 @@ fn system_font_candidates() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn fake_font() -> ImChartFont {
+        ImChartFont {
+            path: PathBuf::from("/tmp/fake-cjk.ttf"),
+            bytes: vec![0u8; 8],
+            identity: "fake-cjk.ttf|8|0".to_string(),
+        }
+    }
+
+    /// 失败不写缓存：第一次加载失败后，第二次调用必须重新探测并成功。
+    #[test]
+    fn font_load_failure_is_not_cached() {
+        let cache = FontCache::new();
+        let attempts = AtomicUsize::new(0);
+
+        let first = cache.get(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow!("no usable system CJK font found"))
+        });
+        assert!(first.is_err(), "first load fails");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        let second = cache.get(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(fake_font())
+        });
+        assert!(
+            second.is_ok(),
+            "a failed load must not be cached: second call has to re-probe"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // 成功之后才进缓存，不再重复读盘。
+        let third = cache.get(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(fake_font())
+        });
+        assert!(third.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "success must be cached");
+    }
+
+    /// 并发首次调用单飞：多个线程同时进来，只有一次真加载。
+    #[test]
+    fn concurrent_first_load_runs_once() {
+        let cache = FontCache::new();
+        let attempts = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let loaded = cache.get(|| {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        Ok(fake_font())
+                    });
+                    assert!(loaded.is_ok());
+                });
+            }
+        });
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "concurrent callers must share one load"
+        );
+    }
 
     #[test]
     fn loads_a_system_cjk_font_on_this_host() {

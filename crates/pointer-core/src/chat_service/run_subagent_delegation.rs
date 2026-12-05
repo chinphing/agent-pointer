@@ -1,7 +1,6 @@
 //! Lead-agent `run_subagent` tool: validate target, spawn sub loop, emit trace steps.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -13,7 +12,6 @@ use crate::llm_token_stats::ConversationLlmStats;
 use crate::models::ChatMessage;
 use crate::models::{AgentTrace, ComputerOperationTarget, StreamEvent};
 use crate::provider::OpenAIProvider;
-use crate::session_sandbox::SessionSandbox;
 use crate::tools::run_subagent::{
     resolve_computer_operation_target, validate_background_target, validate_run_subagent_workspace,
     validate_spawn_depth,
@@ -813,6 +811,54 @@ pub(crate) fn publish_background_jobs(
     crate::stream_broadcast::publish_global_stream(event);
 }
 
+/// Close host tool rows after `cancel_ids` finishes jobs as Cancelled.
+///
+/// Workers may still be stuck in a non-cancellable await and never call
+/// `complete_background_host_tool`; without this, SQLite + UI keep「后台执行中」
+/// even though occupancy is already 0.
+pub(crate) fn finalize_cancelled_job_hosts(
+    hosts: &[super::job_supervisor::CancelledJobHost],
+) {
+    for host in hosts {
+        let handle = background_job_handle_json(
+            &host.job_id,
+            super::job_supervisor::JobStatus::Cancelled,
+            host.kind,
+            host.agent_instance_id.as_deref(),
+            None,
+        );
+        let ui_status = host_ui_status_for_job(super::job_supervisor::JobStatus::Cancelled);
+        crate::stream_broadcast::publish_global_stream(StreamEvent::ToolCallStatus {
+            message_id: host.message_id.clone(),
+            tool_call_id: host.tool_call_id.clone(),
+            status: ui_status.into(),
+            result: Some(handle.clone()),
+            error: Some("cancelled".into()),
+            duration_ms: None,
+            display_label: None,
+            display_summary: None,
+            trace_id: None,
+            scoped_message_id: None,
+        });
+        persist_background_host_tool_finish(
+            &host.conversation_id,
+            &host.message_id,
+            &host.tool_call_id,
+            ui_status,
+            Some(handle),
+            Some("cancelled"),
+            None,
+        );
+        log::info!(
+            "run_subagent: finalized cancelled host conversation_id={} tool_call_id={} job_id={} kind={}",
+            host.conversation_id,
+            host.tool_call_id,
+            host.job_id,
+            host.kind
+        );
+    }
+}
+
 fn log_background_jobs_occupancy(event: &StreamEvent) {
     let StreamEvent::BackgroundJobs {
         conversation_id,
@@ -887,10 +933,26 @@ pub(crate) fn spawn_background_owned_subagent(spawn: BackgroundOwnedSpawn) -> St
         spawn.task.id
     );
     let access_host = crate::access_host_scope::current();
+    // 后台子智能体是**新 task**：task-local 不会自动继承。请求域名与会话快照
+    // （身份 / 环境 / 工作区）必须在这里显式重放，否则沙箱会话的后台 worker
+    // 会读到空身份 —— 正是 `sandbox path has no session environment` 的来源。
+    let turn_snapshot = crate::env::session_snapshot::current();
     let job_id_for_task = job_id.clone();
-    tokio::spawn(crate::access_host_scope::run_scoped(access_host, move || {
-        run_background_owned_subagent(job_id_for_task, spawn)
-    }));
+    let state_for_abort = Arc::clone(&spawn.state);
+    let join = tokio::spawn(async move {
+        let run = crate::access_host_scope::run_scoped(access_host, move || {
+            run_background_owned_subagent(job_id_for_task, spawn)
+        });
+        match turn_snapshot {
+            Some(snapshot) => {
+                crate::env::session_snapshot::run_scoped((*snapshot).clone(), run).await
+            }
+            None => run.await,
+        }
+    });
+    state_for_abort
+        .jobs
+        .attach_abort(&job_id, join.abort_handle());
     job_id
 }
 
@@ -927,6 +989,19 @@ fn background_subagent_trace(
     )
 }
 
+/// 后台 subagent 的 slot cap：按会话归属用户取 `maxParallelSubAgents`。
+///
+/// 后台任务跑在 `tokio::spawn` 出来的任务里，没有会话 thread-local 身份，
+/// 所以 uid 从会话行解析（`effective_settings_for_session`），不读 thread-local。
+fn background_subagent_slot_cap(state: &AppState, conversation_id: &str) -> usize {
+    super::job_supervisor::JobSupervisor::slot_cap_from(
+        crate::tools::parallel::ParallelLimits::from_settings(
+            &state.effective_settings_for_session(conversation_id),
+        )
+        .max_parallel_sub_agents,
+    )
+}
+
 async fn run_background_owned_subagent(job_id: String, mut spawn: BackgroundOwnedSpawn) {
     // Held until this task returns so a second follow-up cannot start on the same instance.
     let _followup_reserve = spawn.followup_reserve.take();
@@ -938,10 +1013,7 @@ async fn run_background_owned_subagent(job_id: String, mut spawn: BackgroundOwne
         &spawn.source,
         spawn.performance_mode.as_deref(),
     );
-    let cap =
-        crate::tools::parallel::ParallelLimits::from_settings(&spawn.state.effective_settings())
-            .max_parallel_sub_agents;
-    let cap = super::job_supervisor::JobSupervisor::slot_cap_from(cap);
+    let cap = background_subagent_slot_cap(&spawn.state, &spawn.conversation_id);
     let _lease = if super::job_supervisor::worker_needs_root_slot(spawn.child_spawn_depth) {
         match spawn
             .state
@@ -1495,7 +1567,7 @@ fn persist_background_host_tool_finish(
 }
 
 /// Emits `WorkspaceUpdated` on drop so the parent workspace is restored in the UI
-/// after sub-agent delegation (thread-local is already restored by `AgentWorkspaceGuard`).
+/// after sub-agent delegation (the sub-agent's turn snapshot is already popped).
 struct SubagentWorkspaceRestore {
     stream: super::StreamTx,
     conversation_id: String,
@@ -1508,8 +1580,21 @@ impl Drop for SubagentWorkspaceRestore {
         if !self.restore {
             return;
         }
-        let ephemeral =
-            SessionSandbox::is_sandbox(Path::new(self.prior_workspace.trim())).unwrap_or(false);
+        // `Drop` 不能返回错误：解析失败时显式记日志并退化为非临时标记，
+        // 不再让「查不到」静默等同于「不是临时工作区」。
+        let ephemeral = match crate::workspace_delegation::is_ephemeral_workspace(
+            &self.conversation_id,
+            &self.prior_workspace,
+        ) {
+            Ok(ephemeral) => ephemeral,
+            Err(error) => {
+                log::warn!(
+                    "subagent workspace restore: ephemeral check failed conversation_id={}: {error:#}",
+                    self.conversation_id
+                );
+                false
+            }
+        };
         emit(
             &self.stream,
             StreamEvent::WorkspaceUpdated {
@@ -1693,7 +1778,7 @@ pub(super) async fn run_subagent_delegation(
             let explicit_workspace_root = parsed.explicit_workspace_root().map(str::to_string);
             let agent_id = parsed.agent_id;
             match crate::tools::run_subagent::validate_run_subagent_target(
-                &state.agents,
+                &*state.agents(),
                 allow_agents,
                 ctx.current_agent_id,
                 &agent_id,
@@ -3103,5 +3188,66 @@ mod trace_tests {
         assert_eq!(second.trace.status, "cancelled");
         assert_eq!(first.trace.parent_tool_call_id.as_deref(), Some("call-1"));
         assert_eq!(second.trace.parent_tool_call_id.as_deref(), Some("call-2"));
+    }
+}
+
+#[cfg(test)]
+mod slot_cap_tests {
+    use super::background_subagent_slot_cap;
+    use crate::chat_service::app_state::AppState;
+    use crate::models::UserRuntimeOverlay;
+    use crate::test_support::isolate_app_data_dir;
+    use std::sync::Arc;
+
+    fn overlay_sub_agents(limit: u32) -> UserRuntimeOverlay {
+        UserRuntimeOverlay {
+            terminal_env_overrides: None,
+            max_parallel_tool_calls: None,
+            max_parallel_sub_agents: Some(limit),
+        }
+    }
+
+    /// 后台 subagent 的 slot cap 取会话归属用户的 `maxParallelSubAgents`：
+    /// 别的用户的覆盖拿不到，没有归属用户时仍是全局默认（行为不变）。
+    #[test]
+    fn background_slot_cap_uses_conversation_owner_settings() {
+        let _data = isolate_app_data_dir();
+        let mut state = AppState::new();
+        // 独立会话库：不写进程级 global store，避免测试互相污染。
+        let store_dir = tempfile::tempdir().expect("store dir");
+        state.session_index = Arc::new(
+            crate::conversation_store::ConversationStore::open_in_dir(store_dir.path())
+                .expect("open conversation store"),
+        );
+
+        crate::storage::save_user_runtime_overlay("sub-owner", &overlay_sub_agents(2))
+            .expect("save owner overlay");
+        crate::storage::save_user_runtime_overlay("other-user", &overlay_sub_agents(5))
+            .expect("save other overlay");
+
+        let owned = "conv-slot-owner";
+        let other = "conv-slot-other";
+        state
+            .session_index
+            .set_session_user_id(owned, "sub-owner")
+            .expect("set owner");
+        state
+            .session_index
+            .set_session_user_id(other, "other-user")
+            .expect("set other");
+
+        assert_eq!(background_subagent_slot_cap(&state, owned), 2);
+        // 其他用户拿不到 sub-owner 的值
+        assert_eq!(background_subagent_slot_cap(&state, other), 5);
+
+        // 没有归属用户的会话：与全局设置一致（无 uid 时行为不变）
+        let baseline =
+            crate::tools::parallel::ParallelLimits::from_settings(&state.effective_settings())
+                .max_parallel_sub_agents
+                .max(1);
+        assert_eq!(
+            background_subagent_slot_cap(&state, "conv-slot-anonymous"),
+            baseline
+        );
     }
 }

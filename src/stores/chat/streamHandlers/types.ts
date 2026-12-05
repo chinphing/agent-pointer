@@ -22,6 +22,8 @@ export interface ConversationRunStatePatch {
   generating?: boolean
   activeMessageId?: string | null
   contextCompressing?: ContextCompressingState | null
+  /** Ephemeral run-status line for the live turn; `null` clears it. */
+  runStatusText?: string | null
 }
 
 export interface StreamHandlerContext {
@@ -103,10 +105,10 @@ export interface StreamHandlerContext {
    */
   isStaleStreamAfterInterrupt(conversationId: string): boolean
   /**
-   * After force-send / stop interrupt: true when this Done belongs to the cancelled
-   * run while a newer turn is already active (skip timing close + clearRunState).
+   * 插队 / 停止后按 Done 自带的 startedAtMs 归属：早于打断时刻即属于被打断的那次运行，
+   * 判残留并消费 watch；属于新回合则不吞、保留 watch。缺失时间戳时按旧兜底判定。
    */
-  consumeStaleDoneAfterInterrupt(conversationId: string): boolean
+  consumeStaleDoneAfterInterrupt(conversationId: string, startedAtMs?: number): boolean
   /** Mark a finished background conversation as awaiting user view (sidebar solid dot). */
   markConversationAwaitingView(conversationId: string): void
   /** Stamp a user message for in-memory history trim (load / send / viewport). */

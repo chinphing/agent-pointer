@@ -1,18 +1,21 @@
 use anyhow::{Context, Result};
 use base64::Engine;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::env::session_env::{user_env, EnvUse};
+use crate::env::Environment;
+use crate::host::app_data;
 use crate::models::ChatMediaPreview;
-use crate::session_sandbox::{SessionSandbox, ANONYMOUS_SEGMENT};
-use crate::storage::app_data_dir;
+use crate::session_sandbox::ANONYMOUS_SEGMENT;
 use crate::user_storage::session_user_id_for_conversation;
 
 use super::access::{assert_app_media_preview_allowed, path_has_traversal};
 use super::filename::safe_attachment_basename;
-use super::layout::{parse_storage_rel, verify_storage_rel_access};
+use super::layout::{
+    parse_storage_rel, resolve_v2_host_path, verify_storage_rel_access, LAYOUT_VERSION_PREFIX,
+};
 use super::path_hint::MEDIA_URI_SCHEME;
 use super::resolve::resolve_local_media_path;
 
@@ -49,6 +52,7 @@ pub fn ensure_composer_attachment_size(len: u64, file_name: &str) -> Result<()> 
 /// True for rel paths stored directly under `{app_data}/` (not conversation attachment layout).
 pub fn is_app_data_subtree_rel(raw: &str) -> bool {
     let rel = raw.trim().trim_start_matches('/');
+    // v2 keys live on the user data volume, not under `{app_data}/v2`.
     rel.starts_with(GENERATED_MEDIA_PREFIX) || rel.starts_with(SESSION_SANDBOXES_PREFIX)
 }
 
@@ -64,21 +68,73 @@ pub fn short_attachment_id_from_sandbox_rel(raw: &str) -> Option<String> {
     }
 }
 
-fn sandbox_attachment_rel(conversation_id: &str) -> Result<(PathBuf, String)> {
-    let session_user_id = session_user_id_for_conversation(conversation_id);
-    let sandbox = SessionSandbox::ensure_default(conversation_id, &session_user_id)?;
-    let dir = sandbox.join(SANDBOX_ATTACHMENTS_DIR);
-    fs::create_dir_all(&dir).context("create sandbox attachment directory")?;
-    let rel = dir
-        .strip_prefix(app_data_dir()?)
-        .context("sandbox attachment outside app data")?
-        .to_string_lossy()
-        .replace('\\', "/");
-    Ok((dir, rel))
+fn attachment_write_env(conversation_id: &str) -> Result<Arc<dyn Environment>> {
+    let uid = session_user_id_for_conversation(conversation_id)?;
+    if uid.trim().is_empty() {
+        // 匿名会话没有 user id，用户树由会话 id 定位（`users/anon/{conversation}`）。
+        return crate::env::session_env::user_host_view_env_for("", conversation_id);
+    }
+    user_env(&uid, EnvUse::Volume)
+}
+
+/// 宿主口径的 IO：`{app_data}` 下的旧媒体库、沙箱产物目录、文件选择器给出的路径
+/// 都在宿主上——会话环境只挂该用户的 `home` / `data`，答不了这些位置。
+///
+/// 用户卷的读路径**不走这里**：那些走 [`user_volume_env`]（卷根由环境给）。
+fn host_io() -> Arc<dyn Environment> {
+    crate::env::process_io()
+}
+
+/// 环境里的「这是文件吗」：问不到（不存在 / 越界 / 无权限）一律 false。
+pub(crate) fn is_file_in(env: &dyn Environment, path: &Path) -> bool {
+    env.metadata(path).map(|meta| meta.is_file).unwrap_or(false)
+}
+
+/// 用户卷的**宿主视图**环境：`home_root()` / `data_root()` 就是这个用户的两棵树。
+///
+/// 卷根从此由环境给出，不再自己拼 `users_root()` 再拿 `Path::exists` /
+/// `Path::canonicalize` 问宿主。用户按 rel 自带的会话段（或显式 actor）定位；
+/// 纯路径推导，不建目录（读路径不该有副作用）。
+fn user_volume_env(uid: &str, conversation_id: &str) -> Result<Arc<dyn Environment>> {
+    let users = crate::user_data_paths::users_root()?;
+    let home = crate::user_data_paths::user_home_host(&users, uid, conversation_id)?;
+    let data = crate::user_data_paths::user_data_host(&users, uid, conversation_id)?;
+    let workspace = data.join("workspaces");
+    Ok(Arc::new(crate::env::LocalEnv::for_user(
+        home, data, workspace,
+    )))
+}
+
+/// 附件目录（**环境坐标**）与 `data:` 相对前缀。
+///
+/// 目录由 `env.data_root()` 拼：local 档位就是宿主上的用户数据卷，容器档位是容器里的
+/// `/data`——两者是同一份卷（`/data` 的挂载源），所以写进去的文件容器里也看得到。
+fn attachment_dir_in_env(
+    env: &dyn Environment,
+    conversation_id: &str,
+) -> Result<(PathBuf, String)> {
+    let data_root = env.data_root();
+    if data_root.as_os_str().is_empty() {
+        anyhow::bail!("执行环境缺少数据卷根，无法写入附件");
+    }
+    let conv = crate::storage::sanitize_storage_dir_segment(conversation_id.trim());
+    if conv.is_empty() {
+        anyhow::bail!("attachments require a conversation id");
+    }
+    let stored = crate::user_data_paths::UserRelPath::new(
+        crate::user_data_paths::UserRootKind::Data,
+        format!("attachments/{conv}/file"),
+    )?;
+    let encoded = stored.encode();
+    let rel_base = encoded
+        .rsplit_once('/')
+        .map(|(base, _)| base.to_string())
+        .unwrap_or(encoded);
+    Ok((data_root.join("attachments").join(&conv), rel_base))
 }
 
 fn sandbox_attachment_dir_for_path(path: &Path) -> Result<Option<PathBuf>> {
-    let root = app_data_dir()?;
+    let root = app_data()?;
     let rel = match path.strip_prefix(&root) {
         Ok(rel) => rel,
         Err(_) => return Ok(None),
@@ -105,8 +161,9 @@ fn sandbox_attachment_dir_for_path(path: &Path) -> Result<Option<PathBuf>> {
 /// Files already in `attachments/` are returned unchanged. Files outside a default sandbox are
 /// ignored so caller-owned paths are never copied without an explicit conversation context.
 pub fn register_sandbox_output_file(path: &Path) -> Result<Option<String>> {
-    let source = path
-        .canonicalize()
+    let io = host_io();
+    let source = io
+        .canonicalize(path)
         .with_context(|| format!("resolve sandbox output {}", path.display()))?;
     let Some(dir) = sandbox_attachment_dir_for_path(&source)? else {
         return Ok(None);
@@ -119,26 +176,28 @@ pub fn register_sandbox_output_file(path: &Path) -> Result<Option<String>> {
     {
         return Ok(app_data_media_rel_from_abs(&source));
     }
-    if !source.is_file() {
+    if !is_file_in(io.as_ref(), &source) {
         anyhow::bail!("sandbox output is not a file: {}", source.display());
     }
-    fs::create_dir_all(&dir).context("create sandbox attachment directory")?;
+    io.create_dir_all(&dir)
+        .context("create sandbox attachment directory")?;
     let source_name = source
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("attachment");
-    let (_, dest, mut file) = create_sandbox_attachment_file(&dir, source_name)?;
-    match fs::read(&source)
-        .with_context(|| format!("read sandbox output {}", source.display()))
-        .and_then(|bytes| {
-            file.write_all(&bytes)
-                .with_context(|| format!("write sandbox attachment {}", dest.display()))
-        }) {
+    let (_, dest) = reserve_attachment_file_in(io.as_ref(), &dir, source_name)?;
+    let bytes = io
+        .read_file(&source)
+        .with_context(|| format!("read sandbox output {}", source.display()))?;
+    match io
+        .write_file(&dest, &bytes)
+        .with_context(|| format!("write sandbox attachment {}", dest.display()))
+    {
         Ok(()) => app_data_media_rel_from_abs(&dest)
             .map(Some)
             .ok_or_else(|| anyhow::anyhow!("sandbox attachment outside app data")),
         Err(e) => {
-            let _ = fs::remove_file(&dest);
+            let _ = io.remove_file(&dest);
             Err(e)
         }
     }
@@ -149,11 +208,17 @@ fn next_short_attachment_id() -> u64 {
     u64::from_str_radix(&raw[..SHORT_ATTACHMENT_ID_LEN], 16).unwrap_or(0)
 }
 
-/// Reserve an attachment filename atomically. Collisions advance to the next 48-bit value.
-fn create_sandbox_attachment_file(
+/// 用户卷附件占位（环境版）：`env.exists` 查一次，撞车就顺延。
+///
+/// 沙箱产物（`{app_data}/session-sandboxes/…`）与用户卷附件共用这一步：都不返回
+/// 句柄，字节交给 `env.write_file`——容器档位下没有可写的宿主 `File`。原子性从
+/// `create_new` 换成「查一次再写」——48 位随机 id 撞车的概率可以忽略，换来的是
+/// 落盘坐标由环境决定，而不是由进程所在的宿主决定。
+fn reserve_attachment_file_in(
+    env: &dyn Environment,
     dir: &Path,
     file_name: &str,
-) -> Result<(String, PathBuf, std::fs::File)> {
+) -> Result<(String, PathBuf)> {
     let safe_name = safe_attachment_basename(file_name);
     let display_name = if safe_name.is_empty() {
         "attachment".to_string()
@@ -164,33 +229,281 @@ fn create_sandbox_attachment_file(
     for _ in 0..=0xFF_FFFF {
         let id = format!("{value:0width$x}", width = SHORT_ATTACHMENT_ID_LEN);
         let path = dir.join(format!("{id}_{display_name}"));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((id, path, file)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                value = (value + 1) & 0xFF_FFFF_FFFF_FFFF;
-            }
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("reserve sandbox attachment {}", path.display()));
-            }
+        if !env.exists(&path) {
+            return Ok((id, path));
         }
+        value = (value + 1) & 0xFF_FFFF_FFFF_FFFF;
     }
     anyhow::bail!("unable to allocate a unique 12-character attachment ID")
 }
 
-pub fn conversation_media_root() -> Result<PathBuf> {
-    Ok(app_data_dir()?.join(CONVERSATION_MEDIA_DIR))
+/// 用户卷相对段里自带的会话 id（`attachments/{conv}/…`、`media/chat/{conv}/…` 等）。
+///
+/// 没有会话段（`memories/…`）返回空串。宿主解析与入口层的归属校验共用这一处判定，
+/// 避免两边对「会话段在哪」有不同理解。
+pub fn conversation_segment_from_user_rel(rel: &crate::user_data_paths::UserRelPath) -> String {
+    let parts: Vec<&str> = rel
+        .rel
+        .components()
+        .filter_map(|component| component.as_os_str().to_str())
+        .collect();
+    match parts.as_slice() {
+        ["attachments", conv, ..]
+        | ["media", "chat", conv, ..]
+        | ["media", "generated", conv, ..]
+        | ["turn-baselines", conv, ..] => conv.to_string(),
+        ["captures", _, conv, ..] => conv.to_string(),
+        _ => String::new(),
+    }
 }
 
-pub fn media_abs_path(storage_rel_path: &str) -> Result<PathBuf> {
+/// Host file for a stored `home:` / `data:` path.
+///
+/// 用户树从**相对段里自带的会话 id** 推出（登录用户忽略会话 id），不再问线程绑定：
+/// 这里要的是宿主路径，而线程绑定描述的是「本次调用属于谁」，回合外（后台 / 面板 /
+/// 历史附件）根本拿不到它。
+///
+/// 卷根与判定都交给用户卷环境：[`user_volume_env`] 的 `home_root()` / `data_root()`
+/// 就是这个用户的两棵树，存在性与 `canonicalize` 问环境而不是问宿主。
+fn resolve_user_rel_host(
+    stored: &crate::user_data_paths::UserRelPath,
+    actor: Option<&str>,
+) -> Result<PathBuf> {
+    let conv = conversation_segment_from_user_rel(stored);
+    let uid = if conv.is_empty() {
+        actor.unwrap_or_default().to_string()
+    } else {
+        session_user_id_for_conversation(&conv)?
+    };
+    if uid.is_empty() && conv.is_empty() {
+        log::warn!("media: user relative path has no session user");
+        anyhow::bail!("媒体路径缺少当前用户");
+    }
+    let env = user_volume_env(&uid, &conv)?;
+    let root = match stored.root {
+        crate::user_data_paths::UserRootKind::Home => env.home_root(),
+        crate::user_data_paths::UserRootKind::Data => env.data_root(),
+    };
+    if root.as_os_str().is_empty() {
+        log::warn!("media: user volume env has no root for {:?}", stored.root);
+        anyhow::bail!("会话环境缺少目录根");
+    }
+    let path = stored.join_host(env.home_root(), env.data_root());
+    if !path.starts_with(root) {
+        log::warn!(
+            "media: user relative path escaped {} -> {}",
+            root.display(),
+            path.display()
+        );
+        anyhow::bail!("媒体文件不在当前用户目录内");
+    }
+    if is_file_in(env.as_ref(), &path) {
+        let canonical = env
+            .canonicalize(&path)
+            .with_context(|| format!("canonicalize {}", path.display()))?;
+        if !canonical.starts_with(root) {
+            log::warn!(
+                "media: canonical path left user tree {}",
+                canonical.display()
+            );
+            anyhow::bail!("媒体文件不在当前用户目录内");
+        }
+        return Ok(canonical);
+    }
+    log::warn!("media: user file missing {}", path.display());
+    anyhow::bail!("media file not found under user data: {}", path.display())
+}
+
+/// Path the model should see for a stored key or an on-disk file.
+///
+/// Stored keys join the session root. A path already inside the session is
+/// returned unchanged. A host path is translated into the session. Anything
+/// that does not map is refused, so a host absolute path is not shown.
+///
+/// 环境按**显式会话 id** 查（`env_for_conversation`）；调用方已经持有会话环境时用
+/// [`model_visible_path_in`]，不要再按 id 猜一次。
+pub fn model_visible_path(conversation_id: &str, raw: &str) -> Result<String> {
+    model_visible_path_in(None, conversation_id, raw)
+}
+
+/// [`model_visible_path`] 的显式环境版本。
+pub fn model_visible_path_in(
+    env: Option<&dyn crate::env::Environment>,
+    conversation_id: &str,
+    raw: &str,
+) -> Result<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        anyhow::bail!("媒体路径为空");
+    }
+    let owned;
+    let env = match env {
+        Some(env) => env,
+        None => {
+            owned = crate::env::session_env::env_for_conversation(conversation_id)
+                .context("媒体路径缺少当前用户的执行环境")?;
+            owned.as_ref()
+        }
+    };
+    if env.path_map().is_host_passthrough() {
+        log::warn!(
+            "media: model path refused passthrough conversation={}",
+            conversation_id.trim()
+        );
+        anyhow::bail!("缺少当前用户的执行环境");
+    }
+    if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(raw) {
+        let root = match stored.root {
+            crate::user_data_paths::UserRootKind::Home => env.home_root(),
+            crate::user_data_paths::UserRootKind::Data => env.data_root(),
+        };
+        if root.as_os_str().is_empty() {
+            log::warn!(
+                "media: model path missing session root conversation={}",
+                conversation_id.trim()
+            );
+            anyhow::bail!("会话环境缺少目录根");
+        }
+        let path = root.join(&stored.rel);
+        log::info!(
+            "media: model path conversation={} path={}",
+            conversation_id.trim(),
+            path.display()
+        );
+        return Ok(path.display().to_string());
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Ok(raw.to_string());
+    }
+    if env.path_map().contains_guest(path) {
+        return Ok(raw.to_string());
+    }
+    match env.path_map().to_agent(path) {
+        Ok(guest) => {
+            log::info!(
+                "media: model path mapped conversation={} path={}",
+                conversation_id.trim(),
+                guest.display()
+            );
+            Ok(guest.display().to_string())
+        }
+        Err(error) => {
+            log::warn!(
+                "media: model path refused unmapped host path conversation={}: {error:#}",
+                conversation_id.trim()
+            );
+            Err(error)
+        }
+    }
+}
+
+/// Path the model should see: the current session root plus the relative segment.
+///
+/// 会话环境按**相对路径里自带的会话 id** 查；调用方持有环境时用
+/// [`session_display_path_in`]。
+pub fn session_display_path(storage_rel_path: &str) -> Result<String> {
+    session_display_path_in(None, storage_rel_path)
+}
+
+/// [`session_display_path`] 的显式环境版本。
+pub fn session_display_path_in(
+    env: Option<&dyn crate::env::Environment>,
+    storage_rel_path: &str,
+) -> Result<String> {
+    if crate::user_data_paths::is_host_absolute(storage_rel_path) {
+        log::warn!("media: model path refused host absolute path");
+        anyhow::bail!("宿主绝对路径不能打开");
+    }
+    let owned;
+    let env = match env {
+        Some(env) => env,
+        None => {
+            owned = session_env_for_storage_rel(storage_rel_path)
+                .context("媒体路径缺少当前用户的执行环境")?;
+            owned.as_ref()
+        }
+    };
+    if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(storage_rel_path) {
+        let root = match stored.root {
+            crate::user_data_paths::UserRootKind::Home => env.home_root(),
+            crate::user_data_paths::UserRootKind::Data => env.data_root(),
+        };
+        return Ok(root.join(&stored.rel).display().to_string());
+    }
+    // 只用于展示：路径归属由 rel 自带的会话段决定，不读线程身份。
+    let host = media_abs_path_unscoped(storage_rel_path)?;
+    env.path_map()
+        .to_agent(&host)
+        .map(|path| path.display().to_string())
+}
+
+/// 媒体相对路径里编码的会话 id → 该会话的环境（只查缓存，不建沙箱）。
+fn session_env_for_storage_rel(storage_rel_path: &str) -> Option<Arc<dyn crate::env::Environment>> {
+    let conv = conversation_segment_from_storage_rel(storage_rel_path)?;
+    crate::env::session_env::env_for_conversation(&conv)
+}
+
+fn conversation_segment_from_storage_rel(storage_rel_path: &str) -> Option<String> {
+    if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(storage_rel_path) {
+        let conv = conversation_segment_from_user_rel(&stored);
+        if !conv.is_empty() {
+            return Some(conv);
+        }
+    }
+    parse_storage_rel(storage_rel_path)
+        .ok()
+        .map(|parsed| parsed.conversation_segment)
+        .filter(|conv| !conv.is_empty())
+}
+
+pub fn conversation_media_root() -> Result<PathBuf> {
+    Ok(app_data()?.join(CONVERSATION_MEDIA_DIR))
+}
+
+/// 会话作用域的媒体路径解析：**actor 必须由调用方显式给出**。
+///
+/// 这里不读任何线程身份（`current_identity` / 线程槽）：同一 rel 在后台线程和
+/// 回合线程上必须得到同一个结果。`actor = None` 时用户作用域路径会被
+/// [`verify_storage_rel_access`] fail-closed 拒绝。
+pub fn media_abs_path(actor: Option<&str>, storage_rel_path: &str) -> Result<PathBuf> {
+    media_abs_path_for(actor, storage_rel_path)
+}
+
+/// 显式操作者的媒体路径解析（入口层已解析出身份时用这个）。
+///
+/// `actor = None` 时用户作用域路径会被 [`verify_storage_rel_access`] 拒绝；
+/// 已经有自己授权判定的入口（服务端 `require_media_rel_access`、webhook 的
+/// 会话校验）请显式用 [`media_abs_path_unscoped`]，不要靠这里放行。
+pub fn media_abs_path_for(actor: Option<&str>, storage_rel_path: &str) -> Result<PathBuf> {
+    if crate::user_data_paths::is_host_absolute(storage_rel_path) {
+        log::warn!("media: refuse host absolute path {}", storage_rel_path);
+        anyhow::bail!("宿主绝对路径不能打开");
+    }
+    if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(storage_rel_path) {
+        return resolve_user_rel_host(&stored, actor);
+    }
+    let io = host_io();
+    let rel = storage_rel_path.trim().trim_start_matches('/');
+    if rel.starts_with(&format!("{LAYOUT_VERSION_PREFIX}/")) {
+        if let Err(e) = verify_storage_rel_access(actor, storage_rel_path) {
+            log::info!("media_abs_path verify_storage_rel_access FAILED: {e:#}");
+            return Err(e);
+        }
+        let path = resolve_v2_host_path(storage_rel_path)?;
+        if io.exists(&path) {
+            return Ok(path);
+        }
+        anyhow::bail!("media file not found under user data: {}", path.display());
+    }
     if is_app_data_subtree_rel(storage_rel_path) {
-        let path = app_data_dir()?.join(storage_rel_path.trim().trim_start_matches('/'));
-        if path.exists() {
+        let path = app_data()?.join(rel);
+        if io.exists(&path) {
             return Ok(path);
         }
         anyhow::bail!("media file not found under app data: {}", path.display());
     }
-    if let Err(e) = verify_storage_rel_access(storage_rel_path) {
+    if let Err(e) = verify_storage_rel_access(actor, storage_rel_path) {
         log::info!("media_abs_path verify_storage_rel_access FAILED: {e:#}");
         return Err(e);
     }
@@ -199,12 +512,29 @@ pub fn media_abs_path(storage_rel_path: &str) -> Result<PathBuf> {
 
 /// Resolve a storage rel path without session-user scoping (server outbound / allowlisted reads).
 pub fn media_abs_path_unscoped(storage_rel_path: &str) -> Result<PathBuf> {
+    if crate::user_data_paths::is_host_absolute(storage_rel_path) {
+        log::warn!("media: refuse host absolute path {}", storage_rel_path);
+        anyhow::bail!("宿主绝对路径不能打开");
+    }
+    if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(storage_rel_path) {
+        // 真的不读身份：归属只从 rel 自带的会话段推出（`resolve_user_rel_host`）。
+        // 没有会话段的路径（例如 `data:memories/…`）在这里解析不出来——调用方要
+        // 么先自己确认归属，要么显式用 `media_abs_path_for(Some(actor), …)`。
+        return resolve_user_rel_host(&stored, None);
+    }
     let rel = storage_rel_path.trim().trim_start_matches('/');
     if rel.is_empty() || rel.contains("..") {
         anyhow::bail!("invalid media rel path");
     }
+    let io = host_io();
+    if rel.starts_with(&format!("{LAYOUT_VERSION_PREFIX}/")) {
+        let path = resolve_v2_host_path(storage_rel_path)?;
+        if is_file_in(io.as_ref(), &path) {
+            return Ok(path);
+        }
+    }
     let primary = conversation_media_root()?.join(rel);
-    if primary.is_file() {
+    if is_file_in(io.as_ref(), &primary) {
         return Ok(primary);
     }
     // Legacy `{conv}/{file}` paths remain readable after user-scoped layout migration.
@@ -213,15 +543,15 @@ pub fn media_abs_path_unscoped(storage_rel_path: &str) -> Result<PathBuf> {
             let legacy = conversation_media_root()?
                 .join(&parsed.conversation_segment)
                 .join(&parsed.file_name);
-            if legacy.is_file() {
+            if is_file_in(io.as_ref(), &legacy) {
                 return Ok(legacy);
             }
         }
     }
     // `generated-media/…` and other app-data subtrees (not under conversation-media/).
-    if let Ok(data_dir) = app_data_dir() {
+    if let Ok(data_dir) = app_data() {
         let under_data = data_dir.join(rel);
-        if under_data.is_file() {
+        if is_file_in(io.as_ref(), &under_data) {
             return Ok(under_data);
         }
     }
@@ -230,9 +560,10 @@ pub fn media_abs_path_unscoped(storage_rel_path: &str) -> Result<PathBuf> {
 
 /// True when `path` resolves under the Pointer app data directory.
 pub fn path_under_app_data(path: &Path) -> Result<bool> {
-    let root = app_data_dir()?.canonicalize().context("app data dir")?;
-    let canonical = path
-        .canonicalize()
+    let io = host_io();
+    let root = io.canonicalize(&app_data()?).context("app data dir")?;
+    let canonical = io
+        .canonicalize(path)
         .with_context(|| format!("resolve media path {}", path.display()))?;
     Ok(canonical.starts_with(&root))
 }
@@ -246,18 +577,17 @@ pub fn path_is_under_app_data(path: &Path) -> bool {
                 "path_is_under_app_data canonicalize failed path={}: {e:#}; trying prefix check",
                 path.display()
             );
-            app_data_dir()
-                .ok()
-                .is_some_and(|root| path.starts_with(&root))
+            app_data().ok().is_some_and(|root| path.starts_with(&root))
         }
     }
 }
 
 /// Map an on-disk file under app data to a storage rel path for API / IM delivery.
 pub fn app_data_media_rel_from_abs(path: &Path) -> Option<String> {
-    let data_dir = app_data_dir().ok()?;
-    let abs = path.canonicalize().ok()?;
-    let root = data_dir.canonicalize().ok()?;
+    let io = host_io();
+    let data_dir = app_data().ok()?;
+    let abs = io.canonicalize(path).ok()?;
+    let root = io.canonicalize(&data_dir).ok()?;
     let rel = abs.strip_prefix(&root).ok()?;
     let rel_str = rel.to_string_lossy().replace('\\', "/");
     if let Some(stripped) = rel_str.strip_prefix("conversation-media/") {
@@ -270,7 +600,65 @@ pub fn app_data_media_rel_from_abs(path: &Path) -> Option<String> {
     None
 }
 
-pub fn save_attachment_bytes(
+/// 宿主绝对路径 → 用户卷相对键（`home:{rel}` / `data:{rel}`）。
+///
+/// 卷根取**给定会话环境**的两棵根：容器里 `home_root` / `data_root` 是 guest
+/// `/home/pointer` / `/data`，经路径表翻成宿主上的挂载目录。所以容器里写下的
+/// `/data/workspaces/x/a.txt` 与宿主 `users/{key}/data/workspaces/x/a.txt` 编码出
+/// 同一个键——容器重建后键仍然指向同一份文件。
+///
+/// 恒等映射（整机视图）一律返回 `None`：那两棵根不是用户卷。
+/// `abs_host_path` 先 canonicalize 再比前缀，`..` 与符号链接都逃不出卷根。
+pub fn user_volume_rel_from_abs(
+    env: &dyn crate::env::Environment,
+    abs_host_path: &Path,
+) -> Option<String> {
+    use crate::user_data_paths::{UserRelPath, UserRootKind};
+
+    if env.path_map().is_host_passthrough() {
+        return None;
+    }
+    // 宿主口径的 realpath：`..` 与符号链接在这里被解开，之后才比卷根前缀。
+    let host = crate::env::process_io();
+    let abs = host.canonicalize(abs_host_path).ok()?;
+    // home 与 data 在真实布局里是兄弟目录；万一被指到同一棵树上，取更深的那条根。
+    let mut best: Option<(usize, UserRelPath)> = None;
+    for root in [UserRootKind::Home, UserRootKind::Data] {
+        let guest_root = match root {
+            UserRootKind::Home => env.home_root(),
+            UserRootKind::Data => env.data_root(),
+        };
+        if guest_root.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(host_root) = env.path_map().to_host(guest_root) else {
+            continue;
+        };
+        let host_root = host.canonicalize(&host_root).unwrap_or(host_root);
+        let Ok(rel) = abs.strip_prefix(&host_root) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(stored) = UserRelPath::new(root, rel) else {
+            continue;
+        };
+        let depth = host_root.components().count();
+        if best.as_ref().is_none_or(|(current, _)| depth > *current) {
+            best = Some((depth, stored));
+        }
+    }
+    best.map(|(_, stored)| stored.encode())
+}
+
+/// 保存附件字节到用户卷（**环境版**）。
+///
+/// 路径用 `env.data_root()` 拼、落盘走 `env.write_file`：容器档位下写的是容器里的
+/// `/data/attachments/{conv}`，local 档位下就是宿主上的同一棵目录。返回的 rel 不变
+/// （`data:attachments/{conv}/{id}_{name}`），与读路径共用同一套编码。
+pub fn save_attachment_bytes_in(
+    env: &dyn Environment,
     conversation_id: &str,
     _attachment_id: &str,
     bytes: &[u8],
@@ -279,10 +667,12 @@ pub fn save_attachment_bytes(
     if conversation_id.trim().is_empty() {
         anyhow::bail!("conversation_id required");
     }
-    let (dir, rel_base) = sandbox_attachment_rel(conversation_id)?;
-    let (id, file_path, mut file) = create_sandbox_attachment_file(&dir, file_name)?;
-    if let Err(e) = file.write_all(bytes) {
-        let _ = fs::remove_file(&file_path);
+    let (dir, rel_base) = attachment_dir_in_env(env, conversation_id)?;
+    env.create_dir_all(&dir)
+        .with_context(|| format!("create attachment dir {}", dir.display()))?;
+    let (id, file_path) = reserve_attachment_file_in(env, &dir, file_name)?;
+    if let Err(e) = env.write_file(&file_path, bytes) {
+        let _ = env.remove_file(&file_path);
         return Err(e).with_context(|| format!("write attachment file {}", file_path.display()));
     }
     let file_name = file_path
@@ -291,7 +681,8 @@ pub fn save_attachment_bytes(
         .context("sandbox attachment filename is not UTF-8")?;
     let rel = format!("{rel_base}/{file_name}");
     log::info!(
-        "save_attachment_bytes conv={conversation_id} id={id} -> {} rel={} ({} bytes)",
+        "save_attachment_bytes conv={conversation_id} id={id} env={:?} -> {} rel={} ({} bytes)",
+        env.kind(),
         file_path.display(),
         rel,
         bytes.len()
@@ -299,11 +690,27 @@ pub fn save_attachment_bytes(
     Ok(rel)
 }
 
+/// 过渡期签名：自己取环境（用户卷宿主视图，[`EnvUse::Volume`]）后委托
+/// [`save_attachment_bytes_in`]。新代码请显式传环境。
+pub fn save_attachment_bytes(
+    conversation_id: &str,
+    attachment_id: &str,
+    bytes: &[u8],
+    file_name: &str,
+) -> Result<String> {
+    let env = attachment_write_env(conversation_id)?;
+    save_attachment_bytes_in(env.as_ref(), conversation_id, attachment_id, bytes, file_name)
+}
+
 /// Copy a local filesystem file into the conversation sandbox (no base64 / full-buffer IPC).
 ///
 /// Used by desktop Composer when the user picks or drops a path. Videos are rejected —
 /// they must go through the OSS upload path.
-pub fn save_attachment_from_path(
+///
+/// **环境版**：源是宿主文件选择器给出的绝对路径（不在用户卷里，只能按宿主读），
+/// 目标经 `env` 落盘。读取体积受 [`ensure_composer_attachment_size`] 约束。
+pub fn save_attachment_from_path_in(
+    env: &dyn Environment,
     conversation_id: &str,
     source_path: &Path,
     file_name: &str,
@@ -313,7 +720,9 @@ pub fn save_attachment_from_path(
     }
     let source = super::access::normalize_user_path(&source_path.to_string_lossy())
         .with_context(|| format!("normalize attachment source {}", source_path.display()))?;
-    if !source.is_file() {
+    // 源是宿主文件选择器给出的路径（不在用户卷里）：只有宿主环境看得见。
+    let io = host_io();
+    if !is_file_in(io.as_ref(), &source) {
         anyhow::bail!("文件不存在: {}", source.display());
     }
     let display_name = {
@@ -332,21 +741,21 @@ pub fn save_attachment_from_path(
     if super::video::is_video_file_name(&display_name) {
         anyhow::bail!("视频请通过 OSS 上传，勿直接复制到沙箱");
     }
-    let meta = fs::metadata(&source)
+    let meta = io
+        .metadata(&source)
         .with_context(|| format!("stat attachment source {}", source.display()))?;
-    ensure_composer_attachment_size(meta.len(), &display_name)?;
+    ensure_composer_attachment_size(meta.len, &display_name)?;
 
-    let (dir, rel_base) = sandbox_attachment_rel(conversation_id)?;
-    let (id, dest_path, mut dest) = create_sandbox_attachment_file(&dir, &display_name)?;
-    let copy_result = (|| -> Result<u64> {
-        let mut src = fs::File::open(&source)
-            .with_context(|| format!("open attachment source {}", source.display()))?;
-        std::io::copy(&mut src, &mut dest)
-            .with_context(|| format!("copy attachment to {}", dest_path.display()))
-    })();
-    if let Err(e) = copy_result {
-        let _ = fs::remove_file(&dest_path);
-        return Err(e);
+    let (dir, rel_base) = attachment_dir_in_env(env, conversation_id)?;
+    env.create_dir_all(&dir)
+        .with_context(|| format!("create attachment dir {}", dir.display()))?;
+    let (id, dest_path) = reserve_attachment_file_in(env, &dir, &display_name)?;
+    let bytes = io
+        .read_file(&source)
+        .with_context(|| format!("read attachment source {}", source.display()))?;
+    if let Err(e) = env.write_file(&dest_path, &bytes) {
+        let _ = env.remove_file(&dest_path);
+        return Err(e).with_context(|| format!("write attachment to {}", dest_path.display()));
     }
     let stored_name = dest_path
         .file_name()
@@ -358,13 +767,25 @@ pub fn save_attachment_from_path(
         source.display(),
         dest_path.display(),
         rel,
-        meta.len()
+        meta.len
     );
     Ok(rel)
 }
 
+/// 过渡期签名：自己取环境后委托 [`save_attachment_from_path_in`]。
+pub fn save_attachment_from_path(
+    conversation_id: &str,
+    source_path: &Path,
+    file_name: &str,
+) -> Result<String> {
+    let env = attachment_write_env(conversation_id)?;
+    save_attachment_from_path_in(env.as_ref(), conversation_id, source_path, file_name)
+}
+
+/// 读取媒体字节。**不读线程身份**：先按「无 actor」解析，被拒后再走 unscoped
+/// （归属由 rel 自带的会话段决定），因此后台线程与回合线程结果一致。
 pub fn read_media_bytes(storage_rel_path: &str) -> Result<Vec<u8>> {
-    let path = match media_abs_path(storage_rel_path) {
+    let path = match media_abs_path(None, storage_rel_path) {
         Ok(p) => p,
         Err(e) if e.to_string().contains("media access denied") => {
             log::info!(
@@ -374,12 +795,19 @@ pub fn read_media_bytes(storage_rel_path: &str) -> Result<Vec<u8>> {
         }
         Err(e) => return Err(e),
     };
-    fs::read(&path).with_context(|| format!("read media file {}", path.display()))
+    host_io()
+        .read_file(&path)
+        .with_context(|| format!("read media file {}", path.display()))
 }
 
 /// Absolute path, MIME, and file name for HTTP download/stream handlers (storage rel).
-pub fn chat_media_file_meta(storage_rel_path: &str) -> Result<(PathBuf, String, String)> {
-    let path = media_abs_path(storage_rel_path)?;
+///
+/// `actor` 由 HTTP 入口显式给出（请求已认证的用户）；没有 fallback，拿不到就拒绝。
+pub fn chat_media_file_meta(
+    actor: Option<&str>,
+    storage_rel_path: &str,
+) -> Result<(PathBuf, String, String)> {
+    let path = media_abs_path(actor, storage_rel_path)?;
     media_file_meta_from_path(&path)
 }
 
@@ -394,7 +822,7 @@ pub fn chat_media_ref_file_meta(media_ref: &str) -> Result<(PathBuf, String, Str
         .map(str::trim)
         .unwrap_or(trimmed);
     let path = resolve_local_media_path(rel)?;
-    if !path.is_file() {
+    if !is_file_in(host_io().as_ref(), &path) {
         anyhow::bail!("media file not found: {}", path.display());
     }
     media_file_meta_from_path(&path)
@@ -418,11 +846,12 @@ pub fn stored_wav_sibling_rel(storage_rel_path: &str) -> Option<String> {
         return None;
     }
     let wav_rel = format!("{}wav", &rel[..rel.len() - 3]);
-    let path = match media_abs_path(&wav_rel) {
+    // 同目录的 wav 兄弟文件：归属由 rel 自带，不读线程身份。
+    let path = match media_abs_path_unscoped(&wav_rel) {
         Ok(p) => p,
         Err(_) => return None,
     };
-    if path.is_file() {
+    if is_file_in(host_io().as_ref(), &path) {
         Some(wav_rel)
     } else {
         None
@@ -465,16 +894,199 @@ fn wav_sibling_abs_path(path: &Path) -> Option<PathBuf> {
     }
     let wav_name = format!("{}wav", &name[..name.len() - 3]);
     let wav_path = path.with_file_name(wav_name);
-    if wav_path.is_file() {
+    if is_file_in(host_io().as_ref(), &wav_path) {
         Some(wav_path)
     } else {
         None
     }
 }
 
-pub fn read_chat_media_preview(storage_rel_path: &str) -> Result<ChatMediaPreview> {
-    let path = media_abs_path(storage_rel_path)?;
-    read_file_preview(&path)
+/// 聊天附件预览。
+///
+/// `env` **必填**：环境由调用方按身份解析（有会话 → `env_for_conversation`；没有 →
+/// 当前用户的环境）。这里不再按路径长相「猜」环境，也不再有「宿主读失败再试环境」
+/// 之类的跨档位回落。
+///
+/// 档位只按 [`crate::env::EnvKind`] 判：
+///
+/// - `Local`：`storage_rel_path` 解成宿主路径直读（附件就在这台机器上）；
+/// - 其余档位（docker / envd / 桌面容器）：一律解成**容器坐标**再经该环境读
+///   （见 [`media_path_in_env`]：`data:` / `home:` 用户卷编码、历史 v2 键、路径表翻译），
+///   读不到就报错、**不回落宿主直读**。
+pub fn read_chat_media_preview_in_env(
+    actor: Option<&str>,
+    storage_rel_path: &str,
+    env: &std::sync::Arc<dyn crate::env::Environment>,
+) -> Result<ChatMediaPreview> {
+    if env.kind() == crate::env::EnvKind::Local {
+        let path = media_abs_path(actor, storage_rel_path)?;
+        return read_file_preview(&path, env);
+    }
+    let guest = media_path_in_env(env.as_ref(), storage_rel_path).map_err(|error| {
+        log::warn!(
+            "chat media preview: sandbox refuses host fallback rel={storage_rel_path}: {error:#}"
+        );
+        error
+    })?;
+    let path = wav_sibling_in_env(env.as_ref(), &guest);
+    log::info!(
+        "chat media preview via environment rel={storage_rel_path} guest={}",
+        path.display()
+    );
+    let body = crate::workspace_read::media_body_for_streaming(
+        env.as_ref(),
+        &path,
+        MEDIA_REF_ENV_PREVIEW_MAX_BYTES,
+    )
+    .with_context(|| format!("read chat media {storage_rel_path} via environment"))?;
+    let bytes = read_media_body(body)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("attachment")
+        .to_string();
+    let mime_type = mime_from_path(&path);
+    finish_media_preview(bytes, &file_name, &mime_type, None, env)
+}
+
+/// 聊天附件下载 / 流式播放的字节来源。规则同 [`read_chat_media_preview_in_env`]。
+pub fn chat_media_body_in_env(
+    actor: Option<&str>,
+    storage_rel_path: &str,
+    env: &dyn crate::env::Environment,
+    max_bytes: u64,
+) -> Result<(crate::workspace_read::WorkspaceMediaBody, String, String)> {
+    if env.kind() != crate::env::EnvKind::Local {
+        let guest = media_path_in_env(env, storage_rel_path).map_err(|error| {
+            log::warn!(
+                "chat media body: sandbox refuses host fallback rel={storage_rel_path}: {error:#}"
+            );
+            error
+        })?;
+        log::info!(
+            "chat media body via environment rel={storage_rel_path} guest={}",
+            guest.display()
+        );
+        let body = crate::workspace_read::media_body_for_streaming(env, &guest, max_bytes)
+            .with_context(|| format!("read chat media {storage_rel_path} via environment"))?;
+        let file_name = guest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("attachment")
+            .to_string();
+        let mime_type = mime_from_path(&guest);
+        return Ok((body, mime_type, file_name));
+    }
+    let (path, mime_type, file_name) = chat_media_file_meta(actor, storage_rel_path)?;
+    Ok((
+        crate::workspace_read::WorkspaceMediaBody::HostPath(path),
+        mime_type,
+        file_name,
+    ))
+}
+
+/// 沙箱档位下把 `storage_rel_path` 解成**环境内路径**（容器坐标）。
+///
+/// 附件写入用的是 `data:attachments/{conv}/{file}`（[`crate::user_data_paths::UserRelPath::encode`]），
+/// 这类路径本来就在容器里可见（`users/{key}/data` → `/data`，`users/{key}/home` → `/home/pointer`），
+/// 只是没被解码。回落顺序：
+///
+/// 1. `data:` / `home:` 用户卷编码 → `env.data_root()` / `env.home_root()` 拼上 rel 自带段
+///    （`..`、绝对路径由 [`crate::user_data_paths::UserRelPath::decode`] 拒绝）。
+/// 2. 历史 v2 键 `v2/{user}/{kind}/{conv}/{file}` → guest `/data/...`（[`v2_guest_data_path`]，逻辑不变）。
+/// 3. 其余（`conversation-media/…`、`generated-media/…`）→ 宿主路径再经路径表翻成环境路径；
+///    映射不出来就报「文件不在会话数据卷内」，**不回落宿主直读**。
+pub fn media_path_in_env(
+    env: &dyn crate::env::Environment,
+    storage_rel_path: &str,
+) -> Result<PathBuf> {
+    if crate::user_data_paths::is_host_absolute(storage_rel_path) {
+        log::warn!("media: refuse host absolute path {storage_rel_path}");
+        anyhow::bail!("宿主绝对路径不能打开");
+    }
+    let raw = storage_rel_path.trim();
+    let declared_user_rel = raw.starts_with("data:") || raw.starts_with("home:");
+    if declared_user_rel || crate::user_data_paths::UserRelPath::decode(raw).is_ok() {
+        // 声明成用户卷的路径解析失败就拒绝，不再改判成别的布局（`..` / 绝对段一律不落地）。
+        let stored = crate::user_data_paths::UserRelPath::decode(raw)
+            .with_context(|| format!("无效的用户卷路径: {storage_rel_path}"))?;
+        let root = match stored.root {
+            crate::user_data_paths::UserRootKind::Home => env.home_root(),
+            crate::user_data_paths::UserRootKind::Data => env.data_root(),
+        };
+        if root.as_os_str().is_empty() {
+            anyhow::bail!("会话环境缺少目录根: {storage_rel_path}");
+        }
+        let path = root.join(&stored.rel);
+        if !path.starts_with(root) {
+            anyhow::bail!("文件不在会话数据卷内: {storage_rel_path}");
+        }
+        return Ok(path);
+    }
+    if let Ok(guest) = v2_guest_data_path(storage_rel_path) {
+        return Ok(guest);
+    }
+    let host = media_abs_path_unscoped(storage_rel_path)?;
+    env.path_map()
+        .to_agent(&host)
+        .with_context(|| format!("文件不在会话数据卷内: {storage_rel_path}"))
+}
+
+/// v2 `storage_rel_path` → guest `/data/{kind}/{conversation}/{file}`.
+fn v2_guest_data_path(storage_rel_path: &str) -> Result<PathBuf> {
+    let parsed = parse_storage_rel(storage_rel_path)?;
+    if !parsed.versioned {
+        anyhow::bail!("not a v2 data-volume path");
+    }
+    let kind = parsed.kind.as_deref().unwrap_or("attachments");
+    let mut path = PathBuf::from(crate::env::mounts::GUEST_DATA);
+    for segment in kind.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            anyhow::bail!("invalid v2 data kind");
+        }
+        path.push(segment);
+    }
+    if parsed.conversation_segment.is_empty()
+        || parsed.conversation_segment == "."
+        || parsed.conversation_segment == ".."
+        || parsed.file_name.is_empty()
+        || parsed.file_name.contains('/')
+        || parsed.file_name == "."
+        || parsed.file_name == ".."
+    {
+        anyhow::bail!("invalid v2 data path");
+    }
+    path.push(&parsed.conversation_segment);
+    path.push(&parsed.file_name);
+    Ok(path)
+}
+
+fn wav_sibling_in_env(env: &dyn crate::env::Environment, path: &Path) -> PathBuf {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return path.to_path_buf();
+    };
+    let lower = name.to_ascii_lowercase();
+    if !lower.ends_with(".bin") {
+        return path.to_path_buf();
+    }
+    let wav_name = format!("{}wav", &name[..name.len() - 3]);
+    let wav_path = path.with_file_name(wav_name);
+    match env.metadata(&wav_path) {
+        Ok(meta) if meta.is_file => wav_path,
+        Ok(_) => path.to_path_buf(),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+fn read_media_body(body: crate::workspace_read::WorkspaceMediaBody) -> Result<Vec<u8>> {
+    match body {
+        crate::workspace_read::WorkspaceMediaBody::HostPath(host) => host_io()
+            .read_file(&host)
+            .with_context(|| format!("read media file {}", host.display())),
+        crate::workspace_read::WorkspaceMediaBody::Inline(bytes) => Ok(bytes),
+    }
 }
 
 /// Preview a media reference from assistant `MEDIA:` markers or attachment metadata.
@@ -494,14 +1106,157 @@ pub fn read_media_ref_preview(media_ref: &str) -> Result<ChatMediaPreview> {
     }
 
     let path = resolve_local_media_path(rel)?;
-    assert_app_media_preview_allowed(&path)?;
-    read_file_preview(&path)
+    // 这条路径解析出来的是**宿主应用数据**里的附件（`resolve_local_media_path`）：
+    // 读取与转码显式给宿主环境，不按部署档位猜。沙箱档位的 guest 路径由
+    // [`read_media_ref_preview_in_env`] 的 env 分支接手。
+    let host = crate::env::host_env();
+    assert_app_media_preview_allowed(host.as_ref(), &path)?;
+    read_file_preview(&path, &host)
 }
 
-fn read_file_preview(path: &Path) -> Result<ChatMediaPreview> {
-    assert_app_media_preview_allowed(path)?;
+/// 沙箱档位下媒体引用预览的整段读上限（32 MB，与工作区在线预览同一口径）。
+pub const MEDIA_REF_ENV_PREVIEW_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 沙箱档位下媒体引用**下载**的整段读上限（256 MB）。
+///
+/// 沙箱档位（docker / envd）字节一律经 Environment 整段读进内存；超过上限明确报错，
+/// 不静默截断。local 恒等映射仍走宿主流式，不受此上限约束。
+pub const MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 媒体引用在**会话环境内**的路径。
+///
+/// 只有绝对路径才按会话环境解析：相对 / 存储 rel 路径是应用数据目录里的附件，
+/// 宿主解析失败就是真的没有，不该拿去环境里猜。
+pub fn media_ref_env_path(media_ref: &str) -> Result<PathBuf> {
+    let trimmed = media_ref.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("empty media ref");
+    }
+    let rel = trimmed
+        .strip_prefix(MEDIA_URI_SCHEME)
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if path_has_traversal(rel) {
+        anyhow::bail!("media path traversal not allowed: {rel}");
+    }
+    let path = PathBuf::from(rel);
+    if !path.is_absolute() {
+        anyhow::bail!("media ref is not an absolute path: {rel}");
+    }
+    Ok(path)
+}
+
+/// 媒体引用的字节来源：按**环境档位**决定读哪一侧，不按「哪边读得到」兜底。
+///
+/// - `env = None` 或 `kind() == Local`：宿主口径（[`chat_media_ref_file_meta`]），
+///   交回 [`crate::workspace_read::WorkspaceMediaBody::HostPath`] 走宿主流式；
+/// - 其余档位（`Headless` / `Desktop`）：只走会话环境。沙箱里的 `MEDIA:` 引用是
+///   环境内路径（`/data/...`），宿主上没有这个文件——先试宿主只会把「容器里有」
+///   读成「文件不存在」。
+///
+/// 不做「先宿主、失败再环境」的两段式：应用数据里的历史附件（`conversation-media/`
+/// 这类相对路径）在沙箱档位下不在环境里，读不到就报错，不回落宿主。
+///
+/// 字节来源判定复用 [`crate::workspace_read::media_body_for_streaming`]：local 恒等
+/// → 宿主流式；沙箱档位一律经环境读（有上限）。
+pub fn media_ref_body_in_env(
+    media_ref: &str,
+    env: Option<&dyn crate::env::Environment>,
+    max_bytes: u64,
+) -> Result<(crate::workspace_read::WorkspaceMediaBody, String, String)> {
+    let Some(env) = env else {
+        return media_ref_body_on_host(media_ref);
+    };
+    if env.kind() == crate::env::EnvKind::Local {
+        return media_ref_body_on_host(media_ref);
+    }
+    // 只有绝对路径是环境内路径；相对 / 存储 rel 路径是宿主应用数据里的附件，
+    // 环境里没有对应的文件——报错，不回落宿主。
+    let path = media_ref_env_path(media_ref).map_err(|error| {
+        log::warn!("media ref body: sandbox refuses host fallback ref={media_ref}: {error:#}");
+        error
+    })?;
+    let body = crate::workspace_read::media_body_for_streaming(env, &path, max_bytes)
+        .with_context(|| format!("read media ref {media_ref} from session env"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("attachment")
+        .to_string();
+    let mime_type = mime_from_path(&path);
+    Ok((body, mime_type, file_name))
+}
+
+/// 宿主口径的媒体引用字节：只在 `env = None` / `Local` 档位用（宿主流式，不进内存）。
+fn media_ref_body_on_host(
+    media_ref: &str,
+) -> Result<(crate::workspace_read::WorkspaceMediaBody, String, String)> {
+    let (path, mime_type, file_name) = chat_media_ref_file_meta(media_ref)?;
+    Ok((
+        crate::workspace_read::WorkspaceMediaBody::HostPath(path),
+        mime_type,
+        file_name,
+    ))
+}
+
+/// 同 [`read_media_ref_preview`]，但按**会话环境**决定读哪一侧。
+///
+/// - `env = None` 或 `kind() == Local`：宿主口径（[`read_media_ref_preview`]）；
+/// - 其余档位（`Headless` / `Desktop`）：只走会话环境。沙箱里的 `MEDIA:` 引用是
+///   环境内路径（`/data/...`），宿主上没有这个文件——先试宿主只会把「容器里有」
+///   读成「文件不存在」。
+///
+/// 不做「先宿主、失败再环境」的两段式：应用数据里的历史附件（`conversation-media/`
+/// 这类相对路径）在沙箱档位下不在环境里，读不到就报错，不回落宿主。
+pub fn read_media_ref_preview_in_env(
+    media_ref: &str,
+    env: Option<&dyn crate::env::Environment>,
+) -> Result<ChatMediaPreview> {
+    let Some(env) = env else {
+        return read_media_ref_preview(media_ref);
+    };
+    if env.kind() == crate::env::EnvKind::Local {
+        return read_media_ref_preview(media_ref);
+    }
+    // 只有绝对路径是环境内路径；相对 / 存储 rel 路径是宿主应用数据里的附件，
+    // 环境里没有对应的文件。
+    let path = media_ref_env_path(media_ref)?;
+    let body = crate::workspace_read::media_body_for_streaming(
+        env,
+        &path,
+        MEDIA_REF_ENV_PREVIEW_MAX_BYTES,
+    )
+    .with_context(|| format!("read media ref {media_ref} from session env"))?;
+    let bytes = match body {
+        crate::workspace_read::WorkspaceMediaBody::HostPath(host) => host_io()
+            .read_file(&host)
+            .with_context(|| format!("read media file {}", host.display()))?,
+        crate::workspace_read::WorkspaceMediaBody::Inline(bytes) => bytes,
+    };
+    Ok(ChatMediaPreview {
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        mime_type: mime_from_path(&path),
+        file_name: path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("attachment")
+            .to_string(),
+    })
+}
+
+fn read_file_preview(
+    path: &Path,
+    env: &std::sync::Arc<dyn crate::env::Environment>,
+) -> Result<ChatMediaPreview> {
+    assert_app_media_preview_allowed(env.as_ref(), path)?;
+    // 这条路径是宿主口径（附件库 / 应用数据）：读字节问宿主环境，
+    // 会话环境的可见范围只有该用户的 home / data，答不了应用数据里的旧附件。
+    let io = host_io();
     if let Some(wav_path) = wav_sibling_abs_path(path) {
-        let bytes = fs::read(&wav_path)
+        let bytes = io
+            .read_file(&wav_path)
             .with_context(|| format!("read persisted wav {}", wav_path.display()))?;
         let file_name = wav_path
             .file_name()
@@ -514,30 +1269,45 @@ fn read_file_preview(path: &Path) -> Result<ChatMediaPreview> {
             file_name,
         });
     }
-    let bytes = fs::read(path).with_context(|| format!("read media file {}", path.display()))?;
+    let bytes = io
+        .read_file(path)
+        .with_context(|| format!("read media file {}", path.display()))?;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("attachment")
         .to_string();
     let mime_type = mime_from_path(path);
+    finish_media_preview(bytes, &file_name, &mime_type, Some(path), env)
+}
+
+fn finish_media_preview(
+    bytes: Vec<u8>,
+    file_name: &str,
+    mime_type: &str,
+    storage_abs: Option<&Path>,
+    env: &std::sync::Arc<dyn crate::env::Environment>,
+) -> Result<ChatMediaPreview> {
     let mime_lower = mime_type.to_ascii_lowercase();
     let needs_audio_transcode = mime_lower.starts_with("audio/") && mime_lower != "audio/wav"
         || file_name.to_ascii_lowercase().ends_with(".bin");
-    if needs_audio_transcode && crate::media::ffmpeg::ffmpeg_available() {
-        let storage_ctx = conversation_media_abs_to_rel(path).map(|rel| {
-            let (conv, id) =
-                parse_conversation_media_ids(&rel).unwrap_or((String::new(), String::new()));
-            crate::media::audio::AudioStorageContext {
-                storage_rel_path: Some(rel),
-                conversation_id: conv,
-                attachment_id: id,
-            }
-        });
+    if needs_audio_transcode && crate::media::ffmpeg::ffmpeg_available(env) {
+        let storage_ctx = storage_abs
+            .and_then(conversation_media_abs_to_rel)
+            .map(|rel| {
+                let (conv, id) =
+                    parse_conversation_media_ids(&rel).unwrap_or((String::new(), String::new()));
+                crate::media::audio::AudioStorageContext {
+                    storage_rel_path: Some(rel),
+                    conversation_id: conv,
+                    attachment_id: id,
+                }
+            });
         match crate::media::audio::prepare_audio_bytes_for_asr_cached(
+            env,
             &bytes,
-            &mime_type,
-            &file_name,
+            mime_type,
+            file_name,
             storage_ctx.as_ref(),
         ) {
             Ok(prepared) if prepared.mime_type == "audio/wav" => {
@@ -559,8 +1329,8 @@ fn read_file_preview(path: &Path) -> Result<ChatMediaPreview> {
     }
     Ok(ChatMediaPreview {
         data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-        mime_type,
-        file_name,
+        mime_type: mime_type.to_string(),
+        file_name: file_name.to_string(),
     })
 }
 
@@ -596,15 +1366,17 @@ fn mime_from_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn sandbox_attachment_filename_contains_twelve_hex_id() {
         let dir = std::env::temp_dir().join(format!("pointer-store-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
 
-        let (id, path, mut file) =
-            create_sandbox_attachment_file(&dir, "Quarterly report.pdf").unwrap();
-        file.write_all(b"test").unwrap();
+        let io = host_io();
+        let (id, path) = reserve_attachment_file_in(io.as_ref(), &dir, "Quarterly report.pdf")
+            .expect("reserve");
+        io.write_file(&path, b"test").expect("write");
         let rel = format!(
             "session-sandboxes/user-1/attachments/{}",
             path.file_name().unwrap().to_string_lossy()
@@ -616,7 +1388,7 @@ mod tests {
             short_attachment_id_from_sandbox_rel(&rel).as_deref(),
             Some(id.as_str())
         );
-        assert!(path.is_file());
+        assert!(is_file_in(io.as_ref(), &path));
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -649,13 +1421,113 @@ mod tests {
         fs::write(&src, &payload).expect("write src");
 
         let rel = save_attachment_from_path("conv-path-copy", &src, "photo.png").expect("copy");
-        assert!(rel.contains("session-sandboxes/"));
+        assert!(
+            rel.starts_with("data:attachments/"),
+            "expected user data rel, got {rel}"
+        );
         assert!(rel.contains("attachments/"));
         assert!(rel.ends_with("_photo.png") || rel.contains("_photo.png"));
 
-        let dest = media_abs_path(&rel).expect("resolve");
+        let dest = media_abs_path(None, &rel).expect("resolve");
         assert_eq!(fs::read(&dest).expect("read dest"), payload);
 
         let _ = fs::remove_dir_all(data.path());
+    }
+
+    #[test]
+    fn v2_attachment_is_not_resolved_under_app_data_v2_prefix() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let data = tempfile::tempdir().expect("app data");
+        crate::storage::set_test_app_data_dir(data.path().to_path_buf());
+        let rel = save_attachment_bytes("conv-v2-read", "ignored", b"hello-v2", "note.txt")
+            .expect("save");
+        assert!(rel.starts_with("data:attachments/"), "{rel}");
+        let path = crate::media::resolve::resolve_local_media_path(&rel).expect("resolve v2");
+        assert_eq!(fs::read(&path).expect("read"), b"hello-v2");
+        let mistaken = data.path().join(rel.trim_start_matches('/'));
+        assert_ne!(path, mistaken);
+        assert!(!mistaken.exists());
+    }
+
+    #[test]
+    fn absolute_storage_rel_is_not_opened() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let secret = tmp.path().join("secret.txt");
+        fs::write(&secret, b"host-secret").expect("write");
+        let err = media_abs_path(None, &secret.display().to_string()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("宿主绝对路径不能打开"), "{msg}");
+        assert!(!msg.contains("host-secret"), "{msg}");
+    }
+
+    fn volume_env(root: &Path) -> (crate::env::LocalEnv, PathBuf, PathBuf) {
+        let home = root.join("home");
+        let data = root.join("data");
+        let workspace = data.join("workspaces");
+        for dir in [&home, &data, &workspace] {
+            fs::create_dir_all(dir).expect("dir");
+        }
+        (
+            crate::env::LocalEnv::for_user(&home, &data, &workspace),
+            home,
+            data,
+        )
+    }
+
+    #[test]
+    fn user_volume_rel_encodes_data_and_home_roots() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (env, home, data) = volume_env(tmp.path());
+
+        let in_data = data
+            .join("workspaces")
+            .join("x")
+            .join("f4755a4a7c9e_fw.txt");
+        fs::create_dir_all(in_data.parent().expect("parent")).expect("dir");
+        fs::write(&in_data, b"data-bytes").expect("write");
+        let rel = user_volume_rel_from_abs(&env, &in_data).expect("data rel");
+        assert_eq!(rel, "data:workspaces/x/f4755a4a7c9e_fw.txt");
+        // 短 ID 沿用文件名里已有的 12 位前缀，不另起规则。
+        assert_eq!(
+            short_attachment_id_from_sandbox_rel(&rel).as_deref(),
+            Some("f4755a4a7c9e")
+        );
+
+        let in_home = home.join(".pointer").join("notes").join("a.txt");
+        fs::create_dir_all(in_home.parent().expect("parent")).expect("dir");
+        fs::write(&in_home, b"home-bytes").expect("write");
+        assert_eq!(
+            user_volume_rel_from_abs(&env, &in_home).as_deref(),
+            Some("home:.pointer/notes/a.txt")
+        );
+
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"x").expect("write");
+        assert!(user_volume_rel_from_abs(&env, &outside).is_none());
+    }
+
+    /// 符号链接指向卷外时，canonicalize 后不再落在卷根下 → 不编码。
+    #[cfg(unix)]
+    #[test]
+    fn user_volume_rel_rejects_symlink_escape() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (env, _home, data) = volume_env(tmp.path());
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"secret").expect("write");
+        let link = data.join("workspaces").join("leak.txt");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+        assert!(user_volume_rel_from_abs(&env, &link).is_none());
+    }
+
+    /// 整机恒等映射 / 未绑定环境没有「用户卷」，一律不编码。
+    #[test]
+    fn user_volume_rel_refuses_host_passthrough_env() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let env = crate::env::LocalEnv::new(tmp.path());
+        let file = tmp.path().join("a.txt");
+        fs::write(&file, b"x").expect("write");
+        assert!(user_volume_rel_from_abs(&env, &file).is_none());
+        let process = crate::env::process_io();
+        assert!(user_volume_rel_from_abs(process.as_ref(), &file).is_none());
     }
 }

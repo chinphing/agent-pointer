@@ -26,13 +26,13 @@ function project(partial: Partial<Project> & { id: string; workspaceRoot: string
 }
 
 describe('userSkillDirectoryCandidates', () => {
-  it('includes user and external skills with a source path', () => {
+  it('includes mutable user skills with a source path', () => {
     const skills = [
-      skill({ id: 'demo-submit', name: 'demo-submit', provenance: 'user', source: '/Users/u/.pointer/skills/demo-submit' }),
-      skill({ id: 'agent-browser', name: 'agent-browser', provenance: 'external', source: '/Users/u/.agents/skills/agent-browser' })
+      skill({ id: 'demo-submit', name: 'demo-submit', provenance: 'user', mutable: true, source: '/Users/u/.pointer/skills/demo-submit' }),
+      skill({ id: 'agent-browser', name: 'agent-browser', provenance: 'external', source: '/Users/u/.agents/skills/agent-browser' }),
+      skill({ id: 'pinned', name: 'pinned', provenance: 'user', mutable: false, source: '/Users/u/.pointer/skills/pinned' })
     ]
     expect(userSkillDirectoryCandidates(skills, [])).toEqual([
-      { name: 'agent-browser', path: '/Users/u/.agents/skills/agent-browser' },
       { name: 'demo-submit', path: '/Users/u/.pointer/skills/demo-submit' }
     ])
   })
@@ -69,7 +69,7 @@ describe('userSkillDirectoryCandidates', () => {
   it('dedupes same path and sorts by name', () => {
     const skills = [
       skill({ id: 'b', name: 'b', provenance: 'user', source: '/Users/u/.pointer/skills/shared' }),
-      skill({ id: 'a', name: 'a', provenance: 'external', source: '/Users/u/.pointer/skills/shared' })
+      skill({ id: 'a', name: 'a', provenance: 'user', source: '/Users/u/.pointer/skills/shared' })
     ]
     expect(userSkillDirectoryCandidates(skills, [])).toEqual([
       { name: 'a', path: '/Users/u/.pointer/skills/shared' }

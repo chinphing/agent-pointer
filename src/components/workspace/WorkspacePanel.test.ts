@@ -120,7 +120,7 @@ describe('WorkspacePanel refresh behavior', () => {
     })
     changesTab!.click()
     await settle()
-    expect(apiMocks.getWorkspaceGitStatus).toHaveBeenCalledWith('/workspace')
+    expect(apiMocks.getWorkspaceGitStatus).toHaveBeenCalledWith('/workspace', undefined)
     expect(host.textContent).toContain('2')
 
     apiMocks.getWorkspaceGitStatus.mockClear()
@@ -142,10 +142,45 @@ describe('WorkspacePanel refresh behavior', () => {
       vi.advanceTimersByTime(1_600)
       window.dispatchEvent(new Event('focus'))
       await settle()
-      expect(apiMocks.getWorkspaceGitStatus).toHaveBeenCalledWith('/workspace')
+      expect(apiMocks.getWorkspaceGitStatus).toHaveBeenCalledWith('/workspace', undefined)
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('reloads after conversationId arrives for an already-open workspace root', async () => {
+    // Headless sandbox rejects workspace APIs without conversationId; hydration can
+    // expose workspaceRoot first. When the id lands, reload must retry with it.
+    const { reactive, h } = await import('vue')
+    const props = reactive({
+      workspaceRoot: '/workspace',
+      conversationId: '',
+      open: true
+    })
+    apiMocks.listWorkspaceDirectory.mockRejectedValueOnce(new Error('missing conversationId'))
+    apiMocks.getWorkspaceGitStatus.mockRejectedValueOnce(new Error('missing conversationId'))
+
+    const host = document.createElement('div')
+    document.body.append(host)
+    const app = createApp({ render: () => h(WorkspacePanel, props) })
+    app.use(i18n)
+    mountedApps.push(app)
+    app.mount(host)
+    await settle()
+
+    apiMocks.listWorkspaceDirectory.mockClear()
+    apiMocks.getWorkspaceGitStatus.mockClear()
+    apiMocks.listWorkspaceDirectory.mockResolvedValue([
+      { name: 'README.md', path: 'README.md', kind: 'file', sizeBytes: 64 }
+    ])
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({ changes: [] })
+
+    props.conversationId = 'conversation-1'
+    await settle()
+
+    expect(apiMocks.listWorkspaceDirectory).toHaveBeenCalledWith('/workspace', undefined, 'conversation-1')
+    expect(apiMocks.getWorkspaceGitStatus).toHaveBeenCalledWith('/workspace', 'conversation-1')
+    expect(host.textContent).not.toContain(t('workspace.loadingWorkspace'))
   })
 
   it('refreshes the tree and Git badge after the current turn writes a file', async () => {
@@ -180,8 +215,8 @@ describe('WorkspacePanel refresh behavior', () => {
     await nextTick()
     await settle()
 
-    expect(apiMocks.listWorkspaceDirectory).toHaveBeenCalledWith('/workspace')
-    expect(apiMocks.getWorkspaceGitStatus).toHaveBeenCalledWith('/workspace')
+    expect(apiMocks.listWorkspaceDirectory).toHaveBeenCalledWith('/workspace', undefined, 'conversation-1')
+    expect(apiMocks.getWorkspaceGitStatus).toHaveBeenCalledWith('/workspace', 'conversation-1')
   })
 })
 
@@ -223,7 +258,7 @@ describe('WorkspacePanel Markdown references', () => {
     await settle()
 
     expect(apiMocks.readWorkspaceFile)
-      .toHaveBeenLastCalledWith('/workspace', 'docs/user/getting-started.md')
+      .toHaveBeenLastCalledWith('/workspace', 'docs/user/getting-started.md', undefined)
     expect(host.textContent).toContain('Getting started')
   })
 
@@ -252,7 +287,7 @@ describe('WorkspacePanel Markdown references', () => {
     await settle()
 
     expect(apiMocks.readWorkspaceFile)
-      .toHaveBeenLastCalledWith('/workspace', 'docs/missing.md')
+      .toHaveBeenLastCalledWith('/workspace', 'docs/missing.md', undefined)
     expect(host.querySelectorAll('.workspace-preview-tab')).toHaveLength(1)
     expect(host.querySelector('.workspace-preview-tab.is-active')?.textContent).toContain('README.md')
     expect(warn).toHaveBeenCalledWith(

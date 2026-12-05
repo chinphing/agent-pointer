@@ -81,6 +81,7 @@ impl Scope {
         }
     }
 
+    #[allow(dead_code)]
     fn label(self) -> &'static str {
         match self {
             Self::Smoke => "smoke",
@@ -1057,6 +1058,7 @@ async fn full_chain_grounding() -> Result<()> {
 // said last time. Divergence is the signal, and a flipped case needs a human to
 // decide which of the two answers was right.
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 struct VerifyRecord {
     run_id: String,
@@ -1071,6 +1073,7 @@ struct VerifyRecord {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 struct VerifyLabels {
     center: String,
     size: String,

@@ -26,23 +26,26 @@ use pointer_core::{
     models::{
         ChatMediaPreview, ComputerAnnotatedPreview, ComputerMonitor, Conversation,
         DebugSessionSettings, PlatformSettings, SendChatPayload, SkillDef, SkillImportResult,
-        StreamEvent, ToolDef, UserSettings, WebEffectiveSettingsView,
+        StreamEvent, ToolDef, WebEffectiveSettingsView,
     },
     platform_auth::PlatformSessionView,
     platform_config::apply_login_media_oss,
     plugins::manifest::McpServerDecl,
     plugins::registry::PluginView,
     provider::OpenAIProvider,
+    skills::org_sync::AvailableOrgSkill,
     storage,
+    workspace_read::WorkspaceMediaBody,
 };
 mod access_host;
 mod auth_doctor;
-mod client_ip;
 mod auth_pending;
 mod auth_routes;
 mod captcha;
 mod captcha_glyphs;
 mod channels;
+mod client_ip;
+mod sandbox_desktop;
 mod web_session;
 
 use web_session::WebSessionStore;
@@ -76,6 +79,38 @@ struct WorkspacePathQuery {
     /// Optional porcelain status (e.g. `M.`, `MM`, `??`) for Git full-file review.
     #[serde(default)]
     status: Option<String>,
+    /// 面板请求所属会话。缺失时按当前登录身份 + 部署档位解析执行环境。
+    #[serde(default, rename = "conversationId")]
+    conversation_id: Option<String>,
+}
+
+/// 工作区 / Git 面板请求的执行环境：按会话解析并绑定。
+///
+/// 面板请求不是对话回合，线程上没有会话绑定，**不能**在 `workspace_read` 内部调
+/// `effective_env()`（沙箱档位部署下会拿到 `DeniedEnv`，连 local 档位的 admin 都全挂）。
+/// 这里统一在入口解析：`local` 档位绑 `LocalEnv`，沙箱档位绑该会话的沙箱。
+fn bind_workspace_env(
+    state: &ServerState,
+    conversation_id: Option<&str>,
+    workspace_root: &str,
+) -> Result<pointer_core::env::session_env::WorkspaceRequestEnv, ApiError> {
+    let id = conversation_id.map(str::trim).filter(|id| !id.is_empty());
+    // 会话 id 是客户端可传的：先确认归属，否则普通用户传别人的 id
+    // 就能以别人的身份读那份沙箱工作区。
+    if let Some(id) = id {
+        require_conversation_access(state, id)?;
+    }
+    // 档位按**会话归属**解析（与对话回合一致：`session_inner` 用的是会话行 uid）；
+    // 行上没有 uid（历史 / IM / webhook 建的会话）时退回请求身份。
+    let user = id
+        .and_then(stored_conversation_user_id)
+        .unwrap_or_else(|| platform_session_user_id(state));
+    pointer_core::env::session_env::bind_workspace_request(
+        id,
+        Some(user.as_str()),
+        std::path::Path::new(workspace_root),
+    )
+    .map_err(ApiError::from)
 }
 
 async fn list_workspace_directory(
@@ -83,10 +118,23 @@ async fn list_workspace_directory(
     Query(q): Query<WorkspacePathQuery>,
 ) -> Result<Json<Vec<pointer_core::workspace_read::WorkspaceEntry>>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(pointer_core::workspace_read::list_directory(
-        std::path::Path::new(&q.workspace_root),
-        q.relative_path.as_deref(),
-    )?))
+    let workspace_root = q.workspace_root.clone();
+    let relative_path = q.relative_path.clone();
+    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &workspace_root)?;
+    let env_arc = env.env_arc();
+    // Docker/envd FS uses reqwest::blocking — must not run on the tokio worker.
+    let entries = tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_read::list_directory(
+            env_arc.as_ref(),
+            std::path::Path::new(&workspace_root),
+            relative_path.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("workspace list task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    drop(env);
+    Ok(Json(entries))
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +144,9 @@ struct WorkspaceSearchQuery {
     query: String,
     #[serde(default)]
     limit: Option<u32>,
+    /// 面板请求所属会话（同 [`WorkspacePathQuery`]）。
+    #[serde(default, rename = "conversationId")]
+    conversation_id: Option<String>,
 }
 
 async fn search_workspace_entries(
@@ -104,11 +155,23 @@ async fn search_workspace_entries(
 ) -> Result<Json<Vec<pointer_core::workspace_read::WorkspaceEntry>>, ApiError> {
     require_platform_access(&state)?;
     let limit = q.limit.unwrap_or(80).clamp(1, 200) as usize;
-    Ok(Json(pointer_core::workspace_read::search_entries(
-        std::path::Path::new(&q.workspace_root),
-        &q.query,
-        limit,
-    )?))
+    let workspace_root = q.workspace_root.clone();
+    let query = q.query.clone();
+    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &workspace_root)?;
+    let env_arc = env.env_arc();
+    let entries = tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_read::search_entries(
+            env_arc.as_ref(),
+            std::path::Path::new(&workspace_root),
+            &query,
+            limit,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("workspace search task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    drop(env);
+    Ok(Json(entries))
 }
 
 async fn read_workspace_file(
@@ -116,31 +179,73 @@ async fn read_workspace_file(
     Query(q): Query<WorkspacePathQuery>,
 ) -> Result<Json<pointer_core::workspace_read::WorkspaceFilePreview>, ApiError> {
     require_platform_access(&state)?;
-    let relative_path = q.relative_path.as_deref().unwrap_or("");
-    Ok(Json(pointer_core::workspace_read::read_file(
-        std::path::Path::new(&q.workspace_root),
-        relative_path,
-    )?))
+    let workspace_root = q.workspace_root.clone();
+    let relative_path = q.relative_path.clone().unwrap_or_default();
+    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &workspace_root)?;
+    let env_arc = env.env_arc();
+    // Blocking HTTP Range reads panic if run on the async worker (nested runtime drop).
+    let preview = tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_read::read_file(
+            env_arc.as_ref(),
+            std::path::Path::new(&workspace_root),
+            &relative_path,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("workspace read task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    drop(env);
+    Ok(Json(preview))
 }
 
 /// Stream workspace file bytes for inline image/PDF preview in the web UI.
+///
+/// 沙箱档位下 `resolve_file_for_media` 返回的是**环境内路径**（`/data/...`），
+/// 宿主上没有这个文件，直接 `File::open` 必然失败——图片 / 视频预览就没了。
+/// 所以先让核心层决定字节来源：local 恒等映射流式打开宿主路径，
+/// 沙箱档位（docker / envd）一律经环境整段读进内存（有上限）。
 async fn stream_workspace_file_media(
     State(state): State<ServerState>,
     Query(q): Query<WorkspacePathQuery>,
 ) -> Result<Response, ApiError> {
     require_platform_access(&state)?;
     let relative_path = q.relative_path.as_deref().unwrap_or("");
-    let media = pointer_core::workspace_read::resolve_file_for_media(
-        std::path::Path::new(&q.workspace_root),
-        relative_path,
-    )
-    .map_err(ApiError::from)?;
+    let (body, mime_type, file_name) = {
+        let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &q.workspace_root)?;
+        let media = pointer_core::workspace_read::resolve_file_for_media(
+            env.env(),
+            std::path::Path::new(&q.workspace_root),
+            relative_path,
+        )
+        .map_err(ApiError::from)?;
+        // 远端后端的读取走网络（阻塞），丢到阻塞线程池，别卡住 tokio worker。
+        let env_arc = env.env_arc();
+        let media_path = media.path.clone();
+        let body = tokio::task::spawn_blocking(move || {
+            pointer_core::workspace_read::media_body_for_streaming(
+                env_arc.as_ref(),
+                &media_path,
+                pointer_core::workspace_read::WORKSPACE_MEDIA_INLINE_MAX_BYTES,
+            )
+        })
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("workspace media task failed: {e}")))?
+        .map_err(ApiError::from)?;
+        (body, media.mime_type, media.file_name)
+    };
     log::info!(
-        "workspace media stream path={} file={}",
-        media.path.display(),
-        media.file_name
+        "workspace media stream source={} file={}",
+        body.source_label(),
+        file_name
     );
-    stream_media_file_response(&media.path, &media.mime_type, &media.file_name, true).await
+    match body {
+        WorkspaceMediaBody::HostPath(path) => {
+            stream_media_file_response(&path, &mime_type, &file_name, true).await
+        }
+        WorkspaceMediaBody::Inline(bytes) => {
+            Ok(media_bytes_response(bytes, &mime_type, &file_name, true))
+        }
+    }
 }
 
 async fn delete_workspace_path(
@@ -148,11 +253,21 @@ async fn delete_workspace_path(
     Query(q): Query<WorkspacePathQuery>,
 ) -> Result<StatusCode, ApiError> {
     require_platform_access(&state)?;
-    let relative_path = q.relative_path.as_deref().unwrap_or("");
-    pointer_core::workspace_read::delete_path(
-        std::path::Path::new(&q.workspace_root),
-        relative_path,
-    )?;
+    let workspace_root = q.workspace_root.clone();
+    let relative_path = q.relative_path.clone().unwrap_or_default();
+    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &workspace_root)?;
+    let env_arc = env.env_arc();
+    tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_read::delete_path(
+            env_arc.as_ref(),
+            std::path::Path::new(&workspace_root),
+            &relative_path,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("workspace delete task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    drop(env);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -161,9 +276,20 @@ async fn get_workspace_git_status(
     Query(q): Query<WorkspacePathQuery>,
 ) -> Result<Json<pointer_core::workspace_read::GitStatusResponse>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(pointer_core::workspace_read::git_status_response(
-        std::path::Path::new(&q.workspace_root),
-    )?))
+    let workspace_root = q.workspace_root.clone();
+    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &workspace_root)?;
+    let env_arc = env.env_arc();
+    let status = tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_read::git_status_response(
+            env_arc.as_ref(),
+            std::path::Path::new(&workspace_root),
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("workspace git status task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    drop(env);
+    Ok(Json(status))
 }
 
 async fn get_workspace_git_diff(
@@ -171,12 +297,24 @@ async fn get_workspace_git_diff(
     Query(q): Query<WorkspacePathQuery>,
 ) -> Result<Json<pointer_core::workspace_read::GitDiff>, ApiError> {
     require_platform_access(&state)?;
-    let relative_path = q.relative_path.as_deref().unwrap_or("");
-    Ok(Json(pointer_core::workspace_read::git_diff(
-        std::path::Path::new(&q.workspace_root),
-        relative_path,
-        q.status.as_deref(),
-    )?))
+    let workspace_root = q.workspace_root.clone();
+    let relative_path = q.relative_path.clone().unwrap_or_default();
+    let status = q.status.clone();
+    let env = bind_workspace_env(&state, q.conversation_id.as_deref(), &workspace_root)?;
+    let env_arc = env.env_arc();
+    let diff = tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_read::git_diff(
+            env_arc.as_ref(),
+            std::path::Path::new(&workspace_root),
+            &relative_path,
+            status.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("workspace git diff task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    drop(env);
+    Ok(Json(diff))
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,12 +333,23 @@ async fn get_turn_file_diff(
     Query(q): Query<TurnFileDiffQuery>,
 ) -> Result<Json<pointer_core::turn_file_baseline::TurnFileDiff>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(pointer_core::turn_file_baseline::turn_file_diff(
-        &q.conversation_id,
-        &q.turn_id,
-        std::path::Path::new(&q.workspace_root),
-        &q.path,
-    )?))
+    require_conversation_access(&state, &q.conversation_id)?;
+    let conversation_id = q.conversation_id.clone();
+    let turn_id = q.turn_id.clone();
+    let workspace_root = q.workspace_root.clone();
+    let path = q.path.clone();
+    let diff = tokio::task::spawn_blocking(move || {
+        pointer_core::turn_file_baseline::turn_file_diff(
+            &conversation_id,
+            &turn_id,
+            std::path::Path::new(&workspace_root),
+            &path,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("turn file diff task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    Ok(Json(diff))
 }
 
 #[derive(Debug, Deserialize)]
@@ -288,8 +437,14 @@ pub(crate) struct ServerState {
 /// Entry point: expected failures (bad config, guard tripped) print one line
 /// and exit non-zero — no `Error: …` + backtrace dump.
 fn main() -> std::process::ExitCode {
+    // 先按进程环境定型档位（可能是临时值：`.env` / `pointer-server.toml` 还没读）。
+    // `load_server_config` 会在配置就绪后再定型一次（后者覆盖前者），所以这里
+    // 的作用是保证「任何早于配置加载的读取都不会遇到未定型」——不依赖调用顺序。
+    pointer_core::deployment_mode::init_from_env();
     pointer_core::logging::init_backtrace_defaults();
-    match run() {
+    // 进程级上下文：宿主资源的唯一来源（docs/zh-CN/design/session-environment-context.md 4.2）。
+    pointer_core::host::init_process_ctx();
+    match run_with_runtime() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
             let text = format!("{err:#}");
@@ -298,6 +453,19 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// Explicit multi-thread runtime so worker stacks match multimodal LLM needs
+/// (see [`pointer_core::logging::ASYNC_WORKER_STACK_BYTES`]).
+fn run_with_runtime() -> anyhow::Result<()> {
+    let stack = pointer_core::logging::async_worker_stack_bytes();
+    eprintln!("pointer-server: tokio worker stack_size={stack}");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(stack)
+        .build()
+        .map_err(|e| anyhow::anyhow!("tokio runtime build failed: {e}"))?;
+    rt.block_on(run())
 }
 
 /// One-line Chinese headline for the expected startup failures operators hit.
@@ -317,7 +485,6 @@ fn startup_error_headline(text: &str) -> &'static str {
     }
 }
 
-#[tokio::main]
 async fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
@@ -536,7 +703,19 @@ async fn run() -> anyhow::Result<()> {
         log::info!("pointer-server: config file {}", result.path.display());
     }
     pointer_core::license::validate_license_at_startup()?;
+    // 执行环境配置在启动时一次性校验：把实际会用到的档位各解析一次
+    // （档位/后端自洽、envd 必须配 sandbox_url），配错在这里就退出，
+    // 不留到运行时变成「助手消息异常」。
+    pointer_core::env::provider::ProviderConfig::from_env()?.validate_deployment()?;
     pointer_core::tls::ensure_rustls_crypto_provider();
+
+    // 服务端作用域插件目录启动校验：必须是绝对路径、不能落在用户树内、
+    // PostUserLogin 命令脚本必须存在且可执行。配错在这里退出，而不是等到
+    // 某个用户登录后才发现登录后钩子根本没跑。
+    match pointer_core::plugins::server_plugins_dir() {
+        Ok(dir) => pointer_core::login_hooks::validate_server_plugins_dir(&dir)?,
+        Err(err) => log::warn!("plugins: 服务端插件目录不可用: {err:#}"),
+    }
 
     if let Err(err) = pointer_core::skills::external::install_deploy_bundled_skills() {
         log::warn!("bundled skills install failed: {err:#}");
@@ -560,7 +739,7 @@ async fn run() -> anyhow::Result<()> {
         );
     }
 
-    let core = Arc::new(AppState::new());
+    let core = Arc::new(AppState::try_new()?);
     // 启动兜底（统一入口）：把已启用插件的技能合并进 general 启用列表（旧代码启用过的插件也能自动恢复）。
     if let Err(e) = core.init_launch() {
         log::warn!("plugin skill reconcile at startup failed: {e:#}");
@@ -638,7 +817,10 @@ async fn run() -> anyhow::Result<()> {
         log::info!("pointer-server: no [auth.providers] configured");
     } else {
         let ids: Vec<&str> = auth_providers.enabled().map(|(id, _)| id).collect();
-        log::info!("pointer-server: auth providers enabled [{}]", ids.join(", "));
+        log::info!(
+            "pointer-server: auth providers enabled [{}]",
+            ids.join(", ")
+        );
     }
 
     let state = ServerState {
@@ -687,6 +869,30 @@ async fn run() -> anyhow::Result<()> {
             get(stream_workspace_file_media),
         )
         .route("/api/workspace/path", delete(delete_workspace_path))
+        // 容器桌面：端点查询 + 同源 WebSocket 代理（容器端口只在服务端出现）。
+        .route(
+            "/api/sandbox/desktop",
+            get(sandbox_desktop::get_sandbox_desktop),
+        )
+        .route(
+            "/api/sandbox/desktop/ws",
+            get(sandbox_desktop::sandbox_desktop_ws),
+        )
+        .route(
+            "/api/sandbox/desktop/active",
+            post(sandbox_desktop::set_sandbox_desktop_active),
+        )
+        // 剪贴板：RFB 只有 Latin-1，中文必须由服务端在容器里走 xclip。
+        .route(
+            "/api/sandbox/desktop/clipboard",
+            get(sandbox_desktop::get_sandbox_clipboard)
+                .post(sandbox_desktop::set_sandbox_clipboard),
+        )
+        // 改桌面尺寸：服务端在容器里跑 `xrandr --fb`，x11vnc 把新尺寸广播给 noVNC。
+        .route(
+            "/api/sandbox/desktop/size",
+            post(sandbox_desktop::set_sandbox_desktop_size),
+        )
         .route("/api/workspace/git/status", get(get_workspace_git_status))
         .route("/api/workspace/git/diff", get(get_workspace_git_diff))
         .route("/api/workspace/turn-file-diff", get(get_turn_file_diff))
@@ -721,6 +927,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/test-connection", post(test_connection))
         .route("/api/skills", get(list_skills).post(import_skill_zip))
         .route("/api/skills/reload-meta", post(reload_skill_meta))
+        .route("/api/skills/available", get(list_available_skills))
         .route("/api/skills/external-probe", get(probe_external_skills))
         .route("/api/skills/import-external", post(import_external_skills))
         .route(
@@ -748,10 +955,6 @@ async fn run() -> anyhow::Result<()> {
         .route(
             "/api/computer/round-screen-preview",
             get(preview_computer_round_screen),
-        )
-        .route(
-            "/api/computer/manual-snapshot",
-            post(manual_computer_snapshot),
         )
         .route("/api/computer/locate", post(locate_element_endpoint))
         .route("/api/computer/monitors", get(list_computer_monitors))
@@ -782,6 +985,12 @@ async fn run() -> anyhow::Result<()> {
         )
         .route("/api/projects/sidebar", get(load_sidebar_projects))
         .route("/api/projects", get(load_projects).post(create_project))
+        .route("/api/workspace/policy", get(workspace_policy))
+        .route(
+            "/api/workspace/dirs",
+            get(workspace_list_dirs).post(workspace_create_dir),
+        )
+        .route("/api/workspace/select", post(workspace_select))
         .route("/api/worktrees", post(create_worktree))
         .route("/api/worktrees/inspect", get(inspect_worktree))
         .route(
@@ -842,7 +1051,6 @@ async fn run() -> anyhow::Result<()> {
             "/api/chat/upload-video-oss",
             post(upload_composer_video_oss),
         )
-        .route("/api/media/deps", get(check_media_deps))
         .route("/api/chat", post(send_chat))
         .route("/api/console/sessions", post(create_console_session))
         .route(
@@ -1027,6 +1235,9 @@ async fn get_settings(
     State(state): State<ServerState>,
 ) -> Result<Json<WebEffectiveSettingsView>, ApiError> {
     require_platform_access(&state)?;
+    // 运行时设置按用户隔离，读取要带会话用户上下文（否则拿到的是全局默认值）。
+    let _user_guard =
+        pointer_core::session_user_env::SessionUserIdGuard::enter(platform_session_user_id(&state));
     Ok(Json(WebEffectiveSettingsView(
         state.core.effective_settings_view(),
     )))
@@ -1034,10 +1245,18 @@ async fn get_settings(
 
 async fn update_user_settings(
     State(state): State<ServerState>,
-    Json(user): Json<UserSettings>,
+    Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<WebEffectiveSettingsView>, ApiError> {
     require_platform_access(&state)?;
-    let view = state.core.update_user_settings(user).map_err(ApiError)?;
+    // 写入时也要带会话用户：运行时设置会按用户落到 user-settings/<uid>.json。
+    let _user_guard =
+        pointer_core::session_user_env::SessionUserIdGuard::enter(platform_session_user_id(&state));
+    // 传原始 JSON 而不是反序列化后的 `UserSettings`：管理员只发部分字段时，
+    // 后端要按「键是否存在」决定共享层字段是保留还是清空。
+    let view = state
+        .core
+        .update_user_settings_from_json(&payload)
+        .map_err(ApiError)?;
     Ok(Json(WebEffectiveSettingsView(view)))
 }
 
@@ -1094,15 +1313,25 @@ async fn test_connection(State(state): State<ServerState>) -> Result<Json<u128>,
 
 async fn list_skills(State(state): State<ServerState>) -> Result<Json<Vec<SkillDef>>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(state.core.skills.list()))
+    Ok(Json(state.core.skills_for_ui(false)?))
 }
 
 async fn reload_skill_meta(
     State(state): State<ServerState>,
 ) -> Result<Json<Vec<SkillDef>>, ApiError> {
     require_platform_access(&state)?;
-    state.core.init_launch()?;
-    Ok(Json(state.core.skills.list()))
+    Ok(Json(state.core.skills_for_ui(true)?))
+}
+
+/// 企业目录里「有、但本地还没下载」的平台技能（设置页「可启用」区）。
+///
+/// 与 `/api/skills` 分开：那条返回注册表里的 `SkillDef`（形状固定），这条只补
+/// 还没落盘的那部分，员工勾选后由设置保存路径触发按需下载。
+async fn list_available_skills(
+    State(state): State<ServerState>,
+) -> Result<Json<Vec<AvailableOrgSkill>>, ApiError> {
+    require_platform_access(&state)?;
+    Ok(Json(state.core.available_org_skills_for_ui()?))
 }
 
 async fn import_skill_zip(
@@ -1110,7 +1339,7 @@ async fn import_skill_zip(
     body: axum::body::Bytes,
 ) -> Result<Json<SkillImportResult>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(state.core.skills.import_zip(&body)?))
+    Ok(Json(state.core.import_skill_zip_for_ui(&body)?))
 }
 
 async fn probe_external_skills(
@@ -1118,7 +1347,9 @@ async fn probe_external_skills(
 ) -> Result<Json<pointer_core::skills::external_probe::ExternalSkillsProbeResult>, ApiError> {
     require_platform_access(&state)?;
     Ok(Json(
-        pointer_core::skills::external_probe::probe_external_skill_sources()?,
+        pointer_core::skills::external_probe::probe_external_skill_sources(
+            pointer_core::env::process_io().as_ref(),
+        )?,
     ))
 }
 
@@ -1133,8 +1364,12 @@ async fn import_external_skills(
     Json(body): Json<ImportExternalSkillsBody>,
 ) -> Result<Json<SkillImportResult>, ApiError> {
     require_platform_access(&state)?;
-    let result = pointer_core::skills::external_probe::import_external_skills(&body.source_ids)?;
-    state.core.skills.reload_meta()?;
+    let host = pointer_core::env::process_io();
+    let result = pointer_core::skills::external_probe::import_external_skills(
+        host.as_ref(),
+        &body.source_ids,
+    )?;
+    state.core.skills().reload_meta(Some(host.as_ref()))?;
     Ok(Json(result))
 }
 
@@ -1150,18 +1385,18 @@ async fn dismiss_external_skills_prompt(
 
 async fn list_plugins(State(state): State<ServerState>) -> Result<Json<Vec<PluginView>>, ApiError> {
     require_platform_access(&state)?;
-    let views = state
-        .core
-        .plugin_list()
+    // 服务端作用域插件只给管理员看（只读）：普通用户的插件列表里不出现。
+    let is_admin = state.core.is_admin_session();
+    let mut records = state.core.plugin_list();
+    if is_admin {
+        if let Err(err) = state.core.plugins.ensure_server_scanned() {
+            log::warn!("plugins: server scope scan failed: {err:#}");
+        }
+        records.extend(state.core.plugins.list_server());
+    }
+    let views = records
         .iter()
-        .map(|r| {
-            let mut v = PluginView::from_record(r);
-            // P2③：MCP 连续重启失败进入 degraded（UI 插件状态显示）。
-            if state.core.mcp_sessions.is_degraded(&r.id) {
-                v.status = "degraded".to_string();
-            }
-            v
-        })
+        .map(|r| state.core.plugin_view(&r.id, r))
         .collect();
     Ok(Json(views))
 }
@@ -1250,13 +1485,8 @@ async fn enable_plugin(
     Path(plugin_id): Path<String>,
 ) -> Result<Json<PluginView>, ApiError> {
     require_platform_access(&state)?;
-    state.core.plugin_enable(&plugin_id)?;
-    let record = state
-        .core
-        .plugins
-        .get(&plugin_id)
-        .ok_or_else(|| ApiError(anyhow::anyhow!("插件不存在: {plugin_id}")))?;
-    Ok(Json(PluginView::from_record(&record)))
+    let record = state.core.plugin_enable(&plugin_id)?;
+    Ok(Json(state.core.plugin_view(&plugin_id, &record)))
 }
 
 async fn disable_plugin(
@@ -1264,13 +1494,8 @@ async fn disable_plugin(
     Path(plugin_id): Path<String>,
 ) -> Result<Json<PluginView>, ApiError> {
     require_platform_access(&state)?;
-    state.core.plugin_disable(&plugin_id)?;
-    let record = state
-        .core
-        .plugins
-        .get(&plugin_id)
-        .ok_or_else(|| ApiError(anyhow::anyhow!("插件不存在: {plugin_id}")))?;
-    Ok(Json(PluginView::from_record(&record)))
+    let record = state.core.plugin_disable(&plugin_id)?;
+    Ok(Json(state.core.plugin_view(&plugin_id, &record)))
 }
 
 async fn uninstall_plugin(
@@ -1310,7 +1535,7 @@ async fn list_tools(State(state): State<ServerState>) -> Result<Json<Vec<ToolDef
 
 async fn list_agents(State(state): State<ServerState>) -> Result<Json<Vec<AgentDef>>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(state.core.agents.list()))
+    Ok(Json(state.core.agents().list()))
 }
 
 #[derive(Deserialize)]
@@ -1326,6 +1551,7 @@ async fn get_task_board_snapshot(
     State(state): State<ServerState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &q.conversation_id)?;
     use pointer_core::task_board::resolve_store_key_for_read;
     let parent_key = state
         .core
@@ -1349,6 +1575,7 @@ async fn preview_computer_annotated_screen(
     State(state): State<ServerState>,
 ) -> Result<Json<ComputerAnnotatedPreview>, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &q.conversation_id)?;
     state
         .core
         .computer_state
@@ -1446,31 +1673,20 @@ struct RoundScreenQuery {
 }
 
 /// Same as Tauri `preview_computer_round_screen`: load annotated PNG from `computer-captures/` by relative path.
+///
+/// 截图落在 `computer-captures/{YYYY-MM-DD}/{conversation_id}/…`（见
+/// `capture_debug::save_computer_capture_debug`），路径里带会话段，所以 Web 入口
+/// 必须按会话归属校验：否则普通用户 B 猜中 A 的截图相对路径就能读到别人的屏幕。
+/// 解析不出会话段的路径（`locate/` 调试目录、旧布局、非预期形状）一律拒绝。
 async fn preview_computer_round_screen(
     State(state): State<ServerState>,
     Query(q): Query<RoundScreenQuery>,
 ) -> Result<Json<ComputerAnnotatedPreview>, ApiError> {
     require_platform_access(&state)?;
+    require_capture_rel_access(&state, &q.rel_path)?;
     Ok(Json(
         capture_debug::read_computer_capture_preview(&q.rel_path).map_err(ApiError::from)?,
     ))
-}
-
-async fn manual_computer_snapshot(State(state): State<ServerState>) -> Result<Response, ApiError> {
-    require_platform_access(&state)?;
-    let jpeg = capture_debug::capture_manual_desktop_snapshot_jpeg().map_err(ApiError::from)?;
-    let mut response = Response::new(jpeg.into());
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
-    response.headers_mut().insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_static("inline"),
-    );
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response)
 }
 
 async fn api_ready() -> Result<&'static str, StatusCode> {
@@ -1493,6 +1709,10 @@ struct ChatMediaQuery {
     /// Optional display name for Content-Disposition (UTF-8 via filename*).
     #[serde(default, rename = "fileName")]
     file_name: Option<String>,
+    /// 会话 id。v2 附件在沙箱里是 `/data/...`，只有按会话取到环境才读得到。
+    /// 缺省按本机文件读（本地档位，或调用方没有会话）。
+    #[serde(default, rename = "conversationId")]
+    conversation_id: Option<String>,
 }
 
 async fn preview_chat_media(
@@ -1500,10 +1720,24 @@ async fn preview_chat_media(
     Query(q): Query<ChatMediaQuery>,
 ) -> Result<Json<ChatMediaPreview>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(
-        pointer_core::media::read_chat_media_preview(&q.storage_rel_path)
-            .map_err(ApiError::from)?,
-    ))
+    require_media_rel_access(&state, &q.storage_rel_path)?;
+    let env = chat_media_env(&state, q.conversation_id.as_deref())?;
+    let storage_rel_path = q.storage_rel_path.clone();
+    // 归属已由 `require_media_rel_access` 判过；守卫要求显式操作者，带进阻塞闭包。
+    let media_actor = platform_session_user_id(&state);
+    let actor = media_actor.clone();
+    let preview = tokio::task::spawn_blocking(move || {
+        let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
+        pointer_core::media::read_chat_media_preview_in_env(
+            Some(actor.as_str()),
+            &storage_rel_path,
+            &env,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("chat media preview task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    Ok(Json(preview))
 }
 
 #[derive(Deserialize)]
@@ -1513,6 +1747,53 @@ struct MediaRefQuery {
     /// Optional display name for Content-Disposition (UTF-8 via filename*).
     #[serde(default, rename = "fileName")]
     file_name: Option<String>,
+    /// 会话 id。沙箱档位下媒体引用是**环境内路径**（`/data/...`），宿主上没有
+    /// 这个文件，只有按会话取到环境才读得到。缺省维持宿主读取（非工作区调用方）。
+    #[serde(default, rename = "conversationId")]
+    conversation_id: Option<String>,
+}
+
+/// media-ref 请求的会话环境：**只取该会话已建好的环境，不新建沙箱**。
+///
+/// 预览 / 下载是只读面板请求，为了读一张图去起容器（或拉起远端沙箱）代价太大；
+/// 会话正在跑时环境一定在缓存里。取不到就按宿主读，维持原有行为。
+fn media_ref_env(
+    state: &ServerState,
+    conversation_id: Option<&str>,
+) -> Result<Option<std::sync::Arc<dyn pointer_core::env::Environment>>, ApiError> {
+    let Some(id) = conversation_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    // 会话 id 是客户端可传的：先确认归属，否则普通用户能拿别人的 id 读别人的沙箱。
+    require_conversation_access(state, id)?;
+    Ok(pointer_core::env::session_env::env_for_conversation(id))
+}
+
+/// 聊天附件请求的执行环境：**必填**，既不按路径猜、也不回落宿主。
+///
+/// - 带会话 → 该会话已建好的环境（[`media_ref_env`]，只取不建沙箱）；
+/// - 不带会话（或会话还没跑过回合、沙箱已被空闲淘汰）→ 该用户**数据卷的宿主视图**
+///   （[`pointer_core::env::session_env::user_host_view_env`]）。附件本来就在这个
+///   用户的卷里，docker / desktop 档位下 guest `/home` / `/data` 就是这两棵宿主目录
+///   的挂载源，宿主视图读的是同一份字节；它只挂该用户 home / data 两棵树，不整机直通。
+///   这里**不能**用 `user_ctx::get_or_create`：容器档位下它走 `ensure_user_env`
+///   （不建容器），会话没跑过回合 / 容器被淘汰时直接报「还没有已创建的沙箱」，
+///   附件预览就整片 500 了；而为了读一张图去建容器是 GET 不该有的副作用。
+/// - 解析不出来 → 明确报错。回落宿主（整机直通）只会让「容器里才有的路径」在宿主上
+///   读成「文件不存在」，错误方向完全错。
+fn chat_media_env(
+    state: &ServerState,
+    conversation_id: Option<&str>,
+) -> Result<std::sync::Arc<dyn pointer_core::env::Environment>, ApiError> {
+    if let Some(env) = media_ref_env(state, conversation_id)? {
+        return Ok(env);
+    }
+    let user_id = platform_session_user_id(state);
+    pointer_core::env::session_env::user_host_view_env(&user_id).map_err(|error| {
+        ApiError(anyhow::anyhow!(
+            "聊天附件缺少可用的执行环境（user={user_id}）：{error:#}"
+        ))
+    })
 }
 
 async fn preview_media_ref(
@@ -1520,9 +1801,21 @@ async fn preview_media_ref(
     Query(q): Query<MediaRefQuery>,
 ) -> Result<Json<ChatMediaPreview>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(
-        pointer_core::media::read_media_ref_preview(&q.media_ref).map_err(ApiError::from)?,
-    ))
+    require_media_ref_access(&state, &q.media_ref)?;
+    let env = media_ref_env(&state, q.conversation_id.as_deref())?;
+    let media_ref = q.media_ref.clone();
+    // 媒体守卫要求显式操作者（库内不再静默放行）：归属已在
+    // `require_media_ref_access` 里判过，这里把同一个身份带进阻塞闭包。
+    let media_actor = platform_session_user_id(&state);
+    // 远端后端的读取走网络（阻塞），丢到阻塞线程池，别卡住 tokio worker。
+    let preview = tokio::task::spawn_blocking(move || {
+        let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
+        pointer_core::media::read_media_ref_preview_in_env(&media_ref, env.as_deref())
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("media ref preview task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    Ok(Json(preview))
 }
 
 async fn download_media_ref(
@@ -1530,16 +1823,36 @@ async fn download_media_ref(
     Query(q): Query<MediaRefQuery>,
 ) -> Result<Response, ApiError> {
     require_platform_access(&state)?;
-    let (path, mime_type, stored_name) =
-        pointer_core::media::chat_media_ref_file_meta(&q.media_ref).map_err(ApiError::from)?;
+    require_media_ref_access(&state, &q.media_ref)?;
+    let env = media_ref_env(&state, q.conversation_id.as_deref())?;
+    let media_ref = q.media_ref.clone();
+    let media_actor = platform_session_user_id(&state);
+    let (body, mime_type, stored_name) = tokio::task::spawn_blocking(move || {
+        let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
+        pointer_core::media::media_ref_body_in_env(
+            &media_ref,
+            env.as_deref(),
+            pointer_core::media::MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("media ref resolve task failed: {e}")))?
+    .map_err(ApiError::from)?;
     let file_name = preferred_download_file_name(q.file_name.as_deref(), &stored_name);
     log::info!(
-        "media-ref-download start ref={} file={} path={}",
+        "media-ref-download start ref={} file={} source={}",
         q.media_ref,
         file_name,
-        path.display()
+        body.source_label()
     );
-    stream_media_file_response(&path, &mime_type, &file_name, false).await
+    match body {
+        WorkspaceMediaBody::HostPath(path) => {
+            stream_media_file_response(&path, &mime_type, &file_name, false).await
+        }
+        WorkspaceMediaBody::Inline(bytes) => {
+            Ok(media_bytes_response(bytes, &mime_type, &file_name, false))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1623,6 +1936,34 @@ async fn stream_media_file_response(
         }
     };
     let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    Ok(media_response(body, len, mime_type, file_name, inline))
+}
+
+/// 已在内存里的媒体字节（远端后端宿主上没有文件，没有可流式打开的句柄）。
+fn media_bytes_response(
+    bytes: Vec<u8>,
+    mime_type: &str,
+    file_name: &str,
+    inline: bool,
+) -> Response {
+    let len = bytes.len() as u64;
+    media_response(
+        axum::body::Body::from(bytes),
+        Some(len),
+        mime_type,
+        file_name,
+        inline,
+    )
+}
+
+/// 组媒体响应头：Content-Type / Content-Disposition（+ 已知长度时的 Content-Length）。
+fn media_response(
+    body: axum::body::Body,
+    len: Option<u64>,
+    mime_type: &str,
+    file_name: &str,
+    inline: bool,
+) -> Response {
     let mut response = Response::new(body);
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -1638,7 +1979,7 @@ async fn stream_media_file_response(
             response.headers_mut().insert(header::CONTENT_LENGTH, v);
         }
     }
-    Ok(response)
+    response
 }
 
 async fn download_chat_media(
@@ -1646,15 +1987,37 @@ async fn download_chat_media(
     Query(q): Query<ChatMediaQuery>,
 ) -> Result<Response, ApiError> {
     require_platform_access(&state)?;
-    let (path, mime_type, stored_name) =
-        pointer_core::media::chat_media_file_meta(&q.storage_rel_path).map_err(ApiError::from)?;
+    require_media_rel_access(&state, &q.storage_rel_path)?;
+    let env = chat_media_env(&state, q.conversation_id.as_deref())?;
+    let storage_rel_path = q.storage_rel_path.clone();
+    let media_actor = platform_session_user_id(&state);
+    let actor = media_actor.clone();
+    let (body, mime_type, stored_name) = tokio::task::spawn_blocking(move || {
+        let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
+        pointer_core::media::chat_media_body_in_env(
+            Some(actor.as_str()),
+            &storage_rel_path,
+            env.as_ref(),
+            pointer_core::media::MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("chat media download task failed: {e}")))?
+    .map_err(ApiError::from)?;
     let file_name = preferred_download_file_name(q.file_name.as_deref(), &stored_name);
     log::info!(
-        "chat media download stream path={} file={}",
-        path.display(),
-        file_name
+        "chat media download file={} source={}",
+        file_name,
+        body.source_label()
     );
-    stream_media_file_response(&path, &mime_type, &file_name, false).await
+    match body {
+        WorkspaceMediaBody::HostPath(path) => {
+            stream_media_file_response(&path, &mime_type, &file_name, false).await
+        }
+        WorkspaceMediaBody::Inline(bytes) => {
+            Ok(media_bytes_response(bytes, &mime_type, &file_name, false))
+        }
+    }
 }
 
 async fn stream_chat_media(
@@ -1662,10 +2025,37 @@ async fn stream_chat_media(
     Query(q): Query<ChatMediaQuery>,
 ) -> Result<Response, ApiError> {
     require_platform_access(&state)?;
-    let (path, mime_type, stored_name) =
-        pointer_core::media::chat_media_file_meta(&q.storage_rel_path).map_err(ApiError::from)?;
+    require_media_rel_access(&state, &q.storage_rel_path)?;
+    let env = chat_media_env(&state, q.conversation_id.as_deref())?;
+    let storage_rel_path = q.storage_rel_path.clone();
+    let media_actor = platform_session_user_id(&state);
+    let actor = media_actor.clone();
+    let (body, mime_type, stored_name) = tokio::task::spawn_blocking(move || {
+        let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
+        pointer_core::media::chat_media_body_in_env(
+            Some(actor.as_str()),
+            &storage_rel_path,
+            env.as_ref(),
+            pointer_core::media::MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("chat media stream task failed: {e}")))?
+    .map_err(ApiError::from)?;
     let file_name = preferred_download_file_name(q.file_name.as_deref(), &stored_name);
-    stream_media_file_response(&path, &mime_type, &file_name, true).await
+    log::info!(
+        "chat media stream file={} source={}",
+        file_name,
+        body.source_label()
+    );
+    match body {
+        WorkspaceMediaBody::HostPath(path) => {
+            stream_media_file_response(&path, &mime_type, &file_name, true).await
+        }
+        WorkspaceMediaBody::Inline(bytes) => {
+            Ok(media_bytes_response(bytes, &mime_type, &file_name, true))
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -1739,6 +2129,7 @@ async fn save_chat_attachment(
             "conversationId and attachmentId required"
         )));
     }
+    require_conversation_access(&state, &conversation_id)?;
     if file_name.is_empty() {
         return Err(ApiError(anyhow::anyhow!(
             "fileName required (field or multipart filename)"
@@ -1863,6 +2254,7 @@ async fn upload_composer_video_oss(
             "attachmentId and fileName required"
         )));
     }
+    require_conversation_access(&state, &conversation_id)?;
     let bytes = file_bytes.ok_or_else(|| ApiError(anyhow::anyhow!("file field required")))?;
     let settings = state.core.effective_settings();
     let last_pct = std::sync::Arc::new(std::sync::Mutex::new(0u32));
@@ -1900,11 +2292,10 @@ async fn upload_composer_video_oss(
     }))
 }
 
-async fn check_media_deps() -> Json<pointer_core::media::MediaDepsStatus> {
-    Json(pointer_core::media::MediaDepsStatus::probe())
-}
-
-async fn list_computer_monitors() -> Result<Json<Vec<ComputerMonitor>>, ApiError> {
+async fn list_computer_monitors(
+    State(state): State<ServerState>,
+) -> Result<Json<Vec<ComputerMonitor>>, ApiError> {
+    require_platform_access(&state)?;
     Ok(Json(
         pointer_core::agents::computer::screen::list_monitors().map_err(ApiError::from)?,
     ))
@@ -1922,6 +2313,8 @@ async fn set_computer_conversation_monitor(
     State(state): State<ServerState>,
     Json(payload): Json<SetMonitorPayload>,
 ) -> Result<StatusCode, ApiError> {
+    require_platform_access(&state)?;
+    require_conversation_access(&state, &payload.conversation_id)?;
     state
         .core
         .computer_state
@@ -1933,6 +2326,8 @@ async fn confirm_computer_monitor_pick(
     State(state): State<ServerState>,
     axum::extract::Path(conversation_id): axum::extract::Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     if state.core.confirm_computer_monitor_pick(&conversation_id) {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -1944,6 +2339,8 @@ async fn cancel_computer_monitor_pick(
     State(state): State<ServerState>,
     axum::extract::Path(conversation_id): axum::extract::Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     if state.core.cancel_computer_monitor_pick(&conversation_id) {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -1982,13 +2379,13 @@ fn require_allowed_platform_user(state: &ServerState) -> Result<(), ApiError> {
     })
 }
 
-fn require_platform_access(state: &ServerState) -> Result<(), ApiError> {
+pub(crate) fn require_platform_access(state: &ServerState) -> Result<(), ApiError> {
     require_platform_login(state)?;
     require_allowed_platform_user(state)
 }
 
 /// Current browser session user id (SSO `sub` / OAuth id / `local-admin`), or empty.
-fn platform_session_user_id(state: &ServerState) -> String {
+pub(crate) fn platform_session_user_id(state: &ServerState) -> String {
     state
         .core
         .active_platform_auth()
@@ -1996,11 +2393,589 @@ fn platform_session_user_id(state: &ServerState) -> String {
         .unwrap_or_default()
 }
 
+/// Web 入口统一的会话归属校验。
+///
+/// 会话 id 是客户端可传的，而 `session_inner` 用**会话行 uid** 解析整条回合的运行身份
+/// （档位 / 工作区 / 凭据 / 设置）。所以任何按会话 id 取数或跑回合的 Web 路由，
+/// 入口处都要先确认这个会话属于当前请求身份，否则普通用户 B 传 A 的会话 id
+/// 就能以 A 的身份跑完整个回合。
+///
+/// 规则见 [`conversation_access_decision`]；这里只负责取「会话行 uid」和「请求身份」。
+pub(crate) fn require_conversation_access(
+    state: &ServerState,
+    conversation_id: &str,
+) -> Result<(), ApiError> {
+    let conversation_id = conversation_id.trim();
+    if conversation_id.is_empty() {
+        return Ok(());
+    }
+    let stored = stored_conversation_user_id(conversation_id);
+    conversation_access_decision(
+        conversation_id,
+        &platform_session_user_id(state),
+        stored.as_deref(),
+        state.core.is_admin_session(),
+    )
+}
+
+/// 会话行 uid；没有这一行或读库失败都返回 `None`（等价于「归属为空」）。
+pub(crate) fn stored_conversation_user_id(conversation_id: &str) -> Option<String> {
+    match pointer_core::conversation_store::global_store()
+        .and_then(|store| store.session_user_id(conversation_id))
+    {
+        Ok(uid) => non_empty_uid(&uid),
+        Err(e) => {
+            log::warn!(
+                "conversation access: 读取会话归属失败 conversation_id={conversation_id}: {e:#}"
+            );
+            None
+        }
+    }
+}
+
+fn non_empty_uid(uid: &str) -> Option<String> {
+    let uid = uid.trim();
+    (!uid.is_empty()).then(|| uid.to_string())
+}
+
+/// 截图键里的会话段。新键是 `data:captures/{日期}/{会话}/{文件}`，
+/// 旧键是 `{日期}/{会话}/{文件}`。解析不出就拒绝，不能当成没有归属放行。
+fn capture_rel_conversation_id(rel: &str) -> Option<String> {
+    pointer_core::agents::computer::capture_debug::capture_conversation_id(rel)
+}
+
+/// 解析会话段，解析不出就报错（**不**放行）。
+fn capture_rel_conversation_id_required(rel: &str) -> Result<String, ApiError> {
+    capture_rel_conversation_id(rel).ok_or_else(|| {
+        ApiError(anyhow::anyhow!(
+            "invalid_capture_rel_path: 截图路径不符合预期格式（应为 YYYY-MM-DD/conversation_id/…）：{rel}"
+        ))
+    })
+}
+
+/// `computer-captures/` 截图的归属校验：会话段必须属于当前请求身份（管理员代看放行）。
+fn require_capture_rel_access(state: &ServerState, rel: &str) -> Result<(), ApiError> {
+    let conversation_id = capture_rel_conversation_id_required(rel)?;
+    require_conversation_access(state, &conversation_id)
+}
+
+/// 归属判定（纯函数，单测直接喂会话行 uid）。
+///
+/// - 会话行 uid 为空（历史 / IM / cron / webhook 建的会话）→ 放行：下游按请求身份解析，
+///   不会因为「归属为空」借到别人的权限。
+/// - 会话行 uid == 请求身份 → 放行。
+/// - 不等且请求方是管理员 → 放行（管理员代看代操作是既有能力，与 `ListScope::All` 同口径）。
+/// - 其余（含请求身份为空）→ 403，且不产生任何副作用。
+fn conversation_access_decision(
+    conversation_id: &str,
+    request_user_id: &str,
+    stored_user_id: Option<&str>,
+    is_admin: bool,
+) -> Result<(), ApiError> {
+    let Some(stored) = stored_user_id.and_then(non_empty_uid) else {
+        return Ok(());
+    };
+    if non_empty_uid(request_user_id).as_deref() == Some(stored.as_str()) {
+        return Ok(());
+    }
+    if is_admin {
+        log::info!(
+            "conversation access: admin override conversation_id={conversation_id} owner={stored}"
+        );
+        return Ok(());
+    }
+    log::warn!(
+        "conversation access: 拒绝跨用户访问 conversation_id={conversation_id} \
+         request_user_id={request_user_id:?} owner={stored}"
+    );
+    Err(ApiError(anyhow::anyhow!(
+        "conversation_access_denied: 会话不属于当前用户（conversation_id={conversation_id}）"
+    )))
+}
+
+/// 会话媒体路径的归属校验。
+///
+/// `conversation-media` 新布局是 `{user_segment}/{conv}/{file}`，user 段就是上传者身份；
+/// 旧布局（两段）没有身份段，按历史数据放行。`session-sandboxes/{user}/…` 的身份段在第 2 段，
+/// `generated-media/` 是进程生成物，没有归属。
+fn require_media_rel_access(state: &ServerState, rel: &str) -> Result<(), ApiError> {
+    let rel = rel.trim().trim_start_matches('/');
+    let user_segment = match media_rel_user_segment(rel) {
+        Ok(segment) => segment,
+        // 解析不了就不是会话媒体路径（下游的路径校验会拒绝），不在这里猜。
+        Err(MediaRelSegmentError::NotMedia) => return Ok(()),
+        // 是用户卷路径但查不到会话归属：读路径同样查不到，这里直接拒绝，不猜。
+        Err(MediaRelSegmentError::UnresolvedOwner(error)) => {
+            log::warn!("media access: 会话归属查询失败 rel={rel}: {error:#}");
+            return Err(ApiError(anyhow::anyhow!(
+                "conversation_access_denied: 无法确认媒体归属（rel={rel}）"
+            )));
+        }
+    };
+    media_segment_decision(
+        rel,
+        user_segment.as_deref(),
+        &platform_session_user_id(state),
+        state.core.is_admin_session(),
+    )
+}
+
+/// `mediaRef` 可以是 `pointer-media://` URI、app-data 相对路径或绝对路径：
+/// 能落到会话媒体目录里的都要过归属校验。
+fn require_media_ref_access(state: &ServerState, media_ref: &str) -> Result<(), ApiError> {
+    let trimmed = media_ref.trim();
+    let rel = trimmed
+        .strip_prefix(pointer_core::media::MEDIA_URI_SCHEME)
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if rel.is_empty() {
+        return Ok(());
+    }
+    if !pointer_core::media::is_user_filesystem_path(rel) {
+        return require_media_rel_access(state, rel);
+    }
+    // 绝对 / `~/` 路径：只有落在 `conversation-media/` 里才按会话媒体判归属。
+    let Ok(path) = pointer_core::media::resolve::resolve_local_media_path(rel) else {
+        return Ok(());
+    };
+    match pointer_core::media::store::conversation_media_abs_to_rel(&path) {
+        Some(rel) => require_media_rel_access(state, &rel),
+        None => Ok(()),
+    }
+}
+
+/// 媒体相对路径的分类失败原因。
+#[derive(Debug)]
+enum MediaRelSegmentError {
+    /// 不是可分类的会话媒体路径（下游路径校验会拒绝）。
+    NotMedia,
+    /// 是用户卷路径，但会话归属查不出来（存储不可用）→ 必须拒绝。
+    UnresolvedOwner(anyhow::Error),
+}
+
+/// 从媒体相对路径里取出身份段（`None` = 没有身份段，按历史数据放行）。
+///
+/// `data:` / `home:` 用户卷路径（附件写入格式）没有「身份段」：第 1 段是根类型
+/// （`data:attachments`）。这类路径的归属在 rel 自带的**会话段**上，按会话查所有者。
+fn media_rel_user_segment(rel: &str) -> Result<Option<String>, MediaRelSegmentError> {
+    use pointer_core::media::store::{
+        is_app_data_subtree_rel, GENERATED_MEDIA_PREFIX, SESSION_SANDBOXES_PREFIX,
+    };
+    if rel.is_empty() {
+        return Err(MediaRelSegmentError::NotMedia);
+    }
+    if rel.starts_with(GENERATED_MEDIA_PREFIX) {
+        return Ok(None);
+    }
+    if let Some(rest) = rel.strip_prefix(SESSION_SANDBOXES_PREFIX) {
+        return Ok(rest
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string));
+    }
+    if is_app_data_subtree_rel(rel) {
+        return Err(MediaRelSegmentError::NotMedia);
+    }
+    if let Ok(stored) = pointer_core::user_data_paths::UserRelPath::decode(rel) {
+        return user_rel_owner_segment(&stored).map_err(MediaRelSegmentError::UnresolvedOwner);
+    }
+    let parsed = pointer_core::media::layout::parse_storage_rel(rel)
+        .map_err(|_| MediaRelSegmentError::NotMedia)?;
+    if parsed.legacy {
+        return Ok(None);
+    }
+    Ok(Some(parsed.user_segment))
+}
+
+/// 用户卷路径（`data:` / `home:`）的归属段。
+///
+/// `Ok(None)` = rel 里没有会话段（例如 `data:memories/…`）：维持「无身份段」语义，
+/// 不改变其它行为。有会话段时按会话查所有者，返回其 `user_storage_segment`
+/// ——匿名会话（所有者 uid 为空）得到 `_anonymous`，与既有共享语义一致。
+fn user_rel_owner_segment(
+    stored: &pointer_core::user_data_paths::UserRelPath,
+) -> anyhow::Result<Option<String>> {
+    user_rel_owner_segment_with(stored, pointer_core::user_storage::session_user_id_for_conversation)
+}
+
+/// [`user_rel_owner_segment`] 的显式查表版本（测试用，避免依赖会话库）。
+fn user_rel_owner_segment_with(
+    stored: &pointer_core::user_data_paths::UserRelPath,
+    lookup: impl FnOnce(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<Option<String>> {
+    let conv = pointer_core::media::store::conversation_segment_from_user_rel(stored);
+    if conv.is_empty() {
+        return Ok(None);
+    }
+    let uid = lookup(&conv)?;
+    Ok(Some(pointer_core::user_storage::user_storage_segment(&uid)))
+}
+
+/// 媒体身份段判定（纯函数）。`None` / `_anonymous` / 本人 / 管理员 → 放行。
+fn media_segment_decision(
+    rel: &str,
+    user_segment: Option<&str>,
+    request_user_id: &str,
+    is_admin: bool,
+) -> Result<(), ApiError> {
+    let Some(segment) = user_segment.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if segment == pointer_core::session_sandbox::ANONYMOUS_SEGMENT {
+        return Ok(());
+    }
+    if segment == pointer_core::user_storage::user_storage_segment(request_user_id) {
+        return Ok(());
+    }
+    if is_admin {
+        log::info!("media access: admin override rel={rel} owner_segment={segment}");
+        return Ok(());
+    }
+    log::warn!(
+        "media access: 拒绝跨用户读取 rel={rel} request_user_id={request_user_id:?} \
+         owner_segment={segment}"
+    );
+    Err(ApiError(anyhow::anyhow!(
+        "conversation_access_denied: 媒体文件不属于当前用户（rel={rel}）"
+    )))
+}
+
+#[cfg(test)]
+mod conversation_access_tests {
+    use super::*;
+
+    fn status_of(err: ApiError) -> StatusCode {
+        err.into_response().status()
+    }
+
+    /// 普通用户 B 拿着 A 的会话 id 跑回合：必须 403。
+    /// `send_chat` 入口处第一句就是这条校验，`?` 直接返回——`dispatcher.dispatch`
+    /// 拿不到 `TriggerRequest`，整个回合不会发车（无副作用）。
+    #[test]
+    fn other_users_conversation_is_forbidden() {
+        let err = conversation_access_decision("conv-a", "user-b", Some("user-a"), false)
+            .expect_err("cross-user access must be rejected");
+        assert_eq!(status_of(err), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn own_conversation_is_allowed() {
+        assert!(conversation_access_decision("conv-a", "user-a", Some("user-a"), false).is_ok());
+    }
+
+    /// 管理员代看代操作是既有能力（`ListScope::All` 同口径）。
+    #[test]
+    fn admin_can_use_another_users_conversation() {
+        assert!(conversation_access_decision("conv-a", "admin", Some("user-a"), true).is_ok());
+    }
+
+    /// 会话行 uid 为空：历史 / IM / cron / webhook 建的会话，按请求身份解析，放行。
+    #[test]
+    fn conversation_without_owner_is_allowed() {
+        assert!(conversation_access_decision("conv-a", "user-b", None, false).is_ok());
+        assert!(conversation_access_decision("conv-a", "user-b", Some(""), false).is_ok());
+        assert!(conversation_access_decision("conv-a", "user-b", Some("   "), false).is_ok());
+    }
+
+    /// 取不到请求身份（空 uid）时不放行有归属的会话——放行等于提权。
+    #[test]
+    fn unknown_request_identity_fails_closed() {
+        let err = conversation_access_decision("conv-a", "", Some("user-a"), false)
+            .expect_err("empty request identity must not borrow the owner");
+        assert_eq!(status_of(err), StatusCode::FORBIDDEN);
+        assert!(conversation_access_decision("conv-a", "  ", Some("user-a"), false).is_err());
+    }
+
+    /// 与 `normalize_session_user_id` 同口径：比较前 trim。
+    #[test]
+    fn owner_comparison_is_trimmed() {
+        assert!(
+            conversation_access_decision("conv-a", " user-a ", Some("user-a\n"), false).is_ok()
+        );
+    }
+
+    // ---- computer 截图（computer-captures/）归属 ----
+
+    /// 正常写盘布局 `{YYYY-MM-DD}/{conversation_id}/{file}` 能解析出会话段；
+    /// 分隔符归一、子目录（文件名之后再分层）也认。
+    #[test]
+    fn capture_rel_path_resolves_conversation_segment() {
+        assert_eq!(
+            capture_rel_conversation_id("2026-11-21/conv-a/round_1_1729_screen.jpg").as_deref(),
+            Some("conv-a")
+        );
+        assert_eq!(
+            capture_rel_conversation_id("  /2026-11-21/conv-a/sub/round_1_screen.jpg  ").as_deref(),
+            Some("conv-a")
+        );
+        assert_eq!(
+            capture_rel_conversation_id(r"2026-11-21\conv-a\round_1_screen.jpg").as_deref(),
+            Some("conv-a")
+        );
+        assert_eq!(
+            capture_rel_conversation_id("data:captures/2026-11-21/conv-a/round_1_screen.jpg")
+                .as_deref(),
+            Some("conv-a")
+        );
+        assert!(capture_rel_conversation_id("/Users/someone/secret.pdf").is_none());
+    }
+
+    /// 解析不出会话段的路径必须**拒绝**（不是放行）：`locate/` 调试目录、旧的两段布局、
+    /// 缺文件名、`..` 穿越、空路径。
+    #[test]
+    fn capture_rel_path_without_conversation_segment_is_rejected() {
+        for rel in [
+            "",
+            "   ",
+            "round_1_screen.jpg",
+            "conv-a/round_1_screen.jpg",
+            "locate/69fc0b0c_010_001_screen.jpg",
+            "2026-11-21/conv-a",
+            "2026-11-21/../conv-a/screen.jpg",
+            "2026-11-21//screen.jpg",
+            "20261121/conv-a/screen.jpg",
+        ] {
+            assert!(
+                capture_rel_conversation_id(rel).is_none(),
+                "{rel:?} 必须解析不出会话段（调用方据此拒绝，而不是放行）"
+            );
+        }
+    }
+    /// 解析出的会话段走统一的归属判定：普通用户 B 读 A 的截图 → 403，本人 / 管理员 → 放行。
+    #[test]
+    fn capture_rel_path_ownership_follows_conversation_access() {
+        let conversation_id =
+            capture_rel_conversation_id("2026-11-21/conv-a/round_1_1729_screen.jpg")
+                .expect("正常布局必须解析出会话段");
+        let err = conversation_access_decision(&conversation_id, "user-b", Some("user-a"), false)
+            .expect_err("跨用户读截图必须拒绝");
+        assert_eq!(status_of(err), StatusCode::FORBIDDEN);
+        assert!(
+            conversation_access_decision(&conversation_id, "user-a", Some("user-a"), false).is_ok()
+        );
+        assert!(
+            conversation_access_decision(&conversation_id, "admin", Some("user-a"), true).is_ok()
+        );
+    }
+
+    /// 解析不出会话段 → 400（请求形状不对），而不是读文件。
+    #[test]
+    fn capture_rel_path_unparseable_is_bad_request() {
+        let err = capture_rel_conversation_id_required("locate/69fc0b0c_010_001_screen.jpg")
+            .expect_err("locate 目录没有会话段，必须拒绝");
+        assert_eq!(status_of(err), StatusCode::BAD_REQUEST);
+    }
+
+    /// computer 路由的登录校验必须留在 handler 里，且在归属校验之前。
+    ///
+    /// 用源码扫描而不是发 HTTP：handler 需要完整 `ServerState`（dispatcher / gateway /
+    /// 会话存储 / 各登录态），单测里搭不出来。这里锁的是「守卫存在且排在归属校验前面」，
+    /// 新增 computer 路由漏掉 `require_platform_access` 会立刻失败。
+    ///
+    /// `/api/computer/locate` 是刻意例外：P0 评测端点由 `POINTER_P0_ENDPOINT=1` 显式开启，
+    /// 评测脚本不带登录凭据（`scripts/p0_locate_eval.mjs`），加了登录校验脚本就跑不了。
+    #[test]
+    fn computer_routes_guard_login_before_ownership() {
+        let source = include_str!("main.rs");
+        for handler in [
+            "preview_computer_annotated_screen",
+            "preview_computer_round_screen",
+            "list_computer_monitors",
+            "set_computer_conversation_monitor",
+            "confirm_computer_monitor_pick",
+            "cancel_computer_monitor_pick",
+        ] {
+            let marker = format!("async fn {handler}(");
+            let start = source
+                .find(&marker)
+                .unwrap_or_else(|| panic!("{handler} 不在 main.rs 里了"));
+            let body_start = start
+                + source[start..]
+                    .find("{\n")
+                    .unwrap_or_else(|| panic!("{handler} 找不到函数体"));
+            let body = &source[body_start..];
+            let body_end = body.find("\n}\n").map(|end| end + 3).unwrap_or(body.len());
+            let body = &body[..body_end];
+            let guard = body
+                .find("require_platform_access(&state)?")
+                .unwrap_or_else(|| panic!("{handler} 缺少 require_platform_access(&state)?"));
+            for ownership in [
+                "require_conversation_access(",
+                "require_capture_rel_access(",
+            ] {
+                if let Some(pos) = body.find(ownership) {
+                    assert!(
+                        guard < pos,
+                        "{handler}: 登录校验必须排在归属校验（{ownership}）之前"
+                    );
+                }
+            }
+        }
+    }
+
+    // ---- 媒体路径归属 ----
+
+    #[test]
+    fn media_rel_segment_follows_the_layout() {
+        // 新布局 `{user}/{conv}/{file}`
+        assert_eq!(
+            media_rel_user_segment("user-a/conv-1/a.png")
+                .unwrap()
+                .as_deref(),
+            Some("user-a")
+        );
+        // 旧布局（两段）没有身份段
+        assert_eq!(media_rel_user_segment("conv-1/a.png").unwrap(), None);
+        // 沙箱附件：身份段在第 2 段
+        assert_eq!(
+            media_rel_user_segment("session-sandboxes/user-a/conv-1/attachments/x.png")
+                .unwrap()
+                .as_deref(),
+            Some("user-a")
+        );
+        // 进程生成物没有归属
+        assert_eq!(
+            media_rel_user_segment("generated-media/charts/a.png").unwrap(),
+            None
+        );
+        assert!(media_rel_user_segment("").is_err());
+    }
+
+    /// `data:` / `home:` 用户卷路径：第 1 段是根类型，归属在会话段上。
+    #[test]
+    fn user_rel_owner_segment_follows_the_conversation_segment() {
+        use pointer_core::user_data_paths::UserRelPath;
+        use pointer_core::user_storage::user_storage_segment;
+
+        let owner = user_storage_segment("user-a");
+        for (rel, expected_conv) in [
+            ("data:attachments/conv-a/pic.png", "conv-a"),
+            ("data:media/chat/conv-a/clip.mp4", "conv-a"),
+            ("data:media/generated/conv-a/out.png", "conv-a"),
+            ("data:captures/2026-01-01/conv-a/shot.png", "conv-a"),
+            ("home:attachments/conv-a/pic.png", "conv-a"),
+        ] {
+            let stored = UserRelPath::decode(rel).expect("decode user rel");
+            let segment = user_rel_owner_segment_with(&stored, |conv| {
+                assert_eq!(conv, expected_conv, "会话段取错 rel={rel}");
+                Ok("user-a".to_string())
+            })
+            .expect("owner segment");
+            assert_eq!(segment.as_deref(), Some(owner.as_str()), "rel={rel}");
+        }
+
+        // 没有会话段（`data:memories/…`）：保持「无身份段」语义，且不查库。
+        let stored = UserRelPath::decode("data:memories/x.md").expect("decode");
+        assert_eq!(
+            user_rel_owner_segment_with(&stored, |_| panic!("不该查会话归属")).expect("none"),
+            None
+        );
+    }
+
+    /// 用户卷路径不再被 `parse_storage_rel` 误判成「第 1 段是身份」。
+    ///
+    /// 回归背景：`data:attachments/{conv}/{file}` 曾解析出身份段 `data:attachments`，
+    /// 非管理员读自己的附件被判 403。真实归属查询要会话库（单测里没有），
+    /// 会话段→身份段的换算由 [`user_rel_owner_segment_follows_the_conversation_segment`] 覆盖。
+    #[test]
+    fn user_rel_is_not_read_as_its_own_identity_segment() {
+        assert_eq!(
+            media_rel_user_segment("data:memories/x.md").unwrap(),
+            None,
+            "无会话段的用户卷路径必须按「无身份段」处理"
+        );
+    }
+
+    /// A 的会话附件：A 放行、B 403、管理员放行、空身份拒绝。
+    #[test]
+    fn user_volume_media_is_owned_by_the_conversation_owner() {
+        use pointer_core::user_data_paths::UserRelPath;
+
+        let rel = "data:attachments/conv-a/pic.png";
+        let stored = UserRelPath::decode(rel).expect("decode");
+        let segment = user_rel_owner_segment_with(&stored, |conv| {
+            assert_eq!(conv, "conv-a");
+            Ok("user-a".to_string())
+        })
+        .expect("owner")
+        .expect("segment");
+
+        assert!(media_segment_decision(rel, Some(&segment), "user-a", false).is_ok());
+        assert_eq!(
+            status_of(
+                media_segment_decision(rel, Some(&segment), "user-b", false)
+                    .expect_err("cross-user user-volume read must be rejected")
+            ),
+            StatusCode::FORBIDDEN
+        );
+        assert!(media_segment_decision(rel, Some(&segment), "admin", true).is_ok());
+        assert!(media_segment_decision(rel, Some(&segment), "", false).is_err());
+        // 匿名会话的所有者段仍是共享语义。
+        let anon = user_rel_owner_segment_with(&stored, |_| Ok(String::new()))
+            .expect("anon")
+            .expect("segment");
+        assert_eq!(
+            anon,
+            pointer_core::session_sandbox::ANONYMOUS_SEGMENT.to_string()
+        );
+        assert!(media_segment_decision(rel, Some(&anon), "user-b", false).is_ok());
+    }
+
+    #[test]
+    fn media_owner_decision_rejects_cross_user() {
+        let err = media_segment_decision("user-a/conv-1/a.png", Some("user-a"), "user-b", false)
+            .expect_err("cross-user media read must be rejected");
+        assert_eq!(status_of(err), StatusCode::FORBIDDEN);
+    }
+
+    /// 附件 GET 的回落必须是「该用户数据卷的宿主视图」。
+    ///
+    /// 回归背景：曾回落 `user_ctx::get_or_create`，容器档位下它走 `ensure_user_env`
+    /// （不建容器），会话没跑过回合 / 沙箱被空闲淘汰时直接报「还没有已创建的沙箱」，
+    /// 附件预览 / 下载 / 流播整片 500。这里锁住回落形态，防止再改回去。
+    #[test]
+    fn chat_media_env_falls_back_to_the_user_volume_host_view() {
+        let source = include_str!("main.rs");
+        let start = source
+            .find("fn chat_media_env(")
+            .expect("chat_media_env 不在 main.rs 里了");
+        let body = &source[start..];
+        let end = body.find("\n}\n").map(|end| end + 3).unwrap_or(body.len());
+        let body = &body[..end];
+        assert!(
+            body.contains("user_host_view_env("),
+            "回落必须是用户数据卷的宿主视图（只挂该用户 home / data）"
+        );
+        assert!(
+            !body.contains("get_or_create"),
+            "回落不能建环境：容器档位下 `get_or_create` 报「还没有已创建的沙箱」→ 500"
+        );
+    }
+
+    #[test]
+    fn media_owner_decision_allows_own_shared_and_admin() {
+        assert!(media_segment_decision("rel", Some("user-a"), "user-a", false).is_ok());
+        assert!(media_segment_decision("rel", Some("_anonymous"), "user-b", false).is_ok());
+        assert!(media_segment_decision("rel", None, "user-b", false).is_ok());
+        assert!(media_segment_decision("rel", Some("user-a"), "admin", true).is_ok());
+    }
+
+    /// 空请求身份读别人有身份段的媒体：同样是提权，拒绝。
+    #[test]
+    fn media_owner_decision_fails_closed_without_identity() {
+        assert!(media_segment_decision("rel", Some("user-a"), "", false).is_err());
+    }
+}
+
 /// Sidebar / project list visibility: platform admin sees all users' rows.
+///
+/// 管理员判定走 `AppState::is_admin_session`（与设置入口、平台设置写入同一处），
+/// 这里只把它翻译成 `ListScope`。
 fn platform_list_scope(state: &ServerState) -> pointer_core::conversation_store::ListScope {
     let auth = state.core.active_platform_auth();
     pointer_core::conversation_store::ListScope::from_viewer(
-        auth.is_platform_admin(),
+        state.core.is_admin_session(),
         &auth.platform_user_id().unwrap_or_default(),
     )
 }
@@ -2046,6 +3021,7 @@ async fn load_conversation_meta_handler(
     Path(conversation_id): Path<String>,
 ) -> Result<Json<Option<pointer_core::models::ConversationMeta>>, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     let scope = platform_list_scope(&state);
     let meta = storage::load_conversation_meta(&scope, &conversation_id)?;
     log::info!(
@@ -2132,7 +3108,9 @@ async fn load_projects(
 #[derive(Deserialize)]
 struct CreateWorktreeRequest {
     conversation_id: String,
-    source_workspace_root: String,
+    /// Optional hint only. Preferred source is the conversation workspace.
+    #[serde(default)]
+    source_workspace_root: Option<String>,
     #[serde(default)]
     base: Option<String>,
 }
@@ -2142,10 +3120,11 @@ async fn create_worktree(
     Json(input): Json<CreateWorktreeRequest>,
 ) -> Result<Json<pointer_core::worktree::ManagedWorktree>, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &input.conversation_id)?;
     let created = tokio::task::spawn_blocking(move || {
         pointer_core::worktree::session::create_for_conversation(
             &input.conversation_id,
-            &input.source_workspace_root,
+            input.source_workspace_root.as_deref(),
             input.base.as_deref(),
         )
     })
@@ -2159,6 +3138,8 @@ async fn create_worktree(
 struct WorktreeInspectQuery {
     #[serde(rename = "workspaceRoot")]
     workspace_root: String,
+    #[serde(rename = "conversationId")]
+    conversation_id: Option<String>,
 }
 
 async fn inspect_worktree(
@@ -2167,7 +3148,10 @@ async fn inspect_worktree(
 ) -> Result<Json<Option<pointer_core::worktree::WorktreeInfo>>, ApiError> {
     require_platform_access(&state)?;
     let info = tokio::task::spawn_blocking(move || {
-        pointer_core::worktree::session::inspect_workspace(&q.workspace_root)
+        pointer_core::worktree::session::inspect_workspace(
+            &q.workspace_root,
+            q.conversation_id.as_deref(),
+        )
     })
     .await
     .map_err(|e| ApiError(anyhow::anyhow!(e)))?
@@ -2181,15 +3165,157 @@ struct CreateProjectRequest {
     workspace_root: String,
 }
 
+#[derive(Deserialize)]
+struct WorkspaceBrowseQuery {
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    conversation_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceCreateDirBody {
+    parent: String,
+    name: String,
+    #[serde(default)]
+    conversation_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceSelectBody {
+    path: String,
+    #[serde(default)]
+    conversation_id: Option<String>,
+}
+
+async fn workspace_policy(
+    State(state): State<ServerState>,
+) -> Result<Json<pointer_core::workspace_resolve::WorkspacePolicy>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    Ok(Json(
+        pointer_core::workspace_service::policy_for_user(&uid).map_err(ApiError::from)?,
+    ))
+}
+
+async fn workspace_list_dirs(
+    State(state): State<ServerState>,
+    Query(q): Query<WorkspaceBrowseQuery>,
+) -> Result<Json<pointer_core::workspace_service::WorkspaceListResult>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    if let Some(cid) = q
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        require_conversation_access(&state, cid)?;
+    }
+    let cid = q
+        .conversation_id
+        .clone()
+        .unwrap_or_else(|| format!("browse-{}", uid));
+    let env =
+        pointer_core::workspace_service::browse_env_for_user(&cid, &uid).map_err(ApiError::from)?;
+    let parent = q.parent.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_service::list_directories(&uid, parent.as_deref(), env)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!(e)))?
+    .map_err(ApiError::from)?;
+    Ok(Json(result))
+}
+
+async fn workspace_create_dir(
+    State(state): State<ServerState>,
+    Json(body): Json<WorkspaceCreateDirBody>,
+) -> Result<Json<pointer_core::workspace_service::WorkspaceDirEntry>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    if let Some(cid) = body
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        require_conversation_access(&state, cid)?;
+    }
+    let cid = body
+        .conversation_id
+        .clone()
+        .unwrap_or_else(|| format!("browse-{}", uid));
+    let env =
+        pointer_core::workspace_service::browse_env_for_user(&cid, &uid).map_err(ApiError::from)?;
+    let result = tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_service::create_directory(&uid, &body.parent, &body.name, env)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!(e)))?
+    .map_err(ApiError::from)?;
+    Ok(Json(result))
+}
+
+async fn workspace_select(
+    State(state): State<ServerState>,
+    Json(body): Json<WorkspaceSelectBody>,
+) -> Result<Json<pointer_core::workspace_service::WorkspaceSelectResult>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    if let Some(cid) = body
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        require_conversation_access(&state, cid)?;
+    }
+    let cid = body
+        .conversation_id
+        .clone()
+        .unwrap_or_else(|| format!("browse-{}", uid));
+    let env =
+        pointer_core::workspace_service::browse_env_for_user(&cid, &uid).map_err(ApiError::from)?;
+    let selection = pointer_core::workspace_resolve::WorkspaceSelection {
+        path: body.path.clone(),
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_service::select_workspace(&uid, &selection, env)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!(e)))?
+    .map_err(ApiError::from)?;
+    Ok(Json(result))
+}
+
 async fn create_project(
     State(state): State<ServerState>,
     Json(input): Json<CreateProjectRequest>,
 ) -> Result<Json<pointer_core::models::ProjectCreationResult>, ApiError> {
     require_platform_access(&state)?;
     let uid = platform_session_user_id(&state);
-    Ok(Json(storage::create_project(
+    let cid = format!("browse-{uid}");
+    let env =
+        pointer_core::workspace_service::browse_env_for_user(&cid, &uid).map_err(ApiError::from)?;
+    let resolved_path = pointer_core::workspace_service::resolve_create_project_workspace(
+        &uid,
         &input.name,
         &input.workspace_root,
+        env.clone(),
+    )
+    .map_err(ApiError::from)?;
+    let selected = pointer_core::workspace_service::select_workspace(
+        &uid,
+        &pointer_core::workspace_resolve::WorkspaceSelection {
+            path: resolved_path,
+        },
+        env,
+    )
+    .map_err(ApiError::from)?;
+    Ok(Json(storage::create_project(
+        &input.name,
+        &selected.path,
         &uid,
     )?))
 }
@@ -2218,11 +3344,26 @@ async fn update_project(
 ) -> Result<Json<pointer_core::models::Project>, ApiError> {
     require_platform_access(&state)?;
     let uid = platform_session_user_id(&state);
+    let workspace_root = match input.workspace_root {
+        Some(path) => {
+            let cid = format!("browse-{uid}");
+            let env = pointer_core::workspace_service::browse_env_for_user(&cid, &uid)
+                .map_err(ApiError::from)?;
+            let selected = pointer_core::workspace_service::select_workspace(
+                &uid,
+                &pointer_core::workspace_resolve::WorkspaceSelection { path },
+                env,
+            )
+            .map_err(ApiError::from)?;
+            Some(selected.path)
+        }
+        None => None,
+    };
     Ok(Json(storage::update_project(
         &project_id,
         &uid,
         input.name.as_deref(),
-        input.workspace_root.as_deref(),
+        workspace_root.as_deref(),
         input.is_pinned,
         input.is_archived,
     )?))
@@ -2297,6 +3438,7 @@ async fn list_conversation_search_matches_handler(
     Query(q): Query<ConversationSearchMatchesQuery>,
 ) -> Result<Json<Vec<pointer_core::models::ConversationSearchMatch>>, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     let scope = platform_list_scope(&state);
     let matches = storage::list_conversation_search_matches(&scope, &conversation_id, &q.q)?;
     Ok(Json(matches))
@@ -2307,6 +3449,7 @@ async fn list_conversation_outline_handler(
     Path(conversation_id): Path<String>,
 ) -> Result<Json<Vec<pointer_core::models::ConversationOutlineItem>>, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     let outline_t = std::time::Instant::now();
     let scope = platform_list_scope(&state);
     let items = storage::list_conversation_outline(&scope, &conversation_id)?;
@@ -2335,6 +3478,7 @@ async fn set_message_milestone_handler(
     Json(body): Json<SetMessageMilestoneRequest>,
 ) -> Result<StatusCode, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     let scope = platform_list_scope(&state);
     storage::set_message_milestone(&scope, &conversation_id, &message_id, body.milestone)?;
     log::info!(
@@ -2376,6 +3520,7 @@ async fn load_conversation_message_handler(
     Path((conversation_id, message_id)): Path<(String, String)>,
 ) -> Result<Json<Option<pointer_core::models::ChatMessage>>, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     if message_id.trim().is_empty() || message_id == "append" {
         log::warn!(
             "server: load_conversation_message rejected conversation_id={conversation_id} message_id={message_id}"
@@ -2401,6 +3546,7 @@ async fn load_conversation_messages_handler(
     Query(q): Query<ConversationMessagesQuery>,
 ) -> Result<Response, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     if conversation_messages_wants_page(&q) {
         let opts = pointer_core::conversation_store::LoadMessagesPageOpts {
             limit_turns: q.limit_turns,
@@ -2443,6 +3589,7 @@ async fn load_scoped_sub_messages_handler(
     Query(q): Query<ScopedSubMessagesQuery>,
 ) -> Result<Response, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     let instance = q
         .agent_instance_id
         .as_deref()
@@ -2462,6 +3609,10 @@ async fn save_conversation_meta(
     Json(metas): Json<Vec<pointer_core::models::ConversationMeta>>,
 ) -> Result<StatusCode, ApiError> {
     require_platform_access(&state)?;
+    // 批量改名 / 工作区设置：逐条校验归属，任何一条不属于当前身份就整批拒绝。
+    for meta in &metas {
+        require_conversation_access(&state, &meta.id)?;
+    }
     let platform_user_id = state.core.active_platform_auth().platform_user_id();
     storage::save_conversation_meta_with_platform_user(&metas, platform_user_id.as_deref())?;
     Ok(StatusCode::NO_CONTENT)
@@ -2472,6 +3623,7 @@ async fn delete_conversation_handler(
     Path(conversation_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     storage::delete_conversation(&conversation_id)?;
     log::info!("server: deleted conversation id={conversation_id}");
     Ok(StatusCode::NO_CONTENT)
@@ -2483,6 +3635,7 @@ async fn append_conversation_messages(
     Json(messages): Json<Vec<pointer_core::models::ChatMessage>>,
 ) -> Result<Json<Vec<pointer_core::conversation_store::AppendedMessageRow>>, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     let appended = storage::append_conversation_messages(&conversation_id, &messages)?;
     Ok(Json(appended))
 }
@@ -2525,6 +3678,8 @@ async fn send_chat(
     Json(payload): Json<SendChatPayload>,
 ) -> Result<StatusCode, ApiError> {
     require_platform_access(&state)?;
+    // 归属校验必须在 `dispatch` 之前：校验失败直接 `?` 返回，回合根本不会发车。
+    require_conversation_access(&state, &payload.conversation_id)?;
     let web_session_auth =
         web_session::lookup_session_auth(&state.web_sessions, &headers).or_else(|| {
             pointer_core::web_request_auth::capture_web_session_auth(&state.core.platform_auth)
@@ -2571,10 +3726,7 @@ mod send_chat_trigger_request_tests {
             HeaderValue::from_static("pointer.hospital.example"),
         );
         let req = send_chat_trigger_request(payload(), None, &headers);
-        assert_eq!(
-            req.access_host.as_deref(),
-            Some("pointer.hospital.example")
-        );
+        assert_eq!(req.access_host.as_deref(), Some("pointer.hospital.example"));
     }
 
     #[test]
@@ -2640,6 +3792,10 @@ async fn create_run(
         .or_else(|| {
             pointer_core::web_request_auth::capture_web_session_auth(&state.core.platform_auth)
         });
+    if let Some(conversation_id) = body.conversation_id.clone() {
+        // 与 `POST /api/chat` 同一口径：跑回合前先确认会话归属。
+        require_conversation_access(&state, &conversation_id)?;
+    }
     let handle = state
         .dispatcher
         .dispatch(body)
@@ -3231,7 +4387,9 @@ async fn webhook_ingress(
 
 // ---- Phase 5: cron job CRUD ----
 
-/// `GET /api/cron-jobs` — list all cron jobs (enabled and disabled).
+/// `GET /api/cron-jobs` — list cron jobs visible to the caller. Platform
+/// admins see every job; other users see only the jobs they created (legacy
+/// jobs without an owner stay admin-only).
 async fn list_cron_jobs(
     State(state): State<ServerState>,
 ) -> Result<Json<Vec<pointer_core::conversation_store::cron_jobs::CronJobView>>, ApiError> {
@@ -3241,8 +4399,13 @@ async fn list_cron_jobs(
         .session_index
         .cron_jobs_list_all()
         .map_err(ApiError::from)?;
+    let viewer = platform_session_user_id(&state);
+    let is_admin = state.core.is_admin_session();
     Ok(Json(
         rows.iter()
+            .filter(|r| {
+                pointer_core::conversation_store::cron_jobs::is_visible_to(r, &viewer, is_admin)
+            })
             .map(pointer_core::conversation_store::cron_jobs::CronJobView::from_record)
             .collect(),
     ))
@@ -3339,6 +4502,10 @@ async fn create_cron_job(
     ) {
         return Err(ApiError(anyhow::anyhow!(e)));
     }
+    // Owner = the logged-in browser session user. The scheduler copies it onto
+    // the job's cron session row so the run executes with the creator's
+    // environment tier / settings / memory.
+    let owner_user_id = platform_session_user_id(&state);
     let new = pointer_core::conversation_store::cron_jobs::NewCronJob {
         id: &body.id,
         label: &body.label,
@@ -3351,6 +4518,7 @@ async fn create_cron_job(
         lead_agent_id: body.lead_agent_id.as_deref(),
         enabled: body.enabled,
         deliver: deliver.as_deref(),
+        owner_user_id: Some(owner_user_id.as_str()),
     };
     let inserted = state
         .core
@@ -3406,6 +4574,25 @@ async fn list_cron_delivery_targets(
     ))
 }
 
+/// Management-API guard for id-addressed cron endpoints. A job the caller may
+/// not see is reported as not found (never "forbidden") so its existence does
+/// not leak across users.
+fn cron_job_visible(state: &ServerState, job_id: &str) -> Result<bool, ApiError> {
+    let Some(rec) = state
+        .core
+        .session_index
+        .cron_jobs_get(job_id)
+        .map_err(ApiError::from)?
+    else {
+        return Ok(false);
+    };
+    Ok(pointer_core::conversation_store::cron_jobs::is_visible_to(
+        &rec,
+        &platform_session_user_id(state),
+        state.core.is_admin_session(),
+    ))
+}
+
 /// `PATCH /api/cron-jobs/:id` — toggle enable/disable and/or update deliver.
 async fn update_cron_job(
     State(state): State<ServerState>,
@@ -3413,6 +4600,12 @@ async fn update_cron_job(
     Json(body): Json<UpdateCronJobBody>,
 ) -> Result<axum::response::Response, ApiError> {
     require_platform_access(&state)?;
+    if !cron_job_visible(&state, &job_id)? {
+        return Ok(status_text(
+            StatusCode::NOT_FOUND,
+            format!("cron job not found: {job_id}"),
+        ));
+    }
     if let Some(enabled) = body.enabled {
         let ok = state
             .core
@@ -3473,6 +4666,12 @@ async fn delete_cron_job(
     Path(job_id): Path<String>,
 ) -> Result<axum::response::Response, ApiError> {
     require_platform_access(&state)?;
+    if !cron_job_visible(&state, &job_id)? {
+        return Ok(status_text(
+            StatusCode::NOT_FOUND,
+            format!("cron job not found: {job_id}"),
+        ));
+    }
     let ok = state
         .core
         .session_index
@@ -3719,6 +4918,7 @@ async fn cancel_chat(
     body: Result<Json<CancelChatPayload>, axum::extract::rejection::JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     let cancel_bg = match body {
         Ok(Json(p)) => p.cancel_background_jobs,
         Err(err) => {
@@ -3746,6 +4946,7 @@ async fn cancel_background_jobs(
     body: Result<Json<CancelJobsPayload>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     let job_ids = match body {
         Ok(Json(p)) => p.job_ids,
         Err(err) => {
@@ -3792,12 +4993,19 @@ async fn create_console_session(
     Json(payload): Json<ConsoleSessionCreatePayload>,
 ) -> Result<Json<pointer_core::console_session::ConsoleSessionInfo>, ApiError> {
     require_platform_access(&state)?;
+    // 档位判定要用真实身份：登录用户优先，standalone 回落到本地操作者。
+    // 取不到就给空串，交给 core 拒绝（既不在宿主执行，也不建沙箱）。
+    let session_user_id = state.core.runtime_settings_user_id().unwrap_or_default();
+    // 归属口径与 Web 路由一致：管理员可以打开别人的会话，档位仍按请求身份解析。
+    let request_is_admin = state.core.is_admin_session();
     state
         .core
         .console_sessions
         .create(
             &payload.workspace_root,
             &payload.conversation_id,
+            &session_user_id,
+            request_is_admin,
             payload.cwd.as_deref(),
             payload.cols,
             payload.rows,
@@ -3850,6 +5058,7 @@ async fn abort_terminal_command(
     payload: Option<Json<AbortTerminalPayload>>,
 ) -> Result<axum::Json<serde_json::Value>, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     let tool_call_id = payload.and_then(|Json(p)| p.tool_call_id);
     let aborted = state
         .core
@@ -3937,11 +5146,20 @@ async fn chat_stream(
     Path(conversation_id): Path<String>,
 ) -> Result<Response, ApiError> {
     require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
     let viewer_uid = platform_session_user_id(&state);
+    // 管理员可以代看任意会话（`require_conversation_access` 已放行），SSE 也要跟着放行，
+    // 否则界面收不到该会话的实时帧。普通用户仍然按 owner 过滤。
+    let viewer_is_admin = state.core.is_admin_session();
     let mut rx = state.events.subscribe();
     let sse_padding_enabled = pointer_core::server_config::sse_padding_enabled();
     let sse_padding_bytes = pointer_core::server_config::sse_padding_bytes();
     let stream = async_stream::stream! {
+        // Always emit a tiny first frame so buffering proxies (Vite / nginx)
+        // flush headers immediately. Without this, clients wait until the
+        // first keep-alive (15s) before `fetch` resolves — workspace terminal
+        // create hangs on ensureStream for that whole window.
+        yield Ok(Event::default().comment("connected"));
         if sse_padding_enabled && sse_padding_bytes > 0 {
             yield Ok(Event::default().comment("x".repeat(sse_padding_bytes)));
         }
@@ -3951,6 +5169,7 @@ async fn chat_stream(
                     let belongs = pointer_core::stream_broadcast::sse_subscription_matches(
                         &conversation_id,
                         &viewer_uid,
+                        viewer_is_admin,
                         frame.conversation_id.as_deref(),
                         frame.session_user_id.as_deref(),
                         &frame.event,
@@ -4269,7 +5488,6 @@ const TURN_ELAPSED_ACTIVE_META: &str = "pointer-turn-elapsed-active";
 const TURN_ELAPSED_DONE_META: &str = "pointer-turn-elapsed-done";
 const BRAND_NAME_META: &str = "pointer-brand-name";
 const BRAND_ICON_META: &str = "pointer-brand-icon";
-const DESKTOP_SNAPSHOT_META: &str = "pointer-desktop-snapshot";
 const DEFAULT_BRAND_NAME: &str = "Pointer";
 const DEFAULT_BRAND_ICON: &str = "/app-icon.png";
 
@@ -4386,45 +5604,6 @@ fn resolve_brand_icon() -> String {
         .unwrap_or_else(|| DEFAULT_BRAND_ICON.to_string())
 }
 
-/// `true` / `1` / `yes` / `on` → show; `false` / `0` / `no` / `off` → hide.
-/// When unset, auto-detect host displays (hide on headless / non-UI hosts).
-fn resolve_desktop_snapshot_enabled() -> bool {
-    match std::env::var("POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED") {
-        Ok(raw) => {
-            let v = raw.trim().to_ascii_lowercase();
-            if v.is_empty() {
-                return host_has_desktop_display();
-            }
-            matches!(v.as_str(), "1" | "true" | "yes" | "on")
-        }
-        Err(_) => host_has_desktop_display(),
-    }
-}
-
-fn host_has_desktop_display() -> bool {
-    use std::sync::OnceLock;
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        match pointer_core::agents::computer::screen::list_monitors() {
-            Ok(monitors) => {
-                let ok = !monitors.is_empty();
-                if !ok {
-                    log::info!(
-                        "pointer-server: no displays found; desktop snapshot button hidden (set POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED=true to force)"
-                    );
-                }
-                ok
-            }
-            Err(err) => {
-                log::info!(
-                    "pointer-server: display probe failed ({err:#}); desktop snapshot button hidden (set POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED=true to force)"
-                );
-                false
-            }
-        }
-    })
-}
-
 /// Rewrite SPA shell branding: tab `<title>`, composer placeholder, and optional
 /// welcome tip / turn-elapsed label overrides.
 fn apply_web_branding(html_bytes: &[u8]) -> String {
@@ -4465,15 +5644,6 @@ fn apply_web_branding(html_bytes: &[u8]) -> String {
         BRAND_ICON_META,
         &html_escape_text(&resolve_brand_icon()),
     );
-    out = replace_or_inject_meta(
-        &out,
-        DESKTOP_SNAPSHOT_META,
-        if resolve_desktop_snapshot_enabled() {
-            "1"
-        } else {
-            "0"
-        },
-    );
     out
 }
 
@@ -4513,11 +5683,20 @@ const AUTH_REQUIRED_MESSAGES: &[&str] = &["platform_login_required", "local_logi
 impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
         let msg = self.0.to_string();
-        if AUTH_REQUIRED_MESSAGES.iter().any(|needle| msg.contains(needle)) {
+        if AUTH_REQUIRED_MESSAGES
+            .iter()
+            .any(|needle| msg.contains(needle))
+        {
             return (StatusCode::UNAUTHORIZED, msg).into_response();
         }
-        if msg.contains("server_access_denied") {
+        if msg.contains("server_access_denied") || msg.contains("conversation_access_denied") {
             return (StatusCode::FORBIDDEN, msg).into_response();
+        }
+        // 客户端传的截图相对路径解析不出会话段：请求形状不对，不是权限问题。
+        if msg.contains("invalid_capture_rel_path")
+            || msg.contains("invalid user settings payload")
+        {
+            return (StatusCode::BAD_REQUEST, msg).into_response();
         }
         if msg.contains("download link expired")
             || msg.contains("invalid download token")
@@ -4563,7 +5742,6 @@ mod page_title_tests {
         std::env::remove_var("POINTER_SERVER_TURN_ELAPSED_DONE");
         std::env::remove_var("POINTER_SERVER_BRAND_NAME");
         std::env::remove_var("POINTER_SERVER_BRAND_ICON");
-        std::env::remove_var("POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED");
     }
 
     #[test]
@@ -4654,12 +5832,11 @@ mod page_title_tests {
         );
     }
     #[test]
-    fn injects_brand_name_icon_and_snapshot_meta() {
+    fn injects_brand_name_and_icon_meta() {
         let _guard = env_guard();
         clear_branding_env();
         std::env::set_var("POINTER_SERVER_BRAND_NAME", "财务助手");
         std::env::set_var("POINTER_SERVER_BRAND_ICON", "/branding/logo.png");
-        std::env::set_var("POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED", "false");
         let html = "<head><title>old</title></head>";
         let out = apply_web_branding(html.as_bytes());
         assert!(
@@ -4668,10 +5845,6 @@ mod page_title_tests {
         );
         assert!(
             out.contains(r#"name="pointer-brand-icon" content="/branding/logo.png""#),
-            "{out}"
-        );
-        assert!(
-            out.contains(r#"name="pointer-desktop-snapshot" content="0""#),
             "{out}"
         );
         clear_branding_env();
@@ -4712,8 +5885,8 @@ mod cors_layer_tests {
 #[cfg(test)]
 mod api_error_status_tests {
     use super::ApiError;
-    use axum::response::IntoResponse;
     use axum::http::StatusCode;
+    use axum::response::IntoResponse;
 
     /// Regression: `local_login_required` used to fall through to 500, so the
     /// web SPA kept re-fetching meta / reopening SSE in a loop.

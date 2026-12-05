@@ -17,7 +17,6 @@ import type {
   ConversationSearchHit,
   DebugSessionSettings,
   EffectiveSettingsView,
-  MediaDepsStatus,
   ManagedWorktree,
   PlatformSettings,
   SkillDef,
@@ -208,19 +207,55 @@ export interface RuntimeApi {
   ): Promise<void>
   /** Cancel background jobs by id; omit jobIds = all in conversation. Does not stop the lead turn. */
   cancelBackgroundJobs(conversationId: string, jobIds?: string[]): Promise<string[]>
-  listWorkspaceDirectory(workspaceRoot: string, relativePath?: string): Promise<WorkspaceEntry[]>
+  listWorkspaceDirectory(
+    workspaceRoot: string,
+    relativePath?: string,
+    conversationId?: string
+  ): Promise<WorkspaceEntry[]>
   searchWorkspaceEntries(
     workspaceRoot: string,
     query: string,
-    limit?: number
+    limit?: number,
+    conversationId?: string
   ): Promise<WorkspaceEntry[]>
-  readWorkspaceFile(workspaceRoot: string, relativePath: string): Promise<WorkspaceFilePreview>
-  deleteWorkspacePath(workspaceRoot: string, relativePath: string): Promise<void>
-  getWorkspaceGitStatus(workspaceRoot: string): Promise<GitStatusResponse>
+  readWorkspaceFile(
+    workspaceRoot: string,
+    relativePath: string,
+    conversationId?: string
+  ): Promise<WorkspaceFilePreview>
+  deleteWorkspacePath(
+    workspaceRoot: string,
+    relativePath: string,
+    conversationId?: string
+  ): Promise<void>
+  getSandboxDesktop(
+    workspaceRoot: string,
+    conversationId?: string
+  ): Promise<{
+    url: string
+    wsUrl: string | null
+    password: string | null
+  } | null>
+  setSandboxDesktopActive(conversationId: string, active: boolean): Promise<void>
+  /**
+   * 改容器桌面分辨率（服务端在容器里跑 `xrandr --fb WxH`，x11vnc 广播给 noVNC）。
+   * 尺寸由服务端钳制，超出 Xvfb 上限会被夹到 1920×1080。
+   */
+  setSandboxDesktopSize(
+    conversationId: string,
+    width: number,
+    height: number
+  ): Promise<void>
+  /** 容器剪贴板（UTF-8）：RFB 只支持 Latin-1，中文必须走这条。 */
+  getSandboxDesktopClipboard(conversationId: string): Promise<string>
+  setSandboxDesktopClipboard(conversationId: string, text: string): Promise<void>
+  openSandboxDesktop(workspaceRoot: string, conversationId?: string): Promise<string | null>
+  getWorkspaceGitStatus(workspaceRoot: string, conversationId?: string): Promise<GitStatusResponse>
   getWorkspaceGitDiff(
     workspaceRoot: string,
     relativePath: string,
-    status?: string
+    status?: string,
+    conversationId?: string
   ): Promise<GitDiff>
   getTurnFileDiff(
     conversationId: string,
@@ -256,6 +291,8 @@ export interface RuntimeApi {
   testConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }>
   listSkills(): Promise<SkillDef[]>
   reloadSkillMeta(): Promise<SkillDef[]>
+  /** 企业目录里还没下载的平台技能（设置页「可启用」区）。 */
+  listAvailableOrgSkills(): Promise<import('../types/chat').AvailableOrgSkill[]>
   importSkillZip(file: File): Promise<SkillImportResult>
   probeExternalSkills(): Promise<import('../types/chat').ExternalSkillsProbeResult>
   importExternalSkills(sourceIds: string[]): Promise<SkillImportResult>
@@ -283,15 +320,14 @@ export interface RuntimeApi {
   getTaskBoardSnapshot(conversationId: string, taskId?: string): Promise<import('../types/chat').TaskBoardDocument>
   previewComputerAnnotatedScreen(conversationId: string): Promise<ComputerAnnotatedPreview>
   previewComputerRoundScreen(relPath: string): Promise<ComputerAnnotatedPreview>
-  previewChatMedia(storageRelPath: string): Promise<ChatMediaPreview>
-  getChatMediaLocalPath?(storageRelPath: string): Promise<string>
-  previewMediaRef(mediaRef: string): Promise<ChatMediaPreview>
+  previewChatMedia(storageRelPath: string, conversationId?: string | null): Promise<ChatMediaPreview>
+  getChatMediaLocalPath?(storageRelPath: string, conversationId?: string | null): Promise<string>
+  previewMediaRef(mediaRef: string, conversationId?: string | null): Promise<ChatMediaPreview>
   saveChatAttachment(
     payload: SaveChatAttachmentPayload,
     onProgress?: (p: AttachmentUploadProgress) => void,
     options?: { signal?: AbortSignal }
   ): Promise<string>
-  checkMediaDeps(): Promise<MediaDepsStatus>
   listComputerMonitors(): Promise<ComputerMonitor[]>
   setComputerCompactChrome(compact: boolean): Promise<void>
   beginComputerCompactWindow(): Promise<void>
@@ -317,10 +353,14 @@ export interface RuntimeApi {
   loadProjectConversationMetas(projectId: string, cursor: ConversationCursor | null, limit?: number): Promise<ConversationMetaPage>
   createProject(name: string, workspaceRoot: string): Promise<ProjectCreationResult>
   /** Create a managed worktree for a conversation, based on the source HEAD. */
-  createWorktree(conversationId: string, sourceWorkspaceRoot: string, base?: string): Promise<ManagedWorktree>
+  createWorktree(conversationId: string, sourceWorkspaceRoot?: string, base?: string): Promise<ManagedWorktree>
   /** Describe the workspace when it is a linked worktree; null for a main checkout. */
-  inspectWorktree(workspaceRoot: string): Promise<WorktreeInfo | null>
+  inspectWorktree(workspaceRoot: string, conversationId?: string | null): Promise<WorktreeInfo | null>
   createDirectory(parentPath: string, name: string): Promise<string>
+  getWorkspacePolicy(): Promise<import('../types/chat').WorkspacePolicy>
+  listWorkspaceChooserDirs(parent?: string, conversationId?: string): Promise<import('../types/chat').WorkspaceListResult>
+  createWorkspaceChooserDir(parent: string, name: string, conversationId?: string): Promise<import('../types/chat').WorkspaceChooserEntry>
+  selectWorkspacePath(path: string, conversationId?: string): Promise<import('../types/chat').WorkspaceSelectResult>
   updateProject(id: string, patch: Partial<Pick<Project, 'name' | 'workspaceRoot' | 'isPinned' | 'isArchived'>>): Promise<Project>
   deleteProject(id: string): Promise<void>
   searchConversations(query: string, limit?: number): Promise<ConversationSearchHit[]>
@@ -390,6 +430,12 @@ export const listWorkspaceDirectory = api.listWorkspaceDirectory
 export const searchWorkspaceEntries = api.searchWorkspaceEntries
 export const readWorkspaceFile = api.readWorkspaceFile
 export const deleteWorkspacePath = api.deleteWorkspacePath
+export const getSandboxDesktop = api.getSandboxDesktop
+export const setSandboxDesktopActive = api.setSandboxDesktopActive
+export const setSandboxDesktopSize = api.setSandboxDesktopSize
+export const getSandboxDesktopClipboard = api.getSandboxDesktopClipboard
+export const setSandboxDesktopClipboard = api.setSandboxDesktopClipboard
+export const openSandboxDesktop = api.openSandboxDesktop
 export const getWorkspaceGitStatus = api.getWorkspaceGitStatus
 export const getWorkspaceGitDiff = api.getWorkspaceGitDiff
 export const getTurnFileDiff = api.getTurnFileDiff
@@ -413,6 +459,7 @@ export const clearApiKey = api.clearApiKey
 export const testConnection = api.testConnection
 export const listSkills = api.listSkills
 export const reloadSkillMeta = api.reloadSkillMeta
+export const listAvailableOrgSkills = api.listAvailableOrgSkills
 export const importSkillZip = api.importSkillZip
 export const probeExternalSkills = api.probeExternalSkills
 export const importExternalSkills = api.importExternalSkills
@@ -441,17 +488,16 @@ export const previewChatMedia = api.previewChatMedia
 export const getChatMediaLocalPath = api.getChatMediaLocalPath
 export const previewMediaRef = api.previewMediaRef
 export const saveChatAttachment = api.saveChatAttachment
-export const checkMediaDeps = api.checkMediaDeps
 export const revealInFinder = api.revealInFinder
 export const openPathWithDefaultApp = api.openPathWithDefaultApp
 export const openChatMedia = api.openChatMedia
 export const downloadChatMedia = isTauriRuntime()
-  ? async (_path: string, _fileName?: string) => {
+  ? async (_path: string, _fileName?: string, _conversationId?: string | null) => {
       throw new Error('downloadChatMedia is not supported in desktop runtime')
     }
   : webApi.downloadChatMedia
 export const downloadChatMediaRef = isTauriRuntime()
-  ? async (_ref: string, _fileName?: string) => {
+  ? async (_ref: string, _fileName?: string, _conversationId?: string | null) => {
       throw new Error('downloadChatMediaRef is not supported in desktop runtime')
     }
   : webApi.downloadChatMediaRef
@@ -461,7 +507,7 @@ export const chatMediaDownloadUrl = isTauriRuntime()
     }
   : webApi.chatMediaDownloadUrl
 export const chatMediaRefDownloadUrl = isTauriRuntime()
-  ? (_ref: string) => {
+  ? (_ref: string, _fileName?: string, _conversationId?: string | null) => {
       throw new Error('chatMediaRefDownloadUrl is not supported in desktop runtime')
     }
   : webApi.chatMediaRefDownloadUrl
@@ -517,6 +563,10 @@ export const createProject = api.createProject
 export const createWorktree = api.createWorktree
 export const inspectWorktree = api.inspectWorktree
 export const createDirectory = api.createDirectory
+export const getWorkspacePolicy = api.getWorkspacePolicy
+export const listWorkspaceChooserDirs = api.listWorkspaceChooserDirs
+export const createWorkspaceChooserDir = api.createWorkspaceChooserDir
+export const selectWorkspacePath = api.selectWorkspacePath
 export const updateProject = api.updateProject
 export const deleteProject = api.deleteProject
 export const searchConversations = api.searchConversations

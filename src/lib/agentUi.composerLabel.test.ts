@@ -1,9 +1,11 @@
-import { beforeAll, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
 import { i18n } from '../i18n'
 import { composerAgentLabel } from './agentUi'
 import type { AgentDef } from '../types/chat'
 
-beforeAll(() => {
+// 每个用例前重设：设置加载完会再应用一次 locale（系统 zh-CN），
+// 只在 beforeAll 设会被那次异步应用覆盖掉。
+beforeEach(() => {
   i18n.global.locale.value = 'en'
 })
 

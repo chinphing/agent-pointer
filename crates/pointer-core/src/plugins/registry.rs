@@ -15,12 +15,16 @@
 //! `ToolRegistry` 保证）。
 
 use crate::plugins::manifest::{self, PluginManifest};
-use crate::plugins::{discover_plugin_dirs, fingerprint_plugin_files, load_manifest, sha256_hex};
+use crate::plugins::{
+    discover_plugin_dirs, fingerprint_plugin_files, load_manifest, sha256_hex, PluginScope,
+    USER_PLUGINS_DIR_NAME,
+};
 use anyhow::{anyhow, Result};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 插件状态机状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,8 +47,10 @@ pub struct PluginRecord {
     pub id: String,
     /// 插件根目录（含 `pointer-plugin.toml`）。
     pub dir: PathBuf,
-    /// `true` = 用户级 `~/.pointer/plugins`；`false` = 工作区级 `<workspace>/.pointer/plugins`。
-    pub is_user_level: bool,
+    /// 作用域：`User` = `{home}/.pointer/plugins/{user,org,system}`；
+    /// `Workspace` = `<workspace>/.pointer/plugins`；
+    /// `Server` = `{app_data}/server-plugins`（只读，不进用户树）。
+    pub scope: PluginScope,
     pub manifest: PluginManifest,
     pub status: PluginStatus,
     /// `pointer-plugin.toml` 内容哈希。
@@ -55,9 +61,23 @@ pub struct PluginRecord {
     pub enabled: bool,
 }
 
-/// 持久化授权记录（单文件 JSON，位于用户级插件根目录 `.auth.json`）。
+impl PluginRecord {
+    /// `true` = 用户级 `~/.pointer/plugins`；`false` = 工作区级 / 服务端级。
+    ///
+    /// 兼容视图：前端与 Tauri 命令仍读这个布尔，真相来源是 [`Self::scope`]。
+    pub fn is_user_level(&self) -> bool {
+        self.scope.is_user_level()
+    }
+}
+
+/// 持久化授权记录（该用户 home 下的 `.pointer/plugin-auth.json`）。
+///
+/// [`AuthStore::plugins`] 的 key 是 [`auth_key`]（`{scope}:{插件 id}`），**与插件目录的
+/// 路径视图无关**：设置页用宿主视图扫描、回合内用容器 guest 视图扫描，目录字符串不同，
+/// 但插件身份相同，必须落在同一条记录上。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct AuthEntry {
+    /// 记录时的插件目录——**仅供排障展示**，不参与 key，也不再作为身份。
     pub(crate) dir: String,
     pub(crate) manifest_hash: String,
     pub(crate) fingerprint: HashMap<String, String>,
@@ -73,13 +93,20 @@ pub(crate) struct AuthStore {
 
 #[derive(Default)]
 pub struct PluginRegistry {
-    inner: RwLock<HashMap<String, PluginRecord>>,
-    /// 授权状态文件路径覆盖（测试用；默认 `~/.pointer/plugins/.auth.json`）。
+    /// 范围 id → 插件 id → 记录。扫描只替换当前用户这一桶。
+    inner: RwLock<HashMap<String, HashMap<String, PluginRecord>>>,
+    /// 服务端作用域插件（进程级，不属于任何用户）。只读：不授权、不启停。
+    server: RwLock<HashMap<String, PluginRecord>>,
+    /// 服务端插件目录覆盖（测试用；默认 `[plugins] server_dir` 或 `{app_data}/server-plugins`）。
+    server_dir_override: Option<PathBuf>,
+    /// 服务端插件是否已扫过（进程内一次即可，除非显式重扫）。
+    server_scanned: AtomicBool,
+    /// 授权状态文件路径覆盖（测试用；默认是当前用户 home 下的那份）。
     auth_path_override: Option<PathBuf>,
-    /// 上次扫描见过的插件 id 集合（检测目录被外部删除）。
-    seen_ids: RwLock<HashSet<String>>,
-    /// 最近一次扫描中消失的插件 id（消费制：`take_disappeared` 后清空）。
-    disappeared: RwLock<Vec<String>>,
+    /// 每个范围上次扫描见过的插件 id。
+    seen_ids: RwLock<HashMap<String, HashSet<String>>>,
+    /// 每个范围最近一次扫描中消失的插件 id。
+    disappeared: RwLock<HashMap<String, Vec<String>>>,
 }
 
 impl PluginRegistry {
@@ -91,72 +118,192 @@ impl PluginRegistry {
     pub fn with_auth_path(path: PathBuf) -> Self {
         Self {
             inner: RwLock::new(HashMap::new()),
+            server: RwLock::new(HashMap::new()),
+            server_dir_override: None,
+            server_scanned: AtomicBool::new(false),
             auth_path_override: Some(path),
-            seen_ids: RwLock::new(HashSet::new()),
-            disappeared: RwLock::new(Vec::new()),
+            seen_ids: RwLock::new(HashMap::new()),
+            disappeared: RwLock::new(HashMap::new()),
         }
     }
 
-    /// 授权状态文件路径。
-    fn auth_path(&self) -> Result<PathBuf> {
+    /// 测试辅助：把服务端作用域插件根指向临时目录（不碰真实 `{app_data}`）。
+    pub fn with_server_dir(mut self, dir: PathBuf) -> Self {
+        self.server_dir_override = Some(dir);
+        self
+    }
+
+    /// 授权状态文件路径（用户 Home 状态目录，不在插件代码树内）。
+    fn auth_path(&self, env: &dyn crate::env::Environment) -> Result<PathBuf> {
         match &self.auth_path_override {
+            // 覆盖路径是测试注入的宿主路径（`with_auth_path`），没有对应的会话视图，
+            // 按宿主环境建目录。
             Some(p) => {
                 if let Some(parent) = p.parent() {
-                    std::fs::create_dir_all(parent)?;
+                    crate::env::process_io().create_dir_all(parent)?;
                 }
                 Ok(p.clone())
             }
-            None => Ok(crate::plugins::user_plugins_dir()?.join(".auth.json")),
+            None => {
+                if env.path_map().is_host_passthrough() {
+                    anyhow::bail!("plugin auth requires the current user environment");
+                }
+                let path = env.home_root().join(".pointer").join("plugin-auth.json");
+                if let Some(parent) = path.parent() {
+                    env.create_dir_all(parent)?;
+                }
+                Ok(path)
+            }
         }
     }
 
-    pub(crate) fn load_auth(&self) -> AuthStore {
-        let path = match self.auth_path() {
+    pub(crate) fn load_auth(&self, env: &dyn crate::env::Environment) -> AuthStore {
+        let path = match self.auth_path(env) {
             Ok(p) => p,
-            Err(_) => return AuthStore::default(),
+            Err(error) => {
+                log::warn!("plugin auth: path unavailable: {error:#}");
+                return AuthStore::default();
+            }
         };
-        let mut store: AuthStore = std::fs::read_to_string(&path)
+        let mut store: AuthStore = env
+            .read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
-        // 兼容旧版：授权记录 key 曾是插件 id；现改为插件目录（dir）做 key，
-        // 使工作区级/用户级同名插件授权互不覆盖。旧记录迁移到 dir key。
+        // 旧格式记录（key = 插件目录路径；更早是插件 id）在这里只补 `dir` 字段，**不改 key**：
+        // 真正的迁移发生在扫描时（[`migrate_legacy_auth`]），因为只有那时才知道「这个插件
+        // 在本次视图下的目录 + 作用域 + manifest id」。
         let entries: Vec<(String, AuthEntry)> = store.plugins.drain().collect();
         for (key, mut entry) in entries {
             if entry.dir.trim().is_empty() {
                 entry.dir = key.clone();
             }
-            store.plugins.insert(entry.dir.clone(), entry);
+            store.plugins.insert(key, entry);
         }
         store
     }
 
-    fn save_auth(&self, store: &AuthStore) -> Result<()> {
-        let path = self.auth_path()?;
+    fn save_auth(
+        &self,
+        env: &dyn crate::env::Environment,
+        store: &AuthStore,
+    ) -> Result<()> {
+        let path = self.auth_path(env)?;
         let json = serde_json::to_string_pretty(store)?;
-        std::fs::write(&path, json)?;
+        env.write_file(&path, json.as_bytes())?;
         Ok(())
     }
 
-    /// 全量扫描：发现目录 → 解析 → 校验 → 与授权记录对比得出状态。
-    pub fn scan(&self) -> Result<usize> {
-        let roots = discover_plugin_dirs()?;
-        self.scan_roots(&roots)
+    /// 扫描当前用户的插件目录。没有会话环境时不写入任何记录。
+    ///
+    /// 服务端作用域插件与用户无关，顺带做一次（进程内只做一次）。
+    ///
+    /// `scope` 由入口显式给出（见 [`Self::scan_bound`]）：注册表本身不再读线程绑定。
+    pub fn scan(&self, ctx: &crate::session_ctx::SessionCtx, scope: &str) -> Result<usize> {
+        if let Err(err) = self.ensure_server_scanned() {
+            log::warn!("plugins: server scope scan failed: {err:#}");
+        }
+        let roots = discover_plugin_dirs(ctx)?;
+        self.scan_roots_in(ctx.io(), scope, &roots)
     }
 
-    /// 扫描给定插件根列表（`(dir, is_user_level)`）。测试可用临时目录注入。
-    pub fn scan_roots(&self, roots: &[(PathBuf, bool)]) -> Result<usize> {
-        let auth = self.load_auth();
+    /// 回合外入口（启动 / 后台同步 / 命令层）用：按当前绑定的会话显式构造 ctx，
+    /// 没有绑定就跳过（返回 0），不按部署档位回落宿主。
+    pub fn scan_bound(&self) -> Result<usize> {
+        let Some(session) = crate::env::current_session() else {
+            log::info!("plugins: skip scan before a user environment is bound");
+            return Ok(0);
+        };
+        let scope = session.scope().id.clone();
+        let ctx = crate::session_ctx::SessionCtx::new(
+            session.environment(),
+            crate::session_user_env::current_session_user_id().unwrap_or_default(),
+            "",
+            session.workspace_root(),
+        );
+        self.scan(&ctx, &scope)
+    }
+
+    /// 扫描给定插件根列表（`(dir, scope)`）。测试可用临时目录注入。
+    pub fn scan_roots(&self, scope: &str, roots: &[(PathBuf, PluginScope)]) -> Result<usize> {
+        let env = crate::env::process_io();
+        self.scan_roots_in(env.as_ref(), scope, roots)
+    }
+
+    /// 服务端作用域插件扫描（进程内一次）。目录 = `[plugins] server_dir` 或默认。
+    pub fn ensure_server_scanned(&self) -> Result<usize> {
+        if self.server_scanned.load(Ordering::Relaxed) {
+            return Ok(self.server.read().len());
+        }
+        self.scan_server_plugins()
+    }
+
+    /// 强制重扫服务端作用域插件（运维改了目录内容后用）。
+    pub fn scan_server_plugins(&self) -> Result<usize> {
+        let dir = match &self.server_dir_override {
+            Some(p) => p.clone(),
+            None => crate::plugins::server_plugins_dir()?,
+        };
+        let count = self.scan_server_plugins_in(&dir)?;
+        self.server_scanned.store(true, Ordering::Relaxed);
+        Ok(count)
+    }
+
+    /// 从指定目录扫描服务端作用域插件（测试可注入临时目录）。
+    pub fn scan_server_plugins_in(&self, server_dir: &Path) -> Result<usize> {
+        let dirs = crate::plugins::discover_server_plugin_dirs(server_dir)?;
+        let mut records: HashMap<String, PluginRecord> = HashMap::new();
+        for dir in dirs {
+            let host = crate::env::process_io();
+            let mut rec =
+                build_record(host.as_ref(), &dir, PluginScope::Server, &AuthStore::default());
+            // 服务端插件由运维投放：没有「用户授权」这一步，能解析即视为启用；
+            // 解析失败保留 Rejected 原因，管理员在列表里能看到。
+            if !matches!(rec.status, PluginStatus::Rejected(_)) {
+                rec.status = PluginStatus::Enabled;
+                rec.authorized = true;
+                rec.enabled = true;
+            } else if let PluginStatus::Rejected(reason) = &rec.status {
+                log::warn!(
+                    "plugin: server-scope {} rejected: {reason}",
+                    rec.dir.display()
+                );
+            }
+            records.insert(rec.id.clone(), rec);
+        }
+        let count = records.len();
+        log::info!(
+            "plugins: scanned server scope count={count} dir={}",
+            server_dir.display()
+        );
+        *self.server.write() = records;
+        Ok(count)
+    }
+
+    /// 服务端作用域插件（管理员只读视图）。
+    pub fn list_server(&self) -> Vec<PluginRecord> {
+        let mut v: Vec<PluginRecord> = self.server.read().values().cloned().collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        v
+    }
+
+    fn scan_roots_in(
+        &self,
+        env: &dyn crate::env::Environment,
+        scope: &str,
+        roots: &[(PathBuf, PluginScope)],
+    ) -> Result<usize> {
+        let mut auth = self.load_auth(env);
         let mut records = HashMap::new();
         let mut count = 0usize;
 
-        for (dir, is_user_level) in roots {
+        for (dir, plugin_scope) in roots {
             let id = dir
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("unknown")
                 .to_string();
-            let record = build_record(dir, *is_user_level, &auth);
+            let record = build_record(env, dir, *plugin_scope, &auth);
             if matches!(record.status, PluginStatus::Rejected(_)) {
                 log::warn!(
                     "plugin: {} rejected: {:?}",
@@ -171,132 +318,213 @@ impl PluginRegistry {
             count += 1;
         }
 
+        // 旧格式授权（key = 目录路径 / 插件 id）迁到 `{scope}:{id}`：同一个插件在宿主
+        // 视图与 guest 视图下都命中同一条记录。幂等——新 key 已存在就跳过。
+        if migrate_legacy_auth(&mut auth, records.values_mut()) {
+            for record in records.values_mut() {
+                apply_flags(record, &auth);
+            }
+            if let Err(error) = self.save_auth(env, &auth) {
+                log::warn!("plugin auth: 旧格式迁移回写失败: {error:#}");
+            }
+        }
+
         // 检测本次扫描「上次见过、本次消失」的插件（目录被外部删除 / 工作区清理），
         // 供上层注销其残留能力（skills/tools/agents/extensions）。
         let new_ids: HashSet<String> = records.keys().cloned().collect();
-        {
-            let mut seen = self.seen_ids.write();
-            let mut gone: Vec<String> = seen
-                .iter()
-                .filter(|id| !new_ids.contains(*id))
-                .cloned()
-                .collect();
-            gone.sort();
-            *self.disappeared.write() = gone;
-            *seen = new_ids;
-        }
-
-        *self.inner.write() = records;
+        let previous = self.seen_ids.read().get(scope).cloned().unwrap_or_default();
+        let mut gone: Vec<String> = previous
+            .iter()
+            .filter(|id| !new_ids.contains(*id))
+            .cloned()
+            .collect();
+        gone.sort();
+        self.seen_ids.write().insert(scope.to_string(), new_ids);
+        self.disappeared.write().insert(scope.to_string(), gone);
+        log::info!(
+            "plugins: scanned scope={scope} count={count} roots={}",
+            roots.len()
+        );
+        self.inner.write().insert(scope.to_string(), records);
         Ok(count)
     }
 
     /// 取出最近一次扫描中消失的插件 id（消费制；调用方负责注销残留能力）。
-    pub fn take_disappeared(&self) -> Vec<String> {
-        std::mem::take(&mut *self.disappeared.write())
+    pub fn take_disappeared(&self, scope: &str) -> Vec<String> {
+        self.disappeared
+            .write()
+            .remove(scope)
+            .unwrap_or_default()
     }
 
-    pub fn list(&self) -> Vec<PluginRecord> {
+    pub fn list(&self, scope: &str) -> Vec<PluginRecord> {
         let g = self.inner.read();
-        let mut v: Vec<PluginRecord> = g.values().cloned().collect();
+        let Some(bucket) = g.get(scope) else {
+            return Vec::new();
+        };
+        let mut v: Vec<PluginRecord> = bucket.values().cloned().collect();
         v.sort_by(|a, b| a.id.cmp(&b.id));
         v
     }
 
-    pub fn get(&self, id: &str) -> Option<PluginRecord> {
-        self.inner.read().get(id).cloned()
+    /// Scan once per settings/session scope; no-op when that bucket already exists.
+    pub fn ensure_scanned(
+        &self,
+        ctx: &crate::session_ctx::SessionCtx,
+        scope: &str,
+    ) -> Result<usize> {
+        if self.inner.read().contains_key(scope) {
+            let n = self.inner.read().get(scope).map(|b| b.len()).unwrap_or(0);
+            return Ok(n);
+        }
+        self.scan(ctx, scope)
+    }
+
+    pub fn get(&self, scope: &str, id: &str) -> Option<PluginRecord> {
+        self.inner
+            .read()
+            .get(scope)
+            .and_then(|bucket| bucket.get(id))
+            .cloned()
     }
 
     /// 授权当前哈希（首次启用或重新授权）。哈希变化后调用方应提示用户确认。
-    pub fn authorize(&self, id: &str) -> Result<()> {
-        let (dir, manifest_hash, fingerprint) = {
-            let g = self.inner.read();
-            let rec = g.get(id).ok_or_else(|| anyhow!("插件不存在: {id}"))?;
+    pub fn authorize(
+        &self,
+        env: &dyn crate::env::Environment,
+        scope: &str,
+        id: &str,
+    ) -> Result<()> {
+        let (auth_key, dir, manifest_hash, fingerprint) = {
+            let rec = self.record(scope, id)?;
             if matches!(rec.status, PluginStatus::Rejected(_)) {
                 return Err(anyhow!("插件 {id} 校验失败，不能授权"));
             }
             (
+                auth_key_for_record(&rec),
                 rec.dir.clone(),
                 rec.manifest_hash.clone(),
                 rec.fingerprint.clone(),
             )
         };
-        let mut auth = self.load_auth();
-        let dir_key = dir.to_string_lossy().to_string();
+        let mut auth = self.load_auth(env);
         let entry = AuthEntry {
-            dir: dir_key.clone(),
+            dir: dir.to_string_lossy().to_string(),
             manifest_hash,
             fingerprint,
             enabled: false,
             enabled_at_ms: None,
         };
-        // key 用插件目录而非 id：用户级与各工作区级同名插件授权记录互不覆盖。
-        auth.plugins.insert(dir_key, entry);
-        self.save_auth(&auth)?;
-        self.refresh_record_status(id);
+        // key = `{scope}:{插件 id}`：与目录的路径视图无关，作用域前缀保证同名插件
+        // （用户级 / 工作区级 / 服务端）互不覆盖。
+        auth.plugins.insert(auth_key, entry);
+        self.save_auth(env, &auth)?;
+        self.refresh_record_status(env, scope, id);
         Ok(())
     }
 
     /// 启用插件（须先 `authorize`；哈希不匹配时报错要求重新授权）。
-    pub fn enable(&self, id: &str) -> Result<()> {
-        let dir_key = self.auth_key_for(id)?;
-        let mut auth = self.load_auth();
-        let Some(entry) = auth.plugins.get_mut(&dir_key) else {
+    pub fn enable(
+        &self,
+        env: &dyn crate::env::Environment,
+        scope: &str,
+        id: &str,
+    ) -> Result<()> {
+        self.reject_server_scope(id)?;
+        let key = auth_key_for_record(&self.record(scope, id)?);
+        let mut auth = self.load_auth(env);
+        let Some(entry) = auth.plugins.get_mut(&key) else {
             return Err(anyhow!("插件 {id} 未授权，请先授权"));
         };
         let now_ms = crate::plugins::now_ms();
         entry.enabled = true;
         entry.enabled_at_ms = Some(now_ms);
-        self.save_auth(&auth)?;
-        self.refresh_record_status(id);
+        self.save_auth(env, &auth)?;
+        self.refresh_record_status(env, scope, id);
         Ok(())
     }
 
     /// 禁用插件。
-    pub fn disable(&self, id: &str) -> Result<()> {
-        let dir_key = self.auth_key_for(id)?;
-        let mut auth = self.load_auth();
-        if let Some(entry) = auth.plugins.get_mut(&dir_key) {
+    pub fn disable(
+        &self,
+        env: &dyn crate::env::Environment,
+        scope: &str,
+        id: &str,
+    ) -> Result<()> {
+        self.reject_server_scope(id)?;
+        let key = auth_key_for_record(&self.record(scope, id)?);
+        let mut auth = self.load_auth(env);
+        if let Some(entry) = auth.plugins.get_mut(&key) {
             entry.enabled = false;
         }
-        self.save_auth(&auth)?;
-        self.refresh_record_status(id);
+        self.save_auth(env, &auth)?;
+        self.refresh_record_status(env, scope, id);
         Ok(())
     }
 
     /// 卸载：删除插件目录 + 清除授权记录。
-    pub fn uninstall(&self, id: &str) -> Result<()> {
-        let dir = {
-            let g = self.inner.read();
-            let rec = g.get(id).ok_or_else(|| anyhow!("插件不存在: {id}"))?;
-            rec.dir.clone()
-        };
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).map_err(|e| anyhow!("删除插件目录 {dir:?} 失败: {e}"))?;
+    ///
+    /// 删目录走**当前用户环境**：容器档位下 `record.dir` 是 guest 路径，宿主 `std::fs`
+    /// 既删不掉，也绝不该碰。
+    pub fn uninstall(
+        &self,
+        env: &dyn crate::env::Environment,
+        scope: &str,
+        id: &str,
+    ) -> Result<()> {
+        self.reject_server_scope(id)?;
+        let rec = self.record(scope, id)?;
+        let dir = crate::plugins::env_view_path(env, &rec.dir);
+        if env.exists(&dir) {
+            env.remove_dir_all(&dir)
+                .map_err(|e| anyhow!("删除插件目录 {dir:?} 失败: {e}"))?;
         }
-        let mut auth = self.load_auth();
-        auth.plugins.remove(&dir.to_string_lossy().to_string());
-        self.save_auth(&auth)?;
-        self.inner.write().remove(id);
-        // 已由卸载流程注销能力；从 seen 移除避免下次 scan 误判为「外部消失」。
-        self.seen_ids.write().remove(id);
+        let mut auth = self.load_auth(env);
+        auth.plugins.remove(&auth_key_for_record(&rec));
+        // 旧格式残留（迁移回写失败等）也一并清掉，否则重装时会被迁移回来。
+        while let Some(legacy) = find_legacy_key(&auth, &rec) {
+            auth.plugins.remove(&legacy);
+        }
+        self.save_auth(env, &auth)?;
+        self.inner
+            .write()
+            .get_mut(scope)
+            .map(|bucket| bucket.remove(id));
+        if let Some(seen) = self.seen_ids.write().get_mut(scope) {
+            seen.remove(id);
+        }
         Ok(())
     }
 
-    /// 查询插件授权记录 key（= 插件目录字符串）。
-    fn auth_key_for(&self, id: &str) -> Result<String> {
-        let g = self.inner.read();
-        let rec = g.get(id).ok_or_else(|| anyhow!("插件不存在: {id}"))?;
-        Ok(rec.dir.to_string_lossy().to_string())
+    fn record(&self, scope: &str, id: &str) -> Result<PluginRecord> {
+        self.inner
+            .read()
+            .get(scope)
+            .and_then(|bucket| bucket.get(id))
+            .cloned()
+            .ok_or_else(|| anyhow!("插件不存在: {id}"))
     }
 
-    fn refresh_record_status(&self, id: &str) {
-        let auth = self.load_auth();
+    /// 服务端作用域插件是运维投放的只读能力：授权 / 启停 / 卸载一律拒绝。
+    fn reject_server_scope(&self, id: &str) -> Result<()> {
+        if self.server.read().contains_key(id) {
+            return Err(anyhow!(
+                "插件 {id} 属于服务端作用域（只读）：请在 [plugins] server_dir 目录内维护"
+            ));
+        }
+        Ok(())
+    }
+
+    fn refresh_record_status(
+        &self,
+        env: &dyn crate::env::Environment,
+        scope: &str,
+        id: &str,
+    ) {
+        let auth = self.load_auth(env);
         let mut g = self.inner.write();
-        if let Some(rec) = g.get_mut(id) {
-            let dir_key = rec.dir.to_string_lossy().to_string();
-            rec.status = resolve_status(rec, &auth);
-            rec.authorized = auth.plugins.contains_key(&dir_key);
-            rec.enabled = auth.plugins.get(&dir_key).is_some_and(|e| e.enabled);
+        if let Some(rec) = g.get_mut(scope).and_then(|bucket| bucket.get_mut(id)) {
+            apply_flags(rec, &auth);
         }
     }
 }
@@ -309,6 +537,9 @@ pub struct PluginView {
     pub name: String,
     pub version: String,
     pub description: String,
+    /// 作用域：`user` / `workspace` / `server`。
+    pub scope: String,
+    /// 兼容视图（= `scope == "user"`）。前端旧字段，保留到前端全部迁到 `scope`。
     pub is_user_level: bool,
     pub status: String,
     pub status_reason: Option<String>,
@@ -332,13 +563,26 @@ impl PluginView {
             name: record.manifest.plugin.name.clone(),
             version: record.manifest.plugin.version.clone(),
             description: record.manifest.plugin.description.clone(),
-            is_user_level: record.is_user_level,
+            scope: record.scope.as_str().to_string(),
+            is_user_level: record.scope.is_user_level(),
             status,
             status_reason,
             is_authorized: record.authorized,
             is_enabled: record.enabled,
             capabilities: capability_summary(&record.manifest),
         }
+    }
+
+    /// 记录视图 + MCP degraded 叠加。
+    ///
+    /// server 与 Tauri 命令层共用这一份，避免两端各写一遍状态叠加而漂移。
+    /// `degraded` 为 false 时与 [`Self::from_record`] 完全等价。
+    pub fn from_record_with_degraded(record: &PluginRecord, degraded: bool) -> Self {
+        let mut view = Self::from_record(record);
+        if degraded {
+            view.status = "degraded".to_string();
+        }
+        view
     }
 }
 
@@ -370,19 +614,24 @@ fn capability_summary(manifest: &PluginManifest) -> Vec<String> {
 }
 
 /// 解析并校验单个插件目录，结合授权记录得到状态。
-fn build_record(dir: &Path, is_user_level: bool, auth: &AuthStore) -> PluginRecord {
+fn build_record(
+    env: &dyn crate::env::Environment,
+    dir: &Path,
+    scope: PluginScope,
+    auth: &AuthStore,
+) -> PluginRecord {
     let id = dir
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("unknown")
         .to_string();
-    let (manifest, raw) = match load_manifest(dir) {
+    let (manifest, raw) = match load_manifest(env, dir) {
         Ok(v) => v,
         Err(e) => {
             return PluginRecord {
                 id,
                 dir: dir.to_path_buf(),
-                is_user_level,
+                scope,
                 manifest: dummy_manifest(),
                 manifest_hash: String::new(),
                 fingerprint: HashMap::new(),
@@ -393,11 +642,11 @@ fn build_record(dir: &Path, is_user_level: bool, auth: &AuthStore) -> PluginReco
         }
     };
     let manifest_hash = sha256_hex(raw.as_bytes());
-    let fingerprint = fingerprint_plugin_files(dir).unwrap_or_default();
-    let record = PluginRecord {
+    let fingerprint = fingerprint_plugin_files(env, dir).unwrap_or_default();
+    let mut record = PluginRecord {
         id,
         dir: dir.to_path_buf(),
-        is_user_level,
+        scope,
         manifest,
         manifest_hash,
         fingerprint,
@@ -405,33 +654,161 @@ fn build_record(dir: &Path, is_user_level: bool, auth: &AuthStore) -> PluginReco
         authorized: false,
         enabled: false,
     };
-    let status = resolve_status(&record, auth);
-    let dir_key = record.dir.to_string_lossy().to_string();
-    PluginRecord {
-        status,
-        authorized: auth.plugins.contains_key(&dir_key),
-        enabled: auth.plugins.get(&dir_key).is_some_and(|e| e.enabled),
-        ..record
-    }
+    apply_flags(&mut record, auth);
+    record
 }
 
-fn resolve_status(record: &PluginRecord, auth: &AuthStore) -> PluginStatus {
-    if matches!(record.status, PluginStatus::Rejected(_)) {
-        return record.status.clone();
+/// 授权记录 key：`{scope}:{插件 id}`。
+///
+/// 身份取自 manifest 的 `[plugin].id`，**不是**目录路径：同一个插件在设置页（宿主视图）
+/// 与回合内（容器 guest 视图）扫描出来的目录字符串不同，用路径做 key 会让两侧授权状态
+/// 对不上。作用域前缀保证 user / workspace / server 同名插件互不覆盖。
+fn auth_key(scope: PluginScope, plugin_id: &str) -> String {
+    format!("{}:{}", scope.as_str(), plugin_id.trim())
+}
+
+/// 某条记录的授权 key。manifest 缺 `[plugin].id`（正常解析不会发生）时退回旧格式
+/// （目录路径字符串）并 warn，不 panic——跨视图一致性在该退化路径上不保证。
+fn auth_key_for_record(record: &PluginRecord) -> String {
+    let plugin_id = record.manifest.plugin.id.trim();
+    if plugin_id.is_empty() {
+        log::warn!(
+            "plugins: {} 缺少 [plugin].id，授权 key 退回目录路径（跨视图不保证一致）",
+            record.dir.display()
+        );
+        return record.dir.to_string_lossy().to_string();
     }
-    let dir_key = record.dir.to_string_lossy().to_string();
-    let Some(entry) = auth.plugins.get(&dir_key) else {
-        return PluginStatus::Discovered;
+    auth_key(record.scope, plugin_id)
+}
+
+/// key 是否已是 `{scope}:{id}` 新格式（旧格式是目录路径或裸插件 id）。
+///
+/// POSIX 路径不含 `:`；Windows 盘符前缀是单个字母，不会撞上作用域名。
+fn is_namespaced_key(key: &str) -> bool {
+    matches!(
+        key.split_once(':').map(|(prefix, _)| prefix),
+        Some("user" | "workspace" | "server")
+    )
+}
+
+/// 目录路径里「插件根之后」的相对段：`…/.pointer/plugins/user/<id>` → `[plugins, user, <id>]`。
+///
+/// 旧格式授权 key 是路径字符串，宿主视图与 guest 视图只有前缀不同；比较相对段就能认出
+/// 「同一个插件」，而不需要知道它来自哪一侧。
+fn plugin_path_tail(path: &str) -> Option<Vec<String>> {
+    let parts: Vec<String> = path
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    let idx = parts
+        .iter()
+        .rposition(|part| part == USER_PLUGINS_DIR_NAME)?;
+    Some(parts[idx..].to_vec())
+}
+
+/// 旧格式记录与某个插件目录的匹配强度（越高越可信）；`None` = 不是这个插件。
+fn legacy_match_score(entry_dir: &str, record: &PluginRecord) -> Option<u8> {
+    let dir = record.dir.to_string_lossy();
+    if entry_dir == dir {
+        return Some(3);
+    }
+    if let (Some(a), Some(b)) = (plugin_path_tail(entry_dir), plugin_path_tail(&dir)) {
+        if a == b {
+            return Some(2);
+        }
+    }
+    // 更早的格式直接拿插件 id 当 key / dir。
+    let bare = !entry_dir.contains('/') && !entry_dir.contains('\\');
+    if bare && (entry_dir == record.id || entry_dir == record.manifest.plugin.id) {
+        return Some(1);
+    }
+    None
+}
+
+/// 找这条记录对应的旧格式授权 key（多条候选取匹配度最高的，同分按 key 排序保证确定性）。
+fn find_legacy_key(auth: &AuthStore, record: &PluginRecord) -> Option<String> {
+    let mut best: Option<(u8, String)> = None;
+    for (key, entry) in &auth.plugins {
+        if is_namespaced_key(key) {
+            continue;
+        }
+        let Some(score) = legacy_match_score(&entry.dir, record) else {
+            continue;
+        };
+        let better = match &best {
+            None => true,
+            Some((best_score, best_key)) => {
+                score > *best_score || (score == *best_score && key < best_key)
+            }
+        };
+        if better {
+            best = Some((score, key.clone()));
+        }
+    }
+    best.map(|(_, key)| key)
+}
+
+/// 把旧格式授权记录迁到 [`auth_key`]（幂等：新 key 已存在就跳过，绝不覆盖已有授权）。
+///
+/// 返回是否发生了迁移——调用方需要回写文件并重算记录状态。
+fn migrate_legacy_auth<'a>(
+    auth: &mut AuthStore,
+    records: impl Iterator<Item = &'a mut PluginRecord>,
+) -> bool {
+    let mut migrated = false;
+    for record in records {
+        if matches!(record.status, PluginStatus::Rejected(_)) {
+            continue;
+        }
+        let key = auth_key_for_record(record);
+        if auth.plugins.contains_key(&key) {
+            continue;
+        }
+        let Some(legacy_key) = find_legacy_key(auth, record) else {
+            continue;
+        };
+        let Some(entry) = auth.plugins.remove(&legacy_key) else {
+            continue;
+        };
+        log::info!(
+            "plugin auth: migrate {} → {} (plugin {})",
+            legacy_key,
+            key,
+            record.manifest.plugin.id
+        );
+        auth.plugins.insert(key, entry);
+        migrated = true;
+    }
+    migrated
+}
+
+/// 由授权记录推导（状态, 已授权, 已启用）。
+fn resolve_flags(record: &PluginRecord, auth: &AuthStore) -> (PluginStatus, bool, bool) {
+    if matches!(record.status, PluginStatus::Rejected(_)) {
+        return (record.status.clone(), false, false);
+    }
+    let key = auth_key_for_record(record);
+    let Some(entry) = auth.plugins.get(&key) else {
+        return (PluginStatus::Discovered, false, false);
     };
     // 哈希留痕：manifest 或任何能力单元文件变化都触发重新授权。
-    if entry.manifest_hash != record.manifest_hash || entry.fingerprint != record.fingerprint {
-        return PluginStatus::NeedsReauth;
-    }
-    if entry.enabled {
-        PluginStatus::Enabled
-    } else {
-        PluginStatus::Disabled
-    }
+    let status =
+        if entry.manifest_hash != record.manifest_hash || entry.fingerprint != record.fingerprint {
+            PluginStatus::NeedsReauth
+        } else if entry.enabled {
+            PluginStatus::Enabled
+        } else {
+            PluginStatus::Disabled
+        };
+    (status, true, entry.enabled)
+}
+
+fn apply_flags(record: &mut PluginRecord, auth: &AuthStore) {
+    let (status, authorized, enabled) = resolve_flags(record, auth);
+    record.status = status;
+    record.authorized = authorized;
+    record.enabled = enabled;
 }
 
 fn dummy_manifest() -> PluginManifest {
@@ -442,6 +819,8 @@ fn dummy_manifest() -> PluginManifest {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use std::fs;
 
@@ -464,6 +843,29 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
 
     /// 在临时目录搭一个用户级插件根（monkey-patch 目录不可行，因此用环境变量
     /// 覆盖 `~/.pointer` 不可行；测试改为直接扫描临时目录并断言 build_record）。
+    fn bind_scope(root: &Path) -> crate::env::EnvironmentGuard {
+        crate::env::EnvironmentGuard::enter(
+            crate::env::SessionEnv::open_roots("plugin-test", root, root, root).expect("session"),
+        )
+    }
+
+    /// 注册表要显式作用域：测试从当前线程绑定里取（与原 `current_plugin_scope` 同源）。
+    /// 没有绑定就返回空串——等同旧实现「空桶 → 空列表 / 插件不存在」，不 panic。
+    fn scope() -> String {
+        crate::env::current_session()
+            .map(|session| session.scope().id.clone())
+            .unwrap_or_default()
+    }
+
+    /// 临时目录的**规范化**路径。
+    ///
+    /// `SessionEnv` 的挂载表在构造时就 canonicalize 过（macOS 上 `/var` →
+    /// `/private/var`），而 `PathMap::to_host` 只对**已存在**的路径做 canonicalize。
+    /// 授权文件是新建的，所以夹具必须自己给规范路径，否则会被判成「不在用户树内」。
+    fn canonical_tmp(tmp: &tempfile::TempDir) -> PathBuf {
+        tmp.path().canonicalize().expect("canonical temp dir")
+    }
+
     fn write_plugin(root: &Path, manifest_text: &str) -> PathBuf {
         let dir = root.join("com.example.demo");
         fs::create_dir_all(dir.join("skills")).unwrap();
@@ -487,14 +889,21 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         }
 
         let auth = user_root.path().join(".auth.json");
+        let _scope = bind_scope(user_root.path());
         let reg = PluginRegistry::with_auth_path(auth);
         let scanned = reg
-            .scan_roots(&[(user_dir.clone(), true), (ws_dir.clone(), false)])
+            .scan_roots(
+                &scope(),
+                &[
+                    (user_dir.clone(), PluginScope::User),
+                    (ws_dir.clone(), PluginScope::Workspace),
+                ],
+            )
             .unwrap();
 
         assert_eq!(scanned, 2, "两个目录都被扫到了");
         assert_eq!(
-            reg.list().len(),
+            reg.list(&scope()).len(),
             1,
             "但记录以目录名为键，同名时只剩一个——这就是「插件从列表里消失」"
         );
@@ -506,7 +915,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         let dir = tmp.path().join("com.example.bad");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("pointer-plugin.toml"), "not toml").unwrap();
-        let record = build_record(&dir, true, &AuthStore::default());
+        let record = build_record(crate::env::process_io().as_ref(), &dir, PluginScope::User, &AuthStore::default());
         assert!(matches!(record.status, PluginStatus::Rejected(_)));
     }
 
@@ -514,7 +923,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
     fn build_record_discovered_without_auth() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = write_plugin(tmp.path(), VALID);
-        let record = build_record(&dir, true, &AuthStore::default());
+        let record = build_record(crate::env::process_io().as_ref(), &dir, PluginScope::User, &AuthStore::default());
         assert_eq!(record.id, "com.example.demo");
         assert_eq!(record.status, PluginStatus::Discovered);
         assert!(!record.authorized);
@@ -524,14 +933,41 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         assert!(record.fingerprint.contains_key("skills/hello.md"));
     }
 
+    /// degraded 叠加只改 `status`，其余字段与 `from_record` 一致；未 degraded 时
+    /// 两者完全等价（桌面端行为不能因为抽到 core 而变）。
+    #[test]
+    fn plugin_view_overlays_degraded_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = write_plugin(tmp.path(), VALID);
+        let record = build_record(
+            crate::env::process_io().as_ref(),
+            &dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+        let plain = PluginView::from_record(&record);
+        assert_eq!(plain.status, "discovered");
+
+        let degraded = PluginView::from_record_with_degraded(&record, true);
+        assert_eq!(degraded.status, "degraded");
+        assert_eq!(degraded.plugin_id, plain.plugin_id);
+        assert_eq!(degraded.name, plain.name);
+        assert_eq!(degraded.scope, plain.scope);
+        assert_eq!(degraded.is_enabled, plain.is_enabled);
+        assert_eq!(degraded.capabilities, plain.capabilities);
+
+        let not_degraded = PluginView::from_record_with_degraded(&record, false);
+        assert_eq!(not_degraded.status, plain.status);
+    }
+
     #[test]
     fn auth_matching_enabled_resolves_enabled() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = write_plugin(tmp.path(), VALID);
-        let record = build_record(&dir, true, &AuthStore::default());
+        let record = build_record(crate::env::process_io().as_ref(), &dir, PluginScope::User, &AuthStore::default());
         let mut auth = AuthStore::default();
         auth.plugins.insert(
-            record.dir.to_string_lossy().to_string(),
+            auth_key_for_record(&record),
             AuthEntry {
                 dir: dir.to_string_lossy().to_string(),
                 manifest_hash: record.manifest_hash.clone(),
@@ -540,7 +976,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
                 enabled_at_ms: Some(1),
             },
         );
-        let status = resolve_status(&record, &auth);
+        let status = resolve_flags(&record, &auth).0;
         assert_eq!(status, PluginStatus::Enabled);
     }
 
@@ -548,10 +984,10 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
     fn manifest_change_requires_reauth() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = write_plugin(tmp.path(), VALID);
-        let record = build_record(&dir, true, &AuthStore::default());
+        let record = build_record(crate::env::process_io().as_ref(), &dir, PluginScope::User, &AuthStore::default());
         let mut auth = AuthStore::default();
         auth.plugins.insert(
-            record.dir.to_string_lossy().to_string(),
+            auth_key_for_record(&record),
             AuthEntry {
                 dir: dir.to_string_lossy().to_string(),
                 manifest_hash: record.manifest_hash.clone(),
@@ -562,7 +998,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         );
         // 修改能力单元文件 → fingerprint 变化 → NeedsReauth
         fs::write(dir.join("skills/hello.md"), "# Changed\n").unwrap();
-        let changed = build_record(&dir, true, &auth);
+        let changed = build_record(crate::env::process_io().as_ref(), &dir, PluginScope::User, &auth);
         assert_eq!(changed.status, PluginStatus::NeedsReauth);
     }
 
@@ -570,10 +1006,10 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
     fn auth_enabled_false_resolves_disabled() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = write_plugin(tmp.path(), VALID);
-        let record = build_record(&dir, true, &AuthStore::default());
+        let record = build_record(crate::env::process_io().as_ref(), &dir, PluginScope::User, &AuthStore::default());
         let mut auth = AuthStore::default();
         auth.plugins.insert(
-            record.dir.to_string_lossy().to_string(),
+            auth_key_for_record(&record),
             AuthEntry {
                 dir: dir.to_string_lossy().to_string(),
                 manifest_hash: record.manifest_hash.clone(),
@@ -582,74 +1018,79 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
                 enabled_at_ms: None,
             },
         );
-        assert_eq!(resolve_status(&record, &auth), PluginStatus::Disabled);
+        assert_eq!(
+            resolve_flags(&record, &auth).0,
+            PluginStatus::Disabled
+        );
     }
 
     #[test]
     fn registry_full_lifecycle_with_temp_auth() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("plugins");
+        let root = canonical_tmp(&tmp);
+        let root = root.join("plugins");
         let dir = write_plugin(&root, VALID);
-        let auth_file = tmp.path().join("auth.json");
+        let auth_file = canonical_tmp(&tmp).join("auth.json");
+        let _scope = bind_scope(&canonical_tmp(&tmp));
         let reg = PluginRegistry::with_auth_path(auth_file);
 
         // 初始扫描：未授权 → Discovered
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
-        let rec = reg.get("com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(dir.clone(), PluginScope::User)]).unwrap();
+        let rec = reg.get(&scope(), "com.example.demo").unwrap();
         assert_eq!(rec.status, PluginStatus::Discovered);
         assert!(!rec.authorized);
 
         // authorize：记录哈希（enabled=false）
-        reg.authorize("com.example.demo").unwrap();
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
-        let rec = reg.get("com.example.demo").unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(dir.clone(), PluginScope::User)]).unwrap();
+        let rec = reg.get(&scope(), "com.example.demo").unwrap();
         assert_eq!(rec.status, PluginStatus::Disabled);
         assert!(rec.authorized);
 
         // enable → Enabled
-        reg.enable("com.example.demo").unwrap();
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
+        reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(dir.clone(), PluginScope::User)]).unwrap();
         assert_eq!(
-            reg.get("com.example.demo").unwrap().status,
+            reg.get(&scope(), "com.example.demo").unwrap().status,
             PluginStatus::Enabled
         );
 
         // 修改能力单元文件 → 哈希变化 → NeedsReauth
         fs::write(dir.join("skills/hello.md"), "# Hello changed\n").unwrap();
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
+        reg.scan_roots(&scope(), &[(dir.clone(), PluginScope::User)]).unwrap();
         assert_eq!(
-            reg.get("com.example.demo").unwrap().status,
+            reg.get(&scope(), "com.example.demo").unwrap().status,
             PluginStatus::NeedsReauth
         );
 
         // 重新授权后再次启用
-        reg.authorize("com.example.demo").unwrap();
-        reg.enable("com.example.demo").unwrap();
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(dir.clone(), PluginScope::User)]).unwrap();
         assert_eq!(
-            reg.get("com.example.demo").unwrap().status,
+            reg.get(&scope(), "com.example.demo").unwrap().status,
             PluginStatus::Enabled
         );
 
         // disable → Disabled
-        reg.disable("com.example.demo").unwrap();
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
+        reg.disable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(dir.clone(), PluginScope::User)]).unwrap();
         assert_eq!(
-            reg.get("com.example.demo").unwrap().status,
+            reg.get(&scope(), "com.example.demo").unwrap().status,
             PluginStatus::Disabled
         );
 
         // uninstall → 目录删除 + 记录清除
-        reg.uninstall("com.example.demo").unwrap();
+        reg.uninstall(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
         assert!(!dir.exists());
-        assert!(reg.get("com.example.demo").is_none());
+        assert!(reg.get(&scope(), "com.example.demo").is_none());
     }
 
     #[test]
     fn uninstall_missing_id_errors() {
         let tmp = tempfile::tempdir().unwrap();
         let reg = PluginRegistry::with_auth_path(tmp.path().join("auth.json"));
-        assert!(reg.uninstall("nope").is_err());
+        assert!(reg.uninstall(crate::env::process_io().as_ref(), &scope(), "nope").is_err());
     }
 
     #[test]
@@ -657,7 +1098,7 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         let tmp = tempfile::tempdir().unwrap();
         let reg = PluginRegistry::with_auth_path(tmp.path().join("auth.json"));
         // 未扫描/未授权时 enable 报错
-        assert!(reg.enable("com.example.demo").is_err());
+        assert!(reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").is_err());
     }
 
     #[test]
@@ -665,71 +1106,259 @@ exec = { command = "bin/demo-tool", transport = "sidecar" }
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let reg = PluginRegistry::with_auth_path(tmp.path().join("auth.json"));
+        let _scope = bind_scope(root);
         let dir = write_plugin(root, VALID);
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
-        assert!(reg.get("com.example.demo").is_some());
-        assert!(reg.take_disappeared().is_empty());
+        reg.scan_roots(&scope(), &[(dir.clone(), PluginScope::User)]).unwrap();
+        assert!(reg.get(&scope(), "com.example.demo").is_some());
+        assert!(reg.take_disappeared(&scope()).is_empty());
 
         // 外部删除目录后，下一次扫描报告该插件「消失」。
         fs::remove_dir_all(&dir).unwrap();
-        reg.scan_roots(&[]).unwrap();
-        assert_eq!(reg.take_disappeared(), vec!["com.example.demo".to_string()]);
+        reg.scan_roots(&scope(), &[]).unwrap();
+        assert_eq!(reg.take_disappeared(&scope()), vec!["com.example.demo".to_string()]);
 
         // 消费制：再次取为空。
-        assert!(reg.take_disappeared().is_empty());
+        assert!(reg.take_disappeared(&scope()).is_empty());
     }
 
     #[test]
     fn uninstall_does_not_count_as_disappeared() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let reg = PluginRegistry::with_auth_path(tmp.path().join("auth.json"));
+        let root = canonical_tmp(&tmp);
+        let root = root.as_path();
+        let reg = PluginRegistry::with_auth_path(root.join("auth.json"));
+        let _scope = bind_scope(root);
         let dir = write_plugin(root, VALID);
-        reg.scan_roots(&[(dir.clone(), true)]).unwrap();
-        reg.authorize("com.example.demo").unwrap();
-        reg.enable("com.example.demo").unwrap();
-        reg.uninstall("com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(dir.clone(), PluginScope::User)]).unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.uninstall(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
         // 卸载后扫描：seen 已移除，不会误判为「外部消失」。
-        reg.scan_roots(&[]).unwrap();
-        assert!(reg.take_disappeared().is_empty());
+        reg.scan_roots(&scope(), &[]).unwrap();
+        assert!(reg.take_disappeared(&scope()).is_empty());
     }
 
     #[test]
     fn same_id_different_dirs_keep_isolated_auth() {
-        // 用户级与工作区级（或两个工作区）同名插件 id：授权记录按目录隔离，
-        // 一个目录的授权/启用不会写入另一个目录的 key。
+        // 用户级与工作区级同名插件 id：授权 key 带作用域前缀（`{scope}:{id}`），
+        // 一侧的授权/启用不会串到另一侧。
         let tmp = tempfile::tempdir().unwrap();
-        let root_a = tmp.path().join("user-level");
-        let root_b = tmp.path().join("workspace-level");
+        let base = canonical_tmp(&tmp);
+        let root_a = base.join("user-level");
+        let root_b = base.join("workspace-level");
         fs::create_dir_all(&root_a).unwrap();
         fs::create_dir_all(&root_b).unwrap();
         let dir_a = write_plugin(&root_a, VALID);
         let dir_b = write_plugin(&root_b, VALID);
-        let dir_a_key = dir_a.to_string_lossy().to_string();
-        let dir_b_key = dir_b.to_string_lossy().to_string();
+        let dir_a_key = auth_key(PluginScope::User, "com.example.demo");
+        let dir_b_key = auth_key(PluginScope::Workspace, "com.example.demo");
 
-        let reg = PluginRegistry::with_auth_path(tmp.path().join("auth.json"));
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let _scope = bind_scope(&base);
         // 仅 a 在场：授权 + 启用 → 记录 key 是 dir_a
-        reg.scan_roots(&[(dir_a.clone(), true)]).unwrap();
-        reg.authorize("com.example.demo").unwrap();
-        reg.enable("com.example.demo").unwrap();
-        let auth = reg.load_auth();
+        reg.scan_roots(&scope(), &[(dir_a.clone(), PluginScope::User)]).unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        let auth = reg.load_auth(crate::env::process_io().as_ref());
         assert!(auth.plugins.contains_key(&dir_a_key));
         assert!(!auth.plugins.contains_key(&dir_b_key));
 
         // 仅 b 在场：同名插件仍是未授权（dir_a 的记录不串到 dir_b）
-        reg.scan_roots(&[(dir_b.clone(), false)]).unwrap();
-        let rec = reg.get("com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(dir_b.clone(), PluginScope::Workspace)]).unwrap();
+        let rec = reg.get(&scope(), "com.example.demo").unwrap();
         assert_eq!(rec.status, PluginStatus::Discovered);
         assert!(!rec.authorized);
 
         // b 单独授权 → 两条记录并存（互不覆盖）
-        reg.authorize("com.example.demo").unwrap();
-        reg.enable("com.example.demo").unwrap();
-        let auth = reg.load_auth();
+        reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        let auth = reg.load_auth(crate::env::process_io().as_ref());
         assert!(auth.plugins.contains_key(&dir_a_key));
         assert!(auth.plugins.contains_key(&dir_b_key));
         assert_eq!(auth.plugins.len(), 2);
         assert!(auth.plugins.get(&dir_b_key).unwrap().enabled);
+    }
+
+    #[test]
+    fn scan_buckets_do_not_cross_users() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = PluginRegistry::with_auth_path(tmp.path().join("auth.json"));
+        let dir = write_plugin(tmp.path(), VALID);
+        let first = crate::env::EnvironmentGuard::enter(
+            crate::env::SessionEnv::open_roots("plugin-a", tmp.path(), tmp.path(), tmp.path())
+                .expect("session a"),
+        );
+        reg.scan_roots(&scope(), &[(dir, PluginScope::User)]).unwrap();
+        assert!(reg.get(&scope(), "com.example.demo").is_some());
+        drop(first);
+        let _second = crate::env::EnvironmentGuard::enter(
+            crate::env::SessionEnv::open_roots("plugin-b", tmp.path(), tmp.path(), tmp.path())
+                .expect("session b"),
+        );
+        assert!(reg.get(&scope(), "com.example.demo").is_none());
+        assert!(reg.list(&scope()).is_empty());
+    }
+
+    /// 授权 key 与路径视图无关：同一个插件在宿主视图（设置页扫描
+    /// `{app_data}/users/<key>/home/.pointer/plugins/user/<id>`）与 guest 视图
+    /// （容器回合内 `/home/pointer/.pointer/plugins/user/<id>`）下目录字符串不同，
+    /// 但 key 必须一致，一条授权记录要能驱动两侧状态。
+    #[test]
+    fn auth_key_is_independent_of_path_view() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonical_tmp(&tmp);
+        let host_root = base.join("users/userkey/home/.pointer/plugins/user");
+        let guest_root = base.join("guest-home/.pointer/plugins/user");
+        fs::create_dir_all(&host_root).unwrap();
+        fs::create_dir_all(&guest_root).unwrap();
+        let host_dir = write_plugin(&host_root, VALID);
+        let guest_dir = write_plugin(&guest_root, VALID);
+
+        let host_record = build_record(
+            crate::env::process_io().as_ref(),
+            &host_dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+        let guest_record = build_record(
+            crate::env::process_io().as_ref(),
+            &guest_dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+
+        assert_ne!(
+            host_record.dir, guest_record.dir,
+            "两种视图下的目录字符串本来就不同"
+        );
+        assert_eq!(auth_key_for_record(&host_record), "user:com.example.demo");
+        assert_eq!(
+            auth_key_for_record(&guest_record),
+            auth_key_for_record(&host_record),
+            "同一插件必须产生同一个授权 key"
+        );
+
+        let mut auth = AuthStore::default();
+        auth.plugins.insert(
+            auth_key_for_record(&host_record),
+            AuthEntry {
+                dir: host_dir.to_string_lossy().to_string(),
+                manifest_hash: host_record.manifest_hash.clone(),
+                fingerprint: host_record.fingerprint.clone(),
+                enabled: true,
+                enabled_at_ms: Some(1),
+            },
+        );
+        assert_eq!(resolve_flags(&host_record, &auth).0, PluginStatus::Enabled);
+        assert_eq!(resolve_flags(&guest_record, &auth).0, PluginStatus::Enabled);
+
+        // 哈希留痕跨视图依然生效：guest 侧内容被改 → 需重新授权。
+        fs::write(guest_dir.join("skills/hello.md"), "# Changed\n").unwrap();
+        let guest_changed = build_record(
+            crate::env::process_io().as_ref(),
+            &guest_dir,
+            PluginScope::User,
+            &auth,
+        );
+        assert_eq!(guest_changed.status, PluginStatus::NeedsReauth);
+    }
+
+    /// 旧格式授权（key = 目录路径，宿主视图）必须继续生效：扫描 guest 视图时按
+    /// 相对段认出同一插件，迁到新 key，并保持 enabled；迁移幂等。
+    #[test]
+    fn legacy_path_key_is_migrated_on_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonical_tmp(&tmp);
+        let guest_root = base.join("guest-home/.pointer/plugins/user");
+        fs::create_dir_all(&guest_root).unwrap();
+        let dir = write_plugin(&guest_root, VALID);
+        let record = build_record(
+            crate::env::process_io().as_ref(),
+            &dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+
+        // 旧格式：key / dir 都是宿主视图路径；与 guest 目录只有前缀不同。
+        let legacy_dir = format!(
+            "{}/users/userkey/home/.pointer/plugins/user/com.example.demo",
+            base.display()
+        );
+        let mut auth = AuthStore::default();
+        auth.plugins.insert(
+            legacy_dir.clone(),
+            AuthEntry {
+                dir: legacy_dir.clone(),
+                manifest_hash: record.manifest_hash.clone(),
+                fingerprint: record.fingerprint.clone(),
+                enabled: true,
+                enabled_at_ms: Some(1),
+            },
+        );
+
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let _scope = bind_scope(&base);
+        reg.save_auth(crate::env::process_io().as_ref(), &auth).unwrap();
+
+        reg.scan_roots(&scope(), &[(dir.clone(), PluginScope::User)]).unwrap();
+        assert_eq!(
+            reg.get(&scope(), "com.example.demo").unwrap().status,
+            PluginStatus::Enabled,
+            "旧授权升级后必须继续生效"
+        );
+
+        let migrated = reg.load_auth(crate::env::process_io().as_ref());
+        assert!(migrated.plugins.contains_key("user:com.example.demo"));
+        assert!(
+            !migrated.plugins.contains_key(&legacy_dir),
+            "旧 key 迁移后必须清掉，否则每次扫描都会重迁"
+        );
+        assert!(migrated.plugins.get("user:com.example.demo").unwrap().enabled);
+
+        // 幂等：再扫一次不新增记录，enabled 不丢。
+        reg.scan_roots(&scope(), &[(dir, PluginScope::User)]).unwrap();
+        let again = reg.load_auth(crate::env::process_io().as_ref());
+        assert_eq!(again.plugins.len(), 1);
+        assert!(again.plugins.get("user:com.example.demo").unwrap().enabled);
+    }
+
+    /// 更早的格式（key = 裸插件 id）同样迁移，不丢授权。
+    #[test]
+    fn legacy_id_key_is_migrated_on_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonical_tmp(&tmp);
+        let root = base.join("plugins");
+        let dir = write_plugin(&root, VALID);
+        let record = build_record(
+            crate::env::process_io().as_ref(),
+            &dir,
+            PluginScope::User,
+            &AuthStore::default(),
+        );
+
+        let mut auth = AuthStore::default();
+        auth.plugins.insert(
+            "com.example.demo".to_string(),
+            AuthEntry {
+                dir: "com.example.demo".to_string(),
+                manifest_hash: record.manifest_hash.clone(),
+                fingerprint: record.fingerprint.clone(),
+                enabled: false,
+                enabled_at_ms: None,
+            },
+        );
+
+        let reg = PluginRegistry::with_auth_path(base.join("auth.json"));
+        let _scope = bind_scope(&base);
+        reg.save_auth(crate::env::process_io().as_ref(), &auth).unwrap();
+
+        reg.scan_roots(&scope(), &[(dir, PluginScope::User)]).unwrap();
+        let rec = reg.get(&scope(), "com.example.demo").unwrap();
+        assert_eq!(rec.status, PluginStatus::Disabled);
+        assert!(rec.authorized);
+
+        let migrated = reg.load_auth(crate::env::process_io().as_ref());
+        assert_eq!(migrated.plugins.len(), 1);
+        assert!(migrated.plugins.contains_key("user:com.example.demo"));
     }
 }

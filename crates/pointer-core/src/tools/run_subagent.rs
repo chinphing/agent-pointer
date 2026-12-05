@@ -11,7 +11,7 @@ const DOC: &str = include_str!("prompts/run_subagent.md");
 const DOC_SOURCE: &str = "tools/prompts/run_subagent.md";
 
 pub fn register_all(reg: &ToolRegistry) {
-    let handler: ToolHandler = Arc::new(|_args: Value| -> Result<String> {
+    let handler: ToolHandler = Arc::new(|_ctx, _args: Value| -> Result<String> {
         Err(anyhow!(
             "run_subagent is executed by the chat runtime, not synchronous invoke"
         ))

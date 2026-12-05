@@ -109,7 +109,7 @@ pub(in crate::chat_service::agent_tool_pass) fn prepare_owned_subagent_invocatio
     let child_spawn_depth =
         crate::tools::run_subagent::validate_spawn_depth(parent_spawn_depth, max_spawn_depth)?;
     let target = crate::tools::run_subagent::validate_run_subagent_target(
-        &state.agents,
+        &*state.agents(),
         allow_agents,
         &active.def.id,
         &task.agent_id,
@@ -223,6 +223,7 @@ mod self_fork_preparation_tests {
     use super::{build_active_self_fork_snapshot, prepare_owned_subagent_invocation};
     use crate::agents::{AccessPolicy, AgentDef, AgentProfile, AgentUiConfig, SkillsPolicy};
     use crate::chat_service::agent_tool_pass::ActiveAgentExecutionState;
+    use crate::test_support::isolate_app_data_dir;
     use std::collections::HashMap;
 
     fn coder_def() -> AgentDef {
@@ -249,6 +250,7 @@ mod self_fork_preparation_tests {
 
     #[test]
     fn snapshot_clones_captured_effective_state_without_recomputation() {
+        let _data = isolate_app_data_dir();
         let state = crate::chat_service::AppState::new();
         let def = coder_def();
         let skill_ids = vec!["captured-skill".to_string()];
@@ -285,6 +287,7 @@ mod self_fork_preparation_tests {
 
     #[test]
     fn delegated_coder_singleton_and_multiple_self_calls_prepare_from_sub_state() {
+        let _data = isolate_app_data_dir();
         let state = crate::chat_service::AppState::new();
         let def = coder_def();
         let skill_ids = vec!["coder-skill".to_string()];
@@ -331,6 +334,7 @@ mod self_fork_preparation_tests {
     /// instead of escaping via `max_spawn_depth.max(trace_depth)`.
     #[test]
     fn self_fork_at_max_depth_is_rejected() {
+        let _data = isolate_app_data_dir();
         let state = crate::chat_service::AppState::new();
         let def = coder_def();
         let skill_ids = vec![];
@@ -359,13 +363,17 @@ mod self_fork_preparation_tests {
             Err(error) => error,
         };
 
-        assert!(error.contains("spawn depth limit"), "unexpected error: {error}");
+        assert!(
+            error.contains("spawn depth limit"),
+            "unexpected error: {error}"
+        );
     }
 
     /// Delegating to your own id is rewritten to `self` during tool-pass preparation.
     /// An explicit workspace is preserved and becomes the fork's workspace.
     #[test]
     fn own_agent_id_rewritten_by_the_tool_pass_prepares_as_a_self_fork_in_explicit_workspace() {
+        let _data = isolate_app_data_dir();
         let state = crate::chat_service::AppState::new();
         let workspace = tempfile::tempdir().unwrap();
         let workspace_root = workspace.path().display().to_string();
@@ -423,6 +431,7 @@ mod self_fork_preparation_tests {
 
     #[test]
     fn prepare_owned_wave_accepts_explore_and_rejects_coder() {
+        let _data = isolate_app_data_dir();
         let state = crate::chat_service::AppState::new();
         let def = coder_def();
         let skill_ids = vec![];

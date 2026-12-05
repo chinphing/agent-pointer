@@ -32,11 +32,11 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+use crate::host::app_data;
 use crate::models::{
     ChatMessage, Conversation, ConversationMeta, ConversationOutlineItem, ConversationSearchHit,
     Project, ProjectCreationResult, ProjectCursor, ProjectPage,
 };
-use crate::storage::app_data_dir;
 
 const DB_FILE: &str = "conversations.db";
 const SCHEMA_VERSION: i32 = 28;
@@ -101,7 +101,7 @@ pub struct ConversationStore {
 
 impl ConversationStore {
     pub fn open_default() -> Result<Arc<Self>> {
-        let path = app_data_dir()?.join(DB_FILE);
+        let path = app_data()?.join(DB_FILE);
         let store = Self::open(path).map(Arc::new)?;
         // Detached: startup only pays one `store_meta` primary-key read. The
         // repair itself runs chunked in the background (no-op once flagged).
@@ -110,6 +110,11 @@ impl ConversationStore {
     }
 
     pub fn open(path: PathBuf) -> Result<Self> {
+        // 测试进程会并发打开同一个库；`sqlite3_auto_extension` 的 cjk 扩展在
+        // `sqlite3_open` 内部读 schema，撞上别人的 `init_schema` 写锁就报
+        // `cannot get fts5_api pointer`。生产只有一个 `GLOBAL` 连接，不会并发。
+        #[cfg(test)]
+        let _serialize = crate::test_support::sqlite_open_lock();
         cjk_fts::ensure_registered()?;
         let db = db::DbHandle::open(&path)?;
         {
@@ -121,7 +126,7 @@ impl ConversationStore {
             ensure_messages_au_trigger(&conn)?;
         }
         let store = Self { db };
-        let canonical = app_data_dir()?.join(DB_FILE);
+        let canonical = app_data()?.join(DB_FILE);
         if path == canonical {
             let conn = store.db.conn.lock();
             migrate::migrate_json_if_needed(&conn, &migrate::default_json_path()?)?;
@@ -669,6 +674,7 @@ impl ConversationStore {
             if let Err(e) = crate::session_sandbox::SessionSandbox::cleanup_for_conversation(id) {
                 log::warn!("session_sandbox cleanup failed for {id}: {e}");
             }
+            crate::env::session_env::release(id);
         }
 
         Ok(())
@@ -714,6 +720,60 @@ impl ConversationStore {
         Ok(())
     }
 
+    /// Adopt the conversation owner's default project for a conversation that
+    /// was created without a workspace (e.g. `POST /api/chat`).
+    ///
+    /// Writes both `workspace_root` (same form the UI stores) and `project_id`,
+    /// so the sidebar workspace panel is never blank. Idempotent: a
+    /// conversation that already has a workspace is left untouched, which makes
+    /// this safe to call on every run start.
+    ///
+    /// Ownership comes from the conversation row's own `session_user_id` — pass
+    /// that, never the signed-in viewer.
+    pub fn adopt_default_project_if_unset(
+        &self,
+        conversation_id: &str,
+        session_user_id: &str,
+    ) -> Result<bool> {
+        let uid = session_user::normalize_session_user_id(session_user_id);
+        if uid.is_empty() {
+            return Ok(false);
+        }
+        self.db.execute_write(|conn| {
+            let unset: bool = conn
+                .query_row(
+                    "SELECT 1 FROM conversations
+                     WHERE id = ?1
+                       AND (workspace_root IS NULL OR trim(workspace_root) = '')
+                       AND trim(session_user_id) = ?2
+                     LIMIT 1",
+                    params![conversation_id, uid],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !unset {
+                return Ok(false);
+            }
+            let Some((project_id, display)) = ensure_default_project_for_user(conn, uid)? else {
+                return Ok(false);
+            };
+            let updated = conn.execute(
+                "UPDATE conversations SET workspace_root = ?2, project_id = ?1
+                 WHERE id = ?3
+                   AND (workspace_root IS NULL OR trim(workspace_root) = '')",
+                params![project_id, display, conversation_id],
+            )?;
+            if updated > 0 {
+                log::info!(
+                    "conversation_store: adopted default workspace for conversation_id={conversation_id} \
+                     session_user_id={uid} workspace={display}"
+                );
+            }
+            Ok(updated > 0)
+        })
+    }
+
     /// Explicitly delete one conversation and its messages, and clean up its
     /// sandbox directory and managed worktree. Use this instead of relying on
     /// `save_meta_all` to diff against a (now paginated, incomplete) in-memory list.
@@ -728,6 +788,10 @@ impl ConversationStore {
         if let Err(e) = crate::session_sandbox::SessionSandbox::cleanup_for_conversation(id) {
             log::warn!("session_sandbox cleanup failed for {id}: {e}");
         }
+        // Conversation-scoped resources (console, desktop lease, execution ctx).
+        crate::conversation_execution::release_conversation_resources(id);
+        // 远端沙箱按会话缓存（§7.1 B3），会话删除时一并回收。
+        crate::env::session_env::release(id);
         remove_worktree_for_deleted_conversation(id, &workspace_root);
         Ok(())
     }
@@ -1477,6 +1541,14 @@ impl ConversationStore {
         self.save_all(convs)
     }
 
+    /// Test-only entry for the startup reconcile: the same function the store
+    /// runs over every known user when it opens the database.
+    #[cfg(test)]
+    pub fn reconcile_default_projects(&self) -> Result<()> {
+        self.db
+            .execute_write(|conn| reconcile_defaults_for_known_users(conn))
+    }
+
     #[cfg(test)]
     pub fn dispatch_tool_for_test(&self, args: &serde_json::Value) -> Result<String> {
         self.dispatch_search_tool(args)
@@ -1510,7 +1582,41 @@ impl ConversationStore {
     }
 }
 
+#[cfg(test)]
+// Test hook: make `global_store` fail on the current thread until dropped.
+//
+// Mirrors `crate::storage::TestAppDataUnavailable`: thread-local, so a test can
+// prove "store unavailable → `Err`, not an anonymous/empty answer" without
+// disturbing tests running on other threads.
+thread_local! {
+    static TEST_STORE_UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestStoreUnavailable;
+
+#[cfg(test)]
+impl TestStoreUnavailable {
+    pub(crate) fn set() -> Self {
+        TEST_STORE_UNAVAILABLE.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestStoreUnavailable {
+    fn drop(&mut self) {
+        TEST_STORE_UNAVAILABLE.with(|flag| flag.set(false));
+    }
+}
+
 pub fn global_store() -> Result<Arc<ConversationStore>> {
+    #[cfg(test)]
+    if TEST_STORE_UNAVAILABLE.with(std::cell::Cell::get) {
+        return Err(anyhow::anyhow!(
+            "会话库不可用（测试钩子：global store 不可用）"
+        ));
+    }
     if let Some(store) = GLOBAL.get() {
         return Ok(store.clone());
     }
@@ -1747,7 +1853,7 @@ fn migrate_projects_from_conversations(conn: &Connection) -> Result<()> {
         let default_root = if uid.is_empty() {
             String::new()
         } else {
-            crate::session_sandbox::SessionSandbox::default_path("", &uid)?
+            crate::user_data_paths::default_workspace_host_path(&uid, "")?
                 .to_string_lossy()
                 .into_owned()
         };
@@ -1836,20 +1942,110 @@ fn reconcile_defaults_for_known_users(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Ensure the signed-in user has exactly one default project pointing at their
-/// `{session-sandboxes}/{session_user_id}` directory.
+/// Ensure the signed-in user has exactly one default project, and adopt it for
+/// conversations that were created without a workspace.
 fn reconcile_default_project_for_user(conn: &Connection, session_user_id: &str) -> Result<()> {
+    let Some((project_id, display)) = ensure_default_project_for_user(conn, session_user_id)? else {
+        return Ok(());
+    };
+    let uid = session_user::normalize_session_user_id(session_user_id);
+    // `display` 与界面选择工作区同一口径：本地档位宿主路径，沙箱档位
+    // guest `/data/workspaces/default`。写死宿主路径会让同一用户出现两种形态。
+    // 接口创建的会话（POST /api/chat 等）没有工作区，右侧工作区面板因此空白。
+    // 归属只认会话行自己的 `session_user_id`，绝不按当前登录者回填。
+    let adopted = conn.execute(
+        "UPDATE conversations SET workspace_root = ?2, project_id = ?1
+         WHERE (workspace_root IS NULL OR trim(workspace_root) = '')
+           AND trim(session_user_id) = ?3",
+        params![project_id, display, uid],
+    )?;
+    if adopted > 0 {
+        log::info!(
+            "conversation_store: adopted default workspace for {adopted} conversation(s) \
+             session_user_id={uid} workspace={display}"
+        );
+    }
+    // 历史上按「宿主路径」写进会话的默认工作区（沙箱档位下会被
+    // `SelectedHost` 拒掉）就地纠正成当前档位的写法。按路径形状认
+    // `.../data/workspaces/default`，用户自己选的项目目录不动。
+    {
+        let host_default = crate::user_data_paths::default_workspace_host_path(uid, "")?
+            .to_string_lossy()
+            .into_owned();
+        let mut fixed = 0;
+        if !host_default.is_empty() && host_default != display {
+            fixed += conn.execute(
+                "UPDATE conversations SET workspace_root = ?1
+                 WHERE workspace_root = ?2 AND trim(session_user_id) = ?3",
+                params![display, host_default, uid],
+            )?;
+        }
+        // 去哈希之前的行用的是 `u<hash>` 用户目录，路径对不上当前 key，只能按形状认。
+        fixed += conn.execute(
+            "UPDATE conversations SET workspace_root = ?1
+             WHERE trim(session_user_id) = ?2
+               AND workspace_root != ?1
+               AND (workspace_root LIKE '%/data/workspaces/default'
+                    OR workspace_root LIKE '%\\data\\workspaces\\default')",
+            params![display, uid],
+        )?;
+        if fixed > 0 {
+            log::info!(
+                "conversation_store: normalized {fixed} conversation workspace(s) \
+                 session_user_id={uid} -> {display}"
+            );
+        }
+    }
+    conn.execute(
+        "UPDATE conversations SET project_id = ?1
+         WHERE workspace_root = ?2 AND trim(session_user_id) = ?3",
+        params![project_id, display, uid],
+    )?;
+    log::info!(
+        "conversation_store: reconciled default project session_user_id={uid} workspace={display}"
+    );
+    Ok(())
+}
+
+/// Ensure the signed-in user has exactly one default project pointing at their
+/// `users/{user_key}/data/workspaces/default` directory. Returns the project id
+/// plus its host workspace root.
+fn ensure_default_project_for_user(
+    conn: &Connection,
+    session_user_id: &str,
+) -> Result<Option<(String, String)>> {
     let uid = session_user::normalize_session_user_id(session_user_id);
     if uid.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    let root = crate::session_sandbox::SessionSandbox::default_path("", uid)?
-        .to_string_lossy()
-        .into_owned();
+    // 默认项目存的是「界面看到的那个路径」：本地档位宿主路径，沙箱档位
+    // guest `/data/workspaces/default`。写死宿主路径会让沙箱档位下的新建
+    // 会话带着宿主路径进来，被 `SelectedHost` 校验直接拒掉。
+    let root = crate::workspace_service::default_project_workspace_display(uid)?;
     if root.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let now = chrono::Utc::now().timestamp_millis();
+
+    // One-shot alignment: an existing default project keeps its row id but moves
+    // to the current default workspace. Only `is_default = 1` rows are touched —
+    // folders the user picked themselves stay where they are. Idempotent.
+    let stale_default: Option<(String, String)> = conn
+        .query_row(
+            "SELECT id, workspace_root FROM projects
+             WHERE session_user_id = ?1 AND is_default = 1 AND workspace_root != ?2
+             LIMIT 1",
+            params![uid, root],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, old)) = stale_default {
+        conn.execute(
+            "UPDATE projects SET workspace_root = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![id, root, now],
+        )?;
+        log::info!("project: default workspace updated {uid} {old} -> {root}");
+    }
 
     let by_root: Option<String> = conn
         .query_row(
@@ -1930,15 +2126,7 @@ fn reconcile_default_project_for_user(conn: &Connection, session_user_id: &str) 
          WHERE id = ?1",
         params![project_id, root, now],
     )?;
-    conn.execute(
-        "UPDATE conversations SET project_id = ?1
-         WHERE workspace_root = ?2 AND trim(session_user_id) = ?3",
-        params![project_id, root, uid],
-    )?;
-    log::info!(
-        "conversation_store: reconciled default project session_user_id={uid} sandbox={root}"
-    );
-    Ok(())
+    Ok(Some((project_id, root)))
 }
 
 fn project_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {

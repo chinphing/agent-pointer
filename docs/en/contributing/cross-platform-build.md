@@ -199,6 +199,7 @@ Open DevTools: `Cmd + Option + I`
 npm run icons
 npm run build:macos              # unsigned (native CPU architecture, as before)
 npm run build:macos:universal    # unsigned, Universal Binary (Intel + Apple Silicon)
+npm run build:macos:aarch64      # unsigned, Apple Silicon only (aarch64)
 npm run build:macos:sign-only    # Universal + sign only, no notarisation (the default for signed packaging)
 npm run build:macos:signed       # Universal + Developer ID signing + notarisation
 ```
@@ -211,25 +212,30 @@ npm run signing:macos:setup
 
 # signed packaging defaults to a Universal Binary (Intel + Apple Silicon)
 npm run build:macos:signed
+
+# pure arm64 signed package (smaller; Apple Silicon only)
+MACOS_BUILD_ARCH=aarch64 npm run build:macos:signed
 ```
 
 See [`signing/macos/README.md`](../../../signing/macos/README.md).  
 `signing.env` and `*.p12` are gitignored — never commit them to the repository.
 
-A signed Universal build needs both Rust architecture targets (`build:macos:sign-only` / `build:macos:signed` run `rustup target add` automatically). For an unsigned Universal build, do it manually:
+A signed Universal build needs both Rust architecture targets (`build:macos:sign-only` / `build:macos:signed` run `rustup target add` automatically). For unsigned Universal / aarch64 builds, do it manually:
 
 ```bash
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm run build:macos:universal
+npm run build:macos:aarch64
 ```
 
 **Artifact directory:**
 
 ```text
-target/release/bundle/                    # build:macos (native architecture)
-target/universal-apple-darwin/release/bundle/   # signed packaging / build:macos:universal
+target/release/bundle/                          # build:macos (native architecture)
+target/universal-apple-darwin/release/bundle/   # build:macos:universal / default signed packaging
+target/aarch64-apple-darwin/release/bundle/     # build:macos:aarch64 / MACOS_BUILD_ARCH=aarch64
 ├── macos/             # *.app
-└── dmg/               # Pointer_*_<arch>.dmg or Pointer_*_universal.dmg
+└── dmg/               # Pointer_*_aarch64.dmg or Pointer_*_universal.dmg
 ```
 
 ### Computer control permissions
@@ -537,7 +543,7 @@ skills_dir = "skills"        # bundled Skills source; for deb use /usr/share/poi
 
 [pointer]
 api_base = "https://ptr.readflowai.com"
-oauth_client_secret = "your-secret"
+# Platform login uses PKCE; oauth_client_secret is not needed
 ```
 
 You can also use the dotenv-format `pointer-server.env`, or point at a path with `POINTER_SERVER_CONFIG=C:\pointer\pointer-server.toml`.
@@ -625,7 +631,7 @@ Workflow: `.github/workflows/release.yml`
 | Runner | Artifacts |
 |--------|------|
 | `windows-latest` | Community and official Windows clients, both server zips |
-| `macos-latest` | Community and official Universal macOS clients, both server zips |
+| `macos-latest` | Community and official Universal + pure aarch64 macOS clients, both server zips |
 | `ubuntu-24.04` | Community and official Linux deb + AppImage, both server zips + debs |
 
 **How to trigger:**

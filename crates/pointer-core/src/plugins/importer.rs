@@ -13,8 +13,25 @@
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
+
+/// 源侧目录判定：一律问调用方给的环境，不碰宿主 `Path::is_dir`。
+fn source_is_dir(io: &dyn crate::env::Environment, path: &Path) -> bool {
+    io.metadata(path).map(|m| m.is_dir).unwrap_or(false)
+}
+
+fn source_is_file(io: &dyn crate::env::Environment, path: &Path) -> bool {
+    io.metadata(path).map(|m| m.is_file).unwrap_or(false)
+}
+
+/// 导入**源**所在侧的环境。
+///
+/// 源路径由用户给出（设置页目录选择器 / CLI），可能落在宿主（`~/Downloads/plugin`），
+/// 也可能已经在会话环境里。按路径侧选环境（设计稿 4.2a，与 `skills::external` 的导入
+/// 同一条规则）：宿主侧路径问宿主，guest 侧路径问会话环境；两侧都不是就报错，不回落。
+fn source_env(source: &Path) -> Result<std::sync::Arc<dyn crate::env::Environment>> {
+    crate::env::io_for_path(source)
+}
 
 /// Claude 插件 manifest 文件名。
 const CLAUDE_PLUGIN_MANIFEST: &str = "plugin.json";
@@ -66,12 +83,21 @@ pub struct DiscoveredPlugin {
 /// 检测目录的插件类型与插件根。
 /// 优先级（用户指定）：Pointer 原生 → Codex → Claude。
 pub fn detect_plugin_package(dir: &Path) -> Result<Option<(PluginKind, PathBuf, PathBuf)>> {
-    if !dir.is_dir() {
+    let io = source_env(dir)?;
+    detect_plugin_package_in(io.as_ref(), dir)
+}
+
+/// 同 [`detect_plugin_package`]，源侧环境由调用方给（导入链内部复用同一个环境）。
+fn detect_plugin_package_in(
+    io: &dyn crate::env::Environment,
+    dir: &Path,
+) -> Result<Option<(PluginKind, PathBuf, PathBuf)>> {
+    if !source_is_dir(io, dir) {
         return Ok(None);
     }
     // Pointer 原生
     let pointer_manifest = dir.join(crate::plugins::PLUGIN_MANIFEST_FILE);
-    if pointer_manifest.is_file() {
+    if source_is_file(io, &pointer_manifest) {
         return Ok(Some((
             PluginKind::Pointer,
             dir.to_path_buf(),
@@ -80,12 +106,12 @@ pub fn detect_plugin_package(dir: &Path) -> Result<Option<(PluginKind, PathBuf, 
     }
     // Codex
     let codex_manifest = dir.join(CODEX_PLUGIN_DIR).join(CLAUDE_PLUGIN_MANIFEST);
-    if codex_manifest.is_file() {
+    if source_is_file(io, &codex_manifest) {
         return Ok(Some((PluginKind::Codex, dir.to_path_buf(), codex_manifest)));
     }
     // Claude（含用户误选 .claude-plugin 内部的情况）
     let claude_manifest = dir.join(CLAUDE_PLUGIN_DIR).join(CLAUDE_PLUGIN_MANIFEST);
-    if claude_manifest.is_file() {
+    if source_is_file(io, &claude_manifest) {
         return Ok(Some((
             PluginKind::Claude,
             dir.to_path_buf(),
@@ -93,7 +119,7 @@ pub fn detect_plugin_package(dir: &Path) -> Result<Option<(PluginKind, PathBuf, 
         )));
     }
     let root_manifest = dir.join(CLAUDE_PLUGIN_MANIFEST);
-    if root_manifest.is_file() {
+    if source_is_file(io, &root_manifest) {
         let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if dir_name == CLAUDE_PLUGIN_DIR {
             let parent = dir.parent().ok_or_else(|| anyhow!("无法解析插件根目录"))?;
@@ -111,7 +137,15 @@ pub fn detect_plugin_package(dir: &Path) -> Result<Option<(PluginKind, PathBuf, 
 /// 扫描目录（含一层直接子目录），列出所有可导入插件包候选。
 /// 每个候选按 kind 标注；同一目录多平台（如 superpowers 同时有 claude/codex）会各列一条。
 pub fn discover_plugin_packages(dir: &Path) -> Result<Vec<DiscoveredPlugin>> {
-    if !dir.is_dir() {
+    let io = source_env(dir)?;
+    discover_plugin_packages_in(io.as_ref(), dir)
+}
+
+fn discover_plugin_packages_in(
+    io: &dyn crate::env::Environment,
+    dir: &Path,
+) -> Result<Vec<DiscoveredPlugin>> {
+    if !source_is_dir(io, dir) {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
@@ -119,20 +153,20 @@ pub fn discover_plugin_packages(dir: &Path) -> Result<Vec<DiscoveredPlugin>> {
         std::collections::HashSet::new();
 
     // 目录本身
-    push_discovered(dir, &mut out, &mut seen)?;
+    push_discovered(io, dir, &mut out, &mut seen)?;
     // 直接子目录（跳过隐藏/常见大目录）
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
+    if let Ok(entries) = io.list_dir(dir) {
+        for entry in entries {
+            let path = entry.path;
+            if !entry.is_dir {
                 continue;
             }
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let name = entry.name.as_str();
             if name.starts_with('.') || name == "node_modules" || name == "target" || name == "dist"
             {
                 continue;
             }
-            push_discovered(&path, &mut out, &mut seen)?;
+            push_discovered(io, &path, &mut out, &mut seen)?;
         }
     }
 
@@ -147,18 +181,19 @@ pub fn discover_plugin_packages(dir: &Path) -> Result<Vec<DiscoveredPlugin>> {
 }
 
 fn push_discovered(
+    io: &dyn crate::env::Environment,
     dir: &Path,
     out: &mut Vec<DiscoveredPlugin>,
     seen: &mut std::collections::HashSet<(PluginKind, String)>,
 ) -> Result<()> {
-    let Some((kind, root, manifest)) = detect_plugin_package(dir)? else {
+    let Some((kind, root, manifest)) = detect_plugin_package_in(io, dir)? else {
         return Ok(());
     };
     let key = (kind, root.to_string_lossy().to_string());
     if !seen.insert(key) {
         return Ok(());
     }
-    let raw = fs::read_to_string(&manifest).unwrap_or_default();
+    let raw = io.read_to_string(&manifest).unwrap_or_default();
     let value: Value = serde_json::from_str(&raw).unwrap_or_else(|_| Value::Null);
     let (name, version, description) = match kind {
         PluginKind::Pointer => read_pointer_meta(&raw),
@@ -348,8 +383,15 @@ fn derive_plugin_id(name: &str) -> String {
 /// - 选择**插件根目录**（含 `skills/`、`.claude-plugin/plugin.json` 或 `.codex-plugin/plugin.json`）；
 /// - 选择 `.claude-plugin` / `.codex-plugin` 目录内部（用户可能在目录选择器里选到了它）——
 ///   此时能力单元在父目录，自动上溯定位插件根。
-pub fn import_claude_plugin(source: &Path, target_root: &Path) -> Result<ImportReport> {
-    import_external_plugin_kind(source, target_root, None)
+///
+/// `env` 是**目标侧**（用户插件根所在）的执行环境；源侧按路径选环境（[`source_env`]）。
+pub fn import_claude_plugin(
+    env: &dyn crate::env::Environment,
+    source: &Path,
+    target_root: &Path,
+) -> Result<ImportReport> {
+    let source_io = source_env(source)?;
+    import_external_plugin_kind(source_io.as_ref(), env, source, target_root, None)
 }
 
 /// 统一导入入口：检测目录插件类型并按类型分发。
@@ -357,31 +399,60 @@ pub fn import_claude_plugin(source: &Path, target_root: &Path) -> Result<ImportR
 ///
 /// - Pointer：直接复制整个目录到 `target_root/<id>/`（保留 `pointer-plugin.toml` 原样）；
 /// - Codex / Claude：转换生成原生 `pointer-plugin.toml` + 拷贝能力单元。
-pub fn import_plugin_directory(source: &Path, target_root: &Path) -> Result<ImportReport> {
-    if !source.is_dir() {
+pub fn import_plugin_directory(
+    env: &dyn crate::env::Environment,
+    source: &Path,
+    target_root: &Path,
+) -> Result<ImportReport> {
+    let source_io = source_env(source)?;
+    import_plugin_directory_in(source_io.as_ref(), env, source, target_root)
+}
+
+fn import_plugin_directory_in(
+    source_io: &dyn crate::env::Environment,
+    env: &dyn crate::env::Environment,
+    source: &Path,
+    target_root: &Path,
+) -> Result<ImportReport> {
+    if !source_is_dir(source_io, source) {
         return Err(anyhow!("源插件目录不存在: {}", source.display()));
     }
-    let Some((kind, root, _manifest)) = detect_plugin_package(source)? else {
+    let Some((kind, root, _manifest)) = detect_plugin_package_in(source_io, source)? else {
         return Err(anyhow!(
             "未在该目录中发现插件元数据：{}（期望 pointer-plugin.toml / .claude-plugin/plugin.json / .codex-plugin/plugin.json）",
             source.display()
         ));
     };
     match kind {
-        PluginKind::Pointer => import_pointer_plugin(&root, target_root),
-        PluginKind::Codex => import_external_plugin_kind(source, target_root, Some(kind)),
-        PluginKind::Claude => import_external_plugin_kind(source, target_root, Some(kind)),
+        PluginKind::Pointer => import_pointer_plugin(source_io, env, &root, target_root),
+        PluginKind::Codex | PluginKind::Claude => {
+            import_external_plugin_kind(source_io, env, source, target_root, Some(kind))
+        }
     }
 }
 
 /// 批量导入：扫描顶层目录（含一层子目录）中全部插件候选，按优先级
 /// （Pointer → Codex → Claude）逐个自动导入，返回全部导入报告。
 /// 单个候选失败只记日志不阻断其余候选。
-pub fn import_plugin_directory_all(source: &Path, target_root: &Path) -> Result<Vec<ImportReport>> {
-    if !source.is_dir() {
+pub fn import_plugin_directory_all(
+    env: &dyn crate::env::Environment,
+    source: &Path,
+    target_root: &Path,
+) -> Result<Vec<ImportReport>> {
+    let source_io = source_env(source)?;
+    import_plugin_directory_all_in(source_io.as_ref(), env, source, target_root)
+}
+
+fn import_plugin_directory_all_in(
+    source_io: &dyn crate::env::Environment,
+    env: &dyn crate::env::Environment,
+    source: &Path,
+    target_root: &Path,
+) -> Result<Vec<ImportReport>> {
+    if !source_is_dir(source_io, source) {
         return Err(anyhow!("源插件目录不存在: {}", source.display()));
     }
-    let candidates = discover_plugin_packages(source)?;
+    let candidates = discover_plugin_packages_in(source_io, source)?;
     if candidates.is_empty() {
         return Err(anyhow!(
             "未在 {} 中发现插件元数据（pointer-plugin.toml / .claude-plugin/plugin.json / .codex-plugin/plugin.json）",
@@ -390,7 +461,7 @@ pub fn import_plugin_directory_all(source: &Path, target_root: &Path) -> Result<
     }
     let mut reports = Vec::new();
     for candidate in candidates {
-        match import_plugin_directory(&candidate.root, target_root) {
+        match import_plugin_directory_in(source_io, env, &candidate.root, target_root) {
             Ok(report) => reports.push(report),
             Err(err) => {
                 log::warn!(
@@ -404,21 +475,57 @@ pub fn import_plugin_directory_all(source: &Path, target_root: &Path) -> Result<
     Ok(reports)
 }
 
-/// 从 zip 字节导入插件：解压到临时目录后复用目录导入逻辑。
+/// 从 zip 字节导入插件：解压到**目标插件根下**的暂存目录后复用目录导入逻辑。
 /// zip 结构可以是「插件根目录」或「含多个插件子目录的包」；
 /// 自动按 Pointer → Codex → Claude 优先级识别，返回全部导入报告。
-pub fn import_plugin_zip(bytes: &[u8], target_root: &Path) -> Result<Vec<ImportReport>> {
+///
+/// 暂存目录建在 `target_root` 里面，不建在宿主临时目录：解包写的是用户卷，必须落在
+/// 目标环境看得见的地方（宿主 `host::temp` 在容器档位里根本看不到），解包产物也就
+/// 能被同一份 `env` 读回。写完（成功或失败）即删。
+pub fn import_plugin_zip(
+    env: &dyn crate::env::Environment,
+    bytes: &[u8],
+    target_root: &Path,
+) -> Result<Vec<ImportReport>> {
     use std::io::Cursor;
     const MAX_ZIP_SIZE: usize = 50 * 1024 * 1024;
-    const MAX_ENTRY_SIZE: u64 = 20 * 1024 * 1024;
 
     if bytes.len() > MAX_ZIP_SIZE {
         return Err(anyhow!("插件 zip 文件过大，最大支持 50MB"));
     }
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).context("无法读取插件 zip 文件")?;
 
-    // 安全解压到临时目录（防 zip-slip / 绝对路径 / 上层路径逃逸）
-    let tmp = tempfile::tempdir().context("创建临时目录失败")?;
+    env.create_dir_all(target_root)?;
+    let staging = target_root.join(format!(
+        ".import-{}-{}-{}",
+        std::process::id(),
+        crate::plugins::now_ms(),
+        IMPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    env.create_dir_all(&staging)?;
+    let outcome = unpack_zip_into(env, &mut archive, &staging)
+        .and_then(|()| import_from_staging(env, &staging, target_root));
+    if let Err(err) = env.remove_dir_all(&staging) {
+        log::warn!(
+            "plugin import: 清理暂存目录 {} 失败: {err:#}",
+            staging.display()
+        );
+    }
+    outcome
+}
+
+/// 暂存目录名里的序号：同一毫秒内两次导入不能撞名。
+static IMPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 安全解包（防 zip-slip / 绝对路径 / 上层路径逃逸），条目一律经 `env.write_file` 落盘。
+fn unpack_zip_into(
+    env: &dyn crate::env::Environment,
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    staging: &Path,
+) -> Result<()> {
+    use std::io::Read;
+    const MAX_ENTRY_SIZE: u64 = 20 * 1024 * 1024;
+
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
         // zip 9 起 name() 返回 Result<Cow<str>, ZipError>
@@ -429,33 +536,41 @@ pub fn import_plugin_zip(bytes: &[u8], target_root: &Path) -> Result<Vec<ImportR
         let Some(relative) = normalize_zip_entry_path(&name) else {
             return Err(anyhow!("插件 zip 包含非法路径: {name}"));
         };
-        let is_dir = file.is_dir() || name.ends_with('/');
-        let dest = tmp.path().join(&relative);
+        // zip 的目录条目名一律以 `/` 结尾（`ZipFile::is_dir` 就是这个判定）。这里不调
+        // 那个方法：宿主访问守卫的 `.is_dir()` 模式会把 zip API 误判成宿主目录判定。
+        let is_dir = name.ends_with('/');
+        let dest = staging.join(&relative);
         if is_dir {
-            fs::create_dir_all(&dest)?;
+            env.create_dir_all(&dest)?;
             continue;
         }
         if file.size() > MAX_ENTRY_SIZE {
             return Err(anyhow!("插件 zip 单文件过大: {name}"));
         }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut out = fs::File::create(&dest)?;
-        std::io::copy(&mut file, &mut out)?;
+        let mut body = Vec::with_capacity(file.size() as usize);
+        file.read_to_end(&mut body)
+            .with_context(|| format!("读取 zip 条目失败: {name}"))?;
+        env.write_file(&dest, &body)?;
     }
+    Ok(())
+}
 
-    // 优先直接识别（zip 根 = 插件 或 一层子目录 = 插件）；
-    // 失败时剥掉一层公共顶层目录重试（常见「包名/插件…」打包惯例）。
-    let direct = import_plugin_directory_all(tmp.path(), target_root);
+/// 暂存目录 → 目标插件根：优先直接识别，失败时剥掉一层公共顶层目录重试
+/// （常见「包名/插件…」打包惯例）。
+fn import_from_staging(
+    env: &dyn crate::env::Environment,
+    staging: &Path,
+    target_root: &Path,
+) -> Result<Vec<ImportReport>> {
+    let direct = import_plugin_directory_all_in(env, env, staging, target_root);
     if let Ok(reports) = &direct {
         if !reports.is_empty() {
             return Ok(reports.clone());
         }
     }
-    let inner = strip_common_top_dir(tmp.path());
-    if inner != tmp.path() {
-        if let Ok(reports) = import_plugin_directory_all(&inner, target_root) {
+    let inner = strip_common_top_dir(env, staging);
+    if inner != staging {
+        if let Ok(reports) = import_plugin_directory_all_in(env, env, &inner, target_root) {
             if !reports.is_empty() {
                 return Ok(reports);
             }
@@ -477,24 +592,23 @@ fn normalize_zip_entry_path(name: &str) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
-/// 若临时目录根没有插件元数据、且恰好只有一个直接子目录，则返回该子目录
+/// 若暂存目录根没有插件元数据、且恰好只有一个直接子目录，则返回该子目录
 /// （剥掉 zip 打包的公共顶层目录层）；否则原样返回。
-fn strip_common_top_dir(dir: &Path) -> PathBuf {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e.flatten().collect::<Vec<_>>(),
+fn strip_common_top_dir(env: &dyn crate::env::Environment, dir: &Path) -> PathBuf {
+    let entries = match env.list_dir(dir) {
+        Ok(e) => e,
         Err(_) => return dir.to_path_buf(),
     };
     let has_manifest = entries.iter().any(|e| {
-        e.path().is_file()
-            && (e.file_name() == "pointer-plugin.toml" || e.file_name() == "plugin.json")
+        !e.is_dir && (e.name == "pointer-plugin.toml" || e.name == "plugin.json")
     });
     if has_manifest {
         return dir.to_path_buf();
     }
     let subdirs: Vec<PathBuf> = entries
         .iter()
-        .filter(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('.'))
-        .map(|e| e.path())
+        .filter(|e| e.is_dir && !e.name.starts_with('.'))
+        .map(|e| e.path.clone())
         .collect();
     if subdirs.len() == 1 {
         return subdirs[0].clone();
@@ -503,14 +617,19 @@ fn strip_common_top_dir(dir: &Path) -> PathBuf {
 }
 
 /// Pointer 原生插件：复制整个目录到 target_root/<id>/，并校验 manifest。
-fn import_pointer_plugin(source: &Path, target_root: &Path) -> Result<ImportReport> {
-    let (manifest, _) = crate::plugins::load_manifest(source)?;
+fn import_pointer_plugin(
+    source_io: &dyn crate::env::Environment,
+    env: &dyn crate::env::Environment,
+    source: &Path,
+    target_root: &Path,
+) -> Result<ImportReport> {
+    let (manifest, _) = crate::plugins::load_manifest(source_io, source)?;
     let plugin_id = manifest.plugin.id.clone();
     let target = target_root.join(&plugin_id);
-    if target.exists() {
-        fs::remove_dir_all(&target)?;
+    if env.exists(&target) {
+        env.remove_dir_all(&target)?;
     }
-    copy_dir(source, &target)?;
+    copy_dir(source_io, env, source, &target)?;
     Ok(ImportReport {
         plugin_id: plugin_id.clone(),
         plugin_name: manifest.plugin.name.clone(),
@@ -523,24 +642,26 @@ fn import_pointer_plugin(source: &Path, target_root: &Path) -> Result<ImportRepo
 
 /// 转换导入 Codex / Claude 插件。`kind=None` 时自动检测（兼容 `import_claude_plugin`）。
 fn import_external_plugin_kind(
+    source_io: &dyn crate::env::Environment,
+    env: &dyn crate::env::Environment,
     source: &Path,
     target_root: &Path,
     kind: Option<PluginKind>,
 ) -> Result<ImportReport> {
-    if !source.is_dir() {
+    if !source_is_dir(source_io, source) {
         return Err(anyhow!("源插件目录不存在: {}", source.display()));
     }
-    let (manifest_path, plugin_root) = find_external_plugin_root(source, kind)?;
-    let raw: Value = serde_json::from_str(&fs::read_to_string(&manifest_path)?)
+    let (manifest_path, plugin_root) = find_external_plugin_root(source_io, source, kind)?;
+    let raw: Value = serde_json::from_str(&source_io.read_to_string(&manifest_path)?)
         .with_context(|| format!("解析 {} 失败", manifest_path.display()))?;
     let plugin = ClaudePlugin::from_json(&raw);
 
     let plugin_id = derive_plugin_id(&plugin.name);
     let target = target_root.join(&plugin_id);
-    if target.exists() {
-        fs::remove_dir_all(&target)?;
+    if env.exists(&target) {
+        env.remove_dir_all(&target)?;
     }
-    fs::create_dir_all(&target)?;
+    env.create_dir_all(&target)?;
 
     let mut report = ImportReport {
         plugin_id: plugin_id.clone(),
@@ -556,24 +677,39 @@ fn import_external_plugin_kind(
     };
 
     // skills/ → 原样拷贝（SKILL.md 开放标准，格式一致）
-    if plugin_root.join("skills").is_dir() {
-        copy_dir(&plugin_root.join("skills"), &target.join("skills"))?;
+    if source_is_dir(source_io, &plugin_root.join("skills")) {
+        copy_dir(
+            source_io,
+            env,
+            &plugin_root.join("skills"),
+            &target.join("skills"),
+        )?;
         report.converted.push("skills".to_string());
     } else {
         report.skipped.push("skills".to_string());
     }
 
     // agents/*.md → 拷贝（frontmatter 字段映射由 agents 加载层处理；原样保留）
-    if plugin_root.join("agents").is_dir() {
-        copy_dir(&plugin_root.join("agents"), &target.join("agents"))?;
+    if source_is_dir(source_io, &plugin_root.join("agents")) {
+        copy_dir(
+            source_io,
+            env,
+            &plugin_root.join("agents"),
+            &target.join("agents"),
+        )?;
         report.converted.push("agents".to_string());
     } else {
         report.skipped.push("agents".to_string());
     }
 
     // commands/*.md → 转为 Skill（disable-model-invocation 语义）
-    if plugin_root.join("commands").is_dir() {
-        let n = convert_commands(&plugin_root.join("commands"), &target.join("skills"))?;
+    if source_is_dir(source_io, &plugin_root.join("commands")) {
+        let n = convert_commands(
+            source_io,
+            env,
+            &plugin_root.join("commands"),
+            &target.join("skills"),
+        )?;
         if n > 0 {
             report.converted.push(format!("commands→skills ({n})"));
         } else {
@@ -585,9 +721,9 @@ fn import_external_plugin_kind(
 
     // hooks/hooks.json → 原样保留路径引用（P3 执行器；P1 仅拷贝）
     let hooks_source = plugin_root.join(HOOKS_FILE);
-    if hooks_source.is_file() {
-        fs::create_dir_all(target.join("hooks"))?;
-        fs::copy(&hooks_source, target.join(HOOKS_FILE))?;
+    if source_is_file(source_io, &hooks_source) {
+        env.create_dir_all(&target.join("hooks"))?;
+        env.copy_file(&hooks_source, &target.join(HOOKS_FILE))?;
         report.converted.push("hooks".to_string());
     } else {
         report.skipped.push("hooks".to_string());
@@ -596,8 +732,8 @@ fn import_external_plugin_kind(
     // .mcp.json / plugin.json.mcpServers → [[mcp_servers.server]]
     let mut mcp_servers: Vec<Value> = Vec::new();
     let mcp_path = plugin_root.join(MCP_CONFIG_FILE);
-    if mcp_path.is_file() {
-        let mcp_raw: Value = serde_json::from_str(&fs::read_to_string(&mcp_path)?)
+    if source_is_file(source_io, &mcp_path) {
+        let mcp_raw: Value = serde_json::from_str(&source_io.read_to_string(&mcp_path)?)
             .with_context(|| format!("解析 {} 失败", mcp_path.display()))?;
         if let Some(servers) = mcp_raw.get("mcpServers").and_then(|v| v.as_object()) {
             for (name, cfg) in servers {
@@ -635,7 +771,7 @@ fn import_external_plugin_kind(
 
     // 生成 pointer-plugin.toml
     let manifest = build_native_manifest(&plugin, &mcp_servers);
-    fs::write(target.join("pointer-plugin.toml"), manifest)
+    env.write_file(target.join("pointer-plugin.toml").as_path(), manifest.as_bytes())
         .with_context(|| "写入 pointer-plugin.toml 失败")?;
     report.converted.push("pointer-plugin.toml".to_string());
 
@@ -658,6 +794,7 @@ fn import_external_plugin_kind(
 /// - `source/plugin.json` → 插件根 = source。
 /// `kind=None` 时按 Claude → Codex 顺序探测（兼容旧入口）。
 fn find_external_plugin_root(
+    io: &dyn crate::env::Environment,
     source: &Path,
     kind: Option<PluginKind>,
 ) -> Result<(PathBuf, PathBuf)> {
@@ -668,12 +805,12 @@ fn find_external_plugin_root(
     };
     for dir in dirs {
         let nested = source.join(dir).join(CLAUDE_PLUGIN_MANIFEST);
-        if nested.is_file() {
+        if source_is_file(io, &nested) {
             return Ok((nested, source.to_path_buf()));
         }
     }
     let root_manifest = source.join(CLAUDE_PLUGIN_MANIFEST);
-    if root_manifest.is_file() {
+    if source_is_file(io, &root_manifest) {
         let dir_name = source.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if dir_name == CLAUDE_PLUGIN_DIR || dir_name == CODEX_PLUGIN_DIR {
             let parent = source
@@ -697,28 +834,32 @@ fn find_external_plugin_root(
 }
 
 /// commands/*.md → skills/<command-name>/SKILL.md（`disable-model-invocation` 语义）。
-fn convert_commands(commands_dir: &Path, skills_target: &Path) -> Result<usize> {
+fn convert_commands(
+    source_io: &dyn crate::env::Environment,
+    env: &dyn crate::env::Environment,
+    commands_dir: &Path,
+    skills_target: &Path,
+) -> Result<usize> {
     let mut count = 0usize;
-    if !commands_dir.is_dir() {
+    if !source_is_dir(source_io, commands_dir) {
         return Ok(0);
     }
-    fs::create_dir_all(skills_target)?;
-    for entry in fs::read_dir(commands_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+    env.create_dir_all(skills_target)?;
+    for entry in source_io.list_dir(commands_dir)? {
+        let path = entry.path;
+        if !entry.is_dir && path.extension().and_then(|e| e.to_str()) == Some("md") {
             let name = path
                 .file_stem()
                 .and_then(|n| n.to_str())
                 .unwrap_or("command")
                 .to_string();
             let skill_dir = skills_target.join(&name);
-            fs::create_dir_all(&skill_dir)?;
-            let body = fs::read_to_string(&path)?;
+            env.create_dir_all(&skill_dir)?;
+            let body = source_io.read_to_string(&path)?;
             let skill_md = format!(
                 "---\nname: {name}\ndescription: 导入的命令（disable-model-invocation）\ndisable-model-invocation: true\n---\n\n{body}\n"
             );
-            fs::write(skill_dir.join("SKILL.md"), skill_md)?;
+            env.write_file(skill_dir.join("SKILL.md").as_path(), skill_md.as_bytes())?;
             count += 1;
         }
     }
@@ -822,19 +963,30 @@ fn escape_toml(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
-fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
-    if !src.is_dir() {
+/// 整目录复制：源按 `source_io` 读，目标经 `env` 写。
+///
+/// 单个文件优先走 `env.copy_file`（Local 档位是宿主复制，保留权限位——随包 hook 脚本
+/// 靠可执行位直接运行）。源不在目标环境可见范围内时（设置页目录选择器给的宿主路径 →
+/// 用户卷），按字节搬运：源侧读、目标侧写。两条路都不碰裸 `std::fs`。
+fn copy_dir(
+    source_io: &dyn crate::env::Environment,
+    env: &dyn crate::env::Environment,
+    src: &Path,
+    dst: &Path,
+) -> Result<()> {
+    if !source_is_dir(source_io, src) {
         return Ok(());
     }
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir(&path, &target)?;
-        } else if path.is_file() {
-            fs::copy(&path, &target)?;
+    env.create_dir_all(dst)?;
+    for entry in source_io.list_dir(src)? {
+        let target = dst.join(&entry.name);
+        if entry.is_dir {
+            copy_dir(source_io, env, &entry.path, &target)?;
+        } else if env.metadata(&entry.path).is_ok() {
+            env.copy_file(&entry.path, &target)?;
+        } else {
+            let bytes = source_io.read_file(&entry.path)?;
+            env.write_file(&target, &bytes)?;
         }
     }
     Ok(())
@@ -842,8 +994,15 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use std::fs;
+
+    /// 夹具都在宿主临时目录：导入源与目标两侧都用宿主环境。
+    fn test_io() -> std::sync::Arc<dyn crate::env::Environment> {
+        crate::env::process_io()
+    }
 
     fn write_claude_plugin(root: &Path) -> PathBuf {
         let dir = root.join("my-plugin");
@@ -893,7 +1052,7 @@ mod tests {
         let source = write_claude_plugin(tmp.path());
         let target_root = tmp.path().join("out");
 
-        let report = import_claude_plugin(&source, &target_root).unwrap();
+        let report = import_claude_plugin(test_io().as_ref(), &source, &target_root).unwrap();
         assert_eq!(report.plugin_id, "local.my-demo-plugin");
         assert!(report.target_dir.join("pointer-plugin.toml").is_file());
         assert!(report.converted.iter().any(|c| c == "skills"));
@@ -965,7 +1124,7 @@ mod tests {
         }
 
         let target_root = tmp.path().join("out");
-        let reports = import_plugin_zip(&buf, &target_root).unwrap();
+        let reports = import_plugin_zip(test_io().as_ref(), &buf, &target_root).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].plugin_id, "local.my-demo-plugin");
         assert!(reports[0].target_dir.join("pointer-plugin.toml").is_file());
@@ -991,7 +1150,7 @@ mod tests {
             zw.write_all(b"x").unwrap();
             zw.finish().unwrap();
         }
-        let err = import_plugin_zip(&buf, &tmp.path().join("out"))
+        let err = import_plugin_zip(test_io().as_ref(), &buf, &tmp.path().join("out"))
             .unwrap_err()
             .to_string();
         assert!(
@@ -1010,7 +1169,7 @@ mod tests {
     #[test]
     fn missing_manifest_errors() {
         let tmp = tempfile::tempdir().unwrap();
-        let err = import_claude_plugin(tmp.path(), &tmp.path().join("out"))
+        let err = import_claude_plugin(test_io().as_ref(), tmp.path(), &tmp.path().join("out"))
             .unwrap_err()
             .to_string();
         assert!(err.contains("未找到插件 manifest"), "unexpected: {err}");
@@ -1052,7 +1211,7 @@ mod tests {
 
         // 场景 A：用户选择插件根目录 → 全部能力被导入
         let out_a = tmp.path().join("out_a");
-        let report_a = import_claude_plugin(&root, &out_a).unwrap();
+        let report_a = import_claude_plugin(test_io().as_ref(), &root, &out_a).unwrap();
         assert_eq!(report_a.plugin_id, "local.superpowers");
         assert_eq!(report_a.plugin_name, "superpowers");
         assert!(report_a.converted.iter().any(|c| c == "skills"));
@@ -1076,7 +1235,7 @@ mod tests {
 
         // 场景 B：用户误选 .claude-plugin 内部 → 自动上溯到插件根，能力仍被导入
         let out_b = tmp.path().join("out_b");
-        let report_b = import_claude_plugin(&root.join(".claude-plugin"), &out_b).unwrap();
+        let report_b = import_claude_plugin(test_io().as_ref(), &root.join(".claude-plugin"), &out_b).unwrap();
         assert_eq!(report_b.plugin_id, "local.superpowers");
         assert!(report_b.converted.iter().any(|c| c == "skills"));
         assert!(out_b
@@ -1203,7 +1362,7 @@ mod tests {
         .unwrap();
 
         let out = tmp.path().join("out");
-        let report = import_plugin_directory(&src, &out).unwrap();
+        let report = import_plugin_directory(test_io().as_ref(), &src, &out).unwrap();
         assert_eq!(report.plugin_id, "com.example.native");
         assert!(report
             .converted
@@ -1238,7 +1397,7 @@ mod tests {
         .unwrap();
 
         let out = tmp.path().join("out");
-        let report = import_plugin_directory(&root, &out).unwrap();
+        let report = import_plugin_directory(test_io().as_ref(), &root, &out).unwrap();
         assert_eq!(report.plugin_id, "local.superpowers");
         assert!(report.converted.iter().any(|c| c == "skills"));
         assert!(out
@@ -1296,7 +1455,7 @@ mod tests {
         .unwrap();
 
         let out = tmp.path().join("out");
-        let reports = import_plugin_directory_all(&top, &out).unwrap();
+        let reports = import_plugin_directory_all(test_io().as_ref(), &top, &out).unwrap();
         let ids: Vec<&str> = reports.iter().map(|r| r.plugin_id.as_str()).collect();
         assert_eq!(ids.len(), 3, "got {ids:?}");
         assert!(ids.contains(&"local.superpowers"));
@@ -1313,7 +1472,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let empty = tmp.path().join("empty");
         fs::create_dir_all(&empty).unwrap();
-        let err = import_plugin_directory_all(&empty, &tmp.path().join("out"))
+        let err = import_plugin_directory_all(test_io().as_ref(), &empty, &tmp.path().join("out"))
             .unwrap_err()
             .to_string();
         assert!(err.contains("未在"), "unexpected: {err}");
@@ -1327,10 +1486,121 @@ mod tests {
         fs::write(commands.join("a.md"), "# A\n").unwrap();
         fs::write(commands.join("b.md"), "# B\n").unwrap();
         let target = tmp.path().join("skills");
-        let n = convert_commands(&commands, &target).unwrap();
+        let n = convert_commands(test_io().as_ref(), test_io().as_ref(), &commands, &target).unwrap();
         assert_eq!(n, 2);
         assert!(target.join("a/SKILL.md").is_file());
         let body = fs::read_to_string(target.join("a/SKILL.md")).unwrap();
         assert!(body.contains("disable-model-invocation: true"));
+    }
+
+    /// 最小可导入的 Claude 插件 zip（`.claude-plugin/plugin.json` + 一个 skill）。
+    fn minimal_plugin_zip(dir_name: &str) -> Vec<u8> {
+        use std::io::Write;
+        use zip::write::{SimpleFileOptions, ZipWriter};
+
+        let mut buf = Vec::new();
+        let opts = SimpleFileOptions::default();
+        {
+            let mut zw = ZipWriter::new(std::io::Cursor::new(&mut buf));
+            zw.add_directory(format!("{dir_name}/"), opts).unwrap();
+            zw.add_directory(format!("{dir_name}/.claude-plugin/"), opts)
+                .unwrap();
+            zw.add_directory(format!("{dir_name}/skills/hello/"), opts)
+                .unwrap();
+            zw.start_file(format!("{dir_name}/.claude-plugin/plugin.json"), opts)
+                .unwrap();
+            zw.write_all(br#"{"name": "zip-demo", "version": "1.0.0"}"#)
+                .unwrap();
+            zw.start_file(format!("{dir_name}/skills/hello/SKILL.md"), opts)
+                .unwrap();
+            zw.write_all(b"# Hello\n").unwrap();
+            zw.finish().unwrap();
+        }
+        buf
+    }
+
+    fn sorted_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// ① zip 导入写的是**给定环境**的用户卷：解包暂存与最终目录都在
+    /// `env.home_root()/.pointer/plugins/...` 下，该 home 之外一个文件都不写。
+    #[test]
+    fn zip_import_writes_only_inside_the_given_environment_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let workspace = tmp.path().join("ws");
+        let session =
+            crate::env::SessionEnv::open_roots("plugin-zip-import", &home, &data, &workspace)
+                .unwrap();
+        let env = session.environment();
+        let target_root = crate::plugins::user_plugins_dir(env.as_ref()).unwrap();
+        assert!(target_root.starts_with(env.home_root()));
+
+        let bytes = minimal_plugin_zip("bundle");
+        let reports = import_plugin_zip(env.as_ref(), &bytes, &target_root).unwrap();
+        assert_eq!(reports.len(), 1, "reports={reports:?}");
+        let plugin_id = reports[0].plugin_id.clone();
+
+        // 落在 env.home_root()/.pointer/plugins/user/<id>，不是宿主插件目录
+        let expected = home
+            .join(".pointer")
+            .join("plugins")
+            .join("user")
+            .join(&plugin_id);
+        assert_eq!(
+            env.canonicalize(&reports[0].target_dir).unwrap(),
+            env.canonicalize(&expected).unwrap()
+        );
+        assert!(expected.join("skills/hello/SKILL.md").is_file());
+        assert!(expected.join("pointer-plugin.toml").is_file());
+
+        // 暂存目录已清理：插件桶里只剩这一个插件
+        assert_eq!(sorted_names(&target_root), vec![plugin_id]);
+
+        // home 之外没有落盘：临时根下只有建环境时那三个根
+        assert_eq!(sorted_names(tmp.path()), vec!["data", "home", "ws"]);
+
+        // 环境本身写不到 home 之外（导入全走这份 env，所以「写不出去」是结构性的）
+        let outside = tmp.path().join("outside.txt");
+        assert!(env.write_file(&outside, b"x").is_err());
+        assert!(!outside.exists());
+    }
+
+    /// ③ 拿不到该路径的用户环境时导入明确报错，且不往宿主上落盘。
+    #[test]
+    fn import_errors_without_a_user_environment_and_writes_nothing() {
+        // (a) 宿主直通环境不是用户环境：插件桶直接拒绝，不在宿主建目录
+        let host = crate::env::process_io();
+        let err = crate::plugins::user_plugins_dir(host.as_ref())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("需要当前用户的执行环境"), "unexpected: {err}");
+
+        // (b) 目标根在用户环境之外（宿主路径）：写入被环境拒绝，宿主上不留目录
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let workspace = tmp.path().join("ws");
+        let session =
+            crate::env::SessionEnv::open_roots("plugin-import-no-env", &home, &data, &workspace)
+                .unwrap();
+        let env = session.environment();
+        let host_target = tmp.path().join("host-out");
+        let bytes = minimal_plugin_zip("bundle");
+        let err = import_plugin_zip(env.as_ref(), &bytes, &host_target)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("不在当前用户的 home 或 data 内") || err.contains("PATH_NOT_MAPPED"),
+            "unexpected: {err}"
+        );
+        assert!(!host_target.exists(), "失败路径不该在宿主上建目录");
     }
 }

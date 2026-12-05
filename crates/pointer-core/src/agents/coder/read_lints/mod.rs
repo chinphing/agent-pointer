@@ -5,7 +5,11 @@ mod detect;
 mod exec;
 mod parsers;
 
-use crate::tools::file::{resolve_tool_workspace_root, resolve_within_workspace_root};
+use crate::env::Environment;
+use crate::session_ctx::SessionCtx;
+use crate::tools::file::{
+    resolve_tool_workspace_root, resolve_within_workspace_root,
+};
 use crate::tools::{ToolEntry, ToolHandler, ToolRegistry};
 use anyhow::{anyhow, Result};
 use config::{load_lint_config, validate_parser, LintCommandEntry};
@@ -92,7 +96,7 @@ fn slice_wall_ms(total_wall_ms: u64, run_count: usize) -> u64 {
         .min(total_wall_ms)
 }
 
-fn parse_paths_filter(root: &Path, args: &Value) -> Result<Vec<PathBuf>> {
+fn parse_paths_filter(ctx: &SessionCtx, root: &Path, args: &Value) -> Result<Vec<PathBuf>> {
     let Some(arr) = args.get("paths").and_then(|p| p.as_array()) else {
         return Ok(Vec::new());
     };
@@ -101,7 +105,7 @@ fn parse_paths_filter(root: &Path, args: &Value) -> Result<Vec<PathBuf>> {
         let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        match resolve_within_workspace_root(root, s) {
+        match resolve_within_workspace_root(ctx, root, s) {
             Ok(p) => out.push(p),
             Err(e) => warn!("read_lints: skip invalid filter path {s:?}: {e}"),
         }
@@ -109,25 +113,27 @@ fn parse_paths_filter(root: &Path, args: &Value) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn path_is_under_workspace(candidate: &Path, workspace: &Path) -> bool {
-    let c = candidate
-        .canonicalize()
-        .unwrap_or_else(|_| candidate.to_path_buf());
-    let w = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf());
+/// 符号链接解析走会话环境：容器里的路径在宿主上解析不出来。
+fn env_canonicalize(env: &dyn Environment, path: &Path) -> PathBuf {
+    env.canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn path_is_under_workspace(env: &dyn Environment, candidate: &Path, workspace: &Path) -> bool {
+    let c = env_canonicalize(env, candidate);
+    let w = env_canonicalize(env, workspace);
     c.starts_with(&w)
 }
 
-fn diagnostic_matches_path_filters(file_path: &str, filters: &[PathBuf]) -> bool {
+fn diagnostic_matches_path_filters(
+    env: &dyn Environment,
+    file_path: &str,
+    filters: &[PathBuf],
+) -> bool {
     if filters.is_empty() {
         return true;
     }
     let p = Path::new(file_path);
-    let c = match p.canonicalize() {
-        Ok(x) => x,
-        Err(_) => p.to_path_buf(),
-    };
+    let c = env_canonicalize(env, p);
     filters.iter().any(|f| c == *f || c.starts_with(f))
 }
 
@@ -137,6 +143,7 @@ fn tail_bytes(raw: &[u8], max: usize) -> String {
 }
 
 fn push_filtered_batch(
+    env: &dyn Environment,
     root: &Path,
     filters: &[PathBuf],
     batch: Vec<Value>,
@@ -152,10 +159,10 @@ fn push_filtered_batch(
         if path.is_empty() {
             continue;
         }
-        if !path_is_under_workspace(Path::new(path), root) {
+        if !path_is_under_workspace(env, Path::new(path), root) {
             continue;
         }
-        if !diagnostic_matches_path_filters(path, filters) {
+        if !diagnostic_matches_path_filters(env, path, filters) {
             continue;
         }
         diagnostics.push(d);
@@ -174,10 +181,11 @@ enum RunPlan {
 }
 
 fn append_node_linter_plans_from_filters(
+    env: &dyn Environment,
     root: &Path,
     filters: &[PathBuf],
     stack: BuiltinStack,
-    detect_roots: fn(&Path, &[PathBuf]) -> Vec<PathBuf>,
+    detect_roots: fn(&dyn Environment, &Path, &[PathBuf]) -> Vec<PathBuf>,
     plans: &mut Vec<RunPlan>,
 ) {
     if filters.is_empty() {
@@ -191,13 +199,19 @@ fn append_node_linter_plans_from_filters(
     if has_stack {
         return;
     }
-    for dir in detect_roots(root, filters) {
+    for dir in detect_roots(env, root, filters) {
         plans.push(RunPlan::BuiltinInDir { stack, dir });
     }
 }
 
-fn append_eslint_plans_from_filters(root: &Path, filters: &[PathBuf], plans: &mut Vec<RunPlan>) {
+fn append_eslint_plans_from_filters(
+    env: &dyn Environment,
+    root: &Path,
+    filters: &[PathBuf],
+    plans: &mut Vec<RunPlan>,
+) {
     append_node_linter_plans_from_filters(
+        env,
         root,
         filters,
         BuiltinStack::NodeEslint,
@@ -206,8 +220,14 @@ fn append_eslint_plans_from_filters(root: &Path, filters: &[PathBuf], plans: &mu
     );
 }
 
-fn append_oxlint_plans_from_filters(root: &Path, filters: &[PathBuf], plans: &mut Vec<RunPlan>) {
+fn append_oxlint_plans_from_filters(
+    env: &dyn Environment,
+    root: &Path,
+    filters: &[PathBuf],
+    plans: &mut Vec<RunPlan>,
+) {
     append_node_linter_plans_from_filters(
+        env,
         root,
         filters,
         BuiltinStack::NodeOxlint,
@@ -217,45 +237,52 @@ fn append_oxlint_plans_from_filters(root: &Path, filters: &[PathBuf], plans: &mu
 }
 
 fn monorepo_fallback_plans(
+    env: &dyn Environment,
     root: &Path,
     filters: &[PathBuf],
     stack: BuiltinStack,
-    detect_roots: fn(&Path, &[PathBuf]) -> Vec<PathBuf>,
+    detect_roots: fn(&dyn Environment, &Path, &[PathBuf]) -> Vec<PathBuf>,
 ) -> Vec<RunPlan> {
-    detect_roots(root, filters)
+    detect_roots(env, root, filters)
         .into_iter()
         .map(|dir| RunPlan::BuiltinInDir { stack, dir })
         .collect()
 }
 
-fn build_run_plan(root: &Path, mode: StackMode, filters: &[PathBuf]) -> Vec<RunPlan> {
-    match mode {
-        StackMode::ConfigOnly => load_lint_config(root)
+fn build_run_plan(
+    env: &dyn Environment,
+    root: &Path,
+    mode: StackMode,
+    filters: &[PathBuf],
+) -> Result<Vec<RunPlan>> {
+    let plans = match mode {
+        StackMode::ConfigOnly => load_lint_config(env, root)?
             .map(|f| f.commands.into_iter().map(RunPlan::Config).collect())
             .unwrap_or_default(),
-        StackMode::JavaAuto => detect::pick_java_stack(root)
+        StackMode::JavaAuto => detect::pick_java_stack(env, root)
             .into_iter()
             .map(RunPlan::Builtin)
             .collect(),
         StackMode::Single(b) => {
             let ok = match b {
-                BuiltinStack::NodeEslint => detect::detect_node_eslint(root),
-                BuiltinStack::NodeOxlint => detect::detect_node_oxlint(root),
-                BuiltinStack::PythonRuff => detect::detect_python_ruff(root),
-                BuiltinStack::RustClippy => detect::detect_rust_clippy(root),
-                BuiltinStack::GoGolangci => detect::detect_go(root),
-                BuiltinStack::JavaMaven => detect::detect_java_maven(root),
-                BuiltinStack::JavaGradle => detect::detect_java_gradle(root),
-                BuiltinStack::Dotnet => detect::detect_dotnet(root),
-                BuiltinStack::PhpStan => detect::detect_phpstan(root),
-                BuiltinStack::Rubocop => detect::detect_rubocop(root),
-                BuiltinStack::SwiftPm => detect::detect_swift_pm(root),
-                BuiltinStack::DartAnalyze => detect::detect_dart_pub(root),
+                BuiltinStack::NodeEslint => detect::detect_node_eslint(env, root),
+                BuiltinStack::NodeOxlint => detect::detect_node_oxlint(env, root),
+                BuiltinStack::PythonRuff => detect::detect_python_ruff(env, root),
+                BuiltinStack::RustClippy => detect::detect_rust_clippy(env, root),
+                BuiltinStack::GoGolangci => detect::detect_go(env, root),
+                BuiltinStack::JavaMaven => detect::detect_java_maven(env, root),
+                BuiltinStack::JavaGradle => detect::detect_java_gradle(env, root),
+                BuiltinStack::Dotnet => detect::detect_dotnet(env, root),
+                BuiltinStack::PhpStan => detect::detect_phpstan(env, root),
+                BuiltinStack::Rubocop => detect::detect_rubocop(env, root),
+                BuiltinStack::SwiftPm => detect::detect_swift_pm(env, root),
+                BuiltinStack::DartAnalyze => detect::detect_dart_pub(env, root),
             };
             if ok {
                 vec![RunPlan::Builtin(b)]
             } else if b == BuiltinStack::NodeEslint {
                 monorepo_fallback_plans(
+                    env,
                     root,
                     filters,
                     BuiltinStack::NodeEslint,
@@ -263,6 +290,7 @@ fn build_run_plan(root: &Path, mode: StackMode, filters: &[PathBuf]) -> Vec<RunP
                 )
             } else if b == BuiltinStack::NodeOxlint {
                 monorepo_fallback_plans(
+                    env,
                     root,
                     filters,
                     BuiltinStack::NodeOxlint,
@@ -273,34 +301,36 @@ fn build_run_plan(root: &Path, mode: StackMode, filters: &[PathBuf]) -> Vec<RunP
             }
         }
         StackMode::Auto => {
-            let mut builtins = detect::detect_builtin_stacks(root);
+            let mut builtins = detect::detect_builtin_stacks(env, root);
             builtins = detect::filter_stacks_by_paths(builtins, filters);
             let mut v: Vec<RunPlan> = builtins.into_iter().map(RunPlan::Builtin).collect();
-            append_eslint_plans_from_filters(root, filters, &mut v);
-            append_oxlint_plans_from_filters(root, filters, &mut v);
-            if let Some(f) = load_lint_config(root) {
+            append_eslint_plans_from_filters(env, root, filters, &mut v);
+            append_oxlint_plans_from_filters(env, root, filters, &mut v);
+            if let Some(f) = load_lint_config(env, root)? {
                 for c in f.commands {
                     v.push(RunPlan::Config(c));
                 }
             }
             v
         }
-    }
+    };
+    Ok(plans)
 }
 
 fn node_tool_program_and_args(
+    env: &dyn Environment,
     cwd: &Path,
     workspace: &Path,
     tool: &str,
     filters: &[PathBuf],
     trailing: &[&str],
 ) -> (&'static str, Vec<String>) {
-    let lock_root = detect::find_node_lock_root(cwd, workspace);
+    let lock_root = detect::find_node_lock_root(env, cwd, workspace);
     let mut args: Vec<String> = Vec::new();
-    if lock_root.join("pnpm-lock.yaml").is_file() {
+    if detect::env_is_file(env, &lock_root.join("pnpm-lock.yaml")) {
         args.push("exec".into());
         args.push(tool.into());
-    } else if lock_root.join("yarn.lock").is_file() {
+    } else if detect::env_is_file(env, &lock_root.join("yarn.lock")) {
         args.push(tool.into());
     } else {
         args.push("--yes".into());
@@ -316,9 +346,9 @@ fn node_tool_program_and_args(
     for t in trailing {
         args.push((*t).into());
     }
-    if lock_root.join("pnpm-lock.yaml").is_file() {
+    if detect::env_is_file(env, &lock_root.join("pnpm-lock.yaml")) {
         ("pnpm", args)
-    } else if lock_root.join("yarn.lock").is_file() {
+    } else if detect::env_is_file(env, &lock_root.join("yarn.lock")) {
         ("yarn", args)
     } else {
         ("npx", args)
@@ -326,11 +356,13 @@ fn node_tool_program_and_args(
 }
 
 fn eslint_program_and_args(
+    env: &dyn Environment,
     cwd: &Path,
     workspace: &Path,
     filters: &[PathBuf],
 ) -> (&'static str, Vec<String>) {
     node_tool_program_and_args(
+        env,
         cwd,
         workspace,
         "eslint",
@@ -340,14 +372,16 @@ fn eslint_program_and_args(
 }
 
 fn oxlint_program_and_args(
+    env: &dyn Environment,
     cwd: &Path,
     workspace: &Path,
     filters: &[PathBuf],
 ) -> (&'static str, Vec<String>) {
-    node_tool_program_and_args(cwd, workspace, "oxlint", filters, &["-f", "json"])
+    node_tool_program_and_args(env, cwd, workspace, "oxlint", filters, &["-f", "json"])
 }
 
 fn run_builtin(
+    env: &dyn Environment,
     stack: BuiltinStack,
     workspace: &Path,
     cwd: &Path,
@@ -372,21 +406,21 @@ fn run_builtin(
 
     let res = match stack {
         BuiltinStack::NodeEslint => {
-            run_eslint_builtin(cwd, workspace, filters, wall_ms, &source_tag)
+            run_eslint_builtin(env, cwd, workspace, filters, wall_ms, &source_tag)
         }
         BuiltinStack::NodeOxlint => {
-            run_oxlint_builtin(cwd, workspace, filters, wall_ms, &source_tag)
+            run_oxlint_builtin(env, cwd, workspace, filters, wall_ms, &source_tag)
         }
-        BuiltinStack::PythonRuff => run_ruff_builtin(cwd, filters, wall_ms, &source_tag),
-        BuiltinStack::RustClippy => run_clippy_builtin(cwd, wall_ms, &source_tag),
-        BuiltinStack::GoGolangci => run_go_builtin(cwd, wall_ms, &source_tag),
-        BuiltinStack::JavaMaven => run_java_maven_builtin(cwd, wall_ms, &source_tag),
-        BuiltinStack::JavaGradle => run_java_gradle_builtin(cwd, wall_ms, &source_tag),
-        BuiltinStack::Dotnet => run_dotnet_builtin(cwd, wall_ms, &source_tag),
-        BuiltinStack::PhpStan => run_phpstan_builtin(cwd, wall_ms, &source_tag),
-        BuiltinStack::Rubocop => run_rubocop_builtin(cwd, wall_ms, &source_tag),
-        BuiltinStack::SwiftPm => run_swift_pm_builtin(cwd, wall_ms, &source_tag),
-        BuiltinStack::DartAnalyze => run_dart_analyze_builtin(cwd, wall_ms, &source_tag),
+        BuiltinStack::PythonRuff => run_ruff_builtin(env, cwd, filters, wall_ms, &source_tag),
+        BuiltinStack::RustClippy => run_clippy_builtin(env, cwd, wall_ms, &source_tag),
+        BuiltinStack::GoGolangci => run_go_builtin(env, cwd, wall_ms, &source_tag),
+        BuiltinStack::JavaMaven => run_java_maven_builtin(env, cwd, wall_ms, &source_tag),
+        BuiltinStack::JavaGradle => run_java_gradle_builtin(env, cwd, wall_ms, &source_tag),
+        BuiltinStack::Dotnet => run_dotnet_builtin(env, cwd, wall_ms, &source_tag),
+        BuiltinStack::PhpStan => run_phpstan_builtin(env, cwd, wall_ms, &source_tag),
+        BuiltinStack::Rubocop => run_rubocop_builtin(env, cwd, wall_ms, &source_tag),
+        BuiltinStack::SwiftPm => run_swift_pm_builtin(env, cwd, wall_ms, &source_tag),
+        BuiltinStack::DartAnalyze => run_dart_analyze_builtin(env, cwd, wall_ms, &source_tag),
     };
 
     match res {
@@ -418,16 +452,23 @@ fn run_builtin(
 }
 
 fn run_eslint_builtin(
+    env: &dyn Environment,
     cwd: &Path,
     workspace: &Path,
     filters: &[PathBuf],
     wall_ms: u64,
     source: &str,
 ) -> Result<(Vec<Value>, exec::CapturedOutput)> {
-    let (prog, args) = eslint_program_and_args(cwd, workspace, filters);
+    let (prog, args) = eslint_program_and_args(env, cwd, workspace, filters);
     let args: Vec<String> = args;
-    let (_lines_unused, cap) =
-        exec::run_argv_capture_lines(prog, &args, cwd, wall_ms, READ_LINTS_MAX_STREAM_BYTES)?;
+    let (_lines_unused, cap) = exec::run_argv_capture_lines(
+        env,
+        prog,
+        &args,
+        cwd,
+        wall_ms,
+        READ_LINTS_MAX_STREAM_BYTES,
+    )?;
     let stdout = String::from_utf8_lossy(&cap.stdout);
     let diags = parsers::parse_eslint_json(&stdout, source).unwrap_or_else(|_| {
         parsers::text_on_failure_diagnostic(
@@ -441,16 +482,23 @@ fn run_eslint_builtin(
 }
 
 fn run_oxlint_builtin(
+    env: &dyn Environment,
     cwd: &Path,
     workspace: &Path,
     filters: &[PathBuf],
     wall_ms: u64,
     source: &str,
 ) -> Result<(Vec<Value>, exec::CapturedOutput)> {
-    let (prog, args) = oxlint_program_and_args(cwd, workspace, filters);
+    let (prog, args) = oxlint_program_and_args(env, cwd, workspace, filters);
     let args: Vec<String> = args;
-    let (_lines_unused, cap) =
-        exec::run_argv_capture_lines(prog, &args, cwd, wall_ms, READ_LINTS_MAX_STREAM_BYTES)?;
+    let (_lines_unused, cap) = exec::run_argv_capture_lines(
+        env,
+        prog,
+        &args,
+        cwd,
+        wall_ms,
+        READ_LINTS_MAX_STREAM_BYTES,
+    )?;
     let stdout = String::from_utf8_lossy(&cap.stdout);
     let diags = parsers::parse_oxlint_json(&stdout, source).unwrap_or_else(|_| {
         parsers::text_on_failure_diagnostic(
@@ -538,6 +586,7 @@ fn summarize_lint_result(
 }
 
 fn run_ruff_builtin(
+    env: &dyn Environment,
     root: &Path,
     filters: &[PathBuf],
     wall_ms: u64,
@@ -551,8 +600,14 @@ fn run_ruff_builtin(
             args.push(p.display().to_string());
         }
     }
-    let (_lines, cap) =
-        exec::run_argv_capture_lines("ruff", &args, root, wall_ms, READ_LINTS_MAX_STREAM_BYTES)?;
+    let (_lines, cap) = exec::run_argv_capture_lines(
+        env,
+        "ruff",
+        &args,
+        root,
+        wall_ms,
+        READ_LINTS_MAX_STREAM_BYTES,
+    )?;
     let stdout = String::from_utf8_lossy(&cap.stdout);
     let diags = parsers::parse_ruff_json(&stdout, source).unwrap_or_else(|_| {
         parsers::text_on_failure_diagnostic(
@@ -566,6 +621,7 @@ fn run_ruff_builtin(
 }
 
 fn run_clippy_builtin(
+    env: &dyn Environment,
     root: &Path,
     wall_ms: u64,
     source: &str,
@@ -575,19 +631,27 @@ fn run_clippy_builtin(
         "--all-targets".into(),
         "--message-format=json".into(),
     ];
-    let (lines, cap) =
-        exec::run_argv_capture_lines("cargo", &args, root, wall_ms, READ_LINTS_MAX_STREAM_BYTES)?;
-    let diags = parsers::parse_cargo_compiler_messages(&lines, source);
+    let (lines, cap) = exec::run_argv_capture_lines(
+        env,
+        "cargo",
+        &args,
+        root,
+        wall_ms,
+        READ_LINTS_MAX_STREAM_BYTES,
+    )?;
+    let diags = parsers::parse_cargo_compiler_messages(&lines, root, source);
     Ok((diags, cap))
 }
 
 fn run_go_builtin(
+    env: &dyn Environment,
     root: &Path,
     wall_ms: u64,
     source: &str,
 ) -> Result<(Vec<Value>, exec::CapturedOutput)> {
     let args = vec!["run".into(), "--out-format=json".into(), "./...".into()];
     let (lines, cap) = exec::run_argv_capture_lines(
+        env,
         "golangci-lint",
         &args,
         root,
@@ -606,32 +670,32 @@ fn run_go_builtin(
     Ok((diags, cap))
 }
 
-fn maven_program(root: &Path) -> String {
+fn maven_program(env: &dyn Environment, root: &Path) -> String {
     #[cfg(windows)]
     {
-        if root.join("mvnw.cmd").is_file() {
+        if detect::env_is_file(env, &root.join("mvnw.cmd")) {
             return "mvnw.cmd".to_string();
         }
     }
     #[cfg(not(windows))]
     {
-        if root.join("mvnw").is_file() {
+        if detect::env_is_file(env, &root.join("mvnw")) {
             return "./mvnw".to_string();
         }
     }
     "mvn".to_string()
 }
 
-fn gradle_program(root: &Path) -> String {
+fn gradle_program(env: &dyn Environment, root: &Path) -> String {
     #[cfg(windows)]
     {
-        if root.join("gradlew.bat").is_file() {
+        if detect::env_is_file(env, &root.join("gradlew.bat")) {
             return "gradlew.bat".to_string();
         }
     }
     #[cfg(not(windows))]
     {
-        if root.join("gradlew").is_file() {
+        if detect::env_is_file(env, &root.join("gradlew")) {
             return "./gradlew".to_string();
         }
     }
@@ -646,19 +710,26 @@ fn combine_process_output(cap: &exec::CapturedOutput) -> String {
 }
 
 fn run_java_maven_builtin(
+    env: &dyn Environment,
     root: &Path,
     wall_ms: u64,
     source: &str,
 ) -> Result<(Vec<Value>, exec::CapturedOutput)> {
-    let prog = maven_program(root);
+    let prog = maven_program(env, root);
     let args = vec![
         "--batch-mode".into(),
         "-q".into(),
         "-DskipTests".into(),
         "compile".into(),
     ];
-    let (_lines, cap) =
-        exec::run_argv_capture_lines(&prog, &args, root, wall_ms, READ_LINTS_MAX_STREAM_BYTES)?;
+    let (_lines, cap) = exec::run_argv_capture_lines(
+        env,
+        &prog,
+        &args,
+        root,
+        wall_ms,
+        READ_LINTS_MAX_STREAM_BYTES,
+    )?;
     let combined = combine_process_output(&cap);
     let mut diags = parsers::parse_java_compile_output(&combined, source);
     if diags.is_empty() && (cap.exit_code != Some(0) || cap.timed_out) {
@@ -673,14 +744,21 @@ fn run_java_maven_builtin(
 }
 
 fn run_java_gradle_builtin(
+    env: &dyn Environment,
     root: &Path,
     wall_ms: u64,
     source: &str,
 ) -> Result<(Vec<Value>, exec::CapturedOutput)> {
-    let prog = gradle_program(root);
+    let prog = gradle_program(env, root);
     let args = vec!["compileJava".into(), "--console=plain".into()];
-    let (_lines, cap) =
-        exec::run_argv_capture_lines(&prog, &args, root, wall_ms, READ_LINTS_MAX_STREAM_BYTES)?;
+    let (_lines, cap) = exec::run_argv_capture_lines(
+        env,
+        &prog,
+        &args,
+        root,
+        wall_ms,
+        READ_LINTS_MAX_STREAM_BYTES,
+    )?;
     let combined = combine_process_output(&cap);
     let mut diags = parsers::parse_java_compile_output(&combined, source);
     if diags.is_empty() && (cap.exit_code != Some(0) || cap.timed_out) {
@@ -694,17 +772,16 @@ fn run_java_gradle_builtin(
     Ok((diags, cap))
 }
 
-fn dotnet_target_arg(root: &Path) -> Option<String> {
+fn dotnet_target_arg(env: &dyn Environment, root: &Path) -> Option<String> {
     let mut slns: Vec<String> = Vec::new();
     let mut csprojs: Vec<String> = Vec::new();
-    let rd = root.read_dir().ok()?;
-    for e in rd.flatten() {
-        let p = e.path();
-        let (Some(ext), Some(fname)) = (p.extension().and_then(|x| x.to_str()), p.file_name())
-        else {
+    let entries = env.list_dir(root).ok()?;
+    for e in entries {
+        let p = Path::new(&e.name);
+        let Some(ext) = p.extension().and_then(|x| x.to_str()) else {
             continue;
         };
-        let name = fname.to_string_lossy().into_owned();
+        let name = e.name.clone();
         if ext.eq_ignore_ascii_case("sln") {
             slns.push(name);
         } else if ext.eq_ignore_ascii_case("csproj") {
@@ -719,16 +796,23 @@ fn dotnet_target_arg(root: &Path) -> Option<String> {
 }
 
 fn run_dotnet_builtin(
+    env: &dyn Environment,
     root: &Path,
     wall_ms: u64,
     source: &str,
 ) -> Result<(Vec<Value>, exec::CapturedOutput)> {
-    let Some(target) = dotnet_target_arg(root) else {
+    let Some(target) = dotnet_target_arg(env, root) else {
         return Err(anyhow!("未在仓库根目录找到 .sln 或 .csproj"));
     };
     let args = vec!["build".into(), target, "-v:q".into(), "--nologo".into()];
-    let (_lines, cap) =
-        exec::run_argv_capture_lines("dotnet", &args, root, wall_ms, READ_LINTS_MAX_STREAM_BYTES)?;
+    let (_lines, cap) = exec::run_argv_capture_lines(
+        env,
+        "dotnet",
+        &args,
+        root,
+        wall_ms,
+        READ_LINTS_MAX_STREAM_BYTES,
+    )?;
     let combined = combine_process_output(&cap);
     let mut diags = parsers::parse_dotnet_build_log(&combined, source);
     if diags.is_empty() && (cap.exit_code != Some(0) || cap.timed_out) {
@@ -743,6 +827,7 @@ fn run_dotnet_builtin(
 }
 
 fn run_phpstan_builtin(
+    env: &dyn Environment,
     root: &Path,
     wall_ms: u64,
     source: &str,
@@ -756,6 +841,7 @@ fn run_phpstan_builtin(
         ".".into(),
     ];
     let (_lines, cap) = exec::run_argv_capture_lines(
+        env,
         "composer",
         &args,
         root,
@@ -776,11 +862,12 @@ fn run_phpstan_builtin(
 }
 
 fn run_rubocop_builtin(
+    env: &dyn Environment,
     root: &Path,
     wall_ms: u64,
     source: &str,
 ) -> Result<(Vec<Value>, exec::CapturedOutput)> {
-    let (prog, args): (&str, Vec<String>) = if root.join("Gemfile").is_file() {
+    let (prog, args): (&str, Vec<String>) = if detect::env_is_file(env, &root.join("Gemfile")) {
         (
             "bundle",
             vec![
@@ -797,8 +884,14 @@ fn run_rubocop_builtin(
             vec!["--format".into(), "json".into(), ".".into()],
         )
     };
-    let (_lines, cap) =
-        exec::run_argv_capture_lines(prog, &args, root, wall_ms, READ_LINTS_MAX_STREAM_BYTES)?;
+    let (_lines, cap) = exec::run_argv_capture_lines(
+        env,
+        prog,
+        &args,
+        root,
+        wall_ms,
+        READ_LINTS_MAX_STREAM_BYTES,
+    )?;
     let stdout = String::from_utf8_lossy(&cap.stdout);
     let mut diags = parsers::parse_rubocop_json(&stdout, root, source).unwrap_or_default();
     if diags.is_empty() && (cap.exit_code != Some(0) || cap.timed_out) {
@@ -813,13 +906,20 @@ fn run_rubocop_builtin(
 }
 
 fn run_swift_pm_builtin(
+    env: &dyn Environment,
     root: &Path,
     wall_ms: u64,
     source: &str,
 ) -> Result<(Vec<Value>, exec::CapturedOutput)> {
     let args = vec!["build".into()];
-    let (_lines, cap) =
-        exec::run_argv_capture_lines("swift", &args, root, wall_ms, READ_LINTS_MAX_STREAM_BYTES)?;
+    let (_lines, cap) = exec::run_argv_capture_lines(
+        env,
+        "swift",
+        &args,
+        root,
+        wall_ms,
+        READ_LINTS_MAX_STREAM_BYTES,
+    )?;
     let combined = combine_process_output(&cap);
     let mut diags = parsers::parse_swift_build_log(&combined, source);
     if diags.is_empty() && (cap.exit_code != Some(0) || cap.timed_out) {
@@ -834,13 +934,20 @@ fn run_swift_pm_builtin(
 }
 
 fn run_dart_analyze_builtin(
+    env: &dyn Environment,
     root: &Path,
     wall_ms: u64,
     source: &str,
 ) -> Result<(Vec<Value>, exec::CapturedOutput)> {
     let args = vec!["analyze".into(), "--format=json".into()];
-    let (_lines, cap) =
-        exec::run_argv_capture_lines("dart", &args, root, wall_ms, READ_LINTS_MAX_STREAM_BYTES)?;
+    let (_lines, cap) = exec::run_argv_capture_lines(
+        env,
+        "dart",
+        &args,
+        root,
+        wall_ms,
+        READ_LINTS_MAX_STREAM_BYTES,
+    )?;
     let stdout = String::from_utf8_lossy(&cap.stdout);
     let mut diags = parsers::parse_dart_analyze_json(&stdout, source).unwrap_or_default();
     if diags.is_empty() && (cap.exit_code != Some(0) || cap.timed_out) {
@@ -855,6 +962,7 @@ fn run_dart_analyze_builtin(
 }
 
 fn run_config_entry(
+    env: &dyn Environment,
     root: &Path,
     entry: &LintCommandEntry,
     wall_ms: u64,
@@ -862,7 +970,13 @@ fn run_config_entry(
     validate_parser(entry.parser.trim())?;
     let parser = entry.parser.trim();
     let source = format!("read_lints:config:{parser}");
-    let cap = exec::run_shell_capture(root, &entry.shell, wall_ms, READ_LINTS_MAX_STREAM_BYTES)?;
+    let cap = exec::run_shell_capture(
+        env,
+        root,
+        &entry.shell,
+        wall_ms,
+        READ_LINTS_MAX_STREAM_BYTES,
+    )?;
     let stdout = String::from_utf8_lossy(&cap.stdout).into_owned();
     let lines: Vec<String> = stdout.lines().map(|s| s.to_string()).collect();
     let diags = match parser {
@@ -890,7 +1004,7 @@ fn run_config_entry(
                 &source,
             )
         }),
-        "cargo-json-lines" => parsers::parse_cargo_compiler_messages(&lines, &source),
+        "cargo-json-lines" => parsers::parse_cargo_compiler_messages(&lines, root, &source),
         "maven-log" => {
             let mut combined = stdout.clone();
             combined.push('\n');
@@ -918,12 +1032,50 @@ fn run_config_entry(
     Ok((meta, diags))
 }
 
-fn run_read_lints(args: Value) -> Result<String> {
-    let root = resolve_tool_workspace_root()?;
+/// 在 worker 线程里执行一个 lint 计划。
+///
+/// 环境随闭包**显式传入**（`Arc<dyn Environment>`）：`std::thread::scope` 起来的
+/// 是全新线程，线程局部绑定跟不过去。旧代码在这里用 `EnvironmentGuard::enter`
+/// 重放环境、并靠 `effective_env()` 兜底——沙箱部署下兜底拿到的是 `DeniedEnv`，
+/// lint 一条都跑不起来。现在环境只有这一个来源，没有兜底。
+fn run_plan_in_env(
+    env: Arc<dyn Environment>,
+    plan: RunPlan,
+    root: &Path,
+    filters: &[PathBuf],
+    slice: u64,
+) -> (Value, Vec<Value>) {
+    let env = env.as_ref();
+    match plan {
+        RunPlan::Builtin(b) => run_builtin(env, b, root, root, filters, slice),
+        RunPlan::BuiltinInDir { stack, dir } => run_builtin(env, stack, root, &dir, filters, slice),
+        RunPlan::Config(c) => match run_config_entry(env, root, &c, slice) {
+            Ok((meta, diags)) => (meta, diags),
+            Err(e) => {
+                warn!("read_lints: config command failed: {e}");
+                (
+                    json!({
+                        "engine": "pointer-lint-config",
+                        "shell": c.shell,
+                        "skipped": true,
+                        "reason": e.to_string(),
+                    }),
+                    Vec::new(),
+                )
+            }
+        },
+    }
+}
+
+fn run_read_lints(ctx: &SessionCtx, args: Value) -> Result<String> {
+    // 会话上下文由工具分发点（`ToolRegistry::invoke`）构造一次并传进来：
+    // `ctx.io()` 就是这次调用唯一的执行环境，不再查线程绑定，也不按部署档位回落。
+    let env = ctx.io();
+    let root = resolve_tool_workspace_root(ctx)?;
     let mode = parse_stack_mode(&args);
     let wall_total = wall_ms_from_args(&args);
-    let filters = parse_paths_filter(&root, &args)?;
-    let plans = build_run_plan(&root, mode, &filters);
+    let filters = parse_paths_filter(ctx, &root, &args)?;
+    let plans = build_run_plan(env, &root, mode, &filters)?;
     if plans.is_empty() {
         let hint = match mode {
             StackMode::ConfigOnly => "Add `.pointer/lint.toml` with [[commands]] or use stack \"auto\".",
@@ -961,39 +1113,17 @@ fn run_read_lints(args: Value) -> Result<String> {
     if plans.len() > 1 {
         let root = root.clone();
         let filters = filters.clone();
+        // worker 线程拿 `Arc<dyn Environment>`：环境显式传入，不靠线程局部重放。
+        let env_arc = ctx.io_arc();
         let plan_out: Vec<(Value, Vec<Value>)> = std::thread::scope(|scope| {
             plans
                 .into_iter()
                 .map(|plan| {
                     let root = root.clone();
                     let filters = filters.clone();
+                    let env = env_arc.clone();
                     scope
-                        .spawn(move || match plan {
-                            RunPlan::Builtin(b) => {
-                                let (meta, diags) = run_builtin(b, &root, &root, &filters, slice);
-                                (meta, diags)
-                            }
-                            RunPlan::BuiltinInDir { stack, dir } => {
-                                let (meta, diags) =
-                                    run_builtin(stack, &root, &dir, &filters, slice);
-                                (meta, diags)
-                            }
-                            RunPlan::Config(c) => match run_config_entry(&root, &c, slice) {
-                                Ok((meta, diags)) => (meta, diags),
-                                Err(e) => {
-                                    warn!("read_lints: config command failed: {e}");
-                                    (
-                                        json!({
-                                            "engine": "pointer-lint-config",
-                                            "shell": c.shell,
-                                            "skipped": true,
-                                            "reason": e.to_string(),
-                                        }),
-                                        Vec::new(),
-                                    )
-                                }
-                            },
-                        })
+                        .spawn(move || run_plan_in_env(env, plan, &root, &filters, slice))
                         .join()
                         .expect("read_lints worker")
                 })
@@ -1004,7 +1134,7 @@ fn run_read_lints(args: Value) -> Result<String> {
                 truncated = true;
                 break;
             }
-            push_filtered_batch(&root, &filters, diags, &mut diagnostics, &mut truncated);
+            push_filtered_batch(env, &root, &filters, diags, &mut diagnostics, &mut truncated);
             runs.push(meta);
         }
     } else {
@@ -1015,18 +1145,33 @@ fn run_read_lints(args: Value) -> Result<String> {
             }
             match plan {
                 RunPlan::Builtin(b) => {
-                    let (meta, diags) = run_builtin(b, &root, &root, &filters, slice);
-                    push_filtered_batch(&root, &filters, diags, &mut diagnostics, &mut truncated);
+                    let (meta, diags) = run_builtin(env, b, &root, &root, &filters, slice);
+                    push_filtered_batch(
+                        env,
+                        &root,
+                        &filters,
+                        diags,
+                        &mut diagnostics,
+                        &mut truncated,
+                    );
                     runs.push(meta);
                 }
                 RunPlan::BuiltinInDir { stack, dir } => {
-                    let (meta, diags) = run_builtin(stack, &root, &dir, &filters, slice);
-                    push_filtered_batch(&root, &filters, diags, &mut diagnostics, &mut truncated);
+                    let (meta, diags) = run_builtin(env, stack, &root, &dir, &filters, slice);
+                    push_filtered_batch(
+                        env,
+                        &root,
+                        &filters,
+                        diags,
+                        &mut diagnostics,
+                        &mut truncated,
+                    );
                     runs.push(meta);
                 }
-                RunPlan::Config(c) => match run_config_entry(&root, &c, slice) {
+                RunPlan::Config(c) => match run_config_entry(env, &root, &c, slice) {
                     Ok((meta, diags)) => {
                         push_filtered_batch(
+                            env,
                             &root,
                             &filters,
                             diags,
@@ -1071,7 +1216,7 @@ fn run_read_lints(args: Value) -> Result<String> {
 pub fn register_all(reg: &ToolRegistry) {
     const DOC_SOURCE: &str = "agents/coder/prompts/read_lints.md";
     let doc = include_str!("../prompts/read_lints.md").trim();
-    let h: ToolHandler = Arc::new(run_read_lints);
+    let h: ToolHandler = Arc::new(|ctx, args| run_read_lints(ctx, args));
     reg.register(ToolEntry::new(
         "read_lints",
         DOC_SOURCE,
@@ -1155,7 +1300,8 @@ mod tests {
         let vue = pkg.join("src/App.vue");
         fs::write(&vue, "<template></template>\n").unwrap();
         let filters = vec![vue.canonicalize().unwrap()];
-        let roots = detect::eslint_project_roots_from_filters(ws.path(), &filters);
+        let roots =
+            detect::eslint_project_roots_from_filters(crate::env::host_env().as_ref(), ws.path(), &filters);
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0], pkg.canonicalize().unwrap());
     }
@@ -1177,7 +1323,8 @@ mod tests {
         fs::write(&a, "").unwrap();
         fs::write(&b, "").unwrap();
         let filters = vec![a.canonicalize().unwrap(), b.canonicalize().unwrap()];
-        let roots = detect::eslint_project_roots_from_filters(ws.path(), &filters);
+        let roots =
+            detect::eslint_project_roots_from_filters(crate::env::host_env().as_ref(), ws.path(), &filters);
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0], pkg.canonicalize().unwrap());
     }
@@ -1196,7 +1343,8 @@ mod tests {
         let vue = pkg.join("src/App.vue");
         fs::write(&vue, "<template></template>\n").unwrap();
         let filters = vec![vue.canonicalize().unwrap()];
-        let roots = detect::oxlint_project_roots_from_filters(ws.path(), &filters);
+        let roots =
+            detect::oxlint_project_roots_from_filters(crate::env::host_env().as_ref(), ws.path(), &filters);
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0], pkg.canonicalize().unwrap());
     }
@@ -1230,12 +1378,35 @@ mod tests {
             r#"{{"reason":"compiler-message","message":{}}}"#,
             serde_json::to_string(&msg).unwrap()
         )];
-        let ds = parsers::parse_cargo_compiler_messages(&lines, "cargo-clippy");
+        let ds = parsers::parse_cargo_compiler_messages(
+            &lines,
+            std::path::Path::new("/tmp/proj"),
+            "cargo-clippy",
+        );
         let d = &ds[0];
         assert_eq!(d["severity"], "warning");
         assert_eq!(d["line"], 3);
         assert_eq!(d["column"], 9);
         assert_eq!(d["code"], "unused_variables");
+    }
+
+    /// 回归：cargo 的 `spans[].file_name` 是相对 linter cwd 的路径。
+    /// 不拼成绝对路径 → `push_filtered_batch` 判为工作区外丢弃 → 告警被误报成 clean。
+    #[test]
+    fn cargo_relative_span_path_is_resolved_against_linter_cwd() {
+        let msg: serde_json::Value = serde_json::from_str(
+            r#"{"message":"unused import: `std::collections::HashMap`","code":{"code":"unused_imports"},"level":"warning","spans":[{"file_name":"src/lib.rs","line_start":1,"column_start":1,"is_primary":true}],"rendered":"warning: unused import\n"}"#,
+        )
+        .unwrap();
+        let lines = vec![format!(
+            r#"{{"reason":"compiler-message","message":{}}}"#,
+            serde_json::to_string(&msg).unwrap()
+        )];
+        let cwd = std::path::Path::new("/tmp/some-workspace");
+        let ds = parsers::parse_cargo_compiler_messages(&lines, cwd, "cargo-clippy");
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0]["path"], "/tmp/some-workspace/src/lib.rs");
+        assert_eq!(ds[0]["severity"], "warning");
     }
 
     #[test]

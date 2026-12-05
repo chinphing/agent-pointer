@@ -10,6 +10,7 @@ import { createProject } from '../../lib/api'
 import { applyProjectCreationResult, projectNameFromWorkspaceRoot } from '../../lib/projectCreation'
 import WindowDragRegion from '../layout/WindowDragRegion.vue'
 import SkillDirectoryPicker from '../skills/SkillDirectoryPicker.vue'
+import WorkspaceChooserDialog from '../workspace/WorkspaceChooserDialog.vue'
 
 const { t } = useI18n()
 const brandName = resolveBrandName()
@@ -193,8 +194,13 @@ async function onSkillDirectorySelect(dir: { name: string; path: string }) {
   }
 }
 
+const workspaceChooserOpen = ref(false)
+
 async function pickWorkspaceFolder() {
-  if (!isTauriRuntime()) return
+  if (!isTauriRuntime()) {
+    workspaceChooserOpen.value = true
+    return
+  }
   const conv = chat.current || chat.newConversation()
   try {
     const { open } = await import('@tauri-apps/plugin-dialog')
@@ -211,6 +217,13 @@ async function pickWorkspaceFolder() {
     console.error('[chat-topbar] pick workspace folder failed', e)
     chat.showUiToast(t('chat.dirPickFailed'), 'error')
   }
+}
+
+async function onWorkspaceChooserSelect(path: string) {
+  workspaceChooserOpen.value = false
+  const trimmed = path.trim()
+  if (!trimmed) return
+  await createOrSelectWorkspaceProject(trimmed)
 }
 
 const workspaceComposing = ref(false)
@@ -336,7 +349,6 @@ onUnmounted(() => {
             :class="projectDropdownDirection === 'down' ? 'order-0 border-b border-border' : 'order-last border-t border-border'"
           >
             <button
-              v-if="isTauriRuntime()"
               type="button"
               class="composer-dropdown-item composer-dropdown-item--compact cursor-pointer"
               :disabled="projectCreationPending || projectLocked"
@@ -348,7 +360,7 @@ onUnmounted(() => {
               </span>
             </button>
             <input
-              v-else
+              v-if="!isTauriRuntime()"
               ref="workspaceInputRef"
               :value="chat.current?.workspaceRoot ?? ''"
               type="text"
@@ -414,6 +426,12 @@ onUnmounted(() => {
     <div class="ml-auto hidden md:flex shrink-0 items-center">
       <slot name="actions" />
     </div>
+    <WorkspaceChooserDialog
+      :open="workspaceChooserOpen"
+      :conversation-id="chat.current?.id"
+      @close="workspaceChooserOpen = false"
+      @select="onWorkspaceChooserSelect"
+    />
   </WindowDragRegion>
 </template>
 

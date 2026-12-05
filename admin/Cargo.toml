@@ -38,11 +38,14 @@ tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "fs", "time"] }
 pointer-contract = { path = "../crates/pointer-contract" }
 # 只影响 admin；客户端与 server 仍用 rusqlite 的 conversations.db，互不干扰。
-sqlx = { version = "0.8", default-features = false, features = [
+# mysql-rsa：明文（非 TLS）MySQL 连接的 caching_sha2_password 需要 RSA 加密口令，
+# 0.9 起该能力改由可选特性提供，这里显式打开以保持原有连接能力。
+sqlx = { version = "0.9", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls-ring",
     "sqlite",
     "postgres",
     "mysql",
+    "mysql-rsa",
     "any",
 ] }

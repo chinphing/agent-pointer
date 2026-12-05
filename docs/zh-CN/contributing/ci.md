@@ -93,7 +93,7 @@ npm run docs:build          # 仓库根执行 → npm --prefix docs-site run bui
 | Runner | 客户端额外参数 | 产物 |
 |--------|----------|------|
 | `windows-latest` | — | 客户端 MSI / NSIS，server zip |
-| `macos-latest` | `--target universal-apple-darwin` | Universal macOS 客户端，server zip |
+| `macos-latest` | `--target universal-apple-darwin`，另打 `--target aarch64-apple-darwin` | Universal + 纯 aarch64 macOS 客户端，server zip |
 | `ubuntu-24.04` | — | 客户端 deb + AppImage，server zip + deb |
 
 步骤：checkout → Node 20 → Rust stable（macOS 加两个 target）→（Linux 装系统依赖）→ **`npm install`** → `npm run icons` → 按上面四份依次 `npm run tauri:build` / `npm run server:build` → 重命名后上传 **Draft** Release。

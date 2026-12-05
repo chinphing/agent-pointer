@@ -4,17 +4,28 @@ import {
   resolveEagerPreviewUrl,
   shouldEagerLoadPreview
 } from '../lib/chatAttachmentLoad'
-import { prefetchAttachmentAbsPaths, resolveAttachmentAbsPath } from '../lib/attachmentLocalPath'
+import { prefetchAttachmentAbsPaths, isLocalAbsPath, resolveAttachmentAbsPath } from '../lib/attachmentLocalPath'
 import { isUsableAttachmentPreviewUrl } from '../lib/attachmentSupport'
 import { downloadAttachment } from '../lib/openAttachment'
 import { revealInFinder } from '../lib/api'
+import { writeClipboardText } from '../lib/clipboardText'
 
 export function useChatAttachmentDisplay(
-  attachmentsSource: WatchSource<RenderableAttachment[]>
+  attachmentsSource: WatchSource<RenderableAttachment[]>,
+  /**
+   * 当前会话 id（沙箱档位下 mediaRef 是环境内路径，预览 / 下载要按会话解析）。
+   * 缺省 / 空值时服务端按宿主读，行为与以前一致。
+   */
+  conversationIdSource?: () => string | null | undefined
 ) {
   const loadedPreviews = ref<Record<string, string>>({})
   const resolvedAbsPaths = ref<Record<string, string>>({})
   const previewInflight = new Set<string>()
+
+  function currentConversationId(): string | null {
+    const id = conversationIdSource?.()?.trim() ?? ''
+    return id || null
+  }
 
   async function ensureMediaPreview(att: RenderableAttachment) {
     if (loadedPreviews.value[att.id] || previewInflight.has(att.id)) return
@@ -29,7 +40,7 @@ export function useChatAttachmentDisplay(
 
     previewInflight.add(att.id)
     try {
-      const url = await resolveEagerPreviewUrl(att)
+      const url = await resolveEagerPreviewUrl(att, currentConversationId())
       if (url) {
         loadedPreviews.value = { ...loadedPreviews.value, [att.id]: url }
       }
@@ -45,26 +56,31 @@ export function useChatAttachmentDisplay(
     return loadedPreviews.value[att.id] ?? null
   }
 
+  /**
+   * 本机绝对路径（容器档位的 guest 坐标不算）。
+   *
+   * 菜单里的「复制路径 / 在访达中显示」只看它：没有本机路径时这些项一开始就不出现，
+   * 不会出现「点了才报错」。
+   */
   function filePath(att: RenderableAttachment): string | undefined {
-    return resolvedAbsPaths.value[att.id] ?? att.localAbsPath
+    const path = resolvedAbsPaths.value[att.id] ?? att.localAbsPath
+    if (!path || !isLocalAbsPath(path)) return undefined
+    return path
   }
 
   async function onDownloadAttachment(att: RenderableAttachment) {
     try {
-      await downloadAttachment(att, mediaSrc(att))
+      await downloadAttachment(att, mediaSrc(att), currentConversationId())
     } catch (e) {
       console.warn('download attachment failed', e)
     }
   }
 
-  async function copyFilePath(att: RenderableAttachment) {
+  async function copyFilePath(att: RenderableAttachment): Promise<boolean> {
     const path = filePath(att) ?? (await resolveAttachmentAbsPath(att))
-    if (!path) return
-    try {
-      await navigator.clipboard.writeText(path)
-    } catch (e) {
-      console.warn('copy file path failed', e)
-    }
+    if (!path) return false
+    // 这里没有 UI：失败必须由调用方提示，静默会让用户以为已经复制了。
+    return writeClipboardText(path)
   }
 
   async function onRevealInFinder(att: RenderableAttachment) {

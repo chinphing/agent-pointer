@@ -75,7 +75,7 @@ general has no Composer workspace picker. Before delegating to **coder**, ask th
 | Gives a path | **`workspaceRoot`** = that absolute path (**required**) | Validates that the directory exists and uses it as coder's workspace |
 | No project path given | **`workspaceRoot`** = the current session workspace (**required**, cannot be omitted) | Uses the directory already selected in the Composer, or the default sandbox (see [workspace-root.md](../../zh-CN/developer/workspace-root.md)) |
 
-At runtime this is synced to the frontend's `conversation.workspaceRoot` via the **`workspace_updated`** stream event (a temporary directory triggers a toast). When the sub-agent finishes it is emitted again to **restore the parent agent's workspace** (the backend thread-local is restored by `AgentWorkspaceGuard`). Implementation: `workspace_delegation.rs`, `run_subagent_delegation.rs`.
+At runtime this is synced to the frontend's `conversation.workspaceRoot` via the **`workspace_updated`** stream event (a temporary directory triggers a toast). When the sub-agent finishes it is emitted again to **restore the parent agent's workspace** (the backend carries it in the sub-agent's own turn snapshot via `session_snapshot::run_scoped`, which pops on exit). Implementation: `workspace_delegation.rs`, `run_subagent_delegation.rs`.
 
 ## Behavior summary
 

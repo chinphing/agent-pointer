@@ -413,6 +413,19 @@ const toastClass = computed(() => {
           />
           <ConversationNav />
         </div>
+        <!--
+          Live-turn status line (host retrying a failed environment binding).
+          `run_status` arrives before `message_start`, so no assistant row exists
+          yet to host it; a strip above the composer stays visible at any scroll.
+        -->
+        <div
+          v-if="chat.generating && chat.runStatusText"
+          class="chat-column w-full shrink-0 px-3 pb-1 text-[13px] text-muted"
+          role="status"
+          aria-live="polite"
+        >
+          {{ chat.runStatusText }}
+        </div>
       </div>
     </div>
     <Composer v-if="showFooterComposer" />

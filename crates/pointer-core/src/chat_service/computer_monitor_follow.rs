@@ -9,7 +9,7 @@ use crate::models::{ModelSettings, StreamEvent};
 use serde_json::Value;
 
 fn computer_agent_show_monitor_picker(state: &AppState) -> bool {
-    let Some(exec) = state.agents.get("computer") else {
+    let Some(exec) = state.agents().get("computer") else {
         return false;
     };
     crate::agents::agent_ui::resolve_agent_ui(&exec.def()).show_computer_monitor_picker
@@ -43,6 +43,15 @@ pub fn ensure_primary_monitor_when_auto(
     {
         return Ok(());
     }
+    // 桌面由执行环境提供时只有一块虚拟屏，采集编号由 `capture_screen` 固定，
+    // 「选主屏」没有意义；宿主 `xcap` 枚举还会在没有显示服务器的服务端上失败。
+    if crate::agents::computer::control::sandbox_env_for(conversation_id).is_some() {
+        log::info!(
+            "computer_monitor_pick: container desktop has a single display, auto-switch skipped \
+             conversation_id={conversation_id}"
+        );
+        return Ok(());
+    }
     let id = screen::primary_monitor_id()?;
     state
         .computer_state
@@ -74,7 +83,21 @@ pub fn maybe_auto_switch_capture_monitor_after_tool(
         return;
     }
 
-    let new_id = tool_app_access::resolve_monitor_for_tool(tool_id, args);
+    // 桌面由执行环境提供（容器 / 远程沙箱）时，采集编号是 `capture_screen` 固定写死的
+    // `container:desktop`，只有一块虚拟屏，没有可切的目标。更要紧的是宿主那套解析
+    // （`NSWorkspace` / `CGDisplayBounds`）是同步 hop 到 AppKit 主线程：服务端进程没有
+    // 主循环，`exec_sync` 永远不返回，整个回合卡死在这里。这条路径必须走不到宿主。
+    let desktop_from_env =
+        crate::agents::computer::control::sandbox_env_for(conversation_id).is_some();
+    if desktop_from_env {
+        log::info!(
+            "auto monitor switch: container desktop has a single display, nothing to follow \
+             conversation_id={conversation_id} tool={tool_id}"
+        );
+        return;
+    }
+
+    let new_id = tool_app_access::resolve_monitor_for_tool(tool_id, args, false);
 
     let Some(new_id) = new_id else {
         log::warn!(
@@ -107,7 +130,7 @@ fn computer_monitor_picker_enabled(state: &AppState, settings: &ModelSettings) -
     if !settings.computer_show_monitor_picker {
         return false;
     }
-    let Some(exec) = state.agents.get("computer") else {
+    let Some(exec) = state.agents().get("computer") else {
         return false;
     };
     let def = exec.def();

@@ -1,15 +1,12 @@
 //! Persist user message attachments before the LLM round (no auto understanding).
 
 use crate::media::filename::normalize_inbound_filename;
-use crate::media::oss::{resolve_media_oss_config, upload_composer_video_bytes};
 use crate::media::store::{
     read_media_bytes, save_attachment_bytes, short_attachment_id_from_sandbox_rel,
 };
-use crate::media::COMPOSER_VIDEO_ADVISORY_BYTES;
 use crate::models::{ChatMessage, MediaAttachment, ModelSettings, Role};
 use anyhow::{Context, Result};
 use base64::Engine;
-use std::sync::Arc;
 
 pub const INLINE_IMAGE_MAX_BYTES: usize = 1024 * 1024;
 pub const HARD_IMAGE_MAX_BYTES: usize = 6 * 1024 * 1024;
@@ -80,103 +77,18 @@ fn attachment_has_remote_url(att: &MediaAttachment) -> bool {
         .is_some()
 }
 
-/// Upload inbound / IM video to OSS (same path as Composer) when configured.
-async fn try_upload_inbound_video_to_oss(
-    settings: &ModelSettings,
-    conversation_id: &str,
-    att: &mut MediaAttachment,
-) -> Result<bool> {
-    if att.kind != "video" || attachment_has_remote_url(att) {
-        return Ok(attachment_has_remote_url(att));
-    }
-    if resolve_media_oss_config(&settings.media_oss).is_none() {
-        log::info!(
-            "media: inbound video {} skipped OSS (not configured)",
-            att.file_name
-        );
-        return Ok(false);
-    }
-    let bytes = load_attachment_bytes(att)?;
-    let compress = bytes.len() > COMPOSER_VIDEO_ADVISORY_BYTES;
-    if compress {
-        log::info!(
-            "media: inbound video {} ({:.1} MB) exceeds {:.0} MB — auto-compressing before OSS (IM inbound)",
-            att.file_name,
-            bytes.len() as f64 / (1024.0 * 1024.0),
-            COMPOSER_VIDEO_ADVISORY_BYTES as f64 / (1024.0 * 1024.0),
-        );
-    }
-    let mime = {
-        let m = att.mime_type.trim();
-        if m.is_empty() {
-            "video/mp4"
-        } else {
-            m
-        }
-    };
-    let on_progress = Arc::new(|_: u64, _: u64| {});
-    match upload_composer_video_bytes(
-        &settings.media_oss,
-        &att.id,
-        &bytes,
-        &att.file_name,
-        mime,
-        compress,
-        Some(conversation_id),
-        0,
-        on_progress,
-    )
-    .await
-    {
-        Ok(result) => {
-            att.remote_url = Some(result.remote_url);
-            att.oss_object_key = Some(result.object_key);
-            if att
-                .storage_rel_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none()
-            {
-                att.storage_rel_path = result.storage_rel_path;
-            }
-            if let Some(short_id) = att
-                .storage_rel_path
-                .as_deref()
-                .and_then(short_attachment_id_from_sandbox_rel)
-            {
-                att.id = short_id;
-            }
-            att.content_base64 = None;
-            att.size_bytes = bytes.len() as u64;
-            att.file_name = normalize_inbound_filename(&att.file_name);
-            log::info!(
-                "media: inbound video {} uploaded to OSS (attachment={})",
-                att.file_name,
-                att.id
-            );
-            Ok(true)
-        }
-        Err(e) => {
-            log::warn!(
-                "media: inbound video {} OSS upload failed, keeping local copy: {e:#}",
-                att.file_name
-            );
-            Ok(false)
-        }
-    }
-}
-
 /// Persist wire attachments and write `MEDIA:…?attachmentId=` into user `content`
 /// so model I/O matches persisted text (no separate API attachment manifest).
 pub async fn apply_media_to_history(
     history: &mut [ChatMessage],
-    settings: &ModelSettings,
+    _settings: &ModelSettings,
     _run_id: &str,
     conversation_id: &str,
     _api_key: &str,
     _cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
+    // `local_abs_path` 是**宿主**位置（服务端拿它读字节）：存在性问宿主环境。
+    let io = crate::env::process_io();
     for msg in history.iter_mut() {
         if !matches!(msg.role, Role::User) {
             continue;
@@ -189,11 +101,6 @@ pub async fn apply_media_to_history(
         }
 
         for att in attachments.iter_mut() {
-            if att.kind == "video" && !attachment_has_remote_url(att) {
-                if try_upload_inbound_video_to_oss(settings, conversation_id, att).await? {
-                    continue;
-                }
-            }
             let is_oss_video = att.kind == "video" && attachment_has_remote_url(att);
             if is_oss_video {
                 att.content_base64 = None;
@@ -203,8 +110,9 @@ pub async fn apply_media_to_history(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    match crate::media::store::media_abs_path(rel) {
-                        Ok(path) if path.is_file() => {
+                    // 该附件属于本条消息（rel 自带会话段），不读线程身份。
+                    match crate::media::store::media_abs_path_unscoped(rel) {
+                        Ok(path) if crate::media::store::is_file_in(io.as_ref(), &path) => {
                             att.local_abs_path = Some(path.display().to_string());
                         }
                         Ok(path) => {
@@ -240,15 +148,22 @@ pub async fn apply_media_to_history(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if let Ok(path) = crate::media::store::media_abs_path(rel) {
-                    if path.is_file() {
+                // Host location for server IO. The model marker is built from
+                // the storage key and the current session root, not this path.
+                if let Ok(path) = crate::media::store::media_abs_path_unscoped(rel) {
+                    if crate::media::store::is_file_in(io.as_ref(), &path) {
                         att.local_abs_path = Some(path.display().to_string());
                     }
                 }
             }
         }
 
-        msg.content = crate::media::ensure_user_content_media_markers(&msg.content, &attachments);
+        let env = crate::env::session_env::env_for_conversation(conversation_id);
+        msg.content = crate::media::ensure_user_content_media_markers(
+            &msg.content,
+            &attachments,
+            env.as_deref(),
+        );
         msg.attachments = Some(attachments);
     }
     Ok(())

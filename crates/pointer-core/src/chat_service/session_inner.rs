@@ -5,7 +5,6 @@ use crate::dispatcher::TriggerSource;
 use crate::llm_token_stats::ChatLlmTokenSession;
 use crate::models::{effective_reasoning_in_messages, ChatMessage, ModelSettings, StreamEvent};
 use crate::provider::OpenAIProvider;
-use crate::tools::file::ConversationWorkspaceGuard;
 use anyhow::{anyhow, Result};
 
 use super::app_state::AppState;
@@ -100,7 +99,21 @@ fn choose_main_task_board_store_key(
     key
 }
 
+/// 一个回合的入口。
+///
+/// 回合是跨数百个 `await` 的长 future，**不能**用 thread-local + RAII 在整回合
+/// 持有会话上下文（并发回合共用 worker 线程时单槽互相覆盖，`Drop` 又把
+/// `previous` 写回错误的线程）。这里只负责把回合钉在**自己的 task 作用域**里；
+/// 身份与环境由回合内部解析后 `install` 成不可变快照
+/// （见 `crate::env::session_snapshot`）。
 pub(super) async fn run_chat_inner(
+    ctx: &mut super::context::ChatRunContext<'_>,
+    req: &super::context::ChatRunRequest,
+) -> Result<()> {
+    crate::env::session_snapshot::run_turn(run_chat_turn(ctx, req)).await
+}
+
+async fn run_chat_turn(
     ctx: &mut super::context::ChatRunContext<'_>,
     req: &super::context::ChatRunRequest,
 ) -> Result<()> {
@@ -251,14 +264,20 @@ pub(super) async fn run_chat_inner(
         return Err(anyhow!(msg));
     }
 
-    if platform_logged_in || is_local_session {
+    // standalone（CLI / 未绑定控制平面的本地运行）没有登录态也没有请求作用域
+    // auth，但整个进程只有一个操作者——会话行必须归属他，否则回合快照没有身份，
+    // 按需读设置会拿到默认值（空 activeProviderId）。
+    let standalone_owner = crate::deployment_mode::is_standalone();
+    if platform_logged_in || is_local_session || standalone_owner {
         // Prefer the logged-in session user id (SSO `sub`, OAuth id, or password `local-admin`).
         // Do not force `local-admin` for all Local Cookie sessions — that collapses multi-user SSO.
-        let uid = state
-            .active_platform_auth()
-            .platform_user_id()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_default();
+        // 身份规则只有一处：登录用户优先，standalone 回落到本地操作者。
+        // 直接用 `platform_user_id()` 会漏掉 standalone 的本地操作者，
+        // 会话行落成空 uid，回合快照也就没有身份（按需读设置直接拿到默认值）。
+        let uid = crate::platform_auth::owner_user_id(
+            state.active_platform_auth().as_ref(),
+        )
+        .unwrap_or_default();
         if !uid.is_empty() {
             if let Err(e) = state
                 .session_index
@@ -270,35 +289,48 @@ pub(super) async fn run_chat_inner(
             }
         }
     }
-    let session_user_id = state
+    let session_user_id = state.session_index.session_user_id(conversation_id)?;
+
+    // 旧数据迁移按用户幂等：身份在这里第一次确定。server / managed 桌面启动期
+    // （`AppState::try_new`）还没有身份，那次调用不会写「已迁移」标记，所以登录后的
+    // 第一个回合必须在这里补上。重复调用只命中每用户标记，不会重复写。
+    crate::storage::ensure_legacy_settings_migrated_for(&session_user_id);
+
+    // 接口创建的会话（POST /api/chat、webhook/IM 壳）不带工作区，落库该会话自己
+    // 用户的默认项目，右侧工作区面板才不会空白。归属用会话行的 `session_user_id`，
+    // 不是当前登录者；已有工作区的会话不动（幂等）。
+    match state
         .session_index
-        .session_user_id(conversation_id)
-        .unwrap_or_default();
+        .adopt_default_project_if_unset(conversation_id, session_user_id.as_str())
+    {
+        Ok(true) => log::info!(
+            "session workspace: adopted default project conversation_id={conversation_id} user={session_user_id}"
+        ),
+        Ok(false) => {}
+        Err(e) => log::warn!(
+            "session workspace: adopt default project failed conversation_id={conversation_id}: {e:#}"
+        ),
+    }
 
     if let Err(e) = state.memory_store.ensure_loaded(session_user_id.as_str()) {
         log::warn!("memory: ensure session user failed conversation_id={conversation_id}: {e:#}");
     }
 
     let payload_workspace = workspace_root.trim();
-    let inherit_disabled =
-        req.workspace_inherit_disabled == Some(true) || workspace_inherit_disabled(conversation_id);
+    let inherit_disabled = req.workspace_inherit_disabled == Some(true)
+        || workspace_inherit_disabled(conversation_id)?;
 
     let workspace_t = Instant::now();
-    let default_path_before = crate::session_sandbox::SessionSandbox::default_path(
-        conversation_id,
-        session_user_id.as_str(),
-    )
-    .ok()
-    .map(|p| p.exists())
-    .unwrap_or(false);
+    let default_workspace_existed =
+        default_workspace_exists(session_user_id.as_str(), conversation_id)?;
 
     let ui_workspace_before = workspace_baseline_for_ui(
         conversation_id,
         payload_workspace,
         inherit_disabled,
         session_user_id.as_str(),
-        default_path_before,
-    );
+        default_workspace_existed,
+    )?;
 
     let effective_workspace = resolve_run_workspace(
         conversation_id,
@@ -323,34 +355,137 @@ pub(super) async fn run_chat_inner(
         &format!("root={effective_workspace}"),
     );
 
-    let _workspace_guard = ConversationWorkspaceGuard::enter(effective_workspace.clone());
-
+    // 执行环境解析：沙箱档位下工作区根是 guest 路径 `/data/workspaces…`，
+    // 宿主路径在沙箱里不存在；local 档位原样沿用。
+    //
+    // 这里**不绑线程局部**：回合级上下文以不可变快照挂在 task 上（下一行 install），
+    // 跨 `await` / 跨线程都跟着 task 走。
+    //
+    // 这是回合里唯一「还没产生副作用」的阶段，所以自动重试只包住这一处
+    // （引擎假活 / 创建超时 / 连接类瞬时失败）；工具跑过之后再重试就是重复提交。
+    let bind_progress = std::sync::atomic::AtomicU32::new(0);
+    let bind_result = crate::env::bind_retry::with_bind_retry(
+        crate::env::bind_retry::ENV_BIND_MAX_ATTEMPTS,
+        || {
+            if cancel.is_cancelled() {
+                return Err(anyhow!("已取消"));
+            }
+            crate::env::session_env::resolve_turn_session(
+                conversation_id,
+                &session_user_id,
+                std::path::PathBuf::from(&effective_workspace),
+            )
+        },
+        |failed, max_attempts, error| {
+            let next = failed + 1;
+            log::warn!(
+                "session env: bind attempt {failed}/{max_attempts} failed conversation_id={conversation_id}: {error:#}"
+            );
+            bind_progress.store(next, std::sync::atomic::Ordering::Relaxed);
+            emit(
+                &stream,
+                StreamEvent::RunStatus {
+                    conversation_id: conversation_id.to_string(),
+                    message_id: String::new(),
+                    text: crate::env::bind_retry::retry_progress_text(next, max_attempts),
+                },
+            );
+        },
+        |delay| {
+            let cancel = cancel.clone();
+            async move {
+                // 取消时不要等满退避：下一轮 attempt 会立刻返回「已取消」。
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = cancel.cancelled() => {}
+                }
+            }
+        },
+    )
+    .await;
+    if bind_progress.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        // 进度文案是临时的：成功或最终失败都清掉。
+        emit(
+            &stream,
+            StreamEvent::RunStatus {
+                conversation_id: conversation_id.to_string(),
+                message_id: String::new(),
+                text: String::new(),
+            },
+        );
+    }
+    let (turn_session, tool_workspace) = bind_result?;
+    let turn_env = turn_session.environment();
+    let turn_snapshot = crate::env::session_snapshot::SessionSnapshot::new(
+        conversation_id,
+        session_user_id.clone(),
+        turn_session,
+        tool_workspace.clone(),
+    );
+    if !crate::env::session_snapshot::install(turn_snapshot) {
+        log::warn!(
+            "session env: turn snapshot not installed conversation_id={conversation_id} user={session_user_id} \
+             (run_chat_inner must be wrapped in session_snapshot::run_turn)"
+        );
+    }
+    let session_skills = state.skills_for(&session_user_id);
+    let session_agents = state.agents_for(&session_user_id);
+    // 按会话归属重载：环境必须属于本回合用户，否则显式失败（不再静默保留旧列表）。
+    if let Err(error) = session_skills.reload_meta_for(&session_user_id, turn_env.as_ref()) {
+        log::warn!("skill_registry: reload for user={session_user_id} failed: {error:#}");
+    }
+    if let Err(error) = session_agents.reload_external(Some(turn_env.as_ref())) {
+        log::warn!("agent_registry: reload for user={session_user_id} failed: {error:#}");
+    }
+    if let Err(error) = state.plugins.scan_bound() {
+        log::warn!("plugins: scan for user={session_user_id} failed: {error:#}");
+    }
     // 这里**不要**再进 `SessionWorkDirGuard` / `SessionUserIdGuard` /
-    // `AccessHostGuard`。它们会在整个回合的数百个 await 之间持有 thread-local：
-    // future 一旦被调度到别的 worker 线程，guard 和读取点就分离了，读到的是空值
-    // 或上一个回合留在该线程上的残留。三者都在真正的阻塞边界各自重入：
-    // - `dispatch/registry.rs`（同步工具分发）
-    // - `dispatch/terminal.rs` 的两处 `spawn_blocking` 闭包
-    // 请求域名由 `access_host_scope`（task-local）一路带到终端分发点。
+    // `AccessHostGuard` 这类线程槽。它们会在整个回合的数百个 await
+    // 之间持有 thread-local：future 一旦被调度到别的 worker 线程，guard 和读取点
+    // 就分离了，读到的是空值或上一个回合留在该线程上的残留。
+    //
+    // 现在的分工：
+    // - 回合级身份 / 环境 / 工作区 → `session_snapshot`（task-local，上一行 install）；
+    // - 同步工具分发与 `spawn_blocking` 闭包 → 各自的紧作用域重放
+    //   （`dispatch/registry.rs`、`dispatch/terminal.rs`、`ToolContextGuard`）；
+    // - 请求域名 → `access_host_scope`（task-local）。
 
-    if effective_workspace.trim() != ui_workspace_before.trim() {
+    let shown_workspace = if tool_workspace != effective_workspace {
+        log::info!(
+            "session workspace: selected={} tools={}",
+            effective_workspace,
+            tool_workspace
+        );
+        tool_workspace.clone()
+    } else {
+        effective_workspace.clone()
+    };
+    if shown_workspace.trim() != ui_workspace_before.trim() {
+        let shown_path = Path::new(shown_workspace.trim());
+        let shown_is_sandbox = crate::session_sandbox::SessionSandbox::is_sandbox(shown_path)?;
         let is_ephemeral = ui_workspace_before.trim().is_empty()
-            && crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(
-                effective_workspace.trim(),
-            ))
-            .unwrap_or(false);
+            && (shown_is_sandbox
+                || crate::user_data_paths::is_default_workspace_path(
+                    session_user_id.as_str(),
+                    conversation_id,
+                    shown_path,
+                )?);
         emit(
             &stream,
             StreamEvent::WorkspaceUpdated {
                 conversation_id: conversation_id.to_string(),
-                workspace_root: effective_workspace.clone(),
+                workspace_root: shown_workspace.clone(),
                 is_ephemeral_sandbox: is_ephemeral,
             },
         );
     }
     let mut settings = state.effective_settings();
+    // 运行时设置按用户：这里按 uid 显式合并，不依赖 thread-local
+    // （tokio 可能在 await 之间把 future 挪到别的线程）。
+    crate::storage::apply_user_runtime_overlay_to_model_settings(&mut settings, &session_user_id);
     if !effective_workspace.trim().is_empty() {
-        settings.workspace_root = effective_workspace.trim().to_string();
+        settings.workspace_root = shown_workspace.trim().to_string();
     }
     let tool_approval_mode = settings.tool_approval_mode.clone();
     let lead_worker_id: Option<String> = request_lead_agent_id
@@ -412,8 +547,9 @@ pub(super) async fn run_chat_inner(
         }
     }
     let agent_plan = AgentOrchestrator::build_plan(
-        &state.agents,
-        &state.skills,
+        &session_agents,
+        &session_skills,
+        turn_env.as_ref(),
         &state.tools,
         &[],
         &req.agent_skill_overrides,
@@ -433,7 +569,7 @@ pub(super) async fn run_chat_inner(
         agent_plan
             .system_prompts
             .push(crate::channel_outbound::im_session_commands_block(
-                &state.agents,
+                &session_agents,
             ));
     }
     // Cron: Hermes prepends guidance onto the user message in the scheduler;
@@ -445,7 +581,7 @@ pub(super) async fn run_chat_inner(
     }
     if !minimal_profile {
         if let Some(block) =
-            delegatable_sub_agents_system_block(&state.agents, &agent_plan.allow_agents)
+            delegatable_sub_agents_system_block(&session_agents, &agent_plan.allow_agents)
         {
             agent_plan.system_prompts.push(block);
         }
@@ -542,7 +678,10 @@ pub(super) async fn run_chat_inner(
         reasoning_in_messages,
         trigger_source: req.trigger_source,
     };
-    super::single_agent::run_single_agent_loop(&mut lead_ctx).await?;
+    {
+        let fut = Box::pin(super::single_agent::run_single_agent_loop(&mut lead_ctx));
+        fut.await?;
+    }
 
     let new_tool_total = tool_rounds_used_single_start.saturating_add(*ctx.consumed_single);
     let skill_due = crate::memory::skill_review_due_for(
@@ -569,64 +708,66 @@ pub(super) async fn run_chat_inner(
 /// Resolve workspace for a chat run.
 ///
 /// Priority:
-/// 1. User cleared workspace (`inherit_disabled`) → default sandbox
+/// 1. User cleared workspace (`inherit_disabled`) → default workspace
 /// 2. Non-empty payload from client → user project path
 /// 3. This conversation's persisted user pick (`workspace_user_set`)
-/// 4. Default sandbox `{session-sandboxes}/{session_user_id}/` or `_anonymous/{conversation_id}/`
+/// 4. Default workspace `users/{user_key}/data/workspaces/default`
+///    (`users/anon/{conversation_id}/data/workspaces/default` when anonymous).
+///    Legacy `session-sandboxes/...` records fall back here — the old tree is
+///    never recreated.
 fn resolve_run_workspace(
     conversation_id: &str,
     payload_workspace: &str,
     inherit_disabled: bool,
     session_user_id: &str,
 ) -> Result<String> {
-    if inherit_disabled {
-        return default_sandbox_display(conversation_id, session_user_id, "user cleared workspace");
-    }
-
+    // 本次请求显式指定的工作区优先：`inherit_disabled` 的语义是「不要继承别的
+    // 会话的目录」，不是「忽略本次请求的选择」。顺序反了会让会话一旦被标成
+    // 「已清空」就永久锁在默认工作区，之后客户端传什么都无效。
     let payload = payload_workspace.trim();
     if !payload.is_empty() && is_existing_workspace_dir(payload) {
         return Ok(payload.to_string());
     }
 
-    if let Ok(store) = crate::conversation_store::global_store() {
-        if store.workspace_user_set(conversation_id).unwrap_or(false) {
-            let stored = store.workspace_root(conversation_id).unwrap_or_default();
-            let stored = stored.trim();
-            if is_existing_workspace_dir(stored)
-                && !crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(stored))
-                    .unwrap_or(false)
-            {
-                log::info!(
-                    "resolve_run_workspace: conversation user pick conversation_id={conversation_id}: {stored}"
-                );
-                return Ok(stored.to_string());
-            }
-        } else {
-            let stored = store.workspace_root(conversation_id).unwrap_or_default();
-            let stored = stored.trim();
-            if is_existing_workspace_dir(stored)
-                && crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(stored))
-                    .unwrap_or(false)
-            {
-                return default_sandbox_display(
-                    conversation_id,
-                    session_user_id,
-                    "persisted sandbox",
-                );
-            }
+    if inherit_disabled {
+        return default_workspace_display(conversation_id, session_user_id, "user cleared workspace");
+    }
+
+    let store = crate::conversation_store::global_store()?;
+    if store.workspace_user_set(conversation_id).unwrap_or(false) {
+        let stored = store.workspace_root(conversation_id).unwrap_or_default();
+        let stored = stored.trim();
+        if is_existing_workspace_dir(stored)
+            && !crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(stored))?
+        {
+            log::info!(
+                "resolve_run_workspace: conversation user pick conversation_id={conversation_id}: {stored}"
+            );
+            return Ok(stored.to_string());
+        }
+    } else {
+        let stored = store.workspace_root(conversation_id).unwrap_or_default();
+        let stored = stored.trim();
+        if is_existing_workspace_dir(stored)
+            && crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(stored))?
+        {
+            return default_workspace_display(
+                conversation_id,
+                session_user_id,
+                "persisted legacy sandbox",
+            );
         }
     }
 
-    default_sandbox_display(conversation_id, session_user_id, "default sandbox")
+    default_workspace_display(conversation_id, session_user_id, "default workspace")
 }
 
-fn default_sandbox_display(
+fn default_workspace_display(
     conversation_id: &str,
     session_user_id: &str,
     reason: &str,
 ) -> Result<String> {
-    let path =
-        crate::session_sandbox::SessionSandbox::default_path(conversation_id, session_user_id)?;
+    let path = crate::user_data_paths::default_session_workspace(session_user_id, conversation_id)?;
     log::info!(
         "resolve_run_workspace: {reason} conversation_id={conversation_id} path={}",
         path.display()
@@ -643,9 +784,40 @@ fn stored_conversation_workspace(conversation_id: &str) -> String {
         .to_string()
 }
 
+/// 工作区路径是否可用。
+///
+/// 沙箱档位下工作区是 **guest 路径**（`/data/workspaces/...`），宿主上不存在，
+/// 直接 `is_dir()` 会把用户选的项目判成「不存在」并静默退回默认工作区。
+/// 这类路径交给容器里的 bind 阶段校验存在性。
 fn is_existing_workspace_dir(path: &str) -> bool {
-    let p = Path::new(path.trim());
-    p.is_absolute() && p.is_dir()
+    let trimmed = path.trim();
+    let p = Path::new(trimmed);
+    if !p.is_absolute() {
+        return false;
+    }
+    if crate::server_config::sandbox_tier_configured()
+        && crate::workspace_resolve::is_guest_workspace_path(trimmed)
+    {
+        return true;
+    }
+    // 宿主档位：目录在宿主上，问宿主视图（整机），不在业务层直接 `is_dir()`。
+    crate::env::host_env()
+        .metadata(p)
+        .map(|meta| meta.is_dir)
+        .unwrap_or(false)
+}
+
+/// 默认项目目录在用户数据卷上是否已存在。
+///
+/// 问的是**用户数据卷的宿主背面**：本地档位就是它本身，容器档位挂进 `/data` 的是
+/// 同一份目录（`env::mounts::ensure_data_layout` 建挂载表时就创建了）。回合开始处
+/// 还没有绑定会话环境，这里也不该为此拉容器——「默认项目建没建」是卷的布局事实。
+fn default_workspace_exists(session_user_id: &str, conversation_id: &str) -> Result<bool> {
+    let path = crate::user_data_paths::default_workspace_host_path(session_user_id, conversation_id)?;
+    Ok(crate::env::host_env()
+        .metadata(&path)
+        .map(|meta| meta.is_dir)
+        .unwrap_or(false))
 }
 
 fn workspace_baseline_for_ui(
@@ -653,33 +825,32 @@ fn workspace_baseline_for_ui(
     payload_workspace: &str,
     inherit_disabled: bool,
     session_user_id: &str,
-    default_sandbox_existed: bool,
-) -> String {
+    default_workspace_existed: bool,
+) -> Result<String> {
     if !inherit_disabled {
-        return payload_workspace.trim().to_string();
+        return Ok(payload_workspace.trim().to_string());
     }
     let stored = stored_conversation_workspace(conversation_id);
     if !stored.trim().is_empty() {
-        return stored;
+        return Ok(stored);
     }
-    if default_sandbox_existed {
-        if let Ok(path) =
-            crate::session_sandbox::SessionSandbox::default_path(conversation_id, session_user_id)
-        {
-            return path.display().to_string();
-        }
+    if default_workspace_existed {
+        let path = crate::user_data_paths::default_workspace_host_path(
+            session_user_id,
+            conversation_id,
+        )?;
+        return Ok(path.display().to_string());
     }
-    String::new()
+    Ok(String::new())
 }
 
-fn workspace_inherit_disabled(conversation_id: &str) -> bool {
-    crate::conversation_store::global_store()
-        .ok()
-        .and_then(|store| store.workspace_inherit_disabled(conversation_id).ok())
-        .unwrap_or(false)
+fn workspace_inherit_disabled(conversation_id: &str) -> Result<bool> {
+    let store = crate::conversation_store::global_store()?;
+    Ok(store.workspace_inherit_disabled(conversation_id).unwrap_or(false))
 }
 
-/// Create sandbox on disk when this run resolved to a sandbox path; persist ephemeral path.
+/// Create the default workspace when this run resolved to it; legacy sandbox
+/// paths fall back to it without recreating the old tree.
 fn ensure_workspace_at_run_start(
     conversation_id: &str,
     workspace: &str,
@@ -689,35 +860,34 @@ fn ensure_workspace_at_run_start(
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    if !crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(trimmed))? {
+    let legacy_sandbox = crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(trimmed))?;
+    // Host-side check: this run's effective workspace is always the host form here.
+    let default_workspace = crate::user_data_paths::default_workspace_host_path(
+        session_user_id,
+        conversation_id,
+    )? == Path::new(trimmed);
+    if !legacy_sandbox && !default_workspace {
         return Ok(trimmed.to_string());
     }
-    let existed =
-        crate::session_sandbox::SessionSandbox::default_path(conversation_id, session_user_id)?
-            .exists();
-    let path =
-        crate::session_sandbox::SessionSandbox::ensure_default(conversation_id, session_user_id)?;
-    if !existed {
+    if legacy_sandbox {
         log::info!(
-            "ensure_workspace_at_run_start: created sandbox conversation_id={conversation_id}: {}",
-            path.display()
-        );
-        super::conversation_persist::patch_ephemeral_workspace(
-            conversation_id,
-            &path.display().to_string(),
-        );
-    } else {
-        log::debug!(
-            "ensure_workspace_at_run_start: reusing sandbox conversation_id={conversation_id}: {}",
-            path.display()
+            "ensure_workspace_at_run_start: legacy session sandbox conversation_id={conversation_id} path={trimmed}; using default workspace"
         );
     }
+    let path = crate::user_data_paths::default_session_workspace(session_user_id, conversation_id)?;
+    log::debug!(
+        "ensure_workspace_at_run_start: default workspace conversation_id={conversation_id}: {}",
+        path.display()
+    );
     Ok(path.display().to_string())
 }
 
 #[cfg(test)]
 mod workspace_tests {
-    use super::{choose_main_task_board_store_key, workspace_baseline_for_ui};
+    use super::{
+        choose_main_task_board_store_key, ensure_workspace_at_run_start, resolve_run_workspace,
+        workspace_baseline_for_ui,
+    };
     use crate::chat_service::app_state::AppState;
     use crate::models::ChatMessage;
 
@@ -725,6 +895,48 @@ mod workspace_tests {
         let mut message = ChatMessage::user_text(content);
         message.id = id.to_string();
         message
+    }
+
+    /// app data 不可用时，「是不是旧沙箱工作区」无从判断——不能当成「不是」。
+    #[test]
+    fn workspace_start_check_reports_unavailable_app_data_instead_of_project() {
+        let _unavailable = crate::storage::TestAppDataUnavailable::set();
+        let error = ensure_workspace_at_run_start("conv-unavailable", "/tmp/some-project", "u")
+            .expect_err("unavailable app data must be an error, not a plain workspace");
+        assert!(
+            format!("{error:#}").contains("无法获取数据目录"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    /// Legacy `session-sandboxes/...` records must resolve to the new default
+    /// workspace instead of being recreated.
+    #[test]
+    fn legacy_sandbox_workspace_falls_back_to_default_workspace() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let legacy = crate::session_sandbox::SessionSandbox::default_path(
+            "conv-legacy-ws",
+            "portal:fanwei1",
+        )
+        .unwrap();
+        let resolved = resolve_run_workspace(
+            "conv-legacy-ws",
+            &legacy.display().to_string(),
+            false,
+            "portal:fanwei1",
+        )
+        .unwrap();
+
+        let normalized = resolved.replace('\\', "/");
+        assert!(
+            normalized.ends_with("users/portal-fanwei1/data/workspaces/default"),
+            "legacy sandbox must fall back to the default workspace; got {resolved}"
+        );
+        assert!(!normalized.contains("session-sandboxes"));
+        assert!(!legacy.exists(), "legacy sandbox must not be recreated");
     }
 
     #[test]
@@ -818,13 +1030,19 @@ mod workspace_tests {
     }
 
     #[test]
-    fn workspace_baseline_uses_stored_when_inherit_disabled() {        let baseline = workspace_baseline_for_ui("c1", "", true, "user-1", false);
+    fn workspace_baseline_uses_stored_when_inherit_disabled() {
+        // 库里没有这个会话、也没有存过工作区：inherit_disabled 下基线是空。
+        // 用唯一 id，避免撞上开发库里遗留的 `c1` 之类旧行——空工作区会话现在会被
+        // 回填成该用户的默认工作区（见 conversation_store 的默认项目 reconcile）。
+        let baseline =
+            workspace_baseline_for_ui("conv-baseline-empty", "", true, "user-1", false).unwrap();
         assert_eq!(baseline, "");
     }
 
     #[test]
     fn workspace_baseline_uses_payload_when_inherit_enabled() {
-        let baseline = workspace_baseline_for_ui("c1", "/projects/foo", false, "user-1", false);
+        let baseline =
+            workspace_baseline_for_ui("c1", "/projects/foo", false, "user-1", false).unwrap();
         assert_eq!(baseline, "/projects/foo");
     }
 }

@@ -9,6 +9,11 @@
 //! 进入的工具分发点都必须重放 guard —— 见 `agent_tool_pass/dispatch/registry.rs`
 //! 与 `dispatch/terminal.rs` 里的注释。
 //!
+//! **只允许在同步紧作用域里用**：这些槽是线程级的，跨 `await` 持有必然出错
+//! （future 换了线程，guard 与读取点分离）。回合级的身份 / 环境走
+//! `env::session_snapshot`（task-local）；这里的槽只在工具调用与
+//! `spawn_blocking` 闭包里重放，作用域是紧的。
+//!
 //! 生成的公开 API 与手写版本逐字一致，调用方无需改动。
 
 macro_rules! scoped_env_slot {
@@ -20,15 +25,19 @@ macro_rules! scoped_env_slot {
         apply: $apply:ident,
         apply_to_command: $apply_cmd:ident,
         env_key: $env_key:literal,
+        fallback: $fallback:expr,
     ) => {
+        // 槽里带上「写入时属于哪个回合」的标记：只有标记与本回合一致才算数。
+        // 并发回合共用工作线程时，另一个回合留下的值会被这条判定直接忽略，
+        // 而不是顶掉本回合的快照。
         thread_local! {
-            static $slot: ::std::cell::RefCell<Option<String>> =
+            static $slot: ::std::cell::RefCell<Option<(usize, String)>> =
                 const { ::std::cell::RefCell::new(None) };
         }
 
         $(#[$meta])*
         pub struct $guard {
-            previous: Option<String>,
+            previous: Option<(usize, String)>,
         }
 
         impl $guard {
@@ -38,7 +47,7 @@ macro_rules! scoped_env_slot {
                 let next = if trimmed.is_empty() {
                     None
                 } else {
-                    Some(trimmed.to_string())
+                    Some((crate::env::session_snapshot::token(), trimmed.to_string()))
                 };
                 let previous = $slot.with(|slot| {
                     let prev = slot.borrow().clone();
@@ -57,8 +66,17 @@ macro_rules! scoped_env_slot {
             }
         }
 
+        /// 本回合的线程槽优先，其次回合快照（`fallback`）。
+        ///
+        /// 线程槽只在**写入者与本回合相同**时才算数：槽里记着写入时的回合标记，
+        /// 与本回合标记不一致就当作没有（那是别的回合留在同一线程上的残留）。
         pub fn $current() -> Option<String> {
-            $slot.with(|slot| slot.borrow().clone())
+            let token = crate::env::session_snapshot::token();
+            $slot
+                .with(|slot| slot.borrow().clone())
+                .filter(|(owner, _)| *owner == token)
+                .map(|(_, value)| value)
+                .or_else($fallback)
         }
 
         pub fn $apply(env: &mut ::std::collections::HashMap<String, String>) {

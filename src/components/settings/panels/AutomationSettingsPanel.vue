@@ -20,6 +20,7 @@ import {
   revealWebhookSourceToken
 } from '../../../lib/api'
 import { isTauriRuntime } from '../../../lib/runtime'
+import { writeClipboardText } from '../../../lib/clipboardText'
 import { composerAgentLabel, composerAgentLabelById, resolveAgentUi } from '../../../lib/agentUi'
 import { sortComposerAgents } from '../../../lib/agentIcons'
 import { describeCronJob, resolveCronViewSessionId } from '../../../lib/cronSchedule'
@@ -400,11 +401,9 @@ async function submitWebhookSource() {
   try {
     webhook.value = await setWebhookSourceToken(src, token, authHeaderName, sessionModeInput.value)
     if (!isDesktop) {
-      webhookInfo.value = t('settings.automation.tokenCopied')
-      navigator.clipboard.writeText(token).catch(e => {
-        console.warn('[automation] copy webhook token after create failed', e)
-        webhookInfo.value = t('settings.automation.sourceAdded')
-      })
+      // 复制失败就退回「已添加」提示，不假装已经复制成功。
+      const copied = await writeClipboardText(token)
+      webhookInfo.value = t(copied ? 'settings.automation.tokenCopied' : 'settings.automation.sourceAdded')
     }
     webhookSrcInput.value = ''
     tokenInput.value = ''
@@ -510,12 +509,14 @@ async function copyWebhookCurl(source: WebhookSource) {
   }
   webhookError.value = null
   const text = webhookIngressCurl(source.src, token, source.authHeaderName)
-  navigator.clipboard.writeText(text).then(() => {
-    copiedWebhookCurlSrc.value = source.src
-    setTimeout(() => {
-      if (copiedWebhookCurlSrc.value === source.src) copiedWebhookCurlSrc.value = null
-    }, 2000)
-  }).catch(e => console.warn('[automation] copyWebhookCurl failed', e))
+  if (!(await writeClipboardText(text))) {
+    webhookError.value = t('common.copyFailed')
+    return
+  }
+  copiedWebhookCurlSrc.value = source.src
+  setTimeout(() => {
+    if (copiedWebhookCurlSrc.value === source.src) copiedWebhookCurlSrc.value = null
+  }, 2000)
 }
 
 async function copyWebhookToken(source: WebhookSource) {
@@ -525,12 +526,14 @@ async function copyWebhookToken(source: WebhookSource) {
     return
   }
   webhookError.value = null
-  navigator.clipboard.writeText(token).then(() => {
-    copiedWebhookTokenSrc.value = source.src
-    setTimeout(() => {
-      if (copiedWebhookTokenSrc.value === source.src) copiedWebhookTokenSrc.value = null
-    }, 2000)
-  }).catch(e => console.warn('[automation] copyWebhookToken failed', e))
+  if (!(await writeClipboardText(token))) {
+    webhookError.value = t('common.copyFailed')
+    return
+  }
+  copiedWebhookTokenSrc.value = source.src
+  setTimeout(() => {
+    if (copiedWebhookTokenSrc.value === source.src) copiedWebhookTokenSrc.value = null
+  }, 2000)
 }
 
 async function clearLegacyToken() {

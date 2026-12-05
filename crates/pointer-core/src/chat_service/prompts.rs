@@ -64,11 +64,37 @@ pub(crate) fn push_agent_role_cacheable_prompts(
 }
 
 /// Appends `[Environment]` + **calendar date only** to cacheable system slices.
-pub(crate) fn push_env_to_cacheable(system_cacheable: &mut Vec<String>) {
+///
+/// `env` 是本会话的执行环境：沙箱档位下它决定「命令环境」那一行报 guest 还是宿主。
+pub(crate) fn push_env_to_cacheable(
+    system_cacheable: &mut Vec<String>,
+    env: Option<&dyn crate::env::Environment>,
+) {
     system_cacheable.push(format!(
         "[Environment]\n{}",
-        crate::env_prompt::build_environment_system_prompt_slice()
+        crate::env_prompt::build_environment_system_prompt_slice(env)
     ));
+}
+
+/// Computer 的 OS 段：按**本会话执行环境**选 guest 还是宿主那份。
+///
+/// 注册时只烘焙平台无关段（见 `agents::builtin_computer_communication`），OS 段
+/// 在这里按会话追加：local 档位控制宿主桌面 → 宿主那份；Docker / envd 档位控制
+/// 容器 / 远端桌面 → guest 那份。取值在会话内稳定（Docker 常量、envd 探测一次
+/// 缓存），不会让 prompt cache 每轮失效。
+pub(crate) fn push_computer_os_to_cacheable(
+    system_cacheable: &mut Vec<String>,
+    profile: &AgentProfile,
+    conversation_id: &str,
+) {
+    if !matches!(profile, AgentProfile::Computer) {
+        return;
+    }
+    let env = crate::env::prompt_session_env(conversation_id);
+    let os_md = crate::agents::computer_os_prompt_md_for_env(env.as_deref()).trim();
+    if !os_md.is_empty() {
+        system_cacheable.push(os_md.to_string());
+    }
 }
 
 #[cfg(test)]
@@ -100,5 +126,29 @@ mod tests {
             cacheable.len() > 1,
             "format slices should follow the role prompt, not vanish"
         );
+    }
+
+    #[test]
+    fn computer_os_slice_is_appended_for_the_computer_profile_only() {
+        let mut cacheable = Vec::new();
+        push_computer_os_to_cacheable(&mut cacheable, &AgentProfile::General, "no-such-conv");
+        assert!(cacheable.is_empty(), "只有 computer 需要 OS 段");
+
+        push_computer_os_to_cacheable(&mut cacheable, &AgentProfile::Computer, "no-such-conv");
+        assert_eq!(cacheable.len(), 1);
+        // 没有会话环境（local 档位）= 控制宿主桌面 → 宿主那份。
+        assert_eq!(
+            cacheable[0],
+            crate::agents::computer_os_prompt_md_for_env(None).trim()
+        );
+    }
+
+    #[test]
+    fn env_slice_is_pushed_with_the_environment_header() {
+        let mut cacheable = Vec::new();
+        push_env_to_cacheable(&mut cacheable, None);
+        assert_eq!(cacheable.len(), 1);
+        assert!(cacheable[0].starts_with("[Environment]\n"));
+        assert!(cacheable[0].contains("Local date:"));
     }
 }

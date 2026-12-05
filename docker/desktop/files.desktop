@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=文件
+Name[en]=Files
+Comment=浏览 /workspace
+Exec=pcmanfm /workspace
+Icon=folder
+Terminal=false
+Categories=System;

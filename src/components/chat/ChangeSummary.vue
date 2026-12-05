@@ -6,7 +6,7 @@ import type { FileChangeSummary } from '../../lib/toolCallDisplay'
 import { workspaceRelativeDisplayPathWithFallbacks } from '../../lib/toolCallDisplay'
 import { useChatStore } from '../../stores/chat'
 import { useWorkspacePanelStore } from '../../stores/workspacePanel'
-import { useIsAppAdmin } from '../../composables/useAppAdmin'
+import { useCanOpenSettings } from '../../composables/useAppAdmin'
 
 const props = defineProps<{
   turnId: string
@@ -21,8 +21,8 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const chat = useChatStore()
 const workspacePanel = useWorkspacePanelStore()
-const isAppAdmin = useIsAppAdmin()
-const canOpenWorkspace = () => isAppAdmin.value
+const canOpenSettings = useCanOpenSettings()
+const canOpenWorkspace = () => canOpenSettings.value
 
 const displayRoots = computed(() => {
   const conv = chat.current

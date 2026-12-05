@@ -38,16 +38,26 @@ fn chat_completion_sse_body(content: &str) -> String {
 
 #[tokio::test]
 async fn webhook_trigger_completes_assistant_reply_with_local_api_key() {
+    pointer_core::deployment_mode::init_from_env();
+
     let dir = std::env::temp_dir().join(format!("pointer-webhook-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     std::env::set_var("POINTER_APP_DATA_DIR", dir.to_string_lossy().as_ref());
+    // 本用例没有启动引导：先定型档位（否则回合里的档位读取会报错）。
+    pointer_core::deployment_mode::init_from_env();
     // Isolate from real user settings: `UserSettings::default()` carries
     // built-in providers with real base URLs/keys, and merged settings prefer
     // user-owned providers over the platform list below (so the real qwen
     // would win and the mock never gets used). An explicit empty
     // user_settings.json keeps the mock platform provider active.
+    let settings_path =
+        pointer_core::user_tree::UserTree::open(pointer_core::platform_auth::LOCAL_USER_ID, "")
+            .unwrap()
+            .path_in_home(std::path::Path::new(".pointer/settings.json"))
+            .unwrap();
+    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
     std::fs::write(
-        dir.join("user_settings.json"),
+        &settings_path,
         r#"{"providers":[],"activeProviderId":"qwen"}"#,
     )
     .unwrap();
@@ -110,6 +120,8 @@ async fn webhook_trigger_completes_assistant_reply_with_local_api_key() {
         },
         lane: None,
         messages: vec![ChatMessage::user_text("hello from webhook e2e")],
+        // webhook 没有 HTTP 上下文，access_host 保持 None（见 TriggerRequest 定义）。
+        access_host: None,
         enabled_skill_ids: vec![],
         agent_skill_overrides: std::collections::HashMap::new(),
         lead_agent_id: None,
@@ -119,7 +131,6 @@ async fn webhook_trigger_completes_assistant_reply_with_local_api_key() {
         workspace_inherit_disabled: None,
         deliver: DeliverTarget::None,
         web_session_auth: None,
-        access_host: None,
     };
 
     let handle = dispatcher.dispatch(req).await.unwrap();

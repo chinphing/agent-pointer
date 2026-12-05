@@ -48,12 +48,17 @@ pub struct Resource {
     pub current_version_id: Option<String>,
     /// `optional`（默认）/ `default_on`：下发后客户端是否默认启用。
     pub activation: String,
+    /// 技能落盘库：`org`（企业共享只读，默认）/ `user`（员工个人可写）。
+    ///
+    /// 列名是 `skill_library`：`library` 在 MySQL 9 是保留字，做不了列名。
+    pub skill_library: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 const COLS: &str = "id, tenant_id, kind, slug, name, description, parent_id, enabled, \
-                    payload_json, secret_enc, current_version_id, created_at, updated_at, activation";
+                    payload_json, secret_enc, current_version_id, created_at, updated_at, \
+                    activation, skill_library";
 
 fn map_resource(row: &AnyRow) -> Result<Resource> {
     let enabled: i64 = row.try_get(7)?;
@@ -74,12 +79,17 @@ fn map_resource(row: &AnyRow) -> Result<Resource> {
         created_at: row.try_get(11)?,
         updated_at: row.try_get(12)?,
         activation: row.try_get(13)?,
+        skill_library: row.try_get(14)?,
     })
 }
 
 /// 启用策略取值：`optional`（默认）/ `default_on`。
 pub const ACTIVATION_OPTIONAL: &str = "optional";
 pub const ACTIVATION_DEFAULT_ON: &str = "default_on";
+
+/// Skill library：`org`（默认，企业共享只读）/ `user`（下发到员工可写库）。
+pub const LIBRARY_ORG: &str = "org";
+pub const LIBRARY_USER: &str = "user";
 
 pub fn normalize_activation(raw: &str) -> Result<String> {
     match raw.trim() {
@@ -91,6 +101,16 @@ pub fn normalize_activation(raw: &str) -> Result<String> {
     }
 }
 
+pub fn normalize_library(raw: &str) -> Result<String> {
+    match raw.trim() {
+        "" | LIBRARY_ORG => Ok(LIBRARY_ORG.to_string()),
+        LIBRARY_USER => Ok(LIBRARY_USER.to_string()),
+        other => Err(anyhow!(
+            "library 只能是 {LIBRARY_ORG} 或 {LIBRARY_USER}，收到 {other}"
+        )),
+    }
+}
+
 pub async fn set_activation(
     store: &AdminStore,
     id: &str,
@@ -98,7 +118,19 @@ pub async fn set_activation(
 ) -> Result<()> {
     let value = normalize_activation(activation)?;
     let sql = store.sql("UPDATE resources SET activation = ?, updated_at = ? WHERE id = ?");
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(&value)
+        .bind(now_ts())
+        .bind(id)
+        .execute(store.pool())
+        .await?;
+    Ok(())
+}
+
+pub async fn set_library(store: &AdminStore, id: &str, library: &str) -> Result<()> {
+    let value = normalize_library(library)?;
+    let sql = store.sql("UPDATE resources SET skill_library = ?, updated_at = ? WHERE id = ?");
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&value)
         .bind(now_ts())
         .bind(id)
@@ -156,7 +188,7 @@ pub async fn create(
                                 enabled, payload_json, secret_enc, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
     );
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
         .bind(tenant_id)
         .bind(kind)
@@ -178,7 +210,7 @@ pub async fn create(
 
 pub async fn get(store: &AdminStore, id: &str) -> Result<Option<Resource>> {
     let sql = store.sql(&format!("SELECT {COLS} FROM resources WHERE id = ?"));
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .fetch_optional(store.pool())
         .await?;
@@ -197,7 +229,7 @@ pub async fn find_by_slug(
     let sql = store.sql(&format!(
         "SELECT {COLS} FROM resources WHERE tenant_id = ? AND kind = ? AND slug = ?"
     ));
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(kind)
         .bind(slug.trim())
@@ -228,7 +260,7 @@ pub async fn list(
             None,
         ),
     };
-    let mut query = sqlx::query::<Any>(&sql).bind(tenant_id);
+    let mut query = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).bind(tenant_id);
     if let Some(k) = kind_filter {
         query = query.bind(k);
     }
@@ -251,7 +283,7 @@ pub async fn update_meta(
         "UPDATE resources SET name = ?, description = ?, payload_json = ?, updated_at = ?
          WHERE id = ?",
     );
-    let changed = sqlx::query::<Any>(&sql)
+    let changed = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(name.trim())
         .bind(description.trim())
         .bind(payload_json)
@@ -268,7 +300,7 @@ pub async fn update_meta(
 
 pub async fn set_enabled(store: &AdminStore, id: &str, enabled: bool) -> Result<()> {
     let sql = store.sql("UPDATE resources SET enabled = ?, updated_at = ? WHERE id = ?");
-    let changed = sqlx::query::<Any>(&sql)
+    let changed = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(if enabled { 1i64 } else { 0 })
         .bind(now_ts())
         .bind(id)
@@ -287,7 +319,7 @@ pub async fn set_secret(
     secret: Option<&EncryptedSecret>,
 ) -> Result<()> {
     let sql = store.sql("UPDATE resources SET secret_enc = ?, updated_at = ? WHERE id = ?");
-    let changed = sqlx::query::<Any>(&sql)
+    let changed = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(secret.map(|s| s.as_str().to_string()))
         .bind(now_ts())
         .bind(id)
@@ -303,7 +335,7 @@ pub async fn set_secret(
 /// 取密文（不解密）。解密由 [`crate::crypto::decrypt_secret`] 完成。
 pub async fn secret(store: &AdminStore, id: &str) -> Result<Option<EncryptedSecret>> {
     let sql = store.sql("SELECT secret_enc FROM resources WHERE id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .fetch_optional(store.pool())
         .await?;
@@ -336,15 +368,15 @@ pub async fn delete(store: &AdminStore, id: &str) -> Result<bool> {
     // 先删子资源与授权，再删自己：老库没有外键，顺序反了会留孤儿
     for child in &children {
         let sql = store.sql("DELETE FROM resource_grants WHERE resource_id = ?");
-        sqlx::query::<Any>(&sql).bind(&child.id).execute(store.pool()).await?;
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).bind(&child.id).execute(store.pool()).await?;
         let sql = store.sql("DELETE FROM resources WHERE id = ?");
-        sqlx::query::<Any>(&sql).bind(&child.id).execute(store.pool()).await?;
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).bind(&child.id).execute(store.pool()).await?;
     }
     let sql = store.sql("DELETE FROM resource_grants WHERE resource_id = ?");
-    sqlx::query::<Any>(&sql).bind(id).execute(store.pool()).await?;
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).bind(id).execute(store.pool()).await?;
 
     let sql = store.sql("DELETE FROM resources WHERE id = ?");
-    Ok(sqlx::query::<Any>(&sql)
+    Ok(sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .execute(store.pool())
         .await?
@@ -354,7 +386,7 @@ pub async fn delete(store: &AdminStore, id: &str) -> Result<bool> {
 
 async fn slug_of(store: &AdminStore, id: &str) -> Result<Option<String>> {
     let sql = store.sql("SELECT slug FROM resources WHERE id = ?");
-    let row: Option<(String,)> = sqlx::query_as::<Any, (String,)>(&sql)
+    let row: Option<(String,)> = sqlx::query_as::<Any, (String,)>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .fetch_optional(store.pool())
         .await?;
@@ -363,7 +395,7 @@ async fn slug_of(store: &AdminStore, id: &str) -> Result<Option<String>> {
 
 async fn children_of(store: &AdminStore, id: &str) -> Result<Vec<ChildResource>> {
     let sql = store.sql("SELECT id, slug FROM resources WHERE parent_id = ?");
-    let rows: Vec<(String, String)> = sqlx::query_as::<Any, (String, String)>(&sql)
+    let rows: Vec<(String, String)> = sqlx::query_as::<Any, (String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .fetch_all(store.pool())
         .await?;
@@ -392,7 +424,7 @@ async fn referenced_by_tier_profiles(
         return Ok(Vec::new());
     }
     let sql = store.sql("SELECT slug, payload_json FROM resources WHERE kind = 'tier_profile'");
-    let payloads: Vec<(String, String)> = sqlx::query_as::<Any, (String, String)>(&sql)
+    let payloads: Vec<(String, String)> = sqlx::query_as::<Any, (String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
         .fetch_all(store.pool())
         .await?;
     let mut hits: Vec<String> = Vec::new();
@@ -554,6 +586,25 @@ mod tests {
             .expect_err("forced 不支持");
         assert!(err.to_string().contains("activation"));
         assert_eq!(normalize_activation("").expect("empty"), ACTIVATION_OPTIONAL);
+    }
+
+    #[tokio::test]
+    async fn library_defaults_org_and_is_validated() {
+        let store = store().await;
+        let skill = create_skill(&store, "notes").await;
+        assert_eq!(skill.skill_library, LIBRARY_ORG);
+
+        set_library(&store, &skill.id, LIBRARY_USER)
+            .await
+            .expect("set");
+        let reloaded = get(&store, &skill.id).await.expect("get").expect("some");
+        assert_eq!(reloaded.skill_library, LIBRARY_USER);
+
+        let err = set_library(&store, &skill.id, "shared")
+            .await
+            .expect_err("shared 不支持");
+        assert!(err.to_string().contains("library"));
+        assert_eq!(normalize_library("").expect("empty"), LIBRARY_ORG);
     }
 
     async fn create_skill(store: &AdminStore, slug: &str) -> Resource {

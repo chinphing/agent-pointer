@@ -26,13 +26,19 @@ pub(crate) fn extract_assistant_persist_content(raw: &str) -> String {
 }
 
 /// Persist content + attachments: keep MEDIA lines, rewrite `?attachmentId=` after register.
+///
+/// `env` 是这次回复所属的会话环境（回合边界显式给出）：`MEDIA:` 路径要按它算，
+/// 否则容器档位下 `session_display_path` 只能按相对路径里的会话 id 再查一次。
 pub(crate) fn persist_assistant_content_and_attachments(
     raw: &str,
+    env: Option<&dyn crate::env::Environment>,
 ) -> (String, Option<Vec<MediaAttachment>>) {
     let wire = extract_assistant_persist_content(raw);
     let attachments = reply_attachments_from_assistant_raw(raw);
     let content = match attachments.as_ref() {
-        Some(atts) if !atts.is_empty() => rewrite_media_markers_with_attachment_ids(&wire, atts),
+        Some(atts) if !atts.is_empty() => {
+            rewrite_media_markers_with_attachment_ids(&wire, atts, env)
+        }
         _ => wire,
     };
     (content, attachments)
@@ -152,6 +158,12 @@ mod extract_assistant_persist_tests {
         use super::reply_attachments_from_assistant_raw;
         use std::fs;
 
+        // 媒体路径要「属于当前用户树」（阶段 2 fail-closed）：夹具把临时目录声明
+        // 成该用户的 home，而不是放宽产品判定。
+        let _session = crate::test_support::bind_user_home(
+            "content-extract-test",
+            &std::env::temp_dir(),
+        );
         let sandbox = std::env::temp_dir()
             .join(format!("PointerApp-repro-{}", uuid::Uuid::new_v4()))
             .join("session-sandboxes")

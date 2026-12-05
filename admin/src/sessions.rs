@@ -49,7 +49,7 @@ pub async fn create(
     let sql = store.sql(
         "INSERT INTO sessions (id, user_id, kind, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
     );
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(token_id(&token))
         .bind(user_id)
         .bind(kind)
@@ -64,7 +64,7 @@ pub async fn create(
 pub async fn lookup(store: &AdminStore, token: &str) -> Result<Option<Session>> {
     let id = token_id(token);
     let sql = store.sql("SELECT user_id, kind, expires_at FROM sessions WHERE id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
         .fetch_optional(store.pool())
         .await?;
@@ -79,13 +79,13 @@ pub async fn lookup(store: &AdminStore, token: &str) -> Result<Option<Session>> 
         return Ok(Some(session));
     }
     let del = store.sql("DELETE FROM sessions WHERE id = ?");
-    sqlx::query::<Any>(&del).bind(&id).execute(store.pool()).await?;
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(del.as_str())).bind(&id).execute(store.pool()).await?;
     Ok(None)
 }
 
 pub async fn revoke(store: &AdminStore, token: &str) -> Result<bool> {
     let sql = store.sql("DELETE FROM sessions WHERE id = ?");
-    let changed = sqlx::query::<Any>(&sql)
+    let changed = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(token_id(token))
         .execute(store.pool())
         .await?
@@ -95,7 +95,7 @@ pub async fn revoke(store: &AdminStore, token: &str) -> Result<bool> {
 
 pub async fn revoke_all_for_user(store: &AdminStore, user_id: &str) -> Result<u64> {
     let sql = store.sql("DELETE FROM sessions WHERE user_id = ?");
-    Ok(sqlx::query::<Any>(&sql)
+    Ok(sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(user_id)
         .execute(store.pool())
         .await?
@@ -104,7 +104,7 @@ pub async fn revoke_all_for_user(store: &AdminStore, user_id: &str) -> Result<u6
 
 pub async fn purge_expired(store: &AdminStore) -> Result<u64> {
     let sql = store.sql("DELETE FROM sessions WHERE expires_at <= ?");
-    Ok(sqlx::query::<Any>(&sql)
+    Ok(sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(now_ts())
         .execute(store.pool())
         .await?
@@ -181,7 +181,7 @@ mod tests {
             .await
             .expect("create");
         let sql = store.sql("UPDATE sessions SET expires_at = ?");
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(now_ts() - 10)
             .execute(store.pool())
             .await
@@ -207,7 +207,7 @@ mod tests {
             .await
             .expect("stale");
         let sql = store.sql("UPDATE sessions SET expires_at = ? WHERE id = ?");
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(now_ts() - 1)
             .bind(token_id(&stale))
             .execute(store.pool())

@@ -1,7 +1,7 @@
 //! Default registry invoke with file/computer profile guards.
 
 use crate::agents::{AgentProfile, FileToolLeadProfileGuard};
-use crate::tools::file::{resolve_writable_path, ConversationWorkspaceGuard};
+use crate::tools::file::resolve_writable_path;
 use std::path::Path;
 
 use super::super::super::app_state::{AppState, ToolExecutionScope};
@@ -72,58 +72,20 @@ pub(super) async fn dispatch_registry_invoke_with_profile(
         .unwrap_or_default();
     let resolved_workspace =
         resolve_workspace_root(conversation_id, &session_user_id, workspace_root);
-    let _write_guard = if matches!(tool_id, "file_write" | "file_edit") {
-        let path = args_value
-            .get("path")
-            .or_else(|| args_value.get("file"))
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| anyhow::anyhow!("缺少 path"))?;
-        let target =
-            resolve_writable_path(Path::new(&resolved_workspace), path).map_err(|error| {
-                log::warn!(
-                    "file_lock: path resolution failed tool={} path={} {} error={error:#}",
-                    tool_id,
-                    path,
-                    execution_scope.log_fields()
-                );
-                error
-            })?;
-        let (guard, waited, normalized) =
-            state
-                .file_write_locks
-                .lock_path(&target)
-                .await
-                .map_err(|error| {
-                    log::warn!(
-                        "file_lock: acquisition failed tool={} path={} {} error={error:#}",
-                        tool_id,
-                        target.display(),
-                        execution_scope.log_fields()
-                    );
-                    error
-                })?;
-        if !waited.is_zero() {
-            log::info!(
-                "file_lock: acquired tool={} path={} wait_us={} {}",
-                tool_id,
-                normalized.display(),
-                waited.as_micros(),
-                execution_scope.log_fields()
-            );
-        }
-        Some(guard)
-    } else {
-        None
-    };
     let _file_tool_profile_guard = FileToolLeadProfileGuard::enter(file_profile.clone());
 
-    // Re-establish thread-local workspace root: tokio may have moved us to a
-    // different worker thread since `ConversationWorkspaceGuard::enter` was set
-    // in `run_chat_inner`, so the thread-local is empty here.
-    let _workspace_guard = ConversationWorkspaceGuard::enter(resolved_workspace.clone());
+    // 执行环境绑定（§3.4）：tokio 可能换了工作线程，这里按会话重放；
+    // 沙箱档位下工作区根是 guest 路径 `/data/workspaces…`。
+    // 工作区不再写线程局部：下面的 `ToolContext` 显式携带它，工具只认 `ctx`。
+    let (_env_guard, tool_workspace) = crate::env::session_env::bind_and_resolve_workspace(
+        conversation_id,
+        &session_user_id,
+        resolved_workspace.clone(),
+    )?;
     let _work_dir_guard =
-        crate::session_work_dir_env::SessionWorkDirGuard::enter(resolved_workspace);
-    let _session_user_guard = crate::session_user_env::SessionUserIdGuard::enter(session_user_id);
+        crate::session_work_dir_env::SessionWorkDirGuard::enter(tool_workspace.clone());
+    let _session_user_guard =
+        crate::session_user_env::SessionUserIdGuard::enter(session_user_id.clone());
     let _access_host_guard = crate::access_host_env::AccessHostGuard::enter(
         crate::access_host_scope::current().unwrap_or_default(),
     );
@@ -140,9 +102,60 @@ pub(super) async fn dispatch_registry_invoke_with_profile(
     // input/output 只存摘要，不存原文——见计划 §7.4）。
     let mcp_meta = state.tools.mcp_tool_meta(tool_id);
     let started = std::time::Instant::now();
+    let tool_ctx = crate::tools::context::ToolContext::for_conversation(
+        conversation_id,
+        &session_user_id,
+        tool_workspace,
+    )?;
+    // 写锁的路径解析要会话环境：ctx 由分发点构造一次，这里直接用（不再查线程绑定）。
+    let session_ctx = tool_ctx.to_session_ctx();
+    let _write_guard = if matches!(tool_id, "file_write" | "file_edit") {
+        let path = args_value
+            .get("path")
+            .or_else(|| args_value.get("file"))
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| anyhow::anyhow!("缺少 path"))?;
+        let target =
+            resolve_writable_path(&session_ctx, Path::new(&resolved_workspace), path).map_err(
+                |error| {
+                    log::warn!(
+                        "file_lock: path resolution failed tool={} path={} {} error={error:#}",
+                        tool_id,
+                        path,
+                        execution_scope.log_fields()
+                    );
+                    error
+                },
+            )?;
+        let (guard, waited, normalized) = state
+            .file_write_locks
+            .lock_path(&session_ctx, &target)
+            .await
+            .map_err(|error| {
+                log::warn!(
+                    "file_lock: acquisition failed tool={} path={} {} error={error:#}",
+                    tool_id,
+                    target.display(),
+                    execution_scope.log_fields()
+                );
+                error
+            })?;
+        if !waited.is_zero() {
+            log::info!(
+                "file_lock: acquired tool={} path={} wait_us={} {}",
+                tool_id,
+                normalized.display(),
+                waited.as_micros(),
+                execution_scope.log_fields()
+            );
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let result = state
         .tools
-        .invoke(tool_id, args_value)
+        .invoke(&tool_ctx, tool_id, args_value)
         .map(|out| (out, true, None));
     if let Some(meta) = mcp_meta {
         crate::observability::pipeline::emit_mcp_request_span(

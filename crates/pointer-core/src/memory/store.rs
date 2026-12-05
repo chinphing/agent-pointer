@@ -4,12 +4,12 @@ use anyhow::{anyhow, Context, Result};
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::user_storage::{memories_root_dir, user_storage_segment};
+use crate::env::session_env::{user_env, EnvUse};
+use crate::env::Environment;
+use crate::user_storage::memories_root_dir;
 
 pub const ENTRY_DELIMITER: &str = "\n§\n";
 pub const DEFAULT_MEMORY_CHAR_LIMIT: usize = 2200;
@@ -58,23 +58,28 @@ type MemorySlot = Arc<RwLock<MemoryStoreInner>>;
 
 pub struct MemoryStore {
     slots: RwLock<HashMap<String, MemorySlot>>,
-    memories_root: PathBuf,
 }
 
 impl MemoryStore {
     pub fn open_default() -> Result<Self> {
-        let memories_root = memories_root_dir()?;
+        let marker = memories_root_dir()?;
+        log::info!(
+            "memory: store ready; files are written under each user data tree ({})",
+            marker.display()
+        );
         Ok(Self {
             slots: RwLock::new(HashMap::new()),
-            memories_root,
         })
     }
 
+    /// 调用方给出的目录不再作为记忆文件的位置。文件写到该用户的 data/memories。
     pub fn open_in_dir(memories_root: PathBuf) -> Self {
-        let _ = fs::create_dir_all(&memories_root);
+        log::warn!(
+            "memory: ignoring supplied root {}; files go to the user data tree",
+            memories_root.display()
+        );
         Self {
             slots: RwLock::new(HashMap::new()),
-            memories_root,
         }
     }
 
@@ -96,13 +101,23 @@ impl MemoryStore {
             .clone()
     }
 
+    /// 记忆文件所在的执行环境（**后台用途**）。
+    ///
+    /// 记忆是后台上下文：容器 / 远端档位下只复用已存在的用户环境，拿不到就报错。
+    /// **不回落**宿主视图——回落会把笔记写到容器看不见的地方（容器的 `/data` 就是
+    /// 用户卷的挂载源，写到宿主别处等于写丢）。
+    fn env_for(session_user_id: &str) -> Result<Arc<dyn Environment>> {
+        user_env(session_user_id, EnvUse::Background)
+    }
+
     /// Load this user's files into an isolated in-memory slot (idempotent).
     pub fn ensure_loaded(&self, session_user_id: &str) -> Result<()> {
         let slot = self.slot(session_user_id);
         if slot.read().hydrated {
             return Ok(());
         }
-        self.reload_into(&slot, session_user_id)
+        let env = Self::env_for(session_user_id)?;
+        self.reload_into(env.as_ref(), &slot, session_user_id)
     }
 
     /// Switch-style alias used by chat/tool paths; does not clobber other users.
@@ -111,30 +126,47 @@ impl MemoryStore {
     }
 
     pub fn reload_snapshot_for_conversation(&self, conversation_id: &str) -> Result<()> {
-        let uid = crate::user_storage::session_user_id_for_conversation(conversation_id);
+        let uid = crate::user_storage::session_user_id_for_conversation(conversation_id)?;
         self.reload_snapshot_for(&uid)
     }
 
-    pub fn memories_dir_for_user(&self, session_user_id: &str) -> PathBuf {
-        self.user_base_dir(session_user_id)
+    /// 记忆目录（**环境坐标**）：`env.data_root()/memories`。
+    pub fn memories_dir_for_user(&self, session_user_id: &str) -> Result<PathBuf> {
+        let env = Self::env_for(session_user_id)?;
+        Self::user_base_dir(env.as_ref())
     }
 
-    fn user_base_dir(&self, session_user_id: &str) -> PathBuf {
-        self.memories_root
-            .join(user_storage_segment(session_user_id))
+    /// 记忆目录（**环境坐标**）：`env.data_root()/memories`。
+    ///
+    /// local 档位就是宿主上的用户数据卷（`{app_data}/users/{key}/data/memories`），
+    /// 容器档位是容器里的 `/data/memories`——两者是同一份卷（`/data` 的挂载源），
+    /// 所以目录必须由环境回答，不能由进程所在的宿主推。
+    fn user_base_dir(env: &dyn Environment) -> Result<PathBuf> {
+        let data_root = env.data_root();
+        if data_root.as_os_str().is_empty() {
+            anyhow::bail!("执行环境缺少数据卷根，无法读写记忆");
+        }
+        Ok(data_root.join("memories"))
     }
 
     pub fn reload_snapshot_for(&self, session_user_id: &str) -> Result<()> {
         let slot = self.slot(session_user_id);
-        self.reload_into(&slot, session_user_id)
+        let env = Self::env_for(session_user_id)?;
+        self.reload_into(env.as_ref(), &slot, session_user_id)
     }
 
-    fn reload_into(&self, slot: &MemorySlot, session_user_id: &str) -> Result<()> {
-        let base_dir = self.user_base_dir(session_user_id);
-        fs::create_dir_all(&base_dir)
+    fn reload_into(
+        &self,
+        env: &dyn Environment,
+        slot: &MemorySlot,
+        session_user_id: &str,
+    ) -> Result<()> {
+        let base_dir = Self::user_base_dir(env)?;
+        env.create_dir_all(&base_dir)
             .with_context(|| format!("create memories dir {}", base_dir.display()))?;
-        let memory_entries = Self::read_entries(&base_dir.join(MemoryTarget::Memory.file_name()))?;
-        let user_entries = Self::read_entries(&base_dir.join(MemoryTarget::User.file_name()))?;
+        let memory_entries =
+            Self::read_entries(env, &base_dir.join(MemoryTarget::Memory.file_name()))?;
+        let user_entries = Self::read_entries(env, &base_dir.join(MemoryTarget::User.file_name()))?;
         let snapshot_memory = Self::render_snapshot_block(
             MemoryTarget::Memory,
             &memory_entries,
@@ -209,13 +241,21 @@ impl MemoryStore {
             .map(|n| n as usize)
             .unwrap_or(DEFAULT_USER_CHAR_LIMIT);
 
+        let env = Self::env_for(session_user_id)?;
         let result = match action {
             "add" => {
                 let content = content
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow!("Content is required for 'add'."))?;
-                self.add(session_user_id, target, content, memory_limit, user_limit)?
+                self.add(
+                    env.as_ref(),
+                    session_user_id,
+                    target,
+                    content,
+                    memory_limit,
+                    user_limit,
+                )?
             }
             "replace" => {
                 let old_text = old_text
@@ -227,6 +267,7 @@ impl MemoryStore {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow!("content is required for 'replace'."))?;
                 self.replace(
+                    env.as_ref(),
                     session_user_id,
                     target,
                     old_text,
@@ -240,7 +281,7 @@ impl MemoryStore {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow!("old_text is required for 'remove'."))?;
-                self.remove(session_user_id, target, old_text)?
+                self.remove(env.as_ref(), session_user_id, target, old_text)?
             }
             _ => {
                 return Err(anyhow!(
@@ -253,6 +294,7 @@ impl MemoryStore {
 
     fn add(
         &self,
+        env: &dyn Environment,
         session_user_id: &str,
         target: MemoryTarget,
         content: &str,
@@ -262,7 +304,7 @@ impl MemoryStore {
         let limit = self.char_limit(target, memory_limit, user_limit);
         let slot = self.slot(session_user_id);
         let mut g = slot.write();
-        self.reload_target_under_lock(session_user_id, &mut g, target)?;
+        self.reload_target_under_lock(env, &mut g, target)?;
         let entries = self.entries_mut(&mut g, target);
         if entries.iter().any(|e| e == content) {
             return Ok(self.success_response(
@@ -289,12 +331,13 @@ impl MemoryStore {
         }
         entries.push(content.to_string());
         let out_entries = entries.clone();
-        self.persist_under_lock(session_user_id, &g, target)?;
+        self.persist_under_lock(env, &g, target)?;
         Ok(self.success_response(target, &out_entries, limit, Some("Entry added.")))
     }
 
     fn replace(
         &self,
+        env: &dyn Environment,
         session_user_id: &str,
         target: MemoryTarget,
         old_text: &str,
@@ -305,7 +348,7 @@ impl MemoryStore {
         let limit = self.char_limit(target, memory_limit, user_limit);
         let slot = self.slot(session_user_id);
         let mut g = slot.write();
-        self.reload_target_under_lock(session_user_id, &mut g, target)?;
+        self.reload_target_under_lock(env, &mut g, target)?;
         let entries = self.entries_mut(&mut g, target);
         let matches: Vec<usize> = entries
             .iter()
@@ -351,16 +394,22 @@ impl MemoryStore {
         }
         entries[idx] = new_content.to_string();
         let out_entries = entries.clone();
-        self.persist_under_lock(session_user_id, &g, target)?;
+        self.persist_under_lock(env, &g, target)?;
         Ok(self.success_response(target, &out_entries, limit, Some("Entry replaced.")))
     }
 
-    fn remove(&self, session_user_id: &str, target: MemoryTarget, old_text: &str) -> Result<Value> {
+    fn remove(
+        &self,
+        env: &dyn Environment,
+        session_user_id: &str,
+        target: MemoryTarget,
+        old_text: &str,
+    ) -> Result<Value> {
         let limit = DEFAULT_MEMORY_CHAR_LIMIT; // usage string only
         let user_limit = DEFAULT_USER_CHAR_LIMIT;
         let slot = self.slot(session_user_id);
         let mut g = slot.write();
-        self.reload_target_under_lock(session_user_id, &mut g, target)?;
+        self.reload_target_under_lock(env, &mut g, target)?;
         let entries = self.entries_mut(&mut g, target);
         let matches: Vec<usize> = entries
             .iter()
@@ -391,7 +440,7 @@ impl MemoryStore {
         }
         entries.remove(matches[0]);
         let out_entries = entries.clone();
-        self.persist_under_lock(session_user_id, &g, target)?;
+        self.persist_under_lock(env, &g, target)?;
         let lim = self.char_limit(target, limit, user_limit);
         Ok(self.success_response(target, &out_entries, lim, Some("Entry removed.")))
     }
@@ -422,8 +471,8 @@ impl MemoryStore {
         o
     }
 
-    fn path_for(&self, session_user_id: &str, target: MemoryTarget) -> PathBuf {
-        self.user_base_dir(session_user_id).join(target.file_name())
+    fn path_for(env: &dyn Environment, target: MemoryTarget) -> Result<PathBuf> {
+        Ok(Self::user_base_dir(env)?.join(target.file_name()))
     }
 
     fn char_limit(&self, target: MemoryTarget, memory_limit: usize, user_limit: usize) -> usize {
@@ -446,12 +495,13 @@ impl MemoryStore {
 
     fn reload_target_under_lock(
         &self,
-        session_user_id: &str,
+        env: &dyn Environment,
         g: &mut MemoryStoreInner,
         target: MemoryTarget,
     ) -> Result<()> {
-        let path = self.path_for(session_user_id, target);
+        let path = Self::path_for(env, target)?;
         if let Some(bak) = Self::detect_external_drift(
+            env,
             &path,
             self.char_limit(target, DEFAULT_MEMORY_CHAR_LIMIT, DEFAULT_USER_CHAR_LIMIT),
         )? {
@@ -461,7 +511,7 @@ impl MemoryStore {
                 bak.display()
             ));
         }
-        let fresh = Self::read_entries(&path)?;
+        let fresh = Self::read_entries(env, &path)?;
         match target {
             MemoryTarget::Memory => g.memory_entries = fresh,
             MemoryTarget::User => g.user_entries = fresh,
@@ -471,7 +521,7 @@ impl MemoryStore {
 
     fn persist_under_lock(
         &self,
-        session_user_id: &str,
+        env: &dyn Environment,
         g: &MemoryStoreInner,
         target: MemoryTarget,
     ) -> Result<()> {
@@ -479,14 +529,15 @@ impl MemoryStore {
             MemoryTarget::Memory => &g.memory_entries,
             MemoryTarget::User => &g.user_entries,
         };
-        Self::write_entries(&self.path_for(session_user_id, target), entries)
+        Self::write_entries(env, &Self::path_for(env, target)?, entries)
     }
 
-    fn read_entries(path: &Path) -> Result<Vec<String>> {
-        if !path.exists() {
+    fn read_entries(env: &dyn Environment, path: &Path) -> Result<Vec<String>> {
+        if !env.exists(path) {
             return Ok(vec![]);
         }
-        let raw = fs::read_to_string(path)
+        let raw = env
+            .read_to_string(path)
             .with_context(|| format!("read memory file {}", path.display()))?;
         if raw.trim().is_empty() {
             return Ok(vec![]);
@@ -500,9 +551,14 @@ impl MemoryStore {
         Ok(dedupe_preserve_order(entries))
     }
 
-    fn write_entries(path: &Path, entries: &[String]) -> Result<()> {
+    /// 原子写：先写 `*.md.tmp` 再 `env.rename`。
+    ///
+    /// 落盘坐标与原子性都由环境回答——容器档位下 `write_file_sync` / `rename` 是环境侧
+    /// 的写入与改名，不再假设进程就在宿主上。**必须 fsync**：记忆丢了没有第二次机会，
+    /// 只进页缓存的字节被 kill / 断电就没了。
+    fn write_entries(env: &dyn Environment, path: &Path, entries: &[String]) -> Result<()> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            env.create_dir_all(parent)?;
         }
         let content = if entries.is_empty() {
             String::new()
@@ -510,13 +566,10 @@ impl MemoryStore {
             entries.join(ENTRY_DELIMITER)
         };
         let tmp = path.with_extension("md.tmp");
-        {
-            let mut f = fs::File::create(&tmp)
-                .with_context(|| format!("create temp memory file {}", tmp.display()))?;
-            f.write_all(content.as_bytes())?;
-            f.sync_all().ok();
-        }
-        fs::rename(&tmp, path).with_context(|| format!("atomic rename to {}", path.display()))?;
+        env.write_file_sync(&tmp, content.as_bytes())
+            .with_context(|| format!("create temp memory file {}", tmp.display()))?;
+        env.rename(&tmp, path)
+            .with_context(|| format!("atomic rename to {}", path.display()))?;
         Ok(())
     }
 
@@ -545,11 +598,15 @@ impl MemoryStore {
         entries.join(ENTRY_DELIMITER).chars().count()
     }
 
-    fn detect_external_drift(path: &Path, char_limit: usize) -> Result<Option<PathBuf>> {
-        if !path.exists() {
+    fn detect_external_drift(
+        env: &dyn Environment,
+        path: &Path,
+        char_limit: usize,
+    ) -> Result<Option<PathBuf>> {
+        if !env.exists(path) {
             return Ok(None);
         }
-        let raw = fs::read_to_string(path)?;
+        let raw = env.read_to_string(path)?;
         if raw.trim().is_empty() {
             return Ok(None);
         }
@@ -570,7 +627,7 @@ impl MemoryStore {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let bak = path.with_extension(format!("md.bak.{ts}"));
-        fs::copy(path, &bak)?;
+        env.copy_file(path, &bak)?;
         log::warn!(
             "memory: external drift on {}; backup at {}",
             path.display(),
@@ -620,23 +677,55 @@ pub fn skill_review_due(cumulative_tool_iters: u32, interval: u32) -> bool {
 mod tests {
     use super::*;
     use crate::models::{ChatMessage, Role};
+    use crate::test_support::{isolate_app_data_dir, AppDataDirGuard};
+
+    fn isolated_store() -> (AppDataDirGuard, MemoryStore) {
+        let guard = isolate_app_data_dir();
+        let store = MemoryStore::open_default().unwrap();
+        (guard, store)
+    }
+
+    /// 记忆读写走 `user_env(uid, EnvUse::Background)`：先把该用户的环境登记进用户索引
+    /// （根就在本用例的临时 app data 下），公开入口才能按用户拿到同一棵树。
+    fn register_user_env(uid: &str) {
+        let layout = crate::user_data_paths::ensure_user_layout(
+            uid,
+            "",
+            crate::env::host_view_skill_bucket_mode(),
+        )
+        .expect("user layout");
+        crate::env::session_env::remember_user_env_for_test(
+            uid,
+            &layout.home,
+            &layout.data,
+            &layout.data.join("workspaces"),
+        );
+    }
+
+    /// 摘掉用户级环境缓存。
+    ///
+    /// 缓存是**进程级**的：留着就把「指向已删临时目录的环境」递给下一个用例
+    /// （每个用例各自一个临时 app data 根），所以用例结束要清掉自己用过的用户。
+    fn forget_user_env(uid: &str) {
+        crate::env::session_env::forget_user_env(&crate::user_key::user_key(uid));
+    }
 
     #[test]
     fn add_replace_remove_roundtrip() {
-        let store = MemoryStore::open_in_dir(
-            std::env::temp_dir().join(format!("pointer_mem_test_{}", uuid::Uuid::new_v4())),
-        );
-        store.reload_snapshot_for("").unwrap();
+        let (_guard, store) = isolated_store();
+        let uid = "mem-roundtrip";
+        register_user_env(uid);
+        store.reload_snapshot_for(uid).unwrap();
         let add = store
             .dispatch_tool(
-                "",
+                uid,
                 &json!({"action": "add", "target": "memory", "content": "Prefers Rust"}),
             )
             .unwrap();
         assert!(add.contains("\"success\":true"));
         let rep = store
             .dispatch_tool(
-                "",
+                uid,
                 &json!({
                     "action": "replace",
                     "target": "memory",
@@ -648,7 +737,7 @@ mod tests {
         assert!(rep.contains("\"success\":true"));
         let rem = store
             .dispatch_tool(
-                "",
+                uid,
                 &json!({
                     "action": "remove",
                     "target": "memory",
@@ -657,77 +746,157 @@ mod tests {
             )
             .unwrap();
         assert!(rem.contains("\"success\":true"));
-        store.reload_snapshot_for("").unwrap();
-        let blocks = store.snapshot_blocks("", true, false);
+        store.reload_snapshot_for(uid).unwrap();
+        let blocks = store.snapshot_blocks(uid, true, false);
         assert!(blocks.is_empty());
+        forget_user_env(uid);
     }
 
     #[test]
     fn per_user_memory_dirs_are_isolated() {
-        let root = std::env::temp_dir().join(format!("pointer_mem_users_{}", uuid::Uuid::new_v4()));
-        let store = MemoryStore::open_in_dir(root.clone());
+        let (_guard, store) = isolated_store();
+        let (uid_a, uid_b) = ("mem-iso-a", "mem-iso-b");
+        register_user_env(uid_a);
+        register_user_env(uid_b);
         store
             .dispatch_tool(
-                "user-a",
+                uid_a,
                 &json!({"action": "add", "target": "memory", "content": "A note"}),
             )
             .unwrap();
         store
             .dispatch_tool(
-                "user-b",
+                uid_b,
                 &json!({"action": "add", "target": "memory", "content": "B note"}),
             )
             .unwrap();
-        store.reload_snapshot_for("user-a").unwrap();
-        let blocks = store.snapshot_blocks("user-a", true, false);
+        store.reload_snapshot_for(uid_a).unwrap();
+        let blocks = store.snapshot_blocks(uid_a, true, false);
         assert_eq!(blocks.len(), 1);
         assert!(blocks[0].contains("A note"));
         assert!(!blocks[0].contains("B note"));
-        store.reload_snapshot_for("user-b").unwrap();
-        let blocks_b = store.snapshot_blocks("user-b", true, false);
+        store.reload_snapshot_for(uid_b).unwrap();
+        let blocks_b = store.snapshot_blocks(uid_b, true, false);
         assert!(blocks_b[0].contains("B note"));
         assert!(!blocks_b[0].contains("A note"));
-        assert!(root
-            .join(user_storage_segment("user-a"))
-            .join("MEMORY.md")
-            .is_file());
-        assert!(root
-            .join(user_storage_segment("user-b"))
-            .join("MEMORY.md")
-            .is_file());
+        let dir_a = crate::user_data_paths::memories_host_dir(uid_a, "").unwrap();
+        let dir_b = crate::user_data_paths::memories_host_dir(uid_b, "").unwrap();
+        assert_ne!(dir_a, dir_b);
+        assert!(dir_a.join("MEMORY.md").is_file());
+        assert!(dir_b.join("MEMORY.md").is_file());
+        assert!(
+            !dir_a.starts_with(crate::user_storage::memories_root_dir().unwrap()),
+            "记忆不能写回系统目录的 memories/"
+        );
+        forget_user_env(uid_a);
+        forget_user_env(uid_b);
     }
 
     #[test]
     fn concurrent_users_do_not_share_snapshot_slot() {
-        let root =
-            std::env::temp_dir().join(format!("pointer_mem_concurrent_{}", uuid::Uuid::new_v4()));
-        let store = std::sync::Arc::new(MemoryStore::open_in_dir(root));
+        let (_guard, store) = isolated_store();
+        let (uid_a, uid_b) = ("mem-cc-a", "mem-cc-b");
+        register_user_env(uid_a);
+        register_user_env(uid_b);
+        let store = std::sync::Arc::new(store);
         std::thread::scope(|scope| {
             let a = store.clone();
             scope.spawn(move || {
                 a.dispatch_tool(
-                    "user-a",
+                    uid_a,
                     &json!({"action": "add", "target": "memory", "content": "A concurrent"}),
                 )
                 .unwrap();
-                a.reload_snapshot_for("user-a").unwrap();
-                let blocks = a.snapshot_blocks("user-a", true, false);
+                a.reload_snapshot_for(uid_a).unwrap();
+                let blocks = a.snapshot_blocks(uid_a, true, false);
                 assert!(blocks[0].contains("A concurrent"));
                 assert!(!blocks[0].contains("B concurrent"));
             });
             let b = store.clone();
             scope.spawn(move || {
                 b.dispatch_tool(
-                    "user-b",
+                    uid_b,
                     &json!({"action": "add", "target": "memory", "content": "B concurrent"}),
                 )
                 .unwrap();
-                b.reload_snapshot_for("user-b").unwrap();
-                let blocks = b.snapshot_blocks("user-b", true, false);
+                b.reload_snapshot_for(uid_b).unwrap();
+                let blocks = b.snapshot_blocks(uid_b, true, false);
                 assert!(blocks[0].contains("B concurrent"));
                 assert!(!blocks[0].contains("A concurrent"));
             });
         });
+        forget_user_env(uid_a);
+        forget_user_env(uid_b);
+    }
+
+    /// 记忆按 `EnvUse::Background` 取环境：写与读都落在**环境**给出的数据卷里。
+    #[test]
+    fn memory_roundtrip_through_background_env() {
+        let (_guard, store) = isolated_store();
+        let uid = "mem-bg-roundtrip";
+        register_user_env(uid);
+        let env = MemoryStore::env_for(uid).expect("background env");
+        let base = MemoryStore::user_base_dir(env.as_ref()).expect("memories dir");
+        assert!(
+            base.starts_with(env.data_root()),
+            "记忆目录必须由环境的数据卷根拼出来：{}",
+            base.display()
+        );
+
+        let out = store
+            .dispatch_tool(
+                uid,
+                &json!({"action": "add", "target": "memory", "content": "背景环境笔记"}),
+            )
+            .unwrap();
+        assert!(out.contains("\"success\":true"));
+
+        let raw = env
+            .read_to_string(&base.join("MEMORY.md"))
+            .expect("read memory file through env");
+        assert!(raw.contains("背景环境笔记"));
+
+        // 换一个 store（空 slots）读回：读路径同样走环境，而不是进程所在的宿主。
+        let fresh = MemoryStore::open_default().unwrap();
+        let blocks = fresh.snapshot_blocks(uid, true, false);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].contains("背景环境笔记"));
+        forget_user_env(uid);
+    }
+
+    /// 环境回答不了数据卷根时报错，**不回落**宿主目录。
+    #[test]
+    fn env_without_data_root_fails_closed() {
+        let (_guard, store) = isolated_store();
+        let uid = "mem-fail-closed";
+        let slot = store.slot(uid);
+        // 整机 `LocalEnv` 的 `data_root` 是空的：它描述的是「整机宿主」，不是用户卷。
+        let host_root = tempfile::tempdir().expect("temp host root");
+        let host_only = crate::env::LocalEnv::new(host_root.path());
+        let err = store
+            .reload_into(&host_only, &slot, uid)
+            .expect_err("没有数据卷根必须报错");
+        assert!(
+            err.to_string().contains("数据卷根"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_dir(host_root.path()).expect("read host root").count(),
+            0,
+            "记忆不能回落到宿主目录"
+        );
+        assert!(!slot.read().hydrated, "失败不应把槽位标成已加载");
+    }
+
+    /// 拿不到用户环境（空用户 id）时明确报错，而不是写进某个宿主目录。
+    #[test]
+    fn empty_user_id_reports_missing_env() {
+        let (_guard, store) = isolated_store();
+        let err = store.ensure_loaded("").expect_err("空用户 id 必须报错");
+        assert!(
+            err.to_string().contains("无法确定用户"),
+            "unexpected error: {err:#}"
+        );
     }
 
     #[test]

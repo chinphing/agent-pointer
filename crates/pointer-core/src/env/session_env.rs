@@ -1,0 +1,3478 @@
+//! 会话 ↔ 执行环境绑定（设计文档 §7.1 B3）。
+//!
+//! 职责：
+//!
+//! 1. 按 §3.4 的三层规则决定本会话用 `local` 还是 `headless`；
+//! 2. `headless` 时创建 / 复用远端沙箱（按会话缓存），并把它绑到 thread-local `EnvironmentGuard`；
+//! 3. 会话结束 / 空闲超时后回收沙箱。
+//!
+//! 约定：`resolve_session_env` 返回 `None` 表示"本会话走 local 档位"（宿主直跑）。
+//!
+//! **local 档位也要绑定**：绑定的是 `LocalEnv`（工作区 = 会话工作区，路径映射恒等）。
+//! 沙箱档位的部署里，"admin 走宿主 + 普通用户走沙箱"要能并存；不绑的话工具线程
+//! 查不到环境，`effective_env()` 会按**部署档位**返回 `DeniedEnv`，admin 的宿主
+//! 工具全线报"工作区不存在"。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+
+use super::mounts::{MountPlan, SkillRoot};
+use super::provider::{Backend, ProviderConfig, ResolvedEnv, Tier};
+use super::remote::{RemoteEnv, RemoteSpec};
+use super::{current_session, Environment, EnvironmentGuard, SessionEnv};
+
+/// 沙箱空闲多久后回收（下次同会话再来会重建）。
+const IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// 沙箱默认资源配额：2 核 / 4 GB / 10 GB。
+///
+/// 不给配额时单个容器能吃满宿主——一个用户跑飞会拖垮同一台机器上的所有会话。
+const DEFAULT_SANDBOX_CPUS: f32 = 2.0;
+const DEFAULT_SANDBOX_MEMORY_MB: u32 = 4096;
+const DEFAULT_SANDBOX_DISK_MB: u32 = 10240;
+
+/// Cache id for a reusable Environment.
+///
+/// Authenticated users share one Environment across conversations. Anonymous
+/// sessions keep a conversation-scoped Environment.
+fn sandbox_cache_id(
+    session_user_id: &str,
+    conversation_id: &str,
+    backend: crate::env::provider::Backend,
+    tier: Tier,
+    template: &str,
+) -> String {
+    let scope = if session_user_id.trim().is_empty() {
+        format!("c:{}", conversation_id.trim())
+    } else {
+        format!("u:{}", crate::user_key::user_key(session_user_id))
+    };
+    format!(
+        "{scope}:{}:{}:{}",
+        backend.as_str(),
+        tier.as_str(),
+        template.trim()
+    )
+}
+
+fn conversation_bindings() -> &'static Mutex<HashMap<String, String>> {
+    static BINDINGS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    BINDINGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_binding(conversation_id: &str, cache_id: &str) {
+    if let Ok(mut map) = conversation_bindings().lock() {
+        map.insert(conversation_id.to_string(), cache_id.to_string());
+    }
+    // 会话绑定与用户绑定同源：`cache_id` 只由 [`sandbox_cache_id`] 生成，登录用户的
+    // 形状是 `u:<user_key>:...`（`user_key` 已归一成 `[a-z0-9_-]`，不含分隔符）。
+    // 在这里顺手登记用户索引，避免在每个建/复用点各写一遍、也避免查询时扫全表猜归属。
+    if let Some(key) = cache_id
+        .strip_prefix("u:")
+        .and_then(|rest| rest.split(':').next())
+    {
+        remember_user_binding(key, cache_id);
+    }
+}
+
+fn binding_for(conversation_id: &str) -> Option<String> {
+    conversation_bindings()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(conversation_id).cloned())
+}
+
+fn bindings_for_cache_id(cache_id: &str) -> usize {
+    conversation_bindings()
+        .lock()
+        .map(|map| map.values().filter(|id| id.as_str() == cache_id).count())
+        .unwrap_or(0)
+}
+
+/// 生效的沙箱配额。
+///
+/// `POINTER_SERVER_ENVIRONMENT_{CPUS,MEMORY_MB,DISK_MB}` 覆盖默认值；
+/// 显式设成 `0` 表示**不限制**（给需要跑重活的部署留后门）。
+pub fn sandbox_resource_limits() -> (Option<f32>, Option<u32>, Option<u32>) {
+    fn disabled(key: &str) -> bool {
+        std::env::var(key).map(|v| v.trim() == "0").unwrap_or(false)
+    }
+    let cpus = if disabled("POINTER_SERVER_ENVIRONMENT_CPUS") {
+        None
+    } else {
+        Some(crate::server_config::environment_cpus().unwrap_or(DEFAULT_SANDBOX_CPUS))
+    };
+    let memory_mb = if disabled("POINTER_SERVER_ENVIRONMENT_MEMORY_MB") {
+        None
+    } else {
+        Some(crate::server_config::environment_memory_mb().unwrap_or(DEFAULT_SANDBOX_MEMORY_MB))
+    };
+    let disk_mb = if disabled("POINTER_SERVER_ENVIRONMENT_DISK_MB") {
+        None
+    } else {
+        Some(crate::server_config::environment_disk_mb().unwrap_or(DEFAULT_SANDBOX_DISK_MB))
+    };
+    (cpus, memory_mb, disk_mb)
+}
+
+struct Cached {
+    env: Arc<RemoteEnv>,
+    last_used: Instant,
+}
+
+fn cache() -> &'static Mutex<HashMap<String, Cached>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Cached>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// local 档位的会话环境缓存。
+///
+/// 为什么需要：沙箱档位的部署里，工具线程（`spawn_blocking` / tokio 换线程）靠
+/// [`env_for_conversation`] 按会话重放绑定。local 档位以前什么都不绑，重放时查不到
+/// → `effective_env()` 按**部署档位**返回 `DeniedEnv`，admin 的宿主工具全线报
+/// 「工作区目录无效或不存在」。这里按会话记一份 `LocalEnv`，让"admin 走宿主 +
+/// 普通用户走沙箱"在同一个进程里并存。
+///
+/// 不需要空闲淘汰：`LocalEnv` 只有几个路径，没有可回收的资源；会话删除时由
+/// [`release`] 摘掉。
+fn local_cache() -> &'static Mutex<HashMap<String, SessionEnv>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, SessionEnv>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_local(conversation_id: &str, env: SessionEnv) {
+    if let Ok(mut map) = local_cache().lock() {
+        map.insert(conversation_id.to_string(), env);
+    }
+}
+
+/// 测试用：等价于跑过一次 local 档位的 [`bind_and_resolve_workspace`]。
+#[cfg(test)]
+pub(crate) fn remember_local_for_test(conversation_id: &str, workspace: &Path) {
+    let session = SessionEnv::open_roots(
+        &format!("c:{conversation_id}"),
+        workspace,
+        workspace,
+        workspace,
+    )
+    .expect("test session");
+    remember_local(conversation_id, session);
+}
+
+/// 测试用：直接登记一个会话的执行环境（任意档位，不起沙箱）。
+#[cfg(test)]
+pub(crate) fn remember_env_for_test(conversation_id: &str, env: Arc<dyn Environment>) {
+    if let Ok(mut map) = test_bound_cache().lock() {
+        map.insert(conversation_id.to_string(), env);
+    }
+}
+
+#[cfg(test)]
+fn test_bound_cache() -> &'static Mutex<HashMap<String, Arc<dyn Environment>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<dyn Environment>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn test_bound_for(conversation_id: &str) -> Option<Arc<dyn Environment>> {
+    test_bound_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(conversation_id).cloned())
+}
+
+pub fn bound_session(conversation_id: &str) -> Option<SessionEnv> {
+    cached_local(conversation_id)
+}
+
+fn cached_local(conversation_id: &str) -> Option<SessionEnv> {
+    local_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(conversation_id).cloned())
+}
+
+// ---------------------------------------------------------------------------
+// 用户级：不经过会话，直接按用户查已建好的环境（设计稿 3A.1）。
+// ---------------------------------------------------------------------------
+
+/// `user_key` → 该用户沙箱的缓存键（`u:<key>:<backend>:<tier>:<template>`）。
+///
+/// 为什么不用「查缓存时扫键前缀」：那要靠字符串形状推断归属，键格式一变（或
+/// `user_key` 里出现分隔符）就会把别人的环境认成自己的，而且每查一次要扫全表。
+/// 这里改成显式映射：写入点只有一个（[`remember_binding`] 在真正建/复用沙箱时被
+/// 调用，键由 [`sandbox_cache_id`] 生成），查询是纯查表 O(1)，归属由写入点决定。
+/// 键本身仍然只有 [`sandbox_cache_id`] 一种（不另建 key）。
+fn user_env_bindings() -> &'static Mutex<HashMap<String, String>> {
+    static BINDINGS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    BINDINGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_user_binding(user_key: &str, cache_id: &str) {
+    let key = user_key.trim();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = user_env_bindings().lock() {
+        map.insert(key.to_string(), cache_id.to_string());
+    }
+}
+
+fn user_binding_for(user_key: &str) -> Option<String> {
+    user_env_bindings()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(user_key).cloned())
+}
+
+/// 用户级 local 档位环境：`home` / `data` 固定是该用户树，工作区是该用户 `data`
+/// 下的默认工作区。
+///
+/// 与 [`local_cache`] 分开存：会话环境带的是**这个会话**选中的工作区，用户级取的
+/// 是默认工作区——同一用户的两个会话可能选不同目录，用户级不能借用其中一个。
+fn user_local_cache() -> &'static Mutex<HashMap<String, SessionEnv>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, SessionEnv>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_user_local(session_user_id: &str, session: SessionEnv) {
+    let uid = session_user_id.trim();
+    if uid.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = user_local_cache().lock() {
+        map.insert(crate::user_key::user_key(uid), session);
+    }
+}
+
+/// 按用户查已建好的执行环境（**不依赖会话、不依赖线程局部**）。
+///
+/// 容器档位查沙箱缓存（缓存键在登录用户下与会话无关），local 档位查用户级
+/// `LocalEnv`。都没有返回 `None`——调用方（[`crate::user_ctx::get_or_create`]）据此
+/// 决定是否新建，**不允许**回落宿主。
+///
+/// 命中会刷新沙箱活跃时间（和 [`env_for_conversation`] 一致）：按用户查是一次真实
+/// 访问，不是面板轮询。轮询场景要用只读版本时再单独加 `*_peek`。
+pub fn env_for_user(user_key: &str) -> Option<Arc<dyn Environment>> {
+    let key = user_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(session) = user_local_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(key).cloned())
+    {
+        return Some(session.environment());
+    }
+    let cache_id = user_binding_for(key)?;
+    if let Ok(mut map) = cache().lock() {
+        if let Some(hit) = map.get_mut(&cache_id) {
+            hit.last_used = Instant::now();
+            return Some(hit.env.clone() as Arc<dyn Environment>);
+        }
+    }
+    if let Ok(mut map) = docker_cache().lock() {
+        evict_idle_docker(&mut map, Instant::now());
+        if let Some((hit, last_used)) = map.get_mut(&cache_id) {
+            *last_used = Instant::now();
+            return Some(hit.clone() as Arc<dyn Environment>);
+        }
+    }
+    None
+}
+
+/// 建/取某个用户的执行环境；拿不到就报错，**不回落宿主**。
+///
+/// local 档位直接建用户树的 `LocalEnv`（不碰网络）；容器档位只**复用**已存在的
+/// 沙箱（登录预热建好的那份，或会话建好的那份），不在这里起容器——后台循环
+/// （MCP watchdog / 技能 curator）会遍历磁盘上所有已知用户，在这里建容器等于
+/// 给每个用户都拉一个沙箱。
+///
+/// 需要「真的把容器建出来」的只有登录预热，走 [`ensure_user_env_for_warm`]。
+///
+/// 远程 envd 档位仍然拿不到（沙箱地址按会话分配），保持报错、不擅自起沙箱。
+pub(crate) fn ensure_user_env(user_id: &str) -> Result<Arc<dyn Environment>> {
+    ensure_user_env_impl(user_id, false)
+}
+
+/// 登录预热用：容器档位下按用户把沙箱容器**建出来**（[`crate::user_ctx::warm`] 专用）。
+///
+/// 与 [`ensure_user_env`] 的唯一差别就是容器档位允许新建；拿到之后写进沙箱缓存与
+/// 用户索引，首回合 [`acquire_docker`] 直接复用同一个容器。
+pub(crate) fn ensure_user_env_for_warm(user_id: &str) -> Result<Arc<dyn Environment>> {
+    ensure_user_env_impl(user_id, true)
+}
+
+/// 该用户数据卷的**宿主视图**：`home` / `data` 两棵树在宿主上的 `LocalEnv`。
+///
+/// 只给**只读**入口用（聊天附件预览 / 下载 / 流播）：会话没有沙箱时，文件本来就在
+/// 该用户的卷里。docker / desktop 档位下 guest `/home`、`/data` 就是这两棵宿主目录的
+/// bind mount 源（[`MountPlan::for_session_with_options`]），所以宿主视图读到的是
+/// **同一份字节**；远端 envd 档位没有这层同源关系，回落只会得到「文件不存在」——
+/// 那也比拿宿主同名文件冒充、或者为一次 GET 去建沙箱要好。
+///
+/// 三条边界，缺一条就会变成另一个东西：
+///
+/// - **不建容器**：一次 GET 不该有 `docker run` 这种副作用。要建容器的只有登录预热
+///   （[`ensure_user_env_for_warm`]）；[`ensure_user_env`] 在容器档位下会直接报
+///   「还没有已创建的沙箱」，所以不能拿它当只读回落。
+/// - **不是整机直通**：[`crate::env::LocalEnv::for_user`] 只挂该用户的 home / data
+///   （外加该用户 `data/workspaces`），不是 [`crate::env::LocalEnv::new`] 的恒等映射。
+/// - **不越权**：`home_root` / `data_root` 只指向这个 `user_id` 的树，不是别人的；
+///   路径归属仍由原有两层判——rel 自带的会话段 / 显式 actor（`media_abs_path`），
+///   以及入口层的 `require_media_rel_access`（跨用户 403）。这份视图不放大任何一层。
+pub fn user_host_view_env(user_id: &str) -> Result<Arc<dyn Environment>> {
+    user_host_view_env_for(user_id, "")
+}
+
+/// [`user_host_view_env`] 的**带会话**版本：匿名会话的用户树是
+/// `users/anon/{conversation}`（[`crate::user_data_paths::user_tree_dir`]），没有
+/// user id 可查，必须把会话 id 一起给。登录用户忽略 `conversation_id`——归属规则与
+/// `user_data_paths` 同源，不在这里另起一套。
+pub fn user_host_view_env_for(
+    session_user_id: &str,
+    conversation_id: &str,
+) -> Result<Arc<dyn Environment>> {
+    let uid = session_user_id.trim();
+    let conv = conversation_id.trim();
+    if uid.is_empty() && conv.is_empty() {
+        anyhow::bail!("无法确定用户（空用户 id 且无会话 id）的数据卷宿主视图");
+    }
+    let layout = crate::user_data_paths::ensure_user_layout(
+        uid,
+        conv,
+        crate::env::host_view_skill_bucket_mode(),
+    )?;
+    let workspace = layout.data.join("workspaces");
+    std::fs::create_dir_all(&workspace)
+        .with_context(|| format!("create workspace {}", workspace.display()))?;
+    Ok(Arc::new(crate::env::LocalEnv::for_user(
+        layout.home,
+        layout.data,
+        workspace,
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// 后台任务 / 建环境流程取环境的唯一入口（设计 §11.3 / §11.4）。
+// ---------------------------------------------------------------------------
+
+/// 取用户环境的**用途**。
+///
+/// 用途决定「拿哪个环境」，不是「怎么用」：同一个 `user_id` 在不同用途下可能是不同
+/// 的实例（容器里的用户环境 vs 宿主上的用户两棵树），所以用途必须显式传，不能靠
+/// 调用方猜档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvUse {
+    /// 后台任务：碰用户卷，就必须在该用户的环境里碰。
+    ///
+    /// 容器 / 远端档位下**必须等已存在的环境**，没有就报错——后台循环（MCP watchdog
+    /// / 技能 curator）会遍历磁盘上所有已知用户，在这里建容器等于给每个用户都拉一个
+    /// 沙箱。登录预热要建容器，走 [`ensure_user_env_for_warm`]，不经过这里。
+    Background,
+    /// 建环境流程专用：给物化技能用，宿主视图。
+    ///
+    /// 技能物化发生在环境建好之前（先有鸡后有蛋），只能看宿主上的用户两棵树。
+    /// 拿到的是 [`crate::env::LocalEnv::for_user`]：`uses_host_filesystem` 为 true，
+    /// 但路径不跨出该用户的 `home` / `data`。
+    Bootstrap,
+    /// 必须在容器之前落盘的存储操作（上传附件、生成媒体、语音转写产物）。
+    ///
+    /// 与 `Bootstrap` 拿到的是同一个东西（[`user_host_view_env`]：宿主上的用户两棵树），
+    /// 分开只因为**理由不同、调用点白名单不同**：这里不是「建环境期只能看宿主」，而是
+    /// 「新会话第一条消息就带附件时容器还没建」。文件必须先写进用户卷——容器建好后
+    /// `/data` 就是这份卷的挂载源，写晚了就没地方落，写到别处则重建容器后读不到。
+    Volume,
+}
+
+impl EnvUse {
+    /// 错误文案里用来指明「是哪一种用途」。
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "后台任务（Background）",
+            Self::Bootstrap => "建环境流程（Bootstrap）",
+            Self::Volume => "容器之前的用户卷落盘（Volume）",
+        }
+    }
+}
+
+/// 后台任务 / 建环境流程 / 容器之前落盘取用户环境的唯一入口。
+///
+/// - `Background` 复用 [`ensure_user_env`]：local 档位直接建用户树的 `LocalEnv`，
+///   容器 / 远端档位只**复用已存在**的环境，没有就报错（不抢建、不回落宿主）。
+/// - `Bootstrap` / `Volume` 复用 [`user_host_view_env`]：宿主上的用户两棵树。
+///   两者实现相同、理由不同（建环境期 vs 必须在容器之前落盘），调用点白名单分开。
+///
+/// 三种用途都**不回落**整机宿主视图；空用户 id 直接报错并说明用途。
+/// 匿名会话（没有 user id，用户树由会话 id 定位）走 [`user_host_view_env_for`]，
+/// 不在这个入口里——它需要 `conversation_id`。
+pub fn user_env(user_id: &str, use_: EnvUse) -> Result<Arc<dyn Environment>> {
+    user_env_with(user_id, use_, ensure_user_env, user_host_view_env)
+}
+
+/// [`user_env`] 的本体：两种用途都可注入（单测不碰真 docker / 真实用户树）。
+fn user_env_with<B, S>(
+    user_id: &str,
+    use_: EnvUse,
+    background: B,
+    bootstrap: S,
+) -> Result<Arc<dyn Environment>>
+where
+    B: FnOnce(&str) -> Result<Arc<dyn Environment>>,
+    S: FnOnce(&str) -> Result<Arc<dyn Environment>>,
+{
+    let uid = user_id.trim();
+    if uid.is_empty() {
+        anyhow::bail!(
+            "无法确定用户（空用户 id）的执行环境（用途：{}）",
+            use_.as_str()
+        );
+    }
+    match use_ {
+        EnvUse::Background => background(uid).with_context(|| {
+            format!(
+                "取用户 {uid} 的执行环境失败（用途：{}）：容器 / 远端档位下必须已有该用户的环境，后台任务不抢建",
+                use_.as_str()
+            )
+        }),
+        // `Volume` 与 `Bootstrap` 取的是同一个宿主视图：实现相同，理由与调用点白名单分开。
+        EnvUse::Bootstrap | EnvUse::Volume => bootstrap(uid).with_context(|| {
+            format!("取用户 {uid} 的宿主视图失败（用途：{}）", use_.as_str())
+        }),
+    }
+}
+
+fn ensure_user_env_impl(
+    user_id: &str,
+    allow_container_create: bool,
+) -> Result<Arc<dyn Environment>> {
+    let uid = user_id.trim();
+    if uid.is_empty() {
+        anyhow::bail!("无法确定用户（空用户 id）的执行环境");
+    }
+    let key = crate::user_key::user_key(uid);
+    if let Some(env) = env_for_user(&key) {
+        return Ok(env);
+    }
+    let cfg = ProviderConfig::from_env().context("读取执行环境配置失败")?;
+    ensure_user_env_with(
+        &cfg,
+        uid,
+        allow_container_create,
+        |cfg, uid| cfg.resolve(Some(uid)),
+        ensure_user_docker_env,
+    )
+}
+
+/// [`ensure_user_env`] 的本体：档位解析与建容器都可注入（单测不碰真 docker / 全局配置）。
+fn ensure_user_env_with<R, C>(
+    cfg: &ProviderConfig,
+    user_id: &str,
+    allow_container_create: bool,
+    resolve: R,
+    create_docker: C,
+) -> Result<Arc<dyn Environment>>
+where
+    R: FnOnce(&ProviderConfig, &str) -> Result<ResolvedEnv>,
+    C: FnOnce(&ProviderConfig, &str, Tier) -> Result<Arc<dyn Environment>>,
+{
+    let uid = user_id.trim();
+    let desired =
+        resolve(cfg, uid).with_context(|| format!("解析用户执行档位失败（user={uid}）"))?;
+    match (desired.tier, desired.backend) {
+        (Tier::Local, _) => {
+            let session = SessionEnv::open_local(uid, "")?;
+            remember_user_local(uid, session.clone());
+            Ok(session.environment())
+        }
+        (tier, Backend::Docker) if allow_container_create => create_docker(cfg, uid, tier),
+        (tier, Backend::Docker) => anyhow::bail!(
+            "无法确定用户 {uid} 的执行环境：{} 档位下该用户还没有已创建的沙箱",
+            tier.as_str()
+        ),
+        (tier, _) => anyhow::bail!(
+            "无法确定用户 {uid} 的执行环境：{} 档位下该用户还没有已创建的沙箱（按用户预建只支持 local / docker 后端）",
+            tier.as_str()
+        ),
+    }
+}
+
+/// 按用户建/复用沙箱容器（**不需要会话 id**）。
+///
+/// 登录用户的容器名是 `pointer-sbx-u-{user_key}`、挂载只有该用户的 `/home` + `/data`、
+/// 工作区是默认项目——三样都与会话无关（`user_data_paths` 对已登录用户忽略
+/// `conversation_id`，见 [`crate::user_data_paths::user_home_host`]）。所以登录预热用
+/// 「无会话」形态就能建出**会话真正会复用的那个容器**，不需要伪造一个假会话 id。
+///
+/// 会话首回合走 [`acquire_docker`]：缓存键同源（[`sandbox_cache_id`] 对登录用户忽略
+/// 会话），命中这份环境；工作区不同只更新数据面 cwd，不重建容器。
+fn ensure_user_docker_env(
+    cfg: &ProviderConfig,
+    user_id: &str,
+    tier: Tier,
+) -> Result<Arc<dyn Environment>> {
+    ensure_user_docker_env_with(cfg, user_id, tier, |spec| {
+        crate::env::docker::DockerEnv::create(spec).map(Arc::new)
+    })
+}
+
+/// [`ensure_user_docker_env`] 的本体：建容器动作可注入（单测断言被调用，不真起容器）。
+fn ensure_user_docker_env_with<F>(
+    cfg: &ProviderConfig,
+    user_id: &str,
+    tier: Tier,
+    create: F,
+) -> Result<Arc<dyn Environment>>
+where
+    F: FnOnce(crate::env::docker::DockerSpec) -> Result<Arc<crate::env::docker::DockerEnv>>,
+{
+    let uid = user_id.trim();
+    let key = crate::user_key::user_key(uid);
+    if let Some(env) = env_for_user(&key) {
+        return Ok(env);
+    }
+    let template = cfg
+        .template
+        .clone()
+        .unwrap_or_else(|| crate::env::remote::DEFAULT_TEMPLATE.to_string());
+    let cache_id = sandbox_cache_id(
+        uid,
+        "",
+        crate::env::provider::Backend::Docker,
+        tier,
+        &template,
+    );
+    let creation_lock = conversation_creation_lock(&cache_id);
+    let _creating = creation_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // 单飞后再查一次：另一个线程可能刚建好（登录预热与首回合撞车）。
+    if let Some(env) = env_for_user(&key) {
+        return Ok(env);
+    }
+    let spec = docker_spec_for(cfg, "", uid, None, tier)?;
+    let env = create(spec)?;
+    if let Ok(mut map) = docker_cache().lock() {
+        map.insert(cache_id.clone(), (env.clone(), Instant::now()));
+    }
+    remember_user_binding(&key, &cache_id);
+    log::info!(
+        "sandbox warmed (docker) user={uid} cache_id={cache_id} container={}",
+        env.container_name()
+    );
+    Ok(env)
+}
+
+/// 用户登出 / 用户树失效：摘掉用户级缓存条目。
+///
+/// 只清「按用户查」这条索引与用户级 `LocalEnv`；沙箱容器本身归会话生命周期管
+/// （[`release`] / 空闲淘汰），这里不销毁——登出时可能还有会话在跑。
+pub(crate) fn forget_user_env(user_key: &str) {
+    let key = user_key.trim();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = user_env_bindings().lock() {
+        map.remove(key);
+    }
+    if let Ok(mut map) = user_local_cache().lock() {
+        map.remove(key);
+    }
+}
+
+/// 测试用：把一个 local 档位的用户环境登记进用户索引（不起沙箱、不碰真实用户树）。
+#[cfg(test)]
+pub(crate) fn remember_user_env_for_test(
+    session_user_id: &str,
+    home: &Path,
+    data: &Path,
+    workspace: &Path,
+) -> SessionEnv {
+    let scope = super::SessionScope::id_for(session_user_id, "").expect("test scope");
+    let session = SessionEnv::open_roots(&scope, home, data, workspace).expect("test session");
+    remember_user_local(session_user_id, session.clone());
+    session
+}
+
+/// 解析本会话应使用的环境；`None` = **local 档位**（宿主直跑）。
+///
+/// 返回 `None` 不代表"什么都不用绑"：调用方（[`bind_and_resolve_workspace`] /
+/// [`bind_if_absent`]）要绑一个工作区正确的 `LocalEnv`，工具线程才重放得到。
+///
+/// headless 档位会创建或复用沙箱（会发网络请求）。
+pub fn resolve_session_env(
+    cfg: &ProviderConfig,
+    conversation_id: &str,
+    session_user_id: &str,
+    workspace_root: Option<&Path>,
+) -> Result<Option<Arc<dyn Environment>>> {
+    let ResolvedEnv { tier, backend } = cfg.resolve(Some(session_user_id))?;
+    match (tier, backend) {
+        (Tier::Local, _) => Ok(None),
+        (_, Backend::Envd) => {
+            let env = acquire_remote(cfg, conversation_id, session_user_id, workspace_root, tier)?;
+            Ok(Some(env as Arc<dyn Environment>))
+        }
+        (_, Backend::Docker) => {
+            let env = acquire_docker(cfg, conversation_id, session_user_id, workspace_root, tier)?;
+            Ok(Some(env as Arc<dyn Environment>))
+        }
+        (_, Backend::Host) => anyhow::bail!("environment: 非 local 档位不能用 host 后端"),
+    }
+}
+
+/// 同 [`resolve_session_env`]，配置从 server config / 环境变量读取。
+pub fn resolve_session_env_for_current(
+    conversation_id: &str,
+    session_user_id: &str,
+    workspace_root: Option<&Path>,
+) -> Result<Option<Arc<dyn Environment>>> {
+    let cfg = ProviderConfig::from_env()?;
+    resolve_session_env(&cfg, conversation_id, session_user_id, workspace_root)
+}
+
+/// 工具分发 / 子智能体线程重放用：档位相符就沿用，不符就按当前用户重绑。
+///
+/// local 档位也算"要绑"：绑一个 `LocalEnv`（工作区取 `workspace_root`）。
+pub fn bind_if_absent(
+    conversation_id: &str,
+    session_user_id: &str,
+    workspace_root: Option<&Path>,
+) -> Result<Option<EnvironmentGuard>> {
+    let fallback = workspace_root
+        .map(|path| path.to_path_buf())
+        .unwrap_or_default();
+    let (guard, _) = bind_and_resolve_workspace(conversation_id, session_user_id, fallback)?;
+    Ok(guard)
+}
+
+/// 按会话查已建好的环境（**不依赖线程局部**）。
+///
+/// tokio 任务在 await 点可能换线程，`spawn_blocking` 更是必然换线程，
+/// thread-local 绑定在那些位置读不到——凡是"当前线程上有没有环境"都可能错的
+/// 地方，改用这个按 conversation_id 查。
+pub fn env_for_conversation(conversation_id: &str) -> Option<Arc<dyn Environment>> {
+    #[cfg(test)]
+    if let Some(env) = test_bound_for(conversation_id) {
+        return Some(env);
+    }
+    // local 档位（admin / standalone）也要能按会话重放：工具线程上没有 thread-local，
+    // 查不到就会退到 `DeniedEnv`，宿主工具全线失效。
+    if let Some(local) = cached_local(conversation_id) {
+        return Some(local.environment());
+    }
+    let cache_id = binding_for(conversation_id).unwrap_or_else(|| conversation_id.to_string());
+    // 两条后端各有一份缓存；工具层不关心后端，这里统一查。
+    if let Ok(mut map) = cache().lock() {
+        if let Some(hit) = map.get_mut(&cache_id) {
+            hit.last_used = Instant::now();
+            return Some(hit.env.clone() as Arc<dyn Environment>);
+        }
+    }
+    if let Ok(mut map) = docker_cache().lock() {
+        evict_idle_docker(&mut map, Instant::now());
+        if let Some((hit, last_used)) = map.get_mut(&cache_id) {
+            *last_used = Instant::now();
+            return Some(hit.clone() as Arc<dyn Environment>);
+        }
+    }
+    None
+}
+
+/// 只查不碰：命中不刷新 `last_used`。
+///
+/// 给面板轮询用——面板每隔几秒问一次"有没有桌面"，如果按普通查询算活跃，
+/// 30 分钟空闲回收就永远不会触发（只要面板开着容器就活着）。
+pub fn env_for_conversation_peek(conversation_id: &str) -> Option<Arc<dyn Environment>> {
+    // local 档位（admin / standalone）也要能查到：否则面板对「宿主环境」的会话
+    // 永远答「没有环境」。local 缓存里没有活跃时间，天然满足「只读不刷」。
+    if let Some(local) = cached_local(conversation_id) {
+        return Some(local.environment());
+    }
+    let cache_id = binding_for(conversation_id).unwrap_or_else(|| conversation_id.to_string());
+    if let Ok(map) = cache().lock() {
+        if let Some(hit) = map.get(&cache_id) {
+            return Some(hit.env.clone() as Arc<dyn Environment>);
+        }
+    }
+    if let Ok(mut map) = docker_cache().lock() {
+        evict_idle_docker(&mut map, Instant::now());
+        if let Some((hit, _)) = map.get(&cache_id) {
+            return Some(hit.clone() as Arc<dyn Environment>);
+        }
+    }
+    None
+}
+
+/// 接管期间「别回收这个容器」的标记。
+///
+/// 与 `env_for_conversation_peek` 配套：面板轮询不再刷新活跃时间，改由接管页
+/// 显式 pin，关掉接管页再 unpin。
+fn pinned_set() -> &'static Mutex<std::collections::HashSet<String>> {
+    static PINNED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    PINNED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// 接管页打开/关闭时调用。pin 住的会话不参与空闲淘汰。
+pub fn set_pinned(conversation_id: &str, pinned: bool) {
+    if let Ok(mut set) = pinned_set().lock() {
+        if pinned {
+            set.insert(conversation_id.to_string());
+        } else {
+            set.remove(conversation_id);
+        }
+    }
+}
+
+fn is_pinned(conversation_id: &str) -> bool {
+    pinned_set()
+        .lock()
+        .map(|set| set.contains(conversation_id))
+        .unwrap_or(false)
+}
+
+/// 工具分派点用：按会话**缓存**重放环境绑定。
+///
+/// 与 [`bind_if_absent`] 的区别：这里不重新解析 provider（工具线程上没有
+/// session_user 线程局部，重解析可能得到不同档位），只看该会话的环境缓存：
+/// 沙箱（envd / docker）或 local 档位的 `LocalEnv` 都算。
+/// 都没有（会话还没跑过对话）→ 返回 `None`。
+pub fn bind_cached(conversation_id: &str) -> Option<EnvironmentGuard> {
+    if current_session().is_some() {
+        return None;
+    }
+    let session = cached_local(conversation_id)?;
+    log::debug!(
+        "bind_env: replay cached conversation={conversation_id} kind={:?} scope={}",
+        session.kind(),
+        session.scope().id
+    );
+    Some(EnvironmentGuard::enter(session))
+}
+
+/// 绑定本会话环境，并给出工具层应当使用的工作区根。
+///
+/// 沙箱档位返回 guest 路径（`/data/workspaces/...` 或默认 `/data/workspaces`）；
+/// local 档位绑 `LocalEnv` 并返回 `fallback`（宿主路径，路径映射恒等）。
+/// 本线程已经绑着**同一档位、且该会话能重放**的环境时沿用它。
+/// 线程上残留的是另一个用户的沙箱（或 `DeniedEnv`）时，按当前用户重新绑定，
+/// 不把 admin 的本机执行留在上一个用户的环境里。
+///
+/// 返回 `String` 是为了对齐 `SessionWorkDirGuard` 的入参类型。
+pub fn bind_and_resolve_workspace(
+    conversation_id: &str,
+    session_user_id: &str,
+    fallback: impl Into<PathBuf>,
+) -> Result<(Option<EnvironmentGuard>, String)> {
+    let cfg = ProviderConfig::from_env().context("读取执行环境配置失败")?;
+    bind_and_resolve_workspace_with(&cfg, conversation_id, session_user_id, fallback)
+}
+
+fn bind_and_resolve_workspace_with(
+    cfg: &ProviderConfig,
+    conversation_id: &str,
+    session_user_id: &str,
+    fallback: impl Into<PathBuf>,
+) -> Result<(Option<EnvironmentGuard>, String)> {
+    let fallback: PathBuf = fallback.into();
+    let desired = cfg.resolve(Some(session_user_id)).with_context(|| {
+        format!("解析会话执行档位失败（conversation={conversation_id} user={session_user_id}）")
+    })?;
+    let already = current_session();
+    log::debug!(
+        "bind_env: conversation={conversation_id} user={session_user_id} already_bound={:?} tier={} fallback={}",
+        already.as_ref().map(|env| env.kind()),
+        desired.tier.as_str(),
+        fallback.display()
+    );
+    if let Some(session) = already.as_ref() {
+        if thread_env_reusable(session, desired.tier, conversation_id) {
+            let workspace = session.workspace_root().to_string_lossy().into_owned();
+            remember_execution_context(
+                conversation_id,
+                session_user_id,
+                &workspace,
+                session.environment().as_ref(),
+            );
+            return Ok((None, workspace));
+        }
+        log::info!(
+            "bind_env: conversation={conversation_id} user={session_user_id} thread-local kind={:?} scope={} does not match tier={}, rebinding",
+            session.kind(),
+            session.scope().id,
+            desired.tier.as_str()
+        );
+    }
+    let resolved = resolve_session_env(
+        cfg,
+        conversation_id,
+        session_user_id,
+        Some(fallback.as_path()),
+    )?;
+    log::debug!(
+        "bind_env: conversation={conversation_id} resolved={:?}",
+        resolved.as_ref().map(|env| env.kind())
+    );
+    bind_resolved_env(conversation_id, resolved, fallback, session_user_id)
+}
+
+/// 解析**本回合**的会话环境，返回 `(SessionEnv, 工具层工作区根)`。
+///
+/// 与 [`bind_and_resolve_workspace`] 的区别：**不写线程局部**。回合是跨数百个
+/// `await` 的长 future，thread-local + RAII 在整回合持有会被并发回合覆盖
+/// （见 `env::session_snapshot` 的模块注释）。这里只负责「解析 + 记缓存」，
+/// 结果交给 `session_snapshot::install` 挂到 task 上。
+///
+/// 同档位且本会话已有可重放环境时直接复用缓存，避免重复创建沙箱。
+pub fn resolve_turn_session(
+    conversation_id: &str,
+    session_user_id: &str,
+    fallback: impl Into<PathBuf>,
+) -> Result<(SessionEnv, String)> {
+    let cfg = ProviderConfig::from_env().context("读取执行环境配置失败")?;
+    let fallback: PathBuf = fallback.into();
+    let desired = cfg.resolve(Some(session_user_id)).with_context(|| {
+        format!("解析会话执行档位失败（conversation={conversation_id} user={session_user_id}）")
+    })?;
+    if let Some(session) = current_session() {
+        if thread_env_reusable(&session, desired.tier, conversation_id) {
+            let workspace = session.workspace_root().to_string_lossy().into_owned();
+            remember_execution_context(
+                conversation_id,
+                session_user_id,
+                &workspace,
+                session.environment().as_ref(),
+            );
+            return Ok((session, workspace));
+        }
+    }
+    let resolved = resolve_session_env(
+        &cfg,
+        conversation_id,
+        session_user_id,
+        Some(fallback.as_path()),
+    )?;
+    let session = materialize_env(
+        conversation_id,
+        session_user_id,
+        resolved,
+        fallback.as_path(),
+    )?;
+    let workspace = session.workspace_root().to_string_lossy().into_owned();
+    remember_execution_context(
+        conversation_id,
+        session_user_id,
+        &workspace,
+        session.environment().as_ref(),
+    );
+    Ok((session, workspace))
+}
+
+/// 工具线程上的环境绑定。缓存命中就重放；没有缓存时按当前用户重新解析。
+///
+/// 阻塞线程没有上一段对话留下的 thread-local。只查缓存会在「本回合没把环境
+/// 记进会话」时让 `require_session()` 失败。这里补上解析，admin 的本机环境也能建出来。
+pub fn bind_cached_or_resolve(
+    conversation_id: &str,
+    session_user_id: &str,
+    workspace: impl Into<PathBuf>,
+) -> Result<Option<EnvironmentGuard>> {
+    if let Some(guard) = bind_cached(conversation_id) {
+        return Ok(Some(guard));
+    }
+    log::info!(
+        "bind_env: conversation={conversation_id} user={session_user_id} cache miss, resolving"
+    );
+    let (guard, _) = bind_and_resolve_workspace(conversation_id, session_user_id, workspace)?;
+    if guard.is_none() {
+        log::warn!(
+            "bind_env: conversation={conversation_id} user={session_user_id} resolved without a thread binding"
+        );
+    }
+    Ok(guard)
+}
+
+/// 这份会话环境是否属于该用户。
+///
+/// uid 为空（匿名会话）时无法核对，按「调用方显式给出的会话」处理；
+/// 非空时必须与 `SessionScope::id_for(uid)` 一致。**不读任何线程局部**：
+/// 归属判断只能看显式传入的会话。
+pub fn session_env_matches_user(session: &SessionEnv, session_user_id: &str) -> bool {
+    let uid = session_user_id.trim();
+    if uid.is_empty() {
+        return true;
+    }
+    match super::SessionScope::id_for(uid, "") {
+        Ok(expected) => session.scope().id == expected,
+        Err(_) => false,
+    }
+}
+
+/// 这份环境是不是当前用户该用的档位。`DeniedEnv` 一律不算。
+///
+/// 身份为空时无法核对档位，只拒绝「未绑定」占位。配置读不出来或档位解析失败时
+/// 也不把残留环境当成匹配。
+pub fn env_matches_session_user(env: &dyn Environment, session_user_id: &str) -> bool {
+    if env.path_map().is_host_passthrough() {
+        return false;
+    }
+    let uid = session_user_id.trim();
+    if uid.is_empty() {
+        return false;
+    }
+    let Ok(expected) = super::SessionScope::id_for(uid, "") else {
+        return false;
+    };
+    let Some(session) = current_session() else {
+        return false;
+    };
+    if session.scope().id != expected || session.kind() != env.kind() {
+        return false;
+    }
+    let cfg = match ProviderConfig::from_env() {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            log::warn!(
+                "bind_env: cannot read environment config while checking user={uid}: {error:#}"
+            );
+            return false;
+        }
+    };
+    match cfg.resolve(Some(uid)) {
+        Ok(desired) => env_kind_matches_tier(env.kind(), desired.tier),
+        Err(error) => {
+            log::warn!("bind_env: tier resolve failed user={uid}: {error:#}");
+            false
+        }
+    }
+}
+
+fn env_kind_matches_tier(kind: super::EnvKind, tier: Tier) -> bool {
+    match tier {
+        Tier::Local => kind == super::EnvKind::Local,
+        Tier::Headless => kind == super::EnvKind::Headless,
+        Tier::Desktop => kind == super::EnvKind::Desktop,
+    }
+}
+
+/// 本线程上的环境能否直接给这个用户用。
+///
+/// 档位要对上，而且这个会话已经有一份可重放的环境。线程上残留的
+/// 另一个档位的环境不能算。
+fn thread_env_reusable(session: &SessionEnv, tier: Tier, conversation_id: &str) -> bool {
+    if !env_kind_matches_tier(session.kind(), tier) {
+        return false;
+    }
+    match cached_local(conversation_id) {
+        Some(cached) => session.same_scope(&cached) && env_kind_matches_tier(cached.kind(), tier),
+        None => false,
+    }
+}
+
+/// 把解析结果绑到当前线程，并给出工具层该用的工作区根。
+///
+/// `None`（local 档位）**也要绑**：绑一个工作区为 `fallback` 的 `LocalEnv`，
+/// 并记进 [`local_cache`]，这样工具线程（`bind_cached`）能重放。
+fn bind_resolved_env(
+    conversation_id: &str,
+    resolved: Option<Arc<dyn Environment>>,
+    fallback: PathBuf,
+    session_user_id: &str,
+) -> Result<(Option<EnvironmentGuard>, String)> {
+    let session = materialize_env(
+        conversation_id,
+        session_user_id,
+        resolved,
+        fallback.as_path(),
+    )?;
+    let workspace = session.workspace_root().to_string_lossy().into_owned();
+    let env = session.environment();
+    let owner = if !session_user_id.trim().is_empty() {
+        session_user_id.to_string()
+    } else {
+        crate::conversation_store::global_store()
+            .ok()
+            .and_then(|store| store.session_user_id(conversation_id).ok())
+            .unwrap_or_default()
+    };
+    remember_execution_context(conversation_id, &owner, &workspace, env.as_ref());
+    Ok((Some(EnvironmentGuard::enter(session)), workspace))
+}
+
+fn remember_execution_context(
+    conversation_id: &str,
+    session_user_id: &str,
+    workspace: &str,
+    env: &dyn Environment,
+) {
+    let owner = crate::user_key::user_key(session_user_id);
+    let root = std::path::PathBuf::from(workspace);
+    let reported = env.data_root();
+    let data_root = if reported.as_os_str().is_empty() {
+        if env.kind() == crate::env::EnvKind::Local {
+            None
+        } else {
+            Some(std::path::PathBuf::from(
+                crate::workspace_resolve::SANDBOX_DATA_ROOT,
+            ))
+        }
+    } else {
+        Some(reported.to_path_buf())
+    };
+    let worktree_root = if workspace.starts_with("/data/worktrees/") {
+        Some(root.clone())
+    } else {
+        None
+    };
+    crate::conversation_execution::remember(
+        crate::conversation_execution::ConversationExecutionContext {
+            conversation_id: conversation_id.to_string(),
+            owner_user_key: owner.clone(),
+            workspace: crate::workspace_resolve::ResolvedWorkspace {
+                owner_user_key: owner,
+                data_root,
+                workspace_root: root.clone(),
+                active_cwd: root,
+            },
+            worktree_root,
+            started_at: std::time::Instant::now(),
+        },
+    );
+}
+
+/// 解析结果 → 真正要绑的环境。`None`（local 档位）绑一个工作区为 `fallback`
+/// 的 `LocalEnv` 并记进 [`local_cache`]，这样工具线程（`bind_cached`）能重放。
+fn materialize_org_packages_best_effort(session_user_id: &str) {
+    // 物化发生在环境建好之前：用宿主上的用户两棵树（`EnvUse::Bootstrap`），
+    // 显式交给物化链，不再让它自己取宿主视图。
+    match user_env(session_user_id, EnvUse::Bootstrap) {
+        Ok(env) => {
+            crate::skills::org_sync::materialize_all_for_user(env.as_ref(), session_user_id)
+        }
+        Err(err) => log::warn!(
+            "session env: bootstrap view for org materialize failed ({err:#}); skip materialize"
+        ),
+    }
+}
+
+fn materialize_env(
+    conversation_id: &str,
+    session_user_id: &str,
+    resolved: Option<Arc<dyn Environment>>,
+    fallback: &Path,
+) -> Result<SessionEnv> {
+    // Bring control-plane org cache into this user's home before tools scan skills/plugins.
+    materialize_org_packages_best_effort(session_user_id);
+    let session = match resolved {
+        Some(env) => SessionEnv::wrap(session_user_id, conversation_id, env)?,
+        None => {
+            let buckets = crate::env::host_view_skill_bucket_mode();
+            let layout = crate::user_data_paths::ensure_user_layout(
+                session_user_id,
+                conversation_id,
+                buckets,
+            )?;
+            let workspace = local_workspace(&layout, fallback)?;
+            SessionEnv::open_local_layout(
+                session_user_id,
+                conversation_id,
+                &layout,
+                &workspace,
+                buckets,
+            )?
+        }
+    };
+    remember_local(conversation_id, session.clone());
+    Ok(session)
+}
+
+/// 本地档位的会话。工作区落在该用户的 data 里，并记进会话缓存。
+pub fn ensure_local_session(
+    conversation_id: &str,
+    session_user_id: &str,
+    workspace: &Path,
+) -> Result<Arc<dyn Environment>> {
+    let id = conversation_id.trim();
+    if id.is_empty() {
+        anyhow::bail!("工作区请求缺少会话标识（conversationId），无法绑定用户环境");
+    }
+    Ok(materialize_env(id, session_user_id, None, workspace)?.environment())
+}
+
+/// 用户选中的目录怎么成为这次会话的工作区。
+enum WorkspaceChoice {
+    /// 没选，或仍是旧的 `session-sandboxes` 默认目录。
+    Default,
+    /// 容器里的路径，已经在 `/data` 或 `/home/pointer` 下。
+    Guest(PathBuf),
+    /// 宿主上用户明确选中的已有目录。
+    SelectedHost(PathBuf),
+}
+
+/// 判定选中的目录属于哪一类。
+///
+/// 「是不是旧 `session-sandboxes` 目录」要查 app data；查不到时返回 `Err`，
+/// 不能把「判断不出来」当成「不是旧沙箱目录」而照原样当项目目录用。
+fn choose_workspace(requested: &Path) -> Result<WorkspaceChoice> {
+    if requested.as_os_str().is_empty() {
+        return Ok(WorkspaceChoice::Default);
+    }
+    let text = requested.to_string_lossy().replace('\\', "/");
+    if text.split('/').any(|segment| segment == "..") {
+        log::warn!(
+            "bind_env: workspace contains .. path={}",
+            requested.display()
+        );
+        return Ok(WorkspaceChoice::Default);
+    }
+    if crate::session_sandbox::SessionSandbox::is_sandbox(requested)? {
+        return Ok(WorkspaceChoice::Default);
+    }
+    let guest = text == "/data"
+        || text.starts_with("/data/")
+        || text == "/home/pointer"
+        || text.starts_with("/home/pointer/");
+    if guest {
+        log::info!(
+            "bind_env: selected container workspace path={}",
+            requested.display()
+        );
+        return Ok(WorkspaceChoice::Guest(PathBuf::from(text)));
+    }
+    if requested.is_dir() {
+        log::info!("bind_env: selected workspace path={}", requested.display());
+        return Ok(WorkspaceChoice::SelectedHost(requested.to_path_buf()));
+    }
+    log::warn!(
+        "bind_env: selected workspace is not a directory path={}",
+        requested.display()
+    );
+    Ok(WorkspaceChoice::Default)
+}
+
+fn remote_workspace_unchanged(env: &RemoteEnv, workdir: &Path) -> bool {
+    env.workspace_root() == workdir
+}
+
+fn local_workspace(
+    layout: &crate::user_data_paths::UserLayout,
+    fallback: &Path,
+) -> Result<PathBuf> {
+    Ok(match choose_workspace(fallback)? {
+        WorkspaceChoice::SelectedHost(path) => path,
+        WorkspaceChoice::Guest(path) => {
+            let text = path.to_string_lossy();
+            if let Some(rel) = text.strip_prefix("/data") {
+                let rel = rel.trim_start_matches('/');
+                if rel.is_empty() {
+                    layout.data.clone()
+                } else {
+                    layout.data.join(rel)
+                }
+            } else if let Some(rel) = text.strip_prefix("/home/pointer") {
+                let rel = rel.trim_start_matches('/');
+                if rel.is_empty() {
+                    layout.home.clone()
+                } else {
+                    layout.home.join(rel)
+                }
+            } else {
+                crate::workspace_resolve::default_workspace_under_data(&layout.data)
+            }
+        }
+        WorkspaceChoice::Default => {
+            let path =
+                crate::workspace_resolve::default_workspace_under_data(&layout.data);
+            if let Err(err) = std::fs::create_dir_all(&path) {
+                log::warn!(
+                    "bind_env: create default workspace {}: {err}",
+                    path.display()
+                );
+            }
+            path
+        }
+    })
+}
+
+/// 容器工作区。只接受容器里的路径。宿主目录直接拒绝，不挂载。
+///
+/// 例外：宿主用户数据目录（`{users_root}/{user_key}/data/...`）是 `/data` 的
+/// 宿主侧对应物，默认项目的工作区就存这个宿主路径。这里按挂载表映射成
+/// `/data/...`，否则「选默认项目」在沙箱档位会被当成宿主目录拒绝。
+fn container_workspace(
+    users_root: &Path,
+    session_user_id: &str,
+    conversation_id: &str,
+    requested: Option<&Path>,
+) -> Result<PathBuf> {
+    let default = PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE);
+    let Some(requested) = requested.filter(|path| !path.as_os_str().is_empty()) else {
+        return Ok(default);
+    };
+    if crate::session_sandbox::SessionSandbox::is_sandbox(requested)? {
+        return Ok(default);
+    }
+    if let Some(guest) = host_data_path_to_guest(
+        users_root,
+        session_user_id,
+        conversation_id,
+        requested,
+    ) {
+        let text = guest.to_string_lossy();
+        // Catalog root is not a project cwd — fall back to default project.
+        if crate::workspace_resolve::is_sandbox_workspaces_catalog(&text) {
+            return Ok(default);
+        }
+        log::info!(
+            "bind_env: mapped host user data workspace to guest path={text} host={}",
+            requested.display()
+        );
+        return Ok(guest);
+    }
+    // 旧行存的宿主默认工作区可能挂在别的用户目录下（去哈希之前写的），
+    // 按形状归到默认工作区，避免整轮对话被 `SelectedHost` 拒掉。
+    if crate::workspace_resolve::is_default_workspace_path(&requested.to_string_lossy()) {
+        return Ok(default);
+    }
+    match choose_workspace(requested)? {
+        WorkspaceChoice::Guest(path) => {
+            let text = path.to_string_lossy();
+            // Catalog root is not a project cwd — fall back to default project.
+            if crate::workspace_resolve::is_sandbox_workspaces_catalog(&text) {
+                return Ok(default);
+            }
+            Ok(path)
+        }
+        WorkspaceChoice::Default => Ok(default),
+        WorkspaceChoice::SelectedHost(path) => {
+            log::warn!(
+                "bind_env: container refused host workspace path={}",
+                path.display()
+            );
+            anyhow::bail!("沙箱工作区只能选择 /data/workspaces 下的目录")
+        }
+    }
+}
+
+/// 宿主用户数据目录 → guest `/data/...`。`path` 不在该身份的数据根下时返回 `None`。
+///
+/// 同时试挂载表用的 `users_root`（可能是 `volume_host_path/users`）和应用数据目录，
+/// 因为默认项目里存的是后者。
+fn host_data_path_to_guest(
+    users_root: &Path,
+    session_user_id: &str,
+    conversation_id: &str,
+    path: &Path,
+) -> Option<PathBuf> {
+    let mut roots = vec![users_root.to_path_buf()];
+    if let Ok(app_users) = crate::user_data_paths::users_root() {
+        roots.push(app_users);
+    }
+    for root in roots {
+        let Ok(data) = crate::user_data_paths::user_data_host(&root, session_user_id, conversation_id)
+        else {
+            continue;
+        };
+        let data_canon = data.canonicalize().unwrap_or_else(|_| data.clone());
+        let path_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let rel = path_canon
+            .strip_prefix(&data_canon)
+            .or_else(|_| path.strip_prefix(&data))
+            .ok();
+        let Some(rel) = rel else { continue };
+        let mut guest = PathBuf::from(crate::env::mounts::GUEST_DATA);
+        if !rel.as_os_str().is_empty() {
+            guest.push(rel);
+        }
+        return Some(guest);
+    }
+    None
+}
+
+/// 工作区 / Git 面板这类 **UI 请求**的执行环境绑定。
+///
+/// 面板请求不是对话回合：没有 `SessionContext`，线程上也没有 thread-local 绑定，
+/// 所以必须在入口**按会话 / 身份显式解析并绑定**。以前面板内部各自调
+/// `effective_env()`，沙箱档位部署下取到的是 `DeniedEnv`，连解析成 `local` 档位的
+/// admin 都会看到「执行环境未绑定」——面板全挂。
+///
+/// guard 跟着结构体走：`drop` 时恢复原来的线程绑定。
+pub struct WorkspaceRequestEnv {
+    env: SessionEnv,
+    _guard: EnvironmentGuard,
+}
+
+impl WorkspaceRequestEnv {
+    /// 直接用给定会话环境绑定。整机文件视图不能放进来。
+    pub fn enter(env: SessionEnv) -> Self {
+        let guard = EnvironmentGuard::enter(env.clone());
+        Self { env, _guard: guard }
+    }
+
+    /// 面板函数一律用它，不再走 `effective_env()`。
+    pub fn env(&self) -> &dyn Environment {
+        &*self.env
+    }
+
+    /// 克隆会话环境（`spawn_blocking` 里再 `EnvironmentGuard::enter`）。
+    pub fn session(&self) -> SessionEnv {
+        self.env.clone()
+    }
+
+    /// 共享所有权（`spawn_blocking` 里继续用同一份环境）。
+    pub fn env_arc(&self) -> Arc<dyn Environment> {
+        self.env.environment()
+    }
+}
+
+impl std::fmt::Debug for WorkspaceRequestEnv {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WorkspaceRequestEnv")
+            .field("kind", &self.env.kind())
+            .field("workspace_root", &self.env.workspace_root())
+            .finish()
+    }
+}
+
+/// 面板请求的执行环境：按 `conversation_id` 解析并绑定。
+///
+/// - 有 `conversation_id`：优先复用该会话已建好的环境（沙箱或 local），否则按
+///   会话 + 身份 + 部署档位解析（`local` → `LocalEnv`，沙箱档位 → 该会话的沙箱）。
+/// - 没有 `conversation_id`：只能按身份 + 部署档位解析。`local` 档位绑宿主
+///   `LocalEnv`；沙箱档位**无法凭空定位沙箱**，显式报错（fail closed），
+///   绝不静默回落宿主。
+///
+/// 解析失败时错误文案点名是哪一种（缺会话 / 缺身份 / 解析失败），不再笼统报
+/// 「执行环境未绑定」。
+pub fn bind_workspace_request(
+    conversation_id: Option<&str>,
+    session_user_id: Option<&str>,
+    workspace_root: &Path,
+) -> Result<WorkspaceRequestEnv> {
+    let cfg = ProviderConfig::from_env().context("读取执行环境配置失败")?;
+    bind_workspace_request_with(&cfg, conversation_id, session_user_id, workspace_root)
+}
+
+/// 同 [`bind_workspace_request`]，配置由调用方给出（测试 / 已读好配置的入口）。
+pub fn bind_workspace_request_with(
+    cfg: &ProviderConfig,
+    conversation_id: Option<&str>,
+    session_user_id: Option<&str>,
+    workspace_root: &Path,
+) -> Result<WorkspaceRequestEnv> {
+    let acquire = |cfg: &ProviderConfig, conv: &str, user: &str, root: &Path| {
+        resolve_session_env(cfg, conv, user, Some(root))
+    };
+    bind_workspace_request_inner(
+        cfg,
+        conversation_id,
+        session_user_id,
+        workspace_root,
+        &acquire,
+    )
+}
+
+/// 沙箱获取入口（测试里换成替身，避免真的起容器）。
+type SandboxAcquire<'a> =
+    dyn Fn(&ProviderConfig, &str, &str, &Path) -> Result<Option<Arc<dyn Environment>>> + 'a;
+
+fn bind_workspace_request_inner(
+    cfg: &ProviderConfig,
+    conversation_id: Option<&str>,
+    session_user_id: Option<&str>,
+    workspace_root: &Path,
+    acquire: &SandboxAcquire<'_>,
+) -> Result<WorkspaceRequestEnv> {
+    let conv = conversation_id.map(str::trim).filter(|s| !s.is_empty());
+    let user = session_user_id.map(str::trim).filter(|s| !s.is_empty());
+    let desired = cfg
+        .resolve(user)
+        .map_err(|err| anyhow::anyhow!("工作区请求解析执行档位失败：{err:#}"))?;
+
+    // 线程上残留的环境要档位和用户范围都相符才沿用。
+    if let Some(session) = current_session() {
+        let user_ok = match user {
+            Some(uid) => {
+                super::SessionScope::id_for(uid, conv.unwrap_or(""))
+                    .ok()
+                    .as_deref()
+                    == Some(session.scope().id.as_str())
+            }
+            None => false,
+        };
+        if user_ok && env_kind_matches_tier(session.kind(), desired.tier) {
+            return Ok(WorkspaceRequestEnv::enter(session));
+        }
+        log::info!(
+            "workspace_request_env: thread-local kind={:?} scope={} does not match user={:?} tier={}, rebinding",
+            session.kind(),
+            session.scope().id,
+            user,
+            desired.tier.as_str()
+        );
+    }
+
+    if let Some(conv) = conv {
+        // 该会话已经建好、且档位相符的环境直接复用，不重复解析 / 不抢建沙箱。
+        if let Some(session) = cached_local(conv) {
+            if env_kind_matches_tier(session.kind(), desired.tier) {
+                return Ok(WorkspaceRequestEnv::enter(session));
+            }
+            log::info!(
+                "workspace_request_env: conversation={conv} cached kind={:?} scope={} does not match user={:?} tier={}, rebinding",
+                session.kind(),
+                session.scope().id,
+                user,
+                desired.tier.as_str()
+            );
+        }
+        let resolved = acquire(cfg, conv, user.unwrap_or(""), workspace_root)
+            .with_context(|| format!("工作区请求解析执行环境失败（会话 {conv}）"))?;
+        log::debug!(
+            "workspace_request_env: conversation={conv} user={:?} resolved={:?}",
+            user,
+            resolved.as_ref().map(|e| e.kind())
+        );
+        return Ok(WorkspaceRequestEnv::enter(materialize_env(
+            conv,
+            user.unwrap_or(""),
+            resolved,
+            workspace_root,
+        )?));
+    }
+
+    // 没有会话 id：按身份 + 部署档位解析。
+    if desired.tier != Tier::Local {
+        let who = match user {
+            Some(user) => format!("账号 `{user}` 的执行档位是 {}", desired.tier.as_str()),
+            None => format!("当前部署的默认档位是 {}", desired.tier.as_str()),
+        };
+        return Err(anyhow::anyhow!(
+            "工作区请求缺少会话标识（conversationId）：{who}，无法定位沙箱工作区（已拒绝，未在宿主执行）"
+        ));
+    }
+    log::warn!(
+        "workspace_request_env: missing conversation id user={user:?} workspace={}",
+        workspace_root.display()
+    );
+    Err(anyhow::anyhow!(
+        "工作区请求缺少会话标识（conversationId），无法绑定用户环境"
+    ))
+}
+
+/// 技能根挂载前的凭证检查（§5.5）：技能目录里不允许出现裸凭证文件。
+///
+/// **命中即报错，不静默剔除**——静默剔除会让人误以为"凭证放技能里也没事"，
+/// 下次换个文件名就漏了。`.env` 是技能脚本需要的环境配置，**允许存在**。
+pub fn verify_skill_roots(skill_roots: &[SkillRoot]) -> Result<()> {
+    let mut hits: Vec<PathBuf> = Vec::new();
+    for root in skill_roots {
+        collect_credential_hits(&root.path, 0, CREDENTIAL_SCAN_DEPTH, &mut hits);
+    }
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let list = hits
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    anyhow::bail!(
+        "技能目录里发现裸凭证文件（凭证应走 §8 的请求级 env 注入，不要落在技能目录）：\n  {list}"
+    );
+}
+
+/// 扫描深度：与 §5.5 的 `find -maxdepth 3` 对齐。
+const CREDENTIAL_SCAN_DEPTH: usize = 3;
+
+fn is_credential_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "token.txt" || (lower.ends_with("_token.txt") && lower.len() > "_token.txt".len())
+}
+
+fn collect_credential_hits(dir: &Path, depth: usize, max_depth: usize, hits: &mut Vec<PathBuf>) {
+    if depth > max_depth {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if meta.is_dir() {
+            // 跳过版本库与虚拟环境，避免把打包产物当凭证
+            if matches!(
+                name.as_str(),
+                ".git" | ".venv" | "node_modules" | "__pycache__" | ".cache"
+            ) {
+                continue;
+            }
+            collect_credential_hits(&path, depth + 1, max_depth, hits);
+        } else if meta.is_file() && is_credential_file_name(&name) {
+            hits.push(path);
+        }
+    }
+}
+
+/// 回收某个会话的沙箱（会话删除 / 主动结束）。
+pub fn release(conversation_id: &str) {
+    let cache_id = conversation_bindings()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(conversation_id));
+    let cache_id = cache_id.unwrap_or_else(|| conversation_id.to_string());
+    if bindings_for_cache_id(&cache_id) > 0 {
+        log::info!(
+            "sandbox retained after conversation release conversation={conversation_id} cache_id={cache_id} remaining_bindings={}",
+            bindings_for_cache_id(&cache_id)
+        );
+        if let Ok(mut map) = local_cache().lock() {
+            map.remove(conversation_id);
+        }
+        set_pinned(conversation_id, false);
+        return;
+    }
+
+    let entry = cache().lock().ok().and_then(|mut m| m.remove(&cache_id));
+    if let Some(cached) = entry {
+        if let Err(e) = cached.env.destroy() {
+            log::warn!(
+                "sandbox release failed conversation={conversation_id} cache_id={cache_id}: {e:#}"
+            );
+        } else {
+            log::info!("sandbox released conversation={conversation_id} cache_id={cache_id}");
+        }
+    }
+    crate::env::sandbox_registry::forget(conversation_id);
+
+    set_pinned(conversation_id, false);
+    let docker_entry = docker_cache()
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(&cache_id));
+    if let Some((env, _)) = docker_entry {
+        if let Err(e) = env.destroy() {
+            log::warn!("sandbox release failed (docker) conversation={conversation_id} cache_id={cache_id}: {e:#}");
+        } else {
+            log::info!(
+                "sandbox released (docker) conversation={conversation_id} cache_id={cache_id}"
+            );
+        }
+    }
+    if let Ok(mut map) = local_cache().lock() {
+        map.remove(conversation_id);
+    }
+}
+
+/// 进程退出时统一回收。
+pub fn release_all() {
+    let entries: Vec<Cached> = match cache().lock() {
+        Ok(mut m) => m.drain().map(|(_, v)| v).collect(),
+        Err(_) => Vec::new(),
+    };
+    for cached in entries {
+        let _ = cached.env.destroy();
+    }
+
+    // 同上：docker 那份也要收，否则退出应用后容器还在跑。
+    let docker_entries: Vec<_> = match docker_cache().lock() {
+        Ok(mut m) => m.drain().map(|(_, v)| v).collect(),
+        Err(_) => Vec::new(),
+    };
+    for (env, _) in docker_entries {
+        if let Err(e) = env.destroy() {
+            log::warn!(
+                "sandbox release_all failed (docker) container={}: {e:#}",
+                env.container_name()
+            );
+        }
+    }
+    if let Ok(mut set) = pinned_set().lock() {
+        set.clear();
+    }
+    if let Ok(mut map) = local_cache().lock() {
+        map.clear();
+    }
+}
+
+/// 当前会话是否已有缓存沙箱（测试 / 诊断用）。
+pub fn cached_sandbox_id(conversation_id: &str) -> Option<String> {
+    cache().lock().ok().and_then(|m| {
+        m.get(conversation_id)
+            .map(|c| c.env.sandbox_id().to_string())
+    })
+}
+
+/// 进程启动时清一次残留的 docker 沙箱（只清已退出的）。
+pub fn cleanup_docker_orphans() {
+    crate::env::docker::DockerEnv::cleanup_orphans();
+}
+
+/// Docker 后端的会话缓存（容器名按会话固定，销毁幂等）。
+fn docker_cache() -> &'static Mutex<HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)>>
+{
+    static CACHE: OnceLock<Mutex<HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn users_root_for_cfg(cfg: &ProviderConfig) -> Result<PathBuf> {
+    match cfg
+        .volume_host_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(dir) => Ok(crate::user_data_paths::users_root_under(Path::new(dir))),
+        None => crate::user_data_paths::users_root(),
+    }
+}
+
+/// 会话的容器规格（挂载计划、镜像、配额）。创建与收养共用，保证两边指纹一致。
+fn docker_spec_for(
+    cfg: &ProviderConfig,
+    conversation_id: &str,
+    session_user_id: &str,
+    workspace_root: Option<&Path>,
+    tier: Tier,
+) -> Result<crate::env::docker::DockerSpec> {
+    let users_root = users_root_for_cfg(cfg)?;
+    crate::user_data_paths::ensure_user_layout_at(
+        &users_root,
+        session_user_id,
+        conversation_id,
+        crate::env::SkillBucketMode::MountPoint,
+    )?;
+    // Before the container mounts home, copy org cache into this user's tree.
+    materialize_org_packages_best_effort(session_user_id);
+    let overlays_writable =
+        crate::env::mounts::skill_overlays_writable_for(session_user_id);
+    let mounts = MountPlan::for_session_with_options(
+        &users_root,
+        session_user_id,
+        conversation_id,
+        None,
+        overlays_writable,
+    )?;
+    let workdir = container_workspace(&users_root, session_user_id, conversation_id, workspace_root)?;
+
+    let (cpus, memory_mb, disk_mb) = sandbox_resource_limits();
+    Ok(crate::env::docker::DockerSpec {
+        container: crate::env::docker::DockerSpec::container_name_for_identity(
+            session_user_id,
+            conversation_id,
+        ),
+        image: cfg
+            .template
+            .clone()
+            .unwrap_or_else(|| crate::env::remote::DEFAULT_TEMPLATE.to_string()),
+        mounts,
+        workdir,
+        tier,
+        cpus,
+        memory_mb,
+        disk_mb,
+        vnc_password: None,
+    })
+}
+
+/// 收养一个已在运行的容器（应用重启后缓存为空时用），**不创建、不删除**。
+///
+/// 面板接管入口靠它恢复：否则重启应用后必须等会话再跑一次工具，
+/// 缓存才会重新有值，接管按钮才出现。
+pub fn adopt_docker_env(
+    cfg: &ProviderConfig,
+    conversation_id: &str,
+    session_user_id: &str,
+    workspace_root: Option<&Path>,
+) -> Option<Arc<dyn Environment>> {
+    let spec = docker_spec_for(
+        cfg,
+        conversation_id,
+        session_user_id,
+        workspace_root,
+        Tier::Desktop,
+    )
+    .ok()?;
+    let env = Arc::new(match crate::env::docker::DockerEnv::attach(spec.clone()) {
+        Ok(Some(env)) => env,
+        // 容器在、但规格变了（换镜像 / 改配额）或已经停了。轮询走到这里说明
+        // 用户正想看桌面，按当前规格重建——否则升级镜像后入口会凭空消失，
+        // 要等下一次跑工具才回来。
+        _ => {
+            if !crate::env::docker::DockerEnv::exists(&spec.container) {
+                return None;
+            }
+            log::info!(
+                "sandbox stale (docker) conversation={conversation_id} container={} → 按当前规格重建",
+                spec.container
+            );
+            crate::env::docker::DockerEnv::create(spec).ok()?
+        }
+    });
+    log::info!(
+        "sandbox adopted (docker) conversation={conversation_id} container={}",
+        env.container_name()
+    );
+    let template = cfg
+        .template
+        .clone()
+        .unwrap_or_else(|| crate::env::remote::DEFAULT_TEMPLATE.to_string());
+    let cache_id = sandbox_cache_id(
+        session_user_id,
+        conversation_id,
+        crate::env::provider::Backend::Docker,
+        Tier::Desktop,
+        &template,
+    );
+    if let Ok(mut map) = docker_cache().lock() {
+        map.insert(cache_id.clone(), (env.clone(), Instant::now()));
+    }
+    remember_binding(conversation_id, &cache_id);
+    Some(env as Arc<dyn Environment>)
+}
+
+/// 桌面接管入口的环境解析：只认**已经存在**的容器，不抢建沙箱。
+///
+/// 桌面端（Tauri `desktop_env`）与网页端（pointer-server 的端点查询 / WS 代理）共用
+/// 这一份，避免两边各写一套后行为漂移：
+///
+/// 1. `env_for_conversation_peek` —— 只查不刷新活跃时间。面板每隔几秒轮询一次，
+///    用普通查询会把 `last_used` 一直顶到「刚用过」，30 分钟空闲回收永远不触发。
+/// 2. 缓存空（进程重启过）→ 收养已在跑的容器，避免「容器还在、按钮却没了」。
+///
+/// `session_user_id` 决定容器名（登录用户共用一个容器，匿名按会话）：网页端要传
+/// **会话归属 uid**；桌面端本地模式传空串，与历史行为一致。
+pub fn desktop_env_for_conversation(
+    conversation_id: &str,
+    session_user_id: &str,
+) -> Option<Arc<dyn Environment>> {
+    let id = conversation_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    if let Some(env) = env_for_conversation_peek(id) {
+        return Some(env);
+    }
+    let cfg = ProviderConfig::from_env().ok()?;
+    let resolved = cfg.resolve(None).ok()?;
+    if resolved.backend != Backend::Docker {
+        return None;
+    }
+    adopt_docker_env(&cfg, id, session_user_id, None)
+}
+
+/// 创建或复用本地 Docker 容器作为会话环境。
+///
+/// Docker 后端挂载用户级 `/home` + `/data`；会话 cwd 指向 `/data/workspaces/...`。
+fn acquire_docker(
+    cfg: &ProviderConfig,
+    conversation_id: &str,
+    session_user_id: &str,
+    workspace_root: Option<&Path>,
+    tier: Tier,
+) -> Result<Arc<crate::env::docker::DockerEnv>> {
+    let template = cfg
+        .template
+        .clone()
+        .unwrap_or_else(|| crate::env::remote::DEFAULT_TEMPLATE.to_string());
+    let cache_id = sandbox_cache_id(
+        session_user_id,
+        conversation_id,
+        crate::env::provider::Backend::Docker,
+        tier,
+        &template,
+    );
+    if let Ok(mut map) = docker_cache().lock() {
+        evict_idle_docker(&mut map, Instant::now());
+    }
+    let creation_lock = conversation_creation_lock(&cache_id);
+    let _creating = creation_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let spec = docker_spec_for(cfg, conversation_id, session_user_id, workspace_root, tier)?;
+    if let Ok(mut map) = docker_cache().lock() {
+        if let Some(hit) = cached_docker_alive(&mut map, &cache_id) {
+            if hit.workspace_root() != spec.workdir {
+                let updated = Arc::new(hit.with_workdir(spec.workdir.clone()));
+                map.insert(cache_id.clone(), (updated.clone(), Instant::now()));
+                remember_binding(conversation_id, &cache_id);
+                log::info!(
+                    "sandbox workspace (docker) conversation={conversation_id} path={}",
+                    spec.workdir.display()
+                );
+                return Ok(updated);
+            }
+            remember_binding(conversation_id, &cache_id);
+            return Ok(hit);
+        }
+    }
+    let env = Arc::new(crate::env::docker::DockerEnv::create(spec)?);
+    log::info!(
+        "sandbox created (docker) conversation={conversation_id} cache_id={cache_id} container={}",
+        env.container_name()
+    );
+    if let Ok(mut map) = docker_cache().lock() {
+        map.insert(cache_id.clone(), (env.clone(), Instant::now()));
+    }
+    remember_binding(conversation_id, &cache_id);
+    Ok(env)
+}
+
+/// 同一会话的沙箱创建必须单飞：面板与对话几乎同时首次进入时，
+/// 两个线程都 cache miss 会各建一个沙箱，导致面板看到的 `/data`
+/// 和智能体实际用的不是同一个。
+fn conversation_creation_lock(conversation_id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(conversation_id.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// envd 沙箱要不要带图形桌面。
+///
+/// **档位是唯一事实来源**：`desktop` 有桌面、`headless` 没有——与 docker 后端的
+/// `DockerEnv::capabilities()` 是同一套推导，否则同一个档位两条后端会各说一套
+/// （`tier=desktop` 时 envd 报无桌面、docker 报有桌面）。
+///
+/// `[environment] desktop` 只作**显式覆盖**：写了就听它的，与档位矛盾时告警
+/// 但不拦——模板里到底有没有 X 栈只有部署的人知道。
+fn remote_desktop(tier: Tier, explicit: Option<bool>) -> bool {
+    let by_tier = tier == Tier::Desktop;
+    match explicit {
+        None => by_tier,
+        Some(want) => {
+            if want != by_tier {
+                log::warn!(
+                    "environment.desktop={want} 与档位 {tier:?} 矛盾：该档位默认{}桌面，按显式配置{}",
+                    if by_tier { "带" } else { "不带" },
+                    if want { "开启" } else { "关闭" }
+                );
+            }
+            want
+        }
+    }
+}
+
+fn acquire_remote(
+    cfg: &ProviderConfig,
+    conversation_id: &str,
+    session_user_id: &str,
+    workspace_root: Option<&Path>,
+    tier: Tier,
+) -> Result<Arc<RemoteEnv>> {
+    let template = cfg
+        .template
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::env::remote::DEFAULT_TEMPLATE)
+        .to_string();
+    let cache_id = sandbox_cache_id(
+        session_user_id,
+        conversation_id,
+        crate::env::provider::Backend::Envd,
+        tier,
+        &template,
+    );
+    if let Ok(mut map) = cache().lock() {
+        evict_idle(&mut map, Instant::now());
+    }
+
+    // 单飞：同一缓存键只允许一个线程建沙箱。
+    let creation_lock = conversation_creation_lock(&cache_id);
+    let _creating = creation_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let control_url = cfg
+        .sandbox_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("environment.provider=headless 但未配置 environment.sandbox_url")
+        })?
+        .to_string();
+
+    let volume_host_path = cfg
+        .volume_host_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    // e2b-local：卷根就是沙箱根（目录名即卷名，必须是卷根下的真实目录）；
+    // 否则用 app data 下的会话沙箱目录（Cube 走 metadata host-mount）。
+    let users_root = match &volume_host_path {
+        Some(dir) => crate::user_data_paths::users_root_under(dir),
+        None => crate::user_data_paths::users_root()?,
+    };
+    crate::user_data_paths::ensure_user_layout_at(
+        &users_root,
+        session_user_id,
+        conversation_id,
+        crate::env::SkillBucketMode::MountPoint,
+    )?;
+    materialize_org_packages_best_effort(session_user_id);
+    let overlays_writable =
+        crate::env::mounts::skill_overlays_writable_for(session_user_id);
+    let mounts = MountPlan::for_session_with_options(
+        &users_root,
+        session_user_id,
+        conversation_id,
+        None,
+        overlays_writable,
+    )?;
+    let workspace_root_guest =
+        container_workspace(&users_root, session_user_id, conversation_id, workspace_root)?;
+    if let Ok(mut map) = cache().lock() {
+        if let Some(hit) = map.get_mut(&cache_id) {
+            if remote_workspace_unchanged(&hit.env, &workspace_root_guest) {
+                hit.last_used = Instant::now();
+                remember_binding(conversation_id, &cache_id);
+                return Ok(hit.env.clone());
+            }
+            log::info!(
+                "sandbox workspace (remote) changed conversation={conversation_id} path={}",
+                workspace_root_guest.display()
+            );
+        }
+    }
+    // Cube 走 metadata host-mount，宿主目录必须先存在；
+    // e2b-local 走卷注册，目录由网关创建（预建会被判成 unmanaged）。
+    if volume_host_path.is_none() {
+        for mount in mounts.iter().filter(|m| !m.read_only) {
+            std::fs::create_dir_all(&mount.host)
+                .with_context(|| format!("create mount host dir {}", mount.host.display()))?;
+        }
+    }
+
+    let spec = RemoteSpec {
+        control_url,
+        mounts,
+        volume_host_path,
+        // 桌面能力：档位是唯一事实来源，`[environment] desktop` 只作显式覆盖。
+        desktop: remote_desktop(tier, crate::server_config::environment_desktop_override()),
+        template: cfg
+            .template
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::env::remote::DEFAULT_TEMPLATE)
+            .to_string(),
+        workspace_root: workspace_root_guest,
+        ..Default::default()
+    };
+    // 先查注册表：应用重启后缓存是空的，但沙箱可能还活着。不认回就会新建一个，
+    // 旧的挂到超时才消失（实测攒了 26 个 e2b-envd-* 容器）。
+    let reattached =
+        crate::env::sandbox_registry::reattach(conversation_id, &spec.template, |entry| {
+            let env =
+                RemoteEnv::attach(&spec, entry.sandbox_id.clone(), entry.envd_url.clone()).ok()?;
+            env.probe_alive().then(|| Arc::new(env))
+        });
+
+    let env = match reattached {
+        Some(env) => env,
+        None => {
+            let env = RemoteEnv::create(&spec).context("create remote env for session")?;
+            log::info!(
+                "sandbox created conversation={conversation_id} sandbox={} envd={}",
+                env.sandbox_id(),
+                env.envd_url()
+            );
+            crate::env::sandbox_registry::record(
+                conversation_id,
+                crate::env::sandbox_registry::Entry {
+                    sandbox_id: env.sandbox_id().to_string(),
+                    envd_url: env.envd_url().to_string(),
+                    template: spec.template.clone(),
+                },
+            );
+            Arc::new(env)
+        }
+    };
+    if let Ok(mut map) = cache().lock() {
+        map.insert(
+            cache_id.clone(),
+            Cached {
+                env: env.clone(),
+                last_used: Instant::now(),
+            },
+        );
+    }
+    remember_binding(conversation_id, &cache_id);
+    Ok(env)
+}
+
+/// docker 后端的空闲淘汰：先 `docker rm -f`，再移出缓存。
+/// 取缓存里这个会话的容器，**并确认它还在**。
+///
+/// 容器可能在应用不知情的情况下消失：清理脚本、`docker system prune`、用户手动
+/// `docker rm`、宿主重启都会造成这种情况。只查缓存不校验存在性的话，这个会话会
+/// 一直打向已删除的容器——每条命令、每次截图都报 `No such container`，而且自己
+/// 永远回不来，只能等缓存空闲过期或重启应用。表现就是"环境突然不可用"。
+///
+/// 校验成本是一次 `docker inspect`（约 30ms），比随后必然发生的 `docker exec`
+/// 便宜一个量级，所以放在每次取环境时做，而不是等命令失败再补救。
+fn cached_docker_alive(
+    map: &mut HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)>,
+    conversation_id: &str,
+) -> Option<Arc<crate::env::docker::DockerEnv>> {
+    let env = map.get(conversation_id)?.0.clone();
+    if crate::env::docker::DockerEnv::exists(env.container_name()) {
+        if let Some((_, last_used)) = map.get_mut(conversation_id) {
+            *last_used = Instant::now();
+        }
+        return Some(env);
+    }
+    log::warn!(
+        "sandbox lost (docker) conversation={conversation_id} container={} → 剔除缓存，重建",
+        env.container_name()
+    );
+    map.remove(conversation_id);
+    None
+}
+
+fn evict_idle_docker(
+    map: &mut HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)>,
+    now: Instant,
+) {
+    let stale: Vec<String> = map
+        .iter()
+        .filter(|(id, (_, last_used))| should_evict(*last_used, now) && !is_pinned(id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in stale {
+        if let Some((env, _)) = map.remove(&id) {
+            log::info!("sandbox idle evicted (docker) conversation={id}");
+            let _ = env.destroy();
+        }
+    }
+}
+
+fn evict_idle(map: &mut HashMap<String, Cached>, now: Instant) {
+    let expired: Vec<String> = map
+        .iter()
+        .filter(|(_, c)| should_evict(c.last_used, now))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in expired {
+        if let Some(cached) = map.remove(&key) {
+            if let Err(e) = cached.env.destroy() {
+                log::warn!("idle sandbox destroy failed conversation={key}: {e:#}");
+            }
+        }
+    }
+}
+
+fn should_evict(last_used: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_used) >= IDLE_TTL
+}
+
+/// headless 模式下工具层应当使用的工作区根（guest 路径）。
+pub fn guest_workspace_root(env: &Arc<dyn Environment>) -> PathBuf {
+    env.workspace_root().to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::current_env;
+    use crate::env::provider::{Backend, Tier};
+    use std::collections::BTreeMap;
+
+    fn local_cfg() -> ProviderConfig {
+        ProviderConfig {
+            tier: Some(Tier::Local),
+            backend: None,
+            admin_tier: Default::default(),
+            sandbox_url: None,
+            volume_host_path: None,
+            template: None,
+            admins: vec![],
+            accounts: BTreeMap::new(),
+            tier_backends: Default::default(),
+            platform: false,
+        }
+    }
+
+    fn light_cfg_without_url() -> ProviderConfig {
+        ProviderConfig {
+            tier: Some(Tier::Headless),
+            backend: None,
+            sandbox_url: None,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn admin_rebind_replaces_leaked_sandbox_thread_local() {
+        let cfg = ProviderConfig {
+            tier: Some(Tier::Headless),
+            backend: Some(Backend::Docker),
+            tier_backends: BTreeMap::new(),
+            admin_tier: Default::default(),
+            sandbox_url: Some("http://127.0.0.1:9".into()),
+            volume_host_path: None,
+            template: None,
+            admins: vec!["admin".into()],
+            accounts: BTreeMap::new(),
+            platform: true,
+        };
+        let leak_dir = tempfile::tempdir().expect("leaked session");
+        let leaked = crate::env::EnvironmentGuard::enter(
+            crate::env::SessionEnv::open_roots(
+                "leaked-other",
+                leak_dir.path(),
+                leak_dir.path(),
+                leak_dir.path(),
+            )
+            .expect("leaked session"),
+        );
+        assert!(!current_env().unwrap().path_map().is_host_passthrough());
+        let _app_lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().expect("app data");
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conv = format!(
+            "conv-admin-rebind-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        let (guard, workspace) =
+            bind_and_resolve_workspace_with(&cfg, &conv, "admin", dir.path().join("not-selected"))
+                .expect("admin rebind");
+        assert!(guard.is_some(), "档位不符时必须重新绑定，不能沿用残留环境");
+        let bound = current_env().expect("admin 绑定后线程上有环境");
+        assert_eq!(bound.kind(), super::super::EnvKind::Local);
+        // 没有用户选定的工作区时，默认工作区落在该用户 data 下的 `workspaces/`，
+        // 不会把宿主临时目录当成工作区。
+        assert!(
+            workspace.contains("workspaces"),
+            "默认工作区不在用户数据目录: {workspace}"
+        );
+        assert!(!bound.path_map().is_host_passthrough());
+        drop(guard);
+        drop(leaked);
+        let replay_conv = conv.clone();
+        let replayed = std::thread::spawn(move || {
+            let guard = bind_cached(&replay_conv).expect("admin 的本机环境必须能按会话重放");
+            let kind = current_env().expect("重放后有环境").kind();
+            drop(guard);
+            kind
+        })
+        .join()
+        .expect("join");
+        assert_eq!(replayed, super::super::EnvKind::Local);
+        release(&conv);
+    }
+
+    #[test]
+    fn local_provider_returns_no_env() {
+        let env = resolve_session_env(&local_cfg(), "conv-1", "alice", None).expect("resolve");
+        assert!(env.is_none(), "local 不需要绑定环境");
+    }
+
+    /// 默认项目存的是宿主路径（`users/{key}/data/workspaces/default`）；沙箱档位必须
+    /// 按挂载表映射成 `/data/...`，否则「选默认项目」会被当成宿主目录拒绝。
+    #[test]
+    fn container_workspace_maps_host_user_data_paths() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().expect("app data");
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let users_root = crate::user_data_paths::users_root().expect("users root");
+        let conv = "conv-container-ws";
+        let uid = "portal:fanwei1";
+
+        let host_default =
+            crate::user_data_paths::default_session_workspace(uid, conv).expect("default ws");
+        assert_eq!(
+            container_workspace(&users_root, uid, conv, Some(&host_default)).unwrap(),
+            PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE)
+        );
+
+        // Legacy sandbox records also land on the default project.
+        let legacy = crate::session_sandbox::SessionSandbox::default_path(conv, uid).unwrap();
+        assert_eq!(
+            container_workspace(&users_root, uid, conv, Some(&legacy)).unwrap(),
+            PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE)
+        );
+
+        // Other host directories are still refused.
+        let other = tempfile::tempdir().expect("other");
+        assert!(container_workspace(&users_root, uid, conv, Some(other.path())).is_err());
+
+        // Guest paths pass through.
+        assert_eq!(
+            container_workspace(
+                &users_root,
+                uid,
+                conv,
+                Some(Path::new("/data/workspaces/demo"))
+            )
+            .unwrap(),
+            PathBuf::from("/data/workspaces/demo")
+        );
+    }
+
+    #[test]
+    fn light_without_sandbox_url_errors() {
+        let err = match resolve_session_env(&light_cfg_without_url(), "conv-1", "alice", None) {
+            Ok(_) => panic!("headless 缺 sandbox_url 必须报错"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("sandbox_url"), "{err}");
+    }
+
+    #[test]
+    fn idle_eviction_threshold() {
+        let now = Instant::now();
+        assert!(!should_evict(now, now));
+        assert!(!should_evict(now, now + IDLE_TTL / 2));
+        assert!(should_evict(now, now + IDLE_TTL));
+        assert!(should_evict(now, now + IDLE_TTL * 2));
+    }
+
+    #[test]
+    fn release_unknown_conversation_is_noop() {
+        release("never-created");
+        assert!(cached_sandbox_id("never-created").is_none());
+    }
+
+    fn write(path: &std::path::Path, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn credential_scan_rejects_bare_token_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("token.txt"), "secret");
+        let roots = vec![SkillRoot::new("user", dir.path())];
+        let err = verify_skill_roots(&roots).unwrap_err().to_string();
+        assert!(err.contains("token.txt"), "{err}");
+    }
+
+    #[test]
+    fn credential_scan_rejects_prefixed_token_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("cwpt/skills/cwpt_token.txt"), "secret");
+        let roots = vec![SkillRoot::new("user", dir.path())];
+        assert!(verify_skill_roots(&roots).is_err());
+    }
+
+    #[test]
+    fn credential_scan_allows_dot_env() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("cwpt/.env"), "CWPT_BASE_URL=http://x");
+        write(&dir.path().join("cwpt/SKILL.md"), "# skill");
+        let roots = vec![SkillRoot::new("user", dir.path())];
+        verify_skill_roots(&roots).expect(".env 是脚本环境配置，必须允许");
+    }
+
+    #[test]
+    fn credential_scan_ignores_lookalikes() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("mytoken.txt"), "not a credential file");
+        write(&dir.path().join("token.txt.bak"), "not matched");
+        let roots = vec![SkillRoot::new("user", dir.path())];
+        verify_skill_roots(&roots).expect("非 *_token.txt 不应命中");
+    }
+
+    #[test]
+    fn credential_scan_skips_venv_and_git() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join(".venv/lib/token.txt"), "vendored");
+        write(&dir.path().join(".git/token.txt"), "git internals");
+        let roots = vec![SkillRoot::new("user", dir.path())];
+        verify_skill_roots(&roots).expect("虚拟环境与版本库内部不应算凭证");
+    }
+
+    #[test]
+    fn credential_scan_honors_depth_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        // 深度 4（超过 CREDENTIAL_SCAN_DEPTH=3）不扫
+        write(&dir.path().join("a/b/c/d/token.txt"), "deep");
+        let roots = vec![SkillRoot::new("user", dir.path())];
+        verify_skill_roots(&roots).expect("超出扫描深度不命中");
+    }
+
+    #[test]
+    fn session_mounts_keep_home_data_writable_system_skills_optional_ro() {
+        let dir = tempfile::tempdir().unwrap();
+        let mounts = MountPlan::for_session(dir.path(), "alice", "c-1", &[]).unwrap();
+        assert!(mounts.len() >= 2);
+        assert!(mounts.iter().all(|m| !m.guest.starts_with("/skills")));
+        let writable = mounts.iter().filter(|m| !m.read_only).count();
+        assert_eq!(writable, 2, "home+data stay writable");
+        if let Some(system) = mounts.iter().find(|m| {
+            m.guest.ends_with(".pointer/skills/system")
+                || m.guest == std::path::Path::new(crate::env::mounts::GUEST_SYSTEM_SKILLS)
+        }) {
+            assert!(system.read_only);
+        }
+    }
+
+    #[test]
+    fn credential_scan_covers_multiple_roots() {
+        let clean = tempfile::tempdir().unwrap();
+        write(&clean.path().join("x/SKILL.md"), "# ok");
+        let dirty = tempfile::tempdir().unwrap();
+        write(&dirty.path().join("token.txt"), "secret");
+        let roots = vec![
+            SkillRoot::new("user", clean.path()),
+            SkillRoot::new("bundled", dirty.path()),
+        ];
+        let err = verify_skill_roots(&roots).unwrap_err().to_string();
+        assert!(
+            err.contains("bundled") || err.contains("token.txt"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn admin_resolves_local_so_no_sandbox() {
+        let mut cfg = light_cfg_without_url();
+        cfg.sandbox_url = Some("http://127.0.0.1:3000".into());
+        cfg.admins = vec!["admin".into()];
+        // admin 默认 local：即使部署是 headless 且没配 url 也不该报错
+        let env = resolve_session_env(&cfg, "conv-admin", "admin", None).expect("admin resolve");
+        assert!(env.is_none());
+    }
+
+    #[test]
+    fn sandbox_resource_limits_default_to_a_cap() {
+        let _lock = crate::test_support::path_env_lock();
+        for key in [
+            "POINTER_SERVER_ENVIRONMENT_CPUS",
+            "POINTER_SERVER_ENVIRONMENT_MEMORY_MB",
+            "POINTER_SERVER_ENVIRONMENT_DISK_MB",
+        ] {
+            std::env::remove_var(key);
+        }
+        let (cpus, memory_mb, disk_mb) = sandbox_resource_limits();
+        // 回归：以前三个都是 None，单个容器能吃满宿主。
+        assert_eq!(cpus, Some(2.0));
+        assert_eq!(memory_mb, Some(4096));
+        assert_eq!(disk_mb, Some(10240));
+    }
+
+    #[test]
+    fn sandbox_resource_limits_can_be_disabled_with_zero() {
+        let _lock = crate::test_support::path_env_lock();
+        std::env::set_var("POINTER_SERVER_ENVIRONMENT_MEMORY_MB", "0");
+        let (_, memory_mb, _) = sandbox_resource_limits();
+        std::env::remove_var("POINTER_SERVER_ENVIRONMENT_MEMORY_MB");
+        assert_eq!(memory_mb, None, "显式 0 = 不限制");
+    }
+
+    #[test]
+    fn adopt_returns_none_when_container_absent() {
+        // 收养只在容器**已经存在**时才有意义；不存在就该老老实实返回 None，
+        // 不能顺手把容器建起来（面板轮询会反复调用）。
+        let cfg = ProviderConfig {
+            tier: Some(Tier::Desktop),
+            backend: Some(Backend::Docker),
+            admin_tier: Default::default(),
+            sandbox_url: None,
+            volume_host_path: None,
+            template: Some("pointer-sandbox-desktop:latest".to_string()),
+            admins: Vec::new(),
+            accounts: Default::default(),
+            tier_backends: Default::default(),
+            platform: false,
+        };
+        // 用户 id 必须每次唯一：容器名按用户派生（`pointer-sbx-u-{user_key}`），
+        // 写死成 `tester` 时，并行跑的其它 docker 用例（或开发机残留的容器）会先
+        // 把容器建出来，这里就不再是「容器不存在」的场景了。
+        let user = crate::test_support::unique_test_user_id("adopt-absent");
+        assert!(adopt_docker_env(&cfg, "conv-adopt-absent", &user, None).is_none());
+    }
+
+    #[test]
+    fn pinned_conversation_survives_idle_eviction() {
+        // 接管页 pin 住的会话不能被空闲淘汰干掉，unpin 后恢复正常淘汰。
+        let id = "conv-pinned-evict";
+        let stale = Instant::now() - IDLE_TTL - std::time::Duration::from_secs(60);
+        let mut map: HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)> =
+            HashMap::new();
+        map.insert(
+            id.to_string(),
+            (
+                Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+                    "pointer-sbx-pinned",
+                )),
+                stale,
+            ),
+        );
+
+        set_pinned(id, true);
+        evict_idle_docker(&mut map, Instant::now());
+        assert!(map.contains_key(id), "pin 住的会话不该被淘汰");
+
+        set_pinned(id, false);
+        evict_idle_docker(&mut map, Instant::now());
+        assert!(!map.contains_key(id), "unpin 后应恢复正常淘汰");
+    }
+
+    #[test]
+    fn release_retains_user_env_when_other_conversation_bound() {
+        let cache_id = "u:shared-cache";
+        let a = "conv-shared-a";
+        let b = "conv-shared-b";
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(
+                cache_id.to_string(),
+                (
+                    Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+                        "pointer-sbx-shared",
+                    )),
+                    Instant::now(),
+                ),
+            );
+        }
+        remember_binding(a, cache_id);
+        remember_binding(b, cache_id);
+        release(a);
+        assert!(
+            env_for_conversation_peek(b).is_some(),
+            "同用户另一会话仍应复用 Environment"
+        );
+        release(b);
+        assert!(env_for_conversation_peek(b).is_none());
+    }
+
+    #[test]
+    fn release_drops_docker_cache_entry() {
+        // 回归：release 只清 envd 缓存时，删会话后容器会一直跑到空闲淘汰。
+        let id = "conv-release-docker";
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(
+                id.to_string(),
+                (
+                    Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+                        "pointer-sbx-release",
+                    )),
+                    Instant::now(),
+                ),
+            );
+        }
+        remember_binding(id, id);
+        assert!(env_for_conversation_peek(id).is_some());
+
+        release(id);
+
+        assert!(
+            env_for_conversation_peek(id).is_none(),
+            "release 必须同时清掉 docker 缓存"
+        );
+    }
+
+    #[test]
+    fn peek_finds_local_env_without_touching_activity() {
+        // 回归：peek 只查沙箱缓存时，「该会话有没有环境」对 local 会话永远答 None，
+        // 面板就把宿主环境的会话当成「没有桌面」。
+        let dir = tempfile::tempdir().unwrap();
+        remember_local_for_test("conv-local-peek", dir.path());
+
+        let env = env_for_conversation_peek("conv-local-peek").expect("local 会话必须 peek 得到");
+        assert_eq!(env.kind(), crate::env::EnvKind::Local);
+        let expected = dir.path().canonicalize().expect("workspace");
+        assert_eq!(env.workspace_root(), expected.as_path());
+
+        release("conv-local-peek");
+        assert!(
+            env_for_conversation_peek("conv-local-peek").is_none(),
+            "release 必须摘掉 local 缓存"
+        );
+    }
+
+    #[test]
+    fn peek_does_not_refresh_last_used() {
+        // 面板轮询不能算活跃：否则 30 分钟空闲回收永远不触发。
+        let id = "conv-peek-no-touch";
+        let stale = Instant::now() - std::time::Duration::from_secs(5);
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(
+                id.to_string(),
+                (
+                    Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+                        "pointer-sbx-peek",
+                    )),
+                    stale,
+                ),
+            );
+        }
+        remember_binding(id, id);
+
+        let _ = env_for_conversation_peek(id);
+        let after_peek = docker_cache()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(id).map(|(_, last_used)| *last_used))
+            .expect("peek 不该摘掉条目");
+        assert_eq!(after_peek, stale, "peek 不能刷新 last_used");
+
+        let _ = env_for_conversation(id);
+        let after_get = docker_cache()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(id).map(|(_, last_used)| *last_used))
+            .expect("普通查询不该摘掉条目");
+        assert!(after_get > stale, "普通查询要刷新 last_used");
+
+        if let Ok(mut map) = docker_cache().lock() {
+            map.remove(id);
+        }
+    }
+
+    #[test]
+    fn env_lookup_covers_both_backends() {
+        // 回归：docker 后端上线后，工具线程重放必须也能查到它，
+        // 否则 effective_env() 会退到 DeniedEnv，工具报"执行环境未绑定"。
+        let conv = "conv-docker-lookup";
+        // 不真的起容器：塞一个 fake 实例进 docker 缓存，只验证查找链路。
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(
+                conv.to_string(),
+                (
+                    Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+                        "pointer-sbx-docker-lookup",
+                    )),
+                    Instant::now(),
+                ),
+            );
+        }
+        remember_binding(conv, conv);
+
+        let found = env_for_conversation(conv).expect("docker 缓存里的会话必须查得到");
+        assert!(
+            found.capabilities().desktop,
+            "fake 是 container 档，应当带桌面"
+        );
+        assert!(
+            env_for_conversation("conv-not-registered").is_none(),
+            "没注册过的会话不该查到环境"
+        );
+
+        // 清理：直接摘缓存条目，fake 实例不连真实容器。
+        if let Ok(mut map) = docker_cache().lock() {
+            map.remove(conv);
+        }
+    }
+
+    // --- local 档位也要显式绑定：admin 走宿主 + 普通用户走沙箱并存 ---
+
+    /// 沙箱档位的部署配置（desktop + docker），`[auth] admins` 里有 `admin`。
+    fn sandbox_deployment_cfg() -> ProviderConfig {
+        ProviderConfig {
+            tier: Some(Tier::Desktop),
+            backend: Some(Backend::Docker),
+            admin_tier: Default::default(),
+            sandbox_url: None,
+            volume_host_path: None,
+            template: None,
+            admins: vec!["admin".into()],
+            accounts: Default::default(),
+            tier_backends: Default::default(),
+            platform: true,
+        }
+    }
+
+    #[test]
+    fn container_spec_refuses_host_workspace() {
+        let cfg = sandbox_deployment_cfg();
+        let _app_lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let host = tempfile::tempdir().unwrap();
+        let refused = docker_spec_for(
+            &cfg,
+            "conv-refuse-host",
+            "alice",
+            Some(host.path()),
+            Tier::Desktop,
+        );
+        let Err(err) = refused else {
+            panic!("宿主目录不能进入容器");
+        };
+        assert!(err.to_string().contains("沙箱工作区只能选择"), "{err}");
+
+        let spec = docker_spec_for(
+            &cfg,
+            "conv-guest-ws",
+            "alice",
+            Some(Path::new("/data/workspaces/proj")),
+            Tier::Desktop,
+        )
+        .expect("容器内目录可以作为工作区");
+        assert_eq!(spec.workdir, PathBuf::from("/data/workspaces/proj"));
+        assert!(
+            spec.mounts.iter().all(|mount| mount.host != host.path()),
+            "宿主目录不应出现在挂载表里"
+        );
+    }
+
+    #[test]
+    fn admin_on_sandbox_deployment_binds_local_env() {
+        // 部署是 desktop（非 local 档位），admin 命中名单 → 解析成 local 档位。
+        let cfg = sandbox_deployment_cfg();
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = resolve_session_env(&cfg, "conv-admin-bind", "admin", Some(dir.path()))
+            .expect("admin 解析不能报错");
+        assert!(resolved.is_none(), "admin 是 local 档位，不该建沙箱");
+
+        let _app_lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let (guard, workspace) = bind_resolved_env(
+            "conv-admin-bind",
+            resolved,
+            dir.path().to_path_buf(),
+            "admin",
+        )
+        .expect("bind");
+        let guard = guard.expect("local 档位也必须绑定 LocalEnv");
+        let selected = dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| dir.path().to_path_buf());
+        let bound = PathBuf::from(&workspace);
+        let bound = bound.canonicalize().unwrap_or(bound);
+        assert_eq!(
+            bound, selected,
+            "用户选中的目录就是这次会话的工作区: {workspace}"
+        );
+
+        let env = current_env().expect("绑定后必须能读到环境");
+        assert_eq!(env.kind(), crate::env::EnvKind::Local);
+        assert_eq!(env.workspace_root().to_string_lossy(), workspace);
+        assert!(!env.path_map().is_host_passthrough());
+
+        // 回归：以前工具线程拿到的是 DeniedEnv，这里报「工作区目录无效或不存在」。
+        let ctx = crate::session_ctx::SessionCtx::new(
+            env.clone(),
+            "admin",
+            "conv-admin-bind",
+            PathBuf::from(&workspace),
+        );
+        let cwd = crate::tools::terminal::effective_terminal_cwd(&ctx, None, &workspace)
+            .expect("admin 的用户工作区必须可用");
+        assert_eq!(cwd, PathBuf::from(&workspace).canonicalize().unwrap());
+
+        drop(guard);
+        release("conv-admin-bind");
+    }
+
+    #[test]
+    fn non_admin_on_sandbox_deployment_stays_in_sandbox() {
+        // 同一份配置下普通用户仍是沙箱档位——local 绑定不能把沙箱用户带回宿主。
+        // 真正建容器由 `tests/desktop_tier_it.rs` 覆盖，这里只锁档位判定。
+        let cfg = sandbox_deployment_cfg();
+        let resolved = cfg.resolve(Some("alice")).expect("resolve");
+        assert_eq!(resolved.tier, Tier::Desktop);
+        assert_eq!(resolved.backend, Backend::Docker);
+        assert!(
+            cached_local("conv-alice").is_none(),
+            "沙箱用户不该有 local 缓存"
+        );
+    }
+
+    #[test]
+    fn local_env_is_replayable_on_tool_threads() {
+        // 工具线程（`spawn_blocking`）上没有 thread-local，只能按会话缓存重放。
+        // 查不到就会退到 DeniedEnv——这正是 admin 宿主工具全挂的原因。
+        let _app_lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let dir = tempfile::tempdir().unwrap();
+        let (guard, workspace) = bind_resolved_env(
+            "conv-local-replay",
+            None,
+            dir.path().join("not-selected"),
+            "admin",
+        )
+        .expect("bind");
+        assert!(workspace.contains("workspaces"), "{workspace}");
+        drop(guard);
+
+        let expected = PathBuf::from(&workspace).canonicalize().unwrap();
+        let ws = workspace.clone();
+        let cwd = std::thread::spawn(move || {
+            assert!(current_env().is_none(), "新线程不该有 thread-local 绑定");
+            let _g = bind_cached("conv-local-replay").expect("local 档位必须能按会话重放");
+            let env = current_env().expect("重放后必须能读到环境");
+            assert_eq!(
+                env.kind(),
+                crate::env::EnvKind::Local,
+                "重放出来的必须是 LocalEnv"
+            );
+            let ctx = crate::session_ctx::SessionCtx::new(
+                env,
+                "admin",
+                "conv-local-replay",
+                PathBuf::from(&ws),
+            );
+            crate::tools::terminal::effective_terminal_cwd(&ctx, None, &ws)
+        })
+        .join()
+        .unwrap()
+        .expect("重放后 terminal 必须能定位工作区");
+        assert_eq!(cwd, expected);
+        release("conv-local-replay");
+    }
+
+    #[test]
+    fn release_drops_local_cache_entry() {
+        let _app_lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let dir = tempfile::tempdir().unwrap();
+        let (_guard, _ws) = bind_resolved_env(
+            "conv-local-release",
+            None,
+            dir.path().to_path_buf(),
+            "admin",
+        )
+        .expect("bind");
+        assert!(cached_local("conv-local-release").is_some());
+        release("conv-local-release");
+        assert!(
+            cached_local("conv-local-release").is_none(),
+            "release 必须清掉 local 缓存"
+        );
+    }
+
+    // --- 桌面能力：档位是唯一事实来源，`[environment] desktop` 只作显式覆盖 ---
+
+    #[test]
+    fn remote_desktop_follows_tier_when_unset() {
+        // 与 docker 后端 `DockerEnv::capabilities()` 同一套推导：不能一个说有一个说没有。
+        assert!(
+            remote_desktop(Tier::Desktop, None),
+            "desktop 档位默认带桌面"
+        );
+        assert!(
+            !remote_desktop(Tier::Headless, None),
+            "headless 档位默认不带桌面"
+        );
+        assert!(!remote_desktop(Tier::Local, None));
+    }
+
+    #[test]
+    fn explicit_desktop_overrides_tier_both_ways() {
+        // 显式 true + headless → 覆盖为 true（并告警）
+        assert!(remote_desktop(Tier::Headless, Some(true)));
+        // 显式 false + container → 覆盖为 false（并告警）
+        assert!(!remote_desktop(Tier::Desktop, Some(false)));
+        // 与档位一致时结果不变
+        assert!(remote_desktop(Tier::Desktop, Some(true)));
+        assert!(!remote_desktop(Tier::Headless, Some(false)));
+    }
+
+    #[test]
+    fn envd_capabilities_follow_tier_derived_desktop() {
+        // envd 侧的 `capabilities().desktop` 只取决于 `RemoteSpec.desktop`；
+        // 后者现在由档位推导，因此 desktop 档的 envd 沙箱同样报"有桌面"。
+        let spec_for = |tier| crate::env::remote::RemoteSpec {
+            desktop: remote_desktop(tier, None),
+            ..Default::default()
+        };
+        assert!(spec_for(Tier::Desktop).desktop);
+        assert!(!spec_for(Tier::Headless).desktop);
+    }
+
+    // --- 面板 / 工作区 UI 请求：按会话解析并绑定环境 ---
+    //
+    // 回归：这些请求不是对话回合，线程上没有 thread-local 绑定。以前面板内部各自调
+    // `effective_env()`，沙箱档位部署下取到 `DeniedEnv`——连解析成 local 档位的
+    // admin 都报「执行环境未绑定」，工作区 / Git 面板全挂。
+
+    /// 面板请求的沙箱替身：只验证「绑的是哪一个环境」，不连真实容器。
+    fn fake_sandbox_env() -> Arc<dyn Environment> {
+        Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+            "pointer-sbx-panel-request",
+        ))
+    }
+
+    /// 在 `dir` 里初始化一个 git 仓库并放一个未跟踪文件（面板要能看到它）。
+    fn init_repo_with_untracked(dir: &Path) {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git 必须可用");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init"]);
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    }
+
+    #[test]
+    fn admin_panel_request_on_sandbox_deployment_binds_local_env() {
+        // 面板要真跑列目录与 git status，得走 LocalEnv 的目录沙箱；沙箱不可用时
+        // （例如 Ubuntu 24.04 默认禁止非特权用户命名空间）跳过并打印原因。
+        if crate::env::skip_test_without_sandbox(
+            "admin_panel_request_on_sandbox_deployment_binds_local_env",
+        ) {
+            return;
+        }
+        // provider = desktop（非 local 档位）+ admin 身份 + 工作区路径：
+        // 面板必须拿到 LocalEnv，列目录与 git status 都要成功。
+        let cfg = sandbox_deployment_cfg();
+        let _app_lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let dir = tempfile::tempdir().unwrap();
+        let conv = "conv-panel-admin";
+
+        let acquire = |cfg: &ProviderConfig, conv: &str, user: &str, root: &Path| {
+            resolve_session_env(cfg, conv, user, Some(root))
+        };
+        let bound =
+            bind_workspace_request_inner(&cfg, Some(conv), Some("admin"), dir.path(), &acquire)
+                .expect("admin 的面板请求不能报错");
+
+        assert_eq!(bound.env().kind(), crate::env::EnvKind::Local);
+        let workspace = bound.env().workspace_root().to_path_buf();
+        init_repo_with_untracked(&workspace);
+
+        let entries = crate::workspace_read::list_directory(bound.env(), &workspace, None)
+            .expect("admin 的面板必须能列目录");
+        assert!(
+            entries.iter().any(|entry| entry.path == "a.txt"),
+            "{entries:?}"
+        );
+
+        let status = crate::workspace_read::git_status(bound.env(), &workspace)
+            .expect("admin 的面板必须能跑 git status");
+        assert_eq!(status.len(), 1, "{status:?}");
+        assert_eq!(status[0].path, "a.txt");
+
+        drop(bound);
+        release(conv);
+    }
+
+    #[test]
+    fn normal_user_panel_request_binds_session_sandbox_env() {
+        // 同一份部署配置下普通用户必须走沙箱：面板绑的是该会话的沙箱环境，
+        // 工作区根是 guest 路径，而不是宿主目录。
+        let cfg = sandbox_deployment_cfg();
+        let dir = tempfile::tempdir().unwrap();
+        let conv = "conv-panel-alice";
+
+        let seen = std::cell::RefCell::new(Vec::new());
+        let acquire = |_: &ProviderConfig, conv: &str, user: &str, _: &Path| {
+            seen.borrow_mut().push((conv.to_string(), user.to_string()));
+            Ok(Some(fake_sandbox_env()))
+        };
+        let bound =
+            bind_workspace_request_inner(&cfg, Some(conv), Some("alice"), dir.path(), &acquire)
+                .expect("普通用户的面板请求要拿到沙箱环境");
+
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &[(conv.to_string(), "alice".to_string())],
+            "必须按会话 + 身份解析沙箱"
+        );
+        assert_ne!(
+            bound.env().kind(),
+            crate::env::EnvKind::Local,
+            "普通用户不能绑到宿主"
+        );
+        assert_eq!(bound.env().workspace_root(), Path::new("/data/workspaces"));
+
+        drop(bound);
+        release(conv);
+    }
+
+    #[test]
+    fn panel_request_reuses_cached_conversation_env() {
+        // 会话已经跑过回合（环境已缓存）→ 面板直接复用，不重复解析 / 不抢建沙箱。
+        let cfg = sandbox_deployment_cfg();
+        let dir = tempfile::tempdir().unwrap();
+        let conv = "conv-panel-cached";
+        remember_local_for_test(conv, dir.path());
+
+        let acquire = |_: &ProviderConfig,
+                       _: &str,
+                       _: &str,
+                       _: &Path|
+         -> Result<Option<Arc<dyn Environment>>> {
+            panic!("缓存命中时不该再解析环境")
+        };
+        let bound =
+            bind_workspace_request_inner(&cfg, Some(conv), Some("admin"), dir.path(), &acquire)
+                .expect("缓存命中");
+        assert_eq!(bound.env().kind(), crate::env::EnvKind::Local);
+        let expected = dir.path().canonicalize().expect("workspace");
+        assert_eq!(bound.env().workspace_root(), expected.as_path());
+
+        drop(bound);
+        release(conv);
+    }
+
+    #[test]
+    fn panel_request_does_not_reuse_wrong_tier_cache() {
+        let cfg = sandbox_deployment_cfg();
+        let dir = tempfile::tempdir().unwrap();
+        let conv = format!("conv-panel-wrong-tier-{}", std::process::id());
+        remember_local_for_test(&conv, dir.path());
+        let seen = std::cell::RefCell::new(0u32);
+        let acquire = |_: &ProviderConfig, _: &str, _: &str, _: &Path| {
+            *seen.borrow_mut() += 1;
+            Ok(Some(fake_sandbox_env()))
+        };
+        let bound =
+            bind_workspace_request_inner(&cfg, Some(&conv), Some("alice"), dir.path(), &acquire)
+                .expect("普通用户不能沿用 local 缓存");
+        assert_eq!(*seen.borrow(), 1, "档位不符必须重新解析");
+        assert_ne!(bound.env().kind(), crate::env::EnvKind::Local);
+        drop(bound);
+        release(&conv);
+    }
+
+    #[test]
+    fn panel_request_ignores_leaked_thread_local() {
+        // admin 面板切回宿主要建该用户的 home / data 树，落在**进程级** app data 根上；
+        // 同模块里凡是覆盖 app data 根的用例都拿这把锁，这里不拿就会撞上「临时根被删」，
+        // `create_dir_all` 报 `File exists`。锁只串行化，不改这条用例的语义。
+        let _app_lock = crate::storage::test_app_data_dir_lock();
+        let cfg = sandbox_deployment_cfg();
+        let dir = tempfile::tempdir().unwrap();
+        let conv = format!("conv-panel-leak-{}", std::process::id());
+        let leak_dir = tempfile::tempdir().unwrap();
+        let leaked = crate::env::EnvironmentGuard::enter(
+            SessionEnv::open_roots(
+                "leaked-other",
+                leak_dir.path(),
+                leak_dir.path(),
+                leak_dir.path(),
+            )
+            .unwrap(),
+        );
+        let acquire = |cfg: &ProviderConfig, conv: &str, user: &str, root: &Path| {
+            resolve_session_env(cfg, conv, user, Some(root))
+        };
+        let bound =
+            bind_workspace_request_inner(&cfg, Some(&conv), Some("admin"), dir.path(), &acquire)
+                .expect("admin 面板要切回宿主");
+        assert_eq!(bound.env().kind(), crate::env::EnvKind::Local);
+        drop(bound);
+        drop(leaked);
+        release(&conv);
+    }
+
+    #[test]
+    fn panel_request_without_conversation_fails_closed_for_admin() {
+        // 没有 conversationId：即使身份是 admin、档位是 local，也不再绑整机环境。
+        let cfg = sandbox_deployment_cfg();
+        let dir = tempfile::tempdir().unwrap();
+
+        let acquire = |_: &ProviderConfig,
+                       _: &str,
+                       _: &str,
+                       _: &Path|
+         -> Result<Option<Arc<dyn Environment>>> {
+            panic!("没有会话 id 时不该去建沙箱")
+        };
+        let err = bind_workspace_request_inner(&cfg, None, Some("admin"), dir.path(), &acquire)
+            .expect_err("没有会话 id 不能绑定环境");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("缺少会话标识"), "{msg}");
+        assert!(
+            !msg.contains("执行环境未绑定"),
+            "不能笼统报「未绑定」：{msg}"
+        );
+        assert!(current_env().is_none(), "失败不能留下线程绑定");
+    }
+
+    #[test]
+    fn panel_request_without_conversation_or_identity_fails_closed() {
+        // 身份与会话 id 都缺 → 沙箱档位下无法定位沙箱：显式报错，且文案点名缺什么，
+        // 不是笼统的「执行环境未绑定」。
+        let cfg = sandbox_deployment_cfg();
+        let dir = tempfile::tempdir().unwrap();
+
+        let acquire = |_: &ProviderConfig,
+                       _: &str,
+                       _: &str,
+                       _: &Path|
+         -> Result<Option<Arc<dyn Environment>>> {
+            panic!("缺信息时不该去建沙箱")
+        };
+        let err = bind_workspace_request_inner(&cfg, None, None, dir.path(), &acquire)
+            .expect_err("缺会话与身份必须报错");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("conversationId"), "{msg}");
+        assert!(msg.contains("desktop"), "要点名部署档位：{msg}");
+        assert!(
+            !msg.contains("执行环境未绑定"),
+            "不能笼统报「未绑定」：{msg}"
+        );
+        assert!(current_env().is_none(), "失败不能留下线程绑定");
+    }
+
+    /// app data 不可用时，「是不是旧沙箱目录」无从判断——不能当成「不是」而
+    /// 把旧目录当项目目录绑定。
+    #[test]
+    fn choose_workspace_reports_unavailable_app_data_instead_of_selected_host() {
+        let _unavailable = crate::storage::TestAppDataUnavailable::set();
+        let error = match choose_workspace(Path::new("/tmp/legacy-or-project")) {
+            Ok(_) => panic!("unavailable app data must be an error, not SelectedHost"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("无法获取数据目录"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    /// 按用户查环境：登记过才命中，登出清理后回到未命中（不回落宿主）。
+    #[test]
+    fn env_for_user_hits_only_registered_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = "env-for-user-1";
+        let key = crate::user_key::user_key(uid);
+        assert!(env_for_user(&key).is_none(), "没登记的用户不能命中");
+        let session = remember_user_env_for_test(uid, dir.path(), dir.path(), dir.path());
+        let hit = env_for_user(&key).expect("registered user env");
+        assert_eq!(hit.kind(), session.kind());
+        assert_eq!(hit.home_root(), session.home_root());
+        forget_user_env(&key);
+        assert!(env_for_user(&key).is_none(), "清理后不能命中");
+    }
+
+    /// 缓存键仍是 `sandbox_cache_id` 那一种，用户索引只是它的反向查找。
+    #[test]
+    fn user_binding_uses_the_same_cache_id() {
+        let cache_id = sandbox_cache_id(
+            "portal:fanwei1",
+            "conv-1",
+            crate::env::provider::Backend::Envd,
+            Tier::Headless,
+            "base",
+        );
+        assert_eq!(cache_id, "u:portal-fanwei1:envd:headless:base");
+        remember_binding("conv-1", &cache_id);
+        assert_eq!(
+            user_binding_for("portal-fanwei1").as_deref(),
+            Some(cache_id.as_str())
+        );
+        // 匿名会话（`c:` 前缀）不进用户索引。
+        let anon = sandbox_cache_id(
+            "",
+            "conv-2",
+            crate::env::provider::Backend::Envd,
+            Tier::Headless,
+            "base",
+        );
+        remember_binding("conv-2", &anon);
+        assert!(user_binding_for("anon").is_none());
+        forget_user_env("portal-fanwei1");
+    }
+
+    /// 登录预热在**容器档位**下必须真的去建容器——不是只建目录、也不是直接报错。
+    ///
+    /// 事故背景：`ensure_user_env` 以前在非 local 档位直接 bail，`warm()` 只打一条
+    /// warn，登录预热在容器部署里等于没做。
+    #[test]
+    fn warm_creates_container_in_container_tier() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cfg = ProviderConfig {
+            tier: Some(Tier::Headless),
+            backend: Some(Backend::Docker),
+            ..Default::default()
+        };
+        let uid = "warm-container-user";
+        let key = crate::user_key::user_key(uid);
+        forget_user_env(&key);
+        crate::user_ctx::evict(uid);
+
+        let calls = AtomicUsize::new(0);
+        ensure_user_env_with(
+            &cfg,
+            uid,
+            true,
+            |_, _| {
+                Ok(ResolvedEnv {
+                    tier: Tier::Headless,
+                    backend: Backend::Docker,
+                })
+            },
+            |cfg, uid, tier| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(uid, "warm-container-user");
+                assert_eq!(tier, Tier::Headless);
+                assert_eq!(cfg.backend, Some(Backend::Docker));
+                Ok(Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+                    "pointer-sbx-u-warm-container-user",
+                )) as Arc<dyn Environment>)
+            },
+        )
+        .expect("容器档位下预热要建容器");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "必须调用一次建容器");
+        forget_user_env(&key);
+    }
+
+    /// 非登录路径（后台循环遍历已知用户）**不建容器**：容器档位下没有现成沙箱就报错。
+    ///
+    /// 否则 MCP watchdog / 技能 curator 每轮都会给磁盘上每个用户拉一个 2C4G 的容器。
+    #[test]
+    fn ensure_user_env_does_not_create_container_for_background_users() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cfg = ProviderConfig::default();
+        let uid = "bg-container-user";
+        let key = crate::user_key::user_key(uid);
+        forget_user_env(&key);
+        crate::user_ctx::evict(uid);
+
+        let calls = AtomicUsize::new(0);
+        let error = match ensure_user_env_with(
+            &cfg,
+            uid,
+            false,
+            |_, _| {
+                Ok(ResolvedEnv {
+                    tier: Tier::Headless,
+                    backend: Backend::Docker,
+                })
+            },
+            |_, _, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+                    "pointer-sbx-u-bg-container-user",
+                )) as Arc<dyn Environment>)
+            },
+        ) {
+            Ok(_) => panic!("没有现成沙箱时必须报错"),
+            Err(error) => error,
+        };
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "后台路径不该建容器");
+        let text = format!("{error:#}");
+        assert!(text.contains("还没有已创建的沙箱"), "{text}");
+    }
+
+    /// 远程 envd 档位仍按原样报错：按用户预建只支持 local / docker。
+    #[test]
+    fn ensure_user_env_still_refuses_remote_tier() {
+        let cfg = ProviderConfig::default();
+        let uid = "warm-remote-user";
+        forget_user_env(&crate::user_key::user_key(uid));
+        let error = match ensure_user_env_with(
+            &cfg,
+            uid,
+            true,
+            |_, _| {
+                Ok(ResolvedEnv {
+                    tier: Tier::Headless,
+                    backend: Backend::Envd,
+                })
+            },
+            |_, _, _| panic!("envd 档位不该走建容器路径"),
+        ) {
+            Ok(_) => panic!("envd 档位拿不到沙箱必须报错"),
+            Err(error) => error,
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains("还没有已创建的沙箱"), "{text}");
+    }
+
+    /// 按用户建容器**不需要会话 id**：容器名按用户、挂载只有该用户的 home/data、
+    /// cwd 是默认项目——所以登录预热不用伪造一个假会话。
+    #[test]
+    fn user_docker_spec_is_user_scoped_without_conversation() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().expect("app data");
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let cfg = ProviderConfig::default();
+        let spec = docker_spec_for(&cfg, "", "warm-spec-user", None, Tier::Headless)
+            .expect("按用户出容器规格");
+
+        assert_eq!(spec.container, "pointer-sbx-u-warm-spec-user");
+        assert_eq!(
+            spec.workdir,
+            PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE),
+            "没有会话时工作区就是默认项目"
+        );
+        let user_root = app
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| app.path().to_path_buf())
+            .join("users")
+            .join("warm-spec-user");
+        for guest in [
+            crate::env::mounts::GUEST_HOME,
+            crate::env::mounts::GUEST_DATA,
+        ] {
+            let mount = spec
+                .mounts
+                .iter()
+                .find(|m| m.guest == Path::new(guest))
+                .unwrap_or_else(|| panic!("缺少 {guest} 挂载"));
+            assert!(
+                mount.host.starts_with(&user_root),
+                "{guest} 必须是该用户的目录: {}",
+                mount.host.display()
+            );
+        }
+    }
+
+    /// 建出来的容器要进用户索引：首回合 `env_for_user` 直接复用，不再建第二个容器。
+    #[test]
+    fn user_docker_env_registers_binding_and_reuses_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().expect("app data");
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let cfg = ProviderConfig::default();
+        let uid = "warm-bind-user";
+        let key = crate::user_key::user_key(uid);
+        forget_user_env(&key);
+
+        let calls = AtomicUsize::new(0);
+        let first = ensure_user_docker_env_with(&cfg, uid, Tier::Headless, |spec| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(spec.container, "pointer-sbx-u-warm-bind-user");
+            Ok(Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+                &spec.container,
+            )))
+        })
+        .expect("按用户建容器");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            env_for_user(&key).is_some(),
+            "建好后要登记到用户索引（首回合才复用得到）"
+        );
+
+        // 第二次（模拟首回合）：命中用户索引，不再建容器。
+        let second = ensure_user_docker_env_with(&cfg, uid, Tier::Headless, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::anyhow!("不该再建一次容器"))
+        })
+        .expect("应命中已建环境");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "第二次不能再建容器");
+        assert!(Arc::ptr_eq(&first, &second), "同一用户复用同一个环境");
+        forget_user_env(&key);
+    }
+
+    /// 会话没有沙箱时（首回合没跑过 / 容器被空闲淘汰）附件仍要能读：
+    /// 回落的是**该用户数据卷的宿主视图**——不建容器、不整机直通、不跨用户。
+    ///
+    /// 回归背景：附件 GET 曾回落 `user_ctx::get_or_create`，容器档位下它走
+    /// `ensure_user_env`（不建容器），沙箱被空闲淘汰后直接报「还没有已创建的沙箱」，
+    /// 预览 / 下载 / 流播整片 500。
+    #[test]
+    fn user_host_view_reads_own_volume_without_a_sandbox() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let owner = "portal:fanwei1";
+        let other = "portal:admin";
+        let conv = "conv-host-view-own";
+        crate::user_storage::ensure_conversation_session_user(conv, owner).expect("conv owner");
+
+        // 走真实保存路径：附件落在该用户 data 卷的 `attachments/{conv}/` 下。
+        let rel = crate::media::save_attachment_bytes(conv, "", b"fanwei1-bytes", "fw.txt")
+            .expect("save attachment");
+        assert!(rel.starts_with("data:attachments/"), "{rel}");
+
+        // 没有沙箱，只有该用户 home / data 的宿主视图。
+        let env = user_host_view_env(owner).expect("host view");
+        assert_eq!(env.kind(), crate::env::EnvKind::Local);
+        assert!(
+            !env.path_map().is_host_passthrough(),
+            "宿主视图不是整机直通（只挂该用户两棵树）"
+        );
+        let users = crate::user_data_paths::users_root().expect("users root");
+        let expected_data = crate::user_data_paths::user_data_host(&users, owner, "")
+            .expect("owner data")
+            .canonicalize()
+            .expect("canonical data root");
+        assert_eq!(
+            env.data_root(),
+            expected_data,
+            "data_root 只指向该用户的数据卷"
+        );
+        assert!(
+            env.workspace_root().starts_with(&expected_data),
+            "工作区落在该用户 data 下: {}",
+            env.workspace_root().display()
+        );
+
+        // 读自己卷里的附件：字节一致（不经过任何容器）。
+        let preview = crate::media::read_chat_media_preview_in_env(Some(owner), &rel, &env)
+            .expect("own attachment readable without a sandbox");
+        assert!(
+            preview.file_name.ends_with("_fw.txt"),
+            "unexpected file name: {}",
+            preview.file_name
+        );
+        let bytes = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(&preview.data_base64)
+                .expect("decode preview")
+        };
+        assert_eq!(bytes, b"fanwei1-bytes");
+
+        // 别的用户拿到的宿主视图只指向自己的卷：同一份宿主文件读不到，
+        // 因为无会话段的用户路径按 actor 解析，只会落在 actor 自己的树里。
+        // （附件形状 `data:attachments/{conv}/…` 的归属由入口层
+        // `require_media_rel_access` 判——跨用户 403，见 server 的
+        // `user_volume_media_is_owned_by_the_conversation_owner`；这里不重复造那层。）
+        let other_env = user_host_view_env(other).expect("other host view");
+        assert_ne!(other_env.data_root(), env.data_root());
+        let secret = crate::user_data_paths::memories_host_dir(owner, "")
+            .expect("owner memories dir")
+            .join("secret.md");
+        std::fs::write(&secret, b"owner-secret").expect("write secret");
+        crate::media::read_chat_media_preview_in_env(Some(owner), "data:memories/secret.md", &env)
+            .expect("owner reads own data file");
+        let error = crate::media::read_chat_media_preview_in_env(
+            Some(other),
+            "data:memories/secret.md",
+            &other_env,
+        )
+        .expect_err("另一个用户的宿主视图读不到别人的卷");
+        assert!(
+            !format!("{error:#}").contains("owner-secret"),
+            "错误里不能带出别人的内容: {error:#}"
+        );
+    }
+
+    /// 后台任务取环境（容器档位）：必须等**已存在**的容器，没有就报错。
+    ///
+    /// 不抢建（后台循环会遍历磁盘上所有已知用户，抢建等于每人拉一个沙箱），
+    /// 也不回落宿主视图（卷不在宿主上时那是写到空处）。错误文案要说明是哪一种用途。
+    #[test]
+    fn background_user_env_waits_for_an_existing_container() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cfg = ProviderConfig {
+            tier: Some(Tier::Headless),
+            backend: Some(Backend::Docker),
+            ..Default::default()
+        };
+        let uid = "bg-user-env-docker";
+        let key = crate::user_key::user_key(uid);
+        forget_user_env(&key);
+        crate::user_ctx::evict(uid);
+
+        let created = AtomicUsize::new(0);
+        let error = match user_env_with(
+            uid,
+            EnvUse::Background,
+            |uid| {
+                ensure_user_env_with(
+                    &cfg,
+                    uid,
+                    false,
+                    |_, _| {
+                        Ok(ResolvedEnv {
+                            tier: Tier::Headless,
+                            backend: Backend::Docker,
+                        })
+                    },
+                    |_, _, _| {
+                        created.fetch_add(1, Ordering::SeqCst);
+                        Ok(Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+                            "pointer-sbx-bg-user-env-docker",
+                        )) as Arc<dyn Environment>)
+                    },
+                )
+            },
+            |_| panic!("Background 不该走 Bootstrap 分支"),
+        ) {
+            Ok(_) => panic!("没有现成容器时后台任务必须报错"),
+            Err(error) => error,
+        };
+        assert_eq!(created.load(Ordering::SeqCst), 0, "后台任务不许抢建容器");
+        let text = format!("{error:#}");
+        assert!(text.contains("还没有已创建的沙箱"), "{text}");
+        assert!(
+            text.contains("Background"),
+            "错误要说明是哪一种用途: {text}"
+        );
+        forget_user_env(&key);
+    }
+
+    /// 建环境流程取环境（`Bootstrap`）：拿到的是该用户两棵树的宿主视图。
+    ///
+    /// 能力位为 true（字节落在宿主上），但路径不越出该用户：不是整机直通。
+    #[test]
+    fn bootstrap_user_env_is_the_users_host_view() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let uid = "portal:bootstrap-user";
+        let env = user_env(uid, EnvUse::Bootstrap).expect("bootstrap env");
+
+        assert!(env.uses_host_filesystem(), "Bootstrap 落在宿主上");
+        assert_eq!(env.kind(), crate::env::EnvKind::Local);
+        assert!(
+            !env.path_map().is_host_passthrough(),
+            "不是整机直通：只挂该用户两棵树"
+        );
+
+        let users = crate::user_data_paths::users_root().expect("users root");
+        let expected_home = crate::user_data_paths::user_home_host(&users, uid, "")
+            .expect("home path")
+            .canonicalize()
+            .expect("canonical home");
+        let expected_data = crate::user_data_paths::user_data_host(&users, uid, "")
+            .expect("data path")
+            .canonicalize()
+            .expect("canonical data");
+        assert_eq!(
+            env.home_root(),
+            expected_home,
+            "home_root 只指向该用户的 home"
+        );
+        assert_eq!(
+            env.data_root(),
+            expected_data,
+            "data_root 只指向该用户的 data"
+        );
+        assert!(
+            env.workspace_root().starts_with(&expected_data),
+            "工作区落在该用户 data 下: {}",
+            env.workspace_root().display()
+        );
+        assert!(
+            env.read_file(Path::new("/etc/hosts")).is_err(),
+            "视图外的路径必须被拒（Bootstrap 不是整机直通）"
+        );
+    }
+
+    /// 空用户 id：三种用途都在入口报错，且错误里说明用途。
+    #[test]
+    fn user_env_rejects_empty_user() {
+        for use_ in [EnvUse::Background, EnvUse::Bootstrap, EnvUse::Volume] {
+            let error = match user_env("   ", use_) {
+                Ok(_) => panic!("空用户 id 必须报错（{use_:?}）"),
+                Err(error) => error,
+            };
+            let text = format!("{error:#}");
+            assert!(text.contains("空用户 id"), "{text}");
+            assert!(text.contains(use_.as_str()), "错误要说明用途: {text}");
+        }
+    }
+}

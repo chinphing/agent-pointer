@@ -25,7 +25,7 @@ pub async fn list_roles(
          LEFT JOIN user_roles ur ON ur.role_id = r.id
          WHERE r.tenant_id = ? GROUP BY r.id, r.role_key",
     );
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&state.config.tenant_id)
         .fetch_all(state.store.pool())
         .await?;
@@ -61,7 +61,7 @@ pub async fn list_roles(
     let sql = state.store.sql(
         "SELECT id, role_key, name FROM roles WHERE tenant_id = ? AND builtin = 0 ORDER BY created_at",
     );
-    let custom = sqlx::query::<Any>(&sql)
+    let custom = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&state.config.tenant_id)
         .fetch_all(state.store.pool())
         .await?;
@@ -158,7 +158,7 @@ pub async fn create_role(
         "INSERT INTO roles (id, tenant_id, role_key, name, builtin, created_at) \
          VALUES (?, ?, ?, ?, 0, ?)",
     );
-    if sqlx::query::<Any>(&sql)
+    if sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
         .bind(&state.config.tenant_id)
         .bind(&key)
@@ -197,7 +197,7 @@ async fn load_custom_role(state: &Shared, id: &str) -> ApiResult<String> {
     let sql = state
         .store
         .sql("SELECT role_key, builtin FROM roles WHERE id = ? AND tenant_id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .bind(&state.config.tenant_id)
         .fetch_optional(state.store.pool())
@@ -225,7 +225,7 @@ pub async fn update_role(
 
     if !body.name.trim().is_empty() {
         let sql = state.store.sql("UPDATE roles SET name = ? WHERE id = ?");
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(body.name.trim())
             .bind(&id)
             .execute(state.store.pool())
@@ -259,7 +259,7 @@ pub async fn delete_role(
     let key = load_custom_role(&state, &id).await?;
 
     let sql = state.store.sql("SELECT COUNT(*) FROM user_roles WHERE role_id = ?");
-    let used: i64 = sqlx::query::<Any>(&sql)
+    let used: i64 = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
         .fetch_one(state.store.pool())
         .await?
@@ -271,7 +271,7 @@ pub async fn delete_role(
     }
 
     let sql = state.store.sql("DELETE FROM roles WHERE id = ?");
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
         .execute(state.store.pool())
         .await?;

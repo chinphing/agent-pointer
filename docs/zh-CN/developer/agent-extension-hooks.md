@@ -74,7 +74,7 @@
 | `round_screen_dump_prefix` | 可选；落盘调试图时的文件名前缀，缺省同 `round_assistant_message_id`。子 Agent 每轮迭代用自己的 id，避免与父消息 id 混用。 |
 | `workspace_root` | 本轮会话工作区（`ensure_workspace_at_run_start` 之后）。插件规则等 hook 可读；**`AGENTS.md` 已不再经本扩展点注入**（见 [`workspace-root.md`](workspace-root.md)）。 |
 
-**`StreamEvent::AssistantRoundScreen`** 只携带 `annotatedRelPath`（相对于与设置/技能相同的应用数据根目录下的 `PointerApp/computer-captures/`；**仅 `debugMenusEnabled` 调试模式**时落盘），避免把大图 base64 塞进流与内存；UI 在点击预览时读盘：**Tauri** 用 `preview_computer_round_screen`，**pointer-server** 用 `GET /api/computer/round-screen-preview?relPath=…`（与 `GET /api/computer/annotated-preview` 对应 Tauri 的 `preview_computer_annotated_screen`）。**桌面端与 server 端启动时**都会执行相同的 **7 天**截图目录清理（`capture_debug::CAPTURE_RETENTION_DAYS`），若有删除则向事件总线发送 **`UiToast`**（`conversationId` 为空 = 全局「截图过期已清理」）。
+**`StreamEvent::AssistantRoundScreen`** 只携带 `annotatedRelPath`（`{YYYY-MM-DD}/{conversation_id}/{file}`。本地落在应用数据目录的 `computer-captures/`，沙箱落在该环境的 `/data/captures/`；**仅 `debugMenusEnabled` 调试模式**时落盘），避免把大图 base64 塞进流与内存；UI 在点击预览时按这条相对路径读盘：**Tauri** 用 `preview_computer_round_screen`，**pointer-server** 用 `GET /api/computer/round-screen-preview?relPath=…`（与 `GET /api/computer/annotated-preview` 对应 Tauri 的 `preview_computer_annotated_screen`）。**桌面端与 server 端启动时**清理本机 `computer-captures/` 里超过 **7 天**的日期目录（`capture_debug::CAPTURE_RETENTION_DAYS`）；沙箱目录在该会话下次写入截图时清理。若有删除则向事件总线发送 **`UiToast`**（`conversationId` 为空 = 全局「截图过期已清理」）。
 
 **`BeforeMainLlmCallContext`**
 
@@ -277,3 +277,91 @@ let extensions = Arc::new(registry);
 - 注册表与 trait：`crates/pointer-core/src/extensions/mod.rs`
 - Computer 屏幕注入：`crates/pointer-core/src/agents/computer/extension_hooks/screen_inject.rs`（由 `extension_hooks/mod.rs` 汇总注册）
 - 调用点：`session_inner.rs`、`single_agent.rs`、`single_agent_prompt.rs`、`single_agent_stream.rs`、`agent_stream_round.rs`、`agent_post_stream.rs`、`agent_tool_pass.rs`、`sub_agent.rs`、`sub_agent_prompt.rs`、`sub_agent_stream.rs`（搜索 `run_message_loop_prompts_after`、`run_before_main_llm_call`、`run_sub_agent`）
+
+---
+
+## 12. 服务端作用域插件与 `PostUserLogin`（登录后钩子）
+
+插件作用域从「用户级 / 工作区级」两态扩成三态（`PluginScope`：`User` / `Workspace` / `Server`）：
+
+| 作用域 | 目录 | 谁能看见 | 可否授权 / 启停 | 可用事件 |
+|---|---|---|---|---|
+| `user` | `{home}/.pointer/plugins/{user,org,system}` | 该用户 | 是 | PreToolUse / PostToolUse / SessionStart / SessionEnd |
+| `workspace` | `<workspace>/.pointer/plugins` | 该工作区 | 是 | 同上 |
+| `server` | `{app_data}/server-plugins`（`[plugins] server_dir` 可覆盖） | 仅管理员（只读） | **否** | 仅 `PostUserLogin` |
+
+服务端作用域插件**不属于任何用户**：不复制进用户 home、不进挂载表、不参与用户级扫描、
+不装配到 ToolRegistry / skills（`PluginRegistry::list()` 只返回用户级 + 工作区级；
+服务端记录在独立桶里，只有 `list_server()` 能看到）。
+
+### 12.1 `hooks.json` 声明
+
+```json
+{
+  "hooks": {
+    "PostUserLogin": [
+      { "command": "bin/on-login.sh", "timeout_ms": 15000 }
+    ]
+  }
+}
+```
+
+- `command`：相对插件根目录（或绝对路径）。脚本必须存在；unix 下还要求可执行。
+- `timeout_ms`：单次执行超时，缺省 30s。
+- `matcher` / `fail_closed` 沿用同一结构，但对登录后钩子无意义（登录不是工具调用，
+  没有「阻断」这个结果）。
+- **用户级 / 工作区级插件声明了 `PostUserLogin` 会被忽略并 warn**：登录发生在任何
+  会话环境绑定之前，用户插件既没有「已授权」前提，也没有可解析的用户树。
+
+### 12.2 派发时机与语义
+
+`server/src/auth_routes.rs` 的 `issue_session`（唯一的建会话出口）在 cookie 写完之后、
+返回 redirect / JSON 之前调用：
+
+```rust
+pointer_core::login_hooks::dispatch_post_user_login(&issued.user_id);
+```
+
+- **不 await**：内部 `tokio::spawn` 到后台，登录立即返回；脚本失败 / 超时都不影响登录结果。
+- **并发上限 8**（`MAX_CONCURRENT_LOGIN_HOOKS`，`tokio::sync::Semaphore`）：超出的排队，
+  不丢弃。
+- **每条 hook 一个进程**，cwd = 该用户默认工作区
+  `{app_data}/users/{user_key}/data/workspaces/default`（不存在则创建）。
+- 追加环境变量：`POINTER_USER_ID`（登录身份；`SESSION_USER_ID` 覆盖生效时是覆盖值）、
+  `POINTER_USER_KEY`（可读目录名）、`POINTER_WORKSPACE`——后两项永远是**真实登录用户**的。
+- 参数：`--user-id <uid> --workspace <path>`；stdin 关闭，stdout/stderr 只进服务端日志。
+- 每次执行记一条审计日志：
+  `login_hooks: audit login_user=… effective_user=… plugin=… exit=… duration_ms=…`；
+  非 0 退出码 / 超时只 warn。
+
+### 12.3 热重载（方案 B）
+
+每次派发前对 `hooks/hooks.json` 与各命令脚本做 `stat`（mtime + 长度）算指纹，变了就重新
+解析。解析失败**保留上一份可用配置**并 warn——改错一次 hooks.json 不能把登录流程搞挂。
+
+### 12.4 启动校验
+
+`login_hooks::validate_server_plugins_dir`（`pointer-server` 启动时调用，失败即启动失败）：
+
+- `server_dir` 必须是**绝对路径**；
+- 不能位于任何用户树（`{app_data}/users/**`）内（含软链解析后的目标）；
+- 目录权限不是 `0700` 只 warn（运维可能故意放宽）；
+- 每个插件的 `PostUserLogin` 命令必须存在（unix 下要求可执行）。
+
+### 12.5 调试：`SESSION_USER_ID` 覆盖
+
+环境变量 `SESSION_USER_ID` 存在且**当前登录用户是管理员**（`[auth] admins` 名单 / 本地
+运维会话）时，用它替换本次登录的 session user id（只影响派发与该次用户树解析）。
+非管理员读到该变量固定忽略并 warn——一个环境变量不该把所有人的用户树指到同一个人。
+
+**覆盖只改「登录外部系统用的身份」**，不改钩子写到哪个工作区：
+
+| 项 | 覆盖生效时 |
+|---|---|
+| `POINTER_USER_ID` / `--user-id` | 覆盖值（如 `fanwei1`） |
+| `POINTER_USER_KEY` / `POINTER_WORKSPACE` / `--workspace` / cwd | 真实登录用户（如 `local-admin`） |
+
+所以管理员设 `SESSION_USER_ID=fanwei1` 后，钩子用 `fanwei1` 的身份登录外部系统，但 token
+仍写进管理员自己的容器（`local-admin` 的工作区）——写进被覆盖者的树，管理员读不到。
+覆盖生效时打一条 INFO：`login_hooks: SESSION_USER_ID 覆盖生效 login=local-admin
+effective=fanwei1（工作区仍用 local-admin）`。

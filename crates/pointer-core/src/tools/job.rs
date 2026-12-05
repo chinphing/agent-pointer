@@ -12,7 +12,7 @@ const DOC_SOURCE: &str = "tools/prompts/job.md";
 const DEFAULT_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 
 pub fn register_all(reg: &ToolRegistry) {
-    let handler: ToolHandler = Arc::new(|_args: Value| -> Result<String> {
+    let handler: ToolHandler = Arc::new(|_ctx, _args: Value| -> Result<String> {
         Err(anyhow!(
             "job is executed by the chat runtime, not synchronous invoke"
         ))

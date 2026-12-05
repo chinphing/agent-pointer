@@ -31,6 +31,10 @@ ManifestDPIAwareness PerMonitorV2
 !include "FileAssociation.nsh"
 !include "Win\COM.nsh"
 !include "Win\Propkey.nsh"
+; `utils.nsh` 的 CheckIfAppIsRunning 会调 RestartManager_StartSession；
+; 该宏由这个 include 提供。tauri-cli 2.12 起官方模板加了这一行，自定义模板
+; 若不同步，makensis 会报 "macro named RestartManager_StartSession not found"。
+!include "Win\RestartManager.nsh"
 !include "StrFunc.nsh"
 ${StrCase}
 ${StrLoc}

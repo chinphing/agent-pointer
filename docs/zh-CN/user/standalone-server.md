@@ -66,8 +66,6 @@ public_url = "https://pointer.example.com"
 # Brand name / logo (optional; top-left & bottom-left share brand_icon)
 # brand_name = "财务助手"
 # brand_icon = "/branding/logo.png"
-# Desktop snapshot button (optional; unset = auto-detect display)
-# desktop_snapshot_enabled = false
 # SSE 首帧 padding 注释帧（穿透缓冲型防火墙/反向代理；默认关闭，需要时显式开启 sse_padding_enabled = true）
 # sse_padding_enabled = false
 # sse_padding_bytes = 10240
@@ -96,7 +94,7 @@ sudo systemctl status pointer-server
 
 ### Web 品牌文案（可选）
 
-在 `[server]` 中可覆盖标签页标题、输入框占位、全新空会话欢迎 tip、回合耗时前缀、品牌名/图标与桌面截图开关（`page_title` / `composer_placeholder` / `welcome_tip_*` / `turn_elapsed_*` / `brand_name` / `brand_icon` / `desktop_snapshot_enabled`）。对应环境变量见下方「环境变量」表。行为说明见开发者文档旁的 [`../ui/web-branding-welcome-elapsed.md`](../ui/web-branding-welcome-elapsed.md)。
+在 `[server]` 中可覆盖标签页标题、输入框占位、全新空会话欢迎 tip、回合耗时前缀与品牌名/图标（`page_title` / `composer_placeholder` / `welcome_tip_*` / `turn_elapsed_*` / `brand_name` / `brand_icon`）。对应环境变量见下方「环境变量」表。行为说明见开发者文档旁的 [`../ui/web-branding-welcome-elapsed.md`](../ui/web-branding-welcome-elapsed.md)。
 
 ---
 
@@ -193,6 +191,8 @@ curl -X POST http://localhost:8787/api/license/reload
 
 ## 管理员登录
 
+> 员工和管理员日常怎么登录、登录不进去怎么查，见 [登录 Pointer](login.md)；这一节是配置与接口层面的细节。
+
 Standalone **不走**官网云电脑 `code/state` 换码。支持：
 
 1. **第三方 SSO**：门户签发短时票后打开 `https://{public_url}/api/auth/callback/portal?ticket=<ticket>`（配置见开发者文档 [standalone-local-login.md](../developer/standalone-local-login.md)）。
@@ -252,7 +252,7 @@ curl -X POST 'http://localhost:8787/api/auth/login/finish?provider=local_passwor
 |------|------|
 | **在 Finder / 文件管理器里显示** | 入口隐藏；唯一仍可见的路径是会话右键菜单，点了提示「网页端不支持在 Finder 中显示」 |
 | **用默认应用打开文件** | 工作区里没有「使用默认应用打开」按钮；工作区外的本地文件提示「网页端无法打开工作区外的本地文件」 |
-| **本地目录选择器** | 新建项目要**手填路径**，提示「当前环境不支持目录选择，请手动填写目录路径」 |
+| **系统级目录选择器** | 浏览器没有 OS 原生选目录框；改用应用内选择器浏览 `workspaces` 下的项目子目录（可新建）；只填项目名也会自动建 `workspaces/{slug}` |
 | **自动更新器** | Web 端没有更新概念 —— 更新的是 `pointer-server` 本身，由你重新部署 |
 | **托盘图标** | 只有桌面端有，浏览器没有等价物 |
 | **云主机商店** | 设置里没有「云主机」分区（该分区只在**桌面端且非 standalone**时出现） |
@@ -266,7 +266,7 @@ curl -X POST 'http://localhost:8787/api/auth/login/finish?provider=local_passwor
 | **附件** | 桌面端引用本地路径，Web 端改为 **multipart 上传**（同一套大小上限，默认 100 MB） |
 | **打开附件 / 媒体** | 桌面端交给系统默认应用；Web 端是**浏览器下载**或新窗口预览 |
 | **终端** | 可用，而且是真正的服务端 PTY。**但它跑在 `pointer-server` 所在主机的工作区目录里**，不是浏览器的本机 |
-| **电脑操控（computer）** | 可用，同样作用于 **`pointer-server` 主机**的桌面；Web 端还多一个「查看桌面」手动快照按钮（桌面端反而没有） |
+| **电脑操控（computer）** | 可用，同样作用于 **`pointer-server` 主机**的桌面 |
 | **插件导入** | 桌面端选目录 / zip；Web 端改为填路径或上传 zip |
 | **Webhook 入站** | 只在 Web / 服务端出现（桌面端的「自动化」里没有这一块） |
 | **登录态** | 桌面端存在本机凭据里；Web 端是**每浏览器一份 HttpOnly Cookie** —— 换个浏览器就要重新登录 |
@@ -274,7 +274,7 @@ curl -X POST 'http://localhost:8787/api/auth/login/finish?provider=local_passwor
 ### 另外两条容易误判的
 
 - **平台下发的项对非管理员只读**：模型配置里的「平台服务」对所有非平台管理员都是只读的。这**不是 Web 端特有的限制**，桌面端同样如此
-- **工作区面板与设置入口受管理员门控**：用平台账号登录时，非管理员在 Web 端看不到工作区面板与设置入口；standalone 管理员不受此限
+- **共享设置与连接仍受管理员门控**：用平台账号登录时，非管理员看不到「智能体 / 模型 / 系统设置 / 连接 / 调试」；**工作区面板与偏好等个人设置**任意已登录用户可用
 
 ---
 
@@ -314,7 +314,6 @@ curl -X POST 'http://localhost:8787/api/auth/login/finish?provider=local_passwor
 | `POINTER_SERVER_TURN_ELAPSED_DONE` | 已结束回合耗时前缀（可选） | `工作` |
 | `POINTER_SERVER_BRAND_NAME` | 侧栏/顶栏产品名（可选） | `Pointer` |
 | `POINTER_SERVER_BRAND_ICON` | 左上角与左下角共用 logo（可选） | `/app-icon.png` |
-| `POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED` | 桌面截图按钮（可选；未设则自动探测显示器） | 自动 |
 | `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE 首帧 padding（穿透缓冲型反代） | `false` |
 | `POINTER_SERVER_SSE_PADDING_BYTES` | padding 字节数 | `10240` |
 | `POINTER_APP_DATA_DIR` | 数据目录 | OS 默认 |

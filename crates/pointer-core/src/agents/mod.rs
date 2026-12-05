@@ -1,13 +1,11 @@
 use crate::models::ComputerDelegation;
 use crate::skills::SkillRegistry;
-use crate::storage;
 use crate::tools::ToolRegistry;
 use anyhow::{anyhow, Result};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,6 +28,9 @@ pub use agent_ui::{
 pub mod prompt_profile;
 pub use prompt_profile::{LeadPromptOverride, PromptProfile, MINIMAL_SYSTEM_PROMPT};
 
+pub mod store;
+pub use store::AgentRegistryStore;
+
 pub const DEFAULT_AGENT_ID: &str = "general";
 /// Default worker used as the lead when `leadAgentId` is unset.
 pub const DEFAULT_LEAD_AGENT_ID: &str = "general";
@@ -51,8 +52,7 @@ const MERMAID_DIAGRAMS: &str = include_str!("_shared/MERMAID_DIAGRAMS.md");
 const SVG_DIAGRAMS: &str = include_str!("_shared/SVG_DIAGRAMS.md");
 /// HTML table fence guidance for fixed column widths (assembled separately).
 const HTML_TABLES: &str = include_str!("_shared/HTML_TABLES.md");
-const COMPUTER_COMMUNICATION_PRIMARY: &str =
-    include_str!("computer/prompts/communication.md");
+const COMPUTER_COMMUNICATION_PRIMARY: &str = include_str!("computer/prompts/communication.md");
 const COMPUTER_UI_DISABLED_CONTROLS: &str =
     include_str!("computer/prompts/ui_disabled_controls.md");
 const COMPUTER_OS_PROMPT_MACOS: &str = include_str!("computer/prompts/os/macos.md");
@@ -173,25 +173,52 @@ const BUILTIN_AGENT_BUNDLES: &[BuiltinAgentBundle] = &[
 ];
 
 fn computer_os_prompt_md_for_platform() -> &'static str {
-    if cfg!(target_os = "macos") {
-        COMPUTER_OS_PROMPT_MACOS
-    } else if cfg!(target_os = "windows") {
-        COMPUTER_OS_PROMPT_WINDOWS
-    } else {
-        COMPUTER_OS_PROMPT_LINUX
+    computer_os_prompt_md_for_os(crate::env::host_os_label())
+}
+
+/// 被控制的那块桌面是什么 OS，就用那份 prompt。
+///
+/// local 档位控制宿主桌面 → 宿主那份；Docker / envd 档位控制容器 / 远端桌面
+/// （`control/sandbox.rs` 用 `xdotool` 在容器里操作）→ guest 那份。
+pub fn computer_os_prompt_md_for_env(env: Option<&dyn crate::env::Environment>) -> &'static str {
+    computer_os_prompt_md_for_os(&crate::env_prompt::execution_os_label(env))
+}
+
+fn computer_os_prompt_md_for_os(os: &str) -> &'static str {
+    match os {
+        "macOS" => COMPUTER_OS_PROMPT_MACOS,
+        "Windows" => COMPUTER_OS_PROMPT_WINDOWS,
+        _ => COMPUTER_OS_PROMPT_LINUX,
     }
 }
 
+/// 注册用：只含平台无关段。
+///
+/// OS 段以前在注册时按宿主烘焙进 `AgentDef.system_prompt`，于是沙箱档位里
+/// 「控制容器桌面」的 computer 拿着宿主的窗口 / 快捷键说明。现在 OS 段改到拼
+/// prompt 时按会话执行环境追加（`chat_service::prompts::push_computer_os_to_cacheable`）。
 fn builtin_computer_communication() -> String {
-    computer_communication()
+    computer_communication_core()
 }
 
-/// Merged communication + OS slice for the computer agent (cacheable system prefix).
-pub fn computer_communication() -> String {
+/// 平台无关段：communication + UI 禁用控件。
+pub fn computer_communication_core() -> String {
     let mut parts: Vec<&str> = Vec::new();
     push_trimmed(&mut parts, COMPUTER_COMMUNICATION_PRIMARY);
     push_trimmed(&mut parts, COMPUTER_UI_DISABLED_CONTROLS);
-    push_trimmed(&mut parts, computer_os_prompt_md_for_platform());
+    parts.join("\n\n---\n\n")
+}
+
+/// Merged communication + host OS slice for the computer agent.
+///
+/// benchmark 入口（`computer_agent_role_prompt` / `computer_agent_system_prompt`）
+/// 用它保持输出与改动前等价：内部按宿主 OS 拼一次。
+pub fn computer_communication() -> String {
+    let mut parts = vec![computer_communication_core()];
+    let os_md = computer_os_prompt_md_for_platform().trim();
+    if !os_md.is_empty() {
+        parts.push(os_md.to_string());
+    }
     parts.join("\n\n---\n\n")
 }
 
@@ -557,12 +584,33 @@ impl AgentRegistry {
             .collect()
     }
 
-    pub fn reload_external(&self) -> Result<usize> {
-        let agents = load_external_agents()?;
+    /// Rescan external agent dirs for the bound user.
+    ///
+    /// Builtins and plugin-provided agents are preserved. Without a bound env,
+    /// skip so boot-time reloads do not clear another user's catalog.
+    pub fn reload_external(&self, env: Option<&dyn crate::env::Environment>) -> Result<usize> {
+        if env.is_none() {
+            let kept = self
+                .inner
+                .read()
+                .values()
+                .filter(|a| !a.def().builtin && a.def().plugin_id.is_none())
+                .count();
+            log::info!(
+                "agent_registry: reload_external skipped (no bound user env); keeping {kept} external agent(s)"
+            );
+            return Ok(kept);
+        }
+        let agents = load_external_agents(env.expect("checked above"))?;
         let count = agents.len();
+        {
+            let mut g = self.inner.write();
+            g.retain(|_, a| a.def().builtin || a.def().plugin_id.is_some());
+        }
         for agent in agents {
             self.register(agent);
         }
+        log::info!("agent_registry: reload_external loaded {count} external agent(s)");
         Ok(count)
     }
 
@@ -606,10 +654,7 @@ pub fn normalize_allow_agents(raw: &[String]) -> Vec<String> {
 ///
 /// Order is preserved: `validate_run_subagent_target` binary-searches the list,
 /// so this must never reorder or dedupe — only remove.
-pub fn effective_allow_agents(
-    declared: &[String],
-    mode: ComputerDelegation,
-) -> Vec<String> {
+pub fn effective_allow_agents(declared: &[String], mode: ComputerDelegation) -> Vec<String> {
     if mode == ComputerDelegation::Off {
         declared
             .iter()
@@ -698,6 +743,7 @@ impl AgentOrchestrator {
     pub fn build_plan(
         agents: &AgentRegistry,
         skills: &SkillRegistry,
+        env: &dyn crate::env::Environment,
         tools: &ToolRegistry,
         enabled_skill_ids: &[String],
         agent_skill_overrides: &HashMap<String, Vec<String>>,
@@ -730,7 +776,8 @@ impl AgentOrchestrator {
             }
         }
         let session_skill_ids = resolve_skill_ids(&agent, enabled_skill_ids, agent_skill_overrides);
-        let (skill_prompts, session_tools) = skills.progressive_context(&session_skill_ids);
+        let (skill_prompts, session_tools) =
+            skills.progressive_context(env, &session_skill_ids);
         let allowed_tool_names = resolve_tools(&agent.access_policy, &session_tools, tools);
         let lead_prompt = agents.get(&agent.id).map(|a| a.system_prompt());
         let mut system_prompts = vec![agent_prompt(&agent, lead_prompt)];
@@ -817,27 +864,27 @@ fn load_builtin_agent(id: &str, raw: &str, communication: &str) -> Result<BaseAg
         "explore" => explore::composed_system_body(),
         _ => manifest.body,
     };
-    let mut agent = manifest_to_agent(manifest, None, communication)?;
+    // 内置 agent 的提示词随包分发（无目录、不扫资源文件）：给宿主 IO 即可。
+    let io = crate::env::process_io();
+    let mut agent = manifest_to_agent(io.as_ref(), manifest, None, communication)?;
     agent.def.builtin = true;
     agent.def.source = Some(format!("builtin://{id}"));
     Ok(agent)
 }
 
-pub fn load_external_agents() -> Result<Vec<BaseAgent>> {
+pub fn load_external_agents(env: &dyn crate::env::Environment) -> Result<Vec<BaseAgent>> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    for root in agent_roots()? {
-        if !root.exists() {
+    for root in agent_roots(env) {
+        if !path_exists(env, &root) {
             continue;
         }
-        for entry in fs::read_dir(&root)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_dir() {
+        for path in list_child_paths(env, &root)? {
+            if !path_is_dir(env, &path) {
                 continue;
             }
-            match load_agent_from_dir(&path) {
+            match load_agent_from_dir(env, &path) {
                 Ok(agent) if seen.insert(agent.def.id.clone()) => out.push(agent),
                 Ok(_) => {}
                 Err(err) => log::warn!("load external agent failed: {}: {err}", path.display()),
@@ -848,27 +895,26 @@ pub fn load_external_agents() -> Result<Vec<BaseAgent>> {
     Ok(out)
 }
 
-fn agent_roots() -> Result<Vec<PathBuf>> {
+fn agent_roots(env: &dyn crate::env::Environment) -> Vec<PathBuf> {
+    if env.path_map().is_host_passthrough() {
+        log::info!("agent_roots: host environment is not a user session");
+        return Vec::new();
+    }
+    let guest = env.home_root().join(".pointer").join(AGENTS_DIR);
     let mut roots = Vec::new();
-    let ws = crate::tools::file::workspace_root_from_override_or_settings();
-    let ws = ws.trim();
-    if !ws.is_empty() {
-        let root = PathBuf::from(ws);
-        if root.is_dir() && root.parent().is_some() {
-            roots.push(root.join(AGENTS_DIR));
-            roots.push(root.join(".agents").join(AGENTS_DIR));
+    for name in ["system", "user"] {
+        let dir = guest.join(name);
+        if path_is_dir(env, &dir) {
+            roots.push(dir);
         }
     }
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home.join(".agents").join(AGENTS_DIR));
-    }
-    let data_dir = storage::app_data_dir()?.join(AGENTS_DIR);
-    fs::create_dir_all(&data_dir)?;
-    roots.push(data_dir);
-    Ok(roots)
+    roots
 }
 
-pub(crate) fn load_agent_from_dir(dir: &Path) -> Result<BaseAgent> {
+pub(crate) fn load_agent_from_dir(
+    env: &dyn crate::env::Environment,
+    dir: &Path,
+) -> Result<BaseAgent> {
     if !is_kebab_case_dir(dir) {
         return Err(anyhow!(
             "Agent 目录名必须使用 kebab-case: {}",
@@ -876,31 +922,34 @@ pub(crate) fn load_agent_from_dir(dir: &Path) -> Result<BaseAgent> {
         ));
     }
     let manifest_path = dir.join(AGENT_MANIFEST);
-    if !manifest_path.exists() {
+    if !path_is_file(env, &manifest_path) {
         return Err(anyhow!("未找到 {}", AGENT_MANIFEST));
     }
 
-    let raw = fs::read_to_string(&manifest_path)?;
+    let raw = env.read_to_string(&manifest_path)?;
     let manifest = parse_agent_md(&raw)?;
     let mut communication = if manifest.id == "computer" {
-        load_external_computer_communication(dir)?
-    } else if dir.join(AGENT_COMMUNICATION).exists() {
-        fs::read_to_string(dir.join(AGENT_COMMUNICATION))?
+        load_external_computer_communication(env, dir)?
+    } else if path_is_file(env, &dir.join(AGENT_COMMUNICATION)) {
+        env.read_to_string(&dir.join(AGENT_COMMUNICATION))?
     } else {
         String::new()
     };
     let inject_path = dir.join(AGENT_SESSION_INJECT);
-    if inject_path.exists() {
-        let inj = fs::read_to_string(&inject_path)?;
+    if path_is_file(env, &inject_path) {
+        let inj = env.read_to_string(&inject_path)?;
         if !inj.trim().is_empty() {
             communication = merge_legacy_session_into_communication(&inj, communication.trim());
         }
     }
-    manifest_to_agent(manifest, Some(dir), &communication)
+    manifest_to_agent(env, manifest, Some(dir), &communication)
 }
 
 /// External `computer` agent dir: `prompts/communication.md`, then legacy root filenames.
-fn load_external_computer_communication(dir: &Path) -> Result<String> {
+fn load_external_computer_communication(
+    env: &dyn crate::env::Environment,
+    dir: &Path,
+) -> Result<String> {
     let comm_candidates = [
         dir.join("prompts/communication.md"),
         dir.join("COMMUNICATION.md"),
@@ -908,8 +957,8 @@ fn load_external_computer_communication(dir: &Path) -> Result<String> {
     ];
     let mut communication = String::new();
     for path in comm_candidates {
-        if path.exists() {
-            communication = fs::read_to_string(&path)?;
+        if path_is_file(env, &path) {
+            communication = env.read_to_string(&path)?;
             break;
         }
     }
@@ -948,6 +997,7 @@ fn compose_system_prompt(body: &str, public: &str, communication: &str) -> Strin
 }
 
 fn manifest_to_agent(
+    env: &dyn crate::env::Environment,
     manifest: AgentManifest,
     dir: Option<&Path>,
     communication: &str,
@@ -978,10 +1028,10 @@ fn manifest_to_agent(
         enabled: manifest.enabled,
         tool_names,
         source: dir.map(|path| path.to_string_lossy().to_string()),
-        resource_files: dir
-            .map(collect_agent_resource_files)
-            .transpose()?
-            .unwrap_or_default(),
+        resource_files: match dir {
+            Some(dir) => collect_agent_resource_files(env, dir)?,
+            None => Vec::new(),
+        },
         allow_agents: normalize_allow_agents(&manifest.allow_agents),
         config: manifest.config,
         ui: manifest.ui,
@@ -989,7 +1039,11 @@ fn manifest_to_agent(
     };
 
     Ok(BaseAgent {
-        system_prompt: compose_system_prompt(&manifest.body, communication_public_md(), communication),
+        system_prompt: compose_system_prompt(
+            &manifest.body,
+            communication_public_md(),
+            communication,
+        ),
         def,
     })
 }
@@ -1074,7 +1128,10 @@ fn validate_agent_manifest(manifest: &AgentManifest) -> Result<()> {
     Ok(())
 }
 
-fn collect_agent_resource_files(dir: &Path) -> Result<Vec<String>> {
+fn collect_agent_resource_files(
+    env: &dyn crate::env::Environment,
+    dir: &Path,
+) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for root_name in [
         "tools",
@@ -1085,25 +1142,27 @@ fn collect_agent_resource_files(dir: &Path) -> Result<Vec<String>> {
         "scripts",
     ] {
         let root = dir.join(root_name);
-        if root.exists() {
-            collect_agent_resource_files_inner(dir, &root, &mut out)?;
+        if path_is_dir(env, &root) {
+            collect_agent_resource_files_inner(env, dir, &root, &mut out)?;
         }
     }
     out.sort();
     Ok(out)
 }
 
+/// 递归清单走**会话环境**：容器档位下 agent 目录在容器里，宿主 `fs` 看不到它，
+/// `resourceFiles` 会恒为空。判定与列目录都走传入的 `env`（`path_is_dir` /
+/// `list_child_paths`），与 [`load_agent_from_dir`] 读清单时用的是同一个视图。
 fn collect_agent_resource_files_inner(
+    env: &dyn crate::env::Environment,
     base: &Path,
     dir: &Path,
     out: &mut Vec<String>,
 ) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_agent_resource_files_inner(base, &path, out)?;
-        } else if path.is_file() {
+    for path in list_child_paths(env, dir)? {
+        if path_is_dir(env, &path) {
+            collect_agent_resource_files_inner(env, base, &path, out)?;
+        } else if path_is_file(env, &path) {
             out.push(
                 path.strip_prefix(base)?
                     .to_string_lossy()
@@ -1201,33 +1260,17 @@ fn resolve_skill_ids(
             }
         }
     };
-    // 企业策略：`default_on` 的技能默认启用，除非员工显式关过（记在保留键里）。
-    //
-    // 这里刻意**不再**用「有没有 override」当判据：老员工的 override 列表建于技能下发之前，
-    // 里面没有这个 id 并不代表他关掉了它——那会让企业默认对所有人失效。
-    let opted_out = agent_skill_overrides
-        .get(ORG_OPT_OUT_KEY)
-        .cloned()
-        .unwrap_or_default();
-    merge_org_default_on(&mut ids, &crate::skills::org_sync::default_on_skill_ids(), &opted_out);
+    // 平台技能默认不启用：控制面的 `activation = default_on` 只是 UI 推荐标记，
+    // 不再自动并进启用列表。员工勾选后才会写进 `agentSkillOverrides`。
     finalize_skill_ids(&mut ids);
     ids
 }
 
 /// `agentSkillOverrides` 里记录「员工显式关掉的企业技能」的保留键。
-/// 复用同一张 map，避免为这一个字段再穿一层调用链。
+///
+/// 平台技能已改成「默认不启用」，运行时不再读这个键来合并默认技能；它仍被前端
+/// 写入，取「已启用集合」时必须排除（见 `skills::org_sync::union_enabled_skill_ids`）。
 pub const ORG_OPT_OUT_KEY: &str = "_orgOptOut";
-
-/// 把企业设为 `default_on` 的技能补进启用列表（已存在的不重复加）。
-/// 把企业设为 `default_on` 的技能补进启用列表，跳过员工显式关过的。
-fn merge_org_default_on(ids: &mut Vec<String>, default_on: &[String], opted_out: &[String]) {
-    for id in default_on {
-        if opted_out.contains(id) || ids.contains(id) {
-            continue;
-        }
-        ids.push(id.clone());
-    }
-}
 
 /// Keep bundled skills listed in `defaultSkillIds` present after upgrades even when a
 /// stale per-agent override was saved before those ids existed.
@@ -1302,51 +1345,8 @@ mod builtin_agent_tests {
     use super::*;
 
     #[test]
-    fn org_default_on_skills_are_merged_once() {
-        let mut ids = vec!["find-skills".to_string(), "travel".to_string()];
-        merge_org_default_on(&mut ids, &["travel".into(), "expense".into()], &[]);
-        assert_eq!(ids, vec!["find-skills", "travel", "expense"]);
-
-        // 没有企业策略时是空操作。
-        let mut plain = vec!["find-skills".to_string()];
-        merge_org_default_on(&mut plain, &[], &[]);
-        assert_eq!(plain, vec!["find-skills"]);
-    }
-
-    #[test]
-    fn org_default_on_respects_explicit_opt_out() {
-        // 员工显式关过的不能被强行加回来。
-        let mut ids = vec!["find-skills".to_string()];
-        merge_org_default_on(
-            &mut ids,
-            &["travel".into(), "expense".into()],
-            &["travel".into()],
-        );
-        assert_eq!(ids, vec!["find-skills", "expense"]);
-    }
-
-    #[test]
-    fn stale_override_does_not_block_org_default_on() {
-        // 老员工的 override 列表建于技能下发之前：里面没有 travel，
-        // 但这不代表他关掉了它——企业默认仍应生效。
-        let mut overrides: HashMap<String, Vec<String>> = HashMap::new();
-        overrides.insert(
-            "general".to_string(),
-            vec!["find-skills".to_string(), "agent-browser".to_string()],
-        );
-        let ids = resolve_skill_ids(&default_agent_def(), &[], &overrides);
-        let default_on = crate::skills::org_sync::default_on_skill_ids();
-        if default_on.is_empty() {
-            // 没有企业策略时这条用例没有意义（真机上才有 policy 文件）。
-            return;
-        }
-        for id in default_on {
-            assert!(ids.contains(&id), "企业默认技能 {id} 应被补进列表");
-        }
-    }
-
-    #[test]
     fn resolve_skill_ids_uses_override_or_defaults_not_enabled_list() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let general = default_agent_def();
         // Legacy enabled list is ignored when overrides are empty.
         let ignored_enabled = vec!["my-skill".into()];
@@ -1366,6 +1366,7 @@ mod builtin_agent_tests {
 
     #[test]
     fn lead_plan_captures_effective_state_from_overrides() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let agents = AgentRegistry::new();
         register_builtin_agents(&agents);
         let skills = SkillRegistry::new();
@@ -1377,6 +1378,7 @@ mod builtin_agent_tests {
         let plan = AgentOrchestrator::build_plan(
             &agents,
             &skills,
+            crate::env::process_io().as_ref(),
             &tools,
             &[],
             &overrides,
@@ -1431,7 +1433,7 @@ mod builtin_agent_tests {
     fn resolve_tools_includes_global_mcp_tools_by_default() {
         let tools = crate::tools::ToolRegistry::new();
         // 注册一个全局 MCP 工具（plugin_id = __global__，register_mcp_tool 的真实形态）
-        let handler: crate::tools::ToolHandler = Arc::new(|_| Ok("ok".to_string()));
+        let handler: crate::tools::ToolHandler = Arc::new(|_ctx, _| Ok("ok".to_string()));
         tools.register(
             crate::tools::ToolEntry::new(
                 "mcp.查询技术文档.query-docs",
@@ -1444,7 +1446,7 @@ mod builtin_agent_tests {
             .with_plugin_id(crate::plugins::mcp::GLOBAL_MCP_KEY),
         );
         // 插件裸名工具不应被默认加入（仅全局 MCP 有 `mcp.` 前缀）
-        let plugin_handler: crate::tools::ToolHandler = Arc::new(|_| Ok("ok".to_string()));
+        let plugin_handler: crate::tools::ToolHandler = Arc::new(|_ctx, _| Ok("ok".to_string()));
         tools.register(
             crate::tools::ToolEntry::new(
                 "plugin_tool",
@@ -1494,14 +1496,72 @@ mod builtin_agent_tests {
     }
 
     #[test]
+    fn computer_os_prompt_follows_the_controlled_desktop() {
+        // 沙箱档位控制的是容器 / 远端桌面：必须是 Linux 那份，不能跟着宿主走。
+        assert_eq!(
+            computer_os_prompt_md_for_os("Linux"),
+            COMPUTER_OS_PROMPT_LINUX
+        );
+        assert_eq!(
+            computer_os_prompt_md_for_os("macOS"),
+            COMPUTER_OS_PROMPT_MACOS
+        );
+        assert_eq!(
+            computer_os_prompt_md_for_os("Windows"),
+            COMPUTER_OS_PROMPT_WINDOWS
+        );
+        // local 档位（None）控制宿主桌面，跟宿主。
+        assert_eq!(
+            computer_os_prompt_md_for_env(None),
+            computer_os_prompt_md_for_platform()
+        );
+    }
+
+    #[test]
+    fn registered_computer_communication_has_no_os_slice() {
+        // 注册时不能烘焙 OS 段：它要在拼 prompt 时按会话执行环境追加，否则沙箱
+        // 档位里的 computer 会拿着宿主的窗口 / 快捷键说明去操作容器桌面。
+        let comm = builtin_computer_communication();
+        assert_eq!(comm, computer_communication_core());
+        assert!(!comm.contains(computer_os_prompt_md_for_platform().trim()));
+        // benchmark 入口仍按宿主拼一份，输出与改动前等价。
+        assert!(computer_communication().contains(computer_os_prompt_md_for_platform().trim()));
+    }
+
+    #[test]
+    fn computer_os_prompts_avoid_retired_slots() {
+        // 注入器只发四个槽位；下面那条用例只检查当前平台的提示词，CI 跑 Linux 会漏掉
+        // macOS / Windows 的同类残留，所以三个平台各查一遍。
+        for (os, prompt) in [
+            ("macos", COMPUTER_OS_PROMPT_MACOS),
+            ("windows", COMPUTER_OS_PROMPT_WINDOWS),
+            ("linux", COMPUTER_OS_PROMPT_LINUX),
+        ] {
+            for retired in [
+                "[Annotated after action]",
+                "[Zoom pointer after action]",
+                "[Zoom bottom after action]",
+            ] {
+                assert!(
+                    !prompt.contains(retired),
+                    "{os} prompt still references retired slot {retired}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn computer_builtin_manifest_parses_and_loads() {
         let raw = include_str!("computer/AGENT.md");
         let comm = builtin_computer_communication();
         let agent = load_builtin_agent("computer", raw, &comm).expect("load builtin computer");
         assert_eq!(agent.def.role, "worker");
         assert!(agent.def.enabled);
-        assert_eq!(agent.def.profile, AgentProfile::Computer);        assert!(
-            agent.system_prompt.contains("## Verify state (host — read only)"),
+        assert_eq!(agent.def.profile, AgentProfile::Computer);
+        assert!(
+            agent
+                .system_prompt
+                .contains("## Verify state (host — read only)"),
             "computer communication should keep the host verify section"
         );
         assert!(
@@ -1743,7 +1803,10 @@ mod builtin_agent_tests {
             "expected AGENT.md body → COMMUNICATION_PUBLIC → COMMUNICATION.md, got {body_at} / {public_at} / {details_at}"
         );
 
-        assert!(full.contains("100px"), "anchor distance limit must be visible");
+        assert!(
+            full.contains("100px"),
+            "anchor distance limit must be visible"
+        );
 
         // The overlay-label route is gone: every pointing tool takes
         // target_desc + bbox, so a prompt that still offers "a label on that
@@ -1923,8 +1986,13 @@ mod builtin_agent_tests {
             "the language rule must cover messages with no discernible language"
         );
         // The rule must stay language-agnostic: naming a concrete language biases the model.
-        let rule_start = s.find("User-visible language (mandatory)").expect("language rule");
-        let rule_end = s[rule_start..].find("\n- **").map(|i| rule_start + i).unwrap_or(s.len());
+        let rule_start = s
+            .find("User-visible language (mandatory)")
+            .expect("language rule");
+        let rule_end = s[rule_start..]
+            .find("\n- **")
+            .map(|i| rule_start + i)
+            .unwrap_or(s.len());
         let rule = &s[rule_start..rule_end];
         for named in ["Chinese", "English", "简体", "中文"] {
             assert!(
@@ -2076,15 +2144,13 @@ mod builtin_agent_tests {
         }
     }
 
-
-
-
     /// off 档拼出来的 lead 提示词里不允许出现 computer——用户看不到这个能力。
     ///
     /// 这里按 `session_inner` 的真实拼装顺序复现：角色提示词 → 可委派元数据块 →
     /// 桌面委派规则块。
     #[test]
     fn off_tier_injects_no_computer_text() {
+        let _data = crate::test_support::isolate_app_data_dir();
         fn lead_prompts(lead: &str, mode: ComputerDelegation) -> String {
             let agents = AgentRegistry::new();
             register_builtin_agents(&agents);
@@ -2095,6 +2161,7 @@ mod builtin_agent_tests {
             let plan = AgentOrchestrator::build_plan(
                 &agents,
                 &skills,
+                crate::env::process_io().as_ref(),
                 &tools,
                 &[],
                 &HashMap::new(),
@@ -2153,9 +2220,7 @@ mod builtin_agent_tests {
         assert!(confirm.ends_with(tail));
         assert!(auto.ends_with(tail));
         assert!(
-            confirm_flat.contains(
-                "unless they already declined or asked for instructions only"
-            ),
+            confirm_flat.contains("unless they already declined or asked for instructions only"),
             "手动步骤的豁免条件不能丢"
         );
         assert!(
@@ -2200,6 +2265,7 @@ mod builtin_agent_tests {
     /// `off` 档下 general / coder 的计划里都不能再有 computer，且列表仍有序。
     #[test]
     fn build_plan_drops_computer_when_delegation_is_off() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let agents = AgentRegistry::new();
         register_builtin_agents(&agents);
         let skills = SkillRegistry::new();
@@ -2211,6 +2277,7 @@ mod builtin_agent_tests {
             let on = AgentOrchestrator::build_plan(
                 &agents,
                 &skills,
+                crate::env::process_io().as_ref(),
                 &tools,
                 &[],
                 &HashMap::new(),
@@ -2225,6 +2292,7 @@ mod builtin_agent_tests {
             let off = AgentOrchestrator::build_plan(
                 &agents,
                 &skills,
+                crate::env::process_io().as_ref(),
                 &tools,
                 &[],
                 &HashMap::new(),
@@ -2297,10 +2365,7 @@ mod builtin_agent_tests {
             "computer allowTools must not list the removed locate_element tool"
         );
         assert!(
-            !agent
-                .def
-                .tool_names
-                .contains(&"locate_element".to_string()),
+            !agent.def.tool_names.contains(&"locate_element".to_string()),
             "computer toolNames must not declare locate_element"
         );
     }
@@ -2375,6 +2440,7 @@ mod builtin_agent_tests {
 
     #[test]
     fn sub_agent_skill_ids_for_coder_uses_defaults_only() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let coder = load_builtin_agent(
             "coder",
             include_str!("coder/AGENT.md"),
@@ -2481,6 +2547,7 @@ mod builtin_agent_tests {
 
     #[test]
     fn resolve_skill_ids_uses_coder_defaults_only() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let coder = load_builtin_agent(
             "coder",
             include_str!("coder/AGENT.md"),
@@ -2644,4 +2711,28 @@ mod builtin_agent_tests {
     }
 }
 
+// 会话口径的路径判定：一律经调用方给的 `env`，不查线程绑定、不回落宿主。
+fn path_exists(env: &dyn crate::env::Environment, path: &Path) -> bool {
+    env.exists(path)
+}
 
+fn path_is_dir(env: &dyn crate::env::Environment, path: &Path) -> bool {
+    env.metadata(path).map(|m| m.is_dir).unwrap_or(false)
+}
+
+fn path_is_file(env: &dyn crate::env::Environment, path: &Path) -> bool {
+    env.metadata(path).map(|m| m.is_file).unwrap_or(false)
+}
+
+fn list_child_paths(
+    env: &dyn crate::env::Environment,
+    path: &Path,
+) -> Result<Vec<PathBuf>> {
+    let mut out: Vec<PathBuf> = env
+        .list_dir(path)?
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect();
+    out.sort();
+    Ok(out)
+}

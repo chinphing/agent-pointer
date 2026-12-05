@@ -24,7 +24,7 @@ pub async fn upsert(
     let hash = sha256_hex(secret.as_bytes());
     let uris = redirect_uris.join("\n");
     let sql = store.sql("SELECT client_id FROM oauth_clients WHERE client_id = ?");
-    let found = sqlx::query::<Any>(&sql)
+    let found = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(client_id)
         .fetch_optional(store.pool())
         .await?;
@@ -34,7 +34,7 @@ pub async fn upsert(
             "UPDATE oauth_clients SET client_secret_hash = ?, kind = ?, redirect_uris = ?
              WHERE client_id = ?",
         );
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&hash)
             .bind(kind)
             .bind(&uris)
@@ -46,7 +46,7 @@ pub async fn upsert(
             "INSERT INTO oauth_clients (client_id, client_secret_hash, kind, redirect_uris, created_at)
              VALUES (?, ?, ?, ?, ?)",
         );
-        sqlx::query::<Any>(&sql)
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(client_id)
             .bind(&hash)
             .bind(kind)
@@ -60,7 +60,7 @@ pub async fn upsert(
 
 pub async fn exists(store: &AdminStore, client_id: &str) -> Result<bool> {
     let sql = store.sql("SELECT client_id FROM oauth_clients WHERE client_id = ?");
-    Ok(sqlx::query::<Any>(&sql)
+    Ok(sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(client_id)
         .fetch_optional(store.pool())
         .await?
@@ -68,20 +68,25 @@ pub async fn exists(store: &AdminStore, client_id: &str) -> Result<bool> {
 }
 
 /// 公共客户端（桌面端）：没有 client_secret，靠 PKCE 保证安全（RFC 8252）。
+/// 公开客户端：换 token 时不校验 client_secret，靠 PKCE 的 code_verifier 兜底。
+///
+/// 桌面端与服务端都走 PKCE：`pointer-server` 换码时只发 client_id + code +
+/// code_verifier，不带密钥。两者的区别在 redirect_uri 规则（桌面端 loopback
+/// 任意端口，服务端按 `POINTER_ADMIN_SERVER_REDIRECT` 白名单），不在鉴权方式。
 pub async fn is_public_client(store: &AdminStore, client_id: &str) -> Result<bool> {
     let sql = store.sql("SELECT kind FROM oauth_clients WHERE client_id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(client_id)
         .fetch_optional(store.pool())
         .await?;
     let Some(row) = row else { return Ok(false) };
     let kind: String = row.try_get(0)?;
-    Ok(kind == KIND_DESKTOP)
+    Ok(kind == KIND_DESKTOP || kind == KIND_SERVER)
 }
 
 pub async fn verify_secret(store: &AdminStore, client_id: &str, secret: &str) -> Result<bool> {
     let sql = store.sql("SELECT client_secret_hash FROM oauth_clients WHERE client_id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(client_id)
         .fetch_optional(store.pool())
         .await?;
@@ -108,7 +113,7 @@ pub async fn redirect_allowed(
     redirect_uri: &str,
 ) -> Result<bool> {
     let sql = store.sql("SELECT kind, redirect_uris FROM oauth_clients WHERE client_id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(client_id)
         .fetch_optional(store.pool())
         .await?;
@@ -139,6 +144,22 @@ mod tests {
 
     async fn store() -> AdminStore {
         AdminStore::connect_in_memory().await.expect("store")
+    }
+
+    #[tokio::test]
+    async fn server_client_is_public_so_pkce_needs_no_secret() {
+        let store = store().await;
+        upsert(&store, CLIENT_SERVER, "s3cret", KIND_SERVER, &["https://example.com/cb"])
+            .await
+            .expect("upsert server");
+        upsert(&store, CLIENT_DESKTOP, "s3cret", KIND_DESKTOP, &[])
+            .await
+            .expect("upsert desktop");
+
+        // pointer-server 换码只发 client_id + code + code_verifier，不带密钥。
+        assert!(is_public_client(&store, CLIENT_SERVER).await.expect("server"));
+        assert!(is_public_client(&store, CLIENT_DESKTOP).await.expect("desktop"));
+        assert!(!is_public_client(&store, "unknown").await.expect("unknown"));
     }
 
     #[tokio::test]

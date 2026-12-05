@@ -91,6 +91,7 @@ struct Row {
 }
 
 /// 一条样本跑完的结果。
+#[allow(dead_code)]
 struct Outcome {
     id: String,
     /// 操作族名（`scroll` / `pointer_click` …），用来分组统计。
@@ -501,6 +502,8 @@ fn scale_rule_violation(o: &Outcome) -> Option<String> {
 #[ignore = "needs a real model + external pointer-eval-data; run with --ignored (see the doc comment)"]
 #[tokio::test(flavor = "multi_thread")]
 async fn eval_action_verify() -> Result<()> {
+    pointer_core::deployment_mode::init_from_env();
+
     let rows = load_rows()?;
     if rows.is_empty() {
         println!("没有样本 —— 用 build_action_set.py 从采集目录生成，或设置 POINTER_VERIFY_ACTION_ROOT");
@@ -738,6 +741,8 @@ async fn eval_action_verify() -> Result<()> {
 
 #[test]
 fn parses_a_collected_row_without_an_id() {
+    pointer_core::deployment_mode::init_from_env();
+
     // Shape produced by the runtime collector: no `id`, no `operation`; the row
     // is identified by `conversation_id` + `created_at_ms`.
     let line = r#"{"conversation_id":"0a8eeb49-d15f-4fa6-a769-4c9a36fad089","created_at_ms":1793117271760,"executed":"Executed mouse_click_at: 点击Dock中数独九宫格图标","verdict":"pass","step_summary":"brought to foreground","shots":["a.jpg","b.jpg"]}"#;
@@ -751,6 +756,8 @@ fn parses_a_collected_row_without_an_id() {
 
 #[test]
 fn an_explicit_id_is_kept() {
+    pointer_core::deployment_mode::init_from_env();
+
     let mut row: Row =
         serde_json::from_str(r#"{"id":"sudoku-1","shots":["a.jpg"]}"#).expect("parses");
     row.ensure_id();

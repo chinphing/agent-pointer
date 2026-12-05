@@ -500,11 +500,14 @@ pub(super) async fn run_agent_tool_pass(mut pass: ToolPassRequest<'_>) -> Result
     let force_serial = force_serial || approval_serial;
 
     let prep_calls: Vec<ToolCall> = prepared.iter().map(|p| p.tc.clone()).collect();
+    // 冲突键解析要会话环境：工具分发入口构造一次（拿不到即报错，不回落宿主）。
+    let batch_ctx = crate::session_ctx::ctx_for_entry(std::path::Path::new(pass.ctx.workspace_root))?;
     let plan = plan_tool_batch(PlanToolBatchInput {
         registry: &pass.ctx.session.state.tools,
         batch: &prep_calls,
         parsed_args: &parsed_args,
         tool_ids: &tool_ids,
+        ctx: &batch_ctx,
         workspace_root: pass.ctx.workspace_root,
         conversation_id: pass.ctx.session.conversation_id,
         force_serial,
@@ -1397,7 +1400,7 @@ async fn run_self_fork_wave(
                             pass.ctx.workspace_root,
                         ),
                     )
-                } else if let Some(exec) = pass.ctx.session.state.agents.get(&agent_id) {
+                } else if let Some(exec) = pass.ctx.session.state.agents().get(&agent_id) {
                     OwnedSubagentSource::Registered(exec.def())
                 } else {
                     OwnedSubagentSource::SelfFork(
@@ -1985,6 +1988,12 @@ mod self_fork_wave_tests {
             batch: &batch,
             parsed_args: &parsed,
             tool_ids: &tool_ids,
+            ctx: &crate::session_ctx::SessionCtx::new(
+                crate::env::test_denied_env(),
+                "test",
+                "conversation",
+                ".",
+            ),
             workspace_root: ".",
             conversation_id: "conversation",
             force_serial: false,

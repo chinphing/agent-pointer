@@ -535,7 +535,6 @@ mod tests {
     use super::*;
     use crate::models::ComputerTierLlmConfig;
     use serde_json::json;
-    use std::collections::HashMap;
 
     fn provider(id: &str, base: &str, key: &str, models: &[&str]) -> ProviderConfig {
         serde_json::from_value(json!({

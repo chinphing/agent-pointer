@@ -151,6 +151,13 @@ function hiddenLineNumbers(line: DiffLine, idx: number, hi: number): [number | n
 
 /** Gutter width including both old and new Git line-number columns. */
 const numWidth = computed(() => 'calc(3ch + 8px)')
+
+/** Unified-diff style marker so all-green create diffs still read as a Diff. */
+function lineSign(type: DiffLine['type']): string {
+  if (type === 'ins') return '+'
+  if (type === 'del') return '-'
+  return ' '
+}
 </script>
 
 <template>
@@ -209,6 +216,7 @@ const numWidth = computed(() => 'calc(3ch + 8px)')
               <span class="diff-num" :style="{ width: numWidth, minWidth: numWidth }">{{ hiddenLineNumbers(line, idx, hi)[0] ?? '\u00A0' }}</span>
               <span v-if="showGitLineNumbers" class="diff-num" :style="{ width: numWidth, minWidth: numWidth }">{{ hiddenLineNumbers(line, idx, hi)[1] ?? '\u00A0' }}</span>
               <span class="diff-bar"></span>
+              <span class="diff-sign"> </span>
               <span class="diff-text">{{ lineText(h) }}</span>
             </div>
           </template>
@@ -222,6 +230,7 @@ const numWidth = computed(() => 'calc(3ch + 8px)')
             <span class="diff-num" :style="{ width: numWidth, minWidth: numWidth }">{{ lineNumbers(line, idx)[0] ?? '\u00A0' }}</span>
             <span v-if="showGitLineNumbers" class="diff-num" :style="{ width: numWidth, minWidth: numWidth }">{{ lineNumbers(line, idx)[1] ?? '\u00A0' }}</span>
             <span class="diff-bar"></span>
+            <span class="diff-sign">{{ lineSign(line.type) }}</span>
             <span class="diff-text">{{ lineText(line.text) }}</span>
           </div>
         </template>
@@ -285,9 +294,18 @@ const numWidth = computed(() => 'calc(3ch + 8px)')
   border-right: 1px solid;
 }
 .diff-bar { flex: 0 0 auto; width: 3px; min-width: 3px; }
+.diff-sign {
+  flex: 0 0 auto;
+  width: 1.2em;
+  text-align: center;
+  user-select: none;
+  @apply font-mono text-[12px] text-neutral-500;
+}
+.diff-row.ins .diff-sign { @apply text-green-500; }
+.diff-row.del .diff-sign { @apply text-red-500; }
 .diff-text {
   flex: 1;
-  padding: 0 8px;
+  padding: 0 8px 0 2px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   tab-size: 2;

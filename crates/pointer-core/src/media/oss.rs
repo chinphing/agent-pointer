@@ -362,8 +362,12 @@ pub async fn upload_composer_video_bytes(
         );
         let compress_end = progress_base.saturating_add(5).min(99);
         report_progress(&on_progress, progress_base, compress_end, 0, 1);
-        let (out, report) = shrink_video_to_max(bytes, file_name, COMPOSER_VIDEO_ADVISORY_BYTES)
-            .context("compress composer video before OSS upload")?;
+        // Composer 视频上传是服务端 / 宿主侧路径（调用方没有会话上下文），
+        // 压缩只能用宿主 ffmpeg：这里显式构造宿主环境，不再走 `effective_env()` 兜底。
+        let process = crate::env::process_io();
+        let (out, report) =
+            shrink_video_to_max(&process, bytes, file_name, COMPOSER_VIDEO_ADVISORY_BYTES)
+                .context("compress composer video before OSS upload")?;
         if report.changed() {
             log::info!(
                 "composer video {file_name}: compressed {:.1} MB → {:.1} MB via {:?}",
@@ -440,14 +444,19 @@ pub async fn upload_composer_video_from_path(
         "composer video OSS path: attachment={attachment_id} path={} file={file_name} compress={compress}",
         path.display()
     );
-    let meta = tokio::fs::metadata(path)
-        .await
-        .with_context(|| format!("stat video file {}", path.display()))?;
-    let _file_size = meta.len();
+    // 宿主口径的读：源是宿主文件选择器给出的绝对路径（不在用户卷里）。
+    // 读整段视频会阻塞，异步上下文里丢到独立线程（`run_blocking`）。
+    let (bytes, _file_size) = crate::env::run_blocking(|| -> Result<(Vec<u8>, u64)> {
+        let io = crate::env::process_io();
+        let meta = io
+            .metadata(path)
+            .with_context(|| format!("stat video file {}", path.display()))?;
+        let bytes = io
+            .read_file(path)
+            .with_context(|| format!("read video file {}", path.display()))?;
+        Ok((bytes, meta.len))
+    })?;
     on_progress(0, PROGRESS_TOTAL);
-    let bytes = tokio::fs::read(path)
-        .await
-        .with_context(|| format!("read video file {}", path.display()))?;
     const READ_END: u64 = 10;
     on_progress(READ_END, PROGRESS_TOTAL);
 

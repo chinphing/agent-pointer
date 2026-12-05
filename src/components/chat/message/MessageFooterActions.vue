@@ -5,6 +5,8 @@ const { t } = useI18n()
 import { ref } from 'vue'
 import { Copy, Check } from 'lucide-vue-next'
 import MessageTimeChip from './MessageTimeChip.vue'
+import { writeClipboardText } from '../../../lib/clipboardText'
+import { useChatStore } from '../../../stores/chat'
 
 const props = defineProps<{
   createdAt: number
@@ -13,11 +15,16 @@ const props = defineProps<{
 }>()
 
 const copied = ref(false)
+const chat = useChatStore()
 
 function copy() {
   const text = props.copyText?.trim() ?? ''
   if (!text) return
-  void navigator.clipboard.writeText(text).then(() => {
+  void writeClipboardText(text).then(ok => {
+    if (!ok) {
+      chat.showUiToast(t('common.copyFailed'), 'error')
+      return
+    }
     copied.value = true
     setTimeout(() => {
       copied.value = false

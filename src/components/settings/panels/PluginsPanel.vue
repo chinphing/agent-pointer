@@ -542,7 +542,7 @@ async function dismissExternal() {
               >
                 {{ STATUS_LABEL[p.status] ?? p.status }}
               </span>
-              <span v-if="!p.isUserLevel" class="shrink-0 rounded-full bg-[hsl(var(--code-bg))] px-2 py-0.5 text-[10px] text-muted">{{ t('workspace.title') }}</span>
+              <span v-if="!p.isUserLevel" class="shrink-0 rounded-full bg-[hsl(var(--code-bg))] px-2 py-0.5 text-[10px] text-muted">{{ p.scope === 'server' ? t('settings.plugins.serverScope') : t('workspace.title') }}</span>
             </div>
             <p class="mt-1 text-xs text-muted">{{ p.description || t('settings.plugins.noDesc') }}</p>
             <p class="mt-1 font-mono text-[11px] text-muted">{{ p.pluginId }} · v{{ p.version }}</p>
@@ -565,16 +565,16 @@ async function dismissExternal() {
             <button
               type="button"
               class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs text-foreground hover:bg-hover cursor-pointer transition-colors disabled:opacity-50"
-              :disabled="busyId === p.pluginId || p.status === 'rejected'"
+              :disabled="busyId === p.pluginId || p.status === 'rejected' || p.scope === 'server'"
               @click="toggle(p)"
             >
               <Power class="h-3.5 w-3.5" aria-hidden="true" />
-              {{ p.isEnabled ? t('common.disable') : (p.status === 'rejected' ? t('settings.plugins.cannotEnable') : t('common.enable')) }}
+              {{ p.isEnabled ? t('common.disable') : (p.status === 'rejected' || p.scope === 'server' ? t('settings.plugins.cannotEnable') : t('common.enable')) }}
             </button>
             <button
               type="button"
               class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs text-foreground hover:bg-danger/10 hover:text-danger cursor-pointer transition-colors disabled:opacity-50"
-              :disabled="busyId === p.pluginId"
+              :disabled="busyId === p.pluginId || p.scope === 'server'"
               @click="onUninstall(p)"
             >
               <Trash2 class="h-3.5 w-3.5" aria-hidden="true" />
@@ -600,7 +600,7 @@ async function dismissExternal() {
             <span v-if="!p.capabilities.length" class="text-[11px] text-muted">{{ t('settings.plugins.noCapabilities') }}</span>
           </div>
           <p class="mt-2 text-[11px] text-muted">
-            {{ t('settings.plugins.location') }}<code class="rounded bg-[hsl(var(--code-bg))] px-1 py-0.5">{{ p.isUserLevel ? '~/.pointer/plugins' : `${t('settings.plugins.workspace')} .pointer/plugins` }}/{{ p.pluginId }}</code>
+            {{ t('settings.plugins.location') }}<code class="rounded bg-[hsl(var(--code-bg))] px-1 py-0.5">{{ p.scope === 'server' ? 'server-plugins' : (p.isUserLevel ? '~/.pointer/plugins' : `${t('settings.plugins.workspace')} .pointer/plugins`) }}/{{ p.pluginId }}</code>
             · {{ p.isAuthorized ? t('settings.plugins.authYes') : t('settings.plugins.authNo') }}
             · {{ t('settings.plugins.status') }} {{ STATUS_LABEL[p.status] ?? p.status }}
           </p>

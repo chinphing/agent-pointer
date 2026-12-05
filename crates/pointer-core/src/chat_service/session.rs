@@ -345,7 +345,16 @@ pub async fn run_chat(
     state.cancels.lock().remove(&conversation_id);
 
     // Idle: apply any precompress splice queued while this turn was active.
-    let _ = crate::context_compression::try_apply_pending_compression(&state, &conversation_id);
+    // 不能 `?` 上抛：这是回合收尾的旁路动作，提前返回会跳过下面的失败事件上报、
+    // tool_rounds 落库、task board finalize 和 run span 收尾。失败只记日志（缺会话库 /
+    // 缺身份 = 本次 splice 没应用，不当作「没有待应用压缩」）。
+    if let Err(err) =
+        crate::context_compression::try_apply_pending_compression(&state, &conversation_id)
+    {
+        log::warn!(
+            "context_compress: pending apply failed conversation_id={conversation_id}: {err:#}"
+        );
+    }
 
     if let Err(err) = &result {
         // Root cause is in `err` (often an HTTP/API message). `Backtrace::capture()` here only
@@ -374,7 +383,11 @@ pub async fn run_chat(
             err.to_string().chars().count(),
         );
     }
-    let max_tr = state.effective_settings().max_tool_rounds;
+    // 回合结束时快照可能已卸载，不能靠 thread-local / 快照取身份：
+    // 用本会话的 owner 显式解析，否则拿到默认值（`maxToolRounds` 变 5000）。
+    let max_tr = state
+        .effective_settings_for_session(&conversation_id)
+        .max_tool_rounds;
     // Persist per-turn consumption only; the cap is evaluated from the latest
     // user prompt (each run_chat starts a fresh budget at 0).
     super::conversation_persist::patch_tool_rounds(

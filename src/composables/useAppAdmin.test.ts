@@ -1,15 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
 import { ref } from 'vue'
 
-const isTauriRuntime = vi.fn(() => false)
-vi.mock('../lib/runtime', () => ({ isTauriRuntime: () => isTauriRuntime() }))
+vi.mock('../lib/runtime', () => ({ isTauriRuntime: () => false }))
 
 const platformAdmin = ref(false)
 const settingsAdmin = ref(false)
+const settingsLocalAdmin = ref(false)
+const loggedIn = ref(false)
 vi.mock('../stores/platformAuth', () => ({
   usePlatformAuthStore: () => ({
     get isPlatformAdmin() {
       return platformAdmin.value
+    },
+    session: {
+      get logged_in() {
+        return loggedIn.value
+      }
     }
   })
 }))
@@ -17,43 +24,149 @@ vi.mock('../stores/settings', () => ({
   useSettingsStore: () => ({
     get isPlatformAdmin() {
       return settingsAdmin.value
+    },
+    get isLocalAdmin() {
+      return settingsLocalAdmin.value
     }
   })
 }))
 
-const { useIsAppAdmin } = await import('./useAppAdmin')
+const {
+  useIsAppAdmin,
+  useIsPlatformAdmin,
+  useIsLocalAdmin,
+  useCanOpenSettings,
+  shouldShowAdminDebugSection,
+  isAdminOnlySettingsSection
+} = await import('./useAppAdmin')
 
-/**
- * 回归：桌面客户端不该被管理员门禁挡住。
- *
- * `c134b450` 为了服务端多租户把「设置 / 工作区面板」锁给平台管理员，但同一个
- * 判断也套在了桌面客户端上——本地登录的非管理员账号点「设置」毫无反应，连
- * 语言、通知、个性化都改不了。客户端里这些都是 `update_user_settings` 的
- * 用户级数据，没有平台可管，门禁只会把机主锁在自己应用外面。
- */
-describe('useIsAppAdmin', () => {
+describe('useIsPlatformAdmin / useIsLocalAdmin / useIsAppAdmin', () => {
   beforeEach(() => {
-    isTauriRuntime.mockReturnValue(false)
     platformAdmin.value = false
     settingsAdmin.value = false
+    settingsLocalAdmin.value = false
+    loggedIn.value = false
   })
 
-  it('allows the desktop client without any admin role', () => {
-    isTauriRuntime.mockReturnValue(true)
+  it('本地管理员来自后端 isLocalAdmin，前端不做 Tauri 判断', () => {
+    settingsLocalAdmin.value = true
+    expect(useIsLocalAdmin().value).toBe(true)
+    expect(useIsPlatformAdmin().value).toBe(false)
     expect(useIsAppAdmin().value).toBe(true)
   })
 
-  it('keeps the gate on a platform deployment for non-admins', () => {
+  it('本地管理员 ≠ 平台管理员：本地管理员不开平台连接面', () => {
+    settingsLocalAdmin.value = true
+    expect(useIsPlatformAdmin().value).toBe(false)
+  })
+
+  it('平台管理员不等于本地管理员（服务端票管理员）', () => {
+    platformAdmin.value = true
+    expect(useIsPlatformAdmin().value).toBe(true)
+    expect(useIsLocalAdmin().value).toBe(false)
+  })
+
+  it('两个都不成立时是普通用户', () => {
+    expect(useIsLocalAdmin().value).toBe(false)
+    expect(useIsPlatformAdmin().value).toBe(false)
     expect(useIsAppAdmin().value).toBe(false)
   })
 
-  it('allows a platform admin on a platform deployment', () => {
+  it('allows a platform admin', () => {
     platformAdmin.value = true
     expect(useIsAppAdmin().value).toBe(true)
   })
 
-  it('allows a standalone admin', () => {
+  it('allows a standalone admin from settings payload', () => {
     settingsAdmin.value = true
     expect(useIsAppAdmin().value).toBe(true)
+  })
+})
+
+describe('useCanOpenSettings', () => {
+  beforeEach(() => {
+    platformAdmin.value = false
+    settingsAdmin.value = false
+    settingsLocalAdmin.value = false
+    loggedIn.value = false
+  })
+
+  it('opens for any logged-in member', () => {
+    loggedIn.value = true
+    expect(useCanOpenSettings().value).toBe(true)
+  })
+
+  it('opens for platform admin without a logged_in flag', () => {
+    settingsAdmin.value = true
+    expect(useCanOpenSettings().value).toBe(true)
+  })
+
+  it('opens for a local admin without a logged_in flag', () => {
+    settingsLocalAdmin.value = true
+    expect(useCanOpenSettings().value).toBe(true)
+  })
+
+  it('stays closed when signed out and not admin', () => {
+    expect(useCanOpenSettings().value).toBe(false)
+  })
+})
+
+describe('shouldShowAdminDebugSection', () => {
+  it('hides the debug section for an SSO user on a standalone install', () => {
+    expect(shouldShowAdminDebugSection({ settingsAdmin: false, sessionAdmin: false })).toBe(
+      false
+    )
+  })
+
+  it('shows it for the desktop local operator, which the backend reports as local admin', () => {
+    expect(shouldShowAdminDebugSection({ settingsAdmin: true, sessionAdmin: false })).toBe(
+      true
+    )
+  })
+
+  it('shows it for a platform admin on a bound deployment', () => {
+    expect(shouldShowAdminDebugSection({ settingsAdmin: false, sessionAdmin: true })).toBe(
+      true
+    )
+  })
+
+  it('is what SettingsDialog actually uses, without isStandalone', () => {
+    const sfc = readFileSync(
+      new URL('../components/settings/SettingsDialog.vue', import.meta.url),
+      'utf8'
+    )
+    const start = sfc.indexOf('const showAdminDebugSection')
+    expect(start).toBeGreaterThan(-1)
+    const gate = sfc.slice(start, sfc.indexOf('interface SidebarItem', start))
+    expect(gate).toContain('shouldShowAdminDebugSection({')
+    expect(gate).not.toContain('isStandalone')
+  })
+})
+
+describe('privileged surfaces', () => {
+  it('settings dialog gates privileged sections on platform-or-local admin', () => {
+    const sfc = readFileSync(
+      new URL('../components/settings/SettingsDialog.vue', import.meta.url),
+      'utf8'
+    )
+    expect(sfc).toContain('useIsAppAdmin()')
+    expect(sfc).toContain('s.isLocalAdmin')
+  })
+
+  it('keeps the platform connection shortcut on the platform-admin signal', () => {
+    const sfc = readFileSync(
+      new URL('../components/layout/AppShell.vue', import.meta.url),
+      'utf8'
+    )
+    expect(sfc).toContain('useIsPlatformAdmin()')
+  })
+})
+
+describe('admin-only sections', () => {
+  it('marks share and debug sections', () => {
+    expect(isAdminOnlySettingsSection('models')).toBe(true)
+    expect(isAdminOnlySettingsSection('debug')).toBe(true)
+    expect(isAdminOnlySettingsSection('preferences')).toBe(false)
+    expect(isAdminOnlySettingsSection('automation')).toBe(false)
   })
 })

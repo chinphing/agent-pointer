@@ -220,8 +220,20 @@ fn configure_macos_window_chrome(app: &tauri::App) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 档位定型放在第一句：桌面壳不加载 `.env`，进程启动时 `POINTER_API_BASE` /
+    // `POINTER_DEPLOYMENT_MODE` 已就绪，不存在"读到半套配置"的窗口。
+    // 放在这里而不是 setup 之前，是为了让「任何代码都不可能在定型前读档位」
+    // 由调用顺序变成结构性事实——不依赖后续维护者记得别在前面加读取。
+    pointer_core::deployment_mode::init_from_env();
+    // 桌面壳入口：先声明进程形态，档位判定与库打开都按桌面口径。
+    pointer_core::process_entry::set(pointer_core::process_entry::ProcessEntry::Desktop);
     pointer_core::logging::init_backtrace_defaults();
+    // 进程级上下文：宿主资源的唯一来源（docs/zh-CN/design/session-environment-context.md 4.2）。
+    pointer_core::host::init_process_ctx();
     pointer_core::tls::ensure_rustls_crypto_provider();
+
+    // 上次异常退出可能留下已停止的沙箱容器；只清 `status=exited` 的，不动在跑的。
+    std::thread::spawn(|| pointer_core::env::session_env::cleanup_docker_orphans());
 
     // 发布版默认不含 `pointer_core::provider=debug`；调试模式或 dev 构建见 `logging::default_runtime_log_filter`。
     let default_log_filter = pointer_core::logging::default_runtime_log_filter();
@@ -243,6 +255,13 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            // 整个 setup 都进入 Tauri 的 tokio 运行时上下文。
+            // core 的后台循环（lane reconcile / MCP watchdog / idle job push）用裸 `tokio::spawn` 启动。
+            // `.setup()` 跑在 UI 线程且没有运行时上下文，不进入就会 panic。
+            // `handle()` 返回临时值，必须先绑定再 `enter()`；guard 只作用于当前线程。
+            let rt = tauri::async_runtime::handle();
+            let _rt_guard = rt.inner().enter();
+
             popup_windows::create_main_window(app)
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
@@ -347,11 +366,27 @@ pub fn run() {
             if let Err(err) = install_bundled_skills(app) {
                 log::warn!("install bundled skills failed: {err}");
             }
-            let app_state = Arc::new(AppState::new());
+            // 桌面端入口：显式声明本进程的操作者。standalone 单用户部署下
+            // 所有用户级设置都属于本地操作者（`"local"`）；库内部不再自行回落，
+            // 这里就是唯一赋值点。managed 桌面端未登录时无归属，按默认值启动。
+            let _boot_operator = pointer_core::deployment_mode::is_standalone().then(|| {
+                pointer_core::session_user_env::SessionUserIdGuard::enter(
+                    pointer_core::platform_auth::LOCAL_USER_ID.to_string(),
+                )
+            });
+            // 会话库打不开就让启动失败：不降级临时库，原因写进日志与错误信息。
+            let app_state = match AppState::try_new() {
+                Ok(state) => Arc::new(state),
+                Err(err) => {
+                    log::error!("Pointer 启动失败：会话库不可用：{err:#}");
+                    return Err(format!("Pointer 启动失败：会话库不可用：{err:#}").into());
+                }
+            };
             // 启动兜底（统一入口）：把已启用插件的技能合并进 general 启用列表（旧代码启用过的插件也能自动恢复）。
             if let Err(err) = app_state.init_launch() {
                 log::warn!("plugin skill reconcile at startup failed: {err}");
             }
+            drop(_boot_operator);
             let auth = app_state.platform_auth.clone();
             let app_for_creds = app_state.clone();
             tauri::async_runtime::spawn(async move {
@@ -360,6 +395,14 @@ pub fn run() {
                     Ok(Some(creds)) => app_for_creds.apply_login_credentials(&creds),
                     Ok(None) => {}
                     Err(e) => log::warn!("platform_auth: persisted session load failed: {e}"),
+                }
+                // 登录 / 会话环境就绪后装配已启用插件（工具 / 技能 / 钩子）：
+                // 进程重启后不必再点一次「启用」。失败只记 warn，原因随错误带出。
+                let owner =
+                    pointer_core::platform_auth::owner_user_id(&app_for_creds.platform_auth)
+                        .unwrap_or_default();
+                if let Err(e) = app_for_creds.apply_plugins_for_user(&owner) {
+                    log::warn!("plugins: assemble at startup failed user={owner}: {e:#}");
                 }
                 if let Err(e) = pointer_core::token_usage_store::finalize_all_stale_accum() {
                     log::warn!("token_usage_store: startup finalize stale failed: {e}");
@@ -416,11 +459,9 @@ pub fn run() {
                 .map(|v| v != "0" && v.to_ascii_lowercase() != "false")
                 .unwrap_or(true);
             if scheduler_on {
-                // Spawn the ticker on Tauri's async runtime. `Scheduler::start`
-                // uses `tokio::spawn`, which panics here because Tauri's
-                // `setup` closure runs on the UI thread outside the tokio
-                // runtime context. `tauri::async_runtime::spawn` is the correct
-                // entry for desktop.
+                // ticker 走 `tauri::async_runtime::spawn`，而不是 `Scheduler::start`。
+                // 后者内部是裸 `tokio::spawn`，只在 setup 线程的运行时 guard 内有效。
+                // 跨线程 / 长生命周期的任务一律用 `tauri::async_runtime::spawn`。
                 let scheduler = Arc::new(pointer_core::scheduler::Scheduler::new(
                     app_state.clone(),
                     dispatcher.clone(),
@@ -440,8 +481,8 @@ pub fn run() {
             let monitor_handle =
                 channel_monitor::ChannelMonitorHandle::new();
             let monitor_supervisor = monitor_handle.supervisor();
-            // `MonitorSupervisor::start` must not call bare `tokio::spawn` here:
-            // `.setup()` runs on the UI thread with no Tokio runtime (see monitor_supervisor).
+            // `MonitorSupervisor::start` 自行解析运行时（`try_current` + 独立运行时兜底）。
+            // 因为它也可能在 setup 之外的线程被调用，不能只依赖 setup 线程的 guard。
             monitor_handle.start(channel_gateway.clone());
             app.manage(channel_gateway.clone());
             app.manage(Arc::new(monitor_handle));
@@ -484,8 +525,18 @@ pub fn run() {
             commands::search_workspace_entries,
             commands::read_workspace_file,
             commands::delete_workspace_path,
+            commands::workspace_policy,
+            commands::workspace_list_dirs,
+            commands::workspace_create_dir,
+            commands::workspace_select,
             commands::worktree_create,
             commands::worktree_inspect,
+            commands::get_sandbox_desktop,
+            commands::set_sandbox_desktop_active,
+            commands::get_sandbox_desktop_clipboard,
+            commands::set_sandbox_desktop_clipboard,
+            commands::set_sandbox_desktop_size,
+            commands::open_sandbox_desktop,
             commands::get_workspace_git_status,
             commands::get_workspace_git_diff,
             commands::get_turn_file_diff,
@@ -508,6 +559,7 @@ pub fn run() {
             commands::clear_api_key,
             commands::test_connection,
             commands::list_skills,
+            commands::list_available_org_skills,
             commands::reload_skill_meta,
             commands::import_skill_zip,
             commands::probe_external_skills,
@@ -538,14 +590,10 @@ pub fn run() {
             commands::preview_media_ref,
             commands::save_chat_attachment,
             commands::save_chat_attachment_from_path,
-            commands::check_media_deps,
             commands::save_bytes_to_path,
             commands::reveal_in_finder,
             commands::open_path_with_default_app,
             commands::open_chat_media,
-            commands::get_media_oss_upload_status,
-            commands::upload_composer_video_to_oss,
-            commands::upload_composer_video_bytes_to_oss,
             commands::read_local_file_for_attachment,
             commands::get_local_file_size,
             commands::list_computer_monitors,
@@ -643,6 +691,9 @@ pub fn run() {
                     show_main_window(app);
                 }
                 RunEvent::Exit => {
+                    // 退出即回收沙箱（envd + docker 两份缓存）。不清的话容器会一直
+                    // 跑到下次启动的孤儿清理，而那只清 status=exited 的。
+                    pointer_core::env::session_env::release_all();
                     if let Some(state) = app.try_state::<Arc<AppState>>() {
                         let auth = state.platform_auth.clone();
                         tauri::async_runtime::block_on(async {

@@ -60,10 +60,12 @@ fn create_resource_body_keeps_parent_id_and_activation() {
         "enabled": true,
         "parentId": "provider-1",
         "activation": "default_on",
+        "library": "user",
         "payload": {}
     }));
     assert_eq!(body.parent_id.as_deref(), Some("provider-1"));
     assert_eq!(body.activation.as_deref(), Some("default_on"));
+    assert_eq!(body.library.as_deref(), Some("user"));
 }
 
 #[test]

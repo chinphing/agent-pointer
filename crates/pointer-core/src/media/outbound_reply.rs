@@ -279,6 +279,18 @@ mod tests {
         fs::write(path, b"test").unwrap();
     }
 
+    /// 把「系统临时目录」声明成本次测试的用户 home。
+    ///
+    /// `MEDIA:` 解析不再接受没有归属的宿主路径（`require_session` +
+    /// `session_env_path`，阶段 2 fail-closed）。这些用例本来就假定「文件在用户
+    /// 自己的树里」，所以夹具直接把 home 指向临时目录，而不是放宽产品判定。
+    fn bind_temp_home() -> (
+        crate::env::EnvironmentGuard,
+        crate::session_user_env::SessionUserIdGuard,
+    ) {
+        crate::test_support::bind_user_home("media-outbound-test", &std::env::temp_dir())
+    }
+
     #[test]
     fn chinese_prose_media_mention_does_not_panic() {
         // Model documents the MEDIA convention mid-sentence with backticks and no path.
@@ -292,6 +304,7 @@ mod tests {
 
     #[test]
     fn chinese_prose_before_real_media_line_still_attaches() {
+        let _session = bind_temp_home();
         let file =
             std::env::temp_dir().join(format!("pointer-outbound-zh-{}.py", uuid::Uuid::new_v4()));
         touch(&file);
@@ -306,6 +319,7 @@ mod tests {
 
     #[test]
     fn strips_inline_media_token_when_file_exists() {
+        let _session = bind_temp_home();
         let file = std::env::temp_dir().join(format!(
             "pointer-outbound-inline-{}.png",
             uuid::Uuid::new_v4()
@@ -334,6 +348,7 @@ mod tests {
 
     #[test]
     fn spaced_application_support_path_attaches_csv_not_prefix_file() {
+        let _session = bind_temp_home();
         let root =
             std::env::temp_dir().join(format!("pointer-app-support-{}", uuid::Uuid::new_v4()));
         let library = root.join("Library");
@@ -386,6 +401,7 @@ mod tests {
 
     #[test]
     fn strips_media_lines_when_file_exists() {
+        let _session = bind_temp_home();
         let file = std::env::temp_dir().join(format!(
             "pointer-outbound-line-{}.png",
             uuid::Uuid::new_v4()
@@ -453,6 +469,7 @@ mod tests {
 
     #[test]
     fn media_prefix_pointer_uri_is_outbound_when_file_exists() {
+        let _session = bind_temp_home();
         let file =
             std::env::temp_dir().join(format!("pointer-outbound-uri-{}.wav", uuid::Uuid::new_v4()));
         touch(&file);
@@ -465,6 +482,7 @@ mod tests {
 
     #[test]
     fn spaced_path_on_own_line_resolves() {
+        let _session = bind_temp_home();
         let dir =
             std::env::temp_dir().join(format!("pointer app support {}", uuid::Uuid::new_v4()));
         let file = dir.join("report v4.md");
@@ -479,6 +497,7 @@ mod tests {
 
     #[test]
     fn spaced_path_inline_after_label_resolves() {
+        let _session = bind_temp_home();
         let dir =
             std::env::temp_dir().join(format!("pointer app support {}", uuid::Uuid::new_v4()));
         let file = dir.join("report v4.md");
@@ -511,6 +530,7 @@ mod tests {
 
     #[test]
     fn spaced_path_backtick_quoted_inline_resolves() {
+        let _session = bind_temp_home();
         let dir =
             std::env::temp_dir().join(format!("pointer app support {}", uuid::Uuid::new_v4()));
         let file = dir.join("report v4.md");
@@ -525,6 +545,7 @@ mod tests {
 
     #[test]
     fn zero_byte_file_is_attached() {
+        let _session = bind_temp_home();
         // Empty files are still files — size must not block MEDIA delivery.
         let file = std::env::temp_dir().join(format!(
             "pointer-outbound-empty-{}.txt",
@@ -547,6 +568,7 @@ mod tests {
 
     #[test]
     fn unclosed_backtick_still_attaches_when_file_exists() {
+        let _session = bind_temp_home();
         // Models sometimes omit the closing backtick around Windows paths.
         let file = std::env::temp_dir().join(format!(
             "pointer-outbound-unclosed-{}.txt",
@@ -566,6 +588,7 @@ mod tests {
     /// `MEDIA:`C:\Users\…\PointerApp\session-sandboxes\1530c681-…\empty.txt``
     #[test]
     fn repro_pointerapp_sandbox_empty_txt_backtick_media() {
+        let _session = bind_temp_home();
         let sandbox = std::env::temp_dir()
             .join(format!("PointerApp-repro-{}", uuid::Uuid::new_v4()))
             .join("session-sandboxes")
@@ -647,6 +670,7 @@ mod tests {
 
     #[test]
     fn im_outbound_reply_source_restores_resolved_media_from_raw() {
+        let _session = bind_temp_home();
         let file =
             std::env::temp_dir().join(format!("pointer-outbound-im-{}.html", uuid::Uuid::new_v4()));
         touch(&file);

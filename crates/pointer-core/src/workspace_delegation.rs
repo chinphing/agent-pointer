@@ -1,6 +1,6 @@
 //! Workspace resolution when a lead agent delegates to a sub-agent (especially **coder**).
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use log::{info, warn};
 use std::path::{Path, PathBuf};
 
@@ -9,8 +9,9 @@ use crate::session_sandbox::SessionSandbox;
 
 /// Resolve workspace for a **`run_subagent`** call and write it to `settings.workspace_root`.
 ///
-/// Priority: explicit tool arg → existing `settings.workspace_root` → session sandbox.
-/// Returns whether the resolved path is an ephemeral session sandbox.
+/// Priority: explicit tool arg → existing `settings.workspace_root` → identity
+/// default workspace. Returns whether the resolved path is ephemeral scratch
+/// space (legacy `session-sandboxes` tree or the default workspace).
 pub fn ensure_subagent_workspace(
     conversation_id: &str,
     explicit_from_tool: Option<&str>,
@@ -39,49 +40,59 @@ fn resolve_subagent_workspace(
     }
 
     let session_ws = session_workspace.trim();
-    if !session_ws.is_empty() {
-        return match resolve_explicit_workspace_root(session_ws) {
-            Ok(path) => {
-                let ephemeral = SessionSandbox::is_sandbox(Path::new(&path)).unwrap_or(false);
-                info!(
-                    "workspace_delegation: using session workspace for conversation_id={conversation_id}: {path} ephemeral={ephemeral}"
-                );
-                Ok((path, ephemeral))
-            }
-            Err(_) if SessionSandbox::is_sandbox(Path::new(session_ws)).unwrap_or(false) => {
-                std::fs::create_dir_all(session_ws).with_context(|| {
-                    format!("workspace_delegation: create session sandbox failed: {session_ws}")
-                })?;
-                let path = resolve_explicit_workspace_root(session_ws)?;
-                warn!(
-                    "workspace_delegation: created missing session sandbox conversation_id={conversation_id}: {path}"
-                );
-                Ok((path, true))
-            }
-            Err(e) => Err(e),
-        };
+    let legacy_sandbox =
+        !session_ws.is_empty() && SessionSandbox::is_sandbox(Path::new(session_ws))?;
+    if !session_ws.is_empty() && !legacy_sandbox {
+        let path = resolve_explicit_workspace_root(session_ws)?;
+        let ephemeral = is_ephemeral_workspace(conversation_id, &path)?;
+        info!(
+            "workspace_delegation: using session workspace for conversation_id={conversation_id}: {path} ephemeral={ephemeral}"
+        );
+        return Ok((path, ephemeral));
+    }
+    if legacy_sandbox {
+        warn!(
+            "workspace_delegation: ignoring legacy session sandbox conversation_id={conversation_id}: {session_ws}; using default workspace"
+        );
     }
 
-    let uid = session_user_id_for_conversation(conversation_id);
-    let sandbox = SessionSandbox::ensure_default(conversation_id, uid.as_str())
-        .map(|p| p.display().to_string())?;
+    let uid = crate::user_storage::session_user_id_for_conversation(conversation_id)?;
+    let default_workspace =
+        crate::user_data_paths::default_session_workspace(uid.as_str(), conversation_id)
+            .map(|p| p.display().to_string())?;
     info!(
-        "workspace_delegation: ephemeral sandbox for conversation_id={conversation_id}: {sandbox}"
+        "workspace_delegation: default workspace for conversation_id={conversation_id}: {default_workspace}"
     );
-    Ok((sandbox, true))
+    Ok((default_workspace, true))
 }
 
-fn session_user_id_for_conversation(conversation_id: &str) -> String {
-    crate::conversation_store::global_store()
-        .ok()
-        .and_then(|store| store.session_user_id(conversation_id).ok())
-        .unwrap_or_default()
+/// Whether `path` is scratch default space for this conversation: the legacy
+/// `session-sandboxes` tree or the identity default workspace.
+///
+/// `Err` when the sandbox tree / identity default workspace cannot be resolved
+/// (app data or identity unavailable) — "cannot tell" is not "not ephemeral".
+pub fn is_ephemeral_workspace(conversation_id: &str, path: &str) -> Result<bool> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let path = Path::new(trimmed);
+    if SessionSandbox::is_sandbox(path)? {
+        return Ok(true);
+    }
+    let uid = crate::user_storage::session_user_id_for_conversation(conversation_id)?;
+    crate::user_data_paths::is_default_workspace_path(&uid, conversation_id, path)
 }
 
 /// Validate and canonicalize an explicit `workspaceRoot` from a subagent call.
 ///
 /// Registered workers and self forks share this policy: an explicit directory
 /// overrides the parent session workspace.
+///
+/// 容器档位下工作区是 **guest 路径**（`/data/workspaces/<项目>`）：宿主上没有这个
+/// 目录，`Path::exists()` / `is_dir()` 恒 false，`run_subagent` 会一律报
+/// 「workspace path does not exist」，computer / explore / self fork 全起不来。
+/// 存在性由容器里的 bind 阶段校验，这里不能拿宿主文件系统去验。
 pub fn resolve_explicit_workspace_root(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     let path = if trimmed.starts_with('~') {
@@ -92,15 +103,30 @@ pub fn resolve_explicit_workspace_root(raw: &str) -> Result<String> {
     if !path.is_absolute() {
         return Err(anyhow!("workspace path must be absolute: {raw}"));
     }
-    if !path.exists() {
+    if crate::workspace_resolve::is_guest_workspace_path(&path.to_string_lossy()) {
+        info!(
+            "workspace_delegation: guest workspace path accepted without host fs check: {raw}"
+        );
+        return Ok(normalize_guest_path(&path));
+    }
+    // 没有会话环境时 `session_io` 直接报「没有会话环境」——不能把原因说成
+    // 「路径不存在」，否则容器档位下这条错误会掩盖真正的问题。
+    let io = crate::env::session_io(&path, "校验子智能体工作区")?;
+    if !io.exists(&path) {
         return Err(anyhow!("workspace path does not exist: {raw}"));
     }
-    if !path.is_dir() {
+    if !io.is_dir(&path) {
         return Err(anyhow!("workspace path is not a directory: {raw}"));
     }
-    path.canonicalize()
-        .map(|p| p.display().to_string())
-        .with_context(|| format!("cannot canonicalize workspace path: {raw}"))
+    Ok(io.canonicalize(&path).display().to_string())
+}
+
+/// guest 路径只做字面规范化（去尾部 `/`、统一分隔符），不碰宿主文件系统。
+fn normalize_guest_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
 }
 
 #[cfg(test)]
@@ -109,11 +135,11 @@ mod tests {
     use std::path::Path;
 
     /// These tests create real sandboxes under the process-global app-data dir.
-    /// Other tests swap that dir via `set_test_app_data_dir`, so we must hold the
-    /// same lock they do — otherwise a concurrent swap makes `sandboxes_base()`
-    /// point somewhere else mid-test and `ensure_default` fails.
-    fn sandbox_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        crate::storage::test_app_data_dir_lock()
+    /// Give each one its own temp dir (and hold the lock) so a concurrent test
+    /// cannot move `sandboxes_base()` mid-test, and nothing lands in the real
+    /// app data.
+    fn sandbox_test_guard() -> crate::test_support::AppDataDirGuard {
+        crate::test_support::isolate_app_data_dir()
     }
 
     fn settings_with_workspace(ws: &str) -> ModelSettings {
@@ -144,6 +170,7 @@ mod tests {
 
     #[test]
     fn ensure_uses_session_workspace_when_set() {
+        let _data = crate::test_support::isolate_app_data_dir();
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().display().to_string();
         let mut settings = settings_with_workspace(&ws);
@@ -156,72 +183,102 @@ mod tests {
     }
 
     #[test]
-    fn ensure_falls_back_to_session_sandbox() {
+    fn ensure_falls_back_to_default_workspace() {
         let _guard = sandbox_test_guard();
         let mut settings = settings_with_workspace("");
         let conv_id = format!("conv_fallback_test_{}", uuid::Uuid::new_v4());
         let ephemeral = ensure_subagent_workspace(&conv_id, None, &mut settings).unwrap();
-        assert!(settings.workspace_root.contains("session-sandboxes"));
-        assert!(settings.workspace_root.contains("_anonymous"));
-        assert!(settings.workspace_root.contains(&conv_id));
+        let normalized = settings.workspace_root.replace('\\', "/");
+        assert!(
+            normalized.ends_with("data/workspaces/default"),
+            "expected the identity default workspace; got {}",
+            settings.workspace_root
+        );
+        assert!(!normalized.contains("session-sandboxes"));
+        // Anonymous sessions keep a per-conversation tree under `users/anon`.
+        assert!(normalized.contains("/users/anon/"));
+        assert!(normalized.contains(&conv_id));
         assert!(Path::new(&settings.workspace_root).is_dir());
         assert!(ephemeral);
     }
 
     #[test]
-    fn ensure_recreates_missing_user_session_sandbox() {
+    fn legacy_user_sandbox_workspace_falls_back_to_default() {
         let _guard = sandbox_test_guard();
         let user_id = format!("test-user-{}", uuid::Uuid::new_v4());
         let conv_id = format!("conv_new_chat_{}", uuid::Uuid::new_v4());
-        let stale = SessionSandbox::default_path(&conv_id, &user_id)
+        let legacy = SessionSandbox::default_path(&conv_id, &user_id)
             .unwrap()
             .display()
             .to_string();
-        assert!(!Path::new(&stale).exists());
-        let mut settings = settings_with_workspace(&stale);
+        assert!(!Path::new(&legacy).exists());
+        let mut settings = settings_with_workspace(&legacy);
         let ephemeral = ensure_subagent_workspace(&conv_id, None, &mut settings).unwrap();
         assert!(
-            Path::new(&stale).is_dir(),
-            "sandbox was not created at {stale}; got workspace_root={}",
-            settings.workspace_root
+            !Path::new(&legacy).exists(),
+            "legacy sandbox must not be recreated: {legacy}"
         );
+        assert!(settings
+            .workspace_root
+            .replace('\\', "/")
+            .ends_with("data/workspaces/default"));
         assert!(Path::new(&settings.workspace_root).is_dir());
-        assert_eq!(
-            settings.workspace_root,
-            Path::new(&stale)
-                .canonicalize()
-                .unwrap()
-                .display()
-                .to_string()
-        );
         assert!(ephemeral);
     }
 
     #[test]
-    fn ensure_recreates_missing_legacy_session_sandbox() {
+    fn legacy_conversation_sandbox_workspace_falls_back_to_default() {
         let _guard = sandbox_test_guard();
         let conv_id = format!("conv_stale_{}", uuid::Uuid::new_v4());
-        let stale = SessionSandbox::legacy_conversation_path(&conv_id)
+        let legacy = SessionSandbox::legacy_conversation_path(&conv_id)
             .unwrap()
             .display()
             .to_string();
-        assert!(!Path::new(&stale).exists());
-        let mut settings = settings_with_workspace(&stale);
+        assert!(!Path::new(&legacy).exists());
+        let mut settings = settings_with_workspace(&legacy);
         let ephemeral = ensure_subagent_workspace(&conv_id, None, &mut settings).unwrap();
         assert!(
-            Path::new(&stale).is_dir(),
-            "sandbox was not created at {stale}; got workspace_root={}",
-            settings.workspace_root
+            !Path::new(&legacy).exists(),
+            "legacy sandbox must not be recreated: {legacy}"
         );
+        assert!(settings
+            .workspace_root
+            .replace('\\', "/")
+            .ends_with("data/workspaces/default"));
         assert!(Path::new(&settings.workspace_root).is_dir());
+        assert!(ephemeral);
+    }
+
+    #[test]
+    fn default_workspace_session_setting_stays_put() {
+        let _guard = sandbox_test_guard();
+        let conv_id = format!("conv_default_{}", uuid::Uuid::new_v4());
+        let default_ws = crate::user_data_paths::default_session_workspace("", &conv_id)
+            .unwrap()
+            .display()
+            .to_string();
+        let mut settings = settings_with_workspace(&default_ws);
+        let ephemeral = ensure_subagent_workspace(&conv_id, None, &mut settings).unwrap();
         assert_eq!(
             settings.workspace_root,
-            Path::new(&stale)
+            Path::new(&default_ws)
                 .canonicalize()
                 .unwrap()
                 .display()
                 .to_string()
         );
-        assert!(ephemeral);
+        assert!(ephemeral, "the default workspace is still scratch space");
+    }
+
+    /// app data 不可用时，「是不是临时工作区」无从判断——不能当成 false。
+    #[test]
+    fn ephemeral_check_reports_unavailable_app_data_instead_of_false() {
+        let _unavailable = crate::storage::TestAppDataUnavailable::set();
+        let error = is_ephemeral_workspace("conv_ephemeral_unavailable", "/tmp/not-a-sandbox")
+            .expect_err("unavailable app data must be an error, not `false`");
+        assert!(
+            format!("{error:#}").contains("无法获取数据目录"),
+            "unexpected error: {error:#}"
+        );
     }
 }

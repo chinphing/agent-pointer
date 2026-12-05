@@ -1,0 +1,1837 @@
+//! DockerEnv：`EnvdBackedEnv<DockerControl>`——本地 Docker 控制面 + 共享 envd 数据面。
+//!
+//! - **控制面** [`DockerControl`]：`docker run/rm`、挂载、端口、指纹、VNC。
+//! - **数据面** [`super::envd_env::EnvdEnv`]：与 Remote 共用（`SPEC_VERSION` ≥15 自启 root envd）。
+//! - **外壳** [`super::envd_backed::EnvdBackedEnv`]：唯一 `Environment` 转发实现。
+//!
+//! 挂载用 `-v host:guest`；会话路径保持 guest 视角。envd 只绑 `127.0.0.1`。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+
+use super::envd_backed::{EnvdBackedEnv, SandboxControl};
+use super::envd_env::{EnvdEnv, EnvdEnvSpec};
+use super::envd_fs::ENVD_PORT;
+use super::{
+    Capabilities, DesktopEndpoint, EnvKind, Environment, ExecOptions, PathMap,
+};
+
+/// 容器内 envd 挂载点（宿主二进制 bind 到此，只读）。
+const GUEST_ENVD_BIN: &str = "/usr/local/bin/pointer-envd";
+
+#[derive(Debug, Clone)]
+pub struct DockerSpec {
+    /// 容器名（每会话一个，销毁幂等）。
+    pub container: String,
+    /// 镜像（= 沙箱模板）。
+    pub image: String,
+    /// 挂载计划：宿主目录 → guest 路径。
+    pub mounts: Vec<super::pathmap::Mount>,
+    /// 容器内默认 cwd（`/data/workspaces`）；会话可覆盖为具体项目。
+    pub workdir: PathBuf,
+    /// 档位：决定能力集（Headless 无桌面 / Container 有 Xvfb 桌面）。
+    pub tier: super::provider::Tier,
+    /// CPU 上限（`--cpus`）。`None` 用容器默认，即不限。
+    pub cpus: Option<f32>,
+    /// 内存上限 MB（`--memory`）。`None` 用容器默认，即不限。
+    pub memory_mb: Option<u32>,
+    /// 磁盘上限 MB（`--storage-opt size=`）。仅 Linux + overlay2/xfs 生效；
+    /// 其他平台会记一次告警后忽略（见 `disk_limit_supported()`）。
+    pub disk_mb: Option<u32>,
+    /// 桌面 VNC 密码。`None` = 建容器时随机生成（容器档位）。
+    pub vnc_password: Option<String>,
+}
+
+impl Default for DockerSpec {
+    fn default() -> Self {
+        Self {
+            container: String::new(),
+            image: String::new(),
+            mounts: Vec::new(),
+            workdir: PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE),
+            tier: super::provider::Tier::Headless,
+            cpus: None,
+            memory_mb: None,
+            disk_mb: None,
+            vnc_password: None,
+        }
+    }
+}
+
+impl DockerSpec {
+    /// 规格指纹：镜像**内容** + 档位 + 挂载 + 工作目录。
+    ///
+    /// 容器名按会话固定，但规格会变（换镜像、换档位、换项目目录）。
+    /// 复用时必须比对指纹，否则会拿旧镜像的容器继续用——表现为
+    /// "改了配置没生效"。这是 OpenClaw 的 `configHash` 思路。
+    ///
+    /// `image_id` 是 [`resolve_image_id`] 解析出的镜像 ID（`sha256:...`，内容寻址）。
+    /// 镜像名（`:latest`）重建后**不变**，只 hash 名字的话「重建镜像 → 旧容器被复用
+    /// → 用户看到的还是旧桌面」。ID 拿不到（镜像还没构建 / inspect 失败）时回落镜像名：
+    /// 创建流程不因此报错，后面的 `docker run` 会给出明确错误。
+    pub fn fingerprint(&self, image_id: Option<&str>) -> String {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        // 契约版本：改了入口脚本、注入的环境变量、挂载语义就 +1。
+        // 不这么做的话，改完配置旧容器会被继续复用，表现为"改了没生效"。
+        SPEC_VERSION.hash(&mut hasher);
+        // 来源标记：区分「镜像 ID」和「镜像名」，避免两者偶然同串时算出同一个指纹。
+        match image_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => {
+                true.hash(&mut hasher);
+                id.hash(&mut hasher);
+            }
+            None => {
+                false.hash(&mut hasher);
+                self.image.hash(&mut hasher);
+            }
+        }
+        format!("{:?}", self.tier).hash(&mut hasher);
+        self.workdir.hash(&mut hasher);
+        // 配额变了也要重建：旧容器没有 --memory，复用等于配额不生效。
+        self.cpus.map(|v| (v * 1000.0) as u32).hash(&mut hasher);
+        self.memory_mb.hash(&mut hasher);
+        self.disk_mb.hash(&mut hasher);
+        for mount in &self.mounts {
+            mount.host.hash(&mut hasher);
+            mount.guest.hash(&mut hasher);
+            mount.read_only.hash(&mut hasher);
+        }
+        format!("{:016x}", hasher.finish())
+    }
+
+    /// 8 位随机密码（去掉容易看错的 0/O/1/l）。
+    pub fn random_vnc_password() -> String {
+        use rand::Rng;
+        const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+        let mut rng = rand::thread_rng();
+        (0..8)
+            .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+            .collect()
+    }
+
+    pub fn container_name_for(conversation_id: &str) -> String {
+        let safe: String = conversation_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        format!("pointer-sbx-{safe}")
+    }
+
+    /// Authenticated users share one container; anonymous stays conversation-scoped.
+    pub fn container_name_for_identity(session_user_id: &str, conversation_id: &str) -> String {
+        if session_user_id.trim().is_empty() {
+            return Self::container_name_for(conversation_id);
+        }
+        let key = crate::user_key::user_key(session_user_id);
+        format!("pointer-sbx-u-{key}")
+    }
+}
+
+/// 容器规格版本。**改动容器契约就 +1**：入口脚本、注入的环境变量、挂载语义。
+///
+/// v1 → v2：容器档位增加 VNC 端口映射 + `POINTER_VNC_PASSWORD` 注入。
+/// v2 → v3：home 挂载点 `/home/u` → `/home/pointer`；非 root 运行。
+/// v3 → v4：增加 6080 端口映射（websockify / noVNC，面板内接管电脑）。
+/// v4 → v5：桌面从"纯色空屏"改成底部 dock（plank）+ 常用程序快捷方式。
+///   指纹只 hash 镜像**名字**（`:latest` 不变），所以必须靠版本号把老容器挤掉，
+///   否则升级镜像后用户看到的还是旧桌面。
+/// v5 → v6：浏览器包装脚本剥掉调用方塞的 `--no-sandbox`（非 root 下不需要，
+///   带上只会弹"不受支持的参数"警告并拆掉沙箱）。
+/// v6 → v7：x11vnc 改成把光标画进画面（-nocursorshape），
+///   宿主鼠标不在画布上时也能看见指针位置。
+/// v7 → v8：光标模式 arrow → most，画的是真实形状（输入框变工字形、
+///   链接变手形），不再永远一个箭头。
+/// v8 → v9：镜像改成分层构建（base → headless → desktop），desktop 档位镜像名
+///   `pointer-sandbox-desktop:latest`，内容变了但名字没变，必须靠版本号让旧容器重建。
+/// v9 → v10：文件 IO 改走容器内 envd（挂载二进制 + 映射 49983），与 RemoteEnv 共用客户端。
+/// v14 → v15：envd 随容器自启（root via sudo），不再事后 `docker exec` 拉起。
+/// v15 → v16：浏览器固定开 CDP（只在容器内 `127.0.0.1:9222`，宿主不发布），
+///   并把宿主界面语言注入容器（`LANG` / `LANGUAGE` / `LC_ALL` / `POINTER_UI_LANG`）。
+/// v17 → v18：x11vnc 加 `-xrandr`，接管面板才能让远端桌面分辨率跟随面板尺寸
+///   （不加就永远固定 1920x1080，面板是竖长条时上下全是黑边）。
+///
+/// 现在镜像**内容**（`docker image inspect` 的 ID）也进指纹（见
+/// [`DockerSpec::fingerprint`]），重建镜像不必再 +1；这个常量只管容器契约。
+const SPEC_VERSION: u32 = 18; // Node 24 + npm in the image；v18 起 x11vnc 带 -xrandr
+
+/// 构造 `docker run` 参数。
+///
+/// `include_disk_limit` 单独拿出来，是因为 `--storage-opt size=` 只在
+/// Linux + overlay2/xfs(pquota) 上支持，macOS 会直接报错——调用方需要能重试。
+///
+/// `ui_locale` 是**宿主**界面语言（见 [`crate::ui_locale`]），容器创建时定死；
+/// `None` 表示解析不出来，那就一个环境变量都不注入。
+fn run_args(
+    spec: &DockerSpec,
+    fingerprint: &str,
+    vnc_password: Option<&str>,
+    include_disk_limit: bool,
+    envd_host: &Path,
+    ui_locale: Option<&crate::ui_locale::UiLocale>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "run".into(),
+        "-d".into(),
+        "--name".into(),
+        spec.container.clone(),
+        "--label".into(),
+        format!("pointer.spec={fingerprint}"),
+    ];
+    for mount in &spec.mounts {
+        let mut bind = format!("{}:{}", mount.host.display(), mount.guest.display());
+        if mount.read_only {
+            bind.push_str(":ro");
+        }
+        args.push("-v".into());
+        args.push(bind);
+    }
+    // envd：宿主二进制 bind 进容器；端口只绑 loopback（`-isnotfc` 无鉴权）。
+    args.push("-v".into());
+    args.push(format!("{}:{GUEST_ENVD_BIN}:ro", envd_host.display()));
+    args.push("-p".into());
+    args.push(format!("127.0.0.1::{ENVD_PORT}"));
+    if spec.tier == super::provider::Tier::Desktop {
+        // 桌面观察 / 接管通道，都只绑 127.0.0.1 的宿主随机端口：
+        //   5900 → x11vnc（系统屏幕共享直连）
+        //   6080 → websockify（面板内 noVNC 走 WebSocket）
+        // 浏览器 CDP 不发布：新版 Chrome 只绑容器内 127.0.0.1（见 docker/browser.sh），
+        // 映射到宿主也连不上。
+        args.push("-p".into());
+        args.push("127.0.0.1::5900".into());
+        args.push("-p".into());
+        args.push("127.0.0.1::6080".into());
+        if let Some(password) = vnc_password.filter(|p| !p.is_empty()) {
+            args.push("-e".into());
+            args.push(format!("POINTER_VNC_PASSWORD={password}"));
+        }
+    }
+    // 界面语言跟随宿主：镜像默认是 C.UTF-8（英文界面）。只在容器创建时注入，
+    // 已存在的容器不会变——重建容器才生效。
+    // 解析不出来就**不注入**：硬塞 en-US 会把中文宿主变成英文。
+    if let Some(locale) = ui_locale {
+        for (key, value) in [
+            ("LANG", locale.posix_utf8()),
+            ("LANGUAGE", locale.posix()),
+            ("LC_ALL", locale.posix_utf8()),
+            ("POINTER_UI_LANG", locale.bcp47().to_string()),
+        ] {
+            args.push("-e".into());
+            args.push(format!("{key}={value}"));
+        }
+    }
+    // Skill trees under system/org are :ro — keep Python bytecode off those mounts.
+    args.push("-e".into());
+    args.push("PYTHONPYCACHEPREFIX=/home/pointer/.cache/pycache".into());
+    // Same layout as terminal `apply_skill_dir_env` (guest paths).
+    args.push("-e".into());
+    args.push("SKILL_DIR=/home/pointer/.pointer/skills/org".into());
+    args.push("-e".into());
+    args.push("SKILL_USER_DIR=/home/pointer/.pointer/skills/user".into());
+    if let Some(cpus) = spec.cpus {
+        args.push("--cpus".into());
+        args.push(format!("{cpus}"));
+    }
+    if let Some(mb) = spec.memory_mb {
+        args.push("--memory".into());
+        args.push(format!("{mb}m"));
+    }
+    if include_disk_limit {
+        if let Some(mb) = spec.disk_mb {
+            args.push("--storage-opt".into());
+            args.push(format!("size={mb}m"));
+        }
+    }
+    args.push("--workdir".into());
+    args.push(spec.workdir.display().to_string());
+    args.push(spec.image.clone());
+    // Keep image USER=pointer; elevate only to start envd (E2B-compatible: daemon
+    // as root). Agent workload goes through envd Process as root. Binary is
+    // bind-mounted at GUEST_ENVD_BIN before this CMD runs — no post-start exec.
+    args.push("sh".into());
+    args.push("-c".into());
+    args.push(format!(
+        "sudo -n {GUEST_ENVD_BIN} -isnotfc >/tmp/pointer-envd.log 2>&1 & exec sleep infinity"
+    ));
+    args
+}
+
+/// 容器**生命周期**类 docker 调用的墙钟上限。
+///
+/// 只覆盖控制面命令（`run` / `inspect` / `port` / `rm` / `ps`）：镜像由管理员
+/// 预先构建，拉起容器 30 秒足够。引擎 wedged 时这些同步调用会永久阻塞，run 就
+/// 永远停在 `running`（实测两个回合各卡了 7 分钟），所以必须有上限。
+///
+/// **`docker exec` 不走这里**——那是用户命令的运行时长，由 exec 自己的超时管。
+const DOCKER_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// **整段**容器创建的总 deadline（从 `create` 进入开始计时）。
+///
+/// 与 [`DOCKER_LIFECYCLE_TIMEOUT`] 同值但含义不同：一个管单条命令，一个管整段创建。
+/// 只按单条命令限时的话，引擎 wedged 时 `inspect` 30s → `rm` 30s → `run` 22s，
+/// 加起来 82s 才落 failed；而用户的口径是「镜像由管理员预构建，拉起容器 30 秒足够」。
+const DOCKER_CREATE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// 创建超时后清理半成品容器的预算，从总 deadline 里**预留**（不是追加），
+/// 保证 `create` 整体仍在 30s 内返回。
+const DOCKER_CREATE_CLEANUP_GRACE: Duration = Duration::from_secs(3);
+
+/// 创建前的引擎探活上限。
+///
+/// 引擎「假活」（socket 能连、不回包）时，连 `docker version` 都不会返回；3 秒
+/// 足够判死——健康引擎这条命令是几十毫秒。探活**独立于** [`DOCKER_CREATE_DEADLINE`]：
+/// 探不通立刻失败，不让用户白等 30 秒。
+const DOCKER_ENGINE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 执行一条容器生命周期类 docker 命令，超过 [`DOCKER_LIFECYCLE_TIMEOUT`] 即杀进程并报错。
+fn docker_lifecycle(args: &[&str]) -> Result<std::process::Output> {
+    run_docker_cmd("docker", args, DOCKER_LIFECYCLE_TIMEOUT)
+}
+
+fn as_arg_refs(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+/// 带超时执行一条 docker 命令：超时 `kill` 子进程，返回可冒泡到 run 的错误。
+///
+/// 用 `spawn` + `try_wait` 轮询而不是 `output()`：只有拿到子进程句柄才杀得掉。
+/// stdout / stderr 各用一个读线程排空，避免管道写满把子进程堵住。
+///
+/// `program` 只为测试替身留口（生产恒为 `"docker"`）；`timeout` 生产恒为
+/// [`DOCKER_LIFECYCLE_TIMEOUT`]，测试传小值验证杀进程路径。
+fn run_docker_cmd(program: &str, args: &[&str], timeout: Duration) -> Result<std::process::Output> {
+    let label = docker_cmd_label(program, args);
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("启动 {label} 失败（docker 是否可用？）"))?;
+
+    let read_stdout = child.stdout.take().map(spawn_pipe_reader);
+    let read_stderr = child.stderr.take().map(spawn_pipe_reader);
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("{label} 状态查询失败：{error}");
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            // 读线程**不 join**：子进程（或它的孙进程）可能还占着管道，
+            // join 会把这里的超时又变成一次阻塞。
+            log::warn!("docker: 命令超时，已杀进程：{label}");
+            return Err(DockerTimeout(docker_timeout_message(program, args, timeout)).into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let stdout = read_stdout.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = read_stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn spawn_pipe_reader(
+    mut pipe: impl std::io::Read + Send + 'static,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+        buf
+    })
+}
+
+/// 错误信息里的命令名：`docker inspect -f '{{...}}' name` 只留动词和容器名。
+fn docker_cmd_label(program: &str, args: &[&str]) -> String {
+    let verb = args.first().copied().unwrap_or_default();
+    if verb.is_empty() {
+        return program.to_string();
+    }
+    let target = if verb == "run" {
+        // `docker run` 的目标是 `--name` 的值；末尾是容器内 CMD，抄进来只会是噪音。
+        args.windows(2).find(|w| w[0] == "--name").map(|w| w[1])
+    } else {
+        args.iter()
+            .skip(1)
+            .filter(|a| !a.starts_with('-') && !a.contains('{') && !a.contains('='))
+            .next_back()
+            .copied()
+    };
+    match target {
+        Some(target) => format!("{program} {verb} {target}"),
+        None => format!("{program} {verb}"),
+    }
+}
+
+fn docker_timeout_message(program: &str, args: &[&str], timeout: Duration) -> String {
+    // `docker run` 卡住的另一种可能：镜像没预拉取，正在拉。这条错误是给管理员看的。
+    let hint = if args.first().copied() == Some("run") {
+        "；镜像可能未预拉取（管理员应先构建/拉取镜像）"
+    } else {
+        ""
+    };
+    format!(
+        "docker 命令超时（{timeout:?}）：{}{hint}（Docker 引擎无响应）",
+        docker_cmd_label(program, args)
+    )
+}
+
+/// 生命周期命令**超时**（区别于命令本身失败）。
+///
+/// 单独成型是为了让 `create` 能识别「这条命令吃光了创建总预算」，
+/// 从而翻成面向用户的「容器创建超时」，而不是暴露单条命令的名字。
+///
+/// `pub(crate)` 是为了让 `env::bind_retry` 能按类型判断「这条错误值得重试」。
+#[derive(Debug)]
+pub(crate) struct DockerTimeout(pub(crate) String);
+
+impl std::fmt::Display for DockerTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DockerTimeout {}
+
+/// 容器创建的总预算：`create` 内所有控制面命令共享同一个 deadline。
+struct CreateBudget {
+    deadline: Instant,
+    /// 生产恒为 `"docker"`；测试用它指向替身脚本。
+    program: String,
+}
+
+impl CreateBudget {
+    fn new(limit: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + limit,
+            program: "docker".to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_program(limit: Duration, program: impl Into<String>) -> Self {
+        Self {
+            deadline: Instant::now() + limit,
+            program: program.into(),
+        }
+    }
+
+    /// 还能发给命令的时间（已扣掉给清理预留的那点）。
+    fn remaining(&self) -> Duration {
+        self.deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(DOCKER_CREATE_CLEANUP_GRACE)
+    }
+
+    /// 单条命令的可用时间：不超过单条上限，也不超过剩余预算。
+    fn slice(&self, per_call: Duration) -> Duration {
+        self.remaining().min(per_call)
+    }
+
+    /// 失败收尾（清理半成品）能用多少时间：预留的那点，且不超过真正剩下的时间。
+    fn cleanup_slice(&self) -> Duration {
+        self.deadline
+            .saturating_duration_since(Instant::now())
+            .min(DOCKER_CREATE_CLEANUP_GRACE)
+    }
+}
+
+fn create_timeout_message(container: &str) -> String {
+    format!(
+        "容器创建超时（{:?}）：{container}（Docker 引擎无响应或镜像未预拉取）",
+        DOCKER_CREATE_DEADLINE
+    )
+}
+
+fn engine_unresponsive_message(timeout: Duration, detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        format!("Docker 引擎未响应（{timeout:?} 无响应）；请确认 Docker 已启动")
+    } else {
+        format!("Docker 引擎未响应（{timeout:?} 无响应）；请确认 Docker 已启动：{detail}")
+    }
+}
+
+/// 引擎探活失败（假活 / 未启动 / CLI 不可用）。
+///
+/// 单独成型是为了让 `create_using` 区分「还没开始建就失败」和
+/// [`DockerTimeout`]（后者要清理半成品容器）——探活失败时什么都没建，
+/// 不能再花预算去 `rm -f`。
+///
+/// `pub(crate)` 是为了让 `env::bind_retry` 能按类型判断「这条错误值得重试」。
+#[derive(Debug)]
+pub(crate) struct DockerEngineUnresponsive(pub(crate) String);
+
+impl std::fmt::Display for DockerEngineUnresponsive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DockerEngineUnresponsive {}
+
+/// 容器创建**入口**的引擎探活：`docker version --format {{.Server.Version}}`。
+///
+/// 只在创建路径调一次（不是每条命令都探，避免给正常路径加延迟）。超时 / 非零退出 /
+/// 空版本都算「引擎未响应」，错误里带上原始原因（stderr 或超时文案）。
+///
+/// 复用 [`run_docker_cmd`] 的超时与杀进程逻辑，不另起一套进程管理；
+/// `timeout` 生产恒为 [`DOCKER_ENGINE_PROBE_TIMEOUT`]，测试传小值。
+fn probe_engine(program: &str, timeout: Duration) -> Result<()> {
+    let args = ["version", "--format", "{{.Server.Version}}"];
+    let detail = match run_docker_cmd(program, &args, timeout) {
+        Ok(out) if out.status.success() => {
+            let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if version.is_empty() {
+                "`docker version` 没有返回 Server 版本".to_string()
+            } else {
+                log::debug!("docker: 引擎探活通过 server={version}");
+                return Ok(());
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if stderr.is_empty() {
+                format!("`docker version` 退出码 {:?}", out.status.code())
+            } else {
+                stderr
+            }
+        }
+        Err(error) => format!("{error:#}"),
+    };
+    Err(DockerEngineUnresponsive(engine_unresponsive_message(timeout, &detail)).into())
+}
+
+/// 解析镜像 ID（`sha256:...`）——内容寻址，镜像重建就变。
+///
+/// 创建 / 复用判定前读一次即可（每次创建一次，不是每次工具调用）。复用
+/// [`run_docker_cmd`] 的超时与杀进程逻辑，不另起一套进程管理。
+///
+/// 取不到就返回 `None`（镜像还没构建、inspect 失败、创建预算已耗尽）：
+/// 指纹回落镜像名字，创建流程**不**因此报错——后续 `docker run` 会给出
+/// 「镜像不存在」这类明确错误，比在这里吞掉更好定位。
+fn resolve_image_id(program: &str, image: &str, timeout: Duration) -> Option<String> {
+    if timeout.is_zero() {
+        log::info!("docker: 创建预算已耗尽，跳过镜像 ID 解析；指纹回落镜像名 {image}");
+        return None;
+    }
+    let args = ["image", "inspect", "--format", "{{.Id}}", image];
+    match run_docker_cmd(program, &args, timeout) {
+        Ok(out) if out.status.success() => {
+            let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if id.is_empty() {
+                log::info!("docker: 镜像 {image} 的 ID 为空；指纹回落镜像名");
+                None
+            } else {
+                log::info!("docker: 镜像 {image} → id {id}（参与容器指纹）");
+                Some(id)
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            log::info!(
+                "docker: 解析镜像 {image} 的 ID 失败（退出码 {:?}：{stderr}）；指纹回落镜像名",
+                out.status.code()
+            );
+            None
+        }
+        Err(error) => {
+            log::info!("docker: 解析镜像 {image} 的 ID 出错（{error:#}）；指纹回落镜像名");
+            None
+        }
+    }
+}
+
+/// `create` 内的一条生命周期命令：受总预算约束；超时一律报「容器创建超时」。
+fn lifecycle_step(
+    container: &str,
+    budget: &CreateBudget,
+    args: &[&str],
+) -> Result<std::process::Output> {
+    let slice = budget.slice(DOCKER_LIFECYCLE_TIMEOUT);
+    if slice.is_zero() {
+        return Err(DockerTimeout(create_timeout_message(container)).into());
+    }
+    run_docker_cmd(&budget.program, args, slice).map_err(|err| {
+        if err.downcast_ref::<DockerTimeout>().is_some() {
+            DockerTimeout(create_timeout_message(container)).into()
+        } else {
+            err
+        }
+    })
+}
+
+/// 指纹标签值 → 指纹（`<no value>` / 空 = 旧容器没打标签）。
+fn fingerprint_of(out: &std::process::Output) -> Option<String> {
+    if !out.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if value.is_empty() || value == "<no value>" {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn vnc_password_of(out: &std::process::Output) -> Option<String> {
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("POINTER_VNC_PASSWORD="))
+        .map(str::to_string)
+}
+
+/// Docker 控制面状态（容器名 / 档位 / VNC）。
+#[derive(Clone)]
+pub struct DockerControl {
+    container: String,
+    tier: super::provider::Tier,
+    vnc_password: Option<String>,
+}
+
+impl std::fmt::Debug for DockerControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DockerControl")
+            .field("container", &self.container)
+            .field("tier", &self.tier)
+            .finish()
+    }
+}
+
+impl SandboxControl for DockerControl {
+    fn destroy(&self) -> Result<()> {
+        let _ = docker_lifecycle(&["rm", "-f", self.container.as_str()]);
+        Ok(())
+    }
+
+    fn desktop_endpoint(&self) -> Option<DesktopEndpoint> {
+        self.desktop_endpoint_with(|port| published_port_for(&self.container, port))
+    }
+}
+
+impl DockerControl {
+    /// 端点拼装与端口查询分开：测试可以喂假端口表，不必真跑 `docker port`。
+    fn desktop_endpoint_with(
+        &self,
+        published: impl Fn(&str) -> Option<u16>,
+    ) -> Option<DesktopEndpoint> {
+        if self.tier != super::provider::Tier::Desktop {
+            return None;
+        }
+        // 5900 是桌面的存在条件；6080 缺了只说明镜像旧，降级成 None。
+        let port = published("5900/tcp")?;
+        Some(DesktopEndpoint {
+            vnc_url: format!("vnc://127.0.0.1:{port}"),
+            ws_url: published("6080/tcp").map(|p| format!("ws://127.0.0.1:{p}/websockify")),
+            password: self.vnc_password.clone(),
+        })
+    }
+}
+
+/// 本地 Docker 后端 = Docker 控制面 + 共享 envd 数据面。
+pub type DockerEnv = EnvdBackedEnv<DockerControl>;
+
+impl DockerEnv {
+    #[cfg(test)]
+    pub(crate) fn fake_for_tests(container: &str) -> Self {
+        EnvdBackedEnv::new(
+            DockerControl {
+                container: container.to_string(),
+                tier: super::provider::Tier::Desktop,
+                vnc_password: None,
+            },
+            stub_dataplane(EnvKind::Desktop, Capabilities::desktop()),
+        )
+    }
+
+    pub fn attach(spec: DockerSpec) -> Result<Option<Self>> {
+        if spec.tier != super::provider::Tier::Desktop {
+            return Ok(None);
+        }
+        let container = spec.container.clone();
+        if !Self::container_running(&container) {
+            return Ok(None);
+        }
+        // 镜像 ID 是内容寻址：重建镜像后 ID 变 → 指纹变 → 认不回旧容器。
+        // 取不到（镜像被删 / inspect 失败）回落镜像名，交给创建路径处理。
+        let image_id = resolve_image_id("docker", &spec.image, DOCKER_LIFECYCLE_TIMEOUT);
+        let fingerprint = spec.fingerprint(image_id.as_deref());
+        if Self::container_fingerprint(&container).as_deref() != Some(fingerprint.as_str()) {
+            return Ok(None);
+        }
+        let workspace_host = spec
+            .mounts
+            .iter()
+            .find(|m| m.guest == Path::new(crate::env::mounts::GUEST_DATA))
+            .map(|m| m.host.clone())
+            .ok_or_else(|| anyhow!("docker: 挂载计划里没有 /data 对应的宿主目录"))?;
+        log::info!(
+            "docker: attach container={} host data={}",
+            container,
+            workspace_host.display()
+        );
+        let dataplane = connect_dataplane(&container, &spec, DOCKER_LIFECYCLE_TIMEOUT)?;
+        Ok(Some(EnvdBackedEnv::new(
+            DockerControl {
+                vnc_password: Self::container_vnc_password(&container),
+                container,
+                tier: spec.tier,
+            },
+            dataplane,
+        )))
+    }
+
+    pub(crate) fn with_workdir(&self, workdir: PathBuf) -> Self {
+        self.with_dataplane(self.dataplane().with_workspace_root(workdir))
+    }
+
+    /// 建容器（或复用规格一致的现有容器）。
+    ///
+    /// 入口先做一次引擎探活（[`DOCKER_ENGINE_PROBE_TIMEOUT`]）：引擎假活时立刻失败，
+    /// 不让用户白等整个 [`DOCKER_CREATE_DEADLINE`]。
+    ///
+    /// 整段创建受 [`DOCKER_CREATE_DEADLINE`] 约束：引擎无响应时不会一条命令一条命令地
+    /// 各等 30s，而是在总预算耗尽时立刻失败，并把半成品容器丢掉。
+    pub fn create(spec: DockerSpec) -> Result<Self> {
+        Self::create_using(spec, CreateBudget::new(DOCKER_CREATE_DEADLINE))
+    }
+
+    /// 与 [`Self::create`] 同一路径，只是预算由调用方给（测试注入替身 docker 用）。
+    fn create_using(spec: DockerSpec, budget: CreateBudget) -> Result<Self> {
+        let container = spec.container.clone();
+        // 先探引擎：假活时第一条控制面命令就会吃光总预算，用户干等 30 秒才看到
+        // 「容器创建超时」。探不通直接返回（此时还没建任何东西，不需要清理）。
+        probe_engine(&budget.program, DOCKER_ENGINE_PROBE_TIMEOUT)?;
+        let created = Self::create_within(spec, &budget);
+        if let Err(err) = &created {
+            if err.downcast_ref::<DockerTimeout>().is_some() {
+                Self::discard_partial_container(&container, &budget);
+            }
+        }
+        created
+    }
+
+    /// 创建超时后的收尾：半成品容器不能留着。
+    ///
+    /// 清理只拿总预算里**预留**的那点时间——否则又会 `rm` 等 30s，总时长翻倍。
+    fn discard_partial_container(container: &str, budget: &CreateBudget) {
+        let slice = budget.cleanup_slice();
+        if slice.is_zero() {
+            log::warn!("docker: 创建超时后已无预算，跳过清理容器 {container}");
+            return;
+        }
+        log::warn!("docker: 创建超时，清理半成品容器 {container}（预算 {slice:?}）");
+        let _ = run_docker_cmd(&budget.program, &["rm", "-f", container], slice);
+    }
+
+    /// `create` 的本体：所有控制面命令共享 `budget`，任一条吃光预算即报「容器创建超时」。
+    fn create_within(spec: DockerSpec, budget: &CreateBudget) -> Result<Self> {
+        let workspace_host = spec
+            .mounts
+            .iter()
+            .find(|m| m.guest == Path::new(crate::env::mounts::GUEST_DATA))
+            .map(|m| m.host.clone())
+            .ok_or_else(|| anyhow!("docker: 挂载计划里没有 /data 对应的宿主目录"))?;
+        log::info!(
+            "docker: create container={} host data={}",
+            spec.container,
+            workspace_host.display()
+        );
+
+        // 创建 / 复用判定前读一次镜像 ID（内容寻址：重建镜像 → ID 变 → 指纹变
+        // → 复用判定失败 → `rm -f` 旧容器 + 用新镜像重建）。
+        // 拿不到就回落镜像名，不在这里报错——`docker run` 会给出明确错误。
+        let image_id = resolve_image_id(
+            &budget.program,
+            &spec.image,
+            budget.slice(DOCKER_LIFECYCLE_TIMEOUT),
+        );
+        let fingerprint = spec.fingerprint(image_id.as_deref());
+        let container = spec.container.as_str();
+        let reusable = Self::container_running_within(container, budget)?
+            && Self::container_fingerprint_within(container, budget)?.as_deref()
+                == Some(fingerprint.as_str());
+
+        let vnc_password = if spec.tier == super::provider::Tier::Desktop {
+            if reusable {
+                Self::container_vnc_password_within(container, budget)?
+            } else {
+                spec.vnc_password
+                    .clone()
+                    .or_else(|| Some(DockerSpec::random_vnc_password()))
+            }
+        } else {
+            None
+        };
+
+        if !reusable {
+            let envd_host = resolve_envd_host_binary()?;
+            let _ = lifecycle_step(container, budget, &["rm", "-f", container]);
+
+            // 宿主界面语言只在这里读一次：注入后容器就固定了，重建才变。
+            let ui_locale = crate::ui_locale::host_ui_locale();
+            if let Some(locale) = &ui_locale {
+                log::info!("docker: container ui locale={}", locale.bcp47());
+            }
+
+            let mut args = run_args(
+                &spec,
+                &fingerprint,
+                vnc_password.as_deref(),
+                true,
+                &envd_host,
+                ui_locale.as_ref(),
+            );
+            let mut out = lifecycle_step(container, budget, &as_arg_refs(&args))?;
+
+            if !out.status.success() && spec.disk_mb.is_some() {
+                let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+                if stderr.contains("storage-opt") || stderr.contains("storage option") {
+                    log::warn!(
+                        "docker: 当前平台不支持 --storage-opt size（磁盘限制不生效），已按不限磁盘创建容器"
+                    );
+                    let _ = lifecycle_step(container, budget, &["rm", "-f", container]);
+                    args = run_args(
+                        &spec,
+                        &fingerprint,
+                        vnc_password.as_deref(),
+                        false,
+                        &envd_host,
+                        ui_locale.as_ref(),
+                    );
+                    out = lifecycle_step(container, budget, &as_arg_refs(&args))?;
+                }
+            }
+
+            if !out.status.success() {
+                bail!(
+                    "docker run 失败: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+        }
+
+        // 端口查询也算创建的一部分：引擎 wedged 时 `docker port` 同样会挂住。
+        let port_timeout = budget.slice(DOCKER_LIFECYCLE_TIMEOUT);
+        if port_timeout.is_zero() {
+            return Err(DockerTimeout(create_timeout_message(container)).into());
+        }
+        let dataplane = connect_dataplane(&spec.container, &spec, port_timeout)?;
+        let env = EnvdBackedEnv::new(
+            DockerControl {
+                container: spec.container,
+                tier: spec.tier,
+                vnc_password,
+            },
+            dataplane,
+        );
+        if env.control().tier == super::provider::Tier::Desktop {
+            env.wait_until_desktop_ready()?;
+        }
+        Ok(env)
+    }
+
+    fn published_port(&self, container_port: &str) -> Option<u16> {
+        published_port_for(&self.control().container, container_port)
+    }
+
+    pub fn vnc_endpoint(&self) -> Option<String> {
+        let port = self.published_port("5900/tcp")?;
+        Some(format!("vnc://127.0.0.1:{port}"))
+    }
+
+    pub fn ws_endpoint(&self) -> Option<String> {
+        let port = self.published_port("6080/tcp")?;
+        Some(format!("ws://127.0.0.1:{port}/websockify"))
+    }
+
+    fn wait_until_desktop_ready(&self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = self.dataplane().exec(
+                &["xdpyinfo".into()],
+                ExecOptions::new()
+                    .with_cwd("/")
+                    .with_timeout(Duration::from_secs(3)),
+            );
+            if matches!(out, Ok(o) if o.success()) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "docker: 容器 {} 的 Xvfb 10 秒内没起来（DISPLAY=:99 不可用）",
+                    self.control().container
+                );
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    pub fn container_name(&self) -> &str {
+        &self.control().container
+    }
+
+
+
+    pub fn cleanup_orphans() {
+        let out = docker_lifecycle(&[
+            "ps",
+            "-a",
+            "--filter",
+            "name=pointer-sbx-",
+            "--filter",
+            "status=exited",
+            "--format",
+            "{{.Names}}",
+        ]);
+        let Ok(out) = out else { return };
+        if !out.status.success() {
+            return;
+        }
+        for name in String::from_utf8_lossy(&out.stdout).lines() {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            log::info!("docker: 清理残留沙箱容器 {name}");
+            let _ = docker_lifecycle(&["rm", "-f", name]);
+        }
+    }
+
+    fn container_fingerprint(name: &str) -> Option<String> {
+        docker_lifecycle(&[
+            "inspect",
+            "-f",
+            "{{index .Config.Labels \"pointer.spec\"}}",
+            name,
+        ])
+        .ok()
+        .as_ref()
+        .and_then(fingerprint_of)
+    }
+
+    /// 预算版：超时以 [`DockerTimeout`] 冒泡，`create` 会翻成「容器创建超时」。
+    fn container_fingerprint_within(name: &str, budget: &CreateBudget) -> Result<Option<String>> {
+        let out = lifecycle_step(
+            name,
+            budget,
+            &[
+                "inspect",
+                "-f",
+                "{{index .Config.Labels \"pointer.spec\"}}",
+                name,
+            ],
+        )?;
+        Ok(fingerprint_of(&out))
+    }
+
+    pub fn exists(container: &str) -> bool {
+        matches!(
+            docker_lifecycle(&["inspect", "-f", "{{.Id}}", container]),
+            Ok(o) if o.status.success()
+        )
+    }
+
+    fn container_running(name: &str) -> bool {
+        let out = docker_lifecycle(&["inspect", "-f", "{{.State.Running}}", name]);
+        matches!(out, Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+    }
+
+    fn container_running_within(name: &str, budget: &CreateBudget) -> Result<bool> {
+        let out = lifecycle_step(name, budget, &["inspect", "-f", "{{.State.Running}}", name])?;
+        Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
+    }
+
+    fn container_vnc_password(name: &str) -> Option<String> {
+        docker_lifecycle(&[
+            "inspect",
+            "-f",
+            "{{range .Config.Env}}{{println .}}{{end}}",
+            name,
+        ])
+        .ok()
+        .as_ref()
+        .and_then(vnc_password_of)
+    }
+
+    fn container_vnc_password_within(name: &str, budget: &CreateBudget) -> Result<Option<String>> {
+        let out = lifecycle_step(
+            name,
+            budget,
+            &[
+                "inspect",
+                "-f",
+                "{{range .Config.Env}}{{println .}}{{end}}",
+                name,
+            ],
+        )?;
+        Ok(vnc_password_of(&out))
+    }
+}
+
+
+/// 宿主上的 envd 二进制：优先 `POINTER_ENVD_BINARY`，否则在 cwd / 可执行文件旁 /
+/// 仓库根附近找 `.dev-sandbox/envd-bin/envd-linux-*`（与 `dev-sandbox.sh` 产物一致）。
+fn resolve_envd_host_binary() -> Result<PathBuf> {
+    if let Ok(raw) = std::env::var("POINTER_ENVD_BINARY") {
+        let path = PathBuf::from(raw.trim());
+        if path.is_file() {
+            log::info!("docker: envd binary from POINTER_ENVD_BINARY={}", path.display());
+            return Ok(path);
+        }
+        bail!("POINTER_ENVD_BINARY 不是可读文件: {}", path.display());
+    }
+    let name = envd_binary_name()?;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            roots.push(dir.to_path_buf());
+        }
+    }
+    // cargo 开发态：crates/pointer-core → 仓库根。
+    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+
+    for root in roots {
+        let mut dir = root;
+        for _ in 0..10 {
+            let candidate = dir.join(".dev-sandbox/envd-bin").join(name);
+            if candidate.is_file() {
+                log::info!("docker: envd binary={}", candidate.display());
+                return Ok(candidate.canonicalize().unwrap_or(candidate));
+            }
+            let alt = dir.join("envd-bin").join(name);
+            if alt.is_file() {
+                log::info!("docker: envd binary={}", alt.display());
+                return Ok(alt.canonicalize().unwrap_or(alt));
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+    }
+    bail!(
+        "找不到 envd 二进制（需要 {name}）。设置 POINTER_ENVD_BINARY，\
+         或先执行 scripts/dev-sandbox.sh up 提取到 .dev-sandbox/envd-bin/"
+    )
+}
+
+fn envd_binary_name() -> Result<&'static str> {
+    match std::env::consts::ARCH {
+        "aarch64" => Ok("envd-linux-arm64"),
+        "x86_64" => Ok("envd-linux-amd64"),
+        other => bail!("不支持的宿主架构，无法选择 envd 二进制: {other}"),
+    }
+}
+
+fn published_port_for(container: &str, container_port: &str) -> Option<u16> {
+    published_port_within(container, container_port, DOCKER_LIFECYCLE_TIMEOUT)
+        .ok()
+        .flatten()
+}
+
+/// `Ok(None)` = 容器在但没映射这个端口；`Err` = 命令本身跑不起来 / 超时。
+fn published_port_within(
+    container: &str,
+    container_port: &str,
+    timeout: Duration,
+) -> Result<Option<u16>> {
+    let out = run_docker_cmd("docker", &["port", container, container_port], timeout)?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text
+        .lines()
+        .next()
+        .and_then(|line| line.trim().rsplit(':').next())
+        .and_then(|port| port.trim().parse().ok()))
+}
+
+
+fn tier_kind(tier: super::provider::Tier) -> EnvKind {
+    match tier {
+        super::provider::Tier::Local => EnvKind::Local,
+        super::provider::Tier::Headless => EnvKind::Headless,
+        super::provider::Tier::Desktop => EnvKind::Desktop,
+    }
+}
+
+/// 容器内命令的默认环境。
+///
+/// envd 以 root 启动，子进程沿用它的 `HOME=/root`，但命令实际以 `pointer`
+/// 身份执行（文件属主是 pointer）。不显式给 HOME，`~` 就指向 /root，
+/// 用户级缓存（npm / pip / git config）全会写到容器层，重建即丢。
+fn base_default_env(tier: super::provider::Tier) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), crate::env::mounts::GUEST_HOME.to_string());
+    env.insert("USER".to_string(), "pointer".to_string());
+    env.insert("LOGNAME".to_string(), "pointer".to_string());
+    if tier == super::provider::Tier::Desktop {
+        env.insert("DISPLAY".to_string(), ":99".to_string());
+    }
+    env
+}
+
+#[cfg(test)]
+fn stub_dataplane(kind: EnvKind, capabilities: Capabilities) -> EnvdEnv {
+    EnvdEnv::stub_for_tests(EnvdEnvSpec {
+        envd_url: "http://127.0.0.1:9".into(),
+        // 假容器约定 workspace 根为 `/data/workspaces`（见 prompt_workspace_root 测试）。
+        workspace_root: PathBuf::from(crate::env::mounts::GUEST_WORKSPACES_ROOT),
+        skills_root: PathBuf::from("/home/pointer/.pointer/skills"),
+        home_root: PathBuf::from(crate::env::mounts::GUEST_HOME),
+        data_root: PathBuf::from(crate::env::mounts::GUEST_DATA),
+        path_map: PathMap::new(Vec::new()),
+        kind,
+        capabilities,
+        enforce_guest_map: true,
+        // 镜像固定为 Linux 沙箱，不必再探一次。
+        guest_os_hint: Some("Linux"),
+        default_env: BTreeMap::new(),
+    })
+}
+
+fn connect_dataplane(
+    container: &str,
+    spec: &DockerSpec,
+    port_timeout: Duration,
+) -> Result<EnvdEnv> {
+    let container = container.to_string();
+    let workdir = spec.workdir.clone();
+    let mounts = spec.mounts.clone();
+    let tier = spec.tier;
+    super::run_blocking(move || {
+        let port = published_port_within(&container, &format!("{ENVD_PORT}/tcp"), port_timeout)?
+            .ok_or_else(|| {
+            anyhow!(
+                "docker: 容器 {container} 未映射 envd 端口 {ENVD_PORT}（规格过旧？会在下次 create 重建）"
+            )
+        })?;
+        let url = format!("http://127.0.0.1:{port}");
+        log::info!("docker: connecting envd dataplane container={container} url={url}");
+        let default_env = base_default_env(tier);
+        let kind = tier_kind(tier);
+        let capabilities = match tier {
+            super::provider::Tier::Desktop => Capabilities::desktop(),
+            _ => Capabilities::headless(),
+        };
+        EnvdEnv::connect(EnvdEnvSpec {
+            envd_url: url,
+            workspace_root: workdir,
+            skills_root: PathBuf::from("/home/pointer/.pointer/skills"),
+            home_root: PathBuf::from(crate::env::mounts::GUEST_HOME),
+            data_root: PathBuf::from(crate::env::mounts::GUEST_DATA),
+            path_map: PathMap::new(mounts),
+            kind,
+            capabilities,
+            enforce_guest_map: true,
+            // 镜像固定为 Linux 沙箱，不必再探一次。
+            guest_os_hint: Some("Linux"),
+            default_env,
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::Environment;
+
+    #[test]
+    fn docker_guest_os_is_the_image_constant() {
+        // Docker 镜像固定：不探测、不发起请求，直接给常量。
+        let env = stub_dataplane(EnvKind::Headless, Capabilities::headless());
+        assert_eq!(env.guest_os(), "Linux");
+    }
+
+    #[test]
+    fn container_name_is_docker_safe() {
+        let name = DockerSpec::container_name_for("9df6e0c2-f409-43b2-8e52-087c7479607d");
+        assert_eq!(name, "pointer-sbx-9df6e0c2-f409-43b2-8e52-087c7479607d");
+        let weird = DockerSpec::container_name_for("a/b:c d");
+        assert!(!weird.contains('/') && !weird.contains(':') && !weird.contains(' '));
+    }
+
+    #[test]
+    fn spec_fingerprint_covers_resource_limits() {
+        let base = DockerSpec {
+            container: "c1".into(),
+            image: "img".into(),
+            mounts: Vec::new(),
+            workdir: crate::env::mounts::GUEST_WORKSPACES_ROOT.into(),
+            tier: crate::env::provider::Tier::Headless,
+            cpus: Some(2.0),
+            memory_mb: Some(4096),
+            disk_mb: Some(10240),
+            vnc_password: None,
+        };
+        let mut tighter = base.clone();
+        tighter.memory_mb = Some(1024);
+        assert_ne!(base.fingerprint(None), tighter.fingerprint(None));
+    }
+
+    /// 核心回归：镜像**名字**不变、内容重建（ID 变）→ 指纹必须变。
+    ///
+    /// 事故现场：改了 `docker/` 下的文件、重建 `pointer-sandbox-desktop:latest`
+    /// 之后，指纹只 hash 名字所以没变 → 旧容器被复用 → 用户看到的还是旧桌面。
+    #[test]
+    fn image_id_changes_fingerprint_even_when_name_is_unchanged() {
+        let spec = spec_for_args();
+        let old = spec.fingerprint(Some("sha256:1111111111111111111111111111111111111111"));
+        let rebuilt = spec.fingerprint(Some("sha256:2222222222222222222222222222222222222222"));
+        assert_ne!(old, rebuilt, "同名字不同镜像 ID 必须算出不同指纹");
+        assert_eq!(spec.image, spec_for_args().image, "前提：镜像名没变");
+    }
+
+    /// 同一镜像 ID 多次计算稳定（容器复用判定不能抖）。
+    #[test]
+    fn fingerprint_is_stable_for_the_same_image_id() {
+        let spec = spec_for_args();
+        let id = Some("sha256:3333333333333333333333333333333333333333");
+        assert_eq!(spec.fingerprint(id), spec.fingerprint(id));
+        assert_eq!(spec.fingerprint(id), spec_for_args().fingerprint(id));
+    }
+
+    /// ID 拿不到（镜像还没构建 / inspect 失败）回落镜像名：不 panic，且与
+    /// 「有 ID」的指纹不同（不会误判成同一份内容）。
+    #[test]
+    fn fingerprint_falls_back_to_image_name_without_id() {
+        let spec = spec_for_args();
+        let by_name = spec.fingerprint(None);
+        assert_eq!(by_name, spec.fingerprint(None), "回落路径也必须稳定");
+        assert_eq!(by_name, spec.fingerprint(Some("   ")), "空 ID 视同拿不到");
+        assert_ne!(
+            by_name,
+            spec.fingerprint(Some("sha256:4444444444444444444444444444444444444444")),
+            "名字回落的指纹不能和有 ID 的指纹撞车"
+        );
+
+        // 回落时镜像名照旧参与哈希：换镜像名仍然要重建。
+        let mut other = spec.clone();
+        other.image = "pointer-sandbox-other:latest".into();
+        assert_ne!(by_name, other.fingerprint(None));
+    }
+
+    /// `docker image inspect --format {{.Id}}` 的输出带换行：解析要 trim。
+    #[test]
+    #[cfg(unix)]
+    fn resolve_image_id_trims_inspect_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker_script(dir.path(), "echo 'sha256:abc123'");
+        let id = resolve_image_id(
+            docker.to_str().unwrap(),
+            "pointer-sandbox-headless:latest",
+            DOCKER_LIFECYCLE_TIMEOUT,
+        );
+        assert_eq!(id.as_deref(), Some("sha256:abc123"));
+    }
+
+    /// inspect 失败（镜像还没构建）→ `None`，不 panic、不冒错：创建流程继续，
+    /// 由后续 `docker run` 报「镜像不存在」。
+    #[test]
+    #[cfg(unix)]
+    fn resolve_image_id_returns_none_when_inspect_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker_script(
+            dir.path(),
+            "echo 'Error: No such image: pointer-sandbox-headless:latest' >&2\\nexit 1",
+        );
+        assert!(
+            resolve_image_id(
+                docker.to_str().unwrap(),
+                "pointer-sandbox-headless:latest",
+                DOCKER_LIFECYCLE_TIMEOUT,
+            )
+            .is_none(),
+            "inspect 失败必须回落（None），不能 panic 也不能冒错"
+        );
+
+        // 输出为空同样回落。
+        let dir = tempfile::tempdir().unwrap();
+        let empty = fake_docker_script(dir.path(), "exit 0");
+        assert!(resolve_image_id(
+            empty.to_str().unwrap(),
+            "pointer-sandbox-headless:latest",
+            DOCKER_LIFECYCLE_TIMEOUT,
+        )
+        .is_none());
+    }
+
+    /// 预算耗尽时不去 inspect（免得再等一次超时），直接回落镜像名。
+    #[test]
+    #[cfg(unix)]
+    fn resolve_image_id_skips_inspect_when_budget_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let docker = fake_docker_script(
+            dir.path(),
+            &format!("echo \"$@\" >> '{}'\\nprintf 'sha256:never\\\\n'", calls.display()),
+        );
+        assert!(resolve_image_id(docker.to_str().unwrap(), "img:latest", Duration::ZERO).is_none());
+        assert!(
+            !calls.exists(),
+            "预算为 0 时不该真的跑 docker image inspect"
+        );
+    }
+
+    #[test]
+    fn capabilities_follow_tier() {
+        let headless = EnvdBackedEnv::new(
+            DockerControl {
+                container: "c".into(),
+                tier: super::super::provider::Tier::Headless,
+                vnc_password: None,
+            },
+            stub_dataplane(EnvKind::Headless, Capabilities::headless()),
+        );
+        assert_eq!(headless.kind(), EnvKind::Headless);
+        assert!(!headless.capabilities().desktop);
+        assert!(!headless.capabilities().snapshot);
+
+        let container = EnvdBackedEnv::new(
+            DockerControl {
+                container: "c".into(),
+                tier: super::super::provider::Tier::Desktop,
+                vnc_password: None,
+            },
+            stub_dataplane(EnvKind::Desktop, Capabilities::desktop()),
+        );
+        assert_eq!(container.kind(), EnvKind::Desktop);
+        assert!(container.capabilities().desktop);
+        // snapshot 位以 Capabilities::desktop() 为准
+        assert_eq!(
+            container.capabilities().snapshot,
+            Capabilities::desktop().snapshot
+        );
+        assert_eq!(
+            DockerSpec::default().tier,
+            super::super::provider::Tier::Headless
+        );
+    }
+
+    #[test]
+    fn vnc_password_is_random_and_unambiguous() {
+        let a = DockerSpec::random_vnc_password();
+        let b = DockerSpec::random_vnc_password();
+        assert_eq!(a.len(), 8);
+        assert_ne!(a, b);
+        for ch in a.chars() {
+            assert!(!matches!(ch, '0' | 'O' | '1' | 'l' | 'i'));
+            assert!(ch.is_ascii_alphanumeric());
+        }
+    }
+
+    fn spec_for_args() -> DockerSpec {
+        DockerSpec {
+            container: "pointer-args".into(),
+            image: "pointer-sandbox-headless:latest".into(),
+            mounts: vec![super::super::pathmap::Mount::new(
+                "/host/data",
+                crate::env::mounts::GUEST_DATA,
+                false,
+            )],
+            workdir: crate::env::mounts::GUEST_WORKSPACES_ROOT.into(),
+            tier: super::super::provider::Tier::Headless,
+            cpus: Some(2.0),
+            memory_mb: Some(2048),
+            disk_mb: Some(8192),
+            vnc_password: None,
+        }
+    }
+
+    #[test]
+    fn run_args_carry_limits_and_mounts() {
+        let spec = spec_for_args();
+        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
+        let args = run_args(&spec, "abc123", None, true, &envd, None).join(" ");
+        assert!(args.contains("-v /host/data:/data"), "{args}");
+        assert!(args.contains("--cpus 2"), "{args}");
+        assert!(args.contains("--memory 2048m"), "{args}");
+        assert!(args.contains("--storage-opt size=8192m"), "{args}");
+        assert!(args.contains("--label pointer.spec=abc123"), "{args}");
+        assert!(
+            args.contains(&format!("-v {}:{GUEST_ENVD_BIN}:ro", envd.display())),
+            "{args}"
+        );
+        assert!(args.contains(&format!("-p 127.0.0.1::{ENVD_PORT}")), "{args}");
+        assert!(
+            args.contains(&format!("sudo -n {GUEST_ENVD_BIN} -isnotfc")),
+            "{args}"
+        );
+        assert!(args.contains("exec sleep infinity"), "{args}");
+    }
+
+    #[test]
+    fn disk_limit_can_be_dropped_for_unsupported_platforms() {
+        let spec = spec_for_args();
+        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
+        let args = run_args(&spec, "abc123", None, false, &envd, None).join(" ");
+        assert!(!args.contains("--storage-opt"), "{args}");
+        assert!(args.contains("--memory 2048m"), "{args}");
+    }
+
+    #[test]
+    fn desktop_tier_publishes_vnc_with_password() {
+        let mut spec = spec_for_args();
+        spec.tier = super::super::provider::Tier::Desktop;
+        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
+        let args = run_args(&spec, "h", Some("abcd2345"), true, &envd, None).join(" ");
+        assert!(args.contains("-p 127.0.0.1::5900"), "{args}");
+        assert!(args.contains("-p 127.0.0.1::6080"), "{args}");
+        assert!(args.contains("-e POINTER_VNC_PASSWORD=abcd2345"), "{args}");
+    }
+
+    /// CDP 不发布到宿主：新版 Chrome 只绑容器内 `127.0.0.1`，映射出去也连不上，
+    /// 白占一个端口还容易让人以为宿主能直连浏览器。
+    #[test]
+    fn desktop_tier_does_not_publish_cdp() {
+        let mut spec = spec_for_args();
+        spec.tier = super::super::provider::Tier::Desktop;
+        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
+        let args = run_args(&spec, "h", None, true, &envd, None).join(" ");
+        assert!(!args.contains("9222"), "{args}");
+        assert!(!args.contains("0.0.0.0:9222"), "{args}");
+
+        // 无桌面档位没有浏览器，同样不该出现 9222。
+        let headless = run_args(&spec_for_args(), "h", None, true, &envd, None).join(" ");
+        assert!(!headless.contains("9222"), "{headless}");
+    }
+
+    /// 宿主界面语言注入：容器里 Chrome 的 `--lang` 读 `POINTER_UI_LANG`，
+    /// 命令行工具读 `LANG` / `LC_ALL`。
+    #[test]
+    fn run_args_inject_host_ui_locale() {
+        let spec = spec_for_args();
+        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
+        let locale = crate::ui_locale::UiLocale::parse("zh_CN.UTF-8").expect("zh_CN");
+        let args = run_args(&spec, "abc123", None, true, &envd, Some(&locale)).join(" ");
+        assert!(args.contains("-e LANG=zh_CN.UTF-8"), "{args}");
+        assert!(args.contains("-e LC_ALL=zh_CN.UTF-8"), "{args}");
+        assert!(args.contains("-e LANGUAGE=zh_CN"), "{args}");
+        assert!(args.contains("-e POINTER_UI_LANG=zh-CN"), "{args}");
+    }
+
+    /// 解析不出宿主语言时一个变量都不注入：硬塞 en-US 会把中文宿主变成英文。
+    #[test]
+    fn run_args_skip_locale_env_when_unknown() {
+        let spec = spec_for_args();
+        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
+        let args = run_args(&spec, "abc123", None, true, &envd, None).join(" ");
+        assert!(!args.contains("POINTER_UI_LANG"), "{args}");
+        assert!(!args.contains("-e LANG="), "{args}");
+    }
+
+    /// 桌面端点由 5900 / 6080 的宿主随机端口拼出来。
+    /// 命令以 pointer 身份跑，`HOME` 必须是它的 home，不能是 envd 的 /root。
+    #[test]
+    fn base_default_env_points_home_at_the_sandbox_user() {
+        let desktop = base_default_env(super::super::provider::Tier::Desktop);
+        assert_eq!(desktop.get("HOME").map(String::as_str), Some("/home/pointer"));
+        assert_eq!(desktop.get("USER").map(String::as_str), Some("pointer"));
+        assert_eq!(desktop.get("DISPLAY").map(String::as_str), Some(":99"));
+
+        let headless = base_default_env(super::super::provider::Tier::Headless);
+        assert_eq!(headless.get("HOME").map(String::as_str), Some("/home/pointer"));
+        assert!(headless.get("DISPLAY").is_none(), "无桌面档位不该有 DISPLAY");
+    }
+
+    #[test]
+    fn desktop_endpoint_maps_vnc_and_ws() {
+        let control = DockerControl {
+            container: "c".into(),
+            tier: super::super::provider::Tier::Desktop,
+            vnc_password: Some("abcd2345".into()),
+        };
+        let endpoint = control
+            .desktop_endpoint_with(|port| match port {
+                "5900/tcp" => Some(5901),
+                "6080/tcp" => Some(6081),
+                _ => None,
+            })
+            .expect("desktop 档位应有端点");
+        assert_eq!(endpoint.vnc_url, "vnc://127.0.0.1:5901");
+        assert_eq!(endpoint.ws_url.as_deref(), Some("ws://127.0.0.1:6081/websockify"));
+
+        // 老镜像没有 websockify：桌面仍可用，只是没有面板内通道。
+        let legacy = control
+            .desktop_endpoint_with(|port| match port {
+                "5900/tcp" => Some(5901),
+                _ => None,
+            })
+            .expect("desktop 档位应有端点");
+        assert!(legacy.ws_url.is_none());
+    }
+
+    #[test]
+    fn light_tier_has_no_desktop_endpoint() {
+        let headless = EnvdBackedEnv::new(
+            DockerControl {
+                container: "c".into(),
+                tier: super::super::provider::Tier::Headless,
+                vnc_password: Some("abcd2345".into()),
+            },
+            stub_dataplane(EnvKind::Headless, Capabilities::headless()),
+        );
+        assert!(headless.desktop_endpoint().is_none());
+    }
+
+    /// 假 docker：`exec sleep 60` 模拟引擎 wedged——子进程永远不返回，
+    /// 真 `kill` 也只有一个进程要杀（`exec` 替换掉 shell，不留孤儿）。
+    #[cfg(unix)]
+    fn fake_hung_docker(dir: &Path) -> PathBuf {
+        fake_docker_script(dir, "exec sleep 60")
+    }
+
+    #[cfg(unix)]
+    fn fake_docker_script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("docker");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// 生命周期上限就是 30s：用户拍的是「镜像预构建，拉起容器 30 秒足够」，
+    /// 不能悄悄放宽成 180s 那种。
+    #[test]
+    fn lifecycle_timeout_is_thirty_seconds() {
+        assert_eq!(DOCKER_LIFECYCLE_TIMEOUT, Duration::from_secs(30));
+    }
+
+    /// 真上限下的行为：挂死的 docker 在 30s 内被杀，错误带命令与超时值。
+    ///
+    /// 这是 run 卡在 `running` 的根因回归——之前 `Command::output()` 会永久阻塞。
+    ///
+    /// 真 30s 的杀进程路径由 [`create_fails_within_deadline_when_engine_hangs`] 覆盖
+    /// （跑的就是真实常量），这里用小超时跑同一条代码路径，避免全量测试再多等 30s
+    /// ——`env::local::tests::exec_*` 会被并行负载抖出假失败（既有问题）。
+    #[test]
+    #[cfg(unix)]
+    fn hung_docker_command_fails_at_lifecycle_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_hung_docker(dir.path());
+
+        let started = Instant::now();
+        let err = run_docker_cmd(
+            docker.to_str().unwrap(),
+            &["inspect", "-f", "{{.State.Running}}", "pointer-sbx-hung"],
+            Duration::from_secs(1),
+        )
+        .expect_err("挂死的 docker 必须超时失败");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "不该比上限更早返回: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "超时后必须立刻返回，实际 {elapsed:?}"
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("超时"), "{msg}");
+        assert!(msg.contains("1s"), "错误里要有超时值: {msg}");
+        assert!(
+            msg.contains("docker inspect pointer-sbx-hung"),
+            "错误里要有命令: {msg}"
+        );
+    }
+
+    /// 快测版：同一条杀进程路径，用小超时跑，避免每次 `cargo test` 都等 30s。
+    #[test]
+    #[cfg(unix)]
+    fn hung_docker_command_is_killed_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_hung_docker(dir.path());
+
+        let started = Instant::now();
+        let err = run_docker_cmd(
+            docker.to_str().unwrap(),
+            &["rm", "-f", "pointer-sbx-hung"],
+            Duration::from_millis(300),
+        )
+        .expect_err("挂死的 docker 必须超时失败");
+        assert!(started.elapsed() < Duration::from_secs(5), "{err:#}");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("300ms"), "错误里要有超时值: {msg}");
+        assert!(msg.contains("docker rm pointer-sbx-hung"), "{msg}");
+    }
+
+    /// 正常路径不受影响：命令照常返回 stdout / 退出码。
+    #[test]
+    #[cfg(unix)]
+    fn docker_command_success_still_returns_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker_script(dir.path(), "printf 'abc123\\n'");
+
+        let out = run_docker_cmd(
+            docker.to_str().unwrap(),
+            &["inspect", "-f", "{{.Id}}", "pointer-sbx-ok"],
+            DOCKER_LIFECYCLE_TIMEOUT,
+        )
+        .expect("正常命令不该失败");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "abc123");
+    }
+
+    /// `docker run` 超时要额外提示「镜像可能未预拉取」，其他命令不掺这句。
+    #[test]
+    fn timeout_message_hints_unpulled_image_only_for_run() {
+        let run = docker_timeout_message(
+            "docker",
+            &["run", "-d", "--name", "pointer-sbx-x", "img:latest"],
+            DOCKER_LIFECYCLE_TIMEOUT,
+        );
+        assert!(run.contains("docker run pointer-sbx-x"), "{run}");
+        assert!(run.contains("镜像可能未预拉取"), "{run}");
+
+        let inspect = docker_timeout_message(
+            "docker",
+            &["inspect", "-f", "{{.Id}}", "c1"],
+            DOCKER_LIFECYCLE_TIMEOUT,
+        );
+        assert!(!inspect.contains("镜像"), "{inspect}");
+        assert!(inspect.contains("docker inspect c1"), "{inspect}");
+    }
+
+    /// 错误里的命令名只留动词 + 容器名，不把 `-f` 模板整段抄进去。
+    #[test]
+    fn command_label_keeps_verb_and_target() {
+        assert_eq!(
+            docker_cmd_label("docker", &["inspect", "-f", "{{.Id}}", "pointer-sbx-a"]),
+            "docker inspect pointer-sbx-a"
+        );
+        assert_eq!(
+            docker_cmd_label(
+                "docker",
+                &[
+                    "ps",
+                    "-a",
+                    "--filter",
+                    "name=pointer-sbx-",
+                    "--format",
+                    "{{.Names}}"
+                ]
+            ),
+            "docker ps"
+        );
+        assert_eq!(
+            docker_cmd_label("docker", &["port", "c1", "5900/tcp"]),
+            "docker port 5900/tcp"
+        );
+    }
+
+    /// 单条命令拿不到满 30s：总预算里要先给清理留出时间；单条上限仍然生效。
+    #[test]
+    fn create_budget_reserves_cleanup_and_caps_slices() {
+        let budget = CreateBudget::new(DOCKER_CREATE_DEADLINE);
+        let slice = budget.slice(DOCKER_LIFECYCLE_TIMEOUT);
+        assert!(
+            slice <= DOCKER_CREATE_DEADLINE - DOCKER_CREATE_CLEANUP_GRACE,
+            "单条命令不能吃掉清理预留: {slice:?}"
+        );
+        assert!(
+            slice >= Duration::from_secs(25),
+            "预算不该被莫名其妙扣没: {slice:?}"
+        );
+        assert!(budget.cleanup_slice() <= DOCKER_CREATE_CLEANUP_GRACE);
+        // 单条上限照样生效（不能因为总预算大就把单条放宽）。
+        assert_eq!(budget.slice(Duration::from_secs(1)), Duration::from_secs(1));
+    }
+
+    /// 预算内的正常命令：照常拿到 stdout / 退出码，不因为加了 deadline 就变味。
+    #[test]
+    #[cfg(unix)]
+    fn budgeted_step_returns_output_for_fast_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker_script(dir.path(), "printf 'true\\n'");
+        let budget = CreateBudget::with_program(DOCKER_CREATE_DEADLINE, docker.to_str().unwrap());
+
+        let out = lifecycle_step(
+            "pointer-sbx-ok",
+            &budget,
+            &["inspect", "-f", "{{.State.Running}}", "pointer-sbx-ok"],
+        )
+        .expect("正常命令不该失败");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true");
+    }
+
+    /// 引擎 wedged 时，**整段创建**在总 deadline 内失败。
+    ///
+    /// 回归：只按单条命令限时的话是 `inspect` 30s → `rm` 30s → `run` 22s，82s 才落 failed。
+    /// 现在第一条命令就吃光总预算 → 立刻报「容器创建超时」，清理也只用预留的那点时间。
+    ///
+    /// 探活（`docker version`）放行，专测「探活通过后引擎在控制面命令上挂死」——
+    /// 探活本身失败的情况由 [`create_fails_fast_when_engine_is_zombie`] 覆盖。
+    #[test]
+    #[cfg(unix)]
+    fn create_fails_within_deadline_when_engine_hangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let docker = fake_docker_script(
+            dir.path(),
+            &format!(
+                "if [ \"$1\" = \"version\" ]; then printf '27.0.0\\n'; exit 0; fi\n\
+                 echo \"$@\" >> '{}'\nexec sleep 60",
+                calls.display()
+            ),
+        );
+        let mut spec = spec_for_args();
+        spec.container = "pointer-sbx-create-hung".into();
+
+        let started = Instant::now();
+        let err = DockerEnv::create_using(
+            spec,
+            CreateBudget::with_program(DOCKER_CREATE_DEADLINE, docker.to_str().unwrap()),
+        )
+        .expect_err("引擎挂死时创建必须失败");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed <= Duration::from_secs(35),
+            "整段创建必须在 35s 内失败（之前是 82s），实际 {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(25),
+            "失败得太早，不像撞上了总 deadline: {elapsed:?}"
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("容器创建超时"), "{msg}");
+        assert!(msg.contains("30s"), "错误里要有 deadline 值: {msg}");
+        assert!(msg.contains("pointer-sbx-create-hung"), "{msg}");
+
+        // 半成品容器要清理；清理自身也受预算约束，不会再多等 30s。
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            log.lines()
+                .any(|line| line.starts_with("rm -f pointer-sbx-create-hung")),
+            "创建超时后应尝试清理容器，实际调用：{log}"
+        );
+    }
+
+    /// 探活上限就是 3 秒：用户口径是「引擎假活 3 秒内报错」，不能悄悄放宽。
+    #[test]
+    fn engine_probe_timeout_is_three_seconds() {
+        assert_eq!(DOCKER_ENGINE_PROBE_TIMEOUT, Duration::from_secs(3));
+    }
+
+    /// 健康引擎：`docker version` 给出 Server 版本，探活通过。
+    #[test]
+    #[cfg(unix)]
+    fn probe_engine_passes_when_server_version_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker_script(dir.path(), "printf '27.0.0\\n'");
+
+        probe_engine(docker.to_str().unwrap(), DOCKER_ENGINE_PROBE_TIMEOUT)
+            .expect("有 Server 版本就该通过");
+    }
+
+    /// 引擎没起来（CLI 在、daemon 不在）：报错要带原始 stderr，不吞原因。
+    #[test]
+    #[cfg(unix)]
+    fn probe_engine_reports_daemon_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker_script(
+            dir.path(),
+            "echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock' >&2\nexit 1",
+        );
+
+        let err = probe_engine(docker.to_str().unwrap(), DOCKER_ENGINE_PROBE_TIMEOUT)
+            .expect_err("daemon 不在时必须失败");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Docker 引擎未响应"), "{msg}");
+        assert!(msg.contains("请确认 Docker 已启动"), "{msg}");
+        assert!(
+            msg.contains("Cannot connect to the Docker daemon"),
+            "错误里要有原始原因: {msg}"
+        );
+    }
+
+    /// 引擎假活：命令不返回，探活到上限立刻失败（小超时跑同一条代码路径）。
+    #[test]
+    #[cfg(unix)]
+    fn probe_engine_fails_fast_when_engine_hangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_hung_docker(dir.path());
+
+        let started = Instant::now();
+        let err = probe_engine(docker.to_str().unwrap(), Duration::from_millis(300))
+            .expect_err("挂死的引擎必须探活失败");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "探活超时后必须立刻返回，实际 {elapsed:?}"
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Docker 引擎未响应"), "{msg}");
+        assert!(msg.contains("300ms"), "错误里要有探活上限: {msg}");
+    }
+
+    /// 端到端回归：引擎假活时 `create` 在探活上限内失败，**不吃** 30 秒预算。
+    ///
+    /// 事故现场：引擎能连不回包，用户发一条消息干等 30 秒才看到「容器创建超时」。
+    #[test]
+    #[cfg(unix)]
+    fn create_fails_fast_when_engine_is_zombie() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let docker = fake_docker_script(
+            dir.path(),
+            &format!("echo \"$@\" >> '{}'\nexec sleep 60", calls.display()),
+        );
+        let mut spec = spec_for_args();
+        spec.container = "pointer-sbx-engine-zombie".into();
+
+        let started = Instant::now();
+        let err = DockerEnv::create_using(
+            spec,
+            CreateBudget::with_program(DOCKER_CREATE_DEADLINE, docker.to_str().unwrap()),
+        )
+        .expect_err("引擎假活时创建必须快速失败");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "不该跳过探活直接失败: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "探活必须快速失败（远小于 30s 预算），实际 {elapsed:?}"
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Docker 引擎未响应"), "{msg}");
+        assert!(msg.contains("请确认 Docker 已启动"), "{msg}");
+        assert!(msg.contains("3s"), "错误里要有探活上限: {msg}");
+        // 探活失败时还没建任何东西：不能再去 `rm -f`（那会再等一次超时）。
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            !log.lines().any(|line| line.starts_with("rm -f")),
+            "探活失败不该触发清理，实际调用：{log}"
+        );
+    }
+}

@@ -85,7 +85,7 @@ pub async fn create(
         "INSERT INTO users (id, tenant_id, username, display_name, password_hash, status, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)",
     );
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
         .bind(tenant_id)
         .bind(&username)
@@ -117,7 +117,7 @@ pub async fn find_by_username(
     let sql = store.sql(&format!(
         "SELECT {COLS} FROM users WHERE tenant_id = ? AND username = ?"
     ));
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(username.trim())
         .fetch_optional(store.pool())
@@ -130,7 +130,7 @@ pub async fn find_by_username(
 
 pub async fn get(store: &AdminStore, user_id: &str) -> Result<Option<User>> {
     let sql = store.sql(&format!("SELECT {COLS} FROM users WHERE id = ?"));
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(user_id)
         .fetch_optional(store.pool())
         .await?;
@@ -144,7 +144,7 @@ pub async fn list(store: &AdminStore, tenant_id: &str) -> Result<Vec<User>> {
     let sql = store.sql(&format!(
         "SELECT {COLS} FROM users WHERE tenant_id = ? ORDER BY username"
     ));
-    let rows = sqlx::query::<Any>(&sql)
+    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .fetch_all(store.pool())
         .await?;
@@ -173,7 +173,7 @@ pub async fn display_names_by_id(
         "SELECT id, username, display_name FROM users
           WHERE tenant_id = ? AND id IN ({placeholders})"
     ));
-    let mut query = sqlx::query::<Any>(&sql).bind(tenant_id);
+    let mut query = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).bind(tenant_id);
     for id in ids {
         query = query.bind(id);
     }
@@ -196,7 +196,7 @@ pub async fn set_status(store: &AdminStore, user_id: &str, status: &str) -> Resu
         return Err(anyhow!("unknown user status: {status}"));
     }
     let sql = store.sql("UPDATE users SET status = ? WHERE id = ?");
-    let changed = sqlx::query::<Any>(&sql)
+    let changed = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(status)
         .bind(user_id)
         .execute(store.pool())
@@ -221,7 +221,7 @@ pub async fn set_phone(
         .map(|p| p.to_string());
     if let Some(p) = &normalized {
         let sql = store.sql("SELECT id FROM users WHERE tenant_id = ? AND phone = ? AND id <> ?");
-        let taken = sqlx::query::<Any>(&sql)
+        let taken = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(tenant_id)
             .bind(p)
             .bind(user_id)
@@ -232,7 +232,7 @@ pub async fn set_phone(
         }
     }
     let sql = store.sql("UPDATE users SET phone = ? WHERE id = ?");
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(normalized)
         .bind(user_id)
         .execute(store.pool())
@@ -247,7 +247,7 @@ pub async fn reset_password(
 ) -> Result<()> {
     let password_hash = password::hash_password(plain_password)?;
     let sql = store.sql("UPDATE users SET password_hash = ? WHERE id = ?");
-    let changed = sqlx::query::<Any>(&sql)
+    let changed = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(password_hash)
         .bind(user_id)
         .execute(store.pool())
@@ -267,7 +267,7 @@ pub async fn verify_password_for(
     plain_password: &str,
 ) -> Result<bool> {
     let sql = store.sql("SELECT password_hash FROM users WHERE id = ?");
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(user_id)
         .fetch_optional(store.pool())
         .await?;
@@ -278,7 +278,7 @@ pub async fn verify_password_for(
 
 pub async fn touch_login(store: &AdminStore, user_id: &str) -> Result<()> {
     let sql = store.sql("UPDATE users SET last_login_at = ? WHERE id = ?");
-    sqlx::query::<Any>(&sql)
+    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(now_ts())
         .bind(user_id)
         .execute(store.pool())
@@ -296,7 +296,7 @@ pub async fn authenticate(
     let sql = store.sql(
         "SELECT id, password_hash, status FROM users WHERE tenant_id = ? AND username = ?",
     );
-    let row = sqlx::query::<Any>(&sql)
+    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(tenant_id)
         .bind(username.trim())
         .fetch_optional(store.pool())
@@ -380,7 +380,7 @@ mod tests {
             .await
             .expect("create");
         let sql = store.sql("SELECT password_hash FROM users WHERE id = ?");
-        let row = sqlx::query::<Any>(&sql)
+        let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&u.id)
             .fetch_one(store.pool())
             .await

@@ -355,6 +355,8 @@ fn plugin_zip(plugin_id: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn client_syncs_skills_and_plugins_from_control_plane() {
+    pointer_core::deployment_mode::init_from_env();
+
     let Some(base) = base() else {
         eprintln!("skipped: POINTER_ADMIN_E2E_BASE 未设置");
         return;
@@ -367,6 +369,8 @@ async fn client_syncs_skills_and_plugins_from_control_plane() {
     std::env::set_var("POINTER_API_BASE", &base);
     std::env::set_var("POINTER_DEPLOYMENT_MODE", "platform");
     std::env::set_var("POINTER_APP_DATA_DIR", &data_dir);
+    // 本用例没有启动引导：环境变量设好后显式定型档位。
+    pointer_core::deployment_mode::init_from_env();
 
     let admin = Admin::login(&base, "admin", &admin_password())
         .await
@@ -434,32 +438,37 @@ async fn client_syncs_skills_and_plugins_from_control_plane() {
     let auth = PlatformAuthManager::new();
     auth.set_partner_session(session);
 
-    // ---- 1. 技能下发 ----
-    let report = org_sync::sync(&auth, PackageKind::Skill)
+    // 平台包按需下发：启用集合由调用方给出（运行时来自 agentSkillOverrides /
+    // 插件注册表），这里显式给成员启用的那几项。
+    let enabled_skills = std::collections::HashSet::from([skill_slug.clone()]);
+    let enabled_plugins = std::collections::HashSet::from([auto_plugin_id.clone()]);
+
+    // ---- 1. 技能下发：只有已启用的落盘 ----
+    let report = org_sync::sync(&auth, PackageKind::Skill, &enabled_skills)
         .await
         .expect("skill sync");
     let skills_root = pointer_core::skills::external::org_skills_dir().expect("org skills dir");
     assert!(
         skills_root.join(&skill_slug).join("SKILL.md").is_file(),
-        "技能应落盘: {report:?}"
+        "已启用技能应落盘: {report:?}"
     );
 
-    // ---- 2. 插件：default_on 自动下，optional 不下 ----
-    let report = org_sync::sync(&auth, PackageKind::Plugin)
+    // ---- 2. 插件：已启用自动下，未启用不下 ----
+    let report = org_sync::sync(&auth, PackageKind::Plugin, &enabled_plugins)
         .await
         .expect("plugin sync");
     let plugins_root = org_sync::plugins_root().expect("plugins dir");
     assert!(
         plugins_root.join(&auto_plugin_id).join("pointer-plugin.toml").is_file(),
-        "default_on 插件应自动落盘: {report:?}"
+        "已启用插件应自动落盘: {report:?}"
     );
     assert!(
         !plugins_root.join(&lazy_plugin_id).exists(),
-        "optional 插件不该自动下载: {report:?}"
+        "未启用插件不该自动下载: {report:?}"
     );
     assert!(
         report.deferred.iter().any(|slug| slug == &lazy_plugin_slug),
-        "optional 插件应进 deferred: {report:?}"
+        "未启用插件应进 deferred: {report:?}"
     );
 
     // ---- 3. 按需安装 ----
@@ -471,9 +480,9 @@ async fn client_syncs_skills_and_plugins_from_control_plane() {
         "按需安装后应落盘"
     );
 
-    // ---- 4. 启用策略：改 default_on 后写进 policy ----
+    // ---- 4. 启用策略：改 default_on 后写进 policy（只是 UI 推荐标记） ----
     admin.update_activation(&skill, "default_on").await;
-    org_sync::sync(&auth, PackageKind::Skill)
+    org_sync::sync(&auth, PackageKind::Skill, &enabled_skills)
         .await
         .expect("resync");
     assert!(
@@ -484,7 +493,7 @@ async fn client_syncs_skills_and_plugins_from_control_plane() {
 
     // ---- 5. 撤销授权 → 未改动的目录被清理 ----
     admin.revoke_all(&skill).await;
-    org_sync::sync(&auth, PackageKind::Skill)
+    org_sync::sync(&auth, PackageKind::Skill, &enabled_skills)
         .await
         .expect("sync after revoke");
     assert!(
@@ -516,6 +525,8 @@ async fn client_syncs_skills_and_plugins_from_control_plane() {
 /// 目录缓存要能让 UI 列出「企业提供了什么」。
 #[tokio::test]
 async fn catalog_cache_lists_available_packages() {
+    pointer_core::deployment_mode::init_from_env();
+
     let Some(base) = base() else {
         eprintln!("skipped: POINTER_ADMIN_E2E_BASE 未设置");
         return;
@@ -531,9 +542,14 @@ async fn catalog_cache_lists_available_packages() {
     let session = member_session(&base).await;
     let auth = PlatformAuthManager::new();
     auth.set_partner_session(session);
-    org_sync::sync(&auth, PackageKind::Plugin)
-        .await
-        .expect("sync");
+    // 目录缓存与启用集合无关：未启用也要留元数据给 UI。
+    org_sync::sync(
+        &auth,
+        PackageKind::Plugin,
+        &std::collections::HashSet::new(),
+    )
+    .await
+    .expect("sync");
 
     let catalog = org_sync::read_catalog_cache(PackageKind::Plugin);
     assert!(!catalog.is_empty(), "同步后应有目录缓存");

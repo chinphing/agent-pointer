@@ -12,6 +12,7 @@ import {
   FolderOpen,
   GitBranch,
   Loader2,
+  Monitor,
   RefreshCw,
   Search,
   SquareTerminal,
@@ -24,6 +25,7 @@ import {
   getWorkspaceGitDiff,
   getWorkspaceGitStatus,
   listWorkspaceDirectory,
+  getSandboxDesktop,
   openPathWithDefaultApp,
   readWorkspaceFile,
   revealInFinder,
@@ -33,6 +35,7 @@ import type { DiffLine } from '../chat/DiffView.vue'
 import type { GitChange, WorkspaceEntry, WorkspaceFilePreview as WorkspaceFilePreviewData } from '../../lib/api'
 import { isTauriRuntime } from '../../lib/runtime'
 import { lastTurnFileChanges } from '../../lib/lastTurnFileChanges'
+import { writeClipboardText } from '../../lib/clipboardText'
 import { useChatStore } from '../../stores/chat'
 import { useConsoleStore } from '../../stores/console'
 import { useWorkspacePanelStore } from '../../stores/workspacePanel'
@@ -67,6 +70,7 @@ import WorkspaceTreeNode from './WorkspaceTreeNode.vue'
 import type { WorkspaceTreeNodeModel } from './WorkspaceTreeNode.vue'
 
 const TerminalPanel = defineAsyncComponent(() => import('./TerminalPanel.vue'))
+const SandboxDesktopPanel = defineAsyncComponent(() => import('./SandboxDesktopPanel.vue'))
 
 const props = defineProps<{
   workspaceRoot: string
@@ -106,9 +110,11 @@ type TurnDiffPreviewTab = BasePreviewTab & {
   diffLines: DiffLine[]
   diffStats: { adds: number; dels: number }
   baselineMissing: boolean
+  /** True when this turn created the file (empty baseline → content). */
+  created: boolean
 }
 type PreviewTab = FilePreviewTab | DiffPreviewTab | TurnDiffPreviewTab
-type PrimaryView = 'terminal' | 'files' | 'changes'
+type PrimaryView = 'terminal' | 'files' | 'changes' | 'desktop'
 type ContextMenuState =
   | { kind: 'tree'; node: TreeNode; left: number; top: number }
   | { kind: 'change'; change: GitChange; left: number; top: number }
@@ -227,6 +233,59 @@ let changesRefreshQueued = false
  * Load the file tree.
  * `silent` keeps the previous tree visible (stale-while-revalidate) so clicks stay snappy.
  */
+const sandboxDesktop = ref<{
+  url: string
+  wsUrl: string | null
+  password: string | null
+} | null>(null)
+const desktopAvailable = computed(() => !!sandboxDesktop.value)
+
+/**
+ * 容器是 agent 第一次跑工具时才创建的，面板打开那一刻通常还没有——所以不能只在
+ * onMounted 查一次（那样得关掉面板再打开才看得到按钮）。这里挂一个自适应轮询：
+ * 没有端点时 3 秒一次（等容器起来），有了以后 30 秒一次（发现容器被回收就撤掉按钮）。
+ */
+let desktopPollTimer: ReturnType<typeof setTimeout> | null = null
+const DESKTOP_POLL_MISSING_MS = 3000
+const DESKTOP_POLL_PRESENT_MS = 30_000
+
+function stopDesktopPoll() {
+  if (desktopPollTimer != null) {
+    clearTimeout(desktopPollTimer)
+    desktopPollTimer = null
+  }
+}
+
+/** 递归 setTimeout：每次按当前状态重新定间隔（没有 3 秒，有了 30 秒）。 */
+function scheduleDesktopPoll() {
+  stopDesktopPoll()
+  const delay = sandboxDesktop.value ? DESKTOP_POLL_PRESENT_MS : DESKTOP_POLL_MISSING_MS
+  desktopPollTimer = setTimeout(async () => {
+    desktopPollTimer = null
+    await refreshDesktopAvailability()
+    scheduleDesktopPoll()
+  }, delay)
+}
+
+async function refreshDesktopAvailability() {
+  try {
+    sandboxDesktop.value = await getSandboxDesktop(props.workspaceRoot, props.conversationId)
+  } catch {
+    sandboxDesktop.value = null
+  }
+  // 之前停在接管页但容器没了：退回终端，别留一个连不上的黑屏。
+  if (!sandboxDesktop.value && activeView.value === 'desktop') {
+    activeView.value = 'terminal'
+  }
+}
+
+/** 切到接管页；端点还没拿到就先刷新一次。 */
+async function activateDesktopView() {
+  if (!sandboxDesktop.value) await refreshDesktopAvailability()
+  if (!sandboxDesktop.value) return
+  activatePrimaryView('desktop')
+}
+
 async function loadRoot(options?: { silent?: boolean }) {
   const silent = options?.silent === true
   const seq = ++rootLoadSeq
@@ -242,7 +301,7 @@ async function loadRoot(options?: { silent?: boolean }) {
     error.value = ''
   }
   try {
-    const entries = (await listWorkspaceDirectory(workspaceRoot)).map(entry => ({ ...entry }))
+    const entries = (await listWorkspaceDirectory(workspaceRoot, undefined, props.conversationId)).map(entry => ({ ...entry }))
     if (seq !== rootLoadSeq || props.workspaceRoot !== workspaceRoot) return
     if (silent) {
       roots.value = mergeWorkspaceTreePreserveState(roots.value, entries)
@@ -251,7 +310,6 @@ async function loadRoot(options?: { silent?: boolean }) {
       // 根目录重新加载（切换工作区/首次）后重置分批渲染。
       visibleRootCount.value = ROOT_RENDER_INITIAL
     }
-    workspaceTransitioning.value = false
     refreshWarning.value = ''
   } catch (err) {
     if (seq !== rootLoadSeq || props.workspaceRoot !== workspaceRoot) return
@@ -264,7 +322,12 @@ async function loadRoot(options?: { silent?: boolean }) {
       roots.value = []
     }
   } finally {
-    if (!silent && seq === rootLoadSeq) loadingFiles.value = false
+    // Always clear transitioning for this seq — silent failures used to leave
+    // 「加载工作区…」 stuck forever (headless 500 when conversationId was missing).
+    if (seq === rootLoadSeq) {
+      workspaceTransitioning.value = false
+      if (!silent) loadingFiles.value = false
+    }
   }
 }
 
@@ -275,7 +338,7 @@ async function toggleDirectory(node: TreeNode) {
   node.loading = true
   error.value = ''
   try {
-    node.children = (await listWorkspaceDirectory(props.workspaceRoot, node.path)).map(entry => ({ ...entry }))
+    node.children = (await listWorkspaceDirectory(props.workspaceRoot, node.path, props.conversationId)).map(entry => ({ ...entry }))
   } catch (err) {
     node.expanded = false
     error.value = err instanceof Error ? err.message : String(err)
@@ -316,7 +379,7 @@ async function loadChanges(options?: { silent?: boolean }) {
     gitError.value = null
   }
   try {
-    const result = await getWorkspaceGitStatus(workspaceRoot)
+    const result = await getWorkspaceGitStatus(workspaceRoot, props.conversationId)
     if (seq !== changesLoadSeq || props.workspaceRoot !== workspaceRoot) return
     changes.value = result.changes
     gitError.value = result.error ?? null
@@ -403,7 +466,7 @@ async function loadFileTab(tabItem: FilePreviewTab) {
       tabItem.loading = false
       return
     }
-    tabItem.preview = await readWorkspaceFile(props.workspaceRoot, tabItem.path)
+    tabItem.preview = await readWorkspaceFile(props.workspaceRoot, tabItem.path, props.conversationId)
   } catch (err) {
     tabItem.preview = null
     tabItem.error = err instanceof Error ? err.message : String(err)
@@ -419,7 +482,8 @@ async function loadDiffTab(tabItem: DiffPreviewTab) {
     const result = await getWorkspaceGitDiff(
       props.workspaceRoot,
       tabItem.path,
-      tabItem.change.status
+      tabItem.change.status,
+      props.conversationId
     )
     tabItem.mode = result.mode ?? ''
     tabItem.diffLines = (result.diffLines ?? []) as DiffLine[]
@@ -452,6 +516,7 @@ async function loadTurnDiffTab(tabItem: TurnDiffPreviewTab) {
       dels: result.diffStats?.dels ?? 0
     }
     tabItem.baselineMissing = Boolean(result.baselineMissing)
+    tabItem.created = Boolean(result.created)
     if (result.baselineMissing) {
       tabItem.error = t('workspace.snapshotMissing')
     }
@@ -487,7 +552,8 @@ function openTurnDiff(conversationId: string, turnId: string, path: string) {
     turnId,
     diffLines: [],
     diffStats: { adds: 0, dels: 0 },
-    baselineMissing: false
+    baselineMissing: false,
+    created: false
   }
   previewTabs.value.push(tabItem)
   const reactiveTab = previewTabs.value[previewTabs.value.length - 1] as TurnDiffPreviewTab
@@ -558,7 +624,7 @@ async function openWorkspaceReference(path: string) {
 
   try {
     // Probe first so missing Markdown targets do not leave an empty tab.
-    const preview = await readWorkspaceFile(props.workspaceRoot, path)
+    const preview = await readWorkspaceFile(props.workspaceRoot, path, props.conversationId)
     const mediaKind = isMediaFile(path)
     const tabItem: FilePreviewTab = {
       id,
@@ -736,9 +802,14 @@ function closeContextMenu() {
 
 async function runPathAction(path: string, action: 'copy-absolute' | 'copy-relative' | 'reveal') {
   const absolutePath = workspaceAbsolutePath(props.workspaceRoot, path)
-  if (action === 'copy-absolute') await navigator.clipboard.writeText(absolutePath)
-  else if (action === 'copy-relative') await navigator.clipboard.writeText(path)
-  else await revealInFinder(absolutePath)
+  if (action === 'reveal') {
+    await revealInFinder(absolutePath)
+    return
+  }
+  // 复制失败不抛给菜单的 catch：那里显示的是工作区错误，和剪贴板无关。
+  if (!(await writeClipboardText(action === 'copy-absolute' ? absolutePath : path))) {
+    chat.showUiToast(t('common.copyFailed'), 'error')
+  }
 }
 
 async function runTreeContextAction(
@@ -813,7 +884,7 @@ async function confirmPendingDelete() {
   deletingPath.value = true
   error.value = ''
   try {
-    await deleteWorkspacePath(props.workspaceRoot, target.path)
+    await deleteWorkspacePath(props.workspaceRoot, target.path, props.conversationId)
     console.info('[WorkspacePanel] deleted workspace path', target.path)
     closeTabsForDeletedPath(target.path, target.kind)
     if (!removeNodeFromTree(roots.value, target.path)) {
@@ -924,9 +995,9 @@ async function ensureTreePathVisible(relativePath: string): Promise<TreeNode | n
     if (!node.children) {
       node.loading = true
       try {
-        node.children = (await listWorkspaceDirectory(props.workspaceRoot, node.path)).map(
-          entry => ({ ...entry })
-        )
+        node.children = (
+          await listWorkspaceDirectory(props.workspaceRoot, node.path, props.conversationId)
+        ).map(entry => ({ ...entry }))
       } catch (err) {
         node.expanded = false
         console.warn('[WorkspacePanel] expand for search failed', err)
@@ -966,7 +1037,7 @@ async function runTreeSearch(query: string) {
   }
   treeSearchLoading.value = true
   try {
-    const hits = await searchWorkspaceEntries(props.workspaceRoot, q, 80)
+    const hits = await searchWorkspaceEntries(props.workspaceRoot, q, 80, props.conversationId)
     if (seq !== treeSearchSeq) return
     treeSearchMatches.value = hits
     treeSearchIndex.value = 0
@@ -1064,6 +1135,7 @@ function resetWorkspaceSurface(nextRoot: string, nextConversationId: string) {
 }
 
 function onConversationChanged(nextConversationId: string) {
+  const previousId = loadedConversationId
   loadedConversationId = nextConversationId
   // Turn-diff tabs are conversation-scoped; keep file/git tabs for the same workspace.
   previewTabs.value = filterPreviewTabsForConversation(previewTabs.value, nextConversationId)
@@ -1076,6 +1148,12 @@ function onConversationChanged(nextConversationId: string) {
     activeView.value = 'terminal'
   }
   closeContextMenu()
+  // Hydration can open the panel with workspaceRoot before conversationId.
+  // Headless/docker rejects workspace APIs without conversationId — reload once id arrives.
+  if (hasWorkspace.value && nextConversationId && !previousId) {
+    void loadRoot({ silent: roots.value.length > 0 })
+    void refreshChangesBadge({ force: true })
+  }
 }
 
 watch(
@@ -1150,6 +1228,8 @@ function watchFullscreenState() {
 }
 
 onMounted(() => {
+  void refreshDesktopAvailability()
+  scheduleDesktopPoll()
   watchFullscreenState()
   window.addEventListener('resize', handleViewportResize)
   window.addEventListener('scroll', closeContextMenu, true)
@@ -1162,6 +1242,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  stopDesktopPoll()
   finishResize()
   unlistenFullscreenResize?.()
   window.removeEventListener('resize', handleViewportResize)
@@ -1189,6 +1270,15 @@ onBeforeUnmount(() => {
     <header class="h-10 shrink-0 flex items-center gap-2 px-3 border-b border-border">
       <FolderOpen class="w-4 h-4 text-muted" />
       <span class="text-xs font-semibold truncate flex-1" :title="workspaceRoot">{{ workspaceName || t('workspace.title') }}</span>
+      <button
+        v-if="desktopAvailable"
+        class="chrome-icon-btn"
+        :title="t('workspace.desktopTab')"
+        type="button"
+        @click="activateDesktopView"
+      >
+        <Monitor class="w-4 h-4" />
+      </button>
       <button class="chrome-icon-btn" :title="t('workspace.closeWorkspace')" type="button" @click="$emit('close')"><X class="w-4 h-4" /></button>
     </header>
 
@@ -1224,6 +1314,17 @@ onBeforeUnmount(() => {
       >
         <SquareTerminal class="w-3.5 h-3.5" />
         <span v-if="terminalCount" class="workspace-tab-badge">{{ terminalCount }}</span>
+      </button>
+      <button
+        v-if="desktopAvailable"
+        type="button"
+        class="workspace-tab workspace-tab-icon shrink-0"
+        :class="activeView === 'desktop' && 'is-active'"
+        :title="t('workspace.desktopTab')"
+        :aria-label="t('workspace.desktopTab')"
+        @click="activateDesktopView"
+      >
+        <Monitor class="w-3.5 h-3.5" />
       </button>
       <div class="workspace-preview-tabs">
         <button
@@ -1263,6 +1364,14 @@ onBeforeUnmount(() => {
           :active="activeView === 'terminal'"
         />
       </KeepAlive>
+      <!-- 接管页：只有挂载时才连 WS（v-if），离开标签页立刻断开。 -->
+      <SandboxDesktopPanel
+        v-if="activeView === 'desktop' && sandboxDesktop"
+        :ws-url="sandboxDesktop.wsUrl"
+        :password="sandboxDesktop.password"
+        :conversation-id="conversationId ?? ''"
+        @reconnect="refreshDesktopAvailability"
+      />
       <div v-if="refreshWarning" class="workspace-refresh-warning" role="status">{{ refreshWarning }}</div>
       <!-- Keep Files / Changes mounted so scroll + expanded folders survive tab switches. -->
       <div
@@ -1387,6 +1496,7 @@ onBeforeUnmount(() => {
             :absolute-path="workspaceAbsolutePath(workspaceRoot, previewTab.path)"
             :workspace-root="workspaceRoot"
             :relative-path="previewTab.path"
+            :conversation-id="conversationId"
             @open-reference="openMarkdownReference"
           />
           <div v-else class="workspace-empty">{{ t('workspace.cannotShowFile') }}</div>
@@ -1396,6 +1506,10 @@ onBeforeUnmount(() => {
           <div v-else-if="previewTab.error && !previewTab.diffLines.length" class="text-xs text-danger break-words p-2">{{ previewTab.error }}</div>
           <template v-else>
             <p v-if="previewTab.error" class="text-[11px] text-muted px-1 pb-1">{{ previewTab.error }}</p>
+            <p
+              v-else-if="previewTab.created"
+              class="text-[11px] text-muted px-1 pb-1"
+            >{{ t('workspace.turnFileCreated') }}</p>
             <DiffView
               v-if="previewTab.diffLines.length"
               fill-height

@@ -15,11 +15,14 @@ pub fn user_storage_segment(session_user_id: &str) -> String {
     }
 }
 
-pub fn session_user_id_for_conversation(conversation_id: &str) -> String {
-    crate::conversation_store::global_store()
-        .ok()
-        .and_then(|store| store.session_user_id(conversation_id).ok())
-        .unwrap_or_default()
+/// Session user id persisted on a conversation.
+///
+/// `Ok("")` is a **real** answer: this conversation is anonymous. `Err` means the
+/// conversation store is unavailable or the row cannot be read — callers must not
+/// turn that into "anonymous", because that silently switches the user tree
+/// (memory / media / stream routing) to the anonymous one.
+pub fn session_user_id_for_conversation(conversation_id: &str) -> anyhow::Result<String> {
+    crate::conversation_store::global_store()?.session_user_id(conversation_id)
 }
 
 pub fn memories_root_dir() -> anyhow::Result<PathBuf> {
@@ -27,7 +30,7 @@ pub fn memories_root_dir() -> anyhow::Result<PathBuf> {
 }
 
 pub fn memories_dir_for(session_user_id: &str) -> anyhow::Result<PathBuf> {
-    Ok(memories_root_dir()?.join(user_storage_segment(session_user_id)))
+    crate::user_data_paths::memories_host_dir(session_user_id, "")
 }
 
 /// Persist platform `session_user_id` on a conversation before attachment save or chat.
@@ -47,6 +50,29 @@ pub fn ensure_conversation_session_user(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 「查不到」必须报错，不能被当成匿名用户（`Ok("")`）。
+    #[test]
+    fn session_user_id_lookup_reports_unavailable_store_instead_of_anonymous() {
+        let _unavailable = crate::conversation_store::TestStoreUnavailable::set();
+        let error = session_user_id_for_conversation("conv-store-unavailable")
+            .expect_err("unavailable store must be an error, not an anonymous empty id");
+        assert!(
+            format!("{error:#}").contains("global store 不可用"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    /// 会话确实是匿名时，`Ok("")` 仍是正常路径。
+    #[test]
+    fn session_user_id_lookup_keeps_anonymous_as_ok() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let uid = session_user_id_for_conversation("conv-anonymous-is-normal")
+            .expect("an anonymous conversation is `Ok(\"\")`, not an error");
+        assert_eq!(uid, "");
+    }
 
     #[test]
     fn anonymous_user_uses_anonymous_segment() {

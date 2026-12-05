@@ -34,6 +34,7 @@ import {
 import { GIT_INITIALIZATION_TASK } from '../../lib/workspacePanel'
 import { applyProjectCreationResult, projectNameFromWorkspaceRoot } from '../../lib/projectCreation'
 import SkillDirectoryPicker from '../skills/SkillDirectoryPicker.vue'
+import WorkspaceChooserDialog from '../workspace/WorkspaceChooserDialog.vue'
 import { useWindowChrome } from '../../composables/useWindowChrome'
 import { useSidebarCollapse } from '../../composables/useSidebarCollapse'
 import { useSidebarProjectExpand } from '../../composables/useSidebarProjectExpand'
@@ -41,17 +42,16 @@ import { showScrollbarWhileScrolling } from '../../lib/autoHideScrollbar'
 import { useSidebarSectionCollapse } from '../../composables/useSidebarSectionCollapse'
 import WindowControls from './WindowControls.vue'
 import WindowDragRegion from './WindowDragRegion.vue'
-import DesktopSnapshotButton from './DesktopSnapshotButton.vue'
 import AccountMenu from './AccountMenu.vue'
 import ChatTopBar from '../chat/ChatTopBar.vue'
 import { isTauriRuntime } from '../../lib/runtime'
+import { writeClipboardText } from '../../lib/clipboardText'
 import {
   resolveBrandIcon,
-  resolveBrandName,
-  resolveDesktopSnapshotEnabled
+  resolveBrandName
 } from '../../lib/webBranding'
 import { OpenSettingsKey } from '../../lib/settingsDialogKey'
-import { useIsAppAdmin } from '../../composables/useAppAdmin'
+import { useCanOpenSettings, useIsPlatformAdmin } from '../../composables/useAppAdmin'
 import type { Project } from '../../types/chat'
 
 /** Lazy: DiffView + markdown preview stay out of the first paint. */
@@ -85,13 +85,18 @@ const chat = useChatStore()
 const workspacePanel = useWorkspacePanelStore()
 
 const brandName = resolveBrandName()
+// 开发版标识：vite dev 下为 true，打包后常量折叠为 false（生产零影响）。
+const isDevBuild = import.meta.env.DEV
+if (isDevBuild && typeof document !== 'undefined') {
+  document.title = 'Pointer Dev · AI 工作台'
+}
 const brandIcon = resolveBrandIcon()
-const desktopSnapshotEnabled = resolveDesktopSnapshotEnabled()
-/** Desktop client, platform admin, or standalone admin — gates settings entry and workspace panel. */
-const isAppAdmin = useIsAppAdmin()
+/** Settings + workspace: any logged-in user (or admin). Connections: platform admin only. */
+const canOpenSettings = useCanOpenSettings()
+const isPlatformAdmin = useIsPlatformAdmin()
 
 provide(OpenSettingsKey, (section?: string) => {
-  if (!isAppAdmin.value) {
+  if (!canOpenSettings.value) {
     console.warn('[shell] settings stayed closed: sign in before the settings view can load')
     return
   }
@@ -119,15 +124,15 @@ const conversationsSectionCollapsed = computed(() => sectionCollapse.value.conve
 const workspacePanelOpen = computed(() => workspacePanel.open)
 
 function setWorkspacePanelOpen(open: boolean) {
-  if (!isAppAdmin.value) {
+  if (!canOpenSettings.value) {
     workspacePanel.setOpen(false)
     return
   }
   workspacePanel.setOpen(open)
 }
 
-watch(isAppAdmin, admin => {
-  if (!admin) workspacePanel.setOpen(false)
+watch(canOpenSettings, allowed => {
+  if (!allowed) workspacePanel.setOpen(false)
 })
 
 /**
@@ -273,9 +278,14 @@ function toggleProjectMenu(project: Project, event: MouseEvent) {
   projectMenuId.value = project.id
 }
 
+const workspaceChooserOpen = ref(false)
+
 async function pickProjectDirectory() {
+  // Web / sandbox: in-app chooser against WorkspacePolicy roots (e.g. /data/workspaces).
+  // Desktop local: native OS folder dialog (can pick outside home; server still validates).
   if (!isTauriRuntime()) {
-    projectError.value = t('shell.dirPickUnsupported')
+    projectError.value = ''
+    workspaceChooserOpen.value = true
     return
   }
   try {
@@ -287,13 +297,20 @@ async function pickProjectDirectory() {
   }
 }
 
+function onWorkspaceChooserSelect(path: string) {
+  projectRoot.value = path.trim()
+  projectError.value = ''
+  workspaceChooserOpen.value = false
+}
+
 async function addProject() {
   const name = projectName.value.trim()
   const root = projectRoot.value.trim()
-  if (!name || !root) {
+  if (!name) {
     projectError.value = t('shell.projectFormIncomplete')
     return
   }
+  // Empty root: server creates {data_root}/workspaces/{slug} from the name.
   try {
     const result = await createProject(name, root)
     await applyProjectCreationResult(result, {
@@ -705,13 +722,11 @@ async function copyText(label: string, text: string) {
     chat.showUiToast(t('shell.toastEmpty', { label }), 'warning')
     return
   }
-  try {
-    await navigator.clipboard.writeText(value)
-    chat.showUiToast(t('shell.toastCopied', { label }), 'success')
-  } catch (err) {
-    console.error('[sidebar] clipboard write failed', label, err)
+  if (!(await writeClipboardText(value))) {
     chat.showUiToast(t('shell.toastCopyFailed', { label }), 'error')
+    return
   }
+  chat.showUiToast(t('shell.toastCopied', { label }), 'success')
 }
 
 async function onConversationMenuPin() {
@@ -936,6 +951,11 @@ watch(searchQuery, q => {
           <!-- macOS: spacer to push the collapse button right -->
           <div v-else class="flex-1" />
 
+          <span
+            v-if="isDevBuild"
+            class="dev-build-badge shrink-0 rounded-[4px] px-1.5 py-0.5 text-[10px] font-bold leading-none tracking-wider"
+            title="开发版（pnpm tauri:dev）"
+          >DEV</span>
           <button
             type="button"
             class="chrome-icon-btn shrink-0"
@@ -961,7 +981,7 @@ watch(searchQuery, q => {
               {{ t('shell.newTask') }}
             </button>
             <button
-              v-if="isAppAdmin"
+              v-if="canOpenSettings"
               type="button"
               class="sidebar-workbench-link"
               @click="openAutomation"
@@ -970,7 +990,7 @@ watch(searchQuery, q => {
               {{ t('shell.scheduledTasks') }}
             </button>
             <button
-              v-if="isAppAdmin"
+              v-if="canOpenSettings"
               type="button"
               class="sidebar-workbench-link"
               @click="emit('open-settings', 'skills')"
@@ -979,7 +999,7 @@ watch(searchQuery, q => {
               {{ t('shell.skills') }}
             </button>
             <button
-              v-if="isAppAdmin"
+              v-if="isPlatformAdmin"
               type="button"
               class="sidebar-workbench-link"
               @click="emit('open-settings', 'channels')"
@@ -1075,7 +1095,7 @@ watch(searchQuery, q => {
                       <div>
                         <label class="block text-xs text-muted">{{ t('shell.projectDirectory') }}</label>
                         <div class="mt-1 flex gap-2">
-                          <input v-model="projectRoot" class="project-dialog-input min-w-0 flex-1" :placeholder="t('shell.chooseExistingDir')">
+                          <input v-model="projectRoot" class="project-dialog-input min-w-0 flex-1" :placeholder="t('workspace.projectDirOptionalHint')">
                           <button type="button" class="project-dialog-secondary shrink-0" :title="t('shell.chooseExistingDir')" @click="pickProjectDirectory"><FolderGit2 class="w-3.5 h-3.5" />{{ t('shell.pickDirectory') }}</button>
                         </div>
                         <div class="mt-2">
@@ -1091,12 +1111,18 @@ watch(searchQuery, q => {
                     <p v-if="projectError" class="mt-3 text-xs text-danger">{{ projectError }}</p>
                     <div class="mt-5 flex justify-end gap-2">
                       <button type="button" class="project-dialog-secondary" @click="showProjectCreator = false">{{ t('common.cancel') }}</button>
-                      <button type="submit" class="project-dialog-primary" :disabled="!projectName.trim() || !projectRoot.trim()">{{ t('shell.createProject') }}</button>
+                      <button type="submit" class="project-dialog-primary" :disabled="!projectName.trim()">{{ t('shell.createProject') }}</button>
                     </div>
                   </form>
                 </section>
               </div>
             </Teleport>
+            <WorkspaceChooserDialog
+              :open="workspaceChooserOpen"
+              :conversation-id="chat.current?.id"
+              @close="workspaceChooserOpen = false"
+              @select="onWorkspaceChooserSelect"
+            />
             <div
               v-show="!projectsSectionCollapsed"
               class="auto-hide-scrollbar sidebar-section-scroll max-h-[11.75rem] overflow-y-auto"
@@ -1570,7 +1596,6 @@ watch(searchQuery, q => {
 
           <!-- F: 侧栏底栏 -->
           <div class="p-2 border-t border-border flex shrink-0 items-center gap-1">
-            <DesktopSnapshotButton v-if="desktopSnapshotEnabled" />
             <AccountMenu @open-settings="section => $emit('open-settings', section)" />
           </div>
         </div>
@@ -1588,7 +1613,7 @@ watch(searchQuery, q => {
         >
           <template #actions>
             <button
-              v-if="isAppAdmin && !workspacePanelOpen"
+              v-if="canOpenSettings && !workspacePanelOpen"
               type="button"
               class="chrome-icon-btn"
               :title="t('shell.openWorkspace')"
@@ -1615,7 +1640,7 @@ watch(searchQuery, q => {
       </div>
 
       <WorkspacePanel
-        v-if="isAppAdmin && workspacePanelOpen"
+        v-if="canOpenSettings && workspacePanelOpen"
         :workspace-root="chat.current?.workspaceRoot ?? ''"
         :conversation-id="chat.current?.id ?? ''"
         @initialize-git="chat.sendUserMessage(GIT_INITIALIZATION_TASK)"
@@ -2079,5 +2104,12 @@ button.sidebar-project-conversation {
   .sidebar-search-matches {
     transition: none;
   }
+}
+
+.dev-build-badge {
+  background: #f59e0b;
+  color: #1f1300;
+  border: 1px solid #b45309;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 </style>

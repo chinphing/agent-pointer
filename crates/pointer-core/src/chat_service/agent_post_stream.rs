@@ -119,8 +119,9 @@ pub(super) fn build_final_reply_delivery_message(
     agent_plan: &AgentPlan,
     agent_instance_id: Option<String>,
     _state: &AppState,
+    env: Option<&dyn crate::env::Environment>,
 ) -> ChatMessage {
-    let (content, attachments) = persist_assistant_content_and_attachments(tool_output);
+    let (content, attachments) = persist_assistant_content_and_attachments(tool_output, env);
     ChatMessage {
         turn_elapsed_ms: None,
         id: assistant_id.to_string(),
@@ -166,8 +167,9 @@ pub(super) fn build_lead_assistant_message_after_stream(
     agent_instance_id: Option<String>,
     agent_trace: &[AgentTrace],
     state: &AppState,
+    env: Option<&dyn crate::env::Environment>,
 ) -> ChatMessage {
-    let (content, attachments) = persist_assistant_content_and_attachments(raw_content_buf);
+    let (content, attachments) = persist_assistant_content_and_attachments(raw_content_buf, env);
     ChatMessage {
         turn_elapsed_ms: None,
         id: assistant_id.to_string(),
@@ -441,8 +443,8 @@ mod tests {
     #[test]
     fn assistant_tool_calls_fill_display_fields_for_file_read() {
         // Tool labels are localized from the app data dir on disk; hold the
-        // data-dir lock so the locale cannot flip between the build and the assert.
-        let _data_dir_guard = crate::storage::test_app_data_dir_lock();
+        // app-data guard (lock + temp dir) so the locale cannot flip between the build and the assert.
+        let _data_dir_guard = crate::test_support::isolate_app_data_dir();
         let state = AppState::new();
         let tool_calls = vec![sample_tool_call(
             "file_read",
@@ -489,6 +491,7 @@ mod tests {
             None,
             &[],
             &state,
+            None,
         );
         let tcs = msg.tool_calls.expect("tool_calls");
         let expected = crate::i18n::t(state.ui_locale(), "tools.fileRead");
@@ -498,7 +501,7 @@ mod tests {
 
     #[test]
     fn assistant_tool_calls_fill_display_fields_for_terminal() {
-        let _data_dir_guard = crate::storage::test_app_data_dir_lock();
+        let _data_dir_guard = crate::test_support::isolate_app_data_dir();
         let state = AppState::new();
         let tool_calls = vec![sample_tool_call("terminal", r#"{"command":"npm test"}"#)];
         let plan = AgentPlan {
@@ -542,6 +545,7 @@ mod tests {
             None,
             &[],
             &state,
+            None,
         );
         let tcs = msg.tool_calls.expect("tool_calls");
         let expected = crate::i18n::t(state.ui_locale(), "tools.terminal");
@@ -555,7 +559,7 @@ mod tests {
         // model on the next request. Storage must not depend on it: a run that
         // is never replayed still has to be diagnosable afterwards, and the
         // buffer also feeds the reasoning-only length stop.
-        let _data_dir_guard = crate::storage::test_app_data_dir_lock();
+        let _data_dir_guard = crate::test_support::isolate_app_data_dir();
         let state = AppState::new();
         let plan = AgentPlan {
             lead_agent_id: "coder".into(),
@@ -598,6 +602,7 @@ mod tests {
             None,
             &[],
             &state,
+            None,
         );
         assert_eq!(
             msg.reasoning.as_deref(),
@@ -608,7 +613,7 @@ mod tests {
 
     #[test]
     fn empty_reasoning_stays_none() {
-        let _data_dir_guard = crate::storage::test_app_data_dir_lock();
+        let _data_dir_guard = crate::test_support::isolate_app_data_dir();
         let state = AppState::new();
         let plan = AgentPlan {
             lead_agent_id: "coder".into(),
@@ -651,6 +656,7 @@ mod tests {
             None,
             &[],
             &state,
+            None,
         );
         assert!(msg.reasoning.is_none(), "no reasoning means no field");
     }

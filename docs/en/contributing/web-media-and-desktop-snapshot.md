@@ -1,4 +1,4 @@
-# Web attachments and desktop snapshot
+# Web attachments and media
 
 English | [简体中文](../../zh-CN/contributing/web-media-and-desktop-snapshot.md)
 
@@ -59,15 +59,6 @@ Interaction conventions:
 On desktop the file is still written via Tauri invoke (local base64/path), and it is likewise uploaded on add with status shown.
 
 When an IM outbound file exceeds the direct-upload limit, the server signs a `public-download` link and writes it into the channel text as Markdown (see [channel-integration.md](../developer/channel-integration.md)).
-
-## Desktop snapshot (Web)
-
-- API: `POST /api/computer/manual-snapshot` → the response body is a **JPEG binary stream** (`Content-Type: image/jpeg`, `Cache-Control: no-store`), no longer base64-wrapped JSON
-- Format: JPEG (default quality **68**); after capture the server compresses it for preview use (long edge ≤1280px, single image ≤100KB), to avoid the 5s polling consuming too much bandwidth
-- UI: the "View desktop" button in the sidebar (`DesktopSnapshotButton.vue`). It is never shown in the desktop client. On Web / standalone the server writes `pointer-desktop-snapshot` based on display detection (`1`/`0`); it is not shown when not injected
-- While the preview is open, the snapshot auto-refreshes every **5 seconds**; refreshing stops when the preview is closed
-- What is shown is the desktop of the **host running the pointer-server process** (a cloud ECS = a cloud desktop)
-- The preview overlays a **composited mouse pointer** and an **input focus I-beam** (consistent with the Computer Agent visual overlay; on Linux the focus coordinates may be unavailable)
 
 ## ALB / readiness (platform)
 

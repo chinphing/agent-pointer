@@ -1,3 +1,7 @@
+// 构建脚本在编译期跑在宿主机上，没有会话概念，读的是源码树与密钥文件。
+// 设计稿「4.3 三个不变量」的宿主访问约束针对运行期代码，不适用此处。
+#![allow(clippy::disallowed_methods)]
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};

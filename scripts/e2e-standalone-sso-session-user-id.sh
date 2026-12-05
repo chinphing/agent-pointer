@@ -51,7 +51,6 @@ display_name = "SSO"
 [auth.providers.${PROVIDER_ID}.token_lookup]
 ticket_param = "ticket"
 subject_path = "/sub"
-nickname_path = "/name"
 
 [auth.providers.${PROVIDER_ID}.token_lookup.signing]
 secret = "$SECRET"

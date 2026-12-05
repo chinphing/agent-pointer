@@ -52,7 +52,12 @@ my-plugin/
 └── .mcp.json                  # optional: MCP declarations (Claude convention, P2)
 ```
 
-A plugin id is a **reverse domain name** (`com.example.demo`), installed into `~/.pointer/plugins/<id>/`.
+A plugin id is a **reverse domain name** (`com.example.demo`).
+User-imported plugins live under
+`.pointer/plugins/user/<id>/` in the current user home
+(sandbox guest: `/home/pointer/.pointer/plugins/user/<id>/`);
+enterprise packages materialize to `.pointer/plugins/org/<id>/`;
+install-tree copies go to `.pointer/plugins/system/`.
 
 ---
 
@@ -246,8 +251,10 @@ On import it detects by the **Pointer → Codex → Claude** priority and prints
 
 | Item | Description |
 |---|---|
-| User-level plugins | `~/.pointer/plugins/<id>/` |
-| Authorisation state | `~/.pointer/plugins/.auth.json` (enabled / enabled_at / fingerprint) |
+| User-level plugins | `.pointer/plugins/user/<id>/` (under the current user home) |
+| Org plugins | `.pointer/plugins/org/<id>/` (materialized from control-plane cache; on disk only, not auto-enabled) |
+| System plugins | `.pointer/plugins/system/<id>/` (install-tree copy) |
+| Authorisation state | `.pointer/plugin-auth.json` (enabled / enabled_at / fingerprint) |
 | Source labelling | Skills panel badge: `Plugin · <plugin name>`; removed from the enabled list on uninstall |
 | Idempotent | Re-importing the same id deletes the old directory first and then writes; re-enabling is safe |
 | Snapshot semantics | Import is a one-off copy; later changes in the source directory are not synced automatically |
@@ -281,4 +288,5 @@ the skill frontmatter needs `name` and `description`.
 The hooks executor is implemented (PreToolUse / PostToolUse / SessionStart / SessionEnd, sidecar process + JSON decision); MCP integration (P2) is complete.
 
 **Q: I updated the plugin source directory but Pointer still shows the old version?**
-A plugin is a snapshot. Re-import it (the same id overwrites) or update `~/.pointer/plugins/<id>/` manually and then restart / re-enable.
+A plugin is a snapshot. Re-import it (the same id overwrites) or update
+`.pointer/plugins/user/<id>/` manually and then restart / re-enable.

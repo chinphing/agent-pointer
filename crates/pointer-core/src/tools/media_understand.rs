@@ -58,6 +58,14 @@ pub fn infer_mode_from_name(name: &str) -> Option<&'static str> {
     }
 }
 
+/// 媒体 hints 落成的路径是不是目录：绑定环境问环境（容器里的目录在宿主上不是目录），
+/// Local 未绑定时问宿主。
+fn hint_is_dir(path: &std::path::Path) -> bool {
+    crate::env::session_io(path, "媒体 hints 目录判定")
+        .map(|io| io.is_dir(path))
+        .unwrap_or(false)
+}
+
 fn infer_mode_from_hints(name_hints: &[String]) -> Result<Option<String>> {
     if name_hints.is_empty() {
         return Ok(None);
@@ -66,7 +74,7 @@ fn infer_mode_from_hints(name_hints: &[String]) -> Result<Option<String>> {
         let mut modes: Vec<&'static str> = Vec::with_capacity(name_hints.len());
         for hint in name_hints {
             let mode = if let Ok(path) = crate::media::resolve_media_ref(hint) {
-                if path.is_dir() {
+                if hint_is_dir(&path) {
                     Some("image")
                 } else {
                     path.file_name()
@@ -101,7 +109,7 @@ fn infer_mode_from_hints(name_hints: &[String]) -> Result<Option<String>> {
 
     let hint = name_hints[0].trim();
     if let Ok(path) = crate::media::resolve_media_ref(hint) {
-        if path.is_dir() {
+        if hint_is_dir(&path) {
             return Ok(Some("image".into()));
         }
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
@@ -337,7 +345,7 @@ pub(crate) fn prepend_scope_notice(body: &str, notice: &str) -> String {
 }
 
 fn stub_handler() -> ToolHandler {
-    Arc::new(|_| {
+    Arc::new(|_ctx, _| {
         Err(anyhow!(
             "media_understand runs on the async chat runtime path"
         ))
@@ -357,6 +365,8 @@ pub fn register_all(reg: &ToolRegistry) {
 
 #[cfg(test)]
 mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use crate::tools::json_schema_from_markdown;
     use serde_json::json;

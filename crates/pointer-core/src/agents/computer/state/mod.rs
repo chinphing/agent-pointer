@@ -134,6 +134,14 @@ pub struct ComputerState {
     sessions: Arc<RwLock<HashMap<String, Arc<Mutex<ComputerSession>>>>>,
 }
 
+/// 容器桌面的一帧。
+pub struct ContainerFrame {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub pointer: (i32, i32),
+}
+
 impl ComputerState {
     /// Merge agent manifest tier config with persisted user settings.
     pub fn effective_pipeline_config(&self) -> ComputerModelConfig {
@@ -185,11 +193,7 @@ impl ComputerState {
         let human_like_default =
             crate::platform_config::effective_settings_global().computer_human_like;
         let pipeline_config = ComputerModelConfig::from_agent_registry(agents);
-        Self::with_config(
-            human_like_default,
-            pipeline_config,
-            Some(platform_config),
-        )
+        Self::with_config(human_like_default, pipeline_config, Some(platform_config))
     }
 
     /// Test convenience constructor with default pipeline config.
@@ -295,7 +299,9 @@ impl ComputerState {
         let cfg = self.effective_pipeline_config();
         crate::thinking_strategy::apply_thinking_intensity_to_round(
             s,
-            cfg.pipeline_llm.thinking_intensity_for_phase(phase).as_deref(),
+            cfg.pipeline_llm
+                .thinking_intensity_for_phase(phase)
+                .as_deref(),
         );
     }
 
@@ -486,6 +492,23 @@ impl ComputerState {
         })
     }
 
+    /// 容器桌面的一帧：截图 + 虚拟屏尺寸 + 指针位置。
+    pub fn capture_container_frame(
+        env: std::sync::Arc<dyn crate::env::Environment>,
+    ) -> anyhow::Result<ContainerFrame> {
+        use crate::agents::computer::control::{ComputerControl, SandboxControl};
+        let control = SandboxControl::new(env);
+        let (width, height) = control.screen_size()?;
+        let jpeg = control.screenshot()?;
+        let pointer = control.cursor_position().unwrap_or((0, 0));
+        Ok(ContainerFrame {
+            jpeg,
+            width,
+            height,
+            pointer,
+        })
+    }
+
     /// Capture the display under the cursor, call the annotation service, and refresh state for this session.
     ///
     /// Returns the capture result and an optional refreshed monitor id when a stale selection was recovered.
@@ -495,6 +518,53 @@ impl ComputerState {
     ) -> anyhow::Result<(ScreenCaptureResult, Option<String>)> {
         let t_total = Instant::now();
 
+        // 桌面由执行环境提供时（容器 / 远程沙箱），截图必须来自那块桌面。
+        // 宿主截图 + 沙箱点击 = 模型看的是你的 Mac、点的是沙箱，坐标能对上但内容对不上。
+        //
+        // local 档位不算：`capabilities().desktop` 对 LocalEnv 也是 true（"这台机器有
+        // 桌面"），但宿主桌面要走下面的 `screen::` 分支——SandboxControl 只会
+        // xdotool / import，在宿主上跑不起来。
+        let env = crate::env::session_env::env_for_conversation(conversation_id)
+            // 没有环境缓存时先按宿主判断，真正是否允许宿主截屏由下方的准入判定决定
+            // （远程部署下无记录直接拒绝；standalone 才视为宿主桌面）。
+            // 不能用 `effective_env()`：沙箱部署下未绑定会拿到 `DeniedEnv`，
+            // 把「没绑定」伪装成「没有桌面」。
+            .unwrap_or_else(crate::env::host_env);
+        if env.kind() != crate::env::EnvKind::Local && env.capabilities().desktop {
+            use crate::agents::computer::control::{ComputerControl, SandboxControl};
+            // 容器只有一个虚拟屏：清掉宿主显示器选择。
+            // 不清的话 `ensure_pipeline_capture` 会拿 "1" 和 "container:desktop" 比对，
+            // 每轮都判成"选中的屏变了"，缓存永远不命中、每轮白重抓一次。
+            self.set_conversation_monitor(conversation_id, None);
+            let t = Instant::now();
+            let control = SandboxControl::new(env);
+            let (width, height) = control.screen_size()?;
+            let jpeg = control.screenshot()?;
+            let pointer = control.cursor_position().unwrap_or((0, 0));
+            let out = self
+                .apply_screen_capture(
+                    conversation_id,
+                    &jpeg,
+                    screen::MonitorInfo::new(0, 0, width as i32, height as i32),
+                    crate::agents::computer::control::sandbox::CONTAINER_DISPLAY_ID,
+                    (width, height),
+                    pointer,
+                    None,
+                )
+                .await?;
+            log::info!(
+                "capture_screen: 容器桌面 {}x{} jpeg={} ({:.1}ms)",
+                width,
+                height,
+                screen::format_data_size_bytes(jpeg.len()),
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+            return Ok((out, None));
+        }
+
+        // 走到宿主截屏：只有 local 会话（或 standalone 无记录）才允许。
+        // headless 等沙箱会话没有桌面，截到的宿主屏幕不属于它，必须拒绝。
+        crate::env::ensure_host_execution_allowed(conversation_id, "屏幕截图")?;
         let t = Instant::now();
         let monitor_id = self.selected_monitor_id_for_conversation(conversation_id);
         log::info!(
@@ -558,6 +628,30 @@ impl ComputerState {
         let session = self.get_or_create_session(conversation_id);
         let s = session.lock().unwrap();
         s.last_capture_pointer
+    }
+
+    /// 这个会话的桌面有几块屏、编号是什么。
+    ///
+    /// **唯一的取法**：`[CUR_SCREEN]` 前导、`use_screen` 都从这里拿，不许直接问
+    /// `xcap`。容器会话返回容器自己的那一块虚拟屏，宿主会话返回宿主的显示器。
+    pub fn desktop_monitors_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<Vec<crate::models::ComputerMonitor>> {
+        crate::agents::computer::control::control_for_conversation(&self.control, conversation_id)?
+            .monitors()
+    }
+
+    /// 这个会话的桌面指针位置（容器内光标 / 宿主光标）。
+    ///
+    /// verify 帧上的十字标记、`[CUR_SCREEN]` 文案里的坐标都取自这里；直接读宿主
+    /// 光标会在容器截图上画出一个属于另一台机器的位置。
+    ///
+    /// 读不到就是 `None`（文案里不提十字星，也不编坐标），不回落宿主。
+    pub fn desktop_pointer_for_conversation(&self, conversation_id: &str) -> Option<(i32, i32)> {
+        crate::agents::computer::control::control_for_conversation(&self.control, conversation_id)
+            .ok()
+            .and_then(|control| control.cursor_position().ok())
     }
 
     /// Get a reference to the vision state for a specific conversation.
@@ -834,11 +928,7 @@ impl ComputerState {
 
     pub fn locked_goal_dynamic_block(&self, conversation_id: &str) -> Option<String> {
         let session = self.get_or_create_session(conversation_id);
-        let block = session
-            .lock()
-            .unwrap()
-            .runtime
-            .locked_goal_dynamic_block();
+        let block = session.lock().unwrap().runtime.locked_goal_dynamic_block();
         block
     }
 
@@ -858,6 +948,45 @@ mod tests {
 
     fn make_state() -> ComputerState {
         ComputerState::default_for_test()
+    }
+
+    /// 容器会话的桌面事实必须来自容器，一次都不许走进宿主截图层。
+    ///
+    /// `vision::screen` 整体是宿主 OS 层（xcap 枚举 / CGEvent 光标 / osascript），
+    /// 容器会话走到那里就是把 Mac 当成容器桌面：显示器编号、十字星位置、截图内容
+    /// 全部错位。探针把「有没有走进去」变成可断言的事实。
+    #[cfg(feature = "computer")]
+    #[test]
+    fn container_session_never_touches_host_capture() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let cid = "conv-container-desktop-facts";
+        crate::agents::computer::tools::test_env::ContainerTestEnv::bind(cid);
+
+        let state = make_state();
+        crate::agents::computer::vision::screen::host_capture_probe::reset();
+
+        let monitors = state
+            .desktop_monitors_for_conversation(cid)
+            .expect("容器会话必须有显示器列表");
+        let pointer = state.desktop_pointer_for_conversation(cid);
+
+        let host_calls = crate::agents::computer::vision::screen::host_capture_probe::count();
+        crate::env::session_env::release(cid);
+
+        assert_eq!(
+            host_calls, 0,
+            "容器会话问了宿主截图/显示器/光标层：宿主与容器的事实混在一起了"
+        );
+        assert_eq!(monitors.len(), 1, "容器只有一块虚拟屏");
+        assert_eq!(
+            monitors[0].id,
+            crate::agents::computer::control::sandbox::CONTAINER_DISPLAY_ID
+        );
+        assert_eq!(
+            pointer,
+            Some((412, 233)),
+            "十字标记必须画在容器内光标位置"
+        );
     }
 
     /// 校验被跳过时，上一轮的结论不能留在槽位里被盖到本轮卡片上。
@@ -965,8 +1094,7 @@ mod tests {
     fn real_screenshot_round_trips_through_the_pipeline_cache() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/locate_fixture/fixtures/sudoku.jpg");
-        let jpeg = std::fs::read(&path)
-            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let jpeg = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let (w, h) = image::ImageReader::new(std::io::Cursor::new(&jpeg))
             .with_guessed_format()
             .expect("probe")

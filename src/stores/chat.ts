@@ -72,7 +72,14 @@ import {
   messagesForPersistAppend,
   persistedCandidateMessageIds
 } from '../lib/chatDispatchHistory'
-import { hasActiveTurn, peekActiveTurn, recordTurnDone, recordTurnStart } from '../lib/turnElapsed'
+import {
+  ensureActiveTurnTiming,
+  hasActiveTurn,
+  peekActiveTurn,
+  recordTurnDone,
+  recordTurnStart
+} from '../lib/turnElapsed'
+import { isRealUserTaskMessage } from '../lib/threadLayoutGlue'
 import {
   clearAllTurnExpandUiState,
   clearTurnExpandUiState
@@ -103,6 +110,7 @@ import {
   releaseComposerAttachment
 } from '../lib/attachmentPayloadStore'
 import type { ComposerAttachment, ComposerDraft } from '../types/chat'
+import { chatRetryPayload } from '../lib/chatRetry'
 import {
   createTaskBoardManager,
   type ConversationTaskBoardState
@@ -157,7 +165,12 @@ import {
   retainIncomingNewerMessages,
   uid
 } from './chat/helpers'
-import { activeConversationIdsFromQueueSnapshot, backgroundJobOccupancyFromQueueSnapshot } from './chat/dispatcherRunSync'
+import {
+  activeConversationIdsFromQueueSnapshot,
+  backgroundJobOccupancyFromQueueSnapshot,
+  queuedConversationIdsFromQueueSnapshot,
+  runningConversationIdsFromQueueSnapshot,
+} from './chat/dispatcherRunSync'
 
 /** Page rows entering the store: drop wire attachment bytes and oversized tool bodies. */
 function pageMessagesForMemory(messages: ChatMessage[]): ChatMessage[] {
@@ -257,9 +270,19 @@ interface ContextCompressingState {
 
 interface ConversationRunState {
   generating: boolean
+  /**
+   * Dispatcher has a run waiting for a lane (not executing yet).
+   * Distinct from `generating` so Stop/refresh do not show a fake spinner.
+   */
+  queued: boolean
   activeMessageId: string | null
   /** Ephemeral in-thread marker while context compression LLM runs. */
   contextCompressing: ContextCompressingState | null
+  /**
+   * Ephemeral status line for the live turn (e.g. host retrying a failed
+   * environment binding). Never persisted; cleared when the turn settles.
+   */
+  runStatusText: string | null
 }
 
 export const useChatStore = defineStore('chat', () => {
@@ -434,8 +457,10 @@ export const useChatStore = defineStore('chat', () => {
     // Optimistic UI: hide stop button / show cancelled while host cancel runs.
     patchRunState(key, {
       generating: false,
+      queued: false,
       activeMessageId: null,
-      contextCompressing: null
+      contextCompressing: null,
+      runStatusText: null
     })
 
     if (conv && msgId) {
@@ -488,15 +513,37 @@ export const useChatStore = defineStore('chat', () => {
       console.error('[chat] cancelChat failed', e)
     }
 
-    // Host cancel is signaled; keep UI stopped even if a late stream event raced.
-    patchRunState(key, {
-      generating: false,
-      activeMessageId: null,
-      contextCompressing: null
-    })
-    disarmTaskCompleteAudio()
-    if (drainQueue) {
-      await drainOutboundQueue(key)
+    // Hard stop: clear occupancy + orphan「后台执行中」hosts even if the
+    // background_jobs stream event is missed (lead stream already gone).
+    if (cancelBackgroundJobs) {
+      setBackgroundJobCount(key, 0)
+      const stopped = conversations.value.find(c => c.id === key)
+      if (stopped && stopped.messages.length > 0) {
+        const n = finalizeOrphanBackgroundHosts(stopped)
+        if (n > 0) {
+          console.info('[chat] hard-stop finalized orphan background hosts', key, n)
+          markMetaDirty(key)
+        }
+      }
+    }
+
+    // 取消回执期间，被打断回合的晚到 Done/Error 可能已经结算过一次并开出了新回合。
+    // 此时会话归新回合所有，这里既不能再改运行态，也不能再推进队列。
+    if (!turnStartedAfterInterrupt(key, interruptAt)) {
+      disarmTaskCompleteAudio()
+      if (drainQueue) {
+        // 回合结算的唯一入口：清运行态并推进队列。
+        clearRunState(key)
+      } else {
+        // Host cancel is signaled; keep UI stopped even if a late stream event raced.
+        patchRunState(key, {
+          generating: false,
+          queued: false,
+          activeMessageId: null,
+          contextCompressing: null,
+          runStatusText: null
+        })
+      }
     }
 
     // If the cancelled run never emitted Done, drop the watch so the next turn's Done is kept.
@@ -904,20 +951,29 @@ export const useChatStore = defineStore('chat', () => {
     return (
       runByConversation.value[id] ?? {
         generating: false,
+        queued: false,
         activeMessageId: null,
-        contextCompressing: null
+        contextCompressing: null,
+        runStatusText: null
       }
     )
   }
 
+  /**
+   * 回合结算的唯一入口：清运行态，再推进出站队列。
+   * 插队 / 停止 / 流事件结束都走这里，避免两处各自 drain 把队列发两次。
+   */
   function clearRunState(id: string) {
     const key = id.trim()
     if (!key) return
     patchRunState(key, {
       generating: false,
+      queued: false,
       activeMessageId: null,
-      contextCompressing: null
+      contextCompressing: null,
+      runStatusText: null
     })
+    // 先让当前事件处理器把消息归一化完，再出队派发。
     queueMicrotask(() => {
       void drainOutboundQueue(key)
     })
@@ -931,12 +987,33 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  /** 正在「出队 + 派发」的会话。 */
   let drainingOutbound = new Set<string>()
+  /** 派发进行中又被要求推进的会话，派发结束后补跑一次。 */
+  let outboundDrainRequested = new Set<string>()
 
   async function drainOutboundQueue(conversationId: string) {
     const convId = conversationId.trim()
-    if (!convId || isConversationGenerating(convId) || drainingOutbound.has(convId)) return
+    if (!convId) return
+    // 同一会话同时只跑一次出队派发；进行中再触发就记下来，结束后补跑。
+    if (drainingOutbound.has(convId)) {
+      outboundDrainRequested.add(convId)
+      return
+    }
+    if (isConversationGenerating(convId)) return
 
+    drainingOutbound.add(convId)
+    try {
+      await drainOutboundQueueOnce(convId)
+    } finally {
+      drainingOutbound.delete(convId)
+    }
+    if (outboundDrainRequested.delete(convId)) {
+      void drainOutboundQueue(convId)
+    }
+  }
+
+  async function drainOutboundQueueOnce(convId: string) {
     const conv = conversations.value.find(c => c.id === convId)
     if (!conv) {
       console.warn('[chat] outbound drain paused: missing conversation', convId)
@@ -959,32 +1036,29 @@ export const useChatStore = defineStore('chat', () => {
         return
       }
     }
+    // 等历史加载期间可能已经开出新回合，出队前再确认一次空闲。
+    if (isConversationGenerating(convId)) return
 
     const item = dequeueOutbound(convId)
     if (!item) {
       return
     }
 
-    drainingOutbound.add(convId)
-    try {
-      // Use dispatch time, not enqueue time — otherwise turn elapsed / time chips
-      // include queue wait (especially visible after「立即发送」).
-      const userMsg: ChatMessage = {
-        id: item.id,
-        role: 'user',
-        content: item.content,
-        status: 'done',
-        createdAt: Date.now(),
-        ...(item.attachments?.length ? { attachments: item.attachments } : {})
-      }
-      conv.messages.push(userMsg)
-      markUserMessageViewed(convId, userMsg.id, userMsg.createdAt)
-      maybeUpdateConversationTitle(conv)
-      conv.updatedAt = Date.now()
-      await dispatchChatTurn(conv)
-    } finally {
-      drainingOutbound.delete(convId)
+    // Use dispatch time, not enqueue time — otherwise turn elapsed / time chips
+    // include queue wait (especially visible after「立即发送」).
+    const userMsg: ChatMessage = {
+      id: item.id,
+      role: 'user',
+      content: item.content,
+      status: 'done',
+      createdAt: Date.now(),
+      ...(item.attachments?.length ? { attachments: item.attachments } : {})
     }
+    conv.messages.push(userMsg)
+    markUserMessageViewed(convId, userMsg.id, userMsg.createdAt)
+    maybeUpdateConversationTitle(conv)
+    conv.updatedAt = Date.now()
+    await dispatchChatTurn(conv)
   }
 
   async function dispatchChatTurn(conv: Conversation) {
@@ -994,8 +1068,10 @@ export const useChatStore = defineStore('chat', () => {
     if (turnId) recordTurnStart(conv.id, turnId)
     patchRunState(conv.id, {
       generating: true,
+      queued: false,
       activeMessageId: null,
-      contextCompressing: null
+      contextCompressing: null,
+      runStatusText: null
     })
     clearConversationAwaitingView(conv.id)
     await flushPersistMeta()
@@ -1074,6 +1150,10 @@ export const useChatStore = defineStore('chat', () => {
 
   function isConversationGenerating(id: string): boolean {
     return runStateFor(id).generating
+  }
+
+  function isConversationQueued(id: string): boolean {
+    return runStateFor(id).queued
   }
 
   function applyBackgroundOccupancy(id: string, jobs: BackgroundJobView[]) {
@@ -1225,20 +1305,22 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function isConversationBusy(id: string): boolean {
-    return isConversationGenerating(id) || hasBackgroundJobs(id)
+    return isConversationGenerating(id) || isConversationQueued(id) || hasBackgroundJobs(id)
   }
 
   /** Restore generating UI from server dispatcher queue after page refresh / SSE gap. */
   async function syncRunStateFromDispatcherQueue(mode: 'flags' | 'catch_up' = 'flags') {
     try {
       const snapshot = await getDispatcherQueueSnapshot()
+      const runningIds = runningConversationIdsFromQueueSnapshot(snapshot)
+      const queuedIds = queuedConversationIdsFromQueueSnapshot(snapshot)
       const activeIds = activeConversationIdsFromQueueSnapshot(snapshot)
       applyBackgroundJobOccupancyFromSnapshot(snapshot)
       const clearedStaleIds: string[] = []
 
       // Clear UI that still shows "running" after Done was dropped on a weak link.
       for (const [convId, state] of Object.entries(runByConversation.value)) {
-        if (!state.generating) continue
+        if (!state.generating && !state.queued) continue
         if (activeIds.has(convId)) continue
         clearRunState(convId)
         const conv = conversations.value.find(c => c.id === convId)
@@ -1250,13 +1332,32 @@ export const useChatStore = defineStore('chat', () => {
         console.info('[chat] syncRunStateFromDispatcherQueue: clear stale', convId)
       }
 
-      for (const convId of activeIds) {
-        if (isConversationGenerating(convId)) continue
+      for (const convId of runningIds) {
+        const conv = conversations.value.find(c => c.id === convId)
+        if (isConversationGenerating(convId)) {
+          if (runStateFor(convId).queued) patchRunState(convId, { queued: false })
+          if (conv) ensureLiveTurnTiming(conv)
+          continue
+        }
         patchRunState(convId, {
           generating: true,
+          queued: false,
           activeMessageId: runStateFor(convId).activeMessageId,
         })
+        if (conv) ensureLiveTurnTiming(conv)
         console.info('[chat] syncRunStateFromDispatcherQueue: active', convId)
+      }
+
+      for (const convId of queuedIds) {
+        if (runningIds.has(convId)) continue
+        const state = runStateFor(convId)
+        if (state.queued && !state.generating) continue
+        patchRunState(convId, {
+          generating: false,
+          queued: true,
+          activeMessageId: state.activeMessageId,
+        })
+        console.info('[chat] syncRunStateFromDispatcherQueue: queued', convId)
       }
 
       // Run finished on server but UI never saw stream frames (e.g. first message
@@ -1303,10 +1404,22 @@ export const useChatStore = defineStore('chat', () => {
 
   /**
    * Reconcile run flags with the dispatcher.
-   * Message catch-up (`force` hydrate) only when SSE actually dropped / lagged.
+   * Message catch-up (`force` hydrate) when SSE dropped / lagged, or when the
+   * tab returns / network recovers while the current turn is still generating
+   * (browser may keep a half-open stream without firing onGap).
    */
   function resyncAfterStreamGap(reason: string) {
-    const mode = streamGapNeedsMessageCatchUp(reason) ? 'catch_up' : 'flags'
+    let mode: 'flags' | 'catch_up' = streamGapNeedsMessageCatchUp(reason)
+      ? 'catch_up'
+      : 'flags'
+    if (
+      mode === 'flags'
+      && (reason === 'visibility' || reason === 'online')
+      && currentId.value
+      && isConversationGenerating(currentId.value)
+    ) {
+      mode = 'catch_up'
+    }
     console.info('[chat] resyncAfterStreamGap', reason, mode)
     if (streamGapResyncTimer != null) {
       window.clearTimeout(streamGapResyncTimer)
@@ -1320,7 +1433,8 @@ export const useChatStore = defineStore('chat', () => {
   function wireStreamGapRecovery() {
     if (streamGapWired || typeof window === 'undefined') return
     streamGapWired = true
-    // Online / visibility: fix stuck stop button only — do not re-fetch messages.
+    // Online / visibility: always reconcile flags; catch_up when current turn
+    // is still generating (see resyncAfterStreamGap).
     window.addEventListener('online', () => resyncAfterStreamGap('online'))
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
@@ -1329,12 +1443,32 @@ export const useChatStore = defineStore('chat', () => {
     })
   }
 
+  /**
+   * Re-arm the collapse-chip live clock after refresh / SSE restore / conversation
+   * switch. `recordTurnStart` only runs on dispatch, so without this the「工作」
+   * label falls back to a static createdAt span and appears frozen.
+   */
+  function ensureLiveTurnTiming(conv: Conversation) {
+    for (let i = conv.messages.length - 1; i >= 0; i--) {
+      const msg = conv.messages[i]
+      if (!msg || msg.role !== 'user' || !isRealUserTaskMessage(msg)) continue
+      ensureActiveTurnTiming(conv.id, msg.id, msg.createdAt)
+      return
+    }
+  }
+
   /** Restore run UI when switching back to a conversation still streaming in the background. */
   function reconcileRunStateForConversation(conversationId: string) {
     const convId = conversationId.trim()
-    if (!convId || isConversationGenerating(convId)) return
+    if (!convId) return
     const conv = conversations.value.find(c => c.id === convId)
     if (!conv) return
+    // Already flagged generating (e.g. after SSE restore): still re-arm the
+    // collapse-chip clock — memory timing does not survive a full page reload.
+    if (isConversationGenerating(convId)) {
+      ensureLiveTurnTiming(conv)
+      return
+    }
     for (let i = conv.messages.length - 1; i >= 0; i--) {
       const msg = conv.messages[i]
       if (msg.role !== 'assistant') continue
@@ -1344,7 +1478,8 @@ export const useChatStore = defineStore('chat', () => {
         if (msg.status !== 'streaming' && msg.status !== 'pending') {
           msg.status = 'streaming'
         }
-        patchRunState(convId, { generating: true, activeMessageId: msg.id })
+        patchRunState(convId, { generating: true, queued: false, activeMessageId: msg.id })
+        ensureLiveTurnTiming(conv)
         console.info('[chat] reconcileRunState: restored generating', convId, msg.id)
         return
       }
@@ -1381,6 +1516,15 @@ export const useChatStore = defineStore('chat', () => {
   const contextCompressing = computed(() => {
     const id = currentId.value
     return id ? runStateFor(id).contextCompressing : null
+  })
+
+  /**
+   * Current conversation's ephemeral run-status line (host retry / reconnect
+   * progress). Empty unless the live turn reported one; cleared on Done/Error.
+   */
+  const runStatusText = computed(() => {
+    const id = currentId.value
+    return id ? runStateFor(id).runStatusText : null
   })
 
   function effectiveConversationLeadAgentId(conv?: Conversation | null): string {
@@ -1603,6 +1747,11 @@ export const useChatStore = defineStore('chat', () => {
       await ensureConversationProjectLoaded(bootConv)
       await syncRunStateFromDispatcherQueue()
       await ensureMessagesLoaded(bootConv.id)
+      // Full reload does not emit SSE onGap on the first open; if a turn is still
+      // running, force one catch_up so DB writes during unload/handshake land.
+      if (isConversationGenerating(bootConv.id)) {
+        void syncRunStateFromDispatcherQueue('catch_up')
+      }
       loadActiveComposerDraft(currentId.value)
     }
 
@@ -1841,11 +1990,15 @@ export const useChatStore = defineStore('chat', () => {
     const existing = messageHydrationPromises.get(convId)
     if (existing) {
       if (!options?.force) return existing
-      const aroundOk = await existing
-      // Around hydrate shares this map; after it lands we may still be in a
-      // hole window and must continue to the real tail.
-      if (!messagePageState(convId)?.hasMoreNewer) return aroundOk
-      console.info('[chat] ensureMessagesLoaded: force tail after around hydrate', convId)
+      // Wait out the in-flight load, then always start a fresh force fetch.
+      // Returning the raced snapshot here dropped SSE catch_up / boot reloads
+      // when another hydrate was already running (common right after refresh).
+      await existing
+      if (messagePageState(convId)?.hasMoreNewer) {
+        console.info('[chat] ensureMessagesLoaded: force tail after around hydrate', convId)
+      } else {
+        console.info('[chat] ensureMessagesLoaded: force refetch after in-flight hydrate', convId)
+      }
     }
 
     const hydration = (async (): Promise<boolean> => {
@@ -3577,23 +3730,37 @@ export const useChatStore = defineStore('chat', () => {
     }, 4500)
   }
 
+  /** 该会话是否已有 interruptAt 之后新开的回合接管（插队 / 停止后新回合已开跑）。 */
+  function turnStartedAfterInterrupt(conversationId: string, interruptAt: number): boolean {
+    const active = peekActiveTurn(conversationId.trim())
+    return !!active && active.startedAt >= interruptAt
+  }
+
   function isStaleStreamAfterInterrupt(conversationId: string): boolean {
     const key = conversationId.trim()
     if (!key) return false
     const interruptAt = pendingInterruptDoneAt.get(key)
     if (interruptAt == null) return false
-    const active = peekActiveTurn(key)
-    // Newer turn already opened after interrupt → late Error/Done is from the cancelled run.
-    return !!active && active.startedAt >= interruptAt
+    // 新回合已经开起来 → 晚到的 Error/Done 来自被打断的那次运行。
+    return turnStartedAfterInterrupt(key, interruptAt)
   }
 
-  function consumeStaleDoneAfterInterrupt(conversationId: string): boolean {
+  function consumeStaleDoneAfterInterrupt(conversationId: string, startedAtMs?: number): boolean {
     const key = conversationId.trim()
     if (!key) return false
     const interruptAt = pendingInterruptDoneAt.get(key)
     if (interruptAt == null) return false
-    const stale = isStaleStreamAfterInterrupt(key)
-    // Done always consumes the watch so a later real Done is not skipped.
+    if (startedAtMs != null) {
+      // 事件自带运行开始时刻：早于打断时刻即属于被打断的那次运行，判残留并消费 watch。
+      if (startedAtMs < interruptAt) {
+        pendingInterruptDoneAt.delete(key)
+        return true
+      }
+      // 晚于打断时刻属于新回合，不能吞掉，watch 留给被打断那次（或等 3s 过期）。
+      return false
+    }
+    // 后端未给 startedAtMs 时的退化路径：按「新回合是否已开」判定并只消费一次 watch。
+    const stale = turnStartedAfterInterrupt(key, interruptAt)
     pendingInterruptDoneAt.delete(key)
     return stale
   }
@@ -3836,6 +4003,24 @@ export const useChatStore = defineStore('chat', () => {
     await dispatchChatTurn(conv)
   }
 
+  /**
+   * Replay the user turn a failed assistant row belongs to: same text, same
+   * attachment references (no re-upload, no new attachment entities).
+   *
+   * Returns `false` — without sending anything — when the turn is already
+   * running, when the failed row has no user turn in front of it, or when that
+   * user turn carries neither text nor attachments.
+   */
+  async function retryFailedTurn(failedMessageId: string): Promise<boolean> {
+    const conv = current.value
+    if (!conv) return false
+    if (isConversationGenerating(conv.id)) return false
+    const payload = chatRetryPayload(conv.messages, failedMessageId)
+    if (!payload) return false
+    await sendUserMessage(payload.content, payload.attachments)
+    return true
+  }
+
   async function stop() {
     if (!current.value) return
     await interruptActiveTurn(current.value.id, {
@@ -3954,7 +4139,7 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
     try {
-      const info = await inspectWorktree(root)
+      const info = await inspectWorktree(root, conv.id)
       worktreeInfoById.value = { ...worktreeInfoById.value, [conv.id]: info }
     } catch (error) {
       // A non-repository workspace is the normal case, not an error worth surfacing.
@@ -3964,12 +4149,12 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   /**
-   * Create a managed worktree from `sourceWorkspaceRoot` and point the current
-   * (still blank) conversation at it. Throws so the caller can toast.
+   * Create a managed worktree for the current conversation.
+   * Source is resolved server-side from the conversation workspace; the argument
+   * is only a local hint when the conversation has no persisted root yet.
    */
-  async function startWorktreeConversation(sourceWorkspaceRoot: string): Promise<ManagedWorktree | null> {
-    const source = sourceWorkspaceRoot.trim()
-    if (!source) throw new Error('worktree source workspace is empty')
+  async function startWorktreeConversation(sourceWorkspaceRoot?: string): Promise<ManagedWorktree | null> {
+    const source = sourceWorkspaceRoot?.trim() || current.value?.workspaceRoot?.trim() || ''
     if (!current.value) newConversation()
     const conv = current.value
     if (!conv) throw new Error('no conversation to bind the worktree to')
@@ -3979,7 +4164,7 @@ export const useChatStore = defineStore('chat', () => {
     // Reuse: a second tree for the same conversation would leak (the old one keeps
     // this conversation as owner and therefore never gets pruned).
     if (worktreeInfoById.value[conv.id]?.managed) return null
-    const created = await createWorktree(conv.id, source)
+    const created = await createWorktree(conv.id, source || undefined)
     conv.workspaceRoot = created.cwd
     conv.workspaceUserSet = true
     conv.workspaceInheritDisabled = false
@@ -4062,7 +4247,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   return {
-    conversations, projects, currentId, current, currentOutboundQueue, isCurrentConversationHydrating, generating, activeGeneratingMessageId, contextCompressing, isConversationGenerating, isConversationBusy, hasBackgroundJobs, backgroundJobCount, backgroundJobItems, isConversationAwaitingView, outboundQueueItems, outboundQueueCount, removeOutboundQueueItem, forceSendOutbound, uiToast, taskBoards,
+    conversations, projects, currentId, current, currentOutboundQueue, isCurrentConversationHydrating, generating, activeGeneratingMessageId, contextCompressing, runStatusText, isConversationGenerating, isConversationQueued, isConversationBusy, hasBackgroundJobs, backgroundJobCount, backgroundJobItems, isConversationAwaitingView, outboundQueueItems, outboundQueueCount, removeOutboundQueueItem, forceSendOutbound, uiToast, taskBoards,
     init, refreshProjects, loadMoreProjects, loadingMoreProjects, hasMoreProjects, projectById, ensureProjectLoaded, deleteProject, resetForPlatformLogout, newConversation, switchProject, openConversation, openCronConversation, openWebhookConversation, selectConversation, renameConversation, toggleConversationPin, deleteConversation,
     loadMoreConversations, loadProjectConversations, loadingMoreConversations, hasMoreConversations,
     ensureMessagesLoaded,
@@ -4077,7 +4262,7 @@ export const useChatStore = defineStore('chat', () => {
     messagePageByConv,
     pendingFocusMessage, clearPendingFocusMessage,
     visibleNavMessageId, setVisibleNavMessageId,
-    sendUserMessage, stop, endWaitKeepBackground, abortTerminalOnly, cancelBackgroundJob, approve,
+    sendUserMessage, retryFailedTurn, stop, endWaitKeepBackground, abortTerminalOnly, cancelBackgroundJob, approve,
     refreshTaskBoard, refreshSubAgentTaskBoards, taskBoardForConversation, activeParentBoardDocument, activeParentBoardBinding, compactTaskBoardDocument, parentBoardsBoundToMessage,
     childBoardBindingForTrace, childBoardsForParent, lookupChildTaskBoard,
     setConversationWorkspace, setConversationProject, setConversationAgent,

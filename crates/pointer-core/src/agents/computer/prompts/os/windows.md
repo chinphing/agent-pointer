@@ -78,7 +78,7 @@ Do **not** use Start search, the Start menu, or taskbar clicks for that case whi
 
 5. **Taskbar**
    - Single-click a pinned icon on the bottom taskbar strip.
-   - When the taskbar is visible in **`[Zoom bottom after action]`**, prefer overlay/coordinates on that strip.
+   - When the taskbar is visible in **`[Screen after action]`**, prefer overlay/coordinates on that strip.
 
 6. **File Explorer (open a folder, not an app)**
    - `win+e`, or `win+r` with a path / `explorer <path>`.

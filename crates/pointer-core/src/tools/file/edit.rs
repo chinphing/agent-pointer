@@ -1,9 +1,9 @@
 use super::json_str;
 use super::path::{path_display_abs, resolve_writable_path};
+use super::tool_env;
 use crate::text_diff::compute_diff_lines;
 use anyhow::{anyhow, Result};
 use log::info;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Normalize line breaks to `\n` so `file_read` output (LF-joined) can match CR / CRLF on disk.
@@ -93,6 +93,7 @@ pub(crate) fn try_unique_text_replace(text: &str, old_s: &str, new_s: &str) -> R
 
 /// One `file_edit` replace. Returns (canonical_path, old_content, new_content).
 fn file_edit_apply_one(
+    ctx: &crate::session_ctx::SessionCtx,
     root: &Path,
     path: &str,
     old_s: &str,
@@ -101,26 +102,32 @@ fn file_edit_apply_one(
     if old_s.is_empty() {
         return Err(anyhow!("oldString 不能为空"));
     }
-    let full = resolve_writable_path(root, path)?;
-    if !full.exists() {
+    let full = resolve_writable_path(ctx, root, path)?;
+    let env = tool_env(ctx, root)?;
+    if !env.exists(&full) {
         return Err(anyhow!("路径不存在: {}", full.display()));
     }
-    let meta = fs::metadata(&full).map_err(|e| anyhow!("读取元数据失败: {e}"))?;
-    if meta.is_dir() {
+    let meta = env
+        .metadata(&full)
+        .map_err(|e| anyhow!("读取元数据失败: {e}"))?;
+    if meta.is_dir {
         return Err(anyhow!("目标是目录而非文件: {}", full.display()));
     }
-    if !meta.is_file() {
+    if !meta.is_file {
         return Err(anyhow!("不是常规文件: {}", full.display()));
     }
-    let text = fs::read_to_string(&full).map_err(|e| anyhow!("读取失败: {e}"))?;
-    if let Err(error) = crate::turn_file_baseline::ensure_baseline(&full, &text) {
+    let text = env
+        .read_to_string(&full)
+        .map_err(|e| anyhow!("读取失败: {e}"))?;
+    if let Err(error) = crate::turn_file_baseline::ensure_baseline(env.as_ref(), &full, &text) {
         log::warn!(
             "file_edit: turn baseline save failed path={}: {error:#}",
-            path_display_abs(&full)
+            path_display_abs(ctx, &full)
         );
     }
     let updated = try_unique_text_replace(&text, old_s, new_s)?;
-    fs::write(&full, updated.as_bytes()).map_err(|e| anyhow!("写入失败: {e}"))?;
+    env.write_file(&full, updated.as_bytes())
+        .map_err(|e| anyhow!("写入失败: {e}"))?;
     Ok((full, text, updated))
 }
 
@@ -148,14 +155,19 @@ fn resolve_single_edit(args: &serde_json::Value) -> Result<(String, String, Stri
     Ok((path, old_s, new_s))
 }
 
-pub(crate) fn execute_file_edit_payload(args: &serde_json::Value, root: &Path) -> Result<String> {
+pub(crate) fn execute_file_edit_payload(
+    ctx: &crate::session_ctx::SessionCtx,
+    args: &serde_json::Value,
+    root: &Path,
+) -> Result<String> {
     let (path, old_s, new_s) = resolve_single_edit(args)?;
     info!("file_edit: single replace under workspace path={path}");
-    let (full, _old_content, _new_content) = file_edit_apply_one(root, &path, &old_s, &new_s)?;
+    let (full, _old_content, _new_content) =
+        file_edit_apply_one(ctx, root, &path, &old_s, &new_s)?;
     // Keep tool result small for model history; UI recomputes snippet diff from args.
     let (_diff_lines, stats) = compute_diff_lines(&old_s, &new_s);
     Ok(serde_json::json!({
-        "path": path_display_abs(&full),
+        "path": path_display_abs(ctx, &full),
         "success": true,
         "replaced": 1,
         "stats": stats,

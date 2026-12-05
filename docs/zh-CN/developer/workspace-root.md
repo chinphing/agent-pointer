@@ -2,19 +2,22 @@
 
 [English](../../en/developer/workspace-root.md) | 简体中文
 
-The **workspace root** is the directory used by `file`, `terminal`, `read_lints`, and related tools for a conversation. It is persisted as `workspaceRoot` on the conversation row and exposed to scripts as `WORKING_DIR` (see [terminal-environment-variables.md](terminal-environment-variables.md)). App-local storage (DB, sandboxes, system skills) is exposed separately as `DATA_DIR`; the user skill library (`~/.pointer/skills`) as `SKILL_DIR`.
+The **workspace root** is the directory used by `file`, `terminal`, `read_lints`, and related tools for a conversation. It is persisted as `workspaceRoot` on the conversation row and exposed to scripts as `WORKING_DIR` (see [terminal-environment-variables.md](terminal-environment-variables.md)). App-local storage (DB, sandboxes, system skills) is exposed separately as `DATA_DIR`；企业技能库为 `SKILL_DIR`（`skills/org`），个人可写库为 `SKILL_USER_DIR`（`skills/user`）。
 
 ## Resolution order (`run_chat`)
 
 When a chat run starts, the backend resolves the effective workspace in this order:
 
-1. **User cleared workspace** — Composer ✕ / `workspaceInheritDisabled` → default session sandbox (see below). Does not inherit another conversation's folder.
+1. **User cleared workspace** — Composer ✕ / `workspaceInheritDisabled` → default workspace (see below). Does not inherit another conversation's folder.
 2. **Non-empty payload** — Client sends an absolute existing directory → use it (user project folder).
 3. **Persisted user pick** — `workspace_user_set` is true and stored path is a non-sandbox directory on disk → use it.
-4. **Persisted sandbox path** — Stored path is under `{app_data}/session-sandboxes/` and not a user pick → canonical default sandbox for this run (migrates off legacy per-conversation paths).
-5. **Default sandbox** — Create or reuse:
-   - `{app_data}/session-sandboxes/{sanitize(session_user_id)}/` when `session_user_id` is non-empty
-   - `{app_data}/session-sandboxes/_anonymous/{sanitize(conversation_id)}/` when it is empty
+4. **Persisted legacy sandbox path** — Stored path is under `{app_data}/session-sandboxes/` and not a user pick → the default workspace for this run. The legacy tree is **not** recreated.
+5. **Default workspace** — Create or reuse:
+   - `{app_data}/users/{user_key}/data/workspaces/default` when `session_user_id` is non-empty
+   - `{app_data}/users/anon/{sanitize(conversation_id)}/data/workspaces/default` when it is empty
+   - `/data/workspaces/default` inside a sandbox Environment (the mounted form of the same tree)
+
+Single source: `user_data_paths::default_session_workspace` (`default_user_workspace` for the logged-in case).
 
 **No cross-conversation inheritance.** The old `latest_other_workspace_root` behavior is removed.
 
@@ -37,25 +40,29 @@ WebView lacks `randomUUID` — otherwise boot and send crash with
 use the same id after `sanitize_storage_dir_segment` (hyphens kept). Do not invent ad-hoc
 base36 session ids — opaque non-UUID strings are easy for models to mistype in tool args.
 
-## Session sandbox layout
+## Default workspace layout
 
 | Case | Path |
 | --- | --- |
-| Logged-in / IM user id present | `{app_data}/session-sandboxes/{session_user_id}/` |
-| Anonymous (no `session_user_id`) | `{app_data}/session-sandboxes/_anonymous/{conversation_id}/` |
+| Logged-in / IM user id present | `{app_data}/users/{user_key}/data/workspaces/default` |
+| Anonymous (no `session_user_id`) | `{app_data}/users/anon/{conversation_id}/data/workspaces/default` |
+| Inside a sandbox Environment | `/data/workspaces/default` |
 
-That logged-in sandbox path is also the **默认项目** `workspaceRoot` for that user
-(see [session-user-id.md](session-user-id.md) Projects section).
+That logged-in path is also the **默认项目** `workspaceRoot` for that user
+(see [session-user-id.md](session-user-id.md) Projects section). 存量默认项目在启动时和每次
+保存元数据时对齐到这个路径；用户自己选过的项目目录不会被改写。
 
-- Multiple conversations for the same user **share** one sandbox directory.
-- Sandbox directories are created on **first chat run**, not when clearing workspace in the UI.
+- Multiple conversations for the same user **share** one default workspace.
+- The default workspace is created on **first chat run**, not when clearing workspace in the UI.
+- `session-sandboxes/{session_user_id}/` is **legacy**：仍可识别，但指向它的会话 / 子代理设置
+  会回退到默认工作区（旧目录原样保留，不迁移）。
 - **Legacy** `{session-sandboxes}/{conversation_id}/` dirs are deleted on conversation delete only; new runs do not use them.
 
-`pointer-server` (web) uses the same sandbox tree — not a separate `{app_data}/{platform_user_id}/` default.
+`pointer-server` (web) uses the same tree — not a separate `{app_data}/{platform_user_id}/` default.
 
 ## Sub-agents (`run_subagent`)
 
-Priority: explicit tool `workspaceRoot` → parent session workspace → default sandbox (`workspace_delegation.rs`).
+Priority: explicit tool `workspaceRoot` → parent session workspace → default workspace (`workspace_delegation.rs`).
 
 See [pointer-run-subagent.md](pointer-run-subagent.md).
 
@@ -70,7 +77,7 @@ On conversation delete, Pointer removes:
 - Legacy `{session-sandboxes}/{conversation_id}/`
 - Anonymous `{session-sandboxes}/_anonymous/{conversation_id}/`
 
-It does **not** remove a shared user sandbox `{session-sandboxes}/{session_user_id}/`.
+It does **not** remove a legacy shared sandbox `{session-sandboxes}/{session_user_id}/`, and never removes the default workspace `users/{user_key}/data/workspaces/default`.
 
 ## AGENTS.md vs session workspace
 

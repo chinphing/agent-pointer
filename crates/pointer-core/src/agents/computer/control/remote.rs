@@ -4,12 +4,28 @@
 //! Script generation is **pure** and unit-tested; the transport is a trait so
 //! the HTTP client can be added without touching the action mapping.
 //!
+//! # Status: reserved for OSWorld evaluation — not wired up
+//!
+//! This module is **prepared, not connected**. It exists so the action mapping
+//! can be checked against OSWorld without a VM, but nothing in the product
+//! selects it yet:
+//!
+//! - the only `RemoteTransport` implementation in the tree is the test double
+//!   `RecordingTransport` (below); there is no HTTP client;
+//! - `RemoteControl::new` has no production call site;
+//! - `control_for_conversation` returns either `SandboxControl` or
+//!   `LocalControl` — it never returns `RemoteControl`.
+//!
+//! Do not assume remote control is available, and do not treat remote-only
+//! symptoms as production bugs, until a transport is actually wired in.
+//!
 //! # Deviations from OSWorld `execute_action` (verify before evaluation)
 //!
 //! | action | OSWorld | here | why |
 //! |---|---|---|---|
 //! | `MOVE_TO` | `moveTo(x, y, duration=, tween=easeInQuad)` | `moveTo(x, y)` | the VM needs no human-like easing; no artificial delay |
 //! | `WAIT` | no-op | no script | OSWorld treats it as a terminal signal; pacing lives in the tool layer |
+//! | `TYPING` | `typewrite(t)` | `typewrite(t)` for ASCII, `pyperclip.copy` + `ctrl+v` otherwise | `typewrite` silently drops non-ASCII; the VM's own clipboard is reachable, the host one is not |
 //!
 //! Everything else is emitted one-for-one.
 
@@ -19,6 +35,10 @@ use super::ComputerControl;
 use crate::agents::computer::input::actions::MouseButton;
 
 /// Executes generated scripts and answers observation calls on the remote host.
+///
+/// **No production implementation.** The only implementor in the tree is the
+/// test double `RecordingTransport`; the HTTP client for an OSWorld VM was
+/// never written. This trait only describes the shape such a client would have.
 pub trait RemoteTransport: Send + Sync {
     /// Run one pyautogui script on the VM.
     fn execute(&self, script: &str) -> Result<()>;
@@ -31,6 +51,10 @@ pub trait RemoteTransport: Send + Sync {
 }
 
 /// Remote implementation of [`ComputerControl`].
+///
+/// Reserved for OSWorld evaluation: reachable only by constructing it directly,
+/// as the tests in this module do. No production code path builds one — see the
+/// module docs above.
 pub struct RemoteControl {
     transport: Box<dyn RemoteTransport>,
 }
@@ -77,12 +101,7 @@ pub fn move_to_script(x: i32, y: i32) -> String {
 }
 
 /// `CLICK`. `x`/`y` are omitted when the click targets the current pointer.
-pub fn click_script(
-    button: MouseButton,
-    x: Option<i32>,
-    y: Option<i32>,
-    clicks: u32,
-) -> String {
+pub fn click_script(button: MouseButton, x: Option<i32>, y: Option<i32>, clicks: u32) -> String {
     let mut args = format!("button='{}'", button_name(button));
     if let (Some(x), Some(y)) = (x, y) {
         args.push_str(&format!(", x={x}, y={y}"));
@@ -110,6 +129,47 @@ pub fn scroll_script(dx: i32, dy: i32) -> String {
     parts.join("\n")
 }
 
+/// 非 ASCII 文本走 VM 内部剪贴板时，缺 `pyperclip` 的显式报错文案。
+///
+/// 降级回 `typewrite` 等于继续丢字（它只认键盘映射里存在的键），所以这里宁可失败。
+const PYPERCLIP_MISSING: &str =
+    "远程 VM 缺少 pyperclip，非 ASCII 文本无法输入（在 VM 内 pip install pyperclip）";
+
+/// `TYPING`.
+///
+/// `pyautogui.typewrite` 只认键盘映射里存在的键：中文、emoji 会被**静默丢弃**
+/// （实测 "腾讯财报0700" 只进去 "0700"，退出码还是 0）。远程档位没有宿主 ↔ VM
+/// 剪贴板通道，但 VM 自己有一块剪贴板——非 ASCII 改走 `pyperclip.copy` + `ctrl+v`，
+/// 粘完把 VM 原本的剪贴板写回去。
+pub fn typing_script(text: &str) -> String {
+    if text.is_ascii() {
+        return format!("pyautogui.typewrite({})", python_str(text));
+    }
+    let lines: Vec<String> = vec![
+        "import pyautogui as _pg".into(),
+        "try:".into(),
+        "    import pyperclip as _pc".into(),
+        "except Exception:".into(),
+        format!("    raise RuntimeError({})", python_str(PYPERCLIP_MISSING)),
+        // 先存原剪贴板；读不到（空剪贴板 / 后端异常）就不做恢复。
+        "try:".into(),
+        "    _prev = _pc.paste()".into(),
+        "except Exception:".into(),
+        "    _prev = None".into(),
+        format!("_pc.copy({})", python_str(text)),
+        "_pg.hotkey('ctrl', 'v')".into(),
+        "if _prev is not None:".into(),
+        "    import time as _t".into(),
+        // 给目标应用一点时间读完剪贴板，否则粘出来的是恢复后的旧内容。
+        "    _t.sleep(0.08)".into(),
+        "    try:".into(),
+        "        _pc.copy(_prev)".into(),
+        "    except Exception:".into(),
+        "        pass".into(),
+    ];
+    lines.join("\n")
+}
+
 /// `HOTKEY`.
 pub fn hotkey_script(keys: &[String]) -> String {
     let args: Vec<String> = keys.iter().map(|k| python_str(k)).collect();
@@ -135,11 +195,17 @@ impl ComputerControl for RemoteControl {
     }
 
     fn mouse_down(&self, button: MouseButton) -> Result<()> {
-        self.run(format!("pyautogui.mouseDown(button='{}')", button_name(button)))
+        self.run(format!(
+            "pyautogui.mouseDown(button='{}')",
+            button_name(button)
+        ))
     }
 
     fn mouse_up(&self, button: MouseButton) -> Result<()> {
-        self.run(format!("pyautogui.mouseUp(button='{}')", button_name(button)))
+        self.run(format!(
+            "pyautogui.mouseUp(button='{}')",
+            button_name(button)
+        ))
     }
 
     fn right_click(&self, x: i32, y: i32) -> Result<()> {
@@ -159,7 +225,7 @@ impl ComputerControl for RemoteControl {
     }
 
     fn typing(&self, text: &str) -> Result<()> {
-        self.run(format!("pyautogui.typewrite({})", python_str(text)))
+        self.run(typing_script(text))
     }
 
     fn press(&self, key: &str) -> Result<()> {
@@ -215,6 +281,32 @@ impl ComputerControl for RemoteControl {
     fn cursor_position(&self) -> Result<(i32, i32)> {
         self.transport.cursor_position()
     }
+
+    /// 远程沙箱只有一块虚拟屏，编号固定 `0`。
+    fn monitors(&self) -> Result<Vec<crate::models::ComputerMonitor>> {
+        let (width, height) = self.transport.screen_size()?;
+        Ok(vec![crate::models::ComputerMonitor {
+            id: "0".to_string(),
+            left: 0,
+            top: 0,
+            width: width.max(1) as i32,
+            height: height.max(1) as i32,
+            is_primary: true,
+            work_area: None,
+        }])
+    }
+
+    /// 远程 VM 的剪贴板没有读回通道：`RemoteTransport` 只能执行脚本、取截图。
+    ///
+    /// 明确报「不支持」，**不**回落到宿主剪贴板——那会把用户 Mac 上复制的内容
+    /// 当成 VM 里的剪贴板交给模型。
+    fn set_clipboard_text(&self, _text: &str) -> Result<()> {
+        anyhow::bail!("远程桌面后端不支持写剪贴板（没有回读通道）；请在 VM 内用键盘输入")
+    }
+
+    fn get_clipboard_text(&self) -> Result<Option<String>> {
+        anyhow::bail!("远程桌面后端不支持读剪贴板（没有回读通道）")
+    }
 }
 
 #[cfg(test)]
@@ -262,14 +354,143 @@ mod tests {
         assert_eq!(only_script(&s), "pyautogui.moveTo(10, 20)");
     }
 
+    /// 远程 VM 只有一块屏；编号固定，尺寸来自 transport。
+    #[test]
+    fn monitors_report_the_single_vm_display() {
+        let (c, _) = control();
+        let monitors = c.monitors().unwrap();
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].id, "0");
+        assert_eq!((monitors[0].width, monitors[0].height), (1920, 1080));
+        assert!(monitors[0].is_primary);
+    }
+
+    /// 没有回读通道的剪贴板必须报「不支持」，不能悄悄落到宿主剪贴板。
+    #[test]
+    fn clipboard_is_unsupported_not_hosted() {
+        let (c, s) = control();
+        let set_err = c.set_clipboard_text("x").unwrap_err().to_string();
+        let get_err = c.get_clipboard_text().unwrap_err().to_string();
+        assert!(
+            set_err.contains("不支持"),
+            "写剪贴板的错误要说清「不支持」: {set_err}"
+        );
+        assert!(
+            get_err.contains("不支持"),
+            "读剪贴板的错误要说清「不支持」: {get_err}"
+        );
+        assert!(s.lock().unwrap().is_empty(), "剪贴板不该发脚本到 VM");
+    }
+
+    /// 宿主剪贴板的读写探针：`pbcopy` / `pbpaste` 是独立进程，不碰本进程的
+    /// AppKit。`cargo test` 的用例跑在派生线程上，走 `platform::clipboard`
+    /// 会等主队列 5 秒然后超时（用例线程永远不排空主队列）。
+    ///
+    /// `Drop` 里还原用户原本的剪贴板内容，用例中途 panic 也不把哨兵值留在机器上。
+    #[cfg(target_os = "macos")]
+    struct HostClipboard(Option<String>);
+
+    #[cfg(target_os = "macos")]
+    impl HostClipboard {
+        fn save() -> Self {
+            let saved = std::process::Command::new("pbpaste")
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+            Self(saved)
+        }
+
+        fn write(text: &str) {
+            use std::io::Write as _;
+            let mut child = std::process::Command::new("pbcopy")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn pbcopy");
+            child
+                .stdin
+                .as_mut()
+                .expect("pbcopy stdin")
+                .write_all(text.as_bytes())
+                .expect("write sentinel to pbcopy");
+            assert!(child.wait().expect("wait pbcopy").success(), "pbcopy failed");
+        }
+
+        fn read() -> String {
+            let out = std::process::Command::new("pbpaste")
+                .output()
+                .expect("run pbpaste");
+            assert!(out.status.success(), "pbpaste failed");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for HostClipboard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(previous) => Self::write(previous),
+                // 原本没有文本（空剪贴板或图片）：清成空串，别留哨兵。
+                None => Self::write(""),
+            }
+        }
+    }
+
+    /// 剪贴板「不支持」的完整契约：**报错**、**文案说清不支持**、**不碰宿主剪贴板**。
+    ///
+    /// 最后一条才是重点：悄悄回落到宿主剪贴板，模型就会把用户 Mac 上复制的内容
+    /// 当成 VM 里的剪贴板。这里先往宿主剪贴板写一个哨兵值，调用前后各读一次。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clipboard_calls_leave_the_host_clipboard_alone() {
+        const SENTINEL: &str = "pointer-remote-clipboard-sentinel-9f2c";
+
+        let host = HostClipboard::save();
+        HostClipboard::write(SENTINEL);
+        assert_eq!(
+            HostClipboard::read(),
+            SENTINEL,
+            "宿主剪贴板没写进去，用例前提不成立"
+        );
+
+        let (c, scripts) = control();
+        let set_err = c
+            .set_clipboard_text("remote-should-not-touch-host")
+            .unwrap_err()
+            .to_string();
+        let get_err = c.get_clipboard_text().unwrap_err().to_string();
+
+        assert!(
+            set_err.contains("不支持"),
+            "写剪贴板的错误要说清「不支持」: {set_err}"
+        );
+        assert!(
+            get_err.contains("不支持"),
+            "读剪贴板的错误要说清「不支持」: {get_err}"
+        );
+        assert!(
+            !get_err.contains(SENTINEL) && !set_err.contains(SENTINEL),
+            "远程剪贴板的错误把宿主剪贴板内容带出来了: set={set_err} get={get_err}"
+        );
+
+        assert_eq!(
+            HostClipboard::read(),
+            SENTINEL,
+            "远程剪贴板调用动了宿主剪贴板（哨兵值被覆盖）"
+        );
+        assert!(
+            scripts.lock().unwrap().is_empty(),
+            "剪贴板不该发脚本到 VM"
+        );
+        eprintln!("remote clipboard: set_err={set_err} | get_err={get_err} | host clipboard after calls={:?}", HostClipboard::read());
+        drop(host);
+    }
+
     #[test]
     fn click_covers_positioned_and_bare_forms() {
         let (c, s) = control();
         c.click(MouseButton::Left, Some(1), Some(2), 1).unwrap();
-        assert_eq!(
-            only_script(&s),
-            "pyautogui.click(button='left', x=1, y=2)"
-        );
+        assert_eq!(only_script(&s), "pyautogui.click(button='left', x=1, y=2)");
 
         let (c, s) = control();
         c.click(MouseButton::Left, Some(1), Some(2), 2).unwrap();
@@ -357,6 +578,89 @@ mod tests {
         );
     }
 
+    /// 纯 ASCII 仍然走 `typewrite`：快、无副作用，不该碰 VM 剪贴板。
+    #[test]
+    fn typing_ascii_uses_typewrite_only() {
+        let (c, s) = control();
+        c.typing("hello world").unwrap();
+        let script = only_script(&s);
+        assert_eq!(script, "pyautogui.typewrite('hello world')");
+        assert!(
+            !script.contains("pyperclip"),
+            "ASCII 不该碰剪贴板: {script}"
+        );
+    }
+
+    /// 非 ASCII 走 VM 内部剪贴板：先存原剪贴板 → 写入新内容 → `ctrl+v` → 写回。
+    /// 任何一步缺了都会回到「静默丢字」或「用户剪贴板被吃掉」。
+    #[test]
+    fn typing_non_ascii_uses_vm_clipboard_and_restores_it() {
+        let (c, s) = control();
+        c.typing("腾讯财报0700").unwrap();
+        let script = only_script(&s);
+
+        assert!(
+            !script.contains("typewrite"),
+            "非 ASCII 不能落到 typewrite（会丢字）: {script}"
+        );
+        assert!(script.contains("import pyperclip as _pc"), "{script}");
+        assert!(script.contains("_prev = _pc.paste()"), "缺「先存原剪贴板」: {script}");
+        assert!(script.contains("_pc.copy('腾讯财报0700')"), "{script}");
+        assert!(script.contains("_pg.hotkey('ctrl', 'v')"), "{script}");
+        assert!(
+            script.contains("_t.sleep(0.08)"),
+            "粘完要留时间给目标应用: {script}"
+        );
+        assert!(
+            script.contains("_pc.copy(_prev)"),
+            "缺「粘完写回原剪贴板」: {script}"
+        );
+
+        let at = |needle: &str| {
+            script
+                .find(needle)
+                .unwrap_or_else(|| panic!("脚本里没有 {needle}: {script}"))
+        };
+        assert!(
+            at("_prev = _pc.paste()") < at("_pc.copy('腾讯财报0700')"),
+            "必须先存原剪贴板再写新内容: {script}"
+        );
+        assert!(
+            at("_pc.copy('腾讯财报0700')") < at("_pg.hotkey('ctrl', 'v')"),
+            "先写剪贴板再粘贴: {script}"
+        );
+        assert!(
+            at("_pg.hotkey('ctrl', 'v')") < at("_pc.copy(_prev)"),
+            "粘完才写回原剪贴板: {script}"
+        );
+    }
+
+    /// 非 ASCII 路径同样走 `python_str`：引号、换行、反斜杠都要转义成合法 Python。
+    #[test]
+    fn typing_non_ascii_escapes_the_pasted_literal() {
+        let (c, s) = control();
+        c.typing("中文'x'\n\\ok").unwrap();
+        let script = only_script(&s);
+        assert!(
+            script.contains("_pc.copy('中文\\'x\\'\\n\\\\ok')"),
+            "粘贴内容转义不对: {script}"
+        );
+    }
+
+    /// VM 里没有 `pyperclip` 时必须显式失败，**不**降级回 `typewrite`（那会继续丢字）。
+    #[test]
+    fn typing_without_pyperclip_fails_loudly() {
+        let (c, s) = control();
+        c.typing("中文").unwrap();
+        let script = only_script(&s);
+        assert!(script.contains("raise RuntimeError("), "{script}");
+        assert!(
+            script.contains("缺少 pyperclip") && script.contains("非 ASCII 文本无法输入"),
+            "报错要说明「VM 缺 pyperclip，中文无法输入」: {script}"
+        );
+        assert!(!script.contains("typewrite"), "{script}");
+    }
+
     #[test]
     fn hotkey_quotes_each_key() {
         let (c, s) = control();
@@ -429,7 +733,8 @@ mod tests {
             },
             Row {
                 action: "DRAG_TO",
-                expected: "pyautogui.dragTo(120, 240, duration=1.0, button='left', mouseDownUp=True)",
+                expected:
+                    "pyautogui.dragTo(120, 240, duration=1.0, button='left', mouseDownUp=True)",
                 call: |c| c.drag_to(120, 240).unwrap(),
             },
             Row {
@@ -482,11 +787,17 @@ mod tests {
         ] {
             let (c, s) = control();
             c.mouse_down(button).unwrap();
-            assert_eq!(only_script(&s), format!("pyautogui.mouseDown(button='{name}')"));
+            assert_eq!(
+                only_script(&s),
+                format!("pyautogui.mouseDown(button='{name}')")
+            );
 
             let (c, s) = control();
             c.mouse_up(button).unwrap();
-            assert_eq!(only_script(&s), format!("pyautogui.mouseUp(button='{name}')"));
+            assert_eq!(
+                only_script(&s),
+                format!("pyautogui.mouseUp(button='{name}')")
+            );
 
             let (c, s) = control();
             c.click(button, Some(3), Some(4), 1).unwrap();

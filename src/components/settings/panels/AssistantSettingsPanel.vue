@@ -115,6 +115,28 @@ const MEDIA_THINKING_OPTIONS = computed(() => thinkingIntensityOptions())
 
 <template>
   <div class="flex-1 flex flex-col gap-5">
+    <!-- 个性化（共享）：置顶，避免长页滚动后像「没了」 -->
+    <section class="space-y-4" aria-labelledby="assistant-personalize-heading">
+      <div class="rounded-xl border border-border bg-[hsl(var(--card-elevated))] p-5 space-y-3">
+        <div>
+          <h4 id="assistant-personalize-heading" class="text-sm font-medium text-foreground flex items-center gap-2">
+            <UserRound class="w-4 h-4 text-accent" />{{ t('settings.assistant.personalize') }}
+          </h4>
+          <p class="mt-1 text-[11px] text-muted">
+            {{ t('settings.assistant.personalizeHint') }}
+          </p>
+        </div>
+        <textarea
+          v-model="userCodingRules"
+          rows="5"
+          maxlength="4000"
+          :placeholder="t('settings.assistant.personalizePlaceholder')"
+          class="w-full min-h-[7rem] px-3 py-2 rounded-lg bg-card border border-border text-sm text-foreground outline-none focus:border-accent/50 transition-colors resize-y"
+        />
+        <p class="text-[10px] text-muted text-right">{{ userCodingRules.length }} / 4000</p>
+      </div>
+    </section>
+
     <!-- 场景档位 -->
     <section class="space-y-4" aria-labelledby="assistant-scene-heading">
       <div class="rounded-xl border border-border bg-[hsl(var(--card-elevated))] p-5 space-y-4">
@@ -328,27 +350,6 @@ const MEDIA_THINKING_OPTIONS = computed(() => thinkingIntensityOptions())
       </div>
     </section>
 
-    <!-- 个性化 -->
-    <section class="space-y-4" aria-labelledby="assistant-personalize-heading">
-      <div class="rounded-xl border border-border bg-[hsl(var(--card-elevated))] p-5 space-y-3">
-        <div>
-          <h4 id="assistant-personalize-heading" class="text-sm font-medium text-foreground flex items-center gap-2">
-            <UserRound class="w-4 h-4 text-accent" />{{ t('settings.assistant.personalize') }}
-          </h4>
-          <p class="mt-1 text-[11px] text-muted">
-            {{ t('settings.assistant.personalizeHint') }}
-          </p>
-        </div>
-        <textarea
-          v-model="userCodingRules"
-          rows="5"
-          maxlength="4000"
-          :placeholder="t('settings.assistant.personalizePlaceholder')"
-          class="w-full min-h-[7rem] px-3 py-2 rounded-lg bg-card border border-border text-sm text-foreground outline-none focus:border-accent/50 transition-colors resize-y"
-        />
-        <p class="text-[10px] text-muted text-right">{{ userCodingRules.length }} / 4000</p>
-      </div>
-    </section>
     <!-- 场景三档模型映射弹窗 -->
     <SceneTierModelsModal :form="form" :scene="sceneModal ?? ''" :open="sceneModal !== null" @close="sceneModal = null" />
 

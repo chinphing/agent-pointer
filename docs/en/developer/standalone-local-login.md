@@ -86,7 +86,6 @@ display_name = "SSO"                        # optional; defaults to the provider
 [auth.providers.portal.token_lookup]
 ticket_param = "ticket"        # query parameter carrying the ticket (default)
 subject_path = "/sub"          # stable user id claim (default)
-nickname_path = "/name"        # optional display name claim
 # clock_skew_secs = 30         # tolerance for exp / iat (default 30)
 
 [auth.providers.portal.token_lookup.signing]
@@ -121,7 +120,7 @@ One stable, never-reused `sub` per person (employee id / email / IdP subject). A
 2. A new conversation writes that value through `ensure_session_user_id` (an existing value is not overwritten)
 3. Injected thread-locally during `run_chat`; the `terminal` child process gets the environment variable `SESSION_USER_ID=<provider-id>:<sub>`
 4. Sidebar **projects** (including the default project and working directory) are isolated per user id; each person gets their own
-   `{session-sandboxes}/{user-id}/` default project
+   `users/{user-key}/data/workspaces/default` default project
 
 Switching users in the same browser: log out first, then open a new callback URL with a fresh ticket — otherwise the original Cookie is still used.
 
@@ -181,6 +180,66 @@ Consequences:
 - A captcha fetched from one instance cannot be finished on another.
 
 `pointer-server auth doctor` reports this as its session-store check; see [cli.md](cli.md).
+
+## Enterprise OIDC login
+
+`kind = "oidc"`: the server reads the authorization / token / JWKS endpoints from `{issuer}/.well-known/openid-configuration`, sends the browser to the IdP, and verifies the ID token locally before writing the Cookie.
+
+```text
+POST /api/auth/login/start?provider=corp     → { authorize_url }   (SPA redirects to the IdP)
+GET  /api/auth/callback/corp?code=…&state=…  → 307 to /?auth=success once verified
+```
+
+```toml
+[auth.providers.corp]
+kind = "oidc"
+display_name = "Corporate SSO"
+issuer = "https://sso.example.com/realms/acme"
+
+[auth.providers.corp.oidc]
+client_id = "pointer-web"
+client_secret = "replace-with-client-secret"
+scopes = ["profile", "email"]
+```
+
+- `client_secret` stays on the server; a public client (no secret) uses `auth = "none"`, and PKCE is on by default.
+- Identity comes from the ID token's `subject_path` (default `/sub`) → session `user.id` → conversation `session_user_id` / terminal `SESSION_USER_ID`.
+- Callback URLs are built from `public_url`: **never add a trailing `/`**, or it becomes `//api/auth/callback/corp`, which matches no route (the user bounces back to the login page and the server log shows no callback request).
+- Field tables and defaults: the `[auth.providers.<id>]` section of [`standalone-deployment.md`](standalone-deployment.md).
+
+## Standard OAuth2 + userinfo login
+
+`kind = "oauth2_userinfo"` has no discovery: all three endpoints are written by hand — `authorize` (browser hop), `token` (code → access token), `userinfo` (identity).
+
+```text
+POST /api/auth/login/start?provider=corp-oauth → { authorize_url }   (SPA redirects to authorize.url)
+GET  /api/auth/callback/corp-oauth?code=…      → token.url → userinfo.url → 307 /?auth=success
+```
+
+```toml
+[auth.providers.corp-oauth]
+kind = "oauth2_userinfo"
+display_name = "Corporate account"
+issuer = "https://idp.example.com"
+
+[auth.providers.corp-oauth.authorize]
+url = "https://idp.example.com/oauth2/authorize"
+scope = "openid profile"
+
+[auth.providers.corp-oauth.token]
+url = "https://idp.example.com/oauth2/token"
+client_id = "pointer-web"
+client_secret = "replace-with-client-secret"
+encoding = "form"
+
+[auth.providers.corp-oauth.userinfo]
+url = "https://idp.example.com/oauth2/userinfo"
+subject_path = "/sub"
+```
+
+- Implementations that ignore RFC 6749 are adapted with fields: `token.encoding` defaults to `json`, so a standard endpoint needs `form`; parameter names can be overridden one by one (`code_param`, `client_id_param`, …; `""` omits the parameter); `userinfo.token_auth` + `token_name` + `token_prefix` decide whether the token travels in a header, query or body, and `token_prefix = ""` sends the raw token.
+- Identity comes from `userinfo.subject_path` (default `/sub`; vendor-specific ids such as `/unionId` also work).
+- Field tables and defaults: the `[auth.providers.<id>]` section of [`standalone-deployment.md`](standalone-deployment.md).
 
 ## Relationship to the cloud computer
 

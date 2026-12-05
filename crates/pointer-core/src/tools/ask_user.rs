@@ -142,7 +142,7 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
 }
 
 pub fn register_all(reg: &ToolRegistry) {
-    let handler: ToolHandler = Arc::new(|_args| {
+    let handler: ToolHandler = Arc::new(|_ctx, _args| {
         Err(anyhow!(
             "ask_user is executed by the chat runtime, not synchronous invoke"
         ))

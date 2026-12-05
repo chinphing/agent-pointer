@@ -22,9 +22,64 @@ use super::input::actions::MouseButton;
 
 pub mod local;
 pub mod remote;
+pub mod sandbox;
 
 pub use local::LocalControl;
 pub use remote::{RemoteControl, RemoteTransport};
+pub use sandbox::SandboxControl;
+
+/// 按会话挑控制后端：有桌面的执行环境走它自己的桌面，local 会话走宿主。
+///
+/// 这一步必须按会话解析——同一个进程里可能一个会话在沙箱里跑、
+/// 另一个在宿主跑。`fallback` 是宿主后端（进程级构造的那份）。
+///
+/// 会话运行在 headless（没有桌面）等沙箱档位时**拒绝**，不回落宿主：
+/// 否则 agent 的键鼠输入会直接落到运行 app 的那台机器上。
+pub fn control_for_conversation(
+    fallback: &std::sync::Arc<dyn ComputerControl>,
+    conversation_id: &str,
+) -> anyhow::Result<std::sync::Arc<dyn ComputerControl>> {
+    if let Some(control) = sandbox_desktop_for(conversation_id) {
+        return Ok(control);
+    }
+    crate::env::ensure_host_execution_allowed(conversation_id, "键鼠桌面操作")?;
+    Ok(fallback.clone())
+}
+
+/// 会话的桌面如果由**执行环境自己**提供（容器、远程沙箱），返回驱动它的控制后端。
+///
+/// 判据是 `capabilities().desktop`，不是后端类型：envd 沙箱只要声明有桌面，
+/// 这里自动接上，不需要再改一次选路。返回 `None` 表示桌面在宿主上。
+pub fn sandbox_desktop_for(conversation_id: &str) -> Option<std::sync::Arc<dyn ComputerControl>> {
+    Some(std::sync::Arc::new(SandboxControl::new(sandbox_env_for(
+        conversation_id,
+    )?)))
+}
+
+/// 桌面由执行环境提供时，返回那个环境本身。
+///
+/// 应用清单/启动、剪贴板这些要按环境读写（`.desktop`、X 选择区），光有控制
+/// 后端不够。
+pub fn sandbox_env_for(
+    conversation_id: &str,
+) -> Option<std::sync::Arc<dyn crate::env::Environment>> {
+    let env = crate::env::session_env::env_for_conversation(conversation_id)?;
+    env_provides_desktop(env.as_ref()).then_some(env)
+}
+
+/// 这次调用的桌面是不是由**执行环境自己**提供（容器 / 远程沙箱）。
+///
+/// local 档位是**宿主**桌面，不是"环境提供的桌面"：
+/// `Capabilities::local().desktop` 表示"这台机器有桌面"，把它当成沙箱桌面会让
+/// 鼠标键盘工具去宿主上跑 `xdotool`，应用清单也会去读容器的 `.desktop`。
+/// 宿主桌面走调用方传的 fallback（`LocalControl`）与 `platform::app_access`。
+///
+/// 判据只看环境能力，**不看宿主 OS**：同一台 macOS 上既有容器会话也有宿主会话，
+/// 按 `cfg!(target_os = "macos")` 分支会把容器会话送到 AppKit 上（服务端进程没有
+/// 主循环，`exec_sync` 永远不返回，整个回合卡死）。
+pub fn env_provides_desktop(env: &dyn crate::env::Environment) -> bool {
+    env.kind() != crate::env::EnvKind::Local && env.capabilities().desktop
+}
 
 /// The OSWorld `computer_13` actions plus screen observation.
 pub trait ComputerControl: Send + Sync {
@@ -35,13 +90,8 @@ pub trait ComputerControl: Send + Sync {
     ///
     /// `clicks` is 1 or 2. Implementations must reject counts they cannot
     /// express rather than silently collapsing them to 1.
-    fn click(
-        &self,
-        button: MouseButton,
-        x: Option<i32>,
-        y: Option<i32>,
-        clicks: u32,
-    ) -> Result<()>;
+    fn click(&self, button: MouseButton, x: Option<i32>, y: Option<i32>, clicks: u32)
+        -> Result<()>;
 
     /// `MOUSE_DOWN` — press a button at the current pointer.
     fn mouse_down(&self, button: MouseButton) -> Result<()>;
@@ -94,4 +144,154 @@ pub trait ComputerControl: Send + Sync {
 
     /// Pointer position in logical screen pixels (diagnostics only).
     fn cursor_position(&self) -> Result<(i32, i32)>;
+
+    /// 这个桌面有几块屏、各自编号是什么。
+    ///
+    /// 必须是**这个后端自己的**显示器列表：容器后端只有一块虚拟屏，宿主的
+    /// `xcap` 枚举出来的是 Mac 的屏。调用点（`[CUR_SCREEN]` 前导、`use_screen`）
+    /// 只允许从这里取，不许直接问 OS。
+    ///
+    /// 没有默认实现：新增后端时编译器会强制回答「你的桌面有几块屏」，
+    /// 而不是让它静默继承一个宿主的答案。
+    fn monitors(&self) -> Result<Vec<crate::models::ComputerMonitor>>;
+
+    /// 写系统剪贴板。容器后端覆盖成容器内的 X 剪贴板——
+    /// 宿主剪贴板和容器剪贴板是两个世界，写错了粘贴出来就是空。
+    ///
+    /// **没有默认实现**：默认写成宿主剪贴板等于「忘了覆盖 = 静默写用户的
+    /// Mac」，而容器里粘贴出来是空内容，症状离原因很远。未实现的后端必须
+    /// 明确报错。
+    fn set_clipboard_text(&self, text: &str) -> Result<()>;
+
+    /// 读系统剪贴板（用于粘贴后恢复原内容）。
+    ///
+    /// 同 [`set_clipboard_text`](Self::set_clipboard_text)：没有默认实现，
+    /// 未实现的后端报错而不是读宿主剪贴板。
+    fn get_clipboard_text(&self) -> Result<Option<String>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// local 档位是**宿主**桌面：必须交给 fallback（`LocalControl`），
+    /// 不能让 `SandboxControl` 去宿主上跑 `xdotool` / `import`。
+    #[test]
+    fn local_session_is_not_a_sandbox_desktop() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let dir = tempfile::tempdir().unwrap();
+        crate::env::session_env::remember_local_for_test("conv-local-control", dir.path());
+        assert!(
+            sandbox_env_for("conv-local-control").is_none(),
+            "local 档位不能当成沙箱桌面"
+        );
+        assert!(sandbox_desktop_for("conv-local-control").is_none());
+        crate::env::session_env::release("conv-local-control");
+    }
+
+    #[test]
+    fn unknown_conversation_has_no_sandbox_desktop() {
+        assert!(sandbox_env_for("conv-never-bound").is_none());
+    }
+
+    /// 只用来做 fallback 身份比较的占位后端：本测试不会真的调用它。
+    struct NoopControl;
+
+    impl ComputerControl for NoopControl {
+        fn move_to(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+        fn click(
+            &self,
+            _button: MouseButton,
+            _x: Option<i32>,
+            _y: Option<i32>,
+            _clicks: u32,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn mouse_down(&self, _button: MouseButton) -> Result<()> {
+            Ok(())
+        }
+        fn mouse_up(&self, _button: MouseButton) -> Result<()> {
+            Ok(())
+        }
+        fn release_stranded_input(&self) -> Result<()> {
+            Ok(())
+        }
+        fn right_click(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+        fn double_click(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+        fn drag_to(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+        fn scroll(&self, _dx: i32, _dy: i32) -> Result<()> {
+            Ok(())
+        }
+        fn typing(&self, _text: &str) -> Result<()> {
+            Ok(())
+        }
+        fn press(&self, _key: &str) -> Result<()> {
+            Ok(())
+        }
+        fn key_down(&self, _key: &str) -> Result<()> {
+            Ok(())
+        }
+        fn key_up(&self, _key: &str) -> Result<()> {
+            Ok(())
+        }
+        fn hotkey(&self, _keys: &[String]) -> Result<()> {
+            Ok(())
+        }
+        fn wait(&self, _ms: u64) -> Result<()> {
+            Ok(())
+        }
+        fn screenshot(&self) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+        fn screen_size(&self) -> Result<(u32, u32)> {
+            Ok((1, 1))
+        }
+        fn cursor_position(&self) -> Result<(i32, i32)> {
+            Ok((0, 0))
+        }
+        fn monitors(&self) -> Result<Vec<crate::models::ComputerMonitor>> {
+            Ok(Vec::new())
+        }
+        fn set_clipboard_text(&self, _text: &str) -> Result<()> {
+            Ok(())
+        }
+        fn get_clipboard_text(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    /// 负向：headless 会话（无桌面）请求键鼠时必须失败，绝不能回落到宿主 fallback。
+    #[test]
+    fn headless_session_refuses_host_control_fallback() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let cid = "conv-headless-control-refused";
+        crate::env::session_env::remember_env_for_test(cid, crate::env::test_denied_env());
+        let fallback: std::sync::Arc<dyn ComputerControl> = std::sync::Arc::new(NoopControl);
+        let result = control_for_conversation(&fallback, cid);
+        crate::env::session_env::release(cid);
+        assert!(result.is_err(), "headless 会话不能回落到宿主键鼠");
+    }
+
+    /// 正向：local 会话的宿主桌面就是 fallback，应当原样放行。
+    #[test]
+    fn local_session_uses_host_control_fallback() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let cid = "conv-local-control-allowed";
+        let dir = tempfile::tempdir().unwrap();
+        crate::env::session_env::remember_local_for_test(cid, dir.path());
+        let fallback: std::sync::Arc<dyn ComputerControl> = std::sync::Arc::new(NoopControl);
+        let result = control_for_conversation(&fallback, cid);
+        crate::env::session_env::release(cid);
+        let picked = result.expect("local 会话应当放行到宿主 fallback");
+        assert!(std::sync::Arc::ptr_eq(&picked, &fallback));
+    }
 }

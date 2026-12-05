@@ -292,7 +292,6 @@ app_data_dir = "/var/lib/pointer-server"
 # turn_elapsed_done = "Reimbursement form filled in"
 # brand_name = "Finance Assistant"
 # brand_icon = "/branding/logo.png"   # shared by top-left and bottom-left
-# desktop_snapshot_enabled = false    # unset = auto-detect displays
 # SSE first-frame padding (enable as needed behind a buffering reverse proxy)
 # sse_padding_enabled = false
 # sse_padding_bytes = 10240
@@ -415,7 +414,6 @@ Default connection mode per channel (set to `websocket` automatically after scan
 | `POINTER_SERVER_TURN_ELAPSED_DONE` | Prefix of the elapsed chip for a finished turn (optional) | `Work` |
 | `POINTER_SERVER_BRAND_NAME` | Product name in the sidebar / top bar (optional) | `Pointer` |
 | `POINTER_SERVER_BRAND_ICON` | Shared logo for top-left and bottom-left (optional) | `/app-icon.png` |
-| `POINTER_SERVER_DESKTOP_SNAPSHOT_ENABLED` | Desktop snapshot button (optional; unset = auto-detect displays) | automatic |
 | `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE first-frame padding | `false` |
 | `POINTER_SERVER_SSE_PADDING_BYTES` | Number of padding bytes | `10240` |
 | `POINTER_USAGE_REPORT_ENABLED` | Usage reporting | `false` |

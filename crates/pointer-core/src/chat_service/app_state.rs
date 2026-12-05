@@ -1,5 +1,5 @@
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Mutex as TokioMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
-use crate::agents::register_builtin_agents;
 use crate::extensions::ExtensionRegistry;
 use crate::models::{DebugSessionSettings, EffectiveSettingsView, PlatformSettings, UserSettings};
 use crate::platform_auth::{PlatformLoginCredentials, SharedPlatformAuth};
@@ -107,11 +106,18 @@ pub struct FileWriteLockManager {
 }
 
 impl FileWriteLockManager {
-    fn normalize_existing_or_future_path(path: &Path) -> anyhow::Result<PathBuf> {
+    fn normalize_existing_or_future_path(
+        ctx: &crate::session_ctx::SessionCtx,
+        path: &Path,
+    ) -> anyhow::Result<PathBuf> {
         let absolute = if path.is_absolute() {
             path.to_path_buf()
+        } else if let Some(stored) = stored_user_path_target(ctx, path) {
+            // 同一文件有两种写法：存库形态 `data:workspaces/...` 与环境内绝对路径。
+            // 锁键必须先归一到环境命名空间，否则并发写同一个文件会拿到两把锁。
+            stored
         } else {
-            let root = crate::tools::file::resolve_tool_workspace_root()
+            let root = crate::tools::file::resolve_tool_workspace_root(ctx)
                 .map_err(|error| anyhow::anyhow!("无法解析文件锁工作目录: {error}"))?;
             root.join(path)
         };
@@ -133,11 +139,14 @@ impl FileWriteLockManager {
         }
         let mut probe = cleaned.clone();
         let mut missing_suffix = PathBuf::new();
+        // 存在性与规范化都问分发点给出的环境：容器档位下锁的是 `/data/...`，
+        // 宿主文件系统上看不到这些路径。
+        let env = ctx.io();
         let canonical_base = loop {
-            if probe.exists() {
-                break probe
-                    .canonicalize()
-                    .map_err(|error| anyhow::anyhow!("无法规范化文件锁路径: {error}"))?;
+            if env.exists(&probe) {
+                break env.canonicalize(&probe).map_err(|error| {
+                    anyhow::anyhow!("无法规范化文件锁路径: {error}")
+                })?;
             }
             let Some(name) = probe.file_name().map(PathBuf::from) else {
                 return Err(anyhow::anyhow!(
@@ -177,9 +186,10 @@ impl FileWriteLockManager {
 
     pub async fn lock_path(
         &self,
+        ctx: &crate::session_ctx::SessionCtx,
         path: &Path,
     ) -> anyhow::Result<(OwnedMutexGuard<()>, Duration, PathBuf)> {
-        let normalized = Self::normalize_existing_or_future_path(path)?;
+        let normalized = Self::normalize_existing_or_future_path(ctx, path)?;
         let lock = {
             let mut locks = self.locks.lock().await;
             locks
@@ -191,6 +201,29 @@ impl FileWriteLockManager {
         let guard = lock.lock_owned().await;
         Ok((guard, wait_started.elapsed(), normalized))
     }
+}
+
+/// 存库形态的用户路径（`data:...` / `home:...`）→ 环境命名空间里的绝对路径。
+///
+/// 文件锁键只认环境路径：同一个文件既可能以存库形态 `data:workspaces/x/a.txt`
+/// 出现，也可能以环境内绝对路径 `/data/workspaces/x/a.txt` 出现，两种写法必须落到
+/// 同一把锁，否则并发写同一个文件时不互斥。
+///
+/// 不是存库形态（普通相对路径 / 宿主绝对路径）返回 `None`，由调用方按工作区解析。
+fn stored_user_path_target(
+    ctx: &crate::session_ctx::SessionCtx,
+    path: &Path,
+) -> Option<PathBuf> {
+    let text = path.to_string_lossy();
+    let stored = crate::user_data_paths::UserRelPath::decode(&text).ok()?;
+    let root = match stored.root {
+        crate::user_data_paths::UserRootKind::Home => ctx.home_root(),
+        crate::user_data_paths::UserRootKind::Data => ctx.data_root(),
+    };
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    Some(root.join(&stored.rel))
 }
 
 fn remove_terminal_input_by_request_id(
@@ -219,32 +252,22 @@ fn remove_terminal_input_by_request_id(
     }
 }
 
-fn open_conversation_store_with_fallback() -> Arc<crate::conversation_store::ConversationStore> {
-    match crate::conversation_store::global_store() {
-        Ok(store) => store,
-        Err(e) => {
-            log::warn!("conversation_store: open failed ({e:#}); using temp db");
-            let temp_path = std::env::temp_dir()
-                .join(format!("pointer-conversations-{}.db", uuid::Uuid::new_v4()));
-            match crate::conversation_store::ConversationStore::open(temp_path) {
-                Ok(store) => Arc::new(store),
-                Err(e2) => {
-                    log::error!("conversation_store: temp db failed ({e2:#}); using in-memory db");
-                    Arc::new(
-                        crate::conversation_store::ConversationStore::open(
-                            std::path::PathBuf::from(":memory:"),
-                        )
-                        .expect("conversation_store in-memory db"),
-                    )
-                }
-            }
-        }
-    }
+/// 当前线程绑定的插件作用域 id；没有绑定就返回空串。
+///
+/// 注册表不再自己查线程绑定：入口读一次这里再显式下传。空串与旧实现
+/// 「没有作用域 → 空桶 → 空列表 / 插件不存在」等价，不 panic。
+fn bound_plugin_scope() -> String {
+    crate::env::current_session()
+        .map(|session| session.scope().id.clone())
+        .unwrap_or_default()
 }
 
 /// 按 PluginRegistry 当前状态装配/注销插件能力（幂等）。
 /// - `Enabled` 插件 → [`crate::plugins::activation::activate_plugin`] 注册其工具/skill/agent/rule；
 /// - 其余（Discovered/Disabled/NeedsReauth/Rejected）→ 先按 plugin_id 注销（防止上次残留）。
+// 参数是「5 个注册表 + 注册表 + 作用域 + 环境」，都是装配必需的显式输入；收成结构体
+// 只是把同一份东西换个名字，反而让调用点更难读。
+#[allow(clippy::too_many_arguments)]
 fn apply_plugins(
     tools: &crate::tools::ToolRegistry,
     skills: &crate::skills::SkillRegistry,
@@ -252,17 +275,27 @@ fn apply_plugins(
     extensions: &crate::extensions::ExtensionRegistry,
     hooks: &crate::dispatcher::HookRegistry,
     plugins: &crate::plugins::registry::PluginRegistry,
+    scope: &str,
+    env: Option<&std::sync::Arc<dyn crate::env::Environment>>,
 ) {
     // 目录被外部删除的插件已从 registry 消失（遍历不到），先注销其残留能力。
-    for id in plugins.take_disappeared() {
+    for id in plugins.take_disappeared(scope) {
         crate::plugins::activation::deactivate_plugin(
             tools, skills, agents, extensions, hooks, &id,
         );
     }
-    for record in plugins.list() {
+    for record in plugins.list(scope) {
         if record.status == crate::plugins::registry::PluginStatus::Enabled {
+            // 装配要读插件目录：没有用户环境就没法判定路径属于哪一侧，跳过而不是按宿主读。
+            let Some(env) = env else {
+                log::warn!(
+                    "plugin {}: 跳过装配（当前线程没有用户执行环境）",
+                    record.id
+                );
+                continue;
+            };
             if let Err(err) = crate::plugins::activation::activate_plugin(
-                tools, skills, agents, extensions, hooks, &record,
+                tools, skills, agents, extensions, hooks, &record, env,
             ) {
                 log::warn!("plugin {}: 装配失败: {err:#}", record.id);
             }
@@ -281,8 +314,9 @@ fn sync_mcp_sessions(
     tools: &crate::tools::ToolRegistry,
     plugins: &crate::plugins::registry::PluginRegistry,
     sessions: &crate::plugins::mcp::McpSessionManager,
+    scope: &str,
 ) {
-    for record in plugins.list() {
+    for record in plugins.list(scope) {
         if record.status == crate::plugins::registry::PluginStatus::Enabled {
             if sessions.has_session(&record.id) {
                 continue;
@@ -346,10 +380,11 @@ fn sync_global_mcp_sessions_locked(
 /// MCP watchdog 轮询间隔（毫秒）。
 const MCP_WATCHDOG_INTERVAL_MS: u64 = 2_000;
 
-/// MCP watchdog 单轮：对已启用且声明了 MCP server 的插件，若会话不存在或
-/// 全部进程已退出，则（受指数退避约束）重建会话：关旧进程 → 注销 MCP 工具
-/// （保留 sidecar 工具）→ 重新启动 + 注册。连续失败达上限进入 degraded。
-/// P2b：同样处理全局（非插件）MCP 会话（key = `__global__`）。
+/// MCP watchdog 单轮，分两段（设计稿 §3D）：
+///
+/// 1. **插件段**——插件声明的 MCP server 是用户树资源，按用户逐个绑定环境后重启；
+/// 2. **全局段**——`__global__` 是进程级配置，不需要身份，保持原样。
+///
 /// pub(crate)：供 e2e 测试手动驱动一轮。
 pub(crate) fn mcp_watchdog_cycle(
     tools: &crate::tools::ToolRegistry,
@@ -357,13 +392,65 @@ pub(crate) fn mcp_watchdog_cycle(
     sessions: &crate::plugins::mcp::McpSessionManager,
     global_mcp: &RwLock<GlobalMcpConfig>,
 ) {
-    use crate::plugins::mcp::GLOBAL_MCP_KEY;
-    use crate::plugins::registry::PluginStatus;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    for record in plugins.list() {
+    restart_plugin_mcp_sessions(tools, plugins, sessions, now_ms);
+    restart_global_mcp_session(tools, sessions, global_mcp, now_ms);
+}
+
+/// 插件段：对每个已知用户绑定其执行环境，再跑一次「已启用插件的 MCP 会话」检查。
+///
+/// 用户来源见 [`crate::user_ctx::known_users_including_bound`]（磁盘已知用户 +
+/// 当前线程已绑定的用户）。单个用户环境建不出来（容器档位下沙箱没起）时只记日志
+/// 并跳过该用户——不能让整个循环 panic 或中断，也不能回落到宿主环境。
+fn restart_plugin_mcp_sessions(
+    tools: &crate::tools::ToolRegistry,
+    plugins: &crate::plugins::registry::PluginRegistry,
+    sessions: &crate::plugins::mcp::McpSessionManager,
+    now_ms: u64,
+) {
+    for uid in crate::user_ctx::known_users_including_bound() {
+        // 已绑定的同一用户沿用它（设置页 / 回合内 / 测试驱动），不再建第二份环境。
+        let bound = crate::env::current_session()
+            .filter(|session| crate::env::session_env::session_env_matches_user(session, &uid));
+        let session = match bound {
+            Some(session) => session,
+            None => match crate::user_ctx::get_or_create(&uid) {
+                Ok(user) => match crate::env::SessionEnv::wrap(&uid, "", user.io_arc()) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        log::warn!("mcp watchdog: 用户 {uid} 的环境不可绑定: {error:#}");
+                        continue;
+                    }
+                },
+                // 每 2 秒一轮，失败用户（容器档位没有运行中的沙箱）只记 debug，避免刷屏。
+                Err(error) => {
+                    log::debug!("mcp watchdog: 跳过用户 {uid}（没有可用的执行环境）: {error:#}");
+                    continue;
+                }
+            },
+        };
+        let _identity = crate::session_user_env::SessionUserIdGuard::enter(uid.clone());
+        let _env = crate::env::EnvironmentGuard::enter(session);
+        restart_plugin_mcp_sessions_for_current_user(tools, plugins, sessions, now_ms);
+    }
+}
+
+/// 对**当前绑定用户**的已启用插件做一轮 MCP 会话检查。
+///
+/// 会话不存在或全部进程已退出时（受指数退避约束）重建：关旧进程 → 注销 MCP 工具
+/// （保留 sidecar 工具）→ 重新启动 + 注册。连续失败达上限进入 degraded。
+fn restart_plugin_mcp_sessions_for_current_user(
+    tools: &crate::tools::ToolRegistry,
+    plugins: &crate::plugins::registry::PluginRegistry,
+    sessions: &crate::plugins::mcp::McpSessionManager,
+    now_ms: u64,
+) {
+    use crate::plugins::registry::PluginStatus;
+    let scope = bound_plugin_scope();
+    for record in plugins.list(&scope) {
         if record.status != PluginStatus::Enabled {
             continue;
         }
@@ -399,10 +486,19 @@ pub(crate) fn mcp_watchdog_cycle(
             }
         }
     }
+}
 
-    // P2b：全局（非插件）MCP。写锁贯穿 检查→重建→注册 全程，与
-    // `reload_global_mcp` 互斥；否则并发 reload 会在本循环装配途中
-    // （或反之）注销工具/关闭会话，造成工具短暂丢失的竞态。
+/// 全局段（进程级，不需要身份）：`__global__` 会话的检查与重建。
+///
+/// 写锁贯穿 检查→重建→注册 全程，与 `reload_global_mcp` 互斥；否则并发 reload
+/// 会在本循环装配途中（或反之）注销工具/关闭会话，造成工具短暂丢失的竞态。
+fn restart_global_mcp_session(
+    tools: &crate::tools::ToolRegistry,
+    sessions: &crate::plugins::mcp::McpSessionManager,
+    global_mcp: &RwLock<GlobalMcpConfig>,
+    now_ms: u64,
+) {
+    use crate::plugins::mcp::GLOBAL_MCP_KEY;
     let cfg = global_mcp.write();
     if cfg.decls.is_empty() {
         return;
@@ -440,9 +536,10 @@ pub(crate) fn mcp_watchdog_cycle(
 fn reconcile_enabled_plugin_skills(
     skills: &crate::skills::SkillRegistry,
     plugins: &crate::plugins::registry::PluginRegistry,
+    scope: &str,
 ) -> anyhow::Result<()> {
     let enabled_ids: Vec<String> = plugins
-        .list()
+        .list(scope)
         .iter()
         .filter(|r| r.status == crate::plugins::registry::PluginStatus::Enabled)
         .map(|r| r.id.clone())
@@ -535,8 +632,11 @@ pub struct GlobalMcpView {
 
 pub struct AppState {
     pub tools: Arc<ToolRegistry>,
-    pub skills: Arc<SkillRegistry>,
-    pub agents: Arc<crate::agents::AgentRegistry>,
+    /// Per-user skill catalogs (keyed by `user_key`). Prefer [`Self::skills_for`] /
+    /// [`Self::skills`] over holding a single process-global registry.
+    pub skill_store: Arc<crate::skills::SkillRegistryStore>,
+    /// Per-user agent catalogs (builtins seeded per bucket).
+    pub agent_store: Arc<crate::agents::AgentRegistryStore>,
     pub computer_state: Arc<crate::agents::computer::ComputerState>,
     pub platform_auth: SharedPlatformAuth,
     pub platform_config: SharedPlatformConfig,
@@ -594,10 +694,14 @@ pub struct AppState {
     pub jobs: super::job_supervisor::JobSupervisor,
     /// Parks token `finalize_run` until background jobs for that `run_id` finish.
     pub deferred_token_finalize: super::deferred_token_finalize::DeferredTokenFinalizeStore,
+    /// 进程入口形态：桌面壳恒为本地管理员。入口在启动时声明一次，构造时捕获，
+    /// 之后只读——判定不必每次再读进程级标记，测试也能按实例注入。
+    pub entry: crate::process_entry::ProcessEntry,
 }
 
 impl AppState {
-    pub fn new() -> Self {
+    /// 构造 AppState；会话库打不开就失败，启动阶段必须把原因报给调用方。
+    pub fn try_new() -> anyhow::Result<Self> {
         crate::shell_env::bootstrap_process_path_from_login_shell();
 
         let platform_mgr = PlatformConfigManager::new();
@@ -639,28 +743,25 @@ impl AppState {
         };
         crate::tools::builtin::register_all(&tools, task_board_store.clone());
         crate::memory::register_memory_tool(&tools, memory_store.clone());
-        let session_index = open_conversation_store_with_fallback();
+        // 会话库打不开就让构造失败：不降级临时库，也不退内存库。
+        let session_index = crate::conversation_store::global_store()
+            .map_err(|err| err.context("会话库打不开"))?;
         crate::session_search::register_session_search_tool(&tools, session_index.clone());
         crate::tools::cron_job::register(&tools, session_index.clone());
-        let skills = Arc::new(SkillRegistry::new());
-        crate::skills::builtin::register_all(&skills);
-        crate::tools::builtin::register_skill_tools(&tools, skills.clone());
-        if let Err(err) = skills.reload_meta() {
-            log::warn!("load external skills failed: {err}");
-        }
+        let skill_store = Arc::new(crate::skills::SkillRegistryStore::new());
+        crate::tools::builtin::register_skill_tools(&tools, skill_store.clone());
+        // Boot has no bound user env — do not populate a global catalog.
         let user_settings = storage::load_user_settings().unwrap_or_default();
         crate::tools::parallel::ParallelLimits::from_settings(
             &platform_mgr.effective_model_settings(&user_settings),
         )
         .log_startup(&platform_mgr.effective_model_settings(&user_settings));
-        let agents = Arc::new(crate::agents::AgentRegistry::new());
-        register_builtin_agents(&agents);
-        if let Err(err) = agents.reload_external() {
-            log::warn!("load external agents failed: {err}");
-        }
+        let agent_store = Arc::new(crate::agents::AgentRegistryStore::new());
+        // Seed computer pipeline config from builtins in the anon bucket.
+        let boot_agents = agent_store.for_user("");
         let platform_auth = Arc::new(crate::platform_auth::PlatformAuthManager::new());
         let computer_state = Arc::new(crate::agents::computer::ComputerState::new(
-            &agents,
+            &boot_agents,
             platform_auth.clone(),
             platform_config.clone(),
         ));
@@ -678,24 +779,29 @@ impl AppState {
 
         // Pointer 原生插件（P1）：扫描 + 装配已启用插件到 tools/skills/agents/extensions。
         let plugins = Arc::new(crate::plugins::registry::PluginRegistry::new());
-        if let Err(err) = plugins.scan() {
+        if let Err(err) = plugins.scan_bound() {
             log::warn!("plugin scan failed: {err:#}");
         }
+        let boot_skills = skill_store.for_user("");
+        // 构造期没有用户身份：装配留给 `init_launch` / 设置页入口（它们有绑定的环境）。
+        let boot_scope = bound_plugin_scope();
         apply_plugins(
             &tools,
-            &skills,
-            &agents,
+            &boot_skills,
+            &boot_agents,
             &extension_registry,
             &hooks,
             &plugins,
+            &boot_scope,
+            None,
         );
         let mcp_sessions = Arc::new(crate::plugins::mcp::McpSessionManager::new());
-        sync_mcp_sessions(&tools, &plugins, &mcp_sessions);
+        sync_mcp_sessions(&tools, &plugins, &mcp_sessions, &boot_scope);
         // P2b：全局（非插件）MCP——pointer-server.toml 装配；不绑定插件状态。
         let global_mcp = Arc::new(RwLock::new(GlobalMcpConfig::from_server_config()));
         sync_global_mcp_sessions(&tools, &global_mcp, &mcp_sessions);
         // 注意：启动时的插件技能兜底（reconcile）由 server/Tauri 启动流程调用
-        // `init_launch` 完成，避免 AppState::new 写入
+        // `init_launch` 完成，避免 AppState::try_new 写入
         // user_settings（保持构造无副作用，测试隔离契约）。
 
         // AGENTS.md: `~/.pointer/AGENTS.md` then git-root → workspace (system cacheable).
@@ -703,8 +809,8 @@ impl AppState {
 
         let state = Self {
             tools,
-            skills,
-            agents,
+            skill_store,
+            agent_store,
             computer_state,
             platform_auth,
             platform_config,
@@ -735,23 +841,187 @@ impl AppState {
             jobs: super::job_supervisor::JobSupervisor::new(),
             deferred_token_finalize:
                 super::deferred_token_finalize::DeferredTokenFinalizeStore::new(),
+            entry: crate::process_entry::current(),
         };
         state.spawn_mcp_watchdog();
-        state
+        let consoles = state.console_sessions.clone();
+        crate::conversation_execution::set_console_closer(move |cid| {
+            let closed = consoles.close_for_conversation(cid);
+            if closed > 0 {
+                log::info!(
+                    "app_state: conversation cleanup closed {closed} console tab(s) conversation={cid}"
+                );
+            }
+        });
+        Ok(state)
+    }
+
+    /// 构造 AppState；失败即 panic，给测试与不需要向上传播的调用点用。
+    pub fn new() -> Self {
+        Self::try_new().expect("AppState 初始化失败")
+    }
+
+    /// Skill catalog for an explicit session user id.
+    pub fn skills_for(&self, session_user_id: &str) -> Arc<SkillRegistry> {
+        self.skill_store.for_user(session_user_id)
+    }
+
+    /// Skill catalog for the runtime settings user.
+    ///
+    /// 拿不到身份时用 **anon 桶**：那是「匿名会话」这个真实存在的作用域
+    /// （启动期装配、匿名会话回合），不是把身份猜成某个用户。入口层若已知
+    /// 操作者，请直接用 [`Self::skills_for`] 显式传 uid。
+    pub fn skills(&self) -> Arc<SkillRegistry> {
+        match self.runtime_settings_user_id() {
+            Some(uid) => self.skills_for(&uid),
+            None => self.skills_for(""),
+        }
+    }
+
+    /// Agent catalog for an explicit session user id.
+    pub fn agents_for(&self, session_user_id: &str) -> Arc<crate::agents::AgentRegistry> {
+        self.agent_store.for_user(session_user_id)
+    }
+
+    /// Agent catalog for the runtime settings user.
+    ///
+    /// 无身份时同 [`Self::skills`]，用 anon 桶。
+    pub fn agents(&self) -> Arc<crate::agents::AgentRegistry> {
+        match self.runtime_settings_user_id() {
+            Some(uid) => self.agents_for(&uid),
+            None => self.agents_for(""),
+        }
     }
 
     /// 按 PluginRegistry 当前状态装配已启用插件（幂等）：对每个 `Enabled` 插件
     /// 注册能力到 tools/skills/agents/extensions；其余状态先按 plugin_id 注销。
     /// enable/disable/uninstall 后调用（由 server/Tauri 命令层驱动）。
-    pub fn apply_plugins(&self) {
+    ///
+    /// `env` 由调用方显式给出（入口刚绑定的那份）：这里不再查线程绑定，
+    /// 也不按部署档位兜底。
+    pub fn apply_plugins(&self, env: Option<&Arc<dyn crate::env::Environment>>) {
+        let skills = self.skills();
+        let agents = self.agents();
+        let scope = bound_plugin_scope();
         apply_plugins(
             &self.tools,
-            &self.skills,
-            &self.agents,
+            &skills,
+            &agents,
             &self.extensions,
             &self.hooks,
             &self.plugins,
+            &scope,
+            env,
         );
+    }
+
+    /// 登录 / 会话环境绑定后装配已启用插件（tools / skills / agents / hooks）。
+    ///
+    /// 与回合内的分工：回合里只 `scan_bound`，装配只在这个「用户环境刚拿到、还没进
+    /// 回合」的点做一次。[`crate::plugins::activation::activate_plugin`] 会先按
+    /// plugin id 注销再注册，多回合并发时在回合内重装配会短暂摘掉别的回合正在用的
+    /// 工具。
+    ///
+    /// 失败语义（不静默跳过）：
+    /// - 拿不到用户身份 / 用户执行环境 → 返回 `Err`，由调用方记 warn 并说明原因；
+    /// - 扫描失败 → 同样返回 `Err` 且**不装配**：注册表没扫出来就装配，等于把已启用
+    ///   插件的能力全部注销。
+    pub fn apply_plugins_for_user(&self, user_id: &str) -> anyhow::Result<usize> {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            anyhow::bail!("插件装配需要用户身份：当前没有登录用户");
+        }
+        // 同一用户已经绑定就沿用它（登录预热 / 设置页刚绑过），否则按用户树建一份。
+        let (env, _user_env) = match crate::env::current_session()
+            .filter(|session| crate::env::session_env::session_env_matches_user(session, uid))
+        {
+            Some(session) => (session.environment(), None),
+            None => {
+                let (env, guard) = self.bind_user_env_for(uid)?;
+                (env, Some(guard))
+            }
+        };
+        // 技能 / 子代理目录按**这个用户**取：登录出口没有会话身份，走 `skills()`
+        // 会落进匿名桶，装配出来的能力谁都看不见。
+        let _identity = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let skills = self.skills_for(uid);
+        let agents = self.agents_for(uid);
+        let scanned = self.plugins.scan_bound()?;
+        let scope = bound_plugin_scope();
+        apply_plugins(
+            &self.tools,
+            &skills,
+            &agents,
+            &self.extensions,
+            &self.hooks,
+            &self.plugins,
+            &scope,
+            Some(&env),
+        );
+        Ok(scanned)
+    }
+
+    /// 入口用：当前线程绑定的插件作用域 id，绑定后读一次再显式下传给注册表。
+    ///
+    /// 没有绑定返回空串——与注册表旧实现「没有作用域 → 找不到记录」等价，
+    /// 调用方（命令层 / HTTP 层）不需要自己认识 `current_session`。
+    pub fn plugin_scope(&self) -> String {
+        bound_plugin_scope()
+    }
+
+    /// 回合外插件入口（enable / disable / uninstall / 探测 / 外部导入）绑定用户执行环境。
+    ///
+    /// 这些入口没有会话上下文，而注册表的作用域（入口读一次 `current_session().scope().id`
+    /// 再显式下传）、插件目录发现、授权文件位置都取自当前环境：没有绑定就一律返回空，表现为
+    /// 「插件 {id} 不存在」。已经有绑定（设置页刚绑过 / 回合内）就沿用它，否则按
+    /// [`crate::user_ctx::get_or_create`] 取该用户的环境——容器档位是容器，local 档位
+    /// 是用户树。**拿不到就报错，不回落宿主。**
+    ///
+    /// 返回的 guard 必须覆盖整个操作：注册表 / 装配 / sidecar 都读线程绑定。
+    pub(crate) fn bind_plugin_user_env(
+        &self,
+    ) -> anyhow::Result<(
+        Arc<dyn crate::env::Environment>,
+        Option<crate::env::EnvironmentGuard>,
+    )> {
+        let uid = crate::platform_auth::owner_user_id(&self.active_platform_auth());
+        // 已绑定的环境：同一用户就直接用（设置页 / 回合内都走这条），换人则重新绑定。
+        if let Some(session) = crate::env::current_session() {
+            let belongs = match uid.as_deref() {
+                Some(uid) => crate::env::session_env::session_env_matches_user(&session, uid),
+                // 解析不出身份时，绑定本身就是唯一来源（设置页入口已经核过归属）。
+                None => true,
+            };
+            if belongs {
+                return Ok((session.environment(), None));
+            }
+            log::info!(
+                "plugins: bound scope={} 不属于当前用户，按用户环境重新绑定",
+                session.scope().id
+            );
+        }
+        let uid = uid.ok_or_else(|| anyhow::anyhow!("无法确定当前用户的执行环境：请先登录"))?;
+        let (env, guard) = self.bind_user_env_for(&uid)?;
+        Ok((env, Some(guard)))
+    }
+
+    /// 按显式用户 id 建 / 绑执行环境（`user_ctx` 缓存优先；拿不到就报错、不回落宿主）。
+    ///
+    /// 返回的 guard 已进入线程绑定，调用方必须持有到操作结束：注册表 / 装配 /
+    /// sidecar 都读线程绑定。
+    fn bind_user_env_for(
+        &self,
+        uid: &str,
+    ) -> anyhow::Result<(Arc<dyn crate::env::Environment>, crate::env::EnvironmentGuard)> {
+        let user = crate::user_ctx::get_or_create(uid)?;
+        let env = user.io_arc();
+        let session = crate::env::SessionEnv::wrap(uid, "", env.clone())?;
+        log::info!(
+            "plugins: bind user env user={uid} scope={} kind={:?}",
+            session.scope().id,
+            env.kind()
+        );
+        Ok((env, crate::env::EnvironmentGuard::enter(session)))
     }
 
     /// P2③：MCP 健康检查 watchdog。周期探测已启用插件的 MCP 会话：崩溃 /
@@ -773,6 +1043,11 @@ impl AppState {
                 mcp_watchdog_cycle(&tools, &plugins, &sessions, &global_mcp);
             }
         });
+        // 启动证据：没有这行日志就无法区分「循环已起」与「上面提前 return」。
+        log::info!(
+            "app_state: mcp watchdog started interval_ms={}",
+            MCP_WATCHDOG_INTERVAL_MS
+        );
     }
 
     /// P2b：热重载全局 MCP 配置（管理 API / 测试用）：全量关闭旧会话 → 注销
@@ -859,20 +1134,37 @@ impl AppState {
     /// 加载」场景，使插件技能始终自动启用。
     /// server / Tauri 启动流程必须经此初始化，避免行为分叉。
     pub fn init_launch(&self) -> anyhow::Result<usize> {
-        let count = self.skills.reload_meta()?;
+        let skills = self.skills();
+        // 启动兜底可能早于登录：拿不到用户环境就沿用「跳过重扫、保留旧列表」的语义，
+        // 不按部署档位回落宿主。
+        let bound = self.settings_user_env().ok();
+        let env = bound.as_ref().map(|(env, _)| env.as_ref());
+        let count = skills.reload_meta(env)?;
+        if let Err(err) = self.agents().reload_external(env) {
+            log::warn!("init_launch: reload external agents failed: {err:#}");
+        }
         self.reconcile_enabled_plugin_skills()?;
         Ok(count)
     }
 
     /// 遍历当前 Enabled 插件，把其注册技能幂等合并进 general 的 agentSkillOverrides。
     fn reconcile_enabled_plugin_skills(&self) -> anyhow::Result<()> {
-        reconcile_enabled_plugin_skills(&self.skills, &self.plugins)
+        reconcile_enabled_plugin_skills(&self.skills(), &self.plugins, &bound_plugin_scope())
     }
 
     /// 授权并启用插件（一次性完成授权 + enable + 装配 + 自动启用其技能）。
     /// 粒度化：只装配目标插件，避免全量重装配影响其他插件。
-    pub fn plugin_enable(&self, id: &str) -> anyhow::Result<()> {
-        let status = self.plugins.get(id).map(|r| r.status.clone());
+    ///
+    /// 返回**装配后的插件记录**：调用方（命令层 / HTTP 层）用返回值构造视图，
+    /// 不要再 `plugins.get(&self.plugin_scope(), ..)` 二次查询——本方法返回时
+    /// 绑定的环境 guard 已 drop，作用域变成空串，二次查询只会得到「插件不存在」。
+    pub fn plugin_enable(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<crate::plugins::registry::PluginRecord> {
+        let (env, _user_env) = self.bind_plugin_user_env()?;
+        let scope = bound_plugin_scope();
+        let status = self.plugins.get(&scope, id).map(|r| r.status.clone());
         if let Some(crate::plugins::registry::PluginStatus::Rejected(reason)) = status {
             return Err(anyhow::anyhow!("插件 {id} 校验失败: {reason}"));
         }
@@ -880,7 +1172,7 @@ impl AppState {
         {
             let global = self.global_mcp.read();
             if !global.decls.is_empty() {
-                let Some(record) = self.plugins.get(id) else {
+                let Some(record) = self.plugins.get(&scope, id) else {
                     return Err(anyhow::anyhow!("插件 {id} 不存在"));
                 };
                 for decl in &record.manifest.mcp_servers.server {
@@ -893,23 +1185,24 @@ impl AppState {
                 }
             }
         }
-        self.plugins.authorize(id)?;
-        self.plugins.enable(id)?;
+        self.plugins.authorize(env.as_ref(), &scope, id)?;
+        self.plugins.enable(env.as_ref(), &scope, id)?;
         let record = self
             .plugins
-            .get(id)
+            .get(&scope, id)
             .ok_or_else(|| anyhow::anyhow!("插件 {id} 不存在"))?;
         crate::plugins::activation::activate_plugin(
             &self.tools,
-            &self.skills,
-            &self.agents,
+            &*self.skills(),
+            &*self.agents(),
             &self.extensions,
             &self.hooks,
             &record,
+            &env,
         )?;
-        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions);
+        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
         self.auto_enable_plugin_skills(id)?;
-        Ok(())
+        Ok(record)
     }
 
     /// 插件启用后，把该插件注册的技能自动加入通用助手的启用列表并落盘，
@@ -919,7 +1212,7 @@ impl AppState {
     /// 幂等：仅追加不删除；插件技能未启用时也允许（如只有工具/规则）。
     fn auto_enable_plugin_skills(&self, plugin_id: &str) -> anyhow::Result<()> {
         let skill_ids: Vec<String> = self
-            .skills
+            .skills()
             .list()
             .iter()
             .filter(|s| s.plugin_id.as_deref() == Some(plugin_id))
@@ -952,41 +1245,53 @@ impl AppState {
     }
 
     /// 禁用插件并注销其能力（粒度化：只注销目标插件，不动其他插件）。
-    pub fn plugin_disable(&self, id: &str) -> anyhow::Result<()> {
-        self.plugins.disable(id)?;
+    ///
+    /// 返回**禁用后的插件记录**（`status = Disabled`），调用方不再二次 `get`。
+    pub fn plugin_disable(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<crate::plugins::registry::PluginRecord> {
+        let (env, _user_env) = self.bind_plugin_user_env()?;
+        let scope = bound_plugin_scope();
+        self.plugins.disable(env.as_ref(), &scope, id)?;
         crate::plugins::activation::deactivate_plugin(
             &self.tools,
-            &self.skills,
-            &self.agents,
+            &*self.skills(),
+            &*self.agents(),
             &self.extensions,
             &self.hooks,
             id,
         );
-        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions);
-        Ok(())
+        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
+        // 仍在 guard 有效期内取记录：禁用只改状态，记录本身保留。
+        self.plugins
+            .get(&scope, id)
+            .ok_or_else(|| anyhow::anyhow!("插件 {id} 不存在"))
     }
 
     /// 卸载插件并注销其能力，同时从其技能启用列表中移除插件技能。
     pub fn plugin_uninstall(&self, id: &str) -> anyhow::Result<()> {
+        let (env, _user_env) = self.bind_plugin_user_env()?;
+        let scope = bound_plugin_scope();
         // 卸载前收集该插件注册的技能 id（卸载后 registry 已注销，取不到）
         let plugin_skill_ids: Vec<String> = self
-            .skills
+            .skills()
             .list()
             .iter()
             .filter(|s| s.plugin_id.as_deref() == Some(id))
             .map(|s| s.id.clone())
             .collect();
-        self.plugins.uninstall(id)?;
+        self.plugins.uninstall(env.as_ref(), &scope, id)?;
         // uninstall 已把记录从 registry 删除，apply_plugins 遍历不到 → 显式注销能力
         crate::plugins::activation::deactivate_plugin(
             &self.tools,
-            &self.skills,
-            &self.agents,
+            &*self.skills(),
+            &*self.agents(),
             &self.extensions,
             &self.hooks,
             id,
         );
-        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions);
+        sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
         self.remove_plugin_skills_from_overrides(id, &plugin_skill_ids)?;
         Ok(())
     }
@@ -1022,22 +1327,202 @@ impl AppState {
         Ok(())
     }
 
-    /// 从目录批量导入插件（写入 `~/.pointer/plugins/<id>/`），随后重新扫描并装配。
+    fn deployment_is_sandbox_tier(uid: &str) -> bool {
+        let Ok(cfg) = crate::env::provider::ProviderConfig::from_env() else {
+            return false;
+        };
+        match cfg.resolve(if uid.is_empty() { None } else { Some(uid) }) {
+            Ok(resolved) => matches!(
+                resolved.tier,
+                crate::env::provider::Tier::Headless | crate::env::provider::Tier::Desktop
+            ),
+            Err(err) => {
+                log::warn!("skills: resolve tier for UI path mapping failed: {err:#}");
+                false
+            }
+        }
+    }
+
+    /// 把当前登录用户的 home/data 绑到本线程，供设置页技能 / 插件发现与导入使用。
+    ///
+    /// 技能 `skill_roots` 与插件作用域都依赖 `current_env()`；
+    /// Web/桌面设置接口若不先绑定，列表会静默为空。
+    pub(crate) fn bind_settings_user_env(&self) -> anyhow::Result<crate::env::EnvironmentGuard> {
+        self.settings_user_env().map(|(_, guard)| guard)
+    }
+
+    /// 同 [`Self::bind_settings_user_env`]，同时交出这次绑定的环境。
+    ///
+    /// 需要往下传环境（装配插件、读用户树）的入口用它，而不是绑完再回头查线程绑定。
+    pub fn settings_user_env(
+        &self,
+    ) -> anyhow::Result<(Arc<dyn crate::env::Environment>, crate::env::EnvironmentGuard)> {
+        self.settings_user_env_with_materialize(true)
+    }
+
+    /// `materialize = false`：只建/绑环境，**不**把企业包物化进用户树。
+    /// 后台同步循环要用这个口径（循环不写用户树）。
+    fn settings_user_env_with_materialize(
+        &self,
+        materialize: bool,
+    ) -> anyhow::Result<(Arc<dyn crate::env::Environment>, crate::env::EnvironmentGuard)> {
+        let uid = self
+            .active_platform_auth()
+            .platform_user_id()
+            .unwrap_or_default();
+        let uid = uid.trim();
+        if uid.is_empty() {
+            anyhow::bail!("请先登录后再管理技能与插件");
+        }
+        let layout = crate::user_data_paths::ensure_user_layout(
+            uid,
+            "settings",
+            crate::env::host_view_skill_bucket_mode(),
+        )?;
+        // Bring control-plane caches into this user's home tree before discovery.
+        // 物化写的是该用户树（容器要挂载的那份宿主目录）：取 `EnvUse::Bootstrap`
+        // 并把这份视图交给物化链，别让它自己再要宿主视图。
+        if materialize {
+            match crate::env::session_env::user_env(uid, crate::env::session_env::EnvUse::Bootstrap) {
+                Ok(env) => crate::skills::org_sync::materialize_all_for_user(env.as_ref(), uid),
+                Err(err) => log::warn!(
+                    "settings: bootstrap view for org materialize failed ({err:#}); skip materialize"
+                ),
+            }
+        }
+        let workspace = layout.data.join("workspaces");
+        // 目录由 `open_local_layout` 建（同一份 `workspace`），这里不再自己 `create_dir_all`。
+        let session = crate::env::SessionEnv::open_local_layout(
+            uid,
+            "settings",
+            &layout,
+            &workspace,
+            crate::env::host_view_skill_bucket_mode(),
+        )?;
+        log::info!(
+            "settings: bind user env scope={}",
+            session.scope().id
+        );
+        let env = session.environment();
+        Ok((env, crate::env::EnvironmentGuard::enter(session)))
+    }
+
+    /// 后台同步用：已启用插件的 id（扫一遍插件目录，但不物化用户树）。
+    pub fn enabled_plugin_ids_for_sync(&self) -> Vec<String> {
+        let Ok((_env, _guard)) = self.settings_user_env_with_materialize(false) else {
+            return Vec::new();
+        };
+        if let Err(err) = self.plugins.scan_bound() {
+            log::warn!("plugins: scan for org sync failed: {err:#}");
+        }
+        self.plugins
+            .list(&bound_plugin_scope())
+            .into_iter()
+            .filter(|record| record.status == crate::plugins::registry::PluginStatus::Enabled)
+            .map(|record| record.id)
+            .collect()
+    }
+
+    /// 设置页技能列表：绑定用户环境后重扫，APP / Web 共用。
+    ///
+    /// Always rescan after bind for **this** user's catalog bucket.
+    pub fn skills_for_ui(&self, rescan: bool) -> anyhow::Result<Vec<crate::models::SkillDef>> {
+        let (env, _user_env) = self.settings_user_env()?;
+        let _ = rescan;
+        self.scan_skills_for_ui(env.as_ref())
+    }
+
+    /// 在**已绑定的**用户环境上重扫技能注册表（调用方负责持有环境守卫）。
+    fn scan_skills_for_ui(
+        &self,
+        env: &dyn crate::env::Environment,
+    ) -> anyhow::Result<Vec<crate::models::SkillDef>> {
+        let skills_reg = self.skills();
+        log::info!("skills: ui list after bind, running reload_meta");
+        skills_reg.reload_meta(Some(env))?;
+        let mut skills = skills_reg.list();
+        // Settings bind LocalEnv (host paths). In sandbox deployments expose guest
+        // skill paths so "create project from skill" can pass container cwd checks.
+        let uid = self
+            .active_platform_auth()
+            .platform_user_id()
+            .unwrap_or_default();
+        if Self::deployment_is_sandbox_tier(uid.trim()) {
+            for skill in &mut skills {
+                if let Some(src) = skill.source.as_deref() {
+                    if let Some(guest) =
+                        crate::workspace_resolve::map_host_skill_path_to_guest(uid.trim(), src)
+                    {
+                        skill.source = Some(guest);
+                    }
+                }
+            }
+        }
+        Ok(skills)
+    }
+
+    /// 设置页「可启用」区：目录缓存里有、本地还没下载的平台技能。
+    ///
+    /// 已下载的仍走 [`Self::skills_for_ui`]（注册表），这里只补「还没落到本机」的
+    /// 那部分，让员工勾选后由设置保存路径触发按需下载。
+    ///
+    /// 「已落盘」只看注册表。沙箱档位下用户树里的 `skills/org` 在宿主侧确实是空
+    /// 挂载点，但 `LocalEnv::for_user` 的 overlay 把共享缓存 `{app_data}/org-skills`
+    /// 盖在它上面，`list_dir` / `read_to_string` 先过 `PathMap`——注册表读到的就是
+    /// 共享缓存里的真内容，不需要再单独问一次缓存。
+    pub fn available_org_skills_for_ui(
+        &self,
+    ) -> anyhow::Result<Vec<crate::skills::org_sync::AvailableOrgSkill>> {
+        let (env, _user_env) = self.settings_user_env()?;
+        let present: std::collections::HashSet<String> = self
+            .scan_skills_for_ui(env.as_ref())?
+            .into_iter()
+            .map(|skill| skill.id)
+            .collect();
+        let uid = self
+            .active_platform_auth()
+            .platform_user_id()
+            .unwrap_or_default();
+        let enabled = crate::skills::org_sync::enabled_skill_ids_for_user(uid.trim());
+        Ok(crate::skills::org_sync::available_org_skills(
+            &present, &enabled,
+        ))
+    }
+
+    /// 设置页 zip 导入：写入当前用户 `skills/user` 并刷新注册表。
+    pub fn import_skill_zip_for_ui(
+        &self,
+        bytes: &[u8],
+    ) -> anyhow::Result<crate::models::SkillImportResult> {
+        let (env, _user_env) = self.settings_user_env()?;
+        self.skills().import_zip(env.as_ref(), bytes)
+    }
+
+    /// 从目录批量导入插件（写入该用户 `home/.pointer/plugins/user/<id>/`），随后重新扫描并装配。
     /// 导入插件：目录 → 自动识别 Pointer / Codex / Claude 候选批量导入；
     /// `.zip` 文件 → 解压后同样自动识别导入。返回全部导入报告。
     pub fn plugin_import(
         &self,
         source: &std::path::Path,
     ) -> anyhow::Result<Vec<crate::plugins::importer::ImportReport>> {
-        let target_root = crate::plugins::user_plugins_dir()?;
-        if source.is_file() {
-            let bytes = std::fs::read(source)
+        let (env, _user_env) = self.settings_user_env()?;
+        let target_root = crate::plugins::user_plugins_dir(env.as_ref())?;
+        // 导入源是宿主文件选择器给出的路径（可能在用户主目录之外），问宿主视图：
+        // 会话环境的可见范围只有用户 home/data，读不到选择器选中的原文件。
+        let host = crate::env::host_env();
+        let source_meta = host.metadata(source).map_err(|e| {
+            anyhow::anyhow!("无法读取文件 {}: {e}", source.display())
+        })?;
+        if source_meta.is_file {
+            let bytes = host
+                .read_file(source)
                 .map_err(|e| anyhow::anyhow!("无法读取文件 {}: {e}", source.display()))?;
             return self.plugin_import_zip(&bytes);
         }
-        let reports = crate::plugins::importer::import_plugin_directory_all(source, &target_root)?;
-        self.plugins.scan()?;
-        self.apply_plugins();
+        let reports =
+            crate::plugins::importer::import_plugin_directory_all(env.as_ref(), source, &target_root)?;
+        self.plugins.scan_bound()?;
+        self.apply_plugins(Some(&env));
         Ok(reports)
     }
 
@@ -1046,10 +1531,11 @@ impl AppState {
         &self,
         bytes: &[u8],
     ) -> anyhow::Result<Vec<crate::plugins::importer::ImportReport>> {
-        let target_root = crate::plugins::user_plugins_dir()?;
-        let reports = crate::plugins::importer::import_plugin_zip(bytes, &target_root)?;
-        self.plugins.scan()?;
-        self.apply_plugins();
+        let (env, _user_env) = self.settings_user_env()?;
+        let target_root = crate::plugins::user_plugins_dir(env.as_ref())?;
+        let reports = crate::plugins::importer::import_plugin_zip(env.as_ref(), bytes, &target_root)?;
+        self.plugins.scan_bound()?;
+        self.apply_plugins(Some(&env));
         Ok(reports)
     }
 
@@ -1062,15 +1548,41 @@ impl AppState {
     }
 
     /// 列出插件记录（发现/授权/启用状态），供 server / Tauri 命令层返回。
+    ///
+    /// 先绑定设置页用户环境；该 scope 尚未扫描时再扫一次。
     pub fn plugin_list(&self) -> Vec<crate::plugins::registry::PluginRecord> {
-        self.plugins.list()
+        let Ok(_user_env) = self.bind_settings_user_env() else {
+            log::warn!("plugins: list skipped, cannot bind settings user env");
+            return Vec::new();
+        };
+        if let Err(err) = self.plugins.scan_bound() {
+            log::warn!("plugins: settings ensure_scanned failed: {err:#}");
+        }
+        self.plugins.list(&bound_plugin_scope())
+    }
+
+    /// 用插件记录构造前端视图（叠加 MCP degraded 状态）。
+    ///
+    /// 桌面端命令层与 server HTTP 层共用这一份，避免两端状态映射漂移。
+    /// 记录来自 `plugin_enable` / `plugin_disable` 的返回值——返回后再
+    /// `plugins.get(&self.plugin_scope(), ..)` 会因环境 guard 已 drop 而取不到。
+    pub fn plugin_view(
+        &self,
+        plugin_id: &str,
+        record: &crate::plugins::registry::PluginRecord,
+    ) -> crate::plugins::registry::PluginView {
+        crate::plugins::registry::PluginView::from_record_with_degraded(
+            record,
+            self.mcp_sessions.is_degraded(plugin_id),
+        )
     }
 
     /// 探测本机外部插件来源（Claude Code / Codex），供「导入」入口列出可导入项。
     pub fn plugin_probe_external(
         &self,
     ) -> anyhow::Result<crate::plugins::external_probe::ExternalPluginsProbeResult> {
-        crate::plugins::external_probe::probe_external_plugin_sources()
+        let (env, _user_env) = self.bind_plugin_user_env()?;
+        crate::plugins::external_probe::probe_external_plugin_sources(&env)
     }
 
     /// 按来源 id 导入外部插件（转原生格式并装配）。
@@ -1078,9 +1590,10 @@ impl AppState {
         &self,
         source_id: &str,
     ) -> anyhow::Result<crate::plugins::importer::ImportReport> {
-        let report = crate::plugins::external_probe::import_external_plugin(source_id)?;
-        self.plugins.scan()?;
-        self.apply_plugins();
+        let (env, _user_env) = self.bind_plugin_user_env()?;
+        let report = crate::plugins::external_probe::import_external_plugin(source_id, &env)?;
+        self.plugins.scan_bound()?;
+        self.apply_plugins(Some(&env));
         Ok(report)
     }
 
@@ -1159,6 +1672,10 @@ impl AppState {
     /// fires it on every terminal run. Re-registering the same `override_key`
     /// replaces the prior hook (registry semantics), so hosts may safely call
     /// this with a fresh vec on every rebuild.
+    ///
+    /// The dispatcher shares this state's [`crate::dispatcher::HookRegistry`]
+    /// (`Arc`, no deep copy): hooks registered later — plugin `SessionStart` /
+    /// `SessionEnd` after an enable — must reach the live dispatcher.
     pub fn build_dispatcher_with_extra_finished_hooks(
         self: &Arc<Self>,
         extra: Vec<Arc<dyn crate::dispatcher::OnRunFinishedHook>>,
@@ -1166,16 +1683,21 @@ impl AppState {
         if let Err(e) = self.session_index.runs_reconcile_interrupted() {
             log::warn!("dispatcher: reconcile interrupted runs failed: {e:#}");
         }
-        let hooks = (*self.hooks).clone();
+        let hooks = self.hooks.clone();
         for hook in extra {
             hooks.register_on_run_finished(hook);
         }
         let max = self.resolve_max_concurrent_runs();
         let dispatcher = crate::dispatcher::RunDispatcher::with_hooks_and_max_concurrent(
             self.clone(),
-            Arc::new(hooks),
+            hooks,
             max,
         );
+        // Live process: free ghost lane holders / cancel orphan queued rows.
+        // (DB queued/running from a prior process were already cleared by
+        // `runs_reconcile_interrupted` above.)
+        dispatcher.reconcile_lane_occupancy();
+        dispatcher.spawn_reconcile_loop();
         crate::chat_service::idle_job_push::install(&dispatcher);
         dispatcher
     }
@@ -1190,7 +1712,63 @@ impl AppState {
     }
 
     pub fn load_user_settings(&self) -> UserSettings {
-        storage::load_user_settings().unwrap_or_default()
+        self.load_user_settings_for(self.runtime_settings_user_id().as_deref())
+    }
+
+    /// 显式归属用户的设置（`None` = 没有归属，返回默认值 + 共享设置）。
+    ///
+    /// 入口层（Tauri 命令 / 服务端 handler）解析出操作者后走这里，库内部不再猜身份。
+    pub fn load_user_settings_for(&self, uid: Option<&str>) -> UserSettings {
+        let Some(uid) = uid.map(str::trim).filter(|uid| !uid.is_empty()) else {
+            log::info!("user-settings: no owner, using defaults");
+            let mut user = UserSettings::default();
+            let share = storage::load_share_settings();
+            crate::share_settings::apply_share_onto_user(&mut user, &share);
+            return user;
+        };
+        let uid = uid.to_string();
+        let mut user = storage::load_user_settings_for(&uid).unwrap_or_else(|err| {
+            log::warn!("user-settings: load {uid} failed: {err:#}");
+            UserSettings::default()
+        });
+        // Seed share once from this user's legacy full settings (providers/keys).
+        let share = storage::ensure_share_settings_seeded_from(&user);
+        // 只有「已经种过」的共享设置才覆盖个人设置。空共享（`providers` 为空，
+        // 比如 CLI 把密钥放在平台层、个人层 providers 为 []）覆盖上去会把
+        // `activeProviderId` / `model` 清空 → `no active provider selected`。
+        if crate::share_settings::share_looks_seeded(&share) {
+            crate::share_settings::apply_share_onto_user(&mut user, &share);
+        }
+        storage::apply_user_runtime_overlay(&mut user, &uid);
+        // Parallel caps live in share; prefer share over legacy per-user runtime.
+        if share.max_parallel_tool_calls.is_some() {
+            user.max_parallel_tool_calls = share.max_parallel_tool_calls;
+        }
+        if share.max_parallel_sub_agents.is_some() {
+            user.max_parallel_sub_agents = share.max_parallel_sub_agents;
+        }
+        user
+    }
+
+    /// 用户级运行时设置（终端环境 / 并行上限）的归属用户。
+    ///
+    /// 只认**有明确归属**的来源，按优先级：
+    ///
+    /// 1. 会话身份（`current_identity`：工具上下文 → 同步紧作用域 → 回合快照）；
+    /// 2. **请求作用域**的平台身份（Web 请求由 `web_request_auth::run_scoped` 挂上）。
+    ///
+    /// 两者都没有时返回 `None`：库内部**不再**回落「本地操作者」。桌面端单用户
+    /// 身份由入口层显式赋值（`SessionUserIdGuard`），调用方必须显式处理 `None`
+    /// （fail-closed），不要在这里猜。
+    pub fn runtime_settings_user_id(&self) -> Option<String> {
+        if let Some(uid) = crate::session_user_env::current_identity() {
+            return Some(uid);
+        }
+        // 请求作用域里的 auth 是「这一个 HTTP 请求的调用者」，不是进程级登录态。
+        if crate::web_request_auth::try_scoped_auth().is_some() {
+            return crate::platform_auth::owner_user_id(self.active_platform_auth().as_ref());
+        }
+        None
     }
 
     /// Resolved UI locale from `UserSettings.ui_locale` (same rules as frontend `resolveUiLocale`).
@@ -1216,12 +1794,74 @@ impl AppState {
         crate::web_request_auth::scoped_auth(&self.platform_auth)
     }
 
+    /// 当前请求视角是否平台管理员——只认控制面签发的会话票。
+    ///
+    /// 平台连接 / 分享这类平台面用它。本机特权面（特权设置分区、调试面板、
+    /// 会话可见范围）用 [`Self::is_local_admin_session`]。
+    pub fn is_platform_admin_session(&self) -> bool {
+        crate::platform_auth::is_platform_admin_session(
+            self.active_platform_auth().is_platform_admin(),
+        )
+    }
+
+    /// 当前请求视角是否本地管理员——桌面壳恒真，或名单命中，或 standalone 运维会话。
+    ///
+    /// 规则本体在 [`crate::platform_auth::is_local_admin_session`]，这里只把入口形态、
+    /// 部署模式、会话用户 id 三个输入凑齐。
+    pub fn is_local_admin_session(&self) -> bool {
+        let auth = self.active_platform_auth();
+        let session_user_id = auth.platform_user_id();
+        crate::platform_auth::is_local_admin_session(
+            &crate::server_config::admin_accounts(),
+            crate::deployment_mode::is_standalone(),
+            session_user_id.as_deref(),
+            self.entry,
+        )
+    }
+
+    /// 当前请求视角是否管理员——[`crate::platform_auth::is_admin_session`] 的唯一装配点。
+    ///
+    /// 会话列表可见范围（server / 桌面端 `platform_list_scope`）、平台设置与调试
+    /// 设置写入（[`Self::update_platform_settings`] /
+    /// [`Self::update_debug_session_settings`]）全部调用它。判定规则本身只有一处，
+    /// 这里只负责把会话票、部署模式、会话用户 id 三个输入凑齐。
+    pub fn is_admin_session(&self) -> bool {
+        self.is_platform_admin_session() || self.is_local_admin_session()
+    }
+
     pub fn save_user_settings(&self, user: &UserSettings) -> anyhow::Result<()> {
-        storage::save_user_settings(user)
+        self.save_user_settings_for(self.runtime_settings_user_id().as_deref(), user)
+    }
+
+    /// 显式归属用户的设置落盘；没有归属即报错（fail-closed，不猜 uid）。
+    pub fn save_user_settings_for(
+        &self,
+        uid: Option<&str>,
+        user: &UserSettings,
+    ) -> anyhow::Result<()> {
+        let uid = uid
+            .map(str::trim)
+            .filter(|uid| !uid.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("用户设置缺少当前用户"))?;
+        storage::save_user_settings_for(uid, user)
     }
 
     pub fn effective_settings(&self) -> crate::models::ModelSettings {
-        let user = self.load_user_settings();
+        self.effective_settings_for(self.runtime_settings_user_id().as_deref())
+    }
+
+    /// 带上指定用户运行时覆盖（`terminalEnvOverrides` / 并行上限）的有效设置。
+    ///
+    /// 消费侧（终端环境注入、并行上限）可能跑在阻塞线程池 / 后台任务里，
+    /// `current_session_user_id()` 的 thread-local 在那里是空的，所以身份必须由
+    /// 调用方从会话上下文显式传入——不要在这里做身份解析，后台线程会回落到
+    /// 进程级 auth，等于跨用户取值。`uid = None` 与 [`Self::effective_settings`]
+    /// 完全一致。
+    pub fn effective_settings_for(&self, uid: Option<&str>) -> crate::models::ModelSettings {
+        // 必须用传入的 uid 取用户设置。早先这里从 `effective_settings()`（thread-local
+        // 身份）起手、只用 uid 叠运行时覆盖——调用点显式给了 uid，读到的却是
+        // 当前线程的身份（拿不到就是默认值，`maxToolRounds` 变 5000）。
+        let user = self.load_user_settings_for(uid);
         let platform = self.platform_config.read().clone();
         let mut settings =
             finalize_merged_settings(crate::models::merge_user_platform(&user, &platform));
@@ -1231,23 +1871,54 @@ impl AppState {
                 &creds,
             );
         }
+        if let Some(uid) = uid.map(str::trim).filter(|uid| !uid.is_empty()) {
+            storage::apply_user_runtime_overlay_to_model_settings(&mut settings, uid);
+        }
         settings
     }
 
+    /// 会话级有效设置：按该会话持久化的 `session_user_id` 取用户覆盖。
+    ///
+    /// 会话 id → uid 走会话行（阻塞线程上同样可靠），不读 thread-local。
+    pub fn effective_settings_for_session(
+        &self,
+        conversation_id: &str,
+    ) -> crate::models::ModelSettings {
+        let uid = self
+            .session_index
+            .session_user_id(conversation_id)
+            .ok()
+            .map(|uid| uid.trim().to_string())
+            .filter(|uid| !uid.is_empty());
+        self.effective_settings_for(uid.as_deref())
+    }
+
     pub fn effective_settings_view(&self) -> EffectiveSettingsView {
-        let user = self.load_user_settings();
+        self.effective_settings_view_for(self.runtime_settings_user_id().as_deref())
+    }
+
+    /// 显式归属用户的设置视图（`None` = 无归属，只返回全局 + 共享设置）。
+    pub fn effective_settings_view_for(&self, uid: Option<&str>) -> EffectiveSettingsView {
+        let mut user = self.load_user_settings_for(uid);
         let platform = self.platform_config.read().clone();
-        let merged = self.effective_settings();
-        // Standalone installs (no control plane) have no platform to administer:
-        // the local operator owns every setting, so keep the admin surfaces open.
-        let is_platform_admin = crate::deployment_mode::is_standalone()
-            || self.active_platform_auth().is_platform_admin();
+        let mut merged = self.effective_settings();
+        // 运行时设置按用户覆盖：读取和保存同源。uid 由调用方显式给出，
+        // 后台线程 / 桌面命令线程上不再靠 thread-local 或进程级登录态猜。
+        if let Some(uid) = uid.map(str::trim).filter(|uid| !uid.is_empty()) {
+            storage::apply_user_runtime_overlay(&mut user, uid);
+            storage::apply_user_runtime_overlay_to_model_settings(&mut merged, uid);
+        }
+        // 两个身份各自独立：平台管理员只认会话票，本地管理员看入口 / 名单 /
+        // standalone 运维会话。`can_edit_platform` 是写入闸门，取两者之或。
+        let is_platform_admin = self.is_platform_admin_session();
+        let is_local_admin = self.is_local_admin_session();
         EffectiveSettingsView {
             user,
             platform,
             merged,
-            can_edit_platform: is_platform_admin,
+            can_edit_platform: is_platform_admin || is_local_admin,
             is_platform_admin,
+            is_local_admin,
         }
     }
 
@@ -1255,7 +1926,7 @@ impl AppState {
         &self,
         patch: PlatformSettings,
     ) -> anyhow::Result<EffectiveSettingsView> {
-        if !self.active_platform_auth().is_platform_admin() {
+        if !self.is_admin_session() {
             anyhow::bail!("only platform admins may edit platform settings");
         }
         // Platform settings are in-memory only: providers (runtime keys) and
@@ -1275,7 +1946,7 @@ impl AppState {
         &self,
         mut incoming: DebugSessionSettings,
     ) -> anyhow::Result<EffectiveSettingsView> {
-        if !self.active_platform_auth().is_platform_admin() {
+        if !self.is_admin_session() {
             anyhow::bail!("only platform admins may edit debug session settings");
         }
         let active_provider_id = incoming.active_provider_id.trim().to_string();
@@ -1337,40 +2008,91 @@ impl AppState {
         Ok(self.effective_settings_view())
     }
 
-    /// 用户配置板块统一保存入口：前端发 UserSettings 快照（user 层全量 + 板块
-    /// patch），这里做两类保护后直接落盘——
-    /// 1. WEB 非 admin GET 会剥掉调试字段，回传 serde 默认值会清掉服务端调试
-    ///    配置；非 admin 保存时用现有 user 值强改回（admin round-trip 正常更新）。
-    ///    三档模型映射不是调试字段，非 admin PUT 必须保留 incoming 值。
-    /// 2. WEB 非 admin 的 providers apiKey 被脱敏成 "****"/空，不能因此清掉用户
-    ///    加密保存的 key；空/脱敏时回填现有用户 key。
-    /// 平台注入 key 不进入 user 层：`source=platform` 的服务商条目一律不落盘
-    /// （与服务商 id 无关；前端 fork 须标 `source=user`）。
+    /// 用户配置板块统一保存入口：前端仍发完整 UserSettings 快照；后端按角色拆写：
+    /// - 管理员：共享字段 → `share_settings.json`；个人 + 特权 → 本人 user 文件；
+    ///   `terminalEnvOverrides` → 本人 `runtime.json`（并行上限改走 share）。
+    ///   经 [`Self::update_user_settings_from_json`] 进来时，共享层**和**个人层都按
+    ///   payload 的字段存在性合并：没出现的键保留旧值，显式空值才清空。
+    /// - 非管理员：只接受个人字段；共享 / 特权从现有值保留，禁止写穿。
+    ///
+    /// 另保留原有保护：Web 脱敏回传、apiKey 空/"****" 回填、source=platform 不落盘。
     pub fn update_user_settings(
         &self,
-        mut incoming: UserSettings,
+        incoming: UserSettings,
     ) -> anyhow::Result<EffectiveSettingsView> {
-        if incoming.theme.trim().is_empty() {
+        self.update_user_settings_for(self.runtime_settings_user_id().as_deref(), incoming)
+    }
+
+    /// JSON 入口（Web `PUT /api/user-settings`）：额外带上请求体的**字段存在性**。
+    ///
+    /// 管理员保存共享层时必须区分「这次没提供该键」与「显式清空」：反序列化后的
+    /// `UserSettings` 里，payload 没出现的字段都是默认值，两者无法区分。历史缺陷：
+    /// `PUT {"theme":"dark"}` 用默认值全量覆盖了 `share_settings.json`，org 层
+    /// provider / 密钥被清空，所有用户立刻「尚未配置 API Key」。
+    pub fn update_user_settings_from_json(
+        &self,
+        payload: &serde_json::Value,
+    ) -> anyhow::Result<EffectiveSettingsView> {
+        let incoming: UserSettings = serde_json::from_value(payload.clone())
+            .map_err(|err| anyhow::anyhow!("invalid user settings payload: {err}"))?;
+        let keys: HashSet<String> = payload
+            .as_object()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        self.update_user_settings_for_payload(
+            self.runtime_settings_user_id().as_deref(),
+            incoming,
+            Some(&keys),
+        )
+    }
+
+    /// 显式归属用户的设置写入。`uid = None` 时读回全局默认值、写入直接报错。
+    pub fn update_user_settings_for(
+        &self,
+        uid: Option<&str>,
+        incoming: UserSettings,
+    ) -> anyhow::Result<EffectiveSettingsView> {
+        self.update_user_settings_for_payload(uid, incoming, None)
+    }
+
+    /// `payload_keys`：
+    /// - `Some(keys)`：管理员共享层按**字段存在性**合并（payload 出现的键才替换）。
+    /// - `None`：调用方给的是完整快照（桌面端 / 测试），沿用整段覆盖。
+    pub fn update_user_settings_for_payload(
+        &self,
+        uid: Option<&str>,
+        mut incoming: UserSettings,
+        payload_keys: Option<&HashSet<String>>,
+    ) -> anyhow::Result<EffectiveSettingsView> {
+        let uid = uid.map(str::trim).filter(|uid| !uid.is_empty());
+        // 「提供了该键」：完整快照入口（`payload_keys == None`）所有字段都算提供。
+        let provided = |key: &str| match payload_keys {
+            Some(keys) => keys.contains(key),
+            None => true,
+        };
+        if incoming.theme.trim().is_empty() && provided("theme") {
             incoming.theme = "system".into();
         }
-        if incoming.ui_locale.trim().is_empty() {
-            log::warn!("i18n: uiLocale empty on save; falling back to system");
-            incoming.ui_locale = "system".into();
-        } else {
-            let normalized =
-                crate::i18n::normalize_ui_locale_preference(&incoming.ui_locale).to_string();
-            if normalized != incoming.ui_locale.trim() {
-                incoming.ui_locale = normalized;
+        // 未提供 `uiLocale` 是「这次没说」，不是「给了空值」：保留现值，也不告警。
+        if provided("uiLocale") {
+            if incoming.ui_locale.trim().is_empty() {
+                log::warn!("i18n: uiLocale empty on save; falling back to system");
+                incoming.ui_locale = "system".into();
+            } else {
+                let normalized =
+                    crate::i18n::normalize_ui_locale_preference(&incoming.ui_locale).to_string();
+                if normalized != incoming.ui_locale.trim() {
+                    incoming.ui_locale = normalized;
+                }
             }
         }
-        let existing = self.load_user_settings();
-        if !self.active_platform_auth().is_platform_admin() {
+        let existing = self.load_user_settings_for(uid);
+        let is_admin = self.is_admin_session();
+        let response_was_redacted = crate::web_request_auth::scoped_auth_kind().is_some();
+        if response_was_redacted && !is_admin {
             crate::models::preserve_platform_debug_settings_in_user(&mut incoming, &existing);
         }
-        // 后端内存 key 池：user 层现有 key（load 时已从 json 解密回填到内存）
-        // + platform 内存注入 key（OAuth / 登录）。前端不回传原始 key：
-        // 用户没改提交空/"****"，这里从后端内存回填；用户显式输入的新 key
-        // 非空，直接落盘（不走回填）。
+
         let mut key_pool: HashMap<String, String> = existing
             .providers
             .iter()
@@ -1388,13 +2110,158 @@ impl AppState {
                 }
             }
         }
-        // 只按 source 分层：source=platform 永不进用户文件（与目录里有哪些
-        // id 无关）。用户 fork 必须标 source=user 才会落盘。
         incoming
             .providers
             .retain(|p| p.source.as_deref() != Some("platform"));
-        self.save_user_settings(&incoming)?;
-        Ok(self.effective_settings_view())
+
+        // Build the disk-bound user slice from role rules.
+        // 个人字段同样按 payload 的**键存在性**合并：只发 `{"theme":...}` 时
+        // `uiLocale` / `enabledSkillIds` / `agentSkillOverrides` / `globalMcpServers`
+        // 保留现值，显式 `[]` / `null` / `""` 才清空（字段清单只有 `copy_personal_fields` 一份）。
+        let mut to_user = existing.clone();
+        match payload_keys {
+            Some(keys) => {
+                let personal =
+                    crate::share_settings::merge_personal_slice(&existing, &incoming, keys);
+                crate::share_settings::copy_personal_fields(&personal, &mut to_user);
+            }
+            None => crate::share_settings::copy_personal_fields(&incoming, &mut to_user),
+        }
+        if is_admin {
+            crate::share_settings::copy_privileged_fields(&incoming, &mut to_user);
+            // 共享层：JSON 入口按字段存在性合并；完整快照入口整段覆盖。
+            let share = match payload_keys {
+                Some(keys) => crate::share_settings::merge_share_slice(
+                    &storage::load_share_settings(),
+                    &incoming,
+                    keys,
+                ),
+                None => crate::share_settings::extract_share_slice(&incoming),
+            };
+            if let Err(err) = storage::save_share_settings(&share) {
+                log::error!("share-settings: save failed: {err:#}");
+                return Err(err);
+            }
+            log::info!(
+                "share-settings: admin saved providers={} model={}",
+                share.providers.len(),
+                share.model
+            );
+        } else {
+            // Non-admin cannot change privileged or share fields.
+            crate::share_settings::copy_privileged_fields(&existing, &mut to_user);
+            log::info!("user-settings: non-admin save kept share/privileged from server");
+        }
+
+        // terminalEnvOverrides stay per-user privileged in runtime.json.
+        // Parallel caps moved to share_settings (admin write above).
+        let overlay = crate::models::UserRuntimeOverlay {
+            terminal_env_overrides: Some(to_user.terminal_env_overrides.clone()),
+            max_parallel_tool_calls: None,
+            max_parallel_sub_agents: None,
+        };
+        match uid {
+            Some(uid) => {
+                if let Err(err) = storage::save_user_runtime_overlay(uid, &overlay) {
+                    log::warn!("user-settings: save overlay for {uid} failed: {err:#}");
+                }
+            }
+            None => log::warn!(
+                "user-settings: no owner user id for runtime settings; \
+                 terminal env not persisted"
+            ),
+        }
+        // 技能启用集合的差集：保存后按需下载 / 删除企业包。
+        let enabled_before = crate::skills::org_sync::union_enabled_skill_ids(&existing);
+        let enabled_after = crate::skills::org_sync::union_enabled_skill_ids(&to_user);
+        self.save_user_settings_for(uid, &to_user)?;
+        self.schedule_org_skill_reconcile(uid, &enabled_before, &enabled_after);
+        Ok(self.effective_settings_view_for(uid))
+    }
+
+    /// 技能启用集合变化后：按需下载 / 删除企业包（best-effort，不阻塞设置保存）。
+    ///
+    /// 启用 → 从目录缓存取元数据、下载该包、物化到用户树；禁用 → 删包目录。
+    /// 只有**目录缓存里有的包**才处理：随包系统技能与员工自建技能会被滤掉，
+    /// 保存设置不会为它们起线程。
+    fn schedule_org_skill_reconcile(
+        &self,
+        uid: Option<&str>,
+        before: &HashSet<String>,
+        after: &HashSet<String>,
+    ) {
+        use crate::skills::org_sync::{disable_package, enable_package, PackageKind};
+
+        let Some(uid) = uid.map(str::trim).filter(|uid| !uid.is_empty()) else {
+            return;
+        };
+        let platform = crate::skills::org_sync::platform_skill_ids();
+        let added: Vec<String> = after
+            .difference(before)
+            .filter(|key| platform.contains(*key))
+            .cloned()
+            .collect();
+        let removed: Vec<String> = before
+            .difference(after)
+            .filter(|key| platform.contains(*key))
+            .cloned()
+            .collect();
+        if added.is_empty() && removed.is_empty() {
+            return;
+        }
+        let auth = self.platform_auth.clone();
+        let skills = self.skills_for(uid);
+        let uid = uid.to_string();
+        // 设置保存是同步命令（桌面端不一定在 tokio 上下文里），这里用一条短命线程跑
+        // 下载：不阻塞 UI，也不依赖调用线程有没有运行时。
+        std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    log::warn!("org skills: build runtime for reconcile failed: {err:#}");
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let mut changed = false;
+                for key in &removed {
+                    match disable_package(PackageKind::Skill, key, &uid) {
+                        Ok(removed_dir) => changed |= removed_dir,
+                        Err(err) => log::warn!("org skills: disable {key} failed: {err:#}"),
+                    }
+                }
+                for key in &added {
+                    match enable_package(auth.as_ref(), PackageKind::Skill, key, &uid).await {
+                        Ok(report) => {
+                            changed |= !report.installed.is_empty();
+                            log::info!(
+                                "org skills: enable {key} installed={} failed={:?}",
+                                report.installed.len(),
+                                report.failed
+                            );
+                        }
+                        Err(err) => log::warn!("org skills: enable {key} failed: {err:#}"),
+                    }
+                }
+                if !changed {
+                    return;
+                }
+                // 包落盘 / 删掉后重扫注册表，让「启用即注入、禁用即不注入」立即生效。
+                match crate::env::SessionEnv::open_local(&uid, "org-skill-enable") {
+                    Ok(session) => {
+                        let env = session.environment();
+                        let _guard = crate::env::EnvironmentGuard::enter(session);
+                        if let Err(err) = skills.reload_meta(Some(env.as_ref())) {
+                            log::warn!("org skills: reload after enable failed: {err:#}");
+                        }
+                    }
+                    Err(err) => log::warn!("org skills: bind env after enable failed: {err:#}"),
+                }
+            });
+        });
     }
 
     pub fn apply_login_credentials(&self, creds: &PlatformLoginCredentials) {
@@ -1512,12 +2379,23 @@ impl AppState {
         }
 
         if cancel_background_jobs {
-            let cancelled_jobs = self.jobs.cancel_conversation(conversation_id);
-            if cancelled_jobs > 0 {
+            let outcome = self.jobs.cancel_conversation(conversation_id);
+            if !outcome.cancelled.is_empty() {
                 log::info!(
-                    "app_state: cancel fan-out background jobs conversation_id={conversation_id} count={cancelled_jobs}"
+                    "app_state: cancel fan-out background jobs conversation_id={conversation_id} count={}",
+                    outcome.cancelled.len()
                 );
             }
+            crate::chat_service::run_subagent_delegation::finalize_cancelled_job_hosts(
+                &outcome.hosts,
+            );
+            // Always publish occupancy (often 0 after cancel_ids finishes jobs)
+            // so the composer「后台任务」bar and host「后台执行中」reconcile even
+            // when the lead stream is already gone (hard-stop / abort timeout).
+            crate::chat_service::run_subagent_delegation::publish_background_jobs(
+                conversation_id,
+                &self.jobs,
+            );
         } else {
             log::info!(
                 "app_state: soft cancel conversation_id={conversation_id} (background jobs kept)"
@@ -1538,7 +2416,7 @@ impl AppState {
             job_ids,
             crate::chat_service::job_supervisor::JobCaller::Lead,
         );
-        let cancelled = outcome.cancelled;
+        let cancelled = outcome.cancelled.clone();
         if !outcome.denied.is_empty() {
             log::warn!(
                 "app_state: cancel_background_jobs ignored foreign ids conversation_id={conversation_id} denied={:?}",
@@ -1549,6 +2427,9 @@ impl AppState {
             log::info!(
                 "app_state: cancel_background_jobs conversation_id={conversation_id} count={} ids={cancelled:?}",
                 cancelled.len()
+            );
+            crate::chat_service::run_subagent_delegation::finalize_cancelled_job_hosts(
+                &outcome.hosts,
             );
             crate::chat_service::run_subagent_delegation::publish_background_jobs(
                 conversation_id,
@@ -1859,17 +2740,25 @@ impl AppState {
 
 #[cfg(test)]
 mod active_main_task_board_tests {
-    use super::{AppState, FileWriteLockManager, ToolExecutionScope};
-    use crate::models::DebugSessionSettings;
+    use super::{AppState, FileWriteLockManager, ToolExecutionScope, bound_plugin_scope};
+    use crate::models::{DebugSessionSettings, UserRuntimeOverlay, UserSettings};
     use crate::platform_auth::{PlatformSession, PlatformUserSummary};
     use crate::task_board::{
         main_turn_task_board_store_key, sub_agent_task_board_store_key, BoardDocument,
     };
+    use crate::test_support::isolate_app_data_dir;
     use serde_json::json;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// 文件锁的路径规范化要显式 ctx（生产入口由分发点构造）。
+    fn lock_ctx(dir: &std::path::Path) -> crate::session_ctx::SessionCtx {
+        let session =
+            crate::env::SessionEnv::open_roots("test", dir, dir, dir).expect("session");
+        crate::session_ctx::SessionCtx::new(session.environment(), "test", "", dir)
+    }
 
     fn seed_running_child_board(state: &AppState, conv: &str, turn: &str, task_id: &str) -> String {
         let parent = main_turn_task_board_store_key(conv, turn);
@@ -1888,37 +2777,298 @@ mod active_main_task_board_tests {
         child
     }
 
-    /// Point `storage::data_dir()` at a fresh temp dir so AppState tests never
-    /// read/write the developer's real user_settings.json / provider_keys.enc.
-    struct TestDataDirGuard {
-        _dir: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    fn isolate_app_data_dir() -> TestDataDirGuard {
-        let lock = crate::storage::test_app_data_dir_lock();
-        let dir = tempfile::tempdir().expect("temp data dir");
-        crate::storage::set_test_app_data_dir(dir.path().to_path_buf());
-        TestDataDirGuard {
-            _dir: dir,
-            _lock: lock,
-        }
+    /// 会话库打不开时必须构造失败：不降级临时库，也不退内存库。
+    #[test]
+    fn try_new_fails_when_conversation_store_unavailable() {
+        let _guard = isolate_app_data_dir();
+        let _unavailable = crate::conversation_store::TestStoreUnavailable::set();
+        let err = match AppState::try_new() {
+            Ok(_) => panic!("会话库不可用必须让构造失败"),
+            Err(err) => err,
+        };
+        let text = format!("{err:#}");
+        assert!(text.contains("会话库不可用"), "{text}");
     }
 
     /// 把插件主目录指向临时目录（防测试污染真实 `~/.pointer/plugins`）。
     ///
     /// 用 guard 持有临时目录、锁与恢复记录：POINTER_HOME 是进程级全局，
     /// 只设不恢复会泄漏给并行跑的技能用例（它们按 `$HOME/.pointer` 找文件）。
+    ///
+    /// 顺带绑定「当前用户的执行环境 + 身份」：插件目录与用户设置读写从阶段 2 起
+    /// 一律 fail-closed，没有身份就没有可比对的归属。
     struct PluginsHomeGuard {
         _tmp: tempfile::TempDir,
         _home: crate::storage::TestPointerHome,
+        _env: crate::env::EnvironmentGuard,
+        _user: crate::session_user_env::SessionUserIdGuard,
     }
 
     fn isolate_plugins_home() -> PluginsHomeGuard {
         let tmp = tempfile::tempdir().expect("temp plugins home");
         // 注入 pointer home：不再改写进程级 POINTER_HOME。
         let home = crate::storage::TestPointerHome::set(tmp.path());
-        PluginsHomeGuard { _tmp: tmp, _home: home }
+        let canonical = tmp.path().canonicalize().expect("canonical plugins home");
+        let (env, user) = crate::test_support::bind_user_home(
+            crate::platform_auth::LOCAL_USER_ID,
+            &canonical,
+        );
+        PluginsHomeGuard {
+            _tmp: tmp,
+            _home: home,
+            _env: env,
+            _user: user,
+        }
+    }
+
+    /// 只隔离 `POINTER_HOME`，**不绑定**执行环境：用来复现「回合外入口」的线程状态。
+    struct PointerHomeOnly {
+        root: std::path::PathBuf,
+        _tmp: tempfile::TempDir,
+        _home: crate::storage::TestPointerHome,
+    }
+
+    fn isolate_pointer_home_only() -> PointerHomeOnly {
+        let tmp = tempfile::tempdir().expect("temp plugins home");
+        let root = tmp.path().canonicalize().expect("canonical plugins home");
+        let home = crate::storage::TestPointerHome::set(root.clone());
+        PointerHomeOnly {
+            root,
+            _tmp: tmp,
+            _home: home,
+        }
+    }
+
+    /// 摘掉按用户缓存的环境：`UserCtx` 是进程级缓存，不清理会泄漏给并行用例。
+    struct UserCtxEvict(&'static str);
+
+    impl Drop for UserCtxEvict {
+        fn drop(&mut self) {
+            crate::user_ctx::evict(self.0);
+        }
+    }
+
+    /// 回合外入口：线程上没有绑定环境时，`plugin_enable` 也要能取到作用域。
+    ///
+    /// 真实链路是「设置页列插件（`plugin_list` 绑定环境后扫描）→ 用户点启用」，
+    /// 启用走的是另一个请求，线程上没有环境。以前 `PluginRegistry::get()` 自己查
+    /// 线程绑定，拿不到作用域 → 直接报「插件 {id} 不存在」。
+    /// 现在入口按 `user_ctx::get_or_create` 取该用户的环境并绑定。
+    #[test]
+    fn plugin_enable_binds_user_ctx_when_no_session_is_bound() {
+        let _guard = isolate_app_data_dir();
+        let home = isolate_pointer_home_only();
+        let uid = crate::platform_auth::LOCAL_USER_ID;
+        let _evict = UserCtxEvict(uid);
+        // 身份由入口层显式给出（`SessionUserIdGuard`）；环境**故意不绑**。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let plugin_id = "com.example.offturn";
+        crate::plugins::activation::write_example_plugin(
+            &home.root.join(".pointer/plugins/user"),
+            plugin_id,
+        )
+        .expect("write example plugin");
+        // 3A 的登录预热：把该用户的环境登记进按用户索引（生产由 warm / 会话创建完成）。
+        crate::env::session_env::remember_user_env_for_test(
+            uid,
+            &home.root,
+            &home.root.join(".pointer-test-data"),
+            &home.root,
+        );
+        let state = AppState::new();
+
+        // 1) 设置页：绑定环境后扫描（等价 `plugin_list`）
+        {
+            let (_env, _user) = crate::test_support::bind_user_home(uid, &home.root);
+            state.plugins.scan_bound().expect("scan");
+            assert!(
+                state.plugins.get(&bound_plugin_scope(), plugin_id).is_some(),
+                "扫描后应能看到插件"
+            );
+        }
+        // 2) 另一个请求：线程上没有环境，直接启用
+        assert!(
+            crate::env::current_env().is_none(),
+            "用例前提：进入 enable 前没有绑定环境"
+        );
+        state
+            .plugin_enable(plugin_id)
+            .expect("无绑定环境下 enable 必须成功");
+        assert!(state.skills().get("demo-skill").is_some());
+    }
+
+    /// 重启后装配：插件已启用（授权 / 启用状态在用户树里），新实例只做「绑定环境」
+    /// 这一步（登录 / 会话环境绑定），不点「启用」——工具 / 技能 / 钩子都必须回到注册表。
+    #[test]
+    fn enabled_plugins_assemble_when_env_binds_after_restart() {
+        let _guard = isolate_app_data_dir();
+        let home = isolate_pointer_home_only();
+        let uid = crate::platform_auth::LOCAL_USER_ID;
+        let _evict = UserCtxEvict(uid);
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let plugin_id = "com.example.restart";
+        let dir = crate::plugins::activation::write_example_plugin(
+            &home.root.join(".pointer/plugins/user"),
+            plugin_id,
+        )
+        .expect("write example plugin");
+        // 插件声明的钩子：装配后必须出现在注册表里（只解析清单，不执行命令）。
+        let io = crate::env::process_io();
+        io.create_dir_all(&dir.join("hooks")).expect("hooks dir");
+        io.write_file(
+            &dir.join("hooks/hooks.json"),
+            br#"{"hooks":{"PreToolUse":[{"matcher":"*","command":"bin/guard.sh"}]}}"#,
+        )
+        .expect("hooks.json");
+
+        // 1) 首次启用：能力进注册表，授权 / 启用状态落盘（`plugin-auth.json`）。
+        {
+            let state = AppState::new();
+            let (_env, _user) = crate::test_support::bind_user_home(uid, &home.root);
+            state.plugins.scan_bound().expect("scan");
+            state.plugin_enable(plugin_id).expect("enable");
+            assert!(state.tools.get_def("demo_hello").is_some(), "启用后应有工具");
+        }
+
+        // 2) 重启：新实例注册表是空的；只绑定环境（登录出口），不重新启用。
+        let state = AppState::new();
+        assert!(
+            state.tools.get_def("demo_hello").is_none(),
+            "用例前提：重启后注册表应为空"
+        );
+        let (_env, _user) = crate::test_support::bind_user_home(uid, &home.root);
+        // 旧行为复现：回合里只 `scan_bound`，扫描本身不装配 → 能力仍然缺失。
+        state.plugins.scan_bound().expect("scan");
+        assert!(
+            state.tools.get_def("demo_hello").is_none(),
+            "只扫描不应装配工具（这正是重启后能力缺失的原因）"
+        );
+        state
+            .apply_plugins_for_user(uid)
+            .expect("环境绑定后必须装配已启用插件");
+        assert!(
+            state.tools.get_def("demo_hello").is_some(),
+            "已启用插件的工具未装配"
+        );
+        assert!(
+            state.skills_for(uid).get("demo-skill").is_some(),
+            "已启用插件的技能未装配"
+        );
+        assert_eq!(
+            state
+                .hooks
+                .remove_pre_tool_call_by_prefix(&format!("plugin:{plugin_id}:hooks:pre")),
+            1,
+            "已启用插件的钩子未装配"
+        );
+    }
+
+    /// dispatcher 与 `AppState` 共享同一个 `HookRegistry`（`Arc`，不是深拷贝快照）：
+    /// 启用插件之后注册的 SessionStart / SessionEnd 必须能被 dispatcher 侧看到。
+    /// 不依赖真容器：直接往注册表加一条 Run 级钩子，再从 dispatcher 侧摘出来。
+    #[tokio::test]
+    async fn dispatcher_shares_hook_registry_with_app_state() {
+        let _guard = isolate_app_data_dir();
+        let state = Arc::new(AppState::new());
+        let dispatcher = state.build_dispatcher();
+        assert!(
+            std::ptr::eq(dispatcher.hooks(), &*state.hooks),
+            "dispatcher 必须共享 AppState 的 HookRegistry"
+        );
+        // 模拟「插件在 dispatcher 建好之后启用」。
+        state
+            .hooks
+            .register_on_run_started(Arc::new(SharedHookProbe));
+        assert_eq!(
+            dispatcher
+                .hooks()
+                .remove_on_run_started_by_prefix("test:shared"),
+            1,
+            "dispatcher 看不到后注册的 Run 级钩子"
+        );
+    }
+
+    struct SharedHookProbe;
+
+    impl crate::dispatcher::HookIdentity for SharedHookProbe {
+        fn override_key(&self) -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed("test:shared:start")
+        }
+        fn sort_key(&self) -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed("_99_test")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::dispatcher::OnRunStartedHook for SharedHookProbe {
+        async fn execute(
+            &self,
+            _ctx: &crate::dispatcher::RunStartedContext,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `plugin_enable` / `plugin_disable` 直接返回更新后的记录：调用方不必二次 `get`。
+    ///
+    /// 复现真实链路：回合外入口（线程上没有绑定环境）→ 方法内部临时绑定环境 →
+    /// 方法返回时 guard 已 drop。旧调用方在这之后 `plugins.get(&plugin_scope(), id)`
+    /// 拿到 `None`，直接报「插件不存在」。现在记录随返回值带出。
+    #[test]
+    fn plugin_enable_disable_return_updated_record() {
+        let _guard = isolate_app_data_dir();
+        let home = isolate_pointer_home_only();
+        let uid = crate::platform_auth::LOCAL_USER_ID;
+        let _evict = UserCtxEvict(uid);
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let plugin_id = "com.example.offturn";
+        crate::plugins::activation::write_example_plugin(
+            &home.root.join(".pointer/plugins/user"),
+            plugin_id,
+        )
+        .expect("write example plugin");
+        crate::env::session_env::remember_user_env_for_test(
+            uid,
+            &home.root,
+            &home.root.join(".pointer-test-data"),
+            &home.root,
+        );
+        let state = AppState::new();
+        // 设置页：绑定环境后扫描（等价 `plugin_list`）
+        {
+            let (_env, _user) = crate::test_support::bind_user_home(uid, &home.root);
+            state.plugins.scan_bound().expect("scan");
+        }
+
+        // 1) enable 的返回值里直接有记录（无需二次 get）
+        let enabled = state.plugin_enable(plugin_id).expect("enable");
+        assert_eq!(enabled.id, plugin_id);
+        assert_eq!(
+            enabled.status,
+            crate::plugins::registry::PluginStatus::Enabled,
+            "返回值应是启用后的记录"
+        );
+        assert!(enabled.enabled, "返回值应标记 enabled");
+
+        // 2) 返回后环境已解绑：旧调用方那条「二次 get」必然取不到记录
+        assert!(
+            crate::env::current_env().is_none(),
+            "用例前提：enable 返回后不应残留绑定"
+        );
+        assert!(
+            state.plugins.get(&state.plugin_scope(), plugin_id).is_none(),
+            "二次 get 取不到记录（这正是旧调用点报「插件不存在」的原因）"
+        );
+
+        // 3) disable 同样返回更新后的记录
+        let disabled = state.plugin_disable(plugin_id).expect("disable");
+        assert_eq!(disabled.id, plugin_id);
+        assert_eq!(
+            disabled.status,
+            crate::plugins::registry::PluginStatus::Disabled,
+            "返回值应是禁用后的记录"
+        );
+        assert!(!disabled.enabled, "返回值应标记未启用");
     }
 
     /// 插件启用后：其技能自动加入 general 的 agentSkillOverrides（落盘），
@@ -1930,16 +3080,16 @@ mod active_main_task_board_tests {
         let state = AppState::new();
 
         // 构造示例插件（含 skills/demo-skill）到用户插件目录
-        let plugins_dir = crate::plugins::user_plugins_dir().expect("plugins dir");
+        let plugins_dir = crate::plugins::user_plugins_dir(crate::env::require_session().expect("bound session").environment().as_ref()).expect("plugins dir");
         let plugin_id = "com.example.auto";
         crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id).expect("write");
 
-        state.plugins.scan().expect("scan");
+        state.plugins.scan_bound().expect("scan");
         state.plugin_enable(plugin_id).expect("enable");
 
         // 技能已注册且带 plugin_id
         let skill = state
-            .skills
+            .skills()
             .get("demo-skill")
             .expect("plugin skill registered");
         assert_eq!(skill.plugin_id.as_deref(), Some(plugin_id));
@@ -1979,13 +3129,13 @@ mod active_main_task_board_tests {
         let _plugins_home = isolate_plugins_home();
         let state = AppState::new();
 
-        let plugins_dir = crate::plugins::user_plugins_dir().expect("plugins dir");
+        let plugins_dir = crate::plugins::user_plugins_dir(crate::env::require_session().expect("bound session").environment().as_ref()).expect("plugins dir");
         let plugin_id = "com.example.auto";
         crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id).expect("write");
 
-        state.plugins.scan().expect("scan");
+        state.plugins.scan_bound().expect("scan");
         state.plugin_enable(plugin_id).expect("enable");
-        assert!(state.skills.get("demo-skill").is_some());
+        assert!(state.skills().get("demo-skill").is_some());
         assert!(state
             .load_user_settings()
             .agent_skill_overrides
@@ -1996,7 +3146,7 @@ mod active_main_task_board_tests {
 
         // 禁用：技能从 registry 注销；启用列表保留（设计：禁用不清理）
         state.plugin_disable(plugin_id).expect("disable");
-        assert!(state.skills.get("demo-skill").is_none());
+        assert!(state.skills().get("demo-skill").is_none());
         assert!(state
             .load_user_settings()
             .agent_skill_overrides
@@ -2007,7 +3157,7 @@ mod active_main_task_board_tests {
 
         // 重新启用：技能恢复注册 + 仍在启用列表（幂等不重复）
         state.plugin_enable(plugin_id).expect("enable again");
-        assert!(state.skills.get("demo-skill").is_some());
+        assert!(state.skills().get("demo-skill").is_some());
         let general = state
             .load_user_settings()
             .agent_skill_overrides
@@ -2033,11 +3183,11 @@ mod active_main_task_board_tests {
         let _plugins_home = isolate_plugins_home();
         let state = AppState::new();
 
-        let plugins_dir = crate::plugins::user_plugins_dir().expect("plugins dir");
+        let plugins_dir = crate::plugins::user_plugins_dir(crate::env::require_session().expect("bound session").environment().as_ref()).expect("plugins dir");
         let plugin_id = "com.example.auto";
         crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id).expect("write");
 
-        state.plugins.scan().expect("scan");
+        state.plugins.scan_bound().expect("scan");
         state.plugin_enable(plugin_id).expect("enable");
 
         // 预置：general 已有 demo-skill；给 coder 也手动加一个
@@ -2062,7 +3212,7 @@ mod active_main_task_board_tests {
         state.plugin_uninstall(plugin_id).expect("uninstall");
 
         // 技能注册已注销
-        assert!(state.skills.get("demo-skill").is_none());
+        assert!(state.skills().get("demo-skill").is_none());
 
         // general / coder 中 demo-skill 均被移除，非插件技能保留
         let user = state.load_user_settings();
@@ -2132,6 +3282,10 @@ mod active_main_task_board_tests {
     #[test]
     fn update_user_settings_preserves_encrypted_user_key_on_masked_roundtrip() {
         let _guard = isolate_app_data_dir();
+        // 桌面端入口的等价写法：操作者由入口显式赋值，库内不再回落 "local"。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+            crate::platform_auth::LOCAL_USER_ID.to_string(),
+        );
         let state = AppState::new();
         // 1. User types a key → encrypted into provider_keys.enc.
         let mut user = state.load_user_settings();
@@ -2159,6 +3313,10 @@ mod active_main_task_board_tests {
     #[test]
     fn update_user_settings_empty_key_keeps_existing_encrypted_key() {
         let _guard = isolate_app_data_dir();
+        // 桌面端入口的等价写法：操作者由入口显式赋值，库内不再回落 "local"。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+            crate::platform_auth::LOCAL_USER_ID.to_string(),
+        );
         let state = AppState::new();
         let mut user = state.load_user_settings();
         user.providers
@@ -2207,6 +3365,10 @@ mod active_main_task_board_tests {
     #[test]
     fn custom_provider_key_survives_blank_resave() {
         let _guard = isolate_app_data_dir();
+        // 桌面端入口的等价写法：操作者由入口显式赋值，库内不再回落 "local"。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+            crate::platform_auth::LOCAL_USER_ID.to_string(),
+        );
         let state = AppState::new();
         // 1. First save: custom provider with key.
         let mut user = state.load_user_settings();
@@ -2239,6 +3401,10 @@ mod active_main_task_board_tests {
     #[test]
     fn platform_injected_provider_key_survives_blank_resave() {
         let _guard = isolate_app_data_dir();
+        // 桌面端入口的等价写法：操作者由入口显式赋值，库内不再回落 "local"。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+            crate::platform_auth::LOCAL_USER_ID.to_string(),
+        );
         let state = AppState::new();
         // Server.toml custom provider injected into platform (in-memory).
         state
@@ -2276,6 +3442,10 @@ mod active_main_task_board_tests {
     #[test]
     fn platform_provider_fork_with_new_key_persists_to_user_layer() {
         let _guard = isolate_app_data_dir();
+        // 桌面端入口的等价写法：操作者由入口显式赋值，库内不再回落 "local"。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+            crate::platform_auth::LOCAL_USER_ID.to_string(),
+        );
         let state = AppState::new();
         // Server.toml custom provider injected into platform (in-memory).
         state
@@ -2299,12 +3469,548 @@ mod active_main_task_board_tests {
         assert_eq!(p.api_key, "sk-user-new");
     }
 
+    /// 共享层（org）provider 必须对所有用户可见，即使用户自己的 overlay 是空的。
+    ///
+    /// 现场故障：两个用户 SSO 登录后发消息，run 立刻 failed
+    /// 「尚未配置 API Key（deepseek）」。provider / 密钥属于**共享层**
+    /// （`share_settings.json`），用户层只存个人偏好；身份显式化（`*_for(uid)`）
+    /// 不能把「共享层 provider 对所有用户可见」这条语义弄丢。
+    ///
+    /// 这个用例不依赖人工起服务：共享层写一份 provider，用户层为空，
+    /// 直接断言有效设置（含合并后的模型设置）里拿得到 provider 与 key。
     #[test]
-    fn debug_session_settings_replace_runtime_model_configuration() {
+    fn shared_provider_visible_to_user_with_empty_overlay() {
+        let _guard = isolate_app_data_dir();
+        // 共享层：org 配好 deepseek + 密钥（落盘时加密，读回解密）。
+        let mut share = UserSettings::default();
+        share.providers = vec![provider_fixture("deepseek", "sk-share-org", None)];
+        share.active_provider_id = "deepseek".into();
+        share.model = "deepseek-chat".into();
+        crate::storage::save_share_settings(&share).expect("save share settings");
+
+        let state = AppState::new();
+        // 用户层为空：没有 settings.json，也没有 runtime overlay。
+        for uid in ["portal:admin", "portal:fanwei1"] {
+            let view = state.effective_settings_view_for(Some(uid));
+            assert_eq!(
+                view.user.providers.len(),
+                1,
+                "{uid}: 共享层 provider 必须出现在用户视图里"
+            );
+            assert_eq!(view.user.providers[0].id, "deepseek");
+            assert_eq!(
+                view.user.providers[0].api_key, "sk-share-org",
+                "{uid}: 共享层密钥必须解密后可见"
+            );
+            assert_eq!(view.user.active_provider_id, "deepseek");
+            assert_eq!(view.user.model, "deepseek-chat");
+
+            // run 实际用的合并设置同样要带 key（这是「尚未配置 API Key」的判定点）。
+            let merged = state.effective_settings_for(Some(uid));
+            assert_eq!(
+                merged.active_provider_id, "deepseek",
+                "{uid}: active provider 必须来自共享层"
+            );
+            assert_eq!(
+                merged.api_key, "sk-share-org",
+                "{uid}: run 拿到的有效设置必须含共享层密钥"
+            );
+        }
+
+        // 用户 overlay 只覆盖个人字段，不覆盖共享层 provider。
+        crate::storage::save_user_runtime_overlay(
+            "portal:fanwei1",
+            &UserRuntimeOverlay {
+                terminal_env_overrides: Some(
+                    [("POINTER_ONLY_ME".to_string(), "1".to_string())]
+                        .into_iter()
+                        .collect(),
+                ),
+                max_parallel_tool_calls: Some(2),
+                max_parallel_sub_agents: None,
+            },
+        )
+        .expect("save overlay");
+        let view = state.effective_settings_view_for(Some("portal:fanwei1"));
+        assert_eq!(view.user.providers.len(), 1);
+        assert_eq!(view.user.providers[0].api_key, "sk-share-org");
+        assert_eq!(view.user.max_parallel_tool_calls, Some(2));
+    }
+
+    /// 管理员部分字段保存（`PUT {"theme":"dark"}`）不得清空共享层 provider。
+    ///
+    /// 现场故障：脚本/客户端只发部分字段时，反序列化后的 `incoming` 里
+    /// providers / model / activeProviderId 都是默认值，旧实现整段覆盖
+    /// `share_settings.json`，于是所有用户立刻「尚未配置 API Key」。
+    /// 现在按 payload 的**字段存在性**合并：没出现的键保留，显式空值才清空。
+    #[test]
+    fn admin_partial_settings_payload_keeps_share_providers() {
+        let _guard = isolate_app_data_dir();
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(
+            "ops-partial-save-1".to_string(),
+        );
+        let state = AppState::new();
+        state
+            .platform_auth
+            .set_session(admin_scope_session("ops-partial-save-1", true));
+        assert!(state.is_admin_session(), "用例要求管理员会话");
+
+        let mut share = UserSettings::default();
+        share.providers = vec![provider_fixture("deepseek", "sk-share-org", None)];
+        share.active_provider_id = "deepseek".into();
+        share.model = "deepseek-chat".into();
+        crate::storage::save_share_settings(&share).expect("seed share settings");
+
+        // 1. 只带 theme：共享层 provider / model / activeProviderId 必须原样保留。
+        state
+            .update_user_settings_from_json(&serde_json::json!({ "theme": "dark" }))
+            .expect("partial save");
+        let kept = crate::storage::load_share_settings();
+        assert_eq!(kept.providers.len(), 1, "只带 theme 不得清空共享层 provider");
+        assert_eq!(kept.providers[0].id, "deepseek");
+        assert_eq!(kept.providers[0].api_key, "sk-share-org");
+        assert_eq!(kept.active_provider_id, "deepseek");
+        assert_eq!(kept.model, "deepseek-chat");
+        assert_eq!(state.load_user_settings().theme, "dark");
+
+        // 2. 显式 `"providers": []` 是主动清空 —— 必须清得掉。
+        state
+            .update_user_settings_from_json(&serde_json::json!({ "providers": [] }))
+            .expect("clear providers");
+        let cleared = crate::storage::load_share_settings();
+        assert!(cleared.providers.is_empty(), "显式空数组必须能清空");
+        assert_eq!(cleared.model, "deepseek-chat", "未提供的 model 仍保留");
+
+        // 3. 完整 providers payload：正常替换。
+        state
+            .update_user_settings_from_json(&serde_json::json!({
+                "providers": [{
+                    "id": "qwen",
+                    "name": "qwen",
+                    "baseUrl": "https://qwen.example.com/v1",
+                    "apiKey": "sk-qwen",
+                    "models": ["qwen-plus"]
+                }],
+                "activeProviderId": "qwen",
+                "model": "qwen-plus"
+            }))
+            .expect("full save");
+        let replaced = crate::storage::load_share_settings();
+        assert_eq!(replaced.providers.len(), 1);
+        assert_eq!(replaced.providers[0].id, "qwen");
+        assert_eq!(replaced.providers[0].api_key, "sk-qwen");
+        assert_eq!(replaced.active_provider_id, "qwen");
+        assert_eq!(replaced.model, "qwen-plus");
+    }
+
+    /// 用户层（个人字段）同样按 payload 的**键存在性**合并。
+    ///
+    /// 现场故障：`PUT {"theme":"light"}` 让 `uiLocale` / `enabledSkillIds` /
+    /// `agentSkillOverrides` / `globalMcpServers` 全部回落到默认值（技能被重置、
+    /// 语言偏好被清）。现在只替换 payload 出现的键，显式 `[]` 仍然能清空。
+    #[test]
+    fn partial_settings_payload_keeps_personal_fields() {
+        let _guard = isolate_app_data_dir();
+        let uid = "portal:fanwei-partial-2";
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let state = AppState::new();
+        state
+            .platform_auth
+            .set_session(admin_scope_session(uid, false));
+        assert!(!state.is_admin_session(), "用例要求非管理员会话");
+
+        let mut seed = UserSettings::default();
+        seed.theme = "dark".into();
+        seed.ui_locale = "zh-CN".into();
+        seed.user_nickname = Some("阿伟".into());
+        seed.play_sound_on_finish = true;
+        seed.enabled_skill_ids = vec!["pdf".into()];
+        seed.agent_skill_overrides
+            .insert("general".into(), vec!["docx".into()]);
+        seed.global_mcp_servers = vec![crate::plugins::manifest::McpServerDecl {
+            name: "local-db".into(),
+            transport: "stdio".into(),
+            command: "db-mcp".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            url: None,
+            headers: None,
+        }];
+        state
+            .save_user_settings_for(Some(uid), &seed)
+            .expect("seed personal settings");
+
+        // 1. 只带 theme：主题更新，其余个人字段原样保留（uiLocale 不回落 system，
+        //    也不该打「uiLocale empty」告警——那条只在显式空值时触发）。
+        state
+            .update_user_settings_from_json(&serde_json::json!({ "theme": "light" }))
+            .expect("partial save");
+        let after = state.load_user_settings_for(Some(uid));
+        assert_eq!(after.theme, "light");
+        assert_eq!(
+            after.ui_locale, "zh-CN",
+            "未提供 uiLocale 必须保留现值，不得回落 system"
+        );
+        assert_eq!(after.user_nickname.as_deref(), Some("阿伟"));
+        assert!(after.play_sound_on_finish);
+        assert_eq!(
+            after.enabled_skill_ids,
+            vec!["pdf".to_string()],
+            "未提供 enabledSkillIds 不得重置成默认技能列表"
+        );
+        assert_eq!(
+            after.agent_skill_overrides.get("general"),
+            Some(&vec!["docx".to_string()])
+        );
+        assert_eq!(after.global_mcp_servers.len(), 1);
+        assert_eq!(after.global_mcp_servers[0].name, "local-db");
+
+        // 2. 显式 `"enabledSkillIds": []` 是主动清空 —— 只清这一个字段。
+        state
+            .update_user_settings_from_json(&serde_json::json!({ "enabledSkillIds": [] }))
+            .expect("clear enabled skills");
+        let cleared = state.load_user_settings_for(Some(uid));
+        assert!(
+            cleared.enabled_skill_ids.is_empty(),
+            "显式空数组必须能清空"
+        );
+        assert_eq!(cleared.theme, "light");
+        assert_eq!(cleared.ui_locale, "zh-CN");
+        assert_eq!(
+            cleared.agent_skill_overrides.get("general"),
+            Some(&vec!["docx".to_string()]),
+            "未提供的 agentSkillOverrides 仍保留"
+        );
+        assert_eq!(cleared.global_mcp_servers.len(), 1);
+
+        // 3. 完整个人字段 payload：正常替换。
+        state
+            .update_user_settings_from_json(&serde_json::json!({
+                "theme": "dark",
+                "uiLocale": "en",
+                "userNickname": "Bob",
+                "playSoundOnFinish": false,
+                "enabledSkillIds": ["xlsx"],
+                "agentSkillOverrides": { "general": ["pdf"] },
+                "globalMcpServers": []
+            }))
+            .expect("full personal save");
+        let replaced = state.load_user_settings_for(Some(uid));
+        assert_eq!(replaced.theme, "dark");
+        assert_eq!(replaced.ui_locale, "en");
+        assert_eq!(replaced.user_nickname.as_deref(), Some("Bob"));
+        assert!(!replaced.play_sound_on_finish);
+        assert_eq!(replaced.enabled_skill_ids, vec!["xlsx".to_string()]);
+        assert_eq!(
+            replaced.agent_skill_overrides.get("general"),
+            Some(&vec!["pdf".to_string()])
+        );
+        assert!(
+            replaced.global_mcp_servers.is_empty(),
+            "显式空数组必须能清空"
+        );
+    }
+
+    /// 禁用平台技能 → 包目录被删：设置保存的启用集合差集驱动 `disable_package`。
+    #[test]
+    fn disabling_platform_skill_deletes_package() {
+        use crate::skills::org_sync::{Catalog, RemoteSkill};
+
+        let _guard = isolate_app_data_dir();
+        let uid = "portal:org-disable-1";
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let state = AppState::new();
+        state
+            .platform_auth
+            .set_session(admin_scope_session(uid, false));
+
+        // 目录缓存 + 已下载的包 = 平台技能 `travel`。
+        let cache = crate::skills::external::org_skills_cache_dir().expect("cache dir");
+        let pkg = cache.join("travel");
+        std::fs::create_dir_all(&pkg).expect("pkg dir");
+        std::fs::write(
+            pkg.join("SKILL.md"),
+            "---\nname: travel\ndescription: 企业差旅\n---\nbody\n",
+        )
+        .expect("skill md");
+        let catalog = Catalog {
+            skills: vec![RemoteSkill {
+                slug: "travel".into(),
+                name: "travel".into(),
+                description: String::new(),
+                plugin_id: None,
+                version: "1.0.0".into(),
+                hash: "h1".into(),
+                size_bytes: 1,
+                activation: "optional".into(),
+                library: "org".into(),
+                url: "/auth/partner/skills/travel/1.0.0/download".into(),
+            }],
+            catalog_hash: "c1".into(),
+        };
+        std::fs::write(
+            cache.join(".org_catalog.json"),
+            serde_json::to_vec(&catalog).expect("catalog json"),
+        )
+        .expect("catalog cache");
+
+        let mut seed = UserSettings::default();
+        seed.agent_skill_overrides
+            .insert("general".into(), vec!["travel".into()]);
+        state
+            .save_user_settings_for(Some(uid), &seed)
+            .expect("seed settings");
+
+        // 取消勾选：差集驱动后台删包。
+        let mut cleared = seed.clone();
+        cleared
+            .agent_skill_overrides
+            .insert("general".into(), Vec::new());
+        state
+            .update_user_settings_for_payload(Some(uid), cleared, None)
+            .expect("save without the skill");
+
+        let mut gone = false;
+        for _ in 0..150 {
+            if !pkg.exists() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(gone, "禁用平台技能后包目录应被删除");
+    }
+
+    /// 放进 `[auth] admins` 名单的测试账号（独占 uid，避免撞上并发测试）。
+    const LISTED_ADMIN: &str = "ops-listed-1";
+
+    /// 临时把某个账号写进 `POINTER_SERVER_ADMIN_ACCOUNTS`，退出作用域时恢复原值。
+    ///
+    /// 管理员名单每次判定都从环境变量读（无缓存），所以这里改的就是真实生效值。
+    struct AdminAccountsEnvGuard {
+        prev: Option<String>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn with_admin_accounts(raw: &str) -> AdminAccountsEnvGuard {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = std::env::var("POINTER_SERVER_ADMIN_ACCOUNTS").ok();
+        std::env::set_var("POINTER_SERVER_ADMIN_ACCOUNTS", raw);
+        AdminAccountsEnvGuard { prev, _lock: lock }
+    }
+
+    impl Drop for AdminAccountsEnvGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(value) => std::env::set_var("POINTER_SERVER_ADMIN_ACCOUNTS", value),
+                None => std::env::remove_var("POINTER_SERVER_ADMIN_ACCOUNTS"),
+            }
+        }
+    }
+
+    fn admin_scope_session(user_id: &str, is_admin: bool) -> PlatformSession {
+        PlatformSession {
+            access_token: "test-token".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: String::new(),
+            user: PlatformUserSummary {
+                id: user_id.into(),
+                nickname: Some(user_id.into()),
+                is_platform_admin: is_admin,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        }
+    }
+
+    /// 两个管理员身份各自的回归：平台管理员只跟票走，本地管理员看入口 / 名单 /
+    /// standalone 运维会话。
+    ///
+    /// 同时锁定「收敛」：会话列表、设置视图、平台设置写入、调试设置写入四个调用点
+    /// 必须给出同一个答案——这正是修复前会漏掉的组合（能进设置页但看不到别人会话、
+    /// 或能进设置页但保存被拒）。
+    #[test]
+    fn admin_session_converges_across_all_call_sites() {
         let _guard = isolate_app_data_dir();
         let state = AppState::new();
-        let merged = state.effective_settings();
-        let mut debug = DebugSessionSettings::from(&merged);
+        let standalone = crate::deployment_mode::is_standalone();
+        let payload = debug_payload(&state);
+        assert_eq!(state.entry, crate::process_entry::ProcessEntry::Server);
+
+        // SSO 会话：`federated_user_id` = provider:subject，票里非管理员。
+        state
+            .platform_auth
+            .set_session(admin_scope_session("dingtalk:union-1", false));
+        assert_admin_sites(&state, &payload, false, false, "SSO 会话");
+
+        // 本地密码登录会话：`local_auth` 建会话时票里就是管理员。
+        state.platform_auth.set_session(admin_scope_session(
+            crate::local_auth::local_user_id(),
+            true,
+        ));
+        assert_admin_sites(
+            &state,
+            &payload,
+            standalone,
+            true,
+            "本地密码登录（票管理员）",
+        );
+
+        // 本地运维会话但票里没标记：standalone 由「本地运维」规则放行，
+        // 平台模式不认本地运维会话。
+        state.platform_auth.set_session(admin_scope_session(
+            crate::local_auth::local_user_id(),
+            false,
+        ));
+        assert_admin_sites(
+            &state,
+            &payload,
+            standalone,
+            false,
+            "本地运维会话（票非管理员）",
+        );
+
+        // `[auth] admins` 名单命中：两种部署模式都算本地管理员，但都不是平台管理员。
+        {
+            let _env = with_admin_accounts(LISTED_ADMIN);
+            state
+                .platform_auth
+                .set_session(admin_scope_session(LISTED_ADMIN, false));
+            assert_admin_sites(&state, &payload, true, false, "名单命中的会话");
+        }
+
+        // 票管理员（不在名单里）：平台管理员，服务端壳上不是本地管理员。
+        state
+            .platform_auth
+            .set_session(admin_scope_session("u-1001", true));
+        assert_admin_sites(&state, &payload, false, true, "票管理员");
+
+        // 桌面客户端：没有 Web 会话，standalone 下由机主自持；平台模式仍看票。
+        // 放在最后：`clear_session` 之后同一管理器不再接受新会话。
+        state.platform_auth.clear_session();
+        assert_admin_sites(&state, &payload, standalone, false, "桌面端无 Web 会话");
+    }
+
+    /// 四个管理员判定调用点必须同时给出同一个答案。
+    fn assert_admin_sites(
+        state: &AppState,
+        payload: &DebugSessionSettings,
+        expect_local: bool,
+        expect_platform: bool,
+        ctx: &str,
+    ) {
+        let expected = expect_local || expect_platform;
+        let uid = state
+            .active_platform_auth()
+            .platform_user_id()
+            .unwrap_or_default();
+
+        // 1. 会话列表可见范围（server / 桌面端 `platform_list_scope` 的表达式）。
+        assert_eq!(
+            state.is_admin_session(),
+            expected,
+            "is_admin_session: {ctx}"
+        );
+        assert_eq!(
+            state.is_platform_admin_session(),
+            expect_platform,
+            "is_platform_admin_session: {ctx}"
+        );
+        assert_eq!(
+            state.is_local_admin_session(),
+            expect_local,
+            "is_local_admin_session: {ctx}"
+        );
+        let scope =
+            crate::conversation_store::ListScope::from_viewer(state.is_admin_session(), &uid);
+        let want_scope = if expected {
+            crate::conversation_store::ListScope::All
+        } else {
+            crate::conversation_store::ListScope::User(uid.clone())
+        };
+        assert_eq!(scope, want_scope, "会话列表可见范围: {ctx}");
+
+        // 2. 设置视图的两个布尔与写入闸门。
+        let view = state.effective_settings_view();
+        assert_eq!(
+            view.is_platform_admin, expect_platform,
+            "is_platform_admin: {ctx}"
+        );
+        assert_eq!(view.is_local_admin, expect_local, "is_local_admin: {ctx}");
+        assert_eq!(view.can_edit_platform, expected, "can_edit_platform: {ctx}");
+
+        // 3. 平台设置写入。
+        assert_eq!(
+            state
+                .update_platform_settings(crate::models::PlatformSettings::default())
+                .is_ok(),
+            expected,
+            "平台设置写入: {ctx}"
+        );
+
+        // 4. 调试设置写入。
+        assert_eq!(
+            state.update_debug_session_settings(payload.clone()).is_ok(),
+            expected,
+            "调试设置写入: {ctx}"
+        );
+    }
+
+    /// 真实入口路径：桌面壳声明入口后构造的 `AppState` 默认就是本地管理员，
+    /// 不需要任何名单，也不是平台管理员。
+    ///
+    /// 这里走的是 `AppState::new()` → `process_entry::current()` 的真实装配，
+    /// 而不是给实例注入入口；判定读的是进程标记本身。
+    #[test]
+    fn desktop_process_entry_defaults_to_local_admin() {
+        let _guard = isolate_app_data_dir();
+        let prev = crate::process_entry::current();
+        crate::process_entry::set(crate::process_entry::ProcessEntry::Desktop);
+        let state = AppState::new();
+        crate::process_entry::set(prev);
+
+        let view = state.effective_settings_view();
+        println!(
+            "desktop entry (no allowlist): isLocalAdmin={} isPlatformAdmin={} canEditPlatform={}",
+            view.is_local_admin, view.is_platform_admin, view.can_edit_platform
+        );
+        assert!(view.is_local_admin, "桌面壳默认即本地管理员");
+        assert!(!view.is_platform_admin, "桌面壳不是平台管理员");
+        assert!(view.can_edit_platform, "写入闸门取两者之或");
+    }
+
+    /// 设置视图的两个布尔必须分开：桌面壳是本地管理员但不是平台管理员；
+    /// 服务端壳的普通用户两者皆 false。
+    #[test]
+    fn effective_settings_view_separates_platform_and_local_admin() {
+        let _guard = isolate_app_data_dir();
+
+        let mut desktop = AppState::new();
+        desktop.entry = crate::process_entry::ProcessEntry::Desktop;
+        desktop.platform_auth.clear_session();
+        let view = desktop.effective_settings_view();
+        assert!(view.is_local_admin, "桌面端默认即本地管理员");
+        assert!(!view.is_platform_admin, "桌面壳不是平台管理员");
+        assert!(view.can_edit_platform, "写入闸门取两者之或");
+
+        let server = AppState::new();
+        server
+            .platform_auth
+            .set_session(admin_scope_session("u-plain-1", false));
+        let view = server.effective_settings_view();
+        assert!(!view.is_local_admin, "服务端普通用户不是本地管理员");
+        assert!(!view.is_platform_admin, "服务端普通用户不是平台管理员");
+        assert!(!view.can_edit_platform);
+    }
+
+    /// 会话级调试设置的最小可用负载（provider/model 自洽，能过校验）。
+    fn debug_payload(state: &AppState) -> DebugSessionSettings {
+        let mut debug = DebugSessionSettings::from(&state.effective_settings());
         if debug.providers.is_empty() {
             debug
                 .providers
@@ -2318,6 +4024,14 @@ mod active_main_task_board_tests {
         debug.providers = vec![provider];
         debug.active_provider_id = "session-provider".into();
         debug.model = "session-chat".into();
+        debug
+    }
+
+    #[test]
+    fn debug_session_settings_replace_runtime_model_configuration() {
+        let _guard = isolate_app_data_dir();
+        let state = AppState::new();
+        let mut debug = debug_payload(&state);
         debug.temperature = 0.42;
         debug.max_tokens = 4321;
         for modes in debug.agent_mode_llm.values_mut() {
@@ -2334,6 +4048,10 @@ mod active_main_task_board_tests {
         debug.computer_pipeline_llm.position = "session-worker".into();
         debug.computer_pipeline_llm.verify = "session-worker".into();
 
+        // 非管理员会话（SSO：票非管理员，且不在 `[auth] admins` 名单）必须被拒。
+        state
+            .platform_auth
+            .set_session(admin_scope_session("dingtalk:union-1", false));
         let denied = state
             .update_debug_session_settings(debug.clone())
             .expect_err("non-admin update must be rejected");
@@ -2614,13 +4332,15 @@ mod active_main_task_board_tests {
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let mut tasks = Vec::new();
+        let ctx = lock_ctx(tmp.path());
 
         for path in aliases {
             let manager = manager.clone();
             let active = active.clone();
             let peak = peak.clone();
+            let ctx = ctx.clone();
             tasks.push(tokio::spawn(async move {
-                let (_guard, _, _) = manager.lock_path(&path).await.expect("lock");
+                let (_guard, _, _) = manager.lock_path(&ctx, &path).await.expect("lock");
                 let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2640,10 +4360,17 @@ mod active_main_task_board_tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let direct = tmp.path().join("future.txt");
         let alias = tmp.path().join(".").join("future.txt");
+        let ctx = lock_ctx(tmp.path());
 
-        let (first_guard, _, first_key) = manager.lock_path(&direct).await.expect("first lock");
+        let (first_guard, _, first_key) = manager
+            .lock_path(&ctx, &direct)
+            .await
+            .expect("first lock");
         drop(first_guard);
-        let (_second_guard, _, second_key) = manager.lock_path(&alias).await.expect("second lock");
+        let (_second_guard, _, second_key) = manager
+            .lock_path(&ctx, &alias)
+            .await
+            .expect("second lock");
 
         assert_eq!(first_key, second_key);
         assert!(first_key.is_absolute());
@@ -2657,9 +4384,10 @@ mod active_main_task_board_tests {
         let nested = tmp.path().join("nested");
         std::fs::create_dir_all(&nested).expect("nested");
         let sneaky = nested.join("..").join("..").join("outside.txt");
+        let ctx = lock_ctx(tmp.path());
 
         let err = manager
-            .lock_path(&sneaky)
+            .lock_path(&ctx, &sneaky)
             .await
             .expect_err("parent components must not bypass lock normalization");
         let message = format!("{err:#}");
@@ -2678,14 +4406,16 @@ mod active_main_task_board_tests {
         let peak = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let mut tasks = Vec::new();
+        let ctx = lock_ctx(tmp.path());
 
         for path in paths {
             let manager = manager.clone();
             let active = active.clone();
             let peak = peak.clone();
             let barrier = barrier.clone();
+            let ctx = ctx.clone();
             tasks.push(tokio::spawn(async move {
-                let (_guard, _, _) = manager.lock_path(&path).await.expect("lock");
+                let (_guard, _, _) = manager.lock_path(&ctx, &path).await.expect("lock");
                 let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
                 barrier.wait().await;
@@ -2698,6 +4428,43 @@ mod active_main_task_board_tests {
 
         assert_eq!(peak.load(Ordering::SeqCst), 2);
     }
+
+    /// 同一文件的两种写法在会话环境里必须算出同一把锁。
+    ///
+    /// 容器档位下锁键是环境命名空间里的路径：存库形态 `data:workspaces/x/a.txt`
+    /// 与绝对路径 `<data_root>/workspaces/x/a.txt` 指向同一个文件。按宿主
+    /// `exists()` / `canonicalize()` 算键时 guest 路径在宿主上不存在，两种写法会
+    /// 各走一条父目录回退路径，算成两把锁——并发写同一个文件就不互斥。
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    async fn file_write_lock_keys_stored_and_absolute_spellings_together() {
+        let manager = FileWriteLockManager::default();
+        let root = tempfile::tempdir().expect("tmp");
+        let home = root.path().join("home");
+        let data = root.path().join("data");
+        let workspace = data.join("workspaces").join("x");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let session =
+            crate::env::SessionEnv::open_roots("test", &home, &data, &workspace).expect("session");
+        let ctx =
+            crate::session_ctx::SessionCtx::new(session.environment(), "test", "", &workspace);
+        let absolute = workspace.join("a.txt");
+        std::fs::write(&absolute, "seed").expect("seed");
+
+        let (_, _, from_stored) = manager
+            .lock_path(&ctx, std::path::Path::new("data:workspaces/x/a.txt"))
+            .await
+            .expect("stored spelling");
+        let (_, _, from_absolute) = manager
+            .lock_path(&ctx, &absolute)
+            .await
+            .expect("absolute spelling");
+        assert_eq!(
+            from_stored, from_absolute,
+            "同一文件的两种写法必须落到同一把锁"
+        );
+        assert!(from_stored.is_absolute(), "{}", from_stored.display());
+    }
 }
 
 #[cfg(test)]
@@ -2705,24 +4472,8 @@ mod automation_execution_auth_tests {
     use super::AppState;
     use crate::local_auth::{create_local_auth_manager, empty_local_credentials};
     use crate::platform_auth::PlatformLoginCredentials;
+    use crate::test_support::isolate_app_data_dir;
     use crate::web_request_auth::{WebSessionAuth, WebSessionAuthKind};
-
-    /// Point `storage::data_dir()` at a fresh temp dir so AppState tests never
-    /// read/write the developer's real user_settings.json / provider_keys.enc.
-    struct TestDataDirGuard {
-        _dir: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    fn isolate_app_data_dir() -> TestDataDirGuard {
-        let lock = crate::storage::test_app_data_dir_lock();
-        let dir = tempfile::tempdir().expect("temp data dir");
-        crate::storage::set_test_app_data_dir(dir.path().to_path_buf());
-        TestDataDirGuard {
-            _dir: dir,
-            _lock: lock,
-        }
-    }
 
     #[test]
     fn automation_execution_auth_returns_local_session_without_platform_llm_keys() {
@@ -2752,6 +4503,529 @@ mod automation_execution_auth_tests {
             creds: PlatformLoginCredentials::default(),
         }));
         assert!(state.automation_execution_auth().is_none());
+    }
+}
+
+/// 用户级运行时设置（终端环境 / 并行上限）的读写同源回归测试。
+///
+/// 桌面端没有线程内会话用户（Web 请求才有），身份来自平台登录态；
+/// 这些用例不进入 `SessionUserIdGuard`，等价于桌面端 `get_settings` /
+/// `update_user_settings` 的调用现场。
+#[cfg(test)]
+mod user_runtime_settings_tests {
+    use super::AppState;
+    use crate::models::{UserRuntimeOverlay, UserSettings};
+    use crate::platform_auth::{PlatformSession, PlatformUserSummary};
+    use crate::test_support::isolate_app_data_dir;
+
+    /// 桌面端等价现场：进程级平台登录态已就绪，但没有线程内会话用户。
+    fn desktop_state(user_id: &str) -> AppState {
+        let state = AppState::new();
+        state.platform_auth.set_session(PlatformSession {
+            access_token: "test-access".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: "test-agent".into(),
+            user: PlatformUserSummary {
+                id: user_id.into(),
+                nickname: None,
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+        state
+    }
+
+    fn user_settings_json(uid: &str) -> serde_json::Value {
+        let path = crate::user_tree::UserTree::open(uid, "")
+            .expect("user tree")
+            .path_in_home(std::path::Path::new(".pointer/settings.json"))
+            .expect("settings path");
+        let raw = std::fs::read_to_string(&path).expect("user settings");
+        serde_json::from_str(&raw).expect("user settings json")
+    }
+
+    /// 读取侧：桌面端（无线程内会话用户）也要读回自己那份覆盖，
+    /// 而不是全局文件里被清空后的默认值。
+    #[test]
+    fn settings_view_reads_overlay_without_session_thread_local() {
+        let _guard = isolate_app_data_dir();
+        let state = desktop_state("desk-user");
+        crate::storage::save_user_runtime_overlay(
+            "desk-user",
+            &UserRuntimeOverlay {
+                terminal_env_overrides: Some(
+                    [("POINTER_TEST".to_string(), "1".to_string())]
+                        .into_iter()
+                        .collect(),
+                ),
+                max_parallel_tool_calls: Some(3),
+                max_parallel_sub_agents: Some(2),
+            },
+        )
+        .expect("save overlay");
+
+        // 无 thread-local：身份由入口层解析后**显式传入**（库内不再回落身份）。
+        let view = state.effective_settings_view_for(Some("desk-user"));
+        assert_eq!(view.user.max_parallel_tool_calls, Some(3));
+        assert_eq!(view.user.max_parallel_sub_agents, Some(2));
+        assert_eq!(
+            view.user.terminal_env_overrides.get("POINTER_TEST"),
+            Some(&"1".to_string())
+        );
+        // 合并后的运行时设置同样带上覆盖值（终端/并行实际取这里）。
+        assert_eq!(view.merged.max_parallel_tool_calls, Some(3));
+        assert_eq!(view.merged.max_parallel_sub_agents, Some(2));
+        let overlay_path = crate::user_tree::UserTree::open("desk-user", "")
+            .expect("user tree")
+            .path_in_home(std::path::Path::new(".pointer/runtime.json"))
+            .expect("overlay path");
+        assert!(overlay_path.is_file(), "{}", overlay_path.display());
+    }
+
+    /// 写入侧：桌面端保存落到该用户 `home/.pointer/runtime.json`，全局文件不再保存这些项，
+    /// 并且立刻能读回（保存不再静默丢失）。
+    ///
+    /// 桌面端的正常现场是**本地管理员**：特权运行时设置（终端环境变量）与共享层
+    /// 字段（并行上限）都只有管理员能写。这里不塞票管理员标记，靠桌面壳本身拿到
+    /// 管理员身份——正是本轮拆分的口径。
+    #[test]
+    fn desktop_save_writes_user_overlay_and_reads_back() {
+        let guard = isolate_app_data_dir();
+        // 桌面端入口的等价写法：操作者由入口显式赋值（库内不再回落进程级登录态）。
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter("desk-user".to_string());
+        let mut state = desktop_state("desk-user");
+        state.entry = crate::process_entry::ProcessEntry::Desktop;
+        assert!(state.is_local_admin_session(), "桌面端本机管理员现场");
+        assert!(
+            !state.is_platform_admin_session(),
+            "桌面壳不是平台管理员"
+        );
+
+        let mut incoming = UserSettings::default();
+        incoming
+            .terminal_env_overrides
+            .insert("POINTER_TEST".into(), "1".into());
+        incoming.max_parallel_tool_calls = Some(3);
+        incoming.max_parallel_sub_agents = Some(2);
+
+        let view = state.update_user_settings(incoming).expect("save settings");
+        assert_eq!(
+            view.user.terminal_env_overrides.get("POINTER_TEST"),
+            Some(&"1".to_string())
+        );
+        // 并行上限归共享层：用户文件里不再有它，读回的视图从共享层合并出来。
+        assert_eq!(view.user.max_parallel_tool_calls, Some(3));
+        assert_eq!(view.user.max_parallel_sub_agents, Some(2));
+        assert_eq!(view.merged.max_parallel_tool_calls, Some(3));
+        assert_eq!(view.merged.max_parallel_sub_agents, Some(2));
+
+        // 覆盖文件按用户落盘：终端环境变量写进 runtime.json，并行上限不写
+        let overlay = crate::storage::load_user_runtime_overlay("desk-user");
+        assert_eq!(
+            overlay
+                .terminal_env_overrides
+                .as_ref()
+                .and_then(|m| m.get("POINTER_TEST")),
+            Some(&"1".to_string())
+        );
+        assert_eq!(overlay.max_parallel_tool_calls, None);
+        assert_eq!(overlay.max_parallel_sub_agents, None);
+
+        // 该用户的 settings.json 不含这三项，系统目录也不再写这份文件
+        let doc = user_settings_json("desk-user");
+        assert!(!guard.dir().join("user_settings.json").exists());
+        assert!(
+            doc.get("maxParallelToolCalls").is_none(),
+            "global file must not keep maxParallelToolCalls: {doc}"
+        );
+        assert!(
+            doc.get("maxParallelSubAgents").is_none(),
+            "global file must not keep maxParallelSubAgents: {doc}"
+        );
+        let env_overrides = doc
+            .get("terminalEnvOverrides")
+            .and_then(|v| v.as_object())
+            .map(|o| o.len())
+            .unwrap_or(0);
+        assert_eq!(env_overrides, 0, "global file must not keep env overrides");
+
+        // 再读一次（等价 get_settings）仍然读得回终端覆盖；
+        // 并行上限从共享层合并进来。
+        let reread = state.effective_settings_view();
+        assert_eq!(
+            reread.user.terminal_env_overrides.get("POINTER_TEST"),
+            Some(&"1".to_string())
+        );
+        assert_eq!(reread.merged.max_parallel_tool_calls, Some(3));
+    }
+
+    /// 系统目录里的旧 `user_settings.json` 不再被读进来，也不会变成该用户的覆盖。
+    #[test]
+    fn desktop_read_ignores_system_user_settings() {
+        let guard = isolate_app_data_dir();
+        let state = desktop_state("desk-user");
+
+        let mut legacy = UserSettings::default();
+        legacy
+            .terminal_env_overrides
+            .insert("POINTER_TEST".into(), "legacy".into());
+        legacy.max_parallel_tool_calls = Some(5);
+        std::fs::write(
+            guard.dir().join("user_settings.json"),
+            serde_json::to_vec_pretty(&legacy).expect("legacy json"),
+        )
+        .expect("write legacy system settings");
+
+        let view = state.effective_settings_view();
+        assert_eq!(view.user.max_parallel_tool_calls, None);
+        assert!(view
+            .user
+            .terminal_env_overrides
+            .get("POINTER_TEST")
+            .is_none());
+
+        let overlay = crate::storage::load_user_runtime_overlay("desk-user");
+        assert_eq!(overlay.max_parallel_tool_calls, None);
+        let overlay_path = crate::user_tree::UserTree::open("desk-user", "")
+            .expect("user tree")
+            .path_in_home(std::path::Path::new(".pointer/runtime.json"))
+            .expect("overlay path");
+        assert!(!overlay_path.is_file(), "{}", overlay_path.display());
+    }
+
+    /// 消费侧：显式传 uid 时拿到该用户的运行时覆盖；不传时与 `effective_settings()`
+    /// 完全一致（后台线程不传 uid 的旧行为不变）。
+    #[test]
+    fn effective_settings_for_applies_explicit_user_overlay() {
+        let _guard = isolate_app_data_dir();
+        let state = desktop_state("desk-user");
+        crate::storage::save_user_runtime_overlay(
+            "conv-user",
+            &UserRuntimeOverlay {
+                terminal_env_overrides: Some(
+                    [("POINTER_CONV_USER".to_string(), "1".to_string())]
+                        .into_iter()
+                        .collect(),
+                ),
+                max_parallel_tool_calls: Some(3),
+                max_parallel_sub_agents: Some(2),
+            },
+        )
+        .expect("save overlay");
+
+        let for_user = state.effective_settings_for(Some("conv-user"));
+        assert_eq!(for_user.max_parallel_tool_calls, Some(3));
+        assert_eq!(for_user.max_parallel_sub_agents, Some(2));
+        assert_eq!(
+            for_user.terminal_env_overrides.get("POINTER_CONV_USER"),
+            Some(&"1".to_string())
+        );
+        // 消费侧（并行上限）取到的就是这份
+        let limits = crate::tools::parallel::ParallelLimits::from_settings(&for_user);
+        assert_eq!(limits.max_parallel_sub_agents, 2);
+
+        // 别的用户拿不到
+        let other = state.effective_settings_for(Some("someone-else"));
+        assert!(other
+            .terminal_env_overrides
+            .get("POINTER_CONV_USER")
+            .is_none());
+
+        // 无 uid：与 effective_settings() 逐字段一致（行为不变）
+        let without = state.effective_settings_for(None);
+        assert_eq!(
+            serde_json::to_value(&without).expect("json"),
+            serde_json::to_value(&state.effective_settings()).expect("json")
+        );
+    }
+
+    /// 会话级解析：uid 从会话行取，不依赖 thread-local（阻塞线程上为空）。
+    #[test]
+    fn effective_settings_for_session_uses_conversation_owner() {
+        let _guard = isolate_app_data_dir();
+        let state = desktop_state("desk-user");
+        crate::storage::save_user_runtime_overlay(
+            "conv-owner",
+            &UserRuntimeOverlay {
+                terminal_env_overrides: Some(
+                    [("POINTER_CONV_OWNER".to_string(), "1".to_string())]
+                        .into_iter()
+                        .collect(),
+                ),
+                max_parallel_tool_calls: Some(4),
+                max_parallel_sub_agents: Some(6),
+            },
+        )
+        .expect("save overlay");
+
+        let conversation_id = "conv-runtime-uid-test";
+        state
+            .session_index
+            .set_session_user_id(conversation_id, "conv-owner")
+            .expect("set session user");
+
+        let settings = state.effective_settings_for_session(conversation_id);
+        assert_eq!(settings.max_parallel_tool_calls, Some(4));
+        assert_eq!(settings.max_parallel_sub_agents, Some(6));
+        assert_eq!(
+            settings.terminal_env_overrides.get("POINTER_CONV_OWNER"),
+            Some(&"1".to_string())
+        );
+    }
+
+    /// 空身份 fail-closed：没有归属时读设置只拿默认值，写设置直接报错。
+    /// 桌面端由入口层显式赋值（`SessionUserIdGuard`），库内不再回落「本地操作者」。
+    #[test]
+    fn settings_fail_closed_without_owner() {
+        let _guard = isolate_app_data_dir();
+        let state = AppState::new();
+        assert_eq!(
+            state.runtime_settings_user_id(),
+            None,
+            "没有显式身份时不得猜一个归属用户"
+        );
+
+        let view = state.effective_settings_view_for(None);
+        assert!(view.user.providers.is_empty());
+
+        assert!(
+            state
+                .save_user_settings_for(None, &UserSettings::default())
+                .is_err(),
+            "save without owner must fail"
+        );
+        assert!(
+            state
+                .update_user_settings_for(None, UserSettings::default())
+                .is_err(),
+            "update without owner must fail"
+        );
+    }
+}
+
+#[cfg(test)]
+mod skills_ui_bind_tests {
+    use super::AppState;
+    use crate::platform_auth::{PlatformSession, PlatformUserSummary};
+    use crate::test_support::isolate_app_data_dir;
+
+    /// 撤掉本模块设置的进程级 `POINTER_SERVER_SKILLS_DIR`（app data 的隔离由
+    /// `isolate_app_data_dir` 负责）。
+    struct ServerSkillsDirEnvGuard;
+
+    impl Drop for ServerSkillsDirEnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var("POINTER_SERVER_SKILLS_DIR");
+        }
+    }
+
+    fn desktop_state(user_id: &str) -> AppState {
+        let state = AppState::new();
+        state.platform_auth.set_session(PlatformSession {
+            access_token: "test-access".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: "test-agent".into(),
+            user: PlatformUserSummary {
+                id: user_id.into(),
+                nickname: None,
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+        state
+    }
+
+    fn write_minimal_skill(root: &std::path::Path, name: &str) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("skill dir");
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: ui bind test\n---\n\nbody\n"),
+        )
+        .expect("skill md");
+    }
+
+    #[test]
+    fn skills_for_ui_lists_system_skills_after_bind() {
+        let _env = ServerSkillsDirEnvGuard;
+        let guard = isolate_app_data_dir();
+        let install = guard.dir().join("install-skills");
+        write_minimal_skill(&install, "ui-bind-demo");
+        // SAFETY: test-only; `ServerSkillsDirEnvGuard` removes it on drop.
+        unsafe {
+            std::env::set_var("POINTER_SERVER_SKILLS_DIR", &install);
+        }
+        // Same path as pointer-server boot: sync install tree → `{app_data}/skills`.
+        crate::skills::external::install_deploy_bundled_skills()
+            .expect("sync install skills into app_data");
+
+        let state = desktop_state("skills-ui-user");
+        // Boot-time reload has no user env → demo skill not in registry yet.
+        assert!(
+            state.skills().get("ui-bind-demo").is_none(),
+            "boot registry must not see install skills without user env"
+        );
+
+        let listed = state
+            .skills_for_ui(true)
+            .expect("settings skills list after bind");
+        assert!(
+            listed.iter().any(|s| s.id == "ui-bind-demo"),
+            "expected ui-bind-demo in {listed:?}"
+        );
+    }
+
+    #[test]
+    fn available_org_skills_for_ui_empty_catalog_is_empty() {
+        let _guard = isolate_app_data_dir();
+        let state = desktop_state("available-skills-user");
+        // 目录缓存为空（没同步过 / 企业没下发技能）→ 空列表，不报错。
+        let listed = state
+            .available_org_skills_for_ui()
+            .expect("available org skills list");
+        assert!(listed.is_empty(), "expected empty, got {listed:?}");
+    }
+
+    /// 临时把进程档位切成沙箱档位（`headless` 等价 Docker 现场），`Drop` 时恢复。
+    ///
+    /// 档位决定用户树里 `skills/{system,org}` 是软链还是容器挂载点，所以必须在建
+    /// 布局之前设好；用完还原，别把档位漏给并行跑的其它用例。
+    struct SandboxTierEnvGuard(Option<std::ffi::OsString>);
+
+    impl SandboxTierEnvGuard {
+        const KEY: &'static str = "POINTER_SERVER_ENVIRONMENT_PROVIDER";
+
+        fn enter(tier: &str) -> Self {
+            let previous = std::env::var_os(Self::KEY);
+            std::env::set_var(Self::KEY, tier);
+            Self(previous)
+        }
+    }
+
+    impl Drop for SandboxTierEnvGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(previous) => std::env::set_var(Self::KEY, previous),
+                None => std::env::remove_var(Self::KEY),
+            }
+        }
+    }
+
+    /// 沙箱档位现场（Docker / remote）：用户树里的 `skills/org` 是**空真实目录**
+    /// （容器挂载点），包只在共享缓存 `{app_data}/org-skills` 里。
+    ///
+    /// 这种视图下「已落盘」只看注册表就够了：`LocalEnv::for_user` 的 overlay 把共享
+    /// 缓存盖到挂载点上，`list_dir` / `read_to_string` 先过 `PathMap`，注册表读到的
+    /// 是缓存里的真内容。所以它不该再出现在「可启用」区——不需要额外的缓存判据。
+    #[test]
+    fn mount_point_view_lists_shared_package_through_overlay() {
+        let _guard = isolate_app_data_dir();
+        let _tier = SandboxTierEnvGuard::enter("headless");
+        let uid = "mount-point-overlay-user";
+
+        // 控制面目录：一条技能 travel；包本体落在共享缓存里。
+        let cache = crate::skills::external::org_skills_cache_dir().expect("org cache");
+        std::fs::write(
+            cache.join(".org_catalog.json"),
+            r#"{"skills":[{"slug":"travel","name":"travel","version":"1.0.0","hash":"h1","url":"/x"}]}"#,
+        )
+        .expect("write catalog");
+        let package = cache.join("travel");
+        std::fs::create_dir_all(&package).expect("package dir");
+        std::fs::write(
+            package.join("SKILL.md"),
+            "---\nname: travel\ndescription: 企业差旅\n---\n\nbody\n",
+        )
+        .expect("skill md");
+
+        // 员工勾选过它：平台技能未启用就不进注册表（与运行时同一口径）。
+        let mut user = crate::models::UserSettings::default();
+        user.agent_skill_overrides
+            .insert("general".to_string(), vec!["travel".to_string()]);
+        crate::storage::save_user_settings_for(uid, &user).expect("save settings");
+
+        // 先按沙箱档位建布局：宿主侧的桶必须是**空真实目录**，否则这条用例测不到 overlay。
+        let layout = crate::user_data_paths::ensure_user_layout(
+            uid,
+            "settings",
+            crate::env::SkillBucketMode::MountPoint,
+        )
+        .expect("user layout");
+        let host_bucket = layout.home.join(".pointer").join("skills").join("org");
+        let meta = std::fs::symlink_metadata(&host_bucket).expect("host org bucket");
+        assert!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "沙箱档位下 skills/org 应是真实目录（挂载点）: {}",
+            host_bucket.display()
+        );
+        assert!(
+            std::fs::read_dir(&host_bucket)
+                .expect("read host bucket")
+                .next()
+                .is_none(),
+            "宿主侧挂载点必须是空目录，内容只能来自 overlay"
+        );
+
+        let state = desktop_state(uid);
+        let _identity = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let listed = state.skills_for_ui(true).expect("settings skills list");
+        assert!(
+            listed.iter().any(|s| s.id == "travel"),
+            "overlay 应把共享缓存里的包读进注册表: {listed:?}"
+        );
+
+        let available = state
+            .available_org_skills_for_ui()
+            .expect("available org skills list");
+        assert!(
+            !available.iter().any(|item| item.slug == "travel"),
+            "注册表里已有（已落盘）→ 不该再列成未下载: {available:?}"
+        );
+
+        // 反方向：包真没了 → 回到「可启用」。证明上一条断言不是恒真。
+        std::fs::remove_dir_all(&package).expect("remove package");
+        let available = state
+            .available_org_skills_for_ui()
+            .expect("available org skills list");
+        assert!(
+            available.iter().any(|item| item.slug == "travel"),
+            "共享缓存里没有包时必须列出来: {available:?}"
+        );
+    }
+
+    #[test]
+    fn reload_meta_without_env_does_not_wipe_external_skills() {
+        let _guard = isolate_app_data_dir();
+        let state = desktop_state("keep-skills-user");
+        state.skills().register(crate::models::SkillDef {
+            id: "kept-org".into(),
+            name: "kept-org".into(),
+            description: "d".into(),
+            tags: vec![],
+            system_prompt: String::new(),
+            tool_names: vec![],
+            scenario: String::new(),
+            builtin: false,
+            resource_files: vec![],
+            source: Some("/tmp/kept-org".into()),
+            provenance: "org".into(),
+            mutable: false,
+            plugin_id: None,
+            default_enabled: false,
+        });
+        assert!(crate::env::current_env().is_none());
+        let kept = state.skills().reload_meta(None).expect("skip wipe");
+        assert_eq!(kept, 1);
+        assert!(
+            state.skills().get("kept-org").is_some(),
+            "no-env reload_meta must keep external skills"
+        );
     }
 }
 

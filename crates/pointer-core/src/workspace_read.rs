@@ -4,10 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -104,43 +102,59 @@ impl std::error::Error for GitCommandError {}
 
 /// List one directory level below `workspace_root`. Symlinks are returned as
 /// leaf entries and are never followed, preventing traversal outside the root.
+/// 面板要操作的根目录。
+///
+/// headless/desktop 档位下工作区在沙箱里（`/data/...`），宿主路径在沙箱中不存在，
+/// 所以一律以环境绑定的工作区为准；local 档位沿用调用方给的宿主路径。
+fn panel_root(env: &dyn crate::env::Environment, workspace_root: &Path) -> Result<PathBuf> {
+    if env.kind() != crate::env::EnvKind::Local {
+        return Ok(env.workspace_root().to_path_buf());
+    }
+    canonical_workspace(env, workspace_root)
+}
+
+/// `env` 必须由调用方按会话解析后传入（Web 路由 / Tauri 命令用
+/// [`crate::env::session_env::bind_workspace_request`]）。**这里不再自己取
+/// `effective_env()`**：面板请求不是对话回合，线程上没有会话绑定，取到的会是
+/// `DeniedEnv`——沙箱档位部署下连 admin 的面板都会全挂。
 pub fn list_directory(
+    env: &dyn crate::env::Environment,
     workspace_root: &Path,
     relative_path: Option<&str>,
 ) -> Result<Vec<WorkspaceEntry>> {
-    let root = canonical_workspace(workspace_root)?;
+    let root = panel_root(env, workspace_root)?;
     let relative = safe_relative(relative_path.unwrap_or(""))?;
-    let directory = root
-        .join(&relative)
-        .canonicalize()
+    let joined = root.join(&relative);
+    let directory = env
+        .canonicalize(&joined)
         .with_context(|| format!("workspace directory does not exist: {}", relative.display()))?;
     if !directory.starts_with(&root) {
         return Err(anyhow!("path is outside workspaceRoot"));
     }
-    if !directory.is_dir() {
+    let dir_meta = env.metadata(&directory)?;
+    if !dir_meta.is_dir {
         return Err(anyhow!("workspace path is not a directory"));
     }
 
     let mut entries = Vec::new();
-    for item in fs::read_dir(&directory)? {
-        let item = item?;
-        let metadata = fs::symlink_metadata(item.path())?;
-        let kind = if metadata.file_type().is_symlink() {
+    for item in env.list_dir(&directory)? {
+        let metadata = env.metadata(&item.path).ok();
+        let kind = if item.is_symlink {
             WorkspaceEntryKind::Symlink
-        } else if metadata.is_dir() {
+        } else if item.is_dir {
             WorkspaceEntryKind::Directory
         } else {
             WorkspaceEntryKind::File
         };
         let item_relative = item
-            .path()
-            .strip_prefix(&root)?
-            .to_string_lossy()
-            .replace('\\', "/");
+            .path
+            .strip_prefix(&root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| item.name.clone());
         entries.push(WorkspaceEntry {
-            name: item.file_name().to_string_lossy().into_owned(),
+            name: item.name.clone(),
             path: item_relative,
-            size_bytes: metadata.is_file().then_some(metadata.len()),
+            size_bytes: metadata.as_ref().filter(|m| m.is_file).map(|m| m.len),
             kind,
         });
     }
@@ -169,7 +183,10 @@ const SEARCH_SKIP_DIR_NAMES: &[&str] = &[
 
 /// Case-insensitive filename / relative-path search under the workspace root.
 /// Skips heavy/vendor directories; returns at most `limit` entries (files, dirs, symlinks).
+///
+/// `env` 由调用方按会话解析后传入（同 [`list_directory`]）。
 pub fn search_entries(
+    env: &dyn crate::env::Environment,
     workspace_root: &Path,
     query: &str,
     limit: usize,
@@ -178,14 +195,14 @@ pub fn search_entries(
     if needle.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    let root = canonical_workspace(workspace_root)?;
+    let root = panel_root(env, workspace_root)?;
     let mut out = Vec::new();
     let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {
         if out.len() >= limit {
             break;
         }
-        let read = match fs::read_dir(&dir) {
+        let read = match env.list_dir(&dir) {
             Ok(iter) => iter,
             Err(err) => {
                 log::warn!(
@@ -199,32 +216,25 @@ pub fn search_entries(
             if out.len() >= limit {
                 break;
             }
-            let item = match item {
-                Ok(v) => v,
-                Err(err) => {
-                    log::warn!("workspace_read: search skip entry: {err}");
-                    continue;
-                }
-            };
-            let metadata = match fs::symlink_metadata(item.path()) {
+            let metadata = match env.metadata(&item.path) {
                 Ok(m) => m,
                 Err(err) => {
                     log::warn!(
                         "workspace_read: search skip metadata {}: {err}",
-                        item.path().display()
+                        item.path.display()
                     );
                     continue;
                 }
             };
-            let name = item.file_name().to_string_lossy().into_owned();
-            let kind = if metadata.file_type().is_symlink() {
+            let name = item.name.clone();
+            let kind = if item.is_symlink {
                 WorkspaceEntryKind::Symlink
-            } else if metadata.is_dir() {
+            } else if item.is_dir {
                 WorkspaceEntryKind::Directory
             } else {
                 WorkspaceEntryKind::File
             };
-            let item_relative = match item.path().strip_prefix(&root) {
+            let item_relative = match item.path.strip_prefix(&root) {
                 Ok(p) => p.to_string_lossy().replace('\\', "/"),
                 Err(_) => continue,
             };
@@ -234,16 +244,15 @@ pub fn search_entries(
                 out.push(WorkspaceEntry {
                     name: name.clone(),
                     path: item_relative.clone(),
-                    size_bytes: metadata.is_file().then_some(metadata.len()),
+                    size_bytes: metadata.is_file.then_some(metadata.len),
                     kind: kind.clone(),
                 });
             }
-            if matches!(kind, WorkspaceEntryKind::Directory)
-                && !SEARCH_SKIP_DIR_NAMES
-                    .iter()
-                    .any(|skip| name.eq_ignore_ascii_case(skip))
+            if kind == WorkspaceEntryKind::Directory
+                && !SEARCH_SKIP_DIR_NAMES.contains(&name.as_str())
+                && !item.is_symlink
             {
-                stack.push(item.path());
+                stack.push(item.path);
             }
         }
     }
@@ -262,8 +271,14 @@ pub fn search_entries(
 ///
 /// Safety: relative paths only (no `..` / absolute); never deletes the workspace
 /// root itself; does not follow directory symlinks (`remove_file` for symlinks).
-pub fn delete_path(workspace_root: &Path, relative_path: &str) -> Result<()> {
-    let root = canonical_workspace(workspace_root)?;
+///
+/// `env` 由调用方按会话解析后传入（同 [`list_directory`]）。
+pub fn delete_path(
+    env: &dyn crate::env::Environment,
+    workspace_root: &Path,
+    relative_path: &str,
+) -> Result<()> {
+    let root = panel_root(env, workspace_root)?;
     let relative = safe_relative(relative_path)?;
     if relative.as_os_str().is_empty() {
         return Err(anyhow!("cannot delete workspace root"));
@@ -272,15 +287,16 @@ pub fn delete_path(workspace_root: &Path, relative_path: &str) -> Result<()> {
     if !target.starts_with(&root) {
         return Err(anyhow!("path is outside workspaceRoot"));
     }
-    let metadata = fs::symlink_metadata(&target)
+    let metadata = env
+        .metadata(&target)
         .with_context(|| format!("workspace path does not exist: {}", relative.display()))?;
-    let file_type = metadata.file_type();
     let display = relative.to_string_lossy().replace('\\', "/");
-    if file_type.is_symlink() || file_type.is_file() {
-        fs::remove_file(&target).with_context(|| format!("failed to delete file: {display}"))?;
+    if metadata.is_symlink || metadata.is_file {
+        env.remove_file(&target)
+            .with_context(|| format!("failed to delete file: {display}"))?;
         log::info!("workspace_read: deleted file path={display}");
-    } else if file_type.is_dir() {
-        fs::remove_dir_all(&target)
+    } else if metadata.is_dir {
+        env.remove_dir_all(&target)
             .with_context(|| format!("failed to delete directory: {display}"))?;
         log::info!("workspace_read: deleted directory path={display}");
     } else {
@@ -298,11 +314,14 @@ pub struct WorkspaceMediaFile {
 }
 
 /// Resolve a workspace-relative file for raw byte streaming (same path rules as [`read_file`]).
+///
+/// `env` 由调用方按会话解析后传入（同 [`list_directory`]）。
 pub fn resolve_file_for_media(
+    env: &dyn crate::env::Environment,
     workspace_root: &Path,
     relative_path: &str,
 ) -> Result<WorkspaceMediaFile> {
-    let file_path = resolve_workspace_file_path(workspace_root, relative_path)?;
+    let file_path = resolve_workspace_file_path_in(env, workspace_root, relative_path)?;
     let file_name = file_path
         .file_name()
         .and_then(|name| name.to_str())
@@ -322,20 +341,82 @@ pub fn resolve_file_for_media(
     })
 }
 
-fn resolve_workspace_file_path(workspace_root: &Path, relative_path: &str) -> Result<PathBuf> {
-    let root = canonical_workspace(workspace_root)?;
+/// 工作区媒体「整段读进内存」的上限（32 MB）。
+///
+/// 只有宿主上没有文件的远端后端（envd 云端等）才会走这条路；本地 / 容器档位
+/// 直接流式读宿主文件，不占内存。超过上限就明确报错，让用户去下载，
+/// **不静默截断**——截断的图片 / 视频在预览里是坏文件，比报错更难排查。
+pub const WORKSPACE_MEDIA_INLINE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 工作区媒体文件的字节来源。
+///
+/// 沙箱档位下 [`resolve_file_for_media`] 返回的是**环境内路径**（`/data/...`），
+/// 字节一律经 [`Environment`] 取回；只有 local 恒等映射才直接打开宿主路径流式返回。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceMediaBody {
+    /// local 档位：宿主就是环境，可直接流式打开。
+    HostPath(PathBuf),
+    /// 沙箱 / 远端：经环境读入内存。
+    Inline(Vec<u8>),
+}
+
+impl WorkspaceMediaBody {
+    /// 日志用：不泄露内容，只标来源。
+    pub fn source_label(&self) -> &'static str {
+        match self {
+            Self::HostPath(_) => "host-stream",
+            Self::Inline(_) => "env-inline",
+        }
+    }
+}
+
+/// 把已解析的工作区媒体路径落到「宿主流式」或「环境读内存」。
+///
+/// 1. 路径映射恒等（local）→ 宿主路径流式；
+/// 2. 其余档位 → 只走 `env.metadata` / `env.read_file_capped`，不经 `to_host`。
+pub fn media_body_for_streaming(
+    env: &dyn crate::env::Environment,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<WorkspaceMediaBody> {
+    if env.path_map().is_host_passthrough() {
+        return Ok(WorkspaceMediaBody::HostPath(path.to_path_buf()));
+    }
+    let meta = env
+        .metadata(path)
+        .with_context(|| format!("workspace file does not exist: {}", path.display()))?;
+    if !meta.is_file {
+        return Err(anyhow!("workspace path is not a file: {}", path.display()));
+    }
+    if meta.len > max_bytes {
+        return Err(anyhow!(
+            "工作区文件 {} 有 {} 字节，超过在线预览上限 {} 字节；请下载后查看",
+            path.display(),
+            meta.len,
+            max_bytes
+        ));
+    }
+    let bytes = env.read_file_capped(path, max_bytes)?;
+    Ok(WorkspaceMediaBody::Inline(bytes))
+}
+
+fn resolve_workspace_file_path_in(
+    env: &dyn crate::env::Environment,
+    workspace_root: &Path,
+    relative_path: &str,
+) -> Result<PathBuf> {
+    let root = panel_root(env, workspace_root)?;
     let relative = safe_relative(relative_path)?;
     if relative.as_os_str().is_empty() {
         return Err(anyhow!("file path is required"));
     }
-    let file_path = root
-        .join(&relative)
-        .canonicalize()
+    let file_path = env
+        .canonicalize(&root.join(&relative))
         .with_context(|| format!("workspace file does not exist: {}", relative.display()))?;
     if !file_path.starts_with(&root) {
         return Err(anyhow!("path is outside workspaceRoot"));
     }
-    if !file_path.is_file() {
+    if !env.metadata(&file_path)?.is_file {
         return Err(anyhow!("workspace path is not a file"));
     }
     Ok(file_path)
@@ -361,13 +442,20 @@ fn mime_from_path(path: &Path) -> String {
 }
 
 /// Read a bounded, UTF-8 text preview without following paths outside the workspace.
-pub fn read_file(workspace_root: &Path, relative_path: &str) -> Result<WorkspaceFilePreview> {
-    let file_path = resolve_workspace_file_path(workspace_root, relative_path)?;
+///
+/// `env` 由调用方按会话解析后传入（同 [`list_directory`]）。
+pub fn read_file(
+    env: &dyn crate::env::Environment,
+    workspace_root: &Path,
+    relative_path: &str,
+) -> Result<WorkspaceFilePreview> {
+    let file_path = resolve_workspace_file_path_in(env, workspace_root, relative_path)?;
     let relative = safe_relative(relative_path)?;
 
-    let size_bytes = fs::metadata(&file_path)?.len();
+    let size_bytes = env.metadata(&file_path)?.len;
+    // 预览只读前 N+1 字节：用流式读取，避免大文件整读进内存。
     let mut bytes = Vec::with_capacity(WORKSPACE_FILE_PREVIEW_MAX_BYTES + 1);
-    fs::File::open(&file_path)?
+    env.open_reader(&file_path)?
         .take((WORKSPACE_FILE_PREVIEW_MAX_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
     let truncated = bytes.len() > WORKSPACE_FILE_PREVIEW_MAX_BYTES;
@@ -396,31 +484,45 @@ pub fn read_file(workspace_root: &Path, relative_path: &str) -> Result<Workspace
     })
 }
 
-pub fn git_status(workspace_root: &Path) -> Result<Vec<GitChange>> {
-    let root = canonical_workspace(workspace_root)?;
+/// `env` 由调用方按会话解析后传入（同 [`list_directory`]）。
+pub fn git_status(
+    env: &dyn crate::env::Environment,
+    workspace_root: &Path,
+) -> Result<Vec<GitChange>> {
+    let root = panel_root(env, workspace_root)?;
     let output = run_git(
+        env,
         &root,
         ["status", "--porcelain=v2", "-z", "--untracked-files=all"],
     )?;
     Ok(parse_git_status(&output))
 }
 
-/// Short-lived cache for `git status` results keyed by workspace root.
+/// Short-lived cache for `git status` results keyed by **host** workspace root.
 ///
 /// Spawning `git` is expensive under real-time AV scanning on Windows (the
 /// panel refreshes status on open and on every entry to Changes); the TTL
 /// avoids re-spawning within a few seconds of the last run. Errors are not
 /// cached so a transient failure retries immediately.
+///
+/// 只缓存 `local` 档位：沙箱档位下多个会话的默认 `workspace_root()` 可能相同
+/// （如 `/data/workspaces`），按路径做键会让不同会话的 git 状态互相串。
 const GIT_STATUS_CACHE_TTL: Duration = Duration::from_secs(2);
 static GIT_STATUS_CACHE: Mutex<Option<HashMap<String, (Instant, Vec<GitChange>)>>> =
     Mutex::new(None);
 
-pub fn git_status_response(workspace_root: &Path) -> Result<GitStatusResponse> {
-    let key = workspace_root.to_string_lossy().into_owned();
-    {
+pub fn git_status_response(
+    env: &dyn crate::env::Environment,
+    workspace_root: &Path,
+) -> Result<GitStatusResponse> {
+    // 缓存键只对 local 档位有效：沙箱档位下多个会话可能共享同一 guest cwd
+    // （如 `/data/workspaces`），按路径做键会把不同会话的 git 状态互相串。
+    let cache_key = (env.kind() == crate::env::EnvKind::Local)
+        .then(|| workspace_root.to_string_lossy().into_owned());
+    if let Some(key) = cache_key.as_deref() {
         let cache = GIT_STATUS_CACHE.lock().unwrap();
         if let Some(entries) = cache.as_ref() {
-            if let Some((at, changes)) = entries.get(&key) {
+            if let Some((at, changes)) = entries.get(key) {
                 if at.elapsed() < GIT_STATUS_CACHE_TTL {
                     return Ok(GitStatusResponse {
                         changes: changes.clone(),
@@ -430,8 +532,8 @@ pub fn git_status_response(workspace_root: &Path) -> Result<GitStatusResponse> {
             }
         }
     }
-    let result = git_status(workspace_root);
-    if let Ok(changes) = &result {
+    let result = git_status(env, workspace_root);
+    if let (Some(key), Ok(changes)) = (cache_key, &result) {
         let mut cache = GIT_STATUS_CACHE.lock().unwrap();
         let entries = cache.get_or_insert_with(HashMap::new);
         entries.insert(key, (Instant::now(), changes.clone()));
@@ -492,11 +594,12 @@ fn parse_git_status(output: &[u8]) -> Vec<GitChange> {
 /// - Untracked / unstaged worktree changes → index (or empty) vs disk  
 /// - Staged-only → HEAD vs index  
 pub fn git_diff(
+    env: &dyn crate::env::Environment,
     workspace_root: &Path,
     relative_path: &str,
     status: Option<&str>,
 ) -> Result<GitDiff> {
-    let root = canonical_workspace(workspace_root)?;
+    let root = panel_root(env, workspace_root)?;
     let relative = safe_relative(relative_path)?;
     if relative.as_os_str().is_empty() {
         return Err(anyhow!("file path is required"));
@@ -504,18 +607,18 @@ pub fn git_diff(
     let path = relative.to_string_lossy().replace('\\', "/");
     let status = match status.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => s.to_string(),
-        None => resolve_git_status_for_path(&root, &path)?,
+        None => resolve_git_status_for_path(env, &root, &path)?,
     };
     let mode = git_diff_mode(&status);
     let (before, after) = match mode {
-        "untracked" => (String::new(), read_worktree_text(&root, &path)?),
+        "untracked" => (String::new(), read_worktree_text(env, &root, &path)?),
         "unstaged" => (
-            read_git_blob_text(&root, &format!(":{path}"))?.unwrap_or_default(),
-            read_worktree_text(&root, &path)?,
+            read_git_blob_text(env, &root, &format!(":{path}"))?.unwrap_or_default(),
+            read_worktree_text(env, &root, &path)?,
         ),
         "staged" => (
-            read_git_blob_text(&root, &format!("HEAD:{path}"))?.unwrap_or_default(),
-            read_git_blob_text(&root, &format!(":{path}"))?.unwrap_or_default(),
+            read_git_blob_text(env, &root, &format!("HEAD:{path}"))?.unwrap_or_default(),
+            read_git_blob_text(env, &root, &format!(":{path}"))?.unwrap_or_default(),
         ),
         other => return Err(anyhow!("unsupported git diff mode: {other}")),
     };
@@ -546,8 +649,12 @@ fn git_diff_mode(status: &str) -> &'static str {
     "unstaged"
 }
 
-fn resolve_git_status_for_path(root: &Path, path: &str) -> Result<String> {
-    let changes = git_status(root)?;
+fn resolve_git_status_for_path(
+    env: &dyn crate::env::Environment,
+    root: &Path,
+    path: &str,
+) -> Result<String> {
+    let changes = git_status(env, root)?;
     changes
         .into_iter()
         .find(|c| c.path == path)
@@ -555,8 +662,12 @@ fn resolve_git_status_for_path(root: &Path, path: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("path not in git status: {path}"))
 }
 
-fn read_git_blob_text(root: &Path, spec: &str) -> Result<Option<String>> {
-    match run_git(root, ["show", spec]) {
+fn read_git_blob_text(
+    env: &dyn crate::env::Environment,
+    root: &Path,
+    spec: &str,
+) -> Result<Option<String>> {
+    match run_git(env, root, ["show", spec]) {
         Ok(bytes) => Ok(Some(decode_text_blob(&bytes, spec)?)),
         Err(error) => {
             if error.downcast_ref::<GitCommandError>().is_some() {
@@ -568,22 +679,30 @@ fn read_git_blob_text(root: &Path, spec: &str) -> Result<Option<String>> {
     }
 }
 
-fn read_worktree_text(root: &Path, relative: &str) -> Result<String> {
+fn read_worktree_text(
+    env: &dyn crate::env::Environment,
+    root: &Path,
+    relative: &str,
+) -> Result<String> {
     let full = root.join(relative);
-    if !full.exists() {
+    if !env.exists(&full) {
         return Ok(String::new());
     }
-    let meta = fs::metadata(&full).with_context(|| format!("stat {}", full.display()))?;
-    if !meta.is_file() {
+    let meta = env
+        .metadata(&full)
+        .with_context(|| format!("stat {}", full.display()))?;
+    if !meta.is_file {
         return Err(anyhow!("不是常规文件: {}", full.display()));
     }
-    if meta.len() as usize > GIT_FULL_DIFF_MAX_BYTES {
+    if meta.len as usize > GIT_FULL_DIFF_MAX_BYTES {
         return Err(anyhow!(
             "文件过大（>{} bytes），无法展示整文件 Diff",
             GIT_FULL_DIFF_MAX_BYTES
         ));
     }
-    let bytes = fs::read(&full).with_context(|| format!("read {}", full.display()))?;
+    let bytes = env
+        .read_file(&full)
+        .with_context(|| format!("read {}", full.display()))?;
     decode_text_blob(&bytes, relative)
 }
 
@@ -616,11 +735,17 @@ fn change(path: &str, status: &str, original_path: Option<String>) -> GitChange 
     }
 }
 
-fn canonical_workspace(workspace_root: &Path) -> Result<PathBuf> {
-    let root = workspace_root
-        .canonicalize()
+fn canonical_workspace(
+    env: &dyn crate::env::Environment,
+    workspace_root: &Path,
+) -> Result<PathBuf> {
+    let root = env
+        .canonicalize(workspace_root)
         .context("workspaceRoot does not exist")?;
-    if !root.is_dir() {
+    let meta = env
+        .metadata(&root)
+        .context("workspaceRoot is not accessible")?;
+    if !meta.is_dir {
         return Err(anyhow!("workspaceRoot is not a directory"));
     }
     Ok(root)
@@ -638,19 +763,41 @@ fn safe_relative(value: &str) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-fn run_git<I, S>(root: &Path, args: I) -> Result<Vec<u8>>
+fn run_git<I, S>(env: &dyn crate::env::Environment, root: &Path, args: I) -> Result<Vec<u8>>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(root).args(args);
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let output = cmd.output().map_err(git_spawn_error)?;
+    let mut argv: Vec<String> = vec![
+        "git".to_string(),
+        "-C".to_string(),
+        root.to_string_lossy().into_owned(),
+    ];
+    argv.extend(
+        args.into_iter()
+            .map(|a| a.as_ref().to_string_lossy().into_owned()),
+    );
+    let output = env
+        .exec(&argv, crate::env::ExecOptions::new())
+        .map_err(git_exec_error)?;
     parse_git_output(output)
+}
+
+/// 启动失败（git 未安装）与命令失败要区分：前端按 code 展示不同提示。
+fn git_exec_error(error: anyhow::Error) -> anyhow::Error {
+    let not_found = error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .filter(|io_err| io_err.kind() == io::ErrorKind::NotFound)
+    });
+    if let Some(io_err) = not_found {
+        return git_spawn_error(io::Error::new(io::ErrorKind::NotFound, io_err.to_string()));
+    }
+    GitCommandError(GitErrorInfo {
+        code: GitErrorCode::CommandFailed,
+        message: format!("无法运行 Git：{error}"),
+    })
+    .into()
 }
 
 fn git_spawn_error(error: io::Error) -> anyhow::Error {
@@ -668,8 +815,8 @@ fn git_spawn_error(error: io::Error) -> anyhow::Error {
     GitCommandError(info).into()
 }
 
-fn parse_git_output(output: Output) -> Result<Vec<u8>> {
-    if output.status.success() {
+fn parse_git_output(output: crate::env::ExecOutput) -> Result<Vec<u8>> {
+    if output.status == 0 {
         return Ok(output.stdout);
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -702,52 +849,298 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// 宿主环境（面板在 local 档位下拿到的就是它）。
+    fn host(root: &Path) -> std::sync::Arc<dyn crate::env::Environment> {
+        crate::env::host_env_at(root)
+    }
+
     #[test]
     fn rejects_paths_outside_workspace() {
         let root = tempfile::tempdir().unwrap();
-        assert!(list_directory(root.path(), Some("../outside")).is_err());
-        assert!(git_diff(root.path(), "/tmp/outside", None).is_err());
-        assert!(delete_path(root.path(), "../outside").is_err());
-        assert!(delete_path(root.path(), "").is_err());
-        assert!(resolve_file_for_media(root.path(), "../outside").is_err());
-        assert!(resolve_file_for_media(root.path(), "").is_err());
+        let env = host(root.path());
+        let env = env.as_ref();
+        assert!(list_directory(env, root.path(), Some("../outside")).is_err());
+        assert!(git_diff(env, root.path(), "/tmp/outside", None).is_err());
+        assert!(delete_path(env, root.path(), "../outside").is_err());
+        assert!(delete_path(env, root.path(), "").is_err());
+        assert!(resolve_file_for_media(env, root.path(), "../outside").is_err());
+        assert!(resolve_file_for_media(env, root.path(), "").is_err());
     }
 
     #[test]
     fn resolve_file_for_media_returns_jpeg_mime() {
         let root = tempfile::tempdir().unwrap();
+        let env = host(root.path());
         let file = root.path().join("shot.jpg");
         fs::write(&file, b"\xff\xd8\xff").unwrap();
-        let media = resolve_file_for_media(root.path(), "shot.jpg").unwrap();
+        let media = resolve_file_for_media(env.as_ref(), root.path(), "shot.jpg").unwrap();
         assert_eq!(media.mime_type, "image/jpeg");
         assert_eq!(media.file_name, "shot.jpg");
         assert_eq!(media.path, file.canonicalize().unwrap());
     }
 
+    /// 沙箱风格环境：路径是环境内路径（`/data/...`），IO 走内存假文件系统。
+    ///
+    /// `map` 由用例决定：容器后端有「guest `/data` → 宿主目录」的挂载表，
+    /// 云端 envd 的挂载点只是模板（宿主上没有文件）。
+    struct SandboxEnv {
+        workspace: PathBuf,
+        map: crate::env::PathMap,
+        files: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SandboxEnv {
+        fn new(mounts: Vec<crate::env::Mount>) -> Self {
+            Self {
+                workspace: PathBuf::from("/data/workspaces"),
+                map: crate::env::PathMap::new(mounts),
+                files: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn put(&self, guest: &str, bytes: &[u8]) {
+            self.files
+                .lock()
+                .expect("files")
+                .insert(guest.to_string(), bytes.to_vec());
+        }
+
+        /// 环境读文件次数：用来证明「映射成功但缺文件」没有回落去读环境。
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn lookup(&self, path: &Path) -> Option<Vec<u8>> {
+            self.files
+                .lock()
+                .expect("files")
+                .get(&path.to_string_lossy().into_owned())
+                .cloned()
+        }
+    }
+
+    impl crate::env::Environment for SandboxEnv {
+        fn kind(&self) -> crate::env::EnvKind {
+            crate::env::EnvKind::Headless
+        }
+        fn workspace_root(&self) -> &Path {
+            &self.workspace
+        }
+        fn skills_root(&self) -> &Path {
+            Path::new("/skills")
+        }
+        fn home_root(&self) -> &Path {
+            Path::new("/home/pointer")
+        }
+        fn capabilities(&self) -> crate::env::Capabilities {
+            crate::env::Capabilities::headless()
+        }
+        fn path_map(&self) -> &crate::env::PathMap {
+            &self.map
+        }
+        fn exec(
+            &self,
+            _argv: &[String],
+            _opts: crate::env::ExecOptions,
+        ) -> Result<crate::env::ExecOutput> {
+            Err(anyhow!("sandbox env: exec not supported"))
+        }
+        fn spawn(
+            &self,
+            _argv: &[String],
+            _opts: crate::env::SpawnOptions,
+        ) -> Result<Box<dyn crate::env::ChildHandle>> {
+            Err(anyhow!("sandbox env: spawn not supported"))
+        }
+        fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.lookup(path)
+                .ok_or_else(|| anyhow!("sandbox env: not found: {}", path.display()))
+        }
+        fn write_file(&self, path: &Path, data: &[u8]) -> Result<()> {
+            self.put(&path.to_string_lossy(), data);
+            Ok(())
+        }
+        /// 夹具不承载「只允许一个写者」的落位：`create_new` 不该被调用。
+        fn create_new(&self, path: &Path, _data: &[u8]) -> Result<()> {
+            anyhow::bail!("sandbox env: create_new not supported: {}", path.display())
+        }
+        fn list_dir(&self, _path: &Path) -> Result<Vec<crate::env::DirEntry>> {
+            Ok(Vec::new())
+        }
+        fn metadata(&self, path: &Path) -> Result<crate::env::FileMetadata> {
+            let bytes = self
+                .lookup(path)
+                .ok_or_else(|| anyhow!("sandbox env: not found: {}", path.display()))?;
+            Ok(crate::env::FileMetadata {
+                is_file: true,
+                is_dir: false,
+                is_symlink: false,
+                len: bytes.len() as u64,
+                modified: None,
+            })
+        }
+        fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
+            Ok(path.to_path_buf())
+        }
+        fn create_dir_all(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn read_to_string(&self, path: &Path) -> Result<String> {
+            let bytes = self.read_file(path)?;
+            Ok(String::from_utf8(bytes)?)
+        }
+        fn open_reader(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>> {
+            let bytes = self.read_file(path)?;
+            Ok(Box::new(std::io::Cursor::new(bytes)))
+        }
+        fn walk(
+            &self,
+            _root: &Path,
+            _opts: crate::env::WalkOptions,
+        ) -> Result<Vec<crate::env::WalkEntry>> {
+            Ok(Vec::new())
+        }
+        fn remove_file(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn remove_dir_all(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn set_executable(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn media_body_reads_via_env_for_sandbox_mount() {
+        // 容器后端即使有 bind mount，媒体字节也只经 Environment，不经宿主 fs。
+        let host_ws = tempfile::tempdir().unwrap();
+        let file = host_ws.path().join("pic.png");
+        fs::write(&file, b"\x89PNG\r\n").unwrap();
+        let env = SandboxEnv::new(vec![crate::env::Mount::new(
+            host_ws.path(),
+            "/data",
+            false,
+        )]);
+        env.put("/data/workspaces/pic.png", b"\x89PNG\r\n");
+
+        let media = resolve_file_for_media(&env, Path::new("/data/workspaces"), "pic.png").unwrap();
+        assert_eq!(
+            media.path,
+            PathBuf::from("/data/workspaces/pic.png"),
+            "沙箱里拿到的是 guest 路径"
+        );
+
+        let body =
+            media_body_for_streaming(&env, &media.path, WORKSPACE_MEDIA_INLINE_MAX_BYTES).unwrap();
+        assert_eq!(body, WorkspaceMediaBody::Inline(b"\x89PNG\r\n".to_vec()));
+        assert_eq!(body.source_label(), "env-inline");
+        assert!(env.reads() >= 1, "沙箱必须经环境读文件");
+    }
+
+    #[test]
+    fn media_body_reads_env_bytes_when_host_has_no_file() {
+        // 云端 envd：挂载点只是模板，宿主目录里没有这个文件 → 整段读进内存。
+        let host_ws = tempfile::tempdir().unwrap();
+        let env = SandboxEnv::new(vec![crate::env::Mount::new(
+            host_ws.path(),
+            "/data",
+            false,
+        )]);
+        env.put("/data/workspaces/out.mp4", b"video-bytes");
+
+        let body = media_body_for_streaming(
+            &env,
+            Path::new("/data/workspaces/out.mp4"),
+            WORKSPACE_MEDIA_INLINE_MAX_BYTES,
+        )
+        .unwrap();
+        assert_eq!(body, WorkspaceMediaBody::Inline(b"video-bytes".to_vec()));
+        assert_eq!(body.source_label(), "env-inline");
+    }
+
+    #[test]
+    fn media_body_rejects_oversize_env_file_with_clear_error() {
+        let env = SandboxEnv::new(Vec::new());
+        env.put("/data/workspaces/huge.mp4", &vec![7u8; 2048]);
+
+        let err = media_body_for_streaming(&env, Path::new("/data/workspaces/huge.mp4"), 1024)
+            .expect_err("超过上限必须报错，不能静默截断");
+        let msg = err.to_string();
+        assert!(msg.contains("超过在线预览上限"), "{msg}");
+        assert!(msg.contains("请下载"), "{msg}");
+    }
+
+    #[test]
+    fn media_body_errors_when_env_file_missing() {
+        // 沙箱只认环境内文件；不存在就报错，不猜宿主挂载。
+        let host_ws = tempfile::tempdir().unwrap();
+        let env = SandboxEnv::new(vec![crate::env::Mount::new(
+            host_ws.path(),
+            "/data",
+            false,
+        )]);
+
+        let err = media_body_for_streaming(
+            &env,
+            Path::new("/data/workspaces/missing.png"),
+            WORKSPACE_MEDIA_INLINE_MAX_BYTES,
+        )
+        .expect_err("文件不存在应报错");
+        assert!(
+            err.to_string().contains("workspace file does not exist")
+                || err.to_string().contains("not found"),
+            "{err}"
+        );
+        assert_eq!(env.reads(), 0, "metadata 失败时不应再 read_file");
+    }
+
+    #[test]
+    fn media_body_keeps_host_path_for_local_env() {
+        // local 档位：路径映射恒等，行为与改动前完全一致（原样交给流式打开）。
+        let root = tempfile::tempdir().unwrap();
+        let env = host(root.path());
+        let file = root.path().join("shot.png");
+        fs::write(&file, b"\x89PNG").unwrap();
+
+        let media = resolve_file_for_media(env.as_ref(), root.path(), "shot.png").unwrap();
+        let body =
+            media_body_for_streaming(env.as_ref(), &media.path, WORKSPACE_MEDIA_INLINE_MAX_BYTES)
+                .unwrap();
+        assert_eq!(body, WorkspaceMediaBody::HostPath(media.path.clone()));
+        assert_eq!(body.source_label(), "host-stream");
+    }
+
     #[test]
     fn deletes_files_and_directories_inside_workspace() {
         let root = tempfile::tempdir().unwrap();
+        let env = host(root.path());
+        let env = env.as_ref();
         fs::create_dir(root.path().join("folder")).unwrap();
         fs::write(root.path().join("folder/nested.txt"), b"nested").unwrap();
         fs::write(root.path().join("file.txt"), b"hello").unwrap();
 
-        delete_path(root.path(), "file.txt").unwrap();
+        delete_path(env, root.path(), "file.txt").unwrap();
         assert!(!root.path().join("file.txt").exists());
 
-        delete_path(root.path(), "folder").unwrap();
+        delete_path(env, root.path(), "folder").unwrap();
         assert!(!root.path().join("folder").exists());
-        assert!(delete_path(root.path(), "missing.txt").is_err());
+        assert!(delete_path(env, root.path(), "missing.txt").is_err());
     }
 
     #[test]
     fn search_entries_matches_nested_names_and_skips_node_modules() {
         let root = tempfile::tempdir().unwrap();
+        let env = host(root.path());
         fs::create_dir(root.path().join("src")).unwrap();
         fs::write(root.path().join("src/App.vue"), b"app").unwrap();
         fs::create_dir(root.path().join("node_modules")).unwrap();
         fs::write(root.path().join("node_modules/hidden.ts"), b"x").unwrap();
 
-        let hits = search_entries(root.path(), "app", 50).unwrap();
+        let hits = search_entries(env.as_ref(), root.path(), "app", 50).unwrap();
         assert!(hits.iter().any(|e| e.path == "src/App.vue"));
         assert!(!hits.iter().any(|e| e.path.contains("node_modules")));
     }
@@ -755,10 +1148,11 @@ mod tests {
     #[test]
     fn lists_only_one_level_and_does_not_follow_symlinks() {
         let root = tempfile::tempdir().unwrap();
+        let env = host(root.path());
         fs::create_dir(root.path().join("folder")).unwrap();
         fs::write(root.path().join("file.txt"), b"hello").unwrap();
         fs::write(root.path().join("folder/nested.txt"), b"nested").unwrap();
-        let entries = list_directory(root.path(), None).unwrap();
+        let entries = list_directory(env.as_ref(), root.path(), None).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].kind, WorkspaceEntryKind::Directory);
         assert_eq!(entries[1].size_bytes, Some(5));
@@ -767,27 +1161,30 @@ mod tests {
     #[test]
     fn reads_text_preview_and_rejects_binary_or_escaped_paths() {
         let root = tempfile::tempdir().unwrap();
+        let env = host(root.path());
+        let env = env.as_ref();
         fs::write(root.path().join("file.txt"), "hello\n世界\n").unwrap();
         fs::write(root.path().join("binary.bin"), b"abc\0def").unwrap();
 
-        let text = read_file(root.path(), "file.txt").unwrap();
+        let text = read_file(env, root.path(), "file.txt").unwrap();
         assert_eq!(text.content.as_deref(), Some("hello\n世界\n"));
         assert!(!text.binary);
         assert!(!text.truncated);
 
-        let binary = read_file(root.path(), "binary.bin").unwrap();
+        let binary = read_file(env, root.path(), "binary.bin").unwrap();
         assert!(binary.binary);
         assert!(binary.content.is_none());
-        assert!(read_file(root.path(), "../outside.txt").is_err());
+        assert!(read_file(env, root.path(), "../outside.txt").is_err());
     }
 
     #[test]
     fn truncates_large_text_preview_on_a_utf8_boundary() {
         let root = tempfile::tempdir().unwrap();
+        let env = host(root.path());
         let content = format!("{}界", "a".repeat(WORKSPACE_FILE_PREVIEW_MAX_BYTES - 1));
         fs::write(root.path().join("large.txt"), content).unwrap();
 
-        let preview = read_file(root.path(), "large.txt").unwrap();
+        let preview = read_file(env.as_ref(), root.path(), "large.txt").unwrap();
         assert!(preview.truncated);
         assert!(!preview.binary);
         assert_eq!(
@@ -798,9 +1195,16 @@ mod tests {
 
     #[test]
     fn classifies_git_command_failures_without_matching_in_the_frontend() {
-        let output = Command::new("git")
-            .args(["-C", "/definitely/not/a/workspace", "status"])
-            .output()
+        let output = crate::env::host_env()
+            .exec(
+                &[
+                    "git".to_string(),
+                    "-C".to_string(),
+                    "/definitely/not/a/workspace".to_string(),
+                    "status".to_string(),
+                ],
+                crate::env::ExecOptions::new(),
+            )
             .unwrap();
         let error = parse_git_output(output).unwrap_err();
         assert_eq!(
@@ -818,23 +1222,30 @@ mod tests {
     #[test]
     fn reports_status_and_both_staged_and_unstaged_diff() {
         let root = tempfile::tempdir().unwrap();
-        run_git(root.path(), ["init"]).unwrap();
-        run_git(root.path(), ["config", "user.email", "test@example.com"]).unwrap();
-        run_git(root.path(), ["config", "user.name", "Test"]).unwrap();
+        let env = host(root.path());
+        let env = env.as_ref();
+        run_git(env, root.path(), ["init"]).unwrap();
+        run_git(
+            env,
+            root.path(),
+            ["config", "user.email", "test@example.com"],
+        )
+        .unwrap();
+        run_git(env, root.path(), ["config", "user.name", "Test"]).unwrap();
         fs::write(root.path().join("a.txt"), "one\n").unwrap();
-        run_git(root.path(), ["add", "a.txt"]).unwrap();
-        run_git(root.path(), ["commit", "-m", "initial"]).unwrap();
+        run_git(env, root.path(), ["add", "a.txt"]).unwrap();
+        run_git(env, root.path(), ["commit", "-m", "initial"]).unwrap();
         fs::write(root.path().join("a.txt"), "two\n").unwrap();
-        run_git(root.path(), ["add", "a.txt"]).unwrap();
+        run_git(env, root.path(), ["add", "a.txt"]).unwrap();
         fs::write(root.path().join("a.txt"), "three\n").unwrap();
 
-        let status = git_status(root.path()).unwrap();
+        let status = git_status(env, root.path()).unwrap();
         assert_eq!(status.len(), 1);
         assert_eq!(status[0].status, "MM");
         assert!(status[0].staged);
 
         // MM prefers unstaged: index ("two") → worktree ("three")
-        let unstaged = git_diff(root.path(), "a.txt", Some("MM")).unwrap();
+        let unstaged = git_diff(env, root.path(), "a.txt", Some("MM")).unwrap();
         assert_eq!(unstaged.mode, "unstaged");
         assert_eq!(unstaged.diff_stats["adds"].as_u64().unwrap(), 1);
         assert_eq!(unstaged.diff_stats["dels"].as_u64().unwrap(), 1);
@@ -848,7 +1259,7 @@ mod tests {
             .any(|line| line["type"] == "ins" && line["text"] == "three"));
 
         // Staged-only uses HEAD → index
-        let staged = git_diff(root.path(), "a.txt", Some("M.")).unwrap();
+        let staged = git_diff(env, root.path(), "a.txt", Some("M.")).unwrap();
         assert_eq!(staged.mode, "staged");
         assert!(staged
             .diff_lines
@@ -858,5 +1269,16 @@ mod tests {
             .diff_lines
             .iter()
             .any(|line| line["type"] == "ins" && line["text"] == "two"));
+    }
+
+    #[test]
+    fn panel_does_not_read_host_workspace_when_environment_is_light() {
+        // headless 档位下没有绑定/绑定为沙箱时，面板绝不能去读宿主目录。
+        let env = crate::env::test_denied_env();
+        let host_dir = std::env::temp_dir();
+        let err = list_directory(env.as_ref(), &host_dir, None)
+            .expect_err("headless 环境不应读到宿主目录");
+        let chain = format!("{err:#}");
+        assert!(chain.contains("未绑定"), "错误链应说明环境未绑定：{chain}");
     }
 }

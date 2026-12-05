@@ -167,7 +167,12 @@ pub fn register_plugin_hooks(
     let Some(env) = env else {
         anyhow::bail!("插件钩子读取没有会话环境（当前用户的执行环境未绑定）");
     };
-    let Some(parsed) = parse_hooks_file(env, &record.dir)? else {
+    // `record.dir` 可能是宿主视图（设置页用 LocalEnv 扫描）也可能是环境视图（回合内
+    // 扫描）——注册表桶按用户作用域共享，两种都见过。钩子清单必须按**当前装配环境**
+    // 那一侧读：容器环境拿宿主路径去 `metadata` 恒失败，`parse_hooks_file` 只会回答
+    // 「没有 hooks 文件」→ 钩子静默不注册（PreToolUse 永不触发，且没有任何日志）。
+    let plugin_dir = crate::plugins::env_view_path(env, &record.dir);
+    let Some(parsed) = parse_hooks_file(env, &plugin_dir)? else {
         return Ok(());
     };
     let n_pre = parsed.PreToolUse.len();
@@ -190,7 +195,7 @@ pub fn register_plugin_hooks(
             plugin_id: record.id.clone(),
             matcher: entry.matcher.clone(),
             command: entry.command.clone(),
-            plugin_dir: record.dir.clone(),
+            plugin_dir: plugin_dir.clone(),
             timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
             fail_closed: entry.fail_closed,
         }));
@@ -200,7 +205,7 @@ pub fn register_plugin_hooks(
             plugin_id: record.id.clone(),
             matcher: entry.matcher.clone(),
             command: entry.command.clone(),
-            plugin_dir: record.dir.clone(),
+            plugin_dir: plugin_dir.clone(),
             timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
         }));
     }
@@ -211,31 +216,31 @@ pub fn register_plugin_hooks(
         let hook = Arc::new(PluginRunStartedHook {
             plugin_id: record.id.clone(),
             command: entry.command.clone(),
-            plugin_dir: record.dir.clone(),
+            plugin_dir: plugin_dir.clone(),
             timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
         });
         hook_registry.register_on_run_started(hook);
     }
     for entry in parsed.SessionEnd {
         let command = entry.command.clone();
-        let plugin_dir = record.dir.clone();
+        let end_plugin_dir = plugin_dir.clone();
         let plugin_id = record.id.clone();
         hook_registry.register_on_run_finished(Arc::new(PluginRunFinishedHook {
             plugin_id: plugin_id.clone(),
             command: command.clone(),
-            plugin_dir: plugin_dir.clone(),
+            plugin_dir: end_plugin_dir.clone(),
             timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
         }));
         hook_registry.register_on_run_failed(Arc::new(PluginRunFailedHook {
             plugin_id: plugin_id.clone(),
             command: command.clone(),
-            plugin_dir: plugin_dir.clone(),
+            plugin_dir: end_plugin_dir.clone(),
             timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
         }));
         hook_registry.register_on_run_cancelled(Arc::new(PluginRunCancelledHook {
             plugin_id,
             command,
-            plugin_dir,
+            plugin_dir: end_plugin_dir,
             timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
         }));
     }
@@ -674,6 +679,30 @@ pub(crate) fn resolve_hook_command(
     Ok(candidate)
 }
 
+/// 把 hook 命令路径落到**执行环境自己那一侧**。
+///
+/// 三种输入都要能跑：
+/// - 命令本来就是环境内路径（插件作者按 guest 绝对路径写在 `hooks.json` 里，容器里
+///   真实存在）→ 原样保留。`to_agent` 只认**宿主**前缀，会把它误判成越界；
+/// - 插件目录来自宿主视图（设置页扫描）→ 相对命令解析出宿主路径，翻成 guest；
+/// - Local 档位（宿主就是环境）→ 原样保留。
+///
+/// 映射不到就报错，不猜：静默回落到原路径只会在 spawn 时给出更远的报错。
+fn hook_command_in_env(
+    env: &dyn crate::env::Environment,
+    command_path: PathBuf,
+) -> Result<PathBuf> {
+    if env.kind() == crate::env::EnvKind::Local || env.path_map().contains_guest(&command_path) {
+        return Ok(command_path);
+    }
+    env.path_map().to_agent(&command_path).map_err(|e| {
+        anyhow!(
+            "插件 hook 脚本不在环境可见范围内（{}）：{e}",
+            command_path.display()
+        )
+    })
+}
+
 /// 一次性脚本执行规格（登录后 hook：无会话环境、无 stdin 协议）。
 pub(crate) struct ScriptRunSpec<'a> {
     /// 插件目录所在侧的环境：登录钩子发生在任何用户会话绑定之前，服务端作用域插件
@@ -787,18 +816,7 @@ async fn run_hook_command(
     let _ = suits;
     let env = session.environment();
     let command_path = resolve_hook_command(env.as_ref(), plugin_dir, command)?;
-    // 非 Host 档位：插件目录是宿主路径，要换成沙箱里的挂载点（`/plugins/...`
-    // 或工作区内的 `.pointer/plugins/...`）。映射不到就明确报错，不猜。
-    let command_path = if env.kind() == crate::env::EnvKind::Local {
-        command_path
-    } else {
-        env.path_map().to_agent(&command_path).map_err(|e| {
-            anyhow!(
-                "插件 hook 脚本不在环境可见范围内（{}）：{e}",
-                command_path.display()
-            )
-        })?
-    };
+    let command_path = hook_command_in_env(env.as_ref(), command_path)?;
     let event_json = event.to_string();
     let timeout = Duration::from_millis(timeout_ms);
     let path = command_path.clone();
@@ -1322,6 +1340,233 @@ path = "hooks/"
         assert!(
             dir.join("bin").join("end.marker").exists(),
             "SessionEnd hook 应被执行"
+        );
+    }
+
+    /// 只实现「按挂载表读文件」的假环境：与容器档位同形（`Headless` + 非直通映射）。
+    ///
+    /// 用例只关心「钩子清单 / 脚本路径按哪一侧解析」，所以执行类 trait 方法一律 bail。
+    struct MappedReadEnv {
+        map: crate::env::PathMap,
+        workspace: PathBuf,
+        data: PathBuf,
+    }
+
+    impl MappedReadEnv {
+        /// 宿主 `host_root` 挂到 guest `/home/pointer`（容器里用户 home 的形状）。
+        fn new(host_root: PathBuf) -> Self {
+            Self {
+                map: crate::env::PathMap::new(vec![crate::env::Mount::new(
+                    host_root,
+                    "/home/pointer",
+                    false,
+                )]),
+                workspace: PathBuf::from("/data/workspaces"),
+                data: PathBuf::from("/data"),
+            }
+        }
+    }
+
+    impl crate::env::Environment for MappedReadEnv {
+        fn kind(&self) -> crate::env::EnvKind {
+            crate::env::EnvKind::Headless
+        }
+        fn workspace_root(&self) -> &Path {
+            &self.workspace
+        }
+        fn skills_root(&self) -> &Path {
+            Path::new("/home/pointer/.pointer/skills")
+        }
+        fn home_root(&self) -> &Path {
+            Path::new("/home/pointer")
+        }
+        fn data_root(&self) -> &Path {
+            &self.data
+        }
+        fn capabilities(&self) -> crate::env::Capabilities {
+            crate::env::Capabilities::headless()
+        }
+        fn path_map(&self) -> &crate::env::PathMap {
+            &self.map
+        }
+        fn metadata(&self, path: &Path) -> Result<crate::env::FileMetadata> {
+            let host = self.map.to_host(path)?;
+            let meta = std::fs::symlink_metadata(&host)?;
+            Ok(crate::env::FileMetadata {
+                is_file: meta.is_file(),
+                is_dir: meta.is_dir(),
+                is_symlink: meta.file_type().is_symlink(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        }
+        fn read_to_string(&self, path: &Path) -> Result<String> {
+            let host = self.map.to_host(path)?;
+            Ok(std::fs::read_to_string(&host)?)
+        }
+        fn exec(
+            &self,
+            _argv: &[String],
+            _opts: crate::env::ExecOptions,
+        ) -> Result<crate::env::ExecOutput> {
+            anyhow::bail!("MappedReadEnv: exec 未实现（用例只验证路径解析）")
+        }
+        fn spawn(
+            &self,
+            _argv: &[String],
+            _opts: crate::env::SpawnOptions,
+        ) -> Result<Box<dyn crate::env::ChildHandle>> {
+            anyhow::bail!("MappedReadEnv: spawn 未实现（用例只验证路径解析）")
+        }
+        fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+            let host = self.map.to_host(path)?;
+            Ok(std::fs::read(&host)?)
+        }
+        fn write_file(&self, _path: &Path, _data: &[u8]) -> Result<()> {
+            anyhow::bail!("MappedReadEnv: write_file 未实现")
+        }
+        fn create_new(&self, _path: &Path, _data: &[u8]) -> Result<()> {
+            anyhow::bail!("MappedReadEnv: create_new 未实现")
+        }
+        fn list_dir(&self, _path: &Path) -> Result<Vec<crate::env::DirEntry>> {
+            anyhow::bail!("MappedReadEnv: list_dir 未实现")
+        }
+        fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
+            self.map.to_host(path)
+        }
+        fn create_dir_all(&self, _path: &Path) -> Result<()> {
+            anyhow::bail!("MappedReadEnv: create_dir_all 未实现")
+        }
+        fn open_reader(&self, _path: &Path) -> Result<Box<dyn std::io::Read + Send>> {
+            anyhow::bail!("MappedReadEnv: open_reader 未实现")
+        }
+        fn walk(
+            &self,
+            _root: &Path,
+            _opts: crate::env::WalkOptions,
+        ) -> Result<Vec<crate::env::WalkEntry>> {
+            anyhow::bail!("MappedReadEnv: walk 未实现")
+        }
+        fn remove_file(&self, _path: &Path) -> Result<()> {
+            anyhow::bail!("MappedReadEnv: remove_file 未实现")
+        }
+        fn remove_dir_all(&self, _path: &Path) -> Result<()> {
+            anyhow::bail!("MappedReadEnv: remove_dir_all 未实现")
+        }
+        fn set_executable(&self, _path: &Path) -> Result<()> {
+            anyhow::bail!("MappedReadEnv: set_executable 未实现")
+        }
+    }
+
+    /// 回归：`record.dir` 来自**宿主视图**（设置页用 LocalEnv 扫描）时，钩子清单必须按
+    /// **装配环境**（容器）那一侧读。
+    ///
+    /// 修复前：`parse_hooks_file` 拿宿主路径去问容器环境 → `metadata` 恒失败 →
+    /// `Ok(None)` → 钩子静默不注册（`plugin activated` 日志照打，PreToolUse 永不触发，
+    /// 也没有任何 hook 相关日志）。这里同时钉住「matcher 命中 → 真的被执行」。
+    #[tokio::test]
+    async fn register_hooks_maps_host_view_plugin_dir_into_env_view() {
+        // 隔离 storage + 插件主目录（auth.json 落用户树）
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let data_dir = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(data_dir.path().to_path_buf());
+        let plugins_home = tempfile::tempdir().unwrap();
+        let _home = crate::storage::TestPointerHome::set(plugins_home.path());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (_env, _user, root) = bind_plugin_user_tree(&tmp, "c1");
+        // 宿主视图：{root}/.pointer/plugins/user/com.example.hooks
+        let user_plugins = root.join(".pointer/plugins/user");
+        fs::create_dir_all(&user_plugins).unwrap();
+        // 命令按容器（guest）绝对路径书写；fail_closed 让「脚本起不来」表现为 Reject，
+        // 这样不依赖沙箱也能观察到「钩子确实被调用」。
+        let dir = write_hooks_plugin(
+            &user_plugins,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"terminal","command":"/home/pointer/bin/check.sh","fail_closed":true}]}}"#,
+        );
+
+        let reg = PluginRegistry::with_auth_path(root.join("auth.json"));
+        reg.scan_roots(&scope(), &[(dir.clone(), PluginScope::User)])
+            .unwrap();
+        let record = reg.get(&scope(), "com.example.hooks").unwrap();
+        assert_eq!(
+            record.dir, dir,
+            "夹具前提：注册表记录里是宿主视图路径（设置页扫描的形态）"
+        );
+
+        // 装配环境是容器视图：宿主 root 挂在 /home/pointer。
+        let env = MappedReadEnv::new(root.clone());
+        let hook_registry = HookRegistry::new();
+        register_plugin_hooks(Some(&env), &hook_registry, &record)
+            .expect("容器环境应能读到宿主视图插件目录下的 hooks.json");
+
+        let state = crate::chat_service::AppState::new();
+        let args = serde_json::json!({ "command": "echo hook-test" });
+
+        // matcher 不命中 → Continue，不执行
+        let unmatched = PreToolCallContext {
+            run_id: "r1",
+            conversation_id: "c1",
+            message_id: "m1",
+            tool_call_id: "t1",
+            tool_name: "file_read",
+            args: &args,
+            state: &state,
+        };
+        assert!(matches!(
+            hook_registry.run_pre_tool_call(&unmatched).await.unwrap(),
+            HookOutcome::Continue
+        ));
+
+        // matcher 命中 → 钩子被执行（脚本在测试宿主上不存在 → fail-closed 阻断）
+        let matched = PreToolCallContext {
+            run_id: "r1",
+            conversation_id: "c1",
+            message_id: "m1",
+            tool_call_id: "t2",
+            tool_name: "terminal",
+            args: &args,
+            state: &state,
+        };
+        match hook_registry.run_pre_tool_call(&matched).await.unwrap() {
+            HookOutcome::Reject { reason } => assert!(
+                reason.contains("fail-closed"),
+                "reason 应来自插件 hook 执行失败: {reason}"
+            ),
+            other => panic!("期望插件 PreToolUse 钩子被调用，实际 {other:?}"),
+        }
+
+        // 注册条数（修复前恒为 0）
+        assert_eq!(
+            hook_registry.remove_pre_tool_call_by_prefix("plugin:com.example.hooks:hooks:pre"),
+            1
+        );
+    }
+
+    /// hook 命令路径的三种形态：已在环境内（guest）原样保留；宿主视图翻成 guest；
+    /// 两侧都不在 → 明确报错（不静默回落原路径）。
+    #[test]
+    fn hook_command_path_resolution_handles_guest_and_host_views() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_root = tmp.path().canonicalize().unwrap();
+        let env = MappedReadEnv::new(host_root.clone());
+
+        // 1) 插件作者按容器路径写的绝对命令（容器里真实存在）→ 原样保留
+        let guest = PathBuf::from("/home/pointer/hook-probe.sh");
+        assert_eq!(hook_command_in_env(&env, guest.clone()).unwrap(), guest);
+
+        // 2) 宿主视图路径（相对命令在宿主视图插件目录下解析出来）→ 翻成 guest
+        let host_cmd = host_root.join(".pointer/plugins/user/p/bin/check.sh");
+        assert_eq!(
+            hook_command_in_env(&env, host_cmd).unwrap(),
+            PathBuf::from("/home/pointer/.pointer/plugins/user/p/bin/check.sh")
+        );
+
+        // 3) 两侧都不在 → 报错，不回落原路径
+        let err = hook_command_in_env(&env, PathBuf::from("/opt/elsewhere/check.sh")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("不在环境可见范围内"),
+            "{err:#}"
         );
     }
 }

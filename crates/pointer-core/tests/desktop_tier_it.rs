@@ -331,87 +331,6 @@ fn lost_container_is_recreated_on_next_use() {
     remove_container(&name);
 }
 
-/// 中文输入必须真的进得去。
-///
-/// 回归：`xdotool type` 只能敲 keymap 里有的键，"腾讯财报0700" 会被静默截成
-/// "0700" 且退出码为 0——不报错，模型以为打进去了。
-#[test]
-#[ignore = "需要本机 docker"]
-fn typing_cjk_survives_in_container() {
-    pointer_core::deployment_mode::init_from_env();
-
-    use pointer_core::agents::computer::control::ComputerControl;
-    use pointer_core::env::ExecOptions;
-
-    if !docker_available() {
-        eprintln!("skip: docker 不可用");
-        return;
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = ProviderConfig {
-        admin_tier: Default::default(),
-        tier: Some(Tier::Desktop),
-        backend: Some(Backend::Docker),
-        sandbox_url: None,
-        volume_host_path: None,
-        template: Some("pointer-sandbox-desktop:latest".to_string()),
-        admins: Vec::new(),
-        accounts: Default::default(),
-        tier_backends: Default::default(),
-        platform: true,
-    };
-    let user = test_user("it-typing");
-    let env = resolve_session_env(&cfg, "it-typing", &user, Some(dir.path()))
-        .expect("resolve")
-        .expect("容器环境");
-
-    // 地址栏是标准的 Ctrl+V 粘贴目标（xterm 要 Ctrl+Shift+V，不适合做判据）。
-    env.exec(
-        &[
-            "sh".to_string(),
-            "-lc".to_string(),
-            "setsid browser about:blank >/dev/null 2>&1 &".to_string(),
-        ],
-        ExecOptions::default(),
-    )
-    .expect("启动浏览器");
-    std::thread::sleep(std::time::Duration::from_secs(9));
-
-    let control = pointer_core::agents::computer::control::SandboxControl::new(env.clone());
-    control
-        .hotkey(&["ctrl".to_string(), "l".to_string()])
-        .expect("聚焦地址栏");
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    control.typing("腾讯财报0700").expect("输入中文");
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    control
-        .hotkey(&["ctrl".to_string(), "a".to_string()])
-        .expect("全选");
-    control
-        .hotkey(&["ctrl".to_string(), "c".to_string()])
-        .expect("复制");
-    std::thread::sleep(std::time::Duration::from_secs(1));
-
-    let out = env
-        .exec(
-            &[
-                "sh".to_string(),
-                "-lc".to_string(),
-                "xclip -o -selection clipboard".to_string(),
-            ],
-            ExecOptions::default(),
-        )
-        .expect("读剪贴板");
-    let typed = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    assert!(
-        typed.contains("腾讯财报"),
-        "地址栏里实际是 {typed:?}，中文没进去"
-    );
-
-    remove_container(&container_for(&user, "it-typing"));
-}
-
 /// 容器还在、但规格变了（换镜像 / 改配额 / 升版本）时，收养必须把它重建，
 /// 而不是返回 None 让面板入口消失。
 #[test]
@@ -1231,4 +1150,199 @@ fn desktop_clipboard_round_trips_utf8_through_xclip() {
     );
 
     remove_container(&container_for(&user, "it-desktop-clipboard"));
+}
+
+/// 容器档位 `TYPING` 的真机回归：非 ASCII 必须走容器剪贴板粘贴（`xdotool type`
+/// 敲不进中文，会**静默丢字**），并且打完要把用户原来的剪贴板写回去；纯 ASCII
+/// 仍然走 `xdotool type`，不能被中文分支吃掉。
+///
+/// 回读不靠 OCR / 截图：探针页把输入框内容映射到窗口标题
+/// （`oninput` → `document.title`），再用 `xdotool getwindowname` 读回来。
+/// 打字本身走生产路径 `SandboxControl::typing`。
+#[test]
+#[ignore = "需要本机 docker"]
+fn desktop_typing_types_utf8_through_container_clipboard() {
+    pointer_core::deployment_mode::init_from_env();
+
+    if !docker_available() {
+        eprintln!("skip: docker 不可用");
+        return;
+    }
+
+    use pointer_core::agents::computer::control::{ComputerControl, SandboxControl};
+
+    const CJK: &str = "腾讯财报0700";
+    const ASCII: &str = "abc123";
+    /// 打字前的哨兵：中文走粘贴，打完必须把它写回去。
+    const SENTINEL: &str = "SENTINEL-ABC";
+    /// 输入框内容 → 窗口标题，这样标题就是可回读的断言值。
+    const PROBE_URL: &str =
+        "data:text/html,<textarea id=t autofocus oninput=\"document.title=this.value\"></textarea>";
+
+    let cfg = ProviderConfig {
+        admin_tier: Default::default(),
+        tier: Some(Tier::Desktop),
+        backend: Some(Backend::Docker),
+        sandbox_url: None,
+        volume_host_path: None,
+        template: Some("pointer-sandbox-desktop:latest".to_string()),
+        admins: Vec::new(),
+        accounts: Default::default(),
+        tier_backends: Default::default(),
+        platform: true,
+    };
+    let conversation = "it-desktop-typing";
+    let user = test_user("it-desktop-typing");
+    let env = resolve_session_env(&cfg, conversation, &user, None)
+        .expect("resolve")
+        .expect("docker 后端应返回环境");
+
+    // 断言失败（panic）时也要删容器，别把测试容器留给下一轮。
+    struct ContainerGuard(String);
+    impl Drop for ContainerGuard {
+        fn drop(&mut self) {
+            remove_container(&self.0);
+        }
+    }
+    let container = container_for(&user, conversation);
+    let guard = ContainerGuard(container.clone());
+
+    // 起 Chrome：生产同源的 `/usr/local/bin/browser`（自带 `--class=chromium`）。
+    env.exec(
+        &[
+            "sh".into(),
+            "-lc".into(),
+            "DISPLAY=:99 nohup /usr/local/bin/browser about:blank \
+             >/tmp/pointer-typing-browser.log 2>&1 &"
+                .into(),
+        ],
+        ExecOptions::new(),
+    )
+    .expect("起 Chrome");
+
+    // 等窗口出现（最多 15s）。
+    let mut wid = String::new();
+    for _ in 0..30 {
+        let out = env
+            .exec(
+                &[
+                    "sh".into(),
+                    "-lc".into(),
+                    "DISPLAY=:99 xdotool search --onlyvisible --class chromium 2>/dev/null | head -1"
+                        .into(),
+                ],
+                ExecOptions::new(),
+            )
+            .expect("找 Chrome 窗口");
+        let w = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !w.is_empty() {
+            wid = w;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    assert!(
+        !wid.is_empty(),
+        "15s 内没等到 Chrome 窗口（容器内日志 /tmp/pointer-typing-browser.log）"
+    );
+
+    // 轮询窗口标题，最多 10s，返回最后一次读到的值（断言失败时能看到实际内容）。
+    let wait_title = |wid: &str, needle: &str| -> String {
+        let mut last = String::new();
+        for _ in 0..50 {
+            last = env
+                .exec(
+                    &[
+                        "sh".into(),
+                        "-lc".into(),
+                        format!("DISPLAY=:99 xdotool getwindowname {wid} 2>/dev/null"),
+                    ],
+                    ExecOptions::new(),
+                )
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .unwrap_or_default();
+            if last.contains(needle) {
+                return last;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        last
+    };
+
+    let control = SandboxControl::new(env.clone());
+
+    // 导航到探针页（ctrl+l 聚焦地址栏 → 输入 → 回车）。
+    control
+        .hotkey(&["ctrl".into(), "l".into()])
+        .expect("聚焦地址栏");
+    control.wait(300).expect("wait");
+    control.typing(PROBE_URL).expect("输入 data URL");
+    control.press("Return").expect("打开 data URL");
+    let title = wait_title(&wid, "data:text/html");
+    eprintln!("after-nav    title=[{title}]");
+    assert!(
+        title.contains("data:text/html"),
+        "探针页没打开，窗口标题：{title}"
+    );
+
+    // 剪贴板先放哨兵：中文分支会临时借用它，打完必须还原。
+    control.set_clipboard_text(SENTINEL).expect("写容器剪贴板");
+    assert_eq!(
+        control
+            .get_clipboard_text()
+            .expect("读容器剪贴板")
+            .as_deref(),
+        Some(SENTINEL),
+        "哨兵没写进容器剪贴板"
+    );
+
+    // 中文：生产路径必须改走剪贴板粘贴，否则只有 "0700" 进得去。
+    control
+        .hotkey(&["ctrl".into(), "a".into()])
+        .expect("清空输入框");
+    control.wait(200).expect("wait");
+    control.typing(CJK).expect("typing 中文");
+    let title = wait_title(&wid, CJK);
+    eprintln!("after-cjk    title=[{title}]");
+    assert!(
+        title.contains(CJK),
+        "窗口标题里没有中文（说明被静默丢字）：{title}"
+    );
+    let clip = control.get_clipboard_text().expect("读容器剪贴板");
+    assert_eq!(
+        clip.as_deref(),
+        Some(SENTINEL),
+        "打完中文后剪贴板没还原：{clip:?}"
+    );
+
+    // ASCII 对照：仍然走 `xdotool type`，并且要替换掉中文。
+    control
+        .hotkey(&["ctrl".into(), "a".into()])
+        .expect("清空输入框");
+    control.wait(200).expect("wait");
+    control.typing(ASCII).expect("typing ASCII");
+    let title = wait_title(&wid, ASCII);
+    eprintln!("after-ascii  title=[{title}]");
+    assert!(title.contains(ASCII), "窗口标题里没有 ASCII：{title}");
+    assert!(!title.contains("腾讯"), "ASCII 分支没有替换掉中文：{title}");
+    let clip = control.get_clipboard_text().expect("读容器剪贴板");
+    assert_eq!(
+        clip.as_deref(),
+        Some(SENTINEL),
+        "ASCII 分支动了剪贴板：{clip:?}"
+    );
+    eprintln!("clipboard-restored=[{clip:?}]");
+
+    // 显式删容器，并确认真的没了（Guard 只是 panic 时的兜底）。
+    drop(guard);
+    let listed = std::process::Command::new("docker")
+        .args(["ps", "-a", "--format", "{{.Names}}"])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
+        .unwrap_or_default();
+    assert!(
+        !listed.lines().any(|line| line.trim() == container),
+        "容器没删干净：{container}"
+    );
+    eprintln!("container-removed=[{container}]");
 }

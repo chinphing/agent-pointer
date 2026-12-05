@@ -460,6 +460,29 @@ fn install_key(kind: PackageKind, remote: &RemoteSkill) -> Result<String> {
     }
 }
 
+/// 这个包是否在「已启用集合」里。
+///
+/// 技能按资源 slug 建目录，但 `SkillDef.id` 是 `SKILL.md` 的 `name`——控制面
+/// 一直把两者当同一个键（`default_on` 策略文件也是），所以这里同时认 slug 和 name。
+/// 插件的 install key 是 `plugin_id`，只按 key 判。
+fn is_enabled(
+    kind: PackageKind,
+    remote: &RemoteSkill,
+    key: &str,
+    enabled: &HashSet<String>,
+) -> bool {
+    if enabled.contains(key) {
+        return true;
+    }
+    match kind {
+        PackageKind::Skill => {
+            let name = remote.name.trim();
+            !name.is_empty() && enabled.contains(name)
+        }
+        PackageKind::Plugin => false,
+    }
+}
+
 fn dir_hash(kind: PackageKind, dir: &Path) -> Result<String> {
     match kind {
         PackageKind::Skill => provenance::skill_dir_hash(crate::env::process_io().as_ref(), dir),
@@ -574,7 +597,7 @@ fn write_manifest(root: &Path, entries: &HashMap<String, ManifestEntry>) -> Resu
 pub struct SyncPlan {
     pub download: Vec<RemoteSkill>,
     pub unchanged: Vec<String>,
-    /// 远端有、本地没装、且策略是 `optional`：不自动下载，等员工按需安装。
+    /// 远端有、本地没装、且**不在已启用集合**里：只留元数据，等员工启用后再下载。
     pub deferred: Vec<RemoteSkill>,
     /// (slug, 原因)：本地有改动，保留本地不覆盖。
     pub blocked: Vec<(String, String)>,
@@ -595,7 +618,16 @@ pub struct SyncReport {
 // 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 纯计算：对比本地目录与远端清单，决定要下载/删除什么。不碰网络。
-pub fn plan(root: &Path, kind: PackageKind, catalog: &Catalog) -> Result<SyncPlan> {
+///
+/// `enabled` 是「已启用集合」（install key 口径：技能 = 资源 slug，插件 = plugin_id）。
+/// 平台包按需下发：只有已启用的包才下载；未启用的只留元数据（`deferred`）。
+/// 已经躺在缓存里但未启用的包**不删也不刷新**——历史下载不做迁移清理。
+pub fn plan(
+    root: &Path,
+    kind: PackageKind,
+    catalog: &Catalog,
+    enabled: &HashSet<String>,
+) -> Result<SyncPlan> {
     let mut out = SyncPlan::default();
     let manifest = read_manifest(root);
     let mut remote: HashSet<String> = HashSet::new();
@@ -618,13 +650,17 @@ pub fn plan(root: &Path, kind: PackageKind, catalog: &Catalog) -> Result<SyncPla
         let entry = manifest.get(&key);
 
         if !dir.is_dir() {
-            // 插件只在企业标了 `default_on` 时自动下载；`optional` 的留到员工按需安装，
-            // 否则几十个插件会把员工磁盘占满。技能包小、且 agent 要随时能读，保持全量。
-            if kind == PackageKind::Plugin && !skill.is_default_on() {
+            // 平台包按需下发：只有已启用的包才下载，其余留元数据等员工启用。
+            if !is_enabled(kind, skill, &key, enabled) {
                 out.deferred.push(skill.clone());
                 continue;
             }
             out.download.push(skill.clone());
+            continue;
+        }
+
+        if !is_enabled(kind, skill, &key, enabled) {
+            // 已下载但未启用：留在缓存里不动（历史包不主动删），也不刷新版本。
             continue;
         }
 
@@ -925,6 +961,69 @@ pub fn read_catalog_cache(kind: PackageKind) -> Vec<RemoteSkill> {
     }
 }
 
+/// 目录缓存里的平台技能 id 集合（slug + `name`），用来区分「平台技能」与员工
+/// 自己导入的技能：前者未启用就不进注册表，后者不受影响。
+pub fn platform_skill_ids() -> HashSet<String> {
+    let mut out = HashSet::new();
+    for item in read_catalog_cache(PackageKind::Skill) {
+        let slug = item.slug.trim();
+        if !slug.is_empty() {
+            out.insert(slug.to_string());
+        }
+        let name = item.name.trim();
+        if !name.is_empty() {
+            out.insert(name.to_string());
+        }
+    }
+    out
+}
+
+/// 用户设置里各 agent 启用技能 id 的并集（`agentSkillOverrides`）。
+///
+/// 保留键（`_orgOptOut`）记录的是「显式关掉」，不是启用项，必须排除。
+pub fn union_enabled_skill_ids(user: &crate::models::UserSettings) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for (agent, ids) in &user.agent_skill_overrides {
+        if agent == crate::agents::ORG_OPT_OUT_KEY {
+            continue;
+        }
+        for id in ids {
+            let id = id.trim();
+            if !id.is_empty() {
+                out.insert(id.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 指定用户的已启用技能 id 并集。没有用户 / 读不到设置 → 空集合
+/// （平台技能默认不启用）。
+pub fn enabled_skill_ids_for_user(session_user_id: &str) -> HashSet<String> {
+    let uid = session_user_id.trim();
+    if uid.is_empty() {
+        return HashSet::new();
+    }
+    match crate::storage::load_user_settings_for(uid) {
+        Ok(user) => union_enabled_skill_ids(&user),
+        Err(err) => {
+            log::warn!(
+                "org skills: read enabled set failed user={}: {err:#}",
+                crate::user_key::user_key(uid)
+            );
+            HashSet::new()
+        }
+    }
+}
+
+/// 当前会话用户的已启用技能 id 并集。拿不到身份 → 空集合。
+pub fn enabled_skill_ids_current() -> HashSet<String> {
+    match crate::session_user_env::current_identity() {
+        Some(uid) => enabled_skill_ids_for_user(&uid),
+        None => HashSet::new(),
+    }
+}
+
 fn split_skill_catalog(catalog: &Catalog) -> (Catalog, Catalog) {
     let mut org = Catalog {
         catalog_hash: catalog.catalog_hash.clone(),
@@ -958,8 +1057,9 @@ async fn sync_root(
     kind: PackageKind,
     root: &Path,
     catalog: &Catalog,
+    enabled: &HashSet<String>,
 ) -> Result<SyncReport> {
-    let plan = plan(root, kind, catalog)?;
+    let plan = plan(root, kind, catalog, enabled)?;
     let mut packages: HashMap<String, Vec<u8>> = HashMap::new();
     for skill in &plan.download {
         match download_package(auth, &skill.url).await {
@@ -1033,10 +1133,14 @@ async fn download_package(
     Ok(resp.bytes().await?.to_vec())
 }
 
-/// 同步一次：拉目录 → 规划 → 下载有变化的包 → 落盘。
+/// 同步一次：拉目录 → 规划 → 下载已启用的包 → 落共享缓存。
+///
+/// **只写控制面缓存**（目录 + 包），不碰任何用户树：物化交给「启用动作」与
+/// 「建环境」（`SessionEnv::open_local*`）两处。
 pub async fn sync(
     auth: &crate::platform_auth::PlatformAuthManager,
     kind: PackageKind,
+    enabled: &HashSet<String>,
 ) -> Result<SyncReport> {
     let catalog = fetch_catalog(auth, kind).await?;
 
@@ -1045,8 +1149,8 @@ pub async fn sync(
         let org_root = external::org_skills_cache_dir()?;
         let user_root = user_skills_dist_cache_dir()?;
 
-        let org_report = sync_root(auth, kind, &org_root, &org_catalog).await?;
-        let user_report = sync_root(auth, kind, &user_root, &user_catalog).await?;
+        let org_report = sync_root(auth, kind, &org_root, &org_catalog, enabled).await?;
+        let user_report = sync_root(auth, kind, &user_root, &user_catalog, enabled).await?;
 
         // Merged default_on (both libraries) lives on the org cache so
         // `is_default_on` keeps a single host-readable policy file.
@@ -1068,32 +1172,23 @@ pub async fn sync(
         merge_sync_reports(org_report, user_report)
     } else {
         let root = kind.cache_root()?;
-        sync_root(auth, kind, &root, &catalog).await?
+        sync_root(auth, kind, &root, &catalog, enabled).await?
     };
 
-    if let Some(uid) = auth.platform_user_id() {
-        if kind == PackageKind::Skill {
-            materialize_all_for_user(&uid);
-        } else if let Err(err) = materialize_org_for_user(&uid, kind) {
-            log::warn!(
-                "org {} materialize after sync failed user={}: {err:#}",
-                kind.segment(),
-                crate::user_key::user_key(&uid)
-            );
-        }
-    } else {
-        log::info!(
-            "org {} sync: cache updated, skip materialize (no platform user)",
-            kind.segment()
-        );
-    }
+    log::info!(
+        "org {} sync: cache updated (+{} -{} deferred {})",
+        kind.segment(),
+        report.installed.len(),
+        report.removed.len(),
+        report.deferred.len()
+    );
 
     Ok(report)
 }
 
 /// 按需安装一个企业包（插件 `optional` 用）。
 ///
-/// 与后台同步的区别：**不看 activation**，明确下载这一个。
+/// 与后台同步的区别：**不看 activation**，明确下载这一个；目录从控制面现拉。
 pub async fn install_package(
     auth: &crate::platform_auth::PlatformAuthManager,
     kind: PackageKind,
@@ -1108,13 +1203,12 @@ pub async fn install_package(
         .cloned()
         .ok_or_else(|| anyhow!("企业未提供该包：{slug}"))?;
 
+    // Keep the slice of catalog that belongs on this root for UI listing.
     let root = if kind == PackageKind::Skill && item.is_user_library() {
         user_skills_dist_cache_dir()?
     } else {
         kind.cache_root()?
     };
-
-    // Keep the slice of catalog that belongs on this root for UI listing.
     if kind == PackageKind::Skill {
         let (org_catalog, user_catalog) = split_skill_catalog(&catalog);
         if item.is_user_library() {
@@ -1126,6 +1220,57 @@ pub async fn install_package(
         write_catalog_cache(&root, &catalog)?;
     }
 
+    install_item(auth, kind, item, auth.platform_user_id().as_deref()).await
+}
+
+/// 启用一个企业包：从**目录缓存**取元数据 → 下载 → 落到共享缓存 → 物化到该用户树。
+///
+/// 与 [`install_package`] 共用同一段下载/落盘/物化逻辑，区别只在元数据来源：
+/// 启用动作不回源拉目录（元数据常驻是前提），目录缓存里没有这条就报错。
+pub async fn enable_package(
+    auth: &crate::platform_auth::PlatformAuthManager,
+    kind: PackageKind,
+    key: &str,
+    session_user_id: &str,
+) -> Result<SyncReport> {
+    let key = key.trim();
+    let item = read_catalog_cache(kind)
+        .into_iter()
+        .find(|item| catalog_item_matches(kind, item, key))
+        .ok_or_else(|| anyhow!("企业目录缓存里没有该包：{key}"))?;
+    let uid = session_user_id.trim();
+    let uid = if uid.is_empty() {
+        None
+    } else {
+        Some(uid)
+    };
+    install_item(auth, kind, item, uid).await
+}
+
+/// 目录条目是否就是 `key`（技能同时认 slug 与 name，见 [`is_enabled`]）。
+fn catalog_item_matches(kind: PackageKind, item: &RemoteSkill, key: &str) -> bool {
+    if item.slug.trim() == key {
+        return true;
+    }
+    match kind {
+        PackageKind::Skill => item.name.trim() == key,
+        PackageKind::Plugin => false,
+    }
+}
+
+/// 下载并落盘**一个**包，然后物化到 `session_user_id` 的用户树。
+async fn install_item(
+    auth: &crate::platform_auth::PlatformAuthManager,
+    kind: PackageKind,
+    item: RemoteSkill,
+    session_user_id: Option<&str>,
+) -> Result<SyncReport> {
+    let root = if kind == PackageKind::Skill && item.is_user_library() {
+        user_skills_dist_cache_dir()?
+    } else {
+        kind.cache_root()?
+    };
+
     let mut packages = HashMap::new();
     packages.insert(item.slug.clone(), download_package(auth, &item.url).await?);
 
@@ -1135,23 +1280,83 @@ pub async fn install_package(
         ..Default::default()
     };
     let report = apply(&root, kind, &plan, &packages)?;
-    if let Some(uid) = auth.platform_user_id() {
+    if let Some(uid) = session_user_id.map(str::trim).filter(|uid| !uid.is_empty()) {
         if kind == PackageKind::Skill && item.is_user_library() {
-            if let Err(err) = materialize_user_dist_for_user(&uid) {
+            if let Err(err) = materialize_user_dist_for_user(uid) {
                 log::warn!(
                     "user-dist materialize after install failed user={}: {err:#}",
-                    crate::user_key::user_key(&uid)
+                    crate::user_key::user_key(uid)
                 );
             }
-        } else if let Err(err) = materialize_org_for_user(&uid, kind) {
+        } else if let Err(err) = materialize_org_for_user(uid, kind) {
             log::warn!(
                 "org {} materialize after install failed user={}: {err:#}",
                 kind.segment(),
-                crate::user_key::user_key(&uid)
+                crate::user_key::user_key(uid)
             );
         }
     }
     Ok(report)
+}
+
+/// 禁用一个企业包：删共享缓存里的包目录 + 该用户树里的副本，并清掉台账。
+///
+/// 技能的用户树 `skills/org` 是共享缓存的软链，两处删的是同一个目录；
+/// 插件的用户树是拷贝，需要两边各删一次。`library=user` 的副本只在目录里
+/// 确认是平台包时才删（避免误删员工自己导入的同名技能）。
+// 宿主访问例外：删的是 `host::app_data()` 下的下发缓存与 `host::user_home` 下的用户树。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+pub fn disable_package(kind: PackageKind, key: &str, session_user_id: &str) -> Result<bool> {
+    let key = key.trim();
+    if key.is_empty() || key.contains(['/', '\\']) || key.contains("..") {
+        // 键来自用户设置，不能带路径分隔符——否则 `root.join(key)` 会跳出下发缓存目录。
+        return Ok(false);
+    }
+    let item = read_catalog_cache(kind)
+        .into_iter()
+        .find(|item| catalog_item_matches(kind, item, key));
+    let mut removed = false;
+
+    let mut cache_roots = vec![kind.cache_root()?];
+    if kind == PackageKind::Skill {
+        cache_roots.push(user_skills_dist_cache_dir()?);
+    }
+    for root in &cache_roots {
+        removed |= remove_package_dir(&root.join(key))?;
+    }
+
+    let uid = session_user_id.trim();
+    if !uid.is_empty() {
+        if let Ok(user_root) = user_org_bucket(uid, kind) {
+            removed |= remove_package_dir(&user_root.join(key))?;
+        }
+        let user_library = item.as_ref().is_some_and(|item| item.is_user_library());
+        if kind == PackageKind::Skill && user_library {
+            if let Ok(user_root) = user_skills_bucket(uid) {
+                removed |= remove_package_dir(&user_root.join(key))?;
+            }
+        }
+    }
+
+    if removed {
+        forget_package(kind, key)?;
+        log::info!(
+            "org {} disable: removed package key={key} user={}",
+            kind.segment(),
+            crate::user_key::user_key(uid)
+        );
+    }
+    Ok(removed)
+}
+
+// 宿主访问例外：删的是下发缓存与用户树里的包目录（`host::app_data()` / `host::user_home`）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn remove_package_dir(dir: &Path) -> Result<bool> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    fs::remove_dir_all(dir).with_context(|| format!("删除 {}", dir.display()))?;
+    Ok(true)
 }
 
 /// 从台账里删掉一条（卸载 / 测试清理用）。目录本身由调用方删除。
@@ -1169,7 +1374,25 @@ pub fn forget_package(kind: PackageKind, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// 后台同步用的「已启用集合」。
+///
+/// 技能 = 该平台用户所有 agent 的启用技能并集（`agentSkillOverrides`）；
+/// 插件 = 插件注册表里状态为 Enabled 的插件 id。两者都不看服务端 `activation`
+/// （那只是 UI 推荐标记）。
+fn enabled_install_keys(state: &crate::chat_service::AppState, kind: PackageKind) -> HashSet<String> {
+    match kind {
+        PackageKind::Skill => match state.platform_auth.platform_user_id() {
+            Some(uid) => enabled_skill_ids_for_user(&uid),
+            None => HashSet::new(),
+        },
+        PackageKind::Plugin => state.enabled_plugin_ids_for_sync().into_iter().collect(),
+    }
+}
+
 /// 启动后台同步：首次延迟 15s（别和登录/启动抢资源），之后每 6 小时一次。
+///
+/// 循环只更新共享缓存与目录（`write_catalog_cache`），**不写任何用户树**：
+/// 物化由「启用动作」与「建环境」（`SessionEnv::open_local*`）负责。
 pub fn start_background_loop(state: std::sync::Arc<crate::chat_service::AppState>) {
     if !crate::platform_endpoints::control_plane_bound() {
         log::debug!("org skills: control plane not bound, skip sync loop");
@@ -1182,7 +1405,8 @@ pub fn start_background_loop(state: std::sync::Arc<crate::chat_service::AppState
             let mut plugins_changed = false;
             let mut failed = false;
             for kind in [PackageKind::Skill, PackageKind::Plugin] {
-                match sync(state.platform_auth.as_ref(), kind).await {
+                let enabled = enabled_install_keys(&state, kind);
+                match sync(state.platform_auth.as_ref(), kind, &enabled).await {
                     Ok(report) => {
                         if !report.installed.is_empty() || !report.removed.is_empty() {
                             match kind {
@@ -1328,9 +1552,19 @@ mod tests {
         }
     }
 
+    /// 「全部启用」集合（install key 口径），绝大多数用例只关心这条路径。
+    fn enabled_all(catalog: &Catalog, kind: PackageKind) -> HashSet<String> {
+        catalog
+            .skills
+            .iter()
+            .filter_map(|item| install_key(kind, item).ok())
+            .collect()
+    }
+
     fn install(root: &Path, slug: &str, zip: Vec<u8>, hash: &str) {
         let catalog = catalog_with(vec![remote(slug, hash)]);
-        let plan1 = plan(root, PackageKind::Skill, &catalog).expect("plan");
+        let enabled = enabled_all(&catalog, PackageKind::Skill);
+        let plan1 = plan(root, PackageKind::Skill, &catalog, &enabled).expect("plan");
         let mut packages = HashMap::new();
         packages.insert(slug.to_string(), zip);
         apply(root, PackageKind::Skill, &plan1, &packages).expect("apply");
@@ -1342,7 +1576,9 @@ mod tests {
         let zip = build_zip("travel", "# 差旅");
         let catalog = catalog_with(vec![remote("travel", "zip-hash-v1")]);
 
-        let plan1 = plan(&root, PackageKind::Skill, &catalog).expect("plan1");
+        let enabled = enabled_all(&catalog, PackageKind::Skill);
+
+        let plan1 = plan(&root, PackageKind::Skill, &catalog, &enabled).expect("plan1");
         assert_eq!(plan1.download.len(), 1);
 
         let mut packages = HashMap::new();
@@ -1360,7 +1596,8 @@ mod tests {
         );
 
         // 第二次：两个哈希都没变 → 不下载
-        let plan2 = plan(&root, PackageKind::Skill, &catalog).expect("plan2");
+        let enabled = enabled_all(&catalog, PackageKind::Skill);
+        let plan2 = plan(&root, PackageKind::Skill, &catalog, &enabled).expect("plan2");
         assert!(plan2.download.is_empty());
         assert_eq!(plan2.unchanged, vec!["travel"]);
 
@@ -1380,7 +1617,8 @@ mod tests {
         .expect("modify");
 
         let catalog2 = catalog_with(vec![remote("travel", "zip-hash-v2")]);
-        let plan2 = plan(&root, PackageKind::Skill, &catalog2).expect("plan2");
+        let enabled = enabled_all(&catalog2, PackageKind::Skill);
+        let plan2 = plan(&root, PackageKind::Skill, &catalog2, &enabled).expect("plan2");
         assert!(plan2.download.is_empty(), "本地改过就不该覆盖");
         assert_eq!(plan2.blocked.len(), 1);
         assert!(plan2.blocked[0].1.contains("本地已修改"));
@@ -1394,7 +1632,8 @@ mod tests {
         install(&root, "travel", build_zip("travel", "# v1"), "zip-hash-v1");
 
         let catalog2 = catalog_with(vec![remote("travel", "zip-hash-v2")]);
-        let plan2 = plan(&root, PackageKind::Skill, &catalog2).expect("plan2");
+        let enabled = enabled_all(&catalog2, PackageKind::Skill);
+        let plan2 = plan(&root, PackageKind::Skill, &catalog2, &enabled).expect("plan2");
         assert_eq!(plan2.download.len(), 1, "远端换了哈希应重新下载");
 
         let mut packages = HashMap::new();
@@ -1412,7 +1651,8 @@ mod tests {
         install(&root, "travel", build_zip("travel", "# 差旅"), "zip-hash-v1");
 
         let empty = Catalog::default();
-        let plan2 = plan(&root, PackageKind::Skill, &empty).expect("plan2");
+        let enabled = enabled_all(&empty, PackageKind::Skill);
+        let plan2 = plan(&root, PackageKind::Skill, &empty, &enabled).expect("plan2");
         assert_eq!(plan2.remove, vec!["travel"]);
         let report = apply(&root, PackageKind::Skill, &plan2, &HashMap::new()).expect("apply");
         assert_eq!(report.removed, vec!["travel"]);
@@ -1433,12 +1673,14 @@ mod tests {
         .expect("write");
 
         let catalog = catalog_with(vec![remote("handmade", "zip-hash")]);
-        let plan1 = plan(&root, PackageKind::Skill, &catalog).expect("plan");
+        let enabled = enabled_all(&catalog, PackageKind::Skill);
+        let plan1 = plan(&root, PackageKind::Skill, &catalog, &enabled).expect("plan");
         assert!(plan1.download.is_empty());
         assert_eq!(plan1.blocked.len(), 1);
 
         let empty = Catalog::default();
-        let plan2 = plan(&root, PackageKind::Skill, &empty).expect("plan2");
+        let enabled = enabled_all(&empty, PackageKind::Skill);
+        let plan2 = plan(&root, PackageKind::Skill, &empty, &enabled).expect("plan2");
         assert!(plan2.remove.is_empty(), "没下发记录的不删");
 
         let _ = fs::remove_dir_all(&root);
@@ -1466,7 +1708,8 @@ mod tests {
     fn missing_package_is_reported_not_panicked() {
         let root = temp_root("missing");
         let catalog = catalog_with(vec![remote("travel", "zip-hash-v1")]);
-        let plan1 = plan(&root, PackageKind::Skill, &catalog).expect("plan1");
+        let enabled = enabled_all(&catalog, PackageKind::Skill);
+        let plan1 = plan(&root, PackageKind::Skill, &catalog, &enabled).expect("plan1");
         let report = apply(&root, PackageKind::Skill, &plan1, &HashMap::new()).expect("apply");
         assert!(report.installed.is_empty());
         assert_eq!(report.failed.len(), 1);
@@ -1483,7 +1726,9 @@ mod tests {
         item.activation = "default_on".to_string();
         let catalog = catalog_with(vec![item]);
 
-        let plan1 = plan(&root, PackageKind::Plugin, &catalog).expect("plan");
+        let enabled = enabled_all(&catalog, PackageKind::Plugin);
+
+        let plan1 = plan(&root, PackageKind::Plugin, &catalog, &enabled).expect("plan");
         assert_eq!(plan1.download.len(), 1);
 
         let mut packages = HashMap::new();
@@ -1494,7 +1739,8 @@ mod tests {
         assert!(read_manifest(&root).get("com.example.demo").is_some());
 
         // 第二次：哈希不变 → 不重装
-        let plan2 = plan(&root, PackageKind::Plugin, &catalog).expect("plan2");
+        let enabled = enabled_all(&catalog, PackageKind::Plugin);
+        let plan2 = plan(&root, PackageKind::Plugin, &catalog, &enabled).expect("plan2");
         assert!(plan2.download.is_empty());
         assert_eq!(plan2.unchanged, vec!["com.example.demo"]);
 
@@ -1505,7 +1751,8 @@ mod tests {
     fn plugin_without_plugin_id_is_blocked() {
         let root = temp_root("plugin-noid");
         let catalog = catalog_with(vec![remote("demo-plugin", "zip-hash-v1")]);
-        let plan1 = plan(&root, PackageKind::Plugin, &catalog).expect("plan");
+        let enabled = enabled_all(&catalog, PackageKind::Plugin);
+        let plan1 = plan(&root, PackageKind::Plugin, &catalog, &enabled).expect("plan");
         assert!(plan1.download.is_empty());
         assert_eq!(plan1.blocked.len(), 1);
         assert!(plan1.blocked[0].1.contains("pluginId"));
@@ -1524,9 +1771,10 @@ mod tests {
         forced.activation = "default_on".to_string();
 
         let catalog = catalog_with(vec![optional, forced]);
-        let plan1 = plan(&root, PackageKind::Plugin, &catalog).expect("plan");
+        // 只有启用的那个插件在集合里；`activation` 不再是下载判据。
+        let enabled = HashSet::from(["com.example.default".to_string()]);
+        let plan1 = plan(&root, PackageKind::Plugin, &catalog, &enabled).expect("plan");
 
-        // 只有 default_on 的自动下；optional 的进 deferred。
         assert_eq!(plan1.download.len(), 1);
         assert_eq!(plan1.download[0].slug, "default-plugin");
         assert_eq!(plan1.deferred.len(), 1);
@@ -1536,14 +1784,149 @@ mod tests {
     }
 
     #[test]
-    fn skills_are_still_downloaded_regardless_of_activation() {
+    fn skill_outside_enabled_set_is_deferred_not_downloaded() {
         let root = temp_root("skill-all");
-        let catalog = catalog_with(vec![remote("travel", "hash-a")]);
-        let plan1 = plan(&root, PackageKind::Skill, &catalog).expect("plan");
-        assert_eq!(plan1.download.len(), 1, "技能保持全量下发");
-        assert!(plan1.deferred.is_empty());
+        let mut travel = remote("travel", "hash-a");
+        // 企业标了 default_on 也不自动下载：`activation` 只是 UI 推荐标记。
+        travel.activation = "default_on".to_string();
+        let catalog = catalog_with(vec![travel]);
+
+        let plan1 = plan(&root, PackageKind::Skill, &catalog, &HashSet::new()).expect("plan");
+        assert!(plan1.download.is_empty(), "未启用不该下载");
+        assert_eq!(plan1.deferred.len(), 1);
+        assert_eq!(plan1.deferred[0].slug, "travel");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_downloads_only_enabled_packages() {
+        let root = temp_root("enabled-only");
+        let catalog = catalog_with(vec![
+            remote("travel", "h1"),
+            remote("expense", "h2"),
+            remote("notes", "h3"),
+        ]);
+        let enabled = HashSet::from(["travel".to_string(), "notes".to_string()]);
+        let plan1 = plan(&root, PackageKind::Skill, &catalog, &enabled).expect("plan");
+
+        let mut slugs: Vec<&str> = plan1.download.iter().map(|item| item.slug.as_str()).collect();
+        slugs.sort();
+        assert_eq!(slugs, vec!["notes", "travel"], "只下载已启用的两个");
+        assert_eq!(plan1.deferred.len(), 1);
+        assert_eq!(plan1.deferred[0].slug, "expense");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn downloaded_but_disabled_package_is_left_alone() {
+        let root = temp_root("disabled-present");
+        install(&root, "travel", build_zip("travel", "# v1"), "h1");
+
+        // 远端发了新版本，但员工没启用这个技能：不刷新、也不删历史包。
+        let catalog = catalog_with(vec![remote("travel", "h2")]);
+        let plan2 = plan(&root, PackageKind::Skill, &catalog, &HashSet::new()).expect("plan2");
+        assert!(plan2.download.is_empty(), "未启用不该刷新版本");
+        assert!(plan2.remove.is_empty(), "未启用也不删已下载的包");
+        assert!(root.join("travel/SKILL.md").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enabled_set_ignores_org_opt_out_key() {
+        let mut user = crate::models::UserSettings::default();
+        user.agent_skill_overrides
+            .insert("general".to_string(), vec!["travel".to_string()]);
+        user.agent_skill_overrides.insert(
+            "coder".to_string(),
+            vec!["expense".to_string(), "travel".to_string()],
+        );
+        // 保留键记的是「显式关掉」，不能算启用。
+        user.agent_skill_overrides.insert(
+            crate::agents::ORG_OPT_OUT_KEY.to_string(),
+            vec!["old-skill".to_string()],
+        );
+
+        let ids = union_enabled_skill_ids(&user);
+        assert_eq!(
+            ids,
+            HashSet::from(["travel".to_string(), "expense".to_string()])
+        );
+    }
+
+    #[test]
+    fn plan_apply_only_writes_the_cache_root() {
+        // 同步写路径（plan + apply + 目录缓存）只碰缓存根：用户树必须原样。
+        let cache = temp_root("cache-only");
+        let user_tree = temp_root("user-tree-untouched");
+        fs::write(user_tree.join("marker.txt"), b"keep").expect("marker");
+        let before = fs::metadata(&user_tree)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+
+        let catalog = catalog_with(vec![remote("travel", "h1")]);
+        let enabled = HashSet::from(["travel".to_string()]);
+        let plan1 = plan(&cache, PackageKind::Skill, &catalog, &enabled).expect("plan");
+        let mut packages = HashMap::new();
+        packages.insert("travel".to_string(), build_zip("travel", "# v1"));
+        apply(&cache, PackageKind::Skill, &plan1, &packages).expect("apply");
+        write_catalog_cache(&cache, &catalog).expect("catalog");
+
+        assert!(cache.join("travel/SKILL.md").is_file());
+        assert!(user_tree.join("marker.txt").is_file(), "用户树不该被同步改写");
+        assert_eq!(
+            fs::metadata(&user_tree)
+                .expect("metadata")
+                .modified()
+                .expect("mtime"),
+            before,
+            "用户树 mtime 不该变（同步不物化）"
+        );
+
+        let _ = fs::remove_dir_all(&cache);
+        let _ = fs::remove_dir_all(&user_tree);
+    }
+
+    #[test]
+    fn disable_package_removes_cache_package() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let cache = PackageKind::Skill.cache_root().unwrap();
+        let skill = cache.join("travel");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: travel\ndescription: org travel\n---\nbody\n",
+        )
+        .unwrap();
+        write_catalog_cache(&cache, &catalog_with(vec![remote("travel", "h1")])).unwrap();
+        write_manifest(
+            &cache,
+            &HashMap::from([(
+                "travel".to_string(),
+                ManifestEntry {
+                    remote_hash: "h1".into(),
+                    local_hash: "local-1".into(),
+                },
+            )]),
+        )
+        .unwrap();
+
+        let removed = disable_package(PackageKind::Skill, "travel", "u-disable").unwrap();
+        assert!(removed, "禁用一个已下载的包应真的删掉目录");
+        assert!(!skill.exists(), "缓存里的包目录应被删除");
+        assert!(
+            read_manifest(&cache).get("travel").is_none(),
+            "台账也要清掉"
+        );
+
+        // 再禁用一次是幂等的（目录已经不在）。
+        assert!(!disable_package(PackageKind::Skill, "travel", "u-disable").unwrap());
     }
 
     #[test]
@@ -1708,5 +2091,60 @@ mod tests {
         assert_eq!(n, 1);
         let user_root = user_skills_bucket("u-user-mat").unwrap();
         assert!(user_root.join("notes").join("SKILL.md").is_file());
+    }
+
+    /// 目录里有的平台技能，未启用就不进注册表、也不注入 `<available_skills>`；
+    /// 启用后才出现。用户树里已有的包（历史全量下载）同样按这个口径过滤。
+    #[test]
+    fn reload_meta_hides_platform_skill_until_enabled() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let uid = "u-org-filter";
+        let session = crate::env::SessionEnv::open_local(uid, "org-filter").expect("session");
+        let env = session.environment();
+        let org_dir = env.home_root().join(".pointer").join("skills").join("org");
+        let pkg = org_dir.join("travel");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("SKILL.md"),
+            "---\nname: travel\ndescription: 企业差旅\n---\nbody\n",
+        )
+        .unwrap();
+        // 目录缓存里登记这个技能 = 平台技能。
+        let cache = external::org_skills_cache_dir().unwrap();
+        write_catalog_cache(&cache, &catalog_with(vec![remote("travel", "h1")])).unwrap();
+
+        let registry = crate::skills::SkillRegistry::new();
+        let _bound = crate::env::EnvironmentGuard::enter(session);
+
+        registry.reload_meta_for(uid, env.as_ref()).expect("reload");
+        assert!(
+            registry.get("travel").is_none(),
+            "未启用的平台技能不该进注册表"
+        );
+        // 运行时的启用集合（agentSkillOverrides）也是空的 → 不注入 <available_skills>。
+        let ids: Vec<String> = enabled_skill_ids_for_user(uid).into_iter().collect();
+        assert!(ids.is_empty());
+        let (prompts, _tools) = registry.progressive_context(env.as_ref(), &ids);
+        assert!(prompts.is_empty(), "没有启用项就不注入 <available_skills>");
+
+        // 员工勾选后（写进 agentSkillOverrides）才进注册表。
+        let mut user = crate::models::UserSettings::default();
+        user.agent_skill_overrides
+            .insert("general".to_string(), vec!["travel".to_string()]);
+        crate::storage::save_user_settings_for(uid, &user).expect("save settings");
+
+        registry.reload_meta_for(uid, env.as_ref()).expect("reload2");
+        assert!(registry.get("travel").is_some(), "启用后应进注册表");
+        let mut ids: Vec<String> = enabled_skill_ids_for_user(uid).into_iter().collect();
+        ids.sort();
+        assert_eq!(ids, vec!["travel".to_string()]);
+        let (prompts, _tools) = registry.progressive_context(env.as_ref(), &ids);
+        assert!(
+            prompts.iter().any(|block| block.contains("<name>travel</name>")),
+            "启用后应注入 <available_skills>"
+        );
     }
 }

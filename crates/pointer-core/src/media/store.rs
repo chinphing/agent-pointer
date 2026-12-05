@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::env::session_env::{user_env, EnvUse};
+use crate::env::Environment;
 use crate::host::app_data;
 use crate::models::ChatMediaPreview;
 use crate::session_sandbox::ANONYMOUS_SEGMENT;
@@ -68,10 +70,31 @@ pub fn short_attachment_id_from_sandbox_rel(raw: &str) -> Option<String> {
     }
 }
 
-fn sandbox_attachment_rel(conversation_id: &str) -> Result<(PathBuf, String)> {
-    let session_user_id = session_user_id_for_conversation(conversation_id)?;
-    let dir = crate::user_data_paths::attachments_host_dir(&session_user_id, conversation_id)?;
+fn attachment_write_env(conversation_id: &str) -> Result<Arc<dyn Environment>> {
+    let uid = session_user_id_for_conversation(conversation_id)?;
+    if uid.trim().is_empty() {
+        // 匿名会话没有 user id，用户树由会话 id 定位（`users/anon/{conversation}`）。
+        return crate::env::session_env::user_host_view_env_for("", conversation_id);
+    }
+    user_env(&uid, EnvUse::Volume)
+}
+
+/// 附件目录（**环境坐标**）与 `data:` 相对前缀。
+///
+/// 目录由 `env.data_root()` 拼：local 档位就是宿主上的用户数据卷，容器档位是容器里的
+/// `/data`——两者是同一份卷（`/data` 的挂载源），所以写进去的文件容器里也看得到。
+fn attachment_dir_in_env(
+    env: &dyn Environment,
+    conversation_id: &str,
+) -> Result<(PathBuf, String)> {
+    let data_root = env.data_root();
+    if data_root.as_os_str().is_empty() {
+        anyhow::bail!("执行环境缺少数据卷根，无法写入附件");
+    }
     let conv = crate::storage::sanitize_storage_dir_segment(conversation_id.trim());
+    if conv.is_empty() {
+        anyhow::bail!("attachments require a conversation id");
+    }
     let stored = crate::user_data_paths::UserRelPath::new(
         crate::user_data_paths::UserRootKind::Data,
         format!("attachments/{conv}/file"),
@@ -81,11 +104,7 @@ fn sandbox_attachment_rel(conversation_id: &str) -> Result<(PathBuf, String)> {
         .rsplit_once('/')
         .map(|(base, _)| base.to_string())
         .unwrap_or(encoded);
-    log::info!(
-        "attachment dir conv={conversation_id} user={} rel_base={rel_base}",
-        session_user_id
-    );
-    Ok((dir, rel_base))
+    Ok((data_root.join("attachments").join(&conv), rel_base))
 }
 
 fn sandbox_attachment_dir_for_path(path: &Path) -> Result<Option<PathBuf>> {
@@ -161,6 +180,10 @@ fn next_short_attachment_id() -> u64 {
 }
 
 /// Reserve an attachment filename atomically. Collisions advance to the next 48-bit value.
+///
+/// 宿主版：只剩 [`register_sandbox_output_file`] 在用——它写的是
+/// `{app_data}/session-sandboxes/…`（不在用户卷、也不在任何挂载表内），这一步仍留宿主。
+/// 用户卷附件的落盘走 [`reserve_attachment_file_in`]。
 fn create_sandbox_attachment_file(
     dir: &Path,
     file_name: &str,
@@ -185,6 +208,34 @@ fn create_sandbox_attachment_file(
                     .with_context(|| format!("reserve sandbox attachment {}", path.display()));
             }
         }
+    }
+    anyhow::bail!("unable to allocate a unique 12-character attachment ID")
+}
+
+/// 用户卷附件占位（环境版）：`env.exists` 查一次，撞车就顺延。
+///
+/// 与宿主版的差别是**不返回句柄**：容器档位下没有可写的宿主 `File`，字节交给
+/// `env.write_file`。原子性从 `create_new` 换成「查一次再写」——48 位随机 id 撞车的
+/// 概率可以忽略，换来的是落盘坐标由环境决定，而不是由进程所在的宿主决定。
+fn reserve_attachment_file_in(
+    env: &dyn Environment,
+    dir: &Path,
+    file_name: &str,
+) -> Result<(String, PathBuf)> {
+    let safe_name = safe_attachment_basename(file_name);
+    let display_name = if safe_name.is_empty() {
+        "attachment".to_string()
+    } else {
+        safe_name
+    };
+    let mut value = next_short_attachment_id();
+    for _ in 0..=0xFF_FFFF {
+        let id = format!("{value:0width$x}", width = SHORT_ATTACHMENT_ID_LEN);
+        let path = dir.join(format!("{id}_{display_name}"));
+        if !env.exists(&path) {
+            return Ok((id, path));
+        }
+        value = (value + 1) & 0xFF_FFFF_FFFF_FFFF;
     }
     anyhow::bail!("unable to allocate a unique 12-character attachment ID")
 }
@@ -598,7 +649,13 @@ pub fn user_volume_rel_from_abs(
     best.map(|(_, stored)| stored.encode())
 }
 
-pub fn save_attachment_bytes(
+/// 保存附件字节到用户卷（**环境版**）。
+///
+/// 路径用 `env.data_root()` 拼、落盘走 `env.write_file`：容器档位下写的是容器里的
+/// `/data/attachments/{conv}`，local 档位下就是宿主上的同一棵目录。返回的 rel 不变
+/// （`data:attachments/{conv}/{id}_{name}`），与读路径共用同一套编码。
+pub fn save_attachment_bytes_in(
+    env: &dyn Environment,
     conversation_id: &str,
     _attachment_id: &str,
     bytes: &[u8],
@@ -607,10 +664,12 @@ pub fn save_attachment_bytes(
     if conversation_id.trim().is_empty() {
         anyhow::bail!("conversation_id required");
     }
-    let (dir, rel_base) = sandbox_attachment_rel(conversation_id)?;
-    let (id, file_path, mut file) = create_sandbox_attachment_file(&dir, file_name)?;
-    if let Err(e) = file.write_all(bytes) {
-        let _ = fs::remove_file(&file_path);
+    let (dir, rel_base) = attachment_dir_in_env(env, conversation_id)?;
+    env.create_dir_all(&dir)
+        .with_context(|| format!("create attachment dir {}", dir.display()))?;
+    let (id, file_path) = reserve_attachment_file_in(env, &dir, file_name)?;
+    if let Err(e) = env.write_file(&file_path, bytes) {
+        let _ = env.remove_file(&file_path);
         return Err(e).with_context(|| format!("write attachment file {}", file_path.display()));
     }
     let file_name = file_path
@@ -619,7 +678,8 @@ pub fn save_attachment_bytes(
         .context("sandbox attachment filename is not UTF-8")?;
     let rel = format!("{rel_base}/{file_name}");
     log::info!(
-        "save_attachment_bytes conv={conversation_id} id={id} -> {} rel={} ({} bytes)",
+        "save_attachment_bytes conv={conversation_id} id={id} env={:?} -> {} rel={} ({} bytes)",
+        env.kind(),
         file_path.display(),
         rel,
         bytes.len()
@@ -627,11 +687,27 @@ pub fn save_attachment_bytes(
     Ok(rel)
 }
 
+/// 过渡期签名：自己取环境（用户卷宿主视图，[`EnvUse::Volume`]）后委托
+/// [`save_attachment_bytes_in`]。新代码请显式传环境。
+pub fn save_attachment_bytes(
+    conversation_id: &str,
+    attachment_id: &str,
+    bytes: &[u8],
+    file_name: &str,
+) -> Result<String> {
+    let env = attachment_write_env(conversation_id)?;
+    save_attachment_bytes_in(env.as_ref(), conversation_id, attachment_id, bytes, file_name)
+}
+
 /// Copy a local filesystem file into the conversation sandbox (no base64 / full-buffer IPC).
 ///
 /// Used by desktop Composer when the user picks or drops a path. Videos are rejected —
 /// they must go through the OSS upload path.
-pub fn save_attachment_from_path(
+///
+/// **环境版**：源是宿主文件选择器给出的绝对路径（不在用户卷里，只能按宿主读），
+/// 目标经 `env` 落盘。读取体积受 [`ensure_composer_attachment_size`] 约束。
+pub fn save_attachment_from_path_in(
+    env: &dyn Environment,
     conversation_id: &str,
     source_path: &Path,
     file_name: &str,
@@ -664,17 +740,15 @@ pub fn save_attachment_from_path(
         .with_context(|| format!("stat attachment source {}", source.display()))?;
     ensure_composer_attachment_size(meta.len(), &display_name)?;
 
-    let (dir, rel_base) = sandbox_attachment_rel(conversation_id)?;
-    let (id, dest_path, mut dest) = create_sandbox_attachment_file(&dir, &display_name)?;
-    let copy_result = (|| -> Result<u64> {
-        let mut src = fs::File::open(&source)
-            .with_context(|| format!("open attachment source {}", source.display()))?;
-        std::io::copy(&mut src, &mut dest)
-            .with_context(|| format!("copy attachment to {}", dest_path.display()))
-    })();
-    if let Err(e) = copy_result {
-        let _ = fs::remove_file(&dest_path);
-        return Err(e);
+    let (dir, rel_base) = attachment_dir_in_env(env, conversation_id)?;
+    env.create_dir_all(&dir)
+        .with_context(|| format!("create attachment dir {}", dir.display()))?;
+    let (id, dest_path) = reserve_attachment_file_in(env, &dir, &display_name)?;
+    let bytes = fs::read(&source)
+        .with_context(|| format!("read attachment source {}", source.display()))?;
+    if let Err(e) = env.write_file(&dest_path, &bytes) {
+        let _ = env.remove_file(&dest_path);
+        return Err(e).with_context(|| format!("write attachment to {}", dest_path.display()));
     }
     let stored_name = dest_path
         .file_name()
@@ -689,6 +763,16 @@ pub fn save_attachment_from_path(
         meta.len()
     );
     Ok(rel)
+}
+
+/// 过渡期签名：自己取环境后委托 [`save_attachment_from_path_in`]。
+pub fn save_attachment_from_path(
+    conversation_id: &str,
+    source_path: &Path,
+    file_name: &str,
+) -> Result<String> {
+    let env = attachment_write_env(conversation_id)?;
+    save_attachment_from_path_in(env.as_ref(), conversation_id, source_path, file_name)
 }
 
 /// 读取媒体字节。**不读线程身份**：先按「无 actor」解析，被拒后再走 unscoped

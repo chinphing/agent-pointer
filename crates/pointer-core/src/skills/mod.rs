@@ -69,7 +69,26 @@ impl SkillRegistry {
             );
             return Ok(kept);
         }
-        let external = external::load_external_skills(env.expect("checked above"))?;
+        let enabled = org_sync::enabled_skill_ids_current();
+        self.reload_meta_with_enabled(env.expect("checked above"), &enabled)
+    }
+
+    /// 以目录缓存 + 已启用集合重建注册表。
+    ///
+    /// 平台技能（目录缓存里的条目）只有**已启用且包目录存在**才进注册表：
+    /// 未启用的平台技能既不列出、也不注入 `<available_skills>`。员工自己导入的
+    /// 技能（不在目录里）与随包系统技能照旧。
+    fn reload_meta_with_enabled(
+        &self,
+        env: &dyn crate::env::Environment,
+        enabled: &std::collections::HashSet<String>,
+    ) -> anyhow::Result<usize> {
+        let external = external::load_external_skills(env)?;
+        let platform = org_sync::platform_skill_ids();
+        let external: Vec<_> = external
+            .into_iter()
+            .filter(|skill| !platform.contains(&skill.id) || enabled.contains(&skill.id))
+            .collect();
         let count = external.len();
         let mut g = self.inner.write();
         g.retain(|_, s| s.builtin || s.plugin_id.is_some());
@@ -96,7 +115,8 @@ impl SkillRegistry {
                 "skill_registry: reload_meta_for 的执行环境与用户 {session_user_id} 不一致"
             );
         }
-        self.reload_meta(Some(env))
+        let enabled = org_sync::enabled_skill_ids_for_user(session_user_id);
+        self.reload_meta_with_enabled(env, &enabled)
     }
 
     /// Remove every skill provided by a plugin (plugin disable/uninstall lifecycle).

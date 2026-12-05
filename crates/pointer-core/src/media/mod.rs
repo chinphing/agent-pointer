@@ -96,7 +96,8 @@ pub use store::{
     media_path_in_env, media_ref_body_in_env, media_ref_env_path, path_is_under_app_data,
     read_chat_media_preview_in_env,
     read_media_bytes, read_media_ref_preview, read_media_ref_preview_in_env, save_attachment_bytes,
-    save_attachment_from_path, MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES, MEDIA_REF_ENV_PREVIEW_MAX_BYTES,
+    save_attachment_bytes_in, save_attachment_from_path, save_attachment_from_path_in,
+    MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES, MEDIA_REF_ENV_PREVIEW_MAX_BYTES,
 };
 pub use understand::{
     describe_image_with_model, describe_images_with_model, describe_pdf_pages_with_model,

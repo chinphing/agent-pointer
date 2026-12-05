@@ -327,11 +327,23 @@ pub(crate) fn ensure_user_env_for_warm(user_id: &str) -> Result<Arc<dyn Environm
 ///   路径归属仍由原有两层判——rel 自带的会话段 / 显式 actor（`media_abs_path`），
 ///   以及入口层的 `require_media_rel_access`（跨用户 403）。这份视图不放大任何一层。
 pub fn user_host_view_env(user_id: &str) -> Result<Arc<dyn Environment>> {
-    let uid = user_id.trim();
-    if uid.is_empty() {
-        anyhow::bail!("无法确定用户（空用户 id）的数据卷宿主视图");
+    user_host_view_env_for(user_id, "")
+}
+
+/// [`user_host_view_env`] 的**带会话**版本：匿名会话的用户树是
+/// `users/anon/{conversation}`（[`crate::user_data_paths::user_tree_dir`]），没有
+/// user id 可查，必须把会话 id 一起给。登录用户忽略 `conversation_id`——归属规则与
+/// `user_data_paths` 同源，不在这里另起一套。
+pub fn user_host_view_env_for(
+    session_user_id: &str,
+    conversation_id: &str,
+) -> Result<Arc<dyn Environment>> {
+    let uid = session_user_id.trim();
+    let conv = conversation_id.trim();
+    if uid.is_empty() && conv.is_empty() {
+        anyhow::bail!("无法确定用户（空用户 id 且无会话 id）的数据卷宿主视图");
     }
-    let layout = crate::user_data_paths::ensure_user_layout(uid, "")?;
+    let layout = crate::user_data_paths::ensure_user_layout(uid, conv)?;
     let workspace = layout.data.join("workspaces");
     std::fs::create_dir_all(&workspace)
         .with_context(|| format!("create workspace {}", workspace.display()))?;
@@ -365,6 +377,13 @@ pub enum EnvUse {
     /// 拿到的是 [`crate::env::LocalEnv::for_user`]：`uses_host_filesystem` 为 true，
     /// 但路径不跨出该用户的 `home` / `data`。
     Bootstrap,
+    /// 必须在容器之前落盘的存储操作（上传附件、生成媒体、语音转写产物）。
+    ///
+    /// 与 `Bootstrap` 拿到的是同一个东西（[`user_host_view_env`]：宿主上的用户两棵树），
+    /// 分开只因为**理由不同、调用点白名单不同**：这里不是「建环境期只能看宿主」，而是
+    /// 「新会话第一条消息就带附件时容器还没建」。文件必须先写进用户卷——容器建好后
+    /// `/data` 就是这份卷的挂载源，写晚了就没地方落，写到别处则重建容器后读不到。
+    Volume,
 }
 
 impl EnvUse {
@@ -373,17 +392,21 @@ impl EnvUse {
         match self {
             Self::Background => "后台任务（Background）",
             Self::Bootstrap => "建环境流程（Bootstrap）",
+            Self::Volume => "容器之前的用户卷落盘（Volume）",
         }
     }
 }
 
-/// 后台任务 / 建环境流程取用户环境的唯一入口。
+/// 后台任务 / 建环境流程 / 容器之前落盘取用户环境的唯一入口。
 ///
 /// - `Background` 复用 [`ensure_user_env`]：local 档位直接建用户树的 `LocalEnv`，
 ///   容器 / 远端档位只**复用已存在**的环境，没有就报错（不抢建、不回落宿主）。
-/// - `Bootstrap` 复用 [`user_host_view_env`]：宿主上的用户两棵树，只给建环境期用。
+/// - `Bootstrap` / `Volume` 复用 [`user_host_view_env`]：宿主上的用户两棵树。
+///   两者实现相同、理由不同（建环境期 vs 必须在容器之前落盘），调用点白名单分开。
 ///
-/// 两种用途都**不回落**整机宿主视图；空用户 id 直接报错并说明用途。
+/// 三种用途都**不回落**整机宿主视图；空用户 id 直接报错并说明用途。
+/// 匿名会话（没有 user id，用户树由会话 id 定位）走 [`user_host_view_env_for`]，
+/// 不在这个入口里——它需要 `conversation_id`。
 pub fn user_env(user_id: &str, use_: EnvUse) -> Result<Arc<dyn Environment>> {
     user_env_with(user_id, use_, ensure_user_env, user_host_view_env)
 }
@@ -413,7 +436,8 @@ where
                 use_.as_str()
             )
         }),
-        EnvUse::Bootstrap => bootstrap(uid).with_context(|| {
+        // `Volume` 与 `Bootstrap` 取的是同一个宿主视图：实现相同，理由与调用点白名单分开。
+        EnvUse::Bootstrap | EnvUse::Volume => bootstrap(uid).with_context(|| {
             format!("取用户 {uid} 的宿主视图失败（用途：{}）", use_.as_str())
         }),
     }
@@ -3401,10 +3425,10 @@ mod tests {
         );
     }
 
-    /// 空用户 id：两种用途都在入口报错，且错误里说明用途。
+    /// 空用户 id：三种用途都在入口报错，且错误里说明用途。
     #[test]
     fn user_env_rejects_empty_user() {
-        for use_ in [EnvUse::Background, EnvUse::Bootstrap] {
+        for use_ in [EnvUse::Background, EnvUse::Bootstrap, EnvUse::Volume] {
             let error = match user_env("   ", use_) {
                 Ok(_) => panic!("空用户 id 必须报错（{use_:?}）"),
                 Err(error) => error,

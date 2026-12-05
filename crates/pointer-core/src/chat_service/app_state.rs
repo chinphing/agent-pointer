@@ -1269,6 +1269,15 @@ impl AppState {
     pub fn settings_user_env(
         &self,
     ) -> anyhow::Result<(Arc<dyn crate::env::Environment>, crate::env::EnvironmentGuard)> {
+        self.settings_user_env_with_materialize(true)
+    }
+
+    /// `materialize = false`：只建/绑环境，**不**把企业包物化进用户树。
+    /// 后台同步循环要用这个口径（循环不写用户树）。
+    fn settings_user_env_with_materialize(
+        &self,
+        materialize: bool,
+    ) -> anyhow::Result<(Arc<dyn crate::env::Environment>, crate::env::EnvironmentGuard)> {
         let uid = self
             .active_platform_auth()
             .platform_user_id()
@@ -1279,7 +1288,9 @@ impl AppState {
         }
         let layout = crate::user_data_paths::ensure_user_layout(uid, "settings")?;
         // Bring control-plane caches into this user's home tree before discovery.
-        crate::skills::org_sync::materialize_all_for_user(uid);
+        if materialize {
+            crate::skills::org_sync::materialize_all_for_user(uid);
+        }
         let workspace = layout.data.join("workspaces");
         std::fs::create_dir_all(&workspace)?;
         let session =
@@ -1290,6 +1301,22 @@ impl AppState {
         );
         let env = session.environment();
         Ok((env, crate::env::EnvironmentGuard::enter(session)))
+    }
+
+    /// 后台同步用：已启用插件的 id（扫一遍插件目录，但不物化用户树）。
+    pub fn enabled_plugin_ids_for_sync(&self) -> Vec<String> {
+        let Ok((_env, _guard)) = self.settings_user_env_with_materialize(false) else {
+            return Vec::new();
+        };
+        if let Err(err) = self.plugins.scan_bound() {
+            log::warn!("plugins: scan for org sync failed: {err:#}");
+        }
+        self.plugins
+            .list(&bound_plugin_scope())
+            .into_iter()
+            .filter(|record| record.status == crate::plugins::registry::PluginStatus::Enabled)
+            .map(|record| record.id)
+            .collect()
     }
 
     /// 设置页技能列表：绑定用户环境后重扫，APP / Web 共用。
@@ -1992,8 +2019,97 @@ impl AppState {
                  terminal env not persisted"
             ),
         }
+        // 技能启用集合的差集：保存后按需下载 / 删除企业包。
+        let enabled_before = crate::skills::org_sync::union_enabled_skill_ids(&existing);
+        let enabled_after = crate::skills::org_sync::union_enabled_skill_ids(&to_user);
         self.save_user_settings_for(uid, &to_user)?;
+        self.schedule_org_skill_reconcile(uid, &enabled_before, &enabled_after);
         Ok(self.effective_settings_view_for(uid))
+    }
+
+    /// 技能启用集合变化后：按需下载 / 删除企业包（best-effort，不阻塞设置保存）。
+    ///
+    /// 启用 → 从目录缓存取元数据、下载该包、物化到用户树；禁用 → 删包目录。
+    /// 只有**目录缓存里有的包**才处理：随包系统技能与员工自建技能会被滤掉，
+    /// 保存设置不会为它们起线程。
+    fn schedule_org_skill_reconcile(
+        &self,
+        uid: Option<&str>,
+        before: &HashSet<String>,
+        after: &HashSet<String>,
+    ) {
+        use crate::skills::org_sync::{disable_package, enable_package, PackageKind};
+
+        let Some(uid) = uid.map(str::trim).filter(|uid| !uid.is_empty()) else {
+            return;
+        };
+        let platform = crate::skills::org_sync::platform_skill_ids();
+        let added: Vec<String> = after
+            .difference(before)
+            .filter(|key| platform.contains(*key))
+            .cloned()
+            .collect();
+        let removed: Vec<String> = before
+            .difference(after)
+            .filter(|key| platform.contains(*key))
+            .cloned()
+            .collect();
+        if added.is_empty() && removed.is_empty() {
+            return;
+        }
+        let auth = self.platform_auth.clone();
+        let skills = self.skills_for(uid);
+        let uid = uid.to_string();
+        // 设置保存是同步命令（桌面端不一定在 tokio 上下文里），这里用一条短命线程跑
+        // 下载：不阻塞 UI，也不依赖调用线程有没有运行时。
+        std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    log::warn!("org skills: build runtime for reconcile failed: {err:#}");
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let mut changed = false;
+                for key in &removed {
+                    match disable_package(PackageKind::Skill, key, &uid) {
+                        Ok(removed_dir) => changed |= removed_dir,
+                        Err(err) => log::warn!("org skills: disable {key} failed: {err:#}"),
+                    }
+                }
+                for key in &added {
+                    match enable_package(auth.as_ref(), PackageKind::Skill, key, &uid).await {
+                        Ok(report) => {
+                            changed |= !report.installed.is_empty();
+                            log::info!(
+                                "org skills: enable {key} installed={} failed={:?}",
+                                report.installed.len(),
+                                report.failed
+                            );
+                        }
+                        Err(err) => log::warn!("org skills: enable {key} failed: {err:#}"),
+                    }
+                }
+                if !changed {
+                    return;
+                }
+                // 包落盘 / 删掉后重扫注册表，让「启用即注入、禁用即不注入」立即生效。
+                match crate::env::SessionEnv::open_local(&uid, "org-skill-enable") {
+                    Ok(session) => {
+                        let env = session.environment();
+                        let _guard = crate::env::EnvironmentGuard::enter(session);
+                        if let Err(err) = skills.reload_meta(Some(env.as_ref())) {
+                            log::warn!("org skills: reload after enable failed: {err:#}");
+                        }
+                    }
+                    Err(err) => log::warn!("org skills: bind env after enable failed: {err:#}"),
+                }
+            });
+        });
     }
 
     pub fn apply_login_credentials(&self, creds: &PlatformLoginCredentials) {
@@ -3329,6 +3445,75 @@ mod active_main_task_board_tests {
             replaced.global_mcp_servers.is_empty(),
             "显式空数组必须能清空"
         );
+    }
+
+    /// 禁用平台技能 → 包目录被删：设置保存的启用集合差集驱动 `disable_package`。
+    #[test]
+    fn disabling_platform_skill_deletes_package() {
+        use crate::skills::org_sync::{Catalog, RemoteSkill};
+
+        let _guard = isolate_app_data_dir();
+        let uid = "portal:org-disable-1";
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let state = AppState::new();
+        state
+            .platform_auth
+            .set_session(admin_scope_session(uid, false));
+
+        // 目录缓存 + 已下载的包 = 平台技能 `travel`。
+        let cache = crate::skills::external::org_skills_cache_dir().expect("cache dir");
+        let pkg = cache.join("travel");
+        std::fs::create_dir_all(&pkg).expect("pkg dir");
+        std::fs::write(
+            pkg.join("SKILL.md"),
+            "---\nname: travel\ndescription: 企业差旅\n---\nbody\n",
+        )
+        .expect("skill md");
+        let catalog = Catalog {
+            skills: vec![RemoteSkill {
+                slug: "travel".into(),
+                name: "travel".into(),
+                plugin_id: None,
+                version: "1.0.0".into(),
+                hash: "h1".into(),
+                size_bytes: 1,
+                activation: "optional".into(),
+                library: "org".into(),
+                url: "/auth/partner/skills/travel/1.0.0/download".into(),
+            }],
+            catalog_hash: "c1".into(),
+        };
+        std::fs::write(
+            cache.join(".org_catalog.json"),
+            serde_json::to_vec(&catalog).expect("catalog json"),
+        )
+        .expect("catalog cache");
+
+        let mut seed = UserSettings::default();
+        seed.agent_skill_overrides
+            .insert("general".into(), vec!["travel".into()]);
+        state
+            .save_user_settings_for(Some(uid), &seed)
+            .expect("seed settings");
+
+        // 取消勾选：差集驱动后台删包。
+        let mut cleared = seed.clone();
+        cleared
+            .agent_skill_overrides
+            .insert("general".into(), Vec::new());
+        state
+            .update_user_settings_for_payload(Some(uid), cleared, None)
+            .expect("save without the skill");
+
+        let mut gone = false;
+        for _ in 0..150 {
+            if !pkg.exists() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(gone, "禁用平台技能后包目录应被删除");
     }
 
     /// 放进 `[auth] admins` 名单的测试账号（独占 uid，避免撞上并发测试）。

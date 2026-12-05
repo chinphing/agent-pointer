@@ -1888,9 +1888,8 @@ mod tests {
         ("media/public_download.rs", UserVolume, "`{app_data}/users/{key}/data/attachments/{conv}` + 旧 `{app_data}/conversation-media`", "公开下载把媒体库引用解析成宿主文件并做存在性 / 规范化判定；阶段 3 迁 Environment", "解析走 `env.data_root()`；存在性与规范化走 `Environment::metadata` / `canonicalize`", 13),
         ("media/reply_attachments.rs", UserVolume, "回复附件本体（`{app_data}/users/{key}/data/attachments/{conv}/{file}`）", "回复附件本体", "存在性判定走 `Environment::metadata`", 1),
         ("media/resolve.rs", UserVolume, "`{app_data}/users/{key}/data` + `{app_data}/conversation-media`", "媒体引用解析成落盘路径", "多候选路径要在会话 env 里逐个 `metadata`，不能先算宿主路径再回落", 9),
-        ("media/store.rs", UserVolume, "`{app_data}/users/{key}/data/attachments/{conv}/{file}`（+ 旧 `{app_data}/conversation-media/{rel}`）", "附件本体落在用户数据卷：`sandbox_attachment_rel` 写 `{app_data}/users/{key}/data/attachments/{conv}`", "`env.data_root()` 已能给出同一路径，落盘改走 `Environment::write` / `create_dir_all`；旧 `conversation-media` 只留读", 35),
+        ("media/store.rs", UserVolume, "`{app_data}/users/{key}/data/attachments/{conv}/{file}`（+ 旧 `{app_data}/conversation-media/{rel}`）", "附件本体落在用户数据卷：`sandbox_attachment_rel` 写 `{app_data}/users/{key}/data/attachments/{conv}`", "上传 / 落盘已改走 Environment（`save_attachment_bytes_in` / `save_attachment_from_path_in`，目录由 `env.data_root()` 给、写入走 `env.write_file`），宿主直连减少 3 处；旧 `conversation-media` 只留读", 32),
         ("media_generation/save.rs", UserVolume, "会话工作区（用户选定目录）", "生成图片落盘到会话工作区；阶段 3 迁 Environment", "落盘走 `Environment::write`，根由 `env.workspace_root()` 给", 1),
-        ("memory/store.rs", UserVolume, "`{app_data}/users/{key}/data/memories`", "记忆文件在用户数据卷", "记忆库是长生命周期子系统：构造时注入 `ProcessCtx`，读写走 `Environment`", 9),
         ("platform/app_access/", System, "宿主桌面（`mdfind` / `open` / `wmctrl` / 开始菜单 / `~/Applications` / `~/.local/share/applications`）", "定位并启动宿主桌面应用", "", 54),
         ("platform_auth.rs", System, "`host::temp` 下的历史归档 zip + `open` / `xdg-open` / `rundll32`", "历史归档 zip 读入上传；打开浏览器走宿主命令", "", 4),
         ("plugins/agents_md.rs", UserVolume, "宿主 cwd 上溯的 `AGENTS.md`、`~/.pointer/AGENTS.md`", "AGENTS.md 是用户可见的指令文件", "cwd 上溯按 `env.workspace_root()` 走；`~/.pointer` 由 `env.home_root()` 给", 3),
@@ -1909,7 +1908,7 @@ mod tests {
         ("skills/curator.rs", UserVolume, "`~/.pointer/skills/{bucket}/…`", "技能库保洁扫描与元数据", "保洁在后台线程跑，要注入 `ProcessCtx`；扫描 / 归档走 `Environment`", 13),
         ("skills/external_probe.rs", UserVolume, "`~/.claude`、`~/.codex`", "扫外部技能源", "外部源在 OS 主目录，env 要暴露 `home_root()` 才能扫", 6),
         ("skills/mod.rs", UserVolume, "`~/` 前缀展开成 `{home}`", "`~/` 前缀展开", "展开用 `env.home_root()` 而不是 `dirs::home_dir()`", 1),
-        ("skills/org_sync.rs", UserVolume, "`~/.pointer/skills`、`~/.pointer/plugins`、`{app_data}/org-skills`", "组织技能 / 插件同步", "同步在后台线程跑，要注入 `ProcessCtx`；拷贝 / 改名走 `Environment`", 46),
+        ("skills/org_sync.rs", UserVolume, "`~/.pointer/skills`、`~/.pointer/plugins`、`{app_data}/org-skills`", "组织技能 / 插件同步", "同步在后台线程跑，要注入 `ProcessCtx`；拷贝 / 改名走 `Environment`；禁用删包（缓存 + 用户树）同属宿主下发目录", 48),
         ("skills/runtime_dirs.rs", UserVolume, "`~/.pointer/skills/{bucket}/…` 的暂存目录", "技能运行时目录暂存 / 恢复", "暂存与恢复改走 `Environment::rename` / `remove_dir_all`，根由会话 env 给", 9),
         ("skills/shared_link.rs", UserVolume, "`~/.pointer/skills` 下的共享桶符号链接", "共享桶符号链接", "`Environment` 还没有 symlink / read_link / symlink_metadata，要先补 API 再迁", 17),
         ("storage.rs", System, "`{app_data}`（+ 每用户标记 `{app_data}/users/{key}/home/.pointer/legacy_settings_migration.done`、旧版 `~/.pointer`）", "应用数据目录的推导与创建——`host::app_data()` 的实现来源；每用户旧数据迁移标记也落在这里", "", 57),
@@ -2377,9 +2376,11 @@ mod tests {
     /// 改数字。改之前先回答：这条访问为什么必须留在宿主？它写的是用户文件吗？
     #[test]
     fn user_volume_host_access_count_is_frozen() {
+        // 阶段 3 步 4：`memory/store.rs` 的 9 处迁完（目录由 `env.data_root()` 给、
+        // 读写走 `Environment`），条目删行，42 → 41。
         assert_eq!(
             user_volume_host_access_count(),
-            42,
+            41,
             "用户卷（UserVolume）宿主直连的条目数变了：新增请先确认写的是用户文件，\
              并把迁移说明写进 HOST_ACCESS_EXEMPTIONS；迁移走请删行。"
         );
@@ -2464,6 +2465,17 @@ mod tests {
     /// `org_sync` 的用户循环。别处拿 Bootstrap 等于把宿主视图当后台任务环境用，
     /// 卷不在宿主上时就是写到空处。
     const BOOTSTRAP_CALLERS: &[(&str, &str)] = &[];
+
+    /// `EnvUse::Volume` 的调用点白名单：(模块路径, 为什么必须在这里落盘)。
+    ///
+    /// `Volume` 拿到的是宿主上的用户两棵树，和 `Bootstrap` 实现相同，但理由不同：
+    /// **必须在容器之前落盘**。新会话的第一条消息就带附件时容器还没建，文件必须先写进
+    /// 用户卷（容器建好后 `/data` 就是这份卷的挂载源）。登记在这里的每一处都要说清
+    /// 「为什么不能等容器」；别处拿 Volume 等于绕开容器直接写宿主。
+    const VOLUME_CALLERS: &[(&str, &str)] = &[(
+        "media/store.rs",
+        "上传附件 / 生成媒体 / 语音产物的落盘：新会话第一条消息带附件时容器还没建，文件必须先写进用户卷",
+    )];
 
     /// 递归收集 `src/` 里出现某个符号的行，**只跳过 `env/`**。
     ///
@@ -2634,6 +2646,51 @@ mod tests {
             problems.is_empty(),
             "EnvUse::Bootstrap 调用点门禁不通过：\n{}",
             problems.join("\n")
+        );
+    }
+
+    /// 架构守卫：`EnvUse::Volume` 的调用点必须在白名单里。
+    ///
+    /// `Volume` 与 `Bootstrap` 拿到的是同一个宿主视图，但理由不同：**必须在容器之前
+    /// 落盘**（上传附件 / 生成媒体）。多一处就是把「容器还没建」当借口绕开容器写宿主。
+    #[test]
+    fn volume_call_sites_are_whitelisted() {
+        const SYMBOL: &str = "EnvUse::Volume";
+        assert_symbol_exists_in_env(SYMBOL, &["env/session_env.rs"], 1);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut hits: Vec<(String, usize)> = Vec::new();
+        scan_symbol(&root, &root, SYMBOL, &mut hits);
+
+        let problems: Vec<String> = hits
+            .iter()
+            .filter(|(rel, _)| {
+                !VOLUME_CALLERS
+                    .iter()
+                    .any(|(module, _)| module_matches(module, rel))
+            })
+            .map(|(rel, line)| {
+                format!(
+                    "{rel}:{line} 用了 {SYMBOL}：Volume 只给「必须在容器之前落盘」的存储操作用\
+                     （上传附件、生成媒体）。后台任务用 EnvUse::Background；确实属于落盘的，\
+                     登记进 VOLUME_CALLERS 并写明为什么不能等容器"
+                )
+            })
+            .collect();
+        assert!(
+            problems.is_empty(),
+            "EnvUse::Volume 调用点门禁不通过：\n{}",
+            problems.join("\n")
+        );
+
+        let missing: Vec<&str> = VOLUME_CALLERS
+            .iter()
+            .filter(|(_, reason)| reason.trim().is_empty())
+            .map(|(module, _)| *module)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "这些 Volume 白名单条目没写「为什么不能等容器」：{missing:?}"
         );
     }
 
@@ -2835,7 +2892,6 @@ mod tests {
                 "agents/prompt_profile.rs",
                 "进程启动时读提示词文件，不进入会话环境",
             ),
-            ("memory/store.rs", "用户树上的记忆文件，不进入会话环境"),
             (
                 "plugins/hooks.rs",
                 "用户树里的插件 hooks 清单（`{home}/.pointer/plugins`），不进入会话环境",

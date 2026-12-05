@@ -14,11 +14,14 @@ use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// 镜像里两个真实存在的条目：`chromium`（浏览器）与 `xterm`。
-const LIST_OUTPUT: &str = "chromium\tChromium\tchromium %U\nxterm\tXTerm\txterm\n";
+/// 镜像里两个真实存在的条目：`google-chrome`（声明 `StartupWMClass=google-chrome`，
+/// `Exec` 指向 `/usr/bin/chromium`）与 `xterm`（声明 `StartupWMClass=XTerm`）。
+const LIST_OUTPUT: &str =
+    "google-chrome\tGoogle Chrome\t/usr/bin/chromium %U\tgoogle-chrome\nxterm\tXTerm\txterm\tXTerm\n";
 
-/// `pid<TAB>comm<TAB>active<TAB>title`：Chromium 有一个可见窗口且是前台。
-const WINDOW_OUTPUT: &str = "75\tchromium\t1\tabout:blank - Chromium\n";
+/// `pid<TAB>comm<TAB>class<TAB>active<TAB>title`：Chromium 有一个可见窗口且是前台，
+/// 窗口类名是 `chromium`——和 `google-chrome` 条目的声明对不上。
+const WINDOW_OUTPUT: &str = "75\tchromium\tchromium\t1\tabout:blank - Chromium\n";
 
 /// 容器虚拟屏尺寸（`xdotool getdisplaygeometry`）。
 const DISPLAY_GEOMETRY: &str = "1280 800\n";

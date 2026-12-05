@@ -99,7 +99,7 @@ const ALLOWED: &[Allowance] = &[
     Allowance {
         file: "tools/app_access_container.rs",
         pattern: "crate::platform::",
-        reason: "只导入 platform::app_access 的数据类型（AppOpenOptions / AppOpenResult / ListedApp），不调用宿主 API",
+        reason: "只导入 platform::app_access 的数据类型（AppOpenOptions / AppOpenResult），不调用宿主 API",
     },
     Allowance {
         file: "state/mod.rs",

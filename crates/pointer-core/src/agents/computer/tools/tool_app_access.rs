@@ -63,16 +63,25 @@ impl AppAccessTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let options = ListAppsOptions { include_all };
-        let apps = match sandbox_env(env) {
-            Some(env) => super::app_access_container::list(&env, include_all)?,
-            None => {
-                require_desktop(env.as_ref())?;
-                app_access::list_apps(options)?
-            }
-        };
+        let goal = args["goal"].as_str().unwrap_or("").trim();
+
+        // 容器档位：清单分 Running / Launchable 两段，`launch_app` 的 `app` 取值
+        // 就写在输出里（Running 段的 `→ app="…"` / Launchable 段 `--` 后面那串）。
+        // 宿主档位的渲染（macOS bundle id / Windows 可执行名）一行不动。
+        if let Some(sandbox) = sandbox_env(env) {
+            let report = super::app_access_container::list_report(&sandbox, include_all)?;
+            info!(
+                "list_apps(container): running={} launchable={} include_all={include_all}",
+                report.running_count(),
+                report.launchable_count()
+            );
+            return Ok(report.render(goal));
+        }
+
+        require_desktop(env.as_ref())?;
+        let apps = app_access::list_apps(options)?;
         info!("list_apps: count={} include_all={include_all}", apps.len());
 
-        let goal = args["goal"].as_str().unwrap_or("").trim();
         let os = guest_os_lower(env.as_ref());
         let macos = os.contains("mac") || os.contains("darwin");
         let body = render_list(&apps, macos);
@@ -403,8 +412,8 @@ mod tests {
             .execute_launch_app(
                 &crate::env::session_env::env_for_conversation(cid).expect("容器环境"),
                 &serde_json::json!({
-                    "goal": "打开浏览器",
-                    "app": "chromium",
+                    "goal": "打开终端",
+                    "app": "xterm",
                     "_conversation_id": cid,
                 }),
             )
@@ -416,7 +425,7 @@ mod tests {
             "容器档位 launch_app 落到了宿主平台层"
         );
         assert!(!reply.contains("It is on display"), "{reply}");
-        assert!(reply.contains("Chromium"), "回复里要有启动的应用名: {reply}");
+        assert!(reply.contains("XTerm"), "回复里要有启动的应用名: {reply}");
         crate::env::session_env::release(cid);
     }
 
@@ -436,12 +445,24 @@ mod tests {
             .expect("容器档位 list_apps 必须返回");
 
         assert_eq!(host_platform_probes::count(), 0);
-        assert!(reply.contains("Chromium"), "{reply}");
-        assert!(reply.contains("XTerm"), "{reply}");
-        // 容器是 Linux 桌面：清单按 `Name -- id` 渲染，不是 macOS 的 `Name — bundle.id`。
         assert!(
-            reply.contains("Chromium -- chromium"),
-            "容器清单要按 Linux 格式渲染: {reply}"
+            reply.to_lowercase().contains("chromium"),
+            "Running 段要报出正在跑的 chromium 窗口: {reply}"
+        );
+        assert!(reply.contains("XTerm -- xterm"), "{reply}");
+        assert!(reply.contains("Google Chrome -- google-chrome"), "{reply}");
+        // 容器是 Linux 桌面：Launchable 段用 `Name -- id`，不是 macOS 的 `Name — bundle.id`。
+        assert!(
+            reply.contains("Launchable (pass the value after `--` to launch_app's `app`)"),
+            "段首要说清 app 参数取哪一列: {reply}"
+        );
+        assert!(
+            reply.contains("Unmatched window classes: chromium"),
+            "窗口类名对不上任何条目时必须显式说明，不能静默给空清单: {reply}"
+        );
+        assert!(
+            reply.contains("(Google Chrome declares \"google-chrome\")"),
+            "要说明是「有条目但声明对不上」，而不是「没有这个应用」: {reply}"
         );
         assert!(
             !reply.contains("Chromium — "),

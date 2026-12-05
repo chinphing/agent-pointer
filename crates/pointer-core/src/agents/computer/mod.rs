@@ -4,6 +4,8 @@ pub mod capture_debug;
 pub mod control;
 pub mod decision_tools;
 pub mod extension_hooks;
+#[cfg(test)]
+mod host_coupling_guard;
 pub mod input;
 pub mod locate;
 pub mod pipeline;

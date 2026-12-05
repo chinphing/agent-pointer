@@ -483,14 +483,18 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
         let doc = include_str!("prompts/clipboard.md").trim().to_string();
         let cb_handlers: &[(&str, &str)] =
             &[("clipboard_read", "read"), ("clipboard_write", "write")];
+        let cb_state = state.clone();
 
         for (name, method) in cb_handlers {
             let prompt = doc.clone();
             let tool_name = name.to_string();
             let method = method.to_string();
+            let handler_state = cb_state.clone();
 
             let handler: ToolHandler = Arc::new(move |_ctx, args| {
-                let tool = tool_clipboard::ClipboardTool::new();
+                // 剪贴板按会话取后端（容器 xclip / 宿主 platform::clipboard），
+                // 工具层不再自己判档位。
+                let tool = tool_clipboard::ClipboardTool::new(handler_state.clone());
                 tool.execute(&method, &args)
             });
 
@@ -609,7 +613,12 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                 "low",
                 false,
                 use_screen_doc,
-                Arc::new(|_ctx, args| tool_use_screen::UseScreenTool::new().execute(&args)),
+                {
+                    let use_screen_state = state.clone();
+                    Arc::new(move |_ctx, args| {
+                        tool_use_screen::UseScreenTool::new().execute(&use_screen_state, &args)
+                    })
+                },
             )
             .with_schema(use_screen_schema)
             .with_description(use_screen_description)

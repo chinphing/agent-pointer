@@ -2,14 +2,18 @@
 
 use super::args_util::require_non_empty_str;
 use crate::agents::computer::control::ComputerControl;
+use crate::agents::computer::ComputerState;
 use anyhow::{anyhow, Result};
 use log::{info, warn};
 use serde_json::Value;
+use std::sync::Arc;
 
 const CLIPBOARD_MAX_RETURN_CHARS: usize = 100_000;
 
 /// Clipboard tool: `read` / `write` (XML: **`clipboard.read`**, **`clipboard.write`**).
-pub struct ClipboardTool;
+pub struct ClipboardTool {
+    state: Arc<ComputerState>,
+}
 
 /// The reply `clipboard_write` sends back to the model.
 ///
@@ -27,25 +31,21 @@ fn write_reply(text: &str) -> String {
 }
 
 /// 容器会话的剪贴板是容器内的 X 选择区，和宿主 Mac 的粘贴板是两套东西。
-/// 走到宿主上读，读出来的是用户在 Mac 上复制的内容，写也只是写到 Mac。
 ///
-/// 返回 `Ok(None)` 才表示可以走宿主剪贴板；会话运行在无桌面的沙箱档位时直接报错，
-/// 不能把沙箱会话的剪贴板请求落到宿主（读出的会是 Mac 上用户复制的内容）。
-fn sandbox_control(args: &Value) -> Result<Option<std::sync::Arc<dyn ComputerControl>>> {
-    let id = args
-        .get("_conversation_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if let Some(control) = crate::agents::computer::control::sandbox_desktop_for(id) {
-        return Ok(Some(control));
-    }
-    crate::env::ensure_host_execution_allowed(id, "剪贴板操作")?;
-    Ok(None)
-}
-
+/// 所以这里**只有一条路**：按会话取 `Control`。容器会话拿到 `SandboxControl`
+/// （xclip），宿主会话拿到 `LocalControl`（`platform::clipboard`）；headless 等
+/// 没有桌面的沙箱档位直接报错——不回落宿主，读出的会是 Mac 上用户复制的内容。
 impl ClipboardTool {
-    pub fn new() -> Self {
-        Self
+    pub fn new(state: Arc<ComputerState>) -> Self {
+        Self { state }
+    }
+
+    fn control(&self, args: &Value) -> Result<Arc<dyn ComputerControl>> {
+        let id = args
+            .get("_conversation_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        crate::agents::computer::control::control_for_conversation(&self.state.control, id)
     }
 
     pub fn execute(&self, method: &str, args: &Value) -> Result<String> {
@@ -62,10 +62,7 @@ impl ClipboardTool {
 
     fn read_clipboard(&self, args: &Value) -> Result<String> {
         let goal = args["goal"].as_str().unwrap_or("").trim();
-        let text = match sandbox_control(args)? {
-            Some(control) => control.get_clipboard_text()?.unwrap_or_default(),
-            None => clipboard_read_text()?,
-        };
+        let text = self.control(args)?.get_clipboard_text()?.unwrap_or_default();
         let (body, truncated) = truncate_clipboard_reply(&text);
         let note = if truncated {
             " (truncated in reply)"
@@ -94,10 +91,7 @@ impl ClipboardTool {
             .get("text")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("Missing 'text' in tool_args for write_clipboard"))?;
-        match sandbox_control(args)? {
-            Some(control) => control.set_clipboard_text(text)?,
-            None => clipboard_write_text(text)?,
-        }
+        self.control(args)?.set_clipboard_text(text)?;
         info!(
             "clipboard write_clipboard: goal_len={} chars_written={}",
             goal.chars().count(),
@@ -105,18 +99,6 @@ impl ClipboardTool {
         );
         Ok(write_reply(text))
     }
-}
-
-/// Read the system clipboard as plain text.
-///
-/// Goes through [`crate::platform::clipboard`], which owns the main-thread dispatch.
-fn clipboard_read_text() -> Result<String> {
-    crate::platform::clipboard::read_text()
-}
-
-/// Write plain text to the system clipboard.
-fn clipboard_write_text(text: &str) -> Result<()> {
-    crate::platform::clipboard::write_text(text)
 }
 
 /// Host verify shortcut — skip Verify LLM when the outcome is unambiguous.
@@ -187,12 +169,6 @@ fn truncate_clipboard_reply(text: &str) -> (&str, bool) {
     (&text[..end], true)
 }
 
-impl Default for ClipboardTool {
-    fn default() -> Self {
-        Self
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,7 +203,7 @@ mod tests {
         .expect("resolve")
         .expect("容器环境");
 
-        let tool = ClipboardTool::new();
+        let tool = ClipboardTool::new(std::sync::Arc::new(ComputerState::default_for_test()));
         let text = "容器剪贴板 0700";
         tool.execute(
             "write",

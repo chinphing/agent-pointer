@@ -133,7 +133,11 @@ fn display_summary(current_id: &str, monitors: &[crate::models::ComputerMonitor]
     }
 }
 
-pub fn build_cur_screen_preamble(cap: &ScreenCaptureResult, pointer: Option<(i32, i32)>) -> String {
+pub fn build_cur_screen_preamble(
+    cap: &ScreenCaptureResult,
+    pointer: Option<(i32, i32)>,
+    monitors: &[crate::models::ComputerMonitor],
+) -> String {
     let cite = "Each screenshot below is preceded by its slot label on its own line. Do not invent UI from task text or prior turns. Do not write internal checklists, prompt block labels (`[Recent desktop tool calls]`, `[Current screen]`, `[Environment]`, …), or tool-call transcripts in assistant message text — those blocks are context addressed to you, not output for the user. When the user must see a reply (question, blockage, completion), write plain text in **content** in the same turn — reasoning alone is invisible to the user.";
     // 图上那个红十字星就是指针。不说清楚的话模型只能猜「这个标记是什么」，
     // 于是每次滚动都保守地要求重新定位 —— 明明指针已经在面板里。
@@ -159,10 +163,7 @@ pub fn build_cur_screen_preamble(cap: &ScreenCaptureResult, pointer: Option<(i32
         // measurement into "find the crosshair that isn't in this picture".
         None => String::new(),
     };
-    let displays = display_summary(
-        &cap.monitor_id,
-        &crate::agents::computer::vision::screen::list_monitors().unwrap_or_default(),
-    );
+    let displays = display_summary(&cap.monitor_id, monitors);
     format!(
         "{CUR_SCREEN_TAG} Labeled image this turn: {SLOT_SCREEN_CURRENT}. This screenshot is \
          {w}×{h} pixels — use these dimensions for the `bbox` conversion described in \
@@ -298,10 +299,17 @@ impl MessageLoopPromptsAfterHook for ComputerScreenInject {
                 if let Some(label) = ctx.computer_state.locked_goal_label(ctx.conversation_id) {
                     text.push_str(&format!("Locked goal: {label}\n\n"));
                 }
+                // 显示器清单按会话取：容器会话只有一块虚拟屏，宿主会话才有真显示器。
+                // 取不到（headless / 无权限）就让这一句留空，不拿宿主清单凑数。
+                let monitors = ctx
+                    .computer_state
+                    .desktop_monitors_for_conversation(ctx.conversation_id)
+                    .unwrap_or_default();
                 text.push_str(&build_cur_screen_preamble(
                     &cap,
                     ctx.computer_state
                         .last_capture_pointer_for_conversation(ctx.conversation_id),
+                    &monitors,
                 ));
                 if let Some(block) = ctx
                     .computer_state
@@ -395,6 +403,17 @@ mod tests {
     use super::*;
     use crate::agents::computer::ScreenCaptureResult;
     use crate::models::ChatMessage;
+
+    /// 默认没有显示器清单：前导只报「这是第几块屏」的编号部分。
+    ///
+    /// 真清单由会话的 `Control` 提供（容器一块虚拟屏 / 宿主真实显示器），
+    /// 这里给空切片就是「列不出来」的情形，也是旧测试的前提。
+    fn build_cur_screen_preamble(
+        cap: &ScreenCaptureResult,
+        pointer: Option<(i32, i32)>,
+    ) -> String {
+        super::build_cur_screen_preamble(cap, pointer, &[])
+    }
 
     fn monitor(
         id: &str,

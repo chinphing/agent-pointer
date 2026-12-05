@@ -154,6 +154,20 @@ impl ComputerControl for LocalControl {
     fn cursor_position(&self) -> Result<(i32, i32)> {
         self.exec().get_position()
     }
+
+    /// 宿主桌面：OS 报告的显示器列表。
+    fn monitors(&self) -> Result<Vec<crate::models::ComputerMonitor>> {
+        screen::list_monitors()
+    }
+
+    /// 宿主剪贴板。`platform::clipboard` 自带主线程调度，工具线程可以直接调。
+    fn set_clipboard_text(&self, text: &str) -> Result<()> {
+        crate::platform::clipboard::write_text(text)
+    }
+
+    fn get_clipboard_text(&self) -> Result<Option<String>> {
+        crate::platform::clipboard::read_text().map(Some)
+    }
 }
 
 #[cfg(test)]

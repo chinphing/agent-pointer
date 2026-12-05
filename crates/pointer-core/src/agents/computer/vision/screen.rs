@@ -19,6 +19,30 @@ use crate::models::ComputerMonitor;
 /// Wraps `xcap` monitor discovery so capture and tests share one entry point.
 pub struct MonitorSelector;
 
+/// 测试探针：宿主截图/显示器/光标入口被调用的次数。
+///
+/// 这个模块整体是**宿主** OS 层（xcap / CGEvent / osascript）。容器会话的桌面由
+/// 执行环境提供，任何一次走到这里都是把 Mac 当成容器桌面——用例用它钉住
+/// 「容器路径一次都没走进宿主截图」。
+#[cfg(test)]
+pub(crate) mod host_capture_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn record() {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn reset() {
+        CALLS.store(0, Ordering::SeqCst);
+    }
+
+    pub(crate) fn count() -> usize {
+        CALLS.load(Ordering::SeqCst)
+    }
+}
+
 impl MonitorSelector {
     /// Returns the [`Monitor`] handle and logical [`MonitorInfo`] for the display containing `(x, y)`.
     pub fn at_global_point(x: i32, y: i32) -> Result<(Monitor, MonitorInfo)> {
@@ -154,6 +178,8 @@ fn find_primary_monitor() -> Result<(Monitor, MonitorInfo)> {
 
 /// List all monitors for UI selection (显示器编号).
 pub fn list_monitors() -> Result<Vec<ComputerMonitor>> {
+    #[cfg(test)]
+    host_capture_probe::record();
     let monitors = Monitor::all().map_err(|e| anyhow!("list monitors: {}", e))?;
     let mut out: Vec<ComputerMonitor> = Vec::with_capacity(monitors.len());
     for m in monitors {
@@ -269,6 +295,8 @@ fn global_pointer_for_capture() -> Result<(i32, i32)> {
 /// rather than fail — a missing pointer costs the verify frame its marker, not
 /// the whole round.
 pub fn current_pointer() -> Result<(i32, i32)> {
+    #[cfg(test)]
+    host_capture_probe::record();
     cursor_position()
 }
 
@@ -277,6 +305,8 @@ pub fn current_pointer() -> Result<(i32, i32)> {
 /// `stored_id = None` follows the cursor. Legacy bounds ids match exactly or by `(left, top)` only.
 /// When the id is missing entirely, falls back to primary then cursor and returns a refreshed `xcap:{id}`.
 pub fn screenshot_for_selection(stored_id: Option<&str>) -> Result<MonitorCapturePlan> {
+    #[cfg(test)]
+    host_capture_probe::record();
     let global_pointer = global_pointer_for_capture()?;
 
     match stored_id {

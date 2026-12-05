@@ -216,6 +216,32 @@ impl ComputerControl for RemoteControl {
     fn cursor_position(&self) -> Result<(i32, i32)> {
         self.transport.cursor_position()
     }
+
+    /// 远程沙箱只有一块虚拟屏，编号固定 `0`。
+    fn monitors(&self) -> Result<Vec<crate::models::ComputerMonitor>> {
+        let (width, height) = self.transport.screen_size()?;
+        Ok(vec![crate::models::ComputerMonitor {
+            id: "0".to_string(),
+            left: 0,
+            top: 0,
+            width: width.max(1) as i32,
+            height: height.max(1) as i32,
+            is_primary: true,
+            work_area: None,
+        }])
+    }
+
+    /// 远程 VM 的剪贴板没有读回通道：`RemoteTransport` 只能执行脚本、取截图。
+    ///
+    /// 明确报「不支持」，**不**回落到宿主剪贴板——那会把用户 Mac 上复制的内容
+    /// 当成 VM 里的剪贴板交给模型。
+    fn set_clipboard_text(&self, _text: &str) -> Result<()> {
+        anyhow::bail!("远程桌面后端不支持写剪贴板（没有回读通道）；请在 VM 内用键盘输入")
+    }
+
+    fn get_clipboard_text(&self) -> Result<Option<String>> {
+        anyhow::bail!("远程桌面后端不支持读剪贴板（没有回读通道）")
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +287,26 @@ mod tests {
         let (c, s) = control();
         c.move_to(10, 20).unwrap();
         assert_eq!(only_script(&s), "pyautogui.moveTo(10, 20)");
+    }
+
+    /// 远程 VM 只有一块屏；编号固定，尺寸来自 transport。
+    #[test]
+    fn monitors_report_the_single_vm_display() {
+        let (c, _) = control();
+        let monitors = c.monitors().unwrap();
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].id, "0");
+        assert_eq!((monitors[0].width, monitors[0].height), (1920, 1080));
+        assert!(monitors[0].is_primary);
+    }
+
+    /// 没有回读通道的剪贴板必须报「不支持」，不能悄悄落到宿主剪贴板。
+    #[test]
+    fn clipboard_is_unsupported_not_hosted() {
+        let (c, s) = control();
+        assert!(c.set_clipboard_text("x").is_err());
+        assert!(c.get_clipboard_text().is_err());
+        assert!(s.lock().unwrap().is_empty(), "剪贴板不该发脚本到 VM");
     }
 
     #[test]

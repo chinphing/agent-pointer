@@ -3320,6 +3320,10 @@ mod tests {
                 "桌面截屏是宿主能力，不进入会话环境",
             ),
             (
+                "agents/computer/host_coupling_guard.rs",
+                "只读本仓库源码做架构扫描，不进入会话环境",
+            ),
+            (
                 "agents/prompt_profile.rs",
                 "进程启动时读提示词文件，不进入会话环境",
             ),

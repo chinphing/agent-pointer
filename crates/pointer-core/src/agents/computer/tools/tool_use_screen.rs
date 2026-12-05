@@ -8,7 +8,7 @@
 //! 的采集显示器改成这里解析出来的那块，下一帧 `[CUR_SCREEN]` 就是它。
 
 use super::args_util::{display_id_from_args, require_non_empty_str};
-use crate::agents::computer::vision::screen;
+use crate::agents::computer::ComputerState;
 use anyhow::Result;
 use serde_json::Value;
 
@@ -19,7 +19,7 @@ impl UseScreenTool {
         Self
     }
 
-    pub fn execute(&self, args: &Value) -> Result<String> {
+    pub fn execute(&self, state: &ComputerState, args: &Value) -> Result<String> {
         require_non_empty_str(args, "goal")?;
         let goal = args["goal"].as_str().unwrap_or("").trim();
 
@@ -46,8 +46,11 @@ impl UseScreenTool {
         // 重新解析一遍既慢，又可能因为窗口刚移动而和刚才那块屏不一致。
         //
         // 参数名统一是 `display`（模型可见层）；代码里的 `monitor` 是 xcap 的
-        // 类型名，两者不混用。值可能是字符串 `"3"` 或数字 `3`，两种都收。
-        let monitors = screen::list_monitors()?;
+        // 类型名，两者不混用。
+        //
+        // 清单按会话取（`Control::monitors()`）：宿主会话是宿主显示器，容器会话
+        // 在上一段就返回了。直接问 `vision::screen` 等于问宿主。
+        let monitors = state.desktop_monitors_for_conversation(cid)?;
         // 任何一条失败路径都带上真实编号：模型据此自我纠正，不必再问一轮。
         let known = monitors
             .iter()
@@ -166,7 +169,10 @@ mod tests {
         .expect("容器环境");
 
         let reply = UseScreenTool::new()
-            .execute(&json!({"goal": "切到主屏", "_conversation_id": "it-usescreen"}))
+            .execute(
+                &ComputerState::default_for_test(),
+                &json!({"goal": "切到主屏", "_conversation_id": "it-usescreen"}),
+            )
             .expect("use_screen");
         assert!(
             reply.contains("container:desktop"),
@@ -186,7 +192,9 @@ mod tests {
     /// `goal` 是必填：没有目标就没法判断该切哪块屏。
     #[test]
     fn requires_goal() {
-        let err = UseScreenTool::new().execute(&json!({})).unwrap_err();
+        let err = UseScreenTool::new()
+            .execute(&ComputerState::default_for_test(), &json!({}))
+            .unwrap_err();
         assert!(err.to_string().contains("goal"), "旧字段名也要出现在报错里");
     }
 
@@ -200,11 +208,14 @@ mod tests {
         super::super::tool_app_access::host_platform_probes::reset();
 
         let reply = UseScreenTool::new()
-            .execute(&json!({
-                "goal": "切到主屏",
-                "display": "3",
-                "_conversation_id": cid,
-            }))
+            .execute(
+                &ComputerState::default_for_test(),
+                &json!({
+                    "goal": "切到主屏",
+                    "display": "3",
+                    "_conversation_id": cid,
+                }),
+            )
             .expect("容器档位 use_screen 必须返回");
 
         assert_eq!(

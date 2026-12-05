@@ -546,7 +546,7 @@ impl ComputerState {
                     conversation_id,
                     &jpeg,
                     screen::MonitorInfo::new(0, 0, width as i32, height as i32),
-                    "container:desktop",
+                    crate::agents::computer::control::sandbox::CONTAINER_DISPLAY_ID,
                     (width, height),
                     pointer,
                     None,
@@ -628,6 +628,30 @@ impl ComputerState {
         let session = self.get_or_create_session(conversation_id);
         let s = session.lock().unwrap();
         s.last_capture_pointer
+    }
+
+    /// 这个会话的桌面有几块屏、编号是什么。
+    ///
+    /// **唯一的取法**：`[CUR_SCREEN]` 前导、`use_screen` 都从这里拿，不许直接问
+    /// `xcap`。容器会话返回容器自己的那一块虚拟屏，宿主会话返回宿主的显示器。
+    pub fn desktop_monitors_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<Vec<crate::models::ComputerMonitor>> {
+        crate::agents::computer::control::control_for_conversation(&self.control, conversation_id)?
+            .monitors()
+    }
+
+    /// 这个会话的桌面指针位置（容器内光标 / 宿主光标）。
+    ///
+    /// verify 帧上的十字标记、`[CUR_SCREEN]` 文案里的坐标都取自这里；直接读宿主
+    /// 光标会在容器截图上画出一个属于另一台机器的位置。
+    ///
+    /// 读不到就是 `None`（文案里不提十字星，也不编坐标），不回落宿主。
+    pub fn desktop_pointer_for_conversation(&self, conversation_id: &str) -> Option<(i32, i32)> {
+        crate::agents::computer::control::control_for_conversation(&self.control, conversation_id)
+            .ok()
+            .and_then(|control| control.cursor_position().ok())
     }
 
     /// Get a reference to the vision state for a specific conversation.
@@ -924,6 +948,45 @@ mod tests {
 
     fn make_state() -> ComputerState {
         ComputerState::default_for_test()
+    }
+
+    /// 容器会话的桌面事实必须来自容器，一次都不许走进宿主截图层。
+    ///
+    /// `vision::screen` 整体是宿主 OS 层（xcap 枚举 / CGEvent 光标 / osascript），
+    /// 容器会话走到那里就是把 Mac 当成容器桌面：显示器编号、十字星位置、截图内容
+    /// 全部错位。探针把「有没有走进去」变成可断言的事实。
+    #[cfg(feature = "computer")]
+    #[test]
+    fn container_session_never_touches_host_capture() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let cid = "conv-container-desktop-facts";
+        crate::agents::computer::tools::test_env::ContainerTestEnv::bind(cid);
+
+        let state = make_state();
+        crate::agents::computer::vision::screen::host_capture_probe::reset();
+
+        let monitors = state
+            .desktop_monitors_for_conversation(cid)
+            .expect("容器会话必须有显示器列表");
+        let pointer = state.desktop_pointer_for_conversation(cid);
+
+        let host_calls = crate::agents::computer::vision::screen::host_capture_probe::count();
+        crate::env::session_env::release(cid);
+
+        assert_eq!(
+            host_calls, 0,
+            "容器会话问了宿主截图/显示器/光标层：宿主与容器的事实混在一起了"
+        );
+        assert_eq!(monitors.len(), 1, "容器只有一块虚拟屏");
+        assert_eq!(
+            monitors[0].id,
+            crate::agents::computer::control::sandbox::CONTAINER_DISPLAY_ID
+        );
+        assert_eq!(
+            pointer,
+            Some((412, 233)),
+            "十字标记必须画在容器内光标位置"
+        );
     }
 
     /// 校验被跳过时，上一轮的结论不能留在槽位里被盖到本轮卡片上。

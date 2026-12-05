@@ -32,6 +32,12 @@ pub struct SandboxControl {
 /// （后台守护进程握着管道、X 无响应）。触发时按错误上报，不静默当成成功。
 const DESKTOP_OP_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// 容器（执行环境自带）桌面的虚拟屏编号。
+///
+/// 只有一块屏，编号是采集侧写死的；`[CUR_SCREEN]` 前导、`use_screen` 都按它
+/// 比对，所以只能有一个定义处。
+pub const CONTAINER_DISPLAY_ID: &str = "container:desktop";
+
 impl SandboxControl {
     pub fn new(env: Arc<dyn Environment>) -> Self {
         Self {
@@ -354,6 +360,23 @@ impl ComputerControl for SandboxControl {
             _ => bail!("getmouselocation 输出无法解析: {text}"),
         }
     }
+
+    /// 容器桌面只有一块虚拟屏：编号固定，尺寸取自 X screen 本身。
+    ///
+    /// 绝不能去枚举宿主显示器 —— 列出来的是 Mac 的屏，模型会照着一个不存在的
+    /// 编号要求换屏，下一帧还是容器桌面。
+    fn monitors(&self) -> Result<Vec<crate::models::ComputerMonitor>> {
+        let (width, height) = self.screen_size()?;
+        Ok(vec![crate::models::ComputerMonitor {
+            id: CONTAINER_DISPLAY_ID.to_string(),
+            left: 0,
+            top: 0,
+            width: width.max(1) as i32,
+            height: height.max(1) as i32,
+            is_primary: true,
+            work_area: None,
+        }])
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +391,39 @@ mod tests {
         assert_eq!(SandboxControl::keysym("esc").unwrap(), "Escape");
         assert_eq!(SandboxControl::keysym("a").unwrap(), "a");
         assert!(SandboxControl::keysym("nosuchkey").is_err());
+    }
+
+    fn container_control() -> SandboxControl {
+        let env: Arc<dyn Environment> =
+            Arc::new(crate::agents::computer::tools::test_env::ContainerTestEnv::new());
+        SandboxControl::new(env)
+    }
+
+    /// 容器后端只报一块虚拟屏：编号固定，尺寸来自容器自己的 X screen。
+    ///
+    /// 这是 `[CUR_SCREEN]` 前导的显示器清单来源 —— 它要是去枚举宿主，模型看到
+    /// 的就是 Mac 的屏号。
+    #[test]
+    fn monitors_report_the_single_container_display() {
+        let control = container_control();
+        let monitors = control.monitors().expect("容器显示器列表");
+        assert_eq!(monitors.len(), 1, "容器只有一块虚拟屏");
+        assert_eq!(monitors[0].id, CONTAINER_DISPLAY_ID);
+        assert_eq!(
+            (monitors[0].width, monitors[0].height),
+            (1280, 800),
+            "尺寸必须来自容器的 getdisplaygeometry"
+        );
+        assert!(monitors[0].is_primary);
+        assert_eq!((monitors[0].left, monitors[0].top), (0, 0));
+    }
+
+    /// 容器光标来自容器内的 `xdotool getmouselocation`，不是宿主光标。
+    /// verify 帧上的十字标记就画在这里。
+    #[test]
+    fn cursor_position_reads_the_container_pointer() {
+        let control = container_control();
+        assert_eq!(control.cursor_position().unwrap(), (412, 233));
     }
 
     /// 装一个**会 fork 守护进程**的假 `xclip`，复刻真 xclip 0.13 的行为：

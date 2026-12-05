@@ -43,6 +43,15 @@ pub fn ensure_primary_monitor_when_auto(
     {
         return Ok(());
     }
+    // 桌面由执行环境提供时只有一块虚拟屏，采集编号由 `capture_screen` 固定，
+    // 「选主屏」没有意义；宿主 `xcap` 枚举还会在没有显示服务器的服务端上失败。
+    if crate::agents::computer::control::sandbox_env_for(conversation_id).is_some() {
+        log::info!(
+            "computer_monitor_pick: container desktop has a single display, auto-switch skipped \
+             conversation_id={conversation_id}"
+        );
+        return Ok(());
+    }
     let id = screen::primary_monitor_id()?;
     state
         .computer_state

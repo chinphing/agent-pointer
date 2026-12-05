@@ -20,6 +20,12 @@ const LIST_OUTPUT: &str = "chromium\tChromium\tchromium %U\nxterm\tXTerm\txterm\
 /// `pid<TAB>comm<TAB>active<TAB>title`：Chromium 有一个可见窗口且是前台。
 const WINDOW_OUTPUT: &str = "75\tchromium\t1\tabout:blank - Chromium\n";
 
+/// 容器虚拟屏尺寸（`xdotool getdisplaygeometry`）。
+const DISPLAY_GEOMETRY: &str = "1280 800\n";
+
+/// 容器内指针位置（`xdotool getmouselocation --shell`）。
+const MOUSE_LOCATION: &str = "X=412\nY=233\nSCREEN=0\nWINDOW=0\n";
+
 pub(crate) struct ContainerTestEnv {
     inner: Arc<dyn Environment>,
     map: PathMap,
@@ -92,13 +98,23 @@ impl Environment for ContainerTestEnv {
         &self.map
     }
 
-    /// 只认容器里那三条脚本：清单、窗口枚举、`setsid` 启动。
+    /// 只认容器里那几条脚本：清单、窗口枚举、`setsid` 启动，以及 `SandboxControl`
+    /// 的观察类调用（`xdotool getdisplaygeometry` / `getmouselocation`）。
+    ///
+    /// 按整条 argv 匹配而不是最后一段：`getmouselocation --shell` 的最后一段是
+    /// `--shell`，只看最后一段会漏。
     fn exec(&self, argv: &[String], _opts: ExecOptions) -> Result<ExecOutput> {
-        let script = argv.last().map(String::as_str).unwrap_or("");
-        if script.contains(".desktop") {
+        let cmdline = argv.join(" ");
+        if cmdline.contains("getdisplaygeometry") {
+            return Ok(Self::ok(DISPLAY_GEOMETRY));
+        }
+        if cmdline.contains("getmouselocation") {
+            return Ok(Self::ok(MOUSE_LOCATION));
+        }
+        if cmdline.contains(".desktop") {
             return Ok(Self::ok(LIST_OUTPUT));
         }
-        if script.contains("xdotool") {
+        if cmdline.contains("xdotool") {
             return Ok(Self::ok(WINDOW_OUTPUT));
         }
         Ok(Self::ok(""))

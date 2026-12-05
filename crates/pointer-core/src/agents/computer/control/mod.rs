@@ -145,16 +145,29 @@ pub trait ComputerControl: Send + Sync {
     /// Pointer position in logical screen pixels (diagnostics only).
     fn cursor_position(&self) -> Result<(i32, i32)>;
 
+    /// 这个桌面有几块屏、各自编号是什么。
+    ///
+    /// 必须是**这个后端自己的**显示器列表：容器后端只有一块虚拟屏，宿主的
+    /// `xcap` 枚举出来的是 Mac 的屏。调用点（`[CUR_SCREEN]` 前导、`use_screen`）
+    /// 只允许从这里取，不许直接问 OS。
+    ///
+    /// 没有默认实现：新增后端时编译器会强制回答「你的桌面有几块屏」，
+    /// 而不是让它静默继承一个宿主的答案。
+    fn monitors(&self) -> Result<Vec<crate::models::ComputerMonitor>>;
+
     /// 写系统剪贴板。容器后端覆盖成容器内的 X 剪贴板——
     /// 宿主剪贴板和容器剪贴板是两个世界，写错了粘贴出来就是空。
-    fn set_clipboard_text(&self, text: &str) -> Result<()> {
-        crate::platform::clipboard::write_text(text)
-    }
+    ///
+    /// **没有默认实现**：默认写成宿主剪贴板等于「忘了覆盖 = 静默写用户的
+    /// Mac」，而容器里粘贴出来是空内容，症状离原因很远。未实现的后端必须
+    /// 明确报错。
+    fn set_clipboard_text(&self, text: &str) -> Result<()>;
 
     /// 读系统剪贴板（用于粘贴后恢复原内容）。
-    fn get_clipboard_text(&self) -> Result<Option<String>> {
-        Ok(crate::platform::clipboard::read_text().ok())
-    }
+    ///
+    /// 同 [`set_clipboard_text`](Self::set_clipboard_text)：没有默认实现，
+    /// 未实现的后端报错而不是读宿主剪贴板。
+    fn get_clipboard_text(&self) -> Result<Option<String>>;
 }
 
 #[cfg(test)]
@@ -244,6 +257,15 @@ mod tests {
         }
         fn cursor_position(&self) -> Result<(i32, i32)> {
             Ok((0, 0))
+        }
+        fn monitors(&self) -> Result<Vec<crate::models::ComputerMonitor>> {
+            Ok(Vec::new())
+        }
+        fn set_clipboard_text(&self, _text: &str) -> Result<()> {
+            Ok(())
+        }
+        fn get_clipboard_text(&self) -> Result<Option<String>> {
+            Ok(None)
         }
     }
 

@@ -131,7 +131,10 @@ pub async fn run_verify_phase(
     // Read the pointer once, right after the after-frame capture: it sits on the
     // click point, and both frames then show the same spot. A pointer that moved
     // later (user interference) is not something this marker can fix anyway.
-    let current_pointer = crate::agents::computer::vision::screen::current_pointer().ok();
+    //
+    // 指针必须按会话取：容器会话的帧来自容器桌面，宿主光标坐标画上去只是
+    // 在别人的桌面上画了个十字。
+    let current_pointer = computer_state.desktop_pointer_for_conversation(conversation_id);
     let family = batch_family(targets);
     let op_text = batch_operation_text(targets);
     // Debug/card label. A batch has no single tool name, so name it by size.

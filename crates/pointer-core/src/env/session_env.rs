@@ -343,7 +343,11 @@ pub fn user_host_view_env_for(
     if uid.is_empty() && conv.is_empty() {
         anyhow::bail!("无法确定用户（空用户 id 且无会话 id）的数据卷宿主视图");
     }
-    let layout = crate::user_data_paths::ensure_user_layout(uid, conv)?;
+    let layout = crate::user_data_paths::ensure_user_layout(
+        uid,
+        conv,
+        crate::env::host_view_skill_bucket_mode(),
+    )?;
     let workspace = layout.data.join("workspaces");
     std::fs::create_dir_all(&workspace)
         .with_context(|| format!("create workspace {}", workspace.display()))?;
@@ -1067,10 +1071,20 @@ fn materialize_env(
     let session = match resolved {
         Some(env) => SessionEnv::wrap(session_user_id, conversation_id, env)?,
         None => {
-            let layout =
-                crate::user_data_paths::ensure_user_layout(session_user_id, conversation_id)?;
+            let buckets = crate::env::host_view_skill_bucket_mode();
+            let layout = crate::user_data_paths::ensure_user_layout(
+                session_user_id,
+                conversation_id,
+                buckets,
+            )?;
             let workspace = local_workspace(&layout, fallback)?;
-            SessionEnv::open_local_layout(session_user_id, conversation_id, &layout, &workspace)?
+            SessionEnv::open_local_layout(
+                session_user_id,
+                conversation_id,
+                &layout,
+                &workspace,
+                buckets,
+            )?
         }
     };
     remember_local(conversation_id, session.clone());
@@ -1631,7 +1645,12 @@ fn docker_spec_for(
     tier: Tier,
 ) -> Result<crate::env::docker::DockerSpec> {
     let users_root = users_root_for_cfg(cfg)?;
-    crate::user_data_paths::ensure_user_layout_at(&users_root, session_user_id, conversation_id)?;
+    crate::user_data_paths::ensure_user_layout_at(
+        &users_root,
+        session_user_id,
+        conversation_id,
+        crate::env::SkillBucketMode::MountPoint,
+    )?;
     // Before the container mounts home, copy org cache into this user's tree.
     materialize_org_packages_best_effort(session_user_id);
     let overlays_writable =
@@ -1900,7 +1919,12 @@ fn acquire_remote(
         Some(dir) => crate::user_data_paths::users_root_under(dir),
         None => crate::user_data_paths::users_root()?,
     };
-    crate::user_data_paths::ensure_user_layout_at(&users_root, session_user_id, conversation_id)?;
+    crate::user_data_paths::ensure_user_layout_at(
+        &users_root,
+        session_user_id,
+        conversation_id,
+        crate::env::SkillBucketMode::MountPoint,
+    )?;
     materialize_org_packages_best_effort(session_user_id);
     let overlays_writable =
         crate::env::mounts::skill_overlays_writable_for(session_user_id);

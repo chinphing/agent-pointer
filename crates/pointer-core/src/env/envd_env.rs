@@ -739,6 +739,27 @@ impl Environment for EnvdEnv {
         self.files.write_file(path, data)
     }
 
+    /// 写 + `sync`：envd 的写接口只把字节交给容器里的页缓存，`sync` 才落到磁盘。
+    ///
+    /// 用不带参数的 `sync`（coreutils 必备命令），不赌 `sync -f` 的版本支持。
+    fn write_file_sync(&self, path: &Path, data: &[u8]) -> Result<()> {
+        self.write_file(path, data)?;
+        super::run_blocking(|| {
+            let out = self.exec(
+                &["/bin/sh".to_string(), "-c".to_string(), "sync".to_string()],
+                ExecOptions::new().with_cwd("/"),
+            )?;
+            if !out.success() {
+                anyhow::bail!(
+                    "sync 失败（写入未落盘）{}: {}",
+                    path.display(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok(())
+        })
+    }
+
     /// 原子创建：容器里没有 `O_EXCL` 的文件 API（envd 的写接口是整文件覆盖），
     /// 所以落到 shell 的 noclobber——`set -C` 之后 `>` 以 `O_EXCL` 打开，
     /// 目标已存在时重定向直接失败，`cat` 根本不会跑，原文件一个字节都不动。

@@ -45,6 +45,9 @@ pub(crate) fn skip_test_without_sandbox(test_name: &str) -> bool {
 }
 pub use pathmap::{Mount, MountSpec, PathMap};
 pub use session::{SessionEnv, SessionScope};
+/// 共享技能桶在用户树里的形态（软链 / 容器挂载点）。定义在 `user_data_paths`，
+/// 环境层在这里转出，调用方只认 [`host_view_skill_bucket_mode`] 这一个判据。
+pub use crate::user_data_paths::SkillBucketMode;
 
 use anyhow::{bail, Result};
 use std::cell::RefCell;
@@ -391,6 +394,24 @@ pub struct DesktopEndpoint {
     pub password: Option<String>,
 }
 
+/// 宿主侧用户树里共享技能桶（`skills/system`、`skills/org`）的形态。
+///
+/// **唯一**一处读 `server_config::sandbox_tier_configured()` 决定桶形态的地方：
+///
+/// - Local 档位：桶是指向 `{app_data}` 共享树的软链，字节共享、宿主侧看得见。
+/// - 沙箱档位（docker / remote / desktop）：桶是**容器挂载点**，宿主侧是空目录；
+///   内容由挂载 + `PathMap` 覆盖提供，不能靠宿主目录判「有没有落盘」。
+///
+/// 布局函数（`user_data_paths::ensure_user_layout`）自己不读全局配置，由调用方把
+/// 这个判据传进去；`env/tests::sandbox_tier_call_sites_are_whitelisted` 锁住调用点。
+pub fn host_view_skill_bucket_mode() -> SkillBucketMode {
+    if crate::server_config::sandbox_tier_configured() {
+        SkillBucketMode::MountPoint
+    } else {
+        SkillBucketMode::Symlink
+    }
+}
+
 pub trait Environment: Send + Sync {
     fn kind(&self) -> EnvKind;
 
@@ -416,6 +437,18 @@ pub trait Environment: Send + Sync {
     /// 确实只能靠能力位分支的（宿主 git、ripgrep 快路径、LSP）必须在
     /// `USES_HOST_FILESYSTEM_CALLERS` 里登记，由守卫用例锁住。
     fn uses_host_filesystem(&self) -> bool {
+        false
+    }
+
+    /// 共享技能桶（`skills/system`、`skills/org`）在**本视图**里是容器挂载点。
+    ///
+    /// 默认 false（Local 档位：桶是指向 `{app_data}` 共享树的软链，宿主侧看得见内容）。
+    /// 沙箱档位下的宿主视图覆写为 true：那两棵目录是容器挂载点，宿主侧是空目录，
+    /// 「桶里有没有某个包」必须按共享缓存 `{app_data}/org-skills` 判。
+    ///
+    /// 与 [`Environment::uses_host_filesystem`] 是两件事：这一位只说**共享桶的可见性**，
+    /// 不参与文件 IO 分支（IO 仍走 trait 方法）。
+    fn shared_skill_buckets_are_mount_points(&self) -> bool {
         false
     }
 
@@ -473,6 +506,15 @@ pub trait Environment: Send + Sync {
         self.read_file(path)
     }
     fn write_file(&self, path: &Path, data: &[u8]) -> Result<()>;
+
+    /// 写入并 fsync 到稳定存储。用于「写一次必须落地」的数据（用户记忆）。
+    ///
+    /// 与 [`Environment::write_file`] 的差别只在**耐久性**：`write_file` 只保证字节进了
+    /// 内核页缓存，断电 / 进程被 kill 后可能丢。真正落盘的实现（`LocalEnv` / `EnvdEnv`）
+    /// 必须覆写；默认实现只给没有「稳定存储」这一层的测试夹具。
+    fn write_file_sync(&self, path: &Path, data: &[u8]) -> Result<()> {
+        self.write_file(path, data)
+    }
 
     /// 目标不存在时创建并写入；已存在则失败（`O_EXCL` 语义）。
     ///
@@ -2525,6 +2567,22 @@ mod tests {
     /// 这条守卫的终态永远是空表。
     const USES_HOST_FILESYSTEM_CALLERS: &[(&str, &str)] = &[];
 
+    /// `sandbox_tier_configured()` 的调用点白名单：(模块路径, 为什么必须问档位)。
+    ///
+    /// 共享技能桶的形态（软链 / 容器挂载点）只由 [`super::host_view_skill_bucket_mode`]
+    /// 判一次，再由调用方把形态传进 `ensure_user_layout`。别处再直接读档位开关，
+    /// 就会长出第二套「桶形态」判断，UI 与布局迟早对不上。
+    const SANDBOX_TIER_CALLERS: &[(&str, &str)] = &[
+        (
+            "server_config.rs",
+            "定义处：`sandbox_tier_configured` 本身（档位开关的唯一解析）",
+        ),
+        (
+            "chat_service/session_inner.rs",
+            "guest 工作区路径判定：问的是「这个部署是不是沙箱」，与技能桶形态无关",
+        ),
+    ];
+
     /// `EnvUse::Bootstrap` 的调用点白名单：(模块路径, 用途说明)。
     ///
     /// Bootstrap 只给「建环境流程」用——技能物化发生在环境建好之前，先有鸡后有蛋。
@@ -2718,6 +2776,39 @@ mod tests {
         );
     }
 
+    /// 共享技能桶形态：Local 档位是软链（宿主看得见），沙箱档位的宿主视图是容器挂载点。
+    ///
+    /// 这一位决定「桶里有没有某个包」怎么判：挂载点在宿主侧是空目录，只能问共享缓存。
+    #[test]
+    fn shared_skill_bucket_mount_points_follow_the_deployment_tier() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let tmp = tempfile::tempdir().expect("temp");
+
+        let host = crate::env::LocalEnv::new(tmp.path());
+        assert!(
+            !host.shared_skill_buckets_are_mount_points(),
+            "整机宿主视图的桶就是共享树本身，不是挂载点"
+        );
+
+        std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "local");
+        let local = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path());
+        assert!(
+            !local.shared_skill_buckets_are_mount_points(),
+            "Local 档位：桶是指向 {{app_data}} 共享树的软链"
+        );
+        assert_eq!(host_view_skill_bucket_mode(), SkillBucketMode::Symlink);
+
+        std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "headless");
+        let sandbox = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path());
+        assert!(
+            sandbox.shared_skill_buckets_are_mount_points(),
+            "沙箱档位下的宿主视图：桶是容器挂载点，宿主侧看不见内容"
+        );
+        assert_eq!(host_view_skill_bucket_mode(), SkillBucketMode::MountPoint);
+
+        std::env::remove_var("POINTER_SERVER_ENVIRONMENT_PROVIDER");
+    }
+
     /// 架构守卫：`uses_host_filesystem()` 的调用点必须在白名单里（现在为空）。
     ///
     /// 调用方不该问「是不是宿主」，该调 IO 方法；能力位只给接口表达不了的事用。
@@ -2762,8 +2853,50 @@ mod tests {
         );
     }
 
-    /// 架构守卫：`EnvUse::Bootstrap` 的调用点必须在白名单里（现在为空）。
+    /// 架构守卫：`sandbox_tier_configured()` 的调用点必须在白名单里。
     ///
+    /// 共享技能桶形态只由 `host_view_skill_bucket_mode()` 判一次，`env/` 外不许再直接
+    /// 问档位开关——第二处判断就是第二套桶形态，布局与 UI 迟早对不上。
+    #[test]
+    fn sandbox_tier_call_sites_are_whitelisted() {
+        const SYMBOL: &str = "sandbox_tier_configured";
+        // 判据本体在 `env/mod.rs`（守卫扫 `src/` 时跳过 `env/`，这里单独确认它没被搬走）。
+        assert_symbol_exists_in_env(SYMBOL, &["env/mod.rs"], 1);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut hits: Vec<(String, usize)> = Vec::new();
+        scan_symbol(&root, &root, SYMBOL, &mut hits);
+
+        let problems: Vec<String> = hits
+            .iter()
+            .filter(|(rel, _)| {
+                !SANDBOX_TIER_CALLERS
+                    .iter()
+                    .any(|(module, _)| module_matches(module, rel))
+            })
+            .map(|(rel, line)| {
+                format!(
+                    "{rel}:{line} 读了档位开关：共享技能桶形态只由 \
+                     `env::host_view_skill_bucket_mode()` 判一次，把形态传给 \
+                     `ensure_user_layout`；别处再读档位，就是第二套桶形态"
+                )
+            })
+            .collect();
+        assert!(
+            problems.is_empty(),
+            "sandbox_tier_configured 调用点门禁不通过：\n{}",
+            problems.join("\n")
+        );
+
+        let missing: Vec<&str> = SANDBOX_TIER_CALLERS
+            .iter()
+            .filter(|(_, reason)| reason.trim().is_empty())
+            .map(|(module, _)| *module)
+            .collect();
+        assert!(missing.is_empty(), "白名单条目必须写理由：{missing:?}");
+    }
+
+    /// 架构守卫：`EnvUse::Bootstrap` 的调用点必须在白名单里（现在为空）。
     /// 后台任务用 `EnvUse::Background`（容器档位必须等容器）；Bootstrap 只给建环境期
     /// 的物化用，多一处就是把宿主视图当后台环境用。
     #[test]

@@ -112,6 +112,9 @@ impl<C: SandboxControl> Environment for EnvdBackedEnv<C> {
     fn write_file(&self, path: &Path, data: &[u8]) -> Result<()> {
         self.dataplane.write_file(path, data)
     }
+    fn write_file_sync(&self, path: &Path, data: &[u8]) -> Result<()> {
+        self.dataplane.write_file_sync(path, data)
+    }
     fn create_new(&self, path: &Path, data: &[u8]) -> Result<()> {
         self.dataplane.create_new(path, data)
     }

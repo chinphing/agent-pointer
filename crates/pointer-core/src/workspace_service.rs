@@ -217,7 +217,12 @@ pub fn resolve_create_project_workspace(
 
     let path = match resolved.tier {
         Tier::Local => {
-            let layout = crate::user_data_paths::ensure_user_layout(uid, "settings")?;
+            // Local 档位：桶是软链（沙箱档位的分支不会走到这里）。
+            let layout = crate::user_data_paths::ensure_user_layout(
+                uid,
+                "settings",
+                crate::env::SkillBucketMode::Symlink,
+            )?;
             layout
                 .data
                 .join("workspaces")

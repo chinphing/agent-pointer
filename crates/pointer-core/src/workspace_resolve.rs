@@ -161,8 +161,12 @@ pub fn map_host_skill_path_to_guest(session_user_id: &str, path: &str) -> Option
         }
     }
 
-    let layout =
-        crate::user_data_paths::ensure_user_layout(session_user_id, "skills-path-map").ok()?;
+    let layout = crate::user_data_paths::ensure_user_layout(
+        session_user_id,
+        "skills-path-map",
+        crate::env::host_view_skill_bucket_mode(),
+    )
+    .ok()?;
     let skills_home = layout.home.join(".pointer").join("skills");
     let root = host_env
         .canonicalize(&skills_home)
@@ -681,8 +685,12 @@ mod tests {
         let _guard = crate::storage::test_app_data_dir_lock();
         let temp = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
-        let layout =
-            crate::user_data_paths::ensure_user_layout("u-skill-map", "skills-path-map").unwrap();
+        let layout = crate::user_data_paths::ensure_user_layout(
+            "u-skill-map",
+            "skills-path-map",
+            crate::env::SkillBucketMode::Symlink,
+        )
+        .unwrap();
         let host_skill = layout
             .home
             .join(".pointer")

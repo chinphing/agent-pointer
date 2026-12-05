@@ -64,7 +64,10 @@ impl SessionEnv {
 
     /// 本地档位：创建用户目录并只看见这两棵树。
     pub fn open_local(session_user_id: &str, conversation_id: &str) -> Result<Self> {
-        let layout = crate::user_data_paths::ensure_user_layout(session_user_id, conversation_id)?;
+        // 桶形态问环境构造层（沙箱档位下设置页也走这条路：用户树是容器要挂载的那份）。
+        let buckets = crate::env::host_view_skill_bucket_mode();
+        let layout =
+            crate::user_data_paths::ensure_user_layout(session_user_id, conversation_id, buckets)?;
         // 物化发生在环境建好之前（先有鸡后有蛋）：只能用宿主上的用户两棵树，
         // 所以取 `EnvUse::Bootstrap`，并把这份视图显式交给物化链。
         match crate::env::session_env::user_env(
@@ -81,6 +84,7 @@ impl SessionEnv {
             conversation_id,
             &layout,
             &layout.data.join("workspaces"),
+            buckets,
         )
     }
 
@@ -89,15 +93,15 @@ impl SessionEnv {
         conversation_id: &str,
         layout: &crate::user_data_paths::UserLayout,
         workspace: &Path,
+        buckets: crate::env::SkillBucketMode,
     ) -> Result<Self> {
         if let Err(error) = std::fs::create_dir_all(workspace) {
             bail!("create workspace {}: {error}", workspace.display());
         }
-        let local = Arc::new(LocalEnv::for_user(
-            layout.home.clone(),
-            layout.data.clone(),
-            workspace,
-        ));
+        let local = Arc::new(
+            LocalEnv::for_user(layout.home.clone(), layout.data.clone(), workspace)
+                .with_shared_skill_buckets_as_mount_points(buckets.is_mount_point()),
+        );
         let scope = SessionScope {
             id: SessionScope::id_for(session_user_id, conversation_id)?,
             home_host: layout.home.clone(),

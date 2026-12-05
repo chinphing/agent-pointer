@@ -1316,7 +1316,11 @@ impl AppState {
         if uid.is_empty() {
             anyhow::bail!("请先登录后再管理技能与插件");
         }
-        let layout = crate::user_data_paths::ensure_user_layout(uid, "settings")?;
+        let layout = crate::user_data_paths::ensure_user_layout(
+            uid,
+            "settings",
+            crate::env::host_view_skill_bucket_mode(),
+        )?;
         // Bring control-plane caches into this user's home tree before discovery.
         // 物化写的是该用户树（容器要挂载的那份宿主目录）：取 `EnvUse::Bootstrap`
         // 并把这份视图交给物化链，别让它自己再要宿主视图。
@@ -1330,8 +1334,13 @@ impl AppState {
         }
         let workspace = layout.data.join("workspaces");
         // 目录由 `open_local_layout` 建（同一份 `workspace`），这里不再自己 `create_dir_all`。
-        let session =
-            crate::env::SessionEnv::open_local_layout(uid, "settings", &layout, &workspace)?;
+        let session = crate::env::SessionEnv::open_local_layout(
+            uid,
+            "settings",
+            &layout,
+            &workspace,
+            crate::env::host_view_skill_bucket_mode(),
+        )?;
         log::info!(
             "settings: bind user env scope={}",
             session.scope().id
@@ -1362,9 +1371,17 @@ impl AppState {
     pub fn skills_for_ui(&self, rescan: bool) -> anyhow::Result<Vec<crate::models::SkillDef>> {
         let (env, _user_env) = self.settings_user_env()?;
         let _ = rescan;
+        self.scan_skills_for_ui(env.as_ref())
+    }
+
+    /// 在**已绑定的**用户环境上重扫技能注册表（调用方负责持有环境守卫）。
+    fn scan_skills_for_ui(
+        &self,
+        env: &dyn crate::env::Environment,
+    ) -> anyhow::Result<Vec<crate::models::SkillDef>> {
         let skills_reg = self.skills();
         log::info!("skills: ui list after bind, running reload_meta");
-        skills_reg.reload_meta(Some(env.as_ref()))?;
+        skills_reg.reload_meta(Some(env))?;
         let mut skills = skills_reg.list();
         // Settings bind LocalEnv (host paths). In sandbox deployments expose guest
         // skill paths so "create project from skill" can pass container cwd checks.
@@ -1390,14 +1407,23 @@ impl AppState {
     ///
     /// 已下载的仍走 [`Self::skills_for_ui`]（注册表），这里只补「还没落到本机」的
     /// 那部分，让员工勾选后由设置保存路径触发按需下载。
+    ///
+    /// 「已落盘」的判据随视图变：共享桶是**容器挂载点**时，用户树里的
+    /// `skills/org` 在宿主侧是空目录，按它判会把已经下载的技能报成「未下载」，
+    /// 于是 UI 一直显示可下载、下载完也不消失。那种视图下按共享缓存
+    /// `{app_data}/org-skills` 里有没有这个包判。
     pub fn available_org_skills_for_ui(
         &self,
     ) -> anyhow::Result<Vec<crate::skills::org_sync::AvailableOrgSkill>> {
-        let present: std::collections::HashSet<String> = self
-            .skills_for_ui(false)?
+        let (env, _user_env) = self.settings_user_env()?;
+        let mut present: std::collections::HashSet<String> = self
+            .scan_skills_for_ui(env.as_ref())?
             .into_iter()
             .map(|skill| skill.id)
             .collect();
+        if env.shared_skill_buckets_are_mount_points() {
+            present.extend(crate::skills::org_sync::org_cache_skill_keys());
+        }
         let uid = self
             .active_platform_auth()
             .platform_user_id()
@@ -4693,6 +4719,52 @@ mod skills_ui_bind_tests {
             .available_org_skills_for_ui()
             .expect("available org skills list");
         assert!(listed.is_empty(), "expected empty, got {listed:?}");
+    }
+
+    /// 挂载点视图（Docker / remote）：`skills/org` 在宿主侧是空目录，
+    /// 「已下载」必须按共享缓存 `{app_data}/org-skills` 判。
+    ///
+    /// 否则下载完成的技能永远留在「可启用」清单里，UI 一直显示成未下载。
+    #[test]
+    fn available_org_skills_treats_shared_cache_as_downloaded_on_mount_points() {
+        let _guard = isolate_app_data_dir();
+        std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "headless");
+
+        // 控制面目录：一条技能 travel。
+        let cache = crate::skills::external::org_skills_cache_dir().expect("org cache");
+        std::fs::write(
+            cache.join(".org_catalog.json"),
+            r#"{"skills":[{"slug":"travel","name":"travel","version":"1.0.0","hash":"h1","url":"/x"}]}"#,
+        )
+        .expect("write catalog");
+        let package = cache.join("travel");
+        std::fs::create_dir_all(&package).expect("package dir");
+        std::fs::write(
+            package.join("SKILL.md"),
+            "---\nname: travel\ndescription: d\n---\n\nbody\n",
+        )
+        .expect("skill md");
+
+        let state = desktop_state("mount-point-skills-user");
+        let listed = state
+            .available_org_skills_for_ui()
+            .expect("available org skills list");
+        assert!(
+            !listed.iter().any(|item| item.slug == "travel"),
+            "共享缓存里已有包，不该再列成未下载: {listed:?}"
+        );
+
+        // 包没落盘 → 仍然是「可启用」。
+        std::fs::remove_dir_all(&package).expect("remove package");
+        let listed = state
+            .available_org_skills_for_ui()
+            .expect("available org skills list");
+        assert!(
+            listed.iter().any(|item| item.slug == "travel"),
+            "缓存里没有包时必须列出来: {listed:?}"
+        );
+
+        std::env::remove_var("POINTER_SERVER_ENVIRONMENT_PROVIDER");
     }
 
     #[test]

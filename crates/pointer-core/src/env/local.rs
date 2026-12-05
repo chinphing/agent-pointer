@@ -24,6 +24,8 @@ pub struct LocalEnv {
     data_root: PathBuf,
     path_map: PathMap,
     capabilities: Capabilities,
+    /// 本视图里 `skills/{system,org}` 是容器挂载点（沙箱档位下的宿主视图）。
+    shared_skill_buckets_are_mount_points: bool,
 }
 
 impl LocalEnv {
@@ -46,6 +48,7 @@ impl LocalEnv {
             data_root: PathBuf::new(),
             path_map: PathMap::identity(),
             capabilities: Capabilities::local(),
+            shared_skill_buckets_are_mount_points: false,
         }
     }
 
@@ -98,7 +101,21 @@ impl LocalEnv {
                 write_scope: super::WriteScope::User,
                 ..Capabilities::local()
             },
+            // 宿主侧用户树的桶形态由档位决定：沙箱档位下这两棵目录是容器挂载点。
+            // 判据只在这里（与 `ensure_user_layout` 的入参同源），构造方可以再覆写。
+            shared_skill_buckets_are_mount_points: super::host_view_skill_bucket_mode()
+                .is_mount_point(),
         }
+    }
+
+    /// 声明本视图里共享技能桶是容器挂载点。
+    ///
+    /// 建布局与建视图必须是**同一个**形态：`open_local_layout` 用它把
+    /// `ensure_user_layout` 收到的模式同步到视图上，避免宿主目录是挂载点、
+    /// 能力位却说「看得见」。
+    pub fn with_shared_skill_buckets_as_mount_points(mut self, yes: bool) -> Self {
+        self.shared_skill_buckets_are_mount_points = yes;
+        self
     }
 
     /// 覆盖能力集。测试与非 Host 权限档位（如「只允许工作区读写」）用它收口路径策略。
@@ -301,6 +318,10 @@ impl Environment for LocalEnv {
         true
     }
 
+    fn shared_skill_buckets_are_mount_points(&self) -> bool {
+        self.shared_skill_buckets_are_mount_points
+    }
+
     fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }
@@ -491,6 +512,43 @@ impl Environment for LocalEnv {
             }
         }
         std::fs::write(&path, data).with_context(|| format!("写入失败: {}", path.display()))
+    }
+
+    /// 写 + fsync：内容与目录项都要落到稳定存储，进程被 kill / 断电后还能读回。
+    ///
+    /// 目录项也要 sync：新文件先在页缓存里，父目录的元数据不落地，重启后文件可能
+    /// 整个消失（内容 sync 了也没用）。目录 sync 失败只告警——文件内容已经落地，
+    /// 这里不该把一次成功的写入变成失败。
+    fn write_file_sync(&self, path: &Path, data: &[u8]) -> Result<()> {
+        let path = self.visible(path)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("无法创建目录: {}", parent.display()))?;
+            }
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .with_context(|| format!("写入失败: {}", path.display()))?;
+        file.write_all(data)
+            .with_context(|| format!("写入失败: {}", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("fsync 失败: {}", path.display()))?;
+        drop(file);
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            match std::fs::File::open(parent) {
+                Ok(dir) => {
+                    if let Err(err) = dir.sync_all() {
+                        log::warn!("fsync 目录 {} 失败: {err}", parent.display());
+                    }
+                }
+                Err(err) => log::warn!("打开目录 {} 失败: {err}", parent.display()),
+            }
+        }
+        Ok(())
     }
 
     /// 原子创建：`create_new` 走 `O_EXCL`，目标已存在时内核直接拒绝，不会截断原文件。
@@ -1150,6 +1208,21 @@ mod tests {
         let target = dir.path().join("nested/deep/note.txt");
         env.write_file(&target, b"hello").unwrap();
         assert_eq!(env.read_file(&target).unwrap(), b"hello");
+    }
+
+    /// `write_file_sync`：内容正确、能覆盖已存在文件（fsync 之后字节仍在）。
+    ///
+    /// 记忆写盘用它：「写一次必须落地」，不能只进页缓存。
+    #[test]
+    fn write_file_sync_writes_and_overwrites_durably() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        let target = dir.path().join("nested/deep/memory.md");
+        env.write_file_sync(&target, b"first\n").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first\n");
+        env.write_file_sync(&target, b"second\n").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second\n");
+        assert_eq!(env.read_file(&target).unwrap(), b"second\n");
     }
 
     /// `create_new` 是「只允许一个写者」的落位：目标不存在时写成，父目录顺带建好。

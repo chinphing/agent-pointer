@@ -553,8 +553,9 @@ impl MemoryStore {
 
     /// 原子写：先写 `*.md.tmp` 再 `env.rename`。
     ///
-    /// 落盘坐标与原子性都由环境回答——容器档位下 `write_file` / `rename` 是环境侧
-    /// 的写入与改名，不再假设进程就在宿主上。
+    /// 落盘坐标与原子性都由环境回答——容器档位下 `write_file_sync` / `rename` 是环境侧
+    /// 的写入与改名，不再假设进程就在宿主上。**必须 fsync**：记忆丢了没有第二次机会，
+    /// 只进页缓存的字节被 kill / 断电就没了。
     fn write_entries(env: &dyn Environment, path: &Path, entries: &[String]) -> Result<()> {
         if let Some(parent) = path.parent() {
             env.create_dir_all(parent)?;
@@ -565,7 +566,7 @@ impl MemoryStore {
             entries.join(ENTRY_DELIMITER)
         };
         let tmp = path.with_extension("md.tmp");
-        env.write_file(&tmp, content.as_bytes())
+        env.write_file_sync(&tmp, content.as_bytes())
             .with_context(|| format!("create temp memory file {}", tmp.display()))?;
         env.rename(&tmp, path)
             .with_context(|| format!("atomic rename to {}", path.display()))?;
@@ -687,7 +688,12 @@ mod tests {
     /// 记忆读写走 `user_env(uid, EnvUse::Background)`：先把该用户的环境登记进用户索引
     /// （根就在本用例的临时 app data 下），公开入口才能按用户拿到同一棵树。
     fn register_user_env(uid: &str) {
-        let layout = crate::user_data_paths::ensure_user_layout(uid, "").expect("user layout");
+        let layout = crate::user_data_paths::ensure_user_layout(
+            uid,
+            "",
+            crate::env::host_view_skill_bucket_mode(),
+        )
+        .expect("user layout");
         crate::env::session_env::remember_user_env_for_test(
             uid,
             &layout.home,

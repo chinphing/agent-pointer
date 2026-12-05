@@ -336,16 +336,41 @@ pub struct UserLayout {
     pub agents_copied: usize,
 }
 
+/// 共享技能桶（`skills/system`、`skills/org`）在这棵用户树里的形态。
+///
+/// 由**调用方**决定，布局函数自己不读全局配置：同一个用户树在 Local 档位是软链，
+/// 在沙箱档位是容器挂载点。判据在环境构造层（[`crate::env::host_view_skill_bucket_mode`]），
+/// 一处判断，这里只执行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillBucketMode {
+    /// Local 档位：软链到 `{app_data}` 共享树，字节共享。
+    Symlink,
+    /// 沙箱档位：真实目录当容器挂载点（内容不在宿主侧这棵树里）。
+    MountPoint,
+}
+
+impl SkillBucketMode {
+    /// 本形态下共享桶是不是挂载点（宿主侧看不见桶里的内容）。
+    pub fn is_mount_point(self) -> bool {
+        matches!(self, Self::MountPoint)
+    }
+}
+
 /// Create `home/` and `data/` for this identity and copy install-tree packages
 /// into `home/.pointer/.../system` when those names are not already present.
-pub fn ensure_user_layout(session_user_id: &str, conversation_id: &str) -> Result<UserLayout> {
-    ensure_user_layout_at(&users_root()?, session_user_id, conversation_id)
+pub fn ensure_user_layout(
+    session_user_id: &str,
+    conversation_id: &str,
+    buckets: SkillBucketMode,
+) -> Result<UserLayout> {
+    ensure_user_layout_at(&users_root()?, session_user_id, conversation_id, buckets)
 }
 
 pub fn ensure_user_layout_at(
     users_root: &Path,
     session_user_id: &str,
     conversation_id: &str,
+    buckets: SkillBucketMode,
 ) -> Result<UserLayout> {
     let home = user_home_host(users_root, session_user_id, conversation_id)?;
     let data = user_data_host(users_root, session_user_id, conversation_id)?;
@@ -367,7 +392,7 @@ pub fn ensure_user_layout_at(
     //   LocalEnv PathMap overlay supply the shared content instead.
     let skills_system = home.join(".pointer").join("skills").join("system");
     let skills_org = home.join(".pointer").join("skills").join("org");
-    let skills_copied = if docker_or_remote_backend() {
+    let skills_copied = if buckets.is_mount_point() {
         ensure_real_skill_mount_point(&skills_system)?;
         ensure_real_skill_mount_point(&skills_org)?;
         0
@@ -494,10 +519,6 @@ fn link_system_skills_bucket(bucket: &Path) -> Result<bool> {
 fn link_org_skills_bucket(bucket: &Path) -> Result<bool> {
     let shared = crate::skills::external::org_skills_cache_dir()?;
     crate::skills::shared_link::ensure_shared_bucket_symlink(bucket, &shared)
-}
-
-fn docker_or_remote_backend() -> bool {
-    crate::server_config::sandbox_tier_configured()
 }
 
 /// Ensure `bucket` is a real directory suitable as a Docker overlay mount point.
@@ -770,7 +791,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
         let users = temp.path().join("users");
-        let first = ensure_user_layout_at(&users, "alice", "c-1").unwrap();
+        let first =
+            ensure_user_layout_at(&users, "alice", "c-1", SkillBucketMode::Symlink).unwrap();
         let system = first.home.join(".pointer").join("skills").join("system");
         let org = first.home.join(".pointer").join("skills").join("org");
         let shared_system = crate::skills::external::system_skills_dir().unwrap();
@@ -780,7 +802,8 @@ mod tests {
         let marker = system.join("custom");
         std::fs::create_dir_all(&marker).unwrap();
         std::fs::write(marker.join("keep.txt"), "edited").unwrap();
-        let second = ensure_user_layout_at(&users, "alice", "c-1").unwrap();
+        let second =
+            ensure_user_layout_at(&users, "alice", "c-1", SkillBucketMode::Symlink).unwrap();
         assert_eq!(first.home, second.home);
         assert!(crate::skills::shared_link::is_symlink_to(&system, &shared_system));
         assert_eq!(
@@ -788,6 +811,46 @@ mod tests {
             "edited"
         );
         assert!(first.data.join("memories").is_dir() || second.data.join("workspaces").is_dir());
+    }
+
+    /// 沙箱档位：`system` / `org` 必须是真实目录（容器挂载点），不能是软链。
+    ///
+    /// 软链写的是宿主绝对路径，进了容器是断链，`skill_read` 直接看不到 SKILL.md。
+    #[test]
+    fn mount_point_mode_creates_real_dirs_and_replaces_symlink() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let users = temp.path().join("users");
+
+        // 先用 Local 档位建出软链，再切沙箱档位：软链必须被换成真实目录。
+        let local = ensure_user_layout_at(&users, "bob", "c-1", SkillBucketMode::Symlink).unwrap();
+        let system = local.home.join(".pointer").join("skills").join("system");
+        let org = local.home.join(".pointer").join("skills").join("org");
+        let shared_org = crate::skills::external::org_skills_cache_dir().unwrap();
+        assert!(crate::skills::shared_link::is_symlink_to(&org, &shared_org));
+
+        let sandbox =
+            ensure_user_layout_at(&users, "bob", "c-1", SkillBucketMode::MountPoint).unwrap();
+        for bucket in [&system, &org] {
+            let meta = std::fs::symlink_metadata(bucket).unwrap();
+            assert!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "{} 必须是真实目录（挂载点）",
+                bucket.display()
+            );
+            assert_eq!(
+                std::fs::read_dir(bucket).unwrap().count(),
+                0,
+                "{} 是挂载点，宿主侧应该是空目录",
+                bucket.display()
+            );
+        }
+        assert_eq!(sandbox.home, local.home);
+
+        // 再建一次不改变形态（幂等）。
+        ensure_user_layout_at(&users, "bob", "c-1", SkillBucketMode::MountPoint).unwrap();
+        assert!(!std::fs::symlink_metadata(&org).unwrap().file_type().is_symlink());
     }
 
     #[test]

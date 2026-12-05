@@ -599,9 +599,18 @@ fn docker_control_drives_the_desktop() {
     // 点击不报错即可（空桌面上没有可点的目标）。
     control.click(MouseButton::Left, Some(500), Some(320), 1).expect("click");
 
-    // 键盘：起一个 xterm 需要装包，这里只验按键不报错。
-    control.press("Escape").expect("press");
-    control.hotkey(&["ctrl".into(), "a".into()]).expect("hotkey");
+    // 键盘：entrypoint 只起 openbox，桌面上没有任何窗口，也就没有窗口持有焦点。
+    // 新契约下这类动作必须报错（旧实现会自己挑一个窗口——往往挑中根窗口——
+    // 按键照样被丢弃却报告成功）。
+    let err = control
+        .press("Escape")
+        .expect_err("空桌面没有焦点窗口，按键必须报错");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("焦点"), "错误文案要说明没有焦点窗口：{msg}");
+    assert!(
+        control.hotkey(&["ctrl".into(), "a".into()]).is_err(),
+        "没有焦点时 hotkey 不能报告成功"
+    );
 
     remove_container(&container_for(&user, "it-docker-control"));
 }
@@ -921,11 +930,14 @@ fn capture_screen_reads_the_desktop() {
     remove_container(&container_for(&user, "it-capture"));
 }
 
-/// 容器桌面刚起来时 openbox 没有聚焦窗口，X 会把按键静默丢弃。
-/// 键盘动作必须先自己找到（或建立）焦点，否则"打字没反应"。
+/// 没有窗口持有键盘焦点时，键盘动作必须**报错**，不能假装成功。
+///
+/// X 把按键发给当前聚焦窗口；没有焦点时按键被静默丢弃（退出码还是 0）。
+/// 旧实现在这种情况下自己挑一个窗口（往往挑中根窗口）去 focus：文字丢了却报告
+/// 成功，模型以为已经打进目标。现在的契约是明确报错，由模型先点窗口。
 #[test]
 #[ignore = "需要本机 docker"]
-fn keyboard_lands_after_focus_is_lost() {
+fn keyboard_without_focus_fails_loudly() {
     pointer_core::deployment_mode::init_from_env();
 
     use pointer_core::agents::computer::control::{ComputerControl, SandboxControl};
@@ -961,7 +973,7 @@ fn keyboard_lands_after_focus_is_lost() {
         )
     };
 
-    // 起浏览器：桌面上必须有一个能接收键盘的窗口。
+    // 桌面上要有窗口：这样「没有焦点」才是真的没有焦点，而不是空桌面。
     sh("DISPLAY=:99 nohup /usr/local/bin/browser about:blank >/dev/null 2>&1 & sleep 6").expect("browser");
     let listed = sh("DISPLAY=:99 xdotool search --onlyvisible --name '.*' | wc -l").expect("search");
     assert!(
@@ -971,30 +983,33 @@ fn keyboard_lands_after_focus_is_lost() {
 
     // 确定性制造"没有聚焦窗口"：杀掉窗口管理器。
     // openbox 会立刻把焦点还给窗口，靠 blur 无法稳定复现；没有 WM 时
-    // X 的输入焦点默认是 PointerRoot，按键会被丢弃——这正是容器刚起来时的表现。
+    // `getactivewindow` 永远失败，X 的输入焦点是 PointerRoot，按键会被丢弃——
+    // 这正是容器刚起来时的表现。
     sh("pkill -f openbox; sleep 1; true").expect("kill wm");
-    // 没有 WM 时 `getactivewindow` 永远失败，用 X 层的输入焦点判定。
-    let before = sh("DISPLAY=:99 xdotool getwindowfocus 2>&1 || true").expect("focus before");
-    let focus_before = String::from_utf8_lossy(&before.stdout).trim().to_string();
 
-    let shot_before = control.screenshot().expect("shot before");
-    // 全程没有点过鼠标：按键必须自己找到焦点才可能落到界面上。
-    // 只用 ctrl+L 判定不了：地址栏聚焦在这个 Chromium 版本上不产生可见像素变化
-    // （实测差异 0 px），所以再敲一段文字——文字会进地址栏，画面必然变化。
-    control.hotkey(&["ctrl".to_string(), "l".to_string()]).expect("hotkey");
-    control.typing("focus-probe").expect("type");
-    std::thread::sleep(std::time::Duration::from_millis(900));
-
-    let after = sh("DISPLAY=:99 xdotool getwindowfocus 2>&1 || true").expect("focus after");
-    let focus_after = String::from_utf8_lossy(&after.stdout).trim().to_string();
+    // 新契约：没有焦点 → 明确报错，文案说清「没有窗口持有焦点」并给出下一步。
+    let err = control
+        .typing("focus-probe")
+        .expect_err("没有焦点窗口时打字必须报错，不能报告成功");
+    let msg = format!("{err:#}");
+    eprintln!("没有焦点时 typing 的报错原文: {msg}");
+    assert!(msg.contains("焦点"), "错误文案要说清没有窗口持有焦点：{msg}");
     assert!(
-        !focus_after.is_empty() && focus_after.chars().all(|c| c.is_ascii_digit()),
-        "按键之后仍没有聚焦窗口：{focus_after}"
+        msg.contains("点击") || msg.contains("launch_app"),
+        "错误文案要告诉模型下一步怎么做：{msg}"
     );
-    assert_ne!(focus_after, focus_before, "焦点没有从根窗口移到应用窗口");
 
-    let shot_after = control.screenshot().expect("shot after");
-    assert_ne!(shot_before.len(), shot_after.len(), "画面没有任何变化，按键可能被丢弃");
+    // press / hotkey 走同一个入口，同样不能静默成功。
+    assert!(
+        control.press("Escape").is_err(),
+        "没有焦点时 press 不能报告成功"
+    );
+    assert!(
+        control
+            .hotkey(&["ctrl".to_string(), "l".to_string()])
+            .is_err(),
+        "没有焦点时 hotkey 不能报告成功"
+    );
 
     remove_container(&container_for(&user, "it-docker-focus"));
 }

@@ -38,6 +38,34 @@ const DESKTOP_OP_TIMEOUT: Duration = Duration::from_secs(60);
 /// 比对，所以只能有一个定义处。
 pub const CONTAINER_DISPLAY_ID: &str = "container:desktop";
 
+/// 键盘动作遇到「没有窗口持有焦点」时的报错文案。
+///
+/// X 把按键发给当前聚焦窗口；没有焦点时按键被**静默丢弃**（退出码还是 0），
+/// 所以必须报错并给出下一步，而不是替调用方挑一个窗口。
+const NO_FOCUS_HINT: &str =
+    "当前没有窗口持有键盘焦点，X 会把按键静默丢弃。请先用鼠标点击目标窗口，或用 launch_app 打开应用后再重试。";
+
+/// 解析 `xdotool getactivewindow` 打印的窗口 id（十进制；`0x` 前缀也认）。
+fn parse_window_id(raw: &[u8]) -> Option<u64> {
+    let text = String::from_utf8_lossy(raw);
+    let token = text.split_whitespace().next()?;
+    match token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => token.parse().ok(),
+    }
+}
+
+/// 从 `xwininfo -root` 的 `Window id: 0x1e5 (the root window)` 里取根窗口 id。
+fn parse_root_window_id(raw: &[u8]) -> Option<u64> {
+    let text = String::from_utf8_lossy(raw);
+    let rest = text.split("Window id:").nth(1)?;
+    let token = rest.split_whitespace().next()?;
+    let hex = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))?;
+    u64::from_str_radix(hex, 16).ok()
+}
+
 impl SandboxControl {
     pub fn new(env: Arc<dyn Environment>) -> Self {
         Self {
@@ -73,30 +101,40 @@ impl SandboxControl {
         self.run(argv).map(|_| ())
     }
 
-    /// 确保有一个窗口能接收键盘事件。
+    /// 确保有一个**客户端窗口**持有键盘焦点；没有就报错，不替调用方挑窗口。
     ///
-    /// X 把按键发给「当前聚焦窗口」。容器刚起来时 openbox 只有空桌面、没有焦点，
-    /// 按键会被静默丢弃——宿主上不会遇到，因为总有一个前台应用。
+    /// X 把按键发给「当前聚焦窗口」。容器里 openbox 会把焦点给新起来的窗口，
+    /// 所以「没有焦点窗口」只可能是异常状态（窗口管理器没起、桌面上一个窗口都没有）。
+    ///
+    /// 这里**不做**自动选窗口的回落：旧实现用 `search --onlyvisible --name ".*"`
+    /// 挑第一个窗口去 `windowactivate`，挑中的往往是根窗口——按键照样被丢弃，
+    /// 模型却以为打进了目标。宁可报错，让它先点一下目标窗口。
     fn ensure_focus(&self) -> Result<()> {
         // 已有焦点：不打扰用户/agent 当前操作的那个窗口。
-        if self.run(&["xdotool", "getactivewindow"]).is_ok() {
-            return Ok(());
-        }
-        let out = self.run(&["xdotool", "search", "--onlyvisible", "--name", ".*"])?;
-        let first = String::from_utf8_lossy(&out)
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(str::to_string);
-        // 一个窗口都没有（空桌面）：键盘无处可去，交给调用方，不在这里报错。
-        let Some(window) = first else {
-            return Ok(());
+        let active = match self.run(&["xdotool", "getactivewindow"]) {
+            Ok(out) => parse_window_id(&out).filter(|id| *id != 0),
+            // 没有窗口管理器 / 桌面上没有客户端窗口时，这条命令直接失败。
+            Err(err) => bail!("{NO_FOCUS_HINT}（xdotool getactivewindow 失败：{err}）"),
         };
-        // `windowactivate` 依赖窗口管理器（走 _NET_ACTIVE_WINDOW），
-        // `windowfocus` 直接调 XSetInputFocus——两者都试，谁通用谁。
-        let _ = self.run_ok(&["xdotool", "windowactivate", "--sync", &window]);
-        self.run_ok(&["xdotool", "windowfocus", &window])?;
+        let Some(active) = active else {
+            bail!("{NO_FOCUS_HINT}（活动窗口 id 为 0，不是能接收键盘的客户端窗口）");
+        };
+        // `getactivewindow` 在没有焦点时可能报出根窗口（而不是失败）：根窗口
+        // 不接收键盘事件，同样按「没有焦点」处理。
+        if self.root_window_id() == Some(active) {
+            bail!("活动窗口是根窗口 {active}，它不接收键盘事件，按键会被丢弃。{NO_FOCUS_HINT}");
+        }
         Ok(())
+    }
+
+    /// 根窗口 id。
+    ///
+    /// 取不到（镜像里缺 `xwininfo`）返回 `None`：此时只剩「id 为 0」的判定，
+    /// 不因为一个观察类命令缺失就把正常打字拦住。
+    fn root_window_id(&self) -> Option<u64> {
+        self.run(&["xwininfo", "-root"])
+            .ok()
+            .and_then(|out| parse_root_window_id(&out))
     }
 
     /// 键名 → X keysym。对齐 `enigo::parse_key_name` 的命名。
@@ -482,5 +520,101 @@ mod tests {
             text,
             "文本必须原样走 stdin"
         );
+    }
+
+    /// 写一个可执行的假命令（`#!/bin/sh` + 给定脚本体）。
+    fn write_fake_script(path: &std::path::Path, body: &str) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// 在「只有假 `xdotool` / `xwininfo`」的 PATH 下跑一次 `ensure_focus`。
+    ///
+    /// `active` 是假 `xdotool` 的脚本体（成功时打印 id，失败时 `exit 1`），
+    /// `root_id` 是假 `xwininfo -root` 报出的根窗口 id。
+    /// PATH 是进程全局的：拿 `path_env_lock` 串行化，退出时（含断言 panic）恢复。
+    fn ensure_focus_with_fake_x(active: &str, root_id: u64) -> Result<()> {
+        struct RestorePath(String);
+        impl Drop for RestorePath {
+            fn drop(&mut self) {
+                std::env::set_var("PATH", &self.0);
+            }
+        }
+
+        let _lock = crate::test_support::path_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        write_fake_script(&bin.join("xdotool"), active);
+        write_fake_script(
+            &bin.join("xwininfo"),
+            &format!(
+                "printf '%s\\n' 'xwininfo: Window id: 0x{root_id:x} (the root window) (has no name)'"
+            ),
+        );
+
+        let _restore = RestorePath(std::env::var("PATH").unwrap_or_default());
+        std::env::set_var(
+            "PATH",
+            format!("{}:/bin:/usr/bin:/usr/local/bin", bin.display()),
+        );
+        let env: Arc<dyn Environment> = Arc::new(LocalEnv::new(dir.path()));
+        SandboxControl::new(env).ensure_focus()
+    }
+
+    /// 有客户端窗口持有焦点：不打扰它，直接放行。
+    #[test]
+    fn ensure_focus_accepts_a_focused_client_window() {
+        ensure_focus_with_fake_x("printf '23068706\\n'", 0x21f)
+            .expect("有焦点窗口时键盘动作应放行");
+    }
+
+    /// `getactivewindow` 失败（没有窗口管理器 / 空桌面）= 没有焦点：必须报错，
+    /// 而且要告诉调用方下一步怎么做。
+    #[test]
+    fn ensure_focus_fails_when_no_window_holds_focus() {
+        let err = ensure_focus_with_fake_x(
+            "echo 'Your windowmanager claims not to support _NET_ACTIVE_WINDOW, so I cannot determine the active window.' >&2\nexit 1",
+            0x21f,
+        )
+        .expect_err("没有焦点窗口时必须报错");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("焦点"), "错误文案要说清没有窗口持有焦点：{msg}");
+        assert!(msg.contains("点击"), "错误文案要给出下一步：{msg}");
+    }
+
+    /// `getactivewindow` 返回 0 = 没有真正的客户端窗口持有焦点：同样报错。
+    #[test]
+    fn ensure_focus_rejects_window_id_zero() {
+        let err = ensure_focus_with_fake_x("printf '0\\n'", 0x21f).expect_err("id 为 0 必须报错");
+        assert!(format!("{err:#}").contains("焦点"), "错误文案要说清没有焦点：{err:#}");
+    }
+
+    /// 活动窗口就是根窗口（旧实现会挑中它）：不接收键盘事件，必须报错。
+    #[test]
+    fn ensure_focus_rejects_the_root_window() {
+        let err = ensure_focus_with_fake_x("printf '543\\n'", 543).expect_err("根窗口必须报错");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("根窗口"), "错误文案要点明根窗口：{msg}");
+        assert!(msg.contains("焦点"), "错误文案要说清没有焦点：{msg}");
+    }
+
+    /// 窗口 id 的两种打印格式：`xdotool` 十进制、`xwininfo` 十六进制带前缀。
+    #[test]
+    fn window_ids_parse_from_both_tools() {
+        assert_eq!(parse_window_id(b"23068706\n"), Some(23068706));
+        assert_eq!(parse_window_id(b"0x21f\n"), Some(0x21f));
+        assert_eq!(parse_window_id(b""), None);
+        assert_eq!(parse_window_id(b"not-an-id\n"), None);
+        assert_eq!(
+            parse_root_window_id(b"xwininfo: Window id: 0x21f (the root window) (has no name)\n"),
+            Some(0x21f)
+        );
+        assert_eq!(parse_root_window_id(b""), None);
     }
 }

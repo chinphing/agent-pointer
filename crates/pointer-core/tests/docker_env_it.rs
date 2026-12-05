@@ -533,6 +533,97 @@ fn stale_spec_container_is_recreated() {
     );
 }
 
+/// `create_new` 在容器档位的真机语义：`O_EXCL` 不覆盖、父目录顺带建好；
+/// `write_file_sync` 写入后能读回、能覆盖。
+///
+/// `pointer_core::env::is_already_exists` 是 `pub(crate)`，集成测试（外部 crate）
+/// 拿不到，这里按同一判据（错误链里是否有 `ErrorKind::AlreadyExists`）复刻一遍。
+fn error_is_already_exists(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+    })
+}
+
+#[test]
+#[ignore = "需要本机 docker"]
+fn docker_env_create_new_is_exclusive() {
+    pointer_core::deployment_mode::init_from_env();
+
+    use std::path::PathBuf;
+
+    if !docker_available() {
+        eprintln!("skip: docker 不可用");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let env = DockerEnv::create(spec("pointer-it-create-new", dir.path())).expect("create");
+    let _guard = Guard(env);
+    let env = &_guard.0;
+
+    // 1) 目标不存在 → 写成，内容正确，宿主（bind 挂载）也看得见。
+    let target = PathBuf::from("/data/create-new.txt");
+    env.create_new(&target, b"first")
+        .expect("目标不存在时 create_new 应成功");
+    assert_eq!(
+        env.read_file(&target).expect("read back"),
+        b"first",
+        "首次写入的内容不对"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("create-new.txt")).expect("host read"),
+        b"first",
+        "宿主应看到容器内的写入"
+    );
+
+    // 2) 同一路径再来一次 → 必须失败，且是 AlreadyExists。
+    let error = env
+        .create_new(&target, b"second")
+        .expect_err("目标已存在时 create_new 必须失败（O_EXCL）");
+    assert!(
+        error_is_already_exists(&error),
+        "期望 AlreadyExists，实际: {error:#}"
+    );
+
+    // 3) 原文件一个字节都不能动。
+    assert_eq!(
+        env.read_file(&target).expect("read back after failure"),
+        b"first",
+        "失败的 create_new 不能截断 / 覆盖原文件"
+    );
+
+    // 4) 父目录不存在 → 按 write_file 的惯例先建父目录。
+    let nested = PathBuf::from("/data/deep/nested/pointer-thread.json");
+    env.create_new(&nested, b"nested")
+        .expect("父目录不存在时 create_new 也应成功");
+    assert_eq!(
+        env.read_file(&nested).expect("read nested"),
+        b"nested"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("deep/nested/pointer-thread.json")).expect("host read nested"),
+        b"nested"
+    );
+
+    // 5) write_file_sync：写入后能读回，且能覆盖已存在文件（fsync 不改变语义）。
+    let sync_path = PathBuf::from("/data/deep/memory.md");
+    env.write_file_sync(&sync_path, b"first-sync\n")
+        .expect("write_file_sync 首次写入");
+    assert_eq!(env.read_file(&sync_path).expect("read sync"), b"first-sync\n");
+
+    env.write_file_sync(&sync_path, b"second-sync\n")
+        .expect("write_file_sync 覆盖已存在文件应成功");
+    assert_eq!(
+        env.read_file(&sync_path).expect("read sync again"),
+        b"second-sync\n"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("deep/memory.md")).expect("host read sync"),
+        b"second-sync\n"
+    );
+}
+
 /// 配额必须真的落到 `docker run` 上。
 ///
 /// 之前 `cpus/memory_mb/disk_mb` 全是 `None`，单个容器能吃满宿主。

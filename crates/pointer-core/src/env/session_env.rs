@@ -1044,7 +1044,16 @@ fn remember_execution_context(
 /// 解析结果 → 真正要绑的环境。`None`（local 档位）绑一个工作区为 `fallback`
 /// 的 `LocalEnv` 并记进 [`local_cache`]，这样工具线程（`bind_cached`）能重放。
 fn materialize_org_packages_best_effort(session_user_id: &str) {
-    crate::skills::org_sync::materialize_all_for_user(session_user_id);
+    // 物化发生在环境建好之前：用宿主上的用户两棵树（`EnvUse::Bootstrap`），
+    // 显式交给物化链，不再让它自己取宿主视图。
+    match user_env(session_user_id, EnvUse::Bootstrap) {
+        Ok(env) => {
+            crate::skills::org_sync::materialize_all_for_user(env.as_ref(), session_user_id)
+        }
+        Err(err) => log::warn!(
+            "session env: bootstrap view for org materialize failed ({err:#}); skip materialize"
+        ),
+    }
 }
 
 fn materialize_env(

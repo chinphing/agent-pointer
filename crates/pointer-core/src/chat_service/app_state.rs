@@ -1288,8 +1288,15 @@ impl AppState {
         }
         let layout = crate::user_data_paths::ensure_user_layout(uid, "settings")?;
         // Bring control-plane caches into this user's home tree before discovery.
+        // 物化写的是该用户树（容器要挂载的那份宿主目录）：取 `EnvUse::Bootstrap`
+        // 并把这份视图交给物化链，别让它自己再要宿主视图。
         if materialize {
-            crate::skills::org_sync::materialize_all_for_user(uid);
+            match crate::env::session_env::user_env(uid, crate::env::session_env::EnvUse::Bootstrap) {
+                Ok(env) => crate::skills::org_sync::materialize_all_for_user(env.as_ref(), uid),
+                Err(err) => log::warn!(
+                    "settings: bootstrap view for org materialize failed ({err:#}); skip materialize"
+                ),
+            }
         }
         let workspace = layout.data.join("workspaces");
         std::fs::create_dir_all(&workspace)?;

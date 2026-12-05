@@ -65,7 +65,17 @@ impl SessionEnv {
     /// 本地档位：创建用户目录并只看见这两棵树。
     pub fn open_local(session_user_id: &str, conversation_id: &str) -> Result<Self> {
         let layout = crate::user_data_paths::ensure_user_layout(session_user_id, conversation_id)?;
-        crate::skills::org_sync::materialize_all_for_user(session_user_id);
+        // 物化发生在环境建好之前（先有鸡后有蛋）：只能用宿主上的用户两棵树，
+        // 所以取 `EnvUse::Bootstrap`，并把这份视图显式交给物化链。
+        match crate::env::session_env::user_env(
+            session_user_id,
+            crate::env::session_env::EnvUse::Bootstrap,
+        ) {
+            Ok(env) => crate::skills::org_sync::materialize_all_for_user(env.as_ref(), session_user_id),
+            Err(err) => log::warn!(
+                "session env: bootstrap view for org materialize failed ({err:#}); skip materialize"
+            ),
+        }
         Self::open_local_layout(
             session_user_id,
             conversation_id,

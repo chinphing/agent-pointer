@@ -2,14 +2,13 @@
 
 use super::external::{
     discover_skill_dirs_in, install_skill_dir_with_provenance, is_ignored_skill_dir,
-    load_external_skills, load_skill_from_dir,
+    load_external_skills, load_skill_from_dir, path_is_dir,
 };
 use super::provenance::{mark_external_import_prompt_done, should_prompt_external_import};
 use crate::models::SkillImportResult;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,23 +66,24 @@ fn already_loaded_ids(env: &dyn crate::env::Environment) -> HashSet<String> {
         .collect()
 }
 
-// 宿主访问例外：扫描 `~/.claude` / `~/.codex` 技能源（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+// 宿主访问例外：扫描 `~/.claude` / `~/.codex` 技能源（`env.home_root()`）。
 fn list_importable_in_root(
     env: &dyn crate::env::Environment,
     root: &Path,
     loaded: &HashSet<String>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    if !root.is_dir() {
+    if !path_is_dir(env, root) {
         return out;
     }
-    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if !path.is_dir() || is_ignored_skill_dir(path.file_name()) {
+    let Ok(entries) = env.list_dir(root) else {
+        return out;
+    };
+    for entry in entries {
+        if !entry.is_dir || is_ignored_skill_dir(Some(std::ffi::OsStr::new(&entry.name))) {
             continue;
         }
-        if let Ok(skill) = load_skill_from_dir(env, &path) {
+        if let Ok(skill) = load_skill_from_dir(env, &entry.path) {
             if !loaded.contains(&skill.id) {
                 out.push(skill.id);
             }
@@ -99,12 +99,12 @@ fn list_importable_in_root(
 pub fn probe_external_skill_sources(
     env: &dyn crate::env::Environment,
 ) -> Result<ExternalSkillsProbeResult> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("无法解析用户主目录"))?;
+    let home = env.home_root();
     let loaded = already_loaded_ids(env);
     let mut sources = Vec::new();
     let mut total = 0u32;
 
-    for (id, label, path) in external_source_specs(&home) {
+    for (id, label, path) in external_source_specs(home) {
         let skill_ids = list_importable_in_root(env, &path, &loaded);
         let count = skill_ids.len() as u32;
         if count == 0 {
@@ -137,8 +137,8 @@ pub fn import_external_skills(
     env: &dyn crate::env::Environment,
     source_ids: &[String],
 ) -> Result<SkillImportResult> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("无法解析用户主目录"))?;
-    let specs: Vec<_> = external_source_specs(&home);
+    let home = env.home_root();
+    let specs: Vec<_> = external_source_specs(home);
     let wanted: HashSet<_> = source_ids
         .iter()
         .map(|s| s.trim())
@@ -156,7 +156,7 @@ pub fn import_external_skills(
         if !wanted.contains(id) {
             continue;
         }
-        if !root.is_dir() {
+        if !path_is_dir(env, &root) {
             skipped.push(format!("{id}: 目录不存在"));
             continue;
         }

@@ -4,7 +4,6 @@ use super::external::skills_dir;
 use crate::chat_service::AppState;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -104,24 +103,22 @@ fn maintain_user_library(uid: &str) -> Result<MaintenanceReport> {
 }
 
 /// 当前绑定用户的技能库保洁：根与技能发现 / 导入同一个（`skills/user`）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // 技能库在该用户 home 树（UserCtx）下，归档是宿主侧目录搬迁。
 fn maintain_bound_user_library(env: &dyn crate::env::Environment) -> Result<MaintenanceReport> {
     let root = skills_dir(env)?;
     let archive_root = root
         .parent()
         .map(|base| base.join(".archive"))
         .ok_or_else(|| anyhow!("技能库 {} 没有父目录，无法定位归档目录", root.display()))?;
-    fs::create_dir_all(&archive_root)?;
+    env.create_dir_all(&archive_root)?;
     let mut meta = load_meta(Some(env))?;
     let now = now_ms();
     let mut report = MaintenanceReport::default();
 
-    for entry in fs::read_dir(&root)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_dir() {
+    for entry in env.list_dir(&root)? {
+        if !entry.is_dir {
             continue;
         }
+        let path = entry.path;
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -135,21 +132,21 @@ fn maintain_bound_user_library(env: &dyn crate::env::Environment) -> Result<Main
             .skill_usage_ms
             .get(name)
             .copied()
-            .unwrap_or_else(|| dir_mtime_ms(&path).unwrap_or(now));
+            .unwrap_or_else(|| dir_mtime_ms(env, &path).unwrap_or(now));
         let age_days = ((now - last_used).max(0) as u64) / (DAY_MS as u64);
         if age_days >= ARCHIVE_DAYS {
             let dest = archive_root.join(name);
-            if dest.exists() {
-                fs::remove_dir_all(&dest)?;
+            if env.exists(&dest) {
+                env.remove_dir_all(&dest)?;
             }
-            fs::rename(&path, &dest)?;
+            env.rename(&path, &dest)?;
             meta.skill_usage_ms.remove(name);
             report.archived.push(name.to_string());
             log::info!("curator: archived skill {name} (unused {age_days}d)");
         } else if age_days >= STALE_DAYS {
             let marker = path.join(".pointer-stale");
-            if !marker.exists() {
-                fs::write(&marker, format!("marked_at_ms={now}\n"))?;
+            if !env.exists(&marker) {
+                env.write_file(&marker, format!("marked_at_ms={now}\n").as_bytes())?;
                 report.stale_marked.push(name.to_string());
                 log::info!("curator: marked stale skill {name} (unused {age_days}d)");
             }
@@ -179,32 +176,32 @@ fn meta_path(env: Option<&dyn crate::env::Environment>) -> Result<PathBuf> {
     Ok(env.home_root().join(".pointer").join(CURATOR_META_FILE))
 }
 
-// 宿主访问例外：技能元数据文件在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn load_meta(env: Option<&dyn crate::env::Environment>) -> Result<CuratorMeta> {
-    let path = meta_path(env)?;
-    if !path.exists() {
+    let env = env
+        .ok_or_else(|| anyhow!("技能库元数据需要绑定用户环境（没有环境就不写宿主 home）"))?;
+    let path = meta_path(Some(env))?;
+    if !env.exists(&path) {
         return Ok(CuratorMeta::default());
     }
-    let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let raw = env
+        .read_to_string(&path)
+        .with_context(|| format!("read {}", path.display()))?;
     Ok(serde_json::from_str(&raw).unwrap_or_default())
 }
 
-// 宿主访问例外：技能元数据文件在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn save_meta(env: Option<&dyn crate::env::Environment>, meta: &CuratorMeta) -> Result<()> {
-    let path = meta_path(env)?;
+    let env = env
+        .ok_or_else(|| anyhow!("技能库元数据需要绑定用户环境（没有环境就不写宿主 home）"))?;
+    let path = meta_path(Some(env))?;
     let tmp = path.with_extension("json.tmp");
     let raw = serde_json::to_string_pretty(meta)?;
-    fs::write(&tmp, raw)?;
-    fs::rename(&tmp, &path)?;
+    env.write_file(&tmp, raw.as_bytes())?;
+    env.rename(&tmp, &path)?;
     Ok(())
 }
 
-// 宿主访问例外：技能元数据文件在 `host::skills_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn dir_mtime_ms(path: &Path) -> Option<i64> {
-    let modified = fs::metadata(path).ok()?.modified().ok()?;
+fn dir_mtime_ms(env: &dyn crate::env::Environment, path: &Path) -> Option<i64> {
+    let modified = env.metadata(path).ok()?.modified?;
     modified
         .duration_since(UNIX_EPOCH)
         .ok()

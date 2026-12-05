@@ -348,13 +348,9 @@ pub fn skill_manifest_path(
 }
 
 // 宿主访问例外：`~/` 前缀展开成宿主主目录（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn resolve_compact_home_prefixes() -> Vec<PathBuf> {
-    let mut homes = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        homes.push(home);
-    }
-    if let Ok(app) = crate::storage::app_data_dir() {
+fn resolve_compact_home_prefixes(env: &dyn crate::env::Environment) -> Vec<PathBuf> {
+    let mut homes = vec![env.home_root().to_path_buf()];
+    if let Ok(app) = crate::host::app_data() {
         homes.push(app);
     }
     homes.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
@@ -383,8 +379,8 @@ fn map_skill_location(
 }
 
 /// Compact absolute paths for prompt injection (`~/…`), OpenClaw-aligned.
-fn compact_skill_location(path: &Path) -> String {
-    compact_skill_location_with_prefixes(path, &resolve_compact_home_prefixes())
+fn compact_skill_location(env: &dyn crate::env::Environment, path: &Path) -> String {
+    compact_skill_location_with_prefixes(path, &resolve_compact_home_prefixes(env))
 }
 
 fn compact_skill_location_with_prefixes(path: &Path, homes: &[PathBuf]) -> String {
@@ -443,7 +439,7 @@ fn build_available_skills_prompt(
             escape_xml_attr(&skill.description)
         ));
         if let Some(manifest) = skill_manifest_path(env, skill) {
-            let location = map_skill_location(env, &manifest, compact_skill_location(&manifest));
+            let location = map_skill_location(env, &manifest, compact_skill_location(env, &manifest));
             lines.push(format!(
                 "    <location>{}</location>",
                 escape_xml_attr(&location)

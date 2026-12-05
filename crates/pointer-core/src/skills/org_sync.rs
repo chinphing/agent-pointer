@@ -14,12 +14,14 @@
 //! 用户树里的 org/user-dist 副本不受 curator 归档；cache 也不进 curator。
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
+
+use crate::env::Environment;
 
 use super::{external, provenance};
 
@@ -60,21 +62,31 @@ impl PackageKind {
 const ORG_PLUGINS_CACHE_DIR: &str = "org-plugins";
 const USER_SKILLS_DIST_CACHE_DIR: &str = "user-skills-dist";
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+/// 共享下发缓存的宿主 IO。
+///
+/// `{app_data}/org-skills`、`{app_data}/org-plugins`、`{app_data}/user-skills-dist`
+/// 是**所有用户共用的缓存**，不在任何用户卷内——系统资源，走宿主视图是对的。
+///
+/// 用户树（`{home}/.pointer/skills|plugins/...`）**不走这里**：物化链一律用调用方
+/// 传进来的 `&dyn Environment`（`user_env(uid, EnvUse::Bootstrap)` /
+/// `settings_user_env()` 产出的环境）。全文件只有这一个 `host_env()` 调用点，
+/// 由 `env::tests::host_env_call_sites_are_whitelisted` 冻结处数——在别处再直接
+/// 要宿主视图，守卫先红。
+fn cache_io() -> Arc<dyn Environment> {
+    crate::env::host_env()
+}
+
 /// Host cache for enterprise plugin zips (`{app_data}/org-plugins/`).
 pub fn org_plugins_cache_dir() -> Result<PathBuf> {
-    let dir = crate::storage::app_data_dir()?.join(ORG_PLUGINS_CACHE_DIR);
-    fs::create_dir_all(&dir)?;
+    let dir = crate::host::app_data()?.join(ORG_PLUGINS_CACHE_DIR);
+    cache_io().create_dir_all(&dir)?;
     Ok(dir)
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Host cache for admin skills marked `library=user` (`{app_data}/user-skills-dist/`).
 pub fn user_skills_dist_cache_dir() -> Result<PathBuf> {
-    let dir = crate::storage::app_data_dir()?.join(USER_SKILLS_DIST_CACHE_DIR);
-    fs::create_dir_all(&dir)?;
+    let dir = crate::host::app_data()?.join(USER_SKILLS_DIST_CACHE_DIR);
+    cache_io().create_dir_all(&dir)?;
     Ok(dir)
 }
 
@@ -83,103 +95,130 @@ pub fn plugins_root() -> Result<PathBuf> {
     org_plugins_cache_dir()
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-/// Host path of this user's org bucket under their layout home.
+/// 物化链的两侧 IO。
 ///
-/// For skills this may be a symlink to `{app_data}/org-skills`; callers that
-/// need a real directory (plugin copy) still get `create_dir_all` here.
-pub fn user_org_bucket(session_user_id: &str, kind: PackageKind) -> Result<PathBuf> {
-    let layout =
-        crate::user_data_paths::ensure_user_layout(session_user_id, "org-materialize")?;
-    let dir = layout
-        .home
+/// - `cache`：共享下发缓存（`{app_data}/org-skills`、`org-plugins`、`user-skills-dist`），
+///   系统资源，不属于任何用户卷，所以是宿主视图；
+/// - `user`：调用方给的这个用户树视图（Bootstrap / 设置页），**用户文件只走它**。
+///
+/// 两侧分开是这次迁移的要点：缓存与用户树不在同一卷，拿一个环境同时读缓存、写用户树，
+/// 只能靠整机直通——那正是要收掉的东西。
+#[derive(Clone, Copy)]
+struct MaterializeIo<'a> {
+    cache: &'a dyn Environment,
+    user: &'a dyn Environment,
+}
+
+/// 这个用户树里组织包的落地目录（`{home}/.pointer/{skills|plugins}/org`）。
+///
+/// 路径由调用方给的环境算（`env.home_root()`），不再自己拼宿主路径。调用方传进来的
+/// 环境必须已经建过该用户布局（`user_env(.., EnvUse::Bootstrap)` 与
+/// `settings_user_env()` 都会建）。
+pub fn user_org_bucket(env: &dyn Environment, kind: PackageKind) -> Result<PathBuf> {
+    let dir = env
+        .home_root()
         .join(".pointer")
         .join(kind.session_bucket_name())
         .join("org");
     if kind != PackageKind::Skill {
-        fs::create_dir_all(&dir)
+        env.create_dir_all(&dir)
             .with_context(|| format!("create user org bucket {}", dir.display()))?;
     } else if let Some(parent) = dir.parent() {
-        fs::create_dir_all(parent)
+        env.create_dir_all(parent)
             .with_context(|| format!("create {}", parent.display()))?;
     }
     Ok(dir)
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-/// Host path of this user's writable skill library (`skills/user`).
-pub fn user_skills_bucket(session_user_id: &str) -> Result<PathBuf> {
-    let layout =
-        crate::user_data_paths::ensure_user_layout(session_user_id, "user-skills-materialize")?;
-    let dir = layout.home.join(".pointer").join("skills").join("user");
-    fs::create_dir_all(&dir)
+/// 这个用户可写技能库的落地目录（`{home}/.pointer/skills/user`）。
+pub fn user_skills_bucket(env: &dyn Environment) -> Result<PathBuf> {
+    let dir = env
+        .home_root()
+        .join(".pointer")
+        .join("skills")
+        .join("user");
+    env.create_dir_all(&dir)
         .with_context(|| format!("create user skills bucket {}", dir.display()))?;
     Ok(dir)
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn copy_dir_overwrite(src: &Path, dst: &Path) -> Result<()> {
-    super::runtime_dirs::with_preserved_skill_runtime_dirs(dst, || {
-        if dst.exists() {
-            fs::remove_dir_all(dst)
+fn copy_dir_overwrite(io: MaterializeIo<'_>, src: &Path, dst: &Path) -> Result<()> {
+    super::runtime_dirs::with_preserved_skill_runtime_dirs(io.user, dst, || {
+        if io.user.exists(dst) {
+            io.user
+                .remove_dir_all(dst)
                 .with_context(|| format!("remove {}", dst.display()))?;
         }
         if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+            io.user.create_dir_all(parent)?;
         }
-        copy_tree(src, dst)
+        copy_tree(io, src, dst)
     })
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
+/// 递归复制：从缓存读、往用户树写。
+///
+/// 不用 `copy_file`：它要求源与目标在同一个环境里，而这里源在共享缓存、目标在用户卷。
+/// 内容是字节级复制（`read_file` → `write_file`），不保留源文件权限位——组织插件包
+/// 由 `import_plugin_zip` 从 zip 解出，本身不带可执行位，两边一致。
+fn copy_tree(io: MaterializeIo<'_>, src: &Path, dst: &Path) -> Result<()> {
+    io.user.create_dir_all(dst)?;
+    for entry in io
+        .cache
+        .list_dir(src)
+        .with_context(|| format!("read {}", src.display()))?
+    {
+        let name_str = entry.name.as_str();
         // Materialize copies source trees that should not include a portable venv.
-        if super::runtime_dirs::is_skill_runtime_dir_name(&name_str) {
+        if super::runtime_dirs::is_skill_runtime_dir_name(name_str) {
             continue;
         }
-        let ty = entry.file_type()?;
-        let to = dst.join(&name);
-        if ty.is_dir() {
-            copy_tree(&entry.path(), &to)?;
-        } else if ty.is_file() {
-            fs::copy(entry.path(), &to).with_context(|| {
-                format!("copy {} -> {}", entry.path().display(), to.display())
+        let to = dst.join(&entry.name);
+        if entry.is_dir {
+            copy_tree(io, &entry.path, &to)?;
+        } else if !entry.is_symlink {
+            let bytes = io
+                .cache
+                .read_file(&entry.path)
+                .with_context(|| format!("read {}", entry.path.display()))?;
+            io.user.write_file(&to, &bytes).with_context(|| {
+                format!("copy {} -> {}", entry.path.display(), to.display())
             })?;
         }
     }
     Ok(())
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn copy_meta_file(cache: &Path, user_root: &Path, name: &str) -> Result<()> {
+fn copy_meta_file(
+    io: MaterializeIo<'_>,
+    cache: &Path,
+    user_root: &Path,
+    name: &str,
+) -> Result<()> {
     let src = cache.join(name);
-    if !src.is_file() {
+    if !io
+        .cache
+        .metadata(&src)
+        .map(|m| m.is_file)
+        .unwrap_or(false)
+    {
         return Ok(());
     }
     let dst = user_root.join(name);
-    fs::copy(&src, &dst)
+    let bytes = io.cache.read_file(&src)?;
+    io.user
+        .write_file(&dst, &bytes)
         .with_context(|| format!("copy meta {} -> {}", src.display(), dst.display()))?;
     Ok(())
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// Copy packages from a host cache into a user-tree bucket.
 ///
 /// Skips a destination that diverges from both the cache and the last
 /// materialized hash (employee edited). Overwrites when missing or still
 /// matching the previous cache hash.
 fn materialize_cache_into(
+    io: MaterializeIo<'_>,
     session_user_id: &str,
     kind: PackageKind,
     cache: &Path,
@@ -187,18 +226,26 @@ fn materialize_cache_into(
     label: &str,
 ) -> Result<usize> {
     let uid = session_user_id.trim();
-    let cache_manifest = read_manifest(cache);
-    let mut user_manifest = read_manifest(user_root);
+    let cache_manifest = read_manifest(io.cache, cache);
+    let mut user_manifest = read_manifest(io.user, user_root);
     let mut copied = 0usize;
     let mut dirty = false;
 
-    if cache.is_dir() {
-        for entry in fs::read_dir(cache).with_context(|| format!("read {}", cache.display()))? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_dir() {
+    if io
+        .cache
+        .metadata(cache)
+        .map(|m| m.is_dir)
+        .unwrap_or(false)
+    {
+        for entry in io
+            .cache
+            .list_dir(cache)
+            .with_context(|| format!("read {}", cache.display()))?
+        {
+            if !entry.is_dir {
                 continue;
             }
+            let path = entry.path;
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -206,7 +253,7 @@ fn materialize_cache_into(
                 continue;
             }
             let dest = user_root.join(name);
-            let cache_hash = match dir_hash(kind, &path) {
+            let cache_hash = match dir_hash(io.cache, kind, &path) {
                 Ok(h) => h,
                 Err(err) => {
                     log::warn!(
@@ -220,15 +267,20 @@ fn materialize_cache_into(
                 local_hash: cache_hash.clone(),
             });
 
-            if !dest.is_dir() {
-                copy_dir_overwrite(&path, &dest)?;
+            if !io
+                .user
+                .metadata(&dest)
+                .map(|m| m.is_dir)
+                .unwrap_or(false)
+            {
+                copy_dir_overwrite(io, &path, &dest)?;
                 user_manifest.insert(name.to_string(), cache_entry);
                 dirty = true;
                 copied += 1;
                 continue;
             }
 
-            let user_hash = match dir_hash(kind, &dest) {
+            let user_hash = match dir_hash(io.user, kind, &dest) {
                 Ok(h) => h,
                 Err(err) => {
                     log::warn!(
@@ -246,7 +298,7 @@ fn materialize_cache_into(
                 .get(name)
                 .is_some_and(|e| e.local_hash == user_hash);
             if still_clean {
-                copy_dir_overwrite(&path, &dest)?;
+                copy_dir_overwrite(io, &path, &dest)?;
                 user_manifest.insert(name.to_string(), cache_entry);
                 dirty = true;
                 copied += 1;
@@ -262,17 +314,23 @@ fn materialize_cache_into(
 
     // Drop tracked packages removed from cache when still unmodified.
     // Handmade dirs (no manifest entry) are left alone.
-    if user_root.is_dir() {
+    if io
+        .user
+        .metadata(user_root)
+        .map(|m| m.is_dir)
+        .unwrap_or(false)
+    {
         let remote_keys: HashSet<String> = cache_manifest.keys().cloned().collect();
         let mut also_present = HashSet::new();
-        if cache.is_dir() {
-            for entry in fs::read_dir(cache).into_iter().flatten().flatten() {
-                if entry.path().is_dir() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        if !name.starts_with('.') {
-                            also_present.insert(name.to_string());
-                        }
-                    }
+        if io
+            .cache
+            .metadata(cache)
+            .map(|m| m.is_dir)
+            .unwrap_or(false)
+        {
+            for entry in io.cache.list_dir(cache).unwrap_or_default() {
+                if entry.is_dir && !entry.name.starts_with('.') {
+                    also_present.insert(entry.name);
                 }
             }
         }
@@ -281,14 +339,15 @@ fn materialize_cache_into(
         } else {
             remote_keys.union(&also_present).cloned().collect()
         };
-        for entry in fs::read_dir(user_root)
+        for entry in io
+            .user
+            .list_dir(user_root)
             .with_context(|| format!("read {}", user_root.display()))?
         {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_dir() {
+            if !entry.is_dir {
                 continue;
             }
+            let path = entry.path;
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -297,10 +356,10 @@ fn materialize_cache_into(
             }
             let unmodified = user_manifest
                 .get(name)
-                .and_then(|e| dir_hash(kind, &path).ok().map(|c| c == e.local_hash))
+                .and_then(|e| dir_hash(io.user, kind, &path).ok().map(|c| c == e.local_hash))
                 .unwrap_or(false);
             if unmodified {
-                if let Err(err) = fs::remove_dir_all(&path) {
+                if let Err(err) = io.user.remove_dir_all(&path) {
                     log::warn!(
                         "{label} materialize: remove stale {name} failed: {err}"
                     );
@@ -318,10 +377,10 @@ fn materialize_cache_into(
     }
 
     // Keep the per-user manifest (tracks local edits); only mirror policy/catalog.
-    copy_meta_file(cache, user_root, POLICY_FILE)?;
-    copy_meta_file(cache, user_root, CATALOG_CACHE)?;
+    copy_meta_file(io, cache, user_root, POLICY_FILE)?;
+    copy_meta_file(io, cache, user_root, CATALOG_CACHE)?;
     if dirty {
-        write_manifest(user_root, &user_manifest)?;
+        write_manifest(io.user, user_root, &user_manifest)?;
     }
 
     log::info!(
@@ -338,14 +397,26 @@ fn materialize_cache_into(
 /// Skills: symlink `{home}/.pointer/skills/org` → `{app_data}/org-skills`
 /// (same shared tree Docker overlays into the sandbox). Plugins still copy
 /// (no shared mount for plugins).
-pub fn materialize_org_for_user(session_user_id: &str, kind: PackageKind) -> Result<usize> {
+///
+/// `env` 是**这个用户树**的视图（建环境期是 `user_env(uid, EnvUse::Bootstrap)`，
+/// 设置页是 `settings_user_env()`）：落地目录由 `env.home_root()` 算，写只走它。
+pub fn materialize_org_for_user(
+    env: &dyn Environment,
+    session_user_id: &str,
+    kind: PackageKind,
+) -> Result<usize> {
     let uid = session_user_id.trim();
     if uid.is_empty() {
         log::info!("org materialize: skip empty user for {}", kind.segment());
         return Ok(0);
     }
+    let cache_root = cache_io();
+    let io = MaterializeIo {
+        cache: cache_root.as_ref(),
+        user: env,
+    };
     let cache = kind.cache_root()?;
-    let user_root = user_org_bucket(uid, kind)?;
+    let user_root = user_org_bucket(env, kind)?;
     if kind == PackageKind::Skill {
         let dockerish = crate::server_config::sandbox_tier_configured();
         // Docker / remote: guest already bind-mounts `{app_data}/org-skills`.
@@ -374,29 +445,39 @@ pub fn materialize_org_for_user(session_user_id: &str, kind: PackageKind) -> Res
             }
         }
     }
-    materialize_cache_into(uid, kind, &cache, &user_root, "org")
+    materialize_cache_into(io, uid, kind, &cache, &user_root, "org")
 }
 
 /// Copy admin `library=user` skills into `{home}/.pointer/skills/user`.
-pub fn materialize_user_dist_for_user(session_user_id: &str) -> Result<usize> {
+pub fn materialize_user_dist_for_user(
+    env: &dyn Environment,
+    session_user_id: &str,
+) -> Result<usize> {
     let uid = session_user_id.trim();
     if uid.is_empty() {
         log::info!("user-dist materialize: skip empty user");
         return Ok(0);
     }
+    let cache_root = cache_io();
+    let io = MaterializeIo {
+        cache: cache_root.as_ref(),
+        user: env,
+    };
     let cache = user_skills_dist_cache_dir()?;
-    let user_root = user_skills_bucket(uid)?;
-    materialize_cache_into(uid, PackageKind::Skill, &cache, &user_root, "user-dist")
+    let user_root = user_skills_bucket(env)?;
+    materialize_cache_into(io, uid, PackageKind::Skill, &cache, &user_root, "user-dist")
 }
 
 /// Best-effort: org (+ plugins) then user-library skill dist.
-pub fn materialize_all_for_user(session_user_id: &str) {
+///
+/// `env` 见 [`materialize_org_for_user`]。
+pub fn materialize_all_for_user(env: &dyn Environment, session_user_id: &str) {
     let uid = session_user_id.trim();
     if uid.is_empty() {
         return;
     }
     for kind in [PackageKind::Skill, PackageKind::Plugin] {
-        if let Err(err) = materialize_org_for_user(uid, kind) {
+        if let Err(err) = materialize_org_for_user(env, uid, kind) {
             log::warn!(
                 "org materialize kind={} user={}: {err:#}",
                 kind.segment(),
@@ -404,7 +485,7 @@ pub fn materialize_all_for_user(session_user_id: &str) {
             );
         }
     }
-    if let Err(err) = materialize_user_dist_for_user(uid) {
+    if let Err(err) = materialize_user_dist_for_user(env, uid) {
         log::warn!(
             "user-dist materialize user={}: {err:#}",
             crate::user_key::user_key(uid)
@@ -412,26 +493,41 @@ pub fn materialize_all_for_user(session_user_id: &str) {
     }
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+/// 该用户树的视图，给「只有 uid、没有现成环境」的物化 / 反物化调用点用。
+///
+/// 启用 / 禁用 / 按需安装都发生在设置侧，容器可能还没建：写的又是容器要挂载的那份
+/// 宿主用户树，所以取 `EnvUse::Bootstrap`（与 `SessionEnv::open_local` 同一理由）。
+/// 这不是回落——拿不到环境就报错，调用方不退回整机宿主视图。
+fn user_tree_env(session_user_id: &str) -> Result<Arc<dyn Environment>> {
+    crate::env::session_env::user_env(
+        session_user_id,
+        crate::env::session_env::EnvUse::Bootstrap,
+    )
+}
+
 /// 插件目录的内容哈希：所有文件的 (相对路径, 内容 sha256) 排序后再哈希。
 /// 技能用 `SKILL.md` 单文件哈希就够，插件没有统一入口文件，只能整目录算。
-pub fn plugin_dir_hash(dir: &Path) -> Result<String> {
+///
+/// `io` 按目录归属给：共享缓存里的包用 [`cache_io`]，用户树里的副本用调用方传的
+/// 用户环境（读用户文件不能借宿主视图）。
+pub fn plugin_dir_hash(io: &dyn Environment, dir: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
 
+    let opts = crate::env::WalkOptions::new(64)
+        .with_hidden(true)
+        .with_git_metadata(false);
     let mut files: Vec<(String, String)> = Vec::new();
-    for entry in walkdir::WalkDir::new(dir).follow_links(false) {
-        let entry = entry?;
-        if !entry.file_type().is_file() {
+    for entry in io.walk(dir, opts)? {
+        if entry.is_dir || entry.is_symlink {
             continue;
         }
         let rel = entry
-            .path()
+            .path
             .strip_prefix(dir)
-            .unwrap_or(entry.path())
+            .unwrap_or(&entry.path)
             .to_string_lossy()
             .replace('\\', "/");
-        let digest = Sha256::digest(fs::read(entry.path())?);
+        let digest = Sha256::digest(io.read_file(&entry.path)?);
         files.push((rel, format!("{digest:x}")));
     }
     files.sort();
@@ -483,10 +579,11 @@ fn is_enabled(
     }
 }
 
-fn dir_hash(kind: PackageKind, dir: &Path) -> Result<String> {
+/// 目录内容哈希：`io` 必须是这个目录所属的那一侧（缓存 / 用户树）。
+fn dir_hash(io: &dyn Environment, kind: PackageKind, dir: &Path) -> Result<String> {
     match kind {
-        PackageKind::Skill => provenance::skill_dir_hash(crate::env::process_io().as_ref(), dir),
-        PackageKind::Plugin => plugin_dir_hash(dir),
+        PackageKind::Skill => provenance::skill_dir_hash(io, dir),
+        PackageKind::Plugin => plugin_dir_hash(io, dir),
     }
 }
 
@@ -547,11 +644,11 @@ struct ManifestEntry {
     local_hash: String,
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn read_manifest(root: &Path) -> HashMap<String, ManifestEntry> {
+/// 读下发台账。`io` 必须是 `root` 所属的那一侧：缓存用 [`cache_io`]，用户树用调用方
+/// 传进来的用户环境（用户文件不借宿主视图读）。
+fn read_manifest(io: &dyn Environment, root: &Path) -> HashMap<String, ManifestEntry> {
     let mut out = HashMap::new();
-    let Ok(raw) = fs::read_to_string(root.join(ORG_MANIFEST)) else {
+    let Ok(raw) = io.read_to_string(&root.join(ORG_MANIFEST)) else {
         return out;
     };
     for line in raw.lines() {
@@ -576,9 +673,11 @@ fn read_manifest(root: &Path) -> HashMap<String, ManifestEntry> {
     out
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn write_manifest(root: &Path, entries: &HashMap<String, ManifestEntry>) -> Result<()> {
+fn write_manifest(
+    io: &dyn Environment,
+    root: &Path,
+    entries: &HashMap<String, ManifestEntry>,
+) -> Result<()> {
     let path = root.join(ORG_MANIFEST);
     let mut slugs: Vec<&String> = entries.keys().collect();
     slugs.sort();
@@ -591,8 +690,8 @@ fn write_manifest(root: &Path, entries: &HashMap<String, ManifestEntry>) -> Resu
         ));
     }
     let tmp = root.join(format!("{ORG_MANIFEST}.part"));
-    fs::write(&tmp, body.as_bytes())?;
-    fs::rename(&tmp, &path)?;
+    io.write_file(&tmp, body.as_bytes())?;
+    io.rename(&tmp, &path)?;
     Ok(())
 }
 
@@ -618,9 +717,9 @@ pub struct SyncReport {
     pub failed: Vec<(String, String)>,
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 纯计算：对比本地目录与远端清单，决定要下载/删除什么。不碰网络。
+///
+/// `root` 是共享下发缓存（系统资源），IO 走 [`cache_io`]；用户树不经过这里。
 ///
 /// `enabled` 是「已启用集合」（install key 口径：技能 = 资源 slug，插件 = plugin_id）。
 /// 平台包按需下发：只有已启用的包才下载；未启用的只留元数据（`deferred`）。
@@ -632,7 +731,8 @@ pub fn plan(
     enabled: &HashSet<String>,
 ) -> Result<SyncPlan> {
     let mut out = SyncPlan::default();
-    let manifest = read_manifest(root);
+    let io = cache_io();
+    let manifest = read_manifest(io.as_ref(), root);
     let mut remote: HashSet<String> = HashSet::new();
 
     for skill in &catalog.skills {
@@ -652,7 +752,7 @@ pub fn plan(
         let dir = root.join(&key);
         let entry = manifest.get(&key);
 
-        if !dir.is_dir() {
+        if !io.metadata(&dir).map(|m| m.is_dir).unwrap_or(false) {
             // 平台包按需下发：只有已启用的包才下载，其余留元数据等员工启用。
             if !is_enabled(kind, skill, &key, enabled) {
                 out.deferred.push(skill.clone());
@@ -674,7 +774,7 @@ pub fn plan(
             continue;
         };
 
-        let current = dir_hash(kind, &dir).ok();
+        let current = dir_hash(io.as_ref(), kind, &dir).ok();
         if current.as_deref() != Some(entry.local_hash.as_str()) {
             out.blocked
                 .push((key, "本地已修改，跳过覆盖".to_string()));
@@ -688,13 +788,15 @@ pub fn plan(
         }
     }
 
-    if root.is_dir() {
-        for entry in fs::read_dir(root).with_context(|| format!("读取 {}", root.display()))? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_dir() {
+    if io.metadata(root).map(|m| m.is_dir).unwrap_or(false) {
+        for entry in io
+            .list_dir(root)
+            .with_context(|| format!("读取 {}", root.display()))?
+        {
+            if !entry.is_dir {
                 continue;
             }
+            let path = entry.path;
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -703,7 +805,7 @@ pub fn plan(
             }
             let unmodified = manifest
                 .get(name)
-                .and_then(|e| dir_hash(kind, &path).ok().map(|c| c == e.local_hash))
+                .and_then(|e| dir_hash(io.as_ref(), kind, &path).ok().map(|c| c == e.local_hash))
                 .unwrap_or(false);
             if unmodified {
                 out.remove.push(name.to_string());
@@ -717,9 +819,9 @@ pub fn plan(
     Ok(out)
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 /// 把计划落到磁盘。`packages` 里是要下载的包的字节（key = 安装目录名）。
+///
+/// `root` 是共享下发缓存（系统资源），IO 走 [`cache_io`]；用户树不经过这里。
 pub fn apply(
     root: &Path,
     kind: PackageKind,
@@ -733,7 +835,8 @@ pub fn apply(
     };
     report.failed.extend(plan.blocked.iter().cloned());
 
-    let mut manifest = read_manifest(root);
+    let io = cache_io();
+    let mut manifest = read_manifest(io.as_ref(), root);
     let mut manifest_dirty = false;
 
     for skill in &plan.download {
@@ -755,17 +858,17 @@ pub fn apply(
             PackageKind::Skill => {
                 let target = root.join(&key);
                 // Preserve .venv on the final slug dir across zip replace / rename.
-                super::runtime_dirs::with_preserved_skill_runtime_dirs(&target, || {
+                super::runtime_dirs::with_preserved_skill_runtime_dirs(io.as_ref(), &target, || {
                     external::import_skill_zip_into(root, bytes).and_then(|(dir_name, path)| {
                         if dir_name == key {
                             return Ok(path);
                         }
                         // zip 里的技能名与资源 slug 可能不同（中文名 vs 英文 slug），
                         // 目录统一按 slug 命名，避免两套名字并存。
-                        if target.exists() {
-                            fs::remove_dir_all(&target)?;
+                        if io.exists(&target) {
+                            io.remove_dir_all(&target)?;
                         }
-                        fs::rename(&path, &target).with_context(|| {
+                        io.rename(&path, &target).with_context(|| {
                             format!("重命名 {} -> {}", path.display(), target.display())
                         })?;
                         Ok(target.clone())
@@ -793,7 +896,7 @@ pub fn apply(
         };
 
         match installed.and_then(|target| {
-            let local_hash = dir_hash(kind, &target)?;
+            let local_hash = dir_hash(io.as_ref(), kind, &target)?;
             Ok((target, local_hash))
         }) {
             Ok((_target, local_hash)) => {
@@ -813,7 +916,7 @@ pub fn apply(
 
     for key in &plan.remove {
         let dir = root.join(key);
-        if let Err(err) = fs::remove_dir_all(&dir) {
+        if let Err(err) = io.remove_dir_all(&dir) {
             report
                 .failed
                 .push((key.clone(), format!("删除失败：{err}")));
@@ -825,7 +928,7 @@ pub fn apply(
     }
 
     if manifest_dirty {
-        write_manifest(root, &manifest)?;
+        write_manifest(io.as_ref(), root, &manifest)?;
     }
 
     Ok(report)
@@ -841,21 +944,20 @@ struct Policy {
     default_on: Vec<String>,
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+/// 策略文件在共享缓存里（`{app_data}/org-skills|user-skills-dist`）：系统资源，
+/// 走 [`cache_io`]。用户树里的那份是 `materialize_cache_into` 复制过去的镜像。
 fn write_policy(root: &Path, default_on: Vec<String>) -> Result<()> {
+    let io = cache_io();
     let path = root.join(POLICY_FILE);
     let body = serde_json::to_vec_pretty(&Policy { default_on })?;
     let tmp = root.join(format!("{POLICY_FILE}.part"));
-    fs::write(&tmp, &body)?;
-    fs::rename(&tmp, &path)?;
+    io.write_file(&tmp, &body)?;
+    io.rename(&tmp, &path)?;
     Ok(())
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn read_policy(root: &Path) -> Vec<String> {
-    let Ok(raw) = fs::read_to_string(root.join(POLICY_FILE)) else {
+    let Ok(raw) = cache_io().read_to_string(&root.join(POLICY_FILE)) else {
         return Vec::new();
     };
     serde_json::from_str::<Policy>(&raw)
@@ -874,8 +976,6 @@ fn policy_root_for_default_on() -> Option<PathBuf> {
     external::org_skills_cache_dir().ok()
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn cached_default_on() -> Vec<String> {
     use std::sync::OnceLock;
 
@@ -884,10 +984,10 @@ fn cached_default_on() -> Vec<String> {
         return Vec::new();
     };
     let path = root.join(POLICY_FILE);
-    let Ok(meta) = fs::metadata(&path) else {
+    let Ok(meta) = cache_io().metadata(&path) else {
         return Vec::new();
     };
-    let key = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
+    let key = (meta.modified.unwrap_or(std::time::UNIX_EPOCH), meta.len);
 
     let cell = CACHE.get_or_init(|| std::sync::Mutex::new(None));
     let mut guard = match cell.lock() {
@@ -917,21 +1017,18 @@ pub fn default_on_skill_ids() -> Vec<String> {
 /// 目录缓存：让 UI 能列出「企业提供了哪些插件、哪些还没装」。
 const CATALOG_CACHE: &str = ".org_catalog.json";
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn write_catalog_cache(root: &Path, catalog: &Catalog) -> Result<()> {
+    let io = cache_io();
     let path = root.join(CATALOG_CACHE);
     let body = serde_json::to_vec_pretty(catalog)?;
     let tmp = root.join(format!("{CATALOG_CACHE}.part"));
-    fs::write(&tmp, &body)?;
-    fs::rename(&tmp, &path)?;
+    io.write_file(&tmp, &body)?;
+    io.rename(&tmp, &path)?;
     Ok(())
 }
 
-// 宿主访问例外：组织技能/插件同步在 `host::skills_root()` 与 `host::plugins_root()` 下（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn read_catalog_cache_at(root: &Path) -> Vec<RemoteSkill> {
-    let Ok(raw) = fs::read_to_string(root.join(CATALOG_CACHE)) else {
+    let Ok(raw) = cache_io().read_to_string(&root.join(CATALOG_CACHE)) else {
         return Vec::new();
     };
     serde_json::from_str::<Catalog>(&raw)
@@ -1357,14 +1454,17 @@ async fn install_item(
     };
     let report = apply(&root, kind, &plan, &packages)?;
     if let Some(uid) = session_user_id.map(str::trim).filter(|uid| !uid.is_empty()) {
+        // 物化写的是该用户树：容器可能还没建（启用 / 按需安装都发生在设置侧），
+        // 只能看宿主上的用户两棵树，所以是 `EnvUse::Bootstrap`。
+        let env = user_tree_env(uid)?;
         if kind == PackageKind::Skill && item.is_user_library() {
-            if let Err(err) = materialize_user_dist_for_user(uid) {
+            if let Err(err) = materialize_user_dist_for_user(env.as_ref(), uid) {
                 log::warn!(
                     "user-dist materialize after install failed user={}: {err:#}",
                     crate::user_key::user_key(uid)
                 );
             }
-        } else if let Err(err) = materialize_org_for_user(uid, kind) {
+        } else if let Err(err) = materialize_org_for_user(env.as_ref(), uid, kind) {
             log::warn!(
                 "org {} materialize after install failed user={}: {err:#}",
                 kind.segment(),
@@ -1380,8 +1480,8 @@ async fn install_item(
 /// 技能的用户树 `skills/org` 是共享缓存的软链，两处删的是同一个目录；
 /// 插件的用户树是拷贝，需要两边各删一次。`library=user` 的副本只在目录里
 /// 确认是平台包时才删（避免误删员工自己导入的同名技能）。
-// 宿主访问例外：删的是 `host::app_data()` 下的下发缓存与 `host::user_home` 下的用户树。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+///
+/// 缓存侧走 [`cache_io`]（系统资源），用户树侧走 [`user_tree_env`]（该用户树视图）。
 pub fn disable_package(kind: PackageKind, key: &str, session_user_id: &str) -> Result<bool> {
     let key = key.trim();
     if key.is_empty() || key.contains(['/', '\\']) || key.contains("..") {
@@ -1393,23 +1493,25 @@ pub fn disable_package(kind: PackageKind, key: &str, session_user_id: &str) -> R
         .find(|item| catalog_item_matches(kind, item, key));
     let mut removed = false;
 
+    let cache = cache_io();
     let mut cache_roots = vec![kind.cache_root()?];
     if kind == PackageKind::Skill {
         cache_roots.push(user_skills_dist_cache_dir()?);
     }
     for root in &cache_roots {
-        removed |= remove_package_dir(&root.join(key))?;
+        removed |= remove_package_dir(cache.as_ref(), &root.join(key))?;
     }
 
     let uid = session_user_id.trim();
     if !uid.is_empty() {
-        if let Ok(user_root) = user_org_bucket(uid, kind) {
-            removed |= remove_package_dir(&user_root.join(key))?;
+        let env = user_tree_env(uid)?;
+        if let Ok(user_root) = user_org_bucket(env.as_ref(), kind) {
+            removed |= remove_package_dir(env.as_ref(), &user_root.join(key))?;
         }
         let user_library = item.as_ref().is_some_and(|item| item.is_user_library());
         if kind == PackageKind::Skill && user_library {
-            if let Ok(user_root) = user_skills_bucket(uid) {
-                removed |= remove_package_dir(&user_root.join(key))?;
+            if let Ok(user_root) = user_skills_bucket(env.as_ref()) {
+                removed |= remove_package_dir(env.as_ref(), &user_root.join(key))?;
             }
         }
     }
@@ -1425,13 +1527,12 @@ pub fn disable_package(kind: PackageKind, key: &str, session_user_id: &str) -> R
     Ok(removed)
 }
 
-// 宿主访问例外：删的是下发缓存与用户树里的包目录（`host::app_data()` / `host::user_home`）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn remove_package_dir(dir: &Path) -> Result<bool> {
-    if !dir.is_dir() {
+fn remove_package_dir(io: &dyn Environment, dir: &Path) -> Result<bool> {
+    if !io.metadata(dir).map(|m| m.is_dir).unwrap_or(false) {
         return Ok(false);
     }
-    fs::remove_dir_all(dir).with_context(|| format!("删除 {}", dir.display()))?;
+    io.remove_dir_all(dir)
+        .with_context(|| format!("删除 {}", dir.display()))?;
     Ok(true)
 }
 
@@ -1441,10 +1542,11 @@ pub fn forget_package(kind: PackageKind, key: &str) -> Result<()> {
     if kind == PackageKind::Skill {
         roots.push(user_skills_dist_cache_dir()?);
     }
+    let io = cache_io();
     for root in roots {
-        let mut manifest = read_manifest(&root);
+        let mut manifest = read_manifest(io.as_ref(), &root);
         if manifest.remove(key).is_some() {
-            write_manifest(&root, &manifest)?;
+            write_manifest(io.as_ref(), &root, &manifest)?;
         }
     }
     Ok(())
@@ -1552,7 +1654,7 @@ fn temp_root(tag: &str) -> std::path::PathBuf {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    fs::create_dir_all(&path).expect("temp root");
+    std::fs::create_dir_all(&path).expect("temp root");
     path
 }
 
@@ -1621,6 +1723,7 @@ mod tests {
     // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
+    use std::fs;
 
     fn catalog_with(skills: Vec<RemoteSkill>) -> Catalog {
         Catalog {
@@ -1664,7 +1767,7 @@ mod tests {
         assert_eq!(report.installed, vec!["travel"]);
         assert!(root.join("travel/SKILL.md").is_file());
 
-        let manifest = read_manifest(&root);
+        let manifest = read_manifest(cache_io().as_ref(), &root);
         let entry = manifest.get("travel").expect("manifest entry");
         assert_eq!(entry.remote_hash, "zip-hash-v1");
         assert_eq!(
@@ -1716,7 +1819,9 @@ mod tests {
         let mut packages = HashMap::new();
         packages.insert("travel".to_string(), build_zip("travel", "# v2"));
         apply(&root, PackageKind::Skill, &plan2, &packages).expect("apply");
-        let entry = read_manifest(&root).remove("travel").expect("entry");
+        let entry = read_manifest(cache_io().as_ref(), &root)
+            .remove("travel")
+            .expect("entry");
         assert_eq!(entry.remote_hash, "zip-hash-v2");
 
         let _ = fs::remove_dir_all(&root);
@@ -1734,7 +1839,9 @@ mod tests {
         let report = apply(&root, PackageKind::Skill, &plan2, &HashMap::new()).expect("apply");
         assert_eq!(report.removed, vec!["travel"]);
         assert!(!root.join("travel").exists());
-        assert!(read_manifest(&root).get("travel").is_none());
+        assert!(read_manifest(cache_io().as_ref(), &root)
+            .get("travel")
+            .is_none());
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1813,7 +1920,9 @@ mod tests {
         let report = apply(&root, PackageKind::Plugin, &plan1, &packages).expect("apply");
         assert_eq!(report.installed, vec!["com.example.demo"]);
         assert!(root.join("com.example.demo/pointer-plugin.toml").is_file());
-        assert!(read_manifest(&root).get("com.example.demo").is_some());
+        assert!(read_manifest(cache_io().as_ref(), &root)
+            .get("com.example.demo")
+            .is_some());
 
         // 第二次：哈希不变 → 不重装
         let enabled = enabled_all(&catalog, PackageKind::Plugin);
@@ -1983,6 +2092,7 @@ mod tests {
         .unwrap();
         write_catalog_cache(&cache, &catalog_with(vec![remote("travel", "h1")])).unwrap();
         write_manifest(
+            cache_io().as_ref(),
             &cache,
             &HashMap::from([(
                 "travel".to_string(),
@@ -1998,7 +2108,9 @@ mod tests {
         assert!(removed, "禁用一个已下载的包应真的删掉目录");
         assert!(!skill.exists(), "缓存里的包目录应被删除");
         assert!(
-            read_manifest(&cache).get("travel").is_none(),
+            read_manifest(cache_io().as_ref(), &cache)
+                .get("travel")
+                .is_none(),
             "台账也要清掉"
         );
 
@@ -2162,6 +2274,7 @@ mod tests {
         .unwrap();
         let hash = provenance::skill_dir_hash(crate::env::process_io().as_ref(), &skill).unwrap();
         write_manifest(
+            cache_io().as_ref(),
             &cache,
             &HashMap::from([(
                 "travel".to_string(),
@@ -2174,10 +2287,11 @@ mod tests {
         .unwrap();
         write_policy(&cache, vec!["travel".into()]).unwrap();
 
-        let n = materialize_org_for_user("u-org-mat", PackageKind::Skill).unwrap();
+        let env = user_tree_env("u-org-mat").expect("user tree env");
+        let n = materialize_org_for_user(env.as_ref(), "u-org-mat", PackageKind::Skill).unwrap();
         // Symlink may already exist from ensure_user_layout (0) or be created here (1).
         assert!(n <= 1, "unexpected materialize count {n}");
-        let user_root = user_org_bucket("u-org-mat", PackageKind::Skill).unwrap();
+        let user_root = user_org_bucket(env.as_ref(), PackageKind::Skill).unwrap();
         assert!(
             crate::skills::shared_link::is_symlink_to(&user_root, &cache),
             "org bucket should symlink to shared cache"
@@ -2187,7 +2301,7 @@ mod tests {
         assert!(external::is_org_skills_path(&user_root.join("travel")));
 
         // Second pass: symlink already correct → no refresh.
-        let n2 = materialize_org_for_user("u-org-mat", PackageKind::Skill).unwrap();
+        let n2 = materialize_org_for_user(env.as_ref(), "u-org-mat", PackageKind::Skill).unwrap();
         assert_eq!(n2, 0);
     }
 
@@ -2207,6 +2321,7 @@ mod tests {
         .unwrap();
         let hash = provenance::skill_dir_hash(crate::env::process_io().as_ref(), &skill).unwrap();
         write_manifest(
+            cache_io().as_ref(),
             &cache,
             &HashMap::from([(
                 "notes".to_string(),
@@ -2218,10 +2333,73 @@ mod tests {
         )
         .unwrap();
 
-        let n = materialize_user_dist_for_user("u-user-mat").unwrap();
+        let env = user_tree_env("u-user-mat").expect("user tree env");
+        let n = materialize_user_dist_for_user(env.as_ref(), "u-user-mat").unwrap();
         assert_eq!(n, 1);
-        let user_root = user_skills_bucket("u-user-mat").unwrap();
+        let user_root = user_skills_bucket(env.as_ref()).unwrap();
         assert!(user_root.join("notes").join("SKILL.md").is_file());
+    }
+
+    /// 物化落在 Bootstrap 用户树：`env.home_root()/.pointer/skills/...`。
+    ///
+    /// 建环境期只能看宿主上的用户两棵树（`user_host_view_env` 与 `EnvUse::Bootstrap`
+    /// 同一实现），物化必须写进这棵树的 `skills/org`（共享缓存软链）。
+    #[test]
+    fn materialize_writes_into_bootstrap_home_root() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let uid = "u-bootstrap-home";
+        let cache = PackageKind::Skill.cache_root().unwrap();
+        let skill = cache.join("travel");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: travel\ndescription: org travel\n---\nbody\n",
+        )
+        .unwrap();
+        let hash = provenance::skill_dir_hash(crate::env::process_io().as_ref(), &skill).unwrap();
+        write_manifest(
+            cache_io().as_ref(),
+            &cache,
+            &HashMap::from([(
+                "travel".to_string(),
+                ManifestEntry {
+                    remote_hash: "r1".into(),
+                    local_hash: hash,
+                },
+            )]),
+        )
+        .unwrap();
+
+        // Bootstrap 用户树视图（`EnvUse::Bootstrap` 的实现）。
+        let env = crate::env::session_env::user_host_view_env(uid).expect("bootstrap env");
+        // 整条物化链（org 技能 + 插件 + 用户库）都只拿到这一份用户树视图。
+        materialize_all_for_user(env.as_ref(), uid);
+
+        let skill_md = env
+            .home_root()
+            .join(".pointer")
+            .join("skills")
+            .join("org")
+            .join("travel")
+            .join("SKILL.md");
+        assert!(
+            env.metadata(&skill_md).map(|m| m.is_file).unwrap_or(false),
+            "物化应落在 Bootstrap 用户树 {}",
+            skill_md.display()
+        );
+        // 用户树之外写不进去：这份视图的路径表只挂该用户 home / data（+ 共享技能树），
+        // 物化链拿到的环境不会把宿主当成自己的根。
+        let outside = temp.path().join("outside-user-tree.txt");
+        let denied = env.write_file(&outside, b"escape");
+        assert!(
+            denied.is_err(),
+            "Bootstrap 用户树视图不该能写 {}（写到了整机直通）",
+            outside.display()
+        );
+        assert!(!outside.exists(), "越界写入不应落盘");
     }
 
     /// 目录里有的平台技能，未启用就不进注册表、也不注入 `<available_skills>`；

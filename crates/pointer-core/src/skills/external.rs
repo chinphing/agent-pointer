@@ -629,7 +629,10 @@ pub fn import_skill_zip_to(
 
         let target = root.join(manifest.name.trim());
         let target_io = crate::env::io_for_path(&target)?;
-        let extract_result = super::runtime_dirs::with_preserved_skill_runtime_dirs(&target, || {
+        let extract_result = super::runtime_dirs::with_preserved_skill_runtime_dirs(
+            target_io.as_ref(),
+            &target,
+            || {
             if target_io.exists(&target) {
                 log::info!(
                     "skill_import: replacing existing user-library skill {}",
@@ -704,7 +707,7 @@ pub fn import_skill_zip_into(root: &Path, bytes: &[u8]) -> Result<(String, PathB
     let dir_name = manifest.name.trim().to_string();
     let target = root.join(&dir_name);
     let target_io = crate::env::io_for_path(&target)?;
-    super::runtime_dirs::with_preserved_skill_runtime_dirs(&target, || {
+    super::runtime_dirs::with_preserved_skill_runtime_dirs(target_io.as_ref(), &target, || {
         if target_io.exists(&target) {
             target_io.remove_dir_all(&target)?;
         }
@@ -849,7 +852,7 @@ fn install_skill_dir_internal(
             return load_skill_from_dir(env, &target);
         }
     }
-    super::runtime_dirs::with_preserved_skill_runtime_dirs(&target, || {
+    super::runtime_dirs::with_preserved_skill_runtime_dirs(target_io.as_ref(), &target, || {
         if target_io.exists(&target) {
             target_io.remove_dir_all(&target)?;
         }

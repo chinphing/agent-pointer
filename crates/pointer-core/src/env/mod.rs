@@ -1905,12 +1905,8 @@ mod tests {
         ("server_workspace.rs", System, "`{app_data}/{login_user}`", "服务端作用域工作区，不属于用户卷", "", 3),
         ("session_sandbox.rs", System, "`{app_data}/session-sandboxes`", "沙箱根目录", "", 5),
         ("shell_env.rs", System, "`/etc/shells` + `which`", "探测宿主 shell", "", 3),
-        ("skills/curator.rs", UserVolume, "`~/.pointer/skills/{bucket}/…`", "技能库保洁扫描与元数据", "保洁在后台线程跑，要注入 `ProcessCtx`；扫描 / 归档走 `Environment`", 13),
-        ("skills/external_probe.rs", UserVolume, "`~/.claude`、`~/.codex`", "扫外部技能源", "外部源在 OS 主目录，env 要暴露 `home_root()` 才能扫", 6),
-        ("skills/mod.rs", UserVolume, "`~/` 前缀展开成 `{home}`", "`~/` 前缀展开", "展开用 `env.home_root()` 而不是 `dirs::home_dir()`", 1),
-        ("skills/org_sync.rs", UserVolume, "`~/.pointer/skills`、`~/.pointer/plugins`、`{app_data}/org-skills`", "组织技能 / 插件同步", "同步在后台线程跑，要注入 `ProcessCtx`；拷贝 / 改名走 `Environment`；禁用删包（缓存 + 用户树）同属宿主下发目录", 48),
-        ("skills/runtime_dirs.rs", UserVolume, "`~/.pointer/skills/{bucket}/…` 的暂存目录", "技能运行时目录暂存 / 恢复", "暂存与恢复改走 `Environment::rename` / `remove_dir_all`，根由会话 env 给", 9),
-        ("skills/shared_link.rs", UserVolume, "`~/.pointer/skills` 下的共享桶符号链接", "共享桶符号链接", "`Environment` 还没有 symlink / read_link / symlink_metadata，要先补 API 再迁", 17),
+        ("skills/org_sync.rs", System, "`{app_data}/org-skills`、`{app_data}/org-plugins`、`{app_data}/user-skills-dist`（共享下发缓存）", "企业包缓存在应用数据目录，所有用户共用，不在任何用户卷内；模块内已无 `std::fs` 直连（处数 0），只剩 `cache_io()` 这一处 `host_env()`，见 `HOST_ENV_CALLERS`。用户树（`{home}/.pointer/skills|plugins/...`）的读写全部走调用方传入的 `&dyn Environment`", "", 0),
+        ("skills/shared_link.rs", UserVolume, "`~/.pointer/skills` 下的共享桶符号链接", "共享桶符号链接：建目录 / 改名 / 删除已走 `process_io()`，仅剩符号链接探测与创建", "`Environment` 还没有 symlink / read_link / symlink_metadata API（`metadata` / `canonicalize` 会跟出软链，`is_symlink` 恒 false），补 API 后再迁剩下的 4 处", 4),
         ("storage.rs", System, "`{app_data}`（+ 每用户标记 `{app_data}/users/{key}/home/.pointer/legacy_settings_migration.done`、旧版 `~/.pointer`）", "应用数据目录的推导与创建——`host::app_data()` 的实现来源；每用户旧数据迁移标记也落在这里", "", 57),
         ("storage_migration.rs", UserVolume, "`{app_data}/users/{key}/home|data`（源是旧 `{app_data}`）", "应用数据目录迁移：把旧 `{app_data}` 摊到用户卷", "迁移本身就是在写用户卷：目标根要由 `env.home_root()` / `env.data_root()` 给，落盘走 `Environment`", 12),
         ("task_board/persistence/sqlite.rs", System, "`{app_data}/task_boards`", "任务看板库目录", "", 1),
@@ -2376,11 +2372,13 @@ mod tests {
     /// 改数字。改之前先回答：这条访问为什么必须留在宿主？它写的是用户文件吗？
     #[test]
     fn user_volume_host_access_count_is_frozen() {
-        // 阶段 3 步 4：`memory/store.rs` 的 9 处迁完（目录由 `env.data_root()` 给、
-        // 读写走 `Environment`），条目删行，42 → 41。
+        // 阶段 3 步 5 上半：技能层 6 个模块迁移完成——`skills/mod.rs`、`skills/org_sync.rs`、
+        // `skills/curator.rs`、`skills/external_probe.rs`、`skills/runtime_dirs.rs` 已归零删行，
+        // 只留 `skills/shared_link.rs`（Environment 缺 symlink / read_link / symlink_metadata），
+        // 41 → 36。
         assert_eq!(
             user_volume_host_access_count(),
-            41,
+            36,
             "用户卷（UserVolume）宿主直连的条目数变了：新增请先确认写的是用户文件，\
              并把迁移说明写进 HOST_ACCESS_EXEMPTIONS；迁移走请删行。"
         );
@@ -2460,11 +2458,21 @@ mod tests {
     /// `EnvUse::Bootstrap` 的调用点白名单：(模块路径, 用途说明)。
     ///
     /// Bootstrap 只给「建环境流程」用——技能物化发生在环境建好之前，先有鸡后有蛋。
-    /// 现在还没有调用点；阶段 3 迁技能 / 设置页 / org_sync 时才逐条登记这三处：
-    /// `SessionEnv::open_local`、`chat_service/app_state.rs` 的 `settings_user_env`、
-    /// `org_sync` 的用户循环。别处拿 Bootstrap 等于把宿主视图当后台任务环境用，
-    /// 卷不在宿主上时就是写到空处。
-    const BOOTSTRAP_CALLERS: &[(&str, &str)] = &[];
+    /// 别处拿 Bootstrap 等于把宿主视图当后台任务环境用，卷不在宿主上时就是写到空处。
+    const BOOTSTRAP_CALLERS: &[(&str, &str)] = &[
+        (
+            "env/session.rs",
+            "`SessionEnv::open_local`：建环境第一步，物化企业包写用户树；此时还没有会话环境",
+        ),
+        (
+            "chat_service/app_state.rs",
+            "`settings_user_env`：设置页/启用动作在容器之前把企业包物化进该用户树",
+        ),
+        (
+            "skills/org_sync.rs",
+            "物化 / 反物化 / 按需安装的入口：只有 uid、没有现成会话环境，写的是容器要挂载的宿主用户树",
+        ),
+    ];
 
     /// `EnvUse::Volume` 的调用点白名单：(模块路径, 为什么必须在这里落盘)。
     ///
@@ -2476,6 +2484,61 @@ mod tests {
         "media/store.rs",
         "上传附件 / 生成媒体 / 语音产物的落盘：新会话第一条消息带附件时容器还没建，文件必须先写进用户卷",
     )];
+
+    /// `host_env()` 的调用点白名单：(模块路径, 理由, 登记处数)。
+    ///
+    /// `host_env()` 是 [`crate::env::LocalEnv::new`]——**整机直通**：路径表恒等，能读写
+    /// 宿主任何位置。所以它不是「走环境」，是「换个写法继续直连」。用户文件一律走调用方
+    /// 持有的 `&dyn Environment`（`home_root()` / `data_root()` + 该环境的 IO）。
+    ///
+    /// 只有碰**系统资源**的调用点能登记：`{app_data}` 下的配置 / 日志 / 缓存、宿主 OS
+    /// 探测、桌面能力、进程自身上下文。理由必须写明「碰的是哪个路径形态」，写
+    /// 「历史原因」不算。
+    ///
+    /// 模块路径相对 `crates/`（守卫扫整个 workspace）。处数冻结：多一处（新泄漏）或少
+    /// 一处（迁移走没改清单）都会红——这样已经登记过的模块里再塞一处用户文件直连也拦得住。
+    const HOST_ENV_CALLERS: &[(&str, &str, usize)] = &[
+        (
+            "pointer-core/src/host/mod.rs",
+            "`ProcessCtx::new`：进程级上下文按宿主口径构造一次，给活得比回合久的子系统（`{app_data}` 日志 / 会话库 / 媒体库）",
+            1,
+        ),
+        (
+            "pointer-core/src/media/media_marker.rs",
+            "Local 档位 MEDIA 交付：`session_io` 判为 Host 时这条路径本来就是宿主路径，沙箱档位不会走到",
+            1,
+        ),
+        (
+            "pointer-core/src/media/store.rs",
+            "`{app_data}/conversation_media` 旧附件的在线预览：`resolve_local_media_path` 解析出来的就是宿主应用数据",
+            1,
+        ),
+        (
+            "pointer-core/src/skills/external.rs",
+            "`~/.pointer/skills` 与 `{app_data}/org-skills`：宿主侧技能库根，用户布局的软链目标",
+            2,
+        ),
+        (
+            "pointer-core/src/skills/org_sync.rs",
+            "`{app_data}/org-skills`、`{app_data}/org-plugins`、`{app_data}/user-skills-dist`：共享下发缓存（`cache_io()` 是唯一入口）；用户树全部走调用方传的 env",
+            1,
+        ),
+        (
+            "pointer-core/src/worktree/session.rs",
+            "local 档位的托管 worktree：`{app_data}/worktrees` 上的 git 由入口显式绑宿主环境",
+            5,
+        ),
+        (
+            "pointer-core/src/worktree/test_support.rs",
+            "worktree 测试夹具：替真实入口显式绑宿主 git（`with_host_git`）",
+            1,
+        ),
+        (
+            "pointer-channels/src/media/audio_normalize.rs",
+            "渠道入站媒体在宿主侧下载落盘（下载器在宿主侧），归一化显式按宿主环境做",
+            1,
+        ),
+    ];
 
     /// 递归收集 `src/` 里出现某个符号的行，**只跳过 `env/`**。
     ///
@@ -2691,6 +2754,156 @@ mod tests {
         assert!(
             missing.is_empty(),
             "这些 Volume 白名单条目没写「为什么不能等容器」：{missing:?}"
+        );
+    }
+
+    /// 递归收集 `crates/` 里出现某个符号的行（**生产代码**）。
+    ///
+    /// 与 [`scan_symbol`] 的区别：根是整个 workspace 的 `crates/`（`host_env()` 不只
+    /// pointer-core 在用），跳的是 `env/` 实现与**测试代码**——集成测试（`crates/*/tests`）、
+    /// examples、`#[cfg(test)]` 门控的条目都在宿主临时目录里造夹具，本来就要整机视图。
+    /// 守卫的对象是生产代码：那里的 `host_env()` 才是「用户文件直连」的入口。
+    fn scan_crates_symbol(
+        dir: &Path,
+        crates_root: &Path,
+        needle: &str,
+        out: &mut Vec<(String, usize)>,
+    ) {
+        let rel_dir = dir
+            .strip_prefix(crates_root)
+            .unwrap_or(dir)
+            .to_string_lossy()
+            .replace('\\', "/");
+        // `env/` 是 `Environment` 的实现与 `host_env()` 的定义处：它就是宿主边界本身。
+        if rel_dir == "pointer-core/src/env" {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                // 构建产物 / 第三方源码 / 测试夹具目录不是生产代码。
+                if matches!(
+                    name.as_str(),
+                    "target" | "vendor" | "node_modules" | "tmp" | "dist"
+                ) {
+                    continue;
+                }
+                scan_crates_symbol(&path, crates_root, needle, out);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(crates_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            // `crates/<crate>/tests/**` 与 `crates/<crate>/examples/**` 都是测试代码。
+            let mut parts = rel.split('/');
+            let _crate = parts.next();
+            if matches!(parts.next(), Some("tests" | "examples")) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            let structural = structural_lines(&text);
+            let masked = cfg_test_mask(&lines, &structural);
+            for (idx, line_text) in lines.iter().enumerate() {
+                if masked[idx] {
+                    continue;
+                }
+                // 注释里提到 API 名字不算调用点。
+                if line_text.trim_start().starts_with("//") {
+                    continue;
+                }
+                if line_text.contains(needle) {
+                    out.push((rel.clone(), idx + 1));
+                }
+            }
+        }
+    }
+
+    /// 架构守卫：`host_env()` 的调用点必须在白名单里，且处数与登记一致。
+    ///
+    /// `host_env()` 是整机直通：能读写宿主任何位置。它只允许出现在**碰系统资源**的
+    /// 地方（`{app_data}` 下的缓存 / 日志、宿主 OS 探测、桌面能力）。用户文件必须走
+    /// 调用方持有的 `&dyn Environment`——否则「改成走环境」只是换了个写法继续直连，
+    /// 作用域反而从用户布局放大到整机。
+    ///
+    /// 三条断言：
+    /// 1. 符号真的在实现里（扫描器不空转）；
+    /// 2. 每个生产调用点都在 [`HOST_ENV_CALLERS`] 里，且处数与登记一致；
+    /// 3. 表里每条都真的命中（迁移走没删行 = 守卫对那个文件失明）。
+    #[test]
+    fn host_env_call_sites_are_whitelisted() {
+        const SYMBOL: &str = "host_env()";
+        assert_symbol_exists_in_env(SYMBOL, &["env/mod.rs"], 1);
+
+        let crates_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates 目录")
+            .to_path_buf();
+        assert!(
+            crates_root.join("pointer-core").is_dir(),
+            "crates 根不对：{}",
+            crates_root.display()
+        );
+        let mut hits: Vec<(String, usize)> = Vec::new();
+        scan_crates_symbol(&crates_root, &crates_root, SYMBOL, &mut hits);
+
+        let mut by_module: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (rel, line) in hits {
+            by_module.entry(rel).or_default().push(line);
+        }
+
+        let mut problems: Vec<String> = Vec::new();
+        for (rel, lines) in &by_module {
+            match HOST_ENV_CALLERS
+                .iter()
+                .find(|(module, _, _)| module_matches(module, rel))
+            {
+                None => problems.push(format!(
+                    "{rel}:{lines:?} 调了 {SYMBOL}（整机直通）：用户文件走调用方持有的 \
+                     &dyn Environment；只碰系统资源的，登记进 HOST_ENV_CALLERS 并写明是哪个路径形态"
+                )),
+                Some((module, reason, expected)) => {
+                    if reason.trim().is_empty() {
+                        problems.push(format!("{module} 的白名单条目没写理由"));
+                    }
+                    if lines.len() != *expected {
+                        problems.push(format!(
+                            "{module}：登记 {expected} 处，实际 {} 处（行 {lines:?}）",
+                            lines.len()
+                        ));
+                    }
+                }
+            }
+        }
+        for (module, _, expected) in HOST_ENV_CALLERS {
+            let actual: usize = by_module
+                .iter()
+                .filter(|(rel, _)| module_matches(module, rel))
+                .map(|(_, lines)| lines.len())
+                .sum();
+            if actual != *expected {
+                problems.push(format!(
+                    "{module}：白名单登记 {expected} 处，实际 {actual} 处（条目失效或处数变了）"
+                ));
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "host_env() 调用点门禁不通过：\n{}\n\n说明：host_env() 是整机直通，只给系统资源用；\
+             用户文件一律走 &dyn Environment。新登记要写清碰的是哪个路径形态。",
+            problems.join("\n")
         );
     }
 

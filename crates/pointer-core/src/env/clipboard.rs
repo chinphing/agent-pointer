@@ -228,9 +228,15 @@ mod tests {
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let script = bin.join("xclip");
-        let mut file = std::fs::File::create(&script).unwrap();
-        // 前台不返回：exec 只能靠超时闸门收场。
-        writeln!(file, "#!/bin/sh\nsleep 30").unwrap();
+        // 写脚本的句柄必须在 exec 之前关掉：Linux 上 exec 一个「仍被本进程以写方式
+        // 打开」的文件会返回 ETXTBSY，`sh` 于是报 exit 126，用例还没走到超时闸门就
+        // 先失败。macOS 不校验这个，本地看不出来——所以用一个块把句柄的生命周期钉死，
+        // 别让它活到下面 exec 的时候。
+        {
+            let mut file = std::fs::File::create(&script).unwrap();
+            // 前台不返回：exec 只能靠超时闸门收场。
+            writeln!(file, "#!/bin/sh\nsleep 30").unwrap();
+        }
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let env = LocalEnv::new(dir.path());

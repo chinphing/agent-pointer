@@ -461,6 +461,14 @@ mod tests {
             fs::write(host, data)?;
             Ok(())
         }
+        /// 夹具不承载「只允许一个写者」的落位：`create_new` 不该被调用。
+        fn create_new(
+            &self,
+            path: &std::path::Path,
+            _data: &[u8],
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("VolumeEnv: create_new not used: {}", path.display())
+        }
         fn list_dir(&self, _path: &std::path::Path) -> anyhow::Result<Vec<crate::env::DirEntry>> {
             anyhow::bail!("VolumeEnv: list_dir not used")
         }

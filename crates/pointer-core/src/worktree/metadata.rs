@@ -4,14 +4,14 @@
 //! git administration directory (`git rev-parse --git-path`), not in the working
 //! tree — so it never shows up in `git status` and survives branch switches.
 //!
-//! Binding is atomic: publishing uses `persist_noclobber`, so two conversations
-//! racing for the same checkout cannot both win.
+//! Binding is atomic: publishing uses `Environment::create_new` (`O_EXCL`), so two
+//! conversations racing for the same checkout cannot both win.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-use super::git::{active_git_env, git_path, read_bytes};
+use super::git::{active_git_env, git_path};
 
 const OWNER_FILENAME: &str = "pointer-thread.json";
 const OWNER_VERSION: u8 = 1;
@@ -61,13 +61,11 @@ pub(crate) fn bind_thread(checkout: &Path, thread_id: &str) -> Result<()> {
     publish_owner_record(&path, &bytes)
 }
 
-/// 发布 `pointer-thread.json`：先写同目录临时文件，再 `rename` 落位。
+/// 发布 `pointer-thread.json`：一次 `create_new`（`O_EXCL`）落位。
 ///
-/// 临时文件与落位都问调用方绑定的 `Environment`（`write_file` / `rename`）：
-/// 沙箱档位下这份记录在容器里的 git 目录中，宿主 `tempfile` 建不出来。
-/// 落位前先查目标是否已存在（并发写时后来者按「已被占用」退出），落位后再读回
-/// 确认内容是自己写的——两层检查把「两个会话都拿到同一 checkout」的窗口压到最小；
-/// `Environment` 没有 O_EXCL 语义，无法完全等价于 `persist_noclobber`。
+/// 落位问调用方绑定的 `Environment`：沙箱档位下这份记录在容器里的 git 目录中，
+/// 宿主 `tempfile` 建不出来。目标已存在时 `create_new` 自己失败——两个会话同时
+/// 抢同一 checkout 只有一个能成功，没有「先查再写」的窗口，也不会覆盖赢家。
 fn publish_owner_record(path: &Path, bytes: &[u8]) -> Result<()> {
     let env = active_git_env()?;
     let directory = path.parent().context("worktree metadata has no parent")?;
@@ -77,40 +75,13 @@ fn publish_owner_record(path: &Path, bytes: &[u8]) -> Result<()> {
             directory.display()
         )
     })?;
-    let temporary = directory.join(format!(
-        "{OWNER_FILENAME}.{}.{}.tmp",
-        std::process::id(),
-        next_temp_seq()
-    ));
-    env.write_file(&temporary, bytes).with_context(|| {
-        format!(
-            "cannot write worktree metadata temp {}",
-            temporary.display()
-        )
-    })?;
-    if env.metadata(path).is_ok() {
-        let _ = env.remove_file(&temporary);
-        bail!("worktree was concurrently assigned to another conversation");
-    }
-    env.rename(&temporary, path)
-        .with_context(|| format!("cannot write worktree owner at {}", path.display()))?;
-    let published = read_bytes(path).map_err(|error| {
-        anyhow::anyhow!(
-            "cannot verify worktree owner at {}: {error}",
-            path.display()
-        )
-    })?;
-    if published != bytes {
-        bail!("worktree was concurrently assigned to another conversation");
-    }
-    Ok(())
-}
-
-/// 同进程内并发写同一目录时，临时文件名不能撞车。
-fn next_temp_seq() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    SEQ.fetch_add(1, Ordering::Relaxed)
+    env.create_new(path, bytes).map_err(|error| {
+        if crate::env::is_already_exists(&error) {
+            anyhow::anyhow!("worktree was concurrently assigned to another conversation")
+        } else {
+            error.context(format!("cannot write worktree owner at {}", path.display()))
+        }
+    })
 }
 
 fn metadata_path(checkout: &Path) -> Result<PathBuf> {
@@ -166,10 +137,10 @@ mod tests {
         });
     }
 
-    /// 原子写在**会话环境**里完成：临时文件与落位都走绑定的 `Environment`。
+    /// 原子写在**会话环境**里完成：落位走绑定的 `Environment::create_new`。
     ///
     /// 用一个只看得见用户 `home` / `data` 的环境（路径表未命中即拒绝）：写盘若还走
-    /// 宿主 `tempfile`，沙箱档位下这份记录就会落到宿主而不是容器里的 git 目录。
+    /// 宿主 `tempfile` / `fs`，沙箱档位下这份记录就会落到宿主而不是容器里的 git 目录。
     #[test]
     fn owner_record_publish_goes_through_bound_environment() {
         let root = tempfile::tempdir().unwrap();
@@ -189,14 +160,13 @@ mod tests {
             publish_owner_record(&path, bytes).expect("publish through session env");
         });
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        // 临时文件不许留在 git 目录里。
-        let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+        // `create_new` 一次落位：目录里只有这份记录，没有临时文件中转。
+        let entries: Vec<String> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".tmp"))
             .collect();
-        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        assert_eq!(entries, vec![OWNER_FILENAME.to_string()], "{entries:?}");
 
         // 目标已存在：再来一次按「已被占用」退出，内容不被覆盖。
         crate::worktree::git::with_git_env(env, || {

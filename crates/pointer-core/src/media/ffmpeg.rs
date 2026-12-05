@@ -394,6 +394,9 @@ mod tests {
         fn write_file(&self, _path: &Path, _data: &[u8]) -> anyhow::Result<()> {
             Err(denied("write_file"))
         }
+        fn create_new(&self, _path: &Path, _data: &[u8]) -> anyhow::Result<()> {
+            Err(denied("create_new"))
+        }
         fn list_dir(&self, _path: &Path) -> anyhow::Result<Vec<crate::env::DirEntry>> {
             Err(denied("list_dir"))
         }

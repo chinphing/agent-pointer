@@ -739,6 +739,43 @@ impl Environment for EnvdEnv {
         self.files.write_file(path, data)
     }
 
+    /// 原子创建：容器里没有 `O_EXCL` 的文件 API（envd 的写接口是整文件覆盖），
+    /// 所以落到 shell 的 noclobber——`set -C` 之后 `>` 以 `O_EXCL` 打开，
+    /// 目标已存在时重定向直接失败，`cat` 根本不会跑，原文件一个字节都不动。
+    fn create_new(&self, path: &Path, data: &[u8]) -> Result<()> {
+        self.ensure_guest_mapped(path)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            self.create_dir_all(parent)?;
+        }
+        super::run_blocking(|| {
+            let out = self.exec(
+                &[
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    noclobber_write_script(path),
+                ],
+                ExecOptions::new().with_cwd("/").with_stdin(data.to_vec()),
+            )?;
+            if out.success() {
+                return Ok(());
+            }
+            // noclobber 的唯一「正常」失败就是目标已存在：统一翻成 AlreadyExists，
+            // 让调用方能把「并发抢占」和真正的写失败分开。
+            if self.metadata(path).is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("{} 已存在", path.display()),
+                )
+                .into());
+            }
+            bail!(
+                "create_new {} failed: {}",
+                path.display(),
+                out.stderr_str().trim()
+            )
+        })
+    }
+
     fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>> {
         self.ensure_guest_mapped(path)?;
         super::run_blocking(|| {
@@ -1563,6 +1600,14 @@ fn sh_quote(path: &Path) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// 容器内原子写的 shell 脚本：`set -C`（noclobber）让 `>` 以 `O_EXCL` 打开。
+///
+/// 目标已存在时重定向失败、`cat` 不执行，原文件不会被截断；这里刻意不带
+/// `|| true` 之类的回落——「已经有人占了」就是要让调用方看到失败。
+fn noclobber_write_script(path: &Path) -> String {
+    format!("set -C; cat > {}", sh_quote(path))
+}
+
 fn unique_suffix() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1696,6 +1741,20 @@ mod tests {
     fn shell_quote_escapes_single_quotes() {
         assert_eq!(sh_quote(Path::new("/a b/c")), "'/a b/c'");
         assert_eq!(sh_quote(Path::new("/a'b")), "'/a'\\''b'");
+    }
+
+    /// 容器档位的 `create_new` 必须走 shell 的 noclobber：普通 `>` 会截断已有文件，
+    /// 而 envd 的写接口只能整文件覆盖。
+    #[test]
+    fn noclobber_write_script_uses_shell_noclobber() {
+        let script = noclobber_write_script(Path::new("/data/worktrees/a b/pointer-thread.json"));
+        assert!(script.contains("set -C"), "{script}");
+        assert!(
+            script.contains("cat > '/data/worktrees/a b/pointer-thread.json'"),
+            "{script}"
+        );
+        // 不许带回落：目标已存在就是要让调用方看到失败。
+        assert!(!script.contains("||"), "{script}");
     }
 
     #[test]

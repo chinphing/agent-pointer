@@ -112,6 +112,9 @@ impl<C: SandboxControl> Environment for EnvdBackedEnv<C> {
     fn write_file(&self, path: &Path, data: &[u8]) -> Result<()> {
         self.dataplane.write_file(path, data)
     }
+    fn create_new(&self, path: &Path, data: &[u8]) -> Result<()> {
+        self.dataplane.create_new(path, data)
+    }
     fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>> {
         self.dataplane.list_dir(path)
     }

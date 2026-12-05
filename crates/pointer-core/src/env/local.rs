@@ -493,6 +493,24 @@ impl Environment for LocalEnv {
         std::fs::write(&path, data).with_context(|| format!("写入失败: {}", path.display()))
     }
 
+    /// 原子创建：`create_new` 走 `O_EXCL`，目标已存在时内核直接拒绝，不会截断原文件。
+    fn create_new(&self, path: &Path, data: &[u8]) -> Result<()> {
+        let path = self.visible(path)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("无法创建目录: {}", parent.display()))?;
+            }
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("写入失败: {}", path.display()))?;
+        file.write_all(data)
+            .with_context(|| format!("写入失败: {}", path.display()))
+    }
+
     /// 宿主复制保留权限位：随包技能里的脚本靠可执行位直接运行。
     fn copy_file(&self, from: &Path, to: &Path) -> Result<()> {
         let from = self.visible(from)?;
@@ -1132,6 +1150,34 @@ mod tests {
         let target = dir.path().join("nested/deep/note.txt");
         env.write_file(&target, b"hello").unwrap();
         assert_eq!(env.read_file(&target).unwrap(), b"hello");
+    }
+
+    /// `create_new` 是「只允许一个写者」的落位：目标不存在时写成，父目录顺带建好。
+    #[test]
+    fn create_new_writes_when_target_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        let target = dir.path().join("nested/deep/pointer-thread.json");
+        env.create_new(&target, b"first").unwrap();
+        assert_eq!(env.read_file(&target).unwrap(), b"first");
+    }
+
+    /// 目标已存在时 `create_new` 必须失败（`O_EXCL`），而且原文件一个字节都不能动。
+    #[test]
+    fn create_new_refuses_to_overwrite_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(dir.path());
+        let target = dir.path().join("pointer-thread.json");
+        env.create_new(&target, b"first").unwrap();
+
+        let error = env
+            .create_new(&target, b"second")
+            .expect_err("must not clobber");
+        assert!(
+            crate::env::is_already_exists(&error),
+            "期望 AlreadyExists: {error:#}"
+        );
+        assert_eq!(env.read_file(&target).unwrap(), b"first");
     }
 
     #[test]

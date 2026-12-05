@@ -474,6 +474,16 @@ pub trait Environment: Send + Sync {
     }
     fn write_file(&self, path: &Path, data: &[u8]) -> Result<()>;
 
+    /// 目标不存在时创建并写入；已存在则失败（`O_EXCL` 语义）。
+    ///
+    /// 与 [`Environment::write_file`] 的区别：`write_file` 会覆盖，这个方法不会。
+    /// 用于「只允许一个写者」的元数据落位——两个写者同时到达时只有一个能成功，
+    /// 后来者拿到 `ErrorKind::AlreadyExists`（用 [`is_already_exists`] 判定）。
+    ///
+    /// 没有默认实现：各档位必须给出真正的原子创建，不能退化成「查一次再写」。
+    /// 父目录不存在时按 `write_file` 的惯例先创建。
+    fn create_new(&self, path: &Path, data: &[u8]) -> Result<()>;
+
     /// 复制单个文件。默认读 + 写；宿主实现保留权限位（脚本的可执行位不能丢）。
     fn copy_file(&self, from: &Path, to: &Path) -> Result<()> {
         let bytes = self.read_file(from)?;
@@ -550,6 +560,19 @@ where
     }
 }
 
+/// `create_new` 的失败是否由「目标已存在」引起。
+///
+/// 各档位把这一情形统一报成 `std::io::ErrorKind::AlreadyExists`：宿主是 `O_EXCL`
+/// 的真实 errno，容器里是 shell noclobber 失败后 stat 出的结论。调用方据此把
+/// 「并发抢占」和真正的写失败分开——两者要给的错误文案不一样。
+pub(crate) fn is_already_exists(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+    })
+}
+
 /// 测试用的**拒绝执行**环境：`kind = Headless`、恒等映射，但拒绝一切 IO。
 ///
 /// 生产代码没有「未绑定占位」环境：没有会话环境时，入口一律显式失败
@@ -624,6 +647,9 @@ impl Environment for TestDeniedEnv {
     }
     fn write_file(&self, _path: &Path, _data: &[u8]) -> Result<()> {
         Err(Self::deny("write_file"))
+    }
+    fn create_new(&self, _path: &Path, _data: &[u8]) -> Result<()> {
+        Err(Self::deny("create_new"))
     }
     fn list_dir(&self, _path: &Path) -> Result<Vec<DirEntry>> {
         Err(Self::deny("list_dir"))
@@ -1370,6 +1396,26 @@ mod tests {
         assert_ne!(denied.kind(), EnvKind::Local);
     }
 
+    /// `create_new` 的 AlreadyExists 判定要能穿过 `context` 包装。
+    ///
+    /// `worktree/metadata.rs` 靠它把「并发抢占」和真正的写失败分成两种文案，
+    /// 所以链上任何一层是 `AlreadyExists` 都必须认出来。
+    #[test]
+    fn already_exists_classifier_walks_the_context_chain() {
+        let error = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exists",
+        ))
+        .context("cannot write worktree owner");
+        assert!(is_already_exists(&error), "{error:#}");
+        assert!(!is_already_exists(&anyhow::anyhow!("disk on fire")));
+        let denied = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        assert!(!is_already_exists(&denied));
+    }
+
     /// 只实现「按路径表写宿主」的假环境：用来证明 guest 路径不会被当成宿主路径。
     struct MappedWriteEnv {
         map: PathMap,
@@ -1415,6 +1461,18 @@ mod tests {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&host, data)?;
+            Ok(())
+        }
+        fn create_new(&self, path: &Path, data: &[u8]) -> Result<()> {
+            let host = self.map.to_host(path)?;
+            if let Some(parent) = host.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&host)?;
+            std::io::Write::write_all(&mut file, data)?;
             Ok(())
         }
         fn list_dir(&self, _path: &Path) -> Result<Vec<DirEntry>> {

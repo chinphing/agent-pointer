@@ -962,6 +962,9 @@ mod tests {
         fn write_file(&self, _path: &Path, _data: &[u8]) -> Result<()> {
             anyhow::bail!("FixedMtimeEnv: write_file not used")
         }
+        fn create_new(&self, _path: &Path, _data: &[u8]) -> Result<()> {
+            anyhow::bail!("FixedMtimeEnv: create_new not used")
+        }
         fn list_dir(&self, _path: &Path) -> Result<Vec<crate::env::DirEntry>> {
             anyhow::bail!("FixedMtimeEnv: list_dir not used")
         }

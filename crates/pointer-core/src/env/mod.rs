@@ -1772,12 +1772,25 @@ mod tests {
     /// 用正则而不是 `contains`：`dirs::` 会被 `super::runtime_dirs::` 这类标识符
     /// 命中，`\b` 词边界能避开；`fs::read` 也要求前后是边界，不会吃到
     /// `tokio_fs::read_all`。
+    /// 只冻结 `std::fs::` / `fs::read|write` 是不够的：真正落盘的调用大多不带 `fs::`
+    /// 前缀（`File::create`、`OpenOptions::new().create_new(true)`），而 `use std::fs;`
+    /// 之后的裸 `fs::` 调用又完全绕开 `std::fs::` 这条。所以下面的清单按「写盘真身」
+    /// 补齐，宁可多抓一处，也不留一个静默的空转正则。
     const BYPASS_PATTERNS: &[&str] = &[
+        // 模块限定：整条路径直接点名宿主。
         r"\bstd::fs::",
         r"\btokio::fs::",
-        r"\bfs::(?:read|write|metadata|read_dir)\b",
-        r"\bCommand::new\b",
         r"\bstd::process::Command\b",
+        // 裸 `fs::`（`use std::fs;` 之后）：读、写、建删目录、改名、复制全在这里。
+        r"\bfs::",
+        // 写盘真身：`File::create` / `OpenOptions::new().create_new(true)` 不带 `fs::`。
+        r"\bFile::(?:open|create|create_new)\b",
+        r"\bOpenOptions::new\b",
+        // 字节搬运：`std::io::copy` 是「打开一个、写到另一个」的最短路径。
+        r"\bstd::io::copy\b",
+        r"\bio::copy\b",
+        // 进程与路径探测。
+        r"\bCommand::new\b",
         r"\.exists\(\)",
         r"\.is_file\(\)",
         r"\.is_dir\(\)",
@@ -1786,91 +1799,124 @@ mod tests {
         r"\btempfile::",
     ];
 
-    /// 宿主访问豁免表：(模块路径, 具名资源, 理由, 登记处数)。
+    /// 宿主访问的**资源类型**：守卫不只看「碰没碰宿主」，还看碰的是谁的文件。
     ///
-    /// 路径以 `/` 结尾按**目录前缀**匹配，否则按文件精确匹配。
+    /// 这一维度不是分类癖。上一版豁免表只有「模块 + 处数」，`media/store.rs` 那行写着
+    /// 「媒体库落盘在应用数据目录」也照样过——而它实际写的是用户数据卷
+    /// `{app_data}/users/{key}/data/attachments/{conv}`。写日志和写 500MB 附件
+    /// 在旧表里长得一模一样，所以这一列必须是被强制的枚举，不是注释。
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum HostResourceKind {
+        /// 系统资源：`{app_data}` 下的配置 / 日志 / 会话库 / 缓存、宿主 OS 探测、
+        /// 桌面能力、临时目录。丢了可以重建，不属于任何用户。
+        System,
+        /// 用户文件：用户数据卷（`{app_data}/users/{key}/home`、`.../data`）、工作区、
+        /// 用户技能 / 插件目录（`~/.pointer/skills`、`~/.pointer/plugins`），以及宿主
+        /// 文件选择器 / CLI 给出的路径。写错会丢用户数据，所以每条都要写清迁移路径。
+        UserVolume,
+    }
+
+    // 表里每行都写全路径太长，把两个变体提进来；`kind` 列仍然是被强制的枚举。
+    use HostResourceKind::{System, UserVolume};
+
+    /// 豁免表的一行：`(模块路径, 资源类型, 具名资源, 理由, 迁移说明, 登记处数)`。
     ///
-    /// 第二列必须指向 [`crate::host`] 里的具名资源或某个 `Environment` 方法：写不出
-    /// 具体资源的，说明这条访问该在阶段 3 迁走，而不是留在表里。第三列写「这一层为什么
-    /// 需要宿主」，不要写「历史原因」。
+    /// - **模块路径**：以 `/` 结尾按**目录前缀**匹配，否则按文件精确匹配。
+    /// - **资源类型**：见 [`HostResourceKind`]；`UserVolume` 条目的迁移说明不许为空。
+    /// - **具名资源**：必须写出**具体路径形态**（如 `users/{key}/data/attachments/{conv}`），
+    ///   不许写「媒体库」「应用数据」这类笼统说法——笼统说法正是上一版漏掉用户卷落盘的原因。
+    ///   不是文件系统的资源（桌面能力、进程环境）要写明是哪个 API。
+    /// - **理由**：这一层为什么需要宿主，不要写「历史原因」。
+    /// - **迁移说明**：只对 `UserVolume` 必填——「为什么现在还在宿主、改成走 env 要动什么」。
+    /// - **登记处数**：这个模块里**当前**的宿主直连处数。守卫逐模块比对：多一处（新泄漏）
+    ///   或少一处（迁移走没改清单）都会失败。所以豁免表冻结的是**存量清单**，不是许可——
+    ///   在豁免文件里再加一行 `fs::write` 一样过不了。
     ///
-    /// 第四列是这个模块里**当前**的宿主直连处数。守卫逐模块比对：多一处（新泄漏）或
-    /// 少一处（迁移走没改清单）都会失败。所以豁免表冻结的是**存量清单**，不是许可——
-    /// 在豁免文件里再加一行 `std::fs::write` 一样过不了。
+    /// 混合资源的模块（`storage.rs` 同时推 `{app_data}` 与每用户标记）按**主导资源**记一种
+    /// 类型，并在资源列写明另一类。哪天用户文件那半变成主导，就要改类型，
+    /// [`user_volume_host_access_count`] 的冻结数会跟着变。
     ///
-    /// 不在表里的文件必须走 `host::` 具名资源，或持有 `Arc<dyn Environment>` /
-    /// `&SessionCtx`。
-    const HOST_ACCESS_EXEMPTIONS: &[(&str, &str, &str, usize)] = &[
-        ("agents/computer/", "宿主桌面能力", "屏幕采集、合成输入与 osascript 都是宿主桌面能力，不进会话环境", 4),
-        ("agents/prompt_profile.rs", "host::user_home", "agent 提示词文件读 `{home}/.pointer/agents`", 1),
-        ("chat_service/app_state.rs", "Environment::create_dir_all", "建工作区与复制源文件走宿主路径；阶段 3 迁 Environment", 5),
-        ("chat_service/session_inner.rs", "Environment::metadata", "默认工作区存在性判定问的是宿主；阶段 3 迁 Environment", 2),
-        ("client_env.rs", "宿主 OS 探测", "`sw_vers` / `/etc/os-release` 描述的是宿主，不是会话", 4),
-        ("console_session.rs", "host::user_home", "控制台会话选定的目录由运维在宿主上给出", 3),
-        ("conversation_snapshot.rs", "host::app_data", "会话快照文件落在应用数据", 1),
-        ("conversation_store/db.rs", "host::app_data", "会话库文件目录", 1),
-        ("conversation_store/migrate.rs", "host::app_data", "旧版 JSON 会话库迁移", 5),
-        ("dotenv.rs", "host::install", "`.env` 查找走进程 cwd / 可执行文件旁；`read_env_file` 在没有会话环境时按宿主读（3F-2）", 6),
-        ("i18n/mod.rs", "宿主界面语言", "`defaults read` 读宿主语言", 1),
-        ("license/fingerprint.rs", "宿主硬件指纹", "`/sys/class/dmi` / `dmidecode` / `powershell` 取机器指纹", 3),
-        ("llm_prompt_dump.rs", "host::app_data", "提示词调试转储目录", 2),
-        ("logging.rs", "host::logs", "日志目录创建", 1),
-        ("login_hooks.rs", "host::user_home", "登录钩子扫服务端用户树", 9),
-        ("media/access.rs", "host::media_store", "媒体库访问控制里的路径规范化与存在性判定", 5),
-        ("media/apply.rs", "host::media_store", "媒体产物路径判定", 2),
-        ("media/exec.rs", "host::temp", "local 档位把附件暂存成临时文件再读回（remote 分支已走 env）", 4),
-        ("media/ffmpeg.rs", "host::install", "仅 local 档位走宿主 which；headless 已走 env.exec", 5),
-        ("media/filename.rs", "host::media_store", "媒体库文件名去重", 1),
-        ("media/media_marker.rs", "host::media_store", "媒体标记路径判定", 4),
-        ("media/media_ref.rs", "host::media_store", "附件本体路径", 1),
-        ("media/oss.rs", "host::app_data", "上传缓存", 2),
-        ("media/public_download.rs", "host::media_store", "公开下载把媒体库引用解析成宿主文件并做存在性 / 规范化判定；阶段 3 迁 Environment", 13),
-        ("media/reply_attachments.rs", "host::media_store", "回复附件本体", 1),
-        ("media/resolve.rs", "host::media_store", "媒体引用解析成落盘路径", 9),
-        ("media/store.rs", "host::media_store", "媒体库落盘在应用数据目录", 28),
-        ("media_generation/save.rs", "Environment::write", "生成图片落盘到会话工作区；阶段 3 迁 Environment", 1),
-        ("memory/store.rs", "host::user_home", "记忆文件在用户数据树", 2),
-        ("platform/app_access/", "宿主桌面能力", "定位并启动宿主桌面应用（mdfind / open / wmctrl / 开始菜单）", 47),
-        ("platform_auth.rs", "host::temp", "历史归档 zip 读入上传；打开浏览器走宿主命令", 4),
-        ("plugins/agents_md.rs", "host::user_home", "`~/.pointer/AGENTS.md` 与 git 根探测", 3),
-        ("plugins/hooks.rs", "host::plugins_root", "插件 hooks 清单与命令在 `record.dir` 下：用户树或 `host::app_data()/server-plugins`", 4),
-        ("plugins/importer.rs", "host::plugins_root", "插件导入源与目标都在宿主插件目录，zip 解到 `host::temp`", 34),
-        ("plugins/mcp.rs", "host::plugins_root", "sidecar 命令相对插件根目录判定", 1),
-        ("plugins/mod.rs", "host::app_data", "服务端作用域插件目录 `{app_data}/server-plugins` 扫描（该目录不在任何用户挂载点内）", 3),
-        ("plugins/registry.rs", "host::user_home", "授权状态文件在用户 Home 的 `.pointer` 状态目录（阶段 3C 起卸载删目录走 Environment）", 1),
-        ("provider.rs", "宿主诊断开关", "`POINTER_DUMP_STREAM_BODY` 指定的请求体转储（默认关闭）", 1),
-        ("scoped_env_slot.rs", "宿主进程环境", "宏展开里给子进程设置环境变量，不碰文件系统", 1),
-        ("secret_store.rs", "host::app_data", "密钥库文件", 1),
-        ("server_config.rs", "host::config", "服务器配置文件读写", 7),
-        ("server_workspace.rs", "host::app_data", "服务端工作区目录", 3),
-        ("session_sandbox.rs", "host::app_data", "沙箱根目录", 5),
-        ("shell_env.rs", "宿主登录 shell", "`/etc/shells` 与 `which` 探测宿主 shell", 3),
-        ("skills/curator.rs", "host::skills_root", "技能库保洁扫描与元数据", 8),
-        ("skills/external_probe.rs", "host::user_home", "扫 `~/.claude` / `~/.codex` 技能源", 6),
-        ("skills/mod.rs", "host::user_home", "`~/` 前缀展开成宿主主目录", 1),
-        ("skills/org_sync.rs", "host::skills_root", "组织技能 / 插件同步（含 `host::plugins_root`）", 26),
-        ("skills/runtime_dirs.rs", "host::skills_root", "技能运行时目录暂存 / 恢复", 4),
-        ("skills/shared_link.rs", "host::skills_root", "共享桶符号链接", 5),
-        ("storage.rs", "host::app_data", "应用数据目录的推导与创建——`host::app_data()` 的实现来源；旧数据迁移的每用户标记文件（`{home}/.pointer/legacy_settings_migration.done`）也落在这里", 29),
-        ("storage_migration.rs", "host::app_data", "应用数据目录迁移", 3),
-        ("task_board/persistence/sqlite.rs", "host::app_data", "任务看板库目录", 1),
-        ("token_usage_store.rs", "host::app_data", "用量统计库", 5),
-        ("tools/file/path.rs", "宿主路径判定（`Path::exists` / `is_dir` / `canonicalize`）", "未绑定会话环境时的宿主兜底分支；阶段 3 迁 Environment（3F-1 已删 4 处 None 分支：17→13；3F-3 已删 `env::*_in_session` 全家桶）", 13),
-        ("tools/media_understand.rs", "host::media_store", "媒体 hints 落成宿主路径后判目录", 2),
-        ("tools/terminal.rs", "Environment::canonicalize", "显式 cwd / Local 档位工作区规范化；阶段 3 迁 Environment", 2),
-        ("tools/terminal_askpass.rs", "host::temp", "口令桥接仍在文件里，用户会话入口已拒绝", 1),
-        ("turn_file_baseline.rs", "Environment::canonicalize", "回合文件基线的工作区规范化；阶段 3 迁 Environment", 3),
-        ("ui_locale.rs", "宿主界面语言", "`defaults` 读宿主语言", 1),
-        ("unix_locale.rs", "宿主区域设置", "`locale` / `defaults` 探测宿主区域设置", 2),
-        ("user_data_paths.rs", "host::user_home", "用户数据树（`{app_data}/users/{key}`）；`known_users` 只读列举 `users/*` 目录", 41),
-        ("user_tree.rs", "host::user_home", "用户树边界校验", 5),
-        ("webhook_attachment.rs", "host::media_store", "webhook 入站附件本体", 1),
-        ("workspace_read.rs", "Environment::canonicalize", "工作区路径规范化；阶段 3 迁 Environment", 2),
-        ("workspace_resolve.rs", "Environment::canonicalize", "工作区路径规范化；阶段 3 迁 Environment", 3),
-        ("workspace_service.rs", "host::user_home", "本地档位工作区策略的默认可写根（宿主主目录）", 7),
-        ("worktree/git.rs", "Environment", "托管 worktree 的 git 读写；阶段 3 迁 Environment", 9),
-        ("worktree/metadata.rs", "Environment::write", "`pointer-thread.json` 原子写用 `tempfile::NamedTempFile`；阶段 3 迁 Environment", 1),
-        ("worktree/session.rs", "host::user_home", "沙箱档位 worktree 根在用户数据树", 1),
+    /// 不在表里的文件必须走 `host::` 具名资源，或持有 `Arc<dyn Environment>` / `&SessionCtx`。
+    type HostAccessExemption = (
+        &'static str,
+        HostResourceKind,
+        &'static str,
+        &'static str,
+        &'static str,
+        usize,
+    );
+
+    const HOST_ACCESS_EXEMPTIONS: &[HostAccessExemption] = &[
+        ("agents/computer/", System, "`{app_data}/computer-captures/locate`、`POINTER_LOCATE_DEBUG_DIR`、宿主桌面（screencapture / CGEvent / osascript）", "屏幕采集、合成输入与 osascript 都是宿主桌面能力，不进会话环境", "", 4),
+        ("agents/prompt_profile.rs", System, "`POINTER_SYSTEM_PROMPT_FILE` 指定的绝对路径", "提示词覆盖文件由进程环境变量给出，属于启动配置而不是会话内文件", "", 1),
+        ("chat_service/app_state.rs", UserVolume, "`{app_data}/users/{key}/data/workspaces` + 用户选定的复制源文件", "建工作区与复制源文件走宿主路径；阶段 3 迁 Environment", "工作区根要由会话环境给（`env.workspace_root()`），复制源先映射成会话内路径再读", 5),
+        ("chat_service/session_inner.rs", UserVolume, "`{app_data}/users/{key}/data/workspaces/default`", "默认工作区存在性判定问的是宿主；阶段 3 迁 Environment", "`default_workspace_host_path` 的判定挪进 `Environment::metadata`，回合开始由 env 回答", 2),
+        ("client_env.rs", System, "宿主 OS（`sw_vers` / `/etc/os-release`）", "描述的是宿主，不是会话", "", 4),
+        ("console_session.rs", UserVolume, "运维 / CLI 指定的任意绝对目录（控制台 cwd）", "控制台会话选定的目录由运维在宿主上给出", "目录来自宿主 UI / CLI 参数，改成 env 要先经 `env.map_host_path` 落成会话内路径再判定", 3),
+        ("conversation_snapshot.rs", System, "`{app_data}/token_usage_archives/{conversation_id}_{agent_instance_id}.zip`", "会话快照归档落在应用数据", "", 1),
+        ("conversation_store/db.rs", System, "`{app_data}/conversations` 目录", "会话库文件目录", "", 1),
+        ("conversation_store/migrate.rs", System, "`{app_data}/conversations/*.json`（+ `.bak` / `.deprecated`）", "旧版 JSON 会话库迁移", "", 11),
+        ("dotenv.rs", System, "进程 cwd / 可执行文件旁的 `.env`", "`.env` 查找走进程 cwd / 可执行文件旁；`read_env_file` 在没有会话环境时按宿主读（3F-2）", "", 6),
+        ("i18n/mod.rs", System, "宿主界面语言（`defaults read`）", "读宿主语言", "", 1),
+        ("license/fingerprint.rs", System, "`/sys/class/dmi/id/product_uuid`、`dmidecode`、`powershell`", "取机器指纹", "", 3),
+        ("llm_prompt_dump.rs", System, "`{app_data}/logs/llm_prompts/{conversation_id}`", "提示词调试转储目录", "", 2),
+        ("logging.rs", System, "`{app_data}/logs`", "日志目录创建", "", 1),
+        ("login_hooks.rs", UserVolume, "`{app_data}/users/**`（服务端插件目录越界校验 + 用户树 mtime / 权限位）", "登录钩子扫服务端用户树", "越界校验要拿当前用户卷根而不是 `users_root()`；mtime 与权限读取走 `Environment::metadata`", 11),
+        ("media/access.rs", UserVolume, "`{app_data}/users/{key}/data/attachments|media`、`~` 前缀", "媒体库访问控制里的路径规范化与存在性判定", "规范化与存在性判定挪进 `Environment::canonicalize` / `metadata`，媒体根由 env 给", 5),
+        ("media/apply.rs", UserVolume, "媒体产物（`{app_data}/users/{key}/data/...`）", "媒体产物路径判定", "产物路径由 `env.data_root()` 拼，判定走 `Environment::metadata`", 2),
+        ("media/exec.rs", System, "`host::temp` 下的暂存文件", "local 档位把附件暂存成临时文件再读回（remote 分支已走 env）", "", 4),
+        ("media/ffmpeg.rs", System, "`host::install` 旁 / PATH 上的 ffmpeg", "仅 local 档位走宿主 which；headless 已走 env.exec", "", 5),
+        ("media/filename.rs", UserVolume, "`{app_data}/users/{key}/data/attachments/{conv}` 下的文件名", "媒体库文件名去重", "去重判定挪进 `Environment::metadata`", 1),
+        ("media/media_marker.rs", UserVolume, "媒体标记路径（`{app_data}/users/{key}/data/...`）", "媒体标记路径判定", "标记解析走 `env.data_root()` + `Environment::canonicalize`", 4),
+        ("media/media_ref.rs", UserVolume, "`{app_data}/users/{key}/data/attachments/{conv}/{file}`", "附件本体路径", "引用解析走 `env.data_root()`，存在性判定走 `Environment::metadata`", 1),
+        ("media/oss.rs", UserVolume, "宿主文件选择器给出的任意绝对路径", "上传前读 picker 选中的原文件", "picker 路径由宿主 UI 给出，改成 env 要先让选择器返回会话内路径", 2),
+        ("media/public_download.rs", UserVolume, "`{app_data}/users/{key}/data/attachments/{conv}` + 旧 `{app_data}/conversation-media`", "公开下载把媒体库引用解析成宿主文件并做存在性 / 规范化判定；阶段 3 迁 Environment", "解析走 `env.data_root()`；存在性与规范化走 `Environment::metadata` / `canonicalize`", 13),
+        ("media/reply_attachments.rs", UserVolume, "回复附件本体（`{app_data}/users/{key}/data/attachments/{conv}/{file}`）", "回复附件本体", "存在性判定走 `Environment::metadata`", 1),
+        ("media/resolve.rs", UserVolume, "`{app_data}/users/{key}/data` + `{app_data}/conversation-media`", "媒体引用解析成落盘路径", "多候选路径要在会话 env 里逐个 `metadata`，不能先算宿主路径再回落", 9),
+        ("media/store.rs", UserVolume, "`{app_data}/users/{key}/data/attachments/{conv}/{file}`（+ 旧 `{app_data}/conversation-media/{rel}`）", "附件本体落在用户数据卷：`sandbox_attachment_rel` 写 `{app_data}/users/{key}/data/attachments/{conv}`", "`env.data_root()` 已能给出同一路径，落盘改走 `Environment::write` / `create_dir_all`；旧 `conversation-media` 只留读", 35),
+        ("media_generation/save.rs", UserVolume, "会话工作区（用户选定目录）", "生成图片落盘到会话工作区；阶段 3 迁 Environment", "落盘走 `Environment::write`，根由 `env.workspace_root()` 给", 1),
+        ("memory/store.rs", UserVolume, "`{app_data}/users/{key}/data/memories`", "记忆文件在用户数据卷", "记忆库是长生命周期子系统：构造时注入 `ProcessCtx`，读写走 `Environment`", 9),
+        ("platform/app_access/", System, "宿主桌面（`mdfind` / `open` / `wmctrl` / 开始菜单 / `~/Applications` / `~/.local/share/applications`）", "定位并启动宿主桌面应用", "", 54),
+        ("platform_auth.rs", System, "`host::temp` 下的历史归档 zip + `open` / `xdg-open` / `rundll32`", "历史归档 zip 读入上传；打开浏览器走宿主命令", "", 4),
+        ("plugins/agents_md.rs", UserVolume, "宿主 cwd 上溯的 `AGENTS.md`、`~/.pointer/AGENTS.md`", "AGENTS.md 是用户可见的指令文件", "cwd 上溯按 `env.workspace_root()` 走；`~/.pointer` 由 `env.home_root()` 给", 3),
+        ("plugins/hooks.rs", UserVolume, "`~/.pointer/plugins/{bucket}/…/hooks.json`、`{app_data}/server-plugins/…`", "插件 hooks 清单与命令在 `record.dir` 下：用户树或 `{app_data}/server-plugins`", "插件根改由会话 env 给，清单读取走 `Environment::read`", 4),
+        ("plugins/importer.rs", UserVolume, "`~/.pointer/plugins/{bucket}/…`（zip 解到 `host::temp`）", "插件导入源与目标都在宿主插件目录", "导入是长生命周期操作，要注入 `Environment` 才能按会话落盘；解包暂存可继续用 `host::temp`", 51),
+        ("plugins/mcp.rs", UserVolume, "`~/.pointer/plugins/…` 下的 sidecar 命令", "sidecar 命令相对插件根目录判定", "相对根判定改成在会话 env 里 `canonicalize`", 1),
+        ("plugins/mod.rs", System, "`{app_data}/server-plugins`", "服务端作用域插件目录扫描（该目录不在任何用户挂载点内）", "", 3),
+        ("plugins/registry.rs", UserVolume, "授权状态文件（`~/.pointer/…` 或 override 指定的绝对路径）", "授权状态文件在用户 Home 的 `.pointer` 状态目录", "状态文件属于用户：`env.home_root()` + `Environment::write`；卸载删目录同理", 1),
+        ("provider.rs", System, "`POINTER_DUMP_STREAM_BODY` 指定的转储文件", "请求体转储（默认关闭）", "", 1),
+        ("scoped_env_slot.rs", System, "子进程环境变量（无路径）", "宏展开里给子进程设置环境变量，不碰文件系统", "", 1),
+        ("secret_store.rs", UserVolume, "`{app_data}/users/{key}/home/.pointer/{STORE_FILE}`", "密钥库文件在用户 Home 状态目录", "改成 `env.home_root()/.pointer` + `Environment::write`；密钥库要能按会话用户构造", 4),
+        ("server_config.rs", System, "`POINTER_SERVER_CONFIG` → 可执行文件旁 → cwd → `{app_data}/pointer-server.toml`", "服务器配置文件读写", "", 7),
+        ("server_workspace.rs", System, "`{app_data}/{login_user}`", "服务端作用域工作区，不属于用户卷", "", 3),
+        ("session_sandbox.rs", System, "`{app_data}/session-sandboxes`", "沙箱根目录", "", 5),
+        ("shell_env.rs", System, "`/etc/shells` + `which`", "探测宿主 shell", "", 3),
+        ("skills/curator.rs", UserVolume, "`~/.pointer/skills/{bucket}/…`", "技能库保洁扫描与元数据", "保洁在后台线程跑，要注入 `ProcessCtx`；扫描 / 归档走 `Environment`", 13),
+        ("skills/external_probe.rs", UserVolume, "`~/.claude`、`~/.codex`", "扫外部技能源", "外部源在 OS 主目录，env 要暴露 `home_root()` 才能扫", 6),
+        ("skills/mod.rs", UserVolume, "`~/` 前缀展开成 `{home}`", "`~/` 前缀展开", "展开用 `env.home_root()` 而不是 `dirs::home_dir()`", 1),
+        ("skills/org_sync.rs", UserVolume, "`~/.pointer/skills`、`~/.pointer/plugins`、`{app_data}/org-skills`", "组织技能 / 插件同步", "同步在后台线程跑，要注入 `ProcessCtx`；拷贝 / 改名走 `Environment`", 46),
+        ("skills/runtime_dirs.rs", UserVolume, "`~/.pointer/skills/{bucket}/…` 的暂存目录", "技能运行时目录暂存 / 恢复", "暂存与恢复改走 `Environment::rename` / `remove_dir_all`，根由会话 env 给", 9),
+        ("skills/shared_link.rs", UserVolume, "`~/.pointer/skills` 下的共享桶符号链接", "共享桶符号链接", "`Environment` 还没有 symlink / read_link / symlink_metadata，要先补 API 再迁", 17),
+        ("storage.rs", System, "`{app_data}`（+ 每用户标记 `{app_data}/users/{key}/home/.pointer/legacy_settings_migration.done`、旧版 `~/.pointer`）", "应用数据目录的推导与创建——`host::app_data()` 的实现来源；每用户旧数据迁移标记也落在这里", "", 57),
+        ("storage_migration.rs", UserVolume, "`{app_data}/users/{key}/home|data`（源是旧 `{app_data}`）", "应用数据目录迁移：把旧 `{app_data}` 摊到用户卷", "迁移本身就是在写用户卷：目标根要由 `env.home_root()` / `env.data_root()` 给，落盘走 `Environment`", 12),
+        ("task_board/persistence/sqlite.rs", System, "`{app_data}/task_boards`", "任务看板库目录", "", 1),
+        ("token_usage_store.rs", System, "`{app_data}/token_usage.db`、`{app_data}/token_usage_archives`", "用量统计库", "", 6),
+        ("tools/file/path.rs", UserVolume, "工作区根 + `~`、`~/Desktop|Documents|Downloads`、`{config}`、`{cache}`", "未绑定会话环境时的宿主兜底分支；阶段 3 迁 Environment（3F-1 已删 4 处 None 分支：17→13；3F-3 已删 `env::*_in_session` 全家桶）", "兜底分支要按会话 env 的可写根回答，`dirs::*` 只能留在 `host::` 里", 13),
+        ("tools/media_understand.rs", UserVolume, "媒体 hints 落成的 `{app_data}/users/{key}/data/...` 路径", "媒体 hints 落成宿主路径后判目录", "目录判定走 `Environment::metadata`", 2),
+        ("tools/terminal.rs", UserVolume, "显式 cwd / Local 档位工作区", "显式 cwd / Local 档位工作区规范化；阶段 3 迁 Environment", "规范化走 `Environment::canonicalize`", 2),
+        ("tools/terminal_askpass.rs", System, "`host::temp` 下的口令桥接文件", "口令桥接仍在文件里，用户会话入口已拒绝", "", 1),
+        ("turn_file_baseline.rs", UserVolume, "工作区根（用户选定目录）", "回合文件基线的工作区规范化；阶段 3 迁 Environment", "规范化走 `Environment::canonicalize`", 3),
+        ("ui_locale.rs", System, "宿主界面语言（`defaults`）", "读宿主语言", "", 1),
+        ("unix_locale.rs", System, "宿主区域设置（`locale` / `defaults`）", "探测宿主区域设置", "", 2),
+        ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}`（`home` / `data` / `attachments/{conv}` / `memories`）", "用户数据树的推导、建目录与跨用户拷贝", "这是用户卷的**定义处**：迁移要先把 `users_root()` 换成会话 env 的根，再让所有 `*_host` 推导走 `Environment`", 41),
+        ("user_tree.rs", UserVolume, "`{app_data}/users/{key}`", "用户树边界校验", "边界校验要拿会话 env 的 `home_root()` / `data_root()`，不能靠宿主 canonicalize", 5),
+        ("webhook_attachment.rs", UserVolume, "附件本体（`{app_data}/users/{key}/data/attachments/{conv}/{file}`）", "webhook 入站附件本体", "存在性判定走 `Environment::metadata`", 1),
+        ("workspace_read.rs", UserVolume, "工作区根（用户选定目录）", "工作区路径规范化；阶段 3 迁 Environment", "规范化走 `Environment::canonicalize`", 2),
+        ("workspace_resolve.rs", UserVolume, "工作区根 + `{user_home}/.pointer/skills` + `{app_data}/org-skills`", "工作区路径规范化与宿主 / 沙箱路径映射", "映射表按会话 env 的根生成，`canonicalize` 走 `Environment`", 3),
+        ("workspace_service.rs", UserVolume, "宿主主目录下的工作区根", "本地档位工作区策略的默认可写根", "默认可写根要由会话 env 给，`dirs::home_dir()` 只能留在 `host::`", 7),
+        ("worktree/git.rs", UserVolume, "worktree 目录（`{app_data}/worktrees` 或 `{app_data}/users/{key}/data/worktrees`）", "托管 worktree 的 git 读写；阶段 3 迁 Environment", "git 读写走 `Environment::exec` / `write`，根由会话 env 给", 9),
+        ("worktree/metadata.rs", UserVolume, "worktree 下的 `pointer-thread.json`", "`pointer-thread.json` 原子写用 `tempfile::NamedTempFile`；阶段 3 迁 Environment", "原子写要改成 `Environment::write` + 临时文件 API", 1),
+        ("worktree/session.rs", UserVolume, "`{app_data}/users/{key}/data/worktrees`", "沙箱档位 worktree 根在用户数据树", "根由 `env.data_root()` 给，建目录走 `Environment::create_dir_all`", 1),
     ];
 
     /// 递归收集 `src/` 里的宿主直连，跳过环境实现、具名资源定义与测试代码。
@@ -2152,9 +2198,7 @@ mod tests {
     }
 
     /// 查豁免表：目录前缀（以 `/` 结尾）或文件精确匹配。
-    fn exemption_for(
-        rel: &str,
-    ) -> Option<&'static (&'static str, &'static str, &'static str, usize)> {
+    fn exemption_for(rel: &str) -> Option<&'static HostAccessExemption> {
         HOST_ACCESS_EXEMPTIONS
             .iter()
             .find(|(module, ..)| module_matches(module, rel))
@@ -2221,8 +2265,9 @@ mod tests {
     /// - 测试代码：整文件 `#[cfg(test)]` 的模块，以及文件内第一个 `#[cfg(test)]`
     ///   之后的部分（测试直接在宿主临时目录里造夹具）。
     ///
-    /// 存量泄漏（阶段 3 才迁）列在 [`HOST_ACCESS_EXEMPTIONS`]，每条都写明具名资源、
-    /// 理由与**登记处数**。逐模块比对处数：新增一处泄漏或迁走一处没改清单，都会失败。
+    /// 存量泄漏（阶段 3 才迁）列在 [`HOST_ACCESS_EXEMPTIONS`]，每条都写明资源类型、
+    /// 具名资源、理由、迁移说明与**登记处数**。逐模块比对处数：新增一处泄漏或迁走一处
+    /// 没改清单，都会失败。
     #[test]
     fn tool_and_media_layers_do_not_bypass_environment() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -2251,7 +2296,7 @@ mod tests {
             }
         }
         // 2) 登记过的模块：处数必须与清单一致（多 = 新泄漏，少 = 迁移完没改清单）。
-        for (module, resource, _, expected) in HOST_ACCESS_EXEMPTIONS {
+        for (module, kind, resource, _, _, expected) in HOST_ACCESS_EXEMPTIONS {
             let (actual, lines): (usize, Vec<usize>) = by_file
                 .iter()
                 .filter(|(rel, _)| module_matches(module, rel))
@@ -2261,7 +2306,7 @@ mod tests {
                 });
             if actual != *expected {
                 problems.push(format!(
-                    "{module}（{resource}）：豁免表登记 {expected} 处，实际 {actual} 处（行 {lines:?}）"
+                    "{module}（{kind:?} · {resource}）：豁免表登记 {expected} 处，实际 {actual} 处（行 {lines:?}）"
                 ));
             }
         }
@@ -2269,7 +2314,7 @@ mod tests {
         assert!(
             problems.is_empty(),
             "宿主访问门禁不通过：\n{}\n\n说明：新代码走 host:: 具名资源或 Environment；\
-             存量泄漏改了处数就同步改 HOST_ACCESS_EXEMPTIONS 的第四列并说明原因。",
+             存量泄漏改了处数就同步改 HOST_ACCESS_EXEMPTIONS 的处数列（每行最后一个数字）并说明原因。",
             problems.join("\n")
         );
     }
@@ -2296,6 +2341,95 @@ mod tests {
             stale.is_empty(),
             "豁免表里有失效条目（文件已删或改名，请删掉对应行）：\n{}",
             stale.join("\n")
+        );
+    }
+
+    /// 当前登记为 `UserVolume` 的模块数。
+    ///
+    /// 这个数字**故意写死在测试里**：再往用户数据卷上加一处宿主直连，必须同时改它，
+    /// 于是「又多了一条用户文件访问留在宿主」这件事会在评审里出现一次显式决定，
+    /// 而不是悄悄混进某次重构。
+    fn user_volume_host_access_count() -> usize {
+        HOST_ACCESS_EXEMPTIONS
+            .iter()
+            .filter(|(_, kind, ..)| *kind == HostResourceKind::UserVolume)
+            .count()
+    }
+
+    /// 用户卷直连的**条目数**被冻结。
+    ///
+    /// 新增 / 迁移 / 改类型都会让这个断言变红——那是要你停下来看一眼，不是要你顺手
+    /// 改数字。改之前先回答：这条访问为什么必须留在宿主？它写的是用户文件吗？
+    #[test]
+    fn user_volume_host_access_count_is_frozen() {
+        assert_eq!(
+            user_volume_host_access_count(),
+            42,
+            "用户卷（UserVolume）宿主直连的条目数变了：新增请先确认写的是用户文件，\
+             并把迁移说明写进 HOST_ACCESS_EXEMPTIONS；迁移走请删行。"
+        );
+    }
+
+    /// `UserVolume` 条目必须写清迁移路径：空字符串等于没说明。
+    ///
+    /// 上一版豁免表的问题不是「没写」，而是写了「媒体库落盘在应用数据目录」这种
+    /// 与事实不符的笼统说法。所以这里强制：只要动用户文件，就必须写一句
+    /// 「为什么现在还在宿主、改成走 env 要动什么」。
+    #[test]
+    fn user_volume_exemptions_explain_their_migration() {
+        let missing: Vec<&str> = HOST_ACCESS_EXEMPTIONS
+            .iter()
+            .filter(|(_, kind, ..)| *kind == HostResourceKind::UserVolume)
+            .filter(|(_, _, _, _, migration, _)| migration.trim().is_empty())
+            .map(|(module, ..)| *module)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "这些模块动的是用户文件却没写迁移说明：{missing:?}"
+        );
+    }
+
+    /// 守卫正则不许空转：真写盘调用必须被至少一条模式抓到。
+    ///
+    /// 上一版只匹配 `std::fs::` / `fs::read|write`，于是 `OpenOptions::create_new` +
+    /// `write_all`、`File::create`、`std::io::copy`、`fs::rename`、`fs::remove_file`
+    /// 全部漏网——「冻结处数」冻结的其实是 `use std::fs::{self, OpenOptions}` 那一行。
+    /// 这个用例把每条写盘调用钉在正则上：谁把模式改窄，这里先红。
+    #[test]
+    fn bypass_patterns_catch_real_disk_writes() {
+        let patterns: Vec<regex::Regex> = BYPASS_PATTERNS
+            .iter()
+            .map(|p| regex::Regex::new(p).expect("守卫正则必须可编译"))
+            .collect();
+        let samples = [
+            "let mut f = OpenOptions::new().write(true).create_new(true).open(&p)?;",
+            "let f = File::create(&path)?;",
+            "let f = File::open(&path)?;",
+            "let f = std::fs::File::create(&path)?;",
+            "std::io::copy(&mut src, &mut dst)?;",
+            "fs::create_dir_all(&dir)?;",
+            "fs::rename(&tmp, &path)?;",
+            "fs::remove_file(&path)?;",
+            "fs::remove_dir_all(&dir)?;",
+            "fs::read_to_string(&path)?;",
+            "fs::copy(&src, &dst)?;",
+            "fs::write(&path, bytes)?;",
+            "std::fs::write(&path, bytes)?;",
+            "let out = Command::new(\"open\").status()?;",
+            "if path.exists() { }",
+            "if !path.is_dir() { }",
+            "let canon = path.canonicalize()?;",
+            "let home = dirs::home_dir();",
+            "let tmp = tempfile::tempdir()?;",
+        ];
+        let missed: Vec<&str> = samples
+            .iter()
+            .copied()
+            .filter(|s| !patterns.iter().any(|p| p.is_match(s)))
+            .collect();
+        assert!(
+            missed.is_empty(),
+            "守卫正则抓不到这些宿主直连（别把模式改窄）：{missed:?}"
         );
     }
 

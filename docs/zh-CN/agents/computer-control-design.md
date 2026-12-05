@@ -178,10 +178,16 @@ pub enum MouseButton { Left, Middle, Right }
 | `double_click(x,y)` | `pyautogui.doubleClick(x=x, y=y)` |
 | `drag_to(x,y)` | `pyautogui.dragTo(x, y, duration=1.0, button='left', mouseDownUp=True)` |
 | `scroll(dx,dy)` | `pyautogui.hscroll(dx)` + `pyautogui.vscroll(dy)` |
-| `typing(t)` | `pyautogui.typewrite(repr(t))` |
+| `typing(t)` | ASCII：`pyautogui.typewrite(repr(t))`；非 ASCII：`pyperclip.copy(t)` + `pyautogui.hotkey('ctrl', 'v')`（先存 VM 原剪贴板，粘完写回） |
 | `press(k)` | `pyautogui.press('k')` |
 | `key_down(k)` / `key_up(k)` | `pyautogui.keyDown('k')` / `pyautogui.keyUp('k')` |
 | `hotkey([a,b])` | `pyautogui.hotkey('a', 'b')` |
+
+> `typewrite` 只认键盘映射里存在的键，中文 / emoji 会被**静默丢弃**（实测 "腾讯财报0700"
+> 只进去 "0700"，退出码仍是 0）。远程档位没有宿主 ↔ VM 剪贴板通道（`set_clipboard_text` /
+> `get_clipboard_text` 仍显式报「不支持」），但 VM **内部**剪贴板可用，所以非 ASCII 走
+> `pyperclip` + `ctrl+v`，并在粘完把 VM 原剪贴板写回。VM 缺 `pyperclip` 时脚本直接抛
+> `RuntimeError`，**不**降级回 `typewrite`。
 
 **字符串生成是纯函数，可以脱离 VM 单测**——这是验证两个实现语义一致的手段。
 

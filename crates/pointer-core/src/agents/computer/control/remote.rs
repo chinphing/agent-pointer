@@ -10,6 +10,7 @@
 //! |---|---|---|---|
 //! | `MOVE_TO` | `moveTo(x, y, duration=, tween=easeInQuad)` | `moveTo(x, y)` | the VM needs no human-like easing; no artificial delay |
 //! | `WAIT` | no-op | no script | OSWorld treats it as a terminal signal; pacing lives in the tool layer |
+//! | `TYPING` | `typewrite(t)` | `typewrite(t)` for ASCII, `pyperclip.copy` + `ctrl+v` otherwise | `typewrite` silently drops non-ASCII; the VM's own clipboard is reachable, the host one is not |
 //!
 //! Everything else is emitted one-for-one.
 
@@ -105,6 +106,47 @@ pub fn scroll_script(dx: i32, dy: i32) -> String {
     parts.join("\n")
 }
 
+/// 非 ASCII 文本走 VM 内部剪贴板时，缺 `pyperclip` 的显式报错文案。
+///
+/// 降级回 `typewrite` 等于继续丢字（它只认键盘映射里存在的键），所以这里宁可失败。
+const PYPERCLIP_MISSING: &str =
+    "远程 VM 缺少 pyperclip，非 ASCII 文本无法输入（在 VM 内 pip install pyperclip）";
+
+/// `TYPING`.
+///
+/// `pyautogui.typewrite` 只认键盘映射里存在的键：中文、emoji 会被**静默丢弃**
+/// （实测 "腾讯财报0700" 只进去 "0700"，退出码还是 0）。远程档位没有宿主 ↔ VM
+/// 剪贴板通道，但 VM 自己有一块剪贴板——非 ASCII 改走 `pyperclip.copy` + `ctrl+v`，
+/// 粘完把 VM 原本的剪贴板写回去。
+pub fn typing_script(text: &str) -> String {
+    if text.is_ascii() {
+        return format!("pyautogui.typewrite({})", python_str(text));
+    }
+    let lines: Vec<String> = vec![
+        "import pyautogui as _pg".into(),
+        "try:".into(),
+        "    import pyperclip as _pc".into(),
+        "except Exception:".into(),
+        format!("    raise RuntimeError({})", python_str(PYPERCLIP_MISSING)),
+        // 先存原剪贴板；读不到（空剪贴板 / 后端异常）就不做恢复。
+        "try:".into(),
+        "    _prev = _pc.paste()".into(),
+        "except Exception:".into(),
+        "    _prev = None".into(),
+        format!("_pc.copy({})", python_str(text)),
+        "_pg.hotkey('ctrl', 'v')".into(),
+        "if _prev is not None:".into(),
+        "    import time as _t".into(),
+        // 给目标应用一点时间读完剪贴板，否则粘出来的是恢复后的旧内容。
+        "    _t.sleep(0.08)".into(),
+        "    try:".into(),
+        "        _pc.copy(_prev)".into(),
+        "    except Exception:".into(),
+        "        pass".into(),
+    ];
+    lines.join("\n")
+}
+
 /// `HOTKEY`.
 pub fn hotkey_script(keys: &[String]) -> String {
     let args: Vec<String> = keys.iter().map(|k| python_str(k)).collect();
@@ -160,7 +202,7 @@ impl ComputerControl for RemoteControl {
     }
 
     fn typing(&self, text: &str) -> Result<()> {
-        self.run(format!("pyautogui.typewrite({})", python_str(text)))
+        self.run(typing_script(text))
     }
 
     fn press(&self, key: &str) -> Result<()> {
@@ -511,6 +553,89 @@ mod tests {
             only_script(&s),
             "pyautogui.typewrite('it\\'s\\nfine\\\\ok')"
         );
+    }
+
+    /// 纯 ASCII 仍然走 `typewrite`：快、无副作用，不该碰 VM 剪贴板。
+    #[test]
+    fn typing_ascii_uses_typewrite_only() {
+        let (c, s) = control();
+        c.typing("hello world").unwrap();
+        let script = only_script(&s);
+        assert_eq!(script, "pyautogui.typewrite('hello world')");
+        assert!(
+            !script.contains("pyperclip"),
+            "ASCII 不该碰剪贴板: {script}"
+        );
+    }
+
+    /// 非 ASCII 走 VM 内部剪贴板：先存原剪贴板 → 写入新内容 → `ctrl+v` → 写回。
+    /// 任何一步缺了都会回到「静默丢字」或「用户剪贴板被吃掉」。
+    #[test]
+    fn typing_non_ascii_uses_vm_clipboard_and_restores_it() {
+        let (c, s) = control();
+        c.typing("腾讯财报0700").unwrap();
+        let script = only_script(&s);
+
+        assert!(
+            !script.contains("typewrite"),
+            "非 ASCII 不能落到 typewrite（会丢字）: {script}"
+        );
+        assert!(script.contains("import pyperclip as _pc"), "{script}");
+        assert!(script.contains("_prev = _pc.paste()"), "缺「先存原剪贴板」: {script}");
+        assert!(script.contains("_pc.copy('腾讯财报0700')"), "{script}");
+        assert!(script.contains("_pg.hotkey('ctrl', 'v')"), "{script}");
+        assert!(
+            script.contains("_t.sleep(0.08)"),
+            "粘完要留时间给目标应用: {script}"
+        );
+        assert!(
+            script.contains("_pc.copy(_prev)"),
+            "缺「粘完写回原剪贴板」: {script}"
+        );
+
+        let at = |needle: &str| {
+            script
+                .find(needle)
+                .unwrap_or_else(|| panic!("脚本里没有 {needle}: {script}"))
+        };
+        assert!(
+            at("_prev = _pc.paste()") < at("_pc.copy('腾讯财报0700')"),
+            "必须先存原剪贴板再写新内容: {script}"
+        );
+        assert!(
+            at("_pc.copy('腾讯财报0700')") < at("_pg.hotkey('ctrl', 'v')"),
+            "先写剪贴板再粘贴: {script}"
+        );
+        assert!(
+            at("_pg.hotkey('ctrl', 'v')") < at("_pc.copy(_prev)"),
+            "粘完才写回原剪贴板: {script}"
+        );
+    }
+
+    /// 非 ASCII 路径同样走 `python_str`：引号、换行、反斜杠都要转义成合法 Python。
+    #[test]
+    fn typing_non_ascii_escapes_the_pasted_literal() {
+        let (c, s) = control();
+        c.typing("中文'x'\n\\ok").unwrap();
+        let script = only_script(&s);
+        assert!(
+            script.contains("_pc.copy('中文\\'x\\'\\n\\\\ok')"),
+            "粘贴内容转义不对: {script}"
+        );
+    }
+
+    /// VM 里没有 `pyperclip` 时必须显式失败，**不**降级回 `typewrite`（那会继续丢字）。
+    #[test]
+    fn typing_without_pyperclip_fails_loudly() {
+        let (c, s) = control();
+        c.typing("中文").unwrap();
+        let script = only_script(&s);
+        assert!(script.contains("raise RuntimeError("), "{script}");
+        assert!(
+            script.contains("缺少 pyperclip") && script.contains("非 ASCII 文本无法输入"),
+            "报错要说明「VM 缺 pyperclip，中文无法输入」: {script}"
+        );
+        assert!(!script.contains("typewrite"), "{script}");
     }
 
     #[test]

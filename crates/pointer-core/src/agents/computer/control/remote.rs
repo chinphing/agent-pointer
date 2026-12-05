@@ -304,9 +304,121 @@ mod tests {
     #[test]
     fn clipboard_is_unsupported_not_hosted() {
         let (c, s) = control();
-        assert!(c.set_clipboard_text("x").is_err());
-        assert!(c.get_clipboard_text().is_err());
+        let set_err = c.set_clipboard_text("x").unwrap_err().to_string();
+        let get_err = c.get_clipboard_text().unwrap_err().to_string();
+        assert!(
+            set_err.contains("不支持"),
+            "写剪贴板的错误要说清「不支持」: {set_err}"
+        );
+        assert!(
+            get_err.contains("不支持"),
+            "读剪贴板的错误要说清「不支持」: {get_err}"
+        );
         assert!(s.lock().unwrap().is_empty(), "剪贴板不该发脚本到 VM");
+    }
+
+    /// 宿主剪贴板的读写探针：`pbcopy` / `pbpaste` 是独立进程，不碰本进程的
+    /// AppKit。`cargo test` 的用例跑在派生线程上，走 `platform::clipboard`
+    /// 会等主队列 5 秒然后超时（用例线程永远不排空主队列）。
+    ///
+    /// `Drop` 里还原用户原本的剪贴板内容，用例中途 panic 也不把哨兵值留在机器上。
+    #[cfg(target_os = "macos")]
+    struct HostClipboard(Option<String>);
+
+    #[cfg(target_os = "macos")]
+    impl HostClipboard {
+        fn save() -> Self {
+            let saved = std::process::Command::new("pbpaste")
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+            Self(saved)
+        }
+
+        fn write(text: &str) {
+            use std::io::Write as _;
+            let mut child = std::process::Command::new("pbcopy")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn pbcopy");
+            child
+                .stdin
+                .as_mut()
+                .expect("pbcopy stdin")
+                .write_all(text.as_bytes())
+                .expect("write sentinel to pbcopy");
+            assert!(child.wait().expect("wait pbcopy").success(), "pbcopy failed");
+        }
+
+        fn read() -> String {
+            let out = std::process::Command::new("pbpaste")
+                .output()
+                .expect("run pbpaste");
+            assert!(out.status.success(), "pbpaste failed");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for HostClipboard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(previous) => Self::write(previous),
+                // 原本没有文本（空剪贴板或图片）：清成空串，别留哨兵。
+                None => Self::write(""),
+            }
+        }
+    }
+
+    /// 剪贴板「不支持」的完整契约：**报错**、**文案说清不支持**、**不碰宿主剪贴板**。
+    ///
+    /// 最后一条才是重点：悄悄回落到宿主剪贴板，模型就会把用户 Mac 上复制的内容
+    /// 当成 VM 里的剪贴板。这里先往宿主剪贴板写一个哨兵值，调用前后各读一次。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clipboard_calls_leave_the_host_clipboard_alone() {
+        const SENTINEL: &str = "pointer-remote-clipboard-sentinel-9f2c";
+
+        let host = HostClipboard::save();
+        HostClipboard::write(SENTINEL);
+        assert_eq!(
+            HostClipboard::read(),
+            SENTINEL,
+            "宿主剪贴板没写进去，用例前提不成立"
+        );
+
+        let (c, scripts) = control();
+        let set_err = c
+            .set_clipboard_text("remote-should-not-touch-host")
+            .unwrap_err()
+            .to_string();
+        let get_err = c.get_clipboard_text().unwrap_err().to_string();
+
+        assert!(
+            set_err.contains("不支持"),
+            "写剪贴板的错误要说清「不支持」: {set_err}"
+        );
+        assert!(
+            get_err.contains("不支持"),
+            "读剪贴板的错误要说清「不支持」: {get_err}"
+        );
+        assert!(
+            !get_err.contains(SENTINEL) && !set_err.contains(SENTINEL),
+            "远程剪贴板的错误把宿主剪贴板内容带出来了: set={set_err} get={get_err}"
+        );
+
+        assert_eq!(
+            HostClipboard::read(),
+            SENTINEL,
+            "远程剪贴板调用动了宿主剪贴板（哨兵值被覆盖）"
+        );
+        assert!(
+            scripts.lock().unwrap().is_empty(),
+            "剪贴板不该发脚本到 VM"
+        );
+        eprintln!("remote clipboard: set_err={set_err} | get_err={get_err} | host clipboard after calls={:?}", HostClipboard::read());
+        drop(host);
     }
 
     #[test]

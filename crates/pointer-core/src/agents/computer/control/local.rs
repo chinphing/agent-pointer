@@ -409,6 +409,64 @@ mod tests {
         c.move_to(42, 24).unwrap();
         assert_eq!(c.cursor_position().unwrap(), (42, 24));
     }
+
+    /// 宿主档位的十字标记指针从 `Control::cursor_position()` 取（enigo
+    /// `location()`），而截图侧的坐标仍按 `screen::current_pointer()`
+    /// （CGEvent）量。两者必须落在同一个坐标系里：坐标空间一旦分叉，verify 帧上
+    /// 的十字就会画在离真实指针很远的地方，模型据此判断「点没点中」全是错的。
+    ///
+    /// 这是**真机用例**：读的是宿主实时指针，需要真实桌面会话与辅助功能授权。
+    /// 读不到指针时明确跳过（打印原因），而不是假装通过。
+    ///
+    /// 取样方式：control → screen → control，两次 control 一致才说明取样期间用户
+    /// 没有挪鼠标，这一对才算数（否则「不一致」可能只是鼠标在动）。
+    #[cfg(all(target_os = "macos", feature = "computer"))]
+    #[test]
+    fn host_control_pointer_matches_the_screen_pointer() {
+        use crate::agents::computer::input::enigo::EnigoBackend;
+
+        let backend = match EnigoBackend::new() {
+            Ok(backend) => backend,
+            Err(err) => {
+                eprintln!("skip host_control_pointer_matches_the_screen_pointer: enigo backend unavailable: {err}");
+                return;
+            }
+        };
+        let executor = Arc::new(Mutex::new(ActionExecutor::new(Box::new(backend))));
+        let control = LocalControl::new(executor, false);
+
+        let mut sample = None;
+        for _ in 0..8 {
+            let Ok(before) = control.cursor_position() else {
+                eprintln!("skip host_control_pointer_matches_the_screen_pointer: control cannot report the pointer");
+                return;
+            };
+            let Ok(screen_pt) = screen::current_pointer() else {
+                eprintln!("skip host_control_pointer_matches_the_screen_pointer: screen layer cannot report the pointer");
+                return;
+            };
+            let Ok(after) = control.cursor_position() else {
+                eprintln!("skip host_control_pointer_matches_the_screen_pointer: control cannot report the pointer");
+                return;
+            };
+            if before == after {
+                sample = Some((before, screen_pt));
+                break;
+            }
+        }
+        let Some(((cx, cy), (sx, sy))) = sample else {
+            panic!("宿主指针在 8 次取样里一直在动，无法比较两个来源");
+        };
+        eprintln!(
+            "pointer: Control::cursor_position()=({cx}, {cy})  screen::current_pointer()=({sx}, {sy})"
+        );
+        assert!(
+            (cx - sx).abs() <= 1 && (cy - sy).abs() <= 1,
+            "宿主指针两个来源不一致：Control::cursor_position()=({cx}, {cy})，\
+             screen::current_pointer()=({sx}, {sy})"
+        );
+    }
+
     /// `human_like` is the only thing that decides the move profile. When it is
     /// on, the backend receives a Bézier path; when off, a straight line. This
     /// is what makes the mouse actually curve instead of sliding in a line.

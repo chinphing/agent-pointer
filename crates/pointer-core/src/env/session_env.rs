@@ -342,6 +342,83 @@ pub fn user_host_view_env(user_id: &str) -> Result<Arc<dyn Environment>> {
     )))
 }
 
+// ---------------------------------------------------------------------------
+// 后台任务 / 建环境流程取环境的唯一入口（设计 §11.3 / §11.4）。
+// ---------------------------------------------------------------------------
+
+/// 取用户环境的**用途**。
+///
+/// 用途决定「拿哪个环境」，不是「怎么用」：同一个 `user_id` 在不同用途下可能是不同
+/// 的实例（容器里的用户环境 vs 宿主上的用户两棵树），所以用途必须显式传，不能靠
+/// 调用方猜档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvUse {
+    /// 后台任务：碰用户卷，就必须在该用户的环境里碰。
+    ///
+    /// 容器 / 远端档位下**必须等已存在的环境**，没有就报错——后台循环（MCP watchdog
+    /// / 技能 curator）会遍历磁盘上所有已知用户，在这里建容器等于给每个用户都拉一个
+    /// 沙箱。登录预热要建容器，走 [`ensure_user_env_for_warm`]，不经过这里。
+    Background,
+    /// 建环境流程专用：给物化技能用，宿主视图。
+    ///
+    /// 技能物化发生在环境建好之前（先有鸡后有蛋），只能看宿主上的用户两棵树。
+    /// 拿到的是 [`crate::env::LocalEnv::for_user`]：`uses_host_filesystem` 为 true，
+    /// 但路径不跨出该用户的 `home` / `data`。
+    Bootstrap,
+}
+
+impl EnvUse {
+    /// 错误文案里用来指明「是哪一种用途」。
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "后台任务（Background）",
+            Self::Bootstrap => "建环境流程（Bootstrap）",
+        }
+    }
+}
+
+/// 后台任务 / 建环境流程取用户环境的唯一入口。
+///
+/// - `Background` 复用 [`ensure_user_env`]：local 档位直接建用户树的 `LocalEnv`，
+///   容器 / 远端档位只**复用已存在**的环境，没有就报错（不抢建、不回落宿主）。
+/// - `Bootstrap` 复用 [`user_host_view_env`]：宿主上的用户两棵树，只给建环境期用。
+///
+/// 两种用途都**不回落**整机宿主视图；空用户 id 直接报错并说明用途。
+pub fn user_env(user_id: &str, use_: EnvUse) -> Result<Arc<dyn Environment>> {
+    user_env_with(user_id, use_, ensure_user_env, user_host_view_env)
+}
+
+/// [`user_env`] 的本体：两种用途都可注入（单测不碰真 docker / 真实用户树）。
+fn user_env_with<B, S>(
+    user_id: &str,
+    use_: EnvUse,
+    background: B,
+    bootstrap: S,
+) -> Result<Arc<dyn Environment>>
+where
+    B: FnOnce(&str) -> Result<Arc<dyn Environment>>,
+    S: FnOnce(&str) -> Result<Arc<dyn Environment>>,
+{
+    let uid = user_id.trim();
+    if uid.is_empty() {
+        anyhow::bail!(
+            "无法确定用户（空用户 id）的执行环境（用途：{}）",
+            use_.as_str()
+        );
+    }
+    match use_ {
+        EnvUse::Background => background(uid).with_context(|| {
+            format!(
+                "取用户 {uid} 的执行环境失败（用途：{}）：容器 / 远端档位下必须已有该用户的环境，后台任务不抢建",
+                use_.as_str()
+            )
+        }),
+        EnvUse::Bootstrap => bootstrap(uid).with_context(|| {
+            format!("取用户 {uid} 的宿主视图失败（用途：{}）", use_.as_str())
+        }),
+    }
+}
+
 fn ensure_user_env_impl(
     user_id: &str,
     allow_container_create: bool,
@@ -3221,5 +3298,120 @@ mod tests {
             !format!("{error:#}").contains("owner-secret"),
             "错误里不能带出别人的内容: {error:#}"
         );
+    }
+
+    /// 后台任务取环境（容器档位）：必须等**已存在**的容器，没有就报错。
+    ///
+    /// 不抢建（后台循环会遍历磁盘上所有已知用户，抢建等于每人拉一个沙箱），
+    /// 也不回落宿主视图（卷不在宿主上时那是写到空处）。错误文案要说明是哪一种用途。
+    #[test]
+    fn background_user_env_waits_for_an_existing_container() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cfg = ProviderConfig {
+            tier: Some(Tier::Headless),
+            backend: Some(Backend::Docker),
+            ..Default::default()
+        };
+        let uid = "bg-user-env-docker";
+        let key = crate::user_key::user_key(uid);
+        forget_user_env(&key);
+        crate::user_ctx::evict(uid);
+
+        let created = AtomicUsize::new(0);
+        let error = match user_env_with(
+            uid,
+            EnvUse::Background,
+            |uid| {
+                ensure_user_env_with(
+                    &cfg,
+                    uid,
+                    false,
+                    |_, _| {
+                        Ok(ResolvedEnv {
+                            tier: Tier::Headless,
+                            backend: Backend::Docker,
+                        })
+                    },
+                    |_, _, _| {
+                        created.fetch_add(1, Ordering::SeqCst);
+                        Ok(Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+                            "pointer-sbx-bg-user-env-docker",
+                        )) as Arc<dyn Environment>)
+                    },
+                )
+            },
+            |_| panic!("Background 不该走 Bootstrap 分支"),
+        ) {
+            Ok(_) => panic!("没有现成容器时后台任务必须报错"),
+            Err(error) => error,
+        };
+        assert_eq!(created.load(Ordering::SeqCst), 0, "后台任务不许抢建容器");
+        let text = format!("{error:#}");
+        assert!(text.contains("还没有已创建的沙箱"), "{text}");
+        assert!(
+            text.contains("Background"),
+            "错误要说明是哪一种用途: {text}"
+        );
+        forget_user_env(&key);
+    }
+
+    /// 建环境流程取环境（`Bootstrap`）：拿到的是该用户两棵树的宿主视图。
+    ///
+    /// 能力位为 true（字节落在宿主上），但路径不越出该用户：不是整机直通。
+    #[test]
+    fn bootstrap_user_env_is_the_users_host_view() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let uid = "portal:bootstrap-user";
+        let env = user_env(uid, EnvUse::Bootstrap).expect("bootstrap env");
+
+        assert!(env.uses_host_filesystem(), "Bootstrap 落在宿主上");
+        assert_eq!(env.kind(), crate::env::EnvKind::Local);
+        assert!(
+            !env.path_map().is_host_passthrough(),
+            "不是整机直通：只挂该用户两棵树"
+        );
+
+        let users = crate::user_data_paths::users_root().expect("users root");
+        let expected_home = crate::user_data_paths::user_home_host(&users, uid, "")
+            .expect("home path")
+            .canonicalize()
+            .expect("canonical home");
+        let expected_data = crate::user_data_paths::user_data_host(&users, uid, "")
+            .expect("data path")
+            .canonicalize()
+            .expect("canonical data");
+        assert_eq!(
+            env.home_root(),
+            expected_home,
+            "home_root 只指向该用户的 home"
+        );
+        assert_eq!(
+            env.data_root(),
+            expected_data,
+            "data_root 只指向该用户的 data"
+        );
+        assert!(
+            env.workspace_root().starts_with(&expected_data),
+            "工作区落在该用户 data 下: {}",
+            env.workspace_root().display()
+        );
+        assert!(
+            env.read_file(Path::new("/etc/hosts")).is_err(),
+            "视图外的路径必须被拒（Bootstrap 不是整机直通）"
+        );
+    }
+
+    /// 空用户 id：两种用途都在入口报错，且错误里说明用途。
+    #[test]
+    fn user_env_rejects_empty_user() {
+        for use_ in [EnvUse::Background, EnvUse::Bootstrap] {
+            let error = match user_env("   ", use_) {
+                Ok(_) => panic!("空用户 id 必须报错（{use_:?}）"),
+                Err(error) => error,
+            };
+            let text = format!("{error:#}");
+            assert!(text.contains("空用户 id"), "{text}");
+            assert!(text.contains(use_.as_str()), "错误要说明用途: {text}");
+        }
     }
 }

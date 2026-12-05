@@ -293,6 +293,14 @@ impl Environment for LocalEnv {
         EnvKind::Local
     }
 
+    /// 宿主直跑：存储就是宿主文件系统本身，没有第二处。
+    ///
+    /// `LocalEnv::for_user` 也是 LocalEnv，同样为 true——它只是把作用域由 `path_map`
+    /// 收窄到该用户的两棵树，字节仍然落在宿主上。
+    fn uses_host_filesystem(&self) -> bool {
+        true
+    }
+
     fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }

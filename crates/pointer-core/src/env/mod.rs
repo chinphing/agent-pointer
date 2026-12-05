@@ -404,6 +404,21 @@ pub trait Environment: Send + Sync {
         None
     }
 
+    /// 这个环境的存储就是宿主文件系统本身（没有第二处）。
+    ///
+    /// 默认 false；只有 `LocalEnv` 覆写为 true。子类不继承——新增实现默认 false。
+    ///
+    /// 与 [`Environment::kind`] 是两件事：`kind()` 说档位（Local / Headless /
+    /// Desktop），这一位说**存储在哪**。`LocalEnv::for_user` 是 Local 档位，但只挂该
+    /// 用户的两棵树（作用域由 `path_map` 收窄），档位相同、存储不同，不能合成一个判断。
+    ///
+    /// 调用方**不应**用它做分支：文件 IO 一律走 trait 方法，Local 环境内部自己写宿主。
+    /// 确实只能靠能力位分支的（宿主 git、ripgrep 快路径、LSP）必须在
+    /// `USES_HOST_FILESYSTEM_CALLERS` 里登记，由守卫用例锁住。
+    fn uses_host_filesystem(&self) -> bool {
+        false
+    }
+
     /// Active project/worktree path in this Environment namespace.
     ///
     /// For sandboxes this is a compatibility default (`/data/workspaces`); the
@@ -2430,6 +2445,195 @@ mod tests {
         assert!(
             missed.is_empty(),
             "守卫正则抓不到这些宿主直连（别把模式改窄）：{missed:?}"
+        );
+    }
+
+    /// `uses_host_filesystem()` 的调用点白名单：(模块路径, 为什么只能靠能力位分支)。
+    ///
+    /// 空表 = 现在 `env/` 外零调用，这是**目标状态**。理由：调用方不该问「是不是宿主」，
+    /// 该调 IO 方法——文件 IO 一律走 `env.*`，Local 环境内部自己碰宿主，调用方无感。
+    /// 确实只能靠能力位分支的（宿主 git、ripgrep 快路径、LSP）逐条登记并写明理由；
+    /// 这条守卫的终态永远是空表。
+    const USES_HOST_FILESYSTEM_CALLERS: &[(&str, &str)] = &[];
+
+    /// `EnvUse::Bootstrap` 的调用点白名单：(模块路径, 用途说明)。
+    ///
+    /// Bootstrap 只给「建环境流程」用——技能物化发生在环境建好之前，先有鸡后有蛋。
+    /// 现在还没有调用点；阶段 3 迁技能 / 设置页 / org_sync 时才逐条登记这三处：
+    /// `SessionEnv::open_local`、`chat_service/app_state.rs` 的 `settings_user_env`、
+    /// `org_sync` 的用户循环。别处拿 Bootstrap 等于把宿主视图当后台任务环境用，
+    /// 卷不在宿主上时就是写到空处。
+    const BOOTSTRAP_CALLERS: &[(&str, &str)] = &[];
+
+    /// 递归收集 `src/` 里出现某个符号的行，**只跳过 `env/`**。
+    ///
+    /// 与 [`scan_bypass`] 分开：那个还要跳 `host/` 与测试代码，这里要的是「除定义与
+    /// `env/` 内部以外一处都不许有」，跳得越少越严。
+    fn scan_symbol(dir: &Path, root: &Path, needle: &str, out: &mut Vec<(String, usize)>) {
+        let rel_dir = dir
+            .strip_prefix(root)
+            .unwrap_or(dir)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel_dir == "env" {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                scan_symbol(&path, root, needle, out);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            for (idx, line_text) in text.lines().enumerate() {
+                // 注释里提到 API 名字不算调用点。
+                if line_text.trim_start().starts_with("//") {
+                    continue;
+                }
+                if line_text.contains(needle) {
+                    out.push((rel.clone(), idx + 1));
+                }
+            }
+        }
+    }
+
+    /// 守卫不许空转：符号必须真的出现在 `env/` 的实现文件里。
+    fn assert_symbol_exists_in_env(needle: &str, files: &[&str], min: usize) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let found = files
+            .iter()
+            .filter(|rel| {
+                std::fs::read_to_string(root.join(rel))
+                    .map(|text| text.contains(needle))
+                    .unwrap_or(false)
+            })
+            .count();
+        assert!(
+            found >= min,
+            "守卫扫的符号 `{needle}` 在 {files:?} 里只命中 {found} 个文件（期望 ≥{min}）：扫描器已失效"
+        );
+    }
+
+    /// 能力位：只有 `LocalEnv` 声明「存储就是宿主文件系统」。
+    ///
+    /// `LocalEnv::for_user` 也是 Local 档位（只挂该用户两棵树），同样为 true——档位说
+    /// 「有没有隔离」，能力位说「存储在哪」，两件事不能合成一个判断。子类不继承：
+    /// 测试夹具与新增实现都取默认值 false。
+    #[test]
+    fn only_local_env_uses_host_filesystem() {
+        let tmp = tempfile::tempdir().expect("temp");
+        let host = crate::env::LocalEnv::new(tmp.path());
+        assert!(host.uses_host_filesystem(), "整机 LocalEnv 的存储就是宿主");
+        let user = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path());
+        assert!(
+            user.uses_host_filesystem(),
+            "用户 LocalEnv 仍在宿主上（只是范围由 path_map 收窄）"
+        );
+        assert!(
+            !user.path_map().is_host_passthrough(),
+            "用户视图不是整机直通"
+        );
+
+        let sandbox = crate::env::docker::DockerEnv::fake_for_tests("pointer-sbx-capability");
+        assert!(
+            !sandbox.uses_host_filesystem(),
+            "沙箱档位的存储不在宿主（EnvdBackedEnv 取默认值 false）"
+        );
+        assert!(
+            !test_denied_env().uses_host_filesystem(),
+            "测试夹具保持默认值：能力位不继承"
+        );
+    }
+
+    /// 架构守卫：`uses_host_filesystem()` 的调用点必须在白名单里（现在为空）。
+    ///
+    /// 调用方不该问「是不是宿主」，该调 IO 方法；能力位只给接口表达不了的事用。
+    #[test]
+    fn uses_host_filesystem_call_sites_are_whitelisted() {
+        const SYMBOL: &str = "uses_host_filesystem";
+        assert_symbol_exists_in_env(SYMBOL, &["env/mod.rs", "env/local.rs"], 2);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut hits: Vec<(String, usize)> = Vec::new();
+        scan_symbol(&root, &root, SYMBOL, &mut hits);
+
+        let problems: Vec<String> = hits
+            .iter()
+            .filter(|(rel, _)| {
+                !USES_HOST_FILESYSTEM_CALLERS
+                    .iter()
+                    .any(|(module, _)| module_matches(module, rel))
+            })
+            .map(|(rel, line)| {
+                format!(
+                    "{rel}:{line} 调了 {SYMBOL}()：调用方不该问「是不是宿主」，该调 IO 方法\
+                     （read_file / write_file / create_dir_all / walk…）。确实只能靠能力位\
+                     分支的，登记进 USES_HOST_FILESYSTEM_CALLERS 并写明理由"
+                )
+            })
+            .collect();
+        assert!(
+            problems.is_empty(),
+            "uses_host_filesystem 调用点门禁不通过：\n{}",
+            problems.join("\n")
+        );
+
+        let missing: Vec<&str> = USES_HOST_FILESYSTEM_CALLERS
+            .iter()
+            .filter(|(_, reason)| reason.trim().is_empty())
+            .map(|(module, _)| *module)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "这些白名单条目没写理由（白名单只收接口表达不了的场景）：{missing:?}"
+        );
+    }
+
+    /// 架构守卫：`EnvUse::Bootstrap` 的调用点必须在白名单里（现在为空）。
+    ///
+    /// 后台任务用 `EnvUse::Background`（容器档位必须等容器）；Bootstrap 只给建环境期
+    /// 的物化用，多一处就是把宿主视图当后台环境用。
+    #[test]
+    fn bootstrap_call_sites_are_whitelisted() {
+        const SYMBOL: &str = "EnvUse::Bootstrap";
+        assert_symbol_exists_in_env(SYMBOL, &["env/session_env.rs"], 1);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut hits: Vec<(String, usize)> = Vec::new();
+        scan_symbol(&root, &root, SYMBOL, &mut hits);
+
+        let problems: Vec<String> = hits
+            .iter()
+            .filter(|(rel, _)| {
+                !BOOTSTRAP_CALLERS
+                    .iter()
+                    .any(|(module, _)| module_matches(module, rel))
+            })
+            .map(|(rel, line)| {
+                format!(
+                    "{rel}:{line} 用了 {SYMBOL}：Bootstrap 只给建环境期的物化用（技能物化发生在\
+                     环境建好之前）。后台任务用 EnvUse::Background；确实属于建环境流程的，\
+                     登记进 BOOTSTRAP_CALLERS 并写明用途"
+                )
+            })
+            .collect();
+        assert!(
+            problems.is_empty(),
+            "EnvUse::Bootstrap 调用点门禁不通过：\n{}",
+            problems.join("\n")
         );
     }
 

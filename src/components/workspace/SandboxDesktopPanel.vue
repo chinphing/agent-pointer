@@ -92,21 +92,25 @@
       <!--
         默认只读：容器桌面常常正在被 agent 操作，直接接管会互相抢鼠标。
         点这个半透明按钮才把键盘鼠标交给虚拟机；Esc 或工具栏「释放」退回只读。
+
+        铺满 + 居中由外层 div 负责，button 自己就是那颗胶囊：button 当 grid/flex 容器时
+        Firefox 会把内容放进匿名盒子，`display:grid` + `place-items-center` 不作用于子元素，
+        胶囊会贴在左上角（Chrome 已修掉这个历史行为，所以在 Chrome 里看起来是居中的）。
       -->
-      <button
+      <div
         v-if="connected && viewOnly"
-        type="button"
-        class="pointer-events-none absolute inset-0 grid place-items-center bg-transparent"
-        @click="takeControl"
+        class="pointer-events-none absolute inset-0 grid place-items-center"
       >
         <!-- 只有胶囊本身可点：整块铺满会让宿主指针停在按钮上（cursor-pointer），
              把画面里的远程光标盖住。 -->
-        <span
+        <button
+          type="button"
           class="pointer-events-auto cursor-pointer rounded-full bg-black/50 px-4 py-2 text-xs text-white/90 ring-1 ring-white/20 backdrop-blur-sm transition hover:bg-black/70"
+          @click="takeControl"
         >
           {{ t('workspace.desktopTakeControl') }}
-        </span>
-      </button>
+        </button>
+      </div>
 
       <div
         v-if="!connected"
@@ -577,7 +581,12 @@ function connect() {
   } catch (err) {
     state.value = 'error'
     errorText.value = t('workspace.desktopError')
-    console.warn('sandbox desktop connect failed', err)
+    // 通用文案给用户；真实异常留在控制台，否则分不清是 URL 非法还是别的失败。
+    console.warn(
+      'sandbox desktop connect failed',
+      err instanceof Error ? err.message : err,
+      err
+    )
   }
 }
 

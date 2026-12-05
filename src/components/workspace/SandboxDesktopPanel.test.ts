@@ -7,6 +7,8 @@ import { applyUiLocale } from '../../lib/uiLocale'
 
 /** 记录 noVNC 实例，方便断言"什么时候连、什么时候断、带了什么密码"。 */
 const rfbInstances: MockRfb[] = []
+/** 构造时直接抛错（Firefox 遇到相对 ws 地址就是这样炸的）。 */
+let rfbThrows = false
 
 class MockRfb {
   static lastOptions: Record<string, unknown> | null = null
@@ -31,6 +33,7 @@ class MockRfb {
     public options?: Record<string, unknown>
   ) {
     MockRfb.lastOptions = options ?? null
+    if (rfbThrows) throw new SyntaxError("Failed to construct 'WebSocket': The URL is invalid.")
     rfbInstances.push(this)
   }
 
@@ -137,6 +140,7 @@ beforeEach(() => {
   remoteClipboardText = ''
   remoteWriteFails = false
   MockRfb.lastOptions = null
+  rfbThrows = false
   MockResizeObserver.instances = []
   vi.stubGlobal('ResizeObserver', MockResizeObserver)
 })
@@ -511,6 +515,18 @@ describe('SandboxDesktopPanel', () => {
     expect(host.textContent).toContain(t('workspace.desktopUnsupported'))
   })
 
+  it('建连抛错时给用户通用文案，同时把真实原因留在控制台', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    rfbThrows = true
+
+    const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+
+    expect(host.textContent).toContain(t('workspace.desktopError'))
+    const logged = warn.mock.calls.flat().map(String).join(' ')
+    expect(logged).toContain('sandbox desktop connect failed')
+    expect(logged).toContain('The URL is invalid')
+  })
+
   it('卸载时断开连接（离开标签页就释放，不留常驻流）', async () => {
     await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
     expect(rfbInstances).toHaveLength(1)
@@ -720,6 +736,34 @@ describe('SandboxDesktopPanel', () => {
     await nextTick()
     expect(rfb.viewOnly).toBe(true)
     expect(rfb.blurred).toBe(1)
+  })
+
+  /**
+   * Firefox 把 button 的内容放进匿名盒子，`display:grid` + `place-items-center` 不作用于
+   * 子元素——button 自己当容器时胶囊会贴左上角（Chrome 已修掉，所以在 Chrome 里看不出问题）。
+   * 结构上钉死：铺满 + 居中归外层 div，button 只做胶囊。
+   */
+  it('接管胶囊由覆盖层 div 居中，button 自己就是胶囊', async () => {
+    const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+    rfbInstances[0].emit('connect')
+    await nextTick()
+
+    const pill = buttonContaining(host, t('workspace.desktopTakeControl')) as HTMLElement
+    expect(pill).toBeTruthy()
+
+    // button 只做胶囊：不铺满、不当 grid/flex 容器，且自己可点
+    expect(pill.className).not.toContain('inset-0')
+    expect(pill.className).not.toMatch(/\b(grid|flex|place-items-center)\b/)
+    expect(pill.className).toContain('pointer-events-auto')
+    expect(pill.className).toContain('rounded-full')
+
+    // 铺满 + 居中交给外层 div；覆盖层不吃事件，免得盖住画面里的远程光标
+    const overlay = pill.parentElement as HTMLElement
+    expect(overlay.tagName).toBe('DIV')
+    expect(overlay.className).toContain('inset-0')
+    expect(overlay.className).toContain('grid')
+    expect(overlay.className).toContain('place-items-center')
+    expect(overlay.className).toContain('pointer-events-none')
   })
 
   it('对端断开后提示可以重连', async () => {

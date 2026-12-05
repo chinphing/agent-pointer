@@ -415,3 +415,106 @@ curator 只在桌面端有意义（服务端用户看不到归档结果，且每
 | `pointer-channels` 3 条图表用例在本机（macOS 缺字体/渲染器）失败 | 改动前即红，与结构问题无关 |
 
 **判据固化**：新增惰性初始化时，初始化体**只能**做纯计算（读 env var、拼路径、读编译期常量）；一旦需要设置 / 身份 / IO，必须改成显式参数或在 bootstrap 里按序完成。
+
+## 11. 文件 IO 的收口：一个接口 + 一个能力位
+
+**决策**：文件 IO 一律走 `Environment`。调用方不判断「是不是宿主」。唯一的能力位只用于接口表达不了的事，并且必须在白名单内。
+
+### 11.1 能力位
+
+```rust
+pub trait Environment {
+    /// 这个环境的存储就是宿主文件系统本身（没有第二处）。
+    /// 默认 false；只有 LocalEnv 覆写为 true。
+    /// 子类不继承：新增实现默认 false。
+    fn uses_host_filesystem(&self) -> bool { false }
+}
+```
+
+`kind()` 表示档位（Local / Headless / Desktop），能力位描述存储位置。`LocalEnv::for_user` 是 Local 档位，但只挂用户的两棵树：档位相同，存储不同，两件事不能合成一个判断。
+
+生产实现只有三个：`LocalEnv` 覆写为 `true`；`EnvdBackedEnv` 取默认值 `false`，Docker 档位与远端档位都用它（`RemoteEnv` 就是 `EnvdBackedEnv<RemoteControl>`）。
+
+### 11.2 三条调用规则
+
+| # | 规则 |
+|---|---|
+| R1 | 文件 IO 一律走 `env.*`（`read_file` / `write_file` / `create_dir_all` / `rename` / `remove_file` / `remove_dir_all` / `canonicalize` / `walk` / `metadata`…），不写 `std::fs`。Local 环境内部自己碰宿主，调用方无感 |
+| R2 | 不调 `uses_host_filesystem()` 做分支，除非在白名单内（宿主 git、ripgrep 快路径、LSP） |
+| R3 | 不出现「拿不到环境」。每个入口都必须能解析出一个环境，解析失败即报错 |
+
+### 11.3 后台任务取环境
+
+```rust
+pub enum EnvUse { Turn, Background, Bootstrap }
+pub fn user_env(user_id: &str, use_: EnvUse) -> Result<Arc<dyn Environment>>;
+```
+
+| 用途 | Local 档位 | Docker 档位 | Remote 档位 |
+|---|---|---|---|
+| `Turn` | `SessionEnv::open_local` | 会话容器 | 远端会话 |
+| `Background` | `SessionEnv::open_local` | **必须等容器**：复用已存在的容器；没有就报错 | 复用已存在的远端 |
+| `Bootstrap` | `LocalEnv::for_user(layout)` | 同左 | 同左（仅建环境期） |
+
+Docker 档位下后台任务必须等容器（用户已拍定），不用宿主视图兜底。理由是后台任务碰的是用户卷，就该在该用户的环境里碰；卷不在宿主上时，宿主视图会写到空处。代价是后台同步可能需要容器在场。
+
+### 11.4 建环境期的物化：显式 `Bootstrap`
+
+建环境流程里，技能物化发生在环境建好之前，先有鸡后有蛋。解法是给一个显式的 `Bootstrap` 用途：
+
+```
+ensure_user_layout(uid, conv)
+  → bootstrap = LocalEnv::for_user(layout.home, layout.data, workspace)   // uses_host_filesystem = true
+  → materialize_all(&bootstrap)                                            // 走接口写
+  → SessionEnv::try_new(real_env, scope)
+```
+
+`Bootstrap` 的调用点只有三处，由守卫锁住：`SessionEnv::open_local`、`settings_user_env`、`org_sync` 的用户循环。
+
+### 11.5 迁移形态
+
+```rust
+// 改前
+fn materialize_all_for_user(uid: &str) {
+    let home = user_data_paths::user_home(uid)?;
+    std::fs::create_dir_all(home.join(".pointer/skills/user"))?;
+    std::fs::copy(src, dst)?;
+}
+
+// 改后
+fn materialize_all(env: &dyn Environment) {
+    let home = env.home_root();
+    env.create_dir_all(&home.join(".pointer/skills/user"))?;
+    env.copy_file(src, dst)?;
+}
+```
+
+Local 档位下 `env.create_dir_all` 内部就是 `std::fs::create_dir_all`。零开销，无分支，无两套代码。
+
+### 11.6 守卫
+
+| 守卫 | 现状 | 目标 |
+|---|---|---|
+| `HOST_ACCESS_EXEMPTIONS` 里 42 条 `UserVolume` | 全部豁免 | 逐步删行，目标 0 |
+| `uses_host_filesystem()` 调用点 | 不存在 | 白名单 3 处 |
+| `env/` 外拼 `users/{key}` 路径 | 无检查 | 禁止；用户卷路径只能来自 `env.home_root()` / `data_root()` |
+
+### 11.7 参照 Hermes 的理由
+
+Codex 不把计算搬到容器，命令就在用户环境里跑，只用权限档案（`:read-only` / `:workspace` / `:danger-full-access`）限制。它没有第二处存储，所以不需要这层抽象；代价是做不到每用户独立持久化的数据卷。
+
+Hermes Agent 有 7 种终端后端，统一在 `BaseEnvironment` 下，用 `uses_host_filesystem` 一个能力位区分「宿主就是存储」。文件工具一律走 `environment.execute()`，只有声明了该位为 `true` 的 Local 环境走宿主快路径，且子类不继承。
+
+本项目已有 `Environment`（28 个方法，覆盖读写、建删、改名、列目录、`walk`、`exec`），所以不新增抽象，只补能力位并把调用点收进来。
+
+### 11.8 分步
+
+| 步 | 内容 | 处数 | 风险 |
+|---|---|---|---|
+| 1 | 加能力位 + 三个实现 + 守卫 | ~10 行 | 无 |
+| 2 | `user_env()` 入口 + Bootstrap 白名单 | ~40 行 | 无 |
+| 3 | 媒体写路径（`media/store.rs`） | 35 | 中：上传主路径 |
+| 4 | 记忆（`memory/store.rs`） | 9 | 低，但坏了静默 |
+| 5 | 技能/插件 | 113 | 中：后台线程 |
+| 6 | 工作区 / 其余 | 48 | 高：涉及 git、文件锁 |
+| 7 | 守卫收紧到 `UserVolume` = 0 | — | — |

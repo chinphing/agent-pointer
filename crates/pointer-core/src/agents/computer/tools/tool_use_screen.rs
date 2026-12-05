@@ -153,10 +153,13 @@ mod tests {
             tier_backends: Default::default(),
             platform: true,
         };
+        // 用户 id 每次唯一：容器名按用户派生（`pointer-sbx-u-{user_key}`），写死会让
+        // 并行跑的用例共用同一个容器，互相踩。
+        let user = crate::test_support::unique_test_user_id("usescreen");
         let _ = crate::env::session_env::resolve_session_env(
             &cfg,
             "it-usescreen",
-            "tester",
+            &user,
             Some(dir.path()),
         )
         .expect("resolve")
@@ -171,8 +174,12 @@ mod tests {
         );
         assert!(!reply.contains("Displays:"), "不该列宿主显示器：{reply}");
 
+        // 清理本用例自己的容器：名字按用户派生，写死会漏删（真实名字是
+        // `pointer-sbx-u-{user_key}`，不是会话名）。
+        let container =
+            crate::env::docker::DockerSpec::container_name_for_identity(&user, "it-usescreen");
         let _ = std::process::Command::new("docker")
-            .args(["rm", "-f", "pointer-sbx-it-usescreen"])
+            .args(["rm", "-f", container.as_str()])
             .output();
     }
 

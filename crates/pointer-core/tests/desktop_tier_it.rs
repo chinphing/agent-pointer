@@ -19,6 +19,34 @@ fn docker_available() -> bool {
         .unwrap_or(false)
 }
 
+/// 用例专属的用户 id：同一前缀在**本进程内**恒定，不同用例 / 不同进程各不相同。
+///
+/// 沙箱容器按用户命名（`pointer-sbx-u-{user_key}`）。用例之间共用写死的 id 时会
+/// 通过**真实 docker** 互相污染：一个用例建出的容器会让另一个用例的「容器不存在 /
+/// 收养」断言失败，清理时还会删掉别人正在用的容器（并行跑尤其明显），也会撞上
+/// 开发机上残留的旧容器。进程 id + 进程级随机盐保证每个用例独占一个容器名。
+fn test_user(prefix: &str) -> String {
+    use std::sync::OnceLock;
+    static SALT: OnceLock<String> = OnceLock::new();
+    let salt = SALT.get_or_init(|| uuid::Uuid::new_v4().simple().to_string());
+    format!("{prefix}-{}-{salt}", std::process::id())
+}
+
+/// 该用户 id 对应的容器名（与生产同源：登录用户共用一个容器）。清理 / inspect
+/// 必须用它——写死会话名会漏删，真实名字是 `pointer-sbx-u-{user_key}`。
+fn container_for(user: &str, conversation: &str) -> String {
+    pointer_core::env::docker::DockerSpec::container_name_for_identity(user, conversation)
+}
+
+/// 删掉本用例自己的容器（不留下测试容器给下一个用例 / 下一轮跑）。
+fn remove_container(name: &str) {
+    let _ = std::process::Command::new("docker")
+        .args(["rm", "-f", name])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 /// §7.3 曾经记着"沙箱档位不支持交互式终端"——那个门禁早就拆了（两个后端都实现了
 /// `pty_open`），但一直没测过。这条在真容器里验证：终端开在沙箱内、是真 tty、
 /// resize 生效。
@@ -45,7 +73,8 @@ fn console_pty_opens_inside_the_container() {
         tier_backends: Default::default(),
         platform: true,
     };
-    let env = resolve_session_env(&cfg, "it-console-pty", "tester", Some(dir.path()))
+    let user = test_user("it-console-pty");
+    let env = resolve_session_env(&cfg, "it-console-pty", &user, Some(dir.path()))
         .expect("resolve")
         .expect("docker 后端应返回环境");
 
@@ -113,6 +142,8 @@ fn console_pty_opens_inside_the_container() {
     pty.write(b"stty size\n").expect("write after resize");
     let after = drain("40 120", 15);
     assert!(after.contains("40 120"), "resize 未传到容器内 tty：{after}");
+
+    remove_container(&container_for(&user, "it-console-pty"));
 }
 
 #[test]
@@ -139,7 +170,8 @@ fn desktop_tier_through_provider_config() {
         platform: true,
     };
 
-    let env = resolve_session_env(&cfg, "it-container-tier", "tester", Some(dir.path()))
+    let user = test_user("it-container-tier");
+    let env = resolve_session_env(&cfg, "it-container-tier", &user, Some(dir.path()))
         .expect("resolve")
         .expect("docker 后端应返回环境");
 
@@ -164,11 +196,7 @@ fn desktop_tier_through_provider_config() {
     assert!(text.contains("Python 3.12"), "python 应为 3.12：{text}");
 
     // 清理：不留下测试容器。
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", "pointer-sbx-it-container-tier"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    remove_container(&container_for(&user, "it-container-tier"));
 }
 
 /// 应用重启后缓存为空时，必须能"收养"已在跑的容器，而不是当作没有桌面。
@@ -199,7 +227,8 @@ fn adopt_existing_container_after_cache_loss() {
         platform: true,
     };
     // 先按正常路径建出容器。
-    resolve_session_env(&cfg, "it-adopt", "tester", Some(dir.path()))
+    let user = test_user("it-adopt");
+    resolve_session_env(&cfg, "it-adopt", &user, Some(dir.path()))
         .expect("resolve")
         .expect("docker 后端应返回环境");
 
@@ -207,7 +236,7 @@ fn adopt_existing_container_after_cache_loss() {
     let adopted = pointer_core::env::session_env::adopt_docker_env(
         &cfg,
         "it-adopt",
-        "tester",
+        &user,
         Some(dir.path()),
     )
     .expect("应能收养已在运行的容器");
@@ -219,11 +248,7 @@ fn adopt_existing_container_after_cache_loss() {
         "收养后的端点应带 ws 地址：{endpoint:?}"
     );
 
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", "pointer-sbx-it-adopt"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    remove_container(&container_for(&user, "it-adopt"));
 }
 
 /// 容器在应用不知情的情况下消失（清理脚本 / `docker system prune` / 手动
@@ -266,31 +291,32 @@ fn lost_container_is_recreated_on_next_use() {
         platform: true,
     };
     let conv = "it-lost";
-    let name = "pointer-sbx-it-lost";
+    let user = test_user("it-lost");
+    let name = container_for(&user, conv);
 
     // 1. 正常路径建出容器。
-    let first = resolve_session_env(&cfg, conv, "tester", Some(dir.path()))
+    let first = resolve_session_env(&cfg, conv, &user, Some(dir.path()))
         .expect("resolve")
         .expect("docker 后端应返回环境");
     assert_eq!(first.kind(), EnvKind::Desktop);
-    assert!(container_exists(name), "首次应建出容器 {name}");
+    assert!(container_exists(&name), "首次应建出容器 {name}");
 
     // 2. 应用之外把它删掉。
     let removed = std::process::Command::new("docker")
-        .args(["rm", "-f", name])
+        .args(["rm", "-f", name.as_str()])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .expect("docker rm");
     assert!(removed.success(), "删除容器应成功");
-    assert!(!container_exists(name), "容器应已不存在");
+    assert!(!container_exists(&name), "容器应已不存在");
 
     // 3. 再用一次：必须重建并真能执行命令。
-    let second = resolve_session_env(&cfg, conv, "tester", Some(dir.path()))
+    let second = resolve_session_env(&cfg, conv, &user, Some(dir.path()))
         .expect("resolve again")
         .expect("容器丢失后应重建环境");
     assert_eq!(second.kind(), EnvKind::Desktop);
-    assert!(container_exists(name), "容器丢失后应重建");
+    assert!(container_exists(&name), "容器丢失后应重建");
     let out = second
         .exec(
             &["/bin/sh".into(), "-c".into(), "echo alive".into()],
@@ -302,11 +328,7 @@ fn lost_container_is_recreated_on_next_use() {
         "重建后命令应真的跑在容器里"
     );
 
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", name])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    remove_container(&name);
 }
 
 /// 中文输入必须真的进得去。
@@ -339,7 +361,8 @@ fn typing_cjk_survives_in_container() {
         tier_backends: Default::default(),
         platform: true,
     };
-    let env = resolve_session_env(&cfg, "it-typing", "tester", Some(dir.path()))
+    let user = test_user("it-typing");
+    let env = resolve_session_env(&cfg, "it-typing", &user, Some(dir.path()))
         .expect("resolve")
         .expect("容器环境");
 
@@ -386,9 +409,7 @@ fn typing_cjk_survives_in_container() {
         "地址栏里实际是 {typed:?}，中文没进去"
     );
 
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", "pointer-sbx-it-typing"])
-        .output();
+    remove_container(&container_for(&user, "it-typing"));
 }
 
 /// 容器还在、但规格变了（换镜像 / 改配额 / 升版本）时，收养必须把它重建，
@@ -416,16 +437,24 @@ fn stale_container_is_recreated_on_adopt() {
         tier_backends: Default::default(),
         platform: true,
     };
-    let name = "pointer-sbx-it-stale";
+    let user = test_user("it-stale");
+    let name = container_for(&user, "it-stale");
 
     // 造一个同名容器，但指纹是假的（模拟升级前的旧容器）。
     let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", name])
+        .args(["rm", "-f", name.as_str()])
         .output();
     let started = std::process::Command::new("docker")
         .args([
-            "run", "-d", "--name", name, "--label", "pointer.spec=stale-fingerprint",
-            "pointer-sandbox-desktop:latest", "sleep", "infinity",
+            "run",
+            "-d",
+            "--name",
+            name.as_str(),
+            "--label",
+            "pointer.spec=stale-fingerprint",
+            "pointer-sandbox-desktop:latest",
+            "sleep",
+            "infinity",
         ])
         .output()
         .expect("docker run");
@@ -434,14 +463,17 @@ fn stale_container_is_recreated_on_adopt() {
     let adopted = pointer_core::env::session_env::adopt_docker_env(
         &cfg,
         "it-stale",
-        "tester",
+        &user,
         Some(dir.path()),
     )
     .expect("陈旧容器应被重建后返回");
 
     let label = std::process::Command::new("docker")
         .args([
-            "inspect", "-f", "{{index .Config.Labels \"pointer.spec\"}}", name,
+            "inspect",
+            "-f",
+            "{{index .Config.Labels \"pointer.spec\"}}",
+            name.as_str(),
         ])
         .output()
         .expect("inspect");
@@ -449,9 +481,7 @@ fn stale_container_is_recreated_on_adopt() {
     assert_ne!(label, "stale-fingerprint", "容器没有被重建：{label}");
     assert!(adopted.desktop_endpoint().is_some());
 
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", name])
-        .output();
+    remove_container(&name);
 }
 
 /// 桌面入口返回的密码必须等于容器里实际生效的密码。
@@ -481,7 +511,8 @@ fn desktop_password_matches_container_env() {
         tier_backends: Default::default(),
         platform: true,
     };
-    let env = resolve_session_env(&cfg, "it-desktop-pw", "tester", Some(dir.path()))
+    let user = test_user("it-desktop-pw");
+    let env = resolve_session_env(&cfg, "it-desktop-pw", &user, Some(dir.path()))
         .expect("resolve")
         .expect("docker 后端应返回环境");
 
@@ -493,7 +524,7 @@ fn desktop_password_matches_container_env() {
             "inspect",
             "-f",
             "{{range .Config.Env}}{{println .}}{{end}}",
-            "pointer-sbx-it-desktop-pw",
+            container_for(&user, "it-desktop-pw").as_str(),
         ])
         .output()
         .expect("docker inspect");
@@ -503,11 +534,7 @@ fn desktop_password_matches_container_env() {
         "端点密码与容器实际密码不一致（接管会认证失败）：\n{env_text}"
     );
 
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", "pointer-sbx-it-desktop-pw"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    remove_container(&container_for(&user, "it-desktop-pw"));
 }
 
 /// 容器档位的桌面入口必须给出 websockify 的 WS 地址，且端口真的在监听。
@@ -534,7 +561,8 @@ fn desktop_endpoint_exposes_websockify() {
         tier_backends: Default::default(),
         platform: true,
     };
-    let env = resolve_session_env(&cfg, "it-desktop-endpoint", "tester", Some(dir.path()))
+    let user = test_user("it-desktop-endpoint");
+    let env = resolve_session_env(&cfg, "it-desktop-endpoint", &user, Some(dir.path()))
         .expect("resolve")
         .expect("docker 后端应返回环境");
 
@@ -600,11 +628,7 @@ fn desktop_endpoint_exposes_websockify() {
         "6080 端口没返回 noVNC 页面：{body}"
     );
 
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", "pointer-sbx-it-desktop-endpoint"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    remove_container(&container_for(&user, "it-desktop-endpoint"));
 }
 
 #[test]
@@ -633,7 +657,8 @@ fn docker_control_drives_the_desktop() {
         tier_backends: Default::default(),
         platform: true,
     };
-    let env = resolve_session_env(&cfg, "it-docker-control", "tester", Some(dir.path()))
+    let user = test_user("it-docker-control");
+    let env = resolve_session_env(&cfg, "it-docker-control", &user, Some(dir.path()))
         .expect("resolve")
         .expect("env");
 
@@ -659,11 +684,7 @@ fn docker_control_drives_the_desktop() {
     control.press("Escape").expect("press");
     control.hotkey(&["ctrl".into(), "a".into()]).expect("hotkey");
 
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", "pointer-sbx-it-docker-control"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    remove_container(&container_for(&user, "it-docker-control"));
 }
 
 #[test]
@@ -688,7 +709,8 @@ fn desktop_has_gui_apps_and_clipboard() {
         tier_backends: Default::default(),
         platform: true,
     };
-    let env = resolve_session_env(&cfg, "it-gui-apps", "tester", Some(dir.path()))
+    let user = test_user("it-gui-apps");
+    let env = resolve_session_env(&cfg, "it-gui-apps", &user, Some(dir.path()))
         .expect("resolve")
         .expect("env");
 
@@ -732,7 +754,7 @@ fn desktop_has_gui_apps_and_clipboard() {
             "inspect",
             "-f",
             "{{range .Config.Env}}{{println .}}{{end}}",
-            "pointer-sbx-it-gui-apps",
+            container_for(&user, "it-gui-apps").as_str(),
         ])
         .output()
         .expect("inspect env");
@@ -770,11 +792,7 @@ fn desktop_has_gui_apps_and_clipboard() {
         .expect("clipboard");
     assert!(String::from_utf8_lossy(&clip.stdout).contains("hello-clip"));
 
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", "pointer-sbx-it-gui-apps"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    remove_container(&container_for(&user, "it-gui-apps"));
 }
 
 /// 真实 GUI 任务：点地址栏 → 输入 URL → 回车 → 页面变色 → 截图能看出变化。
@@ -806,7 +824,8 @@ fn gui_task_navigates_and_screenshot_changes() {
         tier_backends: Default::default(),
         platform: true,
     };
-    let env = resolve_session_env(&cfg, "it-gui-task", "tester", Some(dir.path()))
+    let user = test_user("it-gui-task");
+    let env = resolve_session_env(&cfg, "it-gui-task", &user, Some(dir.path()))
         .expect("resolve")
         .expect("env");
     let control = SandboxControl::new(env.clone());
@@ -909,11 +928,7 @@ fn gui_task_navigates_and_screenshot_changes() {
     let after = control.screenshot().expect("screenshot final");
     assert_ne!(before, after, "截图前后一致，说明界面没变化");
 
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", "pointer-sbx-it-gui-task"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    remove_container(&container_for(&user, "it-gui-task"));
 }
 
 /// 模型看到的画面必须来自容器：容器桌面刷红后，`capture_screen` 的帧应该是红的。
@@ -943,7 +958,8 @@ fn capture_screen_reads_the_desktop() {
         tier_backends: Default::default(),
         platform: true,
     };
-    let env = resolve_session_env(&cfg, "it-capture", "tester", Some(dir.path()))
+    let user = test_user("it-capture");
+    let env = resolve_session_env(&cfg, "it-capture", &user, Some(dir.path()))
         .expect("resolve")
         .expect("env");
 
@@ -980,11 +996,7 @@ fn capture_screen_reads_the_desktop() {
         "模型看到的帧不是容器桌面（红色占比 {ratio:.3}）——说明还在抓宿主屏"
     );
 
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", "pointer-sbx-it-capture"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    remove_container(&container_for(&user, "it-capture"));
 }
 
 /// 容器桌面刚起来时 openbox 没有聚焦窗口，X 会把按键静默丢弃。
@@ -1014,7 +1026,8 @@ fn keyboard_lands_after_focus_is_lost() {
         tier_backends: Default::default(),
         platform: true,
     };
-    let env = resolve_session_env(&cfg, "it-docker-focus", "tester", Some(dir.path()))
+    let user = test_user("it-docker-focus");
+    let env = resolve_session_env(&cfg, "it-docker-focus", &user, Some(dir.path()))
         .expect("resolve")
         .expect("env");
     let control = SandboxControl::new(env.clone());
@@ -1061,11 +1074,7 @@ fn keyboard_lands_after_focus_is_lost() {
     let shot_after = control.screenshot().expect("shot after");
     assert_ne!(shot_before.len(), shot_after.len(), "画面没有任何变化，按键可能被丢弃");
 
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", "pointer-sbx-it-docker-focus"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    remove_container(&container_for(&user, "it-docker-focus"));
 }
 
 /// 回归：容器重建后浏览器必须还能起来。
@@ -1129,20 +1138,18 @@ fn browser_starts_after_container_recreation() {
     };
 
     // 第一轮：正常起来，并在 profile 里留下 SingletonLock。
-    let env = resolve_session_env(&cfg, "it-docker-recreate-a", "tester", Some(dir.path()))
+    let user = test_user("it-docker-recreate");
+    let container = container_for(&user, "it-docker-recreate-a");
+    let env = resolve_session_env(&cfg, "it-docker-recreate-a", &user, Some(dir.path()))
         .expect("resolve")
         .expect("env");
     assert!(launch(&env) > 0, "第一次启动就没窗口");
 
     // 模拟容器重建：删掉容器（profile 在宿主挂载上，锁会留下来）。
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", "pointer-sbx-it-docker-recreate-a"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    remove_container(&container);
 
     // 第二轮：换一个会话（同用户 → 同一个 home 挂载），新容器必须能清掉旧锁。
-    let env2 = resolve_session_env(&cfg, "it-docker-recreate-b", "tester", Some(dir.path()))
+    let env2 = resolve_session_env(&cfg, "it-docker-recreate-b", &user, Some(dir.path()))
         .expect("resolve")
         .expect("env");
     assert!(
@@ -1150,13 +1157,7 @@ fn browser_starts_after_container_recreation() {
         "容器重建后浏览器没起来（profile 的 SingletonLock 没被清理）"
     );
 
-    for name in ["pointer-sbx-it-docker-recreate-a", "pointer-sbx-it-docker-recreate-b"] {
-        let _ = std::process::Command::new("docker")
-            .args(["rm", "-f", name])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
+    remove_container(&container);
 }
 
 /// 容器剪贴板必须能原样存取 UTF-8，且文本只走 stdin（不参与命令行解析）。
@@ -1186,7 +1187,8 @@ fn desktop_clipboard_round_trips_utf8_through_xclip() {
         tier_backends: Default::default(),
         platform: true,
     };
-    let env = resolve_session_env(&cfg, "it-desktop-clipboard", "tester", None)
+    let user = test_user("it-desktop-clipboard");
+    let env = resolve_session_env(&cfg, "it-desktop-clipboard", &user, None)
         .expect("resolve")
         .expect("docker 后端应返回环境");
 
@@ -1228,9 +1230,5 @@ fn desktop_clipboard_round_trips_utf8_through_xclip() {
         "剪贴板文本被当成命令执行了"
     );
 
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "-f", "pointer-sbx-u-tester"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    remove_container(&container_for(&user, "it-desktop-clipboard"));
 }

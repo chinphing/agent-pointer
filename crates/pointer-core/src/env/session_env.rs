@@ -2398,7 +2398,11 @@ mod tests {
             tier_backends: Default::default(),
             platform: false,
         };
-        assert!(adopt_docker_env(&cfg, "conv-adopt-absent", "tester", None).is_none());
+        // 用户 id 必须每次唯一：容器名按用户派生（`pointer-sbx-u-{user_key}`），
+        // 写死成 `tester` 时，并行跑的其它 docker 用例（或开发机残留的容器）会先
+        // 把容器建出来，这里就不再是「容器不存在」的场景了。
+        let user = crate::test_support::unique_test_user_id("adopt-absent");
+        assert!(adopt_docker_env(&cfg, "conv-adopt-absent", &user, None).is_none());
     }
 
     #[test]

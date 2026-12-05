@@ -62,6 +62,16 @@ pub(crate) fn isolate_app_data_dir() -> AppDataDirGuard {
     }
 }
 
+/// 每次调用都不同的测试用户 id。
+///
+/// 沙箱容器按用户命名（`pointer-sbx-u-{user_key}`），用例之间共用固定 id 时会通过
+/// **真实 docker** 互相污染：一个用例建出的容器会让另一个用例「容器不存在」的断言
+/// 失败，清理时还会删掉别人正在用的容器（并行跑尤其明显），也会撞上开发机上残留的
+/// 旧容器。唯一 id 让每个用例独占一个容器名。
+pub(crate) fn unique_test_user_id(prefix: &str) -> String {
+    format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
+}
+
 /// Serializes tests that mutate **or read** `PATH`.
 ///
 /// `PATH` decides whether `Command::new("git")` / `defaults` / `sh` resolve, so

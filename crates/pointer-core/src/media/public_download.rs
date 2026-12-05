@@ -143,9 +143,8 @@ fn decode_token(key: &[u8; 32], token: &str, now: u64) -> Result<TokenPayload> {
     Ok(payload)
 }
 
-/// Redeem `user` + `root` + `rel` under `{app_data}/users`. Host absolute paths fail
-/// before the file is opened.
-fn resolve_token_payload(app_data: &std::path::Path, payload: &TokenPayload) -> Result<PathBuf> {
+/// token 里的 `user` / `root` / `rel` 字段校验：只允许单段用户名，或 `anon/{conversation}`。
+fn validate_token_scope(payload: &TokenPayload) -> Result<()> {
     let user = payload.user.trim();
     let root_kind = payload.root.trim();
     if user.is_empty() || root_kind.is_empty() {
@@ -159,37 +158,69 @@ fn resolve_token_payload(app_data: &std::path::Path, payload: &TokenPayload) -> 
     if user.contains("..") || user.starts_with('/') || user.contains('\\') {
         bail!("下载令牌用户无效");
     }
+    if let Some(conv) = user.strip_prefix("anon/") {
+        if conv.is_empty() || conv.contains('/') || conv.contains("..") {
+            bail!("下载令牌用户无效");
+        }
+    } else if user.contains('/') {
+        bail!("下载令牌用户无效");
+    }
+    Ok(())
+}
+
+/// 兑换 token 用的**用户卷环境**：该用户的 `home` / `data` 两棵树。
+///
+/// 公开下载是长期有效（默认 7 天）的无登录链接，文件就落在用户卷里：容器可能早已回收、
+/// 也没有会话在跑，所以取用户卷的**宿主视图**（`user_host_view_env_for`：匿名会话走
+/// `users/anon/{conv}`）。这是该用户的两棵树，不是整机宿主视图；拿不到就报错，不回落。
+fn download_user_env(user: &str) -> Result<std::sync::Arc<dyn crate::env::Environment>> {
+    let user = user.trim();
+    if let Some(conv) = user.strip_prefix("anon/") {
+        return crate::env::session_env::user_host_view_env_for("", conv)
+            .with_context(|| format!("公开下载缺少会话 {conv} 的数据卷视图"));
+    }
+    crate::env::session_env::user_host_view_env_for(user, "")
+        .with_context(|| format!("公开下载缺少用户 {user} 的数据卷视图"))
+}
+
+/// Redeem `user` + `root` + `rel` 在该用户的用户卷里。Host absolute paths fail
+/// before the file is opened.
+///
+/// `env` 必须是**这个用户**的环境（`home_root()` / `data_root()` 就是他这两棵树）：
+/// 存在性与 `canonicalize` 都问它，不拼宿主路径。
+fn resolve_token_payload_in(
+    env: &dyn crate::env::Environment,
+    payload: &TokenPayload,
+) -> Result<PathBuf> {
+    validate_token_scope(payload)?;
+    let root_kind = payload.root.trim();
     let stored = crate::user_data_paths::UserRelPath::decode(&format!(
         "{root_kind}:{}",
         payload.rel.trim().trim_start_matches('/')
     ))?;
-    let users = app_data.join("users");
-    let tree = if let Some(conv) = user.strip_prefix("anon/") {
-        if conv.is_empty() || conv.contains('/') || conv.contains("..") {
-            bail!("下载令牌用户无效");
-        }
-        users.join("anon").join(conv)
-    } else if user.contains('/') {
-        bail!("下载令牌用户无效");
-    } else {
-        users.join(user)
-    };
-    let home = tree.join("home");
-    let data = tree.join("data");
+    let home = env.home_root();
+    let data = env.data_root();
+    if data.as_os_str().is_empty() {
+        bail!("公开下载缺少用户数据卷");
+    }
     let root = match stored.root {
-        crate::user_data_paths::UserRootKind::Home => &home,
-        crate::user_data_paths::UserRootKind::Data => &data,
+        crate::user_data_paths::UserRootKind::Home => home,
+        crate::user_data_paths::UserRootKind::Data => data,
     };
-    let path = stored.join_host(&home, &data);
+    let path = stored.join_host(home, data);
     if !path.starts_with(root) {
         log::warn!("public download: rel escaped user tree {}", path.display());
         bail!("下载路径不在该用户目录内");
     }
-    if !path.is_file() {
+    let is_file = env
+        .metadata(&path)
+        .map(|meta| meta.is_file)
+        .unwrap_or(false);
+    if !is_file {
         bail!("media file not found");
     }
-    let canonical = path.canonicalize().context("canonicalize media path")?;
-    let root_canonical = root.canonicalize().context("user root")?;
+    let canonical = env.canonicalize(&path).context("canonicalize media path")?;
+    let root_canonical = env.canonicalize(root).context("user root")?;
     if !canonical.starts_with(&root_canonical) {
         log::warn!(
             "public download: canonical path left user tree {}",
@@ -222,7 +253,8 @@ pub(crate) fn issue_download_token_at(
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
     };
-    let abs = resolve_token_payload(app_data, &payload)?;
+    let env = test_user_env(app_data, user);
+    let abs = resolve_token_payload_in(env.as_ref(), &payload)?;
     let meta = std::fs::metadata(&abs).context("stat media file")?;
     if meta.len() > PUBLIC_DOWNLOAD_MAX_BYTES {
         bail!(
@@ -231,6 +263,18 @@ pub(crate) fn issue_download_token_at(
         );
     }
     encode_token(key, &payload)
+}
+
+/// 测试用的用户卷环境：`{root}/users/{user}` 的 `home` / `data` 两棵树。
+#[cfg(test)]
+fn test_user_env(app_data: &Path, user: &str) -> std::sync::Arc<dyn crate::env::Environment> {
+    let tree = app_data.join("users").join(user);
+    let data = tree.join("data");
+    std::sync::Arc::new(crate::env::LocalEnv::for_user(
+        tree.join("home"),
+        &data,
+        data.join("workspaces"),
+    ))
 }
 
 /// Verify a token against an explicit app-data root + key + clock (no env).
@@ -242,7 +286,8 @@ pub(crate) fn verify_download_at(
     now: u64,
 ) -> Result<VerifiedPublicDownload> {
     let payload = decode_token(key, token, now)?;
-    let path = resolve_token_payload(app_data, &payload)?;
+    let env = test_user_env(app_data, payload.user.trim());
+    let path = resolve_token_payload_in(env.as_ref(), &payload)?;
     let meta = std::fs::metadata(&path).context("stat media file")?;
     if meta.len() > PUBLIC_DOWNLOAD_MAX_BYTES {
         bail!("file too large");
@@ -285,8 +330,14 @@ pub fn normalize_app_data_rel(path_or_rel: &str) -> Result<String> {
     if !path_is_under_app_data(&abs) {
         bail!("public download path outside app data");
     }
-    let root = app_data_dir()?.canonicalize().context("app data dir")?;
-    let canonical = abs.canonicalize().context("canonicalize media path")?;
+    // `{app_data}` 是宿主资源（不属于任何用户卷）：规范化问宿主进程环境。
+    let host = crate::env::process_io();
+    let root = host
+        .canonicalize(&app_data_dir()?)
+        .context("app data dir")?;
+    let canonical = host
+        .canonicalize(&abs)
+        .context("canonicalize media path")?;
     let rel = canonical
         .strip_prefix(&root)
         .context("strip app data prefix")?
@@ -308,7 +359,11 @@ fn resolve_token_rel_to_abs(rel: &str) -> Result<PathBuf> {
     }
     if is_app_data_subtree_rel(rel) || rel.starts_with(&format!("{CONVERSATION_MEDIA_DIR}/")) {
         let path = app_data_dir()?.join(rel);
-        if path.is_file() {
+        let is_file = crate::env::process_io()
+            .metadata(&path)
+            .map(|meta| meta.is_file)
+            .unwrap_or(false);
+        if is_file {
             return Ok(path);
         }
         bail!("media file not found: {rel}");
@@ -318,10 +373,14 @@ fn resolve_token_rel_to_abs(rel: &str) -> Result<PathBuf> {
 }
 
 fn locate_host_file(path: &std::path::Path) -> Result<(String, String, String)> {
-    let users = crate::user_data_paths::users_root()?
-        .canonicalize()
+    // 入参是**宿主绝对路径**（本地档位产物 / 旧调用方），归属只能由宿主用户树判定。
+    let host = crate::env::process_io();
+    let users = host
+        .canonicalize(&crate::user_data_paths::users_root()?)
         .context("users root")?;
-    let canonical = path.canonicalize().context("canonicalize media path")?;
+    let canonical = host
+        .canonicalize(path)
+        .context("canonicalize media path")?;
     let rest = canonical.strip_prefix(&users).map_err(|_| {
         log::warn!(
             "public download: path is outside the user tree {}",
@@ -360,13 +419,18 @@ fn locate_host_file(path: &std::path::Path) -> Result<(String, String, String)> 
 fn locate_for_issue(
     path_or_rel: &str,
     session: Option<&crate::env::SessionEnv>,
-) -> Result<(String, String, String, PathBuf)> {
+) -> Result<(String, String, String, PathBuf, u64)> {
+    let host = crate::env::process_io();
     if crate::user_data_paths::is_host_absolute(path_or_rel) {
         let (user, root, rel) = locate_host_file(std::path::Path::new(path_or_rel))?;
-        let path = std::path::PathBuf::from(path_or_rel)
-            .canonicalize()
+        let path = host
+            .canonicalize(std::path::Path::new(path_or_rel))
             .context("canonicalize media path")?;
-        return Ok((user, root, rel, path));
+        let len = host
+            .metadata(&path)
+            .with_context(|| format!("stat media file {}", path.display()))?
+            .len;
+        return Ok((user, root, rel, path, len));
     }
     if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(path_or_rel) {
         let session = session.context("公开下载缺少当前用户的执行环境")?;
@@ -380,8 +444,14 @@ fn locate_for_issue(
         } else {
             bail!("公开下载缺少当前用户");
         };
-        let path = stored.join_host(&session.scope().home_host, &session.scope().data_host);
-        if !path.is_file() {
+        // 用户卷相对键在当前会话环境里解析：`home:` / `data:` 的根由 env 给，
+        // 存在性与体积都问环境（容器档位下这两棵树在容器里）。
+        let env = session.environment();
+        let path = stored.join_host(env.home_root(), env.data_root());
+        let meta = env
+            .metadata(&path)
+            .with_context(|| format!("media file not found for public download: {}", path.display()))?;
+        if !meta.is_file {
             bail!("media file not found for public download");
         }
         let root = match stored.root {
@@ -393,11 +463,16 @@ fn locate_for_issue(
             root.to_string(),
             stored.rel.to_string_lossy().replace('\\', "/"),
             path,
+            meta.len,
         ));
     }
     let abs = resolve_token_rel_to_abs(path_or_rel)?;
     let (user, root, rel) = locate_host_file(&abs)?;
-    Ok((user, root, rel, abs))
+    let len = host
+        .metadata(&abs)
+        .with_context(|| format!("stat media file {}", abs.display()))?
+        .len;
+    Ok((user, root, rel, abs, len))
 }
 
 /// Issue a signed token for a file inside a user tree.
@@ -410,12 +485,8 @@ pub fn issue_download_token(
     ttl_secs: u64,
 ) -> Result<String> {
     let session = crate::env::current_session();
-    let (user, root, rel, abs) = locate_for_issue(path_or_rel, session.as_ref())?;
-    if !abs.is_file() {
-        bail!("media file not found for public download");
-    }
-    let meta = std::fs::metadata(&abs).context("stat media file")?;
-    if meta.len() > PUBLIC_DOWNLOAD_MAX_BYTES {
+    let (user, root, rel, _abs, len) = locate_for_issue(path_or_rel, session.as_ref())?;
+    if len > PUBLIC_DOWNLOAD_MAX_BYTES {
         bail!(
             "file too large for public download (max {} MB)",
             PUBLIC_DOWNLOAD_MAX_BYTES / (1024 * 1024)
@@ -467,9 +538,11 @@ pub struct VerifiedPublicDownload {
 /// Verify token and resolve the on-disk file (no session login).
 pub fn verify_and_resolve_download(token: &str) -> Result<VerifiedPublicDownload> {
     let payload = decode_token(&signing_secret()?, token, now_unix())?;
-    let path = resolve_token_payload(&app_data_dir()?, &payload)?;
-    let meta = std::fs::metadata(&path).context("stat media file")?;
-    if meta.len() > PUBLIC_DOWNLOAD_MAX_BYTES {
+    validate_token_scope(&payload)?;
+    let env = download_user_env(&payload.user)?;
+    let path = resolve_token_payload_in(env.as_ref(), &payload)?;
+    let meta = env.metadata(&path).context("stat media file")?;
+    if meta.len > PUBLIC_DOWNLOAD_MAX_BYTES {
         bail!("file too large");
     }
     let file_name = payload
@@ -636,5 +709,47 @@ mod tests {
     #[test]
     fn rejects_traversal_rel() {
         assert!(normalize_app_data_rel("../etc/passwd").is_err());
+    }
+
+    /// 公网下载的存在性判定由**该用户的用户卷环境**回答：宿主用户树里的同名诱饵
+    /// 不算数，只有环境数据卷里真有这个文件才兑换得出来。
+    #[test]
+    fn token_resolution_asks_the_user_env_not_host_decoys() {
+        use crate::env::Environment;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let rel = "attachments/conv-x/leak.txt";
+        // 宿主用户树里的诱饵（旧实现直接 stat 这条路径）。
+        write_under(root, &format!("users/uabc/data/{rel}"), b"host-decoy");
+
+        // 用户卷环境：data 根在另一处（容器里的 `/data`），那里没有这个文件。
+        let container_data = root.join("container-data");
+        fs::create_dir_all(&container_data).expect("container data");
+        let env = crate::env::LocalEnv::for_user(
+            root.join("users/uabc/home"),
+            &container_data,
+            container_data.join("workspaces"),
+        );
+        let payload = TokenPayload {
+            user: "uabc".into(),
+            root: "data".into(),
+            rel: rel.into(),
+            exp: NOW + 60,
+            name: None,
+        };
+        let err = resolve_token_payload_in(&env, &payload)
+            .expect_err("host decoy must not satisfy a user-volume token");
+        assert!(err.to_string().contains("media file not found"), "{err:#}");
+
+        // 同一个 rel 落进环境的数据卷才兑换得出来，且返回环境里的路径。
+        write_under(&container_data, rel, b"container-bytes");
+        let resolved = resolve_token_payload_in(&env, &payload).expect("resolve in env");
+        assert!(
+            resolved.starts_with(env.data_root()),
+            "{}",
+            resolved.display()
+        );
+        assert_eq!(fs::read(&resolved).expect("read"), b"container-bytes");
     }
 }

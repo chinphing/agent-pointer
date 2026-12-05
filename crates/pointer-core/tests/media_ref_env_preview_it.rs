@@ -29,6 +29,7 @@ struct SandboxEnv {
     workspace: PathBuf,
     map: PathMap,
     files: Mutex<BTreeMap<String, Vec<u8>>>,
+    dirs: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl SandboxEnv {
@@ -37,6 +38,7 @@ impl SandboxEnv {
             workspace: PathBuf::from("/data/workspaces"),
             map: PathMap::new(mounts),
             files: Mutex::new(BTreeMap::new()),
+            dirs: Mutex::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -45,6 +47,10 @@ impl SandboxEnv {
             .lock()
             .expect("files")
             .insert(guest.to_string(), bytes.to_vec());
+    }
+
+    fn put_dir(&self, guest: &str) {
+        self.dirs.lock().expect("dirs").insert(guest.to_string());
     }
 
     fn lookup(&self, path: &Path) -> Option<Vec<u8>> {
@@ -96,6 +102,16 @@ impl Environment for SandboxEnv {
         Ok(Vec::new())
     }
     fn metadata(&self, path: &Path) -> Result<FileMetadata> {
+        let key = path.to_string_lossy().into_owned();
+        if self.dirs.lock().expect("dirs").contains(&key) {
+            return Ok(FileMetadata {
+                is_file: false,
+                is_dir: true,
+                is_symlink: false,
+                len: 0,
+                modified: None,
+            });
+        }
         let bytes = self
             .lookup(path)
             .ok_or_else(|| anyhow!("sandbox env: not found: {}", path.display()))?;
@@ -642,5 +658,35 @@ fn sandbox_chat_media_body_uses_env_for_user_volume_even_when_host_mount_present
     .expect("env body");
 
     assert_eq!(body, WorkspaceMediaBody::Inline(PNG_BYTES.to_vec()));
+}
+
+/// `media_understand` 的目录判定走会话环境：容器里的目录在宿主上不存在，
+/// 只有 env 能回答「这是目录」。
+#[test]
+fn media_understand_directory_hint_is_judged_in_the_session_env() {
+    pointer_core::deployment_mode::init_from_env();
+
+    let host = tempfile::tempdir().expect("temp data");
+    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/data", false)]);
+    env.put_dir("/data/workspaces/shots");
+
+    let session = pointer_core::env::SessionEnv::try_new(
+        Arc::new(env),
+        pointer_core::env::SessionScope {
+            id: "u:media-understand-dir".into(),
+            home_host: host.path().to_path_buf(),
+            data_host: host.path().to_path_buf(),
+        },
+    )
+    .expect("session env");
+    let _guard = pointer_core::env::EnvironmentGuard::enter(session);
+
+    let mode = pointer_core::tools::media_understand::resolve_mode(
+        &serde_json::json!({}),
+        &["/data/workspaces/shots".to_string()],
+    )
+    .expect("directory hint resolves to image mode");
+
+    assert_eq!(mode, "image");
 }
 

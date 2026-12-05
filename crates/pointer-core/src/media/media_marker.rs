@@ -120,7 +120,33 @@ pub fn resolve_media_marker_path(path: &str) -> Option<PathBuf> {
     }
 }
 
-fn attachment_abs_path(att: &MediaAttachment) -> Option<PathBuf> {
+/// 附件本体 / 标记路径的「是不是文件」：调用方给了环境就问环境，没给就按会话口径问
+/// （Local 未绑定问宿主；沙箱未绑定直接报错，这里按「不存在」处理，不回落宿主）。
+fn marker_is_file(env: Option<&dyn crate::env::Environment>, path: &Path) -> bool {
+    if let Some(env) = env {
+        return env.metadata(path).map(|m| m.is_file).unwrap_or(false);
+    }
+    crate::env::session_io(path, "MEDIA 标记路径判定")
+        .map(|io| io.is_file(path))
+        .unwrap_or(false)
+}
+
+/// 同上，规范化：翻不成 realpath 就保留原路径（这里只用它做附件键匹配）。
+fn marker_canonical(env: Option<&dyn crate::env::Environment>, path: &Path) -> PathBuf {
+    if let Some(env) = env {
+        return env
+            .canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf());
+    }
+    crate::env::session_io(path, "MEDIA 标记路径规范化")
+        .map(|io| io.canonicalize(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn attachment_abs_path(
+    att: &MediaAttachment,
+    env: Option<&dyn crate::env::Environment>,
+) -> Option<PathBuf> {
     if let Some(local) = att
         .local_abs_path
         .as_deref()
@@ -128,7 +154,7 @@ fn attachment_abs_path(att: &MediaAttachment) -> Option<PathBuf> {
         .filter(|s| !s.is_empty())
     {
         let p = PathBuf::from(local);
-        if p.is_file() {
+        if marker_is_file(env, &p) {
             return Some(p);
         }
     }
@@ -140,7 +166,7 @@ fn attachment_abs_path(att: &MediaAttachment) -> Option<PathBuf> {
     {
         // 附件记录自带会话段：不读线程身份，后台/换线程结果一致。
         if let Ok(p) = crate::media::store::media_abs_path_unscoped(rel) {
-            if p.is_file() {
+            if marker_is_file(env, &p) {
                 return Some(p);
             }
         }
@@ -183,7 +209,7 @@ pub fn media_marker_path_for_attachment(
             }
         }
     }
-    let Some(abs) = attachment_abs_path(att) else {
+    let Some(abs) = attachment_abs_path(att, env) else {
         return None;
     };
     match crate::media::store::model_visible_path_in(env, "", &abs.display().to_string()) {
@@ -280,9 +306,10 @@ pub fn rewrite_media_markers_with_attachment_ids(
         if !id.is_empty() {
             by_id.insert(id, att);
         }
-        if let Some(abs) = attachment_abs_path(att) {
+        if let Some(abs) = attachment_abs_path(att, env) {
             by_abs.insert(abs.to_string_lossy().to_string(), att);
-            if let Ok(canon) = abs.canonicalize() {
+            let canon = marker_canonical(env, &abs);
+            if canon != abs {
                 by_abs.insert(canon.to_string_lossy().to_string(), att);
             }
         }
@@ -304,10 +331,11 @@ pub fn rewrite_media_markers_with_attachment_ids(
                 let resolved = resolve_media_marker_path(&path_part)?;
                 let key = resolved.to_string_lossy().to_string();
                 by_abs.get(&key).copied().or_else(|| {
-                    resolved
-                        .canonicalize()
-                        .ok()
-                        .and_then(|c| by_abs.get(&c.to_string_lossy().to_string()).copied())
+                    let canon = marker_canonical(env, &resolved);
+                    if canon == resolved {
+                        return None;
+                    }
+                    by_abs.get(&canon.to_string_lossy().to_string()).copied()
                 })
             });
         let Some(att) = att else {

@@ -1097,11 +1097,12 @@ pub fn read_media_ref_preview(media_ref: &str) -> Result<ChatMediaPreview> {
     }
 
     let path = resolve_local_media_path(rel)?;
-    assert_app_media_preview_allowed(&path)?;
     // 这条路径解析出来的是**宿主应用数据**里的附件（`resolve_local_media_path`）：
     // 读取与转码显式给宿主环境，不按部署档位猜。沙箱档位的 guest 路径由
     // [`read_media_ref_preview_in_env`] 的 env 分支接手。
-    read_file_preview(&path, &crate::env::host_env())
+    let host = crate::env::host_env();
+    assert_app_media_preview_allowed(host.as_ref(), &path)?;
+    read_file_preview(&path, &host)
 }
 
 /// 沙箱档位下媒体引用预览的整段读上限（32 MB，与工作区在线预览同一口径）。
@@ -1240,7 +1241,7 @@ fn read_file_preview(
     path: &Path,
     env: &std::sync::Arc<dyn crate::env::Environment>,
 ) -> Result<ChatMediaPreview> {
-    assert_app_media_preview_allowed(path)?;
+    assert_app_media_preview_allowed(env.as_ref(), path)?;
     if let Some(wav_path) = wav_sibling_abs_path(path) {
         let bytes = fs::read(&wav_path)
             .with_context(|| format!("read persisted wav {}", wav_path.display()))?;

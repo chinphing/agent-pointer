@@ -50,7 +50,7 @@ fn attachment_from_media_ref(raw: &str) -> Option<MediaAttachment> {
         _ => {
             let check_path = local_abs_path.as_deref().or(storage_rel_path.as_deref())?;
             match resolve_local_media_path(check_path) {
-                Ok(p) if p.is_file() => p,
+                Ok(p) if resolved_is_file(&p) => p,
                 Ok(p) => {
                     log::warn!(
                         "attachment_from_media_ref: not a file, skipping {} ({})",
@@ -155,6 +155,14 @@ fn user_volume_media_rel_from_abs(resolved: &Path) -> Option<String> {
             None
         }
     }
+}
+
+/// 「解析出来的就是文件」的会话口径：绑定环境时问环境（容器里宿主上的同名文件不算数），
+/// Local 未绑定时问宿主。
+fn resolved_is_file(path: &Path) -> bool {
+    crate::env::session_io(path, "回复附件存在性判定")
+        .map(|io| io.is_file(path))
+        .unwrap_or(false)
 }
 
 /// 附件里的「本机绝对路径」对用户是否可见：**只有 Local 档位**才可见。

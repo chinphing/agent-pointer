@@ -58,8 +58,14 @@ pub fn infer_mode_from_name(name: &str) -> Option<&'static str> {
     }
 }
 
-// 宿主访问例外：媒体 hints 落成宿主路径后判目录（`host::media_store`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+/// 媒体 hints 落成的路径是不是目录：绑定环境问环境（容器里的目录在宿主上不是目录），
+/// Local 未绑定时问宿主。
+fn hint_is_dir(path: &std::path::Path) -> bool {
+    crate::env::session_io(path, "媒体 hints 目录判定")
+        .map(|io| io.is_dir(path))
+        .unwrap_or(false)
+}
+
 fn infer_mode_from_hints(name_hints: &[String]) -> Result<Option<String>> {
     if name_hints.is_empty() {
         return Ok(None);
@@ -68,7 +74,7 @@ fn infer_mode_from_hints(name_hints: &[String]) -> Result<Option<String>> {
         let mut modes: Vec<&'static str> = Vec::with_capacity(name_hints.len());
         for hint in name_hints {
             let mode = if let Ok(path) = crate::media::resolve_media_ref(hint) {
-                if path.is_dir() {
+                if hint_is_dir(&path) {
                     Some("image")
                 } else {
                     path.file_name()
@@ -103,7 +109,7 @@ fn infer_mode_from_hints(name_hints: &[String]) -> Result<Option<String>> {
 
     let hint = name_hints[0].trim();
     if let Ok(path) = crate::media::resolve_media_ref(hint) {
-        if path.is_dir() {
+        if hint_is_dir(&path) {
             return Ok(Some("image".into()));
         }
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {

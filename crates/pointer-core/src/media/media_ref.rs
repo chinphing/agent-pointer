@@ -74,7 +74,7 @@ pub(crate) fn session_env_path(env: &dyn crate::env::Environment, path: &Path) -
         return Ok(guest);
     }
     // 挂载表未 canonicalize、入参已 realpath（或相反）时再试一次。
-    if let Ok(canon) = path.canonicalize() {
+    if let Ok(canon) = env.canonicalize(path) {
         if canon != path {
             if let Ok(guest) = env.path_map().to_agent(&canon) {
                 return Ok(guest);

@@ -29,6 +29,50 @@ pub fn is_storage_rel_path(raw: &str) -> bool {
         && rel.contains('/')
 }
 
+/// 宿主资源（`{app_data}` 下的旧媒体库 / 生成媒体）的存在性。
+///
+/// 这类路径不属于任何用户卷，只有宿主上有：绑定会话也照旧问宿主——它不在会话环境里。
+fn host_entry_exists(path: &std::path::Path) -> bool {
+    crate::env::process_io()
+        .metadata(path)
+        .map(|meta| meta.is_file || meta.is_dir)
+        .unwrap_or(false)
+}
+
+fn host_is_file(path: &std::path::Path) -> bool {
+    crate::env::process_io()
+        .metadata(path)
+        .map(|meta| meta.is_file)
+        .unwrap_or(false)
+}
+
+/// 用户卷候选路径的存在性（**会话口径**）。
+///
+/// 绑定会话环境时问环境：入参可能是宿主路径（容器挂载源），先经路径表翻成环境坐标再问。
+/// 宿主上的同名文件**不算数**——它不是会话产物；问不到就是不存在，不回落宿主直读。
+/// 未绑定时问宿主进程环境（Local 部署里这条路径就是本机路径）。
+fn session_entry_exists(
+    session: Option<&crate::env::SessionEnv>,
+    path: &std::path::Path,
+) -> bool {
+    let Some(session) = session else {
+        return host_entry_exists(path);
+    };
+    let env = session.environment();
+    if let Ok(meta) = env.metadata(path) {
+        return meta.is_file || meta.is_dir;
+    }
+    if !env.path_map().is_host_passthrough() {
+        if let Ok(guest) = env.path_map().to_agent(path) {
+            return env
+                .metadata(&guest)
+                .map(|meta| meta.is_file || meta.is_dir)
+                .unwrap_or(false);
+        }
+    }
+    false
+}
+
 /// Resolve a local media path to an existing file or directory.
 ///
 /// Order: user path → storage rel → explicit `./`/`../` workspace rel → `{app_data}/…`.
@@ -64,7 +108,7 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
     if is_app_data_subtree_rel(trimmed) {
         let rel = trimmed.trim_start_matches('/');
         let path = app_data_dir()?.join(rel);
-        if path.is_file() || path.is_dir() {
+        if host_entry_exists(&path) {
             return accept_stored_media_path(session.as_ref(), path);
         }
         anyhow::bail!("media file not found under app data: {}", path.display());
@@ -80,9 +124,9 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
         // 本入口没有 actor：先按「无身份」解析（用户作用域 rel 会被拒绝），
         // 再走 unscoped 兜底——同一 rel 的结果不再取决于线程有没有绑定身份。
         let path = match media_abs_path(None, rel) {
-            Ok(p) if p.is_file() || p.is_dir() => p,
+            Ok(p) if session_entry_exists(session.as_ref(), &p) => p,
             Ok(p) => match media_abs_path_unscoped(rel) {
-                Ok(p2) if p2.is_file() || p2.is_dir() => p2,
+                Ok(p2) if session_entry_exists(session.as_ref(), &p2) => p2,
                 _ => p,
             },
             Err(e) if e.to_string().contains("media access denied") => {
@@ -97,7 +141,7 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
                 return Err(e).with_context(|| format!("resolve storage rel path {trimmed}"));
             }
         };
-        if path.is_file() || path.is_dir() {
+        if session_entry_exists(session.as_ref(), &path) {
             return accept_stored_media_path(session.as_ref(), path);
         }
         log::warn!(
@@ -109,7 +153,7 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
 
     if trimmed.starts_with("./") || trimmed.starts_with("../") {
         let path = normalize_user_path(trimmed)?;
-        if path.is_file() || path.is_dir() {
+        if session_entry_exists(session.as_ref(), &path) {
             return accept_host_media_path(session.as_ref(), path);
         }
         anyhow::bail!("media file not found: {trimmed}");
@@ -117,13 +161,13 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
 
     if let Ok(data_dir) = app_data_dir() {
         let under_data = data_dir.join(trimmed.trim_start_matches('/'));
-        if under_data.is_file() || under_data.is_dir() {
+        if host_entry_exists(&under_data) {
             return accept_stored_media_path(session.as_ref(), under_data);
         }
         let under_media = data_dir
             .join(CONVERSATION_MEDIA_DIR)
             .join(trimmed.trim_start_matches('/'));
-        if under_media.is_file() || under_media.is_dir() {
+        if host_entry_exists(&under_media) {
             return accept_stored_media_path(session.as_ref(), under_media);
         }
     }
@@ -132,26 +176,21 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
 }
 
 /// 宿主上看得到，或者给定会话环境能 stat 到。容器里的 `/data` 在宿主上不是目录。
+///
+/// 绑定会话后**只问会话环境**（入参可能是宿主路径，先翻成环境坐标再问）：宿主上的
+/// 同名文件不是会话产物，拿它顶上会把「容器里没有」伪装成「文件存在」。
 pub(super) fn path_visible_to_session(
     session: Option<&crate::env::SessionEnv>,
     path: &std::path::Path,
 ) -> Result<bool> {
-    if path.is_file() || path.is_dir() {
-        return Ok(true);
+    let visible = session_entry_exists(session, path);
+    if !visible && session.is_some() {
+        log::info!(
+            "media path is not in the session: {}",
+            path.display()
+        );
     }
-    let Some(session) = session else {
-        return Ok(false);
-    };
-    match session.environment().metadata(path) {
-        Ok(meta) => Ok(meta.is_file || meta.is_dir),
-        Err(error) => {
-            log::info!(
-                "media path is not in the session: {} ({error:#})",
-                path.display()
-            );
-            Ok(false)
-        }
-    }
+    Ok(visible)
 }
 
 /// 会话环境里存在、宿主路径读不到时，翻成宿主路径（容器 `/data` 挂在宿主卷上）。
@@ -168,7 +207,7 @@ pub(super) fn resolve_through_session(
         return None;
     }
     match env.path_map().to_host(path) {
-        Ok(host) if host.is_file() => Some(host),
+        Ok(host) if host_is_file(&host) => Some(host),
         _ => Some(path.to_path_buf()),
     }
 }
@@ -383,5 +422,72 @@ mod tests {
     #[test]
     fn user_volume_rel_needs_a_session() {
         assert!(resolve_local_media_path("data:workspaces/x/a.txt").is_err());
+    }
+
+    /// 候选路径逐个在**会话环境**里 `metadata`：宿主上有同名诱饵文件、会话卷里没有时
+    /// 必须判「不存在」，不拿宿主那份顶替。
+    #[test]
+    fn session_entry_exists_ignores_host_files_outside_the_session_volume() {
+        use std::fs;
+
+        let host = tempfile::tempdir().expect("host");
+        let host_file = host
+            .path()
+            .join("users/uabc/data/attachments/conv-x/leak.txt");
+        fs::create_dir_all(host_file.parent().expect("parent")).expect("dir");
+        fs::write(&host_file, b"host-decoy").expect("write decoy");
+
+        // 会话卷是另一处（容器 `/data`），里面没有这个文件。
+        let vol = tempfile::tempdir().expect("volume");
+        let home = vol.path().join("home");
+        let data = vol.path().join("data");
+        let workspace = data.join("workspaces");
+        let session = crate::env::SessionEnv::open_roots("u:entry-exists", &home, &data, &workspace)
+            .expect("session");
+
+        // 未绑定：问宿主，诱饵可达。
+        assert!(session_entry_exists(None, &host_file));
+        // 绑定会话：只问会话环境，宿主上的同名文件不算数。
+        assert!(!session_entry_exists(Some(&session), &host_file));
+
+        // 同一个相对路径落进会话卷才算存在。
+        let inside = data.join("attachments/conv-x/leak.txt");
+        fs::create_dir_all(inside.parent().expect("parent")).expect("dir");
+        fs::write(&inside, b"container-bytes").expect("write inside");
+        assert!(session_entry_exists(Some(&session), &inside));
+    }
+
+    /// 解析入口的多候选同样走会话口径：绑定会话后宿主上的同名文件不再让候选「命中」。
+    #[test]
+    fn storage_rel_candidates_do_not_hit_host_files_under_a_session() {
+        use crate::storage::app_data_dir;
+        use std::fs;
+
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().expect("app data");
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+
+        let rel = "attachments/conv-decoy/leak.txt";
+        let decoy = app_data_dir()
+            .expect("app data")
+            .join("users/uabc/data")
+            .join(rel);
+        fs::create_dir_all(decoy.parent().expect("parent")).expect("dir");
+        fs::write(&decoy, b"host-decoy").expect("write decoy");
+
+        // 会话卷在另一处，里面没有这个 rel。
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let workspace = data.join("workspaces");
+        let session =
+            crate::env::SessionEnv::open_roots("u:resolve-decoy", &home, &data, &workspace)
+                .expect("session");
+        let _guard = crate::env::EnvironmentGuard::enter(session);
+
+        assert!(
+            resolve_local_media_path(rel).is_err(),
+            "宿主上的同名文件不能顶替会话卷里不存在的候选"
+        );
     }
 }

@@ -3,11 +3,24 @@
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
-use dirs::home_dir;
 
 use super::path_hint::MEDIA_URI_SCHEME;
+
+/// `~` 展开用的家目录：**进程宿主 home**。
+///
+/// 用户写的 `~/Desktop/x.jpg` 指的是这台机器上的家目录，不是沙箱里的 `/home/pointer`，
+/// 所以取 `process_io()`（宿主进程视图）的 `home_root()`，而不是会话环境的 `home_root()`
+/// ——后者是挂载给容器的用户树。取不到就报错，不猜。
+fn host_home_root() -> Result<PathBuf> {
+    let home = crate::env::process_io().home_root().to_path_buf();
+    if home.as_os_str().is_empty() {
+        anyhow::bail!("home dir for ~");
+    }
+    Ok(home)
+}
+
 pub fn expand_root(raw: &str) -> Result<PathBuf> {
-    expand_root_at(raw, home_dir().as_deref())
+    expand_root_at(raw, Some(host_home_root()?.as_path()))
 }
 
 /// Same as [`expand_root`], with an explicit home for `~` expansion.
@@ -84,6 +97,15 @@ pub fn is_user_filesystem_path(raw: &str) -> bool {
     Path::new(trimmed).is_absolute()
 }
 
+/// 候选宿主路径的存在性：`recover_nested_absolute_path` 处理的是**这台机器**上的绝对路径
+/// （用户写下的 `/Users/…`），所以问宿主进程环境。
+fn host_entry_exists(path: &Path) -> bool {
+    crate::env::process_io()
+        .metadata(path)
+        .map(|meta| meta.is_file || meta.is_dir)
+        .unwrap_or(false)
+}
+
 /// Recover an absolute user path that was joined onto a workspace/sandbox root
 /// after its leading `/` was stripped (e.g. `{sandbox}/Users/me/.pi/agent/models.json`).
 pub fn recover_nested_absolute_path(path: &Path) -> Option<PathBuf> {
@@ -106,7 +128,7 @@ pub fn recover_nested_absolute_path(path: &Path) -> Option<PathBuf> {
         }
         if let Some(idx) = last_idx {
             let nested = PathBuf::from(&normalized[idx..]);
-            if nested.is_file() || nested.is_dir() {
+            if host_entry_exists(&nested) {
                 return Some(nested);
             }
         }
@@ -130,7 +152,7 @@ fn recover_nested_windows_drive_path(normalized: &str) -> Option<PathBuf> {
     }
     let idx = last_drive?;
     let nested = PathBuf::from(&normalized[idx..]);
-    if nested.is_file() || nested.is_dir() {
+    if host_entry_exists(&nested) {
         Some(nested)
     } else {
         None
@@ -161,11 +183,21 @@ pub fn normalize_user_path(raw: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub fn assert_app_media_preview_allowed(path: &Path) -> Result<()> {
-    if !path.is_file() {
+/// 应用媒体预览的准入：文件存在且能规范化。
+///
+/// `env` 是**这次预览**的执行环境（local 档位是用户卷的宿主视图，沙箱档位是容器环境）：
+/// 存在性与 `canonicalize` 都问它，不拿宿主文件系统去验容器路径。
+pub fn assert_app_media_preview_allowed(
+    env: &dyn crate::env::Environment,
+    path: &Path,
+) -> Result<()> {
+    let meta = env
+        .metadata(path)
+        .with_context(|| format!("media path is not a file: {}", path.display()))?;
+    if !meta.is_file {
         anyhow::bail!("media path is not a file: {}", path.display());
     }
-    path.canonicalize()
+    env.canonicalize(path)
         .with_context(|| format!("resolve media path {}", path.display()))?;
     Ok(())
 }
@@ -182,7 +214,7 @@ mod tests {
 
     #[test]
     fn normalize_expands_tilde() {
-        let home = home_dir().expect("home");
+        let home = host_home_root().expect("home");
         let path = normalize_user_path("~/Desktop/baby_cover.jpg").expect("path");
         assert_eq!(path, home.join("Desktop/baby_cover.jpg"));
     }

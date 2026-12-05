@@ -890,6 +890,13 @@ impl SessionIo {
         }
     }
 
+    pub(crate) fn is_file(&self, path: &Path) -> bool {
+        match self {
+            Self::Bound(env) => env.metadata(path).map(|m| m.is_file).unwrap_or(false),
+            Self::Host => path.is_file(),
+        }
+    }
+
     pub(crate) fn exists(&self, path: &Path) -> bool {
         match self {
             Self::Bound(env) => env.exists(path),
@@ -1877,17 +1884,10 @@ mod tests {
         ("llm_prompt_dump.rs", System, "`{app_data}/logs/llm_prompts/{conversation_id}`", "提示词调试转储目录", "", 2),
         ("logging.rs", System, "`{app_data}/logs`", "日志目录创建", "", 1),
         ("login_hooks.rs", UserVolume, "`{app_data}/users/**`（服务端插件目录越界校验 + 用户树 mtime / 权限位）", "登录钩子扫服务端用户树", "越界校验要拿当前用户卷根而不是 `users_root()`；mtime 与权限读取走 `Environment::metadata`", 11),
-        ("media/access.rs", UserVolume, "`{app_data}/users/{key}/data/attachments|media`、`~` 前缀", "媒体库访问控制里的路径规范化与存在性判定", "规范化与存在性判定挪进 `Environment::canonicalize` / `metadata`，媒体根由 env 给", 5),
         ("media/apply.rs", UserVolume, "媒体产物（`{app_data}/users/{key}/data/...`）", "媒体产物路径判定", "产物路径由 `env.data_root()` 拼，判定走 `Environment::metadata`", 2),
         ("media/exec.rs", System, "`host::temp` 下的暂存文件", "local 档位把附件暂存成临时文件再读回（remote 分支已走 env）", "", 4),
         ("media/ffmpeg.rs", System, "`host::install` 旁 / PATH 上的 ffmpeg", "仅 local 档位走宿主 which；headless 已走 env.exec", "", 5),
-        ("media/filename.rs", UserVolume, "`{app_data}/users/{key}/data/attachments/{conv}` 下的文件名", "媒体库文件名去重", "去重判定挪进 `Environment::metadata`", 1),
-        ("media/media_marker.rs", UserVolume, "媒体标记路径（`{app_data}/users/{key}/data/...`）", "媒体标记路径判定", "标记解析走 `env.data_root()` + `Environment::canonicalize`", 4),
-        ("media/media_ref.rs", UserVolume, "`{app_data}/users/{key}/data/attachments/{conv}/{file}`", "附件本体路径", "引用解析走 `env.data_root()`，存在性判定走 `Environment::metadata`", 1),
         ("media/oss.rs", UserVolume, "宿主文件选择器给出的任意绝对路径", "上传前读 picker 选中的原文件", "picker 路径由宿主 UI 给出，改成 env 要先让选择器返回会话内路径", 2),
-        ("media/public_download.rs", UserVolume, "`{app_data}/users/{key}/data/attachments/{conv}` + 旧 `{app_data}/conversation-media`", "公开下载把媒体库引用解析成宿主文件并做存在性 / 规范化判定；阶段 3 迁 Environment", "解析走 `env.data_root()`；存在性与规范化走 `Environment::metadata` / `canonicalize`", 13),
-        ("media/reply_attachments.rs", UserVolume, "回复附件本体（`{app_data}/users/{key}/data/attachments/{conv}/{file}`）", "回复附件本体", "存在性判定走 `Environment::metadata`", 1),
-        ("media/resolve.rs", UserVolume, "`{app_data}/users/{key}/data` + `{app_data}/conversation-media`", "媒体引用解析成落盘路径", "多候选路径要在会话 env 里逐个 `metadata`，不能先算宿主路径再回落", 9),
         ("media/store.rs", UserVolume, "`{app_data}/users/{key}/data/attachments/{conv}/{file}`（+ 旧 `{app_data}/conversation-media/{rel}`）", "附件本体落在用户数据卷：`sandbox_attachment_rel` 写 `{app_data}/users/{key}/data/attachments/{conv}`", "上传 / 落盘已改走 Environment（`save_attachment_bytes_in` / `save_attachment_from_path_in`，目录由 `env.data_root()` 给、写入走 `env.write_file`），宿主直连减少 3 处；旧 `conversation-media` 只留读", 32),
         ("media_generation/save.rs", UserVolume, "会话工作区（用户选定目录）", "生成图片落盘到会话工作区；阶段 3 迁 Environment", "落盘走 `Environment::write`，根由 `env.workspace_root()` 给", 1),
         ("platform/app_access/", System, "宿主桌面（`mdfind` / `open` / `wmctrl` / 开始菜单 / `~/Applications` / `~/.local/share/applications`）", "定位并启动宿主桌面应用", "", 54),
@@ -1912,7 +1912,6 @@ mod tests {
         ("task_board/persistence/sqlite.rs", System, "`{app_data}/task_boards`", "任务看板库目录", "", 1),
         ("token_usage_store.rs", System, "`{app_data}/token_usage.db`、`{app_data}/token_usage_archives`", "用量统计库", "", 6),
         ("tools/file/path.rs", UserVolume, "工作区根 + `~`、`~/Desktop|Documents|Downloads`、`{config}`、`{cache}`", "未绑定会话环境时的宿主兜底分支；阶段 3 迁 Environment（3F-1 已删 4 处 None 分支：17→13；3F-3 已删 `env::*_in_session` 全家桶）", "兜底分支要按会话 env 的可写根回答，`dirs::*` 只能留在 `host::` 里", 13),
-        ("tools/media_understand.rs", UserVolume, "媒体 hints 落成的 `{app_data}/users/{key}/data/...` 路径", "媒体 hints 落成宿主路径后判目录", "目录判定走 `Environment::metadata`", 2),
         ("tools/terminal.rs", UserVolume, "显式 cwd / Local 档位工作区", "显式 cwd / Local 档位工作区规范化；阶段 3 迁 Environment", "规范化走 `Environment::canonicalize`", 2),
         ("tools/terminal_askpass.rs", System, "`host::temp` 下的口令桥接文件", "口令桥接仍在文件里，用户会话入口已拒绝", "", 1),
         ("turn_file_baseline.rs", UserVolume, "工作区根（用户选定目录）", "回合文件基线的工作区规范化；阶段 3 迁 Environment", "规范化走 `Environment::canonicalize`", 3),
@@ -2376,9 +2375,15 @@ mod tests {
         // `skills/curator.rs`、`skills/external_probe.rs`、`skills/runtime_dirs.rs` 已归零删行，
         // 只留 `skills/shared_link.rs`（Environment 缺 symlink / read_link / symlink_metadata），
         // 41 → 36。
+        //
+        // 阶段 3 步 5 下半：媒体读路径 8 个模块迁完删行——`media/access.rs`、
+        // `media/filename.rs`、`media/media_marker.rs`、`media/media_ref.rs`、
+        // `media/public_download.rs`、`media/reply_attachments.rs`、`media/resolve.rs`、
+        // `tools/media_understand.rs`（存在性 / 规范化 / 去重全部走 `Environment` 或
+        // `env::session_io`），36 → 28。
         assert_eq!(
             user_volume_host_access_count(),
-            36,
+            28,
             "用户卷（UserVolume）宿主直连的条目数变了：新增请先确认写的是用户文件，\
              并把迁移说明写进 HOST_ACCESS_EXEMPTIONS；迁移走请删行。"
         );

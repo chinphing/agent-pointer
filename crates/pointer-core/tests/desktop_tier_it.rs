@@ -60,7 +60,6 @@ fn console_pty_opens_inside_the_container() {
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
     let cfg = ProviderConfig {
         tier: Some(Tier::Desktop),
         backend: Some(Backend::Docker),
@@ -73,8 +72,11 @@ fn console_pty_opens_inside_the_container() {
         tier_backends: Default::default(),
         platform: true,
     };
+    // 容器工作区只接受**容器内**路径（`/data/workspaces/...`），宿主临时目录会被拒绝。
+    // 走默认工作区（`None`）：`workspace_root()` 就是容器的 `spec.workdir`
+    // （`/data/workspaces/default`），下面 `PWD=` 的期望值仍由它算出，断言不变。
     let user = test_user("it-console-pty");
-    let env = resolve_session_env(&cfg, "it-console-pty", &user, Some(dir.path()))
+    let env = resolve_session_env(&cfg, "it-console-pty", &user, None)
         .expect("resolve")
         .expect("docker 后端应返回环境");
 
@@ -156,7 +158,6 @@ fn desktop_tier_through_provider_config() {
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
     let cfg = ProviderConfig {
         tier: Some(Tier::Desktop),
         backend: Some(Backend::Docker),
@@ -170,8 +171,10 @@ fn desktop_tier_through_provider_config() {
         platform: true,
     };
 
+    // 容器工作区只接受**容器内**路径（`/data/workspaces/...`），宿主临时目录会被拒绝。
+    // 这条验的是档位 / DISPLAY / 镜像里的工具，与选哪个工作区无关，走默认工作区。
     let user = test_user("it-container-tier");
-    let env = resolve_session_env(&cfg, "it-container-tier", &user, Some(dir.path()))
+    let env = resolve_session_env(&cfg, "it-container-tier", &user, None)
         .expect("resolve")
         .expect("docker 后端应返回环境");
 
@@ -213,7 +216,6 @@ fn adopt_existing_container_after_cache_loss() {
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
     let cfg = ProviderConfig {
         admin_tier: Default::default(),
         tier: Some(Tier::Desktop),
@@ -227,19 +229,18 @@ fn adopt_existing_container_after_cache_loss() {
         platform: true,
     };
     // 先按正常路径建出容器。
+    //
+    // 建与收养必须传**同一个**工作区：容器指纹包含 workdir，两次传不一样的值会被判成
+    // 陈旧容器而重建，这条用例就测不到「收养」了。两边都是 `None`（默认工作区）——
+    // 容器工作区只接受容器内路径，宿主临时目录会被拒绝。
     let user = test_user("it-adopt");
-    resolve_session_env(&cfg, "it-adopt", &user, Some(dir.path()))
+    resolve_session_env(&cfg, "it-adopt", &user, None)
         .expect("resolve")
         .expect("docker 后端应返回环境");
 
     // 模拟应用重启：缓存里没有这个会话，只能靠收养。
-    let adopted = pointer_core::env::session_env::adopt_docker_env(
-        &cfg,
-        "it-adopt",
-        &user,
-        Some(dir.path()),
-    )
-    .expect("应能收养已在运行的容器");
+    let adopted = pointer_core::env::session_env::adopt_docker_env(&cfg, "it-adopt", &user, None)
+        .expect("应能收养已在运行的容器");
 
     assert_eq!(adopted.kind(), EnvKind::Desktop);
     let endpoint = adopted.desktop_endpoint().expect("收养后应有桌面入口");
@@ -277,7 +278,6 @@ fn lost_container_is_recreated_on_next_use() {
             .unwrap_or(false)
     }
 
-    let dir = tempfile::tempdir().unwrap();
     let cfg = ProviderConfig {
         admin_tier: Default::default(),
         tier: Some(Tier::Desktop),
@@ -294,8 +294,11 @@ fn lost_container_is_recreated_on_next_use() {
     let user = test_user("it-lost");
     let name = container_for(&user, conv);
 
+    // 两次解析必须用同一个工作区（`None` = 默认工作区）：容器指纹包含 workdir，值不同
+    // 会被判成陈旧而重建，就测不出「容器丢了才重建」了。容器工作区只接受容器内路径，
+    // 宿主临时目录会被拒绝。
     // 1. 正常路径建出容器。
-    let first = resolve_session_env(&cfg, conv, &user, Some(dir.path()))
+    let first = resolve_session_env(&cfg, conv, &user, None)
         .expect("resolve")
         .expect("docker 后端应返回环境");
     assert_eq!(first.kind(), EnvKind::Desktop);
@@ -312,7 +315,7 @@ fn lost_container_is_recreated_on_next_use() {
     assert!(!container_exists(&name), "容器应已不存在");
 
     // 3. 再用一次：必须重建并真能执行命令。
-    let second = resolve_session_env(&cfg, conv, &user, Some(dir.path()))
+    let second = resolve_session_env(&cfg, conv, &user, None)
         .expect("resolve again")
         .expect("容器丢失后应重建环境");
     assert_eq!(second.kind(), EnvKind::Desktop);
@@ -343,7 +346,6 @@ fn stale_container_is_recreated_on_adopt() {
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
     let cfg = ProviderConfig {
         admin_tier: Default::default(),
         tier: Some(Tier::Desktop),
@@ -356,6 +358,8 @@ fn stale_container_is_recreated_on_adopt() {
         tier_backends: Default::default(),
         platform: true,
     };
+    // 工作区传 `None`（默认工作区）：容器工作区只接受容器内路径，宿主临时目录会被
+    // 拒绝；这条验的是「指纹不符 → 重建」，与选哪个工作区无关。
     let user = test_user("it-stale");
     let name = container_for(&user, "it-stale");
 
@@ -379,13 +383,8 @@ fn stale_container_is_recreated_on_adopt() {
         .expect("docker run");
     assert!(started.status.success(), "准备陈旧容器失败");
 
-    let adopted = pointer_core::env::session_env::adopt_docker_env(
-        &cfg,
-        "it-stale",
-        &user,
-        Some(dir.path()),
-    )
-    .expect("陈旧容器应被重建后返回");
+    let adopted = pointer_core::env::session_env::adopt_docker_env(&cfg, "it-stale", &user, None)
+        .expect("陈旧容器应被重建后返回");
 
     let label = std::process::Command::new("docker")
         .args([
@@ -417,7 +416,6 @@ fn desktop_password_matches_container_env() {
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
     let cfg = ProviderConfig {
         admin_tier: Default::default(),
         tier: Some(Tier::Desktop),
@@ -430,8 +428,10 @@ fn desktop_password_matches_container_env() {
         tier_backends: Default::default(),
         platform: true,
     };
+    // 容器工作区只接受容器内路径，宿主临时目录会被拒绝；这条验的是密码注入与
+    // 容器环境一致，与选哪个工作区无关，走默认工作区。
     let user = test_user("it-desktop-pw");
-    let env = resolve_session_env(&cfg, "it-desktop-pw", &user, Some(dir.path()))
+    let env = resolve_session_env(&cfg, "it-desktop-pw", &user, None)
         .expect("resolve")
         .expect("docker 后端应返回环境");
 
@@ -467,7 +467,6 @@ fn desktop_endpoint_exposes_websockify() {
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
     let cfg = ProviderConfig {
         admin_tier: Default::default(),
         tier: Some(Tier::Desktop),
@@ -480,8 +479,9 @@ fn desktop_endpoint_exposes_websockify() {
         tier_backends: Default::default(),
         platform: true,
     };
+    // 容器工作区只接受容器内路径，宿主临时目录会被拒绝；WS 地址 / 端口与工作区无关。
     let user = test_user("it-desktop-endpoint");
-    let env = resolve_session_env(&cfg, "it-desktop-endpoint", &user, Some(dir.path()))
+    let env = resolve_session_env(&cfg, "it-desktop-endpoint", &user, None)
         .expect("resolve")
         .expect("docker 后端应返回环境");
 
@@ -563,7 +563,6 @@ fn docker_control_drives_the_desktop() {
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
     let cfg = ProviderConfig {
         admin_tier: Default::default(),
         tier: Some(Tier::Desktop),
@@ -576,8 +575,9 @@ fn docker_control_drives_the_desktop() {
         tier_backends: Default::default(),
         platform: true,
     };
+    // 容器工作区只接受容器内路径，宿主临时目录会被拒绝；鼠标/键盘/截图与工作区无关。
     let user = test_user("it-docker-control");
-    let env = resolve_session_env(&cfg, "it-docker-control", &user, Some(dir.path()))
+    let env = resolve_session_env(&cfg, "it-docker-control", &user, None)
         .expect("resolve")
         .expect("env");
 
@@ -615,7 +615,6 @@ fn desktop_has_gui_apps_and_clipboard() {
         eprintln!("skip: docker 不可用");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
     let cfg = ProviderConfig {
         admin_tier: Default::default(),
         tier: Some(Tier::Desktop),
@@ -628,8 +627,9 @@ fn desktop_has_gui_apps_and_clipboard() {
         tier_backends: Default::default(),
         platform: true,
     };
+    // 容器工作区只接受容器内路径，宿主临时目录会被拒绝；GUI 应用/剪贴板与工作区无关。
     let user = test_user("it-gui-apps");
-    let env = resolve_session_env(&cfg, "it-gui-apps", &user, Some(dir.path()))
+    let env = resolve_session_env(&cfg, "it-gui-apps", &user, None)
         .expect("resolve")
         .expect("env");
 
@@ -701,11 +701,14 @@ fn desktop_has_gui_apps_and_clipboard() {
         String::from_utf8_lossy(&x11vnc.stdout)
     );
 
-    // 容器剪贴板能写能读
+    // 容器剪贴板能写能读。
+    // `xclip -i` 读完 stdin 后会 fork 一个常驻进程当 selection owner，它继承 exec 的
+    // stdout/stderr；不重定向的话 envd 要等这两条管道 EOF 才返回，这条 exec 会挂住
+    // （`env::clipboard::WRITE_SCRIPT` 里是同一处坑，写法保持一致）。断言不变。
     let clip = env
         .exec(
             &["/bin/sh".into(), "-c".into(),
-              "printf 'hello-clip' | DISPLAY=:99 xclip -selection clipboard -i; sleep 0.3; DISPLAY=:99 xclip -selection clipboard -o".into()],
+              "printf 'hello-clip' | DISPLAY=:99 xclip -selection clipboard -i >/dev/null 2>&1; sleep 0.3; DISPLAY=:99 xclip -selection clipboard -o".into()],
             ExecOptions::new(),
         )
         .expect("clipboard");
@@ -730,7 +733,6 @@ fn gui_task_navigates_and_screenshot_changes() {
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
     let cfg = ProviderConfig {
         admin_tier: Default::default(),
         tier: Some(Tier::Desktop),
@@ -743,8 +745,9 @@ fn gui_task_navigates_and_screenshot_changes() {
         tier_backends: Default::default(),
         platform: true,
     };
+    // 容器工作区只接受容器内路径，宿主临时目录会被拒绝；导航/截图与工作区无关。
     let user = test_user("it-gui-task");
-    let env = resolve_session_env(&cfg, "it-gui-task", &user, Some(dir.path()))
+    let env = resolve_session_env(&cfg, "it-gui-task", &user, None)
         .expect("resolve")
         .expect("env");
     let control = SandboxControl::new(env.clone());
@@ -864,7 +867,6 @@ fn capture_screen_reads_the_desktop() {
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
     let cfg = ProviderConfig {
         admin_tier: Default::default(),
         tier: Some(Tier::Desktop),
@@ -877,8 +879,9 @@ fn capture_screen_reads_the_desktop() {
         tier_backends: Default::default(),
         platform: true,
     };
+    // 容器工作区只接受容器内路径，宿主临时目录会被拒绝；截帧来源与工作区无关。
     let user = test_user("it-capture");
-    let env = resolve_session_env(&cfg, "it-capture", &user, Some(dir.path()))
+    let env = resolve_session_env(&cfg, "it-capture", &user, None)
         .expect("resolve")
         .expect("env");
 
@@ -932,7 +935,6 @@ fn keyboard_lands_after_focus_is_lost() {
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
     let cfg = ProviderConfig {
         admin_tier: Default::default(),
         tier: Some(Tier::Desktop),
@@ -945,8 +947,9 @@ fn keyboard_lands_after_focus_is_lost() {
         tier_backends: Default::default(),
         platform: true,
     };
+    // 容器工作区只接受容器内路径，宿主临时目录会被拒绝；焦点/按键与工作区无关。
     let user = test_user("it-docker-focus");
-    let env = resolve_session_env(&cfg, "it-docker-focus", &user, Some(dir.path()))
+    let env = resolve_session_env(&cfg, "it-docker-focus", &user, None)
         .expect("resolve")
         .expect("env");
     let control = SandboxControl::new(env.clone());
@@ -1012,7 +1015,6 @@ fn browser_starts_after_container_recreation() {
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
     let cfg = ProviderConfig {
         admin_tier: Default::default(),
         tier: Some(Tier::Desktop),
@@ -1057,9 +1059,12 @@ fn browser_starts_after_container_recreation() {
     };
 
     // 第一轮：正常起来，并在 profile 里留下 SingletonLock。
+    // 两轮必须传**同一个**工作区（`None` = 默认工作区）：容器指纹包含 workdir，值不同
+    // 会被判成陈旧而重建，就测不到「重建后清锁」了。容器工作区只接受容器内路径，
+    // 宿主临时目录会被拒绝。
     let user = test_user("it-docker-recreate");
     let container = container_for(&user, "it-docker-recreate-a");
-    let env = resolve_session_env(&cfg, "it-docker-recreate-a", &user, Some(dir.path()))
+    let env = resolve_session_env(&cfg, "it-docker-recreate-a", &user, None)
         .expect("resolve")
         .expect("env");
     assert!(launch(&env) > 0, "第一次启动就没窗口");
@@ -1068,7 +1073,7 @@ fn browser_starts_after_container_recreation() {
     remove_container(&container);
 
     // 第二轮：换一个会话（同用户 → 同一个 home 挂载），新容器必须能清掉旧锁。
-    let env2 = resolve_session_env(&cfg, "it-docker-recreate-b", &user, Some(dir.path()))
+    let env2 = resolve_session_env(&cfg, "it-docker-recreate-b", &user, None)
         .expect("resolve")
         .expect("env");
     assert!(

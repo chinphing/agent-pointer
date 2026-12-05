@@ -321,11 +321,8 @@ async fn run_chat_turn(
         || workspace_inherit_disabled(conversation_id)?;
 
     let workspace_t = Instant::now();
-    let default_workspace_existed = crate::user_data_paths::default_workspace_host_path(
-        session_user_id.as_str(),
-        conversation_id,
-    )?
-    .exists();
+    let default_workspace_existed =
+        default_workspace_exists(session_user_id.as_str(), conversation_id)?;
 
     let ui_workspace_before = workspace_baseline_for_ui(
         conversation_id,
@@ -803,7 +800,24 @@ fn is_existing_workspace_dir(path: &str) -> bool {
     {
         return true;
     }
-    p.is_dir()
+    // 宿主档位：目录在宿主上，问宿主视图（整机），不在业务层直接 `is_dir()`。
+    crate::env::host_env()
+        .metadata(p)
+        .map(|meta| meta.is_dir)
+        .unwrap_or(false)
+}
+
+/// 默认项目目录在用户数据卷上是否已存在。
+///
+/// 问的是**用户数据卷的宿主背面**：本地档位就是它本身，容器档位挂进 `/data` 的是
+/// 同一份目录（`env::mounts::ensure_data_layout` 建挂载表时就创建了）。回合开始处
+/// 还没有绑定会话环境，这里也不该为此拉容器——「默认项目建没建」是卷的布局事实。
+fn default_workspace_exists(session_user_id: &str, conversation_id: &str) -> Result<bool> {
+    let path = crate::user_data_paths::default_workspace_host_path(session_user_id, conversation_id)?;
+    Ok(crate::env::host_env()
+        .metadata(&path)
+        .map(|meta| meta.is_dir)
+        .unwrap_or(false))
 }
 
 fn workspace_baseline_for_ui(

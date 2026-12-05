@@ -557,8 +557,10 @@ fn path_text(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn normalized_root(path: &Path) -> String {
-    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+fn normalized_root(env: &dyn crate::env::Environment, path: &Path) -> String {
+    let canon = env
+        .canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf());
     path_text(&canon).trim_end_matches('/').to_string()
 }
 
@@ -574,13 +576,13 @@ fn strip_text(root: &str, path: &str) -> Option<String> {
     Some(rest.to_string())
 }
 
-fn strip_root(root: &Path, path: &Path) -> Option<String> {
+fn strip_root(env: &dyn crate::env::Environment, root: &Path, path: &Path) -> Option<String> {
     let root_raw = path_text(root).trim_end_matches('/').to_string();
     let path_raw = path_text(path).trim_end_matches('/').to_string();
     if let Some(rest) = strip_text(&root_raw, &path_raw) {
         return Some(rest);
     }
-    strip_text(&normalized_root(root), &normalized_root(path))
+    strip_text(&normalized_root(env, root), &normalized_root(env, path))
 }
 
 fn encode_changed_path(env: &dyn crate::env::Environment, path: &Path) -> Result<String> {
@@ -595,14 +597,14 @@ fn encode_changed_path(env: &dyn crate::env::Environment, path: &Path) -> Result
     if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(&text) {
         return Ok(stored.encode());
     }
-    if let Some(rel) = strip_root(env.data_root(), path) {
+    if let Some(rel) = strip_root(env, env.data_root(), path) {
         return Ok(crate::user_data_paths::UserRelPath::new(
             crate::user_data_paths::UserRootKind::Data,
             rel,
         )?
         .encode());
     }
-    if let Some(rel) = strip_root(env.home_root(), path) {
+    if let Some(rel) = strip_root(env, env.home_root(), path) {
         return Ok(crate::user_data_paths::UserRelPath::new(
             crate::user_data_paths::UserRootKind::Home,
             rel,
@@ -729,9 +731,9 @@ fn join_guest(root: &Path, relative: &str) -> PathBuf {
 }
 
 fn resolve_diff_path(
+    env: &dyn crate::env::Environment,
     workspace_root: &Path,
     path: &str,
-    canonicalize_on_host: bool,
 ) -> Result<PathBuf> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -750,10 +752,9 @@ fn resolve_diff_path(
     } else {
         PathBuf::from(trimmed)
     };
-    if canonicalize_on_host && !guest_file {
-        return Ok(joined.canonicalize().unwrap_or(joined));
-    }
-    Ok(joined)
+    // 规范化问环境：宿主路径在宿主上 realpath，guest 路径在容器里 realpath。
+    // 目标可能还没创建（新建文件），解析失败就按原样用。
+    Ok(env.canonicalize(&joined).unwrap_or(joined))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -779,15 +780,12 @@ pub fn turn_file_diff(
     path: &str,
 ) -> Result<TurnFileDiff> {
     let env = env_for_turn_file_diff(conversation_id, workspace_root, path)?;
-    let on_host = env.kind() == crate::env::EnvKind::Local || env.path_map().is_host_passthrough();
-    let root = if on_host {
-        workspace_root.canonicalize().with_context(|| {
-            format!("workspaceRoot does not exist: {}", workspace_root.display())
-        })?
-    } else {
-        workspace_root.to_path_buf()
-    };
-    let abs = resolve_diff_path(&root, path, on_host)?;
+    // 工作区根也问环境：宿主档位就是宿主 realpath，沙箱档位在容器里 realpath。
+    // 解析不出来（目录已被删）时按原样用，交给下面按基线判定。
+    let root = env
+        .canonicalize(workspace_root)
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let abs = resolve_diff_path(env.as_ref(), &root, path)?;
     let display_path = abs.to_string_lossy().replace('\\', "/");
     // Tool results often store a non-canonical absolute path; try both keys.
     let raw_abs = PathBuf::from(path.trim());

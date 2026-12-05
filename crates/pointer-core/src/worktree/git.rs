@@ -55,22 +55,20 @@ pub(crate) fn active_git_env() -> Result<Arc<dyn Environment>> {
     bail!("worktree git 缺少绑定的执行环境（入口需用 with_git_env 显式绑定）")
 }
 
+/// 当前绑定的是不是宿主环境（`local` 档位）。
+///
+/// 生产路径不再用它分支：所有路径判定都直接问环境。保留给用例断言「绑定是按作用域
+/// 生效的」——宿主 / 沙箱的差别现在只体现在 `Environment` 的实现里。
+#[cfg(test)]
 pub(crate) fn git_on_host() -> Result<bool> {
     Ok(active_git_env()?.path_map().is_host_passthrough())
 }
 
 pub(crate) fn canonicalize_path(path: &Path) -> Result<PathBuf> {
-    let env = active_git_env()?;
-    if env.path_map().is_host_passthrough() {
-        std::fs::canonicalize(path).with_context(|| format!("cannot resolve {}", path.display()))
-    } else {
-        env.canonicalize(path).with_context(|| {
-            format!(
-                "cannot resolve {} in the session environment",
-                path.display()
-            )
-        })
-    }
+    // 档位不在这里判：宿主环境与容器环境都实现 `canonicalize`，问环境即可。
+    active_git_env()?
+        .canonicalize(path)
+        .with_context(|| format!("cannot resolve {}", path.display()))
 }
 
 pub(crate) fn canonicalize_path_or_original(path: &Path) -> PathBuf {
@@ -87,9 +85,6 @@ pub(crate) fn canonicalize_path_or_original(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn path_is_dir(path: &Path) -> Result<bool> {
-    if git_on_host()? {
-        return Ok(path.is_dir());
-    }
     Ok(active_git_env()?
         .metadata(path)
         .map(|meta| meta.is_dir)
@@ -97,9 +92,6 @@ pub(crate) fn path_is_dir(path: &Path) -> Result<bool> {
 }
 
 pub(crate) fn path_is_file(path: &Path) -> Result<bool> {
-    if git_on_host()? {
-        return Ok(std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()));
-    }
     Ok(active_git_env()?
         .metadata(path)
         .map(|meta| meta.is_file)
@@ -107,50 +99,23 @@ pub(crate) fn path_is_file(path: &Path) -> Result<bool> {
 }
 
 pub(crate) fn ensure_dir_all(path: &Path) -> Result<()> {
-    let env = active_git_env()?;
-    if env.path_map().is_host_passthrough() {
-        std::fs::create_dir_all(path)
-            .with_context(|| format!("cannot create directory {}", path.display()))
-    } else {
-        env.create_dir_all(path).with_context(|| {
-            format!(
-                "cannot create directory {} in the session environment",
-                path.display()
-            )
-        })
-    }
+    active_git_env()?
+        .create_dir_all(path)
+        .with_context(|| format!("cannot create directory {}", path.display()))
 }
 
 /// Create `path` only when it does not exist. `Ok(true)` means this call created it.
 pub(crate) fn create_dir_exclusive(path: &Path) -> Result<bool> {
-    if git_on_host()? {
-        match std::fs::create_dir(path) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(error) => {
-                Err(error).with_context(|| format!("cannot create directory {}", path.display()))
-            }
-        }
-    } else {
-        let env = active_git_env()?;
-        if env.metadata(path).is_ok() {
-            return Ok(false);
-        }
-        env.create_dir_all(path).with_context(|| {
-            format!(
-                "cannot create directory {} in the session environment",
-                path.display()
-            )
-        })?;
-        Ok(true)
+    let env = active_git_env()?;
+    if env.metadata(path).is_ok() {
+        return Ok(false);
     }
+    env.create_dir_all(path)
+        .with_context(|| format!("cannot create directory {}", path.display()))?;
+    Ok(true)
 }
 
 pub(crate) fn remove_empty_dir(path: &Path) -> Result<()> {
-    if git_on_host()? {
-        let _ = std::fs::remove_dir(path);
-        return Ok(());
-    }
     let env = active_git_env()?;
     match env.list_dir(path) {
         Ok(entries) if entries.is_empty() => {
@@ -173,19 +138,15 @@ pub(crate) fn remove_empty_dir(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn read_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
-    if git_on_host().map_err(io_other)? {
-        std::fs::read(path)
-    } else {
-        let env = active_git_env().map_err(io_other)?;
-        if env.metadata(path).is_err() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("not found: {}", path.display()),
-            ));
-        }
-        env.read_file(path)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, format!("{error:#}")))
+    let env = active_git_env().map_err(io_other)?;
+    if env.metadata(path).is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("not found: {}", path.display()),
+        ));
     }
+    env.read_file(path)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, format!("{error:#}")))
 }
 
 /// Surface a missing git binding as an I/O error (the callers of the byte
@@ -196,18 +157,11 @@ fn io_other(error: anyhow::Error) -> std::io::Error {
 
 pub(crate) fn write_bytes(path: &Path, data: &[u8]) -> Result<()> {
     let env = active_git_env()?;
-    if env.path_map().is_host_passthrough() {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, data).with_context(|| format!("cannot write {}", path.display()))
-    } else {
-        if let Some(parent) = path.parent() {
-            env.create_dir_all(parent)?;
-        }
-        env.write_file(path, data)
-            .with_context(|| format!("cannot write {} in the session environment", path.display()))
+    if let Some(parent) = path.parent() {
+        env.create_dir_all(parent)?;
     }
+    env.write_file(path, data)
+        .with_context(|| format!("cannot write {}", path.display()))
 }
 
 const DISABLED_HOOKS_PATH: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };

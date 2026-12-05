@@ -255,11 +255,16 @@ fn is_filesystem_root(path: &Path) -> bool {
 
 // 宿主访问例外：可写根清单含宿主标准目录（`host::user_home`）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn push_writable_root(roots: &mut Vec<PathBuf>, path: PathBuf, pinned: Option<&Path>) {
+fn push_writable_root(
+    ctx: &SessionCtx,
+    roots: &mut Vec<PathBuf>,
+    path: PathBuf,
+    pinned: Option<&Path>,
+) {
     if path.as_os_str().is_empty() {
         return;
     }
-    let canon = path.canonicalize().unwrap_or(path);
+    let canon = env_canonicalize(ctx, &path);
     if roots.iter().any(|r| canon.starts_with(r)) {
         return;
     }
@@ -330,14 +335,14 @@ pub fn writable_path_roots_at(
         }
         WriteScope::Host => {}
     }
-    push_writable_root(&mut roots, ws.clone(), None);
+    push_writable_root(ctx, &mut roots, ws.clone(), None);
     let pinned = roots.first().cloned();
     let pinned_ref = pinned.as_deref();
 
     if let Some(home) = home {
-        push_writable_root(&mut roots, home.to_path_buf(), pinned_ref);
+        push_writable_root(ctx, &mut roots, home.to_path_buf(), pinned_ref);
     }
-    push_writable_root(&mut roots, std::env::temp_dir(), pinned_ref);
+    push_writable_root(ctx, &mut roots, std::env::temp_dir(), pinned_ref);
 
     for dir in [
         dirs::data_dir(),
@@ -350,11 +355,11 @@ pub fn writable_path_roots_at(
     .into_iter()
     .flatten()
     {
-        push_writable_root(&mut roots, dir, pinned_ref);
+        push_writable_root(ctx, &mut roots, dir, pinned_ref);
     }
 
     if let Ok(app) = crate::storage::app_data_dir() {
-        push_writable_root(&mut roots, app, pinned_ref);
+        push_writable_root(ctx, &mut roots, app, pinned_ref);
     }
 
     if roots.is_empty() {
@@ -500,9 +505,7 @@ pub fn resolve_writable_path_at(
     home: Option<&Path>,
 ) -> Result<PathBuf> {
     let roots = writable_path_roots_at(ctx, workspace_root, home)?;
-    let workspace = workspace_root
-        .canonicalize()
-        .map_err(|e| anyhow!("工作区根无效: {e}"))?;
+    let workspace = env_canonicalize(ctx, workspace_root);
     let expanded = expand_user_path_for_file_at(user_path, home)?;
     if expanded.is_empty() {
         return Err(anyhow!("路径不能为空"));
@@ -672,8 +675,8 @@ fn listing_base_for_missing_path(
             .and_then(|parent| {
                 resolve_within_workspace_root(ctx, &root, parent.to_str()?).ok()
             })
-            .filter(|p| p.exists() && p.is_dir())
-            .map(|p| p.canonicalize().unwrap_or(p))
+            .filter(|p| env_exists(ctx, p) && env_is_dir(ctx, p))
+            .map(|p| env_canonicalize(ctx, &p))
             .unwrap_or(root);
         Some((base, want))
     }
@@ -841,9 +844,7 @@ pub fn resolve_accessible_path_at(
     user_path: &str,
     home: Option<&Path>,
 ) -> Result<PathBuf> {
-    let workspace_root = workspace_root
-        .canonicalize()
-        .map_err(|e| anyhow!("工作区根无效: {e}"))?;
+    let workspace_root = env_canonicalize(ctx, workspace_root);
     let user_path = expand_user_path_for_file_at(user_path, home)?;
     if user_path.is_empty() {
         return Err(anyhow!("路径不能为空"));
@@ -997,6 +998,48 @@ mod resolve_root_tests {
         let roots = writable_path_roots(&ctx, ws.path()).unwrap();
         assert!(roots.len() > 1, "Host 档位应保留宿主写入根: {roots:?}");
         assert_eq!(roots[0], ws.path().canonicalize().unwrap());
+    }
+
+    /// `~` 与 `~/Desktop` 是**宿主概念**：按宿主主目录展开，不跟会话环境走。
+    ///
+    /// 这是明确保留项（`HOST_ACCESS_EXEMPTIONS` 里 `tools/file/path.rs` 那条）：
+    /// 用户的真实主目录 / 桌面只有宿主知道，容器里没有这两个目录。用例把行为钉住，
+    /// 免得下次重构顺手把它们改成「会话 home」。
+    #[test]
+    fn tilde_and_desktop_expand_on_the_host_home() {
+        let host_home = tempfile::tempdir().unwrap();
+        let home = host_home.path();
+
+        let desktop = expand_user_path_for_file_at("~/Desktop/notes.md", Some(home)).unwrap();
+        assert_eq!(
+            PathBuf::from(&desktop),
+            home.join("Desktop").join("notes.md"),
+            "`~/Desktop` 必须按宿主主目录展开"
+        );
+
+        let bare = expand_user_path_for_file_at("~", Some(home)).unwrap();
+        assert_eq!(PathBuf::from(&bare), home.to_path_buf());
+    }
+
+    /// 工作区相对路径按**会话环境**回答：相对路径落在 `ctx` 的工作区下，
+    /// 规范化也问环境，不看进程 cwd。
+    #[test]
+    fn workspace_relative_paths_resolve_through_session_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        let ctx = ctx_for(&workspace);
+
+        let got = resolve_accessible_path(&ctx, &workspace, "src/main.rs").unwrap();
+        assert_eq!(
+            got,
+            workspace.canonicalize().unwrap().join("src").join("main.rs")
+        );
+        // 越出工作区一律拒绝（相对路径的边界按 env 规范化后的根判）。
+        let err = resolve_accessible_path(&ctx, &workspace, "../outside.txt")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("工作区"), "{err}");
     }
 }
 

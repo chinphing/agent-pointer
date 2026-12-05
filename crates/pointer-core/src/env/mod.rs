@@ -1871,8 +1871,6 @@ mod tests {
     const HOST_ACCESS_EXEMPTIONS: &[HostAccessExemption] = &[
         ("agents/computer/", System, "`{app_data}/computer-captures/locate`、`POINTER_LOCATE_DEBUG_DIR`、宿主桌面（screencapture / CGEvent / osascript）", "屏幕采集、合成输入与 osascript 都是宿主桌面能力，不进会话环境", "", 4),
         ("agents/prompt_profile.rs", System, "`POINTER_SYSTEM_PROMPT_FILE` 指定的绝对路径", "提示词覆盖文件由进程环境变量给出，属于启动配置而不是会话内文件", "", 1),
-        ("chat_service/app_state.rs", UserVolume, "`{app_data}/users/{key}/data/workspaces` + 用户选定的复制源文件", "建工作区与复制源文件走宿主路径；阶段 3 迁 Environment", "工作区根要由会话环境给（`env.workspace_root()`），复制源先映射成会话内路径再读", 5),
-        ("chat_service/session_inner.rs", UserVolume, "`{app_data}/users/{key}/data/workspaces/default`", "默认工作区存在性判定问的是宿主；阶段 3 迁 Environment", "`default_workspace_host_path` 的判定挪进 `Environment::metadata`，回合开始由 env 回答", 2),
         ("client_env.rs", System, "宿主 OS（`sw_vers` / `/etc/os-release`）", "描述的是宿主，不是会话", "", 4),
         ("console_session.rs", UserVolume, "运维 / CLI 指定的任意绝对目录（控制台 cwd）", "控制台会话选定的目录由运维在宿主上给出", "目录来自宿主 UI / CLI 参数，改成 env 要先经 `env.map_host_path` 落成会话内路径再判定", 3),
         ("conversation_snapshot.rs", System, "`{app_data}/token_usage_archives/{conversation_id}_{agent_instance_id}.zip`", "会话快照归档落在应用数据", "", 1),
@@ -1906,21 +1904,14 @@ mod tests {
         ("storage_migration.rs", UserVolume, "`{app_data}/users/{key}/home|data`（源是旧 `{app_data}`）", "应用数据目录迁移：把旧 `{app_data}` 摊到用户卷", "迁移本身就是在写用户卷：目标根要由 `env.home_root()` / `env.data_root()` 给，落盘走 `Environment`", 12),
         ("task_board/persistence/sqlite.rs", System, "`{app_data}/task_boards`", "任务看板库目录", "", 1),
         ("token_usage_store.rs", System, "`{app_data}/token_usage.db`、`{app_data}/token_usage_archives`", "用量统计库", "", 6),
-        ("tools/file/path.rs", UserVolume, "工作区根 + `~`、`~/Desktop|Documents|Downloads`、`{config}`、`{cache}`", "未绑定会话环境时的宿主兜底分支；阶段 3 迁 Environment（3F-1 已删 4 处 None 分支：17→13；3F-3 已删 `env::*_in_session` 全家桶）", "兜底分支要按会话 env 的可写根回答，`dirs::*` 只能留在 `host::` 里", 13),
-        ("tools/terminal.rs", UserVolume, "显式 cwd / Local 档位工作区", "显式 cwd / Local 档位工作区规范化；阶段 3 迁 Environment", "规范化走 `Environment::canonicalize`", 2),
+        ("tools/file/path.rs", UserVolume, "`~`（宿主主目录兜底）、宿主主目录、`{config}`、`{cache}`、`~/Desktop|Documents|Downloads`", "**保留项**：`~` 与六个宿主标准目录是**宿主概念**——用户的真实主目录 / 桌面 / 文档 / 下载，只有宿主知道它们在哪；工作区相对路径与工作区根的规范化已经全部问 `ctx.io()`（`env_canonicalize` / `env_exists` / `env_is_dir`）", "要迁的话得先让 `Environment` 能回答「宿主标准目录在哪」（`dirs::*` 只能留在 `host::`），或者干脆不再把宿主标准目录列进可写根；工作区相对路径不再走宿主", 8),
         ("tools/terminal_askpass.rs", System, "`host::temp` 下的口令桥接文件", "口令桥接仍在文件里，用户会话入口已拒绝", "", 1),
-        ("turn_file_baseline.rs", UserVolume, "工作区根（用户选定目录）", "回合文件基线的工作区规范化；阶段 3 迁 Environment", "规范化走 `Environment::canonicalize`", 3),
         ("ui_locale.rs", System, "宿主界面语言（`defaults`）", "读宿主语言", "", 1),
         ("unix_locale.rs", System, "宿主区域设置（`locale` / `defaults`）", "探测宿主区域设置", "", 2),
         ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}`（`home` / `data` / `attachments/{conv}` / `memories`）", "用户数据树的推导、建目录与跨用户拷贝", "这是用户卷的**定义处**：迁移要先把 `users_root()` 换成会话 env 的根，再让所有 `*_host` 推导走 `Environment`", 41),
         ("user_tree.rs", UserVolume, "`{app_data}/users/{key}`", "用户树边界校验", "边界校验要拿会话 env 的 `home_root()` / `data_root()`，不能靠宿主 canonicalize", 5),
         ("webhook_attachment.rs", UserVolume, "附件本体（`{app_data}/users/{key}/data/attachments/{conv}/{file}`）", "webhook 入站附件本体", "存在性判定走 `Environment::metadata`", 1),
-        ("workspace_read.rs", UserVolume, "工作区根（用户选定目录）", "工作区路径规范化；阶段 3 迁 Environment", "规范化走 `Environment::canonicalize`", 2),
-        ("workspace_resolve.rs", UserVolume, "工作区根 + `{user_home}/.pointer/skills` + `{app_data}/org-skills`", "工作区路径规范化与宿主 / 沙箱路径映射", "映射表按会话 env 的根生成，`canonicalize` 走 `Environment`", 3),
-        ("workspace_service.rs", UserVolume, "宿主主目录下的工作区根", "本地档位工作区策略的默认可写根", "默认可写根要由会话 env 给，`dirs::home_dir()` 只能留在 `host::`", 7),
-        ("worktree/git.rs", UserVolume, "worktree 目录（`{app_data}/worktrees` 或 `{app_data}/users/{key}/data/worktrees`）", "托管 worktree 的 git 读写；阶段 3 迁 Environment", "git 读写走 `Environment::exec` / `write`，根由会话 env 给", 9),
-        ("worktree/metadata.rs", UserVolume, "worktree 下的 `pointer-thread.json`", "`pointer-thread.json` 原子写用 `tempfile::NamedTempFile`；阶段 3 迁 Environment", "原子写要改成 `Environment::write` + 临时文件 API", 1),
-        ("worktree/session.rs", UserVolume, "`{app_data}/users/{key}/data/worktrees`", "沙箱档位 worktree 根在用户数据树", "根由 `env.data_root()` 给，建目录走 `Environment::create_dir_all`", 1),
+        ("workspace_service.rs", UserVolume, "宿主主目录下的工作区根（本地档位的目录选择器：列目录 / 建目录 / 选择校验）", "**保留项**：本地档位的目录选择器浏览的就是宿主文件系统（用户主目录、任意项目目录），会话环境只看得见该用户的 `home` / `data`，答不了「宿主上有哪些目录」；沙箱档位已全程走 `env`。这一层也不许构造整机环境（`session_layers_do_not_open_the_host_environment` 守着），所以本地分支的宿主访问只能留在这里并写明理由", "本地档位要改成 env 回答，前提是选择器只列会话环境可见的根（产品口径变更）；`dirs::home_dir()` 仍只留在 `host::`", 7),
     ];
 
     /// 递归收集 `src/` 里的宿主直连，跳过环境实现、具名资源定义与测试代码。
@@ -2381,9 +2372,19 @@ mod tests {
         // `io_for_path` 选环境、目标走调用方的用户环境、zip 解包到目标插件根下的暂存目录）、
         // `plugins/hooks.rs`、`plugins/agents_md.rs`、`plugins/mcp.rs`、`plugins/registry.rs`
         // （授权状态文件走 `env.home_root()` + `Environment::write`），28 → 23。
+        //
+        // 阶段 3 步 6：工作区路径解析 9 个模块迁完删行——`worktree/git.rs`（路径判定与
+        // 读写全部问绑定的环境，不再按档位分支）、`worktree/metadata.rs`（`pointer-thread.json`
+        // 原子写改 `write_file` + `rename`）、`worktree/session.rs`（worktree 根在会话环境里建）、
+        // `workspace_read.rs` / `workspace_resolve.rs` / `turn_file_baseline.rs`（规范化与
+        // 存在性问 `Environment`）、`chat_service/app_state.rs`（文件写锁键按环境规范化，
+        // 同一文件的 `data:...` 与 guest 绝对路径算出同一把锁）、`chat_service/session_inner.rs`、
+        // `tools/terminal.rs`，23 → 14。
+        // 留两条明确保留项：`tools/file/path.rs`（`~` 与宿主标准目录是宿主概念）13 → 8、
+        // `workspace_service.rs`（本地档位目录选择器浏览宿主文件系统，且该模块不许构造整机环境）7。
         assert_eq!(
             user_volume_host_access_count(),
-            23,
+            14,
             "用户卷（UserVolume）宿主直连的条目数变了：新增请先确认写的是用户文件，\
              并把迁移说明写进 HOST_ACCESS_EXEMPTIONS；迁移走请删行。"
         );
@@ -2509,6 +2510,16 @@ mod tests {
             1,
         ),
         (
+            "pointer-core/src/chat_service/app_state.rs",
+            "插件导入源：宿主文件选择器给出的原文件（可能在用户主目录之外），会话环境只看得见该用户 home/data；导入目标仍走 `env`",
+            1,
+        ),
+        (
+            "pointer-core/src/chat_service/session_inner.rs",
+            "默认项目目录存在性：问的是用户数据卷的宿主背面（容器档位挂进 `/data` 的是同一份目录），回合开始处还没有会话环境，不为此拉容器",
+            2,
+        ),
+        (
             "pointer-core/src/media/media_marker.rs",
             "Local 档位 MEDIA 交付：`session_io` 判为 Host 时这条路径本来就是宿主路径，沙箱档位不会走到",
             1,
@@ -2536,6 +2547,11 @@ mod tests {
         (
             "pointer-core/src/worktree/test_support.rs",
             "worktree 测试夹具：替真实入口显式绑宿主 git（`with_host_git`）",
+            1,
+        ),
+        (
+            "pointer-core/src/workspace_resolve.rs",
+            "宿主技能目录 → guest 路径映射：realpath 要在宿主视图上做，会话环境看见的是 `/home/pointer/...`，答不了宿主技能目录",
             1,
         ),
         (
@@ -3110,8 +3126,6 @@ mod tests {
                 "agents/prompt_profile.rs",
                 "进程启动时读提示词文件，不进入会话环境",
             ),
-            ("worktree/git.rs", "工作区 git 元数据，不进入会话环境"),
-            ("worktree/session.rs", "工作区目录创建，不进入会话环境"),
         ];
         let fs_patterns = [
             "std::fs::",

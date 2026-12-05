@@ -151,7 +151,18 @@ fn manager_for_conversation(conversation_id: &str) -> Result<WorktreeManager> {
     if is_sandbox {
         let data = crate::user_data_paths::user_data_host_root(&uid, conversation_id)?;
         let root = data.join("worktrees");
-        std::fs::create_dir_all(&root)?;
+        // 用户数据卷的目录由会话环境建：宿主路径先翻成 guest（`/data/worktrees`），
+        // 再让容器里的环境落盘；宿主路径只留给后面在宿主上跑的 git 用。
+        let env = crate::env::session_env::env_for_conversation(conversation_id).ok_or_else(|| {
+            anyhow::anyhow!(
+                "沙箱会话还没有执行环境，无法准备 worktree 根（conversation={conversation_id}）"
+            )
+        })?;
+        let guest = env.path_map().to_agent(&root).with_context(|| {
+            format!("worktree 根不在会话挂载表内: {}", root.display())
+        })?;
+        env.create_dir_all(&guest)
+            .with_context(|| format!("无法在会话环境里创建 worktree 根: {}", guest.display()))?;
         return Ok(WorktreeManager::with_root(root));
     }
     WorktreeManager::for_app()

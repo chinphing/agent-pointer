@@ -112,6 +112,10 @@ impl FileWriteLockManager {
     ) -> anyhow::Result<PathBuf> {
         let absolute = if path.is_absolute() {
             path.to_path_buf()
+        } else if let Some(stored) = stored_user_path_target(ctx, path) {
+            // 同一文件有两种写法：存库形态 `data:workspaces/...` 与环境内绝对路径。
+            // 锁键必须先归一到环境命名空间，否则并发写同一个文件会拿到两把锁。
+            stored
         } else {
             let root = crate::tools::file::resolve_tool_workspace_root(ctx)
                 .map_err(|error| anyhow::anyhow!("无法解析文件锁工作目录: {error}"))?;
@@ -135,11 +139,14 @@ impl FileWriteLockManager {
         }
         let mut probe = cleaned.clone();
         let mut missing_suffix = PathBuf::new();
+        // 存在性与规范化都问分发点给出的环境：容器档位下锁的是 `/data/...`，
+        // 宿主文件系统上看不到这些路径。
+        let env = ctx.io();
         let canonical_base = loop {
-            if probe.exists() {
-                break probe
-                    .canonicalize()
-                    .map_err(|error| anyhow::anyhow!("无法规范化文件锁路径: {error}"))?;
+            if env.exists(&probe) {
+                break env.canonicalize(&probe).map_err(|error| {
+                    anyhow::anyhow!("无法规范化文件锁路径: {error}")
+                })?;
             }
             let Some(name) = probe.file_name().map(PathBuf::from) else {
                 return Err(anyhow::anyhow!(
@@ -194,6 +201,29 @@ impl FileWriteLockManager {
         let guard = lock.lock_owned().await;
         Ok((guard, wait_started.elapsed(), normalized))
     }
+}
+
+/// 存库形态的用户路径（`data:...` / `home:...`）→ 环境命名空间里的绝对路径。
+///
+/// 文件锁键只认环境路径：同一个文件既可能以存库形态 `data:workspaces/x/a.txt`
+/// 出现，也可能以环境内绝对路径 `/data/workspaces/x/a.txt` 出现，两种写法必须落到
+/// 同一把锁，否则并发写同一个文件时不互斥。
+///
+/// 不是存库形态（普通相对路径 / 宿主绝对路径）返回 `None`，由调用方按工作区解析。
+fn stored_user_path_target(
+    ctx: &crate::session_ctx::SessionCtx,
+    path: &Path,
+) -> Option<PathBuf> {
+    let text = path.to_string_lossy();
+    let stored = crate::user_data_paths::UserRelPath::decode(&text).ok()?;
+    let root = match stored.root {
+        crate::user_data_paths::UserRootKind::Home => ctx.home_root(),
+        crate::user_data_paths::UserRootKind::Data => ctx.data_root(),
+    };
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    Some(root.join(&stored.rel))
 }
 
 fn remove_terminal_input_by_request_id(
@@ -1299,7 +1329,7 @@ impl AppState {
             }
         }
         let workspace = layout.data.join("workspaces");
-        std::fs::create_dir_all(&workspace)?;
+        // 目录由 `open_local_layout` 建（同一份 `workspace`），这里不再自己 `create_dir_all`。
         let session =
             crate::env::SessionEnv::open_local_layout(uid, "settings", &layout, &workspace)?;
         log::info!(
@@ -1396,8 +1426,15 @@ impl AppState {
     ) -> anyhow::Result<Vec<crate::plugins::importer::ImportReport>> {
         let (env, _user_env) = self.settings_user_env()?;
         let target_root = crate::plugins::user_plugins_dir(env.as_ref())?;
-        if source.is_file() {
-            let bytes = std::fs::read(source)
+        // 导入源是宿主文件选择器给出的路径（可能在用户主目录之外），问宿主视图：
+        // 会话环境的可见范围只有用户 home/data，读不到选择器选中的原文件。
+        let host = crate::env::host_env();
+        let source_meta = host.metadata(source).map_err(|e| {
+            anyhow::anyhow!("无法读取文件 {}: {e}", source.display())
+        })?;
+        if source_meta.is_file {
+            let bytes = host
+                .read_file(source)
                 .map_err(|e| anyhow::anyhow!("无法读取文件 {}: {e}", source.display()))?;
             return self.plugin_import_zip(&bytes);
         }
@@ -4193,6 +4230,43 @@ mod active_main_task_board_tests {
         }
 
         assert_eq!(peak.load(Ordering::SeqCst), 2);
+    }
+
+    /// 同一文件的两种写法在会话环境里必须算出同一把锁。
+    ///
+    /// 容器档位下锁键是环境命名空间里的路径：存库形态 `data:workspaces/x/a.txt`
+    /// 与绝对路径 `<data_root>/workspaces/x/a.txt` 指向同一个文件。按宿主
+    /// `exists()` / `canonicalize()` 算键时 guest 路径在宿主上不存在，两种写法会
+    /// 各走一条父目录回退路径，算成两把锁——并发写同一个文件就不互斥。
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    async fn file_write_lock_keys_stored_and_absolute_spellings_together() {
+        let manager = FileWriteLockManager::default();
+        let root = tempfile::tempdir().expect("tmp");
+        let home = root.path().join("home");
+        let data = root.path().join("data");
+        let workspace = data.join("workspaces").join("x");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let session =
+            crate::env::SessionEnv::open_roots("test", &home, &data, &workspace).expect("session");
+        let ctx =
+            crate::session_ctx::SessionCtx::new(session.environment(), "test", "", &workspace);
+        let absolute = workspace.join("a.txt");
+        std::fs::write(&absolute, "seed").expect("seed");
+
+        let (_, _, from_stored) = manager
+            .lock_path(&ctx, std::path::Path::new("data:workspaces/x/a.txt"))
+            .await
+            .expect("stored spelling");
+        let (_, _, from_absolute) = manager
+            .lock_path(&ctx, &absolute)
+            .await
+            .expect("absolute spelling");
+        assert_eq!(
+            from_stored, from_absolute,
+            "同一文件的两种写法必须落到同一把锁"
+        );
+        assert!(from_stored.is_absolute(), "{}", from_stored.display());
     }
 }
 

@@ -156,15 +156,15 @@ fn register_terminal(reg: &ToolRegistry) {
     reg.register(ToolEntry::new("terminal", DOC_SOURCE, "high", true, doc, h));
 }
 
-// 宿主访问例外：显式 cwd / Local 档位工作区的宿主规范化（`env::require_session` 已先行校验）（阶段 1 只加门禁，不改行为；阶段 3 迁移时删除）。
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub(crate) fn effective_terminal_cwd(
     ctx: &crate::session_ctx::SessionCtx,
     explicit: Option<PathBuf>,
     session_workspace: &str,
 ) -> Result<PathBuf> {
     if let Some(path) = explicit {
-        return Ok(normalize_terminal_cwd(path.canonicalize().unwrap_or(path)));
+        // 规范化问环境：宿主 cwd 在宿主上 realpath，guest cwd 在容器里 realpath。
+        let canon = ctx.io().canonicalize(&path).unwrap_or(path);
+        return Ok(normalize_terminal_cwd(canon));
     }
     let trimmed = session_workspace.trim();
     if !trimmed.is_empty() {
@@ -178,11 +178,8 @@ pub(crate) fn effective_terminal_cwd(
         if let Some(err) = crate::env::workspace_dir_error(Some(env.as_ref()), &p) {
             return Err(err);
         }
-        if env.kind() != crate::env::EnvKind::Local {
-            return Ok(normalize_terminal_cwd(p));
-        }
-        return p
-            .canonicalize()
+        return env
+            .canonicalize(&p)
             .map(normalize_terminal_cwd)
             .map_err(|e| anyhow!("无法解析工作区路径: {e}"));
     }
@@ -1708,15 +1705,17 @@ mod cwd_tests {
     #[test]
     fn effective_terminal_cwd_prefers_explicit_path() {
         let ws_dir = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
+        // 显式 cwd 必须在会话环境看得见的范围内：规范化问的是 `ctx.io()`。
+        let other = ws_dir.path().join("explicit");
+        std::fs::create_dir_all(&other).unwrap();
         let ctx = test_ctx(ws_dir.path());
         let cwd = effective_terminal_cwd(
             &ctx,
-            Some(other.path().to_path_buf()),
+            Some(other.clone()),
             ws_dir.path().to_str().unwrap(),
         )
         .unwrap();
-        assert_eq!(cwd, other.path().canonicalize().unwrap());
+        assert_eq!(cwd, other.canonicalize().unwrap());
     }
 
     #[test]
@@ -1725,9 +1724,18 @@ mod cwd_tests {
         let other = tempfile::tempdir().unwrap();
         let ws = dir.path().display().to_string();
         let other_root = other.path().to_path_buf();
+        // 环境覆盖入参工作区，`ctx` 自己的工作区另给一个：cwd 必须来自入参。
+        let env_root = dir.path().to_path_buf();
         let resolved = std::thread::spawn(move || {
-            // ctx 的工作区与入参不同：cwd 必须来自入参，不能来自 ctx / 线程绑定。
-            let ctx = test_ctx(&other_root);
+            let session =
+                crate::env::SessionEnv::open_roots("test", &env_root, &env_root, &env_root)
+                    .expect("session");
+            let ctx = crate::session_ctx::SessionCtx::new(
+                session.environment(),
+                "test",
+                "",
+                &other_root,
+            );
             effective_terminal_cwd(&ctx, None, &ws).unwrap()
         })
         .join()

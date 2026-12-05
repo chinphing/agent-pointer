@@ -135,15 +135,18 @@ pub fn map_host_skill_path_to_guest(session_user_id: &str, path: &str) -> Option
         return Some(norm.trim_end_matches('/').to_string());
     }
     let host = Path::new(trimmed);
-    let host = host
-        .canonicalize()
+    // 这里处理的是**宿主路径 → guest 路径**的映射，realpath 必须在宿主视图上做：
+    // 会话环境看见的是 `/home/pointer/...`，问它要不到宿主技能目录的真实路径。
+    let host_env = crate::env::host_env();
+    let host = host_env
+        .canonicalize(host)
         .unwrap_or_else(|_| host.to_path_buf());
 
     // Shared org cache (`{app_data}/org-skills`) mounts to guest `skills/org`.
     // Settings LocalEnv may list skills from this host path under Docker.
     if let Ok(org_cache) = crate::skills::external::org_skills_cache_dir() {
-        let org_root = org_cache
-            .canonicalize()
+        let org_root = host_env
+            .canonicalize(&org_cache)
             .unwrap_or_else(|_| org_cache.clone());
         if host.starts_with(&org_root) {
             let rel = host.strip_prefix(&org_root).ok()?;
@@ -161,8 +164,8 @@ pub fn map_host_skill_path_to_guest(session_user_id: &str, path: &str) -> Option
     let layout =
         crate::user_data_paths::ensure_user_layout(session_user_id, "skills-path-map").ok()?;
     let skills_home = layout.home.join(".pointer").join("skills");
-    let root = skills_home
-        .canonicalize()
+    let root = host_env
+        .canonicalize(&skills_home)
         .unwrap_or_else(|_| skills_home.clone());
     if !host.starts_with(&root) {
         return None;

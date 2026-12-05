@@ -110,7 +110,7 @@ fn panel_root(env: &dyn crate::env::Environment, workspace_root: &Path) -> Resul
     if env.kind() != crate::env::EnvKind::Local {
         return Ok(env.workspace_root().to_path_buf());
     }
-    canonical_workspace(workspace_root)
+    canonical_workspace(env, workspace_root)
 }
 
 /// `env` 必须由调用方按会话解析后传入（Web 路由 / Tauri 命令用
@@ -735,11 +735,17 @@ fn change(path: &str, status: &str, original_path: Option<String>) -> GitChange 
     }
 }
 
-fn canonical_workspace(workspace_root: &Path) -> Result<PathBuf> {
-    let root = workspace_root
-        .canonicalize()
+fn canonical_workspace(
+    env: &dyn crate::env::Environment,
+    workspace_root: &Path,
+) -> Result<PathBuf> {
+    let root = env
+        .canonicalize(workspace_root)
         .context("workspaceRoot does not exist")?;
-    if !root.is_dir() {
+    let meta = env
+        .metadata(&root)
+        .context("workspaceRoot is not accessible")?;
+    if !meta.is_dir {
         return Err(anyhow!("workspaceRoot is not a directory"));
     }
     Ok(root)

@@ -7,21 +7,50 @@
 //! 绕开办法：由服务端在容器里直接读写 X 剪贴板（`DISPLAY` 由环境提供），UTF-8 原样。
 //! 文本一律走 **stdin**，绝不拼进命令行——内容来自网页，不可信。
 
+use std::time::Duration;
+
 use anyhow::{bail, Result};
 
 use super::{Environment, ExecOptions};
 
 /// 写剪贴板的固定脚本（无插值）。
 ///
-/// `xclip -i` 读完 stdin 后会 fork 一个常驻进程当 selection owner，并继承本进程的
-/// stdout/stderr；exec 要等这两条管道 EOF 才返回（实测 2 秒），重定向到 /dev/null
-/// 后是毫秒级。stdin 不动——文本就从那里进来。
+/// `xclip -i` 读完 stdin 后 **fork 一个常驻进程**当 selection owner（父进程 2ms 就退出），
+/// 守护进程继承了本进程的 stdout/stderr；exec 要等这两条管道 EOF 才返回。真镜像实测：
+/// `docker exec` 被拖到 ~2s（containerd 侧有兜底），envd 数据面没有那层兜底，一直等到
+/// 389s（6 分半）才返回。把守护进程的 stdout/stderr 指到 `/dev/null` 后是 60–90ms。
+/// stdin 不动——文本就从那里进来。
+///
+/// 不用 `-loops 1`：它让 xclip 服务完**第一次粘贴**就退出，剪贴板立刻变空
+/// （实测第二次 `xclip -o` 报 `target STRING not available`）。重定向就够，
+/// 守护进程照样常驻，可以反复粘贴。
 const WRITE_SCRIPT: &str = "exec xclip -selection clipboard -i >/dev/null 2>&1";
+
+/// 剪贴板读写的兜底超时。
+///
+/// 正常一次写/读是 60–90ms；这道闸门只在「工具永不返回」的异常路径上触发
+/// （守护进程握着管道、X 卡死）。超时按错误上报，绝不静默当成功。
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 写入容器剪贴板。文本走 stdin。
 pub fn write_clipboard(env: &dyn Environment, text: &str) -> Result<()> {
+    write_clipboard_within(env, text, CLIPBOARD_TIMEOUT)
+}
+
+fn write_clipboard_within(env: &dyn Environment, text: &str, timeout: Duration) -> Result<()> {
     let argv = vec!["sh".to_string(), "-c".to_string(), WRITE_SCRIPT.to_string()];
-    let out = env.exec(&argv, ExecOptions::new().with_stdin(text.as_bytes().to_vec()))?;
+    let out = env.exec(
+        &argv,
+        ExecOptions::new()
+            .with_stdin(text.as_bytes().to_vec())
+            .with_timeout(timeout),
+    )?;
+    if out.timed_out {
+        bail!(
+            "sandbox clipboard write timed out after {timeout:?}（xclip 没返回：\
+             守护进程握着管道或 X 无响应）"
+        );
+    }
     if !out.success() {
         // stderr 被重定向掉了（见 WRITE_SCRIPT），只能报退出码；127 = 镜像里没有 xclip。
         bail!("sandbox clipboard write failed (xclip exit {})", out.status);
@@ -29,22 +58,34 @@ pub fn write_clipboard(env: &dyn Environment, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// 读容器剪贴板。
+/// 读容器剪贴板；没有 selection owner 时返回 `None`。
 ///
-/// 没有 selection owner（空剪贴板 / 容器里没人复制过东西）时 `xclip -o` 退出码非 0，
-/// 这里按空串处理——「读不到」不是错误，前端据此保留 RFB 事件里那份文本。
-pub fn read_clipboard(env: &dyn Environment) -> Result<String> {
+/// 空剪贴板 / 容器里没人复制过东西时 `xclip -o` 退出码非 0——「读不到」不是错误，
+/// 调用方据此保留自己手上那份文本（前端保留 RFB 事件文本，agent 端按空串回）。
+pub fn read_clipboard_optional(env: &dyn Environment) -> Result<Option<String>> {
+    read_clipboard_within(env, CLIPBOARD_TIMEOUT)
+}
+
+fn read_clipboard_within(env: &dyn Environment, timeout: Duration) -> Result<Option<String>> {
     let argv = vec![
         "xclip".to_string(),
         "-o".to_string(),
         "-selection".to_string(),
         "clipboard".to_string(),
     ];
-    let out = env.exec(&argv, ExecOptions::new())?;
-    if !out.success() {
-        return Ok(String::new());
+    let out = env.exec(&argv, ExecOptions::new().with_timeout(timeout))?;
+    if out.timed_out {
+        bail!("sandbox clipboard read timed out after {timeout:?}（xclip 没返回）");
     }
-    Ok(out.stdout_str())
+    if !out.success() {
+        return Ok(None);
+    }
+    Ok(Some(out.stdout_str()))
+}
+
+/// 读容器剪贴板，读不到时按空串处理。
+pub fn read_clipboard(env: &dyn Environment) -> Result<String> {
+    Ok(read_clipboard_optional(env)?.unwrap_or_default())
 }
 
 #[cfg(all(test, unix))]
@@ -128,5 +169,76 @@ mod tests {
 
         let text = with_fake_path(&bin, || read_clipboard(&env)).expect("空剪贴板不是错误");
         assert_eq!(text, "");
+    }
+
+    /// 装一个**会 fork 守护进程**的假 `xclip`：复刻真 xclip 0.13 的行为——
+    /// 读完 stdin 立刻 fork 一个常驻进程（selection owner），父进程马上退出，
+    /// 而那个守护进程继承着 stdout/stderr。
+    ///
+    /// 这就是卡死的根因：exec 要等管道 EOF，守护进程不退出就永远等不到。
+    fn fake_xclip_with_daemon(dir: &Path) -> std::path::PathBuf {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("xclip");
+        let mut file = std::fs::File::create(&script).unwrap();
+        writeln!(
+            file,
+            "#!/bin/sh\ncat > \"{stdin}\"\nprintf '%s\\n' \"$@\" > \"{argv}\"\n\
+             # 常驻守护进程：持有继承来的 stdout/stderr，20 秒后才退\n(sleep 20) &\nexit 0",
+            stdin = dir.join("stdin.txt").display(),
+            argv = dir.join("argv.txt").display(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    /// 写剪贴板必须**立刻**返回，不能等 xclip 守护进程退出。
+    ///
+    /// 回归用例：旧写法直接 exec `xclip -i`，守护进程握着管道，exec 一直等 EOF
+    /// （真机 389s）。这里 10s 内没回来就算失败——用线程 + `recv_timeout`，
+    /// 卡死时测试会失败而不是把测试进程挂住。
+    #[test]
+    fn write_returns_without_waiting_for_the_selection_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_xclip_with_daemon(dir.path());
+        let env = LocalEnv::new(dir.path());
+        let text = "协和医院报销（守护进程不该拖住 exec）";
+
+        let result = with_fake_path(&bin, move || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(write_clipboard(&env, text));
+            });
+            rx.recv_timeout(Duration::from_secs(10))
+        });
+        let out = result.expect("写剪贴板必须立即返回，不能等 xclip 守护进程的管道 EOF");
+        out.expect("写入应成功");
+
+        let written = std::fs::read_to_string(dir.path().join("stdin.txt")).unwrap();
+        assert_eq!(written, text, "重定向不能影响 stdin：文本必须原样到 xclip");
+    }
+
+    /// 真卡住时（xclip 在前台不返回）必须按超时报错，不能静默、不能等到底。
+    ///
+    /// 用 300ms 的超时入口跑同一条代码路径，验证错误信息里明确写着 timed out。
+    #[test]
+    fn write_reports_timeout_instead_of_waiting_forever() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("xclip");
+        let mut file = std::fs::File::create(&script).unwrap();
+        // 前台不返回：exec 只能靠超时闸门收场。
+        writeln!(file, "#!/bin/sh\nsleep 30").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = LocalEnv::new(dir.path());
+        let err = with_fake_path(&bin, || {
+            write_clipboard_within(&env, "中文", Duration::from_millis(300))
+        })
+        .expect_err("xclip 不返回时必须报超时");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("timed out"), "错误信息要写明超时: {msg}");
     }
 }

@@ -26,6 +26,12 @@ pub struct SandboxControl {
     display: String,
 }
 
+/// 桌面档位每条 `exec` 的兜底超时。
+///
+/// `xdotool` / `import` / `xclip` 正常都是几十毫秒级；60s 只在明显异常时触发
+/// （后台守护进程握着管道、X 无响应）。触发时按错误上报，不静默当成成功。
+const DESKTOP_OP_TIMEOUT: Duration = Duration::from_secs(60);
+
 impl SandboxControl {
     pub fn new(env: Arc<dyn Environment>) -> Self {
         Self {
@@ -37,7 +43,16 @@ impl SandboxControl {
     /// 跑一条容器内命令，非零退出码转成错误（带上 stderr）。
     fn run(&self, argv: &[&str]) -> Result<Vec<u8>> {
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-        let out = self.env.exec(&argv, ExecOptions::new())?;
+        let out = self
+            .env
+            .exec(&argv, ExecOptions::new().with_timeout(DESKTOP_OP_TIMEOUT))?;
+        if out.timed_out {
+            bail!(
+                "容器内命令超时（{:?}，多半是后台进程握着管道或 X 无响应）：{}",
+                DESKTOP_OP_TIMEOUT,
+                argv.join(" ")
+            );
+        }
         if out.status != 0 {
             bail!(
                 "容器内命令失败（{}）: {}",
@@ -268,10 +283,17 @@ impl ComputerControl for SandboxControl {
                 ],
                 ExecOptions {
                     max_output_bytes: Some(64 * 1024 * 1024),
+                    timeout: Some(DESKTOP_OP_TIMEOUT),
                     ..ExecOptions::new()
                 },
             )
             .context("容器截图失败（ImageMagick import）")?;
+        if png.timed_out {
+            bail!(
+                "容器截图超时（{:?}）：ImageMagick import 没返回",
+                DESKTOP_OP_TIMEOUT
+            );
+        }
         if png.status != 0 {
             bail!(
                 "容器截图失败: {}",
@@ -303,49 +325,16 @@ impl ComputerControl for SandboxControl {
     }
 
     fn set_clipboard_text(&self, text: &str) -> Result<()> {
-        // xclip 从 stdin 读，写完要常驻才能把内容留在 X 剪贴板上；
-        // `-loops 1` + 后台守护由 xclip 自己处理（读到选择被取走为止）。
-        let out = self
-            .env
-            .exec(
-                &[
-                    "xclip".into(),
-                    "-selection".into(),
-                    "clipboard".into(),
-                    "-i".into(),
-                ],
-                ExecOptions {
-                    stdin: Some(text.as_bytes().to_vec()),
-                    ..ExecOptions::new()
-                },
-            )
-            .context("写容器剪贴板失败（xclip）")?;
-        if out.status != 0 {
-            bail!(
-                "写容器剪贴板失败: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(())
+        // 只有一份实现：`env::clipboard` 那条脚本会把 xclip 守护进程的 stdout/stderr
+        // 重定向到 /dev/null，exec 不会等管道 EOF。直接 exec `xclip -i` 会让工具
+        // 一直等那个常驻进程（真机 389s），别在这里重写一份。
+        crate::env::clipboard::write_clipboard(self.env.as_ref(), text)
+            .context("写容器剪贴板失败（xclip）")
     }
 
     fn get_clipboard_text(&self) -> Result<Option<String>> {
-        let out = self
-            .env
-            .exec(
-                &[
-                    "xclip".into(),
-                    "-selection".into(),
-                    "clipboard".into(),
-                    "-o".into(),
-                ],
-                ExecOptions::new(),
-            )
-            .context("读容器剪贴板失败（xclip）")?;
-        if out.status != 0 {
-            return Ok(None);
-        }
-        Ok(Some(String::from_utf8_lossy(&out.stdout).to_string()))
+        crate::env::clipboard::read_clipboard_optional(self.env.as_ref())
+            .context("读容器剪贴板失败（xclip）")
     }
 
     fn cursor_position(&self) -> Result<(i32, i32)> {
@@ -369,7 +358,8 @@ impl ComputerControl for SandboxControl {
 
 #[cfg(test)]
 mod tests {
-    use super::SandboxControl;
+    use super::*;
+    use crate::env::LocalEnv;
 
     #[test]
     fn key_names_map_to_x_keysyms() {
@@ -378,5 +368,63 @@ mod tests {
         assert_eq!(SandboxControl::keysym("esc").unwrap(), "Escape");
         assert_eq!(SandboxControl::keysym("a").unwrap(), "a");
         assert!(SandboxControl::keysym("nosuchkey").is_err());
+    }
+
+    /// 装一个**会 fork 守护进程**的假 `xclip`，复刻真 xclip 0.13 的行为：
+    /// 读完 stdin 立刻 fork 一个常驻进程（selection owner）并继承 stdout/stderr，
+    /// 父进程马上退出。exec 若等管道 EOF 就会被它拖住。
+    fn fake_xclip_with_daemon(dir: &std::path::Path) -> std::path::PathBuf {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("xclip");
+        let mut file = std::fs::File::create(&script).unwrap();
+        writeln!(
+            file,
+            "#!/bin/sh\ncat > \"{stdin}\"\nprintf '%s\\n' \"$@\" > \"{argv}\"\n(sleep 20) &\nexit 0",
+            stdin = dir.join("stdin.txt").display(),
+            argv = dir.join("argv.txt").display(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    /// 容器后端写剪贴板必须**立即返回**，不能等 xclip 守护进程的管道 EOF。
+    ///
+    /// 回归用例：旧实现直接 exec `xclip -i`，守护进程握着管道，工具一直等到
+    /// 超时（真机 389s）。用线程 + `recv_timeout` 兜住：卡死时测试失败，
+    /// 而不是把测试进程挂住。
+    #[test]
+    fn clipboard_write_returns_without_waiting_for_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_xclip_with_daemon(dir.path());
+        let env: Arc<dyn Environment> = Arc::new(LocalEnv::new(dir.path()));
+        let control = SandboxControl::new(env);
+        let text = "协和医院报销; $(id)";
+
+        let _lock = crate::test_support::path_env_lock();
+        let original = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var(
+            "PATH",
+            format!("{}:/bin:/usr/bin:/usr/local/bin", bin.display()),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(control.set_clipboard_text(text));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(10));
+        std::env::set_var("PATH", original);
+
+        outcome
+            .expect("写剪贴板必须立即返回，不能等 xclip 守护进程")
+            .expect("写入应成功");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("stdin.txt")).unwrap(),
+            text,
+            "文本必须原样走 stdin"
+        );
     }
 }

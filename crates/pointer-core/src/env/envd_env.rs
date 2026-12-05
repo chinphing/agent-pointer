@@ -269,6 +269,14 @@ impl EnvdEnv {
         )
     }
 
+    /// 在指定目录里跑 shell。
+    fn run_sh_in(&self, cwd: &Path, script: &str) -> Result<ExecOutput> {
+        self.exec(
+            &["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
+            ExecOptions::new().with_cwd(cwd),
+        )
+    }
+
     fn find_entries(
         &self,
         root: &Path,
@@ -276,19 +284,10 @@ impl EnvdEnv {
         include_hidden: bool,
         exclude_git: bool,
     ) -> Result<Vec<WalkEntry>> {
-        let mut script = format!(
-            "find {} -mindepth 1 -maxdepth {}",
-            sh_quote(root),
-            max_depth.max(1)
-        );
-        if !include_hidden {
-            script.push_str(" ! -path '*/.*'");
-        }
-        if exclude_git {
-            script.push_str(" ! -path '*/.git/*' ! -name .git");
-        }
-        script.push_str(" -printf '%y\\0%p\\0'");
-        let out = self.run_sh(&script)?;
+        // 起点是 `.`（cwd = walk 根），见 [`find_entries_script`]：隐藏过滤必须相对
+        // walk 根判定，否则祖先目录本身叫 `.pointer` 时整棵子树都被排掉。
+        let script = find_entries_script(max_depth, include_hidden, exclude_git);
+        let out = self.run_sh_in(root, &script)?;
         if !out.success() {
             bail!(
                 "find {} failed: {}",
@@ -298,23 +297,26 @@ impl EnvdEnv {
         }
         Ok(parse_find_nul(&out.stdout)
             .into_iter()
-            .filter_map(|(kind, path)| match kind {
-                'd' => Some(WalkEntry {
-                    path,
-                    is_dir: true,
-                    is_symlink: false,
-                }),
-                'l' => Some(WalkEntry {
-                    path,
-                    is_dir: false,
-                    is_symlink: true,
-                }),
-                'f' => Some(WalkEntry {
-                    path,
-                    is_dir: false,
-                    is_symlink: false,
-                }),
-                _ => None,
+            .filter_map(|(kind, rel)| {
+                let path = join_walk_rel(root, &rel);
+                match kind {
+                    'd' => Some(WalkEntry {
+                        path,
+                        is_dir: true,
+                        is_symlink: false,
+                    }),
+                    'l' => Some(WalkEntry {
+                        path,
+                        is_dir: false,
+                        is_symlink: true,
+                    }),
+                    'f' => Some(WalkEntry {
+                        path,
+                        is_dir: false,
+                        is_symlink: false,
+                    }),
+                    _ => None,
+                }
             })
             .collect())
     }
@@ -1570,7 +1572,36 @@ pub(crate) fn parse_exec_frames(raw: &[u8]) -> ParsedExec {
     out
 }
 
-/// 解析 `find -printf '%y\0%p\0'` 的输出。
+/// `find` 遍历脚本：**起点是 `.`**，调用方必须把 cwd 设成 walk 根。
+///
+/// `-path` / `-name` 匹配的是 find 打印出来的路径。用绝对起点时
+/// `! -path '*/.*'` 会把「祖先目录本身是隐藏名」的整棵子树一起排掉——容器里技能树
+/// 在 `/home/pointer/.pointer/...` 下，于是 `file_glob` 恒为 0 条（`file_list` 走
+/// `include_hidden = true`、`file_grep` 走 rg，都不受影响，问题只在这里暴露）。
+///
+/// `%P` 是相对起点的路径，配合 [`join_walk_rel`] 还原成环境内绝对路径。
+fn find_entries_script(max_depth: usize, include_hidden: bool, exclude_git: bool) -> String {
+    let mut script = format!("find . -mindepth 1 -maxdepth {}", max_depth.max(1));
+    if !include_hidden {
+        script.push_str(" ! -path '*/.*'");
+    }
+    if exclude_git {
+        script.push_str(" ! -path '*/.git/*' ! -name .git");
+    }
+    script.push_str(" -printf '%y\\0%P\\0'");
+    script
+}
+
+/// `%P`（相对 walk 根）→ 环境内绝对路径。
+fn join_walk_rel(root: &Path, rel: &Path) -> PathBuf {
+    if rel.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    }
+}
+
+/// 解析 `find -printf '%y\0%P\0'` 的输出（相对 walk 根）。
 fn parse_find_nul(raw: &[u8]) -> Vec<(char, PathBuf)> {
     let mut parts = raw.split(|b| *b == 0);
     let mut out = Vec::new();
@@ -1640,6 +1671,49 @@ fn unique_suffix() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 回归：`find` 必须以 walk 根为起点（`.` + cwd），隐藏过滤才会相对 walk 根判定。
+    ///
+    /// 旧实现把**绝对路径**当起点，`! -path '*/.*'` 匹配的是绝对路径：祖先目录
+    /// 叫 `.pointer` 时（容器技能树 `/home/pointer/.pointer/...`）整棵子树被排掉，
+    /// `file_glob` 恒返回 0 条（`file_list` 走 include_hidden=true、`file_grep` 走 rg，
+    /// 都不经过这条过滤，所以只有 glob 暴露）。
+    #[test]
+    fn find_entries_script_starts_at_walk_root() {
+        let script = find_entries_script(8, false, true);
+        assert!(
+            script.starts_with("find . -mindepth 1 -maxdepth 8"),
+            "find 起点必须是 `.`（cwd = walk 根）: {script}"
+        );
+        assert!(script.contains("! -path '*/.*'"), "{script}");
+        assert!(
+            script.contains("! -path '*/.git/*' ! -name .git"),
+            "{script}"
+        );
+        // `%P` 是相对起点的路径；`%p` 是绝对路径，回到「绝对路径参与匹配」的老问题。
+        assert!(script.contains("-printf '%y\\0%P\\0'"), "{script}");
+
+        // `file_list`（include_hidden = true，不跳 .git）不带任何路径过滤。
+        let all = find_entries_script(2, true, false);
+        assert!(all.starts_with("find . -mindepth 1 -maxdepth 2"), "{all}");
+        assert!(!all.contains("-path"), "{all}");
+    }
+
+    /// `%P` 是相对 walk 根的路径，输出给调用方的必须是环境内绝对路径。
+    #[test]
+    fn walk_entries_are_absolute_guest_paths() {
+        assert_eq!(
+            join_walk_rel(
+                Path::new("/home/pointer/.pointer/skills"),
+                Path::new("system/find-skills/SKILL.md")
+            ),
+            PathBuf::from("/home/pointer/.pointer/skills/system/find-skills/SKILL.md")
+        );
+        assert_eq!(
+            join_walk_rel(Path::new("/"), Path::new("home")),
+            PathBuf::from("/home")
+        );
+    }
 
     #[test]
     fn connect_frame_roundtrip() {

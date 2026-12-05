@@ -396,6 +396,14 @@ pub fn run() {
                     Ok(None) => {}
                     Err(e) => log::warn!("platform_auth: persisted session load failed: {e}"),
                 }
+                // 登录 / 会话环境就绪后装配已启用插件（工具 / 技能 / 钩子）：
+                // 进程重启后不必再点一次「启用」。失败只记 warn，原因随错误带出。
+                let owner =
+                    pointer_core::platform_auth::owner_user_id(&app_for_creds.platform_auth)
+                        .unwrap_or_default();
+                if let Err(e) = app_for_creds.apply_plugins_for_user(&owner) {
+                    log::warn!("plugins: assemble at startup failed user={owner}: {e:#}");
+                }
                 if let Err(e) = pointer_core::token_usage_store::finalize_all_stale_accum() {
                     log::warn!("token_usage_store: startup finalize stale failed: {e}");
                 }

@@ -36,6 +36,12 @@ pub async fn open_platform_login(
     if let Some(uid) = app.platform_auth.platform_user_id() {
         pointer_core::user_ctx::warm_async(&uid);
     }
+    // 登录后装配已启用插件（工具 / 技能 / 钩子）：进程重启后不必再点一次「启用」。
+    // 失败只记 warn（原因随错误带出），不影响登录结果。
+    let owner = pointer_core::platform_auth::owner_user_id(&app.platform_auth).unwrap_or_default();
+    if let Err(err) = app.apply_plugins_for_user(&owner) {
+        log::warn!("plugins: assemble after login failed user={owner}: {err:#}");
+    }
     Ok(app.platform_auth.session_view())
 }
 
@@ -113,6 +119,12 @@ pub async fn load_platform_session_persisted(
         .map_err(|e| e.to_string())?;
     if let Some(c) = creds {
         state.apply_login_credentials(&c);
+        // 恢复登录态后装配已启用插件（工具 / 技能 / 钩子）：重启即就位。
+        let owner =
+            pointer_core::platform_auth::owner_user_id(&state.platform_auth).unwrap_or_default();
+        if let Err(err) = state.apply_plugins_for_user(&owner) {
+            log::warn!("plugins: assemble after session restore failed user={owner}: {err:#}");
+        }
         Ok(true)
     } else {
         Ok(false)

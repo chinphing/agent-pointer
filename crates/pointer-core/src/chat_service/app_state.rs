@@ -915,6 +915,52 @@ impl AppState {
         );
     }
 
+    /// 登录 / 会话环境绑定后装配已启用插件（tools / skills / agents / hooks）。
+    ///
+    /// 与回合内的分工：回合里只 `scan_bound`，装配只在这个「用户环境刚拿到、还没进
+    /// 回合」的点做一次。[`crate::plugins::activation::activate_plugin`] 会先按
+    /// plugin id 注销再注册，多回合并发时在回合内重装配会短暂摘掉别的回合正在用的
+    /// 工具。
+    ///
+    /// 失败语义（不静默跳过）：
+    /// - 拿不到用户身份 / 用户执行环境 → 返回 `Err`，由调用方记 warn 并说明原因；
+    /// - 扫描失败 → 同样返回 `Err` 且**不装配**：注册表没扫出来就装配，等于把已启用
+    ///   插件的能力全部注销。
+    pub fn apply_plugins_for_user(&self, user_id: &str) -> anyhow::Result<usize> {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            anyhow::bail!("插件装配需要用户身份：当前没有登录用户");
+        }
+        // 同一用户已经绑定就沿用它（登录预热 / 设置页刚绑过），否则按用户树建一份。
+        let (env, _user_env) = match crate::env::current_session()
+            .filter(|session| crate::env::session_env::session_env_matches_user(session, uid))
+        {
+            Some(session) => (session.environment(), None),
+            None => {
+                let (env, guard) = self.bind_user_env_for(uid)?;
+                (env, Some(guard))
+            }
+        };
+        // 技能 / 子代理目录按**这个用户**取：登录出口没有会话身份，走 `skills()`
+        // 会落进匿名桶，装配出来的能力谁都看不见。
+        let _identity = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let skills = self.skills_for(uid);
+        let agents = self.agents_for(uid);
+        let scanned = self.plugins.scan_bound()?;
+        let scope = bound_plugin_scope();
+        apply_plugins(
+            &self.tools,
+            &skills,
+            &agents,
+            &self.extensions,
+            &self.hooks,
+            &self.plugins,
+            &scope,
+            Some(&env),
+        );
+        Ok(scanned)
+    }
+
     /// 入口用：当前线程绑定的插件作用域 id，绑定后读一次再显式下传给注册表。
     ///
     /// 没有绑定返回空串——与注册表旧实现「没有作用域 → 找不到记录」等价，
@@ -955,15 +1001,27 @@ impl AppState {
             );
         }
         let uid = uid.ok_or_else(|| anyhow::anyhow!("无法确定当前用户的执行环境：请先登录"))?;
-        let user = crate::user_ctx::get_or_create(&uid)?;
+        let (env, guard) = self.bind_user_env_for(&uid)?;
+        Ok((env, Some(guard)))
+    }
+
+    /// 按显式用户 id 建 / 绑执行环境（`user_ctx` 缓存优先；拿不到就报错、不回落宿主）。
+    ///
+    /// 返回的 guard 已进入线程绑定，调用方必须持有到操作结束：注册表 / 装配 /
+    /// sidecar 都读线程绑定。
+    fn bind_user_env_for(
+        &self,
+        uid: &str,
+    ) -> anyhow::Result<(Arc<dyn crate::env::Environment>, crate::env::EnvironmentGuard)> {
+        let user = crate::user_ctx::get_or_create(uid)?;
         let env = user.io_arc();
-        let session = crate::env::SessionEnv::wrap(&uid, "", env.clone())?;
+        let session = crate::env::SessionEnv::wrap(uid, "", env.clone())?;
         log::info!(
             "plugins: bind user env user={uid} scope={} kind={:?}",
             session.scope().id,
             env.kind()
         );
-        Ok((env, Some(crate::env::EnvironmentGuard::enter(session))))
+        Ok((env, crate::env::EnvironmentGuard::enter(session)))
     }
 
     /// P2③：MCP 健康检查 watchdog。周期探测已启用插件的 MCP 会话：崩溃 /
@@ -1614,6 +1672,10 @@ impl AppState {
     /// fires it on every terminal run. Re-registering the same `override_key`
     /// replaces the prior hook (registry semantics), so hosts may safely call
     /// this with a fresh vec on every rebuild.
+    ///
+    /// The dispatcher shares this state's [`crate::dispatcher::HookRegistry`]
+    /// (`Arc`, no deep copy): hooks registered later — plugin `SessionStart` /
+    /// `SessionEnd` after an enable — must reach the live dispatcher.
     pub fn build_dispatcher_with_extra_finished_hooks(
         self: &Arc<Self>,
         extra: Vec<Arc<dyn crate::dispatcher::OnRunFinishedHook>>,
@@ -1621,14 +1683,14 @@ impl AppState {
         if let Err(e) = self.session_index.runs_reconcile_interrupted() {
             log::warn!("dispatcher: reconcile interrupted runs failed: {e:#}");
         }
-        let hooks = (*self.hooks).clone();
+        let hooks = self.hooks.clone();
         for hook in extra {
             hooks.register_on_run_finished(hook);
         }
         let max = self.resolve_max_concurrent_runs();
         let dispatcher = crate::dispatcher::RunDispatcher::with_hooks_and_max_concurrent(
             self.clone(),
-            Arc::new(hooks),
+            hooks,
             max,
         );
         // Live process: free ghost lane holders / cancel orphan queued rows.
@@ -2833,6 +2895,118 @@ mod active_main_task_board_tests {
             .plugin_enable(plugin_id)
             .expect("无绑定环境下 enable 必须成功");
         assert!(state.skills().get("demo-skill").is_some());
+    }
+
+    /// 重启后装配：插件已启用（授权 / 启用状态在用户树里），新实例只做「绑定环境」
+    /// 这一步（登录 / 会话环境绑定），不点「启用」——工具 / 技能 / 钩子都必须回到注册表。
+    #[test]
+    fn enabled_plugins_assemble_when_env_binds_after_restart() {
+        let _guard = isolate_app_data_dir();
+        let home = isolate_pointer_home_only();
+        let uid = crate::platform_auth::LOCAL_USER_ID;
+        let _evict = UserCtxEvict(uid);
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let plugin_id = "com.example.restart";
+        let dir = crate::plugins::activation::write_example_plugin(
+            &home.root.join(".pointer/plugins/user"),
+            plugin_id,
+        )
+        .expect("write example plugin");
+        // 插件声明的钩子：装配后必须出现在注册表里（只解析清单，不执行命令）。
+        let io = crate::env::process_io();
+        io.create_dir_all(&dir.join("hooks")).expect("hooks dir");
+        io.write_file(
+            &dir.join("hooks/hooks.json"),
+            br#"{"hooks":{"PreToolUse":[{"matcher":"*","command":"bin/guard.sh"}]}}"#,
+        )
+        .expect("hooks.json");
+
+        // 1) 首次启用：能力进注册表，授权 / 启用状态落盘（`plugin-auth.json`）。
+        {
+            let state = AppState::new();
+            let (_env, _user) = crate::test_support::bind_user_home(uid, &home.root);
+            state.plugins.scan_bound().expect("scan");
+            state.plugin_enable(plugin_id).expect("enable");
+            assert!(state.tools.get_def("demo_hello").is_some(), "启用后应有工具");
+        }
+
+        // 2) 重启：新实例注册表是空的；只绑定环境（登录出口），不重新启用。
+        let state = AppState::new();
+        assert!(
+            state.tools.get_def("demo_hello").is_none(),
+            "用例前提：重启后注册表应为空"
+        );
+        let (_env, _user) = crate::test_support::bind_user_home(uid, &home.root);
+        // 旧行为复现：回合里只 `scan_bound`，扫描本身不装配 → 能力仍然缺失。
+        state.plugins.scan_bound().expect("scan");
+        assert!(
+            state.tools.get_def("demo_hello").is_none(),
+            "只扫描不应装配工具（这正是重启后能力缺失的原因）"
+        );
+        state
+            .apply_plugins_for_user(uid)
+            .expect("环境绑定后必须装配已启用插件");
+        assert!(
+            state.tools.get_def("demo_hello").is_some(),
+            "已启用插件的工具未装配"
+        );
+        assert!(
+            state.skills_for(uid).get("demo-skill").is_some(),
+            "已启用插件的技能未装配"
+        );
+        assert_eq!(
+            state
+                .hooks
+                .remove_pre_tool_call_by_prefix(&format!("plugin:{plugin_id}:hooks:pre")),
+            1,
+            "已启用插件的钩子未装配"
+        );
+    }
+
+    /// dispatcher 与 `AppState` 共享同一个 `HookRegistry`（`Arc`，不是深拷贝快照）：
+    /// 启用插件之后注册的 SessionStart / SessionEnd 必须能被 dispatcher 侧看到。
+    /// 不依赖真容器：直接往注册表加一条 Run 级钩子，再从 dispatcher 侧摘出来。
+    #[tokio::test]
+    async fn dispatcher_shares_hook_registry_with_app_state() {
+        let _guard = isolate_app_data_dir();
+        let state = Arc::new(AppState::new());
+        let dispatcher = state.build_dispatcher();
+        assert!(
+            std::ptr::eq(dispatcher.hooks(), &*state.hooks),
+            "dispatcher 必须共享 AppState 的 HookRegistry"
+        );
+        // 模拟「插件在 dispatcher 建好之后启用」。
+        state
+            .hooks
+            .register_on_run_started(Arc::new(SharedHookProbe));
+        assert_eq!(
+            dispatcher
+                .hooks()
+                .remove_on_run_started_by_prefix("test:shared"),
+            1,
+            "dispatcher 看不到后注册的 Run 级钩子"
+        );
+    }
+
+    struct SharedHookProbe;
+
+    impl crate::dispatcher::HookIdentity for SharedHookProbe {
+        fn override_key(&self) -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed("test:shared:start")
+        }
+        fn sort_key(&self) -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed("_99_test")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::dispatcher::OnRunStartedHook for SharedHookProbe {
+        async fn execute(
+            &self,
+            _ctx: &crate::dispatcher::RunStartedContext,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
     }
 
     /// `plugin_enable` / `plugin_disable` 直接返回更新后的记录：调用方不必二次 `get`。

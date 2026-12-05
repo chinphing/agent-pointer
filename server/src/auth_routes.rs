@@ -170,6 +170,8 @@ pub(crate) fn issue_session(
     kind: WebSessionAuthKind,
     provider_kind: AuthProviderKind,
 ) -> Result<IssuedSession, LoginError> {
+    // 装配用的用户身份在 `auth` 被移进会话库之前取一次（standalone 档位回落本地操作者）。
+    let owner = pointer_core::platform_auth::owner_user_id(&auth).unwrap_or_default();
     let issued = issue_session_into(
         &state.web_sessions,
         headers,
@@ -186,6 +188,12 @@ pub(crate) fn issue_session(
     // 登录预热用户执行环境：容器档位下把该用户的沙箱建出来，首个请求不必等
     // `docker run`。同样**不 await**，失败只记日志（退回首次使用时懒创建）。
     pointer_core::user_ctx::warm_async(&issued.user_id);
+    // 登录出口装配已启用插件（工具 / 技能 / 钩子）：服务重启后不必再点一次「启用」。
+    // 拿不到用户执行环境（容器档位沙箱未就绪）只记 warn，原因随错误带出；
+    // 不回落宿主环境。
+    if let Err(err) = state.core.apply_plugins_for_user(&owner) {
+        log::warn!("plugins: assemble after login failed user={owner}: {err:#}");
+    }
     Ok(issued)
 }
 

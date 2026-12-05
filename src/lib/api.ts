@@ -291,6 +291,8 @@ export interface RuntimeApi {
   testConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }>
   listSkills(): Promise<SkillDef[]>
   reloadSkillMeta(): Promise<SkillDef[]>
+  /** 企业目录里还没下载的平台技能（设置页「可启用」区）。 */
+  listAvailableOrgSkills(): Promise<import('../types/chat').AvailableOrgSkill[]>
   importSkillZip(file: File): Promise<SkillImportResult>
   probeExternalSkills(): Promise<import('../types/chat').ExternalSkillsProbeResult>
   importExternalSkills(sourceIds: string[]): Promise<SkillImportResult>
@@ -457,6 +459,7 @@ export const clearApiKey = api.clearApiKey
 export const testConnection = api.testConnection
 export const listSkills = api.listSkills
 export const reloadSkillMeta = api.reloadSkillMeta
+export const listAvailableOrgSkills = api.listAvailableOrgSkills
 export const importSkillZip = api.importSkillZip
 export const probeExternalSkills = api.probeExternalSkills
 export const importExternalSkills = api.importExternalSkills

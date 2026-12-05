@@ -374,24 +374,36 @@ async fn list_packages(
         let Some(version) = versions::get_version(&state.store, current).await? else {
             continue;
         };
+        // payload 里的字符串字段（插件 id、简介等），空串一律当没有。
+        let payload = serde_json::from_str::<Value>(&resource.payload_json).ok();
+        let payload_str = |key: &str| -> Option<String> {
+            payload.as_ref().and_then(|v| {
+                v.get(key)
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+        };
         // 插件必须带 plugin_id：客户端要按它建目录、核对包内 id。
         let plugin_id = if kind == KIND_PLUGIN {
-            serde_json::from_str::<Value>(&resource.payload_json)
-                .ok()
-                .and_then(|v| {
-                    v.get("pluginId")
-                        .or_else(|| v.get("plugin_id"))
-                        .and_then(|x| x.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
+            payload_str("pluginId").or_else(|| payload_str("plugin_id"))
         } else {
             None
         };
+        // 简介：正常来自 `resources.description` 列（管理台填写）；老数据可能塞在
+        // payload 里，所以两处都认。都没有就给空串——客户端有 serde(default)。
+        // 注意：不进 catalogHash 的 keys，否则所有客户端会误判「目录变了」。
+        let description = payload_str("description")
+            .or_else(|| {
+                let from_column = resource.description.trim();
+                (!from_column.is_empty()).then(|| from_column.to_string())
+            })
+            .unwrap_or_default();
         items.push(json!({
             "slug": resource.slug,
             "name": resource.name,
+            "description": description,
             "pluginId": plugin_id,
             "activation": resource.activation,
             // Skills only; plugins ignore. Default `org` for older rows.
@@ -666,6 +678,105 @@ mod tests {
         .await
         .expect("download");
         assert_eq!(response.status(), 200);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// 目录要下发 `description`（设置页「企业提供」的简介），且它不得影响
+    /// `catalogHash`：同一版本只补简介时，客户端不能被判成「目录变了」。
+    #[tokio::test]
+    async fn skills_listing_ships_description_without_touching_catalog_hash() {
+        use crate::grants::Principal;
+        use crate::resources;
+        use crate::versions;
+
+        let data_dir = versions::temp_data_dir("partner-desc");
+        let (state, uid) = state_with_user_in(data_dir.clone()).await;
+        let skill = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_SKILL,
+            "travel",
+            "差旅报销",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("skill");
+
+        let zip = versions::build_test_zip("# travel", &[]);
+        let version = versions::add_version(
+            &state.store,
+            &data_dir,
+            &skill.id,
+            "1.0.0",
+            &zip,
+            Some(&uid),
+        )
+        .await
+        .expect("version");
+        grants::replace_grants(&state.store, &skill.id, &[Principal::All])
+            .await
+            .expect("grant");
+        versions::publish(&state.store, &skill.id, &version.id)
+            .await
+            .expect("publish");
+
+        let access = sessions::create(&state.store, &uid, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("access");
+        let headers = bearer(&access);
+
+        // 没填简介：字段必须在，值为空串（客户端 serde(default) 兜底）。
+        let list = skills(State(state.clone()), headers.clone())
+            .await
+            .expect("list");
+        let arr = list.0["skills"].as_array().expect("arr");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["description"].as_str(), Some(""), "缺简介也要给字段");
+        let baseline_hash = list.0["catalogHash"].as_str().expect("hash").to_string();
+
+        // payload 里带简介（老数据的写法）：照发。
+        resources::update_meta(
+            &state.store,
+            &skill.id,
+            "差旅报销",
+            "",
+            r#"{"description":"差旅费报销"}"#,
+        )
+        .await
+        .expect("meta payload");
+        let list = skills(State(state.clone()), headers.clone())
+            .await
+            .expect("list");
+        assert_eq!(
+            list.0["skills"][0]["description"].as_str(),
+            Some("差旅费报销")
+        );
+        assert_eq!(
+            list.0["catalogHash"].as_str(),
+            Some(baseline_hash.as_str()),
+            "补简介不能改 catalogHash"
+        );
+
+        // 管理台填在 description 列（正常路径）：也发。
+        resources::update_meta(&state.store, &skill.id, "差旅报销", "企业差旅报销", "{}")
+            .await
+            .expect("meta column");
+        let list = skills(State(state.clone()), headers.clone())
+            .await
+            .expect("list");
+        assert_eq!(
+            list.0["skills"][0]["description"].as_str(),
+            Some("企业差旅报销")
+        );
+        assert_eq!(
+            list.0["catalogHash"].as_str(),
+            Some(baseline_hash.as_str()),
+            "补简介不能改 catalogHash"
+        );
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }

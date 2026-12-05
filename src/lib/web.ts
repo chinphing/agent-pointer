@@ -268,15 +268,19 @@ export async function deleteWorkspacePath(
 }
 
 /**
- * 把服务端给的同源代理路径转成浏览器可连的绝对 ws(s) 地址。
+ * 把服务端给的代理路径转成浏览器可连的**绝对** ws(s) 地址。
  *
- * 同源部署（`WEB_API_BASE` 为空）时直接返回相对路径：`WebSocket` 构造函数会按
- * 文档 base 解析，noVNC 也接受相对地址。跨源开发（`VITE_WEB_API_BASE`）才需要
- * 拼上 API 源并把 http(s) 换成 ws(s)。
+ * 同源部署（`WEB_API_BASE` 为空）时也不能返回相对路径：Firefox 的
+ * `new WebSocket("/api/…")` 会直接抛 `SyntaxError`（Chrome 会按文档基址补全），
+ * noVNC 建连随之失败，面板就只剩「连接失败」。所以同源时用当前页面的 origin 补全，
+ * 跨源开发（`VITE_WEB_API_BASE`）时拼上 API 源，最后把 http(s) 换成 ws(s)。
  */
 function sandboxDesktopWsUrl(path: string): string {
-  if (!WEB_API_BASE) return path
-  const base = WEB_API_BASE.endsWith('/') ? WEB_API_BASE : `${WEB_API_BASE}/`
+  const base = WEB_API_BASE
+    ? WEB_API_BASE.endsWith('/')
+      ? WEB_API_BASE
+      : `${WEB_API_BASE}/`
+    : `${window.location.origin}/`
   const url = new URL(path.replace(/^\//, ''), base)
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
   return url.toString()
@@ -555,6 +559,12 @@ export async function listSkills(): Promise<SkillDef[]> {
 
 export async function reloadSkillMeta(): Promise<SkillDef[]> {
   return await request<SkillDef[]>('/api/skills/reload-meta', { method: 'POST' })
+}
+
+export async function listAvailableOrgSkills(): Promise<
+  import('../types/chat').AvailableOrgSkill[]
+> {
+  return await request<import('../types/chat').AvailableOrgSkill[]>('/api/skills/available')
 }
 
 export async function importSkillZip(file: File): Promise<SkillImportResult> {

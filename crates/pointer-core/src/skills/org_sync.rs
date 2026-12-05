@@ -496,6 +496,9 @@ pub struct RemoteSkill {
     pub slug: String,
     #[serde(default)]
     pub name: String,
+    /// 简介。控制面当前不下发，缺省为空；设置页「可启用」区有值才展示。
+    #[serde(default)]
+    pub description: String,
     /// 插件自己的 id（`pointer-plugin.toml` 里的 id），仅插件用。
     #[serde(default, rename = "pluginId")]
     pub plugin_id: Option<String>,
@@ -976,6 +979,79 @@ pub fn platform_skill_ids() -> HashSet<String> {
         }
     }
     out
+}
+
+/// 设置页「可启用」区的一条平台技能：目录缓存里有、本地还没下载。
+///
+/// `id` 与 [`crate::models::SkillDef::id`] 同口径（技能 `name`，缺失时退回 slug）：
+/// 员工勾选后写进 `agentSkillOverrides`，由设置保存路径触发按需下载。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub struct AvailableOrgSkill {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    /// 简介。控制面还没下发时为空，UI 自行退回 slug。
+    #[serde(default)]
+    pub description: String,
+    pub library: String,
+    pub version: String,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: i64,
+    /// 该用户当前是否已启用：`true` 但不在注册表里 = 正在下载。
+    pub enabled: bool,
+}
+
+/// 目录条目在 UI 侧的启用键：技能用 `name`（注册表 `SkillDef.id` 口径），缺失时退回 slug。
+///
+/// 目录里两者都被 [`platform_skill_ids`] 认，写进设置后下载侧也能匹配。
+fn available_key(item: &RemoteSkill) -> String {
+    let name = item.name.trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    item.slug.trim().to_string()
+}
+
+/// 目录缓存 → 「可启用」列表：去掉已经落到本机（`present`）的，其余带上启用标记。
+pub fn available_from_catalog(
+    items: Vec<RemoteSkill>,
+    present: &HashSet<String>,
+    enabled: &HashSet<String>,
+) -> Vec<AvailableOrgSkill> {
+    items
+        .into_iter()
+        .filter(|item| {
+            let key = available_key(item);
+            !(present.contains(&key) || present.contains(item.slug.trim()))
+        })
+        .map(|item| {
+            let id = available_key(&item);
+            let slug = item.slug.trim().to_string();
+            let name = item.name.trim();
+            AvailableOrgSkill {
+                enabled: enabled.contains(&id) || enabled.contains(slug.as_str()),
+                id,
+                slug,
+                name: if name.is_empty() {
+                    item.slug.trim().to_string()
+                } else {
+                    name.to_string()
+                },
+                description: item.description.trim().to_string(),
+                library: item.library.trim().to_string(),
+                version: item.version.trim().to_string(),
+                size_bytes: item.size_bytes,
+            }
+        })
+        .collect()
+}
+
+/// 读目录缓存（不联网）后转成「可启用」列表。
+pub fn available_org_skills(
+    present: &HashSet<String>,
+    enabled: &HashSet<String>,
+) -> Vec<AvailableOrgSkill> {
+    available_from_catalog(read_catalog_cache(PackageKind::Skill), present, enabled)
 }
 
 /// 用户设置里各 agent 启用技能 id 的并集（`agentSkillOverrides`）。
@@ -1529,6 +1605,7 @@ fn remote(slug: &str, hash: &str) -> RemoteSkill {
     RemoteSkill {
         slug: slug.to_string(),
         name: slug.to_string(),
+        description: String::new(),
         plugin_id: None,
         version: "1.0.0".to_string(),
         hash: hash.to_string(),
@@ -1938,6 +2015,60 @@ mod tests {
         let parsed: Catalog = serde_json::from_str(&raw).expect("parse");
         assert_eq!(parsed.skills.len(), 1);
         assert_eq!(parsed.skills[0].slug, "travel");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn available_from_catalog_marks_enabled_and_hides_downloaded() {
+        let items = vec![
+            remote("alpha", "h-a"),
+            remote("beta", "h-b"),
+            remote("gamma", "h-c"),
+        ];
+        let enabled: HashSet<String> = ["alpha".to_string()].into_iter().collect();
+
+        // 目录里 3 条、启用 1 条、本机一条都没下：全列出，只有 alpha 标记 enabled。
+        let list = available_from_catalog(items.clone(), &HashSet::new(), &enabled);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list.iter().filter(|item| item.enabled).count(), 1);
+        let alpha = list
+            .iter()
+            .find(|item| item.slug == "alpha")
+            .expect("alpha listed");
+        assert!(alpha.enabled);
+        assert_eq!(alpha.id, "alpha", "启用键与 SkillDef.id 同口径");
+        assert!(!list.iter().find(|item| item.slug == "beta").unwrap().enabled);
+
+        // 已下载的不再出现在「可启用」里（仍走注册表）。
+        let present: HashSet<String> = ["beta".to_string()].into_iter().collect();
+        let list = available_from_catalog(items, &present, &enabled);
+        assert_eq!(list.len(), 2);
+        assert!(!list.iter().any(|item| item.slug == "beta"));
+    }
+
+    #[test]
+    fn available_from_catalog_empty_catalog_is_empty() {
+        let list = available_from_catalog(Vec::new(), &HashSet::new(), &HashSet::new());
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn available_org_skills_reads_catalog_cache() {
+        let root = temp_root("available");
+        let mut item = remote("travel", "hash-a");
+        item.name = "Travel Reimburse".to_string();
+        item.description = "差旅费报销".to_string();
+        item.size_bytes = 2048;
+        write_catalog_cache(&root, &catalog_with(vec![item])).expect("write");
+
+        let enabled: HashSet<String> = ["Travel Reimburse".to_string()].into_iter().collect();
+        let list = available_from_catalog(read_catalog_cache_at(&root), &HashSet::new(), &enabled);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "Travel Reimburse");
+        assert_eq!(list[0].slug, "travel");
+        assert_eq!(list[0].description, "差旅费报销");
+        assert_eq!(list[0].size_bytes, 2048);
+        assert!(list[0].enabled, "按 name 命中的启用项也要认");
         let _ = fs::remove_dir_all(&root);
     }
 

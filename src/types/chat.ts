@@ -992,6 +992,24 @@ export interface SkillDef {
   pluginId?: string
 }
 
+/**
+ * 企业目录里「有、但本地还没下载」的平台技能（设置页「可启用」区）。
+ *
+ * `id` 与 `SkillDef.id` 同口径：勾选后写进 `agentSkillOverrides`，后端保存设置时
+ * 触发按需下载。
+ */
+export interface AvailableOrgSkill {
+  id: string
+  slug: string
+  name: string
+  description: string
+  library: string
+  version: string
+  sizeBytes: number
+  /** 该用户当前是否已启用：`true` 但不在技能列表里 = 正在下载。 */
+  enabled: boolean
+}
+
 export interface ExternalSkillSource {
   id: string
   label: string

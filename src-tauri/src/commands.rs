@@ -768,6 +768,16 @@ pub fn reload_skill_meta(state: State<'_, Arc<AppState>>) -> Result<Vec<SkillDef
     state.skills_for_ui(true).map_err(|e| e.to_string())
 }
 
+/// 企业目录里「有、但本地还没下载」的平台技能（设置页「可启用」区）。
+#[tauri::command]
+pub fn list_available_org_skills(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<pointer_core::skills::org_sync::AvailableOrgSkill>, String> {
+    state
+        .available_org_skills_for_ui()
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn import_skill_zip(
     state: State<'_, Arc<AppState>>,

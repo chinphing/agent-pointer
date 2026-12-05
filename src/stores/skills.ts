@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { importSkillZip, listSkills, reloadSkillMeta } from '../lib/api'
-import type { SkillDef, SkillImportResult } from '../types/chat'
+import { importSkillZip, listAvailableOrgSkills, listSkills, reloadSkillMeta } from '../lib/api'
+import type { AvailableOrgSkill, SkillDef, SkillImportResult } from '../types/chat'
 import { GENERAL_AGENT_ID } from '../lib/agentUi'
 import { useSettingsStore } from './settings'
 import { agentsCache, ensureAgentsCatalog } from '../composables/useAgentUi'
@@ -12,6 +12,10 @@ const ORG_OPT_OUT_KEY = '_orgOptOut'
 
 export const useSkillsStore = defineStore('skills', () => {
   const skills = ref<SkillDef[]>([])
+  /** 企业目录里还没下载的平台技能（设置页「可启用」区）。 */
+  const available = ref<AvailableOrgSkill[]>([])
+  /** 正在等待后端下载完成的技能键（id → true），UI 用它显示 loading。 */
+  const downloading = ref<Record<string, boolean>>({})
   const loaded = ref(false)
 
   // ── init / migration ──
@@ -155,6 +159,110 @@ export const useSkillsStore = defineStore('skills', () => {
     } finally {
       loaded.value = true
     }
+    await loadAvailable()
+  }
+
+  /** 读「可启用」清单：目录里有、本地还没下载的平台技能。 */
+  async function loadAvailable() {
+    try {
+      available.value = await listAvailableOrgSkills()
+    } catch (e) {
+      console.error('skills.loadAvailable failed', e)
+      available.value = []
+    }
+  }
+
+  // ── 可启用（按需下载）──
+
+  /** 后端下载是异步的：轮询到它离开「可启用」清单（或超时）为止。 */
+  const DOWNLOAD_POLL_MS = 1500
+  const DOWNLOAD_POLL_ATTEMPTS = 10
+
+  function markDownloading(key: string, on: boolean) {
+    const next = { ...downloading.value }
+    if (on) next[key] = true
+    else delete next[key]
+    downloading.value = next
+  }
+
+  function isDownloading(key: string): boolean {
+    return !!downloading.value[key]
+  }
+
+  function setLocalAvailableEnabled(key: string, on: boolean) {
+    available.value = available.value.map(item =>
+      item.id === key ? { ...item, enabled: on } : item
+    )
+  }
+
+  /** 该用户当前是否已启用（本地勾选状态 + 后端标记）。 */
+  function availableEnabled(agentId: string, item: AvailableOrgSkill): boolean {
+    return item.enabled || enabledIdsForAgent(agentId).includes(item.id)
+  }
+
+  async function waitForDownload(key: string) {
+    for (let attempt = 0; attempt < DOWNLOAD_POLL_ATTEMPTS; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, DOWNLOAD_POLL_MS))
+      await load()
+      if (!available.value.some(item => item.id === key)) break
+    }
+    markDownloading(key, false)
+  }
+
+  /**
+   * 勾选 / 取消勾选一条「可启用」技能。
+   *
+   * 只走现有的用户设置保存接口：写 `agentSkillOverrides` 后，后端保存路径会
+   * 触发 `schedule_org_skill_reconcile`（启用→下载并物化，停用→删包）。
+   *
+   * 取消勾选要从**所有** agent 的启用列表里删：后端 `enabled` 是各 agent 并集，
+   * 只删当前 agent 可能删不掉（别的 agent 还开着，包不会被删）。
+   */
+  async function setAvailableEnabled(
+    agentId: string,
+    item: AvailableOrgSkill,
+    on: boolean
+  ) {
+    if (on) {
+      const ids = enabledIdsForAgent(agentId)
+      if (ids.includes(item.id)) {
+        setLocalAvailableEnabled(item.id, true)
+        return
+      }
+      markDownloading(item.id, true)
+      setLocalAvailableEnabled(item.id, true)
+      try {
+        await setAgentEnabledIds(agentId, [...ids, item.id])
+      } catch (e) {
+        setLocalAvailableEnabled(item.id, false)
+        markDownloading(item.id, false)
+        throw e
+      }
+      void waitForDownload(item.id)
+      return
+    }
+
+    setLocalAvailableEnabled(item.id, false)
+    markDownloading(item.id, false)
+    try {
+      await disableAvailableForAllAgents(item.id)
+    } catch (e) {
+      setLocalAvailableEnabled(item.id, true)
+      throw e
+    }
+  }
+
+  /** 把技能从所有 agent 的启用列表里摘掉（保留键不动）。 */
+  async function disableAvailableForAllAgents(skillId: string) {
+    const settings = useSettingsStore()
+    const overrides = { ...(settings.userSettings.agentSkillOverrides ?? {}) }
+    let changed = false
+    for (const [agentId, ids] of Object.entries(overrides)) {
+      if (agentId === ORG_OPT_OUT_KEY || !ids.includes(skillId)) continue
+      overrides[agentId] = ids.filter(id => id !== skillId)
+      changed = true
+    }
+    if (changed) await settings.saveUser({ agentSkillOverrides: overrides })
   }
 
   async function importZip(file: File): Promise<SkillImportResult> {
@@ -178,8 +286,11 @@ export const useSkillsStore = defineStore('skills', () => {
 
   return {
     skills,
+    available,
+    downloading,
     loaded,
     load,
+    loadAvailable,
     importZip,
     agentOverrideIds,
     enabledIdsForAgent,
@@ -188,6 +299,9 @@ export const useSkillsStore = defineStore('skills', () => {
     toggleForAgent,
     resetAgentOverride,
     initEnabledFromUserSettings,
-    ensureSystemSkillsEnabled
+    ensureSystemSkillsEnabled,
+    availableEnabled,
+    isDownloading,
+    setAvailableEnabled
   }
 })

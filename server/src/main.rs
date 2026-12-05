@@ -33,6 +33,7 @@ use pointer_core::{
     plugins::manifest::McpServerDecl,
     plugins::registry::PluginView,
     provider::OpenAIProvider,
+    skills::org_sync::AvailableOrgSkill,
     storage,
     workspace_read::WorkspaceMediaBody,
 };
@@ -926,6 +927,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/test-connection", post(test_connection))
         .route("/api/skills", get(list_skills).post(import_skill_zip))
         .route("/api/skills/reload-meta", post(reload_skill_meta))
+        .route("/api/skills/available", get(list_available_skills))
         .route("/api/skills/external-probe", get(probe_external_skills))
         .route("/api/skills/import-external", post(import_external_skills))
         .route(
@@ -1319,6 +1321,17 @@ async fn reload_skill_meta(
 ) -> Result<Json<Vec<SkillDef>>, ApiError> {
     require_platform_access(&state)?;
     Ok(Json(state.core.skills_for_ui(true)?))
+}
+
+/// 企业目录里「有、但本地还没下载」的平台技能（设置页「可启用」区）。
+///
+/// 与 `/api/skills` 分开：那条返回注册表里的 `SkillDef`（形状固定），这条只补
+/// 还没落盘的那部分，员工勾选后由设置保存路径触发按需下载。
+async fn list_available_skills(
+    State(state): State<ServerState>,
+) -> Result<Json<Vec<AvailableOrgSkill>>, ApiError> {
+    require_platform_access(&state)?;
+    Ok(Json(state.core.available_org_skills_for_ui()?))
 }
 
 async fn import_skill_zip(

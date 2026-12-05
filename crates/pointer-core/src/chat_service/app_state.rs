@@ -1349,6 +1349,28 @@ impl AppState {
         Ok(skills)
     }
 
+    /// 设置页「可启用」区：目录缓存里有、本地还没下载的平台技能。
+    ///
+    /// 已下载的仍走 [`Self::skills_for_ui`]（注册表），这里只补「还没落到本机」的
+    /// 那部分，让员工勾选后由设置保存路径触发按需下载。
+    pub fn available_org_skills_for_ui(
+        &self,
+    ) -> anyhow::Result<Vec<crate::skills::org_sync::AvailableOrgSkill>> {
+        let present: std::collections::HashSet<String> = self
+            .skills_for_ui(false)?
+            .into_iter()
+            .map(|skill| skill.id)
+            .collect();
+        let uid = self
+            .active_platform_auth()
+            .platform_user_id()
+            .unwrap_or_default();
+        let enabled = crate::skills::org_sync::enabled_skill_ids_for_user(uid.trim());
+        Ok(crate::skills::org_sync::available_org_skills(
+            &present, &enabled,
+        ))
+    }
+
     /// 设置页 zip 导入：写入当前用户 `skills/user` 并刷新注册表。
     pub fn import_skill_zip_for_ui(
         &self,
@@ -3473,6 +3495,7 @@ mod active_main_task_board_tests {
             skills: vec![RemoteSkill {
                 slug: "travel".into(),
                 name: "travel".into(),
+                description: String::new(),
                 plugin_id: None,
                 version: "1.0.0".into(),
                 hash: "h1".into(),
@@ -4577,6 +4600,17 @@ mod skills_ui_bind_tests {
             listed.iter().any(|s| s.id == "ui-bind-demo"),
             "expected ui-bind-demo in {listed:?}"
         );
+    }
+
+    #[test]
+    fn available_org_skills_for_ui_empty_catalog_is_empty() {
+        let _guard = isolate_app_data_dir();
+        let state = desktop_state("available-skills-user");
+        // 目录缓存为空（没同步过 / 企业没下发技能）→ 空列表，不报错。
+        let listed = state
+            .available_org_skills_for_ui()
+            .expect("available org skills list");
+        assert!(listed.is_empty(), "expected empty, got {listed:?}");
     }
 
     #[test]

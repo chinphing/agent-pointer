@@ -1539,7 +1539,11 @@
     "selectAll": "Select all",
     "skillImportCount": "{count} Skill(s) to import",
     "skipImport": "Not now",
-    "importNow": "Import"
+    "importNow": "Import",
+    "availableTitle": "Provided by your organization",
+    "availableHint": "Check to download and enable",
+    "notDownloaded": "Not downloaded",
+    "downloading": "Downloading…"
   },
   "auth": {
     "signIn": "Sign in",

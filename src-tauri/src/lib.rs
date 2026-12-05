@@ -551,6 +551,7 @@ pub fn run() {
             commands::clear_api_key,
             commands::test_connection,
             commands::list_skills,
+            commands::list_available_org_skills,
             commands::reload_skill_meta,
             commands::import_skill_zip,
             commands::probe_external_skills,

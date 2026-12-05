@@ -1408,22 +1408,19 @@ impl AppState {
     /// 已下载的仍走 [`Self::skills_for_ui`]（注册表），这里只补「还没落到本机」的
     /// 那部分，让员工勾选后由设置保存路径触发按需下载。
     ///
-    /// 「已落盘」的判据随视图变：共享桶是**容器挂载点**时，用户树里的
-    /// `skills/org` 在宿主侧是空目录，按它判会把已经下载的技能报成「未下载」，
-    /// 于是 UI 一直显示可下载、下载完也不消失。那种视图下按共享缓存
-    /// `{app_data}/org-skills` 里有没有这个包判。
+    /// 「已落盘」只看注册表。沙箱档位下用户树里的 `skills/org` 在宿主侧确实是空
+    /// 挂载点，但 `LocalEnv::for_user` 的 overlay 把共享缓存 `{app_data}/org-skills`
+    /// 盖在它上面，`list_dir` / `read_to_string` 先过 `PathMap`——注册表读到的就是
+    /// 共享缓存里的真内容，不需要再单独问一次缓存。
     pub fn available_org_skills_for_ui(
         &self,
     ) -> anyhow::Result<Vec<crate::skills::org_sync::AvailableOrgSkill>> {
         let (env, _user_env) = self.settings_user_env()?;
-        let mut present: std::collections::HashSet<String> = self
+        let present: std::collections::HashSet<String> = self
             .scan_skills_for_ui(env.as_ref())?
             .into_iter()
             .map(|skill| skill.id)
             .collect();
-        if env.shared_skill_buckets_are_mount_points() {
-            present.extend(crate::skills::org_sync::org_cache_skill_keys());
-        }
         let uid = self
             .active_platform_auth()
             .platform_user_id()
@@ -4721,16 +4718,44 @@ mod skills_ui_bind_tests {
         assert!(listed.is_empty(), "expected empty, got {listed:?}");
     }
 
-    /// 挂载点视图（Docker / remote）：`skills/org` 在宿主侧是空目录，
-    /// 「已下载」必须按共享缓存 `{app_data}/org-skills` 判。
+    /// 临时把进程档位切成沙箱档位（`headless` 等价 Docker 现场），`Drop` 时恢复。
     ///
-    /// 否则下载完成的技能永远留在「可启用」清单里，UI 一直显示成未下载。
-    #[test]
-    fn available_org_skills_treats_shared_cache_as_downloaded_on_mount_points() {
-        let _guard = isolate_app_data_dir();
-        std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "headless");
+    /// 档位决定用户树里 `skills/{system,org}` 是软链还是容器挂载点，所以必须在建
+    /// 布局之前设好；用完还原，别把档位漏给并行跑的其它用例。
+    struct SandboxTierEnvGuard(Option<std::ffi::OsString>);
 
-        // 控制面目录：一条技能 travel。
+    impl SandboxTierEnvGuard {
+        const KEY: &'static str = "POINTER_SERVER_ENVIRONMENT_PROVIDER";
+
+        fn enter(tier: &str) -> Self {
+            let previous = std::env::var_os(Self::KEY);
+            std::env::set_var(Self::KEY, tier);
+            Self(previous)
+        }
+    }
+
+    impl Drop for SandboxTierEnvGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(previous) => std::env::set_var(Self::KEY, previous),
+                None => std::env::remove_var(Self::KEY),
+            }
+        }
+    }
+
+    /// 沙箱档位现场（Docker / remote）：用户树里的 `skills/org` 是**空真实目录**
+    /// （容器挂载点），包只在共享缓存 `{app_data}/org-skills` 里。
+    ///
+    /// 这种视图下「已落盘」只看注册表就够了：`LocalEnv::for_user` 的 overlay 把共享
+    /// 缓存盖到挂载点上，`list_dir` / `read_to_string` 先过 `PathMap`，注册表读到的
+    /// 是缓存里的真内容。所以它不该再出现在「可启用」区——不需要额外的缓存判据。
+    #[test]
+    fn mount_point_view_lists_shared_package_through_overlay() {
+        let _guard = isolate_app_data_dir();
+        let _tier = SandboxTierEnvGuard::enter("headless");
+        let uid = "mount-point-overlay-user";
+
+        // 控制面目录：一条技能 travel；包本体落在共享缓存里。
         let cache = crate::skills::external::org_skills_cache_dir().expect("org cache");
         std::fs::write(
             cache.join(".org_catalog.json"),
@@ -4741,30 +4766,63 @@ mod skills_ui_bind_tests {
         std::fs::create_dir_all(&package).expect("package dir");
         std::fs::write(
             package.join("SKILL.md"),
-            "---\nname: travel\ndescription: d\n---\n\nbody\n",
+            "---\nname: travel\ndescription: 企业差旅\n---\n\nbody\n",
         )
         .expect("skill md");
 
-        let state = desktop_state("mount-point-skills-user");
-        let listed = state
+        // 员工勾选过它：平台技能未启用就不进注册表（与运行时同一口径）。
+        let mut user = crate::models::UserSettings::default();
+        user.agent_skill_overrides
+            .insert("general".to_string(), vec!["travel".to_string()]);
+        crate::storage::save_user_settings_for(uid, &user).expect("save settings");
+
+        // 先按沙箱档位建布局：宿主侧的桶必须是**空真实目录**，否则这条用例测不到 overlay。
+        let layout = crate::user_data_paths::ensure_user_layout(
+            uid,
+            "settings",
+            crate::env::SkillBucketMode::MountPoint,
+        )
+        .expect("user layout");
+        let host_bucket = layout.home.join(".pointer").join("skills").join("org");
+        let meta = std::fs::symlink_metadata(&host_bucket).expect("host org bucket");
+        assert!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "沙箱档位下 skills/org 应是真实目录（挂载点）: {}",
+            host_bucket.display()
+        );
+        assert!(
+            std::fs::read_dir(&host_bucket)
+                .expect("read host bucket")
+                .next()
+                .is_none(),
+            "宿主侧挂载点必须是空目录，内容只能来自 overlay"
+        );
+
+        let state = desktop_state(uid);
+        let _identity = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let listed = state.skills_for_ui(true).expect("settings skills list");
+        assert!(
+            listed.iter().any(|s| s.id == "travel"),
+            "overlay 应把共享缓存里的包读进注册表: {listed:?}"
+        );
+
+        let available = state
             .available_org_skills_for_ui()
             .expect("available org skills list");
         assert!(
-            !listed.iter().any(|item| item.slug == "travel"),
-            "共享缓存里已有包，不该再列成未下载: {listed:?}"
+            !available.iter().any(|item| item.slug == "travel"),
+            "注册表里已有（已落盘）→ 不该再列成未下载: {available:?}"
         );
 
-        // 包没落盘 → 仍然是「可启用」。
+        // 反方向：包真没了 → 回到「可启用」。证明上一条断言不是恒真。
         std::fs::remove_dir_all(&package).expect("remove package");
-        let listed = state
+        let available = state
             .available_org_skills_for_ui()
             .expect("available org skills list");
         assert!(
-            listed.iter().any(|item| item.slug == "travel"),
-            "缓存里没有包时必须列出来: {listed:?}"
+            available.iter().any(|item| item.slug == "travel"),
+            "共享缓存里没有包时必须列出来: {available:?}"
         );
-
-        std::env::remove_var("POINTER_SERVER_ENVIRONMENT_PROVIDER");
     }
 
     #[test]

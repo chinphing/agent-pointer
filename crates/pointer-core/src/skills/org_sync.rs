@@ -1061,25 +1061,6 @@ pub fn read_catalog_cache(kind: PackageKind) -> Vec<RemoteSkill> {
     }
 }
 
-/// 共享组织技能缓存里**已落盘**的包键集合（`{app_data}/org-skills/<slug>` 的目录名）。
-///
-/// 沙箱档位下用户树里的 `skills/org` 是容器挂载点，宿主侧看是空目录——「这个包下载了
-/// 没有」只能问共享缓存。键是 slug，与 [`available_from_catalog`] 的比对口径一致
-/// （它同时认目录条目的 `name` 与 `slug`）。
-pub fn org_cache_skill_keys() -> HashSet<String> {
-    let Ok(root) = external::org_skills_cache_dir() else {
-        return HashSet::new();
-    };
-    let Ok(entries) = cache_io().list_dir(&root) else {
-        return HashSet::new();
-    };
-    entries
-        .into_iter()
-        .filter(|entry| entry.is_dir)
-        .map(|entry| entry.name)
-        .collect()
-}
-
 /// 目录缓存里的平台技能 id 集合（slug + `name`），用来区分「平台技能」与员工
 /// 自己导入的技能：前者未启用就不进注册表，后者不受影响。
 pub fn platform_skill_ids() -> HashSet<String> {

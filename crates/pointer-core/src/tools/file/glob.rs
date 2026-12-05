@@ -12,6 +12,18 @@ fn has_glob_meta(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '*' | '?' | '[' | '{'))
 }
 
+/// 一次遍历任务。
+///
+/// `prefix` 是相对**原始** walk 根的词法前缀（软链展开时接回软链名），`depth` 是这次
+/// 遍历起点在原始树里的深度——`maxDepth` 要按整棵树算，不是按每个软链目标重算。
+struct WalkTask {
+    root: PathBuf,
+    prefix: PathBuf,
+    depth: usize,
+    /// 软链补走：目标不可遍历（越界 / 未挂载）只跳过这一支，不影响整次查询。
+    from_symlink: bool,
+}
+
 /// `**/*.ext` does not match `file.ext` at the walk root in globset; add a sibling pattern.
 fn build_glob_set(pattern: &str) -> Result<globset::GlobSet> {
     let mut builder = GlobSetBuilder::new();
@@ -196,39 +208,82 @@ pub(crate) fn execute_file_glob_payload(
     let mut matches = Vec::new();
     let mut truncated = false;
     // 一次批量遍历（环境内部实现），不逐目录往返。
-    let walked = env
-        .walk(
-            &walk_root,
-            WalkOptions::new(max_depth).with_hidden(include_hidden),
-        )
-        .map_err(|e| anyhow!("glob 遍历失败: {e}"))?;
-
-    for entry in walked {
-        if matches.len() >= max_results {
-            truncated = true;
-            break;
-        }
-        if !list_entry_type_allowed(entry.is_dir, entry_type) {
+    //
+    // 目录软链不在 `walk` 的展开范围里：遍历按 `symlink_metadata` 判类型，遇到软链只报
+    // 条目、不进去。本地档位的技能桶就是这种形状（`home/.pointer/skills/{system,org}`
+    // → `{app data}/skills`，见 `skills::shared_link`），所以每个「指向目录的软链」都
+    // 按它自己的相对位置补一次遍历、rel 前缀接回软链名——否则 `**/SKILL.md` 在本地档位
+    // 恒 0 条（容器档位那层是挂载点，不存在这个问题）。
+    let mut queue: Vec<WalkTask> = vec![WalkTask {
+        root: walk_root.clone(),
+        prefix: PathBuf::new(),
+        depth: 0,
+        from_symlink: false,
+    }];
+    // 已经展开过的**目标**目录（含 walk 根）：同一个目标只走一次——软链指回祖先时靠它
+    // 截断（否则每个深度都会把整棵树再报一遍），多个软链指向同一目录时也只报第一处。
+    let mut expanded: Vec<PathBuf> = vec![walk_root.clone()];
+    'walk: while let Some(task) = queue.pop() {
+        let remaining = max_depth.saturating_sub(task.depth);
+        if remaining == 0 {
             continue;
         }
-        let Ok(canon_p) = env.canonicalize(&entry.path) else {
-            continue;
+        let walked = match env.walk(
+            &task.root,
+            WalkOptions::new(remaining).with_hidden(include_hidden),
+        ) {
+            Ok(walked) => walked,
+            // 软链目标不可遍历（指到 home/data 外、容器里没挂载）：只丢这一支。
+            Err(e) if task.from_symlink => {
+                warn!(
+                    "file_glob: 跳过不可遍历的软链目标 {}: {e:#}",
+                    task.root.display()
+                );
+                continue;
+            }
+            Err(e) => return Err(anyhow!("glob 遍历失败: {e}")),
         };
-        if !canon_p.starts_with(&walk_root) {
-            continue;
+        for entry in walked {
+            if matches.len() >= max_results {
+                truncated = true;
+                break 'walk;
+            }
+            // 相对 walk 根（**词法**路径）：软链里的内容解析后落在根外，不能拿
+            // canonicalize 的结果去 `strip_prefix`——那会把整条软链静默丢成 0 条。
+            let Ok(rel) = entry.path.strip_prefix(&task.root) else {
+                continue;
+            };
+            let rel = task.prefix.join(rel);
+            if entry.is_symlink
+                && env
+                    .metadata(&entry.path)
+                    .map(|meta| meta.is_dir)
+                    .unwrap_or(false)
+            {
+                if let Ok(target) = env.canonicalize(&entry.path) {
+                    if !expanded.contains(&target) {
+                        expanded.push(target.clone());
+                        queue.push(WalkTask {
+                            root: target,
+                            prefix: rel.clone(),
+                            depth: rel.components().count(),
+                            from_symlink: true,
+                        });
+                    }
+                }
+            }
+            if !list_entry_type_allowed(entry.is_dir, entry_type) {
+                continue;
+            }
+            let mut rel_norm = rel.to_string_lossy().replace('\\', "/");
+            if rel_norm.is_empty() {
+                rel_norm = ".".into();
+            }
+            if !set.is_match(Path::new(rel_norm.as_str())) {
+                continue;
+            }
+            matches.push(path_display_abs(ctx, entry.path.as_path()));
         }
-        let rel_to_walk = match canon_p.strip_prefix(&walk_root) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        let mut rel_to_walk_norm = rel_to_walk.to_string_lossy().replace('\\', "/");
-        if rel_to_walk_norm.is_empty() {
-            rel_to_walk_norm = ".".into();
-        }
-        if !set.is_match(Path::new(rel_to_walk_norm.as_str())) {
-            continue;
-        }
-        matches.push(path_display_abs(ctx, canon_p.as_path()));
     }
 
     info!(
@@ -527,5 +582,76 @@ mod tests {
         fn set_executable(&self, _path: &Path) -> Result<()> {
             Ok(())
         }
+    }
+
+    /// Local 档位的技能桶是**目录软链**：`home/.pointer/skills/system` →
+    /// `{app data}/skills`（见 `skills::shared_link`）。glob 必须能穿过这层软链命中，
+    /// 否则智能体在本地档位搜 `SKILL.md` 恒 0 条。
+    #[cfg(unix)]
+    #[test]
+    fn local_symlinked_skill_bucket_is_globbed() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let dir = tempfile::tempdir().expect("tmp");
+        let home = dir.path().join("home");
+        let skills = home.join(".pointer/skills");
+        std::fs::create_dir_all(&skills).expect("mkdir");
+
+        // 真实布局：共享桶在 app data 下，`home/.pointer/skills/system` 软链过去。
+        let shared = crate::skills::external::system_skills_dir().expect("system skills dir");
+        std::fs::create_dir_all(shared.join("glob-symlink-fixture")).expect("mkdir");
+        std::fs::write(shared.join("glob-symlink-fixture/SKILL.md"), b"x").expect("write");
+        std::os::unix::fs::symlink(&shared, skills.join("system")).expect("symlink system");
+
+        let ctx = test_ctx(&home);
+        let glob = |pattern: String| -> serde_json::Value {
+            let out = execute_file_glob_payload(&ctx, &json!({ "pattern": pattern }), &home)
+                .expect("glob");
+            serde_json::from_str(&out).expect("json")
+        };
+
+        // 1) 确切文件：搜索根落在软链里面。
+        let exact = glob(format!(
+            "{}/.pointer/skills/system/glob-symlink-fixture/SKILL.md",
+            home.display()
+        ));
+        assert_eq!(exact["count"], 1, "{exact}");
+
+        // 2) 单层通配：搜索根就是软链本身。
+        let one_level = glob(format!("{}/.pointer/skills/system/*/SKILL.md", home.display()));
+        assert_eq!(one_level["count"], 1, "{one_level}");
+
+        // 3) 递归通配：搜索根是真目录，软链桶是它的子项。
+        let recursive = glob(format!("{}/.pointer/skills/**/SKILL.md", home.display()));
+        assert_eq!(recursive["count"], 1, "{recursive}");
+
+        // 命中路径必须能继续喂给别的工具（`file_read` 走同一个环境）。
+        let matched = recursive["matches"][0].as_str().expect("match path");
+        let meta = ctx
+            .io()
+            .metadata(Path::new(matched))
+            .expect("matched path must resolve through the session env");
+        assert!(meta.is_file, "{recursive}");
+    }
+
+    /// 软链指回祖先：展开过的目录要截断，不能靠 `maxDepth` 兜住无限递归。
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dir_loop_is_expanded_once() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let home = dir.path().join("home");
+        let tree = home.join("tree");
+        std::fs::create_dir_all(tree.join("sub")).expect("mkdir");
+        std::fs::write(tree.join("sub/a.txt"), b"x").expect("write");
+        std::os::unix::fs::symlink(&tree, tree.join("sub/loop")).expect("symlink");
+
+        let ctx = test_ctx(&home);
+        let out = execute_file_glob_payload(
+            &ctx,
+            &json!({ "pattern": format!("{}/**/*.txt", tree.display()), "maxDepth": 8 }),
+            &home,
+        )
+        .expect("glob");
+        let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(v["count"], 1, "软链回指不得重复命中: {v}");
     }
 }

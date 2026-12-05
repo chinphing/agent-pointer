@@ -121,13 +121,14 @@ fn attachment_from_media_ref(raw: &str) -> Option<MediaAttachment> {
     let file_name = file_name_from_ref(rel, local_abs_path.as_deref());
     let kind = kind_from_file_name(&file_name);
     let mime_type = mime_from_file_name(&file_name);
+    let size_bytes = resolved_file_size(&resolved);
 
     Some(MediaAttachment {
         id,
         kind,
         mime_type,
         file_name,
-        size_bytes: 0,
+        size_bytes,
         storage_rel_path,
         content_base64: None,
         derived_text: None,
@@ -163,6 +164,35 @@ fn resolved_is_file(path: &Path) -> bool {
     crate::env::session_io(path, "回复附件存在性判定")
         .map(|io| io.is_file(path))
         .unwrap_or(false)
+}
+
+/// 附件字节数：按**路径所属的环境**取 `metadata().len`。
+///
+/// 容器产物在宿主上不存在（只能问会话环境），app data 里的旧媒体库反过来只能问宿主，
+/// 所以走 [`crate::env::io_for_path`] 而不是写死一边。取不到（不存在 / 越界 / 无权限）
+/// 就保持 0——**不要**为了拿大小把文件读进内存。
+fn resolved_file_size(path: &Path) -> u64 {
+    let env = match crate::env::io_for_path(path) {
+        Ok(env) => env,
+        Err(e) => {
+            log::warn!(
+                "reply attachment: size unavailable for {}: {e:#}",
+                path.display()
+            );
+            return 0;
+        }
+    };
+    match env.metadata(path) {
+        Ok(meta) if meta.is_file => meta.len,
+        Ok(_) => 0,
+        Err(e) => {
+            log::warn!(
+                "reply attachment: size unavailable for {}: {e:#}",
+                path.display()
+            );
+            0
+        }
+    }
 }
 
 /// 附件里的「本机绝对路径」对用户是否可见：**只有 Local 档位**才可见。
@@ -311,6 +341,17 @@ mod tests {
             Some(canonical_str(&path).as_str())
         );
         assert_eq!(atts[0].kind, "image");
+    }
+
+    /// 落库的附件必须带真实字节数：`sizeBytes: 0` 会让客户端把有内容的文件显示成 0 B。
+    #[test]
+    fn attachment_size_bytes_reflects_file_len() {
+        let _session = bind_tmp_home();
+        // `touch()` 写入 b"test"。
+        let path = touch("/tmp/pointer_test_size.txt");
+        let atts = attachments_from_reply_paths(&[path]);
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].size_bytes, 4);
     }
 
     #[test]
@@ -560,6 +601,8 @@ mod tests {
             Some("data:workspaces/x/f4755a4a7c9e_fw.txt")
         );
         assert_eq!(atts[0].id, "f4755a4a7c9e");
+        // 真机缺陷回归：容器产物落库的附件曾恒为 `sizeBytes: 0`。
+        assert_eq!(atts[0].size_bytes, bytes.len() as u64);
         // 容器档位没有「本机路径」：guest 坐标在客户端这台机器上打不开。
         assert!(
             atts[0].local_abs_path.is_none(),

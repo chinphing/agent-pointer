@@ -444,14 +444,19 @@ pub async fn upload_composer_video_from_path(
         "composer video OSS path: attachment={attachment_id} path={} file={file_name} compress={compress}",
         path.display()
     );
-    let meta = tokio::fs::metadata(path)
-        .await
-        .with_context(|| format!("stat video file {}", path.display()))?;
-    let _file_size = meta.len();
+    // 宿主口径的读：源是宿主文件选择器给出的绝对路径（不在用户卷里）。
+    // 读整段视频会阻塞，异步上下文里丢到独立线程（`run_blocking`）。
+    let (bytes, _file_size) = crate::env::run_blocking(|| -> Result<(Vec<u8>, u64)> {
+        let io = crate::env::process_io();
+        let meta = io
+            .metadata(path)
+            .with_context(|| format!("stat video file {}", path.display()))?;
+        let bytes = io
+            .read_file(path)
+            .with_context(|| format!("read video file {}", path.display()))?;
+        Ok((bytes, meta.len))
+    })?;
     on_progress(0, PROGRESS_TOTAL);
-    let bytes = tokio::fs::read(path)
-        .await
-        .with_context(|| format!("read video file {}", path.display()))?;
     const READ_END: u64 = 10;
     on_progress(READ_END, PROGRESS_TOTAL);
 

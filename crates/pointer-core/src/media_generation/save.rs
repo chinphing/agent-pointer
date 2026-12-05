@@ -1,7 +1,6 @@
 //! Persist generated media under app data and return local paths for delivery.
 
 use anyhow::{Context, Result};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::media::store::{media_abs_path_unscoped, save_attachment_bytes};
@@ -33,6 +32,10 @@ pub async fn download_url_to_file(client: &reqwest::Client, url: &str, dest: &Pa
         anyhow::bail!("download failed HTTP {}", resp.status());
     }
     let bytes = resp.bytes().await.context("read download body")?;
-    fs::write(dest, &bytes).with_context(|| format!("write {}", dest.display()))?;
+    // 落盘走宿主环境：`dest` 是用户卷的**宿主**路径（`save_generated_bytes` 给的），
+    // 沙箱档位下容器里的 `/data` 就是这棵目录的挂载源。
+    crate::env::process_io()
+        .write_file(dest, &bytes)
+        .with_context(|| format!("write {}", dest.display()))?;
     Ok(())
 }

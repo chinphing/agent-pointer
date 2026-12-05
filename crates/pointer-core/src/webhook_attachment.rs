@@ -117,7 +117,8 @@ pub fn validate_webhook_attachments(
         // webhook 入站没有会话身份；归属已由上面按 conversation 校验过，
         // 这里显式走「不再校验用户」的解析，而不是靠媒体守卫静默放行。
         let path = media_abs_path_unscoped(rel)?;
-        if !path.is_file() {
+        // 存在性问宿主环境：`local_abs_path` 口径的路径在宿主上（会话环境只挂该用户两棵树）。
+        if !crate::media::store::is_file_in(crate::env::process_io().as_ref(), &path) {
             anyhow::bail!(
                 "attachment file not found: {} (upload first via POST /api/webhooks/:src/upload)",
                 att.file_name
@@ -199,6 +200,61 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("under this webhook conversation"));
+    }
+
+    /// webhook 入站附件落盘走**用户卷环境**：字节落在 `env.data_root()` 下，
+    /// 用同一个环境能原样读回来（容器档位下 `/data` 就是这棵目录的挂载源）。
+    #[test]
+    fn webhook_upload_lands_in_the_user_volume_env() {
+        let _data_dir_guard = crate::storage::test_app_data_dir_lock();
+        let data = tempfile::tempdir().expect("app data");
+        crate::storage::set_test_app_data_dir(data.path().to_path_buf());
+
+        let conv = format!("webhook_env_{}", Uuid::new_v4());
+        let saved =
+            save_webhook_upload(&conv, "note.txt", Some("text/plain"), b"via-env").expect("save");
+
+        // 落盘坐标由环境给：`data_root()/attachments/{conv}`，与 rel 的编码一致。
+        let env = crate::env::session_env::user_host_view_env_for("", &conv)
+            .expect("user volume env");
+        let conv_seg = sanitize_storage_dir_segment(conv.trim());
+        let file_name = saved
+            .storage_rel_path
+            .rsplit('/')
+            .next()
+            .expect("stored file name");
+        let file = env
+            .data_root()
+            .join("attachments")
+            .join(&conv_seg)
+            .join(file_name);
+        assert_eq!(
+            env.read_file(&file).expect("read via env"),
+            b"via-env",
+            "webhook 落盘必须在用户卷环境里读得到: {}",
+            file.display()
+        );
+
+        // 归属判定落在同一棵卷上（`resolve_user_rel_host` 也走环境）。
+        validate_webhook_attachments(
+            &conv,
+            &[MediaAttachment {
+                id: saved.attachment_id.clone(),
+                kind: saved.kind.clone(),
+                mime_type: saved.mime_type.clone(),
+                file_name: saved.file_name.clone(),
+                size_bytes: saved.size_bytes,
+                storage_rel_path: Some(saved.storage_rel_path.clone()),
+                content_base64: None,
+                derived_text: None,
+                local_abs_path: None,
+                remote_url: None,
+                oss_object_key: None,
+            }],
+        )
+        .expect("validate via env");
+
+        crate::storage::clear_test_app_data_dir();
     }
 
     #[test]

@@ -495,7 +495,7 @@ Local 档位下 `env.create_dir_all` 内部就是 `std::fs::create_dir_all`。�
 
 | 守卫 | 现状 | 目标 |
 |---|---|---|
-| `HOST_ACCESS_EXEMPTIONS` 里 42 条 `UserVolume` | 全部豁免 | 逐步删行，目标 0 |
+| `HOST_ACCESS_EXEMPTIONS` 里 8 条 `UserVolume` | 全部豁免 | 只剩**明确保留项**（用户卷定义处 / 部署期迁移 / 宿主进程与运维目录 / 宿主概念），按理由长期保留；其余模块归零删行 |
 | `uses_host_filesystem()` 调用点 | 不存在 | 白名单 3 处 |
 | `env/` 外拼 `users/{key}` 路径 | 无检查 | 禁止；用户卷路径只能来自 `env.home_root()` / `data_root()` |
 
@@ -509,12 +509,14 @@ Hermes Agent 有 7 种终端后端，统一在 `BaseEnvironment` 下，用 `uses
 
 ### 11.8 分步
 
-| 步 | 内容 | 处数 | 风险 |
-|---|---|---|---|
-| 1 | 加能力位 + 三个实现 + 守卫 | ~10 行 | 无 |
-| 2 | `user_env()` 入口 + Bootstrap 白名单 | ~40 行 | 无 |
-| 3 | 媒体写路径（`media/store.rs`） | 35 | 中：上传主路径 |
-| 4 | 记忆（`memory/store.rs`） | 9 | 低，但坏了静默 |
-| 5 | 技能/插件 | 113 | 中：后台线程 |
-| 6 | 工作区 / 其余 | 48 | 高：涉及 git、文件锁 |
-| 7 | 守卫收紧到 `UserVolume` = 0 | — | — |
+| 步 | 内容 | 处数 | 风险 | 状态 |
+|---|---|---|---|---|
+| 1 | 加能力位 + 三个实现 + 守卫 | ~10 行 | 无 | 已完成 |
+| 2 | `user_env()` 入口 + Bootstrap 白名单 | ~40 行 | 无 | 已完成 |
+| 3 | 媒体（`media/store.rs` 写路径，收尾时连读路径与 `register_sandbox_output_file` 一起迁完） | 35 | 中：上传主路径 | 已完成 |
+| 4 | 记忆（`memory/store.rs`） | 9 | 低，但坏了静默 | 已完成 |
+| 5 | 技能/插件 | 113 | 中：后台线程 | 已完成（只留 `skills/shared_link.rs` 4 处：`Environment` 缺 symlink API） |
+| 6 | 工作区 / 其余 | 48 | 高：涉及 git、文件锁 | 已完成（只留 `tools/file/path.rs` 8 处、`workspace_service.rs` 7 处两条宿主概念保留项） |
+| 7 | 守卫收紧到 `UserVolume` 只剩明确保留项 | — | — | 已完成：14 → 8 条 |
+
+收尾后的 `UserVolume` 条目（8 条 / 90 处）：`user_data_paths.rs` 41、`storage_migration.rs` 12、`login_hooks.rs` 11、`tools/file/path.rs` 8、`workspace_service.rs` 7、`secret_store.rs` 4、`skills/shared_link.rs` 4、`console_session.rs` 3。媒体层（`media/*`、`webhook_attachment.rs`、`media_generation/save.rs`）与 `user_tree.rs` 已全部归零删行。

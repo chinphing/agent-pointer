@@ -83,7 +83,7 @@ In the Local tier, `env.create_dir_all` is `std::fs::create_dir_all` underneath.
 
 | Guard | Today | Target |
 |---|---|---|
-| 42 `UserVolume` rows in `HOST_ACCESS_EXEMPTIONS` | all exempt | delete rows step by step, target 0 |
+| 8 `UserVolume` rows in `HOST_ACCESS_EXEMPTIONS` | all exempt | only **explicit keeps** remain (user-volume definition, deployment-time migration, host process / operator dirs, host concepts); every other module is migrated and its row deleted |
 | `uses_host_filesystem()` call sites | none | 3 whitelisted |
 | `users/{key}` paths built outside `env/` | unchecked | forbidden; user-volume paths come only from `env.home_root()` / `data_root()` |
 
@@ -97,12 +97,14 @@ This project already has `Environment` (28 methods covering read, write, create,
 
 ### 11.8 Steps
 
-| Step | Work | Sites | Risk |
-|---|---|---|---|
-| 1 | Add the flag, three implementations, the guard | ~10 lines | none |
-| 2 | `user_env()` entry point + `Bootstrap` whitelist | ~40 lines | none |
-| 3 | Media write path (`media/store.rs`) | 35 | medium: the upload main path |
-| 4 | Memory (`memory/store.rs`) | 9 | low, but failures are silent |
-| 5 | Skills / plugins | 113 | medium: background threads |
-| 6 | Workspace / the rest | 48 | high: touches git and file locks |
-| 7 | Tighten the guard until `UserVolume` = 0 | — | — |
+| Step | Work | Sites | Risk | Status |
+|---|---|---|---|---|
+| 1 | Add the flag, three implementations, the guard | ~10 lines | none | done |
+| 2 | `user_env()` entry point + `Bootstrap` whitelist | ~40 lines | none | done |
+| 3 | Media (`media/store.rs` write path; the read path and `register_sandbox_output_file` were migrated in the same finishing pass) | 35 | medium: the upload main path | done |
+| 4 | Memory (`memory/store.rs`) | 9 | low, but failures are silent | done |
+| 5 | Skills / plugins | 113 | medium: background threads | done (only `skills/shared_link.rs`, 4 sites: `Environment` has no symlink API) |
+| 6 | Workspace / the rest | 48 | high: touches git and file locks | done (only `tools/file/path.rs`, 8 sites, and `workspace_service.rs`, 7 sites — both explicit keeps) |
+| 7 | Tighten the guard until only explicit keeps remain | — | — | done: 14 → 8 rows |
+
+Remaining `UserVolume` rows after the pass (8 rows / 90 sites): `user_data_paths.rs` 41, `storage_migration.rs` 12, `login_hooks.rs` 11, `tools/file/path.rs` 8, `workspace_service.rs` 7, `secret_store.rs` 4, `skills/shared_link.rs` 4, `console_session.rs` 3. The media layer (`media/*`, `webhook_attachment.rs`, `media_generation/save.rs`) and `user_tree.rs` are fully migrated, rows deleted.

@@ -1872,7 +1872,7 @@ mod tests {
         ("agents/computer/", System, "`{app_data}/computer-captures/locate`、`POINTER_LOCATE_DEBUG_DIR`、宿主桌面（screencapture / CGEvent / osascript）", "屏幕采集、合成输入与 osascript 都是宿主桌面能力，不进会话环境", "", 4),
         ("agents/prompt_profile.rs", System, "`POINTER_SYSTEM_PROMPT_FILE` 指定的绝对路径", "提示词覆盖文件由进程环境变量给出，属于启动配置而不是会话内文件", "", 1),
         ("client_env.rs", System, "宿主 OS（`sw_vers` / `/etc/os-release`）", "描述的是宿主，不是会话", "", 4),
-        ("console_session.rs", UserVolume, "运维 / CLI 指定的任意绝对目录（控制台 cwd）", "控制台会话选定的目录由运维在宿主上给出", "目录来自宿主 UI / CLI 参数，改成 env 要先经 `env.map_host_path` 落成会话内路径再判定", 3),
+        ("console_session.rs", UserVolume, "运维 / CLI 指定的任意绝对目录（控制台 cwd）", "**保留项**：控制台会话的目录由运维在宿主 CLI / 控制台上指定，是宿主上的任意绝对目录；会话环境只看得见该用户的 `home` / `data`，答不了「宿主上这个目录在哪」——而且它不属于任何用户卷", "保留项：目录来自宿主 UI / CLI 参数，不是用户文件；要迁得先让控制台会话只接受会话内路径（产品口径变更）", 3),
         ("conversation_snapshot.rs", System, "`{app_data}/token_usage_archives/{conversation_id}_{agent_instance_id}.zip`", "会话快照归档落在应用数据", "", 1),
         ("conversation_store/db.rs", System, "`{app_data}/conversations` 目录", "会话库文件目录", "", 1),
         ("conversation_store/migrate.rs", System, "`{app_data}/conversations/*.json`（+ `.bak` / `.deprecated`）", "旧版 JSON 会话库迁移", "", 11),
@@ -1881,36 +1881,30 @@ mod tests {
         ("license/fingerprint.rs", System, "`/sys/class/dmi/id/product_uuid`、`dmidecode`、`powershell`", "取机器指纹", "", 3),
         ("llm_prompt_dump.rs", System, "`{app_data}/logs/llm_prompts/{conversation_id}`", "提示词调试转储目录", "", 2),
         ("logging.rs", System, "`{app_data}/logs`", "日志目录创建", "", 1),
-        ("login_hooks.rs", UserVolume, "`{app_data}/users/**`（服务端插件目录越界校验 + 用户树 mtime / 权限位）", "登录钩子扫服务端用户树", "越界校验要拿当前用户卷根而不是 `users_root()`；mtime 与权限读取走 `Environment::metadata`", 11),
-        ("media/apply.rs", UserVolume, "媒体产物（`{app_data}/users/{key}/data/...`）", "媒体产物路径判定", "产物路径由 `env.data_root()` 拼，判定走 `Environment::metadata`", 2),
+        ("login_hooks.rs", UserVolume, "`{app_data}/users/**`（服务端插件目录越界校验 + 用户树 mtime / 权限位）", "**保留项**：登录钩子由宿主进程在登录时执行，注入的就是宿主路径；服务端插件目录的越界校验与用户树 mtime / 权限位读取都发生在会话建立之前", "保留项：钩子跑在宿主进程里，此时没有会话环境可取；要迁得先把钩子挪进会话生命周期（产品口径变更）", 11),
         ("media/exec.rs", System, "`host::temp` 下的暂存文件", "local 档位把附件暂存成临时文件再读回（remote 分支已走 env）", "", 4),
         ("media/ffmpeg.rs", System, "`host::install` 旁 / PATH 上的 ffmpeg", "仅 local 档位走宿主 which；headless 已走 env.exec", "", 5),
-        ("media/oss.rs", UserVolume, "宿主文件选择器给出的任意绝对路径", "上传前读 picker 选中的原文件", "picker 路径由宿主 UI 给出，改成 env 要先让选择器返回会话内路径", 2),
-        ("media/store.rs", UserVolume, "`{app_data}/users/{key}/data/attachments/{conv}/{file}`（+ 旧 `{app_data}/conversation-media/{rel}`）", "附件本体落在用户数据卷：`sandbox_attachment_rel` 写 `{app_data}/users/{key}/data/attachments/{conv}`", "上传 / 落盘已改走 Environment（`save_attachment_bytes_in` / `save_attachment_from_path_in`，目录由 `env.data_root()` 给、写入走 `env.write_file`），宿主直连减少 3 处；旧 `conversation-media` 只留读", 32),
-        ("media_generation/save.rs", UserVolume, "会话工作区（用户选定目录）", "生成图片落盘到会话工作区；阶段 3 迁 Environment", "落盘走 `Environment::write`，根由 `env.workspace_root()` 给", 1),
         ("platform/app_access/", System, "宿主桌面（`mdfind` / `open` / `wmctrl` / 开始菜单 / `~/Applications` / `~/.local/share/applications`）", "定位并启动宿主桌面应用", "", 54),
         ("platform_auth.rs", System, "`host::temp` 下的历史归档 zip + `open` / `xdg-open` / `rundll32`", "历史归档 zip 读入上传；打开浏览器走宿主命令", "", 4),
         ("plugins/mod.rs", System, "`{app_data}/server-plugins`", "服务端作用域插件目录扫描（该目录不在任何用户挂载点内）", "", 3),
         ("provider.rs", System, "`POINTER_DUMP_STREAM_BODY` 指定的转储文件", "请求体转储（默认关闭）", "", 1),
         ("scoped_env_slot.rs", System, "子进程环境变量（无路径）", "宏展开里给子进程设置环境变量，不碰文件系统", "", 1),
-        ("secret_store.rs", UserVolume, "`{app_data}/users/{key}/home/.pointer/{STORE_FILE}`", "密钥库文件在用户 Home 状态目录", "改成 `env.home_root()/.pointer` + `Environment::write`；密钥库要能按会话用户构造", 4),
+        ("secret_store.rs", UserVolume, "`{app_data}/users/{key}/home/.pointer/{STORE_FILE}`", "**保留项**：密钥库在用户 Home 的 `.pointer` 状态目录，但容器里的 agent 不需要读它——挂进会话环境等于把密钥库暴露给容器，是扩大攻击面而不是收口；写入方是宿主进程", "保留项：迁到 `env.home_root()` 的前提是 `Environment` 的可见范围不含 `.pointer/{STORE_FILE}`；这层隔离补上之前不动", 4),
         ("server_config.rs", System, "`POINTER_SERVER_CONFIG` → 可执行文件旁 → cwd → `{app_data}/pointer-server.toml`", "服务器配置文件读写", "", 7),
         ("server_workspace.rs", System, "`{app_data}/{login_user}`", "服务端作用域工作区，不属于用户卷", "", 3),
         ("session_sandbox.rs", System, "`{app_data}/session-sandboxes`", "沙箱根目录", "", 5),
         ("shell_env.rs", System, "`/etc/shells` + `which`", "探测宿主 shell", "", 3),
         ("skills/org_sync.rs", System, "`{app_data}/org-skills`、`{app_data}/org-plugins`、`{app_data}/user-skills-dist`（共享下发缓存）", "企业包缓存在应用数据目录，所有用户共用，不在任何用户卷内；模块内已无 `std::fs` 直连（处数 0），只剩 `cache_io()` 这一处 `host_env()`，见 `HOST_ENV_CALLERS`。用户树（`{home}/.pointer/skills|plugins/...`）的读写全部走调用方传入的 `&dyn Environment`", "", 0),
-        ("skills/shared_link.rs", UserVolume, "`~/.pointer/skills` 下的共享桶符号链接", "共享桶符号链接：建目录 / 改名 / 删除已走 `process_io()`，仅剩符号链接探测与创建", "`Environment` 还没有 symlink / read_link / symlink_metadata API（`metadata` / `canonicalize` 会跟出软链，`is_symlink` 恒 false），补 API 后再迁剩下的 4 处", 4),
+        ("skills/shared_link.rs", UserVolume, "`~/.pointer/skills` 下的共享桶符号链接", "**保留项**：共享桶的符号链接探测与创建；`Environment` 还没有 symlink / read_link / symlink_metadata API（`metadata` / `canonicalize` 会跟出软链，`is_symlink` 恒 false）。建目录 / 改名 / 删除已走 `process_io()`", "保留项：补 symlink API 后再迁剩下的 4 处；补之前只能用宿主调用", 4),
         ("storage.rs", System, "`{app_data}`（+ 每用户标记 `{app_data}/users/{key}/home/.pointer/legacy_settings_migration.done`、旧版 `~/.pointer`）", "应用数据目录的推导与创建——`host::app_data()` 的实现来源；每用户旧数据迁移标记也落在这里", "", 57),
-        ("storage_migration.rs", UserVolume, "`{app_data}/users/{key}/home|data`（源是旧 `{app_data}`）", "应用数据目录迁移：把旧 `{app_data}` 摊到用户卷", "迁移本身就是在写用户卷：目标根要由 `env.home_root()` / `env.data_root()` 给，落盘走 `Environment`", 12),
+        ("storage_migration.rs", UserVolume, "`{app_data}/users/{key}/home|data`（源是旧 `{app_data}`）", "**保留项**：一次性布局迁移，跑在部署期（应用启动），那时还没有任何会话；迁移的对象本身就是用户卷", "保留项：没有会话就没有 env；要迁得先给部署期一个显式的 `Bootstrap` 环境（设计 §11.4）", 12),
         ("task_board/persistence/sqlite.rs", System, "`{app_data}/task_boards`", "任务看板库目录", "", 1),
         ("token_usage_store.rs", System, "`{app_data}/token_usage.db`、`{app_data}/token_usage_archives`", "用量统计库", "", 6),
         ("tools/file/path.rs", UserVolume, "`~`（宿主主目录兜底）、宿主主目录、`{config}`、`{cache}`、`~/Desktop|Documents|Downloads`", "**保留项**：`~` 与六个宿主标准目录是**宿主概念**——用户的真实主目录 / 桌面 / 文档 / 下载，只有宿主知道它们在哪；工作区相对路径与工作区根的规范化已经全部问 `ctx.io()`（`env_canonicalize` / `env_exists` / `env_is_dir`）", "要迁的话得先让 `Environment` 能回答「宿主标准目录在哪」（`dirs::*` 只能留在 `host::`），或者干脆不再把宿主标准目录列进可写根；工作区相对路径不再走宿主", 8),
         ("tools/terminal_askpass.rs", System, "`host::temp` 下的口令桥接文件", "口令桥接仍在文件里，用户会话入口已拒绝", "", 1),
         ("ui_locale.rs", System, "宿主界面语言（`defaults`）", "读宿主语言", "", 1),
         ("unix_locale.rs", System, "宿主区域设置（`locale` / `defaults`）", "探测宿主区域设置", "", 2),
-        ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}`（`home` / `data` / `attachments/{conv}` / `memories`）", "用户数据树的推导、建目录与跨用户拷贝", "这是用户卷的**定义处**：迁移要先把 `users_root()` 换成会话 env 的根，再让所有 `*_host` 推导走 `Environment`", 41),
-        ("user_tree.rs", UserVolume, "`{app_data}/users/{key}`", "用户树边界校验", "边界校验要拿会话 env 的 `home_root()` / `data_root()`，不能靠宿主 canonicalize", 5),
-        ("webhook_attachment.rs", UserVolume, "附件本体（`{app_data}/users/{key}/data/attachments/{conv}/{file}`）", "webhook 入站附件本体", "存在性判定走 `Environment::metadata`", 1),
+        ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}`（`home` / `data` / `attachments/{conv}` / `memories`）", "**保留项**：用户卷路径的**定义处**——`users_root()` / `home` / `data` 的推导、建目录与跨用户拷贝是挂载表的输入，`env.home_root()` / `data_root()` 也由它给；消费方一律从环境取根，定义本身留在这里", "保留项：定义处不迁；迁的是消费方——本轮媒体尾巴（`media/*`、`webhook_attachment`、`media_generation/save`）与 `user_tree` 已全部改走环境", 41),
         ("workspace_service.rs", UserVolume, "宿主主目录下的工作区根（本地档位的目录选择器：列目录 / 建目录 / 选择校验）", "**保留项**：本地档位的目录选择器浏览的就是宿主文件系统（用户主目录、任意项目目录），会话环境只看得见该用户的 `home` / `data`，答不了「宿主上有哪些目录」；沙箱档位已全程走 `env`。这一层也不许构造整机环境（`session_layers_do_not_open_the_host_environment` 守着），所以本地分支的宿主访问只能留在这里并写明理由", "本地档位要改成 env 回答，前提是选择器只列会话环境可见的根（产品口径变更）；`dirs::home_dir()` 仍只留在 `host::`", 7),
     ];
 
@@ -2382,9 +2376,21 @@ mod tests {
         // `tools/terminal.rs`，23 → 14。
         // 留两条明确保留项：`tools/file/path.rs`（`~` 与宿主标准目录是宿主概念）13 → 8、
         // `workspace_service.rs`（本地档位目录选择器浏览宿主文件系统，且该模块不许构造整机环境）7。
+        //
+        // 阶段 3 步 7（收尾）：媒体尾巴与用户树迁完删行——`media/store.rs`（用户卷编码的
+        // 读路径改成拿 `user_volume_env` 的 `home_root()` / `data_root()`，宿主口径的
+        // `{app_data}` / 沙箱产物 / 选择器路径走 `process_io()`，`register_sandbox_output_file`
+        // 改用 `reserve_attachment_file_in` + `write_file`）、`media/apply.rs`、`media/oss.rs`
+        // （`run_blocking` + `process_io`）、`media_generation/save.rs`、`webhook_attachment.rs`、
+        // `user_tree.rs`（边界校验的根与判定都问用户卷环境），14 → 8。
+        // 剩下的 8 条全是**明确保留项**：用户卷定义处（`user_data_paths.rs`）、部署期迁移
+        // （`storage_migration.rs`）、宿主进程 / 运维目录（`login_hooks.rs`、`console_session.rs`）、
+        // 刻意不进容器的密钥库（`secret_store.rs`）、`Environment` 缺 symlink API
+        // （`skills/shared_link.rs`）、宿主概念（`tools/file/path.rs`）、本地档位目录选择器
+        // （`workspace_service.rs`）。目标不再是 0：这 8 条按理由长期留在宿主。
         assert_eq!(
             user_volume_host_access_count(),
-            14,
+            8,
             "用户卷（UserVolume）宿主直连的条目数变了：新增请先确认写的是用户文件，\
              并把迁移说明写进 HOST_ACCESS_EXEMPTIONS；迁移走请删行。"
         );

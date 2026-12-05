@@ -4,6 +4,21 @@
 //! Script generation is **pure** and unit-tested; the transport is a trait so
 //! the HTTP client can be added without touching the action mapping.
 //!
+//! # Status: reserved for OSWorld evaluation — not wired up
+//!
+//! This module is **prepared, not connected**. It exists so the action mapping
+//! can be checked against OSWorld without a VM, but nothing in the product
+//! selects it yet:
+//!
+//! - the only `RemoteTransport` implementation in the tree is the test double
+//!   `RecordingTransport` (below); there is no HTTP client;
+//! - `RemoteControl::new` has no production call site;
+//! - `control_for_conversation` returns either `SandboxControl` or
+//!   `LocalControl` — it never returns `RemoteControl`.
+//!
+//! Do not assume remote control is available, and do not treat remote-only
+//! symptoms as production bugs, until a transport is actually wired in.
+//!
 //! # Deviations from OSWorld `execute_action` (verify before evaluation)
 //!
 //! | action | OSWorld | here | why |
@@ -20,6 +35,10 @@ use super::ComputerControl;
 use crate::agents::computer::input::actions::MouseButton;
 
 /// Executes generated scripts and answers observation calls on the remote host.
+///
+/// **No production implementation.** The only implementor in the tree is the
+/// test double `RecordingTransport`; the HTTP client for an OSWorld VM was
+/// never written. This trait only describes the shape such a client would have.
 pub trait RemoteTransport: Send + Sync {
     /// Run one pyautogui script on the VM.
     fn execute(&self, script: &str) -> Result<()>;
@@ -32,6 +51,10 @@ pub trait RemoteTransport: Send + Sync {
 }
 
 /// Remote implementation of [`ComputerControl`].
+///
+/// Reserved for OSWorld evaluation: reachable only by constructing it directly,
+/// as the tests in this module do. No production code path builds one — see the
+/// module docs above.
 pub struct RemoteControl {
     transport: Box<dyn RemoteTransport>,
 }

@@ -27,7 +27,7 @@ ScreenSpot-Pro ab100 上达到 **79.0%**（均值 31.4s），走的是另一条�
 | 项 | 内容 |
 |---|---|
 | 动作语义 | 严格对齐 OSWorld `computer_13`（13 个动作 + 3 个终止信号） |
-| 抽象 | `ComputerControl` trait，`LocalControl` / `RemoteControl` 两个实现 |
+| 抽象 | `ComputerControl` trait，`LocalControl` / `RemoteControl` 两个实现（后者为 OSWorld 预留，见 §5） |
 | 删除 | 外部标注服务、全部 `_index` 工具、`reference_anchors` |
 | 保留 | 所有非 13 的既有能力（剪贴板、应用管理、元素绑定输入、区间选择等） |
 | 接入 | B5 定位逻辑 |
@@ -56,13 +56,18 @@ ScreenSpot-Pro ab100 上达到 **79.0%**（均值 31.4s），走的是另一条�
 ┌──────────────────────▼───────────────────────────────┐
 │ L1  执行      ComputerControl（13 动作）                │
 │              ├ LocalControl  (enigo + xcap)           │
-│              └ RemoteControl (HTTP → OSWorld VM)      │
+│              └ RemoteControl (HTTP → OSWorld VM)*     │
 └──────────────────────┬───────────────────────────────┘
                        │
 ┌──────────────────────▼───────────────────────────────┐
 │ L0  观测      screenshot() / screen_size()             │
 └──────────────────────────────────────────────────────┘
 ```
+
+> `*` `RemoteControl` 是**预留实现**：为 OSWorld 评测准备。仓库里没有生产
+> `RemoteTransport` 实现（唯一的实现是测试替身 `RecordingTransport`），
+> `RemoteControl::new` 没有生产调用点，`control_for_conversation` 只会返回
+> `SandboxControl` 或 `LocalControl`。接入前不要假设它可用。
 
 **关键判断：13 个动作全部是「怎么动」，没有一个是「往哪动」。**
 B5 属于 L2 定位层，**不是第 14 个动作**，不应塞进 `ComputerControl`。
@@ -163,7 +168,13 @@ pub enum MouseButton { Left, Middle, Right }
 | 实现 | 底层 | 用途 |
 |---|---|---|
 | `LocalControl` | `enigo`（输入）+ `xcap`（截屏） | 本机操控 |
-| `RemoteControl` | HTTP → OSWorld VM `/execute`、`/screenshot`、`/screen_size` | 评测 |
+| `RemoteControl` | HTTP → OSWorld VM `/execute`、`/screenshot`、`/screen_size` | **预留**，仅 OSWorld 评测 |
+
+> **`RemoteControl` 是预留实现，没有生产接入。** 全仓没有生产 `RemoteTransport`
+> （唯一的实现是 `remote.rs` 里的测试替身 `RecordingTransport`），`RemoteControl::new`
+> 也没有生产调用点，`control_for_conversation` 只会选 `SandboxControl` 或
+> `LocalControl`。下面这一节描述的是**已写好并有单测覆盖的脚本生成**，不是线上
+> 已经接通的远程执行；接入前不要假设它可用。
 
 `RemoteControl` 把每个方法编译成一句 pyautogui 字符串，与 OSWorld 源码逐字对齐：
 
@@ -498,7 +509,8 @@ OSWorld 远程路径天然不需要这一步——`RemoteControl` 直接发 pyau
 远程执行时本来就没有对应实现。
 
 **当前收益**：切到 `RemoteControl` 只需改 `ComputerState::new` 里的一行构造，
-12 个动作自动跟随。
+12 个动作自动跟随。注意这只是**潜在**收益：`RemoteControl` 目前是预留实现，
+没有生产 `RemoteTransport`，真要切过去还得先补传输层（见 §5）。
 
 ### 8.2 `MOUSE_DOWN` 后进程崩溃会导致按键卡住
 

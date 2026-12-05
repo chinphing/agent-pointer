@@ -183,13 +183,55 @@ mod tests {
         assert!(err.to_string().contains("goal"), "旧字段名也要出现在报错里");
     }
 
+    /// 容器档位（不需要 docker）：`use_screen` 立即返回，不枚举宿主显示器、
+    /// 不触达宿主平台层。
+    #[test]
+    fn container_use_screen_never_touches_host_layer() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let cid = "conv-container-use-screen";
+        crate::agents::computer::tools::test_env::ContainerTestEnv::bind(cid);
+        super::super::tool_app_access::host_platform_probes::reset();
+
+        let reply = UseScreenTool::new()
+            .execute(&json!({
+                "goal": "切到主屏",
+                "display": "3",
+                "_conversation_id": cid,
+            }))
+            .expect("容器档位 use_screen 必须返回");
+
+        assert_eq!(
+            super::super::tool_app_access::host_platform_probes::count(),
+            0,
+            "容器档位 use_screen 落到了宿主平台层"
+        );
+        assert!(reply.contains("container:desktop"), "回复里没有容器屏：{reply}");
+        assert!(!reply.contains("Displays:"), "不该列宿主显示器：{reply}");
+        assert!(
+            !reply.contains("No display with id"),
+            "容器里没有可切的屏，不该按宿主编号报错：{reply}"
+        );
+        crate::env::session_env::release(cid);
+    }
+
+    /// 容器档位的换屏解析结果恒为 `None`：采集编号由 `capture_screen` 固定，
+    /// 没有「切到某块宿主屏」这回事。
+    #[test]
+    fn container_display_id_resolves_to_nothing() {
+        let args = json!({ "goal": "看 Chrome", "display": "3" });
+        assert_eq!(
+            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args, true),
+            None
+        );
+    }
+
     /// 换屏直接用 `launch_app` 报回来的编号，**不重新找应用**：
     /// 解析结果就是传入的那个 id，与前台应用无关。
     #[test]
     fn monitor_id_is_taken_verbatim() {
         let args = json!({ "goal": "看 Chrome", "display": "3" });
         assert_eq!(
-            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args),
+            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args, false),
             Some("3".to_string())
         );
     }
@@ -199,7 +241,7 @@ mod tests {
     fn monitor_id_is_trimmed() {
         let args = json!({ "goal": "看 Chrome", "display": " 3 " });
         assert_eq!(
-            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args),
+            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args, false),
             Some("3".to_string())
         );
     }
@@ -210,7 +252,7 @@ mod tests {
     fn numeric_display_id_is_accepted() {
         let args = json!({ "goal": "看 Chrome", "display": 3 });
         assert_eq!(
-            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args),
+            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args, false),
             Some("3".to_string())
         );
     }
@@ -263,7 +305,7 @@ mod tests {
     fn missing_monitor_resolves_to_nothing() {
         let args = json!({ "goal": "看 Chrome" });
         assert_eq!(
-            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args),
+            super::super::tool_app_access::resolve_monitor_for_tool("use_screen", &args, false),
             None
         );
     }

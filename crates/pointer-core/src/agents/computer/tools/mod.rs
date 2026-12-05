@@ -5,6 +5,8 @@
 mod app_access_container;
 pub mod args_util;
 pub mod method_route;
+#[cfg(test)]
+pub(crate) mod test_env;
 pub(crate) mod tool_app_access;
 mod tool_clipboard;
 mod tool_hotkey;
@@ -30,12 +32,34 @@ use std::sync::Arc;
 use tool_input::InputTool;
 
 /// Run synthetic input on the platform main thread when required.
-fn run_synthetic_computer_tool<R, F>(f: F) -> R
+///
+/// **只有宿主桌面需要这一跳**：`enigo` 走 Carbon Text Input Source，必须在 AppKit
+/// 主线程上跑。容器 / 远程沙箱的键鼠是 `SandboxControl`，走 `env.exec`（`xdotool`），
+/// 从任意线程都行——而服务端进程没有 AppKit 主循环，`exec_sync` 永远不返回，
+/// 容器档位在这里跳一下就整个回合卡死。
+fn run_desktop_tool<R, F>(conversation_id: &str, f: F) -> R
 where
     F: FnOnce() -> R + Send,
     R: Send,
 {
+    let desktop_from_env =
+        crate::agents::computer::control::sandbox_env_for(conversation_id).is_some();
+    if !desktop_tool_needs_main_thread_hop(desktop_from_env) {
+        return f();
+    }
+    // 宿主桌面前先过准入：headless 等沙箱档位在这里就该被拒。
+    // 先跳主线程再判的话，连"拒绝"都要先卡在 AppKit 上（服务端进程没有主循环）。
+    // 拒绝时照常执行闭包，让 `control_for_conversation` 给出真正的那条错误。
+    if crate::env::ensure_host_execution_allowed(conversation_id, "键鼠桌面操作").is_err() {
+        return f();
+    }
     run_synthetic_input(f)
+}
+
+/// `run_desktop_tool` 的判据本体，单独拎出来便于用例断言：
+/// 桌面由执行环境提供时，**不需要**主线程跳转。
+fn desktop_tool_needs_main_thread_hop(desktop_from_env: bool) -> bool {
+    !desktop_from_env
 }
 
 /// Extract the authoritative `_conversation_id` from tool arguments injected by `chat_service`.
@@ -192,7 +216,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                         &ms.control,
                         &cid,
                     )?;
-                    run_synthetic_computer_tool(move || tool_mouse::scroll_current(&control, &args))
+                    run_desktop_tool(&cid, move || tool_mouse::scroll_current(&control, &args))
                 }
             });
 
@@ -225,10 +249,12 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                 Arc::new(move |ctx, args| {
                     let hotkey_state = hotkey_state.clone();
                     let cid = ctx.conversation_id().to_string();
-                    run_synthetic_input(move || {
+                    // 闭包里要用会话 id 选控制后端；外层那份留给「要不要跳主线程」。
+                    let tool_cid = cid.clone();
+                    run_desktop_tool(&cid, move || {
                         let control = crate::agents::computer::control::control_for_conversation(
                             &hotkey_state.control,
-                            &cid,
+                            &tool_cid,
                         )?;
                         let tool = tool_hotkey::HotkeyTool::new(control);
                         tool.execute("hotkey", &args)
@@ -287,7 +313,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                             &cid,
                         )?;
                         let tool = InputTool::new(control, vision);
-                        run_synthetic_computer_tool(move || tool.execute_with(backend, &args))
+                        run_desktop_tool(&cid, move || tool.execute_with(backend, &args))
                     }
                 }
             });
@@ -325,7 +351,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                     crate::agents::computer::control::control_for_conversation(&st.control, &cid)?;
                 let tool = tool_keyboard::KeyboardTool::new(control);
                 let method = method.clone();
-                run_synthetic_computer_tool(move || tool.execute(&method, &args))
+                run_desktop_tool(&cid, move || tool.execute(&method, &args))
             });
 
             let schema = keyboard_schemas
@@ -808,5 +834,102 @@ mod tests {
             );
             assert_eq!(params["required"], serde_json::json!(["action"]));
         }
+    }
+
+    /// 主线程跳转只给宿主桌面：容器 / 远程沙箱的键鼠走 `env.exec`，从任意线程都行。
+    ///
+    /// 反过来判断（容器也跳）就是真机卡死的原因：服务端进程没有 AppKit 主循环，
+    /// `dispatch::exec_sync` 永远不返回，工具不返回、回合永久挂住。
+    #[test]
+    fn container_desktop_tool_skips_main_thread_hop() {
+        assert!(
+            !desktop_tool_needs_main_thread_hop(true),
+            "容器档位不该跳 AppKit 主线程"
+        );
+        assert!(
+            desktop_tool_needs_main_thread_hop(false),
+            "宿主桌面的 enigo 必须在主线程上跑"
+        );
+    }
+
+    /// 架构守卫：`tools/` 的生产代码里，宿主平台层只允许出现在「已经按环境分支过」
+    /// 的出口里。
+    ///
+    /// 容器档位一旦直接调到这里，轻则读到宿主的东西（列的是 Mac 装了什么、点的是
+    /// Mac 的屏），重则同步 hop 到 AppKit 主线程后永远不返回。真机复现过一次
+    /// （`launch_app` 成功后卡死），这里把它锁死。
+    #[test]
+    fn host_platform_calls_stay_behind_the_env_branch() {
+        // 符号 → 唯一允许出现的函数（出口本身负责判「桌面是不是执行环境提供的」）。
+        const RULES: &[(&str, &[&str])] = &[
+            ("run_synthetic_input", &["run_desktop_tool"]),
+            (
+                "platform::app_access::monitor_id_for_launched_app",
+                &["host_monitor_for_launched_app"],
+            ),
+            (
+                "platform::app_access::monitor_id_for_frontmost_app",
+                &["host_monitor_for_frontmost_app"],
+            ),
+        ];
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("agents")
+            .join("computer")
+            .join("tools");
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&root)
+            .expect("tools 目录必须存在")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "rs"))
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "守卫不许空转：一个文件都没扫到");
+
+        let mut problems: Vec<String> = Vec::new();
+        for file in &files {
+            let text = std::fs::read_to_string(file).expect("读源码");
+            let name = file.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let mut current_fn = String::new();
+            for (idx, line) in text.lines().enumerate() {
+                let trimmed = line.trim();
+                // 只看生产代码：测试可以随便造宿主调用。
+                if trimmed.starts_with("#[cfg(test)]") {
+                    break;
+                }
+                // 注释与 `use` 行不是调用点。
+                if trimmed.starts_with("//") || trimmed.starts_with("use ") {
+                    continue;
+                }
+                if let Some(rest) = trimmed.split("fn ").nth(1) {
+                    let ident: String = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if !ident.is_empty() {
+                        current_fn = ident;
+                    }
+                }
+                for (symbol, allowed) in RULES {
+                    if !line.contains(symbol) {
+                        continue;
+                    }
+                    if !allowed.contains(&current_fn.as_str()) {
+                        problems.push(format!(
+                            "{name}:{} 在 `{current_fn}` 里调了 {symbol}：容器档位会因此落到\
+                             宿主平台层（AppKit 同步 hop 会挂住回合）。只能从已按环境分支过的\
+                             出口调用：{allowed:?}",
+                            idx + 1
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "宿主平台层调用点门禁不通过：\n{}",
+            problems.join("\n")
+        );
     }
 }

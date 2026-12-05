@@ -25,8 +25,20 @@ fn require_desktop(env: &dyn Environment) -> Result<()> {
 
 /// 桌面由执行环境提供时必须落到那里：宿主的 app_access 读的是 Mac 装了哪些
 /// 应用，在那里 launch 会打开宿主的同名程序，窗口根本不在沙箱桌面上。
+///
+/// 判据是环境能力（`kind != Local && desktop`），不是宿主 OS —— 见
+/// [`crate::agents::computer::control::env_provides_desktop`]。
 fn sandbox_env(env: &Arc<dyn Environment>) -> Option<Arc<dyn Environment>> {
-    env.capabilities().desktop.then(|| env.clone())
+    crate::agents::computer::control::env_provides_desktop(env.as_ref()).then(|| env.clone())
+}
+
+/// 清单文案按**执行环境**的 OS 选，不是宿主：容器里的 Linux 应用不该按 macOS 的
+/// 格式（bundle id）渲染，宿主是 macOS 时 `cfg!(target_os = "macos")` 会正好搞反。
+fn guest_os_lower(env: &dyn Environment) -> String {
+    match env.guest_os() {
+        Some(os) => os.to_ascii_lowercase(),
+        None => std::env::consts::OS.to_ascii_lowercase(),
+    }
 }
 
 fn ensure_desktop(desktop: bool, kind: crate::env::EnvKind) -> Result<()> {
@@ -61,12 +73,13 @@ impl AppAccessTool {
         info!("list_apps: count={} include_all={include_all}", apps.len());
 
         let goal = args["goal"].as_str().unwrap_or("").trim();
-        let macos = cfg!(target_os = "macos");
+        let os = guest_os_lower(env.as_ref());
+        let macos = os.contains("mac") || os.contains("darwin");
         let body = render_list(&apps, macos);
         let body = if body.trim().is_empty() {
-            if cfg!(windows) {
+            if os.contains("win") {
                 "No running top-level apps are visible to this Windows runtime.".to_string()
-            } else if cfg!(target_os = "linux") {
+            } else if os.contains("linux") {
                 "No running top-level apps are visible to this Linux runtime.".to_string()
             } else {
                 "No apps matched the Codex app catalog.".to_string()
@@ -106,8 +119,9 @@ impl AppAccessTool {
         };
         options.validate().map_err(anyhow::Error::msg)?;
 
-        let result = match sandbox_env(env) {
-            Some(env) => super::app_access_container::launch(&env, app, options)?,
+        let desktop_from_env = sandbox_env(env);
+        let result = match &desktop_from_env {
+            Some(sandbox) => super::app_access_container::launch(sandbox, app, options)?,
             None => {
                 require_desktop(env.as_ref())?;
                 app_access::launch_app(app, options)?
@@ -117,7 +131,12 @@ impl AppAccessTool {
             "launch_app: app={app} action={} success={}",
             result.action, result.success
         );
-        Ok(format_launch_reply(args, &result, &self.verify))
+        Ok(format_launch_reply(
+            args,
+            &result,
+            &self.verify,
+            desktop_from_env.is_some(),
+        ))
     }
 }
 
@@ -131,13 +150,18 @@ fn format_launch_reply(
     args: &Value,
     result: &AppOpenResult,
     verify: &VerifyHintGenerator,
+    desktop_from_env: bool,
 ) -> String {
     let app = args["app"].as_str().unwrap_or("").trim();
     let display_app = result.app_name.as_deref().unwrap_or(app);
     let status = if result.success { "OK" } else { "FAILED" };
     // 告诉模型它在哪块屏：双屏下「看不见刚打开的应用」多半就是采集在另一块屏。
     // 只报编号：`use_screen` 收的就是编号，尺寸对定位没有任何用处。
-    let screen = monitor_id_for_launched_app(args)
+    //
+    // 容器 / 远程沙箱只有一块虚拟屏，编号由采集侧固定（`container:desktop`），
+    // 这里**不问宿主**：`monitor_id_for_launched_app` 走 NSWorkspace + CGDisplayBounds，
+    // 是同步 hop 到 AppKit 主线程，服务端进程没有主循环，整个回合会卡死在那里。
+    let screen = monitor_id_for_launched_app(args, desktop_from_env)
         .map(|id| format!(" It is on display {id}."))
         .unwrap_or_default();
     format!(
@@ -199,15 +223,27 @@ pub fn app_access_host_pass_summary(tool_name: &str, text: &str) -> String {
 
 /// 这次工具调用该把采集切到哪块屏 —— `use_screen` 与「自动跟随」共用一套解析，
 /// 免得同一个判断在两个地方各写一遍、日后漂移。
-pub fn resolve_monitor_for_tool(tool_id: &str, args: &Value) -> Option<String> {
+///
+/// `desktop_from_env` 为真表示桌面由执行环境提供（容器 / 远程沙箱）：只有一块
+/// 虚拟屏，采集编号由 `capture_screen` 固定成 `container:desktop`，**没有**可切的
+/// 目标，也**不许**去问宿主——宿主那套 `NSWorkspace` / `CGDisplayBounds` 是同步 hop
+/// 到 AppKit 主线程，服务端进程没有主循环，调用即永久阻塞。
+pub fn resolve_monitor_for_tool(
+    tool_id: &str,
+    args: &Value,
+    desktop_from_env: bool,
+) -> Option<String> {
+    if desktop_from_env {
+        return None;
+    }
     match tool_id {
         // 显式换屏：模型传回 `launch_app` / `[CUR_SCREEN]` 里看到的编号。
         // 参数名是 `display`（模型可见层），内部字段仍叫 monitor id；
         // 值可能是字符串 `"3"` 或数字 `3`，两种都收。
         "use_screen" => super::args_util::display_id_from_args(args.get("display"))
             .map(|id| canonical_monitor_id(&id)),
-        "launch_app" => monitor_id_for_launched_app(args),
-        _ => crate::platform::app_access::monitor_id_for_frontmost_app(),
+        "launch_app" => monitor_id_for_launched_app(args, desktop_from_env),
+        _ => host_monitor_for_frontmost_app(),
     }
 }
 
@@ -216,13 +252,56 @@ fn canonical_monitor_id(raw: &str) -> String {
     raw.trim().to_string()
 }
 
-pub fn monitor_id_for_launched_app(args: &Value) -> Option<String> {
+pub fn monitor_id_for_launched_app(args: &Value, desktop_from_env: bool) -> Option<String> {
+    if desktop_from_env {
+        return None;
+    }
     let app = args
         .get("app")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
+    host_monitor_for_launched_app(app)
+}
+
+/// 宿主平台层的唯一入口（`launch_app` 目标窗口所在显示器）。
+///
+/// 单独包一层是为了让守卫用例能数到「有没有人从这里走出去」：容器档位的任何
+/// 工具入口都不许调它（见 `host_platform_probes`）。
+fn host_monitor_for_launched_app(app: &str) -> Option<String> {
+    host_platform_probes::record();
     crate::platform::app_access::monitor_id_for_launched_app(app)
+}
+
+/// 宿主平台层的唯一入口（前台应用所在显示器）。
+fn host_monitor_for_frontmost_app() -> Option<String> {
+    host_platform_probes::record();
+    crate::platform::app_access::monitor_id_for_frontmost_app()
+}
+
+/// 宿主平台层探针：守卫用例据此断言「容器档位的工具入口一次都没走出去」。
+///
+/// 用计数而不是 panic：宿主侧这些调用在 `cfg(test)` 下会直接在测试线程上跑
+/// AppKit（`run_synthetic_input` 在测试里是直通），本身就可能 abort，报错信息
+/// 还不如计数清楚。
+pub(crate) mod host_platform_probes {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn record() {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset() {
+        CALLS.store(0, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count() -> usize {
+        CALLS.load(Ordering::SeqCst)
+    }
 }
 
 #[cfg(test)]
@@ -245,5 +324,129 @@ mod tests {
             parse_app_access_host_outcome("launch_app", text),
             Some(AppAccessHostOutcome::Fail)
         );
+    }
+
+    // ── 容器档位守卫 ──────────────────────────────────────────────────────
+    //
+    // 真机复现的卡死：容器档位 `launch_app` 成功后 `format_launch_reply` 去问宿主
+    // 「应用在哪块屏」，`monitor_id_for_launched_app` 同步 hop 到 AppKit 主线程；
+    // 服务端进程没有主循环，`exec_sync` 永远不返回 —— 工具不返回，回合永久挂住。
+    // 下面这些用例锁住「容器档位一次都不许走到宿主平台层」。
+
+    fn launch_result() -> AppOpenResult {
+        AppOpenResult {
+            success: true,
+            action: "launched".to_string(),
+            message: "已在容器桌面启动 Chromium".to_string(),
+            app_name: Some("Chromium".to_string()),
+        }
+    }
+
+    /// 容器档位的启动回复不报显示器，也不碰宿主平台层。
+    #[test]
+    fn container_launch_reply_never_touches_host_monitor_layer() {
+        host_platform_probes::reset();
+        let reply = format_launch_reply(
+            &serde_json::json!({ "goal": "打开浏览器", "app": "Chromium" }),
+            &launch_result(),
+            &VerifyHintGenerator::new(),
+            true,
+        );
+        assert_eq!(
+            host_platform_probes::count(),
+            0,
+            "容器档位问了宿主显示器：这正是卡死点"
+        );
+        assert!(
+            !reply.contains("It is on display"),
+            "容器只有一块虚拟屏，不该报宿主显示器编号: {reply}"
+        );
+        assert!(reply.contains("OK"), "回复本身要正常: {reply}");
+    }
+
+    /// 自动跟随换屏（`launch_app` 分支）在容器档位解析成「没有可切的屏」。
+    #[test]
+    fn container_resolve_monitor_for_launched_app_is_none() {
+        host_platform_probes::reset();
+        let id = resolve_monitor_for_tool(
+            "launch_app",
+            &serde_json::json!({ "app": "Chromium" }),
+            true,
+        );
+        assert_eq!(id, None);
+        assert_eq!(host_platform_probes::count(), 0);
+    }
+
+    /// 其余工具走的「前台应用所在屏」分支同样不许落到宿主。
+    #[test]
+    fn container_resolve_monitor_for_other_tools_is_none() {
+        host_platform_probes::reset();
+        for tool in ["mouse_click_at", "keyboard_type", "hotkey", "wait"] {
+            assert_eq!(
+                resolve_monitor_for_tool(tool, &serde_json::json!({}), true),
+                None,
+                "{tool} 在容器档位不该解析显示器"
+            );
+        }
+        assert_eq!(host_platform_probes::count(), 0);
+    }
+
+    /// 入口级验证：容器档位的 `launch_app` 立即返回，且不触达宿主平台层。
+    #[test]
+    fn container_launch_app_entry_returns_without_host_layer() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let cid = "conv-container-launch-app";
+        crate::agents::computer::tools::test_env::ContainerTestEnv::bind(cid);
+        host_platform_probes::reset();
+
+        let reply = AppAccessTool::new()
+            .execute_launch_app(
+                &crate::env::session_env::env_for_conversation(cid).expect("容器环境"),
+                &serde_json::json!({
+                    "goal": "打开浏览器",
+                    "app": "chromium",
+                    "_conversation_id": cid,
+                }),
+            )
+            .expect("容器档位 launch_app 必须返回");
+
+        assert_eq!(
+            host_platform_probes::count(),
+            0,
+            "容器档位 launch_app 落到了宿主平台层"
+        );
+        assert!(!reply.contains("It is on display"), "{reply}");
+        assert!(reply.contains("Chromium"), "回复里要有启动的应用名: {reply}");
+        crate::env::session_env::release(cid);
+    }
+
+    /// 入口级验证：容器档位的 `list_apps` 列的是容器清单，按容器 OS（Linux）渲染。
+    #[test]
+    fn container_list_apps_reads_container_catalog() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let cid = "conv-container-list-apps";
+        crate::agents::computer::tools::test_env::ContainerTestEnv::bind(cid);
+        host_platform_probes::reset();
+
+        let reply = AppAccessTool::new()
+            .execute_list_apps(
+                &crate::env::session_env::env_for_conversation(cid).expect("容器环境"),
+                &serde_json::json!({ "goal": "看看有什么应用", "_conversation_id": cid }),
+            )
+            .expect("容器档位 list_apps 必须返回");
+
+        assert_eq!(host_platform_probes::count(), 0);
+        assert!(reply.contains("Chromium"), "{reply}");
+        assert!(reply.contains("XTerm"), "{reply}");
+        // 容器是 Linux 桌面：清单按 `Name -- id` 渲染，不是 macOS 的 `Name — bundle.id`。
+        assert!(
+            reply.contains("Chromium -- chromium"),
+            "容器清单要按 Linux 格式渲染: {reply}"
+        );
+        assert!(
+            !reply.contains("Chromium — "),
+            "容器清单不该按 macOS 的 bundle id 格式渲染: {reply}"
+        );
+        crate::env::session_env::release(cid);
     }
 }

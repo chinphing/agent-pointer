@@ -64,13 +64,21 @@ pub fn sandbox_env_for(
     conversation_id: &str,
 ) -> Option<std::sync::Arc<dyn crate::env::Environment>> {
     let env = crate::env::session_env::env_for_conversation(conversation_id)?;
-    // local 档位是**宿主**桌面，不是"环境提供的桌面"：
-    // `Capabilities::local().desktop` 表示"这台机器有桌面"，把它当成沙箱桌面会让
-    // 鼠标键盘工具去宿主上跑 `xdotool`。宿主控制走调用方传的 fallback（LocalControl）。
-    if env.kind() == crate::env::EnvKind::Local {
-        return None;
-    }
-    env.capabilities().desktop.then_some(env)
+    env_provides_desktop(env.as_ref()).then_some(env)
+}
+
+/// 这次调用的桌面是不是由**执行环境自己**提供（容器 / 远程沙箱）。
+///
+/// local 档位是**宿主**桌面，不是"环境提供的桌面"：
+/// `Capabilities::local().desktop` 表示"这台机器有桌面"，把它当成沙箱桌面会让
+/// 鼠标键盘工具去宿主上跑 `xdotool`，应用清单也会去读容器的 `.desktop`。
+/// 宿主桌面走调用方传的 fallback（`LocalControl`）与 `platform::app_access`。
+///
+/// 判据只看环境能力，**不看宿主 OS**：同一台 macOS 上既有容器会话也有宿主会话，
+/// 按 `cfg!(target_os = "macos")` 分支会把容器会话送到 AppKit 上（服务端进程没有
+/// 主循环，`exec_sync` 永远不返回，整个回合卡死）。
+pub fn env_provides_desktop(env: &dyn crate::env::Environment) -> bool {
+    env.kind() != crate::env::EnvKind::Local && env.capabilities().desktop
 }
 
 /// The OSWorld `computer_13` actions plus screen observation.

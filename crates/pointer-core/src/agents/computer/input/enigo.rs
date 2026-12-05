@@ -6,8 +6,34 @@ use enigo::{
     Direction::{Click, Press, Release},
     Enigo, Key, Keyboard, Mouse, Settings,
 };
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell, RefMut};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// enigo 实例的共享句柄。
+///
+/// 宿主键鼠必须落到 AppKit 主线程（Carbon Text Input Source），而主线程跳转是
+/// **带超时**的 `run_synthetic_input`，它要求闭包 `'static`——所以实例放进 `Arc`
+/// 交给主线程闭包，而不是借用 `&self`。
+///
+/// `Enigo` 的 macOS 后端握着 `CGEventSource` / `CGDisplay` 这类裸指针，本身不是
+/// `Send`；这里用 `unsafe impl` 声明共享安全，依据与原来的 `unsafe impl Send/Sync
+/// for EnigoBackend` 相同：所有真正触碰实例的调用都经过主线程跳转，`RefCell` 保证
+/// 同一时刻只有一处借用。
+struct EnigoCell(RefCell<Enigo>);
+
+unsafe impl Send for EnigoCell {}
+unsafe impl Sync for EnigoCell {}
+
+impl EnigoCell {
+    fn borrow(&self) -> Ref<'_, Enigo> {
+        self.0.borrow()
+    }
+
+    fn borrow_mut(&self) -> RefMut<'_, Enigo> {
+        self.0.borrow_mut()
+    }
+}
 
 /// enigo-based implementation of ActionBackend.
 ///
@@ -15,14 +41,13 @@ use std::time::Duration;
 /// On macOS, this requires Accessibility permissions.
 ///
 /// # Thread Safety
-/// Enigo is not thread-safe on macOS. This backend uses RefCell and requires
-/// single-threaded access. The ActionExecutor wrapper handles synchronization.
+/// Enigo is not thread-safe on macOS. The instance is shared through an `Arc`
+/// so a `'static` main-thread closure can own a handle, and every hop into it is
+/// the bounded `run_synthetic_input`. The ActionExecutor wrapper still handles
+/// serialization between actions.
 pub struct EnigoBackend {
-    enigo: RefCell<Enigo>,
+    enigo: Arc<EnigoCell>,
 }
-
-unsafe impl Send for EnigoBackend {}
-unsafe impl Sync for EnigoBackend {}
 
 impl EnigoBackend {
     /// Create a new EnigoBackend.
@@ -34,7 +59,7 @@ impl EnigoBackend {
         let enigo = Enigo::new(&settings)
             .map_err(|e| anyhow!("Failed to create enigo instance: {:?}", e))?;
         Ok(Self {
-            enigo: RefCell::new(enigo),
+            enigo: Arc::new(EnigoCell(RefCell::new(enigo))),
         })
     }
 }
@@ -176,8 +201,9 @@ impl ActionBackend for EnigoBackend {
         // which carry an internal `dispatch_assert_queue(main)`. Calling them
         // from a Tokio worker aborts the process — a native abort that
         // `catch_unwind` cannot intercept and that logs nothing.
-        crate::platform::run_synthetic_input(|| -> Result<()> {
-            let mut enigo = self.enigo.borrow_mut();
+        let enigo_handle = Arc::clone(&self.enigo);
+        let hop = crate::platform::run_synthetic_input(move || -> Result<()> {
+            let mut enigo = enigo_handle.borrow_mut();
             enigo
                 .key(parse_key_name(modifier)?, Press)
                 .map_err(|e| anyhow!("Paste hotkey press failed: {e}"))?;
@@ -194,6 +220,9 @@ impl ActionBackend for EnigoBackend {
                 .map_err(|e| anyhow!("Paste hotkey release failed: {e}"))?;
             Ok(())
         })?;
+        // 主线程跳转本身也可能失败（服务端进程没有 AppKit 主循环）：显式报错，
+        // 不假装粘贴成功。
+        hop?;
         // Wait before restoring the clipboard: the target app reads the
         // pasteboard asynchronously, and nothing reports when it is done.
         // Measured on TextEdit — 0/5/10 ms pasted the *old* clipboard text
@@ -218,12 +247,15 @@ impl ActionBackend for EnigoBackend {
     fn hotkey(&self, keys: &[&str]) -> Result<ActionResult> {
         // Same reason as `type_text_via_clipboard`: any single-character key
         // name resolves to `Key::Unicode`, which reaches Carbon Text Input
-        // Source APIs that assert main-thread execution.
-        crate::platform::run_synthetic_input(|| -> Result<()> {
-            let mut enigo = self.enigo.borrow_mut();
-            let enigo_keys: Vec<Key> = keys
+        // Source APIs that assert main-thread execution. The closure is
+        // `'static`, so the key names are owned and the enigo handle is an `Arc`.
+        let enigo_handle = Arc::clone(&self.enigo);
+        let key_names: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
+        let hop = crate::platform::run_synthetic_input(move || -> Result<()> {
+            let mut enigo = enigo_handle.borrow_mut();
+            let enigo_keys: Vec<Key> = key_names
                 .iter()
-                .map(|&k| parse_key_name(k))
+                .map(|k| parse_key_name(k))
                 .collect::<Result<Vec<_>>>()?;
 
             for key in &enigo_keys {
@@ -239,6 +271,7 @@ impl ActionBackend for EnigoBackend {
             }
             Ok(())
         })?;
+        hop?;
 
         Ok(ActionResult::success(format!(
             "Pressed hotkey: {}",
@@ -262,14 +295,17 @@ impl ActionBackend for EnigoBackend {
         // Same main-thread requirement as `hotkey`: `parse_key_name` yields
         // `Key::Unicode` for single characters, and enigo resolves that through
         // Carbon Text Input Source APIs that assert main-thread execution.
-        crate::platform::run_synthetic_input(|| -> Result<()> {
-            let mut enigo = self.enigo.borrow_mut();
-            let key = parse_key_name(name)?;
+        let enigo_handle = Arc::clone(&self.enigo);
+        let key_name = name.to_string();
+        let hop = crate::platform::run_synthetic_input(move || -> Result<()> {
+            let mut enigo = enigo_handle.borrow_mut();
+            let key = parse_key_name(&key_name)?;
             enigo
                 .key(key, dir)
                 .map_err(|e| anyhow!("Key {:?} failed: {:?}", phase, e))?;
             Ok(())
         })?;
+        hop?;
         Ok(ActionResult::success(format!("key {name} {phase:?}")))
     }
 

@@ -108,6 +108,31 @@ const ALLOWED: &[Allowance] = &[
     },
 ];
 
+/// 平台层守卫：主线程跳转的入口只允许这两处。
+///
+/// `run_synthetic_input` 是给**真正合成输入**用的（enigo 键鼠）。别的代码借它跳
+/// 主线程，就会在服务端进程里撞上「主队列永远不 drain」——`app_access` 当初就是这么
+/// 把 `list_apps` 卡死的：主线程跳转只该出现在键鼠这一条路径上，读 AppKit 状态要用
+/// `run_on_main_thread`（同样带超时，但语义是「读状态」而不是「合成输入」）。
+const SYNTHETIC_INPUT_ALLOWED: &[&str] = &[
+    "agents/computer/input/enigo.rs",
+    "agents/computer/tools/mod.rs",
+];
+
+/// 跳转实现本体与规则本身：它们写着这些符号是应该的。
+///
+/// `platform/mod.rs` 定义 `run_synthetic_input`；本文件的白名单与规则里是字面量。
+/// `platform/macos.rs` **不**跳过：阻塞版就是从那里删掉的，谁把它加回去都该红。
+const MAIN_THREAD_HOP_DEFINITIONS: &[&str] =
+    &["platform/mod.rs", "agents/computer/host_coupling_guard.rs"];
+
+/// 平台层要扫的两个符号。
+///
+/// `run_on_main_thread_sync` 是**阻塞版**跳转（`exec_sync`，没有超时），它已经被
+/// 删掉了：主线程不 drain 时它就是永久挂死。这里要求它在 `src/` 里**零出现**，
+/// 谁把它加回来都会红。
+const MAIN_THREAD_HOP_PATTERNS: &[&str] = &["run_synthetic_input", "run_on_main_thread_sync"];
+
 /// 一条命中：哪个文件的哪一行、命中了什么特征。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HostTouch {
@@ -193,6 +218,11 @@ fn strip_test_modules(src: &str) -> String {
 
 /// 扫一段源码，返回它命中的宿主耦合（行号 1-based，注释与测试模块已剔除）。
 fn scan_source(rel: &str, src: &str) -> Vec<HostTouch> {
+    scan_source_with(rel, src, HOST_PATTERNS)
+}
+
+/// 用给定特征扫一段源码：平台层守卫复用同一套剔除规则（注释 / 测试模块）。
+fn scan_source_with(rel: &str, src: &str, patterns: &[&'static str]) -> Vec<HostTouch> {
     let body = strip_test_modules(src);
     let mut out = Vec::new();
     for (idx, raw) in body.lines().enumerate() {
@@ -200,7 +230,7 @@ fn scan_source(rel: &str, src: &str) -> Vec<HostTouch> {
         if code.trim().is_empty() {
             continue;
         }
-        for pattern in HOST_PATTERNS {
+        for pattern in patterns {
             if code.contains(pattern) {
                 out.push(HostTouch {
                     file: rel.to_string(),
@@ -248,6 +278,24 @@ fn scan_computer_sources() -> Vec<HostTouch> {
             continue;
         };
         out.extend(scan_source(&rel, &src));
+    }
+    out
+}
+
+/// 扫整个 `src/`（跳过跳转实现本体），找主线程跳转的借用点。
+fn scan_main_thread_hops() -> Vec<HostTouch> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&root, &root, &mut files);
+    let mut out = Vec::new();
+    for (rel, path) in files {
+        if MAIN_THREAD_HOP_DEFINITIONS.contains(&rel.as_str()) {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        out.extend(scan_source_with(&rel, &src, MAIN_THREAD_HOP_PATTERNS));
     }
     out
 }
@@ -405,5 +453,66 @@ mod tests {
         let touches = scan_source("decl_then_tests.rs", src);
         assert_eq!(touches.len(), 1, "{touches:?}");
         assert_eq!(touches[0].line, 6);
+    }
+
+    /// 平台层守卫：主线程跳转只允许从键鼠路径发起，阻塞版跳转一处都不许有。
+    ///
+    /// 这是 `list_apps` 永久卡死的回归守卫：`app_access` 当初借用
+    /// `run_synthetic_input`（当时的阻塞版 `exec_sync`）跳主线程，服务端进程没有
+    /// AppKit 主循环，主队列永远不 drain。
+    #[test]
+    fn main_thread_hops_are_only_borrowed_where_they_belong() {
+        let touches = scan_main_thread_hops();
+        let mut offenders: Vec<String> = touches
+            .iter()
+            .filter(|t| match t.pattern {
+                "run_synthetic_input" => !SYNTHETIC_INPUT_ALLOWED.contains(&t.file.as_str()),
+                // 阻塞版已删除：任何出现（含重新加回定义）都要人工过一遍。
+                _ => true,
+            })
+            .map(HostTouch::describe)
+            .collect();
+        offenders.sort();
+        assert!(
+            offenders.is_empty(),
+            "主线程跳转用错地方了。合成输入只允许 enigo 键鼠那条路径\
+             （`run_synthetic_input`）；读 AppKit 状态用 `run_on_main_thread`（带超时）；\
+             阻塞版 `run_on_main_thread_sync` 已删除，不许再加回来：\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// 扫描器本身要能抓到「借用跳转」与「阻塞版跳转」——否则守卫绿了也可能什么都没看。
+    #[test]
+    fn platform_scanner_flags_a_borrowed_hop() {
+        let src = r#"
+fn list_apps() -> Option<String> {
+    let name = crate::platform::run_synthetic_input(|| String::new());
+    let other = macos::run_on_main_thread_sync(|| ());
+    let _ = other;
+    name
+}
+"#;
+        let touches =
+            scan_source_with("platform/app_access/macos.rs", src, MAIN_THREAD_HOP_PATTERNS);
+        let patterns: Vec<&str> = touches.iter().map(|t| t.pattern).collect();
+        assert!(patterns.contains(&"run_synthetic_input"), "{patterns:?}");
+        assert!(
+            patterns.contains(&"run_on_main_thread_sync"),
+            "{patterns:?}"
+        );
+    }
+
+    /// 反向：扫描器必须真的读到那两个允许的调用点，否则「没有越界」是空话。
+    #[test]
+    fn platform_scanner_sees_the_allowed_call_sites() {
+        let touches = scan_main_thread_hops();
+        let files: Vec<&str> = touches.iter().map(|t| t.file.as_str()).collect();
+        for allowed in SYNTHETIC_INPUT_ALLOWED {
+            assert!(
+                files.contains(allowed),
+                "扫描没读到 {allowed}（合成输入入口）：{files:?}"
+            );
+        }
     }
 }

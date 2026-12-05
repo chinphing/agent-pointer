@@ -35,25 +35,27 @@ use tool_input::InputTool;
 ///
 /// **只有宿主桌面需要这一跳**：`enigo` 走 Carbon Text Input Source，必须在 AppKit
 /// 主线程上跑。容器 / 远程沙箱的键鼠是 `SandboxControl`，走 `env.exec`（`xdotool`），
-/// 从任意线程都行——而服务端进程没有 AppKit 主循环，`exec_sync` 永远不返回，
-/// 容器档位在这里跳一下就整个回合卡死。
-fn run_desktop_tool<R, F>(conversation_id: &str, f: F) -> R
+/// 从任意线程都行——而服务端进程没有 AppKit 主循环，跳一下就会永远等不到主队列
+/// drain。所以这一跳**带超时**：主线程不跑就返回错误，而不是把整个回合挂死。
+fn run_desktop_tool<R, F>(conversation_id: &str, f: F) -> anyhow::Result<R>
 where
-    F: FnOnce() -> R + Send,
-    R: Send,
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
 {
     let desktop_from_env =
         crate::agents::computer::control::sandbox_env_for(conversation_id).is_some();
     if !desktop_tool_needs_main_thread_hop(desktop_from_env) {
-        return f();
+        return Ok(f());
     }
     // 宿主桌面前先过准入：headless 等沙箱档位在这里就该被拒。
     // 先跳主线程再判的话，连"拒绝"都要先卡在 AppKit 上（服务端进程没有主循环）。
     // 拒绝时照常执行闭包，让 `control_for_conversation` 给出真正的那条错误。
     if crate::env::ensure_host_execution_allowed(conversation_id, "键鼠桌面操作").is_err() {
-        return f();
+        return Ok(f());
     }
-    run_synthetic_input(f)
+    run_synthetic_input(f).map_err(|err| {
+        anyhow::anyhow!("键鼠操作需要 macOS 主线程，但主线程没有运行提交的任务：{err}")
+    })
 }
 
 /// `run_desktop_tool` 的判据本体，单独拎出来便于用例断言：
@@ -216,7 +218,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                         &ms.control,
                         &cid,
                     )?;
-                    run_desktop_tool(&cid, move || tool_mouse::scroll_current(&control, &args))
+                    run_desktop_tool(&cid, move || tool_mouse::scroll_current(&control, &args))?
                 }
             });
 
@@ -258,7 +260,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                         )?;
                         let tool = tool_hotkey::HotkeyTool::new(control);
                         tool.execute("hotkey", &args)
-                    })
+                    })?
                 }),
             )
             .with_description("Press a key combination such as Cmd+S or Ctrl+Shift+T.")
@@ -313,7 +315,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                             &cid,
                         )?;
                         let tool = InputTool::new(control, vision);
-                        run_desktop_tool(&cid, move || tool.execute_with(backend, &args))
+                        run_desktop_tool(&cid, move || tool.execute_with(backend, &args))?
                     }
                 }
             });
@@ -351,7 +353,7 @@ pub fn register_all(reg: &ToolRegistry, state: Arc<ComputerState>) {
                     crate::agents::computer::control::control_for_conversation(&st.control, &cid)?;
                 let tool = tool_keyboard::KeyboardTool::new(control);
                 let method = method.clone();
-                run_desktop_tool(&cid, move || tool.execute(&method, &args))
+                run_desktop_tool(&cid, move || tool.execute(&method, &args))?
             });
 
             let schema = keyboard_schemas

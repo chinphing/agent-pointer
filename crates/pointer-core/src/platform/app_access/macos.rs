@@ -27,10 +27,9 @@ pub fn list_apps(options: ListAppsOptions) -> Result<Vec<ListedApp>> {
         ));
     }
     let include_all = options.include_all;
-    // **不要**把整段包进主线程：`run_synthetic_input` 是同步 hop，主线程是
-    // WebView 的绘制线程，占住它界面就卡死。这里真正必须上主线程的只有
-    // NSWorkspace 的几次读，其余（mdfind 子进程、逐个 mdls、目录扫描）都是
-    // 纯 I/O，留在调用线程。
+    // **不要**把整段包进主线程：主线程是 WebView 的绘制线程，占住它界面就卡死。
+    // 这里真正必须上主线程的只有 NSWorkspace 的几次读（`run_on_main_thread`，带
+    // 超时），其余（mdfind 子进程、逐个 mdls、目录扫描）都是纯 I/O，留在调用线程。
     list_apps_impl(include_all)
 }
 
@@ -44,11 +43,33 @@ fn frontmost_bundle_id() -> Option<String> {
         .map(|s| s.to_string().to_ascii_lowercase())
 }
 
+/// 主线程跳转的「辅助信息」版本：跳不上去就当未知。
+///
+/// 前台应用、显示名、窗口坐标这些是**辅助信息**，`None` 本来就是它们的语义
+/// （未知）。服务端进程没有 AppKit 主循环，跳转必然超时——那必须留一条日志：
+/// 静默的 `None` 会被读成「真的没有前台应用」，排查时看不出主线程根本没在跑。
+///
+/// 需要区分「跳转失败」与「结果为空」的路径（比如枚举运行中应用）不要用这个，
+/// 直接把错误往上抛。
+fn on_main_thread_optional<T, F>(what: &str, f: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    match crate::platform::run_on_main_thread(f) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            log::warn!("app_access macOS: {what} 需要 AppKit 主线程，但主线程没有运行：{err}");
+            None
+        }
+    }
+}
+
 fn list_apps_impl(include_all: bool) -> Result<Vec<ListedApp>> {
     use std::time::Instant;
     let t0 = Instant::now();
 
-    let frontmost = crate::platform::run_synthetic_input(frontmost_bundle_id);
+    let frontmost = on_main_thread_optional("frontmost app", frontmost_bundle_id).flatten();
     let t_running = Instant::now();
 
     let mut by_bundle: HashMap<String, ListedApp> = HashMap::new();
@@ -193,7 +214,13 @@ fn launch_macos(app: &str, new_instance: bool) -> Result<AppOpenResult> {
 fn user_facing_running(frontmost: &Option<String>) -> Result<Vec<ListedApp>> {
     // 主线程只做 NSWorkspace 的枚举（几毫秒）；`has_onscreen_window_for_pid`
     // 会去拉整张窗口列表，逐个应用各拉一次，放到主线程就是肉眼可见的卡顿。
-    let rows = crate::platform::run_synthetic_input(running_app_rows);
+    //
+    // 这一步是 `list_apps` 的主体：跳不上去就必须报错。回落成「空列表」等于告诉
+    // 模型「没有应用在运行」，比报错更有害（服务端进程没有 AppKit 主循环时正是
+    // 这种形态）。
+    let rows = crate::platform::run_on_main_thread(running_app_rows).map_err(|err| {
+        anyhow!("list_apps cannot enumerate running apps: the macOS main thread is not running the task: {err}")
+    })?;
     let mut out = Vec::with_capacity(rows.len());
     for (name, bundle, pid) in rows {
         let key = bundle.to_ascii_lowercase();
@@ -591,8 +618,13 @@ fn activate_running(app: &str) -> Result<bool> {
     use std::time::Duration;
 
     // 主线程只负责「发激活请求」，不 sleep、不跑子进程、不做轮询 ——
-    // 那些都在下面，等在主线程上界面就卡住。
-    let attempt = crate::platform::run_synthetic_input(|| request_activation(app));
+    // 那些都在下面，等在主线程上界面就卡住。跳转带超时：主线程不跑就报错，
+    // 别把 `launch_app` 挂在这里。
+    let target = app.to_string();
+    let attempt = crate::platform::run_on_main_thread(move || request_activation(&target))
+        .map_err(|err| {
+            anyhow!("launch_app cannot request activation: the macOS main thread is not running the task: {err}")
+        })?;
 
     match attempt {
         ActivationAttempt::AccessoryRunning => {
@@ -732,7 +764,10 @@ fn app_identifier_matches(app: &str, localized: Option<&str>, bundle: Option<&st
 /// be able to name them too.
 fn localized_display_name(app: &str) -> Option<String> {
     let app = app.to_string();
-    crate::platform::run_synthetic_input(move || localized_display_name_on_main(&app))
+    on_main_thread_optional("localized display name", move || {
+        localized_display_name_on_main(&app)
+    })
+    .flatten()
 }
 
 fn localized_display_name_on_main(app: &str) -> Option<String> {
@@ -788,7 +823,10 @@ pub(crate) fn wait_for_launch_verification(
 
 fn running_app_state(app: &str) -> Option<LaunchVerifyOutcome> {
     let app = app.to_string();
-    crate::platform::run_synthetic_input(move || running_app_state_on_main(&app))
+    on_main_thread_optional("running app state", move || {
+        running_app_state_on_main(&app)
+    })
+    .flatten()
 }
 
 fn running_app_state_on_main(app: &str) -> Option<LaunchVerifyOutcome> {
@@ -844,14 +882,16 @@ fn strip_app_suffix(name: &str) -> String {
 
 /// Resolve the capture monitor id for a launched app (macOS: CGDisplayBounds in quartz space).
 pub fn monitor_id_for_launched_app(app: &str) -> Option<String> {
-    let pid = crate::platform::run_synthetic_input(|| {
-        running_app_pid(app).or_else(|| {
+    let owned = app.to_string();
+    let pid = on_main_thread_optional("launched app pid", move || {
+        running_app_pid(&owned).or_else(|| {
             use objc2_app_kit::NSWorkspace;
             NSWorkspace::sharedWorkspace()
                 .frontmostApplication()
                 .map(|app| app.processIdentifier())
         })
-    })?;
+    })
+    .flatten()?;
     macos_window::monitor_id_for_pid(pid).or_else(|| {
         log::warn!("launch_app macOS: monitor id unavailable for app={app} pid={pid}");
         None
@@ -860,18 +900,23 @@ pub fn monitor_id_for_launched_app(app: &str) -> Option<String> {
 
 /// Capture monitor id for the frontmost app's largest visible window.
 pub fn monitor_id_for_frontmost_app() -> Option<String> {
-    let pid = crate::platform::run_synthetic_input(|| {
+    let pid = on_main_thread_optional("frontmost app pid", || {
         use objc2_app_kit::NSWorkspace;
         NSWorkspace::sharedWorkspace()
             .frontmostApplication()
             .map(|app| app.processIdentifier())
-    })?;
+    })
+    .flatten()?;
     macos_window::monitor_id_for_pid(pid)
 }
 
 /// Global screen center of the app's largest visible window (top-left origin).
 pub fn window_center_for_app(app: &str) -> Option<(i32, i32)> {
-    crate::platform::run_synthetic_input(|| window_center_for_app_on_main(app))
+    let owned = app.to_string();
+    on_main_thread_optional("window center", move || {
+        window_center_for_app_on_main(&owned)
+    })
+    .flatten()
 }
 
 fn window_center_for_app_on_main(app: &str) -> Option<(i32, i32)> {
@@ -911,7 +956,10 @@ fn running_app_pid(app: &str) -> Option<i32> {
 
 fn application_url_for_bundle(bundle: &str) -> Option<PathBuf> {
     let bundle = bundle.to_string();
-    crate::platform::run_synthetic_input(move || application_url_for_bundle_on_main(&bundle))
+    on_main_thread_optional("application url", move || {
+        application_url_for_bundle_on_main(&bundle)
+    })
+    .flatten()
 }
 
 fn application_url_for_bundle_on_main(bundle: &str) -> Option<PathBuf> {
@@ -974,6 +1022,20 @@ fn open_application_url(url: &Path, app: &str, new_instance: bool) -> Result<App
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 服务端形态（没有 AppKit 主循环）下，运行中应用的枚举必须**报错**而不是挂死：
+    /// 这正是 standalone server 上 `list_apps` 永久卡死的那一步。
+    #[test]
+    fn running_app_enumeration_reports_a_missing_main_loop() {
+        let started = std::time::Instant::now();
+        let err = user_facing_running(&None).unwrap_err();
+        assert!(err.to_string().contains("main thread"), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "没有在超时内返回：{:?}",
+            started.elapsed()
+        );
+    }
 
     const SAMPLE_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">

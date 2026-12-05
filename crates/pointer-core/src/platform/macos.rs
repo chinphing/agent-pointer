@@ -14,19 +14,17 @@ use std::time::Duration;
 /// caller — and with it the whole agent — forever.
 const MAIN_THREAD_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[cfg_attr(test, allow(dead_code))]
-pub fn run_on_main_thread_sync<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
-    if unsafe { pthread_main_np() != 0 } {
-        return f();
-    }
-    Queue::main().exec_sync(f)
-}
-
 /// Run `f` on the main thread and return its value.
 ///
-/// Unlike [`run_on_main_thread_sync`], which blocks until the main queue drains,
-/// this posts the work and waits with a timeout: a main thread that never runs
-/// the block yields an error instead of hanging the caller forever.
+/// The work is posted to the main queue and the caller waits **with a timeout**:
+/// a main thread that never runs the block — a modal sheet, a debugger
+/// breakpoint, or a process with no run loop at all (the standalone server)
+/// yields an error instead of hanging the caller forever.
+///
+/// This is the only main-thread hop in the crate. The unbounded `exec_sync`
+/// variant that used to live here is gone on purpose: it is the exact call that
+/// wedged `list_apps` and every input tool on the server, and a bounded hop
+/// makes the same mistake a visible error instead of a hang.
 pub fn run_on_main_thread<T, F>(f: F) -> Result<T>
 where
     T: Send + 'static,

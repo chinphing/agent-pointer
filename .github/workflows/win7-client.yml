@@ -235,13 +235,23 @@ jobs:
           curl.exe -L --fail --retry 3 --retry-delay 5 -o webview2-fixed.cab "$WEBVIEW2_FIXED_URL"
           rm -rf webview2-fixed-extract src-tauri/webview2-fixed
           mkdir -p webview2-fixed-extract
+          # Git for Windows ships a GNU `expand` in its own bin directory, which
+          # comes before System32 on PATH — `expand.exe` resolves to coreutils and
+          # rejects `-F`. Call the Windows tool by absolute path.
+          EXPAND="$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32/expand.exe"
+          if [ ! -f "$EXPAND" ]; then
+            echo "::error::Windows expand.exe not found at $EXPAND"
+            exit 1
+          fi
+          echo "extracting with $EXPAND"
           # The cab carries one folder; `expand` recreates it. The fixed runtime
           # has to sit directly in the configured path, so copy the folder that
           # holds msedgewebview2.exe instead of the extract root.
-          expand.exe -F:* webview2-fixed.cab webview2-fixed-extract
+          "$EXPAND" -F:* webview2-fixed.cab webview2-fixed-extract
           WEBVIEW2_SRC="$(dirname "$(find webview2-fixed-extract -name msedgewebview2.exe -print -quit)")"
           if [ ! -f "$WEBVIEW2_SRC/msedgewebview2.exe" ]; then
-            echo "::error::no msedgewebview2.exe in the extracted cab"
+            echo "::error::no msedgewebview2.exe in the extracted cab (extracted with $EXPAND)"
+            find webview2-fixed-extract -maxdepth 2 | head -20
             exit 1
           fi
           mkdir -p src-tauri/webview2-fixed

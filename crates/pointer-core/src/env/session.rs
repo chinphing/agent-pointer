@@ -104,8 +104,13 @@ impl SessionEnv {
             bail!("create workspace {}: {error}", workspace.display());
         }
         let local = Arc::new(
-            LocalEnv::for_user(layout.home.clone(), layout.data.clone(), workspace)
-                .with_shared_skill_buckets_as_mount_points(buckets.is_mount_point()),
+            LocalEnv::for_user(
+                layout.home.clone(),
+                layout.data.clone(),
+                workspace,
+                crate::env::mounts::skill_overlays_writable_for(session_user_id),
+            )
+            .with_shared_skill_buckets_as_mount_points(buckets.is_mount_point()),
         );
         let scope = SessionScope {
             id: SessionScope::id_for(session_user_id, conversation_id)?,
@@ -144,7 +149,8 @@ impl SessionEnv {
         std::fs::create_dir_all(&home)?;
         std::fs::create_dir_all(&data)?;
         std::fs::create_dir_all(&workspace)?;
-        let mut local = LocalEnv::for_user(home.clone(), data.clone(), workspace);
+        // 没有身份可判（测试 / 已备好目录的入口）：共享技能根按只读处理。
+        let mut local = LocalEnv::for_user(home.clone(), data.clone(), workspace, false);
         if let Some(capabilities) = capabilities {
             local = local.with_capabilities(capabilities);
         }

@@ -101,7 +101,10 @@ fn user_volume_env(uid: &str, conversation_id: &str) -> Result<Arc<dyn Environme
     let data = crate::user_data_paths::user_data_host(&users, uid, conversation_id)?;
     let workspace = data.join("workspaces");
     Ok(Arc::new(crate::env::LocalEnv::for_user(
-        home, data, workspace,
+        home,
+        data,
+        workspace,
+        crate::env::mounts::skill_overlays_writable_for(uid),
     )))
 }
 
@@ -1468,7 +1471,7 @@ mod tests {
             fs::create_dir_all(dir).expect("dir");
         }
         (
-            crate::env::LocalEnv::for_user(&home, &data, &workspace),
+            crate::env::LocalEnv::for_user(&home, &data, &workspace, false),
             home,
             data,
         )

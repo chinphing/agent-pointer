@@ -26,6 +26,13 @@ pub struct LocalEnv {
     capabilities: Capabilities,
     /// 本视图里 `skills/{system,org}` 是容器挂载点（沙箱档位下的宿主视图）。
     shared_skill_buckets_are_mount_points: bool,
+    /// 本视图里共享技能根（系统 / 企业）是否可写。
+    ///
+    /// 与容器档位同一个判定（[`crate::env::mounts::skill_overlays_writable_for`]）：
+    /// admin 可写、普通用户只读。由调用方按身份判定后传入，这里不读线程局部——
+    /// 环境构造可能发生在请求作用域之外。`LocalEnv::new` 的整机恒等映射恒为 false
+    /// （它本来就不做路径限制）。
+    shared_skill_roots_writable: bool,
 }
 
 impl LocalEnv {
@@ -49,6 +56,7 @@ impl LocalEnv {
             path_map: PathMap::identity(),
             capabilities: Capabilities::local(),
             shared_skill_buckets_are_mount_points: false,
+            shared_skill_roots_writable: false,
         }
     }
 
@@ -59,10 +67,15 @@ impl LocalEnv {
     /// `skills/{system,org}` 是指向 `{app_data}/skills` / `org-skills` 的软链。
     /// PathMap 会 `realpath` 跟出 home，因此必须把这两棵共享树挂进路径表，
     /// 否则设置页 / Local 档位扫技能会因越狱检查失败而看不到系统与企业技能。
+    ///
+    /// `shared_skill_roots_writable` 决定这两棵树的权限，与容器档位**同一个判定**
+    /// （admin 可写、普通用户只读）。判定在调用方做（那里有用户身份），这里只收结果：
+    /// 构造可能发生在请求作用域之外，深层函数不依赖线程局部。
     pub fn for_user(
         home: impl Into<PathBuf>,
         data: impl Into<PathBuf>,
         workspace: impl Into<PathBuf>,
+        shared_skill_roots_writable: bool,
     ) -> Self {
         let home = existing_canonical(home.into());
         let data = existing_canonical(data.into());
@@ -77,18 +90,20 @@ impl LocalEnv {
         // Symlink targets (Local) and Docker host mount-points both need the
         // shared trees visible: follow-symlink PathMap + optional guest overlay
         // when the session bucket is still a real directory.
-        allow_shared_skill_roots(&mut mounts, &home, &data);
+        allow_shared_skill_roots(&mut mounts, &home, &data, shared_skill_roots_writable);
         overlay_shared_skill_bucket(
             &mut mounts,
             &home,
             "system",
             crate::skills::external::system_skills_dir,
+            shared_skill_roots_writable,
         );
         overlay_shared_skill_bucket(
             &mut mounts,
             &home,
             "org",
             crate::skills::external::org_skills_cache_dir,
+            shared_skill_roots_writable,
         );
         Self {
             skills_root: home.join(".pointer").join("skills"),
@@ -105,6 +120,7 @@ impl LocalEnv {
             // 判据只在这里（与 `ensure_user_layout` 的入参同源），构造方可以再覆写。
             shared_skill_buckets_are_mount_points: super::host_view_skill_bucket_mode()
                 .is_mount_point(),
+            shared_skill_roots_writable,
         }
     }
 
@@ -156,6 +172,7 @@ impl LocalEnv {
             &self.workspace_root,
             &cwd,
             argv,
+            self.shared_skill_roots_writable,
         )?;
         Ok((argv, cwd))
     }
@@ -741,12 +758,37 @@ fn path_is_under(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
+/// 共享技能根进 bwrap：admin → `--bind`（可写），其他用户 → `--ro-bind`（只读）。
+///
+/// 判定只有一个来源（调用方按身份算好后传 `writable`），这里不再判身份。
+/// 已经在 home / data 里的根不重复绑定（那两棵树整棵已绑）。
+fn push_shared_skill_binds(
+    wrapped: &mut Vec<String>,
+    roots: &[PathBuf],
+    home: &Path,
+    data: &Path,
+    writable: bool,
+) {
+    for root in roots {
+        if path_is_under(root, home) || path_is_under(root, data) {
+            continue;
+        }
+        wrapped.push(if writable { "--bind".into() } else { "--ro-bind".into() });
+        wrapped.push(root.display().to_string());
+        wrapped.push(root.display().to_string());
+    }
+}
+
+/// 两个平台的沙箱规则共用这一个判定：`shared_roots_writable` 来自
+/// [`crate::env::mounts::skill_overlays_writable_for`]（admin 可写、普通用户只读），
+/// 与容器挂载表同源，不能一个平台可写、另一个只读。
 fn confine_argv(
     home: &Path,
     data: &Path,
     workspace: &Path,
     cwd: &Path,
     argv: &[String],
+    shared_roots_writable: bool,
 ) -> Result<Vec<String>> {
     if argv.is_empty() {
         bail_empty_exec()?;
@@ -785,6 +827,13 @@ fn confine_argv(
                 workspace.display().to_string(),
             ]);
         }
+        // 共享技能根（系统 / 企业）与容器挂载表同一个判定：admin 可写、其他用户只读。
+        // 以前这两棵树完全没进沙箱（连读都失败），与 macOS profile 不一致。
+        let shared_roots: Vec<PathBuf> = shared_skill_root_paths()
+            .into_iter()
+            .map(|(_, root)| root)
+            .collect();
+        push_shared_skill_binds(&mut wrapped, &shared_roots, home, data, shared_roots_writable);
         wrapped.extend(["--chdir".into(), cwd.display().to_string(), "--".into()]);
         wrapped.extend(argv.iter().cloned());
         log::info!("local env: confined exec via bwrap cwd={}", cwd.display());
@@ -794,7 +843,7 @@ fn confine_argv(
         if let Err(block) = macos_sandbox_status() {
             return Err(sandbox_unavailable(block));
         }
-        let profile = macos_profile(home, data, workspace);
+        let profile = macos_profile(home, data, workspace, shared_roots_writable);
         let mut wrapped = vec!["sandbox-exec".to_string(), "-p".into(), profile];
         wrapped.extend(argv.iter().cloned());
         log::info!(
@@ -1088,33 +1137,38 @@ fn existing_canonical(path: PathBuf) -> PathBuf {
 }
 
 /// Allow PathMap to follow `skills/{system,org}` symlinks out of the user home.
-fn allow_shared_skill_roots(mounts: &mut Vec<super::Mount>, home: &Path, data: &Path) {
-    for (label, resolve) in [
-        (
-            "skills",
-            crate::skills::external::system_skills_dir as fn() -> anyhow::Result<PathBuf>,
-        ),
-        (
-            "org-skills",
-            crate::skills::external::org_skills_cache_dir as fn() -> anyhow::Result<PathBuf>,
-        ),
-    ] {
-        let Ok(root) = resolve() else {
-            continue;
-        };
-        let root = existing_canonical(root);
-        if !root.is_dir() {
-            continue;
-        }
+///
+/// `writable` 与容器档位同源（admin → rw）：只读时挂载位为 `read_only`。
+fn allow_shared_skill_roots(
+    mounts: &mut Vec<super::Mount>,
+    home: &Path,
+    data: &Path,
+    writable: bool,
+) {
+    for (label, root) in shared_skill_root_paths() {
         if path_is_under(&root, home) || path_is_under(&root, data) {
             continue;
         }
-        mounts.push(super::Mount::new(&root, &root, true));
-        log::info!(
-            "local_env: allow shared {label} {} (ro, symlink target)",
-            root.display()
-        );
+        push_shared_skill_root(mounts, &root, label, writable);
     }
+}
+
+/// 一棵共享技能根进路径表：宿主与 guest 是同一个路径（软链目标）。
+///
+/// 权限由 `writable` 决定，不在这里再判身份——判定只有一个来源
+/// （[`crate::env::mounts::skill_overlays_writable_for`]）。
+fn push_shared_skill_root(
+    mounts: &mut Vec<super::Mount>,
+    root: &Path,
+    label: &str,
+    writable: bool,
+) {
+    mounts.push(super::Mount::new(root, root, !writable));
+    log::info!(
+        "local_env: allow shared {label} {} ({}, symlink target)",
+        root.display(),
+        if writable { "rw" } else { "ro" }
+    );
 }
 
 /// When `home/.../skills/{name}` is still a real directory (Docker overlay mount
@@ -1125,6 +1179,7 @@ fn overlay_shared_skill_bucket(
     home: &Path,
     name: &str,
     resolve: fn() -> anyhow::Result<PathBuf>,
+    writable: bool,
 ) {
     let Ok(shared) = resolve() else {
         return;
@@ -1142,24 +1197,32 @@ fn overlay_shared_skill_bucket(
     if guest == shared {
         return;
     }
-    mounts.push(super::Mount::new(&shared, &guest, true));
+    mounts.push(super::Mount::new(&shared, &guest, !writable));
     log::info!(
-        "local_env: overlay shared skills/{name} {} -> {} (ro)",
+        "local_env: overlay shared skills/{name} {} -> {} ({})",
         shared.display(),
-        guest.display()
+        guest.display(),
+        if writable { "rw" } else { "ro" }
     );
 }
 
-fn shared_skill_root_paths() -> Vec<PathBuf> {
+/// 共享技能根（系统 / 企业）：标签只用于日志。
+fn shared_skill_root_paths() -> Vec<(&'static str, PathBuf)> {
     let mut out = Vec::new();
-    for resolve in [
-        crate::skills::external::system_skills_dir as fn() -> anyhow::Result<PathBuf>,
-        crate::skills::external::org_skills_cache_dir as fn() -> anyhow::Result<PathBuf>,
+    for (label, resolve) in [
+        (
+            "skills",
+            crate::skills::external::system_skills_dir as fn() -> anyhow::Result<PathBuf>,
+        ),
+        (
+            "org-skills",
+            crate::skills::external::org_skills_cache_dir as fn() -> anyhow::Result<PathBuf>,
+        ),
     ] {
         if let Ok(root) = resolve() {
             let root = existing_canonical(root);
             if root.is_dir() {
-                out.push(root);
+                out.push((label, root));
             }
         }
     }
@@ -1183,7 +1246,30 @@ fn command_on_path(name: &str) -> bool {
     })
 }
 
-fn macos_profile(home: &Path, data: &Path, workspace: &Path) -> String {
+fn macos_profile(
+    home: &Path,
+    data: &Path,
+    workspace: &Path,
+    shared_roots_writable: bool,
+) -> String {
+    let roots: Vec<PathBuf> = shared_skill_root_paths()
+        .into_iter()
+        .map(|(_, root)| root)
+        .collect();
+    macos_profile_with_roots(home, data, workspace, &roots, shared_roots_writable)
+}
+
+/// [`macos_profile`] 的纯函数形态：共享技能根由调用方给出，便于单测。
+///
+/// `shared_roots_writable` 与容器档位同一个判定：admin 时共享技能根进
+/// **可写**段，其他用户进只读段（`shared_ro`）。绝不能一处可写、另一处只读。
+fn macos_profile_with_roots(
+    home: &Path,
+    data: &Path,
+    workspace: &Path,
+    shared_roots: &[PathBuf],
+    shared_roots_writable: bool,
+) -> String {
     let home_text = home.display().to_string();
     let data_text = data.display().to_string();
     let extra = if path_is_under(workspace, home) || path_is_under(workspace, data) {
@@ -1193,11 +1279,17 @@ fn macos_profile(home: &Path, data: &Path, workspace: &Path) -> String {
     };
     // Symlink targets for shared skills live under app_data, outside home/data.
     let mut shared_ro = String::new();
-    for root in shared_skill_root_paths() {
-        if path_is_under(&root, home) || path_is_under(&root, data) {
+    let mut shared_rw = String::new();
+    for root in shared_roots {
+        if path_is_under(root, home) || path_is_under(root, data) {
             continue;
         }
-        shared_ro.push_str(&format!("\n    (subpath \"{}\")", root.display()));
+        let line = format!("\n    (subpath \"{}\")", root.display());
+        if shared_roots_writable {
+            shared_rw.push_str(&line);
+        } else {
+            shared_ro.push_str(&line);
+        }
     }
     // `(literal "/")` 只放行根目录这一项，用来解析 `/var`、`/tmp`、`/etc` 这些符号链接。
     // `/var` 只给元数据：`/usr/bin/git` 要能发现 `/var/select/developer_dir` 不存在，
@@ -1232,7 +1324,7 @@ fn macos_profile(home: &Path, data: &Path, workspace: &Path) -> String {
     (literal "/private/var/db/xcode_select_link"){shared_ro})
 (allow file-read* file-write*
     (subpath "{home_text}")
-    (subpath "{data_text}"){extra}
+    (subpath "{data_text}"){extra}{shared_rw}
     (subpath "/private/tmp")
     (subpath "/tmp")
     (literal "/dev/null"))
@@ -1836,5 +1928,104 @@ mod tests {
         assert!(pty.take_reader().is_ok());
         assert!(pty.take_reader().is_err(), "第二次取 reader 必须失败");
         let _ = pty.kill();
+    }
+
+    /// 共享技能根的权限跟着**判定结果**走：admin（`true`）可写、其他用户只读。
+    ///
+    /// 判定本身在调用方做（`skill_overlays_writable_for`），这里只锁「结果怎么落到
+    /// 路径表」——两边必须同源，否则会出现「容器可写、local 只读」的不一致。
+    #[test]
+    fn shared_skill_roots_follow_the_admin_verdict() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let workspace = data.join("workspaces");
+        for dir in [&home, &data, &workspace] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        // 隔离的 app data 下系统技能根一定解析得出来（`system_skills_dir` 会建出来）。
+        let roots: Vec<PathBuf> = shared_skill_root_paths()
+            .into_iter()
+            .map(|(_, root)| root)
+            .collect();
+        assert!(!roots.is_empty(), "必须解析出系统技能根，否则用例没意义");
+
+        for (writable, expect_read_only) in [(true, false), (false, true)] {
+            let env = LocalEnv::for_user(&home, &data, &workspace, writable);
+            for root in &roots {
+                assert_eq!(
+                    env.path_map().is_read_only(root),
+                    expect_read_only,
+                    "共享技能根 {} 在 writable={writable} 时 read_only 应为 {expect_read_only}",
+                    root.display()
+                );
+                // 子路径跟根同一档：真正写入落在根下面。
+                assert_eq!(
+                    env.path_map().is_read_only(&root.join("some-skill")),
+                    expect_read_only
+                );
+                // 权限变了也必须仍然解析得出去（软链目标要跟得出来）。
+                assert_eq!(
+                    env.path_map().to_host(root).expect("shared root mapped"),
+                    *root
+                );
+            }
+        }
+    }
+
+    /// macOS 沙箱 profile：admin 时共享技能根进**可写**段，其他用户进只读段。
+    ///
+    /// 两个 profile 都必须放行这棵树（否则技能脚本连读都读不到），区别只在位置：
+    /// 可写段是 `(allow file-read* file-write* ...)`，只读段在它之前。
+    #[test]
+    fn macos_profile_puts_shared_roots_in_the_writable_section_for_admin() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let shared = tmp.path().join("app-data/skills");
+        std::fs::create_dir_all(&shared).expect("shared");
+        let roots = vec![shared.clone()];
+        let line = format!("(subpath \"{}\")", shared.display());
+
+        let writable = macos_profile_with_roots(&home, &data, tmp.path(), &roots, true);
+        let read_only = macos_profile_with_roots(&home, &data, tmp.path(), &roots, false);
+
+        assert_eq!(writable.matches(&line).count(), 1, "{writable}");
+        assert_eq!(read_only.matches(&line).count(), 1, "{read_only}");
+
+        let rw_marker = "(allow file-read* file-write*";
+        let rw_block = writable.find(rw_marker).expect("writable block");
+        assert!(
+            writable.find(&line).expect("shared line") > rw_block,
+            "admin：共享技能根必须在可写段里\n{writable}"
+        );
+        let rw_block = read_only.find(rw_marker).expect("writable block");
+        assert!(
+            read_only.find(&line).expect("shared line") < rw_block,
+            "非 admin：共享技能根必须在只读段里\n{read_only}"
+        );
+    }
+
+    /// Linux 沙箱与 macOS 用同一个判定：admin `--bind`，其他用户 `--ro-bind`。
+    ///
+    /// 在 home / data 里的根不重复绑定（整棵树已经绑过）。
+    #[test]
+    fn linux_sandbox_binds_shared_roots_with_the_same_verdict() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let shared = tmp.path().join("app-data/skills");
+        let inside_home = home.join(".pointer").join("skills").join("user");
+        let roots = vec![shared.clone(), inside_home];
+        let host = shared.display().to_string();
+
+        let mut writable = Vec::new();
+        push_shared_skill_binds(&mut writable, &roots, &home, &data, true);
+        assert_eq!(writable, vec!["--bind".to_string(), host.clone(), host.clone()]);
+
+        let mut read_only = Vec::new();
+        push_shared_skill_binds(&mut read_only, &roots, &home, &data, false);
+        assert_eq!(read_only, vec!["--ro-bind".to_string(), host.clone(), host]);
     }
 }

@@ -2760,7 +2760,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("temp");
         let host = crate::env::LocalEnv::new(tmp.path());
         assert!(host.uses_host_filesystem(), "整机 LocalEnv 的存储就是宿主");
-        let user = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path());
+        let user = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path(), false);
         assert!(
             user.uses_host_filesystem(),
             "用户 LocalEnv 仍在宿主上（只是范围由 path_map 收窄）"
@@ -2796,7 +2796,7 @@ mod tests {
         );
 
         std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "local");
-        let local = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path());
+        let local = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path(), false);
         assert!(
             !local.shared_skill_buckets_are_mount_points(),
             "Local 档位：桶是指向 {{app_data}} 共享树的软链"
@@ -2804,7 +2804,7 @@ mod tests {
         assert_eq!(host_view_skill_bucket_mode(), SkillBucketMode::Symlink);
 
         std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "headless");
-        let sandbox = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path());
+        let sandbox = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path(), false);
         assert!(
             sandbox.shared_skill_buckets_are_mount_points(),
             "沙箱档位下的宿主视图：桶是容器挂载点，宿主侧看不见内容"

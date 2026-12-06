@@ -355,6 +355,7 @@ pub fn user_host_view_env_for(
         layout.home,
         layout.data,
         workspace,
+        crate::env::mounts::skill_overlays_writable_for(uid),
     )))
 }
 

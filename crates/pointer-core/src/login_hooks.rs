@@ -209,6 +209,10 @@ async fn execute_login_hook(job: LoginHookJob) -> Option<LoginHookOutcome> {
         log::warn!("login_hooks: 并发信号量已关闭，跳过 plugin={}", job.plugin_id);
         return None;
     };
+    // 测试专用并发探针：拿到许可后才算「在跑」，守卫在函数返回时自动离场。
+    // `cfg(test)` 之外这一行不存在，生产构建零影响。
+    #[cfg(test)]
+    let _probe_guard = probe::EnterGuard::new();
     let started = Instant::now();
     // 登录后 hook 跑在宿主进程上（登录发生在任何用户会话绑定之前），插件目录在
     // `{app_data}/server-plugins`，按宿主环境解析命令路径与执行。
@@ -292,6 +296,56 @@ async fn execute_login_hook(job: LoginHookJob) -> Option<LoginHookOutcome> {
 fn login_hook_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LOGIN_HOOKS)))
+}
+
+// ---------------------------------------------------------------------------
+// 并发探针（只在 `cfg(test)` 下存在，生产产物里连符号都没有）
+// ---------------------------------------------------------------------------
+
+/// 进程内并发探针：统计「持有许可的临界区」里同时有多少个 hook。
+///
+/// 为什么不用子进程日志：那套测量依赖每个子进程都成功写下结束行、且写序严格
+/// 反映真实时序。机器 fork 压力大时丢一条结束行，计数就只增不减，峰值虚高。
+/// 进程内原子计数不受子进程调度影响，测的是 `execute_login_hook` 自己看到的并发。
+#[cfg(test)]
+mod probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// 当前在临界区内的 hook 数。
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    /// 观察到的并发峰值。
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    /// 进入临界区的守卫：`Drop` 负责 `leave()`，因此任何提前 `return`、
+    /// `?` 传播或 panic 展开都不会漏减。
+    pub(super) struct EnterGuard(());
+
+    impl EnterGuard {
+        pub(super) fn new() -> Self {
+            let running = RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
+            PEAK.fetch_max(running, Ordering::SeqCst);
+            Self(())
+        }
+    }
+
+    impl Drop for EnterGuard {
+        fn drop(&mut self) {
+            // `saturating_sub` 形式：`reset()` 若与其他测试的残留守卫交错，
+            // 也不会下溢成一个巨大的数。
+            let _ = RUNNING.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |running| {
+                Some(running.saturating_sub(1))
+            });
+        }
+    }
+
+    pub(super) fn reset() {
+        RUNNING.store(0, Ordering::SeqCst);
+        PEAK.store(0, Ordering::SeqCst);
+    }
+
+    pub(super) fn peak() -> usize {
+        PEAK.load(Ordering::SeqCst)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -798,6 +852,9 @@ mod tests {
     }
 
     /// 并发上限：10 条 hook 同时派发，同时在跑的不会超过 8 条。
+    ///
+    /// 用进程内探针测「持有许可的临界区」并发，而不是子进程日志顺序——
+    /// 后者在 fork 压力大时丢一条结束行就会把峰值算高。
     #[cfg(unix)]
     #[tokio::test]
     async fn concurrency_is_capped() {
@@ -811,36 +868,18 @@ mod tests {
             "com.example.conc",
             &format!(r#"{{"hooks":{{"PostUserLogin":[{}]}}}}"#, entries.join(",")),
         );
-        write_script(
-            &plugin,
-            "bin/step.sh",
-            "#!/bin/sh\necho S >> \"$POINTER_WORKSPACE/concurrency.log\"\nsleep 0.3\necho E >> \"$POINTER_WORKSPACE/concurrency.log\"\n",
-        );
+        // 脚本只负责制造真实耗时，让多个 hook 真的重叠；不再写任何日志文件。
+        write_script(&plugin, "bin/step.sh", "#!/bin/sh\nsleep 0.3\n");
 
+        super::probe::reset();
         let outcomes = run_post_user_login_hooks(root.path(), "conc-user").await;
+
+        // 语义断言：10 条都执行，超出上限的排队而不是丢弃。
         assert_eq!(outcomes.len(), 10, "10 条 hook 都应执行（排队不丢弃）");
 
-        let log_path = default_user_workspace("conc-user")
-            .unwrap()
-            .join("concurrency.log");
-        let log = fs::read_to_string(&log_path).unwrap();
-        let mut running = 0i32;
-        let mut peak = 0i32;
-        let mut starts = 0;
-        for line in log.lines() {
-            match line.trim() {
-                "S" => {
-                    starts += 1;
-                    running += 1;
-                    peak = peak.max(running);
-                }
-                "E" => running -= 1,
-                _ => {}
-            }
-        }
-        assert_eq!(starts, 10);
+        let peak = super::probe::peak();
         assert!(
-            peak <= MAX_CONCURRENT_LOGIN_HOOKS as i32,
+            peak <= MAX_CONCURRENT_LOGIN_HOOKS,
             "并发峰值 {peak} 超过上限 {MAX_CONCURRENT_LOGIN_HOOKS}"
         );
         assert!(peak >= 2, "并发峰值 {peak}：没有真正并行执行");

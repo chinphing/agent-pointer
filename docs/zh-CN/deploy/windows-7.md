@@ -104,6 +104,8 @@ https://aka.ms/vs/17/release/vc_redist.x64.exe
 
 全程在模拟环境中约 5–8 分钟。**看到 `Windows7_MSU_x64` 时不要中断**——中断会让运行库处于不完整状态，客户端启动时报 `0xc000007b` 或 `0xc0000005`。
 
+> 用 6.5 的离线安装包时这一步和 4.2 都可以跳过：包内自带 UCRT 和 WebView2 109。
+
 ### 4.2 WebView2 109
 
 双击 `MicrosoftEdgeWebView2RuntimeInstallerX64.exe`，窗口显示 `Installation complete.` 即成功。
@@ -162,6 +164,7 @@ reg query "HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A
 | 构建前剥离 `xcap` 的 `wgc` 特性 | WGC 后端依赖 WinRT（Win10+）。剥离后 xcap 自动回退到 GDI 后端 |
 | `/DELAYLOAD:api-ms-win-core-winrt-error-l1-1-0.dll` + `delayimp.lib` | `windows-core` 的错误上报函数 Win7 上没有替代，delay-load 让启动时不解析它，见 6.3 |
 | 构建后运行 `scripts/patch-win7-imports.py` | 见 6.3 |
+| 编译离线包时设 `POINTER_WEBVIEW2_TARGET_VERSION=109.0.1518.78` | `webview2-com` 的 `CoreWebView2EnvironmentOptions::default()` 要求 SDK 生成时的运行时版本（145），比包里的 109 新，WebView2 直接拒绝启动。见 6.5 |
 
 ### 6.3 Windows 8 导入项补丁
 
@@ -264,6 +267,36 @@ Tauri 的 `offlineInstaller` 嵌入的是微软的 Evergreen 离线安装器。�
 
 109 是最后一个支持 Win7 的 WebView2 版本，110 起不再支持。固定版运行时按版本号独立发布，客户端只认配置里指定的那一份；随手换成更新的版本，Win7 上起不来。选 `.78` 是因为它是在 Win7 SP1 x64 上实测跑通的子版本（见 3.1）。
 
+**客户端也要同意用 109**
+
+只把 109 放进去还不够。`webview2-com` 的 `CoreWebView2EnvironmentOptions::default()` 会把 `TargetCompatibleBrowserVersion` 设成生成 bindings 时的 SDK 版本（0.39.1 是 145），而 WebView2 的规则是「装着的运行时不能比这个值旧」。109 比 145 旧，这份运行时不会被采用，现场看到的就是启动直接失败：
+
+```
+Failed to setup app: error encountered during setup hook: main window build:
+runtime error: Could not find the webview runtime, make sure it is installed
+```
+
+现场表现是「运行时文件明明都在、`WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` 也设了，仍然报这个错」。
+
+这个默认值没有配置项可改，所以 `webview2-com` 被 vendor 到 `vendor/webview2-com/`（根 `Cargo.toml` 用 `[patch.crates-io]` 接上），支持在编译期用环境变量 `POINTER_WEBVIEW2_TARGET_VERSION` 覆盖它。离线包的编译步骤设成 `109.0.1518.78`，在线包不设、行为与上游一致。细节见 `vendor/README.md`。
+
+**还要自带 UCRT**
+
+Win7 没有 UCRT。109 运行时自带 `vcruntime140.dll` / `msvcp140.dll` 等 VC 运行库，但**不带** `ucrtbase.dll` 和 `api-ms-win-crt-*.dll`，而它自带的那些 VC DLL 全部依赖后者，`msedgewebview2.exe` 因此在裸 Win7 上起不来——运行时文件齐全也不够。我们自己的 `pointer-app.exe` 同样导入 `api-ms-win-crt-*`。
+
+目标机器没有管理员权限、也不联 Windows Update，所以离线包把 Windows SDK 里的 app-local UCRT（`ucrtbase.dll` + 15 个 `api-ms-win-crt-*-l1-1-0.dll`）复制两份进包：
+
+| 位置 | 给谁用 |
+|---|---|
+| `<安装目录>\webview2-fixed\` | `msedgewebview2.exe` 及其子进程 |
+| `<安装目录>\`（安装根目录） | `pointer-app.exe` |
+
+安装根目录那份靠 `tauri.win7-fixed.conf.json` 的 `bundle.resources`：把 `src-tauri/ucrt-x64/` 目录映射到资源根目录，Windows 上资源根目录就是安装目录。
+
+装了离线包就不必再单独装 `vc_redist.x64.exe`（4.1 只对免安装/在线包两种用法必要）。
+
+两处都靠 CI 断言而不是靠自觉：打包前 `scripts/verify-win7-offline-bundle.py stage` 检查两份暂存目录里的 UCRT 是否齐全；打包后 `installer` 子命令用 7-Zip 列出安装包内容，要求 `webview2-fixed\api-ms-win-crt-runtime-l1-1-0.dll` 和安装根目录下的 `api-ms-win-crt-runtime-l1-1-0.dll`、`ucrtbase.dll` 都在。同一脚本的 `binary` 子命令还要求离线 exe 里带 109、在线 exe 里没有。本机可以只跑 `repo`（配置接线）和 `self-test`（脚本自身的判定）。
+
 **包有多大**
 
 固定版运行时解包后约 197MB，安装包因此比在线版大 100MB 上下。这是把运行时装进包里的固定成本，和构建配置无关。
@@ -331,7 +364,7 @@ cab 来自社区归档，不是微软的下载页。唯一能证明它没被替�
 
 **这个目录不入库**
 
-`src-tauri/webview2-fixed/` 已在 `.gitignore` 里，CI 每次现下现用。在线包不受影响：覆盖配置只在离线打包时显式传入，普通 `npm run tauri:build` 看不到它。
+`src-tauri/webview2-fixed/` 和 `src-tauri/ucrt-x64/` 都已在 `.gitignore` 里，CI 每次现下现取。在线包不受影响：覆盖配置只在离线打包时显式传入，普通 `npm run tauri:build` 看不到它。
 
 ---
 
@@ -373,3 +406,5 @@ Win7 产物使用 GDI 截图（`BitBlt`），而不是 Windows 10+ 的 WGC。**�
 | WebView2 安装报 `Error 1723 / 403 Forbidden` | 用了在线引导程序 | 改用 109 独立离线包，见 3.2 |
 | WebView2 装完版本不是 109 | 拿到了新版安装包 | 用 SHA-256 核对，重新取 |
 | 进程在跑但看不到窗口 | 透明窗口 + 无 DWM 合成 | 改用 Aero 主题，或安装支持 WDDM 的显卡驱动 |
+| 弹 `Could not find the WebView2 Runtime`，但运行时文件都在 | 客户端要求的目标运行时版本（145）比包里的 109 新 | 用 6.5 的离线包；自建产物要确认编译时设了 `POINTER_WEBVIEW2_TARGET_VERSION` |
+| `msedgewebview2.exe` 起不来，事件日志报缺 `api-ms-win-crt-*` | 包里没带 UCRT（只装了 WebView2 109） | 用 6.5 的离线包，或按 4.1 装运行库 |

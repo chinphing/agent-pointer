@@ -12,6 +12,9 @@ src-tauri/gen
 # Win7 离线版安装包内置的 WebView2 109 固定版运行时（约 200MB，见
 # docs/zh-CN/deploy/windows-7.md 6.5）。CI 现下现用，不入库。
 src-tauri/webview2-fixed/
+# Win7 离线包要自带的 UCRT（ucrtbase.dll + api-ms-win-crt-*.dll），CI 从 Windows SDK
+# 的 Redist 目录现取现用，不入库。安装到安装根目录，给 pointer-app.exe 用。
+src-tauri/ucrt-x64/
 # 离线包在 CI 里的暂存目录，避免本地试跑时把 200MB 安装包带进 git status。
 win7-offline/
 

@@ -9,6 +9,9 @@ members = [
   "src-tauri",
   "tools/license-gen"
 ]
+# 手工改过的 crate 放在 vendor/ 下，由 `[patch.crates-io]` 接上。路径依赖落在
+# 工作区目录里会被自动当成成员，这里显式排除，免得它跟着工作区一起构建/测试。
+exclude = ["vendor/webview2-com"]
 resolver = "2"
 
 [workspace.package]
@@ -28,3 +31,12 @@ opt-level = 3
 
 [profile.dev.package.png]
 opt-level = 3
+
+# webview2-com 的 `CoreWebView2EnvironmentOptions::default()` 把目标浏览器版本写死成
+# 编译该 crate 时的 SDK 版本（0.39.1 是 145）。Win7 离线包自带固定版运行时 109，
+# 比 145 旧，环境创建会直接失败，客户端弹 "Could not find the WebView2 Runtime"。
+# vendor 里的副本支持用编译期环境变量 `POINTER_WEBVIEW2_TARGET_VERSION` 覆盖这个值，
+# 不设时行为与上游完全一致（在线包不受影响）。详见 vendor/README.md。
+[patch.crates-io]
+webview2-com = { path = "vendor/webview2-com" }
+

@@ -1,6 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "bundle": {
+    "resources": {
+      "ucrt-x64/": ""
+    },
     "windows": {
       "webviewInstallMode": {
         "type": "fixedRuntime",

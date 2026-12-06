@@ -285,6 +285,46 @@ jobs:
             Write-Host "verified $version signed by $($sig.SignerCertificate.Subject)"
           '
 
+      # Windows 7 has no UCRT, and the fixed runtime does not carry one: it ships
+      # vcruntime140*/msvcp140*, but every one of those DLLs imports
+      # `api-ms-win-crt-*`, which forwards into `ucrtbase.dll`. Without them
+      # `msedgewebview2.exe` cannot start on a bare Win7 — the runtime files being
+      # present is not enough. `pointer-app.exe` imports the same set, so both
+      # copies have to be inside the package:
+      #
+      #   src-tauri/webview2-fixed/  next to msedgewebview2.exe (bundled as the
+      #                              fixed runtime directory)
+      #   src-tauri/ucrt-x64/        lifted to the install root by
+      #                              bundle.resources, next to pointer-app.exe
+      #
+      # Installing vc_redist is not an option: the target machines have no
+      # administrator rights and no Windows Update.
+      - name: Stage the UCRT redistributables
+        continue-on-error: true
+        run: |
+          # App-local UCRT files ship with the Windows SDK the runner already has.
+          # Newer images keep them under a version directory; older ones keep a
+          # flat `Redist/ucrt`. Prefer the versioned copy when both exist.
+          UCRT_ROOT="/c/Program Files (x86)/Windows Kits/10/Redist"
+          UCRT_SRC=$(ls -d "$UCRT_ROOT"/*/ucrt/DLLs/x64 2>/dev/null | sort -V | tail -1)
+          if [ -z "$UCRT_SRC" ] && [ -d "$UCRT_ROOT/ucrt/DLLs/x64" ]; then
+            UCRT_SRC="$UCRT_ROOT/ucrt/DLLs/x64"
+          fi
+          if [ -z "$UCRT_SRC" ] || [ ! -d "$UCRT_SRC" ]; then
+            echo "::error::no ucrt/DLLs/x64 under Windows Kits/10/Redist"
+            ls "$UCRT_ROOT" || true
+            exit 1
+          fi
+          echo "staging UCRT from $UCRT_SRC"
+          rm -rf src-tauri/ucrt-x64
+          mkdir -p src-tauri/ucrt-x64 src-tauri/webview2-fixed
+          cp "$UCRT_SRC"/*.dll src-tauri/ucrt-x64/
+          cp "$UCRT_SRC"/*.dll src-tauri/webview2-fixed/
+          ls src-tauri/ucrt-x64 | wc -l
+          # Assert the full app-local set landed in both places instead of finding
+          # out on a customer machine.
+          python scripts/verify-win7-offline-bundle.py stage
+
       # The fixed-runtime path is baked into the binary by `generate_context!` at
       # compile time, so it has to be in TAURI_CONFIG here as well as on the
       # bundler. Compile, patch the freshly linked binary, copy it to the host
@@ -294,6 +334,13 @@ jobs:
         env:
           CC_x86_64_win7_windows_msvc: cl.exe
           CXX_x86_64_win7_windows_msvc: cl.exe
+          # Compile-time override read by the vendored `webview2-com` (see
+          # vendor/README.md). Its `CoreWebView2EnvironmentOptions::default()`
+          # asks for the runtime version it was generated from (145.x), and
+          # WebView2 refuses to start when the installed runtime is older — which
+          # the bundled 109 fixed runtime always is. Scoped to this step on
+          # purpose: the online package below must keep the SDK default.
+          POINTER_WEBVIEW2_TARGET_VERSION: 109.0.1518.78
         run: |
           TAURI_CONFIG="$(cat src-tauri/tauri.win7-fixed.conf.json)" \
             cargo build --release -p pointer-app \
@@ -301,6 +348,12 @@ jobs:
             -Z build-std=std,panic_abort \
             --target "$WIN7_TARGET"
           python scripts/patch-win7-imports.py "target/$WIN7_TARGET/release/pointer-app.exe"
+          # Assert the override reached the binary: a stale object file would
+          # otherwise ship a package that still demands 145 and fails exactly
+          # like the bug this override fixes.
+          python scripts/verify-win7-offline-bundle.py binary \
+            "target/$WIN7_TARGET/release/pointer-app.exe" \
+            --expect-version "$POINTER_WEBVIEW2_TARGET_VERSION"
           mkdir -p target/release
           cp "target/$WIN7_TARGET/release/pointer-app.exe" target/release/pointer-app.exe
           npx tauri bundle --bundles nsis --no-binary-patching \
@@ -313,6 +366,9 @@ jobs:
           mkdir -p win7-offline
           cp target/release/bundle/nsis/*.exe win7-offline/
           ls -l win7-offline
+          # Both UCRT copies and the fixed runtime have to be *inside* the
+          # installer, not merely staged on disk.
+          python scripts/verify-win7-offline-bundle.py installer win7-offline/*.exe
           SIZE=$(cat win7-offline/*.exe | wc -c)
           # The runtime is ~197MB unpacked, so an installer carrying it cannot
           # stay anywhere near the ~23MB online build. A small file means the
@@ -335,12 +391,23 @@ jobs:
           # Drop the offline installer first: whatever happens below, the upload
           # must not pick up the other package under the online artifact name.
           rm -rf target/release/bundle/nsis
+          # The offline build compiled webview2-com with the target-version
+          # override set. Cargo tracks that env var in the crate's dep-info and
+          # rebuilds, but drop the fingerprint anyway so a cache quirk cannot
+          # leave the 109 target version in the online binary.
+          rm -rf "target/$WIN7_TARGET/release/.fingerprint"/webview2-com-*
           TAURI_CONFIG="$(cat src-tauri/tauri.personal.conf.json)" \
             cargo build --release -p pointer-app \
             --features tauri/custom-protocol \
             -Z build-std=std,panic_abort \
             --target "$WIN7_TARGET"
           python scripts/patch-win7-imports.py "target/$WIN7_TARGET/release/pointer-app.exe"
+          # The online package keeps the SDK default target version. 109 in here
+          # means the offline override leaked into a build that runs on machines
+          # with an Evergreen runtime.
+          python scripts/verify-win7-offline-bundle.py binary \
+            "target/$WIN7_TARGET/release/pointer-app.exe" \
+            --forbid-version 109.0.1518.78
           mkdir -p target/release
           cp "target/$WIN7_TARGET/release/pointer-app.exe" target/release/pointer-app.exe
           npx tauri bundle --bundles nsis --no-binary-patching \

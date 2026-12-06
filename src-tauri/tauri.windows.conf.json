@@ -4,6 +4,7 @@
       {
         "label": "main",
         "create": false,
+        "title": "Pointer · AI 工作台",
         "width": 1280,
         "height": 820,
         "minWidth": 960,

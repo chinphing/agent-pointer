@@ -89,6 +89,7 @@ https://aka.ms/vs/17/release/vc_redist.x64.exe
 两种获取方式：
 
 - **从 CI 取**：`.github/workflows/win7-client.yml` 的产物 `pointer-win7-client`，解压得到 `pointer-app.exe` 和 NSIS 安装包。
+- **从 CI 取离线包**：同一个工作流的产物 `pointer-win7-client-offline`，是一个自带 WebView2 运行时的 NSIS 安装包，装完不需要再单独装 WebView2，见 6.5。
 - **本地构建**：见第 6 节。
 
 ---
@@ -141,6 +142,8 @@ reg query "HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A
 
 工作流：`.github/workflows/win7-client.yml`，只构建 Windows，约 20 分钟，产物 `pointer-win7-client`。
 
+同一个工作流还会出一个 `pointer-win7-client-offline`（见 6.5）。它多一步下载并打包 200MB 的 WebView2 固定版运行时，整体时间更长。
+
 ### 6.2 构建要点
 
 以下每一项都对应一个实际踩过的坑：
@@ -174,9 +177,44 @@ The procedure entry point EventSetInformation could not be located in advapi32.d
 
 ### 6.4 本地构建
 
+本地构建分三步：准备工具链、注册 target、编译并打补丁。前两步只做一次。
+
+**第一步：装 nightly 工具链并让它生效**
+
 ```bash
 rustup toolchain install nightly --component rust-src
 export RUSTUP_TOOLCHAIN=nightly
+```
+
+PowerShell 里对应 `$env:RUSTUP_TOOLCHAIN = "nightly"`。
+
+`rust-toolchain.toml` 写死了 `channel = "stable"`。不设这个变量，装好的 nightly 会被覆盖回 stable，`-Z build-std` 直接报错。
+
+**第二步：注册 target**
+
+`x86_64-win7-windows-msvc` 是 Tier 3 目标，rustup 不分发它，`rustup target add` 必然失败。Tauri CLI 只认 `rustup target list --installed` 里出现的名字，所以手工建一个空的 sysroot 目录让它通过检查——标准库仍然由 `-Z build-std` 从源码编译，这个目录里没有也别放任何东西。
+
+bash：
+
+```bash
+SYSROOT="$(rustc --print sysroot)"
+mkdir -p "$SYSROOT/lib/rustlib/x86_64-win7-windows-msvc"
+rustup target list --installed
+```
+
+PowerShell：
+
+```powershell
+$sysroot = rustc --print sysroot
+New-Item -ItemType Directory -Force "$sysroot/lib/rustlib/x86_64-win7-windows-msvc"
+rustup target list --installed
+```
+
+`rustc --print sysroot` 必须在第一步的 `RUSTUP_TOOLCHAIN=nightly` 生效之后再取。取到 stable 的 sysroot 时，目录建在了另一套工具链下面，Tauri CLI 照样报 target not installed，而报错信息不会提到工具链。
+
+**第三步：编译并打补丁**
+
+```bash
 # 按 6.2 配置 .cargo/config.toml 与 xcap 特性
 cargo build --release -p pointer-app \
   --features tauri/custom-protocol \
@@ -185,7 +223,85 @@ cargo build --release -p pointer-app \
 python3 scripts/patch-win7-imports.py target/x86_64-win7-windows-msvc/release/pointer-app.exe
 ```
 
+这里产出的是免安装的 `pointer-app.exe`。要出安装包不要在这个 exe 上接着打包：`tauri build` 会在 `TAURI_CONFIG` 变化时重新链接 `pointer-app.exe`，6.3 的补丁会被覆盖掉。安装包的顺序见 6.5——先编译、再打补丁、最后只打包。
+
 必须在 Windows 构建机上执行（MSVC 工具链），或在 Linux/macOS 上按 Rust 官方 `platform-support/win7-windows-msvc` 文档配置 `clang-cl` + `lld-link` + `xwin` 交叉编译。
+
+### 6.5 离线版安装包
+
+目标机器完全不能上网时用这个包。它把 WebView2 109 固定版运行时一起装进安装目录，客户端启动时不依赖系统里装的 WebView2。
+
+**为什么不能用 offlineInstaller 模式**
+
+Tauri 的 `offlineInstaller` 嵌入的是微软的 Evergreen 离线安装器。那个安装器要求 Windows 10 及以上，在 Win7 上直接失败，和 3.2 里在线引导程序是同一个问题。固定版运行时（`fixedRuntime`）是唯一能在 Win7 上落地的形式。
+
+**为什么必须锁 109.0.1518.78**
+
+109 是最后一个支持 Win7 的 WebView2 版本，110 起不再支持。固定版运行时按版本号独立发布，客户端只认配置里指定的那一份；随手换成更新的版本，Win7 上起不来。选 `.78` 是因为它是在 Win7 SP1 x64 上实测跑通的子版本（见 3.1）。
+
+**包有多大**
+
+固定版运行时解包后约 197MB，安装包因此比在线版大 100MB 上下。这是把运行时装进包里的固定成本，和构建配置无关。
+
+**覆盖配置**
+
+`src-tauri/tauri.win7-fixed.conf.json` 只加一项，其余字段仍来自 `tauri.conf.json`：
+
+```json
+{
+  "bundle": {
+    "windows": {
+      "webviewInstallMode": {
+        "type": "fixedRuntime",
+        "path": "./webview2-fixed/"
+      }
+    }
+  }
+}
+```
+
+`path` 相对 `src-tauri/`。Tauri CLI 会把这个目录自动加进 bundle resources，安装到 `<安装目录>\webview2-fixed\`，客户端再从这里加载运行时，不需要额外的 resources 条目。
+
+**本地打包**
+
+先按 6.4 完成前两步，再按下面三条命令走：
+
+```powershell
+# 1. 取固定版运行时并解包（cab 里是一层同名目录，要放的是目录内容）
+curl.exe -L -o webview2-fixed.cab https://github.com/westinyang/WebView2RuntimeArchive/releases/download/109.0.1518.78/Microsoft.WebView2.FixedVersionRuntime.109.0.1518.78.x64.cab
+expand.exe -F:* webview2-fixed.cab webview2-fixed-extract
+New-Item -ItemType Directory -Force src-tauri\webview2-fixed
+Copy-Item -Recurse webview2-fixed-extract\Microsoft.WebView2.FixedVersionRuntime.109.0.1518.78.x64\* src-tauri\webview2-fixed\
+
+# 2. 编译时把固定版路径写进程序
+$env:TAURI_CONFIG = Get-Content src-tauri\tauri.win7-fixed.conf.json -Raw
+cargo build --release -p pointer-app --features tauri/custom-protocol `
+  -Z build-std=std,panic_abort --target x86_64-win7-windows-msvc
+
+# 3. 打补丁，然后只打包、不重新编译
+python scripts/patch-win7-imports.py target\x86_64-win7-windows-msvc\release\pointer-app.exe
+npx tauri bundle --target x86_64-win7-windows-msvc --bundles nsis --no-binary-patching `
+  --config src-tauri\tauri.personal.conf.json `
+  --config src-tauri\tauri.win7-fixed.conf.json
+```
+
+`TAURI_CONFIG` 是编译期的配置合并入口，运行时加载哪个 WebView2 由它决定。`tauri bundle` 只收集资源、生成安装包，不碰编译器，所以第 3 步打上的补丁会原样进包。
+
+bash 下把第 2 步的赋值换成 `export TAURI_CONFIG="$(cat src-tauri/tauri.win7-fixed.conf.json)"`，行尾续行符换成 `\`。
+
+不要直接用 `npm run tauri:build -- --config src-tauri/tauri.win7-fixed.conf.json` 一步出包。它会重新链接 exe，把刚打好的补丁冲掉，产出的安装包在 Win7 上启动即报入口点找不到。
+
+**签名校验**
+
+cab 来自社区归档，不是微软的下载页。唯一能证明它没被替换的锚点是包里的 `msedgewebview2.exe`：Authenticode 签名有效、签发者是 Microsoft、版本号是 109。CI 里这三项任何一项不通过就中断构建，因为一个被换过的运行时在 Win7 上会以任意方式失败，事后极难定位。
+
+**装完怎么确认**
+
+安装目录下要有 `webview2-fixed\msedgewebview2.exe`。系统里没装 WebView2 也能启动，任务管理器里能看到 `msedgewebview2.exe` 子进程。把系统里的 WebView2 卸掉再启动一次，界面仍正常，说明用的是包内那份。
+
+**这个目录不入库**
+
+`src-tauri/webview2-fixed/` 已在 `.gitignore` 里，CI 每次现下现用。在线包不受影响：覆盖配置只在离线打包时显式传入，普通 `npm run tauri:build` 看不到它。
 
 ---
 

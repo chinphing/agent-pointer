@@ -9,6 +9,12 @@ target
 .codebuddy
 src-tauri/gen
 
+# Win7 离线版安装包内置的 WebView2 109 固定版运行时（约 200MB，见
+# docs/zh-CN/deploy/windows-7.md 6.5）。CI 现下现用，不入库。
+src-tauri/webview2-fixed/
+# 离线包在 CI 里的暂存目录，避免本地试跑时把 200MB 安装包带进 git status。
+win7-offline/
+
 # Per-developer control-plane defaults (see pointer.local.env.example).
 pointer.local.env
 

@@ -168,6 +168,13 @@ jobs:
         run: |
           sed -i 's/, features = \["wgc"\]//' crates/pointer-core/Cargo.toml
           grep -n '^xcap' crates/pointer-core/Cargo.toml
+          # The rewrite above is a text substitution: if the dependency line is
+          # reformatted upstream it silently matches nothing and the build keeps
+          # the WinRT import. Fail here instead of at startup on Windows 7.
+          if grep -q 'features = \["wgc"\]' crates/pointer-core/Cargo.toml; then
+            echo "::error::xcap still enables the wgc feature; the Win7 build would import WinRT"
+            exit 1
+          fi
 
       # The `cc` crate does not know this custom triple, so point it at MSVC
       # explicitly. `cl.exe` ships with the VS toolchain on windows-latest.
@@ -209,6 +216,90 @@ jobs:
           mkdir -p "$SYSROOT/lib/rustlib/$WIN7_TARGET"
           rustup target list --installed
 
+      # ---------------------------------------------------------------------
+      # Offline installer: the same client, with a fixed WebView2 109 runtime
+      # bundled next to it. The Evergreen installers are useless on Windows 7
+      # (Microsoft dropped support at 109), so a target machine with no network
+      # can only be served by a package that carries the runtime itself.
+      # ---------------------------------------------------------------------
+
+      # Microsoft only keeps the newest two runtimes, so 109 has to come from a
+      # community archive. That makes the Authenticode signature the only thing
+      # tying the download to Microsoft — the next step refuses anything else.
+      - name: Download the WebView2 109 fixed runtime
+        continue-on-error: true
+        env:
+          WEBVIEW2_FIXED_URL: https://github.com/westinyang/WebView2RuntimeArchive/releases/download/109.0.1518.78/Microsoft.WebView2.FixedVersionRuntime.109.0.1518.78.x64.cab
+        run: |
+          curl.exe -L --fail --retry 3 --retry-delay 5 -o webview2-fixed.cab "$WEBVIEW2_FIXED_URL"
+          rm -rf webview2-fixed-extract src-tauri/webview2-fixed
+          mkdir -p webview2-fixed-extract
+          # The cab carries one folder; `expand` recreates it. The fixed runtime
+          # has to sit directly in the configured path, so copy the folder that
+          # holds msedgewebview2.exe instead of the extract root.
+          expand.exe -F:* webview2-fixed.cab webview2-fixed-extract
+          WEBVIEW2_SRC="$(dirname "$(find webview2-fixed-extract -name msedgewebview2.exe -print -quit)")"
+          if [ ! -f "$WEBVIEW2_SRC/msedgewebview2.exe" ]; then
+            echo "::error::no msedgewebview2.exe in the extracted cab"
+            exit 1
+          fi
+          mkdir -p src-tauri/webview2-fixed
+          cp -r "$WEBVIEW2_SRC"/. src-tauri/webview2-fixed/
+          ls src-tauri/webview2-fixed | head -20
+
+      - name: Verify the fixed runtime is a signed Microsoft 109 build
+        continue-on-error: true
+        run: |
+          powershell -NoProfile -Command '
+            $exe = "src-tauri/webview2-fixed/msedgewebview2.exe"
+            $sig = Get-AuthenticodeSignature -FilePath $exe
+            if ($sig.Status -ne "Valid") {
+              Write-Host "::error::signature status is $($sig.Status), not Valid"
+              exit 1
+            }
+            if ($sig.SignerCertificate.Subject -notmatch "O=Microsoft Corporation") {
+              Write-Host "::error::signer is $($sig.SignerCertificate.Subject), not Microsoft"
+              exit 1
+            }
+            $version = (Get-Item $exe).VersionInfo.ProductVersion
+            if ($version -notlike "109.*") {
+              Write-Host "::error::version is $version, expected 109.x"
+              exit 1
+            }
+            Write-Host "verified $version signed by $($sig.SignerCertificate.Subject)"
+          '
+
+      # `tauri build` recompiles whenever TAURI_CONFIG changes, so bundling in the
+      # same invocation would relink the executable after the import patch above
+      # and ship an unpatched binary. Compile with the fixed-runtime config, patch
+      # the freshly linked binary, then bundle without touching the compiler.
+      - name: Package offline NSIS installer
+        continue-on-error: true
+        env:
+          CC_x86_64_win7_windows_msvc: cl.exe
+          CXX_x86_64_win7_windows_msvc: cl.exe
+        run: |
+          npm run tauri:build -- --target "$WIN7_TARGET" --no-bundle \
+            --config src-tauri/tauri.win7-fixed.conf.json
+          python scripts/patch-win7-imports.py "target/$WIN7_TARGET/release/pointer-app.exe"
+          npx tauri bundle --target "$WIN7_TARGET" --bundles nsis --no-binary-patching \
+            --config src-tauri/tauri.personal.conf.json \
+            --config src-tauri/tauri.win7-fixed.conf.json
+          # Stage the installer: the online package below writes the same
+          # bundle/nsis directory and must not be uploaded in its place.
+          mkdir -p win7-offline
+          cp target/$WIN7_TARGET/release/bundle/nsis/*.exe win7-offline/
+          ls -l win7-offline
+          SIZE=$(cat win7-offline/*.exe | wc -c)
+          # The runtime is ~197MB unpacked, so an installer carrying it cannot
+          # stay anywhere near the ~23MB online build. A small file means the
+          # resources were not collected and the package needs a system WebView2
+          # after all — exactly what this package exists to avoid.
+          if [ "$SIZE" -lt 60000000 ]; then
+            echo "::error::offline installer is $SIZE bytes; the fixed runtime was not bundled"
+            exit 1
+          fi
+
       - name: Package NSIS installer
         continue-on-error: true
         env:
@@ -234,3 +325,14 @@ jobs:
             target/x86_64-win7-windows-msvc/release/pointer-app.exe
             target/x86_64-win7-windows-msvc/release/bundle/nsis/*.exe
           if-no-files-found: warn
+
+      # The offline steps are allowed to fail without taking the online package
+      # down with them, so this upload is where a missing offline installer turns
+      # the job red.
+      - name: Upload offline client
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pointer-win7-client-offline
+          path: win7-offline/*.exe
+          if-no-files-found: error

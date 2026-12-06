@@ -192,6 +192,8 @@ npm run tauri signer generate -- -w ~/.pointer/updater.key
 
 什么时候需要这一节：员工用浏览器而不是桌面客户端来用，或者团队要共用一个模型网关。两者都不需要就跳过——员工各自在客户端里填模型 Key 即可。
 
+> **浏览器要求**：服务端 UI 最低 **Chrome 63.0.3239**（稳定版）。产物里用到 async iteration（来自终端组件），63.0.3239 起默认开启；更早的 63 开发构建（如 63.0.3205）会在解析阶段报 `Unexpected reserved word`，页面白屏。
+
 产物与客户端不同：
 
 ```bash

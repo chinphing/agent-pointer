@@ -191,6 +191,8 @@ A `.pub` file is written next to the private key. **When a `.pub` sits beside th
 
 When you need this section: employees use a browser instead of the desktop client, or the team shares one model gateway. If neither applies, skip it — each employee enters their own model API key in the client.
 
+> **Browser requirement:** the server UI needs **Chrome 63.0.3239** (stable) or newer. The bundle uses async iteration (from the terminal component), which is on by default from 63.0.3239; earlier 63 developer builds (e.g. 63.0.3205) fail at parse time with `Unexpected reserved word` and render a blank page.
+
 Its artifact differs from the client:
 
 ```bash

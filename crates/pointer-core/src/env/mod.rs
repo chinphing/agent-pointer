@@ -23,6 +23,9 @@ mod envd_backed;
 mod envd_env;
 mod envd_fs;
 mod local;
+/// 容器创建前的挂载属主修正（只有 unix 有 uid/gid；非 Linux 宿主由 docker 侧跳过）。
+#[cfg(unix)]
+pub(crate) mod mount_perms;
 pub mod mounts;
 pub mod pathmap;
 pub mod process;

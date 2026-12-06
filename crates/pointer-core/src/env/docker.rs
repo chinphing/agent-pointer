@@ -9,6 +9,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -559,6 +561,187 @@ fn resolve_image_id(program: &str, image: &str, timeout: Duration) -> Option<Str
     }
 }
 
+/// 挂载属主修正里**每条 docker 命令**的上限。
+///
+/// 解析容器内用户最多两条命令（`image inspect` + `run --entrypoint id`），合计
+/// ≤10 秒：`docker run` 那条要起一个临时容器，镜像冷的时候能到几秒，不能让它把
+/// 30 秒的创建预算吃光（剩下的要留给真正的 `docker run`）。
+#[cfg(unix)]
+const MOUNT_FIX_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 「解析不出容器内用户」进程内只告警一次：容器反复重建时不要刷屏。
+#[cfg(unix)]
+static MOUNT_FIX_RESOLVE_WARNED: Once = Once::new();
+
+/// 「属主修正失败」同样进程内只告警一次。
+#[cfg(unix)]
+static MOUNT_FIX_FAILED_WARNED: Once = Once::new();
+
+/// 容器内用户的解析结果缓存：镜像（ID 优先）→ uid/gid。
+///
+/// 解析一次要进镜像跑 `id`，按镜像缓存，进程内只付一次。
+#[cfg(unix)]
+type ContainerUserCache = parking_lot::Mutex<BTreeMap<String, super::mount_perms::ContainerUser>>;
+
+#[cfg(unix)]
+fn container_user_cache() -> &'static ContainerUserCache {
+    static CACHE: OnceLock<ContainerUserCache> = OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(BTreeMap::new()))
+}
+
+/// 创建前把**可写**挂载的宿主目录修正为容器内用户可写。
+///
+/// 背景：容器 `USER=pointer`，而 `/home/pointer` `/data` 是服务端（root）建的
+/// `root:root 755` → 容器里 `mkdir .config` 直接 Permission denied，entrypoint 的
+/// `set -e` 让容器 exit 1，envd 起不来。修法就是创建前把属主对齐到镜像的 `USER`。
+///
+/// 只碰 `read_only == false` 的挂载；任何失败都只记日志，**不阻断** `docker run`：
+/// 权限修不了时容器可能仍然起不来，但那是另一层问题（镜像里没有 sudo / 没有
+/// NOPASSWD），日志要能把两者区分开。
+///
+/// 只在 Linux 生效（运行期判定，见函数体第一段）：Docker Desktop 的宿主 uid 与
+/// 容器 uid 不是一一对应的，对它 `chmod a+rwX` 只会把用户自己的文件变成全局可写。
+/// 代码在 unix 上照常编译，好让解析/缓存逻辑能在 macOS 上跑单测。
+#[cfg(unix)]
+fn ensure_writable_mounts(spec: &DockerSpec, image_id: Option<&str>, budget: &CreateBudget) {
+    if !cfg!(target_os = "linux") {
+        log::debug!("docker: 非 Linux 宿主（Docker Desktop）不修正挂载属主");
+        return;
+    }
+    let mounts = super::mount_perms::writable_mounts(&spec.mounts);
+    if mounts.is_empty() {
+        return;
+    }
+    let timeout = budget.slice(MOUNT_FIX_TIMEOUT);
+    if timeout.is_zero() {
+        log::debug!("docker: 创建预算已耗尽，跳过挂载属主修正");
+        return;
+    }
+    // 缓存键用镜像 ID：重建镜像后 ID 变，uid 要重新解析。
+    let image_key = image_id.unwrap_or(spec.image.as_str());
+    let resolved = resolve_container_user(&budget.program, &spec.image, image_key, timeout);
+    let Some(user) = resolved else {
+        MOUNT_FIX_RESOLVE_WARNED.call_once(|| {
+            log::warn!(
+                "docker: 解析不出镜像 {} 的容器内用户，跳过挂载属主修正\
+                 （容器内用户可能写不了 /home/pointer 或 /data）",
+                spec.image
+            );
+        });
+        return;
+    };
+    if user.uid == 0 {
+        log::debug!(
+            "docker: 镜像 {} 以 root 运行，不需要修正挂载属主",
+            spec.image
+        );
+        return;
+    }
+    for host in mounts {
+        let outcome = super::mount_perms::ensure_writable_tree(host, user);
+        if outcome.changed() {
+            log::info!(
+                "docker: 挂载 {} 已修正为容器用户 uid={} gid={}（chown {} / chmod {}，扫描 {} 项）",
+                host.display(),
+                user.uid,
+                user.gid,
+                outcome.chowned,
+                outcome.chmodded,
+                outcome.visited
+            );
+        } else {
+            log::debug!(
+                "docker: 挂载 {} 对容器用户 uid={} 已可写（扫描 {} 项）",
+                host.display(),
+                user.uid,
+                outcome.visited
+            );
+        }
+        if outcome.failed > 0 {
+            MOUNT_FIX_FAILED_WARNED.call_once(|| {
+                log::warn!(
+                    "docker: 挂载 {} 有 {} 项没能修正（服务端是否以 root 运行？）；\
+                     容器仍可能因写不了 /home/pointer 或 /data 而 exit 1——\
+                     若如此请另查镜像里的 sudo / entrypoint",
+                    host.display(),
+                    outcome.failed
+                );
+            });
+        }
+    }
+}
+
+/// 非 unix 宿主（Windows）：没有 uid/gid，什么都不做。
+#[cfg(not(unix))]
+fn ensure_writable_mounts(_spec: &DockerSpec, _image_id: Option<&str>, _budget: &CreateBudget) {}
+
+/// 镜像的容器内用户（uid/gid），按镜像缓存。
+///
+/// 只缓存**成功**结果：解析失败多半是瞬时的（引擎刚起、临时容器起不来），
+/// 缓存下来会让整个进程生命周期都不再修正挂载——那比多起一次临时容器糟糕得多。
+#[cfg(unix)]
+fn resolve_container_user(
+    program: &str,
+    image: &str,
+    image_key: &str,
+    timeout: Duration,
+) -> Option<super::mount_perms::ContainerUser> {
+    if let Some(cached) = container_user_cache().lock().get(image_key).copied() {
+        return Some(cached);
+    }
+    // 别在持锁时起容器：镜像冷的时候这条能跑几秒。
+    let resolved = lookup_container_user(program, image, timeout)?;
+    container_user_cache()
+        .lock()
+        .insert(image_key.to_string(), resolved);
+    Some(resolved)
+}
+
+#[cfg(unix)]
+fn lookup_container_user(
+    program: &str,
+    image: &str,
+    timeout: Duration,
+) -> Option<super::mount_perms::ContainerUser> {
+    use super::mount_perms::{parse_id_output, parse_image_user, ContainerUser, ImageUser};
+
+    let args = ["image", "inspect", "--format", "{{.Config.User}}", image];
+    let out = run_docker_cmd(program, &args, timeout).ok()?;
+    if !out.status.success() {
+        log::info!(
+            "docker: 读镜像 {image} 的 USER 失败：{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        return None;
+    }
+    match parse_image_user(&String::from_utf8_lossy(&out.stdout)) {
+        ImageUser::Root => Some(ContainerUser { uid: 0, gid: 0 }),
+        ImageUser::Numeric { uid, gid } => Some(ContainerUser { uid, gid }),
+        ImageUser::Lookup(user) => {
+            // 用户名 → uid/gid：进镜像跑一次 `id`。位置参数覆盖镜像 CMD，
+            // 不会真的跑 entrypoint。
+            let args = ["run", "--rm", "--entrypoint", "id", image, user.as_str()];
+            let out = run_docker_cmd(program, &args, timeout).ok()?;
+            if !out.status.success() {
+                log::info!(
+                    "docker: 镜像 {image} 里 `id {user}` 失败：{}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let parsed = parse_id_output(&stdout);
+            if parsed.is_none() {
+                log::info!(
+                    "docker: 镜像 {image} 的 `id {user}` 输出无法解析：{}",
+                    stdout.trim()
+                );
+            }
+            parsed
+        }
+    }
+}
+
 /// `create` 内的一条生命周期命令：受总预算约束；超时一律报「容器创建超时」。
 fn lifecycle_step(
     container: &str,
@@ -786,6 +969,11 @@ impl DockerEnv {
 
         if !reusable {
             let _ = lifecycle_step(container, budget, &["rm", "-f", container]);
+
+            // 容器以 `USER=pointer` 跑，bind 进来的 home/data 却是服务端（root）建的：
+            // 容器里 `mkdir .config` 直接 Permission denied，entrypoint 的 `set -e`
+            // 让容器 exit 1。创建前把可写挂载的属主对齐到容器用户（失败只记日志）。
+            ensure_writable_mounts(&spec, image_id.as_deref(), budget);
 
             // 宿主界面语言只在这里读一次：注入后容器就固定了，重建才变。
             let ui_locale = crate::ui_locale::host_ui_locale();
@@ -1764,6 +1952,124 @@ mod tests {
         assert!(
             !log.lines().any(|line| line.starts_with("rm -f")),
             "探活失败不该触发清理，实际调用：{log}"
+        );
+    }
+
+    /// 假 docker：`image inspect` 给 `USER`，`run --entrypoint id` 给 uid/gid。
+    #[cfg(unix)]
+    fn fake_docker_with_user(dir: &Path, config_user: &str, id_output: &str) -> (PathBuf, PathBuf) {
+        let calls = dir.join("calls.log");
+        let body = format!(
+            "echo \"$@\" >> '{calls}'\n\
+             if [ \"$1\" = \"image\" ]; then printf '{config_user}\\n'; exit 0; fi\n\
+             printf '{id_output}\\n'",
+            calls = calls.display()
+        );
+        (fake_docker_script(dir, &body), calls)
+    }
+
+    /// 容器内用户从镜像解析：`USER pointer` → 进镜像跑一次 `id`。
+    #[test]
+    #[cfg(unix)]
+    fn container_user_comes_from_the_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let (docker, calls) = fake_docker_with_user(
+            dir.path(),
+            "pointer",
+            "uid=1000(pointer) gid=1000(pointer) groups=1000(pointer),27(sudo)",
+        );
+        let image = "pointer-sandbox-headless:latest";
+
+        let user = resolve_container_user(
+            docker.to_str().unwrap(),
+            image,
+            image,
+            DOCKER_LIFECYCLE_TIMEOUT,
+        )
+        .expect("应该解析出容器内用户");
+
+        assert_eq!((user.uid, user.gid), (1000, 1000));
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            log.contains(&format!(
+                "image inspect --format {{{{.Config.User}}}} {image}"
+            )),
+            "{log}"
+        );
+        assert!(
+            log.contains(&format!("run --rm --entrypoint id {image} pointer")),
+            "{log}"
+        );
+    }
+
+    /// `USER 1000:1000` 已经写死成数字：不必再起一个临时容器问 `id`。
+    #[test]
+    #[cfg(unix)]
+    fn numeric_image_user_needs_no_id_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (docker, calls) = fake_docker_with_user(dir.path(), "1000:1000", "unused");
+        let image = "pointer-sandbox-numeric:latest";
+
+        let user = resolve_container_user(
+            docker.to_str().unwrap(),
+            image,
+            image,
+            DOCKER_LIFECYCLE_TIMEOUT,
+        )
+        .expect("数字 uid:gid 应直接可用");
+
+        assert_eq!((user.uid, user.gid), (1000, 1000));
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(log.lines().count(), 1, "只该查一次 image config：{log}");
+    }
+
+    /// 解析结果按镜像缓存：容器反复重建也只付一次临时容器的钱。
+    #[test]
+    #[cfg(unix)]
+    fn container_user_lookup_is_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let (docker, calls) =
+            fake_docker_with_user(dir.path(), "pointer", "uid=1000(pointer) gid=1000(pointer)");
+        // 进程级缓存：用独占的镜像名，别和别的用例串。
+        let image = "pointer-sandbox-cache-test:latest";
+        let program = docker.to_str().unwrap();
+
+        let first = resolve_container_user(program, image, image, DOCKER_LIFECYCLE_TIMEOUT);
+        let second = resolve_container_user(program, image, image, DOCKER_LIFECYCLE_TIMEOUT);
+
+        assert_eq!(first, second);
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(
+            log.lines().count(),
+            2,
+            "第二次应命中缓存（image inspect + id 各一次）：{log}"
+        );
+    }
+
+    /// 非 Linux 宿主（Docker Desktop）一个字节都不改：宿主 uid 与容器 uid 不是
+    /// 一一对应的，`chmod a+rwX` 只会把用户自己的文件变成全局可写。
+    #[test]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn mount_fix_is_inert_off_linux() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join("data");
+        std::fs::create_dir(&host).unwrap();
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut spec = spec_for_args();
+        spec.mounts = vec![super::super::pathmap::Mount::new(
+            &host,
+            crate::env::mounts::GUEST_DATA,
+            false,
+        )];
+
+        ensure_writable_mounts(&spec, None, &CreateBudget::new(DOCKER_CREATE_DEADLINE));
+
+        assert_eq!(
+            std::fs::symlink_metadata(&host).unwrap().mode() & 0o777,
+            0o500,
+            "非 Linux 不该动挂载权限"
         );
     }
 }

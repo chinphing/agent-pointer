@@ -160,15 +160,27 @@ impl DockerSpec {
 /// v18 → v19：envd 改由**镜像自带**（`docker/base.Dockerfile` 从 e2b-local 取二进制），
 ///   不再从宿主 bind 挂载——生产客户机上没有那个文件。旧容器里没有二进制，
 ///   必须靠版本号重建。
+/// v19 → v20：容器契约有两处变化，老容器按旧参数建、必须重建：
+///   - 容器内建不了 user namespace 时，创建参数加
+///     `--security-opt seccomp=unconfined`（容器内 Chrome 的 setuid sandbox 要
+///     `CLONE_NEWUSER`，被 Docker 默认 seccomp profile 拦掉就起不来）。老容器是按
+///     旧参数建的，seccomp 限制对它们照样生效（envd 起来也没用，Chrome 照样崩）；
+///   - 创建前把**可写**挂载的属主对齐到容器内用户（`users/<uid>/{home,data}` 是
+///     服务端 root 建的，容器里 `USER=pointer` 写不了，entrypoint 直接 exit 1）。
 ///
 /// 现在镜像**内容**（`docker image inspect` 的 ID）也进指纹（见
 /// [`DockerSpec::fingerprint`]），重建镜像不必再 +1；这个常量只管容器契约。
-const SPEC_VERSION: u32 = 19; // v18 起 x11vnc 带 -xrandr；v19 起 envd 由镜像自带
+const SPEC_VERSION: u32 = 20; // v18 起 x11vnc 带 -xrandr；v19 起 envd 由镜像自带；v20 起按需放开 seccomp + 可写挂载属主对齐
 
 /// 构造 `docker run` 参数。
 ///
 /// `include_disk_limit` 单独拿出来，是因为 `--storage-opt size=` 只在
 /// Linux + overlay2/xfs(pquota) 上支持，macOS 会直接报错——调用方需要能重试。
+///
+/// `seccomp_unconfined` 同理由调用方探测决定（见 [`relax_seccomp_for_userns`]）：
+/// Docker 默认 seccomp profile 会拦掉容器内带 `CLONE_NEWUSER` 的 unshare/clone，
+/// Chrome 的 setuid sandbox 因此起不来。**只有探测证明容器内建不了 user namespace
+/// 才放开**——默认 profile 是安全边界，不能无脑去掉。
 ///
 /// `ui_locale` 是**宿主**界面语言（见 [`crate::ui_locale`]），容器创建时定死；
 /// `None` 表示解析不出来，那就一个环境变量都不注入。
@@ -177,6 +189,7 @@ fn run_args(
     fingerprint: &str,
     vnc_password: Option<&str>,
     include_disk_limit: bool,
+    seccomp_unconfined: bool,
     ui_locale: Option<&crate::ui_locale::UiLocale>,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -248,6 +261,14 @@ fn run_args(
             args.push("--storage-opt".into());
             args.push(format!("size={mb}m"));
         }
+    }
+    // 容器内建不了 user namespace 时放开 seccomp：Docker 默认 profile 会拒绝带
+    // `CLONE_NEWUSER` 的 unshare/clone，容器里 Chrome 的 setuid sandbox 因此起不来
+    // （`Failed to move to new namespace … errno = Operation not permitted`）。
+    // 只有探测证明不支持才加（见 `relax_seccomp_for_userns`）。
+    if seccomp_unconfined {
+        args.push("--security-opt".into());
+        args.push("seccomp=unconfined".into());
     }
     args.push("--workdir".into());
     args.push(spec.workdir.display().to_string());
@@ -742,6 +763,156 @@ fn lookup_container_user(
     }
 }
 
+/// 容器内 user namespace 探测的上限。
+///
+/// 探测要起一个临时容器（`docker run --rm --entrypoint sh … -c 'unshare --user true'`），
+/// 冷镜像能到几秒；上限 5 秒，超时按「不支持」处理，不吃 30 秒的创建预算。
+#[cfg(unix)]
+const USERNS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 「探测没结论」进程内只告警一次。
+#[cfg(unix)]
+static USERNS_PROBE_WARNED: Once = Once::new();
+
+/// user namespace 探测结果缓存：镜像（ID 优先）→ 容器内能否建 userns。
+#[cfg(unix)]
+type UsernsCache = parking_lot::Mutex<BTreeMap<String, bool>>;
+
+#[cfg(unix)]
+fn userns_cache() -> &'static UsernsCache {
+    static CACHE: OnceLock<UsernsCache> = OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(BTreeMap::new()))
+}
+
+/// 探测结论 → 是否要放开 seccomp。
+///
+/// 只有**明确支持**才保留 Docker 默认 seccomp profile；`None`（探测没结论）也放开：
+/// 宁可多放开一层 syscall 过滤，也不要让容器里的 Chrome 起不来。
+#[cfg(unix)]
+fn seccomp_relaxation(probe: Option<bool>) -> bool {
+    probe != Some(true)
+}
+
+/// 创建前判断要不要给容器加 `--security-opt seccomp=unconfined`。
+///
+/// 背景：容器里 Chrome 的 setuid sandbox 要建 user namespace。Ubuntu 宿主上
+/// `kernel.apparmor_restrict_unprivileged_userns=1`，但**拦路的是 Docker 默认 seccomp
+/// profile**（对带 `CLONE_NEWUSER` 的 unshare/clone 的限制），不是 AppArmor——现场
+/// 实测 `apparmor=unconfined` 仍 EPERM，`seccomp=unconfined` 才 exit=0。
+///
+/// 探测必须**在容器内**做：宿主侧 `unshare --user true` 成功完全不能作为依据
+/// （现场就是宿主 exit=0、容器 exit=1）。
+///
+/// 只在 Linux 生效：Docker Desktop 的 userns 本来就放行，不该无谓放宽。
+#[cfg(unix)]
+fn relax_seccomp_for_userns(
+    spec: &DockerSpec,
+    image_id: Option<&str>,
+    budget: &CreateBudget,
+) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let timeout = budget.slice(USERNS_PROBE_TIMEOUT);
+    if timeout.is_zero() {
+        log::debug!("docker: 创建预算已耗尽，跳过 user namespace 探测（按默认 seccomp 创建）");
+        return false;
+    }
+    // 缓存键用镜像 ID：重建镜像后 ID 变，要重新探。
+    let image_key = image_id.unwrap_or(spec.image.as_str());
+    let probe = resolve_userns_support(&budget.program, &spec.image, image_key, timeout);
+    if probe.is_none() {
+        USERNS_PROBE_WARNED.call_once(|| {
+            log::warn!(
+                "docker: 容器内 user namespace 探测没有结论（超时或引擎报错），\
+                 本次按「不支持」处理并放开 seccomp；下次创建会重试"
+            );
+        });
+    }
+    let relax = seccomp_relaxation(probe);
+    if relax {
+        log::info!(
+            "docker: 容器 {} 加 --security-opt seccomp=unconfined\
+             （容器内 Chrome 沙箱需要 CLONE_NEWUSER，默认 seccomp profile 拦住了）",
+            spec.container
+        );
+    } else {
+        log::debug!("docker: 容器内 user namespace 可用，按默认 seccomp 创建");
+    }
+    relax
+}
+
+/// 非 unix 宿主（Windows）：没有这条 docker 沙箱路径，不加标志。
+#[cfg(not(unix))]
+fn relax_seccomp_for_userns(
+    _spec: &DockerSpec,
+    _image_id: Option<&str>,
+    _budget: &CreateBudget,
+) -> bool {
+    false
+}
+
+/// 探测结论，按镜像缓存（**只缓存有结论的结果**：超时 / 引擎报错下次重试）。
+#[cfg(unix)]
+fn resolve_userns_support(
+    program: &str,
+    image: &str,
+    image_key: &str,
+    timeout: Duration,
+) -> Option<bool> {
+    if let Some(cached) = userns_cache().lock().get(image_key).copied() {
+        return Some(cached);
+    }
+    // 别在持锁时起容器：镜像冷的时候这条能跑几秒。
+    let supported = probe_userns(program, image, timeout)?;
+    userns_cache()
+        .lock()
+        .insert(image_key.to_string(), supported);
+    Some(supported)
+}
+
+/// 在**容器内**跑 `unshare --user true`：退出码 0 = 能建 user namespace。
+///
+/// `None` 表示探测本身没跑通（超时 / 引擎报错）：调用方按「不支持」处理，但不缓存。
+#[cfg(unix)]
+fn probe_userns(program: &str, image: &str, timeout: Duration) -> Option<bool> {
+    // `--entrypoint sh` + `-c` 绕过镜像 entrypoint：不会拉起 X / openbox / 浏览器。
+    let args = [
+        "run",
+        "--rm",
+        "--entrypoint",
+        "sh",
+        image,
+        "-c",
+        "unshare --user true",
+    ];
+    let out = match run_docker_cmd(program, &args, timeout) {
+        Ok(out) => out,
+        Err(err) => {
+            log::info!("docker: 探测镜像 {image} 的 user namespace 失败（{err:#}）");
+            return None;
+        }
+    };
+    if out.status.success() {
+        return Some(true);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // 127 / "not found" = 镜像里没有 unshare（util-linux）。同样按「不支持」处理，
+    // 但日志要和「被 seccomp 拒绝」区分开，否则查不到根因。
+    if out.status.code() == Some(127) || stderr.contains("not found") {
+        log::info!(
+            "docker: 镜像 {image} 里没有 unshare（util-linux），无法探测 user namespace；按不支持处理"
+        );
+    } else {
+        log::info!(
+            "docker: 容器内无法创建 user namespace（exit={:?}：{}）；按不支持处理",
+            out.status.code(),
+            stderr.trim()
+        );
+    }
+    Some(false)
+}
+
 /// `create` 内的一条生命周期命令：受总预算约束；超时一律报「容器创建超时」。
 fn lifecycle_step(
     container: &str,
@@ -975,6 +1146,11 @@ impl DockerEnv {
             // 让容器 exit 1。创建前把可写挂载的属主对齐到容器用户（失败只记日志）。
             ensure_writable_mounts(&spec, image_id.as_deref(), budget);
 
+            // 容器里 Chrome 的 setuid sandbox 要建 user namespace；Docker 默认 seccomp
+            // profile 在 Ubuntu 上把它拦掉（"Failed to move to new namespace"）。
+            // 探测（在容器内跑 `unshare --user true`）不支持才放开 seccomp。
+            let seccomp_unconfined = relax_seccomp_for_userns(&spec, image_id.as_deref(), budget);
+
             // 宿主界面语言只在这里读一次：注入后容器就固定了，重建才变。
             let ui_locale = crate::ui_locale::host_ui_locale();
             if let Some(locale) = &ui_locale {
@@ -986,6 +1162,7 @@ impl DockerEnv {
                 &fingerprint,
                 vnc_password.as_deref(),
                 true,
+                seccomp_unconfined,
                 ui_locale.as_ref(),
             );
             let mut out = lifecycle_step(container, budget, &as_arg_refs(&args))?;
@@ -1002,6 +1179,7 @@ impl DockerEnv {
                         &fingerprint,
                         vnc_password.as_deref(),
                         false,
+                        seccomp_unconfined,
                         ui_locale.as_ref(),
                     );
                     out = lifecycle_step(container, budget, &as_arg_refs(&args))?;
@@ -1493,7 +1671,7 @@ mod tests {
     #[test]
     fn run_args_carry_limits_and_mounts() {
         let spec = spec_for_args();
-        let args = run_args(&spec, "abc123", None, true, None).join(" ");
+        let args = run_args(&spec, "abc123", None, true, false, None).join(" ");
         assert!(args.contains("-v /host/data:/data"), "{args}");
         assert!(args.contains("--cpus 2"), "{args}");
         assert!(args.contains("--memory 2048m"), "{args}");
@@ -1512,7 +1690,7 @@ mod tests {
     #[test]
     fn disk_limit_can_be_dropped_for_unsupported_platforms() {
         let spec = spec_for_args();
-        let args = run_args(&spec, "abc123", None, false, None).join(" ");
+        let args = run_args(&spec, "abc123", None, false, false, None).join(" ");
         assert!(!args.contains("--storage-opt"), "{args}");
         assert!(args.contains("--memory 2048m"), "{args}");
     }
@@ -1521,7 +1699,7 @@ mod tests {
     fn desktop_tier_publishes_vnc_with_password() {
         let mut spec = spec_for_args();
         spec.tier = super::super::provider::Tier::Desktop;
-        let args = run_args(&spec, "h", Some("abcd2345"), true, None).join(" ");
+        let args = run_args(&spec, "h", Some("abcd2345"), true, false, None).join(" ");
         assert!(args.contains("-p 127.0.0.1::5900"), "{args}");
         assert!(args.contains("-p 127.0.0.1::6080"), "{args}");
         assert!(args.contains("-e POINTER_VNC_PASSWORD=abcd2345"), "{args}");
@@ -1533,12 +1711,12 @@ mod tests {
     fn desktop_tier_does_not_publish_cdp() {
         let mut spec = spec_for_args();
         spec.tier = super::super::provider::Tier::Desktop;
-        let args = run_args(&spec, "h", None, true, None).join(" ");
+        let args = run_args(&spec, "h", None, true, false, None).join(" ");
         assert!(!args.contains("9222"), "{args}");
         assert!(!args.contains("0.0.0.0:9222"), "{args}");
 
         // 无桌面档位没有浏览器，同样不该出现 9222。
-        let headless = run_args(&spec_for_args(), "h", None, true, None).join(" ");
+        let headless = run_args(&spec_for_args(), "h", None, true, false, None).join(" ");
         assert!(!headless.contains("9222"), "{headless}");
     }
 
@@ -1548,7 +1726,7 @@ mod tests {
     fn run_args_inject_host_ui_locale() {
         let spec = spec_for_args();
         let locale = crate::ui_locale::UiLocale::parse("zh_CN.UTF-8").expect("zh_CN");
-        let args = run_args(&spec, "abc123", None, true, Some(&locale)).join(" ");
+        let args = run_args(&spec, "abc123", None, true, false, Some(&locale)).join(" ");
         assert!(args.contains("-e LANG=zh_CN.UTF-8"), "{args}");
         assert!(args.contains("-e LC_ALL=zh_CN.UTF-8"), "{args}");
         assert!(args.contains("-e LANGUAGE=zh_CN"), "{args}");
@@ -1559,7 +1737,7 @@ mod tests {
     #[test]
     fn run_args_skip_locale_env_when_unknown() {
         let spec = spec_for_args();
-        let args = run_args(&spec, "abc123", None, true, None).join(" ");
+        let args = run_args(&spec, "abc123", None, true, false, None).join(" ");
         assert!(!args.contains("POINTER_UI_LANG"), "{args}");
         assert!(!args.contains("-e LANG="), "{args}");
     }
@@ -2071,5 +2249,130 @@ mod tests {
             0o500,
             "非 Linux 不该动挂载权限"
         );
+    }
+
+    /// 探测结论 → 是否放开 seccomp：只有明确「支持」才保留 Docker 默认 profile。
+    #[test]
+    #[cfg(unix)]
+    fn seccomp_relaxation_only_when_userns_is_unavailable() {
+        assert!(
+            !seccomp_relaxation(Some(true)),
+            "能建 userns 就别动 seccomp"
+        );
+        assert!(seccomp_relaxation(Some(false)));
+        assert!(
+            seccomp_relaxation(None),
+            "探测没结论也按不支持处理：宁多放开一层，也别让 Chrome 起不来"
+        );
+    }
+
+    /// 探测必须**在容器内**跑：`docker run --rm --entrypoint sh <image> -c 'unshare --user true'`。
+    /// 宿主侧的 `unshare` 结果不能当依据（现场就是宿主 0、容器 1）。
+    #[test]
+    #[cfg(unix)]
+    fn userns_probe_runs_inside_the_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let docker = fake_docker_script(
+            dir.path(),
+            &format!("echo \"$@\" >> '{}'\nexit 0", calls.display()),
+        );
+        let image = "pointer-sandbox-headless:latest";
+
+        let probe = probe_userns(docker.to_str().unwrap(), image, DOCKER_LIFECYCLE_TIMEOUT);
+
+        assert_eq!(probe, Some(true));
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            log.contains(&format!(
+                "run --rm --entrypoint sh {image} -c unshare --user true"
+            )),
+            "探测要在容器里跑 unshare，且绕开镜像 entrypoint：{log}"
+        );
+    }
+
+    /// 退出码非 0（seccomp 拒绝 / 镜像里没有 unshare）→ 判定不支持。
+    #[test]
+    #[cfg(unix)]
+    fn userns_probe_reads_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker_script(
+            dir.path(),
+            "echo 'unshare: unshare failed: Operation not permitted' >&2\nexit 1",
+        );
+        let probe = probe_userns(docker.to_str().unwrap(), "img", DOCKER_LIFECYCLE_TIMEOUT);
+        assert_eq!(probe, Some(false));
+
+        let missing = fake_docker_script(dir.path(), "echo 'unshare: not found' >&2\nexit 127");
+        let probe = probe_userns(missing.to_str().unwrap(), "img", DOCKER_LIFECYCLE_TIMEOUT);
+        assert_eq!(probe, Some(false), "没有 unshare 也按不支持处理");
+    }
+
+    /// 探测挂死 → 硬超时、无结论（不缓存），不能拖住容器创建。
+    #[test]
+    #[cfg(unix)]
+    fn userns_probe_times_out_without_conclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_hung_docker(dir.path());
+
+        let started = Instant::now();
+        let probe = probe_userns(docker.to_str().unwrap(), "img", Duration::from_millis(300));
+
+        assert_eq!(probe, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "探测必须按上限返回，实际 {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 结论按镜像缓存：同一镜像第二次不再起临时容器。
+    #[test]
+    #[cfg(unix)]
+    fn userns_probe_result_is_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let docker = fake_docker_script(
+            dir.path(),
+            &format!("echo \"$@\" >> '{}'\nexit 1", calls.display()),
+        );
+        // 进程级缓存：用独占的镜像名，别和别的用例串。
+        let image = "pointer-sandbox-userns-cache:latest";
+        let program = docker.to_str().unwrap();
+
+        let first = resolve_userns_support(program, image, image, DOCKER_LIFECYCLE_TIMEOUT);
+        let second = resolve_userns_support(program, image, image, DOCKER_LIFECYCLE_TIMEOUT);
+
+        assert_eq!(first, Some(false));
+        assert_eq!(second, Some(false));
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(log.lines().count(), 1, "第二次应命中缓存：{log}");
+    }
+
+    /// 参数拼装：只有需要时才加 `--security-opt seccomp=unconfined`。
+    #[test]
+    fn run_args_add_seccomp_unconfined_only_when_probe_says_so() {
+        let spec = spec_for_args();
+
+        let relaxed = run_args(&spec, "abc123", None, true, true, None).join(" ");
+        assert!(
+            relaxed.contains("--security-opt seccomp=unconfined"),
+            "{relaxed}"
+        );
+
+        let default = run_args(&spec, "abc123", None, true, false, None).join(" ");
+        assert!(!default.contains("--security-opt"), "{default}");
+    }
+
+    /// 非 Linux（Docker Desktop）不加标志：那边 userns 本来就放行，不该无谓放宽 seccomp。
+    #[test]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn seccomp_relaxation_is_inert_off_linux() {
+        let spec = spec_for_args();
+        assert!(!relax_seccomp_for_userns(
+            &spec,
+            None,
+            &CreateBudget::new(DOCKER_CREATE_DEADLINE)
+        ));
     }
 }

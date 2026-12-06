@@ -204,18 +204,16 @@ jobs:
       # runs. `scripts/patch-win7-imports.py` rewrites the name in place; both
       # packaging steps below run it on the binary they are about to bundle, and
       # assert with `--check` that it survived. There is deliberately no standalone
-      # patch step: `tauri build` relinks the executable whenever TAURI_CONFIG
-      # changes, so a patch applied before the last compile is thrown away.
+      # patch step: recompiling with a different TAURI_CONFIG relinks the
+      # executable, so a patch applied before the last compile is thrown away.
 
-      # The Tauri CLI refuses any target missing from `rustup target list`,
-      # and Tier 3 targets are never distributed by rustup. Creating the
-      # sysroot directory makes the target show up as installed so the
-      # bundler accepts it; std itself still comes from build-std.
-      - name: Register target with rustup for the bundler
-        run: |
-          SYSROOT="$(rustc --print sysroot)"
-          mkdir -p "$SYSROOT/lib/rustlib/$WIN7_TARGET"
-          rustup target list --installed
+      # Packaging never passes `--target`. `tauri-cli` validates the triple against
+      # `rustup target list`, which reads the toolchain manifest — a Tier 3 target
+      # is never in it, and creating `lib/rustlib/<triple>` does not change that
+      # (a step here used to try exactly that, and the CLI still rejected the
+      # target). So each packaging step compiles with `cargo build --target`, which
+      # accepts any triple, patches the result, copies it to the host target
+      # directory, and lets `tauri bundle` package the host build.
 
       # ---------------------------------------------------------------------
       # Offline installer: the same client, with a fixed WebView2 109 runtime
@@ -280,28 +278,33 @@ jobs:
             Write-Host "verified $version signed by $($sig.SignerCertificate.Subject)"
           '
 
-      # `tauri build` recompiles whenever TAURI_CONFIG changes, so bundling in the
-      # same invocation would relink the executable after the import patch and
-      # ship an unpatched binary. Compile with the fixed-runtime config, patch
-      # the freshly linked binary, then bundle without touching the compiler.
+      # The fixed-runtime path is baked into the binary by `generate_context!` at
+      # compile time, so it has to be in TAURI_CONFIG here as well as on the
+      # bundler. Compile, patch the freshly linked binary, copy it to the host
+      # target directory, then bundle without recompiling.
       - name: Package offline NSIS installer
         continue-on-error: true
         env:
           CC_x86_64_win7_windows_msvc: cl.exe
           CXX_x86_64_win7_windows_msvc: cl.exe
         run: |
-          npm run tauri:build -- --target "$WIN7_TARGET" --no-bundle \
-            --config src-tauri/tauri.win7-fixed.conf.json
+          TAURI_CONFIG="$(cat src-tauri/tauri.win7-fixed.conf.json)" \
+            cargo build --release -p pointer-app \
+            --features tauri/custom-protocol \
+            -Z build-std=std,panic_abort \
+            --target "$WIN7_TARGET"
           python scripts/patch-win7-imports.py "target/$WIN7_TARGET/release/pointer-app.exe"
-          npx tauri bundle --target "$WIN7_TARGET" --bundles nsis --no-binary-patching \
+          mkdir -p target/release
+          cp "target/$WIN7_TARGET/release/pointer-app.exe" target/release/pointer-app.exe
+          npx tauri bundle --bundles nsis --no-binary-patching \
             --config src-tauri/tauri.personal.conf.json \
             --config src-tauri/tauri.win7-fixed.conf.json
           # Bundling must not have touched the binary; assert instead of assuming.
-          python scripts/patch-win7-imports.py --check "target/$WIN7_TARGET/release/pointer-app.exe"
+          python scripts/patch-win7-imports.py --check target/release/pointer-app.exe
           # Stage the installer: the online package below writes the same
           # bundle/nsis directory and must not be uploaded in its place.
           mkdir -p win7-offline
-          cp target/$WIN7_TARGET/release/bundle/nsis/*.exe win7-offline/
+          cp target/release/bundle/nsis/*.exe win7-offline/
           ls -l win7-offline
           SIZE=$(cat win7-offline/*.exe | wc -c)
           # The runtime is ~197MB unpacked, so an installer carrying it cannot
@@ -313,21 +316,30 @@ jobs:
             exit 1
           fi
 
-      # Same three commands as the offline step, without the fixed-runtime config:
-      # bundling in the same `tauri build` invocation would relink the executable
-      # and ship the unpatched binary that fails on Windows 7 at startup.
+      # Same steps as the offline package, without the fixed-runtime config. The
+      # explicit TAURI_CONFIG also forces the relink that replaces the offline
+      # binary, so this package cannot inherit the fixed-runtime path.
       - name: Package NSIS installer
         continue-on-error: true
         env:
           CC_x86_64_win7_windows_msvc: cl.exe
           CXX_x86_64_win7_windows_msvc: cl.exe
         run: |
-          npm run tauri:build -- --target "$WIN7_TARGET" --no-bundle
+          # Drop the offline installer first: whatever happens below, the upload
+          # must not pick up the other package under the online artifact name.
+          rm -rf target/release/bundle/nsis
+          TAURI_CONFIG="$(cat src-tauri/tauri.personal.conf.json)" \
+            cargo build --release -p pointer-app \
+            --features tauri/custom-protocol \
+            -Z build-std=std,panic_abort \
+            --target "$WIN7_TARGET"
           python scripts/patch-win7-imports.py "target/$WIN7_TARGET/release/pointer-app.exe"
-          npx tauri bundle --target "$WIN7_TARGET" --bundles nsis --no-binary-patching \
+          mkdir -p target/release
+          cp "target/$WIN7_TARGET/release/pointer-app.exe" target/release/pointer-app.exe
+          npx tauri bundle --bundles nsis --no-binary-patching \
             --config src-tauri/tauri.personal.conf.json
           # Bundling must not have touched the binary; assert instead of assuming.
-          python scripts/patch-win7-imports.py --check "target/$WIN7_TARGET/release/pointer-app.exe"
+          python scripts/patch-win7-imports.py --check target/release/pointer-app.exe
 
       - name: Upload build log
         if: failure()
@@ -344,7 +356,7 @@ jobs:
           name: pointer-win7-client
           path: |
             target/x86_64-win7-windows-msvc/release/pointer-app.exe
-            target/x86_64-win7-windows-msvc/release/bundle/nsis/*.exe
+            target/release/bundle/nsis/*.exe
           if-no-files-found: warn
 
       # The offline steps are allowed to fail without taking the online package

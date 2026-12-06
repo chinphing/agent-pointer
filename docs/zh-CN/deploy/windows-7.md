@@ -144,7 +144,7 @@ reg query "HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A
 
 同一个工作流还会出一个 `pointer-win7-client-offline`（见 6.5）。它多一步下载并打包 200MB 的 WebView2 固定版运行时，整体时间更长。
 
-两个包都是「编译 → 打补丁 → 只打包」三段式，打包后再跑一次 `scripts/patch-win7-imports.py --check` 断言补丁还在（见 6.3）。
+两个包都是「编译 → 打补丁 → 拷到宿主目录 → 只打包」，打包后再跑一次 `scripts/patch-win7-imports.py --check` 断言补丁还在（见 6.3）。
 
 ### 6.2 构建要点
 
@@ -177,21 +177,26 @@ The procedure entry point EventSetInformation could not be located in advapi32.d
 
 所以采用构建后改写导入名：`scripts/patch-win7-imports.py` 把导入表里的名字就地改成同 DLL 中 Win7 存在的函数。脚本在改写后会**再检查一遍**，名字若仍存在就让构建失败。
 
-打补丁的**位置**比补丁本身更容易出错。`tauri build` 会在 `TAURI_CONFIG` 变化时重新链接 `pointer-app.exe`，所以「先打补丁，再 `tauri build` 出包」等于白打：exe 被重新生成，导入表退回原样，CI 全绿，装到 Win7 上启动即报入口点找不到。两个包都按「编译 → 打补丁 → 只打包」出：
+打补丁的**位置**比补丁本身更容易出错。重新编译（`TAURI_CONFIG` 变了就会重新链接）会覆盖掉导入表里的改动，所以「先打补丁，再编译出包」等于白打：exe 被重新生成，导入表退回原样，CI 全绿，装到 Win7 上启动即报入口点找不到。两个包都按「编译 → 打补丁 → 拷到宿主目录 → 只打包」出：
 
 ```bash
-npm run tauri:build -- --target "$WIN7_TARGET" --no-bundle
+# 编译（打包不传 --target，原因见 6.4 第二步）
+cargo build --release -p pointer-app --features tauri/custom-protocol \
+  -Z build-std=std,panic_abort --target "$WIN7_TARGET"
 python scripts/patch-win7-imports.py "target/$WIN7_TARGET/release/pointer-app.exe"
-npx tauri bundle --target "$WIN7_TARGET" --bundles nsis --no-binary-patching \
+# 打包的是宿主目录里的那一份
+mkdir -p target/release
+cp "target/$WIN7_TARGET/release/pointer-app.exe" target/release/pointer-app.exe
+npx tauri bundle --bundles nsis --no-binary-patching \
   --config src-tauri/tauri.personal.conf.json
-python scripts/patch-win7-imports.py --check "target/$WIN7_TARGET/release/pointer-app.exe"
+python scripts/patch-win7-imports.py --check target/release/pointer-app.exe
 ```
 
 `tauri bundle` 只收集资源、生成安装包，不碰编译器，补丁能原样进包。最后一行 `--check` 是只读断言：列出还残留的导入名，有残留就 exit 1，不改文件。它挡的是「打包步骤哪天又开始重新链接 exe」这类静默回归。
 
 ### 6.4 本地构建
 
-本地构建分三步：准备工具链、注册 target、编译并打补丁。前两步只做一次。
+本地构建分三步：准备工具链、确认打包方式（不传 `--target`）、编译并打补丁。第一步只做一次。
 
 **第一步：装 nightly 工具链并让它生效**
 
@@ -204,27 +209,13 @@ PowerShell 里对应 `$env:RUSTUP_TOOLCHAIN = "nightly"`。
 
 `rust-toolchain.toml` 写死了 `channel = "stable"`。不设这个变量，装好的 nightly 会被覆盖回 stable，`-Z build-std` 直接报错。
 
-**第二步：注册 target**
+**第二步：不需要注册 target**
 
-`x86_64-win7-windows-msvc` 是 Tier 3 目标，rustup 不分发它，`rustup target add` 必然失败。Tauri CLI 只认 `rustup target list --installed` 里出现的名字，所以手工建一个空的 sysroot 目录让它通过检查——标准库仍然由 `-Z build-std` 从源码编译，这个目录里没有也别放任何东西。
+`x86_64-win7-windows-msvc` 是 Tier 3 目标，rustup 不分发它，`rustup target add` 必然失败。
 
-bash：
+也不要试图手工建一个 `lib/rustlib/<triple>` 目录去骗过 Tauri CLI：CLI 打包时用 `rustup target list` 校验 `--target`，而这条命令读的是工具链 manifest，不扫 sysroot 目录，手工建目录不会让目标出现在列表里。
 
-```bash
-SYSROOT="$(rustc --print sysroot)"
-mkdir -p "$SYSROOT/lib/rustlib/x86_64-win7-windows-msvc"
-rustup target list --installed
-```
-
-PowerShell：
-
-```powershell
-$sysroot = rustc --print sysroot
-New-Item -ItemType Directory -Force "$sysroot/lib/rustlib/x86_64-win7-windows-msvc"
-rustup target list --installed
-```
-
-`rustc --print sysroot` 必须在第一步的 `RUSTUP_TOOLCHAIN=nightly` 生效之后再取。取到 stable 的 sysroot 时，目录建在了另一套工具链下面，Tauri CLI 照样报 target not installed，而报错信息不会提到工具链。
+所以打包一律不传 `--target`：用 `cargo build --target` 编译（cargo 接受任意三元组），把产物拷到宿主目录 `target/release/`，再让 `tauri bundle` 打宿主那份。具体命令见 6.3 和 6.5。
 
 **第三步：编译并打补丁**
 
@@ -237,7 +228,7 @@ cargo build --release -p pointer-app \
 python3 scripts/patch-win7-imports.py target/x86_64-win7-windows-msvc/release/pointer-app.exe
 ```
 
-这里产出的是免安装的 `pointer-app.exe`。要出安装包不要在这个 exe 上接着打包：`tauri build` 会在 `TAURI_CONFIG` 变化时重新链接 `pointer-app.exe`，6.3 的补丁会被覆盖掉。安装包的顺序见 6.5——先编译、再打补丁、最后只打包。
+这里产出的是免安装的 `pointer-app.exe`。要出安装包不要在这个 exe 上接着跑 `tauri build`：它既会因为 Tier 3 目标校验直接失败，也会重新链接 exe 把补丁冲掉。安装包的顺序见 6.3——先编译、再打补丁、拷到宿主目录、最后只打包。
 
 必须在 Windows 构建机上执行（MSVC 工具链），或在 Linux/macOS 上按 Rust 官方 `platform-support/win7-windows-msvc` 文档配置 `clang-cl` + `lld-link` + `xwin` 交叉编译。
 
@@ -292,19 +283,23 @@ $env:TAURI_CONFIG = Get-Content src-tauri\tauri.win7-fixed.conf.json -Raw
 cargo build --release -p pointer-app --features tauri/custom-protocol `
   -Z build-std=std,panic_abort --target x86_64-win7-windows-msvc
 
-# 3. 打补丁，然后只打包、不重新编译，最后断言补丁还在
+# 3. 打补丁，拷到宿主目录，只打包、不重新编译，最后断言补丁还在
 python scripts/patch-win7-imports.py target\x86_64-win7-windows-msvc\release\pointer-app.exe
-npx tauri bundle --target x86_64-win7-windows-msvc --bundles nsis --no-binary-patching `
+New-Item -ItemType Directory -Force target\release
+Copy-Item target\x86_64-win7-windows-msvc\release\pointer-app.exe target\release\pointer-app.exe
+npx tauri bundle --bundles nsis --no-binary-patching `
   --config src-tauri\tauri.personal.conf.json `
   --config src-tauri\tauri.win7-fixed.conf.json
-python scripts/patch-win7-imports.py --check target\x86_64-win7-windows-msvc\release\pointer-app.exe
+python scripts/patch-win7-imports.py --check target\release\pointer-app.exe
 ```
 
 `TAURI_CONFIG` 是编译期的配置合并入口，运行时加载哪个 WebView2 由它决定。`tauri bundle` 只收集资源、生成安装包，不碰编译器，所以第 3 步打上的补丁会原样进包。
 
-bash 下把第 2 步的赋值换成 `export TAURI_CONFIG="$(cat src-tauri/tauri.win7-fixed.conf.json)"`，行尾续行符换成 `\`。
+`tauri bundle` 不带 `--target`：CLI 会用 `rustup target list` 校验三元组，Tier 3 目标永远不在那份列表里（见 6.4 第二步）。它打的是宿主目录 `target\release\` 下的 exe，所以第 3 步先把打过补丁的那份拷过去。
 
-不要直接用 `npm run tauri:build -- --config src-tauri/tauri.win7-fixed.conf.json` 一步出包。它会重新链接 exe，把刚打好的补丁冲掉，产出的安装包在 Win7 上启动即报入口点找不到。
+bash 下把第 2 步的赋值换成 `export TAURI_CONFIG="$(cat src-tauri/tauri.win7-fixed.conf.json)"`，`New-Item` / `Copy-Item` 换成 `mkdir -p target/release` 和 `cp ... target/release/pointer-app.exe`，行尾续行符换成 `\`。
+
+不要用 `tauri build` 一步出包：它会因为 Tier 3 目标校验直接失败；即使校验放行，重新链接也会把刚打好的补丁冲掉，产出的安装包在 Win7 上启动即报入口点找不到。
 
 **签名校验**
 

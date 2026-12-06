@@ -1642,6 +1642,19 @@ fn percent_decode(s: &str) -> String {
 }
 
 pub fn open_url_in_browser(url: &str) -> Result<()> {
+    /// Reap the launcher instead of dropping it: a dropped `Child` is never `wait`ed on, so
+    /// every browser open would leave a zombie for the lifetime of the app.
+    ///
+    /// `spawn` + detached `wait` thread rather than `.status()`: `xdg-open` (and some desktop
+    /// `open` shims) may stay alive for the whole browser session, and this is called from the
+    /// async OAuth flow — blocking there would stall the login. The thread only sleeps in
+    /// `waitpid`; if this process exits first, the child is reparented to init and reaped there.
+    fn reap(mut child: std::process::Child) {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -1651,26 +1664,29 @@ pub fn open_url_in_browser(url: &str) -> Result<()> {
         // command (e.g. `redirect_uri=...` fails as "not recognized"). Use rundll32 so
         // the URL is a single CreateProcess argument with no cmd parsing.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("rundll32")
+        let child = std::process::Command::new("rundll32")
             .arg("url.dll,FileProtocolHandler")
             .arg(url)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .context("open browser")?;
+        reap(child);
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
+        let child = std::process::Command::new("open")
             .arg(url)
             .spawn()
             .context("open browser")?;
+        reap(child);
     }
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("xdg-open")
+        let child = std::process::Command::new("xdg-open")
             .arg(url)
             .spawn()
             .context("open browser")?;
+        reap(child);
     }
     Ok(())
 }

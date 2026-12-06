@@ -87,7 +87,7 @@ Do **not** use Spotlight, Dock clicks, or Finder for that case while **`launch_a
 ### Common folders (files and dialogs)
 
 - `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`
-- User home: `~` (e.g. `/Users/username`)
+- User home: `~` (the account home; run `echo $HOME` for the absolute path)
 - Installed apps: `/Applications`
 - **Go to Folder** in Finder or open/save dialogs: `command+shift+g` → path → Enter
 - **Search in Finder**: `command+f`; scope to the current folder when listing subfolders

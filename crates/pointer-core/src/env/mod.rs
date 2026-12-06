@@ -1172,9 +1172,11 @@ pub fn is_bound() -> bool {
 /// 1. 当前工具调用的上下文（同步紧作用域，最具体）；
 /// 2. 本回合的快照（`session_snapshot`）；
 /// 3. 该会话缓存里的环境（后台任务 / 阻塞线程）；
-/// 4. 调用方给的值。
+/// 4. 调用方给的值——**按环境能力采信**，见 `client_fallback_workspace`。
 ///
-/// 前三处都是会话内路径（容器里是 `/data/workspaces`）。
+/// 前三处都是会话内路径（容器里是 `/data/workspaces`）。第 4 处是客户端存下来的
+/// 路径，只有能翻译进本会话环境时才进提示词；翻不过去就返回空串——宁可让提示词
+/// 说「未绑定」，也不能把模型指到一个当前环境里不存在的路径上。
 pub fn prompt_workspace_root(conversation_id: &str, fallback: &str) -> String {
     if let Some(ctx) = crate::tools::context::current_tool_context() {
         let path = ctx.workspace_root().display().to_string();
@@ -1189,18 +1191,64 @@ pub fn prompt_workspace_root(conversation_id: &str, fallback: &str) -> String {
         }
     }
     let conversation_id = conversation_id.trim();
-    if !conversation_id.is_empty() {
-        if let Some(env) = crate::env::session_env::env_for_conversation(conversation_id) {
-            let path = env.workspace_root().display().to_string();
-            if !path.trim().is_empty() {
-                log::info!(
-                    "prompt workspace: session cache conversation={conversation_id} path={path}"
-                );
-                return path;
-            }
+    let env = if conversation_id.is_empty() {
+        None
+    } else {
+        crate::env::session_env::env_for_conversation(conversation_id)
+    };
+    if let Some(env) = env.as_deref() {
+        let path = env.workspace_root().display().to_string();
+        if !path.trim().is_empty() {
+            log::info!(
+                "prompt workspace: session cache conversation={conversation_id} path={path}"
+            );
+            return path;
         }
     }
-    fallback.trim().to_string()
+    client_fallback_workspace(crate::process_entry::current(), env.as_deref(), fallback)
+        .unwrap_or_default()
+}
+
+/// 第 4 级兜底的判定：客户端给的 `workspace_root` 能不能进提示词。
+///
+/// 判据是**当前环境能不能解析这个路径**，不是「客户端说过什么」：
+///
+/// - **桌面壳**：执行档位固定宿主直跑（`local` + `host`），恒等映射，客户端路径
+///   就是宿主路径、也就是本会话环境里的路径，原样采信；
+/// - **其他入口**：客户端给的是**宿主**坐标（web 端还是个自由文本框）。只有能翻译
+///   进本会话的挂载表才采信，翻不过去返回 `None`——典型场景是容器档位下客户端
+///   手打的宿主路径，容器里根本没有这个位置；
+/// - **没有会话环境**（`env_for_conversation` 为空）且不是桌面壳：无从校验，`None`。
+///
+/// 入口作为显式参数传入（不读进程全局），两种入口都能在单测里确定性地覆盖。
+fn client_fallback_workspace(
+    entry: crate::process_entry::ProcessEntry,
+    env: Option<&dyn Environment>,
+    fallback: &str,
+) -> Option<String> {
+    let fallback = fallback.trim();
+    if fallback.is_empty() {
+        return None;
+    }
+    if entry == crate::process_entry::ProcessEntry::Desktop {
+        return Some(fallback.to_string());
+    }
+    resolve_client_workspace(env?, fallback)
+}
+
+/// 把客户端路径翻译成本会话环境里的路径；翻译不过去返回 `None`。
+fn resolve_client_workspace(env: &dyn Environment, fallback: &str) -> Option<String> {
+    let path = std::path::Path::new(fallback);
+    let map = env.path_map();
+    // 客户端存的是**宿主**路径：翻成环境内路径（容器里是 `/data/workspaces`）才可用。
+    if let Ok(mapped) = map.to_agent(path) {
+        let mapped = mapped.display().to_string();
+        if !mapped.trim().is_empty() {
+            return Some(mapped);
+        }
+    }
+    // 已经是环境内路径（客户端回显了容器路径）：原样采信。
+    map.to_host(path).ok().map(|_| fallback.to_string())
 }
 
 #[cfg(test)]
@@ -1651,10 +1699,23 @@ mod tests {
         .await;
     }
 
+    /// 服务端壳 + 没有会话环境：客户端路径无从校验，提示词里**不给**。
+    ///
+    /// 空串是有意义的答案：`{{workspace_root}}` 会渲染成「未绑定」措辞，
+    /// 而不是一个容器里不存在的宿主路径。
     #[test]
-    fn prompt_workspace_root_falls_back_without_binding() {
+    fn prompt_workspace_root_drops_unresolvable_client_path() {
         assert!(!is_bound());
-        assert_eq!(prompt_workspace_root("", "  /tmp/ws  "), "/tmp/ws");
+        // 并发用例可能把进程入口短暂切到桌面壳（那期间客户端路径本就该被采信），
+        // 所以按当前入口取期望值；第 4 级的判定本身由 `client_fallback_*` 那组
+        // 用例确定性地锁住。
+        let expected =
+            if crate::process_entry::current() == crate::process_entry::ProcessEntry::Desktop {
+                "/tmp/ws"
+            } else {
+                ""
+            };
+        assert_eq!(prompt_workspace_root("", "  /tmp/ws  "), expected);
     }
 
     #[test]
@@ -1683,6 +1744,68 @@ mod tests {
         assert!(!got.contains("pointer-chat-verify"), "{got}");
     }
 
+    /// 第 4 级兜底：容器档位（非桌面入口）下客户端传宿主路径 → 不采信。
+    ///
+    /// 容器里的坐标是 guest（`/data/workspaces`），宿主路径在容器里根本不存在；
+    /// 把它写进提示词，模型照着用就会报「路径不存在」。
+    #[test]
+    fn client_fallback_rejects_host_path_in_container_env() {
+        let container = crate::env::docker::DockerEnv::fake_for_tests("prompt-docker");
+        assert_eq!(
+            client_fallback_workspace(
+                crate::process_entry::ProcessEntry::Server,
+                Some(&container as &dyn Environment),
+                "/tmp/pointer-chat-verify/docker-data/session-sandboxes/local-admin",
+            ),
+            None
+        );
+    }
+
+    /// 桌面壳恒等映射：客户端路径就是宿主路径，原样采信（不翻译、不改写）。
+    #[test]
+    fn client_fallback_trusts_desktop_entry() {
+        assert_eq!(
+            client_fallback_workspace(
+                crate::process_entry::ProcessEntry::Desktop,
+                None,
+                "  /Users/me/proj  ",
+            ),
+            Some("/Users/me/proj".to_string())
+        );
+    }
+
+    /// 服务端壳 + 没有会话环境：无从校验 → 不给（空值留给提示词说「未绑定」）。
+    #[test]
+    fn client_fallback_without_env_returns_none() {
+        for fallback in ["/tmp/ws", "   ", ""] {
+            assert_eq!(
+                client_fallback_workspace(
+                    crate::process_entry::ProcessEntry::Server,
+                    None,
+                    fallback
+                ),
+                None,
+                "{fallback:?}"
+            );
+        }
+    }
+
+    /// 宿主直跑的会话环境（恒等映射）：客户端宿主路径就是本会话路径，采信。
+    #[test]
+    fn client_fallback_accepts_host_path_in_local_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = temp_env(dir.path()).environment();
+        let ws = dir.path().canonicalize().unwrap().display().to_string();
+        assert_eq!(
+            client_fallback_workspace(
+                crate::process_entry::ProcessEntry::Server,
+                Some(env.as_ref()),
+                &ws
+            ),
+            Some(ws.clone())
+        );
+    }
+
     #[test]
     fn require_session_refuses_to_fall_back_when_unbound() {
         // 严格入口：没绑定就报错，绝不按部署档位兜底。
@@ -1709,11 +1832,12 @@ mod tests {
     ///
     /// 提示词的工作区**不再**把裸线程绑定当作归属依据：能决定「这是谁的工作区」的
     /// 只有显式来源（工具上下文 / 回合快照 / 会话缓存）。这里同时锁住两件事：
-    /// 绑定期间 `require_session` 拿得到，而 `prompt_workspace_root` 仍取调用方的值。
+    /// 绑定期间 `require_session` 拿得到，而提示词工作区的结论不因这次绑定改变。
     #[test]
     fn guard_binds_env_and_restores_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let env = temp_env(dir.path());
+        let before = prompt_workspace_root("", "/ignored");
         {
             let _g = EnvironmentGuard::enter(env.clone());
             assert!(is_bound());
@@ -1721,10 +1845,14 @@ mod tests {
                 require_session().unwrap().environment().workspace_root(),
                 dir.path().canonicalize().unwrap()
             );
-            assert_eq!(prompt_workspace_root("", "/ignored"), "/ignored");
+            assert_eq!(
+                prompt_workspace_root("", "/ignored"),
+                before,
+                "裸线程绑定不能决定提示词工作区"
+            );
         }
         assert!(!is_bound());
-        assert_eq!(prompt_workspace_root("", "/fallback"), "/fallback");
+        assert_eq!(prompt_workspace_root("", "/ignored"), before);
     }
 
     /// 回合快照才是提示词工作区的来源（跨 `await` / 跨线程都跟着 task 走）。
@@ -1746,8 +1874,8 @@ mod tests {
         })
         .await;
         assert_eq!(got, expected);
-        // 回合结束：快照出栈，回到调用方给的值。
-        assert_eq!(prompt_workspace_root("", "/fallback"), "/fallback");
+        // 回合结束：快照出栈，不会再给出快照里的路径（之后取什么由入口能力决定）。
+        assert_ne!(prompt_workspace_root("", "/fallback"), expected);
     }
 
     #[test]

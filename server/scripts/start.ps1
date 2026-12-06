@@ -18,6 +18,9 @@ if (Test-Path $PidFile) {
   Remove-Item $PidFile -Force
 }
 
+# local 档位在 Windows 上没有目录沙箱可用：只提示，不阻断启动（容器档位照常）。
+Write-Host "[pointer-server] 提示: Windows 上 local 档位不可用（无目录沙箱），请使用 headless/desktop 档位。"
+
 $proc = Start-Process -FilePath $Bin -WorkingDirectory $Root -WindowStyle Hidden `
   -RedirectStandardOutput $LogFile -RedirectStandardError $LogFile -PassThru
 Set-Content -Path $PidFile -Value $proc.Id -NoNewline

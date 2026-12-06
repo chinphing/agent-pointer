@@ -212,7 +212,7 @@ Docker 会话内数据面走共享 `EnvdEnv`（guest 路径：`/files` + Process
 
 ### 4. 命令边界
 
-`LocalSession` 的进程入口只有沙箱后的实现。macOS 用 `sandbox-exec -p` 带上本次的配置文本：默认拒绝文件读写，只读放行 `/usr`、`/bin`、`/sbin`、`/System`、`/Library`、`/opt`、`/dev`，读写放行这两棵目录和本次临时目录。Linux 的 `bwrap` 继续只读挂载运行所需的系统目录，只绑定这两棵用户目录。Windows 返回「当前平台没有可用的目录沙箱」。
+`LocalSession` 的进程入口只有沙箱后的实现。macOS 用 `sandbox-exec -p` 带上本次的配置文本：默认拒绝文件读写，只读放行 `/usr`、`/bin`、`/sbin`、`/System`、`/Library`、`/opt`、`/dev`，读写放行这两棵目录和本次临时目录。Linux 的 `bwrap` 继续只读挂载运行所需的系统目录，只绑定这两棵用户目录。Windows 直接拒绝，并说明「用户会话暂不支持目录沙箱，请改用 headless/desktop 档位」。
 
 ### 5. 守卫
 
@@ -274,7 +274,7 @@ P0、P1 已经接上用户树。下面八步关掉还敞着的宿主读取。会
 
 - macOS 每次执行用 `sandbox-exec -p` 带上独立的配置文本，不再写 `pointer-sandbox-{pid}.sb`。配置默认拒绝文件读写，然后只读放行加载器和可执行文件所需的 `/usr`、`/bin`、`/sbin`、`/System`、`/Library`、`/opt`、`/dev`、`/private/etc`、`/etc`、`/.vol`。根目录只放行这一项本身，用来解析 `/var`、`/tmp`、`/etc` 符号链接。`/var` 与 `/private/var` 只放行元数据，另外只读 `/var/select` 和 `/var/db/xcode_select_link`，这样 `/usr/bin/git` 能找到开发者目录，同时读不到 `/var/folders` 里的其他文件。读写放行这两个用户目录、`/tmp`、`/private/tmp` 和 `/dev/null`。去掉 `(allow default)`。
 - Linux 的 `bwrap` 继续只读挂载 `/usr`、`/lib`、`/lib64`、`/bin`、`/sbin`、`/etc`、`/opt`，并只绑定这两棵用户目录。这是运行命令所需的系统目录，不包含任何用户树的父目录。不把这说成完整的文件系统监狱。
-- Windows 维持现在的拒绝，并补一条断言：`confine_argv` 返回「当前平台没有可用的目录沙箱」。
+- Windows 维持现在的拒绝，并补一条断言：`confine_argv` 返回的错误里点明「Windows 的用户会话暂不支持目录沙箱」并给出改用 headless/desktop 的指引。
 
 守卫最后改。媒体、文件、钩子、截图、基线不再为会话字节调用 `std::fs` 之后，把这些文件从 `tool_and_media_layers_do_not_bypass_environment` 的白名单去掉，并把扫描扩到 `agents/`、`plugins/`、`worktree/`、`memory/`、`workspace_service.rs`、`workspace_read.rs`、`console_session.rs`。系统库、日志、安装目录的一次性拷贝、设置接口按用户树做的前缀检查保留，理由写「不进入会话环境」。
 

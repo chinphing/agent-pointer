@@ -337,6 +337,20 @@ impl ProviderConfig {
         deployment_default_tier_for(self.tier, self.platform, crate::process_entry::current())
     }
 
+    /// 本次部署**是否可能**落到 `local` 档位（启动自检用）。
+    ///
+    /// 只看真正会选中 local 的来源：部署默认档位（显式 `provider = "local"` 或派生）、
+    /// `[environment.accounts]` 里的账号覆盖、admin 名单 + `admin_tier = "local"`。
+    /// 显式写出的 `[environment.backends] local = ...` 不算——那只是后端覆盖，
+    /// 不会让谁真的走 local 档位。
+    ///
+    /// 用途是决定启动时要不要提前探测目录沙箱：只配容器档位的部署不该被误报。
+    pub fn may_use_local_tier(&self) -> bool {
+        self.deployment_default_tier() == Tier::Local
+            || self.accounts.values().any(|tier| *tier == Tier::Local)
+            || (!self.admins.is_empty() && self.admin_tier == AdminTier::Local)
+    }
+
     fn validate(&self, resolved: ResolvedEnv, session_user_id: Option<&str>) -> Result<()> {
         let uid = session_user_id.map(str::trim).filter(|s| !s.is_empty());
         // 档位与后端必须自洽：Local 只能用 Host，非 Local 不能用 Host。
@@ -865,5 +879,81 @@ mod tests {
             ..Default::default()
         };
         assert!(c.validate_deployment().is_ok());
+    }
+
+    /// 启动自检的触发条件：只配容器档位的部署不该被误报「沙箱缺失」。
+    #[test]
+    fn may_use_local_tier_only_when_local_is_reachable() {
+        // 别的用例会短暂把进程入口切成桌面壳（固定 local），那期间推导不适用。
+        if crate::process_entry::current() == crate::process_entry::ProcessEntry::Desktop {
+            return;
+        }
+
+        // 平台部署默认 headless、没有账号覆盖、没有 admin 名单 → 不会用到 local。
+        let container_only = ProviderConfig {
+            tier: Some(Tier::Headless),
+            platform: true,
+            ..Default::default()
+        };
+        assert!(
+            !container_only.may_use_local_tier(),
+            "只配容器档位不该触发目录沙箱自检"
+        );
+
+        let desktop_only = ProviderConfig {
+            tier: Some(Tier::Desktop),
+            platform: true,
+            ..Default::default()
+        };
+        assert!(!desktop_only.may_use_local_tier());
+
+        // 部署默认 local：显式配置，或 standalone 按部署模式派生。
+        assert!(ProviderConfig {
+            tier: Some(Tier::Local),
+            platform: true,
+            ..Default::default()
+        }
+        .may_use_local_tier());
+        assert!(ProviderConfig {
+            tier: None,
+            platform: false,
+            ..Default::default()
+        }
+        .may_use_local_tier());
+
+        // 账号级覆盖里有 local。
+        assert!(ProviderConfig {
+            tier: Some(Tier::Headless),
+            platform: true,
+            accounts: BTreeMap::from([("alice".to_string(), Tier::Local)]),
+            ..Default::default()
+        }
+        .may_use_local_tier());
+
+        // admin 名单默认走 local；`admin_tier = "inherit"` 时跟随部署默认。
+        assert!(ProviderConfig {
+            tier: Some(Tier::Headless),
+            platform: true,
+            admins: vec!["admin".into()],
+            ..Default::default()
+        }
+        .may_use_local_tier());
+        assert!(!ProviderConfig {
+            tier: Some(Tier::Headless),
+            platform: true,
+            admin_tier: AdminTier::Inherit,
+            admins: vec!["admin".into()],
+            ..Default::default()
+        }
+        .may_use_local_tier());
+
+        // `[environment.backends] local = ...` 只是后端覆盖，不代表会用到 local 档位。
+        assert!(!ProviderConfig {
+            tier: Some(Tier::Headless),
+            platform: true,
+            tier_backends: BTreeMap::from([(Tier::Local, Backend::Host)]),
+            ..Default::default()
+        }
+        .may_use_local_tier());
     }
 }

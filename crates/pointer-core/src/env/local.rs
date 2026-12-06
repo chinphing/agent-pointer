@@ -751,7 +751,10 @@ fn confine_argv(
     if argv.is_empty() {
         bail_empty_exec()?;
     }
-    if cfg!(target_os = "linux") && bwrap_usable() {
+    if cfg!(target_os = "linux") {
+        if let Err(block) = bwrap_status() {
+            return Err(sandbox_unavailable(block));
+        }
         let mut wrapped = vec!["bwrap".to_string(), "--die-with-parent".to_string()];
         for spec in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/opt"] {
             let path = Path::new(spec);
@@ -787,7 +790,10 @@ fn confine_argv(
         log::info!("local env: confined exec via bwrap cwd={}", cwd.display());
         return Ok(wrapped);
     }
-    if cfg!(target_os = "macos") && macos_sandbox_usable() {
+    if cfg!(target_os = "macos") {
+        if let Err(block) = macos_sandbox_status() {
+            return Err(sandbox_unavailable(block));
+        }
         let profile = macos_profile(home, data, workspace);
         let mut wrapped = vec!["sandbox-exec".to_string(), "-p".into(), profile];
         wrapped.extend(argv.iter().cloned());
@@ -797,8 +803,104 @@ fn confine_argv(
         );
         return Ok(wrapped);
     }
-    anyhow::bail!("当前平台没有可用的目录沙箱，已拒绝在用户会话里执行命令")
+    Err(sandbox_unavailable(SandboxBlock::UnsupportedPlatform))
 }
+
+/// 沙箱不可用时抛给用户的错误：具体原因 + 可直接复制的修复命令。
+///
+/// fail-closed 不变——没有沙箱就不执行；这里只负责把「为什么」说清楚，
+/// 不再用「当前平台没有可用的目录沙箱」把「没装 bwrap」和「平台不支持」混为一谈。
+fn sandbox_unavailable(block: SandboxBlock) -> anyhow::Error {
+    anyhow!("{}", block.message())
+}
+
+/// 目录沙箱不可用的**具体原因**。
+///
+/// 探测以前只返回 bool，原因在探测内部就丢了：服务器没装 `bubblewrap` 时，
+/// 用户只看到「当前平台没有可用的目录沙箱」，很容易误以为是平台不支持。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SandboxBlock {
+    /// 系统里找不到这个程序。
+    NotInstalled { program: &'static str },
+    /// 程序在，但探测命令跑不通（user namespace 被禁、权限不足……）。
+    ProbeFailed { program: &'static str, detail: String },
+    /// 当前平台没有对应的目录沙箱机制（Windows）。
+    UnsupportedPlatform,
+}
+
+impl SandboxBlock {
+    /// 面向用户的完整说明：为什么不可用、怎么修。
+    ///
+    /// 文案里只出现系统命令与配置项，不出现内部字段名 / 函数名；命令可以直接复制执行。
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::NotInstalled { program: "bwrap" } => LINUX_BWRAP_MISSING.to_string(),
+            Self::ProbeFailed { program: "bwrap", detail } => {
+                format!("{LINUX_BWRAP_PROBE_FAILED}\n\n探测结果: {detail}")
+            }
+            Self::NotInstalled {
+                program: "sandbox-exec",
+            } => MACOS_SANDBOX_UNAVAILABLE.to_string(),
+            Self::ProbeFailed {
+                program: "sandbox-exec",
+                detail,
+            } => format!("{MACOS_SANDBOX_UNAVAILABLE}\n\n探测结果: {detail}"),
+            Self::NotInstalled { program } => format!(
+                "用户会话里的命令需要目录沙箱才能执行，但系统里没有安装 {program}，命令只能被拒绝。"
+            ),
+            Self::ProbeFailed { program, detail } => {
+                format!("目录沙箱程序 {program} 存在但无法正常运行，命令无法在隔离视图里执行。\n\n探测结果: {detail}")
+            }
+            Self::UnsupportedPlatform => WINDOWS_SANDBOX_UNSUPPORTED.to_string(),
+        }
+    }
+}
+
+/// Linux 没装 bubblewrap：点名缺什么，给两条常见发行版的安装命令。
+const LINUX_BWRAP_MISSING: &str = concat!(
+    "用户会话里的命令需要目录沙箱才能执行，但系统里没有安装 bubblewrap（bwrap）。\n",
+    "local 档位靠它隔离文件系统视图；没有它，命令只能被拒绝。\n",
+    "\n",
+    "安装（Debian / Ubuntu）:\n",
+    "  apt-get install -y bubblewrap\n",
+    "安装（Fedora / RHEL）:\n",
+    "  dnf install -y bubblewrap\n",
+    "\n",
+    "装好之后不用重启服务：30 秒内会自动重新探测并生效。\n",
+    "只用 headless / desktop 档位的话，可以忽略这条。"
+);
+
+/// Linux 装了但跑不通：Ubuntu 23.10 起默认禁止非特权用户命名空间，bwrap 起不来。
+const LINUX_BWRAP_PROBE_FAILED: &str = concat!(
+    "目录沙箱 bubblewrap 已安装，但无法创建用户命名空间，命令无法在隔离视图里执行。\n",
+    "常见原因是内核或 AppArmor 限制非特权用户命名空间（Ubuntu 23.10 及以后默认如此）。\n",
+    "\n",
+    "以 root 运行不受这个限制；需要以普通用户运行时，放开限制后重试:\n",
+    "  sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\n",
+    "（写进 /etc/sysctl.d/ 可持久化；改完 30 秒内会自动重新探测）"
+);
+
+/// macOS 的 sandbox-exec 不可用：系统自带，通常不是没装。
+const MACOS_SANDBOX_UNAVAILABLE: &str = concat!(
+    "用户会话里的命令需要目录沙箱才能执行，但 macOS 的 sandbox-exec 不可用。\n",
+    "它由系统自带，通常不是没安装，而是系统版本或权限限制导致跑不起来。\n",
+    "\n",
+    "可以先自己确认一下:\n",
+    "  /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true\n",
+    "返回非 0 就说明这台机器上无法执行沙箱命令。"
+);
+
+/// Windows：没有对应的目录沙箱机制。
+const WINDOWS_SANDBOX_UNSUPPORTED: &str = concat!(
+    "Windows 的用户会话暂不支持目录沙箱，local 档位无法执行命令。\n",
+    "请改用 headless 或 desktop 档位，例如:\n",
+    "  [environment]\n",
+    "  provider = \"headless\"\n",
+    "（headless 还需要配 [environment] sandbox_url；也可以在 [environment.accounts] 里按账号指定档位）"
+);
+
+/// 探测结果：可用，或不可用 + 原因。
+type SandboxStatus = std::result::Result<(), SandboxBlock>;
 
 /// 探测失败的退避窗口：窗口内复用上次的失败结论，窗口外重新探测。
 ///
@@ -807,6 +909,9 @@ fn confine_argv(
 const SANDBOX_PROBE_BACKOFF: Duration = Duration::from_secs(30);
 
 /// 沙箱可用性探测缓存：**只缓存成功**，失败只做短退避。
+///
+/// 失败时连同原因一起缓存：退避窗口内重复报错直接复用上次的原因，
+/// 不会每次报错都重跑探测命令。
 struct SandboxProbe {
     state: Mutex<ProbeState>,
 }
@@ -814,6 +919,8 @@ struct SandboxProbe {
 struct ProbeState {
     /// 探测成功即置 true 并永久复用。
     usable: bool,
+    /// 上次失败的原因；`None` 表示还没失败过（或已经成功）。
+    block: Option<SandboxBlock>,
     /// 上次失败时刻；`None` 表示还没失败过（或已经成功）。
     last_failure: Option<Instant>,
 }
@@ -823,34 +930,44 @@ impl SandboxProbe {
         Self {
             state: Mutex::new(ProbeState {
                 usable: false,
+                block: None,
                 last_failure: None,
             }),
         }
     }
 
-    fn usable(&self, probe: impl FnOnce() -> bool) -> bool {
-        self.usable_with_backoff(SANDBOX_PROBE_BACKOFF, probe)
+    fn check(&self, probe: impl FnOnce() -> SandboxStatus) -> SandboxStatus {
+        self.check_with_backoff(SANDBOX_PROBE_BACKOFF, probe)
     }
 
     /// 持锁探测 = 单飞：并发首次调用排队，后到者直接读缓存结果，
     /// 不会各探一次得出不同结论。
-    fn usable_with_backoff(&self, backoff: Duration, probe: impl FnOnce() -> bool) -> bool {
+    fn check_with_backoff(
+        &self,
+        backoff: Duration,
+        probe: impl FnOnce() -> SandboxStatus,
+    ) -> SandboxStatus {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.usable {
-            return true;
+            return Ok(());
         }
-        if let Some(failed_at) = state.last_failure {
+        if let (Some(failed_at), Some(block)) = (state.last_failure, state.block.clone()) {
             if failed_at.elapsed() < backoff {
-                return false;
+                return Err(block);
             }
         }
-        if probe() {
-            state.usable = true;
-            state.last_failure = None;
-            true
-        } else {
-            state.last_failure = Some(Instant::now());
-            false
+        match probe() {
+            Ok(()) => {
+                state.usable = true;
+                state.block = None;
+                state.last_failure = None;
+                Ok(())
+            }
+            Err(block) => {
+                state.last_failure = Some(Instant::now());
+                state.block = Some(block.clone());
+                Err(block)
+            }
         }
     }
 }
@@ -858,13 +975,13 @@ impl SandboxProbe {
 /// bwrap 装了不等于能用：Ubuntu 24.04 默认禁止非特权用户命名空间，这时 bwrap
 /// 以退出码 1 收场且没有 stdout，每条命令都变成看不懂的失败。
 /// 真跑一条最简命令，跑通才算可用；**只缓存成功**，失败退避一段时间后重试。
-fn bwrap_usable() -> bool {
+fn bwrap_status() -> SandboxStatus {
     static PROBE: SandboxProbe = SandboxProbe::new();
-    PROBE.usable(|| {
+    PROBE.check(|| {
         if !command_on_path("bwrap") {
-            return false;
+            return Err(SandboxBlock::NotInstalled { program: "bwrap" });
         }
-        let ok = probe_sandbox(&[
+        probe_sandbox(&[
             "bwrap",
             "--ro-bind",
             "/",
@@ -873,47 +990,66 @@ fn bwrap_usable() -> bool {
             "/bin/sh",
             "-c",
             "exit 0",
-        ]);
-        if !ok {
+        ])
+        .map_err(|detail| {
             log::warn!("local env: bwrap 存在但无法建用户命名空间，按没有可用沙箱处理");
-        }
-        ok
+            SandboxBlock::ProbeFailed {
+                program: "bwrap",
+                detail,
+            }
+        })
     })
 }
 
 /// 同上，macOS 的 `sandbox-exec` 也要真跑一次才算可用。
-fn macos_sandbox_usable() -> bool {
+fn macos_sandbox_status() -> SandboxStatus {
     static PROBE: SandboxProbe = SandboxProbe::new();
-    PROBE.usable(|| {
+    PROBE.check(|| {
         if !command_on_path("sandbox-exec") {
-            return false;
+            return Err(SandboxBlock::NotInstalled {
+                program: "sandbox-exec",
+            });
         }
-        let ok = probe_sandbox(&[
+        probe_sandbox(&[
             "sandbox-exec",
             "-p",
             "(version 1)(allow default)",
             "/usr/bin/true",
-        ]);
-        if !ok {
+        ])
+        .map_err(|detail| {
             log::warn!("local env: sandbox-exec 存在但跑不通，按没有可用沙箱处理");
-        }
-        ok
+            SandboxBlock::ProbeFailed {
+                program: "sandbox-exec",
+                detail,
+            }
+        })
     })
 }
 
 /// 真跑一条最简命令，退出码 0 才算沙箱可用。
-fn probe_sandbox(argv: &[&str]) -> bool {
+///
+/// 失败时返回可直接写进报错的原因：启动不了的错误，或者「退出码 N: 第一行 stderr」。
+fn probe_sandbox(argv: &[&str]) -> std::result::Result<(), String> {
     let Some((program, args)) = argv.split_first() else {
-        return false;
+        return Err("探测命令为空".to_string());
     };
-    Command::new(program)
+    let output = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+        .output()
+        .map_err(|e| format!("无法启动 {program}: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let code = match output.status.code() {
+        Some(code) => format!("退出码 {code}"),
+        None => "被信号终止".to_string(),
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match stderr.lines().map(str::trim).find(|line| !line.is_empty()) {
+        Some(line) => Err(format!("{code}: {line}")),
+        None => Err(format!("{code}（没有错误输出）")),
+    }
 }
 
 /// 当前平台是否有**真正可用**的目录沙箱（探测过，不是只看装没装）。
@@ -922,12 +1058,29 @@ fn probe_sandbox(argv: &[&str]) -> bool {
 #[cfg(test)]
 pub(crate) fn sandbox_exec_available() -> bool {
     if cfg!(target_os = "linux") {
-        return bwrap_usable();
+        return bwrap_status().is_ok();
     }
     if cfg!(target_os = "macos") {
-        return macos_sandbox_usable();
+        return macos_sandbox_status().is_ok();
     }
     false
+}
+
+/// 本机 local 档位的目录沙箱状态：可用返回机制名，不可用返回带修复命令的原因。
+///
+/// 启动自检用（服务端只打印告警，不阻断启动）；只探测，不改沙箱行为。
+pub fn local_sandbox_status() -> std::result::Result<&'static str, String> {
+    if cfg!(target_os = "linux") {
+        return bwrap_status()
+            .map(|()| "bubblewrap（bwrap）")
+            .map_err(|block| block.message());
+    }
+    if cfg!(target_os = "macos") {
+        return macos_sandbox_status()
+            .map(|()| "sandbox-exec")
+            .map_err(|block| block.message());
+    }
+    Err(SandboxBlock::UnsupportedPlatform.message())
 }
 
 fn existing_canonical(path: PathBuf) -> PathBuf {
@@ -1121,9 +1274,23 @@ mod tests {
     #[test]
     fn probe_sandbox_requires_zero_exit() {
         // 探测只认退出码 0：跑不通的程序必须判为不可用，不能当成"装了就能用"。
-        assert!(probe_sandbox(&["/bin/sh", "-c", "exit 0"]));
-        assert!(!probe_sandbox(&["/bin/sh", "-c", "exit 1"]));
-        assert!(!probe_sandbox(&["/nonexistent/probe-binary"]));
+        assert!(probe_sandbox(&["/bin/sh", "-c", "exit 0"]).is_ok());
+        assert!(probe_sandbox(&["/bin/sh", "-c", "exit 1"]).is_err());
+        assert!(probe_sandbox(&["/nonexistent/probe-binary"]).is_err());
+    }
+
+    /// 探测失败要带回原因（退出码 / 启动错误），否则报错又退回一句笼统的话。
+    #[test]
+    fn probe_sandbox_reports_why_it_failed() {
+        let detail = probe_sandbox(&["/bin/sh", "-c", "exit 3"]).expect_err("退出码 3 必须判失败");
+        assert!(detail.contains("退出码 3"), "要带上实际退出码: {detail}");
+
+        let detail =
+            probe_sandbox(&["/nonexistent/probe-binary"]).expect_err("启动不了必须判失败");
+        assert!(
+            detail.contains("probe-binary"),
+            "要指出启动失败的程序: {detail}"
+        );
     }
 
     /// 探测失败不能永久缓存：第一次失败后，第二次调用必须重新探测。
@@ -1132,45 +1299,59 @@ mod tests {
         let probe = SandboxProbe::new();
         let calls = AtomicUsize::new(0);
 
-        assert!(!probe.usable_with_backoff(Duration::ZERO, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            false
-        }));
+        assert!(probe
+            .check_with_backoff(Duration::ZERO, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(SandboxBlock::UnsupportedPlatform)
+            })
+            .is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         assert!(
-            probe.usable_with_backoff(Duration::ZERO, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                true
-            }),
+            probe
+                .check_with_backoff(Duration::ZERO, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .is_ok(),
             "第二次调用必须重新探测，不能沿用第一次的失败结论"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         // 成功之后才缓存：后续调用不再跑探测。
-        assert!(probe.usable_with_backoff(Duration::ZERO, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            false
-        }));
+        assert!(probe
+            .check_with_backoff(Duration::ZERO, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(SandboxBlock::UnsupportedPlatform)
+            })
+            .is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 2, "成功结论要缓存");
     }
 
-    /// 失败退避窗口内不重复跑探测命令。
+    /// 失败退避窗口内不重复跑探测命令，而且复用**同一个原因**。
     #[test]
     fn sandbox_probe_backoff_suppresses_retry() {
         let probe = SandboxProbe::new();
         let calls = AtomicUsize::new(0);
         let backoff = Duration::from_secs(60);
 
-        assert!(!probe.usable_with_backoff(backoff, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            false
-        }));
-        assert!(!probe.usable_with_backoff(backoff, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            true
-        }));
+        let first = probe
+            .check_with_backoff(backoff, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(SandboxBlock::ProbeFailed {
+                    program: "bwrap",
+                    detail: "退出码 1: 权限不足".into(),
+                })
+            })
+            .expect_err("第一次必须判失败");
+        let cached = probe
+            .check_with_backoff(backoff, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .expect_err("退避窗口内沿用上次结论");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "退避窗口内不重试");
+        assert_eq!(cached, first, "退避窗口内复用同一个失败原因");
     }
 
     /// 并发首次调用单飞：只探测一次，各线程结论一致。
@@ -1181,14 +1362,59 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
-                    assert!(probe.usable(|| {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        true
-                    }));
+                    assert!(probe
+                        .check(|| {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        })
+                        .is_ok());
                 });
             }
         });
         assert_eq!(calls.load(Ordering::SeqCst), 1, "并发首次调用只探测一次");
+    }
+
+    /// 四种不可用原因的文案：各说各的，且带上可以直接复制的修复命令。
+    #[test]
+    fn sandbox_block_messages_name_the_cause_and_the_fix() {
+        let missing = SandboxBlock::NotInstalled { program: "bwrap" }.message();
+        assert!(missing.contains("bubblewrap"), "{missing}");
+        assert!(missing.contains("apt-get install -y bubblewrap"), "{missing}");
+        assert!(missing.contains("dnf install -y bubblewrap"), "{missing}");
+        assert!(missing.contains("30 秒"), "要说明多久自动生效: {missing}");
+        assert!(
+            !missing.contains("当前平台没有可用的目录沙箱"),
+            "不能再退回笼统说法: {missing}"
+        );
+
+        let blocked = SandboxBlock::ProbeFailed {
+            program: "bwrap",
+            detail: "退出码 1: bwrap: setting up uid map: Permission denied".into(),
+        }
+        .message();
+        assert!(
+            blocked.contains("kernel.apparmor_restrict_unprivileged_userns=0"),
+            "{blocked}"
+        );
+        assert!(
+            blocked.contains("退出码 1"),
+            "要带上探测的实际错误: {blocked}"
+        );
+        assert!(blocked.contains("root"), "要说明 root 不受限制: {blocked}");
+
+        let macos = SandboxBlock::NotInstalled {
+            program: "sandbox-exec",
+        }
+        .message();
+        assert!(macos.contains("sandbox-exec"), "{macos}");
+        assert!(
+            !macos.contains("apt-get"),
+            "macOS 不该给 Linux 的安装命令: {macos}"
+        );
+
+        let windows = SandboxBlock::UnsupportedPlatform.message();
+        assert!(windows.contains("Windows"), "{windows}");
+        assert!(windows.contains("headless"), "要给出可用档位: {windows}");
     }
 
     #[test]

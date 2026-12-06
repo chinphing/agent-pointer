@@ -706,7 +706,10 @@ async fn run() -> anyhow::Result<()> {
     // 执行环境配置在启动时一次性校验：把实际会用到的档位各解析一次
     // （档位/后端自洽、envd 必须配 sandbox_url），配错在这里就退出，
     // 不留到运行时变成「助手消息异常」。
-    pointer_core::env::provider::ProviderConfig::from_env()?.validate_deployment()?;
+    let provider_config = pointer_core::env::provider::ProviderConfig::from_env()?;
+    provider_config.validate_deployment()?;
+    // local 档位的目录沙箱自检：可能用到就提前探一次并告警（不阻断启动）。
+    warn_if_local_sandbox_unavailable(&provider_config);
     pointer_core::tls::ensure_rustls_crypto_provider();
 
     // 服务端作用域插件目录启动校验：必须是绝对路径、不能落在用户树内、
@@ -1229,6 +1232,25 @@ async fn run() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// 启动自检：本次部署可能落到 `local` 档位时，提前探测目录沙箱。
+///
+/// 只告警、不阻断启动——沙箱不可用只影响 `local` 档位的命令执行，容器档位照常工作；
+/// 但等到用户第一次执行命令才 500，运维很难第一时间把「缺 bubblewrap」和「平台不支持」
+/// 对上号。触发条件见 `ProviderConfig::may_use_local_tier`：只配 headless / desktop
+/// 的部署不会走到这里，也就不会误报。
+fn warn_if_local_sandbox_unavailable(config: &pointer_core::env::provider::ProviderConfig) {
+    if !config.may_use_local_tier() {
+        log::info!("local env: 本次部署不会用到 local 档位，跳过目录沙箱自检");
+        return;
+    }
+    match pointer_core::env::local_sandbox_status() {
+        Ok(mechanism) => log::info!("local env: 目录沙箱可用（{mechanism}）"),
+        Err(reason) => log::warn!(
+            "local env: 目录沙箱不可用，local 档位的命令执行会失败（服务继续启动）\n{reason}"
+        ),
+    }
 }
 
 async fn get_settings(

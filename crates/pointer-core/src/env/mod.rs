@@ -37,6 +37,8 @@ pub mod session_env;
 pub mod session_snapshot;
 
 pub use local::LocalEnv;
+/// 启动自检用：本机 local 档位的目录沙箱是否可用（可用返回机制名，否则返回原因 + 修复命令）。
+pub use local::local_sandbox_status;
 /// 测试用：沙箱不可用时打印原因并让用例提前返回（true = 已跳过）。
 #[cfg(test)]
 pub(crate) fn skip_test_without_sandbox(test_name: &str) -> bool {

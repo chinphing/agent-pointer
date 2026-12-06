@@ -325,6 +325,36 @@ jobs:
           # out on a customer machine.
           python scripts/verify-win7-offline-bundle.py stage
 
+      # The client asks the WebView2 *loader* whether a runtime exists
+      # (`GetAvailableCoreWebView2BrowserVersionString`) before it ever calls
+      # `CreateCoreWebView2EnvironmentWithOptions`, so the target version the
+      # vendored `webview2-com` sets cannot influence that first check: a loader
+      # that refused the bundled 109 runtime would fail here no matter what the
+      # target version says. That gate is a `kMinimumCompatibleVersion` constant
+      # inside the loader's static library, so it can be read without running
+      # anything. Assert the linked loader accepts the bundled runtime; a future
+      # `webview2-com-sys` bump that raises the gate turns this red instead of
+      # shipping a package that cannot start.
+      - name: Check the WebView2 loader's minimum runtime version
+        run: |
+          python scripts/diag-webview2-loader.py self-test
+          python scripts/diag-webview2-loader.py inspect --crate-loader
+
+      # Same question, answered by calling the loader instead of reading it, and
+      # with the 1.0.1518.46 loader (the last SDK that still supported Windows 7)
+      # as a control: if the loader shipped today refused 109 while that one
+      # returned it, vendoring the old loader would be the fix. Needs NuGet (old
+      # SDK) and the extracted runtime folder, both of which can be missing on a
+      # bad day — hence continue-on-error. The log is the deliverable here.
+      - name: Probe the WebView2 loaders against the bundled runtime
+        continue-on-error: true
+        run: |
+          python scripts/diag-webview2-loader.py inspect \
+            --crate-loader --old-sdk 1.0.1518.46
+          python scripts/diag-webview2-loader.py probe \
+            --runtime-folder src-tauri/webview2-fixed \
+            --crate-loader --old-sdk 1.0.1518.46
+
       # The fixed-runtime path is baked into the binary by `generate_context!` at
       # compile time, so it has to be in TAURI_CONFIG here as well as on the
       # bundler. Compile, patch the freshly linked binary, copy it to the host

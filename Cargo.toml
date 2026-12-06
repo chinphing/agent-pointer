@@ -11,7 +11,7 @@ members = [
 ]
 # 手工改过的 crate 放在 vendor/ 下，由 `[patch.crates-io]` 接上。路径依赖落在
 # 工作区目录里会被自动当成成员，这里显式排除，免得它跟着工作区一起构建/测试。
-exclude = ["vendor/webview2-com"]
+exclude = ["vendor/webview2-com", "vendor/webview2-com-sys"]
 resolver = "2"
 
 [workspace.package]
@@ -37,6 +37,13 @@ opt-level = 3
 # 比 145 旧，环境创建会直接失败，客户端弹 "Could not find the WebView2 Runtime"。
 # vendor 里的副本支持用编译期环境变量 `POINTER_WEBVIEW2_TARGET_VERSION` 覆盖这个值，
 # 不设时行为与上游完全一致（在线包不受影响）。详见 vendor/README.md。
+#
+# webview2-com-sys 的静态 loader（WebView2LoaderStatic.lib）来自编译该 crate 时的
+# SDK（0.39.1 是 1.0.3800.47）。它在 Win7 上调用
+# `GetAvailableCoreWebView2BrowserVersionString` 会返回 ERROR_NOT_SUPPORTED，
+# 即便固定版运行时 109 就在旁边，客户端照样报 "Could not find the WebView2 Runtime"。
+# 换成 SDK 1.0.902.49 的静态 loader（x64/x86，arm64 保持上游）。详见 vendor/README.md。
 [patch.crates-io]
 webview2-com = { path = "vendor/webview2-com" }
+webview2-com-sys = { path = "vendor/webview2-com-sys" }
 

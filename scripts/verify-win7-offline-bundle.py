@@ -16,10 +16,18 @@ during a build:
   when the installed runtime is older than the requested one — the app then
   reports "Could not find the webview runtime" even though the files are all
   there.
+* `webview2-com-sys` links a static `WebView2LoaderStatic.lib` built from the
+  SDK it shipped with (0.39.1 -> loader 1.0.3800.47). On Windows 7 that loader
+  returns `ERROR_NOT_SUPPORTED` from
+  `GetAvailableCoreWebView2BrowserVersionString`, which is the same "Could not
+  find the WebView2 Runtime" failure, before the target-version override above
+  is ever consulted. The vendored crate carries the loader from SDK 1.0.902.49
+  instead, and its bytes are pinned here so a `cargo update`/re-vendor cannot
+  silently bring the broken one back.
 
-Both are silent at build time: the bundle still succeeds and the installer is
-still produced. So every one of them is asserted here instead, and CI runs this
-script at the points where the artifacts exist.
+All of them are silent at build time: the bundle still succeeds and the
+installer is still produced. So every one of them is asserted here instead, and
+CI runs this script at the points where the artifacts exist.
 
 Subcommands
 -----------
@@ -45,10 +53,12 @@ Usage
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -87,6 +97,51 @@ WORKFLOW = ".github/workflows/win7-client.yml"
 WIN7_CONFIG = "src-tauri/tauri.win7-fixed.conf.json"
 VENDOR_OPTIONS = "vendor/webview2-com/src/options.rs"
 OVERRIDE_ENV = "POINTER_WEBVIEW2_TARGET_VERSION"
+
+# The vendored `webview2-com-sys` copy, and the SDK its loader binaries come
+# from. The rest of the crate is upstream 0.39.1 verbatim; only these six files
+# (x64/x86 x static lib + import lib + DLL) are swapped.
+VENDOR_SYS = "vendor/webview2-com-sys"
+LOADER_SDK = "1.0.902.49"
+PINNED_LOADER_SHA256 = {
+    ("x64", "WebView2LoaderStatic.lib"): "aa5c26670f1b18d0fa2a56ac3f1ae30110c332a8bfbd555a7be3e548d1b0da3d",
+    ("x64", "WebView2Loader.dll.lib"): "61fefc3ed0e0f899fc6f9ad8903f45a5d1b8f568deea655975bdbca967e8f71b",
+    ("x64", "WebView2Loader.dll"): "fdf978ba706578b05967d7f0181f462147864a5aa74f36016a62cb3d3dbe6909",
+    ("x86", "WebView2LoaderStatic.lib"): "328b573a4d342007078140eb7fa4fb3aeaba804e29dae1361c9733b115580ad2",
+    ("x86", "WebView2Loader.dll.lib"): "34457e6ae9715ca7a3585c3198ba8979091b710810abf73837e733f872b5be51",
+    ("x86", "WebView2Loader.dll"): "49c0650616eadfa63394558cd1d3ed9f64918d5ed38ab3ef32ad0249283df0ef",
+}
+
+# Strings that only the loaders from SDK 1.0.1054.31 and newer carry. Those are
+# the ones that fail on Windows 7 / Server 2012 R2 with ERROR_NOT_SUPPORTED
+# (MicrosoftEdge/WebView2Feedback#2025); the 1.0.902.49 loader does not contain
+# them. Their presence in the vendored library, or in a built executable, means
+# the loader swap was lost — a re-vendor, a `cargo update`, or a dropped
+# `[patch.crates-io]` entry.
+NEW_LOADER_MARKERS = (
+    b"WebView2: Failed to find an installed",
+    b"Failed to find the Web",
+)
+
+VS_FIXEDFILEINFO = b"\xbd\x04\xef\xfe"  # dwSignature 0xFEEF04BD, little endian
+
+
+def sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def pe_file_version(path: str) -> tuple[int, int, int, int] | None:
+    with open(path, "rb") as handle:
+        data = handle.read()
+    offset = data.find(VS_FIXEDFILEINFO)
+    if offset < 0:
+        return None
+    _, _, ms, ls = struct.unpack_from("<4I", data, offset)
+    return (ms >> 16, ms & 0xFFFF, ls >> 16, ls & 0xFFFF)
 
 
 def repo_root() -> str:
@@ -167,22 +222,28 @@ def check_cargo(root: str, problems: list[str]) -> None:
     patch = re.search(r"^\[patch\.crates-io\](.*?)(?=^\[|\Z)", text, re.S | re.M)
     if not patch:
         problems.append("Cargo.toml has no [patch.crates-io] section")
-    elif not re.search(
-        r'webview2-com\s*=\s*\{\s*path\s*=\s*"vendor/webview2-com"\s*\}', patch.group(1)
-    ):
-        problems.append(
-            "Cargo.toml [patch.crates-io] does not point webview2-com at "
-            "vendor/webview2-com"
-        )
+    else:
+        for crate in ("webview2-com", "webview2-com-sys"):
+            if not re.search(
+                rf'{crate}\s*=\s*\{{\s*path\s*=\s*"vendor/{crate}"\s*\}}', patch.group(1)
+            ):
+                problems.append(
+                    f"Cargo.toml [patch.crates-io] does not point {crate} at "
+                    f"vendor/{crate}"
+                )
 
     workspace = re.search(r"^\[workspace\](.*?)(?=^\[|\Z)", text, re.S | re.M)
-    if not workspace or not re.search(
-        r"exclude\s*=\s*\[[^\]]*\"vendor/webview2-com\"", workspace.group(1)
-    ):
-        problems.append(
-            "Cargo.toml [workspace] does not exclude vendor/webview2-com; a path "
-            "dependency inside the workspace directory becomes a member"
-        )
+    if not workspace:
+        problems.append("Cargo.toml has no [workspace] section")
+    else:
+        for crate in ("webview2-com", "webview2-com-sys"):
+            if not re.search(
+                rf'exclude\s*=\s*\[[^\]]*"vendor/{crate}"', workspace.group(1)
+            ):
+                problems.append(
+                    f"Cargo.toml [workspace] does not exclude vendor/{crate}; a path "
+                    "dependency inside the workspace directory becomes a member"
+                )
 
 
 def check_vendor(root: str, problems: list[str]) -> None:
@@ -201,6 +262,45 @@ def check_vendor(root: str, problems: list[str]) -> None:
             f"{VENDOR_OPTIONS}: CoreWebView2EnvironmentOptions::default() does not "
             "use default_target_compatible_browser_version()"
         )
+
+
+def check_loader(root: str, problems: list[str]) -> None:
+    """Pin the vendored loader bytes and reject the post-1.0.902 feature strings."""
+    for (arch, name), expected in PINNED_LOADER_SHA256.items():
+        path = os.path.join(root, VENDOR_SYS, arch, name)
+        if not os.path.isfile(path):
+            problems.append(
+                f"{VENDOR_SYS}/{arch}/{name} is missing; the loader from SDK "
+                f"{LOADER_SDK} was not vendored"
+            )
+            continue
+        actual = sha256_file(path)
+        if actual != expected:
+            problems.append(
+                f"{VENDOR_SYS}/{arch}/{name} is not the SDK {LOADER_SDK} loader "
+                f"(sha256 {actual}, expected {expected})"
+            )
+        if name.endswith(".dll"):
+            continue
+        with open(path, "rb") as handle:
+            data = handle.read()
+        for marker in NEW_LOADER_MARKERS:
+            if marker in data:
+                problems.append(
+                    f"{VENDOR_SYS}/{arch}/{name} contains the newer-loader marker "
+                    f"{marker!r}; that loader rejects the bundled 109 runtime on "
+                    "Windows 7"
+                )
+
+    loader_dll = os.path.join(root, VENDOR_SYS, "x64", "WebView2Loader.dll")
+    if os.path.isfile(loader_dll):
+        version = pe_file_version(loader_dll)
+        expected_version = tuple(int(part) for part in LOADER_SDK.split("."))
+        if version != expected_version:
+            problems.append(
+                f"{VENDOR_SYS}/x64/WebView2Loader.dll reports version {version}, "
+                f"expected {expected_version}"
+            )
 
 
 def check_workflow(root: str, problems: list[str]) -> None:
@@ -270,12 +370,14 @@ def cmd_repo(root: str) -> int:
     check_config(root, problems)
     check_cargo(root, problems)
     check_vendor(root, problems)
+    check_loader(root, problems)
     check_workflow(root, problems)
     if problems:
         return fail(problems, "repo wiring")
     print(
         "verify-win7-offline-bundle: repo wiring OK "
-        "(fixedRuntime + UCRT at install root, vendored webview2-com, workflow scoped to the offline build)"
+        "(fixedRuntime + UCRT at install root, vendored webview2-com + webview2-com-sys "
+        f"loader {LOADER_SDK}, workflow scoped to the offline build)"
     )
     return 0
 
@@ -348,6 +450,18 @@ def cmd_binary(path: str, expect: str | None, forbid: str | None) -> int:
             problems.append(
                 f"{path} contains the offline target version {forbid} at offset "
                 f"{offset:#x}; the online build inherited the offline override"
+            )
+    # The vendored loader is static, so its strings end up in the executable. A
+    # marker here means the linked loader came from a newer SDK again — either
+    # `[patch.crates-io]` was dropped or `vendor/` was re-synced from crates.io.
+    # This is the only check that sees the loader actually linked into the app.
+    for marker in NEW_LOADER_MARKERS:
+        offset = data.find(marker)
+        if offset >= 0:
+            problems.append(
+                f"{path} contains the newer-loader marker {marker!r} at offset "
+                f"{offset:#x}; the SDK {LOADER_SDK} loader from {VENDOR_SYS} was "
+                "not linked"
             )
     if problems:
         return fail(problems, "binary")
@@ -461,7 +575,9 @@ def write_ucrt(directory: str, skip: str | None = None) -> None:
             handle.write(b"MZ")
 
 
-def run_self(args: list[str], expect_code: int, label: str) -> list[str]:
+def run_self(
+    args: list[str], expect_code: int, label: str, expect_text: str | None = None
+) -> list[str]:
     result = subprocess.run(
         [sys.executable, os.path.abspath(__file__), *args],
         capture_output=True,
@@ -474,6 +590,12 @@ def run_self(args: list[str], expect_code: int, label: str) -> list[str]:
             f"self-test: {label} exited {result.returncode}, expected {expect_code}\n"
             f"  stdout: {result.stdout.strip()[:400]}\n"
             f"  stderr: {result.stderr.strip()[:400]}"
+        ]
+    output = result.stdout + result.stderr
+    if expect_text and expect_text not in output:
+        return [
+            f"self-test: {label} did not report {expect_text!r}\n"
+            f"  output: {output.strip()[:400]}"
         ]
     return []
 
@@ -517,6 +639,112 @@ def cmd_self_test() -> int:
         )
         problems += run_self(["binary", os.path.join(workspace, "nope.exe")], 1, "binary/missing")
 
+        # A loader from SDK 1.0.1054+ leaves this marker in the image; the
+        # vendored 1.0.902.49 one does not. The binary check has to see it.
+        stale = os.path.join(workspace, "stale-loader.exe")
+        with open(stale, "wb") as handle:
+            handle.write(b"MZ" + b"\x00" * 16 + NEW_LOADER_MARKERS[0] + b"\x00")
+        problems += run_self(
+            ["binary", stale, "--forbid-version", "109.0.1518.78"],
+            1,
+            "binary/new-loader",
+            expect_text="newer-loader marker",
+        )
+
+        # `repo` against a synthetic tree that carries the real vendored loader,
+        # so the SHA256 pins and the marker scan are exercised, not just the
+        # wiring regexes.
+        repo = os.path.join(workspace, "repo")
+        copied = True
+        for arch in ("x64", "x86"):
+            destination = os.path.join(repo, VENDOR_SYS, arch)
+            os.makedirs(destination, exist_ok=True)
+            for name in (
+                "WebView2LoaderStatic.lib",
+                "WebView2Loader.dll.lib",
+                "WebView2Loader.dll",
+            ):
+                source = os.path.join(repo_root(), VENDOR_SYS, arch, name)
+                if not os.path.isfile(source):
+                    problems.append(
+                        f"self-test: cannot exercise the loader pins, {source} is missing"
+                    )
+                    copied = False
+                    continue
+                shutil.copyfile(source, os.path.join(destination, name))
+
+        def write_fixture(relative: str, text: str) -> None:
+            path = os.path.join(repo, relative)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+
+        write_fixture(
+            "Cargo.toml",
+            '[workspace]\nexclude = ["vendor/webview2-com", "vendor/webview2-com-sys"]\n'
+            "\n[patch.crates-io]\n"
+            'webview2-com = { path = "vendor/webview2-com" }\n'
+            'webview2-com-sys = { path = "vendor/webview2-com-sys" }\n',
+        )
+        write_fixture(
+            WIN7_CONFIG,
+            json.dumps(
+                {
+                    "bundle": {
+                        "windows": {
+                            "webviewInstallMode": {
+                                "type": "fixedRuntime",
+                                "path": "./webview2-fixed/",
+                            }
+                        },
+                        "resources": {"ucrt-x64/": ""},
+                    }
+                }
+            ),
+        )
+        write_fixture(
+            VENDOR_OPTIONS,
+            'option_env!("POINTER_WEBVIEW2_TARGET_VERSION")\n'
+            "target_compatible_browser_version: default_target_compatible_browser_version()\n",
+        )
+        write_fixture(
+            WORKFLOW,
+            "name: Package offline NSIS installer\n"
+            "  POINTER_WEBVIEW2_TARGET_VERSION: 109.0.1518.78\n"
+            "  url: Microsoft.WebView2.FixedVersionRuntime.109.0.1518.78.x64.cab\n"
+            "  src-tauri/webview2-fixed\n"
+            "  src-tauri/ucrt-x64\n"
+            "  python scripts/verify-win7-offline-bundle.py stage\n"
+            "name: Package NSIS installer\n",
+        )
+
+        if copied:
+            problems += run_self(["--repo-root", repo, "repo"], 0, "repo/complete")
+            static_lib = os.path.join(repo, VENDOR_SYS, "x64", "WebView2LoaderStatic.lib")
+            with open(static_lib, "ab") as handle:
+                handle.write(b"\x00")
+            problems += run_self(
+                ["--repo-root", repo, "repo"],
+                1,
+                "repo/loader-tampered",
+                expect_text="is not the SDK 1.0.902.49 loader",
+            )
+            with open(static_lib, "ab") as handle:
+                handle.write(NEW_LOADER_MARKERS[0])
+            problems += run_self(
+                ["--repo-root", repo, "repo"],
+                1,
+                "repo/new-loader",
+                expect_text="newer-loader marker",
+            )
+            os.remove(os.path.join(repo, VENDOR_SYS, "x86", "WebView2Loader.dll"))
+            problems += run_self(
+                ["--repo-root", repo, "repo"],
+                1,
+                "repo/loader-missing",
+                expect_text="is missing",
+            )
+
         # A fake 7z keeps the listing parser testable off Windows.
         fake_listing = os.path.join(workspace, "listing.txt")
         installer = os.path.join(workspace, "setup.exe")
@@ -559,7 +787,10 @@ def cmd_self_test() -> int:
 
     if problems:
         return fail(problems, "self-test")
-    print("verify-win7-offline-bundle: self-test OK (stage, binary, installer verdicts)")
+    print(
+        "verify-win7-offline-bundle: self-test OK "
+        "(stage, binary, installer, repo/loader verdicts)"
+    )
     return 0
 
 

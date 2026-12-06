@@ -30,6 +30,11 @@ gate the loader enforces is `runtime >= kMinimumCompatibleVersion`; if that
 constant is below the bundled 109 runtime, the loader cannot be the reason the
 client reports a missing runtime, whatever the runtime probe says.
 
+`--crate-loader` resolves the crate the build actually links: the vendored copy
+under `vendor/webview2-com-sys` (see vendor/README.md) first, the cargo registry
+only as a fallback for trees that predate the vendoring. A fresh CI runner has
+nothing unpacked in the registry, so a registry-first lookup fails there.
+
 Subcommands
 -----------
     inspect     print the loader file version and minimum compatible version,
@@ -72,6 +77,9 @@ DEFAULT_RUNTIME_VERSION = "109.0.1518.78"
 # the gate turned out to reject 109.
 DEFAULT_OLD_SDK = "1.0.1518.46"
 OLD_SDK_URL = "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/{version}"
+# Where the patched copy of the crate lives. `[patch.crates-io]` in the root
+# Cargo.toml redirects the build here, so this is the loader that ships.
+VENDOR_SYS = os.path.join("vendor", "webview2-com-sys")
 SYMBOL = "kMinimumCompatibleVersion"
 EXPORT = "GetAvailableCoreWebView2BrowserVersionString"
 VS_FIXEDFILEINFO = b"\xbd\x04\xef\xfe"  # dwSignature 0xFEEF04BD, little endian
@@ -231,20 +239,55 @@ def locked_crate_version(root: str) -> str:
     return match.group(1)
 
 
+def _manifest_version(crate_dir: str) -> str | None:
+    """The `version` field of a crate's own Cargo.toml, or None if unreadable."""
+    manifest = os.path.join(crate_dir, "Cargo.toml")
+    if not os.path.isfile(manifest):
+        return None
+    with open(manifest, "r", encoding="utf-8") as handle:
+        text = handle.read()
+    match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
+    return match.group(1) if match else None
+
+
 def crate_loader_paths(root: str, arch: str = "x64"):
-    """(static lib, loader dll) for the webview2-com-sys version in Cargo.lock."""
-    version = locked_crate_version(root)
+    """(label, static lib, loader dll) for the loader the build actually links.
+
+    `webview2-com-sys` is vendored under `vendor/webview2-com-sys` and patched
+    through `[patch.crates-io]`, so that copy — not the crates.io one — is what
+    ends up in the binary. The vendor directory is therefore searched first. A
+    fresh CI runner has no unpacked copy in the registry at all, which is why
+    the registry is only a fallback here (for trees that predate the vendoring)
+    and never the primary answer.
+    """
+    locked = locked_crate_version(root)
+    vendor_crate = os.path.join(root, VENDOR_SYS)
+    vendor_dir = os.path.join(vendor_crate, arch)
     cargo_home = os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
     pattern = os.path.join(
-        cargo_home, "registry", "src", "*", f"webview2-com-sys-{version}", arch
+        cargo_home, "registry", "src", "*", f"webview2-com-sys-{locked}", arch
     )
-    for candidate in sorted(glob.glob(pattern)):
+    searched = [vendor_dir, pattern]
+    for candidate in [vendor_dir, *sorted(glob.glob(pattern))]:
         static_lib = os.path.join(candidate, "WebView2LoaderStatic.lib")
         loader_dll = os.path.join(candidate, "WebView2Loader.dll")
-        if os.path.isfile(static_lib):
-            return version, static_lib, loader_dll if os.path.isfile(loader_dll) else None
+        if not os.path.isfile(static_lib):
+            continue
+        if candidate == vendor_dir:
+            version = _manifest_version(vendor_crate) or locked
+            if version != locked:
+                print(
+                    f"warning: {VENDOR_SYS} carries {version} but Cargo.lock pins "
+                    f"{locked}; the vendored copy is what gets linked"
+                )
+            return f"webview2-com-sys {version} (vendored, linked today)", static_lib, \
+                loader_dll if os.path.isfile(loader_dll) else None
+        return f"webview2-com-sys {locked} (registry)", static_lib, \
+            loader_dll if os.path.isfile(loader_dll) else None
     raise SystemExit(
-        f"webview2-com-sys {version} is not unpacked under {pattern}; run `cargo fetch` first"
+        f"no WebView2LoaderStatic.lib for webview2-com-sys {locked} under "
+        + " or ".join(searched)
+        + f"; the crate is vendored, so {VENDOR_SYS} must be present"
     )
 
 
@@ -329,8 +372,8 @@ def cmd_inspect(args) -> int:
     with tempfile.TemporaryDirectory() as workspace:
         loaders = []
         if args.crate_loader:
-            version, lib, dll = crate_loader_paths(repo_root())
-            loaders.append((f"webview2-com-sys {version} (linked today)", lib, dll))
+            label, lib, dll = crate_loader_paths(repo_root())
+            loaders.append((label, lib, dll))
         if args.old_sdk:
             lib, dll = fetch_old_sdk(args.old_sdk, args.arch, workspace)
             loaders.append((f"Microsoft.Web.WebView2 {args.old_sdk} (old SDK)", lib, dll))
@@ -472,11 +515,11 @@ def cmd_probe(args) -> int:
     with tempfile.TemporaryDirectory() as workspace:
         loaders = []
         if args.crate_loader:
-            version, _, dll = crate_loader_paths(repo_root())
+            label, _, dll = crate_loader_paths(repo_root())
             if not dll:
                 print("the crate ships no WebView2Loader.dll", file=sys.stderr)
                 return 2
-            loaders.append((f"webview2-com-sys {version} (linked today)", dll))
+            loaders.append((label, dll))
         if args.old_sdk:
             _, dll = fetch_old_sdk(args.old_sdk, args.arch, workspace)
             loaders.append((f"Microsoft.Web.WebView2 {args.old_sdk} (old SDK)", dll))
@@ -635,6 +678,66 @@ def cmd_self_test() -> int:
             handle.write(b"MZ" + b"\x00" * 64 + fixed)
         if pe_file_version(image) != (1, 0, 3800, 47):
             problems.append(f"pe_file_version returned {pe_file_version(image)}")
+
+    # Loader path resolution. `webview2-com-sys` is vendored, so the vendored
+    # copy must win and a tree with nothing unpacked in the registry (a fresh CI
+    # runner) must still resolve — that lookup used to be registry-only and
+    # failed the gate step with "is not unpacked under ...; run `cargo fetch`".
+    previous_cargo_home = os.environ.get("CARGO_HOME")
+    with tempfile.TemporaryDirectory() as workspace:
+        try:
+            repo = os.path.join(workspace, "repo")
+            vendor_arch = os.path.join(repo, VENDOR_SYS, "x64")
+            os.makedirs(vendor_arch)
+            with open(os.path.join(repo, "Cargo.lock"), "w", encoding="utf-8") as handle:
+                handle.write('[[package]]\nname = "webview2-com-sys"\nversion = "0.39.1"\n')
+            with open(
+                os.path.join(repo, VENDOR_SYS, "Cargo.toml"), "w", encoding="utf-8"
+            ) as handle:
+                handle.write('[package]\nname = "webview2-com-sys"\nversion = "0.39.2"\n')
+            vendor_lib = os.path.join(vendor_arch, "WebView2LoaderStatic.lib")
+            with open(vendor_lib, "wb") as handle:
+                handle.write(archive)
+            # An empty CARGO_HOME stands in for a runner that never fetched the
+            # crates.io copy.
+            os.environ["CARGO_HOME"] = os.path.join(workspace, "cargo-home")
+
+            # The fixture deliberately mismatches Cargo.lock so the warning
+            # branch is exercised too; capture it instead of leaking it into the
+            # self-test output.
+            buffer = io.StringIO()
+            previous_stdout = sys.stdout
+            sys.stdout = buffer
+            try:
+                label, lib, dll = crate_loader_paths(repo)
+            finally:
+                sys.stdout = previous_stdout
+            if os.path.abspath(lib) != os.path.abspath(vendor_lib):
+                problems.append(f"crate_loader_paths resolved {lib}, expected the vendored lib")
+            if "vendored" not in label or "0.39.2" not in label:
+                problems.append(f"crate_loader_paths label is wrong: {label!r}")
+            if dll is not None:
+                problems.append("crate_loader_paths reported a DLL that is not there")
+            if "Cargo.lock pins" not in buffer.getvalue():
+                problems.append("crate_loader_paths did not warn about the version skew")
+
+            # With the vendored static lib gone it must fail loudly rather than
+            # silently reporting a loader that is not linked.
+            os.remove(vendor_lib)
+            try:
+                crate_loader_paths(repo)
+            except SystemExit as error:
+                if VENDOR_SYS not in str(error):
+                    problems.append(
+                        f"crate_loader_paths error does not name the vendor path: {error}"
+                    )
+            else:
+                problems.append("crate_loader_paths found a loader with no vendored copy")
+        finally:
+            if previous_cargo_home is None:
+                os.environ.pop("CARGO_HOME", None)
+            else:
+                os.environ["CARGO_HOME"] = previous_cargo_home
 
     # verdict logic: a loader that resolves the folder is credited, one that
     # fails is not, and a total failure is not blamed on a version gate.

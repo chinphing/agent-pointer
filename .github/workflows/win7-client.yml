@@ -325,18 +325,18 @@ jobs:
           # out on a customer machine.
           python scripts/verify-win7-offline-bundle.py stage
 
-      # The client asks the WebView2 *loader* whether a runtime exists
-      # (`GetAvailableCoreWebView2BrowserVersionString`) before it ever calls
-      # `CreateCoreWebView2EnvironmentWithOptions`, so the target version the
-      # vendored `webview2-com` sets cannot influence that first check: a loader
-      # that refused the bundled 109 runtime would fail here no matter what the
-      # target version says. That gate is a `kMinimumCompatibleVersion` constant
-      # inside the loader's static library, so it can be read without running
-      # anything. Assert the linked loader accepts the bundled runtime; a future
-      # `webview2-com-sys` bump that raises the gate turns this red instead of
-      # shipping a package that cannot start.
+      # Two guards, because the gate constant turned out not to be the cause:
+      # both the old and the new loader carry `kMinimumCompatibleVersion`
+      # 86.0.616.0, so 109 always cleared it. What actually has to stay true is
+      # that the *vendored* loader is the pinned SDK 1.0.902.49 build — that is
+      # `verify-win7-offline-bundle.py repo`, which pins the bytes under
+      # `vendor/webview2-com-sys` by SHA256 and rejects the newer loader's
+      # feature strings. `inspect --crate-loader` reads the same vendored copy
+      # (not the crates.io one, which a fresh runner has never unpacked) so a
+      # future re-vendor that raises the gate still turns this red.
       - name: Check the WebView2 loader's minimum runtime version
         run: |
+          python scripts/verify-win7-offline-bundle.py repo
           python scripts/diag-webview2-loader.py self-test
           python scripts/diag-webview2-loader.py inspect --crate-loader
 

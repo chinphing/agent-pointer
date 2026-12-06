@@ -428,10 +428,10 @@ pub fn materialize_org_for_user(
             );
             return Ok(0);
         }
-        match crate::skills::shared_link::ensure_shared_bucket_symlink(&user_root, &cache) {
+        match crate::skills::shared_link::ensure_shared_bucket_link(&user_root, &cache) {
             Ok(created) => {
                 log::info!(
-                    "org materialize: skills symlink user={} created={created} dest={}",
+                    "org materialize: skills link user={} created={created} dest={}",
                     crate::user_key::user_key(uid),
                     user_root.display()
                 );
@@ -439,7 +439,7 @@ pub fn materialize_org_for_user(
             }
             Err(err) => {
                 log::warn!(
-                    "org materialize: skills symlink failed ({err:#}); falling back to copy user={}",
+                    "org materialize: skills link failed ({err:#}); falling back to copy user={}",
                     crate::user_key::user_key(uid)
                 );
             }

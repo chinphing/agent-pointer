@@ -1368,7 +1368,7 @@ mod tests {
             for (bucket, shared) in [("system", &shared_system), ("org", &shared_org)] {
                 let guest = skills.join(bucket);
                 if symlink {
-                    crate::skills::shared_link::ensure_shared_bucket_symlink(&guest, shared)
+                    crate::skills::shared_link::ensure_shared_bucket_link(&guest, shared)
                         .expect("symlink bucket");
                 } else {
                     std::fs::create_dir_all(&guest).expect("mount-point bucket");

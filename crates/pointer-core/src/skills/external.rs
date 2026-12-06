@@ -116,11 +116,11 @@ fn ensure_host_bucket_link(
     copy_shared: bool,
 ) -> Result<()> {
     let shared = shared?;
-    match crate::skills::shared_link::ensure_shared_bucket_symlink(bucket, &shared) {
+    match crate::skills::shared_link::ensure_shared_bucket_link(bucket, &shared) {
         Ok(_) => Ok(()),
         Err(err) => {
             log::warn!(
-                "desktop skills: {label} bucket symlink failed ({err:#}); falling back to a real directory"
+                "desktop skills: {label} bucket link failed ({err:#}); falling back to a real directory"
             );
             let io = crate::env::process_io();
             io.create_dir_all(bucket)?;

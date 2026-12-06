@@ -1,7 +1,8 @@
 #
 # L1 基础层：OS + 「工具调用」依赖。
 #
-# 只放 agent 的 terminal / file / 搜索工具默认假定存在的东西，以及版本控制。
+# 只放 agent 的 terminal / file / 搜索工具默认假定存在的东西，以及版本控制，
+# 外加容器内数据面 envd（从 e2b-local 镜像取二进制，运行时不再由宿主挂载）。
 # 不放 python（L2）、不放 ffmpeg/字体/chromium（按场景的应用层）。
 #
 # 构建（一般由 docker/build.sh 调用）：
@@ -14,6 +15,15 @@
 ARG BASE_OS=ubuntu:24.04
 ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
 ARG GIT_VERSION=2.43.0
+
+# ── envd 阶段：只借用 e2b-local 镜像里的静态二进制 ────────────────────────
+# 容器内数据面 envd 由**镜像自带**，运行时不再从宿主 bind 挂载：生产客户机上
+# 没有这个文件，以前会让普通用户发消息直接报「找不到 envd 二进制」。
+# 这里只需要文件、不需要跑那个镜像，所以固定用**构建机**平台拉取（跨架构构建
+# 也不走模拟），真正用哪一份由下面运行阶段按目标架构挑。
+# 构建期需要能访问 ghcr.io；离线环境可以先 `docker pull` 到本机再指定 tag。
+ARG ENVD_IMAGE=ghcr.io/superduck-ai/e2b-local:latest
+FROM --platform=$BUILDPLATFORM ${ENVD_IMAGE} AS envd
 
 # ── 构建阶段：只产出 /usr/local/{bin,libexec,share}/git* ──────────────────
 FROM ${BASE_OS} AS gitbuild
@@ -85,6 +95,20 @@ RUN locale-gen en_US.UTF-8 zh_CN.UTF-8
 COPY --from=gitbuild /usr/local/bin/git /usr/local/bin/git
 COPY --from=gitbuild /usr/local/libexec/git-core /usr/local/libexec/git-core
 COPY --from=gitbuild /usr/local/share/git-core /usr/local/share/git-core
+
+# envd（容器内数据面）：装到 CMD 约定的固定路径，随容器自启
+# （CMD 见 crates/pointer-core/src/env/docker.rs）。
+# 按**目标镜像**架构挑文件（`dpkg --print-architecture`，跨架构构建也对）；
+# 用 bind mount 取而不是 COPY——另一架构那份 12 MB 不会留在层里。
+RUN --mount=type=bind,from=envd,source=/app/envd-bin,target=/tmp/envd-bin \
+    set -eux; \
+    case "$(dpkg --print-architecture)" in \
+        amd64) envd_arch=amd64 ;; \
+        arm64) envd_arch=arm64 ;; \
+        *) echo "unsupported arch: $(dpkg --print-architecture)"; exit 1 ;; \
+    esac; \
+    install -m 0755 "/tmp/envd-bin/envd-linux-${envd_arch}" /usr/local/bin/pointer-envd; \
+    test -x /usr/local/bin/pointer-envd
 
 # 非 root 运行（对齐 Cursor 云 agent 模型：uid 1000 + sudo）。
 # 技能里需要装系统包时用 sudo，避免以 root 跑 agent。

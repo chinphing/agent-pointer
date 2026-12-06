@@ -1269,10 +1269,11 @@ WARN 只陈述事实（「档位 `headless` 默认不带桌面，但配置显式
 - **旁路收口** → 媒体预览、插件/技能/agents 发现、dotenv、AGENTS.md、file_grep/glob
   一律经会话 `Environment`（或 `*_in_session` 辅助），沙箱不再 `to_host` + `std::fs`
 
-envd 二进制：`POINTER_ENVD_BINARY` 或 `.dev-sandbox/envd-bin/envd-linux-*`，
-`docker run` 时 bind 到 `/usr/local/bin/pointer-envd`，映射 `127.0.0.1::49983`，
-容器 CMD 用 `sudo -n … -isnotfc` 自启 envd 为 root（无鉴权，勿对公网暴露）；不要事后
-`docker exec` 拉起。`SPEC_VERSION` v15 起为自启契约，旧容器强制重建。
+envd 二进制由**镜像自带**（`docker/base.Dockerfile` 从 `ghcr.io/superduck-ai/e2b-local:latest`
+取对应架构的那份，装到 `/usr/local/bin/pointer-envd`）；`docker run` 只映射
+`127.0.0.1::49983`，不再 bind 挂载。容器 CMD 用 `sudo -n /usr/local/bin/pointer-envd -isnotfc`
+自启 envd 为 root（无鉴权，勿对公网暴露）；不要事后 `docker exec` 拉起。
+`SPEC_VERSION` v19 起为「镜像自带 envd」契约，更早的容器没有这个文件，会被强制重建。
 
 | 方法 | 实现 |
 |---|---|
@@ -1291,11 +1292,10 @@ Envd 与 Docker 两条后端共享同一份挂载计算，不各写一套。
 docker run -d --name pointer-sbx-<conv> \
   -v <user_data_host>:/data \
   -v <user_home_host>:/home/pointer \
-  -v <envd_bin_host>:/usr/local/bin/pointer-envd:ro \
   -p 127.0.0.1::49983 \
   --workdir /data/workspaces <template> \
   sh -c 'sudo -n /usr/local/bin/pointer-envd -isnotfc >/tmp/pointer-envd.log 2>&1 & exec sleep infinity'
-# envd 随 CMD 自启为 root；文件读写走 envd /files
+# envd 二进制由镜像自带（不再 bind 挂载）；随 CMD 自启为 root；文件读写走 envd /files
 
 docker rm -f pointer-sbx-<conv>   # destroy，幂等
 ```
@@ -1401,7 +1401,7 @@ $ pwd
 ```
 {app_data}/users/{user_key}/data -> /data         (rw)
 {app_data}/users/{user_key}/home -> /home/pointer (rw)
-# 另 bind pointer-envd → /usr/local/bin/pointer-envd，映射 127.0.0.1::49983
+# envd 二进制在镜像里（/usr/local/bin/pointer-envd），映射 127.0.0.1::49983
 ```
 
 **踩过的坑（已修）**：`env_for_conversation` 最初只查 envd 缓存，docker 后端的会话在工具线程重放时查不到环境，退到 `DeniedEnv`，

@@ -20,7 +20,7 @@ use super::{
     Capabilities, DesktopEndpoint, EnvKind, Environment, ExecOptions, PathMap,
 };
 
-/// 容器内 envd 挂载点（宿主二进制 bind 到此，只读）。
+/// 容器内 envd 路径：**镜像自带**（见 `docker/base.Dockerfile`），运行时不挂载。
 const GUEST_ENVD_BIN: &str = "/usr/local/bin/pointer-envd";
 
 #[derive(Debug, Clone)]
@@ -155,10 +155,13 @@ impl DockerSpec {
 ///   并把宿主界面语言注入容器（`LANG` / `LANGUAGE` / `LC_ALL` / `POINTER_UI_LANG`）。
 /// v17 → v18：x11vnc 加 `-xrandr`，接管面板才能让远端桌面分辨率跟随面板尺寸
 ///   （不加就永远固定 1920x1080，面板是竖长条时上下全是黑边）。
+/// v18 → v19：envd 改由**镜像自带**（`docker/base.Dockerfile` 从 e2b-local 取二进制），
+///   不再从宿主 bind 挂载——生产客户机上没有那个文件。旧容器里没有二进制，
+///   必须靠版本号重建。
 ///
 /// 现在镜像**内容**（`docker image inspect` 的 ID）也进指纹（见
 /// [`DockerSpec::fingerprint`]），重建镜像不必再 +1；这个常量只管容器契约。
-const SPEC_VERSION: u32 = 18; // Node 24 + npm in the image；v18 起 x11vnc 带 -xrandr
+const SPEC_VERSION: u32 = 19; // v18 起 x11vnc 带 -xrandr；v19 起 envd 由镜像自带
 
 /// 构造 `docker run` 参数。
 ///
@@ -172,7 +175,6 @@ fn run_args(
     fingerprint: &str,
     vnc_password: Option<&str>,
     include_disk_limit: bool,
-    envd_host: &Path,
     ui_locale: Option<&crate::ui_locale::UiLocale>,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -191,9 +193,7 @@ fn run_args(
         args.push("-v".into());
         args.push(bind);
     }
-    // envd：宿主二进制 bind 进容器；端口只绑 loopback（`-isnotfc` 无鉴权）。
-    args.push("-v".into());
-    args.push(format!("{}:{GUEST_ENVD_BIN}:ro", envd_host.display()));
+    // envd 端口只绑 loopback（`-isnotfc` 无鉴权）；二进制由镜像自带，不挂载。
     args.push("-p".into());
     args.push(format!("127.0.0.1::{ENVD_PORT}"));
     if spec.tier == super::provider::Tier::Desktop {
@@ -251,8 +251,8 @@ fn run_args(
     args.push(spec.workdir.display().to_string());
     args.push(spec.image.clone());
     // Keep image USER=pointer; elevate only to start envd (E2B-compatible: daemon
-    // as root). Agent workload goes through envd Process as root. Binary is
-    // bind-mounted at GUEST_ENVD_BIN before this CMD runs — no post-start exec.
+    // as root). Agent workload goes through envd Process as root. The binary ships
+    // in the image at GUEST_ENVD_BIN — no bind mount, no post-start exec.
     args.push("sh".into());
     args.push("-c".into());
     args.push(format!(
@@ -785,7 +785,6 @@ impl DockerEnv {
         };
 
         if !reusable {
-            let envd_host = resolve_envd_host_binary()?;
             let _ = lifecycle_step(container, budget, &["rm", "-f", container]);
 
             // 宿主界面语言只在这里读一次：注入后容器就固定了，重建才变。
@@ -799,7 +798,6 @@ impl DockerEnv {
                 &fingerprint,
                 vnc_password.as_deref(),
                 true,
-                &envd_host,
                 ui_locale.as_ref(),
             );
             let mut out = lifecycle_step(container, budget, &as_arg_refs(&args))?;
@@ -816,7 +814,6 @@ impl DockerEnv {
                         &fingerprint,
                         vnc_password.as_deref(),
                         false,
-                        &envd_host,
                         ui_locale.as_ref(),
                     );
                     out = lifecycle_step(container, budget, &as_arg_refs(&args))?;
@@ -986,63 +983,6 @@ impl DockerEnv {
             ],
         )?;
         Ok(vnc_password_of(&out))
-    }
-}
-
-
-/// 宿主上的 envd 二进制：优先 `POINTER_ENVD_BINARY`，否则在 cwd / 可执行文件旁 /
-/// 仓库根附近找 `.dev-sandbox/envd-bin/envd-linux-*`（与 `dev-sandbox.sh` 产物一致）。
-fn resolve_envd_host_binary() -> Result<PathBuf> {
-    if let Ok(raw) = std::env::var("POINTER_ENVD_BINARY") {
-        let path = PathBuf::from(raw.trim());
-        if path.is_file() {
-            log::info!("docker: envd binary from POINTER_ENVD_BINARY={}", path.display());
-            return Ok(path);
-        }
-        bail!("POINTER_ENVD_BINARY 不是可读文件: {}", path.display());
-    }
-    let name = envd_binary_name()?;
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            roots.push(dir.to_path_buf());
-        }
-    }
-    // cargo 开发态：crates/pointer-core → 仓库根。
-    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
-
-    for root in roots {
-        let mut dir = root;
-        for _ in 0..10 {
-            let candidate = dir.join(".dev-sandbox/envd-bin").join(name);
-            if candidate.is_file() {
-                log::info!("docker: envd binary={}", candidate.display());
-                return Ok(candidate.canonicalize().unwrap_or(candidate));
-            }
-            let alt = dir.join("envd-bin").join(name);
-            if alt.is_file() {
-                log::info!("docker: envd binary={}", alt.display());
-                return Ok(alt.canonicalize().unwrap_or(alt));
-            }
-            if !dir.pop() {
-                break;
-            }
-        }
-    }
-    bail!(
-        "找不到 envd 二进制（需要 {name}）。设置 POINTER_ENVD_BINARY，\
-         或先执行 scripts/dev-sandbox.sh up 提取到 .dev-sandbox/envd-bin/"
-    )
-}
-
-fn envd_binary_name() -> Result<&'static str> {
-    match std::env::consts::ARCH {
-        "aarch64" => Ok("envd-linux-arm64"),
-        "x86_64" => Ok("envd-linux-amd64"),
-        other => bail!("不支持的宿主架构，无法选择 envd 二进制: {other}"),
     }
 }
 
@@ -1365,17 +1305,14 @@ mod tests {
     #[test]
     fn run_args_carry_limits_and_mounts() {
         let spec = spec_for_args();
-        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
-        let args = run_args(&spec, "abc123", None, true, &envd, None).join(" ");
+        let args = run_args(&spec, "abc123", None, true, None).join(" ");
         assert!(args.contains("-v /host/data:/data"), "{args}");
         assert!(args.contains("--cpus 2"), "{args}");
         assert!(args.contains("--memory 2048m"), "{args}");
         assert!(args.contains("--storage-opt size=8192m"), "{args}");
         assert!(args.contains("--label pointer.spec=abc123"), "{args}");
-        assert!(
-            args.contains(&format!("-v {}:{GUEST_ENVD_BIN}:ro", envd.display())),
-            "{args}"
-        );
+        // envd 由镜像自带：不能再把宿主文件 bind 进容器（生产客户机上没有它）。
+        assert!(!args.contains(&format!(":{GUEST_ENVD_BIN}:ro")), "{args}");
         assert!(args.contains(&format!("-p 127.0.0.1::{ENVD_PORT}")), "{args}");
         assert!(
             args.contains(&format!("sudo -n {GUEST_ENVD_BIN} -isnotfc")),
@@ -1387,8 +1324,7 @@ mod tests {
     #[test]
     fn disk_limit_can_be_dropped_for_unsupported_platforms() {
         let spec = spec_for_args();
-        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
-        let args = run_args(&spec, "abc123", None, false, &envd, None).join(" ");
+        let args = run_args(&spec, "abc123", None, false, None).join(" ");
         assert!(!args.contains("--storage-opt"), "{args}");
         assert!(args.contains("--memory 2048m"), "{args}");
     }
@@ -1397,8 +1333,7 @@ mod tests {
     fn desktop_tier_publishes_vnc_with_password() {
         let mut spec = spec_for_args();
         spec.tier = super::super::provider::Tier::Desktop;
-        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
-        let args = run_args(&spec, "h", Some("abcd2345"), true, &envd, None).join(" ");
+        let args = run_args(&spec, "h", Some("abcd2345"), true, None).join(" ");
         assert!(args.contains("-p 127.0.0.1::5900"), "{args}");
         assert!(args.contains("-p 127.0.0.1::6080"), "{args}");
         assert!(args.contains("-e POINTER_VNC_PASSWORD=abcd2345"), "{args}");
@@ -1410,13 +1345,12 @@ mod tests {
     fn desktop_tier_does_not_publish_cdp() {
         let mut spec = spec_for_args();
         spec.tier = super::super::provider::Tier::Desktop;
-        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
-        let args = run_args(&spec, "h", None, true, &envd, None).join(" ");
+        let args = run_args(&spec, "h", None, true, None).join(" ");
         assert!(!args.contains("9222"), "{args}");
         assert!(!args.contains("0.0.0.0:9222"), "{args}");
 
         // 无桌面档位没有浏览器，同样不该出现 9222。
-        let headless = run_args(&spec_for_args(), "h", None, true, &envd, None).join(" ");
+        let headless = run_args(&spec_for_args(), "h", None, true, None).join(" ");
         assert!(!headless.contains("9222"), "{headless}");
     }
 
@@ -1425,9 +1359,8 @@ mod tests {
     #[test]
     fn run_args_inject_host_ui_locale() {
         let spec = spec_for_args();
-        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
         let locale = crate::ui_locale::UiLocale::parse("zh_CN.UTF-8").expect("zh_CN");
-        let args = run_args(&spec, "abc123", None, true, &envd, Some(&locale)).join(" ");
+        let args = run_args(&spec, "abc123", None, true, Some(&locale)).join(" ");
         assert!(args.contains("-e LANG=zh_CN.UTF-8"), "{args}");
         assert!(args.contains("-e LC_ALL=zh_CN.UTF-8"), "{args}");
         assert!(args.contains("-e LANGUAGE=zh_CN"), "{args}");
@@ -1438,8 +1371,7 @@ mod tests {
     #[test]
     fn run_args_skip_locale_env_when_unknown() {
         let spec = spec_for_args();
-        let envd = std::env::temp_dir().join("pointer-envd-test-bin");
-        let args = run_args(&spec, "abc123", None, true, &envd, None).join(" ");
+        let args = run_args(&spec, "abc123", None, true, None).join(" ");
         assert!(!args.contains("POINTER_UI_LANG"), "{args}");
         assert!(!args.contains("-e LANG="), "{args}");
     }

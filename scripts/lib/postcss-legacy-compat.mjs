@@ -2,16 +2,19 @@
  * Chrome 63/66 CSS compatibility layer.
  *
  * The app targets `chrome >= 63`, but several authoring conveniences only
- * landed much later. Two classes of failure matter:
+ * landed much later. Three classes of failure matter:
  *
  *   1. A selector list with ONE unsupported selector invalidates the whole
  *      rule. `:focus-visible` (Chrome 86+) usually shares a list with `:hover`,
  *      so old browsers lose the hover styling too.
  *   2. Unknown declarations are dropped, so logical shorthands such as
  *      `inset-block` (Chrome 87+) silently lose their positioning.
+ *   3. Space-separated `hsl()` (Chrome 65+) invalidates every declaration built
+ *      from the theme tokens, which left the whole app on the UA canvas.
  *
- * This plugin rewrites both into forms every supported browser understands.
- * Modern browsers get the same computed result, so nothing changes there.
+ * This plugin rewrites all three into forms every supported browser
+ * understands. Modern browsers get the same computed result, so nothing changes
+ * there.
  */
 const LEGACY_FLAG = 'pointerLegacyCompat'
 
@@ -155,6 +158,167 @@ function insetBox(value) {
 }
 
 /**
+ * Chrome 63 has no space-separated `hsl()`: `hsl(240 4% 8%)` **and**
+ * `hsl(240 4% 8% / 0.5)` are both invalid there, so every declaration built
+ * from the theme tokens (`--background: 240 4% 8%` +
+ * `hsl(var(--background))`) ends up invalid — the app falls back to the UA
+ * canvas (white) and black text.
+ *
+ * Both forms are downgraded at build time, derived from the tokens themselves:
+ *
+ *   1. each space-separated triplet token gets a comma-separated twin in the
+ *      same rule (`--background-c: 240, 4%, 8%`), so `light`/`dark` keep
+ *      overriding both halves together;
+ *   2. every declaration using such a token is rewritten **in place** to
+ *      `hsla(var(--x-c), a)` — `hsl(var(--x))` becomes `hsla(var(--x-c), 1)`,
+ *      and a slash alpha is passed through as the fourth argument (four-argument
+ *      `hsl()` is not supported either).
+ *
+ * Why replace instead of appending a fallback: `hsl(var(--x))` parses fine in
+ * Chrome 63 (the `var()` hides the syntax), then substitutes to
+ * `hsl(240 4% 8%)`, which is *invalid at computed-value time*. That does not
+ * rewind the cascade to an earlier declaration — it turns the property into
+ * `unset`. A "legacy first, modern after" pair therefore erases itself on the
+ * very browser it targets; only a single, always-valid declaration can win.
+ * Modern browsers compute the same colour from `hsla(h, s%, l%, 1)`.
+ *
+ * Custom properties are the exception: they are never validated, so both values
+ * survive and the legacy one has to come **after** to win the cascade.
+ */
+const HSL_TRIPLET = /^(-?[\d.]+)(?:deg)?\s+([\d.]+%)\s+([\d.]+%)\s*$/
+
+/** `240 4% 8%` -> `240, 4%, 8%`; `null` when the value is not a triplet. */
+function commaTriplet(value) {
+  const match = HSL_TRIPLET.exec(value.trim())
+  return match ? `${match[1]}, ${match[2]}, ${match[3]}` : null
+}
+
+/** Index of the first `/` outside any function call, or `-1`. */
+function topLevelSlash(body) {
+  let depth = 0
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i]
+    if (ch === '(') depth += 1
+    else if (ch === ')') depth = Math.max(0, depth - 1)
+    else if (ch === '/' && depth === 0) return i
+  }
+  return -1
+}
+
+/** Index of the `)` closing the `(` at `open`, or `-1`. */
+function matchingParen(value, open) {
+  let depth = 0
+  for (let i = open; i < value.length; i += 1) {
+    if (value[i] === '(') depth += 1
+    else if (value[i] === ')') {
+      depth -= 1
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+/** `var(--x)` / `var(--x, <fallback>)`, capturing the name and the fallback. */
+const HSL_TOKEN_REF = /^var\(\s*(--[\w-]+)\s*(?:,([\s\S]*))?\)$/
+
+/** `hsla()` fourth argument: `/ 50%` has to become `0.5` for Chrome 63. */
+function legacyAlpha(raw) {
+  const alpha = raw.trim()
+  if (!alpha) return '1'
+  const percent = /^([\d.]+)%$/.exec(alpha)
+  return percent ? String(Number(percent[1]) / 100) : alpha
+}
+
+/**
+ * The Chrome-63-safe form of a declaration value, or `null` when it holds no
+ * token-based colour. Every `hsl(var(--x)[ / alpha])` is rewritten in place, so
+ * shorthands (`border`, `outline`), gradients and shadows keep their other
+ * parts untouched.
+ *
+ * `isColourToken` only has to *reject* what it knows is not a colour: the theme
+ * tokens live in `globals.css`, while most usages sit in another stylesheet
+ * (an SFC `<style>` block), so an unknown name is assumed to be a colour token.
+ */
+function legacyColorValue(value, isColourToken) {
+  const lower = value.toLowerCase()
+  let out = ''
+  let cursor = 0
+  let changed = false
+  while (cursor < value.length) {
+    const start = lower.indexOf('hsl(', cursor)
+    if (start === -1) break
+    // `hsla(` cannot match here; also skip anything glued to an identifier,
+    // e.g. a custom `xhsl(`.
+    if (start > 0 && /[\w-]/.test(value[start - 1])) {
+      out += value.slice(cursor, start + 4)
+      cursor = start + 4
+      continue
+    }
+    const close = matchingParen(value, start + 3)
+    if (close === -1) break
+    const body = value.slice(start + 4, close)
+    const slash = topLevelSlash(body)
+    const ref = HSL_TOKEN_REF.exec((slash === -1 ? body : body.slice(0, slash)).trim())
+    if (ref && isColourToken(ref[1])) {
+      const fallback = ref[2] === undefined ? null : commaTriplet(ref[2])
+      if (ref[2] === undefined || fallback) {
+        const token = fallback ? `var(${ref[1]}-c, ${fallback})` : `var(${ref[1]}-c)`
+        out += `${value.slice(cursor, start)}hsla(${token}, ${legacyAlpha(slash === -1 ? '' : body.slice(slash + 1))})`
+        cursor = close + 1
+        changed = true
+        continue
+      }
+    }
+    out += value.slice(cursor, close + 1)
+    cursor = close + 1
+  }
+  return changed ? out + value.slice(cursor) : null
+}
+
+/**
+ * Two passes over the finished stylesheet: mirror the colour tokens first, then
+ * rewrite the colours. Runs as `OnceExit` because the selector clones created by
+ * this plugin need the same treatment.
+ */
+function emitLegacyColorTokens(root) {
+  const colourTokens = new Set()
+  const otherTokens = new Set()
+  root.walkDecls((decl) => {
+    if (!decl.prop.startsWith('--')) return
+    const twin = commaTriplet(decl.value)
+    if (!twin) {
+      otherTokens.add(decl.prop)
+      return
+    }
+    colourTokens.add(decl.prop)
+    const clone = decl.clone({ prop: `${decl.prop}-c`, value: twin })
+    clone.raws[LEGACY_FLAG] = true
+    decl.parent.insertAfter(decl, clone)
+  })
+  // Only a token this stylesheet itself defines as something else is ruled out;
+  // everything else may be a theme token defined in another file.
+  const isColourToken = (name) => colourTokens.has(name) || !otherTokens.has(name)
+
+  root.walkDecls((decl) => {
+    if (decl.raws[LEGACY_FLAG]) return
+    if (!/hsl\(/i.test(decl.value)) return
+    const legacy = legacyColorValue(decl.value, isColourToken)
+    if (!legacy) return
+    if (!decl.prop.startsWith('--')) {
+      // One declaration only. `hsl(var(--x))` survives parsing here and only
+      // becomes invalid once `var()` is substituted, which unsets the property
+      // instead of falling back to an earlier declaration — so a second
+      // "modern" sibling would delete the colour it was meant to protect.
+      decl.value = legacy
+      return
+    }
+    const clone = decl.clone({ value: legacy })
+    clone.raws[LEGACY_FLAG] = true
+    decl.parent.insertAfter(decl, clone)
+  })
+}
+
+/**
  * Chrome < 84 has no flex `gap`. Utility classes written straight into a
  * template are covered by the `[class~='gap-N']` rules in globals.css, but
  * component classes receive their layout through `@apply` — the element carries
@@ -272,6 +436,11 @@ export default function legacyCssCompat() {
         clone.raws[LEGACY_FLAG] = true
         decl.parent.insertBefore(decl, clone)
       }
+    },
+
+    // Last thing to run: the tree is final, selector clones included.
+    OnceExit(root) {
+      emitLegacyColorTokens(root)
     }
   }
 }

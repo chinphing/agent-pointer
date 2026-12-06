@@ -4,7 +4,14 @@ import legacyCssCompat from './postcss-legacy-compat.mjs'
 
 async function run(css) {
   const result = await postcss([legacyCssCompat()]).process(css, { from: undefined })
-  return result.css.replace(/\s+/g, ' ').trim()
+  // Canonical spacing: `raws` round-tripping (and inserted siblings) leaves
+  // stray blanks before `;`/`}` that do not matter once the build minifies.
+  return result.css
+    .replace(/\s+/g, ' ')
+    .replace(/\s*;\s*/g, '; ')
+    .replace(/\s*\{\s*/g, ' { ')
+    .replace(/\s*\}\s*/g, ' } ')
+    .trim()
 }
 
 describe(':is() / :where() expansion', () => {
@@ -76,5 +83,114 @@ describe('flex gap fallback', () => {
   it('skips the fallback when the selector needs :has()', async () => {
     const out = await run('.card:has(img) { display: flex; gap: 8px }')
     expect(out).not.toContain('no-flex-gap')
+  })
+})
+
+describe('space-separated hsl() downgrade', () => {
+  const tokens = ':root { --background: 240 4% 8%; --foreground: 240 6% 96% }'
+
+  it('mirrors each triplet token as a comma-separated twin in the same rule', async () => {
+    const out = await run(tokens)
+    expect(out).toContain(':root { --background: 240 4% 8%; --background-c: 240, 4%, 8%; --foreground: 240 6% 96%; --foreground-c: 240, 6%, 96% }')
+  })
+
+  it('replaces the modern declaration outright', async () => {
+    const out = await run(
+      `${tokens} body { background: hsl(var(--background)); color: hsl(var(--foreground)); opacity: 1 }`
+    )
+    expect(out).toContain('background: hsla(var(--background-c), 1);')
+    expect(out).toContain('color: hsla(var(--foreground-c), 1);')
+    expect(out).not.toContain('hsl(var(--background))')
+    expect(out).not.toContain('hsl(var(--foreground))')
+  })
+
+  it('leaves exactly one declaration per colour property', async () => {
+    // Cascade order cannot rescue this: `hsl(var(--x))` is valid at parse time
+    // and only becomes invalid once `var()` is substituted, and an
+    // invalid-at-computed-value-time declaration unsets the property instead of
+    // letting an earlier declaration win. A second declaration would therefore
+    // erase the one it was meant to back up.
+    const out = await run(`${tokens} body { background: hsl(var(--background)) }`)
+    expect(out.match(/(?<![\w-])background:/g)).toHaveLength(1)
+    expect(out).toContain('body { background: hsla(var(--background-c), 1) }')
+  })
+
+  it('passes a slash alpha through as the fourth argument', async () => {
+    const out = await run(
+      `${tokens} .a { background-color: hsl(var(--background) / var(--tw-bg-opacity, 1)); opacity: 1 }`
+    )
+    expect(out).toContain('background-color: hsla(var(--background-c), var(--tw-bg-opacity, 1));')
+    expect(out).not.toContain('hsl(var(--background) / var(--tw-bg-opacity, 1))')
+  })
+
+  it('rewrites numeric and percentage alphas', async () => {
+    const out = await run(`${tokens} .a { color: hsl(var(--foreground) / .5) } .b { color: hsl(var(--foreground) / 50%) }`)
+    expect(out).toContain('color: hsla(var(--foreground-c), .5) }')
+    expect(out).toContain('color: hsla(var(--foreground-c), 0.5) }')
+  })
+
+  it('only replaces the colour part of a shorthand', async () => {
+    const out = await run(`${tokens} .a { border: 1px solid hsl(var(--background)); opacity: 1 }`)
+    expect(out).toContain('border: 1px solid hsla(var(--background-c), 1);')
+    expect(out).not.toContain('hsl(var(--background))')
+  })
+
+  it('rewrites every colour inside gradients and shadows', async () => {
+    const out = await run(
+      `${tokens} .a { background-image: linear-gradient(to right, hsl(var(--background)), hsl(var(--foreground) / .5)); box-shadow: 0 0 0 1px hsl(var(--foreground) / .25) }`
+    )
+    expect(out).toContain(
+      'background-image: linear-gradient(to right, hsla(var(--background-c), 1), hsla(var(--foreground-c), .5));'
+    )
+    expect(out).toContain('box-shadow: 0 0 0 1px hsla(var(--foreground-c), .25) }')
+  })
+
+  it('keeps a var() fallback usable by converting it too', async () => {
+    const out = await run(`${tokens} .a { color: hsl(var(--background, 240 4% 8%)) }`)
+    expect(out).toContain('color: hsla(var(--background-c, 240, 4%, 8%), 1) }')
+  })
+
+  it('downgrades custom properties after the modern value, since both survive', async () => {
+    // Chrome 63 never validates a custom property, so last-wins is the only
+    // order that reaches it — and unlike a real property, both values stay.
+    const out = await run(`${tokens} .a { --tw-shadow: 0 8px 28px hsl(var(--foreground) / .18); opacity: 1 }`)
+    expect(out).toContain(
+      '--tw-shadow: 0 8px 28px hsl(var(--foreground) / .18); --tw-shadow: 0 8px 28px hsla(var(--foreground-c), .18);'
+    )
+  })
+
+  it('downgrades usages whose token is defined in another stylesheet', async () => {
+    // Component `<style>` blocks never contain the `:root` tokens.
+    const out = await run('.a { color: hsl(var(--muted)); opacity: 1 }')
+    expect(out).toContain('color: hsla(var(--muted-c), 1);')
+    expect(out).not.toContain('hsl(var(--muted))')
+  })
+
+  it('leaves values that are not token triplets alone', async () => {
+    const out = await run(
+      ':root { --radius: 8px; --tw-bg-opacity: 1 } .a { color: hsl(211 100% 46%); background: hsl(var(--radius)) }'
+    )
+    expect(out).toBe(':root { --radius: 8px; --tw-bg-opacity: 1 } .a { color: hsl(211 100% 46%); background: hsl(var(--radius)) }')
+  })
+
+  it('does not touch an already-legacy hsla() declaration', async () => {
+    const out = await run(`${tokens} .a { color: hsla(var(--background-c), 1) }`)
+    expect(out).not.toContain('hsla(var(--background-c), 1); color: hsla')
+    expect(out.match(/hsla\(/g)).toHaveLength(1)
+  })
+
+  it('downgrades the legacy-selector clone as well', async () => {
+    const out = await run(`${tokens} :is(.a, .b) { background: hsl(var(--background)) }`)
+    expect(out).toContain('.a, .b { background: hsla(var(--background-c), 1) }')
+    expect(out).toContain(':is(.a, .b) { background: hsla(var(--background-c), 1) }')
+    expect(out).not.toContain('hsl(var(--background))')
+  })
+
+  it('tracks light and dark overrides independently', async () => {
+    const out = await run(
+      ':root { --card: 0 0% 100% } html.dark { --card: 240 4% 11% } body { background: hsl(var(--card)) }'
+    )
+    expect(out).toContain(':root { --card: 0 0% 100%; --card-c: 0, 0%, 100% }')
+    expect(out).toContain('html.dark { --card: 240 4% 11%; --card-c: 240, 4%, 11% }')
   })
 })

@@ -37,21 +37,19 @@ pub mod session_env;
 pub mod session_snapshot;
 
 pub use local::LocalEnv;
-/// 启动自检用：本机 local 档位的目录沙箱是否可用（可用返回机制名，否则返回原因 + 修复命令）。
-pub use local::local_sandbox_status;
-/// 测试用：沙箱不可用时打印原因并让用例提前返回（true = 已跳过）。
+/// 测试用：非 POSIX 平台跳过需要真跑 shell 脚本的用例（Windows 没有 `/bin/sh`）。
 #[cfg(test)]
-pub(crate) fn skip_test_without_sandbox(test_name: &str) -> bool {
-    if local::sandbox_exec_available() {
-        return false;
+pub(crate) fn skip_test_without_posix_shell(test_name: &str) -> bool {
+    if cfg!(windows) {
+        eprintln!("skip {test_name}: Windows 上没有 POSIX shell，无法真跑外部脚本");
+        return true;
     }
-    eprintln!("skip {test_name}: 当前平台没有可用的目录沙箱，无法真跑外部脚本");
-    true
+    false
 }
 pub use pathmap::{Mount, MountSpec, PathMap};
 pub use session::{SessionEnv, SessionScope};
 /// 共享技能桶在用户树里的形态（软链 / 容器挂载点）。定义在 `user_data_paths`，
-/// 环境层在这里转出，调用方只认 [`host_view_skill_bucket_mode`] 这一个判据。
+/// 环境层在这里转出，调用方只认 [`skill_bucket_mode_for_user`] 这一个判据。
 pub use crate::user_data_paths::SkillBucketMode;
 
 use anyhow::{bail, Result};
@@ -399,21 +397,32 @@ pub struct DesktopEndpoint {
     pub password: Option<String>,
 }
 
-/// 宿主侧用户树里共享技能桶（`skills/system`、`skills/org`）的形态。
+/// 宿主侧用户树里共享技能桶（`skills/system`、`skills/org`）的形态，按**该用户实际
+/// 生效的档位**判定。
 ///
-/// **唯一**一处读 `server_config::sandbox_tier_configured()` 决定桶形态的地方：
+/// - `Tier::Local`：桶是指向 `{app_data}` 共享树的软链，字节共享、宿主侧看得见。
+/// - 其余档位（headless / desktop）：桶是**容器挂载点**，宿主侧是空目录；内容由挂载 +
+///   `PathMap` 覆盖提供，不能靠宿主目录判「有没有落盘」。
 ///
-/// - Local 档位：桶是指向 `{app_data}` 共享树的软链，字节共享、宿主侧看得见。
-/// - 沙箱档位（docker / remote / desktop）：桶是**容器挂载点**，宿主侧是空目录；
-///   内容由挂载 + `PathMap` 覆盖提供，不能靠宿主目录判「有没有落盘」。
+/// 不能按部署全局判：配了沙箱档位的部署里 admin 仍走 local，桶若被建成实体空目录，
+/// 去沙箱后终端就看不到 system / org 的内容（文件工具靠 `PathMap` overlay 还看得见）。
 ///
-/// 布局函数（`user_data_paths::ensure_user_layout`）自己不读全局配置，由调用方把
-/// 这个判据传进去；`env/tests::sandbox_tier_call_sites_are_whitelisted` 锁住调用点。
-pub fn host_view_skill_bucket_mode() -> SkillBucketMode {
-    if crate::server_config::sandbox_tier_configured() {
-        SkillBucketMode::MountPoint
-    } else {
-        SkillBucketMode::Symlink
+/// 拿不到配置 / 解析失败 → 按软链处理：软链在任何平台都能读，最坏是多一次复制兜底。
+/// 布局函数（`user_data_paths::ensure_user_layout`）自己不读配置，由调用方把这个判据
+/// 传进去。
+pub fn skill_bucket_mode_for_user(session_user_id: &str) -> SkillBucketMode {
+    let uid = session_user_id.trim();
+    let resolved = crate::env::provider::ProviderConfig::from_env()
+        .and_then(|config| config.resolve((!uid.is_empty()).then_some(uid)));
+    match resolved {
+        Ok(env) if env.tier == crate::env::provider::Tier::Local => SkillBucketMode::Symlink,
+        Ok(_) => SkillBucketMode::MountPoint,
+        Err(err) => {
+            log::warn!(
+                "skill bucket mode: resolve tier for user failed ({err:#}); fall back to symlink"
+            );
+            SkillBucketMode::Symlink
+        }
     }
 }
 
@@ -2137,7 +2146,7 @@ mod tests {
         ("tools/terminal_askpass.rs", System, "`host::temp` 下的口令桥接文件", "口令桥接仍在文件里，用户会话入口已拒绝", "", 1),
         ("ui_locale.rs", System, "宿主界面语言（`defaults`）", "读宿主语言", "", 1),
         ("unix_locale.rs", System, "宿主区域设置（`locale` / `defaults`）", "探测宿主区域设置", "", 2),
-        ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}`（`home` / `data` / `attachments/{conv}` / `memories`）", "**保留项**：用户卷路径的**定义处**——`users_root()` / `home` / `data` 的推导、建目录与跨用户拷贝是挂载表的输入，`env.home_root()` / `data_root()` 也由它给；消费方一律从环境取根，定义本身留在这里", "保留项：定义处不迁；迁的是消费方——本轮媒体尾巴（`media/*`、`webhook_attachment`、`media_generation/save`）与 `user_tree` 已全部改走环境；main 上另有一处（41），本轮 `install_sources` 再 +1 = 42：要区分「env 配了但目录不存在」（配错，WARN）与「一个都没找到」（正常，降级），目录存在与否只有宿主知道", 42),
+        ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}`（`home` / `data` / `attachments/{conv}` / `memories`）", "**保留项**：用户卷路径的**定义处**——`users_root()` / `home` / `data` 的推导、建目录与跨用户拷贝是挂载表的输入，`env.home_root()` / `data_root()` 也由它给；消费方一律从环境取根，定义本身留在这里", "保留项：定义处不迁；迁的是消费方——本轮媒体尾巴（`media/*`、`webhook_attachment`、`media_generation/save`）与 `user_tree` 已全部改走环境；main 上另有一处（41），本轮 `install_sources` 再 +1 = 42：要区分「env 配了但目录不存在」（配错，WARN）与「一个都没找到」（正常，降级），目录存在与否只有宿主知道；`remove_dir_symlink` 按平台分支（Windows 目录软链只能 `remove_dir`、unix 只能 `remove_file`）再 +1 = 43", 43),
         ("workspace_service.rs", UserVolume, "宿主主目录下的工作区根（本地档位的目录选择器：列目录 / 建目录 / 选择校验）", "**保留项**：本地档位的目录选择器浏览的就是宿主文件系统（用户主目录、任意项目目录），会话环境只看得见该用户的 `home` / `data`，答不了「宿主上有哪些目录」；沙箱档位已全程走 `env`。这一层也不许构造整机环境（`session_layers_do_not_open_the_host_environment` 守着），所以本地分支的宿主访问只能留在这里并写明理由", "本地档位要改成 env 回答，前提是选择器只列会话环境可见的根（产品口径变更）；`dirs::home_dir()` 仍只留在 `host::`", 7),
     ];
 
@@ -2702,9 +2711,9 @@ mod tests {
 
     /// `sandbox_tier_configured()` 的调用点白名单：(模块路径, 为什么必须问档位)。
     ///
-    /// 共享技能桶的形态（软链 / 容器挂载点）只由 [`super::host_view_skill_bucket_mode`]
-    /// 判一次，再由调用方把形态传进 `ensure_user_layout`。别处再直接读档位开关，
-    /// 就会长出第二套「桶形态」判断，UI 与布局迟早对不上。
+    /// 共享技能桶的形态已改按**该用户**的档位判（[`super::skill_bucket_mode_for_user`]），
+    /// 由调用方把形态传进 `ensure_user_layout`。别处再直接读部署级档位开关，就会长出
+    /// 第二套「桶形态」判断，UI 与布局迟早对不上。
     const SANDBOX_TIER_CALLERS: &[(&str, &str)] = &[
         (
             "server_config.rs",
@@ -2888,7 +2897,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("temp");
         let host = crate::env::LocalEnv::new(tmp.path());
         assert!(host.uses_host_filesystem(), "整机 LocalEnv 的存储就是宿主");
-        let user = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path(), false);
+        let user = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path());
         assert!(
             user.uses_host_filesystem(),
             "用户 LocalEnv 仍在宿主上（只是范围由 path_map 收窄）"
@@ -2909,37 +2918,48 @@ mod tests {
         );
     }
 
-    /// 共享技能桶形态：Local 档位是软链（宿主看得见），沙箱档位的宿主视图是容器挂载点。
+    /// 共享技能桶形态按**该用户**的档位判：local → 软链，容器档位 → 挂载点。
     ///
     /// 这一位决定「桶里有没有某个包」怎么判：挂载点在宿主侧是空目录，只能问共享缓存。
+    /// 解析失败（配置非法 / 不完整）时按软链兜底——软链在任何平台都能读，最坏是多一次
+    /// 复制兜底。
     #[test]
-    fn shared_skill_bucket_mount_points_follow_the_deployment_tier() {
+    fn shared_skill_bucket_mode_follows_the_user_tier() {
         let _lock = crate::storage::test_app_data_dir_lock();
-        let tmp = tempfile::tempdir().expect("temp");
-
-        let host = crate::env::LocalEnv::new(tmp.path());
-        assert!(
-            !host.shared_skill_buckets_are_mount_points(),
-            "整机宿主视图的桶就是共享树本身，不是挂载点"
-        );
+        let prev_provider = std::env::var("POINTER_SERVER_ENVIRONMENT_PROVIDER").ok();
+        let prev_url = std::env::var("POINTER_SERVER_ENVIRONMENT_SANDBOX_URL").ok();
 
         std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "local");
-        let local = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path(), false);
-        assert!(
-            !local.shared_skill_buckets_are_mount_points(),
-            "Local 档位：桶是指向 {{app_data}} 共享树的软链"
+        assert_eq!(
+            skill_bucket_mode_for_user("local-admin"),
+            SkillBucketMode::Symlink,
+            "local 档位：桶是指向共享树的软链"
         );
-        assert_eq!(host_view_skill_bucket_mode(), SkillBucketMode::Symlink);
 
         std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "headless");
-        let sandbox = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path(), false);
-        assert!(
-            sandbox.shared_skill_buckets_are_mount_points(),
-            "沙箱档位下的宿主视图：桶是容器挂载点，宿主侧看不见内容"
+        std::env::set_var("POINTER_SERVER_ENVIRONMENT_SANDBOX_URL", "http://127.0.0.1:1");
+        assert_eq!(
+            skill_bucket_mode_for_user("dingtalk:member-1"),
+            SkillBucketMode::MountPoint,
+            "容器档位：桶是容器挂载点，宿主侧看不见内容"
         );
-        assert_eq!(host_view_skill_bucket_mode(), SkillBucketMode::MountPoint);
 
-        std::env::remove_var("POINTER_SERVER_ENVIRONMENT_PROVIDER");
+        // 配置非法：解析失败 → 安全默认（软链）。
+        std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "not-a-tier");
+        assert_eq!(
+            skill_bucket_mode_for_user("dingtalk:member-1"),
+            SkillBucketMode::Symlink,
+            "拿不到档位时按软链兜底"
+        );
+
+        match prev_provider {
+            Some(v) => std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", v),
+            None => std::env::remove_var("POINTER_SERVER_ENVIRONMENT_PROVIDER"),
+        }
+        match prev_url {
+            Some(v) => std::env::set_var("POINTER_SERVER_ENVIRONMENT_SANDBOX_URL", v),
+            None => std::env::remove_var("POINTER_SERVER_ENVIRONMENT_SANDBOX_URL"),
+        }
     }
 
     /// 架构守卫：`uses_host_filesystem()` 的调用点必须在白名单里（现在为空）。
@@ -2988,13 +3008,14 @@ mod tests {
 
     /// 架构守卫：`sandbox_tier_configured()` 的调用点必须在白名单里。
     ///
-    /// 共享技能桶形态只由 `host_view_skill_bucket_mode()` 判一次，`env/` 外不许再直接
-    /// 问档位开关——第二处判断就是第二套桶形态，布局与 UI 迟早对不上。
+    /// 桶形态已改按**该用户**的档位判（[`skill_bucket_mode_for_user`]），`env/` 不再读
+    /// 部署级档位开关。别处也不许直接问它——第二处判断就是第二套桶形态，布局与 UI
+    /// 迟早对不上。
     #[test]
     fn sandbox_tier_call_sites_are_whitelisted() {
         const SYMBOL: &str = "sandbox_tier_configured";
-        // 判据本体在 `env/mod.rs`（守卫扫 `src/` 时跳过 `env/`，这里单独确认它没被搬走）。
-        assert_symbol_exists_in_env(SYMBOL, &["env/mod.rs"], 1);
+        // 判据本体在 `server_config.rs`（守卫扫 `src/` 时跳过 `env/`，这里单独确认它没被搬走）。
+        assert_symbol_exists_in_env(SYMBOL, &["server_config.rs"], 1);
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut hits: Vec<(String, usize)> = Vec::new();
@@ -3010,7 +3031,7 @@ mod tests {
             .map(|(rel, line)| {
                 format!(
                     "{rel}:{line} 读了档位开关：共享技能桶形态只由 \
-                     `env::host_view_skill_bucket_mode()` 判一次，把形态传给 \
+                     `env::skill_bucket_mode_for_user()` 判一次，把形态传给 \
                      `ensure_user_layout`；别处再读档位，就是第二套桶形态"
                 )
             })

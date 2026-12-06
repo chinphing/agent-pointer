@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use super::{
     Capabilities, ChildHandle, DirEntry, EnvKind, Environment, ExecOptions, ExecOutput,
@@ -26,13 +25,6 @@ pub struct LocalEnv {
     capabilities: Capabilities,
     /// 本视图里 `skills/{system,org}` 是容器挂载点（沙箱档位下的宿主视图）。
     shared_skill_buckets_are_mount_points: bool,
-    /// 本视图里共享技能根（系统 / 企业）是否可写。
-    ///
-    /// 与容器档位同一个判定（[`crate::env::mounts::skill_overlays_writable_for`]）：
-    /// admin 可写、普通用户只读。由调用方按身份判定后传入，这里不读线程局部——
-    /// 环境构造可能发生在请求作用域之外。`LocalEnv::new` 的整机恒等映射恒为 false
-    /// （它本来就不做路径限制）。
-    shared_skill_roots_writable: bool,
 }
 
 impl LocalEnv {
@@ -56,7 +48,6 @@ impl LocalEnv {
             path_map: PathMap::identity(),
             capabilities: Capabilities::local(),
             shared_skill_buckets_are_mount_points: false,
-            shared_skill_roots_writable: false,
         }
     }
 
@@ -68,14 +59,13 @@ impl LocalEnv {
     /// PathMap 会 `realpath` 跟出 home，因此必须把这两棵共享树挂进路径表，
     /// 否则设置页 / Local 档位扫技能会因越狱检查失败而看不到系统与企业技能。
     ///
-    /// `shared_skill_roots_writable` 决定这两棵树的权限，与容器档位**同一个判定**
-    /// （admin 可写、普通用户只读）。判定在调用方做（那里有用户身份），这里只收结果：
-    /// 构造可能发生在请求作用域之外，深层函数不依赖线程局部。
+    /// **local 档位不施加进程级沙箱**：`exec` / `spawn` / `pty` 直接在宿主上跑，
+    /// 权限等同桌面端（设计见 `environment-sandbox.md` §3.4）。这里只保留文件工具的
+    /// 路径收口（`PathMap`），终端不再受限。
     pub fn for_user(
         home: impl Into<PathBuf>,
         data: impl Into<PathBuf>,
         workspace: impl Into<PathBuf>,
-        shared_skill_roots_writable: bool,
     ) -> Self {
         let home = existing_canonical(home.into());
         let data = existing_canonical(data.into());
@@ -90,20 +80,18 @@ impl LocalEnv {
         // Symlink targets (Local) and Docker host mount-points both need the
         // shared trees visible: follow-symlink PathMap + optional guest overlay
         // when the session bucket is still a real directory.
-        allow_shared_skill_roots(&mut mounts, &home, &data, shared_skill_roots_writable);
+        allow_shared_skill_roots(&mut mounts, &home, &data);
         overlay_shared_skill_bucket(
             &mut mounts,
             &home,
             "system",
             crate::skills::external::system_skills_dir,
-            shared_skill_roots_writable,
         );
         overlay_shared_skill_bucket(
             &mut mounts,
             &home,
             "org",
             crate::skills::external::org_skills_cache_dir,
-            shared_skill_roots_writable,
         );
         Self {
             skills_root: home.join(".pointer").join("skills"),
@@ -116,11 +104,10 @@ impl LocalEnv {
                 write_scope: super::WriteScope::User,
                 ..Capabilities::local()
             },
-            // 宿主侧用户树的桶形态由档位决定：沙箱档位下这两棵目录是容器挂载点。
-            // 判据只在这里（与 `ensure_user_layout` 的入参同源），构造方可以再覆写。
-            shared_skill_buckets_are_mount_points: super::host_view_skill_bucket_mode()
-                .is_mount_point(),
-            shared_skill_roots_writable,
+            // 宿主侧用户树的桶形态由**该用户**的档位决定：判定在调用方做（那里有用户
+            // 身份），这里给安全默认（软链），调用方用
+            // `with_shared_skill_buckets_as_mount_points` 覆写。
+            shared_skill_buckets_are_mount_points: false,
         }
     }
 
@@ -165,16 +152,10 @@ impl LocalEnv {
             .map(Path::to_path_buf)
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| self.workspace_root.clone());
+        // cwd 仍要落在该用户的视图里（路径表未命中即拒绝）；argv 原样执行——
+        // local 档位不再包沙箱，权限等同桌面端。
         let cwd = self.visible(&requested)?;
-        let argv = confine_argv(
-            &self.home_root,
-            &self.data_root,
-            &self.workspace_root,
-            &cwd,
-            argv,
-            self.shared_skill_roots_writable,
-        )?;
-        Ok((argv, cwd))
+        Ok((argv.to_vec(), cwd))
     }
 
     /// 用户会话里的进程使用这份 home，避免读到操作系统用户的家目录。
@@ -750,386 +731,12 @@ impl Environment for LocalEnv {
     }
 }
 
-/// 把用户会话的命令包进只含 home 与 data 的视图。没有可用沙箱时拒绝执行。
+/// 词法前缀判定（不做 realpath）：`path` 是否等于 `root` 或落在 `root` 之下。
 fn path_is_under(path: &Path, root: &Path) -> bool {
     if root.as_os_str().is_empty() {
         return false;
     }
     path == root || path.starts_with(root)
-}
-
-/// 共享技能根进 bwrap：admin → `--bind`（可写），其他用户 → `--ro-bind`（只读）。
-///
-/// 判定只有一个来源（调用方按身份算好后传 `writable`），这里不再判身份。
-/// 已经在 home / data 里的根不重复绑定（那两棵树整棵已绑）。
-fn push_shared_skill_binds(
-    wrapped: &mut Vec<String>,
-    roots: &[PathBuf],
-    home: &Path,
-    data: &Path,
-    writable: bool,
-) {
-    for root in roots {
-        if path_is_under(root, home) || path_is_under(root, data) {
-            continue;
-        }
-        wrapped.push(if writable { "--bind".into() } else { "--ro-bind".into() });
-        wrapped.push(root.display().to_string());
-        wrapped.push(root.display().to_string());
-    }
-}
-
-/// 两个平台的沙箱规则共用这一个判定：`shared_roots_writable` 来自
-/// [`crate::env::mounts::skill_overlays_writable_for`]（admin 可写、普通用户只读），
-/// 与容器挂载表同源，不能一个平台可写、另一个只读。
-fn confine_argv(
-    home: &Path,
-    data: &Path,
-    workspace: &Path,
-    cwd: &Path,
-    argv: &[String],
-    shared_roots_writable: bool,
-) -> Result<Vec<String>> {
-    if argv.is_empty() {
-        bail_empty_exec()?;
-    }
-    if cfg!(target_os = "linux") {
-        if let Err(block) = bwrap_status() {
-            return Err(sandbox_unavailable(block));
-        }
-        let mut wrapped = vec!["bwrap".to_string(), "--die-with-parent".to_string()];
-        for spec in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/opt"] {
-            let path = Path::new(spec);
-            if path.is_dir() {
-                wrapped.push("--ro-bind".into());
-                wrapped.push(spec.into());
-                wrapped.push(spec.into());
-            }
-        }
-        wrapped.extend([
-            "--dev".into(),
-            "/dev".into(),
-            "--proc".into(),
-            "/proc".into(),
-            "--tmpfs".into(),
-            "/tmp".into(),
-            "--bind".into(),
-            home.display().to_string(),
-            home.display().to_string(),
-            "--bind".into(),
-            data.display().to_string(),
-            data.display().to_string(),
-        ]);
-        if !path_is_under(workspace, home) && !path_is_under(workspace, data) {
-            wrapped.extend([
-                "--bind".into(),
-                workspace.display().to_string(),
-                workspace.display().to_string(),
-            ]);
-        }
-        // 共享技能根（系统 / 企业）与容器挂载表同一个判定：admin 可写、其他用户只读。
-        // 以前这两棵树完全没进沙箱（连读都失败），与 macOS profile 不一致。
-        let shared_roots: Vec<PathBuf> = shared_skill_root_paths()
-            .into_iter()
-            .map(|(_, root)| root)
-            .collect();
-        push_shared_skill_binds(&mut wrapped, &shared_roots, home, data, shared_roots_writable);
-        wrapped.extend(["--chdir".into(), cwd.display().to_string(), "--".into()]);
-        wrapped.extend(argv.iter().cloned());
-        log::info!("local env: confined exec via bwrap cwd={}", cwd.display());
-        return Ok(wrapped);
-    }
-    if cfg!(target_os = "macos") {
-        if let Err(block) = macos_sandbox_status() {
-            return Err(sandbox_unavailable(block));
-        }
-        let profile = macos_profile(home, data, workspace, shared_roots_writable);
-        let mut wrapped = vec!["sandbox-exec".to_string(), "-p".into(), profile];
-        wrapped.extend(argv.iter().cloned());
-        log::info!(
-            "local env: confined exec via sandbox-exec cwd={}",
-            cwd.display()
-        );
-        return Ok(wrapped);
-    }
-    Err(sandbox_unavailable(SandboxBlock::UnsupportedPlatform))
-}
-
-/// 沙箱不可用时抛给用户的错误：具体原因 + 可直接复制的修复命令。
-///
-/// fail-closed 不变——没有沙箱就不执行；这里只负责把「为什么」说清楚，
-/// 不再用「当前平台没有可用的目录沙箱」把「没装 bwrap」和「平台不支持」混为一谈。
-fn sandbox_unavailable(block: SandboxBlock) -> anyhow::Error {
-    anyhow!("{}", block.message())
-}
-
-/// 目录沙箱不可用的**具体原因**。
-///
-/// 探测以前只返回 bool，原因在探测内部就丢了：服务器没装 `bubblewrap` 时，
-/// 用户只看到「当前平台没有可用的目录沙箱」，很容易误以为是平台不支持。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SandboxBlock {
-    /// 系统里找不到这个程序。
-    NotInstalled { program: &'static str },
-    /// 程序在，但探测命令跑不通（user namespace 被禁、权限不足……）。
-    ProbeFailed { program: &'static str, detail: String },
-    /// 当前平台没有对应的目录沙箱机制（Windows）。
-    UnsupportedPlatform,
-}
-
-impl SandboxBlock {
-    /// 面向用户的完整说明：为什么不可用、怎么修。
-    ///
-    /// 文案里只出现系统命令与配置项，不出现内部字段名 / 函数名；命令可以直接复制执行。
-    pub(crate) fn message(&self) -> String {
-        match self {
-            Self::NotInstalled { program: "bwrap" } => LINUX_BWRAP_MISSING.to_string(),
-            Self::ProbeFailed { program: "bwrap", detail } => {
-                format!("{LINUX_BWRAP_PROBE_FAILED}\n\n探测结果: {detail}")
-            }
-            Self::NotInstalled {
-                program: "sandbox-exec",
-            } => MACOS_SANDBOX_UNAVAILABLE.to_string(),
-            Self::ProbeFailed {
-                program: "sandbox-exec",
-                detail,
-            } => format!("{MACOS_SANDBOX_UNAVAILABLE}\n\n探测结果: {detail}"),
-            Self::NotInstalled { program } => format!(
-                "用户会话里的命令需要目录沙箱才能执行，但系统里没有安装 {program}，命令只能被拒绝。"
-            ),
-            Self::ProbeFailed { program, detail } => {
-                format!("目录沙箱程序 {program} 存在但无法正常运行，命令无法在隔离视图里执行。\n\n探测结果: {detail}")
-            }
-            Self::UnsupportedPlatform => WINDOWS_SANDBOX_UNSUPPORTED.to_string(),
-        }
-    }
-}
-
-/// Linux 没装 bubblewrap：点名缺什么，给两条常见发行版的安装命令。
-const LINUX_BWRAP_MISSING: &str = concat!(
-    "用户会话里的命令需要目录沙箱才能执行，但系统里没有安装 bubblewrap（bwrap）。\n",
-    "local 档位靠它隔离文件系统视图；没有它，命令只能被拒绝。\n",
-    "\n",
-    "安装（Debian / Ubuntu）:\n",
-    "  apt-get install -y bubblewrap\n",
-    "安装（Fedora / RHEL）:\n",
-    "  dnf install -y bubblewrap\n",
-    "\n",
-    "装好之后不用重启服务：30 秒内会自动重新探测并生效。\n",
-    "只用 headless / desktop 档位的话，可以忽略这条。"
-);
-
-/// Linux 装了但跑不通：Ubuntu 23.10 起默认禁止非特权用户命名空间，bwrap 起不来。
-const LINUX_BWRAP_PROBE_FAILED: &str = concat!(
-    "目录沙箱 bubblewrap 已安装，但无法创建用户命名空间，命令无法在隔离视图里执行。\n",
-    "常见原因是内核或 AppArmor 限制非特权用户命名空间（Ubuntu 23.10 及以后默认如此）。\n",
-    "\n",
-    "以 root 运行不受这个限制；需要以普通用户运行时，放开限制后重试:\n",
-    "  sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\n",
-    "（写进 /etc/sysctl.d/ 可持久化；改完 30 秒内会自动重新探测）"
-);
-
-/// macOS 的 sandbox-exec 不可用：系统自带，通常不是没装。
-const MACOS_SANDBOX_UNAVAILABLE: &str = concat!(
-    "用户会话里的命令需要目录沙箱才能执行，但 macOS 的 sandbox-exec 不可用。\n",
-    "它由系统自带，通常不是没安装，而是系统版本或权限限制导致跑不起来。\n",
-    "\n",
-    "可以先自己确认一下:\n",
-    "  /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true\n",
-    "返回非 0 就说明这台机器上无法执行沙箱命令。"
-);
-
-/// Windows：没有对应的目录沙箱机制。
-const WINDOWS_SANDBOX_UNSUPPORTED: &str = concat!(
-    "Windows 的用户会话暂不支持目录沙箱，local 档位无法执行命令。\n",
-    "请改用 headless 或 desktop 档位，例如:\n",
-    "  [environment]\n",
-    "  provider = \"headless\"\n",
-    "（headless 还需要配 [environment] sandbox_url；也可以在 [environment.accounts] 里按账号指定档位）"
-);
-
-/// 探测结果：可用，或不可用 + 原因。
-type SandboxStatus = std::result::Result<(), SandboxBlock>;
-
-/// 探测失败的退避窗口：窗口内复用上次的失败结论，窗口外重新探测。
-///
-/// 探测要真跑一条子进程，失败后立刻重试只会白跑命令；但也不能像以前那样
-/// 把失败永久缓存住——受限环境解除、命令超时恢复之后，进程内必须还能重新探测。
-const SANDBOX_PROBE_BACKOFF: Duration = Duration::from_secs(30);
-
-/// 沙箱可用性探测缓存：**只缓存成功**，失败只做短退避。
-///
-/// 失败时连同原因一起缓存：退避窗口内重复报错直接复用上次的原因，
-/// 不会每次报错都重跑探测命令。
-struct SandboxProbe {
-    state: Mutex<ProbeState>,
-}
-
-struct ProbeState {
-    /// 探测成功即置 true 并永久复用。
-    usable: bool,
-    /// 上次失败的原因；`None` 表示还没失败过（或已经成功）。
-    block: Option<SandboxBlock>,
-    /// 上次失败时刻；`None` 表示还没失败过（或已经成功）。
-    last_failure: Option<Instant>,
-}
-
-impl SandboxProbe {
-    const fn new() -> Self {
-        Self {
-            state: Mutex::new(ProbeState {
-                usable: false,
-                block: None,
-                last_failure: None,
-            }),
-        }
-    }
-
-    fn check(&self, probe: impl FnOnce() -> SandboxStatus) -> SandboxStatus {
-        self.check_with_backoff(SANDBOX_PROBE_BACKOFF, probe)
-    }
-
-    /// 持锁探测 = 单飞：并发首次调用排队，后到者直接读缓存结果，
-    /// 不会各探一次得出不同结论。
-    fn check_with_backoff(
-        &self,
-        backoff: Duration,
-        probe: impl FnOnce() -> SandboxStatus,
-    ) -> SandboxStatus {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.usable {
-            return Ok(());
-        }
-        if let (Some(failed_at), Some(block)) = (state.last_failure, state.block.clone()) {
-            if failed_at.elapsed() < backoff {
-                return Err(block);
-            }
-        }
-        match probe() {
-            Ok(()) => {
-                state.usable = true;
-                state.block = None;
-                state.last_failure = None;
-                Ok(())
-            }
-            Err(block) => {
-                state.last_failure = Some(Instant::now());
-                state.block = Some(block.clone());
-                Err(block)
-            }
-        }
-    }
-}
-
-/// bwrap 装了不等于能用：Ubuntu 24.04 默认禁止非特权用户命名空间，这时 bwrap
-/// 以退出码 1 收场且没有 stdout，每条命令都变成看不懂的失败。
-/// 真跑一条最简命令，跑通才算可用；**只缓存成功**，失败退避一段时间后重试。
-fn bwrap_status() -> SandboxStatus {
-    static PROBE: SandboxProbe = SandboxProbe::new();
-    PROBE.check(|| {
-        if !command_on_path("bwrap") {
-            return Err(SandboxBlock::NotInstalled { program: "bwrap" });
-        }
-        probe_sandbox(&[
-            "bwrap",
-            "--ro-bind",
-            "/",
-            "/",
-            "--",
-            "/bin/sh",
-            "-c",
-            "exit 0",
-        ])
-        .map_err(|detail| {
-            log::warn!("local env: bwrap 存在但无法建用户命名空间，按没有可用沙箱处理");
-            SandboxBlock::ProbeFailed {
-                program: "bwrap",
-                detail,
-            }
-        })
-    })
-}
-
-/// 同上，macOS 的 `sandbox-exec` 也要真跑一次才算可用。
-fn macos_sandbox_status() -> SandboxStatus {
-    static PROBE: SandboxProbe = SandboxProbe::new();
-    PROBE.check(|| {
-        if !command_on_path("sandbox-exec") {
-            return Err(SandboxBlock::NotInstalled {
-                program: "sandbox-exec",
-            });
-        }
-        probe_sandbox(&[
-            "sandbox-exec",
-            "-p",
-            "(version 1)(allow default)",
-            "/usr/bin/true",
-        ])
-        .map_err(|detail| {
-            log::warn!("local env: sandbox-exec 存在但跑不通，按没有可用沙箱处理");
-            SandboxBlock::ProbeFailed {
-                program: "sandbox-exec",
-                detail,
-            }
-        })
-    })
-}
-
-/// 真跑一条最简命令，退出码 0 才算沙箱可用。
-///
-/// 失败时返回可直接写进报错的原因：启动不了的错误，或者「退出码 N: 第一行 stderr」。
-fn probe_sandbox(argv: &[&str]) -> std::result::Result<(), String> {
-    let Some((program, args)) = argv.split_first() else {
-        return Err("探测命令为空".to_string());
-    };
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("无法启动 {program}: {e}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let code = match output.status.code() {
-        Some(code) => format!("退出码 {code}"),
-        None => "被信号终止".to_string(),
-    };
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    match stderr.lines().map(str::trim).find(|line| !line.is_empty()) {
-        Some(line) => Err(format!("{code}: {line}")),
-        None => Err(format!("{code}（没有错误输出）")),
-    }
-}
-
-/// 当前平台是否有**真正可用**的目录沙箱（探测过，不是只看装没装）。
-///
-/// 要真跑外部脚本的用例先问这个；不可用时跳过并打印原因，绝不无沙箱直跑。
-#[cfg(test)]
-pub(crate) fn sandbox_exec_available() -> bool {
-    if cfg!(target_os = "linux") {
-        return bwrap_status().is_ok();
-    }
-    if cfg!(target_os = "macos") {
-        return macos_sandbox_status().is_ok();
-    }
-    false
-}
-
-/// 本机 local 档位的目录沙箱状态：可用返回机制名，不可用返回带修复命令的原因。
-///
-/// 启动自检用（服务端只打印告警，不阻断启动）；只探测，不改沙箱行为。
-pub fn local_sandbox_status() -> std::result::Result<&'static str, String> {
-    if cfg!(target_os = "linux") {
-        return bwrap_status()
-            .map(|()| "bubblewrap（bwrap）")
-            .map_err(|block| block.message());
-    }
-    if cfg!(target_os = "macos") {
-        return macos_sandbox_status()
-            .map(|()| "sandbox-exec")
-            .map_err(|block| block.message());
-    }
-    Err(SandboxBlock::UnsupportedPlatform.message())
 }
 
 fn existing_canonical(path: PathBuf) -> PathBuf {
@@ -1138,36 +745,24 @@ fn existing_canonical(path: PathBuf) -> PathBuf {
 
 /// Allow PathMap to follow `skills/{system,org}` symlinks out of the user home.
 ///
-/// `writable` 与容器档位同源（admin → rw）：只读时挂载位为 `read_only`。
-fn allow_shared_skill_roots(
-    mounts: &mut Vec<super::Mount>,
-    home: &Path,
-    data: &Path,
-    writable: bool,
-) {
+/// local 档位没有进程级沙箱，权限等同桌面端：这两棵树只做「可见」放行，不按身份
+/// 收成只读。软链目标（`{app_data}/skills`、`org-skills`）不在 home / data 下，
+/// 不登记就会让 `file_*` 因越界拒绝而看不到系统 / 企业技能。
+fn allow_shared_skill_roots(mounts: &mut Vec<super::Mount>, home: &Path, data: &Path) {
     for (label, root) in shared_skill_root_paths() {
         if path_is_under(&root, home) || path_is_under(&root, data) {
             continue;
         }
-        push_shared_skill_root(mounts, &root, label, writable);
+        push_shared_skill_root(mounts, &root, label);
     }
 }
 
 /// 一棵共享技能根进路径表：宿主与 guest 是同一个路径（软链目标）。
-///
-/// 权限由 `writable` 决定，不在这里再判身份——判定只有一个来源
-/// （[`crate::env::mounts::skill_overlays_writable_for`]）。
-fn push_shared_skill_root(
-    mounts: &mut Vec<super::Mount>,
-    root: &Path,
-    label: &str,
-    writable: bool,
-) {
-    mounts.push(super::Mount::new(root, root, !writable));
+fn push_shared_skill_root(mounts: &mut Vec<super::Mount>, root: &Path, label: &str) {
+    mounts.push(super::Mount::new(root, root, false));
     log::info!(
-        "local_env: allow shared {label} {} ({}, symlink target)",
-        root.display(),
-        if writable { "rw" } else { "ro" }
+        "local_env: allow shared {label} {} (rw, symlink target)",
+        root.display()
     );
 }
 
@@ -1179,7 +774,6 @@ fn overlay_shared_skill_bucket(
     home: &Path,
     name: &str,
     resolve: fn() -> anyhow::Result<PathBuf>,
-    writable: bool,
 ) {
     let Ok(shared) = resolve() else {
         return;
@@ -1197,12 +791,11 @@ fn overlay_shared_skill_bucket(
     if guest == shared {
         return;
     }
-    mounts.push(super::Mount::new(&shared, &guest, !writable));
+    mounts.push(super::Mount::new(&shared, &guest, false));
     log::info!(
-        "local_env: overlay shared skills/{name} {} -> {} ({})",
+        "local_env: overlay shared skills/{name} {} -> {} (rw)",
         shared.display(),
-        guest.display(),
-        if writable { "rw" } else { "ro" }
+        guest.display()
     );
 }
 
@@ -1229,115 +822,10 @@ fn shared_skill_root_paths() -> Vec<(&'static str, PathBuf)> {
     out
 }
 
-fn bail_empty_exec() -> Result<Vec<String>> {
-    anyhow::bail!("exec 需要非空 argv")
-}
-
-fn command_on_path(name: &str) -> bool {
-    let Ok(path) = std::env::var("PATH") else {
-        return false;
-    };
-    let sep = if cfg!(windows) { ';' } else { ':' };
-    path.split(sep).any(|dir| {
-        if dir.is_empty() {
-            return false;
-        }
-        Path::new(dir).join(name).is_file()
-    })
-}
-
-fn macos_profile(
-    home: &Path,
-    data: &Path,
-    workspace: &Path,
-    shared_roots_writable: bool,
-) -> String {
-    let roots: Vec<PathBuf> = shared_skill_root_paths()
-        .into_iter()
-        .map(|(_, root)| root)
-        .collect();
-    macos_profile_with_roots(home, data, workspace, &roots, shared_roots_writable)
-}
-
-/// [`macos_profile`] 的纯函数形态：共享技能根由调用方给出，便于单测。
-///
-/// `shared_roots_writable` 与容器档位同一个判定：admin 时共享技能根进
-/// **可写**段，其他用户进只读段（`shared_ro`）。绝不能一处可写、另一处只读。
-fn macos_profile_with_roots(
-    home: &Path,
-    data: &Path,
-    workspace: &Path,
-    shared_roots: &[PathBuf],
-    shared_roots_writable: bool,
-) -> String {
-    let home_text = home.display().to_string();
-    let data_text = data.display().to_string();
-    let extra = if path_is_under(workspace, home) || path_is_under(workspace, data) {
-        String::new()
-    } else {
-        format!("\n    (subpath \"{}\")", workspace.display())
-    };
-    // Symlink targets for shared skills live under app_data, outside home/data.
-    let mut shared_ro = String::new();
-    let mut shared_rw = String::new();
-    for root in shared_roots {
-        if path_is_under(root, home) || path_is_under(root, data) {
-            continue;
-        }
-        let line = format!("\n    (subpath \"{}\")", root.display());
-        if shared_roots_writable {
-            shared_rw.push_str(&line);
-        } else {
-            shared_ro.push_str(&line);
-        }
-    }
-    // `(literal "/")` 只放行根目录这一项，用来解析 `/var`、`/tmp`、`/etc` 这些符号链接。
-    // `/var` 只给元数据：`/usr/bin/git` 要能发现 `/var/select/developer_dir` 不存在，
-    // 再读到 `/var/db/xcode_select_link`。不放行 `/var/folders` 的内容。
-    // `/dev/null` 需要读写，git 会打开它。
-    format!(
-        r#"(version 1)
-(deny default)
-(allow process*)
-(allow signal)
-(allow sysctl-read)
-(allow file-read* (literal "/"))
-(allow file-read-metadata
-    (subpath "/var")
-    (subpath "/private/var")
-    (subpath "/etc")
-    (subpath "/tmp"))
-(allow file-read*
-    (subpath "/usr")
-    (subpath "/bin")
-    (subpath "/sbin")
-    (subpath "/System")
-    (subpath "/Library")
-    (subpath "/opt")
-    (subpath "/dev")
-    (subpath "/private/etc")
-    (subpath "/etc")
-    (subpath "/.vol")
-    (subpath "/private/var/select")
-    (subpath "/var/select")
-    (literal "/var/db/xcode_select_link")
-    (literal "/private/var/db/xcode_select_link"){shared_ro})
-(allow file-read* file-write*
-    (subpath "{home_text}")
-    (subpath "{data_text}"){extra}{shared_rw}
-    (subpath "/private/tmp")
-    (subpath "/tmp")
-    (literal "/dev/null"))
-(allow file-ioctl)
-(allow network*)
-"#
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
     fn env_for(dir: &Path) -> LocalEnv {
         LocalEnv::new(dir)
@@ -1361,152 +849,6 @@ mod tests {
             }
         }
         panic!("exec 未达到预期（重试 4 次）: {last:?}");
-    }
-
-    #[test]
-    fn probe_sandbox_requires_zero_exit() {
-        // 探测只认退出码 0：跑不通的程序必须判为不可用，不能当成"装了就能用"。
-        assert!(probe_sandbox(&["/bin/sh", "-c", "exit 0"]).is_ok());
-        assert!(probe_sandbox(&["/bin/sh", "-c", "exit 1"]).is_err());
-        assert!(probe_sandbox(&["/nonexistent/probe-binary"]).is_err());
-    }
-
-    /// 探测失败要带回原因（退出码 / 启动错误），否则报错又退回一句笼统的话。
-    #[test]
-    fn probe_sandbox_reports_why_it_failed() {
-        let detail = probe_sandbox(&["/bin/sh", "-c", "exit 3"]).expect_err("退出码 3 必须判失败");
-        assert!(detail.contains("退出码 3"), "要带上实际退出码: {detail}");
-
-        let detail =
-            probe_sandbox(&["/nonexistent/probe-binary"]).expect_err("启动不了必须判失败");
-        assert!(
-            detail.contains("probe-binary"),
-            "要指出启动失败的程序: {detail}"
-        );
-    }
-
-    /// 探测失败不能永久缓存：第一次失败后，第二次调用必须重新探测。
-    #[test]
-    fn sandbox_probe_retries_after_failure() {
-        let probe = SandboxProbe::new();
-        let calls = AtomicUsize::new(0);
-
-        assert!(probe
-            .check_with_backoff(Duration::ZERO, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Err(SandboxBlock::UnsupportedPlatform)
-            })
-            .is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        assert!(
-            probe
-                .check_with_backoff(Duration::ZERO, || {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                })
-                .is_ok(),
-            "第二次调用必须重新探测，不能沿用第一次的失败结论"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-        // 成功之后才缓存：后续调用不再跑探测。
-        assert!(probe
-            .check_with_backoff(Duration::ZERO, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Err(SandboxBlock::UnsupportedPlatform)
-            })
-            .is_ok());
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "成功结论要缓存");
-    }
-
-    /// 失败退避窗口内不重复跑探测命令，而且复用**同一个原因**。
-    #[test]
-    fn sandbox_probe_backoff_suppresses_retry() {
-        let probe = SandboxProbe::new();
-        let calls = AtomicUsize::new(0);
-        let backoff = Duration::from_secs(60);
-
-        let first = probe
-            .check_with_backoff(backoff, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Err(SandboxBlock::ProbeFailed {
-                    program: "bwrap",
-                    detail: "退出码 1: 权限不足".into(),
-                })
-            })
-            .expect_err("第一次必须判失败");
-        let cached = probe
-            .check_with_backoff(backoff, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            })
-            .expect_err("退避窗口内沿用上次结论");
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "退避窗口内不重试");
-        assert_eq!(cached, first, "退避窗口内复用同一个失败原因");
-    }
-
-    /// 并发首次调用单飞：只探测一次，各线程结论一致。
-    #[test]
-    fn sandbox_probe_is_single_flight() {
-        let probe = SandboxProbe::new();
-        let calls = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    assert!(probe
-                        .check(|| {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            Ok(())
-                        })
-                        .is_ok());
-                });
-            }
-        });
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "并发首次调用只探测一次");
-    }
-
-    /// 四种不可用原因的文案：各说各的，且带上可以直接复制的修复命令。
-    #[test]
-    fn sandbox_block_messages_name_the_cause_and_the_fix() {
-        let missing = SandboxBlock::NotInstalled { program: "bwrap" }.message();
-        assert!(missing.contains("bubblewrap"), "{missing}");
-        assert!(missing.contains("apt-get install -y bubblewrap"), "{missing}");
-        assert!(missing.contains("dnf install -y bubblewrap"), "{missing}");
-        assert!(missing.contains("30 秒"), "要说明多久自动生效: {missing}");
-        assert!(
-            !missing.contains("当前平台没有可用的目录沙箱"),
-            "不能再退回笼统说法: {missing}"
-        );
-
-        let blocked = SandboxBlock::ProbeFailed {
-            program: "bwrap",
-            detail: "退出码 1: bwrap: setting up uid map: Permission denied".into(),
-        }
-        .message();
-        assert!(
-            blocked.contains("kernel.apparmor_restrict_unprivileged_userns=0"),
-            "{blocked}"
-        );
-        assert!(
-            blocked.contains("退出码 1"),
-            "要带上探测的实际错误: {blocked}"
-        );
-        assert!(blocked.contains("root"), "要说明 root 不受限制: {blocked}");
-
-        let macos = SandboxBlock::NotInstalled {
-            program: "sandbox-exec",
-        }
-        .message();
-        assert!(macos.contains("sandbox-exec"), "{macos}");
-        assert!(
-            !macos.contains("apt-get"),
-            "macOS 不该给 Linux 的安装命令: {macos}"
-        );
-
-        let windows = SandboxBlock::UnsupportedPlatform.message();
-        assert!(windows.contains("Windows"), "{windows}");
-        assert!(windows.contains("headless"), "要给出可用档位: {windows}");
     }
 
     #[test]
@@ -1930,12 +1272,12 @@ mod tests {
         let _ = pty.kill();
     }
 
-    /// 共享技能根的权限跟着**判定结果**走：admin（`true`）可写、其他用户只读。
+    /// 共享技能根仍要进路径表：软链解析后落在 `{app_data}` 下，不在 home 里。
     ///
-    /// 判定本身在调用方做（`skill_overlays_writable_for`），这里只锁「结果怎么落到
-    /// 路径表」——两边必须同源，否则会出现「容器可写、local 只读」的不一致。
+    /// local 档位去沙箱后不再按身份把这两棵树收成只读（权限等同桌面端），但它们
+    /// 必须**可见**——否则 `file_*` 会因越界拒绝而看不到系统 / 企业技能。
     #[test]
-    fn shared_skill_roots_follow_the_admin_verdict() {
+    fn shared_skill_roots_stay_visible_in_the_path_map() {
         let _app = crate::test_support::isolate_app_data_dir();
         let tmp = tempfile::tempdir().expect("tmp");
         let home = tmp.path().join("home");
@@ -1944,88 +1286,24 @@ mod tests {
         for dir in [&home, &data, &workspace] {
             std::fs::create_dir_all(dir).expect("dir");
         }
-        // 隔离的 app data 下系统技能根一定解析得出来（`system_skills_dir` 会建出来）。
+        // 隔离的 app data 下共享技能根一定解析得出来。
         let roots: Vec<PathBuf> = shared_skill_root_paths()
             .into_iter()
             .map(|(_, root)| root)
             .collect();
-        assert!(!roots.is_empty(), "必须解析出系统技能根，否则用例没意义");
+        assert!(!roots.is_empty(), "必须解析出共享技能根，否则用例没意义");
 
-        for (writable, expect_read_only) in [(true, false), (false, true)] {
-            let env = LocalEnv::for_user(&home, &data, &workspace, writable);
-            for root in &roots {
-                assert_eq!(
-                    env.path_map().is_read_only(root),
-                    expect_read_only,
-                    "共享技能根 {} 在 writable={writable} 时 read_only 应为 {expect_read_only}",
-                    root.display()
-                );
-                // 子路径跟根同一档：真正写入落在根下面。
-                assert_eq!(
-                    env.path_map().is_read_only(&root.join("some-skill")),
-                    expect_read_only
-                );
-                // 权限变了也必须仍然解析得出去（软链目标要跟得出来）。
-                assert_eq!(
-                    env.path_map().to_host(root).expect("shared root mapped"),
-                    *root
-                );
-            }
+        let env = LocalEnv::for_user(&home, &data, &workspace);
+        for root in &roots {
+            assert_eq!(
+                env.path_map().to_host(root).expect("shared root mapped"),
+                *root
+            );
+            assert!(
+                !env.path_map().is_read_only(root),
+                "去沙箱后共享技能根不再按身份收成只读：{}",
+                root.display()
+            );
         }
-    }
-
-    /// macOS 沙箱 profile：admin 时共享技能根进**可写**段，其他用户进只读段。
-    ///
-    /// 两个 profile 都必须放行这棵树（否则技能脚本连读都读不到），区别只在位置：
-    /// 可写段是 `(allow file-read* file-write* ...)`，只读段在它之前。
-    #[test]
-    fn macos_profile_puts_shared_roots_in_the_writable_section_for_admin() {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let home = tmp.path().join("home");
-        let data = tmp.path().join("data");
-        let shared = tmp.path().join("app-data/skills");
-        std::fs::create_dir_all(&shared).expect("shared");
-        let roots = vec![shared.clone()];
-        let line = format!("(subpath \"{}\")", shared.display());
-
-        let writable = macos_profile_with_roots(&home, &data, tmp.path(), &roots, true);
-        let read_only = macos_profile_with_roots(&home, &data, tmp.path(), &roots, false);
-
-        assert_eq!(writable.matches(&line).count(), 1, "{writable}");
-        assert_eq!(read_only.matches(&line).count(), 1, "{read_only}");
-
-        let rw_marker = "(allow file-read* file-write*";
-        let rw_block = writable.find(rw_marker).expect("writable block");
-        assert!(
-            writable.find(&line).expect("shared line") > rw_block,
-            "admin：共享技能根必须在可写段里\n{writable}"
-        );
-        let rw_block = read_only.find(rw_marker).expect("writable block");
-        assert!(
-            read_only.find(&line).expect("shared line") < rw_block,
-            "非 admin：共享技能根必须在只读段里\n{read_only}"
-        );
-    }
-
-    /// Linux 沙箱与 macOS 用同一个判定：admin `--bind`，其他用户 `--ro-bind`。
-    ///
-    /// 在 home / data 里的根不重复绑定（整棵树已经绑过）。
-    #[test]
-    fn linux_sandbox_binds_shared_roots_with_the_same_verdict() {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let home = tmp.path().join("home");
-        let data = tmp.path().join("data");
-        let shared = tmp.path().join("app-data/skills");
-        let inside_home = home.join(".pointer").join("skills").join("user");
-        let roots = vec![shared.clone(), inside_home];
-        let host = shared.display().to_string();
-
-        let mut writable = Vec::new();
-        push_shared_skill_binds(&mut writable, &roots, &home, &data, true);
-        assert_eq!(writable, vec!["--bind".to_string(), host.clone(), host.clone()]);
-
-        let mut read_only = Vec::new();
-        push_shared_skill_binds(&mut read_only, &roots, &home, &data, false);
-        assert_eq!(read_only, vec!["--ro-bind".to_string(), host.clone(), host]);
     }
 }

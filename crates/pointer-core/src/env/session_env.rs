@@ -343,20 +343,15 @@ pub fn user_host_view_env_for(
     if uid.is_empty() && conv.is_empty() {
         anyhow::bail!("无法确定用户（空用户 id 且无会话 id）的数据卷宿主视图");
     }
-    let layout = crate::user_data_paths::ensure_user_layout(
-        uid,
-        conv,
-        crate::env::host_view_skill_bucket_mode(),
-    )?;
+    let buckets = crate::env::skill_bucket_mode_for_user(uid);
+    let layout = crate::user_data_paths::ensure_user_layout(uid, conv, buckets)?;
     let workspace = layout.data.join("workspaces");
     std::fs::create_dir_all(&workspace)
         .with_context(|| format!("create workspace {}", workspace.display()))?;
-    Ok(Arc::new(crate::env::LocalEnv::for_user(
-        layout.home,
-        layout.data,
-        workspace,
-        crate::env::mounts::skill_overlays_writable_for(uid),
-    )))
+    Ok(Arc::new(
+        crate::env::LocalEnv::for_user(layout.home, layout.data, workspace)
+            .with_shared_skill_buckets_as_mount_points(buckets.is_mount_point()),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1072,7 +1067,7 @@ fn materialize_env(
     let session = match resolved {
         Some(env) => SessionEnv::wrap(session_user_id, conversation_id, env)?,
         None => {
-            let buckets = crate::env::host_view_skill_bucket_mode();
+            let buckets = crate::env::skill_bucket_mode_for_user(session_user_id);
             let layout = crate::user_data_paths::ensure_user_layout(
                 session_user_id,
                 conversation_id,
@@ -1655,7 +1650,7 @@ fn docker_spec_for(
     // Before the container mounts home, copy org cache into this user's tree.
     materialize_org_packages_best_effort(session_user_id);
     let overlays_writable =
-        crate::env::mounts::skill_overlays_writable_for(session_user_id);
+        crate::env::mounts::MountPlan::overlays_writable_for(session_user_id);
     let mounts = MountPlan::for_session_with_options(
         &users_root,
         session_user_id,
@@ -1928,7 +1923,7 @@ fn acquire_remote(
     )?;
     materialize_org_packages_best_effort(session_user_id);
     let overlays_writable =
-        crate::env::mounts::skill_overlays_writable_for(session_user_id);
+        crate::env::mounts::MountPlan::overlays_writable_for(session_user_id);
     let mounts = MountPlan::for_session_with_options(
         &users_root,
         session_user_id,
@@ -2832,9 +2827,9 @@ mod tests {
 
     #[test]
     fn admin_panel_request_on_sandbox_deployment_binds_local_env() {
-        // 面板要真跑列目录与 git status，得走 LocalEnv 的目录沙箱；沙箱不可用时
-        // （例如 Ubuntu 24.04 默认禁止非特权用户命名空间）跳过并打印原因。
-        if crate::env::skip_test_without_sandbox(
+        // 面板要真跑列目录与 git status（LocalEnv 直连宿主）；Windows 上环境差异大，
+        // 跳过并打印原因。
+        if crate::env::skip_test_without_posix_shell(
             "admin_panel_request_on_sandbox_deployment_binds_local_env",
         ) {
             return;

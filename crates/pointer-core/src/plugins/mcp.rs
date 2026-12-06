@@ -1150,8 +1150,8 @@ api_version = "v1"
 
     #[test]
     fn mcp_connect_list_and_call() {
-        // MCP server 脚本要在会话沙箱里真跑，沙箱不可用时跳过。
-        if crate::env::skip_test_without_sandbox("mcp_connect_list_and_call") {
+        // MCP server 脚本要真跑；Windows 上没有 POSIX shell，跳过。
+        if crate::env::skip_test_without_posix_shell("mcp_connect_list_and_call") {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -1743,8 +1743,8 @@ done
         );
 
         // 进程级全局 MCP 显式传 None：没有用户可归属，正常启动。
-        // 这一段要真起子进程（会话沙箱），沙箱不可用时跳过；上面的拒绝断言不依赖沙箱。
-        if crate::env::skip_test_without_sandbox("connect_stdio_in_rejects_empty_session_user") {
+        // 这一段要真起子进程；Windows 上没有 POSIX shell，跳过。上面的拒绝断言不依赖它。
+        if crate::env::skip_test_without_posix_shell("connect_stdio_in_rejects_empty_session_user") {
             return;
         }
         let client = McpClient::connect_stdio_in(GLOBAL_MCP_KEY, &dir, &mcp_decl, &env, None)

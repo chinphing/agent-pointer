@@ -69,8 +69,9 @@ impl SessionEnv {
 
     /// 本地档位：创建用户目录并只看见这两棵树。
     pub fn open_local(session_user_id: &str, conversation_id: &str) -> Result<Self> {
-        // 桶形态问环境构造层（沙箱档位下设置页也走这条路：用户树是容器要挂载的那份）。
-        let buckets = crate::env::host_view_skill_bucket_mode();
+        // 桶形态按**该用户**的档位判（local → 软链，容器 → 挂载点）：设置页也走这条路，
+        // 用户树就是容器要挂载的那份宿主目录。
+        let buckets = crate::env::skill_bucket_mode_for_user(session_user_id);
         let layout =
             crate::user_data_paths::ensure_user_layout(session_user_id, conversation_id, buckets)?;
         // 物化发生在环境建好之前（先有鸡后有蛋）：只能用宿主上的用户两棵树，
@@ -104,13 +105,8 @@ impl SessionEnv {
             bail!("create workspace {}: {error}", workspace.display());
         }
         let local = Arc::new(
-            LocalEnv::for_user(
-                layout.home.clone(),
-                layout.data.clone(),
-                workspace,
-                crate::env::mounts::skill_overlays_writable_for(session_user_id),
-            )
-            .with_shared_skill_buckets_as_mount_points(buckets.is_mount_point()),
+            LocalEnv::for_user(layout.home.clone(), layout.data.clone(), workspace)
+                .with_shared_skill_buckets_as_mount_points(buckets.is_mount_point()),
         );
         let scope = SessionScope {
             id: SessionScope::id_for(session_user_id, conversation_id)?,
@@ -149,8 +145,8 @@ impl SessionEnv {
         std::fs::create_dir_all(&home)?;
         std::fs::create_dir_all(&data)?;
         std::fs::create_dir_all(&workspace)?;
-        // 没有身份可判（测试 / 已备好目录的入口）：共享技能根按只读处理。
-        let mut local = LocalEnv::for_user(home.clone(), data.clone(), workspace, false);
+        // 没有身份可判（测试 / 已备好目录的入口）：桶按安全默认（软链）处理。
+        let mut local = LocalEnv::for_user(home.clone(), data.clone(), workspace);
         if let Some(capabilities) = capabilities {
             local = local.with_capabilities(capabilities);
         }

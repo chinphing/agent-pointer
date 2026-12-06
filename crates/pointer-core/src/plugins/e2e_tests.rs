@@ -210,8 +210,8 @@ done
 
 #[tokio::test]
 async fn full_plugin_lifecycle_hooks_mcp_and_teardown() {
-    // sidecar 工具 / hook / 插件 MCP 都要经会话沙箱真跑脚本，沙箱不可用时跳过。
-    if crate::env::skip_test_without_sandbox("full_plugin_lifecycle_hooks_mcp_and_teardown") {
+    // sidecar 工具 / hook / 插件 MCP 都要真跑脚本；Windows 上没有 POSIX shell，跳过。
+    if crate::env::skip_test_without_posix_shell("full_plugin_lifecycle_hooks_mcp_and_teardown") {
         return;
     }
     let iso = isolate();
@@ -336,8 +336,8 @@ impl crate::observability::exporters::TraceExporter for CollectingExporter {
 async fn mcp_tool_meta_and_mcp_request_span() {
     use crate::observability::trace::SpanKind;
 
-    // 插件 MCP 要在会话沙箱里真跑脚本，沙箱不可用时跳过。
-    if crate::env::skip_test_without_sandbox("mcp_tool_meta_and_mcp_request_span") {
+    // 插件 MCP 要真跑脚本；Windows 上没有 POSIX shell，跳过。
+    if crate::env::skip_test_without_posix_shell("mcp_tool_meta_and_mcp_request_span") {
         return;
     }
     let iso = isolate();
@@ -434,8 +434,8 @@ async fn mcp_tool_meta_and_mcp_request_span() {
 async fn hook_execution_emits_hook_span() {
     use crate::observability::trace::SpanKind;
 
-    // hook 脚本要在会话沙箱里真跑，沙箱不可用时跳过。
-    if crate::env::skip_test_without_sandbox("hook_execution_emits_hook_span") {
+    // hook 脚本要真跑；Windows 上没有 POSIX shell，跳过。
+    if crate::env::skip_test_without_posix_shell("hook_execution_emits_hook_span") {
         return;
     }
     let iso = isolate();
@@ -852,8 +852,8 @@ done
 
 #[tokio::test]
 async fn mcp_crash_recovers_via_watchdog() {
-    // 插件 MCP 要在会话沙箱里真跑脚本，沙箱不可用时跳过。
-    if crate::env::skip_test_without_sandbox("mcp_crash_recovers_via_watchdog") {
+    // 插件 MCP 要真跑脚本；Windows 上没有 POSIX shell，跳过。
+    if crate::env::skip_test_without_posix_shell("mcp_crash_recovers_via_watchdog") {
         return;
     }
     let iso = isolate();
@@ -925,8 +925,8 @@ async fn mcp_crash_recovers_via_watchdog() {
 
 #[tokio::test]
 async fn mcp_degraded_stops_auto_restart() {
-    // 插件 MCP 要在会话沙箱里真跑脚本，沙箱不可用时跳过。
-    if crate::env::skip_test_without_sandbox("mcp_degraded_stops_auto_restart") {
+    // 插件 MCP 要真跑脚本；Windows 上没有 POSIX shell，跳过。
+    if crate::env::skip_test_without_posix_shell("mcp_degraded_stops_auto_restart") {
         return;
     }
     let iso = isolate();
@@ -1020,8 +1020,8 @@ fn workspace_level_plugin_auth_does_not_leak_to_user_level() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // 用例全程持有 app data 覆盖锁（进程全局），否则并行测试会改写同一目录。
 async fn watchdog_restarts_plugin_mcp_from_disk_user_tree_without_binding() {
-    // 插件 MCP 要在会话沙箱里真跑脚本，沙箱不可用时跳过。
-    if crate::env::skip_test_without_sandbox(
+    // 插件 MCP 要真跑脚本；Windows 上没有 POSIX shell，跳过。
+    if crate::env::skip_test_without_posix_shell(
         "watchdog_restarts_plugin_mcp_from_disk_user_tree_without_binding",
     ) {
         return;

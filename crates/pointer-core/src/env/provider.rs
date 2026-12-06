@@ -337,14 +337,12 @@ impl ProviderConfig {
         deployment_default_tier_for(self.tier, self.platform, crate::process_entry::current())
     }
 
-    /// 本次部署**是否可能**落到 `local` 档位（启动自检用）。
+    /// 本次部署**是否可能**落到 `local` 档位。
     ///
     /// 只看真正会选中 local 的来源：部署默认档位（显式 `provider = "local"` 或派生）、
     /// `[environment.accounts]` 里的账号覆盖、admin 名单 + `admin_tier = "local"`。
     /// 显式写出的 `[environment.backends] local = ...` 不算——那只是后端覆盖，
     /// 不会让谁真的走 local 档位。
-    ///
-    /// 用途是决定启动时要不要提前探测目录沙箱：只配容器档位的部署不该被误报。
     pub fn may_use_local_tier(&self) -> bool {
         self.deployment_default_tier() == Tier::Local
             || self.accounts.values().any(|tier| *tier == Tier::Local)

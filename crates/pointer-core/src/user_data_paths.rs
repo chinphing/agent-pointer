@@ -339,7 +339,7 @@ pub struct UserLayout {
 /// 共享技能桶（`skills/system`、`skills/org`）在这棵用户树里的形态。
 ///
 /// 由**调用方**决定，布局函数自己不读全局配置：同一个用户树在 Local 档位是软链，
-/// 在沙箱档位是容器挂载点。判据在环境构造层（[`crate::env::host_view_skill_bucket_mode`]），
+/// 在沙箱档位是容器挂载点。判据在环境构造层（[`crate::env::skill_bucket_mode_for_user`]），
 /// 一处判断，这里只执行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillBucketMode {
@@ -530,7 +530,9 @@ fn ensure_real_skill_mount_point(bucket: &Path) -> Result<()> {
                 "user layout: replace skills symlink {} with real dir (docker mount point)",
                 bucket.display()
             );
-            std::fs::remove_file(bucket)
+            // Windows 上目录软链是「目录型重解析点」，`remove_file` 会失败，必须用
+            // `remove_dir`；unix 上目录软链只有 `remove_file` 能删。
+            remove_dir_symlink(bucket)
                 .with_context(|| format!("remove skills symlink {}", bucket.display()))?;
         } else if meta.is_dir() {
             return Ok(());
@@ -544,6 +546,18 @@ fn ensure_real_skill_mount_point(bucket: &Path) -> Result<()> {
     std::fs::create_dir_all(bucket)
         .with_context(|| format!("create skills mount point {}", bucket.display()))?;
     Ok(())
+}
+
+/// 删除一个**目录软链**（不跟随目标）。
+fn remove_dir_symlink(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::fs::remove_dir(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::remove_file(path)
+    }
 }
 
 fn install_sources(env_keys: &[&str], sibling_name: &str, deb_path: &str) -> Vec<PathBuf> {
@@ -916,6 +930,34 @@ mod tests {
         // 再建一次不改变形态（幂等）。
         ensure_user_layout_at(&users, "bob", "c-1", SkillBucketMode::MountPoint).unwrap();
         assert!(!std::fs::symlink_metadata(&org).unwrap().file_type().is_symlink());
+    }
+
+    /// `ensure_real_skill_mount_point` 单点行为：目录软链换成实体目录，软链目标不动。
+    ///
+    /// 删软链的 API 有平台差异（Windows 目录软链只能 `remove_dir`，unix 只能
+    /// `remove_file`），这条用例在 unix 上锁住「换得掉」。
+    #[cfg(unix)]
+    #[test]
+    fn real_mount_point_replaces_a_directory_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("shared");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("SKILL.md"), "shared").unwrap();
+        let bucket = tmp.path().join("bucket");
+        std::os::unix::fs::symlink(&target, &bucket).unwrap();
+
+        ensure_real_skill_mount_point(&bucket).unwrap();
+
+        let meta = std::fs::symlink_metadata(&bucket).unwrap();
+        assert!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "软链必须被换成实体目录"
+        );
+        assert_eq!(std::fs::read_dir(&bucket).unwrap().count(), 0);
+        assert!(
+            target.join("SKILL.md").is_file(),
+            "软链目标不能被连带删掉"
+        );
     }
 
     #[test]

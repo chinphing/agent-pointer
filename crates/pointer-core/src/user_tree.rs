@@ -33,23 +33,18 @@ impl std::fmt::Debug for UserTree {
 
 impl UserTree {
     pub fn open(session_user_id: &str, conversation_id: &str) -> Result<Self> {
-        // 用户树就是容器要挂载的那份宿主目录：桶形态跟档位走（沙箱档位是挂载点）。
+        // 用户树就是容器要挂载的那份宿主目录：桶形态跟**该用户**的档位走
+        // （local → 软链，容器档位 → 挂载点）。
         let layout = ensure_user_layout(
             session_user_id,
             conversation_id,
-            crate::env::host_view_skill_bucket_mode(),
+            crate::env::skill_bucket_mode_for_user(session_user_id),
         )?;
-        // 共享技能根（系统 / 企业）的权限与容器档位同一个判定：admin 可写、普通用户
-        // 只读。判定在这里做——`open` 拿得到身份，也常在请求作用域内；往下的
-        // `from_layout` / `LocalEnv::for_user` 只收布尔，不依赖线程局部。
-        let shared_skill_roots_writable =
-            crate::env::mounts::skill_overlays_writable_for(session_user_id);
-        Self::from_layout(&layout, shared_skill_roots_writable)
+        Self::from_layout(&layout)
     }
 
-    /// `shared_skill_roots_writable` 见 [`Self::open`]：调用方按身份判定后传进来。
-    pub fn from_layout(layout: &UserLayout, shared_skill_roots_writable: bool) -> Result<Self> {
-        let env = volume_env(&layout.home, &layout.data, shared_skill_roots_writable);
+    pub fn from_layout(layout: &UserLayout) -> Result<Self> {
+        let env = volume_env(&layout.home, &layout.data);
         Ok(Self {
             home: env.home_root().to_path_buf(),
             data: env.data_root().to_path_buf(),
@@ -106,19 +101,11 @@ impl UserTree {
 
 /// 用户卷的宿主视图环境。纯路径推导（`LocalEnv::for_user` 只做已存在路径的
 /// 规范化），不建目录。
-///
-/// `shared_skill_roots_writable` 由调用方按身份判定（[`UserTree::open`]），
-/// 决定系统 / 企业技能在这份视图里是只读还是可写。
-fn volume_env(
-    home: &Path,
-    data: &Path,
-    shared_skill_roots_writable: bool,
-) -> Arc<dyn Environment> {
+fn volume_env(home: &Path, data: &Path) -> Arc<dyn Environment> {
     Arc::new(crate::env::LocalEnv::for_user(
         home.to_path_buf(),
         data.to_path_buf(),
         data.join("workspaces"),
-        shared_skill_roots_writable,
     ))
 }
 
@@ -163,7 +150,7 @@ mod tests {
             plugins_copied: 0,
             agents_copied: 0,
         };
-        let tree = UserTree::from_layout(&layout, false).expect("tree");
+        let tree = UserTree::from_layout(&layout).expect("tree");
         // 卷根来自环境：字段与 `home_root()` / `data_root()` 是同一份。
         assert_eq!(tree.home, tree.env.home_root());
         assert_eq!(tree.data, tree.env.data_root());
@@ -215,39 +202,5 @@ mod tests {
             format!("{err:#}").contains("超出用户目录"),
             "unexpected error: {err:#}"
         );
-    }
-
-    /// 身份判定结果从 `open` 一路传到 `LocalEnv::for_user`：
-    /// `from_layout(.., true)`（admin）建出的树里共享技能根可写，`false` 只读。
-    ///
-    /// 判定本身由 `open` 用 `skill_overlays_writable_for(session_user_id)` 算，
-    /// 这里锁的是「布尔有没有真的传下去」，不是判定规则。
-    #[test]
-    fn shared_skill_root_permission_reaches_the_volume_env() {
-        let _app = crate::test_support::isolate_app_data_dir();
-        let tmp = tempfile::tempdir().expect("tmp");
-        let home = tmp.path().join("home");
-        let data = tmp.path().join("data");
-        std::fs::create_dir_all(&home).expect("home");
-        std::fs::create_dir_all(&data).expect("data");
-        let layout = UserLayout {
-            home: home.clone(),
-            data: data.clone(),
-            created_home: false,
-            skills_copied: 0,
-            plugins_copied: 0,
-            agents_copied: 0,
-        };
-        // 隔离的 app data 下系统技能根一定存在，且不在 home / data 里。
-        let system = crate::skills::external::system_skills_dir().expect("system skills dir");
-
-        for (writable, expect_read_only) in [(true, false), (false, true)] {
-            let tree = UserTree::from_layout(&layout, writable).expect("tree");
-            assert_eq!(
-                tree.env.path_map().is_read_only(&system),
-                expect_read_only,
-                "writable={writable} 时共享技能根 read_only 应为 {expect_read_only}"
-            );
-        }
     }
 }

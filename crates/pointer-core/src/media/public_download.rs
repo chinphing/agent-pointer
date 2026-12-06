@@ -274,7 +274,6 @@ fn test_user_env(app_data: &Path, user: &str) -> std::sync::Arc<dyn crate::env::
         tree.join("home"),
         &data,
         data.join("workspaces"),
-        false,
     ))
 }
 
@@ -731,7 +730,6 @@ mod tests {
             root.join("users/uabc/home"),
             &container_data,
             container_data.join("workspaces"),
-            false,
         );
         let payload = TokenPayload {
             user: "uabc".into(),

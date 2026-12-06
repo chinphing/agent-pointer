@@ -1049,8 +1049,8 @@ path = "hooks/"
 
     #[tokio::test]
     async fn register_hooks_from_json_executes_block_decision() {
-        // hook 脚本要在会话沙箱里真跑，沙箱不可用时跳过。
-        if crate::env::skip_test_without_sandbox("register_hooks_from_json_executes_block_decision")
+        // hook 脚本要真跑；Windows 上没有 POSIX shell，跳过。
+        if crate::env::skip_test_without_posix_shell("register_hooks_from_json_executes_block_decision")
         {
             return;
         }
@@ -1263,8 +1263,8 @@ path = "hooks/"
     /// 命令扩展名按平台选择（Windows .bat / Unix .sh）。
     #[tokio::test]
     async fn session_start_end_hooks_execute_command() {
-        // hook 脚本要在会话沙箱里真跑，沙箱不可用时跳过。
-        if crate::env::skip_test_without_sandbox("session_start_end_hooks_execute_command") {
+        // hook 脚本要真跑；Windows 上没有 POSIX shell，跳过。
+        if crate::env::skip_test_without_posix_shell("session_start_end_hooks_execute_command") {
             return;
         }
         // 隔离 storage + 插件主目录（防测试污染真实目录）

@@ -188,6 +188,19 @@ Windows 的 `canonicalize` 返回 `\\?\C:\...`，与 `home_root()` 的前缀比�
 
 文档和提示词里用 `ls` 举例，在 Windows 上终端是 PowerShell（`ls` 是 `Get-ChildItem` 的别名，可用）。涉及技能脚本时按平台判断，不要假设 POSIX shell。
 
+**⑥ Docker Desktop 留下的 `deny delete` ACL**
+
+树曾被当作容器挂载点后，Docker Desktop 会给 `skills/system`、`skills/org` 加上 `user:<uid> deny delete` ACL。此时 `rename` / `remove_dir_all` 都会失败（`os error 13`），`ensure_shared_bucket_symlink` 退回「复制」兜底，桶保持实体目录——功能不受影响，只是没变成软链。
+
+实测（本机）：切换档位后日志出现
+
+```
+skills link: replace directory … with symlink to …
+user layout: system skills symlink failed (… Permission denied (os error 13)); falling back to copy when possible
+```
+
+清理方式：`chmod -N <桶路径>` 后再触发一次重载即可转成软链。是否要在切换前自动清 ACL 待定——属于 Docker Desktop 特有行为，Linux 原生 docker 不复现。
+
 ## 6. 风险
 
 | # | 风险 | 处理 |

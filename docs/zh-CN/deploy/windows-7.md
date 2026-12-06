@@ -160,6 +160,7 @@ reg query "HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A
 | 手工补 `-L native=<windows_*_msvc/lib>` | `windows_x86_64_msvc` 的构建脚本把三元组写死，不为新目标输出库搜索路径，否则报 `LNK1181` |
 | `--features tauri/custom-protocol` | 不开这个特性，应用会去连 `http://127.0.0.1:1420` 开发服务器，界面显示"连接被拒" |
 | 构建前剥离 `xcap` 的 `wgc` 特性 | WGC 后端依赖 WinRT（Win10+）。剥离后 xcap 自动回退到 GDI 后端 |
+| `/DELAYLOAD:api-ms-win-core-winrt-error-l1-1-0.dll` + `delayimp.lib` | `windows-core` 的错误上报函数 Win7 上没有替代，delay-load 让启动时不解析它，见 6.3 |
 | 构建后运行 `scripts/patch-win7-imports.py` | 见 6.3 |
 
 ### 6.3 Windows 8 导入项补丁
@@ -171,16 +172,35 @@ pointer-app.exe - Entry Point Not Found
 The procedure entry point EventSetInformation could not be located in advapi32.dll
 ```
 
-目前已知的是 `EventSetInformation`（ETW，Windows 8 新增）。代码里没有任何地方调用它——它是被 MSVC 导入库的分组机制带进来的：只要 `EventRegister` 这类符号被需要，整个 `advapi32.dll` 成员都会被链接。
+目前已知的缺失分两种，处理方式不同。
+
+**函数缺失，但同一个 DLL 里有替代**：`EventSetInformation`（ETW，Windows 8 新增）属于这一类。代码里没有任何地方调用它——它是被 MSVC 导入库的分组机制带进来的：只要 `EventRegister` 这类符号被需要，整个 `advapi32.dll` 成员都会被链接。把名字改成同 DLL 里的 `EventRegister` 即可。
+
+**整个 DLL 在 Win7 上不存在**：`combase.dll` 属于这一类。Windows 8 把 COM 任务分配器（`CoTaskMemAlloc` / `CoTaskMemFree`）和自由线程封送器（`CoCreateFreeThreadedMarshaler`）从 ole32 拆了出去，Win7 没有这个 DLL，但 `ole32.dll` 一直导出这三个函数。把导入描述符里的 DLL 名改成 `ole32.dll` 就行，函数名一个都不用动。
+
+`api-ms-win-core-winrt-error-l1-1-0.dll` 两种办法都不适用：Win7 上没有任何 DLL 导出 `RoOriginateErrorW`。它用 delay-load 处理——编译时加两个链接参数，加载器启动时就不解析它，只有真走到错误分支才会去找：
+
+```toml
+# .cargo/config.toml，CI 里由 "Mark the target as a Windows vendor" 生成
+[target.x86_64-win7-windows-msvc]
+rustflags = [
+  '-C', 'link-arg=/DELAYLOAD:api-ms-win-core-winrt-error-l1-1-0.dll',
+  '-C', 'link-arg=delayimp.lib',
+]
+```
+
+`delayimp.lib` 提供 delay-load helper，必须和 `/DELAYLOAD` 一起加。
 
 **为什么不在源码里定义这个符号**：试过，`LNK2005` 重复定义。`/FORCE:MULTIPLE` 虽然能链接通过，但导入表里那一项仍然存在，Win7 上照样起不来。
 
-所以采用构建后改写导入名：`scripts/patch-win7-imports.py` 把导入表里的名字就地改成同 DLL 中 Win7 存在的函数。脚本在改写后会**再检查一遍**，名字若仍存在就让构建失败。
+所以采用构建后改写导入名：`scripts/patch-win7-imports.py` 把导入表里的名字就地改成 Win7 上能解析的名字——函数名改成同 DLL 的替代函数，DLL 名改成导出同样函数的旧库。两种改写都保持字节长度不变，不需要修 RVA。脚本在改写后会**再检查一遍**，名字若仍存在就让构建失败。
+
+`--check` 只读跑同一套检查：函数名在原始字节里匹配，DLL 名从 PE 导入目录里读——字节匹配分不清静态导入和 delay-load 描述符，而只有静态导入才会在进程启动时被解析。
 
 打补丁的**位置**比补丁本身更容易出错。重新编译（`TAURI_CONFIG` 变了就会重新链接）会覆盖掉导入表里的改动，所以「先打补丁，再编译出包」等于白打：exe 被重新生成，导入表退回原样，CI 全绿，装到 Win7 上启动即报入口点找不到。两个包都按「编译 → 打补丁 → 拷到宿主目录 → 只打包」出：
 
 ```bash
-# 编译（打包不传 --target，原因见 6.4 第二步）
+# 编译（先按 6.2 配好 .cargo/config.toml；打包不传 --target，原因见 6.4 第二步）
 cargo build --release -p pointer-app --features tauri/custom-protocol \
   -Z build-std=std,panic_abort --target "$WIN7_TARGET"
 python scripts/patch-win7-imports.py "target/$WIN7_TARGET/release/pointer-app.exe"
@@ -347,6 +367,8 @@ Win7 产物使用 GDI 截图（`BitBlt`），而不是 Windows 10+ 的 WGC。**�
 | `0xc0000005` | 访问冲突，通常也是运行库不完整 | 同上；必要时 `sfc /scannow` |
 | `api-ms-win-core-winrt-l1-1-0.dll` 缺失 | 产物启用了 WGC 截图后端 | 构建时剥离 `xcap` 的 `wgc` 特性 |
 | `EventSetInformation` 找不到入口点 | 产物没跑补丁脚本 | 见 6.3 |
+| `combase.dll` 缺失 | 产物没跑补丁脚本（`combase.dll` 未改名为 `ole32.dll`） | 见 6.3 |
+| `api-ms-win-core-winrt-error-l1-1-0.dll` 缺失 | 产物没加 `/DELAYLOAD` 链接参数 | 见 6.3 |
 | 界面显示 `127.0.0.1 refused to connect` | 产物没开 `custom-protocol` | 构建加 `--features tauri/custom-protocol` |
 | WebView2 安装报 `Error 1723 / 403 Forbidden` | 用了在线引导程序 | 改用 109 独立离线包，见 3.2 |
 | WebView2 装完版本不是 109 | 拿到了新版安装包 | 用 SHA-256 核对，重新取 |

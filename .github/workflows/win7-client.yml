@@ -150,6 +150,13 @@ jobs:
             echo 'rustflags = ['
             echo "  '-A', 'explicit_builtin_cfgs_in_flags',"
             echo "  '--cfg', 'target_vendor=\"pc\"',"
+            # `windows-core` reports errors through RoOriginateErrorW, which lives
+            # in a WinRT DLL that Windows 7 does not have and that no Windows 7
+            # DLL exports. Delay-loading keeps the loader from resolving it at
+            # startup: only a real error path reaches it, and there the
+            # delay-load helper fails instead of the process refusing to start.
+            echo "  '-C', 'link-arg=/DELAYLOAD:api-ms-win-core-winrt-error-l1-1-0.dll',"
+            echo "  '-C', 'link-arg=delayimp.lib',"
             for d in $LIB_DIRS; do
               native=$(cygpath -m "$d" 2>/dev/null || echo "$d")
               echo "  '-L', 'native=$native',"

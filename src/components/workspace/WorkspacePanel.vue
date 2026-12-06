@@ -246,6 +246,15 @@ const sandboxDesktop = ref<{
 const desktopAvailable = computed(() => !!sandboxDesktop.value)
 
 /**
+ * 面板的重挂计数（拿它当 `:key`）。
+ *
+ * `SandboxDesktopPanel` 只在 `props.wsUrl` **变化**时才重连（容器重建会换随机端口）。
+ * websockify 断流 / 服务重启这类场景端口不变，光刷新端点的话点「重连」画面毫无反应——
+ * 计数 +1 让 Vue 换一个面板实例，走 `onMounted` → `connect()` 重新建 RFB 连接。
+ */
+const desktopSessionKey = ref(0)
+
+/**
  * 容器是 agent 第一次跑工具时才创建的，面板打开那一刻通常还没有——所以不能只在
  * onMounted 查一次（那样得关掉面板再打开才看得到按钮）。这里挂一个自适应轮询：
  * 没有端点时 3 秒一次（等容器起来），有了以后 30 秒一次（发现容器被回收就撤掉按钮）。
@@ -304,6 +313,18 @@ async function activateDesktopView() {
   if (!sandboxDesktop.value) await refreshDesktopAvailability()
   if (!sandboxDesktop.value) return
   activatePrimaryView('desktop')
+}
+
+/**
+ * 面板里的「重连」：先重新解析端点，再强制重挂面板。
+ *
+ * 顺序不能反——先拿到最新 URL 再挂载，新实例 `onMounted` 里的 `connect()` 用的就是新地址，
+ * 不会先拿旧端口连一次、再被 `wsUrl` 的 watch 掐掉重连。端点没变时刷新是空操作，
+ * 真正让连接重来的是 key 变化触发的重挂。
+ */
+async function reconnectDesktop(): Promise<void> {
+  await refreshDesktopAvailability()
+  desktopSessionKey.value++
 }
 
 async function loadRoot(options?: { silent?: boolean }) {
@@ -1402,12 +1423,14 @@ onBeforeUnmount(() => {
         />
       </KeepAlive>
       <!-- 接管页：只有挂载时才连 WS（v-if），离开标签页立刻断开。 -->
+      <!-- `:key` 是重连用的重挂计数：wsUrl 不变时靠换实例走 onMounted 重新 connect。 -->
       <SandboxDesktopPanel
         v-if="activeView === 'desktop' && sandboxDesktop"
+        :key="desktopSessionKey"
         :ws-url="sandboxDesktop.wsUrl"
         :password="sandboxDesktop.password"
         :conversation-id="conversationId ?? ''"
-        @reconnect="refreshDesktopAvailability"
+        @reconnect="reconnectDesktop"
       />
       <div v-if="refreshWarning" class="workspace-refresh-warning" role="status">{{ refreshWarning }}</div>
       <!-- Keep Files / Changes mounted so scroll + expanded folders survive tab switches. -->

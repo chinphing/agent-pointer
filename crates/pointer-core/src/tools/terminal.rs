@@ -486,7 +486,7 @@ pub fn run_terminal_command_streaming(
                 input_sink = Some(sink);
                 stdin_piped = true;
                 using_pty = true;
-                Some(ActiveChild::Pty(pty_child))
+                Some(ActiveChild::Pty(Some(pty_child)))
             }
             Err(e) => {
                 warn!("terminal pty: spawn failed, falling back to pipe: {e:#}");
@@ -541,7 +541,7 @@ pub fn run_terminal_command_streaming(
             .ok_or_else(|| anyhow!("无法获取 stderr"))?;
         spawn_pipe_reader(stdout_pipe, TerminalPipe::Stdout, tx.clone());
         spawn_pipe_reader(stderr_pipe, TerminalPipe::Stderr, tx);
-        ActiveChild::Process(process)
+        ActiveChild::Process(Some(process))
     };
 
     if let Some(text) = stdin_text {

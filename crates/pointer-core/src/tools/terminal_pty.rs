@@ -44,42 +44,76 @@ impl From<portable_pty::ExitStatus> for UnifiedExitStatus {
     }
 }
 
+/// A running terminal child.
+///
+/// The handle is `Option`-wrapped so [`Drop`] can `take()` it and hand it to a
+/// detached reaper thread: `drop` only gets `&mut self` and cannot move the
+/// child out of the enum.
 pub enum ActiveChild {
-    Process(std::process::Child),
-    Pty(Box<dyn portable_pty::Child + Send + Sync>),
+    Process(Option<std::process::Child>),
+    Pty(Option<Box<dyn portable_pty::Child + Send + Sync>>),
 }
 
 impl ActiveChild {
     pub fn try_wait(&mut self) -> Result<Option<UnifiedExitStatus>> {
-        match self {
-            Self::Process(child) => child
-                .try_wait()
-                .map(|s| s.map(UnifiedExitStatus::from))
-                .map_err(|e| anyhow!("wait failed: {e}")),
-            Self::Pty(child) => child
-                .try_wait()
-                .map(|s| s.map(UnifiedExitStatus::from))
-                .map_err(|e| anyhow!("pty wait failed: {e}")),
+        let status = match self {
+            Self::Process(slot) => match slot.as_mut() {
+                Some(child) => child
+                    .try_wait()
+                    .map(|s| s.map(UnifiedExitStatus::from))
+                    .map_err(|e| anyhow!("wait failed: {e}"))?,
+                // Already reaped (see `release_child`); nothing left to observe.
+                None => return Ok(None),
+            },
+            Self::Pty(slot) => match slot.as_mut() {
+                Some(child) => child
+                    .try_wait()
+                    .map(|s| s.map(UnifiedExitStatus::from))
+                    .map_err(|e| anyhow!("pty wait failed: {e}"))?,
+                None => return Ok(None),
+            },
+        };
+        // `try_wait` reaped the child: release the handle so `Drop` neither
+        // signals nor waits it a second time.
+        if status.is_some() {
+            self.release_child();
         }
+        Ok(status)
     }
 
     pub fn wait(&mut self) -> Result<UnifiedExitStatus> {
-        match self {
-            Self::Process(child) => child
-                .wait()
-                .map(UnifiedExitStatus::from)
-                .map_err(|e| anyhow!("wait failed: {e}")),
-            Self::Pty(child) => child
-                .wait()
-                .map(UnifiedExitStatus::from)
-                .map_err(|e| anyhow!("pty wait failed: {e}")),
-        }
+        let status = match self {
+            Self::Process(slot) => {
+                let Some(child) = slot.as_mut() else {
+                    return Err(anyhow!("terminal child already reaped"));
+                };
+                child
+                    .wait()
+                    .map(UnifiedExitStatus::from)
+                    .map_err(|e| anyhow!("wait failed: {e}"))?
+            }
+            Self::Pty(slot) => {
+                let Some(child) = slot.as_mut() else {
+                    return Err(anyhow!("terminal pty child already reaped"));
+                };
+                child
+                    .wait()
+                    .map(UnifiedExitStatus::from)
+                    .map_err(|e| anyhow!("pty wait failed: {e}"))?
+            }
+        };
+        // Reaped: drop the handle so `Drop` does not wait twice.
+        self.release_child();
+        Ok(status)
     }
 
     pub fn kill_best_effort(&mut self) {
         match self {
-            Self::Process(child) => super::terminal::kill_terminal_child_tree_best_effort(child),
-            Self::Pty(child) => {
+            Self::Process(Some(child)) => {
+                super::terminal::kill_terminal_child_tree_best_effort(child)
+            }
+            Self::Process(None) => {}
+            Self::Pty(Some(child)) => {
                 // portable-pty spawns the command with `setsid()`, so the child is
                 // both session and process-group leader: signalling the group also
                 // reaps grandchildren, not just the direct child.
@@ -91,7 +125,72 @@ impl ActiveChild {
                     warn!("terminal pty: kill failed: {e}");
                 }
             }
+            Self::Pty(None) => {}
         }
+    }
+
+    /// Forget an already-reaped child handle (idempotent).
+    ///
+    /// Dropping a `Child` that has been `wait`ed does not touch the OS process;
+    /// it only closes the handle. Keeping it would make [`Drop`] signal a pid
+    /// that no longer belongs to us.
+    fn release_child(&mut self) {
+        match self {
+            Self::Process(slot) => {
+                slot.take();
+            }
+            Self::Pty(slot) => {
+                slot.take();
+            }
+        }
+    }
+}
+
+impl Drop for ActiveChild {
+    /// Last-resort cleanup for a child that was never `wait`ed.
+    ///
+    /// The terminal tool normally reaps the child itself. But when the tool
+    /// future is dropped mid-run (session cancel, an outer `select!` returning
+    /// early, an interrupted turn), the child used to be dropped while still
+    /// running: it kept executing, and became a zombie once it exited.
+    ///
+    /// 1. Kill the process group first (the handle is still in place).
+    /// 2. Move the handle to a detached thread for the blocking `wait()` so
+    ///    `drop` never blocks the thread tearing the future down.
+    ///
+    /// Handles already reaped via `try_wait` / `wait` are `None` here, so the
+    /// normal path neither re-signals nor double-waits.
+    fn drop(&mut self) {
+        self.kill_best_effort();
+        match self {
+            Self::Process(slot) => {
+                if let Some(mut child) = slot.take() {
+                    reap_detached(move || {
+                        let _ = child.wait();
+                    });
+                }
+            }
+            Self::Pty(slot) => {
+                if let Some(mut child) = slot.take() {
+                    reap_detached(move || {
+                        let _ = child.wait();
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Run `reap` on a detached thread so a blocking `wait()` never stalls `drop`.
+///
+/// If the thread cannot be spawned the child stays killed-but-unreaped; log it
+/// rather than block (or panic) inside `drop`.
+fn reap_detached(reap: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new()
+        .name("terminal-child-reaper".to_string())
+        .spawn(reap)
+    {
+        warn!("terminal: could not spawn child reaper thread: {e}");
     }
 }
 
@@ -306,5 +405,100 @@ mod tests {
         assert!(command_wants_pty("sudo apt update"));
         assert!(command_wants_pty("expect -c 'spawn ssh'"));
         assert!(!command_wants_pty("git status"));
+    }
+
+    /// `kill(pid, 0)` probe: `true` while the pid exists (running **or** zombie),
+    /// `false` once it is gone — i.e. once someone reaped it.
+    #[cfg(unix)]
+    fn pid_exists(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes existence; no memory is touched.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+
+    /// Dropping a still-running child must kill it and reap it, not leak a
+    /// zombie, and must not block on `wait()`.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_running_child_kills_and_reaps_it() {
+        use super::ActiveChild;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as i32;
+        assert!(pid_exists(pid), "child must still be running before drop");
+
+        let start = Instant::now();
+        drop(ActiveChild::Process(Some(child)));
+        let drop_elapsed = start.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_secs(2),
+            "drop must not block on wait(): {drop_elapsed:?}"
+        );
+
+        // A killed-but-unreaped child stays visible to `kill(pid, 0)`, so this
+        // only turns false once the detached reaper thread's `wait()` landed.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !pid_exists(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("child {pid} still present after drop: killed but never reaped (zombie)");
+    }
+
+    /// Normal path: `try_wait` reaps exactly once; a later `wait()` cannot
+    /// fabricate a second status, and the following `drop` is a no-op.
+    #[cfg(unix)]
+    #[test]
+    fn try_wait_reaps_once_then_drop_is_noop() {
+        use super::ActiveChild;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let mut child = ActiveChild::Process(Some(
+            Command::new("sh")
+                .arg("-c")
+                .arg("exit 7")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn exit 7"),
+        ));
+
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(7));
+
+        // Handle released by `try_wait`: no live child left to reap.
+        assert!(
+            child.wait().is_err(),
+            "wait() after try_wait() must not return a second status"
+        );
+        assert!(child.try_wait().expect("try_wait").is_none());
+
+        let start = Instant::now();
+        drop(child);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "drop after a reaped child must not block"
+        );
     }
 }

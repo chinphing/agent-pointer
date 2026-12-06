@@ -18,31 +18,40 @@ use std::sync::{Mutex, OnceLock};
 pub(crate) const CHANNEL_ENVIRONMENT: &str = "environment";
 /// 会话环境（`SessionEnv::try_new`）。
 pub(crate) const CHANNEL_SESSION_ENV: &str = "session env";
+/// 用户目录安装源（`ensure_user_layout` 每个请求跑一次）。
+///
+/// 同一通道里只有一份指纹，所以调用方要按 sibling 拼出独立通道
+/// （`plugins` / `agents` 交替调用会把指纹顶掉，等于每轮都重打）。
+pub(crate) const CHANNEL_INSTALL_SOURCES: &str = "install sources";
+/// org 技能 / 插件后台同步（未登录时只打一条 INFO）。
+pub(crate) const CHANNEL_ORG_SYNC: &str = "org sync";
 
 /// 上次打过的指纹，按通道分开。进程内只有这一份，所以「只打一次」跨线程成立。
-fn seen() -> &'static Mutex<HashMap<&'static str, String>> {
-    static SEEN: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
+fn seen() -> &'static Mutex<HashMap<String, String>> {
+    static SEEN: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     SEEN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// 这个指纹是不是「首次 / 变了」。是则记住它并返回 `true`。
 ///
 /// 锁只保护指纹比较，日志在锁外打：logger 若走到本模块也不会自锁。
-fn claim(channel: &'static str, fingerprint: &str) -> bool {
+///
+/// `channel` 允许是运行期拼出来的（例如按 sibling 名分通道），所以用 `&str`。
+fn claim(channel: &str, fingerprint: &str) -> bool {
     let mut guard = seen()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     match guard.get(channel) {
         Some(previous) if previous == fingerprint => false,
         _ => {
-            guard.insert(channel, fingerprint.to_string());
+            guard.insert(channel.to_string(), fingerprint.to_string());
             true
         }
     }
 }
 
 /// 首次 / 指纹变化时打 `INFO`，否则降到 `DEBUG`。`message` 同时充当指纹。
-pub(crate) fn log_when_changed(channel: &'static str, message: String) {
+pub(crate) fn log_when_changed(channel: &str, message: String) {
     if claim(channel, &message) {
         log::info!("{message}");
     } else {
@@ -72,5 +81,19 @@ mod tests {
         assert!(claim("test-log-once-channel-b", "same"));
         assert!(!claim("test-log-once-channel-a", "same"));
         assert!(!claim("test-log-once-channel-b", "same"));
+    }
+
+    /// 运行期拼出来的通道（按 sibling 名分通道）同样互不影响：
+    /// 这是 `install sources` 不刷屏的前提——两个 sibling 交替调用不能顶掉对方指纹。
+    #[test]
+    fn dynamic_channels_do_not_clobber_each_other() {
+        let plugins = format!("{} plugins", CHANNEL_INSTALL_SOURCES);
+        let agents = format!("{} agents", CHANNEL_INSTALL_SOURCES);
+        assert_ne!(plugins, agents);
+
+        assert!(claim(&plugins, "no install source"));
+        assert!(claim(&agents, "no install source"));
+        assert!(!claim(&plugins, "no install source"));
+        assert!(!claim(&agents, "no install source"));
     }
 }

@@ -50,6 +50,37 @@ pub use pointer_contract::{
     credentials_have_llm_keys, PlatformLoginCredentials, PlatformMediaOssCredentials,
 };
 
+/// 「需要登录平台才能继续」：未登录，或登录态已过期。
+///
+/// **不是故障**：standalone 部署根本不接平台，这个状态会一直存在。调用方据此降级
+/// （不按失败快重试、不打 WARN），而不是当成网络错误反复重试。
+///
+/// `Display` 必须保持 `platform_login_required`：`server::ApiError` 靠这个字符串把
+/// 响应映射成 401（见 `AUTH_REQUIRED_MESSAGES`），改了会让 SPA 一直重试。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformLoginRequired;
+
+impl std::fmt::Display for PlatformLoginRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("platform_login_required")
+    }
+}
+
+impl std::error::Error for PlatformLoginRequired {}
+
+impl PlatformLoginRequired {
+    /// 这条错误（含 `context` 链）是不是「需要登录平台」。
+    ///
+    /// 认**类型**优先：`ensure_access_token` 抛的就是 [`PlatformLoginRequired`]，
+    /// 中间加过 `.context(..)` 也能沿链找到。字符串全等只是给仍在用
+    /// `anyhow!("platform_login_required")` 构造的调用方兜底（不是 `contains` 硬匹配）。
+    pub fn matches(err: &anyhow::Error) -> bool {
+        err.chain().any(|cause| {
+            cause.downcast_ref::<Self>().is_some() || cause.to_string() == "platform_login_required"
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlatformSessionView {
     pub logged_in: bool,
@@ -640,7 +671,7 @@ impl PlatformAuthManager {
         }
         match self.refresh_if_needed().await {
             Ok(Some((s, _))) => Ok(s.access_token),
-            Ok(None) => Err(anyhow!("platform_login_required")),
+            Ok(None) => Err(PlatformLoginRequired.into()),
             Err(e) if self.is_refresh_transient_failure(&e) => {
                 log::warn!("platform_auth: ensure_access_token transient refresh failure: {e:#}");
                 Err(anyhow!("网络异常，暂时无法刷新登录态，请稍后重试"))
@@ -1801,6 +1832,27 @@ mod tests {
     use super::*;
 
     const LISTED_ADMIN: &str = "ops-listed-1";
+
+    /// 未登录是**预期状态**：错误类型可判别、`Display` 保持 401 契约。
+    ///
+    /// `server::ApiError` 靠 `platform_login_required` 这个字符串把响应映射成 401；
+    /// 换成类型化错误后必须继续一致，否则 SPA 会当 500 无限重试。
+    #[test]
+    fn login_required_is_a_typed_error_with_the_same_message() {
+        let err: anyhow::Error = PlatformLoginRequired.into();
+        assert_eq!(err.to_string(), "platform_login_required");
+        assert!(PlatformLoginRequired::matches(&err));
+
+        // 中间加过 context 也认得出（org 同步链路会 `?` 冒泡好几层）。
+        let wrapped = err.context("拉取下发目录失败");
+        assert!(PlatformLoginRequired::matches(&wrapped));
+
+        // 真失败不能被当成「未登录」，否则会退化成 10 分钟才重试。
+        assert!(!PlatformLoginRequired::matches(&anyhow!("network down")));
+        assert!(!PlatformLoginRequired::matches(&anyhow!(
+            "拉取下发目录失败：HTTP 500"
+        )));
+    }
 
     fn admin_list() -> Vec<String> {
         vec![LISTED_ADMIN.to_string()]

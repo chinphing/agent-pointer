@@ -561,9 +561,16 @@ fn install_sources(env_keys: &[&str], sibling_name: &str, deb_path: &str) -> Vec
     for key in env_keys {
         if let Ok(raw) = std::env::var(key) {
             let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                push(PathBuf::from(trimmed));
+            if trimmed.is_empty() {
+                continue;
             }
+            let path = PathBuf::from(trimmed);
+            if !path.is_dir() {
+                // 显式配了却指不到目录 —— 这才是配错，只有这一种情况该 WARN。
+                log::warn!("user layout: {key} 指向的目录不存在：{}", path.display());
+                continue;
+            }
+            push(path);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -577,9 +584,23 @@ fn install_sources(env_keys: &[&str], sibling_name: &str, deb_path: &str) -> Vec
     }
     push(PathBuf::from(deb_path));
     if sources.is_empty() {
-        log::warn!("user layout: no install source for {sibling_name}");
+        // 一个安装源都没有是**正常**状态（standalone 部署就没有这些目录），不是配错：
+        // 按状态打一条 INFO，别让 `ensure_user_layout` 每次请求都 WARN 一行。
+        // 通道按 sibling 分开：plugins / agents 交替调用不能顶掉对方的指纹。
+        crate::log_once::log_when_changed(
+            &no_install_source_channel(sibling_name),
+            format!("user layout: no install source for {sibling_name}（跳过系统目录拷贝）"),
+        );
     }
     sources
+}
+
+/// 「没有安装源」这条日志的通道：按 sibling 名分开。
+fn no_install_source_channel(sibling_name: &str) -> String {
+    format!(
+        "{} {sibling_name}",
+        crate::log_once::CHANNEL_INSTALL_SOURCES
+    )
 }
 
 /// Copy each child directory that is not already present. Existing names are left untouched.
@@ -686,6 +707,50 @@ mod tests {
     fn workspace_rel_sanitizes() {
         assert_eq!(workspace_rel("Demo App"), "workspaces/Demo_App");
         assert!(!worktree_rel("a:b").contains(':'));
+    }
+
+    /// 安装源：显式配的目录用上；配了但不存在只 WARN（不算源）；
+    /// 一个都没有是正常状态，走 log_once 不刷屏。
+    #[test]
+    fn install_sources_uses_only_existing_configured_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let plugins = temp.path().join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        // 用例独占的变量名，避免和别的用例抢进程环境。
+        std::env::set_var("POINTER_TEST_INSTALL_SRC_OK", &plugins);
+        std::env::set_var(
+            "POINTER_TEST_INSTALL_SRC_MISSING",
+            temp.path().join("nope"),
+        );
+
+        let sources = install_sources(
+            &[
+                "POINTER_TEST_INSTALL_SRC_OK",
+                "POINTER_TEST_INSTALL_SRC_MISSING",
+            ],
+            "pointer-test-sibling-xyz",
+            "/nonexistent/deb/path",
+        );
+
+        std::env::remove_var("POINTER_TEST_INSTALL_SRC_OK");
+        std::env::remove_var("POINTER_TEST_INSTALL_SRC_MISSING");
+
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        assert_eq!(
+            sources[0].canonicalize().unwrap(),
+            plugins.canonicalize().unwrap()
+        );
+    }
+
+    /// 「没有安装源」的日志按 sibling 分通道：plugins / agents 交替调用不会
+    /// 互相顶掉指纹（否则等于每轮都重打，还是刷屏）。
+    #[test]
+    fn no_install_source_channel_is_per_sibling() {
+        assert_ne!(
+            no_install_source_channel("plugins"),
+            no_install_source_channel("agents")
+        );
+        assert!(no_install_source_channel("plugins").starts_with("install sources"));
     }
 
     #[test]

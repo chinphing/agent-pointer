@@ -682,18 +682,20 @@ mod tests {
         crate::platform_config::replace_global_user_settings_for_test(
             crate::models::UserSettings::default(),
         );
-        // Unbound session: legacy fallback to process pointer skills root.
+        // 宿主侧（桌面 / 测试）与有会话环境的一侧走同一个解析：指针家目录下的
+        // `skills/{org,user}` 两桶，不再回落桶根。
+        let _home = crate::storage::TestPointerHome::set(tempfile::tempdir().unwrap().path());
         let map = build_terminal_child_environment(Some(crate::env::process_io().as_ref()), &[]);
-        let skill_dir = map.get("SKILL_DIR").expect("SKILL_DIR");
-        assert!(!skill_dir.trim().is_empty());
-        let expected = crate::skills::external::pointer_skills_dir()
-            .expect("pointer_skills_dir")
-            .to_string_lossy()
-            .into_owned();
-        assert_eq!(skill_dir, &expected);
-        assert!(
-            map.get("SKILL_USER_DIR").is_none(),
-            "SKILL_USER_DIR only when a user session is bound"
+        let base = crate::skills::external::pointer_skills_dir().expect("pointer_skills_dir");
+        assert_eq!(
+            map.get("SKILL_DIR").expect("SKILL_DIR"),
+            &base.join("org").to_string_lossy().into_owned(),
+            "SKILL_DIR 是 org 桶"
+        );
+        assert_eq!(
+            map.get("SKILL_USER_DIR").expect("SKILL_USER_DIR"),
+            &base.join("user").to_string_lossy().into_owned(),
+            "SKILL_USER_DIR 是 user 桶"
         );
     }
 

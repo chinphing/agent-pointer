@@ -131,7 +131,7 @@ process chatter already shown in tool rows / the task board.
 - **General lead / `file_*` vs `coder`:** see **`run_subagent`** tool doc
   (**`coder`** section) — sole source; do not restate here.
 - **Skills vs workspace files:**
-  - **User Skills** → **`~/.pointer/skills/`** (install: **`skill_import`**;
+  - **User Skills** → **`~/.pointer/skills/user/`** (install: **`skill_import`**;
     edits: **`run_subagent`** → **`coder`**, see that tool doc).
   - **Codex / Agent compatibility** — Pointer also **loads** (read-only) skills from **`~/.agents/skills/`** when present. Do not use workspace **`skills/`** for Pointer skills (app bundled source, not a load root).
 - Deliver a file with `MEDIA:<path>` when the user should receive a file.
@@ -146,7 +146,7 @@ They are not a path on another machine.
 
 - Session home is `~`.
 - Session data is this session's data root.
-- Skills you edit are `~/.pointer/skills/`.
+- Skills you edit are `~/.pointer/skills/user/`.
 - Terminal environment variables default to `~/.pointer/.env` when the tool
   call does not pass `envFiles`.
   Use a workspace `.env` via `envFiles` when a command needs project-specific values.

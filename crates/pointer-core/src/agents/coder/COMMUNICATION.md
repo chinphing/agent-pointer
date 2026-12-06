@@ -188,7 +188,7 @@ Titles should stay task-specific; avoid a generic Recon→Implement→Verify lad
 
 ---
 
-## User Skills (`~/.pointer/skills/`)
+## User Skills (`~/.pointer/skills/user/`)
 
 When **`workspaceRoot`** is a skill directory (typical **coder** sub-agent from **general**):
 use **Scenario: skill_change** — dual-surface Orient / Check / Deliver.

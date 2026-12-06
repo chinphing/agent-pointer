@@ -9,7 +9,7 @@
 | Single module, API may shift | **`Scenario: single_module_fix`** explore **or** parallel local grep |
 | Cross-module / wire / config / shared state | **`Scenario: cross_module_change`** explore |
 | New feature spanning layers | **`Scenario: cross_module_change`** or **`spec_map`** if spec-driven |
-| User Skill under `~/.pointer/skills/` | **`Scenario: skill_change`** (not this playbook) |
+| User Skill under `~/.pointer/skills/user/` | **`Scenario: skill_change`** (not this playbook) |
 
 **Skip explore** only when edit site and readers are already proven with line evidence **and** no high-breadth trigger applies.
 

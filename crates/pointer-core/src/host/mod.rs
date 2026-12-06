@@ -73,11 +73,11 @@ pub fn media_store() -> Result<PathBuf> {
     crate::media::store::conversation_media_root()
 }
 
-/// 技能宿主根：`~/.pointer/skills`（`POINTER_SKILLS_DIR` 可覆盖）。
+/// 用户技能库（宿主侧）：`~/.pointer/skills/user`（`POINTER_SKILLS_DIR` 可覆盖）。
 ///
 /// 语义是「给我一个可用的目录」，所以走 [`crate::skills::external::ensure_pointer_skills_dir`]：
-/// 路径由 `pointer_skills_dir()` 算，目录用宿主 IO 建。这是宿主侧的技能库，
-/// 不是会话内的 `{home}/.pointer/skills`。
+/// 路径由 `pointer_skills_dir()` 算（桶根），目录用宿主 IO 建。这是宿主侧的个人技能库，
+/// 与会话内的 `{home}/.pointer/skills/user` 是同一个桶，只是 `{home}` 不同。
 pub fn skills_root() -> Result<PathBuf> {
     crate::skills::external::ensure_pointer_skills_dir(crate::env::process_io().as_ref())
 }

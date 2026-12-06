@@ -201,10 +201,11 @@ jobs:
 
       # Third-party crates still leave a Windows 8 entry point in the import
       # table, and the Windows 7 loader resolves imports before any of our code
-      # runs. The script rewrites the name in place and fails the build if the
-      # name survives, so a toolchain change cannot ship a broken binary.
-      - name: Strip Windows 8 imports
-        run: python scripts/patch-win7-imports.py "target/$WIN7_TARGET/release/pointer-app.exe"
+      # runs. `scripts/patch-win7-imports.py` rewrites the name in place; both
+      # packaging steps below run it on the binary they are about to bundle, and
+      # assert with `--check` that it survived. There is deliberately no standalone
+      # patch step: `tauri build` relinks the executable whenever TAURI_CONFIG
+      # changes, so a patch applied before the last compile is thrown away.
 
       # The Tauri CLI refuses any target missing from `rustup target list`,
       # and Tier 3 targets are never distributed by rustup. Creating the
@@ -270,8 +271,8 @@ jobs:
           '
 
       # `tauri build` recompiles whenever TAURI_CONFIG changes, so bundling in the
-      # same invocation would relink the executable after the import patch above
-      # and ship an unpatched binary. Compile with the fixed-runtime config, patch
+      # same invocation would relink the executable after the import patch and
+      # ship an unpatched binary. Compile with the fixed-runtime config, patch
       # the freshly linked binary, then bundle without touching the compiler.
       - name: Package offline NSIS installer
         continue-on-error: true
@@ -285,6 +286,8 @@ jobs:
           npx tauri bundle --target "$WIN7_TARGET" --bundles nsis --no-binary-patching \
             --config src-tauri/tauri.personal.conf.json \
             --config src-tauri/tauri.win7-fixed.conf.json
+          # Bundling must not have touched the binary; assert instead of assuming.
+          python scripts/patch-win7-imports.py --check "target/$WIN7_TARGET/release/pointer-app.exe"
           # Stage the installer: the online package below writes the same
           # bundle/nsis directory and must not be uploaded in its place.
           mkdir -p win7-offline
@@ -300,13 +303,21 @@ jobs:
             exit 1
           fi
 
+      # Same three commands as the offline step, without the fixed-runtime config:
+      # bundling in the same `tauri build` invocation would relink the executable
+      # and ship the unpatched binary that fails on Windows 7 at startup.
       - name: Package NSIS installer
         continue-on-error: true
         env:
           CC_x86_64_win7_windows_msvc: cl.exe
           CXX_x86_64_win7_windows_msvc: cl.exe
         run: |
-          npm run tauri:build -- --target "$WIN7_TARGET" --bundles nsis
+          npm run tauri:build -- --target "$WIN7_TARGET" --no-bundle
+          python scripts/patch-win7-imports.py "target/$WIN7_TARGET/release/pointer-app.exe"
+          npx tauri bundle --target "$WIN7_TARGET" --bundles nsis --no-binary-patching \
+            --config src-tauri/tauri.personal.conf.json
+          # Bundling must not have touched the binary; assert instead of assuming.
+          python scripts/patch-win7-imports.py --check "target/$WIN7_TARGET/release/pointer-app.exe"
 
       - name: Upload build log
         if: failure()

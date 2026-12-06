@@ -27,13 +27,21 @@ substitute is never executed — it only has to resolve.
 The script fails loudly if a name it is supposed to remove survives, so a
 toolchain change cannot silently ship a binary that refuses to start.
 
+`--check` is the same scan without the rewrite: it reports every import name
+that should be gone and exits 1 if any is still there. CI runs it after
+bundling, because `tauri build` relinks the executable whenever its config
+changes — a bundling step that recompiles silently undoes the patch, and the
+installer would then fail on Windows 7 at startup.
+
 Usage
 -----
     python3 scripts/patch-win7-imports.py <path-to-exe>
+    python3 scripts/patch-win7-imports.py --check <path-to-exe>
 """
 
 from __future__ import annotations
 
+import os
 import sys
 
 # (missing on Windows 7, Windows 7 replacement exported by the same DLL)
@@ -79,7 +87,33 @@ def patch(path: str) -> int:
     return 0
 
 
+def check(path: str) -> int:
+    """Report Windows 8 imports that are still present. Never writes."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+
+    # Match the NUL-terminated form: the import table stores names that way, and
+    # a bare substring match would flag unrelated longer names.
+    residual = [missing for missing, _ in REPLACEMENTS if missing.encode() + b"\x00" in data]
+    if residual:
+        for missing in residual:
+            print(f"patch-win7-imports: {missing} is still imported by {path}")
+        return 1
+
+    print(f"patch-win7-imports: clean, no Windows 8 imports in {path}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    check_only = "--check" in argv
+    paths = [arg for arg in argv[1:] if arg != "--check"]
+    if len(paths) != 1:
+        raise SystemExit(f"usage: {argv[0]} [--check] <path-to-exe>")
+    path = paths[0]
+    if not os.path.isfile(path):
+        raise SystemExit(f"patch-win7-imports: no such file: {path}")
+    return check(path) if check_only else patch(path)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit(f"usage: {sys.argv[0]} <path-to-exe>")
-    raise SystemExit(patch(sys.argv[1]))
+    raise SystemExit(main(sys.argv))

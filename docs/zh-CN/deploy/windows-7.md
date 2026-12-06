@@ -144,6 +144,8 @@ reg query "HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A
 
 同一个工作流还会出一个 `pointer-win7-client-offline`（见 6.5）。它多一步下载并打包 200MB 的 WebView2 固定版运行时，整体时间更长。
 
+两个包都是「编译 → 打补丁 → 只打包」三段式，打包后再跑一次 `scripts/patch-win7-imports.py --check` 断言补丁还在（见 6.3）。
+
 ### 6.2 构建要点
 
 以下每一项都对应一个实际踩过的坑：
@@ -173,7 +175,19 @@ The procedure entry point EventSetInformation could not be located in advapi32.d
 
 **为什么不在源码里定义这个符号**：试过，`LNK2005` 重复定义。`/FORCE:MULTIPLE` 虽然能链接通过，但导入表里那一项仍然存在，Win7 上照样起不来。
 
-所以采用构建后改写导入名：`scripts/patch-win7-imports.py` 把导入表里的名字就地改成同 DLL 中 Win7 存在的函数。脚本在改写后会**再检查一遍**，名字若仍存在就让构建失败，避免工具链变化后悄悄产出跑不起来的包。
+所以采用构建后改写导入名：`scripts/patch-win7-imports.py` 把导入表里的名字就地改成同 DLL 中 Win7 存在的函数。脚本在改写后会**再检查一遍**，名字若仍存在就让构建失败。
+
+打补丁的**位置**比补丁本身更容易出错。`tauri build` 会在 `TAURI_CONFIG` 变化时重新链接 `pointer-app.exe`，所以「先打补丁，再 `tauri build` 出包」等于白打：exe 被重新生成，导入表退回原样，CI 全绿，装到 Win7 上启动即报入口点找不到。两个包都按「编译 → 打补丁 → 只打包」出：
+
+```bash
+npm run tauri:build -- --target "$WIN7_TARGET" --no-bundle
+python scripts/patch-win7-imports.py "target/$WIN7_TARGET/release/pointer-app.exe"
+npx tauri bundle --target "$WIN7_TARGET" --bundles nsis --no-binary-patching \
+  --config src-tauri/tauri.personal.conf.json
+python scripts/patch-win7-imports.py --check "target/$WIN7_TARGET/release/pointer-app.exe"
+```
+
+`tauri bundle` 只收集资源、生成安装包，不碰编译器，补丁能原样进包。最后一行 `--check` 是只读断言：列出还残留的导入名，有残留就 exit 1，不改文件。它挡的是「打包步骤哪天又开始重新链接 exe」这类静默回归。
 
 ### 6.4 本地构建
 
@@ -278,11 +292,12 @@ $env:TAURI_CONFIG = Get-Content src-tauri\tauri.win7-fixed.conf.json -Raw
 cargo build --release -p pointer-app --features tauri/custom-protocol `
   -Z build-std=std,panic_abort --target x86_64-win7-windows-msvc
 
-# 3. 打补丁，然后只打包、不重新编译
+# 3. 打补丁，然后只打包、不重新编译，最后断言补丁还在
 python scripts/patch-win7-imports.py target\x86_64-win7-windows-msvc\release\pointer-app.exe
 npx tauri bundle --target x86_64-win7-windows-msvc --bundles nsis --no-binary-patching `
   --config src-tauri\tauri.personal.conf.json `
   --config src-tauri\tauri.win7-fixed.conf.json
+python scripts/patch-win7-imports.py --check target\x86_64-win7-windows-msvc\release\pointer-app.exe
 ```
 
 `TAURI_CONFIG` 是编译期的配置合并入口，运行时加载哪个 WebView2 由它决定。`tauri bundle` 只收集资源、生成安装包，不碰编译器，所以第 3 步打上的补丁会原样进包。

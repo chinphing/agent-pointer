@@ -1995,7 +1995,7 @@ mod tests {
         ("session_sandbox.rs", System, "`{app_data}/session-sandboxes`", "沙箱根目录", "", 5),
         ("shell_env.rs", System, "`/etc/shells` + `which`", "探测宿主 shell", "", 3),
         ("skills/org_sync.rs", System, "`{app_data}/org-skills`、`{app_data}/org-plugins`、`{app_data}/user-skills-dist`（共享下发缓存）", "企业包缓存在应用数据目录，所有用户共用，不在任何用户卷内；模块内已无 `std::fs` 直连（处数 0），只剩 `cache_io()` 这一处 `host_env()`，见 `HOST_ENV_CALLERS`。用户树（`{home}/.pointer/skills|plugins/...`）的读写全部走调用方传入的 `&dyn Environment`", "", 0),
-        ("skills/shared_link.rs", UserVolume, "`~/.pointer/skills` 下的共享桶符号链接", "**保留项**：共享桶的符号链接探测与创建；`Environment` 还没有 symlink / read_link / symlink_metadata API（`metadata` / `canonicalize` 会跟出软链，`is_symlink` 恒 false）。建目录 / 改名 / 删除已走 `process_io()`", "保留项：补 symlink API 后再迁剩下的 4 处；补之前只能用宿主调用", 4),
+        ("skills/shared_link.rs", UserVolume, "`~/.pointer/skills` 下的共享桶链接（Unix 符号链接 / Windows 目录联接 junction）", "**保留项**：共享桶的链接探测与创建；`Environment` 还没有 symlink / read_link / symlink_metadata API（`metadata` / `canonicalize` 会跟出链接，`is_symlink` 恒 false）；Windows junction 还要走 `CreateFileW` + `FSCTL_SET_REPARSE_POINT`，摘链接只能 `RemoveDirectoryW`（`remove_dir_all` 会顺着 junction 删掉共享树的真实内容）。建目录 / 改名 / 递归删除已走 `process_io()`", "保留项：补 symlink / reparse point API 后再迁剩下的 6 处；补之前只能用宿主调用", 6),
         ("storage.rs", System, "`{app_data}`（+ 每用户标记 `{app_data}/users/{key}/home/.pointer/legacy_settings_migration.done`、旧版 `~/.pointer`）", "应用数据目录的推导与创建——`host::app_data()` 的实现来源；每用户旧数据迁移标记也落在这里", "", 57),
         ("storage_migration.rs", UserVolume, "`{app_data}/users/{key}/home|data`（源是旧 `{app_data}`）", "**保留项**：一次性布局迁移，跑在部署期（应用启动），那时还没有任何会话；迁移的对象本身就是用户卷", "保留项：没有会话就没有 env；要迁得先给部署期一个显式的 `Bootstrap` 环境（设计 §11.4）", 12),
         ("task_board/persistence/sqlite.rs", System, "`{app_data}/task_boards`", "任务看板库目录", "", 1),
@@ -2004,7 +2004,7 @@ mod tests {
         ("tools/terminal_askpass.rs", System, "`host::temp` 下的口令桥接文件", "口令桥接仍在文件里，用户会话入口已拒绝", "", 1),
         ("ui_locale.rs", System, "宿主界面语言（`defaults`）", "读宿主语言", "", 1),
         ("unix_locale.rs", System, "宿主区域设置（`locale` / `defaults`）", "探测宿主区域设置", "", 2),
-        ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}`（`home` / `data` / `attachments/{conv}` / `memories`）", "**保留项**：用户卷路径的**定义处**——`users_root()` / `home` / `data` 的推导、建目录与跨用户拷贝是挂载表的输入，`env.home_root()` / `data_root()` 也由它给；消费方一律从环境取根，定义本身留在这里", "保留项：定义处不迁；迁的是消费方——本轮媒体尾巴（`media/*`、`webhook_attachment`、`media_generation/save`）与 `user_tree` 已全部改走环境", 41),
+        ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}`（`home` / `data` / `attachments/{conv}` / `memories`）", "**保留项**：用户卷路径的**定义处**——`users_root()` / `home` / `data` 的推导、建目录与跨用户拷贝是挂载表的输入，`env.home_root()` / `data_root()` 也由它给；消费方一律从环境取根，定义本身留在这里", "保留项：定义处不迁；迁的是消费方——本轮媒体尾巴（`media/*`、`webhook_attachment`、`media_generation/save`）与 `user_tree` 已全部改走环境", 40),
         ("workspace_service.rs", UserVolume, "宿主主目录下的工作区根（本地档位的目录选择器：列目录 / 建目录 / 选择校验）", "**保留项**：本地档位的目录选择器浏览的就是宿主文件系统（用户主目录、任意项目目录），会话环境只看得见该用户的 `home` / `data`，答不了「宿主上有哪些目录」；沙箱档位已全程走 `env`。这一层也不许构造整机环境（`session_layers_do_not_open_the_host_environment` 守着），所以本地分支的宿主访问只能留在这里并写明理由", "本地档位要改成 env 回答，前提是选择器只列会话环境可见的根（产品口径变更）；`dirs::home_dir()` 仍只留在 `host::`", 7),
     ];
 

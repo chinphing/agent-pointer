@@ -401,7 +401,7 @@ pub fn ensure_user_layout_at(
             Ok(created) => {
                 if let Err(err) = link_org_skills_bucket(&skills_org) {
                     log::warn!(
-                        "user layout: org skills symlink failed ({err:#}); PathMap overlay will serve shared tree"
+                        "user layout: org skills link failed ({err:#}); PathMap overlay will serve shared tree"
                     );
                     let _ = std::fs::create_dir_all(&skills_org);
                 }
@@ -409,12 +409,12 @@ pub fn ensure_user_layout_at(
             }
             Err(err) => {
                 log::warn!(
-                    "user layout: system skills symlink failed ({err:#}); falling back to copy when possible"
+                    "user layout: system skills link failed ({err:#}); falling back to copy when possible"
                 );
                 let _ = std::fs::create_dir_all(&skills_system);
                 if let Err(org_err) = link_org_skills_bucket(&skills_org) {
                     log::warn!(
-                        "user layout: org skills symlink failed ({org_err:#}); PathMap overlay will serve shared tree"
+                        "user layout: org skills link failed ({org_err:#}); PathMap overlay will serve shared tree"
                     );
                     let _ = std::fs::create_dir_all(&skills_org);
                 }
@@ -513,30 +513,33 @@ fn normalize_rel(rel: &Path) -> Result<PathBuf> {
 
 fn link_system_skills_bucket(bucket: &Path) -> Result<bool> {
     let shared = crate::skills::external::system_skills_dir()?;
-    crate::skills::shared_link::ensure_shared_bucket_symlink(bucket, &shared)
+    crate::skills::shared_link::ensure_shared_bucket_link(bucket, &shared)
 }
 
 fn link_org_skills_bucket(bucket: &Path) -> Result<bool> {
     let shared = crate::skills::external::org_skills_cache_dir()?;
-    crate::skills::shared_link::ensure_shared_bucket_symlink(bucket, &shared)
+    crate::skills::shared_link::ensure_shared_bucket_link(bucket, &shared)
 }
 
 /// Ensure `bucket` is a real directory suitable as a Docker overlay mount point.
-/// Replaces a leftover host→app_data symlink from Local-style layout.
+/// Replaces a leftover host→app_data link (symlink / Windows junction) from Local-style layout.
 fn ensure_real_skill_mount_point(bucket: &Path) -> Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(bucket) {
-        if meta.file_type().is_symlink() {
+        // junction 在 `symlink_metadata` 下也算链接，但摘法不同（Windows 只能
+        // `remove_dir`，`remove_file` 对目录 reparse point 直接失败）——统一交给
+        // `remove_bucket_link`，别在这里自己判断。
+        if crate::skills::shared_link::is_bucket_link(bucket) {
             log::info!(
-                "user layout: replace skills symlink {} with real dir (docker mount point)",
+                "user layout: replace skills link {} with real dir (docker mount point)",
                 bucket.display()
             );
-            std::fs::remove_file(bucket)
-                .with_context(|| format!("remove skills symlink {}", bucket.display()))?;
+            crate::skills::shared_link::remove_bucket_link(bucket)
+                .with_context(|| format!("remove skills link {}", bucket.display()))?;
         } else if meta.is_dir() {
             return Ok(());
         } else {
             anyhow::bail!(
-                "skills mount point exists and is not a directory/symlink: {}",
+                "skills mount point exists and is not a directory/link: {}",
                 bucket.display()
             );
         }

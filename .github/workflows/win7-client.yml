@@ -89,6 +89,29 @@ jobs:
           echo '--- after ---'
           which -a link.exe || true
 
+      # `windows-sys 0.45.0` links the *unversioned* name `windows.lib`
+      # (`#[link(name = "windows")]` in its `src/core/mod.rs`), and the only
+      # crate version that ships that bare file name is `windows_x86_64_msvc`
+      # 0.42.2 — 0.48.5 / 0.52.6 / 0.53.1 ship `windows.<version>.lib` instead.
+      # The chain to it is
+      #   windows-sys 0.45.0 → windows-targets 0.42.2 → windows_x86_64_msvc 0.42.2
+      # and `windows-targets 0.42.2` declares that last edge for the *exact*
+      # triple `x86_64-pc-windows-msvc` (`[target.x86_64-pc-windows-msvc.
+      # dependencies]`), not for a `cfg()` that a custom triple could match.
+      # So cargo never resolves the crate for `$WIN7_TARGET`, and
+      # `cargo fetch --target "$WIN7_TARGET"` (next step) leaves it packed in
+      # the registry cache — the `find` below only sees unpacked `lib`
+      # directories, adds no `-L` for it, and the link fails with
+      # `LNK1181: cannot open input file 'windows.lib'`.
+      # Fetching for the stock msvc triple resolves that edge and unpacks the
+      # crate, so the next step picks its `lib` directory up automatically.
+      - name: Unpack the crate that ships the bare windows.lib
+        run: |
+          cargo fetch --target x86_64-pc-windows-msvc
+          echo '--- windows_x86_64_msvc-0.42.2 lib dir ---'
+          find "$HOME/.cargo/registry/src" -maxdepth 3 -type d \
+            -path '*windows_x86_64_msvc-0.42.2/lib'
+
       # The target triple carries `win7` in the vendor position, so
       # `cfg(target_vendor = "pc")` is false and crates that gate Windows code
       # on the vendor (e.g. `ctor`) emit "not supported on the current target".
@@ -105,11 +128,21 @@ jobs:
           # (`x86_64-pc-windows-msvc`), so it never emits its
           # `rustc-link-search` for the win7 target and the linker then fails
           # with LNK1181: cannot open input file 'windows.0.48.5.lib'.
-          # Add every such lib directory explicitly instead of patching crates.
+          # Add every unpacked lib directory explicitly instead of patching
+          # crates. The bare `windows.lib` only exists in the 0.42.2 crate,
+          # which the previous step unpacks (see the comment there).
           LIB_DIRS=$(find "$HOME/.cargo/registry/src" -maxdepth 3 -type d \
             -path '*windows_*_msvc-*/lib' 2>/dev/null || true)
           echo "--- windows msvc lib dirs ---"
           echo "$LIB_DIRS"
+
+          # Fail here with a clear message instead of at the link step ~40
+          # minutes later: no 0.42.2 directory means the bare `windows.lib` has
+          # no `-L` entry, so the build cannot succeed anyway.
+          if ! echo "$LIB_DIRS" | grep -q 'windows_x86_64_msvc-0.42.2/lib'; then
+            echo "::error::windows_x86_64_msvc-0.42.2/lib is not unpacked; 'windows.lib' would be missing"
+            exit 1
+          fi
 
           mkdir -p .cargo
           {

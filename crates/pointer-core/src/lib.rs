@@ -85,6 +85,7 @@ pub mod json_tool_caller;
 pub mod llm_prompt_dump;
 pub mod llm_token_stats;
 pub mod local_secret;
+pub(crate) mod log_once;
 pub mod logging;
 pub mod media;
 pub mod media_generation;

@@ -148,6 +148,40 @@ describe('WorkspacePanel refresh behavior', () => {
     }
   })
 
+  it('backs off the background Git refresh after a failure and resets after recovery', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    // 挂载时的强制刷新就失败：TTL 应从 1.5s 退到 3s。
+    apiMocks.getWorkspaceGitStatus.mockRejectedValueOnce(new Error('workspace unavailable'))
+    mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+    await settle()
+    apiMocks.getWorkspaceGitStatus.mockClear()
+
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      // 失败后退避到 3s：1.6s 的 focus 不该再发请求（死循环重试就是这么被掐掉的）。
+      vi.advanceTimersByTime(1_600)
+      window.dispatchEvent(new Event('focus'))
+      await settle()
+      expect(apiMocks.getWorkspaceGitStatus).not.toHaveBeenCalled()
+
+      // 过了 3s 才重试；这次成功 → 立刻回到 1.5s 的正常节奏。
+      vi.advanceTimersByTime(1_600)
+      apiMocks.getWorkspaceGitStatus.mockResolvedValue({ changes: [] })
+      window.dispatchEvent(new Event('focus'))
+      await settle()
+      expect(apiMocks.getWorkspaceGitStatus).toHaveBeenCalledTimes(1)
+
+      vi.advanceTimersByTime(1_600)
+      window.dispatchEvent(new Event('focus'))
+      await settle()
+      expect(apiMocks.getWorkspaceGitStatus).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+      warn.mockRestore()
+    }
+  })
+
   it('reloads after conversationId arrives for an already-open workspace root', async () => {
     // Headless sandbox rejects workspace APIs without conversationId; hydration can
     // expose workspaceRoot first. When the id lands, reload must retry with it.

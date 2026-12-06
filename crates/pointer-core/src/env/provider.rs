@@ -236,18 +236,23 @@ impl ProviderConfig {
             accounts,
             platform: crate::deployment_mode::is_platform(),
         };
-        log::info!(
-            "environment: entry={} tier={:?} backend={:?} tier_backends={:?} admin_tier={} sandbox_url={:?} volume={:?} template={:?} platform={} admins={}",
-            entry.as_str(),
-            cfg.tier,
-            cfg.backend,
-            cfg.tier_backends,
-            cfg.admin_tier.as_str(),
-            cfg.sandbox_url,
-            cfg.volume_host_path,
-            cfg.template,
-            cfg.platform,
-            cfg.admins.len()
+        // 这条是按**请求**执行的（`from_env()` 在 workspace_service 里就有多个调用点）：
+        // 只在首次 / 配置真的变了时打 INFO，其余降到 DEBUG，否则会按请求频率刷屏。
+        crate::log_once::log_when_changed(
+            crate::log_once::CHANNEL_ENVIRONMENT,
+            format!(
+                "environment: entry={} tier={:?} backend={:?} tier_backends={:?} admin_tier={} sandbox_url={:?} volume={:?} template={:?} platform={} admins={}",
+                entry.as_str(),
+                cfg.tier,
+                cfg.backend,
+                cfg.tier_backends,
+                cfg.admin_tier.as_str(),
+                cfg.sandbox_url,
+                cfg.volume_host_path,
+                cfg.template,
+                cfg.platform,
+                cfg.admins.len()
+            ),
         );
         Ok(cfg)
     }

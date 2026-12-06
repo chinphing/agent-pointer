@@ -52,12 +52,17 @@ impl SessionEnv {
         if scope.id.trim().is_empty() {
             bail!("会话环境缺少用户范围");
         }
-        log::info!(
-            "session env: scope={} kind={:?} home={} data={}",
-            scope.id,
-            inner.kind(),
-            inner.home_root().display(),
-            inner.data_root().display()
+        // 会话环境按请求重建（每个 workspace 请求都会 bind 一次）：只在首次 / 范围真的
+        // 变了时打 INFO，其余降到 DEBUG，否则会按请求频率刷屏。
+        crate::log_once::log_when_changed(
+            crate::log_once::CHANNEL_SESSION_ENV,
+            format!(
+                "session env: scope={} kind={:?} home={} data={}",
+                scope.id,
+                inner.kind(),
+                inner.home_root().display(),
+                inner.data_root().display()
+            ),
         );
         Ok(Self { inner, scope })
     }

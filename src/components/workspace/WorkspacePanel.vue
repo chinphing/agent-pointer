@@ -36,6 +36,7 @@ import type { GitChange, WorkspaceEntry, WorkspaceFilePreview as WorkspaceFilePr
 import { isTauriRuntime } from '../../lib/runtime'
 import { lastTurnFileChanges } from '../../lib/lastTurnFileChanges'
 import { writeClipboardText } from '../../lib/clipboardText'
+import { nextPollDelayMs } from '../../lib/pollBackoff'
 import { useChatStore } from '../../stores/chat'
 import { useConsoleStore } from '../../stores/console'
 import { useWorkspacePanelStore } from '../../stores/workspacePanel'
@@ -135,6 +136,8 @@ const terminalCount = computed(() =>
 )
 const WIDTH_STORAGE_KEY = 'pointer.workspacePanel.width'
 const CHANGES_REFRESH_TTL_MS = 1_500
+/** 后台刷新失败时的退避上限：1.5s → 3s → 6s → 12s → 24s → 30s。 */
+const CHANGES_REFRESH_MAX_TTL_MS = 30_000
 /** 根目录分批渲染：首屏只渲染前 N 个根节点，滚动接近底部时增量加载，
  *  避免根目录条目多时一次性渲染大量组件卡顿（逐层加载）。 */
 const ROOT_RENDER_INITIAL = 200
@@ -228,6 +231,8 @@ let changesLoadSeq = 0
 let changesRefreshInFlight: Promise<void> | null = null
 let changesRefreshStartedAt = 0
 let changesRefreshQueued = false
+/** 当前生效的后台刷新间隔：成功后立刻回到 1.5s，失败按退避增长。 */
+let changesRefreshTtlMs = CHANGES_REFRESH_TTL_MS
 
 /**
  * Load the file tree.
@@ -248,6 +253,13 @@ const desktopAvailable = computed(() => !!sandboxDesktop.value)
 let desktopPollTimer: ReturnType<typeof setTimeout> | null = null
 const DESKTOP_POLL_MISSING_MS = 3000
 const DESKTOP_POLL_PRESENT_MS = 30_000
+/** 请求失败时的退避上限：3s → 6s → 12s → 24s → 30s。 */
+const DESKTOP_POLL_FAILED_MAX_MS = 30_000
+/**
+ * 当前「还没端点」时的轮询间隔。容器没起来不算失败（仍按 3s 等），只有请求本身
+ * 失败才退避——后端卡住时别继续按固定节奏死循环重试。
+ */
+let desktopPollMissingMs = DESKTOP_POLL_MISSING_MS
 
 function stopDesktopPoll() {
   if (desktopPollTimer != null) {
@@ -259,24 +271,32 @@ function stopDesktopPoll() {
 /** 递归 setTimeout：每次按当前状态重新定间隔（没有 3 秒，有了 30 秒）。 */
 function scheduleDesktopPoll() {
   stopDesktopPoll()
-  const delay = sandboxDesktop.value ? DESKTOP_POLL_PRESENT_MS : DESKTOP_POLL_MISSING_MS
+  const delay = sandboxDesktop.value ? DESKTOP_POLL_PRESENT_MS : desktopPollMissingMs
   desktopPollTimer = setTimeout(async () => {
     desktopPollTimer = null
-    await refreshDesktopAvailability()
+    const ok = await refreshDesktopAvailability()
+    desktopPollMissingMs = nextPollDelayMs(desktopPollMissingMs, ok, {
+      baseMs: DESKTOP_POLL_MISSING_MS,
+      maxMs: DESKTOP_POLL_FAILED_MAX_MS
+    })
     scheduleDesktopPoll()
   }, delay)
 }
 
-async function refreshDesktopAvailability() {
+/** 刷新一次桌面端点。返回 `false` 表示请求失败（不是「容器还没起来」）。 */
+async function refreshDesktopAvailability(): Promise<boolean> {
+  let ok = true
   try {
     sandboxDesktop.value = await getSandboxDesktop(props.workspaceRoot, props.conversationId)
   } catch {
     sandboxDesktop.value = null
+    ok = false
   }
   // 之前停在接管页但容器没了：退回终端，别留一个连不上的黑屏。
   if (!sandboxDesktop.value && activeView.value === 'desktop') {
     activeView.value = 'terminal'
   }
+  return ok
 }
 
 /** 切到接管页；端点还没拿到就先刷新一次。 */
@@ -362,15 +382,18 @@ function onFilesScroll() {
  * Load git status for the Changes tab and the header badge.
  * `silent` keeps the previous badge count visible and avoids flipping the
  * Changes-tab loading UI (used for background refresh while on Files).
+ *
+ * Returns `false` only when the request itself failed (drives the background
+ * backoff); `null` means the result was stale and must not change the cadence.
  */
-async function loadChanges(options?: { silent?: boolean }) {
+async function loadChanges(options?: { silent?: boolean }): Promise<boolean | null> {
   const silent = options?.silent === true
   const seq = ++changesLoadSeq
   const workspaceRoot = props.workspaceRoot
   if (!hasWorkspace.value) {
     changes.value = []
     gitError.value = null
-    return
+    return true
   }
   if (!silent) {
     changes.value = []
@@ -380,12 +403,13 @@ async function loadChanges(options?: { silent?: boolean }) {
   }
   try {
     const result = await getWorkspaceGitStatus(workspaceRoot, props.conversationId)
-    if (seq !== changesLoadSeq || props.workspaceRoot !== workspaceRoot) return
+    if (seq !== changesLoadSeq || props.workspaceRoot !== workspaceRoot) return null
     changes.value = result.changes
     gitError.value = result.error ?? null
     refreshWarning.value = ''
+    return true
   } catch (err) {
-    if (seq !== changesLoadSeq || props.workspaceRoot !== workspaceRoot) return
+    if (seq !== changesLoadSeq || props.workspaceRoot !== workspaceRoot) return null
     const message = err instanceof Error ? err.message : String(err)
     if (silent) {
       console.warn('[WorkspacePanel] background git status failed', message)
@@ -394,6 +418,7 @@ async function loadChanges(options?: { silent?: boolean }) {
       changes.value = []
       error.value = message
     }
+    return false
   } finally {
     if (!silent && seq === changesLoadSeq) loadingChanges.value = false
   }
@@ -407,15 +432,24 @@ function refreshChangesBadge(options?: { force?: boolean }) {
     changesRefreshQueued = changesRefreshQueued || force
     return changesRefreshInFlight
   }
-  if (!force && now - changesRefreshStartedAt < CHANGES_REFRESH_TTL_MS) return Promise.resolve()
+  if (!force && now - changesRefreshStartedAt < changesRefreshTtlMs) return Promise.resolve()
 
   changesRefreshStartedAt = now
-  changesRefreshInFlight = loadChanges({ silent: true }).finally(() => {
-    changesRefreshInFlight = null
-    if (!changesRefreshQueued) return
-    changesRefreshQueued = false
-    void refreshChangesBadge({ force: true })
-  })
+  changesRefreshInFlight = loadChanges({ silent: true })
+    .then((ok) => {
+      // 只有请求真的失败才退避；成功后立刻回到 1.5s，正常刷新节奏不变。
+      if (ok == null) return
+      changesRefreshTtlMs = nextPollDelayMs(changesRefreshTtlMs, ok, {
+        baseMs: CHANGES_REFRESH_TTL_MS,
+        maxMs: CHANGES_REFRESH_MAX_TTL_MS
+      })
+    })
+    .finally(() => {
+      changesRefreshInFlight = null
+      if (!changesRefreshQueued) return
+      changesRefreshQueued = false
+      void refreshChangesBadge({ force: true })
+    })
   return changesRefreshInFlight
 }
 
@@ -1127,6 +1161,9 @@ function resetWorkspaceSurface(nextRoot: string, nextConversationId: string) {
   activeView.value = 'files'
   closeTreeSearch()
   closeContextMenu()
+  // 换工作区 = 换后端状态：退避清零，新工作区仍按正常节奏刷新。
+  changesRefreshTtlMs = CHANGES_REFRESH_TTL_MS
+  desktopPollMissingMs = DESKTOP_POLL_MISSING_MS
   // Invalidate in-flight loads from the previous workspace.
   rootLoadSeq++
   changesLoadSeq++

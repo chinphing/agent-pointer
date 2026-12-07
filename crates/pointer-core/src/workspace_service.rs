@@ -56,7 +56,10 @@ pub fn policy_for_user(session_user_id: &str) -> Result<WorkspacePolicy> {
 
 fn local_workspace_policy() -> WorkspacePolicy {
     let mut roots = Vec::new();
-    if let Some(home) = dirs::home_dir() {
+    // 可选根必须与 local 档位的 home 根**同源**：`user_data_paths` 的 local 分支给的
+    // 就是 [`crate::storage::host_home_dir`]。`dirs::home_dir()` 不认 `POINTER_HOME`
+    // 覆盖，会让设置页能选到一棵树、真正落盘却落到另一棵。
+    if let Ok(home) = crate::storage::host_home_dir() {
         roots.push(home.display().to_string());
     }
     WorkspacePolicy {
@@ -468,9 +471,36 @@ mod tests {
         assert!(policy.reserved_names.contains(&"attachments".into()));
     }
 
+    /// 守卫：local 档位的可选根必须与 `storage::host_home_dir()` **同源**。
+    ///
+    /// `dirs::home_dir()` 不认 `POINTER_HOME` 覆盖：设置页能选到一棵树，真正落盘的
+    /// 却是另一棵（local 档位的 home 根由 `host_home_dir()` 给）。
     #[test]
-    fn join_paths_keep_posix_style() {
+    fn local_policy_root_is_the_host_home() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(tmp.path().to_path_buf());
+        let host_home = tmp.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(host_home.join(".pointer"));
+
+        let policy = local_workspace_policy();
         assert_eq!(
+            policy.selectable_roots,
+            vec![host_home.display().to_string()],
+            "local 可选根必须跟着 POINTER_HOME 走（与 host_home_dir 同源）"
+        );
+        assert_eq!(
+            policy.selectable_roots,
+            vec![crate::storage::host_home_dir()
+                .unwrap()
+                .display()
+                .to_string()]
+        );
+        crate::storage::clear_test_app_data_dir();
+    }
+
+    #[test]
+    fn join_paths_keep_posix_style() {        assert_eq!(
             join_display_path("/data/workspaces", "demo"),
             "/data/workspaces/demo"
         );

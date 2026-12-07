@@ -1393,6 +1393,43 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// 守卫（local 档位）：媒体卷的根就是宿主那两棵树，不建 `users/<uid>`。
+    ///
+    /// 这条锁住 [`user_volume_env`]：它一旦自己拼 `users_root()`，读回与写进就会
+    /// 判到两棵不同的树上（local 档位没有 per-user 树）。
+    #[test]
+    fn local_tier_media_volume_roots_are_the_host_roots() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let data = tempfile::tempdir().expect("app data");
+        crate::storage::set_test_app_data_dir(data.path().to_path_buf());
+        let _home =
+            crate::storage::TestPointerHome::set(data.path().join("host-home").join(".pointer"));
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Local);
+
+        let env = user_volume_env("portal:fanwei1", "conv-1").expect("volume env");
+        let app_data = crate::storage::app_data_dir().unwrap();
+        // 环境里的根会 canonicalize（macOS 的 /var → /private/var），比较前统一。
+        assert_eq!(
+            env.home_root().canonicalize().unwrap(),
+            crate::storage::host_home_dir()
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            "local 档位的媒体卷 home 就是宿主家目录"
+        );
+        assert_eq!(
+            env.data_root().canonicalize().unwrap(),
+            app_data.canonicalize().unwrap(),
+            "local 档位的媒体卷 data 就是宿主 app data"
+        );
+        assert!(!app_data.join("users").exists(), "local 档位不建 users/");
+        // 另一个账号看到的是同一份卷。
+        let other = user_volume_env("portal:fanwei2", "conv-2").expect("volume env");
+        assert_eq!(other.home_root(), env.home_root());
+        assert_eq!(other.data_root(), env.data_root());
+        crate::storage::clear_test_app_data_dir();
+    }
+
     #[test]
     fn short_id_parser_rejects_non_attachment_names() {
         assert!(

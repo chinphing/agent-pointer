@@ -2286,7 +2286,7 @@ mod tests {
         ("ui_locale.rs", System, "宿主界面语言（`defaults`）", "读宿主语言", "", 1),
         ("unix_locale.rs", System, "宿主区域设置（`locale` / `defaults`）", "探测宿主区域设置", "", 2),
         ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}`（`home` / `data` / `attachments/{conv}` / `memories`）", "**保留项**：用户卷路径的**定义处**——`users_root()` / `home` / `data` 的推导、建目录与跨用户拷贝是挂载表的输入，`env.home_root()` / `data_root()` 也由它给；消费方一律从环境取根，定义本身留在这里", "保留项：定义处不迁；迁的是消费方——本轮媒体尾巴（`media/*`、`webhook_attachment`、`media_generation/save`）与 `user_tree` 已全部改走环境（40）；main 的 `install_sources` 要区分「env 配了但目录不存在」（配错，WARN）与「一个都没找到」（正常，降级），目录存在与否只有宿主知道，再 +1 = 41；共享桶链接的摘除已交给 `skills/shared_link::remove_bucket_link`（junction 感知），本文件不再按平台分支；local 档位共用宿主目录（`host_layout` 读 `host_home_dir` / `app_data_dir`）与 `known_users` 补 local 操作者，再 +2 = 43；宿主布局复用启动建好的三桶时用 `symlink_metadata` 判「已存在」（断链也算，避免重指），再 +2 = 45", 45),
-        ("workspace_service.rs", UserVolume, "宿主主目录下的工作区根（本地档位的目录选择器：列目录 / 建目录 / 选择校验）", "**保留项**：本地档位的目录选择器浏览的就是宿主文件系统（用户主目录、任意项目目录），会话环境只看得见该用户的 `home` / `data`，答不了「宿主上有哪些目录」；沙箱档位已全程走 `env`。这一层也不许构造整机环境（`session_layers_do_not_open_the_host_environment` 守着），所以本地分支的宿主访问只能留在这里并写明理由", "本地档位要改成 env 回答，前提是选择器只列会话环境可见的根（产品口径变更）；`dirs::home_dir()` 仍只留在 `host::`", 7),
+        ("workspace_service.rs", UserVolume, "宿主主目录下的工作区根（本地档位的目录选择器：列目录 / 建目录 / 选择校验）", "**保留项**：本地档位的目录选择器浏览的就是宿主文件系统（用户主目录、任意项目目录），会话环境只看得见该用户的 `home` / `data`，答不了「宿主上有哪些目录」；沙箱档位已全程走 `env`。这一层也不许构造整机环境（`session_layers_do_not_open_the_host_environment` 守着），所以本地分支的宿主访问只能留在这里并写明理由", "本地档位要改成 env 回答，前提是选择器只列会话环境可见的根（产品口径变更）；可选根已改走具名资源 `storage::host_home_dir()`（`dirs::home_dir()` 不再出现在本文件），宿主直连 7 → 6", 6),
     ];
 
     /// 递归收集 `src/` 里的宿主直连，跳过环境实现、具名资源定义与测试代码。
@@ -2756,7 +2756,7 @@ mod tests {
         // 同一文件的 `data:...` 与 guest 绝对路径算出同一把锁）、`chat_service/session_inner.rs`、
         // `tools/terminal.rs`，23 → 14。
         // 留两条明确保留项：`tools/file/path.rs`（`~` 与宿主标准目录是宿主概念）13 → 8、
-        // `workspace_service.rs`（本地档位目录选择器浏览宿主文件系统，且该模块不许构造整机环境）7。
+        // `workspace_service.rs`（本地档位目录选择器浏览宿主文件系统，且该模块不许构造整机环境）6。
         //
         // 阶段 3 步 7（收尾）：媒体尾巴与用户树迁完删行——`media/store.rs`（用户卷编码的
         // 读路径改成拿 `user_volume_env` 的 `home_root()` / `data_root()`，宿主口径的

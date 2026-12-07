@@ -1284,4 +1284,185 @@ mod tests {
             "standalone 的本地操作者必须出现在已知用户里: {users:?}"
         );
     }
+
+    /// 守卫（local 档位）：**所有**对外路径入口都落在宿主 home 或 `{app_data}` 下，
+    /// 且不建 `users/`；同一台机器上的多个账号看到同一套目录。
+    #[test]
+    fn local_tier_path_entries_never_leave_the_host_roots() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let _home = crate::storage::TestPointerHome::set(
+            temp.path().join("host-home").join(".pointer"),
+        );
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Local);
+
+        let app_data = crate::storage::app_data_dir().unwrap();
+        let host_home = crate::storage::host_home_dir().unwrap();
+        let users = app_data.join("users");
+
+        let uid = "portal:fanwei1";
+        let other = "portal:fanwei2";
+        let layout = ensure_user_layout(uid, "conv-1", SkillBucketMode::Symlink).unwrap();
+        let entries: Vec<(&str, PathBuf)> = vec![
+            ("user_home_host_root", user_home_host_root(uid, "conv-1").unwrap()),
+            ("user_data_host_root", user_data_host_root(uid, "conv-1").unwrap()),
+            (
+                "default_workspace_host_path",
+                default_workspace_host_path(uid, "conv-1").unwrap(),
+            ),
+            ("memories_host_dir", memories_host_dir(uid, "conv-1").unwrap()),
+            ("ensure_user_layout.home", layout.home.clone()),
+            ("ensure_user_layout.data", layout.data.clone()),
+            (
+                "skills/user",
+                layout.home.join(".pointer").join("skills").join("user"),
+            ),
+            ("host::user_home", crate::host::user_home(uid).unwrap()),
+            ("media/chat", media_chat_host_dir(uid, "conv-1").unwrap()),
+        ];
+        for (name, path) in &entries {
+            assert!(
+                path.starts_with(&host_home) || path.starts_with(&app_data),
+                "{name} 落在宿主 home / app_data 之外: {}",
+                path.display()
+            );
+            assert!(
+                !path.starts_with(&users),
+                "{name} 不该落在 users/ 下: {}",
+                path.display()
+            );
+        }
+        assert!(!users.exists(), "local 档位不建 users/");
+        assert_eq!(
+            default_workspace_host_path(uid, "conv-1").unwrap(),
+            app_data.join("workspaces").join("default"),
+            "默认项目就是宿主 data 下的 workspaces/default"
+        );
+
+        // 第二个账号看到的是同一套目录（local 档位不做多账号隔离）。
+        for (name, path) in [
+            (
+                "user_home_host_root",
+                user_home_host_root(other, "conv-9").unwrap(),
+            ),
+            (
+                "user_data_host_root",
+                user_data_host_root(other, "conv-9").unwrap(),
+            ),
+            (
+                "default_workspace_host_path",
+                default_workspace_host_path(other, "conv-9").unwrap(),
+            ),
+        ] {
+            let first = entries
+                .iter()
+                .find(|(entry, _)| *entry == name)
+                .unwrap_or_else(|| panic!("{name} 不在入口清单里"));
+            assert_eq!(&path, &first.1, "{name} 必须多账号共用: {}", path.display());
+        }
+        assert!(!users.exists(), "local 档位不建 users/");
+    }
+
+    /// 守卫（local 档位）：匿名会话没有身份，仍按会话隔离，不与登录用户共用。
+    #[test]
+    fn anonymous_sessions_stay_isolated_in_local_tier() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let _home = crate::storage::TestPointerHome::set(
+            temp.path().join("host-home").join(".pointer"),
+        );
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Local);
+
+        let users = crate::storage::app_data_dir().unwrap().join("users");
+        for (name, a, b) in [
+            (
+                "user_home_host_root",
+                user_home_host_root("", "conv-a").unwrap(),
+                user_home_host_root("", "conv-b").unwrap(),
+            ),
+            (
+                "default_workspace_host_path",
+                default_workspace_host_path("", "conv-a").unwrap(),
+                default_workspace_host_path("", "conv-b").unwrap(),
+            ),
+            (
+                "memories_host_dir",
+                memories_host_dir("", "conv-a").unwrap(),
+                memories_host_dir("", "conv-b").unwrap(),
+            ),
+        ] {
+            assert_ne!(
+                a,
+                b,
+                "{name}: 匿名会话仍按会话隔离 ({} vs {})",
+                a.display(),
+                b.display()
+            );
+            assert!(
+                a.starts_with(&users) && b.starts_with(&users),
+                "{name} 必须留在 users/anon 下: {} / {}",
+                a.display(),
+                b.display()
+            );
+        }
+        assert_ne!(
+            user_home_host_root("", "conv-a").unwrap(),
+            crate::storage::host_home_dir().unwrap(),
+            "匿名会话不与登录用户共用宿主 home"
+        );
+    }
+
+    /// 守卫（容器档位）：同一批入口仍落在 `users/<user_key>/...`，按用户隔离。
+    #[test]
+    fn container_tier_path_entries_stay_per_user() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let _home = crate::storage::TestPointerHome::set(
+            temp.path().join("host-home").join(".pointer"),
+        );
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+
+        let app_data = crate::storage::app_data_dir().unwrap();
+        let uid = "portal:fanwei1";
+        let other = "portal:fanwei2";
+        let layout = ensure_user_layout(uid, "conv-1", SkillBucketMode::MountPoint).unwrap();
+        let tree = app_data.join("users").join(user_key(uid));
+        let entries: Vec<(&str, PathBuf)> = vec![
+            ("user_home_host_root", user_home_host_root(uid, "conv-1").unwrap()),
+            ("user_data_host_root", user_data_host_root(uid, "conv-1").unwrap()),
+            (
+                "default_workspace_host_path",
+                default_workspace_host_path(uid, "conv-1").unwrap(),
+            ),
+            ("memories_host_dir", memories_host_dir(uid, "conv-1").unwrap()),
+            ("ensure_user_layout.home", layout.home.clone()),
+            ("ensure_user_layout.data", layout.data.clone()),
+            (
+                "skills/user",
+                layout.home.join(".pointer").join("skills").join("user"),
+            ),
+            ("host::user_home", crate::host::user_home(uid).unwrap()),
+            ("media/chat", media_chat_host_dir(uid, "conv-1").unwrap()),
+        ];
+        for (name, path) in &entries {
+            assert!(
+                path.starts_with(&tree),
+                "{name} 必须落在 users/<user_key> 下: {}",
+                path.display()
+            );
+        }
+        assert_ne!(
+            user_home_host_root(other, "conv-1").unwrap(),
+            entries[0].1,
+            "容器档位按用户隔离"
+        );
+        assert_ne!(
+            default_workspace_host_path(other, "conv-1").unwrap(),
+            entries[2].1,
+            "容器档位按用户隔离"
+        );
+    }
 }

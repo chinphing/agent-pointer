@@ -286,10 +286,10 @@ describe('UserMessageBubble attachment actions', () => {
     )
     await flush()
     const row = fileHost.querySelector('.attachment-compact-row') as HTMLElement
-    // 文件胶囊固定 240 宽，同一条消息里的右边缘才对齐。
+    // 文件胶囊固定 280 宽，同一条消息里的右边缘才对齐。
     const rowTokens = row.className.split(/\s+/)
-    expect(rowTokens).toContain('w-[240px]')
-    expect(rowTokens).not.toContain('min-w-[240px]')
+    expect(rowTokens).toContain('w-[280px]')
+    expect(rowTokens).not.toContain('min-w-[280px]')
     expect(row.className).toContain('min-h-[38px]')
     const fileRoot = row.querySelector('.attachment-actions-root') as HTMLElement
     expect(fileRoot.dataset.variant).toBe('inline')
@@ -310,9 +310,9 @@ describe('UserMessageBubble attachment actions', () => {
 
     const row = audioHost.querySelector('.attachment-compact-row') as HTMLElement
     const rowTokens = row.className.split(/\s+/)
-    // 播放器 220–280 自己撑开，固定 240 会把播放器挤掉。
-    expect(rowTokens).toContain('min-w-[240px]')
-    expect(rowTokens).not.toContain('w-[240px]')
+    // 播放器 220–280 自己撑开，固定 280 会把播放器挤掉。
+    expect(rowTokens).toContain('min-w-[280px]')
+    expect(rowTokens).not.toContain('w-[280px]')
   })
 })
 

@@ -190,17 +190,17 @@ describe('ChatMessageMediaGallery attachment actions', () => {
       ])
       await flush()
 
-      // 紧凑行：内容 + 右侧动作，统一 240×38 给按钮留位置。
+      // 紧凑行：内容 + 右侧动作，统一 280×38 给按钮留位置。
       const row = host.querySelector('.attachment-compact-row') as HTMLElement
       expect(row).not.toBeNull()
       const rowTokens = row.className.split(/\s+/)
-      // 文件胶囊固定 240 宽（右边缘对齐）；音频行按播放器自己撑开，不参与对齐。
+      // 文件胶囊固定 280 宽（右边缘对齐）；音频行按播放器自己撑开，不参与对齐。
       if (kind === 'audio') {
-        expect(rowTokens).toContain('min-w-[240px]')
-        expect(rowTokens).not.toContain('w-[240px]')
+        expect(rowTokens).toContain('min-w-[280px]')
+        expect(rowTokens).not.toContain('w-[280px]')
       } else {
-        expect(rowTokens).toContain('w-[240px]')
-        expect(rowTokens).not.toContain('min-w-[240px]')
+        expect(rowTokens).toContain('w-[280px]')
+        expect(rowTokens).not.toContain('min-w-[280px]')
       }
       expect(row.className).toContain('min-h-[38px]')
 
@@ -237,7 +237,7 @@ describe('ChatMessageMediaGallery attachment actions', () => {
       (el.textContent ?? '').includes('很长的报表文件名')
     ) as HTMLElement
     expect(name.className).toContain('truncate')
-    // 宽度由 240 的容器约束，文件名不再写死 max-w，否则和容器打架。
+    // 宽度由 280 的容器约束，文件名不再写死 max-w，否则和容器打架。
     expect(name.className).not.toContain('max-w-[200px]')
   })
 
@@ -264,9 +264,9 @@ describe('ChatMessageMediaGallery attachment actions', () => {
     expect(rows).toHaveLength(2)
     // 长文件名不再把行撑宽：两行宽度类名完全一致。
     const widthTokens = rows.map(row =>
-      row.className.split(/\s+/).filter(token => token === 'w-[240px]' || token === 'min-w-[240px]')
+      row.className.split(/\s+/).filter(token => token === 'w-[280px]' || token === 'min-w-[280px]')
     )
-    expect(widthTokens[0]).toEqual(['w-[240px]'])
+    expect(widthTokens[0]).toEqual(['w-[280px]'])
     expect(widthTokens[1]).toEqual(widthTokens[0])
   })
 

@@ -76,12 +76,12 @@ function layoutOf(att: RenderableAttachment): AttachmentLayout {
 }
 
 /**
- * 文件胶囊 / 网页端下载胶囊固定 240px：同一条消息里的胶囊右边缘才对得齐，
+ * 文件胶囊 / 网页端下载胶囊固定 280px：同一条消息里的胶囊右边缘才对得齐，
  * 长文件名在胶囊内部省略而不是把整行撑宽。
  * 音频行按播放器（220–280）自己撑开，保留 min-w 不参与对齐。
  */
 function compactRowWidthClass(att: RenderableAttachment): string {
-  return !showsWebDownloadOnly(att) && att.kind === 'audio' ? 'min-w-[240px]' : 'w-[240px]'
+  return !showsWebDownloadOnly(att) && att.kind === 'audio' ? 'min-w-[280px]' : 'w-[280px]'
 }
 </script>
 
@@ -110,7 +110,7 @@ function compactRowWidthClass(att: RenderableAttachment): string {
           />
           <ChatAttachmentActions :att="att" :actions="actionsFor(att)" />
         </template>
-        <!-- 紧凑行（下载胶囊 / 音频 / 文件胶囊）：内容 + 右侧行内动作，文件类固定 240×38。 -->
+        <!-- 紧凑行（下载胶囊 / 音频 / 文件胶囊）：内容 + 右侧行内动作，文件类固定 280×38。 -->
         <div
           v-else
           class="attachment-compact-row flex items-center gap-2 min-h-[38px]"

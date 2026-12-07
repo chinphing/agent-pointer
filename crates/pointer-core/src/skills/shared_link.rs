@@ -278,21 +278,37 @@ mod win_link {
 
     /// 把 `link`（必须是空目录）变成指向 `target` 的 junction。
     pub(super) fn create_junction(link: &Path, target: &Path) -> Result<()> {
+        // 现场排查用：Win7 上这一段曾经把进程 AV 掉，日志要能停在具体一步。
+        log::info!(
+            "skills link: create junction {} -> {}",
+            link.display(),
+            target.display()
+        );
         let target_units = local_absolute(target)?;
+        log::info!(
+            "skills link: junction target resolved for {}",
+            link.display()
+        );
         crate::env::process_io()
             .create_dir_all(link)
             .map_err(|err| anyhow!("create junction mount point {}: {err:#}", link.display()))?;
         if let Err(err) = set_mount_point(link, &target_units) {
             // 失败时把刚建的空目录清掉，让调用方还能继续试符号链接。
+            log::warn!(
+                "skills link: junction mount point failed on {} ({err:#})",
+                link.display()
+            );
             let _ = super::remove_bucket_link(link);
             return Err(err);
         }
+        log::info!("skills link: junction created {}", link.display());
         Ok(())
     }
 
     fn set_mount_point(link: &Path, target_units: &[u16]) -> Result<()> {
         let buffer = mount_point_buffer(target_units);
         let link_wide = wide_z(link);
+        log::info!("skills link: CreateFileW(begin) {}", link.display());
         let handle = unsafe {
             CreateFileW(
                 PCWSTR(link_wide.as_ptr()),
@@ -305,7 +321,12 @@ mod win_link {
             )
         }
         .map_err(|err| anyhow!("open {} for junction: {err}", link.display()))?;
+        log::info!("skills link: CreateFileW(ok) {}", link.display());
         let _guard = HandleGuard(handle);
+        log::info!(
+            "skills link: DeviceIoControl(FSCTL_SET_REPARSE_POINT, begin) {}",
+            link.display()
+        );
         unsafe {
             DeviceIoControl(
                 handle,
@@ -319,6 +340,10 @@ mod win_link {
             )
         }
         .map_err(|err| anyhow!("set junction reparse point on {}: {err}", link.display()))?;
+        log::info!(
+            "skills link: DeviceIoControl(FSCTL_SET_REPARSE_POINT, ok) {}",
+            link.display()
+        );
         Ok(())
     }
 

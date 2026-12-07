@@ -460,6 +460,8 @@ impl Environment for LocalEnv {
     }
 
     fn pty_open(&self, spec: crate::env::PtySpec) -> Result<Box<dyn crate::env::PtyHandle>> {
+        // Win7 没有 ConPTY：不拦这一下，openpty 会 AV 掉进程（控制台面板必现）。
+        crate::env::pty_support::ensure_pty_supported()?;
         use portable_pty::{native_pty_system, CommandBuilder, PtySize};
         let (argv, cwd) = self.prepare_process(&spec.argv, spec.cwd.as_deref())?;
         let mut spec = spec;

@@ -30,6 +30,8 @@ pub mod mounts;
 pub mod pathmap;
 pub mod process;
 pub mod provider;
+/// 交互式终端（PTY）能力探测：Windows < 10 1809 没有 ConPTY，开终端前必须先问。
+pub mod pty_support;
 pub mod remote;
 pub mod sandbox_registry;
 pub(crate) mod sandbox_last_used;

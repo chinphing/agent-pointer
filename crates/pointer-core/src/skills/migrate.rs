@@ -52,6 +52,11 @@ fn migrate_flat_skills_into_buckets_in(
         return Ok(());
     }
     let base = pointer_skills_dir()?;
+    // 现场排查用：迁移紧跟在建桶之后，崩在两者之间时日志要能区分。
+    log::info!(
+        "skills migrate: scanning {} for flat skill dirs",
+        base.display()
+    );
 
     migrate_usage_json(io, &base);
 
@@ -88,6 +93,7 @@ fn migrate_flat_skills_into_buckets_in(
             log::warn!("skills migrate: {id} failed ({err:#})");
         }
     }
+    log::info!("skills migrate: done");
     Ok(())
 }
 

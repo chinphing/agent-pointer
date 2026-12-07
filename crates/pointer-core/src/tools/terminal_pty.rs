@@ -358,6 +358,9 @@ pub fn try_spawn_terminal_pty(
     TerminalInputSink,
     mpsc::Receiver<String>,
 )> {
+    // Win7 / Server 2012 没有 ConPTY：portable-pty 动态解析拿到空指针，
+    // openpty 会直接把进程 AV 掉。先问一句，明确拒绝。
+    crate::env::pty_support::ensure_pty_supported()?;
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {

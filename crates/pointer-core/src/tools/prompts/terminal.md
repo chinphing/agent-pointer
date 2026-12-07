@@ -74,7 +74,7 @@ Every call passes **`action`** — a short clause naming what the command is for
 
 **Windows**
 
-- Omit a prefix — host runs **PowerShell** with UTF-8 setup.
+- Omit a prefix — the session shell runs **PowerShell** with UTF-8 setup.
 - Prefer PowerShell over Command Prompt; non-ASCII output often garbles under
   `cmd`.
 - Use `cmd /c` only when the user asks or the command needs CMD-only syntax
@@ -82,7 +82,7 @@ Every call passes **`action`** — a short clause naming what the command is for
 
 **macOS / Linux**
 
-- Host runs **`sh -lc`**.
+- The session shell runs **`sh -lc`**.
 
 #### Safety
 

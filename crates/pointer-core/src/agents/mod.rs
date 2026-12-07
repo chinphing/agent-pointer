@@ -172,6 +172,8 @@ const BUILTIN_AGENT_BUNDLES: &[BuiltinAgentBundle] = &[
     },
 ];
 
+/// benchmark only — bakes the **host** OS. Production must use
+/// `push_computer_os_to_cacheable` (per-session execution environment).
 fn computer_os_prompt_md_for_platform() -> &'static str {
     computer_os_prompt_md_for_os(crate::env::host_os_label())
 }
@@ -234,12 +236,16 @@ pub fn computer_agent_body() -> String {
         .unwrap_or_default()
 }
 
+/// benchmark only — bakes the host OS; production must use
+/// `push_computer_os_to_cacheable`.
+///
 /// The computer agent's role prompt, assembled exactly the way production does.
 ///
 /// Benchmarks used to hand-build this by pushing `COMMUNICATION_PUBLIC`, then
 /// `AGENT.md`, then `COMMUNICATION.md` into a `Vec<String>`. When the production
 /// order changed to identity → shared rules → procedures, the harness kept the
 /// old one, so the benchmark was measuring a prompt no user ever ran.
+#[doc(hidden)]
 pub fn computer_agent_role_prompt() -> String {
     compose_system_prompt(
         &computer_agent_body(),
@@ -248,12 +254,16 @@ pub fn computer_agent_role_prompt() -> String {
     )
 }
 
+/// benchmark only — bakes the host OS; production must use
+/// `push_computer_os_to_cacheable`.
+///
 /// The computer agent's full `system_prompts[0]`, `Active agent:` header included.
 ///
 /// Production builds that slot with `agent_prompt()`, which prepends the identity
 /// block (`id` / `name` / `role` / `profile` / `description`) to the role prompt.
 /// A benchmark that assembles the role prompt alone measures a prompt the model
 /// never sees.
+#[doc(hidden)]
 pub fn computer_agent_system_prompt() -> String {
     let raw = include_str!("computer/AGENT.md");
     let comm = computer_communication();

@@ -193,8 +193,9 @@ impl EnvdEnv {
 
     /// guest 的 OS 标签：Docker 镜像固定给常量，其余探测一次后缓存。
     ///
-    /// 探测失败（envd 还没起好 / `uname` 不在）回落宿主标签——提示词宁可退回
-    /// 现状，也不给模型一个猜出来的平台。
+    /// 探测失败（envd 还没起好 / `uname` 不在）按 **Linux** 处理，**不回落宿主**：
+    /// envd 数据面只接 Linux 形态的沙箱，宿主 OS 与 guest 无关。回落宿主会让
+    /// macOS 宿主上的远端 Linux 沙箱拿到 `- OS: macOS` 和 macOS 的 computer 提示。
     pub(crate) fn guest_os(&self) -> &str {
         self.guest_os.get_or_init(|| match self.guest_os_hint {
             Some(label) => label.to_string(),
@@ -204,10 +205,16 @@ impl EnvdEnv {
 
     fn probe_guest_os(&self) -> String {
         let argv = vec!["uname".to_string(), "-s".to_string()];
-        match self.exec(&argv, ExecOptions::default()) {
-            Ok(out) if out.success() => super::normalize_os_name(out.stdout_str().trim()),
-            _ => super::host_os_label().to_string(),
-        }
+        let failure = match self.exec(&argv, ExecOptions::default()) {
+            Ok(out) if out.success() => return super::normalize_os_name(out.stdout_str().trim()),
+            Ok(out) => format!("uname exited {}", out.status),
+            Err(err) => format!("{err:#}"),
+        };
+        // envd 远端沙箱只有 Linux 形态：探测失败按 Linux 处理。猜错的方向也得是
+        // 安全的那个——给 Linux guest 一份 Linux 说明，最坏是命令细节不精确；
+        // 给 Linux guest 一份宿主（如 macOS）说明，会让模型用错 shell / 快捷键。
+        log::warn!("envd guest OS probe failed ({failure}); assuming Linux");
+        "Linux".to_string()
     }
 
     pub(crate) fn prepare_dirs(&self) -> Result<()> {
@@ -1671,6 +1678,31 @@ fn unique_suffix() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 回归：探测 guest OS 失败必须兜底成 **Linux**，不能回落宿主。
+    ///
+    /// 场景是 macOS 宿主 + 远端 Linux 沙箱：`uname` 探测失败（envd 未就绪 / 网络
+    /// 抖动）时旧实现报宿主 `macOS`，环境段写 `- OS: macOS`、computer 加载 macOS
+    /// 的窗口 / 快捷键提示，实际却是 Linux 容器。stub 的 envd 端口不可连，
+    /// 走的正是探测失败那条路。
+    #[test]
+    fn guest_os_probe_failure_falls_back_to_linux() {
+        let env = EnvdEnv::stub_for_tests(EnvdEnvSpec {
+            envd_url: "http://127.0.0.1:9".into(),
+            workspace_root: PathBuf::from("/data/workspaces"),
+            skills_root: PathBuf::from("/home/pointer/.pointer/skills"),
+            home_root: PathBuf::from("/home/pointer"),
+            data_root: PathBuf::from("/data"),
+            path_map: PathMap::new(Vec::new()),
+            kind: EnvKind::Headless,
+            capabilities: Capabilities::headless(),
+            enforce_guest_map: false,
+            // 远端镜像不固定：强制走探测，而不是拿常量短路。
+            guest_os_hint: None,
+            default_env: BTreeMap::new(),
+        });
+        assert_eq!(env.guest_os(), "Linux");
+    }
 
     /// 回归：`find` 必须以 walk 根为起点（`.` + cwd），隐藏过滤才会相对 walk 根判定。
     ///

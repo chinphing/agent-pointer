@@ -7,6 +7,7 @@ pub mod builtin;
 pub mod curator;
 pub mod external;
 pub mod external_probe;
+pub mod migrate;
 pub mod org_sync;
 pub mod provenance;
 pub mod runtime_dirs;

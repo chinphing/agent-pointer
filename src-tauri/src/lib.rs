@@ -372,6 +372,11 @@ pub fn run() {
             if let Err(err) = pointer_core::skills::external::ensure_host_skill_buckets() {
                 log::warn!("ensure host skill buckets failed: {err:#}");
             }
+            // 升级后的一次性迁移：扁平 `{pointer_home}/skills/<id>` 搬进三桶（幂等）。
+            // 必须在建桶之后：`org` / `system` 软链此时才在，落点才对。
+            if let Err(err) = pointer_core::skills::migrate::migrate_flat_skills_into_buckets() {
+                log::warn!("skills migrate failed: {err:#}");
+            }
             // 桌面端入口：显式声明本进程的操作者。standalone 单用户部署下
             // 所有用户级设置都属于本地操作者（`"local"`）；库内部不再自行回落，
             // 这里就是唯一赋值点。managed 桌面端未登录时无归属，按默认值启动。

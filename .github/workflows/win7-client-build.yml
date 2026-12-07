@@ -18,7 +18,8 @@
 # （community / official），只有编译期注入不同。步骤复制两份迟早漂移，
 # 所以这里只保留一份，由调用方用 `edition` 选口味：
 #   · `win7-client.yml`      手工入口 / push `feat/win7-build`，默认 community
-#   · `release-win7-chrome63.yml`  tag `win7-v*.*.*`，两个口味各调一次并行跑
+#   · `release-win7-chrome63.yml`  tag `win7-v*.*.*`，两个口味各调一次并行跑，
+#     并各自把两个安装包发到 GitHub Release（`publish: true`）
 #
 # 口味差异只在 job 级 env 里（见下），打包步骤本身两种口味完全一样：
 # 都用 `tauri.personal.conf.json` 关掉 updater 产物，所以 official 也不需要
@@ -33,9 +34,16 @@ on:
         required: false
         type: string
         default: community
+      publish:
+        description: 'true = 把两个安装包发到 GitHub Release（release-win7-chrome63.yml 传入）；默认 false，手工运行只上传 Artifacts'
+        required: false
+        type: boolean
+        default: false
 
-permissions:
-  contents: read
+# 这里刻意不声明 `permissions`：`workflow_call` 的令牌权限由调用方决定，被调
+# 工作流声明什么都只能更低。发布要 `contents: write`，那是
+# release-win7-chrome63.yml 在调用任务上给足的；手工入口 `win7-client.yml` 只给
+# `contents: read`，而 `publish` 默认 false，用不到写权限。
 
 jobs:
   build-win7:
@@ -510,3 +518,85 @@ jobs:
           name: pointer-win7-client-offline${{ inputs.edition == 'official' && '-official' || '' }}
           path: win7-offline/*.exe
           if-no-files-found: error
+
+      # ---------------------------------------------------------------------
+      # 发布：这个任务只发自己产出的两个安装包。
+      # ---------------------------------------------------------------------
+      # `release-win7-chrome63.yml` 的四个构建任务各自发自己那份，和 `release.yml`
+      # 的三端 job 一样：谁失败谁不发，不连累别人。这里没有「下载全部产物再分类」
+      # 那一步，也就不会因为产物目录结构变了而认不出路径。
+      #
+      # 文件名在版本号前插 `win7`：`Pointer_<版本>_x64-setup.exe` →
+      # `Pointer-<口味>-win7-<版本>-x64-setup.exe`，和常规 `v*` 正式版的
+      # `Pointer-<口味>-<版本>-…` 区分开。版本段从**文件名**取，不读
+      # package.json —— 安装包的版本以它自己的名字为准。
+      #
+      # 口味用 `inputs.edition`，不用 `POINTER_PACKAGE_LABEL`：后者参与
+      # `resolveReleaseLabel` 与 `verify-baked-edition.mjs` 的口味校验，拿它拼
+      # 发布名会让 official 的校验对不上。
+      - name: Stage the release assets
+        id: stage
+        # 两个打包步骤都是 continue-on-error：离线包失败时在线包也该发出去，
+        # 所以这里不吃默认的 success()。
+        if: always() && !cancelled() && inputs.publish
+        run: |
+          set -euo pipefail
+          flavour="${{ inputs.edition }}"
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          # $1 = 源安装包；$2 = 名字尾部（`-setup.exe` / `-offline-setup.exe`）
+          stage() {
+            local src="$1" tail="$2" base ver
+            base="${src##*/}"
+            ver="${base#Pointer_}"
+            ver="${ver%_x64-setup.exe}"
+            if [ -z "$ver" ] || [ "$ver" = "$base" ]; then
+              echo "::error::unexpected installer name '$base' (expected Pointer_<version>_x64-setup.exe)"
+              return 1
+            fi
+            cp "$src" "release-assets/Pointer-${flavour}-win7-${ver}-x64${tail}"
+          }
+
+          # 在线包。
+          while IFS= read -r src; do
+            [ -n "$src" ] || continue
+            stage "$src" "-setup.exe"
+          done <<< "$(find target/release/bundle/nsis -type f -name 'Pointer_*_x64-setup.exe' -print 2>/dev/null || true)"
+
+          # 离线包：离线打包步骤先把安装包拷到 win7-offline/，在线打包会清掉
+          # bundle/nsis，所以只能从暂存目录取。
+          while IFS= read -r src; do
+            [ -n "$src" ] || continue
+            stage "$src" "-offline-setup.exe"
+          done <<< "$(find win7-offline -type f -name 'Pointer_*_x64-setup.exe' -print 2>/dev/null || true)"
+
+          # 一个都没暂存到就不要发，避免把空资产挂到一个正式 Release 上。
+          if [ -z "$(ls -A release-assets)" ]; then
+            echo "::error::the build produced no installer to publish"
+            exit 1
+          fi
+          ls -l release-assets
+          echo "ok=1" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to the release
+        # `stage` 没成功（或 publish 为 false）就不发。
+        if: always() && !cancelled() && inputs.publish && steps.stage.outputs.ok == '1'
+        uses: softprops/action-gh-release@v2
+        with:
+          # tag 已由 push 事件建好，这里只是把资产挂上去。
+          tag_name: ${{ github.ref_name }}
+          name: Pointer Win7 / Chrome63 兼容线 ${{ github.ref_name }}
+          draft: false
+          # 这条线永远标预发布：它绝不能抢走仓库的 Latest —— Latest 属于
+          # `v*` 的三端正式版。
+          prerelease: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
+          # 四个任务写同一份正文：`body` 是整段覆盖，同内容幂等；用 append_body
+          # 让四个任务并发 PATCH 反而会丢行。正文见该文件。
+          body_path: .github/win7-release-body.md
+        env:
+          # 被调工作流的令牌权限来自调用任务；这里显式取本次运行的 token，
+          # 不依赖 `secrets` 映射。
+          GITHUB_TOKEN: ${{ github.token }}

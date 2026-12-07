@@ -6,7 +6,8 @@
 # `pointer-win7-client` / `pointer-win7-client-offline` 也没变。
 #
 # 发布走 tag 触发，在 `release-win7-chrome63.yml`：它按口味各调一次同一个
-# 可复用工作流（两个口味并行），再统一发 GitHub Release。
+# 可复用工作流（两个口味并行），每个构建任务自己把安装包发到 GitHub Release
+# （`publish: true`），没有一个汇总的发布任务。
 name: Win7 Client
 
 on:

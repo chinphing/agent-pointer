@@ -19,9 +19,23 @@
 #   会被提示升级到 Windows 10+ 的常规包。真要开，改 win7-client-build.yml 的打包
 #   参数并在调用方传入 TAURI_SIGNING_PRIVATE_KEY(_PASSWORD) 两个 secret。
 #
-# 发布语义：四个构建任务里任何一个失败，publish 仍然运行
-# （`if: always() && !cancelled()`），只发布真正产出的资产 —— official 构建失败
-# 不会连累 community 与 server，反之亦然。
+# 发布语义：四个构建任务**各自**发布自己产出的资产，和 `release.yml` 的三端 job
+# 一样（每个 job 自己调 `softprops/action-gh-release@v2`）：
+#   · win7-client-community / win7-client-official → 在线包 + 离线包
+#   · server-community / server-official           → `.deb` + `.zip`
+#   并行各传各的，一个任务失败只影响它自己那份，不连累其他任务。
+#
+#   以前这里是一个聚合 publish job（`needs` 四个构建 → `download-artifact` 全量
+#   拉回 → 按文件名分类上传）。它只有一个失效模式，而且真的踩到了：
+#   `upload-artifact@v4` 会保留产物相对公共祖先的目录结构，产物路径一变，分类用
+#   的 glob 就全部落空，整套资产都发不出去（run 47765373676 的
+#   `no build produced a releasable asset`）。各任务自己发，就没有「拉回来再认
+#   路径」这一步。
+#
+#   四个任务写的是**同一份**正文（`.github/win7-release-body.md`）。
+#   `action-gh-release` 的 `body` 是整段覆盖，同一份内容谁最后写都一样；反过来用
+#   `append_body: true` 让四个任务并发 PATCH，反而可能丢行。`release.yml` 的三个
+#   平台 job 也是这个思路（只是它把正文写死在各自 job 里）。
 name: Release Win7 Chrome63
 
 on:
@@ -29,8 +43,10 @@ on:
     tags:
       - 'win7-v*.*.*'
 
+# 发布权限必须在**调用方**给足：`workflow_call` 只能降权，被调工作流自己声明更
+# 高的权限也拿不到。四个构建任务都要调 `action-gh-release`，所以这里要 write。
 permissions:
-  contents: read
+  contents: write
 
 # 同一 tag 的重跑不互相打断：发布要一口气做完，不做 cancel-in-progress。
 concurrency:
@@ -41,158 +57,43 @@ jobs:
   # 两个口味并行，各自跑一遍完整的 Win7 构建（步骤只有一份，在
   # win7-client-build.yml 里）。产物名：community 是 `pointer-win7-client` /
   # `pointer-win7-client-offline`，official 各加 `-official` 后缀。
+  #
+  # `permissions` 写在**调用任务**上，不写在被调工作流里：被调工作流拿到的令牌
+  # 权限以调用任务的 `jobs.<id>.permissions` 为上限，调用任务不给就是仓库默认值。
   win7-client-community:
     name: win7-client-community
+    permissions:
+      contents: write
     uses: ./.github/workflows/win7-client-build.yml
     with:
       edition: community
+      publish: true
 
   win7-client-official:
     name: win7-client-official
+    permissions:
+      contents: write
     uses: ./.github/workflows/win7-client-build.yml
     with:
       edition: official
+      publish: true
 
   # 服务端：同一个可复用工作流，按口味各调一次。产物名
   # `pointer-server-linux-community` / `pointer-server-linux-official`。
   server-community:
     name: server-community
+    permissions:
+      contents: write
     uses: ./.github/workflows/build-linux-server.yml
     with:
       edition: community
+      publish: true
 
   server-official:
     name: server-official
+    permissions:
+      contents: write
     uses: ./.github/workflows/build-linux-server.yml
     with:
       edition: official
-
-  publish:
-    name: publish
-    needs:
-      - win7-client-community
-      - win7-client-official
-      - server-community
-      - server-official
-    # 任一构建失败也要发：已经产出的资产不该跟着一起丢。运行被取消则不发布，
-    # 避免半套资产挂到一个正式 Release 上。
-    if: always() && !cancelled()
-    runs-on: ubuntu-24.04
-    permissions:
-      # action-gh-release 建 Release / 传资产。
-      contents: write
-      # download-artifact 读本次运行的产物。
-      actions: read
-    steps:
-      - name: Download the build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          # 不点名 → 本次运行的全部产物，各自落到 artifacts/<产物名>/ 下。
-          # 没跑起来的任务没有产物，下面的 glob 会跳过它。
-          path: artifacts
-
-      - name: Stage the release assets
-        run: |
-          set -euo pipefail
-          mkdir -p release-assets
-
-          # 按文件名递归查找，不假设产物是平铺的。
-          #
-          # `upload-artifact@v4` 保留每个文件相对于**全部匹配路径的公共祖先**的
-          # 目录结构，所以同一个工作流上传的东西，下载回来不一定在同层：
-          #   · 服务端把 `target/release/bundle/deb/*.deb` 和仓库根的
-          #     `SHA256SUMS.txt` 一起传 → 公共祖先是仓库根 → 落成
-          #     `target/release/bundle/deb/x.deb`；
-          #   · Win7 在线包把 `target/x86_64-win7-windows-msvc/release/pointer-app.exe`
-          #     和 `target/release/bundle/nsis/*.exe` 一起传 → 公共祖先是 `target/`。
-          # 以前这里写死平铺路径，产物一变就静默取到零个文件，publish 报
-          # 「no build produced a releasable asset」（run 47765373676）。改成按名字
-          # 递归找，以后上传路径怎么调整都不会再空转。
-          #
-          # Windows 客户端。在线包与离线包在各自产物里都叫
-          # `Pointer_<version>_x64-setup.exe`，版本号直接从文件名里取，
-          # 不读 package.json —— 安装包的版本以它自己的名字为准。
-          for edition in community official; do
-            if [ "$edition" = official ]; then
-              online="artifacts/pointer-win7-client-official"
-              offline="artifacts/pointer-win7-client-offline-official"
-            else
-              online="artifacts/pointer-win7-client"
-              offline="artifacts/pointer-win7-client-offline"
-            fi
-
-            if [ -d "$online" ]; then
-              while IFS= read -r src; do
-                [ -n "$src" ] || continue
-                ver="${src##*/Pointer_}"
-                ver="${ver%_x64-setup.exe}"
-                cp "$src" "release-assets/Pointer-win7-${edition}-${ver}-x64-setup.exe"
-              done <<< "$(find "$online" -type f -name 'Pointer_*_x64-setup.exe' -print)"
-            fi
-
-            # 离线包内置 WebView2 109 固定版运行时与 UCRT，Win7 裸机能直接装。
-            # 在线包与离线包是两个不同的产物，各自在自己的目录里找，不会串。
-            if [ -d "$offline" ]; then
-              while IFS= read -r src; do
-                [ -n "$src" ] || continue
-                ver="${src##*/Pointer_}"
-                ver="${ver%_x64-setup.exe}"
-                cp "$src" "release-assets/Pointer-win7-${edition}-${ver}-x64-offline-setup.exe"
-              done <<< "$(find "$offline" -type f -name 'Pointer_*_x64-setup.exe' -print)"
-            fi
-          done
-
-          # 服务端的 deb / zip 名字里已经带口味
-          # （scripts/rename-release-assets.mjs 的 serverZipBaseName / serverDebBaseName），
-          # 照搬即可。产物里的 SHA256SUMS.txt 列的是仓库相对路径，对下载的人没用，
-          # 所以只按扩展名收 deb / zip，跳过它，最后对本页资产统一重算一份。
-          for edition in community official; do
-            server="artifacts/pointer-server-linux-$edition"
-            [ -d "$server" ] || continue
-            while IFS= read -r src; do
-              [ -n "$src" ] || continue
-              cp "$src" "release-assets/${src##*/}"
-            done <<< "$(find "$server" -type f \( -name '*.deb' -o -name '*.zip' \) -print)"
-          done
-
-          # 四个任务全红时这里必须红，不能拿一个空 Release 顶上。
-          if [ -z "$(ls -A release-assets)" ]; then
-            echo "::error::no build produced a releasable asset"
-            exit 1
-          fi
-
-          ( cd release-assets && sha256sum * | sort -k2 > SHA256SUMS.txt )
-          ls -l release-assets
-
-      - name: Upload to the release
-        uses: softprops/action-gh-release@v2
-        with:
-          # tag 已由 push 事件建好，这里只是把资产挂上去。
-          tag_name: ${{ github.ref_name }}
-          name: Pointer Win7 / Chrome63 兼容线 ${{ github.ref_name }}
-          draft: false
-          # 这条线永远标预发布：它绝不能抢走仓库的 Latest —— Latest 属于
-          # `v*` 的三端正式版。
-          prerelease: true
-          fail_on_unmatched_files: true
-          files: release-assets/*
-          body: |
-            Win7 / Chrome63 兼容线（tag 前缀 `win7-v`）。客户端构建目标是
-            `x86_64-win7-windows-msvc`（Tier 3，`-Z build-std`），前端按 Chrome 63
-            能解析的目标构建。常规三端包在 `v*` 的 Release 里，两者互不覆盖。
-
-            - `Pointer-win7-official-<版本>-x64-setup.exe`：官方版客户端，绑定
-              readflowai 控制面，需要 Pointer 账号；在线安装，目标机器上要已有
-              WebView2 运行时。
-            - `Pointer-win7-official-<版本>-x64-offline-setup.exe`：官方版离线安装包，
-              内置 WebView2 109 固定版运行时与 UCRT，Windows 7 裸机可直接安装。
-            - `Pointer-win7-community-*`：同样的两种安装包。社区版不绑定控制面，
-              自备模型 Base URL 与 API Key。
-            - `pointer-server-official-*` / `pointer-server-community-*`：Ubuntu 服务端的
-              `.zip` 与 `.deb`。
-            - `SHA256SUMS.txt`：本页全部资产的 SHA256。
-
-            文件名里的 `community` / `official` 是打包口味：community 不绑定任何控制面，
-            official 在编译期注入 readflowai 域名。企业内网域名请在本地或企业 CI 构建。
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      publish: true

@@ -5,7 +5,7 @@
 #     `official` client flavour needs `TAURI_SIGNING_PRIVATE_KEY`. A branch that
 #     only needs a Linux server package should not be blocked by that.
 #   · This workflow produces exactly one thing: the `.deb` + `.zip` for
-#     `pointer-server`, no signing, no release publishing.
+#     `pointer-server`, no signing.
 #
 # Flavour is an input, not a second copy of the file:
 #   · default `community` — unbound, no control plane (what this workflow has
@@ -23,8 +23,9 @@
 # again as the release artifact. The server rarely changes on that branch, and
 # `CI` already covers server checks on `main`; a manual run is enough.
 #
-# Artifacts land under the run's **Artifacts** section — no tag, no Release,
-# nothing is published anywhere.
+# Artifacts land under the run's **Artifacts** section. A Release is written only
+# when the caller passes `publish: true` — the Win7 / Chrome63 tag release does,
+# and each flavour publishes its own two files; a manual run publishes nothing.
 
 name: Build Linux Server
 
@@ -37,9 +38,16 @@ on:
         required: false
         type: string
         default: community
+      publish:
+        description: 'true = 把 .deb / .zip 发到 GitHub Release（release-win7-chrome63.yml 传入）；默认 false，手工运行只上传 Artifacts'
+        required: false
+        type: boolean
+        default: false
 
-permissions:
-  contents: read
+# 这里刻意不声明 `permissions`：`workflow_call` 的令牌权限由调用方决定，被调
+# 工作流声明什么都只能更低。发布要 `contents: write`，那是
+# release-win7-chrome63.yml 在调用任务上给足的；手工触发时 `publish` 默认 false，
+# 用不到写权限。
 
 # A newer push on the same ref supersedes an in-flight build.
 #
@@ -142,10 +150,11 @@ jobs:
       # `upload-artifact@v4` 会保留每个文件相对于**全部匹配路径的公共祖先**的
       # 目录结构。`SHA256SUMS.txt` 在仓库根，公共祖先就是仓库根，于是下载回来是
       # `artifacts/pointer-server-linux-community/target/release/bundle/deb/x.deb`。
-      # 发布工作流按平铺路径取文件，一条都取不到（run 47765373676 的 publish
-      # 就是这样红的）。`release.yml` 的做法是先
-      # `rename-release-assets.mjs --dest release-assets` 把文件摊平到一层再传，
-      # 这里对齐同一形态：先拷进 `release-assets/`，只传这个目录。
+      # 以前的聚合发布任务按平铺路径取文件，一条都取不到（run 47765373676 的
+      # publish 就是这样红的）。现在发布由本任务自己发，`release-assets/` 同时是
+      # 发布源和产物内容，平铺照样必须 —— `files:` 的 glob 只看这一层。
+      # `release.yml` 的做法是先用 `rename-release-assets.mjs --dest release-assets`
+      # 摊平再传，这里对齐同一形态：先拷进 `release-assets/`，只传这个目录。
       - name: Stage the release assets
         run: |
           set -euo pipefail
@@ -156,16 +165,40 @@ jobs:
             exit 1
           fi
 
+          # 发布时在版本号前插 `win7`：
+          #   pointer-server-<口味>-<版本>-<arch>.deb
+          #   → pointer-server-<口味>-win7-<版本>-<arch>.deb
+          # 只在这条线发布时插（publish=true），手工触发拿到的产物名和以前完全
+          # 一样。口味用 `inputs.edition`，不用 `POINTER_PACKAGE_LABEL` —— 后者
+          # 参与 `resolveReleaseLabel` 与 `verify-baked-edition.mjs` 的口味校验，
+          # 拿它拼发布名会让 official 的校验对不上。
+          flavour="${{ inputs.edition || 'community' }}"
+          marker=""
+          if [ "${{ inputs.publish }}" = "true" ]; then
+            marker="-win7"
+          fi
+
           rm -rf release-assets
           mkdir -p release-assets
-          # 只按 basename 拷：deb / zip 的名字里已经带口味和版本
-          # （scripts/build-server-deb.mjs 的 serverDebBaseName、
-          # scripts/package-server.mjs 的 serverZipBaseName），和正式版一致。
+          # 名字里的口味和版本由打包脚本给（scripts/build-server-deb.mjs 的
+          # serverDebBaseName、scripts/package-server.mjs 的 serverZipBaseName），
+          # 这里只插标记，不重新拼版本号。
           for src in "${files[@]}"; do
-            cp "$src" "release-assets/${src##*/}"
+            base="${src##*/}"
+            prefix="pointer-server-${flavour}-"
+            case "$base" in
+              "$prefix"*) ;;
+              *)
+                echo "::error::unexpected package name '$base' (expected ${prefix}<version>-<arch>)"
+                exit 1
+                ;;
+            esac
+            cp "$src" "release-assets/pointer-server-${flavour}${marker}-${base#"$prefix"}"
           done
 
-          # 校验和跟着资产走，路径相对于目录本身才有意义。
+          # 校验和跟着资产走，路径相对于目录本身才有意义。它只留在 Artifacts 里
+          # 给人核对，不进 Release —— 正式版 `release.yml` 的 Release 也没有这个
+          # 文件。
           ( cd release-assets && sha256sum *.deb *.zip | sort -k2 > SHA256SUMS.txt )
           ls -l release-assets
 
@@ -180,3 +213,30 @@ jobs:
           # A green run with zero artifacts is the failure mode worth catching.
           if-no-files-found: error
           retention-days: 30
+
+      # 这个任务只发自己产出的两个文件，不再由调用方汇总 —— 和 `release.yml` 的
+      # 三端 job 一样：各发各的，一个任务失败不影响其他任务把产物挂上去。
+      - name: Upload to the release
+        if: inputs.publish
+        uses: softprops/action-gh-release@v2
+        with:
+          # tag 已由 push 事件建好，这里只是把资产挂上去。
+          tag_name: ${{ github.ref_name }}
+          name: Pointer Win7 / Chrome63 兼容线 ${{ github.ref_name }}
+          draft: false
+          # 这条线永远标预发布：它绝不能抢走仓库的 Latest —— Latest 属于
+          # `v*` 的三端正式版。
+          prerelease: true
+          fail_on_unmatched_files: true
+          # 只发 .deb / .zip：release-assets 里那份 SHA256SUMS.txt 留在 Artifacts
+          # 里核对用，不进 Release。
+          files: |
+            release-assets/*.deb
+            release-assets/*.zip
+          # 四个任务写同一份正文：`body` 是整段覆盖，同内容幂等；用 append_body
+          # 让四个任务并发 PATCH 反而会丢行。正文见该文件。
+          body_path: .github/win7-release-body.md
+        env:
+          # 被调工作流的令牌权限来自调用任务；这里显式取本次运行的 token，
+          # 不依赖 `secrets` 映射。
+          GITHUB_TOKEN: ${{ github.token }}

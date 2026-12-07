@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import postcss from 'postcss'
-import legacyCssCompat from './postcss-legacy-compat.mjs'
+import legacyCssCompat, { findMissingColorTwins } from './postcss-legacy-compat.mjs'
 
 async function run(css) {
   const result = await postcss([legacyCssCompat()]).process(css, { from: undefined })
@@ -215,11 +215,26 @@ describe('space-separated hsl() downgrade', () => {
     expect(out).not.toContain('hsl(var(--muted))')
   })
 
-  it('leaves values that are not token triplets alone', async () => {
+  it('leaves literal colours and tokens it cannot see alone', async () => {
     const out = await run(
-      ':root { --radius: 8px; --tw-bg-opacity: 1 } .a { color: hsl(211 100% 46%); background: hsl(var(--radius)) }'
+      ':root { --radius: 8px; --tw-bg-opacity: 1 } .a { color: hsl(211 100% 46%); background: hsl(var(--defined-elsewhere)) }'
     )
-    expect(out).toBe(':root { --radius: 8px; --tw-bg-opacity: 1 } .a { color: hsl(211 100% 46%); background: hsl(var(--radius)) }')
+    expect(out).toContain('color: hsl(211 100% 46%)')
+    // Not defined in this stylesheet → assumed to be a theme token from
+    // globals.css; the bundle gate is what proves the twin exists.
+    expect(out).toContain('background: hsla(var(--defined-elsewhere-c), 1)')
+  })
+
+  it('fails the build when the token cannot have a twin', async () => {
+    // `--radius` is defined here as `8px`, so `--radius-c` can never exist.
+    // Shipping `hsla(var(--radius-c), 1)` would parse and then unset the
+    // property — the exact silent failure this guard exists to stop.
+    await expect(
+      postcss([legacyCssCompat()]).process(
+        ':root { --radius: 8px } .a { background: hsl(var(--radius)) }',
+        { from: undefined }
+      )
+    ).rejects.toThrow(/--radius-c` can never exist/)
   })
 
   it('does not touch an already-legacy hsla() declaration', async () => {
@@ -241,5 +256,78 @@ describe('space-separated hsl() downgrade', () => {
     )
     expect(out).toContain(':root { --card: 0 0% 100%; --card-c: 0, 0%, 100% }')
     expect(out).toContain('html.dark { --card: 240 4% 11%; --card-c: 240, 4%, 11% }')
+  })
+})
+
+/**
+ * The rewrite points at a `-c` twin it cannot see: usages live in component
+ * stylesheets, tokens in `globals.css`. `findMissingColorTwins` is the build
+ * gate that closes that loop — a twin that is referenced but never defined is
+ * invisible at build time and silently unsets the property at runtime.
+ */
+describe('colour twin bundle gate', () => {
+  it('flags a reference whose twin no stylesheet defines', () => {
+    expect(
+      findMissingColorTwins([{ name: 'index.css', css: '.a{color:hsla(var(--muted-c),1)}' }])
+    ).toEqual([{ token: '--muted-c', name: 'index.css' }])
+  })
+
+  it('accepts a twin defined in another stylesheet', () => {
+    expect(
+      findMissingColorTwins([
+        { name: 'index.css', css: ':root{--muted-c: 240, 4%, 42%}' },
+        { name: 'MessageList.css', css: '.a{color:hsla(var(--muted-c),1)}' }
+      ])
+    ).toEqual([])
+  })
+
+  it('accepts a reference that carries its own comma-triplet fallback', () => {
+    expect(
+      findMissingColorTwins([{ name: 'a.css', css: '.a{color:hsla(var(--x-c, 240, 4%, 8%),1)}' }])
+    ).toEqual([])
+  })
+
+  it('ignores custom properties that only look like twins', () => {
+    // Set at runtime (JS) or by utilities — never a `-c` twin.
+    expect(
+      findMissingColorTwins([
+        {
+          name: 'a.css',
+          css: '.a{width:var(--tool-live-box, 24em);color:var(--tw-shadow-color)}'
+        }
+      ])
+    ).toEqual([])
+  })
+
+  it('catches the cross-file rewrite when the token never gets a twin', async () => {
+    // `--ghost` is not defined in the component stylesheet, so the rewrite
+    // assumes globals.css provides it — and nothing does.
+    const component = await run('.a { color: hsl(var(--ghost)) }')
+    const globals = await run(':root { --muted: 240 4% 42% }')
+    expect(component).toContain('color: hsla(var(--ghost-c), 1)')
+    expect(
+      findMissingColorTwins([
+        { name: 'index.css', css: globals },
+        { name: 'Component.css', css: component }
+      ])
+    ).toEqual([{ token: '--ghost-c', name: 'Component.css' }])
+  })
+
+  it('passes for the live-sweep token, both themes', async () => {
+    // Regression guard for the sheen: the token is a triplet, so the plugin
+    // emits `--tool-live-shimmer-c` in each theme and the gate stays quiet.
+    const globals = await run(
+      ':root { --tool-live-shimmer: 240 6% 10% } html.dark { --tool-live-shimmer: 240 6% 96% }'
+    )
+    const sheen = await run('.tool-live-pulse-sheen { color: hsl(var(--tool-live-shimmer)) }')
+    expect(sheen).toContain('color: hsla(var(--tool-live-shimmer-c), 1)')
+    expect(globals).toContain('--tool-live-shimmer-c: 240, 6%, 10%')
+    expect(globals).toContain('--tool-live-shimmer-c: 240, 6%, 96%')
+    expect(
+      findMissingColorTwins([
+        { name: 'index.css', css: globals },
+        { name: 'ToolCallRow.css', css: sheen }
+      ])
+    ).toEqual([])
   })
 })

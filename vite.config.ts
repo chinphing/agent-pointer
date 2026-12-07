@@ -1,7 +1,9 @@
 import { defineConfig } from 'vitest/config'
 import vue from '@vitejs/plugin-vue'
 import legacy from '@vitejs/plugin-legacy'
+import { readdir, readFile } from 'node:fs/promises'
 import { transformUnicodePropertyRegex } from './scripts/lib/transform-unicode-regex.mjs'
+import { findMissingColorTwins } from './scripts/lib/postcss-legacy-compat.mjs'
 import path from 'node:path'
 import { applyPointerLocalEnvToProcess } from './scripts/lib/load-pointer-local-env.mjs'
 
@@ -113,6 +115,59 @@ const webControlPlaneBase = (process.env.POINTER_API_BASE ?? '')
 // 用法：POINTER_INLINE_CHUNKS=1 npm run build
 const inlineChunks = process.env.POINTER_INLINE_CHUNKS === '1'
 
+/** Every `*.css` under `dir`, as `{ name, css }` — one level of nesting is enough for `assets/`. */
+async function readStylesheets(dir: string): Promise<Array<{ name: string; css: string }>> {
+  const out: Array<{ name: string; css: string }> = []
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) out.push(...(await readStylesheets(full)))
+    else if (entry.name.endsWith('.css')) {
+      out.push({ name: path.relative(dir, full), css: await readFile(full, 'utf8') })
+    }
+  }
+  return out
+}
+
+/**
+ * 构建期闸门：兼容层把 `hsl(var(--x))` 改写成 `hsla(var(--x-c), 1)`，只有当某个样式表
+ * 里真的存在 `--x-c` 时这条声明才有效。
+ *
+ * 漏掉伴随变量不会报错——`var()` 在解析阶段是合法的，替换之后才失效，浏览器只会把
+ * 这条声明丢掉：颜色静默消失，没有构建错误、没有控制台警告。用法和定义通常还分在不同的
+ * CSS 分块里，单文件插件无法自证，所以改成构建结束后检查整包产物。
+ */
+function verifyLegacyColorTwins() {
+  let outDir = 'dist'
+  return {
+    name: 'pointer:verify-legacy-color-twins',
+    apply: 'build' as const,
+    configResolved(config: { build: { outDir: string } }) {
+      outDir = config.build.outDir
+    },
+    async closeBundle() {
+      const stylesheets = await readStylesheets(path.resolve(__dirname, outDir))
+      if (!stylesheets.length) {
+        throw new Error(
+          `Chrome 63 CSS gate: no stylesheet found under ${outDir} — refusing to report success.`
+        )
+      }
+      const missing = findMissingColorTwins(stylesheets)
+      if (!missing.length) return
+      const detail = missing
+        .map((hit) => `  ${hit.token} used in ${hit.name}, defined nowhere`)
+        .join('\n')
+      throw new Error(
+        `Chrome 63 CSS gate: ${missing.length} colour twin(s) referenced but never defined.\n` +
+          `${detail}\n` +
+          'The legacy layer rewrites hsl(var(--x)) to hsla(var(--x-c), 1); without a `-c` twin ' +
+          'the declaration is invalid at computed-value time and Chrome 63 drops it silently. ' +
+          'Define the token as a space-separated HSL triplet so the postcss layer can emit the ' +
+          'twin, or give the reference a comma-triplet fallback.'
+      )
+    }
+  }
+}
+
 export default defineConfig({
   plugins: [
     dropUnsupportedMermaidDiagrams(),
@@ -129,7 +184,8 @@ export default defineConfig({
       modernTargets: ['chrome >= 63'],
       renderLegacyChunks: false,
       modernPolyfills: true
-    })
+    }),
+    verifyLegacyColorTwins()
   ],
   define: {
     __POINTER_API_BASE__: JSON.stringify(webControlPlaneBase),

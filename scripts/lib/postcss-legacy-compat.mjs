@@ -235,11 +235,26 @@ function legacyAlpha(raw) {
  * shorthands (`border`, `outline`), gradients and shadows keep their other
  * parts untouched.
  *
- * `isColourToken` only has to *reject* what it knows is not a colour: the theme
- * tokens live in `globals.css`, while most usages sit in another stylesheet
- * (an SFC `<style>` block), so an unknown name is assumed to be a colour token.
+ * `tokenKind` answers one question per token: can a `-c` twin exist for it?
+ *
+ *   `'colour'`  — defined **here** as a space-separated triplet, so the twin
+ *                 above is emitted next to it. Safe to point at.
+ *   `'other'`   — defined here as something else (`8px`, `inherit`, a colour
+ *                 function). No twin can ever exist, and `hsl()` around a
+ *                 non-colour token is dead CSS in every browser: `onInvalid`
+ *                 aborts the build instead of shipping it.
+ *   `'unknown'` — not defined here. The theme tokens live in `globals.css`
+ *                 while most usages sit in another stylesheet (an SFC `<style>`
+ *                 block), so an unknown name is assumed to be a colour token;
+ *                 the bundle-wide gate (`findMissingColorTwins`) is what proves
+ *                 the twin really exists.
+ *
+ * The `'unknown'` case is why the rewrite is not self-verifying: a wrong guess
+ * produces `hsla(var(--x-c), 1)` with `--x-c` undefined, which parses fine and
+ * then unsets the property at computed-value time — no error, no warning, the
+ * colour just disappears.
  */
-function legacyColorValue(value, isColourToken) {
+function legacyColorValue(value, tokenKind, onInvalidToken) {
   const lower = value.toLowerCase()
   let out = ''
   let cursor = 0
@@ -259,7 +274,8 @@ function legacyColorValue(value, isColourToken) {
     const body = value.slice(start + 4, close)
     const slash = topLevelSlash(body)
     const ref = HSL_TOKEN_REF.exec((slash === -1 ? body : body.slice(0, slash)).trim())
-    if (ref && isColourToken(ref[1])) {
+    if (ref) {
+      if (tokenKind(ref[1]) === 'other') onInvalidToken(ref[1])
       const fallback = ref[2] === undefined ? null : commaTriplet(ref[2])
       if (ref[2] === undefined || fallback) {
         const token = fallback ? `var(${ref[1]}-c, ${fallback})` : `var(${ref[1]}-c)`
@@ -282,12 +298,13 @@ function legacyColorValue(value, isColourToken) {
  */
 function emitLegacyColorTokens(root) {
   const colourTokens = new Set()
-  const otherTokens = new Set()
+  /** Tokens this stylesheet defines as something other than a triplet: name -> value. */
+  const otherTokens = new Map()
   root.walkDecls((decl) => {
     if (!decl.prop.startsWith('--')) return
     const twin = commaTriplet(decl.value)
     if (!twin) {
-      otherTokens.add(decl.prop)
+      otherTokens.set(decl.prop, decl.value.trim())
       return
     }
     colourTokens.add(decl.prop)
@@ -295,14 +312,26 @@ function emitLegacyColorTokens(root) {
     clone.raws[LEGACY_FLAG] = true
     decl.parent.insertAfter(decl, clone)
   })
-  // Only a token this stylesheet itself defines as something else is ruled out;
-  // everything else may be a theme token defined in another file.
-  const isColourToken = (name) => colourTokens.has(name) || !otherTokens.has(name)
+  // Three outcomes, because guessing wrong is silent at runtime — see the
+  // `tokenKind` contract on `legacyColorValue`.
+  const tokenKind = (name) =>
+    colourTokens.has(name) ? 'colour' : otherTokens.has(name) ? 'other' : 'unknown'
 
   root.walkDecls((decl) => {
     if (decl.raws[LEGACY_FLAG]) return
     if (!/hsl\(/i.test(decl.value)) return
-    const legacy = legacyColorValue(decl.value, isColourToken)
+    const legacy = legacyColorValue(decl.value, tokenKind, (token) => {
+      // Defined here, but not as a triplet: no twin can exist, so the rewritten
+      // declaration would be dropped by the very browser this layer targets.
+      // Failing the build beats shipping a colour that silently disappears.
+      throw decl.error(
+        `hsl(var(${token})) cannot be downgraded: ${token} is defined here as ` +
+          `\`${otherTokens.get(token)}\`, not a space-separated HSL triplet, so ` +
+          `\`${token}-c\` can never exist and Chrome 63 would drop this declaration ` +
+          'at computed-value time. Define the token as `<h> <s>% <l>%` or drop the ' +
+          'hsl() wrapper.'
+      )
+    })
     if (!legacy) return
     if (!decl.prop.startsWith('--')) {
       // One declaration only. `hsl(var(--x))` survives parsing here and only
@@ -316,6 +345,42 @@ function emitLegacyColorTokens(root) {
     clone.raws[LEGACY_FLAG] = true
     decl.parent.insertAfter(decl, clone)
   })
+}
+
+/** `--x-c: …` — the twin a rewrite is allowed to point at. */
+const COLOR_TWIN_DEF = /(--[\w-]+-c)(?![\w-])\s*:/g
+
+/** `var(--x-c)` / `var(--x-c, …)`, capturing the name and whether a fallback follows. */
+const COLOR_TWIN_USE = /var\(\s*(--[\w-]+-c)(?![\w-])\s*(,?)/g
+
+/**
+ * Bundle-wide proof that every `var(--x-c)` the rewrite produced has a twin.
+ *
+ * The rewrite cannot verify itself: a usage and its token routinely live in
+ * different stylesheets (component `<style>` blocks never define the theme
+ * tokens), so `hsl(var(--x))` is rewritten on the assumption that `globals.css`
+ * emits the twin. If that assumption is wrong — a token added without being a
+ * triplet, a typo, a token removed from the theme — the result is
+ * `hsla(var(--x-c), 1)` with `--x-c` undefined: valid at parse time, invalid at
+ * computed-value time, so the property is dropped and the colour silently
+ * disappears. No build error, no console warning.
+ *
+ * @param {Array<{ name: string, css: string }>} stylesheets every emitted stylesheet
+ * @returns {Array<{ token: string, name: string }>} usages with no definition anywhere
+ */
+export function findMissingColorTwins(stylesheets) {
+  const defined = new Set()
+  const uses = []
+  for (const { name, css } of stylesheets) {
+    for (const match of css.matchAll(COLOR_TWIN_DEF)) defined.add(match[1])
+    for (const match of css.matchAll(COLOR_TWIN_USE)) {
+      // `var(--x-c, <comma triplet>)` stays valid without the twin: the
+      // fallback is a complete colour on its own.
+      if (match[2] === ',') continue
+      uses.push({ token: match[1], name })
+    }
+  }
+  return uses.filter((use) => !defined.has(use.token))
 }
 
 /**

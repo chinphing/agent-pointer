@@ -1,0 +1,177 @@
+# Win7 / Chrome63 兼容线的发布流水线。
+#
+# 为什么单独一条工作流：
+#   常规 `release.yml` 由 tag `v*.*.*` 触发，三端 × 两口味。这条线只出两样东西：
+#   Windows 7 客户端（`x86_64-win7-windows-msvc`，Tier 3，`-Z build-std`，
+#   单次约 40 分钟）和 Ubuntu 服务端。tag 前缀 `win7-v*.*.*` 与 `v*.*.*`
+#   不重叠，两条工作流各自触发、互不干扰。
+#
+# 为什么 Windows 要两个任务：
+#   口味是**编译期**注入的（`POINTER_EDITION=managed` + `POINTER_API_BASE` 被
+#   `crates/pointer-core/build.rs` 写进二进制，前端 vite 也内联同一个地址），
+#   一次构建出不了两种口味。Win7 构建很重，所以两个口味各占一个 runner 并行跑，
+#   不串行累加 80 分钟。
+#
+# 为什么 official 不需要签名私钥：
+#   Win7 的打包步骤固定用 `src-tauri/tauri.personal.conf.json`，里面
+#   `bundle.createUpdaterArtifacts: false`，所以两种口味都不产出更新包、也不签名。
+#   在这条线有独立的更新源之前不要打开它：`latest.json` 是仓库级的，Win7 客户端
+#   会被提示升级到 Windows 10+ 的常规包。真要开，改 win7-client-build.yml 的打包
+#   参数并在调用方传入 TAURI_SIGNING_PRIVATE_KEY(_PASSWORD) 两个 secret。
+#
+# 发布语义：四个构建任务里任何一个失败，publish 仍然运行
+# （`if: always() && !cancelled()`），只发布真正产出的资产 —— official 构建失败
+# 不会连累 community 与 server，反之亦然。
+name: Release Win7 Chrome63
+
+on:
+  push:
+    tags:
+      - 'win7-v*.*.*'
+
+permissions:
+  contents: read
+
+# 同一 tag 的重跑不互相打断：发布要一口气做完，不做 cancel-in-progress。
+concurrency:
+  group: release-win7-chrome63-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # 两个口味并行，各自跑一遍完整的 Win7 构建（步骤只有一份，在
+  # win7-client-build.yml 里）。产物名：community 是 `pointer-win7-client` /
+  # `pointer-win7-client-offline`，official 各加 `-official` 后缀。
+  win7-client-community:
+    name: win7-client-community
+    uses: ./.github/workflows/win7-client-build.yml
+    with:
+      edition: community
+
+  win7-client-official:
+    name: win7-client-official
+    uses: ./.github/workflows/win7-client-build.yml
+    with:
+      edition: official
+
+  # 服务端：同一个可复用工作流，按口味各调一次。产物名
+  # `pointer-server-linux-community` / `pointer-server-linux-official`。
+  server-community:
+    name: server-community
+    uses: ./.github/workflows/build-linux-server.yml
+    with:
+      edition: community
+
+  server-official:
+    name: server-official
+    uses: ./.github/workflows/build-linux-server.yml
+    with:
+      edition: official
+
+  publish:
+    name: publish
+    needs:
+      - win7-client-community
+      - win7-client-official
+      - server-community
+      - server-official
+    # 任一构建失败也要发：已经产出的资产不该跟着一起丢。运行被取消则不发布，
+    # 避免半套资产挂到一个正式 Release 上。
+    if: always() && !cancelled()
+    runs-on: ubuntu-24.04
+    permissions:
+      # action-gh-release 建 Release / 传资产。
+      contents: write
+      # download-artifact 读本次运行的产物。
+      actions: read
+    steps:
+      - name: Download the build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          # 不点名 → 本次运行的全部产物，各自落到 artifacts/<产物名>/ 下。
+          # 没跑起来的任务没有产物，下面的 glob 会跳过它。
+          path: artifacts
+
+      - name: Stage the release assets
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p release-assets
+
+          # Windows 客户端。在线包与离线包在各自产物里都叫
+          # `Pointer_<version>_x64-setup.exe`，版本号直接从文件名里取，
+          # 不读 package.json —— 安装包的版本以它自己的名字为准。
+          for edition in community official; do
+            if [ "$edition" = official ]; then
+              online="artifacts/pointer-win7-client-official"
+              offline="artifacts/pointer-win7-client-offline-official"
+            else
+              online="artifacts/pointer-win7-client"
+              offline="artifacts/pointer-win7-client-offline"
+            fi
+
+            for src in "$online"/Pointer_*_x64-setup.exe; do
+              ver="${src##*/Pointer_}"
+              ver="${ver%_x64-setup.exe}"
+              cp "$src" "release-assets/Pointer-win7-${edition}-${ver}-x64-setup.exe"
+            done
+
+            # 离线包内置 WebView2 109 固定版运行时与 UCRT，Win7 裸机能直接装。
+            for src in "$offline"/Pointer_*_x64-setup.exe; do
+              ver="${src##*/Pointer_}"
+              ver="${ver%_x64-setup.exe}"
+              cp "$src" "release-assets/Pointer-win7-${edition}-${ver}-x64-offline-setup.exe"
+            done
+          done
+
+          # 服务端的 deb / zip 名字里已经带口味
+          # （scripts/rename-release-assets.mjs 的 serverZipBaseName / serverDebBaseName），
+          # 照搬即可。产物里的 SHA256SUMS.txt 列的是仓库相对路径，对下载的人没用，
+          # 所以跳过它，最后对本页资产统一重算一份。
+          for edition in community official; do
+            for src in artifacts/pointer-server-linux-"$edition"/*.deb \
+                       artifacts/pointer-server-linux-"$edition"/*.zip; do
+              cp "$src" "release-assets/${src##*/}"
+            done
+          done
+
+          # 四个任务全红时这里必须红，不能拿一个空 Release 顶上。
+          if [ -z "$(ls -A release-assets)" ]; then
+            echo "::error::no build produced a releasable asset"
+            exit 1
+          fi
+
+          ( cd release-assets && sha256sum * | sort -k2 > SHA256SUMS.txt )
+          ls -l release-assets
+
+      - name: Upload to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          # tag 已由 push 事件建好，这里只是把资产挂上去。
+          tag_name: ${{ github.ref_name }}
+          name: Pointer Win7 / Chrome63 兼容线 ${{ github.ref_name }}
+          draft: false
+          # 这条线永远标预发布：它绝不能抢走仓库的 Latest —— Latest 属于
+          # `v*` 的三端正式版。
+          prerelease: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
+          body: |
+            Win7 / Chrome63 兼容线（tag 前缀 `win7-v`）。客户端构建目标是
+            `x86_64-win7-windows-msvc`（Tier 3，`-Z build-std`），前端按 Chrome 63
+            能解析的目标构建。常规三端包在 `v*` 的 Release 里，两者互不覆盖。
+
+            - `Pointer-win7-official-<版本>-x64-setup.exe`：官方版客户端，绑定
+              readflowai 控制面，需要 Pointer 账号；在线安装，目标机器上要已有
+              WebView2 运行时。
+            - `Pointer-win7-official-<版本>-x64-offline-setup.exe`：官方版离线安装包，
+              内置 WebView2 109 固定版运行时与 UCRT，Windows 7 裸机可直接安装。
+            - `Pointer-win7-community-*`：同样的两种安装包。社区版不绑定控制面，
+              自备模型 Base URL 与 API Key。
+            - `pointer-server-official-*` / `pointer-server-community-*`：Ubuntu 服务端的
+              `.zip` 与 `.deb`。
+            - `SHA256SUMS.txt`：本页全部资产的 SHA256。
+
+            文件名里的 `community` / `official` 是打包口味：community 不绑定任何控制面，
+            official 在编译期注入 readflowai 域名。企业内网域名请在本地或企业 CI 构建。
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

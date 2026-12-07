@@ -1,14 +1,23 @@
-# Linux-only, community-only build of `pointer-server`.
+# Linux-only build of `pointer-server`, one flavour per run.
 #
 # Why this exists separately from `release.yml`:
 #   · `release.yml` builds 3 platforms × 2 flavours on every run, and the
-#     `official` flavour needs `TAURI_SIGNING_PRIVATE_KEY`. A branch that only
-#     needs a Linux server package should not be blocked by that.
+#     `official` client flavour needs `TAURI_SIGNING_PRIVATE_KEY`. A branch that
+#     only needs a Linux server package should not be blocked by that.
 #   · This workflow produces exactly one thing: the `.deb` + `.zip` for
-#     `pointer-server`, community flavour, no signing, no release publishing.
+#     `pointer-server`, no signing, no release publishing.
+#
+# Flavour is an input, not a second copy of the file:
+#   · default `community` — unbound, no control plane (what this workflow has
+#     always produced).
+#   · `official` — `POINTER_EDITION=managed` + the readflowai control plane
+#     baked into both the binary and the web assets. `npm run server:build`
+#     fails closed if only one half got the address, so a half-bound package
+#     cannot reach a Release.
+# `release-win7-chrome63.yml` calls this once per flavour, in parallel.
 #
 # Triggered automatically on `feat/chrome63-win7-compat` (the old-browser branch),
-# and manually from any branch via "Run workflow".
+# manually from any branch via "Run workflow", and via `workflow_call`.
 #
 # Artifacts land under the run's **Artifacts** section — no tag, no Release,
 # nothing is published anywhere.
@@ -20,13 +29,25 @@ on:
   push:
     branches:
       - feat/chrome63-win7-compat
+  workflow_call:
+    inputs:
+      edition:
+        description: 'community（默认，不绑定控制面）或 official（POINTER_EDITION=managed + readflowai 控制面）'
+        required: false
+        type: string
+        default: community
 
 permissions:
   contents: read
 
 # A newer push on the same ref supersedes an in-flight build.
+#
+# 口味也进组名：发布流水线会在**同一次运行**里并行调这个工作流两次
+# （community + official），组名相同 + `cancel-in-progress` 会让后一个调用
+# 掐掉前一个。push / 手动触发时 `inputs.edition` 为空 → 落回 community，
+# 组名语义和以前一致。
 concurrency:
-  group: build-linux-server-${{ github.ref }}
+  group: build-linux-server-${{ inputs.edition || 'community' }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -94,13 +115,15 @@ jobs:
       - name: Install frontend dependencies
         run: npm install
 
-      # Community flavour: no control-plane binding, no updater key, no signing.
-      # `POINTER_EDITION` is deliberately left unset so `resolveReleaseLabel`
-      # falls back to `community`.
-      - name: Build community server
+      # community：不绑定控制面，`POINTER_EDITION` 留空，`resolveReleaseLabel`
+      # 回落到 community。official：编译期注入 readflowai 控制面，`server:build`
+      # 会核对二进制和前端两侧都带上了地址，半绑定的包直接失败。
+      - name: Build ${{ inputs.edition || 'community' }} server
         run: npm run server:build
         env:
-          POINTER_PACKAGE_LABEL: community
+          POINTER_PACKAGE_LABEL: ${{ inputs.edition || 'community' }}
+          POINTER_EDITION: ${{ inputs.edition == 'official' && 'managed' || '' }}
+          POINTER_API_BASE: ${{ inputs.edition == 'official' && 'https://ptr.readflowai.com' || '' }}
 
       - name: List artifacts
         run: |
@@ -122,7 +145,9 @@ jobs:
       - name: Upload packages
         uses: actions/upload-artifact@v4
         with:
-          name: pointer-server-linux-community
+          # 名字跟口味走：默认 community 时和以前一样是
+          # `pointer-server-linux-community`。
+          name: pointer-server-linux-${{ inputs.edition || 'community' }}
           path: |
             target/release/bundle/deb/*.deb
             target/release/pointer-server-bundle/*.zip

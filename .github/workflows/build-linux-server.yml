@@ -16,8 +16,12 @@
 #     cannot reach a Release.
 # `release-win7-chrome63.yml` calls this once per flavour, in parallel.
 #
-# Triggered automatically on `feat/chrome63-win7-compat` (the old-browser branch),
-# manually from any branch via "Run workflow", and via `workflow_call`.
+# Triggered manually from any branch via "Run workflow", and via
+# `workflow_call` (the Win7 / Chrome63 tag release calls it once per flavour).
+# **No branch push trigger**: it used to fire on every push to the old-browser
+# branch, which built the same server code twice — once as a smoke build and
+# again as the release artifact. The server rarely changes on that branch, and
+# `CI` already covers server checks on `main`; a manual run is enough.
 #
 # Artifacts land under the run's **Artifacts** section — no tag, no Release,
 # nothing is published anywhere.
@@ -26,9 +30,6 @@ name: Build Linux Server
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - feat/chrome63-win7-compat
   workflow_call:
     inputs:
       edition:

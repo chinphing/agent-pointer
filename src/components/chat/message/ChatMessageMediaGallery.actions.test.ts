@@ -66,6 +66,9 @@ function attachment(overrides: Partial<RenderableAttachment>): RenderableAttachm
 
 const HOST_PATH = '/Users/me/a.png'
 
+/** 图片 / 视频走大面积渲染，需要可用的预览地址（data: 才算可用）。 */
+const IMAGE_PREVIEW = 'data:image/png;base64,iVBORw0KGgo='
+
 const KINDS: Array<Pick<RenderableAttachment, 'kind' | 'fileName' | 'mimeType'>> = [
   { kind: 'image', fileName: 'a.png', mimeType: 'image/png' },
   { kind: 'video', fileName: 'b.mp4', mimeType: 'video/mp4' },
@@ -145,7 +148,10 @@ describe('ChatMessageMediaGallery attachment actions', () => {
   })
 
   it('keeps the desktop overlay hover-only and always renders the touch trigger', async () => {
-    const host = mountGallery([attachment({ localAbsPath: HOST_PATH })])
+    // 带预览地址的图片才走图片分支（overlay 变体）。
+    const host = mountGallery([
+      attachment({ localAbsPath: HOST_PATH, previewUrl: IMAGE_PREVIEW })
+    ])
     await flush()
 
     // 桌面端：浮层默认隐藏，靠 group-hover 展开（触屏的显示切换在组件 scoped CSS 里）。
@@ -155,6 +161,74 @@ describe('ChatMessageMediaGallery attachment actions', () => {
     expect(hover!.classList.contains('group-hover/media-attachment:flex')).toBe(true)
     // 触屏：常驻 ⋯ 按钮始终在 DOM 里，点开是同一组动作。
     expect(touchTrigger(host)).not.toBeNull()
+  })
+
+  it('keeps image actions in the overlay variant, out of the layout flow', async () => {
+    const host = mountGallery([
+      attachment({ localAbsPath: HOST_PATH, previewUrl: IMAGE_PREVIEW })
+    ])
+    await flush()
+
+    const root = host.querySelector('.attachment-actions-root') as HTMLElement
+    expect(root.dataset.variant).toBe('overlay')
+    expect(root.className).toContain('absolute')
+    expect(root.className).toContain('top-2')
+    // 图片本身不被包进紧凑行。
+    expect(host.querySelector('.attachment-compact-row')).toBeNull()
+  })
+
+  it.each(['audio', 'file'] as const)(
+    'puts %s actions inline on a compact row instead of covering the name',
+    async kind => {
+      const host = mountGallery([
+        attachment({
+          kind,
+          fileName: '报表.xlsx',
+          mimeType: kind === 'audio' ? 'audio/mp4' : 'application/vnd.ms-excel',
+          localAbsPath: HOST_PATH
+        })
+      ])
+      await flush()
+
+      // 紧凑行：内容 + 右侧动作，统一 240×38 给按钮留位置。
+      const row = host.querySelector('.attachment-compact-row') as HTMLElement
+      expect(row).not.toBeNull()
+      expect(row.className).toContain('min-w-[240px]')
+      expect(row.className).toContain('min-h-[38px]')
+
+      const root = row.querySelector('.attachment-actions-root') as HTMLElement
+      expect(root.dataset.variant).toBe('inline')
+      // 不再是绝对定位的浮层 —— 这正是文件名被盖住的原因。
+      expect(root.className).not.toContain('absolute')
+      expect(root.className).not.toContain('right-2')
+      // 按钮组的宽度一直占着，hover 只切可见性，整行不抖。
+      expect(hoverHost(row)!.classList.contains('invisible')).toBe(true)
+      expect(hoverHost(row)!.classList.contains('group-hover/media-attachment:visible')).toBe(true)
+      expect(touchTrigger(row)).not.toBeNull()
+    }
+  )
+
+  it('truncates long file names instead of letting them run under the buttons', async () => {
+    const host = mountGallery([
+      attachment({
+        kind: 'file',
+        fileName: '很长的报表文件名'.repeat(6) + '.xlsx',
+        mimeType: 'application/vnd.ms-excel',
+        localAbsPath: HOST_PATH
+      })
+    ])
+    await flush()
+
+    const row = host.querySelector('.attachment-compact-row') as HTMLElement
+    const capsule = row.querySelector('button') as HTMLElement
+    // flex-1 min-w-0：内容让位给动作按钮，文件名自己省略号。
+    expect(capsule.className).toContain('flex-1')
+    expect(capsule.className).toContain('min-w-0')
+    // 文件类型徽标也是 span，按文案挑出文件名那个。
+    const name = [...capsule.querySelectorAll('span')].find(el =>
+      (el.textContent ?? '').includes('很长的报表文件名')
+    ) as HTMLElement
+    expect(name.className).toContain('truncate')
   })
 
   it('opens the same actions from the touch trigger', async () => {

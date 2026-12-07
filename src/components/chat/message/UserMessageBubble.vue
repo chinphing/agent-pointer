@@ -96,6 +96,21 @@ const actionsFor = useAttachmentActions({
   onReveal: onRevealInFinder,
   onCopyFailed: () => chat.showUiToast(t('common.copyFailed'), 'error')
 })
+
+type AttachmentLayout = 'image' | 'video' | 'compact'
+
+/**
+ * 图片 / 视频是大面积内容，动作浮层压在右上角不影响识别。
+ * 音频、文件胶囊、网页端下载胶囊是紧凑行，动作改成排在右侧，不再盖住文件名。
+ * 顺序与原渲染分支一致（用户气泡的视频不看预览地址，直接整块渲染）。
+ */
+function layoutOf(att: RenderableAttachment): AttachmentLayout {
+  if (att.kind === 'image' && mediaSrc(att)) return 'image'
+  if (showsWebDownloadOnly(att)) return 'compact'
+  if (att.kind === 'audio') return 'compact'
+  if (att.kind === 'video') return 'video'
+  return 'compact'
+}
 </script>
 
 <template>
@@ -114,68 +129,83 @@ const actionsFor = useAttachmentActions({
       >
         <template v-for="att in attachments" :key="att.id">
           <div class="relative group/media-attachment">
-            <ZoomableImage
-              v-if="att.kind === 'image' && mediaSrc(att)"
-              :src="mediaSrc(att)!"
-              :alt="att.fileName"
-            />
-            <button
-              v-else-if="showsWebDownloadOnly(att)"
-              type="button"
-              class="inline-flex max-w-full items-center gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs text-foreground cursor-pointer transition-colors hover:bg-muted/50"
-              :title="t('chat.downloadFile', { name: att.fileName })"
-              @click="onDownloadAttachment(att)"
-            >
-              <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
-              <span class="truncate max-w-[200px]">{{ att.fileName }}</span>
-              <Download class="h-3.5 w-3.5 shrink-0 text-muted" />
-              <span class="shrink-0 text-muted">{{ t('chat.s_f26ef9') }}</span>
-            </button>
-            <div
-              v-else-if="att.kind === 'audio'"
-              class="flex flex-col gap-1 items-end max-w-sm"
-            >
-              <ChatAudioPlayer
-                variant="user"
-                :src="mediaSrc(att)"
-              />
-              <ChatAudioTranscript
-                v-if="att.derivedText?.trim()"
-                :text="att.derivedText.trim()"
-                align="end"
-              />
-            </div>
-            <div
-              v-else-if="att.kind === 'video'"
-              class="w-full max-w-sm rounded-xl border border-border bg-muted/30 px-3 py-2"
-            >
-              <p class="text-[11px] text-muted mb-1 truncate" :title="att.fileName">{{ att.fileName }}</p>
-              <video
-                v-if="mediaSrc(att)"
-                controls
-                preload="metadata"
-                class="w-full max-h-64 rounded-lg"
+            <!-- 图片 / 视频：动作浮层压在右上角，不占布局。 -->
+            <template v-if="layoutOf(att) === 'image'">
+              <ZoomableImage
                 :src="mediaSrc(att)!"
+                :alt="att.fileName"
               />
-            </div>
-            <button
-              v-else-if="isOpenableFileAttachment(att.kind)"
-              type="button"
-              class="inline-flex items-center gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs text-foreground cursor-pointer transition-colors hover:bg-muted/50"
-              :title="t('chat.openFile', { name: att.fileName })"
-              @click="onOpenAttachment(att)"
-            >
-              <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
-              <span class="truncate max-w-[240px]">{{ att.fileName }}</span>
-            </button>
+              <ChatAttachmentActions :att="att" :actions="actionsFor(att)" />
+            </template>
+            <template v-else-if="layoutOf(att) === 'video'">
+              <div
+                class="w-full max-w-sm rounded-xl border border-border bg-muted/30 px-3 py-2"
+              >
+                <p class="text-[11px] text-muted mb-1 truncate" :title="att.fileName">{{ att.fileName }}</p>
+                <video
+                  v-if="mediaSrc(att)"
+                  controls
+                  preload="metadata"
+                  class="w-full max-h-64 rounded-lg"
+                  :src="mediaSrc(att)!"
+                />
+              </div>
+              <ChatAttachmentActions :att="att" :actions="actionsFor(att)" />
+            </template>
+            <!-- 紧凑行（下载胶囊 / 音频 / 文件胶囊）：内容 + 右侧行内动作，统一 240×38。 -->
             <div
               v-else
-              class="inline-flex items-center gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs text-foreground"
+              class="attachment-compact-row flex items-center gap-2 min-w-[240px] min-h-[38px]"
             >
-              <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
-              <span class="truncate max-w-[240px]" :title="att.fileName">{{ att.fileName }}</span>
+              <button
+                v-if="showsWebDownloadOnly(att)"
+                type="button"
+                class="inline-flex flex-1 min-w-0 items-center gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs text-foreground cursor-pointer transition-colors hover:bg-muted/50"
+                :title="t('chat.downloadFile', { name: att.fileName })"
+                @click="onDownloadAttachment(att)"
+              >
+                <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
+                <span class="truncate max-w-[200px]">{{ att.fileName }}</span>
+                <Download class="h-3.5 w-3.5 shrink-0 text-muted" />
+                <span class="shrink-0 text-muted">{{ t('chat.s_f26ef9') }}</span>
+              </button>
+              <div
+                v-else-if="att.kind === 'audio'"
+                class="flex flex-1 flex-col gap-1 items-end max-w-sm"
+              >
+                <ChatAudioPlayer
+                  variant="user"
+                  :src="mediaSrc(att)"
+                />
+                <ChatAudioTranscript
+                  v-if="att.derivedText?.trim()"
+                  :text="att.derivedText.trim()"
+                  align="end"
+                />
+              </div>
+              <button
+                v-else-if="isOpenableFileAttachment(att.kind)"
+                type="button"
+                class="inline-flex flex-1 min-w-0 items-center gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs text-foreground cursor-pointer transition-colors hover:bg-muted/50"
+                :title="t('chat.openFile', { name: att.fileName })"
+                @click="onOpenAttachment(att)"
+              >
+                <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
+                <span class="truncate max-w-[240px]">{{ att.fileName }}</span>
+              </button>
+              <div
+                v-else
+                class="inline-flex flex-1 min-w-0 items-center gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs text-foreground"
+              >
+                <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
+                <span class="truncate max-w-[240px]" :title="att.fileName">{{ att.fileName }}</span>
+              </div>
+              <ChatAttachmentActions
+                :att="att"
+                :actions="actionsFor(att)"
+                variant="inline"
+              />
             </div>
-            <ChatAttachmentActions :att="att" :actions="actionsFor(att)" />
           </div>
         </template>
       </div>

@@ -268,6 +268,36 @@ describe('UserMessageBubble attachment actions', () => {
     // 两边都走 lib/attachmentActions 的同一份实现：动作、顺序、文案必须一致。
     expect(actionTitles(hoverHost(userHost))).toEqual(actionTitles(hoverHost(galleryHost)))
   })
+
+  it('keeps the video overlay and moves compact-row actions inline', async () => {
+    const videoHost = mountUserBubble(
+      userMessage([mediaAttachment({ kind: 'video', fileName: 'b.mp4', mimeType: 'video/mp4' })])
+    )
+    await flush()
+    const videoRoot = videoHost.querySelector('.attachment-actions-root') as HTMLElement
+    expect(videoRoot.dataset.variant).toBe('overlay')
+    expect(videoRoot.className).toContain('absolute')
+    expect(videoHost.querySelector('.attachment-compact-row')).toBeNull()
+
+    const fileHost = mountUserBubble(
+      userMessage([
+        mediaAttachment({ kind: 'file', fileName: '报表.xlsx', mimeType: 'application/vnd.ms-excel' })
+      ])
+    )
+    await flush()
+    const row = fileHost.querySelector('.attachment-compact-row') as HTMLElement
+    expect(row.className).toContain('min-w-[240px]')
+    expect(row.className).toContain('min-h-[38px]')
+    const fileRoot = row.querySelector('.attachment-actions-root') as HTMLElement
+    expect(fileRoot.dataset.variant).toBe('inline')
+    expect(fileRoot.className).not.toContain('absolute')
+    // 动作内容不随变体改变：还是同一组。
+    expect(actionTitles(hoverHost(row))).toEqual([
+      '打开 报表.xlsx',
+      '复制文件路径',
+      '显示文件位置'
+    ])
+  })
 })
 
 describe('attachment actions live in one place', () => {

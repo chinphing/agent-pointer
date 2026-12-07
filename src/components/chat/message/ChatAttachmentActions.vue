@@ -1,17 +1,48 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { MoreHorizontal } from 'lucide-vue-next'
 import type { RenderableAttachment } from '../../../lib/messageNormalizer'
 import type { ChatAttachmentAction } from '../../../lib/attachmentActions'
 
 const { t } = useI18n()
 
-defineProps<{
-  att: RenderableAttachment
-  actions: ChatAttachmentAction[]
-}>()
+const props = withDefaults(
+  defineProps<{
+    att: RenderableAttachment
+    actions: ChatAttachmentAction[]
+    /**
+     * overlay：绝对定位在附件右上角，不参与布局。图片 / 视频这种大面积内容用它。
+     * inline：不定位，作为行内元素排在紧凑行右侧，不会盖住文件名 / 波形。
+     */
+    variant?: 'overlay' | 'inline'
+  }>(),
+  { variant: 'overlay' }
+)
+
+const rootClass = computed(() =>
+  props.variant === 'inline'
+    ? 'relative z-10 flex shrink-0 items-center'
+    : 'absolute top-2 right-2 z-10 flex flex-col items-end'
+)
+
+/**
+ * 行内变体用 invisible 而不是 hidden：按钮组的宽度一直占着，
+ * hover 时只切换可见性，整行不会因为多出一排按钮而抖动。
+ */
+const hoverLayerClass = computed(() =>
+  props.variant === 'inline'
+    ? 'invisible group-hover/media-attachment:visible flex gap-1 bg-background/80 backdrop-blur-sm rounded-lg p-1 shadow border border-border'
+    : 'hidden group-hover/media-attachment:flex gap-1 bg-background/80 backdrop-blur-sm rounded-lg p-1 shadow border border-border'
+)
+
+/** 行内变体的菜单挂在行下方（绝对定位），不会把整行撑高。 */
+const sheetClass = computed(() =>
+  props.variant === 'inline'
+    ? 'absolute right-0 top-full z-20 mt-1 flex flex-col gap-0.5 rounded-lg border border-border bg-background/95 p-1 shadow'
+    : 'mt-1 flex flex-col gap-0.5 rounded-lg border border-border bg-background/95 p-1 shadow'
+)
 
 const open = ref(false)
 const rootRef = ref<HTMLElement | null>(null)
@@ -40,14 +71,17 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <!-- 动作浮层定位在附件右上角：绝对定位，不参与布局。 -->
+  <!-- overlay：定位在附件右上角，不参与布局。inline：排在紧凑行右侧。 -->
   <div
     ref="rootRef"
-    class="absolute top-2 right-2 z-10 flex flex-col items-end"
+    class="attachment-actions-root"
+    :class="rootClass"
+    :data-variant="variant"
   >
     <!-- 桌面端：悬停浮层（与图片 / 视频原有的那层一致，触屏由样式隐藏）。 -->
     <div
-      class="attachment-actions-hover hidden group-hover/media-attachment:flex gap-1 bg-background/80 backdrop-blur-sm rounded-lg p-1 shadow border border-border"
+      class="attachment-actions-hover"
+      :class="hoverLayerClass"
     >
       <button
         v-for="action in actions"
@@ -75,7 +109,8 @@ onBeforeUnmount(() => {
     </button>
     <div
       v-if="open"
-      class="attachment-actions-sheet mt-1 flex flex-col gap-0.5 rounded-lg border border-border bg-background/95 p-1 shadow"
+      class="attachment-actions-sheet"
+      :class="sheetClass"
     >
       <button
         v-for="action in actions"

@@ -94,9 +94,21 @@ jobs:
       - name: Stage the release assets
         run: |
           set -euo pipefail
-          shopt -s nullglob
           mkdir -p release-assets
 
+          # 按文件名递归查找，不假设产物是平铺的。
+          #
+          # `upload-artifact@v4` 保留每个文件相对于**全部匹配路径的公共祖先**的
+          # 目录结构，所以同一个工作流上传的东西，下载回来不一定在同层：
+          #   · 服务端把 `target/release/bundle/deb/*.deb` 和仓库根的
+          #     `SHA256SUMS.txt` 一起传 → 公共祖先是仓库根 → 落成
+          #     `target/release/bundle/deb/x.deb`；
+          #   · Win7 在线包把 `target/x86_64-win7-windows-msvc/release/pointer-app.exe`
+          #     和 `target/release/bundle/nsis/*.exe` 一起传 → 公共祖先是 `target/`。
+          # 以前这里写死平铺路径，产物一变就静默取到零个文件，publish 报
+          # 「no build produced a releasable asset」（run 47765373676）。改成按名字
+          # 递归找，以后上传路径怎么调整都不会再空转。
+          #
           # Windows 客户端。在线包与离线包在各自产物里都叫
           # `Pointer_<version>_x64-setup.exe`，版本号直接从文件名里取，
           # 不读 package.json —— 安装包的版本以它自己的名字为准。
@@ -109,29 +121,38 @@ jobs:
               offline="artifacts/pointer-win7-client-offline"
             fi
 
-            for src in "$online"/Pointer_*_x64-setup.exe; do
-              ver="${src##*/Pointer_}"
-              ver="${ver%_x64-setup.exe}"
-              cp "$src" "release-assets/Pointer-win7-${edition}-${ver}-x64-setup.exe"
-            done
+            if [ -d "$online" ]; then
+              while IFS= read -r src; do
+                [ -n "$src" ] || continue
+                ver="${src##*/Pointer_}"
+                ver="${ver%_x64-setup.exe}"
+                cp "$src" "release-assets/Pointer-win7-${edition}-${ver}-x64-setup.exe"
+              done <<< "$(find "$online" -type f -name 'Pointer_*_x64-setup.exe' -print)"
+            fi
 
             # 离线包内置 WebView2 109 固定版运行时与 UCRT，Win7 裸机能直接装。
-            for src in "$offline"/Pointer_*_x64-setup.exe; do
-              ver="${src##*/Pointer_}"
-              ver="${ver%_x64-setup.exe}"
-              cp "$src" "release-assets/Pointer-win7-${edition}-${ver}-x64-offline-setup.exe"
-            done
+            # 在线包与离线包是两个不同的产物，各自在自己的目录里找，不会串。
+            if [ -d "$offline" ]; then
+              while IFS= read -r src; do
+                [ -n "$src" ] || continue
+                ver="${src##*/Pointer_}"
+                ver="${ver%_x64-setup.exe}"
+                cp "$src" "release-assets/Pointer-win7-${edition}-${ver}-x64-offline-setup.exe"
+              done <<< "$(find "$offline" -type f -name 'Pointer_*_x64-setup.exe' -print)"
+            fi
           done
 
           # 服务端的 deb / zip 名字里已经带口味
           # （scripts/rename-release-assets.mjs 的 serverZipBaseName / serverDebBaseName），
           # 照搬即可。产物里的 SHA256SUMS.txt 列的是仓库相对路径，对下载的人没用，
-          # 所以跳过它，最后对本页资产统一重算一份。
+          # 所以只按扩展名收 deb / zip，跳过它，最后对本页资产统一重算一份。
           for edition in community official; do
-            for src in artifacts/pointer-server-linux-"$edition"/*.deb \
-                       artifacts/pointer-server-linux-"$edition"/*.zip; do
+            server="artifacts/pointer-server-linux-$edition"
+            [ -d "$server" ] || continue
+            while IFS= read -r src; do
+              [ -n "$src" ] || continue
               cp "$src" "release-assets/${src##*/}"
-            done
+            done <<< "$(find "$server" -type f \( -name '*.deb' -o -name '*.zip' \) -print)"
           done
 
           # 四个任务全红时这里必须红，不能拿一个空 Release 顶上。

@@ -93,7 +93,11 @@ STAGE_DIRS = [
     ("src-tauri/ucrt-x64", False),
 ]
 
-WORKFLOW = ".github/workflows/win7-client.yml"
+# The reusable workflow that holds the actual build + packaging steps. The
+# `win7-client.yml` entry point is only a `workflow_call` shell now, so pointing
+# here at it made `repo` fail with "could not locate the offline/online
+# packaging steps" and killed the job before anything was packaged.
+WORKFLOW = ".github/workflows/win7-client-build.yml"
 WIN7_CONFIG = "src-tauri/tauri.win7-fixed.conf.json"
 VENDOR_OPTIONS = "vendor/webview2-com/src/options.rs"
 OVERRIDE_ENV = "POINTER_WEBVIEW2_TARGET_VERSION"

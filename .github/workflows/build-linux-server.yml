@@ -137,15 +137,37 @@ jobs:
           echo "--- zip ---"
           ls -lh target/release/pointer-server-bundle/ || echo "(no zip produced)"
 
-      - name: Checksums
+      # 平铺后再上传，不能直接传 `target/...` 那几串路径。
+      #
+      # `upload-artifact@v4` 会保留每个文件相对于**全部匹配路径的公共祖先**的
+      # 目录结构。`SHA256SUMS.txt` 在仓库根，公共祖先就是仓库根，于是下载回来是
+      # `artifacts/pointer-server-linux-community/target/release/bundle/deb/x.deb`。
+      # 发布工作流按平铺路径取文件，一条都取不到（run 47765373676 的 publish
+      # 就是这样红的）。`release.yml` 的做法是先
+      # `rename-release-assets.mjs --dest release-assets` 把文件摊平到一层再传，
+      # 这里对齐同一形态：先拷进 `release-assets/`，只传这个目录。
+      - name: Stage the release assets
         run: |
+          set -euo pipefail
           shopt -s nullglob
           files=(target/release/bundle/deb/*.deb target/release/pointer-server-bundle/*.zip)
           if [ ${#files[@]} -eq 0 ]; then
             echo "::error::build produced no package"
             exit 1
           fi
-          sha256sum "${files[@]}" | tee SHA256SUMS.txt
+
+          rm -rf release-assets
+          mkdir -p release-assets
+          # 只按 basename 拷：deb / zip 的名字里已经带口味和版本
+          # （scripts/build-server-deb.mjs 的 serverDebBaseName、
+          # scripts/package-server.mjs 的 serverZipBaseName），和正式版一致。
+          for src in "${files[@]}"; do
+            cp "$src" "release-assets/${src##*/}"
+          done
+
+          # 校验和跟着资产走，路径相对于目录本身才有意义。
+          ( cd release-assets && sha256sum *.deb *.zip | sort -k2 > SHA256SUMS.txt )
+          ls -l release-assets
 
       - name: Upload packages
         uses: actions/upload-artifact@v4
@@ -153,10 +175,8 @@ jobs:
           # 名字跟口味走：默认 community 时和以前一样是
           # `pointer-server-linux-community`。
           name: pointer-server-linux-${{ inputs.edition || 'community' }}
-          path: |
-            target/release/bundle/deb/*.deb
-            target/release/pointer-server-bundle/*.zip
-            SHA256SUMS.txt
+          # 单个 glob → 全部文件落在产物根目录，下载回来是平铺的。
+          path: release-assets/*
           # A green run with zero artifacts is the failure mode worth catching.
           if-no-files-found: error
           retention-days: 30

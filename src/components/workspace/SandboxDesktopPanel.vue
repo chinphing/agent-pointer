@@ -31,8 +31,9 @@
         <Hand v-if="!viewOnly" class="h-3.5 w-3.5" />
         <MousePointer v-else class="h-3.5 w-3.5" />
       </button>
+      <!-- 断开 / 失败时也要能重连：只有 connecting 时藏起来（那时点了也没用，只会误导）。 -->
       <button
-        v-if="connected || state === 'error'"
+        v-if="reconnectable"
         type="button"
         class="workspace-tab desktop-toolbar-btn shrink-0"
         :title="t('workspace.desktopReconnect')"
@@ -112,11 +113,28 @@
         </button>
       </div>
 
+      <!--
+        断开 / 失败时「点重连继续」这句话本身就是入口：外层仍然穿透（别挡住画面里的远程
+        光标），只有这行文字自己吃事件。connecting 时是纯提示，不可点。
+      -->
       <div
         v-if="!connected"
         class="pointer-events-none absolute inset-0 grid place-items-center p-6 text-center"
       >
-        <p class="max-w-72 text-xs leading-relaxed" :class="state === 'error' ? 'text-danger' : 'text-muted'">
+        <button
+          v-if="reconnectable"
+          type="button"
+          class="pointer-events-auto max-w-72 cursor-pointer rounded-md px-3 py-1.5 text-xs leading-relaxed transition hover:bg-white/10"
+          :class="state === 'error' ? 'text-danger' : 'text-muted'"
+          @click="emit('reconnect')"
+        >
+          {{ statusText }}
+        </button>
+        <p
+          v-else
+          class="max-w-72 text-xs leading-relaxed"
+          :class="state === 'error' ? 'text-danger' : 'text-muted'"
+        >
           {{ statusText }}
         </p>
       </div>
@@ -199,6 +217,12 @@ const fullscreenClass = computed(() => {
 let rfb: RFB | null = null
 
 const connected = computed(() => state.value === 'connected')
+
+/**
+ * 有没有「重连」这个动作可做：断开和失败都要给入口，connecting 时不给
+ * （正在连，再点一次没有意义，按钮只会误导）。工具栏和中央提示共用这一个判断。
+ */
+const reconnectable = computed(() => state.value !== 'connecting')
 
 const statusText = computed(() => {
   switch (state.value) {

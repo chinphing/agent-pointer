@@ -82,6 +82,10 @@ pub async fn run_chat(
 ) -> Result<()> {
     // 本轮 AI 工作区间起点（排除前端 dispatch / 排队 / 网络传输），Done 事件携带。
     let run_started_at_ms = super::util::now_ms();
+    // 空闲清扫要能看见「这一轮在跑」：IM 通道等入口直接调 `run_chat`、不经
+    // `RunDispatcher`，只在 dispatcher 登记会漏掉。guard 随函数返回掉落
+    // （正常结束 / early return / panic 都算）。
+    let _turn = crate::run_activity::TurnGuard::enter(&conversation_id);
     // Canonical skill source: user_settings.agentSkillOverrides (request overrides
     // only when non-empty, e.g. tests). Legacy enabledSkillIds is ignored.
     let agent_skill_overrides = if agent_skill_overrides.is_empty() {

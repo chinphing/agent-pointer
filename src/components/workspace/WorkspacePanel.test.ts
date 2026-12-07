@@ -22,6 +22,62 @@ const chatState = vi.hoisted(() => {
   })
 })
 
+/**
+ * 接管面板用到的桌面端点 / 活跃心跳。`getSandboxDesktop` 默认返回 null（面板不出现），
+ * 单个用例里再按需覆盖。
+ */
+const desktopApi = vi.hoisted(() => ({
+  getSandboxDesktop: vi.fn(
+    async (): Promise<{ url: string; wsUrl: string | null; password: string | null } | null> => null
+  ),
+  setSandboxDesktopActive: vi.fn(async () => undefined),
+  setSandboxDesktopSize: vi.fn(async () => undefined)
+}))
+
+/**
+ * noVNC 实例：接管面板只在「挂载」时连一次，数实例就能判断面板是被重挂了、
+ * 还是原地复用了旧实例（原地复用时 URL 不变 → 根本不会重连）。
+ */
+const rfbMock = vi.hoisted(() => {
+  type Listener = (event: Event) => void
+  const instances: MockRfb[] = []
+  class MockRfb {
+    listeners = new Map<string, Listener>()
+    viewOnly = true
+    focusOnClick = false
+    scaleViewport = false
+    clipViewport = true
+    dragViewport = true
+    disconnected = 0
+    constructor(
+      public target: HTMLElement,
+      public url: string,
+      public options?: Record<string, unknown>
+    ) {
+      instances.push(this)
+    }
+    addEventListener(type: string, listener: Listener) {
+      this.listeners.set(type, listener)
+    }
+    removeEventListener(type: string) {
+      this.listeners.delete(type)
+    }
+    emit(type: string) {
+      this.listeners.get(type)?.(new Event(type))
+    }
+    disconnect() {
+      this.disconnected += 1
+    }
+    focus() {}
+    blur() {}
+    clipboardPasteFrom() {}
+    sendKey() {}
+  }
+  return { instances, MockRfb }
+})
+
+vi.mock('@novnc/novnc/lib/rfb.js', () => ({ default: rfbMock.MockRfb }))
+
 vi.mock('../../lib/runtime', () => ({ isTauriRuntime: () => false }))
 vi.mock('../../lib/api', () => ({
   deleteWorkspacePath: vi.fn(async () => undefined),
@@ -42,7 +98,13 @@ vi.mock('../../lib/api', () => ({
   listWorkspaceDirectory: apiMocks.listWorkspaceDirectory,
   openPathWithDefaultApp: vi.fn(),
   readWorkspaceFile: apiMocks.readWorkspaceFile,
-  revealInFinder: vi.fn()
+  revealInFinder: vi.fn(),
+  // 接管面板（`defineAsyncComponent`，只有进接管页才加载）
+  getSandboxDesktop: desktopApi.getSandboxDesktop,
+  setSandboxDesktopActive: desktopApi.setSandboxDesktopActive,
+  setSandboxDesktopSize: desktopApi.setSandboxDesktopSize,
+  getSandboxDesktopClipboard: vi.fn(async () => ''),
+  setSandboxDesktopClipboard: vi.fn(async () => undefined)
 }))
 
 vi.mock('../../stores/chat', () => ({
@@ -73,6 +135,18 @@ async function settle() {
   await nextTick()
 }
 
+/**
+ * 等异步组件落地（`defineAsyncComponent` 要等动态 import 真正 resolve，跨宏任务）。
+ * 用轮询而不是固定 tick 数，免得依赖打包器的解析时机。
+ */
+async function waitFor(check: () => boolean, rounds = 60) {
+  for (let i = 0; i < rounds && !check(); i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await nextTick()
+  }
+  expect(check()).toBe(true)
+}
+
 function resetTestState() {
   chatState.generating = false
   chatState.current = null
@@ -90,6 +164,9 @@ function mountPanel(props: Record<string, unknown>) {
 
 beforeEach(() => {
   applyUiLocale('zh-CN')
+  // `clearAllMocks` 只清调用记录、不还原实现：默认值在这里重置，避免用例之间互相污染。
+  desktopApi.getSandboxDesktop.mockResolvedValue(null)
+  rfbMock.instances.length = 0
 })
 
 afterEach(() => {
@@ -145,6 +222,40 @@ describe('WorkspacePanel refresh behavior', () => {
       expect(apiMocks.getWorkspaceGitStatus).toHaveBeenCalledWith('/workspace', undefined)
     } finally {
       vi.useRealTimers()
+    }
+  })
+
+  it('backs off the background Git refresh after a failure and resets after recovery', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    // 挂载时的强制刷新就失败：TTL 应从 1.5s 退到 3s。
+    apiMocks.getWorkspaceGitStatus.mockRejectedValueOnce(new Error('workspace unavailable'))
+    mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+    await settle()
+    apiMocks.getWorkspaceGitStatus.mockClear()
+
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      // 失败后退避到 3s：1.6s 的 focus 不该再发请求（死循环重试就是这么被掐掉的）。
+      vi.advanceTimersByTime(1_600)
+      window.dispatchEvent(new Event('focus'))
+      await settle()
+      expect(apiMocks.getWorkspaceGitStatus).not.toHaveBeenCalled()
+
+      // 过了 3s 才重试；这次成功 → 立刻回到 1.5s 的正常节奏。
+      vi.advanceTimersByTime(1_600)
+      apiMocks.getWorkspaceGitStatus.mockResolvedValue({ changes: [] })
+      window.dispatchEvent(new Event('focus'))
+      await settle()
+      expect(apiMocks.getWorkspaceGitStatus).toHaveBeenCalledTimes(1)
+
+      vi.advanceTimersByTime(1_600)
+      window.dispatchEvent(new Event('focus'))
+      await settle()
+      expect(apiMocks.getWorkspaceGitStatus).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+      warn.mockRestore()
     }
   })
 
@@ -314,5 +425,46 @@ describe('WorkspacePanel Markdown references', () => {
     window.dispatchEvent(new MouseEvent('mouseup', { button: 0, clientX: 760, bubbles: true }))
     await settle()
     expect(panel?.classList.contains('is-resizing')).toBe(false)
+  })
+})
+
+describe('WorkspacePanel desktop reconnect', () => {
+  const endpoint = {
+    url: 'http://127.0.0.1:6080',
+    wsUrl: 'ws://127.0.0.1:6080/websockify',
+    password: null
+  }
+
+  it('端点不变时点重连也重挂面板：换一个 RFB 实例、用同一个 URL 重新连', async () => {
+    desktopApi.getSandboxDesktop.mockResolvedValue(endpoint)
+    const host = mountPanel({ workspaceRoot: '/workspace', conversationId: 'conv-1' })
+    await settle()
+
+    // 端点有了才出现接管页标签
+    const desktopTab = [...host.querySelectorAll<HTMLButtonElement>('.workspace-tab-icon')]
+      .find(tab => tab.getAttribute('aria-label') === t('workspace.desktopTab'))
+    expect(desktopTab).toBeTruthy()
+    desktopTab!.click()
+    await waitFor(() => rfbMock.instances.length === 1)
+
+    const firstScreen = host.querySelector('.desktop-screen')
+    expect(firstScreen).toBeTruthy()
+    expect(rfbMock.instances[0].url).toBe(endpoint.wsUrl)
+
+    // 对端断开（端口没变），点重连
+    rfbMock.instances[0].emit('disconnect')
+    await settle()
+    const reconnectBtn = host.querySelector<HTMLButtonElement>(
+      `[title="${t('workspace.desktopReconnect')}"]`
+    )
+    expect(reconnectBtn).toBeTruthy()
+    reconnectBtn!.click()
+
+    // 关键：URL 没变也必须重新建连——旧实例被 teardown，新实例拿同一个地址再连一次
+    await waitFor(() => rfbMock.instances.length === 2)
+    expect(rfbMock.instances[0].disconnected).toBe(1)
+    expect(rfbMock.instances[1].url).toBe(endpoint.wsUrl)
+    // 面板确实换了实例（重挂），不是原地复用
+    expect(host.querySelector('.desktop-screen')).not.toBe(firstScreen)
   })
 })

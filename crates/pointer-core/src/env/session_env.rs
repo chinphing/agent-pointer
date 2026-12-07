@@ -13,7 +13,7 @@
 //! 查不到环境，`effective_env()` 会按**部署档位**返回 `DeniedEnv`，admin 的宿主
 //! 工具全线报"工作区不存在"。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -87,10 +87,134 @@ fn binding_for(conversation_id: &str) -> Option<String> {
 }
 
 fn bindings_for_cache_id(cache_id: &str) -> usize {
+    conversations_for_cache_id(cache_id).len()
+}
+
+/// 绑到这个 cache id 上的会话（清扫要按会话判「有没有回合 / 终端在跑」）。
+fn conversations_for_cache_id(cache_id: &str) -> Vec<String> {
     conversation_bindings()
         .lock()
-        .map(|map| map.values().filter(|id| id.as_str() == cache_id).count())
-        .unwrap_or(0)
+        .map(|map| {
+            map.iter()
+                .filter(|(_, id)| id.as_str() == cache_id)
+                .map(|(conversation, _)| conversation.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 「这次绑定重建了容器」的会话标记。
+///
+/// 只在**原本有容器、这次被销毁重建**时打标；首次创建不打——否则每个新会话的
+/// 第一句话都会弹一次「环境已重建」。标记由回合开始处用
+/// [`take_rebuilt_flag`] 取走（取用即清除，一个回合只提示一次）。
+///
+/// **自愈内部的重建先暂存**（见 [`with_deferred_rebuild`]）：是否提示由重放结果
+/// 决定——重放把失败覆盖掉就不提示，否则用户这次操作确实失败了，得知道环境被
+/// 重置过。只有「回合开始发现容器已死」这类可见异常才无条件提示。
+fn rebuilt_sessions() -> &'static Mutex<HashSet<String>> {
+    static REBUILT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    REBUILT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+thread_local! {
+    /// 当前线程正在做「自愈内部的重建」：期间不打重建标记，先暂存。
+    static DEFERRED_REBUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 自愈重建期间暂存的重建标记（会话 id），由重放结果决定丢弃还是落盘。
+    static PENDING_REBUILT: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 在「自愈内部重建」标记下执行 `f`：期间任何 `note_rebuilt` 都**只暂存**，
+/// 由 [`discard_pending_rebuilds`] / [`surface_pending_rebuilds`] 定夺。
+///
+/// 自愈的恢复路径是「剔缓存 + 重新取环境」，重新取环境会走到
+/// `create_reporting` → `CreateOutcome::Rebuilt` → 打标。那条提示说的是
+/// 「你的运行环境被重建了」：如果这次失败随后被重放成功覆盖，用户不该感知；
+/// 如果没重放（`retryable: false`）或重放仍失败，提示必须留下。
+pub(crate) fn with_deferred_rebuild<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEFERRED_REBUILD.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = DEFERRED_REBUILD.with(|flag| flag.replace(true));
+    let _restore = Restore(previous);
+    f()
+}
+
+fn deferring_rebuild() -> bool {
+    DEFERRED_REBUILD.with(|flag| flag.get())
+}
+
+/// 丢掉暂存的重建标记：用户不会看到「运行环境已重建」。
+///
+/// 只在**这次失败已被重放成功覆盖**时调用。
+pub(crate) fn discard_pending_rebuilds() {
+    PENDING_REBUILT.with(|pending| pending.borrow_mut().clear());
+}
+
+/// 把暂存的重建标记落到真集合：下一回合用户会看到「运行环境已重建」。
+///
+/// 没重放（`retryable: false`）或重放仍失败时调用——用户这次操作确实失败了。
+pub(crate) fn surface_pending_rebuilds() {
+    let pending: Vec<String> =
+        PENDING_REBUILT.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
+    for conversation in pending {
+        insert_rebuilt(&conversation);
+    }
+}
+
+fn note_rebuilt(conversation_id: &str) {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return;
+    }
+    if deferring_rebuild() {
+        PENDING_REBUILT.with(|pending| pending.borrow_mut().push(cid.to_string()));
+        log::info!("sandbox rebuilt deferred (self-heal) conversation={cid}");
+        return;
+    }
+    insert_rebuilt(cid);
+}
+
+/// 真正打标（暂存路径与正常路径共用）。
+fn insert_rebuilt(conversation_id: &str) {
+    if let Ok(mut set) = rebuilt_sessions().lock() {
+        set.insert(conversation_id.to_string());
+    }
+}
+
+/// 测试用：模拟自愈重建内部的一次打标（真实路径由 `resolve_session_env` 触发）。
+#[cfg(test)]
+pub(crate) fn note_rebuilt_for_test(conversation_id: &str) {
+    note_rebuilt(conversation_id);
+}
+
+/// 给绑在某个 cache id 上的**所有**会话打重建标记。
+///
+/// 容器按 cache id 共享（登录用户一台），底层剔除缓存时手里只有 cache id；
+/// 它上面的每个会话下次起回合都会用这台新容器，所以都要提示。
+fn note_rebuilt_for_cache(cache_id: &str) {
+    for conversation in conversations_for_cache_id(cache_id) {
+        note_rebuilt(&conversation);
+    }
+}
+
+/// 本会话上次环境绑定是否发生过「重建」；取用即清除。
+///
+/// 调用点固定在 [`resolve_turn_session`] 之后、回合真正开跑之前
+/// （`chat_service::session_inner`），由它决定要不要给用户一条提示。
+pub fn take_rebuilt_flag(conversation_id: &str) -> bool {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return false;
+    }
+    rebuilt_sessions()
+        .lock()
+        .map(|mut set| set.remove(cid))
+        .unwrap_or(false)
 }
 
 /// 生效的沙箱配额。
@@ -278,9 +402,10 @@ pub fn env_for_user(user_key: &str) -> Option<Arc<dyn Environment>> {
     }
     if let Ok(mut map) = docker_cache().lock() {
         evict_idle_docker(&mut map, Instant::now());
-        if let Some((hit, last_used)) = map.get_mut(&cache_id) {
-            *last_used = Instant::now();
-            return Some(hit.clone() as Arc<dyn Environment>);
+        // 和按会话查一样要校验存活：死容器继续递出去，调用方每条命令都会失败，
+        // 而且 `last_used` 被不断刷新，空闲淘汰永远等不到。
+        if let Some(hit) = cached_docker_alive(&mut map, &cache_id) {
+            return Some(hit as Arc<dyn Environment>);
         }
     }
     None
@@ -343,19 +468,15 @@ pub fn user_host_view_env_for(
     if uid.is_empty() && conv.is_empty() {
         anyhow::bail!("无法确定用户（空用户 id 且无会话 id）的数据卷宿主视图");
     }
-    let layout = crate::user_data_paths::ensure_user_layout(
-        uid,
-        conv,
-        crate::env::host_view_skill_bucket_mode(),
-    )?;
+    let buckets = crate::env::skill_bucket_mode_for_user(uid);
+    let layout = crate::user_data_paths::ensure_user_layout(uid, conv, buckets)?;
     let workspace = layout.data.join("workspaces");
     std::fs::create_dir_all(&workspace)
         .with_context(|| format!("create workspace {}", workspace.display()))?;
-    Ok(Arc::new(crate::env::LocalEnv::for_user(
-        layout.home,
-        layout.data,
-        workspace,
-    )))
+    Ok(Arc::new(
+        crate::env::LocalEnv::for_user(layout.home, layout.data, workspace)
+            .with_shared_skill_buckets_as_mount_points(buckets.is_mount_point()),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -676,9 +797,10 @@ pub fn env_for_conversation(conversation_id: &str) -> Option<Arc<dyn Environment
     }
     if let Ok(mut map) = docker_cache().lock() {
         evict_idle_docker(&mut map, Instant::now());
-        if let Some((hit, last_used)) = map.get_mut(&cache_id) {
-            *last_used = Instant::now();
-            return Some(hit.clone() as Arc<dyn Environment>);
+        // 工具层是「便宜取用」：容器停了就返回 None（顺便剔除缓存），
+        // 由调用方走 acquire 路径重建——这里不建容器。
+        if let Some(hit) = cached_docker_alive(&mut map, &cache_id) {
+            return Some(hit as Arc<dyn Environment>);
         }
     }
     None
@@ -840,7 +962,7 @@ pub fn resolve_turn_session(
         format!("解析会话执行档位失败（conversation={conversation_id} user={session_user_id}）")
     })?;
     if let Some(session) = current_session() {
-        if thread_env_reusable(&session, desired.tier, conversation_id) {
+        if snapshot_reusable(&session, desired.tier, conversation_id) {
             let workspace = session.workspace_root().to_string_lossy().into_owned();
             remember_execution_context(
                 conversation_id,
@@ -974,6 +1096,15 @@ fn thread_env_reusable(session: &SessionEnv, tier: Tier, conversation_id: &str) 
     }
 }
 
+/// 回合快照能否直接复用：档位 / 作用域相符，**并且后端资源还活着**。
+///
+/// 容器被 `docker stop` / OOM 杀掉后，快照里的实例仍然指向它。直接返回快照会让
+/// 整回合都打在死容器上；这里拦下来，让调用方继续走 [`resolve_session_env`]
+/// （docker 后端会剔除缓存并重建）。
+fn snapshot_reusable(session: &SessionEnv, tier: Tier, conversation_id: &str) -> bool {
+    thread_env_reusable(session, tier, conversation_id) && session.environment().is_alive_cheap()
+}
+
 /// 把解析结果绑到当前线程，并给出工具层该用的工作区根。
 ///
 /// `None`（local 档位）**也要绑**：绑一个工作区为 `fallback` 的 `LocalEnv`，
@@ -1071,7 +1202,7 @@ fn materialize_env(
     let session = match resolved {
         Some(env) => SessionEnv::wrap(session_user_id, conversation_id, env)?,
         None => {
-            let buckets = crate::env::host_view_skill_bucket_mode();
+            let buckets = crate::env::skill_bucket_mode_for_user(session_user_id);
             let layout = crate::user_data_paths::ensure_user_layout(
                 session_user_id,
                 conversation_id,
@@ -1572,6 +1703,54 @@ pub fn release(conversation_id: &str) {
     }
 }
 
+/// 会话删除时的容器处理：按**绑定粒度**分流。
+///
+/// 容器按 `cache_id` 绑定，粒度不一样：
+///
+/// - 匿名会话是会话级（`c:<conversation_id>:…`）——容器只服务这一个会话，
+///   删掉就该销毁；
+/// - 登录用户是用户级（`u:<user_key>:…`）——同一台容器服务该用户的其他会话和
+///   后续会话，删一个会话只该摘掉这条绑定。
+///
+/// 这是删除会话的**唯一**分岔点：桌面 IPC（`commands::delete_conversation`）与
+/// 网页 HTTP（`delete_conversation_handler`）都经 `ConversationStore::delete_conversation`
+/// 走到这里，两条入口不会各写一套而漂移。
+pub fn release_for_deleted_conversation(conversation_id: &str) {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return;
+    }
+    match binding_for(cid) {
+        Some(cache_id) if cache_id.starts_with("u:") => detach_conversation(cid),
+        _ => release(cid),
+    }
+}
+
+/// 只摘掉会话与容器的绑定，**不销毁容器**（登录用户级容器）。
+///
+/// 摘掉的东西：会话 → cache id 的绑定、local 档位会话缓存、接管页的 pin、
+/// envd 沙箱注册表里这一条、以及本会话的回合登记。容器本身保持运行，
+/// 该用户的其他会话 / 后续会话继续复用同一台。
+///
+/// 幂等：没有绑定、没有缓存、没有登记时都是空操作，重复调用不报错。
+pub fn detach_conversation(conversation_id: &str) {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = conversation_bindings().lock() {
+        map.remove(cid);
+    }
+    if let Ok(mut map) = local_cache().lock() {
+        map.remove(cid);
+    }
+    set_pinned(cid, false);
+    // envd 沙箱注册表按会话记：这条会话没了，记录也不该留着。
+    crate::env::sandbox_registry::forget(cid);
+    // 删除的会话不会再有回合；残留计数会让共享容器一直判成「在用」。
+    crate::run_activity::forget(cid);
+}
+
 /// 进程退出时统一回收。
 pub fn release_all() {
     let entries: Vec<Cached> = match cache().lock() {
@@ -1654,7 +1833,7 @@ fn docker_spec_for(
     // Before the container mounts home, copy org cache into this user's tree.
     materialize_org_packages_best_effort(session_user_id);
     let overlays_writable =
-        crate::env::mounts::skill_overlays_writable_for(session_user_id);
+        crate::env::mounts::MountPlan::overlays_writable_for(session_user_id);
     let mounts = MountPlan::for_session_with_options(
         &users_root,
         session_user_id,
@@ -1702,22 +1881,26 @@ pub fn adopt_docker_env(
         Tier::Desktop,
     )
     .ok()?;
-    let env = Arc::new(match crate::env::docker::DockerEnv::attach(spec.clone()) {
-        Ok(Some(env)) => env,
-        // 容器在、但规格变了（换镜像 / 改配额）或已经停了。轮询走到这里说明
-        // 用户正想看桌面，按当前规格重建——否则升级镜像后入口会凭空消失，
-        // 要等下一次跑工具才回来。
-        _ => {
-            if !crate::env::docker::DockerEnv::exists(&spec.container) {
-                return None;
+    let recovery = self_heal_recovery(conversation_id, session_user_id, &spec.workdir);
+    let env = Arc::new(
+        match crate::env::docker::DockerEnv::attach(spec.clone()) {
+            Ok(Some(env)) => env,
+            // 容器在、但规格变了（换镜像 / 改配额）或已经停了。轮询走到这里说明
+            // 用户正想看桌面，按当前规格重建——否则升级镜像后入口会凭空消失，
+            // 要等下一次跑工具才回来。
+            _ => {
+                if !crate::env::docker::DockerEnv::exists(&spec.container) {
+                    return None;
+                }
+                log::info!(
+                    "sandbox stale (docker) conversation={conversation_id} container={} → 按当前规格重建",
+                    spec.container
+                );
+                crate::env::docker::DockerEnv::create(spec).ok()?
             }
-            log::info!(
-                "sandbox stale (docker) conversation={conversation_id} container={} → 按当前规格重建",
-                spec.container
-            );
-            crate::env::docker::DockerEnv::create(spec).ok()?
         }
-    });
+        .with_recovery(recovery),
+    );
     log::info!(
         "sandbox adopted (docker) conversation={conversation_id} container={}",
         env.container_name()
@@ -1737,6 +1920,7 @@ pub fn adopt_docker_env(
         map.insert(cache_id.clone(), (env.clone(), Instant::now()));
     }
     remember_binding(conversation_id, &cache_id);
+    crate::env::sandbox_last_used::production().touch(env.container_name());
     Some(env as Arc<dyn Environment>)
 }
 
@@ -1770,6 +1954,22 @@ pub fn desktop_env_for_conversation(
     adopt_docker_env(&cfg, id, session_user_id, None)
 }
 
+/// 自愈恢复回调（注入数据面）：envd 判死时剔缓存 + 重建。
+///
+/// 数据面自己不知道会话是谁——「剔哪个缓存条目 / 用哪个工作区重建」只有这里知道。
+/// 重建的「运行环境已重建」标记先暂存（见 [`with_deferred_rebuild`]），由重放结果
+/// 决定丢弃还是落到用户面前。
+fn self_heal_recovery(
+    conversation_id: &str,
+    session_user_id: &str,
+    workspace_root: &Path,
+) -> crate::env::self_heal::RecoveryFn {
+    let conversation = conversation_id.to_string();
+    let user = session_user_id.to_string();
+    let workspace = workspace_root.to_path_buf();
+    Arc::new(move || crate::env::self_heal::rebuild_env(&conversation, &user, &workspace))
+}
+
 /// 创建或复用本地 Docker 容器作为会话环境。
 ///
 /// Docker 后端挂载用户级 `/home` + `/data`；会话 cwd 指向 `/data/workspaces/...`。
@@ -1800,27 +2000,46 @@ fn acquire_docker(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let spec = docker_spec_for(cfg, conversation_id, session_user_id, workspace_root, tier)?;
+    let recovery = self_heal_recovery(conversation_id, session_user_id, &spec.workdir);
     if let Ok(mut map) = docker_cache().lock() {
         if let Some(hit) = cached_docker_alive(&mut map, &cache_id) {
-            if hit.workspace_root() != spec.workdir {
+            let hit = if hit.workspace_root() != spec.workdir {
                 let updated = Arc::new(hit.with_workdir(spec.workdir.clone()));
                 map.insert(cache_id.clone(), (updated.clone(), Instant::now()));
-                remember_binding(conversation_id, &cache_id);
                 log::info!(
                     "sandbox workspace (docker) conversation={conversation_id} path={}",
                     spec.workdir.display()
                 );
-                return Ok(updated);
-            }
+                updated
+            } else {
+                hit
+            };
+            // 缓存里那份可能是登录预热建的（没有会话 → 没注入恢复回调），补上。
+            let hit = if hit.has_recovery() {
+                hit
+            } else {
+                let rebound = Arc::new((*hit).clone().with_recovery(recovery.clone()));
+                map.insert(cache_id.clone(), (rebound.clone(), Instant::now()));
+                rebound
+            };
             remember_binding(conversation_id, &cache_id);
             return Ok(hit);
         }
     }
-    let env = Arc::new(crate::env::docker::DockerEnv::create(spec)?);
+    let (created, outcome) = crate::env::docker::DockerEnv::create_reporting(spec)?;
+    let env = Arc::new(created.with_recovery(recovery));
+    if outcome == crate::env::docker::CreateOutcome::Rebuilt {
+        log::info!(
+            "sandbox rebuilt (docker) conversation={conversation_id} cache_id={cache_id} container={}",
+            env.container_name()
+        );
+        note_rebuilt(conversation_id);
+    }
     log::info!(
         "sandbox created (docker) conversation={conversation_id} cache_id={cache_id} container={}",
         env.container_name()
     );
+    crate::env::sandbox_last_used::production().touch(env.container_name());
     if let Ok(mut map) = docker_cache().lock() {
         map.insert(cache_id.clone(), (env.clone(), Instant::now()));
     }
@@ -1927,7 +2146,7 @@ fn acquire_remote(
     )?;
     materialize_org_packages_best_effort(session_user_id);
     let overlays_writable =
-        crate::env::mounts::skill_overlays_writable_for(session_user_id);
+        crate::env::mounts::MountPlan::overlays_writable_for(session_user_id);
     let mounts = MountPlan::for_session_with_options(
         &users_root,
         session_user_id,
@@ -1977,16 +2196,27 @@ fn acquire_remote(
     };
     // 先查注册表：应用重启后缓存是空的，但沙箱可能还活着。不认回就会新建一个，
     // 旧的挂到超时才消失（实测攒了 26 个 e2b-envd-* 容器）。
+    let recovery = self_heal_recovery(conversation_id, session_user_id, &spec.workspace_root);
+    let had_registry_entry = crate::env::sandbox_registry::lookup(conversation_id).is_some();
     let reattached =
         crate::env::sandbox_registry::reattach(conversation_id, &spec.template, |entry| {
             let env =
                 RemoteEnv::attach(&spec, entry.sandbox_id.clone(), entry.envd_url.clone()).ok()?;
             env.probe_alive().then(|| Arc::new(env))
-        });
+        })
+        // 认回来的沙箱同样要挂自愈回调（缓存里那份会直接给工具用）。
+        .map(|env| Arc::new((*env).clone().with_recovery(recovery.clone())));
 
     let env = match reattached {
         Some(env) => env,
         None => {
+            // 注册表里本来有沙箱、这次认不回来（探活失败 / 换了模板）→ 重建。
+            if had_registry_entry {
+                log::info!(
+                    "sandbox rebuilt conversation={conversation_id} (registry entry not reusable)"
+                );
+                note_rebuilt(conversation_id);
+            }
             let env = RemoteEnv::create(&spec).context("create remote env for session")?;
             log::info!(
                 "sandbox created conversation={conversation_id} sandbox={} envd={}",
@@ -2001,7 +2231,7 @@ fn acquire_remote(
                     template: spec.template.clone(),
                 },
             );
-            Arc::new(env)
+            Arc::new(env.with_recovery(recovery.clone()))
         }
     };
     if let Ok(mut map) = cache().lock() {
@@ -2018,12 +2248,12 @@ fn acquire_remote(
 }
 
 /// docker 后端的空闲淘汰：先 `docker rm -f`，再移出缓存。
-/// 取缓存里这个会话的容器，**并确认它还在**。
+/// 取缓存里这个会话的容器，**并确认它还在跑**。
 ///
-/// 容器可能在应用不知情的情况下消失：清理脚本、`docker system prune`、用户手动
-/// `docker rm`、宿主重启都会造成这种情况。只查缓存不校验存在性的话，这个会话会
-/// 一直打向已删除的容器——每条命令、每次截图都报 `No such container`，而且自己
-/// 永远回不来，只能等缓存空闲过期或重启应用。表现就是"环境突然不可用"。
+/// 容器可能在应用不知情的情况下停下：`docker stop`、OOM、`docker system prune`、
+/// 用户手动操作都会造成这种情况。只查缓存（或只查容器记录还在）的话，这个会话会
+/// 一直打向已停止的容器——每条命令、每次截图都报 `envd exec request failed`，而且
+/// 自己永远回不来；`last_used` 还被不断刷新，30 分钟空闲淘汰也永远等不到。
 ///
 /// 校验成本是一次 `docker inspect`（约 30ms），比随后必然发生的 `docker exec`
 /// 便宜一个量级，所以放在每次取环境时做，而不是等命令失败再补救。
@@ -2032,18 +2262,69 @@ fn cached_docker_alive(
     conversation_id: &str,
 ) -> Option<Arc<crate::env::docker::DockerEnv>> {
     let env = map.get(conversation_id)?.0.clone();
-    if crate::env::docker::DockerEnv::exists(env.container_name()) {
+    if env.is_alive_cheap() {
         if let Some((_, last_used)) = map.get_mut(conversation_id) {
             *last_used = Instant::now();
         }
+        // 落盘时间戳（1 分钟节流）：进程重启后清扫要靠它判「这个容器多久没用了」。
+        crate::env::sandbox_last_used::production().touch(env.container_name());
         return Some(env);
     }
+    drop_docker_entry(map, conversation_id, "container not running", true);
+    None
+}
+
+/// 从 docker 缓存里摘掉一个条目（**不销毁容器**）。
+///
+/// 抽取自 [`cached_docker_alive`] 的判死分支：自愈路径（envd 探活已死）要复用
+/// 同一套剔除语义，不写第二份。容器可能已经不存在，`docker rm -f` 只是多一条
+/// 失败路径，重建时 `create_reporting` 自己会处理。
+///
+/// `flag_rebuild`：要不要给绑在它上面的会话打「运行环境已重建」。用户可见的
+/// 判死（回合开始发现容器停了）要打；**自愈内部**的剔除不打——那是系统自己换掉
+/// 死掉的 envd，用户不需要知道。
+fn drop_docker_entry(
+    map: &mut HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)>,
+    conversation_id: &str,
+    reason: &str,
+    flag_rebuild: bool,
+) -> Option<Arc<crate::env::docker::DockerEnv>> {
+    let (env, _) = map.remove(conversation_id)?;
     log::warn!(
-        "sandbox lost (docker) conversation={conversation_id} container={} → 剔除缓存，重建",
+        "sandbox cache dropped (docker) conversation={conversation_id} container={} reason={reason}",
         env.container_name()
     );
-    map.remove(conversation_id);
-    None
+    if flag_rebuild {
+        // 这一台本来有容器，下次取环境必然重建：绑在它上面的会话要收到提示。
+        note_rebuilt_for_cache(conversation_id);
+    }
+    Some(env)
+}
+
+/// 剔除某个会话的沙箱缓存条目（**不销毁容器**）。
+///
+/// 自愈用：exec 出现连接级失败、且 envd 探活已死时先剔缓存，下一次 `acquire`
+/// 才会真正重建容器。只剔缓存不销毁——容器可能已经被 OOM / `docker stop` 带走，
+/// 对不存在的容器 `docker rm -f` 只会多一条失败日志。
+///
+/// **不打「运行环境已重建」标记**：自愈是内部动作（重建由
+/// [`super::self_heal::rebuild_env`] 自己完成），用户不该看到提示。用户可见的
+/// 重建标记来自 [`cached_docker_alive`] 判死与 `acquire_*` 的 `CreateOutcome`。
+pub fn invalidate(conversation_id: &str) {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return;
+    }
+    let cache_id = binding_for(cid).unwrap_or_else(|| cid.to_string());
+    // envd / remote 缓存：条目本身不带容器名，重建由 `acquire_remote` 负责。
+    if let Ok(mut map) = cache().lock() {
+        map.remove(&cache_id);
+    }
+    // docker 缓存：只剔条目，不打重建标记。
+    if let Ok(mut map) = docker_cache().lock() {
+        drop_docker_entry(&mut map, &cache_id, "envd unreachable", false);
+    }
+    log::info!("sandbox cache invalidated conversation={cid} cache_id={cache_id}");
 }
 
 fn evict_idle_docker(
@@ -2052,14 +2333,222 @@ fn evict_idle_docker(
 ) {
     let stale: Vec<String> = map
         .iter()
-        .filter(|(id, (_, last_used))| should_evict(*last_used, now) && !is_pinned(id))
+        .filter(|(id, (_, last_used))| {
+            should_evict(*last_used, now) && !is_pinned(id) && !container_in_use(id)
+        })
         .map(|(id, _)| id.clone())
         .collect();
     for id in stale {
         if let Some((env, _)) = map.remove(&id) {
             log::info!("sandbox idle evicted (docker) conversation={id}");
             let _ = env.destroy();
+            crate::env::sandbox_last_used::production().forget(env.container_name());
         }
+    }
+}
+
+/// 缓存条目背后有没有「正在用」的会话：回合在跑 / 终端标签还开着。
+///
+/// 懒淘汰也要看这个：一个跑 40 分钟的工具调用期间没人刷新 `last_used`，
+/// 30 分钟的空闲门槛会先把容器删掉，回合就断在半路。
+fn container_in_use(cache_id: &str) -> bool {
+    conversations_for_cache_id(cache_id).iter().any(|conversation| {
+        crate::run_activity::has_active_turn(conversation)
+            || crate::console_session::conversation_has_live_console(conversation)
+    })
+}
+
+/// 空闲清扫的门槛：60 分钟内用过就留着。
+///
+/// 与访问时懒淘汰的 [`IDLE_TTL`]（30 分钟）不同：这是后台兜底清扫，只有在
+/// 「没回合、没终端」时才会走到，所以给用户留更长的窗口。
+const IDLE_SWEEP_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// 一个待销毁的缓存条目。
+struct SweepPlan {
+    cache_id: String,
+    env: Arc<crate::env::docker::DockerEnv>,
+    last_used: Instant,
+    reason: &'static str,
+}
+
+/// 空闲清扫：把「没回合、没终端、超 60 分钟」的用户容器收掉。
+///
+/// 服务端在 docker 后端启用时每 5 分钟调一次（见 `server/src/main.rs`）。
+/// 两阶段：
+///
+/// 1. **缓存里的用户容器**：逐条判保留规则（回合在跑 / 终端开着 / 60 分钟内用过）；
+/// 2. **不在缓存里的遗留容器**（重启前留下的）：按容器状态 + 落盘时间戳判。
+///
+/// 任何一步失败只告警：清扫是后台兜底，不能把调用方拖挂。
+pub fn sweep_idle_docker() {
+    sweep_idle_docker_with("docker");
+}
+
+fn sweep_idle_docker_with(program: &str) {
+    let now = Instant::now();
+    let store = crate::env::sandbox_last_used::production();
+    // 先在锁内摘掉计划中的条目，再在锁外真删：删除是阻塞的 docker 调用
+    // （引擎卡死时一条命令能等 30s），不能把同时来取环境的线程堵在后面。
+    let plans = match docker_cache().lock() {
+        Ok(mut map) => {
+            let plans = idle_destroy_plans(&map, store, now);
+            take_planned(&mut map, plans)
+        }
+        Err(_) => Vec::new(),
+    };
+    destroy_planned(program, plans, store);
+    sweep_untracked_containers(program, store);
+}
+
+/// 阶段一：算出该销毁的缓存条目。返回 `None` 表示「留着」。
+fn idle_destroy_plans(
+    map: &HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)>,
+    store: &crate::env::sandbox_last_used::LastUsedStore,
+    now: Instant,
+) -> Vec<SweepPlan> {
+    map.iter()
+        .filter_map(|(cache_id, (env, last_used))| {
+            let reason =
+                idle_destroy_reason(cache_id, env.container_name(), *last_used, store, now)?;
+            Some(SweepPlan {
+                cache_id: cache_id.clone(),
+                env: env.clone(),
+                last_used: *last_used,
+                reason,
+            })
+        })
+        .collect()
+}
+
+/// 三条保留规则（外加接管页 pin）任一命中就保留；否则返回销毁原因。
+fn idle_destroy_reason(
+    cache_id: &str,
+    container: &str,
+    memory_last_used: Instant,
+    store: &crate::env::sandbox_last_used::LastUsedStore,
+    now: Instant,
+) -> Option<&'static str> {
+    let conversations = conversations_for_cache_id(cache_id);
+    // 接管页开着：用户正盯着桌面，删掉等于把人踢下线。
+    if conversations.iter().any(|id| is_pinned(id)) {
+        return None;
+    }
+    // 硬要求：有回合在跑绝对不能销毁。
+    if conversations
+        .iter()
+        .any(|id| crate::run_activity::has_active_turn(id))
+    {
+        return None;
+    }
+    if conversations
+        .iter()
+        .any(|id| crate::console_session::conversation_has_live_console(id))
+    {
+        return None;
+    }
+    let age = last_used_age(container, memory_last_used, store, now);
+    (age >= IDLE_SWEEP_TTL).then_some("idle_ttl")
+}
+
+/// 「上次使用」距今多久。
+///
+/// 落盘时间戳优先：内存里的 `Instant` 在进程重启 / 收养容器时会被重置成「刚刚」，
+/// 只信它的话，重启后遗留的容器永远等不到清扫。没有记录时退回内存值。
+fn last_used_age(
+    container: &str,
+    memory_last_used: Instant,
+    store: &crate::env::sandbox_last_used::LastUsedStore,
+    now: Instant,
+) -> Duration {
+    match store.last_used(container) {
+        Some(unix_secs) => {
+            let age = crate::env::sandbox_last_used::now_unix().saturating_sub(unix_secs);
+            Duration::from_secs(age)
+        }
+        None => now.saturating_duration_since(memory_last_used),
+    }
+}
+
+/// 从缓存里摘掉计划中的条目；期间被刷新过的（用户回来了）跳过。
+fn take_planned(
+    map: &mut HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)>,
+    plans: Vec<SweepPlan>,
+) -> Vec<SweepPlan> {
+    let mut taken = Vec::new();
+    for plan in plans {
+        let unchanged = map
+            .get(&plan.cache_id)
+            .map(|(env, last_used)| Arc::ptr_eq(env, &plan.env) && *last_used == plan.last_used)
+            .unwrap_or(false);
+        if !unchanged {
+            continue;
+        }
+        map.remove(&plan.cache_id);
+        taken.push(plan);
+    }
+    taken
+}
+
+/// 真删容器 + 删掉落盘时间戳。日志带容器名与原因（`reason=idle_ttl`）。
+fn destroy_planned(
+    program: &str,
+    plans: Vec<SweepPlan>,
+    store: &crate::env::sandbox_last_used::LastUsedStore,
+) {
+    for plan in plans {
+        let container = plan.env.container_name().to_string();
+        log::info!(
+            "sandbox idle destroyed (docker) container={container} cache_id={} reason={}",
+            plan.cache_id,
+            plan.reason
+        );
+        crate::env::docker::remove_container_with(program, &container);
+        store.forget(&container);
+    }
+}
+
+/// 阶段二：`docker ps -a` 里**不在缓存中**的容器（重启前遗留 / 从没被收养过）。
+///
+/// | 容器状态 | 处理 |
+/// |---|---|
+/// | `exited` / `created` | 删（`reason=exited`） |
+/// | `running` 但落盘表里没有记录 | 删（`reason=no_record`） |
+/// | `running` 且上次使用超 60 分钟 | 删（`reason=idle_ttl`） |
+/// | `running` 且 60 分钟内用过 | 保留 |
+///
+/// `paused` / `restarting` / `dead` 等状态不明的一律不动。
+fn sweep_untracked_containers(
+    program: &str,
+    store: &crate::env::sandbox_last_used::LastUsedStore,
+) {
+    let cached: std::collections::HashSet<String> = match docker_cache().lock() {
+        Ok(map) => map
+            .values()
+            .map(|(env, _)| env.container_name().to_string())
+            .collect(),
+        Err(_) => return,
+    };
+    let now_unix = crate::env::sandbox_last_used::now_unix();
+    for (container, state) in crate::env::docker::list_sandbox_containers(program) {
+        if cached.contains(&container) {
+            continue;
+        }
+        let reason = match state.as_str() {
+            "exited" | "created" => Some("exited"),
+            "running" => match store.last_used(&container) {
+                None => Some("no_record"),
+                Some(ts) => (now_unix.saturating_sub(ts) >= IDLE_SWEEP_TTL.as_secs())
+                    .then_some("idle_ttl"),
+            },
+            _ => None,
+        };
+        let Some(reason) = reason else { continue };
+        log::info!(
+            "sandbox idle destroyed (docker) container={container} cache_id=- reason={reason}"
+        );
+        crate::env::docker::remove_container_with(program, &container);
+        store.forget(&container);
     }
 }
 
@@ -2431,6 +2920,228 @@ mod tests {
         assert!(!map.contains_key(id), "unpin 后应恢复正常淘汰");
     }
 
+    // --- 空闲清扫：三条保留规则 + 枚举遗留容器 ---
+
+    fn sweep_test_store(dir: &std::path::Path) -> crate::env::sandbox_last_used::LastUsedStore {
+        crate::env::sandbox_last_used::LastUsedStore::at_path(dir.join("sandbox-last-used.json"))
+    }
+
+    #[cfg(unix)]
+    fn fake_docker_program(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("docker");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn sweep_map(
+        cache_id: &str,
+        container: &str,
+    ) -> HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)> {
+        let mut map = HashMap::new();
+        map.insert(
+            cache_id.to_string(),
+            (
+                Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container)),
+                Instant::now(),
+            ),
+        );
+        map
+    }
+
+    /// 规则 1：有回合在跑 → 即使超过 60 分钟也不销毁（硬要求）。
+    #[test]
+    fn idle_sweep_keeps_container_with_running_turn() {
+        let conv = "conv-sweep-running-turn";
+        let cache_id = "u:sweep-running-turn";
+        let container = "pointer-sbx-sweep-running-turn";
+        let dir = tempfile::tempdir().unwrap();
+        let store = sweep_test_store(dir.path());
+        remember_binding(conv, cache_id);
+        store.touch_at(
+            container,
+            crate::env::sandbox_last_used::now_unix().saturating_sub(7200),
+        );
+
+        let map = sweep_map(cache_id, container);
+        let _turn = crate::run_activity::TurnGuard::enter(conv);
+        assert!(
+            idle_destroy_plans(&map, &store, Instant::now()).is_empty(),
+            "有回合在跑时绝对不能销毁容器"
+        );
+    }
+
+    /// 规则 2：有活着的终端标签 → 不销毁；关掉终端后恢复正常判定。
+    #[cfg(unix)]
+    #[test]
+    fn idle_sweep_keeps_container_with_live_console() {
+        let root = tempfile::tempdir().unwrap();
+        let conv = "conv-sweep-live-console";
+        let cache_id = "u:sweep-live-console";
+        let container = "pointer-sbx-sweep-live-console";
+        let dir = tempfile::tempdir().unwrap();
+        let store = sweep_test_store(dir.path());
+        remember_binding(conv, cache_id);
+        store.touch_at(
+            container,
+            crate::env::sandbox_last_used::now_unix().saturating_sub(7200),
+        );
+
+        let manager = crate::console_session::ConsoleSessionManager::default();
+        let env: Arc<dyn Environment> = Arc::new(crate::env::LocalEnv::new(root.path().to_path_buf()));
+        let info = manager
+            .open_session(
+                env,
+                root.path().to_str().unwrap(),
+                conv,
+                "sweep-user",
+                None,
+                80,
+                24,
+            )
+            .expect("open console session");
+        assert!(
+            crate::console_session::conversation_has_live_console(conv),
+            "开着的终端要能被清扫看到"
+        );
+
+        let map = sweep_map(cache_id, container);
+        assert!(
+            idle_destroy_plans(&map, &store, Instant::now()).is_empty(),
+            "终端还开着时不能销毁容器"
+        );
+
+        assert!(manager.close(&info.id));
+        assert!(!crate::console_session::conversation_has_live_console(conv));
+    }
+
+    /// 规则 3：没回合、没终端、超 60 分钟 → 销毁，且落盘条目被删。
+    #[cfg(unix)]
+    #[test]
+    fn idle_sweep_destroys_expired_container_and_forgets_record() {
+        let conv = "conv-sweep-expired";
+        let cache_id = "u:sweep-expired";
+        let container = "pointer-sbx-sweep-expired";
+        let dir = tempfile::tempdir().unwrap();
+        let store = sweep_test_store(dir.path());
+        let calls = dir.path().join("calls");
+        let program = fake_docker_program(
+            dir.path(),
+            &format!("echo \"$@\" >> '{}'", calls.display()),
+        );
+        remember_binding(conv, cache_id);
+        store.touch_at(
+            container,
+            crate::env::sandbox_last_used::now_unix().saturating_sub(7200),
+        );
+
+        let mut map = sweep_map(cache_id, container);
+        let plans = idle_destroy_plans(&map, &store, Instant::now());
+        let taken = take_planned(&mut map, plans);
+        assert_eq!(taken.len(), 1, "超 60 分钟的空闲容器要销毁");
+        assert!(!map.contains_key(cache_id), "销毁前先从缓存摘掉");
+        destroy_planned(program.to_str().unwrap(), taken, &store);
+
+        assert_eq!(
+            store.last_used(container),
+            None,
+            "销毁后必须删掉落盘时间戳"
+        );
+        let logged = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            logged.contains(&format!("rm -f {container}")),
+            "销毁要走 docker rm -f: {logged}"
+        );
+    }
+
+    /// 规则 3 的反面：60 分钟内用过 → 不销毁。
+    #[test]
+    fn idle_sweep_keeps_recently_used_container() {
+        let conv = "conv-sweep-recent";
+        let cache_id = "u:sweep-recent";
+        let container = "pointer-sbx-sweep-recent";
+        let dir = tempfile::tempdir().unwrap();
+        let store = sweep_test_store(dir.path());
+        remember_binding(conv, cache_id);
+        store.touch_at(
+            container,
+            crate::env::sandbox_last_used::now_unix().saturating_sub(60),
+        );
+
+        let map = sweep_map(cache_id, container);
+        assert!(
+            idle_destroy_plans(&map, &store, Instant::now()).is_empty(),
+            "刚用过一分钟的容器不该被清扫"
+        );
+    }
+
+    /// 重启后内存时间戳是「刚刚」，落盘时间戳才是事实来源。
+    #[test]
+    fn idle_sweep_uses_persisted_timestamp_after_restart() {
+        let conv = "conv-sweep-after-restart";
+        let cache_id = "u:sweep-after-restart";
+        let container = "pointer-sbx-sweep-after-restart";
+        let dir = tempfile::tempdir().unwrap();
+        let store = sweep_test_store(dir.path());
+        remember_binding(conv, cache_id);
+        store.touch_at(
+            container,
+            crate::env::sandbox_last_used::now_unix().saturating_sub(7200),
+        );
+
+        // 内存里是 `Instant::now()`（收养 / 重启后的样子）。
+        let map = sweep_map(cache_id, container);
+        let plans = idle_destroy_plans(&map, &store, Instant::now());
+        assert_eq!(
+            plans.len(),
+            1,
+            "重启后要按落盘时间戳判，不能因为内存里「刚刚」就永远保留"
+        );
+    }
+
+    /// 枚举阶段：json 无记录 / json 过期 / exited 三种都删，json 新鲜的不删。
+    #[cfg(unix)]
+    #[test]
+    fn idle_sweep_removes_untracked_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = sweep_test_store(dir.path());
+        let calls = dir.path().join("calls");
+        let body = format!(
+            "echo \"$@\" >> '{log}'\n\
+             if [ \"$1\" = ps ]; then printf \
+             'pointer-sbx-u-exited\\texited\\npointer-sbx-u-created\\tcreated\\n\
+             pointer-sbx-u-norecord\\trunning\\npointer-sbx-u-stale\\trunning\\n\
+             pointer-sbx-u-fresh\\trunning\\n'; fi",
+            log = calls.display()
+        );
+        let program = fake_docker_program(dir.path(), &body);
+        let now = crate::env::sandbox_last_used::now_unix();
+        store.touch_at("pointer-sbx-u-stale", now.saturating_sub(7200));
+        store.touch_at("pointer-sbx-u-fresh", now.saturating_sub(60));
+
+        sweep_untracked_containers(program.to_str().unwrap(), &store);
+
+        let logged = std::fs::read_to_string(&calls).unwrap_or_default();
+        for removed in [
+            "pointer-sbx-u-exited",
+            "pointer-sbx-u-created",
+            "pointer-sbx-u-norecord",
+            "pointer-sbx-u-stale",
+        ] {
+            assert!(
+                logged.contains(&format!("rm -f {removed}")),
+                "{removed} 应被删: {logged}"
+            );
+        }
+        assert!(
+            !logged.contains("rm -f pointer-sbx-u-fresh"),
+            "60 分钟内用过的遗留容器不该删: {logged}"
+        );
+        assert_eq!(store.last_used("pointer-sbx-u-stale"), None);
+        assert!(store.last_used("pointer-sbx-u-fresh").is_some());
+    }
+
     #[test]
     fn release_retains_user_env_when_other_conversation_bound() {
         let cache_id = "u:shared-cache";
@@ -2481,6 +3192,174 @@ mod tests {
         assert!(
             env_for_conversation_peek(id).is_none(),
             "release 必须同时清掉 docker 缓存"
+        );
+    }
+
+    /// 匿名会话的容器是会话级：删会话就该销毁。
+    #[test]
+    fn delete_anonymous_conversation_destroys_container() {
+        let conv = "conv-delete-anon";
+        let cache_id = "c:conv-delete-anon:docker:desktop:pointer-sandbox-desktop:latest";
+        let container = "pointer-sbx-delete-anon";
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(
+                cache_id.to_string(),
+                (
+                    Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container)),
+                    Instant::now(),
+                ),
+            );
+        }
+        remember_binding(conv, cache_id);
+        assert!(env_for_conversation_peek(conv).is_some());
+
+        release_for_deleted_conversation(conv);
+
+        assert!(
+            !docker_cache()
+                .lock()
+                .map(|map| map.contains_key(cache_id))
+                .unwrap_or(false),
+            "匿名会话的容器只服务这一个会话，删除即销毁"
+        );
+        assert!(env_for_conversation_peek(conv).is_none());
+        assert!(binding_for(conv).is_none());
+    }
+
+    /// 登录用户的容器是用户级：删会话只摘绑定，容器留给其他 / 后续会话。
+    #[test]
+    fn delete_user_conversation_keeps_container() {
+        let conv = "conv-delete-user";
+        let cache_id = "u:delete-user:docker:desktop:pointer-sandbox-desktop:latest";
+        let container = "pointer-sbx-delete-user";
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(
+                cache_id.to_string(),
+                (
+                    Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container)),
+                    Instant::now(),
+                ),
+            );
+        }
+        remember_binding(conv, cache_id);
+        set_pinned(conv, true);
+
+        release_for_deleted_conversation(conv);
+
+        assert!(
+            docker_cache()
+                .lock()
+                .map(|map| map.contains_key(cache_id))
+                .unwrap_or(false),
+            "登录用户的容器要留给该用户的其他 / 后续会话，不能销毁"
+        );
+        assert!(binding_for(conv).is_none(), "这一条绑定要摘掉");
+        assert!(!is_pinned(conv), "接管页的 pin 要清掉");
+    }
+
+    /// 登录用户多个会话删一个：其余会话仍能取到同一台容器。
+    #[test]
+    fn delete_one_of_user_conversations_keeps_container_for_the_rest() {
+        let a = "conv-multi-a";
+        let b = "conv-multi-b";
+        let cache_id = "u:multi:docker:desktop:pointer-sandbox-desktop:latest";
+        let container = "pointer-sbx-multi";
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(
+                cache_id.to_string(),
+                (
+                    Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container)),
+                    Instant::now(),
+                ),
+            );
+        }
+        remember_binding(a, cache_id);
+        remember_binding(b, cache_id);
+
+        release_for_deleted_conversation(a);
+
+        let still_cached = docker_cache().lock().ok().and_then(|map| {
+            map.get(cache_id)
+                .map(|(env, _)| env.container_name().to_string())
+        });
+        assert_eq!(still_cached.as_deref(), Some(container));
+        assert!(
+            env_for_conversation_peek(b).is_some(),
+            "同用户另一个会话仍要取到同一台容器"
+        );
+    }
+
+    /// 重建标记：首次创建不弹，重建弹一次，取用即清除。
+    #[test]
+    fn rebuilt_flag_fires_once_for_rebuild_only() {
+        let fresh = "conv-rebuilt-fresh";
+        assert!(
+            !take_rebuilt_flag(fresh),
+            "首次创建不能弹「环境已重建」"
+        );
+
+        let rebuilt = "conv-rebuilt-once";
+        note_rebuilt(rebuilt);
+        assert!(take_rebuilt_flag(rebuilt), "重建要提示一次");
+        assert!(
+            !take_rebuilt_flag(rebuilt),
+            "取用即清除：一个回合只弹一次"
+        );
+    }
+
+    /// 缓存里有、但容器已经停了被剔除 → 绑在它上面的会话打重建标记。
+    #[test]
+    fn stopped_container_marks_rebuild_for_bound_conversations() {
+        let conv = "conv-stopped-marks-rebuilt";
+        let cache_id = "u:stopped-marks:docker:desktop:pointer-sandbox-desktop:latest";
+        let container = "pointer-sbx-stopped-marks";
+        let env = Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container));
+        crate::env::docker::set_fake_container_running(container, false);
+        remember_binding(conv, cache_id);
+        let mut map: HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)> = HashMap::new();
+        map.insert(cache_id.to_string(), (env, Instant::now()));
+
+        assert!(cached_docker_alive(&mut map, cache_id).is_none());
+        assert!(
+            take_rebuilt_flag(conv),
+            "容器停了要重建，下一回合得告诉用户"
+        );
+    }
+
+    /// 摘绑定要幂等：重复调用不报错，也绝不碰容器。
+    #[test]
+    fn detach_conversation_is_idempotent() {
+        let conv = "conv-detach-idempotent";
+        let cache_id = "u:detach-idempotent:docker:desktop:pointer-sandbox-desktop:latest";
+        let container = "pointer-sbx-detach-idempotent";
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(
+                cache_id.to_string(),
+                (
+                    Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container)),
+                    Instant::now(),
+                ),
+            );
+        }
+        remember_binding(conv, cache_id);
+        set_pinned(conv, true);
+
+        detach_conversation(conv);
+        detach_conversation(conv);
+        detach_conversation("   ");
+
+        assert!(binding_for(conv).is_none());
+        assert!(!is_pinned(conv));
+        assert!(
+            docker_cache()
+                .lock()
+                .map(|map| map.contains_key(cache_id))
+                .unwrap_or(false),
+            "摘绑定不能销毁容器"
+        );
+        assert!(
+            env_for_conversation_peek(conv).is_none(),
+            "绑定摘掉后这个会话不该再看到容器"
         );
     }
 
@@ -2577,8 +3456,182 @@ mod tests {
         }
     }
 
-    // --- local 档位也要显式绑定：admin 走宿主 + 普通用户走沙箱并存 ---
+    /// 容器被 stop 之后不能继续复用：缓存条目要摘掉，让 acquire 重建。
+    #[test]
+    fn cached_docker_alive_drops_stopped_container() {
+        let id = "conv-docker-stopped-alive";
+        let container = "pointer-sbx-stopped-alive";
+        let env = Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container));
+        // fake 默认登记为在跑，这里模拟 `docker stop` / OOM。
+        crate::env::docker::set_fake_container_running(container, false);
+        let mut map: HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)> =
+            HashMap::new();
+        map.insert(id.to_string(), (env, Instant::now()));
 
+        assert!(
+            cached_docker_alive(&mut map, id).is_none(),
+            "停止的容器不能当可用环境"
+        );
+        assert!(!map.contains_key(id), "停止的容器必须从缓存里剔除");
+    }
+
+    /// 自愈用：`invalidate` 摘掉缓存条目，但**不打**「运行环境已重建」标记。
+    ///
+    /// 自愈是内部动作（重建由 `self_heal::rebuild_env` 自己完成），用户不该看到
+    /// 提示；只有「回合开始发现容器已死」这类可见异常才提示。
+    #[test]
+    fn invalidate_drops_cached_sandbox_without_rebuild_notice() {
+        let conv = "conv-invalidate-self-heal";
+        let container = "pointer-sbx-invalidate-self-heal";
+        crate::env::docker::set_fake_container_running(container, true);
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(
+                conv.to_string(),
+                (
+                    Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container)),
+                    Instant::now(),
+                ),
+            );
+        }
+        remember_binding(conv, conv);
+        // 只断言本次 invalidate 的标记，先清掉可能残留的。
+        let _ = take_rebuilt_flag(conv);
+
+        invalidate(conv);
+
+        assert!(
+            env_for_conversation_peek(conv).is_none(),
+            "invalidate 必须摘掉缓存条目，下一次 acquire 才会重建"
+        );
+        assert!(
+            !take_rebuilt_flag(conv),
+            "自愈内部的重建不许弹「运行环境已重建」"
+        );
+        assert!(
+            crate::env::docker::DockerEnv::fake_for_tests(container).is_alive_cheap(),
+            "invalidate 只剔缓存，不销毁容器"
+        );
+        crate::env::docker::set_fake_container_running(container, true);
+    }
+
+    /// 非自愈路径（用户可见的判死）仍然要打标记：容器停了被剔除 → 下回合提示。
+    #[test]
+    fn user_visible_rebuild_still_flags() {
+        let conv = "conv-visible-rebuild-flag";
+        let container = "pointer-sbx-visible-rebuild";
+        // 先建替身（它会把自己登记成「在跑」），再模拟 `docker stop` / OOM。
+        let env = Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container));
+        crate::env::docker::set_fake_container_running(container, false);
+        let mut map: HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)> =
+            HashMap::new();
+        map.insert(conv.to_string(), (env, Instant::now()));
+        remember_binding(conv, conv);
+        let _ = take_rebuilt_flag(conv);
+
+        assert!(cached_docker_alive(&mut map, conv).is_none());
+
+        assert!(
+            take_rebuilt_flag(conv),
+            "回合开始发现容器已死 → 下回合要告诉用户环境被重建了"
+        );
+        crate::env::docker::set_fake_container_running(container, true);
+    }
+
+    /// 自愈内部的重建（deferred）先暂存：重放成功 → 丢弃（用户无感）。
+    #[test]
+    fn deferred_rebuild_is_silent_when_discarded() {
+        let conv = "conv-deferred-rebuild-discard";
+        let _ = take_rebuilt_flag(conv);
+
+        with_deferred_rebuild(|| note_rebuilt(conv));
+        assert!(
+            !take_rebuilt_flag(conv),
+            "暂存期间不能直接打标（否则用户会看到一条还没定夺的提示）"
+        );
+
+        discard_pending_rebuilds();
+        assert!(
+            !take_rebuilt_flag(conv),
+            "重放成功覆盖了这次失败：重建对用户不可见"
+        );
+
+        // 退出 deferred 后恢复正常打标（标记不能一直是「关」的）。
+        note_rebuilt(conv);
+        assert!(take_rebuilt_flag(conv));
+    }
+
+    /// 自愈内部的重建（deferred）没有被重放覆盖 → 提示必须落到用户面前。
+    #[test]
+    fn deferred_rebuild_surfaces_when_not_covered() {
+        let conv = "conv-deferred-rebuild-surface";
+        let _ = take_rebuilt_flag(conv);
+
+        with_deferred_rebuild(|| note_rebuilt(conv));
+        surface_pending_rebuilds();
+
+        assert!(
+            take_rebuilt_flag(conv),
+            "没重放 / 重放失败时用户得知道环境被重置过"
+        );
+        assert!(
+            !take_rebuilt_flag(conv),
+            "取用即清除：一个回合只弹一次"
+        );
+    }
+
+    /// 工具层取环境：容器停了返回 None（调用方走 acquire 重建），不把死环境递出去。
+    #[test]
+    fn env_for_conversation_skips_stopped_container() {
+        let conv = "conv-docker-stopped-lookup";
+        let container = "pointer-sbx-stopped-lookup";
+        let env = Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container));
+        crate::env::docker::set_fake_container_running(container, false);
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(conv.to_string(), (env, Instant::now()));
+        }
+        remember_binding(conv, conv);
+
+        assert!(
+            env_for_conversation(conv).is_none(),
+            "停止的容器不能当可用环境返回"
+        );
+        assert!(
+            !docker_cache()
+                .lock()
+                .map(|map| map.contains_key(conv))
+                .unwrap_or(false),
+            "查询顺手剔除缓存，避免反复打向死容器"
+        );
+    }
+
+    /// 回合快照：容器停了就不复用（否则整回合都打在死容器上）。
+    #[test]
+    fn turn_snapshot_skips_stopped_container() {
+        let conv = "conv-snapshot-stopped";
+        let container = "pointer-sbx-snapshot-stopped";
+        let inner = Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container))
+            as Arc<dyn Environment>;
+        let session = SessionEnv::wrap("snapshot-user", conv, inner).expect("session");
+        remember_local(conv, session.clone());
+
+        crate::env::docker::set_fake_container_running(container, false);
+        assert!(
+            !snapshot_reusable(&session, Tier::Desktop, conv),
+            "容器停了不能复用回合快照"
+        );
+
+        crate::env::docker::set_fake_container_running(container, true);
+        assert!(
+            snapshot_reusable(&session, Tier::Desktop, conv),
+            "容器在跑时快照照常复用"
+        );
+
+        if let Ok(mut map) = local_cache().lock() {
+            map.remove(conv);
+        }
+    }
+
+    // --- local 档位也要显式绑定：admin 走宿主 + 普通用户走沙箱并存 ---
     /// 沙箱档位的部署配置（desktop + docker），`[auth] admins` 里有 `admin`。
     fn sandbox_deployment_cfg() -> ProviderConfig {
         ProviderConfig {
@@ -2831,9 +3884,9 @@ mod tests {
 
     #[test]
     fn admin_panel_request_on_sandbox_deployment_binds_local_env() {
-        // 面板要真跑列目录与 git status，得走 LocalEnv 的目录沙箱；沙箱不可用时
-        // （例如 Ubuntu 24.04 默认禁止非特权用户命名空间）跳过并打印原因。
-        if crate::env::skip_test_without_sandbox(
+        // 面板要真跑列目录与 git status（LocalEnv 直连宿主）；Windows 上环境差异大，
+        // 跳过并打印原因。
+        if crate::env::skip_test_without_posix_shell(
             "admin_panel_request_on_sandbox_deployment_binds_local_env",
         ) {
             return;

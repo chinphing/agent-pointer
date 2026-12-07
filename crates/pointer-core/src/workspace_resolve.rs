@@ -164,7 +164,7 @@ pub fn map_host_skill_path_to_guest(session_user_id: &str, path: &str) -> Option
     let layout = crate::user_data_paths::ensure_user_layout(
         session_user_id,
         "skills-path-map",
-        crate::env::host_view_skill_bucket_mode(),
+        crate::env::skill_bucket_mode_for_user(session_user_id),
     )
     .ok()?;
     let skills_home = layout.home.join(".pointer").join("skills");

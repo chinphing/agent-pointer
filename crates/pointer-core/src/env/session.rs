@@ -52,20 +52,26 @@ impl SessionEnv {
         if scope.id.trim().is_empty() {
             bail!("会话环境缺少用户范围");
         }
-        log::info!(
-            "session env: scope={} kind={:?} home={} data={}",
-            scope.id,
-            inner.kind(),
-            inner.home_root().display(),
-            inner.data_root().display()
+        // 会话环境按请求重建（每个 workspace 请求都会 bind 一次）：只在首次 / 范围真的
+        // 变了时打 INFO，其余降到 DEBUG，否则会按请求频率刷屏。
+        crate::log_once::log_when_changed(
+            crate::log_once::CHANNEL_SESSION_ENV,
+            format!(
+                "session env: scope={} kind={:?} home={} data={}",
+                scope.id,
+                inner.kind(),
+                inner.home_root().display(),
+                inner.data_root().display()
+            ),
         );
         Ok(Self { inner, scope })
     }
 
     /// 本地档位：创建用户目录并只看见这两棵树。
     pub fn open_local(session_user_id: &str, conversation_id: &str) -> Result<Self> {
-        // 桶形态问环境构造层（沙箱档位下设置页也走这条路：用户树是容器要挂载的那份）。
-        let buckets = crate::env::host_view_skill_bucket_mode();
+        // 桶形态按**该用户**的档位判（local → 软链，容器 → 挂载点）：设置页也走这条路，
+        // 用户树就是容器要挂载的那份宿主目录。
+        let buckets = crate::env::skill_bucket_mode_for_user(session_user_id);
         let layout =
             crate::user_data_paths::ensure_user_layout(session_user_id, conversation_id, buckets)?;
         // 物化发生在环境建好之前（先有鸡后有蛋）：只能用宿主上的用户两棵树，
@@ -139,6 +145,7 @@ impl SessionEnv {
         std::fs::create_dir_all(&home)?;
         std::fs::create_dir_all(&data)?;
         std::fs::create_dir_all(&workspace)?;
+        // 没有身份可判（测试 / 已备好目录的入口）：桶按安全默认（软链）处理。
         let mut local = LocalEnv::for_user(home.clone(), data.clone(), workspace);
         if let Some(capabilities) = capabilities {
             local = local.with_capabilities(capabilities);

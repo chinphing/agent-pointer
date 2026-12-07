@@ -229,7 +229,7 @@ impl Scheduler {
             // Empty → run_chat loads agentSkillOverrides from user_settings.
             agent_skill_overrides: std::collections::HashMap::new(),
             lead_agent_id: job.lead_agent_id.clone(),
-            performance_mode: None,
+            performance_mode: job_performance_mode(job),
             tool_rounds_used_single_start: 0,
             workspace_root: String::new(),
             workspace_inherit_disabled: None,
@@ -330,6 +330,20 @@ const AUTO_DELIVER_HINT: &str =
     "Your final reply is auto-delivered to IM — do not call im_send to duplicate it.\n\
 If there is nothing to report, reply with exactly [SILENT] and nothing else.";
 
+/// Per-job model tier carried into the [`TriggerRequest`].
+///
+/// `None` = the job does not override the tier, so the run keeps the normal
+/// default chain (agent `agentPerformanceModes` → `standard`). Values are
+/// validated at the write sites; re-parsing here normalises aliases and lets a
+/// hand-edited / unknown value fall back to the default chain instead of
+/// pinning a wrong tier.
+fn job_performance_mode(job: &CronJobRecord) -> Option<String> {
+    job.performance_mode
+        .as_deref()
+        .and_then(crate::mode_llm::parse_performance_mode)
+        .map(str::to_string)
+}
+
 /// Build the `TriggerMeta` for a cron tick. `job_id` is always set so the
 /// delivery hook can correlate the run back to its cron job; `extra.deliver`
 /// carries the authoritative delivery spec (persisted to `runs.trigger_meta_json`).
@@ -400,6 +414,7 @@ mod tests {
                 enabled: true,
                 deliver: None,
                 owner_user_id: owner,
+                performance_mode: None,
             })
             .unwrap());
     }
@@ -513,5 +528,51 @@ mod tests {
         store.ensure_session_user_id(session, "first").unwrap();
         ensure_cron_session_owner(&store, session, "nightly", Some("second"), "job-x").unwrap();
         assert_eq!(store.session_user_id(session).unwrap(), "first");
+    }
+
+    // ---- per-job performance tier → TriggerRequest.performance_mode ----
+
+    /// A job created with a tier hands exactly that tier to the dispatcher;
+    /// `None` keeps `TriggerRequest.performance_mode = None` so the run follows
+    /// the normal default chain (agent setting → standard).
+    #[test]
+    fn job_performance_mode_flows_from_row_to_trigger_request() {
+        let (_dir, store) = test_store();
+        assert!(store
+            .cron_jobs_insert(&NewCronJob {
+                id: "job-expert",
+                label: "nightly",
+                cron_expr: "0 0 9 * * *",
+                schedule_kind: SCHEDULE_KIND_CRON,
+                schedule_raw: Some("daily@9:00"),
+                next_run_at_ms: None,
+                conversation_id: "",
+                prompt_text: "report",
+                lead_agent_id: None,
+                enabled: true,
+                deliver: None,
+                owner_user_id: Some("admin"),
+                performance_mode: Some("expert"),
+            })
+            .unwrap());
+        insert_job(&store, "job-default", Some("admin"));
+
+        let expert = store.cron_jobs_get("job-expert").unwrap().unwrap();
+        assert_eq!(expert.performance_mode.as_deref(), Some("expert"));
+        assert_eq!(job_performance_mode(&expert).as_deref(), Some("expert"));
+
+        let default = store.cron_jobs_get("job-default").unwrap().unwrap();
+        assert_eq!(default.performance_mode, None);
+        assert_eq!(job_performance_mode(&default), None);
+
+        // Aliases / hand-edited values normalise; unknown values fall back to
+        // the default chain instead of pinning a wrong tier.
+        let mut alias = default.clone();
+        alias.performance_mode = Some(" quick ".into());
+        assert_eq!(job_performance_mode(&alias).as_deref(), Some("fast"));
+        alias.performance_mode = Some("turbo".into());
+        assert_eq!(job_performance_mode(&alias), None);
+        alias.performance_mode = Some("   ".into());
+        assert_eq!(job_performance_mode(&alias), None);
     }
 }

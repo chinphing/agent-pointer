@@ -74,6 +74,11 @@ pub fn register(reg: &ToolRegistry, store: Arc<ConversationStore>) {
                     "deliver": {
                         "type": "string",
                         "description": "Optional IM push after each run. Prefer channel names only: feishu, dingtalk, wecom, weixin, comma-separated, or all. The channel must already be bound (user sent a private message to Pointer on that channel). Omit / empty = no push."
+                    },
+                    "performance_mode": {
+                        "type": "string",
+                        "enum": ["fast", "standard", "expert"],
+                        "description": "Optional model tier for this job's runs (create): fast = cheapest/fastest, standard = default balance, expert = strongest reasoning. Omit to follow the agent's default tier. Applies to every firing of the job."
                     }
                 }
             }))
@@ -178,6 +183,26 @@ fn create_job(store: &ConversationStore, args: &Value) -> Result<String> {
     validate_deliver_arg(deliver.as_deref())?;
     let deliver = deliver.map(|d| normalize_deliver_local(&d));
 
+    // Per-job model tier. Reject unknown values instead of silently
+    // downgrading; store the canonical form so the scheduler and the
+    // management API read back the same string.
+    let performance_mode = match args
+        .get("performance_mode")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            crate::mode_llm::parse_performance_mode(raw).ok_or_else(|| {
+                anyhow!(
+                    "invalid performance_mode '{raw}': expected one of {}",
+                    crate::mode_llm::PERFORMANCE_MODES.join(", ")
+                )
+            })?,
+        ),
+        None => None,
+    };
+
     let job_id = gen_job_id();
     let job_id_ref = job_id.as_str();
     let label_ref = label.as_str();
@@ -204,6 +229,7 @@ fn create_job(store: &ConversationStore, args: &Value) -> Result<String> {
         enabled: true,
         deliver: deliver_ref,
         owner_user_id: Some(owner_user_id.as_str()),
+        performance_mode,
     };
 
     let inserted = store.cron_jobs_insert(&new)?;
@@ -457,5 +483,85 @@ mod tests {
         assert!(rec.next_run_at_ms.is_none());
         let enable_err = store.cron_jobs_set_enabled(&id, true).unwrap_err();
         assert!(enable_err.to_string().contains("cannot be re-enabled"));
+    }
+
+    #[test]
+    fn create_with_performance_mode_persists_and_lists_it() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let _owner = bind_owner();
+        let dir = tempdir().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let out = dispatch(
+            &store,
+            &json!({
+                "action": "create",
+                "prompt_text": "Deep dive",
+                "schedule": "daily@8:00",
+                "performance_mode": "expert"
+            }),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["job"]["performanceMode"].as_str(),
+            Some("expert"),
+            "create response must echo the tier"
+        );
+        let id = v["job"]["id"].as_str().unwrap().to_string();
+        let rec = store.cron_jobs_get(&id).unwrap().unwrap();
+        assert_eq!(rec.performance_mode.as_deref(), Some("expert"));
+
+        // list output carries the same field (via CronJobView).
+        let listed: Value = serde_json::from_str(&dispatch(&store, &json!({"action": "list"})).unwrap())
+            .unwrap();
+        let row = listed["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["job"]["id"].as_str() == Some(id.as_str()))
+            .expect("job must be listed");
+        assert_eq!(row["job"]["performanceMode"].as_str(), Some("expert"));
+
+        // No tier → NULL (follow the agent default chain).
+        let out = dispatch(
+            &store,
+            &json!({
+                "action": "create",
+                "prompt_text": "Plain job",
+                "schedule": "daily@9:00"
+            }),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let plain = v["job"]["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            store.cron_jobs_get(&plain).unwrap().unwrap().performance_mode,
+            None
+        );
+    }
+
+    #[test]
+    fn create_rejects_invalid_performance_mode() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let _owner = bind_owner();
+        let dir = tempdir().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let err = dispatch(
+            &store,
+            &json!({
+                "action": "create",
+                "prompt_text": "Nope",
+                "schedule": "daily@8:00",
+                "performance_mode": "turbo"
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid performance_mode"), "got {err}");
+        assert!(err.contains("fast, standard, expert"), "got {err}");
+        assert!(
+            store.cron_jobs_list_all().unwrap().is_empty(),
+            "a rejected tier must not create a job"
+        );
     }
 }

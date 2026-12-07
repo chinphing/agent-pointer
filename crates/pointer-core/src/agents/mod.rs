@@ -172,6 +172,8 @@ const BUILTIN_AGENT_BUNDLES: &[BuiltinAgentBundle] = &[
     },
 ];
 
+/// benchmark only — bakes the **host** OS. Production must use
+/// `push_computer_os_to_cacheable` (per-session execution environment).
 fn computer_os_prompt_md_for_platform() -> &'static str {
     computer_os_prompt_md_for_os(crate::env::host_os_label())
 }
@@ -234,12 +236,16 @@ pub fn computer_agent_body() -> String {
         .unwrap_or_default()
 }
 
+/// benchmark only — bakes the host OS; production must use
+/// `push_computer_os_to_cacheable`.
+///
 /// The computer agent's role prompt, assembled exactly the way production does.
 ///
 /// Benchmarks used to hand-build this by pushing `COMMUNICATION_PUBLIC`, then
 /// `AGENT.md`, then `COMMUNICATION.md` into a `Vec<String>`. When the production
 /// order changed to identity → shared rules → procedures, the harness kept the
 /// old one, so the benchmark was measuring a prompt no user ever ran.
+#[doc(hidden)]
 pub fn computer_agent_role_prompt() -> String {
     compose_system_prompt(
         &computer_agent_body(),
@@ -248,12 +254,16 @@ pub fn computer_agent_role_prompt() -> String {
     )
 }
 
+/// benchmark only — bakes the host OS; production must use
+/// `push_computer_os_to_cacheable`.
+///
 /// The computer agent's full `system_prompts[0]`, `Active agent:` header included.
 ///
 /// Production builds that slot with `agent_prompt()`, which prepends the identity
 /// block (`id` / `name` / `role` / `profile` / `description`) to the role prompt.
 /// A benchmark that assembles the role prompt alone measures a prompt the model
 /// never sees.
+#[doc(hidden)]
 pub fn computer_agent_system_prompt() -> String {
     let raw = include_str!("computer/AGENT.md");
     let comm = computer_communication();
@@ -536,8 +546,21 @@ pub struct SessionInjectVars<'a> {
     pub workspace_root: &'a str,
 }
 
+/// `{{workspace_root}}` 取不到值时写进提示词的措辞。
+///
+/// 不能留空：模板把它放在代码段里（`(path inside this session): ``），空值渲染出来
+/// 像个 bug，模型也不知道该不该信这个会话坐标。这里说清「未绑定」，并给出自检办法。
+pub const UNBOUND_WORKSPACE_ROOT_NOTE: &str =
+    "未绑定：本回合没有可用的会话工作区，动手前先用 terminal 的 pwd 确认";
+
 pub fn expand_agent_prompt_placeholders(template: &str, vars: &SessionInjectVars<'_>) -> String {
-    template.replace("{{workspace_root}}", vars.workspace_root)
+    let workspace_root = vars.workspace_root.trim();
+    let value = if workspace_root.is_empty() {
+        UNBOUND_WORKSPACE_ROOT_NOTE
+    } else {
+        workspace_root
+    };
+    template.replace("{{workspace_root}}", value)
 }
 
 /// Per-round **system inject**: shared [`COMMUNICATION_PUBLIC.md`] (native tool calling,
@@ -2011,6 +2034,71 @@ mod builtin_agent_tests {
         let expanded = expand_agent_prompt_placeholders(&public, &vars);
         assert!(expanded.contains("/tmp/example-workspace"));
         assert!(!expanded.contains("{{workspace_root}}"));
+    }
+
+    /// 取不到工作区时提示词要说「未绑定」，不能渲染成空代码段。
+    ///
+    /// 空代码段（`(path inside this session): `` `）看起来像 bug：模型既不知道
+    /// 该不该信这个坐标，也不会自己去确认。
+    #[test]
+    fn empty_workspace_root_renders_unbound_note() {
+        let vars = SessionInjectVars {
+            workspace_root: "   ",
+        };
+        let public = rendered_communication_public_inject().expect("public inject");
+        let expanded = expand_agent_prompt_placeholders(&public, &vars);
+        assert!(!expanded.contains("{{workspace_root}}"));
+        assert!(expanded.contains("未绑定"), "{expanded}");
+        assert!(expanded.contains("pwd"), "未绑定要给自检办法: {expanded}");
+        let line = expanded
+            .lines()
+            .find(|l| l.contains("Workspace root"))
+            .expect("workspace root line");
+        assert!(!line.contains(": ``"), "空占位渲染成了空代码段: {line}");
+        assert!(line.contains(UNBOUND_WORKSPACE_ROOT_NOTE), "{line}");
+    }
+
+    /// 提示词里不许出现写死的绝对路径。
+    ///
+    /// 同一份提示词要在宿主与容器两种环境里都成立：写死 `/Users/...`、`/data/...`
+    /// 这类字面量，换一种环境就是错的坐标。`~` 开头的路径允许（它按会话家目录
+    /// 展开），`{{workspace_root}}` 也允许（按环境注入）。
+    #[test]
+    fn prompt_markdown_has_no_hardcoded_absolute_paths() {
+        // 容器 / 宿主 / 各平台的家目录字面量。
+        const FORBIDDEN: [&str; 4] = ["/data/", "/home/pointer", "/Users/", "C:\\"];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut scanned = 0usize;
+        for dir in ["src/agents", "src/tools/prompts"] {
+            let walker = walkdir::WalkDir::new(root.join(dir)).sort_by_file_name();
+            for entry in walker {
+                let path = entry.expect("walk prompt dirs").into_path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).expect("read prompt md");
+                scanned += 1;
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string();
+                for (idx, line) in text.lines().enumerate() {
+                    for needle in FORBIDDEN {
+                        assert!(
+                            !line.contains(needle),
+                            "提示词不许写死绝对路径 `{needle}` — {rel}:{}\n  {}",
+                            idx + 1,
+                            line.trim()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            scanned > 50,
+            "只扫到 {scanned} 个提示词文件，目录结构可能变了（守卫会失效）"
+        );
     }
 
     #[test]

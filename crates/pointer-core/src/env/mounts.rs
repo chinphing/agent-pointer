@@ -71,6 +71,24 @@ impl SkillRoot {
 pub struct MountPlan;
 
 impl MountPlan {
+    /// 容器档位：system / org 覆盖层是否可写（admin 会话 → rw，便于在 org 树内装
+    /// `.venv`；其他用户 → ro）。
+    ///
+    /// 只服务**容器挂载表**：local 档位已去沙箱，不再有「沙箱读写段」需要判。
+    /// 判据是 [`crate::platform_auth::is_admin_session`]（会话票 / `[auth] admins` /
+    /// standalone 本地运维会话）；web 请求的会话票经
+    /// [`crate::web_request_auth::try_scoped_auth`] 取到。
+    pub fn overlays_writable_for(session_user_id: &str) -> bool {
+        let ticket_admin = crate::web_request_auth::try_scoped_auth()
+            .map(|auth| auth.is_platform_admin())
+            .unwrap_or(false);
+        crate::platform_auth::is_admin_session(
+            ticket_admin,
+            crate::deployment_mode::is_standalone(),
+            Some(session_user_id),
+        )
+    }
+
     /// 用户级 home/data；容器内再把 system / org skills 只读盖到 home 下对应桶。
     ///
     /// `users_root` 是 `{系统目录}/users`（或部署指定的用户根）。
@@ -103,12 +121,16 @@ impl MountPlan {
         _plugin_root: Option<&Path>,
         workspace_root: Option<&Path>,
     ) -> Result<Vec<Mount>> {
+        // 容器档位：admin 会话把 system / org 覆盖层挂成 rw（便于在 org 树内装
+        // `.venv`），其他用户只读。这个判定只服务容器挂载表——local 档位已去沙箱，
+        // 不再有「沙箱读写段」需要它。
+        let overlays_writable = Self::overlays_writable_for(session_user_id);
         Self::for_session_with_options(
             users_root,
             session_user_id,
             conversation_id,
             workspace_root,
-            skill_overlays_writable_for(session_user_id),
+            overlays_writable,
         )
     }
 
@@ -179,22 +201,6 @@ impl MountPlan {
     pub fn skill_mounts(mounts: &[Mount]) -> Vec<&Mount> {
         mounts.iter().filter(|m| m.read_only).collect()
     }
-}
-
-/// Whether system/org overlays should be writable for this session user.
-///
-/// Uses [`crate::platform_auth::is_admin_session`] (ticket / `[auth] admins` /
-/// standalone local operator). Web requests pick up the scoped ticket via
-/// [`crate::web_request_auth::try_scoped_auth`].
-pub fn skill_overlays_writable_for(session_user_id: &str) -> bool {
-    let ticket_admin = crate::web_request_auth::try_scoped_auth()
-        .map(|auth| auth.is_platform_admin())
-        .unwrap_or(false);
-    crate::platform_auth::is_admin_session(
-        ticket_admin,
-        crate::deployment_mode::is_standalone(),
-        Some(session_user_id),
-    )
 }
 
 fn push_skills_overlay(
@@ -330,13 +336,45 @@ mod tests {
     }
 
     #[test]
-    fn skill_overlays_writable_follows_admin_session_rules() {
-        // Standalone + local-admin id → writable; random SSO id → not.
+    fn session_plan_overlays_follow_admin_session_rules() {
+        // 容器挂载表：standalone 的本地运维会话（admin）→ 覆盖层 rw；普通 SSO 用户 → ro。
+        let _app = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        std::fs::create_dir_all(app.path().join("skills")).unwrap();
+        std::fs::create_dir_all(app.path().join("org-skills")).unwrap();
+
         let prev = std::env::var("POINTER_DEPLOYMENT_MODE").ok();
         std::env::set_var("POINTER_DEPLOYMENT_MODE", "standalone");
         crate::deployment_mode::init_from_env();
-        assert!(skill_overlays_writable_for(crate::local_auth::local_user_id()));
-        assert!(!skill_overlays_writable_for("dingtalk:member-1"));
+
+        let users = tempfile::tempdir().unwrap();
+        let admin = MountPlan::for_session_with_plugins(
+            users.path(),
+            crate::local_auth::local_user_id(),
+            "c-1",
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(admin.iter().all(|m| !m.read_only), "admin：覆盖层可写");
+
+        let member = MountPlan::for_session_with_plugins(
+            users.path(),
+            "dingtalk:member-1",
+            "c-2",
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        let org = member
+            .iter()
+            .find(|m| m.guest == PathBuf::from(GUEST_ORG_SKILLS))
+            .expect("org overlay");
+        assert!(org.read_only, "普通用户：org 覆盖层只读");
+
         match prev {
             Some(v) => std::env::set_var("POINTER_DEPLOYMENT_MODE", v),
             None => std::env::remove_var("POINTER_DEPLOYMENT_MODE"),

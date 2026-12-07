@@ -29,6 +29,11 @@ export interface CronJob {
   deliver?: string | null
   /** Last IM delivery error; cleared when a later delivery succeeds. */
   lastDeliveryError?: string | null
+  /**
+   * Per-job model tier (`fast` / `standard` / `expert`). Null / empty = no
+   * override: each run follows the agent default chain.
+   */
+  performanceMode?: string | null
 }
 
 export interface CreateCronJobInput {
@@ -45,12 +50,16 @@ export interface CreateCronJobInput {
   enabled?: boolean
   /** Optional Run → IM delivery spec. See `CronJob.deliver`. */
   deliver?: string | null
+  /** Optional per-job model tier. Empty / null = follow the agent default. */
+  performanceMode?: string | null
 }
 
 export interface UpdateCronJobInput {
   enabled?: boolean
   /** Optional Run → IM deliver spec. Pass empty string to clear. */
   deliver?: string | null
+  /** Optional per-job model tier. Pass empty string to clear the override. */
+  performanceMode?: string | null
 }
 
 /** One channel deliver option from `GET /api/cron-jobs/delivery-targets`. */

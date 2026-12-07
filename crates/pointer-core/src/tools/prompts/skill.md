@@ -45,10 +45,10 @@ Never read or write skill files under the app data directory directly
 (see **App data directory** in general rules). Always use
 **`skill_read`** / **`skill_import`**.
 
-**Updating user skills:** do **not** edit `~/.pointer/skills/` yourself.
+**Updating user skills:** do **not** edit `~/.pointer/skills/user/` yourself.
 Delegate with **`run_subagent(agentId="coder")`** — when-to / **`workspaceRoot`** /
 **`goal`** / **`context`**: follow the **`run_subagent`** tool doc (**`coder`**).
-Skill root is typically `~/.pointer/skills/{skill-name}/` (or `~/.pointer/skills/`
+Skill root is typically `~/.pointer/skills/user/{skill-name}/` (or `~/.pointer/skills/user/`
 when creating). The **coder** worker applies edits (prefer small patches;
 avoid whole-file overwrites of **`SKILL.md`**) and may use **`skill-manager`**.
 **Install only:** user-supplied zip or directory, or a skill coder just wrote
@@ -58,7 +58,7 @@ under the user library → **`skill_import`** (general lead).
 
 - **`skill_read`** — read an enabled Skill. **`path`** is required:
   `SKILL.md` for instructions (layer 2); a bundled resource path for layer 3.
-- **`skill_import`** — install a Skill from a `.zip` file or directory into the user library (`~/.pointer/skills/`). Does **not** replace **`run_subagent` → coder** for edits.
+- **`skill_import`** — install a Skill from a `.zip` file or directory into the user library (`~/.pointer/skills/user/`). Does **not** replace **`run_subagent` → coder** for edits.
 
 #### Usage
 

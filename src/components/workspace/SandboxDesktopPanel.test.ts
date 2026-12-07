@@ -158,6 +158,8 @@ async function mountPanel(props: {
   wsUrl: string | null
   password: string | null
   conversationId?: string
+  /** 父组件收到的 `reconnect` 事件（测试里用来断言按钮真的接上了动作）。 */
+  onReconnect?: () => void
 }) {
   const { default: SandboxDesktopPanel } = await import('./SandboxDesktopPanel.vue')
   const host = document.createElement('div')
@@ -592,7 +594,7 @@ describe('SandboxDesktopPanel', () => {
     // 全屏底衬是纯黑，主题灰在上面看不见——工具栏必须切到高对比配色。
     const toolbar = root.querySelector('.desktop-toolbar') as HTMLElement
     expect(toolbar.className).toContain('is-fullscreen')
-    // 未连接时只有全屏按钮常驻，逐个检查更稳。
+    // connecting 时只有全屏按钮常驻（重连按钮此时故意不出现），逐个检查更稳。
     const btns = [...toolbar.querySelectorAll('button')]
     expect(btns.length).toBeGreaterThan(0)
     for (const b of btns) expect(b.className).toContain('desktop-toolbar-btn')
@@ -767,13 +769,50 @@ describe('SandboxDesktopPanel', () => {
   })
 
   it('对端断开后提示可以重连', async () => {
-    const { host } = await mountPanel({ wsUrl: 'ws://127.0.0.1:6123/websockify', password: null })
+    const onReconnect = vi.fn()
+    const { host } = await mountPanel({
+      wsUrl: 'ws://127.0.0.1:6123/websockify',
+      password: null,
+      onReconnect,
+    })
     rfbInstances[0].emit('connect')
     await nextTick()
     rfbInstances[0].emit('disconnect')
     await nextTick()
 
     expect(host.textContent).toContain(t('workspace.desktopDisconnected'))
+
+    // 文案说「点重连继续」，界面上就必须真有一个：工具栏那颗
+    const toolbarBtn = host.querySelector<HTMLElement>(
+      `.desktop-toolbar [title="${t('workspace.desktopReconnect')}"]`
+    )
+    expect(toolbarBtn).toBeTruthy()
+    toolbarBtn!.click()
+    await nextTick()
+    expect(onReconnect).toHaveBeenCalledTimes(1)
+
+    // 中央那行字自己也是入口，不用回头去工具栏找
+    const hint = buttonContaining(host, t('workspace.desktopDisconnected')) as HTMLElement
+    expect(hint).toBeTruthy()
+    expect(hint.className).toContain('pointer-events-auto')
+    hint.click()
+    await nextTick()
+    expect(onReconnect).toHaveBeenCalledTimes(2)
+  })
+
+  it('connecting 时没有重连入口（点了也没用，只会误导）', async () => {
+    const onReconnect = vi.fn()
+    const { host } = await mountPanel({
+      wsUrl: 'ws://127.0.0.1:6123/websockify',
+      password: null,
+      onReconnect,
+    })
+
+    // 初始状态就是 connecting
+    expect(host.textContent).toContain(t('workspace.desktopConnecting'))
+    expect(host.querySelector(`[title="${t('workspace.desktopReconnect')}"]`)).toBeNull()
+    // 中央只是纯提示文字，不是按钮
+    expect(buttonContaining(host, t('workspace.desktopConnecting'))).toBeUndefined()
   })
 
   describe('剪贴板：远端 → 本地（全自动）', () => {

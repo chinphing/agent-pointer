@@ -124,21 +124,23 @@ desktop = "docker"
 | 权限 | 服务进程用户在 `docker` 组，或能访问 `/var/run/docker.sock` |
 | 磁盘 | 镜像 1.5 GB + 每容器可写层 + 挂载目录 |
 | 内核 | Linux 宿主最佳；macOS 用 Docker Desktop / OrbStack |
-| envd 二进制 | 文件读写走容器内 envd；见下方 |
+| envd | 文件读写走容器内 envd；**镜像自带**，宿主不用准备 |
 
 > **镜像 ≠ 运行时**。有镜像还必须装 Docker——镜像是文件系统快照，跑起来要守护进程。
 
 **envd（共享数据面）**：Docker 与 `backend=envd` 共用 `EnvdEnv`
-（exec / spawn / pty / 文件 / 列目录）。**沙箱镜像不内置 envd**，
-宿主需提供 Linux 静态二进制，按优先级：
+（exec / spawn / pty / 文件 / 列目录）。**envd 由沙箱镜像自带**：
+`docker/base.Dockerfile` 在构建期从 `ghcr.io/superduck-ai/e2b-local:latest`
+（可用 `--build-arg ENVD_IMAGE=` 覆盖）取出与**目标架构**匹配的静态二进制，装到
+`/usr/local/bin/pointer-envd`。所以宿主侧**不需要任何 envd 文件**，
+也不用再配 `POINTER_ENVD_BINARY`（那个变量只属于 `scripts/dev-sandbox.sh`
+网关那条线，与 Docker 后端无关）。
 
-1. 环境变量 `POINTER_ENVD_BINARY`（绝对路径，**生产必配**）
-2. 自动查找 `.dev-sandbox/envd-bin/envd-linux-{arm64,amd64}`（`scripts/dev-sandbox.sh up` 会从 e2b-local 镜像抽出）
-
-`docker run` 时 bind 到 `/usr/local/bin/pointer-envd`，映射 `127.0.0.1::<随机>→49983`。
-容器 CMD 用 `sudo -n pointer-envd -isnotfc` **自启**（daemon 为 root，与 E2B 一致；
-镜像仍保持 `USER=pointer`）。**不要**事后再 `docker exec` 拉起 envd。
-规格指纹含 `SPEC_VERSION`（**≥15** 起为自启契约）；旧容器会重建。
+`docker run` 只映射 `127.0.0.1::<随机>→49983`，不再 bind 挂载二进制。
+容器 CMD 用 `sudo -n /usr/local/bin/pointer-envd -isnotfc` **自启**（daemon 为 root，
+与 E2B 一致；镜像仍保持 `USER=pointer`）。**不要**事后再 `docker exec` 拉起 envd。
+规格指纹含 `SPEC_VERSION`（**≥19** 起 envd 由镜像自带；更早的容器里没有这个文件，
+会被重建）。
 **不要把 49983 暴露到公网**（该模式无鉴权）。
 Docker 控制面只负责起停容器 / 挂载 / 端口；与 Cube / e2b-local 网关无关。
 
@@ -180,7 +182,10 @@ headless 层**不装任何第三方 pip 包**：技能依赖由各自的 venv �
 ./docker/build.sh desktop    # 产出 pointer-sandbox-desktop:<ver>，同时打 pointer-sandbox-desktop:latest 别名
 ```
 
-构建前确认宿主能连上 apt 源（Dockerfile 里默认用 `mirrors.aliyun.com`）。
+构建前确认宿主能连上 apt 源（Dockerfile 里默认用 `mirrors.tuna.tsinghua.edu.cn`，
+可用 `APT_MIRROR=` 覆盖），**以及能拉 `ghcr.io/superduck-ai/e2b-local:latest`**——
+base 层从这个镜像里取 envd 二进制（离线环境先 `docker pull` 到本机，再用
+`ENVD_IMAGE=<本地 tag>` 覆盖）。构建 base 需要 BuildKit（`docker/build.sh` 已显式打开）。
 
 > **服务端包自带构建上下文**：`pointer-server-*.zip` 解压后目录里有 `docker/`
 > （两个 Dockerfile + 浏览器入口 + 桌面菜单 + entrypoint，约 20 KB），
@@ -349,7 +354,8 @@ scheduler:
 ### 3.4 制作模板
 
 模板镜像里**必须跑着 envd**（端口 49999 是 exec、49983 是 files）。直接拿
-`pointer-sandbox-headless` 做模板不行——它没装 envd。
+`pointer-sandbox-headless` 做模板不行——它虽然自带 envd 二进制，但启动进程是
+`bash`，没有东西把 envd 拉起来（envd 只由 docker 后端的容器 CMD 自启）。
 
 ```bash
 cubemastercli tpl create-from-image \

@@ -554,6 +554,9 @@ impl RunDispatcher {
         conversation_id: String,
         cancel: CancellationToken,
     ) {
+        // 登记「这个会话有回合在跑」：空闲清扫靠它判「绝对不能销毁」。
+        // guard 随 runner 结束掉落（正常结束 / panic / 任务被 abort 都算）。
+        let _turn = crate::run_activity::TurnGuard::enter(&conversation_id);
         let _task_cleanup = TaskMapCleanup {
             inner: self.inner.clone(),
             run_id: run_id.clone(),

@@ -1,7 +1,7 @@
 ### Scenario: skill_change
 
 **Classify** when creating or updating a user Skill
-(`workspaceRoot` under `~/.pointer/skills/`, or the task is clearly
+(`workspaceRoot` under `~/.pointer/skills/user/`, or the task is clearly
 Skill authoring / prompt↔script redesign).
 
 Skills are **not** ordinary app code: behavior lives in **two surfaces** —

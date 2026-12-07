@@ -16,7 +16,7 @@ Generated from 165 JavaScript package(s) and 948 Rust crate(s).
 
 ### (MPL-2.0 OR Apache-2.0) — 1 package
 
-- dompurify 3.4.17
+- dompurify 3.5.1
 
 ### Apache-2.0 — 7 packages
 
@@ -98,10 +98,10 @@ Generated from 165 JavaScript package(s) and 948 Rust crate(s).
 - @braintree/sanitize-url 7.1.2
 - @iconify/types 2.0.0
 - @iconify/utils 3.1.4
-- @intlify/core-base 11.4.18
-- @intlify/devtools-types 11.4.18
-- @intlify/message-compiler 11.4.18
-- @intlify/shared 11.4.18
+- @intlify/core-base 11.4.25
+- @intlify/devtools-types 11.4.25
+- @intlify/message-compiler 11.4.25
+- @intlify/shared 11.4.25
 - @jridgewell/sourcemap-codec 1.6.0
 - @kurkle/color 0.3.4
 - @mermaid-js/parser 2.0.1
@@ -195,7 +195,7 @@ Generated from 165 JavaScript package(s) and 948 Rust crate(s).
 - ts-dedent 2.3.0
 - vue 3.5.45
 - vue-demi 0.14.10
-- vue-i18n 11.4.18
+- vue-i18n 11.4.25
 
 ### MIT OR Apache-2.0 — 3 packages
 
@@ -1404,7 +1404,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 5. Used by @chevrotain/cst-dts-gen 13.2.0, @chevrotain/gast 13.2.0, @chevrotain/regexp-to-ast 13.2.0, @chevrotain/types 13.2.0, @chevrotain/utils 13.2.0, chevrotain 13.2.0, dompurify 3.4.17, approx 0.5.1, … (+1 more)
+### 5. Used by @chevrotain/cst-dts-gen 13.2.0, @chevrotain/gast 13.2.0, @chevrotain/regexp-to-ast 13.2.0, @chevrotain/types 13.2.0, @chevrotain/utils 13.2.0, chevrotain 13.2.0, dompurify 3.5.1, approx 0.5.1, … (+1 more)
 
 ```text
 Apache License
@@ -1662,7 +1662,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 8. Used by @intlify/core-base 11.4.18, @intlify/message-compiler 11.4.18, @intlify/shared 11.4.18, vue-i18n 11.4.18
+### 8. Used by @intlify/core-base 11.4.25, @intlify/message-compiler 11.4.25, @intlify/shared 11.4.25, vue-i18n 11.4.25
 
 ```text
 The MIT License (MIT)
@@ -1687,7 +1687,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### 9. Used by @intlify/devtools-types 11.4.18
+### 9. Used by @intlify/devtools-types 11.4.25
 
 ```text
 The MIT License (MIT)

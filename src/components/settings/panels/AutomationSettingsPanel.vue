@@ -88,7 +88,9 @@ const form = ref({
   agentId: DEFAULT_LEAD_AGENT_ID,
   enabled: true,
   pushIm: false,
-  deliverChannels: [] as string[]
+  deliverChannels: [] as string[],
+  /** '' = follow the agent default tier. */
+  performanceMode: ''
 })
 const creating = ref(false)
 const formError = ref<string | null>(null)
@@ -98,12 +100,22 @@ const editingDeliverJobId = ref<string | null>(null)
 const editPushIm = ref(false)
 const editDeliverChannels = ref<string[]>([])
 const savingDeliver = ref(false)
+/** Job whose tier select is mid-PATCH (disables that one dropdown). */
+const savingPerformanceJobId = ref<string | null>(null)
 
 const isDesktop = isTauriRuntime()
 
 const CRON_SECTION_DESC = computed(() => t('settings.automation.cronDesc'))
 const WEBHOOK_SECTION_DESC = computed(() => t('settings.automation.webhookDesc'))
 const DELIVER_HINT = computed(() => t('settings.automation.deliverHint'))
+const PERFORMANCE_MODE_HINT = computed(() => t('settings.automation.performanceModeHint'))
+/** Tier dropdown options; '' = follow the agent default chain. */
+const PERFORMANCE_MODE_CHOICES = computed(() => [
+  { value: '', label: t('settings.automation.performanceModeDefault') },
+  { value: 'fast', label: t('settings.tiers.fast') },
+  { value: 'standard', label: t('settings.tiers.standard') },
+  { value: 'expert', label: t('settings.tiers.expert') }
+])
 const WEBHOOK_REF_BLOCKING = computed(() => t('settings.automation.blockingHint'))
 const SESSION_MODE_HINT = computed(() => t('settings.automation.sessionModeHint'))
 const LEGACY_TOKEN_DESC = computed(() => t('settings.automation.legacyTokenDesc'))
@@ -129,6 +141,32 @@ const CHANNEL_LABEL = computed((): Record<string, string> => ({
 
 function channelLabel(channel: string): string {
   return CHANNEL_LABEL.value[channel] || channel
+}
+
+/**
+ * Canonical tier for a stored job value. Anything unrecognised (and NULL from
+ * jobs created before tiers existed) reads as '' = follow the default chain.
+ */
+function performanceModeValue(mode?: string | null): string {
+  const m = (mode ?? '').trim().toLowerCase()
+  return m === 'fast' || m === 'standard' || m === 'expert' ? m : ''
+}
+
+/** Inline tier edit on an existing job; saved immediately (PATCH). */
+async function updatePerformanceMode(job: CronJob, raw: string) {
+  const mode = performanceModeValue(raw)
+  if (mode === performanceModeValue(job.performanceMode)) return
+  savingPerformanceJobId.value = job.id
+  jobsError.value = null
+  try {
+    await updateCronJob(job.id, { performanceMode: mode })
+    await refreshJobs()
+  } catch (e) {
+    jobsError.value = (e as Error).message
+    await refreshJobs()
+  } finally {
+    savingPerformanceJobId.value = null
+  }
 }
 
 /** Bound channels first; used by create/edit multi-select. */
@@ -238,7 +276,8 @@ function openCreateForm() {
     agentId: DEFAULT_LEAD_AGENT_ID,
     enabled: true,
     pushIm: false,
-    deliverChannels: []
+    deliverChannels: [],
+    performanceMode: ''
   }
   formError.value = null
   showForm.value = true
@@ -265,7 +304,8 @@ async function submitCreate() {
       promptText: form.value.promptText.trim(),
       leadAgentId: form.value.agentId || DEFAULT_LEAD_AGENT_ID,
       enabled: form.value.enabled,
-      deliver: channelsToDeliver(form.value.pushIm, form.value.deliverChannels)
+      deliver: channelsToDeliver(form.value.pushIm, form.value.deliverChannels),
+      performanceMode: performanceModeValue(form.value.performanceMode) || null
     }
     await createCronJob(input)
     showForm.value = false
@@ -639,6 +679,16 @@ onMounted(() => {
               {{ t('settings.automation.nextRunShort', { when: fmtMs(job.nextRunAtMs) }) }}
             </div>
             <div class="flex items-center gap-1 shrink-0">
+              <select
+                class="h-7 max-w-[6.5rem] rounded-md border border-border bg-card px-1.5 text-[10px] text-muted cursor-pointer disabled:opacity-50 shrink-0"
+                :value="performanceModeValue(job.performanceMode)"
+                :disabled="savingPerformanceJobId === job.id"
+                :title="PERFORMANCE_MODE_HINT"
+                :aria-label="t('settings.automation.performanceMode')"
+                @change="updatePerformanceMode(job, ($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="opt in PERFORMANCE_MODE_CHOICES" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+              </select>
               <button
                 class="h-7 w-7 rounded-md border border-border hover:bg-hover inline-flex items-center justify-center text-muted cursor-pointer shrink-0"
                 :title="job.deliver ? t('settings.automation.editDelivery') : t('settings.automation.setDelivery')"
@@ -751,6 +801,12 @@ onMounted(() => {
             <span class="text-[11px] text-muted">{{ t('settings.automation.agent') }}</span>
             <select v-model="form.agentId" class="input-base mt-1">
               <option v-for="a in agentOptions" :key="a.id" :value="a.id">{{ a.label }}</option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="text-[11px] text-muted">{{ t('settings.automation.performanceMode') }}</span>
+            <select v-model="form.performanceMode" class="input-base mt-1" :title="PERFORMANCE_MODE_HINT">
+              <option v-for="opt in PERFORMANCE_MODE_CHOICES" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
             </select>
           </label>
         </div>

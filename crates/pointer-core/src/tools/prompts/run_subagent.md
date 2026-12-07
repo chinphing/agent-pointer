@@ -222,7 +222,7 @@ Unverified assumptions (optional).
 - **Delegate directly — no user consent.**
 - **Delegate for:** **changing code** (any file count), **changing skill
   prompts** / skill files (any file count), all writes under
-  **`~/.pointer/skills/`**, tests, multi-file refactors, and **broad**
+  **`~/.pointer/skills/user/`**, tests, multi-file refactors, and **broad**
   search/mapping (unknown paths, multi-hop discovery).
 - **Stay local on the general lead:** known-path **`file_*`** when the path
   is already known — reads (**`file_read`**, scoped **`file_grep`** /

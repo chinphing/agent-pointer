@@ -12,6 +12,10 @@
 # 不需要再手动 bump SPEC_VERSION。
 set -euo pipefail
 
+# base 层要从 e2b-local 镜像里取 envd 二进制（`RUN --mount=type=bind,from=envd`），
+# 需要 BuildKit；desktop 层的 `--build-context` 本来就依赖它，这里显式打开。
+export DOCKER_BUILDKIT=1
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
@@ -20,14 +24,18 @@ BASE_IMAGE="pointer-sandbox-base:${VERSION}"
 HEADLESS_IMAGE="pointer-sandbox-headless:${VERSION}"
 DESKTOP_IMAGE="pointer-sandbox-desktop:${VERSION}"
 APT_MIRROR="${APT_MIRROR:-mirrors.tuna.tsinghua.edu.cn}"
+# 容器内 envd 由镜像自带：base 层从这个镜像里取对应架构的静态二进制。
+# 离线环境可以先 `docker pull` 到本机，再用 ENVD_IMAGE=<本地 tag> 覆盖。
+ENVD_IMAGE="${ENVD_IMAGE:-ghcr.io/superduck-ai/e2b-local:latest}"
 
-echo "version=${VERSION} apt_mirror=${APT_MIRROR}"
+echo "version=${VERSION} apt_mirror=${APT_MIRROR} envd_image=${ENVD_IMAGE}"
 
 build_base() {
     echo "==> ${BASE_IMAGE}"
     docker build \
         -f docker/base.Dockerfile \
         --build-arg "APT_MIRROR=${APT_MIRROR}" \
+        --build-arg "ENVD_IMAGE=${ENVD_IMAGE}" \
         -t "${BASE_IMAGE}" -t pointer-sandbox-base:latest .
 }
 

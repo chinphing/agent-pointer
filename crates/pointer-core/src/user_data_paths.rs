@@ -339,7 +339,7 @@ pub struct UserLayout {
 /// 共享技能桶（`skills/system`、`skills/org`）在这棵用户树里的形态。
 ///
 /// 由**调用方**决定，布局函数自己不读全局配置：同一个用户树在 Local 档位是软链，
-/// 在沙箱档位是容器挂载点。判据在环境构造层（[`crate::env::host_view_skill_bucket_mode`]），
+/// 在沙箱档位是容器挂载点。判据在环境构造层（[`crate::env::skill_bucket_mode_for_user`]），
 /// 一处判断，这里只执行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillBucketMode {
@@ -564,9 +564,16 @@ fn install_sources(env_keys: &[&str], sibling_name: &str, deb_path: &str) -> Vec
     for key in env_keys {
         if let Ok(raw) = std::env::var(key) {
             let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                push(PathBuf::from(trimmed));
+            if trimmed.is_empty() {
+                continue;
             }
+            let path = PathBuf::from(trimmed);
+            if !path.is_dir() {
+                // 显式配了却指不到目录 —— 这才是配错，只有这一种情况该 WARN。
+                log::warn!("user layout: {key} 指向的目录不存在：{}", path.display());
+                continue;
+            }
+            push(path);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -580,9 +587,23 @@ fn install_sources(env_keys: &[&str], sibling_name: &str, deb_path: &str) -> Vec
     }
     push(PathBuf::from(deb_path));
     if sources.is_empty() {
-        log::warn!("user layout: no install source for {sibling_name}");
+        // 一个安装源都没有是**正常**状态（standalone 部署就没有这些目录），不是配错：
+        // 按状态打一条 INFO，别让 `ensure_user_layout` 每次请求都 WARN 一行。
+        // 通道按 sibling 分开：plugins / agents 交替调用不能顶掉对方的指纹。
+        crate::log_once::log_when_changed(
+            &no_install_source_channel(sibling_name),
+            format!("user layout: no install source for {sibling_name}（跳过系统目录拷贝）"),
+        );
     }
     sources
+}
+
+/// 「没有安装源」这条日志的通道：按 sibling 名分开。
+fn no_install_source_channel(sibling_name: &str) -> String {
+    format!(
+        "{} {sibling_name}",
+        crate::log_once::CHANNEL_INSTALL_SOURCES
+    )
 }
 
 /// Copy each child directory that is not already present. Existing names are left untouched.
@@ -689,6 +710,50 @@ mod tests {
     fn workspace_rel_sanitizes() {
         assert_eq!(workspace_rel("Demo App"), "workspaces/Demo_App");
         assert!(!worktree_rel("a:b").contains(':'));
+    }
+
+    /// 安装源：显式配的目录用上；配了但不存在只 WARN（不算源）；
+    /// 一个都没有是正常状态，走 log_once 不刷屏。
+    #[test]
+    fn install_sources_uses_only_existing_configured_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let plugins = temp.path().join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        // 用例独占的变量名，避免和别的用例抢进程环境。
+        std::env::set_var("POINTER_TEST_INSTALL_SRC_OK", &plugins);
+        std::env::set_var(
+            "POINTER_TEST_INSTALL_SRC_MISSING",
+            temp.path().join("nope"),
+        );
+
+        let sources = install_sources(
+            &[
+                "POINTER_TEST_INSTALL_SRC_OK",
+                "POINTER_TEST_INSTALL_SRC_MISSING",
+            ],
+            "pointer-test-sibling-xyz",
+            "/nonexistent/deb/path",
+        );
+
+        std::env::remove_var("POINTER_TEST_INSTALL_SRC_OK");
+        std::env::remove_var("POINTER_TEST_INSTALL_SRC_MISSING");
+
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        assert_eq!(
+            sources[0].canonicalize().unwrap(),
+            plugins.canonicalize().unwrap()
+        );
+    }
+
+    /// 「没有安装源」的日志按 sibling 分通道：plugins / agents 交替调用不会
+    /// 互相顶掉指纹（否则等于每轮都重打，还是刷屏）。
+    #[test]
+    fn no_install_source_channel_is_per_sibling() {
+        assert_ne!(
+            no_install_source_channel("plugins"),
+            no_install_source_channel("agents")
+        );
+        assert!(no_install_source_channel("plugins").starts_with("install sources"));
     }
 
     #[test]
@@ -854,6 +919,34 @@ mod tests {
         // 再建一次不改变形态（幂等）。
         ensure_user_layout_at(&users, "bob", "c-1", SkillBucketMode::MountPoint).unwrap();
         assert!(!std::fs::symlink_metadata(&org).unwrap().file_type().is_symlink());
+    }
+
+    /// `ensure_real_skill_mount_point` 单点行为：目录软链换成实体目录，软链目标不动。
+    ///
+    /// 删软链的 API 有平台差异（Windows 目录软链只能 `remove_dir`，unix 只能
+    /// `remove_file`），这条用例在 unix 上锁住「换得掉」。
+    #[cfg(unix)]
+    #[test]
+    fn real_mount_point_replaces_a_directory_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("shared");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("SKILL.md"), "shared").unwrap();
+        let bucket = tmp.path().join("bucket");
+        std::os::unix::fs::symlink(&target, &bucket).unwrap();
+
+        ensure_real_skill_mount_point(&bucket).unwrap();
+
+        let meta = std::fs::symlink_metadata(&bucket).unwrap();
+        assert!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "软链必须被换成实体目录"
+        );
+        assert_eq!(std::fs::read_dir(&bucket).unwrap().count(), 0);
+        assert!(
+            target.join("SKILL.md").is_file(),
+            "软链目标不能被连带删掉"
+        );
     }
 
     #[test]

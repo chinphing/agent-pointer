@@ -19,6 +19,11 @@ FROM ${BASE_IMAGE}
 USER root
 ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
 
+# envd 由 base 层装入（见 docker/base.Dockerfile）。这里缺了就说明用的 base 是
+# 旧 tag：镜像起来后数据面连不上，所以让构建直接失败，而不是产出一个坏镜像。
+RUN test -x /usr/local/bin/pointer-envd || { \
+        echo "base 镜像里没有 envd：先 ./docker/build.sh base 重建基础层"; exit 1; }
+
 # arm64 走 ports.ubuntu.com/ubuntu-ports，x86 走 archive/security；两者都要换源，
 # 否则在 Apple Silicon 上构建会一直连境外源超时。
 RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \

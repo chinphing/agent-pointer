@@ -766,10 +766,6 @@ async function onConversationMenuRevealWorkspace() {
     chat.showUiToast(t('shell.workspaceEmpty'), 'warning')
     return
   }
-  if (!isTauriRuntime()) {
-    chat.showUiToast(t('shell.revealUnsupportedWeb'), 'warning')
-    return
-  }
   try {
     await revealInFinder(root)
   } catch (err) {

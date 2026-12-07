@@ -59,7 +59,7 @@ export function useChatAttachmentDisplay(
   /**
    * 本机绝对路径（容器档位的 guest 坐标不算）。
    *
-   * 菜单里的「复制路径 / 在访达中显示」只看它：没有本机路径时这些项一开始就不出现，
+   * 菜单里的「复制路径 / 显示文件位置」只看它：没有本机路径时这些项一开始就不出现，
    * 不会出现「点了才报错」。
    */
   function filePath(att: RenderableAttachment): string | undefined {

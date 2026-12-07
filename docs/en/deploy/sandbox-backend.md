@@ -132,24 +132,26 @@ silently — which looked like it worked.
 | Permission | Service user in the `docker` group, or able to access `/var/run/docker.sock` |
 | Disk | 1.5 GB image + per-container writable layer + mounted dirs |
 | Kernel | Linux host preferred; macOS via Docker Desktop / OrbStack |
-| envd binary | File IO uses in-container envd; see below |
+| envd | File IO uses in-container envd; **shipped in the image**, nothing to prepare on the host |
 
 > **An image is not a runtime.** Having the image still requires Docker — the image is a
 > filesystem snapshot, running it needs a daemon.
 
 **envd (shared dataplane):** Docker and `backend=envd` share `EnvdEnv`
-(exec / spawn / pty / files / directory listing). **Sandbox images do not ship
-envd.** Provide a Linux static binary:
+(exec / spawn / pty / files / directory listing). **The sandbox image ships envd**:
+`docker/base.Dockerfile` pulls the static binary for the **target** architecture
+out of `ghcr.io/superduck-ai/e2b-local:latest` (override with
+`--build-arg ENVD_IMAGE=`) and installs it at `/usr/local/bin/pointer-envd`.
+The host needs **no envd file at all**, and `POINTER_ENVD_BINARY` is no longer
+relevant to this backend (that variable belongs to the `scripts/dev-sandbox.sh`
+gateway only).
 
-1. `POINTER_ENVD_BINARY` (absolute path; **required in production**)
-2. Auto-discover `.dev-sandbox/envd-bin/envd-linux-{arm64,amd64}` (extracted by `scripts/dev-sandbox.sh up`)
-
-On `docker run`, the binary is bind-mounted to `/usr/local/bin/pointer-envd` and
-`127.0.0.1::<ephemeral>→49983` is published. The container CMD auto-starts
-`sudo -n pointer-envd -isnotfc` (daemon as **root**, matching E2B; image `USER`
-stays `pointer`). Do **not** start envd with a later `docker exec`. Spec
-fingerprint includes `SPEC_VERSION` (**≥15** for auto-start); older containers
-are recreated. **Do not expose 49983 publicly** (no auth in that mode).
+`docker run` publishes `127.0.0.1::<ephemeral>→49983` and no longer bind-mounts
+any binary. The container CMD auto-starts
+`sudo -n /usr/local/bin/pointer-envd -isnotfc` (daemon as **root**, matching E2B;
+image `USER` stays `pointer`). Do **not** start envd with a later `docker exec`.
+Spec fingerprint includes `SPEC_VERSION` (**≥19** ships envd in the image; older
+containers do not have the file and are recreated). **Do not expose 49983 publicly** (no auth in that mode).
 Docker’s control plane only starts/stops containers, mounts, and ports — unrelated
 to the Cube / e2b-local gateway.
 
@@ -175,7 +177,10 @@ Session mounts are primarily two volumes: `{users}/{key}/home` → `/home/pointe
 > ```
 >
 > The deb package puts it at `/usr/share/pointer-server/docker/`.
-> No repo checkout needed — but **network is still required** (base images and apt packages).
+> No repo checkout needed — but **network is still required** (base images and apt packages),
+> plus `ghcr.io/superduck-ai/e2b-local:latest` for the envd binary that the base layer
+> installs (offline: `docker pull` it first, then pass `ENVD_IMAGE=<local tag>`).
+> The base layer needs BuildKit (`docker/build.sh` enables it explicitly).
 
 **B. Pull from a private registry** (recommended for production)
 

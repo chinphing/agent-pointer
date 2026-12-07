@@ -1374,11 +1374,9 @@ impl AppState {
         if uid.is_empty() {
             anyhow::bail!("请先登录后再管理技能与插件");
         }
-        let layout = crate::user_data_paths::ensure_user_layout(
-            uid,
-            "settings",
-            crate::env::host_view_skill_bucket_mode(),
-        )?;
+        // 桶形态按**该用户**的档位判：local → 软链（宿主侧看得见），容器档位 → 挂载点。
+        let buckets = crate::env::skill_bucket_mode_for_user(uid);
+        let layout = crate::user_data_paths::ensure_user_layout(uid, "settings", buckets)?;
         // Bring control-plane caches into this user's home tree before discovery.
         // 物化写的是该用户树（容器要挂载的那份宿主目录）：取 `EnvUse::Bootstrap`
         // 并把这份视图交给物化链，别让它自己再要宿主视图。
@@ -1397,7 +1395,7 @@ impl AppState {
             "settings",
             &layout,
             &workspace,
-            crate::env::host_view_skill_bucket_mode(),
+            buckets,
         )?;
         log::info!(
             "settings: bind user env scope={}",

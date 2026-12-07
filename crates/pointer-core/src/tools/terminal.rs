@@ -405,6 +405,8 @@ pub fn run_terminal_command_streaming(
     // 旧路径把 timeoutMs 塞进 ExecOptions.timeout（墙钟），静默长命令 30s 就被杀。
     let active_env = ctx.io_arc();
     if active_env.kind() != crate::env::EnvKind::Local {
+        // 自愈在数据面出口（`EnvdBackedEnv`）统一做：这里只负责把命令跑起来。
+        // 工具层不再判断「要不要再来一次」——流中断本来就不能重放。
         return run_sandbox_terminal_streaming(
             ctx,
             active_env.as_ref(),
@@ -417,7 +419,7 @@ pub fn run_terminal_command_streaming(
             max_output_bytes,
             cancel,
             run_abort,
-            on_output,
+            &on_output,
         );
     }
 
@@ -486,7 +488,7 @@ pub fn run_terminal_command_streaming(
                 input_sink = Some(sink);
                 stdin_piped = true;
                 using_pty = true;
-                Some(ActiveChild::Pty(pty_child))
+                Some(ActiveChild::Pty(Some(pty_child)))
             }
             Err(e) => {
                 warn!("terminal pty: spawn failed, falling back to pipe: {e:#}");
@@ -541,7 +543,7 @@ pub fn run_terminal_command_streaming(
             .ok_or_else(|| anyhow!("无法获取 stderr"))?;
         spawn_pipe_reader(stdout_pipe, TerminalPipe::Stdout, tx.clone());
         spawn_pipe_reader(stderr_pipe, TerminalPipe::Stderr, tx);
-        ActiveChild::Process(process)
+        ActiveChild::Process(Some(process))
     };
 
     if let Some(text) = stdin_text {
@@ -1328,7 +1330,7 @@ fn run_sandbox_terminal_streaming(
     max_output_bytes: usize,
     cancel: Option<CancellationToken>,
     run_abort: Option<Arc<AtomicBool>>,
-    on_output: impl Fn(&str) + Send,
+    on_output: &dyn Fn(&str),
 ) -> Result<TerminalStreamingResult> {
     let started = Instant::now();
     let cancel_flag = Arc::new(AtomicBool::new(

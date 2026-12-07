@@ -6,6 +6,15 @@ pub const PERFORMANCE_MODE_FAST: &str = "fast";
 pub const PERFORMANCE_MODE_STANDARD: &str = "standard";
 pub const PERFORMANCE_MODE_EXPERT: &str = "expert";
 
+/// Canonical tiers, in display order. Use for user-facing error messages
+/// ("expected one of …") so the accepted set never drifts from
+/// [`parse_performance_mode`].
+pub const PERFORMANCE_MODES: [&str; 3] = [
+    PERFORMANCE_MODE_FAST,
+    PERFORMANCE_MODE_STANDARD,
+    PERFORMANCE_MODE_EXPERT,
+];
+
 /// Strict parse of a performance mode (aliases included).
 ///
 /// Returns `None` for anything unknown so a caller can **reject** an explicit

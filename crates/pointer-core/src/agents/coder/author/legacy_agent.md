@@ -421,7 +421,7 @@ Resolve **`TOP`** (repository root) from **evidence**, never from guesswork.
 
 1. **Default (workspace work):** Run **`git -C "<workspace_root>" rev-parse --show-toplevel`** using the **workspace root** from **Session context (runtime)** (`{{workspace_root}}`). Use that printed path as **`TOP`** for all following git commands.
 2. **File-specific repo (monorepo / nested clone):** After you have a **verified** file path from **`file`** tools, run **`git -C "<parent-of-file>" rev-parse --show-toplevel`**. Use the **printed** path only—do not substitute a path you have not seen in tool output.
-3. **Never** embed `cd /Users/…/project-name && git …` when **`TOP`** is unknown. If **`rev-parse`** fails, report that the directory is not a git repo—do not retry with a invented sibling path.
+3. **Never** embed `cd <hardcoded-host-path> && git …` when **`TOP`** is unknown. If **`rev-parse`** fails, report that the directory is not a git repo—do not retry with a invented sibling path.
 
 ### Read-only history commands
 

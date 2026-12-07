@@ -790,8 +790,9 @@ impl ConversationStore {
         }
         // Conversation-scoped resources (console, desktop lease, execution ctx).
         crate::conversation_execution::release_conversation_resources(id);
-        // 远端沙箱按会话缓存（§7.1 B3），会话删除时一并回收。
-        crate::env::session_env::release(id);
+        // 容器按绑定粒度处理：匿名会话（`c:`）销毁，登录用户（`u:`）只摘绑定，
+        // 容器继续服务该用户的其他会话和后续会话。
+        crate::env::session_env::release_for_deleted_conversation(id);
         remove_worktree_for_deleted_conversation(id, &workspace_root);
         Ok(())
     }
@@ -1501,6 +1502,15 @@ impl ConversationStore {
     pub fn cron_jobs_update_deliver(&self, id: &str, deliver: Option<&str>) -> Result<bool> {
         let conn = self.db.conn.lock();
         cron_jobs::update_deliver(&conn, id, deliver)
+    }
+
+    pub fn cron_jobs_update_performance_mode(
+        &self,
+        id: &str,
+        mode: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.db.conn.lock();
+        cron_jobs::update_performance_mode(&conn, id, mode)
     }
 
     pub fn cron_jobs_set_last_delivery_error(&self, id: &str, err: Option<&str>) -> Result<()> {

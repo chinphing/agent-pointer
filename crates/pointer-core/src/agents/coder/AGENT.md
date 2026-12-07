@@ -1,7 +1,7 @@
 ---
 id: coder
 name: vibe-coding
-description: Code generation, debugging, refactoring, and engineering implementation. As a delegated sub-agent, also creates and maintains user Skills under ~/.pointer/skills/ via file_* tools.
+description: Code generation, debugging, refactoring, and engineering implementation. As a delegated sub-agent, also creates and maintains user Skills under ~/.pointer/skills/user/ via file_* tools.
 role: worker
 profile: coder
 enabled: true
@@ -65,7 +65,7 @@ Broad read-only mapping → **`explore`**, not **`self`**.
 Parallel wave (`self` / `explore`): follow **Parallel wave** in the **`run_subagent`** tool doc.
 One spawn vs several: that tool doc (**One spawn vs split**).
 
-**User Skills:** when delegated with **`workspaceRoot`** under **`~/.pointer/skills/`**,
+**User Skills:** when delegated with **`workspaceRoot`** under **`~/.pointer/skills/user/`**,
 use **Scenario: skill_change** (dual-surface prompts + scripts). Create or update
 via **`file_*`**; layering authority is **`skill-manager`** Change Spec.
 Prefer **`file_edit`** over whole-file rewrites of **`SKILL.md`**.

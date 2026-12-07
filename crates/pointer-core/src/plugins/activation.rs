@@ -438,8 +438,8 @@ mod tests {
 
     #[test]
     fn activate_plugin_registers_all_capabilities_with_plugin_id() {
-        // sidecar 工具要在会话沙箱里真跑脚本，沙箱不可用时跳过。
-        if crate::env::skip_test_without_sandbox(
+        // sidecar 工具要真跑脚本；Windows 上没有 POSIX shell，跳过。
+        if crate::env::skip_test_without_posix_shell(
             "activate_plugin_registers_all_capabilities_with_plugin_id",
         ) {
             return;

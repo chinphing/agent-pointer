@@ -691,7 +691,7 @@ mod tests {
         let layout = crate::user_data_paths::ensure_user_layout(
             uid,
             "",
-            crate::env::host_view_skill_bucket_mode(),
+            crate::env::skill_bucket_mode_for_user(uid),
         )
         .expect("user layout");
         crate::env::session_env::remember_user_env_for_test(

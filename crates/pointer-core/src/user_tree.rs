@@ -33,11 +33,12 @@ impl std::fmt::Debug for UserTree {
 
 impl UserTree {
     pub fn open(session_user_id: &str, conversation_id: &str) -> Result<Self> {
-        // 用户树就是容器要挂载的那份宿主目录：桶形态跟档位走（沙箱档位是挂载点）。
+        // 用户树就是容器要挂载的那份宿主目录：桶形态跟**该用户**的档位走
+        // （local → 软链，容器档位 → 挂载点）。
         let layout = ensure_user_layout(
             session_user_id,
             conversation_id,
-            crate::env::host_view_skill_bucket_mode(),
+            crate::env::skill_bucket_mode_for_user(session_user_id),
         )?;
         Self::from_layout(&layout)
     }

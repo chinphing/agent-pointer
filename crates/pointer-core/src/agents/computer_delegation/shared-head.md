@@ -1,9 +1,10 @@
 ### Desktop work: `computer`
 
 - **`computer` — offer when:** any step would otherwise require the **user** to
-  act on their machine — desktop apps, dialogs, downloads, forms,
-  settings, developer consoles, SaaS admin UIs, etc. — and you cannot finish it
-  with **`terminal`**, **`web_search`**, or **`skill_*`** alone.
+  act on the desktop this session is attached to — the user's own desktop in a
+  host session, or a sandbox desktop they cannot see — desktop apps, dialogs,
+  downloads, forms, settings, developer consoles, SaaS admin UIs, etc. — and you
+  cannot finish it with **`terminal`**, **`web_search`**, or **`skill_*`** alone.
   **For browser-based tasks**, prefer any browser-capable skill first
   (e.g. `agent-browser`); only delegate to `computer` when the browser skill
   cannot complete the task.

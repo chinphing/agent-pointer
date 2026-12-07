@@ -23,30 +23,36 @@ mod envd_backed;
 mod envd_env;
 mod envd_fs;
 mod local;
+/// 容器创建前的挂载属主修正（只有 unix 有 uid/gid；非 Linux 宿主由 docker 侧跳过）。
+#[cfg(unix)]
+pub(crate) mod mount_perms;
 pub mod mounts;
 pub mod pathmap;
 pub mod process;
 pub mod provider;
 pub mod remote;
 pub mod sandbox_registry;
+pub(crate) mod sandbox_last_used;
+/// 沙箱自愈：连接级失败后的「探活 → 重试 / 重建重试」。
+pub(crate) mod self_heal;
 pub mod session;
 pub mod session_env;
 pub mod session_snapshot;
 
 pub use local::LocalEnv;
-/// 测试用：沙箱不可用时打印原因并让用例提前返回（true = 已跳过）。
+/// 测试用：非 POSIX 平台跳过需要真跑 shell 脚本的用例（Windows 没有 `/bin/sh`）。
 #[cfg(test)]
-pub(crate) fn skip_test_without_sandbox(test_name: &str) -> bool {
-    if local::sandbox_exec_available() {
-        return false;
+pub(crate) fn skip_test_without_posix_shell(test_name: &str) -> bool {
+    if cfg!(windows) {
+        eprintln!("skip {test_name}: Windows 上没有 POSIX shell，无法真跑外部脚本");
+        return true;
     }
-    eprintln!("skip {test_name}: 当前平台没有可用的目录沙箱，无法真跑外部脚本");
-    true
+    false
 }
 pub use pathmap::{Mount, MountSpec, PathMap};
 pub use session::{SessionEnv, SessionScope};
 /// 共享技能桶在用户树里的形态（软链 / 容器挂载点）。定义在 `user_data_paths`，
-/// 环境层在这里转出，调用方只认 [`host_view_skill_bucket_mode`] 这一个判据。
+/// 环境层在这里转出，调用方只认 [`skill_bucket_mode_for_user`] 这一个判据。
 pub use crate::user_data_paths::SkillBucketMode;
 
 use anyhow::{bail, Result};
@@ -194,8 +200,8 @@ impl Capabilities {
     }
 }
 
-/// 一次 exec 的可选参数。`Default` = 继承宿主 cwd / env，无 stdin，无超时。
-#[derive(Debug, Clone, Default)]
+/// 一次 exec 的可选参数。`Default` = 继承宿主 cwd / env，无 stdin，无超时，可自愈重试。
+#[derive(Debug, Clone)]
 pub struct ExecOptions {
     pub cwd: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
@@ -208,6 +214,30 @@ pub struct ExecOptions {
     /// Cooperative cancel for blocking exec (`LocalEnv` wait loops; envd 仅在启动前检查）。
     /// When set and true, the child is killed and `timed_out`/`cancelled` semantics apply.
     pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// 数据面自愈可否**重放**这次调用（默认 `true`）。
+    ///
+    /// `false` = 连「请求根本没送达」也不重放。给**桌面写操作**用：连接级失败本来
+    /// 没执行过，重放没有副作用问题；但重建后桌面是**新的**，把点击重放到空白桌面
+    /// 等于对着空气乱点——用户看到的是「点了没反应」，比报错更难查。
+    ///
+    /// 只关重放，**不关恢复**：连接级失败后仍会探测 envd、判死仍会剔缓存 + 重建，
+    /// 否则缓存继续指着死 envd，之后每次写操作都失败。
+    pub retryable: bool,
+}
+
+impl Default for ExecOptions {
+    fn default() -> Self {
+        Self {
+            cwd: None,
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            stdin: None,
+            timeout: None,
+            max_output_bytes: None,
+            cancel_flag: None,
+            retryable: true,
+        }
+    }
 }
 
 impl ExecOptions {
@@ -250,6 +280,13 @@ impl ExecOptions {
         flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         self.cancel_flag = Some(flag);
+        self
+    }
+
+    /// 关掉数据面自愈的**重放**（桌面写操作用；见 [`ExecOptions::retryable`]）。
+    /// 探测与重建不受影响。
+    pub fn without_retry(mut self) -> Self {
+        self.retryable = false;
         self
     }
 }
@@ -394,26 +431,68 @@ pub struct DesktopEndpoint {
     pub password: Option<String>,
 }
 
-/// 宿主侧用户树里共享技能桶（`skills/system`、`skills/org`）的形态。
+/// 宿主侧用户树里共享技能桶（`skills/system`、`skills/org`）的形态，按**该用户实际
+/// 生效的档位**判定。
 ///
-/// **唯一**一处读 `server_config::sandbox_tier_configured()` 决定桶形态的地方：
+/// - `Tier::Local`：桶是指向 `{app_data}` 共享树的软链，字节共享、宿主侧看得见。
+/// - 其余档位（headless / desktop）：桶是**容器挂载点**，宿主侧是空目录；内容由挂载 +
+///   `PathMap` 覆盖提供，不能靠宿主目录判「有没有落盘」。
 ///
-/// - Local 档位：桶是指向 `{app_data}` 共享树的软链，字节共享、宿主侧看得见。
-/// - 沙箱档位（docker / remote / desktop）：桶是**容器挂载点**，宿主侧是空目录；
-///   内容由挂载 + `PathMap` 覆盖提供，不能靠宿主目录判「有没有落盘」。
+/// 不能按部署全局判：配了沙箱档位的部署里 admin 仍走 local，桶若被建成实体空目录，
+/// 去沙箱后终端就看不到 system / org 的内容（文件工具靠 `PathMap` overlay 还看得见）。
 ///
-/// 布局函数（`user_data_paths::ensure_user_layout`）自己不读全局配置，由调用方把
-/// 这个判据传进去；`env/tests::sandbox_tier_call_sites_are_whitelisted` 锁住调用点。
-pub fn host_view_skill_bucket_mode() -> SkillBucketMode {
-    if crate::server_config::sandbox_tier_configured() {
-        SkillBucketMode::MountPoint
-    } else {
-        SkillBucketMode::Symlink
+/// 拿不到配置 / 解析失败 → 按软链处理：软链在任何平台都能读，最坏是多一次复制兜底。
+/// 布局函数（`user_data_paths::ensure_user_layout`）自己不读配置，由调用方把这个判据
+/// 传进去。
+pub fn skill_bucket_mode_for_user(session_user_id: &str) -> SkillBucketMode {
+    let uid = session_user_id.trim();
+    let resolved = crate::env::provider::ProviderConfig::from_env()
+        .and_then(|config| config.resolve((!uid.is_empty()).then_some(uid)));
+    match resolved {
+        Ok(env) if env.tier == crate::env::provider::Tier::Local => SkillBucketMode::Symlink,
+        Ok(_) => SkillBucketMode::MountPoint,
+        Err(err) => {
+            log::warn!(
+                "skill bucket mode: resolve tier for user failed ({err:#}); fall back to symlink"
+            );
+            SkillBucketMode::Symlink
+        }
     }
 }
 
 pub trait Environment: Send + Sync {
     fn kind(&self) -> EnvKind;
+
+    /// **便宜**的存活检查：后端资源还在不在（容器类后端 = 容器还在跑）。
+    ///
+    /// 只做一次 `docker inspect`（5 秒缓存），**不发任何网络请求**。执行前检查与
+    /// 拼提示词路径（`env_for_conversation`）只调这个：自愈的代价不能摊到每条
+    /// 消息上，健康环境不为探测付任何时间。
+    ///
+    /// 默认 `true`——local 档位和测试夹具没有可回收的后端资源。Docker 后端覆写成
+    /// `docker inspect {{.State.Running}}`：容器被 `docker stop` / OOM 杀掉后缓存里
+    /// 的实例仍然指向它，不校验就会一直把命令打向死容器（`envd exec request failed`），
+    /// 而且 `last_used` 被不断刷新，空闲淘汰永远等不到。
+    fn is_alive_cheap(&self) -> bool {
+        true
+    }
+
+    /// **执行路径**用的存活检查：容器还在跑 **且** 数据面（envd）探活成功。
+    ///
+    /// 比 [`Environment::is_alive_cheap`] 贵（最多 3 次探测 / 1s·3s·10s / 单次 3s），
+    /// 只在**已经出现连接级失败**后由数据面出口（`self_heal::with_self_heal`）
+    /// 调用，**不在执行前调用**。
+    /// 默认等同便宜检查：没有独立数据面的后端（local）没得再探。
+    fn is_alive_for_execution(&self) -> bool {
+        self.is_alive_cheap()
+    }
+
+    /// envd 数据面地址（沙箱后端才有）。
+    ///
+    /// 自愈要用它探活；local 档位没有可探测的数据面，返回 `None`。
+    fn envd_url(&self) -> Option<&str> {
+        None
+    }
 
     /// 执行环境的操作系统标签（`Linux` / `macOS` / `Windows`）。
     ///
@@ -1167,9 +1246,11 @@ pub fn is_bound() -> bool {
 /// 1. 当前工具调用的上下文（同步紧作用域，最具体）；
 /// 2. 本回合的快照（`session_snapshot`）；
 /// 3. 该会话缓存里的环境（后台任务 / 阻塞线程）；
-/// 4. 调用方给的值。
+/// 4. 调用方给的值——**按环境能力采信**，见 `client_fallback_workspace`。
 ///
-/// 前三处都是会话内路径（容器里是 `/data/workspaces`）。
+/// 前三处都是会话内路径（容器里是 `/data/workspaces`）。第 4 处是客户端存下来的
+/// 路径，只有能翻译进本会话环境时才进提示词；翻不过去就返回空串——宁可让提示词
+/// 说「未绑定」，也不能把模型指到一个当前环境里不存在的路径上。
 pub fn prompt_workspace_root(conversation_id: &str, fallback: &str) -> String {
     if let Some(ctx) = crate::tools::context::current_tool_context() {
         let path = ctx.workspace_root().display().to_string();
@@ -1184,18 +1265,64 @@ pub fn prompt_workspace_root(conversation_id: &str, fallback: &str) -> String {
         }
     }
     let conversation_id = conversation_id.trim();
-    if !conversation_id.is_empty() {
-        if let Some(env) = crate::env::session_env::env_for_conversation(conversation_id) {
-            let path = env.workspace_root().display().to_string();
-            if !path.trim().is_empty() {
-                log::info!(
-                    "prompt workspace: session cache conversation={conversation_id} path={path}"
-                );
-                return path;
-            }
+    let env = if conversation_id.is_empty() {
+        None
+    } else {
+        crate::env::session_env::env_for_conversation(conversation_id)
+    };
+    if let Some(env) = env.as_deref() {
+        let path = env.workspace_root().display().to_string();
+        if !path.trim().is_empty() {
+            log::info!(
+                "prompt workspace: session cache conversation={conversation_id} path={path}"
+            );
+            return path;
         }
     }
-    fallback.trim().to_string()
+    client_fallback_workspace(crate::process_entry::current(), env.as_deref(), fallback)
+        .unwrap_or_default()
+}
+
+/// 第 4 级兜底的判定：客户端给的 `workspace_root` 能不能进提示词。
+///
+/// 判据是**当前环境能不能解析这个路径**，不是「客户端说过什么」：
+///
+/// - **桌面壳**：执行档位固定宿主直跑（`local` + `host`），恒等映射，客户端路径
+///   就是宿主路径、也就是本会话环境里的路径，原样采信；
+/// - **其他入口**：客户端给的是**宿主**坐标（web 端还是个自由文本框）。只有能翻译
+///   进本会话的挂载表才采信，翻不过去返回 `None`——典型场景是容器档位下客户端
+///   手打的宿主路径，容器里根本没有这个位置；
+/// - **没有会话环境**（`env_for_conversation` 为空）且不是桌面壳：无从校验，`None`。
+///
+/// 入口作为显式参数传入（不读进程全局），两种入口都能在单测里确定性地覆盖。
+fn client_fallback_workspace(
+    entry: crate::process_entry::ProcessEntry,
+    env: Option<&dyn Environment>,
+    fallback: &str,
+) -> Option<String> {
+    let fallback = fallback.trim();
+    if fallback.is_empty() {
+        return None;
+    }
+    if entry == crate::process_entry::ProcessEntry::Desktop {
+        return Some(fallback.to_string());
+    }
+    resolve_client_workspace(env?, fallback)
+}
+
+/// 把客户端路径翻译成本会话环境里的路径；翻译不过去返回 `None`。
+fn resolve_client_workspace(env: &dyn Environment, fallback: &str) -> Option<String> {
+    let path = std::path::Path::new(fallback);
+    let map = env.path_map();
+    // 客户端存的是**宿主**路径：翻成环境内路径（容器里是 `/data/workspaces`）才可用。
+    if let Ok(mapped) = map.to_agent(path) {
+        let mapped = mapped.display().to_string();
+        if !mapped.trim().is_empty() {
+            return Some(mapped);
+        }
+    }
+    // 已经是环境内路径（客户端回显了容器路径）：原样采信。
+    map.to_host(path).ok().map(|_| fallback.to_string())
 }
 
 #[cfg(test)]
@@ -1646,10 +1773,23 @@ mod tests {
         .await;
     }
 
+    /// 服务端壳 + 没有会话环境：客户端路径无从校验，提示词里**不给**。
+    ///
+    /// 空串是有意义的答案：`{{workspace_root}}` 会渲染成「未绑定」措辞，
+    /// 而不是一个容器里不存在的宿主路径。
     #[test]
-    fn prompt_workspace_root_falls_back_without_binding() {
+    fn prompt_workspace_root_drops_unresolvable_client_path() {
         assert!(!is_bound());
-        assert_eq!(prompt_workspace_root("", "  /tmp/ws  "), "/tmp/ws");
+        // 并发用例可能把进程入口短暂切到桌面壳（那期间客户端路径本就该被采信），
+        // 所以按当前入口取期望值；第 4 级的判定本身由 `client_fallback_*` 那组
+        // 用例确定性地锁住。
+        let expected =
+            if crate::process_entry::current() == crate::process_entry::ProcessEntry::Desktop {
+                "/tmp/ws"
+            } else {
+                ""
+            };
+        assert_eq!(prompt_workspace_root("", "  /tmp/ws  "), expected);
     }
 
     #[test]
@@ -1678,6 +1818,68 @@ mod tests {
         assert!(!got.contains("pointer-chat-verify"), "{got}");
     }
 
+    /// 第 4 级兜底：容器档位（非桌面入口）下客户端传宿主路径 → 不采信。
+    ///
+    /// 容器里的坐标是 guest（`/data/workspaces`），宿主路径在容器里根本不存在；
+    /// 把它写进提示词，模型照着用就会报「路径不存在」。
+    #[test]
+    fn client_fallback_rejects_host_path_in_container_env() {
+        let container = crate::env::docker::DockerEnv::fake_for_tests("prompt-docker");
+        assert_eq!(
+            client_fallback_workspace(
+                crate::process_entry::ProcessEntry::Server,
+                Some(&container as &dyn Environment),
+                "/tmp/pointer-chat-verify/docker-data/session-sandboxes/local-admin",
+            ),
+            None
+        );
+    }
+
+    /// 桌面壳恒等映射：客户端路径就是宿主路径，原样采信（不翻译、不改写）。
+    #[test]
+    fn client_fallback_trusts_desktop_entry() {
+        assert_eq!(
+            client_fallback_workspace(
+                crate::process_entry::ProcessEntry::Desktop,
+                None,
+                "  /Users/me/proj  ",
+            ),
+            Some("/Users/me/proj".to_string())
+        );
+    }
+
+    /// 服务端壳 + 没有会话环境：无从校验 → 不给（空值留给提示词说「未绑定」）。
+    #[test]
+    fn client_fallback_without_env_returns_none() {
+        for fallback in ["/tmp/ws", "   ", ""] {
+            assert_eq!(
+                client_fallback_workspace(
+                    crate::process_entry::ProcessEntry::Server,
+                    None,
+                    fallback
+                ),
+                None,
+                "{fallback:?}"
+            );
+        }
+    }
+
+    /// 宿主直跑的会话环境（恒等映射）：客户端宿主路径就是本会话路径，采信。
+    #[test]
+    fn client_fallback_accepts_host_path_in_local_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = temp_env(dir.path()).environment();
+        let ws = dir.path().canonicalize().unwrap().display().to_string();
+        assert_eq!(
+            client_fallback_workspace(
+                crate::process_entry::ProcessEntry::Server,
+                Some(env.as_ref()),
+                &ws
+            ),
+            Some(ws.clone())
+        );
+    }
+
     #[test]
     fn require_session_refuses_to_fall_back_when_unbound() {
         // 严格入口：没绑定就报错，绝不按部署档位兜底。
@@ -1704,11 +1906,12 @@ mod tests {
     ///
     /// 提示词的工作区**不再**把裸线程绑定当作归属依据：能决定「这是谁的工作区」的
     /// 只有显式来源（工具上下文 / 回合快照 / 会话缓存）。这里同时锁住两件事：
-    /// 绑定期间 `require_session` 拿得到，而 `prompt_workspace_root` 仍取调用方的值。
+    /// 绑定期间 `require_session` 拿得到，而提示词工作区的结论不因这次绑定改变。
     #[test]
     fn guard_binds_env_and_restores_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let env = temp_env(dir.path());
+        let before = prompt_workspace_root("", "/ignored");
         {
             let _g = EnvironmentGuard::enter(env.clone());
             assert!(is_bound());
@@ -1716,10 +1919,14 @@ mod tests {
                 require_session().unwrap().environment().workspace_root(),
                 dir.path().canonicalize().unwrap()
             );
-            assert_eq!(prompt_workspace_root("", "/ignored"), "/ignored");
+            assert_eq!(
+                prompt_workspace_root("", "/ignored"),
+                before,
+                "裸线程绑定不能决定提示词工作区"
+            );
         }
         assert!(!is_bound());
-        assert_eq!(prompt_workspace_root("", "/fallback"), "/fallback");
+        assert_eq!(prompt_workspace_root("", "/ignored"), before);
     }
 
     /// 回合快照才是提示词工作区的来源（跨 `await` / 跨线程都跟着 task 走）。
@@ -1741,8 +1948,8 @@ mod tests {
         })
         .await;
         assert_eq!(got, expected);
-        // 回合结束：快照出栈，回到调用方给的值。
-        assert_eq!(prompt_workspace_root("", "/fallback"), "/fallback");
+        // 回合结束：快照出栈，不会再给出快照里的路径（之后取什么由入口能力决定）。
+        assert_ne!(prompt_workspace_root("", "/fallback"), expected);
     }
 
     #[test]
@@ -2004,8 +2211,7 @@ mod tests {
         ("tools/terminal_askpass.rs", System, "`host::temp` 下的口令桥接文件", "口令桥接仍在文件里，用户会话入口已拒绝", "", 1),
         ("ui_locale.rs", System, "宿主界面语言（`defaults`）", "读宿主语言", "", 1),
         ("unix_locale.rs", System, "宿主区域设置（`locale` / `defaults`）", "探测宿主区域设置", "", 2),
-        ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}`（`home` / `data` / `attachments/{conv}` / `memories`）", "**保留项**：用户卷路径的**定义处**——`users_root()` / `home` / `data` 的推导、建目录与跨用户拷贝是挂载表的输入，`env.home_root()` / `data_root()` 也由它给；消费方一律从环境取根，定义本身留在这里", "保留项：定义处不迁；迁的是消费方——本轮媒体尾巴（`media/*`、`webhook_attachment`、`media_generation/save`）与 `user_tree` 已全部改走环境", 40),
-        ("workspace_service.rs", UserVolume, "宿主主目录下的工作区根（本地档位的目录选择器：列目录 / 建目录 / 选择校验）", "**保留项**：本地档位的目录选择器浏览的就是宿主文件系统（用户主目录、任意项目目录），会话环境只看得见该用户的 `home` / `data`，答不了「宿主上有哪些目录」；沙箱档位已全程走 `env`。这一层也不许构造整机环境（`session_layers_do_not_open_the_host_environment` 守着），所以本地分支的宿主访问只能留在这里并写明理由", "本地档位要改成 env 回答，前提是选择器只列会话环境可见的根（产品口径变更）；`dirs::home_dir()` 仍只留在 `host::`", 7),
+        ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}`（`home` / `data` / `attachments/{conv}` / `memories`）", "**保留项**：用户卷路径的**定义处**——`users_root()` / `home` / `data` 的推导、建目录与跨用户拷贝是挂载表的输入，`env.home_root()` / `data_root()` 也由它给；消费方一律从环境取根，定义本身留在这里", "保留项：定义处不迁；迁的是消费方——本轮媒体尾巴（`media/*`、`webhook_attachment`、`media_generation/save`）与 `user_tree` 已全部改走环境（40）；main 的 `install_sources` 要区分「env 配了但目录不存在」（配错，WARN）与「一个都没找到」（正常，降级），目录存在与否只有宿主知道，再 +1 = 41；共享桶链接的摘除已交给 `skills/shared_link::remove_bucket_link`（junction 感知），本文件不再按平台分支", 41),        ("workspace_service.rs", UserVolume, "宿主主目录下的工作区根（本地档位的目录选择器：列目录 / 建目录 / 选择校验）", "**保留项**：本地档位的目录选择器浏览的就是宿主文件系统（用户主目录、任意项目目录），会话环境只看得见该用户的 `home` / `data`，答不了「宿主上有哪些目录」；沙箱档位已全程走 `env`。这一层也不许构造整机环境（`session_layers_do_not_open_the_host_environment` 守着），所以本地分支的宿主访问只能留在这里并写明理由", "本地档位要改成 env 回答，前提是选择器只列会话环境可见的根（产品口径变更）；`dirs::home_dir()` 仍只留在 `host::`", 7),
     ];
 
     /// 递归收集 `src/` 里的宿主直连，跳过环境实现、具名资源定义与测试代码。
@@ -2569,9 +2775,9 @@ mod tests {
 
     /// `sandbox_tier_configured()` 的调用点白名单：(模块路径, 为什么必须问档位)。
     ///
-    /// 共享技能桶的形态（软链 / 容器挂载点）只由 [`super::host_view_skill_bucket_mode`]
-    /// 判一次，再由调用方把形态传进 `ensure_user_layout`。别处再直接读档位开关，
-    /// 就会长出第二套「桶形态」判断，UI 与布局迟早对不上。
+    /// 共享技能桶的形态已改按**该用户**的档位判（[`super::skill_bucket_mode_for_user`]），
+    /// 由调用方把形态传进 `ensure_user_layout`。别处再直接读部署级档位开关，就会长出
+    /// 第二套「桶形态」判断，UI 与布局迟早对不上。
     const SANDBOX_TIER_CALLERS: &[(&str, &str)] = &[
         (
             "server_config.rs",
@@ -2776,37 +2982,48 @@ mod tests {
         );
     }
 
-    /// 共享技能桶形态：Local 档位是软链（宿主看得见），沙箱档位的宿主视图是容器挂载点。
+    /// 共享技能桶形态按**该用户**的档位判：local → 软链，容器档位 → 挂载点。
     ///
     /// 这一位决定「桶里有没有某个包」怎么判：挂载点在宿主侧是空目录，只能问共享缓存。
+    /// 解析失败（配置非法 / 不完整）时按软链兜底——软链在任何平台都能读，最坏是多一次
+    /// 复制兜底。
     #[test]
-    fn shared_skill_bucket_mount_points_follow_the_deployment_tier() {
+    fn shared_skill_bucket_mode_follows_the_user_tier() {
         let _lock = crate::storage::test_app_data_dir_lock();
-        let tmp = tempfile::tempdir().expect("temp");
-
-        let host = crate::env::LocalEnv::new(tmp.path());
-        assert!(
-            !host.shared_skill_buckets_are_mount_points(),
-            "整机宿主视图的桶就是共享树本身，不是挂载点"
-        );
+        let prev_provider = std::env::var("POINTER_SERVER_ENVIRONMENT_PROVIDER").ok();
+        let prev_url = std::env::var("POINTER_SERVER_ENVIRONMENT_SANDBOX_URL").ok();
 
         std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "local");
-        let local = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path());
-        assert!(
-            !local.shared_skill_buckets_are_mount_points(),
-            "Local 档位：桶是指向 {{app_data}} 共享树的软链"
+        assert_eq!(
+            skill_bucket_mode_for_user("local-admin"),
+            SkillBucketMode::Symlink,
+            "local 档位：桶是指向共享树的软链"
         );
-        assert_eq!(host_view_skill_bucket_mode(), SkillBucketMode::Symlink);
 
         std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "headless");
-        let sandbox = crate::env::LocalEnv::for_user(tmp.path(), tmp.path(), tmp.path());
-        assert!(
-            sandbox.shared_skill_buckets_are_mount_points(),
-            "沙箱档位下的宿主视图：桶是容器挂载点，宿主侧看不见内容"
+        std::env::set_var("POINTER_SERVER_ENVIRONMENT_SANDBOX_URL", "http://127.0.0.1:1");
+        assert_eq!(
+            skill_bucket_mode_for_user("dingtalk:member-1"),
+            SkillBucketMode::MountPoint,
+            "容器档位：桶是容器挂载点，宿主侧看不见内容"
         );
-        assert_eq!(host_view_skill_bucket_mode(), SkillBucketMode::MountPoint);
 
-        std::env::remove_var("POINTER_SERVER_ENVIRONMENT_PROVIDER");
+        // 配置非法：解析失败 → 安全默认（软链）。
+        std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "not-a-tier");
+        assert_eq!(
+            skill_bucket_mode_for_user("dingtalk:member-1"),
+            SkillBucketMode::Symlink,
+            "拿不到档位时按软链兜底"
+        );
+
+        match prev_provider {
+            Some(v) => std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", v),
+            None => std::env::remove_var("POINTER_SERVER_ENVIRONMENT_PROVIDER"),
+        }
+        match prev_url {
+            Some(v) => std::env::set_var("POINTER_SERVER_ENVIRONMENT_SANDBOX_URL", v),
+            None => std::env::remove_var("POINTER_SERVER_ENVIRONMENT_SANDBOX_URL"),
+        }
     }
 
     /// 架构守卫：`uses_host_filesystem()` 的调用点必须在白名单里（现在为空）。
@@ -2855,13 +3072,14 @@ mod tests {
 
     /// 架构守卫：`sandbox_tier_configured()` 的调用点必须在白名单里。
     ///
-    /// 共享技能桶形态只由 `host_view_skill_bucket_mode()` 判一次，`env/` 外不许再直接
-    /// 问档位开关——第二处判断就是第二套桶形态，布局与 UI 迟早对不上。
+    /// 桶形态已改按**该用户**的档位判（[`skill_bucket_mode_for_user`]），`env/` 不再读
+    /// 部署级档位开关。别处也不许直接问它——第二处判断就是第二套桶形态，布局与 UI
+    /// 迟早对不上。
     #[test]
     fn sandbox_tier_call_sites_are_whitelisted() {
         const SYMBOL: &str = "sandbox_tier_configured";
-        // 判据本体在 `env/mod.rs`（守卫扫 `src/` 时跳过 `env/`，这里单独确认它没被搬走）。
-        assert_symbol_exists_in_env(SYMBOL, &["env/mod.rs"], 1);
+        // 判据本体在 `server_config.rs`（守卫扫 `src/` 时跳过 `env/`，这里单独确认它没被搬走）。
+        assert_symbol_exists_in_env(SYMBOL, &["server_config.rs"], 1);
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut hits: Vec<(String, usize)> = Vec::new();
@@ -2877,7 +3095,7 @@ mod tests {
             .map(|(rel, line)| {
                 format!(
                     "{rel}:{line} 读了档位开关：共享技能桶形态只由 \
-                     `env::host_view_skill_bucket_mode()` 判一次，把形态传给 \
+                     `env::skill_bucket_mode_for_user()` 判一次，把形态传给 \
                      `ensure_user_layout`；别处再读档位，就是第二套桶形态"
                 )
             })

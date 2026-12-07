@@ -100,9 +100,7 @@ fn user_volume_env(uid: &str, conversation_id: &str) -> Result<Arc<dyn Environme
     let home = crate::user_data_paths::user_home_host(&users, uid, conversation_id)?;
     let data = crate::user_data_paths::user_data_host(&users, uid, conversation_id)?;
     let workspace = data.join("workspaces");
-    Ok(Arc::new(crate::env::LocalEnv::for_user(
-        home, data, workspace,
-    )))
+    Ok(Arc::new(crate::env::LocalEnv::for_user(home, data, workspace)))
 }
 
 /// 附件目录（**环境坐标**）与 `data:` 相对前缀。

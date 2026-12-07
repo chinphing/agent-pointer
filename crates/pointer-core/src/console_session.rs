@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
 use crate::console_term_query::TermQueryFilter;
@@ -57,9 +57,42 @@ impl ConsoleSession {
 ///
 /// Unlike the Agent terminal's one-shot process map, no workspace-level
 /// de-duplication occurs: every call to `create` spawns a distinct PTY.
+///
+/// `sessions` 用 `Arc<Mutex<…>>`：pty 输出线程在进程退出时要能把自己从表里摘掉
+/// （见 [`spawn_output_reader`]），否则死标签会永久占位，空闲清扫也会一直以为
+/// 「这个会话还有终端开着」。
 #[derive(Default)]
 pub struct ConsoleSessionManager {
-    sessions: Mutex<HashMap<String, Arc<ConsoleSession>>>,
+    sessions: Arc<Mutex<HashMap<String, Arc<ConsoleSession>>>>,
+}
+
+/// 进程内「哪些会话开着终端」：session id → conversation id。
+///
+/// `ConsoleSessionManager` 的实例挂在 `AppState` 上，空闲清扫（`sweep_idle_docker`）
+/// 跑在普通线程里拿不到它，所以要有一份进程级登记。按 session id 记，释放天然幂等
+/// （close 与 pty 退出都会调，只有先到的那个生效）。
+fn live_consoles() -> &'static Mutex<HashMap<String, String>> {
+    static LIVE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mark_console_live(session_id: &str, conversation_id: &str) {
+    live_consoles()
+        .lock()
+        .insert(session_id.to_string(), conversation_id.to_string());
+}
+
+fn mark_console_dead(session_id: &str) {
+    live_consoles().lock().remove(session_id);
+}
+
+/// 该会话有没有活着的终端标签（空闲清扫的保留条件之一）。
+pub fn conversation_has_live_console(conversation_id: &str) -> bool {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return false;
+    }
+    live_consoles().lock().values().any(|id| id == cid)
 }
 
 impl ConsoleSessionManager {
@@ -133,7 +166,10 @@ impl ConsoleSessionManager {
     }
 
     /// 环境已确定时开终端（身份与档位解析由 [`Self::create_for_owner`] 负责）。
-    fn open_session(
+    ///
+    /// `pub(crate)`：环境已定好的入口（例如空闲清扫的单测）要能直接起一个真 pty，
+    /// 不必绕身份 / 档位解析。
+    pub(crate) fn open_session(
         &self,
         env: Arc<dyn crate::env::Environment>,
         workspace_root: &str,
@@ -160,7 +196,8 @@ impl ConsoleSessionManager {
         self.sessions
             .lock()
             .insert(response.id.clone(), session.clone());
-        spawn_output_reader(session);
+        mark_console_live(&response.id, conversation_id);
+        spawn_output_reader(session, self.sessions.clone());
         Ok(response)
     }
 
@@ -179,6 +216,7 @@ impl ConsoleSessionManager {
         let Some(session) = self.sessions.lock().remove(session_id) else {
             return false;
         };
+        mark_console_dead(session_id);
         if let Err(error) = session.pty.kill() {
             log::warn!("console: failed to stop session {session_id}: {error}");
         }
@@ -423,12 +461,14 @@ enum ConsoleEnvPlan {
 
 impl Drop for ConsoleSessionManager {
     fn drop(&mut self) {
-        let sessions = self.sessions.get_mut();
-        for session in sessions.values() {
+        let mut sessions = self.sessions.lock();
+        for (session_id, session) in sessions.iter() {
             if let Err(error) = session.pty.kill() {
                 log::debug!("console: failed to stop session during cleanup: {error}");
             }
+            mark_console_dead(session_id);
         }
+        sessions.clear();
     }
 }
 
@@ -598,7 +638,10 @@ fn write_pty_replies(session: &ConsoleSession, replies: &[Vec<u8>]) {
     }
 }
 
-fn spawn_output_reader(session: Arc<ConsoleSession>) {
+fn spawn_output_reader(
+    session: Arc<ConsoleSession>,
+    sessions: Arc<Mutex<HashMap<String, Arc<ConsoleSession>>>>,
+) {
     std::thread::spawn(move || {
         let Ok(mut reader) = session.pty.take_reader() else {
             log::warn!("console: failed to take PTY reader");
@@ -640,6 +683,11 @@ fn spawn_output_reader(session: Arc<ConsoleSession>) {
         session.emit_output(tail);
         // 读完输出即视为会话结束：拿一次退出码（沙箱侧由 end 事件回填）。
         let exit_code = session.pty.try_wait().ok().flatten();
+        // 进程退出就把标签从表里摘掉：死标签会永久占位，还会让空闲清扫一直以为
+        // 「这个会话有终端开着」，容器永远收不掉。前端「重启当前 Shell」是新建
+        // 会话再关旧的，不依赖这条记录。
+        sessions.lock().remove(&session.info.id);
+        mark_console_dead(&session.info.id);
         publish_global_stream(StreamEvent::ConsoleSessionExited {
             session_id: session.info.id.clone(),
             workspace_root: session.info.workspace_root.clone(),
@@ -908,6 +956,52 @@ mod tests {
             .write(&second.id, "echo second\r")
             .expect("second remains alive");
         assert!(manager.close(&second.id));
+    }
+
+    /// 规则 6：pty 进程退出后 session 要从表里移除。
+    ///
+    /// 不移除的话死标签会永久占位，空闲清扫也会一直以为「这个会话还有终端开着」，
+    /// 容器永远收不掉。
+    #[cfg(unix)]
+    #[test]
+    fn exited_pty_is_removed_from_registry() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let root = tempfile::tempdir().expect("workspace");
+        let manager = ConsoleSessionManager::default();
+        let conversation = format!("conv-console-exit-{}", uuid::Uuid::new_v4());
+        let info = manager
+            .open_session(
+                host_env(root.path()),
+                root.path().to_str().expect("utf8 path"),
+                &conversation,
+                "test-user",
+                None,
+                80,
+                24,
+            )
+            .expect("create shell");
+        assert_eq!(manager.list_for_conversation(&conversation).len(), 1);
+        assert!(super::conversation_has_live_console(&conversation));
+
+        manager.write(&info.id, "exit\r").expect("write exit");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if manager.list_for_conversation(&conversation).is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pty 退出后 session 应从表里移除"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            !super::conversation_has_live_console(&conversation),
+            "pty 退出后不该再算「终端开着」"
+        );
+        // 已经移除 → close 幂等返回 false。
+        assert!(!manager.close(&info.id));
     }
 
     /// Verifies the PTY input path accepts UTF-8 CJK: write a Chinese echo and

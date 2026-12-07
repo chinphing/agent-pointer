@@ -415,6 +415,19 @@ async fn run_chat_turn(
         );
     }
     let (turn_session, tool_workspace) = bind_result?;
+    // 容器重建是静默的：用户以为还在原来那台机器上，实际终端断了、dev server 停了。
+    // 标记只在「原本有容器、这次被销毁重建」时打；首次创建不弹，否则每个新会话
+    // 的第一句话都会弹一次。
+    if crate::env::session_env::take_rebuilt_flag(conversation_id) {
+        emit(
+            &stream,
+            StreamEvent::UiToast {
+                conversation_id: conversation_id.to_string(),
+                message: crate::i18n::t(state.ui_locale(), "toast.environmentRebuilt"),
+                level: "warning".into(),
+            },
+        );
+    }
     let turn_env = turn_session.environment();
     let turn_snapshot = crate::env::session_snapshot::SessionSnapshot::new(
         conversation_id,

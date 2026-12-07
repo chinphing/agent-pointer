@@ -10,6 +10,8 @@ use zip::ZipArchive;
 const MAX_ZIP_SIZE: usize = 20 * 1024 * 1024;
 const MAX_ENTRY_SIZE: u64 = 5 * 1024 * 1024;
 const LEGACY_SKILLS_DIR: &str = "skills";
+/// 个人技能桶：`{pointer_home}/skills/user`（发现、导入、保洁共用这一个根）。
+const USER_SKILLS_BUCKET: &str = "user";
 const AGENTS_SKILLS_DIR: &str = ".agents/skills";
 /// Control-plane download cache for org skills (`{app_data}/org-skills/`).
 /// Sandbox overlays this onto `{home}/.pointer/skills/org`; settings LocalEnv
@@ -47,7 +49,8 @@ pub fn pointer_home_dir() -> Result<PathBuf> {
     crate::storage::pointer_home_dir()
 }
 
-/// Curator-managed skill library (`~/.pointer/skills`) —— **只算路径**。
+/// 技能桶根（`~/.pointer/skills`，三桶 `user` / `org` / `system` 的父目录）——
+/// **只算路径**。
 ///
 /// `POINTER_SKILLS_DIR` 可显式覆盖（测试隔离 / 平台发布目录）。
 ///
@@ -70,12 +73,87 @@ pub fn pointer_skills_dir() -> Result<PathBuf> {
 
 /// [`pointer_skills_dir`] 的「确保存在」版本：算路径，再用调用方的 IO 建出来。
 ///
+/// 返回**用户技能库** `{pointer_home}/skills/user`——发现链、导入、保洁读写的
+/// 都是这一份，宿主侧与会话侧只差 `{home}` 不同。
+///
 /// `env` 决定在哪个文件系统上建（宿主传 `process_io()`，容器传会话环境）。
 /// 建目录是调用方的动作，不是路径函数的行为。
 pub fn ensure_pointer_skills_dir(env: &dyn crate::env::Environment) -> Result<PathBuf> {
-    let dir = pointer_skills_dir()?;
+    let dir = pointer_skills_dir()?.join(USER_SKILLS_BUCKET);
     env.create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// 桌面壳启动：在真实家目录下建技能三桶。
+///
+/// ```text
+/// {pointer_home}/skills/
+/// ├── user/                        实体目录（个人技能库）
+/// ├── system -> {app_data}/skills  软链（随包系统技能）
+/// └── org    -> {app_data}/org-skills 软链（企业技能缓存）
+/// ```
+///
+/// 与 web local / 容器的路径字符串一致，只是 `{home}` 各自解析。
+///
+/// 幂等：软链已指向共享树时不重建；只在桌面壳启动调用一次——服务端入口仍走
+/// [`crate::user_data_paths::ensure_user_layout`]（它按用户档位选软链 / 挂载点）。
+/// 建链失败（Windows 无开发者模式）按既有兜底降级：`system` 复制共享内容，
+/// `org` 留空目录，只打 warn。
+pub fn ensure_host_skill_buckets() -> Result<()> {
+    let base = pointer_skills_dir()?;
+    let io = crate::env::process_io();
+    io.create_dir_all(&base.join(USER_SKILLS_BUCKET))?;
+    ensure_host_bucket_link(&base.join("system"), system_skills_dir(), "system", true)?;
+    ensure_host_bucket_link(&base.join("org"), org_skills_cache_dir(), "org", false)?;
+    Ok(())
+}
+
+/// 桌面三桶的共享桶：先试整目录软链，失败降级为实体目录（`copy_shared` 决定是否复制）。
+fn ensure_host_bucket_link(
+    bucket: &Path,
+    shared: Result<PathBuf>,
+    label: &str,
+    copy_shared: bool,
+) -> Result<()> {
+    let shared = shared?;
+    match crate::skills::shared_link::ensure_shared_bucket_link(bucket, &shared) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            log::warn!(
+                "desktop skills: {label} bucket link failed ({err:#}); falling back to a real directory"
+            );
+            let io = crate::env::process_io();
+            io.create_dir_all(bucket)?;
+            if copy_shared {
+                copy_missing_skill_dirs(&shared, bucket);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// 软链不可用时的兜底：把共享树里**缺的**技能目录复制进桶（已存在的名字不动）。
+fn copy_missing_skill_dirs(shared: &Path, bucket: &Path) {
+    let io = crate::env::process_io();
+    let Ok(entries) = io.list_dir(shared) else {
+        log::warn!(
+            "desktop skills: cannot list shared tree {} for copy fallback",
+            shared.display()
+        );
+        return;
+    };
+    for entry in entries {
+        if !entry.is_dir || is_ignored_skill_dir(Some(std::ffi::OsStr::new(&entry.name))) {
+            continue;
+        }
+        let target = bucket.join(&entry.name);
+        if io.exists(&target) {
+            continue;
+        }
+        if let Err(err) = copy_dir_all(&entry.path, &target) {
+            log::warn!("desktop skills: copy {} failed ({err:#})", entry.name);
+        }
+    }
 }
 
 /// System bundled skills (`{data_dir}/PointerApp/skills/`), immutable via manifest.
@@ -90,19 +168,19 @@ pub fn system_skills_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// User-managed imports.
+/// User-managed imports: `{home}/.pointer/skills/user`.
 ///
-/// With a bound user environment this is `{home}/.pointer/skills/user`.
-/// Without one it falls back to process `~/.pointer/skills` (desktop / tests)
-/// and ensures it exists.
+/// 宿主侧（桌面 / 测试）与有会话环境的一侧解析到**同一个桶**，只是 `{home}` 不同：
+/// 宿主侧走 [`pointer_skills_dir`]（认 `POINTER_HOME`），会话侧走
+/// `env.home_root()`（用户树或容器 `/home/pointer`）。目录要存在。
 pub fn skills_dir(env: &dyn crate::env::Environment) -> Result<PathBuf> {
     if let Some(base) = session_skills_dir(env) {
-        let dir = base.join("user");
+        let dir = base.join(USER_SKILLS_BUCKET);
         // guest 路径：容器档位下只有会话环境能建这个目录。
         env.create_dir_all(&dir)?;
         return Ok(dir);
     }
-    // 无会话环境：回落宿主口径，与旧行为一致（目录要存在）。
+    // home 解析不出来（极端环境）：退回指针家目录口径，同样是 `.../skills/user`。
     ensure_pointer_skills_dir(crate::env::process_io().as_ref())
 }
 
@@ -175,62 +253,58 @@ pub fn is_under(path: &Path, root: &Path) -> bool {
 
 /// Inject skill library roots into a terminal child env map.
 ///
-/// Bound session:
-/// - `SKILL_DIR` → `{home}/.pointer/skills/org` (enterprise shared library)
-/// - `SKILL_USER_DIR` → `{home}/.pointer/skills/user` (writable personal library)
+/// `SKILL_DIR` → `{home}/.pointer/skills/org` (enterprise shared library)
+/// `SKILL_USER_DIR` → `{home}/.pointer/skills/user` (writable personal library)
 ///
-/// Without a bound session, `SKILL_DIR` falls back to process
-/// [`pointer_skills_dir`] (desktop / tests), ensured through `io`; `SKILL_USER_DIR`
-/// is omitted.
-pub fn apply_skill_dir_env(
-    env: &mut HashMap<String, String>,
-    io: &dyn crate::env::Environment,
-) {
-    if let Some(base) = session_skills_dir(io) {
-        let org = base.join("org");
-        let user = base.join("user");
-        if let Err(err) = io.create_dir_all(&org) {
-            log::debug!(
-                "apply_skill_dir_env: ensure org dir {}: {err:#}",
-                org.display()
-            );
-        }
-        if let Err(err) = io.create_dir_all(&user) {
-            log::debug!(
-                "apply_skill_dir_env: ensure user dir {}: {err:#}",
-                user.display()
-            );
-        }
-        let org_path = org.to_string_lossy();
-        let user_path = user.to_string_lossy();
-        if !org_path.is_empty() {
-            env.insert("SKILL_DIR".into(), org_path.into_owned());
-        }
-        if !user_path.is_empty() {
-            env.insert("SKILL_USER_DIR".into(), user_path.into_owned());
-        }
+/// 宿主侧（桌面 / 测试）与有会话环境的一侧走同一个解析：`{home}` 分别是
+/// 指针家目录 / 用户树（容器 `/home/pointer`），路径字符串一致。
+pub fn apply_skill_dir_env(env: &mut HashMap<String, String>, io: &dyn crate::env::Environment) {
+    let Some(base) = session_skills_dir(io) else {
+        // home 解析不出来：不塞一个假的技能路径（旧行为也会在同一个地方失败）。
         return;
+    };
+    let org = base.join("org");
+    let user = base.join(USER_SKILLS_BUCKET);
+    if let Err(err) = io.create_dir_all(&org) {
+        log::debug!(
+            "apply_skill_dir_env: ensure org dir {}: {err:#}",
+            org.display()
+        );
     }
-    if let Ok(dir) = ensure_pointer_skills_dir(io) {
-        let path = dir.to_string_lossy();
-        if !path.is_empty() {
-            env.insert("SKILL_DIR".into(), path.into_owned());
-        }
+    if let Err(err) = io.create_dir_all(&user) {
+        log::debug!(
+            "apply_skill_dir_env: ensure user dir {}: {err:#}",
+            user.display()
+        );
+    }
+    let org_path = org.to_string_lossy();
+    let user_path = user.to_string_lossy();
+    if !org_path.is_empty() {
+        env.insert("SKILL_DIR".into(), org_path.into_owned());
+    }
+    if !user_path.is_empty() {
+        env.insert("SKILL_USER_DIR".into(), user_path.into_owned());
     }
 }
 
 /// Point Python bytecode away from read-only skill overlays (`system` / `org`).
 ///
 /// Without this, CPython tries to write `__pycache__` next to `.py` on :ro mounts
-/// and silently skips the cache. Bound sessions use `{home}/.cache/pycache`.
+/// and silently skips the cache. Every tier uses `{home}/.cache/pycache`:
+/// bound sessions resolve `{home}` to the user tree (or container `/home/pointer`),
+/// the desktop passthrough environment to the real home directory. The desktop
+/// case matters because `local` has no read-only mounts left — without the
+/// variable, scripts run from the shared skill tree drop `__pycache__` there.
 pub fn apply_python_cache_env(
     env: &mut HashMap<String, String>,
     session: &dyn crate::env::Environment,
 ) {
-    if session.path_map().is_host_passthrough() {
+    let home = session.home_root();
+    if home.as_os_str().is_empty() {
+        // 没有家目录就无从推断缓存位置：宁可不设，也不生成相对路径。
         return;
     }
-    let prefix = session.home_root().join(".cache").join("pycache");
+    let prefix = home.join(".cache").join("pycache");
     if let Err(err) = session.create_dir_all(&prefix) {
         // 不回落宿主：容器档位下 `prefix` 是 guest 路径，宿主上建出来的是无关目录。
         log::debug!(
@@ -244,9 +318,15 @@ pub fn apply_python_cache_env(
     );
 }
 
+/// 技能桶根（`{home}/.pointer/skills`），宿主侧与会话侧都解析。
+///
+/// 宿主侧（整机直通环境）没有会话树：它的 home 就是**指针家目录**，走
+/// [`pointer_skills_dir`] 才认 `POINTER_HOME`（测试隔离 / 便携安装）；直接取
+/// `env.home_root()` 会绕过那层覆盖。会话侧取 `env.home_root()`（用户树或容器
+/// `/home/pointer`）。两条路径在真实桌面 / 容器里指向同一个字符串。
 fn session_skills_dir(env: &dyn crate::env::Environment) -> Option<PathBuf> {
     if env.path_map().is_host_passthrough() {
-        return None;
+        return pointer_skills_dir().ok();
     }
     let dir = env.home_root().join(".pointer").join("skills");
     if dir.as_os_str().is_empty() {
@@ -905,7 +985,7 @@ fn is_zip_file(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
 }
 
-/// Runtime discovery roots for the bound user environment.
+/// Runtime discovery roots: `{home}/.pointer/skills/{user,org,system}`.
 ///
 /// Order: user-added skills, then org, then system.
 /// Process home, `POINTER_HOME`, and `POINTER_SKILLS_DIR` are not session roots.
@@ -913,20 +993,20 @@ fn is_zip_file(path: &Path) -> bool {
 /// `org` / `system` are shared trees (Docker `:ro` overlay, or host symlink to
 /// `{app_data}/org-skills` / `{app_data}/skills`). LocalEnv PathMap includes
 /// those shared roots so discovery sees the same content for every user.
+///
+/// 只认三个桶：桶根的扁平技能不再进入发现链（存量数据不自动迁移，见
+/// `docs/zh-CN/design/local-tier-directory-unification.md` §7）。
 pub(crate) fn skill_roots(env: &dyn crate::env::Environment) -> Result<Vec<PathBuf>> {
     let Some(base) = session_skills_dir(env) else {
-        log::info!("skill_roots: no user environment, skipping process-home skill libraries");
+        log::info!("skill_roots: no skill bucket root for this environment");
         return Ok(Vec::new());
     };
     let mut roots = Vec::new();
-    for name in ["user", "org", "system"] {
+    for name in [USER_SKILLS_BUCKET, "org", "system"] {
         let dir = base.join(name);
         if path_is_dir(env, &dir) {
             roots.push(dir);
         }
-    }
-    if roots.is_empty() && path_is_dir(env, &base) {
-        roots.push(base.clone());
     }
     Ok(roots)
 }
@@ -1257,6 +1337,7 @@ mod tests {
     // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
+    use crate::env::Environment;
     use std::fs;
     use std::path::Path;
 
@@ -1493,8 +1574,151 @@ mod tests {
 
         let dir = ensure_pointer_skills_dir(env.as_ref()).expect("ensure_pointer_skills_dir");
 
-        assert_eq!(dir, expected);
+        // 确保版本返回的是**用户技能库**，不是桶根。
+        assert_eq!(dir, expected.join("user"));
         assert!(dir.is_dir(), "确保版本必须把技能目录建出来");
+    }
+
+    /// 两条写路径落到同一个桶：宿主侧（桌面 / 测试）与有会话环境的一侧都是
+    /// `.../skills/user`，只差 `{home}`。
+    #[test]
+    fn skills_dir_resolves_to_the_user_bucket_on_both_sides() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("pointer-home");
+        let _home = crate::storage::TestPointerHome::set(home.clone());
+        let Some(expected) = temp_pointer_skills_target(&home) else {
+            return;
+        };
+
+        // 宿主侧：指针家目录下的 user 桶。
+        let host_dir = skills_dir(crate::env::process_io().as_ref()).expect("host skills dir");
+        assert_eq!(host_dir, expected.join("user"));
+        assert!(host_dir.is_dir(), "宿主侧必须建出 user 桶");
+
+        // 会话侧：`{home_root}/.pointer/skills/user`。
+        let user_home = tmp.path().join("session-home");
+        let (_env, _uid) = crate::test_support::bind_user_home("skills-dir-session", &user_home);
+        let session = crate::env::require_session().expect("bound session");
+        let session_dir = skills_dir(session.environment().as_ref()).expect("session skills dir");
+        // 会话环境会规范化 home（macOS `/var` → `/private/var`），只比尾段。
+        assert!(
+            session_dir.ends_with(".pointer/skills/user"),
+            "会话侧技能库必须是 user 桶: {}",
+            session_dir.display()
+        );
+        assert!(session_dir.is_dir(), "会话侧必须建出 user 桶");
+    }
+
+    /// 扁平布局（桶根下直接放技能）不再进入发现链：只认三个桶。
+    ///
+    /// 存量数据不自动迁移（设计稿 §7），所以这里断言的是「回落到桶根」真的删掉了。
+    #[test]
+    fn skill_roots_ignores_flat_layout() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("flat-home");
+        let flat = home.join(".pointer").join("skills");
+        std::fs::create_dir_all(flat.join("flat-skill")).expect("mkdir flat");
+        std::fs::write(
+            flat.join("flat-skill").join("SKILL.md"),
+            "---\nname: flat-skill\ndescription: flat\n---\nbody\n",
+        )
+        .expect("write manifest");
+
+        let (_env, _uid) = crate::test_support::bind_user_home("skill-roots-flat", &home);
+        let session = crate::env::require_session().expect("bound session");
+        let env = session.environment();
+
+        let roots = skill_roots(env.as_ref()).expect("skill roots");
+        // 会话环境会建出 `org` / `system` 桶（共享树入口），所以这里断言的是
+        // **桶根本身不再作为发现根**，而不是「roots 一定为空」。
+        assert!(
+            !roots.iter().any(|root| root == &flat),
+            "桶根不得进入发现链: {roots:?}"
+        );
+        assert!(
+            load_external_skills(env.as_ref()).expect("scan").is_empty(),
+            "扁平技能不应被发现"
+        );
+
+        // 放进 user 桶就恢复发现。
+        std::fs::create_dir_all(flat.join("user")).expect("mkdir user");
+        std::fs::rename(flat.join("flat-skill"), flat.join("user").join("flat-skill"))
+            .expect("move into user bucket");
+        let roots = skill_roots(env.as_ref()).expect("skill roots");
+        assert!(
+            roots.iter().any(|root| root.ends_with(".pointer/skills/user")),
+            "roots: {roots:?}"
+        );
+        let found = load_external_skills(env.as_ref()).expect("scan user bucket");
+        assert!(found.iter().any(|s| s.id == "flat-skill"), "{found:?}");
+    }
+
+    /// 桌面三桶：`user` 实体目录，`system` / `org` 整目录软链到共享缓存；幂等。
+    #[test]
+    fn ensure_host_skill_buckets_builds_three_buckets_idempotently() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("pointer-home");
+        let _home = crate::storage::TestPointerHome::set(home.clone());
+        let Some(base) = temp_pointer_skills_target(&home) else {
+            return;
+        };
+
+        // 共享树里放一个系统技能：软链之后必须读得到。
+        let shared_system = system_skills_dir().expect("system skills dir");
+        std::fs::create_dir_all(shared_system.join("bundled-demo")).expect("mkdir shared");
+        std::fs::write(
+            shared_system.join("bundled-demo").join("SKILL.md"),
+            "---\nname: bundled-demo\ndescription: d\n---\nbody\n",
+        )
+        .expect("write shared manifest");
+        let shared_org = org_skills_cache_dir().expect("org cache dir");
+
+        ensure_host_skill_buckets().expect("buckets");
+
+        let user = base.join("user");
+        assert!(user.is_dir(), "user 桶必须是实体目录");
+        assert!(
+            !std::fs::symlink_metadata(&user)
+                .expect("user metadata")
+                .file_type()
+                .is_symlink(),
+            "user 桶不是软链"
+        );
+        assert!(
+            crate::skills::shared_link::is_symlink_to(&base.join("system"), &shared_system),
+            "system 桶必须软链到共享系统技能树"
+        );
+        assert!(
+            crate::skills::shared_link::is_symlink_to(&base.join("org"), &shared_org),
+            "org 桶必须软链到企业技能缓存"
+        );
+        assert!(base
+            .join("system")
+            .join("bundled-demo")
+            .join("SKILL.md")
+            .is_file());
+
+        // 幂等：第二次不重建、不报错。
+        ensure_host_skill_buckets().expect("idempotent");
+        assert!(user.is_dir());
+        assert!(crate::skills::shared_link::is_symlink_to(&base.join("system"), &shared_system));
+        assert!(crate::skills::shared_link::is_symlink_to(&base.join("org"), &shared_org));
+    }
+
+    /// 提示词把用户技能库写成 `~/.pointer/skills/user/`（三端同一个字符串）。
+    #[test]
+    fn skill_prompt_points_at_the_user_bucket() {
+        let prompt = include_str!("../tools/prompts/skill.md");
+        assert!(
+            prompt.contains("~/.pointer/skills/user/"),
+            "skill.md 必须写 user 桶"
+        );
+        assert!(
+            !prompt.contains("~/.pointer/skills/`"),
+            "skill.md 不能再把桶根当用户技能库"
+        );
     }
 
     #[test]
@@ -1676,5 +1900,67 @@ mod tests {
             !json.contains("systemPrompt"),
             "empty systemPrompt should be omitted from JSON: {json}"
         );
+    }
+
+    // ── PYTHONPYCACHEPREFIX：桌面恒等映射与会话环境都写 `{home}/.cache/pycache` ──
+
+    /// 桌面档位（整机恒等映射）也必须把字节码引到 `{home}/.cache/pycache`。
+    ///
+    /// `local` 去沙箱后技能树没有只读约束：不设这个变量，脚本会在共享技能目录里
+    /// 落 `__pycache__`。夹具用 `with_roots` 把 home 指到临时目录，不碰真实家目录。
+    #[test]
+    fn python_cache_env_set_for_desktop_passthrough_env() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let env = crate::env::LocalEnv::with_roots(
+            &workspace,
+            home.join(".pointer").join("skills"),
+            &home,
+        );
+        assert!(
+            env.path_map().is_host_passthrough(),
+            "夹具必须是整机恒等映射"
+        );
+
+        let mut child_env = HashMap::new();
+        apply_python_cache_env(&mut child_env, &env);
+
+        let expected = home.join(".cache").join("pycache");
+        let expected_str = expected.to_string_lossy().into_owned();
+        assert_eq!(
+            child_env.get("PYTHONPYCACHEPREFIX"),
+            Some(&expected_str),
+            "桌面档位也要设 PYTHONPYCACHEPREFIX"
+        );
+        assert!(expected.is_dir(), "缓存目录必须被建出来");
+    }
+
+    /// 会话侧（`LocalEnv::for_user`）保持原样：同一个 `{home}/.cache/pycache`。
+    #[test]
+    fn python_cache_env_set_for_user_session_env() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let workspace = data.join("workspaces").join("default");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let env = crate::env::LocalEnv::for_user(&home, &data, &workspace);
+        assert!(
+            !env.path_map().is_host_passthrough(),
+            "会话环境不是整机视图"
+        );
+
+        let mut child_env = HashMap::new();
+        apply_python_cache_env(&mut child_env, &env);
+
+        // `for_user` 会规范化 home（macOS `/var` → `/private/var`），按环境给的根算期望值。
+        let expected = env.home_root().join(".cache").join("pycache");
+        let expected_str = expected.to_string_lossy().into_owned();
+        assert_eq!(child_env.get("PYTHONPYCACHEPREFIX"), Some(&expected_str));
+        assert!(expected.is_dir(), "会话侧缓存目录必须被建出来");
     }
 }

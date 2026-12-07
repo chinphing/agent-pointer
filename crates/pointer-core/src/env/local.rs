@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use super::{
     Capabilities, ChildHandle, DirEntry, EnvKind, Environment, ExecOptions, ExecOutput,
@@ -59,6 +58,10 @@ impl LocalEnv {
     /// `skills/{system,org}` 是指向 `{app_data}/skills` / `org-skills` 的软链。
     /// PathMap 会 `realpath` 跟出 home，因此必须把这两棵共享树挂进路径表，
     /// 否则设置页 / Local 档位扫技能会因越狱检查失败而看不到系统与企业技能。
+    ///
+    /// **local 档位不施加进程级沙箱**：`exec` / `spawn` / `pty` 直接在宿主上跑，
+    /// 权限等同桌面端（设计见 `environment-sandbox.md` §3.4）。这里只保留文件工具的
+    /// 路径收口（`PathMap`），终端不再受限。
     pub fn for_user(
         home: impl Into<PathBuf>,
         data: impl Into<PathBuf>,
@@ -75,9 +78,13 @@ impl LocalEnv {
             mounts.push(super::Mount::new(&workspace, &workspace, false));
         }
         // Symlink targets (Local) and Docker host mount-points both need the
-        // shared trees visible: follow-symlink PathMap + optional guest overlay
-        // when the session bucket is still a real directory.
-        allow_shared_skill_roots(&mut mounts, &home, &data);
+        // shared trees visible: follow-symlink PathMap + guest bucket overlay.
+        //
+        // 顺序有意义：桶挂载与恒等挂载的 host 前缀相同（都是共享树根），
+        // `longest_prefix` 平手取先出现的。桶挂载在前，`to_agent` 才会给出
+        // `{home}/.pointer/skills/{system,org}/…` 而不是物理共享路径。
+        // 恒等挂载必须留在后面：`to_host` 要把 canonicalize 之后的共享树
+        // 映射回宿主路径，靠的就是它。
         overlay_shared_skill_bucket(
             &mut mounts,
             &home,
@@ -90,6 +97,7 @@ impl LocalEnv {
             "org",
             crate::skills::external::org_skills_cache_dir,
         );
+        allow_shared_skill_roots(&mut mounts, &home, &data);
         Self {
             skills_root: home.join(".pointer").join("skills"),
             home_root: home,
@@ -101,10 +109,10 @@ impl LocalEnv {
                 write_scope: super::WriteScope::User,
                 ..Capabilities::local()
             },
-            // 宿主侧用户树的桶形态由档位决定：沙箱档位下这两棵目录是容器挂载点。
-            // 判据只在这里（与 `ensure_user_layout` 的入参同源），构造方可以再覆写。
-            shared_skill_buckets_are_mount_points: super::host_view_skill_bucket_mode()
-                .is_mount_point(),
+            // 宿主侧用户树的桶形态由**该用户**的档位决定：判定在调用方做（那里有用户
+            // 身份），这里给安全默认（软链），调用方用
+            // `with_shared_skill_buckets_as_mount_points` 覆写。
+            shared_skill_buckets_are_mount_points: false,
         }
     }
 
@@ -149,15 +157,10 @@ impl LocalEnv {
             .map(Path::to_path_buf)
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| self.workspace_root.clone());
+        // cwd 仍要落在该用户的视图里（路径表未命中即拒绝）；argv 原样执行——
+        // local 档位不再包沙箱，权限等同桌面端。
         let cwd = self.visible(&requested)?;
-        let argv = confine_argv(
-            &self.home_root,
-            &self.data_root,
-            &self.workspace_root,
-            &cwd,
-            argv,
-        )?;
-        Ok((argv, cwd))
+        Ok((argv.to_vec(), cwd))
     }
 
     /// 用户会话里的进程使用这份 home，避免读到操作系统用户的家目录。
@@ -733,7 +736,7 @@ impl Environment for LocalEnv {
     }
 }
 
-/// 把用户会话的命令包进只含 home 与 data 的视图。没有可用沙箱时拒绝执行。
+/// 词法前缀判定（不做 realpath）：`path` 是否等于 `root` 或落在 `root` 之下。
 fn path_is_under(path: &Path, root: &Path) -> bool {
     if root.as_os_str().is_empty() {
         return false;
@@ -741,232 +744,41 @@ fn path_is_under(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
-fn confine_argv(
-    home: &Path,
-    data: &Path,
-    workspace: &Path,
-    cwd: &Path,
-    argv: &[String],
-) -> Result<Vec<String>> {
-    if argv.is_empty() {
-        bail_empty_exec()?;
-    }
-    if cfg!(target_os = "linux") && bwrap_usable() {
-        let mut wrapped = vec!["bwrap".to_string(), "--die-with-parent".to_string()];
-        for spec in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/opt"] {
-            let path = Path::new(spec);
-            if path.is_dir() {
-                wrapped.push("--ro-bind".into());
-                wrapped.push(spec.into());
-                wrapped.push(spec.into());
-            }
-        }
-        wrapped.extend([
-            "--dev".into(),
-            "/dev".into(),
-            "--proc".into(),
-            "/proc".into(),
-            "--tmpfs".into(),
-            "/tmp".into(),
-            "--bind".into(),
-            home.display().to_string(),
-            home.display().to_string(),
-            "--bind".into(),
-            data.display().to_string(),
-            data.display().to_string(),
-        ]);
-        if !path_is_under(workspace, home) && !path_is_under(workspace, data) {
-            wrapped.extend([
-                "--bind".into(),
-                workspace.display().to_string(),
-                workspace.display().to_string(),
-            ]);
-        }
-        wrapped.extend(["--chdir".into(), cwd.display().to_string(), "--".into()]);
-        wrapped.extend(argv.iter().cloned());
-        log::info!("local env: confined exec via bwrap cwd={}", cwd.display());
-        return Ok(wrapped);
-    }
-    if cfg!(target_os = "macos") && macos_sandbox_usable() {
-        let profile = macos_profile(home, data, workspace);
-        let mut wrapped = vec!["sandbox-exec".to_string(), "-p".into(), profile];
-        wrapped.extend(argv.iter().cloned());
-        log::info!(
-            "local env: confined exec via sandbox-exec cwd={}",
-            cwd.display()
-        );
-        return Ok(wrapped);
-    }
-    anyhow::bail!("当前平台没有可用的目录沙箱，已拒绝在用户会话里执行命令")
-}
-
-/// 探测失败的退避窗口：窗口内复用上次的失败结论，窗口外重新探测。
-///
-/// 探测要真跑一条子进程，失败后立刻重试只会白跑命令；但也不能像以前那样
-/// 把失败永久缓存住——受限环境解除、命令超时恢复之后，进程内必须还能重新探测。
-const SANDBOX_PROBE_BACKOFF: Duration = Duration::from_secs(30);
-
-/// 沙箱可用性探测缓存：**只缓存成功**，失败只做短退避。
-struct SandboxProbe {
-    state: Mutex<ProbeState>,
-}
-
-struct ProbeState {
-    /// 探测成功即置 true 并永久复用。
-    usable: bool,
-    /// 上次失败时刻；`None` 表示还没失败过（或已经成功）。
-    last_failure: Option<Instant>,
-}
-
-impl SandboxProbe {
-    const fn new() -> Self {
-        Self {
-            state: Mutex::new(ProbeState {
-                usable: false,
-                last_failure: None,
-            }),
-        }
-    }
-
-    fn usable(&self, probe: impl FnOnce() -> bool) -> bool {
-        self.usable_with_backoff(SANDBOX_PROBE_BACKOFF, probe)
-    }
-
-    /// 持锁探测 = 单飞：并发首次调用排队，后到者直接读缓存结果，
-    /// 不会各探一次得出不同结论。
-    fn usable_with_backoff(&self, backoff: Duration, probe: impl FnOnce() -> bool) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.usable {
-            return true;
-        }
-        if let Some(failed_at) = state.last_failure {
-            if failed_at.elapsed() < backoff {
-                return false;
-            }
-        }
-        if probe() {
-            state.usable = true;
-            state.last_failure = None;
-            true
-        } else {
-            state.last_failure = Some(Instant::now());
-            false
-        }
-    }
-}
-
-/// bwrap 装了不等于能用：Ubuntu 24.04 默认禁止非特权用户命名空间，这时 bwrap
-/// 以退出码 1 收场且没有 stdout，每条命令都变成看不懂的失败。
-/// 真跑一条最简命令，跑通才算可用；**只缓存成功**，失败退避一段时间后重试。
-fn bwrap_usable() -> bool {
-    static PROBE: SandboxProbe = SandboxProbe::new();
-    PROBE.usable(|| {
-        if !command_on_path("bwrap") {
-            return false;
-        }
-        let ok = probe_sandbox(&[
-            "bwrap",
-            "--ro-bind",
-            "/",
-            "/",
-            "--",
-            "/bin/sh",
-            "-c",
-            "exit 0",
-        ]);
-        if !ok {
-            log::warn!("local env: bwrap 存在但无法建用户命名空间，按没有可用沙箱处理");
-        }
-        ok
-    })
-}
-
-/// 同上，macOS 的 `sandbox-exec` 也要真跑一次才算可用。
-fn macos_sandbox_usable() -> bool {
-    static PROBE: SandboxProbe = SandboxProbe::new();
-    PROBE.usable(|| {
-        if !command_on_path("sandbox-exec") {
-            return false;
-        }
-        let ok = probe_sandbox(&[
-            "sandbox-exec",
-            "-p",
-            "(version 1)(allow default)",
-            "/usr/bin/true",
-        ]);
-        if !ok {
-            log::warn!("local env: sandbox-exec 存在但跑不通，按没有可用沙箱处理");
-        }
-        ok
-    })
-}
-
-/// 真跑一条最简命令，退出码 0 才算沙箱可用。
-fn probe_sandbox(argv: &[&str]) -> bool {
-    let Some((program, args)) = argv.split_first() else {
-        return false;
-    };
-    Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-/// 当前平台是否有**真正可用**的目录沙箱（探测过，不是只看装没装）。
-///
-/// 要真跑外部脚本的用例先问这个；不可用时跳过并打印原因，绝不无沙箱直跑。
-#[cfg(test)]
-pub(crate) fn sandbox_exec_available() -> bool {
-    if cfg!(target_os = "linux") {
-        return bwrap_usable();
-    }
-    if cfg!(target_os = "macos") {
-        return macos_sandbox_usable();
-    }
-    false
-}
-
 fn existing_canonical(path: PathBuf) -> PathBuf {
     path.canonicalize().unwrap_or(path)
 }
 
 /// Allow PathMap to follow `skills/{system,org}` symlinks out of the user home.
+///
+/// local 档位没有进程级沙箱，权限等同桌面端：这两棵树只做「可见」放行，不按身份
+/// 收成只读。软链目标（`{app_data}/skills`、`org-skills`）不在 home / data 下，
+/// 不登记就会让 `file_*` 因越界拒绝而看不到系统 / 企业技能。
 fn allow_shared_skill_roots(mounts: &mut Vec<super::Mount>, home: &Path, data: &Path) {
-    for (label, resolve) in [
-        (
-            "skills",
-            crate::skills::external::system_skills_dir as fn() -> anyhow::Result<PathBuf>,
-        ),
-        (
-            "org-skills",
-            crate::skills::external::org_skills_cache_dir as fn() -> anyhow::Result<PathBuf>,
-        ),
-    ] {
-        let Ok(root) = resolve() else {
-            continue;
-        };
-        let root = existing_canonical(root);
-        if !root.is_dir() {
-            continue;
-        }
+    for (label, root) in shared_skill_root_paths() {
         if path_is_under(&root, home) || path_is_under(&root, data) {
             continue;
         }
-        mounts.push(super::Mount::new(&root, &root, true));
-        log::info!(
-            "local_env: allow shared {label} {} (ro, symlink target)",
-            root.display()
-        );
+        push_shared_skill_root(mounts, &root, label);
     }
 }
 
-/// When `home/.../skills/{name}` is still a real directory (Docker overlay mount
-/// point that cannot be replaced with a symlink), map the shared tree onto it
-/// so settings LocalEnv lists the same packages the sandbox sees.
+/// 一棵共享技能根进路径表：宿主与 guest 是同一个路径（软链目标）。
+fn push_shared_skill_root(mounts: &mut Vec<super::Mount>, root: &Path, label: &str) {
+    mounts.push(super::Mount::new(root, root, false));
+    log::info!(
+        "local_env: allow shared {label} {} (rw, symlink target)",
+        root.display()
+    );
+}
+
+/// Map `home/.../skills/{name}` onto the shared tree so the session view lists
+/// the same packages the sandbox sees, and so `to_agent` reports the **bucket**
+/// path instead of the physical shared tree.
+///
+/// 两种桶形态都要登记：
+/// - 软链（Local 档位）：桶本身就是共享树，guest 用**桶路径本身**（不能
+///   canonicalize，realpath 会把软链折成共享树，挂载又没了）。
+/// - 挂载点（Docker 档位）：桶是实体空目录，guest 用 realpath 之后的路径。
 fn overlay_shared_skill_bucket(
     mounts: &mut Vec<super::Mount>,
     home: &Path,
@@ -982,6 +794,12 @@ fn overlay_shared_skill_bucket(
     }
     let guest = home.join(".pointer").join("skills").join(name);
     if crate::skills::shared_link::is_symlink_to(&guest, &shared) {
+        mounts.push(super::Mount::new(&shared, &guest, false));
+        log::info!(
+            "local_env: alias shared skills/{name} {} -> {} (rw, symlink)",
+            shared.display(),
+            guest.display()
+        );
         return;
     }
     let _ = std::fs::create_dir_all(&guest);
@@ -989,110 +807,41 @@ fn overlay_shared_skill_bucket(
     if guest == shared {
         return;
     }
-    mounts.push(super::Mount::new(&shared, &guest, true));
+    mounts.push(super::Mount::new(&shared, &guest, false));
     log::info!(
-        "local_env: overlay shared skills/{name} {} -> {} (ro)",
+        "local_env: overlay shared skills/{name} {} -> {} (rw)",
         shared.display(),
         guest.display()
     );
 }
 
-fn shared_skill_root_paths() -> Vec<PathBuf> {
+/// 共享技能根（系统 / 企业）：标签只用于日志。
+fn shared_skill_root_paths() -> Vec<(&'static str, PathBuf)> {
     let mut out = Vec::new();
-    for resolve in [
-        crate::skills::external::system_skills_dir as fn() -> anyhow::Result<PathBuf>,
-        crate::skills::external::org_skills_cache_dir as fn() -> anyhow::Result<PathBuf>,
+    for (label, resolve) in [
+        (
+            "skills",
+            crate::skills::external::system_skills_dir as fn() -> anyhow::Result<PathBuf>,
+        ),
+        (
+            "org-skills",
+            crate::skills::external::org_skills_cache_dir as fn() -> anyhow::Result<PathBuf>,
+        ),
     ] {
         if let Ok(root) = resolve() {
             let root = existing_canonical(root);
             if root.is_dir() {
-                out.push(root);
+                out.push((label, root));
             }
         }
     }
     out
 }
 
-fn bail_empty_exec() -> Result<Vec<String>> {
-    anyhow::bail!("exec 需要非空 argv")
-}
-
-fn command_on_path(name: &str) -> bool {
-    let Ok(path) = std::env::var("PATH") else {
-        return false;
-    };
-    let sep = if cfg!(windows) { ';' } else { ':' };
-    path.split(sep).any(|dir| {
-        if dir.is_empty() {
-            return false;
-        }
-        Path::new(dir).join(name).is_file()
-    })
-}
-
-fn macos_profile(home: &Path, data: &Path, workspace: &Path) -> String {
-    let home_text = home.display().to_string();
-    let data_text = data.display().to_string();
-    let extra = if path_is_under(workspace, home) || path_is_under(workspace, data) {
-        String::new()
-    } else {
-        format!("\n    (subpath \"{}\")", workspace.display())
-    };
-    // Symlink targets for shared skills live under app_data, outside home/data.
-    let mut shared_ro = String::new();
-    for root in shared_skill_root_paths() {
-        if path_is_under(&root, home) || path_is_under(&root, data) {
-            continue;
-        }
-        shared_ro.push_str(&format!("\n    (subpath \"{}\")", root.display()));
-    }
-    // `(literal "/")` 只放行根目录这一项，用来解析 `/var`、`/tmp`、`/etc` 这些符号链接。
-    // `/var` 只给元数据：`/usr/bin/git` 要能发现 `/var/select/developer_dir` 不存在，
-    // 再读到 `/var/db/xcode_select_link`。不放行 `/var/folders` 的内容。
-    // `/dev/null` 需要读写，git 会打开它。
-    format!(
-        r#"(version 1)
-(deny default)
-(allow process*)
-(allow signal)
-(allow sysctl-read)
-(allow file-read* (literal "/"))
-(allow file-read-metadata
-    (subpath "/var")
-    (subpath "/private/var")
-    (subpath "/etc")
-    (subpath "/tmp"))
-(allow file-read*
-    (subpath "/usr")
-    (subpath "/bin")
-    (subpath "/sbin")
-    (subpath "/System")
-    (subpath "/Library")
-    (subpath "/opt")
-    (subpath "/dev")
-    (subpath "/private/etc")
-    (subpath "/etc")
-    (subpath "/.vol")
-    (subpath "/private/var/select")
-    (subpath "/var/select")
-    (literal "/var/db/xcode_select_link")
-    (literal "/private/var/db/xcode_select_link"){shared_ro})
-(allow file-read* file-write*
-    (subpath "{home_text}")
-    (subpath "{data_text}"){extra}
-    (subpath "/private/tmp")
-    (subpath "/tmp")
-    (literal "/dev/null"))
-(allow file-ioctl)
-(allow network*)
-"#
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
     fn env_for(dir: &Path) -> LocalEnv {
         LocalEnv::new(dir)
@@ -1116,79 +865,6 @@ mod tests {
             }
         }
         panic!("exec 未达到预期（重试 4 次）: {last:?}");
-    }
-
-    #[test]
-    fn probe_sandbox_requires_zero_exit() {
-        // 探测只认退出码 0：跑不通的程序必须判为不可用，不能当成"装了就能用"。
-        assert!(probe_sandbox(&["/bin/sh", "-c", "exit 0"]));
-        assert!(!probe_sandbox(&["/bin/sh", "-c", "exit 1"]));
-        assert!(!probe_sandbox(&["/nonexistent/probe-binary"]));
-    }
-
-    /// 探测失败不能永久缓存：第一次失败后，第二次调用必须重新探测。
-    #[test]
-    fn sandbox_probe_retries_after_failure() {
-        let probe = SandboxProbe::new();
-        let calls = AtomicUsize::new(0);
-
-        assert!(!probe.usable_with_backoff(Duration::ZERO, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            false
-        }));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        assert!(
-            probe.usable_with_backoff(Duration::ZERO, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                true
-            }),
-            "第二次调用必须重新探测，不能沿用第一次的失败结论"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-        // 成功之后才缓存：后续调用不再跑探测。
-        assert!(probe.usable_with_backoff(Duration::ZERO, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            false
-        }));
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "成功结论要缓存");
-    }
-
-    /// 失败退避窗口内不重复跑探测命令。
-    #[test]
-    fn sandbox_probe_backoff_suppresses_retry() {
-        let probe = SandboxProbe::new();
-        let calls = AtomicUsize::new(0);
-        let backoff = Duration::from_secs(60);
-
-        assert!(!probe.usable_with_backoff(backoff, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            false
-        }));
-        assert!(!probe.usable_with_backoff(backoff, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            true
-        }));
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "退避窗口内不重试");
-    }
-
-    /// 并发首次调用单飞：只探测一次，各线程结论一致。
-    #[test]
-    fn sandbox_probe_is_single_flight() {
-        let probe = SandboxProbe::new();
-        let calls = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    assert!(probe.usable(|| {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        true
-                    }));
-                });
-            }
-        });
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "并发首次调用只探测一次");
     }
 
     #[test]
@@ -1610,5 +1286,210 @@ mod tests {
         assert!(pty.take_reader().is_ok());
         assert!(pty.take_reader().is_err(), "第二次取 reader 必须失败");
         let _ = pty.kill();
+    }
+
+    /// 共享技能根仍要进路径表：软链解析后落在 `{app_data}` 下，不在 home 里。
+    ///
+    /// local 档位去沙箱后不再按身份把这两棵树收成只读（权限等同桌面端），但它们
+    /// 必须**可见**——否则 `file_*` 会因越界拒绝而看不到系统 / 企业技能。
+    #[test]
+    fn shared_skill_roots_stay_visible_in_the_path_map() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let workspace = data.join("workspaces");
+        for dir in [&home, &data, &workspace] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        // 隔离的 app data 下共享技能根一定解析得出来。
+        let roots: Vec<PathBuf> = shared_skill_root_paths()
+            .into_iter()
+            .map(|(_, root)| root)
+            .collect();
+        assert!(!roots.is_empty(), "必须解析出共享技能根，否则用例没意义");
+
+        let env = LocalEnv::for_user(&home, &data, &workspace);
+        for root in &roots {
+            assert_eq!(
+                env.path_map().to_host(root).expect("shared root mapped"),
+                *root
+            );
+            assert!(
+                !env.path_map().is_read_only(root),
+                "去沙箱后共享技能根不再按身份收成只读：{}",
+                root.display()
+            );
+        }
+    }
+
+    /// 「用户树 + 共享技能树」夹具：`{home}/.pointer/skills/{system,org}` 按
+    /// `symlink` 做成软链（Local 档位）或实体空目录（容器挂载点），共享树里
+    /// 放一个 `demo` 技能。
+    struct SharedBuckets {
+        _tmp: tempfile::TempDir,
+        home: PathBuf,
+        data: PathBuf,
+        workspace: PathBuf,
+        shared_system: PathBuf,
+        shared_org: PathBuf,
+    }
+
+    impl SharedBuckets {
+        fn new(symlink: bool) -> Self {
+            let tmp = tempfile::tempdir().expect("tmp");
+            // 与 `for_user` 同一口径先 realpath，断言里不用再猜 `/var` → `/private/var`。
+            let root = tmp.path().canonicalize().expect("canonical tmp");
+            let home = root.join("home");
+            let data = root.join("data");
+            let workspace = data.join("workspaces");
+            for dir in [&home, &data, &workspace] {
+                std::fs::create_dir_all(dir).expect("dir");
+            }
+            let shared_system = existing_canonical(
+                crate::skills::external::system_skills_dir().expect("shared system"),
+            );
+            let shared_org = existing_canonical(
+                crate::skills::external::org_skills_cache_dir().expect("shared org"),
+            );
+            for dir in [&shared_system, &shared_org] {
+                std::fs::create_dir_all(dir).expect("shared dir");
+            }
+            let demo = shared_system.join("demo");
+            std::fs::create_dir_all(&demo).expect("demo dir");
+            std::fs::write(
+                demo.join("SKILL.md"),
+                "---\nname: demo\ndescription: Demo skill\n---\nDemo body\n",
+            )
+            .expect("SKILL.md");
+
+            let skills = home.join(".pointer").join("skills");
+            std::fs::create_dir_all(&skills).expect("skills dir");
+            for (bucket, shared) in [("system", &shared_system), ("org", &shared_org)] {
+                let guest = skills.join(bucket);
+                if symlink {
+                    crate::skills::shared_link::ensure_shared_bucket_link(&guest, shared)
+                        .expect("symlink bucket");
+                } else {
+                    std::fs::create_dir_all(&guest).expect("mount-point bucket");
+                }
+            }
+
+            Self {
+                _tmp: tmp,
+                home,
+                data,
+                workspace,
+                shared_system,
+                shared_org,
+            }
+        }
+
+        fn env(&self) -> LocalEnv {
+            LocalEnv::for_user(&self.home, &self.data, &self.workspace)
+        }
+
+        fn skills(&self) -> PathBuf {
+            self.home.join(".pointer").join("skills")
+        }
+    }
+
+    /// 软链桶：`to_agent` 必须给出桶路径，而不是软链解析后的物理共享树。
+    ///
+    /// 物理路径进 `<location>` 会被压成 `~/skills/<名>/SKILL.md`——那个路径在会话
+    /// 里不存在，模型照着读必然失败。
+    #[test]
+    fn symlink_bucket_maps_back_to_the_bucket_path() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let fixture = SharedBuckets::new(true);
+        let env = fixture.env();
+        let skills = fixture.skills();
+
+        let physical = fixture.shared_system.join("demo");
+        let bucket = skills.join("system").join("demo");
+        assert_eq!(env.path_map().to_agent(&physical).expect("mapped"), bucket);
+        // 反向仍是宿主物理路径（file_* / terminal 拿到的必须是宿主路径）。
+        assert_eq!(env.path_map().to_host(&bucket).expect("mapped"), physical);
+        // 桶根本身也映射到桶路径。
+        assert_eq!(
+            env.path_map()
+                .to_agent(&fixture.shared_system)
+                .expect("mapped"),
+            skills.join("system")
+        );
+        assert_eq!(
+            env.path_map()
+                .to_agent(&fixture.shared_org)
+                .expect("mapped"),
+            skills.join("org")
+        );
+        // 共享树仍不收成只读（行为不变）。
+        assert!(!env.path_map().is_read_only(&physical));
+    }
+
+    /// 软链桶：技能发现给出的 `source` 是桶路径。
+    #[test]
+    fn symlink_bucket_skill_source_is_the_bucket_path() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let fixture = SharedBuckets::new(true);
+        let env = fixture.env();
+        let bucket = fixture.skills().join("system").join("demo");
+
+        let loaded = crate::skills::external::load_external_skills(&env).expect("load skills");
+        let demo = loaded
+            .iter()
+            .find(|s| s.id == "demo")
+            .expect("demo skill discovered");
+        assert_eq!(
+            demo.source.as_deref(),
+            Some(bucket.to_string_lossy().as_ref()),
+            "source 必须是桶路径，不能是软链解析后的共享树"
+        );
+    }
+
+    /// 软链桶：注入给模型的 `<location>` 走桶路径前缀。
+    #[test]
+    fn symlink_bucket_location_compacts_to_the_bucket_prefix() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let fixture = SharedBuckets::new(true);
+        let env = fixture.env();
+
+        let loaded = crate::skills::external::load_external_skills(&env).expect("load skills");
+        let registry = crate::skills::SkillRegistry::new();
+        let ids: Vec<String> = loaded.iter().map(|s| s.id.clone()).collect();
+        for skill in &loaded {
+            registry.register(skill.clone());
+        }
+        let (prompts, _tools) = registry.progressive_context(&env, &ids);
+        let prompt = prompts.first().expect("available skills prompt");
+        assert!(
+            prompt.contains("<location>~/.pointer/skills/system/demo/SKILL.md</location>"),
+            "location 必须压缩成桶路径前缀：\n{prompt}"
+        );
+    }
+
+    /// 容器挂载点形态（实体空目录）同样给桶路径，确认没退化。
+    #[test]
+    fn mount_point_bucket_skill_source_is_the_bucket_path() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let fixture = SharedBuckets::new(false);
+        let env = fixture.env();
+        let bucket = fixture.skills().join("system").join("demo");
+
+        assert_eq!(
+            env.path_map()
+                .to_agent(&fixture.shared_system.join("demo"))
+                .expect("mapped"),
+            bucket
+        );
+        let loaded = crate::skills::external::load_external_skills(&env).expect("load skills");
+        let demo = loaded
+            .iter()
+            .find(|s| s.id == "demo")
+            .expect("demo skill discovered");
+        assert_eq!(
+            demo.source.as_deref(),
+            Some(bucket.to_string_lossy().as_ref())
+        );
     }
 }

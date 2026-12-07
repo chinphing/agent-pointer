@@ -236,18 +236,23 @@ impl ProviderConfig {
             accounts,
             platform: crate::deployment_mode::is_platform(),
         };
-        log::info!(
-            "environment: entry={} tier={:?} backend={:?} tier_backends={:?} admin_tier={} sandbox_url={:?} volume={:?} template={:?} platform={} admins={}",
-            entry.as_str(),
-            cfg.tier,
-            cfg.backend,
-            cfg.tier_backends,
-            cfg.admin_tier.as_str(),
-            cfg.sandbox_url,
-            cfg.volume_host_path,
-            cfg.template,
-            cfg.platform,
-            cfg.admins.len()
+        // 这条是按**请求**执行的（`from_env()` 在 workspace_service 里就有多个调用点）：
+        // 只在首次 / 配置真的变了时打 INFO，其余降到 DEBUG，否则会按请求频率刷屏。
+        crate::log_once::log_when_changed(
+            crate::log_once::CHANNEL_ENVIRONMENT,
+            format!(
+                "environment: entry={} tier={:?} backend={:?} tier_backends={:?} admin_tier={} sandbox_url={:?} volume={:?} template={:?} platform={} admins={}",
+                entry.as_str(),
+                cfg.tier,
+                cfg.backend,
+                cfg.tier_backends,
+                cfg.admin_tier.as_str(),
+                cfg.sandbox_url,
+                cfg.volume_host_path,
+                cfg.template,
+                cfg.platform,
+                cfg.admins.len()
+            ),
         );
         Ok(cfg)
     }
@@ -330,6 +335,27 @@ impl ProviderConfig {
     /// 部署默认档位：桌面壳固定 `local`；服务端壳按部署模式派生（平台 → headless，standalone → local）。
     fn deployment_default_tier(&self) -> Tier {
         deployment_default_tier_for(self.tier, self.platform, crate::process_entry::current())
+    }
+
+    /// 本次部署**是否可能**落到 `local` 档位。
+    ///
+    /// 只看真正会选中 local 的来源：部署默认档位（显式 `provider = "local"` 或派生）、
+    /// `[environment.accounts]` 里的账号覆盖、admin 名单 + `admin_tier = "local"`。
+    /// 显式写出的 `[environment.backends] local = ...` 不算——那只是后端覆盖，
+    /// 不会让谁真的走 local 档位。
+    pub fn may_use_local_tier(&self) -> bool {
+        self.deployment_default_tier() == Tier::Local
+            || self.accounts.values().any(|tier| *tier == Tier::Local)
+            || (!self.admins.is_empty() && self.admin_tier == AdminTier::Local)
+    }
+
+    /// 本次部署是否有档位走 docker 后端。
+    ///
+    /// 服务端启动清理只在这种情况下跑：其它部署里 `pointer-sbx-*` 容器不归它管。
+    pub fn uses_docker_backend(&self) -> bool {
+        self.tiers_in_use()
+            .into_iter()
+            .any(|tier| self.backend_for(tier) == Backend::Docker)
     }
 
     fn validate(&self, resolved: ResolvedEnv, session_user_id: Option<&str>) -> Result<()> {
@@ -860,5 +886,108 @@ mod tests {
             ..Default::default()
         };
         assert!(c.validate_deployment().is_ok());
+    }
+
+    /// 启动自检的触发条件：只配容器档位的部署不该被误报「沙箱缺失」。
+    #[test]
+    fn may_use_local_tier_only_when_local_is_reachable() {
+        // 别的用例会短暂把进程入口切成桌面壳（固定 local），那期间推导不适用。
+        if crate::process_entry::current() == crate::process_entry::ProcessEntry::Desktop {
+            return;
+        }
+
+        // 平台部署默认 headless、没有账号覆盖、没有 admin 名单 → 不会用到 local。
+        let container_only = ProviderConfig {
+            tier: Some(Tier::Headless),
+            platform: true,
+            ..Default::default()
+        };
+        assert!(
+            !container_only.may_use_local_tier(),
+            "只配容器档位不该触发目录沙箱自检"
+        );
+
+        let desktop_only = ProviderConfig {
+            tier: Some(Tier::Desktop),
+            platform: true,
+            ..Default::default()
+        };
+        assert!(!desktop_only.may_use_local_tier());
+
+        // 部署默认 local：显式配置，或 standalone 按部署模式派生。
+        assert!(ProviderConfig {
+            tier: Some(Tier::Local),
+            platform: true,
+            ..Default::default()
+        }
+        .may_use_local_tier());
+        assert!(ProviderConfig {
+            tier: None,
+            platform: false,
+            ..Default::default()
+        }
+        .may_use_local_tier());
+
+        // 账号级覆盖里有 local。
+        assert!(ProviderConfig {
+            tier: Some(Tier::Headless),
+            platform: true,
+            accounts: BTreeMap::from([("alice".to_string(), Tier::Local)]),
+            ..Default::default()
+        }
+        .may_use_local_tier());
+
+        // admin 名单默认走 local；`admin_tier = "inherit"` 时跟随部署默认。
+        assert!(ProviderConfig {
+            tier: Some(Tier::Headless),
+            platform: true,
+            admins: vec!["admin".into()],
+            ..Default::default()
+        }
+        .may_use_local_tier());
+        assert!(!ProviderConfig {
+            tier: Some(Tier::Headless),
+            platform: true,
+            admin_tier: AdminTier::Inherit,
+            admins: vec!["admin".into()],
+            ..Default::default()
+        }
+        .may_use_local_tier());
+
+        // `[environment.backends] local = ...` 只是后端覆盖，不代表会用到 local 档位。
+        assert!(!ProviderConfig {
+            tier: Some(Tier::Headless),
+            platform: true,
+            tier_backends: BTreeMap::from([(Tier::Local, Backend::Host)]),
+            ..Default::default()
+        }
+        .may_use_local_tier());
+    }
+
+    /// 启动清理的闸门：只有真的会用到 docker 后端时才跑。
+    #[test]
+    fn uses_docker_backend_follows_resolved_tiers() {
+        // 纯宿主部署：没有 docker 容器可清。
+        assert!(!ProviderConfig {
+            tier: Some(Tier::Local),
+            ..Default::default()
+        }
+        .uses_docker_backend());
+
+        // 任一档位显式指定 docker 后端 → 要清理（即使当前部署默认是 local）。
+        assert!(ProviderConfig {
+            tier: Some(Tier::Local),
+            tier_backends: BTreeMap::from([(Tier::Headless, Backend::Docker)]),
+            ..Default::default()
+        }
+        .uses_docker_backend());
+
+        // 显式 envd 覆盖：没有 docker 后端。
+        assert!(!ProviderConfig {
+            tier: Some(Tier::Local),
+            tier_backends: BTreeMap::from([(Tier::Headless, Backend::Envd)]),
+            ..Default::default()
+        }
+        .uses_docker_backend());
     }
 }

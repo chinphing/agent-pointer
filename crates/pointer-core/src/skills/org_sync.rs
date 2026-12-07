@@ -1567,6 +1567,40 @@ fn enabled_install_keys(state: &crate::chat_service::AppState, kind: PackageKind
     }
 }
 
+/// 同步真失败（网络 / 解析 / 5xx）后的重试间隔。
+///
+/// 「先启动后登录」的用户要能快速恢复，所以真失败仍然 120s 快重试。
+const SYNC_RETRY_FAILED: Duration = Duration::from_secs(120);
+
+/// 正常（同步成功）时的周期。
+const SYNC_INTERVAL_OK: Duration = Duration::from_secs(6 * 3600);
+
+/// 未登录时的退避阶梯，按**连续**轮次取，最后一档封顶。
+///
+/// 未登录 / 没接平台是**正常状态**（standalone 部署就是这样），原来和真失败一样
+/// 每 120s 重试一次，日志每 2 分钟刷一遍。但也不能一步跳到 6 小时：下发目录只有这个
+/// 后台循环在拉（没有登录钩子），「先启动后登录」的用户还得等得起。所以
+/// 2 分钟 → 5 分钟 → 10 分钟封顶。
+const LOGIN_REQUIRED_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(2 * 60),
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(10 * 60),
+];
+
+/// 下一轮等多久：真失败 > 未登录 > 正常。
+///
+/// `login_required_streak` 是「连续多少轮以未登录结束」（0 = 本轮成功）。
+fn next_sync_delay(failed: bool, login_required_streak: usize) -> Duration {
+    if failed {
+        return SYNC_RETRY_FAILED;
+    }
+    if login_required_streak == 0 {
+        return SYNC_INTERVAL_OK;
+    }
+    let step = (login_required_streak - 1).min(LOGIN_REQUIRED_BACKOFF.len() - 1);
+    LOGIN_REQUIRED_BACKOFF[step]
+}
+
 /// 启动后台同步：首次延迟 15s（别和登录/启动抢资源），之后每 6 小时一次。
 ///
 /// 循环只更新共享缓存与目录（`write_catalog_cache`），**不写任何用户树**：
@@ -1578,10 +1612,13 @@ pub fn start_background_loop(state: std::sync::Arc<crate::chat_service::AppState
     }
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(15)).await;
+        // 连续多少轮「需要登录」。未登录不是故障，退避随轮次拉长（见 `next_sync_delay`）。
+        let mut login_required_streak: usize = 0;
         loop {
             let mut skills_changed = false;
             let mut plugins_changed = false;
             let mut failed = false;
+            let mut login_required = false;
             for kind in [PackageKind::Skill, PackageKind::Plugin] {
                 let enabled = enabled_install_keys(&state, kind);
                 match sync(state.platform_auth.as_ref(), kind, &enabled).await {
@@ -1603,11 +1640,30 @@ pub fn start_background_loop(state: std::sync::Arc<crate::chat_service::AppState
                             log::warn!("org {} {key} 未处理: {reason}", kind.segment());
                         }
                     }
+                    // 未登录 / 未接平台：预期状态，不是故障。不按失败快重试、不打 WARN，
+                    // 只按状态打一条 INFO（进程内一次），间隔交给 `next_sync_delay` 退避。
+                    Err(err) if crate::platform_auth::PlatformLoginRequired::matches(&err) => {
+                        login_required = true;
+                    }
                     Err(err) => {
                         failed = true;
                         log::warn!("org {} sync failed: {err:#}", kind.segment());
                     }
                 }
+            }
+            if login_required {
+                crate::log_once::log_when_changed(
+                    crate::log_once::CHANNEL_ORG_SYNC,
+                    "org sync: 需要登录平台，暂不同步（未登录时按 2 → 5 → 10 分钟退避，登录后自动恢复）"
+                        .to_string(),
+                );
+            }
+            if failed {
+                login_required_streak = 0;
+            } else if login_required {
+                login_required_streak += 1;
+            } else {
+                login_required_streak = 0;
             }
             if skills_changed || plugins_changed {
                 match state.settings_user_env() {
@@ -1625,17 +1681,10 @@ pub fn start_background_loop(state: std::sync::Arc<crate::chat_service::AppState
                             }
                         }
                     }
-                    Err(err) => log::warn!(
-                        "org sync: bind user env before reload failed: {err:#}"
-                    ),
+                    Err(err) => log::warn!("org sync: bind user env before reload failed: {err:#}"),
                 }
             }
-            // 失败（常见：还没登录）就快点重试，否则「先启动后登录」的用户要等 6 小时。
-            let next = if failed {
-                Duration::from_secs(120)
-            } else {
-                Duration::from_secs(6 * 3600)
-            };
+            let next = next_sync_delay(failed, login_required_streak);
             tokio::time::sleep(next).await;
         }
     });
@@ -1724,6 +1773,24 @@ mod tests {
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
     use std::fs;
+
+    /// 退避策略：真失败仍 120s（「先启动后登录」的体感），未登录逐轮拉长并封顶，
+    /// 成功才回到 6 小时。
+    #[test]
+    fn sync_delay_backs_off_when_not_logged_in() {
+        // 真失败：不论已经连续几轮，都保持快重试。
+        assert_eq!(next_sync_delay(true, 0), Duration::from_secs(120));
+        assert_eq!(next_sync_delay(true, 3), Duration::from_secs(120));
+
+        // 未登录：2 分钟 → 5 分钟 → 10 分钟封顶。
+        assert_eq!(next_sync_delay(false, 1), Duration::from_secs(2 * 60));
+        assert_eq!(next_sync_delay(false, 2), Duration::from_secs(5 * 60));
+        assert_eq!(next_sync_delay(false, 3), Duration::from_secs(10 * 60));
+        assert_eq!(next_sync_delay(false, 99), Duration::from_secs(10 * 60));
+
+        // 同步成功：6 小时。
+        assert_eq!(next_sync_delay(false, 0), Duration::from_secs(6 * 3600));
+    }
 
     fn catalog_with(skills: Vec<RemoteSkill>) -> Catalog {
         Catalog {

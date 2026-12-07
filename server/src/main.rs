@@ -866,6 +866,33 @@ async fn run() -> anyhow::Result<()> {
         log::info!("server: cron scheduler disabled by POINTER_SCHEDULER_ENABLED");
     }
 
+    // 空闲清扫：docker 后端下每 5 分钟收一次「没回合、没终端、超 60 分钟」的用户容器。
+    // 用户再也不回来时，访问时的懒淘汰永远不会触发——必须有后台兜底。
+    // 不挂 cron scheduler：那个可以被 `POINTER_SCHEDULER_ENABLED` 关掉，容器回收不能跟着关。
+    if provider_config.uses_docker_backend() {
+        tokio::spawn(async {
+            // 首次延后一个周期：启动瞬间正在建 / 收养的容器还没进缓存，
+            // 立刻清扫会把它们当成「重启前遗留」删掉。
+            let mut ticker = tokio::time::interval_at(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5 * 60),
+                std::time::Duration::from_secs(5 * 60),
+            );
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                // 清扫里是阻塞的 docker 调用（单条上限 30s），不能占住 reactor。
+                let swept = tokio::task::spawn_blocking(|| {
+                    pointer_core::env::session_env::sweep_idle_docker();
+                })
+                .await;
+                if let Err(error) = swept {
+                    log::warn!("server: idle sandbox sweep task failed: {error}");
+                }
+            }
+        });
+        log::info!("server: idle sandbox sweeper enabled (every 5 min)");
+    }
+
     let app = Router::new()
         .route("/api/health", get(|| async { "ok" }))
         .route("/api/workspace/directory", get(list_workspace_directory))

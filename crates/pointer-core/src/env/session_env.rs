@@ -87,10 +87,20 @@ fn binding_for(conversation_id: &str) -> Option<String> {
 }
 
 fn bindings_for_cache_id(cache_id: &str) -> usize {
+    conversations_for_cache_id(cache_id).len()
+}
+
+/// 绑到这个 cache id 上的会话（清扫要按会话判「有没有回合 / 终端在跑」）。
+fn conversations_for_cache_id(cache_id: &str) -> Vec<String> {
     conversation_bindings()
         .lock()
-        .map(|map| map.values().filter(|id| id.as_str() == cache_id).count())
-        .unwrap_or(0)
+        .map(|map| {
+            map.iter()
+                .filter(|(_, id)| id.as_str() == cache_id)
+                .map(|(conversation, _)| conversation.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// 生效的沙箱配额。
@@ -278,9 +288,10 @@ pub fn env_for_user(user_key: &str) -> Option<Arc<dyn Environment>> {
     }
     if let Ok(mut map) = docker_cache().lock() {
         evict_idle_docker(&mut map, Instant::now());
-        if let Some((hit, last_used)) = map.get_mut(&cache_id) {
-            *last_used = Instant::now();
-            return Some(hit.clone() as Arc<dyn Environment>);
+        // 和按会话查一样要校验存活：死容器继续递出去，调用方每条命令都会失败，
+        // 而且 `last_used` 被不断刷新，空闲淘汰永远等不到。
+        if let Some(hit) = cached_docker_alive(&mut map, &cache_id) {
+            return Some(hit as Arc<dyn Environment>);
         }
     }
     None
@@ -1743,6 +1754,7 @@ pub fn adopt_docker_env(
         map.insert(cache_id.clone(), (env.clone(), Instant::now()));
     }
     remember_binding(conversation_id, &cache_id);
+    crate::env::sandbox_last_used::production().touch(env.container_name());
     Some(env as Arc<dyn Environment>)
 }
 
@@ -1827,6 +1839,7 @@ fn acquire_docker(
         "sandbox created (docker) conversation={conversation_id} cache_id={cache_id} container={}",
         env.container_name()
     );
+    crate::env::sandbox_last_used::production().touch(env.container_name());
     if let Ok(mut map) = docker_cache().lock() {
         map.insert(cache_id.clone(), (env.clone(), Instant::now()));
     }
@@ -2042,6 +2055,8 @@ fn cached_docker_alive(
         if let Some((_, last_used)) = map.get_mut(conversation_id) {
             *last_used = Instant::now();
         }
+        // 落盘时间戳（1 分钟节流）：进程重启后清扫要靠它判「这个容器多久没用了」。
+        crate::env::sandbox_last_used::production().touch(env.container_name());
         return Some(env);
     }
     log::warn!(
@@ -2058,14 +2073,222 @@ fn evict_idle_docker(
 ) {
     let stale: Vec<String> = map
         .iter()
-        .filter(|(id, (_, last_used))| should_evict(*last_used, now) && !is_pinned(id))
+        .filter(|(id, (_, last_used))| {
+            should_evict(*last_used, now) && !is_pinned(id) && !container_in_use(id)
+        })
         .map(|(id, _)| id.clone())
         .collect();
     for id in stale {
         if let Some((env, _)) = map.remove(&id) {
             log::info!("sandbox idle evicted (docker) conversation={id}");
             let _ = env.destroy();
+            crate::env::sandbox_last_used::production().forget(env.container_name());
         }
+    }
+}
+
+/// 缓存条目背后有没有「正在用」的会话：回合在跑 / 终端标签还开着。
+///
+/// 懒淘汰也要看这个：一个跑 40 分钟的工具调用期间没人刷新 `last_used`，
+/// 30 分钟的空闲门槛会先把容器删掉，回合就断在半路。
+fn container_in_use(cache_id: &str) -> bool {
+    conversations_for_cache_id(cache_id).iter().any(|conversation| {
+        crate::run_activity::has_active_turn(conversation)
+            || crate::console_session::conversation_has_live_console(conversation)
+    })
+}
+
+/// 空闲清扫的门槛：60 分钟内用过就留着。
+///
+/// 与访问时懒淘汰的 [`IDLE_TTL`]（30 分钟）不同：这是后台兜底清扫，只有在
+/// 「没回合、没终端」时才会走到，所以给用户留更长的窗口。
+const IDLE_SWEEP_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// 一个待销毁的缓存条目。
+struct SweepPlan {
+    cache_id: String,
+    env: Arc<crate::env::docker::DockerEnv>,
+    last_used: Instant,
+    reason: &'static str,
+}
+
+/// 空闲清扫：把「没回合、没终端、超 60 分钟」的用户容器收掉。
+///
+/// 服务端在 docker 后端启用时每 5 分钟调一次（见 `server/src/main.rs`）。
+/// 两阶段：
+///
+/// 1. **缓存里的用户容器**：逐条判保留规则（回合在跑 / 终端开着 / 60 分钟内用过）；
+/// 2. **不在缓存里的遗留容器**（重启前留下的）：按容器状态 + 落盘时间戳判。
+///
+/// 任何一步失败只告警：清扫是后台兜底，不能把调用方拖挂。
+pub fn sweep_idle_docker() {
+    sweep_idle_docker_with("docker");
+}
+
+fn sweep_idle_docker_with(program: &str) {
+    let now = Instant::now();
+    let store = crate::env::sandbox_last_used::production();
+    // 先在锁内摘掉计划中的条目，再在锁外真删：删除是阻塞的 docker 调用
+    // （引擎卡死时一条命令能等 30s），不能把同时来取环境的线程堵在后面。
+    let plans = match docker_cache().lock() {
+        Ok(mut map) => {
+            let plans = idle_destroy_plans(&map, store, now);
+            take_planned(&mut map, plans)
+        }
+        Err(_) => Vec::new(),
+    };
+    destroy_planned(program, plans, store);
+    sweep_untracked_containers(program, store);
+}
+
+/// 阶段一：算出该销毁的缓存条目。返回 `None` 表示「留着」。
+fn idle_destroy_plans(
+    map: &HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)>,
+    store: &crate::env::sandbox_last_used::LastUsedStore,
+    now: Instant,
+) -> Vec<SweepPlan> {
+    map.iter()
+        .filter_map(|(cache_id, (env, last_used))| {
+            let reason =
+                idle_destroy_reason(cache_id, env.container_name(), *last_used, store, now)?;
+            Some(SweepPlan {
+                cache_id: cache_id.clone(),
+                env: env.clone(),
+                last_used: *last_used,
+                reason,
+            })
+        })
+        .collect()
+}
+
+/// 三条保留规则（外加接管页 pin）任一命中就保留；否则返回销毁原因。
+fn idle_destroy_reason(
+    cache_id: &str,
+    container: &str,
+    memory_last_used: Instant,
+    store: &crate::env::sandbox_last_used::LastUsedStore,
+    now: Instant,
+) -> Option<&'static str> {
+    let conversations = conversations_for_cache_id(cache_id);
+    // 接管页开着：用户正盯着桌面，删掉等于把人踢下线。
+    if conversations.iter().any(|id| is_pinned(id)) {
+        return None;
+    }
+    // 硬要求：有回合在跑绝对不能销毁。
+    if conversations
+        .iter()
+        .any(|id| crate::run_activity::has_active_turn(id))
+    {
+        return None;
+    }
+    if conversations
+        .iter()
+        .any(|id| crate::console_session::conversation_has_live_console(id))
+    {
+        return None;
+    }
+    let age = last_used_age(container, memory_last_used, store, now);
+    (age >= IDLE_SWEEP_TTL).then_some("idle_ttl")
+}
+
+/// 「上次使用」距今多久。
+///
+/// 落盘时间戳优先：内存里的 `Instant` 在进程重启 / 收养容器时会被重置成「刚刚」，
+/// 只信它的话，重启后遗留的容器永远等不到清扫。没有记录时退回内存值。
+fn last_used_age(
+    container: &str,
+    memory_last_used: Instant,
+    store: &crate::env::sandbox_last_used::LastUsedStore,
+    now: Instant,
+) -> Duration {
+    match store.last_used(container) {
+        Some(unix_secs) => {
+            let age = crate::env::sandbox_last_used::now_unix().saturating_sub(unix_secs);
+            Duration::from_secs(age)
+        }
+        None => now.saturating_duration_since(memory_last_used),
+    }
+}
+
+/// 从缓存里摘掉计划中的条目；期间被刷新过的（用户回来了）跳过。
+fn take_planned(
+    map: &mut HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)>,
+    plans: Vec<SweepPlan>,
+) -> Vec<SweepPlan> {
+    let mut taken = Vec::new();
+    for plan in plans {
+        let unchanged = map
+            .get(&plan.cache_id)
+            .map(|(env, last_used)| Arc::ptr_eq(env, &plan.env) && *last_used == plan.last_used)
+            .unwrap_or(false);
+        if !unchanged {
+            continue;
+        }
+        map.remove(&plan.cache_id);
+        taken.push(plan);
+    }
+    taken
+}
+
+/// 真删容器 + 删掉落盘时间戳。日志带容器名与原因（`reason=idle_ttl`）。
+fn destroy_planned(
+    program: &str,
+    plans: Vec<SweepPlan>,
+    store: &crate::env::sandbox_last_used::LastUsedStore,
+) {
+    for plan in plans {
+        let container = plan.env.container_name().to_string();
+        log::info!(
+            "sandbox idle destroyed (docker) container={container} cache_id={} reason={}",
+            plan.cache_id,
+            plan.reason
+        );
+        crate::env::docker::remove_container_with(program, &container);
+        store.forget(&container);
+    }
+}
+
+/// 阶段二：`docker ps -a` 里**不在缓存中**的容器（重启前遗留 / 从没被收养过）。
+///
+/// | 容器状态 | 处理 |
+/// |---|---|
+/// | `exited` / `created` | 删（`reason=exited`） |
+/// | `running` 但落盘表里没有记录 | 删（`reason=no_record`） |
+/// | `running` 且上次使用超 60 分钟 | 删（`reason=idle_ttl`） |
+/// | `running` 且 60 分钟内用过 | 保留 |
+///
+/// `paused` / `restarting` / `dead` 等状态不明的一律不动。
+fn sweep_untracked_containers(
+    program: &str,
+    store: &crate::env::sandbox_last_used::LastUsedStore,
+) {
+    let cached: std::collections::HashSet<String> = match docker_cache().lock() {
+        Ok(map) => map
+            .values()
+            .map(|(env, _)| env.container_name().to_string())
+            .collect(),
+        Err(_) => return,
+    };
+    let now_unix = crate::env::sandbox_last_used::now_unix();
+    for (container, state) in crate::env::docker::list_sandbox_containers(program) {
+        if cached.contains(&container) {
+            continue;
+        }
+        let reason = match state.as_str() {
+            "exited" | "created" => Some("exited"),
+            "running" => match store.last_used(&container) {
+                None => Some("no_record"),
+                Some(ts) => (now_unix.saturating_sub(ts) >= IDLE_SWEEP_TTL.as_secs())
+                    .then_some("idle_ttl"),
+            },
+            _ => None,
+        };
+        let Some(reason) = reason else { continue };
+        log::info!(
+            "sandbox idle destroyed (docker) container={container} cache_id=- reason={reason}"
+        );
+        crate::env::docker::remove_container_with(program, &container);
+        store.forget(&container);
     }
 }
 
@@ -2435,6 +2658,228 @@ mod tests {
         set_pinned(id, false);
         evict_idle_docker(&mut map, Instant::now());
         assert!(!map.contains_key(id), "unpin 后应恢复正常淘汰");
+    }
+
+    // --- 空闲清扫：三条保留规则 + 枚举遗留容器 ---
+
+    fn sweep_test_store(dir: &std::path::Path) -> crate::env::sandbox_last_used::LastUsedStore {
+        crate::env::sandbox_last_used::LastUsedStore::at_path(dir.join("sandbox-last-used.json"))
+    }
+
+    #[cfg(unix)]
+    fn fake_docker_program(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("docker");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn sweep_map(
+        cache_id: &str,
+        container: &str,
+    ) -> HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)> {
+        let mut map = HashMap::new();
+        map.insert(
+            cache_id.to_string(),
+            (
+                Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container)),
+                Instant::now(),
+            ),
+        );
+        map
+    }
+
+    /// 规则 1：有回合在跑 → 即使超过 60 分钟也不销毁（硬要求）。
+    #[test]
+    fn idle_sweep_keeps_container_with_running_turn() {
+        let conv = "conv-sweep-running-turn";
+        let cache_id = "u:sweep-running-turn";
+        let container = "pointer-sbx-sweep-running-turn";
+        let dir = tempfile::tempdir().unwrap();
+        let store = sweep_test_store(dir.path());
+        remember_binding(conv, cache_id);
+        store.touch_at(
+            container,
+            crate::env::sandbox_last_used::now_unix().saturating_sub(7200),
+        );
+
+        let map = sweep_map(cache_id, container);
+        let _turn = crate::run_activity::TurnGuard::enter(conv);
+        assert!(
+            idle_destroy_plans(&map, &store, Instant::now()).is_empty(),
+            "有回合在跑时绝对不能销毁容器"
+        );
+    }
+
+    /// 规则 2：有活着的终端标签 → 不销毁；关掉终端后恢复正常判定。
+    #[cfg(unix)]
+    #[test]
+    fn idle_sweep_keeps_container_with_live_console() {
+        let root = tempfile::tempdir().unwrap();
+        let conv = "conv-sweep-live-console";
+        let cache_id = "u:sweep-live-console";
+        let container = "pointer-sbx-sweep-live-console";
+        let dir = tempfile::tempdir().unwrap();
+        let store = sweep_test_store(dir.path());
+        remember_binding(conv, cache_id);
+        store.touch_at(
+            container,
+            crate::env::sandbox_last_used::now_unix().saturating_sub(7200),
+        );
+
+        let manager = crate::console_session::ConsoleSessionManager::default();
+        let env: Arc<dyn Environment> = Arc::new(crate::env::LocalEnv::new(root.path().to_path_buf()));
+        let info = manager
+            .open_session(
+                env,
+                root.path().to_str().unwrap(),
+                conv,
+                "sweep-user",
+                None,
+                80,
+                24,
+            )
+            .expect("open console session");
+        assert!(
+            crate::console_session::conversation_has_live_console(conv),
+            "开着的终端要能被清扫看到"
+        );
+
+        let map = sweep_map(cache_id, container);
+        assert!(
+            idle_destroy_plans(&map, &store, Instant::now()).is_empty(),
+            "终端还开着时不能销毁容器"
+        );
+
+        assert!(manager.close(&info.id));
+        assert!(!crate::console_session::conversation_has_live_console(conv));
+    }
+
+    /// 规则 3：没回合、没终端、超 60 分钟 → 销毁，且落盘条目被删。
+    #[cfg(unix)]
+    #[test]
+    fn idle_sweep_destroys_expired_container_and_forgets_record() {
+        let conv = "conv-sweep-expired";
+        let cache_id = "u:sweep-expired";
+        let container = "pointer-sbx-sweep-expired";
+        let dir = tempfile::tempdir().unwrap();
+        let store = sweep_test_store(dir.path());
+        let calls = dir.path().join("calls");
+        let program = fake_docker_program(
+            dir.path(),
+            &format!("echo \"$@\" >> '{}'", calls.display()),
+        );
+        remember_binding(conv, cache_id);
+        store.touch_at(
+            container,
+            crate::env::sandbox_last_used::now_unix().saturating_sub(7200),
+        );
+
+        let mut map = sweep_map(cache_id, container);
+        let plans = idle_destroy_plans(&map, &store, Instant::now());
+        let taken = take_planned(&mut map, plans);
+        assert_eq!(taken.len(), 1, "超 60 分钟的空闲容器要销毁");
+        assert!(!map.contains_key(cache_id), "销毁前先从缓存摘掉");
+        destroy_planned(program.to_str().unwrap(), taken, &store);
+
+        assert_eq!(
+            store.last_used(container),
+            None,
+            "销毁后必须删掉落盘时间戳"
+        );
+        let logged = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            logged.contains(&format!("rm -f {container}")),
+            "销毁要走 docker rm -f: {logged}"
+        );
+    }
+
+    /// 规则 3 的反面：60 分钟内用过 → 不销毁。
+    #[test]
+    fn idle_sweep_keeps_recently_used_container() {
+        let conv = "conv-sweep-recent";
+        let cache_id = "u:sweep-recent";
+        let container = "pointer-sbx-sweep-recent";
+        let dir = tempfile::tempdir().unwrap();
+        let store = sweep_test_store(dir.path());
+        remember_binding(conv, cache_id);
+        store.touch_at(
+            container,
+            crate::env::sandbox_last_used::now_unix().saturating_sub(60),
+        );
+
+        let map = sweep_map(cache_id, container);
+        assert!(
+            idle_destroy_plans(&map, &store, Instant::now()).is_empty(),
+            "刚用过一分钟的容器不该被清扫"
+        );
+    }
+
+    /// 重启后内存时间戳是「刚刚」，落盘时间戳才是事实来源。
+    #[test]
+    fn idle_sweep_uses_persisted_timestamp_after_restart() {
+        let conv = "conv-sweep-after-restart";
+        let cache_id = "u:sweep-after-restart";
+        let container = "pointer-sbx-sweep-after-restart";
+        let dir = tempfile::tempdir().unwrap();
+        let store = sweep_test_store(dir.path());
+        remember_binding(conv, cache_id);
+        store.touch_at(
+            container,
+            crate::env::sandbox_last_used::now_unix().saturating_sub(7200),
+        );
+
+        // 内存里是 `Instant::now()`（收养 / 重启后的样子）。
+        let map = sweep_map(cache_id, container);
+        let plans = idle_destroy_plans(&map, &store, Instant::now());
+        assert_eq!(
+            plans.len(),
+            1,
+            "重启后要按落盘时间戳判，不能因为内存里「刚刚」就永远保留"
+        );
+    }
+
+    /// 枚举阶段：json 无记录 / json 过期 / exited 三种都删，json 新鲜的不删。
+    #[cfg(unix)]
+    #[test]
+    fn idle_sweep_removes_untracked_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = sweep_test_store(dir.path());
+        let calls = dir.path().join("calls");
+        let body = format!(
+            "echo \"$@\" >> '{log}'\n\
+             if [ \"$1\" = ps ]; then printf \
+             'pointer-sbx-u-exited\\texited\\npointer-sbx-u-created\\tcreated\\n\
+             pointer-sbx-u-norecord\\trunning\\npointer-sbx-u-stale\\trunning\\n\
+             pointer-sbx-u-fresh\\trunning\\n'; fi",
+            log = calls.display()
+        );
+        let program = fake_docker_program(dir.path(), &body);
+        let now = crate::env::sandbox_last_used::now_unix();
+        store.touch_at("pointer-sbx-u-stale", now.saturating_sub(7200));
+        store.touch_at("pointer-sbx-u-fresh", now.saturating_sub(60));
+
+        sweep_untracked_containers(program.to_str().unwrap(), &store);
+
+        let logged = std::fs::read_to_string(&calls).unwrap_or_default();
+        for removed in [
+            "pointer-sbx-u-exited",
+            "pointer-sbx-u-created",
+            "pointer-sbx-u-norecord",
+            "pointer-sbx-u-stale",
+        ] {
+            assert!(
+                logged.contains(&format!("rm -f {removed}")),
+                "{removed} 应被删: {logged}"
+            );
+        }
+        assert!(
+            !logged.contains("rm -f pointer-sbx-u-fresh"),
+            "60 分钟内用过的遗留容器不该删: {logged}"
+        );
+        assert_eq!(store.last_used("pointer-sbx-u-stale"), None);
+        assert!(store.last_used("pointer-sbx-u-fresh").is_some());
     }
 
     #[test]

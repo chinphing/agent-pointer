@@ -6,7 +6,7 @@
 //!
 //! 挂载用 `-v host:guest`；会话路径保持 guest 视角。envd 只绑 `127.0.0.1`。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(unix)]
@@ -311,9 +311,123 @@ const DOCKER_CREATE_CLEANUP_GRACE: Duration = Duration::from_secs(3);
 /// 探不通立刻失败，不让用户白等 30 秒。
 const DOCKER_ENGINE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// 存活探测（`docker inspect .State.Running`）的结果缓存窗口。
+///
+/// 取环境的路径每次都会探一次活；缓存把「刚刚探过」的答案复用 5 秒，代价是
+/// 最多晚 5 秒发现容器已死。只缓存「在跑」。
+const DOCKER_ALIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+
 /// 执行一条容器生命周期类 docker 命令，超过 [`DOCKER_LIFECYCLE_TIMEOUT`] 即杀进程并报错。
 fn docker_lifecycle(args: &[&str]) -> Result<std::process::Output> {
     run_docker_cmd("docker", args, DOCKER_LIFECYCLE_TIMEOUT)
+}
+
+/// 存活探测的缓存：容器名 → 上次探到「在跑」的时刻。
+fn alive_probes() -> &'static std::sync::Mutex<HashMap<String, Instant>> {
+    static PROBES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Instant>>> =
+        std::sync::OnceLock::new();
+    PROBES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// 容器没了（`rm` / 半成品清理）就把缓存丢掉，别让下一次探测读到旧答案。
+fn forget_container_alive(container: &str) {
+    if let Ok(mut probes) = alive_probes().lock() {
+        probes.remove(container);
+    }
+}
+
+/// `docker inspect -f '{{.State.Running}}'`（`program` 只为测试替身留口）。
+fn container_running_with_program(program: &str, name: &str) -> bool {
+    let out = run_docker_cmd(
+        program,
+        &["inspect", "-f", "{{.State.Running}}", name],
+        DOCKER_LIFECYCLE_TIMEOUT,
+    );
+    matches!(out, Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
+/// 带 [`DOCKER_ALIVE_CACHE_TTL`] 缓存的存活探测；`program` 只为测试替身留口。
+fn container_running_cached_with(program: &str, name: &str) -> bool {
+    let now = Instant::now();
+    if let Ok(probes) = alive_probes().lock() {
+        if let Some(probed_at) = probes.get(name) {
+            if now.saturating_duration_since(*probed_at) < DOCKER_ALIVE_CACHE_TTL {
+                return true;
+            }
+        }
+    }
+    let running = container_running_with_program(program, name);
+    if let Ok(mut probes) = alive_probes().lock() {
+        if running {
+            probes.insert(name.to_string(), now);
+        } else {
+            probes.remove(name);
+        }
+    }
+    running
+}
+
+/// `docker rm -f`：失败只告警，不阻塞调用方（销毁路径不该把调用链拖挂）。
+///
+/// `program` 只为测试替身留口（生产恒为 `"docker"`）。
+pub(crate) fn remove_container_with(program: &str, container: &str) {
+    if let Err(error) = run_docker_cmd(
+        program,
+        &["rm", "-f", container],
+        DOCKER_LIFECYCLE_TIMEOUT,
+    ) {
+        log::warn!("docker: 删除容器 {container} 失败：{error:#}");
+    }
+    forget_container_alive(container);
+}
+
+/// 列出所有沙箱容器（名字 + `.State`，小写）。
+///
+/// `docker ps -a --filter name=pointer-sbx-` 是子串匹配，和启动清理同一口径。
+/// 查询失败返回空表（只告警）：清扫失败不能反过来把进程拖垮。
+pub(crate) fn list_sandbox_containers(program: &str) -> Vec<(String, String)> {
+    let out = run_docker_cmd(
+        program,
+        &[
+            "ps",
+            "-a",
+            "--filter",
+            "name=pointer-sbx-",
+            "--format",
+            "{{.Names}}\t{{.State}}",
+        ],
+        DOCKER_LIFECYCLE_TIMEOUT,
+    );
+    let out = match out {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            log::warn!(
+                "docker: 列出沙箱容器失败（退出码 {:?}）：{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            return Vec::new();
+        }
+        Err(error) => {
+            log::warn!("docker: 列出沙箱容器失败：{error:#}");
+            return Vec::new();
+        }
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() {
+                return None;
+            }
+            // 老版本 docker 不认 `\t` 时整行只有名字，状态留空（清扫会跳过它）。
+            let (name, state) = line.split_once('\t').unwrap_or((line, ""));
+            Some((
+                name.trim().to_string(),
+                state.trim().to_ascii_lowercase(),
+            ))
+        })
+        .collect()
 }
 
 fn as_arg_refs(args: &[String]) -> Vec<&str> {
@@ -974,14 +1088,14 @@ impl std::fmt::Debug for DockerControl {
 
 impl SandboxControl for DockerControl {
     fn destroy(&self) -> Result<()> {
-        let _ = docker_lifecycle(&["rm", "-f", self.container.as_str()]);
+        remove_container_with("docker", &self.container);
         Ok(())
     }
 
     /// 容器还在跑才算活：被 `docker stop` / OOM 杀掉后 `inspect` 仍能查到记录，
     /// 只查存在性会把死容器当成可用环境。
     fn is_alive(&self) -> bool {
-        DockerEnv::container_running(&self.container)
+        DockerEnv::container_running_cached(&self.container)
     }
 
     fn desktop_endpoint(&self) -> Option<DesktopEndpoint> {
@@ -1354,8 +1468,22 @@ impl DockerEnv {
         if let Some(running) = fake_running_override(name) {
             return running;
         }
-        let out = docker_lifecycle(&["inspect", "-f", "{{.State.Running}}", name]);
-        matches!(out, Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+        container_running_with_program("docker", name)
+    }
+
+    /// 带 5 秒缓存的存活探测：`env_for_conversation` / `env_for_user` 每次取环境都会
+    /// 问一次（约 30ms 一条 `docker inspect`），提示词构建、工具分派都走这条路。
+    /// docker daemon 卡死时那条命令会一直阻塞到超时（30s），缓存把重复探测压成一次。
+    ///
+    /// 只缓存「在跑」：死容器必须立刻判死（否则会继续把命令打过去）；代价是最多晚
+    /// 5 秒发现容器已死。
+    fn container_running_cached(name: &str) -> bool {
+        #[cfg(test)]
+        if let Some(running) = fake_running_override(name) {
+            // 测试替身不进缓存：否则同一个容器名的用例会互相污染。
+            return running;
+        }
+        container_running_cached_with("docker", name)
     }
 
     fn container_running_within(name: &str, budget: &CreateBudget) -> Result<bool> {
@@ -2305,6 +2433,68 @@ mod tests {
             !log.lines().any(|line| line.contains("pointer-sbx-running")),
             "running 的容器不能删（服务端重启要复用），实际：{log}"
         );
+    }
+
+    /// 存活探测有 5 秒缓存：同一容器连续两次只打一次 `docker inspect`。
+    ///
+    /// 取环境（提示词构建 / 工具分派）每次都会探一次活；没有缓存时 docker daemon
+    /// 卡死会把每一次调用都拖到 30s 超时。
+    #[test]
+    #[cfg(unix)]
+    fn alive_probe_is_cached_for_five_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let docker = fake_docker_script(
+            dir.path(),
+            &format!(
+                "echo \"$@\" >> '{calls}'\nprintf 'true\\n'",
+                calls = calls.display()
+            ),
+        );
+        let container = "pointer-sbx-alive-cache-unit";
+        forget_container_alive(container);
+        let program = docker.to_str().unwrap();
+
+        assert!(container_running_cached_with(program, container));
+        assert!(container_running_cached_with(program, container));
+
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert_eq!(
+            log.lines().filter(|line| line.contains("inspect")).count(),
+            1,
+            "5 秒内第二次探测应命中缓存，实际：{log}"
+        );
+        assert_eq!(DOCKER_ALIVE_CACHE_TTL, Duration::from_secs(5));
+        forget_container_alive(container);
+    }
+
+    /// 死容器不进缓存：判死必须立刻生效，否则命令会继续打向已停止的容器。
+    #[test]
+    #[cfg(unix)]
+    fn dead_container_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let docker = fake_docker_script(
+            dir.path(),
+            &format!(
+                "echo \"$@\" >> '{calls}'\nprintf 'false\\n'",
+                calls = calls.display()
+            ),
+        );
+        let container = "pointer-sbx-dead-cache-unit";
+        forget_container_alive(container);
+        let program = docker.to_str().unwrap();
+
+        assert!(!container_running_cached_with(program, container));
+        assert!(!container_running_cached_with(program, container));
+
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert_eq!(
+            log.lines().filter(|line| line.contains("inspect")).count(),
+            2,
+            "死容器不能进缓存，实际：{log}"
+        );
+        forget_container_alive(container);
     }
 
     /// 探活上限就是 3 秒：用户口径是「引擎假活 3 秒内报错」，不能悄悄放宽。

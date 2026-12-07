@@ -32,6 +32,7 @@ pub mod process;
 pub mod provider;
 pub mod remote;
 pub mod sandbox_registry;
+pub(crate) mod sandbox_last_used;
 pub mod session;
 pub mod session_env;
 pub mod session_snapshot;

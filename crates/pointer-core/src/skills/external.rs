@@ -87,88 +87,43 @@ pub fn ensure_pointer_skills_dir(env: &dyn crate::env::Environment) -> Result<Pa
 /// 桌面壳启动：在真实家目录下建技能三桶。
 ///
 /// ```text
-/// macOS / Linux                      Windows
-/// {pointer_home}/skills/             {pointer_home}/skills/
+/// {pointer_home}/skills/
 /// ├── user/                          实体目录（个人技能库）
-/// ├── system -> {app_data}/skills    实体目录（复制随包系统技能）
-/// └── org    -> {app_data}/org-skills 实体目录（复制企业技能缓存）
+/// ├── system -> {app_data}/skills    整目录链接（随包系统技能）
+/// └── org    -> {app_data}/org-skills 整目录链接（企业技能缓存）
 /// ```
 ///
 /// 与 web local / 容器的路径字符串一致，只是 `{home}` 各自解析。
 ///
+/// 三端同一形态：Windows 上链接是**目录联接（junction）**，普通账号也能建，与
+/// macOS / Linux 的整目录软链等价（见 [`crate::skills::shared_link`]）。
+///
 /// 幂等：桶已就位时不重建；只在桌面壳启动调用一次——服务端入口仍走
 /// [`crate::user_data_paths::ensure_user_layout`]（它按用户档位选软链 / 挂载点）。
-///
-/// Windows 上三桶一律是**实体目录**（见 [`BucketKind`]）：`system` / `org` 复制
-/// 共享内容，不碰 junction / 符号链接。
+/// 建链失败（无权限 / 跨卷 / 目标不是本地绝对路径）按既有兜底降级：`system`
+/// 复制共享内容，`org` 留空目录，只打 warn。
 pub fn ensure_host_skill_buckets() -> Result<()> {
-    ensure_host_skill_buckets_with(host_bucket_kind())
-}
-
-/// 桌面三桶的建法。
-///
-/// Windows 走 [`BucketKind::RealDir`]：Win7 上没有「建 junction 失败返回错误」这条
-/// 路——`DeviceIoControl` 直接把进程 AV 掉（现场两次启动崩溃之一），而「复制共享
-/// 内容」本来就是既有兜底路径，让 Windows 直接用它。macOS / Linux 仍走整目录软链。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BucketKind {
-    /// 整目录软链；建不出来时降级实体目录（`system` 复制共享内容）。
-    Link,
-    /// 实体目录 + 复制共享内容，不建任何链接。
-    RealDir,
-}
-
-/// 桌面壳该用的桶形态。
-fn host_bucket_kind() -> BucketKind {
-    if cfg!(windows) {
-        BucketKind::RealDir
-    } else {
-        BucketKind::Link
-    }
-}
-
-/// [`ensure_host_skill_buckets`] 的可注入版本：桶形态显式传入，非 Windows 也能
-/// 验证「实体目录 + 复制共享内容」这条 Windows 路径。
-fn ensure_host_skill_buckets_with(kind: BucketKind) -> Result<()> {
     let base = pointer_skills_dir()?;
     let io = crate::env::process_io();
-    log::info!(
-        "desktop skills: ensuring buckets under {} ({kind:?})",
-        base.display()
-    );
+    log::info!("desktop skills: ensuring buckets under {}", base.display());
     io.create_dir_all(&base.join(USER_SKILLS_BUCKET))?;
     log::info!(
         "desktop skills: user bucket ready ({})",
         base.join(USER_SKILLS_BUCKET).display()
     );
-    // 实体目录模式下两个共享桶都得靠复制保持可见：发现链只认
-    // `skills/{user,org,system}`，org 桶留空等于企业技能全部消失。
-    let copy_org = kind == BucketKind::RealDir;
-    ensure_host_bucket(
-        &base.join("system"),
-        system_skills_dir(),
-        "system",
-        true,
-        kind,
-    )?;
-    ensure_host_bucket(
-        &base.join("org"),
-        org_skills_cache_dir(),
-        "org",
-        copy_org,
-        kind,
-    )?;
+    ensure_host_bucket_link(&base.join("system"), system_skills_dir(), "system", true)?;
+    ensure_host_bucket_link(&base.join("org"), org_skills_cache_dir(), "org", false)?;
     log::info!("desktop skills: buckets ready");
     Ok(())
 }
 
-/// 建一个共享桶：按 `kind` 选整目录链接还是实体目录（`copy_shared` 决定是否复制）。
-fn ensure_host_bucket(
+/// 桌面三桶的共享桶：先试整目录链接（Windows 是 junction，其它平台软链），失败
+/// 降级为实体目录（`copy_shared` 决定是否复制共享内容）。
+fn ensure_host_bucket_link(
     bucket: &Path,
     shared: Result<PathBuf>,
     label: &str,
     copy_shared: bool,
-    kind: BucketKind,
 ) -> Result<()> {
     let shared = shared?;
     // 现场排查用：Win7 上崩在桶这一段时，最后一条日志就是定位点。
@@ -177,25 +132,7 @@ fn ensure_host_bucket(
         bucket.display(),
         shared.display()
     );
-    let result = match kind {
-        BucketKind::Link => ensure_linked_bucket(bucket, &shared, label, copy_shared),
-        BucketKind::RealDir => ensure_real_bucket_dir(bucket, &shared, label, copy_shared),
-    };
-    match &result {
-        Ok(()) => log::info!("desktop skills: {label} bucket ready"),
-        Err(err) => log::warn!("desktop skills: {label} bucket failed ({err:#})"),
-    }
-    result
-}
-
-/// 链接模式（macOS / Linux，与改动前一致）：先试整目录软链，失败降级实体目录。
-fn ensure_linked_bucket(
-    bucket: &Path,
-    shared: &Path,
-    label: &str,
-    copy_shared: bool,
-) -> Result<()> {
-    match crate::skills::shared_link::ensure_shared_bucket_link(bucket, shared) {
+    let result = match crate::skills::shared_link::ensure_shared_bucket_link(bucket, &shared) {
         Ok(_) => Ok(()),
         Err(err) => {
             log::warn!(
@@ -204,41 +141,16 @@ fn ensure_linked_bucket(
             let io = crate::env::process_io();
             io.create_dir_all(bucket)?;
             if copy_shared {
-                copy_missing_skill_dirs(shared, bucket);
+                copy_missing_skill_dirs(&shared, bucket);
             }
             Ok(())
         }
+    };
+    match &result {
+        Ok(()) => log::info!("desktop skills: {label} bucket ready"),
+        Err(err) => log::warn!("desktop skills: {label} bucket failed ({err:#})"),
     }
-}
-
-/// 实体目录模式（Windows）：不建 junction / 符号链接，共享树里缺什么复制什么。
-fn ensure_real_bucket_dir(
-    bucket: &Path,
-    shared: &Path,
-    label: &str,
-    copy_shared: bool,
-) -> Result<()> {
-    let io = crate::env::process_io();
-    // 老安装（Win10/11 桌面）可能已经把桶建成了 junction：不主动拆——拆掉会动用户
-    // 看得见的桶内容，而链接在这些机器上工作正常。只维护真实目录。
-    if crate::skills::shared_link::is_bucket_link(bucket) {
-        log::info!(
-            "desktop skills: {label} bucket {} is an existing link; leaving it in place",
-            bucket.display()
-        );
-        return Ok(());
-    }
-    log::info!(
-        "desktop skills: creating real {label} bucket {}",
-        bucket.display()
-    );
-    io.create_dir_all(bucket)?;
-    if copy_shared {
-        log::info!("desktop skills: {label} bucket syncing shared content");
-        copy_missing_skill_dirs(shared, bucket);
-        log::info!("desktop skills: {label} bucket synced from shared tree");
-    }
-    Ok(())
+    result
 }
 
 /// 软链不可用时的兜底：把共享树里**缺的**技能目录复制进桶（已存在的名字不动）。
@@ -1766,30 +1678,20 @@ mod tests {
         assert!(found.iter().any(|s| s.id == "flat-skill"), "{found:?}");
     }
 
-    /// 共享桶形态：macOS / Linux 是整目录软链，Windows 桌面是实体目录（不建链接）。
+    /// 共享桶形态：三端一致——`system` / `org` 都是整目录链接（Windows 上是
+    /// junction，其它平台是软链），指向共享树。
     fn assert_shared_bucket_shape(base: &Path, shared_system: &Path, shared_org: &Path) {
-        if cfg!(windows) {
-            for name in ["system", "org"] {
-                let bucket = base.join(name);
-                assert!(bucket.is_dir(), "{name} 桶必须是实体目录");
-                assert!(
-                    !crate::skills::shared_link::is_bucket_link(&bucket),
-                    "{name} 桶不得是 junction / 软链"
-                );
-            }
-            return;
-        }
         assert!(
             crate::skills::shared_link::is_symlink_to(&base.join("system"), shared_system),
-            "system 桶必须软链到共享系统技能树"
+            "system 桶必须链接到共享系统技能树"
         );
         assert!(
             crate::skills::shared_link::is_symlink_to(&base.join("org"), shared_org),
-            "org 桶必须软链到企业技能缓存"
+            "org 桶必须链接到企业技能缓存"
         );
     }
 
-    /// 桌面三桶：`user` 实体目录，共享桶按平台选软链 / 实体目录；幂等。
+    /// 桌面三桶：`user` 实体目录，`system` / `org` 整目录链接；幂等。
     #[test]
     fn ensure_host_skill_buckets_builds_three_buckets_idempotently() {
         let _data = crate::test_support::isolate_app_data_dir();
@@ -1834,65 +1736,49 @@ mod tests {
         assert_shared_bucket_shape(&base, &shared_system, &shared_org);
     }
 
-    /// Windows 桌面路径（`BucketKind::RealDir`）：三桶都是实体目录，共享桶靠
-    /// 复制共享内容保持可见，不建任何链接；幂等且不覆盖桶里已有的技能目录。
+    /// 建链失败时的运行期兜底：降级成实体目录，共享内容按需复制，不覆盖已有技能目录。
     ///
-    /// 非 Windows 上也跑：形态是注入的，验证的是判定与复制逻辑。
+    /// 失败是真实注入的：共享树的父路径是个普通文件，`create_dir_all` 必然失败，
+    /// 链接建不出来。
     #[test]
-    fn real_dir_buckets_copy_shared_content_without_links() {
-        let _data = crate::test_support::isolate_app_data_dir();
+    fn bucket_link_failure_falls_back_to_real_directory() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let home = tmp.path().join("pointer-home");
-        let _home = crate::storage::TestPointerHome::set(home.clone());
-        let Some(base) = temp_pointer_skills_target(&home) else {
-            return;
-        };
+        let blocker = tmp.path().join("blocked");
+        std::fs::write(&blocker, "not a directory").expect("write blocker");
+        let shared = blocker.join("skills");
+        let bucket = tmp.path().join("bucket");
 
-        let shared_system = system_skills_dir().expect("system skills dir");
-        write_shared_skill(&shared_system, "bundled-demo");
-        let shared_org = org_skills_cache_dir().expect("org cache dir");
-        write_shared_skill(&shared_org, "org-demo");
+        ensure_host_bucket_link(&bucket, Ok(shared), "system", true).expect("fallback");
 
-        ensure_host_skill_buckets_with(BucketKind::RealDir).expect("buckets");
-
-        for name in [USER_SKILLS_BUCKET, "system", "org"] {
-            let bucket = base.join(name);
-            assert!(bucket.is_dir(), "{name} 桶必须是实体目录");
-            assert!(
-                !crate::skills::shared_link::is_bucket_link(&bucket),
-                "{name} 桶不得是 junction / 软链"
-            );
-        }
-        // 发现链只认桶目录：共享内容必须真的复制进来。
+        assert!(bucket.is_dir(), "兜底必须建出实体目录");
         assert!(
-            base.join("system").join("bundled-demo").join("SKILL.md").is_file(),
-            "system 桶必须复制共享系统技能"
+            !crate::skills::shared_link::is_bucket_link(&bucket),
+            "链接失败后不得留下 junction / 软链"
         );
-        assert!(
-            base.join("org").join("org-demo").join("SKILL.md").is_file(),
-            "org 桶必须复制企业技能缓存（留空等于企业技能消失）"
-        );
+    }
 
-        // 幂等：第二次不报错，也不覆盖桶里已有内容。
-        let local_copy = base.join("system").join("bundled-demo").join("SKILL.md");
-        std::fs::write(&local_copy, "local-edit").expect("edit copy");
-        ensure_host_skill_buckets_with(BucketKind::RealDir).expect("idempotent");
+    /// 兜底复制只补缺：共享树里缺的复制进来，桶里已有的技能目录不动。
+    #[test]
+    fn copy_missing_skill_dirs_copies_missing_and_keeps_existing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let shared = tmp.path().join("shared");
+        let bucket = tmp.path().join("bucket");
+        write_shared_skill(&shared, "fresh");
+        write_shared_skill(&shared, "kept");
+        std::fs::create_dir_all(bucket.join("kept")).expect("mkdir kept");
+        std::fs::write(bucket.join("kept").join("SKILL.md"), "local-edit").expect("write kept");
+
+        copy_missing_skill_dirs(&shared, &bucket);
+
+        assert!(
+            bucket.join("fresh").join("SKILL.md").is_file(),
+            "缺失的技能目录必须被复制进桶"
+        );
         assert_eq!(
-            std::fs::read_to_string(&local_copy).expect("read copy"),
+            std::fs::read_to_string(bucket.join("kept").join("SKILL.md")).expect("read kept"),
             "local-edit",
             "已存在的技能目录不得被覆盖"
         );
-        assert!(!crate::skills::shared_link::is_bucket_link(&base.join("system")));
-    }
-
-    /// 平台判定：Windows 走实体目录，其它平台保持软链。
-    #[test]
-    fn host_bucket_kind_follows_platform() {
-        if cfg!(windows) {
-            assert_eq!(host_bucket_kind(), BucketKind::RealDir);
-        } else {
-            assert_eq!(host_bucket_kind(), BucketKind::Link);
-        }
     }
 
     fn write_shared_skill(shared: &Path, id: &str) {

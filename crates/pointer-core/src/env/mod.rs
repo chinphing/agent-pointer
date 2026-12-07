@@ -200,8 +200,8 @@ impl Capabilities {
     }
 }
 
-/// 一次 exec 的可选参数。`Default` = 继承宿主 cwd / env，无 stdin，无超时。
-#[derive(Debug, Clone, Default)]
+/// 一次 exec 的可选参数。`Default` = 继承宿主 cwd / env，无 stdin，无超时，可自愈重试。
+#[derive(Debug, Clone)]
 pub struct ExecOptions {
     pub cwd: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
@@ -214,6 +214,27 @@ pub struct ExecOptions {
     /// Cooperative cancel for blocking exec (`LocalEnv` wait loops; envd 仅在启动前检查）。
     /// When set and true, the child is killed and `timed_out`/`cancelled` semantics apply.
     pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// 数据面自愈可否重试这次调用（默认 `true`）。
+    ///
+    /// `false` = 连「请求根本没送达」也不重试。给**桌面写操作**用：连接级失败本来
+    /// 没执行过，重放没有副作用问题；但重建后桌面是**新的**，把点击重放到空白桌面
+    /// 等于对着空气乱点——用户看到的是「点了没反应」，比报错更难查。
+    pub retryable: bool,
+}
+
+impl Default for ExecOptions {
+    fn default() -> Self {
+        Self {
+            cwd: None,
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            stdin: None,
+            timeout: None,
+            max_output_bytes: None,
+            cancel_flag: None,
+            retryable: true,
+        }
+    }
 }
 
 impl ExecOptions {
@@ -256,6 +277,12 @@ impl ExecOptions {
         flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         self.cancel_flag = Some(flag);
+        self
+    }
+
+    /// 关掉数据面自愈重试（桌面写操作用；见 [`ExecOptions::retryable`]）。
+    pub fn without_retry(mut self) -> Self {
+        self.retryable = false;
         self
     }
 }
@@ -449,7 +476,8 @@ pub trait Environment: Send + Sync {
     /// **执行路径**用的存活检查：容器还在跑 **且** 数据面（envd）探活成功。
     ///
     /// 比 [`Environment::is_alive_cheap`] 贵（最多 3 次探测 / 1s·3s·10s / 单次 3s），
-    /// 只在**已经出现连接级失败**后由自愈逻辑调用，**不在执行前调用**。
+    /// 只在**已经出现连接级失败**后由数据面出口（`self_heal::with_self_heal`）
+    /// 调用，**不在执行前调用**。
     /// 默认等同便宜检查：没有独立数据面的后端（local）没得再探。
     fn is_alive_for_execution(&self) -> bool {
         self.is_alive_cheap()

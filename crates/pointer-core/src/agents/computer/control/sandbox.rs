@@ -75,11 +75,18 @@ impl SandboxControl {
     }
 
     /// 跑一条容器内命令，非零退出码转成错误（带上 stderr）。
-    fn run(&self, argv: &[&str]) -> Result<Vec<u8>> {
+    ///
+    /// `retryable` 决定数据面自愈能不能在「请求没送达」时重放这次调用。桌面**写**
+    /// 操作必须传 `false`：连接级失败本来没执行过，重放没有副作用问题；但重建后
+    /// 桌面是**新的**，把点击重放到空白桌面等于对着空气乱点——用户看到的是「点了
+    /// 没反应」，比直接报错更难查。读操作（截图 / 取几何 / 取焦点窗口）照常可重试。
+    fn run_with(&self, argv: &[&str], retryable: bool) -> Result<Vec<u8>> {
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-        let out = self
-            .env
-            .exec(&argv, ExecOptions::new().with_timeout(DESKTOP_OP_TIMEOUT))?;
+        let mut opts = ExecOptions::new().with_timeout(DESKTOP_OP_TIMEOUT);
+        if !retryable {
+            opts = opts.without_retry();
+        }
+        let out = self.env.exec(&argv, opts)?;
         if out.timed_out {
             bail!(
                 "容器内命令超时（{:?}，多半是后台进程握着管道或 X 无响应）：{}",
@@ -97,8 +104,18 @@ impl SandboxControl {
         Ok(out.stdout)
     }
 
-    fn run_ok(&self, argv: &[&str]) -> Result<()> {
-        self.run(argv).map(|_| ())
+    /// 读操作：允许自愈重试。
+    fn run(&self, argv: &[&str]) -> Result<Vec<u8>> {
+        self.run_with(argv, true)
+    }
+
+    /// 写操作：禁止自愈重试（重建后桌面是新的）。
+    fn run_write(&self, argv: &[&str]) -> Result<Vec<u8>> {
+        self.run_with(argv, false)
+    }
+
+    fn run_ok_write(&self, argv: &[&str]) -> Result<()> {
+        self.run_write(argv).map(|_| ())
     }
 
     /// 确保有一个**客户端窗口**持有键盘焦点；没有就报错，不替调用方挑窗口。
@@ -176,7 +193,7 @@ impl SandboxControl {
 
 impl ComputerControl for SandboxControl {
     fn move_to(&self, x: i32, y: i32) -> Result<()> {
-        self.run_ok(&["xdotool", "mousemove", &x.to_string(), &y.to_string()])
+        self.run_ok_write(&["xdotool", "mousemove", &x.to_string(), &y.to_string()])
     }
 
     fn click(
@@ -192,7 +209,7 @@ impl ComputerControl for SandboxControl {
         if let (Some(x), Some(y)) = (x, y) {
             self.move_to(x, y)?;
         }
-        self.run_ok(&[
+        self.run_ok_write(&[
             "xdotool",
             "click",
             "--repeat",
@@ -202,20 +219,20 @@ impl ComputerControl for SandboxControl {
     }
 
     fn mouse_down(&self, button: MouseButton) -> Result<()> {
-        self.run_ok(&["xdotool", "mousedown", Self::button_number(button)])
+        self.run_ok_write(&["xdotool", "mousedown", Self::button_number(button)])
     }
 
     fn mouse_up(&self, button: MouseButton) -> Result<()> {
-        self.run_ok(&["xdotool", "mouseup", Self::button_number(button)])
+        self.run_ok_write(&["xdotool", "mouseup", Self::button_number(button)])
     }
 
     fn release_stranded_input(&self) -> Result<()> {
         // 释放所有鼠标键 + 常见修饰键。失败不致命（可能本来就没按住）。
-        let _ = self.run_ok(&["xdotool", "mouseup", "1"]);
-        let _ = self.run_ok(&["xdotool", "mouseup", "2"]);
-        let _ = self.run_ok(&["xdotool", "mouseup", "3"]);
+        let _ = self.run_ok_write(&["xdotool", "mouseup", "1"]);
+        let _ = self.run_ok_write(&["xdotool", "mouseup", "2"]);
+        let _ = self.run_ok_write(&["xdotool", "mouseup", "3"]);
         for key in ["ctrl", "alt", "shift", "super"] {
-            let _ = self.run_ok(&["xdotool", "keyup", key]);
+            let _ = self.run_ok_write(&["xdotool", "keyup", key]);
         }
         Ok(())
     }
@@ -239,11 +256,11 @@ impl ComputerControl for SandboxControl {
         // X11 滚轮：4/5 上下，6/7 左右。每格一次 click。
         for _ in 0..dy.unsigned_abs() {
             let button = if dy > 0 { "4" } else { "5" };
-            self.run_ok(&["xdotool", "click", button])?;
+            self.run_ok_write(&["xdotool", "click", button])?;
         }
         for _ in 0..dx.unsigned_abs() {
             let button = if dx > 0 { "7" } else { "6" };
-            self.run_ok(&["xdotool", "click", button])?;
+            self.run_ok_write(&["xdotool", "click", button])?;
         }
         Ok(())
     }
@@ -256,7 +273,7 @@ impl ComputerControl for SandboxControl {
         if !text.is_ascii() {
             let previous = self.get_clipboard_text().ok().flatten();
             self.set_clipboard_text(text)?;
-            self.run_ok(&["xdotool", "key", "--clearmodifiers", "ctrl+v"])?;
+            self.run_ok_write(&["xdotool", "key", "--clearmodifiers", "ctrl+v"])?;
             if let Some(prev) = previous {
                 // 给目标应用一点时间读完剪贴板，否则粘出来的是恢复后的旧内容。
                 std::thread::sleep(std::time::Duration::from_millis(80));
@@ -265,7 +282,7 @@ impl ComputerControl for SandboxControl {
             return Ok(());
         }
         // `--clearmodifiers` 防止上一个动作残留的修饰键污染输入。
-        self.run_ok(&[
+        self.run_ok_write(&[
             "xdotool",
             "type",
             "--clearmodifiers",
@@ -279,19 +296,19 @@ impl ComputerControl for SandboxControl {
     fn press(&self, key: &str) -> Result<()> {
         self.ensure_focus()?;
         let keysym = Self::keysym(key)?;
-        self.run_ok(&["xdotool", "key", "--clearmodifiers", &keysym])
+        self.run_ok_write(&["xdotool", "key", "--clearmodifiers", &keysym])
     }
 
     fn key_down(&self, key: &str) -> Result<()> {
         self.ensure_focus()?;
         let keysym = Self::keysym(key)?;
-        self.run_ok(&["xdotool", "keydown", &keysym])
+        self.run_ok_write(&["xdotool", "keydown", &keysym])
     }
 
     fn key_up(&self, key: &str) -> Result<()> {
         self.ensure_focus()?;
         let keysym = Self::keysym(key)?;
-        self.run_ok(&["xdotool", "keyup", &keysym])
+        self.run_ok_write(&["xdotool", "keyup", &keysym])
     }
 
     fn hotkey(&self, keys: &[String]) -> Result<()> {
@@ -304,7 +321,7 @@ impl ComputerControl for SandboxControl {
             combo.push(Self::keysym(key)?);
         }
         let joined = combo.join("+");
-        self.run_ok(&["xdotool", "key", "--clearmodifiers", &joined])
+        self.run_ok_write(&["xdotool", "key", "--clearmodifiers", &joined])
     }
 
     fn wait(&self, ms: u64) -> Result<()> {

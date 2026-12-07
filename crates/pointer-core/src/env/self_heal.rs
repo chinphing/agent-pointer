@@ -1,5 +1,10 @@
 //! 沙箱自愈：连接级失败后的「探测 → 重试 / 重建重试」。
 //!
+//! **唯一实现处。** 探测阶梯、失败分类、恢复编排都只在这里；调用它的只有数据面
+//! 出口（[`super::envd_backed::EnvdBackedEnv`]）。工具层不再各自包一层重试——
+//! 所有沙箱操作最终都经过 `exec` / `spawn` / `fs.*`，在那一处包一次就覆盖全部
+//! 工具（terminal / file_* / git / computer / media 读取……）。
+//!
 //! 三条路径的代价必须分开，别让调用方猜：
 //!
 //! 1. **执行前**只做便宜检查（[`super::Environment::is_alive_cheap`]）：一次
@@ -10,12 +15,14 @@
 //!    多等二十几秒。
 //!
 //! 恢复只重试**一次**：探测本身已有 3 次阶梯，再叠 3 次重试就变成 6 次，用户
-//! 等的是同一个结果却多付一倍时间。
+//! 等的是同一个结果却多付一倍时间。重建后的那次重试也不再自愈（[`is_retry_attempt`]），
+//! 否则「重建 → 又失败 → 又探测 → 又重建」可以无限嵌套。
 //!
-//! 重试的安全边界：只有**一个字节输出都没收到**才重试。命令跑了一半再重试会
+//! 重试的安全边界：只有**请求根本没送达**才重试。已经发出请求的失败（reset /
+//! 超时 / broken pipe / HTTP 非 2xx）一律不重试——命令可能已经执行过，重放会
 //! 重复副作用（建单、上传、`rm`），比失败更糟。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +39,22 @@ pub(crate) const PROBE_DELAYS: [Duration; 3] = [
     Duration::from_secs(3),
     Duration::from_secs(10),
 ];
+
+/// 单测里的等待阶梯：探测的**结构**要测，真等 14 秒没有意义。
+#[cfg(test)]
+const PROBE_DELAYS_IN_TESTS: [Duration; 3] = [Duration::ZERO; 3];
+
+/// 实际使用的等待阶梯（单测零等待）。
+fn probe_delays() -> &'static [Duration] {
+    #[cfg(test)]
+    {
+        &PROBE_DELAYS_IN_TESTS
+    }
+    #[cfg(not(test))]
+    {
+        &PROBE_DELAYS
+    }
+}
 
 /// 单次探测超时（连接 + 响应）。
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -137,7 +160,7 @@ pub(crate) fn probe_health_with_retry(envd_url: &str) -> ProbeReport {
     let url = envd_url.trim_end_matches('/').to_string();
     let mut attempt_no: u32 = 0;
     let report = probe_with_retry(
-        &PROBE_DELAYS,
+        probe_delays(),
         || {
             attempt_no += 1;
             let result = probe_health_once(&url);
@@ -197,159 +220,169 @@ fn classify_probe_error(error: &reqwest::Error) -> ProbeFailure {
     ProbeFailure::Other(format!("{error}"))
 }
 
-/// 连接级失败标记（已小写化后匹配）。
+/// 「请求根本没送达」的标记（已小写化后匹配）。
 ///
-/// 只收「连不上 / 连断 / 超时」这类按定义可重试的文案；`envd exec: 30s 内没收到
-/// start 事件` 这类**已经发出请求**的失败不在此列——重试可能重复副作用。
-const CONNECTION_FAILURE_MARKERS: &[&str] = &[
-    "error sending request",
-    "connection refused",
-    "connection reset",
-    "connection timed out",
+/// 只有连接**没建立**才算：这时 envd 一个字节都没收到，重放没有副作用。
+const NOT_SENT_MARKERS: &[&str] = &[
+    "error trying to connect",
     "tcp connect error",
-    "broken pipe",
+    "connection refused",
     "连接被拒",
-    "连接超时",
-    "连接重置",
 ];
 
-/// 这条执行错误是不是「连接级失败」（值得探测 + 重试）。
+/// 「请求可能已经送达」的标记：一律**不**重试。
+///
+/// `connection reset` / `timed out` / `broken pipe` 都说明连接已经建立过、请求
+/// 可能已经执行——重试可能把同一个 `rm` / 上传 / 建单做第二遍。
+const SENT_OR_UNKNOWN_MARKERS: &[&str] = &[
+    "connection reset",
+    "connection aborted",
+    "broken pipe",
+    "timed out",
+    "timeout",
+    "连接重置",
+    "连接中断",
+    "连接超时",
+];
+
+/// 「请求根本没送达」的错误标记。
+///
+/// 渲染文本与普通错误**完全一致**（`{e}` 与 `{e:#}` 都只印 message），所以工具
+/// 结果里看到的文案不变；它只是给 [`is_connection_level_failure`] 一个结构化依据。
+///
+/// 为什么需要它：`reqwest::Error` 的 Display 不含 source——连接被拒和中途重置
+/// 都只印 `error sending request for url (...)`。只靠文本会把「请求已经发出去、
+/// 连接被重置」误判成可重试，那才是真的会重复副作用。
+#[derive(Debug)]
+pub(crate) struct NotSent {
+    message: String,
+}
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NotSent {}
+
+/// 数据面请求失败的统一构造：文本与原实现一致，但「没送达」时带上结构化标记。
+///
+/// `prefix` 是原来的错误前缀（`envd exec request failed` 等），`error` 是
+/// `reqwest::Error`。连接**没建立**（且不是超时）才标 [`NotSent`]。
+pub(crate) fn transport_error(prefix: &str, error: reqwest::Error) -> anyhow::Error {
+    let message = format!("{prefix}: {error}");
+    if error.is_connect() && !error.is_timeout() {
+        return anyhow::Error::new(NotSent { message });
+    }
+    anyhow::anyhow!("{message}")
+}
+
+/// 这条执行错误是不是「连接级失败」（请求没送达，值得探测 + 重试）。
+///
+/// 判定顺序是有意的：先看结构化标记，再排除「已经发出」的形态，最后才按文本兜底。
 pub(crate) fn is_connection_level_failure(err: &anyhow::Error) -> bool {
+    // 1. 数据面自己标的「没送达」（见 [`NotSent`]）。
+    if err.chain().any(|cause| cause.is::<NotSent>()) {
+        return true;
+    }
+    // 2. 原始 `reqwest::Error` 还在链上（`EnvdFs` 的 `with_context` 会保留 source）：
+    //    连接失败且不是超时才算没送达。
+    if let Some(error) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+    {
+        return error.is_connect() && !error.is_timeout();
+    }
+    // 3. 文本兜底（测试夹具 / 其他来源的错误）。
     let text = format!("{err:#}").to_ascii_lowercase();
-    CONNECTION_FAILURE_MARKERS
+    if SENT_OR_UNKNOWN_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        return false;
+    }
+    // `envd exec failed: HTTP 502 …`：envd 已经回了响应，不是连接级失败。
+    if mentions_http_status(&text) {
+        return false;
+    }
+    NOT_SENT_MARKERS
         .iter()
         .any(|marker| text.contains(marker))
 }
 
-/// 自愈结果：重试该用哪个环境，以及是否发生了重建。
-pub(crate) struct Recovery {
-    pub env: Arc<dyn Environment>,
-    /// `true` = 探活判定 envd 已死，走了「剔缓存 + 重建」。
-    pub rebuilt: bool,
+/// 错误文本里有没有 `HTTP <三位数>`（已收到响应 → 不可重试）。
+fn mentions_http_status(lowercased: &str) -> bool {
+    lowercased.match_indices("http ").any(|(index, _)| {
+        lowercased[index + 5..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    })
 }
 
-/// 探测结论 → 恢复动作。`probe` / `reacquire` 注入，两条分支都能单测。
+/// 恢复回调：envd 判死时剔缓存 + 重建，把**新环境**交给数据面重试。
 ///
-/// - 活着：瞬时抖动，原环境直接重试；
-/// - 死了：`reacquire` 内部负责剔缓存 + 重建（真实现见
-///   [`recover_after_connection_failure`]）。
-pub(crate) fn recover_with<P, R>(
-    env: Arc<dyn Environment>,
-    probe: P,
-    reacquire: R,
-) -> Option<Recovery>
-where
-    P: FnOnce() -> bool,
-    R: FnOnce() -> Option<Arc<dyn Environment>>,
-{
-    if probe() {
-        return Some(Recovery {
-            env,
-            rebuilt: false,
-        });
-    }
-    reacquire().map(|env| Recovery { env, rebuilt: true })
+/// `session_env` 在构造环境时注入（会话 / 缓存 id 在那里才有）；数据面自己不
+/// 需要知道会话是谁。返回 `None` = 放弃恢复，原始错误原样上抛。
+pub(crate) type RecoveryFn = Arc<dyn Fn() -> Option<Arc<dyn Environment>> + Send + Sync>;
+
+thread_local! {
+    /// 当前线程正在跑「重建后的那次重试」。
+    static RETRY_ATTEMPT: Cell<bool> = Cell::new(false);
 }
 
-/// 真实现：探测 envd → 活着复用原环境；死了剔缓存重建。
-///
-/// 探测走 [`super::Environment::is_alive_for_execution`]：容器还在跑 **且** envd
-/// 探得通才算活。容器已经没了时探 envd 是白花 23 秒，先判容器能直接走重建。
-///
-/// 没有 envd 地址（local 档位）时不恢复：宿主执行没有可探测的数据面。
-pub(crate) fn recover_after_connection_failure(
-    env: Arc<dyn Environment>,
-    conversation_id: &str,
-    session_user_id: &str,
-    workspace_root: &std::path::Path,
-) -> Option<Recovery> {
-    let Some(envd_url) = env.envd_url().map(str::to_string) else {
-        log::info!(
-            "sandbox self-heal: environment has no envd url, skip conversation={conversation_id} kind={:?}",
-            env.kind()
-        );
-        return None;
-    };
-    let probe_env = env.clone();
-    let recovery = recover_with(
-        env,
-        || probe_env.is_alive_for_execution(),
-        || rebuild_env(conversation_id, session_user_id, workspace_root),
-    );
-    match &recovery {
-        Some(r) if r.rebuilt => log::info!(
-            "sandbox self-heal: rebuilt environment conversation={conversation_id} kind={:?}",
-            r.env.kind()
-        ),
-        Some(_) => log::info!(
-            "sandbox self-heal: envd alive, retry same environment conversation={conversation_id}"
-        ),
-        None => log::warn!(
-            "sandbox self-heal: recovery unavailable conversation={conversation_id} envd_url={envd_url}"
-        ),
-    }
-    recovery
+/// 当前调用是不是自愈后的那次重试（是 → 只跑一遍，不再探测 / 重建）。
+pub(crate) fn is_retry_attempt() -> bool {
+    RETRY_ATTEMPT.with(|flag| flag.get())
 }
 
-/// 剔缓存 + 重新取环境（会重建容器）。失败只记日志——调用方保留原始错误。
-fn rebuild_env(
-    conversation_id: &str,
-    session_user_id: &str,
-    workspace_root: &std::path::Path,
-) -> Option<Arc<dyn Environment>> {
-    super::session_env::invalidate(conversation_id);
-    let cfg = match super::provider::ProviderConfig::from_env() {
-        Ok(cfg) => cfg,
-        Err(error) => {
-            log::warn!(
-                "sandbox self-heal: rebuild skipped, config unavailable conversation={conversation_id}: {error:#}"
-            );
-            return None;
-        }
-    };
-    match super::session_env::resolve_session_env(
-        &cfg,
-        conversation_id,
-        session_user_id,
-        Some(workspace_root),
-    ) {
-        Ok(Some(env)) => Some(env),
-        Ok(None) => {
-            log::warn!(
-                "sandbox self-heal: rebuild resolved local tier conversation={conversation_id}"
-            );
-            None
-        }
-        Err(error) => {
-            log::warn!("sandbox self-heal: rebuild failed conversation={conversation_id}: {error:#}");
-            None
+/// 在「重试中」标记下执行 `f`，结束后恢复原值（支持嵌套）。
+fn with_retry_attempt<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RETRY_ATTEMPT.with(|flag| flag.set(self.0));
         }
     }
+    let previous = RETRY_ATTEMPT.with(|flag| flag.replace(true));
+    let _restore = Restore(previous);
+    f()
 }
 
-/// 执行一次；**连接级失败且零输出**时自愈并重试一次。
+/// 数据面出口的统一自愈：**连接级失败**时探活 envd，再决定怎么重试。
 ///
-/// `emitted` 由调用方在每段输出时置位——有输出就不重试（重复副作用）。
-/// `recover` 返回 `None` = 放弃恢复，原错误原样上抛。
+/// 形态固定，别在别处再抄一遍：
 ///
-/// `attempt` 拿到的是 `&Arc<dyn Environment>` 而不是 `&dyn`：重建后调用方要能
-/// 判断「这次用的是不是新环境」（旧 ctx 里还指着死 envd）。
-pub(crate) fn execute_with_self_heal_using<T, A, R>(
-    env: Arc<dyn Environment>,
-    emitted: &AtomicBool,
-    mut attempt: A,
-    recover: R,
-) -> Result<T>
-where
-    A: FnMut(&Arc<dyn Environment>) -> Result<T>,
-    R: FnOnce(Arc<dyn Environment>) -> Option<Recovery>,
-{
-    let err = match attempt(&env) {
+/// ```text
+/// 数据面调用失败
+///   ↓ 调用方允许重试？（ExecOptions::retryable）
+///   ↓ 判定：连接级失败（请求根本没送达）
+/// 探 envd（3 次 / 1s·3s·10s / 单次 3s）
+///   ↓ 活着 → 重试这次请求（同一个数据面）
+///   ↓ 死了 → recovery 回调（剔缓存 + 重建）→ 用新环境重试这次请求
+///   ↓ 都没有 → 原样返回错误
+/// ```
+///
+/// `first` 是原数据面（不是外壳），`op` 对任意 [`Environment`] 跑同一次请求：
+/// 同一环境时它落到原数据面，重建后它落到新环境。`probe` 只在已经失败时才调用。
+pub(crate) fn with_self_heal<T>(
+    retryable: bool,
+    first: &dyn Environment,
+    probe: impl FnOnce() -> bool,
+    recover: Option<&RecoveryFn>,
+    op: impl Fn(&dyn Environment) -> Result<T>,
+) -> Result<T> {
+    // 重建后的那次重试：只跑一遍。再失败就是真失败，不能再探测 / 重建。
+    if is_retry_attempt() {
+        return op(first);
+    }
+    let err = match op(first) {
         Ok(value) => return Ok(value),
         Err(err) => err,
     };
-    if emitted.load(Ordering::SeqCst) {
-        log::info!("sandbox self-heal: no retry (output already produced) err={err:#}");
+    if !retryable {
+        log::info!("sandbox self-heal: no retry (caller opted out) err={err:#}");
         return Err(err);
     }
     if !is_connection_level_failure(&err) {
@@ -357,41 +390,95 @@ where
         return Err(err);
     }
     log::warn!("sandbox self-heal: connection-level failure, probing err={err:#}");
-    let Some(recovery) = recover(env) else {
-        log::warn!("sandbox self-heal: no recovery, surfacing original error err={err:#}");
-        return Err(err);
+
+    let rebuilt = if probe() {
+        None
+    } else {
+        let Some(recover) = recover else {
+            log::warn!("sandbox self-heal: no recovery hook, surfacing original error err={err:#}");
+            return Err(err);
+        };
+        match recover() {
+            Some(env) => Some(env),
+            None => {
+                log::warn!("sandbox self-heal: rebuild failed, surfacing original error err={err:#}");
+                return Err(err);
+            }
+        }
     };
-    log::info!(
-        "sandbox self-heal: retrying once rebuilt={} kind={:?}",
-        recovery.rebuilt,
-        recovery.env.kind()
-    );
-    match attempt(&recovery.env) {
+
+    let outcome = with_retry_attempt(|| match &rebuilt {
+        None => op(first),
+        Some(env) => op(env.as_ref()),
+    });
+    match outcome {
         Ok(value) => {
             log::info!(
                 "sandbox self-heal: retry succeeded rebuilt={}",
-                recovery.rebuilt
+                rebuilt.is_some()
             );
             Ok(value)
         }
         Err(retry_err) => {
             log::warn!(
                 "sandbox self-heal: retry failed rebuilt={} err={retry_err:#}",
-                recovery.rebuilt
+                rebuilt.is_some()
             );
             Err(retry_err)
         }
     }
 }
 
+/// 剔缓存 + 重新取环境（会重建容器）。失败只记日志——调用方保留原始错误。
+///
+/// 重建**不打**「运行环境已重建」标记：自愈是内部动作，用户不需要知道；只有
+/// 用户可见的重建（回合开始发现容器已死）才提示。
+pub(crate) fn rebuild_env(
+    conversation_id: &str,
+    session_user_id: &str,
+    workspace_root: &std::path::Path,
+) -> Option<Arc<dyn Environment>> {
+    super::session_env::with_quiet_rebuild(|| {
+        super::session_env::invalidate(conversation_id);
+        let cfg = match super::provider::ProviderConfig::from_env() {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                log::warn!(
+                    "sandbox self-heal: rebuild skipped, config unavailable conversation={conversation_id}: {error:#}"
+                );
+                return None;
+            }
+        };
+        match super::session_env::resolve_session_env(
+            &cfg,
+            conversation_id,
+            session_user_id,
+            Some(workspace_root),
+        ) {
+            Ok(Some(env)) => Some(env),
+            Ok(None) => {
+                log::warn!(
+                    "sandbox self-heal: rebuild resolved local tier conversation={conversation_id}"
+                );
+                None
+            }
+            Err(error) => {
+                log::warn!(
+                    "sandbox self-heal: rebuild failed conversation={conversation_id}: {error:#}"
+                );
+                None
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::{Cell, RefCell};
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::env::envd_backed::{EnvdBackedEnv, SandboxControl};
     use crate::env::envd_env::{EnvdEnv, EnvdEnvSpec};
@@ -477,35 +564,335 @@ mod tests {
             "关掉的端口必须是 refused"
         );
 
-        let (url, _hits) = spawn_fake_envd("503 Service Unavailable");
+        let (url, _hits) = spawn_fake_envd(FakeMode::Http(503));
         assert_eq!(probe_health_once(&url), Err(ProbeFailure::Http(503)));
 
-        let (url, _hits) = spawn_fake_envd("200 OK");
+        let (url, _hits) = spawn_fake_envd(FakeMode::Healthy);
         assert_eq!(probe_health_once(&url), Ok(()));
     }
 
-    /// 只有连接级失败才重试：`envd exec: 30s 内没收到 start 事件` 不重试。
+    /// 4. 只有「请求没送达」才重试：`reset` / `timed out` / `broken pipe` / HTTP 非 2xx
+    /// 都不可重试——请求可能已经执行过。
     #[test]
-    fn connection_level_classifier_matches_only_connection_text() {
+    fn connection_level_classifier_splits_not_sent_from_already_sent() {
+        // 没连上 → 可重试。
         assert!(is_connection_level_failure(&anyhow::anyhow!(
             "envd spawn 失败: error sending request for url (http://127.0.0.1:9/process.Process/Start): error trying to connect: tcp connect error: Connection refused"
         )));
+        assert!(is_connection_level_failure(&anyhow::anyhow!(
+            "envd exec request failed: error trying to connect: dns error: failed to lookup address"
+        )));
+
+        // 已经建立过连接 → 不可重试（哪怕带 `error sending request` 外壳）。
         assert!(!is_connection_level_failure(&anyhow::anyhow!(
-            "envd spawn: 30s 内没收到 start 事件——网关没有把 Start 响应流式返回"
+            "envd exec request failed: error sending request for url (http://127.0.0.1:9/process.Process/Start): connection reset by peer"
+        )));
+        assert!(!is_connection_level_failure(&anyhow::anyhow!(
+            "envd exec request failed: error sending request for url (http://127.0.0.1:9/x): operation timed out"
+        )));
+        assert!(!is_connection_level_failure(&anyhow::anyhow!(
+            "envd exec request failed: broken pipe"
+        )));
+        assert!(!is_connection_level_failure(&anyhow::anyhow!(
+            "envd exec failed: HTTP 502 upstream connect error or disconnect"
+        )));
+
+        // 与连接无关的确定性失败 → 不可重试。
+        assert!(!is_connection_level_failure(&anyhow::anyhow!(
+            "envd exec: 30s 内没收到 start 事件——网关没有把 Start 响应流式返回"
         )));
         assert!(!is_connection_level_failure(&anyhow::anyhow!(
             "spawn: empty argv"
         )));
     }
 
-    fn fake_env(url: &str) -> Arc<dyn Environment> {
-        struct NoopControl;
-        impl SandboxControl for NoopControl {
-            fn destroy(&self) -> Result<()> {
-                Ok(())
-            }
-        }
-        Arc::new(EnvdBackedEnv::new(
+    /// 5. envd 活着 → 同一个数据面重试一次就成功，不重建。
+    #[test]
+    fn retry_once_on_same_env_when_envd_alive() {
+        let env = fake_env(&closed_port_url());
+        let calls = Cell::new(0u32);
+        let recovered = Cell::new(false);
+
+        let result: Result<&str> = with_self_heal(
+            true,
+            &env,
+            || true,
+            None,
+            |_env| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    Err(anyhow::anyhow!("envd exec request failed: connection refused"))
+                } else {
+                    Ok("ok")
+                }
+            },
+        );
+        let _ = recovered;
+
+        assert_eq!(result.unwrap(), "ok");
+        assert_eq!(calls.get(), 2, "只重试一次");
+    }
+
+    /// 6. envd 死了 → 走 recovery 回调，并用**新环境**重试成功。
+    #[test]
+    fn retry_once_on_rebuilt_env_when_envd_dead() {
+        let env = fake_env(&closed_port_url());
+        let rebuilt_env: Arc<dyn Environment> = Arc::new(fake_env(&closed_port_url()));
+        let expected_url = rebuilt_env.envd_url().unwrap().to_string();
+        let calls = Cell::new(0u32);
+        let recovered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_rebuilt = Cell::new(false);
+
+        let recovery: RecoveryFn = {
+            let rebuilt_env = rebuilt_env.clone();
+            let recovered = recovered.clone();
+            Arc::new(move || {
+                recovered.store(true, Ordering::SeqCst);
+                Some(rebuilt_env.clone())
+            })
+        };
+
+        let result: Result<&str> = with_self_heal(
+            true,
+            &env,
+            || false,
+            Some(&recovery),
+            |current| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    Err(anyhow::anyhow!("envd exec request failed: connection refused"))
+                } else {
+                    saw_rebuilt.set(current.envd_url() == Some(expected_url.as_str()));
+                    Ok("ok")
+                }
+            },
+        );
+
+        assert_eq!(result.unwrap(), "ok");
+        assert_eq!(calls.get(), 2);
+        assert!(
+            recovered.load(Ordering::SeqCst),
+            "判死必须走重建回调"
+        );
+        assert!(saw_rebuilt.get(), "重试必须用重建后的环境");
+    }
+
+    /// 7. `retryable = false`（桌面写操作）→ 连接级失败也不重试。
+    #[test]
+    fn no_retry_when_caller_opted_out() {
+        let env = fake_env(&closed_port_url());
+        let calls = Cell::new(0u32);
+        let probed = Cell::new(false);
+
+        let result: Result<&str> = with_self_heal(
+            false,
+            &env,
+            || {
+                probed.set(true);
+                true
+            },
+            None,
+            |_env| {
+                calls.set(calls.get() + 1);
+                Err(anyhow::anyhow!("envd exec request failed: connection refused"))
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 1, "opt-out 时一次都不许重试");
+        assert!(!probed.get(), "opt-out 时不该去探测");
+    }
+
+    /// 8. 非连接级失败 / 没有 recovery 回调 → 原样返回，不重试。
+    #[test]
+    fn no_retry_for_deterministic_failure_or_missing_recovery() {
+        let env = fake_env(&closed_port_url());
+
+        let calls = Cell::new(0u32);
+        let result: Result<&str> = with_self_heal(
+            true,
+            &env,
+            || true,
+            None,
+            |_env| {
+                calls.set(calls.get() + 1);
+                Err(anyhow::anyhow!("缺少 command"))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 1);
+
+        let calls = Cell::new(0u32);
+        let result: Result<&str> = with_self_heal(
+            true,
+            &env,
+            || false,
+            None,
+            |_env| {
+                calls.set(calls.get() + 1);
+                Err(anyhow::anyhow!("envd exec request failed: connection refused"))
+            },
+        );
+        assert!(result.is_err(), "没人能重建就只能报错");
+        assert_eq!(calls.get(), 1);
+    }
+
+    /// 9. 重建后的重试里再失败 → 不再探测 / 重建（否则可以无限嵌套）。
+    #[test]
+    fn retry_attempt_never_heals_again() {
+        let env = fake_env(&closed_port_url());
+        let probed = Cell::new(0u32);
+        let nested: Cell<Option<bool>> = Cell::new(None);
+
+        let result: Result<&str> = with_self_heal(
+            true,
+            &env,
+            || {
+                probed.set(probed.get() + 1);
+                true
+            },
+            None,
+            |current| {
+                // 重试里再调一次自愈出口：它必须直接跑一遍、不再探测。
+                nested.set(Some(is_retry_attempt()));
+                let _ = current;
+                Err(anyhow::anyhow!("envd exec request failed: connection refused"))
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(nested.get(), Some(true), "重试里必须看得到重试标记");
+        assert_eq!(probed.get(), 1, "只探测一次");
+    }
+
+    /// 10. 执行前与拼提示词路径只做便宜检查：假 envd 必须**零请求**。
+    #[test]
+    fn cheap_alive_check_never_touches_envd() {
+        let (url, hits) = spawn_fake_envd(FakeMode::Healthy);
+        let env = fake_env(&url);
+        assert!(env.is_alive_cheap(), "容器在跑就是便宜判定为活");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "执行前 / 拼提示词的存活检查绝不能发 envd 请求"
+        );
+    }
+
+    /// 执行路径的存活检查会真的探一次 envd。
+    #[test]
+    fn execution_alive_check_probes_envd() {
+        let (url, hits) = spawn_fake_envd(FakeMode::Healthy);
+        let env = fake_env(&url);
+        assert!(env.is_alive_for_execution());
+        assert!(
+            hits.load(Ordering::SeqCst) >= 1,
+            "执行路径的存活检查必须探 envd"
+        );
+    }
+
+    /// 11. 数据面出口覆盖 `exec`：连接级失败 + 重建 → 重试成功。
+    #[test]
+    fn data_plane_exec_recovers_after_rebuild() {
+        let dead = fake_env(&closed_port_url());
+        let (url, _hits) = spawn_fake_envd(FakeMode::Healthy);
+        let healed: Arc<dyn Environment> = Arc::new(fake_env(&url));
+
+        let result = dead
+            .with_recovery(Arc::new(move || Some(healed.clone())))
+            .exec(
+                &["git".to_string(), "status".to_string()],
+                crate::env::ExecOptions::new().with_cwd("/data"),
+            );
+
+        let out = result.expect("重建后必须重试成功");
+        assert_eq!(out.status, 0, "假 envd 的 Start 流是 exit 0");
+        assert_eq!(out.stdout_str(), "on branch main\n");
+    }
+
+    /// 12. 数据面出口覆盖文件读：连接级失败 + 重建 → 重试成功。
+    #[test]
+    fn data_plane_read_file_recovers_after_rebuild() {
+        let dead = fake_env(&closed_port_url());
+        let (url, _hits) = spawn_fake_envd(FakeMode::Healthy);
+        let healed: Arc<dyn Environment> = Arc::new(fake_env(&url));
+
+        let bytes = dead
+            .with_recovery(Arc::new(move || Some(healed.clone())))
+            .read_file(std::path::Path::new("/data/notes.md"))
+            .expect("重建后必须重试成功");
+        assert_eq!(bytes, b"ok");
+    }
+
+    /// 13. 数据面出口覆盖文件写：连接级失败 + 重建 → 重试成功。
+    #[test]
+    fn data_plane_write_file_recovers_after_rebuild() {
+        let dead = fake_env(&closed_port_url());
+        let (url, _hits) = spawn_fake_envd(FakeMode::Healthy);
+        let healed: Arc<dyn Environment> = Arc::new(fake_env(&url));
+
+        dead.with_recovery(Arc::new(move || Some(healed.clone())))
+            .write_file(std::path::Path::new("/data/out.md"), b"hello")
+            .expect("重建后必须重试成功");
+    }
+
+    /// 14. 桌面写操作（`retryable=false`）在数据面出口真的不重试。
+    #[test]
+    fn data_plane_exec_honours_opt_out() {
+        let dead = fake_env(&closed_port_url());
+        let (url, hits) = spawn_fake_envd(FakeMode::Healthy);
+        let healed: Arc<dyn Environment> = Arc::new(fake_env(&url));
+        let rebuilt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recovered = rebuilt.clone();
+
+        let result = dead
+            .with_recovery(Arc::new(move || {
+                recovered.store(true, Ordering::SeqCst);
+                Some(healed.clone())
+            }))
+            .exec(
+                &["xdotool".to_string(), "click".to_string(), "1".to_string()],
+                crate::env::ExecOptions::new().without_retry(),
+            );
+
+        assert!(result.is_err(), "opt-out 时连接级失败只能报错");
+        assert!(
+            !rebuilt.load(Ordering::SeqCst),
+            "opt-out 时不该重建（重建后桌面是新的）"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "不该有任何请求打到新环境");
+    }
+
+    /// 15. 已经收到输出后流断开 → **不是** Err，因此根本不会进重试分支。
+    ///
+    /// 数据面的 exec 只有「一个字节都没收到」才返回 Err；中途断开按 Ok 返回
+    /// （`status=-1` + 已收到的输出），重放副作用的机会在结构上就不存在。
+    /// `hits == 1` 是这条的硬证据：整个调用只发了一次 `Process/Start`，没有
+    /// 探测 `/health`，也就没有重试。
+    #[test]
+    fn partial_output_returns_ok_so_no_retry_is_possible() {
+        let (url, hits) = spawn_fake_envd(FakeMode::TruncatedStream);
+        let env = fake_env(&url).with_recovery(Arc::new(|| None::<Arc<dyn Environment>>));
+
+        let out = env
+            .exec(
+                &["git".to_string(), "status".to_string()],
+                crate::env::ExecOptions::new(),
+            )
+            .expect("已经收到输出 → Ok（不是 Err）");
+
+        assert_eq!(out.status, -1, "流断开 → 没有 end 事件，按 -1 收尾");
+        assert_eq!(out.stdout_str(), "partial\n", "已收到的输出必须保留");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "只发了一次请求：没有探测、没有重试"
+        );
+    }
+
+    // ---------------------------------------------------------------- 夹具
+
+    fn fake_env(url: &str) -> EnvdBackedEnv<NoopControl> {
+        EnvdBackedEnv::new(
             NoopControl,
             EnvdEnv::stub_for_tests(EnvdEnvSpec {
                 envd_url: url.to_string(),
@@ -520,230 +907,167 @@ mod tests {
                 guest_os_hint: Some("Linux"),
                 default_env: std::collections::BTreeMap::new(),
             }),
-        ))
-    }
-
-    /// 4 / 8. 执行前与拼提示词路径只做便宜检查：假 envd 必须**零请求**。
-    #[test]
-    fn cheap_alive_check_never_touches_envd() {
-        let (url, hits) = spawn_fake_envd("200 OK");
-        let env = fake_env(&url);
-        assert!(env.is_alive_cheap(), "容器在跑就是便宜判定为活");
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            0,
-            "执行前 / 拼提示词的存活检查绝不能发 envd 请求"
-        );
-    }
-
-    /// 执行路径的存活检查会真的探一次 envd。
-    #[test]
-    fn execution_alive_check_probes_envd() {
-        let (url, hits) = spawn_fake_envd("200 OK");
-        let env = fake_env(&url);
-        assert!(env.is_alive_for_execution());
-        assert!(
-            hits.load(Ordering::SeqCst) >= 1,
-            "执行路径的存活检查必须探 envd"
-        );
-    }
-
-    /// 5. 连接级失败 + envd 活着 → 重试一次成功，且没有重建。
-    #[test]
-    fn retry_once_when_envd_still_alive() {
-        let env = fake_env("http://127.0.0.1:9");
-        let emitted = AtomicBool::new(false);
-        let calls = Cell::new(0u32);
-        let recovered = RefCell::new(Vec::new());
-
-        let result: Result<&str> = execute_with_self_heal_using(
-            env.clone(),
-            &emitted,
-            |_env| {
-                calls.set(calls.get() + 1);
-                if calls.get() == 1 {
-                    Err(anyhow::anyhow!(
-                        "envd spawn 失败: error sending request: tcp connect error: Connection refused"
-                    ))
-                } else {
-                    Ok("ok")
-                }
-            },
-            |_env| {
-                recovered.borrow_mut().push(false);
-                Some(Recovery {
-                    env,
-                    rebuilt: false,
-                })
-            },
-        );
-
-        assert_eq!(result.unwrap(), "ok");
-        assert_eq!(calls.get(), 2, "只重试一次");
-        assert_eq!(recovered.borrow().as_slice(), &[false]);
-    }
-
-    /// 6. 连接级失败 + envd 死了 → 重建后重试一次成功。
-    #[test]
-    fn retry_once_after_rebuild_when_envd_dead() {
-        let env = fake_env("http://127.0.0.1:9");
-        let rebuilt_env = fake_env("http://127.0.0.1:8");
-        let emitted = AtomicBool::new(false);
-        let calls = Cell::new(0u32);
-        let saw_rebuilt_env = Cell::new(false);
-
-        let result: Result<&str> = execute_with_self_heal_using(
-            env.clone(),
-            &emitted,
-            |current| {
-                calls.set(calls.get() + 1);
-                if calls.get() == 1 {
-                    Err(anyhow::anyhow!("envd exec request failed: connection refused"))
-                } else {
-                    saw_rebuilt_env.set(current.envd_url() == Some("http://127.0.0.1:8"));
-                    Ok("ok")
-                }
-            },
-            |_env| {
-                Some(Recovery {
-                    env: rebuilt_env,
-                    rebuilt: true,
-                })
-            },
-        );
-
-        assert_eq!(result.unwrap(), "ok");
-        assert_eq!(calls.get(), 2);
-        assert!(saw_rebuilt_env.get(), "重试必须用重建后的环境");
-    }
-
-    /// 7. 已经收到输出后再失败 → 不重试（重复副作用比失败更糟）。
-    #[test]
-    fn no_retry_after_output_was_emitted() {
-        let env = fake_env("http://127.0.0.1:9");
-        let emitted = AtomicBool::new(true);
-        let calls = Cell::new(0u32);
-        let recovered = Cell::new(false);
-
-        let result: Result<&str> = execute_with_self_heal_using(
-            env.clone(),
-            &emitted,
-            |_env| {
-                calls.set(calls.get() + 1);
-                Err(anyhow::anyhow!("error sending request: Connection refused"))
-            },
-            |_env| {
-                recovered.set(true);
-                Some(Recovery {
-                    env,
-                    rebuilt: false,
-                })
-            },
-        );
-
-        assert!(result.is_err());
-        assert_eq!(calls.get(), 1, "有输出就不许重试");
-        assert!(!recovered.get(), "有输出时不该去探测 / 重建");
-    }
-
-    /// 非连接级失败也不重试。
-    #[test]
-    fn no_retry_for_deterministic_failure() {
-        let env = fake_env("http://127.0.0.1:9");
-        let emitted = AtomicBool::new(false);
-        let calls = Cell::new(0u32);
-
-        let result: Result<&str> = execute_with_self_heal_using(
-            env.clone(),
-            &emitted,
-            |_env| {
-                calls.set(calls.get() + 1);
-                Err(anyhow::anyhow!("缺少 command"))
-            },
-            |_env| None,
-        );
-
-        assert!(result.is_err());
-        assert_eq!(calls.get(), 1);
-    }
-
-    /// `recover_with`：探测活着 → 复用原环境；死了 → 走重建。
-    #[test]
-    fn recover_with_chooses_retry_or_rebuild() {
-        let env = fake_env("http://127.0.0.1:9");
-        let alive = recover_with(env.clone(), || true, || unreachable!("活着不该重建"));
-        let alive = alive.expect("alive 分支必须有结果");
-        assert!(!alive.rebuilt);
-        assert_eq!(alive.env.envd_url(), Some("http://127.0.0.1:9"));
-
-        let rebuilt_env = fake_env("http://127.0.0.1:8");
-        let rebuilt = recover_with(
-            env.clone(),
-            || false,
-            || Some(rebuilt_env as Arc<dyn Environment>),
         )
-        .expect("重建成功要有结果");
-        assert!(rebuilt.rebuilt);
-        assert_eq!(rebuilt.env.envd_url(), Some("http://127.0.0.1:8"));
-
-        assert!(
-            recover_with(env, || false, || None).is_none(),
-            "重建失败 = 放弃恢复"
-        );
     }
 
-    /// 没有 envd 地址（local 档位 / 无数据面）时不恢复。
-    #[test]
-    fn recovery_skipped_without_envd_url() {
-        let env: Arc<dyn Environment> = crate::env::test_denied_env();
-        assert!(env.envd_url().is_none(), "夹具没有 envd 数据面");
-        assert!(
-            recover_after_connection_failure(env, "conv-no-envd", "", std::path::Path::new("/"))
-                .is_none(),
-            "没有 envd 可探就不能自愈"
-        );
+    /// 控制面替身：容器恒在跑（存活判定只看 envd 探活）。
+    #[derive(Clone)]
+    struct NoopControl;
+
+    impl SandboxControl for NoopControl {
+        fn destroy(&self) -> Result<()> {
+            Ok(())
+        }
     }
 
-    /// 真实现走通「envd 活着 → 复用原环境重试」这一支（1s 等待 + 一次探活）。
-    #[test]
-    fn recover_after_connection_failure_keeps_env_when_envd_alive() {
-        let (url, hits) = spawn_fake_envd("200 OK");
-        let env = fake_env(&url);
-        let recovery = recover_after_connection_failure(
-            env.clone(),
-            "conv-heal-alive",
-            "",
-            std::path::Path::new("/data/workspaces"),
-        )
-        .expect("envd 活着必须能恢复");
-        assert!(!recovery.rebuilt, "envd 活着不该重建");
-        assert_eq!(recovery.env.envd_url(), env.envd_url());
-        assert!(hits.load(Ordering::SeqCst) >= 1, "必须真的探过 envd");
+    /// 假 envd 的行为。
+    #[derive(Clone, Copy)]
+    enum FakeMode {
+        /// `/health` 200；`Process/Start` 回 start + data + end(0)；`/files` 200。
+        Healthy,
+        /// `/health` 回指定状态码。
+        Http(u16),
+        /// `Process/Start` 只发 start + data，然后**直接断开**（模拟中途断流）。
+        TruncatedStream,
     }
 
-    /// 最小的假 envd：每条连接回一个固定状态行，并计数（断言「零请求」用）。
-    fn spawn_fake_envd(status_line: &'static str) -> (String, Arc<AtomicUsize>) {
+    /// 最小的假 envd：按路径分派，返回够用的响应；每条连接计数（断言「零请求」用）。
+    fn spawn_fake_envd(mode: FakeMode) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake envd");
         let addr = listener.local_addr().expect("fake envd addr");
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_for_thread = hits.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
+                let Ok(stream) = stream else { continue };
                 hits_for_thread.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf);
-                let body = "ok";
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.flush();
+                std::thread::spawn(move || serve_fake_envd(stream, mode));
             }
         });
         (format!("http://{addr}"), hits)
+    }
+
+    fn serve_fake_envd(mut stream: TcpStream, mode: FakeMode) {
+        let Some(head) = read_request_head(&mut stream) else {
+            return;
+        };
+        let request_line = head.lines().next().unwrap_or("").to_string();
+        let is_start = request_line.contains("Process/Start");
+
+        match mode {
+            FakeMode::Http(code) => {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {code} nope\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+            FakeMode::Healthy | FakeMode::TruncatedStream if !is_start => {
+                // `/health` 与 `/files` 都回 200 + `ok`：探活与读写都够用。
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                );
+            }
+            FakeMode::Healthy => {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/connect+json\r\n\
+                     Transfer-Encoding: chunked\r\n\r\n"
+                );
+                write_connect_chunk(&mut stream, &start_frame());
+                write_connect_chunk(&mut stream, &data_frame("on branch main\n"));
+                write_connect_chunk(&mut stream, &end_frame(0));
+                let _ = write!(stream, "0\r\n\r\n");
+            }
+            FakeMode::TruncatedStream => {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/connect+json\r\n\
+                     Transfer-Encoding: chunked\r\n\r\n"
+                );
+                write_connect_chunk(&mut stream, &start_frame());
+                write_connect_chunk(&mut stream, &data_frame("partial\n"));
+                // 不给 end 帧、不给终止 chunk：直接断开。
+            }
+        }
+        let _ = stream.flush();
+    }
+
+    /// 只读请求头 + 把 body 也读干净：**不读 body 就回响应然后关连接**会让
+    /// `reqwest` 在「发送请求」阶段就报错（连接被对端关掉），测的就不是我们要
+    /// 验的那条路径了。
+    fn read_request_head(stream: &mut TcpStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            let read = stream.read(&mut chunk).ok()?;
+            if read == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+            if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
+                break pos;
+            }
+            if buf.len() > 64 * 1024 {
+                return None;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let body_start = head_end + 4;
+        let length = content_length(&head).unwrap_or(0);
+        while buf.len() < body_start + length {
+            let read = stream.read(&mut chunk).ok()?;
+            if read == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+        }
+        Some(head)
+    }
+
+    fn content_length(head: &str) -> Option<usize> {
+        head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                value.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+    }
+
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+    }
+
+    /// 写一帧 connect 消息（chunked 编码：`<len hex>\r\n<payload>\r\n`）。
+    fn write_connect_chunk(stream: &mut TcpStream, payload: &[u8]) {
+        let mut framed = Vec::with_capacity(payload.len() + 5);
+        framed.push(0u8);
+        framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        framed.extend_from_slice(payload);
+        let _ = write!(stream, "{:X}\r\n", framed.len());
+        let _ = stream.write_all(&framed);
+        let _ = write!(stream, "\r\n");
+    }
+
+    fn start_frame() -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({ "event": { "start": { "pid": 4242 } } }))
+            .expect("start frame")
+    }
+
+    fn data_frame(text: &str) -> Vec<u8> {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        serde_json::to_vec(&serde_json::json!({ "event": { "data": { "stdout": encoded } } }))
+            .expect("data frame")
+    }
+
+    fn end_frame(code: i32) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({ "event": { "end": { "exitCode": code } } }))
+            .expect("end frame")
     }
 
     /// 一个确定没人监听的本地端口（连接立刻被拒）。

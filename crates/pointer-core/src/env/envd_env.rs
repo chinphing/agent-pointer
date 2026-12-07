@@ -51,6 +51,7 @@ pub(crate) struct EnvdEnvSpec {
 }
 
 /// envd 数据面：一份实现，Docker / Remote 各包一层控制面。
+#[derive(Clone)]
 pub(crate) struct EnvdEnv {
     envd_url: String,
     http: reqwest::blocking::Client,
@@ -352,7 +353,7 @@ impl EnvdEnv {
                 .timeout(Duration::from_secs(30))
                 .body(body)
                 .send()
-                .map_err(|e| anyhow!("envd SendSignal 请求失败: {e}"))?;
+                .map_err(|e| super::self_heal::transport_error("envd SendSignal 请求失败", e))?;
             let status = resp.status();
             if status.is_success() {
                 return Ok(());
@@ -485,7 +486,7 @@ impl Environment for EnvdEnv {
             .header("Connect-Protocol-Version", "1")
             .body(body)
             .send()
-            .map_err(|e| anyhow!("envd exec request failed: {e}"))?;
+            .map_err(|e| super::self_heal::transport_error("envd exec request failed", e))?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -627,7 +628,7 @@ impl Environment for EnvdEnv {
             .header("Connect-Protocol-Version", "1")
             .body(encode_connect_frame(&payload))
             .send()
-            .map_err(|e| anyhow!("envd spawn 请求失败: {e}"))?;
+            .map_err(|e| super::self_heal::transport_error("envd spawn 请求失败", e))?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -706,7 +707,7 @@ impl Environment for EnvdEnv {
                 .header("Connect-Protocol-Version", "1")
                 .body(encode_connect_frame(&payload))
                 .send()
-                .map_err(|e| anyhow!("envd pty 请求失败: {e}"))?;
+                .map_err(|e| super::self_heal::transport_error("envd pty 请求失败", e))?;
             let status = resp.status();
             if !status.is_success() {
                 let body = resp.bytes().unwrap_or_default().to_vec();
@@ -1343,7 +1344,9 @@ impl EnvdPty {
                 .timeout(Duration::from_secs(30))
                 .body(body)
                 .send()
-                .map_err(|e| anyhow!("envd pty {method} 请求失败: {e}"))?;
+                .map_err(|e| {
+                    super::self_heal::transport_error(&format!("envd pty {method} 请求失败"), e)
+                })?;
             let status = resp.status();
             if status.is_success() {
                 return Ok(());
@@ -1421,7 +1424,7 @@ impl EnvdChild {
                 .timeout(Duration::from_secs(30))
                 .body(body)
                 .send()
-                .map_err(|e| anyhow!("envd {method} 请求失败: {e}"))?;
+                .map_err(|e| super::self_heal::transport_error(&format!("envd {method} 请求失败"), e))?;
             let status = resp.status();
             if status.is_success() {
                 return Ok(());

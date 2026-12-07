@@ -405,9 +405,11 @@ pub fn run_terminal_command_streaming(
     // 旧路径把 timeoutMs 塞进 ExecOptions.timeout（墙钟），静默长命令 30s 就被杀。
     let active_env = ctx.io_arc();
     if active_env.kind() != crate::env::EnvKind::Local {
-        return run_sandbox_terminal_with_self_heal(
+        // 自愈在数据面出口（`EnvdBackedEnv`）统一做：这里只负责把命令跑起来。
+        // 工具层不再判断「要不要再来一次」——流中断本来就不能重放。
+        return run_sandbox_terminal_streaming(
             ctx,
-            active_env,
+            active_env.as_ref(),
             command,
             &cwd,
             &args,
@@ -1313,86 +1315,6 @@ pub(crate) fn truncate_output(bytes: &[u8], max_bytes: usize) -> (String, bool) 
         bytes.len().saturating_sub(start)
     );
     (format!("{MARKER}{tail}"), true)
-}
-
-/// 沙箱终端的自愈外壳：连接级失败且**零输出**时探活 envd，然后重试一次。
-///
-/// 重试放在这里（exec 的调用方）而不是 env 内部：env 只负责「把这条命令发出去」，
-/// 「失败了要不要再来一次」是工具层的策略，也只有这里知道有没有产生过输出。
-///
-/// 有输出就不重试——命令跑了一半再重试会重复副作用（建单、上传、`rm`），
-/// 比直接失败更糟。
-#[allow(clippy::too_many_arguments)]
-fn run_sandbox_terminal_with_self_heal(
-    ctx: &crate::session_ctx::SessionCtx,
-    env: std::sync::Arc<dyn crate::env::Environment>,
-    command: &str,
-    cwd: &Path,
-    args: &serde_json::Value,
-    session_user_id: Option<&str>,
-    timeout_ms: u64,
-    wall_cap_ms: u64,
-    max_output_bytes: usize,
-    cancel: Option<CancellationToken>,
-    run_abort: Option<Arc<AtomicBool>>,
-    on_output: &dyn Fn(&str),
-) -> Result<TerminalStreamingResult> {
-    // 「收到过任何字节」由这段包装置位：自愈只在零输出时重试。
-    let emitted = Arc::new(AtomicBool::new(false));
-    let emitted_for_output = emitted.clone();
-    let output = move |chunk: &str| {
-        if !chunk.is_empty() {
-            emitted_for_output.store(true, Ordering::SeqCst);
-        }
-        on_output(chunk);
-    };
-    let conversation_id = ctx.conversation_id().to_string();
-    let session_user_id_owned = ctx.user_id().to_string();
-    let workspace = ctx.workspace().to_path_buf();
-    let original_env = env.clone();
-    crate::env::self_heal::execute_with_self_heal_using(
-        env,
-        &emitted,
-        |current| {
-            // 容器被重建后，调用方给的 ctx 里还指着**旧**环境：env 文件解析 /
-            // 路径叠加都会打向已经死掉的 envd，重试会立刻失败。用新环境重建一份
-            // ctx（用户 / 会话 / 工作区照抄）。
-            let rebuilt_ctx;
-            let ctx = if std::sync::Arc::ptr_eq(current, &original_env) {
-                ctx
-            } else {
-                rebuilt_ctx = crate::session_ctx::SessionCtx::new(
-                    current.clone(),
-                    ctx.user_id(),
-                    ctx.conversation_id(),
-                    ctx.workspace(),
-                );
-                &rebuilt_ctx
-            };
-            run_sandbox_terminal_streaming(
-                ctx,
-                current.as_ref(),
-                command,
-                cwd,
-                args,
-                session_user_id,
-                timeout_ms,
-                wall_cap_ms,
-                max_output_bytes,
-                cancel.clone(),
-                run_abort.clone(),
-                &output,
-            )
-        },
-        |env| {
-            crate::env::self_heal::recover_after_connection_failure(
-                env,
-                &conversation_id,
-                &session_user_id_owned,
-                &workspace,
-            )
-        },
-    )
 }
 
 /// Sandbox terminal with Local-aligned timeouts: idle `timeout_ms`, wall `wall_cap_ms`.

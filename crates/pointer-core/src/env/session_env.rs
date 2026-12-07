@@ -108,14 +108,47 @@ fn conversations_for_cache_id(cache_id: &str) -> Vec<String> {
 /// 只在**原本有容器、这次被销毁重建**时打标；首次创建不打——否则每个新会话的
 /// 第一句话都会弹一次「环境已重建」。标记由回合开始处用
 /// [`take_rebuilt_flag`] 取走（取用即清除，一个回合只提示一次）。
+///
+/// **自愈内部的重建不打标**（见 [`with_quiet_rebuild`]）：那是系统自己把死掉的
+/// envd 换掉，用户不需要知道；只有「回合开始发现容器已死」这类可见异常才提示。
 fn rebuilt_sessions() -> &'static Mutex<HashSet<String>> {
     static REBUILT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     REBUILT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+thread_local! {
+    /// 当前线程正在做「自愈内部的重建」：期间不打重建标记。
+    static QUIET_REBUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 在「自愈内部重建」标记下执行 `f`：期间任何 `note_rebuilt` 都不打标。
+///
+/// 自愈的恢复路径是「剔缓存 + 重新取环境」，重新取环境会走到
+/// `create_reporting` → `CreateOutcome::Rebuilt` → 打标。那条提示说的是
+/// 「你的运行环境被重建了」，而自愈的重建用户根本不该感知。
+pub(crate) fn with_quiet_rebuild<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QUIET_REBUILD.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = QUIET_REBUILD.with(|flag| flag.replace(true));
+    let _restore = Restore(previous);
+    f()
+}
+
+fn quiet_rebuild() -> bool {
+    QUIET_REBUILD.with(|flag| flag.get())
+}
+
 fn note_rebuilt(conversation_id: &str) {
     let cid = conversation_id.trim();
     if cid.is_empty() {
+        return;
+    }
+    if quiet_rebuild() {
+        log::info!("sandbox rebuilt quietly (self-heal) conversation={cid}");
         return;
     }
     if let Ok(mut set) = rebuilt_sessions().lock() {
@@ -1812,22 +1845,26 @@ pub fn adopt_docker_env(
         Tier::Desktop,
     )
     .ok()?;
-    let env = Arc::new(match crate::env::docker::DockerEnv::attach(spec.clone()) {
-        Ok(Some(env)) => env,
-        // 容器在、但规格变了（换镜像 / 改配额）或已经停了。轮询走到这里说明
-        // 用户正想看桌面，按当前规格重建——否则升级镜像后入口会凭空消失，
-        // 要等下一次跑工具才回来。
-        _ => {
-            if !crate::env::docker::DockerEnv::exists(&spec.container) {
-                return None;
+    let recovery = self_heal_recovery(conversation_id, session_user_id, &spec.workdir);
+    let env = Arc::new(
+        match crate::env::docker::DockerEnv::attach(spec.clone()) {
+            Ok(Some(env)) => env,
+            // 容器在、但规格变了（换镜像 / 改配额）或已经停了。轮询走到这里说明
+            // 用户正想看桌面，按当前规格重建——否则升级镜像后入口会凭空消失，
+            // 要等下一次跑工具才回来。
+            _ => {
+                if !crate::env::docker::DockerEnv::exists(&spec.container) {
+                    return None;
+                }
+                log::info!(
+                    "sandbox stale (docker) conversation={conversation_id} container={} → 按当前规格重建",
+                    spec.container
+                );
+                crate::env::docker::DockerEnv::create(spec).ok()?
             }
-            log::info!(
-                "sandbox stale (docker) conversation={conversation_id} container={} → 按当前规格重建",
-                spec.container
-            );
-            crate::env::docker::DockerEnv::create(spec).ok()?
         }
-    });
+        .with_recovery(recovery),
+    );
     log::info!(
         "sandbox adopted (docker) conversation={conversation_id} container={}",
         env.container_name()
@@ -1881,6 +1918,21 @@ pub fn desktop_env_for_conversation(
     adopt_docker_env(&cfg, id, session_user_id, None)
 }
 
+/// 自愈恢复回调（注入数据面）：envd 判死时剔缓存 + 重建。
+///
+/// 数据面自己不知道会话是谁——「剔哪个缓存条目 / 用哪个工作区重建」只有这里知道。
+/// 重建不打「运行环境已重建」标记（见 [`with_quiet_rebuild`]）。
+fn self_heal_recovery(
+    conversation_id: &str,
+    session_user_id: &str,
+    workspace_root: &Path,
+) -> crate::env::self_heal::RecoveryFn {
+    let conversation = conversation_id.to_string();
+    let user = session_user_id.to_string();
+    let workspace = workspace_root.to_path_buf();
+    Arc::new(move || crate::env::self_heal::rebuild_env(&conversation, &user, &workspace))
+}
+
 /// 创建或复用本地 Docker 容器作为会话环境。
 ///
 /// Docker 后端挂载用户级 `/home` + `/data`；会话 cwd 指向 `/data/workspaces/...`。
@@ -1911,24 +1963,34 @@ fn acquire_docker(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let spec = docker_spec_for(cfg, conversation_id, session_user_id, workspace_root, tier)?;
+    let recovery = self_heal_recovery(conversation_id, session_user_id, &spec.workdir);
     if let Ok(mut map) = docker_cache().lock() {
         if let Some(hit) = cached_docker_alive(&mut map, &cache_id) {
-            if hit.workspace_root() != spec.workdir {
+            let hit = if hit.workspace_root() != spec.workdir {
                 let updated = Arc::new(hit.with_workdir(spec.workdir.clone()));
                 map.insert(cache_id.clone(), (updated.clone(), Instant::now()));
-                remember_binding(conversation_id, &cache_id);
                 log::info!(
                     "sandbox workspace (docker) conversation={conversation_id} path={}",
                     spec.workdir.display()
                 );
-                return Ok(updated);
-            }
+                updated
+            } else {
+                hit
+            };
+            // 缓存里那份可能是登录预热建的（没有会话 → 没注入恢复回调），补上。
+            let hit = if hit.has_recovery() {
+                hit
+            } else {
+                let rebound = Arc::new((*hit).clone().with_recovery(recovery.clone()));
+                map.insert(cache_id.clone(), (rebound.clone(), Instant::now()));
+                rebound
+            };
             remember_binding(conversation_id, &cache_id);
             return Ok(hit);
         }
     }
     let (created, outcome) = crate::env::docker::DockerEnv::create_reporting(spec)?;
-    let env = Arc::new(created);
+    let env = Arc::new(created.with_recovery(recovery));
     if outcome == crate::env::docker::CreateOutcome::Rebuilt {
         log::info!(
             "sandbox rebuilt (docker) conversation={conversation_id} cache_id={cache_id} container={}",
@@ -2097,13 +2159,16 @@ fn acquire_remote(
     };
     // 先查注册表：应用重启后缓存是空的，但沙箱可能还活着。不认回就会新建一个，
     // 旧的挂到超时才消失（实测攒了 26 个 e2b-envd-* 容器）。
+    let recovery = self_heal_recovery(conversation_id, session_user_id, &spec.workspace_root);
     let had_registry_entry = crate::env::sandbox_registry::lookup(conversation_id).is_some();
     let reattached =
         crate::env::sandbox_registry::reattach(conversation_id, &spec.template, |entry| {
             let env =
                 RemoteEnv::attach(&spec, entry.sandbox_id.clone(), entry.envd_url.clone()).ok()?;
             env.probe_alive().then(|| Arc::new(env))
-        });
+        })
+        // 认回来的沙箱同样要挂自愈回调（缓存里那份会直接给工具用）。
+        .map(|env| Arc::new((*env).clone().with_recovery(recovery.clone())));
 
     let env = match reattached {
         Some(env) => env,
@@ -2129,7 +2194,7 @@ fn acquire_remote(
                     template: spec.template.clone(),
                 },
             );
-            Arc::new(env)
+            Arc::new(env.with_recovery(recovery.clone()))
         }
     };
     if let Ok(mut map) = cache().lock() {
@@ -2168,27 +2233,34 @@ fn cached_docker_alive(
         crate::env::sandbox_last_used::production().touch(env.container_name());
         return Some(env);
     }
-    drop_docker_entry(map, conversation_id, "container not running");
+    drop_docker_entry(map, conversation_id, "container not running", true);
     None
 }
 
-/// 从 docker 缓存里摘掉一个条目（**不销毁容器**），并标记「下次必然重建」。
+/// 从 docker 缓存里摘掉一个条目（**不销毁容器**）。
 ///
 /// 抽取自 [`cached_docker_alive`] 的判死分支：自愈路径（envd 探活已死）要复用
 /// 同一套剔除语义，不写第二份。容器可能已经不存在，`docker rm -f` 只是多一条
 /// 失败路径，重建时 `create_reporting` 自己会处理。
+///
+/// `flag_rebuild`：要不要给绑在它上面的会话打「运行环境已重建」。用户可见的
+/// 判死（回合开始发现容器停了）要打；**自愈内部**的剔除不打——那是系统自己换掉
+/// 死掉的 envd，用户不需要知道。
 fn drop_docker_entry(
     map: &mut HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)>,
     conversation_id: &str,
     reason: &str,
+    flag_rebuild: bool,
 ) -> Option<Arc<crate::env::docker::DockerEnv>> {
     let (env, _) = map.remove(conversation_id)?;
     log::warn!(
         "sandbox cache dropped (docker) conversation={conversation_id} container={} reason={reason}",
         env.container_name()
     );
-    // 这一台本来有容器，下次取环境必然重建：绑在它上面的会话要收到提示。
-    note_rebuilt_for_cache(conversation_id);
+    if flag_rebuild {
+        // 这一台本来有容器，下次取环境必然重建：绑在它上面的会话要收到提示。
+        note_rebuilt_for_cache(conversation_id);
+    }
     Some(env)
 }
 
@@ -2197,6 +2269,10 @@ fn drop_docker_entry(
 /// 自愈用：exec 出现连接级失败、且 envd 探活已死时先剔缓存，下一次 `acquire`
 /// 才会真正重建容器。只剔缓存不销毁——容器可能已经被 OOM / `docker stop` 带走，
 /// 对不存在的容器 `docker rm -f` 只会多一条失败日志。
+///
+/// **不打「运行环境已重建」标记**：自愈是内部动作（重建由
+/// [`super::self_heal::rebuild_env`] 自己完成），用户不该看到提示。用户可见的
+/// 重建标记来自 [`cached_docker_alive`] 判死与 `acquire_*` 的 `CreateOutcome`。
 pub fn invalidate(conversation_id: &str) {
     let cid = conversation_id.trim();
     if cid.is_empty() {
@@ -2204,18 +2280,12 @@ pub fn invalidate(conversation_id: &str) {
     }
     let cache_id = binding_for(cid).unwrap_or_else(|| cid.to_string());
     // envd / remote 缓存：条目本身不带容器名，重建由 `acquire_remote` 负责。
-    let mut dropped_remote = false;
     if let Ok(mut map) = cache().lock() {
-        if map.remove(&cache_id).is_some() {
-            dropped_remote = true;
-        }
+        map.remove(&cache_id);
     }
-    // docker 缓存：`drop_docker_entry` 自己会记日志并标记「下次必然重建」。
+    // docker 缓存：只剔条目，不打重建标记。
     if let Ok(mut map) = docker_cache().lock() {
-        drop_docker_entry(&mut map, &cache_id, "envd unreachable");
-    }
-    if dropped_remote {
-        note_rebuilt_for_cache(&cache_id);
+        drop_docker_entry(&mut map, &cache_id, "envd unreachable", false);
     }
     log::info!("sandbox cache invalidated conversation={cid} cache_id={cache_id}");
 }
@@ -3368,9 +3438,12 @@ mod tests {
         assert!(!map.contains_key(id), "停止的容器必须从缓存里剔除");
     }
 
-    /// 自愈用：`invalidate` 摘掉缓存条目并标记「下次必然重建」，但不销毁容器。
+    /// 自愈用：`invalidate` 摘掉缓存条目，但**不打**「运行环境已重建」标记。
+    ///
+    /// 自愈是内部动作（重建由 `self_heal::rebuild_env` 自己完成），用户不该看到
+    /// 提示；只有「回合开始发现容器已死」这类可见异常才提示。
     #[test]
-    fn invalidate_drops_cached_sandbox_and_flags_rebuild() {
+    fn invalidate_drops_cached_sandbox_without_rebuild_notice() {
         let conv = "conv-invalidate-self-heal";
         let container = "pointer-sbx-invalidate-self-heal";
         crate::env::docker::set_fake_container_running(container, true);
@@ -3394,14 +3467,54 @@ mod tests {
             "invalidate 必须摘掉缓存条目，下一次 acquire 才会重建"
         );
         assert!(
-            take_rebuilt_flag(conv),
-            "重建后要给绑在这台容器上的会话一次提示"
+            !take_rebuilt_flag(conv),
+            "自愈内部的重建不许弹「运行环境已重建」"
         );
         assert!(
             crate::env::docker::DockerEnv::fake_for_tests(container).is_alive_cheap(),
             "invalidate 只剔缓存，不销毁容器"
         );
         crate::env::docker::set_fake_container_running(container, true);
+    }
+
+    /// 非自愈路径（用户可见的判死）仍然要打标记：容器停了被剔除 → 下回合提示。
+    #[test]
+    fn user_visible_rebuild_still_flags() {
+        let conv = "conv-visible-rebuild-flag";
+        let container = "pointer-sbx-visible-rebuild";
+        // 先建替身（它会把自己登记成「在跑」），再模拟 `docker stop` / OOM。
+        let env = Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container));
+        crate::env::docker::set_fake_container_running(container, false);
+        let mut map: HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)> =
+            HashMap::new();
+        map.insert(conv.to_string(), (env, Instant::now()));
+        remember_binding(conv, conv);
+        let _ = take_rebuilt_flag(conv);
+
+        assert!(cached_docker_alive(&mut map, conv).is_none());
+
+        assert!(
+            take_rebuilt_flag(conv),
+            "回合开始发现容器已死 → 下回合要告诉用户环境被重建了"
+        );
+        crate::env::docker::set_fake_container_running(container, true);
+    }
+
+    /// 自愈内部的重建（quiet）连 `acquire` 里的 `CreateOutcome::Rebuilt` 也不打标。
+    #[test]
+    fn quiet_rebuild_suppresses_rebuild_flag() {
+        let conv = "conv-quiet-rebuild";
+        let _ = take_rebuilt_flag(conv);
+
+        with_quiet_rebuild(|| note_rebuilt(conv));
+
+        assert!(
+            !take_rebuilt_flag(conv),
+            "quiet 重建期间任何 note_rebuilt 都必须被吞掉"
+        );
+        // 退出 quiet 后恢复正常打标（标记不能一直是「关」的）。
+        note_rebuilt(conv);
+        assert!(take_rebuilt_flag(conv));
     }
 
     /// 工具层取环境：容器停了返回 None（调用方走 acquire 重建），不把死环境递出去。

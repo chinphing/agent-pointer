@@ -77,6 +77,7 @@ fn desktop_capabilities(desktop: bool) -> Capabilities {
 
 
 /// Remote 控制面状态（网关 + sandbox id）。
+#[derive(Clone)]
 pub struct RemoteControl {
     control_url: String,
     sandbox_id: String,

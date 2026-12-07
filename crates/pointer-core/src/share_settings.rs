@@ -12,10 +12,10 @@
 use crate::models::UserSettings;
 
 /// Overlay every share-owned field from `share` onto `user` (in place).
+///
+/// **share 只管组织策略**：服务商与「当前模型」属于平台层 / 用户层，
+/// 这里不再覆盖 `providers` / `active_provider_id` / `model`。
 pub fn apply_share_onto_user(user: &mut UserSettings, share: &UserSettings) {
-    user.providers = share.providers.clone();
-    user.active_provider_id = share.active_provider_id.clone();
-    user.model = share.model.clone();
     user.temperature = share.temperature;
     user.max_tokens = share.max_tokens;
     user.tool_approval_mode = share.tool_approval_mode.clone();
@@ -157,7 +157,6 @@ fn merge_by_presence(
 pub fn clear_share_fields(user: &mut UserSettings) {
     let defaults = UserSettings::default();
     apply_share_onto_user(user, &defaults);
-    user.providers.clear();
     user.user_coding_rules.clear();
     user.agent_ui_overrides.clear();
     user.agent_default_models.clear();
@@ -199,7 +198,60 @@ pub fn copy_personal_fields(from: &UserSettings, to: &mut UserSettings) {
     to.global_mcp_servers = from.global_mcp_servers.clone();
 }
 
-/// Whether `share` looks seeded (has at least one provider or a non-default model id).
+/// 旧 share 把 `providers` / `active_provider_id` / `model` 当共享字段。
+///
+/// 新口径下 share 只管组织策略：读盘时把这三项**取出来**（不是静默丢掉），
+/// 交给用户层继承。返回的服务商必须由调用方落盘到用户层，否则就是丢配置。
+///
+/// `source=platform` 的副本不继承：那是平台层的历史残留，重新登录会再下发。
+pub fn take_legacy_provider_ownership(share: &mut UserSettings) -> Vec<crate::models::ProviderConfig> {
+    let mut inherited: Vec<crate::models::ProviderConfig> = share
+        .providers
+        .drain(..)
+        .filter(|p| p.source.as_deref() != Some("platform"))
+        .collect();
+    for provider in &mut inherited {
+        provider.source = Some("user".into());
+    }
+    share.active_provider_id.clear();
+    share.model.clear();
+    inherited
+}
+
+/// 把继承来的服务商并进用户层：同 id 已存在时保留有密钥的那一份。
+///
+/// 返回是否真的改动了用户层（决定要不要落盘）。
+pub fn absorb_providers_into_user(
+    user: &mut UserSettings,
+    inherited: Vec<crate::models::ProviderConfig>,
+) -> bool {
+    let mut changed = false;
+    for mut provider in inherited {
+        provider.source = Some("user".into());
+        match user.providers.iter_mut().find(|p| p.id == provider.id) {
+            Some(existing) => {
+                if existing.api_key.trim().is_empty() && !provider.api_key.trim().is_empty() {
+                    existing.api_key = provider.api_key;
+                    changed = true;
+                }
+                if existing.models.is_empty() && !provider.models.is_empty() {
+                    existing.models = provider.models;
+                    changed = true;
+                }
+            }
+            None => {
+                user.providers.push(provider);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Whether `share` still looks like the legacy shape (it carried providers).
+///
+/// 迁移后恒为 `false`：providers 不再属于共享层。保留它是为了老文件 / 老测试的
+/// 可读性，新代码判断「共享层是否已建立」用 `storage::share_settings_seeded()`。
 pub fn share_looks_seeded(share: &UserSettings) -> bool {
     !share.providers.is_empty()
 }
@@ -208,55 +260,48 @@ pub fn share_looks_seeded(share: &UserSettings) -> bool {
 mod tests {
     use super::*;
 
+    /// share 只管组织策略：`providers` / `activeProviderId` / `model` 不进共享层。
     #[test]
-    fn round_trip_share_overlay_clears_from_user_file_slice() {
+    fn share_slice_no_longer_owns_providers_or_model() {
         let mut full = UserSettings::default();
         full.model = "gpt-test".into();
+        full.active_provider_id = "p1".into();
         full.theme = "dark".into();
+        full.temperature = 0.42;
+        full.user_coding_rules = "org-rule".into();
         full.debug_dump_llm_prompts = true;
-        full.providers.push(crate::models::ProviderConfig {
-            id: "p1".into(),
-            name: "P1".into(),
-            base_url: "https://example.test".into(),
-            api_key: String::new(),
-            models: vec!["m".into()],
-            reasoning_in_messages: None,
-            temperature: None,
-            top_p: None,
-            max_tokens: None,
-            context_budget_tokens: None,
-            model_configs: Default::default(),
-            enable_thinking: None,
-            thinking_budget: None,
-            reasoning_effort: None,
-            thinking_protocol: None,
-            thinking_intensity: None,
-            extra_body: None,
-            source: Some("user".into()),
-        });
+        full.providers.push(provider("p1", "sk-user"));
 
         let share = extract_share_slice(&full);
-        assert_eq!(share.model, "gpt-test");
-        assert_eq!(share.providers.len(), 1);
+        // 服务商与当前模型属于平台层 / 用户层，共享层不再持有。
+        assert!(share.providers.is_empty());
+        assert!(share.active_provider_id.is_empty());
+        assert!(share.model.is_empty());
+        // 组织策略照旧。
+        assert_eq!(share.temperature, 0.42);
+        assert_eq!(share.user_coding_rules, "org-rule");
 
         let mut user_only = full.clone();
         clear_share_fields(&mut user_only);
-        assert!(user_only.providers.is_empty());
+        // 用户自己的服务商留在用户层（不能因为「曾经是共享字段」被清掉）。
+        assert_eq!(user_only.providers.len(), 1);
+        assert_eq!(user_only.providers[0].id, "p1");
         assert_eq!(user_only.theme, "dark");
         assert!(user_only.debug_dump_llm_prompts);
 
         let mut merged = user_only;
         apply_share_onto_user(&mut merged, &share);
-        assert_eq!(merged.model, "gpt-test");
-        assert_eq!(merged.providers.len(), 1);
+        assert_eq!(merged.temperature, 0.42);
+        assert_eq!(merged.providers.len(), 1, "共享层覆盖不得动用户的服务商");
         assert_eq!(merged.theme, "dark");
     }
 
-    /// 管理员只带 `theme` 的 payload（前端/脚本部分字段保存）：
-    /// 共享层 provider / model / activeProviderId 必须原样保留。
+    /// 管理员只带 `theme` 的 payload：组织策略原样保留，服务商不进共享层。
     #[test]
-    fn merge_keeps_share_fields_absent_from_payload() {
+    fn merge_keeps_share_policy_absent_from_payload() {
         let mut existing = UserSettings::default();
+        existing.temperature = 0.3;
+        existing.user_coding_rules = "org-rule".into();
         existing.providers.push(provider("deepseek", "sk-org"));
         existing.active_provider_id = "deepseek".into();
         existing.model = "deepseek-chat".into();
@@ -266,36 +311,20 @@ mod tests {
         let keys = payload_keys(&payload);
 
         let share = merge_share_slice(&existing, &incoming, &keys);
-        assert_eq!(share.providers.len(), 1);
-        assert_eq!(share.providers[0].id, "deepseek");
-        assert_eq!(share.providers[0].api_key, "sk-org");
-        assert_eq!(share.active_provider_id, "deepseek");
-        assert_eq!(share.model, "deepseek-chat");
-    }
-
-    /// 显式 `"providers": []` 是用户主动清空 —— 必须清得掉，不能被当成「没提供」。
-    #[test]
-    fn merge_honours_explicit_empty_providers() {
-        let mut existing = UserSettings::default();
-        existing.providers.push(provider("deepseek", "sk-org"));
-        existing.active_provider_id = "deepseek".into();
-
-        let payload = serde_json::json!({ "providers": [] });
-        let incoming: UserSettings = serde_json::from_value(payload.clone()).unwrap();
-        let keys = payload_keys(&payload);
-
-        let share = merge_share_slice(&existing, &incoming, &keys);
+        assert_eq!(share.temperature, 0.3);
+        assert_eq!(share.user_coding_rules, "org-rule");
         assert!(share.providers.is_empty());
-        // 未提供的字段仍然保留。
-        assert_eq!(share.active_provider_id, "deepseek");
+        assert!(share.active_provider_id.is_empty());
+        assert!(share.model.is_empty());
     }
 
-    /// 完整 providers payload：正常替换（含显式空串 key，由调用方回填后再落盘）。
+    /// 就算 payload 带 `providers` / `model`，共享层也一律忽略。
+    ///
+    /// 这是「share 只管组织策略」的硬约束：谁能写服务商只取决于它属于平台还是用户。
     #[test]
-    fn merge_replaces_providers_when_payload_carries_them() {
+    fn share_ignores_providers_and_model_from_payload() {
         let mut existing = UserSettings::default();
-        existing.providers.push(provider("deepseek", "sk-org"));
-        existing.model = "deepseek-chat".into();
+        existing.temperature = 0.3;
 
         let payload = serde_json::json!({
             "providers": [{
@@ -305,16 +334,85 @@ mod tests {
                 "apiKey": "sk-new",
                 "models": ["qwen-plus"]
             }],
+            "activeProviderId": "qwen",
             "model": "qwen-plus"
         });
         let incoming: UserSettings = serde_json::from_value(payload.clone()).unwrap();
         let keys = payload_keys(&payload);
 
         let share = merge_share_slice(&existing, &incoming, &keys);
-        assert_eq!(share.providers.len(), 1);
-        assert_eq!(share.providers[0].id, "qwen");
-        assert_eq!(share.providers[0].api_key, "sk-new");
-        assert_eq!(share.model, "qwen-plus");
+        assert!(share.providers.is_empty(), "共享层不得再存服务商");
+        assert!(share.active_provider_id.is_empty());
+        assert!(share.model.is_empty());
+        // 未提供的组织策略仍然保留。
+        assert_eq!(share.temperature, 0.3);
+    }
+
+    /// 必测 3：share 里存着旧 `qwen-plus`，最终生效模型仍是平台/用户层的那个。
+    #[test]
+    fn legacy_share_model_never_overrides_the_effective_model() {
+        let mut share = UserSettings::default();
+        share.providers.push(provider("qwen", "sk-share"));
+        share.active_provider_id = "qwen".into();
+        share.model = "qwen-plus".into();
+
+        let mut user = UserSettings::default();
+        user.active_provider_id = "platform-llm".into();
+        user.model = "platform-model".into();
+
+        apply_share_onto_user(&mut user, &share);
+        assert_eq!(user.model, "platform-model", "share 的旧 model 不得覆盖");
+        assert_eq!(user.active_provider_id, "platform-llm");
+        assert!(user.providers.is_empty(), "share 的旧 providers 不得覆盖");
+    }
+
+    /// 必测 5（纯函数部分）：交权 + 并入用户层跑两次结果一致。
+    #[test]
+    fn provider_ownership_handoff_is_idempotent() {
+        let mut share = UserSettings::default();
+        share.providers.push(provider("deepseek", "sk-legacy"));
+        share.active_provider_id = "deepseek".into();
+        share.model = "deepseek-chat".into();
+
+        let mut user = UserSettings::default();
+        let first = take_legacy_provider_ownership(&mut share);
+        assert!(absorb_providers_into_user(&mut user, first));
+        let after_first = serde_json::to_value(&user).unwrap();
+
+        // 第二次：share 已经空了，用户层不该再变。
+        let second = take_legacy_provider_ownership(&mut share);
+        assert!(!absorb_providers_into_user(&mut user, second));
+        assert_eq!(serde_json::to_value(&user).unwrap(), after_first);
+        assert_eq!(user.providers.len(), 1);
+        assert_eq!(user.providers[0].api_key, "sk-legacy");
+    }
+
+    #[test]
+    fn legacy_share_providers_are_handed_to_user_layer() {
+        let mut share = UserSettings::default();
+        share.providers.push(provider("deepseek", "sk-legacy"));
+        let mut platform_copy = provider("qwen", "sk-platform");
+        platform_copy.source = Some("platform".into());
+        share.providers.push(platform_copy);
+        share.active_provider_id = "deepseek".into();
+        share.model = "deepseek-chat".into();
+
+        let inherited = take_legacy_provider_ownership(&mut share);
+        assert_eq!(inherited.len(), 1, "只继承非平台服务商");
+        assert_eq!(inherited[0].id, "deepseek");
+        assert_eq!(inherited[0].source.as_deref(), Some("user"));
+        assert!(share.providers.is_empty());
+        assert!(share.active_provider_id.is_empty());
+        assert!(share.model.is_empty());
+
+        let mut user = UserSettings::default();
+        assert!(absorb_providers_into_user(&mut user, inherited));
+        assert_eq!(user.providers.len(), 1);
+        assert_eq!(user.providers[0].api_key, "sk-legacy");
+
+        // 幂等：再继承一次没有东西可搬。
+        assert!(take_legacy_provider_ownership(&mut share).is_empty());
+        assert!(!absorb_providers_into_user(&mut user, Vec::new()));
     }
 
     /// 个人层：只带 `theme` 的 payload 不得重置 locale / 技能 / MCP。

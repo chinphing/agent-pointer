@@ -1725,16 +1725,16 @@ impl AppState {
             return user;
         };
         let uid = uid.to_string();
+        // 旧 share 曾把服务商 / 当前模型当共享字段：并入用户层后清空（幂等，marker 短路）。
+        storage::migrate_legacy_share_ownership(&uid);
         let mut user = storage::load_user_settings_for(&uid).unwrap_or_else(|err| {
             log::warn!("user-settings: load {uid} failed: {err:#}");
             UserSettings::default()
         });
-        // Seed share once from this user's legacy full settings (providers/keys).
         let share = storage::ensure_share_settings_seeded_from(&user);
-        // 只有「已经种过」的共享设置才覆盖个人设置。空共享（`providers` 为空，
-        // 比如 CLI 把密钥放在平台层、个人层 providers 为 []）覆盖上去会把
-        // `activeProviderId` / `model` 清空 → `no active provider selected`。
-        if crate::share_settings::share_looks_seeded(&share) {
+        // share 只管组织策略：文件存在即视为组织已建立。服务商不再由 share 覆盖，
+        // 所以「空 share 把 activeProviderId / model 清空」这个老问题不存在了。
+        if storage::share_settings_seeded() {
             crate::share_settings::apply_share_onto_user(&mut user, &share);
         }
         storage::apply_user_runtime_overlay(&mut user, &uid);
@@ -2124,6 +2124,10 @@ impl AppState {
                 crate::share_settings::copy_personal_fields(&personal, &mut to_user);
             }
             None => crate::share_settings::copy_personal_fields(&incoming, &mut to_user),
+        }
+        // 服务商属于用户层（平台副本已剔除）：payload 带了就替换，没带就保留现值。
+        if provided("providers") {
+            to_user.providers = incoming.providers.clone();
         }
         if is_admin {
             crate::share_settings::copy_privileged_fields(&incoming, &mut to_user);
@@ -2739,7 +2743,7 @@ impl AppState {
 #[cfg(test)]
 mod active_main_task_board_tests {
     use super::{AppState, FileWriteLockManager, ToolExecutionScope, bound_plugin_scope};
-    use crate::models::{DebugSessionSettings, UserRuntimeOverlay, UserSettings};
+    use crate::models::{DebugSessionSettings, UserSettings};
     use crate::platform_auth::{PlatformSession, PlatformUserSummary};
     use crate::task_board::{
         main_turn_task_board_store_key, sub_agent_task_board_store_key, BoardDocument,
@@ -3467,84 +3471,149 @@ mod active_main_task_board_tests {
         assert_eq!(p.api_key, "sk-user-new");
     }
 
-    /// 共享层（org）provider 必须对所有用户可见，即使用户自己的 overlay 是空的。
+    /// 旧 share 里的服务商必须并入用户层，且对所有用户可见。
     ///
-    /// 现场故障：两个用户 SSO 登录后发消息，run 立刻 failed
-    /// 「尚未配置 API Key（deepseek）」。provider / 密钥属于**共享层**
-    /// （`share_settings.json`），用户层只存个人偏好；身份显式化（`*_for(uid)`）
-    /// 不能把「共享层 provider 对所有用户可见」这条语义弄丢。
+    /// 现场故障（老语义）：provider / 密钥属于共享层（`share_settings.json`），
+    /// 用户层只存个人偏好。新语义下服务商属于平台层或用户层，share 只管组织策略，
+    /// 所以旧 share 里的服务商在首次加载时**迁移**进用户层，不能丢。
     ///
-    /// 这个用例不依赖人工起服务：共享层写一份 provider，用户层为空，
-    /// 直接断言有效设置（含合并后的模型设置）里拿得到 provider 与 key。
+    /// 这个用例不依赖人工起服务：共享层写一份老形状 provider，用户层为空，
+    /// 断言迁移后有效设置（含合并后的模型设置）里拿得到 provider 与 key。
     #[test]
-    fn shared_provider_visible_to_user_with_empty_overlay() {
+    fn legacy_share_provider_migrates_into_user_layer() {
         let _guard = isolate_app_data_dir();
-// 断言的是**容器档位**的 per-user 目录与按用户隔离（local 档位共用宿主目录）。
+        // 断言的是**容器档位**的 per-user 目录与按用户隔离（local 档位共用宿主目录）。
         let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
-        // 共享层：org 配好 deepseek + 密钥（落盘时加密，读回解密）。
+        // 旧共享层：org 配好 deepseek + 密钥（落盘时加密，读回解密）。
         let mut share = UserSettings::default();
         share.providers = vec![provider_fixture("deepseek", "sk-share-org", None)];
         share.active_provider_id = "deepseek".into();
         share.model = "deepseek-chat".into();
         crate::storage::save_share_settings(&share).expect("save share settings");
+        // 直接写盘模拟「迁移前」的老文件（save_share_settings 已经按新口径剥离）。
+        std::fs::write(
+            crate::storage::share_settings_path().expect("share path"),
+            serde_json::json!({
+                "providers": [{
+                    "id": "deepseek",
+                    "name": "deepseek",
+                    "baseUrl": "https://deepseek.example.com/v1",
+                    "apiKey": "sk-share-org",
+                    "models": ["deepseek-chat"]
+                }],
+                "activeProviderId": "deepseek",
+                "model": "deepseek-chat"
+            })
+            .to_string(),
+        )
+        .expect("write legacy share");
 
         let state = AppState::new();
-        // 用户层为空：没有 settings.json，也没有 runtime overlay。
-        for uid in ["portal:admin", "portal:fanwei1"] {
-            let view = state.effective_settings_view_for(Some(uid));
-            assert_eq!(
-                view.user.providers.len(),
-                1,
-                "{uid}: 共享层 provider 必须出现在用户视图里"
-            );
-            assert_eq!(view.user.providers[0].id, "deepseek");
-            assert_eq!(
-                view.user.providers[0].api_key, "sk-share-org",
-                "{uid}: 共享层密钥必须解密后可见"
-            );
-            assert_eq!(view.user.active_provider_id, "deepseek");
-            assert_eq!(view.user.model, "deepseek-chat");
+        // 旧 share 里的服务商是一次性交权：第一个加载的用户继承，之后 share 已清空。
+        // 组织级下发从此走平台层（单一权威），不再靠共享层复制给每个用户。
+        let owner = "portal:admin";
+        let view = state.effective_settings_view_for(Some(owner));
+        assert_eq!(
+            view.user.providers.len(),
+            1,
+            "{owner}: 旧共享层 provider 必须迁移进用户层"
+        );
+        assert_eq!(view.user.providers[0].id, "deepseek");
+        assert_eq!(
+            view.user.providers[0].api_key, "sk-share-org",
+            "{owner}: 迁移后密钥必须解密后可见"
+        );
 
-            // run 实际用的合并设置同样要带 key（这是「尚未配置 API Key」的判定点）。
-            let merged = state.effective_settings_for(Some(uid));
-            assert_eq!(
-                merged.active_provider_id, "deepseek",
-                "{uid}: active provider 必须来自共享层"
-            );
-            assert_eq!(
-                merged.api_key, "sk-share-org",
-                "{uid}: run 拿到的有效设置必须含共享层密钥"
-            );
-        }
+        // run 实际用的合并设置同样要带 key（这是「尚未配置 API Key」的判定点）。
+        let merged = state.effective_settings_for(Some(owner));
+        assert_eq!(
+            merged.active_provider_id, "deepseek",
+            "{owner}: active provider 必须来自迁移后的用户层"
+        );
+        assert_eq!(
+            merged.api_key, "sk-share-org",
+            "{owner}: run 拿到的有效设置必须含迁移过来的密钥"
+        );
 
-        // 用户 overlay 只覆盖个人字段，不覆盖共享层 provider。
-        crate::storage::save_user_runtime_overlay(
-            "portal:fanwei1",
-            &UserRuntimeOverlay {
-                terminal_env_overrides: Some(
-                    [("POINTER_ONLY_ME".to_string(), "1".to_string())]
-                        .into_iter()
-                        .collect(),
-                ),
-                max_parallel_tool_calls: Some(2),
-                max_parallel_sub_agents: None,
-            },
-        )
-        .expect("save overlay");
-        let view = state.effective_settings_view_for(Some("portal:fanwei1"));
-        assert_eq!(view.user.providers.len(), 1);
-        assert_eq!(view.user.providers[0].api_key, "sk-share-org");
-        assert_eq!(view.user.max_parallel_tool_calls, Some(2));
+        // 迁移后 share 不再持有服务商 / 模型。
+        let after = crate::storage::load_share_settings();
+        assert!(after.providers.is_empty(), "迁移后 share 不得再有服务商");
+        assert!(after.model.is_empty());
+
+        // 第二个用户不会再从 share 继承（旧值已经交给第一个用户，share 已清空）。
+        let other = state.effective_settings_view_for(Some("portal:fanwei1"));
+        assert!(
+            other.user.providers.is_empty(),
+            "交权只发生一次；组织级下发走平台层"
+        );
     }
 
-    /// 管理员部分字段保存（`PUT {"theme":"dark"}`）不得清空共享层 provider。
+    /// 必测 5：文件级迁移幂等 —— 跑两次结果一致，第二次不再改动。
+    #[test]
+    fn legacy_share_ownership_migration_is_idempotent() {
+        let _guard = isolate_app_data_dir();
+        let uid = "portal:admin";
+        std::fs::write(
+            crate::storage::share_settings_path().expect("share path"),
+            serde_json::json!({
+                "providers": [{
+                    "id": "deepseek",
+                    "name": "deepseek",
+                    "baseUrl": "https://deepseek.example.com/v1",
+                    "apiKey": "sk-legacy",
+                    "models": ["deepseek-chat"]
+                }],
+                "activeProviderId": "deepseek",
+                "model": "deepseek-chat",
+                "userCodingRules": "org-rule"
+            })
+            .to_string(),
+        )
+        .expect("write legacy share");
+
+        assert!(
+            crate::storage::migrate_legacy_share_ownership(uid),
+            "第一次必须迁移"
+        );
+        let share_after_first = std::fs::read_to_string(
+            crate::storage::share_settings_path().expect("share path"),
+        )
+        .expect("read share");
+        let user_after_first = crate::storage::load_user_settings_for(uid).expect("load user");
+        assert_eq!(user_after_first.providers.len(), 1);
+        assert_eq!(user_after_first.providers[0].api_key, "sk-legacy");
+        assert_eq!(user_after_first.model, "deepseek-chat");
+        assert!(share_after_first.contains("org-rule"), "组织策略要留住");
+        assert!(
+            !share_after_first.contains("sk-legacy"),
+            "服务商不得再留在 share"
+        );
+
+        // 第二次：marker 短路，什么都没动。
+        assert!(
+            !crate::storage::migrate_legacy_share_ownership(uid),
+            "第二次不得再迁移"
+        );
+        let share_after_second = std::fs::read_to_string(
+            crate::storage::share_settings_path().expect("share path"),
+        )
+        .expect("read share");
+        let user_after_second = crate::storage::load_user_settings_for(uid).expect("load user");
+        assert_eq!(share_after_second, share_after_first);
+        assert_eq!(
+            serde_json::to_value(&user_after_second).unwrap(),
+            serde_json::to_value(&user_after_first).unwrap()
+        );
+    }
+
+    /// 管理员部分字段保存（`PUT {"theme":"dark"}`）不得清空组织策略。
     ///
     /// 现场故障：脚本/客户端只发部分字段时，反序列化后的 `incoming` 里
-    /// providers / model / activeProviderId 都是默认值，旧实现整段覆盖
-    /// `share_settings.json`，于是所有用户立刻「尚未配置 API Key」。
+    /// 组织字段都是默认值，旧实现整段覆盖 `share_settings.json`。
     /// 现在按 payload 的**字段存在性**合并：没出现的键保留，显式空值才清空。
+    /// 服务商则一律不进共享层（属于平台层 / 用户层）。
     #[test]
-    fn admin_partial_settings_payload_keeps_share_providers() {
+    fn admin_partial_settings_payload_keeps_org_policy() {
         let _guard = isolate_app_data_dir();
         let _operator = crate::session_user_env::SessionUserIdGuard::enter(
             "ops-partial-save-1".to_string(),
@@ -3556,32 +3625,20 @@ mod active_main_task_board_tests {
         assert!(state.is_admin_session(), "用例要求管理员会话");
 
         let mut share = UserSettings::default();
-        share.providers = vec![provider_fixture("deepseek", "sk-share-org", None)];
-        share.active_provider_id = "deepseek".into();
-        share.model = "deepseek-chat".into();
+        share.user_coding_rules = "org-rule".into();
+        share.temperature = 0.3;
         crate::storage::save_share_settings(&share).expect("seed share settings");
 
-        // 1. 只带 theme：共享层 provider / model / activeProviderId 必须原样保留。
+        // 1. 只带 theme：组织策略必须原样保留。
         state
             .update_user_settings_from_json(&serde_json::json!({ "theme": "dark" }))
             .expect("partial save");
         let kept = crate::storage::load_share_settings();
-        assert_eq!(kept.providers.len(), 1, "只带 theme 不得清空共享层 provider");
-        assert_eq!(kept.providers[0].id, "deepseek");
-        assert_eq!(kept.providers[0].api_key, "sk-share-org");
-        assert_eq!(kept.active_provider_id, "deepseek");
-        assert_eq!(kept.model, "deepseek-chat");
+        assert_eq!(kept.user_coding_rules, "org-rule", "只带 theme 不得清空组织策略");
+        assert_eq!(kept.temperature, 0.3);
         assert_eq!(state.load_user_settings().theme, "dark");
 
-        // 2. 显式 `"providers": []` 是主动清空 —— 必须清得掉。
-        state
-            .update_user_settings_from_json(&serde_json::json!({ "providers": [] }))
-            .expect("clear providers");
-        let cleared = crate::storage::load_share_settings();
-        assert!(cleared.providers.is_empty(), "显式空数组必须能清空");
-        assert_eq!(cleared.model, "deepseek-chat", "未提供的 model 仍保留");
-
-        // 3. 完整 providers payload：正常替换。
+        // 2. payload 带 providers / model：共享层一律忽略（服务商不归 share）。
         state
             .update_user_settings_from_json(&serde_json::json!({
                 "providers": [{
@@ -3594,13 +3651,11 @@ mod active_main_task_board_tests {
                 "activeProviderId": "qwen",
                 "model": "qwen-plus"
             }))
-            .expect("full save");
-        let replaced = crate::storage::load_share_settings();
-        assert_eq!(replaced.providers.len(), 1);
-        assert_eq!(replaced.providers[0].id, "qwen");
-        assert_eq!(replaced.providers[0].api_key, "sk-qwen");
-        assert_eq!(replaced.active_provider_id, "qwen");
-        assert_eq!(replaced.model, "qwen-plus");
+            .expect("save with providers");
+        let after = crate::storage::load_share_settings();
+        assert!(after.providers.is_empty(), "共享层不得存服务商");
+        assert!(after.model.is_empty());
+        assert_eq!(after.user_coding_rules, "org-rule", "组织策略仍保留");
     }
 
     /// 用户层（个人字段）同样按 payload 的**键存在性**合并。

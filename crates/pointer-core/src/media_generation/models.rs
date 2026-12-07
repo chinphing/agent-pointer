@@ -89,8 +89,21 @@ fn first_generation_provider_id(settings: &ModelSettings) -> String {
 }
 
 /// Provider from settings `mediaModelOverrides.*Generation` only (not tool args).
+///
+/// 有 `modelId` 就按 id 反查服务商（唯一权威）；只有老形状时才用「模型名猜方言」
+/// 兜底，因为那是老数据里唯一还剩下的线索。
 fn resolve_provider_id(settings: &ModelSettings, model_ref: Option<&AgentModelRef>) -> String {
     if let Some(r) = model_ref {
+        if let Some(resolved) = crate::models::resolve_model_ref(
+            settings,
+            r.model_id.as_deref(),
+            &r.provider_id,
+            &r.model,
+        ) {
+            if !resolved.provider_id.trim().is_empty() {
+                return resolved.provider_id;
+            }
+        }
         let pid = r.provider_id.trim();
         if !pid.is_empty() {
             return pid.to_string();
@@ -121,6 +134,10 @@ pub fn resolve_generation_config(
 ) -> anyhow::Result<ResolvedGenerationConfig> {
     let overrides = &settings.media_model_overrides;
     let model_ref = pick_override(overrides, kind);
+    // 引用先按 id 解析出「服务商 + 模型名」，解析不出来才回落到老形状。
+    let resolved = model_ref.and_then(|r| {
+        crate::models::resolve_model_ref(settings, r.model_id.as_deref(), &r.provider_id, &r.model)
+    });
     let provider_id = resolve_provider_id(settings, model_ref);
 
     let provider = settings
@@ -154,10 +171,15 @@ pub fn resolve_generation_config(
         );
     }
 
-    let model = model_ref
-        .map(|r| r.model.trim())
+    let model = resolved
+        .as_ref()
+        .map(|r| r.model.trim().to_string())
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+        .or_else(|| {
+            model_ref
+                .map(|r| r.model.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| default_model_for_provider(&provider.id, kind).to_string());
 
     Ok(ResolvedGenerationConfig {
@@ -358,10 +380,7 @@ mod tests {
                 source: None,
             },
         ];
-        settings.media_model_overrides.video_generation = Some(AgentModelRef {
-            provider_id: "doubao".into(),
-            model: "doubao-seedance-2-0-fast-260128".into(),
-        });
+        settings.media_model_overrides.video_generation = Some(AgentModelRef { provider_id: "doubao".into(), model: "doubao-seedance-2-0-fast-260128".into(), model_id: None });
         let cfg = resolve_generation_config(&settings, GenerationKind::Video).expect("config");
         assert_eq!(cfg.model, "doubao-seedance-2-0-fast-260128");
         assert_eq!(cfg.provider_id, "doubao");
@@ -393,10 +412,7 @@ mod tests {
             extra_body: None,
             source: None,
         }];
-        settings.media_model_overrides.video_generation = Some(AgentModelRef {
-            provider_id: "qwen".into(),
-            model: "happyhorse-1.0-t2v".into(),
-        });
+        settings.media_model_overrides.video_generation = Some(AgentModelRef { provider_id: "qwen".into(), model: "happyhorse-1.0-t2v".into(), model_id: None });
         let cfg = resolve_generation_config(&settings, GenerationKind::Video).expect("config");
         assert_eq!(cfg.model, "happyhorse-1.0-t2v");
         assert_eq!(cfg.provider_id, "qwen");

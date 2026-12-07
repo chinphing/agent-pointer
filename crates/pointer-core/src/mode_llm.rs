@@ -1,6 +1,8 @@
 //! Performance mode → LLM resolution for general/coder agents and media understanding.
 
-use crate::models::{AgentModelRef, ComputerTierLlmConfig, ModelSettings};
+use crate::models::{
+    resolve_model_ref, AgentModelRef, ComputerTierLlmConfig, ModelSettings,
+};
 
 pub const PERFORMANCE_MODE_FAST: &str = "fast";
 pub const PERFORMANCE_MODE_STANDARD: &str = "standard";
@@ -64,11 +66,17 @@ pub fn resolve_sub_agent_performance_mode(
     PERFORMANCE_MODE_STANDARD
 }
 
-fn tier_cfg_to_ref(cfg: &ComputerTierLlmConfig) -> AgentModelRef {
-    AgentModelRef {
-        provider_id: cfg.provider_id.trim().to_string(),
-        model: cfg.model.trim().to_string(),
-    }
+/// 档位配置 → 引用：有 `modelId` 走 id，没有才退回老形状。
+///
+/// 两条路都收敛到 [`resolve_model_ref`]：这里不做任何「按名字猜服务商」的判断。
+fn tier_cfg_to_ref(settings: &ModelSettings, cfg: &ComputerTierLlmConfig) -> Option<AgentModelRef> {
+    resolve_model_ref(
+        settings,
+        cfg.model_id.as_deref(),
+        &cfg.provider_id,
+        &cfg.model,
+    )
+    .map(|resolved| resolved.to_ref())
 }
 
 /// Stored tier for `agent_id`, falling back to `default_mode` when unset.
@@ -97,9 +105,16 @@ pub fn agent_performance_mode(settings: &ModelSettings, agent_id: &str) -> &'sta
 
 pub fn resolve_agent_mode_llm(settings: &ModelSettings, agent_id: &str) -> Option<AgentModelRef> {
     if let Some(cfg) = resolve_agent_mode_llm_config(settings, agent_id) {
-        return Some(tier_cfg_to_ref(cfg));
+        return tier_cfg_to_ref(settings, cfg);
     }
-    settings.agent_default_models.get(agent_id.trim()).cloned()
+    let pref = settings.agent_default_models.get(agent_id.trim())?;
+    resolve_model_ref(
+        settings,
+        pref.model_id.as_deref(),
+        &pref.provider_id,
+        &pref.model,
+    )
+    .map(|resolved| resolved.to_ref())
 }
 
 /// Resolve the `agentModeLlm` entry for an explicit `mode`.
@@ -119,7 +134,7 @@ pub fn resolve_agent_mode_llm_config_for_mode<'a>(
     }
     let inner = settings.agent_mode_llm.get(key)?;
     let cfg = inner.get(mode)?;
-    if cfg.model.trim().is_empty() {
+    if !cfg.is_configured() {
         return None;
     }
     Some(cfg)
@@ -143,7 +158,7 @@ pub fn resolve_media_understanding_config<'a>(
     kind: &str,
 ) -> Option<&'a ComputerTierLlmConfig> {
     let cfg = settings.media_understanding.get(kind.trim())?;
-    if cfg.model.trim().is_empty() {
+    if !cfg.is_configured() {
         return None;
     }
     Some(cfg)
@@ -151,13 +166,12 @@ pub fn resolve_media_understanding_config<'a>(
 
 pub fn resolve_media_understanding_model(settings: &ModelSettings, kind: &str) -> AgentModelRef {
     if let Some(cfg) = resolve_media_understanding_config(settings, kind) {
-        return tier_cfg_to_ref(cfg);
+        if let Some(resolved) = tier_cfg_to_ref(settings, cfg) {
+            return resolved;
+        }
     }
-    // 媒体理解未配置时返回空引用，由调用方按「未配置 API Key」处理。
-    AgentModelRef {
-        provider_id: String::new(),
-        model: String::new(),
-    }
+    // 媒体理解未配置（或 id 解析不出来）时返回空引用，由调用方按「未配置」处理。
+    AgentModelRef::empty()
 }
 
 #[cfg(test)]
@@ -176,6 +190,7 @@ mod tests {
             ComputerTierLlmConfig {
                 provider_id: "qwen".into(),
                 model: model.into(),
+            model_id: None,
                 enable_thinking: true,
                 thinking_budget: Some(2048),
                 reasoning_effort: None,
@@ -215,6 +230,7 @@ mod tests {
             ComputerTierLlmConfig {
                 provider_id: "qwen".into(),
                 model: "qwen3.8-flash".into(),
+            model_id: None,
                 enable_thinking: false,
                 thinking_budget: None,
                 reasoning_effort: None,

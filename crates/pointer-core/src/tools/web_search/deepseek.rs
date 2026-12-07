@@ -276,13 +276,21 @@ fn explicit_search_choice(
         info!("web_search explicit model from POINTER_WEB_SEARCH_MODEL={model}");
         return Some(choice_from_provider_and_model(settings, "", model));
     }
-    let single = settings.web_search_llm.model.trim();
-    if !single.is_empty() {
-        return Some(choice_from_provider_and_model(
+    let single = &settings.web_search_llm;
+    if single.is_configured() {
+        // 联网搜索模型同样是引用：有 `modelId` 按 id 反查，没有才用老形状。
+        if let Some(resolved) = crate::models::resolve_model_ref(
             settings,
-            &settings.web_search_llm.provider_id,
-            single,
-        ));
+            single.model_id.as_deref(),
+            &single.provider_id,
+            &single.model,
+        ) {
+            return Some(choice_from_provider_and_model(
+                settings,
+                &resolved.provider_id,
+                &resolved.model,
+            ));
+        }
     }
     let legacy = settings.web_search_model.trim();
     if !legacy.is_empty() {
@@ -735,6 +743,7 @@ mod tests {
         s.web_search_llm = ComputerTierLlmConfig {
             provider_id: "qwen".into(),
             model: "qwen3.8-max".into(),
+            model_id: None,
             enable_thinking: false,
             thinking_budget: None,
             reasoning_effort: None,
@@ -794,6 +803,7 @@ mod tests {
         s.web_search_llm = ComputerTierLlmConfig {
             provider_id: "deepseek".into(),
             model: "deepseek-v4-pro".into(),
+            model_id: None,
             enable_thinking: true,
             thinking_budget: None,
             reasoning_effort: None,

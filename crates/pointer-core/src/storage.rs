@@ -417,8 +417,12 @@ pub fn share_settings_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("share_settings.json"))
 }
 
-fn share_settings_migrated_flag_path() -> Result<PathBuf> {
-    Ok(data_dir()?.join("share_settings.seeded"))
+/// 「旧 share 的 providers/model 已迁移进用户层」的标记。
+///
+/// 与 `share_settings.seeded`（历史遗留、无人读）分开：保存 share 不能顺手把迁移
+/// 标记写上，否则还没迁移就先短路，旧服务商会静默丢掉。
+fn share_settings_ownership_flag_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("share_settings.ownership"))
 }
 /// 当前这份设置属于谁：只认**显式**身份（工具上下文 → 同步紧作用域 → 回合快照）。
 ///
@@ -1381,23 +1385,95 @@ fn prune_share_settings_backups(dir: &std::path::Path) {
 }
 
 /// Load org-wide `share_settings.json`. Missing/corrupt → defaults.
+///
+/// **share 只管组织策略**：老文件里的 `providers` / `activeProviderId` / `model`
+/// 在读入时就被剥离，绝不参与覆盖用户设置（迁移见
+/// [`migrate_legacy_share_ownership`]）。
 pub fn load_share_settings() -> UserSettings {
-    let Ok(path) = share_settings_path() else {
+    let Some(mut share) = read_share_settings_file() else {
         return UserSettings::default();
     };
+    let _ = crate::share_settings::take_legacy_provider_ownership(&mut share);
+    share
+}
+
+/// 原样读盘（含已解密的密钥），不剥离旧所有权字段：只给迁移用。
+fn read_share_settings_file() -> Option<UserSettings> {
+    let Ok(path) = share_settings_path() else {
+        return None;
+    };
     let Ok(raw) = fs::read_to_string(&path) else {
-        return UserSettings::default();
+        return None;
     };
     match serde_json::from_str::<UserSettings>(&raw) {
         Ok(mut share) => {
             decrypt_provider_keys_inline(&mut share.providers);
-            share
+            Some(share)
         }
         Err(err) => {
             log::warn!("share-settings: parse {} failed: {err}", path.display());
-            UserSettings::default()
+            None
         }
     }
+}
+
+/// `share_settings.json` 是否已经建立（= 组织策略是否下发过）。
+///
+/// providers 不再属于共享层，`share_looks_seeded`（看服务商）不再能回答这个问题。
+pub fn share_settings_seeded() -> bool {
+    share_settings_path()
+        .map(|path| path.is_file())
+        .unwrap_or(false)
+}
+
+/// 迁移：旧 share 曾拥有 `providers` / `activeProviderId` / `model`。
+///
+/// 新口径下服务商属于平台层或用户层，share 只管组织策略。迁移把旧 share 里的
+/// 非平台服务商**并入用户层**（不丢配置），再清空 share 并落盘
+/// （[`save_share_settings`] 会先备份旧文件）。
+///
+/// 幂等：`share_settings.seeded` 标记存在即短路；写回失败不写标记，下次重试。
+pub fn migrate_legacy_share_ownership(uid: &str) -> bool {
+    let Ok(marker) = share_settings_ownership_flag_path() else {
+        return false;
+    };
+    if marker.exists() {
+        return false;
+    }
+    let Some(mut share) = read_share_settings_file() else {
+        // 没有可解析的 share 文件：没有东西可迁，打标记避免每次读都探一遍。
+        let _ = fs::write(&marker, b"1");
+        return false;
+    };
+    // 旧 share 里「当前模型」也是共享字段：用户层没设过就继承，否则用户会突然
+    // 「没有可用模型」。服务商先迁移，继承来的模型才有地方落地。
+    let legacy_active_provider = share.active_provider_id.trim().to_string();
+    let legacy_model = share.model.trim().to_string();
+    let inherited = crate::share_settings::take_legacy_provider_ownership(&mut share);
+    let count = inherited.len();
+    let mut user = load_user_settings_for(uid).unwrap_or_default();
+    let mut changed = crate::share_settings::absorb_providers_into_user(&mut user, inherited);
+    if user.active_provider_id.trim().is_empty() && !legacy_active_provider.is_empty() {
+        user.active_provider_id = legacy_active_provider;
+        changed = true;
+    }
+    if user.model.trim().is_empty() && !legacy_model.is_empty() {
+        user.model = legacy_model;
+        changed = true;
+    }
+    if changed {
+        if let Err(err) = save_user_settings_for(uid, &user) {
+            log::warn!("share-settings: 继承的服务商写回用户层失败: {err:#}");
+            return false;
+        }
+        log::info!("share-settings: 旧 share 的 {count} 个服务商已并入用户层");
+    }
+    if let Err(err) = save_share_settings(&share) {
+        log::warn!("share-settings: 迁移写回失败: {err:#}");
+        return false;
+    }
+    let _ = fs::write(&marker, b"1");
+    changed
 }
 
 /// Persist org-wide share settings (admin path). Encrypts provider keys inline.
@@ -1430,29 +1506,16 @@ pub fn save_share_settings(share: &UserSettings) -> Result<()> {
         to_save.providers.len(),
         to_save.model
     );
-    let _ = fs::write(share_settings_migrated_flag_path()?, b"1");
     Ok(())
 }
 
-/// Seed `share_settings.json` once from a user's full settings if share is empty.
-pub fn ensure_share_settings_seeded_from(user: &UserSettings) -> UserSettings {
-    let existing = load_share_settings();
-    if crate::share_settings::share_looks_seeded(&existing) {
-        return existing;
-    }
-    if !crate::share_settings::share_looks_seeded(user) {
-        return existing;
-    }
-    let share = crate::share_settings::extract_share_slice(user);
-    if let Err(err) = save_share_settings(&share) {
-        log::warn!("share-settings: seed failed: {err:#}");
-        return existing;
-    }
-    log::info!(
-        "share-settings: seeded from user settings providers={}",
-        share.providers.len()
-    );
-    share
+/// 旧行为：share 为空时从用户设置种一份（含 providers / model）。
+///
+/// **share 不再拥有 providers / model**，seed 没有意义了：保留函数只为调用方稳定，
+/// 直接返回现值。服务商的归属由平台层下发，或由
+/// [`migrate_legacy_share_ownership`] 迁进用户层。
+pub fn ensure_share_settings_seeded_from(_user: &UserSettings) -> UserSettings {
+    load_share_settings()
 }
 
 /// Persist settings into `{home}/.pointer/settings.json` for `uid`.
@@ -1464,8 +1527,14 @@ pub fn save_user_settings_for(uid: &str, user: &UserSettings) -> Result<()> {
     ensure_legacy_settings_migrated_for(uid);
     let mut to_save = user.clone();
     to_save.media_oss = Default::default();
-    // Share layer owns providers / model / generation / parallel caps.
+    // Share layer owns org policy only; providers belong to the platform or the user.
     crate::share_settings::clear_share_fields(&mut to_save);
+    // 平台下发的服务商是运行时注入，不落用户文件（和 share 落盘同一口径）。
+    to_save
+        .providers
+        .retain(|p| p.source.as_deref() != Some("platform"));
+    // 双读单写：落盘前把引用收敛成 `modelId`（解析不出来就保留老形状，不丢配置）。
+    let _ = crate::models::ensure_user_settings_model_ref_ids(&mut to_save);
     // 运行时设置写在该用户的 runtime.json，不进 settings.json。
     to_save.terminal_env_overrides.clear();
     to_save.max_parallel_tool_calls = None;
@@ -2788,38 +2857,21 @@ mod share_settings_backup_tests {
     fn save_keeps_previous_share_file_as_backup() {
         with_temp_data_dir(|dir| {
             let mut first = UserSettings::default();
-            first.providers.push(crate::models::ProviderConfig {
-                id: "deepseek".into(),
-                name: "deepseek".into(),
-                base_url: "https://deepseek.example.com/v1".into(),
-                api_key: "sk-org".into(),
-                models: vec!["deepseek-chat".into()],
-                reasoning_in_messages: None,
-                temperature: None,
-                top_p: None,
-                max_tokens: None,
-                context_budget_tokens: None,
-                model_configs: Default::default(),
-                enable_thinking: None,
-                thinking_budget: None,
-                reasoning_effort: None,
-                thinking_protocol: None,
-                thinking_intensity: None,
-                extra_body: None,
-                source: Some("user".into()),
-            });
+            first.user_coding_rules = "org-rule-1".into();
+            first.temperature = 0.3;
             save_share_settings(&first).expect("first save");
             // 第一次保存时还没有文件 → 不产生备份。
             assert!(backup_files(dir).is_empty());
             let before = fs::read_to_string(share_settings_path().unwrap()).expect("read share");
+            assert!(before.contains("org-rule-1"));
 
-            // 第二次保存（这里模拟把 providers 写空）→ 旧内容必须留在备份里。
+            // 第二次保存（组织策略改掉）→ 旧内容必须留在备份里。
             save_share_settings(&UserSettings::default()).expect("second save");
             let backups = backup_files(dir);
             assert_eq!(backups.len(), 1, "备份应生成一份: {backups:?}");
             let backed_up = fs::read_to_string(&backups[0]).expect("read backup");
             assert_eq!(backed_up, before, "备份必须是覆盖前的内容");
-            assert!(backed_up.contains("deepseek"));
+            assert!(backed_up.contains("org-rule-1"));
             // 备份名带时间戳，便于人工找回。
             let name = backups[0].file_name().unwrap().to_string_lossy().to_string();
             assert!(

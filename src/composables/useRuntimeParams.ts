@@ -1,5 +1,6 @@
 import type { Ref } from 'vue'
 import type { ModelRuntimeOverrides, ProviderConfig } from '../types/chat'
+import { normalizeModelId } from '../lib/modelCatalog'
 import { t } from '../i18n'
 import {
   DEFAULT_THINKING_BUDGET,
@@ -607,6 +608,9 @@ export function hasEffectiveModelOverride(
     return true
   }
   // Keep explicit capability flags from catalog / user checkboxes.
+  if (normalizeModelId(o.modelId)) {
+    return true
+  }
   if (o.supportsVision !== undefined) {
     return true
   }
@@ -653,6 +657,8 @@ export function sanitizeProviderModelConfigs(
     const o = src[id]
     if (!o) continue
     const clean: ModelRuntimeOverrides = {}
+    const modelId = normalizeModelId(o.modelId)
+    if (modelId) clean.modelId = modelId
     if (o.reasoningInMessages !== undefined) clean.reasoningInMessages = o.reasoningInMessages
     if (o.temperature !== undefined) clean.temperature = o.temperature
     if (o.topP !== undefined) clean.topP = o.topP

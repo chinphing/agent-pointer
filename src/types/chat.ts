@@ -526,6 +526,11 @@ export interface ConversationSearchHit {
 
 /** Per-model API/runtime overrides; unset fields inherit from the parent provider. */
 export interface ModelRuntimeOverrides {
+  /**
+   * 平台下发的模型 id（32 位小写 hex）。模型能力的唯一键：显式值优先，
+   * 缺失时由后端派生；前端只认显式值，不自己派生。
+   */
+  modelId?: string
   reasoningInMessages?: boolean
   temperature?: number
   /** Nucleus sampling (`top_p` on wire). */
@@ -640,9 +645,17 @@ export interface ProviderConfig {
   source?: 'user' | 'platform'
 }
 
+/**
+ * 一条模型引用（agent 默认 / 媒体生成 / 媒体理解…）。
+ *
+ * 双读单写：磁盘/HTTP 上有显式 `modelId` 时只写 id；老数据仍是
+ * `{providerId, model}`。内存里解析出的引用两者都带，方便展示。
+ */
 export interface AgentModelRef {
   providerId: string
   model: string
+  /** 目录里的显式模型 id；空 = 这个模型没有显式 id。 */
+  modelId?: string
 }
 
 /** How eagerly leads may delegate to the `computer` (desktop) agent. */
@@ -760,6 +773,8 @@ export interface MediaOssConfig {
 export interface PerformanceModeLlmConfig {
   providerId: string
   model: string
+  /** 目录里的显式模型 id；有 id 时它是权威键（providerId/model 仅供展示）。 */
+  modelId?: string
   enableThinking?: boolean
   thinkingBudget?: number
   /** DeepSeek / effort protocol: `high` | `max`. */
@@ -777,12 +792,16 @@ export interface PerformanceModeLlmConfig {
 export interface TierPipelineLlm {
   locate?: string
   locateProviderId?: string
+  /** 显式模型 id：有 id 时只写这个键。 */
+  locateModelId?: string
   locateThinkingIntensity?: ThinkingIntensity
   locateVerify?: string
   locateVerifyProviderId?: string
+  locateVerifyModelId?: string
   locateVerifyThinkingIntensity?: ThinkingIntensity
   verify?: string
   verifyProviderId?: string
+  verifyModelId?: string
   verifyThinkingIntensity?: ThinkingIntensity
 }
 
@@ -792,6 +811,11 @@ export interface ComputerPipelineLlmSettings {
   position?: string
   verify?: string
   locate?: string
+  /** 显式模型 id：有 id 时只写这个键，`*ProviderId` / 名字只用于老数据。 */
+  decisionModelId?: string
+  positionModelId?: string
+  verifyModelId?: string
+  locateModelId?: string
   decisionProviderId?: string
   positionProviderId?: string
   verifyProviderId?: string
@@ -805,6 +829,7 @@ export interface ComputerPipelineLlmSettings {
   /** Locate verifier model; empty = follow `locate`. */
   locateVerify?: string
   locateVerifyProviderId?: string
+  locateVerifyModelId?: string
   /** Unset = follow the locate phase's thinking intensity. */
   locateVerifyThinkingIntensity?: ThinkingIntensity
   /** Keyed by tier (`fast` / `standard` / `expert`). Absent = inherit global. */
@@ -828,6 +853,8 @@ export interface DebugSessionSettings {
 /** 平台模型条目（name + 可选模型级参数；未设置的字段继承服务商默认）。 */
 export interface PlatformProviderModelTemplate {
   name: string
+  /** 平台下发的模型 id（32 位小写 hex）；缺失时后端派生，前端不派生。 */
+  modelId?: string
   reasoningInMessages?: boolean
   temperature?: number
   topP?: number

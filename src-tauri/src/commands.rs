@@ -1938,10 +1938,34 @@ pub struct CreateCronJobArgs {
     /// comma-separated, "all"). Empty / None = no IM push after the run.
     #[serde(default)]
     pub deliver: Option<String>,
+    /// Optional per-job model tier (`fast` / `standard` / `expert`). Empty /
+    /// None = no override: every firing follows the agent default chain.
+    #[serde(default)]
+    pub performance_mode: Option<String>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// Validate a cron job `performanceMode` payload.
+///
+/// `None` / blank means "no per-job override" (the run follows the agent
+/// default chain). Anything else must be a known tier; aliases normalise the
+/// same way as the HTTP management API so both entry points accept exactly the
+/// same values.
+fn parse_cron_performance_mode(raw: Option<&str>) -> Result<Option<&'static str>, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(v) => pointer_core::mode_llm::parse_performance_mode(v)
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "invalid performanceMode '{v}': expected one of {}",
+                    pointer_core::mode_llm::PERFORMANCE_MODES.join(", ")
+                )
+            }),
+    }
 }
 
 #[tauri::command]
@@ -1988,6 +2012,7 @@ pub fn create_cron_job(
         deliver.as_deref(),
         &channel_gateway.config(),
     )?;
+    let performance_mode = parse_cron_performance_mode(args.performance_mode.as_deref())?;
     let owner_user_id = state
         .active_platform_auth()
         .platform_user_id()
@@ -2009,10 +2034,9 @@ pub fn create_cron_job(
         // copies it onto the job's cron session row so the run resolves the
         // creator's environment tier / settings / memory.
         owner_user_id: owner_user_id.as_deref(),
-        // Desktop IPC does not accept a tier yet (the Automation UI that would
-        // send it ships separately); jobs created here follow the agent default
-        // chain exactly as before.
-        performance_mode: None,
+        // Desktop-created jobs may pin a tier (Automation settings UI); blank
+        // keeps following the agent default chain.
+        performance_mode,
     };
     let inserted = state
         .session_index
@@ -2042,6 +2066,9 @@ pub struct UpdateCronJobArgs {
     pub enabled: Option<bool>,
     /// Optional Run → IM deliver spec. Pass empty string to clear.
     pub deliver: Option<String>,
+    /// Optional per-job model tier. Pass empty string to clear the override,
+    /// a tier name to change it, or omit the field to leave it untouched.
+    pub performance_mode: Option<String>,
 }
 
 #[tauri::command]
@@ -2073,6 +2100,17 @@ pub fn update_cron_job(
         let ok = state
             .session_index
             .cron_jobs_update_deliver(&job_id, deliver.as_deref())
+            .map_err(|e| e.to_string())?;
+        if !ok {
+            return Err(format!("cron job not found: {job_id}"));
+        }
+    }
+    if let Some(ref mode) = args.performance_mode {
+        // Empty string clears the override; a tier name changes it.
+        let mode = parse_cron_performance_mode(Some(mode))?;
+        let ok = state
+            .session_index
+            .cron_jobs_update_performance_mode(&job_id, mode)
             .map_err(|e| e.to_string())?;
         if !ok {
             return Err(format!("cron job not found: {job_id}"));
@@ -2324,5 +2362,24 @@ mod desktop_tests {
             .await
             .expect("命令不应报错");
         assert!(got.is_none(), "没有容器时不能返回端点");
+    }
+
+    /// 桌面 IPC 的档位校验必须与 HTTP 管理接口一致：空 / 空白 = 不覆盖，
+    /// 别名归一，未知值报错且错误里列出合法取值。
+    #[test]
+    fn cron_performance_mode_matches_http_validation() {
+        assert_eq!(parse_cron_performance_mode(None), Ok(None));
+        assert_eq!(parse_cron_performance_mode(Some("   ")), Ok(None));
+        assert_eq!(parse_cron_performance_mode(Some(" expert ")), Ok(Some("expert")));
+        assert_eq!(parse_cron_performance_mode(Some("QUICK")), Ok(Some("fast")));
+        assert_eq!(
+            parse_cron_performance_mode(Some("standard")),
+            Ok(Some("standard"))
+        );
+        let err = parse_cron_performance_mode(Some("turbo")).expect_err("未知档位必须拒绝");
+        assert!(err.contains("turbo"), "{err}");
+        for tier in pointer_core::mode_llm::PERFORMANCE_MODES {
+            assert!(err.contains(tier), "错误信息要列出 {tier}: {err}");
+        }
     }
 }

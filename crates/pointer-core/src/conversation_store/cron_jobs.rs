@@ -53,6 +53,11 @@ pub struct CronJobRecord {
     /// legacy rows written before the column existed — those fall back to the
     /// deployment default tier.
     pub owner_user_id: Option<String>,
+    /// Per-job model tier (`fast` / `standard` / `expert`). `None` = do not
+    /// override: the firing run follows the normal default chain (agent
+    /// `agentPerformanceModes` → `standard`). Write paths validate the value;
+    /// legacy rows read back as `None`, so their behaviour is unchanged.
+    pub performance_mode: Option<String>,
 }
 
 /// Input for creating a new cron job.
@@ -82,6 +87,10 @@ pub struct NewCronJob<'a> {
     /// Creator identity (`session_user_id`). `None` / empty is stored as NULL so
     /// "unknown owner" stays distinguishable from an empty user id.
     pub owner_user_id: Option<&'a str>,
+    /// Per-job model tier (`fast` / `standard` / `expert`). Callers validate
+    /// with [`crate::mode_llm::parse_performance_mode`] before insert; `None` /
+    /// empty is stored as NULL (= follow the agent default chain).
+    pub performance_mode: Option<&'a str>,
 }
 
 /// Derive the stable cron session *key* for a job (`cron:{job_id}`). This is
@@ -195,11 +204,16 @@ pub fn insert(conn: &Connection, job: &NewCronJob<'_>) -> Result<bool> {
         .owner_user_id
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let performance_mode = job
+        .performance_mode
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let affected = conn.execute(
         "INSERT OR IGNORE INTO cron_jobs
            (id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, prompt_text,
-            lead_agent_id, enabled, next_run_at_ms, created_at_ms, deliver, owner_user_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            lead_agent_id, enabled, next_run_at_ms, created_at_ms, deliver, owner_user_id,
+            performance_mode)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             job.id,
             job.label,
@@ -214,6 +228,7 @@ pub fn insert(conn: &Connection, job: &NewCronJob<'_>) -> Result<bool> {
             now.timestamp_millis(),
             job.deliver,
             owner_user_id,
+            performance_mode,
         ],
     )?;
     if affected == 0 {
@@ -236,7 +251,8 @@ pub fn list_due(conn: &Connection, now_ms: i64) -> Result<Vec<CronJobRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, current_session_id,
                 prompt_text, lead_agent_id, enabled, last_run_at_ms,
-                next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id
+                next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
+                performance_mode
            FROM cron_jobs
           WHERE enabled = 1
             AND (next_run_at_ms IS NULL OR next_run_at_ms <= ?1)",
@@ -252,7 +268,8 @@ pub fn list_all(conn: &Connection) -> Result<Vec<CronJobRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, current_session_id,
                 prompt_text, lead_agent_id, enabled, last_run_at_ms,
-                next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id
+                next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
+                performance_mode
            FROM cron_jobs
           ORDER BY created_at_ms ASC",
     )?;
@@ -267,7 +284,8 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<CronJobRecord>> {
         .query_row(
             "SELECT id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, current_session_id,
                     prompt_text, lead_agent_id, enabled, last_run_at_ms,
-                    next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id
+                    next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
+                    performance_mode
                FROM cron_jobs WHERE id = ?1",
             params![id],
             row_to_record,
@@ -381,6 +399,7 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<CronJobRecord> {
         deliver: r.get(13)?,
         last_delivery_error: r.get(14)?,
         owner_user_id: r.get(15)?,
+        performance_mode: r.get(16)?,
     })
 }
 
@@ -414,6 +433,9 @@ pub struct CronJobView {
     /// Creator identity (`session_user_id`) or `None` for legacy rows. The
     /// management API uses it to scope non-admin viewers to their own jobs.
     pub owner_user_id: Option<String>,
+    /// Per-job model tier (`fast` / `standard` / `expert`); serialized as
+    /// `performanceMode`. `None` = follow the agent default chain.
+    pub performance_mode: Option<String>,
 }
 
 impl CronJobView {
@@ -453,6 +475,7 @@ impl CronJobView {
             deliver: r.deliver.clone(),
             last_delivery_error: r.last_delivery_error.clone(),
             owner_user_id: r.owner_user_id.clone(),
+            performance_mode: r.performance_mode.clone(),
         }
     }
 }
@@ -466,6 +489,21 @@ pub fn update_deliver(conn: &Connection, id: &str, deliver: Option<&str>) -> Res
     )?;
     if affected > 0 {
         log::info!("cron_jobs: id={} deliver updated to {:?}", id, deliver);
+    }
+    Ok(affected > 0)
+}
+
+/// Update the job's per-run model tier. `None` clears the override (the run
+/// follows the agent default chain); `Some` must already be a validated
+/// canonical tier (`fast` / `standard` / `expert`).
+pub fn update_performance_mode(conn: &Connection, id: &str, mode: Option<&str>) -> Result<bool> {
+    let mode = mode.map(str::trim).filter(|s| !s.is_empty());
+    let affected = conn.execute(
+        "UPDATE cron_jobs SET performance_mode = ?2 WHERE id = ?1",
+        params![id, mode],
+    )?;
+    if affected > 0 {
+        log::info!("cron_jobs: id={} performance_mode updated to {:?}", id, mode);
     }
     Ok(affected > 0)
 }
@@ -514,12 +552,14 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
            created_at_ms INTEGER NOT NULL,
            deliver TEXT,
            last_delivery_error TEXT,
-           owner_user_id TEXT
+           owner_user_id TEXT,
+           performance_mode TEXT
          );
          CREATE INDEX IF NOT EXISTS idx_cron_jobs_by_conv
            ON cron_jobs(conversation_id);",
     )?;
     migrate_owner_user_id(conn)?;
+    migrate_performance_mode(conn)?;
     Ok(())
 }
 
@@ -556,6 +596,20 @@ fn migrate_owner_user_id(conn: &Connection) -> Result<()> {
         [],
     )?;
     log::info!("conversation_store: backfilled cron_jobs.owner_user_id rows={updated}");
+    Ok(())
+}
+
+/// Add the `performance_mode` column to databases created before it existed.
+/// Existing rows stay NULL (= no per-job override → the run follows the agent
+/// default chain), so legacy schedules behave exactly as before.
+///
+/// Idempotent: the column check short-circuits on later startups.
+fn migrate_performance_mode(conn: &Connection) -> Result<()> {
+    if table_has_column(conn, "cron_jobs", "performance_mode")? {
+        return Ok(());
+    }
+    super::add_column_if_missing(conn, "cron_jobs", "performance_mode", "TEXT")?;
+    log::info!("conversation_store: added cron_jobs.performance_mode");
     Ok(())
 }
 
@@ -626,6 +680,7 @@ mod tests {
             enabled: true,
             deliver: None,
             owner_user_id: Some("admin"),
+            performance_mode: None,
         };
         assert!(insert(&conn, &job).unwrap());
         // next_run is in the future relative to a far-future now, so list_due
@@ -654,6 +709,7 @@ mod tests {
                 enabled: false,
                 deliver: None,
                 owner_user_id: None,
+                performance_mode: None,
             },
         )
         .unwrap();
@@ -681,6 +737,7 @@ mod tests {
                 enabled: true,
                 deliver: None,
                 owner_user_id: None,
+                performance_mode: None,
             },
         )
         .unwrap();
@@ -712,6 +769,7 @@ mod tests {
                 enabled: true,
                 deliver: None,
                 owner_user_id: None,
+                performance_mode: None,
             },
         )
         .unwrap());
@@ -803,6 +861,7 @@ mod tests {
             deliver: None,
             last_delivery_error: None,
             owner_user_id: None,
+            performance_mode: None,
         };
         let view = CronJobView::from_record(&r);
         assert_eq!(
@@ -891,6 +950,7 @@ mod tests {
                     enabled: true,
                     deliver: None,
                     owner_user_id: owner,
+                    performance_mode: None,
                 },
             )
             .unwrap();
@@ -939,6 +999,7 @@ mod tests {
                     enabled: true,
                     deliver: None,
                     owner_user_id: owner,
+                    performance_mode: None,
                 },
             )
             .unwrap();
@@ -961,5 +1022,122 @@ mod tests {
             3,
             "admins keep seeing every job"
         );
+    }
+
+    /// DB written before `performance_mode` existed: the column is added on
+    /// startup and legacy rows read back as NULL (no per-job override), so
+    /// their scheduled runs keep the previous behaviour.
+    #[test]
+    fn migration_adds_performance_mode_column_and_keeps_legacy_null() {
+        let conn = legacy_schema_conn();
+        assert!(
+            !table_has_column(&conn, "cron_jobs", "performance_mode").unwrap(),
+            "fixture must not have the column yet"
+        );
+        ensure_schema(&conn).unwrap();
+        assert!(table_has_column(&conn, "cron_jobs", "performance_mode").unwrap());
+        let legacy = get(&conn, "legacy").unwrap().unwrap();
+        assert_eq!(legacy.performance_mode, None);
+        assert_eq!(get(&conn, "anon").unwrap().unwrap().performance_mode, None);
+        // Repeatable on later startups (column check short-circuits).
+        ensure_schema(&conn).unwrap();
+        ensure_schema(&conn).unwrap();
+        assert_eq!(
+            get(&conn, "legacy").unwrap().unwrap().performance_mode,
+            None
+        );
+        // A legacy row can gain a tier afterwards without touching other fields.
+        assert!(update_performance_mode(&conn, "legacy", Some("expert")).unwrap());
+        assert_eq!(
+            get(&conn, "legacy")
+                .unwrap()
+                .unwrap()
+                .performance_mode
+                .as_deref(),
+            Some("expert")
+        );
+    }
+
+    #[test]
+    fn insert_persists_performance_mode_and_blank_becomes_null() {
+        let conn = mem();
+        for (id, mode) in [("m1", Some("expert")), ("m2", Some("   "))] {
+            insert(
+                &conn,
+                &NewCronJob {
+                    id,
+                    label: id,
+                    cron_expr: "0 * * * * *",
+                    schedule_kind: SCHEDULE_KIND_CRON,
+                    schedule_raw: None,
+                    next_run_at_ms: None,
+                    conversation_id: "",
+                    prompt_text: "p",
+                    lead_agent_id: None,
+                    enabled: true,
+                    deliver: None,
+                    owner_user_id: None,
+                    performance_mode: mode,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            get(&conn, "m1").unwrap().unwrap().performance_mode.as_deref(),
+            Some("expert")
+        );
+        assert_eq!(
+            get(&conn, "m2").unwrap().unwrap().performance_mode,
+            None,
+            "whitespace-only tier must be stored as NULL"
+        );
+        // Both read paths carry the column (row index alignment).
+        let due = list_due(&conn, i64::MAX).unwrap();
+        assert!(due
+            .iter()
+            .any(|r| r.id == "m1" && r.performance_mode.as_deref() == Some("expert")));
+        let all = list_all(&conn).unwrap();
+        let m2 = all.iter().find(|r| r.id == "m2").unwrap();
+        assert_eq!(m2.performance_mode, None);
+        assert_eq!(m2.owner_user_id, None, "column order must stay aligned");
+
+        let view = CronJobView::from_record(&get(&conn, "m1").unwrap().unwrap());
+        assert_eq!(view.performance_mode.as_deref(), Some("expert"));
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["performanceMode"].as_str(), Some("expert"));
+    }
+
+    #[test]
+    fn update_performance_mode_sets_and_clears() {
+        let conn = mem();
+        insert(
+            &conn,
+            &NewCronJob {
+                id: "u1",
+                label: "u1",
+                cron_expr: "0 * * * * *",
+                schedule_kind: SCHEDULE_KIND_CRON,
+                schedule_raw: None,
+                next_run_at_ms: None,
+                conversation_id: "",
+                prompt_text: "p",
+                lead_agent_id: None,
+                enabled: true,
+                deliver: None,
+                owner_user_id: None,
+                performance_mode: None,
+            },
+        )
+        .unwrap();
+        assert!(update_performance_mode(&conn, "u1", Some("fast")).unwrap());
+        assert_eq!(
+            get(&conn, "u1").unwrap().unwrap().performance_mode.as_deref(),
+            Some("fast")
+        );
+        // Empty string clears the override back to NULL (agent default chain).
+        assert!(update_performance_mode(&conn, "u1", Some("  ")).unwrap());
+        assert_eq!(get(&conn, "u1").unwrap().unwrap().performance_mode, None);
+        assert!(update_performance_mode(&conn, "u1", Some("standard")).unwrap());
+        assert!(!update_performance_mode(&conn, "missing", Some("expert")).unwrap());
     }
 }

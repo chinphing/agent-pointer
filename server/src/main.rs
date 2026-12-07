@@ -4435,10 +4435,34 @@ struct CreateCronJobBody {
     /// comma-separated, "all"). Empty / None = no IM push after the run.
     #[serde(default)]
     deliver: Option<String>,
+    /// Optional per-job model tier (`fast` / `standard` / `expert`). Empty /
+    /// None = no override: every firing follows the agent default chain.
+    #[serde(default, rename = "performanceMode")]
+    performance_mode: Option<String>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// Validate a cron job `performanceMode` payload.
+///
+/// `None` / blank means "no per-job override" (the run follows the agent
+/// default chain). Anything else must be a known tier; the message carries the
+/// `invalid performanceMode` marker that [`ApiError`]'s `IntoResponse` maps to
+/// **400** instead of the default 500.
+fn parse_cron_performance_mode(raw: Option<&str>) -> Result<Option<&'static str>, ApiError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(v) => pointer_core::mode_llm::parse_performance_mode(v)
+            .map(Some)
+            .ok_or_else(|| {
+                ApiError(anyhow::anyhow!(
+                    "invalid performanceMode '{v}': expected one of {}",
+                    pointer_core::mode_llm::PERFORMANCE_MODES.join(", ")
+                ))
+            }),
+    }
 }
 
 /// `POST /api/cron-jobs` — create a new scheduled job. Accepts friendly
@@ -4507,6 +4531,7 @@ async fn create_cron_job(
     // the job's cron session row so the run executes with the creator's
     // environment tier / settings / memory.
     let owner_user_id = platform_session_user_id(&state);
+    let performance_mode = parse_cron_performance_mode(body.performance_mode.as_deref())?;
     let new = pointer_core::conversation_store::cron_jobs::NewCronJob {
         id: &body.id,
         label: &body.label,
@@ -4520,6 +4545,7 @@ async fn create_cron_job(
         enabled: body.enabled,
         deliver: deliver.as_deref(),
         owner_user_id: Some(owner_user_id.as_str()),
+        performance_mode,
     };
     let inserted = state
         .core
@@ -4562,6 +4588,10 @@ struct UpdateCronJobBody {
     enabled: Option<bool>,
     /// Optional Run → IM deliver spec. Pass empty string to clear.
     deliver: Option<String>,
+    /// Optional per-job model tier. Pass empty string to clear the override,
+    /// a tier name to change it, or omit the field to leave it untouched.
+    #[serde(default, rename = "performanceMode")]
+    performance_mode: Option<String>,
 }
 
 /// `GET /api/cron-jobs/delivery-targets` — home-channel targets for the UI dropdown.
@@ -4636,6 +4666,21 @@ async fn update_cron_job(
             .core
             .session_index
             .cron_jobs_update_deliver(&job_id, deliver.as_deref())
+            .map_err(ApiError::from)?;
+        if !ok {
+            return Ok(status_text(
+                StatusCode::NOT_FOUND,
+                format!("cron job not found: {job_id}"),
+            ));
+        }
+    }
+    if let Some(ref mode) = body.performance_mode {
+        // Empty string clears the override; a tier name changes it.
+        let mode = parse_cron_performance_mode(Some(mode))?;
+        let ok = state
+            .core
+            .session_index
+            .cron_jobs_update_performance_mode(&job_id, mode)
             .map_err(ApiError::from)?;
         if !ok {
             return Ok(status_text(
@@ -5694,8 +5739,10 @@ impl IntoResponse for ApiError {
             return (StatusCode::FORBIDDEN, msg).into_response();
         }
         // 客户端传的截图相对路径解析不出会话段：请求形状不对，不是权限问题。
+        // `invalid performanceMode` 是请求体里的档位取值非法（cron job 接口）。
         if msg.contains("invalid_capture_rel_path")
             || msg.contains("invalid user settings payload")
+            || msg.contains("invalid performanceMode")
         {
             return (StatusCode::BAD_REQUEST, msg).into_response();
         }
@@ -5909,5 +5956,32 @@ mod api_error_status_tests {
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
         let boom = ApiError(anyhow::anyhow!("something broke")).into_response();
         assert_eq!(boom.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// Cron `performanceMode` payload validation: known tiers (and aliases)
+    /// normalise, blank means "no override", unknown values are a 400 — not the
+    /// default 500.
+    #[test]
+    fn cron_performance_mode_accepts_tiers_and_rejects_unknown() {
+        use super::parse_cron_performance_mode;
+        // `ApiError` has no `Debug`, so unwrap through a panic-with-message.
+        let ok = |raw: Option<&str>| match parse_cron_performance_mode(raw) {
+            Ok(v) => v,
+            Err(e) => panic!("unexpected error: {}", e.0),
+        };
+        assert_eq!(ok(None), None);
+        assert_eq!(ok(Some("  ")), None);
+        assert_eq!(ok(Some("expert")), Some("expert"));
+        assert_eq!(ok(Some(" QUICK ")), Some("fast"));
+        assert_eq!(ok(Some("standard")), Some("standard"));
+
+        let err = match parse_cron_performance_mode(Some("turbo")) {
+            Ok(v) => panic!("'turbo' must be rejected, got {v:?}"),
+            Err(e) => e,
+        };
+        let msg = err.0.to_string();
+        assert!(msg.contains("invalid performanceMode"), "got {msg}");
+        assert!(msg.contains("fast, standard, expert"), "got {msg}");
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
     }
 }

@@ -45,6 +45,22 @@ a private message on that channel first, then retry.
 
 If the run reply is just `[SILENT]`, no message is pushed.
 
+PERFORMANCE MODE (optional)
+
+Pass **performance_mode** to pick the model tier used for every firing of this
+job: `fast` (cheapest / quickest), `standard` (default balance), `expert`
+(strongest reasoning, slowest / most expensive).
+
+  cron_job(
+    action="create",
+    prompt_text="Deep-dive competitor pricing every Monday",
+    schedule="weekly@1@9:30",
+    performance_mode="expert"
+  )
+
+Omit it to follow the agent's default tier (the same chain sub-agents use).
+Any other value is rejected.
+
 SCHEDULE FORMAT
 
 One-shot (local timezone; fires once then soft-completes):

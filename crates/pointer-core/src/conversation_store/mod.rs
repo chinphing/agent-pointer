@@ -1503,6 +1503,15 @@ impl ConversationStore {
         cron_jobs::update_deliver(&conn, id, deliver)
     }
 
+    pub fn cron_jobs_update_performance_mode(
+        &self,
+        id: &str,
+        mode: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.db.conn.lock();
+        cron_jobs::update_performance_mode(&conn, id, mode)
+    }
+
     pub fn cron_jobs_set_last_delivery_error(&self, id: &str, err: Option<&str>) -> Result<()> {
         let conn = self.db.conn.lock();
         cron_jobs::set_last_delivery_error(&conn, id, err)

@@ -2009,6 +2009,10 @@ pub fn create_cron_job(
         // copies it onto the job's cron session row so the run resolves the
         // creator's environment tier / settings / memory.
         owner_user_id: owner_user_id.as_deref(),
+        // Desktop IPC does not accept a tier yet (the Automation UI that would
+        // send it ships separately); jobs created here follow the agent default
+        // chain exactly as before.
+        performance_mode: None,
     };
     let inserted = state
         .session_index

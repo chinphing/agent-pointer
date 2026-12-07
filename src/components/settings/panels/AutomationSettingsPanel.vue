@@ -792,7 +792,7 @@ onMounted(() => {
 
       <!-- Create form -->
       <div v-if="showForm" class="mt-4 rounded-lg border border-accent/30 bg-accent/5 p-4 space-y-3">
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-[1.4fr_1.4fr_auto] gap-3">
           <label class="block">
             <span class="text-[11px] text-muted">{{ t('settings.automation.name') }}</span>
             <input v-model="form.label" class="input-base mt-1" :placeholder="t('settings.automation.namePlaceholder')" />
@@ -814,7 +814,9 @@ onMounted(() => {
           <span class="text-[11px] text-muted">{{ t('settings.automation.prompt') }}</span>
           <textarea v-model="form.promptText" rows="3" class="input-base mt-1 resize-y" :placeholder="t('settings.automation.promptPlaceholder')" />
         </label>
-        <CronSchedulePicker v-model="form.cronExpr" />
+        <div class="max-w-[360px]">
+          <CronSchedulePicker v-model="form.cronExpr" />
+        </div>
         <div class="space-y-2">
           <label class="flex items-center gap-2 text-[12px] text-foreground cursor-pointer">
             <input v-model="form.pushIm" type="checkbox" class="rounded border-border" />

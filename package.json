@@ -18,6 +18,7 @@
     "test": "vitest run",
     "test:admin": "npm --prefix admin/web test",
     "test:watch": "vitest",
+    "check:legacy": "node scripts/check-legacy-compat.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:dev": "node scripts/tauri-dev.mjs",

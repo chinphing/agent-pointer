@@ -157,6 +157,10 @@ export default defineConfig({
   build: {
     // Local Tauri + same-origin server UI; gzip matters more than raw threshold.
     chunkSizeWarningLimit: 700,
+    // CSS 也要按 chrome63 压缩。默认值是 Vite 的 baseline 目标，esbuild 会把
+    // `top/right/bottom/left` 合并回 `inset` 简写（Chrome 87+）——正好抵消掉
+    // postcss 插件刚展开的降级，Chrome 63 上整条定位声明就没了。
+    cssTarget: 'chrome63',
     rollupOptions: {
       output: inlineChunks
         ? // 内联模式下 Rollup 不接受 manualChunks，两者互斥。

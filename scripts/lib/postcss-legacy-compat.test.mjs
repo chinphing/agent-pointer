@@ -86,6 +86,55 @@ describe('flex gap fallback', () => {
   })
 })
 
+describe('logical box shorthands', () => {
+  it('replaces `inset` with longhands instead of shadowing it', async () => {
+    const out = await run('.a { position: absolute; inset: 0 }')
+    expect(out).toContain('top: 0; right: 0; bottom: 0; left: 0')
+    expect(out).not.toContain('inset:')
+  })
+
+  it('expands the 1–4 value form per the shorthand rules', async () => {
+    const out = await run('.a { inset: 1px 2px }')
+    expect(out).toContain('top: 1px; right: 2px; bottom: 1px; left: 2px')
+  })
+
+  it('expands inset-block / inset-inline', async () => {
+    const out = await run('.a { inset-block: 4px } .b { inset-inline: 8px } .c { inset-block-start: 1px }')
+    expect(out).toContain('.a { top: 4px; bottom: 4px }')
+    expect(out).toContain('.b { left: 8px; right: 8px }')
+    expect(out).toContain('.c { top: 1px }')
+    expect(out).not.toContain('inset-block')
+    expect(out).not.toContain('inset-inline')
+  })
+
+  it('leaves function values alone — splitting calc() on spaces is wrong', async () => {
+    const out = await run('.a { inset: calc(0px + 1px) }')
+    expect(out).toBe('.a { inset: calc(0px + 1px) }')
+  })
+
+  it('emits each longhand exactly once', async () => {
+    const out = await run('.a { inset: 0 }')
+    expect(out.match(/(?<![\w-])top:/g)).toHaveLength(1)
+    expect(out.match(/(?<![\w-])left:/g)).toHaveLength(1)
+  })
+
+  /**
+   * The whole point of replacing instead of shadowing: esbuild's CSS minifier
+   * drops `top/right/bottom/left` as redundant when the `inset` shorthand is
+   * still in the rule, and merges longhands back into `inset` when its target
+   * allows the shorthand. Either way Chrome 63 would end up with a declaration
+   * it cannot parse, so the round-trip is asserted end to end.
+   */
+  it('survives CSS minification at the chrome63 target', async () => {
+    const esbuild = await import('esbuild')
+    const out = await run('.a { position: absolute; inset: 0 } .b { inset-block: 4px; right: 0 }')
+    const minified = await esbuild.transform(out, { loader: 'css', minify: true, target: 'chrome63' })
+    expect(minified.code).not.toMatch(/(?<![\w-])inset(-block|-inline)?\s*:/)
+    expect(minified.code).toContain('top:0')
+    expect(minified.code).toContain('bottom:4px')
+  })
+})
+
 describe('space-separated hsl() downgrade', () => {
   const tokens = ':root { --background: 240 4% 8%; --foreground: 240 6% 96% }'
 

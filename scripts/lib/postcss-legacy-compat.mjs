@@ -400,6 +400,20 @@ export default function legacyCssCompat() {
       emitFlexGapFallback(rule)
     },
 
+    /**
+     * Logical-box shorthands (`inset`, `inset-block`, …) are **replaced** by
+     * their longhands rather than shadowed by a legacy clone placed before
+     * them.
+     *
+     * Emitting both does not survive minification: esbuild treats
+     * `top/right/bottom/left` as redundant when the `inset` shorthand follows
+     * them in the same rule and drops the longhands — leaving the shorthand as
+     * the only declaration, which Chrome 63 throws away. The computed value of
+     * the longhands is identical on every browser, so removing the shorthand
+     * costs nothing and keeps the fallback in the bundle. `build.cssTarget`
+     * in `vite.config.ts` covers the other half: without it the minifier would
+     * merge the longhands straight back into `inset`.
+     */
     Declaration(decl) {
       if (decl.raws[LEGACY_FLAG]) return
       let pairs = null
@@ -436,6 +450,10 @@ export default function legacyCssCompat() {
         clone.raws[LEGACY_FLAG] = true
         decl.parent.insertBefore(decl, clone)
       }
+      // The shorthand itself goes: keeping it lets the minifier delete the
+      // longhands above as redundant, which is exactly the declaration Chrome
+      // 63 cannot parse.
+      decl.remove()
     },
 
     // Last thing to run: the tree is final, selector clones included.

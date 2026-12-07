@@ -349,6 +349,15 @@ impl ProviderConfig {
             || (!self.admins.is_empty() && self.admin_tier == AdminTier::Local)
     }
 
+    /// 本次部署是否有档位走 docker 后端。
+    ///
+    /// 服务端启动清理只在这种情况下跑：其它部署里 `pointer-sbx-*` 容器不归它管。
+    pub fn uses_docker_backend(&self) -> bool {
+        self.tiers_in_use()
+            .into_iter()
+            .any(|tier| self.backend_for(tier) == Backend::Docker)
+    }
+
     fn validate(&self, resolved: ResolvedEnv, session_user_id: Option<&str>) -> Result<()> {
         let uid = session_user_id.map(str::trim).filter(|s| !s.is_empty());
         // 档位与后端必须自洽：Local 只能用 Host，非 Local 不能用 Host。
@@ -953,5 +962,32 @@ mod tests {
             ..Default::default()
         }
         .may_use_local_tier());
+    }
+
+    /// 启动清理的闸门：只有真的会用到 docker 后端时才跑。
+    #[test]
+    fn uses_docker_backend_follows_resolved_tiers() {
+        // 纯宿主部署：没有 docker 容器可清。
+        assert!(!ProviderConfig {
+            tier: Some(Tier::Local),
+            ..Default::default()
+        }
+        .uses_docker_backend());
+
+        // 任一档位显式指定 docker 后端 → 要清理（即使当前部署默认是 local）。
+        assert!(ProviderConfig {
+            tier: Some(Tier::Local),
+            tier_backends: BTreeMap::from([(Tier::Headless, Backend::Docker)]),
+            ..Default::default()
+        }
+        .uses_docker_backend());
+
+        // 显式 envd 覆盖：没有 docker 后端。
+        assert!(!ProviderConfig {
+            tier: Some(Tier::Local),
+            tier_backends: BTreeMap::from([(Tier::Headless, Backend::Envd)]),
+            ..Default::default()
+        }
+        .uses_docker_backend());
     }
 }

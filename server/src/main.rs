@@ -708,6 +708,12 @@ async fn run() -> anyhow::Result<()> {
     // 不留到运行时变成「助手消息异常」。
     let provider_config = pointer_core::env::provider::ProviderConfig::from_env()?;
     provider_config.validate_deployment()?;
+    // 启动清理：只收掉上次进程留下的已退出 / 没起来的沙箱容器（`exited` / `created`）。
+    // 仍在 running 的容器必须保留——服务端重启要复用，销毁会把用户状态全丢掉。
+    // 清理失败只告警（`cleanup_docker_orphans` 内部吞掉错误），不阻塞启动。
+    if provider_config.uses_docker_backend() {
+        pointer_core::env::session_env::cleanup_docker_orphans();
+    }
     pointer_core::tls::ensure_rustls_crypto_provider();
 
     // 服务端作用域插件目录启动校验：必须是绝对路径、不能落在用户树内、

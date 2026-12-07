@@ -18,6 +18,14 @@ use super::{
 pub trait SandboxControl: Send + Sync + 'static {
     fn destroy(&self) -> Result<()>;
 
+    /// 控制面背后的沙箱是否还在运行。
+    ///
+    /// 默认 `true`：没有可探测的本地资源。Docker 控制面覆写成容器状态查询，
+    /// 用来发现「容器被 stop / OOM 杀掉，缓存实例还指向它」。
+    fn is_alive(&self) -> bool {
+        true
+    }
+
     fn desktop_endpoint(&self) -> Option<DesktopEndpoint> {
         None
     }
@@ -71,6 +79,10 @@ impl<C: SandboxControl + std::fmt::Debug> std::fmt::Debug for EnvdBackedEnv<C> {
 impl<C: SandboxControl> Environment for EnvdBackedEnv<C> {
     fn kind(&self) -> EnvKind {
         self.dataplane.kind()
+    }
+    /// 存活由控制面决定：数据面（envd）活着不代表容器还在。
+    fn is_alive(&self) -> bool {
+        self.control.is_alive()
     }
     /// 沙箱档位：提示词里的「命令环境」是 guest，不是宿主。
     fn guest_os(&self) -> Option<&str> {

@@ -978,6 +978,12 @@ impl SandboxControl for DockerControl {
         Ok(())
     }
 
+    /// 容器还在跑才算活：被 `docker stop` / OOM 杀掉后 `inspect` 仍能查到记录，
+    /// 只查存在性会把死容器当成可用环境。
+    fn is_alive(&self) -> bool {
+        DockerEnv::container_running(&self.container)
+    }
+
     fn desktop_endpoint(&self) -> Option<DesktopEndpoint> {
         self.desktop_endpoint_with(|port| published_port_for(&self.container, port))
     }
@@ -1008,6 +1014,9 @@ pub type DockerEnv = EnvdBackedEnv<DockerControl>;
 impl DockerEnv {
     #[cfg(test)]
     pub(crate) fn fake_for_tests(container: &str) -> Self {
+        // 替身不连真实容器：默认按「在跑」登记，避免存活校验打到真实 docker。
+        // 需要模拟被 stop / OOM 的用例用 [`set_fake_container_running`] 覆盖。
+        set_fake_container_running(container, true);
         EnvdBackedEnv::new(
             DockerControl {
                 container: container.to_string(),
@@ -1044,7 +1053,7 @@ impl DockerEnv {
             container,
             workspace_host.display()
         );
-        let dataplane = connect_dataplane(&container, &spec, DOCKER_LIFECYCLE_TIMEOUT)?;
+        let dataplane = connect_dataplane("docker", &container, &spec, DOCKER_LIFECYCLE_TIMEOUT)?;
         Ok(Some(EnvdBackedEnv::new(
             DockerControl {
                 vnc_password: Self::container_vnc_password(&container),
@@ -1085,21 +1094,33 @@ impl DockerEnv {
         created
     }
 
-    /// 创建超时后的收尾：半成品容器不能留着。
+    /// 失败收尾：半成品 / 就绪失败的容器不能留着。
     ///
     /// 清理只拿总预算里**预留**的那点时间——否则又会 `rm` 等 30s，总时长翻倍。
     fn discard_partial_container(container: &str, budget: &CreateBudget) {
         let slice = budget.cleanup_slice();
         if slice.is_zero() {
-            log::warn!("docker: 创建超时后已无预算，跳过清理容器 {container}");
+            log::warn!("docker: 已无清理预算，跳过删除容器 {container}");
             return;
         }
-        log::warn!("docker: 创建超时，清理半成品容器 {container}（预算 {slice:?}）");
+        log::warn!("docker: 丢弃容器 {container}（预算 {slice:?}）");
         let _ = run_docker_cmd(&budget.program, &["rm", "-f", container], slice);
     }
 
     /// `create` 的本体：所有控制面命令共享 `budget`，任一条吃光预算即报「容器创建超时」。
+    ///
+    /// `may_rebuild` = 就绪失败时允许「销毁后重建一次」：只有**复用**来的容器才给
+    /// 这个额度（容器在跑、里面 envd 已死是最常见的坏状态，重建能自愈）。重建本身
+    /// 走 [`Self::create_within_inner`] 并关掉额度，深度恒为 1。
     fn create_within(spec: DockerSpec, budget: &CreateBudget) -> Result<Self> {
+        Self::create_within_inner(spec, budget, true)
+    }
+
+    fn create_within_inner(
+        spec: DockerSpec,
+        budget: &CreateBudget,
+        may_rebuild: bool,
+    ) -> Result<Self> {
         let workspace_host = spec
             .mounts
             .iter()
@@ -1199,19 +1220,50 @@ impl DockerEnv {
         if port_timeout.is_zero() {
             return Err(DockerTimeout(create_timeout_message(container)).into());
         }
-        let dataplane = connect_dataplane(&spec.container, &spec, port_timeout)?;
+        let dataplane =
+            match connect_dataplane(&budget.program, &spec.container, &spec, port_timeout) {
+                Ok(dataplane) => dataplane,
+                Err(error) => {
+                    return Self::recover_ready_failure(spec, budget, reusable, may_rebuild, error);
+                }
+            };
         let env = EnvdBackedEnv::new(
             DockerControl {
-                container: spec.container,
+                container: spec.container.clone(),
                 tier: spec.tier,
                 vnc_password,
             },
             dataplane,
         );
         if env.control().tier == super::provider::Tier::Desktop {
-            env.wait_until_desktop_ready()?;
+            if let Err(error) = env.wait_until_desktop_ready() {
+                return Self::recover_ready_failure(spec, budget, reusable, may_rebuild, error);
+            }
         }
         Ok(env)
+    }
+
+    /// 容器已经建好（或复用）但数据面 / 桌面没就绪：先销毁，别留「在跑但用不了」的残骸。
+    ///
+    /// 复用来的容器多半是「容器还在、里面的 envd 已经死了」——销毁后按当前规格
+    /// **重建一次**，这条路径能自愈，不用等人工 `docker rm`。新建的容器刚起就
+    /// 起不来，重建没有意义，直接把原始错误抛给调用方。
+    ///
+    /// 重建受同一个总预算约束：预算不足时按超时失败，不会再多等一轮。
+    fn recover_ready_failure(
+        spec: DockerSpec,
+        budget: &CreateBudget,
+        reusable: bool,
+        may_rebuild: bool,
+        error: anyhow::Error,
+    ) -> Result<Self> {
+        let container = spec.container.clone();
+        Self::discard_partial_container(&container, budget);
+        if !(reusable && may_rebuild) {
+            return Err(error);
+        }
+        log::warn!("docker: 复用容器 {container} 但就绪失败（{error:#}）→ 销毁后重建一次");
+        Self::create_within_inner(spec, budget, false)
     }
 
     fn published_port(&self, container_port: &str) -> Option<u16> {
@@ -1256,29 +1308,11 @@ impl DockerEnv {
 
 
 
+    /// 清掉上次进程留下的沙箱容器：只认 `exited` / `created`。
+    ///
+    /// `running` 的容器必须保留——服务端重启后要复用（容器里是用户状态）。
     pub fn cleanup_orphans() {
-        let out = docker_lifecycle(&[
-            "ps",
-            "-a",
-            "--filter",
-            "name=pointer-sbx-",
-            "--filter",
-            "status=exited",
-            "--format",
-            "{{.Names}}",
-        ]);
-        let Ok(out) = out else { return };
-        if !out.status.success() {
-            return;
-        }
-        for name in String::from_utf8_lossy(&out.stdout).lines() {
-            let name = name.trim();
-            if name.is_empty() {
-                continue;
-            }
-            log::info!("docker: 清理残留沙箱容器 {name}");
-            let _ = docker_lifecycle(&["rm", "-f", name]);
-        }
+        cleanup_orphans_with("docker");
     }
 
     fn container_fingerprint(name: &str) -> Option<String> {
@@ -1316,6 +1350,10 @@ impl DockerEnv {
     }
 
     fn container_running(name: &str) -> bool {
+        #[cfg(test)]
+        if let Some(running) = fake_running_override(name) {
+            return running;
+        }
         let out = docker_lifecycle(&["inspect", "-f", "{{.State.Running}}", name]);
         matches!(out, Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
     }
@@ -1352,19 +1390,73 @@ impl DockerEnv {
     }
 }
 
+/// 清理残留沙箱容器（`program` 只为测试替身留口，生产恒为 `"docker"`）。
+///
+/// 只删 `exited` / `created`：`running` 的容器是服务端重启后要复用的会话状态。
+/// 失败只告警，不阻塞调用方（启动路径不该因为清理失败而起不来）。
+fn cleanup_orphans_with(program: &str) {
+    let out = run_docker_cmd(
+        program,
+        &[
+            "ps",
+            "-a",
+            "--filter",
+            "name=pointer-sbx-",
+            "--filter",
+            "status=exited",
+            "--filter",
+            "status=created",
+            "--format",
+            "{{.Names}}",
+        ],
+        DOCKER_LIFECYCLE_TIMEOUT,
+    );
+    let out = match out {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            log::warn!(
+                "docker: 查询残留沙箱失败（退出码 {:?}）：{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            return;
+        }
+        Err(error) => {
+            log::warn!("docker: 查询残留沙箱失败：{error:#}");
+            return;
+        }
+    };
+    for name in String::from_utf8_lossy(&out.stdout).lines() {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        log::info!("docker: 清理残留沙箱容器 {name}");
+        if let Err(error) =
+            run_docker_cmd(program, &["rm", "-f", name], DOCKER_LIFECYCLE_TIMEOUT)
+        {
+            log::warn!("docker: 清理残留沙箱容器 {name} 失败：{error:#}");
+        }
+    }
+}
+
 fn published_port_for(container: &str, container_port: &str) -> Option<u16> {
-    published_port_within(container, container_port, DOCKER_LIFECYCLE_TIMEOUT)
+    published_port_within("docker", container, container_port, DOCKER_LIFECYCLE_TIMEOUT)
         .ok()
         .flatten()
 }
 
 /// `Ok(None)` = 容器在但没映射这个端口；`Err` = 命令本身跑不起来 / 超时。
+///
+/// `program` 只为测试替身留口（生产恒为 `"docker"`）：就绪失败路径的单测不能
+/// 真去问宿主上的 docker 要端口。
 fn published_port_within(
+    program: &str,
     container: &str,
     container_port: &str,
     timeout: Duration,
 ) -> Result<Option<u16>> {
-    let out = run_docker_cmd("docker", &["port", container, container_port], timeout)?;
+    let out = run_docker_cmd(program, &["port", container, container_port], timeout)?;
     if !out.status.success() {
         return Ok(None);
     }
@@ -1421,17 +1513,24 @@ fn stub_dataplane(kind: EnvKind, capabilities: Capabilities) -> EnvdEnv {
 }
 
 fn connect_dataplane(
+    program: &str,
     container: &str,
     spec: &DockerSpec,
     port_timeout: Duration,
 ) -> Result<EnvdEnv> {
     let container = container.to_string();
+    let program = program.to_string();
     let workdir = spec.workdir.clone();
     let mounts = spec.mounts.clone();
     let tier = spec.tier;
     super::run_blocking(move || {
-        let port = published_port_within(&container, &format!("{ENVD_PORT}/tcp"), port_timeout)?
-            .ok_or_else(|| {
+        let port = published_port_within(
+            &program,
+            &container,
+            &format!("{ENVD_PORT}/tcp"),
+            port_timeout,
+        )?
+        .ok_or_else(|| {
             anyhow!(
                 "docker: 容器 {container} 未映射 envd 端口 {ENVD_PORT}（规格过旧？会在下次 create 重建）"
             )
@@ -1459,6 +1558,29 @@ fn connect_dataplane(
             default_env,
         })
     })
+}
+
+/// 测试替身：容器存活判定的显式覆盖（按容器名）。
+///
+/// `fake_for_tests` 造的实例不会真的起容器，构造时按「在跑」登记；需要模拟
+/// 「被 `docker stop` / OOM 杀掉」的用例调 [`set_fake_container_running`] 改成 false。
+#[cfg(test)]
+fn fake_running_overrides() -> &'static parking_lot::Mutex<BTreeMap<String, bool>> {
+    static OVERRIDES: std::sync::OnceLock<parking_lot::Mutex<BTreeMap<String, bool>>> =
+        std::sync::OnceLock::new();
+    OVERRIDES.get_or_init(|| parking_lot::Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(test)]
+fn fake_running_override(container: &str) -> Option<bool> {
+    fake_running_overrides().lock().get(container).copied()
+}
+
+#[cfg(test)]
+pub(crate) fn set_fake_container_running(container: &str, running: bool) {
+    fake_running_overrides()
+        .lock()
+        .insert(container.to_string(), running);
 }
 
 #[cfg(test)]
@@ -2028,6 +2150,160 @@ mod tests {
             log.lines()
                 .any(|line| line.starts_with("rm -f pointer-sbx-create-hung")),
             "创建超时后应尝试清理容器，实际调用：{log}"
+        );
+    }
+
+    /// 假 docker：状态文件代表「容器存在且在跑」；`rm` 删状态、`run -d` 建状态。
+    ///
+    /// `port` 一律失败 → `connect_dataplane` 报「未映射 envd 端口」（就绪失败里
+    /// 最快的一条，不用等 envd `/health` 的 30s 轮询）。
+    #[cfg(unix)]
+    fn fake_docker_with_state(
+        dir: &Path,
+        calls: &Path,
+        state: &Path,
+        fingerprint: &str,
+    ) -> PathBuf {
+        let body = format!(
+            "echo \"$@\" >> '{calls}'\n\
+             case \"$1\" in\n\
+               version) printf '27.0.0\\n'; exit 0 ;;\n\
+               image) printf 'pointer\\n'; exit 0 ;;\n\
+               inspect)\n\
+                 case \"$3\" in\n\
+                   *State.Running*) if [ -f '{state}' ]; then printf 'true\\n'; else printf 'false\\n'; fi; exit 0 ;;\n\
+                   *Labels*) if [ -f '{state}' ]; then printf '{fp}\\n'; else printf '<no value>\\n'; fi; exit 0 ;;\n\
+                 esac; exit 0 ;;\n\
+               run)\n\
+                 case \"$*\" in *' -d '*) touch '{state}' ;; esac;\n\
+                 printf 'cid\\n'; exit 0 ;;\n\
+               port) exit 1 ;;\n\
+               rm) rm -f '{state}'; exit 0 ;;\n\
+             esac\n\
+             exit 0\n",
+            calls = calls.display(),
+            state = state.display(),
+            fp = fingerprint,
+        );
+        fake_docker_script(dir, &body)
+    }
+
+    /// 新建的容器就绪失败 → 删掉，不留「在跑但用不了」的残骸。
+    #[test]
+    #[cfg(unix)]
+    fn ready_failure_discards_the_new_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let state = dir.path().join("container.state");
+        let mut spec = spec_for_args();
+        spec.container = "pointer-sbx-ready-fail".into();
+        // 镜像 ID 由替身固定给出 `pointer`：指纹要按它算，复用判定才可能命中。
+        let fingerprint = spec.fingerprint(Some("pointer"));
+        let docker =
+            fake_docker_with_state(dir.path(), &calls, &state, &fingerprint);
+
+        let err = DockerEnv::create_using(
+            spec,
+            CreateBudget::with_program(DOCKER_CREATE_DEADLINE, docker.to_str().unwrap()),
+        )
+        .expect_err("envd 端口没映射时创建必须失败");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("未映射 envd 端口"), "{msg}");
+
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        let rm_calls = log
+            .lines()
+            .filter(|line| line.starts_with("rm -f pointer-sbx-ready-fail"))
+            .count();
+        assert!(
+            rm_calls >= 2,
+            "创建前的旧容器清理 + 就绪失败后的销毁都要有，实际：{log}"
+        );
+        assert!(
+            !state.exists(),
+            "就绪失败后容器必须被删掉，实际状态文件还在"
+        );
+    }
+
+    /// 复用容器但 envd 已死 → 销毁并**重建一次**（自愈），不会无限递归。
+    #[test]
+    #[cfg(unix)]
+    fn reused_container_with_dead_envd_is_rebuilt_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let state = dir.path().join("container.state");
+        // 预置状态：容器已经在跑，且规格指纹一致 → 走「复用」分支。
+        std::fs::write(&state, "").unwrap();
+        let mut spec = spec_for_args();
+        spec.container = "pointer-sbx-reuse-dead".into();
+        let fingerprint = spec.fingerprint(Some("pointer"));
+        let docker =
+            fake_docker_with_state(dir.path(), &calls, &state, &fingerprint);
+
+        let err = DockerEnv::create_using(
+            spec,
+            CreateBudget::with_program(DOCKER_CREATE_DEADLINE, docker.to_str().unwrap()),
+        )
+        .expect_err("重建后 envd 仍然不可用时必须失败");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("未映射 envd 端口"), "{msg}");
+
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        let runs = log
+            .lines()
+            .filter(|line| line.starts_with("run -d "))
+            .count();
+        assert_eq!(runs, 1, "复用失败后应重建一次（只跑一次 docker run），实际：{log}");
+        let rm_calls = log
+            .lines()
+            .filter(|line| line.starts_with("rm -f pointer-sbx-reuse-dead"))
+            .count();
+        assert!(rm_calls >= 2, "销毁复用容器 + 重建前的清理，实际：{log}");
+        assert!(!state.exists(), "最终失败也要把重建出来的容器删掉");
+    }
+
+    /// 启动清理只删 `exited` / `created`：`running` 的容器是重启后要复用的状态。
+    #[test]
+    #[cfg(unix)]
+    fn cleanup_orphans_only_removes_stopped_containers() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let docker = fake_docker_script(
+            dir.path(),
+            &format!(
+                "echo \"$@\" >> '{calls}'\n\
+                 if [ \"$1\" = \"ps\" ]; then\n\
+                   case \"$*\" in\n\
+                     *status=running*) printf 'pointer-sbx-running\\n' ;;\n\
+                     *) printf 'pointer-sbx-exited\\npointer-sbx-created\\n' ;;\n\
+                   esac\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 0",
+                calls = calls.display()
+            ),
+        );
+
+        cleanup_orphans_with(docker.to_str().unwrap());
+
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            log.lines().any(|line| line.starts_with("ps -a")
+                && line.contains("status=exited")
+                && line.contains("status=created")),
+            "查询要同时覆盖 exited / created，实际：{log}"
+        );
+        assert!(
+            log.lines().any(|line| line == "rm -f pointer-sbx-exited"),
+            "已退出的容器要清理，实际：{log}"
+        );
+        assert!(
+            log.lines().any(|line| line == "rm -f pointer-sbx-created"),
+            "建到一半的容器要清理，实际：{log}"
+        );
+        assert!(
+            !log.lines().any(|line| line.contains("pointer-sbx-running")),
+            "running 的容器不能删（服务端重启要复用），实际：{log}"
         );
     }
 

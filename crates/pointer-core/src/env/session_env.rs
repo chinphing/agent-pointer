@@ -672,9 +672,10 @@ pub fn env_for_conversation(conversation_id: &str) -> Option<Arc<dyn Environment
     }
     if let Ok(mut map) = docker_cache().lock() {
         evict_idle_docker(&mut map, Instant::now());
-        if let Some((hit, last_used)) = map.get_mut(&cache_id) {
-            *last_used = Instant::now();
-            return Some(hit.clone() as Arc<dyn Environment>);
+        // 工具层是「便宜取用」：容器停了就返回 None（顺便剔除缓存），
+        // 由调用方走 acquire 路径重建——这里不建容器。
+        if let Some(hit) = cached_docker_alive(&mut map, &cache_id) {
+            return Some(hit as Arc<dyn Environment>);
         }
     }
     None
@@ -836,7 +837,7 @@ pub fn resolve_turn_session(
         format!("解析会话执行档位失败（conversation={conversation_id} user={session_user_id}）")
     })?;
     if let Some(session) = current_session() {
-        if thread_env_reusable(&session, desired.tier, conversation_id) {
+        if snapshot_reusable(&session, desired.tier, conversation_id) {
             let workspace = session.workspace_root().to_string_lossy().into_owned();
             remember_execution_context(
                 conversation_id,
@@ -968,6 +969,15 @@ fn thread_env_reusable(session: &SessionEnv, tier: Tier, conversation_id: &str) 
         Some(cached) => session.same_scope(&cached) && env_kind_matches_tier(cached.kind(), tier),
         None => false,
     }
+}
+
+/// 回合快照能否直接复用：档位 / 作用域相符，**并且后端资源还活着**。
+///
+/// 容器被 `docker stop` / OOM 杀掉后，快照里的实例仍然指向它。直接返回快照会让
+/// 整回合都打在死容器上；这里拦下来，让调用方继续走 [`resolve_session_env`]
+/// （docker 后端会剔除缓存并重建）。
+fn snapshot_reusable(session: &SessionEnv, tier: Tier, conversation_id: &str) -> bool {
+    thread_env_reusable(session, tier, conversation_id) && session.environment().is_alive()
 }
 
 /// 把解析结果绑到当前线程，并给出工具层该用的工作区根。
@@ -2014,12 +2024,12 @@ fn acquire_remote(
 }
 
 /// docker 后端的空闲淘汰：先 `docker rm -f`，再移出缓存。
-/// 取缓存里这个会话的容器，**并确认它还在**。
+/// 取缓存里这个会话的容器，**并确认它还在跑**。
 ///
-/// 容器可能在应用不知情的情况下消失：清理脚本、`docker system prune`、用户手动
-/// `docker rm`、宿主重启都会造成这种情况。只查缓存不校验存在性的话，这个会话会
-/// 一直打向已删除的容器——每条命令、每次截图都报 `No such container`，而且自己
-/// 永远回不来，只能等缓存空闲过期或重启应用。表现就是"环境突然不可用"。
+/// 容器可能在应用不知情的情况下停下：`docker stop`、OOM、`docker system prune`、
+/// 用户手动操作都会造成这种情况。只查缓存（或只查容器记录还在）的话，这个会话会
+/// 一直打向已停止的容器——每条命令、每次截图都报 `envd exec request failed`，而且
+/// 自己永远回不来；`last_used` 还被不断刷新，30 分钟空闲淘汰也永远等不到。
 ///
 /// 校验成本是一次 `docker inspect`（约 30ms），比随后必然发生的 `docker exec`
 /// 便宜一个量级，所以放在每次取环境时做，而不是等命令失败再补救。
@@ -2028,14 +2038,14 @@ fn cached_docker_alive(
     conversation_id: &str,
 ) -> Option<Arc<crate::env::docker::DockerEnv>> {
     let env = map.get(conversation_id)?.0.clone();
-    if crate::env::docker::DockerEnv::exists(env.container_name()) {
+    if env.is_alive() {
         if let Some((_, last_used)) = map.get_mut(conversation_id) {
             *last_used = Instant::now();
         }
         return Some(env);
     }
     log::warn!(
-        "sandbox lost (docker) conversation={conversation_id} container={} → 剔除缓存，重建",
+        "sandbox not running (docker) conversation={conversation_id} container={} → 剔除缓存，重建",
         env.container_name()
     );
     map.remove(conversation_id);
@@ -2573,8 +2583,78 @@ mod tests {
         }
     }
 
-    // --- local 档位也要显式绑定：admin 走宿主 + 普通用户走沙箱并存 ---
+    /// 容器被 stop 之后不能继续复用：缓存条目要摘掉，让 acquire 重建。
+    #[test]
+    fn cached_docker_alive_drops_stopped_container() {
+        let id = "conv-docker-stopped-alive";
+        let container = "pointer-sbx-stopped-alive";
+        let env = Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container));
+        // fake 默认登记为在跑，这里模拟 `docker stop` / OOM。
+        crate::env::docker::set_fake_container_running(container, false);
+        let mut map: HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)> =
+            HashMap::new();
+        map.insert(id.to_string(), (env, Instant::now()));
 
+        assert!(
+            cached_docker_alive(&mut map, id).is_none(),
+            "停止的容器不能当可用环境"
+        );
+        assert!(!map.contains_key(id), "停止的容器必须从缓存里剔除");
+    }
+
+    /// 工具层取环境：容器停了返回 None（调用方走 acquire 重建），不把死环境递出去。
+    #[test]
+    fn env_for_conversation_skips_stopped_container() {
+        let conv = "conv-docker-stopped-lookup";
+        let container = "pointer-sbx-stopped-lookup";
+        let env = Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container));
+        crate::env::docker::set_fake_container_running(container, false);
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(conv.to_string(), (env, Instant::now()));
+        }
+        remember_binding(conv, conv);
+
+        assert!(
+            env_for_conversation(conv).is_none(),
+            "停止的容器不能当可用环境返回"
+        );
+        assert!(
+            !docker_cache()
+                .lock()
+                .map(|map| map.contains_key(conv))
+                .unwrap_or(false),
+            "查询顺手剔除缓存，避免反复打向死容器"
+        );
+    }
+
+    /// 回合快照：容器停了就不复用（否则整回合都打在死容器上）。
+    #[test]
+    fn turn_snapshot_skips_stopped_container() {
+        let conv = "conv-snapshot-stopped";
+        let container = "pointer-sbx-snapshot-stopped";
+        let inner = Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container))
+            as Arc<dyn Environment>;
+        let session = SessionEnv::wrap("snapshot-user", conv, inner).expect("session");
+        remember_local(conv, session.clone());
+
+        crate::env::docker::set_fake_container_running(container, false);
+        assert!(
+            !snapshot_reusable(&session, Tier::Desktop, conv),
+            "容器停了不能复用回合快照"
+        );
+
+        crate::env::docker::set_fake_container_running(container, true);
+        assert!(
+            snapshot_reusable(&session, Tier::Desktop, conv),
+            "容器在跑时快照照常复用"
+        );
+
+        if let Ok(mut map) = local_cache().lock() {
+            map.remove(conv);
+        }
+    }
+
+    // --- local 档位也要显式绑定：admin 走宿主 + 普通用户走沙箱并存 ---
     /// 沙箱档位的部署配置（desktop + docker），`[auth] admins` 里有 `admin`。
     fn sandbox_deployment_cfg() -> ProviderConfig {
         ProviderConfig {

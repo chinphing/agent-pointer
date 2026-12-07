@@ -429,6 +429,16 @@ pub fn skill_bucket_mode_for_user(session_user_id: &str) -> SkillBucketMode {
 pub trait Environment: Send + Sync {
     fn kind(&self) -> EnvKind;
 
+    /// 后端资源是否仍然存活（容器类后端：容器还在跑）。
+    ///
+    /// 默认 `true`——local 档位和测试夹具没有可回收的后端资源。Docker 后端覆写成
+    /// `docker inspect {{.State.Running}}`：容器被 `docker stop` / OOM 杀掉后缓存里
+    /// 的实例仍然指向它，不校验就会一直把命令打向死容器（`envd exec request failed`），
+    /// 而且 `last_used` 被不断刷新，空闲淘汰永远等不到。
+    fn is_alive(&self) -> bool {
+        true
+    }
+
     /// 执行环境的操作系统标签（`Linux` / `macOS` / `Windows`）。
     ///
     /// `None` = 与宿主同 OS（local 档位）。沙箱档位返回 **guest** 的 OS：提示词里

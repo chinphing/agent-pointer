@@ -4,8 +4,9 @@
 //!
 //! 是否沙箱看 **`Environment::kind()`**，不看宿主 OS 与执行环境 OS 是否相同：
 //! local 档位命令直跑宿主（沿用原来的文案，最常见路径零变化）；沙箱档位
-//! （Docker / envd 远端）命令跑在 guest 里——guest 与宿主 OS 不同时分工写清楚，
-//! **相同**（Linux 宿主 + Linux 容器）也必须说明命令不在宿主跑。
+//! （Docker / envd 远端）命令跑在 guest 里——沙箱只有**一条**文案，不再区分
+//! 宿主与 guest 是否同 OS，也**不提宿主 OS**：容器会话里宿主既不可访问也不可操作，
+//! 提它只会把模型引到宿主上。
 
 use chrono::Local;
 use std::env;
@@ -58,22 +59,16 @@ targets another OS."
     )
 }
 
-/// 宿主与执行环境不同 OS：界面也跟执行环境，且宿主屏幕在本会话不可访问
+/// 沙箱：界面也跟执行环境，且宿主屏幕在本会话不可访问
 /// （沙箱桌面只能驱动容器自己的桌面，宿主桌面一律拒绝）。
-fn split_os_usage(host: &str, exec: &str) -> String {
+/// 宿主 OS 一律不写：容器会话里宿主不可访问，写它只会诱导模型按宿主思考。
+fn sandbox_usage(exec: &str) -> String {
     format!(
         "- OS usage: Paths, shell syntax, package managers, on-screen windows, keyboard \
 shortcuts, and native apps all follow the **command environment** ({exec}): write commands and \
-paths for {exec}, and never paste {host} shell syntax into a command. The host's screen is not \
-accessible from this session — screenshots and UI actions target the sandbox desktop only."
+paths for {exec}. The host's screen is not accessible from this session — screenshots and UI \
+actions target the sandbox desktop only."
     )
-}
-
-/// 沙箱与宿主同 OS：OS 名一样，但命令**不在宿主上跑**，`~` 是沙箱自己的 home。
-fn same_os_sandbox_usage() -> String {
-    "- OS usage: Paths, shell syntax, and package managers follow the **command environment**. \
-`~` is the sandbox home (not the user's home), and host files are not present in the sandbox."
-        .to_string()
 }
 
 fn time_baseline_usage(reference_label: &str) -> String {
@@ -97,25 +92,19 @@ pub fn build_environment_system_prompt_slice(env: Option<&dyn Environment>) -> S
     environment_slice_for(&host, &exec, sandbox)
 }
 
-/// 纯函数形态：测试要能同时覆盖「宿主直跑」「沙箱 + 异 OS」「沙箱 + 同 OS」三形态，
-/// 不受宿主平台影响。
+/// 纯函数形态：测试要能覆盖「宿主直跑」「沙箱」两形态，不受宿主平台影响。
+/// 沙箱只有一条文案——宿主 OS 未知也无所谓，命令一律不在宿主上跑。
 fn environment_slice_for(host: &str, exec: &str, sandbox: bool) -> String {
     let (os_lines, usage) = if !sandbox {
         // local 档位：命令就在宿主上跑，原文案一字不改。
         (format!("- OS: {host}"), os_usage(host))
-    } else if host == exec {
-        // 沙箱 + 同 OS：OS 名一样不等于直跑宿主，必须点明。
-        (
-            format!(
-                "- OS: {exec}\n- Command environment: session sandbox — same OS as the host, but \
-commands do not run on the host"
-            ),
-            same_os_sandbox_usage(),
-        )
     } else {
         (
-            format!("- Host OS: {host}\n- Command environment: {exec} (session sandbox)"),
-            split_os_usage(host, exec),
+            format!(
+                "- OS: {exec}\n- Command environment: session sandbox — commands do not run on \
+the host; `~` is the sandbox home, host files are not present"
+            ),
+            sandbox_usage(exec),
         )
     };
     format!(
@@ -155,44 +144,38 @@ mod tests {
     }
 
     #[test]
-    fn different_execution_os_splits_host_and_commands() {
+    fn sandbox_wording_drops_host_os_and_follows_command_environment() {
+        // 沙箱只有一条文案：宿主 OS 不再出现（容器里宿主既不可访问也不可操作，
+        // 提它只会把模型引到宿主上），一切按执行环境。
+        // 宿主 macOS + 容器 Linux 是最容易又写成「Host OS」的形态。
         let slice = environment_slice_for("macOS", "Linux", true);
-        assert!(slice.contains("- Host OS: macOS"), "{slice}");
-        assert!(
-            slice.contains("- Command environment: Linux (session sandbox)"),
-            "{slice}"
-        );
-        // 路径 / shell / 包管理器、窗口 / 快捷键 / 原生应用都跟执行环境；
-        // 宿主屏幕不可访问，截图与 UI 操作只针对沙箱桌面。
+        assert!(slice.contains("- OS: Linux"), "{slice}");
+        // 路径 / shell / 包管理器、窗口 / 快捷键 / 原生应用都跟执行环境。
         assert!(
             slice.contains("all follow the **command environment** (Linux)"),
             "{slice}"
         );
-        assert!(
-            slice.contains("never paste macOS shell syntax into a command"),
-            "{slice}"
-        );
+        // 命令不在宿主跑，`~` 是沙箱自己的 home。
+        assert!(slice.contains("session sandbox"), "{slice}");
+        assert!(slice.contains("do not run on the host"), "{slice}");
+        assert!(slice.contains("sandbox home"), "{slice}");
+        // 宿主屏幕不可访问，截图与 UI 操作只针对沙箱桌面。
         assert!(
             slice.contains("The host's screen is not accessible from this session"),
             "{slice}"
         );
         assert!(slice.contains("sandbox desktop only"), "{slice}");
-        // 旧文案里「界面跟宿主」的说法不能留下。
+        // 宿主 OS 一个字都不能留——连宿主名都不该出现在沙箱文案里。
+        assert!(!slice.contains("Host OS"), "{slice}");
+        assert!(!slice.contains("macOS"), "{slice}");
+        // 旧文案里「界面跟宿主」「一切都按宿主」的说法不能留下。
         assert!(!slice.contains("follow the **host**"), "{slice}");
-        // 旧文案里「一切都按宿主」的说法不能留下。
-        assert!(!slice.contains("above is the user's host platform"), "{slice}");
-    }
-
-    #[test]
-    fn same_os_sandbox_says_commands_do_not_run_on_host() {
-        // Linux 宿主 + Linux 容器：OS 相同，但命令不在宿主跑。
-        let slice = environment_slice_for("Linux", "Linux", true);
-        assert!(slice.contains("session sandbox"), "{slice}");
-        assert!(slice.contains("do not run on the host"), "{slice}");
-        assert!(slice.contains("sandbox home"), "{slice}");
-        // 不能再说「一切都按宿主」。
-        assert!(!slice.contains("above is the user's host platform"), "{slice}");
-        assert!(!slice.contains("Host OS:"), "{slice}");
+        assert!(
+            !slice.contains("above is the user's host platform"),
+            "{slice}"
+        );
+        // 宿主 OS 未知了，「never paste {host} shell syntax」失去前提。
+        assert!(!slice.contains("never paste"), "{slice}");
     }
 
     #[test]

@@ -3,6 +3,13 @@
 //! 独立进程：server 与桌面客户端都是它的 OAuth 客户端，凭证由它统一下发。
 //! 不依赖 `pointer-core`，只依赖 `pointer-contract`（纯类型 + 哈希）。
 
+/// 重新导出 sqlx，供扩展 crate（如 `pointer-admin-enterprise`）使用。
+///
+/// 扩展 crate 若自己声明一份 `sqlx`，依赖图里会出现两个 `sqlx_core`，
+/// `Pool<Any>` / `Query` 的类型来自不同实例 → 满屏 `Executor` 未实现的报错。
+/// 统一从本 crate 取，版本永不分叉。
+pub use sqlx;
+
 pub mod app;
 pub mod audit;
 pub mod billing;

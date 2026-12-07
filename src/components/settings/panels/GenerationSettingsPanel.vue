@@ -7,6 +7,7 @@ import { ChevronRight, CircleHelp, Monitor, Sparkles, Users, Wrench, X } from 'l
 import { getDispatcherQueueSnapshot } from '../../../lib/api'
 import { laneQueueLabel, shortId, triggerSourceLabel } from '../../../lib/dispatcherQueueLabels'
 import { isSameTierRef, platformMediaGenerationDefault } from '../../../lib/platformTierDefaults'
+import { resolveModelRef } from '../../../lib/modelCatalog'
 import { useSettingsStore } from '../../../stores/settings'
 
 const { t } = useI18n()
@@ -26,9 +27,12 @@ function mediaGenDefaultLabel(kind: 'image' | 'video'): string {
 
 function mediaGenOverridden(kind: 'imageGeneration' | 'videoGeneration', platformKind: 'image' | 'video'): boolean {
   const userRef = s.userSettings.mediaModelOverrides?.[kind]
-  if (!userRef?.model?.trim()) return false
+  if (!userRef) return false
+  // 用户层可能只留 `{modelId}`：先按目录反查服务商 + 名字再比较。
+  const resolved = resolveModelRef(userRef, s.modelCatalog)
+  if (!resolved?.model) return false
   const platformRef = platformMediaGenerationDefault(s.platformSettings.tierDefaults, platformKind)
-  return !isSameTierRef(userRef, platformRef)
+  return !isSameTierRef(resolved, platformRef)
 }
 
 const imageGenDefaultLabel = computed(() => mediaGenDefaultLabel('image'))

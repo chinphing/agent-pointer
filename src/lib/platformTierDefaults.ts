@@ -9,6 +9,7 @@ import type {
   TierPipelineLlm
 } from '../types/chat'
 import { parseThinkingIntensity, patchTierThinkingIntensity, thinkingPatchFromProviderModel, budgetForIntensity } from './thinkingIntensity'
+import { normalizeModelId } from './modelCatalog'
 import type { ThinkingIntensity } from './thinkingIntensity'
 
 export type PlatformTierRef = {
@@ -47,6 +48,9 @@ function modelEntryOverrides(entry: unknown): ModelRuntimeOverrides {
   if (!entry || typeof entry !== 'object' || !('name' in entry)) return {}
   const raw = entry as PlatformProviderModelTemplate
   const over: ModelRuntimeOverrides = {}
+  // 平台模型 id 是模型能力的唯一键，必须随目录一起落到 modelConfigs 里。
+  const modelId = normalizeModelId(raw.modelId)
+  if (modelId) over.modelId = modelId
   if (raw.reasoningInMessages !== undefined) over.reasoningInMessages = raw.reasoningInMessages
   if (raw.temperature !== undefined) over.temperature = raw.temperature
   if (raw.topP !== undefined) over.topP = raw.topP
@@ -93,6 +97,9 @@ export function mergePlatformModelConfigs(
     const a = plat[key] ?? {}
     const b = over[key] ?? {}
     const merged: ModelRuntimeOverrides = { ...a, ...b }
+    // 模型 id 与能力标记一样以平台目录为准：用户层盖不掉平台下发的 id。
+    const modelId = normalizeModelId(a.modelId) || normalizeModelId(b.modelId)
+    if (modelId) merged.modelId = modelId
     if (a.supportsVision !== undefined) merged.supportsVision = a.supportsVision
     if (a.supportsAudio !== undefined) merged.supportsAudio = a.supportsAudio
     if (a.canGenerateImage !== undefined) merged.canGenerateImage = a.canGenerateImage

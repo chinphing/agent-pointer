@@ -1194,10 +1194,7 @@ mod tests {
             web_search_model: "qwen3.6-plus".into(),
             agent_default_models: [(
                 "explore".into(),
-                AgentModelRef {
-                    provider_id: "qwen".into(),
-                    model: "qwen3.6-plus".into(),
-                },
+                AgentModelRef { provider_id: "qwen".into(), model: "qwen3.6-plus".into(), model_id: None },
             )]
             .into_iter()
             .collect(),

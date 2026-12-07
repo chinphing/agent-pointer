@@ -50,6 +50,13 @@ pub struct PlatformProviderTemplate {
 pub struct PlatformProviderModel {
     #[serde(default)]
     pub name: String,
+    /// 平台侧模型 id：32 位小写 hex（与 `admin` 的 `Resource.id` 同一规则）。
+    ///
+    /// 客户端只按这个 id 引用模型；老数据没有它时客户端按
+    /// `sha256(providerId + "\0" + name)` 派生兜底。平台不填这里，等于让
+    /// 客户端自己编一个 id —— 能力查表就对不上了，所以下发时必须带上。
+    #[serde(default, rename = "modelId", alias = "model_id")]
+    pub model_id: Option<String>,
     #[serde(
         default,
         rename = "reasoningInMessages",
@@ -151,5 +158,35 @@ mod tests {
         };
         let json = serde_json::to_string(&tpl).expect("serialize");
         assert!(json.contains("\"baseUrl\":\"https://x\""));
+    }
+
+    /// 平台下发的模型 id：`modelId` 与 `model_id` 两种写法都要认，
+    /// 序列化统一走 camelCase。
+    #[test]
+    fn model_id_accepts_camel_and_snake_case() {
+        let camel = r#"{"models":[{"name":"m","modelId":"0123456789abcdef0123456789abcdef"}]}"#;
+        let tpl: PlatformProviderTemplate = serde_json::from_str(camel).expect("parse camel");
+        assert_eq!(
+            tpl.models[0].model_id.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+
+        let snake = r#"{"models":[{"name":"m","model_id":"fedcba9876543210fedcba9876543210"}]}"#;
+        let tpl: PlatformProviderTemplate = serde_json::from_str(snake).expect("parse snake");
+        assert_eq!(
+            tpl.models[0].model_id.as_deref(),
+            Some("fedcba9876543210fedcba9876543210")
+        );
+
+        let json = serde_json::to_string(&tpl.models[0]).expect("serialize");
+        assert!(json.contains("\"modelId\":\"fedcba9876543210fedcba9876543210\""));
+    }
+
+    /// 老平台不填 modelId 时字段保持 `None`，客户端据此派生 id。
+    #[test]
+    fn model_id_is_optional() {
+        let raw = r#"{"models":[{"name":"m"}]}"#;
+        let tpl: PlatformProviderTemplate = serde_json::from_str(raw).expect("parse");
+        assert!(tpl.models[0].model_id.is_none());
     }
 }

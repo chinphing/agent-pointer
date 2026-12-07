@@ -26,6 +26,7 @@ import {
   useRuntimeParams
 } from '../../composables/useRuntimeParams'
 import { resolvedModelCapabilities } from '../../lib/modelCapabilities'
+import { normalizeModelId } from '../../lib/modelCatalog'
 import { writeClipboardText } from '../../lib/clipboardText'
 import RuntimeParamsForm from './RuntimeParamsForm.vue'
 import ModelCapabilityForm from './ModelCapabilityForm.vue'
@@ -236,9 +237,13 @@ function setModelConfigMode(modelId: string, mode: 'same' | 'custom') {
     return
   }
   if (!editingProvider.value.modelConfigs?.[modelId]) {
+    const entry = buildCustomModelEntryFromProvider(editingProvider.value, globalGenFallback)
+    // 目录里的模型 id 不是用户参数：切成「自定义」也要留着，否则引用查不到表。
+    const keepId = normalizeModelId(editingProvider.value.modelConfigs?.[modelId]?.modelId)
+    if (keepId) entry.modelId = keepId
     editingProvider.value.modelConfigs = {
       ...(editingProvider.value.modelConfigs ?? {}),
-      [modelId]: buildCustomModelEntryFromProvider(editingProvider.value, globalGenFallback)
+      [modelId]: entry
     }
   }
 }

@@ -929,6 +929,7 @@ mod tests {
             &ComputerTierLlmConfig {
                 provider_id: "qwen".into(),
                 model: "qwen-plus".into(),
+            model_id: None,
                 enable_thinking: true,
                 thinking_budget: Some(4096),
                 reasoning_effort: None,

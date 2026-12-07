@@ -163,6 +163,11 @@ pub async fn create_resource(
         Some(value) => serde_json::to_string(value).map_err(ApiError::internal)?,
         None => "{}".to_string(),
     };
+    // 模型的能力四项必须显式声明（客户端只查表、不做启发）；种子数据不走这里。
+    if body.kind == resources::KIND_MODEL {
+        resources::validate_model_capabilities(&payload_json)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    }
     let encrypted = match body.secret.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(secret) => Some(encrypt_secret(secret).map_err(ApiError::internal)?),
         None => None,

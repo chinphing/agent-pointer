@@ -10,10 +10,13 @@ import {
 } from '../lib/api'
 import type {
   AgentModelRef,
+  AgentModeLlmMap,
   AgentUiConfig,
   ComputerDelegation,
   ComputerPipelineLlmSettings,
   PerformanceModeLlmConfig,
+  PerformanceModeKey,
+  TierPipelineLlm,
   DebugSessionSettings,
   EffectiveSettingsView,
   MediaModelOverrides,
@@ -46,6 +49,14 @@ import {
   type RuntimeGenFallback
 } from '../composables/useRuntimeParams'
 import { normalizePlatformProviderTemplates, mergePlatformModelConfigs } from '../lib/platformTierDefaults'
+import {
+  buildModelCatalog,
+  compactModelRef,
+  normalizeModelId,
+  resolveModelRef,
+  resolveModelRefSlots,
+  type ModelCatalog
+} from '../lib/modelCatalog'
 
 // 场景档位默认由平台目录下发（tierDefaults）；本地不内置任何平台模型固定配置。
 const defaultAgentModeLlm = () => ({})
@@ -156,6 +167,130 @@ export function clampMaxChildrenPerAgent(raw?: number): number {
   return Math.min(maxChildrenPerAgentCeiling(), Math.max(MIN_MAX_CHILDREN_PER_AGENT, n))
 }
 
+/** 写盘前收敛引用槽：有显式 id 的只留 id（思考参数不动）。 */
+function compactRefSlot(
+  target: Record<string, unknown>,
+  idKey: string,
+  providerKey: string,
+  modelKey: string
+): void {
+  if (!normalizeModelId(target[idKey])) return
+  delete target[providerKey]
+  delete target[modelKey]
+}
+
+/**
+ * 写盘前收敛模型引用：有显式 `modelId` 的引用只写 id，不再回写
+ * 「服务商 + 名字」（与后端「双读单写」一致）。没有 id 的保持老形状。
+ */
+function compactRefsForDisk(snapshot: UserSettings): UserSettings {
+  const out: UserSettings = { ...snapshot }
+  if (out.agentDefaultModels) {
+    const map: Record<string, AgentModelRef> = {}
+    for (const [key, ref] of Object.entries(out.agentDefaultModels)) {
+      map[key] = compactModelRef({ ...ref } as AgentModelRef & Record<string, unknown>)
+    }
+    out.agentDefaultModels = map
+  }
+  if (out.mediaModelOverrides) {
+    const map: MediaModelOverrides = {}
+    for (const [key, ref] of Object.entries(out.mediaModelOverrides)) {
+      if (!ref) continue
+      map[key as keyof MediaModelOverrides] = compactModelRef({
+        ...ref
+      } as AgentModelRef & Record<string, unknown>)
+    }
+    out.mediaModelOverrides = map
+  }
+  if (out.mediaUnderstanding) {
+    const map: MediaUnderstandingModels = {}
+    for (const [key, cfg] of Object.entries(out.mediaUnderstanding)) {
+      if (!cfg) continue
+      map[key as MediaKind] = compactModelRef({
+        ...cfg
+      } as PerformanceModeLlmConfig & Record<string, unknown>)
+    }
+    out.mediaUnderstanding = map
+  }
+  if (out.webSearchLlm) {
+    out.webSearchLlm = compactModelRef({
+      ...out.webSearchLlm
+    } as PerformanceModeLlmConfig & Record<string, unknown>)
+  }
+  if (out.agentModeLlm) {
+    const map: AgentModeLlmMap = {}
+    for (const [agentId, modes] of Object.entries(out.agentModeLlm)) {
+      if (!modes) continue
+      const next: Partial<Record<PerformanceModeKey, PerformanceModeLlmConfig>> = {}
+      for (const [mode, cfg] of Object.entries(modes)) {
+        if (!cfg) continue
+        next[mode as PerformanceModeKey] = compactModelRef({
+          ...cfg
+        } as PerformanceModeLlmConfig & Record<string, unknown>)
+      }
+      map[agentId] = next
+    }
+    out.agentModeLlm = map
+  }
+  if (out.computerPipelineLlm) {
+    const pipe = { ...out.computerPipelineLlm } as Record<string, unknown>
+    for (const [idKey, providerKey, modelKey] of [
+      ['decisionModelId', 'decisionProviderId', 'decision'],
+      ['positionModelId', 'positionProviderId', 'position'],
+      ['verifyModelId', 'verifyProviderId', 'verify'],
+      ['locateModelId', 'locateProviderId', 'locate'],
+      ['locateVerifyModelId', 'locateVerifyProviderId', 'locateVerify']
+    ] as const) {
+      compactRefSlot(pipe, idKey, providerKey, modelKey)
+    }
+    if (out.computerPipelineLlm.byTier) {
+      const byTier: Record<string, TierPipelineLlm> = {}
+      for (const [mode, tier] of Object.entries(out.computerPipelineLlm.byTier)) {
+        const next = { ...(tier ?? {}) } as Record<string, unknown>
+        compactRefSlot(next, 'locateModelId', 'locateProviderId', 'locate')
+        compactRefSlot(next, 'locateVerifyModelId', 'locateVerifyProviderId', 'locateVerify')
+        compactRefSlot(next, 'verifyModelId', 'verifyProviderId', 'verify')
+        byTier[mode] = next as TierPipelineLlm
+      }
+      pipe.byTier = byTier
+    }
+    out.computerPipelineLlm = pipe as ComputerPipelineLlmSettings
+  }
+  return out
+}
+
+/** 只把「模型引用」相关字段按目录重新解析一遍（合并视图 / 保存回填共用）。 */
+function normalizeModelRefMaps(s: ModelSettings): ModelSettings {
+  const catalog = buildModelCatalog(s.providers)
+  const activeProviderId = s.activeProviderId ?? ''
+  return {
+    ...s,
+    agentDefaultModels: normalizeAgentDefaultModels(
+      s.agentDefaultModels as Record<string, unknown>,
+      activeProviderId,
+      catalog
+    ),
+    mediaModelOverrides: normalizeMediaModelOverrides(
+      s.mediaModelOverrides,
+      activeProviderId,
+      catalog
+    ),
+    mediaUnderstanding: normalizeMediaUnderstandingModels(
+      s.mediaUnderstanding,
+      activeProviderId,
+      catalog
+    ),
+    webSearchLlm:
+      normalizeTierLlmConfig(
+        { ...emptyWebSearchLlm(), ...(s.webSearchLlm ?? {}) },
+        activeProviderId,
+        catalog
+      ) ?? emptyWebSearchLlm(),
+    agentModeLlm: normalizeAgentModeLlm(s.agentModeLlm, activeProviderId, catalog),
+    computerPipelineLlm: normalizePipelineLlm(s.computerPipelineLlm, activeProviderId, catalog)
+  }
+}
+
 function normalizeMergedSettings(s: ModelSettings, activeId: string): ModelSettings {
   const migrated = migratePlannerSettingsFields(s)
   const contextBudgetTokens = normalizeContextBudgetTokens(
@@ -166,7 +301,9 @@ function normalizeMergedSettings(s: ModelSettings, activeId: string): ModelSetti
     undefined,
     globalGenFallbackFrom({ ...migrated, contextBudgetTokens })
   )
-  return {
+  // 模型引用一律按目录里的显式 id 解析；解析不出来的（目录里没 id）继续用
+  // 服务商 + 名字展示，写盘时也退回老形状。
+  return normalizeModelRefMaps({
     ...migrated,
     providers: providersNorm,
     workspaceRoot: s.workspaceRoot ?? '',
@@ -191,18 +328,13 @@ function normalizeMergedSettings(s: ModelSettings, activeId: string): ModelSetti
     terminalEnvOverrides: { ...(s.terminalEnvOverrides ?? {}) },
     debugMenusEnabled: s.debugMenusEnabled === true,
     taskBoardShowChildBoards: migrated.taskBoardShowChildBoards === true,
-    agentDefaultModels: normalizeAgentDefaultModels(s.agentDefaultModels as Record<string, unknown>, activeId),
     agentTaskBoardHistoryTrim: { ...(s.agentTaskBoardHistoryTrim ?? {}) },
     computerHumanLike: s.computerHumanLike === true,
     computerDelegation: normalizeComputerDelegation(s.computerDelegation),
     computerAutoSwitchMonitor: s.computerAutoSwitchMonitor !== false,
     theme: (s.theme as ThemePreference) ?? 'system',
     agentUiOverrides: { ...(s.agentUiOverrides ?? {}) },
-    mediaModelOverrides: { ...(s.mediaModelOverrides ?? {}) },
     agentPerformanceModes: { ...(s.agentPerformanceModes ?? {}) },
-    mediaUnderstanding: { ...(s.mediaUnderstanding ?? {}) },
-    webSearchLlm: { ...emptyWebSearchLlm(), ...(s.webSearchLlm ?? {}) },
-    agentModeLlm: { ...(s.agentModeLlm ?? {}) },
     parallelToolExecutionEnabled: s.parallelToolExecutionEnabled !== false,
     maxParallelToolCalls: s.maxParallelToolCalls,
     maxParallelSubAgents: s.maxParallelSubAgents,
@@ -210,7 +342,7 @@ function normalizeMergedSettings(s: ModelSettings, activeId: string): ModelSetti
     maxConcurrentRuns: Number.isFinite(Number(s.maxConcurrentRuns)) && Number(s.maxConcurrentRuns) >= 1
       ? Math.floor(Number(s.maxConcurrentRuns))
       : 4
-  }
+  })
 }
 
 function globalGenFallbackFrom(st?: Pick<ModelSettings, 'temperature' | 'maxTokens' | 'contextBudgetTokens'>): RuntimeGenFallback {
@@ -294,26 +426,174 @@ function normalizeProviders(
   return raw.map(p => normalizeProvider(p, legacyReasoning, globalFallback))
 }
 
+/** 一条引用槽（管道阶段 / 档位覆盖）：解析后的三键。 */
+interface RefSlot {
+  modelId?: string
+  providerId: string
+  model: string
+}
+
+function normalizeRefSlot(
+  catalog: ModelCatalog,
+  modelId: string | undefined,
+  providerId: string | undefined,
+  model: string | undefined,
+  activeProviderId: string
+): RefSlot {
+  const resolved = resolveModelRefSlots(catalog, modelId, providerId, model, activeProviderId)
+  if (!resolved) return { providerId: '', model: '' }
+  const out: RefSlot = { providerId: resolved.providerId, model: resolved.model }
+  if (resolved.modelId) out.modelId = resolved.modelId
+  return out
+}
+
+/** 引用归一化：`{modelId}` / `{providerId, model}` / 裸字符串 都读成同一形状。 */
+function normalizeModelRef(
+  raw: unknown,
+  catalog: ModelCatalog,
+  activeProviderId: string
+): AgentModelRef | undefined {
+  const resolved = resolveModelRef(raw, catalog, activeProviderId)
+  if (!resolved) return undefined
+  const ref: AgentModelRef = { providerId: resolved.providerId, model: resolved.model }
+  if (resolved.modelId) ref.modelId = resolved.modelId
+  return ref
+}
+
 function normalizeAgentDefaultModels(
   raw: Record<string, AgentModelRef> | Record<string, unknown> | undefined,
-  activeProviderId: string
+  activeProviderId: string,
+  catalog: ModelCatalog
 ): Record<string, AgentModelRef> {
-  const fid = activeProviderId.trim()
   const out: Record<string, AgentModelRef> = {}
   if (!raw || typeof raw !== 'object') return out
   for (const [k, v] of Object.entries(raw)) {
-    if (v && typeof v === 'object' && !Array.isArray(v) && 'model' in (v as object)) {
-      const o = v as Record<string, unknown>
-      const model = String(o.model ?? '').trim()
-      if (!model) continue
-      const pid = String(
-        o.providerId ?? (o as { provider_id?: unknown }).provider_id ?? ''
-      ).trim()
-      out[k] = { providerId: pid || fid, model }
-    } else if (typeof v === 'string' && v.trim()) {
-      out[k] = { providerId: fid, model: v.trim() }
-    }
+    const ref = normalizeModelRef(v, catalog, activeProviderId)
+    if (ref) out[k] = ref
   }
+  return out
+}
+
+/** 媒体生成覆盖：同一条引用规则。 */
+function normalizeMediaModelOverrides(
+  raw: MediaModelOverrides | undefined,
+  activeProviderId: string,
+  catalog: ModelCatalog
+): MediaModelOverrides {
+  const out: MediaModelOverrides = {}
+  for (const [kind, value] of Object.entries(raw ?? {})) {
+    const ref = normalizeModelRef(value, catalog, activeProviderId)
+    if (ref) out[kind as keyof MediaModelOverrides] = ref
+  }
+  return out
+}
+
+/** 档位配置：模型引用按 id 查表，思考参数原样保留。 */
+function normalizeTierLlmConfig(
+  raw: PerformanceModeLlmConfig | undefined,
+  activeProviderId: string,
+  catalog: ModelCatalog
+): PerformanceModeLlmConfig | undefined {
+  if (!raw) return undefined
+  const slot = normalizeRefSlot(catalog, raw.modelId, raw.providerId, raw.model, activeProviderId)
+  const out: PerformanceModeLlmConfig = { ...raw, providerId: slot.providerId, model: slot.model }
+  if (slot.modelId) out.modelId = slot.modelId
+  else delete out.modelId
+  return out
+}
+
+function normalizeMediaUnderstandingModels(
+  raw: MediaUnderstandingModels | undefined,
+  activeProviderId: string,
+  catalog: ModelCatalog
+): MediaUnderstandingModels {
+  const out: MediaUnderstandingModels = {}
+  for (const [kind, cfg] of Object.entries(raw ?? {})) {
+    const normalized = normalizeTierLlmConfig(cfg, activeProviderId, catalog)
+    if (normalized) out[kind as MediaKind] = normalized
+  }
+  return out
+}
+
+function normalizeAgentModeLlm(
+  raw: AgentModeLlmMap | undefined,
+  activeProviderId: string,
+  catalog: ModelCatalog
+): AgentModeLlmMap {
+  const out: AgentModeLlmMap = {}
+  for (const [agentId, modes] of Object.entries(raw ?? {})) {
+    if (!modes || typeof modes !== 'object') continue
+    const next: Partial<Record<PerformanceModeKey, PerformanceModeLlmConfig>> = {}
+    for (const [mode, cfg] of Object.entries(modes)) {
+      const normalized = normalizeTierLlmConfig(
+        cfg as PerformanceModeLlmConfig,
+        activeProviderId,
+        catalog
+      )
+      if (normalized) next[mode as PerformanceModeKey] = normalized
+    }
+    if (Object.keys(next).length) out[agentId] = next
+  }
+  return out
+}
+
+function normalizePipelineLlm(
+  raw: ComputerPipelineLlmSettings | undefined,
+  activeProviderId: string,
+  catalog: ModelCatalog
+): ComputerPipelineLlmSettings {
+  const src = raw ?? {}
+  const srcRec = src as Record<string, unknown>
+  const out: ComputerPipelineLlmSettings = { ...src }
+  const slots: Array<[string, string, string, string]> = [
+    ['decisionModelId', 'decisionProviderId', 'decision', 'decisionModelId'],
+    ['positionModelId', 'positionProviderId', 'position', 'positionModelId'],
+    ['verifyModelId', 'verifyProviderId', 'verify', 'verifyModelId'],
+    ['locateModelId', 'locateProviderId', 'locate', 'locateModelId'],
+    ['locateVerifyModelId', 'locateVerifyProviderId', 'locateVerify', 'locateVerifyModelId']
+  ]
+  for (const [idKey, providerKey, modelKey, idOut] of slots) {
+    const slot = normalizeRefSlot(
+      catalog,
+      srcRec[idKey] as string | undefined,
+      srcRec[providerKey] as string | undefined,
+      srcRec[modelKey] as string | undefined,
+      activeProviderId
+    )
+    ;(out as Record<string, unknown>)[modelKey] = slot.model
+    ;(out as Record<string, unknown>)[providerKey] = slot.providerId
+    if (slot.modelId) (out as Record<string, unknown>)[idOut] = slot.modelId
+    else delete (out as Record<string, unknown>)[idOut]
+  }
+  const byTier: Record<string, TierPipelineLlm> = {}
+  for (const [mode, tier] of Object.entries(src.byTier ?? {})) {
+    const next: TierPipelineLlm = { ...(tier ?? {}) }
+    const tierSlots: Array<[string, string, string]> = [
+      ['locateModelId', 'locateProviderId', 'locate'],
+      ['locateVerifyModelId', 'locateVerifyProviderId', 'locateVerify'],
+      ['verifyModelId', 'verifyProviderId', 'verify']
+    ]
+    for (const [idKey, providerKey, modelKey] of tierSlots) {
+      const slot = normalizeRefSlot(
+        catalog,
+        (tier as Record<string, unknown> | undefined)?.[idKey] as string | undefined,
+        (tier as Record<string, unknown> | undefined)?.[providerKey] as string | undefined,
+        (tier as Record<string, unknown> | undefined)?.[modelKey] as string | undefined,
+        activeProviderId
+      )
+      ;(next as Record<string, unknown>)[modelKey] = slot.model
+      ;(next as Record<string, unknown>)[providerKey] = slot.providerId
+      if (slot.modelId) (next as Record<string, unknown>)[idKey] = slot.modelId
+      else delete (next as Record<string, unknown>)[idKey]
+      // 档位只保留「真正写过」的槽位：空槽整体删掉，落回全局继承。
+      if (!slot.model && !slot.modelId) {
+        delete (next as Record<string, unknown>)[modelKey]
+        delete (next as Record<string, unknown>)[providerKey]
+      }
+    }
+    byTier[mode] = next
+  }
+  out.byTier = byTier
   return out
 }
 
@@ -574,6 +854,9 @@ export const useSettingsStore = defineStore('settings', () => {
   })
 
   /** 所有 provider 的所有模型合并列表（带 provider 标识） */
+  /** 模型目录（显式 id → 服务商 + 名字）。所有引用展示/选择都过它。 */
+  const modelCatalog = computed(() => buildModelCatalog(settings.value.providers))
+
   const allModels = computed(() => {
     const result: Array<{ model: string; providerId: string; providerName: string }> = []
     for (const p of settings.value.providers) {
@@ -622,13 +905,15 @@ export const useSettingsStore = defineStore('settings', () => {
     // last GET (empty maps for non-admins before this fix). Spreading only
     // userSettings would persist stale defaults and wipe a custom fast tier
     // when saving another field (e.g. switching the standard-tier model).
-    return cloneJson({
-      ...userSettings.value,
-      agentModeLlm: settings.value.agentModeLlm ?? userSettings.value.agentModeLlm,
-      mediaUnderstanding: settings.value.mediaUnderstanding ?? userSettings.value.mediaUnderstanding,
-      webSearchLlm: settings.value.webSearchLlm ?? userSettings.value.webSearchLlm ?? emptyWebSearchLlm(),
-      ...patch
-    })
+    return compactRefsForDisk(
+      cloneJson({
+        ...userSettings.value,
+        agentModeLlm: settings.value.agentModeLlm ?? userSettings.value.agentModeLlm,
+        mediaUnderstanding: settings.value.mediaUnderstanding ?? userSettings.value.mediaUnderstanding,
+        webSearchLlm: settings.value.webSearchLlm ?? userSettings.value.webSearchLlm ?? emptyWebSearchLlm(),
+        ...patch
+      })
+    )
   }
 
   async function saveUserSnapshot(snapshot: UserSettings) {
@@ -652,7 +937,7 @@ export const useSettingsStore = defineStore('settings', () => {
     // 「保存后 key 丢了」（后端其实已存好，重启后又恢复）。只刷新 merged 的
     // provider/模型相关字段，不动 platform map 与 session debug drafts。
     const mergedIn = view.merged ?? ({} as ModelSettings)
-    settings.value = {
+    const nextMerged: ModelSettings = {
       ...settings.value,
       providers: normalizeProviders(
         mergedIn.providers,
@@ -764,6 +1049,9 @@ export const useSettingsStore = defineStore('settings', () => {
       computerPipelineLlm:
         mergedIn.computerPipelineLlm ?? user.computerPipelineLlm ?? settings.value.computerPipelineLlm
     }
+    // 回填的引用可能是「只有 modelId」的线格式：先按目录解析出服务商 + 名字，
+    // 否则保存后下拉框会空一格（读的是 providerId/model）。
+    settings.value = normalizeModelRefMaps(nextMerged)
     applyTheme(user.theme)
   }
 
@@ -994,12 +1282,17 @@ export const useSettingsStore = defineStore('settings', () => {
 
   async function setAgentDefaultModel(agentId: string, ref: AgentModelRef | null) {
     const next = { ...settings.value.agentDefaultModels }
-    if (!ref || !ref.model?.trim()) {
+    const normalized = ref
+      ? normalizeModelRef(ref, modelCatalog.value, settings.value.activeProviderId)
+      : undefined
+    if (!normalized) {
       delete next[agentId]
     } else {
-      const pid = (ref.providerId || '').trim() || settings.value.activeProviderId
-      next[agentId] = { providerId: pid, model: ref.model.trim() }
+      next[agentId] = normalized
     }
+    // 弹窗里选完要能立刻读回（下拉 value 走 getAgentDefaultModelRef）。
+    settings.value = { ...settings.value, agentDefaultModels: next }
+    userSettings.value = { ...userSettings.value, agentDefaultModels: next }
     // 默认模型是用户配置，走持久化端点（agent-settings），重启保留。
     await saveAgentPreferences({ agentDefaultModels: next })
   }
@@ -1020,8 +1313,11 @@ export const useSettingsStore = defineStore('settings', () => {
 
   async function setMediaUnderstandingModel(kind: MediaKind, ref: AgentModelRef | null) {
     const next: MediaUnderstandingModels = { ...(settings.value.mediaUnderstanding ?? {}) }
-    if (!ref || !ref.model?.trim()) delete next[kind]
-    else next[kind] = ref
+    const normalized = ref
+      ? normalizeModelRef(ref, modelCatalog.value, settings.value.activeProviderId)
+      : undefined
+    if (!normalized) delete next[kind]
+    else next[kind] = normalized
     await saveAgentPreferences({ mediaUnderstanding: next })
   }
 
@@ -1034,11 +1330,13 @@ export const useSettingsStore = defineStore('settings', () => {
     ref: AgentModelRef | null
   ) {
     const next: MediaModelOverrides = { ...(settings.value.mediaModelOverrides ?? {}) }
-    if (!ref || !ref.model?.trim()) {
+    const normalized = ref
+      ? normalizeModelRef(ref, modelCatalog.value, settings.value.activeProviderId)
+      : undefined
+    if (!normalized) {
       delete next[kind]
     } else {
-      const pid = (ref.providerId || '').trim() || settings.value.activeProviderId
-      next[kind] = { providerId: pid, model: ref.model.trim() }
+      next[kind] = normalized
     }
     settings.value = { ...settings.value, mediaModelOverrides: next }
     userSettings.value = { ...userSettings.value, mediaModelOverrides: next }
@@ -1070,6 +1368,7 @@ export const useSettingsStore = defineStore('settings', () => {
     effectiveTemperature,
     effectiveMaxTokens,
     allModels,
+    modelCatalog,
     visionModels,
     audioModels,
     imageGenerationModels,

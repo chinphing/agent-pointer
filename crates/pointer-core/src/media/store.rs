@@ -96,9 +96,11 @@ pub(crate) fn is_file_in(env: &dyn Environment, path: &Path) -> bool {
 /// `Path::canonicalize` 问宿主。用户按 rel 自带的会话段（或显式 actor）定位；
 /// 纯路径推导，不建目录（读路径不该有副作用）。
 fn user_volume_env(uid: &str, conversation_id: &str) -> Result<Arc<dyn Environment>> {
-    let users = crate::user_data_paths::users_root()?;
-    let home = crate::user_data_paths::user_home_host(&users, uid, conversation_id)?;
-    let data = crate::user_data_paths::user_data_host(&users, uid, conversation_id)?;
+    // 走 tier-aware 的宿主两棵树：local 档位是宿主那一套（真实家目录 + `{app_data}`），
+    // 其余档位是 `users/<uid>/{home,data}`。这里不能自己拼 `users_root`——那会让
+    // 「写进去」与「读回来」判到两棵不同的树上。
+    let home = crate::user_data_paths::user_home_host_root(uid, conversation_id)?;
+    let data = crate::user_data_paths::user_data_host_root(uid, conversation_id)?;
     let workspace = data.join("workspaces");
     Ok(Arc::new(crate::env::LocalEnv::for_user(home, data, workspace)))
 }
@@ -1389,6 +1391,43 @@ mod tests {
         assert!(is_file_in(io.as_ref(), &path));
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 守卫（local 档位）：媒体卷的根就是宿主那两棵树，不建 `users/<uid>`。
+    ///
+    /// 这条锁住 [`user_volume_env`]：它一旦自己拼 `users_root()`，读回与写进就会
+    /// 判到两棵不同的树上（local 档位没有 per-user 树）。
+    #[test]
+    fn local_tier_media_volume_roots_are_the_host_roots() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let data = tempfile::tempdir().expect("app data");
+        crate::storage::set_test_app_data_dir(data.path().to_path_buf());
+        let _home =
+            crate::storage::TestPointerHome::set(data.path().join("host-home").join(".pointer"));
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Local);
+
+        let env = user_volume_env("portal:fanwei1", "conv-1").expect("volume env");
+        let app_data = crate::storage::app_data_dir().unwrap();
+        // 环境里的根会 canonicalize（macOS 的 /var → /private/var），比较前统一。
+        assert_eq!(
+            env.home_root().canonicalize().unwrap(),
+            crate::storage::host_home_dir()
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            "local 档位的媒体卷 home 就是宿主家目录"
+        );
+        assert_eq!(
+            env.data_root().canonicalize().unwrap(),
+            app_data.canonicalize().unwrap(),
+            "local 档位的媒体卷 data 就是宿主 app data"
+        );
+        assert!(!app_data.join("users").exists(), "local 档位不建 users/");
+        // 另一个账号看到的是同一份卷。
+        let other = user_volume_env("portal:fanwei2", "conv-2").expect("volume env");
+        assert_eq!(other.home_root(), env.home_root());
+        assert_eq!(other.data_root(), env.data_root());
+        crate::storage::clear_test_app_data_dir();
     }
 
     #[test]

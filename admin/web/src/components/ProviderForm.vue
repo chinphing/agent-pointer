@@ -16,7 +16,9 @@ import providerCatalog from '../../../seed/providers.json'
 import {
   LIMIT_KEYS,
   THINKING_KEYS,
+  buildCompleteModelPayload,
   buildProviderDefaults,
+  capabilityDefaults,
   payloadToState,
 } from '../lib/modelPayload'
 import { FIELD_DEFAULTS, contextBudgetLabel } from '../lib/modelDefaults'
@@ -37,6 +39,10 @@ const emit = defineEmits<{
  */
 interface PresetModel {
   id: string
+  supportsVision?: boolean
+  supportsAudio?: boolean
+  canGenerateImage?: boolean
+  canGenerateVideo?: boolean
 }
 interface PresetProvider {
   slug: string
@@ -58,6 +64,24 @@ interface TemplateOption {
 }
 
 const catalog = (providerCatalog as { providers: PresetProvider[] }).providers
+/**
+ * 模板里声明的模型能力：`服务商 slug → 模型 slug → 能力四项`。
+ *
+ * 新建模型时用它预填——能力没有「跟随服务商」这一档，必须落成具体布尔值，
+ * 所以模板没声明的按 `false` 预填，管理员之后可以在模型表单里改。
+ */
+const CAPS_BY_MODEL: Record<string, Record<string, Record<string, string>>> = Object.fromEntries(
+  catalog.map((p) => [
+    p.slug,
+    Object.fromEntries(p.models.map((m) => [m.id, capabilityDefaults(m)])),
+  ])
+)
+
+/** 新建模型时提交的 payload：能力四项写死具体布尔值（后端缺字段直接拒收）。 */
+function modelCreatePayload(slug: string): Record<string, unknown> {
+  const caps = CAPS_BY_MODEL[form.value.slug.trim()]?.[slug] ?? capabilityDefaults(null)
+  return buildCompleteModelPayload({ caps, limits: {}, thinking: {} })
+}
 const TEMPLATES: TemplateOption[] = [
   ...catalog
     .filter((p) => !p.seeded)
@@ -317,7 +341,7 @@ async function submit() {
           name: slug,
           enabled: true,
           parentId: props.resource.id,
-          payload: {},
+          payload: modelCreatePayload(slug),
         })
       }
       emit('saved')
@@ -339,7 +363,7 @@ async function submit() {
         name: slug,
         enabled: true,
         parentId: created.id,
-        payload: {},
+        payload: modelCreatePayload(slug),
       })
     }
     if (visibility.value === 'all') {

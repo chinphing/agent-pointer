@@ -308,6 +308,9 @@ pub fn evict(user_id: &str) {
 ///
 /// 两者都是 `user_key` 形态，交给 [`get_or_create`] 会解析回同一棵树。只读列举，
 /// 不是用户注册表。
+///
+/// **local 档位只返回一个身份**：这些账号共用同一套宿主目录（没有 per-user 树），
+/// 列举出多个只会让后台循环对同一批目录重复跑。优先保留当前操作者。
 pub fn known_users_including_bound() -> Vec<String> {
     let mut ids = match crate::user_data_paths::known_users() {
         Ok(users) => users,
@@ -316,13 +319,30 @@ pub fn known_users_including_bound() -> Vec<String> {
             Vec::new()
         }
     };
-    if let Some(session) = crate::env::current_session() {
-        if let Some(key) = session.scope().id.strip_prefix("u:") {
-            if !ids.iter().any(|id| id == key) {
-                ids.push(key.to_string());
-            }
+    let bound_key = crate::env::current_session()
+        .and_then(|session| session.scope().id.strip_prefix("u:").map(str::to_string));
+    if let Some(key) = &bound_key {
+        if !ids.iter().any(|id| id == key) {
+            ids.push(key.clone());
         }
     }
+    // local 档位（单机单用户）：这些账号**共用同一套宿主目录**，没有 per-user 树。
+    // 后台循环对同一批目录跑 N 遍纯属重复劳动，所以只保留一个身份——优先当前
+    // 操作者（绑定的用户），否则按列举顺序取第一个。
+    let mut kept_local: Option<String> = bound_key
+        .filter(|key| crate::env::user_tier_is_local(key));
+    ids.retain(|id| {
+        if !crate::env::user_tier_is_local(id) {
+            return true;
+        }
+        match &kept_local {
+            Some(kept) => kept == id,
+            None => {
+                kept_local = Some(id.clone());
+                true
+            }
+        }
+    });
     ids
 }
 
@@ -433,6 +453,9 @@ mod tests {
         let _lock = crate::storage::test_app_data_dir_lock();
         let data = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(data.path().to_path_buf());
+        // 多棵 per-user 树是**容器档位**的形状：local 档位共用宿主目录，列举会按
+        // 守卫去重成 1 个（见 `local_tier_lists_one_identity_for_shared_dirs`）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let users = data.path().join("users");
         for name in ["alice", "bob", "anon", ".hidden"] {
             std::fs::create_dir_all(users.join(name)).unwrap();
@@ -452,13 +475,67 @@ mod tests {
         drop((env2, user2));
         crate::storage::clear_test_app_data_dir();
 
-        assert_eq!(on_disk, vec!["alice".to_string(), "bob".to_string()]);
-        assert_eq!(bound_existing, vec!["alice".to_string(), "bob".to_string()]);
+        // 磁盘上的树照旧枚举（容器档位的用户 + 历史 local 树）。
+        assert!(on_disk.contains(&"alice".to_string()));
+        assert!(on_disk.contains(&"bob".to_string()));
+        assert!(
+            !on_disk.iter().any(|uid| uid == "anon" || uid.starts_with('.')),
+            "匿名桶与隐藏目录不算用户: {on_disk:?}"
+        );
+        // local 档位不建树，操作者必须由配置补进来，否则后台循环遍历不到任何人。
+        assert!(
+            on_disk.contains(&crate::platform_auth::LOCAL_USER_ID.to_string()),
+            "local 档位的操作者必须在已知用户里: {on_disk:?}"
+        );
+        assert_eq!(
+            bound_existing, on_disk,
+            "绑定磁盘上已有的用户：不重复算一次"
+        );
         assert!(bound_new.contains(&"carol".to_string()));
         assert_eq!(
             bound_new.iter().filter(|id| *id == "alice").count(),
             1,
             "磁盘已列出的用户不应重复"
+        );
+    }
+
+    /// 守卫：local 档位下多个账号**共用同一套宿主目录**，后台循环只该跑 1 遍。
+    ///
+    /// 重复遍历同一批目录 = MCP watchdog 的插件段与技能 curator 对同一批目录重复
+    /// 维护。保留当前操作者优先，否则后台这一轮会改用别人的身份跑。
+    #[test]
+    fn local_tier_lists_one_identity_for_shared_dirs() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let data = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(data.path().to_path_buf());
+        let _home =
+            crate::storage::TestPointerHome::set(data.path().join("host-home").join(".pointer"));
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Local);
+
+        // 历史遗留的 per-user 树（local 档位不再建，旧机器上可能还在）。
+        let users = data.path().join("users");
+        for name in ["alice", "bob"] {
+            std::fs::create_dir_all(users.join(name)).unwrap();
+        }
+
+        let unbound = known_users_including_bound();
+        assert_eq!(
+            unbound.len(),
+            1,
+            "local 档位共用宿主目录，只该跑一遍: {unbound:?}"
+        );
+
+        // 当前操作者优先。
+        let home = tempfile::tempdir().unwrap();
+        let (env, user) = crate::test_support::bind_user_home("bob", home.path());
+        let bound = known_users_including_bound();
+        drop((env, user));
+        crate::storage::clear_test_app_data_dir();
+
+        assert_eq!(
+            bound,
+            vec!["bob".to_string()],
+            "绑定操作者之后只保留它: {bound:?}"
         );
     }
 
@@ -539,6 +616,35 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(5))
             .expect("预热成功后后台任务必须装配");
         evict(uid);
+    }
+
+    /// 登录预热走**真实**的建环境入口（不注入）：local 档位不建 `users/<uid>` 树，
+    /// 但 `after`（插件装配）照常执行——两件事不能因为换了目录而丢一件。
+    #[tokio::test]
+    async fn warm_async_in_local_tier_runs_after_without_building_a_user_tree() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let home_root = _app.dir().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home_root.join(".pointer"));
+        let uid = crate::test_support::unique_test_user_id("warm-async-local");
+        let key = crate::user_key::user_key(&uid);
+        evict(&uid);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        warm_async_then(&uid, move || {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("local 档位预热成功后 after 必须执行");
+
+        let users = crate::user_data_paths::users_root().expect("users root");
+        assert!(!users.join(&key).exists(), "local 档位预热不该建 users/<uid>");
+        let ctx = cached(&key).expect("预热要留下用户上下文");
+        assert_eq!(
+            ctx.home_root(),
+            home_root.canonicalize().expect("host home exists"),
+            "local 档位的 home 必须是真实家目录"
+        );
+        evict(&uid);
     }
 
     /// 断言「失败路径留下 warn」用的日志捕获。

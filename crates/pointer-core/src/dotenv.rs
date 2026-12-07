@@ -881,6 +881,8 @@ mod tests {
     fn sandbox_terminal_env_overlays_keeps_session_keys_and_overrides_not_host_path() {
         let _guard = env_test_guard();
         let _data = isolate_app_data_dir();
+        // 覆盖文件按用户隔离是**容器档位**的口径（local 档位共用宿主目录）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         crate::platform_config::replace_global_platform_config_for_test(
             crate::models::PlatformSettings::default(),
         );
@@ -919,6 +921,8 @@ mod tests {
     fn sandbox_terminal_env_overlays_path_override_is_literal_not_host_merged() {
         let _guard = env_test_guard();
         let _data = isolate_app_data_dir();
+        // 同上：per-user 覆盖是容器档位口径。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         crate::platform_config::replace_global_platform_config_for_test(
             crate::models::PlatformSettings::default(),
         );
@@ -997,6 +1001,9 @@ mod tests {
     #[test]
     fn build_terminal_child_environment_for_applies_user_overlay() {
         let _guard = env_test_guard();
+        let _data = isolate_app_data_dir();
+        // per-user 覆盖是容器档位口径（local 档位共用宿主目录）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         crate::platform_config::replace_global_platform_config_for_test(
             crate::models::PlatformSettings::default(),
         );

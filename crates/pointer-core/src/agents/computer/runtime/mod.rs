@@ -227,63 +227,78 @@ impl ComputerModelConfig {
     /// 空字段不覆盖 —— 用户只改一项时，其余仍走全局。
     pub fn apply_tier_overrides(
         &mut self,
+        settings: &crate::models::ModelSettings,
         p: &crate::models::ComputerPipelineLlmSettings,
         mode: &str,
     ) {
         let Some(t) = p.by_tier.get(mode.trim()) else {
             return;
         };
-        let set = |dst: &mut String, v: &str| {
-            if !v.trim().is_empty() {
-                *dst = v.trim().to_string();
-            }
-        };
-        set(&mut self.pipeline_llm.model_locate, &t.locate);
-        set(
-            &mut self.pipeline_llm.provider_locate,
+        if let Some((model, provider)) = resolve_slot(
+            settings,
+            &t.locate_model_id,
             &t.locate_provider_id,
-        );
+            &t.locate,
+        ) {
+            self.pipeline_llm.model_locate = model;
+            self.pipeline_llm.provider_locate = provider;
+        }
+        if let Some((model, provider)) = resolve_slot(
+            settings,
+            &t.locate_verify_model_id,
+            &t.locate_verify_provider_id,
+            &t.locate_verify,
+        ) {
+            self.pipeline_llm.model_locate_verify = model;
+            self.pipeline_llm.provider_locate_verify = provider;
+        }
+        if let Some((model, provider)) = resolve_slot(
+            settings,
+            &t.verify_model_id,
+            &t.verify_provider_id,
+            &t.verify,
+        ) {
+            self.pipeline_llm.model_verify = model;
+            self.pipeline_llm.provider_verify = provider;
+        }
         if t.locate_thinking_intensity.is_some() {
             self.pipeline_llm.thinking_intensity_locate = t.locate_thinking_intensity.clone();
         }
-        set(&mut self.pipeline_llm.model_locate_verify, &t.locate_verify);
-        set(
-            &mut self.pipeline_llm.provider_locate_verify,
-            &t.locate_verify_provider_id,
-        );
         if t.locate_verify_thinking_intensity.is_some() {
             self.pipeline_llm.thinking_intensity_locate_verify =
                 t.locate_verify_thinking_intensity.clone();
         }
-        set(&mut self.pipeline_llm.model_verify, &t.verify);
-        set(
-            &mut self.pipeline_llm.provider_verify,
-            &t.verify_provider_id,
-        );
         if t.verify_thinking_intensity.is_some() {
             self.pipeline_llm.thinking_intensity_verify = t.verify_thinking_intensity.clone();
         }
     }
 
     /// Override Advanced pipeline phase models from platform `computerPipelineLlm`.
-    pub fn apply_platform_pipeline_llm(&mut self, p: &crate::models::ComputerPipelineLlmSettings) {
-        if !p.decision.trim().is_empty() {
-            self.pipeline_llm.model_decision = p.decision.trim().to_string();
+    ///
+    /// 每个阶段先看 `*ModelId`，没有 id 才用老的 `model` + `providerId`；两者都过
+    /// [`crate::models::resolve_model_ref`]，解析不出来就当没配。
+    pub fn apply_platform_pipeline_llm(
+        &mut self,
+        settings: &crate::models::ModelSettings,
+        p: &crate::models::ComputerPipelineLlmSettings,
+    ) {
+        if let Some((model, provider)) =
+            resolve_slot(settings, &p.decision_model_id, &p.decision_provider_id, &p.decision)
+        {
+            self.pipeline_llm.model_decision = model;
+            self.pipeline_llm.provider_decision = provider;
         }
-        if !p.position.trim().is_empty() {
-            self.pipeline_llm.model_position = p.position.trim().to_string();
+        if let Some((model, provider)) =
+            resolve_slot(settings, &p.position_model_id, &p.position_provider_id, &p.position)
+        {
+            self.pipeline_llm.model_position = model;
+            self.pipeline_llm.provider_position = provider;
         }
-        if !p.verify.trim().is_empty() {
-            self.pipeline_llm.model_verify = p.verify.trim().to_string();
-        }
-        if !p.decision_provider_id.trim().is_empty() {
-            self.pipeline_llm.provider_decision = p.decision_provider_id.trim().to_string();
-        }
-        if !p.position_provider_id.trim().is_empty() {
-            self.pipeline_llm.provider_position = p.position_provider_id.trim().to_string();
-        }
-        if !p.verify_provider_id.trim().is_empty() {
-            self.pipeline_llm.provider_verify = p.verify_provider_id.trim().to_string();
+        if let Some((model, provider)) =
+            resolve_slot(settings, &p.verify_model_id, &p.verify_provider_id, &p.verify)
+        {
+            self.pipeline_llm.model_verify = model;
+            self.pipeline_llm.provider_verify = provider;
         }
         if p.position_thinking_intensity.is_some() {
             self.pipeline_llm.thinking_intensity_position = p.position_thinking_intensity.clone();
@@ -293,11 +308,11 @@ impl ComputerModelConfig {
         }
         // Locate: an empty model means "inherit the agent model", which is the
         // default — so we only override when the user actually picked one.
-        if !p.locate.trim().is_empty() {
-            self.pipeline_llm.model_locate = p.locate.trim().to_string();
-        }
-        if !p.locate_provider_id.trim().is_empty() {
-            self.pipeline_llm.provider_locate = p.locate_provider_id.trim().to_string();
+        if let Some((model, provider)) =
+            resolve_slot(settings, &p.locate_model_id, &p.locate_provider_id, &p.locate)
+        {
+            self.pipeline_llm.model_locate = model;
+            self.pipeline_llm.provider_locate = provider;
         }
         // `Some("off")` means 「explicitly off」 and must survive; only an absent
         // value falls through to the built-in default.
@@ -305,18 +320,33 @@ impl ComputerModelConfig {
             self.pipeline_llm.thinking_intensity_locate = p.locate_thinking_intensity.clone();
         }
         // Locate verifier: empty model/provider follow the locate phase.
-        if !p.locate_verify.trim().is_empty() {
-            self.pipeline_llm.model_locate_verify = p.locate_verify.trim().to_string();
-        }
-        if !p.locate_verify_provider_id.trim().is_empty() {
-            self.pipeline_llm.provider_locate_verify =
-                p.locate_verify_provider_id.trim().to_string();
+        if let Some((model, provider)) = resolve_slot(
+            settings,
+            &p.locate_verify_model_id,
+            &p.locate_verify_provider_id,
+            &p.locate_verify,
+        ) {
+            self.pipeline_llm.model_locate_verify = model;
+            self.pipeline_llm.provider_locate_verify = provider;
         }
         if p.locate_verify_thinking_intensity.is_some() {
             self.pipeline_llm.thinking_intensity_locate_verify =
                 p.locate_verify_thinking_intensity.clone();
         }
     }
+}
+
+/// 一个阶段槽位 → `(模型名, 服务商)`；未配置或解析不出来返回 `None`。
+///
+/// 只走 [`crate::models::resolve_model_ref`]：`*ModelId` 优先，老形状兜底。
+fn resolve_slot(
+    settings: &crate::models::ModelSettings,
+    model_id: &Option<String>,
+    provider_id: &str,
+    model: &str,
+) -> Option<(String, String)> {
+    crate::models::resolve_model_ref(settings, model_id.as_deref(), provider_id, model)
+        .map(|resolved| (resolved.model, resolved.provider_id))
 }
 
 #[derive(Debug, Clone)]

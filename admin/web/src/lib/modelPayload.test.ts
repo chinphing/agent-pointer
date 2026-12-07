@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildCompleteModelPayload,
   buildModelPayload,
   buildProviderDefaults,
+  capabilityDefaults,
   intensityFromBudget,
   payloadToState,
 } from './modelPayload'
@@ -132,6 +134,54 @@ describe('model payload', () => {
     expect(state.thinking.thinkingIntensity).toBe('high')
     expect(state.thinking.reasoningInMessages).toBe('false')
     expect(buildModelPayload(state)).toEqual(payload)
+  })
+
+  /**
+   * 新建模型：能力四项必须落成具体布尔值。
+   *
+   * 后端 `validate_model_capabilities` 会拒绝缺字段的模型，客户端读能力也只
+   * 查表不猜——「没选」等于 `false`，不能留成不下发。
+   */
+  it('新建模型时能力四项一律写具体布尔值', () => {
+    const out = buildCompleteModelPayload({
+      caps: { supportsVision: 'true', supportsAudio: '' },
+      limits: {},
+      thinking: {},
+    })
+    expect(out).toEqual({
+      supportsVision: true,
+      supportsAudio: false,
+      canGenerateImage: false,
+      canGenerateVideo: false,
+    })
+    // 四项都得是布尔，不能缺键
+    for (const key of ['supportsVision', 'supportsAudio', 'canGenerateImage', 'canGenerateVideo']) {
+      expect(typeof out[key]).toBe('boolean')
+    }
+  })
+
+  it('能力预填：模板声明 true 的照抄，没声明的落 false', () => {
+    expect(capabilityDefaults({ id: 'qwen-vl', supportsVision: true })).toEqual({
+      supportsVision: 'true',
+      supportsAudio: 'false',
+      canGenerateImage: 'false',
+      canGenerateVideo: 'false',
+    })
+    expect(capabilityDefaults(null)).toEqual({
+      supportsVision: 'false',
+      supportsAudio: 'false',
+      canGenerateImage: 'false',
+      canGenerateVideo: 'false',
+    })
+    // 预填 + 完整载荷串起来：模板没声明能力的模型也必须四项齐全
+    const out = buildCompleteModelPayload({
+      caps: capabilityDefaults(undefined),
+      limits: {},
+      thinking: {},
+    })
+    expect(Object.keys(out).sort()).toEqual(
+      ['canGenerateImage', 'canGenerateVideo', 'supportsAudio', 'supportsVision'].sort()
+    )
   })
 
   it('payload 为空时全部是「跟随」', () => {

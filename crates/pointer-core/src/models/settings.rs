@@ -92,6 +92,17 @@ pub struct ModelRuntimeOverrides {
     /// Hermes-style free-form chat/completions fields (merged into request root on wire).
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "extraBody")]
     pub extra_body: Option<Value>,
+    /// 平台下发的模型 id（32 位小写 hex，与 `admin` 的 `Resource.id` 同规则）。
+    ///
+    /// 显式值优先；缺失时客户端按 `sha256(providerId + "\0" + model)` 派生。
+    /// 运行时只按 id 查表，不再按「名字 + 服务商猜测」。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "modelId",
+        alias = "model_id"
+    )]
+    pub model_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,15 +186,78 @@ pub struct ProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
-/// Per-agent default LLM routing: explicit provider + model (no inferring provider from model id).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 一条模型引用（agent 默认 / 媒体生成 / 媒体理解…）。
+///
+/// **双读单写**：`providerId` + `model` 只用来读老数据；一旦 `modelId` 存在，
+/// 序列化只写 id（见 [`Serialize`] 手写实现），不再回写「服务商 + 名字」。
+/// 运行时解析统一走 [`resolve_model_ref`] → [`ModelIndex`]，没有第二条分支。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AgentModelRef {
-    #[serde(rename = "providerId")]
+    #[serde(default, rename = "providerId")]
     pub provider_id: String,
+    #[serde(default)]
     pub model: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "modelId",
+        alias = "model_id"
+    )]
+    pub model_id: Option<String>,
+}
+
+/// 单写：有 id 就只输出 `modelId`，否则退回老形状。
+impl Serialize for AgentModelRef {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        if let Some(id) = self.explicit_model_id() {
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry("modelId", &id)?;
+            return map.end();
+        }
+        let mut map = serializer.serialize_map(None)?;
+        if !self.provider_id.trim().is_empty() {
+            map.serialize_entry("providerId", self.provider_id.trim())?;
+        }
+        if !self.model.trim().is_empty() {
+            map.serialize_entry("model", self.model.trim())?;
+        }
+        map.end()
+    }
 }
 
 impl AgentModelRef {
+    /// 空引用（未配置）。
+    pub fn empty() -> Self {
+        Self {
+            provider_id: String::new(),
+            model: String::new(),
+            model_id: None,
+        }
+    }
+
+    /// 老形状 `(provider, model)`；`modelId` 由 [`ensure_model_ref_ids`] 补齐。
+    pub fn legacy(provider_id: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            model: model.into(),
+            model_id: None,
+        }
+    }
+
+    /// 归一化后的显式模型 id（非 32 位 hex 视为「没下发」）。
+    pub fn explicit_model_id(&self) -> Option<String> {
+        self.model_id.as_deref().and_then(normalize_model_id)
+    }
+
+    /// 是否「选过模型」：有 id 或有老形状的名字都算。
+    pub fn is_configured(&self) -> bool {
+        self.explicit_model_id().is_some() || !self.model.trim().is_empty()
+    }
+
     pub fn from_json_value_flexible(v: serde_json::Value) -> Option<Self> {
         use serde_json::Value;
         match v {
@@ -191,10 +265,7 @@ impl AgentModelRef {
                 if s.trim().is_empty() {
                     return None;
                 }
-                Some(Self {
-                    provider_id: String::new(),
-                    model: s,
-                })
+                Some(Self::legacy(String::new(), s))
             }
             Value::Object(map) => {
                 let pid = map
@@ -208,12 +279,18 @@ impl AgentModelRef {
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .trim();
-                if model.is_empty() {
+                let model_id = map
+                    .get("modelId")
+                    .or_else(|| map.get("model_id"))
+                    .and_then(|x| x.as_str())
+                    .and_then(normalize_model_id);
+                if model.is_empty() && model_id.is_none() {
                     return None;
                 }
                 Some(Self {
                     provider_id: pid.to_string(),
                     model: model.to_string(),
+                    model_id,
                 })
             }
             _ => None,
@@ -221,6 +298,10 @@ impl AgentModelRef {
     }
 
     pub fn ensure_provider_or(&mut self, fallback_active_provider: &str) {
+        // 有 id 的引用由 [`resolve_model_ref`] 决定服务商，不在这里猜。
+        if self.explicit_model_id().is_some() {
+            return;
+        }
         if self.provider_id.trim().is_empty() {
             self.provider_id = fallback_active_provider.trim().to_string();
         }
@@ -548,23 +629,668 @@ pub fn ensure_provider_generation_defaults(settings: &mut ModelSettings) {
 /// Capability flags are catalog / user settings only. Do not infer from URL or model name.
 pub fn ensure_provider_model_capability_defaults(_settings: &mut ModelSettings) {}
 
+/// 平台模型 id 的长度：16 字节随机数 → 32 位小写 hex（与 `admin` 的 `random_id()` 同规则）。
+pub const MODEL_ID_HEX_LEN: usize = 32;
+
+/// 归一化平台下发的模型 id：只认 32 位 hex，统一转小写。
+///
+/// 形态不对的 id 一律当作「没下发」——客户端宁可退回派生 id，也不能拿一个
+/// 拼错的键去查表（查不到就是能力全丢）。
+pub fn normalize_model_id(raw: &str) -> Option<String> {
+    let id = raw.trim().to_ascii_lowercase();
+    if id.len() == MODEL_ID_HEX_LEN && id.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// 老数据没有显式 `modelId` 时的派生 id：
+/// `sha256(provider_id + "\0" + model_name)` 的前 32 位小写 hex。
+///
+/// 必须带上 `provider_id`：同名模型挂在不同服务商下要拿到不同 id，
+/// 否则一个服务商的能力会遮蔽另一个。
+pub fn derived_model_id(provider_id: &str, model_name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(provider_id.trim().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(model_name.trim().as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(MODEL_ID_HEX_LEN);
+    for byte in digest.iter().take(MODEL_ID_HEX_LEN / 2) {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// 模型能力四项：新建时固化，读取端只查表。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModelCapabilities {
+    pub supports_vision: bool,
+    pub supports_audio: bool,
+    pub can_generate_image: bool,
+    pub can_generate_video: bool,
+}
+
+impl ModelCapabilities {
+    fn from_overrides(over: &ModelRuntimeOverrides) -> Self {
+        Self {
+            supports_vision: over.supports_vision.unwrap_or(false),
+            supports_audio: over.supports_audio.unwrap_or(false),
+            can_generate_image: over.can_generate_image.unwrap_or(false),
+            can_generate_video: over.can_generate_video.unwrap_or(false),
+        }
+    }
+}
+
+/// 模型索引里的一条记录：`model_id` 是唯一键。
+#[derive(Debug, Clone)]
+pub struct ModelRecord {
+    pub model_id: String,
+    pub name: String,
+    pub provider_id: String,
+    pub capabilities: ModelCapabilities,
+    pub params: ModelRuntimeOverrides,
+}
+
+/// `model_id → ModelRecord` 查找表。
+///
+/// 显式 `modelId` 优先、缺失用派生 id；同名模型挂在不同服务商下是两条独立记录。
+#[derive(Debug, Clone, Default)]
+pub struct ModelIndex {
+    by_id: HashMap<String, ModelRecord>,
+}
+
+impl ModelIndex {
+    pub fn from_settings(settings: &ModelSettings) -> Self {
+        Self::from_providers(&settings.providers)
+    }
+
+    /// 索引只依赖服务商目录（`models` ∪ `modelConfigs`），与其余设置无关。
+    pub fn from_providers(providers: &[ProviderConfig]) -> Self {
+        let mut by_id: HashMap<String, ModelRecord> = HashMap::new();
+        for provider in providers {
+            let provider_id = provider.id.trim();
+            if provider_id.is_empty() {
+                continue;
+            }
+            // 模型清单 ∪ 只出现在 modelConfigs 里的模型：两个来源都算「登记过」。
+            let mut names: Vec<&str> = provider.models.iter().map(String::as_str).collect();
+            names.extend(provider.model_configs.keys().map(String::as_str));
+            names.sort_unstable();
+            names.dedup();
+            for name in names {
+                let name = name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let params = provider.model_configs.get(name).cloned().unwrap_or_default();
+                let model_id =
+                    explicit_model_id(&params).unwrap_or_else(|| derived_model_id(provider_id, name));
+                let record = ModelRecord {
+                    model_id: model_id.clone(),
+                    name: name.to_string(),
+                    provider_id: provider_id.to_string(),
+                    capabilities: ModelCapabilities::from_overrides(&params),
+                    params,
+                };
+                if let Some(prev) = by_id.insert(model_id.clone(), record) {
+                    log::warn!(
+                        "model index: duplicate model id {model_id}: {provider_id}/{name} shadows {}/{}",
+                        prev.provider_id,
+                        prev.name
+                    );
+                }
+            }
+        }
+        Self { by_id }
+    }
+
+    pub fn get(&self, model_id: &str) -> Option<&ModelRecord> {
+        self.by_id.get(model_id.trim())
+    }
+
+    /// 遍历全部记录（顺序不保证）：只在「按名字找」时用。
+    pub fn iter(&self) -> impl Iterator<Item = &ModelRecord> {
+        self.by_id.values()
+    }
+
+    /// 按 `(provider, model name)` 解析：显式 id 优先、派生兜底，再查表。
+    pub fn resolve(
+        &self,
+        settings: &ModelSettings,
+        provider_id: &str,
+        model_name: &str,
+    ) -> Option<&ModelRecord> {
+        let model_id = model_id_for(settings, provider_id, model_name)?;
+        self.get(&model_id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+}
+
+fn explicit_model_id(params: &ModelRuntimeOverrides) -> Option<String> {
+    params.model_id.as_deref().and_then(normalize_model_id)
+}
+
+/// `(provider, model name)` → 全局模型 id：显式 `modelId` 优先，缺失用派生 id。
+///
+/// 只算 id，不判断模型是否登记过——是否已知由 [`ModelIndex`] 回答。
+pub fn model_id_for(
+    settings: &ModelSettings,
+    provider_id: &str,
+    model_name: &str,
+) -> Option<String> {
+    let name = model_name.trim();
+    let provider_id = provider_id.trim();
+    if name.is_empty() || provider_id.is_empty() {
+        return None;
+    }
+    let explicit = settings
+        .providers
+        .iter()
+        .find(|p| p.id == provider_id)
+        .and_then(|p| p.model_configs.get(name))
+        .and_then(explicit_model_id);
+    Some(explicit.unwrap_or_else(|| derived_model_id(provider_id, name)))
+}
+
+/// 当前生效模型的全局 id（`active_provider_id` + `settings.model`）。
+pub fn active_model_id(settings: &ModelSettings) -> Option<String> {
+    model_id_for(settings, &settings.active_provider_id, &settings.model)
+}
+
+/// 解析结果：`model_id` 是权威键，`provider_id` / `model` 是从索引里反查出来的
+/// 落地值（下游要拿 base_url / api_key 时用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedModelRef {
+    pub model_id: String,
+    pub provider_id: String,
+    pub model: String,
+}
+
+impl ResolvedModelRef {
+    /// 落成一条引用（写盘用：序列化只输出 `modelId`）。
+    pub fn to_ref(&self) -> AgentModelRef {
+        AgentModelRef {
+            provider_id: self.provider_id.clone(),
+            model: self.model.clone(),
+            model_id: Some(self.model_id.clone()),
+        }
+    }
+}
+
+/// **唯一**的引用解析入口：`modelId` → `ModelIndex`，老形状 `(provider, model)`
+/// → `model_id_for` → `ModelIndex`。
+///
+/// 顺序固定，不再有第二套分支：
+/// 1. 有显式 id 且索引里查得到 → 用索引记录；
+/// 2. 老形状 `(provider, model)` 齐全 → `model_id_for` 算 id 再查表；
+/// 3. 只有模型名（老字符串形状）→ 按 [`resolve_model_ref_by_name`] 的优先级找；
+/// 4. 都没有 → `None`（未配置）。
+///
+/// 索引里查不到但老形状齐全时，仍返回老形状 + 算出的 id：宁可沿用用户显式写下的
+/// 服务商，也不要因为「目录里暂时没有」把正在用的模型判死。
+pub fn resolve_model_ref(
+    settings: &ModelSettings,
+    model_id: Option<&str>,
+    provider_id: &str,
+    model: &str,
+) -> Option<ResolvedModelRef> {
+    let index = ModelIndex::from_settings(settings);
+    resolve_model_ref_with(&index, &settings.providers, model_id, provider_id, model)
+}
+
+/// [`resolve_model_ref`] 的无设置版本：索引 + 服务商目录已经建好时用（迁移里要
+/// 一边改设置一边解析，借用不能重叠）。
+fn resolve_model_ref_with(
+    index: &ModelIndex,
+    providers: &[ProviderConfig],
+    model_id: Option<&str>,
+    provider_id: &str,
+    model: &str,
+) -> Option<ResolvedModelRef> {
+    if let Some(id) = model_id.and_then(normalize_model_id) {
+        if let Some(record) = index.get(&id) {
+            return Some(ResolvedModelRef {
+                model_id: record.model_id.clone(),
+                provider_id: record.provider_id.clone(),
+                model: record.name.clone(),
+            });
+        }
+        // id 对、目录里没有：用引用自带的 provider/model 兜底，仍以 id 为准。
+        let provider_id = provider_id.trim();
+        let model = model.trim();
+        if !provider_id.is_empty() && !model.is_empty() {
+            warn_unknown_model_once(provider_id, model, &id);
+            return Some(ResolvedModelRef {
+                model_id: id,
+                provider_id: provider_id.to_string(),
+                model: model.to_string(),
+            });
+        }
+        warn_unknown_model_once("", "", &id);
+        return None;
+    }
+    let provider_id = provider_id.trim();
+    let model = model.trim();
+    if !provider_id.is_empty() && !model.is_empty() {
+        let id = model_id_for_providers(providers, provider_id, model)
+            .unwrap_or_else(|| derived_model_id(provider_id, model));
+        if let Some(record) = index.get(&id) {
+            return Some(ResolvedModelRef {
+                model_id: record.model_id.clone(),
+                provider_id: record.provider_id.clone(),
+                model: record.name.clone(),
+            });
+        }
+        warn_unknown_model_once(provider_id, model, &id);
+        return Some(ResolvedModelRef {
+            model_id: id,
+            provider_id: provider_id.to_string(),
+            model: model.to_string(),
+        });
+    }
+    if !model.is_empty() {
+        return resolve_model_ref_by_name_with(index, providers, model);
+    }
+    None
+}
+
+/// [`model_id_for`] 的无设置版本（只读服务商目录）。
+fn model_id_for_providers(
+    providers: &[ProviderConfig],
+    provider_id: &str,
+    model_name: &str,
+) -> Option<String> {
+    let name = model_name.trim();
+    let provider_id = provider_id.trim();
+    if name.is_empty() || provider_id.is_empty() {
+        return None;
+    }
+    let explicit = providers
+        .iter()
+        .find(|p| p.id == provider_id)
+        .and_then(|p| p.model_configs.get(name))
+        .and_then(explicit_model_id);
+    Some(explicit.unwrap_or_else(|| derived_model_id(provider_id, name)))
+}
+
+/// 只有一个模型名时按优先级找服务商：**平台优先 → 有密钥者 → 否则不猜**。
+///
+/// 「不猜」是硬要求：同名模型挂在两个用户服务商下、又都没配密钥时，猜错一个
+/// 会让请求打到没有密钥的服务商上，而且用户看不出来错在哪。这种情况返回
+/// `None` 并 WARN，让调用方按「未配置」处理。
+pub fn resolve_model_ref_by_name(
+    settings: &ModelSettings,
+    model_name: &str,
+) -> Option<ResolvedModelRef> {
+    let index = ModelIndex::from_settings(settings);
+    resolve_model_ref_by_name_with(&index, &settings.providers, model_name)
+}
+
+fn resolve_model_ref_by_name_with(
+    index: &ModelIndex,
+    providers: &[ProviderConfig],
+    model_name: &str,
+) -> Option<ResolvedModelRef> {
+    let name = model_name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let candidates: Vec<&ModelRecord> =
+        index.iter().filter(|record| record.name == name).collect();
+    if candidates.is_empty() {
+        warn_unknown_model_once("", name, &derived_model_id("", name));
+        return None;
+    }
+    let platform: Vec<&ModelRecord> = candidates
+        .iter()
+        .copied()
+        .filter(|record| provider_is_platform(providers, &record.provider_id))
+        .collect();
+    let chosen = pick_candidate(platform, name)
+        .or_else(|| {
+            let keyed: Vec<&ModelRecord> = candidates
+                .iter()
+                .copied()
+                .filter(|record| provider_has_key(providers, &record.provider_id))
+                .collect();
+            pick_candidate(keyed, name)
+        })
+        .or_else(|| {
+            // 只有一个候选时不算歧义，直接用它。
+            candidates
+                .len()
+                .eq(&1)
+                .then(|| candidates.first().copied())
+                .flatten()
+        });
+    let Some(record) = chosen else {
+        log::warn!(
+            "model index: unresolved model name {name} ({} candidates, none platform-owned or keyed); leaving unset",
+            candidates.len()
+        );
+        return None;
+    };
+    Some(ResolvedModelRef {
+        model_id: record.model_id.clone(),
+        provider_id: record.provider_id.clone(),
+        model: record.name.clone(),
+    })
+}
+
+/// 同优先级里挑一个：多个候选时取第一个并 WARN（可解释，不静默）。
+fn pick_candidate<'a>(pool: Vec<&'a ModelRecord>, name: &str) -> Option<&'a ModelRecord> {
+    match pool.len() {
+        0 => None,
+        1 => pool.first().copied(),
+        _ => {
+            let first = pool.first().copied();
+            log::warn!(
+                "model index: ambiguous model name {name} under {} providers; picking {}",
+                pool.len(),
+                first.map(|r| r.provider_id.as_str()).unwrap_or("")
+            );
+            first
+        }
+    }
+}
+
+fn provider_is_platform(providers: &[ProviderConfig], provider_id: &str) -> bool {
+    providers
+        .iter()
+        .any(|p| p.id == provider_id && p.source.as_deref() == Some("platform"))
+}
+
+fn provider_has_key(providers: &[ProviderConfig], provider_id: &str) -> bool {
+    providers
+        .iter()
+        .any(|p| p.id == provider_id && !p.api_key.trim().is_empty())
+}
+
+/// 把设置里**所有**模型引用就地迁移成 `modelId`（双读单写里的「写」）。
+///
+/// 幂等：已经有 id 的引用只做归一（非法 id 当作没下发），不会再变出第二份真相。
+/// 迁移只改 `model_id` 与从索引反查出来的 `provider_id`/`model`，不动档位参数。
+pub fn ensure_model_ref_ids(settings: &mut ModelSettings) -> ModelRefIdReport {
+    ensure_model_ref_ids_in(
+        &settings.providers,
+        &mut settings.agent_default_models,
+        &mut settings.media_model_overrides,
+        &mut settings.media_understanding,
+        &mut settings.web_search_llm,
+        &mut settings.agent_mode_llm,
+        &mut settings.computer_pipeline_llm,
+    )
+}
+
+/// [`ensure_model_ref_ids`] 的用户层版本：`settings.json` 落盘前把引用收敛成 id。
+pub fn ensure_user_settings_model_ref_ids(user: &mut UserSettings) -> ModelRefIdReport {
+    ensure_model_ref_ids_in(
+        &user.providers,
+        &mut user.agent_default_models,
+        &mut user.media_model_overrides,
+        &mut user.media_understanding,
+        &mut user.web_search_llm,
+        &mut user.agent_mode_llm,
+        &mut user.computer_pipeline_llm,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_model_ref_ids_in(
+    providers_in: &[ProviderConfig],
+    agent_default_models: &mut HashMap<String, AgentModelRef>,
+    media_model_overrides: &mut MediaModelOverrides,
+    media_understanding: &mut HashMap<String, ComputerTierLlmConfig>,
+    web_search_llm: &mut ComputerTierLlmConfig,
+    agent_mode_llm: &mut HashMap<String, HashMap<String, ComputerTierLlmConfig>>,
+    computer_pipeline_llm: &mut ComputerPipelineLlmSettings,
+) -> ModelRefIdReport {
+    // 解析只依赖服务商目录：先拍一张快照 + 建一次索引，再改设置（借用不重叠）。
+    let providers = providers_in.to_vec();
+    let index = ModelIndex::from_providers(&providers);
+    let mut report = ModelRefIdReport::default();
+    for r in agent_default_models.values_mut() {
+        normalize_ref_in_place(&index, &providers, r, &mut report);
+    }
+    let media = media_model_overrides;
+    for r in [
+        media.image.as_mut(),
+        media.audio.as_mut(),
+        media.video.as_mut(),
+        media.image_generation.as_mut(),
+        media.video_generation.as_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        normalize_ref_in_place(&index, &providers, r, &mut report);
+    }
+
+    for cfg in media_understanding.values_mut() {
+        normalize_tier_cfg_in_place(&index, &providers, cfg, &mut report);
+    }
+    normalize_tier_cfg_in_place(&index, &providers, web_search_llm, &mut report);
+    for inner in agent_mode_llm.values_mut() {
+        for cfg in inner.values_mut() {
+            normalize_tier_cfg_in_place(&index, &providers, cfg, &mut report);
+        }
+    }
+
+    let pipeline = computer_pipeline_llm;
+    for (id, provider, model) in [
+        (
+            &mut pipeline.decision_model_id,
+            &mut pipeline.decision_provider_id,
+            &mut pipeline.decision,
+        ),
+        (
+            &mut pipeline.position_model_id,
+            &mut pipeline.position_provider_id,
+            &mut pipeline.position,
+        ),
+        (
+            &mut pipeline.verify_model_id,
+            &mut pipeline.verify_provider_id,
+            &mut pipeline.verify,
+        ),
+        (
+            &mut pipeline.locate_model_id,
+            &mut pipeline.locate_provider_id,
+            &mut pipeline.locate,
+        ),
+        (
+            &mut pipeline.locate_verify_model_id,
+            &mut pipeline.locate_verify_provider_id,
+            &mut pipeline.locate_verify,
+        ),
+    ] {
+        normalize_slot_in_place(&index, &providers, id, provider, model, &mut report);
+    }
+    for tier in pipeline.by_tier.values_mut() {
+        for (id, provider, model) in [
+            (
+                &mut tier.locate_model_id,
+                &mut tier.locate_provider_id,
+                &mut tier.locate,
+            ),
+            (
+                &mut tier.locate_verify_model_id,
+                &mut tier.locate_verify_provider_id,
+                &mut tier.locate_verify,
+            ),
+            (
+                &mut tier.verify_model_id,
+                &mut tier.verify_provider_id,
+                &mut tier.verify,
+            ),
+        ] {
+            normalize_slot_in_place(&index, &providers, id, provider, model, &mut report);
+        }
+    }
+    report
+}
+
+/// [`ensure_model_ref_ids`] 的结果：迁移了几条、有几条解析不出来。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModelRefIdReport {
+    pub resolved: usize,
+    pub unresolved: usize,
+}
+
+fn normalize_ref_in_place(
+    index: &ModelIndex,
+    providers: &[ProviderConfig],
+    r: &mut AgentModelRef,
+    report: &mut ModelRefIdReport,
+) {
+    if !r.is_configured() {
+        r.model_id = None;
+        return;
+    }
+    match resolve_model_ref_with(
+        index,
+        providers,
+        r.model_id.as_deref(),
+        &r.provider_id,
+        &r.model,
+    ) {
+        Some(resolved) => {
+            r.provider_id = resolved.provider_id;
+            r.model = resolved.model;
+            r.model_id = persisted_model_id(providers, &r.provider_id, &r.model);
+            report.resolved += 1;
+        }
+        None => report.unresolved += 1,
+    }
+}
+
+fn normalize_tier_cfg_in_place(
+    index: &ModelIndex,
+    providers: &[ProviderConfig],
+    cfg: &mut ComputerTierLlmConfig,
+    report: &mut ModelRefIdReport,
+) {
+    if !cfg.is_configured() {
+        cfg.model_id = None;
+        return;
+    }
+    match resolve_model_ref_with(
+        index,
+        providers,
+        cfg.model_id.as_deref(),
+        &cfg.provider_id,
+        &cfg.model,
+    ) {
+        Some(resolved) => {
+            cfg.provider_id = resolved.provider_id;
+            cfg.model = resolved.model;
+            cfg.model_id = persisted_model_id(providers, &cfg.provider_id, &cfg.model);
+            report.resolved += 1;
+        }
+        None => report.unresolved += 1,
+    }
+}
+
+/// 只有平台真的下发过 id 才落盘。
+///
+/// 派生 id（`sha256(provider + model)`）是本地算出来的键：写进设置后前端按 id
+/// 查不到表，模型选择器会显示「未设置」；而老形状 `(providerId, model)` 两边都能读。
+/// 所以「写只写 id」只对**显式下发**的 id 成立，其余仍写老形状。
+fn persisted_model_id(
+    providers: &[ProviderConfig],
+    provider_id: &str,
+    model: &str,
+) -> Option<String> {
+    let provider_id = provider_id.trim();
+    let name = model.trim();
+    if provider_id.is_empty() || name.is_empty() {
+        return None;
+    }
+    providers
+        .iter()
+        .find(|p| p.id == provider_id)
+        .and_then(|p| p.model_configs.get(name))
+        .and_then(explicit_model_id)
+}
+
+fn normalize_slot_in_place(
+    index: &ModelIndex,
+    providers: &[ProviderConfig],
+    model_id: &mut Option<String>,
+    provider_id: &mut String,
+    model: &mut String,
+    report: &mut ModelRefIdReport,
+) {
+    let configured = model_id.as_deref().and_then(normalize_model_id).is_some()
+        || !model.trim().is_empty();
+    if !configured {
+        *model_id = None;
+        return;
+    }
+    match resolve_model_ref_with(index, providers, model_id.as_deref(), provider_id, model) {
+        Some(resolved) => {
+            *provider_id = resolved.provider_id;
+            *model = resolved.model;
+            *model_id = persisted_model_id(providers, provider_id, model);
+            report.resolved += 1;
+        }
+        None => report.unresolved += 1,
+    }
+}
+
+/// 查不到的模型只告警一次：这是数据错误，不是默认值。
+fn warn_unknown_model_once(provider_id: &str, model: &str, model_id: &str) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let key = format!("{}\u{0}{}", provider_id.trim(), model.trim());
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = match seen.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.insert(key) {
+        log::warn!(
+            "model index: unknown model provider={} model={} model_id={model_id}; capabilities treated as unsupported",
+            provider_id.trim(),
+            model.trim()
+        );
+    }
+}
+
+/// 能力三项（视觉 / 图像生成 / 视频生成）：**只按 id 查表**。
+///
+/// 查不到就是不支持：不回落 `providers.first()`，也不按名字启发——回落到第一个
+/// 服务商会让「B 服务商下的同名模型」误用 A 服务商的能力。
 pub fn model_capability_flags(
     settings: &ModelSettings,
     provider_id: &str,
     model: &str,
 ) -> (bool, bool, bool) {
-    let mid = model.trim();
-    let over = settings
-        .providers
-        .iter()
-        .find(|p| p.id == provider_id)
-        .or_else(|| settings.providers.first())
-        .and_then(|p| p.model_configs.get(mid));
-    (
-        over.and_then(|o| o.supports_vision).unwrap_or(false),
-        over.and_then(|o| o.can_generate_image).unwrap_or(false),
-        over.and_then(|o| o.can_generate_video).unwrap_or(false),
-    )
+    let index = ModelIndex::from_settings(settings);
+    match index.resolve(settings, provider_id, model) {
+        Some(record) => (
+            record.capabilities.supports_vision,
+            record.capabilities.can_generate_image,
+            record.capabilities.can_generate_video,
+        ),
+        None => {
+            let model_id = model_id_for(settings, provider_id, model)
+                .unwrap_or_else(|| derived_model_id(provider_id, model));
+            warn_unknown_model_once(provider_id, model, &model_id);
+            (false, false, false)
+        }
+    }
 }
 
 pub fn default_media_generation_overrides() -> MediaModelOverrides {
@@ -2495,11 +3221,22 @@ impl Default for UserSettings {
 }
 
 /// Per-tier LLM overrides for Computer Use Agent.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// 引用本身与 [`AgentModelRef`] 同口径：`modelId` 是权威键，`providerId`/`model`
+/// 只用于读老数据；档位参数（思考开关 / 强度）仍随这一条一起写。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ComputerTierLlmConfig {
-    #[serde(rename = "providerId")]
+    #[serde(default, rename = "providerId")]
     pub provider_id: String,
+    #[serde(default)]
     pub model: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "modelId",
+        alias = "model_id"
+    )]
+    pub model_id: Option<String>,
     #[serde(default = "default_tier_enable_thinking", rename = "enableThinking")]
     pub enable_thinking: bool,
     #[serde(default, rename = "thinkingBudget")]
@@ -2518,12 +3255,68 @@ pub struct ComputerTierLlmConfig {
     pub thinking_intensity: Option<String>,
 }
 
+impl ComputerTierLlmConfig {
+    /// 未配置：既没有 id，也没有老形状的模型名。
+    pub fn is_configured(&self) -> bool {
+        self.explicit_model_id().is_some() || !self.model.trim().is_empty()
+    }
+
+    pub fn explicit_model_id(&self) -> Option<String> {
+        self.model_id.as_deref().and_then(normalize_model_id)
+    }
+
+    /// 作为引用看待（交给 [`resolve_model_ref`]）。
+    pub fn as_ref(&self) -> AgentModelRef {
+        AgentModelRef {
+            provider_id: self.provider_id.clone(),
+            model: self.model.clone(),
+            model_id: self.model_id.clone(),
+        }
+    }
+}
+
+/// 单写：有 id 只输出 `modelId` + 档位参数；否则退回老形状。
+impl Serialize for ComputerTierLlmConfig {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        match self.explicit_model_id() {
+            Some(id) => map.serialize_entry("modelId", &id)?,
+            None => {
+                if !self.provider_id.trim().is_empty() {
+                    map.serialize_entry("providerId", self.provider_id.trim())?;
+                }
+                if !self.model.trim().is_empty() {
+                    map.serialize_entry("model", self.model.trim())?;
+                }
+            }
+        }
+        map.serialize_entry("enableThinking", &self.enable_thinking)?;
+        if self.thinking_budget.is_some() {
+            map.serialize_entry("thinkingBudget", &self.thinking_budget)?;
+        }
+        if let Some(v) = &self.reasoning_effort {
+            map.serialize_entry("reasoningEffort", v)?;
+        }
+        if let Some(v) = &self.thinking_intensity {
+            map.serialize_entry("thinkingIntensity", v)?;
+        }
+        map.end()
+    }
+}
+
 fn default_tier_enable_thinking() -> bool {
     true
 }
 
 /// Per-phase model ids and thinking budgets for host verify pipeline.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// 引用口径与 [`AgentModelRef`] 一致：`*ModelId` 是权威键，`decision` /
+/// `decisionProviderId` 这类老字段只为读老数据保留，序列化时有 id 就不再输出。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ComputerPipelineLlmSettings {
     #[serde(default = "default_pipeline_model_decision")]
     pub decision: String,
@@ -2531,6 +3324,27 @@ pub struct ComputerPipelineLlmSettings {
     pub position: String,
     #[serde(default = "default_pipeline_model_verify")]
     pub verify: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "decisionModelId",
+        alias = "decision_model_id"
+    )]
+    pub decision_model_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "positionModelId",
+        alias = "position_model_id"
+    )]
+    pub position_model_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "verifyModelId",
+        alias = "verify_model_id"
+    )]
+    pub verify_model_id: Option<String>,
     #[serde(
         default = "default_computer_llm_provider",
         rename = "decisionProviderId"
@@ -2562,6 +3376,13 @@ pub struct ComputerPipelineLlmSettings {
     pub locate: String,
     #[serde(default, rename = "locateProviderId")]
     pub locate_provider_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "locateModelId",
+        alias = "locate_model_id"
+    )]
+    pub locate_model_id: Option<String>,
     /// `off` = thinking off (the P0 default for grounding).
     #[serde(
         default = "default_pipeline_thinking_intensity_locate",
@@ -2575,6 +3396,13 @@ pub struct ComputerPipelineLlmSettings {
     pub locate_verify: String,
     #[serde(default, rename = "locateVerifyProviderId")]
     pub locate_verify_provider_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "locateVerifyModelId",
+        alias = "locate_verify_model_id"
+    )]
+    pub locate_verify_model_id: Option<String>,
     /// `None` = follow the locate phase's intensity.
     #[serde(
         default,
@@ -2592,17 +3420,115 @@ pub struct ComputerPipelineLlmSettings {
     pub by_tier: std::collections::BTreeMap<String, TierPipelineLlm>,
 }
 
+/// 写一个「双读单写」的引用槽：有 id 只写 `id_key`，否则写老形状两键。
+fn serialize_model_ref_slot<M: serde::ser::SerializeMap>(
+    map: &mut M,
+    id_key: &'static str,
+    model_id: &Option<String>,
+    provider_key: &'static str,
+    provider_id: &str,
+    model_key: &'static str,
+    model: &str,
+) -> Result<(), M::Error> {
+    if let Some(id) = model_id.as_deref().and_then(normalize_model_id) {
+        return map.serialize_entry(id_key, &id);
+    }
+    if !provider_id.trim().is_empty() {
+        map.serialize_entry(provider_key, provider_id.trim())?;
+    }
+    if !model.trim().is_empty() {
+        map.serialize_entry(model_key, model.trim())?;
+    }
+    Ok(())
+}
+
+impl Serialize for ComputerPipelineLlmSettings {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        serialize_model_ref_slot(
+            &mut map,
+            "decisionModelId",
+            &self.decision_model_id,
+            "decisionProviderId",
+            &self.decision_provider_id,
+            "decision",
+            &self.decision,
+        )?;
+        serialize_model_ref_slot(
+            &mut map,
+            "positionModelId",
+            &self.position_model_id,
+            "positionProviderId",
+            &self.position_provider_id,
+            "position",
+            &self.position,
+        )?;
+        serialize_model_ref_slot(
+            &mut map,
+            "verifyModelId",
+            &self.verify_model_id,
+            "verifyProviderId",
+            &self.verify_provider_id,
+            "verify",
+            &self.verify,
+        )?;
+        serialize_model_ref_slot(
+            &mut map,
+            "locateModelId",
+            &self.locate_model_id,
+            "locateProviderId",
+            &self.locate_provider_id,
+            "locate",
+            &self.locate,
+        )?;
+        serialize_model_ref_slot(
+            &mut map,
+            "locateVerifyModelId",
+            &self.locate_verify_model_id,
+            "locateVerifyProviderId",
+            &self.locate_verify_provider_id,
+            "locateVerify",
+            &self.locate_verify,
+        )?;
+        map.serialize_entry(
+            "positionThinkingIntensity",
+            &self.position_thinking_intensity,
+        )?;
+        map.serialize_entry("verifyThinkingIntensity", &self.verify_thinking_intensity)?;
+        map.serialize_entry("locateThinkingIntensity", &self.locate_thinking_intensity)?;
+        map.serialize_entry(
+            "locateVerifyThinkingIntensity",
+            &self.locate_verify_thinking_intensity,
+        )?;
+        if !self.by_tier.is_empty() {
+            map.serialize_entry("byTier", &self.by_tier)?;
+        }
+        map.end()
+    }
+}
+
 /// 单个档位对「定位 / 定位验证 / 动作验证」三个槽位的覆盖。
 ///
 /// 每个字段都可留空 —— 空即继承 `ComputerPipelineLlmSettings` 的同名字段。
 /// 之所以带上 provider 和 thinking：换模型常常同时换 provider，
 /// 而「快速档 thinking off、专家档 on」也只能在这里表达。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct TierPipelineLlm {
     #[serde(default)]
     pub locate: String,
     #[serde(default, rename = "locateProviderId")]
     pub locate_provider_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "locateModelId",
+        alias = "locate_model_id"
+    )]
+    pub locate_model_id: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -2618,6 +3544,13 @@ pub struct TierPipelineLlm {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
+        rename = "locateVerifyModelId",
+        alias = "locate_verify_model_id"
+    )]
+    pub locate_verify_model_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
         rename = "locateVerifyThinkingIntensity",
         alias = "locateVerifyThinkingBudget",
         deserialize_with = "deserialize_thinking_intensity"
@@ -2630,11 +3563,65 @@ pub struct TierPipelineLlm {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
+        rename = "verifyModelId",
+        alias = "verify_model_id"
+    )]
+    pub verify_model_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
         rename = "verifyThinkingIntensity",
         alias = "verifyThinkingBudget",
         deserialize_with = "deserialize_thinking_intensity"
     )]
     pub verify_thinking_intensity: Option<String>,
+}
+
+impl Serialize for TierPipelineLlm {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        serialize_model_ref_slot(
+            &mut map,
+            "locateModelId",
+            &self.locate_model_id,
+            "locateProviderId",
+            &self.locate_provider_id,
+            "locate",
+            &self.locate,
+        )?;
+        serialize_model_ref_slot(
+            &mut map,
+            "locateVerifyModelId",
+            &self.locate_verify_model_id,
+            "locateVerifyProviderId",
+            &self.locate_verify_provider_id,
+            "locateVerify",
+            &self.locate_verify,
+        )?;
+        serialize_model_ref_slot(
+            &mut map,
+            "verifyModelId",
+            &self.verify_model_id,
+            "verifyProviderId",
+            &self.verify_provider_id,
+            "verify",
+            &self.verify,
+        )?;
+        if let Some(v) = &self.locate_thinking_intensity {
+            map.serialize_entry("locateThinkingIntensity", v)?;
+        }
+        if let Some(v) = &self.locate_verify_thinking_intensity {
+            map.serialize_entry("locateVerifyThinkingIntensity", v)?;
+        }
+        if let Some(v) = &self.verify_thinking_intensity {
+            map.serialize_entry("verifyThinkingIntensity", v)?;
+        }
+        map.end()
+    }
 }
 
 impl Default for ComputerPipelineLlmSettings {
@@ -2643,6 +3630,9 @@ impl Default for ComputerPipelineLlmSettings {
             decision: default_pipeline_model_decision(),
             position: default_pipeline_model_position(),
             verify: default_pipeline_model_verify(),
+            decision_model_id: None,
+            position_model_id: None,
+            verify_model_id: None,
             decision_provider_id: default_computer_llm_provider(),
             position_provider_id: default_computer_llm_provider(),
             verify_provider_id: default_computer_llm_provider(),
@@ -2650,9 +3640,11 @@ impl Default for ComputerPipelineLlmSettings {
             verify_thinking_intensity: default_pipeline_thinking_intensity_verify(),
             locate: String::new(),
             locate_provider_id: String::new(),
+            locate_model_id: None,
             locate_thinking_intensity: default_pipeline_thinking_intensity_locate(),
             locate_verify: String::new(),
             locate_verify_provider_id: String::new(),
+            locate_verify_model_id: None,
             locate_verify_thinking_intensity: None,
             by_tier: std::collections::BTreeMap::new(),
         }
@@ -2888,6 +3880,7 @@ fn legacy_builtin_computer_mode_llm() -> HashMap<String, ComputerTierLlmConfig> 
             ComputerTierLlmConfig {
                 provider_id: provider.to_string(),
                 model: model.to_string(),
+            model_id: None,
                 enable_thinking: true,
                 thinking_budget: None,
                 reasoning_effort: None,
@@ -2907,6 +3900,7 @@ fn default_web_search_llm() -> ComputerTierLlmConfig {
     ComputerTierLlmConfig {
         provider_id: String::new(),
         model: String::new(),
+            model_id: None,
         enable_thinking: default_tier_enable_thinking(),
         thinking_budget: None,
         reasoning_effort: None,
@@ -3538,10 +4532,7 @@ fn agent_ref_from_json(v: &serde_json::Value) -> Option<AgentModelRef> {
     if pid.is_empty() || model.is_empty() {
         None
     } else {
-        Some(AgentModelRef {
-            provider_id: pid.to_string(),
-            model: model.to_string(),
-        })
+        Some(AgentModelRef::legacy(pid.to_string(), model.to_string()))
     }
 }
 
@@ -3606,6 +4597,7 @@ fn tier_cfg_from_json(
     Some(ComputerTierLlmConfig {
         provider_id: ref_val.provider_id,
         model: ref_val.model,
+            model_id: None,
         enable_thinking: enable_thinking.unwrap_or(true),
         thinking_budget,
         reasoning_effort,
@@ -3833,6 +4825,168 @@ mod model_capability_vision_tests {
         let entry = ds.model_configs.get("deepseek-v4-flash").unwrap();
         assert_eq!(entry.supports_vision, Some(true));
     }
+
+    /// 测试夹具：只关心 id / source / 模型清单的最小服务商。
+    fn provider_with(id: &str, source: &str, models: &[&str]) -> ProviderConfig {
+        ProviderConfig {
+            id: id.into(),
+            name: id.into(),
+            base_url: "https://example.invalid/v1".into(),
+            api_key: String::new(),
+            models: models.iter().map(|m| m.to_string()).collect(),
+            reasoning_in_messages: None,
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            context_budget_tokens: None,
+            model_configs: HashMap::new(),
+            enable_thinking: None,
+            thinking_budget: None,
+            reasoning_effort: None,
+            thinking_protocol: None,
+            thinking_intensity: None,
+            extra_body: None,
+            source: Some(source.into()),
+        }
+    }
+
+    fn set_caps(s: &mut ModelSettings, provider_id: &str, model: &str, caps: ModelRuntimeOverrides) {
+        let p = s
+            .providers
+            .iter_mut()
+            .find(|p| p.id == provider_id)
+            .expect("provider");
+        if !p.models.iter().any(|m| m == model) {
+            p.models.push(model.to_string());
+        }
+        p.model_configs.insert(model.to_string(), caps);
+    }
+
+    /// 1. 同名模型挂在不同服务商下（一个 platform、一个 user）能力各自独立，
+    /// 谁也不遮蔽谁。
+    #[test]
+    fn same_model_name_across_providers_keeps_capabilities_independent() {
+        let mut s = sample_settings();
+        s.providers
+            .push(provider_with("my-openai", "user", &["shared-model"]));
+        set_caps(
+            &mut s,
+            "qwen",
+            "shared-model",
+            ModelRuntimeOverrides {
+                supports_vision: Some(true),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            model_capability_flags(&s, "qwen", "shared-model"),
+            (true, false, false),
+            "platform 侧声明的能力必须只在它自己名下生效"
+        );
+        assert_eq!(
+            model_capability_flags(&s, "my-openai", "shared-model"),
+            (false, false, false),
+            "user 侧同名模型不能蹭到 platform 侧的能力"
+        );
+
+        // 反过来：user 侧声明，platform 侧未声明
+        set_caps(
+            &mut s,
+            "my-openai",
+            "shared-model",
+            ModelRuntimeOverrides {
+                can_generate_image: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            model_capability_flags(&s, "my-openai", "shared-model"),
+            (false, true, false),
+            "三元组是 (视觉, 图像生成, 视频生成)"
+        );
+        assert_eq!(
+            model_capability_flags(&s, "qwen", "shared-model"),
+            (true, false, false)
+        );
+
+        // id 也必须是两条：带上 provider 派生，不会撞成一个键
+        assert_ne!(
+            model_id_for(&s, "qwen", "shared-model"),
+            model_id_for(&s, "my-openai", "shared-model")
+        );
+    }
+
+    /// 2. 显式 `modelId` 优先；缺失时派生 id 稳定（同一 `(provider, name)`
+    /// 多次调用结果一致，且是 32 位小写 hex）。
+    #[test]
+    fn explicit_model_id_wins_and_derived_id_is_stable() {
+        let derived = derived_model_id("qwen", "qwen3.5-plus");
+        assert_eq!(derived.len(), MODEL_ID_HEX_LEN);
+        assert!(derived
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+        assert_eq!(derived, derived_model_id("qwen", "qwen3.5-plus"));
+        assert_eq!(derived, derived_model_id(" qwen ", " qwen3.5-plus "));
+        assert_ne!(derived, derived_model_id("deepseek", "qwen3.5-plus"));
+        assert_ne!(derived, derived_model_id("qwen", "qwen3.7-flash"));
+
+        let mut s = sample_settings();
+        s.model = "qwen3.5-plus".into();
+        assert_eq!(active_model_id(&s).as_deref(), Some(derived.as_str()));
+
+        let explicit = "0123456789abcdef0123456789abcdef";
+        set_caps(
+            &mut s,
+            "qwen",
+            "qwen3.5-plus",
+            ModelRuntimeOverrides {
+                model_id: Some(explicit.into()),
+                supports_vision: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(active_model_id(&s).as_deref(), Some(explicit));
+        // 显式 id 是索引键，按 (provider, name) 仍能查到同一条记录
+        assert!(model_capability_flags(&s, "qwen", "qwen3.5-plus").0);
+        let index = ModelIndex::from_settings(&s);
+        let record = index.get(explicit).expect("explicit id in index");
+        assert_eq!(record.provider_id, "qwen");
+        assert_eq!(record.name, "qwen3.5-plus");
+        assert!(record.capabilities.supports_vision);
+    }
+
+    /// 3. 查不到模型：按不支持处理，**不回落到 `providers.first()`**。
+    #[test]
+    fn unknown_model_is_unsupported_without_first_provider_fallback() {
+        let mut s = sample_settings();
+        set_caps(
+            &mut s,
+            "qwen",
+            "qwen3.5-plus",
+            ModelRuntimeOverrides {
+                supports_vision: Some(true),
+                ..Default::default()
+            },
+        );
+        // 未知服务商：旧实现会回落到 providers.first()（qwen）从而误判为支持视觉
+        assert_eq!(
+            model_capability_flags(&s, "ghost-provider", "qwen3.5-plus"),
+            (false, false, false)
+        );
+        // 已知服务商但模型没登记
+        assert_eq!(
+            model_capability_flags(&s, "qwen", "unlisted-model"),
+            (false, false, false)
+        );
+        // 空 provider / 空 model 一律不支持
+        assert_eq!(
+            model_capability_flags(&s, "", "qwen3.5-plus"),
+            (false, false, false)
+        );
+        assert_eq!(model_capability_flags(&s, "qwen", ""), (false, false, false));
+        assert!(model_id_for(&s, "", "qwen3.5-plus").is_none());
+    }
 }
 
 #[cfg(test)]
@@ -3917,17 +5071,11 @@ mod user_settings_defaults_tests {
         });
         user.agent_default_models.insert(
             "general".into(),
-            AgentModelRef {
-                provider_id: "deepseek".into(),
-                model: "deepseek-v4-flash".into(),
-            },
+            AgentModelRef { provider_id: "deepseek".into(), model: "deepseek-v4-flash".into(), model_id: None },
         );
         user.agent_default_models.insert(
             "coder".into(),
-            AgentModelRef {
-                provider_id: "custom-llm".into(),
-                model: "custom-model".into(),
-            },
+            AgentModelRef { provider_id: "custom-llm".into(), model: "custom-model".into(), model_id: None },
         );
         user.agent_mode_llm.insert(
             "general".into(),
@@ -3936,6 +5084,7 @@ mod user_settings_defaults_tests {
                 ComputerTierLlmConfig {
                     provider_id: "qwen".into(),
                     model: "qwen3.7-flash".into(),
+            model_id: None,
                     enable_thinking: true,
                     thinking_budget: None,
                     reasoning_effort: None,
@@ -4019,10 +5168,7 @@ mod user_settings_defaults_tests {
         // User-chosen agent default for `coder` must survive backfill.
         user.agent_default_models.insert(
             "coder".into(),
-            AgentModelRef {
-                provider_id: "openrouter".into(),
-                model: "openai/gpt-5.4-nano".into(),
-            },
+            AgentModelRef { provider_id: "openrouter".into(), model: "openai/gpt-5.4-nano".into(), model_id: None },
         );
 
         ensure_user_settings_defaults(&mut user);
@@ -4065,6 +5211,7 @@ mod user_settings_defaults_tests {
                 ComputerTierLlmConfig {
                     provider_id: "session-provider".into(),
                     model: "session-worker".into(),
+            model_id: None,
                     enable_thinking: true,
                     thinking_budget: Some(2048),
                     reasoning_effort: None,
@@ -4079,6 +5226,7 @@ mod user_settings_defaults_tests {
             ComputerTierLlmConfig {
                 provider_id: "session-provider".into(),
                 model: "session-worker".into(),
+            model_id: None,
                 enable_thinking: true,
                 thinking_budget: Some(2048),
                 reasoning_effort: None,
@@ -4089,6 +5237,9 @@ mod user_settings_defaults_tests {
             decision: "session-worker".into(),
             position: "session-worker".into(),
             verify: "session-worker".into(),
+            decision_model_id: None,
+            position_model_id: None,
+            verify_model_id: None,
             decision_provider_id: "session-provider".into(),
             position_provider_id: "session-provider".into(),
             verify_provider_id: "session-provider".into(),
@@ -4096,9 +5247,11 @@ mod user_settings_defaults_tests {
             verify_thinking_intensity: Some("off".into()),
             locate: String::new(),
             locate_provider_id: String::new(),
+            locate_model_id: None,
             locate_thinking_intensity: Some("off".into()),
             locate_verify: String::new(),
             locate_verify_provider_id: String::new(),
+            locate_verify_model_id: None,
             locate_verify_thinking_intensity: None,
             by_tier: std::collections::BTreeMap::new(),
         };
@@ -4135,6 +5288,7 @@ mod user_settings_defaults_tests {
                     ComputerTierLlmConfig {
                         provider_id: "openrouter".into(),
                         model: "inclusionai/ling-3.0-flash".into(),
+            model_id: None,
                         enable_thinking: true,
                         thinking_budget: Some(2048),
                         reasoning_effort: None,
@@ -4146,6 +5300,7 @@ mod user_settings_defaults_tests {
                     ComputerTierLlmConfig {
                         provider_id: "session-provider".into(),
                         model: "session-worker".into(),
+            model_id: None,
                         enable_thinking: true,
                         thinking_budget: Some(2048),
                         reasoning_effort: None,
@@ -4161,6 +5316,7 @@ mod user_settings_defaults_tests {
             ComputerTierLlmConfig {
                 provider_id: "qwen".into(),
                 model: "qwen3.6-plus".into(),
+            model_id: None,
                 enable_thinking: true,
                 thinking_budget: Some(8192),
                 reasoning_effort: None,
@@ -4234,6 +5390,7 @@ mod user_settings_defaults_tests {
             ComputerTierLlmConfig {
                 provider_id: "openrouter".into(),
                 model: "inclusionai/ling-3.0-flash".into(),
+            model_id: None,
                 enable_thinking: true,
                 thinking_budget: None,
                 reasoning_effort: None,
@@ -4291,6 +5448,7 @@ mod user_settings_defaults_tests {
                 ComputerTierLlmConfig {
                     provider_id: "openrouter".into(),
                     model: "inclusionai/ling-3.0-flash".into(),
+            model_id: None,
                     enable_thinking: true,
                     thinking_budget: None,
                     reasoning_effort: None,
@@ -4671,6 +5829,7 @@ mod effective_web_search_model_tests {
         ComputerTierLlmConfig {
             provider_id: provider.into(),
             model: model.into(),
+            model_id: None,
             enable_thinking: true,
             thinking_budget: None,
             reasoning_effort: None,
@@ -5258,6 +6417,7 @@ mod effective_extra_body_tests {
                 ComputerTierLlmConfig {
                     provider_id: "qwen".into(),
                     model: "platform-fast".into(),
+            model_id: None,
                     enable_thinking: true,
                     thinking_budget: None,
                     reasoning_effort: None,
@@ -5278,6 +6438,7 @@ mod effective_extra_body_tests {
                     ComputerTierLlmConfig {
                         provider_id: "custom".into(),
                         model: "custom-fast".into(),
+            model_id: None,
                         enable_thinking: true,
                         thinking_budget: None,
                         reasoning_effort: None,
@@ -5289,6 +6450,7 @@ mod effective_extra_body_tests {
                     ComputerTierLlmConfig {
                         provider_id: "custom".into(),
                         model: "custom-standard".into(),
+            model_id: None,
                         enable_thinking: true,
                         thinking_budget: None,
                         reasoning_effort: None,
@@ -5330,6 +6492,7 @@ mod effective_extra_body_tests {
                 ComputerTierLlmConfig {
                     provider_id: "custom".into(),
                     model: "custom-fast".into(),
+            model_id: None,
                     enable_thinking: true,
                     thinking_budget: None,
                     reasoning_effort: None,
@@ -5490,6 +6653,7 @@ mod effective_extra_body_tests {
                 ComputerTierLlmConfig {
                     provider_id: "qwen".into(),
                     model: "session-model".into(),
+            model_id: None,
                     enable_thinking: true,
                     thinking_budget: None,
                     reasoning_effort: None,
@@ -5554,6 +6718,7 @@ mod web_search_tier_default_tests {
         settings.web_search_llm = ComputerTierLlmConfig {
             provider_id: "qwen".into(),
             model: "user-picked".into(),
+            model_id: None,
             enable_thinking: false,
             thinking_budget: None,
             reasoning_effort: None,
@@ -5596,8 +6761,9 @@ mod web_search_tier_default_tests {
                 ..Default::default()
             },
         );
+        let model_settings = crate::models::ModelSettings::default();
 
-        cfg.apply_tier_overrides(&s, "expert");
+        cfg.apply_tier_overrides(&model_settings, &s, "expert");
         assert_eq!(cfg.pipeline_llm.model_locate, "expert-locate");
         assert_eq!(cfg.pipeline_llm.provider_locate, "deepseek");
         // 没写的槽位继续走全局值 —— 用户只改一项时另外两项不能被动。
@@ -5607,7 +6773,7 @@ mod web_search_tier_default_tests {
         // 没有配置的档位 = 全局值原样。
         let mut fast = ComputerModelConfig::default();
         fast.pipeline_llm.model_locate = "global-locate".into();
-        fast.apply_tier_overrides(&s, "fast");
+        fast.apply_tier_overrides(&model_settings, &s, "fast");
         assert_eq!(fast.pipeline_llm.model_locate, "global-locate");
     }
 
@@ -5673,6 +6839,292 @@ mod web_search_tier_default_tests {
                 .locate_thinking_intensity,
             None
         );
+    }
+
+    fn provider_with_models(
+        id: &str,
+        source: &str,
+        api_key: &str,
+        models: &[(&str, Option<&str>)],
+    ) -> ProviderConfig {
+        let mut p = ProviderConfig {
+            id: id.into(),
+            name: id.into(),
+            base_url: format!("https://{id}.example.com/v1"),
+            api_key: api_key.into(),
+            models: Vec::new(),
+            reasoning_in_messages: None,
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            context_budget_tokens: None,
+            model_configs: HashMap::new(),
+            enable_thinking: None,
+            thinking_budget: None,
+            reasoning_effort: None,
+            thinking_protocol: None,
+            thinking_intensity: None,
+            extra_body: None,
+            source: Some(source.into()),
+        };
+        for (name, model_id) in models {
+            p.models.push((*name).to_string());
+            if let Some(model_id) = model_id {
+                let mut over = ModelRuntimeOverrides::default();
+                over.model_id = Some((*model_id).to_string());
+                p.model_configs.insert((*name).to_string(), over);
+            }
+        }
+        p
+    }
+
+    fn tier_cfg(provider_id: &str, model: &str) -> ComputerTierLlmConfig {
+        ComputerTierLlmConfig {
+            provider_id: provider_id.into(),
+            model: model.into(),
+            model_id: None,
+            enable_thinking: true,
+            thinking_budget: None,
+            reasoning_effort: None,
+            thinking_intensity: None,
+        }
+    }
+
+    /// 必测 1：老数据（只有 providerId + model）解析到正确 id，写回后只剩 id。
+    #[test]
+    fn legacy_model_ref_resolves_to_id_and_writes_back_only_the_id() {
+        const ID: &str = "11111111111111111111111111111111";
+        let mut s = ModelSettings::default();
+        s.providers
+            .push(provider_with_models("qwen", "platform", "sk", &[("qwen3.5-plus", Some(ID))]));
+        s.agent_default_models.insert(
+            "explore".into(),
+            AgentModelRef {
+                provider_id: "qwen".into(),
+                model: "qwen3.5-plus".into(),
+                model_id: None,
+            },
+        );
+
+        let report = ensure_model_ref_ids(&mut s);
+        assert_eq!(report.resolved, 1);
+        assert_eq!(report.unresolved, 0);
+        let r = &s.agent_default_models["explore"];
+        assert_eq!(r.model_id.as_deref(), Some(ID));
+        // 双读：内存里仍能拿到落地值，下游不必再猜。
+        assert_eq!(r.provider_id, "qwen");
+        assert_eq!(r.model, "qwen3.5-plus");
+
+        // 单写：落盘只剩 modelId。
+        let json = serde_json::to_value(&s).unwrap();
+        let entry = &json["agentDefaultModels"]["explore"];
+        assert_eq!(entry["modelId"], ID);
+        assert!(entry.get("providerId").is_none(), "写回不得再带 providerId");
+        assert!(entry.get("model").is_none(), "写回不得再带 model");
+    }
+
+    /// 必测 2：同名歧义 —— 平台优先 → 有密钥者 → 都没有就不猜。
+    #[test]
+    fn ambiguous_model_name_prefers_platform_then_keyed_and_never_guesses() {
+        // 平台 + 用户同名：平台赢。
+        let mut platform_wins = ModelSettings::default();
+        platform_wins.providers.push(provider_with_models(
+            "user-a",
+            "user",
+            "sk-a",
+            &[("shared-model", None)],
+        ));
+        platform_wins.providers.push(provider_with_models(
+            "plat",
+            "platform",
+            "",
+            &[("shared-model", None)],
+        ));
+        let r = resolve_model_ref_by_name(&platform_wins, "shared-model").expect("平台优先");
+        assert_eq!(r.provider_id, "plat");
+
+        // 无平台：取有密钥者。
+        let mut keyed_wins = ModelSettings::default();
+        keyed_wins.providers.push(provider_with_models(
+            "no-key",
+            "user",
+            "",
+            &[("shared-model", None)],
+        ));
+        keyed_wins.providers.push(provider_with_models(
+            "keyed",
+            "user",
+            "sk",
+            &[("shared-model", None)],
+        ));
+        let r = resolve_model_ref_by_name(&keyed_wins, "shared-model").expect("有密钥者");
+        assert_eq!(r.provider_id, "keyed");
+
+        // 都没有：不猜，也不写出假 id。
+        let mut unresolved = ModelSettings::default();
+        unresolved.providers.push(provider_with_models(
+            "a",
+            "user",
+            "",
+            &[("shared-model", None)],
+        ));
+        unresolved.providers.push(provider_with_models(
+            "b",
+            "user",
+            "",
+            &[("shared-model", None)],
+        ));
+        assert!(resolve_model_ref_by_name(&unresolved, "shared-model").is_none());
+        unresolved.agent_default_models.insert(
+            "coder".into(),
+            AgentModelRef {
+                provider_id: String::new(),
+                model: "shared-model".into(),
+                model_id: None,
+            },
+        );
+        let report = ensure_model_ref_ids(&mut unresolved);
+        assert_eq!(report.unresolved, 1);
+        assert!(
+            unresolved.agent_default_models["coder"].model_id.is_none(),
+            "歧义时不得凭空造一个 id"
+        );
+    }
+
+    /// 必测 6：管道五阶段 + byTier + 媒体生成 + 三档 + agent 默认，全部按 id 解析。
+    #[test]
+    fn every_model_reference_resolves_by_id() {
+        const QWEN_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const QWEN_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const DS_A: &str = "cccccccccccccccccccccccccccccccc";
+        let mut s = ModelSettings::default();
+        s.providers.push(provider_with_models(
+            "qwen",
+            "platform",
+            "sk-q",
+            &[("qwen-a", Some(QWEN_A)), ("qwen-b", Some(QWEN_B))],
+        ));
+        s.providers
+            .push(provider_with_models("deepseek", "platform", "sk-d", &[("ds-a", Some(DS_A))]));
+
+        // 三档（agentModeLlm）
+        s.agent_mode_llm
+            .entry("general".into())
+            .or_default()
+            .insert("fast".into(), tier_cfg("qwen", "qwen-a"));
+        s.agent_mode_llm
+            .entry("general".into())
+            .or_default()
+            .insert("expert".into(), tier_cfg("deepseek", "ds-a"));
+        s.agent_mode_llm
+            .entry("computer".into())
+            .or_default()
+            .insert("standard".into(), tier_cfg("qwen", "qwen-b"));
+        // agent 默认
+        s.agent_default_models.insert(
+            "explore".into(),
+            AgentModelRef {
+                provider_id: "qwen".into(),
+                model: "qwen-b".into(),
+                model_id: None,
+            },
+        );
+        // 媒体生成（图 / 视频）
+        s.media_model_overrides.image_generation = Some(AgentModelRef {
+            provider_id: "qwen".into(),
+            model: "qwen-a".into(),
+            model_id: None,
+        });
+        s.media_model_overrides.video_generation = Some(AgentModelRef {
+            provider_id: "deepseek".into(),
+            model: "ds-a".into(),
+            model_id: None,
+        });
+        // 媒体理解
+        s.media_understanding
+            .insert("image".into(), tier_cfg("qwen", "qwen-a"));
+        // 管道五阶段
+        let p = &mut s.computer_pipeline_llm;
+        p.decision = "qwen-a".into();
+        p.decision_provider_id = "qwen".into();
+        p.position = "ds-a".into();
+        p.position_provider_id = "deepseek".into();
+        p.verify = "qwen-b".into();
+        p.verify_provider_id = "qwen".into();
+        p.locate = "qwen-a".into();
+        p.locate_provider_id = "qwen".into();
+        p.locate_verify = "qwen-b".into();
+        p.locate_verify_provider_id = "qwen".into();
+        // byTier
+        p.by_tier.insert(
+            "expert".into(),
+            TierPipelineLlm {
+                locate: "ds-a".into(),
+                locate_provider_id: "deepseek".into(),
+                locate_verify: "qwen-b".into(),
+                locate_verify_provider_id: "qwen".into(),
+                verify: "qwen-a".into(),
+                verify_provider_id: "qwen".into(),
+                ..Default::default()
+            },
+        );
+
+        let report = ensure_model_ref_ids(&mut s);
+        assert_eq!(report.unresolved, 0, "所有引用都应该能解析");
+
+        let json = serde_json::to_value(&s).unwrap();
+        for (agent, tier) in [("general", "fast"), ("general", "expert"), ("computer", "standard")] {
+            let entry = &json["agentModeLlm"][agent][tier];
+            assert!(entry.get("modelId").is_some(), "{agent}/{tier} 应有 modelId");
+            assert!(entry.get("model").is_none());
+            assert!(entry.get("providerId").is_none());
+        }
+        assert!(json["agentDefaultModels"]["explore"].get("model").is_none());
+        assert!(json["mediaModelOverrides"]["imageGeneration"].get("model").is_none());
+        assert!(json["mediaModelOverrides"]["videoGeneration"].get("model").is_none());
+        assert!(json["mediaUnderstanding"]["image"].get("model").is_none());
+        for key in [
+            "decisionModelId",
+            "positionModelId",
+            "verifyModelId",
+            "locateModelId",
+            "locateVerifyModelId",
+        ] {
+            assert!(json["computerPipelineLlm"][key].is_string(), "{key} 应写成 id");
+        }
+        assert!(json["computerPipelineLlm"].get("decision").is_none());
+        assert!(json["computerPipelineLlm"].get("locateProviderId").is_none());
+        for key in ["locateModelId", "locateVerifyModelId", "verifyModelId"] {
+            assert!(
+                json["computerPipelineLlm"]["byTier"]["expert"][key].is_string(),
+                "byTier {key} 应写成 id"
+            );
+        }
+
+        // 解析回来：id → (服务商, 模型名)
+        let resolved = resolve_model_ref(
+            &s,
+            s.computer_pipeline_llm.locate_model_id.as_deref(),
+            "",
+            "",
+        )
+        .expect("locate 槽位应能按 id 解析");
+        assert_eq!(resolved.model, "qwen-a");
+        assert_eq!(resolved.provider_id, "qwen");
+        let tier_resolved = resolve_model_ref(
+            &s,
+            s.computer_pipeline_llm.by_tier["expert"]
+                .verify_model_id
+                .as_deref(),
+            "",
+            "",
+        )
+        .expect("byTier verify 应能按 id 解析");
+        assert_eq!(tier_resolved.model, "qwen-a");
+        // 幂等：再跑一次结果不变。
+        let second = ensure_model_ref_ids(&mut s);
+        assert_eq!(second, report);
+        assert_eq!(serde_json::to_value(&s).unwrap(), json);
     }
 }
 

@@ -792,7 +792,7 @@ onMounted(() => {
 
       <!-- Create form -->
       <div v-if="showForm" class="mt-4 rounded-lg border border-accent/30 bg-accent/5 p-4 space-y-3">
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <label class="block">
             <span class="text-[11px] text-muted">{{ t('settings.automation.name') }}</span>
             <input v-model="form.label" class="input-base mt-1" :placeholder="t('settings.automation.namePlaceholder')" />

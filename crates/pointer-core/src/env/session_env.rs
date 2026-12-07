@@ -468,8 +468,45 @@ pub fn user_host_view_env_for(
     if uid.is_empty() && conv.is_empty() {
         anyhow::bail!("无法确定用户（空用户 id 且无会话 id）的数据卷宿主视图");
     }
+    user_host_view_env_with(
+        uid,
+        conv,
+        !uid.is_empty() && crate::env::user_tier_is_local(uid),
+    )
+}
+
+/// [`user_host_view_env_for`] 的本体：档位判据可注入（单测不碰全局配置）。
+///
+/// `local_tier = true`：local 档位（单机单用户）的宿主视图——`home` 是真实家目录、
+/// `data` 是宿主 `{app_data}`，**不建 `users/<uid>`**。匿名会话（空用户 id）没有
+/// 「单用户」可言，仍走 `users/anon/{conversation}`，按会话隔离。
+fn user_host_view_env_with(
+    session_user_id: &str,
+    conversation_id: &str,
+    local_tier: bool,
+) -> Result<Arc<dyn Environment>> {
+    let uid = session_user_id.trim();
+    let conv = conversation_id.trim();
+    if local_tier {
+        let layout = crate::user_data_paths::host_layout(uid)?;
+        let workspace = layout.data.join("workspaces");
+        std::fs::create_dir_all(&workspace)
+            .with_context(|| format!("create workspace {}", workspace.display()))?;
+        return Ok(Arc::new(crate::env::LocalEnv::for_user(
+            layout.home,
+            layout.data,
+            workspace,
+        )));
+    }
     let buckets = crate::env::skill_bucket_mode_for_user(uid);
-    let layout = crate::user_data_paths::ensure_user_layout(uid, conv, buckets)?;
+    // 显式 `users_root`：这个分支就是**容器档位**的 per-user 树，判据已由调用方给定
+    // （`local_tier = false`），不能再让它读一遍全局配置。
+    let layout = crate::user_data_paths::ensure_user_layout_at(
+        &crate::user_data_paths::users_root()?,
+        uid,
+        conv,
+        buckets,
+    )?;
     let workspace = layout.data.join("workspaces");
     std::fs::create_dir_all(&workspace)
         .with_context(|| format!("create workspace {}", workspace.display()))?;
@@ -607,7 +644,9 @@ where
         resolve(cfg, uid).with_context(|| format!("解析用户执行档位失败（user={uid}）"))?;
     match (desired.tier, desired.backend) {
         (Tier::Local, _) => {
-            let session = SessionEnv::open_local(uid, "")?;
+            // local 档位（单机单用户）：**不建 per-user 树**，直接用宿主家目录那一套。
+            // 档位已经解析完，这里不再读配置。
+            let session = SessionEnv::open_host(uid, "")?;
             remember_user_local(uid, session.clone());
             Ok(session.environment())
         }
@@ -2683,6 +2722,8 @@ mod tests {
     #[test]
     fn container_workspace_maps_host_user_data_paths() {
         let _lock = crate::storage::test_app_data_dir_lock();
+        // 映射的是**容器档位**的 `users/<uid>/data` 宿主背面（local 档位共用宿主目录）。
+        let _tier = crate::env::TestTierOverride::set(Tier::Headless);
         let app = tempfile::tempdir().expect("app data");
         crate::storage::set_test_app_data_dir(app.path().to_path_buf());
         let users_root = crate::user_data_paths::users_root().expect("users root");
@@ -4190,6 +4231,195 @@ mod tests {
         forget_user_env(&key);
     }
 
+    /// local 档位预热：**不建 `users/<uid>`**，home 指向真实家目录（单机单用户）。
+    ///
+    /// 桌面端登录预热走这条路：启动时在真实家目录建好的三桶就是它要用的技能根，
+    /// 不再另建一套 per-user 树（Windows 上那一步建链接正是崩溃点）。
+    #[test]
+    fn warm_in_local_tier_uses_host_home_without_user_tree() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let home_root = _app.dir().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home_root.join(".pointer"));
+        let cfg = ProviderConfig {
+            tier: Some(Tier::Local),
+            ..Default::default()
+        };
+        let uid = crate::test_support::unique_test_user_id("warm-local-host");
+        let key = crate::user_key::user_key(&uid);
+        forget_user_env(&key);
+        crate::user_ctx::evict(&uid);
+
+        let env = ensure_user_env_with(
+            &cfg,
+            &uid,
+            true,
+            |_, _| {
+                Ok(ResolvedEnv {
+                    tier: Tier::Local,
+                    backend: Backend::Host,
+                })
+            },
+            |_, _, _| panic!("local 档位不该建容器"),
+        )
+        .expect("local 档位预热要成功");
+
+        assert_eq!(env.kind(), crate::env::EnvKind::Local);
+        assert_eq!(
+            env.home_root(),
+            home_root.canonicalize().expect("host home exists"),
+            "local 档位的 home 必须是真实家目录"
+        );
+        let users = crate::user_data_paths::users_root().expect("users root");
+        assert!(!users.join(&key).exists(), "local 档位不该建 users/<uid>");
+        // 预热要登记进用户索引：首回合 / 插件装配复用同一份环境。
+        assert!(
+            env_for_user(&key).is_some(),
+            "预热后要能按用户查回同一份环境"
+        );
+        forget_user_env(&key);
+        crate::user_ctx::evict(&uid);
+    }
+
+    /// 容器档位预热保持原样：仍然建该用户的 per-user 树（容器要挂载的那份宿主目录）。
+    #[test]
+    fn warm_in_container_tier_still_builds_the_user_tree() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let home_root = _app.dir().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home_root.join(".pointer"));
+        let cfg = ProviderConfig {
+            tier: Some(Tier::Headless),
+            backend: Some(Backend::Docker),
+            ..Default::default()
+        };
+        let uid = crate::test_support::unique_test_user_id("warm-container-tree");
+        let key = crate::user_key::user_key(&uid);
+        forget_user_env(&key);
+        crate::user_ctx::evict(&uid);
+
+        let env = ensure_user_docker_env_with(&cfg, &uid, Tier::Headless, |_spec| {
+            Ok(Arc::new(crate::env::docker::DockerEnv::fake_for_tests(
+                "pointer-sbx-u-warm-container-tree",
+            )))
+        })
+        .expect("容器档位预热要建容器");
+
+        let users = crate::user_data_paths::users_root().expect("users root");
+        let tree = users.join(&key);
+        assert!(tree.join("home").is_dir(), "容器档位仍建 users/<uid>/home");
+        assert!(tree.join("data").is_dir(), "容器档位仍建 users/<uid>/data");
+        assert_ne!(
+            env.home_root(),
+            crate::storage::host_home_dir()
+                .expect("host home")
+                .canonicalize()
+                .expect("host home exists"),
+            "容器档位不能落到宿主家目录"
+        );
+        forget_user_env(&key);
+        crate::user_ctx::evict(&uid);
+    }
+
+    /// `user_host_view_env` 在 local 档位返回**宿主视图**：真实家目录 + 宿主 data，
+    /// 且不建 `users/<uid>`。
+    #[test]
+    fn host_view_in_local_tier_is_the_host_home() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let home_root = _app.dir().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home_root.join(".pointer"));
+        let uid = crate::test_support::unique_test_user_id("host-view-local");
+
+        let env = user_host_view_env_with(&uid, "", true).expect("local host view");
+        assert_eq!(env.kind(), crate::env::EnvKind::Local);
+        assert!(
+            !env.path_map().is_host_passthrough(),
+            "不是整机直通：只挂宿主 home / data"
+        );
+        assert_eq!(
+            env.home_root(),
+            home_root.canonicalize().expect("host home exists")
+        );
+        let users = crate::user_data_paths::users_root().expect("users root");
+        assert!(
+            !users.join(crate::user_key::user_key(&uid)).exists(),
+            "宿主视图不该顺手建 users/<uid>"
+        );
+    }
+
+    /// 容器档位的宿主视图保持原样：只挂该用户的 `users/<uid>/{home,data}`。
+    #[test]
+    fn host_view_in_container_tier_stays_the_user_tree() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let home_root = _app.dir().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home_root.join(".pointer"));
+        let uid = crate::test_support::unique_test_user_id("host-view-container");
+        let key = crate::user_key::user_key(&uid);
+
+        let env = user_host_view_env_with(&uid, "", false).expect("container host view");
+        let expected_home = crate::user_data_paths::users_root()
+            .expect("users root")
+            .join(&key)
+            .join("home");
+        assert_eq!(
+            env.home_root(),
+            expected_home.canonicalize().expect("user home exists")
+        );
+        assert_ne!(
+            env.home_root(),
+            crate::storage::host_home_dir()
+                .expect("host home")
+                .canonicalize()
+                .expect("host home exists"),
+            "容器档位不能落到宿主家目录"
+        );
+    }
+
+    /// 已经有 `users/<uid>` 的机器：local 档位预热**不报错、不删除**，只是忽略它。
+    #[test]
+    fn local_warm_ignores_existing_user_tree_without_deleting_it() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let home_root = _app.dir().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home_root.join(".pointer"));
+        let cfg = ProviderConfig {
+            tier: Some(Tier::Local),
+            ..Default::default()
+        };
+        let uid = crate::test_support::unique_test_user_id("warm-local-legacy");
+        let key = crate::user_key::user_key(&uid);
+        forget_user_env(&key);
+        crate::user_ctx::evict(&uid);
+
+        let legacy = crate::user_data_paths::users_root()
+            .expect("users root")
+            .join(&key)
+            .join("home");
+        std::fs::create_dir_all(&legacy).expect("seed legacy tree");
+        let marker = legacy.join("keep.txt");
+        std::fs::write(&marker, b"old").expect("seed marker");
+
+        let env = ensure_user_env_with(
+            &cfg,
+            &uid,
+            true,
+            |_, _| {
+                Ok(ResolvedEnv {
+                    tier: Tier::Local,
+                    backend: Backend::Host,
+                })
+            },
+            |_, _, _| panic!("local 档位不该建容器"),
+        )
+        .expect("旧的 per-user 树不该让预热失败");
+
+        assert!(marker.is_file(), "旧数据只忽略，不删");
+        assert_eq!(
+            env.home_root(),
+            home_root.canonicalize().expect("host home exists"),
+            "local 档位仍用真实家目录"
+        );
+        forget_user_env(&key);
+        crate::user_ctx::evict(&uid);
+    }
+
     /// 非登录路径（后台循环遍历已知用户）**不建容器**：容器档位下没有现成沙箱就报错。
     ///
     /// 否则 MCP watchdog / 技能 curator 每轮都会给磁盘上每个用户拉一个 2C4G 的容器。
@@ -4340,6 +4570,9 @@ mod tests {
     #[test]
     fn user_host_view_reads_own_volume_without_a_sandbox() {
         let _app = crate::test_support::isolate_app_data_dir();
+        // 跨用户读不到别人的卷，是**容器档位**（per-user 卷）的语义；
+        // local 档位共用宿主目录，正向断言见 `host_view_in_local_tier_is_the_host_home`。
+        let _tier = crate::env::TestTierOverride::set(Tier::Headless);
         let owner = "portal:fanwei1";
         let other = "portal:admin";
         let conv = "conv-host-view-own";
@@ -4475,6 +4708,9 @@ mod tests {
     #[test]
     fn bootstrap_user_env_is_the_users_host_view() {
         let _app = crate::test_support::isolate_app_data_dir();
+        // 这条断言的是**容器档位**下「只挂该用户两棵树」的宿主视图；
+        // local 档位共用宿主目录，正向断言见 `host_view_in_local_tier_is_the_host_home`。
+        let _tier = crate::env::TestTierOverride::set(Tier::Headless);
         let uid = "portal:bootstrap-user";
         let env = user_env(uid, EnvUse::Bootstrap).expect("bootstrap env");
 

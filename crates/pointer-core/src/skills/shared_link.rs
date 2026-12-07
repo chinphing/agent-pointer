@@ -46,6 +46,28 @@ pub fn ensure_shared_bucket_link(link: &Path, target: &Path) -> Result<bool> {
     Ok(ensure_bucket_link(link, target)?.is_some())
 }
 
+/// 同 [`ensure_shared_bucket_link`]，但**已有可用的链接就保持不动**。
+///
+/// 「可用」= 链接本身存在、且目标目录还在。app data 搬家会让旧链接变成断链，
+/// 那时才重指；目标还活着就不动。
+///
+/// 用于「目标不归调用方管」的场景：local 档位的 `{home}/.pointer/skills/{system,org}`
+/// 由桌面壳启动建/修（[`crate::skills::external::ensure_host_skill_buckets`]），
+/// 企业包物化只该**复用**它——否则一个临时 app data（单测 / 集成测试 / 换卷）就会
+/// 把真实家目录的技能桶指到别处。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+pub fn ensure_shared_bucket_link_keep_valid(link: &Path, target: &Path) -> Result<bool> {
+    if let Ok(meta) = std::fs::symlink_metadata(link) {
+        if link_kind(link, meta.file_type().is_symlink()).is_some() {
+            // 目标还在（`Environment::metadata` 会跟出链接）= 这条链接可用，保持不动。
+            if crate::env::process_io().metadata(link).is_ok() {
+                return Ok(false);
+            }
+        }
+    }
+    ensure_shared_bucket_link(link, target)
+}
+
 /// 同 [`ensure_shared_bucket_link`]，但把这次用的链接种类交回调用方（`None` = 已就位）。
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn ensure_bucket_link(link: &Path, target: &Path) -> Result<Option<LinkKind>> {

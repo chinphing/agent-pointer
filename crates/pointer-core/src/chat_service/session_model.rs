@@ -20,33 +20,34 @@ pub(crate) fn apply_agent_model_defaults_for_mode(
         return false;
     }
     if let Some(cfg) = resolve_agent_mode_llm_config_for_mode(settings, key, mode).cloned() {
-        let provider_id = cfg.provider_id.trim().to_string();
-        let model = cfg.model.trim().to_string();
-        let mut applied = false;
-        if !provider_id.is_empty() {
-            settings.active_provider_id = provider_id;
-            applied = true;
-        }
-        if !model.is_empty() {
-            settings.model = model;
-            applied = true;
-        }
-        if applied {
+        // 档位引用统一走 `resolve_model_ref`：有 id 按 id，没 id 才按老形状。
+        if let Some(resolved) = crate::models::resolve_model_ref(
+            settings,
+            cfg.model_id.as_deref(),
+            &cfg.provider_id,
+            &cfg.model,
+        ) {
+            if !resolved.provider_id.trim().is_empty() {
+                settings.active_provider_id = resolved.provider_id;
+            }
+            settings.model = resolved.model;
             apply_tier_thinking_to_round(settings, &cfg);
             return true;
         }
     }
     if let Some(pref) = settings.agent_default_models.get(key).cloned() {
-        let mut applied = false;
-        if !pref.provider_id.trim().is_empty() {
-            settings.active_provider_id = pref.provider_id.trim().to_string();
-            applied = true;
+        if let Some(resolved) = crate::models::resolve_model_ref(
+            settings,
+            pref.model_id.as_deref(),
+            &pref.provider_id,
+            &pref.model,
+        ) {
+            if !resolved.provider_id.trim().is_empty() {
+                settings.active_provider_id = resolved.provider_id;
+            }
+            settings.model = resolved.model;
+            return true;
         }
-        if !pref.model.trim().is_empty() {
-            settings.model = pref.model.trim().to_string();
-            applied = true;
-        }
-        return applied;
     }
     false
 }
@@ -344,10 +345,7 @@ mod tests {
             model: "qwen-plus".into(),
             agent_default_models: [(
                 "explore".into(),
-                AgentModelRef {
-                    provider_id: "openai".into(),
-                    model: "gpt-4o".into(),
-                },
+                AgentModelRef { provider_id: "openai".into(), model: "gpt-4o".into(), model_id: None },
             )]
             .into_iter()
             .collect(),
@@ -395,6 +393,7 @@ mod tests {
                 ComputerTierLlmConfig {
                     provider_id: "deepseek".into(),
                     model: "deepseek-flash".into(),
+            model_id: None,
                     enable_thinking: true,
                     thinking_budget: None,
                     reasoning_effort: None,
@@ -423,6 +422,7 @@ mod tests {
                 ComputerTierLlmConfig {
                     provider_id: "deepseek".into(),
                     model: "deepseek-v4-flash".into(),
+            model_id: None,
                     enable_thinking: true,
                     thinking_budget: Some(2048),
                     reasoning_effort: None,
@@ -452,6 +452,7 @@ mod tests {
                     ComputerTierLlmConfig {
                         provider_id: "qwen".into(),
                         model: "qwen-fast".into(),
+            model_id: None,
                         enable_thinking: true,
                         thinking_budget: Some(1024),
                         reasoning_effort: None,
@@ -463,6 +464,7 @@ mod tests {
                     ComputerTierLlmConfig {
                         provider_id: "qwen".into(),
                         model: "qwen-std".into(),
+            model_id: None,
                         enable_thinking: true,
                         thinking_budget: Some(2048),
                         reasoning_effort: None,
@@ -537,6 +539,7 @@ mod tests {
                 ComputerTierLlmConfig {
                     provider_id: "deepseek".into(),
                     model: "deepseek-v4-flash".into(),
+            model_id: None,
                     enable_thinking: true,
                     thinking_budget: Some(2048),
                     reasoning_effort: None,
@@ -656,6 +659,7 @@ mod tests {
                     ComputerTierLlmConfig {
                         provider_id: "qwen".into(),
                         model: "qwen-fast".into(),
+            model_id: None,
                         enable_thinking: true,
                         thinking_budget: Some(1024),
                         reasoning_effort: None,
@@ -667,6 +671,7 @@ mod tests {
                     ComputerTierLlmConfig {
                         provider_id: "qwen".into(),
                         model: "qwen-expert".into(),
+            model_id: None,
                         enable_thinking: true,
                         thinking_budget: Some(4096),
                         reasoning_effort: None,
@@ -710,6 +715,7 @@ mod tests {
                     ComputerTierLlmConfig {
                         provider_id: "qwen".into(),
                         model: "qwen-fast".into(),
+            model_id: None,
                         enable_thinking: true,
                         thinking_budget: Some(1024),
                         reasoning_effort: None,
@@ -721,6 +727,7 @@ mod tests {
                     ComputerTierLlmConfig {
                         provider_id: "qwen".into(),
                         model: "qwen-std".into(),
+            model_id: None,
                         enable_thinking: true,
                         thinking_budget: Some(2048),
                         reasoning_effort: None,
@@ -754,6 +761,7 @@ mod tests {
                     ComputerTierLlmConfig {
                         provider_id: "qwen".into(),
                         model: "qwen-fast".into(),
+            model_id: None,
                         enable_thinking: true,
                         thinking_budget: Some(1024),
                         reasoning_effort: None,
@@ -765,6 +773,7 @@ mod tests {
                     ComputerTierLlmConfig {
                         provider_id: "qwen".into(),
                         model: "qwen-expert".into(),
+            model_id: None,
                         enable_thinking: true,
                         thinking_budget: Some(4096),
                         reasoning_effort: None,
@@ -794,6 +803,7 @@ mod tests {
                 ComputerTierLlmConfig {
                     provider_id: "qwen".into(),
                     model: "qwen-std".into(),
+            model_id: None,
                     enable_thinking: true,
                     thinking_budget: Some(2048),
                     reasoning_effort: None,

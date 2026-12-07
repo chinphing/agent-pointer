@@ -7,7 +7,6 @@
 //! 注意：本文件只放一个用例 —— `POINTER_APP_DATA_DIR`、部署模式与全局 store 都是
 //! 进程级单例，同一测试二进制里跑第二个用例会读到上一个用例缓存的目录。
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,10 +35,12 @@ fn isolate_app_data() -> std::path::PathBuf {
     dir
 }
 
-/// 组织级共享设置是 provider / active provider 的唯一来源
-/// （`share_settings::apply_share_onto_user` 会整段覆盖用户设置）。
-fn write_share_settings(dir: &Path, base_url: String) {
-    let provider = ProviderConfig {
+/// 服务商属于**平台层**（share 只管组织策略）。
+///
+/// 旧写法把 provider 写进 `share_settings.json`；新口径下共享层不再持有服务商，
+/// 组织级下发走平台目录，所以这里直接构造一条平台 provider 注入内存。
+fn mock_provider(base_url: String) -> ProviderConfig {
+    ProviderConfig {
         id: "qwen".into(),
         name: "Qwen".into(),
         base_url,
@@ -58,13 +59,7 @@ fn write_share_settings(dir: &Path, base_url: String) {
         thinking_intensity: None,
         source: Some("platform".into()),
         extra_body: None,
-    };
-    let doc = serde_json::json!({
-        "providers": [provider],
-        "activeProviderId": "qwen",
-        "model": "qwen-plus",
-    });
-    std::fs::write(dir.join("share_settings.json"), doc.to_string()).unwrap();
+    }
 }
 
 fn chat_completion_sse_body(content: &str) -> String {
@@ -141,7 +136,26 @@ async fn second_turn_llm_http_error_marks_run_failed() {
         .with_priority(1)
         .mount(&mock)
         .await;
-    write_share_settings(&dir, format!("{}/v1", mock.uri()));
+    // 服务商走平台层注入（share 只管组织策略，不再持有 provider）。
+    let state = Arc::new(AppState::new());
+    {
+        // 服务商与「当前模型」都归平台层（share 只管组织策略）：无登录态的自动化
+        // 触发从平台目录 + 档位默认解析模型，这正是新的单一权威路径。
+        // 先清空再注入：本机可能已有缓存的平台目录，不清掉会遮住 mock provider。
+        let mut platform = state.platform_config.write();
+        platform.providers.clear();
+        platform.model_catalog.clear();
+        platform
+            .providers
+            .push(mock_provider(format!("{}/v1", mock.uri())));
+        platform.tier_defaults = serde_json::json!({
+            "agentModeLlm": {
+                "general": {
+                    "standard": { "providerId": "qwen", "model": "qwen-plus" }
+                }
+            }
+        });
+    }
 
     let store = ConversationStore::open(dir.join("conversations.db")).unwrap();
     let token_store = WebhookTokenStore::new(&store);
@@ -149,7 +163,6 @@ async fn second_turn_llm_http_error_marks_run_failed() {
         .set_source_token("llmfail", "dev-llm-fail-token", None, None)
         .unwrap());
 
-    let state = Arc::new(AppState::new());
     let dispatcher = Arc::new(state.build_dispatcher());
     let conv = state
         .session_index

@@ -966,17 +966,11 @@ mod execution_provider_tests {
             agent_default_models: [
                 (
                     "self".into(),
-                    AgentModelRef {
-                        provider_id: "wrong-provider".into(),
-                        model: "wrong-self-model".into(),
-                    },
+                    AgentModelRef { provider_id: "wrong-provider".into(), model: "wrong-self-model".into(), model_id: None },
                 ),
                 (
                     "explore".into(),
-                    AgentModelRef {
-                        provider_id: "registered-provider".into(),
-                        model: "registered-model".into(),
-                    },
+                    AgentModelRef { provider_id: "registered-provider".into(), model: "registered-model".into(), model_id: None },
                 ),
             ]
             .into_iter()
@@ -1011,6 +1005,7 @@ mod execution_provider_tests {
                 ComputerTierLlmConfig {
                     provider_id: "current-provider".into(),
                     model: "expert-model".into(),
+            model_id: None,
                     enable_thinking: true,
                     thinking_budget: Some(4096),
                     reasoning_effort: None,

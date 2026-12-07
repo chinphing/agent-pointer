@@ -279,6 +279,34 @@ pub fn pointer_home_dir() -> Result<PathBuf> {
     resolve_pointer_home(std::env::var("POINTER_HOME").ok().as_deref())
 }
 
+/// 宿主「真实家目录」：`{home}`，即 `~/.pointer` 的父目录。
+///
+/// local 档位按单机单用户处理，用户可见范围就是这一套宿主目录（home = 本函数，
+/// data = [`app_data_dir`]），不再有 `users/<uid>/home` 这一层。
+///
+/// 由 [`pointer_home_dir`] 反推而不是直接 `dirs::home_dir()`：`POINTER_HOME`
+/// 覆盖时必须跟着走，否则测试与多环境隔离会把用户文件写进真实主目录。
+pub fn host_home_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    {
+        // 单测**绝不**能落到真实家目录：local 档位的宿主布局会建/改
+        // `~/.pointer/skills/{system,org}` 的链接，跑一次就会把开发机的真实技能桶
+        // 指向临时目录。用例没有显式 `TestPointerHome` 时，落到本进程隔离的
+        // app data 下（与 `data_dir()` 的测试兜底同源）。
+        if test_pointer_home_override().is_none() {
+            return Ok(data_dir()?.join("host-home"));
+        }
+    }
+    let pointer_home = pointer_home_dir()?;
+    match pointer_home.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => Ok(parent.to_path_buf()),
+        _ => Err(anyhow!(
+            "无法从 {} 反推用户主目录（POINTER_HOME 指向了根目录？）",
+            pointer_home.display()
+        )),
+    }
+}
+
 /// 同 [`pointer_home_dir`]，但不创建目录（只判断路径是否存在时用）。
 pub fn pointer_home_dir_no_create() -> Option<PathBuf> {
     #[cfg(test)]
@@ -389,8 +417,12 @@ pub fn share_settings_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("share_settings.json"))
 }
 
-fn share_settings_migrated_flag_path() -> Result<PathBuf> {
-    Ok(data_dir()?.join("share_settings.seeded"))
+/// 「旧 share 的 providers/model 已迁移进用户层」的标记。
+///
+/// 与 `share_settings.seeded`（历史遗留、无人读）分开：保存 share 不能顺手把迁移
+/// 标记写上，否则还没迁移就先短路，旧服务商会静默丢掉。
+fn share_settings_ownership_flag_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("share_settings.ownership"))
 }
 /// 当前这份设置属于谁：只认**显式**身份（工具上下文 → 同步紧作用域 → 回合快照）。
 ///
@@ -1292,13 +1324,13 @@ fn decrypt_provider_keys_inline(providers: &mut [crate::models::ProviderConfig])
 }
 
 /// How many `share_settings.backup-<ts>.json` copies to keep.
-const SHARE_SETTINGS_BACKUP_KEEP: usize = 5;
+const SETTINGS_BACKUP_KEEP: usize = 5;
 
-/// Copy the current `share_settings.json` aside before it is overwritten.
+/// Copy `path` aside as `<prefix>.backup-<yyyymmdd-HHMMSS>.json` before it is overwritten.
 ///
-/// Best-effort by design: a failed backup never blocks the save (the admin's
-/// explicit action wins), it is only logged.
-fn backup_share_settings_file(path: &std::path::Path) {
+/// Best-effort by design: a failed backup never blocks the save (the explicit
+/// action wins), it is only logged.
+fn backup_settings_file(path: &std::path::Path, prefix: &str) {
     if !path.is_file() {
         return;
     }
@@ -1306,22 +1338,23 @@ fn backup_share_settings_file(path: &std::path::Path) {
         return;
     };
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let backup = dir.join(format!("share_settings.backup-{stamp}.json"));
+    let backup = dir.join(format!("{prefix}.backup-{stamp}.json"));
     if let Err(err) = fs::copy(path, &backup) {
         log::warn!(
-            "share-settings: backup {} failed: {err}; continuing save",
+            "{prefix}: backup {} failed: {err}; continuing save",
             backup.display()
         );
         return;
     }
-    log::info!("share-settings: backup at {}", backup.display());
-    prune_share_settings_backups(dir);
+    log::info!("{prefix}: backup at {}", backup.display());
+    prune_settings_backups(dir, prefix);
 }
 
-/// Keep only the newest [`SHARE_SETTINGS_BACKUP_KEEP`] backups in `dir`.
+/// Keep only the newest [`SETTINGS_BACKUP_KEEP`] `<prefix>.backup-*.json` in `dir`.
 ///
 /// The timestamp is `yyyymmdd-HHMMSS`, so plain name ordering is time ordering.
-fn prune_share_settings_backups(dir: &std::path::Path) {
+fn prune_settings_backups(dir: &std::path::Path, prefix: &str) {
+    let needle = format!("{prefix}.backup-");
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -1331,45 +1364,227 @@ fn prune_share_settings_backups(dir: &std::path::Path) {
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .map(|name| {
-                    name.starts_with("share_settings.backup-") && name.ends_with(".json")
-                })
+                .map(|name| name.starts_with(&needle) && name.ends_with(".json"))
                 .unwrap_or(false)
         })
         .collect();
-    if backups.len() <= SHARE_SETTINGS_BACKUP_KEEP {
+    if backups.len() <= SETTINGS_BACKUP_KEEP {
         return;
     }
     backups.sort();
-    let excess = backups.len() - SHARE_SETTINGS_BACKUP_KEEP;
+    let excess = backups.len() - SETTINGS_BACKUP_KEEP;
     for stale in backups.into_iter().take(excess) {
         if let Err(err) = fs::remove_file(&stale) {
-            log::warn!(
-                "share-settings: prune backup {} failed: {err}",
-                stale.display()
-            );
+            log::warn!("{prefix}: prune backup {} failed: {err}", stale.display());
         }
     }
 }
 
+fn backup_share_settings_file(path: &std::path::Path) {
+    backup_settings_file(path, "share_settings");
+}
+
 /// Load org-wide `share_settings.json`. Missing/corrupt → defaults.
+///
+/// **share 只管组织策略**：老文件里的 `providers` / `activeProviderId` / `model`
+/// 在读入时就被剥离，绝不参与覆盖用户设置（迁移见
+/// [`migrate_legacy_share_ownership`]）。
 pub fn load_share_settings() -> UserSettings {
-    let Ok(path) = share_settings_path() else {
+    let Some(mut share) = read_share_settings_file() else {
         return UserSettings::default();
     };
+    // share 不持有服务商 / 当前模型：读入即清空，绝不参与覆盖用户设置。
+    // 归属判断（哪些是平台副本、哪些该交给用户层）只发生在迁移里。
+    share.providers.clear();
+    share.active_provider_id.clear();
+    share.model.clear();
+    share
+}
+
+/// 原样读盘（含已解密的密钥），不剥离旧所有权字段：只给迁移用。
+fn read_share_settings_file() -> Option<UserSettings> {
+    let Ok(path) = share_settings_path() else {
+        return None;
+    };
     let Ok(raw) = fs::read_to_string(&path) else {
-        return UserSettings::default();
+        return None;
     };
     match serde_json::from_str::<UserSettings>(&raw) {
         Ok(mut share) => {
             decrypt_provider_keys_inline(&mut share.providers);
-            share
+            Some(share)
         }
         Err(err) => {
             log::warn!("share-settings: parse {} failed: {err}", path.display());
-            UserSettings::default()
+            None
         }
     }
+}
+
+/// `share_settings.json` 是否已经建立（= 组织策略是否下发过）。
+///
+/// providers 不再属于共享层，`share_looks_seeded`（看服务商）不再能回答这个问题。
+pub fn share_settings_seeded() -> bool {
+    share_settings_path()
+        .map(|path| path.is_file())
+        .unwrap_or(false)
+}
+
+/// 平台已知的 provider id 集合 = 进程内平台配置 ∪ 磁盘上的平台目录缓存。
+///
+/// 「平台副本」判据的唯一原料：迁移、保存、存量清理都只认它。
+/// 两边都为空（standalone、没登录、也没缓存目录）时返回空集合 —— 此时判据只剩
+/// `source = platform`，不会误伤用户自建。
+pub fn platform_known_provider_ids() -> std::collections::HashSet<String> {
+    platform_known_provider_ids_from(&[])
+}
+
+/// [`platform_known_provider_ids`] 加上调用方显式持有的平台服务商（`AppState`
+/// 自己那份平台层：生产里与全局注册表是同一个，测试里不会串味）。
+pub fn platform_known_provider_ids_from(
+    platform_providers: &[crate::models::ProviderConfig],
+) -> std::collections::HashSet<String> {
+    let mut ids = crate::platform_config::global_platform_provider_ids();
+    for provider in platform_providers {
+        let id = provider.id.trim();
+        if !id.is_empty() {
+            ids.insert(id.to_string());
+        }
+    }
+    if let Ok(cache) = load_platform_model_catalog_cache_full() {
+        for provider in &cache.providers {
+            let id = provider.id.trim();
+            if !id.is_empty() {
+                ids.insert(id.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// 迁移：旧 share 曾拥有 `providers` / `activeProviderId` / `model`。
+///
+/// 与平台同 id 的服务商是**平台数据的老快照**，直接丢弃；只有平台没有的（真正的
+/// 用户自建）才并入用户层。日志里能看到丢了几条、留了几条。
+///
+/// 幂等：`share_settings.ownership` 标记存在即短路；写回失败不写标记，下次重试。
+pub fn migrate_legacy_share_ownership(uid: &str) -> bool {
+    let platform_ids = platform_known_provider_ids();
+    migrate_legacy_share_ownership_with(uid, &platform_ids)
+}
+
+/// [`migrate_legacy_share_ownership`] 的显式判据版本（测试与调用方已有集合时用）。
+pub fn migrate_legacy_share_ownership_with(
+    uid: &str,
+    platform_ids: &std::collections::HashSet<String>,
+) -> bool {
+    let Ok(marker) = share_settings_ownership_flag_path() else {
+        return false;
+    };
+    if marker.exists() {
+        return false;
+    }
+    let Some(mut share) = read_share_settings_file() else {
+        // 没有可解析的 share 文件：没有东西可迁，打标记避免每次读都探一遍。
+        let _ = fs::write(&marker, b"1");
+        return false;
+    };
+    // 旧 share 里「当前模型」也是共享字段：用户层没设过就继承，否则用户会突然
+    // 「没有可用模型」。服务商先迁移，继承来的模型才有地方落地。
+    let legacy_active_provider = share.active_provider_id.trim().to_string();
+    let legacy_model = share.model.trim().to_string();
+    let ownership = crate::share_settings::take_legacy_provider_ownership(&mut share, platform_ids);
+    let inherited_count = ownership.inherited.len();
+    let discarded_count = ownership.discarded.len();
+    let mut user = load_user_settings_for(uid).unwrap_or_default();
+    let mut changed = crate::share_settings::absorb_providers_into_user(&mut user, ownership.inherited);
+    // 存量：上一版迁移可能已经把平台副本搬进用户层，这里顺手清掉（同一判据）。
+    let purged = crate::share_settings::purge_platform_provider_copies(&mut user, platform_ids);
+    if !purged.is_empty() {
+        changed = true;
+    }
+    if user.active_provider_id.trim().is_empty() && !legacy_active_provider.is_empty() {
+        user.active_provider_id = legacy_active_provider;
+        changed = true;
+    }
+    if user.model.trim().is_empty() && !legacy_model.is_empty() {
+        user.model = legacy_model;
+        changed = true;
+    }
+    if changed {
+        if let Err(err) = save_user_settings_for(uid, &user) {
+            log::warn!("share-settings: 继承的服务商写回用户层失败: {err:#}");
+            return false;
+        }
+    }
+    log::info!(
+        "share-settings: 旧 share 服务商 丢弃平台副本 {discarded_count} 条{:?}、并入用户层 {inherited_count} 条；用户层清理平台副本 {} 条{:?}",
+        ownership.discarded,
+        purged.len(),
+        purged
+    );
+    if let Err(err) = save_share_settings(&share) {
+        log::warn!("share-settings: 迁移写回失败: {err:#}");
+        return false;
+    }
+    let _ = fs::write(&marker, b"1");
+    changed
+}
+
+/// 「用户层里的平台副本已清理」标记（与 share 迁移标记分开：老机器上
+/// `share_settings.ownership` 早就存在，共用标记会让存量清理永远不跑）。
+fn platform_copies_flag_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("settings.platform-copies"))
+}
+
+/// 存量清理：用户层里与平台同 id 的服务商（平台数据的老快照）一次性删掉。
+///
+/// 幂等：标记存在即短路；平台集合为空（standalone / 还没登录）时**不清理也不打
+/// 标记**——没有判据，宁可等平台目录下发后再清，也不能误删用户自建。
+/// 改动前把用户设置文件备份成 `settings.backup-<ts>.json`。
+pub fn purge_platform_provider_copies_for(uid: &str) -> bool {
+    let platform_ids = platform_known_provider_ids();
+    purge_platform_provider_copies_with(uid, &platform_ids)
+}
+
+/// [`purge_platform_provider_copies_for`] 的显式判据版本。
+pub fn purge_platform_provider_copies_with(
+    uid: &str,
+    platform_ids: &std::collections::HashSet<String>,
+) -> bool {
+    let Ok(marker) = platform_copies_flag_path() else {
+        return false;
+    };
+    if marker.exists() {
+        return false;
+    }
+    if platform_ids.is_empty() {
+        return false;
+    }
+    let mut user = match load_user_settings_for(uid) {
+        Ok(user) => user,
+        Err(err) => {
+            log::warn!("user-settings: 读取失败，跳过平台副本清理: {err:#}");
+            return false;
+        }
+    };
+    let removed = crate::share_settings::purge_platform_provider_copies(&mut user, platform_ids);
+    if !removed.is_empty() {
+        if let Ok(path) = user_settings_path_for(uid) {
+            backup_settings_file(&path, "settings");
+        }
+        if let Err(err) = save_user_settings_for(uid, &user) {
+            log::warn!("user-settings: 平台副本清理写回失败: {err:#}");
+            return false;
+        }
+        log::info!(
+            "user-settings: 清理平台副本 {} 条{:?}（判据：与平台同 id）",
+            removed.len(),
+            removed
+        );
+    }
+    let _ = fs::write(&marker, b"1");
+    !removed.is_empty()
 }
 
 /// Persist org-wide share settings (admin path). Encrypts provider keys inline.
@@ -1402,29 +1617,16 @@ pub fn save_share_settings(share: &UserSettings) -> Result<()> {
         to_save.providers.len(),
         to_save.model
     );
-    let _ = fs::write(share_settings_migrated_flag_path()?, b"1");
     Ok(())
 }
 
-/// Seed `share_settings.json` once from a user's full settings if share is empty.
-pub fn ensure_share_settings_seeded_from(user: &UserSettings) -> UserSettings {
-    let existing = load_share_settings();
-    if crate::share_settings::share_looks_seeded(&existing) {
-        return existing;
-    }
-    if !crate::share_settings::share_looks_seeded(user) {
-        return existing;
-    }
-    let share = crate::share_settings::extract_share_slice(user);
-    if let Err(err) = save_share_settings(&share) {
-        log::warn!("share-settings: seed failed: {err:#}");
-        return existing;
-    }
-    log::info!(
-        "share-settings: seeded from user settings providers={}",
-        share.providers.len()
-    );
-    share
+/// 旧行为：share 为空时从用户设置种一份（含 providers / model）。
+///
+/// **share 不再拥有 providers / model**，seed 没有意义了：保留函数只为调用方稳定，
+/// 直接返回现值。服务商的归属由平台层下发，或由
+/// [`migrate_legacy_share_ownership`] 迁进用户层。
+pub fn ensure_share_settings_seeded_from(_user: &UserSettings) -> UserSettings {
+    load_share_settings()
 }
 
 /// Persist settings into `{home}/.pointer/settings.json` for `uid`.
@@ -1434,10 +1636,32 @@ pub fn ensure_share_settings_seeded_from(user: &UserSettings) -> UserSettings {
 /// Platform-injected keys never pass through here.
 pub fn save_user_settings_for(uid: &str, user: &UserSettings) -> Result<()> {
     ensure_legacy_settings_migrated_for(uid);
+    let platform_ids = platform_known_provider_ids();
+    save_user_settings_for_with(uid, user, &platform_ids)
+}
+
+/// [`save_user_settings_for`] 的显式判据版本：调用方（`AppState`）把自己的平台层
+/// id 集合传进来，保证「迁移 / 保存 / 存量清理」用的是同一个判据来源。
+pub fn save_user_settings_for_with(
+    uid: &str,
+    user: &UserSettings,
+    platform_ids: &std::collections::HashSet<String>,
+) -> Result<()> {
     let mut to_save = user.clone();
     to_save.media_oss = Default::default();
-    // Share layer owns providers / model / generation / parallel caps.
+    // Share layer owns org policy only; providers belong to the platform or the user.
     crate::share_settings::clear_share_fields(&mut to_save);
+    // 平台副本不落用户层：判据与迁移、存量清理同一个（`is_platform_provider_copy`）。
+    let dropped = crate::share_settings::purge_platform_provider_copies(&mut to_save, platform_ids);
+    if !dropped.is_empty() {
+        log::info!(
+            "user-settings: 落盘剔除平台副本 {} 条{:?}（判据：与平台同 id）",
+            dropped.len(),
+            dropped
+        );
+    }
+    // 双读单写：落盘前把引用收敛成 `modelId`（解析不出来就保留老形状，不丢配置）。
+    let _ = crate::models::ensure_user_settings_model_ref_ids(&mut to_save);
     // 运行时设置写在该用户的 runtime.json，不进 settings.json。
     to_save.terminal_env_overrides.clear();
     to_save.max_parallel_tool_calls = None;
@@ -1495,6 +1719,9 @@ fn stored_model_overrides_to_runtime(v: &StoredModelOverrides) -> ModelRuntimeOv
         supports_audio: None,
         can_generate_image: None,
         can_generate_video: None,
+        // 用户层持久化不存 modelId：平台模型 id 由平台目录下发，
+        // 每次登录/启动按缓存重建，写进用户 settings 只会变成第二份真相。
+        model_id: None,
         extra_body: leftover_extra_body(v.extra_body.as_ref()),
     }
 }
@@ -1976,6 +2203,8 @@ mod platform_model_catalog_cache_tests {
     #[test]
     fn platform_catalog_cache_round_trips_without_touching_user_settings() {
         let _lock = test_app_data_dir_lock();
+// 断言的是**容器档位**的 per-user 目录与按用户隔离（local 档位共用宿主目录）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let dir = tempfile::tempdir().expect("temp data dir");
         set_test_app_data_dir(dir.path().to_path_buf());
         // 桌面端入口的等价写法：操作者由入口显式赋值。
@@ -2172,6 +2401,9 @@ mod legacy_migration_tests {
 
     fn with_temp_data_dir<F: FnOnce(&Path)>(f: F) {
         let _lock = test_app_data_dir_lock();
+        // 这些用例断言的是**容器档位**的 per-user 树（`users/<uid>/…`）与按用户隔离；
+        // local 档位按单机单用户共用宿主目录，口径不同。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let dir = std::env::temp_dir().join(format!(
             "pointer-legacy-migration-{}-{:?}",
             std::process::id(),
@@ -2396,6 +2628,8 @@ mod user_overlay_tests {
     /// 覆盖是进程级数据目录，测试必须串行并还原。
     fn with_temp_data_dir<F: FnOnce()>(f: F) {
         let _lock = test_app_data_dir_lock();
+        // 断言的是容器档位的 per-user 覆盖文件（按用户隔离）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let dir = std::env::temp_dir().join(format!(
             "pointer-overlay-test-{}-{:?}",
             std::process::id(),
@@ -2750,38 +2984,21 @@ mod share_settings_backup_tests {
     fn save_keeps_previous_share_file_as_backup() {
         with_temp_data_dir(|dir| {
             let mut first = UserSettings::default();
-            first.providers.push(crate::models::ProviderConfig {
-                id: "deepseek".into(),
-                name: "deepseek".into(),
-                base_url: "https://deepseek.example.com/v1".into(),
-                api_key: "sk-org".into(),
-                models: vec!["deepseek-chat".into()],
-                reasoning_in_messages: None,
-                temperature: None,
-                top_p: None,
-                max_tokens: None,
-                context_budget_tokens: None,
-                model_configs: Default::default(),
-                enable_thinking: None,
-                thinking_budget: None,
-                reasoning_effort: None,
-                thinking_protocol: None,
-                thinking_intensity: None,
-                extra_body: None,
-                source: Some("user".into()),
-            });
+            first.user_coding_rules = "org-rule-1".into();
+            first.temperature = 0.3;
             save_share_settings(&first).expect("first save");
             // 第一次保存时还没有文件 → 不产生备份。
             assert!(backup_files(dir).is_empty());
             let before = fs::read_to_string(share_settings_path().unwrap()).expect("read share");
+            assert!(before.contains("org-rule-1"));
 
-            // 第二次保存（这里模拟把 providers 写空）→ 旧内容必须留在备份里。
+            // 第二次保存（组织策略改掉）→ 旧内容必须留在备份里。
             save_share_settings(&UserSettings::default()).expect("second save");
             let backups = backup_files(dir);
             assert_eq!(backups.len(), 1, "备份应生成一份: {backups:?}");
             let backed_up = fs::read_to_string(&backups[0]).expect("read backup");
             assert_eq!(backed_up, before, "备份必须是覆盖前的内容");
-            assert!(backed_up.contains("deepseek"));
+            assert!(backed_up.contains("org-rule-1"));
             // 备份名带时间戳，便于人工找回。
             let name = backups[0].file_name().unwrap().to_string_lossy().to_string();
             assert!(
@@ -2798,12 +3015,12 @@ mod share_settings_backup_tests {
                 let name = format!("share_settings.backup-2024010{day}-120000.json");
                 fs::write(dir.join(name), "{}").expect("write synthetic backup");
             }
-            prune_share_settings_backups(dir);
+            prune_settings_backups(dir, "share_settings");
             let names: Vec<String> = backup_files(dir)
                 .iter()
                 .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
                 .collect();
-            assert_eq!(names.len(), SHARE_SETTINGS_BACKUP_KEEP, "{names:?}");
+            assert_eq!(names.len(), SETTINGS_BACKUP_KEEP, "{names:?}");
             // 保留的是最新的 5 份（03..07），最旧的两份被删掉。
             assert!(!names.iter().any(|n| n.contains("20240101")));
             assert!(!names.iter().any(|n| n.contains("20240102")));

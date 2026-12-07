@@ -39,6 +39,12 @@ import { useChatStore } from '../stores/chat'
 import { useSettingsStore } from '../stores/settings'
 import { splitProviderModelValue } from '../lib/modelSelectValue'
 import {
+  modelRefValue,
+  modelSelection,
+  resolveModelRefSlots,
+  type ModelSelection
+} from '../lib/modelCatalog'
+import {
   emptyTierConfig,
   platformAgentModeDefault,
   platformComputerPipelineDefault,
@@ -130,6 +136,51 @@ function createSettingsDialogForm(deps: {
 
   let debugModelSaveTimer: number | undefined
 
+  /** 读一条档位配置：先按目录里的 id 反查服务商 + 名字（`modelId` 是权威键）。 */
+  function resolveTierConfig(
+    cfg: PerformanceModeLlmConfig | undefined
+  ): PerformanceModeLlmConfig | undefined {
+    if (!cfg) return undefined
+    const resolved = resolveModelRefSlots(
+      s.modelCatalog,
+      cfg.modelId,
+      cfg.providerId,
+      cfg.model
+    )
+    if (!resolved) return cfg
+    const next: PerformanceModeLlmConfig = {
+      ...cfg,
+      providerId: resolved.providerId,
+      model: resolved.model
+    }
+    if (resolved.modelId) next.modelId = resolved.modelId
+    return next
+  }
+
+  /** 写一条档位配置：目录里有显式 id 就带 id，否则保持「服务商 + 名字」。 */
+  function tierConfigFromSelection(
+    selection: ModelSelection,
+    thinking: Partial<PerformanceModeLlmConfig>
+  ): PerformanceModeLlmConfig {
+    const next: PerformanceModeLlmConfig = {
+      providerId: selection.providerId,
+      model: selection.model,
+      ...thinking
+    }
+    if (selection.modelId) next.modelId = selection.modelId
+    return next
+  }
+
+  /** 一条管道槽位的「解析后」三键；空槽返回 null（= 继承）。 */
+  function resolvePipelineSlot(
+    modelId: string | undefined,
+    providerId: string | undefined,
+    model: string | undefined
+  ) {
+    const resolved = resolveModelRefSlots(s.modelCatalog, modelId, providerId, model)
+    return resolved && resolved.model ? resolved : null
+  }
+
   function scheduleDebugModelSave() {
   if (debugModelSaveTimer) window.clearTimeout(debugModelSaveTimer)
   debugModelSaveTimer = window.setTimeout(() => {
@@ -157,7 +208,7 @@ function createSettingsDialogForm(deps: {
   }
 
   function agentModeLlm(agentId: string, mode: PerformanceModeKey): PerformanceModeLlmConfig {
-  const m = s.settings.agentModeLlm?.[agentId]?.[mode]
+  const m = resolveTierConfig(s.settings.agentModeLlm?.[agentId]?.[mode])
   if (m?.model) {
     // Built-in defaults carry a model but no provider: they run on whatever
     // provider the session is currently using.
@@ -181,7 +232,7 @@ function createSettingsDialogForm(deps: {
   }
 
   function mediaUnderstanding(kind: MediaDebugKind): PerformanceModeLlmConfig {
-  const m = s.settings.mediaUnderstanding?.[kind]
+  const m = resolveTierConfig(s.settings.mediaUnderstanding?.[kind])
   if (m?.providerId && m.model) return m
   const fallback = platformMediaUnderstandingDefault(s.platformSettings.tierDefaults, kind)
   return fallback ? withInheritedThinking(fallback, s.settings.providers) : emptyTierConfig()
@@ -189,7 +240,7 @@ function createSettingsDialogForm(deps: {
 
   /** 联网搜索：单模型，无档位。 */
   function webSearchLlm(): PerformanceModeLlmConfig {
-  const m = s.settings.webSearchLlm
+  const m = resolveTierConfig(s.settings.webSearchLlm)
   if (m?.providerId && m.model) return m
   const fallback = platformWebSearchDefault(s.platformSettings.tierDefaults)
   return fallback ? withInheritedThinking(fallback, s.settings.providers) : emptyTierConfig()
@@ -203,27 +254,84 @@ function createSettingsDialogForm(deps: {
   function computerPipelineLlm(): ComputerPipelineLlmSettings {
   const platformPipe = platformComputerPipelineDefault(s.platformSettings.tierDefaults)
   const current = s.settings.computerPipelineLlm ?? {}
-  return {
-    decision: current.decision || platformPipe.decision || '',
-    position: current.position || platformPipe.position || '',
-    verify: current.verify || platformPipe.verify || '',
-    locate: current.locate || platformPipe.locate || '',
-    decisionProviderId: current.decisionProviderId || platformPipe.decisionProviderId || '',
-    positionProviderId: current.positionProviderId || platformPipe.positionProviderId || '',
-    verifyProviderId: current.verifyProviderId || platformPipe.verifyProviderId || '',
-    locateProviderId: current.locateProviderId || platformPipe.locateProviderId || '',
+  // 每个槽位先按目录 id 反查（id 是权威键）；空槽回落到官网下发的档位默认。
+  // 官网默认值不补 id：它仍是「继承」，平台换默认时用户配置要跟着走。
+  const slot = (
+    id: string | undefined,
+    providerId: string | undefined,
+    model: string | undefined,
+    defProviderId: string | undefined,
+    defModel: string | undefined
+  ) => {
+    const own = resolvePipelineSlot(id, providerId, model)
+    if (own) return own
+    if (defProviderId && defModel) {
+      return { modelId: '', providerId: defProviderId, model: defModel }
+    }
+    return { modelId: '', providerId: '', model: '' }
+  }
+  const decision = slot(
+    current.decisionModelId,
+    current.decisionProviderId,
+    current.decision,
+    platformPipe.decisionProviderId,
+    platformPipe.decision
+  )
+  const position = slot(
+    current.positionModelId,
+    current.positionProviderId,
+    current.position,
+    platformPipe.positionProviderId,
+    platformPipe.position
+  )
+  const verify = slot(
+    current.verifyModelId,
+    current.verifyProviderId,
+    current.verify,
+    platformPipe.verifyProviderId,
+    platformPipe.verify
+  )
+  const locate = slot(
+    current.locateModelId,
+    current.locateProviderId,
+    current.locate,
+    platformPipe.locateProviderId,
+    platformPipe.locate
+  )
+  const locateVerify = slot(
+    current.locateVerifyModelId,
+    current.locateVerifyProviderId,
+    current.locateVerify,
+    platformPipe.locateVerifyProviderId,
+    platformPipe.locateVerify
+  )
+  const out: ComputerPipelineLlmSettings = {
+    decision: decision.model,
+    position: position.model,
+    verify: verify.model,
+    locate: locate.model,
+    decisionProviderId: decision.providerId,
+    positionProviderId: position.providerId,
+    verifyProviderId: verify.providerId,
+    locateProviderId: locate.providerId,
     positionThinkingIntensity:
       current.positionThinkingIntensity ?? platformPipe.positionThinkingIntensity ?? 'medium',
     verifyThinkingIntensity:
       current.verifyThinkingIntensity ?? platformPipe.verifyThinkingIntensity ?? 'off',
     locateThinkingIntensity:
       current.locateThinkingIntensity ?? platformPipe.locateThinkingIntensity ?? 'off',
-    locateVerify: current.locateVerify || platformPipe.locateVerify || '',
-    locateVerifyProviderId:
-      current.locateVerifyProviderId || platformPipe.locateVerifyProviderId || '',
+    locateVerify: locateVerify.model,
+    locateVerifyProviderId: locateVerify.providerId,
     locateVerifyThinkingIntensity:
       current.locateVerifyThinkingIntensity ?? platformPipe.locateVerifyThinkingIntensity
   }
+  if (decision.modelId) out.decisionModelId = decision.modelId
+  if (position.modelId) out.positionModelId = position.modelId
+  if (verify.modelId) out.verifyModelId = verify.modelId
+  if (locate.modelId) out.locateModelId = locate.modelId
+  if (locateVerify.modelId) out.locateVerifyModelId = locateVerify.modelId
+  if (current.byTier) out.byTier = current.byTier
+  return out
   }
 
   function patchComputerPipelineLlm(patch: Partial<ComputerPipelineLlmSettings>) {
@@ -286,15 +394,13 @@ function createSettingsDialogForm(deps: {
     mode: string = computerTier()
   ): string {
     const t = pipelineTier(mode)
-    const provider =
+    const slot =
       kind === 'locate'
-        ? t.locateProviderId
+        ? resolvePipelineSlot(t.locateModelId, t.locateProviderId, t.locate)
         : kind === 'locateVerify'
-          ? t.locateVerifyProviderId
-          : t.verifyProviderId
-    const model =
-      kind === 'locate' ? t.locate : kind === 'locateVerify' ? t.locateVerify : t.verify
-    return provider && model ? `${provider}:${model}` : ''
+          ? resolvePipelineSlot(t.locateVerifyModelId, t.locateVerifyProviderId, t.locateVerify)
+          : resolvePipelineSlot(t.verifyModelId, t.verifyProviderId, t.verify)
+    return modelRefValue(slot)
   }
 
   /** 写某个档位某个槽位的模型；空值 = 清回「继承」。 */
@@ -310,19 +416,27 @@ function createSettingsDialogForm(deps: {
           ? 'locateVerifyProviderId'
           : 'verifyProviderId'
     const modelKey = kind === 'locate' ? 'locate' : kind === 'locateVerify' ? 'locateVerify' : 'verify'
+    const idKey =
+      kind === 'locate'
+        ? 'locateModelId'
+        : kind === 'locateVerify'
+          ? 'locateVerifyModelId'
+          : 'verifyModelId'
     if (!value) {
-      patchPipelineTier(mode, { [providerKey]: '', [modelKey]: '' })
+      patchPipelineTier(mode, { [providerKey]: '', [modelKey]: '', [idKey]: undefined })
       return
     }
-    const i = value.indexOf(':')
-    if (i > 0 && i < value.length - 1) {
-      patchPipelineTier(mode, {
-        [providerKey]: value.slice(0, i).trim(),
-        [modelKey]: value.slice(i + 1).trim()
-      })
+    const parsed = splitProviderModelValue(value)
+    const selection = parsed ? modelSelection(parsed.providerId, parsed.model, s.modelCatalog) : null
+    if (!selection) {
+      console.warn('[settings] selectPipelineTierModel: invalid value', value)
       return
     }
-    console.warn('[settings] selectPipelineTierModel: invalid value', value)
+    patchPipelineTier(mode, {
+      [providerKey]: selection.providerId,
+      [modelKey]: selection.model,
+      [idKey]: selection.modelId || undefined
+    })
   }
 
   /** 写某个档位某个槽位的思考强度；空值 = 继承。 */
@@ -389,70 +503,75 @@ function createSettingsDialogForm(deps: {
   /** 全局动作校验模型（不含档位覆盖）；档位值用 `pipelineTierValue`。 */
   function computerPipelineVerifyValue(): string {
   const p = computerPipelineLlm()
-  return p.verifyProviderId && p.verify ? `${p.verifyProviderId}:${p.verify}` : ''
+  return modelRefValue({ providerId: p.verifyProviderId, model: p.verify })
   }
 
   /** 全局定位模型（不含档位覆盖）。 */
   function computerPipelineLocateValue(): string {
   const p = computerPipelineLlm()
-  return p.locateProviderId && p.locate ? `${p.locateProviderId}:${p.locate}` : ''
+  return modelRefValue({ providerId: p.locateProviderId, model: p.locate })
   }
 
   function selectComputerPipelineLocate(value: string) {
   // 空值 = 「跟随主模型」，必须能清回空配置，否则选了具体模型就改不回去。
   if (!value) {
-    patchComputerPipelineLlm({ locateProviderId: '', locate: '' })
+    patchComputerPipelineLlm({ locateProviderId: '', locate: '', locateModelId: undefined })
     return
   }
-  const i = value.indexOf(':')
-  if (i > 0 && i < value.length - 1) {
-    const locateProviderId = value.slice(0, i).trim()
-    const locate = value.slice(i + 1).trim()
-    if (locateProviderId && locate) {
-      patchComputerPipelineLlm({ locateProviderId, locate })
-      return
-    }
+  const parsed = splitProviderModelValue(value)
+  const selection = parsed ? modelSelection(parsed.providerId, parsed.model, s.modelCatalog) : null
+  if (!selection) {
+    console.warn('[settings] selectComputerPipelineLocate: invalid value', value)
+    return
   }
-  console.warn('[settings] selectComputerPipelineLocate: invalid value', value)
+  patchComputerPipelineLlm({
+    locateProviderId: selection.providerId,
+    locate: selection.model,
+    locateModelId: selection.modelId || undefined
+  })
   }
 
   function selectComputerPipelineVerify(value: string) {
-  const i = value.indexOf(':')
-  if (i > 0 && i < value.length - 1) {
-    const verifyProviderId = value.slice(0, i).trim()
-    const verify = value.slice(i + 1).trim()
-    if (verifyProviderId && verify) {
-      patchComputerPipelineLlm({ verifyProviderId, verify })
-      return
-    }
+  const parsed = splitProviderModelValue(value)
+  const selection = parsed ? modelSelection(parsed.providerId, parsed.model, s.modelCatalog) : null
+  if (!selection) {
+    console.warn('[settings] selectComputerPipelineVerify: invalid value', value)
+    return
   }
-  console.warn('[settings] selectComputerPipelineVerify: invalid value', value)
+  patchComputerPipelineLlm({
+    verifyProviderId: selection.providerId,
+    verify: selection.model,
+    verifyModelId: selection.modelId || undefined
+  })
   }
 
   /** 全局定位校验模型（不含档位覆盖）。 */
   function computerPipelineLocateVerifyValue(): string {
   const p = computerPipelineLlm()
-  return p.locateVerifyProviderId && p.locateVerify
-    ? `${p.locateVerifyProviderId}:${p.locateVerify}`
-    : ''
+  return modelRefValue({ providerId: p.locateVerifyProviderId, model: p.locateVerify })
   }
 
   function selectComputerPipelineLocateVerify(value: string) {
   // 空值 = 「跟随定位」，必须能清回空配置。
   if (!value) {
-    patchComputerPipelineLlm({ locateVerifyProviderId: '', locateVerify: '' })
+    patchComputerPipelineLlm({
+      locateVerifyProviderId: '',
+      locateVerify: '',
+      locateVerifyModelId: undefined
+    })
     return
   }
-  const i = value.indexOf(':')
-  if (i > 0 && i < value.length - 1) {
-    const locateVerifyProviderId = value.slice(0, i).trim()
-    const locateVerify = value.slice(i + 1).trim()
-    if (locateVerifyProviderId && locateVerify) {
-      patchComputerPipelineLlm({ locateVerifyProviderId, locateVerify })
-      return
-    }
+  const parsed = splitProviderModelValue(value)
+  const selection = parsed ? modelSelection(parsed.providerId, parsed.model, s.modelCatalog) : null
+  if (!selection) {
+    console.warn('[settings] selectComputerPipelineLocateVerify: invalid value', value)
+    return
   }
-  console.warn('[settings] selectComputerPipelineLocateVerify: invalid value', value)
+  patchComputerPipelineLlm({
+    locateVerifyProviderId: selection.providerId,
+    locateVerify: selection.model,
+    locateVerifyModelId: selection.modelId || undefined
+  })
   }
 
   const toolApprovalMode = ref<'auto' | 'manual'>('auto')
@@ -752,9 +871,7 @@ function createSettingsDialogForm(deps: {
   })
 
   function getMediaModelWithProvider(kind: keyof MediaModelOverrides): string {
-  const ref = s.getMediaModelOverride(kind)
-  if (!ref?.model) return ''
-  return `${ref.providerId}:${ref.model}`
+  return modelRefValue(s.getMediaModelOverride(kind))
   }
 
   async function selectMediaModelWithProvider(
@@ -767,76 +884,79 @@ function createSettingsDialogForm(deps: {
     if (kind === 'videoGeneration') mediaVideoGenerationModel.value = ''
     return
   }
-  const i = value.indexOf(':')
-  if (i > 0 && i < value.length - 1) {
-    const providerId = value.slice(0, i).trim()
-    const model = value.slice(i + 1).trim()
-    if (providerId && model) {
-      await s.setMediaModelOverride(kind, { providerId, model })
-      if (kind === 'imageGeneration') mediaImageGenerationModel.value = value
-      if (kind === 'videoGeneration') mediaVideoGenerationModel.value = value
-      return
-    }
-  }
-  await s.setMediaModelOverride(kind, {
+  // 老形状兜底：没有服务商前缀时按当前服务商解释。
+  const parsed = splitProviderModelValue(value) ?? {
     providerId: s.settings.activeProviderId,
     model: value.trim()
+  }
+  const selection = modelSelection(parsed.providerId, parsed.model, s.modelCatalog)
+  if (!selection) {
+    console.warn('[settings] selectMediaModelWithProvider: invalid value', value)
+    return
+  }
+  await s.setMediaModelOverride(kind, {
+    providerId: selection.providerId,
+    model: selection.model,
+    ...(selection.modelId ? { modelId: selection.modelId } : {})
   })
+  if (kind === 'imageGeneration' || kind === 'videoGeneration') {
+    const next = `${selection.providerId}:${selection.model}`
+    if (kind === 'imageGeneration') mediaImageGenerationModel.value = next
+    else mediaVideoGenerationModel.value = next
+  }
   }
 
   function selectAgentModeModel(agentId: string, mode: PerformanceModeKey, value: string) {
     const parsed = splitProviderModelValue(value)
-    if (parsed) {
-      const next = { ...(s.settings.agentModeLlm ?? {}) }
-      const agentMap = { ...(next[agentId] ?? {}) }
-      agentMap[mode] = {
-        providerId: parsed.providerId,
-        model: parsed.model,
-        ...thinkingPatchFromProviderModel(s.settings.providers, parsed.providerId, parsed.model)
-      }
-      next[agentId] = agentMap
-      s.settings.agentModeLlm = next
-      scheduleDebugModelSave()
+    const selection = parsed ? modelSelection(parsed.providerId, parsed.model, s.modelCatalog) : null
+    if (!selection) {
+      console.warn('[settings] selectAgentModeModel: invalid value', value)
       return
     }
-    console.warn('[settings] selectAgentModeModel: invalid value', value)
+    const next = { ...(s.settings.agentModeLlm ?? {}) }
+    const agentMap = { ...(next[agentId] ?? {}) }
+    agentMap[mode] = tierConfigFromSelection(
+      selection,
+      thinkingPatchFromProviderModel(s.settings.providers, selection.providerId, selection.model)
+    )
+    next[agentId] = agentMap
+    s.settings.agentModeLlm = next
+    scheduleDebugModelSave()
   }
 
   function selectWebSearchModel(value: string) {
     const parsed = splitProviderModelValue(value)
-    if (parsed) {
-      s.settings.webSearchLlm = {
-        providerId: parsed.providerId,
-        model: parsed.model,
-        ...thinkingPatchFromProviderModel(s.settings.providers, parsed.providerId, parsed.model)
-      }
-      scheduleDebugModelSave()
+    const selection = parsed ? modelSelection(parsed.providerId, parsed.model, s.modelCatalog) : null
+    if (!selection) {
+      console.warn('[settings] selectWebSearchModel: invalid value', value)
       return
     }
-    console.warn('[settings] selectWebSearchModel: invalid value', value)
+    s.settings.webSearchLlm = tierConfigFromSelection(
+      selection,
+      thinkingPatchFromProviderModel(s.settings.providers, selection.providerId, selection.model)
+    )
+    scheduleDebugModelSave()
   }
 
   function selectMediaUnderstandingModel(kind: MediaDebugKind, value: string) {
     const parsed = splitProviderModelValue(value)
-    if (parsed) {
-      const next = { ...(s.settings.mediaUnderstanding ?? {}) }
-      next[kind] = {
-        providerId: parsed.providerId,
-        model: parsed.model,
-        ...thinkingPatchFromProviderModel(s.settings.providers, parsed.providerId, parsed.model)
-      }
-      s.settings.mediaUnderstanding = next
-      scheduleDebugModelSave()
+    const selection = parsed ? modelSelection(parsed.providerId, parsed.model, s.modelCatalog) : null
+    if (!selection) {
+      console.warn('[settings] selectMediaUnderstandingModel: invalid value', value)
       return
     }
-    console.warn('[settings] selectMediaUnderstandingModel: invalid value', value)
+    const next = { ...(s.settings.mediaUnderstanding ?? {}) }
+    next[kind] = tierConfigFromSelection(
+      selection,
+      thinkingPatchFromProviderModel(s.settings.providers, selection.providerId, selection.model)
+    )
+    s.settings.mediaUnderstanding = next
+    scheduleDebugModelSave()
   }
 
   /** Get agent default model with provider prefix: "providerId:model" */
   function getAgentModelWithProvider(agentId: string): string {
-  const ref = s.getAgentDefaultModelRef(agentId)
-  if (!ref?.model) return ''
-  return `${ref.providerId}:${ref.model}`
+  return modelRefValue(s.getAgentDefaultModelRef(agentId))
   }
 
   /** Select agent model with provider prefix: "providerId:model" */
@@ -845,21 +965,22 @@ function createSettingsDialogForm(deps: {
     await s.setAgentDefaultModel(agentId, null)
     return
   }
-  const i = value.indexOf(':')
-  if (i > 0 && i < value.length - 1) {
-    const providerId = value.slice(0, i).trim()
-    const model = value.slice(i + 1).trim()
-    if (providerId && model) {
-      if (s.settings.activeProviderId !== providerId) {
-        await s.setActiveProvider(providerId)
-      }
-      await s.setAgentDefaultModel(agentId, { providerId, model })
-      return
-    }
-  }
-  await s.setAgentDefaultModel(agentId, {
+  const parsed = splitProviderModelValue(value) ?? {
     providerId: s.settings.activeProviderId,
     model: value.trim()
+  }
+  const selection = modelSelection(parsed.providerId, parsed.model, s.modelCatalog)
+  if (!selection) {
+    console.warn('[settings] selectAgentModelWithProvider: invalid value', value)
+    return
+  }
+  if (s.settings.activeProviderId !== selection.providerId) {
+    await s.setActiveProvider(selection.providerId)
+  }
+  await s.setAgentDefaultModel(agentId, {
+    providerId: selection.providerId,
+    model: selection.model,
+    ...(selection.modelId ? { modelId: selection.modelId } : {})
   })
   }
 

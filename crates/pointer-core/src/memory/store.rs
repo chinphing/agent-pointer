@@ -679,10 +679,13 @@ mod tests {
     use crate::models::{ChatMessage, Role};
     use crate::test_support::{isolate_app_data_dir, AppDataDirGuard};
 
-    fn isolated_store() -> (AppDataDirGuard, MemoryStore) {
+    /// 隔离 app data，并把这些用例钉在**容器档位**口径上（per-user 记忆树，按用户隔离；
+    /// local 档位按单机单用户共用宿主目录）。档位 guard 必须活到用例结束，随返回值交回。
+    fn isolated_store() -> (AppDataDirGuard, crate::env::TestTierOverride, MemoryStore) {
         let guard = isolate_app_data_dir();
+        let tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let store = MemoryStore::open_default().unwrap();
-        (guard, store)
+        (guard, tier, store)
     }
 
     /// 记忆读写走 `user_env(uid, EnvUse::Background)`：先把该用户的环境登记进用户索引
@@ -712,7 +715,7 @@ mod tests {
 
     #[test]
     fn add_replace_remove_roundtrip() {
-        let (_guard, store) = isolated_store();
+        let (_guard, _tier, store) = isolated_store();
         let uid = "mem-roundtrip";
         register_user_env(uid);
         store.reload_snapshot_for(uid).unwrap();
@@ -754,7 +757,7 @@ mod tests {
 
     #[test]
     fn per_user_memory_dirs_are_isolated() {
-        let (_guard, store) = isolated_store();
+        let (_guard, _tier, store) = isolated_store();
         let (uid_a, uid_b) = ("mem-iso-a", "mem-iso-b");
         register_user_env(uid_a);
         register_user_env(uid_b);
@@ -794,7 +797,7 @@ mod tests {
 
     #[test]
     fn concurrent_users_do_not_share_snapshot_slot() {
-        let (_guard, store) = isolated_store();
+        let (_guard, _tier, store) = isolated_store();
         let (uid_a, uid_b) = ("mem-cc-a", "mem-cc-b");
         register_user_env(uid_a);
         register_user_env(uid_b);
@@ -832,7 +835,7 @@ mod tests {
     /// 记忆按 `EnvUse::Background` 取环境：写与读都落在**环境**给出的数据卷里。
     #[test]
     fn memory_roundtrip_through_background_env() {
-        let (_guard, store) = isolated_store();
+        let (_guard, _tier, store) = isolated_store();
         let uid = "mem-bg-roundtrip";
         register_user_env(uid);
         let env = MemoryStore::env_for(uid).expect("background env");
@@ -867,7 +870,7 @@ mod tests {
     /// 环境回答不了数据卷根时报错，**不回落**宿主目录。
     #[test]
     fn env_without_data_root_fails_closed() {
-        let (_guard, store) = isolated_store();
+        let (_guard, _tier, store) = isolated_store();
         let uid = "mem-fail-closed";
         let slot = store.slot(uid);
         // 整机 `LocalEnv` 的 `data_root` 是空的：它描述的是「整机宿主」，不是用户卷。
@@ -891,7 +894,7 @@ mod tests {
     /// 拿不到用户环境（空用户 id）时明确报错，而不是写进某个宿主目录。
     #[test]
     fn empty_user_id_reports_missing_env() {
-        let (_guard, store) = isolated_store();
+        let (_guard, _tier, store) = isolated_store();
         let err = store.ensure_loaded("").expect_err("空用户 id 必须报错");
         assert!(
             err.to_string().contains("无法确定用户"),

@@ -1644,11 +1644,30 @@ pub fn open_url_in_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// 打开授权页的方式（由桌面壳注入）。
+///
+/// `pointer-core` 不依赖 tauri，所以「怎么打开授权页」只能注入：
+/// - `None`（默认）：[`open_url_in_browser`]，行为与改动前完全一致。
+/// - `Some(f)`：桌面端自己建窗口（Windows 7 上用内嵌 WebView2 窗口——系统
+///   浏览器只有 IE11，授权页打不开、回调也等不到）。
+///
+/// 返回 `Err` 表示这次没能把授权页打开，登录流程按失败处理；是否回退到系统
+/// 浏览器由注入方决定。
+pub type LoginUrlOpener = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+
 pub async fn run_platform_login_flow(
     auth: Arc<PlatformAuthManager>,
 ) -> Result<(PlatformSession, PlatformLoginCredentials)> {
+    run_platform_login_flow_with_opener(auth, None).await
+}
+
+/// 同 [`run_platform_login_flow`]，但授权页的打开方式由调用方注入。
+pub async fn run_platform_login_flow_with_opener(
+    auth: Arc<PlatformAuthManager>,
+    opener: Option<LoginUrlOpener>,
+) -> Result<(PlatformSession, PlatformLoginCredentials)> {
     let cancel = auth.replace_login_cancel_token();
-    let result = run_platform_login_flow_inner(auth.clone(), cancel).await;
+    let result = run_platform_login_flow_inner(auth.clone(), cancel, opener).await;
     auth.clear_login_cancel_token();
     result
 }
@@ -1656,6 +1675,7 @@ pub async fn run_platform_login_flow(
 async fn run_platform_login_flow_inner(
     auth: Arc<PlatformAuthManager>,
     cancel: CancellationToken,
+    opener: Option<LoginUrlOpener>,
 ) -> Result<(PlatformSession, PlatformLoginCredentials)> {
     let (verifier, challenge) = PlatformAuthManager::generate_pkce();
     let state = "pointer-app";
@@ -1670,7 +1690,11 @@ async fn run_platform_login_flow_inner(
     });
 
     let url = PlatformAuthManager::build_authorize_url_for_port(port, &challenge, state);
-    if let Err(e) = open_url_in_browser(&url) {
+    let opened = match &opener {
+        Some(open) => open(&url),
+        None => open_url_in_browser(&url),
+    };
+    if let Err(e) = opened {
         cancel.cancel();
         let _ = callback_task.await;
         return Err(e);

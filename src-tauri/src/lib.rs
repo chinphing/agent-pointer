@@ -11,6 +11,7 @@ mod macos_permission_commands;
 mod macos_traffic_lights;
 mod perf_commands;
 mod platform_commands;
+mod login_window;
 mod popup_windows;
 mod task_complete_sound;
 mod updater_commands;

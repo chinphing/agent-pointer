@@ -1,9 +1,11 @@
 use pointer_core::chat_service::AppState;
-use pointer_core::platform_auth::{run_platform_login_flow, PlatformSessionView};
+use pointer_core::platform_auth::{
+    open_url_in_browser, run_platform_login_flow_with_opener, LoginUrlOpener, PlatformSessionView,
+};
 use pointer_core::platform_config::apply_login_media_oss;
 use pointer_core::token_usage_store;
-use std::sync::Arc;
-use tauri::State;
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, State};
 
 #[tauri::command]
 pub fn get_platform_session(state: State<'_, Arc<AppState>>) -> PlatformSessionView {
@@ -23,13 +25,51 @@ pub fn get_auth_mode() -> String {
 
 #[tauri::command]
 pub async fn open_platform_login(
+    app_handle: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<PlatformSessionView, String> {
     let auth = state.platform_auth.clone();
     let app = state.inner().clone();
-    let (_session, creds) = run_platform_login_flow(auth)
-        .await
-        .map_err(|e| e.to_string())?;
+
+    // Windows 7 上系统浏览器只有 IE11：授权页打不开、回调也等不到，改用内嵌
+    // WebView2 窗口。其他平台（含 Win8+）注入 `None`，仍走系统默认浏览器。
+    let login_window: Arc<Mutex<Option<crate::login_window::LoginWindow>>> =
+        Arc::new(Mutex::new(None));
+    let opener: Option<LoginUrlOpener> = if pointer_core::os_version::is_windows_7() {
+        let slot = login_window.clone();
+        let window_app = app_handle.clone();
+        let window_auth = auth.clone();
+        Some(Arc::new(move |url: &str| {
+            let close_auth = window_auth.clone();
+            match crate::login_window::open(&window_app, url, move || {
+                close_auth.cancel_pending_login()
+            }) {
+                Ok(window) => {
+                    *slot.lock().unwrap() = Some(window);
+                    Ok(())
+                }
+                Err(err) => {
+                    // 内嵌窗口建不起来（WebView2 运行时缺失等）→ 退回系统浏览器；
+                    // 两条路都失败才把错误抛给前端，不静默。
+                    log::warn!(
+                        "platform_auth: embedded login window unavailable ({err}); \
+                         falling back to system browser"
+                    );
+                    open_url_in_browser(url)
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let result = run_platform_login_flow_with_opener(auth, opener).await;
+    // 成功、失败、取消都关窗；用户自己关过窗时这里已经拿到一个已关闭的句柄。
+    if let Some(window) = login_window.lock().unwrap().take() {
+        window.close();
+    }
+
+    let (_session, creds) = result.map_err(|e| e.to_string())?;
     app.apply_login_credentials(&creds);
     // 登录预热用户执行环境（**不阻塞登录**）：桌面端是 local 档位，这里建的是该用户
     // 的 home / data 树；服务端容器档位由 server 的登录出口预热沙箱容器。

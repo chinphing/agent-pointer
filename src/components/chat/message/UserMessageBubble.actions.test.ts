@@ -286,7 +286,10 @@ describe('UserMessageBubble attachment actions', () => {
     )
     await flush()
     const row = fileHost.querySelector('.attachment-compact-row') as HTMLElement
-    expect(row.className).toContain('min-w-[240px]')
+    // 文件胶囊固定 240 宽，同一条消息里的右边缘才对齐。
+    const rowTokens = row.className.split(/\s+/)
+    expect(rowTokens).toContain('w-[240px]')
+    expect(rowTokens).not.toContain('min-w-[240px]')
     expect(row.className).toContain('min-h-[38px]')
     const fileRoot = row.querySelector('.attachment-actions-root') as HTMLElement
     expect(fileRoot.dataset.variant).toBe('inline')
@@ -297,6 +300,19 @@ describe('UserMessageBubble attachment actions', () => {
       '复制文件路径',
       '显示文件位置'
     ])
+  })
+
+  it('keeps the audio row on its own width instead of the fixed file width', async () => {
+    const audioHost = mountUserBubble(
+      userMessage([mediaAttachment({ kind: 'audio', fileName: 'c.m4a', mimeType: 'audio/mp4' })])
+    )
+    await flush()
+
+    const row = audioHost.querySelector('.attachment-compact-row') as HTMLElement
+    const rowTokens = row.className.split(/\s+/)
+    // 播放器 220–280 自己撑开，固定 240 会把播放器挤掉。
+    expect(rowTokens).toContain('min-w-[240px]')
+    expect(rowTokens).not.toContain('w-[240px]')
   })
 })
 

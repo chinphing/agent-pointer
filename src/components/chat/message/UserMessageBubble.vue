@@ -111,6 +111,15 @@ function layoutOf(att: RenderableAttachment): AttachmentLayout {
   if (att.kind === 'video') return 'video'
   return 'compact'
 }
+
+/**
+ * 文件胶囊 / 网页端下载胶囊固定 240px：同一条消息里的胶囊右边缘才对得齐，
+ * 长文件名在胶囊内部省略而不是把整行撑宽。
+ * 音频行按播放器（220–280）自己撑开，保留 min-w 不参与对齐。
+ */
+function compactRowWidthClass(att: RenderableAttachment): string {
+  return !showsWebDownloadOnly(att) && att.kind === 'audio' ? 'min-w-[240px]' : 'w-[240px]'
+}
 </script>
 
 <template>
@@ -152,10 +161,11 @@ function layoutOf(att: RenderableAttachment): AttachmentLayout {
               </div>
               <ChatAttachmentActions :att="att" :actions="actionsFor(att)" />
             </template>
-            <!-- 紧凑行（下载胶囊 / 音频 / 文件胶囊）：内容 + 右侧行内动作，统一 240×38。 -->
+            <!-- 紧凑行（下载胶囊 / 音频 / 文件胶囊）：内容 + 右侧行内动作，文件类固定 240×38。 -->
             <div
               v-else
-              class="attachment-compact-row flex items-center gap-2 min-w-[240px] min-h-[38px]"
+              class="attachment-compact-row flex items-center gap-2 min-h-[38px]"
+              :class="compactRowWidthClass(att)"
             >
               <button
                 v-if="showsWebDownloadOnly(att)"
@@ -165,7 +175,7 @@ function layoutOf(att: RenderableAttachment): AttachmentLayout {
                 @click="onDownloadAttachment(att)"
               >
                 <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
-                <span class="truncate max-w-[200px]">{{ att.fileName }}</span>
+                <span class="truncate">{{ att.fileName }}</span>
                 <Download class="h-3.5 w-3.5 shrink-0 text-muted" />
                 <span class="shrink-0 text-muted">{{ t('chat.s_f26ef9') }}</span>
               </button>
@@ -191,14 +201,14 @@ function layoutOf(att: RenderableAttachment): AttachmentLayout {
                 @click="onOpenAttachment(att)"
               >
                 <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
-                <span class="truncate max-w-[240px]">{{ att.fileName }}</span>
+                <span class="truncate">{{ att.fileName }}</span>
               </button>
               <div
                 v-else
                 class="inline-flex flex-1 min-w-0 items-center gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs text-foreground"
               >
                 <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
-                <span class="truncate max-w-[240px]" :title="att.fileName">{{ att.fileName }}</span>
+                <span class="truncate" :title="att.fileName">{{ att.fileName }}</span>
               </div>
               <ChatAttachmentActions
                 :att="att"

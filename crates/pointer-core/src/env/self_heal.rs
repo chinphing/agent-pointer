@@ -321,6 +321,51 @@ fn mentions_http_status(lowercased: &str) -> bool {
     })
 }
 
+/// 「环境不可用且恢复失败」时追加给模型的指引。
+///
+/// 只出现在这一条路径上：连接级失败 → 探测判死 → 没有恢复回调 / 重建失败，
+/// 而且这次调用也没被重放救回来。此时再跑一遍同一条命令只会重走二十几秒的
+/// 探测阶梯、拿到同一个错误——必须明确告诉模型停手，改为告知用户。
+///
+/// 放在**错误文本里**而不是工具层：工具层有十几处 `format!("ERROR: {err}")`，
+/// 逐个判断迟早漏；让文本从错误本身带出来，一处覆盖全部。
+pub(crate) const ENV_UNAVAILABLE_HINT: &str =
+    "[environment unavailable] 已尝试自动恢复但失败。不要重试同一命令；请告知用户运行环境暂不可用。";
+
+/// 「环境不可用且恢复失败」的错误包装：**原文在最前**，后面追加一句指引。
+///
+/// 为什么不直接 `anyhow!("{err}\n{hint}")`：原文的 source 链要留着（`{err:#}`
+/// 里的 `Caused by` 是排查依据），而工具层打印的是 `{err}`（Display）——
+/// 指引只有写进 Display，才会出现在模型看到的那一行里。
+#[derive(Debug)]
+struct EnvUnavailable {
+    original: anyhow::Error,
+}
+
+impl std::fmt::Display for EnvUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}\n\n{ENV_UNAVAILABLE_HINT}", self.original)
+    }
+}
+
+impl std::error::Error for EnvUnavailable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        // 原文的 message 已经印在 Display 里，这里只往上挂它自己的 cause，
+        // 否则 `{err:#}` 会把同一段话印两遍。
+        self.original.source()
+    }
+}
+
+/// 给错误补上「环境不可用，别重试」的指引（原文保持在前）。
+///
+/// 幂等：已经带指引的错误原样返回，嵌套调用不会叠加两遍。
+fn mark_env_unavailable(err: anyhow::Error) -> anyhow::Error {
+    if format!("{err}").contains(ENV_UNAVAILABLE_HINT) {
+        return err;
+    }
+    anyhow::Error::new(EnvUnavailable { original: err })
+}
+
 /// 恢复回调：envd 判死时剔缓存 + 重建，把**新环境**交给数据面重试。
 ///
 /// `session_env` 在构造环境时注入（会话 / 缓存 id 在那里才有）；数据面自己不
@@ -373,6 +418,11 @@ fn with_retry_attempt<T>(f: impl FnOnce() -> T) -> T {
 /// 无感；没重放（`retryable: false`）或重放仍失败 → 用户这次操作确实失败了，
 /// 得知道环境被重置过。
 ///
+/// **恢复失败时错误文本会追加一句指引**（[`ENV_UNAVAILABLE_HINT`]）：原文在最前，
+/// 后面写「不要重试同一命令；请告知用户运行环境暂不可用」。只有「连接级失败 +
+/// 恢复没成功（没有恢复回调 / 重建失败）」才追加——重放成功、环境还活着、
+/// 非连接级失败都不加，用户与模型看到的文案保持原样。
+///
 /// `first` 是原数据面（不是外壳），`op` 对任意 [`Environment`] 跑同一次请求：
 /// 同一环境时它落到原数据面，重建后它落到新环境。`probe` 只在已经失败时才调用。
 pub(crate) fn with_self_heal<T>(
@@ -406,14 +456,15 @@ pub(crate) fn with_self_heal<T>(
     } else {
         let Some(recover) = recover else {
             log::warn!("sandbox self-heal: no recovery hook, surfacing original error err={err:#}");
-            return Err(err);
+            // 没人能重建：环境不可用且无法自愈，别再让模型重跑一遍探测阶梯。
+            return Err(mark_env_unavailable(err));
         };
         match recover() {
             Some(env) => Some(env),
             None => {
                 log::warn!("sandbox self-heal: rebuild failed, surfacing original error err={err:#}");
                 super::session_env::surface_pending_rebuilds();
-                return Err(err);
+                return Err(mark_env_unavailable(err));
             }
         }
     };
@@ -1037,6 +1088,160 @@ mod tests {
             hits.load(Ordering::SeqCst),
             1,
             "只发了一次请求：没有探测、没有重试"
+        );
+    }
+
+    /// 16. 连接级失败 + **没有恢复回调** → 错误文本追加「环境不可用」指引，
+    /// 且原文仍排在最前面（它才是排查依据）。
+    #[test]
+    fn unrecovered_connection_failure_without_recovery_hook_is_marked() {
+        let env = fake_env(&closed_port_url());
+        let original = "envd exec request failed: error sending request for url \
+                        (http://127.0.0.1:33167/process.Process/Start): \
+                        error trying to connect: tcp connect error: Connection refused";
+
+        let result: Result<&str> = with_self_heal(true, &env, || false, None, |_env| {
+            Err(anyhow::anyhow!("{original}"))
+        });
+        let text = format!("{}", result.unwrap_err());
+
+        assert!(
+            text.starts_with(original),
+            "原文必须原样排在最前：{text}"
+        );
+        assert!(
+            text.contains(ENV_UNAVAILABLE_HINT),
+            "恢复失败必须告诉模型别再重试：{text}"
+        );
+        assert_eq!(
+            text.matches("[environment unavailable]").count(),
+            1,
+            "指引只出现一次：{text}"
+        );
+    }
+
+    /// 17. 连接级失败 + 重建失败（recovery 返回 None）→ 同样追加指引。
+    #[test]
+    fn unrecovered_connection_failure_when_rebuild_fails_is_marked() {
+        let env = fake_env(&closed_port_url());
+        let attempts = Cell::new(0u32);
+        let recovery: RecoveryFn = Arc::new(|| None);
+
+        let result: Result<&str> = with_self_heal(
+            true,
+            &env,
+            || false,
+            Some(&recovery),
+            |_env| {
+                attempts.set(attempts.get() + 1);
+                Err(anyhow::anyhow!(
+                    "envd exec request failed: connection refused"
+                ))
+            },
+        );
+        let text = format!("{}", result.unwrap_err());
+
+        assert_eq!(attempts.get(), 1, "重建失败后没有环境可以重放");
+        assert!(text.starts_with("envd exec request failed: connection refused"));
+        assert!(text.contains(ENV_UNAVAILABLE_HINT), "{text}");
+    }
+
+    /// 18. `retryable = false` + 恢复失败 → 不重放，但**要**追加指引
+    /// （这次点击确实失败了，而且环境换不掉）。
+    #[test]
+    fn opt_out_with_failed_recovery_is_marked() {
+        let env = fake_env(&closed_port_url());
+        let attempts = Cell::new(0u32);
+        let recovery: RecoveryFn = Arc::new(|| None);
+
+        let result: Result<&str> = with_self_heal(
+            false,
+            &env,
+            || false,
+            Some(&recovery),
+            |_env| {
+                attempts.set(attempts.get() + 1);
+                Err(anyhow::anyhow!(
+                    "envd exec request failed: connection refused"
+                ))
+            },
+        );
+        let text = format!("{}", result.unwrap_err());
+
+        assert_eq!(attempts.get(), 1, "opt-out 不重放");
+        assert!(text.contains(ENV_UNAVAILABLE_HINT), "{text}");
+    }
+
+    /// 19. 不该带指引的路径：非连接级失败、重放成功、恢复成功后重放失败。
+    #[test]
+    fn hint_only_attached_when_recovery_failed() {
+        let env = fake_env(&closed_port_url());
+
+        // 非连接级失败 → 原文原样。
+        let result: Result<&str> = with_self_heal(true, &env, || true, None, |_env| {
+            Err(anyhow::anyhow!("spawn: empty argv"))
+        });
+        let text = format!("{}", result.unwrap_err());
+        assert_eq!(text, "spawn: empty argv", "非连接级失败不许改文案");
+
+        // 重放成功 → Ok，用户无感。
+        let calls = Cell::new(0u32);
+        let result: Result<&str> = with_self_heal(true, &env, || true, None, |_env| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err(anyhow::anyhow!("envd exec request failed: connection refused"))
+            } else {
+                Ok("ok")
+            }
+        });
+        assert_eq!(result.unwrap(), "ok");
+
+        // 恢复成功（重建出环境）但重放仍失败 → 环境是换过的，不是「不可用」。
+        let healed: Arc<dyn Environment> = Arc::new(fake_env(&closed_port_url()));
+        let recovery: RecoveryFn = Arc::new(move || Some(healed.clone()));
+        let result: Result<&str> =
+            with_self_heal(true, &env, || false, Some(&recovery), |_env| {
+                Err(anyhow::anyhow!("envd exec request failed: connection refused"))
+            });
+        let text = format!("{}", result.unwrap_err());
+        assert!(
+            !text.contains(ENV_UNAVAILABLE_HINT),
+            "重建成功过就不该说「恢复失败」：{text}"
+        );
+    }
+
+    /// 20. 指引是幂等的：已经带指引的错误不会被再叠一遍。
+    #[test]
+    fn env_unavailable_hint_is_idempotent() {
+        let once = mark_env_unavailable(anyhow::anyhow!("boom"));
+        let twice = mark_env_unavailable(once);
+        let text = format!("{twice}");
+        assert!(text.starts_with("boom"));
+        assert_eq!(text.matches("[environment unavailable]").count(), 1, "{text}");
+    }
+
+    /// 21. 数据面出口端到端：envd 死掉且没人能重建 → 工具层拿到的就是带指引的文本。
+    #[test]
+    fn data_plane_exec_reports_env_unavailable_when_unrecoverable() {
+        let dead = fake_env(&closed_port_url());
+
+        let err = dead
+            .exec(
+                &["git".to_string(), "status".to_string()],
+                crate::env::ExecOptions::new(),
+            )
+            .expect_err("envd 死了且没有 recovery 回调，只能报错");
+        let text = format!("ERROR: {err}");
+
+        assert!(text.contains("[environment unavailable]"), "{text}");
+        assert!(
+            text.contains("envd exec request failed"),
+            "原文必须保留在指引之前：{text}"
+        );
+        assert!(
+            text.find("envd exec request failed")
+                < text.find("[environment unavailable]"),
+            "原文必须排在指引前面：{text}"
         );
     }
 

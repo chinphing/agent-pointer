@@ -31,11 +31,13 @@ pub async fn open_platform_login(
     let auth = state.platform_auth.clone();
     let app = state.inner().clone();
 
-    // Windows 7 上系统浏览器只有 IE11：授权页打不开、回调也等不到，改用内嵌
-    // WebView2 窗口。其他平台（含 Win8+）注入 `None`，仍走系统默认浏览器。
+    // Windows 上系统浏览器可能只有 IE11（Win7），也可能一个都没关联：授权页打不开、
+    // 回调也等不到，固定改用内嵌 WebView2 窗口（不按运行时版本号判定——Win10 上
+    // 内嵌窗口与主界面同一引擎，行为一致）。macOS / Linux 注入 `None`，仍走系统
+    // 默认浏览器，行为一行不变。
     let login_window: Arc<Mutex<Option<crate::login_window::LoginWindow>>> =
         Arc::new(Mutex::new(None));
-    let opener: Option<LoginUrlOpener> = if pointer_core::os_version::is_windows_7() {
+    let opener: Option<LoginUrlOpener> = if cfg!(target_os = "windows") {
         let slot = login_window.clone();
         let window_app = app_handle.clone();
         let window_auth = auth.clone();

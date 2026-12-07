@@ -95,7 +95,6 @@ pub mod media_generation;
 pub mod mode_llm;
 pub mod models;
 pub mod observability;
-pub mod os_version;
 pub mod platform_config;
 pub mod plugins;
 pub mod provider;

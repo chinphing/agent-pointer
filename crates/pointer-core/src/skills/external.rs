@@ -290,15 +290,21 @@ pub fn apply_skill_dir_env(env: &mut HashMap<String, String>, io: &dyn crate::en
 /// Point Python bytecode away from read-only skill overlays (`system` / `org`).
 ///
 /// Without this, CPython tries to write `__pycache__` next to `.py` on :ro mounts
-/// and silently skips the cache. Bound sessions use `{home}/.cache/pycache`.
+/// and silently skips the cache. Every tier uses `{home}/.cache/pycache`:
+/// bound sessions resolve `{home}` to the user tree (or container `/home/pointer`),
+/// the desktop passthrough environment to the real home directory. The desktop
+/// case matters because `local` has no read-only mounts left — without the
+/// variable, scripts run from the shared skill tree drop `__pycache__` there.
 pub fn apply_python_cache_env(
     env: &mut HashMap<String, String>,
     session: &dyn crate::env::Environment,
 ) {
-    if session.path_map().is_host_passthrough() {
+    let home = session.home_root();
+    if home.as_os_str().is_empty() {
+        // 没有家目录就无从推断缓存位置：宁可不设，也不生成相对路径。
         return;
     }
-    let prefix = session.home_root().join(".cache").join("pycache");
+    let prefix = home.join(".cache").join("pycache");
     if let Err(err) = session.create_dir_all(&prefix) {
         // 不回落宿主：容器档位下 `prefix` 是 guest 路径，宿主上建出来的是无关目录。
         log::debug!(
@@ -1331,6 +1337,7 @@ mod tests {
     // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
     use super::*;
+    use crate::env::Environment;
     use std::fs;
     use std::path::Path;
 
@@ -1893,5 +1900,67 @@ mod tests {
             !json.contains("systemPrompt"),
             "empty systemPrompt should be omitted from JSON: {json}"
         );
+    }
+
+    // ── PYTHONPYCACHEPREFIX：桌面恒等映射与会话环境都写 `{home}/.cache/pycache` ──
+
+    /// 桌面档位（整机恒等映射）也必须把字节码引到 `{home}/.cache/pycache`。
+    ///
+    /// `local` 去沙箱后技能树没有只读约束：不设这个变量，脚本会在共享技能目录里
+    /// 落 `__pycache__`。夹具用 `with_roots` 把 home 指到临时目录，不碰真实家目录。
+    #[test]
+    fn python_cache_env_set_for_desktop_passthrough_env() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let env = crate::env::LocalEnv::with_roots(
+            &workspace,
+            home.join(".pointer").join("skills"),
+            &home,
+        );
+        assert!(
+            env.path_map().is_host_passthrough(),
+            "夹具必须是整机恒等映射"
+        );
+
+        let mut child_env = HashMap::new();
+        apply_python_cache_env(&mut child_env, &env);
+
+        let expected = home.join(".cache").join("pycache");
+        let expected_str = expected.to_string_lossy().into_owned();
+        assert_eq!(
+            child_env.get("PYTHONPYCACHEPREFIX"),
+            Some(&expected_str),
+            "桌面档位也要设 PYTHONPYCACHEPREFIX"
+        );
+        assert!(expected.is_dir(), "缓存目录必须被建出来");
+    }
+
+    /// 会话侧（`LocalEnv::for_user`）保持原样：同一个 `{home}/.cache/pycache`。
+    #[test]
+    fn python_cache_env_set_for_user_session_env() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let workspace = data.join("workspaces").join("default");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let env = crate::env::LocalEnv::for_user(&home, &data, &workspace);
+        assert!(
+            !env.path_map().is_host_passthrough(),
+            "会话环境不是整机视图"
+        );
+
+        let mut child_env = HashMap::new();
+        apply_python_cache_env(&mut child_env, &env);
+
+        // `for_user` 会规范化 home（macOS `/var` → `/private/var`），按环境给的根算期望值。
+        let expected = env.home_root().join(".cache").join("pycache");
+        let expected_str = expected.to_string_lossy().into_owned();
+        assert_eq!(child_env.get("PYTHONPYCACHEPREFIX"), Some(&expected_str));
+        assert!(expected.is_dir(), "会话侧缓存目录必须被建出来");
     }
 }

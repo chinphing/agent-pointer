@@ -7,7 +7,7 @@
 #   · This workflow produces exactly one thing: the `.deb` + `.zip` for
 #     `pointer-server`, community flavour, no signing, no release publishing.
 #
-# Triggered automatically on `feat/chrome63-compat` (the old-browser branch),
+# Triggered automatically on `feat/chrome63-win7-compat` (the old-browser branch),
 # and manually from any branch via "Run workflow".
 #
 # Artifacts land under the run's **Artifacts** section — no tag, no Release,
@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - feat/chrome63-compat
+      - feat/chrome63-win7-compat
 
 permissions:
   contents: read

@@ -791,8 +791,8 @@ onMounted(() => {
       </div>
 
       <!-- Create form -->
-      <div v-if="showForm" class="mt-4 max-w-[680px] rounded-lg border border-accent/30 bg-accent/5 p-4 space-y-3">
-        <div class="grid grid-cols-1 sm:grid-cols-[minmax(0,240px)_minmax(0,200px)_auto] gap-3">
+      <div v-if="showForm" class="mt-4 rounded-lg border border-accent/30 bg-accent/5 p-4 space-y-3">
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <label class="block">
             <span class="text-[11px] text-muted">{{ t('settings.automation.name') }}</span>
             <input v-model="form.label" class="input-base mt-1" :placeholder="t('settings.automation.namePlaceholder')" />
@@ -810,13 +810,11 @@ onMounted(() => {
             </select>
           </label>
         </div>
-        <label class="block max-w-[640px]">
+        <label class="block">
           <span class="text-[11px] text-muted">{{ t('settings.automation.prompt') }}</span>
           <textarea v-model="form.promptText" rows="3" class="input-base mt-1 resize-y" :placeholder="t('settings.automation.promptPlaceholder')" />
         </label>
-        <div class="max-w-[360px]">
-          <CronSchedulePicker v-model="form.cronExpr" />
-        </div>
+        <CronSchedulePicker v-model="form.cronExpr" />
         <div class="space-y-2">
           <label class="flex items-center gap-2 text-[12px] text-foreground cursor-pointer">
             <input v-model="form.pushIm" type="checkbox" class="rounded border-border" />

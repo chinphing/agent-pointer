@@ -219,14 +219,16 @@ fn model_templates(models: &[&Resource], names: &[String]) -> Vec<PlatformProvid
     names
         .iter()
         .map(|name| {
-            let payload = models
-                .iter()
-                .find(|m| &m.slug == name)
+            let resource = models.iter().find(|m| &m.slug == name);
+            let payload = resource
                 .map(|m| parse_payload(&m.payload_json))
                 .unwrap_or(serde_json::Value::Null);
             let mut tpl: PlatformProviderModel =
                 serde_json::from_value(payload).unwrap_or_default();
             tpl.name = name.clone();
+            // 模型 id 就是资源自身的 id（32 位 hex）：客户端只按 id 查能力，
+            // 这里不填，客户端就只能自己派生一个，平台侧配置的 id 白配。
+            tpl.model_id = resource.map(|m| m.id.clone());
             tpl
         })
         .collect()
@@ -387,6 +389,38 @@ mod tests {
         assert_eq!(model.supports_vision, Some(true));
         assert_eq!(model.context_budget_tokens, Some(131072));
         assert_eq!(model.thinking_intensity.as_deref(), Some("high"));
+    }
+
+    /// 模型 id 必须跟着下发：客户端只按 id 查能力，平台不填它，客户端就只能
+    /// 自己派生一个，平台侧配置的 id 等于白配。
+    #[tokio::test]
+    async fn model_id_is_distributed() {
+        let (store, uid, _guard) = setup().await;
+        let (pid, ids) = add_provider(&store, "bailian", "sk-test", &["qwen-vl"]).await;
+        grants::replace_grants(&store, &pid, &[Principal::All])
+            .await
+            .expect("grant provider");
+
+        let creds = build_for_user(&store, DEFAULT_TENANT, &uid)
+            .await
+            .expect("build");
+        let tpl = creds
+            .platform_providers
+            .iter()
+            .find(|p| p.id == "bailian")
+            .expect("provider");
+        let model = tpl.models.iter().find(|m| m.name == "qwen-vl").expect("model");
+        assert_eq!(
+            model.model_id.as_deref(),
+            Some(ids[0].as_str()),
+            "下发的是模型资源自己的 id"
+        );
+        let id = model.model_id.as_deref().expect("modelId");
+        assert_eq!(id.len(), 32, "32 位 hex，与 random_id 同规则");
+        assert!(
+            id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "必须是小写 hex：{id}"
+        );
     }
 
     #[tokio::test]

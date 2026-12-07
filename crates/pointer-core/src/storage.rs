@@ -1523,6 +1523,9 @@ fn stored_model_overrides_to_runtime(v: &StoredModelOverrides) -> ModelRuntimeOv
         supports_audio: None,
         can_generate_image: None,
         can_generate_video: None,
+        // 用户层持久化不存 modelId：平台模型 id 由平台目录下发，
+        // 每次登录/启动按缓存重建，写进用户 settings 只会变成第二份真相。
+        model_id: None,
         extra_body: leftover_extra_body(v.extra_body.as_ref()),
     }
 }

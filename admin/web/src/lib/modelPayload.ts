@@ -134,11 +134,40 @@ export function buildModelPayload(state: {
 /** 服务商级默认参数（模型没单独配时用它）。能力不在此列——能力只有模型级。 */
 export const PROVIDER_DEFAULT_LIMIT_KEYS = LIMIT_KEYS
 export const PROVIDER_DEFAULT_THINKING_KEYS = THINKING_KEYS
-
 export function buildProviderDefaults(state: {
   limits: Record<string, string>
   thinking: Record<string, string>
 }): Record<string, unknown> {
   const out = buildModelPayload({ caps: {}, limits: state.limits, thinking: state.thinking })
+  return out
+}
+
+/**
+ * 模板 / 历史数据里声明的能力 → 表单三态。
+ *
+ * 没声明就是 `false`：能力没有「跟随服务商」这一档，新建时必须落成具体布尔值。
+ */
+export function capabilityDefaults(entry: unknown): Record<string, string> {
+  const p = (entry || {}) as Record<string, unknown>
+  const caps: Record<string, string> = {}
+  for (const k of CAP_KEYS) caps[k] = p[k] === true ? 'true' : 'false'
+  return caps
+}
+
+/**
+ * 新建模型的载荷：能力四项一律写成具体布尔值。
+ *
+ * 后端 `validate_model_capabilities` 会拒绝缺字段的模型，客户端读能力也只查表
+ * 不猜——所以「没选」必须落成 `false`，而不是「不下发」。
+ */
+export function buildCompleteModelPayload(state: {
+  caps: Record<string, string>
+  limits: Record<string, string>
+  thinking: Record<string, string>
+}): Record<string, unknown> {
+  const out = buildModelPayload(state)
+  for (const k of CAP_KEYS) {
+    if (typeof out[k] !== 'boolean') out[k] = state.caps[k] === 'true'
+  }
   return out
 }

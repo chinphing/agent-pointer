@@ -92,6 +92,17 @@ pub struct ModelRuntimeOverrides {
     /// Hermes-style free-form chat/completions fields (merged into request root on wire).
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "extraBody")]
     pub extra_body: Option<Value>,
+    /// 平台下发的模型 id（32 位小写 hex，与 `admin` 的 `Resource.id` 同规则）。
+    ///
+    /// 显式值优先；缺失时客户端按 `sha256(providerId + "\0" + model)` 派生。
+    /// 运行时只按 id 查表，不再按「名字 + 服务商猜测」。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "modelId",
+        alias = "model_id"
+    )]
+    pub model_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -548,23 +559,217 @@ pub fn ensure_provider_generation_defaults(settings: &mut ModelSettings) {
 /// Capability flags are catalog / user settings only. Do not infer from URL or model name.
 pub fn ensure_provider_model_capability_defaults(_settings: &mut ModelSettings) {}
 
+/// 平台模型 id 的长度：16 字节随机数 → 32 位小写 hex（与 `admin` 的 `random_id()` 同规则）。
+pub const MODEL_ID_HEX_LEN: usize = 32;
+
+/// 归一化平台下发的模型 id：只认 32 位 hex，统一转小写。
+///
+/// 形态不对的 id 一律当作「没下发」——客户端宁可退回派生 id，也不能拿一个
+/// 拼错的键去查表（查不到就是能力全丢）。
+pub fn normalize_model_id(raw: &str) -> Option<String> {
+    let id = raw.trim().to_ascii_lowercase();
+    if id.len() == MODEL_ID_HEX_LEN && id.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// 老数据没有显式 `modelId` 时的派生 id：
+/// `sha256(provider_id + "\0" + model_name)` 的前 32 位小写 hex。
+///
+/// 必须带上 `provider_id`：同名模型挂在不同服务商下要拿到不同 id，
+/// 否则一个服务商的能力会遮蔽另一个。
+pub fn derived_model_id(provider_id: &str, model_name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(provider_id.trim().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(model_name.trim().as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(MODEL_ID_HEX_LEN);
+    for byte in digest.iter().take(MODEL_ID_HEX_LEN / 2) {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// 模型能力四项：新建时固化，读取端只查表。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModelCapabilities {
+    pub supports_vision: bool,
+    pub supports_audio: bool,
+    pub can_generate_image: bool,
+    pub can_generate_video: bool,
+}
+
+impl ModelCapabilities {
+    fn from_overrides(over: &ModelRuntimeOverrides) -> Self {
+        Self {
+            supports_vision: over.supports_vision.unwrap_or(false),
+            supports_audio: over.supports_audio.unwrap_or(false),
+            can_generate_image: over.can_generate_image.unwrap_or(false),
+            can_generate_video: over.can_generate_video.unwrap_or(false),
+        }
+    }
+}
+
+/// 模型索引里的一条记录：`model_id` 是唯一键。
+#[derive(Debug, Clone)]
+pub struct ModelRecord {
+    pub model_id: String,
+    pub name: String,
+    pub provider_id: String,
+    pub capabilities: ModelCapabilities,
+    pub params: ModelRuntimeOverrides,
+}
+
+/// `model_id → ModelRecord` 查找表。
+///
+/// 显式 `modelId` 优先、缺失用派生 id；同名模型挂在不同服务商下是两条独立记录。
+#[derive(Debug, Clone, Default)]
+pub struct ModelIndex {
+    by_id: HashMap<String, ModelRecord>,
+}
+
+impl ModelIndex {
+    pub fn from_settings(settings: &ModelSettings) -> Self {
+        let mut by_id: HashMap<String, ModelRecord> = HashMap::new();
+        for provider in &settings.providers {
+            let provider_id = provider.id.trim();
+            if provider_id.is_empty() {
+                continue;
+            }
+            // 模型清单 ∪ 只出现在 modelConfigs 里的模型：两个来源都算「登记过」。
+            let mut names: Vec<&str> = provider.models.iter().map(String::as_str).collect();
+            names.extend(provider.model_configs.keys().map(String::as_str));
+            names.sort_unstable();
+            names.dedup();
+            for name in names {
+                let name = name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let params = provider.model_configs.get(name).cloned().unwrap_or_default();
+                let model_id =
+                    explicit_model_id(&params).unwrap_or_else(|| derived_model_id(provider_id, name));
+                let record = ModelRecord {
+                    model_id: model_id.clone(),
+                    name: name.to_string(),
+                    provider_id: provider_id.to_string(),
+                    capabilities: ModelCapabilities::from_overrides(&params),
+                    params,
+                };
+                if let Some(prev) = by_id.insert(model_id.clone(), record) {
+                    log::warn!(
+                        "model index: duplicate model id {model_id}: {provider_id}/{name} shadows {}/{}",
+                        prev.provider_id,
+                        prev.name
+                    );
+                }
+            }
+        }
+        Self { by_id }
+    }
+
+    pub fn get(&self, model_id: &str) -> Option<&ModelRecord> {
+        self.by_id.get(model_id.trim())
+    }
+
+    /// 按 `(provider, model name)` 解析：显式 id 优先、派生兜底，再查表。
+    pub fn resolve(
+        &self,
+        settings: &ModelSettings,
+        provider_id: &str,
+        model_name: &str,
+    ) -> Option<&ModelRecord> {
+        let model_id = model_id_for(settings, provider_id, model_name)?;
+        self.get(&model_id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+}
+
+fn explicit_model_id(params: &ModelRuntimeOverrides) -> Option<String> {
+    params.model_id.as_deref().and_then(normalize_model_id)
+}
+
+/// `(provider, model name)` → 全局模型 id：显式 `modelId` 优先，缺失用派生 id。
+///
+/// 只算 id，不判断模型是否登记过——是否已知由 [`ModelIndex`] 回答。
+pub fn model_id_for(
+    settings: &ModelSettings,
+    provider_id: &str,
+    model_name: &str,
+) -> Option<String> {
+    let name = model_name.trim();
+    let provider_id = provider_id.trim();
+    if name.is_empty() || provider_id.is_empty() {
+        return None;
+    }
+    let explicit = settings
+        .providers
+        .iter()
+        .find(|p| p.id == provider_id)
+        .and_then(|p| p.model_configs.get(name))
+        .and_then(explicit_model_id);
+    Some(explicit.unwrap_or_else(|| derived_model_id(provider_id, name)))
+}
+
+/// 当前生效模型的全局 id（`active_provider_id` + `settings.model`）。
+pub fn active_model_id(settings: &ModelSettings) -> Option<String> {
+    model_id_for(settings, &settings.active_provider_id, &settings.model)
+}
+
+/// 查不到的模型只告警一次：这是数据错误，不是默认值。
+fn warn_unknown_model_once(provider_id: &str, model: &str, model_id: &str) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let key = format!("{}\u{0}{}", provider_id.trim(), model.trim());
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = match seen.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.insert(key) {
+        log::warn!(
+            "model index: unknown model provider={} model={} model_id={model_id}; capabilities treated as unsupported",
+            provider_id.trim(),
+            model.trim()
+        );
+    }
+}
+
+/// 能力三项（视觉 / 图像生成 / 视频生成）：**只按 id 查表**。
+///
+/// 查不到就是不支持：不回落 `providers.first()`，也不按名字启发——回落到第一个
+/// 服务商会让「B 服务商下的同名模型」误用 A 服务商的能力。
 pub fn model_capability_flags(
     settings: &ModelSettings,
     provider_id: &str,
     model: &str,
 ) -> (bool, bool, bool) {
-    let mid = model.trim();
-    let over = settings
-        .providers
-        .iter()
-        .find(|p| p.id == provider_id)
-        .or_else(|| settings.providers.first())
-        .and_then(|p| p.model_configs.get(mid));
-    (
-        over.and_then(|o| o.supports_vision).unwrap_or(false),
-        over.and_then(|o| o.can_generate_image).unwrap_or(false),
-        over.and_then(|o| o.can_generate_video).unwrap_or(false),
-    )
+    let index = ModelIndex::from_settings(settings);
+    match index.resolve(settings, provider_id, model) {
+        Some(record) => (
+            record.capabilities.supports_vision,
+            record.capabilities.can_generate_image,
+            record.capabilities.can_generate_video,
+        ),
+        None => {
+            let model_id = model_id_for(settings, provider_id, model)
+                .unwrap_or_else(|| derived_model_id(provider_id, model));
+            warn_unknown_model_once(provider_id, model, &model_id);
+            (false, false, false)
+        }
+    }
 }
 
 pub fn default_media_generation_overrides() -> MediaModelOverrides {
@@ -3832,6 +4037,168 @@ mod model_capability_vision_tests {
         let ds = s.providers.iter().find(|p| p.id == "deepseek").unwrap();
         let entry = ds.model_configs.get("deepseek-v4-flash").unwrap();
         assert_eq!(entry.supports_vision, Some(true));
+    }
+
+    /// 测试夹具：只关心 id / source / 模型清单的最小服务商。
+    fn provider_with(id: &str, source: &str, models: &[&str]) -> ProviderConfig {
+        ProviderConfig {
+            id: id.into(),
+            name: id.into(),
+            base_url: "https://example.invalid/v1".into(),
+            api_key: String::new(),
+            models: models.iter().map(|m| m.to_string()).collect(),
+            reasoning_in_messages: None,
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            context_budget_tokens: None,
+            model_configs: HashMap::new(),
+            enable_thinking: None,
+            thinking_budget: None,
+            reasoning_effort: None,
+            thinking_protocol: None,
+            thinking_intensity: None,
+            extra_body: None,
+            source: Some(source.into()),
+        }
+    }
+
+    fn set_caps(s: &mut ModelSettings, provider_id: &str, model: &str, caps: ModelRuntimeOverrides) {
+        let p = s
+            .providers
+            .iter_mut()
+            .find(|p| p.id == provider_id)
+            .expect("provider");
+        if !p.models.iter().any(|m| m == model) {
+            p.models.push(model.to_string());
+        }
+        p.model_configs.insert(model.to_string(), caps);
+    }
+
+    /// 1. 同名模型挂在不同服务商下（一个 platform、一个 user）能力各自独立，
+    /// 谁也不遮蔽谁。
+    #[test]
+    fn same_model_name_across_providers_keeps_capabilities_independent() {
+        let mut s = sample_settings();
+        s.providers
+            .push(provider_with("my-openai", "user", &["shared-model"]));
+        set_caps(
+            &mut s,
+            "qwen",
+            "shared-model",
+            ModelRuntimeOverrides {
+                supports_vision: Some(true),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            model_capability_flags(&s, "qwen", "shared-model"),
+            (true, false, false),
+            "platform 侧声明的能力必须只在它自己名下生效"
+        );
+        assert_eq!(
+            model_capability_flags(&s, "my-openai", "shared-model"),
+            (false, false, false),
+            "user 侧同名模型不能蹭到 platform 侧的能力"
+        );
+
+        // 反过来：user 侧声明，platform 侧未声明
+        set_caps(
+            &mut s,
+            "my-openai",
+            "shared-model",
+            ModelRuntimeOverrides {
+                can_generate_image: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            model_capability_flags(&s, "my-openai", "shared-model"),
+            (false, true, false),
+            "三元组是 (视觉, 图像生成, 视频生成)"
+        );
+        assert_eq!(
+            model_capability_flags(&s, "qwen", "shared-model"),
+            (true, false, false)
+        );
+
+        // id 也必须是两条：带上 provider 派生，不会撞成一个键
+        assert_ne!(
+            model_id_for(&s, "qwen", "shared-model"),
+            model_id_for(&s, "my-openai", "shared-model")
+        );
+    }
+
+    /// 2. 显式 `modelId` 优先；缺失时派生 id 稳定（同一 `(provider, name)`
+    /// 多次调用结果一致，且是 32 位小写 hex）。
+    #[test]
+    fn explicit_model_id_wins_and_derived_id_is_stable() {
+        let derived = derived_model_id("qwen", "qwen3.5-plus");
+        assert_eq!(derived.len(), MODEL_ID_HEX_LEN);
+        assert!(derived
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+        assert_eq!(derived, derived_model_id("qwen", "qwen3.5-plus"));
+        assert_eq!(derived, derived_model_id(" qwen ", " qwen3.5-plus "));
+        assert_ne!(derived, derived_model_id("deepseek", "qwen3.5-plus"));
+        assert_ne!(derived, derived_model_id("qwen", "qwen3.7-flash"));
+
+        let mut s = sample_settings();
+        s.model = "qwen3.5-plus".into();
+        assert_eq!(active_model_id(&s).as_deref(), Some(derived.as_str()));
+
+        let explicit = "0123456789abcdef0123456789abcdef";
+        set_caps(
+            &mut s,
+            "qwen",
+            "qwen3.5-plus",
+            ModelRuntimeOverrides {
+                model_id: Some(explicit.into()),
+                supports_vision: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(active_model_id(&s).as_deref(), Some(explicit));
+        // 显式 id 是索引键，按 (provider, name) 仍能查到同一条记录
+        assert!(model_capability_flags(&s, "qwen", "qwen3.5-plus").0);
+        let index = ModelIndex::from_settings(&s);
+        let record = index.get(explicit).expect("explicit id in index");
+        assert_eq!(record.provider_id, "qwen");
+        assert_eq!(record.name, "qwen3.5-plus");
+        assert!(record.capabilities.supports_vision);
+    }
+
+    /// 3. 查不到模型：按不支持处理，**不回落到 `providers.first()`**。
+    #[test]
+    fn unknown_model_is_unsupported_without_first_provider_fallback() {
+        let mut s = sample_settings();
+        set_caps(
+            &mut s,
+            "qwen",
+            "qwen3.5-plus",
+            ModelRuntimeOverrides {
+                supports_vision: Some(true),
+                ..Default::default()
+            },
+        );
+        // 未知服务商：旧实现会回落到 providers.first()（qwen）从而误判为支持视觉
+        assert_eq!(
+            model_capability_flags(&s, "ghost-provider", "qwen3.5-plus"),
+            (false, false, false)
+        );
+        // 已知服务商但模型没登记
+        assert_eq!(
+            model_capability_flags(&s, "qwen", "unlisted-model"),
+            (false, false, false)
+        );
+        // 空 provider / 空 model 一律不支持
+        assert_eq!(
+            model_capability_flags(&s, "", "qwen3.5-plus"),
+            (false, false, false)
+        );
+        assert_eq!(model_capability_flags(&s, "qwen", ""), (false, false, false));
+        assert!(model_id_for(&s, "", "qwen3.5-plus").is_none());
     }
 }
 

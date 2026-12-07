@@ -288,8 +288,20 @@ pub fn apply_login_platform_providers(
             .models
             .iter()
             .map(|m| {
+                let model_name = m.name.trim().to_string();
+                // 平台下发的 modelId 是模型能力的唯一键；形态不对就退回派生 id，
+                // 但不能静默 —— 静默会让「平台配的 id」和「客户端查的 id」对不上。
+                let model_id = m.model_id.as_deref().and_then(|raw| {
+                    let normalized = crate::models::normalize_model_id(raw);
+                    if normalized.is_none() {
+                        log::warn!(
+                            "platform_config: provider {id} model {model_name} has invalid modelId {raw:?}; falling back to derived id"
+                        );
+                    }
+                    normalized
+                });
                 (
-                    m.name.trim().to_string(),
+                    model_name,
                     ModelRuntimeOverrides {
                         reasoning_in_messages: m.reasoning_in_messages,
                         temperature: m.temperature,
@@ -305,6 +317,7 @@ pub fn apply_login_platform_providers(
                         supports_audio: m.supports_audio,
                         can_generate_image: m.can_generate_image,
                         can_generate_video: m.can_generate_video,
+                        model_id,
                         ..Default::default()
                     },
                 )
@@ -734,5 +747,39 @@ mod tests {
             .and_then(|m| m.get("fast"))
             .expect("platform tier default should be applied");
         assert_eq!(fast.model, "qwen-next");
+    }
+
+    /// 平台下发的 `modelId` 必须落到模型配置里：客户端按 id 查表，
+    /// 少了它就只能退回派生 id，平台侧配置的 id 等于白配。
+    #[test]
+    fn apply_login_platform_providers_copies_model_id() {
+        let mut providers: Vec<ProviderConfig> = Vec::new();
+        let mut tpl = qwen_template();
+        tpl.models[0].model_id = Some("0123456789abcdef0123456789abcdef".into());
+        // 大写 + 空白：归一化成小写后仍然可用
+        tpl.models[1].model_id = Some(" FEDCBA9876543210FEDCBA9876543210 ".into());
+        apply_login_platform_providers(&mut providers, &[tpl]);
+
+        let qwen = providers.iter().find(|p| p.id == "qwen").unwrap();
+        let first = qwen.model_configs.get("qwen3.5-plus").expect("model config");
+        assert_eq!(
+            first.model_id.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        let second = qwen.model_configs.get("qwen-next").expect("model config");
+        assert_eq!(
+            second.model_id.as_deref(),
+            Some("fedcba9876543210fedcba9876543210")
+        );
+
+        // 平台没填 / 填坏：不落库，由客户端派生 id 兜底
+        let mut tpl = qwen_template();
+        tpl.models[0].model_id = None;
+        tpl.models[1].model_id = Some("not-a-hex-id".into());
+        let mut providers: Vec<ProviderConfig> = Vec::new();
+        apply_login_platform_providers(&mut providers, &[tpl]);
+        let qwen = providers.iter().find(|p| p.id == "qwen").unwrap();
+        assert!(qwen.model_configs["qwen3.5-plus"].model_id.is_none());
+        assert!(qwen.model_configs["qwen-next"].model_id.is_none());
     }
 }

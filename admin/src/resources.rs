@@ -111,6 +111,40 @@ pub fn normalize_library(raw: &str) -> Result<String> {
     }
 }
 
+/// 模型能力四项（与客户端 `ModelRuntimeOverrides` 的四个布尔字段一一对应）。
+pub const MODEL_CAPABILITY_KEYS: [&str; 4] = [
+    "supportsVision",
+    "supportsAudio",
+    "canGenerateImage",
+    "canGenerateVideo",
+];
+
+/// 新建模型的能力校验：四项缺一不可，且必须是布尔。
+///
+/// 客户端读模型能力**只查表**（`model_capability_flags`），不做任何启发：
+/// 缺字段等于「不支持」，而管理员在界面上看不出来——所以在这里直接拒绝保存，
+/// 逼着界面把四项写成具体布尔值。
+pub fn validate_model_capabilities(payload_json: &str) -> Result<()> {
+    let payload: serde_json::Value = if payload_json.trim().is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(payload_json).map_err(|e| anyhow!("模型 payload 不是合法 JSON：{e}"))?
+    };
+    let mut missing: Vec<&str> = Vec::new();
+    for key in MODEL_CAPABILITY_KEYS {
+        if !matches!(payload.get(key), Some(serde_json::Value::Bool(_))) {
+            missing.push(key);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(anyhow!(
+            "新建模型必须声明能力四项（true / false），缺少或非布尔：{}",
+            missing.join("、")
+        ));
+    }
+    Ok(())
+}
+
 pub async fn set_activation(
     store: &AdminStore,
     id: &str,
@@ -780,5 +814,34 @@ mod tests {
         assert!(set_enabled(&store, "missing", true).await.is_err());
         assert!(update_meta(&store, "missing", "", "", "{}").await.is_err());
         assert!(set_secret(&store, "missing", None).await.is_err());
+    }
+
+    /// 新建模型的能力四项必须齐全：缺一个就拒绝保存。
+    ///
+    /// 客户端读能力只查表、不做启发，缺字段等于「不支持」，而管理员在界面上
+    /// 看不出区别——所以必须在这里挡住。
+    #[test]
+    fn model_capabilities_are_required_on_create() {
+        // 空 payload / 只写一项 / 非布尔，都要被拒
+        for bad in [
+            "{}",
+            r#"{"supportsVision":true}"#,
+            r#"{"supportsVision":"true","supportsAudio":false,"canGenerateImage":false,"canGenerateVideo":false}"#,
+        ] {
+            let err = validate_model_capabilities(bad)
+                .expect_err("缺能力字段的模型必须被拒")
+                .to_string();
+            assert!(err.contains("能力四项"), "错误信息要说明缺什么：{err}");
+        }
+
+        // 四项齐全（false 也是合法值）
+        validate_model_capabilities(
+            r#"{"supportsVision":false,"supportsAudio":false,"canGenerateImage":false,"canGenerateVideo":false}"#,
+        )
+        .expect("四项齐全应通过");
+        validate_model_capabilities(
+            r#"{"supportsVision":true,"supportsAudio":false,"canGenerateImage":true,"canGenerateVideo":false,"contextBudgetTokens":131072}"#,
+        )
+        .expect("其余字段不影响校验");
     }
 }

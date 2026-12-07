@@ -2,14 +2,15 @@
 //! **full date+time** in Computer `[CUR_SCREEN]` inject.
 //! Both include brief **OS** and **Time baseline** usage lines for every agent.
 //!
-//! 宿主 OS 与执行环境 OS 是两件事：local 档位一致，沙箱档位（Docker / envd 远端）
-//! 命令跑在 guest Linux 里。两者不同时 `[Environment]` 会分工写清楚，相同则沿用
-//! 原来的文案（最常见路径零变化）。
+//! 是否沙箱看 **`Environment::kind()`**，不看宿主 OS 与执行环境 OS 是否相同：
+//! local 档位命令直跑宿主（沿用原来的文案，最常见路径零变化）；沙箱档位
+//! （Docker / envd 远端）命令跑在 guest 里——guest 与宿主 OS 不同时分工写清楚，
+//! **相同**（Linux 宿主 + Linux 容器）也必须说明命令不在宿主跑。
 
 use chrono::Local;
 use std::env;
 
-use crate::env::Environment;
+use crate::env::{EnvKind, Environment};
 
 /// Full local wall-clock string (date + time + zone label). Used in Computer screen inject.
 pub fn format_local_wall_clock_full() -> String {
@@ -66,6 +67,13 @@ command. On-screen windows, keyboard shortcuts, and native apps follow the **hos
     )
 }
 
+/// 沙箱与宿主同 OS：OS 名一样，但命令**不在宿主上跑**，`~` 是沙箱自己的 home。
+fn same_os_sandbox_usage() -> String {
+    "- OS usage: Paths, shell syntax, and package managers follow the **command environment**. \
+`~` is the sandbox home (not the user's home), and host files are not present in the sandbox."
+        .to_string()
+}
+
 fn time_baseline_usage(reference_label: &str) -> String {
     format!(
         "- Time baseline: Treat **{reference_label}** above as this session's authoritative clock \
@@ -76,18 +84,32 @@ current relative to {reference_label}—not stale training defaults or guessed y
 
 /// OS + locale + **calendar date only** — last slice of `system_prompts` for `stream_chat`.
 ///
-/// `env` 是**本会话的执行环境**：`None` / local 档位 = 宿主直跑，guest OS 与宿主
-/// 相同时文案一字不改。
+/// `env` 是**本会话的执行环境**：`None` / `EnvKind::Local` = 宿主直跑，文案一字不改；
+/// 其余档位一律按沙箱处理——即便 guest 与宿主同 OS（Linux 宿主 + Linux 容器），
+/// 也要说清命令不在宿主跑。
 pub fn build_environment_system_prompt_slice(env: Option<&dyn Environment>) -> String {
     let host = os_label();
     let exec = execution_os_label(env);
-    environment_slice_for(&host, &exec)
+    // 判据是环境类型，不是 OS 是否相同：同 OS 的容器照样不是宿主。
+    let sandbox = env.map(|env| env.kind() != EnvKind::Local).unwrap_or(false);
+    environment_slice_for(&host, &exec, sandbox)
 }
 
-/// 纯函数形态：测试要能同时覆盖「同 OS」与「不同 OS」两形态，不受宿主平台影响。
-fn environment_slice_for(host: &str, exec: &str) -> String {
-    let (os_lines, usage) = if host == exec {
+/// 纯函数形态：测试要能同时覆盖「宿主直跑」「沙箱 + 异 OS」「沙箱 + 同 OS」三形态，
+/// 不受宿主平台影响。
+fn environment_slice_for(host: &str, exec: &str, sandbox: bool) -> String {
+    let (os_lines, usage) = if !sandbox {
+        // local 档位：命令就在宿主上跑，原文案一字不改。
         (format!("- OS: {host}"), os_usage(host))
+    } else if host == exec {
+        // 沙箱 + 同 OS：OS 名一样不等于直跑宿主，必须点明。
+        (
+            format!(
+                "- OS: {exec}\n- Command environment: session sandbox — same OS as the host, but \
+commands do not run on the host"
+            ),
+            same_os_sandbox_usage(),
+        )
     } else {
         (
             format!("- Host OS: {host}\n- Command environment: {exec} (session sandbox)"),
@@ -120,7 +142,7 @@ mod tests {
     #[test]
     fn same_os_keeps_the_original_wording() {
         // local 档位是最常见的路径：文案不能因为这次改动有任何变化。
-        let slice = environment_slice_for("macOS", "macOS");
+        let slice = environment_slice_for("macOS", "macOS", false);
         assert!(slice.contains("- OS: macOS\n"), "{slice}");
         assert!(!slice.contains("Host OS:"), "{slice}");
         assert!(!slice.contains("Command environment:"), "{slice}");
@@ -132,7 +154,7 @@ mod tests {
 
     #[test]
     fn different_execution_os_splits_host_and_commands() {
-        let slice = environment_slice_for("macOS", "Linux");
+        let slice = environment_slice_for("macOS", "Linux", true);
         assert!(slice.contains("- Host OS: macOS"), "{slice}");
         assert!(
             slice.contains("- Command environment: Linux (session sandbox)"),
@@ -149,6 +171,31 @@ mod tests {
             "{slice}"
         );
         // 旧文案里「一切都按宿主」的说法不能留下。
+        assert!(!slice.contains("above is the user's host platform"), "{slice}");
+    }
+
+    #[test]
+    fn same_os_sandbox_says_commands_do_not_run_on_host() {
+        // Linux 宿主 + Linux 容器：OS 相同，但命令不在宿主跑。
+        let slice = environment_slice_for("Linux", "Linux", true);
+        assert!(slice.contains("session sandbox"), "{slice}");
+        assert!(slice.contains("do not run on the host"), "{slice}");
+        assert!(slice.contains("sandbox home"), "{slice}");
+        // 不能再说「一切都按宿主」。
+        assert!(!slice.contains("above is the user's host platform"), "{slice}");
+        assert!(!slice.contains("Host OS:"), "{slice}");
+    }
+
+    #[test]
+    fn sandbox_env_without_guest_os_uses_the_same_os_sandbox_wording() {
+        // 沙箱档位但 guest_os 缺省（探测失败 / 未起好）：exec 与宿主同 OS，
+        // 仍必须按沙箱文案走，不能退回宿主文案。
+        let env = crate::env::test_denied_env();
+        assert_ne!(env.kind(), EnvKind::Local);
+        let slice = build_environment_system_prompt_slice(Some(env.as_ref()));
+        assert!(slice.contains("session sandbox"), "{slice}");
+        assert!(slice.contains("do not run on the host"), "{slice}");
+        assert!(slice.contains("sandbox home"), "{slice}");
         assert!(!slice.contains("above is the user's host platform"), "{slice}");
     }
 

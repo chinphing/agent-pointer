@@ -198,24 +198,83 @@ pub fn copy_personal_fields(from: &UserSettings, to: &mut UserSettings) {
     to.global_mcp_servers = from.global_mcp_servers.clone();
 }
 
+/// **唯一判据**：这个服务商是不是「平台副本」。
+///
+/// 两条任一成立即算：
+/// 1. `source = platform` —— 平台层注入的运行时副本；
+/// 2. id 落在平台已知集合里 —— 老 share / 老用户层里的平台数据快照，即使它被
+///    标成了 `source = user`（这正是 dev 环境那套 `deepseek` / `qwen` 的来源）。
+///
+/// 平台集合为空（standalone、还没登录过）时只剩第 1 条：绝不因为「平台没有」
+/// 就把用户自建的服务商判成副本删掉。
+///
+/// 迁移、保存、存量清理三处都只调这一个函数，不再各写一套判据。
+pub fn is_platform_provider_copy(
+    provider: &crate::models::ProviderConfig,
+    platform_ids: &std::collections::HashSet<String>,
+) -> bool {
+    provider.source.as_deref() == Some("platform") || platform_ids.contains(provider.id.trim())
+}
+
+/// 旧 share 的服务商按判据分成两份：可继承的（平台没有的）与被丢弃的平台副本。
+#[derive(Debug, Default)]
+pub struct LegacyShareOwnership {
+    /// 真正的用户自建服务商：要并入用户层。
+    pub inherited: Vec<crate::models::ProviderConfig>,
+    /// 平台数据的旧副本：直接丢弃（平台层会重新下发）。
+    pub discarded: Vec<String>,
+}
+
 /// 旧 share 把 `providers` / `active_provider_id` / `model` 当共享字段。
 ///
-/// 新口径下 share 只管组织策略：读盘时把这三项**取出来**（不是静默丢掉），
-/// 交给用户层继承。返回的服务商必须由调用方落盘到用户层，否则就是丢配置。
+/// 新口径下 share 只管组织策略：读盘时把这三项**取出来**，但只有平台没有的
+/// 服务商才交给用户层继承；与平台同 id 的一律丢弃（那是平台数据的老快照，
+/// 搬进用户层只会多一套同名）。
 ///
-/// `source=platform` 的副本不继承：那是平台层的历史残留，重新登录会再下发。
-pub fn take_legacy_provider_ownership(share: &mut UserSettings) -> Vec<crate::models::ProviderConfig> {
-    let mut inherited: Vec<crate::models::ProviderConfig> = share
-        .providers
-        .drain(..)
-        .filter(|p| p.source.as_deref() != Some("platform"))
-        .collect();
-    for provider in &mut inherited {
+/// 返回的服务商必须由调用方落盘到用户层，否则就是丢配置。
+pub fn take_legacy_provider_ownership(
+    share: &mut UserSettings,
+    platform_ids: &std::collections::HashSet<String>,
+) -> LegacyShareOwnership {
+    let mut ownership = LegacyShareOwnership::default();
+    for mut provider in share.providers.drain(..) {
+        if is_platform_provider_copy(&provider, platform_ids) {
+            ownership.discarded.push(provider.id.trim().to_string());
+            continue;
+        }
         provider.source = Some("user".into());
+        ownership.inherited.push(provider);
     }
     share.active_provider_id.clear();
     share.model.clear();
-    inherited
+    ownership
+}
+
+/// 清掉用户层里的平台副本（存量污染）；返回被删掉的 id。
+///
+/// 判据与迁移、保存同一个：与平台同 id 的都不算用户自建。
+pub fn purge_platform_provider_copies(
+    user: &mut UserSettings,
+    platform_ids: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    user.providers.retain(|provider| {
+        if is_platform_provider_copy(provider, platform_ids) {
+            if !provider.api_key.trim().is_empty() {
+                // 平台副本里带着密钥：删掉是刻意的（平台层才是权威），但要留痕，
+                // 否则用户会以为「我填过 key，怎么没了」却查不到原因。
+                log::warn!(
+                    "share-settings: 丢弃平台副本 {} 时带着密钥（平台同 id，以平台层为准）",
+                    provider.id
+                );
+            }
+            removed.push(provider.id.trim().to_string());
+            false
+        } else {
+            true
+        }
+    });
+    removed
 }
 
 /// 把继承来的服务商并进用户层：同 id 已存在时保留有密钥的那一份。
@@ -366,53 +425,119 @@ mod tests {
         assert!(user.providers.is_empty(), "share 的旧 providers 不得覆盖");
     }
 
-    /// 必测 5（纯函数部分）：交权 + 并入用户层跑两次结果一致。
+    fn platform_ids(ids: &[&str]) -> std::collections::HashSet<String> {
+        ids.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    /// 幂等：交权 + 并入用户层跑两次结果一致（平台没有这些 id，全部该留）。
     #[test]
     fn provider_ownership_handoff_is_idempotent() {
+        let ids = platform_ids(&[]);
         let mut share = UserSettings::default();
-        share.providers.push(provider("deepseek", "sk-legacy"));
-        share.active_provider_id = "deepseek".into();
-        share.model = "deepseek-chat".into();
+        share.providers.push(provider("custom-a", "sk-legacy"));
+        share.active_provider_id = "custom-a".into();
+        share.model = "m".into();
 
         let mut user = UserSettings::default();
-        let first = take_legacy_provider_ownership(&mut share);
-        assert!(absorb_providers_into_user(&mut user, first));
+        let first = take_legacy_provider_ownership(&mut share, &ids);
+        assert_eq!(first.inherited.len(), 1);
+        assert!(first.discarded.is_empty());
+        assert!(absorb_providers_into_user(&mut user, first.inherited));
         let after_first = serde_json::to_value(&user).unwrap();
 
         // 第二次：share 已经空了，用户层不该再变。
-        let second = take_legacy_provider_ownership(&mut share);
-        assert!(!absorb_providers_into_user(&mut user, second));
+        let second = take_legacy_provider_ownership(&mut share, &ids);
+        assert!(second.inherited.is_empty());
+        assert!(!absorb_providers_into_user(&mut user, second.inherited));
         assert_eq!(serde_json::to_value(&user).unwrap(), after_first);
-        assert_eq!(user.providers.len(), 1);
         assert_eq!(user.providers[0].api_key, "sk-legacy");
     }
 
+    /// 守卫 1：与平台同 id 的服务商是平台数据的老快照 —— 丢弃，不并入用户层。
     #[test]
-    fn legacy_share_providers_are_handed_to_user_layer() {
+    fn platform_same_id_providers_are_discarded_from_legacy_share() {
+        let ids = platform_ids(&["deepseek", "qwen"]);
         let mut share = UserSettings::default();
-        share.providers.push(provider("deepseek", "sk-legacy"));
-        let mut platform_copy = provider("qwen", "sk-platform");
-        platform_copy.source = Some("platform".into());
-        share.providers.push(platform_copy);
+        share.providers.push(provider("deepseek", "sk-old"));
+        share.providers.push(provider("qwen", "sk-old"));
+        share.providers.push(provider("custom-a", "sk-mine"));
         share.active_provider_id = "deepseek".into();
         share.model = "deepseek-chat".into();
 
-        let inherited = take_legacy_provider_ownership(&mut share);
-        assert_eq!(inherited.len(), 1, "只继承非平台服务商");
-        assert_eq!(inherited[0].id, "deepseek");
-        assert_eq!(inherited[0].source.as_deref(), Some("user"));
-        assert!(share.providers.is_empty());
-        assert!(share.active_provider_id.is_empty());
-        assert!(share.model.is_empty());
+        let ownership = take_legacy_provider_ownership(&mut share, &ids);
+        assert_eq!(
+            ownership.discarded,
+            vec!["deepseek".to_string(), "qwen".to_string()],
+            "平台同 id 的一个都不能留"
+        );
+        assert_eq!(ownership.inherited.len(), 1, "只有自建的进用户层");
+        assert_eq!(ownership.inherited[0].id, "custom-a");
 
         let mut user = UserSettings::default();
-        assert!(absorb_providers_into_user(&mut user, inherited));
-        assert_eq!(user.providers.len(), 1);
-        assert_eq!(user.providers[0].api_key, "sk-legacy");
+        assert!(absorb_providers_into_user(&mut user, ownership.inherited));
+        assert!(
+            !user
+                .providers
+                .iter()
+                .any(|p| ids.contains(p.id.as_str())),
+            "迁移后用户层不得含任何平台 id: {:?}",
+            user.providers.iter().map(|p| p.id.clone()).collect::<Vec<_>>()
+        );
+        assert!(share.providers.is_empty());
+    }
 
-        // 幂等：再继承一次没有东西可搬。
-        assert!(take_legacy_provider_ownership(&mut share).is_empty());
-        assert!(!absorb_providers_into_user(&mut user, Vec::new()));
+    /// 守卫 2：平台没有的自建服务商仍然被保留（判据不能误伤）。
+    #[test]
+    fn user_built_providers_survive_the_criterion() {
+        let ids = platform_ids(&["deepseek", "qwen"]);
+        let mut user = UserSettings::default();
+        user.providers.push(provider("deepseek", "sk-old"));
+        user.providers.push(provider("my-vllm", "sk-mine"));
+
+        let removed = purge_platform_provider_copies(&mut user, &ids);
+        assert_eq!(removed, vec!["deepseek".to_string()]);
+        assert_eq!(user.providers.len(), 1);
+        assert_eq!(user.providers[0].id, "my-vllm");
+        assert_eq!(user.providers[0].api_key, "sk-mine");
+    }
+
+    /// 守卫 3：清理幂等 —— 跑两次结果一致，第二次什么都不动。
+    #[test]
+    fn platform_copy_purge_is_idempotent() {
+        let ids = platform_ids(&["deepseek", "qwen"]);
+        let mut user = UserSettings::default();
+        user.providers.push(provider("deepseek", "sk-old"));
+        user.providers.push(provider("my-vllm", "sk-mine"));
+
+        let first = purge_platform_provider_copies(&mut user, &ids);
+        assert_eq!(first.len(), 1);
+        let snapshot = serde_json::to_value(&user).unwrap();
+        let second = purge_platform_provider_copies(&mut user, &ids);
+        assert!(second.is_empty(), "第二次不该再删东西");
+        assert_eq!(serde_json::to_value(&user).unwrap(), snapshot);
+    }
+
+    /// 守卫 4：平台目录为空（standalone）时，share 的服务商照常并入 ——
+    /// 不能因为「平台没有」就当成副本删掉。
+    #[test]
+    fn empty_platform_set_keeps_every_share_provider() {
+        let ids = platform_ids(&[]);
+        let mut share = UserSettings::default();
+        share.providers.push(provider("deepseek", "sk-legacy"));
+        share.providers.push(provider("custom-a", "sk-mine"));
+        // `source=platform` 的运行时副本仍然不继承（它不是用户的东西）。
+        let mut runtime_copy = provider("qwen", "sk-platform");
+        runtime_copy.source = Some("platform".into());
+        share.providers.push(runtime_copy);
+
+        let ownership = take_legacy_provider_ownership(&mut share, &ids);
+        let kept: Vec<&str> = ownership
+            .inherited
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(kept, vec!["deepseek", "custom-a"], "平台集合为空时不能误删");
+        assert_eq!(ownership.discarded, vec!["qwen".to_string()]);
     }
 
     /// 个人层：只带 `theme` 的 payload 不得重置 locale / 技能 / MCP。

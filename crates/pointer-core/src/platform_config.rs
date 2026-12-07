@@ -33,6 +33,23 @@ pub fn replace_global_platform_config_for_test(platform: PlatformSettings) {
     let _ = GLOBAL_PLATFORM_CONFIG.set(Arc::new(RwLock::new(platform)));
 }
 
+/// 进程内平台配置里已知的 provider id 集合。
+///
+/// 只读平台层（登录 / 启动注入），不碰用户层：这是判断「平台副本」的原料之一。
+pub fn global_platform_provider_ids() -> std::collections::HashSet<String> {
+    GLOBAL_PLATFORM_CONFIG
+        .get()
+        .map(|cfg| {
+            cfg.read()
+                .providers
+                .iter()
+                .map(|p| p.id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Effective settings when only user persistence + optional global platform config exist.
 pub fn effective_settings_global() -> ModelSettings {
     effective_settings_global_for(None)

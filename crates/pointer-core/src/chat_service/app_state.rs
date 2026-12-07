@@ -1725,8 +1725,17 @@ impl AppState {
             return user;
         };
         let uid = uid.to_string();
+        // 平台副本判据的原料：这份 AppState 自己的平台层 + 全局注册表 + 目录缓存。
+        // 生产里三者一致；显式传进来也让测试不会读到别的用例注册的平台配置。
+        let platform_ids = {
+            let platform = self.platform_config.read();
+            storage::platform_known_provider_ids_from(&platform.providers)
+        };
         // 旧 share 曾把服务商 / 当前模型当共享字段：并入用户层后清空（幂等，marker 短路）。
-        storage::migrate_legacy_share_ownership(&uid);
+        // 与平台同 id 的是平台数据的老快照 —— 丢弃，只并入真正的自建服务商。
+        storage::migrate_legacy_share_ownership_with(&uid, &platform_ids);
+        // 存量清理：上一版迁移把平台副本搬进了用户层，这里按同一判据删掉。
+        storage::purge_platform_provider_copies_with(&uid, &platform_ids);
         let mut user = storage::load_user_settings_for(&uid).unwrap_or_else(|err| {
             log::warn!("user-settings: load {uid} failed: {err:#}");
             UserSettings::default()
@@ -1841,7 +1850,12 @@ impl AppState {
             .map(str::trim)
             .filter(|uid| !uid.is_empty())
             .ok_or_else(|| anyhow::anyhow!("用户设置缺少当前用户"))?;
-        storage::save_user_settings_for(uid, user)
+        // 平台副本判据用这份 AppState 自己的平台层（与迁移同一来源）。
+        let platform_ids = {
+            let platform = self.platform_config.read();
+            storage::platform_known_provider_ids_from(&platform.providers)
+        };
+        storage::save_user_settings_for_with(uid, user, &platform_ids)
     }
 
     pub fn effective_settings(&self) -> crate::models::ModelSettings {
@@ -3442,7 +3456,7 @@ mod active_main_task_board_tests {
     }
 
     #[test]
-    fn platform_provider_fork_with_new_key_persists_to_user_layer() {
+    fn platform_provider_copy_never_persists_to_user_layer() {
         let _guard = isolate_app_data_dir();
         // 桌面端入口的等价写法：操作者由入口显式赋值，库内不再回落 "local"。
         let _operator = crate::session_user_env::SessionUserIdGuard::enter(
@@ -3455,20 +3469,33 @@ mod active_main_task_board_tests {
             .write()
             .providers
             .push(provider_fixture("vllm-local", "sk-vllm", Some("platform")));
-        // User edits the platform provider and explicitly types a new key → the
-        // front-end marks it source=user (fork) and submits the new key.
+        // 用户改平台服务商并重填 key：前端标成 source=user 提交。
         let mut user = state.load_user_settings();
         user.providers
             .push(provider_fixture("vllm-local", "sk-user-new", Some("user")));
+        // 同时新增一个平台没有的服务商 —— 它才是「真正的自建」。
+        user.providers
+            .push(provider_fixture("my-own", "sk-mine", Some("user")));
         state.update_user_settings(user).expect("save fork");
-        // Forked provider persists with the user's explicit key.
+
         let persisted = state.load_user_settings();
-        let p = persisted
+        // 新判据：与平台同 id 的副本不落用户层（平台层才是权威），哪怕它带着用户 key。
+        assert!(
+            !persisted.providers.iter().any(|p| p.id == "vllm-local"),
+            "平台同 id 的服务商不得留在用户层: {:?}",
+            persisted
+                .providers
+                .iter()
+                .map(|p| p.id.clone())
+                .collect::<Vec<_>>()
+        );
+        // 平台没有的自建服务商照常持久化。
+        let own = persisted
             .providers
             .iter()
-            .find(|p| p.id == "vllm-local")
-            .unwrap();
-        assert_eq!(p.api_key, "sk-user-new");
+            .find(|p| p.id == "my-own")
+            .expect("自建服务商必须保留");
+        assert_eq!(own.api_key, "sk-mine");
     }
 
     /// 旧 share 里的服务商必须并入用户层，且对所有用户可见。
@@ -3604,6 +3631,82 @@ mod active_main_task_board_tests {
             serde_json::to_value(&user_after_second).unwrap(),
             serde_json::to_value(&user_after_first).unwrap()
         );
+    }
+
+    /// 守卫：迁移只并入平台没有的服务商；存量里的平台副本一次清掉、再跑不变。
+    #[test]
+    fn migration_drops_platform_copies_and_cleanup_is_idempotent() {
+        let _guard = isolate_app_data_dir();
+        let uid = "portal:admin";
+        let platform_ids: std::collections::HashSet<String> =
+            ["deepseek", "qwen"].iter().map(|id| id.to_string()).collect();
+
+        // 旧 share：两条平台数据的老快照 + 一条真正的自建。
+        std::fs::write(
+            crate::storage::share_settings_path().expect("share path"),
+            serde_json::json!({
+                "providers": [
+                    {
+                        "id": "deepseek",
+                        "name": "deepseek",
+                        "baseUrl": "https://old.example.com/v1",
+                        "apiKey": "sk-old",
+                        "models": ["deepseek-chat"]
+                    },
+                    {
+                        "id": "qwen",
+                        "name": "qwen",
+                        "baseUrl": "https://old.example.com/v1",
+                        "apiKey": "sk-old",
+                        "models": ["qwen-plus"]
+                    },
+                    {
+                        "id": "my-own",
+                        "name": "my-own",
+                        "baseUrl": "https://mine.example.com/v1",
+                        "apiKey": "sk-mine",
+                        "models": ["m1"]
+                    }
+                ],
+                "activeProviderId": "deepseek",
+                "model": "deepseek-chat"
+            })
+            .to_string(),
+        )
+        .expect("write legacy share");
+
+        assert!(crate::storage::migrate_legacy_share_ownership_with(
+            uid,
+            &platform_ids
+        ));
+
+        let user = crate::storage::load_user_settings_for(uid).expect("load user");
+        assert!(
+            user.providers.iter().all(|p| !platform_ids.contains(p.id.as_str())),
+            "迁移后用户层不得含任何平台 id: {:?}",
+            user.providers.iter().map(|p| p.id.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(user.providers.len(), 1, "只保留自建的那条");
+        assert_eq!(user.providers[0].id, "my-own");
+        assert_eq!(user.providers[0].api_key, "sk-mine");
+
+        // 存量清理：再塞一条平台副本进来，清一次即删，第二次不变。
+        let mut polluted = user;
+        polluted
+            .providers
+            .push(provider_fixture("qwen", "sk-old", Some("user")));
+        let removed =
+            crate::share_settings::purge_platform_provider_copies(&mut polluted, &platform_ids);
+        assert_eq!(removed, vec!["qwen".to_string()]);
+        let after_first = serde_json::to_value(&polluted).unwrap();
+        assert!(crate::share_settings::purge_platform_provider_copies(
+            &mut polluted,
+            &platform_ids
+        )
+        .is_empty());
+        assert_eq!(serde_json::to_value(&polluted).unwrap(), after_first);
+        assert_eq!(polluted.providers.len(), 1);
+        assert_eq!(polluted.providers[0].id, "my-own");
     }
 
     /// 管理员部分字段保存（`PUT {"theme":"dark"}`）不得清空组织策略。

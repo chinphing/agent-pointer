@@ -22,6 +22,10 @@
  * 2. `POINTER_ADMIN_DATA_DIR` and `POINTER_ADMIN_DB_URL` are left alone: they
  *    point at real state, and guessing a location for someone's database is
  *    not this script's job.
+ *
+ * `POINTER_ADMIN_BIN` overrides the binary name (default `pointer-admin`), so
+ * downstream builds such as `pointer-admin-enterprise` can reuse this manager
+ * instead of growing a second start/stop/status implementation.
  */
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -31,7 +35,9 @@ import { platformTag } from './lib/platform-tag.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
-const BIN_NAME = process.platform === 'win32' ? 'pointer-admin.exe' : 'pointer-admin'
+const BIN_NAME =
+  process.env.POINTER_ADMIN_BIN?.trim() ||
+  (process.platform === 'win32' ? 'pointer-admin.exe' : 'pointer-admin')
 const BIN_DIR = path.join(ROOT, 'target', 'release')
 const BIN_PATH = path.join(BIN_DIR, BIN_NAME)
 const PID_FILE = path.join(BIN_DIR, '.pointer-admin.pid')
@@ -46,7 +52,8 @@ const DEV_WEB = path.join(ROOT, 'admin', 'web', 'dist')
 
 const command = process.argv[2] ?? 'status'
 
-const log = (msg) => console.log(`[pointer-admin] ${msg}`)
+const TAG = BIN_NAME.replace(/\.exe$/i, '')
+const log = (msg) => console.log(`[${TAG}] ${msg}`)
 
 function usage() {
   console.error('Usage: node scripts/pointer-admin-process.mjs <start|stop|restart|status>')
@@ -55,8 +62,8 @@ function usage() {
 
 function ensureBinary() {
   if (fs.existsSync(BIN_PATH)) return
-  console.error(`[pointer-admin] 找不到二进制：${BIN_PATH}`)
-  console.error('[pointer-admin] 先运行 npm run admin:build。')
+  console.error(`[${TAG}] 找不到二进制：${BIN_PATH}`)
+  console.error(`[${TAG}] 先运行 npm run admin:build。`)
   process.exit(1)
 }
 
@@ -69,9 +76,9 @@ function resolveStaticDir() {
   if (explicit) return explicit
   if (fs.existsSync(path.join(BUNDLE_WEB, 'index.html'))) return BUNDLE_WEB
   if (fs.existsSync(path.join(DEV_WEB, 'index.html'))) return DEV_WEB
-  console.error('[pointer-admin] 找不到前端产物，启动后会是白屏。')
-  console.error(`[pointer-admin] 试过：${BUNDLE_WEB}`)
-  console.error(`[pointer-admin] 试过：${DEV_WEB}`)
+  console.error(`[${TAG}] 找不到前端产物，启动后会是白屏。`)
+  console.error(`[${TAG}] 试过：${BUNDLE_WEB}`)
+  console.error(`[${TAG}] 试过：${DEV_WEB}`)
   console.error(
     '[pointer-admin] 先运行 npm run admin:build（或显式设置 POINTER_ADMIN_STATIC_DIR）。',
   )
@@ -115,7 +122,7 @@ function stopProcess() {
       stdio: 'inherit',
     })
     if (result.status !== 0) {
-      console.error(`[pointer-admin] 停止 PID ${pid} 失败。`)
+      console.error(`[${TAG}] 停止 PID ${pid} 失败。`)
       return result.status ?? 1
     }
   } else {

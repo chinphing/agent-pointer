@@ -396,6 +396,8 @@
     "expandLines": "┄ 展开 {count} 行 ┄",
     "downloadFile": "下载 {name}",
     "openFile": "打开 {name}",
+    "open": "打开",
+    "attachmentActions": "附件操作：{name}",
     "thinkingDots": "思考中{dots}",
     "changeBlocksCount": "{count} 个变更块",
     "markMilestone": "标为里程碑",

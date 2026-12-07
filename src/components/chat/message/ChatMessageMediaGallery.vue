@@ -4,8 +4,11 @@ import { useI18n } from 'vue-i18n'
 const { t } = useI18n()
 
 import { computed } from 'vue'
-import { Clipboard, Download, FolderOpen } from 'lucide-vue-next'
+import { Clipboard, Download, ExternalLink, FolderOpen } from 'lucide-vue-next'
 import type { RenderableAttachment } from '../../../lib/messageNormalizer'
+import ChatAttachmentActions, {
+  type ChatAttachmentAction
+} from './ChatAttachmentActions.vue'
 import ChatAudioPlayer from './ChatAudioPlayer.vue'
 import ChatAudioTranscript from './ChatAudioTranscript.vue'
 import ZoomableImage from './ZoomableImage.vue'
@@ -45,6 +48,53 @@ async function onOpenAttachment(att: RenderableAttachment) {
 /** 复制附件路径：失败要看得见，菜单按钮本身没有别的反馈位。 */
 async function onCopyFilePath(att: RenderableAttachment) {
   if (!(await copyFilePath(att))) chat.showUiToast(t('common.copyFailed'), 'error')
+}
+
+/**
+ * 每种附件都渲染同一组动作：打开 / 下载、复制路径、在 Finder 中显示。
+ *
+ * 桌面端「下载」本来就是用系统默认程序打开（`downloadAttachment` 与
+ * `openAttachmentWithSystemDefault` 同一条路），所以只留一个入口，不重复两个按钮。
+ * 复制路径 / 在访达中显示依赖本机绝对路径：没有路径时一开始就不出现。
+ */
+function actionsFor(att: RenderableAttachment): ChatAttachmentAction[] {
+  const desktop = isTauriRuntime()
+  const actions: ChatAttachmentAction[] = [
+    desktop
+      ? {
+          key: 'open',
+          label: t('chat.open'),
+          title: t('chat.openFile', { name: att.fileName }),
+          icon: ExternalLink,
+          run: () => onOpenAttachment(att)
+        }
+      : {
+          key: 'download',
+          label: t('chat.s_f26ef9'),
+          title: t('chat.downloadFile', { name: att.fileName }),
+          icon: Download,
+          run: () => onDownloadAttachment(att)
+        }
+  ]
+  if (filePath(att)) {
+    actions.push({
+      key: 'copy-path',
+      label: t('chat.s_87f5fb'),
+      title: t('chat.s_87f5fb'),
+      icon: Clipboard,
+      run: () => onCopyFilePath(att)
+    })
+    if (desktop) {
+      actions.push({
+        key: 'reveal',
+        label: t('workspace.revealInFinder'),
+        title: t('workspace.revealInFinder'),
+        icon: FolderOpen,
+        run: () => onRevealInFinder(att)
+      })
+    }
+  }
+  return actions
 }
 
 const alignClass = computed(() =>
@@ -116,26 +166,7 @@ const alignClass = computed(() =>
           <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
           <span class="truncate max-w-[240px]" :title="att.fileName">{{ att.fileName }}</span>
         </div>
-        <div
-          v-if="filePath(att) && (att.kind === 'image' || att.kind === 'video')"
-          class="absolute top-2 right-2 hidden group-hover/media-attachment:flex gap-1 bg-background/80 backdrop-blur-sm rounded-lg p-1 shadow border border-border"
-        >
-          <button
-            class="p-1 rounded-md hover:bg-muted transition-colors"
-            :title="t('chat.s_87f5fb')"
-            @click="onCopyFilePath(att)"
-          >
-            <Clipboard class="h-3.5 w-3.5" />
-          </button>
-          <button
-            v-if="isTauriRuntime()"
-            class="p-1 rounded-md hover:bg-muted transition-colors"
-            :title="t('workspace.revealInFinder')"
-            @click="onRevealInFinder(att)"
-          >
-            <FolderOpen class="h-3.5 w-3.5" />
-          </button>
-        </div>
+        <ChatAttachmentActions :att="att" :actions="actionsFor(att)" />
       </div>
     </template>
   </div>

@@ -396,6 +396,8 @@
     "expandLines": "┄ Expand {count} lines ┄",
     "downloadFile": "Download {name}",
     "openFile": "Open {name}",
+    "open": "Open",
+    "attachmentActions": "Attachment actions: {name}",
     "thinkingDots": "Thinking{dots}",
     "changeBlocksCount": "{count} change blocks",
     "markMilestone": "Mark milestone",

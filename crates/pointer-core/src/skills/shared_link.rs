@@ -328,6 +328,17 @@ mod win_link {
         }
         .map_err(|err| anyhow!("open {} for junction: {err}", link.display()))?;
         let _guard = HandleGuard(handle);
+        // `lpBytesReturned` 必须给真指针，不能传 NULL。
+        //
+        // Win7 上 `DeviceIoControl(FSCTL_SET_REPARSE_POINT, ...)` 在操作**成功之后**
+        // 仍会往 `lpBytesReturned` 写返回字节数；传 NULL 就是「往地址 0 写」，
+        // 直接 ACCESS_VIOLATION（崩溃转储实证：`ExceptionInformation = [1, 0]`，
+        // 1 = 写，0 = 目标地址，故障点 KERNELBASE+0xc4d2）。
+        //
+        // 后果极具迷惑性：reparse point 已经写进 NTFS 了，所以链接是**建成功**的，
+        // 只是进程随后死掉——下次启动看到链接已存在就跳过，于是「重试几次就好了」。
+        // `mklink` 不崩，因为它传的是 `&bytes_returned`。
+        let mut bytes_returned: u32 = 0;
         unsafe {
             DeviceIoControl(
                 handle,
@@ -336,7 +347,7 @@ mod win_link {
                 buffer.len() as u32,
                 None,
                 0,
-                None,
+                Some(&mut bytes_returned),
                 None,
             )
         }

@@ -58,12 +58,14 @@ targets another OS."
     )
 }
 
-/// 宿主与执行环境不同 OS：明确分工，禁止把宿主 shell 语法写进命令。
+/// 宿主与执行环境不同 OS：界面也跟执行环境，且宿主屏幕在本会话不可访问
+/// （沙箱桌面只能驱动容器自己的桌面，宿主桌面一律拒绝）。
 fn split_os_usage(host: &str, exec: &str) -> String {
     format!(
-        "- OS usage: Paths and shell syntax follow the **command environment** ({exec}): write \
-commands, paths, and package managers for {exec}, and never paste {host} shell syntax into a \
-command. On-screen windows, keyboard shortcuts, and native apps follow the **host** ({host})."
+        "- OS usage: Paths, shell syntax, package managers, on-screen windows, keyboard \
+shortcuts, and native apps all follow the **command environment** ({exec}): write commands and \
+paths for {exec}, and never paste {host} shell syntax into a command. The host's screen is not \
+accessible from this session — screenshots and UI actions target the sandbox desktop only."
     )
 }
 
@@ -160,16 +162,23 @@ mod tests {
             slice.contains("- Command environment: Linux (session sandbox)"),
             "{slice}"
         );
-        // 路径与 shell 语法跟执行环境；窗口 / 快捷键 / 原生应用跟宿主。
-        assert!(slice.contains("Paths and shell syntax follow"), "{slice}");
+        // 路径 / shell / 包管理器、窗口 / 快捷键 / 原生应用都跟执行环境；
+        // 宿主屏幕不可访问，截图与 UI 操作只针对沙箱桌面。
+        assert!(
+            slice.contains("all follow the **command environment** (Linux)"),
+            "{slice}"
+        );
         assert!(
             slice.contains("never paste macOS shell syntax into a command"),
             "{slice}"
         );
         assert!(
-            slice.contains("native apps follow the **host** (macOS)"),
+            slice.contains("The host's screen is not accessible from this session"),
             "{slice}"
         );
+        assert!(slice.contains("sandbox desktop only"), "{slice}");
+        // 旧文案里「界面跟宿主」的说法不能留下。
+        assert!(!slice.contains("follow the **host**"), "{slice}");
         // 旧文案里「一切都按宿主」的说法不能留下。
         assert!(!slice.contains("above is the user's host platform"), "{slice}");
     }

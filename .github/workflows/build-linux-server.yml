@@ -121,6 +121,10 @@ jobs:
       - name: Build ${{ inputs.edition || 'community' }} server
         run: npm run server:build
         env:
+          # vite 打包已到 ~2GB 堆上限并 OOM（run 47764386273 实证：Scavenge 到
+          # 2011MB 后 "Reached heap limit"）。Node 默认堆在 runner 上不够用，
+          # 显式抬到 4GB。
+          NODE_OPTIONS: --max-old-space-size=4096
           POINTER_PACKAGE_LABEL: ${{ inputs.edition || 'community' }}
           POINTER_EDITION: ${{ inputs.edition == 'official' && 'managed' || '' }}
           POINTER_API_BASE: ${{ inputs.edition == 'official' && 'https://ptr.readflowai.com' || '' }}

@@ -89,6 +89,9 @@ jobs:
       # build the frontend explicitly.
       - name: Build frontend
         run: npm run build
+        env:
+          # 同 build-linux-server.yml：vite 打包含 4000+ 模块，默认堆不够。
+          NODE_OPTIONS: --max-old-space-size=4096
 
       # build-std requires the nightly toolchain plus the rust-src component.
       - name: Setup Rust nightly

@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use sha2::{Digest, Sha256};
 
+use crate::provider::PlatformProviderTemplate;
+
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -55,6 +57,86 @@ pub fn model_catalog_hash(
     hex(&Sha256::digest(text.as_bytes()))[..16].to_string()
 }
 
+/// 平台目录哈希：覆盖**完整服务商模板**（含模型级字段），供控制面下发。
+///
+/// 与 [`model_catalog_hash`] 的区别：后者只覆盖「服务商名 + 模型名列表」，
+/// 所以管理端只改 `modelId`、视觉能力、上下文长度这些**模型级字段**时哈希不变，
+/// 客户端「哈希相同就不重拉」的判断会让改动永远到不了客户端
+/// （线上目录里 16 个模型的 `modelId` 全是 `null` 就是这么来的）。
+///
+/// 覆盖范围：
+/// - 服务商：`id` / `sortOrder` / `name` / `baseUrl` + 服务商级默认参数
+///   （`reasoningInMessages` / `enableThinking` / `thinkingBudget` /
+///   `reasoningEffort` / `thinkingProtocol` / `thinkingIntensity` /
+///   `temperature` / `topP` / `maxTokens` / `contextBudgetTokens`）
+/// - 模型：`name` / `modelId` + 上列参数 + `supportsVision` / `supportsAudio` /
+///   `canGenerateImage` / `canGenerateVideo`
+/// - 档位映射 `tier_defaults`、每个服务商的**密钥指纹** `key_fingerprints`
+///
+/// **明文密钥永不进哈希**：`key_fingerprints` 是 `sha256(api_key)` 的前 8 位，
+/// 只用来保证「只换 Key、不换目录」时客户端也会刷新。
+///
+/// 规范化保证与插入顺序无关：服务商按 `id` 排序、模型按 `name` 排序、
+/// JSON 对象键排序（`id` / `name` 相同时用序列化内容兜底，结果完全确定）。
+///
+/// 输出形状与 [`model_catalog_hash`] 相同（16 位 hex），但参与哈希的内容不同，
+/// 因此**新旧哈希必然不同**——上线后客户端会重拉一次目录，这正是期望行为。
+pub fn platform_providers_hash(
+    providers: &[PlatformProviderTemplate],
+    tier_defaults: &serde_json::Value,
+    key_fingerprints: &BTreeMap<String, String>,
+) -> String {
+    let mut canonical: Vec<((String, String, String), serde_json::Value)> = providers
+        .iter()
+        .map(|provider| {
+            let value = canonical_provider(provider);
+            let key = (
+                provider.id.clone(),
+                provider.name.clone(),
+                serde_json::to_string(&value).unwrap_or_default(),
+            );
+            (key, value)
+        })
+        .collect();
+    canonical.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let payload = serde_json::json!({
+        "platformProviders": canonical.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+        "tierDefaults": canonicalize(tier_defaults),
+        "keyFingerprints": key_fingerprints,
+    });
+    let text = serde_json::to_string(&payload).unwrap_or_default();
+    hex(&Sha256::digest(text.as_bytes()))[..16].to_string()
+}
+
+/// 单个服务商模板的规范化 JSON：模型按 `name` 排序，对象键排序。
+fn canonical_provider(provider: &PlatformProviderTemplate) -> serde_json::Value {
+    let mut models: Vec<((String, String, String), serde_json::Value)> = provider
+        .models
+        .iter()
+        .map(|model| {
+            let value =
+                canonicalize(&serde_json::to_value(model).unwrap_or(serde_json::Value::Null));
+            let key = (
+                model.name.clone(),
+                model.model_id.clone().unwrap_or_default(),
+                serde_json::to_string(&value).unwrap_or_default(),
+            );
+            (key, value)
+        })
+        .collect();
+    models.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut value = serde_json::to_value(provider).unwrap_or(serde_json::Value::Null);
+    if let serde_json::Value::Object(map) = &mut value {
+        map.insert(
+            "models".to_string(),
+            serde_json::Value::Array(models.into_iter().map(|(_, v)| v).collect()),
+        );
+    }
+    canonicalize(&value)
+}
+
 /// JSON 对象按键排序，数组保持顺序（数组顺序本身有语义）。
 fn canonicalize(value: &serde_json::Value) -> serde_json::Value {
     match value {
@@ -77,6 +159,7 @@ fn canonicalize(value: &serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::PlatformProviderModel;
 
     fn catalog(pairs: &[(&str, &[&str])]) -> HashMap<String, Vec<String>> {
         pairs
@@ -153,5 +236,184 @@ mod tests {
         let h = model_catalog_hash(&HashMap::new(), &serde_json::Value::Null, &BTreeMap::new());
         assert_eq!(h.len(), 16);
         assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    // ---- platform_providers_hash ----
+
+    fn model(name: &str) -> PlatformProviderModel {
+        PlatformProviderModel {
+            name: name.to_string(),
+            model_id: Some("0123456789abcdef0123456789abcdef".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn provider(id: &str, models: Vec<PlatformProviderModel>) -> PlatformProviderTemplate {
+        PlatformProviderTemplate {
+            id: id.to_string(),
+            name: format!("{id}-name"),
+            base_url: format!("https://{id}.example.invalid/v1"),
+            models,
+            ..Default::default()
+        }
+    }
+
+    /// 一份「像线上那样」的目录：带模型级参数，供各用例做单点差异。
+    fn base_providers() -> Vec<PlatformProviderTemplate> {
+        let mut plus = model("qwen3.5-plus");
+        plus.supports_vision = Some(true);
+        plus.context_budget_tokens = Some(131_072);
+        vec![
+            provider("qwen", vec![plus, model("qwen3.5-max")]),
+            provider("deepseek", vec![model("deepseek-v3")]),
+        ]
+    }
+
+    fn keys(provider_id: &str, api_key: &str) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        out.insert(provider_id.to_string(), key_fingerprint(api_key));
+        out
+    }
+
+    #[test]
+    fn provider_hash_is_16_hex_chars() {
+        let h = platform_providers_hash(&[], &serde_json::Value::Null, &BTreeMap::new());
+        assert_eq!(h.len(), 16);
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn model_id_change_changes_provider_hash() {
+        let keys = keys("qwen", "sk-qwen");
+        let before = base_providers();
+        let mut after = base_providers();
+        after[0].models[0].model_id = Some("fedcba9876543210fedcba9876543210".to_string());
+
+        assert_ne!(
+            platform_providers_hash(&before, &serde_json::Value::Null, &keys),
+            platform_providers_hash(&after, &serde_json::Value::Null, &keys),
+            "只改 modelId 也必须换哈希，否则客户端不会重拉，modelId 永远到不了客户端"
+        );
+    }
+
+    #[test]
+    fn capability_change_changes_provider_hash() {
+        let keys = keys("qwen", "sk-qwen");
+        let before = base_providers();
+        let mut after = base_providers();
+        after[0].models[0].supports_vision = Some(false);
+
+        assert_ne!(
+            platform_providers_hash(&before, &serde_json::Value::Null, &keys),
+            platform_providers_hash(&after, &serde_json::Value::Null, &keys),
+            "视觉能力变更必须下发"
+        );
+    }
+
+    #[test]
+    fn context_and_thinking_change_changes_provider_hash() {
+        let keys = keys("qwen", "sk-qwen");
+        let before = base_providers();
+
+        let mut context = base_providers();
+        context[0].models[0].context_budget_tokens = Some(32_768);
+        assert_ne!(
+            platform_providers_hash(&before, &serde_json::Value::Null, &keys),
+            platform_providers_hash(&context, &serde_json::Value::Null, &keys),
+            "上下文长度变更必须下发"
+        );
+
+        let mut thinking = base_providers();
+        thinking[0].models[0].enable_thinking = Some(true);
+        thinking[0].models[0].thinking_budget = Some(4_096);
+        assert_ne!(
+            platform_providers_hash(&before, &serde_json::Value::Null, &keys),
+            platform_providers_hash(&thinking, &serde_json::Value::Null, &keys),
+            "思考参数变更必须下发"
+        );
+
+        let mut provider_level = base_providers();
+        provider_level[0].thinking_intensity = Some("high".to_string());
+        assert_ne!(
+            platform_providers_hash(&before, &serde_json::Value::Null, &keys),
+            platform_providers_hash(&provider_level, &serde_json::Value::Null, &keys),
+            "服务商级默认参数同样参与哈希"
+        );
+    }
+
+    #[test]
+    fn provider_hash_is_order_independent() {
+        let keys = keys("qwen", "sk-qwen");
+        let forward = base_providers();
+
+        // 服务商顺序反过来、模型顺序也反过来，内容一字不改。
+        let mut reversed: Vec<PlatformProviderTemplate> =
+            base_providers().into_iter().rev().collect();
+        for provider in &mut reversed {
+            provider.models.reverse();
+        }
+
+        assert_eq!(
+            platform_providers_hash(&forward, &serde_json::Value::Null, &keys),
+            platform_providers_hash(&reversed, &serde_json::Value::Null, &keys),
+            "纯顺序差异不能换哈希，否则每次查询都会触发全量重拉"
+        );
+    }
+
+    #[test]
+    fn key_fingerprint_change_changes_provider_hash() {
+        let providers = base_providers();
+        assert_ne!(
+            platform_providers_hash(
+                &providers,
+                &serde_json::Value::Null,
+                &keys("qwen", "sk-old")
+            ),
+            platform_providers_hash(
+                &providers,
+                &serde_json::Value::Null,
+                &keys("qwen", "sk-new")
+            ),
+            "只换 Key 也必须换哈希"
+        );
+    }
+
+    #[test]
+    fn empty_and_single_provider_boundaries() {
+        let empty = serde_json::Value::Null;
+        let no_keys = BTreeMap::new();
+
+        let zero = platform_providers_hash(&[], &empty, &no_keys);
+        assert_eq!(zero.len(), 16);
+
+        let one = platform_providers_hash(&base_providers()[..1], &empty, &no_keys);
+        assert_eq!(one.len(), 16);
+        assert_ne!(zero, one, "空目录与单服务商不能撞哈希");
+
+        let single_no_models = vec![provider("solo", Vec::new())];
+        let h = platform_providers_hash(&single_no_models, &empty, &no_keys);
+        assert_eq!(h.len(), 16);
+        assert_ne!(h, one, "没有模型的服务商也是不同的目录内容");
+    }
+
+    /// 新旧哈希的输出形状相同、内容必然不同：上线后客户端会重拉一次目录。
+    #[test]
+    fn provider_hash_differs_from_legacy_catalog_hash() {
+        let providers = base_providers();
+        let keys = keys("qwen", "sk-qwen");
+        let mut catalog: HashMap<String, Vec<String>> = HashMap::new();
+        catalog.insert(
+            "qwen".to_string(),
+            vec!["qwen3.5-max".to_string(), "qwen3.5-plus".to_string()],
+        );
+        catalog.insert("deepseek".to_string(), vec!["deepseek-v3".to_string()]);
+
+        let legacy = model_catalog_hash(&catalog, &serde_json::Value::Null, &keys);
+        let current = platform_providers_hash(&providers, &serde_json::Value::Null, &keys);
+        assert_eq!(legacy.len(), current.len());
+        assert_ne!(
+            legacy, current,
+            "即使目录同名同序，模型级字段也必须让哈希不同"
+        );
     }
 }

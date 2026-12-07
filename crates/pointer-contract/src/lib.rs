@@ -14,6 +14,6 @@ pub mod session;
 pub use credentials::{
     credentials_have_llm_keys, PlatformLoginCredentials, PlatformMediaOssCredentials,
 };
-pub use hash::{key_fingerprint, model_catalog_hash};
+pub use hash::{key_fingerprint, model_catalog_hash, platform_providers_hash};
 pub use provider::{PlatformProviderModel, PlatformProviderTemplate};
 pub use session::{PlatformSession, PlatformUserSummary};

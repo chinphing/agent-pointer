@@ -78,9 +78,13 @@ impl LocalEnv {
             mounts.push(super::Mount::new(&workspace, &workspace, false));
         }
         // Symlink targets (Local) and Docker host mount-points both need the
-        // shared trees visible: follow-symlink PathMap + optional guest overlay
-        // when the session bucket is still a real directory.
-        allow_shared_skill_roots(&mut mounts, &home, &data);
+        // shared trees visible: follow-symlink PathMap + guest bucket overlay.
+        //
+        // 顺序有意义：桶挂载与恒等挂载的 host 前缀相同（都是共享树根），
+        // `longest_prefix` 平手取先出现的。桶挂载在前，`to_agent` 才会给出
+        // `{home}/.pointer/skills/{system,org}/…` 而不是物理共享路径。
+        // 恒等挂载必须留在后面：`to_host` 要把 canonicalize 之后的共享树
+        // 映射回宿主路径，靠的就是它。
         overlay_shared_skill_bucket(
             &mut mounts,
             &home,
@@ -93,6 +97,7 @@ impl LocalEnv {
             "org",
             crate::skills::external::org_skills_cache_dir,
         );
+        allow_shared_skill_roots(&mut mounts, &home, &data);
         Self {
             skills_root: home.join(".pointer").join("skills"),
             home_root: home,
@@ -766,9 +771,14 @@ fn push_shared_skill_root(mounts: &mut Vec<super::Mount>, root: &Path, label: &s
     );
 }
 
-/// When `home/.../skills/{name}` is still a real directory (Docker overlay mount
-/// point that cannot be replaced with a symlink), map the shared tree onto it
-/// so settings LocalEnv lists the same packages the sandbox sees.
+/// Map `home/.../skills/{name}` onto the shared tree so the session view lists
+/// the same packages the sandbox sees, and so `to_agent` reports the **bucket**
+/// path instead of the physical shared tree.
+///
+/// 两种桶形态都要登记：
+/// - 软链（Local 档位）：桶本身就是共享树，guest 用**桶路径本身**（不能
+///   canonicalize，realpath 会把软链折成共享树，挂载又没了）。
+/// - 挂载点（Docker 档位）：桶是实体空目录，guest 用 realpath 之后的路径。
 fn overlay_shared_skill_bucket(
     mounts: &mut Vec<super::Mount>,
     home: &Path,
@@ -784,6 +794,12 @@ fn overlay_shared_skill_bucket(
     }
     let guest = home.join(".pointer").join("skills").join(name);
     if crate::skills::shared_link::is_symlink_to(&guest, &shared) {
+        mounts.push(super::Mount::new(&shared, &guest, false));
+        log::info!(
+            "local_env: alias shared skills/{name} {} -> {} (rw, symlink)",
+            shared.display(),
+            guest.display()
+        );
         return;
     }
     let _ = std::fs::create_dir_all(&guest);
@@ -1305,5 +1321,175 @@ mod tests {
                 root.display()
             );
         }
+    }
+
+    /// 「用户树 + 共享技能树」夹具：`{home}/.pointer/skills/{system,org}` 按
+    /// `symlink` 做成软链（Local 档位）或实体空目录（容器挂载点），共享树里
+    /// 放一个 `demo` 技能。
+    struct SharedBuckets {
+        _tmp: tempfile::TempDir,
+        home: PathBuf,
+        data: PathBuf,
+        workspace: PathBuf,
+        shared_system: PathBuf,
+        shared_org: PathBuf,
+    }
+
+    impl SharedBuckets {
+        fn new(symlink: bool) -> Self {
+            let tmp = tempfile::tempdir().expect("tmp");
+            // 与 `for_user` 同一口径先 realpath，断言里不用再猜 `/var` → `/private/var`。
+            let root = tmp.path().canonicalize().expect("canonical tmp");
+            let home = root.join("home");
+            let data = root.join("data");
+            let workspace = data.join("workspaces");
+            for dir in [&home, &data, &workspace] {
+                std::fs::create_dir_all(dir).expect("dir");
+            }
+            let shared_system = existing_canonical(
+                crate::skills::external::system_skills_dir().expect("shared system"),
+            );
+            let shared_org = existing_canonical(
+                crate::skills::external::org_skills_cache_dir().expect("shared org"),
+            );
+            for dir in [&shared_system, &shared_org] {
+                std::fs::create_dir_all(dir).expect("shared dir");
+            }
+            let demo = shared_system.join("demo");
+            std::fs::create_dir_all(&demo).expect("demo dir");
+            std::fs::write(
+                demo.join("SKILL.md"),
+                "---\nname: demo\ndescription: Demo skill\n---\nDemo body\n",
+            )
+            .expect("SKILL.md");
+
+            let skills = home.join(".pointer").join("skills");
+            std::fs::create_dir_all(&skills).expect("skills dir");
+            for (bucket, shared) in [("system", &shared_system), ("org", &shared_org)] {
+                let guest = skills.join(bucket);
+                if symlink {
+                    crate::skills::shared_link::ensure_shared_bucket_symlink(&guest, shared)
+                        .expect("symlink bucket");
+                } else {
+                    std::fs::create_dir_all(&guest).expect("mount-point bucket");
+                }
+            }
+
+            Self {
+                _tmp: tmp,
+                home,
+                data,
+                workspace,
+                shared_system,
+                shared_org,
+            }
+        }
+
+        fn env(&self) -> LocalEnv {
+            LocalEnv::for_user(&self.home, &self.data, &self.workspace)
+        }
+
+        fn skills(&self) -> PathBuf {
+            self.home.join(".pointer").join("skills")
+        }
+    }
+
+    /// 软链桶：`to_agent` 必须给出桶路径，而不是软链解析后的物理共享树。
+    ///
+    /// 物理路径进 `<location>` 会被压成 `~/skills/<名>/SKILL.md`——那个路径在会话
+    /// 里不存在，模型照着读必然失败。
+    #[test]
+    fn symlink_bucket_maps_back_to_the_bucket_path() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let fixture = SharedBuckets::new(true);
+        let env = fixture.env();
+        let skills = fixture.skills();
+
+        let physical = fixture.shared_system.join("demo");
+        let bucket = skills.join("system").join("demo");
+        assert_eq!(env.path_map().to_agent(&physical).expect("mapped"), bucket);
+        // 反向仍是宿主物理路径（file_* / terminal 拿到的必须是宿主路径）。
+        assert_eq!(env.path_map().to_host(&bucket).expect("mapped"), physical);
+        // 桶根本身也映射到桶路径。
+        assert_eq!(
+            env.path_map()
+                .to_agent(&fixture.shared_system)
+                .expect("mapped"),
+            skills.join("system")
+        );
+        assert_eq!(
+            env.path_map()
+                .to_agent(&fixture.shared_org)
+                .expect("mapped"),
+            skills.join("org")
+        );
+        // 共享树仍不收成只读（行为不变）。
+        assert!(!env.path_map().is_read_only(&physical));
+    }
+
+    /// 软链桶：技能发现给出的 `source` 是桶路径。
+    #[test]
+    fn symlink_bucket_skill_source_is_the_bucket_path() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let fixture = SharedBuckets::new(true);
+        let env = fixture.env();
+        let bucket = fixture.skills().join("system").join("demo");
+
+        let loaded = crate::skills::external::load_external_skills(&env).expect("load skills");
+        let demo = loaded
+            .iter()
+            .find(|s| s.id == "demo")
+            .expect("demo skill discovered");
+        assert_eq!(
+            demo.source.as_deref(),
+            Some(bucket.to_string_lossy().as_ref()),
+            "source 必须是桶路径，不能是软链解析后的共享树"
+        );
+    }
+
+    /// 软链桶：注入给模型的 `<location>` 走桶路径前缀。
+    #[test]
+    fn symlink_bucket_location_compacts_to_the_bucket_prefix() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let fixture = SharedBuckets::new(true);
+        let env = fixture.env();
+
+        let loaded = crate::skills::external::load_external_skills(&env).expect("load skills");
+        let registry = crate::skills::SkillRegistry::new();
+        let ids: Vec<String> = loaded.iter().map(|s| s.id.clone()).collect();
+        for skill in &loaded {
+            registry.register(skill.clone());
+        }
+        let (prompts, _tools) = registry.progressive_context(&env, &ids);
+        let prompt = prompts.first().expect("available skills prompt");
+        assert!(
+            prompt.contains("<location>~/.pointer/skills/system/demo/SKILL.md</location>"),
+            "location 必须压缩成桶路径前缀：\n{prompt}"
+        );
+    }
+
+    /// 容器挂载点形态（实体空目录）同样给桶路径，确认没退化。
+    #[test]
+    fn mount_point_bucket_skill_source_is_the_bucket_path() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let fixture = SharedBuckets::new(false);
+        let env = fixture.env();
+        let bucket = fixture.skills().join("system").join("demo");
+
+        assert_eq!(
+            env.path_map()
+                .to_agent(&fixture.shared_system.join("demo"))
+                .expect("mapped"),
+            bucket
+        );
+        let loaded = crate::skills::external::load_external_skills(&env).expect("load skills");
+        let demo = loaded
+            .iter()
+            .find(|s| s.id == "demo")
+            .expect("demo skill discovered");
+        assert_eq!(
+            demo.source.as_deref(),
+            Some(bucket.to_string_lossy().as_ref())
+        );
     }
 }

@@ -13,7 +13,7 @@
 //! 查不到环境，`effective_env()` 会按**部署档位**返回 `DeniedEnv`，admin 的宿主
 //! 工具全线报"工作区不存在"。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -101,6 +101,51 @@ fn conversations_for_cache_id(cache_id: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// 「这次绑定重建了容器」的会话标记。
+///
+/// 只在**原本有容器、这次被销毁重建**时打标；首次创建不打——否则每个新会话的
+/// 第一句话都会弹一次「环境已重建」。标记由回合开始处用
+/// [`take_rebuilt_flag`] 取走（取用即清除，一个回合只提示一次）。
+fn rebuilt_sessions() -> &'static Mutex<HashSet<String>> {
+    static REBUILT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    REBUILT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn note_rebuilt(conversation_id: &str) {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return;
+    }
+    if let Ok(mut set) = rebuilt_sessions().lock() {
+        set.insert(cid.to_string());
+    }
+}
+
+/// 给绑在某个 cache id 上的**所有**会话打重建标记。
+///
+/// 容器按 cache id 共享（登录用户一台），底层剔除缓存时手里只有 cache id；
+/// 它上面的每个会话下次起回合都会用这台新容器，所以都要提示。
+fn note_rebuilt_for_cache(cache_id: &str) {
+    for conversation in conversations_for_cache_id(cache_id) {
+        note_rebuilt(&conversation);
+    }
+}
+
+/// 本会话上次环境绑定是否发生过「重建」；取用即清除。
+///
+/// 调用点固定在 [`resolve_turn_session`] 之后、回合真正开跑之前
+/// （`chat_service::session_inner`），由它决定要不要给用户一条提示。
+pub fn take_rebuilt_flag(conversation_id: &str) -> bool {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return false;
+    }
+    rebuilt_sessions()
+        .lock()
+        .map(|mut set| set.remove(cid))
+        .unwrap_or(false)
 }
 
 /// 生效的沙箱配额。
@@ -1589,6 +1634,54 @@ pub fn release(conversation_id: &str) {
     }
 }
 
+/// 会话删除时的容器处理：按**绑定粒度**分流。
+///
+/// 容器按 `cache_id` 绑定，粒度不一样：
+///
+/// - 匿名会话是会话级（`c:<conversation_id>:…`）——容器只服务这一个会话，
+///   删掉就该销毁；
+/// - 登录用户是用户级（`u:<user_key>:…`）——同一台容器服务该用户的其他会话和
+///   后续会话，删一个会话只该摘掉这条绑定。
+///
+/// 这是删除会话的**唯一**分岔点：桌面 IPC（`commands::delete_conversation`）与
+/// 网页 HTTP（`delete_conversation_handler`）都经 `ConversationStore::delete_conversation`
+/// 走到这里，两条入口不会各写一套而漂移。
+pub fn release_for_deleted_conversation(conversation_id: &str) {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return;
+    }
+    match binding_for(cid) {
+        Some(cache_id) if cache_id.starts_with("u:") => detach_conversation(cid),
+        _ => release(cid),
+    }
+}
+
+/// 只摘掉会话与容器的绑定，**不销毁容器**（登录用户级容器）。
+///
+/// 摘掉的东西：会话 → cache id 的绑定、local 档位会话缓存、接管页的 pin、
+/// envd 沙箱注册表里这一条、以及本会话的回合登记。容器本身保持运行，
+/// 该用户的其他会话 / 后续会话继续复用同一台。
+///
+/// 幂等：没有绑定、没有缓存、没有登记时都是空操作，重复调用不报错。
+pub fn detach_conversation(conversation_id: &str) {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = conversation_bindings().lock() {
+        map.remove(cid);
+    }
+    if let Ok(mut map) = local_cache().lock() {
+        map.remove(cid);
+    }
+    set_pinned(cid, false);
+    // envd 沙箱注册表按会话记：这条会话没了，记录也不该留着。
+    crate::env::sandbox_registry::forget(cid);
+    // 删除的会话不会再有回合；残留计数会让共享容器一直判成「在用」。
+    crate::run_activity::forget(cid);
+}
+
 /// 进程退出时统一回收。
 pub fn release_all() {
     let entries: Vec<Cached> = match cache().lock() {
@@ -1834,7 +1927,15 @@ fn acquire_docker(
             return Ok(hit);
         }
     }
-    let env = Arc::new(crate::env::docker::DockerEnv::create(spec)?);
+    let (created, outcome) = crate::env::docker::DockerEnv::create_reporting(spec)?;
+    let env = Arc::new(created);
+    if outcome == crate::env::docker::CreateOutcome::Rebuilt {
+        log::info!(
+            "sandbox rebuilt (docker) conversation={conversation_id} cache_id={cache_id} container={}",
+            env.container_name()
+        );
+        note_rebuilt(conversation_id);
+    }
     log::info!(
         "sandbox created (docker) conversation={conversation_id} cache_id={cache_id} container={}",
         env.container_name()
@@ -1996,6 +2097,7 @@ fn acquire_remote(
     };
     // 先查注册表：应用重启后缓存是空的，但沙箱可能还活着。不认回就会新建一个，
     // 旧的挂到超时才消失（实测攒了 26 个 e2b-envd-* 容器）。
+    let had_registry_entry = crate::env::sandbox_registry::lookup(conversation_id).is_some();
     let reattached =
         crate::env::sandbox_registry::reattach(conversation_id, &spec.template, |entry| {
             let env =
@@ -2006,6 +2108,13 @@ fn acquire_remote(
     let env = match reattached {
         Some(env) => env,
         None => {
+            // 注册表里本来有沙箱、这次认不回来（探活失败 / 换了模板）→ 重建。
+            if had_registry_entry {
+                log::info!(
+                    "sandbox rebuilt conversation={conversation_id} (registry entry not reusable)"
+                );
+                note_rebuilt(conversation_id);
+            }
             let env = RemoteEnv::create(&spec).context("create remote env for session")?;
             log::info!(
                 "sandbox created conversation={conversation_id} sandbox={} envd={}",
@@ -2064,6 +2173,8 @@ fn cached_docker_alive(
         env.container_name()
     );
     map.remove(conversation_id);
+    // 这一台本来有容器，这次必然重建：绑在它上面的会话下次起回合要收到提示。
+    note_rebuilt_for_cache(conversation_id);
     None
 }
 
@@ -2932,6 +3043,174 @@ mod tests {
         assert!(
             env_for_conversation_peek(id).is_none(),
             "release 必须同时清掉 docker 缓存"
+        );
+    }
+
+    /// 匿名会话的容器是会话级：删会话就该销毁。
+    #[test]
+    fn delete_anonymous_conversation_destroys_container() {
+        let conv = "conv-delete-anon";
+        let cache_id = "c:conv-delete-anon:docker:desktop:pointer-sandbox-desktop:latest";
+        let container = "pointer-sbx-delete-anon";
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(
+                cache_id.to_string(),
+                (
+                    Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container)),
+                    Instant::now(),
+                ),
+            );
+        }
+        remember_binding(conv, cache_id);
+        assert!(env_for_conversation_peek(conv).is_some());
+
+        release_for_deleted_conversation(conv);
+
+        assert!(
+            !docker_cache()
+                .lock()
+                .map(|map| map.contains_key(cache_id))
+                .unwrap_or(false),
+            "匿名会话的容器只服务这一个会话，删除即销毁"
+        );
+        assert!(env_for_conversation_peek(conv).is_none());
+        assert!(binding_for(conv).is_none());
+    }
+
+    /// 登录用户的容器是用户级：删会话只摘绑定，容器留给其他 / 后续会话。
+    #[test]
+    fn delete_user_conversation_keeps_container() {
+        let conv = "conv-delete-user";
+        let cache_id = "u:delete-user:docker:desktop:pointer-sandbox-desktop:latest";
+        let container = "pointer-sbx-delete-user";
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(
+                cache_id.to_string(),
+                (
+                    Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container)),
+                    Instant::now(),
+                ),
+            );
+        }
+        remember_binding(conv, cache_id);
+        set_pinned(conv, true);
+
+        release_for_deleted_conversation(conv);
+
+        assert!(
+            docker_cache()
+                .lock()
+                .map(|map| map.contains_key(cache_id))
+                .unwrap_or(false),
+            "登录用户的容器要留给该用户的其他 / 后续会话，不能销毁"
+        );
+        assert!(binding_for(conv).is_none(), "这一条绑定要摘掉");
+        assert!(!is_pinned(conv), "接管页的 pin 要清掉");
+    }
+
+    /// 登录用户多个会话删一个：其余会话仍能取到同一台容器。
+    #[test]
+    fn delete_one_of_user_conversations_keeps_container_for_the_rest() {
+        let a = "conv-multi-a";
+        let b = "conv-multi-b";
+        let cache_id = "u:multi:docker:desktop:pointer-sandbox-desktop:latest";
+        let container = "pointer-sbx-multi";
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(
+                cache_id.to_string(),
+                (
+                    Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container)),
+                    Instant::now(),
+                ),
+            );
+        }
+        remember_binding(a, cache_id);
+        remember_binding(b, cache_id);
+
+        release_for_deleted_conversation(a);
+
+        let still_cached = docker_cache().lock().ok().and_then(|map| {
+            map.get(cache_id)
+                .map(|(env, _)| env.container_name().to_string())
+        });
+        assert_eq!(still_cached.as_deref(), Some(container));
+        assert!(
+            env_for_conversation_peek(b).is_some(),
+            "同用户另一个会话仍要取到同一台容器"
+        );
+    }
+
+    /// 重建标记：首次创建不弹，重建弹一次，取用即清除。
+    #[test]
+    fn rebuilt_flag_fires_once_for_rebuild_only() {
+        let fresh = "conv-rebuilt-fresh";
+        assert!(
+            !take_rebuilt_flag(fresh),
+            "首次创建不能弹「环境已重建」"
+        );
+
+        let rebuilt = "conv-rebuilt-once";
+        note_rebuilt(rebuilt);
+        assert!(take_rebuilt_flag(rebuilt), "重建要提示一次");
+        assert!(
+            !take_rebuilt_flag(rebuilt),
+            "取用即清除：一个回合只弹一次"
+        );
+    }
+
+    /// 缓存里有、但容器已经停了被剔除 → 绑在它上面的会话打重建标记。
+    #[test]
+    fn stopped_container_marks_rebuild_for_bound_conversations() {
+        let conv = "conv-stopped-marks-rebuilt";
+        let cache_id = "u:stopped-marks:docker:desktop:pointer-sandbox-desktop:latest";
+        let container = "pointer-sbx-stopped-marks";
+        let env = Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container));
+        crate::env::docker::set_fake_container_running(container, false);
+        remember_binding(conv, cache_id);
+        let mut map: HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)> = HashMap::new();
+        map.insert(cache_id.to_string(), (env, Instant::now()));
+
+        assert!(cached_docker_alive(&mut map, cache_id).is_none());
+        assert!(
+            take_rebuilt_flag(conv),
+            "容器停了要重建，下一回合得告诉用户"
+        );
+    }
+
+    /// 摘绑定要幂等：重复调用不报错，也绝不碰容器。
+    #[test]
+    fn detach_conversation_is_idempotent() {
+        let conv = "conv-detach-idempotent";
+        let cache_id = "u:detach-idempotent:docker:desktop:pointer-sandbox-desktop:latest";
+        let container = "pointer-sbx-detach-idempotent";
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(
+                cache_id.to_string(),
+                (
+                    Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container)),
+                    Instant::now(),
+                ),
+            );
+        }
+        remember_binding(conv, cache_id);
+        set_pinned(conv, true);
+
+        detach_conversation(conv);
+        detach_conversation(conv);
+        detach_conversation("   ");
+
+        assert!(binding_for(conv).is_none());
+        assert!(!is_pinned(conv));
+        assert!(
+            docker_cache()
+                .lock()
+                .map(|map| map.contains_key(cache_id))
+                .unwrap_or(false),
+            "摘绑定不能销毁容器"
+        );
+        assert!(
+            env_for_conversation_peek(conv).is_none(),
+            "绑定摘掉后这个会话不该再看到容器"
         );
     }
 

@@ -114,6 +114,7 @@ entries! {
     "toast.computerCancelled" => "计算机操作已取消", "Computer use cancelled",
     "toast.subAgentStopped" => "子 Agent 已停止", "Sub-agent stopped",
     "toast.memoryUpdated" => "已更新记忆：{items}", "Memory updated: {items}",
+    "toast.environmentRebuilt" => "运行环境已重建，容器内的程序和未保存内容已重置", "The sandbox was rebuilt; running processes and unsaved state were reset",
     "toast.taskBoardTrimmed" => "任务板更新后已将较早 {count} 条对话从上下文排除", "After task board update, excluded earlier {count} messages from context",
     // errors
     "errors.generationStopped" => "已停止生成", "Generation stopped",

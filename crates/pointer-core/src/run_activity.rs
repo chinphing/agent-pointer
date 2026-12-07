@@ -66,6 +66,20 @@ pub fn has_active_turn(conversation_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 摘掉某个会话的登记（会话删除时用）。
+///
+/// 删除的会话不会再有回合，残留计数会让共享容器一直被判成「在用」，空闲清扫
+/// 永远等不到。正常路径上 guard 掉落就已经清零，这里只是兜住漏网的计数。
+pub fn forget(conversation_id: &str) {
+    let id = conversation_id.trim();
+    if id.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = active_turns().lock() {
+        map.remove(id);
+    }
+}
+
 /// 有回合在跑的会话数（诊断用）。
 pub fn active_conversation_count() -> usize {
     active_turns().lock().map(|map| map.len()).unwrap_or(0)

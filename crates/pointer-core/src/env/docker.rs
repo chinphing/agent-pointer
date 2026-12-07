@@ -1125,6 +1125,17 @@ impl DockerControl {
 /// 本地 Docker 后端 = Docker 控制面 + 共享 envd 数据面。
 pub type DockerEnv = EnvdBackedEnv<DockerControl>;
 
+/// [`DockerEnv::create_reporting`] 的结果：上层据此判断要不要提示「运行环境已重建」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateOutcome {
+    /// 之前没有这个容器，这次是首次创建。
+    Created,
+    /// 复用了规格一致的运行中容器（应用重启后认回），容器里的东西都还在。
+    Reused,
+    /// 之前有容器，但它被销毁后重建了（停了 / 规格变了 / 里面 envd 已死）。
+    Rebuilt,
+}
+
 impl DockerEnv {
     #[cfg(test)]
     pub(crate) fn fake_for_tests(container: &str) -> Self {
@@ -1190,11 +1201,19 @@ impl DockerEnv {
     /// 整段创建受 [`DOCKER_CREATE_DEADLINE`] 约束：引擎无响应时不会一条命令一条命令地
     /// 各等 30s，而是在总预算耗尽时立刻失败，并把半成品容器丢掉。
     pub fn create(spec: DockerSpec) -> Result<Self> {
+        Ok(Self::create_reporting(spec)?.0)
+    }
+
+    /// 同 [`Self::create`]，并报告这次是「新建 / 复用 / 重建」。
+    ///
+    /// 回合开始的提示靠它区分：**只有重建**才该告诉用户「容器里的程序没了」；
+    /// 首次创建、以及应用重启后认回原容器都不该弹。
+    pub fn create_reporting(spec: DockerSpec) -> Result<(Self, CreateOutcome)> {
         Self::create_using(spec, CreateBudget::new(DOCKER_CREATE_DEADLINE))
     }
 
     /// 与 [`Self::create`] 同一路径，只是预算由调用方给（测试注入替身 docker 用）。
-    fn create_using(spec: DockerSpec, budget: CreateBudget) -> Result<Self> {
+    fn create_using(spec: DockerSpec, budget: CreateBudget) -> Result<(Self, CreateOutcome)> {
         let container = spec.container.clone();
         // 先探引擎：假活时第一条控制面命令就会吃光总预算，用户干等 30 秒才看到
         // 「容器创建超时」。探不通直接返回（此时还没建任何东西，不需要清理）。
@@ -1226,7 +1245,7 @@ impl DockerEnv {
     /// `may_rebuild` = 就绪失败时允许「销毁后重建一次」：只有**复用**来的容器才给
     /// 这个额度（容器在跑、里面 envd 已死是最常见的坏状态，重建能自愈）。重建本身
     /// 走 [`Self::create_within_inner`] 并关掉额度，深度恒为 1。
-    fn create_within(spec: DockerSpec, budget: &CreateBudget) -> Result<Self> {
+    fn create_within(spec: DockerSpec, budget: &CreateBudget) -> Result<(Self, CreateOutcome)> {
         Self::create_within_inner(spec, budget, true)
     }
 
@@ -1234,7 +1253,7 @@ impl DockerEnv {
         spec: DockerSpec,
         budget: &CreateBudget,
         may_rebuild: bool,
-    ) -> Result<Self> {
+    ) -> Result<(Self, CreateOutcome)> {
         let workspace_host = spec
             .mounts
             .iter()
@@ -1257,9 +1276,12 @@ impl DockerEnv {
         );
         let fingerprint = spec.fingerprint(image_id.as_deref());
         let container = spec.container.as_str();
-        let reusable = Self::container_running_within(container, budget)?
-            && Self::container_fingerprint_within(container, budget)?.as_deref()
-                == Some(fingerprint.as_str());
+        let running = Self::container_running_within(container, budget)?;
+        let existing_fingerprint = Self::container_fingerprint_within(container, budget)?;
+        let reusable = running && existing_fingerprint.as_deref() == Some(fingerprint.as_str());
+        // 不能复用、但容器记录还在（停了 / 规格变了）→ 这次是**重建**：容器层里
+        // 装过的东西会没。容器根本不存在才是首次创建。
+        let outcome = create_outcome(reusable, existing_fingerprint.is_some());
 
         let vnc_password = if spec.tier == super::provider::Tier::Desktop {
             if reusable {
@@ -1354,7 +1376,7 @@ impl DockerEnv {
                 return Self::recover_ready_failure(spec, budget, reusable, may_rebuild, error);
             }
         }
-        Ok(env)
+        Ok((env, outcome))
     }
 
     /// 容器已经建好（或复用）但数据面 / 桌面没就绪：先销毁，别留「在跑但用不了」的残骸。
@@ -1370,14 +1392,16 @@ impl DockerEnv {
         reusable: bool,
         may_rebuild: bool,
         error: anyhow::Error,
-    ) -> Result<Self> {
+    ) -> Result<(Self, CreateOutcome)> {
         let container = spec.container.clone();
         Self::discard_partial_container(&container, budget);
         if !(reusable && may_rebuild) {
             return Err(error);
         }
         log::warn!("docker: 复用容器 {container} 但就绪失败（{error:#}）→ 销毁后重建一次");
+        // 复用来的容器被销毁重来：对用户就是「重建」，容器层里的东西已经没了。
         Self::create_within_inner(spec, budget, false)
+            .map(|(env, _)| (env, CreateOutcome::Rebuilt))
     }
 
     fn published_port(&self, container_port: &str) -> Option<u16> {
@@ -1515,6 +1539,18 @@ impl DockerEnv {
             ],
         )?;
         Ok(vnc_password_of(&out))
+    }
+}
+
+/// 这次 create 属于「首次创建 / 认回原容器 / 重建」哪一种。
+///
+/// `existed_before` 取自容器记录的规格标签：容器还在（哪怕停了 / 规格不符）就有值，
+/// 容器根本不存在才是 `false`。
+fn create_outcome(reusable: bool, existed_before: bool) -> CreateOutcome {
+    match (reusable, existed_before) {
+        (true, _) => CreateOutcome::Reused,
+        (false, true) => CreateOutcome::Rebuilt,
+        (false, false) => CreateOutcome::Created,
     }
 }
 
@@ -1813,7 +1849,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let docker = fake_docker_script(
             dir.path(),
-            "echo 'Error: No such image: pointer-sandbox-headless:latest' >&2\\nexit 1",
+            "echo 'Error: No such image: pointer-sandbox-headless:latest' >&2\nexit 1",
         );
         assert!(
             resolve_image_id(
@@ -2388,6 +2424,27 @@ mod tests {
             .count();
         assert!(rm_calls >= 2, "销毁复用容器 + 重建前的清理，实际：{log}");
         assert!(!state.exists(), "最终失败也要把重建出来的容器删掉");
+    }
+
+    /// 「重建」与「首次创建」必须分得开：前者要提示用户，后者不能弹。
+    #[test]
+    fn create_outcome_separates_rebuild_from_first_creation() {
+        assert_eq!(create_outcome(true, false), CreateOutcome::Reused);
+        assert_eq!(
+            create_outcome(true, true),
+            CreateOutcome::Reused,
+            "复用命中的容器没被销毁，不算重建"
+        );
+        assert_eq!(
+            create_outcome(false, true),
+            CreateOutcome::Rebuilt,
+            "容器本来在、这次被销毁重来"
+        );
+        assert_eq!(
+            create_outcome(false, false),
+            CreateOutcome::Created,
+            "第一次建容器不能算重建（否则每个新会话都弹提示）"
+        );
     }
 
     /// 启动清理只删 `exited` / `created`：`running` 的容器是重启后要复用的状态。

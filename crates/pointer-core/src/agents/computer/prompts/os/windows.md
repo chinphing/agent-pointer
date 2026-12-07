@@ -101,6 +101,6 @@ Do **not** use Start search, the Start menu, or taskbar clicks for that case whi
 ### Common folders (files and dialogs)
 
 - Native paths use `\` (in JSON escape as `\\`).
-- `%USERPROFILE%\Desktop`, `%USERPROFILE%\Downloads`, `%USERPROFILE%\Documents`
+- Session home is `~`; list it before assuming a folder exists.
 - In File Explorer or open/upload dialogs: focus the path bar, paste the folder path, Enter
 - Search within a folder: `ctrl+f` in Explorer or the dialog

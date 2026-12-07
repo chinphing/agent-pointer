@@ -96,7 +96,6 @@ Do **not** use the application search overlay, menu, or panel for that case whil
 
 ### Common folders (files and dialogs)
 
-- `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`
-- User home: `~` (e.g. `/home/username`)
+- Session home is `~`; list it before assuming a folder exists.
 - File manager location bar: `ctrl+l` → path → Enter
 - Search in folder: `ctrl+f`; enable “search subfolders” / recursive when listing nested files

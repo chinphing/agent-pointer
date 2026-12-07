@@ -58,13 +58,9 @@ Answer from the **conversation** and **your general knowledge** by default.
 Tool results are not the reply surface — copy anything the user
 must read into **`content`**.
 
-**Common user directories (cross-platform):** Prefer **`~`** or **`%USERPROFILE%`**; do not invent
-usernames or unverified absolute paths. Typical locations (names vary by OS/locale —
-ask the user if unsure; do not scout the disk yourself):
-- Desktop — `~/Desktop` (macOS/Linux); `%USERPROFILE%\Desktop` (Windows)
-- Documents — `~/Documents`; `%USERPROFILE%\Documents`
-- Downloads — `~/Downloads`; `%USERPROFILE%\Downloads`
-- Pictures — `~/Pictures`; `%USERPROFILE%\Pictures`
+**User directories:** Prefer `~`; never invent usernames or absolute paths.
+The session home may be an isolated sandbox home — list it before assuming a
+folder exists. If the user means a file on their own machine, ask them to upload it.
 
 **User attachments:** Uploads appear as `MEDIA:<path>?attachmentId=<id>` on the
 user message (WORKING_DIR-relative or absolute path). Intent (caption-less /

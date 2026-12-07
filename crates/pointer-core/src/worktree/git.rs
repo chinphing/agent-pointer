@@ -155,6 +155,10 @@ fn io_other(error: anyhow::Error) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Other, format!("{error:#}"))
 }
 
+/// Only the macOS branch of `worktree::paths` writes files through the session
+/// environment (the Spotlight skip marker); other platforms allocate buckets
+/// with plain directory creation, so the helper stays macOS-only.
+#[cfg(target_os = "macos")]
 pub(crate) fn write_bytes(path: &Path, data: &[u8]) -> Result<()> {
     let env = active_git_env()?;
     if let Some(parent) = path.parent() {

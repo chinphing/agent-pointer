@@ -7,12 +7,6 @@ use std::collections::HashMap;
 /// PowerShell preamble: console input/output and pipeline encoding → UTF-8 (no BOM).
 pub const POWERSHELL_UTF8_PREAMBLE: &str = "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); ";
 
-/// Multi-line block for `.ps1` job scripts (elevated runs).
-pub const POWERSHELL_UTF8_SETUP_BLOCK: &str =
-    "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$OutputEncoding = [System.Text.UTF8Encoding]::new($false)";
-
 pub fn command_already_sets_utf8(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     lower.contains("inputencoding")

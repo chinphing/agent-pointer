@@ -3,6 +3,10 @@
 // 全 crate 生效，但阶段 1 只强制 `tools/` `skills/` `plugins/` 三个模块——它们各自的
 // `mod.rs` 用 `#![deny(...)]` 覆盖这里的 allow。其余模块保持现状，阶段 3 逐个打开。
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+// future 嵌套深度（dispatcher 的 `tokio::spawn` → sub-agent 循环 → tool pass）已贴近默认
+// 上限 128，Windows 目标多出几条 cfg 分支后就会在 `Send` 检查上 overflow（nightly 视为
+// 未来的硬错误）。这里抬高上限修根因，不用 `#[allow]` 掩盖。
+#![recursion_limit = "512"]
 
 pub mod agent_events;
 pub mod agent_instance_scope;

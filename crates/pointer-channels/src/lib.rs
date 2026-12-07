@@ -1,4 +1,7 @@
 //! IM channel gateway: Webhook-first adapters for Feishu, DingTalk, WeCom, and Weixin (iLink).
+// The DingTalk stream `tokio::spawn` wraps the whole inbound agent future; its `Send`
+// check overflows the default 128 trait-solver recursion limit on Windows targets.
+#![recursion_limit = "512"]
 
 pub mod adapters;
 pub mod bridge;

@@ -1018,6 +1018,9 @@ mod tests {
     #[tokio::test]
     async fn session_user_id_override_keeps_login_user_workspace() {
         let _iso = isolate();
+        // 「钩子写进谁的树」只有在 per-user 树（容器档位）下才可区分：
+        // local 档位按单机单用户共用宿主目录，被覆盖者与登录者是同一棵。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let _env = EnvGuard::set(&[
             ("POINTER_SERVER_ADMIN_ACCOUNTS", "local-admin"),
             (SESSION_USER_ID_ENV, "fanwei1"),

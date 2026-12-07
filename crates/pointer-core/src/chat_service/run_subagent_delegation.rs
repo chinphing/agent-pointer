@@ -3212,6 +3212,8 @@ mod slot_cap_tests {
     #[test]
     fn background_slot_cap_uses_conversation_owner_settings() {
         let _data = isolate_app_data_dir();
+// 断言的是**容器档位**的 per-user 目录与按用户隔离（local 档位共用宿主目录）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let mut state = AppState::new();
         // 独立会话库：不写进程级 global store，避免测试互相污染。
         let store_dir = tempfile::tempdir().expect("store dir");

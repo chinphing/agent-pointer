@@ -445,19 +445,93 @@ pub struct DesktopEndpoint {
 /// 布局函数（`user_data_paths::ensure_user_layout`）自己不读配置，由调用方把这个判据
 /// 传进去。
 pub fn skill_bucket_mode_for_user(session_user_id: &str) -> SkillBucketMode {
+    match tier_for_user(session_user_id) {
+        Some(crate::env::provider::Tier::Local) | None => SkillBucketMode::Symlink,
+        Some(_) => SkillBucketMode::MountPoint,
+    }
+}
+
+/// 该用户**实际生效**的执行档位；拿不到配置 / 解析失败 → `None`。
+///
+/// 档位只在这里解析一次：`skill_bucket_mode_for_user` 与
+/// [`user_tier_is_local`] 都复用它，别处不要自己再拼一套判据
+/// （`env::tests::sandbox_tier_call_sites_are_whitelisted` 守着
+/// `sandbox_tier_configured()` 的调用点）。
+pub fn tier_for_user(session_user_id: &str) -> Option<crate::env::provider::Tier> {
+    // 单测要在同一进程里同时覆盖 local 与 container 两种口径：override 只作用在
+    // 这个唯一解析点上，不碰 `ProviderConfig::from_env()`（那里还决定后端）。
+    #[cfg(test)]
+    if let Some(tier) = test_tier_override() {
+        return Some(tier);
+    }
     let uid = session_user_id.trim();
     let resolved = crate::env::provider::ProviderConfig::from_env()
         .and_then(|config| config.resolve((!uid.is_empty()).then_some(uid)));
     match resolved {
-        Ok(env) if env.tier == crate::env::provider::Tier::Local => SkillBucketMode::Symlink,
-        Ok(_) => SkillBucketMode::MountPoint,
+        Ok(env) => Some(env.tier),
         Err(err) => {
-            log::warn!(
-                "skill bucket mode: resolve tier for user failed ({err:#}); fall back to symlink"
-            );
-            SkillBucketMode::Symlink
+            log::warn!("resolve tier for user failed ({err:#})");
+            None
         }
     }
+}
+
+/// 单测用：把「该用户实际生效的档位」强制成某个值。
+///
+/// local 与 container 两种口径在同一个 lib 测试进程里都要覆盖（隔离断言是
+/// container 的语义，共用目录是 local 的语义），而 `ProviderConfig::from_env()`
+/// 读的是进程级部署配置。override 只影响 [`tier_for_user`] 这一个判据，
+/// **不改** `ProviderConfig`（后端选择 / docker 决策照旧）。
+///
+/// 与 `storage::TestPointerHome` 同一约定：**先取 `storage::test_app_data_dir_lock()`**
+/// （两者都是进程级全局，靠那把锁串行化）。
+#[cfg(test)]
+pub(crate) struct TestTierOverride {
+    previous: Option<crate::env::provider::Tier>,
+}
+
+#[cfg(test)]
+static TEST_TIER_OVERRIDE: std::sync::Mutex<Option<crate::env::provider::Tier>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+impl TestTierOverride {
+    pub(crate) fn set(tier: crate::env::provider::Tier) -> Self {
+        let mut slot = TEST_TIER_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = slot.replace(tier);
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTierOverride {
+    fn drop(&mut self) {
+        let mut slot = TEST_TIER_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = self.previous.take();
+    }
+}
+
+#[cfg(test)]
+fn test_tier_override() -> Option<crate::env::provider::Tier> {
+    *TEST_TIER_OVERRIDE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 该用户是否走**宿主直跑**（`Tier::Local`）：没有沙箱，用户看见的就是宿主目录。
+///
+/// local 档位按**单机单用户**处理：多个账号共用同一套宿主 home / data，不建
+/// `users/<uid>` 树。解析失败按 `false`（保守：仍按 per-user 树，不把宿主家目录
+/// 当成某个账号的数据卷）。
+pub fn user_tier_is_local(session_user_id: &str) -> bool {
+    matches!(
+        tier_for_user(session_user_id),
+        Some(crate::env::provider::Tier::Local)
+    )
 }
 
 pub trait Environment: Send + Sync {
@@ -2202,7 +2276,7 @@ mod tests {
         ("session_sandbox.rs", System, "`{app_data}/session-sandboxes`", "沙箱根目录", "", 5),
         ("shell_env.rs", System, "`/etc/shells` + `which`", "探测宿主 shell", "", 3),
         ("skills/org_sync.rs", System, "`{app_data}/org-skills`、`{app_data}/org-plugins`、`{app_data}/user-skills-dist`（共享下发缓存）", "企业包缓存在应用数据目录，所有用户共用，不在任何用户卷内；模块内已无 `std::fs` 直连（处数 0），只剩 `cache_io()` 这一处 `host_env()`，见 `HOST_ENV_CALLERS`。用户树（`{home}/.pointer/skills|plugins/...`）的读写全部走调用方传入的 `&dyn Environment`", "", 0),
-        ("skills/shared_link.rs", UserVolume, "`~/.pointer/skills` 下的共享桶链接（Unix 符号链接 / Windows 目录联接 junction）", "**保留项**：共享桶的链接探测与创建；`Environment` 还没有 symlink / read_link / symlink_metadata API（`metadata` / `canonicalize` 会跟出链接，`is_symlink` 恒 false）；Windows junction 还要走 `CreateFileW` + `FSCTL_SET_REPARSE_POINT`，摘链接只能 `RemoveDirectoryW`（`remove_dir_all` 会顺着 junction 删掉共享树的真实内容）。建目录 / 改名 / 递归删除已走 `process_io()`", "保留项：补 symlink / reparse point API 后再迁剩下的 6 处；补之前只能用宿主调用", 6),
+        ("skills/shared_link.rs", UserVolume, "`~/.pointer/skills` 下的共享桶链接（Unix 符号链接 / Windows 目录联接 junction）", "**保留项**：共享桶的链接探测与创建；`Environment` 还没有 symlink / read_link / symlink_metadata API（`metadata` / `canonicalize` 会跟出链接，`is_symlink` 恒 false）；Windows junction 还要走 `CreateFileW` + `FSCTL_SET_REPARSE_POINT`，摘链接只能 `RemoveDirectoryW`（`remove_dir_all` 会顺着 junction 删掉共享树的真实内容）。建目录 / 改名 / 递归删除已走 `process_io()`", "保留项：补 symlink / reparse point API 后再迁剩下的 7 处（新增 `ensure_shared_bucket_link_keep_valid`：已有可用链接不重指，local 档位的桶归桌面壳启动管；判「目标还在」走 `Environment::metadata`，不新增宿主调用）；补之前只能用宿主调用", 7),
         ("storage.rs", System, "`{app_data}`（+ 每用户标记 `{app_data}/users/{key}/home/.pointer/legacy_settings_migration.done`、旧版 `~/.pointer`）", "应用数据目录的推导与创建——`host::app_data()` 的实现来源；每用户旧数据迁移标记也落在这里", "", 57),
         ("storage_migration.rs", UserVolume, "`{app_data}/users/{key}/home|data`（源是旧 `{app_data}`）", "**保留项**：一次性布局迁移，跑在部署期（应用启动），那时还没有任何会话；迁移的对象本身就是用户卷", "保留项：没有会话就没有 env；要迁得先给部署期一个显式的 `Bootstrap` 环境（设计 §11.4）", 12),
         ("task_board/persistence/sqlite.rs", System, "`{app_data}/task_boards`", "任务看板库目录", "", 1),
@@ -2211,7 +2285,7 @@ mod tests {
         ("tools/terminal_askpass.rs", System, "`host::temp` 下的口令桥接文件", "口令桥接仍在文件里，用户会话入口已拒绝", "", 1),
         ("ui_locale.rs", System, "宿主界面语言（`defaults`）", "读宿主语言", "", 1),
         ("unix_locale.rs", System, "宿主区域设置（`locale` / `defaults`）", "探测宿主区域设置", "", 2),
-        ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}`（`home` / `data` / `attachments/{conv}` / `memories`）", "**保留项**：用户卷路径的**定义处**——`users_root()` / `home` / `data` 的推导、建目录与跨用户拷贝是挂载表的输入，`env.home_root()` / `data_root()` 也由它给；消费方一律从环境取根，定义本身留在这里", "保留项：定义处不迁；迁的是消费方——本轮媒体尾巴（`media/*`、`webhook_attachment`、`media_generation/save`）与 `user_tree` 已全部改走环境（40）；main 的 `install_sources` 要区分「env 配了但目录不存在」（配错，WARN）与「一个都没找到」（正常，降级），目录存在与否只有宿主知道，再 +1 = 41；共享桶链接的摘除已交给 `skills/shared_link::remove_bucket_link`（junction 感知），本文件不再按平台分支", 41),
+        ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}`（`home` / `data` / `attachments/{conv}` / `memories`）", "**保留项**：用户卷路径的**定义处**——`users_root()` / `home` / `data` 的推导、建目录与跨用户拷贝是挂载表的输入，`env.home_root()` / `data_root()` 也由它给；消费方一律从环境取根，定义本身留在这里", "保留项：定义处不迁；迁的是消费方——本轮媒体尾巴（`media/*`、`webhook_attachment`、`media_generation/save`）与 `user_tree` 已全部改走环境（40）；main 的 `install_sources` 要区分「env 配了但目录不存在」（配错，WARN）与「一个都没找到」（正常，降级），目录存在与否只有宿主知道，再 +1 = 41；共享桶链接的摘除已交给 `skills/shared_link::remove_bucket_link`（junction 感知），本文件不再按平台分支；local 档位共用宿主目录（`host_layout` 读 `host_home_dir` / `app_data_dir`）与 `known_users` 补 local 操作者，再 +2 = 43；宿主布局复用启动建好的三桶时用 `symlink_metadata` 判「已存在」（断链也算，避免重指），再 +2 = 45", 45),
         ("workspace_service.rs", UserVolume, "宿主主目录下的工作区根（本地档位的目录选择器：列目录 / 建目录 / 选择校验）", "**保留项**：本地档位的目录选择器浏览的就是宿主文件系统（用户主目录、任意项目目录），会话环境只看得见该用户的 `home` / `data`，答不了「宿主上有哪些目录」；沙箱档位已全程走 `env`。这一层也不许构造整机环境（`session_layers_do_not_open_the_host_environment` 守着），所以本地分支的宿主访问只能留在这里并写明理由", "本地档位要改成 env 回答，前提是选择器只列会话环境可见的根（产品口径变更）；`dirs::home_dir()` 仍只留在 `host::`", 7),
     ];
 

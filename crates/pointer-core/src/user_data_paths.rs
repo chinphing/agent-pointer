@@ -91,29 +91,72 @@ pub fn users_root_under(base: &Path) -> PathBuf {
 ///
 /// 只读：不建目录、不写任何登记表。`anon` 是匿名会话的共享桶（其下还有会话层），
 /// 不属于任何登录用户，跳过。
+///
+/// local 档位不建 per-user 树，磁盘上不会有这些账号：所以除了扫盘，还要把
+/// 「会解析成 local 的账号」并进来（[`local_tier_operators`]），否则后台循环会
+/// 静默遍历到 0 个用户。
 pub fn known_users() -> Result<Vec<String>> {
     let root = users_root()?;
-    if !root.is_dir() {
-        return Ok(Vec::new());
-    }
     let mut users = Vec::new();
-    for entry in std::fs::read_dir(&root).with_context(|| format!("read {}", root.display()))? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
+    if root.is_dir() {
+        for entry in std::fs::read_dir(&root).with_context(|| format!("read {}", root.display()))? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name == crate::user_key::ANON_USER_KEY || name.starts_with('.') {
+                continue;
+            }
+            users.push(name.to_string());
+        }
+    }
+    users.sort();
+    users.dedup();
+    // local 档位不建 per-user 树（共用宿主目录），磁盘上看不到这些账号；后台循环
+    // （MCP watchdog / 技能 curator）却要按用户遍历。档位判据在
+    // [`crate::env::tier_for_user`]，这里只把「会解析成 local 的账号」补进来：
+    // standalone 的本地操作者 + `[environment.accounts]` 里写死 local 的账号 +
+    // admin 名单（`admin_tier = "local"` 时）。
+    for uid in local_tier_operators() {
+        let key = user_key(&uid);
+        if key.is_empty() || key == crate::user_key::ANON_USER_KEY {
             continue;
         }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name == crate::user_key::ANON_USER_KEY || name.starts_with('.') {
-            continue;
+        if !users.iter().any(|known| known == &key) {
+            users.push(key);
         }
-        users.push(name.to_string());
     }
     users.sort();
     users.dedup();
     Ok(users)
+}
+
+/// 会解析成 local 档位、因而**没有** per-user 树的账号 id。
+///
+/// 只回答「谁是 local 档位的操作者」，不建目录、不读会话库：配置来源与
+/// [`crate::env::tier_for_user`] 同源（`ProviderConfig`）。
+fn local_tier_operators() -> Vec<String> {
+    let Ok(cfg) = crate::env::provider::ProviderConfig::from_env() else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = Vec::new();
+    if crate::deployment_mode::is_standalone() {
+        ids.push(crate::platform_auth::LOCAL_USER_ID.to_string());
+    }
+    for (uid, tier) in &cfg.accounts {
+        if *tier == crate::env::provider::Tier::Local {
+            ids.push(uid.clone());
+        }
+    }
+    if cfg.admin_tier == crate::env::provider::AdminTier::Local {
+        ids.extend(cfg.admins.iter().cloned());
+    }
+    ids.retain(|uid| !uid.trim().is_empty());
+    ids
 }
 
 /// Host directory for one identity: `{users}/{user_key}` or `{users}/anon/{conversation}`.
@@ -151,13 +194,40 @@ pub fn user_data_host(
 
 /// Logged-in users ignore `conversation_id`. Anonymous sessions require it.
 pub fn user_home_host_root(session_user_id: &str, conversation_id: &str) -> Result<PathBuf> {
-    user_home_host(&users_root()?, session_user_id, conversation_id)
+    Ok(user_roots(session_user_id, conversation_id)?.0)
 }
 
 pub fn user_data_host_root(session_user_id: &str, conversation_id: &str) -> Result<PathBuf> {
-    let root = user_data_host(&users_root()?, session_user_id, conversation_id)?;
+    let root = user_roots(session_user_id, conversation_id)?.1;
     ensure_data_layout(&root)?;
     Ok(root)
+}
+
+/// 该用户的宿主两棵树 `(home, data)`。
+///
+/// - **有身份 + local 档位**：宿主那一套——真实家目录 + 宿主 `{app_data}`，
+///   不建 `users/<uid>`。local 按**单机单用户**处理，多个账号共用同一套目录，
+///   所以「登录前后」看到的是同一份技能 / 记忆 / 附件。
+/// - **其余档位**（headless / desktop 容器）：`users/<user_key>/{home,data}`，
+///   容器挂载的就是这两棵宿主目录。
+/// - **匿名会话**（空用户 id）：`users/anon/{conversation}`。没有身份就没有
+///   「单用户」可言，任何档位都不与登录用户共用一棵树，仍按会话隔离。
+///
+/// 这是 per-user 路径**唯一**的档位判据：容器挂载计划（`user_home_host` /
+/// `ensure_user_layout_at` 这类显式传 `users_root` 的入口）不走这里。
+fn user_roots(session_user_id: &str, conversation_id: &str) -> Result<(PathBuf, PathBuf)> {
+    let uid = session_user_id.trim();
+    if !uid.is_empty() && crate::env::user_tier_is_local(uid) {
+        return Ok((
+            crate::storage::host_home_dir()?,
+            crate::storage::app_data_dir()?,
+        ));
+    }
+    let root = users_root()?;
+    Ok((
+        user_home_host(&root, uid, conversation_id)?,
+        user_data_host(&root, uid, conversation_id)?,
+    ))
 }
 
 /// Host path of the identity's default project workspace.
@@ -174,7 +244,7 @@ pub fn default_workspace_host_path(
     session_user_id: &str,
     conversation_id: &str,
 ) -> Result<PathBuf> {
-    let data = user_data_host(&users_root()?, session_user_id, conversation_id)?;
+    let data = user_roots(session_user_id, conversation_id)?.1;
     Ok(crate::workspace_resolve::default_workspace_under_data(&data))
 }
 
@@ -239,10 +309,25 @@ pub fn looks_like_default_workspace_path(path: &Path) -> bool {
         .components()
         .filter_map(|part| part.as_os_str().to_str())
         .collect();
-    let Some(tail) = parts.len().checked_sub(3).map(|start| &parts[start..]) else {
+    if let Some(tail) = parts.len().checked_sub(3).map(|start| &parts[start..]) {
+        // 容器 / per-user 形态：`.../users/<key>/data/workspaces/default`
+        if tail == ["data", "workspaces", "default"] && parts.contains(&"users") {
+            return true;
+        }
+    }
+    // local 档位：默认工作区就是宿主 app data 下那一份（没有 per-user 段），
+    // 形状和 `/tmp/workspaces/default` 无法区分，只能和真实路径比。
+    let Ok(app_data) = crate::storage::app_data_dir() else {
         return false;
     };
-    tail == ["data", "workspaces", "default"] && parts.contains(&"users")
+    let expected = crate::workspace_resolve::default_workspace_under_data(&app_data);
+    if path == expected {
+        return true;
+    }
+    matches!(
+        (path.canonicalize(), expected.canonicalize()),
+        (Ok(actual), Ok(expected)) if actual == expected
+    )
 }
 
 pub fn attachments_host_dir(session_user_id: &str, conversation_id: &str) -> Result<PathBuf> {
@@ -358,13 +443,58 @@ impl SkillBucketMode {
 
 /// Create `home/` and `data/` for this identity and copy install-tree packages
 /// into `home/.pointer/.../system` when those names are not already present.
+///
+/// local 档位（**有身份**）不建 `users/<uid>`，直接返回宿主布局（[`host_layout`]）：
+/// 设置页、会话绑定、工作区解析都走这个入口，档位只在这里判一次。
 pub fn ensure_user_layout(
     session_user_id: &str,
     conversation_id: &str,
     buckets: SkillBucketMode,
 ) -> Result<UserLayout> {
-    ensure_user_layout_at(&users_root()?, session_user_id, conversation_id, buckets)
+    let uid = session_user_id.trim();
+    if !uid.is_empty() && crate::env::user_tier_is_local(uid) {
+        return host_layout(uid);
+    }
+    ensure_user_layout_at(&users_root()?, uid, conversation_id, buckets)
 }
+
+/// local 档位（单机单用户）的宿主布局：`home` 就是**真实家目录**，`data` 就是宿主
+/// `{app_data}`——**不建 `users/<uid>`**。
+///
+/// local 档位不做多账号隔离：同一台机器上的多个账号共用 `~/.pointer`。桌面壳启动时
+/// 在真实家目录建好的三桶（`~/.pointer/skills/{user,system,org}`）就是这套布局的技能
+/// 根，所以登录前后看到的是同一套目录，也不再需要第二次建链接。
+///
+/// 旧数据：已经存在的 `users/<uid>` **不删、不迁移**，只在这里打一条 INFO 说明已被
+/// 忽略（`log_once` 去重，不会按请求刷屏）。
+pub fn host_layout(session_user_id: &str) -> Result<UserLayout> {
+    let uid = session_user_id.trim();
+    if !uid.is_empty() {
+        if let Ok(legacy) = users_root().map(|root| root.join(user_key(uid))) {
+            if legacy.is_dir() {
+                crate::log_once::log_when_changed(
+                    CHANNEL_LOCAL_LAYOUT,
+                    format!(
+                        "user layout: local 档位使用真实家目录，忽略旧的 per-user 树 {}（不删、不迁移）",
+                        legacy.display()
+                    ),
+                );
+            }
+        }
+    }
+    ensure_layout_at_roots(
+        crate::storage::host_home_dir()?,
+        crate::storage::app_data_dir()?,
+        SkillBucketMode::Symlink,
+        // 真实家目录的三桶归**桌面壳启动**（`ensure_host_skill_buckets`）管：
+        // 已存在就原样用，绝不重指。否则一个临时 app data（单测 / 集成测试）
+        // 会把开发机真实的 `~/.pointer/skills/{system,org}` 指到临时目录。
+        true,
+    )
+}
+
+/// local 档位「旧 per-user 树被忽略」日志通道。
+const CHANNEL_LOCAL_LAYOUT: &str = "local host layout";
 
 pub fn ensure_user_layout_at(
     users_root: &Path,
@@ -372,8 +502,25 @@ pub fn ensure_user_layout_at(
     conversation_id: &str,
     buckets: SkillBucketMode,
 ) -> Result<UserLayout> {
-    let home = user_home_host(users_root, session_user_id, conversation_id)?;
-    let data = user_data_host(users_root, session_user_id, conversation_id)?;
+    ensure_layout_at_roots(
+        user_home_host(users_root, session_user_id, conversation_id)?,
+        user_data_host(users_root, session_user_id, conversation_id)?,
+        buckets,
+        false,
+    )
+}
+
+/// [`ensure_user_layout_at`] 的本体：只认 `home` / `data` 两个根，不再关心它们
+/// 是不是 `users/<uid>` 形态。
+///
+/// 拆开是为了让 local 档位的**宿主布局**（[`host_layout`]）复用同一套目录骨架、
+/// 软链与安装源复制逻辑——两条路径建出来的树形态必须一致，只是根不同。
+fn ensure_layout_at_roots(
+    home: PathBuf,
+    data: PathBuf,
+    buckets: SkillBucketMode,
+    keep_existing_buckets: bool,
+) -> Result<UserLayout> {
     let created_home = !home.exists();
     std::fs::create_dir_all(home.join(".pointer").join("skills").join("user"))
         .with_context(|| format!("create {}", home.display()))?;
@@ -395,6 +542,28 @@ pub fn ensure_user_layout_at(
     let skills_copied = if buckets.is_mount_point() {
         ensure_real_skill_mount_point(&skills_system)?;
         ensure_real_skill_mount_point(&skills_org)?;
+        0
+    } else if keep_existing_buckets {
+        // 宿主布局（真实家目录）：三桶归**桌面壳启动**建与修，这里只复用，绝不重指。
+        // 判据用 `symlink_metadata`（断链也算「已存在」）：一个临时 app data
+        // （单测 / 集成测试）若重指了真实家目录的桶，开发机的技能库就被指走了。
+        // 只有**完全缺失**的桶才补建——新机器上还没跑过桌面启动时不至于没有技能根。
+        for (bucket, is_system) in [(&skills_system, true), (&skills_org, false)] {
+            if std::fs::symlink_metadata(bucket).is_ok() {
+                continue;
+            }
+            let linked = if is_system {
+                link_system_skills_bucket(bucket)
+            } else {
+                link_org_skills_bucket(bucket)
+            };
+            if let Err(err) = linked {
+                log::warn!(
+                    "user layout: shared skills bucket link failed ({err:#}); PathMap overlay will serve shared tree"
+                );
+                let _ = std::fs::create_dir_all(bucket);
+            }
+        }
         0
     } else {
         match link_system_skills_bucket(&skills_system) {
@@ -457,10 +626,9 @@ pub fn ensure_user_layout_at(
     )?;
 
     log::info!(
-        "user layout: user={} conversation={} created_home={created_home} skills_copied={skills_copied} plugins_copied={plugins_copied} agents_copied={agents_copied} home={}",
-        session_user_id.trim(),
-        conversation_id.trim(),
-        home.display()
+        "user layout: created_home={created_home} skills_copied={skills_copied} plugins_copied={plugins_copied} agents_copied={agents_copied} home={} data={}",
+        home.display(),
+        data.display()
     );
     Ok(UserLayout {
         home,
@@ -783,11 +951,44 @@ mod tests {
         assert!(user_home_host_root("", "").is_err());
     }
 
+    /// local 档位（单机单用户）：默认工作区落在**宿主 data** 下，不建 `users/<uid>`；
+    /// 多个账号共用同一套目录（不做多账号隔离）。
     #[test]
-    fn default_user_workspace_lives_in_user_data_tree() {
+    fn default_user_workspace_lives_in_host_data_tree_in_local_tier() {
         let _guard = crate::storage::test_app_data_dir_lock();
         let temp = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let home = temp.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home.join(".pointer"));
+
+        let dir = default_user_workspace("portal:fanwei1").unwrap();
+        let rel = dir
+            .strip_prefix(temp.path())
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert_eq!(rel, "workspaces/default", "local 档位不建 users/<uid>");
+        assert!(dir.is_dir(), "default workspace must be created");
+        assert_eq!(
+            default_user_workspace("portal:other").unwrap(),
+            dir,
+            "local 档位多个账号共用同一套宿主目录"
+        );
+        assert!(!temp.path().join("users").exists(), "local 档位不建 users/");
+
+        assert!(default_user_workspace("").is_err());
+        assert!(default_session_workspace("", "").is_err());
+    }
+
+    /// 容器档位：默认工作区仍是 `users/<user_key>/data/workspaces/default`，按用户隔离。
+    #[test]
+    fn default_user_workspace_lives_in_user_data_tree_in_container_tier() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let home = temp.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home.join(".pointer"));
 
         let dir = default_user_workspace("portal:fanwei1").unwrap();
         let rel = dir
@@ -797,6 +998,11 @@ mod tests {
             .replace('\\', "/");
         assert_eq!(rel, "users/portal-fanwei1/data/workspaces/default");
         assert!(dir.is_dir(), "default workspace must be created");
+        assert_ne!(
+            default_user_workspace("portal:other").unwrap(),
+            dir,
+            "容器档位按用户隔离"
+        );
 
         assert!(default_user_workspace("").is_err());
         assert!(default_session_workspace("", "").is_err());
@@ -807,6 +1013,8 @@ mod tests {
         let _guard = crate::storage::test_app_data_dir_lock();
         let temp = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let home = temp.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home.join(".pointer"));
 
         let dir = default_session_workspace("portal:fanwei1", "conv-1").unwrap();
         assert!(is_default_workspace_path("portal:fanwei1", "conv-1", &dir).unwrap());
@@ -825,12 +1033,8 @@ mod tests {
             Path::new("/tmp/other")
         )
         .unwrap());
-        assert!(!is_default_workspace_path(
-            "portal:other",
-            "conv-1",
-            &dir
-        )
-        .unwrap());
+        // local 档位：别的账号看到的是**同一个**默认工作区（共用宿主目录）。
+        assert!(is_default_workspace_path("portal:other", "conv-1", &dir).unwrap());
 
         assert!(looks_like_default_workspace_path(&dir));
         assert!(!looks_like_default_workspace_path(Path::new(
@@ -839,6 +1043,24 @@ mod tests {
         assert!(!looks_like_default_workspace_path(Path::new(
             "/tmp/users/a/data/workspaces/demo"
         )));
+    }
+
+    /// 容器档位：默认工作区按用户隔离，别的账号不认这个路径。
+    #[test]
+    fn default_workspace_is_per_user_in_container_tier() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let home = temp.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home.join(".pointer"));
+
+        let dir = default_session_workspace("portal:fanwei1", "conv-1").unwrap();
+        assert!(is_default_workspace_path("portal:fanwei1", "conv-1", &dir).unwrap());
+        assert!(
+            !is_default_workspace_path("portal:other", "conv-1", &dir).unwrap(),
+            "容器档位别的账号不能共用默认工作区"
+        );
     }
 
     /// app data 不可用时，「是不是默认工作区」无从判断——不能当成 false。
@@ -949,14 +1171,117 @@ mod tests {
         );
     }
 
+    /// local 档位：媒体目录落在宿主 `{app_data}` 下（共用），不建 `users/<uid>`。
     #[test]
-    fn media_dirs_are_created_under_user_data() {
+    fn media_dirs_are_created_under_host_data_in_local_tier() {
         let _guard = crate::storage::test_app_data_dir_lock();
         let temp = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let home = temp.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home.join(".pointer"));
+        let dir = media_chat_host_dir("alice", "conv-1").unwrap();
+        assert!(dir.is_dir());
+        assert!(dir.starts_with(temp.path()), "{}", dir.display());
+        assert!(!dir.to_string_lossy().contains("users"), "{}", dir.display());
+        assert!(dir.to_string_lossy().contains("media"));
+        // 两个账号共用同一套媒体目录（local 不做多账号隔离）。
+        assert_eq!(media_chat_host_dir("bob", "conv-1").unwrap(), dir);
+    }
+
+    /// 容器档位：媒体目录仍在该用户的 `users/<uid>/data` 下，按用户隔离。
+    #[test]
+    fn media_dirs_are_created_under_user_data_in_container_tier() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let home = temp.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home.join(".pointer"));
         let dir = media_chat_host_dir("alice", "conv-1").unwrap();
         assert!(dir.is_dir());
         assert!(dir.to_string_lossy().contains("users"));
         assert!(dir.to_string_lossy().contains("media"));
+        assert_ne!(media_chat_host_dir("bob", "conv-1").unwrap(), dir);
+    }
+
+    /// local 档位「多账号共用同一套宿主目录」的正向断言：home / data 都指向宿主那一套，
+    /// 且不建 `users/<uid>`；匿名会话仍按会话隔离。
+    #[test]
+    fn local_tier_shares_one_host_home_across_accounts() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let home = temp.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home.join(".pointer"));
+
+        let host_home = crate::storage::host_home_dir()
+            .expect("host home")
+            .canonicalize()
+            .expect("host home exists");
+        let app_data = temp.path().canonicalize().expect("app data");
+
+        for uid in ["alice", "portal:bob"] {
+            assert_eq!(
+                user_home_host_root(uid, "").unwrap(),
+                crate::storage::host_home_dir().unwrap(),
+                "{uid} 的 home 必须是宿主家目录"
+            );
+            assert_eq!(
+                user_data_host_root(uid, "").unwrap(),
+                crate::storage::app_data_dir().unwrap(),
+                "{uid} 的 data 必须是宿主 app data"
+            );
+            assert!(
+                !users_root().unwrap().join(user_key(uid)).exists(),
+                "{uid} 不该有 per-user 树"
+            );
+        }
+        let alice = ensure_user_layout("alice", "", SkillBucketMode::Symlink).unwrap();
+        let bob = ensure_user_layout("portal:bob", "", SkillBucketMode::Symlink).unwrap();
+        assert_eq!(alice.home, bob.home, "local 档位共用同一个 home");
+        assert_eq!(alice.data, bob.data, "local 档位共用同一个 data");
+        assert_eq!(alice.home.canonicalize().unwrap(), host_home);
+        assert_eq!(alice.data.canonicalize().unwrap(), app_data);
+
+        // 匿名会话没有身份，仍按会话隔离（不与登录用户共用）。
+        let anon_a = user_home_host_root("", "conv-a").unwrap();
+        let anon_b = user_home_host_root("", "conv-b").unwrap();
+        assert_ne!(anon_a, anon_b, "匿名会话仍按会话隔离");
+        assert!(anon_a.to_string_lossy().contains("users"));
+    }
+
+    /// 容器档位：同一个用户固定一棵树，不同用户互不共用。
+    #[test]
+    fn container_tier_keeps_per_user_trees() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let home = temp.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home.join(".pointer"));
+
+        let alice = ensure_user_layout("alice", "", SkillBucketMode::MountPoint).unwrap();
+        let bob = ensure_user_layout("bob", "", SkillBucketMode::MountPoint).unwrap();
+        assert_ne!(alice.home, bob.home);
+        assert!(alice.home.ends_with("home"));
+        assert!(alice.home.starts_with(temp.path()));
+    }
+
+    /// local 档位不建 per-user 树，但后台循环要能列出操作者（否则 MCP watchdog /
+    /// 技能 curator 会静默遍历到 0 个用户）。
+    #[test]
+    fn known_users_includes_local_operators_without_user_trees() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let home = temp.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(home.join(".pointer"));
+
+        assert!(!users_root().unwrap().exists(), "local 档位没有 users/ 目录");
+        let users = known_users().unwrap();
+        assert!(
+            users.iter().any(|uid| uid == crate::platform_auth::LOCAL_USER_ID),
+            "standalone 的本地操作者必须出现在已知用户里: {users:?}"
+        );
     }
 }

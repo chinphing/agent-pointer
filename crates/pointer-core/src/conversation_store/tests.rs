@@ -215,6 +215,9 @@ mod tests {
 
     #[test]
     fn reconcile_default_project_is_per_session_user() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        // 默认项目按用户建是**容器档位**的口径（local 档位多账号共用宿主目录）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let dir = TempDir::new().unwrap();
         // 显式目录：`open_in_dir` 已接收根目录，无需改写 POINTER_APP_DATA_DIR。
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
@@ -392,6 +395,8 @@ mod tests {
     #[test]
     fn legacy_default_project_moves_to_default_workspace_once() {
         let _guard = crate::storage::test_app_data_dir_lock();
+        // 迁移目标是该用户的 per-user 默认工作区（容器档位口径）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let uid = "portal:fanwei1";

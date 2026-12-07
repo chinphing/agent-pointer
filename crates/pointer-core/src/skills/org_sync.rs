@@ -428,7 +428,8 @@ pub fn materialize_org_for_user(
             );
             return Ok(0);
         }
-        match crate::skills::shared_link::ensure_shared_bucket_link(&user_root, &cache) {
+        // 已有可用链接就保持（local 档位的桶归桌面壳启动管），只有断链 / 缺失才建。
+        match crate::skills::shared_link::ensure_shared_bucket_link_keep_valid(&user_root, &cache) {
             Ok(created) => {
                 log::info!(
                     "org materialize: skills link user={} created={created} dest={}",

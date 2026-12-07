@@ -459,10 +459,13 @@ fn local_chat_media_still_reads_host_file() {
     pointer_core::deployment_mode::init_from_env();
 
     let uid = "chat-media-local-test";
-    let rel = "data:notes/pic.png";
+    // local 档位的数据根就是宿主 `{app_data}`（没有 `users/<uid>` 这一层），
+    // 所以测试只用自己独占的子目录，绝不删数据根的任何上级目录。
+    let scratch = "local-media-it";
+    let rel = "data:local-media-it/pic.png";
     let data_root = pointer_core::user_data_paths::user_data_host_root(uid, "").expect("user data");
-    let user_dir = data_root.parent().expect("user dir").to_path_buf();
-    let target = data_root.join("notes").join("pic.png");
+    let scratch_dir = data_root.join(scratch);
+    let target = scratch_dir.join("pic.png");
     std::fs::create_dir_all(target.parent().expect("parent")).expect("dirs");
     std::fs::write(&target, PNG_BYTES).expect("write host file");
 
@@ -492,7 +495,7 @@ fn local_chat_media_still_reads_host_file() {
     assert_eq!(mime, "image/png");
     assert_eq!(name, "pic.png");
 
-    let _ = std::fs::remove_dir_all(&user_dir);
+    let _ = std::fs::remove_dir_all(&scratch_dir);
 }
 
 #[test]

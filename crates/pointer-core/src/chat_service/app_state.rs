@@ -3479,6 +3479,8 @@ mod active_main_task_board_tests {
     #[test]
     fn shared_provider_visible_to_user_with_empty_overlay() {
         let _guard = isolate_app_data_dir();
+// 断言的是**容器档位**的 per-user 目录与按用户隔离（local 档位共用宿主目录）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         // 共享层：org 配好 deepseek + 密钥（落盘时加密，读回解密）。
         let mut share = UserSettings::default();
         share.providers = vec![provider_fixture("deepseek", "sk-share-org", None)];
@@ -4550,6 +4552,8 @@ mod user_runtime_settings_tests {
     #[test]
     fn settings_view_reads_overlay_without_session_thread_local() {
         let _guard = isolate_app_data_dir();
+// 断言的是**容器档位**的 per-user 目录与按用户隔离（local 档位共用宿主目录）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let state = desktop_state("desk-user");
         crate::storage::save_user_runtime_overlay(
             "desk-user",
@@ -4592,6 +4596,8 @@ mod user_runtime_settings_tests {
     #[test]
     fn desktop_save_writes_user_overlay_and_reads_back() {
         let guard = isolate_app_data_dir();
+// 断言的是**容器档位**的 per-user 目录与按用户隔离（local 档位共用宿主目录）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         // 桌面端入口的等价写法：操作者由入口显式赋值（库内不再回落进程级登录态）。
         let _operator = crate::session_user_env::SessionUserIdGuard::enter("desk-user".to_string());
         let mut state = desktop_state("desk-user");
@@ -4664,6 +4670,8 @@ mod user_runtime_settings_tests {
     #[test]
     fn desktop_read_ignores_system_user_settings() {
         let guard = isolate_app_data_dir();
+// 断言的是**容器档位**的 per-user 目录与按用户隔离（local 档位共用宿主目录）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let state = desktop_state("desk-user");
 
         let mut legacy = UserSettings::default();
@@ -4699,6 +4707,8 @@ mod user_runtime_settings_tests {
     #[test]
     fn effective_settings_for_applies_explicit_user_overlay() {
         let _guard = isolate_app_data_dir();
+// 断言的是**容器档位**的 per-user 目录与按用户隔离（local 档位共用宿主目录）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let state = desktop_state("desk-user");
         crate::storage::save_user_runtime_overlay(
             "conv-user",
@@ -4744,6 +4754,8 @@ mod user_runtime_settings_tests {
     #[test]
     fn effective_settings_for_session_uses_conversation_owner() {
         let _guard = isolate_app_data_dir();
+// 断言的是**容器档位**的 per-user 目录与按用户隔离（local 档位共用宿主目录）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let state = desktop_state("desk-user");
         crate::storage::save_user_runtime_overlay(
             "conv-owner",

@@ -322,6 +322,8 @@ mod tests {
         let _guard = crate::storage::test_app_data_dir_lock();
         let temp = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+// 断言的是**容器档位**的 per-user 目录与按用户隔离（local 档位共用宿主目录）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let media = temp
             .path()
             .join("conversation-media")

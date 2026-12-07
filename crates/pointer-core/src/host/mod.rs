@@ -162,9 +162,33 @@ mod tests {
 
     #[test]
     fn user_home_requires_an_identity() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        // 「用户 home 是 `users/<uid>/home`」是容器档位的形状；
+        // local 档位按单机单用户返回真实家目录（见 `user_data_paths` 的 local 断言）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         assert!(user_home("  ").is_err(), "空用户 id 不能解析用户树");
         let dir = user_home("user-1").expect("user_home");
         assert!(dir.ends_with("home"), "{}", dir.display());
+    }
+
+    /// local 档位：用户 home 就是**真实家目录**（单机单用户，不建 per-user 树）。
+    #[test]
+    fn user_home_is_the_host_home_in_local_tier() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().expect("temp");
+        let _home = crate::storage::TestPointerHome::set(temp.path().join("host-home/.pointer"));
+        assert!(user_home("  ").is_err(), "空用户 id 不能解析用户树");
+        let dir = user_home("user-1").expect("user_home");
+        assert_eq!(
+            dir,
+            crate::storage::host_home_dir().expect("host home"),
+            "local 档位没有 per-user home 这一层"
+        );
+        assert_eq!(
+            user_home("user-2").expect("user_home"),
+            dir,
+            "local 档位多个账号共用同一个 home"
+        );
     }
 
     #[test]

@@ -96,9 +96,11 @@ pub(crate) fn is_file_in(env: &dyn Environment, path: &Path) -> bool {
 /// `Path::canonicalize` 问宿主。用户按 rel 自带的会话段（或显式 actor）定位；
 /// 纯路径推导，不建目录（读路径不该有副作用）。
 fn user_volume_env(uid: &str, conversation_id: &str) -> Result<Arc<dyn Environment>> {
-    let users = crate::user_data_paths::users_root()?;
-    let home = crate::user_data_paths::user_home_host(&users, uid, conversation_id)?;
-    let data = crate::user_data_paths::user_data_host(&users, uid, conversation_id)?;
+    // 走 tier-aware 的宿主两棵树：local 档位是宿主那一套（真实家目录 + `{app_data}`），
+    // 其余档位是 `users/<uid>/{home,data}`。这里不能自己拼 `users_root`——那会让
+    // 「写进去」与「读回来」判到两棵不同的树上。
+    let home = crate::user_data_paths::user_home_host_root(uid, conversation_id)?;
+    let data = crate::user_data_paths::user_data_host_root(uid, conversation_id)?;
     let workspace = data.join("workspaces");
     Ok(Arc::new(crate::env::LocalEnv::for_user(home, data, workspace)))
 }

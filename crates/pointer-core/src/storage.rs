@@ -279,6 +279,34 @@ pub fn pointer_home_dir() -> Result<PathBuf> {
     resolve_pointer_home(std::env::var("POINTER_HOME").ok().as_deref())
 }
 
+/// 宿主「真实家目录」：`{home}`，即 `~/.pointer` 的父目录。
+///
+/// local 档位按单机单用户处理，用户可见范围就是这一套宿主目录（home = 本函数，
+/// data = [`app_data_dir`]），不再有 `users/<uid>/home` 这一层。
+///
+/// 由 [`pointer_home_dir`] 反推而不是直接 `dirs::home_dir()`：`POINTER_HOME`
+/// 覆盖时必须跟着走，否则测试与多环境隔离会把用户文件写进真实主目录。
+pub fn host_home_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    {
+        // 单测**绝不**能落到真实家目录：local 档位的宿主布局会建/改
+        // `~/.pointer/skills/{system,org}` 的链接，跑一次就会把开发机的真实技能桶
+        // 指向临时目录。用例没有显式 `TestPointerHome` 时，落到本进程隔离的
+        // app data 下（与 `data_dir()` 的测试兜底同源）。
+        if test_pointer_home_override().is_none() {
+            return Ok(data_dir()?.join("host-home"));
+        }
+    }
+    let pointer_home = pointer_home_dir()?;
+    match pointer_home.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => Ok(parent.to_path_buf()),
+        _ => Err(anyhow!(
+            "无法从 {} 反推用户主目录（POINTER_HOME 指向了根目录？）",
+            pointer_home.display()
+        )),
+    }
+}
+
 /// 同 [`pointer_home_dir`]，但不创建目录（只判断路径是否存在时用）。
 pub fn pointer_home_dir_no_create() -> Option<PathBuf> {
     #[cfg(test)]
@@ -1976,6 +2004,8 @@ mod platform_model_catalog_cache_tests {
     #[test]
     fn platform_catalog_cache_round_trips_without_touching_user_settings() {
         let _lock = test_app_data_dir_lock();
+// 断言的是**容器档位**的 per-user 目录与按用户隔离（local 档位共用宿主目录）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let dir = tempfile::tempdir().expect("temp data dir");
         set_test_app_data_dir(dir.path().to_path_buf());
         // 桌面端入口的等价写法：操作者由入口显式赋值。
@@ -2172,6 +2202,9 @@ mod legacy_migration_tests {
 
     fn with_temp_data_dir<F: FnOnce(&Path)>(f: F) {
         let _lock = test_app_data_dir_lock();
+        // 这些用例断言的是**容器档位**的 per-user 树（`users/<uid>/…`）与按用户隔离；
+        // local 档位按单机单用户共用宿主目录，口径不同。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let dir = std::env::temp_dir().join(format!(
             "pointer-legacy-migration-{}-{:?}",
             std::process::id(),
@@ -2396,6 +2429,8 @@ mod user_overlay_tests {
     /// 覆盖是进程级数据目录，测试必须串行并还原。
     fn with_temp_data_dir<F: FnOnce()>(f: F) {
         let _lock = test_app_data_dir_lock();
+        // 断言的是容器档位的 per-user 覆盖文件（按用户隔离）。
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         let dir = std::env::temp_dir().join(format!(
             "pointer-overlay-test-{}-{:?}",
             std::process::id(),

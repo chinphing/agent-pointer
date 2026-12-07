@@ -67,30 +67,45 @@ impl SessionEnv {
         Ok(Self { inner, scope })
     }
 
-    /// 本地档位：创建用户目录并只看见这两棵树。
+    /// 本地档位：建出用户环境并只看见 home / data 两棵树。
+    ///
+    /// local 档位按**单机单用户**处理，直接用宿主家目录那一套（[`Self::open_host`]），
+    /// 不建 `users/<uid>` 树；其余档位仍按该用户的 per-user 树建（容器要挂载的那份）。
     pub fn open_local(session_user_id: &str, conversation_id: &str) -> Result<Self> {
+        if !session_user_id.trim().is_empty() && crate::env::user_tier_is_local(session_user_id) {
+            return Self::open_host(session_user_id, conversation_id);
+        }
         // 桶形态按**该用户**的档位判（local → 软链，容器 → 挂载点）：设置页也走这条路，
         // 用户树就是容器要挂载的那份宿主目录。
         let buckets = crate::env::skill_bucket_mode_for_user(session_user_id);
         let layout =
             crate::user_data_paths::ensure_user_layout(session_user_id, conversation_id, buckets)?;
-        // 物化发生在环境建好之前（先有鸡后有蛋）：只能用宿主上的用户两棵树，
-        // 所以取 `EnvUse::Bootstrap`，并把这份视图显式交给物化链。
-        match crate::env::session_env::user_env(
-            session_user_id,
-            crate::env::session_env::EnvUse::Bootstrap,
-        ) {
-            Ok(env) => crate::skills::org_sync::materialize_all_for_user(env.as_ref(), session_user_id),
-            Err(err) => log::warn!(
-                "session env: bootstrap view for org materialize failed ({err:#}); skip materialize"
-            ),
-        }
+        materialize_org_packages_for(session_user_id);
         Self::open_local_layout(
             session_user_id,
             conversation_id,
             &layout,
             &layout.data.join("workspaces"),
             buckets,
+        )
+    }
+
+    /// local 档位的宿主环境：`home` 是真实家目录，`data` 是宿主 `{app_data}`。
+    ///
+    /// **不调 `ensure_user_layout`、不建 `users/<uid>`**——桌面端登录预热
+    /// （[`crate::user_ctx::warm_async`]）走的就是这条路，所以登录前后看到的是同一套
+    /// 技能目录（启动时在真实家目录建的三桶）。
+    ///
+    /// 档位已由调用方解析完（`Tier::Local`），这里不再读配置。
+    pub(crate) fn open_host(session_user_id: &str, conversation_id: &str) -> Result<Self> {
+        let layout = crate::user_data_paths::host_layout(session_user_id)?;
+        materialize_org_packages_for(session_user_id);
+        Self::open_local_layout(
+            session_user_id,
+            conversation_id,
+            &layout,
+            &layout.data.join("workspaces"),
+            crate::env::SkillBucketMode::Symlink,
         )
     }
 
@@ -198,6 +213,23 @@ impl std::ops::Deref for SessionEnv {
 
     fn deref(&self) -> &Self::Target {
         self.inner.as_ref()
+    }
+}
+
+/// 建环境期把企业包物化进该用户树。
+///
+/// 物化发生在环境建好之前（先有鸡后有蛋）：只能用宿主上的两棵树，所以取
+/// `EnvUse::Bootstrap`，并把这份视图显式交给物化链。local 档位下这份视图就是
+/// 真实家目录（`user_host_view_env` 的 local 分支）。
+fn materialize_org_packages_for(session_user_id: &str) {
+    match crate::env::session_env::user_env(
+        session_user_id,
+        crate::env::session_env::EnvUse::Bootstrap,
+    ) {
+        Ok(env) => crate::skills::org_sync::materialize_all_for_user(env.as_ref(), session_user_id),
+        Err(err) => log::warn!(
+            "session env: bootstrap view for org materialize failed ({err:#}); skip materialize"
+        ),
     }
 }
 

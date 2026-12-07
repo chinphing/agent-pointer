@@ -350,19 +350,28 @@ fn with_retry_attempt<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// 数据面出口的统一自愈：**连接级失败**时探活 envd，再决定怎么重试。
+/// 数据面出口的统一自愈：**连接级失败**时探活 envd，再决定怎么处理。
 ///
-/// 形态固定，别在别处再抄一遍：
+/// 两个开关互相独立，别把它们合成一个：
+///
+/// - **恢复**（探测 → 判死 → 剔缓存 / 重建）：连接级失败时**永远执行**，
+///   与 `retryable` 无关。不恢复的话，`retryable: false` 的写操作（点击 / 输入）
+///   失败一次后缓存仍认为容器活着，之后每次操作都撞同一具尸体。
+/// - **重放**（把这次请求再跑一遍）：只由 `retryable` 决定。
 ///
 /// ```text
 /// 数据面调用失败
-///   ↓ 调用方允许重试？（ExecOptions::retryable）
 ///   ↓ 判定：连接级失败（请求根本没送达）
 /// 探 envd（3 次 / 1s·3s·10s / 单次 3s）
-///   ↓ 活着 → 重试这次请求（同一个数据面）
-///   ↓ 死了 → recovery 回调（剔缓存 + 重建）→ 用新环境重试这次请求
-///   ↓ 都没有 → 原样返回错误
+///   ↓ 活着 → retryable ? 重放一次（同一数据面）: 原样返回错误
+///   ↓ 死了 → recovery 回调（剔缓存 + 重建）
+///              ↓ retryable ? 用新环境重放一次 : 原样返回错误
+///   ↓ 没有 recovery 回调 → 原样返回错误
 /// ```
+///
+/// 「运行环境已重建」提示**只在这次失败被重放成功覆盖时静默**：重放成功 → 用户
+/// 无感；没重放（`retryable: false`）或重放仍失败 → 用户这次操作确实失败了，
+/// 得知道环境被重置过。
 ///
 /// `first` 是原数据面（不是外壳），`op` 对任意 [`Environment`] 跑同一次请求：
 /// 同一环境时它落到原数据面，重建后它落到新环境。`probe` 只在已经失败时才调用。
@@ -373,7 +382,7 @@ pub(crate) fn with_self_heal<T>(
     recover: Option<&RecoveryFn>,
     op: impl Fn(&dyn Environment) -> Result<T>,
 ) -> Result<T> {
-    // 重建后的那次重试：只跑一遍。再失败就是真失败，不能再探测 / 重建。
+    // 重建后的那次重放：只跑一遍。再失败就是真失败，不能再探测 / 重建。
     if is_retry_attempt() {
         return op(first);
     }
@@ -381,16 +390,17 @@ pub(crate) fn with_self_heal<T>(
         Ok(value) => return Ok(value),
         Err(err) => err,
     };
-    if !retryable {
-        log::info!("sandbox self-heal: no retry (caller opted out) err={err:#}");
-        return Err(err);
-    }
     if !is_connection_level_failure(&err) {
-        log::info!("sandbox self-heal: no retry (not a connection failure) err={err:#}");
+        log::info!("sandbox self-heal: no probe (not a connection failure) err={err:#}");
         return Err(err);
     }
-    log::warn!("sandbox self-heal: connection-level failure, probing err={err:#}");
+    log::warn!(
+        "sandbox self-heal: connection-level failure, probing retryable={retryable} err={err:#}"
+    );
 
+    // 探测 + 恢复与 retryable 无关：这次不重放，也得把死掉的 envd 换掉。
+    // 重建期间的「已重建」标记先暂存，等重放结果出来再定夺。
+    super::session_env::discard_pending_rebuilds();
     let rebuilt = if probe() {
         None
     } else {
@@ -402,10 +412,21 @@ pub(crate) fn with_self_heal<T>(
             Some(env) => Some(env),
             None => {
                 log::warn!("sandbox self-heal: rebuild failed, surfacing original error err={err:#}");
+                super::session_env::surface_pending_rebuilds();
                 return Err(err);
             }
         }
     };
+
+    if !retryable {
+        // 这次操作确实失败了，而且没重放：环境若被重建过，用户得知道。
+        super::session_env::surface_pending_rebuilds();
+        log::info!(
+            "sandbox self-heal: no replay (caller opted out) rebuilt={} err={err:#}",
+            rebuilt.is_some()
+        );
+        return Err(err);
+    }
 
     let outcome = with_retry_attempt(|| match &rebuilt {
         None => op(first),
@@ -413,15 +434,18 @@ pub(crate) fn with_self_heal<T>(
     });
     match outcome {
         Ok(value) => {
+            // 失败被重放覆盖了：重建对用户不可见。
+            super::session_env::discard_pending_rebuilds();
             log::info!(
-                "sandbox self-heal: retry succeeded rebuilt={}",
+                "sandbox self-heal: replay succeeded rebuilt={} (rebuild notice suppressed)",
                 rebuilt.is_some()
             );
             Ok(value)
         }
         Err(retry_err) => {
+            super::session_env::surface_pending_rebuilds();
             log::warn!(
-                "sandbox self-heal: retry failed rebuilt={} err={retry_err:#}",
+                "sandbox self-heal: replay failed rebuilt={} err={retry_err:#}",
                 rebuilt.is_some()
             );
             Err(retry_err)
@@ -431,14 +455,14 @@ pub(crate) fn with_self_heal<T>(
 
 /// 剔缓存 + 重新取环境（会重建容器）。失败只记日志——调用方保留原始错误。
 ///
-/// 重建**不打**「运行环境已重建」标记：自愈是内部动作，用户不需要知道；只有
-/// 用户可见的重建（回合开始发现容器已死）才提示。
+/// 重建的「运行环境已重建」标记**先暂存**（[`super::session_env::with_deferred_rebuild`]），
+/// 由 [`with_self_heal`] 按重放结果决定丢弃还是落到用户面前。
 pub(crate) fn rebuild_env(
     conversation_id: &str,
     session_user_id: &str,
     workspace_root: &std::path::Path,
 ) -> Option<Arc<dyn Environment>> {
-    super::session_env::with_quiet_rebuild(|| {
+    super::session_env::with_deferred_rebuild(|| {
         super::session_env::invalidate(conversation_id);
         let cfg = match super::provider::ProviderConfig::from_env() {
             Ok(cfg) => cfg,
@@ -677,9 +701,9 @@ mod tests {
         assert!(saw_rebuilt.get(), "重试必须用重建后的环境");
     }
 
-    /// 7. `retryable = false`（桌面写操作）→ 连接级失败也不重试。
+    /// 7. `retryable = false`（桌面写操作）→ **照样探测**，只是不重放。
     #[test]
-    fn no_retry_when_caller_opted_out() {
+    fn opt_out_still_probes_but_never_replays() {
         let env = fake_env(&closed_port_url());
         let calls = Cell::new(0u32);
         let probed = Cell::new(false);
@@ -699,20 +723,141 @@ mod tests {
         );
 
         assert!(result.is_err());
-        assert_eq!(calls.get(), 1, "opt-out 时一次都不许重试");
-        assert!(!probed.get(), "opt-out 时不该去探测");
+        assert!(probed.get(), "探测（恢复）与 retryable 无关，必须执行");
+        assert_eq!(calls.get(), 1, "opt-out 时一次都不许重放");
     }
 
-    /// 8. 非连接级失败 / 没有 recovery 回调 → 原样返回，不重试。
+    /// 7b. `retryable = false` + envd 死了 → 照样重建（否则缓存一直指着尸体，
+    /// 之后每次点击都失败），但不重放；重建提示**不能**被静默。
+    #[test]
+    fn opt_out_recovers_without_replay_and_surfaces_rebuild() {
+        let conv = "conv-self-heal-opt-out-rebuild";
+        let _ = crate::env::session_env::take_rebuilt_flag(conv);
+        let env = fake_env(&closed_port_url());
+        let rebuilt_env: Arc<dyn Environment> = Arc::new(fake_env(&closed_port_url()));
+        let calls = Cell::new(0u32);
+        let recovered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let recovery: RecoveryFn = {
+            let rebuilt_env = rebuilt_env.clone();
+            let recovered = recovered.clone();
+            Arc::new(move || {
+                recovered.store(true, Ordering::SeqCst);
+                // 模拟 `rebuild_env`：重建在「暂存」标记下打标。
+                crate::env::session_env::with_deferred_rebuild(|| {
+                    crate::env::session_env::note_rebuilt_for_test(conv)
+                });
+                Some(rebuilt_env.clone())
+            })
+        };
+
+        let result: Result<&str> = with_self_heal(
+            false,
+            &env,
+            || false,
+            Some(&recovery),
+            |_env| {
+                calls.set(calls.get() + 1);
+                Err(anyhow::anyhow!("envd exec request failed: connection refused"))
+            },
+        );
+
+        assert!(result.is_err(), "opt-out 时连接级失败只能报错");
+        assert!(
+            recovered.load(Ordering::SeqCst),
+            "判死必须重建——缓存不能继续指着死 envd"
+        );
+        assert_eq!(calls.get(), 1, "opt-out 不重放");
+        assert!(
+            crate::env::session_env::take_rebuilt_flag(conv),
+            "这次失败没被重放覆盖：用户得知道环境被重建了"
+        );
+    }
+
+    /// 7c. `retryable = true` + 重放成功 → 重建提示被静默（用户无感）。
+    #[test]
+    fn rebuild_notice_suppressed_when_replay_succeeds() {
+        let conv = "conv-self-heal-replay-ok";
+        let _ = crate::env::session_env::take_rebuilt_flag(conv);
+        let env = fake_env(&closed_port_url());
+        let healed: Arc<dyn Environment> = Arc::new(fake_env(&closed_port_url()));
+        let calls = Cell::new(0u32);
+
+        let recovery: RecoveryFn = {
+            let healed = healed.clone();
+            Arc::new(move || {
+                crate::env::session_env::with_deferred_rebuild(|| {
+                    crate::env::session_env::note_rebuilt_for_test(conv)
+                });
+                Some(healed.clone())
+            })
+        };
+
+        let result: Result<&str> =
+            with_self_heal(true, &env, || false, Some(&recovery), |_env| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    Err(anyhow::anyhow!("envd exec request failed: connection refused"))
+                } else {
+                    Ok("ok")
+                }
+            });
+
+        assert_eq!(result.unwrap(), "ok");
+        assert_eq!(calls.get(), 2, "重放一次");
+        assert!(
+            !crate::env::session_env::take_rebuilt_flag(conv),
+            "失败被重放覆盖：重建对用户不可见"
+        );
+    }
+
+    /// 7d. `retryable = true` + 重放仍失败 → 错误上抛，且重建提示**不静默**。
+    #[test]
+    fn rebuild_notice_surfaces_when_replay_also_fails() {
+        let conv = "conv-self-heal-replay-failed";
+        let _ = crate::env::session_env::take_rebuilt_flag(conv);
+        let env = fake_env(&closed_port_url());
+        let healed: Arc<dyn Environment> = Arc::new(fake_env(&closed_port_url()));
+        let calls = Cell::new(0u32);
+
+        let recovery: RecoveryFn = {
+            let healed = healed.clone();
+            Arc::new(move || {
+                crate::env::session_env::with_deferred_rebuild(|| {
+                    crate::env::session_env::note_rebuilt_for_test(conv)
+                });
+                Some(healed.clone())
+            })
+        };
+
+        let result: Result<&str> =
+            with_self_heal(true, &env, || false, Some(&recovery), |_env| {
+                calls.set(calls.get() + 1);
+                Err(anyhow::anyhow!("envd exec request failed: connection refused"))
+            });
+
+        assert!(result.is_err(), "重放也失败就是真失败");
+        assert_eq!(calls.get(), 2, "原调用 + 重放各一次");
+        assert!(
+            crate::env::session_env::take_rebuilt_flag(conv),
+            "用户看到失败，也该看到环境被重置过"
+        );
+    }
+
+    /// 8. 非连接级失败 / 没有 recovery 回调 → 原样返回，不探测、不恢复、不重放。
     #[test]
     fn no_retry_for_deterministic_failure_or_missing_recovery() {
         let env = fake_env(&closed_port_url());
 
         let calls = Cell::new(0u32);
+        let probed = Cell::new(0u32);
         let result: Result<&str> = with_self_heal(
             true,
             &env,
-            || true,
+            || {
+                probed.set(probed.get() + 1);
+                true
+            },
             None,
             |_env| {
                 calls.set(calls.get() + 1);
@@ -721,6 +866,7 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(calls.get(), 1);
+        assert_eq!(probed.get(), 0, "非连接级失败不探测");
 
         let calls = Cell::new(0u32);
         let result: Result<&str> = with_self_heal(
@@ -835,9 +981,10 @@ mod tests {
             .expect("重建后必须重试成功");
     }
 
-    /// 14. 桌面写操作（`retryable=false`）在数据面出口真的不重试。
+    /// 14. 桌面写操作（`retryable=false`）在数据面出口：**不重放**，但 envd 判死后
+    /// 照样重建——否则缓存继续指着死 envd，之后每次点击都失败。
     #[test]
-    fn data_plane_exec_honours_opt_out() {
+    fn data_plane_exec_opt_out_recovers_without_replay() {
         let dead = fake_env(&closed_port_url());
         let (url, hits) = spawn_fake_envd(FakeMode::Healthy);
         let healed: Arc<dyn Environment> = Arc::new(fake_env(&url));
@@ -856,10 +1003,14 @@ mod tests {
 
         assert!(result.is_err(), "opt-out 时连接级失败只能报错");
         assert!(
-            !rebuilt.load(Ordering::SeqCst),
-            "opt-out 时不该重建（重建后桌面是新的）"
+            rebuilt.load(Ordering::SeqCst),
+            "opt-out 也要重建：缓存不能继续指着死 envd"
         );
-        assert_eq!(hits.load(Ordering::SeqCst), 0, "不该有任何请求打到新环境");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "不该有任何请求打到新环境（点击不能重放）"
+        );
     }
 
     /// 15. 已经收到输出后流断开 → **不是** Err，因此根本不会进重试分支。

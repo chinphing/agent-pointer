@@ -214,11 +214,14 @@ pub struct ExecOptions {
     /// Cooperative cancel for blocking exec (`LocalEnv` wait loops; envd 仅在启动前检查）。
     /// When set and true, the child is killed and `timed_out`/`cancelled` semantics apply.
     pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// 数据面自愈可否重试这次调用（默认 `true`）。
+    /// 数据面自愈可否**重放**这次调用（默认 `true`）。
     ///
-    /// `false` = 连「请求根本没送达」也不重试。给**桌面写操作**用：连接级失败本来
+    /// `false` = 连「请求根本没送达」也不重放。给**桌面写操作**用：连接级失败本来
     /// 没执行过，重放没有副作用问题；但重建后桌面是**新的**，把点击重放到空白桌面
     /// 等于对着空气乱点——用户看到的是「点了没反应」，比报错更难查。
+    ///
+    /// 只关重放，**不关恢复**：连接级失败后仍会探测 envd、判死仍会剔缓存 + 重建，
+    /// 否则缓存继续指着死 envd，之后每次写操作都失败。
     pub retryable: bool,
 }
 
@@ -280,7 +283,8 @@ impl ExecOptions {
         self
     }
 
-    /// 关掉数据面自愈重试（桌面写操作用；见 [`ExecOptions::retryable`]）。
+    /// 关掉数据面自愈的**重放**（桌面写操作用；见 [`ExecOptions::retryable`]）。
+    /// 探测与重建不受影响。
     pub fn without_retry(mut self) -> Self {
         self.retryable = false;
         self

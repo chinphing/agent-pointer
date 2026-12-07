@@ -109,37 +109,61 @@ fn conversations_for_cache_id(cache_id: &str) -> Vec<String> {
 /// 第一句话都会弹一次「环境已重建」。标记由回合开始处用
 /// [`take_rebuilt_flag`] 取走（取用即清除，一个回合只提示一次）。
 ///
-/// **自愈内部的重建不打标**（见 [`with_quiet_rebuild`]）：那是系统自己把死掉的
-/// envd 换掉，用户不需要知道；只有「回合开始发现容器已死」这类可见异常才提示。
+/// **自愈内部的重建先暂存**（见 [`with_deferred_rebuild`]）：是否提示由重放结果
+/// 决定——重放把失败覆盖掉就不提示，否则用户这次操作确实失败了，得知道环境被
+/// 重置过。只有「回合开始发现容器已死」这类可见异常才无条件提示。
 fn rebuilt_sessions() -> &'static Mutex<HashSet<String>> {
     static REBUILT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     REBUILT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 thread_local! {
-    /// 当前线程正在做「自愈内部的重建」：期间不打重建标记。
-    static QUIET_REBUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 当前线程正在做「自愈内部的重建」：期间不打重建标记，先暂存。
+    static DEFERRED_REBUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 自愈重建期间暂存的重建标记（会话 id），由重放结果决定丢弃还是落盘。
+    static PENDING_REBUILT: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// 在「自愈内部重建」标记下执行 `f`：期间任何 `note_rebuilt` 都不打标。
+/// 在「自愈内部重建」标记下执行 `f`：期间任何 `note_rebuilt` 都**只暂存**，
+/// 由 [`discard_pending_rebuilds`] / [`surface_pending_rebuilds`] 定夺。
 ///
 /// 自愈的恢复路径是「剔缓存 + 重新取环境」，重新取环境会走到
 /// `create_reporting` → `CreateOutcome::Rebuilt` → 打标。那条提示说的是
-/// 「你的运行环境被重建了」，而自愈的重建用户根本不该感知。
-pub(crate) fn with_quiet_rebuild<T>(f: impl FnOnce() -> T) -> T {
+/// 「你的运行环境被重建了」：如果这次失败随后被重放成功覆盖，用户不该感知；
+/// 如果没重放（`retryable: false`）或重放仍失败，提示必须留下。
+pub(crate) fn with_deferred_rebuild<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
-            QUIET_REBUILD.with(|flag| flag.set(self.0));
+            DEFERRED_REBUILD.with(|flag| flag.set(self.0));
         }
     }
-    let previous = QUIET_REBUILD.with(|flag| flag.replace(true));
+    let previous = DEFERRED_REBUILD.with(|flag| flag.replace(true));
     let _restore = Restore(previous);
     f()
 }
 
-fn quiet_rebuild() -> bool {
-    QUIET_REBUILD.with(|flag| flag.get())
+fn deferring_rebuild() -> bool {
+    DEFERRED_REBUILD.with(|flag| flag.get())
+}
+
+/// 丢掉暂存的重建标记：用户不会看到「运行环境已重建」。
+///
+/// 只在**这次失败已被重放成功覆盖**时调用。
+pub(crate) fn discard_pending_rebuilds() {
+    PENDING_REBUILT.with(|pending| pending.borrow_mut().clear());
+}
+
+/// 把暂存的重建标记落到真集合：下一回合用户会看到「运行环境已重建」。
+///
+/// 没重放（`retryable: false`）或重放仍失败时调用——用户这次操作确实失败了。
+pub(crate) fn surface_pending_rebuilds() {
+    let pending: Vec<String> =
+        PENDING_REBUILT.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
+    for conversation in pending {
+        insert_rebuilt(&conversation);
+    }
 }
 
 fn note_rebuilt(conversation_id: &str) {
@@ -147,13 +171,25 @@ fn note_rebuilt(conversation_id: &str) {
     if cid.is_empty() {
         return;
     }
-    if quiet_rebuild() {
-        log::info!("sandbox rebuilt quietly (self-heal) conversation={cid}");
+    if deferring_rebuild() {
+        PENDING_REBUILT.with(|pending| pending.borrow_mut().push(cid.to_string()));
+        log::info!("sandbox rebuilt deferred (self-heal) conversation={cid}");
         return;
     }
+    insert_rebuilt(cid);
+}
+
+/// 真正打标（暂存路径与正常路径共用）。
+fn insert_rebuilt(conversation_id: &str) {
     if let Ok(mut set) = rebuilt_sessions().lock() {
-        set.insert(cid.to_string());
+        set.insert(conversation_id.to_string());
     }
+}
+
+/// 测试用：模拟自愈重建内部的一次打标（真实路径由 `resolve_session_env` 触发）。
+#[cfg(test)]
+pub(crate) fn note_rebuilt_for_test(conversation_id: &str) {
+    note_rebuilt(conversation_id);
 }
 
 /// 给绑在某个 cache id 上的**所有**会话打重建标记。
@@ -1921,7 +1957,8 @@ pub fn desktop_env_for_conversation(
 /// 自愈恢复回调（注入数据面）：envd 判死时剔缓存 + 重建。
 ///
 /// 数据面自己不知道会话是谁——「剔哪个缓存条目 / 用哪个工作区重建」只有这里知道。
-/// 重建不打「运行环境已重建」标记（见 [`with_quiet_rebuild`]）。
+/// 重建的「运行环境已重建」标记先暂存（见 [`with_deferred_rebuild`]），由重放结果
+/// 决定丢弃还是落到用户面前。
 fn self_heal_recovery(
     conversation_id: &str,
     session_user_id: &str,
@@ -3500,21 +3537,46 @@ mod tests {
         crate::env::docker::set_fake_container_running(container, true);
     }
 
-    /// 自愈内部的重建（quiet）连 `acquire` 里的 `CreateOutcome::Rebuilt` 也不打标。
+    /// 自愈内部的重建（deferred）先暂存：重放成功 → 丢弃（用户无感）。
     #[test]
-    fn quiet_rebuild_suppresses_rebuild_flag() {
-        let conv = "conv-quiet-rebuild";
+    fn deferred_rebuild_is_silent_when_discarded() {
+        let conv = "conv-deferred-rebuild-discard";
         let _ = take_rebuilt_flag(conv);
 
-        with_quiet_rebuild(|| note_rebuilt(conv));
-
+        with_deferred_rebuild(|| note_rebuilt(conv));
         assert!(
             !take_rebuilt_flag(conv),
-            "quiet 重建期间任何 note_rebuilt 都必须被吞掉"
+            "暂存期间不能直接打标（否则用户会看到一条还没定夺的提示）"
         );
-        // 退出 quiet 后恢复正常打标（标记不能一直是「关」的）。
+
+        discard_pending_rebuilds();
+        assert!(
+            !take_rebuilt_flag(conv),
+            "重放成功覆盖了这次失败：重建对用户不可见"
+        );
+
+        // 退出 deferred 后恢复正常打标（标记不能一直是「关」的）。
         note_rebuilt(conv);
         assert!(take_rebuilt_flag(conv));
+    }
+
+    /// 自愈内部的重建（deferred）没有被重放覆盖 → 提示必须落到用户面前。
+    #[test]
+    fn deferred_rebuild_surfaces_when_not_covered() {
+        let conv = "conv-deferred-rebuild-surface";
+        let _ = take_rebuilt_flag(conv);
+
+        with_deferred_rebuild(|| note_rebuilt(conv));
+        surface_pending_rebuilds();
+
+        assert!(
+            take_rebuilt_flag(conv),
+            "没重放 / 重放失败时用户得知道环境被重置过"
+        );
+        assert!(
+            !take_rebuilt_flag(conv),
+            "取用即清除：一个回合只弹一次"
+        );
     }
 
     /// 工具层取环境：容器停了返回 None（调用方走 acquire 重建），不把死环境递出去。

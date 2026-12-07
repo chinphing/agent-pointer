@@ -5,9 +5,10 @@ const { t } = useI18n()
 
 import { computed, ref } from 'vue'
 import { parseMarkdown } from '../../../lib/markdownConfig'
-import { Clipboard, Download, Flag, FolderOpen, User } from 'lucide-vue-next'
+import { Download, Flag, User } from 'lucide-vue-next'
 import type { ChatMessage } from '../../../types/chat'
 import type { RenderableAttachment } from '../../../lib/messageNormalizer'
+import ChatAttachmentActions from './ChatAttachmentActions.vue'
 import ChatAudioPlayer from './ChatAudioPlayer.vue'
 import ChatAudioTranscript from './ChatAudioTranscript.vue'
 import ZoomableImage from './ZoomableImage.vue'
@@ -26,7 +27,7 @@ import {
   isOpenableFileAttachment,
   openAttachmentWithSystemDefault
 } from '../../../lib/openAttachment'
-import { isTauriRuntime } from '../../../lib/runtime'
+import { useAttachmentActions } from '../../../lib/attachmentActions'
 import { isConversationNavUserMessage } from '../../../lib/conversationNav'
 import { useChatStore } from '../../../stores/chat'
 import { useMessageMilestoneStore } from '../../../stores/messageMilestones'
@@ -83,10 +84,18 @@ async function onOpenAttachment(att: RenderableAttachment) {
   }
 }
 
-/** 复制附件路径：失败要看得见，菜单按钮本身没有别的反馈位。 */
-async function onCopyFilePath(att: RenderableAttachment) {
-  if (!(await copyFilePath(att))) chat.showUiToast(t('common.copyFailed'), 'error')
-}
+/**
+ * 每种附件都渲染同一组动作：打开 / 下载、复制路径、显示文件位置。
+ * 与助手消息共用 `lib/attachmentActions` 里的同一份实现。
+ */
+const actionsFor = useAttachmentActions({
+  filePath,
+  onOpen: onOpenAttachment,
+  onDownload: onDownloadAttachment,
+  onCopyPath: copyFilePath,
+  onReveal: onRevealInFinder,
+  onCopyFailed: () => chat.showUiToast(t('common.copyFailed'), 'error')
+})
 </script>
 
 <template>
@@ -166,26 +175,7 @@ async function onCopyFilePath(att: RenderableAttachment) {
               <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
               <span class="truncate max-w-[240px]" :title="att.fileName">{{ att.fileName }}</span>
             </div>
-            <div
-              v-if="filePath(att) && (att.kind === 'image' || att.kind === 'video')"
-              class="absolute top-2 right-2 hidden group-hover/media-attachment:flex gap-1 bg-background/80 backdrop-blur-sm rounded-lg p-1 shadow border border-border"
-            >
-              <button
-                class="p-1 rounded-md hover:bg-muted transition-colors"
-                :title="t('chat.s_87f5fb')"
-                @click="onCopyFilePath(att)"
-              >
-                <Clipboard class="h-3.5 w-3.5" />
-              </button>
-              <button
-                v-if="isTauriRuntime()"
-                class="p-1 rounded-md hover:bg-muted transition-colors"
-                :title="t('workspace.revealInFinder')"
-                @click="onRevealInFinder(att)"
-              >
-                <FolderOpen class="h-3.5 w-3.5" />
-              </button>
-            </div>
+            <ChatAttachmentActions :att="att" :actions="actionsFor(att)" />
           </div>
         </template>
       </div>

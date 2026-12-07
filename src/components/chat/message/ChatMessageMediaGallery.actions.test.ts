@@ -87,7 +87,7 @@ async function flush() {
   for (let i = 0; i < 4; i += 1) await nextTick()
 }
 
-/** 桌面端的悬停浮层（「打开 / 复制路径 / 在访达中显示」所在的那层）。 */
+/** 桌面端的悬停浮层（「打开 / 复制路径 / 显示文件位置」所在的那层）。 */
 function hoverHost(host: HTMLElement): HTMLElement | null {
   return host.querySelector('.attachment-actions-hover')
 }
@@ -136,11 +136,11 @@ describe('ChatMessageMediaGallery attachment actions', () => {
     const host = mountGallery([attachment({ ...kind, localAbsPath: HOST_PATH })])
     await flush()
 
-    // 四类附件同一组动作：打开（桌面端）/ 复制路径 / 在访达中显示。
+    // 四类附件同一组动作：打开（桌面端）/ 复制路径 / 显示文件位置。
     expect(actionTitles(hoverHost(host))).toEqual([
       `打开 ${kind.fileName}`,
       '复制文件路径',
-      '在 Finder 中显示'
+      '显示文件位置'
     ])
   })
 
@@ -167,7 +167,7 @@ describe('ChatMessageMediaGallery attachment actions', () => {
 
     const sheet = host.querySelector('.attachment-actions-sheet')
     expect(sheet).not.toBeNull()
-    expect(actionLabels(sheet)).toEqual(['打开', '复制文件路径', '在 Finder 中显示'])
+    expect(actionLabels(sheet)).toEqual(['打开', '复制文件路径', '显示文件位置'])
 
     // 选完一个动作就收起，不留悬空菜单。
     ;(sheet!.querySelectorAll('button')[1] as HTMLElement).click()

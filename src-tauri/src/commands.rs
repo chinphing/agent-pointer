@@ -1178,7 +1178,7 @@ pub fn reveal_in_finder(path: String) -> Result<(), String> {
         std::process::Command::new("open")
             .args(["-R", &display])
             .spawn()
-            .map_err(|e| format!("打开 Finder 失败: {e}"))?;
+            .map_err(|e| format!("显示文件位置失败: {e}"))?;
         return Ok(());
     }
     #[cfg(target_os = "windows")]
@@ -1186,7 +1186,7 @@ pub fn reveal_in_finder(path: String) -> Result<(), String> {
         std::process::Command::new("explorer")
             .args(["/select,", &display])
             .spawn()
-            .map_err(|e| format!("打开文件管理器失败: {e}"))?;
+            .map_err(|e| format!("显示文件位置失败: {e}"))?;
         return Ok(());
     }
     #[cfg(target_os = "linux")]

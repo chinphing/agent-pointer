@@ -738,7 +738,7 @@ export async function saveChatAttachment(
 }
 
 export async function revealInFinder(_path: string): Promise<void> {
-  // Web 端不支持在 Finder 中显示
+  // Web 端没有「显示文件位置」：本机路径只在桌面端存在。
   throw new Error('revealInFinder is not supported in web runtime')
 }
 

@@ -4,11 +4,10 @@ import { useI18n } from 'vue-i18n'
 const { t } = useI18n()
 
 import { computed } from 'vue'
-import { Clipboard, Download, ExternalLink, FolderOpen } from 'lucide-vue-next'
+import { Download } from 'lucide-vue-next'
 import type { RenderableAttachment } from '../../../lib/messageNormalizer'
-import ChatAttachmentActions, {
-  type ChatAttachmentAction
-} from './ChatAttachmentActions.vue'
+import ChatAttachmentActions from './ChatAttachmentActions.vue'
+import { useAttachmentActions } from '../../../lib/attachmentActions'
 import ChatAudioPlayer from './ChatAudioPlayer.vue'
 import ChatAudioTranscript from './ChatAudioTranscript.vue'
 import ZoomableImage from './ZoomableImage.vue'
@@ -19,7 +18,6 @@ import {
   isOpenableFileAttachment,
   openAttachmentWithSystemDefault
 } from '../../../lib/openAttachment'
-import { isTauriRuntime } from '../../../lib/runtime'
 import { useChatStore } from '../../../stores/chat'
 
 const props = defineProps<{
@@ -45,57 +43,18 @@ async function onOpenAttachment(att: RenderableAttachment) {
   }
 }
 
-/** 复制附件路径：失败要看得见，菜单按钮本身没有别的反馈位。 */
-async function onCopyFilePath(att: RenderableAttachment) {
-  if (!(await copyFilePath(att))) chat.showUiToast(t('common.copyFailed'), 'error')
-}
-
 /**
- * 每种附件都渲染同一组动作：打开 / 下载、复制路径、在 Finder 中显示。
- *
- * 桌面端「下载」本来就是用系统默认程序打开（`downloadAttachment` 与
- * `openAttachmentWithSystemDefault` 同一条路），所以只留一个入口，不重复两个按钮。
- * 复制路径 / 在访达中显示依赖本机绝对路径：没有路径时一开始就不出现。
+ * 每种附件都渲染同一组动作：打开 / 下载、复制路径、显示文件位置。
+ * 动作组本身在 `lib/attachmentActions` 里，用户消息与助手消息共用一份。
  */
-function actionsFor(att: RenderableAttachment): ChatAttachmentAction[] {
-  const desktop = isTauriRuntime()
-  const actions: ChatAttachmentAction[] = [
-    desktop
-      ? {
-          key: 'open',
-          label: t('chat.open'),
-          title: t('chat.openFile', { name: att.fileName }),
-          icon: ExternalLink,
-          run: () => onOpenAttachment(att)
-        }
-      : {
-          key: 'download',
-          label: t('chat.s_f26ef9'),
-          title: t('chat.downloadFile', { name: att.fileName }),
-          icon: Download,
-          run: () => onDownloadAttachment(att)
-        }
-  ]
-  if (filePath(att)) {
-    actions.push({
-      key: 'copy-path',
-      label: t('chat.s_87f5fb'),
-      title: t('chat.s_87f5fb'),
-      icon: Clipboard,
-      run: () => onCopyFilePath(att)
-    })
-    if (desktop) {
-      actions.push({
-        key: 'reveal',
-        label: t('workspace.revealInFinder'),
-        title: t('workspace.revealInFinder'),
-        icon: FolderOpen,
-        run: () => onRevealInFinder(att)
-      })
-    }
-  }
-  return actions
-}
+const actionsFor = useAttachmentActions({
+  filePath,
+  onOpen: onOpenAttachment,
+  onDownload: onDownloadAttachment,
+  onCopyPath: copyFilePath,
+  onReveal: onRevealInFinder,
+  onCopyFailed: () => chat.showUiToast(t('common.copyFailed'), 'error')
+})
 
 const alignClass = computed(() =>
   props.align === 'end' ? 'items-end' : 'items-start'

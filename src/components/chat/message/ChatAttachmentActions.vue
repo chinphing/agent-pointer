@@ -1,27 +1,10 @@
-<script lang="ts">
-import type { Component } from 'vue'
-
-/**
- * 一个附件动作：图标 + 文案 + 回调。
- *
- * 文案分两份：`label` 是触屏菜单里的短标签（「打开」「复制文件路径」），
- * `title` 带文件名，给桌面端的悬停浮层做 tooltip —— 那层只有图标。
- */
-export interface ChatAttachmentAction {
-  key: string
-  label: string
-  title: string
-  icon: Component
-  run: () => void | Promise<void>
-}
-</script>
-
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 
 import { onBeforeUnmount, ref, watch } from 'vue'
 import { MoreHorizontal } from 'lucide-vue-next'
 import type { RenderableAttachment } from '../../../lib/messageNormalizer'
+import type { ChatAttachmentAction } from '../../../lib/attachmentActions'
 
 const { t } = useI18n()
 

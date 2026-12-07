@@ -1033,7 +1033,7 @@ fn thread_env_reusable(session: &SessionEnv, tier: Tier, conversation_id: &str) 
 /// 整回合都打在死容器上；这里拦下来，让调用方继续走 [`resolve_session_env`]
 /// （docker 后端会剔除缓存并重建）。
 fn snapshot_reusable(session: &SessionEnv, tier: Tier, conversation_id: &str) -> bool {
-    thread_env_reusable(session, tier, conversation_id) && session.environment().is_alive()
+    thread_env_reusable(session, tier, conversation_id) && session.environment().is_alive_cheap()
 }
 
 /// 把解析结果绑到当前线程，并给出工具层该用的工作区根。
@@ -2160,7 +2160,7 @@ fn cached_docker_alive(
     conversation_id: &str,
 ) -> Option<Arc<crate::env::docker::DockerEnv>> {
     let env = map.get(conversation_id)?.0.clone();
-    if env.is_alive() {
+    if env.is_alive_cheap() {
         if let Some((_, last_used)) = map.get_mut(conversation_id) {
             *last_used = Instant::now();
         }
@@ -2168,14 +2168,56 @@ fn cached_docker_alive(
         crate::env::sandbox_last_used::production().touch(env.container_name());
         return Some(env);
     }
+    drop_docker_entry(map, conversation_id, "container not running");
+    None
+}
+
+/// 从 docker 缓存里摘掉一个条目（**不销毁容器**），并标记「下次必然重建」。
+///
+/// 抽取自 [`cached_docker_alive`] 的判死分支：自愈路径（envd 探活已死）要复用
+/// 同一套剔除语义，不写第二份。容器可能已经不存在，`docker rm -f` 只是多一条
+/// 失败路径，重建时 `create_reporting` 自己会处理。
+fn drop_docker_entry(
+    map: &mut HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)>,
+    conversation_id: &str,
+    reason: &str,
+) -> Option<Arc<crate::env::docker::DockerEnv>> {
+    let (env, _) = map.remove(conversation_id)?;
     log::warn!(
-        "sandbox not running (docker) conversation={conversation_id} container={} → 剔除缓存，重建",
+        "sandbox cache dropped (docker) conversation={conversation_id} container={} reason={reason}",
         env.container_name()
     );
-    map.remove(conversation_id);
-    // 这一台本来有容器，这次必然重建：绑在它上面的会话下次起回合要收到提示。
+    // 这一台本来有容器，下次取环境必然重建：绑在它上面的会话要收到提示。
     note_rebuilt_for_cache(conversation_id);
-    None
+    Some(env)
+}
+
+/// 剔除某个会话的沙箱缓存条目（**不销毁容器**）。
+///
+/// 自愈用：exec 出现连接级失败、且 envd 探活已死时先剔缓存，下一次 `acquire`
+/// 才会真正重建容器。只剔缓存不销毁——容器可能已经被 OOM / `docker stop` 带走，
+/// 对不存在的容器 `docker rm -f` 只会多一条失败日志。
+pub fn invalidate(conversation_id: &str) {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return;
+    }
+    let cache_id = binding_for(cid).unwrap_or_else(|| cid.to_string());
+    // envd / remote 缓存：条目本身不带容器名，重建由 `acquire_remote` 负责。
+    let mut dropped_remote = false;
+    if let Ok(mut map) = cache().lock() {
+        if map.remove(&cache_id).is_some() {
+            dropped_remote = true;
+        }
+    }
+    // docker 缓存：`drop_docker_entry` 自己会记日志并标记「下次必然重建」。
+    if let Ok(mut map) = docker_cache().lock() {
+        drop_docker_entry(&mut map, &cache_id, "envd unreachable");
+    }
+    if dropped_remote {
+        note_rebuilt_for_cache(&cache_id);
+    }
+    log::info!("sandbox cache invalidated conversation={cid} cache_id={cache_id}");
 }
 
 fn evict_idle_docker(
@@ -3324,6 +3366,42 @@ mod tests {
             "停止的容器不能当可用环境"
         );
         assert!(!map.contains_key(id), "停止的容器必须从缓存里剔除");
+    }
+
+    /// 自愈用：`invalidate` 摘掉缓存条目并标记「下次必然重建」，但不销毁容器。
+    #[test]
+    fn invalidate_drops_cached_sandbox_and_flags_rebuild() {
+        let conv = "conv-invalidate-self-heal";
+        let container = "pointer-sbx-invalidate-self-heal";
+        crate::env::docker::set_fake_container_running(container, true);
+        if let Ok(mut map) = docker_cache().lock() {
+            map.insert(
+                conv.to_string(),
+                (
+                    Arc::new(crate::env::docker::DockerEnv::fake_for_tests(container)),
+                    Instant::now(),
+                ),
+            );
+        }
+        remember_binding(conv, conv);
+        // 只断言本次 invalidate 的标记，先清掉可能残留的。
+        let _ = take_rebuilt_flag(conv);
+
+        invalidate(conv);
+
+        assert!(
+            env_for_conversation_peek(conv).is_none(),
+            "invalidate 必须摘掉缓存条目，下一次 acquire 才会重建"
+        );
+        assert!(
+            take_rebuilt_flag(conv),
+            "重建后要给绑在这台容器上的会话一次提示"
+        );
+        assert!(
+            crate::env::docker::DockerEnv::fake_for_tests(container).is_alive_cheap(),
+            "invalidate 只剔缓存，不销毁容器"
+        );
+        crate::env::docker::set_fake_container_running(container, true);
     }
 
     /// 工具层取环境：容器停了返回 None（调用方走 acquire 重建），不把死环境递出去。

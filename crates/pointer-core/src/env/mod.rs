@@ -33,6 +33,8 @@ pub mod provider;
 pub mod remote;
 pub mod sandbox_registry;
 pub(crate) mod sandbox_last_used;
+/// 沙箱自愈：连接级失败后的「探活 → 重试 / 重建重试」。
+pub(crate) mod self_heal;
 pub mod session;
 pub mod session_env;
 pub mod session_snapshot;
@@ -430,14 +432,34 @@ pub fn skill_bucket_mode_for_user(session_user_id: &str) -> SkillBucketMode {
 pub trait Environment: Send + Sync {
     fn kind(&self) -> EnvKind;
 
-    /// 后端资源是否仍然存活（容器类后端：容器还在跑）。
+    /// **便宜**的存活检查：后端资源还在不在（容器类后端 = 容器还在跑）。
+    ///
+    /// 只做一次 `docker inspect`（5 秒缓存），**不发任何网络请求**。执行前检查与
+    /// 拼提示词路径（`env_for_conversation`）只调这个：自愈的代价不能摊到每条
+    /// 消息上，健康环境不为探测付任何时间。
     ///
     /// 默认 `true`——local 档位和测试夹具没有可回收的后端资源。Docker 后端覆写成
     /// `docker inspect {{.State.Running}}`：容器被 `docker stop` / OOM 杀掉后缓存里
     /// 的实例仍然指向它，不校验就会一直把命令打向死容器（`envd exec request failed`），
     /// 而且 `last_used` 被不断刷新，空闲淘汰永远等不到。
-    fn is_alive(&self) -> bool {
+    fn is_alive_cheap(&self) -> bool {
         true
+    }
+
+    /// **执行路径**用的存活检查：容器还在跑 **且** 数据面（envd）探活成功。
+    ///
+    /// 比 [`Environment::is_alive_cheap`] 贵（最多 3 次探测 / 1s·3s·10s / 单次 3s），
+    /// 只在**已经出现连接级失败**后由自愈逻辑调用，**不在执行前调用**。
+    /// 默认等同便宜检查：没有独立数据面的后端（local）没得再探。
+    fn is_alive_for_execution(&self) -> bool {
+        self.is_alive_cheap()
+    }
+
+    /// envd 数据面地址（沙箱后端才有）。
+    ///
+    /// 自愈要用它探活；local 档位没有可探测的数据面，返回 `None`。
+    fn envd_url(&self) -> Option<&str> {
+        None
     }
 
     /// 执行环境的操作系统标签（`Linux` / `macOS` / `Windows`）。

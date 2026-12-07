@@ -81,8 +81,18 @@ impl<C: SandboxControl> Environment for EnvdBackedEnv<C> {
         self.dataplane.kind()
     }
     /// 存活由控制面决定：数据面（envd）活着不代表容器还在。
-    fn is_alive(&self) -> bool {
+    ///
+    /// 这里是**便宜**检查（`docker inspect`，5 秒缓存）：执行前与拼提示词路径都走
+    /// 它，不发网络请求。要连 envd 一起确认时用 [`Environment::is_alive_for_execution`]。
+    fn is_alive_cheap(&self) -> bool {
         self.control.is_alive()
+    }
+    /// 执行路径：容器在跑 **且** envd `/health` 探得通（3 次阶梯，单次 3s）。
+    fn is_alive_for_execution(&self) -> bool {
+        self.control.is_alive() && self.dataplane.probe_health()
+    }
+    fn envd_url(&self) -> Option<&str> {
+        Some(self.dataplane.envd_url())
     }
     /// 沙箱档位：提示词里的「命令环境」是 guest，不是宿主。
     fn guest_os(&self) -> Option<&str> {

@@ -169,6 +169,14 @@ impl EnvdEnv {
         &self.envd_url
     }
 
+    /// 探活 `/health`：3 次尝试，等待 1s / 3s / 10s，单次 3s 超时。
+    ///
+    /// 只给**执行路径**的存活判定用（[`super::Environment::is_alive_for_execution`]），
+    /// 不在执行前调用——健康环境不该为自愈付探测时间。
+    pub(crate) fn probe_health(&self) -> bool {
+        super::self_heal::probe_health_with_retry(&self.envd_url).alive
+    }
+
     /// 只换工作区根（挂载不变时 Docker 复用容器）。
     pub(crate) fn with_workspace_root(&self, workspace_root: PathBuf) -> Self {
         Self {

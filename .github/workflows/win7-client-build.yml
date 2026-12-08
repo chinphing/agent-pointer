@@ -18,7 +18,7 @@
 # （community / official），只有编译期注入不同。步骤复制两份迟早漂移，
 # 所以这里只保留一份，由调用方用 `edition` 选口味：
 #   · `win7-client.yml`      手工入口 / push `feat/win7-build`，默认 community
-#   · `release-win7-chrome63.yml`  tag `win7-v*.*.*`，两个口味各调一次并行跑，
+#   · `release-win7-chrome63.yml`  tag `v*-win7*`，两个口味各调一次并行跑，
 #     并各自把两个安装包发到 GitHub Release（`publish: true`）
 #
 # 口味差异只在 job 级 env 里（见下），打包步骤本身两种口味完全一样：

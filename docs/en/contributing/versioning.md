@@ -112,31 +112,47 @@ Semver gives `0.1.3-rc07 < 0.1.3`, so a pre-release user is upgraded to the stab
 
 ## The win7 / Chrome63 line
 
-The compatibility line is a **separate release line**: its tags are prefixed `win7-v`, it triggers `release-win7-chrome63.yml`, and its artifacts keep the `win7` marker. Version injection is the same mechanism as the `v*` line — only the prefix differs.
+The compatibility line is a **separate release line**: its tags are shaped `v<version>-win7[-rc<NN>]`, they trigger `release-win7-chrome63.yml`, and the artifacts keep the `win7` marker. Version injection is the same mechanism as the `v*` line — only the `-win7` marker differs.
+
+The `win7` marker sits **after the version and before `rc`**, matching where `win7` appears in artifact names:
 
 | Role | Value |
 |------|-------|
-| Tag | `win7-v0.1.3-rc04` (rc number zero-padded the same way) |
-| Client installers | `Pointer-<flavor>-win7-0.1.3-rc04-x64-setup.exe` / `…-x64-offline-setup.exe` |
-| Server zip | `pointer-server-<flavor>-win7-0.1.3-rc04-<platform>.zip` |
+| Tag (pre-release) | `v0.1.3-win7-rc05` (rc number zero-padded the same way) |
+| Tag (stable) | `v0.1.3-win7` |
+| Client installers | `Pointer-<flavor>-win7-0.1.3-rc05-x64-setup.exe` / `…-x64-offline-setup.exe` |
+| Server zip | `pointer-server-<flavor>-win7-0.1.3-rc05-<platform>.zip` |
 | Server deb | `pointer-server-<flavor>-win7-0.1.3-<arch>.deb` (baseline version, see below) |
 
 ```bash
-# pre-release on the compatibility line: win7-v0.1.3-rc04
+# pre-release on the compatibility line: v0.1.3-win7-rc05
 ./scripts/release-tag.sh --rc --win7
 
-# stable tag on that line: win7-v0.1.3 (still published as a pre-release on GitHub)
+# stable tag on that line: v0.1.3-win7 (still published as a pre-release on GitHub)
 ./scripts/release-tag.sh --win7
 ```
 
-`--win7` only swaps the prefix: rc counting, two-digit padding, the `v{base}` collision check, and the "previous rc already points at HEAD" check all reuse the same implementation. The two lines count **independently** — an existing `v0.1.3-rc07` does not affect the next `win7-v0.1.3-rc04`.
+`--win7` only changes the tag shape: rc counting, two-digit padding, the stable-tag collision check, and the "previous rc already points at HEAD" check all reuse the same implementation. The two lines count **independently** — an existing `v0.1.3-rc07` does not affect the next `v0.1.3-win7-rc05`. Counting also accepts the legacy shape `win7-v0.1.3-rc04`, so switching formats cannot collide.
+
+### Why `release.yml` has to exclude these tags
+
+Both lines **share the `v` prefix**, so `v0.1.3-win7-rc05` matches `release.yml`'s `v*.*.*`; without an exclusion a single push would publish the three-platform stable builds as well. Its tag filter therefore carries a negative rule:
+
+```yaml
+tags:
+  - 'v*.*.*'
+  - '!v*-win7*'   # must come after the positive rule, or it is ignored
+```
+
+Negation is **order-sensitive**: putting `!` before the rule it excludes does nothing. Conversely `release-win7-chrome63.yml` only matches `v*-win7*`, so a plain `v*` tag never triggers it.
 
 How the version reaches the artifacts:
 
-1. The `resolve-version` job in `release-win7-chrome63.yml` strips the `win7-v` prefix (`win7-v0.1.3-rc04` → `0.1.3-rc04`).
-2. `workflow_call` does not share `env`, so the version is passed explicitly as the `package_version` input to both reusable workflows, which land it in `POINTER_PACKAGE_VERSION`.
+1. The `resolve-version` job in `release-win7-chrome63.yml` drops the `v` prefix and then removes the `-win7` marker from the middle of the version (`v0.1.3-win7-rc05` → `0.1.3-rc05`), and validates the result is still `X.Y.Z` or `X.Y.Z-rcNN`.
+2. `workflow_call` does not share `env`, so the version is passed explicitly as the `package_version` input to both reusable workflows, which land it in `POINTER_PACKAGE_VERSION` — **which never contains `win7`**.
 3. The client appends a temp `version`-only overlay to `tauri bundle --config` (this line does not go through `scripts/tauri-build.mjs`: the Tauri CLI rejects the Tier 3 target, so it compiles with `cargo build` and packages with `npx tauri bundle`).
 4. The server zip is named by `rename-release-assets.mjs` from `POINTER_PACKAGE_VERSION`.
+5. The `win7` in artifact names is concatenated by the two reusable workflows (`Pointer-<flavor>-win7-<version>-…`), not taken from the version, so `-win7-0.1.3-win7-rc05` cannot happen.
 
 A broken injection chain turns the build red instead of silently falling back to the baseline:
 

@@ -9,8 +9,9 @@ import { afterEach, describe, expect, it } from 'vitest'
  * `scripts/release-tag.sh --dry-run` 的回归测试。
  *
  * 重点是 `--win7` 这条兼容线：它必须和 `v*` 线共用同一套 rc 计数 / 两位零填充 /
- * 撞号检测，只是 tag 前缀不同。线上真实存在一个单数字的旧 tag
- * `win7-v0.1.3-rc4`，所以「旧格式也能接上」也是断言的一部分。
+ * 撞号检测，只是 tag 形态不同（`win7` 标记在版本号之后、rc 之前）。线上真实存在
+ * 一个旧格式的单数字 tag `win7-v0.1.3-rc4`，所以「旧格式也计入计数」同样是断言
+ * 的一部分。
  *
  * 脚本用 `git rev-parse --show-toplevel` 找仓库根，所以每个用例都跑在一个临时
  * 仓库里；`--dry-run` 不写文件、不访问网络，诊断信息走 stderr，tag 名是 stdout
@@ -59,24 +60,39 @@ function dryRunTag(root, ...args) {
 }
 
 describe.skipIf(!CAN_RUN)('release-tag.sh', () => {
-  it('pads the first rc to two digits on the win7 line', () => {
-    expect(dryRunTag(makeRepo(), '--rc', '--win7')).toBe('win7-v0.1.3-rc01')
+  it('puts the win7 marker after the version and pads the first rc to two digits', () => {
+    expect(dryRunTag(makeRepo(), '--rc', '--win7')).toBe('v0.1.3-win7-rc01')
     expect(dryRunTag(makeRepo(), '--rc')).toBe('v0.1.3-rc01')
   })
 
-  it('counts the win7 line independently and accepts the legacy single-digit tag', () => {
+  it('counts the win7 line independently and accepts the legacy tag shape', () => {
     // 线上现状：win7 线停在一个旧格式的 `win7-v0.1.3-rc4`，正式线已经到 rc07。
     const root = makeRepo(['win7-v0.1.3-rc4', 'v0.1.3-rc07'])
-    expect(dryRunTag(root, '--rc', '--win7')).toBe('win7-v0.1.3-rc05')
+    expect(dryRunTag(root, '--rc', '--win7')).toBe('v0.1.3-win7-rc05')
     expect(dryRunTag(root, '--rc')).toBe('v0.1.3-rc08')
   })
 
-  it('keeps the two-digit width when the counter crosses nine', () => {
-    expect(dryRunTag(makeRepo(['win7-v0.1.3-rc09']), '--rc', '--win7')).toBe('win7-v0.1.3-rc10')
+  it('takes the highest rc across the new and the legacy win7 tag shapes', () => {
+    // 换格式时两种写法混在仓库里：谁号码大就从谁往后数，否则会撞号。
+    const root = makeRepo(['win7-v0.1.3-rc04', 'v0.1.3-win7-rc05'])
+    expect(dryRunTag(root, '--rc', '--win7')).toBe('v0.1.3-win7-rc06')
   })
 
-  it('puts the win7 marker in front of the stable tag too', () => {
-    expect(dryRunTag(makeRepo(), '--win7')).toBe('win7-v0.1.3')
+  it('does not let a win7 tag consume a number on the main line', () => {
+    expect(dryRunTag(makeRepo(['v0.1.3-win7-rc05']), '--rc')).toBe('v0.1.3-rc01')
+  })
+
+  it('keeps the two-digit width when the counter crosses nine', () => {
+    expect(dryRunTag(makeRepo(['v0.1.3-win7-rc09']), '--rc', '--win7')).toBe(
+      'v0.1.3-win7-rc10'
+    )
+    expect(dryRunTag(makeRepo(['win7-v0.1.3-rc9']), '--rc', '--win7')).toBe(
+      'v0.1.3-win7-rc10'
+    )
+  })
+
+  it('puts the win7 marker on the stable tag too', () => {
+    expect(dryRunTag(makeRepo(), '--win7')).toBe('v0.1.3-win7')
     expect(dryRunTag(makeRepo())).toBe('v0.1.3')
   })
 })

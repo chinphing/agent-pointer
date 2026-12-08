@@ -6,11 +6,16 @@
 #   scripts/release-tag.sh                    # v0.1.3（正式）
 #   scripts/release-tag.sh --bump patch --rc  # 基线升到 0.1.4，打 v0.1.4-rc01
 #   scripts/release-tag.sh --dry-run          # 只打印将要打的 tag
-#   scripts/release-tag.sh --rc --win7        # win7-v0.1.3-rc07（win7 / Chrome63 兼容线）
+#   scripts/release-tag.sh --rc --win7        # v0.1.3-win7-rc07（win7 / Chrome63 兼容线）
 #
-# `v*` 触发 `release.yml`（三端正式版），`win7-v*` 触发
-# `release-win7-chrome63.yml`（兼容线）。两条线共用同一套 rc 计数、零填充和碰撞
-# 检测，只有 tag 前缀不同——不要为兼容线另写一份脚本。
+# 两条发布线的 tag 形态（`win7` 标记在版本号之后、rc 之前，和产物名里的位置一致）：
+#
+#   v0.1.3          v0.1.3-rc07        → release.yml（三端正式版）
+#   v0.1.3-win7     v0.1.3-win7-rc07   → release-win7-chrome63.yml（兼容线）
+#
+# 两条线共用 `v` 前缀，所以 `release.yml` 用 `!v*-win7*` 把 win7 tag 排除掉。
+# rc 计数、两位零填充、撞号检测完全共用下面的实现——不要为兼容线另写一份脚本。
+# 历史 tag 是 `win7-v<base>-rc<N>`，只在计数和撞号检测里兼容，不会再生成。
 #
 # 基线版本只从仓库根目录的 VERSION 读取（`npm run version:sync` 的唯一来源），
 # 脚本里不写死版本号，也不手写各清单。
@@ -29,8 +34,8 @@ usage() {
 
   无参数          打正式 tag        v0.1.3
   --rc            打内测 tag        v0.1.3-rc07
-  --win7          打 win7 / Chrome63 兼容线的 tag，前缀 win7-v
-                  （与 --rc 合用即 win7-v0.1.3-rc07；兼容线永远按预发布发布）
+  --win7          打 win7 / Chrome63 兼容线的 tag：版本号后加 -win7
+                  （与 --rc 合用即 v0.1.3-win7-rc07；兼容线永远按预发布发布）
   --bump <part>   先升基线并提交，再打 tag（part = patch | minor | major）
   --dry-run       只打印将要打的 tag，不做任何改动
   -h, --help      显示本说明
@@ -75,15 +80,6 @@ if [ -n "$BUMP_PART" ]; then
     patch | minor | major) ;;
     *) die "--bump 只接受 patch|minor|major，收到: $BUMP_PART" ;;
   esac
-fi
-
-# tag 前缀是两条发布线唯一的差别。win7 / Chrome63 兼容线用 `win7-v`，其余（rc
-# 计数、两位零填充、撞号与「上一个 rc 已指向 HEAD」的检测）完全共用下面的逻辑；
-# 两条线的计数互不干扰，各自取自己前缀下的最大值。
-if [ "$MODE_WIN7" -eq 1 ]; then
-  TAG_PREFIX="win7-v"
-else
-  TAG_PREFIX="v"
 fi
 
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || die "当前目录不在 git 仓库里"
@@ -182,17 +178,20 @@ check_remote() {
 
 # 输出 "<数值> <tag 名>"，取数值最大的一个。必须按数值排：
 # 字符串序里 rc10 会排到 rc9 前面。
-# `$1` = 基线版本，`$2` = tag 前缀（`v` / `win7-v`）。
+# 参数是若干「rc 号之前的部分」（`v0.1.3-rc` / `v0.1.3-win7-rc`，以及历史 win7
+# 线的 `win7-v0.1.3-rc`）。兼容线要同时看新旧两种写法：只认新写法会把历史 rc 号
+# 当成不存在，下一号直接撞车。
 max_rc_line() {
-  local base="$1" prefix="$2" t n pre
-  pre="${prefix}${base}-rc"
-  git tag -l "${pre}*" | while IFS= read -r t; do
-    [ -n "$t" ] || continue
-    n="${t#"$pre"}"
-    case "$n" in
-      '' | *[!0-9]*) continue ;;
-    esac
-    printf '%s %s\n' "$n" "$t"
+  local pre t n
+  for pre in "$@"; do
+    git tag -l "${pre}*" | while IFS= read -r t; do
+      [ -n "$t" ] || continue
+      n="${t#"$pre"}"
+      case "$n" in
+        '' | *[!0-9]*) continue ;;
+      esac
+      printf '%s %s\n' "$n" "$t"
+    done
   done | sort -n -k1,1 | tail -n 1
 }
 
@@ -242,15 +241,33 @@ else
   check_remote
 fi
 
-if tag_exists "${TAG_PREFIX}${BASE}"; then
-  if [ "$MODE_RC" -eq 1 ]; then
-    block "${TAG_PREFIX}${BASE} 已存在（基线已正式发布）。先 --bump 升基线，再打 rc"
-  else
-    block "${TAG_PREFIX}${BASE} 已存在。要发下一个版本，先 --bump patch|minor|major"
-  fi
+# tag 形态在 BASE 定稿之后才算（`--bump` 可能刚换掉基线）：
+#   · 正式线： v<base> / v<base>-rc<NN>
+#   · 兼容线： v<base>-win7 / v<base>-win7-rc<NN>
+# 兼容线的 rc 计数和撞号检测要同时认历史写法 `win7-v<base>[-rc<N>]`，否则换格式
+# 之后历史 rc 号被忽略，下一号会撞车。
+if [ "$MODE_WIN7" -eq 1 ]; then
+  LINE_SUFFIX="-win7"
+  RC_PREFIXES=("v${BASE}-win7-rc" "win7-v${BASE}-rc")
+  STABLE_TAGS=("v${BASE}-win7" "win7-v${BASE}")
+else
+  LINE_SUFFIX=""
+  RC_PREFIXES=("v${BASE}-rc")
+  STABLE_TAGS=("v${BASE}")
 fi
+STABLE_TAG="v${BASE}${LINE_SUFFIX}"
 
-MAX_LINE="$(max_rc_line "$BASE" "$TAG_PREFIX")"
+for stable in "${STABLE_TAGS[@]}"; do
+  if tag_exists "$stable"; then
+    if [ "$MODE_RC" -eq 1 ]; then
+      block "$stable 已存在（基线已正式发布）。先 --bump 升基线，再打 rc"
+    else
+      block "$stable 已存在。要发下一个版本，先 --bump patch|minor|major"
+    fi
+  fi
+done
+
+MAX_LINE="$(max_rc_line "${RC_PREFIXES[@]}")"
 MAX_NUM=0
 MAX_TAG=""
 if [ -n "$MAX_LINE" ]; then
@@ -267,10 +284,10 @@ if [ "$MODE_RC" -eq 1 ]; then
       block "$MAX_TAG 已经指向当前 HEAD，没有新提交；先提交改动再打 rc"
     fi
   fi
-  TAG="${TAG_PREFIX}${BASE}-rc$(pad_rc $((MAX_NUM + 1)))"
+  TAG="${STABLE_TAG}-rc$(pad_rc $((MAX_NUM + 1)))"
   MODE_LABEL="rc"
 else
-  TAG="${TAG_PREFIX}${BASE}"
+  TAG="$STABLE_TAG"
   MODE_LABEL="release"
 fi
 

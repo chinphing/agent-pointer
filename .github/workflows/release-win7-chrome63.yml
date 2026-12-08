@@ -3,8 +3,12 @@
 # 为什么单独一条工作流：
 #   常规 `release.yml` 由 tag `v*.*.*` 触发，三端 × 两口味。这条线只出两样东西：
 #   Windows 7 客户端（`x86_64-win7-windows-msvc`，Tier 3，`-Z build-std`，
-#   单次约 40 分钟）和 Ubuntu 服务端。tag 前缀 `win7-v*.*.*` 与 `v*.*.*`
-#   不重叠，两条工作流各自触发、互不干扰。
+#   单次约 40 分钟）和 Ubuntu 服务端。
+#
+#   tag 形态是 `v<版本>-win7[-rc<NN>]`（`v0.1.3-win7-rc05`、`v0.1.3-win7`）：
+#   `win7` 标记在版本号之后、rc 之前，和产物名里 `win7` 的位置一致。它和
+#   `v*.*.*` **共用 `v` 前缀**，所以 `release.yml` 用 `!v*-win7*` 把这类 tag
+#   排除掉——否则一次 push 会连三端正式包一起发。这里反过来只认带 `-win7` 的 tag。
 #
 # 为什么 Windows 要两个任务：
 #   口味是**编译期**注入的（`POINTER_EDITION=managed` + `POINTER_API_BASE` 被
@@ -39,8 +43,9 @@
 #
 # 版本口径（和 `release.yml` 同一套）：
 #   源码清单固定基线（`VERSION` / `package.json` / `tauri.conf.json` 都是 0.1.3），
-#   产物版本由 tag 注入。`win7-v0.1.3-rc04` → `0.1.3-rc04`，去掉的是 `win7-v`
-#   整个前缀，所以两条线在同一个 Release 页面上版本号写法一致。
+#   产物版本由 tag 注入。`v0.1.3-win7-rc05` → `0.1.3-rc05`：去掉 `v` 前缀和版本号
+#   中间的 `-win7` 标记，所以两条线在同一个 Release 页面上版本号写法一致，产物名
+#   里也只有一个 `win7`（位置由各构建工作流拼）。
 #
 #   `workflow_call` 不共享 `env`，被调工作流也拿不到调用方的 `GITHUB_ENV`，所以
 #   这里先由一个 `resolve-version` 任务解析出 `version` 输出，再显式作为
@@ -51,7 +56,10 @@ name: Release Win7 Chrome63
 on:
   push:
     tags:
-      - 'win7-v*.*.*'
+      # `v<版本>-win7[-rc<NN>]`：`win7` 标记在版本号之后、rc 之前。
+      # 两种形态各列一条，免得正式 tag `v0.1.3-win7` 漏触发。
+      - 'v*-win7-*'
+      - 'v*-win7'
 
 # 发布权限必须在**调用方**给足：`workflow_call` 只能降权，被调工作流自己声明更
 # 高的权限也拿不到。四个构建任务都要调 `action-gh-release`，所以这里要 write。
@@ -78,8 +86,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # 和 `release.yml` 的 `Resolve version from tag` 同一口径，只多剥掉
-      # `win7-` 前缀：`win7-v0.1.3-rc04` → `0.1.3-rc04`。
+      # 和 `release.yml` 的 `Resolve version from tag` 同一口径，只多剥掉版本号
+      # 中间的 `-win7` 标记：`v0.1.3-win7-rc05` → `0.1.3-rc05`。剥完立刻校验
+      # 形状，保证 `POINTER_PACKAGE_VERSION` 里绝不带 `win7`（产物名里的 `win7`
+      # 由各构建工作流自己拼，见 `win7-client-build.yml` / `build-linux-server.yml`）。
       - name: Resolve version from tag
         id: resolve
         env:
@@ -88,11 +98,15 @@ jobs:
         run: |
           if [ "$REF_TYPE" = "tag" ]; then
             case "$REF_NAME" in
-              win7-v*)
-                VERSION="${REF_NAME#win7-v}"
+              v*-win7*)
+                # 先去掉开头的 `v`，再删掉版本号中间的 `-win7`。
+                # `${VERSION/-win7/}` 只替换第一处：`0.1.3-win7-rc05` → `0.1.3-rc05`，
+                # `0.1.3-win7` → `0.1.3`。不能用 `${VERSION%-win7-*}`：那会把 rc 一起剥掉。
+                VERSION="${REF_NAME#v}"
+                VERSION="${VERSION/-win7/}"
                 ;;
               *)
-                echo "::error::tag '$REF_NAME' does not start with 'win7-v'; refusing to guess a version"
+                echo "::error::tag '$REF_NAME' does not carry the '-win7' marker; refusing to guess a version"
                 exit 1
                 ;;
             esac
@@ -103,6 +117,12 @@ jobs:
           # 变成一条难认的错误；在这里就拦下来。
           if [ -z "$VERSION" ]; then
             echo "::error::resolved an empty version from '${REF_NAME}'"
+            exit 1
+          fi
+          # 剥掉 `-win7` 之后必须还是 semver 版本（`0.1.3` / `0.1.3-rc05`）。这一条
+          # 同时挡住「`win7` 混进产物名」和「tag 写错形状」两种情况。
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'; then
+            echo "::error::tag '$REF_NAME' did not resolve to a semver version (got '$VERSION'); expected v<X.Y.Z>-win7[-rc<NN>]"
             exit 1
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"

@@ -112,31 +112,47 @@ semver 里 `0.1.3-rc07 < 0.1.3` 成立，所以内测用户装正式版时会被
 
 ## win7 / Chrome63 兼容线
 
-兼容线是**独立的一条发布线**：tag 前缀 `win7-v`，触发 `release-win7-chrome63.yml`，产物名里保留 `win7` 标记。版本注入和 `v*` 线是同一套，只有前缀不同。
+兼容线是**独立的一条发布线**：tag 形态 `v<版本>-win7[-rc<NN>]`，触发 `release-win7-chrome63.yml`，产物名里保留 `win7` 标记。版本注入和 `v*` 线是同一套，只有 `-win7` 标记不同。
+
+`win7` 标记放在**版本号之后、rc 之前**，和产物名里 `win7` 的位置一致：
 
 | 角色 | 值 |
 |------|-----|
-| tag | `win7-v0.1.3-rc04`（rc 号同样两位零填充） |
-| 客户端安装包 | `Pointer-<口味>-win7-0.1.3-rc04-x64-setup.exe` / `…-x64-offline-setup.exe` |
-| 服务端 zip | `pointer-server-<口味>-win7-0.1.3-rc04-<platform>.zip` |
+| tag（内测） | `v0.1.3-win7-rc05`（rc 号同样两位零填充） |
+| tag（正式） | `v0.1.3-win7` |
+| 客户端安装包 | `Pointer-<口味>-win7-0.1.3-rc05-x64-setup.exe` / `…-x64-offline-setup.exe` |
+| 服务端 zip | `pointer-server-<口味>-win7-0.1.3-rc05-<platform>.zip` |
 | 服务端 deb | `pointer-server-<口味>-win7-0.1.3-<arch>.deb`（版本仍是基线，见下） |
 
 ```bash
-# 兼容线内测：win7-v0.1.3-rc04
+# 兼容线内测：v0.1.3-win7-rc05
 ./scripts/release-tag.sh --rc --win7
 
-# 兼容线正式 tag：win7-v0.1.3（这条线在 GitHub 上仍按预发布发布）
+# 兼容线正式 tag：v0.1.3-win7（这条线在 GitHub 上仍按预发布发布）
 ./scripts/release-tag.sh --win7
 ```
 
-`--win7` 只是换前缀：rc 计数、两位零填充、`v{base}` 撞号、上一个 rc 已指向 HEAD 这些检查全部复用同一套实现。两条线的计数**互不干扰**——`v0.1.3-rc07` 存在不影响 `win7-v0.1.3-rc04` 的下一号。
+`--win7` 只换 tag 形态：rc 计数、两位零填充、撞号、上一个 rc 已指向 HEAD 这些检查全部复用同一套实现。两条线的计数**互不干扰**——`v0.1.3-rc07` 存在不影响 `v0.1.3-win7-rc05` 的下一号。计数还会认历史写法 `win7-v0.1.3-rc04`，所以换格式不会撞号。
+
+### 为什么 `release.yml` 必须排除这些 tag
+
+两条线**共用 `v` 前缀**，`v0.1.3-win7-rc05` 会命中 `release.yml` 的 `v*.*.*`，不排除就会连三端正式包一起发。所以它的 tag 过滤器里有一条否定规则：
+
+```yaml
+tags:
+  - 'v*.*.*'
+  - '!v*-win7*'   # 必须排在正向规则之后，否则不生效
+```
+
+否定规则**顺序敏感**：`!` 写在被排除的正向规则前面等于没写。反过来 `release-win7-chrome63.yml` 只认 `v*-win7*`，普通 `v*` tag 不会触发它。
 
 版本怎么传到产物里：
 
-1. `release-win7-chrome63.yml` 的 `resolve-version` 任务把 tag 去掉 `win7-v` 前缀（`win7-v0.1.3-rc04` → `0.1.3-rc04`）；
-2. 因为 `workflow_call` 不共享 `env`，版本作为 `package_version` 输入显式传给两个可复用工作流，落到 `POINTER_PACKAGE_VERSION`；
+1. `release-win7-chrome63.yml` 的 `resolve-version` 任务先去掉 `v` 前缀、再删掉版本号中间的 `-win7` 标记（`v0.1.3-win7-rc05` → `0.1.3-rc05`），并校验结果仍是 `X.Y.Z` 或 `X.Y.Z-rcNN`；
+2. 因为 `workflow_call` 不共享 `env`，版本作为 `package_version` 输入显式传给两个可复用工作流，落到 `POINTER_PACKAGE_VERSION`——**里面不含 `win7`**；
 3. 客户端在 `tauri bundle --config` 上追加一份只含 `version` 的临时 overlay（这条线不走 `scripts/tauri-build.mjs`：Tauri CLI 拒绝 Tier 3 target，编译是 `cargo build`、打包是 `npx tauri bundle`）；
-4. 服务端 zip 由 `rename-release-assets.mjs` 用 `POINTER_PACKAGE_VERSION` 命名。
+4. 服务端 zip 由 `rename-release-assets.mjs` 用 `POINTER_PACKAGE_VERSION` 命名；
+5. 产物名里的 `win7` 由两个可复用工作流自己拼（`Pointer-<口味>-win7-<版本>-…`），不来自版本号，所以不会出现 `-win7-0.1.3-win7-rc05` 这种双份。
 
 注入链断掉会直接红，不会安静地退回基线版本：
 

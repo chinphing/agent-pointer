@@ -1,4 +1,4 @@
-Win7 / Chrome63 兼容线（tag 前缀 `win7-v`）。客户端构建目标是
+Win7 / Chrome63 兼容线（tag 形态 `v<版本>-win7[-rc<NN>]`）。客户端构建目标是
 `x86_64-win7-windows-msvc`（Tier 3，`-Z build-std`），前端按 Chrome 63 能解析的
 目标构建。常规三端包在 `v*` 的 Release 里，两者互不覆盖。
 

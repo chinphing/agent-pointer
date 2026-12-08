@@ -33,10 +33,13 @@ pub fn router(state: Shared) -> Router<Shared> {
         )
         .route(
             "/api/admin/users",
+            // `require` 作用于整条 MethodRouter，不是只作用于它前面那个方法：
+            // 直接串 `get(..).require("user:read").post(..).require("user:write")`
+            // 会让 GET 也要求 `user:write`，只读角色拿不到列表。
+            // 用 `merge` 把两个方法各自包一层，layer 才只覆盖自己那个方法。
             get(users::list_users)
                 .require(&state, "user:read")
-                .post(users::create_user)
-                .require(&state, "user:write"),
+                .merge(post(users::create_user).require(&state, "user:write")),
         )
         .route(
             "/api/admin/users/import",
@@ -70,8 +73,7 @@ pub fn router(state: Shared) -> Router<Shared> {
             "/api/admin/model-prices",
             get(billing::list_prices)
                 .require(&state, "usage:read")
-                .post(billing::set_price)
-                .require(&state, "usage:write"),
+                .merge(post(billing::set_price).require(&state, "usage:write")),
         )
         .route(
             "/api/admin/model-prices/base",
@@ -91,13 +93,12 @@ pub fn router(state: Shared) -> Router<Shared> {
             "/api/admin/roles",
             get(roles::list_roles)
                 .require(&state, "role:read")
-                .post(roles::create_role)
-                .require(&state, "role:write"),
+                .merge(post(roles::create_role).require(&state, "role:write")),
         )
         .route(
             "/api/admin/roles/:id",
+            // 两个方法权限相同，只挂一层：挂两次会让 PUT/DELETE 各鉴权两遍。
             axum::routing::put(roles::update_role)
-                .require(&state, "role:write")
                 .delete(roles::delete_role)
                 .require(&state, "role:write"),
         )
@@ -109,7 +110,7 @@ pub fn router(state: Shared) -> Router<Shared> {
             "/api/admin/releases",
             get(crate::releases::admin_list)
                 .require(&state, "release:read")
-                .post(crate::releases::admin_create).require(&state, "release:write"),
+                .merge(post(crate::releases::admin_create).require(&state, "release:write")),
         )
         .route(
             "/api/admin/releases/:id",
@@ -165,26 +166,28 @@ pub fn router(state: Shared) -> Router<Shared> {
         )
         .route(
             "/api/admin/resources/:id/versions",
+            // 守卫必须挂：handler 取 `Extension<AdminAuth>`，漏挂就是 500。
+            // 具体权限按资源类型在 handler 里判（`version_perms`），这里只兜登录。
             get(resources::list_versions)
                 .post(resources::upload_version)
+                .login_only(&state)
                 // 技能包上限 20 MiB，默认 2 MiB 的 body 限制会直接 413
                 .layer(DefaultBodyLimit::max(crate::versions::MAX_ZIP_BYTES)),
         )
         .route(
             "/api/admin/resources/:id/versions/:vid/publish",
-            post(resources::publish_version),
+            post(resources::publish_version).login_only(&state),
         )
         .route(
             "/api/admin/resources/:id/versions/:vid",
-            delete(resources::delete_version),
+            delete(resources::delete_version).login_only(&state),
         )
         .route("/api/admin/usage", get(insight::usage).require(&state, "usage:read"))
         .route(
             "/api/admin/usage/quota/:id",
             get(insight::get_quota)
                 .require(&state, "usage:read")
-                .put(insight::set_quota)
-                .require(&state, "usage:write"),
+                .merge(axum::routing::put(insight::set_quota).require(&state, "usage:write")),
         )
         .route(
             "/api/admin/conversations",

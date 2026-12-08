@@ -43,9 +43,10 @@
 #
 # 版本口径（和 `release.yml` 同一套）：
 #   源码清单固定基线（`VERSION` / `package.json` / `tauri.conf.json` 都是 0.1.3），
-#   产物版本由 tag 注入。`v0.1.3-win7-rc05` → `0.1.3-rc05`：去掉 `v` 前缀和版本号
-#   中间的 `-win7` 标记，所以两条线在同一个 Release 页面上版本号写法一致，产物名
-#   里也只有一个 `win7`（位置由各构建工作流拼）。
+#   包内版本由 tag 注入。`v0.1.3-win7-rc05` → `0.1.3-rc05`：去掉 `v` 前缀和版本号
+#   中间的 `-win7` 标记，所以两条线在同一个 Release 页面上包内版本号写法一致。
+#   产物名要跟 tag 同序（`0.1.3-win7-rc05`），由各构建工作流用
+#   `scripts/lib/win7-artifact-version.mjs` 从包内版本派生，`win7` 只出现一次。
 #
 #   `workflow_call` 不共享 `env`，被调工作流也拿不到调用方的 `GITHUB_ENV`，所以
 #   这里先由一个 `resolve-version` 任务解析出 `version` 输出，再显式作为
@@ -88,8 +89,8 @@ jobs:
 
       # 和 `release.yml` 的 `Resolve version from tag` 同一口径，只多剥掉版本号
       # 中间的 `-win7` 标记：`v0.1.3-win7-rc05` → `0.1.3-rc05`。剥完立刻校验
-      # 形状，保证 `POINTER_PACKAGE_VERSION` 里绝不带 `win7`（产物名里的 `win7`
-      # 由各构建工作流自己拼，见 `win7-client-build.yml` / `build-linux-server.yml`）。
+      # 形状，保证 `POINTER_PACKAGE_VERSION` 里绝不带 `win7`（产物名里的版本段由
+      # 各构建工作流从它派生，见 `scripts/lib/win7-artifact-version.mjs`）。
       - name: Resolve version from tag
         id: resolve
         env:
@@ -113,8 +114,8 @@ jobs:
           else
             VERSION="$(node -p "require('./package.json').version")"
           fi
-          # 空版本会一路传成 `Pointer-community-win7--x64-setup.exe`，在构建任务里
-          # 变成一条难认的错误；在这里就拦下来。
+          # 空版本会一路传成没有版本段的产物名（`Pointer-community--x64-setup.exe`），
+          # 在构建任务里变成一条难认的错误；在这里就拦下来。
           if [ -z "$VERSION" ]; then
             echo "::error::resolved an empty version from '${REF_NAME}'"
             exit 1

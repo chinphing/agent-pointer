@@ -117,15 +117,22 @@ Semver gives `0.1.3-rc07 < 0.1.3`, so a pre-release user is upgraded to the stab
 
 The compatibility line is a **separate release line**: its tags are shaped `v<version>-win7[-rc<NN>]`, they trigger `release-win7-chrome63.yml`, and the artifacts keep the `win7` marker. Version injection is the same mechanism as the `v*` line — only the `-win7` marker differs.
 
-The `win7` marker sits **after the version and before `rc`**, matching where `win7` appears in artifact names:
+The `win7` marker sits **after the version and before `rc`**, and artifact names are composed in the same order as the tag:
 
 | Role | Value |
 |------|-------|
 | Tag (pre-release) | `v0.1.3-win7-rc05` (rc number zero-padded the same way) |
 | Tag (stable) | `v0.1.3-win7` |
-| Client installers | `Pointer-<flavor>-win7-0.1.3-rc05-x64-setup.exe` / `…-x64-offline-setup.exe` |
-| Server zip | `pointer-server-<flavor>-win7-0.1.3-rc05-<platform>.zip` |
-| Server deb | `pointer-server-<flavor>-win7-0.1.3-rc05-<arch>.deb` |
+| Client installers | `Pointer-<flavor>-0.1.3-win7-rc05-x64-setup.exe` / `…-x64-offline-setup.exe` |
+| Server zip | `pointer-server-<flavor>-0.1.3-win7-rc05-<platform>.zip` |
+| Server deb | `pointer-server-<flavor>-0.1.3-win7-rc05-<arch>.deb` |
+
+The version string inside artifact names is the **tag minus its `v` prefix** (`v0.1.3-win7-rc05` → `0.1.3-win7-rc05`). That is not the same thing as the in-package version `POINTER_PACKAGE_VERSION` (`0.1.3-rc05`, **never containing `win7`**): the latter is written into the Tauri overlay's `version` and the deb `DEBIAN/control` `Version:`, so it has to stay valid semver — a `win7` in there would break it. `scripts/lib/win7-artifact-version.mjs` derives the two separately:
+
+```js
+win7ArtifactVersion('0.1.3-rc05') // → '0.1.3-win7-rc05'
+win7ArtifactVersion('0.1.3')      // → '0.1.3-win7'
+```
 
 ```bash
 # pre-release on the compatibility line: v0.1.3-win7-rc05
@@ -155,7 +162,7 @@ How the version reaches the artifacts:
 2. `workflow_call` does not share `env`, so the version is passed explicitly as the `package_version` input to both reusable workflows, which land it in `POINTER_PACKAGE_VERSION` — **which never contains `win7`**.
 3. The client appends a temp `version`-only overlay to `tauri bundle --config` (this line does not go through `scripts/tauri-build.mjs`: the Tauri CLI rejects the Tier 3 target, so it compiles with `cargo build` and packages with `npx tauri bundle`).
 4. The server zip is named by `rename-release-assets.mjs` from `POINTER_PACKAGE_VERSION`.
-5. The `win7` in artifact names is concatenated by the two reusable workflows (`Pointer-<flavor>-win7-<version>-…`), not taken from the version, so `-win7-0.1.3-win7-rc05` cannot happen.
+5. The version segment in artifact names is derived by the two reusable workflows through `scripts/lib/win7-artifact-version.mjs` (`0.1.3-rc05` → `0.1.3-win7-rc05`), one shared implementation instead of the same concatenation in two shells; `win7` appears exactly once (between the version and `rc`), and both pipelines assert it.
 
 A broken injection chain turns the build red instead of silently falling back to the baseline:
 
@@ -163,7 +170,8 @@ A broken injection chain turns the build red instead of silently falling back to
 |-------|-------|
 | Version parsed back out of the installer name must equal `POINTER_PACKAGE_VERSION` | `Stage the release assets` in `win7-client-build.yml` |
 | The zip and deb names must carry `POINTER_PACKAGE_VERSION` | `Stage the release assets` in `build-linux-server.yml` |
+| Artifact names must not carry `win7` twice | both `Stage the release assets` steps |
 
-Manual runs (`win7-client.yml` / `build-linux-server.yml` "Run workflow") pass no `package_version`, so the version falls back to the manifest baseline and artifact names stay exactly as before.
+Manual runs (`win7-client.yml` / `build-linux-server.yml` "Run workflow") pass no `package_version`, so the version falls back to the manifest baseline (`0.1.3`) and names are still composed in the new shape: `…-0.1.3-win7-…`.
 
 **Debian ordering**: a pre-release deb is `0.1.3-rc05`, and dpkg treats that suffix as a revision — so it sorts *above* the stable `0.1.3`. Installing the stable build over an rc therefore needs `sudo dpkg -i --allow-downgrades`. Writing `0.1.3~rc05` would sort below, but artifact names mirror the git tag, so the `-rc05` spelling stays.

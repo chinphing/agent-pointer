@@ -175,27 +175,34 @@ jobs:
             exit 1
           fi
 
-          # 发布时在版本号前插 `win7`：
+          # 产物名跟 tag 同序：版本在前、`win7` 居中、rc 在后 ——
           #   pointer-server-<口味>-<版本>-<arch>.deb
-          #   → pointer-server-<口味>-win7-<版本>-<arch>.deb
-          # 只在这条线发布时插（publish=true），手工触发拿到的产物名和以前完全
-          # 一样。口味用 `inputs.edition`，不用 `POINTER_PACKAGE_LABEL` —— 后者
-          # 参与 `resolveReleaseLabel` 与 `verify-baked-edition.mjs` 的口味校验，
+          #   → pointer-server-<口味>-0.1.3-win7-rc06-<arch>.deb
+          # 只换版本段，`<arch>` / `<platform>` 尾巴原样保留。版本段由
+          # `scripts/lib/win7-artifact-version.mjs` 从包内版本派生（`0.1.3-rc06`
+          # → `0.1.3-win7-rc06`），和 `win7-client-build.yml` 共用同一份实现。
+          # 包内的 `Version:` 字段仍是 `POINTER_PACKAGE_VERSION`（不含 `win7`），
+          # 那是 deb 的元数据，和文件名不是一回事。
+          # 口味用 `inputs.edition`，不用 `POINTER_PACKAGE_LABEL` —— 后者参与
+          # `resolveReleaseLabel` 与 `verify-baked-edition.mjs` 的口味校验，
           # 拿它拼发布名会让 official 的校验对不上。
           flavour="${{ inputs.edition || 'community' }}"
-          marker=""
-          if [ "${{ inputs.publish }}" = "true" ]; then
-            marker="-win7"
+          prefix="pointer-server-${flavour}-"
+          # 打包脚本用的版本：`POINTER_PACKAGE_VERSION`，空值时回落 package.json
+          # （`resolveReleaseVersion` 的口径）。
+          pkg_version="${POINTER_PACKAGE_VERSION:-}"
+          if [ -z "$pkg_version" ]; then
+            pkg_version="$(node -p "require('./package.json').version")"
           fi
+          artifact_version="$(node scripts/lib/win7-artifact-version.mjs "$pkg_version")"
 
           rm -rf release-assets
           mkdir -p release-assets
           # 名字里的口味和版本由打包脚本给（scripts/build-server-deb.mjs 的
           # serverDebBaseName、scripts/package-server.mjs 的 serverZipBaseName），
-          # 这里只插标记，不重新拼版本号。
+          # 这里只把版本段换成产物名用的写法，不重新拼版本号。
           for src in "${files[@]}"; do
             base="${src##*/}"
-            prefix="pointer-server-${flavour}-"
             case "$base" in
               "$prefix"*) ;;
               *)
@@ -207,16 +214,26 @@ jobs:
             # 名字里的版本必须等于 tag 解析出的版本，否则说明 package_version
             # 没被传进来。两者共用 rename-release-assets.mjs 的
             # resolveReleaseVersion()，所以这里对两种包都校验。
-            if [ -n "${POINTER_PACKAGE_VERSION:-}" ]; then
-              case "$base" in
-                *"-${POINTER_PACKAGE_VERSION}-"*) ;;
-                *)
-                  echo "::error::package '$base' does not carry the release version '$POINTER_PACKAGE_VERSION' (broken tag → package_version → POINTER_PACKAGE_VERSION chain)"
-                  exit 1
-                  ;;
-              esac
-            fi
-            cp "$src" "release-assets/pointer-server-${flavour}${marker}-${base#"$prefix"}"
+            case "$base" in
+              *"-${pkg_version}-"*) ;;
+              *)
+                echo "::error::package '$base' does not carry the release version '$pkg_version' (broken tag → package_version → POINTER_PACKAGE_VERSION chain)"
+                exit 1
+                ;;
+            esac
+            # 只换版本段：`<arch>` / `<platform>` 尾巴原样保留。
+            # 注意别在 `${...}` 的 pattern / 替换串里加引号：bash 会把那些引号
+            # 原样留在结果里（`…-community"-0.1.3-win7-rc06-"amd64.deb`）。版本号
+            # 里不会有 glob 字符，裸展开是安全的。
+            dest="${base/-${pkg_version}-/-${artifact_version}-}"
+            # `win7` 只能出现一次（版本号与 rc 之间）；插两次就是拼接写错了。
+            case "$dest" in
+              *win7*win7*)
+                echo "::error::package name '$dest' carries 'win7' twice"
+                exit 1
+                ;;
+            esac
+            cp "$src" "release-assets/$dest"
           done
 
           # 校验和跟着资产走，路径相对于目录本身才有意义。它只留在 Artifacts 里

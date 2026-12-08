@@ -117,15 +117,22 @@ semver 里 `0.1.3-rc07 < 0.1.3` 成立，所以内测用户装正式版时会被
 
 兼容线是**独立的一条发布线**：tag 形态 `v<版本>-win7[-rc<NN>]`，触发 `release-win7-chrome63.yml`，产物名里保留 `win7` 标记。版本注入和 `v*` 线是同一套，只有 `-win7` 标记不同。
 
-`win7` 标记放在**版本号之后、rc 之前**，和产物名里 `win7` 的位置一致：
+`win7` 标记放在**版本号之后、rc 之前**，产物名也照这个顺序拼，和 tag 同序：
 
 | 角色 | 值 |
 |------|-----|
 | tag（内测） | `v0.1.3-win7-rc05`（rc 号同样两位零填充） |
 | tag（正式） | `v0.1.3-win7` |
-| 客户端安装包 | `Pointer-<口味>-win7-0.1.3-rc05-x64-setup.exe` / `…-x64-offline-setup.exe` |
-| 服务端 zip | `pointer-server-<口味>-win7-0.1.3-rc05-<platform>.zip` |
-| 服务端 deb | `pointer-server-<口味>-win7-0.1.3-rc05-<arch>.deb` |
+| 客户端安装包 | `Pointer-<口味>-0.1.3-win7-rc05-x64-setup.exe` / `…-x64-offline-setup.exe` |
+| 服务端 zip | `pointer-server-<口味>-0.1.3-win7-rc05-<platform>.zip` |
+| 服务端 deb | `pointer-server-<口味>-0.1.3-win7-rc05-<arch>.deb` |
+
+产物名里的版本串 = **tag 去掉 `v` 前缀**（`v0.1.3-win7-rc05` → `0.1.3-win7-rc05`）。它和包内版本 `POINTER_PACKAGE_VERSION`（`0.1.3-rc05`，**不含 `win7`**）不是一回事：后者要写进 Tauri overlay 的 `version` 和 deb `DEBIAN/control` 的 `Version:`，必须是合法 semver，塞进 `win7` 就废了。两者由 `scripts/lib/win7-artifact-version.mjs` 分开派生：
+
+```js
+win7ArtifactVersion('0.1.3-rc05') // → '0.1.3-win7-rc05'
+win7ArtifactVersion('0.1.3')      // → '0.1.3-win7'
+```
 
 ```bash
 # 兼容线内测：v0.1.3-win7-rc05
@@ -155,7 +162,7 @@ tags:
 2. 因为 `workflow_call` 不共享 `env`，版本作为 `package_version` 输入显式传给两个可复用工作流，落到 `POINTER_PACKAGE_VERSION`——**里面不含 `win7`**；
 3. 客户端在 `tauri bundle --config` 上追加一份只含 `version` 的临时 overlay（这条线不走 `scripts/tauri-build.mjs`：Tauri CLI 拒绝 Tier 3 target，编译是 `cargo build`、打包是 `npx tauri bundle`）；
 4. 服务端 zip 由 `rename-release-assets.mjs` 用 `POINTER_PACKAGE_VERSION` 命名；
-5. 产物名里的 `win7` 由两个可复用工作流自己拼（`Pointer-<口味>-win7-<版本>-…`），不来自版本号，所以不会出现 `-win7-0.1.3-win7-rc05` 这种双份。
+5. 产物名里的版本段由两个可复用工作流调 `scripts/lib/win7-artifact-version.mjs` 从包内版本派生（`0.1.3-rc05` → `0.1.3-win7-rc05`），共用同一份实现，不在两处 shell 里各拼一遍；`win7` 只出现一次（版本号与 rc 之间），两条流水线都断言这一点。
 
 注入链断掉会直接红，不会安静地退回基线版本：
 
@@ -163,7 +170,8 @@ tags:
 |------|------|
 | 安装包名反推出的版本必须等于 `POINTER_PACKAGE_VERSION` | `win7-client-build.yml` 的 `Stage the release assets` |
 | zip / deb 名字必须带 `POINTER_PACKAGE_VERSION` | `build-linux-server.yml` 的 `Stage the release assets` |
+| 产物名里 `win7` 不能出现两次 | 两个 `Stage the release assets` |
 
-手工触发（`win7-client.yml` / `build-linux-server.yml` 的 Run workflow）不传 `package_version`，版本回落到清单里的基线，产物名和以前完全一样。
+手工触发（`win7-client.yml` / `build-linux-server.yml` 的 Run workflow）不传 `package_version`，版本回落到清单里的基线（`0.1.3`），产物名照新形态拼成 `…-0.1.3-win7-…`。
 
 **Debian 版本序**：预发布的 deb 叫 `0.1.3-rc05`，后缀被 dpkg 当作 revision，因此**高于**正式版 `0.1.3`——用正式版覆盖装 rc 要 `sudo dpkg -i --allow-downgrades`。想让它排在正式版之前得写成 `0.1.3~rc05`，但产物名要与 git tag 对齐，所以保持 `-rc05`。

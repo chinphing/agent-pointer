@@ -304,6 +304,18 @@ app_data_dir = "/var/lib/pointer-server"
 # 判据是「收不到 Pong」而不是「发送失败」：断网 / 合盖时本地 send 照样成功。
 # 0 / 缺省都落回默认值（要关就关保活）。
 # desktop_ws_idle_close_secs = 60
+# ---- 沙箱（用户容器）生命周期（仅 docker 后端生效）---------------------------
+# 服务端每 5 分钟跑一轮后台清扫，两阶段处置：空闲先 stop（容器与容器层都留着，
+# 用户回来 docker start 秒级恢复）；只有磁盘压力才 rm，且只删已停止的容器。
+# 空闲多少秒后 docker stop。默认 900（15 分钟）；0 / 缺省都落回默认值。
+# sandbox_idle_stop_secs = 900
+# 磁盘高压线（已用百分比）。默认 90；0 / >100 视为写错，落回默认值。
+# sandbox_disk_high_water_percent = 90
+# 连续多少次采样都超高压线才动手删。默认 3；0 落回默认值（避免磁盘抖动误删）。
+# sandbox_disk_high_water_samples = 3
+# 清理目标（已用百分比）：删到这条线以下即停。默认 70；必须**小于**高压线，
+# 否则回落 70 并告警一次（目标不低于触发线 = 永远删不到目标）。
+# sandbox_disk_reclaim_target_percent = 70
 # Web 品牌文案（可选；详见 docs/ui/web-branding-welcome-elapsed.md）
 # page_title = "Acme · AI 助手"
 # composer_placeholder = "有什么可以帮你？"
@@ -323,6 +335,13 @@ app_data_dir = "/var/lib/pointer-server"
 # api_base = "https://ptr.readflowai.com"
 # oauth_client_secret = "unused-in-standalone"
 ```
+
+容器生命周期（`[server]` 的 `sandbox_*`，仅 `docker` 后端生效；只认配置文件，没有环境变量）。服务端每 5 分钟跑一轮后台清扫，两阶段处置：
+
+1. **空闲先 stop**——空闲超过 `sandbox_idle_stop_secs`（默认 900 秒）就 `docker stop`，容器与容器层都保留，用户回来时是 `docker start`，秒级恢复；这一阶段不删任何东西。有回合在跑、终端标签还开着、或接管页正被查看的容器一律保留。
+2. **只有磁盘压力才 rm**——磁盘已用连续 `sandbox_disk_high_water_samples`（默认 3）次采样都 ≥ `sandbox_disk_high_water_percent`（默认 90%）才动手，按最久未用顺序删**已停止**的容器，删到 `sandbox_disk_reclaim_target_percent`（默认 70%）以下即停。运行中的容器永远不进删除候选。
+
+删光所有已停止容器后仍高于回收目标时，服务端打一条告警（`sandbox disk still above reclaim target … after reclaiming all stopped containers`）：说明占用在**用户数据目录或镜像**，不在容器层——这时该清理的是 `{app_data_dir}` 或本地镜像，调高高压线只会掩盖问题。回收目标必须小于高压线，配错时回落默认 70 并告警一次。
 
 环境变量可覆盖 TOML（优先级更高），见第 10 节。
 

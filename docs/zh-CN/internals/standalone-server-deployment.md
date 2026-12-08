@@ -283,6 +283,17 @@ skills_dir = "/usr/share/pointer-server/skills"
 public_url = "https://pointer.acme-corp.com"
 # 数据持久化根目录（deb 默认 /var/lib/pointer-server）
 app_data_dir = "/var/lib/pointer-server"
+# ---- 线程池与超时（不改也能跑；下面写的是默认值）----------------------------
+# 异步工作线程数。默认 16，**固定值**，不随 CPU 核数变化。
+# 核数默认值在 2 核机器上只有 2 个 worker，被同步阻塞代码占死之后
+# 连 /api/health 都要排队几十秒（反代因此超时）。只在压测确认后才调大。
+# workers = 16
+# 阻塞线程池上限（spawn_blocking）。默认 64。
+# 同步文件 IO / sqlite / 子进程都走这个池；池满时排队，但不会占住 async worker。
+# blocking_threads = 64
+# 普通请求超时（秒）。默认 30。SSE（/api/chat/:id/stream、/api/runs/:id/events）、
+# WebSocket（/api/sandbox/desktop/ws）与文件下载/流式媒体端点不受此限。
+# request_timeout_secs = 30
 # Web 品牌文案（可选；详见 docs/ui/web-branding-welcome-elapsed.md）
 # page_title = "Acme · AI 助手"
 # composer_placeholder = "有什么可以帮你？"
@@ -421,6 +432,11 @@ Standalone server 支持 Webhook 与 WSS 长连接。扫码注册流程：
 | `POINTER_ACCESS_HOST` | **只读注入**：用户本次访问的域名，由 `X-Forwarded-Host` → `Host` 推导后注入给技能脚本子进程 | 由服务自动设置，不要手工配置 |
 
 TOML `[env]` 段可批量注入上述变量（见 `server/pointer-server.toml.example`）。
+
+> `[server]` 的 `workers` / `blocking_threads` / `request_timeout_secs` **没有**环境变量：
+> 线程池规模与超时是部署形态的一部分，只认配置文件（改完需重启进程）。
+> `pointer-admin` 没有 TOML 机制，同名配置走 `POINTER_ADMIN_WORKERS` /
+> `POINTER_ADMIN_BLOCKING_THREADS` / `POINTER_ADMIN_REQUEST_TIMEOUT_SECS`，默认值相同。
 
 ---
 

@@ -131,6 +131,22 @@ struct ServerSection {
     /// Maps to `POINTER_SERVER_CORS_ORIGINS` (comma-separated).
     #[serde(default)]
     cors_origins: Vec<String>,
+    /// 异步工作线程数（tokio worker）。默认 16，**固定值**——不随 CPU 核数变化，
+    /// 免得 2 核机器上只有 2 个 worker、16 核机器上行为又不同。
+    /// 0 / 缺省 / 非法值都落回默认值。**没有**对应的环境变量：
+    /// 线程池规模是部署形态的一部分，只认配置文件。
+    #[serde(default)]
+    workers: Option<usize>,
+    /// `spawn_blocking` 阻塞线程池上限。默认 64。
+    /// 同步文件 IO / sqlite / 子进程一律走这个池，池满时新任务排队，
+    /// **不会**占住 async worker。同上：只认配置文件，无环境变量。
+    #[serde(default)]
+    blocking_threads: Option<usize>,
+    /// 普通请求超时（秒）。默认 30。SSE / WebSocket / 流式下载端点不受此限
+    /// （见 `server` 的路由装配：这些路由注册在超时层之外）。
+    /// 同上：只认配置文件，无环境变量。
+    #[serde(default)]
+    request_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -280,6 +296,80 @@ pub struct ServerConfigLoadResult {
     pub skipped_env: Vec<String>,
 }
 
+/// 异步工作线程数默认值。**固定值**，不随 CPU 核数变化。
+pub const DEFAULT_WORKERS: usize = 16;
+
+/// `spawn_blocking` 阻塞线程池默认上限。
+pub const DEFAULT_BLOCKING_THREADS: usize = 64;
+
+/// 普通请求超时默认值（秒）。
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// `[server]` 段的运行时参数：线程池规模 + 请求超时。
+///
+/// 这三项决定「async 路径能不能被同步代码占死」，因此不提供环境变量覆盖——
+/// 只认配置文件，避免线上出现「同一个 toml、不同 shell 环境、行为不同」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeTuning {
+    pub workers: usize,
+    pub blocking_threads: usize,
+    pub request_timeout_secs: u64,
+}
+
+impl Default for RuntimeTuning {
+    fn default() -> Self {
+        Self {
+            workers: DEFAULT_WORKERS,
+            blocking_threads: DEFAULT_BLOCKING_THREADS,
+            request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl RuntimeTuning {
+    /// 从 `[server]` 段取值：缺省 / 0 / 非法值都落回默认值。
+    ///
+    /// 0 必须回落：`worker_threads(0)` / `max_blocking_threads(0)` 会让 tokio
+    /// 直接 panic，配置文件写错不该变成启动崩溃。
+    fn from_server_section(server: &ServerSection) -> Self {
+        let pick = |value: Option<usize>, fallback: usize| {
+            value.filter(|n| *n > 0).unwrap_or(fallback)
+        };
+        Self {
+            workers: pick(server.workers, DEFAULT_WORKERS),
+            blocking_threads: pick(server.blocking_threads, DEFAULT_BLOCKING_THREADS),
+            request_timeout_secs: server
+                .request_timeout_secs
+                .filter(|secs| *secs > 0)
+                .unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECS),
+        }
+    }
+}
+
+static RUNTIME_TUNING: OnceLock<RuntimeTuning> = OnceLock::new();
+
+/// 运行时参数（线程池规模 + 请求超时）。
+///
+/// tokio runtime 必须在 `run()` 之前建好，而 `load_server_config()` 是在 runtime
+/// 里跑的，所以这里先自己看一眼配置：**复用 [`parse_toml_file`]**（它本来就要读
+/// 文件并解析 `[server]` 段，顺带把结果写进 [`RUNTIME_TUNING`]），不新增宿主访问点。
+/// 结果进程内只算一次；文件缺失 / 不是 TOML / 语法错误都落回默认值——线程池配置
+/// 不该让进程起不来（真正的语法错误会在 `load_server_config()` 里报出来）。
+pub fn runtime_tuning() -> RuntimeTuning {
+    if let Some(tuning) = RUNTIME_TUNING.get() {
+        return *tuning;
+    }
+    if let Ok(Some(path)) = resolve_config_path() {
+        let base_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        // 返回值（TOML → 环境变量的映射）这里用不上，只需要它顺带写入的 tuning。
+        let _ = parse_toml_file(&path, &base_dir);
+    }
+    *RUNTIME_TUNING.get_or_init(RuntimeTuning::default)
+}
+
 /// Load server config from disk and apply unset environment variables.
 /// Returns details when a file was loaded.
 pub fn load_server_config() -> Result<Option<ServerConfigLoadResult>> {
@@ -309,6 +399,9 @@ pub fn load_server_config() -> Result<Option<ServerConfigLoadResult>> {
             if let Ok(parsed) = toml::from_str::<ServerConfigToml>(&text) {
                 let _ = PARSED_AUTH_PROVIDERS.set(parsed.auth.providers.clone());
                 let _ = PARSED_AUTH_RATE_LIMIT.set(parsed.auth.rate_limit.clone());
+                // 线程池 / 超时：runtime 建好前可能已经 peek 过一次（同一份文件，
+                // 值相同）；这里再 set 一次是幂等的兜底。
+                let _ = RUNTIME_TUNING.set(RuntimeTuning::from_server_section(&parsed.server));
                 let _ = PARSED_PLUGINS_SERVER_DIR.set(
                     parsed
                         .plugins
@@ -422,6 +515,9 @@ fn parse_toml_file(path: &Path, base_dir: &Path) -> Result<Vec<(String, String)>
         .with_context(|| format!("read config file {}", path.display()))?;
     let parsed: ServerConfigToml =
         toml::from_str(&text).with_context(|| format!("parse TOML {}", path.display()))?;
+    // 线程池 / 超时不是环境变量，不进下面的 `pairs`：这里顺带记下来，供
+    // `runtime_tuning()` 在建 tokio runtime 之前读取（`load_server_config` 也用它兜底）。
+    let _ = RUNTIME_TUNING.set(RuntimeTuning::from_server_section(&parsed.server));
     let mut pairs = Vec::new();
 
     push_mapped(
@@ -1787,6 +1883,59 @@ models = ["ignored-model"]
         );
         assert!(!map.contains_key("POINTER_LLM_ACTIVE_PROVIDER"));
         assert!(!map.values().any(|v| v.contains("sk-should-not-apply")));
+    }
+
+    #[test]
+    fn runtime_tuning_defaults_when_section_absent() {
+        // 只有别的段，没有 [server]：线程池 / 超时全部走默认值。
+        let tuning = tuning_from_toml("[deployment]\nmode = \"standalone\"\n");
+        assert_eq!(tuning, RuntimeTuning::default());
+        assert_eq!(tuning.workers, 16);
+        assert_eq!(tuning.blocking_threads, 64);
+        assert_eq!(tuning.request_timeout_secs, 30);
+    }
+
+    #[test]
+    fn runtime_tuning_reads_explicit_values() {
+        let tuning = tuning_from_toml(
+            r#"
+[server]
+workers = 4
+blocking_threads = 128
+request_timeout_secs = 7
+"#,
+        );
+        assert_eq!(tuning.workers, 4);
+        assert_eq!(tuning.blocking_threads, 128);
+        assert_eq!(tuning.request_timeout_secs, 7);
+    }
+
+    /// 0 会让 tokio 的 Builder panic，配置写错必须回落默认值。
+    #[test]
+    fn runtime_tuning_falls_back_on_zero() {
+        let tuning = tuning_from_toml(
+            r#"
+[server]
+workers = 0
+blocking_threads = 0
+request_timeout_secs = 0
+"#,
+        );
+        assert_eq!(tuning, RuntimeTuning::default());
+    }
+
+    /// 老 `.env` 形态没有这些字段：`parse_toml_file` 直接报错，调用方落回默认值。
+    #[test]
+    fn runtime_tuning_ignores_non_toml_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.env");
+        std::fs::write(&cfg, "POINTER_SERVER_ADDR=0.0.0.0:9999\n").unwrap();
+        assert!(parse_toml_file(&cfg, dir.path()).is_err());
+    }
+
+    fn tuning_from_toml(text: &str) -> RuntimeTuning {
+        let parsed: ServerConfigToml = toml::from_str(text).expect("toml");
+        RuntimeTuning::from_server_section(&parsed.server)
     }
 }
 

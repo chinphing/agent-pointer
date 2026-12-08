@@ -15,3 +15,5 @@ path = "src/lib.rs"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# 只用于 `runtime` 模块：server / admin 共用的多线程 runtime 构造。
+tokio = { version = "1", features = ["rt-multi-thread"] }

@@ -98,6 +98,9 @@ async fn spa_or_404(State(state): State<Shared>, uri: axum::http::Uri) -> Respon
 /// 私有仓在自己的 `main` 里先 `ext::install(...)` 再调这里，装配结果就带上
 /// 了私有路由；不装则与开源版完全一致。
 pub fn build_app(state: Shared) -> Router {
+    // 普通接口超时（`POINTER_ADMIN_REQUEST_TIMEOUT_SECS`，默认 30s）。
+    // 控制面没有 SSE / 长连接，整棵路由都可以套上。
+    let request_timeout = std::time::Duration::from_secs(state.config.request_timeout_secs.max(1));
     let mut app = Router::new()
         .merge(crate::oauth::router())
         .merge(crate::http::router(state.clone()))
@@ -126,5 +129,9 @@ pub fn build_app(state: Shared) -> Router {
         );
     }
 
-    app.with_state(state)
+    app.layer(tower_http::timeout::TimeoutLayer::with_status_code(
+        StatusCode::REQUEST_TIMEOUT,
+        request_timeout,
+    ))
+    .with_state(state)
 }

@@ -664,6 +664,24 @@ fn path_needs_session_env(workspace_root: &Path, path: &str) -> bool {
         || crate::workspace_resolve::looks_like_sandbox_guest_path(path)
 }
 
+/// 存储契约（`~/...`）展开：优先按会话环境的家目录，其次宿主家目录。
+///
+/// 前端只传契约形态，真实路径只有后端知道（容器里 `~` 是 `/home/pointer`）。
+fn expand_contract_root(conversation_id: &str, workspace_root: &Path) -> PathBuf {
+    let text = workspace_root.to_string_lossy();
+    let trimmed = text.trim();
+    if !trimmed.starts_with('~') {
+        return workspace_root.to_path_buf();
+    }
+    let home = crate::env::session_env::env_for_conversation(conversation_id)
+        .map(|env| env.home_root().to_path_buf())
+        .or_else(|| crate::storage::host_home_dir().ok());
+    match home {
+        Some(home) => crate::user_data_paths::expand_home(trimmed, &home),
+        None => workspace_root.to_path_buf(),
+    }
+}
+
 /// 沙箱路径走已缓存的会话环境。本机路径走宿主。
 ///
 /// 不调用 `effective_env()`：沙箱部署下未绑定会得到 `DeniedEnv`。
@@ -779,6 +797,9 @@ pub fn turn_file_diff(
     workspace_root: &Path,
     path: &str,
 ) -> Result<TurnFileDiff> {
+    // 调用方给的是存储契约形态（`~/...`）：判定宿主/沙箱与拼真实路径之前先展开。
+    let expanded_root = expand_contract_root(conversation_id, workspace_root);
+    let workspace_root = expanded_root.as_path();
     let env = env_for_turn_file_diff(conversation_id, workspace_root, path)?;
     // 工作区根也问环境：宿主档位就是宿主 realpath，沙箱档位在容器里 realpath。
     // 解析不出来（目录已被删）时按原样用，交给下面按基线判定。

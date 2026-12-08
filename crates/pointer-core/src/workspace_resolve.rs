@@ -421,6 +421,27 @@ pub fn classify_workspace(path: &Path) -> Result<WorkspaceKind> {
 }
 
 
+/// 存储契约形态（`~/...`）展开成当前环境的真实路径；绝对路径原样返回。
+///
+/// 基准取当前会话环境的家目录（容器里是 `/home/pointer`），没有会话环境时退回
+/// 宿主家目录。展开不出来就原样返回——工具层宁可报「目录不存在」，也不要凭空
+/// 猜一个别的盘。
+fn expand_contract_home(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('~') {
+        return trimmed.to_string();
+    }
+    let home = crate::env::current_session()
+        .map(|session| session.home_root().to_path_buf())
+        .or_else(|| crate::storage::host_home_dir().ok());
+    match home {
+        Some(home) => crate::user_data_paths::expand_home(trimmed, &home)
+            .to_string_lossy()
+            .into_owned(),
+        None => trimmed.to_string(),
+    }
+}
+
 fn first_sandbox_guest_candidate(conversation_id: &str, from_settings: &str) -> Option<String> {
     fn is_project_path(text: &str) -> bool {
         let worktrees = format!("{}/worktrees/", SANDBOX_DATA_ROOT);
@@ -457,6 +478,9 @@ pub fn resolve_tool_workspace(
     from_settings: &str,
     source: &str,
 ) -> String {
+    // 存进来的工作区可能是契约形态（`~/...`）：工具 cwd 必须是真实路径。
+    let from_settings = expand_contract_home(from_settings);
+    let from_settings = from_settings.as_str();
     // Prefer the conversation execution context when a turn already resolved it.
     if let Some(ctx) = crate::conversation_execution::get(conversation_id) {
         let path = ctx.active_cwd().display().to_string();

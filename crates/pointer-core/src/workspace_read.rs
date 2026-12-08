@@ -106,11 +106,25 @@ impl std::error::Error for GitCommandError {}
 ///
 /// headless/desktop 档位下工作区在沙箱里（`~/.pointer/...`），宿主路径在沙箱中不存在，
 /// 所以一律以环境绑定的工作区为准；local 档位沿用调用方给的宿主路径。
+///
+/// 调用方给的是**存储契约形态**（`~/...`，见 `user_data_paths::contract_workspace_for_tier`）：
+/// 碰文件系统之前先按环境家目录展开，前端不负责拼路径。
 fn panel_root(env: &dyn crate::env::Environment, workspace_root: &Path) -> Result<PathBuf> {
     if env.kind() != crate::env::EnvKind::Local {
         return Ok(env.workspace_root().to_path_buf());
     }
-    canonical_workspace(env, workspace_root)
+    let expanded = expand_workspace_contract(env, workspace_root);
+    canonical_workspace(env, &expanded)
+}
+
+/// `~/...` 按环境家目录展开；其余路径原样返回。
+fn expand_workspace_contract(env: &dyn crate::env::Environment, path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim();
+    if !trimmed.starts_with('~') {
+        return path.to_path_buf();
+    }
+    crate::user_data_paths::expand_home(trimmed, env.home_root())
 }
 
 /// `env` 必须由调用方按会话解析后传入（Web 路由 / Tauri 命令用

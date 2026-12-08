@@ -124,6 +124,33 @@ pub fn expand_home(raw: &str, home: &Path) -> PathBuf {
     }
 }
 
+/// 当前档位的家目录根：local 是宿主家目录，容器是挂载表的 guest home。
+///
+/// 存储 / UI 契约（`~/...`）的收缩与展开都以它为准。调用点不要用
+/// `dirs::home_dir()`——容器里那是宿主家目录，展开出来的是宿主那棵树。
+pub fn home_root_for_tier(tier: Tier) -> Result<PathBuf> {
+    match tier {
+        Tier::Local => crate::storage::host_home_dir(),
+        Tier::Headless | Tier::Desktop => Ok(PathBuf::from(crate::env::mounts::GUEST_HOME)),
+    }
+}
+
+/// 存储 / UI 的契约形态：家目录内收缩成 `~/...`，家目录外保持绝对路径。
+///
+/// 家目录解析不出来时退回绝对路径：多一种写法可以事后归一，收缩成半截
+/// 字符串则会把路径写坏。
+pub fn contract_workspace_for_tier(tier: Tier, path: &Path) -> String {
+    match home_root_for_tier(tier) {
+        Ok(home) => contract_home(path, &home),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// [`contract_workspace_for_tier`] 的逆运算：契约形态展开成当前档位的真实路径。
+pub fn expand_workspace_for_tier(tier: Tier, raw: &str) -> Result<PathBuf> {
+    Ok(expand_home(raw, &home_root_for_tier(tier)?))
+}
+
 /// 工作区目录的唯一允许范围：`{home}/.pointer/workspaces`（按传入的 home 展开）。
 pub fn workspaces_root_under_home(home: &Path) -> PathBuf {
     home.join(".pointer").join("workspaces")
@@ -429,6 +456,10 @@ pub fn is_default_workspace_path(
     let text = path.to_string_lossy();
     let text = text.trim().trim_end_matches(['/', '\\']);
     if text == crate::env::mounts::GUEST_DEFAULT_WORKSPACE {
+        return Ok(true);
+    }
+    // 存储 / UI 契约形态：宿主与容器共用 `~/.pointer/workspaces/default`。
+    if text.replace('\\', "/") == "~/.pointer/workspaces/default" {
         return Ok(true);
     }
     let expected = default_workspace_host_path(session_user_id, conversation_id)?;
@@ -1183,6 +1214,13 @@ mod tests {
             "portal:fanwei1",
             "conv-1",
             Path::new("/home/pointer/.pointer/workspaces/default")
+        )
+        .unwrap());
+        // 存储 / UI 契约形态：宿主与容器共用的同一个字符串。
+        assert!(is_default_workspace_path(
+            "portal:fanwei1",
+            "conv-1",
+            Path::new("~/.pointer/workspaces/default")
         )
         .unwrap());
         assert!(!is_default_workspace_path(

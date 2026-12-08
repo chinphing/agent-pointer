@@ -2037,6 +2037,19 @@ fn ensure_default_project_for_user(
     }
     let now = chrono::Utc::now().timestamp_millis();
 
+    // 默认项目只认一种写法：`~/.pointer/workspaces/default`。历史行写的是宿主
+    // 绝对路径（`/Users/x/.pointer/workspaces/default`），形状一样却不是同一个
+    // 字符串——不归一会让同一个默认项目在列表里变成两行。用户自己选的项目目录
+    // 形状不同，不会被这条 SQL 碰到。
+    conn.execute(
+        "UPDATE projects SET workspace_root = ?1, updated_at_ms = ?2
+         WHERE trim(session_user_id) = ?3
+           AND workspace_root != ?1
+           AND (workspace_root LIKE '%/.pointer/workspaces/default'
+                OR workspace_root LIKE '%\\.pointer\\workspaces\\default')",
+        params![root, now, uid],
+    )?;
+
     // One-shot alignment: an existing default project keeps its row id but moves
     // to the current default workspace. Only `is_default = 1` rows are touched —
     // folders the user picked themselves stay where they are. Idempotent.

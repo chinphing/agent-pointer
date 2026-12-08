@@ -160,6 +160,12 @@ struct ServerSection {
     /// 只认配置文件，无环境变量。
     #[serde(default)]
     sandbox_idle_stop_secs: Option<u64>,
+    /// 兜底强制 stop：容器空闲超过这条线就**无条件** `docker stop`，压过「接管页
+    /// pin / 有回合在跑 / 终端开着」三条保留规则（这三条都可能僵死，见
+    /// `sweep_idle_docker` 的注释）。默认 86400（24 小时）；
+    /// **0 = 关闭这条兜底**（行为回到三条规则）。只认配置文件，无环境变量。
+    #[serde(default)]
+    sandbox_force_stop_secs: Option<u64>,
     /// 磁盘高压线（已用百分比）。默认 90。只有连续采样都超这条线才删容器。
     /// 0 / 超过 100 视为写错，落回默认值。
     #[serde(default)]
@@ -428,6 +434,14 @@ static DESKTOP_TUNING: OnceLock<DesktopTuning> = OnceLock::new();
 /// 用户容器空闲多少秒后 `docker stop`（默认 15 分钟）。
 pub const DEFAULT_SANDBOX_IDLE_STOP_SECS: u64 = 900;
 
+/// 兜底强制 stop 的门槛（默认 24 小时）。
+///
+/// 三条保留规则（接管页 pin / 有回合在跑 / 终端开着）各自都可能永久命中：
+/// pin 只在前端显式 `active=false` 或桌面 WS 断开时清，WS 从没连上就永久残留；
+/// 终端没有空闲过期，只有显式 close；回合卡死时 `TurnGuard` 一直活着。
+/// 任一条僵死 → 容器永远不停，所以需要一个「无条件」的上限。
+pub const DEFAULT_SANDBOX_FORCE_STOP_SECS: u64 = 86400;
+
 /// 磁盘高压线默认值（已用百分比）：容器层只在这条线以上才删。
 pub const DEFAULT_SANDBOX_DISK_HIGH_WATER_PERCENT: u8 = 90;
 
@@ -453,6 +467,9 @@ pub const DEFAULT_SANDBOX_DISK_RECLAIM_TARGET_PERCENT: u8 = 70;
 pub struct SandboxLifecycleTuning {
     /// 空闲多少秒后 stop。
     pub idle_stop_secs: u64,
+    /// 兜底强制 stop 的门槛（秒）：空闲到这条线就**无条件** stop，忽略三条保留规则。
+    /// `0` = 关闭这条兜底。
+    pub force_stop_secs: u64,
     /// 磁盘已用百分比高压线。
     pub disk_high_water_percent: u8,
     /// 连续多少次采样超线才动手删。
@@ -465,6 +482,7 @@ impl Default for SandboxLifecycleTuning {
     fn default() -> Self {
         Self {
             idle_stop_secs: DEFAULT_SANDBOX_IDLE_STOP_SECS,
+            force_stop_secs: DEFAULT_SANDBOX_FORCE_STOP_SECS,
             disk_high_water_percent: DEFAULT_SANDBOX_DISK_HIGH_WATER_PERCENT,
             disk_high_water_samples: DEFAULT_SANDBOX_DISK_HIGH_WATER_SAMPLES,
             disk_reclaim_target_percent: DEFAULT_SANDBOX_DISK_RECLAIM_TARGET_PERCENT,
@@ -516,6 +534,10 @@ impl SandboxLifecycleTuning {
                 .sandbox_idle_stop_secs
                 .filter(|secs| *secs > 0)
                 .unwrap_or(defaults.idle_stop_secs),
+            // 0 是**有效值**（关闭兜底），不能像 idle_stop 那样 filter 掉。
+            force_stop_secs: server
+                .sandbox_force_stop_secs
+                .unwrap_or(defaults.force_stop_secs),
             disk_high_water_percent,
             disk_high_water_samples: server
                 .sandbox_disk_high_water_samples
@@ -2173,15 +2195,36 @@ request_timeout_secs = 0
         SandboxLifecycleTuning::from_server_section(&parsed.server)
     }
 
-    /// 四个键的默认值：15 分钟 stop / 90% 高压线 / 连续 3 次 / 70% 回收目标。
+    /// 五个键的默认值：15 分钟 stop / 24 小时兜底强制线 / 90% 高压线 / 连续 3 次 /
+    /// 70% 回收目标。
     #[test]
     fn sandbox_lifecycle_defaults_to_15min_90pct_3samples() {
         let tuning = sandbox_lifecycle_from_toml("[deployment]\nmode = \"standalone\"\n");
         assert_eq!(tuning, SandboxLifecycleTuning::default());
         assert_eq!(tuning.idle_stop_secs, 900);
+        assert_eq!(tuning.force_stop_secs, DEFAULT_SANDBOX_FORCE_STOP_SECS);
+        assert_eq!(tuning.force_stop_secs, 86400);
         assert_eq!(tuning.disk_high_water_percent, 90);
         assert_eq!(tuning.disk_high_water_samples, 3);
         assert_eq!(tuning.disk_reclaim_target_percent, 70);
+    }
+
+    /// 兜底强制线：显式值生效；**0 是有效值 = 关闭**（不能像 `idle_stop_secs`
+    /// 那样把 0 当写错回落默认，否则永远关不掉这条兜底）。
+    #[test]
+    fn sandbox_force_stop_secs_zero_disables_instead_of_falling_back() {
+        let explicit = sandbox_lifecycle_from_toml("[server]\nsandbox_force_stop_secs = 3600\n");
+        assert_eq!(explicit.force_stop_secs, 3600);
+
+        let disabled = sandbox_lifecycle_from_toml("[server]\nsandbox_force_stop_secs = 0\n");
+        assert_eq!(disabled.force_stop_secs, 0, "0 = 关闭兜底，不是「0 秒立刻停」");
+
+        let missing = sandbox_lifecycle_from_toml("[server]\nsandbox_idle_stop_secs = 600\n");
+        assert_eq!(
+            missing.force_stop_secs,
+            DEFAULT_SANDBOX_FORCE_STOP_SECS,
+            "缺省回落 24 小时"
+        );
     }
 
     #[test]

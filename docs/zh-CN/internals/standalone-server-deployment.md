@@ -309,6 +309,10 @@ app_data_dir = "/var/lib/pointer-server"
 # 用户回来 docker start 秒级恢复）；只有磁盘压力才 rm，且只删已停止的容器。
 # 空闲多少秒后 docker stop。默认 900（15 分钟）；0 / 缺省都落回默认值。
 # sandbox_idle_stop_secs = 900
+# 兜底强制 stop：空闲超过这条线就**无条件** stop，压过「接管页 pin / 有回合在跑 /
+# 终端开着」三条保留规则（这三条都可能僵死，僵死后容器永远不停）。
+# 默认 86400（24 小时）；**0 = 关闭这条兜底**（行为回到三条规则）。
+# sandbox_force_stop_secs = 86400
 # 磁盘高压线（已用百分比）。默认 90；0 / >100 视为写错，落回默认值。
 # sandbox_disk_high_water_percent = 90
 # 连续多少次采样都超高压线才动手删。默认 3；0 落回默认值（避免磁盘抖动误删）。
@@ -349,6 +353,8 @@ app_data_dir = "/var/lib/pointer-server"
 
 1. **空闲先 stop**——空闲超过 `sandbox_idle_stop_secs`（默认 900 秒）就 `docker stop`，容器与容器层都保留，用户回来时是 `docker start`，秒级恢复；这一阶段不删任何东西。有回合在跑、终端标签还开着、或接管页正被查看的容器一律保留。
 2. **只有磁盘压力才 rm**——磁盘已用连续 `sandbox_disk_high_water_samples`（默认 3）次采样都 ≥ `sandbox_disk_high_water_percent`（默认 90%）才动手，按最久未用顺序删**已停止**的容器，删到 `sandbox_disk_reclaim_target_percent`（默认 70%）以下即停。运行中的容器永远不进删除候选。
+
+第 1 阶段的三条保留规则（pin / 回合 / 终端）都可能僵死：pin 只在前端显式清除、终端没有空闲过期、卡死的回合 guard 不释放。因此另有一条**兜底强制线** `sandbox_force_stop_secs`（默认 86400 秒 = 24 小时）：空闲到这条线就**无条件** `docker stop`，三条规则全部忽略，并打一条 `sandbox forced stop … reason=force_idle … overridden=pin,turn` 的 warn（记下当时被压过的是哪几条）。`0` = 关闭这条兜底，行为回到三条规则。强制线只管 stop，不删容器。
 
 删光所有已停止容器后仍高于回收目标时，服务端打一条告警（`sandbox disk still above reclaim target … after reclaiming all stopped containers`）：说明占用在**用户数据目录或镜像**，不在容器层——这时该清理的是 `{app_data_dir}` 或本地镜像，调高高压线只会掩盖问题。回收目标必须小于高压线，配错时回落默认 70 并告警一次。
 
@@ -473,7 +479,8 @@ TOML `[env]` 段可批量注入上述变量（见 `server/pointer-server.toml.ex
 
 > `[server]` 的 `workers` / `blocking_threads` / `request_timeout_secs`、
 > `desktop_ws_keepalive_secs` / `desktop_ws_idle_close_secs`、
-> `sandbox_idle_stop_secs` / `sandbox_disk_high_water_percent` /
+> `sandbox_idle_stop_secs` / `sandbox_force_stop_secs` /
+> `sandbox_disk_high_water_percent` /
 > `sandbox_disk_high_water_samples` / `sandbox_disk_reclaim_target_percent`
 > **都没有**环境变量：线程池规模、超时与容器生命周期是部署形态的一部分，
 > 只认配置文件（改完需重启进程）。

@@ -314,6 +314,11 @@ app_data_dir = "/var/lib/pointer-server"
 # only disk pressure removes anything — stopped containers only.
 # Stop after this many idle seconds. Default 900 (15 min); 0 / omitted fall back to default.
 # sandbox_idle_stop_secs = 900
+# Hard-stop backstop: past this idle window the container is stopped unconditionally, over the
+# three keep rules (pinned desktop page / running turn / open terminal), each of which can get
+# stuck and then keep the container alive forever.
+# Default 86400 (24 h); 0 = this backstop is off (the three keep rules apply as before).
+# sandbox_force_stop_secs = 86400
 # Disk high-water mark (used percent). Default 90; 0 / >100 is treated as a typo and falls
 # back to the default.
 # sandbox_disk_high_water_percent = 90
@@ -349,6 +354,8 @@ Container lifecycle (`sandbox_*` under `[server]`, docker backend only; config f
 
 1. **Idle first, stop** — a container idle for longer than `sandbox_idle_stop_secs` (default 900 seconds) is `docker stop`ped. The container and its layer are kept, so the user's return is a `docker start` that recovers in seconds; nothing is removed in this stage. Containers with a running turn, an open terminal tab, or a desktop page currently being viewed are always kept.
 2. **Removal only under disk pressure** — nothing is deleted until disk usage has been at or above `sandbox_disk_high_water_percent` (default 90%) for `sandbox_disk_high_water_samples` (default 3) consecutive samples. Then **stopped** containers are removed oldest-unused first, and removal stops once usage drops below `sandbox_disk_reclaim_target_percent` (default 70%). Running containers are never removal candidates.
+
+All three keep rules of stage 1 (pinned page / running turn / open terminal) can get stuck: a pin is only cleared when the frontend says so, a terminal has no idle expiry, and a hung turn keeps its guard alive. So there is also a **hard-stop backstop**, `sandbox_force_stop_secs` (default 86400 = 24 hours): once a container has been idle that long it is stopped **unconditionally**, all three rules ignored, with a `sandbox forced stop … reason=force_idle … overridden=pin,turn` warning that names the rules that were overridden. `0` turns the backstop off (the three rules apply as before). The backstop only stops containers — it never removes them.
 
 If usage is still above the reclaim target after every stopped container is gone, the server logs a warning (`sandbox disk still above reclaim target … after reclaiming all stopped containers`): the space is held by the **user data directory or images**, not by container layers — clean up `{app_data_dir}` or local images instead; raising the high-water mark only hides the problem. The reclaim target must stay below the high-water mark; a misconfigured value falls back to 70 with a one-time warning.
 

@@ -766,6 +766,10 @@ async fn run() -> anyhow::Result<()> {
     }
     core.start_background_tasks();
     let web_sessions = Arc::new(WebSessionStore::default());
+    // 平台访问令牌续期：浏览器会话开着一小时不动，access token 到期后每个请求都会先撞 401。
+    // 后台每 60s 续一次即将过期的会话；本地档位 / 未登录 / local 会话都不触发。
+    web_session::spawn_session_keeper(web_sessions.clone());
+    log::info!("server: web session keeper enabled (every 60s)");
     match resolve_server_public_url() {
         Some(url) => log::info!("platform_auth: server public url = {url}"),
         None => {

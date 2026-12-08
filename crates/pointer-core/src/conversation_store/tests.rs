@@ -256,7 +256,7 @@ mod tests {
                 project
                     .workspace_root
                     .replace('\\', "/")
-                    .ends_with("/data/workspaces/default"),
+                    .ends_with("/.pointer/workspaces/default"),
                 "default project must point at the user data tree; got {}",
                 project.workspace_root
             );
@@ -416,7 +416,9 @@ mod tests {
         let default_id = projects[0].id.clone();
         let expected_root = projects[0].workspace_root.clone();
         assert!(!default_id.is_empty());
-        assert!(expected_root.replace('\\', "/").ends_with("users/portal-fanwei1/data/workspaces/default"));
+        assert!(expected_root
+            .replace('\\', "/")
+            .ends_with("users/portal-fanwei1/home/.pointer/workspaces/default"));
 
         // A folder the user picked themselves must never be rewritten.
         let custom = store

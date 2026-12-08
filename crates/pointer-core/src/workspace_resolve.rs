@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 /// Absolute workspace path inside the current Environment namespace.
 ///
 /// This is intentionally not a persisted kind. Local paths look like
-/// `/Users/a/project`; sandbox project paths look like `/data/workspaces/a`.
+/// `/Users/a/project`; sandbox project paths look like
+/// `/home/pointer/.pointer/workspaces/a`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSelection {
     pub path: String,
@@ -42,7 +43,7 @@ pub struct WorkspacePolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedWorkspace {
     pub owner_user_key: String,
-    /// Persistent user data root (`/data` in sandbox, unused/empty for pure local).
+    /// Persistent user data root (`~/.pointer` in sandbox, unused/empty for pure local).
     pub data_root: Option<PathBuf>,
     /// Active project or worktree root in the Environment namespace.
     pub workspace_root: PathBuf,
@@ -56,18 +57,21 @@ impl ResolvedWorkspace {
     }
 }
 
+/// Guest path of the persistent user data root in sandbox Environments.
+///
+/// 容器只挂用户的 home（宿主 `{users}/{user_key}/home` → guest `/home/pointer`），
+/// 数据根就是 home 下的 `.pointer`：宿主与容器是同一份目录，不再单独挂第二个卷。
+pub const SANDBOX_DATA_ROOT: &str = "/home/pointer/.pointer";
 /// Guest path of the selectable projects tree in sandbox Environments.
-pub const SANDBOX_WORKSPACES_ROOT: &str = "/data/workspaces";
+pub const SANDBOX_WORKSPACES_ROOT: &str = "/home/pointer/.pointer/workspaces";
 /// Default project under the catalog (guest). Catalog root itself is not a project cwd.
-pub const SANDBOX_DEFAULT_WORKSPACE: &str = "/data/workspaces/default";
+pub const SANDBOX_DEFAULT_WORKSPACE: &str = "/home/pointer/.pointer/workspaces/default";
 pub const DEFAULT_WORKSPACE_SLUG: &str = "default";
-/// Guest path of the persistent data root in sandbox Environments.
-pub const SANDBOX_DATA_ROOT: &str = "/data";
 /// Guest root for editable user skills (container home).
 pub const SANDBOX_USER_SKILLS_ROOT: &str = "/home/pointer/.pointer/skills/user";
 
 /// True when `path` is the sandbox workspaces catalog (not a project subdir).
-/// 路径形状是否就是「某个用户的默认工作区」：`.../data/workspaces/default`。
+/// 路径形状是否就是「某个用户的默认工作区」：`.../.pointer/workspaces/default`。
 ///
 /// 去哈希之前写过带 `u<hash>` 用户目录的宿主默认工作区，换档位后这些行
 /// 的路径已经对不上当前用户 key，但形状没变——按形状归到默认工作区，
@@ -77,10 +81,10 @@ pub fn is_default_workspace_path(path: &str) -> bool {
         .trim()
         .trim_end_matches(['/', '\\'])
         .replace('\\', "/");
-    trimmed.ends_with("/data/workspaces/default")
+    trimmed.ends_with("/.pointer/workspaces/default")
 }
 
-/// 是否是沙箱内的具体工作区路径（`/data/workspaces/<项目>`）。
+/// 是否是沙箱内的具体工作区路径（`~/.pointer/workspaces/<项目>`）。
 ///
 /// 这类路径在宿主上不存在，`Path::is_dir()` 永远 false。判断「工作区是否可用」
 /// 时不能拿宿主文件系统去验它——存在性由容器里的 bind 阶段校验。
@@ -224,10 +228,11 @@ pub fn project_slug_from_name(name: &str) -> anyhow::Result<String> {
     Ok(slug)
 }
 
-/// True when `path` is an absolute Unix guest path under `/data`.
+/// True when `path` is an absolute Unix guest path under the sandbox data root
+/// (`/home/pointer/.pointer`).
 pub fn looks_like_sandbox_guest_path(path: &str) -> bool {
     let trimmed = path.trim().replace('\\', "/");
-    trimmed == "/data" || trimmed.starts_with("/data/")
+    trimmed == SANDBOX_DATA_ROOT || trimmed.starts_with(&format!("{SANDBOX_DATA_ROOT}/"))
 }
 
 /// True when `path` looks like an absolute host path that must not enter sandbox APIs.
@@ -286,7 +291,7 @@ pub fn ensure_descendant_path(root: &Path, candidate: &Path) -> Result<PathBuf> 
     Ok(cand_norm)
 }
 
-/// Sandbox chooser policy: only `/data/workspaces` and its descendants.
+/// Sandbox chooser policy: only `~/.pointer/workspaces` and its descendants.
 pub fn sandbox_workspace_policy() -> WorkspacePolicy {
     WorkspacePolicy {
         selectable_roots: vec![SANDBOX_WORKSPACES_ROOT.to_string()],
@@ -312,7 +317,7 @@ pub fn reject_sandbox_host_path(path: &str) -> Result<()> {
     }
     if looks_like_host_absolute_path(trimmed) {
         log::warn!("workspace: rejected host absolute path in sandbox selection");
-        bail!("沙箱工作区只能选择 /data/workspaces 或用户技能目录");
+        bail!("沙箱工作区只能选择 ~/.pointer/workspaces 或用户技能目录");
     }
     if trimmed == SANDBOX_WORKSPACES_ROOT
         || trimmed.starts_with(&format!("{SANDBOX_WORKSPACES_ROOT}/"))
@@ -417,22 +422,20 @@ pub fn classify_workspace(path: &Path) -> Result<WorkspaceKind> {
 
 
 fn first_sandbox_guest_candidate(conversation_id: &str, from_settings: &str) -> Option<String> {
+    fn is_project_path(text: &str) -> bool {
+        let worktrees = format!("{}/worktrees/", SANDBOX_DATA_ROOT);
+        text == SANDBOX_WORKSPACES_ROOT
+            || text.starts_with(&format!("{SANDBOX_WORKSPACES_ROOT}/"))
+            || text.starts_with(&worktrees)
+    }
     let trimmed = from_settings.trim();
-    if looks_like_sandbox_guest_path(trimmed)
-        && (trimmed == SANDBOX_WORKSPACES_ROOT
-            || trimmed.starts_with(&format!("{SANDBOX_WORKSPACES_ROOT}/"))
-            || trimmed.starts_with("/data/worktrees/"))
-    {
+    if looks_like_sandbox_guest_path(trimmed) && is_project_path(trimmed) {
         return Some(trimmed.to_string());
     }
     if let Ok(store) = crate::conversation_store::global_store() {
         if let Ok(workspace) = store.workspace_root(conversation_id) {
             let w = workspace.trim();
-            if looks_like_sandbox_guest_path(w)
-                && (w == SANDBOX_WORKSPACES_ROOT
-                    || w.starts_with(&format!("{SANDBOX_WORKSPACES_ROOT}/"))
-                    || w.starts_with("/data/worktrees/"))
-            {
+            if looks_like_sandbox_guest_path(w) && is_project_path(w) {
                 return Some(w.to_string());
             }
         }
@@ -462,7 +465,7 @@ pub fn resolve_tool_workspace(
         }
     }
 
-    // 已绑定远程环境时，工作区是**沙箱路径**（`/data/workspaces/...`）：settings / 会话存储
+    // 已绑定远程环境时，工作区是**沙箱路径**（`~/.pointer/workspaces/...`）：settings / 会话存储
     // 里可能仍是宿主路径，在沙箱里根本不存在。优先使用 guest 绝对路径。
     //
     // 环境只从**显式归属**的地方取（工具上下文 → 回合快照 → 线程紧作用域），并且
@@ -532,10 +535,18 @@ mod tests {
     /// 沙箱工作区路径：目录本身（catalog）不算，具体项目才算。
     #[test]
     fn guest_workspace_path_recognizes_projects_not_the_catalog() {
-        assert!(super::is_guest_workspace_path("/data/workspaces/projx"));
-        assert!(super::is_guest_workspace_path("/data/workspaces/default/"));
-        assert!(!super::is_guest_workspace_path("/data/workspaces"));
-        assert!(!super::is_guest_workspace_path("/Users/x/data/workspaces/projx"));
+        assert!(super::is_guest_workspace_path(
+            "/home/pointer/.pointer/workspaces/projx"
+        ));
+        assert!(super::is_guest_workspace_path(
+            "/home/pointer/.pointer/workspaces/default/"
+        ));
+        assert!(!super::is_guest_workspace_path(
+            "/home/pointer/.pointer/workspaces"
+        ));
+        assert!(!super::is_guest_workspace_path(
+            "/Users/x/.pointer/workspaces/projx"
+        ));
         assert!(!super::is_guest_workspace_path(""));
     }
     use super::*;
@@ -546,7 +557,7 @@ mod tests {
     #[test]
     fn unbound_thread_keeps_host_workspace_even_when_deployment_is_remote() {
         // 把部署默认设成 desktop；若实现里还读 `effective_env()`，这里就会返回
-        // guest cwd（如 `/data/workspaces`），测试失败。
+        // guest cwd（如 `/home/pointer/.pointer/workspaces`），测试失败。
         std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "desktop");
         let host = std::env::temp_dir().join("pointer-ws-regression");
         let got = resolve_tool_workspace("conv-x", Some("user-x"), &host.display().to_string(), "test");
@@ -555,7 +566,7 @@ mod tests {
             host.display().to_string(),
             "未绑定环境时必须用宿主工作区"
         );
-        assert_ne!(got, "/data/workspaces");
+        assert_ne!(got, "/home/pointer/.pointer/workspaces");
         std::env::remove_var("POINTER_SERVER_ENVIRONMENT_PROVIDER");
     }
 
@@ -641,7 +652,7 @@ mod tests {
         assert!(!resolved.is_empty());
         assert!(PathBuf::from(&resolved).is_dir());
         assert!(
-            resolved.replace('\\', "/").ends_with("users/user-1/data/workspaces/default"),
+            resolved.replace('\\', "/").ends_with("users/user-1/home/.pointer/workspaces/default"),
             "expected the identity default workspace; got {resolved}"
         );
     }
@@ -650,9 +661,9 @@ mod tests {
     fn sandbox_policy_rejects_host_paths() {
         assert!(reject_sandbox_host_path("/Users/alice/project").is_err());
         assert!(reject_sandbox_host_path("C:/Users/alice/project").is_err());
-        assert!(reject_sandbox_host_path("/data/../etc/passwd").is_err());
-        assert!(reject_sandbox_host_path("/data/workspaces/demo").is_ok());
-        assert!(reject_sandbox_host_path("/data/workspaces").is_ok());
+        assert!(reject_sandbox_host_path("/home/pointer/.pointer/../etc/passwd").is_err());
+        assert!(reject_sandbox_host_path("/home/pointer/.pointer/workspaces/demo").is_ok());
+        assert!(reject_sandbox_host_path("/home/pointer/.pointer/workspaces").is_ok());
         assert!(reject_sandbox_host_path("demo").is_ok());
         assert!(reject_sandbox_host_path("/home/pointer/.pointer/skills/user/demo").is_ok());
         assert!(reject_sandbox_host_path("/home/pointer/.pointer/skills/user").is_err());
@@ -729,21 +740,45 @@ mod tests {
     fn project_slug_and_default_paths() {
         assert_eq!(project_slug_from_name("My App").unwrap(), "My-App");
         assert!(project_slug_from_name("attachments").is_err());
-        assert!(is_sandbox_workspaces_catalog("/data/workspaces"));
-        assert!(is_sandbox_workspaces_catalog("/data/workspaces/"));
-        assert!(!is_sandbox_workspaces_catalog("/data/workspaces/demo"));
+        assert!(is_sandbox_workspaces_catalog(SANDBOX_WORKSPACES_ROOT));
+        assert!(is_sandbox_workspaces_catalog(&format!("{SANDBOX_WORKSPACES_ROOT}/")));
+        assert!(!is_sandbox_workspaces_catalog(&format!(
+            "{SANDBOX_WORKSPACES_ROOT}/demo"
+        )));
         assert_eq!(
-            default_workspace_under_data(Path::new("/tmp/data")),
-            PathBuf::from("/tmp/data/workspaces/default")
+            default_workspace_under_data(Path::new("/tmp/data-root")),
+            PathBuf::from("/tmp/data-root/workspaces/default")
         );
+        assert_eq!(
+            default_workspace_under_data(Path::new(SANDBOX_DATA_ROOT)),
+            PathBuf::from(SANDBOX_DEFAULT_WORKSPACE)
+        );
+    }
+
+    /// 三个 guest 常量必须同源：数据根 → 工作区目录 → 默认项目。
+    #[test]
+    fn sandbox_guest_constants_are_nested() {
+        assert!(SANDBOX_DATA_ROOT.ends_with("/.pointer"));
+        assert_eq!(
+            SANDBOX_WORKSPACES_ROOT,
+            format!("{SANDBOX_DATA_ROOT}/workspaces")
+        );
+        assert_eq!(
+            SANDBOX_DEFAULT_WORKSPACE,
+            format!("{SANDBOX_WORKSPACES_ROOT}/{DEFAULT_WORKSPACE_SLUG}")
+        );
+        assert!(is_default_workspace_path(SANDBOX_DEFAULT_WORKSPACE));
+        assert!(is_default_workspace_path(
+            "/Users/alice/.pointer/workspaces/default"
+        ));
     }
 
     #[test]
     fn descendant_check_blocks_parent_escape() {
-        let root = Path::new("/data/workspaces");
+        let root = Path::new(SANDBOX_WORKSPACES_ROOT);
         assert!(ensure_descendant_path(root, Path::new("a/b")).is_ok());
         assert!(ensure_descendant_path(root, Path::new("../workspaces-x")).is_err());
-        assert!(ensure_descendant_path(root, Path::new("/data/workspaces/../etc")).is_err());
+        assert!(ensure_descendant_path(root, Path::new("../etc")).is_err());
     }
 
 }

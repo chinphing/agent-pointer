@@ -209,7 +209,7 @@ struct PreparedOutboundFile {
 
 /// 签发下载 token 时用的路径：必须是**宿主能打开**的形态。
 ///
-/// 容器档位下 [`PreparedOutboundFile::path`] 是 guest 坐标（`/data/...`），宿主上
+/// 容器档位下 [`PreparedOutboundFile::path`] 是 guest 坐标（`~/.pointer/...`），宿主上
 /// 根本不存在；签发端（`public_download::locate_for_issue`）只认宿主绝对路径或用户
 /// 卷编码，拿 guest 坐标去签只会落到「文件不存在」。这里按档位选形态：
 ///
@@ -256,7 +256,7 @@ pub fn outbound_media_env(conversation_id: Option<&str>) -> Arc<dyn Environment>
 
 /// 生产实现：**按环境档位**选读取面，不按路径长相猜。
 ///
-/// 容器档位下 [`resolve_local_media_path`] 交回的是**环境内**路径（`/data/...`），
+/// 容器档位下 [`resolve_local_media_path`] 交回的是**环境内**路径（`~/.pointer/...`），
 /// 宿主 `std::fs` 读不到，只能走会话环境；Local 档位（宿主直跑 / 用户树）才是宿主读。
 ///
 /// 两条路径**不互相回落**：沙箱里读不到就报错，绝不拿同一个路径去问宿主——
@@ -307,7 +307,7 @@ fn prepare_outbound_file(
 
 /// 解析出站引用 →（原始 rel，解析后的路径）。
 ///
-/// 容器档位下这里拿到的是**环境内**路径（`/data/...`、`/home/pointer/...`），
+/// 容器档位下这里拿到的是**环境内**路径（`~/.pointer/...`、`/home/pointer/...`），
 /// 所以字节读取必须交给会话环境，不能拿它去问宿主。
 fn resolve_outbound_target(raw: &str) -> Result<(String, PathBuf)> {
     let trimmed = raw.trim();
@@ -595,7 +595,7 @@ mod tests {
         );
     }
 
-    /// 容器档位：出站路径是 guest 坐标（`/data/...`），字节必须从会话环境读，
+    /// 容器档位：出站路径是 guest 坐标（`~/.pointer/...`），字节必须从会话环境读，
     /// 不能落到宿主 `std::fs`（宿主上这个路径根本不存在，读必然失败）。
     #[test]
     fn guest_outbound_path_is_read_through_session_io() {
@@ -612,7 +612,7 @@ mod tests {
             }
         }
 
-        let guest = PathBuf::from("/data/media/chat/guest.png");
+        let guest = PathBuf::from("/home/pointer/.pointer/media/chat/guest.png");
         assert!(
             !guest.exists(),
             "宿主上不该有 guest 路径，宿主读不可能拿到字节"
@@ -621,7 +621,7 @@ mod tests {
         let io = FakeGuestIo {
             reads: std::cell::RefCell::new(Vec::new()),
         };
-        let prepared = read_outbound_target(&io, "/data/media/chat/guest.png", guest.clone())
+        let prepared = read_outbound_target(&io, "/home/pointer/.pointer/media/chat/guest.png", guest.clone())
             .expect("guest media resolves through the session environment");
         assert_eq!(prepared.bytes, b"guest-bytes");
         assert_eq!(prepared.file_name, "guest.png");
@@ -642,7 +642,7 @@ mod tests {
             }
         }
 
-        let err = read_outbound_target(&DirIo, "/data/media/chat", PathBuf::from("/data/media/chat"))
+        let err = read_outbound_target(&DirIo, "/home/pointer/.pointer/media/chat", PathBuf::from("/home/pointer/.pointer/media/chat"))
             .err()
             .expect("directory must be rejected");
         assert!(err.to_string().contains("is a directory"), "{err}");
@@ -770,7 +770,7 @@ mod tests {
             })
         }
 
-        /// 带挂载表的容器档位（`/data` → 宿主上的用户数据卷）。
+        /// 带挂载表的容器档位（`~/.pointer` → 宿主上的用户数据卷）。
         fn with_mounts(map: PathMap) -> Arc<Self> {
             Arc::new(Self {
                 map,
@@ -800,7 +800,7 @@ mod tests {
             EnvKind::Headless
         }
         fn workspace_root(&self) -> &Path {
-            Path::new("/data/workspaces")
+            Path::new("/home/pointer/.pointer/workspaces")
         }
         fn skills_root(&self) -> &Path {
             Path::new("/skills")
@@ -809,7 +809,7 @@ mod tests {
             Path::new("/home/pointer")
         }
         fn data_root(&self) -> &Path {
-            Path::new("/data")
+            Path::new("/home/pointer/.pointer")
         }
         fn capabilities(&self) -> Capabilities {
             Capabilities::headless()
@@ -987,7 +987,7 @@ mod tests {
 
     /// 容器档位：>20MB 的出站文件签 token 时必须用**宿主路径**，不能是 guest 坐标。
     ///
-    /// 缺陷复现：guest `/data/...` 在宿主上不存在，签发端既认不出用户卷编码也打不开
+    /// 缺陷复现：guest `~/.pointer/...` 在宿主上不存在，签发端既认不出用户卷编码也打不开
     /// 文件，最终报「media file not found for public download」，IM 侧只能丢消息。
     #[test]
     fn guest_oversized_file_issues_token_from_host_path() {
@@ -1001,13 +1001,13 @@ mod tests {
         fs::create_dir_all(host_file.parent().expect("parent")).expect("create dirs");
         fs::write(&host_file, b"video-bytes").expect("write host file");
 
-        // 容器档位：`/data` 挂的就是用户数据卷，guest 路径在宿主上不存在。
+        // 容器档位：`~/.pointer` 挂的就是用户数据卷，guest 路径在宿主上不存在。
         let env = FakeSandboxEnv::with_mounts(PathMap::new(vec![Mount::new(
             data_host.clone(),
-            "/data",
+            "/home/pointer/.pointer",
             false,
         )]));
-        let guest = PathBuf::from(format!("/data/attachments/{conv}/big.mp4"));
+        let guest = PathBuf::from(format!("/home/pointer/.pointer/attachments/{conv}/big.mp4"));
         assert!(!guest.exists(), "宿主上不该有 guest 路径");
 
         struct GuestIo;
@@ -1025,7 +1025,7 @@ mod tests {
 
         let path_for_token = token_path_for(&prepared, env.as_env().as_ref());
         assert!(
-            !path_for_token.starts_with("/data/"),
+            !path_for_token.starts_with("/home/pointer/"),
             "token 路径不能是 guest 坐标: {path_for_token}"
         );
 

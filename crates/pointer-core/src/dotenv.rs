@@ -900,7 +900,7 @@ mod tests {
         };
         crate::storage::save_user_runtime_overlay("overlay-user", &overlay).expect("save overlay");
         let _uid = crate::session_user_env::SessionUserIdGuard::enter("local-admin".into());
-        let _wd = crate::session_work_dir_env::SessionWorkDirGuard::enter("/data/workspaces/default".into());
+        let _wd = crate::session_work_dir_env::SessionWorkDirGuard::enter("/home/pointer/.pointer/workspaces/default".into());
 
         let map = sandbox_terminal_env_overlays(Some(crate::env::process_io().as_ref()), &[], Some("overlay-user"));
         assert_eq!(
@@ -910,7 +910,7 @@ mod tests {
         );
         assert_eq!(
             map.get("WORKING_DIR").map(String::as_str),
-            Some("/data/workspaces/default")
+            Some("/home/pointer/.pointer/workspaces/default")
         );
         // Must not dump host PATH into docker -e overlays.
         assert!(!map.contains_key("PATH"));

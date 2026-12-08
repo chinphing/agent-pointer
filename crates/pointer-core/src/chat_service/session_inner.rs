@@ -355,7 +355,7 @@ async fn run_chat_turn(
         &format!("root={effective_workspace}"),
     );
 
-    // 执行环境解析：沙箱档位下工作区根是 guest 路径 `/data/workspaces…`，
+    // 执行环境解析：沙箱档位下工作区根是 guest 路径 `~/.pointer/workspaces…`，
     // 宿主路径在沙箱里不存在；local 档位原样沿用。
     //
     // 这里**不绑线程局部**：回合级上下文以不可变快照挂在 task 上（下一行 install），
@@ -724,8 +724,8 @@ async fn run_chat_turn(
 /// 1. User cleared workspace (`inherit_disabled`) → default workspace
 /// 2. Non-empty payload from client → user project path
 /// 3. This conversation's persisted user pick (`workspace_user_set`)
-/// 4. Default workspace `users/{user_key}/data/workspaces/default`
-///    (`users/anon/{conversation_id}/data/workspaces/default` when anonymous).
+/// 4. Default workspace `users/{user_key}/home/.pointer/workspaces/default`
+///    (`users/anon/{conversation_id}/home/.pointer/workspaces/default` when anonymous).
 ///    Legacy `session-sandboxes/...` records fall back here — the old tree is
 ///    never recreated.
 fn resolve_run_workspace(
@@ -799,7 +799,7 @@ fn stored_conversation_workspace(conversation_id: &str) -> String {
 
 /// 工作区路径是否可用。
 ///
-/// 沙箱档位下工作区是 **guest 路径**（`/data/workspaces/...`），宿主上不存在，
+/// 沙箱档位下工作区是 **guest 路径**（`~/.pointer/workspaces/...`），宿主上不存在，
 /// 直接 `is_dir()` 会把用户选的项目判成「不存在」并静默退回默认工作区。
 /// 这类路径交给容器里的 bind 阶段校验存在性。
 fn is_existing_workspace_dir(path: &str) -> bool {
@@ -822,7 +822,7 @@ fn is_existing_workspace_dir(path: &str) -> bool {
 
 /// 默认项目目录在用户数据卷上是否已存在。
 ///
-/// 问的是**用户数据卷的宿主背面**：本地档位就是它本身，容器档位挂进 `/data` 的是
+/// 问的是**用户数据卷的宿主背面**：本地档位就是它本身，容器档位挂进 `~/.pointer` 的是
 /// 同一份目录（`env::mounts::ensure_data_layout` 建挂载表时就创建了）。回合开始处
 /// 还没有绑定会话环境，这里也不该为此拉容器——「默认项目建没建」是卷的布局事实。
 fn default_workspace_exists(session_user_id: &str, conversation_id: &str) -> Result<bool> {
@@ -947,7 +947,7 @@ mod workspace_tests {
 
         let normalized = resolved.replace('\\', "/");
         assert!(
-            normalized.ends_with("users/portal-fanwei1/data/workspaces/default"),
+            normalized.ends_with("users/portal-fanwei1/home/.pointer/workspaces/default"),
             "legacy sandbox must fall back to the default workspace; got {resolved}"
         );
         assert!(!normalized.contains("session-sandboxes"));

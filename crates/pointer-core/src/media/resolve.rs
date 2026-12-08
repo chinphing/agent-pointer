@@ -175,7 +175,7 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
     anyhow::bail!("media file not found: {trimmed}")
 }
 
-/// 宿主上看得到，或者给定会话环境能 stat 到。容器里的 `/data` 在宿主上不是目录。
+/// 宿主上看得到，或者给定会话环境能 stat 到。容器里的 `~/.pointer` 在宿主上不是目录。
 ///
 /// 绑定会话后**只问会话环境**（入参可能是宿主路径，先翻成环境坐标再问）：宿主上的
 /// 同名文件不是会话产物，拿它顶上会把「容器里没有」伪装成「文件存在」。
@@ -193,7 +193,7 @@ pub(super) fn path_visible_to_session(
     Ok(visible)
 }
 
-/// 会话环境里存在、宿主路径读不到时，翻成宿主路径（容器 `/data` 挂在宿主卷上）。
+/// 会话环境里存在、宿主路径读不到时，翻成宿主路径（容器 `~/.pointer` 挂在宿主卷上）。
 ///
 /// 返回 `None` = 会话环境里也没有这个文件。翻不出宿主映射时退回环境内路径，
 /// 由调用方决定能不能用——至少不再把它判成「不存在」。
@@ -437,7 +437,7 @@ mod tests {
         fs::create_dir_all(host_file.parent().expect("parent")).expect("dir");
         fs::write(&host_file, b"host-decoy").expect("write decoy");
 
-        // 会话卷是另一处（容器 `/data`），里面没有这个文件。
+        // 会话卷是另一处（容器 `~/.pointer`），里面没有这个文件。
         let vol = tempfile::tempdir().expect("volume");
         let home = vol.path().join("home");
         let data = vol.path().join("data");

@@ -108,7 +108,7 @@ fn split_absolute_glob_pattern(
     };
 
     let mut walk = literal;
-    // 绝对路径前缀是 guest 路径（容器 `/data/...`）时宿主 `is_dir()` 恒 false，
+    // 绝对路径前缀是 guest 路径（容器 `~/.pointer/...`）时宿主 `is_dir()` 恒 false，
     // 必须问会话环境；没有会话环境时报「没有会话环境」，不要报成「前缀不存在」。
     while !walk.as_os_str().is_empty() && !super::path::env_dir_state(ctx, &walk)? {
         if !walk.pop() {
@@ -315,13 +315,13 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    /// 容器里的绝对路径前缀（`/data/...`）在宿主环境上不存在：必须报「前缀不存在」，
+    /// 容器里的绝对路径前缀（`~/.pointer/...`）在宿主环境上不存在：必须报「前缀不存在」，
     /// 不能悄悄按宿主路径继续走（那会把配置问题伪装成 glob 没命中）。
     #[test]
     fn absolute_guest_prefix_is_rejected_without_a_matching_environment() {
         let dir = tempfile::tempdir().expect("tmp");
         let ctx = test_ctx(dir.path());
-        let err = split_absolute_glob_pattern(&ctx, "/data/workspaces/default/**/*.rs")
+        let err = split_absolute_glob_pattern(&ctx, "/home/pointer/.pointer/workspaces/default/**/*.rs")
             .expect_err("guest prefix must not resolve on the host environment");
         let text = format!("{err:#}");
         assert!(
@@ -394,12 +394,12 @@ mod tests {
         std::fs::write(skills.join("system/find-skills/SKILL.md"), b"x").expect("write");
 
         let env: Arc<dyn Environment> = Arc::new(GuestEnv::new(host_home.path()));
-        let ctx = crate::session_ctx::SessionCtx::new(env, "u", "c", Path::new("/data/workspaces"));
+        let ctx = crate::session_ctx::SessionCtx::new(env, "u", "c", Path::new("/home/pointer/.pointer/workspaces"));
         let glob = |pattern: &str| -> serde_json::Value {
             let out = execute_file_glob_payload(
                 &ctx,
                 &json!({ "pattern": pattern }),
-                Path::new("/data/workspaces"),
+                Path::new("/home/pointer/.pointer/workspaces"),
             )
             .expect("glob");
             serde_json::from_str(&out).expect("json")
@@ -476,7 +476,7 @@ mod tests {
             crate::env::EnvKind::Headless
         }
         fn workspace_root(&self) -> &Path {
-            Path::new("/data/workspaces")
+            Path::new("/home/pointer/.pointer/workspaces")
         }
         fn skills_root(&self) -> &Path {
             Path::new("/home/pointer/.pointer/skills")
@@ -485,7 +485,7 @@ mod tests {
             Path::new("/home/pointer")
         }
         fn data_root(&self) -> &Path {
-            Path::new("/data")
+            Path::new("/home/pointer/.pointer")
         }
         fn capabilities(&self) -> crate::env::Capabilities {
             crate::env::Capabilities::headless()

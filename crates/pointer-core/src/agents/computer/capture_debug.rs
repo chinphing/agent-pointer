@@ -201,7 +201,7 @@ fn conversation_workspace_is_guest(conversation_id: &str) -> Result<bool> {
     ))
 }
 
-/// 截图根跟着执行环境走。沙箱写 `/data/captures`，本地写应用数据目录。
+/// 截图根跟着执行环境走。沙箱写 `~/.pointer/captures`，本地写应用数据目录。
 fn capture_store(conversation_id: &str) -> Result<CaptureStore> {
     let id = conversation_id.trim();
     if id.is_empty() {
@@ -258,7 +258,7 @@ pub fn safe_capture_file_path(rel: &str) -> Option<PathBuf> {
 /// Read a saved annotated JPEG/PNG and return the same shape as live preview.
 ///
 /// The relative path selects the conversation. A sandbox session is read from
-/// `/data/captures` in that session's environment.
+/// `~/.pointer/captures` in that session's environment.
 pub fn read_computer_capture_preview(rel: &str) -> anyhow::Result<ComputerAnnotatedPreview> {
     let (conversation_id, data_rel) = capture_data_rel(rel)?;
     let store = capture_store(&conversation_id)?;
@@ -305,7 +305,7 @@ fn purge_in_store(store: &CaptureStore, days: i64) -> Result<usize> {
 
 /// Deletes local `{app_data}/computer-captures/{YYYY-MM-DD}/` directories older than `days`.
 ///
-/// Sandbox captures live in that session's `/data/captures` and are purged the
+/// Sandbox captures live in that session's `~/.pointer/captures` and are purged the
 /// next time that session writes a capture.
 pub fn purge_computer_captures_older_than_days(days: i64) -> std::io::Result<usize> {
     let store = match local_capture_store() {
@@ -357,7 +357,7 @@ pub fn slot_label_to_disk_stem(slot_label: &str) -> String {
 /// Write one debug file under the conversation's capture directory.
 ///
 /// `rel` is relative to `{date}/{conversation}/`. Sandbox sessions land in
-/// `/data/captures/`; local sessions land in `{app_data}/computer-captures/`.
+/// `~/.pointer/captures/`; local sessions land in `{app_data}/computer-captures/`.
 pub(crate) fn write_session_capture_file(
     conversation_id: &str,
     rel: &str,
@@ -564,7 +564,7 @@ pub fn write_sample_json(
 /// Writes one annotated frame for a conversation.
 ///
 /// Local sessions use `{app_data}/computer-captures/{date}/{conversation}/`.
-/// Sandbox sessions use `/data/captures/{date}/{conversation}/` in that environment.
+/// Sandbox sessions use `~/.pointer/captures/{date}/{conversation}/` in that environment.
 ///
 /// Returns `data:captures/{date}/{conversation}/{file}` for lazy UI load.
 pub fn save_computer_capture_debug(
@@ -652,18 +652,18 @@ mod tests {
 
     #[test]
     fn guest_capture_path_stays_under_data() {
-        let path = join_capture(Path::new("/data/captures"), "2026-01-02/conv/a.jpg");
-        assert_eq!(path_text(&path), "/data/captures/2026-01-02/conv/a.jpg");
+        let path = join_capture(Path::new("/home/pointer/.pointer/captures"), "2026-01-02/conv/a.jpg");
+        assert_eq!(path_text(&path), "/home/pointer/.pointer/captures/2026-01-02/conv/a.jpg");
         assert_eq!(
             capture_parent(&path).as_deref().map(path_text),
-            Some("/data/captures/2026-01-02/conv".to_string())
+            Some("/home/pointer/.pointer/captures/2026-01-02/conv".to_string())
         );
     }
 
     #[test]
     fn capture_rel_rejects_parent_segments() {
         assert!(
-            checked_capture_rel(Path::new("/data/captures"), "2026-01-02/conv/../../x").is_none()
+            checked_capture_rel(Path::new("/home/pointer/.pointer/captures"), "2026-01-02/conv/../../x").is_none()
         );
         assert!(capture_conversation_id("locate/a.jpg").is_none());
         assert_eq!(

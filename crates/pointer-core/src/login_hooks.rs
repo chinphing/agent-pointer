@@ -394,7 +394,7 @@ fn is_admin_user(session_user_id: &str) -> bool {
     )
 }
 
-/// 用户默认工作区：`{app_data}/users/{user_key}/data/workspaces/default`（不存在则建）。
+/// 用户默认工作区：`{app_data}/users/{user_key}/home/.pointer/workspaces/default`（不存在则建）。
 ///
 /// 路径的唯一来源是 [`crate::user_data_paths::default_user_workspace`]——默认项目、
 /// 会话回退、子代理委派都走同一处。
@@ -682,7 +682,10 @@ mod tests {
         let app_data = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(app_data.path().to_path_buf());
         let plugins_home = tempfile::tempdir().unwrap();
-        let home = crate::storage::TestPointerHome::set(plugins_home.path());
+        // `TestPointerHome` 是 `~/.pointer` 本身：`host_home_dir()` 取它的父目录，
+        // 所以必须放在自己的临时 home 里，否则 local 档位的数据根会落到共享的
+        // 系统临时目录上（跨用例互相污染）。
+        let home = crate::storage::TestPointerHome::set(plugins_home.path().join(".pointer"));
         Iso {
             _home: home,
             _data_lock: data_lock,

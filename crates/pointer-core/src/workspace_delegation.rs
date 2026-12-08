@@ -89,7 +89,7 @@ pub fn is_ephemeral_workspace(conversation_id: &str, path: &str) -> Result<bool>
 /// Registered workers and self forks share this policy: an explicit directory
 /// overrides the parent session workspace.
 ///
-/// 容器档位下工作区是 **guest 路径**（`/data/workspaces/<项目>`）：宿主上没有这个
+/// 容器档位下工作区是 **guest 路径**（`~/.pointer/workspaces/<项目>`）：宿主上没有这个
 /// 目录，`Path::exists()` / `is_dir()` 恒 false，`run_subagent` 会一律报
 /// 「workspace path does not exist」，computer / explore / self fork 全起不来。
 /// 存在性由容器里的 bind 阶段校验，这里不能拿宿主文件系统去验。
@@ -190,7 +190,7 @@ mod tests {
         let ephemeral = ensure_subagent_workspace(&conv_id, None, &mut settings).unwrap();
         let normalized = settings.workspace_root.replace('\\', "/");
         assert!(
-            normalized.ends_with("data/workspaces/default"),
+            normalized.ends_with(".pointer/workspaces/default"),
             "expected the identity default workspace; got {}",
             settings.workspace_root
         );
@@ -221,7 +221,7 @@ mod tests {
         assert!(settings
             .workspace_root
             .replace('\\', "/")
-            .ends_with("data/workspaces/default"));
+            .ends_with(".pointer/workspaces/default"));
         assert!(Path::new(&settings.workspace_root).is_dir());
         assert!(ephemeral);
     }
@@ -244,7 +244,7 @@ mod tests {
         assert!(settings
             .workspace_root
             .replace('\\', "/")
-            .ends_with("data/workspaces/default"));
+            .ends_with(".pointer/workspaces/default"));
         assert!(Path::new(&settings.workspace_root).is_dir());
         assert!(ephemeral);
     }

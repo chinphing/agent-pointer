@@ -1700,10 +1700,10 @@ mod tests {
     fn guest_os_probe_failure_falls_back_to_linux() {
         let env = EnvdEnv::stub_for_tests(EnvdEnvSpec {
             envd_url: "http://127.0.0.1:9".into(),
-            workspace_root: PathBuf::from("/data/workspaces"),
+            workspace_root: PathBuf::from("/home/pointer/.pointer/workspaces"),
             skills_root: PathBuf::from("/home/pointer/.pointer/skills"),
             home_root: PathBuf::from("/home/pointer"),
-            data_root: PathBuf::from("/data"),
+            data_root: PathBuf::from("/home/pointer/.pointer"),
             path_map: PathMap::new(Vec::new()),
             kind: EnvKind::Headless,
             capabilities: Capabilities::headless(),
@@ -1851,12 +1851,12 @@ mod tests {
 
     #[test]
     fn find_output_parses_type_and_path_pairs() {
-        let raw = b"d\0/data/workspaces/sub\0f\0/data/workspaces/sub/a.txt\0l\0/data/workspaces/link\0";
+        let raw = b"d\0/home/pointer/.pointer/workspaces/sub\0f\0/home/pointer/.pointer/workspaces/sub/a.txt\0l\0/home/pointer/.pointer/workspaces/link\0";
         let parsed = parse_find_nul(raw);
         assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[0], ('d', PathBuf::from("/data/workspaces/sub")));
-        assert_eq!(parsed[1], ('f', PathBuf::from("/data/workspaces/sub/a.txt")));
-        assert_eq!(parsed[2], ('l', PathBuf::from("/data/workspaces/link")));
+        assert_eq!(parsed[0], ('d', PathBuf::from("/home/pointer/.pointer/workspaces/sub")));
+        assert_eq!(parsed[1], ('f', PathBuf::from("/home/pointer/.pointer/workspaces/sub/a.txt")));
+        assert_eq!(parsed[2], ('l', PathBuf::from("/home/pointer/.pointer/workspaces/link")));
     }
 
     #[test]
@@ -1885,10 +1885,10 @@ mod tests {
     /// 而 envd 的写接口只能整文件覆盖。
     #[test]
     fn noclobber_write_script_uses_shell_noclobber() {
-        let script = noclobber_write_script(Path::new("/data/worktrees/a b/pointer-thread.json"));
+        let script = noclobber_write_script(Path::new("/home/pointer/.pointer/worktrees/a b/pointer-thread.json"));
         assert!(script.contains("set -C"), "{script}");
         assert!(
-            script.contains("cat > '/data/worktrees/a b/pointer-thread.json'"),
+            script.contains("cat > '/home/pointer/.pointer/worktrees/a b/pointer-thread.json'"),
             "{script}"
         );
         // 不许带回落：目标已存在就是要让调用方看到失败。

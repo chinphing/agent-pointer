@@ -43,9 +43,9 @@ impl ContainerTestEnv {
         Self {
             inner: crate::env::test_denied_env(),
             map: PathMap::identity(),
-            workspace: PathBuf::from("/data/workspaces"),
+            workspace: PathBuf::from("/home/pointer/.pointer/workspaces"),
             home: PathBuf::from("/home/pointer"),
-            data: PathBuf::from("/data"),
+            data: PathBuf::from("/home/pointer/.pointer"),
             skills: PathBuf::from("/skills"),
         }
     }

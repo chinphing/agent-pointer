@@ -547,7 +547,7 @@ audience = "https://agent.example.com"
             .and(path("/sso/verify"))
             .and(query_param("ticket", "opaque-1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "data": { "userId": "lookup-user", "name": "李四" }
+                "payload": { "userId": "lookup-user", "name": "李四" }
             })))
             .mount(&server)
             .await;
@@ -558,7 +558,7 @@ kind = "token_lookup"
 
 [token_lookup]
 ticket_param = "ticket"
-subject_path = "/data/userId"
+subject_path = "/payload/userId"
 
 [token_lookup.lookup]
 url = "{base}/sso/verify"
@@ -574,7 +574,7 @@ param = "ticket"
             .await
             .expect("lookup login");
         assert_eq!(identity.subject, "lookup-user");
-        assert_eq!(identity.claims["data"]["name"], json!("李四"));
+        assert_eq!(identity.claims["payload"]["name"], json!("李四"));
     }
 
     #[tokio::test]

@@ -57,7 +57,7 @@ mod tests {
     fn accepts_plain_pointers() {
         assert!(validate("").is_ok());
         assert!(validate("/unionId").is_ok());
-        assert!(validate("/data/user/0/id").is_ok());
+        assert!(validate("/payload/user/0/id").is_ok());
         assert!(validate("/a-b_c.d").is_ok());
     }
 
@@ -73,13 +73,13 @@ mod tests {
 
     #[test]
     fn resolves_nested_and_indexed_segments() {
-        let body = json!({"data": {"users": [{"id": "u-1"}]}, "n": 3, "ok": true});
-        assert_eq!(as_string(&body, "/data/users/0/id").as_deref(), Some("u-1"));
+        let body = json!({"payload": {"users": [{"id": "u-1"}]}, "n": 3, "ok": true});
+        assert_eq!(as_string(&body, "/payload/users/0/id").as_deref(), Some("u-1"));
         assert_eq!(as_string(&body, "/n").as_deref(), Some("3"));
         assert_eq!(as_string(&body, "/ok").as_deref(), Some("true"));
         assert_eq!(as_string(&body, "/missing"), None);
         // Containers are not scalars.
-        assert_eq!(as_string(&body, "/data"), None);
+        assert_eq!(as_string(&body, "/payload"), None);
         assert!(get(&body, "").is_some());
     }
 }

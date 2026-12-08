@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use crate::session_sandbox::ANONYMOUS_SEGMENT;
-use crate::storage::{app_data_dir, sanitize_storage_dir_segment};
+use crate::storage::sanitize_storage_dir_segment;
 
 /// Directory name segment for one `session_user_id` (flat, cross-platform).
 pub fn user_storage_segment(session_user_id: &str) -> String {
@@ -26,7 +26,7 @@ pub fn session_user_id_for_conversation(conversation_id: &str) -> anyhow::Result
 }
 
 pub fn memories_root_dir() -> anyhow::Result<PathBuf> {
-    Ok(app_data_dir()?.join("memories"))
+    Ok(crate::storage::pointer_home_dir()?.join("memories"))
 }
 
 pub fn memories_dir_for(session_user_id: &str) -> anyhow::Result<PathBuf> {

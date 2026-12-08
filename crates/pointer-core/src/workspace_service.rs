@@ -85,8 +85,7 @@ pub fn list_directories(
         }
         Some(_) | None
             if parent_path.starts_with('/')
-                && (parent_path.starts_with("/data")
-                    || parent_path.starts_with("/home/pointer")
+                && (parent_path.starts_with("/home/pointer")
                     || parent_path.starts_with("/skills")) =>
         {
             // 沙箱 guest 路径却没有会话环境：拒绝回落宿主，避免列错盘。
@@ -157,7 +156,7 @@ pub fn select_workspace(
         let uid = session_user_id.trim();
         let resolved = cfg.resolve(if uid.is_empty() { None } else { Some(uid) })?;
         if matches!(resolved.tier, Tier::Headless | Tier::Desktop) {
-            bail!("请选择或新建 /data/workspaces 下的项目目录，不能使用总根");
+            bail!("请选择或新建 ~/.pointer/workspaces 下的项目目录，不能使用总根");
         }
     }
 
@@ -313,7 +312,8 @@ fn normalize_incoming_workspace_path(session_user_id: &str, path: &str) -> Resul
     normalize_incoming_workspace_path_for_tier(resolved.tier, uid, path)
 }
 
-/// 档位相关的归一化：沙箱档位把默认项目的宿主路径映射成 guest `/data/workspaces/default`。
+/// 档位相关的归一化：沙箱档位把默认项目的宿主路径映射成 guest
+/// `/home/pointer/.pointer/workspaces/default`。
 ///
 /// 默认项目判定失败（app data / 身份不可解析）时返回 `Err`：把「判断不出来」
 /// 当成「不是默认项目」会让宿主路径在沙箱档位被原样下发。
@@ -326,7 +326,7 @@ fn normalize_incoming_workspace_path_for_tier(
         Tier::Local => path.to_string(),
         Tier::Headless | Tier::Desktop => {
             // The default project stores the host form of `data/workspaces/default`.
-            // Inside a sandbox that is the mounted `/data` tree.
+            // Inside a sandbox that is the mounted home (`/home/pointer/.pointer`).
             if crate::user_data_paths::is_default_workspace_path(uid, "", Path::new(path))? {
                 crate::env::mounts::GUEST_DEFAULT_WORKSPACE.to_string()
             } else {
@@ -339,7 +339,7 @@ fn normalize_incoming_workspace_path_for_tier(
 /// 会话行上保存的「默认项目」工作区写法。
 ///
 /// 与界面选择工作区写回的口径一致：本地档位是宿主路径，沙箱档位是 guest
-/// `/data/workspaces/default`。空工作区回填（启动 reconcile / 会话创建）必须走
+/// `/home/pointer/.pointer/workspaces/default`。空工作区回填（启动 reconcile / 会话创建）必须走
 /// 这里，不要自己拼第三种写法，否则同一用户的会话会出现两种路径形态。
 pub(crate) fn default_project_workspace_display(session_user_id: &str) -> Result<String> {
     let uid = session_user_id.trim();
@@ -397,8 +397,8 @@ fn ensure_allowed_selection(
                 )?;
                 return Ok(());
             }
-            // 既有 guest 形态（`/data/workspaces/**`、相对名）继续按旧规则放行：
-            // 挂载表还没把 `/data` 换成 `~/.pointer` 视图。
+            // 其余 guest 形态（`/home/pointer/.pointer/workspaces/**`、相对名）按
+            // 挂载点判定。
             reject_sandbox_host_path(trimmed)
         }
     }
@@ -407,7 +407,7 @@ fn ensure_allowed_selection(
 /// 容器档位：这条路径是否属于「家目录相对」契约（要按档位范围校验）。
 ///
 /// `~...` 是新写法；宿主绝对路径必须给出带路径的拒绝文案。其余 guest 形态
-/// （`/data/workspaces/**`、相对名）仍由 [`reject_sandbox_host_path`] 判定。
+/// （`/home/pointer/.pointer/workspaces/**`、相对名）仍由 [`reject_sandbox_host_path`] 判定。
 fn uses_home_relative_contract(path: &str) -> bool {
     let trimmed = path.trim();
     trimmed.starts_with('~') || looks_like_host_absolute_path(trimmed)
@@ -540,8 +540,8 @@ mod tests {
 
     #[test]
     fn join_paths_keep_posix_style() {        assert_eq!(
-            join_display_path("/data/workspaces", "demo"),
-            "/data/workspaces/demo"
+            join_display_path("/home/pointer/.pointer/workspaces", "demo"),
+            "/home/pointer/.pointer/workspaces/demo"
         );
     }
 
@@ -594,16 +594,17 @@ mod tests {
     }
 
     /// 容器档位：`~` 写法与宿主绝对路径走「家目录相对 + 档位校验」；
-    /// 既有 guest 形态（`/data/workspaces/**`、相对名）仍走旧规则。
+    /// 其余 guest 形态（`/home/pointer/.pointer/workspaces/**`、相对名）仍走挂载点判定。
     #[test]
     fn container_contract_covers_home_relative_and_host_paths() {
         assert!(uses_home_relative_contract("~/.pointer/workspaces/demo"));
         assert!(uses_home_relative_contract("  ~/proj  "));
         assert!(uses_home_relative_contract("/Users/x/proj"));
-        assert!(uses_home_relative_contract(
+        // guest 坐标（容器里的 `~/.pointer/...`）不走「家目录相对」契约，
+        // 交给 `reject_sandbox_host_path` 按挂载点判定。
+        assert!(!uses_home_relative_contract(
             "/home/pointer/.pointer/workspaces/demo"
         ));
-        assert!(!uses_home_relative_contract("/data/workspaces/demo"));
         assert!(!uses_home_relative_contract("demo"));
         assert!(!uses_home_relative_contract(""));
     }

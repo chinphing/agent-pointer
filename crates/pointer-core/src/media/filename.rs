@@ -173,7 +173,7 @@ pub fn stored_attachment_basename(safe_name: &str, suffix: &str, ext_fallback: &
 
 /// Pick a stored basename that does not already exist in `dir` (regenerate suffix on collision).
 ///
-/// `env` 是**这次上传**的执行环境：去重问的是环境里那个目录（容器档位下目录在 `/data` 里，
+/// `env` 是**这次上传**的执行环境：去重问的是环境里那个目录（容器档位下目录在 `~/.pointer` 里，
 /// 宿主上看不到），不是宿主文件系统。
 pub fn allocate_unique_stored_basename(
     env: &dyn crate::env::Environment,

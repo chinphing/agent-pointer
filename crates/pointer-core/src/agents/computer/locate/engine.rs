@@ -28,7 +28,7 @@ use super::types::{FailureReason, LocateConfig, LocateOutcome, LocateRequest, Ve
 /// person debugging a miss has no reason to know that locate has its own.
 ///
 /// So: that checkbox turns on the trace log **and** the locate crops. A session
-/// writes them beside that session's other captures (`/data/captures/…/locate/`
+/// writes them beside that session's other captures (`~/.pointer/captures/…/locate/`
 /// in a sandbox, `{app_data}/computer-captures/…/locate/` locally).
 ///
 /// `POINTER_LOCATE_DEBUG=1` / `POINTER_LOCATE_DEBUG_DIR` stay as a back door for

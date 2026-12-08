@@ -340,7 +340,7 @@ mod tests {
             self.kind
         }
         fn workspace_root(&self) -> &Path {
-            Path::new("/data/workspaces")
+            Path::new("/home/pointer/.pointer/workspaces")
         }
         fn skills_root(&self) -> &Path {
             Path::new("/skills")
@@ -349,7 +349,7 @@ mod tests {
             Path::new("/home/pointer")
         }
         fn data_root(&self) -> &Path {
-            Path::new("/data")
+            Path::new("/home/pointer/.pointer")
         }
         fn capabilities(&self) -> crate::env::Capabilities {
             crate::env::Capabilities::headless()

@@ -209,7 +209,7 @@ mod tests {
     fn connection_class_errors_are_retryable() {
         let err = anyhow::anyhow!("error sending request: tcp connect error: Connection refused");
         assert!(is_retryable_bind_error(&err));
-        let err = anyhow::anyhow!("挂载计划里没有 /data 对应的宿主目录");
+        let err = anyhow::anyhow!("挂载计划里没有 home 对应的宿主目录");
         assert!(!is_retryable_bind_error(&err));
     }
 

@@ -139,7 +139,7 @@ impl FileWriteLockManager {
         }
         let mut probe = cleaned.clone();
         let mut missing_suffix = PathBuf::new();
-        // 存在性与规范化都问分发点给出的环境：容器档位下锁的是 `/data/...`，
+        // 存在性与规范化都问分发点给出的环境：容器档位下锁的是 `~/.pointer/...`，
         // 宿主文件系统上看不到这些路径。
         let env = ctx.io();
         let canonical_base = loop {
@@ -206,7 +206,7 @@ impl FileWriteLockManager {
 /// 存库形态的用户路径（`data:...` / `home:...`）→ 环境命名空间里的绝对路径。
 ///
 /// 文件锁键只认环境路径：同一个文件既可能以存库形态 `data:workspaces/x/a.txt`
-/// 出现，也可能以环境内绝对路径 `/data/workspaces/x/a.txt` 出现，两种写法必须落到
+/// 出现，也可能以环境内绝对路径 `~/.pointer/workspaces/x/a.txt` 出现，两种写法必须落到
 /// 同一把锁，否则并发写同一个文件时不互斥。
 ///
 /// 不是存库形态（普通相对路径 / 宿主绝对路径）返回 `None`，由调用方按工作区解析。
@@ -2823,7 +2823,9 @@ mod active_main_task_board_tests {
     fn isolate_plugins_home() -> PluginsHomeGuard {
         let tmp = tempfile::tempdir().expect("temp plugins home");
         // 注入 pointer home：不再改写进程级 POINTER_HOME。
-        let home = crate::storage::TestPointerHome::set(tmp.path());
+        // 传的是 `~/.pointer` 本身，home 就是 `tmp.path()`（与 `bind_user_home` 一致），
+        // local 档位的数据根因此留在这个临时目录里。
+        let home = crate::storage::TestPointerHome::set(tmp.path().join(".pointer"));
         let canonical = tmp.path().canonicalize().expect("canonical plugins home");
         let (env, user) = crate::test_support::bind_user_home(
             crate::platform_auth::LOCAL_USER_ID,
@@ -2847,7 +2849,7 @@ mod active_main_task_board_tests {
     fn isolate_pointer_home_only() -> PointerHomeOnly {
         let tmp = tempfile::tempdir().expect("temp plugins home");
         let root = tmp.path().canonicalize().expect("canonical plugins home");
-        let home = crate::storage::TestPointerHome::set(root.clone());
+        let home = crate::storage::TestPointerHome::set(root.join(".pointer"));
         PointerHomeOnly {
             root,
             _tmp: tmp,

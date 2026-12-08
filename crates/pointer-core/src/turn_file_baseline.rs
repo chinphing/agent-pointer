@@ -2,7 +2,7 @@
 //!
 //! Storage follows the execution environment. Local writes
 //! `{app_data}/turn-baselines/{conversation_id}/{turn_id}/{sha256(path)}.txt`.
-//! A sandbox writes `{data_root}/turn-baselines/...` (guest `/data/turn-baselines`).
+//! A sandbox writes `{data_root}/turn-baselines/...` (guest `~/.pointer/turn-baselines`).
 //! Each baseline has a sibling `.path` file recording `data:` or `home:` plus the
 //! relative segment. A stored host absolute path is refused and not opened.
 //! and `summary.json` for the page-footer file list (written once when the UI
@@ -104,7 +104,7 @@ fn sandbox_baseline_env(env: &dyn crate::env::Environment) -> bool {
     !env.path_map().is_host_passthrough()
 }
 
-/// 基线目录跟着执行环境走。沙箱写在自己的 `/data/turn-baselines`，本地写应用数据目录。
+/// 基线目录跟着执行环境走。沙箱写在自己的 `~/.pointer/turn-baselines`，本地写应用数据目录。
 fn baseline_root(
     env: &dyn crate::env::Environment,
     conversation_id: &str,
@@ -770,7 +770,7 @@ pub struct TurnFileDiff {
 /// Diff this turn's baseline against the next later baseline for the same path,
 /// or the current file when no later snapshot exists.
 ///
-/// Web and the desktop client both call this. Guest `/data/...` paths are read
+/// Web and the desktop client both call this. Guest `~/.pointer/...` paths are read
 /// through the cached session environment. Host paths are read on the host.
 /// Relative paths join `workspace_root` from the caller.
 pub fn turn_file_diff(
@@ -1038,7 +1038,7 @@ mod tests {
     #[test]
     fn guest_diff_without_session_env_errors() {
         let conv = format!("guest-miss-{}", uuid::Uuid::new_v4());
-        let err = turn_file_diff(&conv, "u1", Path::new("/data/workspaces/proj"), "src/a.txt")
+        let err = turn_file_diff(&conv, "u1", Path::new("/home/pointer/.pointer/workspaces/proj"), "src/a.txt")
             .unwrap_err();
         assert!(err.to_string().contains("没有会话环境"), "{err}");
     }
@@ -1067,15 +1067,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(dir.path().join("app"));
         let conv = format!("guest-diff-{}", uuid::Uuid::new_v4());
-        let project = "/data/workspaces/proj/src/a.rs";
-        let env = std::sync::Arc::new(GuestDiffEnv::new("/data/workspaces"));
+        let project = "/home/pointer/.pointer/workspaces/proj/src/a.rs";
+        let env = std::sync::Arc::new(GuestDiffEnv::new("/home/pointer/.pointer/workspaces"));
         env.put(project, b"now\n");
         {
             let _guard = TurnBaselineGuard::enter(&conv, "u1");
             ensure_baseline(env.as_ref(), Path::new(project), "old\n").unwrap();
         }
         assert!(
-            env.has_under("/data/turn-baselines/"),
+            env.has_under("/home/pointer/.pointer/turn-baselines/"),
             "sandbox baseline must stay in the session environment"
         );
         assert!(
@@ -1084,7 +1084,7 @@ mod tests {
         );
         crate::env::session_env::remember_env_for_test(&conv, env.clone());
         let diff =
-            turn_file_diff(&conv, "u1", Path::new("/data/workspaces/proj"), "src/a.rs").unwrap();
+            turn_file_diff(&conv, "u1", Path::new("/home/pointer/.pointer/workspaces/proj"), "src/a.rs").unwrap();
         assert_eq!(diff.path, project);
         assert!(!diff.baseline_missing);
         assert_eq!(diff.diff_stats["adds"].as_u64().unwrap(), 1);
@@ -1101,10 +1101,10 @@ mod tests {
         fn new(workspace: &str) -> Self {
             Self {
                 workspace: PathBuf::from(workspace),
-                data: PathBuf::from("/data"),
+                data: PathBuf::from("/home/pointer/.pointer"),
                 map: crate::env::PathMap::new(vec![crate::env::Mount::new(
                     "/tmp/pointer-data",
-                    "/data",
+                    "/home/pointer/.pointer",
                     false,
                 )]),
                 files: std::sync::Mutex::new(std::collections::HashMap::new()),

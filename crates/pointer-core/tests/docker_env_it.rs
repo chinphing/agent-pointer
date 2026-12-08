@@ -48,8 +48,8 @@ fn spec(name: &str, data_host: &Path) -> DockerSpec {
     DockerSpec {
         container: name.to_string(),
         image: headless_image(),
-        mounts: vec![Mount::new(data_host, "/data", false)],
-        workdir: "/data".into(),
+        mounts: vec![Mount::new(data_host, "/home/pointer/.pointer", false)],
+        workdir: "/home/pointer/.pointer".into(),
         tier: pointer_core::env::provider::Tier::Headless,
         cpus: None,
         memory_mb: None,
@@ -62,8 +62,8 @@ fn container_spec(name: &str, data_host: &Path) -> DockerSpec {
     DockerSpec {
         container: name.to_string(),
         image: "pointer-sandbox-desktop:latest".to_string(),
-        mounts: vec![Mount::new(data_host, "/data", false)],
-        workdir: "/data".into(),
+        mounts: vec![Mount::new(data_host, "/home/pointer/.pointer", false)],
+        workdir: "/home/pointer/.pointer".into(),
         tier: pointer_core::env::provider::Tier::Desktop,
         cpus: Some(2.0),
         memory_mb: Some(2048),
@@ -102,7 +102,7 @@ fn docker_env_runs_commands_inside_container() {
         .expect("exec");
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
-    assert!(text.contains("/data"), "cwd 应在 /data：{text}");
+    assert!(text.contains("/home/pointer/.pointer"), "cwd 应在数据根：{text}");
     assert!(text.contains("Linux"), "应在容器内运行：{text}");
     assert!(text.contains("from-host"), "应看到宿主文件（bind 挂载）：{text}");
 }
@@ -123,7 +123,7 @@ fn docker_env_file_io_goes_through_envd() {
     let _guard = Guard(env);
     let env = &_guard.0;
 
-    let guest = PathBuf::from("/data/envd-roundtrip.txt");
+    let guest = PathBuf::from("/home/pointer/.pointer/envd-roundtrip.txt");
     env.write_file(&guest, b"hello-via-envd\n")
         .expect("write_file via envd");
     let got = env.read_file(&guest).expect("read_file via envd");
@@ -155,7 +155,7 @@ fn docker_env_pdf_bytes_via_envd() {
     let env = DockerEnv::create(spec("pointer-it-docker-envd-pdf", dir.path())).expect("create");
     let _guard = Guard(env);
     let env = &_guard.0;
-    let guest = PathBuf::from("/data/sample-envd.pdf");
+    let guest = PathBuf::from("/home/pointer/.pointer/sample-envd.pdf");
     env.write_file(&guest, &bytes).expect("write pdf via envd");
     let got = env.read_file(&guest).expect("read pdf via envd");
     assert_eq!(got.len(), bytes.len());
@@ -187,7 +187,7 @@ fn docker_env_media_understand_pdf_path() {
 
     let docker = Arc::new(DockerEnv::create(spec("pointer-it-mu-pdf", &data)).expect("create"));
     let env: Arc<dyn pointer_core::env::Environment> = docker.clone();
-    let guest = PathBuf::from("/data/attachments/probe-conv/abcd1234efef_sample-envd.pdf");
+    let guest = PathBuf::from("/home/pointer/.pointer/attachments/probe-conv/abcd1234efef_sample-envd.pdf");
     assert!(env.metadata(&guest).expect("meta").is_file);
     let got = env.read_file(&guest).expect("read via envd");
     assert_eq!(got.len(), pdf_bytes.len());
@@ -348,8 +348,8 @@ fn disk_limit_degrades_gracefully_when_unsupported() {
     let spec = DockerSpec {
         container: "pointer-it-disk-limit".to_string(),
         image: headless_image(),
-        mounts: vec![Mount::new(dir.path(), "/data", false)],
-        workdir: "/data".into(),
+        mounts: vec![Mount::new(dir.path(), "/home/pointer/.pointer", false)],
+        workdir: "/home/pointer/.pointer".into(),
         tier: pointer_core::env::provider::Tier::Headless,
         cpus: Some(1.0),
         memory_mb: Some(1024),
@@ -470,7 +470,7 @@ fn docker_env_git_status_and_diff_work() {
     let guard = EnvironmentGuard::enter(
         pointer_core::env::SessionEnv::wrap("it-user", "it-conv", dyn_env.clone()).expect("session"),
     );
-    let guest_root = std::path::Path::new("/data");
+    let guest_root = std::path::Path::new("/home/pointer/.pointer");
     let changes = pointer_core::workspace_read::git_status(dyn_env.as_ref(), guest_root)
         .expect("git_status");
     assert_eq!(changes.len(), 1, "应有 1 个变更: {changes:?}");
@@ -563,7 +563,7 @@ fn docker_env_create_new_is_exclusive() {
     let env = &_guard.0;
 
     // 1) 目标不存在 → 写成，内容正确，宿主（bind 挂载）也看得见。
-    let target = PathBuf::from("/data/create-new.txt");
+    let target = PathBuf::from("/home/pointer/.pointer/create-new.txt");
     env.create_new(&target, b"first")
         .expect("目标不存在时 create_new 应成功");
     assert_eq!(
@@ -594,7 +594,7 @@ fn docker_env_create_new_is_exclusive() {
     );
 
     // 4) 父目录不存在 → 按 write_file 的惯例先建父目录。
-    let nested = PathBuf::from("/data/deep/nested/pointer-thread.json");
+    let nested = PathBuf::from("/home/pointer/.pointer/deep/nested/pointer-thread.json");
     env.create_new(&nested, b"nested")
         .expect("父目录不存在时 create_new 也应成功");
     assert_eq!(
@@ -607,7 +607,7 @@ fn docker_env_create_new_is_exclusive() {
     );
 
     // 5) write_file_sync：写入后能读回，且能覆盖已存在文件（fsync 不改变语义）。
-    let sync_path = PathBuf::from("/data/deep/memory.md");
+    let sync_path = PathBuf::from("/home/pointer/.pointer/deep/memory.md");
     env.write_file_sync(&sync_path, b"first-sync\n")
         .expect("write_file_sync 首次写入");
     assert_eq!(env.read_file(&sync_path).expect("read sync"), b"first-sync\n");

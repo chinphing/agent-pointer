@@ -108,7 +108,7 @@ pub(crate) async fn run_sub_agent(
         .session_index
         .session_user_id(&conversation_id)
         .unwrap_or_default();
-    // 执行环境绑定：沙箱档位下工作区根是 guest 路径 `/data/workspaces…`。
+    // 执行环境绑定：沙箱档位下工作区根是 guest 路径 `~/.pointer/workspaces…`。
     let (_env_guard, sub_workspace) = crate::env::session_env::bind_and_resolve_workspace(
         &conversation_id,
         &session_user_id,

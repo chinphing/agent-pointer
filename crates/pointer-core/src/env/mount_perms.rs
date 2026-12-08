@@ -149,7 +149,7 @@ pub(crate) fn ensure_writable_tree(root: &Path, user: ContainerUser) -> FixOutco
     }
 
     // 广度优先：浅层目录先扫到，命中上限时被截掉的是深层（多半是缓存）而不是
-    // `/data/workspaces` 这种真正挡住容器的目录。
+    // `~/.pointer/workspaces` 这种真正挡住容器的目录。
     let mut queue: VecDeque<PathBuf> = VecDeque::new();
     queue.push_back(root.to_path_buf());
     'walk: while let Some(dir) = queue.pop_front() {
@@ -219,7 +219,7 @@ pub(crate) fn container_user_can_write(meta: &Metadata, user: ContainerUser) -> 
 /// 按「属主 → 属组 → 其他」的优先级判断写权限。
 ///
 /// 只看写位（目录还要 x，进不去就建不了文件）。读权限不在修正范围内：容器要写
-/// 的是自己的 home 与 /data。
+/// 的是自己的 home（数据根在其中的 `.pointer`）。
 fn writable_by(uid: u32, gid: u32, mode: u32, is_dir: bool, user: ContainerUser) -> bool {
     if user.uid == 0 {
         return true;
@@ -406,7 +406,7 @@ mod tests {
     fn read_only_mounts_are_never_touched() {
         let mounts = vec![
             Mount::new("/host/home", "/home/pointer", false),
-            Mount::new("/host/data", "/data", false),
+            Mount::new("/host/data", "/home/pointer/.pointer", false),
             Mount::new("/host/skills", "/home/pointer/.pointer/skills/system", true),
             Mount::new("/host/envd", "/usr/local/bin/pointer-envd", true),
         ];
@@ -479,7 +479,7 @@ mod tests {
         );
     }
 
-    /// 深层目录也要修到（`/data/workspaces/default` 这类漂移）。
+    /// 深层目录也要修到（`~/.pointer/workspaces/default` 这类漂移）。
     #[test]
     fn nested_locked_dirs_are_fixed() {
         let dir = tempfile::tempdir().unwrap();

@@ -4,7 +4,7 @@
 //! `WORKING_DIR` / `EnvironmentGuard` 三个 thread-local 单槽）被互相覆盖，日志表现为
 //!
 //! ```text
-//! file tool: sandbox path has no session environment conversation= path=/data/workspaces/default   ×80
+//! file tool: sandbox path has no session environment conversation= path=~/.pointer/workspaces/default   ×80
 //! file tool: canonicalize refused ... 但当前没有会话环境                                          ×60
 //! user layout: user=local                                                                        ×615
 //! tool: 未找到 Skill: cwpt-reimburse-submit                                                       ×1

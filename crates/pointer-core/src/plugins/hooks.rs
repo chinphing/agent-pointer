@@ -1059,7 +1059,9 @@ path = "hooks/"
         let data_dir = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(data_dir.path().to_path_buf());
         let plugins_home = tempfile::tempdir().unwrap();
-        let _home = crate::storage::TestPointerHome::set(plugins_home.path());
+        // `TestPointerHome` 是 `~/.pointer` 本身：放进自己的临时 home 里，
+        // local 档位的数据根才不会落到共享的系统临时目录上。
+        let _home = crate::storage::TestPointerHome::set(plugins_home.path().join(".pointer"));
 
         let tmp = tempfile::tempdir().unwrap();
         let (_env, _user, root) = bind_plugin_user_tree(&tmp, "c1");
@@ -1112,7 +1114,9 @@ path = "hooks/"
         let data_dir = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(data_dir.path().to_path_buf());
         let plugins_home = tempfile::tempdir().unwrap();
-        let _home = crate::storage::TestPointerHome::set(plugins_home.path());
+        // `TestPointerHome` 是 `~/.pointer` 本身：放进自己的临时 home 里，
+        // local 档位的数据根才不会落到共享的系统临时目录上。
+        let _home = crate::storage::TestPointerHome::set(plugins_home.path().join(".pointer"));
 
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("com.example.hooks");
@@ -1198,7 +1202,9 @@ path = "hooks/"
         let data_dir = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(data_dir.path().to_path_buf());
         let plugins_home = tempfile::tempdir().unwrap();
-        let _home = crate::storage::TestPointerHome::set(plugins_home.path());
+        // `TestPointerHome` 是 `~/.pointer` 本身：放进自己的临时 home 里，
+        // local 档位的数据根才不会落到共享的系统临时目录上。
+        let _home = crate::storage::TestPointerHome::set(plugins_home.path().join(".pointer"));
 
         let tmp = tempfile::tempdir().unwrap();
         let (_env, _user, root) = bind_plugin_user_tree(&tmp, "c1");
@@ -1272,7 +1278,9 @@ path = "hooks/"
         let data_dir = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(data_dir.path().to_path_buf());
         let plugins_home = tempfile::tempdir().unwrap();
-        let _home = crate::storage::TestPointerHome::set(plugins_home.path());
+        // `TestPointerHome` 是 `~/.pointer` 本身：放进自己的临时 home 里，
+        // local 档位的数据根才不会落到共享的系统临时目录上。
+        let _home = crate::storage::TestPointerHome::set(plugins_home.path().join(".pointer"));
 
         let tmp = tempfile::tempdir().unwrap();
         let (_env, _user, root) = bind_plugin_user_tree(&tmp, "c1");
@@ -1361,8 +1369,8 @@ path = "hooks/"
                     "/home/pointer",
                     false,
                 )]),
-                workspace: PathBuf::from("/data/workspaces"),
-                data: PathBuf::from("/data"),
+                workspace: PathBuf::from("/home/pointer/.pointer/workspaces"),
+                data: PathBuf::from("/home/pointer/.pointer"),
             }
         }
     }
@@ -1471,7 +1479,9 @@ path = "hooks/"
         let data_dir = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(data_dir.path().to_path_buf());
         let plugins_home = tempfile::tempdir().unwrap();
-        let _home = crate::storage::TestPointerHome::set(plugins_home.path());
+        // `TestPointerHome` 是 `~/.pointer` 本身：放进自己的临时 home 里，
+        // local 档位的数据根才不会落到共享的系统临时目录上。
+        let _home = crate::storage::TestPointerHome::set(plugins_home.path().join(".pointer"));
 
         let tmp = tempfile::tempdir().unwrap();
         let (_env, _user, root) = bind_plugin_user_tree(&tmp, "c1");

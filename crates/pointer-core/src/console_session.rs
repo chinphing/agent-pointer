@@ -494,7 +494,7 @@ fn normalize_directory(input: &str, description: &str) -> Result<String> {
 /// 环境感知的目录校验：宿主用 `is_dir` + canonicalize，沙箱用 env.metadata。
 ///
 /// 沙箱会话里前端传的仍是宿主工作区路径，在沙箱里不存在——这种情况下退回
-/// 环境工作区根（`/data/workspaces…`），而不是报错或静默去开宿主目录。
+/// 环境工作区根（`~/.pointer/workspaces…`），而不是报错或静默去开宿主目录。
 fn normalize_directory_in(
     env: &dyn crate::env::Environment,
     input: &str,
@@ -910,6 +910,54 @@ mod tests {
         assert!(env.workspace_root().starts_with(env.data_root()));
         crate::env::session_env::release(&conversation);
         crate::storage::clear_test_app_data_dir();
+    }
+
+    /// 回归（线上报错）：admin 账号 web 登录后开终端，`workspace_root` 就是默认项目
+    /// `~/.pointer/workspaces/default`。它必须在解析环境时**真的被建出来**，否则
+    /// `open_session` 的目录校验会直接报「工作区目录不存在」。
+    #[test]
+    fn admin_console_default_workspace_is_created_before_open() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let host_home = app.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(host_home.join(".pointer"));
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Local);
+
+        let cfg = sandbox_deployment_cfg();
+        let conversation = format!("conv-admin-ws-{}", uuid::Uuid::new_v4());
+        let workspace =
+            crate::user_data_paths::default_workspace_host_path("admin", &conversation)
+                .expect("default workspace path");
+        assert_eq!(
+            workspace,
+            host_home.join(".pointer").join("workspaces").join("default"),
+            "默认项目就是 ~/.pointer/workspaces/default"
+        );
+        assert!(!workspace.is_dir(), "前置：解析环境前默认工作区还不存在");
+
+        let env = console_env_with(&cfg, &conversation, &workspace, "admin")
+            .expect("local 档位必须给用户环境");
+        assert_eq!(env.kind(), crate::env::EnvKind::Local);
+        assert!(
+            workspace.is_dir(),
+            "开终端前默认工作区必须已建好: {}",
+            workspace.display()
+        );
+
+        // 终端入口的目录校验（Local 档位走宿主 `is_dir`）：不许再报「不存在」。
+        let resolved = normalize_directory_in(
+            env.as_ref(),
+            workspace.to_str().expect("utf8 path"),
+            "工作区目录",
+        )
+        .expect("默认工作区不能被判成不存在");
+        assert_eq!(
+            std::path::Path::new(&resolved),
+            workspace.canonicalize().expect("canonical workspace")
+        );
+
+        crate::env::session_env::release(&conversation);
     }
 
     /// 同一份配置下普通用户仍是沙箱档位——身份修正不能把沙箱用户带回宿主。

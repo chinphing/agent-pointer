@@ -475,7 +475,7 @@ mod tests {
         let out = ensure_user_content_media_markers("请看附件", &[att], None);
         assert!(
             out.contains(
-                "MEDIA:/data/attachments/conv-marker-docker/b172aa7ed528_note.txt?attachmentId=b172aa7ed528"
+                "MEDIA:/home/pointer/.pointer/attachments/conv-marker-docker/b172aa7ed528_note.txt?attachmentId=b172aa7ed528"
             ),
             "{out}"
         );

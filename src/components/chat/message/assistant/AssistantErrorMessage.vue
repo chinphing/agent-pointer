@@ -65,7 +65,23 @@ async function onOpenBilling() {
     <div class="flex gap-2 items-start min-w-0">
       <AlertCircle class="w-4 h-4 shrink-0 mt-0.5 text-danger" />
       <div class="min-w-0 flex-1">
-        <div class="text-[11px] uppercase tracking-wide text-danger/90 mb-1">{{ t('chat.assistantError') }}</div>
+        <!-- 标题行：标题左、重试按钮右上角。flex-wrap 让窄屏下按钮换行到标题下方，
+             ml-auto 保证换行后仍靠右，不溢出卡片。 -->
+        <div class="mb-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+          <div class="text-[11px] uppercase tracking-wide text-danger/90">{{ t('chat.assistantError') }}</div>
+          <button
+            v-if="canRetry"
+            type="button"
+            data-testid="assistant-error-retry"
+            class="ml-auto inline-flex shrink-0 items-center gap-1 rounded-lg border border-danger/40 bg-background/60 px-2.5 py-1 text-xs font-medium text-foreground hover:bg-danger/10 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            :disabled="retryBlocked"
+            @click="onRetry"
+          >
+            <Loader2 v-if="retrying" class="w-3 h-3 animate-spin" />
+            <RotateCcw v-else class="w-3 h-3" />
+            {{ retrying ? t('chat.retryingTurn') : t('chat.retryTurn') }}
+          </button>
+        </div>
         <div class="whitespace-pre-wrap break-words">
           {{
             showRecharge
@@ -73,26 +89,13 @@ async function onOpenBilling() {
               : message.errorMessage || t('chat.generateFailed')
           }}
         </div>
-        <div v-if="showRecharge || canRetry" class="mt-2 flex flex-wrap items-center gap-2">
+        <div v-if="showRecharge" class="mt-2 flex flex-wrap items-center gap-2">
           <button
-            v-if="showRecharge"
             type="button"
             class="inline-flex rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-accent-foreground hover:opacity-90 cursor-pointer"
             @click="onOpenBilling"
           >
             {{ t('chat.goRecharge') }}
-          </button>
-          <button
-            v-if="canRetry"
-            type="button"
-            data-testid="assistant-error-retry"
-            class="inline-flex items-center gap-1 rounded-lg border border-danger/40 bg-background/60 px-2.5 py-1 text-xs font-medium text-foreground hover:bg-danger/10 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-            :disabled="retryBlocked"
-            @click="onRetry"
-          >
-            <Loader2 v-if="retrying" class="w-3 h-3 animate-spin" />
-            <RotateCcw v-else class="w-3 h-3" />
-            {{ retrying ? t('chat.retryingTurn') : t('chat.retryTurn') }}
           </button>
         </div>
       </div>

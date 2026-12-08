@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 use crate::env::mounts::ensure_data_layout;
+use crate::env::provider::Tier;
 use crate::user_key::user_key;
 
 /// Which of the two writable roots a stored path belongs to.
@@ -71,6 +72,138 @@ impl UserRelPath {
 pub fn is_host_absolute(raw: &str) -> bool {
     let trimmed = raw.trim();
     !trimmed.is_empty() && Path::new(trimmed).is_absolute()
+}
+
+// ---------------------------------------------------------------------------
+// 工作区路径的家目录相对形态
+//
+// 宿主与容器共用**同一个字符串**表示工作区，靠 `~` 展开区分：宿主展开成真实家目录，
+// 容器展开成 `/home/pointer`。存储层因此只认 [`contract_home`] 的产物，不要再拼
+// 宿主绝对路径。
+// ---------------------------------------------------------------------------
+
+/// 家目录下的路径收缩成 `~/...`，其余原样返回绝对路径字符串。
+///
+/// 纯字符串运算：不碰文件系统，`path` 不必存在，也不解析软链。按组件比较前缀，
+/// 所以 `/home/pointer2` 不会被误当成 `/home/pointer` 的子目录。
+pub fn contract_home(path: &Path, home: &Path) -> String {
+    if home.as_os_str().is_empty() {
+        return path.display().to_string();
+    }
+    let Ok(rest) = path.strip_prefix(home) else {
+        return path.display().to_string();
+    };
+    let rel = rest.to_string_lossy().replace('\\', "/");
+    let rel = rel.trim_matches('/');
+    if rel.is_empty() {
+        return "~".to_string();
+    }
+    format!("~/{rel}")
+}
+
+/// [`contract_home`] 的逆运算：`~/...` 按给定 `home` 展开，绝对路径原样返回。
+///
+/// `home` 必须是**当前环境**的家目录根（`Environment::home_root()` 或
+/// `storage::host_home_dir()`）：容器里真实家目录不是宿主家目录，用
+/// `dirs::home_dir()` 展开会指到宿主的那棵树。
+pub fn expand_home(raw: &str, home: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return PathBuf::new();
+    }
+    let slashed = trimmed.replace('\\', "/");
+    if slashed == "~" {
+        return home.to_path_buf();
+    }
+    match slashed.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(trimmed),
+    }
+}
+
+/// 工作区目录的唯一允许范围：`{home}/.pointer/workspaces`（按传入的 home 展开）。
+pub fn workspaces_root_under_home(home: &Path) -> PathBuf {
+    home.join(".pointer").join("workspaces")
+}
+
+/// 「没选工作区」时的默认项目目录：`{home}/.pointer/workspaces/default`。
+fn default_workspace_under_home(home: &Path) -> PathBuf {
+    workspaces_root_under_home(home).join(crate::workspace_resolve::DEFAULT_WORKSPACE_SLUG)
+}
+
+/// 按档位校验工作区，返回展开后的真实路径。
+///
+/// - 空值 → `{home_root}/.pointer/workspaces/default`。
+/// - 先 [`expand_home`]，再尽量 `canonicalize`；路径还不存在（新建项目、或在宿主侧
+///   校验容器的 guest 路径）时退回「父目录真实路径 + 名字」，父目录也不存在时退回
+///   词法规整。
+/// - **local**：不设范围限制——是否存在由调用方的可选根 / 目录判定负责。
+/// - **容器**（headless / desktop）：canonicalize 之后必须落在
+///   `{home_root}/.pointer/workspaces` 之下，否则拒绝。`..` 逃逸与指向范围外的软链
+///   都靠 canonicalize 后的**前缀**判定拦下，不做字符串比较。
+pub fn validate_workspace_for_tier(
+    tier: Tier,
+    raw: &str,
+    home_root: &Path,
+) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    let candidate = if trimmed.is_empty() {
+        default_workspace_under_home(home_root)
+    } else {
+        expand_home(trimmed, home_root)
+    };
+    let resolved = resolve_real_or_lexical(&candidate);
+    if tier == Tier::Local {
+        return Ok(resolved);
+    }
+    let workspaces = resolve_real_or_lexical(&workspaces_root_under_home(home_root));
+    if resolved == workspaces || resolved.starts_with(&workspaces) {
+        return Ok(resolved);
+    }
+    let shown = candidate.display();
+    // 落在 `~/.pointer` 里但不在 workspaces 下（skills / plugin-data …）：系统目录，
+    // 不是「用户选错了盘」，文案要能区分。
+    let pointer_dir = resolve_real_or_lexical(&home_root.join(".pointer"));
+    if resolved == pointer_dir || resolved.starts_with(&pointer_dir) {
+        bail!("{shown} 是系统目录，不能作为工作区");
+    }
+    bail!("该目录在沙箱内不可用：{shown}。请选择 ~/.pointer/workspaces 下的目录")
+}
+
+/// 真实路径优先；解析不了（路径还不存在）就退回词法规整。
+///
+/// 只对绝对路径尝试文件系统解析：相对路径的 `canonicalize` 会按**进程** cwd 解析，
+/// 那是调用方的相对基准，不是这里的语义。
+fn resolve_real_or_lexical(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        if let Ok(real) = path.canonicalize() {
+            return real;
+        }
+        // 目标还没建：父目录的真实路径 + 名字（中间的软链段照样被解析）。
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            if parent.is_absolute() {
+                if let Ok(real_parent) = parent.canonicalize() {
+                    return real_parent.join(name);
+                }
+            }
+        }
+    }
+    normalize_lexical_path(path)
+}
+
+/// 词法规整：消掉 `.` / `..`，但不碰文件系统。根目录的 `..` 停在根上。
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// `{app data}/users`, or `{volume}/users` when a deployment overrides the volume root.
@@ -1463,6 +1596,177 @@ mod tests {
             default_workspace_host_path(other, "conv-1").unwrap(),
             entries[2].1,
             "容器档位按用户隔离"
+        );
+    }
+
+    // ---- 工作区路径的家目录相对形态 + 按档位校验 -------------------------------
+
+    use crate::env::provider::Tier;
+
+    #[cfg(unix)]
+    fn symlink_dir(src: &Path, dst: &Path) {
+        std::os::unix::fs::symlink(src, dst).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn symlink_dir(src: &Path, dst: &Path) {
+        std::os::windows::fs::symlink_dir(src, dst).unwrap();
+    }
+
+    /// 1) `~/.pointer/workspaces/x`：local 展开到传入 home，容器展开到 `/home/pointer`。
+    #[test]
+    fn home_relative_workspace_expands_per_tier() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let project = home.join(".pointer/workspaces/demo");
+        std::fs::create_dir_all(&project).unwrap();
+        let real = project.canonicalize().unwrap();
+
+        assert_eq!(
+            validate_workspace_for_tier(Tier::Local, "~/.pointer/workspaces/demo", &home).unwrap(),
+            real
+        );
+        // 容器里 `~` 必须展开成 guest home（同一份宿主目录树用同一个字符串）。
+        assert_eq!(
+            validate_workspace_for_tier(
+                Tier::Headless,
+                "~/.pointer/workspaces/demo",
+                Path::new(crate::env::mounts::GUEST_HOME)
+            )
+            .unwrap(),
+            PathBuf::from("/home/pointer/.pointer/workspaces/demo")
+        );
+        // 容器档位 + 宿主 home 树：canonicalize 后仍落在 workspaces 前缀内 → 通过。
+        assert_eq!(
+            validate_workspace_for_tier(Tier::Desktop, "~/.pointer/workspaces/demo", &home).unwrap(),
+            real
+        );
+    }
+
+    /// 2) 容器档位传宿主绝对路径 → 拒绝，且文案带原始路径。
+    #[test]
+    fn container_rejects_host_absolute_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let host_project = temp.path().join("proj");
+        std::fs::create_dir_all(&host_project).unwrap();
+        let raw = host_project.display().to_string();
+
+        let error = validate_workspace_for_tier(
+            Tier::Desktop,
+            &raw,
+            Path::new(crate::env::mounts::GUEST_HOME),
+        )
+        .expect_err("宿主绝对路径在容器里必须拒绝");
+        let message = format!("{error:#}");
+        assert!(message.contains(&raw), "报错必须带原始路径: {message}");
+        assert!(message.contains("沙箱内不可用"), "{message}");
+    }
+
+    /// 3) 容器档位传 `~/.pointer/skills` → 拒绝，且是「系统目录」不是「找不到」。
+    #[test]
+    fn container_rejects_system_dir_under_pointer() {
+        let error = validate_workspace_for_tier(
+            Tier::Headless,
+            "~/.pointer/skills",
+            Path::new(crate::env::mounts::GUEST_HOME),
+        )
+        .expect_err("~/.pointer 下的系统目录不能当工作区");
+        let message = format!("{error:#}");
+        assert!(message.contains("系统目录"), "{message}");
+        assert!(message.contains(".pointer/skills"), "{message}");
+    }
+
+    /// 4) local 档位：家目录外的已存在目录照常通过，收缩后仍是绝对路径。
+    #[test]
+    fn local_accepts_outside_home_and_stays_absolute() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let outside = temp.path().join("外置盘/proj");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let resolved =
+            validate_workspace_for_tier(Tier::Local, &outside.display().to_string(), &home).unwrap();
+        assert_eq!(resolved, outside.canonicalize().unwrap());
+        let contracted = contract_home(&resolved, &home);
+        assert_eq!(
+            contracted,
+            resolved.display().to_string(),
+            "家目录外必须保持绝对路径"
+        );
+        assert!(Path::new(&contracted).is_absolute(), "{contracted}");
+    }
+
+    /// 5) `~/../../etc` 这类 `..` 逃逸 → 拒绝（不是字符串比较，是规整后判前缀）。
+    #[test]
+    fn parent_escape_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".pointer/workspaces")).unwrap();
+
+        let error = validate_workspace_for_tier(Tier::Headless, "~/../../etc", &home)
+            .expect_err(".. 逃逸必须拒绝");
+        assert!(format!("{error:#}").contains("沙箱内不可用"));
+    }
+
+    /// 6) 软链指到 `~/.pointer/workspaces` 之外 → 拒绝（靠 canonicalize 后的前缀）。
+    #[test]
+    fn symlink_escape_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let workspaces = home.join(".pointer/workspaces");
+        std::fs::create_dir_all(&workspaces).unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink_dir(&outside, &workspaces.join("escape"));
+
+        let error =
+            validate_workspace_for_tier(Tier::Headless, "~/.pointer/workspaces/escape", &home)
+                .expect_err("软链指到范围外必须拒绝");
+        assert!(format!("{error:#}").contains("沙箱内不可用"));
+    }
+
+    /// 7) 空值 → 默认工作区路径（两个档位同一份，宿主与容器同一个字符串）。
+    #[test]
+    fn empty_selection_falls_back_to_default_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let expected = home.join(".pointer/workspaces/default");
+
+        assert_eq!(
+            validate_workspace_for_tier(Tier::Local, "   ", &home).unwrap(),
+            expected
+        );
+        assert_eq!(
+            validate_workspace_for_tier(Tier::Headless, "", &home).unwrap(),
+            expected
+        );
+    }
+
+    /// 8) `contract_home` / `expand_home` 往返一致（家目录内、家目录外）。
+    #[test]
+    fn contract_and_expand_round_trip() {
+        let home = Path::new("/home/pointer");
+        let inside = home.join(".pointer/workspaces/demo");
+        assert_eq!(contract_home(&inside, home), "~/.pointer/workspaces/demo");
+        assert_eq!(expand_home("~/.pointer/workspaces/demo", home), inside);
+        assert_eq!(contract_home(home, home), "~");
+        assert_eq!(expand_home("~", home), home.to_path_buf());
+        assert_eq!(expand_home("", home), PathBuf::new());
+
+        let outside = Path::new("/Volumes/外置盘/proj");
+        assert_eq!(contract_home(outside, home), "/Volumes/外置盘/proj");
+        assert_eq!(expand_home("/Volumes/外置盘/proj", home), outside);
+
+        // 宿主 / 容器两套 home 展开同一份字符串。
+        assert_eq!(
+            expand_home("~/.pointer/workspaces/demo", Path::new("/Users/x")),
+            PathBuf::from("/Users/x/.pointer/workspaces/demo")
+        );
+        // 前缀相近但不是子目录 → 不收缩（按组件比较）。
+        assert_eq!(
+            contract_home(Path::new("/home/pointer2/x"), home),
+            "/home/pointer2/x"
         );
     }
 }

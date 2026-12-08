@@ -500,8 +500,13 @@ fn normalize_directory_in(
     input: &str,
     description: &str,
 ) -> Result<String> {
+    // `~/...` 按**会话** home 展开：宿主展开成真实家目录、容器展开成 `/home/pointer`，
+    // 于是前端可以只传一个字符串。基准必须是 `env.home_root()`——`dirs::home_dir()`
+    // 在容器里指的是宿主家目录。
+    let expanded = crate::user_data_paths::expand_home(input, env.home_root());
+    let input = expanded.to_string_lossy();
     if env.kind() == crate::env::EnvKind::Local {
-        return normalize_directory(input, description);
+        return normalize_directory(&input, description);
     }
     let guest_root = env.workspace_root().display().to_string();
     let value = input.trim();
@@ -702,7 +707,8 @@ mod tests {
     use super::ConsoleSessionManager;
     use super::{
         cached_env_matches_plan, console_env_plan, console_env_with, normalize_directory,
-        resolve_console_user_id, spawn_console_session, ConsoleEnvPlan, ConsoleSessionInfo,
+        normalize_directory_in, resolve_console_user_id, spawn_console_session, ConsoleEnvPlan,
+        ConsoleSessionInfo,
     };
     use std::io::Read;
     use std::path::Path;
@@ -1078,5 +1084,30 @@ mod tests {
             Path::new(&normalized).canonicalize().is_ok(),
             "normalized path must be resolvable"
         );
+    }
+
+    /// `~/...` 按**会话** home 展开后再走原有校验：同一个字符串在宿主与容器里
+    /// 落到各自的家目录，而不是宿主真实主目录。
+    #[test]
+    fn normalize_directory_expands_home_relative_input() {
+        let temp = tempfile::tempdir().expect("temp");
+        let home = temp.path().join("home");
+        let project = home.join("proj");
+        std::fs::create_dir_all(&project).expect("create project");
+        let env = crate::env::LocalEnv::with_roots(
+            project.clone(),
+            home.join(".pointer/skills"),
+            home.clone(),
+        );
+
+        let normalized = normalize_directory_in(&env, "~/proj", "工作区目录").expect("expand");
+        assert_eq!(
+            Path::new(&normalized),
+            project.canonicalize().expect("canonical"),
+            "`~` 必须按 env.home_root() 展开"
+        );
+        // 空值仍按原语义报错，不被展开成家目录。
+        let error = normalize_directory_in(&env, "   ", "工作区目录").expect_err("空值必须报错");
+        assert!(error.to_string().contains("请先选择"), "{error}");
     }
 }

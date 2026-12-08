@@ -360,18 +360,57 @@ fn ensure_allowed_selection(
     let uid = session_user_id.trim();
     let resolved = cfg.resolve(if uid.is_empty() { None } else { Some(uid) })?;
     match resolved.tier {
-        Tier::Local => ensure_local_selection(policy, path),
+        Tier::Local => {
+            // local：`~` 按**宿主**家目录展开，再走可选根 / 已存在目录判定。
+            // 家目录根与 `local_workspace_policy` 同源（`host_home_dir`），不用
+            // `dirs::home_dir()`——它不认 `POINTER_HOME` 覆盖。
+            let expanded = match crate::storage::host_home_dir() {
+                Ok(home) => crate::user_data_paths::validate_workspace_for_tier(
+                    resolved.tier,
+                    path,
+                    &home,
+                )?,
+                Err(_) => PathBuf::from(path.trim()),
+            };
+            ensure_local_selection(policy, &expanded.to_string_lossy())
+        }
         Tier::Headless | Tier::Desktop => {
-            if looks_like_host_absolute_path(path) {
-                log::warn!(
-                    "workspace_service: rejected host path for sandbox user_key={}",
-                    user_key(session_user_id)
-                );
+            // 容器：家目录相对写法（`~/.pointer/workspaces/x`）和宿主绝对路径都走
+            // 档位校验——超范围要给出带路径的明确报错，而不是一句笼统提示。
+            // `~` 展开成容器家目录（挂载表固定 `/home/pointer`），与宿主同一个字符串。
+            let trimmed = path.trim();
+            if crate::workspace_resolve::is_sandbox_user_skill_workspace(trimmed) {
+                return Ok(());
             }
-            reject_sandbox_host_path(path)?;
-            Ok(())
+            if uses_home_relative_contract(trimmed) {
+                if looks_like_host_absolute_path(trimmed) {
+                    log::warn!(
+                        "workspace_service: rejected host path for sandbox user_key={}",
+                        user_key(session_user_id)
+                    );
+                }
+                let guest_home = Path::new(crate::env::mounts::GUEST_HOME);
+                crate::user_data_paths::validate_workspace_for_tier(
+                    resolved.tier,
+                    trimmed,
+                    guest_home,
+                )?;
+                return Ok(());
+            }
+            // 既有 guest 形态（`/data/workspaces/**`、相对名）继续按旧规则放行：
+            // 挂载表还没把 `/data` 换成 `~/.pointer` 视图。
+            reject_sandbox_host_path(trimmed)
         }
     }
+}
+
+/// 容器档位：这条路径是否属于「家目录相对」契约（要按档位范围校验）。
+///
+/// `~...` 是新写法；宿主绝对路径必须给出带路径的拒绝文案。其余 guest 形态
+/// （`/data/workspaces/**`、相对名）仍由 [`reject_sandbox_host_path`] 判定。
+fn uses_home_relative_contract(path: &str) -> bool {
+    let trimmed = path.trim();
+    trimmed.starts_with('~') || looks_like_host_absolute_path(trimmed)
 }
 
 fn ensure_local_selection(policy: &WorkspacePolicy, path: &str) -> Result<()> {
@@ -552,5 +591,20 @@ mod tests {
             "local tier keeps the host path"
         );
         crate::storage::clear_test_app_data_dir();
+    }
+
+    /// 容器档位：`~` 写法与宿主绝对路径走「家目录相对 + 档位校验」；
+    /// 既有 guest 形态（`/data/workspaces/**`、相对名）仍走旧规则。
+    #[test]
+    fn container_contract_covers_home_relative_and_host_paths() {
+        assert!(uses_home_relative_contract("~/.pointer/workspaces/demo"));
+        assert!(uses_home_relative_contract("  ~/proj  "));
+        assert!(uses_home_relative_contract("/Users/x/proj"));
+        assert!(uses_home_relative_contract(
+            "/home/pointer/.pointer/workspaces/demo"
+        ));
+        assert!(!uses_home_relative_contract("/data/workspaces/demo"));
+        assert!(!uses_home_relative_contract("demo"));
+        assert!(!uses_home_relative_contract(""));
     }
 }

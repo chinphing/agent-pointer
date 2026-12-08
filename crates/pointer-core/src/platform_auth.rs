@@ -516,11 +516,22 @@ impl PlatformAuthManager {
 
     /// Control-plane base for this manager: the override when set (tests /
     /// embedded mocks), otherwise the deployment-configured address.
-    fn request_base(&self) -> String {
+    ///
+    /// Sibling clients that build their own URLs (`skills::org_sync`,
+    /// `platform_agents`) resolve the base through this so they hit the same
+    /// control plane — and the same test seam — as the manager itself.
+    pub(crate) fn request_base(&self) -> String {
         match self.api_base_override.read().as_deref() {
             Some(base) if !base.trim().is_empty() => base.trim().to_string(),
             _ => Self::api_base(),
         }
+    }
+
+    /// Test seam: point this manager (and the sibling clients that resolve their
+    /// base through [`request_base`]) at a mock control plane.
+    #[cfg(test)]
+    pub(crate) fn set_request_base_for_test(&self, base: impl Into<String>) {
+        *self.api_base_override.write() = Some(base.into());
     }
 
     /// Whether this manager has a control plane to talk to at all.
@@ -796,7 +807,11 @@ impl PlatformAuthManager {
     /// returned, which keeps the error contract every caller already handles. A
     /// transient refresh failure keeps the session (a network blip must not log
     /// the user out) and surfaces the network error instead.
-    async fn with_token_retry<F, Fut>(&self, send: F) -> Result<reqwest::Response>
+    ///
+    /// Shared with the sibling clients that issue their own authenticated
+    /// requests (`skills::org_sync`, `platform_agents`): a `401` there must
+    /// renew and retry, never surface as "session expired" on the first miss.
+    pub(crate) async fn with_token_retry<F, Fut>(&self, send: F) -> Result<reqwest::Response>
     where
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<reqwest::Response>>,

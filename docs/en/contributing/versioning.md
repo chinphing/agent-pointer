@@ -109,3 +109,42 @@ Otherwise `v0.1.3` already exists and rc mode is refused — one baseline cannot
 ### How rc builds upgrade to stable
 
 Semver gives `0.1.3-rc07 < 0.1.3`, so a pre-release user is upgraded to the stable build by the updater automatically. No manual step.
+
+## The win7 / Chrome63 line
+
+The compatibility line is a **separate release line**: its tags are prefixed `win7-v`, it triggers `release-win7-chrome63.yml`, and its artifacts keep the `win7` marker. Version injection is the same mechanism as the `v*` line — only the prefix differs.
+
+| Role | Value |
+|------|-------|
+| Tag | `win7-v0.1.3-rc04` (rc number zero-padded the same way) |
+| Client installers | `Pointer-<flavor>-win7-0.1.3-rc04-x64-setup.exe` / `…-x64-offline-setup.exe` |
+| Server zip | `pointer-server-<flavor>-win7-0.1.3-rc04-<platform>.zip` |
+| Server deb | `pointer-server-<flavor>-win7-0.1.3-<arch>.deb` (baseline version, see below) |
+
+```bash
+# pre-release on the compatibility line: win7-v0.1.3-rc04
+./scripts/release-tag.sh --rc --win7
+
+# stable tag on that line: win7-v0.1.3 (still published as a pre-release on GitHub)
+./scripts/release-tag.sh --win7
+```
+
+`--win7` only swaps the prefix: rc counting, two-digit padding, the `v{base}` collision check, and the "previous rc already points at HEAD" check all reuse the same implementation. The two lines count **independently** — an existing `v0.1.3-rc07` does not affect the next `win7-v0.1.3-rc04`.
+
+How the version reaches the artifacts:
+
+1. The `resolve-version` job in `release-win7-chrome63.yml` strips the `win7-v` prefix (`win7-v0.1.3-rc04` → `0.1.3-rc04`).
+2. `workflow_call` does not share `env`, so the version is passed explicitly as the `package_version` input to both reusable workflows, which land it in `POINTER_PACKAGE_VERSION`.
+3. The client appends a temp `version`-only overlay to `tauri bundle --config` (this line does not go through `scripts/tauri-build.mjs`: the Tauri CLI rejects the Tier 3 target, so it compiles with `cargo build` and packages with `npx tauri bundle`).
+4. The server zip is named by `rename-release-assets.mjs` from `POINTER_PACKAGE_VERSION`.
+
+A broken injection chain turns the build red instead of silently falling back to the baseline:
+
+| Guard | Where |
+|-------|-------|
+| Version parsed back out of the installer name must equal `POINTER_PACKAGE_VERSION` | `Stage the release assets` in `win7-client-build.yml` |
+| The zip name must carry `POINTER_PACKAGE_VERSION` | `Stage the release assets` in `build-linux-server.yml` |
+
+Manual runs (`win7-client.yml` / `build-linux-server.yml` "Run workflow") pass no `package_version`, so the version falls back to the manifest baseline and artifact names stay exactly as before.
+
+**Known behavior**: the `.deb` version (including `Version` in `DEBIAN/control`) is read straight from `package.json` by `scripts/build-server-deb.mjs`, so the compatibility line ships `…-win7-0.1.3-<arch>.deb` without an rc number — the regular `release.yml` deb behaves the same way.

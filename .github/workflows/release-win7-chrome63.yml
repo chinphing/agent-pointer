@@ -36,6 +36,16 @@
 #   `action-gh-release` 的 `body` 是整段覆盖，同一份内容谁最后写都一样；反过来用
 #   `append_body: true` 让四个任务并发 PATCH，反而可能丢行。`release.yml` 的三个
 #   平台 job 也是这个思路（只是它把正文写死在各自 job 里）。
+#
+# 版本口径（和 `release.yml` 同一套）：
+#   源码清单固定基线（`VERSION` / `package.json` / `tauri.conf.json` 都是 0.1.3），
+#   产物版本由 tag 注入。`win7-v0.1.3-rc04` → `0.1.3-rc04`，去掉的是 `win7-v`
+#   整个前缀，所以两条线在同一个 Release 页面上版本号写法一致。
+#
+#   `workflow_call` 不共享 `env`，被调工作流也拿不到调用方的 `GITHUB_ENV`，所以
+#   这里先由一个 `resolve-version` 任务解析出 `version` 输出，再显式作为
+#   `package_version` 输入传给四个构建任务；被调工作流把它落到
+#   `POINTER_PACKAGE_VERSION`，空值时回落 package.json（手工触发照旧）。
 name: Release Win7 Chrome63
 
 on:
@@ -54,6 +64,50 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 版本解析只做一次，四个构建任务共用。`workflow_call` 的输入是显式的：
+  # 被调工作流看不到调用方的 `GITHUB_ENV`，所以版本必须作为输入传下去。
+  resolve-version:
+    name: resolve-version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      # 只为 `workflow_dispatch` 的回落分支读 package.json；tag 触发时用不到
+      # 工作树（版本来自 tag 名）。这条工作流目前只有 tag 触发器，保留回落是
+      # 为了和 `release.yml` 的口径一致，日后加手工触发也不会解析出空版本。
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 和 `release.yml` 的 `Resolve version from tag` 同一口径，只多剥掉
+      # `win7-` 前缀：`win7-v0.1.3-rc04` → `0.1.3-rc04`。
+      - name: Resolve version from tag
+        id: resolve
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            case "$REF_NAME" in
+              win7-v*)
+                VERSION="${REF_NAME#win7-v}"
+                ;;
+              *)
+                echo "::error::tag '$REF_NAME' does not start with 'win7-v'; refusing to guess a version"
+                exit 1
+                ;;
+            esac
+          else
+            VERSION="$(node -p "require('./package.json').version")"
+          fi
+          # 空版本会一路传成 `Pointer-community-win7--x64-setup.exe`，在构建任务里
+          # 变成一条难认的错误；在这里就拦下来。
+          if [ -z "$VERSION" ]; then
+            echo "::error::resolved an empty version from '${REF_NAME}'"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Build version: ${VERSION}"
+
   # 两个口味并行，各自跑一遍完整的 Win7 构建（步骤只有一份，在
   # win7-client-build.yml 里）。产物名：community 是 `pointer-win7-client` /
   # `pointer-win7-client-offline`，official 各加 `-official` 后缀。
@@ -62,38 +116,46 @@ jobs:
   # 权限以调用任务的 `jobs.<id>.permissions` 为上限，调用任务不给就是仓库默认值。
   win7-client-community:
     name: win7-client-community
+    needs: resolve-version
     permissions:
       contents: write
     uses: ./.github/workflows/win7-client-build.yml
     with:
       edition: community
       publish: true
+      package_version: ${{ needs.resolve-version.outputs.version }}
 
   win7-client-official:
     name: win7-client-official
+    needs: resolve-version
     permissions:
       contents: write
     uses: ./.github/workflows/win7-client-build.yml
     with:
       edition: official
       publish: true
+      package_version: ${{ needs.resolve-version.outputs.version }}
 
   # 服务端：同一个可复用工作流，按口味各调一次。产物名
   # `pointer-server-linux-community` / `pointer-server-linux-official`。
   server-community:
     name: server-community
+    needs: resolve-version
     permissions:
       contents: write
     uses: ./.github/workflows/build-linux-server.yml
     with:
       edition: community
       publish: true
+      package_version: ${{ needs.resolve-version.outputs.version }}
 
   server-official:
     name: server-official
+    needs: resolve-version
     permissions:
       contents: write
     uses: ./.github/workflows/build-linux-server.yml
     with:
       edition: official
       publish: true
+      package_version: ${{ needs.resolve-version.outputs.version }}

@@ -39,6 +39,11 @@ on:
         required: false
         type: boolean
         default: false
+      package_version:
+        description: '产物版本（发布时由 release-win7-chrome63.yml 从 tag 解析传入，如 0.1.3-rc04）；留空时用 tauri.conf.json 的基线版本'
+        required: false
+        type: string
+        default: ''
 
 # 这里刻意不声明 `permissions`：`workflow_call` 的令牌权限由调用方决定，被调
 # 工作流声明什么都只能更低。发布要 `contents: write`，那是
@@ -57,6 +62,11 @@ jobs:
       # rust-toolchain.toml pins `channel = "stable"`, which would override the
       # nightly install and make cargo reject `-Z build-std`.
       RUSTUP_TOOLCHAIN: nightly
+      # 产物版本：和 `release.yml` 同一口径——源码清单固定基线，产物版本由 tag
+      # 注入。调用方（release-win7-chrome63.yml）把从 tag 解析出的版本作为
+      # `package_version` 传进来；手工触发时为空，回落 tauri.conf.json 的基线。
+      # 落到安装包上的路径见下面 `Prepare the version overlay` 一步。
+      POINTER_PACKAGE_VERSION: ${{ inputs.package_version }}
       # 口味 = 编译期注入的控制面。official 走 `managed`：`crates/pointer-core/build.rs`
       # 在 managed 下要求 POINTER_API_BASE 非空（缺了直接 panic），前端 vite 也读
       # 同一个变量把地址内联进产物。community 保持空字符串，等价于未绑定，
@@ -82,6 +92,36 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v4
+
+      # 版本口径和 `release.yml` 一致：源码清单固定基线，产物版本由 tag 注入。
+      #
+      # 这条线不经过 `scripts/tauri-build.mjs`（Tauri CLI 拒绝 Tier 3 target，编译
+      # 走 `cargo build`、打包走 `npx tauri bundle`），所以版本得自己注入：写一份
+      # 只含 `version` 的 overlay，两个打包步骤都用 `--config` 追加。`--config`
+      # 后写的覆盖先写的，所以它排在最后。
+      #
+      # `package_version` 为空（手工触发）时用 tauri.conf.json 的基线版本，产物名
+      # 和以前完全一样。注入到底有没有生效，由 `Stage the release assets` 里
+      # 「安装包反推版本 == POINTER_PACKAGE_VERSION」那条断言兜底。
+      - name: Prepare the version overlay
+        env:
+          PACKAGE_VERSION: ${{ inputs.package_version }}
+        run: |
+          set -euo pipefail
+          version="$PACKAGE_VERSION"
+          if [ -z "$version" ]; then
+            version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+            echo "no package_version input; packaging the baseline version ${version}"
+          fi
+          # 与 scripts/tauri-build.mjs 同一个 semver 形状：预发布 / build 元数据合法。
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+            echo "::error::package_version is not a semver version: '$version'"
+            exit 1
+          fi
+          overlay="$RUNNER_TEMP/pointer-build-version.json"
+          printf '{"version":"%s"}\n' "$version" > "$overlay"
+          cat "$overlay"
+          echo "POINTER_VERSION_OVERLAY=$overlay" >> "$GITHUB_ENV"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -430,7 +470,8 @@ jobs:
           cp "target/$WIN7_TARGET/release/pointer-app.exe" target/release/pointer-app.exe
           npx tauri bundle --bundles nsis --no-binary-patching \
             --config src-tauri/tauri.personal.conf.json \
-            --config src-tauri/tauri.win7-fixed.conf.json
+            --config src-tauri/tauri.win7-fixed.conf.json \
+            --config "$POINTER_VERSION_OVERLAY"
           # Bundling must not have touched the binary; assert instead of assuming.
           python scripts/patch-win7-imports.py --check target/release/pointer-app.exe
           # Stage the installer: the online package below writes the same
@@ -483,7 +524,8 @@ jobs:
           mkdir -p target/release
           cp "target/$WIN7_TARGET/release/pointer-app.exe" target/release/pointer-app.exe
           npx tauri bundle --bundles nsis --no-binary-patching \
-            --config src-tauri/tauri.personal.conf.json
+            --config src-tauri/tauri.personal.conf.json \
+            --config "$POINTER_VERSION_OVERLAY"
           # Bundling must not have touched the binary; assert instead of assuming.
           python scripts/patch-win7-imports.py --check target/release/pointer-app.exe
 
@@ -553,6 +595,14 @@ jobs:
             ver="${ver%_x64-setup.exe}"
             if [ -z "$ver" ] || [ "$ver" = "$base" ]; then
               echo "::error::unexpected installer name '$base' (expected Pointer_<version>_x64-setup.exe)"
+              return 1
+            fi
+            # 版本注入链的防线。安装包里的版本是 tauri bundle 的 config 给的：
+            # tag → resolve-version → package_version 输入 → POINTER_PACKAGE_VERSION
+            # → --config overlay → 文件名。任何一环断掉，tauri 都会安静地退回清单
+            # 里的基线版本（0.1.3），名字看着依然正常，只有这里比一下才会红。
+            if [ -n "${POINTER_PACKAGE_VERSION:-}" ] && [ "$ver" != "$POINTER_PACKAGE_VERSION" ]; then
+              echo "::error::installer version '$ver' does not match the release version '$POINTER_PACKAGE_VERSION' (broken tag → package_version → --config chain)"
               return 1
             fi
             cp "$src" "release-assets/Pointer-${flavour}-win7-${ver}-x64${tail}"

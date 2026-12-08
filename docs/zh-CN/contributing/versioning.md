@@ -109,3 +109,42 @@ push 之后 `Release` workflow 才按 tag 构建。
 ### rc 与正式版的升级关系
 
 semver 里 `0.1.3-rc07 < 0.1.3` 成立，所以内测用户装正式版时会被更新器当作升级，自动收到，不需要手动干预。
+
+## win7 / Chrome63 兼容线
+
+兼容线是**独立的一条发布线**：tag 前缀 `win7-v`，触发 `release-win7-chrome63.yml`，产物名里保留 `win7` 标记。版本注入和 `v*` 线是同一套，只有前缀不同。
+
+| 角色 | 值 |
+|------|-----|
+| tag | `win7-v0.1.3-rc04`（rc 号同样两位零填充） |
+| 客户端安装包 | `Pointer-<口味>-win7-0.1.3-rc04-x64-setup.exe` / `…-x64-offline-setup.exe` |
+| 服务端 zip | `pointer-server-<口味>-win7-0.1.3-rc04-<platform>.zip` |
+| 服务端 deb | `pointer-server-<口味>-win7-0.1.3-<arch>.deb`（版本仍是基线，见下） |
+
+```bash
+# 兼容线内测：win7-v0.1.3-rc04
+./scripts/release-tag.sh --rc --win7
+
+# 兼容线正式 tag：win7-v0.1.3（这条线在 GitHub 上仍按预发布发布）
+./scripts/release-tag.sh --win7
+```
+
+`--win7` 只是换前缀：rc 计数、两位零填充、`v{base}` 撞号、上一个 rc 已指向 HEAD 这些检查全部复用同一套实现。两条线的计数**互不干扰**——`v0.1.3-rc07` 存在不影响 `win7-v0.1.3-rc04` 的下一号。
+
+版本怎么传到产物里：
+
+1. `release-win7-chrome63.yml` 的 `resolve-version` 任务把 tag 去掉 `win7-v` 前缀（`win7-v0.1.3-rc04` → `0.1.3-rc04`）；
+2. 因为 `workflow_call` 不共享 `env`，版本作为 `package_version` 输入显式传给两个可复用工作流，落到 `POINTER_PACKAGE_VERSION`；
+3. 客户端在 `tauri bundle --config` 上追加一份只含 `version` 的临时 overlay（这条线不走 `scripts/tauri-build.mjs`：Tauri CLI 拒绝 Tier 3 target，编译是 `cargo build`、打包是 `npx tauri bundle`）；
+4. 服务端 zip 由 `rename-release-assets.mjs` 用 `POINTER_PACKAGE_VERSION` 命名。
+
+注入链断掉会直接红，不会安静地退回基线版本：
+
+| 防线 | 位置 |
+|------|------|
+| 安装包名反推出的版本必须等于 `POINTER_PACKAGE_VERSION` | `win7-client-build.yml` 的 `Stage the release assets` |
+| zip 名字必须带 `POINTER_PACKAGE_VERSION` | `build-linux-server.yml` 的 `Stage the release assets` |
+
+手工触发（`win7-client.yml` / `build-linux-server.yml` 的 Run workflow）不传 `package_version`，版本回落到清单里的基线，产物名和以前完全一样。
+
+**已知口径**：`.deb` 的版本（含 `DEBIAN/control` 的 `Version`）由 `scripts/build-server-deb.mjs` 直接读 `package.json`，所以兼容线的 deb 名是 `…-win7-0.1.3-<arch>.deb`，不带 rc 号——正式版 `release.yml` 的 deb 也是这个行为。

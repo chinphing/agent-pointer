@@ -876,66 +876,34 @@ pub fn env_for_conversation_peek(conversation_id: &str) -> Option<Arc<dyn Enviro
 /// 与 `env_for_conversation_peek` 配套：面板轮询不再刷新活跃时间，改由接管页
 /// 显式 pin，关掉接管页再 unpin。
 ///
-/// 值是**最后一次活动**的时间戳（不是布尔）：浏览器直接关标签页 / 断网 / 合盖时
-/// 前端发不出 `active=false`，只靠 unpin 会让容器永远不回收。带上 TTL 之后，
-/// 没有活动（桌面 WS 的 Pong 每 20s 刷一次，见 `pin_touch`）的 pin 自己失效。
-fn pinned_set() -> &'static Mutex<HashMap<String, Instant>> {
-    static PINNED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-    PINNED.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// pin 的有效期。默认 120 秒，见 `pointer-server.toml` 的
-/// `[server] desktop_pin_ttl_secs`。
-fn pin_ttl() -> Duration {
-    Duration::from_secs(crate::server_config::desktop_tuning().pin_ttl_secs)
+/// pin **没有时间上限**：只有显式的 unpin 会解除它。浏览器异常退出（关标签页 /
+/// 断网 / 合盖）那一次由桌面 WS 的断开路径补上（见 `server/src/sandbox_desktop.rs`），
+/// 容器本身仍按原有规则回收（空闲 1 小时 + 无活跃回合 + 无活跃终端）。
+fn pinned_set() -> &'static Mutex<std::collections::HashSet<String>> {
+    static PINNED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    PINNED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
 /// 接管页打开/关闭时调用。pin 住的会话不参与空闲淘汰。
-///
-/// `true` 记录当前时间（开始计时）；`false` 立即清除。
 pub fn set_pinned(conversation_id: &str, pinned: bool) {
-    if let Ok(mut map) = pinned_set().lock() {
+    if let Ok(mut set) = pinned_set().lock() {
         if pinned {
-            map.insert(conversation_id.to_string(), Instant::now());
+            set.insert(conversation_id.to_string());
         } else {
-            map.remove(conversation_id);
+            set.remove(conversation_id);
         }
     }
 }
 
-/// 续期：桌面 WS 每收到一帧（含保活 `Pong`）调一次，pin 就一直是新鲜的。
-///
-/// 不存在时**顺手补上**：帧能到就说明浏览器那头还开着接管页，比前端的
-/// `active=true` 更可信（那个请求可能早就丢了）。
-pub fn pin_touch(conversation_id: &str) {
-    if let Ok(mut map) = pinned_set().lock() {
-        map.insert(conversation_id.to_string(), Instant::now());
-    }
-}
-
-/// 这个会话是否仍被接管页 pin 住（且在 TTL 内）。
+/// 这个会话是否被接管页 pin 住。
 ///
 /// `set_pinned` 的读侧：服务端的桌面 WS 代理用它做「断开就清 pin」的断言，
 /// 其它地方（空闲淘汰、容器清扫）都走这里。
 pub fn is_pinned(conversation_id: &str) -> bool {
-    is_pinned_at(conversation_id, Instant::now(), pin_ttl())
-}
-
-/// [`is_pinned`] 的显式时钟版本（测试要能把「现在」推到 TTL 之后）。
-///
-/// 过期的条目顺手摘掉：TTL 之外没有人会再查它，留着只会让 map 长草。
-fn is_pinned_at(conversation_id: &str, now: Instant, ttl: Duration) -> bool {
-    let Ok(mut map) = pinned_set().lock() else {
-        return false;
-    };
-    match map.get(conversation_id).copied() {
-        Some(touched) if now.saturating_duration_since(touched) <= ttl => true,
-        Some(_) => {
-            map.remove(conversation_id);
-            false
-        }
-        None => false,
-    }
+    pinned_set()
+        .lock()
+        .map(|set| set.contains(conversation_id))
+        .unwrap_or(false)
 }
 
 /// 工具分派点用：按会话**缓存**重放环境绑定。
@@ -3042,45 +3010,20 @@ mod tests {
         assert!(!map.contains_key(id), "unpin 后应恢复正常淘汰");
     }
 
-    /// pin 带 TTL：没有活动就一直有效，超过 TTL 自动失效（浏览器异常退出也能回收）。
+    /// pin 是永久的：没有显式 unpin 就一直有效（不再有时间上限）。
     #[test]
-    fn pin_expires_after_ttl_without_activity() {
-        let id = "conv-pin-ttl";
-        let ttl = std::time::Duration::from_secs(120);
-        let now = Instant::now();
-
+    fn pin_stays_until_explicit_unpin() {
+        let id = "conv-pin-permanent";
         set_pinned(id, true);
-        assert!(is_pinned_at(id, now, ttl), "刚 pin 上应该有效");
-        // TTL 边界之内仍然有效（帧每 20s 回来一次，真实场景一直落在这里）
-        assert!(is_pinned_at(id, now + ttl - std::time::Duration::from_secs(1), ttl));
-        // 超过 TTL：失效
-        assert!(!is_pinned_at(id, now + ttl + std::time::Duration::from_secs(1), ttl));
-        // 失效时顺手摘掉，不是靠下次查询再判
-        assert!(!is_pinned_at(id, now, ttl), "过期条目应被清掉");
+        assert!(is_pinned(id), "pin 上就该一直有效");
+        // 反复查询不会把它消耗掉
+        assert!(is_pinned(id));
+        assert!(is_pinned(id));
         set_pinned(id, false);
+        assert!(!is_pinned(id));
     }
 
-    /// `pin_touch` 续期：TTL 之外只要还有帧进来（Pong），pin 就重新变新鲜。
-    #[test]
-    fn pin_touch_renews_expired_pin() {
-        let id = "conv-pin-touch";
-        let ttl = std::time::Duration::from_secs(120);
-        let now = Instant::now();
-
-        set_pinned(id, true);
-        assert!(!is_pinned_at(id, now + ttl + std::time::Duration::from_secs(5), ttl));
-
-        // 续期之后从「现在」重新计时
-        pin_touch(id);
-        assert!(is_pinned_at(id, Instant::now(), ttl), "pin_touch 后应重新有效");
-        assert!(
-            is_pinned_at(id, Instant::now() + ttl - std::time::Duration::from_secs(1), ttl),
-            "续期后要重新给满一个 TTL"
-        );
-        set_pinned(id, false);
-    }
-
-    /// `set_pinned(false)` 立即失效，不等 TTL。
+    /// `set_pinned(false)` 立即失效。
     #[test]
     fn unpin_is_immediate() {
         let id = "conv-pin-immediate";
@@ -3088,18 +3031,6 @@ mod tests {
         assert!(is_pinned(id));
         set_pinned(id, false);
         assert!(!is_pinned(id), "unpin 必须立即生效");
-    }
-
-    /// 默认 TTL 来自配置（默认 120 秒），没配就是 120。
-    #[test]
-    fn pin_ttl_defaults_to_two_minutes() {
-        assert_eq!(
-            pin_ttl(),
-            std::time::Duration::from_secs(
-                crate::server_config::DEFAULT_DESKTOP_PIN_TTL_SECS
-            )
-        );
-        assert_eq!(pin_ttl(), std::time::Duration::from_secs(120));
     }
 
     // --- 空闲清扫：三条保留规则 + 枚举遗留容器 ---

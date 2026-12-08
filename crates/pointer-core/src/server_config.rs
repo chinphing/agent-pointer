@@ -155,9 +155,6 @@ struct ServerSection {
     /// （要关就关保活，别把判死设成 0）。
     #[serde(default)]
     desktop_ws_idle_close_secs: Option<u64>,
-    /// 接管页 pin 的 TTL（秒）。默认 120；0 / 缺省都落回默认值。
-    #[serde(default)]
-    desktop_pin_ttl_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -365,12 +362,9 @@ pub const DEFAULT_DESKTOP_WS_KEEPALIVE_SECS: u64 = 20;
 /// 桌面 WebSocket 空闲判死默认值（秒）：这么久没收到任何帧就关闭。
 pub const DEFAULT_DESKTOP_WS_IDLE_CLOSE_SECS: u64 = 60;
 
-/// 接管页 pin 的 TTL 默认值（秒）。
-pub const DEFAULT_DESKTOP_PIN_TTL_SECS: u64 = 120;
-
-/// `[server]` 段的桌面通道参数：WS 保活 / 空闲判死 / pin TTL。
+/// `[server]` 段的桌面通道参数：WS 保活 / 空闲判死。
 ///
-/// 三项都是「长连接活不活」的时间常量，与 [`RuntimeTuning`] 同一个来源
+/// 两项都是「长连接活不活」的时间常量，与 [`RuntimeTuning`] 同一个来源
 /// （只认配置文件，无环境变量），所以放在同一处解析。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DesktopTuning {
@@ -378,8 +372,6 @@ pub struct DesktopTuning {
     pub ws_keepalive_secs: u64,
     /// 多少秒收不到任何帧就判定对端已消失并关闭连接。
     pub ws_idle_close_secs: u64,
-    /// 接管页 pin 多久没有活动就自动失效（容器回到正常回收轨道）。
-    pub pin_ttl_secs: u64,
 }
 
 impl Default for DesktopTuning {
@@ -387,7 +379,6 @@ impl Default for DesktopTuning {
         Self {
             ws_keepalive_secs: DEFAULT_DESKTOP_WS_KEEPALIVE_SECS,
             ws_idle_close_secs: DEFAULT_DESKTOP_WS_IDLE_CLOSE_SECS,
-            pin_ttl_secs: DEFAULT_DESKTOP_PIN_TTL_SECS,
         }
     }
 }
@@ -396,7 +387,7 @@ impl DesktopTuning {
     /// 从 `[server]` 段取值。
     ///
     /// `desktop_ws_keepalive_secs = 0` 是**有效值**（关闭保活），所以只有它不做 0 回落；
-    /// 另外两项的 0 是写错（0 秒判死 = 连上就断），落回默认值。
+    /// 空闲判死的 0 是写错（0 秒判死 = 连上就断），落回默认值。
     fn from_server_section(server: &ServerSection) -> Self {
         let defaults = Self::default();
         let pick = |value: Option<u64>, fallback: u64| {
@@ -410,7 +401,6 @@ impl DesktopTuning {
                 server.desktop_ws_idle_close_secs,
                 defaults.ws_idle_close_secs,
             ),
-            pin_ttl_secs: pick(server.desktop_pin_ttl_secs, defaults.pin_ttl_secs),
         }
     }
 }
@@ -439,7 +429,7 @@ pub fn runtime_tuning() -> RuntimeTuning {
     *RUNTIME_TUNING.get_or_init(RuntimeTuning::default)
 }
 
-/// 桌面通道参数（WS 保活 / 空闲判死 / pin TTL）。
+/// 桌面通道参数（WS 保活 / 空闲判死）。
 ///
 /// 与 [`runtime_tuning`] 同一套惰性读取：进程内只算一次；文件缺失 / 语法错误都落回
 /// 默认值。正常启动时 `runtime_tuning()` 已经读过一次配置文件，这里直接命中缓存。
@@ -2034,14 +2024,13 @@ request_timeout_secs = 0
         DesktopTuning::from_server_section(&parsed.server)
     }
 
-    /// 三个桌面通道键的默认值：20 / 60 / 120。
+    /// 两个桌面通道键的默认值：20 / 60。
     #[test]
-    fn desktop_tuning_defaults_to_20_60_120() {
+    fn desktop_tuning_defaults_to_20_60() {
         let tuning = desktop_tuning_from_toml("[deployment]\nmode = \"standalone\"\n");
         assert_eq!(tuning, DesktopTuning::default());
         assert_eq!(tuning.ws_keepalive_secs, 20);
         assert_eq!(tuning.ws_idle_close_secs, 60);
-        assert_eq!(tuning.pin_ttl_secs, 120);
     }
 
     #[test]
@@ -2051,16 +2040,14 @@ request_timeout_secs = 0
 [server]
 desktop_ws_keepalive_secs = 15
 desktop_ws_idle_close_secs = 45
-desktop_pin_ttl_secs = 300
 "#,
         );
         assert_eq!(tuning.ws_keepalive_secs, 15);
         assert_eq!(tuning.ws_idle_close_secs, 45);
-        assert_eq!(tuning.pin_ttl_secs, 300);
     }
 
     /// `desktop_ws_keepalive_secs = 0` 是**有效值**（关闭保活），不能回落默认；
-    /// 另外两项的 0 是写错（0 秒判死 = 连上就断），必须回落默认值。
+    /// 空闲判死的 0 是写错（0 秒判死 = 连上就断），必须回落默认值。
     #[test]
     fn desktop_tuning_zero_disables_keepalive_only() {
         let tuning = desktop_tuning_from_toml(
@@ -2068,12 +2055,10 @@ desktop_pin_ttl_secs = 300
 [server]
 desktop_ws_keepalive_secs = 0
 desktop_ws_idle_close_secs = 0
-desktop_pin_ttl_secs = 0
 "#,
         );
         assert_eq!(tuning.ws_keepalive_secs, 0, "0 = 关闭保活，是有效配置");
         assert_eq!(tuning.ws_idle_close_secs, 60, "0 判死无意义，回落默认");
-        assert_eq!(tuning.pin_ttl_secs, 120, "0 TTL 会让 pin 立刻失效，回落默认");
     }
 }
 

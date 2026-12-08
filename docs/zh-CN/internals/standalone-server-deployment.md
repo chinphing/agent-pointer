@@ -294,7 +294,7 @@ app_data_dir = "/var/lib/pointer-server"
 # 普通请求超时（秒）。默认 30。SSE（/api/chat/:id/stream、/api/runs/:id/events）、
 # WebSocket（/api/sandbox/desktop/ws）与文件下载/流式媒体端点不受此限。
 # request_timeout_secs = 30
-# ---- 网页接管桌面（/api/sandbox/desktop/ws）的保活与回收 ----------------------
+# ---- 网页接管桌面（/api/sandbox/desktop/ws）的保活与判死 ----------------------
 # 桌面 WS 保活间隔（秒）。默认 20。用户不动鼠标时双向都是零字节，反代的
 # proxy_read_timeout / 云 LB 会把连接当死连接回收，前端就显示「连接已断开」。
 # 每 N 秒发一次 Ping，浏览器自动回 Pong——那一个 Pong 就是「连接还活着」的凭证。
@@ -304,10 +304,6 @@ app_data_dir = "/var/lib/pointer-server"
 # 判据是「收不到 Pong」而不是「发送失败」：断网 / 合盖时本地 send 照样成功。
 # 0 / 缺省都落回默认值（要关就关保活）。
 # desktop_ws_idle_close_secs = 60
-# 接管页 pin 的 TTL（秒）。默认 120。浏览器直接关标签页 / 断网时前端发不出
-# `active=false`，没有 TTL 的话容器会永远停在「接管页开着」这条保留规则上。
-# 桌面 WS 每收到一帧（Pong 每 20s 一次）都会续期，所以正常使用不会误回收。
-# desktop_pin_ttl_secs = 120
 # Web 品牌文案（可选；详见 docs/ui/web-branding-welcome-elapsed.md）
 # page_title = "Acme · AI 助手"
 # composer_placeholder = "有什么可以帮你？"

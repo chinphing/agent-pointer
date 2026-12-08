@@ -424,8 +424,6 @@ async fn pump_frames(
                 let Some(inbound) = inbound else { break };
                 let Ok(message) = inbound else { break };
                 last_rx = tokio::time::Instant::now();
-                // 有帧进来就说明接管页还在：给 pin 续期（Pong 每 20s 回来一次就够）
-                pointer_core::env::session_env::pin_touch(&conversation_id);
                 let closing = matches!(message, Message::Close(_));
                 if let Some(frame) = to_upstream(message) {
                     if upstream.send(frame).await.is_err() {
@@ -478,7 +476,7 @@ async fn pump_frames(
     }
     let _ = upstream.close(None).await;
     // 断开即 unpin：浏览器关标签页 / 断网 / 合盖时前端发不出 `active=false`，
-    // 只靠 TTL 兜底要等 120 秒；这里能立刻把容器放回正常回收轨道。
+    // 这里补上那一次，容器立刻回到正常回收轨道（回收仍按原有规则，不引入新时机）。
     pointer_core::env::session_env::set_pinned(&conversation_id, false);
 }
 
@@ -797,7 +795,7 @@ mod tests {
         );
         assert!(
             pointer_core::env::session_env::is_pinned(conv),
-            "Pong 会把 pin 续期，pin 应该还在"
+            "pin 只有显式 unpin 才解除，回 Pong 的连接期间应一直有效"
         );
 
         // 连接仍可用：还能正常转发

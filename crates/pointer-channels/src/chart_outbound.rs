@@ -638,7 +638,31 @@ fn im_chart_png_path(prepared_json: &str, font_identity: &str) -> Result<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pointer_core::env::{EnvironmentGuard, SessionEnv};
     use pointer_core::media::outbound_reply::split_reply_media;
+
+    /// 绑一个覆盖图表输出目录的会话环境，供 `split_reply_media` 解析 `MEDIA:` 行。
+    ///
+    /// 图表 PNG 落在 `app_data_dir()` 下（宿主资源，不属于任何用户卷），而
+    /// `media::resolve::accept_host_media_path` 对**绝对宿主路径**要求显式绑定的
+    /// 会话环境——未绑定时直接拒绝，`split_reply_media` 就会把 `MEDIA:` 行留在可见
+    /// 文本里。用例自己注入会话，而不是指望进程里恰好有绑定：
+    ///
+    /// - `data` 指向 app data（图表输出在这棵树里，`to_agent` 恒等映射）；
+    /// - `home` / `workspace` 用临时目录，不往真实 home 写任何东西。
+    fn bind_chart_session() -> (EnvironmentGuard, tempfile::TempDir, tempfile::TempDir) {
+        let app_data = app_data_dir().expect("app data dir");
+        let home = tempfile::tempdir().expect("temp home");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let session = SessionEnv::open_roots(
+            "pointer-channels-chart-outbound-test",
+            home.path(),
+            &app_data,
+            workspace.path(),
+        )
+        .expect("chart outbound test session");
+        (EnvironmentGuard::enter(session), home, workspace)
+    }
 
     #[test]
     fn leaves_plain_markdown_alone() {
@@ -652,6 +676,7 @@ mod tests {
             eprintln!("skip materialize test: no system CJK font");
             return;
         }
+        let (_session, _home, _workspace) = bind_chart_session();
         let src = r#"Compare:
 
 ```chartjs
@@ -685,6 +710,7 @@ Done."#;
             eprintln!("skip chinese label test: no system CJK font");
             return;
         }
+        let (_session, _home, _workspace) = bind_chart_session();
         let src = r##"
 ```chartjs
 {"type":"bar","data":{"labels":["甲","乙"],"datasets":[{"label":"人数","data":[3,5]}]},"options":{"plugins":{"title":{"display":true,"text":"测试"}}}}
@@ -711,6 +737,7 @@ Done."#;
             eprintln!("skip chart alias test: no system CJK font");
             return;
         }
+        let (_session, _home, _workspace) = bind_chart_session();
         let src = "```chart\n{\"type\":\"pie\",\"data\":{\"labels\":[\"x\"],\"datasets\":[{\"data\":[1]}]}}\n```";
         let out = materialize_chartjs_fences_for_im(src);
         assert!(out.contains("MEDIA:"), "{out}");

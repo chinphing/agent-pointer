@@ -135,8 +135,10 @@ pub fn router(state: Shared) -> Router<Shared> {
         )
         .route(
             "/api/admin/resources",
+            // `login_only` 只挂一次：以前是 `get(..).login_only()` +
+            // `.post(..).login_only()`，两个 layer 都包住了整条 MethodRouter，
+            // 于是 GET 会鉴权两遍（日志里 queries 翻倍、auth 也翻倍）。
             get(resources::list_resources)
-                .login_only(&state)
                 .post(resources::create_resource)
                 .login_only(&state),
         )

@@ -524,7 +524,6 @@ mod tests {
     use crate::db::AdminStore;
     use crate::schema::DEFAULT_TENANT;
     use axum::http::HeaderValue;
-    use std::sync::Arc;
 
     async fn state_with_user() -> (Shared, String) {
         state_with_user_in(std::path::PathBuf::from("admin/data")).await
@@ -536,13 +535,13 @@ mod tests {
             .await
             .expect("user")
             .id;
-        let shared = Arc::new(crate::state::AppState {
+        let shared = crate::state::AppState::new(
             store,
-            config: AdminConfig {
+            AdminConfig {
                 data_dir,
                 ..Default::default()
             },
-        });
+        );
         (shared, uid)
     }
 

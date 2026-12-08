@@ -4,10 +4,10 @@
 //! 清单写在代码里，库里只存「角色 → 权限」的授权关系，加权限不用迁移。
 
 use anyhow::{anyhow, Result};
-use sqlx::{Any, Row};
+use sqlx::{Any, AnyConnection, Row};
 use std::collections::HashSet;
 
-use crate::db::{now_ts, random_id, AdminStore};
+use crate::db::{now_ts, random_id, rewrite_placeholders, AdminStore, Backend};
 
 pub const ALL_PERMISSIONS: &[&str] = &[
     "user:read",
@@ -175,16 +175,34 @@ pub async fn find_role_id(
 }
 
 pub async fn role_keys_for_user(store: &AdminStore, user_id: &str) -> Result<Vec<String>> {
-    let sql = store.sql(
+    let backend = store.backend();
+    let user_id = user_id.to_string();
+    store
+        .with_conn(move |conn| {
+            Box::pin(async move { role_keys_for_user_conn(backend, conn, &user_id).await })
+        })
+        .await
+}
+
+/// [`role_keys_for_user`] 的显式连接版本：鉴权链上复用同一条连接。
+pub async fn role_keys_for_user_conn(
+    backend: Backend,
+    conn: &mut AnyConnection,
+    user_id: &str,
+) -> Result<Vec<String>> {
+    let sql = rewrite_placeholders(
         "SELECT r.role_key FROM user_roles ur
          JOIN roles r ON r.id = ur.role_id
          WHERE ur.user_id = ?
          ORDER BY r.role_key",
+        backend,
     );
-    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
-        .bind(user_id)
-        .fetch_all(store.pool())
-        .await?;
+    let rows = crate::trace::timed_sql(
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(user_id)
+            .fetch_all(&mut *conn),
+    )
+    .await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         out.push(row.try_get::<String, _>(0)?);
@@ -229,28 +247,85 @@ pub async fn replace_role_permissions(
     Ok(())
 }
 
-pub async fn permissions_for_user(
-    store: &AdminStore,
+/// 用户的有效权限集 + 角色（一次取两样）。
+///
+/// 以前 `current_auth` 先调 [`permissions_for_user`]（内部已经查过一遍角色），
+/// 再调一次 [`role_keys_for_user`]——同一个 JOIN 白跑两遍。这里合成一次。
+pub struct UserAuthz {
+    pub roles: Vec<String>,
+    pub permissions: HashSet<String>,
+}
+
+/// [`UserAuthz`] 的显式连接版本：roles / perms 两段分别计时，
+/// 日志里能看出哪一段贵。
+pub async fn authz_for_user_conn(
+    backend: Backend,
+    conn: &mut AnyConnection,
+    user_id: &str,
+) -> Result<UserAuthz> {
+    let roles =
+        crate::trace::timed("roles", role_keys_for_user_conn(backend, &mut *conn, user_id)).await?;
+    let permissions = if roles.iter().any(|k| k == SUPER_ADMIN) {
+        all_permissions().into_iter().collect()
+    } else {
+        crate::trace::timed(
+            "perms",
+            permissions_rows_for_user_conn(backend, &mut *conn, user_id),
+        )
+        .await?
+    };
+    Ok(UserAuthz { roles, permissions })
+}
+
+async fn permissions_rows_for_user_conn(
+    backend: Backend,
+    conn: &mut AnyConnection,
     user_id: &str,
 ) -> Result<HashSet<String>> {
-    let keys = role_keys_for_user(store, user_id).await?;
-    if keys.iter().any(|k| k == SUPER_ADMIN) {
-        return Ok(all_permissions().into_iter().collect());
-    }
-    let sql = store.sql(
+    let sql = rewrite_placeholders(
         "SELECT DISTINCT rp.permission FROM user_roles ur
          JOIN role_permissions rp ON rp.role_id = ur.role_id
          WHERE ur.user_id = ?",
+        backend,
     );
-    let rows = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
-        .bind(user_id)
-        .fetch_all(store.pool())
-        .await?;
+    let rows = crate::trace::timed_sql(
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(user_id)
+            .fetch_all(&mut *conn),
+    )
+    .await?;
     let mut out = HashSet::with_capacity(rows.len());
     for row in rows {
         out.insert(row.try_get::<String, _>(0)?);
     }
     Ok(out)
+}
+
+pub async fn permissions_for_user(
+    store: &AdminStore,
+    user_id: &str,
+) -> Result<HashSet<String>> {
+    let backend = store.backend();
+    let user_id = user_id.to_string();
+    store
+        .with_conn(move |conn| {
+            Box::pin(async move {
+                let authz = authz_for_user_conn(backend, conn, &user_id).await?;
+                Ok(authz.permissions)
+            })
+        })
+        .await
+}
+
+/// 一次取角色 + 权限（登录时要同时返回两者，避免查两遍角色表）。
+pub async fn authz_for_user(store: &AdminStore, user_id: &str) -> Result<UserAuthz> {
+    let backend = store.backend();
+    let user_id = user_id.to_string();
+    store
+        .with_conn(move |conn| {
+            Box::pin(async move { authz_for_user_conn(backend, conn, &user_id).await })
+        })
+        .await
 }
 
 pub async fn has_permission(

@@ -38,6 +38,16 @@ pub struct AdminConfig {
     pub blocking_threads: usize,
     /// 普通请求超时（秒，`POINTER_ADMIN_REQUEST_TIMEOUT_SECS`）。默认 30。
     pub request_timeout_secs: u64,
+    /// 慢请求阈值（毫秒，`POINTER_ADMIN_SLOW_REQUEST_MS`）。超过就走 INFO。
+    pub slow_request_ms: u64,
+    /// 鉴权结果进程内缓存的有效期（秒，`POINTER_ADMIN_AUTH_CACHE_SECS`）。
+    /// 默认 30；`0` 表示关闭缓存（每次请求都回库）。
+    pub auth_cache_secs: u64,
+    /// 取连接前是否 ping（`POINTER_ADMIN_POOL_TEST_BEFORE_ACQUIRE`）。
+    ///
+    /// 默认**关**：保活任务 + `wait_timeout` 已经兜住死连接，每次 acquire
+    /// 多一个网络往返对远程库是纯亏损（单次 250ms 级别）。
+    pub pool_test_before_acquire: bool,
 }
 
 impl Default for AdminConfig {
@@ -61,6 +71,9 @@ impl Default for AdminConfig {
             workers: pointer_contract::runtime::DEFAULT_WORKERS,
             blocking_threads: pointer_contract::runtime::DEFAULT_BLOCKING_THREADS,
             request_timeout_secs: pointer_contract::runtime::DEFAULT_REQUEST_TIMEOUT_SECS,
+            slow_request_ms: crate::trace::DEFAULT_SLOW_REQUEST_MS,
+            auth_cache_secs: 30,
+            pool_test_before_acquire: false,
         }
     }
 }
@@ -90,6 +103,14 @@ fn env_i64(key: &str) -> Option<i64> {
 
 fn env_bool(key: &str) -> Option<bool> {
     env_str(key).map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+}
+
+/// 读布尔环境变量，缺省取 `default`。判定规则与 [`AdminConfig::from_env`] 一致。
+///
+/// 给 `db` 这类不持有 [`AdminConfig`] 的模块用（`AdminStore::connect` 先于
+/// 配置装配被调用）。
+pub fn env_flag(key: &str, default: bool) -> bool {
+    env_bool(key).unwrap_or(default)
 }
 
 impl AdminConfig {
@@ -153,6 +174,16 @@ impl AdminConfig {
         }
         if let Some(v) = env_i64("POINTER_ADMIN_REQUEST_TIMEOUT_SECS").filter(|n| *n > 0) {
             cfg.request_timeout_secs = v as u64;
+        }
+        if let Some(v) = env_i64("POINTER_ADMIN_SLOW_REQUEST_MS").filter(|n| *n > 0) {
+            cfg.slow_request_ms = v as u64;
+        }
+        // 0 是合法值（关闭缓存），不能用 `filter(|n| *n > 0)` 挡掉。
+        if let Some(v) = env_i64("POINTER_ADMIN_AUTH_CACHE_SECS").filter(|n| *n >= 0) {
+            cfg.auth_cache_secs = v as u64;
+        }
+        if let Some(v) = env_bool("POINTER_ADMIN_POOL_TEST_BEFORE_ACQUIRE") {
+            cfg.pool_test_before_acquire = v;
         }
         cfg
     }

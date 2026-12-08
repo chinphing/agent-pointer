@@ -5,10 +5,10 @@
 
 use anyhow::{anyhow, Result};
 use sqlx::any::AnyRow;
-use sqlx::{Any, Row};
+use sqlx::{Any, AnyConnection, Row};
 
 use crate::crypto::EncryptedSecret;
-use crate::db::{now_ts, random_id, AdminStore};
+use crate::db::{now_ts, random_id, rewrite_placeholders, AdminStore, Backend};
 
 pub const KIND_PROVIDER: &str = "provider";
 pub const KIND_MODEL: &str = "model";
@@ -280,17 +280,38 @@ pub async fn list(
     tenant_id: &str,
     kind: Option<&str>,
 ) -> Result<Vec<Resource>> {
+    let backend = store.backend();
+    let tenant_id = tenant_id.to_string();
+    let kind = kind.map(str::to_string);
+    store
+        .with_conn(move |conn| {
+            Box::pin(async move { list_conn(backend, conn, &tenant_id, kind.as_deref()).await })
+        })
+        .await
+}
+
+/// [`list`] 的显式连接版本：一个请求里翻多个 kind 时复用同一条连接。
+pub async fn list_conn(
+    backend: Backend,
+    conn: &mut AnyConnection,
+    tenant_id: &str,
+    kind: Option<&str>,
+) -> Result<Vec<Resource>> {
     let (sql, kind_filter) = match kind {
         Some(k) => (
-            store.sql(&format!(
-                "SELECT {COLS} FROM resources WHERE tenant_id = ? AND kind = ? ORDER BY kind, slug"
-            )),
+            rewrite_placeholders(
+                &format!(
+                    "SELECT {COLS} FROM resources WHERE tenant_id = ? AND kind = ? ORDER BY kind, slug"
+                ),
+                backend,
+            ),
             Some(k),
         ),
         None => (
-            store.sql(&format!(
-                "SELECT {COLS} FROM resources WHERE tenant_id = ? ORDER BY kind, slug"
-            )),
+            rewrite_placeholders(
+                &format!("SELECT {COLS} FROM resources WHERE tenant_id = ? ORDER BY kind, slug"),
+                backend,
+            ),
             None,
         ),
     };
@@ -298,7 +319,7 @@ pub async fn list(
     if let Some(k) = kind_filter {
         query = query.bind(k);
     }
-    let rows = query.fetch_all(store.pool()).await?;
+    let rows = crate::trace::timed_sql(query.fetch_all(&mut *conn)).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
         out.push(map_resource(row)?);

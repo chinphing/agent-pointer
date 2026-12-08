@@ -359,7 +359,6 @@ mod tests {
     use crate::resources::{self, KIND_MODEL, KIND_PROVIDER};
     use crate::schema::DEFAULT_TENANT;
     use crate::{config::AdminConfig, db::AdminStore};
-    use std::sync::Arc;
 
     const SECRET: &str = "test-oauth-secret";
 
@@ -372,10 +371,7 @@ mod tests {
             oauth_secret: Some(SECRET.to_string()),
             ..Default::default()
         };
-        Arc::new(crate::state::AppState {
-            store,
-            config: cfg,
-        })
+        crate::state::AppState::new(store, cfg)
     }
 
     async fn user_with_provider(state: &Shared) -> String {
@@ -582,10 +578,7 @@ mod tests {
     #[tokio::test]
     async fn unconfigured_oauth_returns_503() {
         let store = AdminStore::connect_in_memory().await.expect("store");
-        let state = Arc::new(crate::state::AppState {
-            store,
-            config: AdminConfig::default(),
-        });
+        let state = crate::state::AppState::new(store, AdminConfig::default());
         let err = do_exchange_code(
             &state,
             ExchangeBody {

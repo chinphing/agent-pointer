@@ -1,6 +1,7 @@
 //! 管理端网页会话：Cookie + RBAC 校验。
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use axum::Extension;
 use axum::extract::State;
@@ -11,10 +12,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::audit::{self, AuditInput};
+use crate::db::AdminStore;
 use crate::http::error::{ApiError, ApiResult};
 use crate::rbac;
 use crate::sessions;
 use crate::state::Shared;
+use crate::trace::{self, AuthCacheOutcome};
 use crate::users::{self, User};
 
 #[derive(Debug, Clone)]
@@ -56,26 +59,84 @@ pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
+/// 解析当前请求的身份。
+///
+/// 每个 `/api/admin/*` 请求都要过这里，所以做了两件事：
+///
+/// 1. **进程内缓存**（TTL 30s）：命中即 0 次查询。改密 / 改角色 / 停用 / 登出
+///    会主动失效（见 `AppState::auth_cache` 的调用点）。
+/// 2. **一条连接查完**：session / user / roles / perms 走同一个 `with_conn`，
+///    不再每个查询 acquire 一次。
+///
+/// 各段耗时都记进请求 trace，日志里能看出是哪一步慢。
 pub async fn current_auth(state: &Shared, headers: &HeaderMap) -> ApiResult<AdminAuth> {
+    let started = Instant::now();
     let token = cookie_value(headers, &state.config.cookie_name).ok_or(ApiError::Unauthorized)?;
-    let session = sessions::lookup(&state.store, &token)
-        .await?
-        .ok_or(ApiError::Unauthorized)?;
-    if session.kind != sessions::KIND_ADMIN {
-        return Err(ApiError::Unauthorized);
-    }
-    let user = users::get(&state.store, &session.user_id)
-        .await?
-        .filter(|u| u.is_active())
-        .ok_or(ApiError::Unauthorized)?;
+    let tenant_id = state.config.tenant_id.as_str();
+    // 只有这个窗口里的查询才算 `auth=[…]` 分段（登录也会查 roles/perms，
+    // 但那是 handler 的事，不该混进来）。
+    trace::begin_auth();
 
-    let permissions = rbac::permissions_for_user(&state.store, &user.id).await?;
-    let roles = rbac::role_keys_for_user(&state.store, &user.id).await?;
-    Ok(AdminAuth {
-        user,
-        permissions,
-        roles,
-    })
+    if let Some(auth) = state.auth_cache.get(tenant_id, &token) {
+        trace::record_auth_cache(AuthCacheOutcome::Hit);
+        trace::record_auth_total(started.elapsed());
+        return Ok(auth);
+    }
+    trace::record_auth_cache(AuthCacheOutcome::Miss);
+
+    let out = match resolve_auth(&state.store, &token).await {
+        Ok(Some(auth)) => {
+            state.auth_cache.put(tenant_id, &token, &auth);
+            Ok(auth)
+        }
+        // 会话不存在 / 已过期 / 不是管理端会话 / 账号已停用：一律 401。
+        Ok(None) => Err(ApiError::Unauthorized),
+        Err(err) => Err(ApiError::from(err)),
+    };
+    trace::record_auth_total(started.elapsed());
+    out
+}
+
+/// 回库解析身份。`None` 表示「这个 token 不该放行」。
+///
+/// 注意这里**故意**把四种情况收敛成 `None`：对调用方来说都是 401，
+/// 但对攻击者也不该透露「账号存在但被停用了」。
+async fn resolve_auth(store: &AdminStore, token: &str) -> anyhow::Result<Option<AdminAuth>> {
+    let backend = store.backend();
+    let token = token.to_string();
+    store
+        .with_conn(move |conn| {
+            Box::pin(async move {
+                let Some(session) = trace::timed(
+                    "session",
+                    sessions::lookup_conn(backend, &mut *conn, &token),
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
+                if session.kind != sessions::KIND_ADMIN {
+                    return Ok(None);
+                }
+                let Some(user) =
+                    trace::timed("user", users::get_conn(backend, &mut *conn, &session.user_id))
+                        .await?
+                else {
+                    return Ok(None);
+                };
+                if !user.is_active() {
+                    return Ok(None);
+                }
+                // roles + perms 一次取：以前 roles 被查了两遍。
+                let authz = rbac::authz_for_user_conn(backend, &mut *conn, &user.id).await?;
+                Ok(Some(AdminAuth {
+                    user,
+                    permissions: authz.permissions,
+                    roles: authz.roles,
+                }))
+            })
+        })
+        .await
 }
 
 fn session_cookie(state: &Shared, token: &str) -> String {
@@ -134,6 +195,8 @@ pub async fn change_my_password(
     sessions::revoke_all_for_user(&state.store, &auth.user.id)
         .await
         .map_err(ApiError::internal)?;
+    // 旧 token 全废了，缓存里的身份也得跟着清。
+    state.auth_cache.invalidate_user(&auth.user.id);
     let token = sessions::create(
         &state.store,
         &auth.user.id,
@@ -246,8 +309,18 @@ pub async fn login(
         state.config.session_ttl_secs,
     )
     .await?;
-    let permissions = rbac::permissions_for_user(&state.store, &user.id).await?;
-    let roles = rbac::role_keys_for_user(&state.store, &user.id).await?;
+    let authz = rbac::authz_for_user(&state.store, &user.id).await?;
+    // 顺手写进缓存：登录后前端会立刻连打 /me + 几个列表接口，
+    // 这样那一串请求都不用再回库验一遍身份。
+    state.auth_cache.put(
+        &state.config.tenant_id,
+        &token,
+        &AdminAuth {
+            user: user.clone(),
+            permissions: authz.permissions.clone(),
+            roles: authz.roles.clone(),
+        },
+    );
 
     crate::audit::record(
         &state.store,
@@ -270,8 +343,8 @@ pub async fn login(
             "username": user.username,
             "displayName": user.display_name,
         },
-        "roles": roles,
-        "permissions": permissions.into_iter().collect::<Vec<_>>(),
+        "roles": authz.roles,
+        "permissions": authz.permissions.into_iter().collect::<Vec<_>>(),
     });
 
     Ok((
@@ -284,6 +357,11 @@ pub async fn login(
 pub async fn logout(State(state): State<Shared>, headers: HeaderMap) -> ApiResult<Response> {
     if let Some(token) = cookie_value(&headers, &state.config.cookie_name) {
         sessions::revoke(&state.store, &token).await?;
+        // 会话已删，缓存里那份身份也必须立刻作废——否则登出后 30 秒内
+        // 这个 token 还能从缓存里换出有效身份。
+        state
+            .auth_cache
+            .invalidate_token(&state.config.tenant_id, &token);
     }
     Ok((
         [(header::SET_COOKIE, cleared_cookie(&state))],
@@ -313,15 +391,50 @@ mod tests {
     use crate::config::AdminConfig;
     use crate::db::AdminStore;
     use crate::schema::DEFAULT_TENANT;
+    use axum::extract::Path;
     use axum::http::HeaderValue;
-    use std::sync::Arc;
+    use crate::users::STATUS_ACTIVE;
 
     async fn state() -> Shared {
         let store = AdminStore::connect_in_memory().await.expect("store");
-        Arc::new(crate::state::AppState {
-            store,
-            config: AdminConfig::default(),
-        })
+        crate::state::AppState::new(store, AdminConfig::default())
+    }
+
+    /// 建号 + 给角色 + 建会话，返回 (user_id, 带 cookie 的头)。
+    async fn login(state: &Shared, name: &str, role: &str) -> (String, HeaderMap) {
+        let user = users::create(&state.store, DEFAULT_TENANT, name, name, "pw-123456")
+            .await
+            .expect("user");
+        rbac::replace_roles(&state.store, DEFAULT_TENANT, &user.id, &[role])
+            .await
+            .expect("roles");
+        let token = sessions::create(&state.store, &user.id, sessions::KIND_ADMIN, 3600)
+            .await
+            .expect("session");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("pointer_admin_session={token}")).expect("cookie"),
+        );
+        (user.id, headers)
+    }
+
+    /// 造一个「操作者」身份，给需要 `Extension<AdminAuth>` 的 handler 用。
+    fn actor(id: &str) -> AdminAuth {
+        AdminAuth {
+            user: User {
+                id: id.to_string(),
+                tenant_id: DEFAULT_TENANT.to_string(),
+                username: id.to_string(),
+                display_name: id.to_string(),
+                status: STATUS_ACTIVE.to_string(),
+                created_at: 0,
+                last_login_at: None,
+                phone: None,
+            },
+            permissions: HashSet::new(),
+            roles: vec![rbac::SUPER_ADMIN.to_string()],
+        }
     }
 
     #[test]
@@ -385,6 +498,135 @@ mod tests {
             header::COOKIE,
             HeaderValue::from_str(&format!("pointer_admin_session={token}")).expect("cookie"),
         );
+        assert!(matches!(
+            current_auth(&state, &headers).await.unwrap_err(),
+            ApiError::Unauthorized
+        ));
+    }
+
+    /// 缓存未命中时：一次请求只取一条连接，且不再重复查角色表。
+    ///
+    /// 旧实现是 session / user / roles(permissions_for_user 内部) / perms /
+    /// roles(再来一遍) = 5 条 + 6 次 acquire；现在 4 条 + 1 次。
+    #[tokio::test]
+    async fn miss_path_uses_one_connection_and_no_duplicate_role_query() {
+        let state = state().await;
+        let (_uid, headers) = login(&state, "ops", "admin").await;
+
+        let trace = crate::trace::RequestTrace::new("GET", "/api/admin/me", None);
+        let auth = crate::trace::scoped(trace.clone(), current_auth(&state, &headers))
+            .await
+            .expect("auth");
+        assert!(auth.has("skill:write"));
+
+        assert_eq!(
+            trace.query_count(),
+            4,
+            "session + user + roles + perms，roles 不该被查两遍"
+        );
+        assert_eq!(trace.acquire_count(), 1, "一个请求共用一个连接");
+    }
+
+    /// super_admin 连 perms 那条都省了：3 条查询。
+    #[tokio::test]
+    async fn super_admin_skips_permission_query() {
+        let state = state().await;
+        let (_uid, headers) = login(&state, "root", rbac::SUPER_ADMIN).await;
+
+        let trace = crate::trace::RequestTrace::new("GET", "/api/admin/me", None);
+        let auth = crate::trace::scoped(trace.clone(), current_auth(&state, &headers))
+            .await
+            .expect("auth");
+        assert!(auth.has("role:write"));
+        assert_eq!(trace.query_count(), 3, "session + user + roles");
+    }
+
+    /// 命中缓存后：0 次查询、0 次取连接。
+    #[tokio::test]
+    async fn cache_hit_skips_all_db_work() {
+        let state = state().await;
+        let (_uid, headers) = login(&state, "ops2", "admin").await;
+
+        let first = crate::trace::RequestTrace::new("GET", "/api/admin/me", None);
+        let auth = crate::trace::scoped(first.clone(), current_auth(&state, &headers))
+            .await
+            .expect("auth");
+        assert!(first.query_count() > 0, "第一次必须回库");
+
+        let second = crate::trace::RequestTrace::new("GET", "/api/admin/me", None);
+        let again = crate::trace::scoped(second.clone(), current_auth(&state, &headers))
+            .await
+            .expect("auth");
+        assert_eq!(second.query_count(), 0, "命中缓存不该再查库");
+        assert_eq!(second.acquire_count(), 0, "命中缓存连连接都不用取");
+        assert_eq!(again.user.id, auth.user.id);
+        assert_eq!(again.permissions, auth.permissions);
+    }
+
+    /// 登出必须立刻作废缓存：否则登出后 30 秒内这个 token 还能换出身份。
+    #[tokio::test]
+    async fn logout_drops_cached_identity_immediately() {
+        let state = state().await;
+        let (_uid, headers) = login(&state, "bye", "viewer").await;
+        current_auth(&state, &headers).await.expect("first auth");
+        let token = cookie_value(&headers, "pointer_admin_session").expect("token");
+        assert!(state.auth_cache.get(DEFAULT_TENANT, &token).is_some());
+
+        logout(State(state.clone()), headers.clone())
+            .await
+            .expect("logout");
+
+        assert!(
+            state.auth_cache.get(DEFAULT_TENANT, &token).is_none(),
+            "登出后缓存条目必须消失"
+        );
+        assert!(matches!(
+            current_auth(&state, &headers).await.unwrap_err(),
+            ApiError::Unauthorized
+        ));
+    }
+
+    /// 改角色必须立刻生效，不能等 30 秒 TTL。
+    #[tokio::test]
+    async fn role_change_invalidates_cached_permissions() {
+        let state = state().await;
+        let (uid, headers) = login(&state, "promoted", "viewer").await;
+        let before = current_auth(&state, &headers).await.expect("auth");
+        assert!(!before.has("skill:write"), "viewer 不该有写权限");
+
+        let _saved = crate::http::users::set_user_roles(
+            State(state.clone()),
+            Extension(actor("operator")),
+            Path(uid),
+            Json(crate::http::users::RolesBody {
+                roles: vec!["admin".to_string()],
+            }),
+        )
+        .await
+        .expect("set roles");
+
+        let after = current_auth(&state, &headers).await.expect("auth");
+        assert!(after.has("skill:write"), "换角色后权限必须立刻更新");
+    }
+
+    /// 停用必须立刻生效：不能靠 TTL 兜。
+    #[tokio::test]
+    async fn disabling_user_invalidates_cached_identity() {
+        let state = state().await;
+        let (uid, headers) = login(&state, "gone", "viewer").await;
+        current_auth(&state, &headers).await.expect("auth");
+
+        let _saved = crate::http::users::set_user_status(
+            State(state.clone()),
+            Extension(actor("operator")),
+            Path(uid),
+            Json(crate::http::users::StatusBody {
+                status: crate::users::STATUS_DISABLED.to_string(),
+            }),
+        )
+        .await
+        .expect("disable");
+
         assert!(matches!(
             current_auth(&state, &headers).await.unwrap_err(),
             ApiError::Unauthorized

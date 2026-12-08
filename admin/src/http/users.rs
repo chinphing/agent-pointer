@@ -214,6 +214,8 @@ pub async fn set_user_status(
     if body.status == STATUS_DISABLED {
         sessions::revoke_all_for_user(&state.store, &user_id).await?;
     }
+    // 停用要立刻生效：不能让「刚被停用的人」还能拿缓存里的身份用 30 秒。
+    state.auth_cache.invalidate_user(&user_id);
 
     audit::record(
         &state.store,
@@ -249,6 +251,7 @@ pub async fn reset_user_password(
         .await
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     sessions::revoke_all_for_user(&state.store, &user_id).await?;
+    state.auth_cache.invalidate_user(&user_id);
 
     audit::record(
         &state.store,
@@ -287,6 +290,8 @@ pub async fn set_user_roles(
         ));
     }
     apply_roles(&state, &user_id, &body.roles).await?;
+    // 角色变了，权限集也就变了；缓存必须立刻失效。
+    state.auth_cache.invalidate_user(&user_id);
 
     audit::record(
         &state.store,

@@ -6,9 +6,9 @@
 use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 use sqlx::any::{AnyPoolOptions, AnyRow};
-use sqlx::{Any, AnyPool};
+use sqlx::{Any, AnyConnection, AnyPool};
 use std::sync::Once;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::schema;
 
@@ -89,6 +89,13 @@ pub struct AdminStore {
     pub backend: Backend,
 }
 
+/// [`AdminStore::with_conn`] 的回调返回类型。
+///
+/// 连接是按引用借出的，回调必须返回一个和该借用同生命周期的 future，
+/// 所以这里用 `dyn Future + 'c` 而不是泛型（泛型无法表达「生命周期跟着参数走」）。
+pub type ConnFuture<'c, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'c>>;
+
 // ---------------------------------------------------------------------------
 // 连接池参数
 //
@@ -125,13 +132,18 @@ fn install_drivers() {
 }
 
 /// 按后端构造池参数。SQLite 单文件只留一条连接（per-connection PRAGMA 的麻烦）。
-fn pool_options(backend: Backend) -> AnyPoolOptions {
+///
+/// `test_before_acquire` 由 `POINTER_ADMIN_POOL_TEST_BEFORE_ACQUIRE` 决定，
+/// 默认**关**：远程库上每次 acquire 多一个网络往返（250ms 级），而保活任务
+/// 已经保证池里的连接是活的。只有在对端会静默掐连接、又不方便开保活时，
+/// 才需要把它打开。
+fn pool_options(backend: Backend, test_before_acquire: bool) -> AnyPoolOptions {
     let mut opts = AnyPoolOptions::new()
         .max_connections(if backend == Backend::Sqlite { 1 } else { POOL_MAX })
         .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
-        // 等价 Druid testOnBorrow：取连接前 ping 一次。内网成本 <1ms，
-        // 换来的是"拿到的一定是活连接"。
-        .test_before_acquire(true);
+        // 等价 Druid testOnBorrow：取连接前 ping 一次。默认关闭——
+        // 每次 acquire 一个往返，远程库上就是 250ms 级别的白付。
+        .test_before_acquire(test_before_acquire);
 
     if backend != Backend::Sqlite {
         opts = opts
@@ -171,10 +183,13 @@ impl AdminStore {
             ensure_sqlite_file(url)?;
         }
 
-        let pool = pool_options(backend)
-            .connect(url)
-            .await
-            .with_context(|| format!("connect admin db ({url})"))?;
+        let pool = pool_options(
+            backend,
+            crate::config::env_flag("POINTER_ADMIN_POOL_TEST_BEFORE_ACQUIRE", false),
+        )
+        .connect(url)
+        .await
+        .with_context(|| format!("connect admin db ({url})"))?;
 
         // 启动预热（等价 Druid initialSize）：sqlx 的 min_connections 是后台
         // 任务懒补齐的，connect 之后并不会主动建。不预热的话第一个用户请求
@@ -220,6 +235,44 @@ impl AdminStore {
 
     pub fn pool(&self) -> &AnyPool {
         &self.pool
+    }
+
+    /// 一个请求共用一条连接。
+    ///
+    /// 以前每个 `sqlx::query(...).execute(store.pool())` 都自己 acquire 一次：
+    /// 鉴权 5 次 + 业务 1 次 = 6 次 acquire。远程库上每次 acquire 还可能带一个
+    /// ping，加起来就是秒级。这里把连接放进请求级 trace，鉴权与业务查询共用
+    /// 同一条 `PoolConnection`。
+    ///
+    /// 同一请求内**重入**（连接已被外层借走）时不会自锁：`try_lock` 失败就
+    /// 临时另取一条，只是少复用一次，不会卡住。
+    pub async fn with_conn<T, F>(&self, f: F) -> Result<T>
+    where
+        F: for<'c> FnOnce(&'c mut AnyConnection) -> ConnFuture<'c, T> + Send,
+        T: Send,
+    {
+        // SQLite 池里只有一条连接（见 `pool_options`）：把它按请求扣住，会让
+        // 同一请求里**其他仍在直接查池**的代码（`store.pool()`）死等 3 秒再报
+        // `pool timed out`。所以单连接后端不做跨作用域复用，每次自己取、用完即还。
+        if self.backend != Backend::Sqlite {
+            if let Some(trace) = crate::trace::current() {
+                if let Some(mut slot) = trace.try_conn() {
+                    if slot.is_none() {
+                        let start = Instant::now();
+                        let conn = self.pool.acquire().await?;
+                        crate::trace::record_acquire(start.elapsed());
+                        *slot = Some(conn);
+                    }
+                    let conn = slot.as_mut().expect("slot was just filled");
+                    return f(conn).await;
+                }
+            }
+        }
+        // 没有请求 trace（启动期 / 测试），或同一请求内重入：临时取一条。
+        let start = Instant::now();
+        let mut conn = self.pool.acquire().await?;
+        crate::trace::record_acquire(start.elapsed());
+        f(&mut conn).await
     }
 
     pub fn backend(&self) -> Backend {
@@ -276,25 +329,47 @@ impl AdminStore {
     /// 执行一条无参语句，返回受影响行数。
     pub async fn exec(&self, raw: &str) -> Result<u64> {
         let sql = self.sql(raw);
-        let result = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
-            .execute(&self.pool)
-            .await
-            .with_context(|| format!("exec: {raw}"))?;
-        Ok(result.rows_affected())
+        let context = format!("exec: {raw}");
+        self.with_conn(|conn| {
+            Box::pin(async move {
+                let result = crate::trace::timed_sql(
+                    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).execute(&mut *conn),
+                )
+                .await
+                .with_context(|| context)?;
+                Ok(result.rows_affected())
+            })
+        })
+        .await
     }
 
     /// 执行并取全部行。
     pub async fn fetch_all(&self, raw: &str) -> Result<Vec<AnyRow>> {
         let sql = self.sql(raw);
-        Ok(sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).fetch_all(&self.pool).await?)
+        self.with_conn(|conn| {
+            Box::pin(async move {
+                Ok(crate::trace::timed_sql(
+                    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str())).fetch_all(&mut *conn),
+                )
+                .await?)
+            })
+        })
+        .await
     }
 
     /// 执行并取首行。
     pub async fn fetch_optional(&self, raw: &str) -> Result<Option<AnyRow>> {
         let sql = self.sql(raw);
-        Ok(sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
-            .fetch_optional(&self.pool)
-            .await?)
+        self.with_conn(|conn| {
+            Box::pin(async move {
+                Ok(crate::trace::timed_sql(
+                    sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
+                        .fetch_optional(&mut *conn),
+                )
+                .await?)
+            })
+        })
+        .await
     }
 }
 
@@ -347,11 +422,11 @@ pub fn sha256_hex(data: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// 池参数按 Druid 语义钉死：min=2 / max=10 / 不因空闲关闭 / 30 分钟轮换 /
-    /// 3 秒取连接超时 / 取连接前校验。改这些数字前先想清楚线上会怎样。
+    /// 池参数按 Druid 语义钉死：min=2 / max=10 / 不因空闲关闭 / 不轮换 /
+    /// 3 秒取连接超时。改这些数字前先想清楚线上会怎样。
     #[test]
     fn pool_options_follow_druid_semantics() {
-        let o = pool_options(Backend::MySql);
+        let o = pool_options(Backend::MySql, false);
         assert_eq!(o.get_max_connections(), 10, "Druid maxActive");
         assert_eq!(o.get_min_connections(), 2, "Druid minIdle：池子不归零");
         assert_eq!(
@@ -365,12 +440,28 @@ mod tests {
             None,
             "对齐 Druid phyTimeout 默认值 -1：不做生命周期轮换"
         );
-        assert!(o.get_test_before_acquire(), "Druid testOnBorrow");
+    }
+
+    /// `testOnBorrow` 默认关闭（每次 acquire 一个网络往返），但要能显式打开。
+    #[test]
+    fn test_before_acquire_is_configurable_and_off_by_default() {
+        assert!(
+            !pool_options(Backend::MySql, false).get_test_before_acquire(),
+            "默认不 ping：远程库上每次 acquire 都是 250ms 级白付"
+        );
+        assert!(
+            pool_options(Backend::MySql, true).get_test_before_acquire(),
+            "POINTER_ADMIN_POOL_TEST_BEFORE_ACQUIRE 打开后要生效"
+        );
+        assert!(
+            !crate::config::env_flag("POINTER_ADMIN_POOL_TEST_BEFORE_ACQUIRE_UNSET", false),
+            "未设置时按关闭处理"
+        );
     }
 
     #[test]
     fn sqlite_pool_stays_single_connection() {
-        let o = pool_options(Backend::Sqlite);
+        let o = pool_options(Backend::Sqlite, false);
         assert_eq!(o.get_max_connections(), 1);
         assert_eq!(o.get_min_connections(), 0, "SQLite 不做常驻与保活");
     }

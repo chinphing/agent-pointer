@@ -133,5 +133,11 @@ pub fn build_app(state: Shared) -> Router {
         StatusCode::REQUEST_TIMEOUT,
         request_timeout,
     ))
+    // 诊断日志挂在超时层**外面**：请求被超时打断时也要留下一条 status=408，
+    // 否则「慢请求没日志」正好丢在最需要它的时刻。
+    .layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        crate::trace::middleware,
+    ))
     .with_state(state)
 }

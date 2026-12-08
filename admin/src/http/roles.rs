@@ -232,6 +232,9 @@ pub async fn update_role(
             .await?;
     }
     rbac::replace_role_permissions(&state.store, &id, &body.permissions).await?;
+    // 权限变更影响的是「所有带这个角色的人」，逐人失效不如整体清空：
+    // 角色编辑是低频操作，缓存重建成本远低于漏掉一个人的代价。
+    state.auth_cache.clear();
 
     crate::audit::record(
         &state.store,

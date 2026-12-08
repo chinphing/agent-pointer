@@ -12,6 +12,7 @@ pub use sqlx;
 
 pub mod app;
 pub mod audit;
+pub mod auth_cache;
 pub mod billing;
 pub mod boot;
 pub mod captcha;
@@ -34,6 +35,7 @@ pub mod schema;
 pub mod seed;
 pub mod sessions;
 pub mod state;
+pub mod trace;
 pub mod usage;
 pub mod users;
 pub mod versions;

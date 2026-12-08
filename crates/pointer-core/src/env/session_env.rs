@@ -436,8 +436,9 @@ pub(crate) fn ensure_user_env_for_warm(user_id: &str) -> Result<Arc<dyn Environm
 /// 该用户数据卷的**宿主视图**：`home` / `data` 两棵树在宿主上的 `LocalEnv`。
 ///
 /// 只给**只读**入口用（聊天附件预览 / 下载 / 流播）：会话没有沙箱时，文件本来就在
-/// 该用户的卷里。docker / desktop 档位下 guest `/home`、`/data` 就是这两棵宿主目录的
-/// bind mount 源（[`MountPlan::for_session_with_options`]），所以宿主视图读到的是
+/// 该用户的卷里。docker / desktop 档位下 guest `/home/pointer` 就是 home 这棵宿主目录的
+/// bind mount 源（[`MountPlan::for_session_with_options`]），数据根 `/home/pointer/.pointer`
+/// 是它下面的 `.pointer`，所以宿主视图读到的是
 /// **同一份字节**；远端 envd 档位没有这层同源关系，回落只会得到「文件不存在」——
 /// 那也比拿宿主同名文件冒充、或者为一次 GET 去建沙箱要好。
 ///
@@ -544,7 +545,7 @@ pub enum EnvUse {
     /// 与 `Bootstrap` 拿到的是同一个东西（[`user_host_view_env`]：宿主上的用户两棵树），
     /// 分开只因为**理由不同、调用点白名单不同**：这里不是「建环境期只能看宿主」，而是
     /// 「新会话第一条消息就带附件时容器还没建」。文件必须先写进用户卷——容器建好后
-    /// `/data` 就是这份卷的挂载源，写晚了就没地方落，写到别处则重建容器后读不到。
+    /// `/home/pointer/.pointer` 就是这份卷的挂载源，写晚了就没地方落，写到别处则重建容器后读不到。
     Volume,
 }
 
@@ -664,7 +665,7 @@ where
 
 /// 按用户建/复用沙箱容器（**不需要会话 id**）。
 ///
-/// 登录用户的容器名是 `pointer-sbx-u-{user_key}`、挂载只有该用户的 `/home` + `/data`、
+/// 登录用户的容器名是 `pointer-sbx-u-{user_key}`、挂载只有该用户的 home、
 /// 工作区是默认项目——三样都与会话无关（`user_data_paths` 对已登录用户忽略
 /// `conversation_id`，见 [`crate::user_data_paths::user_home_host`]）。所以登录预热用
 /// 「无会话」形态就能建出**会话真正会复用的那个容器**，不需要伪造一个假会话 id。
@@ -918,7 +919,7 @@ pub fn bind_cached(conversation_id: &str) -> Option<EnvironmentGuard> {
 
 /// 绑定本会话环境，并给出工具层应当使用的工作区根。
 ///
-/// 沙箱档位返回 guest 路径（`/data/workspaces/...` 或默认 `/data/workspaces`）；
+/// 沙箱档位返回 guest 路径（`/home/pointer/.pointer/workspaces/...` 或默认项目）；
 /// local 档位绑 `LocalEnv` 并返回 `fallback`（宿主路径，路径映射恒等）。
 /// 本线程已经绑着**同一档位、且该会话能重放**的环境时沿用它。
 /// 线程上残留的是另一个用户的沙箱（或 `DeniedEnv`）时，按当前用户重新绑定，
@@ -1194,7 +1195,10 @@ fn remember_execution_context(
     } else {
         Some(reported.to_path_buf())
     };
-    let worktree_root = if workspace.starts_with("/data/worktrees/") {
+    let worktree_root = if workspace.starts_with(&format!(
+        "{}/worktrees/",
+        crate::workspace_resolve::SANDBOX_DATA_ROOT
+    )) {
         Some(root.clone())
     } else {
         None
@@ -1278,7 +1282,7 @@ pub fn ensure_local_session(
 enum WorkspaceChoice {
     /// 没选，或仍是旧的 `session-sandboxes` 默认目录。
     Default,
-    /// 容器里的路径，已经在 `/data` 或 `/home/pointer` 下。
+    /// 容器里的路径，已经在 `/home/pointer`（含 `.pointer`）下。
     Guest(PathBuf),
     /// 宿主上用户明确选中的已有目录。
     SelectedHost(PathBuf),
@@ -1303,10 +1307,9 @@ fn choose_workspace(requested: &Path) -> Result<WorkspaceChoice> {
     if crate::session_sandbox::SessionSandbox::is_sandbox(requested)? {
         return Ok(WorkspaceChoice::Default);
     }
-    let guest = text == "/data"
-        || text.starts_with("/data/")
-        || text == "/home/pointer"
-        || text.starts_with("/home/pointer/");
+    let guest = crate::workspace_resolve::looks_like_sandbox_guest_path(&text)
+        || text == crate::env::mounts::GUEST_HOME
+        || text.starts_with(&format!("{}/", crate::env::mounts::GUEST_HOME));
     if guest {
         log::info!(
             "bind_env: selected container workspace path={}",
@@ -1336,16 +1339,18 @@ fn local_workspace(
     Ok(match choose_workspace(fallback)? {
         WorkspaceChoice::SelectedHost(path) => path,
         WorkspaceChoice::Guest(path) => {
+            // guest 坐标：数据根是 `/home/pointer/.pointer`（= layout.data），
+            // home 是 `/home/pointer`（= layout.home）。先试数据根，再试 home——
+            // 数据根在 home 里，顺序反了会把 `.pointer/...` 拼到 home 上。
             let text = path.to_string_lossy();
-            if let Some(rel) = text.strip_prefix("/data") {
-                let rel = rel.trim_start_matches('/');
+            let data_root = crate::workspace_resolve::SANDBOX_DATA_ROOT;
+            if let Some(rel) = strip_guest_prefix(&text, data_root) {
                 if rel.is_empty() {
                     layout.data.clone()
                 } else {
                     layout.data.join(rel)
                 }
-            } else if let Some(rel) = text.strip_prefix("/home/pointer") {
-                let rel = rel.trim_start_matches('/');
+            } else if let Some(rel) = strip_guest_prefix(&text, crate::env::mounts::GUEST_HOME) {
                 if rel.is_empty() {
                     layout.home.clone()
                 } else {
@@ -1369,11 +1374,24 @@ fn local_workspace(
     })
 }
 
+/// `text` 是否以 `prefix` 的**组件前缀**开头；是则返回去掉前缀后的相对段。
+///
+/// 组件级比较：`/home/pointer2` 不会被当成 `/home/pointer` 的子目录。
+fn strip_guest_prefix(text: &str, prefix: &str) -> Option<String> {
+    let text = text.trim_end_matches('/');
+    if text == prefix {
+        return Some(String::new());
+    }
+    text.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .map(|rest| rest.to_string())
+}
+
 /// 容器工作区。只接受容器里的路径。宿主目录直接拒绝，不挂载。
 ///
-/// 例外：宿主用户数据目录（`{users_root}/{user_key}/data/...`）是 `/data` 的
+/// 例外：宿主用户 home（`{users_root}/{user_key}/home/...`）是容器 home 的
 /// 宿主侧对应物，默认项目的工作区就存这个宿主路径。这里按挂载表映射成
-/// `/data/...`，否则「选默认项目」在沙箱档位会被当成宿主目录拒绝。
+/// `/home/pointer/...`，否则「选默认项目」在沙箱档位会被当成宿主目录拒绝。
 fn container_workspace(
     users_root: &Path,
     session_user_id: &str,
@@ -1394,12 +1412,13 @@ fn container_workspace(
         requested,
     ) {
         let text = guest.to_string_lossy();
-        // Catalog root is not a project cwd — fall back to default project.
-        if crate::workspace_resolve::is_sandbox_workspaces_catalog(&text) {
+        // Catalog root / home root / data root are not a project cwd — fall back
+        // to the default project.
+        if !is_project_cwd_guest(&text) {
             return Ok(default);
         }
         log::info!(
-            "bind_env: mapped host user data workspace to guest path={text} host={}",
+            "bind_env: mapped host user home workspace to guest path={text} host={}",
             requested.display()
         );
         return Ok(guest);
@@ -1412,8 +1431,8 @@ fn container_workspace(
     match choose_workspace(requested)? {
         WorkspaceChoice::Guest(path) => {
             let text = path.to_string_lossy();
-            // Catalog root is not a project cwd — fall back to default project.
-            if crate::workspace_resolve::is_sandbox_workspaces_catalog(&text) {
+            // Catalog root / home root / data root are not a project cwd.
+            if !is_project_cwd_guest(&text) {
                 return Ok(default);
             }
             Ok(path)
@@ -1424,12 +1443,23 @@ fn container_workspace(
                 "bind_env: container refused host workspace path={}",
                 path.display()
             );
-            anyhow::bail!("沙箱工作区只能选择 /data/workspaces 下的目录")
+            anyhow::bail!("沙箱工作区只能选择 ~/.pointer/workspaces 下的目录")
         }
     }
 }
 
-/// 宿主用户数据目录 → guest `/data/...`。`path` 不在该身份的数据根下时返回 `None`。
+/// guest 路径能不能当项目 cwd：工作区目录本身（catalog）与它下面、以及 worktrees
+/// 下才算；home 根、数据根这类「容器坐标的顶层目录」都不是项目。
+fn is_project_cwd_guest(text: &str) -> bool {
+    let workspaces = crate::workspace_resolve::SANDBOX_WORKSPACES_ROOT;
+    let worktrees = format!("{}/worktrees", crate::workspace_resolve::SANDBOX_DATA_ROOT);
+    text == workspaces
+        || text.starts_with(&format!("{workspaces}/"))
+        || text.starts_with(&format!("{worktrees}/"))
+}
+
+/// 宿主用户 home → guest `/home/pointer/...`（数据根 `/home/pointer/.pointer` 在
+/// home 里，所以一个映射同时覆盖两者）。`path` 不在该身份的 home 下时返回 `None`。
 ///
 /// 同时试挂载表用的 `users_root`（可能是 `volume_host_path/users`）和应用数据目录，
 /// 因为默认项目里存的是后者。
@@ -1443,19 +1473,20 @@ fn host_data_path_to_guest(
     if let Ok(app_users) = crate::user_data_paths::users_root() {
         roots.push(app_users);
     }
+    let guest_home = PathBuf::from(crate::env::mounts::GUEST_HOME);
     for root in roots {
-        let Ok(data) = crate::user_data_paths::user_data_host(&root, session_user_id, conversation_id)
+        let Ok(home) = crate::user_data_paths::user_home_host(&root, session_user_id, conversation_id)
         else {
             continue;
         };
-        let data_canon = data.canonicalize().unwrap_or_else(|_| data.clone());
+        let home_canon = home.canonicalize().unwrap_or_else(|_| home.clone());
         let path_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let rel = path_canon
-            .strip_prefix(&data_canon)
-            .or_else(|_| path.strip_prefix(&data))
+            .strip_prefix(&home_canon)
+            .or_else(|_| path.strip_prefix(&home))
             .ok();
         let Some(rel) = rel else { continue };
-        let mut guest = PathBuf::from(crate::env::mounts::GUEST_DATA);
+        let mut guest = guest_home.clone();
         if !rel.as_os_str().is_empty() {
             guest.push(rel);
         }
@@ -2011,7 +2042,8 @@ fn self_heal_recovery(
 
 /// 创建或复用本地 Docker 容器作为会话环境。
 ///
-/// Docker 后端挂载用户级 `/home` + `/data`；会话 cwd 指向 `/data/workspaces/...`。
+/// Docker 后端挂载用户级 home（数据根在其中的 `.pointer`）；会话 cwd 指向
+/// `/home/pointer/.pointer/workspaces/...`。
 fn acquire_docker(
     cfg: &ProviderConfig,
     conversation_id: &str,
@@ -2087,7 +2119,7 @@ fn acquire_docker(
 }
 
 /// 同一会话的沙箱创建必须单飞：面板与对话几乎同时首次进入时，
-/// 两个线程都 cache miss 会各建一个沙箱，导致面板看到的 `/data`
+/// 两个线程都 cache miss 会各建一个沙箱，导致面板看到的 `/home/pointer/.pointer`
 /// 和智能体实际用的不是同一个。
 fn conversation_creation_lock(conversation_id: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
@@ -2717,12 +2749,12 @@ mod tests {
         assert!(env.is_none(), "local 不需要绑定环境");
     }
 
-    /// 默认项目存的是宿主路径（`users/{key}/data/workspaces/default`）；沙箱档位必须
-    /// 按挂载表映射成 `/data/...`，否则「选默认项目」会被当成宿主目录拒绝。
+    /// 默认项目存的是宿主路径（`users/{key}/home/.pointer/workspaces/default`）；沙箱档位必须
+    /// 按挂载表映射成 `/home/pointer/.pointer/...`，否则「选默认项目」会被当成宿主目录拒绝。
     #[test]
     fn container_workspace_maps_host_user_data_paths() {
         let _lock = crate::storage::test_app_data_dir_lock();
-        // 映射的是**容器档位**的 `users/<uid>/data` 宿主背面（local 档位共用宿主目录）。
+        // 映射的是**容器档位**的 `users/<uid>/home` 宿主背面（local 档位共用宿主目录）。
         let _tier = crate::env::TestTierOverride::set(Tier::Headless);
         let app = tempfile::tempdir().expect("app data");
         crate::storage::set_test_app_data_dir(app.path().to_path_buf());
@@ -2749,15 +2781,25 @@ mod tests {
         assert!(container_workspace(&users_root, uid, conv, Some(other.path())).is_err());
 
         // Guest paths pass through.
+        let guest_project = format!(
+            "{}/demo",
+            crate::workspace_resolve::SANDBOX_WORKSPACES_ROOT
+        );
+        assert_eq!(
+            container_workspace(&users_root, uid, conv, Some(Path::new(&guest_project))).unwrap(),
+            PathBuf::from(&guest_project)
+        );
+
+        // Home root / data root are not project cwds.
         assert_eq!(
             container_workspace(
                 &users_root,
                 uid,
                 conv,
-                Some(Path::new("/data/workspaces/demo"))
+                Some(Path::new(crate::workspace_resolve::SANDBOX_DATA_ROOT))
             )
             .unwrap(),
-            PathBuf::from("/data/workspaces/demo")
+            PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE)
         );
     }
 
@@ -2847,10 +2889,9 @@ mod tests {
     fn session_mounts_keep_home_data_writable_system_skills_optional_ro() {
         let dir = tempfile::tempdir().unwrap();
         let mounts = MountPlan::for_session(dir.path(), "alice", "c-1", &[]).unwrap();
-        assert!(mounts.len() >= 2);
         assert!(mounts.iter().all(|m| !m.guest.starts_with("/skills")));
         let writable = mounts.iter().filter(|m| !m.read_only).count();
-        assert_eq!(writable, 2, "home+data stay writable");
+        assert_eq!(writable, 1, "只有 home 可写（数据根在 home 里）");
         if let Some(system) = mounts.iter().find(|m| {
             m.guest.ends_with(".pointer/skills/system")
                 || m.guest == std::path::Path::new(crate::env::mounts::GUEST_SYSTEM_SKILLS)
@@ -3712,11 +3753,14 @@ mod tests {
             &cfg,
             "conv-guest-ws",
             "alice",
-            Some(Path::new("/data/workspaces/proj")),
+            Some(Path::new("/home/pointer/.pointer/workspaces/proj")),
             Tier::Desktop,
         )
         .expect("容器内目录可以作为工作区");
-        assert_eq!(spec.workdir, PathBuf::from("/data/workspaces/proj"));
+        assert_eq!(
+            spec.workdir,
+            PathBuf::from("/home/pointer/.pointer/workspaces/proj")
+        );
         assert!(
             spec.mounts.iter().all(|mount| mount.host != host.path()),
             "宿主目录不应出现在挂载表里"
@@ -3995,7 +4039,10 @@ mod tests {
             crate::env::EnvKind::Local,
             "普通用户不能绑到宿主"
         );
-        assert_eq!(bound.env().workspace_root(), Path::new("/data/workspaces"));
+        assert_eq!(
+            bound.env().workspace_root(),
+            Path::new(crate::workspace_resolve::SANDBOX_WORKSPACES_ROOT)
+        );
 
         drop(bound);
         release(conv);
@@ -4306,7 +4353,10 @@ mod tests {
         let users = crate::user_data_paths::users_root().expect("users root");
         let tree = users.join(&key);
         assert!(tree.join("home").is_dir(), "容器档位仍建 users/<uid>/home");
-        assert!(tree.join("data").is_dir(), "容器档位仍建 users/<uid>/data");
+        assert!(
+            tree.join("home").join(".pointer").join("workspaces").join("default").is_dir(),
+            "容器档位的数据根在 home/.pointer，且默认工作区已建好"
+        );
         assert_ne!(
             env.home_root(),
             crate::storage::host_home_dir()
@@ -4483,7 +4533,7 @@ mod tests {
         assert!(text.contains("还没有已创建的沙箱"), "{text}");
     }
 
-    /// 按用户建容器**不需要会话 id**：容器名按用户、挂载只有该用户的 home/data、
+    /// 按用户建容器**不需要会话 id**：容器名按用户、挂载只有该用户的 home、
     /// cwd 是默认项目——所以登录预热不用伪造一个假会话。
     #[test]
     fn user_docker_spec_is_user_scoped_without_conversation() {
@@ -4506,21 +4556,21 @@ mod tests {
             .unwrap_or_else(|_| app.path().to_path_buf())
             .join("users")
             .join("warm-spec-user");
-        for guest in [
-            crate::env::mounts::GUEST_HOME,
-            crate::env::mounts::GUEST_DATA,
-        ] {
-            let mount = spec
-                .mounts
-                .iter()
-                .find(|m| m.guest == Path::new(guest))
-                .unwrap_or_else(|| panic!("缺少 {guest} 挂载"));
-            assert!(
-                mount.host.starts_with(&user_root),
-                "{guest} 必须是该用户的目录: {}",
-                mount.host.display()
-            );
-        }
+        let home_mount = spec
+            .mounts
+            .iter()
+            .find(|m| m.guest == Path::new(crate::env::mounts::GUEST_HOME))
+            .expect("缺少 home 挂载");
+        assert!(
+            home_mount.host.starts_with(&user_root),
+            "home 必须是该用户的目录: {}",
+            home_mount.host.display()
+        );
+        assert_eq!(
+            crate::env::mounts::data_host_from_mounts(&spec.mounts).expect("data host"),
+            home_mount.host.join(crate::env::mounts::POINTER_DIR),
+            "数据根就是 home 下的 .pointer"
+        );
     }
 
     /// 建出来的容器要进用户索引：首回合 `env_for_user` 直接复用，不再建第二个容器。

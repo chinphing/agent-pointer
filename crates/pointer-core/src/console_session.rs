@@ -494,14 +494,19 @@ fn normalize_directory(input: &str, description: &str) -> Result<String> {
 /// 环境感知的目录校验：宿主用 `is_dir` + canonicalize，沙箱用 env.metadata。
 ///
 /// 沙箱会话里前端传的仍是宿主工作区路径，在沙箱里不存在——这种情况下退回
-/// 环境工作区根（`/data/workspaces…`），而不是报错或静默去开宿主目录。
+/// 环境工作区根（`~/.pointer/workspaces…`），而不是报错或静默去开宿主目录。
 fn normalize_directory_in(
     env: &dyn crate::env::Environment,
     input: &str,
     description: &str,
 ) -> Result<String> {
+    // `~/...` 按**会话** home 展开：宿主展开成真实家目录、容器展开成 `/home/pointer`，
+    // 于是前端可以只传一个字符串。基准必须是 `env.home_root()`——`dirs::home_dir()`
+    // 在容器里指的是宿主家目录。
+    let expanded = crate::user_data_paths::expand_home(input, env.home_root());
+    let input = expanded.to_string_lossy();
     if env.kind() == crate::env::EnvKind::Local {
-        return normalize_directory(input, description);
+        return normalize_directory(&input, description);
     }
     let guest_root = env.workspace_root().display().to_string();
     let value = input.trim();
@@ -702,7 +707,8 @@ mod tests {
     use super::ConsoleSessionManager;
     use super::{
         cached_env_matches_plan, console_env_plan, console_env_with, normalize_directory,
-        resolve_console_user_id, spawn_console_session, ConsoleEnvPlan, ConsoleSessionInfo,
+        normalize_directory_in, resolve_console_user_id, spawn_console_session, ConsoleEnvPlan,
+        ConsoleSessionInfo,
     };
     use std::io::Read;
     use std::path::Path;
@@ -906,6 +912,54 @@ mod tests {
         crate::storage::clear_test_app_data_dir();
     }
 
+    /// 回归（线上报错）：admin 账号 web 登录后开终端，`workspace_root` 就是默认项目
+    /// `~/.pointer/workspaces/default`。它必须在解析环境时**真的被建出来**，否则
+    /// `open_session` 的目录校验会直接报「工作区目录不存在」。
+    #[test]
+    fn admin_console_default_workspace_is_created_before_open() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let host_home = app.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(host_home.join(".pointer"));
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Local);
+
+        let cfg = sandbox_deployment_cfg();
+        let conversation = format!("conv-admin-ws-{}", uuid::Uuid::new_v4());
+        let workspace =
+            crate::user_data_paths::default_workspace_host_path("admin", &conversation)
+                .expect("default workspace path");
+        assert_eq!(
+            workspace,
+            host_home.join(".pointer").join("workspaces").join("default"),
+            "默认项目就是 ~/.pointer/workspaces/default"
+        );
+        assert!(!workspace.is_dir(), "前置：解析环境前默认工作区还不存在");
+
+        let env = console_env_with(&cfg, &conversation, &workspace, "admin")
+            .expect("local 档位必须给用户环境");
+        assert_eq!(env.kind(), crate::env::EnvKind::Local);
+        assert!(
+            workspace.is_dir(),
+            "开终端前默认工作区必须已建好: {}",
+            workspace.display()
+        );
+
+        // 终端入口的目录校验（Local 档位走宿主 `is_dir`）：不许再报「不存在」。
+        let resolved = normalize_directory_in(
+            env.as_ref(),
+            workspace.to_str().expect("utf8 path"),
+            "工作区目录",
+        )
+        .expect("默认工作区不能被判成不存在");
+        assert_eq!(
+            std::path::Path::new(&resolved),
+            workspace.canonicalize().expect("canonical workspace")
+        );
+
+        crate::env::session_env::release(&conversation);
+    }
+
     /// 同一份配置下普通用户仍是沙箱档位——身份修正不能把沙箱用户带回宿主。
     #[test]
     fn non_admin_console_env_is_sandbox() {
@@ -1078,5 +1132,30 @@ mod tests {
             Path::new(&normalized).canonicalize().is_ok(),
             "normalized path must be resolvable"
         );
+    }
+
+    /// `~/...` 按**会话** home 展开后再走原有校验：同一个字符串在宿主与容器里
+    /// 落到各自的家目录，而不是宿主真实主目录。
+    #[test]
+    fn normalize_directory_expands_home_relative_input() {
+        let temp = tempfile::tempdir().expect("temp");
+        let home = temp.path().join("home");
+        let project = home.join("proj");
+        std::fs::create_dir_all(&project).expect("create project");
+        let env = crate::env::LocalEnv::with_roots(
+            project.clone(),
+            home.join(".pointer/skills"),
+            home.clone(),
+        );
+
+        let normalized = normalize_directory_in(&env, "~/proj", "工作区目录").expect("expand");
+        assert_eq!(
+            Path::new(&normalized),
+            project.canonicalize().expect("canonical"),
+            "`~` 必须按 env.home_root() 展开"
+        );
+        // 空值仍按原语义报错，不被展开成家目录。
+        let error = normalize_directory_in(&env, "   ", "工作区目录").expect_err("空值必须报错");
+        assert!(error.to_string().contains("请先选择"), "{error}");
     }
 }

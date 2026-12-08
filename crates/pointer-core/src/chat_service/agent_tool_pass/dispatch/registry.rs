@@ -75,7 +75,7 @@ pub(super) async fn dispatch_registry_invoke_with_profile(
     let _file_tool_profile_guard = FileToolLeadProfileGuard::enter(file_profile.clone());
 
     // 执行环境绑定（§3.4）：tokio 可能换了工作线程，这里按会话重放；
-    // 沙箱档位下工作区根是 guest 路径 `/data/workspaces…`。
+    // 沙箱档位下工作区根是 guest 路径 `~/.pointer/workspaces…`。
     // 工作区不再写线程局部：下面的 `ToolContext` 显式携带它，工具只认 `ctx`。
     let (_env_guard, tool_workspace) = crate::env::session_env::bind_and_resolve_workspace(
         conversation_id,

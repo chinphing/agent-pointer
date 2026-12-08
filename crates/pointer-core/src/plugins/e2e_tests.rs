@@ -74,7 +74,8 @@ fn isolate() -> TestIsolation {
     crate::storage::set_test_app_data_dir(data.path().to_path_buf());
     let plugins_home = tempfile::tempdir().expect("temp plugins home");
     // 注入 pointer home（不碰 POINTER_HOME/HOME），drop 时自动恢复。
-    let home = crate::storage::TestPointerHome::set(plugins_home.path());
+    // 传的是 `~/.pointer` 本身：local 档位的数据根就在它下面，必须留在自己的临时 home 里。
+    let home = crate::storage::TestPointerHome::set(plugins_home.path().join(".pointer"));
     let workspace = tempfile::tempdir().expect("temp workspace");
     // 插件注册表要「当前用户的执行环境」，身份也要显式（阶段 2 起库内不再兜底）。
     let home_root = plugins_home
@@ -1030,7 +1031,10 @@ async fn watchdog_restarts_plugin_mcp_from_disk_user_tree_without_binding() {
     let data = tempfile::tempdir().unwrap();
     crate::storage::set_test_app_data_dir(data.path().to_path_buf());
     let pointer_home = tempfile::tempdir().unwrap();
-    let _home = crate::storage::TestPointerHome::set(pointer_home.path());
+    // `TestPointerHome` 是 `~/.pointer` 本身：放在自己的临时 home 下，
+    // local 档位的数据根才不会落到共享的系统临时目录。
+    let _home =
+        crate::storage::TestPointerHome::set(pointer_home.path().join(".pointer"));
 
     // 磁盘用户树：`{app_data}/users/{user_key}/{home,data}`。
     // 用 `LOCAL_USER_ID`：`plugin_enable` 的身份入口就是它（`owner_user_id`）。

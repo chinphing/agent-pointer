@@ -22,6 +22,13 @@ export function readWorkspacePanelWidth(value: string | null, viewportWidth?: nu
   return clampWorkspacePanelWidth(Number.isFinite(parsed) ? parsed : WORKSPACE_PANEL_DEFAULT_WIDTH, viewportWidth)
 }
 
+/**
+ * Join a workspace-relative path onto the workspace root.
+ *
+ * `workspaceRoot` 是后端给的**存储契约形态**（`~/...`，家目录外才是绝对路径）。
+ * 这里只做字符串拼接，不展开 `~`：真正的展开由后端在访问文件系统前完成
+ * （`user_data_paths::expand_home`），前端不猜家目录在哪。
+ */
 export function workspaceAbsolutePath(workspaceRoot: string, relativePath: string): string {
   const root = workspaceRoot.replace(/[\\/]+$/, '')
   const trimmed = relativePath.trim()

@@ -104,7 +104,7 @@ impl MemoryStore {
     /// 记忆文件所在的执行环境（**后台用途**）。
     ///
     /// 记忆是后台上下文：容器 / 远端档位下只复用已存在的用户环境，拿不到就报错。
-    /// **不回落**宿主视图——回落会把笔记写到容器看不见的地方（容器的 `/data` 就是
+    /// **不回落**宿主视图——回落会把笔记写到容器看不见的地方（容器的 `~/.pointer` 就是
     /// 用户卷的挂载源，写到宿主别处等于写丢）。
     fn env_for(session_user_id: &str) -> Result<Arc<dyn Environment>> {
         user_env(session_user_id, EnvUse::Background)
@@ -138,8 +138,8 @@ impl MemoryStore {
 
     /// 记忆目录（**环境坐标**）：`env.data_root()/memories`。
     ///
-    /// local 档位就是宿主上的用户数据卷（`{app_data}/users/{key}/data/memories`），
-    /// 容器档位是容器里的 `/data/memories`——两者是同一份卷（`/data` 的挂载源），
+    /// local 档位就是宿主上的用户数据卷（`{app_data}/users/{key}/home/.pointer/memories`），
+    /// 容器档位是容器里的 `~/.pointer/memories`——两者是同一份卷（`~/.pointer` 的挂载源），
     /// 所以目录必须由环境回答，不能由进程所在的宿主推。
     fn user_base_dir(env: &dyn Environment) -> Result<PathBuf> {
         let data_root = env.data_root();

@@ -169,7 +169,7 @@ impl RemoteEnv {
                 workspace_root: spec.workspace_root.clone(),
                 skills_root: spec.skills_root.clone(),
                 home_root: spec.home_root.clone(),
-                data_root: PathBuf::from(crate::env::mounts::GUEST_DATA),
+                data_root: PathBuf::from(crate::workspace_resolve::SANDBOX_DATA_ROOT),
                 path_map: PathMap::new(spec.mounts.clone()),
                 kind: EnvKind::Headless,
                 capabilities: desktop_capabilities(spec.desktop),
@@ -208,7 +208,7 @@ impl RemoteEnv {
             workspace_root: spec.workspace_root.clone(),
             skills_root: spec.skills_root.clone(),
             home_root: spec.home_root.clone(),
-            data_root: PathBuf::from(crate::env::mounts::GUEST_DATA),
+            data_root: PathBuf::from(crate::workspace_resolve::SANDBOX_DATA_ROOT),
             path_map: PathMap::new(spec.mounts.clone()),
             kind: EnvKind::Headless,
             capabilities: desktop_capabilities(spec.desktop),
@@ -427,7 +427,7 @@ mod tests {
 
     fn mount_pair() -> (Mount, Mount) {
         (
-            Mount::new("/data/sb/alice/home", "/home/pointer", false),
+            Mount::new("/host/sb/alice/home", "/home/pointer", false),
             Mount::new("/home/me/.pointer/skills", "/skills/user", true),
         )
     }
@@ -530,7 +530,7 @@ mod tests {
         let inside = volumes.path().join("alice-home");
         let outside = tempfile::tempdir().unwrap();
         let mounts = vec![
-            Mount::new(outside.path(), "/data", false),
+            Mount::new(outside.path(), "/skills/user", true),
             Mount::new(&inside, "/home/pointer", false),
         ];
 
@@ -547,7 +547,7 @@ mod tests {
         let body = build_create_body(&spec, &names);
         let sent = body["volumeMounts"].as_array().expect("volumeMounts");
         assert_eq!(sent.len(), 1, "只发有卷的挂载");
-        assert_eq!(sent[0]["path"], "/home/pointer", "不能错位成 /data");
+        assert_eq!(sent[0]["path"], "/home/pointer", "不能错位成 skills 覆盖层");
         assert_eq!(sent[0]["name"], "alice-home");
     }
 

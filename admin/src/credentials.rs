@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 use pointer_contract::{
-    key_fingerprint, model_catalog_hash, PlatformLoginCredentials, PlatformProviderModel,
+    key_fingerprint, platform_providers_hash, PlatformLoginCredentials, PlatformProviderModel,
     PlatformProviderTemplate,
 };
 
@@ -144,7 +144,9 @@ pub async fn build_for_user(
     }
 
     let tier_defaults = load_tier_defaults(store, tenant_id, user_id, &visible).await?;
-    let hash = model_catalog_hash(&catalog, &tier_defaults, &fingerprints);
+    // 哈希必须覆盖完整模板（含 modelId / 能力 / 上下文参数），否则管理端只改
+    // 模型级字段时哈希不变，客户端「相同就不重拉」会让改动永远到不了员工端。
+    let hash = platform_providers_hash(&templates, &tier_defaults, &fingerprints);
 
     Ok(PlatformLoginCredentials {
         api_key: None,
@@ -675,5 +677,56 @@ mod tests {
             .expect("after")
             .model_catalog_hash;
         assert_ne!(before, after, "换 Key 必须换哈希");
+    }
+
+    /// 只改模型级字段（能力 / 上下文长度），模型名与目录都不变：哈希必须变。
+    ///
+    /// 这是线上「管理端配了 modelId / 视觉能力，客户端永远收不到」的回归护栏：
+    /// 旧实现用只覆盖名字列表的 `model_catalog_hash`，这类改动哈希不变。
+    #[tokio::test]
+    async fn model_payload_change_changes_hash() {
+        let (store, uid, _guard) = setup().await;
+        let (provider_id, model_ids) = add_provider(&store, "qwen", "sk-qwen", &["m1"]).await;
+        grants::replace_grants(&store, &provider_id, &[Principal::All])
+            .await
+            .expect("grant provider");
+        grants::replace_grants(&store, &model_ids[0], &[Principal::All])
+            .await
+            .expect("grant model");
+
+        let before = build_for_user(&store, DEFAULT_TENANT, &uid)
+            .await
+            .expect("before");
+        assert!(before.platform_providers[0].models[0]
+            .supports_vision
+            .is_none());
+
+        resources::update_meta(
+            &store,
+            &model_ids[0],
+            "m1",
+            "",
+            r#"{"supportsVision":true,"contextBudgetTokens":131072}"#,
+        )
+        .await
+        .expect("update model");
+
+        let after = build_for_user(&store, DEFAULT_TENANT, &uid)
+            .await
+            .expect("after");
+        assert_eq!(
+            after.platform_providers[0].models[0].supports_vision,
+            Some(true),
+            "模型级字段要真的下发"
+        );
+        assert_eq!(
+            after.platform_providers[0].models[0].model_id,
+            Some(model_ids[0].clone()),
+            "modelId 必须随模板下发"
+        );
+        assert_ne!(
+            before.model_catalog_hash, after.model_catalog_hash,
+            "只改模型级字段也必须换哈希，否则客户端不会重拉"
+        );
     }
 }

@@ -355,7 +355,7 @@ async fn run_chat_turn(
         &format!("root={effective_workspace}"),
     );
 
-    // 执行环境解析：沙箱档位下工作区根是 guest 路径 `/data/workspaces…`，
+    // 执行环境解析：沙箱档位下工作区根是 guest 路径 `~/.pointer/workspaces…`，
     // 宿主路径在沙箱里不存在；local 档位原样沿用。
     //
     // 这里**不绑线程局部**：回合级上下文以不可变快照挂在 task 上（下一行 install），
@@ -464,7 +464,9 @@ async fn run_chat_turn(
     //   （`dispatch/registry.rs`、`dispatch/terminal.rs`、`ToolContextGuard`）；
     // - 请求域名 → `access_host_scope`（task-local）。
 
-    let shown_workspace = if tool_workspace != effective_workspace {
+    // 回合内一律用真实路径（工具、环境绑定、prompt 都按它走）；对外（UI 事件）
+    // 收缩成存储契约形态，否则下一回合拿 `~/...` 和绝对路径比较会反复推送。
+    let shown_workspace_real = if tool_workspace != effective_workspace {
         log::info!(
             "session workspace: selected={} tools={}",
             effective_workspace,
@@ -474,8 +476,10 @@ async fn run_chat_turn(
     } else {
         effective_workspace.clone()
     };
+    let shown_workspace =
+        contract_workspace_contract(session_user_id.as_str(), &shown_workspace_real);
     if shown_workspace.trim() != ui_workspace_before.trim() {
-        let shown_path = Path::new(shown_workspace.trim());
+        let shown_path = Path::new(shown_workspace_real.trim());
         let shown_is_sandbox = crate::session_sandbox::SessionSandbox::is_sandbox(shown_path)?;
         let is_ephemeral = ui_workspace_before.trim().is_empty()
             && (shown_is_sandbox
@@ -498,7 +502,7 @@ async fn run_chat_turn(
     // （tokio 可能在 await 之间把 future 挪到别的线程）。
     crate::storage::apply_user_runtime_overlay_to_model_settings(&mut settings, &session_user_id);
     if !effective_workspace.trim().is_empty() {
-        settings.workspace_root = shown_workspace.trim().to_string();
+        settings.workspace_root = shown_workspace_real.trim().to_string();
     }
     let tool_approval_mode = settings.tool_approval_mode.clone();
     let lead_worker_id: Option<String> = request_lead_agent_id
@@ -724,8 +728,8 @@ async fn run_chat_turn(
 /// 1. User cleared workspace (`inherit_disabled`) → default workspace
 /// 2. Non-empty payload from client → user project path
 /// 3. This conversation's persisted user pick (`workspace_user_set`)
-/// 4. Default workspace `users/{user_key}/data/workspaces/default`
-///    (`users/anon/{conversation_id}/data/workspaces/default` when anonymous).
+/// 4. Default workspace `users/{user_key}/home/.pointer/workspaces/default`
+///    (`users/anon/{conversation_id}/home/.pointer/workspaces/default` when anonymous).
 ///    Legacy `session-sandboxes/...` records fall back here — the old tree is
 ///    never recreated.
 fn resolve_run_workspace(
@@ -738,8 +742,8 @@ fn resolve_run_workspace(
     // 会话的目录」，不是「忽略本次请求的选择」。顺序反了会让会话一旦被标成
     // 「已清空」就永久锁在默认工作区，之后客户端传什么都无效。
     let payload = payload_workspace.trim();
-    if !payload.is_empty() && is_existing_workspace_dir(payload) {
-        return Ok(payload.to_string());
+    if !payload.is_empty() && is_existing_workspace_dir(session_user_id, payload) {
+        return Ok(contract_workspace_contract(session_user_id, payload));
     }
 
     if inherit_disabled {
@@ -750,19 +754,25 @@ fn resolve_run_workspace(
     if store.workspace_user_set(conversation_id).unwrap_or(false) {
         let stored = store.workspace_root(conversation_id).unwrap_or_default();
         let stored = stored.trim();
-        if is_existing_workspace_dir(stored)
-            && !crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(stored))?
+        if is_existing_workspace_dir(session_user_id, stored)
+            && !crate::session_sandbox::SessionSandbox::is_sandbox(&expand_workspace_contract(
+                session_user_id,
+                stored,
+            ))?
         {
             log::info!(
                 "resolve_run_workspace: conversation user pick conversation_id={conversation_id}: {stored}"
             );
-            return Ok(stored.to_string());
+            return Ok(contract_workspace_contract(session_user_id, stored));
         }
     } else {
         let stored = store.workspace_root(conversation_id).unwrap_or_default();
         let stored = stored.trim();
-        if is_existing_workspace_dir(stored)
-            && crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(stored))?
+        if is_existing_workspace_dir(session_user_id, stored)
+            && crate::session_sandbox::SessionSandbox::is_sandbox(&expand_workspace_contract(
+                session_user_id,
+                stored,
+            ))?
         {
             return default_workspace_display(
                 conversation_id,
@@ -775,17 +785,28 @@ fn resolve_run_workspace(
     default_workspace_display(conversation_id, session_user_id, "default workspace")
 }
 
+/// 默认项目工作区：存储 / UI 契约形态（`~/.pointer/workspaces/default`）。
 fn default_workspace_display(
     conversation_id: &str,
     session_user_id: &str,
     reason: &str,
 ) -> Result<String> {
     let path = crate::user_data_paths::default_session_workspace(session_user_id, conversation_id)?;
+    // 容器档位的默认项目是挂载进来的 guest home 下那一份（宿主背面按用户不同，
+    // 契约字符串是同一个 `~/.pointer/workspaces/default`）。
+    let display = match workspace_tier_for(session_user_id) {
+        Some(crate::env::provider::Tier::Headless | crate::env::provider::Tier::Desktop) => {
+            crate::user_data_paths::contract_workspace_for_tier(
+                crate::env::provider::Tier::Headless,
+                Path::new(crate::env::mounts::GUEST_DEFAULT_WORKSPACE),
+            )
+        }
+        _ => contract_workspace_contract(session_user_id, &path.display().to_string()),
+    };
     log::info!(
-        "resolve_run_workspace: {reason} conversation_id={conversation_id} path={}",
-        path.display()
+        "resolve_run_workspace: {reason} conversation_id={conversation_id} path={display}"
     );
-    Ok(path.display().to_string())
+    Ok(display)
 }
 
 fn stored_conversation_workspace(conversation_id: &str) -> String {
@@ -797,20 +818,65 @@ fn stored_conversation_workspace(conversation_id: &str) -> String {
         .to_string()
 }
 
+/// 当前账号的档位；解析不出来时给 `None`（调用方按「不展开」处理）。
+///
+/// 走 [`crate::env::tier_for_user`]：它是按用户解析档位的唯一入口，单测的
+/// 档位覆盖也只作用在这里。
+fn workspace_tier_for(session_user_id: &str) -> Option<crate::env::provider::Tier> {
+    crate::env::tier_for_user(session_user_id)
+}
+
+/// 契约形态（`~/...`）展开成**当前档位**的真实路径；绝对路径原样返回。
+///
+/// 家目录取不到时退回原字符串：这里只是「用之前展开一次」，判断不了就不要
+/// 猜成别的目录。
+fn expand_workspace_contract(session_user_id: &str, raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    match workspace_tier_for(session_user_id)
+        .and_then(|tier| crate::user_data_paths::home_root_for_tier(tier).ok())
+    {
+        Some(home) => crate::user_data_paths::expand_home(trimmed, &home),
+        None => std::path::PathBuf::from(trimmed),
+    }
+}
+
+/// 真实路径收缩成存储 / UI 契约形态（家目录内 `~/...`，家目录外保持绝对）。
+fn contract_workspace_contract(session_user_id: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match workspace_tier_for(session_user_id) {
+        Some(tier) => {
+            crate::user_data_paths::contract_workspace_for_tier(tier, Path::new(trimmed))
+        }
+        None => trimmed.to_string(),
+    }
+}
+
 /// 工作区路径是否可用。
 ///
-/// 沙箱档位下工作区是 **guest 路径**（`/data/workspaces/...`），宿主上不存在，
+/// 沙箱档位下工作区是 **guest 路径**（`~/.pointer/workspaces/...`），宿主上不存在，
 /// 直接 `is_dir()` 会把用户选的项目判成「不存在」并静默退回默认工作区。
 /// 这类路径交给容器里的 bind 阶段校验存在性。
-fn is_existing_workspace_dir(path: &str) -> bool {
+///
+/// 存进来的是契约形态（`~/...`）：先按档位展开，`Path::is_absolute()` 对 `~` 是 false。
+fn is_existing_workspace_dir(session_user_id: &str, path: &str) -> bool {
     let trimmed = path.trim();
-    let p = Path::new(trimmed);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let expanded = expand_workspace_contract(session_user_id, trimmed);
+    let expanded = expanded.to_string_lossy().into_owned();
+    let p = Path::new(&expanded);
     if !p.is_absolute() {
         return false;
     }
-    if crate::server_config::sandbox_tier_configured()
-        && crate::workspace_resolve::is_guest_workspace_path(trimmed)
-    {
+    let sandbox_tier = matches!(
+        workspace_tier_for(session_user_id),
+        Some(crate::env::provider::Tier::Headless | crate::env::provider::Tier::Desktop)
+    ) || crate::server_config::sandbox_tier_configured();
+    if sandbox_tier && crate::workspace_resolve::is_guest_workspace_path(&expanded) {
         return true;
     }
     // 宿主档位：目录在宿主上，问宿主视图（整机），不在业务层直接 `is_dir()`。
@@ -822,7 +888,7 @@ fn is_existing_workspace_dir(path: &str) -> bool {
 
 /// 默认项目目录在用户数据卷上是否已存在。
 ///
-/// 问的是**用户数据卷的宿主背面**：本地档位就是它本身，容器档位挂进 `/data` 的是
+/// 问的是**用户数据卷的宿主背面**：本地档位就是它本身，容器档位挂进 `~/.pointer` 的是
 /// 同一份目录（`env::mounts::ensure_data_layout` 建挂载表时就创建了）。回合开始处
 /// 还没有绑定会话环境，这里也不该为此拉容器——「默认项目建没建」是卷的布局事实。
 fn default_workspace_exists(session_user_id: &str, conversation_id: &str) -> Result<bool> {
@@ -873,18 +939,21 @@ fn ensure_workspace_at_run_start(
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    let legacy_sandbox = crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(trimmed))?;
+    // 存进来的是契约形态（`~/...`）：下面的判定和建目录都要真实路径。
+    let expanded = expand_workspace_contract(session_user_id, trimmed);
+    let expanded = expanded.to_string_lossy().into_owned();
+    let legacy_sandbox = crate::session_sandbox::SessionSandbox::is_sandbox(Path::new(&expanded))?;
     // Host-side check: this run's effective workspace is always the host form here.
     let default_workspace = crate::user_data_paths::default_workspace_host_path(
         session_user_id,
         conversation_id,
-    )? == Path::new(trimmed);
+    )? == Path::new(&expanded);
     if !legacy_sandbox && !default_workspace {
-        return Ok(trimmed.to_string());
+        return Ok(expanded);
     }
     if legacy_sandbox {
         log::info!(
-            "ensure_workspace_at_run_start: legacy session sandbox conversation_id={conversation_id} path={trimmed}; using default workspace"
+            "ensure_workspace_at_run_start: legacy session sandbox conversation_id={conversation_id} path={expanded}; using default workspace"
         );
     }
     let path = crate::user_data_paths::default_session_workspace(session_user_id, conversation_id)?;
@@ -903,6 +972,7 @@ mod workspace_tests {
     };
     use crate::chat_service::app_state::AppState;
     use crate::models::ChatMessage;
+    use std::path::Path;
 
     fn user_message(id: &str, content: &str) -> ChatMessage {
         let mut message = ChatMessage::user_text(content);
@@ -946,12 +1016,72 @@ mod workspace_tests {
         .unwrap();
 
         let normalized = resolved.replace('\\', "/");
-        assert!(
-            normalized.ends_with("users/portal-fanwei1/data/workspaces/default"),
-            "legacy sandbox must fall back to the default workspace; got {resolved}"
+        assert_eq!(
+            normalized, "~/.pointer/workspaces/default",
+            "legacy sandbox must fall back to the default workspace in contract form"
+        );
+        // 展开后就是容器里的默认项目（guest home 下那一份）。
+        let guest = crate::user_data_paths::expand_workspace_for_tier(
+            crate::env::provider::Tier::Headless,
+            &resolved,
+        )
+        .unwrap();
+        assert_eq!(
+            guest,
+            Path::new(crate::env::mounts::GUEST_DEFAULT_WORKSPACE),
+            "unexpected default workspace: {}",
+            guest.display()
         );
         assert!(!normalized.contains("session-sandboxes"));
         assert!(!legacy.exists(), "legacy sandbox must not be recreated");
+    }
+
+    /// 存 `~/...` 后解析出真实目录：local 与容器各自展开正确。
+    #[test]
+    fn stored_home_contract_resolves_to_real_workspace() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+        let host_home = temp.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(host_home.join(".pointer"));
+
+        // local：`~` 展开成宿主家目录。
+        {
+            let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Local);
+            let dir = host_home.join(".pointer/workspaces/demo");
+            std::fs::create_dir_all(&dir).unwrap();
+            let resolved = resolve_run_workspace(
+                "conv-contract-local",
+                "~/.pointer/workspaces/demo",
+                false,
+                "u-contract",
+            )
+            .unwrap();
+            assert_eq!(resolved, "~/.pointer/workspaces/demo");
+            let ensured =
+                ensure_workspace_at_run_start("conv-contract-local", &resolved, "u-contract")
+                    .unwrap();
+            assert_eq!(Path::new(&ensured), dir);
+        }
+
+        // 容器：同一份字符串展开成 guest home。
+        {
+            let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+            let resolved = resolve_run_workspace(
+                "conv-contract-headless",
+                "~/.pointer/workspaces/demo",
+                false,
+                "u-contract",
+            )
+            .unwrap();
+            assert_eq!(resolved, "~/.pointer/workspaces/demo");
+            let ensured =
+                ensure_workspace_at_run_start("conv-contract-headless", &resolved, "u-contract")
+                    .unwrap();
+            assert_eq!(ensured, "/home/pointer/.pointer/workspaces/demo");
+        }
+
+        crate::storage::clear_test_app_data_dir();
     }
 
     #[test]

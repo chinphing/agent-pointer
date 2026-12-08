@@ -197,7 +197,7 @@ fn resolved_file_size(path: &Path) -> u64 {
 
 /// 附件里的「本机绝对路径」对用户是否可见：**只有 Local 档位**才可见。
 ///
-/// 容器档位解析出来的是 guest 坐标（`/data/...`、`/home/pointer/...`）或服务端的
+/// 容器档位解析出来的是 guest 坐标（`~/.pointer/...`、`/home/pointer/...`）或服务端的
 /// 宿主路径——客户端这台机器上没有，填进 `local_abs_path` 只会让「在访达中显示 /
 /// 复制路径」点成错误。判定只看环境档位，不看路径长相。
 ///
@@ -447,7 +447,7 @@ mod tests {
         assert_eq!(atts[0].file_name, "pointer_test_valid.png");
     }
 
-    /// 容器档位的最小环境：guest `/home/pointer`、`/data` 落到宿主两棵目录。
+    /// 容器档位的最小环境：guest `/home/pointer`、`~/.pointer` 落到宿主两棵目录。
     struct VolumeEnv {
         map: crate::env::PathMap,
         home: PathBuf,
@@ -558,7 +558,7 @@ mod tests {
         }
     }
 
-    /// S7：容器里写到 `/data/workspaces/...` 的产物要登记成 `data:` 相对键 + 短 ID，
+    /// S7：容器里写到 `~/.pointer/workspaces/...` 的产物要登记成 `data:` 相对键 + 短 ID，
     /// 而不是退化成宿主绝对路径（容器重建即断）。
     #[test]
     fn container_data_volume_output_becomes_data_rel_with_short_id() {
@@ -572,11 +572,11 @@ mod tests {
         let inner = VolumeEnv {
             map: crate::env::PathMap::new(vec![
                 crate::env::Mount::new(&home_host, "/home/pointer", false),
-                crate::env::Mount::new(&data_host, "/data", false),
+                crate::env::Mount::new(&data_host, "/home/pointer/.pointer", false),
             ]),
             home: PathBuf::from("/home/pointer"),
-            data: PathBuf::from("/data"),
-            workspace: PathBuf::from("/data/workspaces"),
+            data: PathBuf::from("/home/pointer/.pointer"),
+            workspace: PathBuf::from("/home/pointer/.pointer/workspaces"),
         };
         let session = crate::env::SessionEnv::try_new(
             std::sync::Arc::new(inner),
@@ -594,7 +594,7 @@ mod tests {
         fs::create_dir_all(host_file.parent().expect("parent")).expect("dir");
         fs::write(&host_file, bytes).expect("write");
 
-        let atts = attachments_from_reply_paths(&["/data/workspaces/x/f4755a4a7c9e_fw.txt".into()]);
+        let atts = attachments_from_reply_paths(&["/home/pointer/.pointer/workspaces/x/f4755a4a7c9e_fw.txt".into()]);
         assert_eq!(atts.len(), 1);
         assert_eq!(
             atts[0].storage_rel_path.as_deref(),

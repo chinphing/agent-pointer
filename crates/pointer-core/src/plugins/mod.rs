@@ -115,12 +115,14 @@ pub fn org_plugins_dir(env: &dyn crate::env::Environment) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// 工作区级插件根目录 `<workspace>/.pointer/plugins`（不存在时创建）。
+/// 工作区级插件根目录 `<workspace>/.pointer/plugins`。
+///
+/// **只解析路径，不创建目录**：发现是只读的，没有插件的仓库不该凭空长出
+/// `.pointer/plugins`。目录是否存在由调用方判定（见 [`discover_plugin_dirs`]）；
+/// 将来「安装工作区插件」的入口自己负责建目录。
 pub fn workspace_plugins_dir(ctx: &crate::session_ctx::SessionCtx) -> Result<PathBuf> {
     let root = crate::tools::file::resolve_tool_workspace_root(ctx)?;
-    let dir = root.join(WORKSPACE_PLUGINS_DIR_NAME);
-    ctx.io().create_dir_all(&dir)?;
-    Ok(dir)
+    Ok(root.join(WORKSPACE_PLUGINS_DIR_NAME))
 }
 
 /// 把插件记录里的路径翻到当前环境自己的一侧。
@@ -178,10 +180,13 @@ pub fn discover_plugin_dirs(
             }
         }
     }
+    // 工作区级与用户级三桶同一口径：**先判存在再扫**，扫描不创建目录。
     if let Ok(workspace) = workspace_plugins_dir(ctx) {
-        for path in list_child_paths(io, &workspace)? {
-            if path_is_dir(io, &path) && path_is_file(io, &path.join(PLUGIN_MANIFEST_FILE)) {
-                out.push((path, PluginScope::Workspace));
+        if path_is_dir(io, &workspace) {
+            for path in list_child_paths(io, &workspace)? {
+                if path_is_dir(io, &path) && path_is_file(io, &path.join(PLUGIN_MANIFEST_FILE)) {
+                    out.push((path, PluginScope::Workspace));
+                }
             }
         }
     }
@@ -304,4 +309,73 @@ fn list_child_paths(
         .collect();
     out.sort();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
+    use super::*;
+    use crate::env::SessionEnv;
+    use crate::session_ctx::SessionCtx;
+    use std::fs;
+
+    /// 隔离会话：`{tmp}/home` 是用户 home，`{tmp}/ws` 是工作区。
+    fn test_ctx(tmp: &Path) -> (SessionCtx, PathBuf) {
+        // 环境构造会规范化路径（macOS `/var` → `/private/var`），先规范化再拼。
+        let root = tmp.canonicalize().expect("canonical tmp");
+        let ws = root.join("ws");
+        let session = SessionEnv::open_roots(
+            "plugin-discovery",
+            root.join("home"),
+            root.join("data"),
+            &ws,
+        )
+        .expect("session");
+        let ctx = SessionCtx::new(session.environment(), "test", "", ws.clone());
+        (ctx, ws)
+    }
+
+    /// 回归：扫描是只读的——工作区里没有 `.pointer/plugins` 时既不创建目录，也不报错。
+    #[test]
+    fn discovery_does_not_create_workspace_plugins_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, ws) = test_ctx(tmp.path());
+        let plugins_dir = ws.join(WORKSPACE_PLUGINS_DIR_NAME);
+        assert!(!plugins_dir.exists(), "夹具前提：工作区里没有插件目录");
+
+        let found = discover_plugin_dirs(&ctx).expect("discovery must not fail");
+
+        assert!(found.is_empty(), "没有插件时不该发现任何目录: {found:?}");
+        assert!(
+            !plugins_dir.exists(),
+            "只读扫描不该创建工作区插件目录 {}",
+            plugins_dir.display()
+        );
+        // `workspace_plugins_dir` 本身也只解析路径，不落盘。
+        let resolved = workspace_plugins_dir(&ctx).expect("workspace plugins path");
+        assert_eq!(resolved, plugins_dir);
+        assert!(!resolved.exists(), "解析路径不该创建目录");
+    }
+
+    /// 工作区里已有 `.pointer/plugins/<id>/pointer-plugin.toml` 时仍能发现（作用域 = workspace）。
+    #[test]
+    fn discovery_finds_workspace_plugin_when_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, ws) = test_ctx(tmp.path());
+        let plugin_dir = ws
+            .join(WORKSPACE_PLUGINS_DIR_NAME)
+            .join("com.example.ws");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(
+            plugin_dir.join(PLUGIN_MANIFEST_FILE),
+            "[plugin]\nid = \"com.example.ws\"\nname = \"工作区插件\"\nversion = \"1.0.0\"\napi_version = \"v1\"\n",
+        )
+        .unwrap();
+
+        let found = discover_plugin_dirs(&ctx).expect("discovery must not fail");
+
+        assert_eq!(found, vec![(plugin_dir, PluginScope::Workspace)]);
+    }
 }

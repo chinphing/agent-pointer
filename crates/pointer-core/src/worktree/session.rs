@@ -39,7 +39,7 @@ pub fn create_for_conversation(
         log::info!(
             "worktree: git via session environment conversation={conversation_id} source={source}"
         );
-        let manager = WorktreeManager::with_root(PathBuf::from("/data/worktrees"));
+        let manager = WorktreeManager::with_root(PathBuf::from("/home/pointer/.pointer/worktrees"));
         let env: Arc<dyn crate::env::Environment> = env;
         return with_git_env(env, || {
             create_with_manager(
@@ -71,7 +71,7 @@ pub fn create_for_conversation(
 /// `keep_owner` answers "is this owning conversation still alive?" and decides
 /// whether an old checkout survives pruning.
 ///
-/// `source_workspace` is a host path on the local tier, or a guest `/data/...` path
+/// `source_workspace` is a host path on the local tier, or a guest `~/.pointer/...` path
 /// when [`super::git::with_git_env`] has bound the session environment. Callers
 /// must run this inside [`super::git::with_git_env`]: git has no implicit
 /// environment of its own.
@@ -90,7 +90,7 @@ pub fn create_with_manager(
     if source.is_empty() {
         bail!("请先选择项目目录，再创建 worktree");
     }
-    // Local sources are host paths. Guest `/data/...` sources run only while
+    // Local sources are host paths. Guest `~/.pointer/...` sources run only while
     // [`super::git::with_git_env`] has bound the session environment.
     let created = manager.create(&CreateWorktree {
         source_cwd: PathBuf::from(source),
@@ -137,7 +137,7 @@ fn resolve_source_for_conversation(
 fn manager_for_conversation(conversation_id: &str) -> Result<WorktreeManager> {
     let uid = crate::conversation_store::global_store()?.session_user_id(conversation_id)?;
     // Sandbox users: keep managed trees under the user data volume so guest
-    // path `/data/worktrees/...` stays consistent. Local keeps app_data/worktrees.
+    // path `~/.pointer/worktrees/...` stays consistent. Local keeps app_data/worktrees.
     // 档位解析失败不能退回 local：那会把沙箱会话的托管 checkout 建到宿主目录。
     let cfg = crate::env::provider::ProviderConfig::from_env()?;
     let is_sandbox = cfg
@@ -151,7 +151,7 @@ fn manager_for_conversation(conversation_id: &str) -> Result<WorktreeManager> {
     if is_sandbox {
         let data = crate::user_data_paths::user_data_host_root(&uid, conversation_id)?;
         let root = data.join("worktrees");
-        // 用户数据卷的目录由会话环境建：宿主路径先翻成 guest（`/data/worktrees`），
+        // 用户数据卷的目录由会话环境建：宿主路径先翻成 guest（`~/.pointer/worktrees`），
         // 再让容器里的环境落盘；宿主路径只留给后面在宿主上跑的 git 用。
         let env = crate::env::session_env::env_for_conversation(conversation_id).ok_or_else(|| {
             anyhow::anyhow!(
@@ -202,7 +202,7 @@ pub fn remove_for_workspace(source_workspace: &str, root: &str) -> Result<()> {
 
 /// Describe `workspace_root` when it is a linked worktree.
 ///
-/// Guest `/data/...` paths run git in the conversation's session environment.
+/// Guest `~/.pointer/...` paths run git in the conversation's session environment.
 pub fn inspect_workspace(
     workspace_root: &str,
     conversation_id: Option<&str>,
@@ -231,7 +231,7 @@ pub fn inspect_workspace(
     );
     let env: Arc<dyn crate::env::Environment> = env;
     with_git_env(env, || {
-        super::inspect_with_root(&path_buf, Some(std::path::Path::new("/data/worktrees")))
+        super::inspect_with_root(&path_buf, Some(std::path::Path::new("/home/pointer/.pointer/worktrees")))
     })
 }
 
@@ -258,7 +258,7 @@ pub fn remove_for_conversation(
         log::info!(
             "worktree: remove via session environment conversation={conversation_id} path={workspace_root}"
         );
-        let manager = WorktreeManager::with_root(PathBuf::from("/data/worktrees"));
+        let manager = WorktreeManager::with_root(PathBuf::from("/home/pointer/.pointer/worktrees"));
         let env: Arc<dyn crate::env::Environment> = env;
         return with_git_env(env, || {
             remove_for_conversation_with_manager(&manager, conversation_id, workspace_root)

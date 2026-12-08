@@ -347,7 +347,7 @@ fn resolve_pointer_home_no_create(raw: Option<&str>) -> Option<PathBuf> {
 
 /// Inject `DATA_DIR` into a terminal child env map.
 ///
-/// A bound session gets that session's data root (container: `/data`).
+/// A bound session gets that session's data root (container: `~/.pointer`).
 /// Without a session, the process app-data directory remains.
 pub fn apply_data_dir_env(
     session_env: Option<&dyn crate::env::Environment>,

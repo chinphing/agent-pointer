@@ -203,7 +203,7 @@ mod tests {
     }
 
     /// webhook 入站附件落盘走**用户卷环境**：字节落在 `env.data_root()` 下，
-    /// 用同一个环境能原样读回来（容器档位下 `/data` 就是这棵目录的挂载源）。
+    /// 用同一个环境能原样读回来（容器档位下 `~/.pointer` 就是这棵目录的挂载源）。
     #[test]
     fn webhook_upload_lands_in_the_user_volume_env() {
         let _data_dir_guard = crate::storage::test_app_data_dir_lock();

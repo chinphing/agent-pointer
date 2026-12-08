@@ -5,12 +5,13 @@
 //! | 宿主 | guest | 权限 |
 //! |---|---|---|
 //! | `{base}/{user_key}-home` | `/home/pointer` | rw |
-//! | `{base}/{user_key}-data` | `/data` | rw |
 //! | `{app_data}/skills` | `/home/pointer/.pointer/skills/system` | ro（admin 会话 rw） |
 //! | `{app_data}/org-skills` | `/home/pointer/.pointer/skills/org` | ro（admin 会话 rw） |
 //!
-//! 容器里的工作区是 `/data` 或 `/home/pointer` 下用户选中的目录。
-//! 没有选中目录时，工作区是 `/data/workspaces/default`。宿主目录不挂进容器。
+//! 用户数据根就是 home 下的 `.pointer`（`/home/pointer/.pointer`）：宿主 `{…}-home/.pointer`
+//! 与容器里的 `/home/pointer/.pointer` 是**同一份目录**，所以只挂 home 一个卷。
+//! 容器里的工作区是 `~/.pointer/workspaces` 下用户选中的目录；没有选中目录时是
+//! `/home/pointer/.pointer/workspaces/default`。宿主目录不挂进容器。
 //! Local 档位不用这份 bind 表（系统/企业技能靠物化）；只在容器内叠只读层。
 //! Admin（`is_admin_session`）会话：全部挂载 rw，便于在 org 树内安装 `.venv`。
 //! Python 字节码经 `PYTHONPYCACHEPREFIX` 写到 home 下可写缓存，避免只读技能旁建 `__pycache__`。
@@ -20,25 +21,22 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use super::pathmap::Mount;
-use crate::user_data_paths::{user_data_host, user_home_host};
+use crate::user_data_paths::user_home_host;
 
-/// Deprecated guest alias (old single-volume layout). New mounts use
-/// [`GUEST_DATA`]; keep the constant so tests can assert it is **not** mounted.
-pub const GUEST_WORKSPACE: &str = "/workspace";
-pub const GUEST_DATA: &str = "/data";
+/// Data root directory name under the user home (host and guest).
+pub const POINTER_DIR: &str = ".pointer";
 pub const GUEST_HOME: &str = "/home/pointer";
 pub const GUEST_SKILLS: &str = "/skills";
 pub const GUEST_PLUGINS: &str = "/plugins";
-pub const GUEST_WORKSPACES_ROOT: &str = "/data/workspaces";
 /// Default project cwd under the workspaces catalog (not the catalog root itself).
-pub const GUEST_DEFAULT_WORKSPACE: &str = "/data/workspaces/default";
+pub const GUEST_DEFAULT_WORKSPACE: &str = crate::workspace_resolve::SANDBOX_DEFAULT_WORKSPACE;
 /// Guest overlay for bundled system skills (read-only on top of home).
 pub const GUEST_SYSTEM_SKILLS: &str = "/home/pointer/.pointer/skills/system";
 /// Guest overlay for enterprise org skills cache (read-only on top of home).
 pub const GUEST_ORG_SKILLS: &str = "/home/pointer/.pointer/skills/org";
 pub const DEFAULT_WORKSPACE_SLUG: &str = "default";
 
-/// Layout directories created under the host data volume.
+/// Layout directories created under the host data root (`{home}/.pointer`).
 pub const DATA_LAYOUT_DIRS: &[&str] = &[
     "workspaces",
     "workspaces/default",
@@ -151,7 +149,8 @@ impl MountPlan {
         }
 
         let home_host = user_home_host(users_root, session_user_id, conversation_id)?;
-        let data_host = user_data_host(users_root, session_user_id, conversation_id)?;
+        // 数据根是 home 下的 `.pointer`：不单独挂卷，容器里就是 `/home/pointer/.pointer`。
+        let data_host = home_host.join(POINTER_DIR);
         std::fs::create_dir_all(&home_host)
             .with_context(|| format!("create home {}", home_host.display()))?;
         // Writable Python bytecode cache (skills on ro overlays cannot write __pycache__).
@@ -172,10 +171,7 @@ impl MountPlan {
             );
         }
 
-        let mut mounts = vec![
-            Mount::new(home_host.clone(), GUEST_HOME, false),
-            Mount::new(data_host, GUEST_DATA, false),
-        ];
+        let mut mounts = vec![Mount::new(home_host.clone(), GUEST_HOME, false)];
         // Container sessions only: overlay shared skill trees on top of home.
         // LocalEnv does not consume this bind table.
         push_skills_overlay(
@@ -259,7 +255,7 @@ pub fn volume_names_for(session_user_id: &str, conversation_id: &str) -> (String
     }
 }
 
-/// Create the fixed data layout on the host backing directory.
+/// Create the fixed data layout on the host backing directory (`{home}/.pointer`).
 pub fn ensure_data_layout(data_host: &Path) -> Result<()> {
     for rel in DATA_LAYOUT_DIRS {
         let path = data_host.join(rel);
@@ -267,6 +263,19 @@ pub fn ensure_data_layout(data_host: &Path) -> Result<()> {
             .with_context(|| format!("create data layout dir {}", path.display()))?;
     }
     Ok(())
+}
+
+/// 挂载表里数据根的**宿主路径**：home 挂载的宿主目录 + `.pointer`。
+///
+/// 数据根不再是独立挂载点，所以只能从 home 挂载推出来。容器档位下这就是
+/// `/home/pointer/.pointer` 的宿主背面。
+pub fn data_host_from_mounts(mounts: &[Mount]) -> Result<PathBuf> {
+    let home = mounts
+        .iter()
+        .find(|mount| mount.guest == Path::new(GUEST_HOME))
+        .map(|mount| mount.host.clone())
+        .ok_or_else(|| anyhow::anyhow!("挂载计划里没有 home 对应的宿主目录"))?;
+    Ok(home.join(POINTER_DIR))
 }
 
 #[cfg(test)]
@@ -282,16 +291,22 @@ mod tests {
     }
 
     #[test]
-    fn session_plan_has_home_data_and_optional_system_skills_ro() {
+    fn session_plan_mounts_only_home_and_optional_skill_overlays() {
         let dir = tempfile::tempdir().unwrap();
         let mounts = MountPlan::for_session(dir.path(), "alice", "c-1", &roots()).unwrap();
-        assert!(mounts.len() >= 2, "at least home+data");
         assert_eq!(mounts[0].guest, PathBuf::from(GUEST_HOME));
         assert!(!mounts[0].read_only);
         assert!(mounts[0].host.ends_with("home"));
-        assert_eq!(mounts[1].guest, PathBuf::from(GUEST_DATA));
-        assert!(mounts[1].host.join("workspaces").is_dir());
-        assert!(mounts[1].host.join("memories").is_dir());
+        // 数据根在 home 里，不再是独立挂载点。
+        let data_host = data_host_from_mounts(&mounts).expect("data host");
+        assert_eq!(data_host, mounts[0].host.join(POINTER_DIR));
+        assert!(data_host.join("workspaces").is_dir());
+        assert!(data_host.join("workspaces").join(DEFAULT_WORKSPACE_SLUG).is_dir());
+        assert!(data_host.join("memories").is_dir());
+        assert!(
+            mounts.iter().all(|m| m.guest != Path::new(crate::workspace_resolve::SANDBOX_DATA_ROOT)),
+            "数据根不单独挂载"
+        );
         let system = mounts.iter().find(|m| m.guest == PathBuf::from(GUEST_SYSTEM_SKILLS));
         if let Some(system) = system {
             assert!(system.read_only, "system skills overlay must be read-only");
@@ -303,8 +318,8 @@ mod tests {
             assert!(org.host.is_dir());
         }
         assert!(
-            mounts.iter().filter(|m| !m.read_only).count() == 2,
-            "only home+data are writable"
+            mounts.iter().filter(|m| !m.read_only).count() == 1,
+            "only home is writable"
         );
     }
 
@@ -388,7 +403,11 @@ mod tests {
         let a = MountPlan::for_session(dir.path(), "alice", "c-1", &[]).unwrap();
         let b = MountPlan::for_session(dir.path(), "alice", "c-2", &[]).unwrap();
         assert_eq!(a[0].host, b[0].host, "home 跨会话共享");
-        assert_eq!(a[1].host, b[1].host, "data 跨会话共享");
+        assert_eq!(
+            data_host_from_mounts(&a).unwrap(),
+            data_host_from_mounts(&b).unwrap(),
+            "data 跨会话共享"
+        );
     }
 
     #[test]
@@ -397,7 +416,10 @@ mod tests {
         let a = MountPlan::for_session(dir.path(), "", "c-1", &[]).unwrap();
         let b = MountPlan::for_session(dir.path(), "", "c-2", &[]).unwrap();
         assert_ne!(a[0].host, b[0].host);
-        assert_ne!(a[1].host, b[1].host);
+        assert_ne!(
+            data_host_from_mounts(&a).unwrap(),
+            data_host_from_mounts(&b).unwrap()
+        );
         assert!(a[0].host.to_string_lossy().contains("anon"));
     }
 
@@ -407,7 +429,10 @@ mod tests {
         let a = MountPlan::for_session(dir.path(), "alice", "c-1", &[]).unwrap();
         let b = MountPlan::for_session(dir.path(), "bob", "c-1", &[]).unwrap();
         assert_ne!(a[0].host, b[0].host);
-        assert_ne!(a[1].host, b[1].host);
+        assert_ne!(
+            data_host_from_mounts(&a).unwrap(),
+            data_host_from_mounts(&b).unwrap()
+        );
     }
 
     #[test]
@@ -415,10 +440,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mounts = MountPlan::for_session(dir.path(), "alice", "c-1", &roots()).unwrap();
         let map = PathMap::new(mounts);
-        let guest = PathBuf::from("/data/workspaces/demo/a.txt");
+        let guest = PathBuf::from(crate::workspace_resolve::SANDBOX_DEFAULT_WORKSPACE);
         let host = map.to_host(&guest).expect("to_host");
         assert!(
-            host.ends_with("workspaces/demo/a.txt") || host.ends_with("workspaces\\demo\\a.txt")
+            host.ends_with("workspaces/default") || host.ends_with("workspaces\\default")
+        );
+        assert!(
+            host.starts_with(dir.path().canonicalize().unwrap()),
+            "{host:?}"
         );
         assert_eq!(map.to_agent(&host).expect("to_agent"), guest);
         assert!(map
@@ -439,8 +468,7 @@ mod tests {
             Some(project.path()),
         )
         .unwrap();
-        assert!(mounts.iter().all(|m| m.guest != Path::new(GUEST_WORKSPACE)));
-        assert!(mounts.iter().any(|m| m.guest == Path::new(GUEST_DATA)));
+        assert!(mounts.iter().any(|m| m.guest == Path::new(GUEST_HOME)));
         assert!(!mounts.iter().any(|m| m.host == project.path()));
     }
 
@@ -463,8 +491,8 @@ mod tests {
             .all(|m| m.guest != PathBuf::from(GUEST_PLUGINS)));
         assert_eq!(
             mounts.iter().filter(|m| !m.read_only).count(),
-            2,
-            "home+data writable; plugins not mounted"
+            1,
+            "home writable; plugins not mounted"
         );
     }
 

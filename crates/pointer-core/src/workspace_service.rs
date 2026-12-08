@@ -76,7 +76,9 @@ pub fn list_directories(
     env: Option<Arc<dyn Environment>>,
 ) -> Result<WorkspaceListResult> {
     let policy = policy_for_user(session_user_id)?;
+    // `parent` 可能是契约形态（`~/...`）：列目录前先按档位展开成真实路径。
     let parent_path = resolve_list_parent(&policy, parent)?;
+    let parent_path = normalize_incoming_workspace_path(session_user_id, &parent_path)?;
     ensure_allowed_selection(session_user_id, &policy, &parent_path)?;
 
     let entries = match env {
@@ -85,8 +87,7 @@ pub fn list_directories(
         }
         Some(_) | None
             if parent_path.starts_with('/')
-                && (parent_path.starts_with("/data")
-                    || parent_path.starts_with("/home/pointer")
+                && (parent_path.starts_with("/home/pointer")
                     || parent_path.starts_with("/skills")) =>
         {
             // 沙箱 guest 路径却没有会话环境：拒绝回落宿主，避免列错盘。
@@ -116,7 +117,8 @@ pub fn create_directory(
     }
     let name = name.trim();
     validate_new_dir_name(name, &policy)?;
-    let parent_path = parent.trim().to_string();
+    // `parent` 可能是契约形态（`~/...`）：建目录前先按档位展开。
+    let parent_path = normalize_incoming_workspace_path(session_user_id, parent.trim())?;
     ensure_allowed_selection(session_user_id, &policy, &parent_path)?;
     let child = join_display_path(&parent_path, name);
 
@@ -147,18 +149,19 @@ pub fn select_workspace(
     env: Option<Arc<dyn Environment>>,
 ) -> Result<WorkspaceSelectResult> {
     let policy = policy_for_user(session_user_id)?;
-    let path = normalize_incoming_workspace_path(session_user_id, selection.path.trim())?;
+    let cfg = ProviderConfig::from_env().context("read environment config")?;
+    let uid = session_user_id.trim();
+    let resolved = cfg.resolve(if uid.is_empty() { None } else { Some(uid) })?;
+    // 进来可能是契约形态（`~/...`）或绝对路径；归一后一律是当前档位的真实路径。
+    let path = normalize_incoming_workspace_path_for_tier(resolved.tier, uid, selection.path.trim())?;
     ensure_allowed_selection(session_user_id, &policy, &path)?;
 
     // Sandbox: catalog root is browsable but not a project cwd.
     // Local: selection range stays unrestricted (including catalog root).
-    if crate::workspace_resolve::is_sandbox_workspaces_catalog(&path) {
-        let cfg = ProviderConfig::from_env()?;
-        let uid = session_user_id.trim();
-        let resolved = cfg.resolve(if uid.is_empty() { None } else { Some(uid) })?;
-        if matches!(resolved.tier, Tier::Headless | Tier::Desktop) {
-            bail!("请选择或新建 /data/workspaces 下的项目目录，不能使用总根");
-        }
+    if crate::workspace_resolve::is_sandbox_workspaces_catalog(&path)
+        && matches!(resolved.tier, Tier::Headless | Tier::Desktop)
+    {
+        bail!("请选择或新建 ~/.pointer/workspaces 下的项目目录，不能使用总根");
     }
 
     match env {
@@ -179,13 +182,15 @@ pub fn select_workspace(
         }
     }
 
+    // 存储 / UI 契约：家目录内 `~/...`，家目录外保持绝对路径。
+    let stored = crate::user_data_paths::contract_workspace_for_tier(resolved.tier, Path::new(&path));
     log::info!(
-        "workspace_service: selected workspace user_key={} path={path}",
+        "workspace_service: selected workspace user_key={} path={stored}",
         user_key(session_user_id)
     );
     Ok(WorkspaceSelectResult {
-        path: path.clone(),
-        display_path: path,
+        path: stored.clone(),
+        display_path: stored,
     })
 }
 
@@ -215,7 +220,10 @@ pub fn resolve_create_project_workspace(
     };
 
     if !use_catalog_child {
-        return Ok(requested);
+        return Ok(crate::user_data_paths::contract_workspace_for_tier(
+            resolved.tier,
+            Path::new(&requested),
+        ));
     }
 
     let path = match resolved.tier {
@@ -255,7 +263,10 @@ pub fn resolve_create_project_workspace(
         "workspace_service: ensured project dir user_key={} path={path}",
         user_key(session_user_id)
     );
-    Ok(path)
+    Ok(crate::user_data_paths::contract_workspace_for_tier(
+        resolved.tier,
+        Path::new(&path),
+    ))
 }
 
 /// Build a ResolvedWorkspace for a conversation/project path.
@@ -265,7 +276,8 @@ pub fn resolve_workspace(
     env: Option<Arc<dyn Environment>>,
 ) -> Result<ResolvedWorkspace> {
     let policy = policy_for_user(session_user_id)?;
-    let path = workspace_path.trim().to_string();
+    // 存进来的可能是契约形态（`~/...`）：解析成 ResolvedWorkspace 之前先展开。
+    let path = normalize_incoming_workspace_path(session_user_id, workspace_path.trim())?;
     ensure_allowed_selection(session_user_id, &policy, &path)?;
     let data_root = match env.as_ref().map(|e| e.kind()) {
         Some(crate::env::EnvKind::Local) | None => None,
@@ -313,7 +325,8 @@ fn normalize_incoming_workspace_path(session_user_id: &str, path: &str) -> Resul
     normalize_incoming_workspace_path_for_tier(resolved.tier, uid, path)
 }
 
-/// 档位相关的归一化：沙箱档位把默认项目的宿主路径映射成 guest `/data/workspaces/default`。
+/// 档位相关的归一化：沙箱档位把默认项目的宿主路径映射成 guest
+/// `/home/pointer/.pointer/workspaces/default`。
 ///
 /// 默认项目判定失败（app data / 身份不可解析）时返回 `Err`：把「判断不出来」
 /// 当成「不是默认项目」会让宿主路径在沙箱档位被原样下发。
@@ -322,15 +335,24 @@ fn normalize_incoming_workspace_path_for_tier(
     uid: &str,
     path: &str,
 ) -> Result<String> {
+    // 进来的写法可能是契约形态（`~/...`）或绝对路径：先按**当前档位**展开，
+    // 后面的默认项目映射、技能目录映射、范围校验才都在真实路径上做。
+    // 家目录取不到时退回原字符串，让后面的校验给出带路径的报错。
+    let expanded = match crate::user_data_paths::home_root_for_tier(tier) {
+        Ok(home) => crate::user_data_paths::expand_home(path, &home)
+            .to_string_lossy()
+            .into_owned(),
+        Err(_) => path.trim().to_string(),
+    };
     Ok(match tier {
-        Tier::Local => path.to_string(),
+        Tier::Local => expanded,
         Tier::Headless | Tier::Desktop => {
             // The default project stores the host form of `data/workspaces/default`.
-            // Inside a sandbox that is the mounted `/data` tree.
-            if crate::user_data_paths::is_default_workspace_path(uid, "", Path::new(path))? {
+            // Inside a sandbox that is the mounted home (`/home/pointer/.pointer`).
+            if crate::user_data_paths::is_default_workspace_path(uid, "", Path::new(&expanded))? {
                 crate::env::mounts::GUEST_DEFAULT_WORKSPACE.to_string()
             } else {
-                normalize_sandbox_workspace_path(uid, path)
+                normalize_sandbox_workspace_path(uid, &expanded)
             }
         }
     })
@@ -338,17 +360,26 @@ fn normalize_incoming_workspace_path_for_tier(
 
 /// 会话行上保存的「默认项目」工作区写法。
 ///
-/// 与界面选择工作区写回的口径一致：本地档位是宿主路径，沙箱档位是 guest
-/// `/data/workspaces/default`。空工作区回填（启动 reconcile / 会话创建）必须走
-/// 这里，不要自己拼第三种写法，否则同一用户的会话会出现两种路径形态。
+/// 与界面选择工作区写回的口径一致：一律是存储契约形态
+/// `~/.pointer/workspaces/default`（宿主与容器同一个字符串）。空工作区回填
+/// （启动 reconcile / 会话创建）必须走这里，不要自己拼第三种写法，否则同一用户
+/// 的会话会出现两种路径形态。
 pub(crate) fn default_project_workspace_display(session_user_id: &str) -> Result<String> {
     let uid = session_user_id.trim();
-    let host = crate::user_data_paths::default_workspace_host_path(uid, "")?
-        .to_string_lossy()
-        .into_owned();
-    let cfg = ProviderConfig::from_env().context("read environment config")?;
-    let resolved = cfg.resolve(if uid.is_empty() { None } else { Some(uid) })?;
-    normalize_incoming_workspace_path_for_tier(resolved.tier, uid, &host)
+    // 档位按**用户**解析（`tier_for_user`），不是部署默认：同一进程里不同账号
+    // 可能一个走宿主、一个走容器。
+    let tier = crate::env::tier_for_user(uid).unwrap_or(Tier::Local);
+    // 容器档位的默认项目就是挂载进来的 guest home 下那一份；宿主背面各用户不同，
+    // 契约字符串是同一个。
+    let real = match tier {
+        Tier::Local => crate::user_data_paths::default_workspace_host_path(uid, "")?,
+        Tier::Headless | Tier::Desktop => {
+            PathBuf::from(crate::env::mounts::GUEST_DEFAULT_WORKSPACE)
+        }
+    };
+    Ok(crate::user_data_paths::contract_workspace_for_tier(
+        tier, &real,
+    ))
 }
 
 fn ensure_allowed_selection(
@@ -360,18 +391,57 @@ fn ensure_allowed_selection(
     let uid = session_user_id.trim();
     let resolved = cfg.resolve(if uid.is_empty() { None } else { Some(uid) })?;
     match resolved.tier {
-        Tier::Local => ensure_local_selection(policy, path),
+        Tier::Local => {
+            // local：`~` 按**宿主**家目录展开，再走可选根 / 已存在目录判定。
+            // 家目录根与 `local_workspace_policy` 同源（`host_home_dir`），不用
+            // `dirs::home_dir()`——它不认 `POINTER_HOME` 覆盖。
+            let expanded = match crate::storage::host_home_dir() {
+                Ok(home) => crate::user_data_paths::validate_workspace_for_tier(
+                    resolved.tier,
+                    path,
+                    &home,
+                )?,
+                Err(_) => PathBuf::from(path.trim()),
+            };
+            ensure_local_selection(policy, &expanded.to_string_lossy())
+        }
         Tier::Headless | Tier::Desktop => {
-            if looks_like_host_absolute_path(path) {
-                log::warn!(
-                    "workspace_service: rejected host path for sandbox user_key={}",
-                    user_key(session_user_id)
-                );
+            // 容器：家目录相对写法（`~/.pointer/workspaces/x`）和宿主绝对路径都走
+            // 档位校验——超范围要给出带路径的明确报错，而不是一句笼统提示。
+            // `~` 展开成容器家目录（挂载表固定 `/home/pointer`），与宿主同一个字符串。
+            let trimmed = path.trim();
+            if crate::workspace_resolve::is_sandbox_user_skill_workspace(trimmed) {
+                return Ok(());
             }
-            reject_sandbox_host_path(path)?;
-            Ok(())
+            if uses_home_relative_contract(trimmed) {
+                if looks_like_host_absolute_path(trimmed) {
+                    log::warn!(
+                        "workspace_service: rejected host path for sandbox user_key={}",
+                        user_key(session_user_id)
+                    );
+                }
+                let guest_home = Path::new(crate::env::mounts::GUEST_HOME);
+                crate::user_data_paths::validate_workspace_for_tier(
+                    resolved.tier,
+                    trimmed,
+                    guest_home,
+                )?;
+                return Ok(());
+            }
+            // 其余 guest 形态（`/home/pointer/.pointer/workspaces/**`、相对名）按
+            // 挂载点判定。
+            reject_sandbox_host_path(trimmed)
         }
     }
+}
+
+/// 容器档位：这条路径是否属于「家目录相对」契约（要按档位范围校验）。
+///
+/// `~...` 是新写法；宿主绝对路径必须给出带路径的拒绝文案。其余 guest 形态
+/// （`/home/pointer/.pointer/workspaces/**`、相对名）仍由 [`reject_sandbox_host_path`] 判定。
+fn uses_home_relative_contract(path: &str) -> bool {
+    let trimmed = path.trim();
+    trimmed.starts_with('~') || looks_like_host_absolute_path(trimmed)
 }
 
 fn ensure_local_selection(policy: &WorkspacePolicy, path: &str) -> Result<()> {
@@ -501,8 +571,8 @@ mod tests {
 
     #[test]
     fn join_paths_keep_posix_style() {        assert_eq!(
-            join_display_path("/data/workspaces", "demo"),
-            "/data/workspaces/demo"
+            join_display_path("/home/pointer/.pointer/workspaces", "demo"),
+            "/home/pointer/.pointer/workspaces/demo"
         );
     }
 
@@ -518,14 +588,94 @@ mod tests {
         let _lock = crate::storage::test_app_data_dir_lock();
         let tmp = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(tmp.path().to_path_buf());
+        let host_home = tmp.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(host_home.join(".pointer"));
         // Force local tier so we don't need a sandbox env.
         std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "local");
         let path = resolve_create_project_workspace("u-create", "Demo App", "", None).unwrap();
+        // 存储 / UI 契约：新建项目返回 `~/.pointer/workspaces/<slug>`。
+        assert_eq!(path, "~/.pointer/workspaces/Demo-App", "got {path}");
+        // 落盘的仍是真实目录（展开后才碰文件系统）。
+        let real =
+            crate::user_data_paths::expand_workspace_for_tier(Tier::Local, &path).unwrap();
+        assert!(real.is_dir(), "got {}", real.display());
+        assert_eq!(real, host_home.join(".pointer/workspaces/Demo-App"));
+        std::env::remove_var("POINTER_SERVER_ENVIRONMENT_PROVIDER");
+        crate::storage::clear_test_app_data_dir();
+    }
+
+    /// 存储 / UI 契约：家目录内选中的目录收缩成 `~/...`，家目录外保持绝对路径。
+    #[test]
+    fn select_workspace_returns_home_contract_form() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(tmp.path().to_path_buf());
+        let host_home = tmp.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(host_home.join(".pointer"));
+        std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "local");
+
+        let inside = host_home.join(".pointer/workspaces/demo");
+        std::fs::create_dir_all(&inside).unwrap();
+        let picked = select_workspace(
+            "u-contract",
+            &WorkspaceSelection {
+                path: inside.display().to_string(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(picked.path, "~/.pointer/workspaces/demo");
+        assert_eq!(picked.display_path, "~/.pointer/workspaces/demo");
+
+        // 选择器把契约形态原样交回来也要认：同一个工作区只有一种写法。
+        let again = select_workspace(
+            "u-contract",
+            &WorkspaceSelection {
+                path: "~/.pointer/workspaces/demo".to_string(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(again.path, "~/.pointer/workspaces/demo");
+
+        // 家目录外：保持绝对路径（local 允许，容器档位由校验拒绝）。
+        let outside = tmp.path().join("outside-project");
+        std::fs::create_dir_all(&outside).unwrap();
+        let kept = select_workspace(
+            "u-contract",
+            &WorkspaceSelection {
+                path: outside.display().to_string(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(kept.path, outside.display().to_string());
+
+        std::env::remove_var("POINTER_SERVER_ENVIRONMENT_PROVIDER");
+        crate::storage::clear_test_app_data_dir();
+    }
+
+    /// `parent` 传契约形态（`~/...`）时先展开再列目录。
+    #[test]
+    fn list_directories_expands_home_contract() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(tmp.path().to_path_buf());
+        let host_home = tmp.path().join("host-home");
+        let _home = crate::storage::TestPointerHome::set(host_home.join(".pointer"));
+        std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "local");
+
+        let catalog = host_home.join(".pointer/workspaces");
+        std::fs::create_dir_all(catalog.join("demo")).unwrap();
+
+        let listed = list_directories("u-contract", Some("~/.pointer/workspaces"), None).unwrap();
+        assert_eq!(listed.parent, catalog.display().to_string());
         assert!(
-            path.replace('\\', "/").ends_with("workspaces/Demo-App"),
-            "got {path}"
+            listed.entries.iter().any(|entry| entry.name == "demo"),
+            "got {:?}",
+            listed.entries
         );
-        assert!(std::path::Path::new(&path).is_dir());
+
         std::env::remove_var("POINTER_SERVER_ENVIRONMENT_PROVIDER");
         crate::storage::clear_test_app_data_dir();
     }
@@ -552,5 +702,21 @@ mod tests {
             "local tier keeps the host path"
         );
         crate::storage::clear_test_app_data_dir();
+    }
+
+    /// 容器档位：`~` 写法与宿主绝对路径走「家目录相对 + 档位校验」；
+    /// 其余 guest 形态（`/home/pointer/.pointer/workspaces/**`、相对名）仍走挂载点判定。
+    #[test]
+    fn container_contract_covers_home_relative_and_host_paths() {
+        assert!(uses_home_relative_contract("~/.pointer/workspaces/demo"));
+        assert!(uses_home_relative_contract("  ~/proj  "));
+        assert!(uses_home_relative_contract("/Users/x/proj"));
+        // guest 坐标（容器里的 `~/.pointer/...`）不走「家目录相对」契约，
+        // 交给 `reject_sandbox_host_path` 按挂载点判定。
+        assert!(!uses_home_relative_contract(
+            "/home/pointer/.pointer/workspaces/demo"
+        ));
+        assert!(!uses_home_relative_contract("demo"));
+        assert!(!uses_home_relative_contract(""));
     }
 }

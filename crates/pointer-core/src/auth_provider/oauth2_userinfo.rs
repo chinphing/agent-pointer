@@ -663,7 +663,7 @@ subject_path = "/unionId"
             .and(path("/oauth/userinfo"))
             .and(query_param("access_token", "tok-2"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "data": {"user": {"id": 4242}, "issuer": "https://idp.example.com"},
+                "payload": {"user": {"id": 4242}, "issuer": "https://idp.example.com"},
                 "error": null
             })))
             .mount(&server)
@@ -687,8 +687,8 @@ encoding = "form"
 [userinfo]
 url = "{base}/oauth/userinfo"
 token_auth = "query"
-subject_path = "/data/user/id"
-issuer_path = "/data/issuer"
+subject_path = "/payload/user/id"
+issuer_path = "/payload/issuer"
 error = {{ kind = "path_present", path = "/error" }}
 "#,
             base = server.uri()
@@ -702,7 +702,7 @@ error = {{ kind = "path_present", path = "/error" }}
             .expect("userinfo succeeds");
         assert_eq!(identity.subject, "4242");
         assert_eq!(identity.issuer.as_deref(), Some("https://idp.example.com"));
-        assert_eq!(identity.claims["data"]["user"]["id"], json!(4242));
+        assert_eq!(identity.claims["payload"]["user"]["id"], json!(4242));
     }
 
     #[tokio::test]

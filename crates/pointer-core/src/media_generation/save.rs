@@ -33,7 +33,7 @@ pub async fn download_url_to_file(client: &reqwest::Client, url: &str, dest: &Pa
     }
     let bytes = resp.bytes().await.context("read download body")?;
     // 落盘走宿主环境：`dest` 是用户卷的**宿主**路径（`save_generated_bytes` 给的），
-    // 沙箱档位下容器里的 `/data` 就是这棵目录的挂载源。
+    // 沙箱档位下容器里的 `~/.pointer` 就是这棵目录的挂载源。
     crate::env::process_io()
         .write_file(dest, &bytes)
         .with_context(|| format!("write {}", dest.display()))?;

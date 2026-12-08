@@ -248,26 +248,30 @@ mod tests {
         assert!(projects_a[0].is_default);
         assert!(projects_b[0].is_default);
         assert_ne!(projects_a[0].id, projects_b[0].id);
-        assert_ne!(projects_a[0].workspace_root, projects_b[0].workspace_root);
-        assert!(projects_a[0].workspace_root.contains("user-a"));
-        assert!(projects_b[0].workspace_root.contains("user-b"));
+        // 存储契约：两个用户看到的是**同一个**字符串 `~/.pointer/workspaces/default`，
+        // 宿主背面各自落在自己的用户树下（容器里 `~` 各指各的 home）。
         for project in [&projects_a[0], &projects_b[0]] {
-            assert!(
-                project
-                    .workspace_root
-                    .replace('\\', "/")
-                    .ends_with("/data/workspaces/default"),
-                "default project must point at the user data tree; got {}",
-                project.workspace_root
-            );
+            assert_eq!(project.workspace_root, "~/.pointer/workspaces/default");
         }
+        let host_a = crate::user_data_paths::default_workspace_host_path("user-a", "")
+            .unwrap()
+            .display()
+            .to_string();
+        let host_b = crate::user_data_paths::default_workspace_host_path("user-b", "")
+            .unwrap()
+            .display()
+            .to_string();
+        assert_ne!(host_a, host_b);
+        assert!(host_a.replace('\\', "/").contains("user-a"));
+        assert!(host_b.replace('\\', "/").contains("user-b"));
         assert!(store
             .load_project(&projects_a[0].id, &ListScope::User("user-b".into()))
             .unwrap()
             .is_none());
     }
 
-    /// 会话行上保存的默认工作区写法：本地档位宿主路径，沙箱档位 guest 形态。
+    /// 会话行上保存的默认工作区写法：存储契约形态 `~/.pointer/workspaces/default`
+    /// （宿主与容器共用同一个字符串），历史行仍可能是宿主绝对路径或 guest 绝对路径。
     fn assert_is_user_default_workspace(workspace_root: &str, uid: &str) {
         let host = crate::user_data_paths::default_workspace_host_path(uid, "")
             .unwrap()
@@ -275,9 +279,10 @@ mod tests {
             .to_string();
         assert!(
             workspace_root == host
-                || workspace_root == crate::env::mounts::GUEST_DEFAULT_WORKSPACE,
+                || workspace_root == crate::env::mounts::GUEST_DEFAULT_WORKSPACE
+                || workspace_root == "~/.pointer/workspaces/default",
             "conversation workspace {workspace_root:?} is neither the host default ({host}) \
-             nor the guest default for {uid}"
+             nor the guest default nor the home contract for {uid}"
         );
     }
 
@@ -310,6 +315,54 @@ mod tests {
         assert!(!store
             .adopt_default_project_if_unset("conv-api", uid)
             .unwrap());
+    }
+
+    /// 默认项目归一：`~/.pointer/workspaces/default` 与真实路径不能变成两行。
+    #[test]
+    fn default_project_converges_to_home_contract_without_duplicate_rows() {
+        let _lock = crate::storage::test_app_data_dir_lock();
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let uid = "user-contract";
+        let host_default = crate::user_data_paths::default_workspace_host_path(uid, "")
+            .unwrap()
+            .display()
+            .to_string();
+        assert!(
+            host_default.replace('\\', "/").ends_with("/.pointer/workspaces/default"),
+            "前置：宿主默认路径形状不对：{host_default}"
+        );
+
+        // 历史行：项目表与会话表都存宿主绝对路径。
+        store
+            .create_project("默认项目", &host_default, uid)
+            .unwrap();
+        let mut conv = sample_conv("conv-contract", "C", "c");
+        conv.session_user_id = uid.into();
+        conv.workspace_root = host_default.clone();
+        store
+            .save_meta_all_with_platform_user(&[(&conv).into()], Some(uid))
+            .unwrap();
+
+        store.reconcile_default_projects().unwrap();
+
+        let projects = store
+            .load_projects(&ListScope::User(uid.into()), None, 20)
+            .unwrap()
+            .items;
+        let roots: Vec<&str> = projects.iter().map(|p| p.workspace_root.as_str()).collect();
+        let defaults: Vec<_> = projects.iter().filter(|p| p.is_default).collect();
+        assert_eq!(defaults.len(), 1, "默认项目只能有一行：{roots:?}");
+        assert_eq!(defaults[0].workspace_root, "~/.pointer/workspaces/default");
+        assert!(
+            !projects.iter().any(|p| p.workspace_root == host_default),
+            "宿主绝对路径必须归一到契约形态：{roots:?}"
+        );
+        assert_eq!(
+            store.workspace_root("conv-contract").unwrap(),
+            "~/.pointer/workspaces/default"
+        );
     }
 
     /// 回填归属只认会话行自己的 `session_user_id`，不认调用方。
@@ -416,7 +469,8 @@ mod tests {
         let default_id = projects[0].id.clone();
         let expected_root = projects[0].workspace_root.clone();
         assert!(!default_id.is_empty());
-        assert!(expected_root.replace('\\', "/").ends_with("users/portal-fanwei1/data/workspaces/default"));
+        // 默认项目存的是存储契约形态，宿主与容器同一个字符串。
+        assert_eq!(expected_root, "~/.pointer/workspaces/default");
 
         // A folder the user picked themselves must never be rewritten.
         let custom = store

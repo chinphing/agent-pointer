@@ -7,7 +7,7 @@
 //! 2. Parameter placement and naming — endpoint URLs, HTTP method, client auth
 //!    style, and the exact parameter names (`grantType`, `clientId`, …).
 //! 3. Field paths — restricted JSON pointers to the access token and the
-//!    subject (`/accessToken`, `/unionId`, `/data/user/id`).
+//!    subject (`/accessToken`, `/unionId`, `/payload/user/id`).
 //! 4. Error detection — a closed enum ([`ErrorRule`]): non-2xx status, a path
 //!    that must equal a value, or a path that must be absent/zero.
 //!

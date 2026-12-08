@@ -609,12 +609,12 @@ pub trait Environment: Send + Sync {
 
     /// Active project/worktree path in this Environment namespace.
     ///
-    /// For sandboxes this is a compatibility default (`/data/workspaces`); the
+    /// For sandboxes this is a compatibility default (`~/.pointer/workspaces`); the
     /// authoritative per-conversation root lives in `ResolvedWorkspace`.
     fn workspace_root(&self) -> &Path;
     fn skills_root(&self) -> &Path;
     fn home_root(&self) -> &Path;
-    /// Persistent user data root (`/data` in sandbox). Local returns an empty path.
+    /// Persistent user data root (`~/.pointer` in sandbox). Local returns an empty path.
     fn data_root(&self) -> &Path {
         Path::new("")
     }
@@ -789,9 +789,9 @@ struct TestDeniedEnv {
 impl TestDeniedEnv {
     fn new() -> Self {
         Self {
-            workspace: PathBuf::from("/data/workspaces"),
+            workspace: PathBuf::from("/home/pointer/.pointer/workspaces"),
             home: PathBuf::from("/home/pointer"),
-            data: PathBuf::from("/data"),
+            data: PathBuf::from("/home/pointer/.pointer"),
             skills: PathBuf::from("/skills"),
             map: PathMap::identity(),
         }
@@ -987,8 +987,8 @@ pub fn ensure_host_execution_allowed(conversation_id: &str, what: &str) -> Resul
 
 /// 指定工作区的宿主环境。只用于本地档位：路径就是本机路径。
 ///
-/// 沙箱档位的项目和数据在容器里的 `/data` 卷上，不是本机目录的 bind mount。
-/// 容器路径必须走会话环境，不要用这个函数去打开 `/data/...`。
+/// 沙箱档位的项目和数据在容器里的 `~/.pointer` 卷上，不是本机目录的 bind mount。
+/// 容器路径必须走会话环境，不要用这个函数去打开 `~/.pointer/...`。
 pub fn host_env_at(root: &std::path::Path) -> Arc<dyn Environment> {
     Arc::new(local::LocalEnv::new(root.to_path_buf()))
 }
@@ -1324,7 +1324,7 @@ pub fn is_bound() -> bool {
 /// 3. 该会话缓存里的环境（后台任务 / 阻塞线程）；
 /// 4. 调用方给的值——**按环境能力采信**，见 `client_fallback_workspace`。
 ///
-/// 前三处都是会话内路径（容器里是 `/data/workspaces`）。第 4 处是客户端存下来的
+/// 前三处都是会话内路径（容器里是 `~/.pointer/workspaces`）。第 4 处是客户端存下来的
 /// 路径，只有能翻译进本会话环境时才进提示词；翻不过去就返回空串——宁可让提示词
 /// 说「未绑定」，也不能把模型指到一个当前环境里不存在的路径上。
 pub fn prompt_workspace_root(conversation_id: &str, fallback: &str) -> String {
@@ -1390,7 +1390,7 @@ fn client_fallback_workspace(
 fn resolve_client_workspace(env: &dyn Environment, fallback: &str) -> Option<String> {
     let path = std::path::Path::new(fallback);
     let map = env.path_map();
-    // 客户端存的是**宿主**路径：翻成环境内路径（容器里是 `/data/workspaces`）才可用。
+    // 客户端存的是**宿主**路径：翻成环境内路径（容器里是 `~/.pointer/workspaces`）才可用。
     if let Ok(mapped) = map.to_agent(path) {
         let mapped = mapped.display().to_string();
         if !mapped.trim().is_empty() {
@@ -1581,11 +1581,11 @@ mod tests {
         ) -> EnvdEnv {
             EnvdEnv::stub_for_tests(EnvdEnvSpec {
                 envd_url: "http://127.0.0.1:9".into(),
-                workspace_root: PathBuf::from(super::mounts::GUEST_WORKSPACES_ROOT),
+                workspace_root: PathBuf::from(crate::workspace_resolve::SANDBOX_WORKSPACES_ROOT),
                 skills_root: PathBuf::from("/home/pointer/.pointer/skills"),
                 home_root: PathBuf::from(super::mounts::GUEST_HOME),
-                data_root: PathBuf::from(super::mounts::GUEST_DATA),
-                path_map: PathMap::new(vec![Mount::new(tmp, super::mounts::GUEST_DATA, false)]),
+                data_root: PathBuf::from(crate::workspace_resolve::SANDBOX_DATA_ROOT),
+                path_map: PathMap::new(vec![Mount::new(tmp, crate::workspace_resolve::SANDBOX_DATA_ROOT, false)]),
                 kind,
                 capabilities,
                 enforce_guest_map: true,
@@ -1769,19 +1769,16 @@ mod tests {
     fn io_for_path_routes_guest_paths_to_the_session_and_host_paths_to_the_process() {
         let tmp = tempfile::tempdir().expect("tmp");
         let host_home = tmp.path().join("home");
-        let host_data = tmp.path().join("data");
         let host_ws = tmp.path().join("ws");
-        for dir in [&host_home, &host_data, &host_ws] {
+        for dir in [&host_home, &host_ws] {
             std::fs::create_dir_all(dir).expect("dir");
         }
-        let map = PathMap::new(vec![
-            Mount::new(&host_home, "/home/pointer", false),
-            Mount::new(&host_data, "/data", false),
-        ]);
+        // 只挂 home：数据根 `/home/pointer/.pointer` 是 home 下的目录，不是独立挂载点。
+        let map = PathMap::new(vec![Mount::new(&host_home, "/home/pointer", false)]);
         let inner = Arc::new(MappedWriteEnv {
             map,
             home: PathBuf::from("/home/pointer"),
-            data: PathBuf::from("/data"),
+            data: PathBuf::from("/home/pointer/.pointer"),
             workspace: host_ws,
         });
         let session = SessionEnv::wrap("io-for-path", "conv-io-path", inner).expect("session");
@@ -1890,13 +1887,13 @@ mod tests {
         crate::env::session_env::remember_env_for_test(&id, inner);
         let host = "/tmp/pointer-chat-verify/docker-data/session-sandboxes/local-admin";
         let got = prompt_workspace_root(&id, host);
-        assert_eq!(got, "/data/workspaces");
+        assert_eq!(got, "/home/pointer/.pointer/workspaces");
         assert!(!got.contains("pointer-chat-verify"), "{got}");
     }
 
     /// 第 4 级兜底：容器档位（非桌面入口）下客户端传宿主路径 → 不采信。
     ///
-    /// 容器里的坐标是 guest（`/data/workspaces`），宿主路径在容器里根本不存在；
+    /// 容器里的坐标是 guest（`~/.pointer/workspaces`），宿主路径在容器里根本不存在；
     /// 把它写进提示词，模型照着用就会报「路径不存在」。
     #[test]
     fn client_fallback_rejects_host_path_in_container_env() {
@@ -2105,7 +2102,7 @@ mod tests {
         // headless 档位下没绑定会话环境时，绝不能静默回落宿主。
         let env = test_denied_env();
         assert_eq!(env.kind(), EnvKind::Headless);
-        assert_eq!(env.workspace_root(), Path::new("/data/workspaces"));
+        assert_eq!(env.workspace_root(), Path::new("/home/pointer/.pointer/workspaces"));
         let err = env
             .exec(
                 &["/bin/echo".to_string(), "hi".to_string()],
@@ -2208,14 +2205,14 @@ mod tests {
     ///
     /// 这一维度不是分类癖。上一版豁免表只有「模块 + 处数」，`media/store.rs` 那行写着
     /// 「媒体库落盘在应用数据目录」也照样过——而它实际写的是用户数据卷
-    /// `{app_data}/users/{key}/data/attachments/{conv}`。写日志和写 500MB 附件
+    /// `{app_data}/users/{key}/home/.pointer/attachments/{conv}`。写日志和写 500MB 附件
     /// 在旧表里长得一模一样，所以这一列必须是被强制的枚举，不是注释。
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum HostResourceKind {
         /// 系统资源：`{app_data}` 下的配置 / 日志 / 会话库 / 缓存、宿主 OS 探测、
         /// 桌面能力、临时目录。丢了可以重建，不属于任何用户。
         System,
-        /// 用户文件：用户数据卷（`{app_data}/users/{key}/home`、`.../data`）、工作区、
+        /// 用户文件：用户数据卷（`{app_data}/users/{key}/home` 及其中的 `.pointer`）、工作区、
         /// 用户技能 / 插件目录（`~/.pointer/skills`、`~/.pointer/plugins`），以及宿主
         /// 文件选择器 / CLI 给出的路径。写错会丢用户数据，所以每条都要写清迁移路径。
         UserVolume,
@@ -2228,7 +2225,7 @@ mod tests {
     ///
     /// - **模块路径**：以 `/` 结尾按**目录前缀**匹配，否则按文件精确匹配。
     /// - **资源类型**：见 [`HostResourceKind`]；`UserVolume` 条目的迁移说明不许为空。
-    /// - **具名资源**：必须写出**具体路径形态**（如 `users/{key}/data/attachments/{conv}`），
+    /// - **具名资源**：必须写出**具体路径形态**（如 `users/{key}/home/.pointer/attachments/{conv}`），
     ///   不许写「媒体库」「应用数据」这类笼统说法——笼统说法正是上一版漏掉用户卷落盘的原因。
     ///   不是文件系统的资源（桌面能力、进程环境）要写明是哪个 API。
     /// - **理由**：这一层为什么需要宿主，不要写「历史原因」。
@@ -2287,7 +2284,7 @@ mod tests {
         ("tools/terminal_askpass.rs", System, "`host::temp` 下的口令桥接文件", "口令桥接仍在文件里，用户会话入口已拒绝", "", 1),
         ("ui_locale.rs", System, "宿主界面语言（`defaults`）", "读宿主语言", "", 1),
         ("unix_locale.rs", System, "宿主区域设置（`locale` / `defaults`）", "探测宿主区域设置", "", 2),
-        ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}`（`home` / `data` / `attachments/{conv}` / `memories`）", "**保留项**：用户卷路径的**定义处**——`users_root()` / `home` / `data` 的推导、建目录与跨用户拷贝是挂载表的输入，`env.home_root()` / `data_root()` 也由它给；消费方一律从环境取根，定义本身留在这里", "保留项：定义处不迁；迁的是消费方——本轮媒体尾巴（`media/*`、`webhook_attachment`、`media_generation/save`）与 `user_tree` 已全部改走环境（40）；main 的 `install_sources` 要区分「env 配了但目录不存在」（配错，WARN）与「一个都没找到」（正常，降级），目录存在与否只有宿主知道，再 +1 = 41；共享桶链接的摘除已交给 `skills/shared_link::remove_bucket_link`（junction 感知），本文件不再按平台分支；local 档位共用宿主目录（`host_layout` 读 `host_home_dir` / `app_data_dir`）与 `known_users` 补 local 操作者，再 +2 = 43；宿主布局复用启动建好的三桶时用 `symlink_metadata` 判「已存在」（断链也算，避免重指），再 +2 = 45", 45),
+        ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}/home`（数据根是其中的 `.pointer`：`workspaces` / `attachments/{conv}` / `memories` …）", "**保留项**：用户卷路径的**定义处**——`users_root()` / `home` / `data` 的推导、建目录与跨用户拷贝是挂载表的输入，`env.home_root()` / `data_root()` 也由它给；消费方一律从环境取根，定义本身留在这里", "保留项：定义处不迁；迁的是消费方——本轮媒体尾巴（`media/*`、`webhook_attachment`、`media_generation/save`）与 `user_tree` 已全部改走环境（40）；main 的 `install_sources` 要区分「env 配了但目录不存在」（配错，WARN）与「一个都没找到」（正常，降级），目录存在与否只有宿主知道，再 +1 = 41；共享桶链接的摘除已交给 `skills/shared_link::remove_bucket_link`（junction 感知），本文件不再按平台分支；local 档位共用宿主目录（`host_layout` 读 `host_home_dir` / `app_data_dir`）与 `known_users` 补 local 操作者，再 +2 = 43；宿主布局复用启动建好的三桶时用 `symlink_metadata` 判「已存在」（断链也算，避免重指），再 +2 = 45；工作区路径的档位校验（`validate_workspace_for_tier`）必须 `canonicalize` 才能拦下 `..` 逃逸与指向范围外的软链——路径是 `home_root` 拼出来的（宿主档位是宿主家目录、容器档位是 `/home/pointer`），真实落点只有宿主知道，再 +2 = 47；默认工作区 `{home}/.pointer/workspaces/default` 必须由建布局时**真的建出来**（`default_workspace_host_path` 只做路径推导），再 +1 = 48", 48),
         ("workspace_service.rs", UserVolume, "宿主主目录下的工作区根（本地档位的目录选择器：列目录 / 建目录 / 选择校验）", "**保留项**：本地档位的目录选择器浏览的就是宿主文件系统（用户主目录、任意项目目录），会话环境只看得见该用户的 `home` / `data`，答不了「宿主上有哪些目录」；沙箱档位已全程走 `env`。这一层也不许构造整机环境（`session_layers_do_not_open_the_host_environment` 守着），所以本地分支的宿主访问只能留在这里并写明理由", "本地档位要改成 env 回答，前提是选择器只列会话环境可见的根（产品口径变更）；可选根已改走具名资源 `storage::host_home_dir()`（`dirs::home_dir()` 不再出现在本文件），宿主直连 7 → 6", 6),
     ];
 
@@ -2889,7 +2886,7 @@ mod tests {
     ///
     /// `Volume` 拿到的是宿主上的用户两棵树，和 `Bootstrap` 实现相同，但理由不同：
     /// **必须在容器之前落盘**。新会话的第一条消息就带附件时容器还没建，文件必须先写进
-    /// 用户卷（容器建好后 `/data` 就是这份卷的挂载源）。登记在这里的每一处都要说清
+    /// 用户卷（容器建好后 `/home/pointer` 就是这份卷的挂载源，数据根是其中的 `.pointer`）。登记在这里的每一处都要说清
     /// 「为什么不能等容器」；别处拿 Volume 等于绕开容器直接写宿主。
     const VOLUME_CALLERS: &[(&str, &str)] = &[(
         "media/store.rs",
@@ -2921,7 +2918,7 @@ mod tests {
         ),
         (
             "pointer-core/src/chat_service/session_inner.rs",
-            "默认项目目录存在性：问的是用户数据卷的宿主背面（容器档位挂进 `/data` 的是同一份目录），回合开始处还没有会话环境，不为此拉容器",
+            "默认项目目录存在性：问的是用户数据卷的宿主背面（容器档位挂进 `/home/pointer/.pointer` 的是同一份目录），回合开始处还没有会话环境，不为此拉容器",
             2,
         ),
         (

@@ -10,6 +10,10 @@
 #
 # 环境变量：
 #   POINTER_ADMIN_STATIC_DIR   默认 ./web；指向不存在的位置会拒绝启动
+#   POINTER_ADMIN_BASE_DIR     默认脚本所在目录；二进制 / PID / 日志都放这里
+#   POINTER_ADMIN_BIN          默认 pointer-admin；下游构建（如
+#                              pointer-admin-enterprise）用它换成自己的名字，
+#                              复用同一套 start/stop/restart/status
 #   其余（DB_URL / DATA_DIR / OAUTH_SECRET / ADDR …）原样透传，脚本不猜
 #   也可以把这些写进二进制同目录的 .env（进程启动时自动读取，OS 环境优先）
 #
@@ -17,13 +21,15 @@
 
 set -u
 
-BASE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-BIN="$BASE_DIR/pointer-admin"
-PID_FILE="$BASE_DIR/pointer-admin.pid"
-LOG_FILE="$BASE_DIR/pointer-admin.log"
+BASE_DIR="${POINTER_ADMIN_BASE_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
+BIN_NAME="${POINTER_ADMIN_BIN:-pointer-admin}"
+TAG="${BIN_NAME%.exe}"
+BIN="$BASE_DIR/$BIN_NAME"
+PID_FILE="$BASE_DIR/$TAG.pid"
+LOG_FILE="$BASE_DIR/$TAG.log"
 
-log() { echo "[pointer-admin] $*"; }
-fail() { echo "[pointer-admin] $*" >&2; exit 1; }
+log() { echo "[$TAG] $*"; }
+fail() { echo "[$TAG] $*" >&2; exit 1; }
 
 read_pid() {
   [ -f "$PID_FILE" ] || return 1

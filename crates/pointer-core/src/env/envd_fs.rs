@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn urlencode_keeps_slashes() {
-        assert_eq!(urlencode("/data/a b"), "/data/a%20b");
+        assert_eq!(urlencode("/home/pointer/.pointer/a b"), "/home/pointer/.pointer/a%20b");
     }
 
     #[test]

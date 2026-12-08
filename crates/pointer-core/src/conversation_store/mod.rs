@@ -1960,7 +1960,7 @@ fn reconcile_default_project_for_user(conn: &Connection, session_user_id: &str) 
     };
     let uid = session_user::normalize_session_user_id(session_user_id);
     // `display` 与界面选择工作区同一口径：本地档位宿主路径，沙箱档位
-    // guest `/data/workspaces/default`。写死宿主路径会让同一用户出现两种形态。
+    // guest `~/.pointer/workspaces/default`。写死宿主路径会让同一用户出现两种形态。
     // 接口创建的会话（POST /api/chat 等）没有工作区，右侧工作区面板因此空白。
     // 归属只认会话行自己的 `session_user_id`，绝不按当前登录者回填。
     let adopted = conn.execute(
@@ -1977,7 +1977,7 @@ fn reconcile_default_project_for_user(conn: &Connection, session_user_id: &str) 
     }
     // 历史上按「宿主路径」写进会话的默认工作区（沙箱档位下会被
     // `SelectedHost` 拒掉）就地纠正成当前档位的写法。按路径形状认
-    // `.../data/workspaces/default`，用户自己选的项目目录不动。
+    // `.../.pointer/workspaces/default`，用户自己选的项目目录不动。
     {
         let host_default = crate::user_data_paths::default_workspace_host_path(uid, "")?
             .to_string_lossy()
@@ -1995,8 +1995,8 @@ fn reconcile_default_project_for_user(conn: &Connection, session_user_id: &str) 
             "UPDATE conversations SET workspace_root = ?1
              WHERE trim(session_user_id) = ?2
                AND workspace_root != ?1
-               AND (workspace_root LIKE '%/data/workspaces/default'
-                    OR workspace_root LIKE '%\\data\\workspaces\\default')",
+               AND (workspace_root LIKE '%/.pointer/workspaces/default'
+                    OR workspace_root LIKE '%\\.pointer\\workspaces\\default')",
             params![display, uid],
         )?;
         if fixed > 0 {
@@ -2018,7 +2018,7 @@ fn reconcile_default_project_for_user(conn: &Connection, session_user_id: &str) 
 }
 
 /// Ensure the signed-in user has exactly one default project pointing at their
-/// `users/{user_key}/data/workspaces/default` directory. Returns the project id
+/// `users/{user_key}/home/.pointer/workspaces/default` directory. Returns the project id
 /// plus its host workspace root.
 fn ensure_default_project_for_user(
     conn: &Connection,
@@ -2029,13 +2029,26 @@ fn ensure_default_project_for_user(
         return Ok(None);
     }
     // 默认项目存的是「界面看到的那个路径」：本地档位宿主路径，沙箱档位
-    // guest `/data/workspaces/default`。写死宿主路径会让沙箱档位下的新建
+    // guest `~/.pointer/workspaces/default`。写死宿主路径会让沙箱档位下的新建
     // 会话带着宿主路径进来，被 `SelectedHost` 校验直接拒掉。
     let root = crate::workspace_service::default_project_workspace_display(uid)?;
     if root.is_empty() {
         return Ok(None);
     }
     let now = chrono::Utc::now().timestamp_millis();
+
+    // 默认项目只认一种写法：`~/.pointer/workspaces/default`。历史行写的是宿主
+    // 绝对路径（`/Users/x/.pointer/workspaces/default`），形状一样却不是同一个
+    // 字符串——不归一会让同一个默认项目在列表里变成两行。用户自己选的项目目录
+    // 形状不同，不会被这条 SQL 碰到。
+    conn.execute(
+        "UPDATE projects SET workspace_root = ?1, updated_at_ms = ?2
+         WHERE trim(session_user_id) = ?3
+           AND workspace_root != ?1
+           AND (workspace_root LIKE '%/.pointer/workspaces/default'
+                OR workspace_root LIKE '%\\.pointer\\workspaces\\default')",
+        params![root, now, uid],
+    )?;
 
     // One-shot alignment: an existing default project keeps its row id but moves
     // to the current default workspace. Only `is_default = 1` rows are touched —

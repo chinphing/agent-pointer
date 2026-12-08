@@ -2,7 +2,7 @@
 //!
 //! Storage follows the execution environment. Local writes
 //! `{app_data}/turn-baselines/{conversation_id}/{turn_id}/{sha256(path)}.txt`.
-//! A sandbox writes `{data_root}/turn-baselines/...` (guest `/data/turn-baselines`).
+//! A sandbox writes `{data_root}/turn-baselines/...` (guest `~/.pointer/turn-baselines`).
 //! Each baseline has a sibling `.path` file recording `data:` or `home:` plus the
 //! relative segment. A stored host absolute path is refused and not opened.
 //! and `summary.json` for the page-footer file list (written once when the UI
@@ -104,7 +104,7 @@ fn sandbox_baseline_env(env: &dyn crate::env::Environment) -> bool {
     !env.path_map().is_host_passthrough()
 }
 
-/// 基线目录跟着执行环境走。沙箱写在自己的 `/data/turn-baselines`，本地写应用数据目录。
+/// 基线目录跟着执行环境走。沙箱写在自己的 `~/.pointer/turn-baselines`，本地写应用数据目录。
 fn baseline_root(
     env: &dyn crate::env::Environment,
     conversation_id: &str,
@@ -664,6 +664,24 @@ fn path_needs_session_env(workspace_root: &Path, path: &str) -> bool {
         || crate::workspace_resolve::looks_like_sandbox_guest_path(path)
 }
 
+/// 存储契约（`~/...`）展开：优先按会话环境的家目录，其次宿主家目录。
+///
+/// 前端只传契约形态，真实路径只有后端知道（容器里 `~` 是 `/home/pointer`）。
+fn expand_contract_root(conversation_id: &str, workspace_root: &Path) -> PathBuf {
+    let text = workspace_root.to_string_lossy();
+    let trimmed = text.trim();
+    if !trimmed.starts_with('~') {
+        return workspace_root.to_path_buf();
+    }
+    let home = crate::env::session_env::env_for_conversation(conversation_id)
+        .map(|env| env.home_root().to_path_buf())
+        .or_else(|| crate::storage::host_home_dir().ok());
+    match home {
+        Some(home) => crate::user_data_paths::expand_home(trimmed, &home),
+        None => workspace_root.to_path_buf(),
+    }
+}
+
 /// 沙箱路径走已缓存的会话环境。本机路径走宿主。
 ///
 /// 不调用 `effective_env()`：沙箱部署下未绑定会得到 `DeniedEnv`。
@@ -770,7 +788,7 @@ pub struct TurnFileDiff {
 /// Diff this turn's baseline against the next later baseline for the same path,
 /// or the current file when no later snapshot exists.
 ///
-/// Web and the desktop client both call this. Guest `/data/...` paths are read
+/// Web and the desktop client both call this. Guest `~/.pointer/...` paths are read
 /// through the cached session environment. Host paths are read on the host.
 /// Relative paths join `workspace_root` from the caller.
 pub fn turn_file_diff(
@@ -779,6 +797,9 @@ pub fn turn_file_diff(
     workspace_root: &Path,
     path: &str,
 ) -> Result<TurnFileDiff> {
+    // 调用方给的是存储契约形态（`~/...`）：判定宿主/沙箱与拼真实路径之前先展开。
+    let expanded_root = expand_contract_root(conversation_id, workspace_root);
+    let workspace_root = expanded_root.as_path();
     let env = env_for_turn_file_diff(conversation_id, workspace_root, path)?;
     // 工作区根也问环境：宿主档位就是宿主 realpath，沙箱档位在容器里 realpath。
     // 解析不出来（目录已被删）时按原样用，交给下面按基线判定。
@@ -1038,7 +1059,7 @@ mod tests {
     #[test]
     fn guest_diff_without_session_env_errors() {
         let conv = format!("guest-miss-{}", uuid::Uuid::new_v4());
-        let err = turn_file_diff(&conv, "u1", Path::new("/data/workspaces/proj"), "src/a.txt")
+        let err = turn_file_diff(&conv, "u1", Path::new("/home/pointer/.pointer/workspaces/proj"), "src/a.txt")
             .unwrap_err();
         assert!(err.to_string().contains("没有会话环境"), "{err}");
     }
@@ -1067,15 +1088,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         crate::storage::set_test_app_data_dir(dir.path().join("app"));
         let conv = format!("guest-diff-{}", uuid::Uuid::new_v4());
-        let project = "/data/workspaces/proj/src/a.rs";
-        let env = std::sync::Arc::new(GuestDiffEnv::new("/data/workspaces"));
+        let project = "/home/pointer/.pointer/workspaces/proj/src/a.rs";
+        let env = std::sync::Arc::new(GuestDiffEnv::new("/home/pointer/.pointer/workspaces"));
         env.put(project, b"now\n");
         {
             let _guard = TurnBaselineGuard::enter(&conv, "u1");
             ensure_baseline(env.as_ref(), Path::new(project), "old\n").unwrap();
         }
         assert!(
-            env.has_under("/data/turn-baselines/"),
+            env.has_under("/home/pointer/.pointer/turn-baselines/"),
             "sandbox baseline must stay in the session environment"
         );
         assert!(
@@ -1084,7 +1105,7 @@ mod tests {
         );
         crate::env::session_env::remember_env_for_test(&conv, env.clone());
         let diff =
-            turn_file_diff(&conv, "u1", Path::new("/data/workspaces/proj"), "src/a.rs").unwrap();
+            turn_file_diff(&conv, "u1", Path::new("/home/pointer/.pointer/workspaces/proj"), "src/a.rs").unwrap();
         assert_eq!(diff.path, project);
         assert!(!diff.baseline_missing);
         assert_eq!(diff.diff_stats["adds"].as_u64().unwrap(), 1);
@@ -1101,10 +1122,10 @@ mod tests {
         fn new(workspace: &str) -> Self {
             Self {
                 workspace: PathBuf::from(workspace),
-                data: PathBuf::from("/data"),
+                data: PathBuf::from("/home/pointer/.pointer"),
                 map: crate::env::PathMap::new(vec![crate::env::Mount::new(
                     "/tmp/pointer-data",
-                    "/data",
+                    "/home/pointer/.pointer",
                     false,
                 )]),
                 files: std::sync::Mutex::new(std::collections::HashMap::new()),

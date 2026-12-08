@@ -225,9 +225,9 @@ mod tests {
             owner_user_key: "u1".into(),
             workspace: ResolvedWorkspace {
                 owner_user_key: "u1".into(),
-                data_root: Some(PathBuf::from("/data")),
-                workspace_root: PathBuf::from("/data/workspaces/demo"),
-                active_cwd: PathBuf::from("/data/workspaces/demo"),
+                data_root: Some(PathBuf::from("/home/pointer/.pointer")),
+                workspace_root: PathBuf::from("/home/pointer/.pointer/workspaces/demo"),
+                active_cwd: PathBuf::from("/home/pointer/.pointer/workspaces/demo"),
             },
             worktree_root: None,
             started_at: Instant::now(),

@@ -169,7 +169,7 @@ pub(crate) fn effective_terminal_cwd(
     let trimmed = session_workspace.trim();
     if !trimmed.is_empty() {
         let p = PathBuf::from(trimmed);
-        // headless/desktop：工作区是沙箱路径（`/data/...`），宿主上不存在，
+        // headless/desktop：工作区是沙箱路径（`~/.pointer/...`），宿主上不存在，
         // 判定必须走 Environment，否则每次 terminal 都报"工作区不存在"。
         //
         // 三种失败必须分开报：环境没绑定 ≠ 沙箱里没这个路径 ≠ 宿主目录不存在。
@@ -1060,7 +1060,7 @@ pub(crate) fn parse_terminal_cwd(
         return Ok(None);
     }
     let path = PathBuf::from(raw);
-    // 容器档位下 `cwd` 是 guest 路径（`/data/...`）：宿主 `exists()` / `is_dir()`
+    // 容器档位下 `cwd` 是 guest 路径（`~/.pointer/...`）：宿主 `exists()` / `is_dir()`
     // 恒 false，显式 cwd 会被判成「不存在」。判定只问分发点给出的会话环境，
     // 不回落宿主文件系统。
     let exists = ctx.io().exists(&path);

@@ -72,9 +72,9 @@ fn console_pty_opens_inside_the_container() {
         tier_backends: Default::default(),
         platform: true,
     };
-    // 容器工作区只接受**容器内**路径（`/data/workspaces/...`），宿主临时目录会被拒绝。
+    // 容器工作区只接受**容器内**路径（`~/.pointer/workspaces/...`），宿主临时目录会被拒绝。
     // 走默认工作区（`None`）：`workspace_root()` 就是容器的 `spec.workdir`
-    // （`/data/workspaces/default`），下面 `PWD=` 的期望值仍由它算出，断言不变。
+    // （`~/.pointer/workspaces/default`），下面 `PWD=` 的期望值仍由它算出，断言不变。
     let user = test_user("it-console-pty");
     let env = resolve_session_env(&cfg, "it-console-pty", &user, None)
         .expect("resolve")
@@ -171,7 +171,7 @@ fn desktop_tier_through_provider_config() {
         platform: true,
     };
 
-    // 容器工作区只接受**容器内**路径（`/data/workspaces/...`），宿主临时目录会被拒绝。
+    // 容器工作区只接受**容器内**路径（`~/.pointer/workspaces/...`），宿主临时目录会被拒绝。
     // 这条验的是档位 / DISPLAY / 镜像里的工具，与选哪个工作区无关，走默认工作区。
     let user = test_user("it-container-tier");
     let env = resolve_session_env(&cfg, "it-container-tier", &user, None)

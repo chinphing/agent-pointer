@@ -1,7 +1,7 @@
 //! 守卫：沙箱档位下**没有绑定会话环境**时，各入口不得回落到宿主文件系统。
 //!
 //! 这条测试挡的是「本地全绿、容器才炸」那一类回归：宿主 `Path::exists()` /
-//! `is_file()` / `is_dir()` 问的是本机，容器里的 `/data/...` 在宿主上永远不存在，
+//! `is_file()` / `is_dir()` 问的是本机，容器里的 `~/.pointer/...` 在宿主上永远不存在，
 //! 于是真正的原因（没有会话环境）被伪装成「路径不存在」或静默 `Ok(None)`——
 //! `run_subagent` 报 `workspace path does not exist`、插件钩子静默不注册、
 //! 容器产物 `MEDIA:out/x.png` 被丢掉，都是这么来的。
@@ -17,7 +17,7 @@
 //! 4. `media::media_marker::resolve_media_marker_path`（MEDIA 产物路径）
 //!
 //! `file_glob` 的绝对 guest 前缀在同目录的 `tools/file/glob.rs` 单测里覆盖：
-//! 那条只靠路径形状判定（`/data/...`），不需要改部署档位，所以不必进这里。
+//! 那条只靠路径形状判定（`~/.pointer/...`），不需要改部署档位，所以不必进这里。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -30,7 +30,7 @@ use pointer_core::plugins::registry::{PluginRecord, PluginStatus};
 use pointer_core::plugins::PluginScope;
 use pointer_core::workspace_delegation::resolve_explicit_workspace_root;
 
-const GUEST_WORKSPACE: &str = "/data/workspaces/default";
+const GUEST_WORKSPACE: &str = "/home/pointer/.pointer/workspaces/default";
 /// 容器里的用户级插件目录（`/home/pointer` 是 guest home，宿主上没有）。
 const GUEST_PLUGIN_DIR: &str = "/home/pointer/.pointer/skills/user/guard-plugin";
 

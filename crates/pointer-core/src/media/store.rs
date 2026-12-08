@@ -108,7 +108,7 @@ fn user_volume_env(uid: &str, conversation_id: &str) -> Result<Arc<dyn Environme
 /// 附件目录（**环境坐标**）与 `data:` 相对前缀。
 ///
 /// 目录由 `env.data_root()` 拼：local 档位就是宿主上的用户数据卷，容器档位是容器里的
-/// `/data`——两者是同一份卷（`/data` 的挂载源），所以写进去的文件容器里也看得到。
+/// `~/.pointer`——两者是同一份卷（`~/.pointer` 的挂载源），所以写进去的文件容器里也看得到。
 fn attachment_dir_in_env(
     env: &dyn Environment,
     conversation_id: &str,
@@ -603,8 +603,8 @@ pub fn app_data_media_rel_from_abs(path: &Path) -> Option<String> {
 /// 宿主绝对路径 → 用户卷相对键（`home:{rel}` / `data:{rel}`）。
 ///
 /// 卷根取**给定会话环境**的两棵根：容器里 `home_root` / `data_root` 是 guest
-/// `/home/pointer` / `/data`，经路径表翻成宿主上的挂载目录。所以容器里写下的
-/// `/data/workspaces/x/a.txt` 与宿主 `users/{key}/data/workspaces/x/a.txt` 编码出
+/// `/home/pointer` / `~/.pointer`，经路径表翻成宿主上的挂载目录。所以容器里写下的
+/// `~/.pointer/workspaces/x/a.txt` 与宿主 `users/{key}/home/.pointer/workspaces/x/a.txt` 编码出
 /// 同一个键——容器重建后键仍然指向同一份文件。
 ///
 /// 恒等映射（整机视图）一律返回 `None`：那两棵根不是用户卷。
@@ -655,7 +655,7 @@ pub fn user_volume_rel_from_abs(
 /// 保存附件字节到用户卷（**环境版**）。
 ///
 /// 路径用 `env.data_root()` 拼、落盘走 `env.write_file`：容器档位下写的是容器里的
-/// `/data/attachments/{conv}`，local 档位下就是宿主上的同一棵目录。返回的 rel 不变
+/// `~/.pointer/attachments/{conv}`，local 档位下就是宿主上的同一棵目录。返回的 rel 不变
 /// （`data:attachments/{conv}/{id}_{name}`），与读路径共用同一套编码。
 pub fn save_attachment_bytes_in(
     env: &dyn Environment,
@@ -990,12 +990,12 @@ pub fn chat_media_body_in_env(
 /// 沙箱档位下把 `storage_rel_path` 解成**环境内路径**（容器坐标）。
 ///
 /// 附件写入用的是 `data:attachments/{conv}/{file}`（[`crate::user_data_paths::UserRelPath::encode`]），
-/// 这类路径本来就在容器里可见（`users/{key}/data` → `/data`，`users/{key}/home` → `/home/pointer`），
+/// 这类路径本来就在容器里可见（`users/{key}/home/.pointer` → `~/.pointer`，`users/{key}/home` → `/home/pointer`），
 /// 只是没被解码。回落顺序：
 ///
 /// 1. `data:` / `home:` 用户卷编码 → `env.data_root()` / `env.home_root()` 拼上 rel 自带段
 ///    （`..`、绝对路径由 [`crate::user_data_paths::UserRelPath::decode`] 拒绝）。
-/// 2. 历史 v2 键 `v2/{user}/{kind}/{conv}/{file}` → guest `/data/...`（[`v2_guest_data_path`]，逻辑不变）。
+/// 2. 历史 v2 键 `v2/{user}/{kind}/{conv}/{file}` → guest `~/.pointer/...`（[`v2_guest_data_path`]，逻辑不变）。
 /// 3. 其余（`conversation-media/…`、`generated-media/…`）→ 宿主路径再经路径表翻成环境路径；
 ///    映射不出来就报「文件不在会话数据卷内」，**不回落宿主直读**。
 pub fn media_path_in_env(
@@ -1034,14 +1034,14 @@ pub fn media_path_in_env(
         .with_context(|| format!("文件不在会话数据卷内: {storage_rel_path}"))
 }
 
-/// v2 `storage_rel_path` → guest `/data/{kind}/{conversation}/{file}`.
+/// v2 `storage_rel_path` → guest `/home/pointer/.pointer/{kind}/{conversation}/{file}`.
 fn v2_guest_data_path(storage_rel_path: &str) -> Result<PathBuf> {
     let parsed = parse_storage_rel(storage_rel_path)?;
     if !parsed.versioned {
         anyhow::bail!("not a v2 data-volume path");
     }
     let kind = parsed.kind.as_deref().unwrap_or("attachments");
-    let mut path = PathBuf::from(crate::env::mounts::GUEST_DATA);
+    let mut path = PathBuf::from(crate::workspace_resolve::SANDBOX_DATA_ROOT);
     for segment in kind.split('/') {
         if segment.is_empty() || segment == "." || segment == ".." {
             anyhow::bail!("invalid v2 data kind");
@@ -1151,7 +1151,7 @@ pub fn media_ref_env_path(media_ref: &str) -> Result<PathBuf> {
 /// - `env = None` 或 `kind() == Local`：宿主口径（[`chat_media_ref_file_meta`]），
 ///   交回 [`crate::workspace_read::WorkspaceMediaBody::HostPath`] 走宿主流式；
 /// - 其余档位（`Headless` / `Desktop`）：只走会话环境。沙箱里的 `MEDIA:` 引用是
-///   环境内路径（`/data/...`），宿主上没有这个文件——先试宿主只会把「容器里有」
+///   环境内路径（`~/.pointer/...`），宿主上没有这个文件——先试宿主只会把「容器里有」
 ///   读成「文件不存在」。
 ///
 /// 不做「先宿主、失败再环境」的两段式：应用数据里的历史附件（`conversation-media/`
@@ -1204,7 +1204,7 @@ fn media_ref_body_on_host(
 ///
 /// - `env = None` 或 `kind() == Local`：宿主口径（[`read_media_ref_preview`]）；
 /// - 其余档位（`Headless` / `Desktop`）：只走会话环境。沙箱里的 `MEDIA:` 引用是
-///   环境内路径（`/data/...`），宿主上没有这个文件——先试宿主只会把「容器里有」
+///   环境内路径（`~/.pointer/...`），宿主上没有这个文件——先试宿主只会把「容器里有」
 ///   读成「文件不存在」。
 ///
 /// 不做「先宿主、失败再环境」的两段式：应用数据里的历史附件（`conversation-media/`
@@ -1408,19 +1408,17 @@ mod tests {
 
         let env = user_volume_env("portal:fanwei1", "conv-1").expect("volume env");
         let app_data = crate::storage::app_data_dir().unwrap();
+        let host_home = crate::storage::host_home_dir().unwrap();
         // 环境里的根会 canonicalize（macOS 的 /var → /private/var），比较前统一。
         assert_eq!(
             env.home_root().canonicalize().unwrap(),
-            crate::storage::host_home_dir()
-                .unwrap()
-                .canonicalize()
-                .unwrap(),
+            host_home.canonicalize().unwrap(),
             "local 档位的媒体卷 home 就是宿主家目录"
         );
         assert_eq!(
             env.data_root().canonicalize().unwrap(),
-            app_data.canonicalize().unwrap(),
-            "local 档位的媒体卷 data 就是宿主 app data"
+            host_home.join(".pointer").canonicalize().unwrap(),
+            "local 档位的媒体卷 data 就是家目录下的 ~/.pointer"
         );
         assert!(!app_data.join("users").exists(), "local 档位不建 users/");
         // 另一个账号看到的是同一份卷。

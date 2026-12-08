@@ -117,7 +117,7 @@ mod tests {
             &id,
         );
         assert!(
-            text.contains("MEDIA:/data/attachments/conv/a.png"),
+            text.contains("MEDIA:/home/pointer/.pointer/attachments/conv/a.png"),
             "{text}"
         );
         assert!(!text.contains("pointer-chat-verify"), "{text}");

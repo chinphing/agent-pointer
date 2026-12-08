@@ -2060,13 +2060,13 @@ mod builtin_agent_tests {
 
     /// 提示词里不许出现写死的绝对路径。
     ///
-    /// 同一份提示词要在宿主与容器两种环境里都成立：写死 `/Users/...`、`/data/...`
-    /// 这类字面量，换一种环境就是错的坐标。`~` 开头的路径允许（它按会话家目录
-    /// 展开），`{{workspace_root}}` 也允许（按环境注入）。
+    /// 同一份提示词要在宿主与容器两种环境里都成立：写死 `/Users/...`、
+    /// `/home/pointer/...` 这类字面量，换一种环境就是错的坐标。`~` 开头的路径允许
+    /// （它按会话家目录展开），`{{workspace_root}}` 也允许（按环境注入）。
     #[test]
     fn prompt_markdown_has_no_hardcoded_absolute_paths() {
         // 容器 / 宿主 / 各平台的家目录字面量。
-        const FORBIDDEN: [&str; 4] = ["/data/", "/home/pointer", "/Users/", "C:\\"];
+        const FORBIDDEN: [&str; 3] = ["/home/pointer", "/Users/", "C:\\"];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut scanned = 0usize;
         for dir in ["src/agents", "src/tools/prompts"] {

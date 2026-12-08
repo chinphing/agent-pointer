@@ -10,7 +10,7 @@ use anyhow::{bail, Result};
 
 use super::{Environment, LocalEnv};
 
-/// 这份会话属于哪个用户树。容器里的 `/home/pointer` 与 `/data` 每个用户都相同，
+/// 这份会话属于哪个用户树。容器里的 `/home/pointer` 与 `~/.pointer` 每个用户都相同，
 /// 区分用户看 `id` 和宿主上的两棵目录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionScope {

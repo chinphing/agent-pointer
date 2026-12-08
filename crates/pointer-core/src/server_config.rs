@@ -1260,7 +1260,7 @@ admin_tier = "inherit"
 provider = "desktop"
 backend = "docker"
 sandbox_url = "http://cube:3000"
-volume_host_path = "/data/pointer/volumes"
+volume_host_path = "/var/lib/pointer/volumes"
 template = "pointer-sandbox-desktop:latest"
 admin_tier = "inherit"
 cpus = 2
@@ -1305,7 +1305,7 @@ headless = "docker"
 provider = "desktop"
 backend = "docker"
 sandbox_url = "http://cube:3000"
-volume_host_path = "/data/pointer/volumes"
+volume_host_path = "/var/lib/pointer/volumes"
 template = "pointer-sandbox-desktop:latest"
 cpus = 2
 memory_mb = 4096
@@ -1329,7 +1329,7 @@ desktop = "docker"
             ("POINTER_SERVER_ENVIRONMENT_SANDBOX_URL", "http://cube:3000"),
             (
                 "POINTER_SERVER_ENVIRONMENT_VOLUME_HOST_PATH",
-                "/data/pointer/volumes",
+                "/var/lib/pointer/volumes",
             ),
             (
                 "POINTER_SERVER_ENVIRONMENT_TEMPLATE",

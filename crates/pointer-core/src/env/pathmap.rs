@@ -20,7 +20,7 @@ use std::path::{Component, Path, PathBuf};
 pub enum MountSpec {
     /// 用户可写数据（宿主 `{app_data}/session-sandboxes/{user}`）→ guest `/home/pointer`。
     UserData { tenant: String },
-    /// 只读共享目录（宿主 `/data/skills-ro`）→ guest `/skills`。
+    /// 只读共享目录（宿主 `/host/skills-ro`）→ guest `/skills`。
     ReadOnlyShared { name: String },
 }
 
@@ -224,15 +224,15 @@ mod tests {
     #[test]
     fn translates_mount_table_both_directions() {
         let map = PathMap::new(vec![
-            Mount::new("/data/skills-ro", "/skills", true),
-            Mount::new("/data/session-sandboxes/u1", "/home/pointer", false),
+            Mount::new("/host/skills-ro", "/skills", true),
+            Mount::new("/host/session-sandboxes/u1", "/home/pointer", false),
         ]);
         assert_eq!(
             map.to_host(Path::new("/skills/cwpt/SKILL.md")).unwrap(),
-            PathBuf::from("/data/skills-ro/cwpt/SKILL.md")
+            PathBuf::from("/host/skills-ro/cwpt/SKILL.md")
         );
         assert_eq!(
-            map.to_agent(Path::new("/data/session-sandboxes/u1/work/a.txt"))
+            map.to_agent(Path::new("/host/session-sandboxes/u1/work/a.txt"))
                 .unwrap(),
             PathBuf::from("/home/pointer/work/a.txt")
         );
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn rejects_unmapped_paths_with_marker() {
-        let map = PathMap::new(vec![Mount::new("/data/skills-ro", "/skills", true)]);
+        let map = PathMap::new(vec![Mount::new("/host/skills-ro", "/skills", true)]);
         let err = map
             .to_host(Path::new("/etc/passwd"))
             .unwrap_err()
@@ -256,14 +256,18 @@ mod tests {
     #[test]
     fn contains_guest_is_lexical_only() {
         let map = PathMap::new(vec![
-            Mount::new("/tmp/host-data", "/data", false),
+            Mount::new("/tmp/host-data", "/home/pointer/.pointer", false),
             Mount::new("/tmp/skills", "/skills", true),
         ]);
-        assert!(map.contains_guest(Path::new("/data/workspaces/a")));
+        assert!(map.contains_guest(Path::new("/home/pointer/.pointer/workspaces/a")));
         assert!(map.contains_guest(Path::new("/skills/x/SKILL.md")));
-        assert!(map.contains_guest(Path::new("/data/../data/workspaces/a")));
+        assert!(map.contains_guest(Path::new(
+            "/home/pointer/.pointer/../.pointer/workspaces/a"
+        )));
         assert!(!map.contains_guest(Path::new("/etc/passwd")));
-        assert!(!map.contains_guest(Path::new("/data/../../etc/passwd")));
+        assert!(!map.contains_guest(Path::new(
+            "/home/pointer/.pointer/../../../etc/passwd"
+        )));
         assert!(PathMap::identity().contains_guest(Path::new("/anything")));
     }
 
@@ -283,13 +287,13 @@ mod tests {
 
     #[test]
     fn read_only_mount_is_reported_for_skills() {
-        let map = PathMap::new(vec![Mount::new("/data/skills-ro", "/skills", true)]);
-        assert!(map.is_read_only(Path::new("/data/skills-ro/any/SKILL.md")));
+        let map = PathMap::new(vec![Mount::new("/host/skills-ro", "/skills", true)]);
+        assert!(map.is_read_only(Path::new("/host/skills-ro/any/SKILL.md")));
     }
 
     #[test]
     fn parent_components_do_not_escape_mount_root() {
-        let map = PathMap::new(vec![Mount::new("/data/skills-ro", "/skills", true)]);
+        let map = PathMap::new(vec![Mount::new("/host/skills-ro", "/skills", true)]);
         // `/skills/../../etc` 词法归一后是 `/etc`，不在挂载点内 → 拒绝。
         assert!(map.to_host(Path::new("/skills/../../etc")).is_err());
     }

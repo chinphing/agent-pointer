@@ -898,15 +898,15 @@ mod tests {
         let new = std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000);
         let env = Arc::new(FixedMtimeEnv {
             times: vec![
-                (PathBuf::from("/data/worktrees/aaaa/repo"), old),
-                (PathBuf::from("/data/worktrees/bbbb/repo"), new),
+                (PathBuf::from("/home/pointer/.pointer/worktrees/aaaa/repo"), old),
+                (PathBuf::from("/home/pointer/.pointer/worktrees/bbbb/repo"), new),
             ],
             map: crate::env::PathMap::identity(),
         }) as Arc<dyn crate::env::Environment>;
         let (old_seen, new_seen) = super::git::with_git_env(env, || {
             (
-                modified_at(Path::new("/data/worktrees/aaaa/repo")),
-                modified_at(Path::new("/data/worktrees/bbbb/repo")),
+                modified_at(Path::new("/home/pointer/.pointer/worktrees/aaaa/repo")),
+                modified_at(Path::new("/home/pointer/.pointer/worktrees/bbbb/repo")),
             )
         });
         assert_eq!(old_seen, old, "旧 checkout 的 mtime 要来自环境");
@@ -925,7 +925,7 @@ mod tests {
             crate::env::EnvKind::Headless
         }
         fn workspace_root(&self) -> &Path {
-            Path::new("/data/workspaces")
+            Path::new("/home/pointer/.pointer/workspaces")
         }
         fn skills_root(&self) -> &Path {
             Path::new("/home/pointer/.pointer/skills")
@@ -934,7 +934,7 @@ mod tests {
             Path::new("/home/pointer")
         }
         fn data_root(&self) -> &Path {
-            Path::new("/data")
+            Path::new("/home/pointer/.pointer")
         }
         fn capabilities(&self) -> crate::env::Capabilities {
             crate::env::Capabilities::headless()

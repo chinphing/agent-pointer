@@ -28,7 +28,7 @@ use super::{Environment, SessionEnv};
 
 /// 一个回合所需的全部会话资源。
 ///
-/// 路径一律是**执行侧**的形态：沙箱档位是容器里的 `/data/workspaces…`，
+/// 路径一律是**执行侧**的形态：沙箱档位是容器里的 `~/.pointer/workspaces…`，
 /// local 档位是宿主路径。调用方不要再自己按部署档位猜。
 #[derive(Clone)]
 pub struct SessionSnapshot {

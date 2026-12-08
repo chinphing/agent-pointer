@@ -1,6 +1,6 @@
 //! 媒体引用（`MEDIA:` / 附件 ref）在**会话环境**里的预览 / 下载解析。
 //!
-//! 沙箱档位下引用是环境内路径（`/data/workspaces/x.png`），宿主上没有这个文件：
+//! 沙箱档位下引用是环境内路径（`~/.pointer/workspaces/x.png`），宿主上没有这个文件：
 //! 不带会话环境时必须维持原来的宿主错误（不 fail-closed、不静默回落），
 //! 带环境时按环境读——字节来源仍由 `workspace_read::media_body_for_streaming`
 //! 决定（local 恒等 → 宿主流式；沙箱档位一律经环境读）。
@@ -22,7 +22,7 @@ use pointer_core::media::{
 };
 use pointer_core::workspace_read::WorkspaceMediaBody;
 
-/// 沙箱风格环境：路径是环境内路径（`/data/workspaces/...`），IO 走内存假文件系统。
+/// 沙箱风格环境：路径是环境内路径（`~/.pointer/workspaces/...`），IO 走内存假文件系统。
 ///
 /// `mounts` 由用例决定：挂载表仅用于路径翻译；媒体字节一律经 Environment（Docker 走 envd）。
 struct SandboxEnv {
@@ -35,7 +35,7 @@ struct SandboxEnv {
 impl SandboxEnv {
     fn new(mounts: Vec<Mount>) -> Self {
         Self {
-            workspace: PathBuf::from("/data/workspaces"),
+            workspace: PathBuf::from("/home/pointer/.pointer/workspaces"),
             map: PathMap::new(mounts),
             files: Mutex::new(BTreeMap::new()),
             dirs: Mutex::new(std::collections::BTreeSet::new()),
@@ -76,7 +76,7 @@ impl Environment for SandboxEnv {
         Path::new("/home/pointer")
     }
     fn data_root(&self) -> &Path {
-        Path::new("/data")
+        Path::new("/home/pointer/.pointer")
     }
     fn capabilities(&self) -> Capabilities {
         Capabilities::headless()
@@ -165,12 +165,12 @@ fn decode(preview: &pointer_core::models::ChatMediaPreview) -> Vec<u8> {
 fn sandbox_media_ref_preview_reads_from_session_env() {
     pointer_core::deployment_mode::init_from_env();
 
-    // 云端 envd：宿主上没有 `/data/workspaces/pic.png`，只有环境里有。
+    // 云端 envd：宿主上没有 `~/.pointer/workspaces/pic.png`，只有环境里有。
     let env = SandboxEnv::new(Vec::new());
-    env.put("/data/workspaces/pic.png", PNG_BYTES);
+    env.put("/home/pointer/.pointer/workspaces/pic.png", PNG_BYTES);
 
     let preview =
-        read_media_ref_preview_in_env("/data/workspaces/pic.png", Some(&env)).expect("env preview");
+        read_media_ref_preview_in_env("/home/pointer/.pointer/workspaces/pic.png", Some(&env)).expect("env preview");
 
     assert_eq!(decode(&preview), PNG_BYTES);
     assert_eq!(preview.mime_type, "image/png");
@@ -182,9 +182,9 @@ fn sandbox_media_ref_preview_strips_pointer_media_scheme() {
     pointer_core::deployment_mode::init_from_env();
 
     let env = SandboxEnv::new(Vec::new());
-    env.put("/data/workspaces/pic.png", PNG_BYTES);
+    env.put("/home/pointer/.pointer/workspaces/pic.png", PNG_BYTES);
 
-    let preview = read_media_ref_preview_in_env("pointer-media:///data/workspaces/pic.png", Some(&env))
+    let preview = read_media_ref_preview_in_env("pointer-media:///home/pointer/.pointer/workspaces/pic.png", Some(&env))
         .expect("env preview with scheme");
 
     assert_eq!(decode(&preview), PNG_BYTES);
@@ -199,11 +199,11 @@ fn sandbox_media_ref_body_uses_env_even_when_host_mount_present() {
     let host_file = host_ws.path().join("workspaces").join("pic.png");
     std::fs::create_dir_all(host_file.parent().expect("parent")).expect("mkdir workspaces");
     std::fs::write(&host_file, PNG_BYTES).expect("write host file");
-    let env = SandboxEnv::new(vec![Mount::new(host_ws.path(), "/data", false)]);
-    env.put("/data/workspaces/pic.png", PNG_BYTES);
+    let env = SandboxEnv::new(vec![Mount::new(host_ws.path(), "/home/pointer/.pointer", false)]);
+    env.put("/home/pointer/.pointer/workspaces/pic.png", PNG_BYTES);
 
     let (body, mime, name) = media_ref_body_in_env(
-        "/data/workspaces/pic.png",
+        "/home/pointer/.pointer/workspaces/pic.png",
         Some(&env),
         MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
     )
@@ -219,11 +219,11 @@ fn sandbox_media_ref_body_reads_env_bytes_when_host_has_no_file() {
     pointer_core::deployment_mode::init_from_env();
 
     let host_ws = tempfile::tempdir().expect("temp workspace");
-    let env = SandboxEnv::new(vec![Mount::new(host_ws.path(), "/data", false)]);
-    env.put("/data/workspaces/pic.png", PNG_BYTES);
+    let env = SandboxEnv::new(vec![Mount::new(host_ws.path(), "/home/pointer/.pointer", false)]);
+    env.put("/home/pointer/.pointer/workspaces/pic.png", PNG_BYTES);
 
     let (body, _, _) = media_ref_body_in_env(
-        "/data/workspaces/pic.png",
+        "/home/pointer/.pointer/workspaces/pic.png",
         Some(&env),
         MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES,
     )
@@ -237,14 +237,14 @@ fn media_ref_without_env_keeps_host_error() {
     pointer_core::deployment_mode::init_from_env();
 
     // 没有会话环境（缺 conversationId / 环境没建）：维持宿主读取，报宿主错误。
-    let err = read_media_ref_preview_in_env("/data/workspaces/pic.png", None)
+    let err = read_media_ref_preview_in_env("/home/pointer/.pointer/workspaces/pic.png", None)
         .expect_err("host has no such file");
     assert!(
         err.to_string().contains("media file not found"),
         "unexpected error: {err:#}"
     );
 
-    let err = media_ref_body_in_env("/data/workspaces/pic.png", None, MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES)
+    let err = media_ref_body_in_env("/home/pointer/.pointer/workspaces/pic.png", None, MEDIA_REF_ENV_DOWNLOAD_MAX_BYTES)
         .expect_err("host has no such file");
     assert!(
         err.to_string().contains("media file not found"),
@@ -335,10 +335,10 @@ fn reference_image_resolves_sandbox_workspace_path() {
 
     // `image_generate` / `video_generate` 的参考图可以是工作区路径。
     let env = SandboxEnv::new(Vec::new());
-    env.put("/data/workspaces/ref.png", PNG_BYTES);
+    env.put("/home/pointer/.pointer/workspaces/ref.png", PNG_BYTES);
 
     let out = pointer_core::media_generation::resolve_reference_image_for_api_in_env(
-        "/data/workspaces/ref.png",
+        "/home/pointer/.pointer/workspaces/ref.png",
         Some(&env),
     )
     .expect("env reference image");
@@ -358,7 +358,7 @@ fn sandbox_chat_media_preview_reads_data_volume_from_env() {
     pointer_core::deployment_mode::init_from_env();
 
     let env = SandboxEnv::new(Vec::new());
-    env.put("/data/attachments/conv1/pic.png", PNG_BYTES);
+    env.put("/home/pointer/.pointer/attachments/conv1/pic.png", PNG_BYTES);
     let arc: Arc<dyn Environment> = Arc::new(env);
 
     let preview = read_chat_media_preview_in_env(
@@ -378,8 +378,8 @@ fn sandbox_chat_media_body_reads_env_when_host_mount_has_no_file() {
     pointer_core::deployment_mode::init_from_env();
 
     let host = tempfile::tempdir().expect("temp data");
-    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/data", false)]);
-    env.put("/data/media/chat/conv1/clip.mp4", b"fake-mp4");
+    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/home/pointer/.pointer", false)]);
+    env.put("/home/pointer/.pointer/media/chat/conv1/clip.mp4", b"fake-mp4");
 
     let (body, mime, name) = chat_media_body_in_env(
         None,
@@ -402,8 +402,8 @@ fn sandbox_chat_media_body_uses_env_even_when_host_mount_present() {
     let host_file = host.path().join("attachments").join("conv1").join("pic.png");
     std::fs::create_dir_all(host_file.parent().expect("parent")).expect("dirs");
     std::fs::write(&host_file, PNG_BYTES).expect("write host file");
-    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/data", false)]);
-    env.put("/data/attachments/conv1/pic.png", PNG_BYTES);
+    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/home/pointer/.pointer", false)]);
+    env.put("/home/pointer/.pointer/attachments/conv1/pic.png", PNG_BYTES);
 
     let (body, _, _) = chat_media_body_in_env(
         None,
@@ -428,7 +428,7 @@ fn sandbox_chat_media_missing_file_does_not_fall_back_to_host() {
     let decoy = host.path().join("attachments").join("conv1").join("pic.png");
     std::fs::create_dir_all(decoy.parent().expect("parent")).expect("dirs");
     std::fs::write(&decoy, b"host-decoy").expect("write decoy");
-    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/data", false)]);
+    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/home/pointer/.pointer", false)]);
     let arc: Arc<dyn Environment> = Arc::new(env);
 
     let preview_err = read_chat_media_preview_in_env(None, "data:attachments/conv1/pic.png", &arc)
@@ -520,17 +520,17 @@ fn media_path_in_env_decodes_user_volume_paths() {
     assert_eq!(
         pointer_core::media::media_path_in_env(&env, "data:attachments/conv1/pic.png")
             .expect("data path"),
-        PathBuf::from("/data/attachments/conv1/pic.png")
+        PathBuf::from("/home/pointer/.pointer/attachments/conv1/pic.png")
     );
     assert_eq!(
         pointer_core::media::media_path_in_env(&env, "home:notes/pic.png").expect("home path"),
         PathBuf::from("/home/pointer/notes/pic.png")
     );
-    // 历史 v2 键仍然解到 guest `/data`。
+    // 历史 v2 键仍然解到 guest `~/.pointer`。
     assert_eq!(
         pointer_core::media::media_path_in_env(&env, "v2/uabc/attachments/conv1/pic.png")
             .expect("v2 path"),
-        PathBuf::from("/data/attachments/conv1/pic.png")
+        PathBuf::from("/home/pointer/.pointer/attachments/conv1/pic.png")
     );
 }
 
@@ -551,7 +551,7 @@ fn media_path_in_env_rejects_traversal_and_host_absolute() {
             "unexpected error for {rel}: {err:#}"
         );
     }
-    assert!(pointer_core::media::media_path_in_env(&env, "/data/attachments/conv1/pic.png").is_err());
+    assert!(pointer_core::media::media_path_in_env(&env, "/home/pointer/.pointer/attachments/conv1/pic.png").is_err());
 }
 
 #[test]
@@ -593,7 +593,7 @@ fn sandbox_chat_media_preview_reads_user_volume_data_path() {
     pointer_core::deployment_mode::init_from_env();
 
     let env = SandboxEnv::new(Vec::new());
-    env.put("/data/attachments/conv1/pic.png", PNG_BYTES);
+    env.put("/home/pointer/.pointer/attachments/conv1/pic.png", PNG_BYTES);
     let arc: Arc<dyn Environment> = Arc::new(env);
 
     let preview = read_chat_media_preview_in_env(
@@ -628,8 +628,8 @@ fn sandbox_chat_media_body_reads_user_volume_data_path() {
     pointer_core::deployment_mode::init_from_env();
 
     let host = tempfile::tempdir().expect("temp data");
-    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/data", false)]);
-    env.put("/data/media/chat/conv1/clip.mp4", b"fake-mp4");
+    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/home/pointer/.pointer", false)]);
+    env.put("/home/pointer/.pointer/media/chat/conv1/clip.mp4", b"fake-mp4");
 
     let (body, mime, name) = chat_media_body_in_env(
         None,
@@ -653,8 +653,8 @@ fn sandbox_chat_media_body_uses_env_for_user_volume_even_when_host_mount_present
     let host_file = host.path().join("attachments").join("conv1").join("pic.png");
     std::fs::create_dir_all(host_file.parent().expect("parent")).expect("dirs");
     std::fs::write(&host_file, b"host-decoy").expect("write host file");
-    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/data", false)]);
-    env.put("/data/attachments/conv1/pic.png", PNG_BYTES);
+    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/home/pointer/.pointer", false)]);
+    env.put("/home/pointer/.pointer/attachments/conv1/pic.png", PNG_BYTES);
 
     let (body, _, _) = chat_media_body_in_env(
         None,
@@ -674,8 +674,8 @@ fn media_understand_directory_hint_is_judged_in_the_session_env() {
     pointer_core::deployment_mode::init_from_env();
 
     let host = tempfile::tempdir().expect("temp data");
-    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/data", false)]);
-    env.put_dir("/data/workspaces/shots");
+    let env = SandboxEnv::new(vec![Mount::new(host.path(), "/home/pointer/.pointer", false)]);
+    env.put_dir("/home/pointer/.pointer/workspaces/shots");
 
     let session = pointer_core::env::SessionEnv::try_new(
         Arc::new(env),
@@ -690,7 +690,7 @@ fn media_understand_directory_hint_is_judged_in_the_session_env() {
 
     let mode = pointer_core::tools::media_understand::resolve_mode(
         &serde_json::json!({}),
-        &["/data/workspaces/shots".to_string()],
+        &["/home/pointer/.pointer/workspaces/shots".to_string()],
     )
     .expect("directory hint resolves to image mode");
 

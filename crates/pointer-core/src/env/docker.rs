@@ -7,7 +7,9 @@
 //! 挂载用 `-v host:guest`；会话路径保持 guest 视角。envd 只绑 `127.0.0.1`。
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(test)]
+use std::path::Path;
 use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::sync::{Once, OnceLock};
@@ -33,7 +35,7 @@ pub struct DockerSpec {
     pub image: String,
     /// 挂载计划：宿主目录 → guest 路径。
     pub mounts: Vec<super::pathmap::Mount>,
-    /// 容器内默认 cwd（`/data/workspaces`）；会话可覆盖为具体项目。
+    /// 容器内默认 cwd（`~/.pointer/workspaces`）；会话可覆盖为具体项目。
     pub workdir: PathBuf,
     /// 档位：决定能力集（Headless 无桌面 / Container 有 Xvfb 桌面）。
     pub tier: super::provider::Tier,
@@ -726,7 +728,7 @@ fn container_user_cache() -> &'static ContainerUserCache {
 
 /// 创建前把**可写**挂载的宿主目录修正为容器内用户可写。
 ///
-/// 背景：容器 `USER=pointer`，而 `/home/pointer` `/data` 是服务端（root）建的
+/// 背景：容器 `USER=pointer`，而 `/home/pointer`（含其中的 `.pointer` 数据根）是服务端（root）建的
 /// `root:root 755` → 容器里 `mkdir .config` 直接 Permission denied，entrypoint 的
 /// `set -e` 让容器 exit 1，envd 起不来。修法就是创建前把属主对齐到镜像的 `USER`。
 ///
@@ -759,7 +761,7 @@ fn ensure_writable_mounts(spec: &DockerSpec, image_id: Option<&str>, budget: &Cr
         MOUNT_FIX_RESOLVE_WARNED.call_once(|| {
             log::warn!(
                 "docker: 解析不出镜像 {} 的容器内用户，跳过挂载属主修正\
-                 （容器内用户可能写不了 /home/pointer 或 /data）",
+                 （容器内用户可能写不了 /home/pointer 或其中的 .pointer）",
                 spec.image
             );
         });
@@ -796,7 +798,7 @@ fn ensure_writable_mounts(spec: &DockerSpec, image_id: Option<&str>, budget: &Cr
             MOUNT_FIX_FAILED_WARNED.call_once(|| {
                 log::warn!(
                     "docker: 挂载 {} 有 {} 项没能修正（服务端是否以 root 运行？）；\
-                     容器仍可能因写不了 /home/pointer 或 /data 而 exit 1——\
+                     容器仍可能因写不了 /home/pointer 或其中的 .pointer 而 exit 1——\
                      若如此请另查镜像里的 sudo / entrypoint",
                     host.display(),
                     outcome.failed
@@ -1167,12 +1169,8 @@ impl DockerEnv {
         if Self::container_fingerprint(&container).as_deref() != Some(fingerprint.as_str()) {
             return Ok(None);
         }
-        let workspace_host = spec
-            .mounts
-            .iter()
-            .find(|m| m.guest == Path::new(crate::env::mounts::GUEST_DATA))
-            .map(|m| m.host.clone())
-            .ok_or_else(|| anyhow!("docker: 挂载计划里没有 /data 对应的宿主目录"))?;
+        let workspace_host = crate::env::mounts::data_host_from_mounts(&spec.mounts)
+            .context("docker: 挂载计划里没有 home 对应的宿主目录")?;
         log::info!(
             "docker: attach container={} host data={}",
             container,
@@ -1254,12 +1252,8 @@ impl DockerEnv {
         budget: &CreateBudget,
         may_rebuild: bool,
     ) -> Result<(Self, CreateOutcome)> {
-        let workspace_host = spec
-            .mounts
-            .iter()
-            .find(|m| m.guest == Path::new(crate::env::mounts::GUEST_DATA))
-            .map(|m| m.host.clone())
-            .ok_or_else(|| anyhow!("docker: 挂载计划里没有 /data 对应的宿主目录"))?;
+        let workspace_host = crate::env::mounts::data_host_from_mounts(&spec.mounts)
+            .context("docker: 挂载计划里没有 home 对应的宿主目录")?;
         log::info!(
             "docker: create container={} host data={}",
             spec.container,
@@ -1298,7 +1292,7 @@ impl DockerEnv {
         if !reusable {
             let _ = lifecycle_step(container, budget, &["rm", "-f", container]);
 
-            // 容器以 `USER=pointer` 跑，bind 进来的 home/data 却是服务端（root）建的：
+            // 容器以 `USER=pointer` 跑，bind 进来的 home 却是服务端（root）建的：
             // 容器里 `mkdir .config` 直接 Permission denied，entrypoint 的 `set -e`
             // 让容器 exit 1。创建前把可写挂载的属主对齐到容器用户（失败只记日志）。
             ensure_writable_mounts(&spec, image_id.as_deref(), budget);
@@ -1661,11 +1655,11 @@ fn base_default_env(tier: super::provider::Tier) -> BTreeMap<String, String> {
 fn stub_dataplane(kind: EnvKind, capabilities: Capabilities) -> EnvdEnv {
     EnvdEnv::stub_for_tests(EnvdEnvSpec {
         envd_url: "http://127.0.0.1:9".into(),
-        // 假容器约定 workspace 根为 `/data/workspaces`（见 prompt_workspace_root 测试）。
-        workspace_root: PathBuf::from(crate::env::mounts::GUEST_WORKSPACES_ROOT),
+        // 假容器约定 workspace 根为 `~/.pointer/workspaces`（见 prompt_workspace_root 测试）。
+        workspace_root: PathBuf::from(crate::workspace_resolve::SANDBOX_WORKSPACES_ROOT),
         skills_root: PathBuf::from("/home/pointer/.pointer/skills"),
         home_root: PathBuf::from(crate::env::mounts::GUEST_HOME),
-        data_root: PathBuf::from(crate::env::mounts::GUEST_DATA),
+        data_root: PathBuf::from(crate::workspace_resolve::SANDBOX_DATA_ROOT),
         path_map: PathMap::new(Vec::new()),
         kind,
         capabilities,
@@ -1712,7 +1706,7 @@ fn connect_dataplane(
             workspace_root: workdir,
             skills_root: PathBuf::from("/home/pointer/.pointer/skills"),
             home_root: PathBuf::from(crate::env::mounts::GUEST_HOME),
-            data_root: PathBuf::from(crate::env::mounts::GUEST_DATA),
+            data_root: PathBuf::from(crate::workspace_resolve::SANDBOX_DATA_ROOT),
             path_map: PathMap::new(mounts),
             kind,
             capabilities,
@@ -1773,7 +1767,7 @@ mod tests {
             container: "c1".into(),
             image: "img".into(),
             mounts: Vec::new(),
-            workdir: crate::env::mounts::GUEST_WORKSPACES_ROOT.into(),
+            workdir: crate::workspace_resolve::SANDBOX_WORKSPACES_ROOT.into(),
             tier: crate::env::provider::Tier::Headless,
             cpus: Some(2.0),
             memory_mb: Some(4096),
@@ -1941,11 +1935,11 @@ mod tests {
             container: "pointer-args".into(),
             image: "pointer-sandbox-headless:latest".into(),
             mounts: vec![super::super::pathmap::Mount::new(
-                "/host/data",
-                crate::env::mounts::GUEST_DATA,
+                "/host/home",
+                crate::env::mounts::GUEST_HOME,
                 false,
             )],
-            workdir: crate::env::mounts::GUEST_WORKSPACES_ROOT.into(),
+            workdir: crate::workspace_resolve::SANDBOX_WORKSPACES_ROOT.into(),
             tier: super::super::provider::Tier::Headless,
             cpus: Some(2.0),
             memory_mb: Some(2048),
@@ -1958,7 +1952,7 @@ mod tests {
     fn run_args_carry_limits_and_mounts() {
         let spec = spec_for_args();
         let args = run_args(&spec, "abc123", None, true, false, None).join(" ");
-        assert!(args.contains("-v /host/data:/data"), "{args}");
+        assert!(args.contains("-v /host/home:/home/pointer"), "{args}");
         assert!(args.contains("--cpus 2"), "{args}");
         assert!(args.contains("--memory 2048m"), "{args}");
         assert!(args.contains("--storage-opt size=8192m"), "{args}");
@@ -2761,7 +2755,7 @@ mod tests {
         let mut spec = spec_for_args();
         spec.mounts = vec![super::super::pathmap::Mount::new(
             &host,
-            crate::env::mounts::GUEST_DATA,
+            crate::workspace_resolve::SANDBOX_DATA_ROOT,
             false,
         )];
 

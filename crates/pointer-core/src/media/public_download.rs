@@ -723,7 +723,7 @@ mod tests {
         // 宿主用户树里的诱饵（旧实现直接 stat 这条路径）。
         write_under(root, &format!("users/uabc/data/{rel}"), b"host-decoy");
 
-        // 用户卷环境：data 根在另一处（容器里的 `/data`），那里没有这个文件。
+        // 用户卷环境：data 根在另一处（容器里的 `~/.pointer`），那里没有这个文件。
         let container_data = root.join("container-data");
         fs::create_dir_all(&container_data).expect("container data");
         let env = crate::env::LocalEnv::for_user(

@@ -29,8 +29,13 @@ pub struct LocalEnv {
 
 impl LocalEnv {
     /// 用工作区构造，skills / home 取宿主默认值。
+    ///
+    /// home 必须走 [`crate::storage::host_home_dir`]（认 `POINTER_HOME` 覆盖），
+    /// 不能用 `dirs::home_dir()`：后者会让「设置页选到的那棵树」和「真正落盘的树」
+    /// 分成两棵。
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
-        let home_root = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+        let home_root =
+            crate::storage::host_home_dir().unwrap_or_else(|_| std::env::temp_dir());
         let skills_root = home_root.join(".pointer").join("skills");
         Self::with_roots(workspace_root, skills_root, home_root)
     }

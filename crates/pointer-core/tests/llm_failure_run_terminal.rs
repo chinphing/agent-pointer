@@ -4,8 +4,8 @@
 //! （deepseek 思考模式未回传 `reasoning_content` 的典型报错）。
 //! dispatcher 必须在有限时间内收到 `RunFailed`，且 `runs` 表 status=failed / error 非空。
 //!
-//! 注意：本文件只放一个用例 —— `POINTER_APP_DATA_DIR`、部署模式与全局 store 都是
-//! 进程级单例，同一测试二进制里跑第二个用例会读到上一个用例缓存的目录。
+//! 注意：本文件只放一个用例 —— `POINTER_APP_DATA_DIR`、`POINTER_HOME`、部署模式与
+//! 全局 store 都是进程级单例，同一测试二进制里跑第二个用例会读到上一个用例缓存的目录。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,17 +22,27 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const PROVIDER_400_BODY: &str = r#"{"error":{"message":"The `reasoning_content` in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}"#;
 
-fn isolate_app_data() -> std::path::PathBuf {
-    // 本机构建可能是 managed edition（构建期注入控制面地址），默认按 platform 模式解析，
-    // platform 模式下没有登录态就不读本地设置 → `no active provider selected`。
-    // 本用例只关心 dispatcher 的终态落盘，强制 standalone 以便读到 mock provider。
+fn isolate_environment() -> (std::path::PathBuf, std::path::PathBuf) {
+    // 本用例只关心 dispatcher 的终态落盘，档位固定 standalone，模型只从本用例注入的
+    // 平台目录解析（不去问控制面 / 登录态）。
+    //
+    // **三处根都要指到临时目录**：只隔离 `POINTER_APP_DATA_DIR` 不够——用户级设置
+    // 落在 `{home}/.pointer/settings.json`（`POINTER_HOME`），本机登录态的服务商与
+    // apiKey 就在那份文件里。一旦被读到，run 会把请求发到真实服务商而不是 wiremock，
+    // 表现为「mock 收到 0 个请求」。隔离 `POINTER_HOME` 之后，本用例能看到的配置
+    // 只剩自己注入的那一份。
+    let root = std::env::temp_dir().join(format!("pointer-llm-fail-{}", uuid::Uuid::new_v4()));
+    let app_data = root.join("app-data");
+    let pointer_home = root.join(".pointer");
+    std::fs::create_dir_all(&app_data).unwrap();
+    std::fs::create_dir_all(&pointer_home).unwrap();
+
+    // 三个变量必须在任何一次读取之前设好；档位不随首次读取定型，设完再定型一次即可。
     std::env::set_var("POINTER_DEPLOYMENT_MODE", "standalone");
-    // 档位不在首次读取时定型：本用例没有启动引导，必须显式定型。
+    std::env::set_var("POINTER_APP_DATA_DIR", &app_data);
+    std::env::set_var("POINTER_HOME", &pointer_home);
     pointer_core::deployment_mode::init_from_env();
-    let dir = std::env::temp_dir().join(format!("pointer-llm-fail-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::env::set_var("POINTER_APP_DATA_DIR", dir.to_string_lossy().as_ref());
-    dir
+    (root, app_data)
 }
 
 /// 服务商属于**平台层**（share 只管组织策略）。
@@ -112,9 +122,7 @@ fn build_request(conv: &str, text: &str) -> TriggerRequest {
 
 #[tokio::test]
 async fn second_turn_llm_http_error_marks_run_failed() {
-    pointer_core::deployment_mode::init_from_env();
-
-    let dir = isolate_app_data();
+    let (root, dir) = isolate_environment();
 
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -210,6 +218,36 @@ async fn second_turn_llm_http_error_marks_run_failed() {
         rec.error
     );
 
+    // 两轮都必须**真的**打到 mock。若某个本机凭证 / 配置把请求导去了真实服务商，
+    // run 仍可能以 failed 收场（真实 400 或鉴权失败），只断言终态就会放过这种假绿。
+    let requests = mock
+        .received_requests()
+        .await
+        .expect("mock server records requests");
+    let body_of = |r: &wiremock::Request| String::from_utf8_lossy(&r.body).to_string();
+    let second_turn = requests
+        .iter()
+        .filter(|r| body_of(r).contains("second turn"))
+        .count();
+    assert!(
+        second_turn >= 1,
+        "second turn must reach the mock provider (400 stub), got {} request(s) total",
+        requests.len()
+    );
+    let first_turn_only = requests
+        .iter()
+        .filter(|r| {
+            let body = body_of(r);
+            body.contains("first turn") && !body.contains("second turn")
+        })
+        .count();
+    assert!(
+        first_turn_only >= 1,
+        "first turn must reach the mock provider (200 stub), got {} request(s) total",
+        requests.len()
+    );
+
     std::env::remove_var("POINTER_APP_DATA_DIR");
-    let _ = std::fs::remove_dir_all(dir);
+    std::env::remove_var("POINTER_HOME");
+    let _ = std::fs::remove_dir_all(root);
 }

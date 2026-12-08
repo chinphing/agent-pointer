@@ -194,7 +194,7 @@ where
 ///
 /// 与普通 [`get_or_create`] 的差别只有一处：**容器档位下真的把该用户的沙箱容器建出来**
 /// （[`crate::env::session_env::ensure_user_env_for_warm`]），首个回合不必等 `docker run`。
-/// 容器按用户固定（`pointer-sbx-u-{user_key}`）、挂载只有该用户的 `/home` + `/data`，
+/// 容器按用户固定（`pointer-sbx-u-{user_key}`）、挂载只有该用户的 `/home` + `~/.pointer`，
 /// 不依赖会话——所以不需要伪造会话 id。
 ///
 /// 失败只记日志、**不缓存失败**：下次 [`get_or_create`] 会重新尝试（懒创建）。

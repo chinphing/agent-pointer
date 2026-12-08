@@ -998,7 +998,7 @@ mod tests {
             .with_recovery(Arc::new(move || Some(healed.clone())))
             .exec(
                 &["git".to_string(), "status".to_string()],
-                crate::env::ExecOptions::new().with_cwd("/data"),
+                crate::env::ExecOptions::new().with_cwd("/home/pointer/.pointer"),
             );
 
         let out = result.expect("重建后必须重试成功");
@@ -1015,7 +1015,7 @@ mod tests {
 
         let bytes = dead
             .with_recovery(Arc::new(move || Some(healed.clone())))
-            .read_file(std::path::Path::new("/data/notes.md"))
+            .read_file(std::path::Path::new("/home/pointer/.pointer/notes.md"))
             .expect("重建后必须重试成功");
         assert_eq!(bytes, b"ok");
     }
@@ -1028,7 +1028,7 @@ mod tests {
         let healed: Arc<dyn Environment> = Arc::new(fake_env(&url));
 
         dead.with_recovery(Arc::new(move || Some(healed.clone())))
-            .write_file(std::path::Path::new("/data/out.md"), b"hello")
+            .write_file(std::path::Path::new("/home/pointer/.pointer/out.md"), b"hello")
             .expect("重建后必须重试成功");
     }
 
@@ -1252,10 +1252,10 @@ mod tests {
             NoopControl,
             EnvdEnv::stub_for_tests(EnvdEnvSpec {
                 envd_url: url.to_string(),
-                workspace_root: PathBuf::from("/data/workspaces"),
+                workspace_root: PathBuf::from("/home/pointer/.pointer/workspaces"),
                 skills_root: PathBuf::from("/home/pointer/.pointer/skills"),
                 home_root: PathBuf::from("/home/pointer"),
-                data_root: PathBuf::from("/data"),
+                data_root: PathBuf::from("/home/pointer/.pointer"),
                 path_map: PathMap::identity(),
                 kind: EnvKind::Headless,
                 capabilities: Capabilities::headless(),

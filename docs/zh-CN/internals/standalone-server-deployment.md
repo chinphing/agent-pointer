@@ -294,6 +294,20 @@ app_data_dir = "/var/lib/pointer-server"
 # 普通请求超时（秒）。默认 30。SSE（/api/chat/:id/stream、/api/runs/:id/events）、
 # WebSocket（/api/sandbox/desktop/ws）与文件下载/流式媒体端点不受此限。
 # request_timeout_secs = 30
+# ---- 网页接管桌面（/api/sandbox/desktop/ws）的保活与回收 ----------------------
+# 桌面 WS 保活间隔（秒）。默认 20。用户不动鼠标时双向都是零字节，反代的
+# proxy_read_timeout / 云 LB 会把连接当死连接回收，前端就显示「连接已断开」。
+# 每 N 秒发一次 Ping，浏览器自动回 Pong——那一个 Pong 就是「连接还活着」的凭证。
+# 0 = 关闭保活（不建议；同时关闭下面的空闲判死，退回纯转发）。
+# desktop_ws_keepalive_secs = 20
+# 桌面 WS 空闲判死（秒）。默认 60。这么久**收不到任何帧**（含 Pong）就关闭连接。
+# 判据是「收不到 Pong」而不是「发送失败」：断网 / 合盖时本地 send 照样成功。
+# 0 / 缺省都落回默认值（要关就关保活）。
+# desktop_ws_idle_close_secs = 60
+# 接管页 pin 的 TTL（秒）。默认 120。浏览器直接关标签页 / 断网时前端发不出
+# `active=false`，没有 TTL 的话容器会永远停在「接管页开着」这条保留规则上。
+# 桌面 WS 每收到一帧（Pong 每 20s 一次）都会续期，所以正常使用不会误回收。
+# desktop_pin_ttl_secs = 120
 # Web 品牌文案（可选；详见 docs/ui/web-branding-welcome-elapsed.md）
 # page_title = "Acme · AI 助手"
 # composer_placeholder = "有什么可以帮你？"
@@ -453,6 +467,25 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/pointer.acme-corp.com/privkey.pem;
 
     client_max_body_size 64m;
+
+    # 网页接管桌面：noVNC 的 WebSocket。必须显式带上 Upgrade / Connection 头，
+    # 否则 Nginx 会当普通 HTTP 请求转发，握手直接失败（前端提示「连接已断开」）。
+    # 长连接还要放宽读超时：服务端每 20s 发一次 Ping（`desktop_ws_keepalive_secs`），
+    # 但反代侧的 `proxy_read_timeout` 仍要大于保活间隔，否则静默期就被掐断。
+    location /api/sandbox/desktop/ws {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
 
     location / {
         proxy_pass http://127.0.0.1:8787;

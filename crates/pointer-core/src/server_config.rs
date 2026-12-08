@@ -147,6 +147,17 @@ struct ServerSection {
     /// 同上：只认配置文件，无环境变量。
     #[serde(default)]
     request_timeout_secs: Option<u64>,
+    /// 桌面 WebSocket 保活间隔（秒）。默认 20；**0 = 关闭保活**（连同空闲判死一起关，
+    /// 退回纯转发）。保活是防反代 `proxy_read_timeout` 掐断静默长连接用的。
+    #[serde(default)]
+    desktop_ws_keepalive_secs: Option<u64>,
+    /// 桌面 WebSocket 空闲判死（秒）。默认 60；0 / 缺省都落回默认值
+    /// （要关就关保活，别把判死设成 0）。
+    #[serde(default)]
+    desktop_ws_idle_close_secs: Option<u64>,
+    /// 接管页 pin 的 TTL（秒）。默认 120；0 / 缺省都落回默认值。
+    #[serde(default)]
+    desktop_pin_ttl_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -348,6 +359,64 @@ impl RuntimeTuning {
 
 static RUNTIME_TUNING: OnceLock<RuntimeTuning> = OnceLock::new();
 
+/// 桌面 WebSocket 保活间隔默认值（秒）。
+pub const DEFAULT_DESKTOP_WS_KEEPALIVE_SECS: u64 = 20;
+
+/// 桌面 WebSocket 空闲判死默认值（秒）：这么久没收到任何帧就关闭。
+pub const DEFAULT_DESKTOP_WS_IDLE_CLOSE_SECS: u64 = 60;
+
+/// 接管页 pin 的 TTL 默认值（秒）。
+pub const DEFAULT_DESKTOP_PIN_TTL_SECS: u64 = 120;
+
+/// `[server]` 段的桌面通道参数：WS 保活 / 空闲判死 / pin TTL。
+///
+/// 三项都是「长连接活不活」的时间常量，与 [`RuntimeTuning`] 同一个来源
+/// （只认配置文件，无环境变量），所以放在同一处解析。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopTuning {
+    /// 每多少秒向浏览器发一次 `Ping`。**0 = 关闭保活**（同时关闭空闲判死）。
+    pub ws_keepalive_secs: u64,
+    /// 多少秒收不到任何帧就判定对端已消失并关闭连接。
+    pub ws_idle_close_secs: u64,
+    /// 接管页 pin 多久没有活动就自动失效（容器回到正常回收轨道）。
+    pub pin_ttl_secs: u64,
+}
+
+impl Default for DesktopTuning {
+    fn default() -> Self {
+        Self {
+            ws_keepalive_secs: DEFAULT_DESKTOP_WS_KEEPALIVE_SECS,
+            ws_idle_close_secs: DEFAULT_DESKTOP_WS_IDLE_CLOSE_SECS,
+            pin_ttl_secs: DEFAULT_DESKTOP_PIN_TTL_SECS,
+        }
+    }
+}
+
+impl DesktopTuning {
+    /// 从 `[server]` 段取值。
+    ///
+    /// `desktop_ws_keepalive_secs = 0` 是**有效值**（关闭保活），所以只有它不做 0 回落；
+    /// 另外两项的 0 是写错（0 秒判死 = 连上就断），落回默认值。
+    fn from_server_section(server: &ServerSection) -> Self {
+        let defaults = Self::default();
+        let pick = |value: Option<u64>, fallback: u64| {
+            value.filter(|secs| *secs > 0).unwrap_or(fallback)
+        };
+        Self {
+            ws_keepalive_secs: server
+                .desktop_ws_keepalive_secs
+                .unwrap_or(defaults.ws_keepalive_secs),
+            ws_idle_close_secs: pick(
+                server.desktop_ws_idle_close_secs,
+                defaults.ws_idle_close_secs,
+            ),
+            pin_ttl_secs: pick(server.desktop_pin_ttl_secs, defaults.pin_ttl_secs),
+        }
+    }
+}
+
+static DESKTOP_TUNING: OnceLock<DesktopTuning> = OnceLock::new();
+
 /// 运行时参数（线程池规模 + 请求超时）。
 ///
 /// tokio runtime 必须在 `run()` 之前建好，而 `load_server_config()` 是在 runtime
@@ -368,6 +437,25 @@ pub fn runtime_tuning() -> RuntimeTuning {
         let _ = parse_toml_file(&path, &base_dir);
     }
     *RUNTIME_TUNING.get_or_init(RuntimeTuning::default)
+}
+
+/// 桌面通道参数（WS 保活 / 空闲判死 / pin TTL）。
+///
+/// 与 [`runtime_tuning`] 同一套惰性读取：进程内只算一次；文件缺失 / 语法错误都落回
+/// 默认值。正常启动时 `runtime_tuning()` 已经读过一次配置文件，这里直接命中缓存。
+pub fn desktop_tuning() -> DesktopTuning {
+    if let Some(tuning) = DESKTOP_TUNING.get() {
+        return *tuning;
+    }
+    if let Ok(Some(path)) = resolve_config_path() {
+        let base_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        // 只要它顺带写进 `DESKTOP_TUNING` 的那份结果。
+        let _ = parse_toml_file(&path, &base_dir);
+    }
+    *DESKTOP_TUNING.get_or_init(DesktopTuning::default)
 }
 
 /// Load server config from disk and apply unset environment variables.
@@ -402,6 +490,7 @@ pub fn load_server_config() -> Result<Option<ServerConfigLoadResult>> {
                 // 线程池 / 超时：runtime 建好前可能已经 peek 过一次（同一份文件，
                 // 值相同）；这里再 set 一次是幂等的兜底。
                 let _ = RUNTIME_TUNING.set(RuntimeTuning::from_server_section(&parsed.server));
+                let _ = DESKTOP_TUNING.set(DesktopTuning::from_server_section(&parsed.server));
                 let _ = PARSED_PLUGINS_SERVER_DIR.set(
                     parsed
                         .plugins
@@ -516,8 +605,10 @@ fn parse_toml_file(path: &Path, base_dir: &Path) -> Result<Vec<(String, String)>
     let parsed: ServerConfigToml =
         toml::from_str(&text).with_context(|| format!("parse TOML {}", path.display()))?;
     // 线程池 / 超时不是环境变量，不进下面的 `pairs`：这里顺带记下来，供
-    // `runtime_tuning()` 在建 tokio runtime 之前读取（`load_server_config` 也用它兜底）。
+    // `runtime_tuning()` / `desktop_tuning()` 在建 tokio runtime 之前读取
+    // （`load_server_config` 也用它兜底）。
     let _ = RUNTIME_TUNING.set(RuntimeTuning::from_server_section(&parsed.server));
+    let _ = DESKTOP_TUNING.set(DesktopTuning::from_server_section(&parsed.server));
     let mut pairs = Vec::new();
 
     push_mapped(
@@ -1936,6 +2027,53 @@ request_timeout_secs = 0
     fn tuning_from_toml(text: &str) -> RuntimeTuning {
         let parsed: ServerConfigToml = toml::from_str(text).expect("toml");
         RuntimeTuning::from_server_section(&parsed.server)
+    }
+
+    fn desktop_tuning_from_toml(text: &str) -> DesktopTuning {
+        let parsed: ServerConfigToml = toml::from_str(text).expect("toml");
+        DesktopTuning::from_server_section(&parsed.server)
+    }
+
+    /// 三个桌面通道键的默认值：20 / 60 / 120。
+    #[test]
+    fn desktop_tuning_defaults_to_20_60_120() {
+        let tuning = desktop_tuning_from_toml("[deployment]\nmode = \"standalone\"\n");
+        assert_eq!(tuning, DesktopTuning::default());
+        assert_eq!(tuning.ws_keepalive_secs, 20);
+        assert_eq!(tuning.ws_idle_close_secs, 60);
+        assert_eq!(tuning.pin_ttl_secs, 120);
+    }
+
+    #[test]
+    fn desktop_tuning_reads_explicit_values() {
+        let tuning = desktop_tuning_from_toml(
+            r#"
+[server]
+desktop_ws_keepalive_secs = 15
+desktop_ws_idle_close_secs = 45
+desktop_pin_ttl_secs = 300
+"#,
+        );
+        assert_eq!(tuning.ws_keepalive_secs, 15);
+        assert_eq!(tuning.ws_idle_close_secs, 45);
+        assert_eq!(tuning.pin_ttl_secs, 300);
+    }
+
+    /// `desktop_ws_keepalive_secs = 0` 是**有效值**（关闭保活），不能回落默认；
+    /// 另外两项的 0 是写错（0 秒判死 = 连上就断），必须回落默认值。
+    #[test]
+    fn desktop_tuning_zero_disables_keepalive_only() {
+        let tuning = desktop_tuning_from_toml(
+            r#"
+[server]
+desktop_ws_keepalive_secs = 0
+desktop_ws_idle_close_secs = 0
+desktop_pin_ttl_secs = 0
+"#,
+        );
+        assert_eq!(tuning.ws_keepalive_secs, 0, "0 = 关闭保活，是有效配置");
+        assert_eq!(tuning.ws_idle_close_secs, 60, "0 判死无意义，回落默认");
+        assert_eq!(tuning.pin_ttl_secs, 120, "0 TTL 会让 pin 立刻失效，回落默认");
     }
 }
 

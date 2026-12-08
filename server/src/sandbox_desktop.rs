@@ -10,8 +10,9 @@
 //!    服务端去连上游 `ws://127.0.0.1:<port>/websockify`，双向转发帧；
 //! 3. `GET/POST /api/sandbox/desktop/clipboard` 在容器内用 `xclip` 读写 X 剪贴板——
 //!    RFB 剪贴板只支持 Latin-1（中文全变 `?`），中文必须绕开协议走这条路；
-//! 4. `POST /api/sandbox/desktop/size` 在容器内跑 `xrandr --fb WxH`，让远端桌面跟着
-//!    面板尺寸变（x11vnc 的 `-xrandr` 会把新尺寸广播给 noVNC）。
+//! 4. `POST /api/sandbox/desktop/size` 在容器内跑 `xrandr --fb WxH`——**显式设置**容器
+//!    桌面分辨率（运维 / 未来手动切换用）。网页接管面板**不再**调它：桌面固定
+//!    1920×1080，面板只做等比缩放，避免人和 agent 看到的画布尺寸跟着窗口抖。
 //!
 //! 鉴权与工作区面板同一口径：`require_platform_access`（登录 + 允许名单）+
 //! `require_conversation_access`（会话归属，管理员可跨会话）。升级握手在
@@ -19,6 +20,7 @@
 //! 请求身份；代理任务本身不再持有身份（升级前就把上游地址定下来了）。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -140,7 +142,15 @@ pub(crate) async fn sandbox_desktop_ws(
             "sandbox_desktop_websockify_unavailable",
         ));
     };
-    Ok(ws.on_upgrade(move |socket| proxy_sandbox_ws(socket, upstream)))
+    let conversation_id = q.conversation_id.trim().to_string();
+    Ok(ws.on_upgrade(move |socket| {
+        proxy_sandbox_ws(
+            socket,
+            upstream,
+            conversation_id,
+            WsKeepalive::from_config(),
+        )
+    }))
 }
 
 /// `POST /api/sandbox/desktop/active`：接管页打开/关闭时 pin / unpin。
@@ -239,9 +249,12 @@ pub(crate) async fn get_sandbox_clipboard(
     Ok(Json(SandboxClipboardView { text }).into_response())
 }
 
-/// `POST /api/sandbox/desktop/size`：把容器桌面改成面板尺寸。
+/// `POST /api/sandbox/desktop/size`：显式设置容器桌面分辨率。
 ///
-/// 面板尺寸 → 容器内 `xrandr --fb WxH`，x11vnc（`-xrandr`）把新尺寸广播给 noVNC，
+/// **网页接管面板不再调用它**（桌面固定 1920×1080，面板只等比缩放）；保留给运维脚本
+/// 和将来的「手动切分辨率」。参数是目标分辨率（CSS / 物理像素都行，服务端会钳制）。
+///
+/// 目标尺寸 → 容器内 `xrandr --fb WxH`，x11vnc（`-xrandr`）把新尺寸广播给 noVNC，
 /// 画面 1:1 铺满面板。客户端发 SetDesktopSize 在 Xvfb 上走不通（只有一个模式，
 /// x11vnc 回 `resize prohibited`），所以改尺寸由服务端做，见
 /// `pointer_core::env::desktop_size`。
@@ -313,7 +326,12 @@ fn status_text(status: StatusCode, message: &str) -> Response {
 }
 
 /// 连上游并双向转发，直到任一方向断开。
-async fn proxy_sandbox_ws(client: WebSocket, upstream_url: String) {
+async fn proxy_sandbox_ws(
+    client: WebSocket,
+    upstream_url: String,
+    conversation_id: String,
+    keepalive: WsKeepalive,
+) {
     let upstream = match tokio_tungstenite::connect_async(upstream_url.as_str()).await {
         Ok((stream, _response)) => stream,
         Err(err) => {
@@ -323,21 +341,91 @@ async fn proxy_sandbox_ws(client: WebSocket, upstream_url: String) {
             return;
         }
     };
-    pump_frames(client, upstream).await;
+    pump_frames(client, upstream, conversation_id, keepalive).await;
+}
+
+/// 保活参数：`ping_every` 为 `None` 时**整条保活链路关闭**（不发 Ping、也不做空闲判死）。
+///
+/// 为什么两个开关绑在一起：只发 Ping 不判死，静默死连接会一直挂着；只判死不发 Ping，
+/// noVNC 空闲时本来就不发帧，60 秒后必然被自己掐断。所以 `desktop_ws_keepalive_secs = 0`
+/// 表示「退回老的纯转发」，而不是半开。
+#[derive(Debug, Clone, Copy)]
+struct WsKeepalive {
+    /// 每这么久向浏览器发一次 `Ping`。
+    ping_every: Option<Duration>,
+    /// 这么久没收到任何帧就判定对端已消失（只在 `ping_every` 有值时生效）。
+    idle_close: Option<Duration>,
+}
+
+impl WsKeepalive {
+    fn from_config() -> Self {
+        let tuning = pointer_core::server_config::desktop_tuning();
+        if tuning.ws_keepalive_secs == 0 {
+            return Self {
+                ping_every: None,
+                idle_close: None,
+            };
+        }
+        Self {
+            ping_every: Some(Duration::from_secs(tuning.ws_keepalive_secs)),
+            idle_close: Some(Duration::from_secs(tuning.ws_idle_close_secs)),
+        }
+    }
 }
 
 /// 帧泵：两个方向各转发一次就写一次，不缓存、不攒整段。
 ///
 /// 任一方向断开（对端关闭、读错误、写错误）都会跳出循环并把**另一侧**也关掉：
 /// 半开连接会让 noVNC 一直停在「已连接」却收不到画面。
-async fn pump_frames(client: WebSocket, upstream: UpstreamWs) {
+///
+/// 保活（防反代掐断）：用户不动鼠标、画面不变时双向都是零字节，nginx 的
+/// `proxy_read_timeout`（默认 60s）/ 云 LB 会把连接回收掉。所以每 `ping_every`
+/// 主动发一个 `Ping`，浏览器（JS `WebSocket`）会自动回 `Pong`——那一个 `Pong` 就是
+/// 「这条连接还活着」的凭证。
+///
+/// 判死用的是**收不到 `Pong`** 而不是「发送失败」：断网 / 合盖时本地 `send` 照样成功
+/// （进内核缓冲），只有等回包才能发现对端已经不在了。
+///
+/// 所有退出路径都在这里收口：断开即清掉接管页的 pin，否则浏览器直接关标签页时
+/// 容器会一直停在「接管页开着」这条保留规则上，永不回收。
+async fn pump_frames(
+    client: WebSocket,
+    upstream: UpstreamWs,
+    conversation_id: String,
+    keepalive: WsKeepalive,
+) {
     let mut client = client;
     let mut upstream = upstream;
+    // 最后一次**收到**任何帧（含 Pong / 客户端消息）的时刻。初始值取连接建立时刻：
+    // 连上就静默也算空闲，但至少给满一个 idle 窗口。
+    let mut last_rx = tokio::time::Instant::now();
+    let mut ping_at = keepalive.ping_every.map(|every| last_rx + every);
+    let mut idle_timeout = false;
     loop {
+        let ping_deadline = ping_at;
+        let idle_deadline = keepalive.idle_close.map(|idle| last_rx + idle);
+        // 两个定时分支都做成「到点就完成」的 future；没开保活时给一个永不完成的。
+        let ping_tick = async move {
+            if let Some(deadline) = ping_deadline {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let idle_tick = async move {
+            if let Some(deadline) = idle_deadline {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             inbound = client.recv() => {
                 let Some(inbound) = inbound else { break };
                 let Ok(message) = inbound else { break };
+                last_rx = tokio::time::Instant::now();
+                // 有帧进来就说明接管页还在：给 pin 续期（Pong 每 20s 回来一次就够）
+                pointer_core::env::session_env::pin_touch(&conversation_id);
                 let closing = matches!(message, Message::Close(_));
                 if let Some(frame) = to_upstream(message) {
                     if upstream.send(frame).await.is_err() {
@@ -361,11 +449,37 @@ async fn pump_frames(client: WebSocket, upstream: UpstreamWs) {
                     break;
                 }
             }
+            _ = ping_tick => {
+                if client.send(Message::Ping(Vec::new())).await.is_err() {
+                    break;
+                }
+                ping_at = keepalive.ping_every.map(|every| tokio::time::Instant::now() + every);
+            }
+            _ = idle_tick => {
+                log::info!(
+                    "sandbox desktop proxy: 空闲超时，关闭连接 conversation={conversation_id}"
+                );
+                idle_timeout = true;
+                break;
+            }
         }
     }
-    // 双向都收尾（幂等：已经关掉的一侧返回错误，忽略即可）。
-    let _ = client.send(Message::Close(None)).await;
+    if idle_timeout {
+        // 对端已经不在了，给浏览器一个明确的关闭码，别让它以为只是网络抖动。
+        let _ = client
+            .send(Message::Close(Some(CloseFrame {
+                code: 1001,
+                reason: "idle timeout".into(),
+            })))
+            .await;
+    } else {
+        // 双向都收尾（幂等：已经关掉的一侧返回错误，忽略即可）。
+        let _ = client.send(Message::Close(None)).await;
+    }
     let _ = upstream.close(None).await;
+    // 断开即 unpin：浏览器关标签页 / 断网 / 合盖时前端发不出 `active=false`，
+    // 只靠 TTL 兜底要等 120 秒；这里能立刻把容器放回正常回收轨道。
+    pointer_core::env::session_env::set_pinned(&conversation_id, false);
 }
 
 fn to_upstream(message: Message) -> Option<TsMessage> {
@@ -503,21 +617,22 @@ mod tests {
     #[derive(Deserialize)]
     struct ProxyQuery {
         upstream: String,
+        conversation: String,
+        /// 保活间隔 / 空闲判死（毫秒）。0 = 关闭保活。
+        ping_ms: u64,
+        idle_ms: u64,
     }
 
-    /// 端到端：真实 WS 升级 → 转发一帧 → 关闭传播到上游（不留半开连接）。
-    ///
-    /// 上游用本地 echo 服务，不碰 docker；代理跑在临时 axum app 上，
-    /// 不依赖 `ServerState`（鉴权由上面的源码扫描锁）。
-    #[tokio::test]
-    async fn proxy_forwards_a_frame_and_propagates_close() {
-        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    /// 起一个本地上游 WS：`echo` 为真就原样回帧，为假就只挂着收帧。
+    /// 上游收到关闭帧时通过返回的 receiver 通知（用来断言代理真的断了）。
+    async fn spawn_upstream(echo: bool) -> (std::net::SocketAddr, tokio::sync::mpsc::Receiver<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind echo");
-        let echo_addr = echo_listener.local_addr().expect("echo addr");
-        let (close_tx, mut close_rx) = tokio::sync::mpsc::channel::<()>(1);
+            .expect("bind upstream");
+        let addr = listener.local_addr().expect("upstream addr");
+        let (close_tx, close_rx) = tokio::sync::mpsc::channel::<()>(1);
         tokio::spawn(async move {
-            let (stream, _) = echo_listener.accept().await.expect("accept echo");
+            let (stream, _) = listener.accept().await.expect("accept upstream");
             let mut ws = tokio_tungstenite::accept_async(stream)
                 .await
                 .expect("accept ws");
@@ -526,29 +641,73 @@ mod tests {
                     let _ = close_tx.send(()).await;
                     break;
                 }
-                ws.send(message).await.expect("echo");
+                if echo {
+                    ws.send(message).await.expect("echo");
+                }
             }
         });
+        (addr, close_rx)
+    }
 
+    /// 起一个跑在临时端口上的代理（不依赖 `ServerState`，鉴权由上面的源码扫描锁）。
+    async fn spawn_proxy() -> String {
         let app = axum::Router::new().route(
             "/proxy",
             axum::routing::get(
                 |ws: WebSocketUpgrade, Query(q): Query<ProxyQuery>| async move {
-                    ws.on_upgrade(move |socket| proxy_sandbox_ws(socket, q.upstream))
+                    let keepalive = if q.ping_ms == 0 {
+                        WsKeepalive {
+                            ping_every: None,
+                            idle_close: None,
+                        }
+                    } else {
+                        WsKeepalive {
+                            ping_every: Some(Duration::from_millis(q.ping_ms)),
+                            idle_close: Some(Duration::from_millis(q.idle_ms)),
+                        }
+                    };
+                    ws.on_upgrade(move |socket| {
+                        proxy_sandbox_ws(socket, q.upstream, q.conversation, keepalive)
+                    })
                 },
             ),
         );
-        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind proxy");
-        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let addr = listener.local_addr().expect("proxy addr");
         tokio::spawn(async move {
-            let _ = axum::serve(proxy_listener, app).await;
+            let _ = axum::serve(listener, app).await;
         });
+        format!("ws://{addr}/proxy")
+    }
 
-        let upstream_url = format!("ws://{echo_addr}/websockify");
-        let upstream = urlencoding::encode(&upstream_url);
-        let url = format!("ws://{proxy_addr}/proxy?upstream={upstream}");
+    fn proxy_url(
+        proxy: &str,
+        upstream: std::net::SocketAddr,
+        conv: &str,
+        ping_ms: u64,
+        idle_ms: u64,
+    ) -> String {
+        let upstream_url = format!("ws://{upstream}/websockify");
+        let upstream_url = urlencoding::encode(&upstream_url);
+        format!(
+            "{proxy}?upstream={upstream_url}&conversation={conv}&ping_ms={ping_ms}&idle_ms={idle_ms}"
+        )
+    }
+
+    /// 端到端：真实 WS 升级 → 转发一帧 → 关闭传播到上游（不留半开连接）。
+    ///
+    /// 上游用本地 echo 服务，不碰 docker；代理跑在临时 axum app 上，
+    /// 不依赖 `ServerState`（鉴权由上面的源码扫描锁）。
+    #[tokio::test]
+    async fn proxy_forwards_a_frame_and_propagates_close() {
+        let (upstream_addr, mut close_rx) = spawn_upstream(true).await;
+        let proxy = spawn_proxy().await;
+
+        let conv = "conv-close-propagation";
+        pointer_core::env::session_env::set_pinned(conv, true);
+        let url = proxy_url(&proxy, upstream_addr, conv, 0, 0);
         let (mut client, _) = tokio_tungstenite::connect_async(url)
             .await
             .expect("connect proxy");
@@ -569,5 +728,90 @@ mod tests {
             .await
             .expect("上游应收到关闭帧，不能留半开连接")
             .expect("close signal");
+        // 正常 Close 也是退出路径：pin 必须清掉，否则容器永远不回收。
+        assert!(
+            !pointer_core::env::session_env::is_pinned(conv),
+            "WS 断开后接管页的 pin 要清掉"
+        );
+    }
+
+    /// 静默客户端（不读也不回 Pong）→ 超过空闲阈值后连接被关闭，pin 被清。
+    ///
+    /// 假客户端**故意不读帧**：tungstenite 读帧时会自动回 Pong，一读就「活着」了。
+    /// 判据必须是「收不到 Pong」，不是「发送失败」——断网时 send 照样成功。
+    #[tokio::test]
+    async fn silent_client_is_closed_after_idle_and_pin_cleared() {
+        let (upstream_addr, mut close_rx) = spawn_upstream(false).await;
+        let proxy = spawn_proxy().await;
+
+        let conv = "conv-idle-timeout";
+        pointer_core::env::session_env::set_pinned(conv, true);
+        let url = proxy_url(&proxy, upstream_addr, conv, 50, 150);
+        let client = tokio_tungstenite::connect_async(url)
+            .await
+            .expect("connect proxy");
+
+        // 连上之后什么都不做：Ping 进内核缓冲，没有 Pong 回来。
+        let closed = tokio::time::timeout(Duration::from_secs(5), close_rx.recv()).await;
+        assert!(
+            closed.is_ok() && closed.unwrap().is_some(),
+            "静默连接应在空闲阈值后被关闭（上游应收到关闭帧）"
+        );
+        assert!(
+            !pointer_core::env::session_env::is_pinned(conv),
+            "空闲判死后接管页的 pin 要清掉"
+        );
+        drop(client);
+    }
+
+    /// 会回 Pong 的客户端（读帧即自动回 Pong）→ 不被关闭，pin 持续有效。
+    #[tokio::test]
+    async fn client_answering_pings_stays_connected_and_pin_survives() {
+        let (upstream_addr, mut close_rx) = spawn_upstream(true).await;
+        let proxy = spawn_proxy().await;
+
+        let conv = "conv-keepalive";
+        pointer_core::env::session_env::set_pinned(conv, true);
+        let url = proxy_url(&proxy, upstream_addr, conv, 50, 150);
+        let (mut client, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .expect("connect proxy");
+
+        // 跑 4 个空闲窗口（远超 idle 150ms）：期间一直读帧，Ping 自动换 Pong。
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(700);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(30), client.next()).await {
+                // 读帧时 tungstenite 会把 Pong 排进发送队列；这里显式 flush，
+                // 保证 Pong 真的回到代理（测试不靠「可能发生的隐式 flush」）。
+                Ok(Some(Ok(_frame))) => {
+                    let _ = client.flush().await;
+                }
+                Ok(Some(Err(err))) => panic!("连接被断开: {err}"),
+                Ok(None) => panic!("连接被关闭"),
+                Err(_) => {}
+            }
+        }
+        assert!(
+            close_rx.try_recv().is_err(),
+            "会回 Pong 的连接不该被空闲判死"
+        );
+        assert!(
+            pointer_core::env::session_env::is_pinned(conv),
+            "Pong 会把 pin 续期，pin 应该还在"
+        );
+
+        // 连接仍可用：还能正常转发
+        client
+            .send(TsMessage::Binary(vec![1, 1, 1]))
+            .await
+            .expect("send frame");
+        let echoed = tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await
+            .expect("echo timeout")
+            .expect("echo stream ended")
+            .expect("echo error");
+        assert_eq!(echoed, TsMessage::Binary(vec![1, 1, 1]));
+
+        pointer_core::env::session_env::set_pinned(conv, false);
     }
 }

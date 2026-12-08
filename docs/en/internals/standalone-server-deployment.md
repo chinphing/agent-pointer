@@ -438,6 +438,25 @@ server {
 
     client_max_body_size 64m;
 
+    # Web desktop takeover: noVNC's WebSocket. The Upgrade / Connection headers are
+    # mandatory — without them Nginx forwards it as a plain HTTP request and the
+    # handshake fails ("connection lost" in the UI). The server pings every 20s
+    # (`desktop_ws_keepalive_secs`), but `proxy_read_timeout` here must still be
+    # longer than that interval.
+    location /api/sandbox/desktop/ws {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:8787;
         proxy_http_version 1.1;

@@ -34,7 +34,7 @@ npm run version:check
 
 - Rust 运行时：`pointer_core::client_env::app_version()`（优先 `POINTER_APP_VERSION`）
 - Rust crate：`env!("CARGO_PKG_VERSION")`
-- deb 打包：`scripts/build-server-deb.mjs` 读取 `package.json`
+- deb 打包：`scripts/build-server-deb.mjs` 走 `POINTER_PACKAGE_VERSION`（回落 `package.json`）
 
 设计文档里的示例版本号（如自动更新用例）可保持历史数字，不必每次跟着改。
 
@@ -125,7 +125,7 @@ semver 里 `0.1.3-rc07 < 0.1.3` 成立，所以内测用户装正式版时会被
 | tag（正式） | `v0.1.3-win7` |
 | 客户端安装包 | `Pointer-<口味>-win7-0.1.3-rc05-x64-setup.exe` / `…-x64-offline-setup.exe` |
 | 服务端 zip | `pointer-server-<口味>-win7-0.1.3-rc05-<platform>.zip` |
-| 服务端 deb | `pointer-server-<口味>-win7-0.1.3-<arch>.deb`（版本仍是基线，见下） |
+| 服务端 deb | `pointer-server-<口味>-win7-0.1.3-rc05-<arch>.deb` |
 
 ```bash
 # 兼容线内测：v0.1.3-win7-rc05
@@ -162,8 +162,8 @@ tags:
 | 防线 | 位置 |
 |------|------|
 | 安装包名反推出的版本必须等于 `POINTER_PACKAGE_VERSION` | `win7-client-build.yml` 的 `Stage the release assets` |
-| zip 名字必须带 `POINTER_PACKAGE_VERSION` | `build-linux-server.yml` 的 `Stage the release assets` |
+| zip / deb 名字必须带 `POINTER_PACKAGE_VERSION` | `build-linux-server.yml` 的 `Stage the release assets` |
 
 手工触发（`win7-client.yml` / `build-linux-server.yml` 的 Run workflow）不传 `package_version`，版本回落到清单里的基线，产物名和以前完全一样。
 
-**已知口径**：`.deb` 的版本（含 `DEBIAN/control` 的 `Version`）由 `scripts/build-server-deb.mjs` 直接读 `package.json`，所以兼容线的 deb 名是 `…-win7-0.1.3-<arch>.deb`，不带 rc 号——正式版 `release.yml` 的 deb 也是这个行为。
+**Debian 版本序**：预发布的 deb 叫 `0.1.3-rc05`，后缀被 dpkg 当作 revision，因此**高于**正式版 `0.1.3`——用正式版覆盖装 rc 要 `sudo dpkg -i --allow-downgrades`。想让它排在正式版之前得写成 `0.1.3~rc05`，但产物名要与 git tag 对齐，所以保持 `-rc05`。

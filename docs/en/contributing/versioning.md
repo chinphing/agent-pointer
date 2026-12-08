@@ -34,7 +34,7 @@ For other references use derived values instead of hard-coding literals again:
 
 - Rust runtime: `pointer_core::client_env::app_version()` (prefers `POINTER_APP_VERSION`)
 - Rust crates: `env!("CARGO_PKG_VERSION")`
-- deb packaging: `scripts/build-server-deb.mjs` reads `package.json`
+- deb packaging: `scripts/build-server-deb.mjs` uses `POINTER_PACKAGE_VERSION` (falls back to `package.json`)
 
 Example version numbers in design documents (e.g. auto-update use cases) may keep their historical digits; they need not be updated every time.
 
@@ -125,7 +125,7 @@ The `win7` marker sits **after the version and before `rc`**, matching where `wi
 | Tag (stable) | `v0.1.3-win7` |
 | Client installers | `Pointer-<flavor>-win7-0.1.3-rc05-x64-setup.exe` / `…-x64-offline-setup.exe` |
 | Server zip | `pointer-server-<flavor>-win7-0.1.3-rc05-<platform>.zip` |
-| Server deb | `pointer-server-<flavor>-win7-0.1.3-<arch>.deb` (baseline version, see below) |
+| Server deb | `pointer-server-<flavor>-win7-0.1.3-rc05-<arch>.deb` |
 
 ```bash
 # pre-release on the compatibility line: v0.1.3-win7-rc05
@@ -162,8 +162,8 @@ A broken injection chain turns the build red instead of silently falling back to
 | Guard | Where |
 |-------|-------|
 | Version parsed back out of the installer name must equal `POINTER_PACKAGE_VERSION` | `Stage the release assets` in `win7-client-build.yml` |
-| The zip name must carry `POINTER_PACKAGE_VERSION` | `Stage the release assets` in `build-linux-server.yml` |
+| The zip and deb names must carry `POINTER_PACKAGE_VERSION` | `Stage the release assets` in `build-linux-server.yml` |
 
 Manual runs (`win7-client.yml` / `build-linux-server.yml` "Run workflow") pass no `package_version`, so the version falls back to the manifest baseline and artifact names stay exactly as before.
 
-**Known behavior**: the `.deb` version (including `Version` in `DEBIAN/control`) is read straight from `package.json` by `scripts/build-server-deb.mjs`, so the compatibility line ships `…-win7-0.1.3-<arch>.deb` without an rc number — the regular `release.yml` deb behaves the same way.
+**Debian ordering**: a pre-release deb is `0.1.3-rc05`, and dpkg treats that suffix as a revision — so it sorts *above* the stable `0.1.3`. Installing the stable build over an rc therefore needs `sudo dpkg -i --allow-downgrades`. Writing `0.1.3~rc05` would sort below, but artifact names mirror the git tag, so the `-rc05` spelling stays.

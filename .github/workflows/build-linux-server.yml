@@ -203,12 +203,11 @@ jobs:
                 exit 1
                 ;;
             esac
-            # 版本注入链的防线（和 win7 客户端那条断言同一个目的）：zip 名字里的
-            # 版本必须等于 tag 解析出的版本，否则说明 package_version 没被传进来。
-            # 只校验 zip —— .deb 的版本（含 control 里的 Version）由
-            # build-server-deb.mjs 直接读 package.json 的基线，和正式版
-            # release.yml 的 deb 口径一致，这里不另立一套。
-            if [ -n "${POINTER_PACKAGE_VERSION:-}" ] && [ "${base##*.}" = "zip" ]; then
+            # 版本注入链的防线（和 win7 客户端那条断言同一个目的）：zip / deb
+            # 名字里的版本必须等于 tag 解析出的版本，否则说明 package_version
+            # 没被传进来。两者共用 rename-release-assets.mjs 的
+            # resolveReleaseVersion()，所以这里对两种包都校验。
+            if [ -n "${POINTER_PACKAGE_VERSION:-}" ]; then
               case "$base" in
                 *"-${POINTER_PACKAGE_VERSION}-"*) ;;
                 *)

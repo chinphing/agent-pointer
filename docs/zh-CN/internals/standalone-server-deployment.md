@@ -316,6 +316,15 @@ app_data_dir = "/var/lib/pointer-server"
 # 清理目标（已用百分比）：删到这条线以下即停。默认 70；必须**小于**高压线，
 # 否则回落 70 并告警一次（目标不低于触发线 = 永远删不到目标）。
 # sandbox_disk_reclaim_target_percent = 70
+# ---- 访问控制与 CORS ---------------------------------------------------------
+# 只允许名单内的平台用户登录（空 = 不限制）
+# allowed_user_ids = ["alice", "bob"]
+# 启用名单校验；开启后不在名单里的用户登录即被拒
+# require_allowed_users = false
+# Agent 的 terminal 禁止 command/stdin 里出现 SESSION_USER_ID（默认关闭）
+# forbid_session_user_id_in_terminal = false
+# 浏览器 CORS Origin 列表；`*` 镜像任意来源。默认仅同源
+# cors_origins = ["https://app.example.com"]
 # Web 品牌文案（可选；详见 docs/ui/web-branding-welcome-elapsed.md）
 # page_title = "Acme · AI 助手"
 # composer_placeholder = "有什么可以帮你？"
@@ -462,8 +471,12 @@ Standalone server 支持 Webhook 与 WSS 长连接。扫码注册流程：
 
 TOML `[env]` 段可批量注入上述变量（见 `server/pointer-server.toml.example`）。
 
-> `[server]` 的 `workers` / `blocking_threads` / `request_timeout_secs` **没有**环境变量：
-> 线程池规模与超时是部署形态的一部分，只认配置文件（改完需重启进程）。
+> `[server]` 的 `workers` / `blocking_threads` / `request_timeout_secs`、
+> `desktop_ws_keepalive_secs` / `desktop_ws_idle_close_secs`、
+> `sandbox_idle_stop_secs` / `sandbox_disk_high_water_percent` /
+> `sandbox_disk_high_water_samples` / `sandbox_disk_reclaim_target_percent`
+> **都没有**环境变量：线程池规模、超时与容器生命周期是部署形态的一部分，
+> 只认配置文件（改完需重启进程）。
 > `pointer-admin` 没有 TOML 机制，同名配置走 `POINTER_ADMIN_WORKERS` /
 > `POINTER_ADMIN_BLOCKING_THREADS` / `POINTER_ADMIN_REQUEST_TIMEOUT_SECS`，默认值相同。
 

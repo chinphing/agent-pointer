@@ -85,8 +85,6 @@ skills_dir = "skills"
 #
 # Turn elapsed chip prefixes (optional). Default both: 工作 →「工作 N m SS s」
 # turn_elapsed_active = "任务处理中"
-# Turn elapsed chip prefixes (optional). Default both: 工作 →「工作 N m SS s」
-# turn_elapsed_active = "任务处理中"
 # turn_elapsed_done = "任务已完成"
 # Env: POINTER_SERVER_TURN_ELAPSED_ACTIVE / POINTER_SERVER_TURN_ELAPSED_DONE
 #

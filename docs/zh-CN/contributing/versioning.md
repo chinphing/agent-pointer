@@ -158,8 +158,8 @@ tags:
 
 版本怎么传到产物里：
 
-1. `release-win7-chrome63.yml` 的 `resolve-version` 任务先去掉 `v` 前缀、再删掉版本号中间的 `-win7` 标记（`v0.1.3-win7-rc05` → `0.1.3-rc05`），并校验结果仍是 `X.Y.Z` 或 `X.Y.Z-rcNN`；
-2. 因为 `workflow_call` 不共享 `env`，版本作为 `package_version` 输入显式传给两个可复用工作流，落到 `POINTER_PACKAGE_VERSION`——**里面不含 `win7`**；
+1. 两个可复用工作流各自构建 job 的第一步（`Resolve version from tag`）先去掉 `v` 前缀、再删掉版本号中间的 `-win7` 标记（`v0.1.3-win7-rc05` → `0.1.3-rc05`），并校验结果仍是 `X.Y.Z` 或 `X.Y.Z-rcNN`；
+2. 解析结果写进 `POINTER_PACKAGE_VERSION`（`$GITHUB_ENV`，同一 job 的后续步骤共用）——**里面不含 `win7`**。`release-win7-chrome63.yml` 不再拆一个前置任务、经 `package_version` 输入往下传：`workflow_call` 不共享 `env`，前置任务的结果只能再走一次传参，白白多一条要维护的链；四个构建任务各解析一次，同一次运行、同一个 tag，结果必然相同；
 3. 客户端在 `tauri bundle --config` 上追加一份只含 `version` 的临时 overlay（这条线不走 `scripts/tauri-build.mjs`：Tauri CLI 拒绝 Tier 3 target，编译是 `cargo build`、打包是 `npx tauri bundle`）；
 4. 服务端 zip 由 `rename-release-assets.mjs` 用 `POINTER_PACKAGE_VERSION` 命名；
 5. 产物名里的版本段由两个可复用工作流调 `scripts/lib/win7-artifact-version.mjs` 从包内版本派生（`0.1.3-rc05` → `0.1.3-win7-rc05`），共用同一份实现，不在两处 shell 里各拼一遍；`win7` 只出现一次（版本号与 rc 之间），两条流水线都断言这一点。
@@ -170,8 +170,9 @@ tags:
 |------|------|
 | 安装包名反推出的版本必须等于 `POINTER_PACKAGE_VERSION` | `win7-client-build.yml` 的 `Stage the release assets` |
 | zip / deb 名字必须带 `POINTER_PACKAGE_VERSION` | `build-linux-server.yml` 的 `Stage the release assets` |
+| 产物名里的版本段必须等于解析阶段派生的 `ARTIFACT_VERSION` | 两个 `Stage the release assets` |
 | 产物名里 `win7` 不能出现两次 | 两个 `Stage the release assets` |
 
-手工触发（`win7-client.yml` / `build-linux-server.yml` 的 Run workflow）不传 `package_version`，版本回落到清单里的基线（`0.1.3`），产物名照新形态拼成 `…-0.1.3-win7-…`。
+手工触发（`win7-client.yml` / `build-linux-server.yml` 的 Run workflow）不是 tag 触发，`Resolve version from tag` 走回落分支读 `package.json` 的基线（`0.1.3`），产物名照新形态拼成 `…-0.1.3-win7-…`。
 
 **Debian 版本序**：预发布的 deb 叫 `0.1.3-rc05`，后缀被 dpkg 当作 revision，因此**高于**正式版 `0.1.3`——用正式版覆盖装 rc 要 `sudo dpkg -i --allow-downgrades`。想让它排在正式版之前得写成 `0.1.3~rc05`，但产物名要与 git tag 对齐，所以保持 `-rc05`。

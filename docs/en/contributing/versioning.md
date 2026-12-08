@@ -158,8 +158,8 @@ Negation is **order-sensitive**: putting `!` before the rule it excludes does no
 
 How the version reaches the artifacts:
 
-1. The `resolve-version` job in `release-win7-chrome63.yml` drops the `v` prefix and then removes the `-win7` marker from the middle of the version (`v0.1.3-win7-rc05` → `0.1.3-rc05`), and validates the result is still `X.Y.Z` or `X.Y.Z-rcNN`.
-2. `workflow_call` does not share `env`, so the version is passed explicitly as the `package_version` input to both reusable workflows, which land it in `POINTER_PACKAGE_VERSION` — **which never contains `win7`**.
+1. The first step of each build job in the two reusable workflows (`Resolve version from tag`) drops the `v` prefix and then removes the `-win7` marker from the middle of the version (`v0.1.3-win7-rc05` → `0.1.3-rc05`), and validates the result is still `X.Y.Z` or `X.Y.Z-rcNN`.
+2. The result is written to `POINTER_PACKAGE_VERSION` (`$GITHUB_ENV`, shared by the later steps of the same job) — **which never contains `win7`**. `release-win7-chrome63.yml` no longer splits out a leading job and passes a `package_version` input: `workflow_call` does not share `env`, so such a job only buys one more parameter to maintain; each build job resolves once, in the same run and from the same tag, so the results are identical by construction.
 3. The client appends a temp `version`-only overlay to `tauri bundle --config` (this line does not go through `scripts/tauri-build.mjs`: the Tauri CLI rejects the Tier 3 target, so it compiles with `cargo build` and packages with `npx tauri bundle`).
 4. The server zip is named by `rename-release-assets.mjs` from `POINTER_PACKAGE_VERSION`.
 5. The version segment in artifact names is derived by the two reusable workflows through `scripts/lib/win7-artifact-version.mjs` (`0.1.3-rc05` → `0.1.3-win7-rc05`), one shared implementation instead of the same concatenation in two shells; `win7` appears exactly once (between the version and `rc`), and both pipelines assert it.
@@ -170,8 +170,9 @@ A broken injection chain turns the build red instead of silently falling back to
 |-------|-------|
 | Version parsed back out of the installer name must equal `POINTER_PACKAGE_VERSION` | `Stage the release assets` in `win7-client-build.yml` |
 | The zip and deb names must carry `POINTER_PACKAGE_VERSION` | `Stage the release assets` in `build-linux-server.yml` |
+| The version segment in artifact names must equal the resolved `ARTIFACT_VERSION` | both `Stage the release assets` steps |
 | Artifact names must not carry `win7` twice | both `Stage the release assets` steps |
 
-Manual runs (`win7-client.yml` / `build-linux-server.yml` "Run workflow") pass no `package_version`, so the version falls back to the manifest baseline (`0.1.3`) and names are still composed in the new shape: `…-0.1.3-win7-…`.
+Manual runs (`win7-client.yml` / `build-linux-server.yml` "Run workflow") are not tag-triggered, so `Resolve version from tag` takes the fallback branch and reads the manifest baseline (`0.1.3`); names are still composed in the new shape: `…-0.1.3-win7-…`.
 
 **Debian ordering**: a pre-release deb is `0.1.3-rc05`, and dpkg treats that suffix as a revision — so it sorts *above* the stable `0.1.3`. Installing the stable build over an rc therefore needs `sudo dpkg -i --allow-downgrades`. Writing `0.1.3~rc05` would sort below, but artifact names mirror the git tag, so the `-rc05` spelling stays.

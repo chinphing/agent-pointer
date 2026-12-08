@@ -24,8 +24,9 @@ import { fileURLToPath } from 'node:url'
 import { resolveReleaseVersion } from '../rename-release-assets.mjs'
 
 /**
- * 和 `release-win7-chrome63.yml` 的 `resolve-version` 同一条形状校验：包内版本
- * 只允许 `X.Y.Z` 或 `X.Y.Z-rcNN`。别的前缀（`-beta`、`-win7`）一律不猜。
+ * 和 `win7-client-build.yml` / `build-linux-server.yml` 的 `Resolve version from
+ * tag` 同一条形状校验：包内版本只允许 `X.Y.Z` 或 `X.Y.Z-rcNN`。别的前缀
+ * （`-beta`、`-win7`）一律不猜。
  */
 const PACKAGE_VERSION_RE = /^(\d+\.\d+\.\d+)(-rc\d+)?$/
 

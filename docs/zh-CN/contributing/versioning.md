@@ -78,8 +78,11 @@ push 之后 `Release` workflow 才按 tag 构建。
 
 - `scripts/tauri-build.mjs` 用它给 `tauri build` 追加 `--config`，覆盖 `tauri.conf.json` 的 `version`
 - `scripts/rename-release-assets.mjs` 用它给服务端 zip / deb 和更新包命名
+- `scripts/build-server-deb.mjs` 用同一个值写 `DEBIAN/control`，所以 `dpkg -s pointer-server` 看到的版本与文件名一致
 
 所以安装包叫 `Pointer_0.1.3-rc07_aarch64.dmg`，而 `VERSION` 仍是 `0.1.3`。
+
+预发布的 deb 叫 `0.1.3-rc07`，在 Debian 版本序里**高于** `0.1.3`（后缀被当作 revision，不是预发布）。因此正式版 `0.1.3` 覆盖装 rc 需要 `sudo dpkg -i --allow-downgrades`。改成 `~`（`0.1.3~rc07`）才会排在 `0.1.3` 之前，但产物名要与 git tag 对齐，所以保持现状。
 
 `CARGO_PKG_VERSION` 仍是清单里的基线版本，只用于 User-Agent / MCP clientInfo / OTLP 遥测，用户看不到。
 

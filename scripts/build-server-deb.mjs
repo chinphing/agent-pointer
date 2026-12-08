@@ -16,7 +16,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assertNoForbiddenReleasePaths } from './lib/release-hygiene.mjs'
-import { serverDebBaseName } from './rename-release-assets.mjs'
+import { resolveReleaseVersion, serverDebBaseName } from './rename-release-assets.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
@@ -28,9 +28,6 @@ const SKILLS_DIR = path.join(ROOT, 'skills')
 const DOCKER_DIR = path.join(ROOT, 'docker')
 const CONFIG_EXAMPLE = path.join(ROOT, 'server', 'pointer-server.toml.example')
 const DEB_STAGING = path.join(ROOT, 'target', 'pointer-server-deb-staging')
-const PACKAGE_VERSION = JSON.parse(
-  fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')
-).version
 const PACKAGE_ARCH = 'amd64'
 
 function ensureInputs() {
@@ -84,6 +81,45 @@ function ensureLinuxDebTooling() {
   }
 }
 
+/**
+ * Everything that carries the package version, resolved once.
+ *
+ * Debian reads `0.1.3-rc05` as upstream `0.1.3` plus revision `rc05`, which sorts
+ * *above* plain `0.1.3`: installing the final `0.1.3` over an rc needs
+ * `--allow-downgrades`. A `~` (`0.1.3~rc05`) would sort below instead, but the
+ * release names mirror the git tag, so this file keeps the tag spelling.
+ *
+ * Exported so the file name and `DEBIAN/control` provably share one version.
+ */
+export function debPackage({ arch, env = process.env }) {
+  const version = resolveReleaseVersion(env)
+  return {
+    version,
+    baseName: serverDebBaseName(version, arch, env),
+    control: `Package: pointer-server
+Version: ${version}
+Section: net
+Priority: optional
+Architecture: ${arch}
+Maintainer: ${env.POINTER_DEB_MAINTAINER || 'Pointer Team <dev@example.com>'}
+Depends: libc6 (>= 2.31)
+Description: Pointer Server — Standalone AI Agent Service
+ Pointer Server is a standalone AI agent backend service.
+ It provides LLM-powered chat, webhook automation, task management,
+ and IM channel integration. This package is the server-only build
+ for self-hosted / independent deployments.
+ .
+ Key features:
+  • Full AI agent runtime (chat, task board, skill system)
+  • Standalone mode (no cloud dependency)
+  • Ed25519 license enforcement
+  • Admin token authentication
+  • Webhook and cron job automation
+  • IM channel integration (WeChat, Feishu, DingTalk, WeCom)
+`,
+  }
+}
+
 function main() {
   ensureLinuxDebTooling()
   ensureInputs()
@@ -111,7 +147,10 @@ function main() {
   // lib/systemd/system/ → pointer-server.service
 
   const D = DEB_STAGING
-  const PKG_NAME = serverDebBaseName(PACKAGE_VERSION, debArch, process.env)
+  // Same version source as the zip and the installers: the release tag
+  // (`POINTER_PACKAGE_VERSION`) wins, the manifest is only the local fallback.
+  const deb = debPackage({ arch: debArch })
+  const PKG_NAME = deb.baseName
 
   // Binary
   const binDir = path.join(D, 'usr', 'bin')
@@ -170,27 +209,7 @@ WantedBy=multi-user.target
   mkdir(debianDir)
   writeFile(
     path.join(debianDir, 'control'),
-    `Package: pointer-server
-Version: ${PACKAGE_VERSION}
-Section: net
-Priority: optional
-Architecture: ${debArch}
-Maintainer: ${process.env.POINTER_DEB_MAINTAINER || 'Pointer Team <dev@example.com>'}
-Depends: libc6 (>= 2.31)
-Description: Pointer Server — Standalone AI Agent Service
- Pointer Server is a standalone AI agent backend service.
- It provides LLM-powered chat, webhook automation, task management,
- and IM channel integration. This package is the server-only build
- for self-hosted / independent deployments.
- .
- Key features:
-  • Full AI agent runtime (chat, task board, skill system)
-  • Standalone mode (no cloud dependency)
-  • Ed25519 license enforcement
-  • Admin token authentication
-  • Webhook and cron job automation
-  • IM channel integration (WeChat, Feishu, DingTalk, WeCom)
-`
+    deb.control
   )
 
   // postinst
@@ -286,4 +305,11 @@ esac
   console.log('  sudo systemctl restart pointer-server')
 }
 
-main()
+function isDirectRun() {
+  const entry = process.argv[1]
+  if (!entry) return false
+  return path.resolve(entry) === fileURLToPath(import.meta.url)
+}
+
+// Importing this module (unit tests) must not run the packager.
+if (isDirectRun()) main()

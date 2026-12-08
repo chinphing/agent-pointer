@@ -155,6 +155,19 @@ struct ServerSection {
     /// （要关就关保活，别把判死设成 0）。
     #[serde(default)]
     desktop_ws_idle_close_secs: Option<u64>,
+    /// 用户容器空闲多少秒后 `docker stop`（**不删**，保留容器层，下次秒级恢复）。
+    /// 默认 900（15 分钟）；0 / 缺省都落回默认值——0 秒等于把所有容器立刻停掉。
+    /// 只认配置文件，无环境变量。
+    #[serde(default)]
+    sandbox_idle_stop_secs: Option<u64>,
+    /// 磁盘高压线（已用百分比）。默认 90。只有连续采样都超这条线才删容器。
+    /// 0 / 超过 100 视为写错，落回默认值。
+    #[serde(default)]
+    sandbox_disk_high_water_percent: Option<u8>,
+    /// 连续多少次采样超过高压线才触发容器清理。默认 3；0 落回默认值
+    /// （0 次等于「只要超了就删」，磁盘抖动会误删用户容器）。
+    #[serde(default)]
+    sandbox_disk_high_water_samples: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -407,6 +420,86 @@ impl DesktopTuning {
 
 static DESKTOP_TUNING: OnceLock<DesktopTuning> = OnceLock::new();
 
+/// 用户容器空闲多少秒后 `docker stop`（默认 15 分钟）。
+pub const DEFAULT_SANDBOX_IDLE_STOP_SECS: u64 = 900;
+
+/// 磁盘高压线默认值（已用百分比）：容器层只在这条线以上才删。
+pub const DEFAULT_SANDBOX_DISK_HIGH_WATER_PERCENT: u8 = 90;
+
+/// 连续多少次采样超高压线才触发清理（避免磁盘抖动误删用户容器）。
+pub const DEFAULT_SANDBOX_DISK_HIGH_WATER_SAMPLES: u32 = 3;
+
+/// `[server]` 段的沙箱生命周期参数：空闲多久 stop、磁盘多高才删。
+///
+/// 三段式生命周期：
+///
+/// 1. 空闲 → `docker stop`（保留容器与容器层，恢复是 `docker start`，秒级）；
+/// 2. 磁盘压力（连续 N 次采样超高压线）→ 按最久未用删**已停止**的容器；
+/// 3. 运行中的容器永远不进删除候选。
+///
+/// 与 [`DesktopTuning`] 同一个来源（只认配置文件，无环境变量），所以放在同一处解析。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxLifecycleTuning {
+    /// 空闲多少秒后 stop。
+    pub idle_stop_secs: u64,
+    /// 磁盘已用百分比高压线。
+    pub disk_high_water_percent: u8,
+    /// 连续多少次采样超线才动手删。
+    pub disk_high_water_samples: u32,
+}
+
+impl Default for SandboxLifecycleTuning {
+    fn default() -> Self {
+        Self {
+            idle_stop_secs: DEFAULT_SANDBOX_IDLE_STOP_SECS,
+            disk_high_water_percent: DEFAULT_SANDBOX_DISK_HIGH_WATER_PERCENT,
+            disk_high_water_samples: DEFAULT_SANDBOX_DISK_HIGH_WATER_SAMPLES,
+        }
+    }
+}
+
+impl SandboxLifecycleTuning {
+    /// 从 `[server]` 段取值；非法值（0 / 越界）一律落回默认值。
+    fn from_server_section(server: &ServerSection) -> Self {
+        let defaults = Self::default();
+        Self {
+            idle_stop_secs: server
+                .sandbox_idle_stop_secs
+                .filter(|secs| *secs > 0)
+                .unwrap_or(defaults.idle_stop_secs),
+            disk_high_water_percent: server
+                .sandbox_disk_high_water_percent
+                .filter(|percent| (1..=100).contains(percent))
+                .unwrap_or(defaults.disk_high_water_percent),
+            disk_high_water_samples: server
+                .sandbox_disk_high_water_samples
+                .filter(|samples| *samples > 0)
+                .unwrap_or(defaults.disk_high_water_samples),
+        }
+    }
+}
+
+static SANDBOX_LIFECYCLE_TUNING: OnceLock<SandboxLifecycleTuning> = OnceLock::new();
+
+/// 沙箱生命周期参数（空闲 stop / 磁盘高压线）。
+///
+/// 与 [`desktop_tuning`] 同一套惰性读取：进程内只算一次；文件缺失 / 语法错误都
+/// 落回默认值。正常启动时 `runtime_tuning()` 已经读过一次配置文件，这里直接命中缓存。
+pub fn sandbox_lifecycle_tuning() -> SandboxLifecycleTuning {
+    if let Some(tuning) = SANDBOX_LIFECYCLE_TUNING.get() {
+        return *tuning;
+    }
+    if let Ok(Some(path)) = resolve_config_path() {
+        let base_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        // 只要它顺带写进 `SANDBOX_LIFECYCLE_TUNING` 的那份结果。
+        let _ = parse_toml_file(&path, &base_dir);
+    }
+    *SANDBOX_LIFECYCLE_TUNING.get_or_init(SandboxLifecycleTuning::default)
+}
+
 /// 运行时参数（线程池规模 + 请求超时）。
 ///
 /// tokio runtime 必须在 `run()` 之前建好，而 `load_server_config()` 是在 runtime
@@ -481,6 +574,8 @@ pub fn load_server_config() -> Result<Option<ServerConfigLoadResult>> {
                 // 值相同）；这里再 set 一次是幂等的兜底。
                 let _ = RUNTIME_TUNING.set(RuntimeTuning::from_server_section(&parsed.server));
                 let _ = DESKTOP_TUNING.set(DesktopTuning::from_server_section(&parsed.server));
+                let _ = SANDBOX_LIFECYCLE_TUNING
+                    .set(SandboxLifecycleTuning::from_server_section(&parsed.server));
                 let _ = PARSED_PLUGINS_SERVER_DIR.set(
                     parsed
                         .plugins
@@ -599,6 +694,8 @@ fn parse_toml_file(path: &Path, base_dir: &Path) -> Result<Vec<(String, String)>
     // （`load_server_config` 也用它兜底）。
     let _ = RUNTIME_TUNING.set(RuntimeTuning::from_server_section(&parsed.server));
     let _ = DESKTOP_TUNING.set(DesktopTuning::from_server_section(&parsed.server));
+    let _ = SANDBOX_LIFECYCLE_TUNING
+        .set(SandboxLifecycleTuning::from_server_section(&parsed.server));
     let mut pairs = Vec::new();
 
     push_mapped(
@@ -2022,6 +2119,51 @@ request_timeout_secs = 0
     fn desktop_tuning_from_toml(text: &str) -> DesktopTuning {
         let parsed: ServerConfigToml = toml::from_str(text).expect("toml");
         DesktopTuning::from_server_section(&parsed.server)
+    }
+
+    fn sandbox_lifecycle_from_toml(text: &str) -> SandboxLifecycleTuning {
+        let parsed: ServerConfigToml = toml::from_str(text).expect("toml");
+        SandboxLifecycleTuning::from_server_section(&parsed.server)
+    }
+
+    /// 三个键的默认值：15 分钟 stop / 90% / 连续 3 次。
+    #[test]
+    fn sandbox_lifecycle_defaults_to_15min_90pct_3samples() {
+        let tuning = sandbox_lifecycle_from_toml("[deployment]\nmode = \"standalone\"\n");
+        assert_eq!(tuning, SandboxLifecycleTuning::default());
+        assert_eq!(tuning.idle_stop_secs, 900);
+        assert_eq!(tuning.disk_high_water_percent, 90);
+        assert_eq!(tuning.disk_high_water_samples, 3);
+    }
+
+    #[test]
+    fn sandbox_lifecycle_reads_explicit_values() {
+        let tuning = sandbox_lifecycle_from_toml(
+            r#"
+[server]
+sandbox_idle_stop_secs = 600
+sandbox_disk_high_water_percent = 85
+sandbox_disk_high_water_samples = 5
+"#,
+        );
+        assert_eq!(tuning.idle_stop_secs, 600);
+        assert_eq!(tuning.disk_high_water_percent, 85);
+        assert_eq!(tuning.disk_high_water_samples, 5);
+    }
+
+    /// 0 秒 stop 等于「立刻停掉所有容器」、0 次采样等于「超了就删」，
+    /// 100 以上的百分比是不可能的——都按写错处理，落回默认值。
+    #[test]
+    fn sandbox_lifecycle_falls_back_on_invalid_values() {
+        let tuning = sandbox_lifecycle_from_toml(
+            r#"
+[server]
+sandbox_idle_stop_secs = 0
+sandbox_disk_high_water_percent = 120
+sandbox_disk_high_water_samples = 0
+"#,
+        );
+        assert_eq!(tuning, SandboxLifecycleTuning::default());
     }
 
     /// 两个桌面通道键的默认值：20 / 60。

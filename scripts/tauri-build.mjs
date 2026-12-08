@@ -5,11 +5,16 @@
  * Linux AppImage: set NO_STRIP=true (linuxdeploy strip / .relr.dyn incompatibility).
  * Windows / macOS: unchanged env.
  */
-import { unlinkSync } from 'node:fs';
+import { unlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
 import { applyPointerLocalEnv } from './lib/load-pointer-local-env.mjs';
 import { prepareUpdaterSigning } from './lib/updater-signing-key.mjs';
 import { markBuiltReleaseFiles } from './rename-release-assets.mjs';
+
+/** Prerelease / build metadata are legal here: `0.1.3-rc07` is a valid tag version. */
+const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
 const env = { ...process.env };
 applyPointerLocalEnv(env, { logPrefix: '[tauri-build]' });
@@ -37,6 +42,28 @@ if (isManaged) {
   // Standalone build: no updater artifacts, no baked-in control plane.
   extra.push('--config', 'src-tauri/tauri.personal.conf.json');
   console.log('[tauri-build] standalone build (no updater artifacts)');
+}
+
+// Release builds stamp the version from the git tag so the manifests keep one
+// stable baseline. `--config` entries merge in order and the last one wins, so
+// this goes after every other overlay. A temp file keeps the JSON intact on
+// Windows, where spawnSync runs through the shell.
+let versionOverlayPath = null;
+const buildVersion = String(env.POINTER_PACKAGE_VERSION || '').trim();
+if (buildVersion) {
+  if (!SEMVER.test(buildVersion)) {
+    console.error(
+      `[tauri-build] POINTER_PACKAGE_VERSION is not a semver version: ${buildVersion}`,
+    );
+    process.exit(1);
+  }
+  versionOverlayPath = path.join(
+    os.tmpdir(),
+    `pointer-build-version-${process.pid}-${Date.now()}.json`,
+  );
+  writeFileSync(versionOverlayPath, `${JSON.stringify({ version: buildVersion })}\n`);
+  extra.push('--config', versionOverlayPath);
+  console.log(`[tauri-build] version ${buildVersion} (from POINTER_PACKAGE_VERSION)`);
 }
 
 let status = 1
@@ -69,12 +96,13 @@ try {
     }
   }
 } finally {
-  if (prepared.overlayPath) {
+  for (const overlay of [prepared.overlayPath, versionOverlayPath]) {
+    if (!overlay) continue;
     try {
-      unlinkSync(prepared.overlayPath)
+      unlinkSync(overlay)
     } catch (err) {
       console.warn(
-        `[tauri-build] could not remove updater pubkey overlay ${prepared.overlayPath}: ${err instanceof Error ? err.message : err}`,
+        `[tauri-build] could not remove build overlay ${overlay}: ${err instanceof Error ? err.message : err}`,
       )
     }
   }

@@ -37,3 +37,75 @@ For other references use derived values instead of hard-coding literals again:
 - deb packaging: `scripts/build-server-deb.mjs` reads `package.json`
 
 Example version numbers in design documents (e.g. auto-update use cases) may keep their historical digits; they need not be updated every time.
+
+## Release flow
+
+**The source manifests hold a fixed baseline; the artifact version follows the tag.**
+
+| Role | Source | When it changes |
+|------|--------|-----------------|
+| Source baseline | `VERSION` (fanned out by `npm run version:sync`) | Only when the baseline is bumped, e.g. `0.1.3` |
+| Release number | git tag | Every release, e.g. `v0.1.3-rc07` |
+| Artifact version | CI overrides from the tag | Automatic |
+
+**Do not hand-edit version numbers for a release.** Touch `VERSION` only when bumping the baseline, and do it through the script:
+
+```bash
+# pre-release: v0.1.3-rc07
+./scripts/release-tag.sh --rc
+
+# stable: v0.1.3
+./scripts/release-tag.sh
+
+# bump the baseline to 0.1.4 and cut v0.1.4-rc01
+./scripts/release-tag.sh --bump patch --rc
+
+# print the tag that would be created, change nothing
+./scripts/release-tag.sh --rc --dry-run
+```
+
+The script only creates an annotated tag locally. It does **not** push. Once you are sure:
+
+```bash
+git push origin <tag>
+```
+
+The `Release` workflow builds from the tag only after that push.
+
+### Where the artifact version comes from
+
+The `Resolve version from tag` step in the `Release` workflow strips the leading `v` and writes it to `POINTER_PACKAGE_VERSION`:
+
+- `scripts/tauri-build.mjs` appends a `--config` to `tauri build` that overrides `version` in `tauri.conf.json`
+- `scripts/rename-release-assets.mjs` names the server zip / deb and the updater bundles
+
+So the installer is `Pointer_0.1.3-rc07_aarch64.dmg` while `VERSION` stays `0.1.3`.
+
+`CARGO_PKG_VERSION` still carries the baseline version. It only feeds the User-Agent / MCP clientInfo / OTLP telemetry, none of which users see.
+
+### What the script refuses
+
+| Check | Fix |
+|-------|-----|
+| Dirty working tree | Commit or `git stash` first |
+| `VERSION` disagrees with the manifests | Run `npm run version:sync` first |
+| Local branch behind `origin` | `git pull` first |
+| Stable mode: `v{base}` already exists | Run `--bump` first |
+| rc mode: `v{base}` already exists | Baseline already released; `--bump` the baseline first |
+| The previous rc tag already points at HEAD | No new commits; commit something first |
+
+`--dry-run` only previews the tag name (no network, no writes). Anything that would block a real run is printed to stderr as `BLOCKED:`, and the exit code stays 0.
+
+### Bump the baseline right after a stable release
+
+After `v0.1.3` ships, the next pre-release needs a new baseline:
+
+```bash
+./scripts/release-tag.sh --bump patch --rc   # → v0.1.4-rc01
+```
+
+Otherwise `v0.1.3` already exists and rc mode is refused — one baseline cannot be both released and pre-released.
+
+### How rc builds upgrade to stable
+
+Semver gives `0.1.3-rc07 < 0.1.3`, so a pre-release user is upgraded to the stable build by the updater automatically. No manual step.

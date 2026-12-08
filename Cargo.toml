@@ -15,7 +15,7 @@ exclude = ["vendor/webview2-com", "vendor/webview2-com-sys"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.3-rc4"
+version = "0.1.3"
 license = "Apache-2.0"
 authors = ["刘新星 <https://ptr.readflowai.com>"]
 repository = "https://github.com/chinphing/agent-pointer"

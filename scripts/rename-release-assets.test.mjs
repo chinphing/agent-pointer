@@ -11,6 +11,13 @@ import {
   stageReleaseAssets,
 } from './rename-release-assets.mjs'
 
+/**
+ * Pinned release version. These assertions must not read `package.json`:
+ * `scripts/release-tag.sh --bump` rewrites it, and a hardcoded baseline
+ * would turn every bump into a red test run.
+ */
+const PINNED_VERSION = { POINTER_PACKAGE_VERSION: '9.9.9' }
+
 describe('releaseAssetName', () => {
   it('marks client installers and updater signatures', () => {
     expect(releaseAssetName('Pointer_0.1.2_amd64.deb', 'community')).toBe(
@@ -48,11 +55,11 @@ describe('releaseAssetName', () => {
   })
 
   it('marks server zip and deb names', () => {
-    expect(releaseAssetName('pointer-server-linux-x64.zip', 'community')).toBe(
-      'pointer-server-community-0.1.3-rc4-linux-x64.zip',
+    expect(releaseAssetName('pointer-server-linux-x64.zip', 'community', PINNED_VERSION)).toBe(
+      'pointer-server-community-9.9.9-linux-x64.zip',
     )
-    expect(releaseAssetName('pointer-server-windows-x64.zip', 'official')).toBe(
-      'pointer-server-official-0.1.3-rc4-windows-x64.zip',
+    expect(releaseAssetName('pointer-server-windows-x64.zip', 'official', PINNED_VERSION)).toBe(
+      'pointer-server-official-9.9.9-windows-x64.zip',
     )
     expect(releaseAssetName('pointer-server_0.1.2_amd64.deb', 'official')).toBe(
       'pointer-server-official-0.1.2-amd64.deb',
@@ -66,18 +73,18 @@ describe('releaseAssetName', () => {
   })
 
   it('marks the updater tarball and its signature, which carry no separator', () => {
-    expect(releaseAssetName('Pointer.app.tar.gz', 'community')).toBe(
-      'Pointer-community-0.1.3-rc4.app.tar.gz',
+    expect(releaseAssetName('Pointer.app.tar.gz', 'community', PINNED_VERSION)).toBe(
+      'Pointer-community-9.9.9.app.tar.gz',
     )
-    expect(releaseAssetName('Pointer.app.tar.gz.sig', 'official')).toBe(
-      'Pointer-official-0.1.3-rc4.app.tar.gz.sig',
+    expect(releaseAssetName('Pointer.app.tar.gz.sig', 'official', PINNED_VERSION)).toBe(
+      'Pointer-official-9.9.9.app.tar.gz.sig',
     )
     // Idempotent: a second pass must not stack another flavor marker.
-    expect(releaseAssetName('Pointer-community-0.1.3-rc4.app.tar.gz', 'community')).toBe(
-      'Pointer-community-0.1.3-rc4.app.tar.gz',
+    expect(releaseAssetName('Pointer-community-9.9.9.app.tar.gz', 'community')).toBe(
+      'Pointer-community-9.9.9.app.tar.gz',
     )
-    expect(releaseAssetName('Pointer-official-0.1.3-rc4.app.tar.gz.sig', 'official')).toBe(
-      'Pointer-official-0.1.3-rc4.app.tar.gz.sig',
+    expect(releaseAssetName('Pointer-official-9.9.9.app.tar.gz.sig', 'official')).toBe(
+      'Pointer-official-9.9.9.app.tar.gz.sig',
     )
   })
 })
@@ -97,8 +104,8 @@ describe('resolveReleaseLabel', () => {
   })
 
   it('uses the label in server archive names', () => {
-    expect(serverZipBaseName('linux-x64', {})).toBe(
-      'pointer-server-community-0.1.3-rc4-linux-x64',
+    expect(serverZipBaseName('linux-x64', PINNED_VERSION)).toBe(
+      'pointer-server-community-9.9.9-linux-x64',
     )
     expect(serverDebBaseName('0.1.2', 'amd64', { POINTER_PACKAGE_LABEL: 'official' })).toBe(
       'pointer-server-official-0.1.2-amd64',
@@ -131,11 +138,11 @@ describe('stageReleaseAssets', () => {
     fs.writeFileSync(path.join(serverDir, 'pointer-server-linux-x64.zip'), 'server')
 
     const dest = path.join(root, 'release-assets')
-    const copied = stageReleaseAssets({ root, flavor: 'community', dest })
+    const copied = stageReleaseAssets({ root, flavor: 'community', dest, env: PINNED_VERSION })
 
     expect(copied.map((file) => path.basename(file)).sort()).toEqual([
       'Pointer-community-0.1.2-amd64.deb',
-      'pointer-server-community-0.1.3-rc4-linux-x64.zip',
+      'pointer-server-community-9.9.9-linux-x64.zip',
     ])
     expect(fs.readFileSync(path.join(dest, 'Pointer-community-0.1.2-amd64.deb'), 'utf8')).toBe(
       'client',

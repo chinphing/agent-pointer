@@ -78,8 +78,11 @@ The `Resolve version from tag` step in the `Release` workflow strips the leading
 
 - `scripts/tauri-build.mjs` appends a `--config` to `tauri build` that overrides `version` in `tauri.conf.json`
 - `scripts/rename-release-assets.mjs` names the server zip / deb and the updater bundles
+- `scripts/build-server-deb.mjs` writes the same value into `DEBIAN/control`, so `dpkg -s pointer-server` reports the version the file name shows
 
 So the installer is `Pointer_0.1.3-rc07_aarch64.dmg` while `VERSION` stays `0.1.3`.
+
+A pre-release `.deb` is `0.1.3-rc07`, which Debian sorts *above* `0.1.3` (the suffix is a revision, not a pre-release). Installing the final `0.1.3` over an rc therefore needs `sudo dpkg -i --allow-downgrades`. A `~` (`0.1.3~rc07`) would sort below, but the release names mirror the git tag.
 
 `CARGO_PKG_VERSION` still carries the baseline version. It only feeds the User-Agent / MCP clientInfo / OTLP telemetry, none of which users see.
 

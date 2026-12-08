@@ -106,8 +106,8 @@ function withFlavor(prefix, rest, flavor) {
   return `${prefix}-${flavor}-${body}`
 }
 
-export function releaseAssetName(filename, flavor) {
-  return stripInstallerLocale(markReleaseName(filename, flavor))
+export function releaseAssetName(filename, flavor, env = process.env) {
+  return stripInstallerLocale(markReleaseName(filename, flavor, env))
 }
 
 /**
@@ -132,7 +132,7 @@ function stripMsiCulture(stem) {
   return stem.replace(/[_-][a-z]{2}(?:-[A-Z]{2})?$/, '')
 }
 
-function markReleaseName(filename, flavor) {
+function markReleaseName(filename, flavor, env = process.env) {
   if (!FLAVORS.has(flavor)) {
     throw new Error(`release flavor must be community or official, got ${flavor}`)
   }
@@ -149,14 +149,14 @@ function markReleaseName(filename, flavor) {
   // Tauri's updater tarball carries no separator: `Pointer.app.tar.gz` and its `.sig`.
   // 补上版本号，与安装包 / server 包的命名保持一致。
   if (stem === 'Pointer' || stem.startsWith('Pointer.')) {
-    const version = resolveReleaseVersion()
+    const version = resolveReleaseVersion(env)
     const suffix = stem.slice('Pointer'.length)
     return `${marked}-${version}${suffix}${ext}`
   }
   // server 的 zip 由打包脚本生成，名字里原本没有版本；补上，和 deb / 安装包一致。
   if (filename.toLowerCase().endsWith('.zip') && /^pointer-server[-_]/.test(stem)) {
     const rest = stem.replace(/^pointer-server[-_]/, '').replace(/^(community|official)[-_]/, '')
-    return `pointer-server-${flavor}-${resolveReleaseVersion()}${rest ? `-${rest}` : ''}${ext}`
+    return `pointer-server-${flavor}-${resolveReleaseVersion(env)}${rest ? `-${rest}` : ''}${ext}`
   }
   if (stem.startsWith('pointer-server-') || stem.startsWith('pointer-server_')) {
     return `${withFlavor('pointer-server', stem.slice('pointer-server-'.length), flavor)}${ext}`
@@ -202,7 +202,7 @@ export function markBuiltReleaseFiles(root, env) {
   if (!flavor) return []
   const renamed = []
   for (const file of collectReleaseFiles(root)) {
-    const next = releaseAssetName(path.basename(file), flavor)
+    const next = releaseAssetName(path.basename(file), flavor, env)
     if (next === path.basename(file)) continue
     const dest = path.join(path.dirname(file), next)
     fs.renameSync(file, dest)
@@ -211,7 +211,7 @@ export function markBuiltReleaseFiles(root, env) {
   return renamed
 }
 
-export function stageReleaseAssets({ root, flavor, dest }) {
+export function stageReleaseAssets({ root, flavor, dest, env = process.env }) {
   const files = collectReleaseFiles(root)
   if (files.length === 0) {
     throw new Error(`no release artifacts to mark as ${flavor} under ${root}`)
@@ -219,7 +219,7 @@ export function stageReleaseAssets({ root, flavor, dest }) {
   fs.mkdirSync(dest, { recursive: true })
   const copied = []
   for (const file of files) {
-    const name = releaseAssetName(path.basename(file), flavor)
+    const name = releaseAssetName(path.basename(file), flavor, env)
     const target = path.join(dest, name)
     fs.copyFileSync(file, target)
     copied.push(target)

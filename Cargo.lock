@@ -5417,7 +5417,7 @@ dependencies = [
 
 [[package]]
 name = "pointer-admin"
-version = "0.1.3-rc4"
+version = "0.1.3"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5444,7 +5444,7 @@ dependencies = [
 
 [[package]]
 name = "pointer-app"
-version = "0.1.3-rc4"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "core-foundation 0.10.1",
@@ -5468,7 +5468,7 @@ dependencies = [
 
 [[package]]
 name = "pointer-channels"
-version = "0.1.3-rc4"
+version = "0.1.3"
 dependencies = [
  "aes",
  "anyhow",
@@ -5515,7 +5515,7 @@ dependencies = [
 
 [[package]]
 name = "pointer-cli"
-version = "0.1.3-rc4"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5528,7 +5528,7 @@ dependencies = [
 
 [[package]]
 name = "pointer-contract"
-version = "0.1.3-rc4"
+version = "0.1.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -5537,7 +5537,7 @@ dependencies = [
 
 [[package]]
 name = "pointer-core"
-version = "0.1.3-rc4"
+version = "0.1.3"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5612,7 +5612,7 @@ dependencies = [
 
 [[package]]
 name = "pointer-license-gen"
-version = "0.1.3-rc4"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5627,7 +5627,7 @@ dependencies = [
 
 [[package]]
 name = "pointer-server"
-version = "0.1.3-rc4"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "async-stream",

@@ -94,6 +94,22 @@ jobs:
       - name: Generate app icons
         run: npm run icons
 
+      # 版本口径：源码清单固定基线（0.1.x），产物版本来自 tag。
+      # 写进 GITHUB_ENV 后，三处 tauri:build 与 server:build 共用同一版本，
+      # 客户端安装包、更新包、服务端 zip/deb 名字因此一致。
+      - name: Resolve version from tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            VERSION="${REF_NAME#v}"
+          else
+            VERSION="$(node -p "require('./package.json').version")"
+          fi
+          echo "POINTER_PACKAGE_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "Build version: ${VERSION}"
+
       - name: Clear bundle output
         run: |
           rm -rf \

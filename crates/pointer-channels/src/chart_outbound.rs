@@ -7,7 +7,6 @@
 //! soft series palette, white card background, and no function-looking strings.
 
 use std::fs;
-use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
@@ -590,10 +589,16 @@ fn render_chart_fence_to_media_line(json_body: &str) -> Result<String> {
 
     // System CJK font — do not call render_chart_to_png_default (embeds Noto JP ~4.3MB).
     let font = crate::im_chart_font::im_chart_font()?;
-    let path = im_chart_png_path(&prepared, &font.identity)?;
+    // `MEDIA:` 写 app data **相对**形态（`generated-media/im-charts/xxx.png`）。
+    // 绝对宿主路径走 `media::resolve::accept_host_media_path`，那条分支硬要求线程上
+    // 有显式会话绑定；而 IM 出站跑在 `dispatch` 的 `collect` 循环里（回合快照作用域
+    // 之外），无绑定时它被判成未解析，裸路径就漏进可见文本发给用户。相对形态走
+    // `accept_stored_media_path`，不依赖会话绑定。
+    let rel = im_chart_png_rel_path(&prepared, &font.identity);
+    let path = app_data_dir().context("app data dir")?.join(&rel);
     if path.is_file() {
         log::info!("chart_outbound: reuse {}", path.display());
-        return Ok(format!("MEDIA:{}", path.display()));
+        return Ok(format!("MEDIA:{rel}"));
     }
 
     let png = fulgur_chart::raster_direct::render_chart_to_png(&spec, PNG_SCALE, &font.bytes)
@@ -612,11 +617,14 @@ fn render_chart_fence_to_media_line(json_body: &str) -> Result<String> {
         path.display(),
         font.path.display()
     );
-    Ok(format!("MEDIA:{}", path.display()))
+    Ok(format!("MEDIA:{rel}"))
 }
 
-fn im_chart_png_path(prepared_json: &str, font_identity: &str) -> Result<PathBuf> {
-    let root = app_data_dir().context("app data dir")?;
+/// 图表 PNG 相对 `{app_data}` 的库存形态：`generated-media/im-charts/<hash>.png`。
+///
+/// 只算相对形态，落盘位置仍由调用方 `app_data_dir().join(rel)` 决定——两者同源，
+/// 不会出现「写一个位置、`MEDIA:` 指另一个位置」。
+fn im_chart_png_rel_path(prepared_json: &str, font_identity: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(STYLE_VERSION.as_bytes());
     hasher.update(b"\n");
@@ -629,39 +637,42 @@ fn im_chart_png_path(prepared_json: &str, font_identity: &str) -> Result<PathBuf
         .take(16)
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    Ok(root
-        .join(GENERATED_MEDIA_PREFIX.trim_end_matches('/'))
-        .join(CHART_DIR)
-        .join(format!("{hex}.png")))
+    format!("{GENERATED_MEDIA_PREFIX}{CHART_DIR}/{hex}.png")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pointer_core::env::{EnvironmentGuard, SessionEnv};
     use pointer_core::media::outbound_reply::split_reply_media;
 
-    /// 绑一个覆盖图表输出目录的会话环境，供 `split_reply_media` 解析 `MEDIA:` 行。
+    /// 图表 `MEDIA:` 写的是 app data **相对**形态；落盘位置按 app data 根还原。
+    fn app_data_abs(rel: &str) -> std::path::PathBuf {
+        app_data_dir().expect("app data dir").join(rel)
+    }
+
+    /// 图表用例必须**真跑**：拿不到 CJK 字体就失败，不再静默 `return` 跳过。
     ///
-    /// 图表 PNG 落在 `app_data_dir()` 下（宿主资源，不属于任何用户卷），而
-    /// `media::resolve::accept_host_media_path` 对**绝对宿主路径**要求显式绑定的
-    /// 会话环境——未绑定时直接拒绝，`split_reply_media` 就会把 `MEDIA:` 行留在可见
-    /// 文本里。用例自己注入会话，而不是指望进程里恰好有绑定：
+    /// 之前 CI 机器没装字体，三个用例长期「跳过即绿」。字体现在是硬前置：
+    /// Ubuntu CI 装 `fonts-noto-cjk`，其它机器用 `POINTER_IM_CHART_FONT` 指一个
+    /// face 0 带 CJK 字形的字体文件。
+    fn expect_cjk_font() {
+        crate::im_chart_font::im_chart_font().expect(
+            "IM chart tests need a system CJK font: install fonts-noto-cjk (Ubuntu CI) or set \
+             POINTER_IM_CHART_FONT to a font whose face 0 has CJK glyphs",
+        );
+    }
+
+    /// 图表用例统一前置：定型部署档位 + 确认 CJK 字体可用。
     ///
-    /// - `data` 指向 app data（图表输出在这棵树里，`to_agent` 恒等映射）；
-    /// - `home` / `workspace` 用临时目录，不往真实 home 写任何东西。
-    fn bind_chart_session() -> (EnvironmentGuard, tempfile::TempDir, tempfile::TempDir) {
-        let app_data = app_data_dir().expect("app data dir");
-        let home = tempfile::tempdir().expect("temp home");
-        let workspace = tempfile::tempdir().expect("temp workspace");
-        let session = SessionEnv::open_roots(
-            "pointer-channels-chart-outbound-test",
-            home.path(),
-            &app_data,
-            workspace.path(),
-        )
-        .expect("chart outbound test session");
-        (EnvironmentGuard::enter(session), home, workspace)
+    /// `pointer-channels` 用例里 `pointer-core` 是**依赖**（不带 `cfg(test)`），
+    /// `deployment_mode()` 在定型前被读会 panic；而「无会话绑定」的媒体解析会走
+    /// `env::session_io` → 档位判定，所以先按进程环境定型一次（与 `pointer-core`
+    /// 集成用例同一手法）。
+    fn prepare_chart_test() {
+        use std::sync::Once;
+        static INIT: Once = Once::new();
+        INIT.call_once(pointer_core::deployment_mode::init_from_env);
+        expect_cjk_font();
     }
 
     #[test]
@@ -672,11 +683,7 @@ mod tests {
 
     #[test]
     fn materializes_chartjs_fence_to_media_line() {
-        if crate::im_chart_font::im_chart_font().is_err() {
-            eprintln!("skip materialize test: no system CJK font");
-            return;
-        }
-        let (_session, _home, _workspace) = bind_chart_session();
+        prepare_chart_test();
         let src = r#"Compare:
 
 ```chartjs
@@ -697,20 +704,16 @@ Done."#;
         assert!(visible.contains("Compare:"));
         assert!(!visible.contains("MEDIA:"));
         assert_eq!(media.len(), 1);
-        let path = std::path::Path::new(&media[0]);
+        let path = app_data_abs(&media[0]);
         assert!(path.exists(), "png missing: {}", path.display());
-        let bytes = fs::read(path).expect("read png");
+        let bytes = fs::read(&path).expect("read png");
         assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
-        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn materializes_chinese_labels_with_system_font() {
-        if crate::im_chart_font::im_chart_font().is_err() {
-            eprintln!("skip chinese label test: no system CJK font");
-            return;
-        }
-        let (_session, _home, _workspace) = bind_chart_session();
+        prepare_chart_test();
         let src = r##"
 ```chartjs
 {"type":"bar","data":{"labels":["甲","乙"],"datasets":[{"label":"人数","data":[3,5]}]},"options":{"plugins":{"title":{"display":true,"text":"测试"}}}}
@@ -720,7 +723,46 @@ Done."#;
         assert!(out.contains("MEDIA:"), "{out}");
         let (_, media) = split_reply_media(&out);
         assert_eq!(media.len(), 1);
-        let _ = fs::remove_file(&media[0]);
+        let _ = fs::remove_file(app_data_abs(&media[0]));
+    }
+
+    /// IM 出站（`dispatch` 的 `collect` 循环）跑在回合快照作用域之外：线程上**没有**
+    /// 会话绑定。图表 `MEDIA:` 行必须在这种条件下也能解析成一条 media，否则 IM 收到的
+    /// 是裸路径文本。
+    ///
+    /// 断言形态是 app data 相对路径（`generated-media/im-charts/xxx.png`）——绝对宿主
+    /// 路径走 `accept_host_media_path`，那条分支硬要求会话绑定。
+    #[test]
+    fn media_line_resolves_without_session_binding() {
+        prepare_chart_test();
+        assert!(
+            pointer_core::env::current_session().is_none(),
+            "this test must run without a thread session binding"
+        );
+        let src = "```chartjs\n{\"type\":\"bar\",\"data\":{\"labels\":[\"A\"],\"datasets\":[{\"data\":[3]}]}}\n```";
+        let out = materialize_chartjs_fences_for_im(src);
+        assert!(out.contains("MEDIA:"), "expected MEDIA line: {out}");
+
+        let (visible, media) = split_reply_media(&out);
+        assert_eq!(
+            media.len(),
+            1,
+            "MEDIA line must resolve without a session binding; visible text was: {visible}"
+        );
+        assert!(
+            visible.trim().is_empty(),
+            "unresolved MEDIA line leaked into visible text: {visible}"
+        );
+        assert!(
+            !std::path::Path::new(&media[0]).is_absolute(),
+            "MEDIA must be app-data relative, got: {}",
+            media[0]
+        );
+        let abs = app_data_dir().expect("app data dir").join(&media[0]);
+        assert!(abs.is_file(), "png missing: {}", abs.display());
+        let bytes = fs::read(&abs).expect("read png");
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        let _ = fs::remove_file(&abs);
     }
 
     #[test]
@@ -733,17 +775,13 @@ Done."#;
 
     #[test]
     fn accepts_chart_lang_alias() {
-        if crate::im_chart_font::im_chart_font().is_err() {
-            eprintln!("skip chart alias test: no system CJK font");
-            return;
-        }
-        let (_session, _home, _workspace) = bind_chart_session();
+        prepare_chart_test();
         let src = "```chart\n{\"type\":\"pie\",\"data\":{\"labels\":[\"x\"],\"datasets\":[{\"data\":[1]}]}}\n```";
         let out = materialize_chartjs_fences_for_im(src);
         assert!(out.contains("MEDIA:"), "{out}");
         let (_, media) = split_reply_media(&out);
         assert_eq!(media.len(), 1);
-        let _ = fs::remove_file(&media[0]);
+        let _ = fs::remove_file(app_data_abs(&media[0]));
     }
 
     #[test]

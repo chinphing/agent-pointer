@@ -241,23 +241,27 @@ mod tests {
         );
     }
 
+    /// 字体是图表出站用例的硬前置：拿不到就失败，不再「没字体也绿」。
+    ///
+    /// 之前这里对缺字体只打一行 eprintln 就过，CI 机器没装 CJK 字体时整条链
+    /// 长期「跳过即绿」。现在 Ubuntu CI 装 `fonts-noto-cjk`，其它机器用
+    /// `POINTER_IM_CHART_FONT` 指定字体文件。
     #[test]
     fn loads_a_system_cjk_font_on_this_host() {
-        match try_load_im_chart_font() {
-            Ok(font) => {
-                assert!(!font.bytes.is_empty());
-                assert!(font.identity.contains('|'));
-                let face = ttf_parser::Face::parse(&font.bytes, 0).unwrap();
-                assert!(
-                    face.glyph_index('中').is_some() || face.glyph_index('人').is_some(),
-                    "loaded font missing CJK: {}",
-                    font.path.display()
-                );
-            }
-            Err(err) => {
-                // Linux CI images may lack CJK fonts — do not fail the suite hard.
-                eprintln!("im_chart_font unavailable (ok on minimal CI): {err:#}");
-            }
-        }
+        let font = try_load_im_chart_font().unwrap_or_else(|err| {
+            panic!(
+                "no system CJK font for IM charts: {err:#}\n\
+                 install fonts-noto-cjk (Ubuntu CI) or set POINTER_IM_CHART_FONT to a font \
+                 whose face 0 has CJK glyphs"
+            )
+        });
+        assert!(!font.bytes.is_empty());
+        assert!(font.identity.contains('|'));
+        let face = ttf_parser::Face::parse(&font.bytes, 0).unwrap();
+        assert!(
+            face.glyph_index('中').is_some() || face.glyph_index('人').is_some(),
+            "loaded font missing CJK: {}",
+            font.path.display()
+        );
     }
 }

@@ -886,7 +886,9 @@ async fn run() -> anyhow::Result<()> {
     // 空闲清扫：docker 后端下每 5 分钟跑一次。
     // 阶段一「先停」：没回合、没终端、空闲超 `sandbox_idle_stop_secs`（默认 15 分钟）
     // 的用户容器 `docker stop`——容器与容器层都留着，用户回来时 `docker start` 秒级恢复。
-    // 阶段二「磁盘压力才删」：磁盘连续 N 次采样超高压线，才按最久未用删**已停止**的容器。
+    // 阶段二「磁盘压力才删」：磁盘连续 N 次采样超高压线，才按最久未用删**已停止**的容器，
+    // 且删到回收目标（`sandbox_disk_reclaim_target_percent`，默认 70%）以下才停手。
+    // 每轮固定打一行 `sandbox sweep: ...` 汇总（无动作 / 读不到磁盘也照打）。
     // 用户再也不回来时，访问时的懒淘汰永远不会触发——必须有后台兜底。
     // 不挂 cron scheduler：那个可以被 `POINTER_SCHEDULER_ENABLED` 关掉，容器回收不能跟着关。
     if provider_config.uses_docker_backend() {

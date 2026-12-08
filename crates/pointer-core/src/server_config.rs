@@ -168,6 +168,11 @@ struct ServerSection {
     /// （0 次等于「只要超了就删」，磁盘抖动会误删用户容器）。
     #[serde(default)]
     sandbox_disk_high_water_samples: Option<u32>,
+    /// 磁盘清理目标（已用百分比）：超高压线触发清理后，删到这条线以下才停手。
+    /// 默认 70；1..=100，缺省 / 越界回落 70；配成 ≥ 高压线也回落 70 并告警一次
+    /// （目标不低于触发线 = 永远删不到目标，清理会每轮把容器删光）。
+    #[serde(default)]
+    sandbox_disk_reclaim_target_percent: Option<u8>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -429,6 +434,12 @@ pub const DEFAULT_SANDBOX_DISK_HIGH_WATER_PERCENT: u8 = 90;
 /// 连续多少次采样超高压线才触发清理（避免磁盘抖动误删用户容器）。
 pub const DEFAULT_SANDBOX_DISK_HIGH_WATER_SAMPLES: u32 = 3;
 
+/// 磁盘清理目标默认值（已用百分比）：清理一旦触发，删到这条线以下才停手。
+///
+/// 与高压线（90）之间留出 20 个百分点形成**滞回**：只在 89% 停手的话，下一次
+/// 采样又可能 ≥90%，清理会被每轮触发、容器被反复删。
+pub const DEFAULT_SANDBOX_DISK_RECLAIM_TARGET_PERCENT: u8 = 70;
+
 /// `[server]` 段的沙箱生命周期参数：空闲多久 stop、磁盘多高才删。
 ///
 /// 三段式生命周期：
@@ -446,6 +457,8 @@ pub struct SandboxLifecycleTuning {
     pub disk_high_water_percent: u8,
     /// 连续多少次采样超线才动手删。
     pub disk_high_water_samples: u32,
+    /// 清理目标：删到这条线以下才停手（必须 < 高压线）。
+    pub disk_reclaim_target_percent: u8,
 }
 
 impl Default for SandboxLifecycleTuning {
@@ -454,27 +467,61 @@ impl Default for SandboxLifecycleTuning {
             idle_stop_secs: DEFAULT_SANDBOX_IDLE_STOP_SECS,
             disk_high_water_percent: DEFAULT_SANDBOX_DISK_HIGH_WATER_PERCENT,
             disk_high_water_samples: DEFAULT_SANDBOX_DISK_HIGH_WATER_SAMPLES,
+            disk_reclaim_target_percent: DEFAULT_SANDBOX_DISK_RECLAIM_TARGET_PERCENT,
         }
     }
 }
 
+/// 「回收目标配得不比高压线低」进程内只告警一次。
+static RECLAIM_TARGET_WARNED: std::sync::Once = std::sync::Once::new();
+
 impl SandboxLifecycleTuning {
     /// 从 `[server]` 段取值；非法值（0 / 越界）一律落回默认值。
+    ///
+    /// 回收目标必须**严格低于**高压线：否则「删到目标以下」这个条件永远不成立，
+    /// 每轮清理都会把所有已停止容器删光。配错时回落默认 70 并告警一次；若高压线
+    /// 本身就被配到 ≤70（默认目标也不合格），再夹到「高压线 − 1」，保证条件可满足。
     fn from_server_section(server: &ServerSection) -> Self {
         let defaults = Self::default();
+        let disk_high_water_percent = server
+            .sandbox_disk_high_water_percent
+            .filter(|percent| (1..=100).contains(percent))
+            .unwrap_or(defaults.disk_high_water_percent);
+        let configured_target = server
+            .sandbox_disk_reclaim_target_percent
+            .filter(|percent| (1..=100).contains(percent))
+            .unwrap_or(defaults.disk_reclaim_target_percent);
+        let disk_reclaim_target_percent = if configured_target < disk_high_water_percent {
+            configured_target
+        } else {
+            // 高压线自己就被配到 ≤70 时，默认目标也不合格：夹到「高压线 − 1」，
+            // 否则「删到目标以下」永远不成立，每轮清理都会把所有容器删光。
+            let fallback = defaults.disk_reclaim_target_percent;
+            let final_target = if fallback < disk_high_water_percent {
+                fallback
+            } else {
+                disk_high_water_percent.saturating_sub(1).max(1)
+            };
+            RECLAIM_TARGET_WARNED.call_once(|| {
+                log::warn!(
+                    "server.sandbox_disk_reclaim_target_percent={configured_target} 不小于\
+                     sandbox_disk_high_water_percent={disk_high_water_percent}\
+                     （清理会永远删不到目标）；回落 {final_target}"
+                );
+            });
+            final_target
+        };
         Self {
             idle_stop_secs: server
                 .sandbox_idle_stop_secs
                 .filter(|secs| *secs > 0)
                 .unwrap_or(defaults.idle_stop_secs),
-            disk_high_water_percent: server
-                .sandbox_disk_high_water_percent
-                .filter(|percent| (1..=100).contains(percent))
-                .unwrap_or(defaults.disk_high_water_percent),
+            disk_high_water_percent,
             disk_high_water_samples: server
                 .sandbox_disk_high_water_samples
                 .filter(|samples| *samples > 0)
                 .unwrap_or(defaults.disk_high_water_samples),
+            disk_reclaim_target_percent,
         }
     }
 }
@@ -2126,7 +2173,7 @@ request_timeout_secs = 0
         SandboxLifecycleTuning::from_server_section(&parsed.server)
     }
 
-    /// 三个键的默认值：15 分钟 stop / 90% / 连续 3 次。
+    /// 四个键的默认值：15 分钟 stop / 90% 高压线 / 连续 3 次 / 70% 回收目标。
     #[test]
     fn sandbox_lifecycle_defaults_to_15min_90pct_3samples() {
         let tuning = sandbox_lifecycle_from_toml("[deployment]\nmode = \"standalone\"\n");
@@ -2134,6 +2181,7 @@ request_timeout_secs = 0
         assert_eq!(tuning.idle_stop_secs, 900);
         assert_eq!(tuning.disk_high_water_percent, 90);
         assert_eq!(tuning.disk_high_water_samples, 3);
+        assert_eq!(tuning.disk_reclaim_target_percent, 70);
     }
 
     #[test]
@@ -2144,11 +2192,13 @@ request_timeout_secs = 0
 sandbox_idle_stop_secs = 600
 sandbox_disk_high_water_percent = 85
 sandbox_disk_high_water_samples = 5
+sandbox_disk_reclaim_target_percent = 65
 "#,
         );
         assert_eq!(tuning.idle_stop_secs, 600);
         assert_eq!(tuning.disk_high_water_percent, 85);
         assert_eq!(tuning.disk_high_water_samples, 5);
+        assert_eq!(tuning.disk_reclaim_target_percent, 65);
     }
 
     /// 0 秒 stop 等于「立刻停掉所有容器」、0 次采样等于「超了就删」，
@@ -2161,9 +2211,47 @@ sandbox_disk_high_water_samples = 5
 sandbox_idle_stop_secs = 0
 sandbox_disk_high_water_percent = 120
 sandbox_disk_high_water_samples = 0
+sandbox_disk_reclaim_target_percent = 0
 "#,
         );
         assert_eq!(tuning, SandboxLifecycleTuning::default());
+    }
+
+    /// 回收目标配成 ≥ 高压线 → 回落默认 70（否则「删到目标以下」永远不成立，
+    /// 每轮清理都会把所有已停止容器删光）。
+    #[test]
+    fn sandbox_lifecycle_reclaim_target_falls_back_when_not_below_high_water() {
+        let equal = sandbox_lifecycle_from_toml(
+            r#"
+[server]
+sandbox_disk_high_water_percent = 90
+sandbox_disk_reclaim_target_percent = 90
+"#,
+        );
+        assert_eq!(equal.disk_reclaim_target_percent, 70);
+
+        let above = sandbox_lifecycle_from_toml(
+            r#"
+[server]
+sandbox_disk_high_water_percent = 90
+sandbox_disk_reclaim_target_percent = 95
+"#,
+        );
+        assert_eq!(above.disk_reclaim_target_percent, 70);
+        assert!(above.disk_reclaim_target_percent < above.disk_high_water_percent);
+    }
+
+    /// 高压线自己配到 ≤70 时，默认目标也不合格 → 夹到「高压线 − 1」，
+    /// 保证「删到目标以下」这个条件可满足。
+    #[test]
+    fn sandbox_lifecycle_reclaim_target_clamped_below_low_high_water() {
+        let tuning = sandbox_lifecycle_from_toml(
+            r#"
+[server]
+sandbox_disk_high_water_percent = 60
+"#,
+        );
+        assert_eq!(tuning.disk_reclaim_target_percent, 59);
     }
 
     /// 两个桌面通道键的默认值：20 / 60。

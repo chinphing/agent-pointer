@@ -2558,6 +2558,101 @@ fn disk_pressure_state() -> &'static Mutex<DiskPressure> {
     DISK_PRESSURE.get_or_init(|| Mutex::new(DiskPressure::default()))
 }
 
+/// 保留原因（汇总行 `skipped=[...]` 的分桶）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeepReason {
+    /// 接管页 pin 住（用户正盯着桌面）。
+    Pin,
+    /// 有回合在跑。
+    Turn,
+    /// 终端标签还开着。
+    Console,
+    /// 其余空闲相关保留：还没到 stop 门槛（最近用过）、容器已经停着（等磁盘压力
+    /// 或用户回来恢复）、状态不明不敢动。
+    Idle,
+}
+
+impl KeepReason {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Pin => "pin",
+            Self::Turn => "turn",
+            Self::Console => "console",
+            Self::Idle => "idle",
+        }
+    }
+}
+
+/// 单个容器的处置判定。
+enum StopDecision {
+    /// 该停（空闲到门槛，且没被任何保留规则拦住）。
+    Stop(&'static str),
+    /// 留着。
+    Keep(KeepReason),
+}
+
+/// 一轮 sweep 的计数（汇总行用）。
+///
+/// 不变式：`scanned == stopped + kept`，`kept == pin + turn + console + idle`——
+/// 汇总行因此可以自洽地对账，不需要每容器明细。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SweepStats {
+    scanned: u32,
+    stopped: u32,
+    pin: u32,
+    turn: u32,
+    console: u32,
+    idle: u32,
+}
+
+impl SweepStats {
+    fn note_scanned(&mut self) {
+        self.scanned = self.scanned.saturating_add(1);
+    }
+
+    fn note_stopped(&mut self) {
+        self.stopped = self.stopped.saturating_add(1);
+    }
+
+    fn note_kept(&mut self, reason: KeepReason) {
+        match reason {
+            KeepReason::Pin => self.pin = self.pin.saturating_add(1),
+            KeepReason::Turn => self.turn = self.turn.saturating_add(1),
+            KeepReason::Console => self.console = self.console.saturating_add(1),
+            KeepReason::Idle => self.idle = self.idle.saturating_add(1),
+        }
+    }
+
+    fn kept(&self) -> u32 {
+        self.pin + self.turn + self.console + self.idle
+    }
+
+    /// `skipped=[pin=1 console=1]`：只列非零项，全零时是 `[]`。
+    fn skipped(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (reason, count) in [
+            (KeepReason::Pin, self.pin),
+            (KeepReason::Turn, self.turn),
+            (KeepReason::Console, self.console),
+            (KeepReason::Idle, self.idle),
+        ] {
+            if count > 0 {
+                parts.push(format!("{}={count}", reason.key()));
+            }
+        }
+        format!("[{}]", parts.join(" "))
+    }
+}
+
+/// 一轮磁盘回收的结果（汇总行用）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ReclaimOutcome {
+    /// 真的删掉的容器数。
+    reclaimed: u32,
+    /// 删完（或中途读不到读数）时的使用率；一次都没删时为 `None`。
+    disk_after: Option<u8>,
+}
+
 /// 一个待停止的缓存条目。
 struct StopPlan {
     cache_id: String,
@@ -2574,9 +2669,11 @@ struct StopPlan {
 /// 1. **stop**：缓存里的用户容器逐条判保留规则（回合在跑 / 终端开着 / 空闲未到
 ///    门槛），通过就 `docker stop`——容器与容器层都留着，下次 acquire 用
 ///    `docker start` 秒级恢复；
-/// 2. **rm**：只有磁盘连续 N 次采样超高压线时，才按最久未用删**已停止**的容器。
+/// 2. **rm**：只有磁盘连续 N 次采样超高压线时，才按最久未用删**已停止**的容器，
+///    且删到回收目标（默认 70%）以下才停手——与高压线之间留出滞回。
 ///
 /// 不在缓存里的遗留容器（重启前留下的）同样只 stop，不删。
+/// 每轮**必定**打一行 `sandbox sweep: ...` 汇总（无动作 / 读不到磁盘也照打）。
 /// 任何一步失败只告警：清扫是后台兜底，不能把调用方拖挂。
 pub fn sweep_idle_docker() {
     let tuning = crate::server_config::sandbox_lifecycle_tuning();
@@ -2584,110 +2681,171 @@ pub fn sweep_idle_docker() {
     let mut pressure = disk_pressure_state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    sweep_idle_docker_with("docker", store, &tuning, &mut pressure, disk_usage_percent);
+    let _ = sweep_idle_docker_with("docker", store, &tuning, &mut pressure, disk_usage_percent);
 }
 
 /// [`sweep_idle_docker`] 的可注入版本：`store` / `pressure` / `usage` 让测试能驱动
 /// 「上次使用」「连续采样」与磁盘读数（生产传落盘表 + 进程内计数 + `statvfs`）。
+///
+/// 返回本轮汇总行（生产只写日志；测试据此断言字段，不必抢全局 logger）。
 fn sweep_idle_docker_with(
     program: &str,
     store: &crate::env::sandbox_last_used::LastUsedStore,
     tuning: &crate::server_config::SandboxLifecycleTuning,
     pressure: &mut DiskPressure,
     mut usage: impl FnMut() -> Option<u8>,
-) {
+) -> String {
     let now = Instant::now();
     let idle_stop = Duration::from_secs(tuning.idle_stop_secs);
+    let mut stats = SweepStats::default();
     // 先算计划（锁内），再在锁外真发 docker 命令：引擎卡死时一条命令能等 30s，
     // 不能把同时来取环境的线程堵在缓存锁后面。
     let plans = match docker_cache().lock() {
-        Ok(map) => idle_stop_plans(&map, store, now, idle_stop),
+        Ok(map) => idle_stop_plans(&map, store, now, idle_stop, &mut stats),
         Err(_) => Vec::new(),
     };
-    stop_planned(program, plans, store, now);
-    sweep_untracked_containers(program, store, idle_stop);
+    stop_planned(program, plans, store, now, &mut stats);
+    sweep_untracked_containers(program, store, idle_stop, &mut stats);
 
     // 磁盘压力：第一次采样决定要不要开始计数，真清理时每删一个再采一次。
-    let Some(used) = usage() else {
+    let used = usage();
+    let mut reclaim: Option<ReclaimOutcome> = None;
+    if let Some(used_now) = used {
+        if pressure.note(
+            used_now,
+            tuning.disk_high_water_percent,
+            tuning.disk_high_water_samples,
+        ) {
+            reclaim = Some(reclaim_stopped_containers(
+                program,
+                store,
+                tuning.disk_reclaim_target_percent,
+                used_now,
+                &mut usage,
+            ));
+        }
+    } else {
         // 读不到磁盘用量 → 保守处理：一个容器都不删（计数清零，等下次采样）。
         pressure.consecutive_high = 0;
         log::warn!("sandbox disk usage unavailable; skipping container reclaim this sweep");
-        return;
-    };
-    if !pressure.note(
-        used,
-        tuning.disk_high_water_percent,
-        tuning.disk_high_water_samples,
-    ) {
-        return;
     }
-    reclaim_stopped_containers(
-        program,
-        store,
-        tuning.disk_high_water_percent,
-        used,
-        &mut usage,
-    );
-    // 清理过一轮就重新计数：还在高压线上时，再攒够 N 次采样才动手。
-    pressure.consecutive_high = 0;
+    // 汇总行打的是「触发时」的连续计数（清理完成后才清零，见下）。
+    let line = sweep_summary_line(&stats, used, pressure.consecutive_high, tuning, reclaim);
+    log::info!("{line}");
+    if reclaim.is_some() {
+        // 采样计数只在清理完成后清零：还在高压线上时，再攒够 N 次采样才动手。
+        pressure.consecutive_high = 0;
+    }
+    line
 }
 
-/// 阶段一：算出该 stop 的缓存条目。返回空表表示「都留着」。
+/// 一轮 sweep 的汇总行：单行、固定前缀、`key=value`，可直接 grep。
+///
+/// ```text
+/// sandbox sweep: scanned=3 stopped=1 kept=2 skipped=[pin=1 console=1] disk=42% pressure=0/3
+/// sandbox sweep: ... reclaimed=2 target=70% disk_after=68%
+/// ```
+///
+/// 清理真的发生（至少删掉一个）时才追加 `reclaimed` / `target` / `disk_after` 那段。
+fn sweep_summary_line(
+    stats: &SweepStats,
+    disk: Option<u8>,
+    pressure: u32,
+    tuning: &crate::server_config::SandboxLifecycleTuning,
+    reclaim: Option<ReclaimOutcome>,
+) -> String {
+    let disk = match disk {
+        Some(percent) => format!("{percent}%"),
+        None => "?".to_string(),
+    };
+    let mut line = format!(
+        "sandbox sweep: scanned={} stopped={} kept={} skipped={} disk={disk} pressure={pressure}/{}",
+        stats.scanned,
+        stats.stopped,
+        stats.kept(),
+        stats.skipped(),
+        tuning.disk_high_water_samples,
+    );
+    if let Some(outcome) = reclaim {
+        if outcome.reclaimed > 0 {
+            let after = match outcome.disk_after {
+                Some(percent) => format!("{percent}%"),
+                None => "?".to_string(),
+            };
+            line.push_str(&format!(
+                " reclaimed={} target={}% disk_after={after}",
+                outcome.reclaimed, tuning.disk_reclaim_target_percent,
+            ));
+        }
+    }
+    line
+}
+
+/// 阶段一：算出该 stop 的缓存条目，并给每个「留着」的记一次保留原因。
 fn idle_stop_plans(
     map: &HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)>,
     store: &crate::env::sandbox_last_used::LastUsedStore,
     now: Instant,
     idle_stop: Duration,
+    stats: &mut SweepStats,
 ) -> Vec<StopPlan> {
-    map.iter()
-        .filter_map(|(cache_id, (env, last_used))| {
-            let reason = idle_stop_reason(
-                cache_id,
-                env.container_name(),
-                *last_used,
-                store,
-                now,
-                idle_stop,
-            )?;
-            Some(StopPlan {
+    let mut plans = Vec::new();
+    for (cache_id, (env, last_used)) in map.iter() {
+        stats.note_scanned();
+        let decision = idle_stop_decision(
+            cache_id,
+            env.container_name(),
+            *last_used,
+            store,
+            now,
+            idle_stop,
+        );
+        match decision {
+            StopDecision::Stop(reason) => plans.push(StopPlan {
                 cache_id: cache_id.clone(),
                 env: env.clone(),
                 last_used: *last_used,
                 reason,
-            })
-        })
-        .collect()
+            }),
+            StopDecision::Keep(reason) => stats.note_kept(reason),
+        }
+    }
+    plans
 }
 
-/// 三条保留规则（外加接管页 pin）任一命中就保留；否则返回 stop 原因。
-fn idle_stop_reason(
+/// 三条保留规则（外加接管页 pin）任一命中就保留；否则判定为该停。
+fn idle_stop_decision(
     cache_id: &str,
     container: &str,
     memory_last_used: Instant,
     store: &crate::env::sandbox_last_used::LastUsedStore,
     now: Instant,
     idle_stop: Duration,
-) -> Option<&'static str> {
+) -> StopDecision {
     let conversations = conversations_for_cache_id(cache_id);
     // 接管页开着：用户正盯着桌面，停掉等于把人踢下线。
     if conversations.iter().any(|id| is_pinned(id)) {
-        return None;
+        return StopDecision::Keep(KeepReason::Pin);
     }
     // 硬要求：有回合在跑绝对不能停。
     if conversations
         .iter()
         .any(|id| crate::run_activity::has_active_turn(id))
     {
-        return None;
+        return StopDecision::Keep(KeepReason::Turn);
     }
     if conversations
         .iter()
         .any(|id| crate::console_session::conversation_has_live_console(id))
     {
-        return None;
+        return StopDecision::Keep(KeepReason::Console);
     }
     let age = last_used_age(container, memory_last_used, store, now);
-    (age >= idle_stop).then_some("idle_stop")
+    if age >= idle_stop {
+        StopDecision::Stop("idle_stop")
+    } else {
+        StopDecision::Keep(KeepReason::Idle)
+    }
 }
 
 /// 「上次使用」距今多久。
@@ -2717,6 +2875,7 @@ fn stop_planned(
     plans: Vec<StopPlan>,
     store: &crate::env::sandbox_last_used::LastUsedStore,
     now: Instant,
+    stats: &mut SweepStats,
 ) {
     for plan in plans {
         let container = plan.env.container_name().to_string();
@@ -2731,16 +2890,24 @@ fn stop_planned(
             })
             .unwrap_or(false);
         if !unchanged {
+            // 期间被用户用上了：按「空闲保留」计账，不能算停。
+            stats.note_kept(KeepReason::Idle);
             continue;
         }
         let idle_secs = last_used_age(&container, plan.last_used, store, now).as_secs();
         let stopped = crate::env::docker::stop_container_with(program, &container);
-        log::info!(
-            "sandbox idle stopped (docker) container={container} cache_id={} \
-             reason={} idle_secs={idle_secs} stopped_now={stopped}",
-            plan.cache_id,
-            plan.reason
-        );
+        if stopped {
+            stats.note_stopped();
+            log::info!(
+                "sandbox idle stopped (docker) container={container} cache_id={} \
+                 reason={} idle_secs={idle_secs}",
+                plan.cache_id,
+                plan.reason
+            );
+        } else {
+            // 已经是停止状态 / 容器已不在：没有真的停，按保留计账。
+            stats.note_kept(KeepReason::Idle);
+        }
         // 条目留在缓存里并刷新内存活跃时间：已停止的容器不该被每轮清扫重复处理。
         // **落盘时间戳不动**——它才是「多久没用」的事实来源。
         if let Ok(mut map) = docker_cache().lock() {
@@ -2766,6 +2933,7 @@ fn sweep_untracked_containers(
     program: &str,
     store: &crate::env::sandbox_last_used::LastUsedStore,
     idle_stop: Duration,
+    stats: &mut SweepStats,
 ) {
     let cached: std::collections::HashSet<String> = match docker_cache().lock() {
         Ok(map) => map
@@ -2779,21 +2947,47 @@ fn sweep_untracked_containers(
         if cached.contains(&container) {
             continue;
         }
-        let reason = match state.as_str() {
-            "running" => match store.last_used(&container) {
-                None => Some("no_record"),
-                Some(ts) => (now_unix.saturating_sub(ts) >= idle_stop.as_secs())
-                    .then_some("idle_stop"),
-            },
-            // 已经停着的：保留，等磁盘压力那一步按最久未用删。
-            _ => None,
+        stats.note_scanned();
+        let decision = untracked_decision(&container, &state, store, now_unix, idle_stop);
+        let reason = match decision {
+            StopDecision::Stop(reason) => reason,
+            StopDecision::Keep(reason) => {
+                stats.note_kept(reason);
+                continue;
+            }
         };
-        let Some(reason) = reason else { continue };
         let stopped = crate::env::docker::stop_container_with(program, &container);
-        log::info!(
-            "sandbox idle stopped (docker) container={container} cache_id=- \
-             reason={reason} stopped_now={stopped}"
-        );
+        if stopped {
+            stats.note_stopped();
+            log::info!(
+                "sandbox idle stopped (docker) container={container} cache_id=- reason={reason}"
+            );
+        } else {
+            // 期间自己停了 / 已经不在：没有真的停，按保留计账。
+            stats.note_kept(KeepReason::Idle);
+        }
+    }
+}
+
+/// 遗留容器（不在缓存里）的处置：只有「还在跑且确实空闲」的才停。
+fn untracked_decision(
+    container: &str,
+    state: &str,
+    store: &crate::env::sandbox_last_used::LastUsedStore,
+    now_unix: u64,
+    idle_stop: Duration,
+) -> StopDecision {
+    match state {
+        "running" => match store.last_used(container) {
+            // 跑着却没有任何使用记录：没人会回来用它。
+            None => StopDecision::Stop("no_record"),
+            Some(ts) if now_unix.saturating_sub(ts) >= idle_stop.as_secs() => {
+                StopDecision::Stop("idle_stop")
+            }
+            Some(_) => StopDecision::Keep(KeepReason::Idle),
+        },
+        // 已经停着的（等磁盘压力那一步按最久未用删）/ 状态不明的一律不动。
+        _ => StopDecision::Keep(KeepReason::Idle),
     }
 }
 
@@ -2803,17 +2997,20 @@ fn sweep_untracked_containers(
 ///
 /// 1. 只删 `exited` / `created`——**运行中的容器一个都不碰**；
 /// 2. 最久未用的先删；
-/// 3. 每删一个重新读一次磁盘用量，回到高压线以下立即停手；
-/// 4. 全删完仍超线 → 告警：说明占用在用户数据 / 镜像层，不在容器层。
+/// 3. 每删一个重新读一次磁盘用量，回到**回收目标**（默认 70%）以下立即停手；
+///    目标低于高压线是为了形成滞回：在 89% 停手的话下一轮采样又会超线，清理会
+///    被反复触发、容器被反复删；
+/// 4. 全删完仍高于目标 → 告警：说明占用在用户数据 / 镜像层，不在容器层。
 ///
 /// `usage` 读不出来时立刻停手（保守：一个都不删）。
 fn reclaim_stopped_containers(
     program: &str,
     store: &crate::env::sandbox_last_used::LastUsedStore,
-    threshold: u8,
+    target: u8,
     mut used: u8,
     usage: &mut impl FnMut() -> Option<u8>,
-) {
+) -> ReclaimOutcome {
+    let mut outcome = ReclaimOutcome::default();
     let mut candidates: Vec<(String, u64)> =
         crate::env::docker::list_sandbox_containers(program)
             .into_iter()
@@ -2826,19 +3023,20 @@ fn reclaim_stopped_containers(
             .collect();
     candidates.sort_by_key(|(_, last_used)| *last_used);
 
-    if used < threshold || candidates.is_empty() {
-        if used >= threshold {
-            log::warn!(
-                "sandbox disk still high (usage={used}% threshold={threshold}%) \
-                 but no stopped container to reclaim"
-            );
-        }
-        return;
+    if used < target {
+        return outcome;
+    }
+    if candidates.is_empty() {
+        log::warn!(
+            "sandbox disk still above reclaim target (usage={used}% target={target}%) \
+             but no stopped container to reclaim"
+        );
+        return outcome;
     }
 
     let now_unix = crate::env::sandbox_last_used::now_unix();
     for (container, last_used) in candidates {
-        if used < threshold {
+        if used < target {
             break;
         }
         let idle_secs = now_unix.saturating_sub(last_used);
@@ -2849,9 +3047,11 @@ fn reclaim_stopped_containers(
         crate::env::docker::remove_container_with(program, &container);
         store.forget(&container);
         forget_cached_container(&container);
+        outcome.reclaimed = outcome.reclaimed.saturating_add(1);
         match usage() {
             Some(after) => {
                 used = after;
+                outcome.disk_after = Some(after);
                 log::info!(
                     "sandbox disk reclaim (docker) container={container} usage_after={used}%"
                 );
@@ -2862,16 +3062,17 @@ fn reclaim_stopped_containers(
                     "sandbox disk usage unavailable after reclaiming {container}; \
                      stopping container reclaim"
                 );
-                return;
+                return outcome;
             }
         }
     }
-    if used >= threshold {
+    if used >= target {
         log::warn!(
-            "sandbox disk still high (usage={used}% threshold={threshold}%) after reclaiming \
-             all stopped containers: 容器层不是主因，请排查用户数据目录与镜像占用"
+            "sandbox disk still above reclaim target (usage={used}% target={target}%) after \
+             reclaiming all stopped containers: 容器层不是主因，请排查用户数据目录与镜像占用"
         );
     }
+    outcome
 }
 
 /// 删掉的容器要从缓存里摘掉：否则下一次 acquire 会拿着死条目去 resume。
@@ -3391,6 +3592,21 @@ mod tests {
         std::fs::read_to_string(path).unwrap_or_default()
     }
 
+    /// 只关心「有没有计划要停」的测试用：计数丢掉。
+    fn stop_plans_for(
+        map: &HashMap<String, (Arc<crate::env::docker::DockerEnv>, Instant)>,
+        store: &crate::env::sandbox_last_used::LastUsedStore,
+        idle_stop: Duration,
+    ) -> Vec<StopPlan> {
+        idle_stop_plans(
+            map,
+            store,
+            Instant::now(),
+            idle_stop,
+            &mut SweepStats::default(),
+        )
+    }
+
     /// 规则 1：有回合在跑 → 即使超过空闲门槛也不 stop（硬要求）。
     #[test]
     fn idle_sweep_keeps_container_with_running_turn() {
@@ -3408,7 +3624,7 @@ mod tests {
         let map = sweep_map(cache_id, container);
         let _turn = crate::run_activity::TurnGuard::enter(conv);
         assert!(
-            idle_stop_plans(&map, &store, Instant::now(), Duration::from_secs(900)).is_empty(),
+            stop_plans_for(&map, &store, Duration::from_secs(900)).is_empty(),
             "有回合在跑时绝对不能停容器"
         );
     }
@@ -3449,7 +3665,7 @@ mod tests {
 
         let map = sweep_map(cache_id, container);
         assert!(
-            idle_stop_plans(&map, &store, Instant::now(), Duration::from_secs(900)).is_empty(),
+            stop_plans_for(&map, &store, Duration::from_secs(900)).is_empty(),
             "终端还开着时不能停容器"
         );
 
@@ -3593,7 +3809,7 @@ mod tests {
 
         let map = sweep_map(cache_id, container);
         assert!(
-            idle_stop_plans(&map, &store, Instant::now(), Duration::from_secs(900)).is_empty(),
+            stop_plans_for(&map, &store, Duration::from_secs(900)).is_empty(),
             "刚用过一分钟的容器不该被停"
         );
     }
@@ -3614,7 +3830,7 @@ mod tests {
 
         // 内存里是 `Instant::now()`（收养 / 重启后的样子）。
         let map = sweep_map(cache_id, container);
-        let plans = idle_stop_plans(&map, &store, Instant::now(), Duration::from_secs(900));
+        let plans = stop_plans_for(&map, &store, Duration::from_secs(900));
         assert_eq!(
             plans.len(),
             1,
@@ -3644,7 +3860,12 @@ mod tests {
         store.touch_at("pointer-sbx-u-stale", now.saturating_sub(7200));
         store.touch_at("pointer-sbx-u-fresh", now.saturating_sub(60));
 
-        sweep_untracked_containers(program.to_str().unwrap(), &store, Duration::from_secs(900));
+        sweep_untracked_containers(
+            program.to_str().unwrap(),
+            &store,
+            Duration::from_secs(900),
+            &mut SweepStats::default(),
+        );
 
         let logged = logged_calls(&calls);
         for stopped in ["pointer-sbx-u-norecord", "pointer-sbx-u-stale"] {
@@ -3763,29 +3984,35 @@ mod tests {
         );
     }
 
-    /// 测试 7：连续 3 次超线 → 从最久未用开始删，删到回到线下立即停手。
+    /// 测试 7：连续 3 次超线 → 从最久未用开始删，删到**回收目标（70%）以下**才停手。
+    ///
+    /// 95% 触发；删第一个后 82%（仍高于 70%）→ 继续删；删第二个后 68% → 停手，
+    /// 第三个候选不删。滞回就靠这个：在 89% 停手的话下一轮采样又会超线，
+    /// 清理会被反复触发、容器被反复删。
     #[cfg(unix)]
     #[test]
-    fn disk_pressure_reclaims_oldest_stopped_until_below_threshold() {
+    fn disk_pressure_reclaims_until_reclaim_target() {
         let dir = tempfile::tempdir().unwrap();
         let store = sweep_test_store(dir.path());
         let calls = dir.path().join("calls");
         let program = disk_pressure_program(
             dir.path(),
             &calls,
-            "pointer-sbx-disk-old\\texited\\npointer-sbx-disk-new\\texited\\n\
-             pointer-sbx-disk-live\\trunning\\n",
+            "pointer-sbx-disk-old\\texited\\npointer-sbx-disk-mid\\texited\\n\
+             pointer-sbx-disk-new\\texited\\npointer-sbx-disk-live\\trunning\\n",
         );
         let now = crate::env::sandbox_last_used::now_unix();
         store.touch_at("pointer-sbx-disk-old", now.saturating_sub(7200));
+        store.touch_at("pointer-sbx-disk-mid", now.saturating_sub(3600));
         store.touch_at("pointer-sbx-disk-new", now.saturating_sub(600));
         store.touch_at("pointer-sbx-disk-live", now.saturating_sub(60));
 
-        // 三次 91% 采样触发清理；删掉最久未用的那个后重读回到 89%，立即停手。
-        let mut readings = vec![91u8, 91, 91, 89].into_iter();
+        // 三次 95% 触发；删完第一个 82%，删完第二个 68% → 停手（第三个不删）。
+        let mut readings = vec![95u8, 95, 95, 82, 68].into_iter();
         let mut pressure = DiskPressure::default();
+        let mut line = String::new();
         for _ in 0..3 {
-            sweep_idle_docker_with(
+            line = sweep_idle_docker_with(
                 program.to_str().unwrap(),
                 &store,
                 &sweep_tuning(),
@@ -3797,18 +4024,158 @@ mod tests {
         let logged = logged_calls(&calls);
         assert!(
             logged.contains("rm -f pointer-sbx-disk-old"),
-            "最久未用的已停止容器要先删: {logged}"
+            "最久未用的先删: {logged}"
+        );
+        assert!(
+            logged.contains("rm -f pointer-sbx-disk-mid"),
+            "82% 还高于 70%，要继续删: {logged}"
         );
         assert!(
             !logged.contains("rm -f pointer-sbx-disk-new"),
-            "删到 89% 就该停手，不能再删第二个: {logged}"
+            "到 68%（< 70%）必须停手: {logged}"
         );
         assert!(
             !logged.contains("rm -f pointer-sbx-disk-live"),
             "运行中的容器永远不进删除候选: {logged}"
         );
-        assert_eq!(store.last_used("pointer-sbx-disk-old"), None);
+        assert!(line.contains("reclaimed=2"), "汇总行要报删了几个: {line}");
+        assert!(line.contains("target=70%"), "{line}");
+        assert!(line.contains("disk_after=68%"), "{line}");
         assert_eq!(pressure.consecutive_high, 0, "清理完要重新计数");
+    }
+
+    /// 汇总行：字段齐全、单行、`key=value`。
+    #[test]
+    fn sweep_summary_line_has_all_fields() {
+        let stats = SweepStats {
+            scanned: 3,
+            stopped: 1,
+            pin: 1,
+            turn: 0,
+            console: 1,
+            idle: 0,
+        };
+        let line = sweep_summary_line(&stats, Some(42), 0, &sweep_tuning(), None);
+        assert_eq!(
+            line,
+            "sandbox sweep: scanned=3 stopped=1 kept=2 skipped=[pin=1 console=1] disk=42% pressure=0/3"
+        );
+        assert!(!line.contains('\n'), "必须单行可 grep");
+    }
+
+    /// 读不到磁盘使用率也照打一行，`disk=?`。
+    #[test]
+    fn sweep_summary_line_without_disk_usage() {
+        let stats = SweepStats::default();
+        let line = sweep_summary_line(&stats, None, 0, &sweep_tuning(), None);
+        assert_eq!(
+            line,
+            "sandbox sweep: scanned=0 stopped=0 kept=0 skipped=[] disk=? pressure=0/3"
+        );
+    }
+
+    /// 未达触发条件也照常打：`pressure=2/3` 这种中间态要能看见。
+    #[test]
+    fn sweep_summary_line_reports_pressure_below_trigger() {
+        let stats = SweepStats::default();
+        let line = sweep_summary_line(&stats, Some(91), 2, &sweep_tuning(), None);
+        assert!(line.contains("pressure=2/3"), "{line}");
+        assert!(line.contains("disk=91%"), "{line}");
+    }
+
+    /// 清理真的发生时追加 `reclaimed` / `target` / `disk_after`；一个没删就不追加。
+    #[test]
+    fn sweep_summary_line_appends_reclaim_segment() {
+        let stats = SweepStats {
+            scanned: 2,
+            stopped: 0,
+            idle: 2,
+            ..Default::default()
+        };
+        let line = sweep_summary_line(
+            &stats,
+            Some(95),
+            3,
+            &sweep_tuning(),
+            Some(ReclaimOutcome {
+                reclaimed: 2,
+                disk_after: Some(68),
+            }),
+        );
+        assert!(line.starts_with("sandbox sweep: "), "{line}");
+        assert!(
+            line.ends_with("reclaimed=2 target=70% disk_after=68%"),
+            "{line}"
+        );
+
+        let untouched = sweep_summary_line(
+            &stats,
+            Some(95),
+            3,
+            &sweep_tuning(),
+            Some(ReclaimOutcome {
+                reclaimed: 0,
+                disk_after: None,
+            }),
+        );
+        assert!(
+            !untouched.contains("reclaimed="),
+            "没删容器就不追加清理段: {untouched}"
+        );
+    }
+
+    /// 计数自洽：`scanned = stopped + kept`，`kept` 按四个原因分桶。
+    #[test]
+    fn sweep_stats_accounting_is_consistent() {
+        let mut stats = SweepStats::default();
+        stats.note_scanned();
+        stats.note_stopped();
+        stats.note_scanned();
+        stats.note_kept(KeepReason::Pin);
+        stats.note_scanned();
+        stats.note_kept(KeepReason::Console);
+        stats.note_scanned();
+        stats.note_kept(KeepReason::Idle);
+        assert_eq!(stats.scanned, 4);
+        assert_eq!(stats.stopped, 1);
+        assert_eq!(stats.kept(), 3);
+        assert_eq!(stats.skipped(), "[pin=1 console=1 idle=1]");
+    }
+
+    /// 每轮 sweep 一行汇总：无动作、读不到磁盘也要打（`disk=?` / `pressure=0/3`）。
+    ///
+    /// 这里只断言**格式**：`scanned` 会读到并行测试留在全局缓存里的条目，具体数字
+    /// 不稳定（数字自洽由 `sweep_summary_line_has_all_fields` 等纯函数用例保证）。
+    #[cfg(unix)]
+    #[test]
+    fn sweep_emits_one_summary_line_per_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = sweep_test_store(dir.path());
+        let calls = dir.path().join("calls");
+        let program = disk_pressure_program(dir.path(), &calls, "");
+        let mut pressure = DiskPressure::default();
+
+        let line = sweep_idle_docker_with(
+            program.to_str().unwrap(),
+            &store,
+            &sweep_tuning(),
+            &mut pressure,
+            || None,
+        );
+
+        assert!(line.starts_with("sandbox sweep: "), "{line}");
+        assert!(!line.contains('\n'), "汇总必须是单行: {line}");
+        for key in [
+            "scanned=",
+            "stopped=",
+            "kept=",
+            "skipped=[",
+            "disk=?",
+            "pressure=0/3",
+        ] {
+            assert!(line.contains(key), "缺字段 {key}: {line}");
+        }
+        assert!(line.contains(']'), "skipped 要有方括号: {line}");
     }
 
     /// 测试 8：只有运行中的容器时，磁盘再高也一个都不删。

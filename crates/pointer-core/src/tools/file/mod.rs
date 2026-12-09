@@ -1347,6 +1347,53 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("out.txt")).unwrap(), "hello\n");
     }
 
+    /// 工具结果必须带工作区相对路径：会话里存的 `workspaceRoot` 是契约形态
+    /// （`~/...`），浏览器没法把它和工具结果的绝对路径对齐，UI 只能靠后端给。
+    #[test]
+    fn write_result_reports_workspace_relative_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let _session = bind_user_tree(root);
+        let args = json!({
+            "path": "cases/1/plan.json",
+            "content": "{}"
+        });
+        let out = execute_file_write_payload(&test_ctx(), &args, root).expect("write");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(
+            parsed.get("relPath").and_then(|v| v.as_str()),
+            Some("cases/1/plan.json")
+        );
+        // 绝对路径仍然保留（模型要用）。
+        assert!(parsed.get("path").and_then(|v| v.as_str()).is_some());
+    }
+
+    /// 工作区外的路径没有相对形态，`relPath` 必须是 null（UI 回退到原路径）。
+    #[test]
+    fn write_result_omits_rel_path_outside_workspace() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let root = tmp.path();
+        let _session = bind_user_tree(root);
+        let outside_file = outside.path().join("escape.txt");
+        let args = json!({
+            "path": outside_file.to_string_lossy(),
+            "content": "x"
+        });
+        let out = execute_file_write_payload(&test_ctx(), &args, root);
+        match out {
+            Ok(text) => {
+                let parsed: serde_json::Value = serde_json::from_str(&text).expect("json");
+                assert!(
+                    parsed.get("relPath").map(|v| v.is_null()).unwrap_or(true),
+                    "relPath must be null outside the workspace: {parsed}"
+                );
+            }
+            // 工作区外写入本来就可能被拒——那也满足「不给相对路径」。
+            Err(_) => {}
+        }
+    }
+
     #[test]
     fn file_write_reports_line_stats_for_new_file() {
         let tmp = tempfile::tempdir().expect("tmp");

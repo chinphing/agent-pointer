@@ -589,6 +589,25 @@ pub(crate) fn path_display_abs(ctx: &SessionCtx, path: &Path) -> String {
     env_canonicalize(ctx, path).display().to_string()
 }
 
+/// 工作区相对路径（UI 展示用）。落在工作区外返回 `None`。
+///
+/// 为什么由后端算：会话里存的 `workspaceRoot` 是**契约形态**（`~/...`，见
+/// `user_data_paths::contract_workspace_for_tier`），工具结果里的 `path` 是
+/// **绝对形态**（沙箱里是 `/home/pointer/...`）。浏览器没有 guest 家目录的知识，
+/// 两者做前缀比较必然对不上，只能靠猜。写入点知道真实工作区，这里算好，UI 直接用。
+pub(crate) fn path_display_rel(ctx: &SessionCtx, path: &Path) -> Option<String> {
+    let root = env_canonicalize(ctx, ctx.workspace());
+    let abs = env_canonicalize(ctx, path);
+    let rel = abs.strip_prefix(&root).ok()?;
+    let text = rel.to_string_lossy().replace('\\', "/");
+    let text = text.trim_matches('/');
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
 const MAX_PATH_HINTS: usize = 8;
 
 fn levenshtein_ascii(a: &str, b: &str) -> u32 {

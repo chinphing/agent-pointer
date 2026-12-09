@@ -82,9 +82,21 @@ export function workspaceRelativeDisplayPathWithFallbacks(
   return workspaceRelativeDisplayPath(path)
 }
 
+/** Backend-computed workspace-relative path from a file tool result, if any. */
+function relPathFromToolResult(tc: ToolCall): string {
+  const parsed = toolCallResultObject(tc)
+  if (!parsed) return ''
+  const rel = (parsed as Record<string, unknown>).relPath
+  return typeof rel === 'string' ? rel.trim() : ''
+}
+
 /** Extract the primary path shown beside a file-family tool call. */
 export function fileToolDisplayPath(tc: ToolCall, workspaceRoot?: string): string {
   if (!isFileTool(toolCallBaseName(tc.name))) return ''
+  // Backend-computed relative path wins: the browser cannot reconcile contract
+  // (`~/...`) roots with absolute guest paths (see `FileChangeSummary.relPath`).
+  const fromResult = relPathFromToolResult(tc)
+  if (fromResult) return fromResult
   const args = parseToolArgs(tc)
   const path = strField(args, ['path', 'file', 'base'])
   return path ? workspaceRelativeDisplayPath(path, workspaceRoot) : ''
@@ -527,6 +539,15 @@ export interface FileChangeDiff {
 
 export interface FileChangeSummary {
   path: string
+  /**
+   * Workspace-relative path computed by the backend (`path_display_rel`).
+   *
+   * The session stores `workspaceRoot` in contract form (`~/...`) while tool
+   * results carry absolute guest paths (`/home/pointer/...`); the browser has no
+   * way to reconcile the two, so the writer computes this and the UI just shows
+   * it. Absent on older messages — callers fall back to prefix stripping.
+   */
+  relPath?: string
   fileName: string
   kind: 'edit' | 'write'
   adds: number
@@ -536,6 +557,8 @@ export interface FileChangeSummary {
 
 type RawFileChangeResult = {
   path?: unknown
+  /** Backend-computed workspace-relative path (see `FileChangeSummary.relPath`). */
+  relPath?: unknown
   success?: unknown
   /** Legacy full/snippet diff payload (older sessions). */
   diff_lines?: unknown
@@ -652,8 +675,11 @@ function parseFileChangeFromBody(tc: ToolCall): FileChangeSummary | null {
         })
       : []
 
+    const relPath =
+      typeof result.relPath === 'string' && result.relPath.trim() ? result.relPath.trim() : undefined
     return {
       path,
+      relPath,
       fileName: pathBasename(path),
       kind: method,
       adds: stats.adds,

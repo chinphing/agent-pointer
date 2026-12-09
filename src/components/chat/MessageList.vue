@@ -1711,6 +1711,7 @@ watch(
       persistedFrozenSummaryKeys.add(key)
       const payload = files.map(file => ({
         path: file.path,
+        relPath: file.relPath,
         kind: file.kind,
         adds: file.adds,
         dels: file.dels

@@ -49,8 +49,11 @@ const totals = computed(() => {
   return { adds, dels }
 })
 
-function displayPath(path: string): string {
-  return workspaceRelativeDisplayPathWithFallbacks(path, displayRoots.value)
+function displayPath(change: FileChangeSummary): string {
+  // 后端算好的相对路径优先（见 `FileChangeSummary.relPath`）；历史消息没有这个
+  // 字段时才回退到字符串剥离。非工作区路径保持原样，长度自适应交给 CSS sizer。
+  if (change.relPath) return change.relPath
+  return workspaceRelativeDisplayPathWithFallbacks(change.path, displayRoots.value)
 }
 
 function openFile(path: string): void {
@@ -90,7 +93,7 @@ function onHeaderClick(): void {
         :key="`sizer-${change.path}`"
         class="change-summary-sizer-row"
       >
-        <span>{{ displayPath(change.path) }}</span>
+        <span>{{ displayPath(change) }}</span>
         <span v-if="change.adds > 0">+{{ change.adds }}</span>
         <span v-if="change.dels > 0">-{{ change.dels }}</span>
       </div>
@@ -99,7 +102,7 @@ function onHeaderClick(): void {
       type="button"
       class="change-summary-header"
       :aria-expanded="singleFile ? undefined : expanded"
-      :title="singleFile ? displayPath(singleFile.path) : undefined"
+      :title="singleFile ? displayPath(singleFile) : undefined"
       @click="onHeaderClick"
     >
       <FileText class="h-3.5 w-3.5 shrink-0 text-muted" />
@@ -133,11 +136,11 @@ function onHeaderClick(): void {
         :key="change.path"
         type="button"
         class="change-summary-file"
-        :title="displayPath(change.path)"
+        :title="displayPath(change)"
         @click="openFile(change.path)"
       >
         <span class="ellipsis-start min-w-0 flex-1 font-mono">
-          <span class="ellipsis-start-content">{{ displayPath(change.path) }}</span>
+          <span class="ellipsis-start-content">{{ displayPath(change) }}</span>
         </span>
         <span
           v-if="change.adds > 0"

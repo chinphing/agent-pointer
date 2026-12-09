@@ -215,6 +215,13 @@ fn summary_json_path(root: &Path) -> PathBuf {
 #[serde(rename_all = "camelCase")]
 pub struct TurnFileChangeEntry {
     pub path: String,
+    /// 工作区相对路径（UI 展示用）。旧行没有这个字段，前端回退到字符串剥离。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "relPath"
+    )]
+    pub rel_path: Option<String>,
     /// `edit` or `write`.
     pub kind: String,
     pub adds: u64,
@@ -253,6 +260,7 @@ fn normalize_entries(files: &[TurnFileChangeEntry]) -> Vec<TurnFileChangeEntry> 
         let key = path.to_lowercase();
         let incoming = TurnFileChangeEntry {
             path,
+            rel_path: file.rel_path.clone(),
             kind: normalize_kind(&file.kind),
             adds: file.adds,
             dels: file.dels,
@@ -267,6 +275,7 @@ fn normalize_entries(files: &[TurnFileChangeEntry]) -> Vec<TurnFileChangeEntry> 
                 key,
                 TurnFileChangeEntry {
                     path: incoming.path,
+                    rel_path: incoming.rel_path.clone().or_else(|| prev.rel_path.clone()),
                     kind,
                     adds: prev.adds.saturating_add(incoming.adds),
                     dels: prev.dels.saturating_add(incoming.dels),
@@ -307,8 +316,17 @@ pub fn save_turn_file_changes(
     let mut stored_files = Vec::with_capacity(normalized.len());
     for file in &normalized {
         let path = encode_changed_path(env.as_ref(), Path::new(&file.path))?;
+        // 客户端可能没带 relPath（旧版本 / 桌面端）：按环境工作区补算。
+        let rel_path = file.rel_path.clone().or_else(|| {
+            Path::new(&file.path)
+                .strip_prefix(env.workspace_root())
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|p| !p.trim().is_empty())
+        });
         stored_files.push(TurnFileChangeEntry {
             path,
+            rel_path,
             kind: file.kind.clone(),
             adds: file.adds,
             dels: file.dels,
@@ -387,6 +405,11 @@ fn list_one_turn_file_changes(
         by_key.insert(
             key.to_string(),
             TurnFileChangeEntry {
+                rel_path: Path::new(&path)
+                    .strip_prefix(env.workspace_root())
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .filter(|p| !p.trim().is_empty()),
                 path,
                 kind: "edit".into(),
                 adds: 0,
@@ -645,6 +668,13 @@ fn display_changed_entries(
     for file in files {
         match display_changed_path(env, &file.path) {
             Ok(path) => shown.push(TurnFileChangeEntry {
+                rel_path: file.rel_path.clone().or_else(|| {
+                    Path::new(&path)
+                        .strip_prefix(env.workspace_root())
+                        .ok()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .filter(|p| !p.trim().is_empty())
+                }),
                 path,
                 kind: file.kind.clone(),
                 adds: file.adds,
@@ -779,6 +809,13 @@ fn resolve_diff_path(
 #[serde(rename_all = "camelCase")]
 pub struct TurnFileDiff {
     pub path: String,
+    /// 工作区相对路径（UI 展示用，例如预览标签标题）。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "relPath"
+    )]
+    pub rel_path: Option<String>,
     pub baseline_missing: bool,
     pub created: bool,
     pub diff_lines: Vec<serde_json::Value>,
@@ -849,8 +886,16 @@ pub fn turn_file_diff(
         );
     }
 
+    // 相对路径在服务端算：调用方给的工作区根可能是契约形态（`~/...`），
+    // 浏览器做不了这个换算。落在工作区外时为 None，UI 回退到原路径。
+    let rel_path = abs
+        .strip_prefix(&root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .filter(|p| !p.trim().is_empty());
     Ok(TurnFileDiff {
         path: display_path,
+        rel_path,
         baseline_missing,
         created,
         diff_lines,
@@ -957,12 +1002,14 @@ mod tests {
             &[
                 TurnFileChangeEntry {
                     path: path_b.clone(),
+                    rel_path: None,
                     kind: "edit".into(),
                     adds: 2,
                     dels: 1,
                 },
                 TurnFileChangeEntry {
                     path: path_a.clone(),
+                    rel_path: None,
                     kind: "write".into(),
                     adds: 4,
                     dels: 0,

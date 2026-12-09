@@ -132,6 +132,8 @@ export interface GitDiff {
 
 export interface TurnFileDiff {
   path: string
+  /** Workspace-relative path computed by the backend; absent on older servers. */
+  relPath?: string
   baselineMissing: boolean
   created: boolean
   diffLines: Array<{
@@ -144,6 +146,8 @@ export interface TurnFileDiff {
 
 export interface TurnFileChangeEntry {
   path: string
+  /** Workspace-relative path computed by the backend; absent on legacy rows. */
+  relPath?: string
   kind: string
   adds: number
   dels: number

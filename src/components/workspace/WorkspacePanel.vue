@@ -572,6 +572,10 @@ async function loadTurnDiffTab(tabItem: TurnDiffPreviewTab) {
     }
     tabItem.baselineMissing = Boolean(result.baselineMissing)
     tabItem.created = Boolean(result.created)
+    // 后端给的相对路径优先（`~/...` 契约根与绝对路径在浏览器里对不上）。
+    if (result.relPath?.trim()) {
+      tabItem.title = result.relPath.trim().split(/[\\/]/).pop() || tabItem.title
+    }
     if (result.baselineMissing) {
       tabItem.error = t('workspace.snapshotMissing')
     }

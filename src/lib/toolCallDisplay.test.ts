@@ -559,6 +559,27 @@ describe('workspace-relative file tool paths', () => {
   })
 })
 
+describe('fileToolDisplayPath', () => {
+  it('prefers the backend relPath for tool rows', () => {
+    const call = tc({
+      id: 'write-row',
+      name: 'file_write',
+      status: 'success',
+      arguments: JSON.stringify({
+        path: '/home/pointer/.pointer/workspaces/default/cases/1/plan.json',
+        content: 'a\n'
+      }),
+      result: JSON.stringify({
+        path: '/home/pointer/.pointer/workspaces/default/cases/1/plan.json',
+        relPath: 'cases/1/plan.json',
+        success: true
+      })
+    })
+    // 传契约形态的根也应当拿到相对路径（不再依赖字符串剥离）。
+    expect(fileToolDisplayPath(call, '~/.pointer/workspaces/default')).toBe('cases/1/plan.json')
+  })
+})
+
 describe('buildFileChangeSummaries', () => {
   function editResult(path: string, adds: number, dels: number): string {
     return JSON.stringify({
@@ -577,6 +598,43 @@ describe('buildFileChangeSummaries', () => {
       created: true
     })
   }
+
+  it('keeps the backend-computed relPath for display', () => {
+    // 契约形态的 workspaceRoot（`~/...`）与工具结果的绝对路径在浏览器里对不上，
+    // 相对路径由后端算好；前端只透传。
+    const summaries = buildFileChangeSummaries([
+      tc({
+        id: 'write-rel',
+        name: 'file_write',
+        status: 'success',
+        arguments: JSON.stringify({
+          path: '/home/pointer/.pointer/workspaces/default/cases/1/plan.json',
+          content: 'a\n'
+        }),
+        result: JSON.stringify({
+          path: '/home/pointer/.pointer/workspaces/default/cases/1/plan.json',
+          relPath: 'cases/1/plan.json',
+          success: true,
+          created: true
+        })
+      })
+    ])
+    expect(summaries).toHaveLength(1)
+    expect(summaries[0]?.relPath).toBe('cases/1/plan.json')
+  })
+
+  it('omits relPath when the backend does not send one', () => {
+    const summaries = buildFileChangeSummaries([
+      tc({
+        id: 'write-legacy',
+        name: 'file_write',
+        status: 'success',
+        arguments: JSON.stringify({ path: 'src/New.vue', content: 'a\n' }),
+        result: writeResult('src/New.vue')
+      })
+    ])
+    expect(summaries[0]?.relPath).toBeUndefined()
+  })
 
   it('aggregates successful changes by normalized path', () => {
     const summaries = buildFileChangeSummaries([

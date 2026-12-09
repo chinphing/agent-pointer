@@ -126,7 +126,8 @@ impl Boot {
             .with_context(|| format!("监听 {addr} 失败"))?;
 
         log::info!("控制面已启动：http://{addr}");
-        axum::serve(listener, app).await?;
+        // `tcp_nodelay`：小响应（JSON、健康检查）不必等 Nagle 攒包，省一个 RTT。
+        axum::serve(listener, app).tcp_nodelay(true).await?;
         Ok(())
     }
 

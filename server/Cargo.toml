@@ -16,15 +16,16 @@ axum = { version = "0.7", features = ["macros", "multipart", "ws"] }
 chrono = "0.4"
 
 futures-util = "0.3"
+pointer-contract = { path = "../crates/pointer-contract" }
 pointer-core = { path = "../crates/pointer-core" }
 pointer-channels = { path = "../crates/pointer-channels" }
 parking_lot = "0.12"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "io-util"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 # 容器桌面代理：服务端作 WS 客户端连上游 websockify（与 pointer-channels 同一版本）。
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
-tower-http = { version = "0.6", features = ["compression-gzip", "cors"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "cors", "timeout"] }
 urlencoding = "2"

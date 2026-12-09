@@ -283,6 +283,53 @@ skills_dir = "/usr/share/pointer-server/skills"
 public_url = "https://pointer.acme-corp.com"
 # Root directory for data persistence (deb default /var/lib/pointer-server)
 app_data_dir = "/var/lib/pointer-server"
+# ---- Thread pools and request timeout (config file only, no env override; restart to apply)
+# Async worker threads (tokio). Default 16 — a FIXED value, never derived from the CPU
+# count: a core-count default gives a 2-core box only 2 workers, and once blocking code
+# occupies them even /api/health queues for tens of seconds. Raise only after a load test.
+# workers = 16
+# spawn_blocking pool ceiling. Default 64. Synchronous file IO / sqlite / child processes
+# all run here; when the pool is full new tasks queue instead of holding an async worker.
+# blocking_threads = 64
+# Ordinary request timeout (seconds). Default 30. SSE (/api/chat/:id/stream,
+# /api/runs/:id/events), WebSocket (/api/sandbox/desktop/ws) and file download /
+# streamed media endpoints are not subject to it.
+# request_timeout_secs = 30
+# ---- Desktop takeover WebSocket (/api/sandbox/desktop/ws): keepalive and idle close ----
+# Keepalive interval (seconds). Default 20. While the user is idle both directions carry
+# zero bytes, so a reverse proxy's proxy_read_timeout / a cloud LB reaps the connection as
+# dead and the UI shows "connection lost". Every N seconds the server sends a Ping and the
+# browser answers Pong — that Pong is the proof the connection is alive.
+# 0 = keepalive off (not recommended; it also turns off the idle close below, leaving pure
+# forwarding).
+# desktop_ws_keepalive_secs = 20
+# Idle close (seconds). Default 60. Close the connection when no frame at all (Pong
+# included) arrives for this long; the criterion is a missing Pong, not a failed send
+# (a dropped network or a closed lid still lets a local send succeed).
+# 0 / omitted both fall back to the default (to disable, turn keepalive off instead).
+# desktop_ws_idle_close_secs = 60
+# ---- Sandbox (user container) lifecycle — docker backend only ----
+# A background sweep runs every 5 minutes with two stages: idle containers are stopped first
+# (container and its layer are kept; the user's return is a seconds-long docker start), and
+# only disk pressure removes anything — stopped containers only.
+# Stop after this many idle seconds. Default 900 (15 min); 0 / omitted fall back to default.
+# sandbox_idle_stop_secs = 900
+# Hard-stop backstop: past this idle window the container is stopped unconditionally, over the
+# three keep rules (pinned desktop page / running turn / open terminal), each of which can get
+# stuck and then keep the container alive forever.
+# Default 86400 (24 h); 0 = this backstop is off (the three keep rules apply as before).
+# sandbox_force_stop_secs = 86400
+# Disk high-water mark (used percent). Default 90; 0 / >100 is treated as a typo and falls
+# back to the default.
+# sandbox_disk_high_water_percent = 90
+# How many consecutive samples must sit above the high-water mark before anything is
+# removed. Default 3; 0 falls back to the default (0 would mean "remove as soon as it
+# crosses", so ordinary disk jitter would delete user containers).
+# sandbox_disk_high_water_samples = 3
+# Reclaim target (used percent): removal stops once usage is below this line. Default 70;
+# it must be BELOW the high-water mark, otherwise it falls back to 70 with a one-time
+# warning (a target at or above the trigger means the stop condition never holds).
+# sandbox_disk_reclaim_target_percent = 70
 # Web branding copy (optional; see docs/ui/web-branding-welcome-elapsed.md for details)
 # page_title = "Acme · AI Assistant"
 # composer_placeholder = "How can I help?"
@@ -302,6 +349,15 @@ app_data_dir = "/var/lib/pointer-server"
 # api_base = "https://ptr.readflowai.com"
 # oauth_client_secret = "unused-in-standalone"
 ```
+
+Container lifecycle (`sandbox_*` under `[server]`, docker backend only; config file only, no environment variable). A background sweep runs every 5 minutes and works in two stages:
+
+1. **Idle first, stop** — a container idle for longer than `sandbox_idle_stop_secs` (default 900 seconds) is `docker stop`ped. The container and its layer are kept, so the user's return is a `docker start` that recovers in seconds; nothing is removed in this stage. Containers with a running turn, an open terminal tab, or a desktop page currently being viewed are always kept.
+2. **Removal only under disk pressure** — nothing is deleted until disk usage has been at or above `sandbox_disk_high_water_percent` (default 90%) for `sandbox_disk_high_water_samples` (default 3) consecutive samples. Then **stopped** containers are removed oldest-unused first, and removal stops once usage drops below `sandbox_disk_reclaim_target_percent` (default 70%). Running containers are never removal candidates.
+
+All three keep rules of stage 1 (pinned page / running turn / open terminal) can get stuck: a pin is only cleared when the frontend says so, a terminal has no idle expiry, and a hung turn keeps its guard alive. So there is also a **hard-stop backstop**, `sandbox_force_stop_secs` (default 86400 = 24 hours): once a container has been idle that long it is stopped **unconditionally**, all three rules ignored, with a `sandbox forced stop … reason=force_idle … overridden=pin,turn` warning that names the rules that were overridden. `0` turns the backstop off (the three rules apply as before). The backstop only stops containers — it never removes them.
+
+If usage is still above the reclaim target after every stopped container is gone, the server logs a warning (`sandbox disk still above reclaim target … after reclaiming all stopped containers`): the space is held by the **user data directory or images**, not by container layers — clean up `{app_data_dir}` or local images instead; raising the high-water mark only hides the problem. The reclaim target must stay below the high-water mark; a misconfigured value falls back to 70 with a one-time warning.
 
 Environment variables can override the TOML (they take precedence), see section 10.
 
@@ -437,6 +493,25 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/pointer.acme-corp.com/privkey.pem;
 
     client_max_body_size 64m;
+
+    # Web desktop takeover: noVNC's WebSocket. The Upgrade / Connection headers are
+    # mandatory — without them Nginx forwards it as a plain HTTP request and the
+    # handshake fails ("connection lost" in the UI). The server pings every 20s
+    # (`desktop_ws_keepalive_secs`), but `proxy_read_timeout` here must still be
+    # longer than that interval.
+    location /api/sandbox/desktop/ws {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
 
     location / {
         proxy_pass http://127.0.0.1:8787;

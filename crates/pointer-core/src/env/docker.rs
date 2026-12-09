@@ -338,14 +338,97 @@ fn forget_container_alive(container: &str) {
     }
 }
 
-/// `docker inspect -f '{{.State.Running}}'`（`program` 只为测试替身留口）。
-fn container_running_with_program(program: &str, name: &str) -> bool {
-    let out = run_docker_cmd(
+/// 容器的三种状态：不存在 / 存在但已停止 / 运行中。
+///
+/// 只有这个三态能区分「该恢复」和「该重建」：`docker inspect` 对已停止的容器
+/// 同样有输出，只看「存在 / 不存在」会把停止的容器当成可用环境，只看
+/// `State.Running` 又会把可恢复的容器当垃圾删掉。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContainerState {
+    /// 容器记录都没有（被 `rm` / prune 清掉了）。
+    Missing,
+    /// 容器还在，但没在跑（`docker stop` / OOM / 宿主重启）。
+    Stopped,
+    /// 正在跑。
+    Running,
+}
+
+/// 查容器状态（生产恒为 `program = "docker"`）。
+pub(crate) fn container_state(program: &str, name: &str) -> ContainerState {
+    container_state_with_program(program, name)
+}
+
+fn container_state_with_program(program: &str, name: &str) -> ContainerState {
+    #[cfg(test)]
+    if program == "docker" {
+        // 测试替身（`DockerEnv::fake_for_tests` / `set_fake_container_running`）不进真 docker。
+        if let Some(running) = fake_running_override(name) {
+            return if running {
+                ContainerState::Running
+            } else {
+                ContainerState::Stopped
+            };
+        }
+    }
+    let out = match run_docker_cmd(
         program,
         &["inspect", "-f", "{{.State.Running}}", name],
         DOCKER_LIFECYCLE_TIMEOUT,
-    );
-    matches!(out, Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+    ) {
+        Ok(out) if out.status.success() => out,
+        // 查不到记录 / 引擎报错一律按「不存在」处理：调用方会走销毁重建那条既有路径。
+        _ => return ContainerState::Missing,
+    };
+    if String::from_utf8_lossy(&out.stdout).trim() == "true" {
+        ContainerState::Running
+    } else {
+        ContainerState::Stopped
+    }
+}
+
+/// `docker inspect -f '{{.State.Running}}'`（`program` 只为测试替身留口）。
+fn container_running_with_program(program: &str, name: &str) -> bool {
+    container_state_with_program(program, name) == ContainerState::Running
+}
+
+/// 优雅停止容器（`docker stop -t 10`）：容器与容器层都留着，`docker start` 可秒级恢复。
+///
+/// **幂等**：已经停止 / 容器不存在时直接返回 `false`，不发命令也不报错——清扫每
+/// 5 分钟跑一次，重复 stop 不能变成日志噪音。
+///
+/// 返回 `true` 表示这次真的发了 `docker stop` 且成功。
+pub(crate) fn stop_container_with(program: &str, container: &str) -> bool {
+    #[cfg(test)]
+    if program == "docker" && fake_running_override(container).is_some() {
+        // 测试替身：不碰真 docker，直接把它标成已停止。
+        set_fake_container_running(container, false);
+        return true;
+    }
+    if container_state_with_program(program, container) != ContainerState::Running {
+        return false;
+    }
+    match run_docker_cmd(
+        program,
+        &["stop", "-t", "10", container],
+        DOCKER_LIFECYCLE_TIMEOUT,
+    ) {
+        Ok(out) if out.status.success() => {
+            forget_container_alive(container);
+            true
+        }
+        Ok(out) => {
+            log::warn!(
+                "docker: 停止容器 {container} 失败（退出码 {:?}）：{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            false
+        }
+        Err(error) => {
+            log::warn!("docker: 停止容器 {container} 失败：{error:#}");
+            false
+        }
+    }
 }
 
 /// 带 [`DOCKER_ALIVE_CACHE_TTL`] 缓存的存活探测；`program` 只为测试替身留口。
@@ -1061,6 +1144,40 @@ fn fingerprint_of(out: &std::process::Output) -> Option<String> {
     }
 }
 
+/// 容器上的规格指纹标签（`program` 只为测试替身留口）。
+fn container_fingerprint_with_program(program: &str, name: &str) -> Option<String> {
+    run_docker_cmd(
+        program,
+        &[
+            "inspect",
+            "-f",
+            "{{index .Config.Labels \"pointer.spec\"}}",
+            name,
+        ],
+        DOCKER_LIFECYCLE_TIMEOUT,
+    )
+    .ok()
+    .as_ref()
+    .and_then(fingerprint_of)
+}
+
+/// 容器上的 VNC 密码（`POINTER_VNC_PASSWORD=` 那行；`program` 只为测试替身留口）。
+fn container_vnc_password_with_program(program: &str, name: &str) -> Option<String> {
+    run_docker_cmd(
+        program,
+        &[
+            "inspect",
+            "-f",
+            "{{range .Config.Env}}{{println .}}{{end}}",
+            name,
+        ],
+        DOCKER_LIFECYCLE_TIMEOUT,
+    )
+    .ok()
+    .as_ref()
+    .and_then(vnc_password_of)
+}
+
 fn vnc_password_of(out: &std::process::Output) -> Option<String> {
     if !out.status.success() {
         return None;
@@ -1185,6 +1302,73 @@ impl DockerEnv {
             },
             dataplane,
         )))
+    }
+
+    /// 恢复一个**已停止**的容器：`docker start` + 重连 envd（容器层里的东西都还在）。
+    ///
+    /// 返回 `Ok(None)` = 「没什么可恢复的」：容器不存在、还在跑、或规格指纹已经变了
+    /// （换镜像 / 换档位 / 换挂载）。这几种情况调用方继续走
+    /// [`Self::create_reporting`]，它会按需 `rm -f` 后重建。
+    ///
+    /// 返回 `Err` = 「本来可以恢复，但 `docker start` 或等 envd 就绪失败」：调用方据此
+    /// 退回销毁重建，用户不会卡在死容器上。
+    pub fn resume(spec: DockerSpec) -> Result<Option<Self>> {
+        Self::resume_with("docker", spec, connect_dataplane)
+    }
+
+    /// [`Self::resume`] 的实现；`program` / `connect` 只为测试替身留口
+    /// （生产恒为 `"docker"` + [`connect_dataplane`]）。
+    fn resume_with(
+        program: &str,
+        spec: DockerSpec,
+        connect: impl FnOnce(&str, &str, &DockerSpec, Duration) -> Result<EnvdEnv>,
+    ) -> Result<Option<Self>> {
+        let container = spec.container.clone();
+        match container_state_with_program(program, &container) {
+            ContainerState::Stopped => {}
+            // 不存在（没得恢复）或还在跑（该走复用判定，不该从这里过）。
+            ContainerState::Missing | ContainerState::Running => return Ok(None),
+        }
+        // 规格变了就别恢复：旧容器里是旧镜像 / 旧挂载，起来也不是用户要的环境。
+        let image_id = resolve_image_id(program, &spec.image, DOCKER_LIFECYCLE_TIMEOUT);
+        let fingerprint = spec.fingerprint(image_id.as_deref());
+        if container_fingerprint_with_program(program, &container).as_deref()
+            != Some(fingerprint.as_str())
+        {
+            log::info!("docker: 容器 {container} 的规格指纹不匹配，不恢复（交给重建路径）");
+            return Ok(None);
+        }
+        log::info!("docker: 恢复已停止的容器 container={container}");
+        let out = run_docker_cmd(program, &["start", &container], DOCKER_LIFECYCLE_TIMEOUT)
+            .context("docker start")?;
+        if !out.status.success() {
+            bail!(
+                "docker start 失败: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        forget_container_alive(&container);
+        let dataplane = connect(program, &container, &spec, DOCKER_LIFECYCLE_TIMEOUT)?;
+        let vnc_password = if spec.tier == super::provider::Tier::Desktop {
+            container_vnc_password_with_program(program, &container)
+        } else {
+            None
+        };
+        let env = EnvdBackedEnv::new(
+            DockerControl {
+                container: container.clone(),
+                tier: spec.tier,
+                vnc_password,
+            },
+            dataplane,
+        );
+        if env.control().tier == super::provider::Tier::Desktop {
+            if let Err(error) = env.wait_until_desktop_ready() {
+                bail!("docker: 容器 {container} 已 start 但桌面没起来（{error:#}）");
+            }
+        }
+        log::info!("docker: 容器 {container} 已恢复（docker start，未重建）");
+        Ok(Some(env))
     }
 
     pub(crate) fn with_workdir(&self, workdir: PathBuf) -> Self {
@@ -1444,19 +1628,11 @@ impl DockerEnv {
     ///
     /// `running` 的容器必须保留——服务端重启后要复用（容器里是用户状态）。
     pub fn cleanup_orphans() {
-        cleanup_orphans_with("docker");
+        cleanup_orphans_with("docker", crate::env::sandbox_last_used::production());
     }
 
     fn container_fingerprint(name: &str) -> Option<String> {
-        docker_lifecycle(&[
-            "inspect",
-            "-f",
-            "{{index .Config.Labels \"pointer.spec\"}}",
-            name,
-        ])
-        .ok()
-        .as_ref()
-        .and_then(fingerprint_of)
+        container_fingerprint_with_program("docker", name)
     }
 
     /// 预算版：超时以 [`DockerTimeout`] 冒泡，`create` 会翻成「容器创建超时」。
@@ -1510,15 +1686,7 @@ impl DockerEnv {
     }
 
     fn container_vnc_password(name: &str) -> Option<String> {
-        docker_lifecycle(&[
-            "inspect",
-            "-f",
-            "{{range .Config.Env}}{{println .}}{{end}}",
-            name,
-        ])
-        .ok()
-        .as_ref()
-        .and_then(vnc_password_of)
+        container_vnc_password_with_program("docker", name)
     }
 
     fn container_vnc_password_within(name: &str, budget: &CreateBudget) -> Result<Option<String>> {
@@ -1550,9 +1718,11 @@ fn create_outcome(reusable: bool, existed_before: bool) -> CreateOutcome {
 
 /// 清理残留沙箱容器（`program` 只为测试替身留口，生产恒为 `"docker"`）。
 ///
-/// 只删 `exited` / `created`：`running` 的容器是服务端重启后要复用的会话状态。
+/// 只处理 `exited` / `created`：`running` 的容器是服务端重启后要复用的会话状态。
+/// **有使用记录的已停止容器也保留**——它们是「先停后删」里的可恢复容器，
+/// `docker start` 秒级回来，容器层里的东西都还在；删容器只由磁盘压力触发。
 /// 失败只告警，不阻塞调用方（启动路径不该因为清理失败而起不来）。
-fn cleanup_orphans_with(program: &str) {
+fn cleanup_orphans_with(program: &str, store: &crate::env::sandbox_last_used::LastUsedStore) {
     let out = run_docker_cmd(
         program,
         &[
@@ -1587,6 +1757,12 @@ fn cleanup_orphans_with(program: &str) {
     for name in String::from_utf8_lossy(&out.stdout).lines() {
         let name = name.trim();
         if name.is_empty() {
+            continue;
+        }
+        // 有使用记录的已停止容器是**可恢复**的（`docker start` 秒级回来），
+        // 不能当垃圾清掉：删容器只在磁盘压力下发生（见 `session_env::reclaim_*`）。
+        if store.last_used(name).is_some() {
+            log::info!("docker: 保留已停止容器 {name}（有使用记录，可按需 docker start 恢复）");
             continue;
         }
         log::info!("docker: 清理残留沙箱容器 {name}");
@@ -2441,10 +2617,10 @@ mod tests {
         );
     }
 
-    /// 启动清理只删 `exited` / `created`：`running` 的容器是重启后要复用的状态。
+    /// 启动清理只处理 `exited` / `created`，且**有使用记录的保留**（可恢复容器）。
     #[test]
     #[cfg(unix)]
-    fn cleanup_orphans_only_removes_stopped_containers() {
+    fn cleanup_orphans_keeps_resumable_stopped_containers() {
         let dir = tempfile::tempdir().unwrap();
         let calls = dir.path().join("calls.log");
         let docker = fake_docker_script(
@@ -2462,8 +2638,13 @@ mod tests {
                 calls = calls.display()
             ),
         );
+        // `pointer-sbx-exited` 用过（可 docker start 恢复），`pointer-sbx-created`
+        // 是建到一半的残骸（没有使用记录）。
+        let store =
+            crate::env::sandbox_last_used::LastUsedStore::at_path(dir.path().join("last-used.json"));
+        store.touch_at("pointer-sbx-exited", crate::env::sandbox_last_used::now_unix());
 
-        cleanup_orphans_with(docker.to_str().unwrap());
+        cleanup_orphans_with(docker.to_str().unwrap(), &store);
 
         let log = std::fs::read_to_string(&calls).unwrap_or_default();
         assert!(
@@ -2473,8 +2654,8 @@ mod tests {
             "查询要同时覆盖 exited / created，实际：{log}"
         );
         assert!(
-            log.lines().any(|line| line == "rm -f pointer-sbx-exited"),
-            "已退出的容器要清理，实际：{log}"
+            !log.lines().any(|line| line == "rm -f pointer-sbx-exited"),
+            "有使用记录的已停止容器要保留（可恢复），实际：{log}"
         );
         assert!(
             log.lines().any(|line| line == "rm -f pointer-sbx-created"),
@@ -2483,6 +2664,131 @@ mod tests {
         assert!(
             !log.lines().any(|line| line.contains("pointer-sbx-running")),
             "running 的容器不能删（服务端重启要复用），实际：{log}"
+        );
+    }
+
+    /// 假 docker：`start` 成功时把 state 文件建起来（= 容器在跑），`rm` 删它。
+    ///
+    /// `start_ok = false` 模拟 `docker start` 失败（容器里 entrypoint 崩了等）。
+    #[cfg(unix)]
+    fn fake_docker_with_stopped_container(
+        dir: &Path,
+        calls: &Path,
+        state: &Path,
+        fingerprint: &str,
+        start_ok: bool,
+    ) -> PathBuf {
+        let start_body = if start_ok {
+            format!("touch '{}'; exit 0", state.display())
+        } else {
+            "echo 'Error response from daemon: start failed' >&2; exit 1".to_string()
+        };
+        let body = format!(
+            "echo \"$@\" >> '{calls}'\n\
+             case \"$1\" in\n\
+               version) printf '27.0.0\\n'; exit 0 ;;\n\
+               image) printf 'pointer\\n'; exit 0 ;;\n\
+               inspect)\n\
+                 case \"$3\" in\n\
+                   *State.Running*) if [ -f '{state}' ]; then printf 'true\\n'; else printf 'false\\n'; fi; exit 0 ;;\n\
+                   *Labels*) printf '{fp}\\n'; exit 0 ;;\n\
+                 esac; exit 0 ;;\n\
+               start) {start_body} ;;\n\
+               run)\n\
+                 case \"$*\" in *' -d '*) touch '{state}' ;; esac;\n\
+                 printf 'cid\\n'; exit 0 ;;\n\
+               port) exit 1 ;;\n\
+               rm) rm -f '{state}'; exit 0 ;;\n\
+             esac\n\
+             exit 0\n",
+            calls = calls.display(),
+            state = state.display(),
+            fp = fingerprint,
+            start_body = start_body,
+        );
+        fake_docker_script(dir, &body)
+    }
+
+    /// 测试 3：容器已停止 → `docker start` 原地恢复，**不重建**（不 rm / 不 run）。
+    #[test]
+    #[cfg(unix)]
+    fn resume_starts_stopped_container_without_recreate() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let state = dir.path().join("container.state");
+        let mut spec = spec_for_args();
+        spec.container = "pointer-sbx-resume".into();
+        let fingerprint = spec.fingerprint(Some("pointer"));
+        let docker =
+            fake_docker_with_stopped_container(dir.path(), &calls, &state, &fingerprint, true);
+
+        let resumed = DockerEnv::resume_with(
+            docker.to_str().unwrap(),
+            spec,
+            |_program, _container, _spec, _timeout| {
+                Ok(stub_dataplane(EnvKind::Headless, Capabilities::headless()))
+            },
+        )
+        .expect("恢复路径本身不该报错");
+
+        assert!(resumed.is_some(), "已停止的容器要能恢复");
+        assert!(state.exists(), "docker start 之后容器应在跑");
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            log.lines().any(|line| line == "start pointer-sbx-resume"),
+            "恢复要走 docker start: {log}"
+        );
+        assert!(
+            !log.lines().any(|line| line.starts_with("rm -f")),
+            "恢复不能删容器: {log}"
+        );
+        assert!(
+            !log.lines().any(|line| line.starts_with("run ")),
+            "恢复不能重建容器: {log}"
+        );
+    }
+
+    /// 测试 4：`docker start` 失败 → `resume` 报错，调用方退回销毁重建（rm -f + run）。
+    #[test]
+    #[cfg(unix)]
+    fn resume_failure_falls_back_to_destroy_and_recreate() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let state = dir.path().join("container.state");
+        let mut spec = spec_for_args();
+        spec.container = "pointer-sbx-resume-fail".into();
+        let fingerprint = spec.fingerprint(Some("pointer"));
+        let docker =
+            fake_docker_with_stopped_container(dir.path(), &calls, &state, &fingerprint, false);
+
+        let error = DockerEnv::resume_with(
+            docker.to_str().unwrap(),
+            spec.clone(),
+            |_program, _container, _spec, _timeout| {
+                Ok(stub_dataplane(EnvKind::Headless, Capabilities::headless()))
+            },
+        )
+        .expect_err("docker start 失败要冒泡给调用方");
+        assert!(
+            format!("{error:#}").contains("docker start 失败"),
+            "{error:#}"
+        );
+
+        // 调用方的退回路径：按当前规格销毁重建（这里在「未映射 envd 端口」处失败，
+        // 但 rm -f 与 run 都已经发出去，足以证明走的是重建而不是恢复）。
+        let _ = DockerEnv::create_using(
+            spec,
+            CreateBudget::with_program(DOCKER_CREATE_DEADLINE, docker.to_str().unwrap()),
+        );
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            log.lines()
+                .any(|line| line == "rm -f pointer-sbx-resume-fail"),
+            "恢复失败要销毁旧容器: {log}"
+        );
+        assert!(
+            log.lines().any(|line| line.starts_with("run ")),
+            "恢复失败要按当前规格重建: {log}"
         );
     }
 

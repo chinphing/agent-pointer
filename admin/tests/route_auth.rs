@@ -113,6 +113,33 @@ async fn send(app: &Router, method: &Method, uri: &str, cookie: Option<&str>) ->
     (status, String::from_utf8_lossy(&bytes).to_string())
 }
 
+/// 带 JSON 请求体的 POST/PUT。
+async fn send_json(
+    app: &Router,
+    method: &Method,
+    uri: &str,
+    cookie: Option<&str>,
+    body: &str,
+) -> (StatusCode, String) {
+    let mut req = Request::builder()
+        .method(method.clone())
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(value) = cookie {
+        req = req.header("cookie", value);
+    }
+    let resp = app
+        .clone()
+        .oneshot(req.body(Body::from(body.to_string())).expect("request"))
+        .await
+        .expect("response");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
 
 /// 建一个超管账号并返回它的 Cookie 头。
 async fn super_admin_cookie(state: &Shared) -> String {
@@ -136,6 +163,35 @@ async fn zero_permission_cookie(state: &Shared) -> String {
     let user = users::create(&state.store, DEFAULT_TENANT, "nobody", "零权限", "pw-123456")
         .await
         .expect("create user");
+    let token = sessions::create(&state.store, &user.id, sessions::KIND_ADMIN, 3600)
+        .await
+        .expect("session");
+    format!("{}={}", state.config.cookie_name, token)
+}
+
+/// 建一个自定义角色（只带给定权限）并把新账号挂上去，返回 Cookie 头。
+async fn cookie_with_perms(
+    state: &Shared,
+    username: &str,
+    role_key: &str,
+    perms: &[&str],
+) -> String {
+    rbac::seed_builtin_roles(&state.store, DEFAULT_TENANT)
+        .await
+        .expect("seed roles");
+    let user = users::create(&state.store, DEFAULT_TENANT, username, username, "pw-123456")
+        .await
+        .expect("create user");
+    let role_id = rbac::ensure_role(&state.store, DEFAULT_TENANT, role_key, role_key, false)
+        .await
+        .expect("ensure role");
+    let perms: Vec<String> = perms.iter().map(|p| (*p).to_string()).collect();
+    rbac::replace_role_permissions(&state.store, &role_id, &perms)
+        .await
+        .expect("role permissions");
+    rbac::replace_roles(&state.store, DEFAULT_TENANT, &user.id, &[role_key])
+        .await
+        .expect("assign role");
     let token = sessions::create(&state.store, &user.id, sessions::KIND_ADMIN, 3600)
         .await
         .expect("session");
@@ -256,6 +312,112 @@ async fn bearer_endpoints_still_reject_anonymous() {
         let (status, _) = send(&app, &Method::GET, uri, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} 匿名应 401");
     }
+}
+
+/// `/api/admin/users` 的 GET / POST 必须各查各的权限。
+///
+/// 回归：以前 `get(..).require("user:read").post(..).require("user:write")`
+/// 里两个 layer 都包住了整条 MethodRouter，GET 也要 `user:write`，
+/// 只读角色直接 403。
+#[tokio::test]
+async fn users_route_scopes_permission_per_method() {
+    let state = state().await;
+    let reader = cookie_with_perms(&state, "user_reader", "user_reader_role", &["user:read"]).await;
+    let writer = cookie_with_perms(&state, "user_writer", "user_writer_role", &["user:write"]).await;
+    let app = app(state);
+    let create_body = r#"{"username":"newbie","displayName":"新人","password":"pw-123456"}"#;
+
+    // 只读：能列，不能建
+    let (status, body) = send(&app, &Method::GET, "/api/admin/users", Some(&reader)).await;
+    assert_eq!(status, StatusCode::OK, "只读角色应该能列用户：{body}");
+    assert!(body.contains("\"items\""), "列表响应形状不对：{body}");
+
+    let (status, body) =
+        send_json(&app, &Method::POST, "/api/admin/users", Some(&reader), create_body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "只读角色不该能建用户：{body}");
+
+    // 只写：能建，不能列
+    let (status, body) =
+        send_json(&app, &Method::POST, "/api/admin/users", Some(&writer), create_body).await;
+    assert_eq!(status, StatusCode::OK, "只写角色应该能建用户：{body}");
+
+    let (status, body) = send(&app, &Method::GET, "/api/admin/users", Some(&writer)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "只写角色不该能列用户：{body}");
+}
+
+/// `/api/admin/roles` 同理：`role:read` 只看，`role:write` 只写。
+#[tokio::test]
+async fn roles_route_scopes_permission_per_method() {
+    let state = state().await;
+    let reader = cookie_with_perms(&state, "role_reader", "role_reader_role", &["role:read"]).await;
+    let writer = cookie_with_perms(&state, "role_writer", "role_writer_role", &["role:write"]).await;
+    let app = app(state);
+    let create_body = r#"{"key":"auditor","name":"审计员","permissions":["audit:read"]}"#;
+
+    let (status, body) = send(&app, &Method::GET, "/api/admin/roles", Some(&reader)).await;
+    assert_eq!(status, StatusCode::OK, "只读角色应该能列角色：{body}");
+    assert!(body.contains("\"items\""), "列表响应形状不对：{body}");
+
+    let (status, body) =
+        send_json(&app, &Method::POST, "/api/admin/roles", Some(&reader), create_body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "只读角色不该能建角色：{body}");
+
+    let (status, body) =
+        send_json(&app, &Method::POST, "/api/admin/roles", Some(&writer), create_body).await;
+    assert_eq!(status, StatusCode::OK, "只写角色应该能建角色：{body}");
+
+    let (status, body) = send(&app, &Method::GET, "/api/admin/roles", Some(&writer)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "只写角色不该能列角色：{body}");
+}
+
+/// 版本类路由曾经整条漏挂守卫：handler 取 `Extension<AdminAuth>`，
+/// 守卫不在就是 500（谁都用不了）。回归断言：登录用户能进到 handler，
+/// 匿名仍然是 401。
+#[tokio::test]
+async fn version_routes_are_guarded() {
+    let state = state().await;
+    let cookie = super_admin_cookie(&state).await;
+    let app = app(state);
+
+    // 资源不存在 → 404 说明守卫放行、handler 真的跑到了；500 就是守卫又漏了。
+    let (status, body) = send(&app, &Method::GET, "/api/admin/resources/x/versions", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "GET versions 应进到 handler：{body}");
+    let (status, _) = send(&app, &Method::GET, "/api/admin/resources/x/versions", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "GET versions 匿名应 401");
+
+    let (status, body) = send(
+        &app,
+        &Method::POST,
+        "/api/admin/resources/x/versions/v/publish",
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "publish 应进到 handler：{body}");
+    let (status, _) = send(
+        &app,
+        &Method::POST,
+        "/api/admin/resources/x/versions/v/publish",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "publish 匿名应 401");
+
+    let (status, body) = send(
+        &app,
+        &Method::DELETE,
+        "/api/admin/resources/x/versions/v",
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "删除版本应进到 handler：{body}");
+    let (status, _) = send(
+        &app,
+        &Method::DELETE,
+        "/api/admin/resources/x/versions/v",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "删除版本匿名应 401");
 }
 
 /// 超管不该被任何权限检查挡住。

@@ -109,12 +109,28 @@ pub async fn list_resources(
             .collect(),
     };
 
-    let mut items: Vec<Value> = Vec::new();
-    for kind in kinds {
-        for resource in resources::list(&state.store, &state.config.tenant_id, Some(kind)).await? {
-            items.push(view(&resource));
-        }
-    }
+    // 一个请求一条连接：翻多个 kind 时不重复 acquire（`?kind=` 只有一次，
+    // 不带 kind 时最多 6 次——正好是日志里 `queries=` 的来源）。
+    let backend = state.store.backend();
+    let tenant_id = state.config.tenant_id.clone();
+    let kinds: Vec<String> = kinds.into_iter().map(str::to_string).collect();
+    let items: Vec<Value> = state
+        .store
+        .with_conn(move |conn| {
+            Box::pin(async move {
+                let mut items: Vec<Value> = Vec::new();
+                for kind in &kinds {
+                    for resource in
+                        resources::list_conn(backend, &mut *conn, &tenant_id, Some(kind.as_str()))
+                            .await?
+                    {
+                        items.push(view(&resource));
+                    }
+                }
+                Ok(items)
+            })
+        })
+        .await?;
     Ok(Json(json!({ "items": items, "total": items.len() })))
 }
 

@@ -11,8 +11,10 @@ use pointer_admin::db::AdminStore;
 use pointer_admin::schema::DEFAULT_TENANT;
 use pointer_admin::seed;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// 显式线程池：默认 worker 16 / 阻塞池 64（`POINTER_ADMIN_WORKERS` /
+/// `POINTER_ADMIN_BLOCKING_THREADS`）。`#[tokio::main]` 的默认值是 CPU 核数，
+/// 小机器上被同步 IO 占死就连健康检查都要排队。
+fn main() -> Result<()> {
     pointer_admin::boot::init_logging();
 
     // `.env` 只补空缺：systemd / shell 注入的变量优先。
@@ -20,6 +22,25 @@ async fn main() -> Result<()> {
 
     let config = AdminConfig::from_env();
 
+    let rt = pointer_contract::runtime::build_multi_thread(
+        pointer_contract::runtime::RuntimeTuning {
+            workers: config.workers,
+            blocking_threads: config.blocking_threads,
+        },
+        "pointer-admin-worker",
+        None,
+    )
+    .map_err(|e| anyhow::anyhow!("tokio runtime build failed: {e}"))?;
+    log::info!(
+        "线程池：workers={} blocking_threads={} request_timeout={}s",
+        config.workers,
+        config.blocking_threads,
+        config.request_timeout_secs
+    );
+    rt.block_on(run(config))
+}
+
+async fn run(config: AdminConfig) -> Result<()> {
     // `pointer-admin seed` —— 装一遍内置服务商（qwen / deepseek / 豆包）与默认档位。
     // 幂等：已存在的 slug 跳过，不覆盖管理员改过的配置。
     if std::env::args().any(|a| a == "seed") {

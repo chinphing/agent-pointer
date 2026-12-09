@@ -1252,15 +1252,11 @@ async fn sync_root(
     Ok(report)
 }
 
-fn api_base() -> String {
-    crate::platform_endpoints::api_base()
-}
-
-fn absolute_url(url: &str) -> String {
+fn absolute_url(base: &str, url: &str) -> String {
     if url.starts_with("http://") || url.starts_with("https://") {
         url.to_string()
     } else {
-        format!("{}{}", api_base().trim_end_matches('/'), url)
+        format!("{}{}", base.trim_end_matches('/'), url)
     }
 }
 
@@ -1269,21 +1265,26 @@ pub async fn fetch_catalog(
     auth: &crate::platform_auth::PlatformAuthManager,
     kind: PackageKind,
 ) -> Result<Catalog> {
-    let token = auth.ensure_access_token().await?;
     let url = format!(
         "{}/auth/partner/{}",
-        api_base().trim_end_matches('/'),
+        auth.request_base().trim_end_matches('/'),
         kind.segment()
     );
-    let resp = reqwest::Client::new()
-        .get(&url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .context("拉取下发目录失败")?;
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(anyhow!("platform_token_expired"));
-    }
+    // A 401 here means the platform rejected a token this process still thought
+    // was valid; renew once and retry instead of reporting "session expired".
+    let resp = auth
+        .with_token_retry(|token| {
+            let url = url.clone();
+            async move {
+                reqwest::Client::new()
+                    .get(&url)
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .context("拉取下发目录失败")
+            }
+        })
+        .await?;
     if !resp.status().is_success() {
         return Err(anyhow!("拉取下发目录失败：HTTP {}", resp.status()));
     }
@@ -1294,13 +1295,20 @@ async fn download_package(
     auth: &crate::platform_auth::PlatformAuthManager,
     url: &str,
 ) -> Result<Vec<u8>> {
-    let token = auth.ensure_access_token().await?;
-    let resp = reqwest::Client::new()
-        .get(absolute_url(url))
-        .bearer_auth(token)
-        .send()
-        .await
-        .context("下载技能包失败")?;
+    let url = absolute_url(&auth.request_base(), url);
+    let resp = auth
+        .with_token_retry(|token| {
+            let url = url.clone();
+            async move {
+                reqwest::Client::new()
+                    .get(&url)
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .context("下载技能包失败")
+            }
+        })
+        .await?;
     if !resp.status().is_success() {
         return Err(anyhow!("下载技能包失败：HTTP {}", resp.status()));
     }
@@ -2523,5 +2531,278 @@ mod tests {
             prompts.iter().any(|block| block.contains("<name>travel</name>")),
             "启用后应注入 <available_skills>"
         );
+    }
+
+    /// 目录 / 包下载走的是自带 HTTP 客户端的路径：401 必须与
+    /// `platform_auth` 同口径 —— 先刷新重试一次，只有刷新也失败才算会话失效。
+    /// 否则打开工作区面板就会把「token 过期」当成「登录已失效」报给用户。
+    mod platform_401_retry {
+        use super::*;
+        use crate::platform_auth::{PlatformAuthManager, PlatformSession, PlatformUserSummary};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        /// `set_session` / 刷新会写 auth.dat，必须落在临时 app data 目录。
+        /// 退出（含 panic）必须清掉这个进程级覆盖，否则残留的已删除目录会
+        /// 拖垮其它并发用例。
+        struct AppData {
+            _guard: std::sync::MutexGuard<'static, ()>,
+            _tmp: tempfile::TempDir,
+        }
+
+        impl Drop for AppData {
+            fn drop(&mut self) {
+                crate::storage::clear_test_app_data_dir();
+            }
+        }
+
+        fn isolated_app_data() -> AppData {
+            let guard = crate::storage::test_app_data_dir_lock();
+            let tmp = tempfile::tempdir().expect("tempdir");
+            crate::storage::set_test_app_data_dir(tmp.path().to_path_buf());
+            AppData {
+                _guard: guard,
+                _tmp: tmp,
+            }
+        }
+
+        fn manager_against(server: &MockServer) -> PlatformAuthManager {
+            let auth = PlatformAuthManager::new();
+            auth.set_request_base_for_test(server.uri());
+            auth
+        }
+
+        fn session_with(access_token: &str, refresh_token: &str) -> PlatformSession {
+            PlatformSession {
+                access_token: access_token.to_string(),
+                refresh_token: refresh_token.to_string(),
+                expires_at: chrono::Utc::now().timestamp() + 3600,
+                agent_id: "agent-1".to_string(),
+                user: PlatformUserSummary {
+                    id: "test-user".to_string(),
+                    nickname: None,
+                    is_platform_admin: false,
+                    included_tokens: 0,
+                    consumed_tokens: 0,
+                    token_quota_exhausted: false,
+                },
+            }
+        }
+
+        fn token_body(access_token: &str) -> serde_json::Value {
+            serde_json::json!({
+                "access_token": access_token,
+                "refresh_token": "refresh-token-2",
+                "expires_in": 3600,
+                "agent_id": "agent-1",
+                "user": { "id": "test-user" }
+            })
+        }
+
+        fn catalog_body(slug: &str) -> serde_json::Value {
+            serde_json::json!({
+                "catalogHash": "c1",
+                "skills": [{
+                    "slug": slug,
+                    "name": slug,
+                    "version": "1.0.0",
+                    "hash": "h1",
+                    "url": format!("/auth/partner/skills/{slug}/1.0.0/download"),
+                }]
+            })
+        }
+
+        /// 刷新接口返回「refresh token 已死」。
+        async fn mount_dead_refresh(server: &MockServer) {
+            Mock::given(method("POST"))
+                .and(path("/auth/app/token"))
+                .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": "invalid_refresh_token"
+                })))
+                .mount(server)
+                .await;
+        }
+
+        fn token_endpoint_calls(requests: &[wiremock::Request]) -> usize {
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/auth/app/token")
+                .count()
+        }
+
+        #[tokio::test]
+        async fn fetch_catalog_refreshes_once_on_401() {
+            let _app_data = isolated_app_data();
+            let server = MockServer::start().await;
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let counter = accepted.clone();
+
+            Mock::given(method("GET"))
+                .and(path("/auth/partner/skills"))
+                .and(header("authorization", "Bearer stale-token"))
+                .respond_with(ResponseTemplate::new(401))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/auth/partner/skills"))
+                .and(header("authorization", "Bearer fresh-token"))
+                .respond_with(move |_: &wiremock::Request| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    ResponseTemplate::new(200).set_body_json(catalog_body("travel"))
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/auth/app/token"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(token_body("fresh-token")),
+                )
+                .mount(&server)
+                .await;
+
+            let auth = manager_against(&server);
+            auth.set_session(session_with("stale-token", "refresh-token-1"));
+
+            let catalog = fetch_catalog(&auth, PackageKind::Skill)
+                .await
+                .expect("401 应被刷新重试吞掉，不该冒到调用方");
+
+            assert_eq!(catalog.skills.len(), 1);
+            assert_eq!(catalog.skills[0].slug, "travel");
+            assert_eq!(accepted.load(Ordering::SeqCst), 1, "只重试一次");
+            assert!(auth.session_view().logged_in, "401 不该清会话");
+            assert_eq!(auth.access_token().as_deref(), Some("fresh-token"));
+
+            let requests = server.received_requests().await.unwrap_or_default();
+            assert_eq!(token_endpoint_calls(&requests), 1, "刷新只发生一次");
+            let catalog_calls = requests
+                .iter()
+                .filter(|r| r.url.path() == "/auth/partner/skills")
+                .count();
+            assert_eq!(catalog_calls, 2, "原始请求 + 一次重试");
+        }
+
+        #[tokio::test]
+        async fn fetch_catalog_clears_session_when_refresh_is_rejected() {
+            let _app_data = isolated_app_data();
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/auth/partner/skills"))
+                .respond_with(ResponseTemplate::new(401))
+                .mount(&server)
+                .await;
+            mount_dead_refresh(&server).await;
+
+            let auth = manager_against(&server);
+            auth.set_session(session_with("stale-token", "dead-refresh"));
+
+            let err = fetch_catalog(&auth, PackageKind::Skill)
+                .await
+                .expect_err("刷新也被拒时必须报错");
+            assert!(
+                err.to_string().contains("platform_token_expired"),
+                "前端按这个文案映射登录失效：{err:#}"
+            );
+            assert!(!auth.session_view().logged_in, "会话确实失效，应清掉");
+            assert!(auth.access_token().is_none());
+        }
+
+        #[tokio::test]
+        async fn download_package_refreshes_once_on_401() {
+            let _app_data = isolated_app_data();
+            let server = MockServer::start().await;
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let counter = accepted.clone();
+
+            Mock::given(method("GET"))
+                .and(path("/pkg.zip"))
+                .and(header("authorization", "Bearer stale-token"))
+                .respond_with(ResponseTemplate::new(401))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/pkg.zip"))
+                .and(header("authorization", "Bearer fresh-token"))
+                .respond_with(move |_: &wiremock::Request| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    ResponseTemplate::new(200).set_body_bytes(b"zip-bytes".to_vec())
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/auth/app/token"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(token_body("fresh-token")),
+                )
+                .mount(&server)
+                .await;
+
+            let auth = manager_against(&server);
+            auth.set_session(session_with("stale-token", "refresh-token-1"));
+
+            let bytes = download_package(&auth, &format!("{}/pkg.zip", server.uri()))
+                .await
+                .expect("401 应被刷新重试吞掉");
+            assert_eq!(bytes, b"zip-bytes".to_vec());
+            assert_eq!(accepted.load(Ordering::SeqCst), 1, "只重试一次");
+            assert!(auth.session_view().logged_in);
+
+            let requests = server.received_requests().await.unwrap_or_default();
+            assert_eq!(token_endpoint_calls(&requests), 1, "刷新只发生一次");
+        }
+
+        #[tokio::test]
+        async fn download_package_clears_session_when_refresh_is_rejected() {
+            let _app_data = isolated_app_data();
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/pkg.zip"))
+                .respond_with(ResponseTemplate::new(401))
+                .mount(&server)
+                .await;
+            mount_dead_refresh(&server).await;
+
+            let auth = manager_against(&server);
+            auth.set_session(session_with("stale-token", "dead-refresh"));
+
+            let err = download_package(&auth, &format!("{}/pkg.zip", server.uri()))
+                .await
+                .expect_err("刷新也被拒时必须报错");
+            assert!(
+                err.to_string().contains("platform_token_expired"),
+                "前端按这个文案映射登录失效：{err:#}"
+            );
+            assert!(!auth.session_view().logged_in);
+        }
+
+        /// 稳态零网络：token 还有余量时不发刷新请求。
+        #[tokio::test]
+        async fn fetch_catalog_does_not_refresh_with_a_valid_token() {
+            let _app_data = isolated_app_data();
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/auth/partner/skills"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(catalog_body("travel")))
+                .mount(&server)
+                .await;
+
+            let auth = manager_against(&server);
+            auth.set_session(session_with("good-token", "refresh-token-1"));
+
+            fetch_catalog(&auth, PackageKind::Skill)
+                .await
+                .expect("有效 token 直接 200");
+
+            let requests = server.received_requests().await.unwrap_or_default();
+            assert_eq!(
+                token_endpoint_calls(&requests),
+                0,
+                "有余量时不该发刷新请求"
+            );
+            assert_eq!(auth.access_token().as_deref(), Some("good-token"));
+        }
     }
 }

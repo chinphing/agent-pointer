@@ -5533,6 +5533,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]
@@ -5639,6 +5640,7 @@ dependencies = [
  "log",
  "parking_lot",
  "pointer-channels",
+ "pointer-contract",
  "pointer-core",
  "rand 0.8.6",
  "serde",

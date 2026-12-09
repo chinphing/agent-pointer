@@ -283,6 +283,52 @@ skills_dir = "/usr/share/pointer-server/skills"
 public_url = "https://pointer.acme-corp.com"
 # 数据持久化根目录（deb 默认 /var/lib/pointer-server）
 app_data_dir = "/var/lib/pointer-server"
+# ---- 线程池与超时（不改也能跑；下面写的是默认值）----------------------------
+# 异步工作线程数。默认 16，**固定值**，不随 CPU 核数变化。
+# 核数默认值在 2 核机器上只有 2 个 worker，被同步阻塞代码占死之后
+# 连 /api/health 都要排队几十秒（反代因此超时）。只在压测确认后才调大。
+# workers = 16
+# 阻塞线程池上限（spawn_blocking）。默认 64。
+# 同步文件 IO / sqlite / 子进程都走这个池；池满时排队，但不会占住 async worker。
+# blocking_threads = 64
+# 普通请求超时（秒）。默认 30。SSE（/api/chat/:id/stream、/api/runs/:id/events）、
+# WebSocket（/api/sandbox/desktop/ws）与文件下载/流式媒体端点不受此限。
+# request_timeout_secs = 30
+# ---- 网页接管桌面（/api/sandbox/desktop/ws）的保活与判死 ----------------------
+# 桌面 WS 保活间隔（秒）。默认 20。用户不动鼠标时双向都是零字节，反代的
+# proxy_read_timeout / 云 LB 会把连接当死连接回收，前端就显示「连接已断开」。
+# 每 N 秒发一次 Ping，浏览器自动回 Pong——那一个 Pong 就是「连接还活着」的凭证。
+# 0 = 关闭保活（不建议；同时关闭下面的空闲判死，退回纯转发）。
+# desktop_ws_keepalive_secs = 20
+# 桌面 WS 空闲判死（秒）。默认 60。这么久**收不到任何帧**（含 Pong）就关闭连接。
+# 判据是「收不到 Pong」而不是「发送失败」：断网 / 合盖时本地 send 照样成功。
+# 0 / 缺省都落回默认值（要关就关保活）。
+# desktop_ws_idle_close_secs = 60
+# ---- 沙箱（用户容器）生命周期（仅 docker 后端生效）---------------------------
+# 服务端每 5 分钟跑一轮后台清扫，两阶段处置：空闲先 stop（容器与容器层都留着，
+# 用户回来 docker start 秒级恢复）；只有磁盘压力才 rm，且只删已停止的容器。
+# 空闲多少秒后 docker stop。默认 900（15 分钟）；0 / 缺省都落回默认值。
+# sandbox_idle_stop_secs = 900
+# 兜底强制 stop：空闲超过这条线就**无条件** stop，压过「接管页 pin / 有回合在跑 /
+# 终端开着」三条保留规则（这三条都可能僵死，僵死后容器永远不停）。
+# 默认 86400（24 小时）；**0 = 关闭这条兜底**（行为回到三条规则）。
+# sandbox_force_stop_secs = 86400
+# 磁盘高压线（已用百分比）。默认 90；0 / >100 视为写错，落回默认值。
+# sandbox_disk_high_water_percent = 90
+# 连续多少次采样都超高压线才动手删。默认 3；0 落回默认值（避免磁盘抖动误删）。
+# sandbox_disk_high_water_samples = 3
+# 清理目标（已用百分比）：删到这条线以下即停。默认 70；必须**小于**高压线，
+# 否则回落 70 并告警一次（目标不低于触发线 = 永远删不到目标）。
+# sandbox_disk_reclaim_target_percent = 70
+# ---- 访问控制与 CORS ---------------------------------------------------------
+# 只允许名单内的平台用户登录（空 = 不限制）
+# allowed_user_ids = ["alice", "bob"]
+# 启用名单校验；开启后不在名单里的用户登录即被拒
+# require_allowed_users = false
+# Agent 的 terminal 禁止 command/stdin 里出现 SESSION_USER_ID（默认关闭）
+# forbid_session_user_id_in_terminal = false
+# 浏览器 CORS Origin 列表；`*` 镜像任意来源。默认仅同源
+# cors_origins = ["https://app.example.com"]
 # Web 品牌文案（可选；详见 docs/ui/web-branding-welcome-elapsed.md）
 # page_title = "Acme · AI 助手"
 # composer_placeholder = "有什么可以帮你？"
@@ -302,6 +348,15 @@ app_data_dir = "/var/lib/pointer-server"
 # api_base = "https://ptr.readflowai.com"
 # oauth_client_secret = "unused-in-standalone"
 ```
+
+容器生命周期（`[server]` 的 `sandbox_*`，仅 `docker` 后端生效；只认配置文件，没有环境变量）。服务端每 5 分钟跑一轮后台清扫，两阶段处置：
+
+1. **空闲先 stop**——空闲超过 `sandbox_idle_stop_secs`（默认 900 秒）就 `docker stop`，容器与容器层都保留，用户回来时是 `docker start`，秒级恢复；这一阶段不删任何东西。有回合在跑、终端标签还开着、或接管页正被查看的容器一律保留。
+2. **只有磁盘压力才 rm**——磁盘已用连续 `sandbox_disk_high_water_samples`（默认 3）次采样都 ≥ `sandbox_disk_high_water_percent`（默认 90%）才动手，按最久未用顺序删**已停止**的容器，删到 `sandbox_disk_reclaim_target_percent`（默认 70%）以下即停。运行中的容器永远不进删除候选。
+
+第 1 阶段的三条保留规则（pin / 回合 / 终端）都可能僵死：pin 只在前端显式清除、终端没有空闲过期、卡死的回合 guard 不释放。因此另有一条**兜底强制线** `sandbox_force_stop_secs`（默认 86400 秒 = 24 小时）：空闲到这条线就**无条件** `docker stop`，三条规则全部忽略，并打一条 `sandbox forced stop … reason=force_idle … overridden=pin,turn` 的 warn（记下当时被压过的是哪几条）。`0` = 关闭这条兜底，行为回到三条规则。强制线只管 stop，不删容器。
+
+删光所有已停止容器后仍高于回收目标时，服务端打一条告警（`sandbox disk still above reclaim target … after reclaiming all stopped containers`）：说明占用在**用户数据目录或镜像**，不在容器层——这时该清理的是 `{app_data_dir}` 或本地镜像，调高高压线只会掩盖问题。回收目标必须小于高压线，配错时回落默认 70 并告警一次。
 
 环境变量可覆盖 TOML（优先级更高），见第 10 节。
 
@@ -422,6 +477,16 @@ Standalone server 支持 Webhook 与 WSS 长连接。扫码注册流程：
 
 TOML `[env]` 段可批量注入上述变量（见 `server/pointer-server.toml.example`）。
 
+> `[server]` 的 `workers` / `blocking_threads` / `request_timeout_secs`、
+> `desktop_ws_keepalive_secs` / `desktop_ws_idle_close_secs`、
+> `sandbox_idle_stop_secs` / `sandbox_force_stop_secs` /
+> `sandbox_disk_high_water_percent` /
+> `sandbox_disk_high_water_samples` / `sandbox_disk_reclaim_target_percent`
+> **都没有**环境变量：线程池规模、超时与容器生命周期是部署形态的一部分，
+> 只认配置文件（改完需重启进程）。
+> `pointer-admin` 没有 TOML 机制，同名配置走 `POINTER_ADMIN_WORKERS` /
+> `POINTER_ADMIN_BLOCKING_THREADS` / `POINTER_ADMIN_REQUEST_TIMEOUT_SECS`，默认值相同。
+
 ---
 
 ## 11. 生产环境：Nginx 反代示例
@@ -437,6 +502,25 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/pointer.acme-corp.com/privkey.pem;
 
     client_max_body_size 64m;
+
+    # 网页接管桌面：noVNC 的 WebSocket。必须显式带上 Upgrade / Connection 头，
+    # 否则 Nginx 会当普通 HTTP 请求转发，握手直接失败（前端提示「连接已断开」）。
+    # 长连接还要放宽读超时：服务端每 20s 发一次 Ping（`desktop_ws_keepalive_secs`），
+    # 但反代侧的 `proxy_read_timeout` 仍要大于保活间隔，否则静默期就被掐断。
+    location /api/sandbox/desktop/ws {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
 
     location / {
         proxy_pass http://127.0.0.1:8787;

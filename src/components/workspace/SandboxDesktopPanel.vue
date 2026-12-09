@@ -158,7 +158,6 @@ import {
   getSandboxDesktopClipboard,
   setSandboxDesktopActive,
   setSandboxDesktopClipboard,
-  setSandboxDesktopSize,
 } from '../../lib/api'
 import { detectDesktopOs } from '../../lib/desktopOs'
 import { writeClipboardText } from '../../lib/clipboardText'
@@ -430,111 +429,31 @@ function onPasteShortcut(event: KeyboardEvent) {
 }
 
 /**
- * 面板尺寸 → 容器桌面尺寸。
+ * 面板尺寸**不再**联动容器桌面分辨率。
  *
- * 由**服务端**在容器里跑 `xrandr --fb WxH`：x11vnc（`-xrandr`）把新尺寸广播给所有
- * 客户端，noVNC 收到后画布跟着变，画面 1:1 铺满面板。客户端发 SetDesktopSize 这条路
- * 在 Xvfb 上走不通——Xvfb 只注册了一个 1920×1080 模式，x11vnc 直接回
- * `resize prohibited`，noVNC 之后就不再发了。
+ * 桌面固定 1920×1080（`docker/entrypoint-container.sh` 的
+ * `-screen 0 1920x1080x24`），面板拖动 / 切全屏只做**等比缩放**：
+ * `scaleViewport` 把整块桌面缩进盒子，比例不符的部分留黑边。
  *
- * 只有面板**够大**才改桌面尺寸：Chromium 有最小窗口宽度（约 500px），桌面被改成比它还窄
- * 时窗口不跟着缩，右侧直接被裁掉——用户只能看到一部分。低于阈值就保持默认 1920×1080，
- * 交给 `scaleViewport` 整块缩放（一屏看全，宁可缩小也不裁切）。
- * 超过上限由服务端夹到 1920×1080。
+ * 以前这里按面板尺寸调 `POST /api/sandbox/desktop/size`（容器内 `xrandr --fb`），
+ * 代价是桌面分辨率跟着窗口变：拖窄了桌面被裁、拖宽了又回到上限，人和 agent 看到的
+ * 画布尺寸一直在变。`computer` 截图也跟着抖。现在尺寸由部署方决定，面板只负责显示。
+ * 接口本身保留（运维 / 未来显式设置用），只是不再由面板驱动。
  */
-const MIN_RESIZE_WIDTH = 800
-const MIN_RESIZE_HEIGHT = 600
-/** Xvfb 的启动分辨率（`docker/entrypoint-container.sh` 的 `-screen 0 1920x1080x24`）。 */
-const DEFAULT_DESKTOP_WIDTH = 1920
-const DEFAULT_DESKTOP_HEIGHT = 1080
-/** 上限就是默认值：Xvfb 只注册了这一个模式，`xrandr --fb` 超过它会失败。 */
-const MAX_DESKTOP_WIDTH = DEFAULT_DESKTOP_WIDTH
-const MAX_DESKTOP_HEIGHT = DEFAULT_DESKTOP_HEIGHT
-/** 拖窗口时尺寸连续变化，合并成一次请求。 */
-const RESIZE_DEBOUNCE_MS = 300
-
-/** 上一次下发过的尺寸：同尺寸不重复请求（每次改尺寸所有客户端都要重绘一遍）。 */
-let lastRequestedSize = ''
-let resizeDebounceTimer: ReturnType<typeof setTimeout> | null = null
-let resizeObserver: ResizeObserver | null = null
-
-/** 面板当前尺寸（CSS 像素，取整）。 */
-function panelSize(): { width: number; height: number } | null {
-  const box = screenRef.value?.getBoundingClientRect()
-  if (!box) return null
-  return { width: Math.floor(box.width), height: Math.floor(box.height) }
-}
-
-/**
- * 把面板尺寸告诉后端，让容器桌面改成同样大小（面板太窄时改回默认尺寸，见下）。
- *
- * 失败只记日志：预览还有 `scaleViewport` 兜底，画面照旧能看全，不值得打断用户。
- */
-function syncDesktopSize() {
-  if (!rfb || state.value !== 'connected') return
-  const size = panelSize()
-  if (!size) return
-  // 布局塌陷（标签页切走 / 面板折叠）读到 0×0：测到的不是真实尺寸，别据此发请求
-  if (size.width <= 0 || size.height <= 0) return
-  // 面板不够大就不按面板尺寸改桌面：桌面比 Chrome 的最小窗口宽度（约 500px）还窄时窗口
-  // 不跟着缩，右侧会被裁掉。窄面板保持默认尺寸、走缩放，反而一屏看全。
-  // 注意这里取默认值而不是直接 return：从全屏退回窄面板时要把桌面改回默认尺寸，否则会
-  // 停在刚才的大尺寸上，桌面比面板还大、只能看一角。
-  const resizable = size.width >= MIN_RESIZE_WIDTH && size.height >= MIN_RESIZE_HEIGHT
-  const width = resizable ? Math.min(size.width, MAX_DESKTOP_WIDTH) : DEFAULT_DESKTOP_WIDTH
-  const height = resizable ? Math.min(size.height, MAX_DESKTOP_HEIGHT) : DEFAULT_DESKTOP_HEIGHT
-  const target = `${width}x${height}`
-  if (target === lastRequestedSize) return
-  lastRequestedSize = target
-  void setSandboxDesktopSize(props.conversationId, width, height).catch((err) => {
-    // 失败后清掉记录：下次尺寸变化还能再试，别让一次抖动锁死到卸载
-    if (lastRequestedSize === target) lastRequestedSize = ''
-    console.warn('sandbox desktop resize failed', err)
-  })
-}
-
-/** 面板尺寸变了（拖窗口 / 切全屏 / 侧栏折叠）：防抖后通知后端。 */
-function onScreenResize() {
-  if (resizeDebounceTimer) clearTimeout(resizeDebounceTimer)
-  resizeDebounceTimer = setTimeout(() => {
-    resizeDebounceTimer = null
-    syncDesktopSize()
-  }, RESIZE_DEBOUNCE_MS)
-}
-
-/**
- * 卸载 / 断开时把桌面恢复成默认尺寸。
- *
- * 人和 agent 共用同一块桌面：留着一个 800×600 的桌面，之后 `computer` 截图拿到的就是
- * 小画布（图标挤在一起、截图裁切）。服务端幂等，本来就是默认尺寸时不会真的跑 `xrandr`。
- */
-function restoreDesktopSize() {
-  // 这次打开面板从没改过尺寸，桌面本来就是默认的，不用发请求
-  if (!lastRequestedSize) return
-  lastRequestedSize = ''
-  void setSandboxDesktopSize(
-    props.conversationId,
-    DEFAULT_DESKTOP_WIDTH,
-    DEFAULT_DESKTOP_HEIGHT
-  ).catch((err) => {
-    console.warn('sandbox desktop size restore failed', err)
-  })
-}
 
 function applyScale() {
   if (!rfb) return
-  // 兜底：面板比 Xvfb 上限（1920×1080）还大，或后端改尺寸失败时，仍按容器尺寸缩放
-  // 显示——宁可整体缩小，也不裁切、不出滚动条。缩放优先于裁切，两者不冲突。
+  // 等比缩放：整块 1920×1080 桌面缩进面板，宁可整体缩小，也不裁切、不出滚动条。
+  // 全屏时铺满屏幕，比例不符的两侧留黑边（由容器底衬的黑底给）。
   rfb.scaleViewport = true
   rfb.clipViewport = false
   rfb.dragViewport = false
 }
 
-/** 布局尺寸变了（全屏切换走这里）：重新适配，并把新尺寸告诉后端。 */
+/** 布局尺寸变了（全屏切换走这里）：重新适配缩放。桌面分辨率不跟着变。 */
 function applyLayoutChange() {
   void nextTick(() => {
     applyScale()
-    syncDesktopSize()
   })
 }
 
@@ -556,10 +475,8 @@ function teardown() {
 function onConnect() {
   state.value = 'connected'
   errorText.value = ''
+  // 等比缩放：整块 1920×1080 桌面缩进面板（上下 / 左右黑边就是这里出来的）
   applyScale()
-  // 连上后立刻同步桌面尺寸（够大才改，窄面板保持默认走缩放）：预览态（默认态）也要发，
-  // 上下黑边就是这里出来的
-  syncDesktopSize()
   // 只读态不抢焦点；接管态才把键盘交给画布
   if (!viewOnly.value) rfb?.focus()
 }
@@ -567,8 +484,6 @@ function onConnect() {
 function onDisconnect() {
   if (state.value === 'error') return
   state.value = 'disconnected'
-  // 画面没了但面板可能还开着：桌面回默认尺寸，别把 agent 之后要截的屏留在小尺寸上
-  restoreDesktopSize()
 }
 
 function onSecurityFailure(event: Event) {
@@ -579,8 +494,6 @@ function onSecurityFailure(event: Event) {
 
 function connect() {
   teardown()
-  // 新连接是另一块桌面（容器可能刚重建，Xvfb 回到默认尺寸）：尺寸要重新下发一次
-  lastRequestedSize = ''
   if (!props.wsUrl) {
     state.value = 'error'
     errorText.value = t('workspace.desktopUnsupported')
@@ -764,12 +677,6 @@ function onKeydown(event: KeyboardEvent) {
 
 onMounted(() => {
   connect()
-  // 面板尺寸变了就把新尺寸告诉后端（容器内 `xrandr --fb`）。noVNC 自己只负责把画面
-  // 缩进盒子，改不了远端桌面大小。
-  if (typeof ResizeObserver !== 'undefined' && screenRef.value) {
-    resizeObserver = new ResizeObserver(onScreenResize)
-    resizeObserver.observe(screenRef.value)
-  }
   // 接管期间别让空闲回收把容器干掉（面板轮询本身不刷新活跃时间）
   void setSandboxDesktopActive(props.conversationId, true)
   window.addEventListener('keydown', onKeydown)
@@ -785,14 +692,6 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   teardown()
-  resizeObserver?.disconnect()
-  resizeObserver = null
-  if (resizeDebounceTimer) {
-    clearTimeout(resizeDebounceTimer)
-    resizeDebounceTimer = null
-  }
-  // 面板关掉后桌面恢复默认尺寸：agent 之后 `computer` 截图要的是整块 1920×1080
-  restoreDesktopSize()
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('paste', onPaste)
   window.removeEventListener('keydown', onPasteShortcut, true)

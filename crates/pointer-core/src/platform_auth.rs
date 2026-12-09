@@ -27,6 +27,14 @@ const EXPIRY_BUFFER_SEC: i64 = 300;
 const REFRESH_TRANSIENT_RETRY_COUNT: u32 = 3;
 /// Total post_token attempts for a refresh (1 initial + [`REFRESH_TRANSIENT_RETRY_COUNT`]).
 const REFRESH_TRANSIENT_MAX_ATTEMPTS: u32 = 1 + REFRESH_TRANSIENT_RETRY_COUNT;
+/// After a failed *proactive* refresh, wait this long before the next one.
+///
+/// The request entry point and the background keeper both renew tokens ahead of
+/// expiry. Without a backoff, a control plane that is down (or a refresh token
+/// that is dead) would add the full transient retry ladder — 800ms + 2000ms +
+/// 4000ms — to every single request. The `401` retry path ignores this: it is
+/// already handling a user-visible failure.
+const PROACTIVE_REFRESH_BACKOFF: Duration = Duration::from_secs(60);
 /// 等待浏览器 OAuth 回调的最长时间（秒）。
 pub const OAUTH_CALLBACK_TIMEOUT_SEC: u64 = 300;
 /// bind 后本机回环自检超时。
@@ -151,6 +159,11 @@ pub struct PlatformAuthManager {
     /// re-create the session (via `set_session`) after logout clears it.
     /// Reset to `false` at the start of a new login (`exchange_authorization_code`).
     logging_out: AtomicBool,
+    /// Control-plane base URL override. `None` (always, outside tests) uses the
+    /// deployment-configured address from [`Self::api_base`].
+    api_base_override: RwLock<Option<String>>,
+    /// Instant until which [`Self::refresh_if_due`] stays quiet after a failure.
+    proactive_backoff_until: RwLock<Option<Instant>>,
     http: reqwest::Client,
     /// 进行中的 `run_platform_login_flow`；`cancel_pending_login` 可中止等待回调。
     login_cancel: RwLock<Option<CancellationToken>>,
@@ -163,6 +176,8 @@ impl PlatformAuthManager {
             balance_cache: RwLock::new(None),
             refresh_lock: Mutex::new(()),
             logging_out: AtomicBool::new(false),
+            api_base_override: RwLock::new(None),
+            proactive_backoff_until: RwLock::new(None),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()
@@ -499,6 +514,31 @@ impl PlatformAuthManager {
         platform_endpoints::api_base()
     }
 
+    /// Control-plane base for this manager: the override when set (tests /
+    /// embedded mocks), otherwise the deployment-configured address.
+    ///
+    /// Sibling clients that build their own URLs (`skills::org_sync`,
+    /// `platform_agents`) resolve the base through this so they hit the same
+    /// control plane — and the same test seam — as the manager itself.
+    pub(crate) fn request_base(&self) -> String {
+        match self.api_base_override.read().as_deref() {
+            Some(base) if !base.trim().is_empty() => base.trim().to_string(),
+            _ => Self::api_base(),
+        }
+    }
+
+    /// Test seam: point this manager (and the sibling clients that resolve their
+    /// base through [`request_base`]) at a mock control plane.
+    #[cfg(test)]
+    pub(crate) fn set_request_base_for_test(&self, base: impl Into<String>) {
+        *self.api_base_override.write() = Some(base.into());
+    }
+
+    /// Whether this manager has a control plane to talk to at all.
+    fn control_plane_bound(&self) -> bool {
+        !self.request_base().trim().is_empty()
+    }
+
     fn client_id() -> String {
         platform_endpoints::oauth_client_id()
     }
@@ -595,21 +635,96 @@ impl PlatformAuthManager {
     pub async fn refresh_if_needed(
         &self,
     ) -> Result<Option<(PlatformSession, PlatformLoginCredentials)>> {
-        if let Some(fresh) = self.valid_session_if_fresh() {
-            return Ok(Some(fresh));
+        self.refresh_inner(false, true).await
+    }
+
+    /// True when the stored access token is inside [`EXPIRY_BUFFER_SEC`] of
+    /// expiry — the window the proactive paths (request entry point, background
+    /// keeper) renew in.
+    pub fn access_token_due(&self) -> bool {
+        let g = self.inner.read();
+        match g.as_ref() {
+            Some(s) => !s.access_token.is_empty() && Self::is_expired(s.expires_at),
+            None => false,
+        }
+    }
+
+    /// Renew the access token ahead of expiry, like the desktop client's
+    /// `require_logged_in` gate does before every call.
+    ///
+    /// Steady state is a local check and returns without any HTTP; the platform
+    /// is only contacted inside the [`EXPIRY_BUFFER_SEC`] window. A failure is
+    /// reported but **never destructive**: the session stays, so a network blip
+    /// cannot log the user out (the request path's `401` retry owns cleanup), and
+    /// further proactive attempts back off for [`PROACTIVE_REFRESH_BACKOFF`].
+    pub async fn refresh_if_due(&self) -> Result<Option<PlatformLoginCredentials>> {
+        if !self.access_token_due() || !self.control_plane_bound() {
+            return Ok(None);
+        }
+        if !self.proactive_refresh_allowed() {
+            return Ok(None);
+        }
+        match self.refresh_inner(false, false).await {
+            Ok(Some((_session, creds))) => {
+                *self.proactive_backoff_until.write() = None;
+                Ok(Some(creds))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => {
+                *self.proactive_backoff_until.write() =
+                    Some(Instant::now() + PROACTIVE_REFRESH_BACKOFF);
+                Err(e)
+            }
+        }
+    }
+
+    fn proactive_refresh_allowed(&self) -> bool {
+        match *self.proactive_backoff_until.read() {
+            Some(until) => Instant::now() >= until,
+            None => true,
+        }
+    }
+
+    /// Refresh without the local freshness check.
+    ///
+    /// Used after a `401`: the platform rejected a token this process still
+    /// believed valid (revoked session, clock skew), so `refresh_if_needed`'s
+    /// early return would send the same dead token again.
+    async fn refresh_forced(
+        &self,
+    ) -> Result<Option<(PlatformSession, PlatformLoginCredentials)>> {
+        self.refresh_inner(true, true).await
+    }
+
+    /// Shared refresh body.
+    ///
+    /// `force` skips the freshness short-circuit; `clear_on_auth_failure` decides
+    /// whether a rejected refresh token drops the local session (interactive
+    /// callers) or is left for the `401` retry path (proactive renewals).
+    async fn refresh_inner(
+        &self,
+        force: bool,
+        clear_on_auth_failure: bool,
+    ) -> Result<Option<(PlatformSession, PlatformLoginCredentials)>> {
+        if !force {
+            if let Some(fresh) = self.valid_session_if_fresh() {
+                return Ok(Some(fresh));
+            }
         }
 
         let _guard = self.refresh_lock.lock().await;
 
-        if let Some(fresh) = self.valid_session_if_fresh() {
-            return Ok(Some(fresh));
+        if !force {
+            if let Some(fresh) = self.valid_session_if_fresh() {
+                return Ok(Some(fresh));
+            }
         }
 
         // Without a control plane there is nothing to refresh against. A stale session
         // left over from a previous binding would otherwise build a request against a
         // relative URL and spin the transient retry loop (plus the log spam) on every
         // caller: startup, the background flush, the Tauri command and the chat gate.
-        if !crate::platform_endpoints::control_plane_bound() {
+        if !self.control_plane_bound() {
             return Ok(None);
         }
 
@@ -639,7 +754,7 @@ impl PlatformAuthManager {
                 }
                 Err(e) if Self::is_refresh_auth_failure(&e) => {
                     log::warn!("platform_auth: refresh auth failure: {e}");
-                    if self.valid_session_if_fresh().is_none() {
+                    if clear_on_auth_failure && self.valid_session_if_fresh().is_none() {
                         self.clear_session_inner();
                     }
                     return Err(e);
@@ -677,6 +792,60 @@ impl PlatformAuthManager {
                 Err(anyhow!("网络异常，暂时无法刷新登录态，请稍后重试"))
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// Send one authenticated platform request, renewing the token once on `401`.
+    ///
+    /// `send` receives the bearer token and issues the request. A `401` means the
+    /// platform rejected a token this process still believed valid, so the session
+    /// is refreshed (bypassing the local freshness check) and `send` runs exactly
+    /// once more with the new token.
+    ///
+    /// Only when the renewal itself fails — dead refresh token, or the retry is
+    /// rejected too — is the session cleared and `platform_token_expired`
+    /// returned, which keeps the error contract every caller already handles. A
+    /// transient refresh failure keeps the session (a network blip must not log
+    /// the user out) and surfaces the network error instead.
+    ///
+    /// Shared with the sibling clients that issue their own authenticated
+    /// requests (`skills::org_sync`, `platform_agents`): a `401` there must
+    /// renew and retry, never surface as "session expired" on the first miss.
+    pub(crate) async fn with_token_retry<F, Fut>(&self, send: F) -> Result<reqwest::Response>
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = Result<reqwest::Response>>,
+    {
+        let token = self.ensure_access_token().await?;
+        let resp = send(token).await?;
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(resp);
+        }
+        log::info!("platform_auth: platform rejected the access token (401); refreshing once");
+        match self.refresh_forced().await {
+            Ok(Some((session, _creds))) => {
+                let resp = send(session.access_token).await?;
+                if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+                    return Ok(resp);
+                }
+                log::warn!("platform_auth: retry with the refreshed token is still 401; clearing");
+                self.clear_session_async().await;
+                Err(anyhow!("platform_token_expired"))
+            }
+            Ok(None) => {
+                // Nothing to renew with (no refresh token / no control plane).
+                self.clear_session_async().await;
+                Err(anyhow!("platform_token_expired"))
+            }
+            Err(e) => {
+                log::warn!("platform_auth: refresh after 401 failed: {e:#}");
+                if Self::is_refresh_auth_failure(&e) {
+                    self.clear_session_async().await;
+                    Err(anyhow!("platform_token_expired"))
+                } else {
+                    Err(anyhow!("网络异常，暂时无法刷新登录态，请稍后重试"))
+                }
+            }
         }
     }
 
@@ -723,7 +892,10 @@ impl PlatformAuthManager {
         &self,
         body: serde_json::Value,
     ) -> Result<(PlatformSession, PlatformLoginCredentials)> {
-        let url = format!("{}/auth/app/token", Self::api_base().trim_end_matches('/'));
+        let url = format!(
+            "{}/auth/app/token",
+            self.request_base().trim_end_matches('/')
+        );
         let resp = self
             .http
             .post(&url)
@@ -842,35 +1014,46 @@ impl PlatformAuthManager {
         metadata: &serde_json::Value,
         zip_path: Option<&std::path::Path>,
     ) -> Result<Option<PartnerBalanceResponse>> {
-        let token = self.ensure_access_token().await?;
         let url = format!(
             "{}/auth/partner/token-usage",
-            Self::api_base().trim_end_matches('/')
+            self.request_base().trim_end_matches('/')
         );
         let meta_str = serde_json::to_string(metadata).context("serialize token usage metadata")?;
-        let mut form = reqwest::multipart::Form::new().text("metadata", meta_str);
-        if let Some(path) = zip_path {
-            let bytes = tokio::fs::read(path)
-                .await
-                .with_context(|| format!("read history archive {}", path.display()))?;
-            let part = reqwest::multipart::Part::bytes(bytes)
-                .file_name("history.zip")
-                .mime_str("application/zip")
-                .context("zip mime")?;
-            form = form.part("history_archive", part);
-        }
+        // Read the archive once: the retry after a 401 rebuilds the multipart body
+        // from memory instead of touching the filesystem again.
+        let zip_bytes = match zip_path {
+            Some(path) => Some(
+                tokio::fs::read(path)
+                    .await
+                    .with_context(|| format!("read history archive {}", path.display()))?,
+            ),
+            None => None,
+        };
+        let http = self.http.clone();
         let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .multipart(form)
-            .send()
-            .await
-            .context("token usage multipart report failed")?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.clear_session_async().await;
-            return Err(anyhow!("platform_token_expired"));
-        }
+            .with_token_retry(|token| {
+                let http = http.clone();
+                let url = url.clone();
+                let meta_str = meta_str.clone();
+                let zip_bytes = zip_bytes.clone();
+                async move {
+                    let mut form = reqwest::multipart::Form::new().text("metadata", meta_str);
+                    if let Some(bytes) = zip_bytes {
+                        let part = reqwest::multipart::Part::bytes(bytes)
+                            .file_name("history.zip")
+                            .mime_str("application/zip")
+                            .context("zip mime")?;
+                        form = form.part("history_archive", part);
+                    }
+                    http.post(&url)
+                        .header("Authorization", format!("Bearer {token}"))
+                        .multipart(form)
+                        .send()
+                        .await
+                        .context("token usage multipart report failed")
+                }
+            })
+            .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -885,23 +1068,26 @@ impl PlatformAuthManager {
         &self,
         body: serde_json::Value,
     ) -> Result<Option<PartnerBalanceResponse>> {
-        let token = self.ensure_access_token().await?;
         let url = format!(
             "{}/auth/partner/token-usage",
-            Self::api_base().trim_end_matches('/')
+            self.request_base().trim_end_matches('/')
         );
+        let http = self.http.clone();
         let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .json(&body)
-            .send()
-            .await
-            .context("token usage report failed")?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.clear_session_async().await;
-            return Err(anyhow!("platform_token_expired"));
-        }
+            .with_token_retry(|token| {
+                let http = http.clone();
+                let url = url.clone();
+                let body = body.clone();
+                async move {
+                    http.post(&url)
+                        .header("Authorization", format!("Bearer {token}"))
+                        .json(&body)
+                        .send()
+                        .await
+                        .context("token usage report failed")
+                }
+            })
+            .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -938,22 +1124,24 @@ impl PlatformAuthManager {
     }
 
     pub async fn fetch_llm_credentials(&self) -> Result<Option<PlatformLoginCredentials>> {
-        let token = self.ensure_access_token().await?;
         let url = format!(
             "{}/auth/partner/llm-credentials",
-            Self::api_base().trim_end_matches('/')
+            self.request_base().trim_end_matches('/')
         );
+        let http = self.http.clone();
         let resp = self
-            .http
-            .get(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .send()
-            .await
-            .context("llm-credentials request failed")?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.clear_session_async().await;
-            return Err(anyhow!("platform_token_expired"));
-        }
+            .with_token_retry(|token| {
+                let http = http.clone();
+                let url = url.clone();
+                async move {
+                    http.get(&url)
+                        .header("Authorization", format!("Bearer {token}"))
+                        .send()
+                        .await
+                        .context("llm-credentials request failed")
+                }
+            })
+            .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -1072,13 +1260,12 @@ impl PlatformAuthManager {
     pub async fn fetch_partner_balance(&self) -> Result<PartnerBalanceResponse> {
         let url = format!(
             "{}/auth/partner/balance",
-            Self::api_base().trim_end_matches('/')
+            self.request_base().trim_end_matches('/')
         );
         let mut last_err: Option<anyhow::Error> = None;
         for attempt in 1..=REFRESH_TRANSIENT_MAX_ATTEMPTS {
-            // Re-resolve access token each attempt (may refresh after a prior 401 race).
-            let token = self.ensure_access_token().await?;
-            match self.fetch_partner_balance_once(&url, &token).await {
+            // Each attempt re-resolves the access token and renews it once on a 401.
+            match self.fetch_partner_balance_once(&url).await {
                 Ok(parsed) => {
                     if attempt > 1 {
                         log::info!(
@@ -1124,19 +1311,21 @@ impl PlatformAuthManager {
     async fn fetch_partner_balance_once(
         &self,
         url: &str,
-        token: &str,
     ) -> Result<PartnerBalanceResponse> {
+        let http = self.http.clone();
         let resp = self
-            .http
-            .get(url)
-            .header("Authorization", format!("Bearer {token}"))
-            .send()
-            .await
-            .context("partner balance request failed")?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.clear_session_async().await;
-            return Err(anyhow!("platform_token_expired"));
-        }
+            .with_token_retry(|token| {
+                let http = http.clone();
+                let url = url.to_string();
+                async move {
+                    http.get(&url)
+                        .header("Authorization", format!("Bearer {token}"))
+                        .send()
+                        .await
+                        .context("partner balance request failed")
+                }
+            })
+            .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -1151,6 +1340,45 @@ impl PlatformAuthManager {
     pub async fn fetch_llm_api_key(&self) -> Result<Option<String>> {
         Ok(self.fetch_llm_credentials().await?.and_then(|c| c.api_key))
     }
+}
+
+/// One browser session a proactive keeper may renew.
+///
+/// Carries the session id so the caller can store the refreshed credentials next
+/// to the session it belongs to (pointer-server keeps a credential copy per
+/// browser session).
+#[derive(Clone)]
+pub struct SessionRefreshTarget {
+    pub session_id: String,
+    pub auth: Arc<PlatformAuthManager>,
+    /// Local (standalone password) sessions never talk to a control plane.
+    pub local_session: bool,
+}
+
+/// Renew every target whose access token is inside the expiry window.
+///
+/// Returns `(session_id, fresh credentials)` for the sessions that actually
+/// refreshed, so the caller can update its own credential store. Failures are
+/// logged and skipped: the session is left for the request-path `401` retry,
+/// which is the only place allowed to clear it.
+pub async fn refresh_due_sessions(
+    targets: Vec<SessionRefreshTarget>,
+) -> Vec<(String, PlatformLoginCredentials)> {
+    let mut refreshed = Vec::new();
+    for target in targets {
+        if target.local_session {
+            continue;
+        }
+        match target.auth.refresh_if_due().await {
+            Ok(Some(creds)) => refreshed.push((target.session_id, creds)),
+            Ok(None) => {}
+            Err(e) => log::warn!(
+                "platform_auth: proactive refresh failed session={}: {e:#}",
+                target.session_id
+            ),
+        }
+    }
+    refreshed
 }
 
 fn urlencoding_encode(s: &str) -> String {
@@ -2608,6 +2836,294 @@ mod tests {
         drop(l1);
         drop(l2);
         LAST_LOOPBACK_PORT.store(0, Ordering::SeqCst);
+    }
+
+    // ---- 401 → refresh → retry / proactive renewal ------------------------
+    //
+    // Platform access tokens live ~1h. The platform answers 401 once they lapse,
+    // and the old code cleared the local session right there — a user who merely
+    // kept a browser tab open got logged out. These tests pin the desktop-client
+    // contract instead: refresh first, retry once, and only clear when the
+    // refresh token is dead too.
+
+    /// Manager wired to a fake platform instead of the deployment's API base.
+    fn manager_against(server: &wiremock::MockServer) -> PlatformAuthManager {
+        let auth = PlatformAuthManager::new();
+        *auth.api_base_override.write() = Some(server.uri());
+        auth
+    }
+
+    fn session_fixture_with(
+        access_token: &str,
+        refresh_token: &str,
+        expires_in_secs: i64,
+    ) -> PlatformSession {
+        PlatformSession {
+            access_token: access_token.to_string(),
+            refresh_token: refresh_token.to_string(),
+            expires_at: Utc::now().timestamp() + expires_in_secs,
+            agent_id: "agent-1".to_string(),
+            user: PlatformUserSummary {
+                id: "test-user".to_string(),
+                nickname: None,
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        }
+    }
+
+    fn token_response(access_token: &str) -> serde_json::Value {
+        serde_json::json!({
+            "access_token": access_token,
+            "refresh_token": "refresh-token-2",
+            "expires_in": 3600,
+            "agent_id": "agent-1",
+            "user": { "id": "test-user" }
+        })
+    }
+
+    /// A `401` must renew the token and retry the same request once, not log out.
+    #[tokio::test]
+    async fn unauthorized_request_refreshes_once_and_retries_with_the_new_token() {
+        use std::sync::atomic::AtomicUsize;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _dir = crate::storage::test_app_data_dir_lock();
+        let tmp = std::env::temp_dir().join("pointer-401-retry-test");
+        let _ = std::fs::create_dir_all(&tmp);
+        crate::storage::set_test_app_data_dir(tmp);
+
+        let server = MockServer::start().await;
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        // The stale token is rejected; the refreshed one is accepted.
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/llm-credentials"))
+            .and(header("authorization", "Bearer stale-token"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/llm-credentials"))
+            .and(header("authorization", "Bearer fresh-token"))
+            .respond_with(move |_: &wiremock::Request| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true,
+                    "api_key": "sk-after-refresh"
+                }))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/auth/app/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(token_response("fresh-token")))
+            .mount(&server)
+            .await;
+
+        let auth = manager_against(&server);
+        auth.set_session(session_fixture_with("stale-token", "refresh-token-1", 3600));
+
+        let creds = auth
+            .fetch_llm_credentials()
+            .await
+            .expect("a 401 must be recovered, not surfaced to the caller")
+            .expect("credentials fetched with the refreshed token");
+
+        assert_eq!(creds.api_key.as_deref(), Some("sk-after-refresh"));
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "retried exactly once");
+        assert!(auth.session_view().logged_in, "the session must survive a 401");
+        assert_eq!(auth.access_token().as_deref(), Some("fresh-token"));
+
+        let requests = server.received_requests().await.unwrap_or_default();
+        let token_calls = requests
+            .iter()
+            .filter(|r| r.url.path() == "/auth/app/token")
+            .count();
+        let credential_calls = requests
+            .iter()
+            .filter(|r| r.url.path() == "/auth/partner/llm-credentials")
+            .count();
+        assert_eq!(token_calls, 1, "one refresh per rejected request");
+        assert_eq!(credential_calls, 2, "original attempt + one retry");
+    }
+
+    /// Only a dead refresh token clears the session — the old behaviour fired on
+    /// every 401, including ones a refresh could have recovered.
+    #[tokio::test]
+    async fn unauthorized_request_with_a_dead_refresh_token_clears_the_session() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _dir = crate::storage::test_app_data_dir_lock();
+        let tmp = std::env::temp_dir().join("pointer-401-dead-refresh-test");
+        let _ = std::fs::create_dir_all(&tmp);
+        crate::storage::set_test_app_data_dir(tmp);
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/llm-credentials"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/auth/app/token"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "invalid_refresh_token"
+            })))
+            .mount(&server)
+            .await;
+
+        let auth = manager_against(&server);
+        auth.set_session(session_fixture_with("stale-token", "dead-refresh", 3600));
+
+        let err = auth
+            .fetch_llm_credentials()
+            .await
+            .expect_err("an unrecoverable 401 must fail");
+        assert!(
+            err.to_string().contains("platform_token_expired"),
+            "error contract callers match on: {err:#}"
+        );
+        assert!(!auth.session_view().logged_in);
+        assert!(auth.access_token().is_none());
+    }
+
+    /// Steady state costs nothing: while the token has headroom neither the
+    /// entry-point renewal nor `refresh_if_needed` may call the platform.
+    #[tokio::test]
+    async fn renewal_does_not_touch_the_network_while_the_token_has_headroom() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/app/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(token_response("unused")))
+            .mount(&server)
+            .await;
+
+        let auth = manager_against(&server);
+        auth.set_partner_session(session_fixture_with("fresh-token", "refresh-token-1", 3600));
+
+        assert!(auth.refresh_if_needed().await.expect("fresh session").is_some());
+        assert!(auth.refresh_if_due().await.expect("not due").is_none());
+        assert!(
+            server.received_requests().await.unwrap_or_default().is_empty(),
+            "a token with headroom must not trigger any platform call"
+        );
+    }
+
+    /// Background keeper: renew only sessions inside the 5-minute window, skip
+    /// local sessions, and never invent a session for a logged-out browser.
+    #[tokio::test]
+    async fn keeper_refreshes_only_sessions_inside_the_expiry_window() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _dir = crate::storage::test_app_data_dir_lock();
+        let tmp = std::env::temp_dir().join("pointer-session-keeper-test");
+        let _ = std::fs::create_dir_all(&tmp);
+        crate::storage::set_test_app_data_dir(tmp);
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/app/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(token_response("fresh-token")))
+            .mount(&server)
+            .await;
+
+        let due = Arc::new(manager_against(&server));
+        due.set_session(session_fixture_with("stale-token", "refresh-token-1", 120));
+        let headroom = Arc::new(manager_against(&server));
+        headroom.set_session(session_fixture_with("headroom-token", "refresh-token-2", 3600));
+        let logged_out = Arc::new(manager_against(&server));
+        let local_due = Arc::new(manager_against(&server));
+        let mut local_session = session_fixture_with("local-token", "local-refresh", 120);
+        local_session.user.id = "local-user".to_string();
+        local_due.set_partner_session(local_session);
+
+        let refreshed = refresh_due_sessions(vec![
+            SessionRefreshTarget {
+                session_id: "due".to_string(),
+                auth: due.clone(),
+                local_session: false,
+            },
+            SessionRefreshTarget {
+                session_id: "headroom".to_string(),
+                auth: headroom.clone(),
+                local_session: false,
+            },
+            SessionRefreshTarget {
+                session_id: "logged-out".to_string(),
+                auth: logged_out.clone(),
+                local_session: false,
+            },
+            SessionRefreshTarget {
+                session_id: "local".to_string(),
+                auth: local_due.clone(),
+                local_session: true,
+            },
+        ])
+        .await;
+
+        assert_eq!(refreshed.len(), 1, "only the due platform session refreshes");
+        assert_eq!(refreshed[0].0, "due");
+        assert_eq!(
+            server.received_requests().await.unwrap_or_default().len(),
+            1
+        );
+        assert_eq!(due.access_token().as_deref(), Some("fresh-token"));
+        assert_eq!(
+            headroom.access_token().as_deref(),
+            Some("headroom-token"),
+            "a token with headroom is left alone"
+        );
+        assert_eq!(
+            local_due.platform_user_id().as_deref(),
+            Some("local-user"),
+            "local sessions never talk to the control plane"
+        );
+        assert!(logged_out.access_token().is_none());
+    }
+
+    /// A failed proactive renewal keeps the session — a network blip or a control
+    /// plane outage must not log anyone out — and backs off for a minute.
+    #[tokio::test]
+    async fn a_failed_proactive_refresh_keeps_the_session_and_backs_off() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/app/token"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": "invalid_grant"
+            })))
+            .mount(&server)
+            .await;
+
+        let auth = manager_against(&server);
+        auth.set_partner_session(session_fixture_with("stale-token", "dead-refresh", 120));
+
+        assert!(auth.refresh_if_due().await.is_err());
+        assert!(
+            auth.platform_user_id().is_some(),
+            "proactive failure must leave cleanup to the 401 retry path"
+        );
+        assert!(auth.proactive_backoff_until.read().is_some());
+
+        // Inside the backoff window the entry point stays silent.
+        assert!(auth.refresh_if_due().await.expect("backoff").is_none());
+        assert_eq!(
+            server.received_requests().await.unwrap_or_default().len(),
+            1,
+            "backoff must not retry on every request"
+        );
     }
 }
 

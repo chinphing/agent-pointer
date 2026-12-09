@@ -131,6 +131,54 @@ struct ServerSection {
     /// Maps to `POINTER_SERVER_CORS_ORIGINS` (comma-separated).
     #[serde(default)]
     cors_origins: Vec<String>,
+    /// 异步工作线程数（tokio worker）。默认 16，**固定值**——不随 CPU 核数变化，
+    /// 免得 2 核机器上只有 2 个 worker、16 核机器上行为又不同。
+    /// 0 / 缺省 / 非法值都落回默认值。**没有**对应的环境变量：
+    /// 线程池规模是部署形态的一部分，只认配置文件。
+    #[serde(default)]
+    workers: Option<usize>,
+    /// `spawn_blocking` 阻塞线程池上限。默认 64。
+    /// 同步文件 IO / sqlite / 子进程一律走这个池，池满时新任务排队，
+    /// **不会**占住 async worker。同上：只认配置文件，无环境变量。
+    #[serde(default)]
+    blocking_threads: Option<usize>,
+    /// 普通请求超时（秒）。默认 30。SSE / WebSocket / 流式下载端点不受此限
+    /// （见 `server` 的路由装配：这些路由注册在超时层之外）。
+    /// 同上：只认配置文件，无环境变量。
+    #[serde(default)]
+    request_timeout_secs: Option<u64>,
+    /// 桌面 WebSocket 保活间隔（秒）。默认 20；**0 = 关闭保活**（连同空闲判死一起关，
+    /// 退回纯转发）。保活是防反代 `proxy_read_timeout` 掐断静默长连接用的。
+    #[serde(default)]
+    desktop_ws_keepalive_secs: Option<u64>,
+    /// 桌面 WebSocket 空闲判死（秒）。默认 60；0 / 缺省都落回默认值
+    /// （要关就关保活，别把判死设成 0）。
+    #[serde(default)]
+    desktop_ws_idle_close_secs: Option<u64>,
+    /// 用户容器空闲多少秒后 `docker stop`（**不删**，保留容器层，下次秒级恢复）。
+    /// 默认 900（15 分钟）；0 / 缺省都落回默认值——0 秒等于把所有容器立刻停掉。
+    /// 只认配置文件，无环境变量。
+    #[serde(default)]
+    sandbox_idle_stop_secs: Option<u64>,
+    /// 兜底强制 stop：容器空闲超过这条线就**无条件** `docker stop`，压过「接管页
+    /// pin / 有回合在跑 / 终端开着」三条保留规则（这三条都可能僵死，见
+    /// `sweep_idle_docker` 的注释）。默认 86400（24 小时）；
+    /// **0 = 关闭这条兜底**（行为回到三条规则）。只认配置文件，无环境变量。
+    #[serde(default)]
+    sandbox_force_stop_secs: Option<u64>,
+    /// 磁盘高压线（已用百分比）。默认 90。只有连续采样都超这条线才删容器。
+    /// 0 / 超过 100 视为写错，落回默认值。
+    #[serde(default)]
+    sandbox_disk_high_water_percent: Option<u8>,
+    /// 连续多少次采样超过高压线才触发容器清理。默认 3；0 落回默认值
+    /// （0 次等于「只要超了就删」，磁盘抖动会误删用户容器）。
+    #[serde(default)]
+    sandbox_disk_high_water_samples: Option<u32>,
+    /// 磁盘清理目标（已用百分比）：超高压线触发清理后，删到这条线以下才停手。
+    /// 默认 70；1..=100，缺省 / 越界回落 70；配成 ≥ 高压线也回落 70 并告警一次
+    /// （目标不低于触发线 = 永远删不到目标，清理会每轮把容器删光）。
+    #[serde(default)]
+    sandbox_disk_reclaim_target_percent: Option<u8>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -280,6 +328,288 @@ pub struct ServerConfigLoadResult {
     pub skipped_env: Vec<String>,
 }
 
+/// 异步工作线程数默认值。**固定值**，不随 CPU 核数变化。
+pub const DEFAULT_WORKERS: usize = 16;
+
+/// `spawn_blocking` 阻塞线程池默认上限。
+pub const DEFAULT_BLOCKING_THREADS: usize = 64;
+
+/// 普通请求超时默认值（秒）。
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// `[server]` 段的运行时参数：线程池规模 + 请求超时。
+///
+/// 这三项决定「async 路径能不能被同步代码占死」，因此不提供环境变量覆盖——
+/// 只认配置文件，避免线上出现「同一个 toml、不同 shell 环境、行为不同」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeTuning {
+    pub workers: usize,
+    pub blocking_threads: usize,
+    pub request_timeout_secs: u64,
+}
+
+impl Default for RuntimeTuning {
+    fn default() -> Self {
+        Self {
+            workers: DEFAULT_WORKERS,
+            blocking_threads: DEFAULT_BLOCKING_THREADS,
+            request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl RuntimeTuning {
+    /// 从 `[server]` 段取值：缺省 / 0 / 非法值都落回默认值。
+    ///
+    /// 0 必须回落：`worker_threads(0)` / `max_blocking_threads(0)` 会让 tokio
+    /// 直接 panic，配置文件写错不该变成启动崩溃。
+    fn from_server_section(server: &ServerSection) -> Self {
+        let pick = |value: Option<usize>, fallback: usize| {
+            value.filter(|n| *n > 0).unwrap_or(fallback)
+        };
+        Self {
+            workers: pick(server.workers, DEFAULT_WORKERS),
+            blocking_threads: pick(server.blocking_threads, DEFAULT_BLOCKING_THREADS),
+            request_timeout_secs: server
+                .request_timeout_secs
+                .filter(|secs| *secs > 0)
+                .unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECS),
+        }
+    }
+}
+
+static RUNTIME_TUNING: OnceLock<RuntimeTuning> = OnceLock::new();
+
+/// 桌面 WebSocket 保活间隔默认值（秒）。
+pub const DEFAULT_DESKTOP_WS_KEEPALIVE_SECS: u64 = 20;
+
+/// 桌面 WebSocket 空闲判死默认值（秒）：这么久没收到任何帧就关闭。
+pub const DEFAULT_DESKTOP_WS_IDLE_CLOSE_SECS: u64 = 60;
+
+/// `[server]` 段的桌面通道参数：WS 保活 / 空闲判死。
+///
+/// 两项都是「长连接活不活」的时间常量，与 [`RuntimeTuning`] 同一个来源
+/// （只认配置文件，无环境变量），所以放在同一处解析。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopTuning {
+    /// 每多少秒向浏览器发一次 `Ping`。**0 = 关闭保活**（同时关闭空闲判死）。
+    pub ws_keepalive_secs: u64,
+    /// 多少秒收不到任何帧就判定对端已消失并关闭连接。
+    pub ws_idle_close_secs: u64,
+}
+
+impl Default for DesktopTuning {
+    fn default() -> Self {
+        Self {
+            ws_keepalive_secs: DEFAULT_DESKTOP_WS_KEEPALIVE_SECS,
+            ws_idle_close_secs: DEFAULT_DESKTOP_WS_IDLE_CLOSE_SECS,
+        }
+    }
+}
+
+impl DesktopTuning {
+    /// 从 `[server]` 段取值。
+    ///
+    /// `desktop_ws_keepalive_secs = 0` 是**有效值**（关闭保活），所以只有它不做 0 回落；
+    /// 空闲判死的 0 是写错（0 秒判死 = 连上就断），落回默认值。
+    fn from_server_section(server: &ServerSection) -> Self {
+        let defaults = Self::default();
+        let pick = |value: Option<u64>, fallback: u64| {
+            value.filter(|secs| *secs > 0).unwrap_or(fallback)
+        };
+        Self {
+            ws_keepalive_secs: server
+                .desktop_ws_keepalive_secs
+                .unwrap_or(defaults.ws_keepalive_secs),
+            ws_idle_close_secs: pick(
+                server.desktop_ws_idle_close_secs,
+                defaults.ws_idle_close_secs,
+            ),
+        }
+    }
+}
+
+static DESKTOP_TUNING: OnceLock<DesktopTuning> = OnceLock::new();
+
+/// 用户容器空闲多少秒后 `docker stop`（默认 15 分钟）。
+pub const DEFAULT_SANDBOX_IDLE_STOP_SECS: u64 = 900;
+
+/// 兜底强制 stop 的门槛（默认 24 小时）。
+///
+/// 三条保留规则（接管页 pin / 有回合在跑 / 终端开着）各自都可能永久命中：
+/// pin 只在前端显式 `active=false` 或桌面 WS 断开时清，WS 从没连上就永久残留；
+/// 终端没有空闲过期，只有显式 close；回合卡死时 `TurnGuard` 一直活着。
+/// 任一条僵死 → 容器永远不停，所以需要一个「无条件」的上限。
+pub const DEFAULT_SANDBOX_FORCE_STOP_SECS: u64 = 86400;
+
+/// 磁盘高压线默认值（已用百分比）：容器层只在这条线以上才删。
+pub const DEFAULT_SANDBOX_DISK_HIGH_WATER_PERCENT: u8 = 90;
+
+/// 连续多少次采样超高压线才触发清理（避免磁盘抖动误删用户容器）。
+pub const DEFAULT_SANDBOX_DISK_HIGH_WATER_SAMPLES: u32 = 3;
+
+/// 磁盘清理目标默认值（已用百分比）：清理一旦触发，删到这条线以下才停手。
+///
+/// 与高压线（90）之间留出 20 个百分点形成**滞回**：只在 89% 停手的话，下一次
+/// 采样又可能 ≥90%，清理会被每轮触发、容器被反复删。
+pub const DEFAULT_SANDBOX_DISK_RECLAIM_TARGET_PERCENT: u8 = 70;
+
+/// `[server]` 段的沙箱生命周期参数：空闲多久 stop、磁盘多高才删。
+///
+/// 三段式生命周期：
+///
+/// 1. 空闲 → `docker stop`（保留容器与容器层，恢复是 `docker start`，秒级）；
+/// 2. 磁盘压力（连续 N 次采样超高压线）→ 按最久未用删**已停止**的容器；
+/// 3. 运行中的容器永远不进删除候选。
+///
+/// 与 [`DesktopTuning`] 同一个来源（只认配置文件，无环境变量），所以放在同一处解析。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxLifecycleTuning {
+    /// 空闲多少秒后 stop。
+    pub idle_stop_secs: u64,
+    /// 兜底强制 stop 的门槛（秒）：空闲到这条线就**无条件** stop，忽略三条保留规则。
+    /// `0` = 关闭这条兜底。
+    pub force_stop_secs: u64,
+    /// 磁盘已用百分比高压线。
+    pub disk_high_water_percent: u8,
+    /// 连续多少次采样超线才动手删。
+    pub disk_high_water_samples: u32,
+    /// 清理目标：删到这条线以下才停手（必须 < 高压线）。
+    pub disk_reclaim_target_percent: u8,
+}
+
+impl Default for SandboxLifecycleTuning {
+    fn default() -> Self {
+        Self {
+            idle_stop_secs: DEFAULT_SANDBOX_IDLE_STOP_SECS,
+            force_stop_secs: DEFAULT_SANDBOX_FORCE_STOP_SECS,
+            disk_high_water_percent: DEFAULT_SANDBOX_DISK_HIGH_WATER_PERCENT,
+            disk_high_water_samples: DEFAULT_SANDBOX_DISK_HIGH_WATER_SAMPLES,
+            disk_reclaim_target_percent: DEFAULT_SANDBOX_DISK_RECLAIM_TARGET_PERCENT,
+        }
+    }
+}
+
+/// 「回收目标配得不比高压线低」进程内只告警一次。
+static RECLAIM_TARGET_WARNED: std::sync::Once = std::sync::Once::new();
+
+impl SandboxLifecycleTuning {
+    /// 从 `[server]` 段取值；非法值（0 / 越界）一律落回默认值。
+    ///
+    /// 回收目标必须**严格低于**高压线：否则「删到目标以下」这个条件永远不成立，
+    /// 每轮清理都会把所有已停止容器删光。配错时回落默认 70 并告警一次；若高压线
+    /// 本身就被配到 ≤70（默认目标也不合格），再夹到「高压线 − 1」，保证条件可满足。
+    fn from_server_section(server: &ServerSection) -> Self {
+        let defaults = Self::default();
+        let disk_high_water_percent = server
+            .sandbox_disk_high_water_percent
+            .filter(|percent| (1..=100).contains(percent))
+            .unwrap_or(defaults.disk_high_water_percent);
+        let configured_target = server
+            .sandbox_disk_reclaim_target_percent
+            .filter(|percent| (1..=100).contains(percent))
+            .unwrap_or(defaults.disk_reclaim_target_percent);
+        let disk_reclaim_target_percent = if configured_target < disk_high_water_percent {
+            configured_target
+        } else {
+            // 高压线自己就被配到 ≤70 时，默认目标也不合格：夹到「高压线 − 1」，
+            // 否则「删到目标以下」永远不成立，每轮清理都会把所有容器删光。
+            let fallback = defaults.disk_reclaim_target_percent;
+            let final_target = if fallback < disk_high_water_percent {
+                fallback
+            } else {
+                disk_high_water_percent.saturating_sub(1).max(1)
+            };
+            RECLAIM_TARGET_WARNED.call_once(|| {
+                log::warn!(
+                    "server.sandbox_disk_reclaim_target_percent={configured_target} 不小于\
+                     sandbox_disk_high_water_percent={disk_high_water_percent}\
+                     （清理会永远删不到目标）；回落 {final_target}"
+                );
+            });
+            final_target
+        };
+        Self {
+            idle_stop_secs: server
+                .sandbox_idle_stop_secs
+                .filter(|secs| *secs > 0)
+                .unwrap_or(defaults.idle_stop_secs),
+            // 0 是**有效值**（关闭兜底），不能像 idle_stop 那样 filter 掉。
+            force_stop_secs: server
+                .sandbox_force_stop_secs
+                .unwrap_or(defaults.force_stop_secs),
+            disk_high_water_percent,
+            disk_high_water_samples: server
+                .sandbox_disk_high_water_samples
+                .filter(|samples| *samples > 0)
+                .unwrap_or(defaults.disk_high_water_samples),
+            disk_reclaim_target_percent,
+        }
+    }
+}
+
+static SANDBOX_LIFECYCLE_TUNING: OnceLock<SandboxLifecycleTuning> = OnceLock::new();
+
+/// 沙箱生命周期参数（空闲 stop / 磁盘高压线）。
+///
+/// 与 [`desktop_tuning`] 同一套惰性读取：进程内只算一次；文件缺失 / 语法错误都
+/// 落回默认值。正常启动时 `runtime_tuning()` 已经读过一次配置文件，这里直接命中缓存。
+pub fn sandbox_lifecycle_tuning() -> SandboxLifecycleTuning {
+    if let Some(tuning) = SANDBOX_LIFECYCLE_TUNING.get() {
+        return *tuning;
+    }
+    if let Ok(Some(path)) = resolve_config_path() {
+        let base_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        // 只要它顺带写进 `SANDBOX_LIFECYCLE_TUNING` 的那份结果。
+        let _ = parse_toml_file(&path, &base_dir);
+    }
+    *SANDBOX_LIFECYCLE_TUNING.get_or_init(SandboxLifecycleTuning::default)
+}
+
+/// 运行时参数（线程池规模 + 请求超时）。
+///
+/// tokio runtime 必须在 `run()` 之前建好，而 `load_server_config()` 是在 runtime
+/// 里跑的，所以这里先自己看一眼配置：**复用 [`parse_toml_file`]**（它本来就要读
+/// 文件并解析 `[server]` 段，顺带把结果写进 [`RUNTIME_TUNING`]），不新增宿主访问点。
+/// 结果进程内只算一次；文件缺失 / 不是 TOML / 语法错误都落回默认值——线程池配置
+/// 不该让进程起不来（真正的语法错误会在 `load_server_config()` 里报出来）。
+pub fn runtime_tuning() -> RuntimeTuning {
+    if let Some(tuning) = RUNTIME_TUNING.get() {
+        return *tuning;
+    }
+    if let Ok(Some(path)) = resolve_config_path() {
+        let base_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        // 返回值（TOML → 环境变量的映射）这里用不上，只需要它顺带写入的 tuning。
+        let _ = parse_toml_file(&path, &base_dir);
+    }
+    *RUNTIME_TUNING.get_or_init(RuntimeTuning::default)
+}
+
+/// 桌面通道参数（WS 保活 / 空闲判死）。
+///
+/// 与 [`runtime_tuning`] 同一套惰性读取：进程内只算一次；文件缺失 / 语法错误都落回
+/// 默认值。正常启动时 `runtime_tuning()` 已经读过一次配置文件，这里直接命中缓存。
+pub fn desktop_tuning() -> DesktopTuning {
+    if let Some(tuning) = DESKTOP_TUNING.get() {
+        return *tuning;
+    }
+    if let Ok(Some(path)) = resolve_config_path() {
+        let base_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        // 只要它顺带写进 `DESKTOP_TUNING` 的那份结果。
+        let _ = parse_toml_file(&path, &base_dir);
+    }
+    *DESKTOP_TUNING.get_or_init(DesktopTuning::default)
+}
+
 /// Load server config from disk and apply unset environment variables.
 /// Returns details when a file was loaded.
 pub fn load_server_config() -> Result<Option<ServerConfigLoadResult>> {
@@ -309,6 +639,12 @@ pub fn load_server_config() -> Result<Option<ServerConfigLoadResult>> {
             if let Ok(parsed) = toml::from_str::<ServerConfigToml>(&text) {
                 let _ = PARSED_AUTH_PROVIDERS.set(parsed.auth.providers.clone());
                 let _ = PARSED_AUTH_RATE_LIMIT.set(parsed.auth.rate_limit.clone());
+                // 线程池 / 超时：runtime 建好前可能已经 peek 过一次（同一份文件，
+                // 值相同）；这里再 set 一次是幂等的兜底。
+                let _ = RUNTIME_TUNING.set(RuntimeTuning::from_server_section(&parsed.server));
+                let _ = DESKTOP_TUNING.set(DesktopTuning::from_server_section(&parsed.server));
+                let _ = SANDBOX_LIFECYCLE_TUNING
+                    .set(SandboxLifecycleTuning::from_server_section(&parsed.server));
                 let _ = PARSED_PLUGINS_SERVER_DIR.set(
                     parsed
                         .plugins
@@ -422,6 +758,13 @@ fn parse_toml_file(path: &Path, base_dir: &Path) -> Result<Vec<(String, String)>
         .with_context(|| format!("read config file {}", path.display()))?;
     let parsed: ServerConfigToml =
         toml::from_str(&text).with_context(|| format!("parse TOML {}", path.display()))?;
+    // 线程池 / 超时不是环境变量，不进下面的 `pairs`：这里顺带记下来，供
+    // `runtime_tuning()` / `desktop_tuning()` 在建 tokio runtime 之前读取
+    // （`load_server_config` 也用它兜底）。
+    let _ = RUNTIME_TUNING.set(RuntimeTuning::from_server_section(&parsed.server));
+    let _ = DESKTOP_TUNING.set(DesktopTuning::from_server_section(&parsed.server));
+    let _ = SANDBOX_LIFECYCLE_TUNING
+        .set(SandboxLifecycleTuning::from_server_section(&parsed.server));
     let mut pairs = Vec::new();
 
     push_mapped(
@@ -1787,6 +2130,208 @@ models = ["ignored-model"]
         );
         assert!(!map.contains_key("POINTER_LLM_ACTIVE_PROVIDER"));
         assert!(!map.values().any(|v| v.contains("sk-should-not-apply")));
+    }
+
+    #[test]
+    fn runtime_tuning_defaults_when_section_absent() {
+        // 只有别的段，没有 [server]：线程池 / 超时全部走默认值。
+        let tuning = tuning_from_toml("[deployment]\nmode = \"standalone\"\n");
+        assert_eq!(tuning, RuntimeTuning::default());
+        assert_eq!(tuning.workers, 16);
+        assert_eq!(tuning.blocking_threads, 64);
+        assert_eq!(tuning.request_timeout_secs, 30);
+    }
+
+    #[test]
+    fn runtime_tuning_reads_explicit_values() {
+        let tuning = tuning_from_toml(
+            r#"
+[server]
+workers = 4
+blocking_threads = 128
+request_timeout_secs = 7
+"#,
+        );
+        assert_eq!(tuning.workers, 4);
+        assert_eq!(tuning.blocking_threads, 128);
+        assert_eq!(tuning.request_timeout_secs, 7);
+    }
+
+    /// 0 会让 tokio 的 Builder panic，配置写错必须回落默认值。
+    #[test]
+    fn runtime_tuning_falls_back_on_zero() {
+        let tuning = tuning_from_toml(
+            r#"
+[server]
+workers = 0
+blocking_threads = 0
+request_timeout_secs = 0
+"#,
+        );
+        assert_eq!(tuning, RuntimeTuning::default());
+    }
+
+    /// 老 `.env` 形态没有这些字段：`parse_toml_file` 直接报错，调用方落回默认值。
+    #[test]
+    fn runtime_tuning_ignores_non_toml_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.env");
+        std::fs::write(&cfg, "POINTER_SERVER_ADDR=0.0.0.0:9999\n").unwrap();
+        assert!(parse_toml_file(&cfg, dir.path()).is_err());
+    }
+
+    fn tuning_from_toml(text: &str) -> RuntimeTuning {
+        let parsed: ServerConfigToml = toml::from_str(text).expect("toml");
+        RuntimeTuning::from_server_section(&parsed.server)
+    }
+
+    fn desktop_tuning_from_toml(text: &str) -> DesktopTuning {
+        let parsed: ServerConfigToml = toml::from_str(text).expect("toml");
+        DesktopTuning::from_server_section(&parsed.server)
+    }
+
+    fn sandbox_lifecycle_from_toml(text: &str) -> SandboxLifecycleTuning {
+        let parsed: ServerConfigToml = toml::from_str(text).expect("toml");
+        SandboxLifecycleTuning::from_server_section(&parsed.server)
+    }
+
+    /// 五个键的默认值：15 分钟 stop / 24 小时兜底强制线 / 90% 高压线 / 连续 3 次 /
+    /// 70% 回收目标。
+    #[test]
+    fn sandbox_lifecycle_defaults_to_15min_90pct_3samples() {
+        let tuning = sandbox_lifecycle_from_toml("[deployment]\nmode = \"standalone\"\n");
+        assert_eq!(tuning, SandboxLifecycleTuning::default());
+        assert_eq!(tuning.idle_stop_secs, 900);
+        assert_eq!(tuning.force_stop_secs, DEFAULT_SANDBOX_FORCE_STOP_SECS);
+        assert_eq!(tuning.force_stop_secs, 86400);
+        assert_eq!(tuning.disk_high_water_percent, 90);
+        assert_eq!(tuning.disk_high_water_samples, 3);
+        assert_eq!(tuning.disk_reclaim_target_percent, 70);
+    }
+
+    /// 兜底强制线：显式值生效；**0 是有效值 = 关闭**（不能像 `idle_stop_secs`
+    /// 那样把 0 当写错回落默认，否则永远关不掉这条兜底）。
+    #[test]
+    fn sandbox_force_stop_secs_zero_disables_instead_of_falling_back() {
+        let explicit = sandbox_lifecycle_from_toml("[server]\nsandbox_force_stop_secs = 3600\n");
+        assert_eq!(explicit.force_stop_secs, 3600);
+
+        let disabled = sandbox_lifecycle_from_toml("[server]\nsandbox_force_stop_secs = 0\n");
+        assert_eq!(disabled.force_stop_secs, 0, "0 = 关闭兜底，不是「0 秒立刻停」");
+
+        let missing = sandbox_lifecycle_from_toml("[server]\nsandbox_idle_stop_secs = 600\n");
+        assert_eq!(
+            missing.force_stop_secs,
+            DEFAULT_SANDBOX_FORCE_STOP_SECS,
+            "缺省回落 24 小时"
+        );
+    }
+
+    #[test]
+    fn sandbox_lifecycle_reads_explicit_values() {
+        let tuning = sandbox_lifecycle_from_toml(
+            r#"
+[server]
+sandbox_idle_stop_secs = 600
+sandbox_disk_high_water_percent = 85
+sandbox_disk_high_water_samples = 5
+sandbox_disk_reclaim_target_percent = 65
+"#,
+        );
+        assert_eq!(tuning.idle_stop_secs, 600);
+        assert_eq!(tuning.disk_high_water_percent, 85);
+        assert_eq!(tuning.disk_high_water_samples, 5);
+        assert_eq!(tuning.disk_reclaim_target_percent, 65);
+    }
+
+    /// 0 秒 stop 等于「立刻停掉所有容器」、0 次采样等于「超了就删」，
+    /// 100 以上的百分比是不可能的——都按写错处理，落回默认值。
+    #[test]
+    fn sandbox_lifecycle_falls_back_on_invalid_values() {
+        let tuning = sandbox_lifecycle_from_toml(
+            r#"
+[server]
+sandbox_idle_stop_secs = 0
+sandbox_disk_high_water_percent = 120
+sandbox_disk_high_water_samples = 0
+sandbox_disk_reclaim_target_percent = 0
+"#,
+        );
+        assert_eq!(tuning, SandboxLifecycleTuning::default());
+    }
+
+    /// 回收目标配成 ≥ 高压线 → 回落默认 70（否则「删到目标以下」永远不成立，
+    /// 每轮清理都会把所有已停止容器删光）。
+    #[test]
+    fn sandbox_lifecycle_reclaim_target_falls_back_when_not_below_high_water() {
+        let equal = sandbox_lifecycle_from_toml(
+            r#"
+[server]
+sandbox_disk_high_water_percent = 90
+sandbox_disk_reclaim_target_percent = 90
+"#,
+        );
+        assert_eq!(equal.disk_reclaim_target_percent, 70);
+
+        let above = sandbox_lifecycle_from_toml(
+            r#"
+[server]
+sandbox_disk_high_water_percent = 90
+sandbox_disk_reclaim_target_percent = 95
+"#,
+        );
+        assert_eq!(above.disk_reclaim_target_percent, 70);
+        assert!(above.disk_reclaim_target_percent < above.disk_high_water_percent);
+    }
+
+    /// 高压线自己配到 ≤70 时，默认目标也不合格 → 夹到「高压线 − 1」，
+    /// 保证「删到目标以下」这个条件可满足。
+    #[test]
+    fn sandbox_lifecycle_reclaim_target_clamped_below_low_high_water() {
+        let tuning = sandbox_lifecycle_from_toml(
+            r#"
+[server]
+sandbox_disk_high_water_percent = 60
+"#,
+        );
+        assert_eq!(tuning.disk_reclaim_target_percent, 59);
+    }
+
+    /// 两个桌面通道键的默认值：20 / 60。
+    #[test]
+    fn desktop_tuning_defaults_to_20_60() {
+        let tuning = desktop_tuning_from_toml("[deployment]\nmode = \"standalone\"\n");
+        assert_eq!(tuning, DesktopTuning::default());
+        assert_eq!(tuning.ws_keepalive_secs, 20);
+        assert_eq!(tuning.ws_idle_close_secs, 60);
+    }
+
+    #[test]
+    fn desktop_tuning_reads_explicit_values() {
+        let tuning = desktop_tuning_from_toml(
+            r#"
+[server]
+desktop_ws_keepalive_secs = 15
+desktop_ws_idle_close_secs = 45
+"#,
+        );
+        assert_eq!(tuning.ws_keepalive_secs, 15);
+        assert_eq!(tuning.ws_idle_close_secs, 45);
+    }
+
+    /// `desktop_ws_keepalive_secs = 0` 是**有效值**（关闭保活），不能回落默认；
+    /// 空闲判死的 0 是写错（0 秒判死 = 连上就断），必须回落默认值。
+    #[test]
+    fn desktop_tuning_zero_disables_keepalive_only() {
+        let tuning = desktop_tuning_from_toml(
+            r#"
+[server]
+desktop_ws_keepalive_secs = 0
+desktop_ws_idle_close_secs = 0
+"#,
+        );
+        assert_eq!(tuning.ws_keepalive_secs, 0, "0 = 关闭保活，是有效配置");
+        assert_eq!(tuning.ws_idle_close_secs, 60, "0 判死无意义，回落默认");
     }
 }
 

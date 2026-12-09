@@ -429,7 +429,13 @@ export function frozenFileChangesFromStarts(
 
 /** Map persisted turn-baseline change index rows into footer summary rows. */
 export function fileSummariesFromTurnChangeEntries(
-  entries: ReadonlyArray<{ path: string; kind: string; adds: number; dels: number }>
+  entries: ReadonlyArray<{
+    path: string
+    relPath?: string
+    kind: string
+    adds: number
+    dels: number
+  }>
 ): FileChangeSummary[] {
   const files: FileChangeSummary[] = []
   for (const entry of entries) {
@@ -437,6 +443,7 @@ export function fileSummariesFromTurnChangeEntries(
     if (!path) continue
     files.push({
       path,
+      relPath: entry.relPath?.trim() || undefined,
       fileName: pathBasename(path),
       kind: entry.kind === 'write' ? 'write' : 'edit',
       adds: Number.isFinite(entry.adds) ? Math.max(0, entry.adds) : 0,

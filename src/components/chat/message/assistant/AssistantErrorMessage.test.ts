@@ -123,6 +123,25 @@ describe('AssistantErrorMessage 重试', () => {
     expect(retryButton(host)).toBeNull()
   })
 
+  it('重试按钮位于标题行（右上角），不与错误正文同处一个行容器', async () => {
+    hoisted.store.current = {
+      id: 'c1',
+      messages: [userMessage('u1', '原文', [zip]), errorMessage('a1')]
+    }
+    const host = mountError(errorMessage('a1'))
+    await flush()
+
+    const button = retryButton(host)!
+    expect(button).not.toBeNull()
+    const headerRow = button.parentElement as HTMLElement
+    // 与「助手消息异常」标题同一行
+    expect(headerRow.textContent).toContain('助手消息异常')
+    // 正文不在按钮所在行，长文本不会压到按钮下面
+    expect(headerRow.textContent).not.toContain('容器创建超时')
+    // 靠右对齐（ml-auto），窄屏换行后仍贴右
+    expect(button.className).toContain('ml-auto')
+  })
+
   it('回合进行中按钮禁用，点击不触发重跑', async () => {
     hoisted.store.current = {
       id: 'c1',

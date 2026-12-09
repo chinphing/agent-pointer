@@ -457,14 +457,27 @@ fn main() -> std::process::ExitCode {
 
 /// Explicit multi-thread runtime so worker stacks match multimodal LLM needs
 /// (see [`pointer_core::logging::ASYNC_WORKER_STACK_BYTES`]).
+///
+/// 线程池规模与请求超时来自 `pointer-server.toml` 的 `[server]` 段
+/// （`workers` / `blocking_threads` / `request_timeout_secs`，缺省 16 / 64 / 30）。
+/// 默认 worker 数**不随 CPU 核数变化**：核数默认值在 2 核机器上只有 2 个 worker，
+/// 被同步阻塞代码占死之后连 `/api/health` 都要排队几十秒。
 fn run_with_runtime() -> anyhow::Result<()> {
     let stack = pointer_core::logging::async_worker_stack_bytes();
-    eprintln!("pointer-server: tokio worker stack_size={stack}");
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_stack_size(stack)
-        .build()
-        .map_err(|e| anyhow::anyhow!("tokio runtime build failed: {e}"))?;
+    let tuning = pointer_core::server_config::runtime_tuning();
+    eprintln!(
+        "pointer-server: tokio worker stack_size={stack} workers={} blocking_threads={} request_timeout={}s",
+        tuning.workers, tuning.blocking_threads, tuning.request_timeout_secs
+    );
+    let rt = pointer_contract::runtime::build_multi_thread(
+        pointer_contract::runtime::RuntimeTuning {
+            workers: tuning.workers,
+            blocking_threads: tuning.blocking_threads,
+        },
+        "pointer-worker",
+        Some(stack),
+    )
+    .map_err(|e| anyhow::anyhow!("tokio runtime build failed: {e}"))?;
     rt.block_on(run())
 }
 
@@ -753,6 +766,10 @@ async fn run() -> anyhow::Result<()> {
     }
     core.start_background_tasks();
     let web_sessions = Arc::new(WebSessionStore::default());
+    // 平台访问令牌续期：浏览器会话开着一小时不动，access token 到期后每个请求都会先撞 401。
+    // 后台每 60s 续一次即将过期的会话；本地档位 / 未登录 / local 会话都不触发。
+    web_session::spawn_session_keeper(web_sessions.clone());
+    log::info!("server: web session keeper enabled (every 60s)");
     match resolve_server_public_url() {
         Some(url) => log::info!("platform_auth: server public url = {url}"),
         None => {
@@ -866,7 +883,12 @@ async fn run() -> anyhow::Result<()> {
         log::info!("server: cron scheduler disabled by POINTER_SCHEDULER_ENABLED");
     }
 
-    // 空闲清扫：docker 后端下每 5 分钟收一次「没回合、没终端、超 60 分钟」的用户容器。
+    // 空闲清扫：docker 后端下每 5 分钟跑一次。
+    // 阶段一「先停」：没回合、没终端、空闲超 `sandbox_idle_stop_secs`（默认 15 分钟）
+    // 的用户容器 `docker stop`——容器与容器层都留着，用户回来时 `docker start` 秒级恢复。
+    // 阶段二「磁盘压力才删」：磁盘连续 N 次采样超高压线，才按最久未用删**已停止**的容器，
+    // 且删到回收目标（`sandbox_disk_reclaim_target_percent`，默认 70%）以下才停手。
+    // 每轮固定打一行 `sandbox sweep: ...` 汇总（无动作 / 读不到磁盘也照打）。
     // 用户再也不回来时，访问时的懒淘汰永远不会触发——必须有后台兜底。
     // 不挂 cron scheduler：那个可以被 `POINTER_SCHEDULER_ENABLED` 关掉，容器回收不能跟着关。
     if provider_config.uses_docker_backend() {
@@ -898,19 +920,11 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/workspace/directory", get(list_workspace_directory))
         .route("/api/workspace/search", get(search_workspace_entries))
         .route("/api/workspace/file", get(read_workspace_file))
-        .route(
-            "/api/workspace/file-media",
-            get(stream_workspace_file_media),
-        )
         .route("/api/workspace/path", delete(delete_workspace_path))
         // 容器桌面：端点查询 + 同源 WebSocket 代理（容器端口只在服务端出现）。
         .route(
             "/api/sandbox/desktop",
             get(sandbox_desktop::get_sandbox_desktop),
-        )
-        .route(
-            "/api/sandbox/desktop/ws",
-            get(sandbox_desktop::sandbox_desktop_ws),
         )
         .route(
             "/api/sandbox/desktop/active",
@@ -1069,12 +1083,6 @@ async fn run() -> anyhow::Result<()> {
             "/api/conversations/:conversation_id/messages/append",
             post(append_conversation_messages),
         )
-        .route("/api/chat/media-preview", get(preview_chat_media))
-        .route("/api/chat/media-download", get(download_chat_media))
-        .route("/api/chat/media-stream", get(stream_chat_media))
-        .route("/api/chat/media-ref-preview", get(preview_media_ref))
-        .route("/api/chat/media-ref-download", get(download_media_ref))
-        .route("/api/media/public-download", get(public_media_download))
         .route(
             "/api/chat/save-attachment",
             post(save_chat_attachment).layer(DefaultBodyLimit::max(
@@ -1108,7 +1116,6 @@ async fn run() -> anyhow::Result<()> {
             "/api/chat/:conversation_id/abort-terminal",
             post(abort_terminal_command),
         )
-        .route("/api/chat/:conversation_id/stream", get(chat_stream))
         // Phase 4: unified callable / event-triggered HTTP surface.
         // `POST /api/runs` accepts a TriggerRequest and returns a RunHandle;
         // `GET /api/runs/:id/events` streams AgentEvents (SSE); cancel via
@@ -1116,7 +1123,6 @@ async fn run() -> anyhow::Result<()> {
         // `POST /api/webhooks/:src` (Bearer auth).
         .route("/api/runs", post(create_run))
         .route("/api/runs/:run_id", get(get_run))
-        .route("/api/runs/:run_id/events", get(run_events))
         .route("/api/runs/:run_id/cancel", post(cancel_run))
         .route("/api/dispatcher/queue", get(get_dispatcher_queue_snapshot))
         .route(
@@ -1198,6 +1204,39 @@ async fn run() -> anyhow::Result<()> {
             get(list_channel_pairing_pending),
         );
 
+    // 请求超时：普通接口 30s（`[server] request_timeout_secs`）。
+    //
+    // 只包住**已经注册**的路由——`Router::layer` 不会作用于之后才 `route()` 的路径。
+    // 下面这批长连接 / 流式端点因此天然豁免：SSE、WebSocket 与文件下载一旦被
+    // 掐断就是行为变化（前端会看到「回合中途断开」），所以它们必须留在超时层外面。
+    let request_timeout = pointer_core::server_config::runtime_tuning().request_timeout_secs;
+    let app = app.layer(tower_http::timeout::TimeoutLayer::with_status_code(
+        StatusCode::REQUEST_TIMEOUT,
+        std::time::Duration::from_secs(request_timeout),
+    ));
+
+    let app = app
+        // 容器桌面：同源 WebSocket 代理（长连接）。
+        .route(
+            "/api/sandbox/desktop/ws",
+            get(sandbox_desktop::sandbox_desktop_ws),
+        )
+        // 工作区文件流式读取（大文件 / 远端后端）。
+        .route(
+            "/api/workspace/file-media",
+            get(stream_workspace_file_media),
+        )
+        // 会话媒体：预览 / 下载 / 流式（走 Range 与远端后端，耗时不受控）。
+        .route("/api/chat/media-preview", get(preview_chat_media))
+        .route("/api/chat/media-download", get(download_chat_media))
+        .route("/api/chat/media-stream", get(stream_chat_media))
+        .route("/api/chat/media-ref-preview", get(preview_media_ref))
+        .route("/api/chat/media-ref-download", get(download_media_ref))
+        .route("/api/media/public-download", get(public_media_download))
+        // 回合事件流（SSE）与 chat 事件流（SSE）。
+        .route("/api/chat/:conversation_id/stream", get(chat_stream))
+        .route("/api/runs/:run_id/events", get(run_events));
+
     let compression = CompressionLayer::new().compress_when(
         SizeAbove::new(1024)
             .and(NotForContentType::GRPC)
@@ -1257,10 +1296,14 @@ async fn run() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     // Peer addresses are needed for login rate limiting (`trusted_proxies`
     // decides whether `X-Forwarded-For` is read at all).
+    //
+    // `tcp_nodelay(true)`：响应头 + 首块正文立刻发出。默认（Nagle 开）会把小包
+    // 攒到 ACK 回来才发，健康检查 / 小 JSON 接口在这种往返里白等一个 RTT。
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .tcp_nodelay(true)
     .await?;
     Ok(())
 }
@@ -1270,11 +1313,19 @@ async fn get_settings(
 ) -> Result<Json<WebEffectiveSettingsView>, ApiError> {
     require_platform_access(&state)?;
     // 运行时设置按用户隔离，读取要带会话用户上下文（否则拿到的是全局默认值）。
-    let _user_guard =
-        pointer_core::session_user_env::SessionUserIdGuard::enter(platform_session_user_id(&state));
-    Ok(Json(WebEffectiveSettingsView(
-        state.core.effective_settings_view(),
-    )))
+    //
+    // 这里同时是**同步文件 IO**（读 settings.json + 迁移 + 清理）。登录后第一屏会
+    // 并发打这个接口，占住 async worker 就会让 `/api/health` 一起排队——所以进阻塞池。
+    let user_id = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let view = tokio::task::spawn_blocking(move || {
+        // 会话身份是线程槽，`spawn_blocking` 不继承，必须在闭包里重入。
+        let _user_guard = pointer_core::session_user_env::SessionUserIdGuard::enter(user_id);
+        core.effective_settings_view()
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("settings task failed: {e}")))?;
+    Ok(Json(WebEffectiveSettingsView(view)))
 }
 
 async fn update_user_settings(
@@ -1283,14 +1334,18 @@ async fn update_user_settings(
 ) -> Result<Json<WebEffectiveSettingsView>, ApiError> {
     require_platform_access(&state)?;
     // 写入时也要带会话用户：运行时设置会按用户落到 user-settings/<uid>.json。
-    let _user_guard =
-        pointer_core::session_user_env::SessionUserIdGuard::enter(platform_session_user_id(&state));
+    let user_id = platform_session_user_id(&state);
+    let core = state.core.clone();
     // 传原始 JSON 而不是反序列化后的 `UserSettings`：管理员只发部分字段时，
     // 后端要按「键是否存在」决定共享层字段是保留还是清空。
-    let view = state
-        .core
-        .update_user_settings_from_json(&payload)
-        .map_err(ApiError)?;
+    // 写盘 + 迁移是同步 IO，进阻塞池。
+    let view = tokio::task::spawn_blocking(move || {
+        let _user_guard = pointer_core::session_user_env::SessionUserIdGuard::enter(user_id);
+        core.update_user_settings_from_json(&payload)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("settings task failed: {e}")))?
+    .map_err(ApiError)?;
     Ok(Json(WebEffectiveSettingsView(view)))
 }
 
@@ -1308,13 +1363,17 @@ async fn update_debug_session_settings(
     Json(settings): Json<DebugSessionSettings>,
 ) -> Result<Json<DebugSessionSettings>, ApiError> {
     require_platform_access(&state)?;
-    let view = state
-        .core
-        .update_debug_session_settings(settings)
-        .map_err(|error| {
-            log::warn!("debug_session_settings: web update failed: {error:#}");
-            ApiError(error)
-        })?;
+    let core = state.core.clone();
+    // 调试设置同样落到用户设置文件（同步写盘），进阻塞池。
+    let view = tokio::task::spawn_blocking(move || {
+        core.update_debug_session_settings(settings)
+            .map_err(|error| {
+                log::warn!("debug_session_settings: web update failed: {error:#}");
+                ApiError(error)
+            })
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("settings task failed: {e}")))??;
     let mut response = DebugSessionSettings::from(&view.merged);
     pointer_core::models::redact_debug_session_settings_for_web(&mut response);
     Ok(Json(response))
@@ -1347,14 +1406,23 @@ async fn test_connection(State(state): State<ServerState>) -> Result<Json<u128>,
 
 async fn list_skills(State(state): State<ServerState>) -> Result<Json<Vec<SkillDef>>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(state.core.skills_for_ui(false)?))
+    // 技能装配要扫盘（内置 + 用户 + 插件目录），同步 IO，进阻塞池。
+    let core = state.core.clone();
+    let skills = tokio::task::spawn_blocking(move || core.skills_for_ui(false))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
+    Ok(Json(skills))
 }
 
 async fn reload_skill_meta(
     State(state): State<ServerState>,
 ) -> Result<Json<Vec<SkillDef>>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(state.core.skills_for_ui(true)?))
+    let core = state.core.clone();
+    let skills = tokio::task::spawn_blocking(move || core.skills_for_ui(true))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
+    Ok(Json(skills))
 }
 
 /// 企业目录里「有、但本地还没下载」的平台技能（设置页「可启用」区）。
@@ -1365,7 +1433,12 @@ async fn list_available_skills(
     State(state): State<ServerState>,
 ) -> Result<Json<Vec<AvailableOrgSkill>>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(state.core.available_org_skills_for_ui()?))
+    let core = state.core.clone();
+    // 远端目录 + 本地落盘对比，可能走网络，进阻塞池。
+    let skills = tokio::task::spawn_blocking(move || core.available_org_skills_for_ui())
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
+    Ok(Json(skills))
 }
 
 async fn import_skill_zip(
@@ -1419,19 +1492,25 @@ async fn dismiss_external_skills_prompt(
 
 async fn list_plugins(State(state): State<ServerState>) -> Result<Json<Vec<PluginView>>, ApiError> {
     require_platform_access(&state)?;
-    // 服务端作用域插件只给管理员看（只读）：普通用户的插件列表里不出现。
-    let is_admin = state.core.is_admin_session();
-    let mut records = state.core.plugin_list();
-    if is_admin {
-        if let Err(err) = state.core.plugins.ensure_server_scanned() {
-            log::warn!("plugins: server scope scan failed: {err:#}");
+    // 插件列表要扫盘（用户目录 + 服务端作用域），同步 IO，进阻塞池。
+    let core = state.core.clone();
+    let views = tokio::task::spawn_blocking(move || {
+        // 服务端作用域插件只给管理员看（只读）：普通用户的插件列表里不出现。
+        let is_admin = core.is_admin_session();
+        let mut records = core.plugin_list();
+        if is_admin {
+            if let Err(err) = core.plugins.ensure_server_scanned() {
+                log::warn!("plugins: server scope scan failed: {err:#}");
+            }
+            records.extend(core.plugins.list_server());
         }
-        records.extend(state.core.plugins.list_server());
-    }
-    let views = records
-        .iter()
-        .map(|r| state.core.plugin_view(&r.id, r))
-        .collect();
+        records
+            .iter()
+            .map(|r| core.plugin_view(&r.id, r))
+            .collect::<Vec<PluginView>>()
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("plugins task failed: {e}")))?;
     Ok(Json(views))
 }
 
@@ -3029,7 +3108,11 @@ async fn load_conversations(
     State(state): State<ServerState>,
 ) -> Result<Json<Vec<Conversation>>, ApiError> {
     require_platform_access(&state)?;
-    let conversations = storage::load_conversations()?;
+    // 会话读写是 sqlite（同步），进阻塞池：首屏会并发拉列表，别占 async worker。
+    let conversations = tokio::task::spawn_blocking(storage::load_conversations)
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("conversations task failed: {e}")))?
+        .map_err(ApiError)?;
     let messages: usize = conversations.iter().map(|c| c.messages.len()).sum();
     log::info!(
         "server: load_conversations conversations={} messages={messages}",
@@ -3057,7 +3140,13 @@ async fn load_conversation_meta_handler(
     require_platform_access(&state)?;
     require_conversation_access(&state, &conversation_id)?;
     let scope = platform_list_scope(&state);
-    let meta = storage::load_conversation_meta(&scope, &conversation_id)?;
+    let id_for_task = conversation_id.clone();
+    let meta = tokio::task::spawn_blocking(move || {
+        storage::load_conversation_meta(&scope, &id_for_task)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("conversation meta task failed: {e}")))?
+    .map_err(ApiError)?;
     log::info!(
         "server: load_conversation_meta id={} found={}",
         conversation_id,
@@ -3089,7 +3178,12 @@ async fn load_conversation_metas(
         None => "none".to_string(),
     };
     let scope = platform_list_scope(&state);
-    let metas = storage::load_conversation_metas(&scope, cursor, limit)?;
+    let metas = tokio::task::spawn_blocking(move || {
+        storage::load_conversation_metas(&scope, cursor, limit)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("conversation metas task failed: {e}")))?
+    .map_err(ApiError)?;
     log::info!(
         "server: load_conversation_metas cursor={} limit={} returned {} rows",
         cursor_dbg,
@@ -3111,7 +3205,11 @@ async fn load_sidebar_projects(
 ) -> Result<Json<Vec<pointer_core::models::Project>>, ApiError> {
     require_platform_access(&state)?;
     let scope = platform_list_scope(&state);
-    Ok(Json(storage::load_sidebar_projects(&scope)?))
+    let projects = tokio::task::spawn_blocking(move || storage::load_sidebar_projects(&scope))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("projects task failed: {e}")))?
+        .map_err(ApiError)?;
+    Ok(Json(projects))
 }
 
 async fn load_projects(
@@ -3132,11 +3230,12 @@ async fn load_projects(
             )))
         }
     };
-    Ok(Json(storage::load_projects(
-        &scope,
-        cursor,
-        q.limit.unwrap_or(20),
-    )?))
+    let limit = q.limit.unwrap_or(20);
+    let page = tokio::task::spawn_blocking(move || storage::load_projects(&scope, cursor, limit))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("projects task failed: {e}")))?
+        .map_err(ApiError)?;
+    Ok(Json(page))
 }
 
 #[derive(Deserialize)]
@@ -3227,9 +3326,14 @@ async fn workspace_policy(
 ) -> Result<Json<pointer_core::workspace_resolve::WorkspacePolicy>, ApiError> {
     require_platform_access(&state)?;
     let uid = platform_session_user_id(&state);
-    Ok(Json(
-        pointer_core::workspace_service::policy_for_user(&uid).map_err(ApiError::from)?,
-    ))
+    // 工作区策略要读用户设置（同步文件 IO），进阻塞池。
+    let policy = tokio::task::spawn_blocking(move || {
+        pointer_core::workspace_service::policy_for_user(&uid)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("workspace policy task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    Ok(Json(policy))
 }
 
 async fn workspace_list_dirs(
@@ -3347,11 +3451,13 @@ async fn create_project(
         env,
     )
     .map_err(ApiError::from)?;
-    Ok(Json(storage::create_project(
-        &input.name,
-        &selected.path,
-        &uid,
-    )?))
+    let project = tokio::task::spawn_blocking(move || {
+        storage::create_project(&input.name, &selected.path, &uid)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("project task failed: {e}")))?
+    .map_err(ApiError)?;
+    Ok(Json(project))
 }
 
 async fn load_project(
@@ -3360,7 +3466,11 @@ async fn load_project(
 ) -> Result<Json<Option<pointer_core::models::Project>>, ApiError> {
     require_platform_access(&state)?;
     let scope = platform_list_scope(&state);
-    Ok(Json(storage::load_project(&project_id, &scope)?))
+    let project = tokio::task::spawn_blocking(move || storage::load_project(&project_id, &scope))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("project task failed: {e}")))?
+        .map_err(ApiError)?;
+    Ok(Json(project))
 }
 
 #[derive(Deserialize)]
@@ -3393,14 +3503,20 @@ async fn update_project(
         }
         None => None,
     };
-    Ok(Json(storage::update_project(
-        &project_id,
-        &uid,
-        input.name.as_deref(),
-        workspace_root.as_deref(),
-        input.is_pinned,
-        input.is_archived,
-    )?))
+    let project = tokio::task::spawn_blocking(move || {
+        storage::update_project(
+            &project_id,
+            &uid,
+            input.name.as_deref(),
+            workspace_root.as_deref(),
+            input.is_pinned,
+            input.is_archived,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("project task failed: {e}")))?
+    .map_err(ApiError)?;
+    Ok(Json(project))
 }
 
 async fn delete_project(
@@ -3409,7 +3525,10 @@ async fn delete_project(
 ) -> Result<StatusCode, ApiError> {
     require_platform_access(&state)?;
     let uid = platform_session_user_id(&state);
-    storage::delete_project(&project_id, &uid)?;
+    tokio::task::spawn_blocking(move || storage::delete_project(&project_id, &uid))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("project task failed: {e}")))?
+        .map_err(ApiError)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3429,12 +3548,14 @@ async fn load_project_conversation_metas(
             )))
         }
     };
-    Ok(Json(storage::load_project_conversation_metas(
-        &project_id,
-        &scope,
-        cursor,
-        q.limit.unwrap_or(20),
-    )?))
+    let limit = q.limit.unwrap_or(20);
+    let metas = tokio::task::spawn_blocking(move || {
+        storage::load_project_conversation_metas(&project_id, &scope, cursor, limit)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("project conversations task failed: {e}")))?
+    .map_err(ApiError)?;
+    Ok(Json(metas))
 }
 
 #[derive(serde::Deserialize)]
@@ -3451,7 +3572,13 @@ async fn search_conversations_handler(
     require_platform_access(&state)?;
     let limit = q.limit.unwrap_or(50);
     let scope = platform_list_scope(&state);
-    let hits = storage::search_conversations(&scope, &q.q, limit)?;
+    let query = q.q.clone();
+    let hits = tokio::task::spawn_blocking(move || {
+        storage::search_conversations(&scope, &query, limit)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("conversation search task failed: {e}")))?
+    .map_err(ApiError)?;
     log::info!(
         "server: search_conversations q={:?} limit={} returned {} rows",
         q.q.trim(),
@@ -3474,7 +3601,13 @@ async fn list_conversation_search_matches_handler(
     require_platform_access(&state)?;
     require_conversation_access(&state, &conversation_id)?;
     let scope = platform_list_scope(&state);
-    let matches = storage::list_conversation_search_matches(&scope, &conversation_id, &q.q)?;
+    let query = q.q.clone();
+    let matches = tokio::task::spawn_blocking(move || {
+        storage::list_conversation_search_matches(&scope, &conversation_id, &query)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("conversation search task failed: {e}")))?
+    .map_err(ApiError)?;
     Ok(Json(matches))
 }
 
@@ -3486,7 +3619,13 @@ async fn list_conversation_outline_handler(
     require_conversation_access(&state, &conversation_id)?;
     let outline_t = std::time::Instant::now();
     let scope = platform_list_scope(&state);
-    let items = storage::list_conversation_outline(&scope, &conversation_id)?;
+    let cid_for_task = conversation_id.clone();
+    let items = tokio::task::spawn_blocking(move || {
+        storage::list_conversation_outline(&scope, &cid_for_task)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("conversation outline task failed: {e}")))?
+    .map_err(ApiError)?;
     log::info!(
         "server: list_conversation_outline conversation_id={} returned {} rows",
         conversation_id,
@@ -3514,7 +3653,14 @@ async fn set_message_milestone_handler(
     require_platform_access(&state)?;
     require_conversation_access(&state, &conversation_id)?;
     let scope = platform_list_scope(&state);
-    storage::set_message_milestone(&scope, &conversation_id, &message_id, body.milestone)?;
+    let milestone = body.milestone;
+    let (cid_for_task, mid_for_task) = (conversation_id.clone(), message_id.clone());
+    tokio::task::spawn_blocking(move || {
+        storage::set_message_milestone(&scope, &cid_for_task, &mid_for_task, milestone)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("conversation milestone task failed: {e}")))?
+    .map_err(ApiError)?;
     log::info!(
         "server: set_message_milestone conversation_id={conversation_id} message_id={message_id} milestone={}",
         body.milestone
@@ -3561,7 +3707,14 @@ async fn load_conversation_message_handler(
         );
         return Ok(Json(None));
     }
-    let message = storage::load_conversation_message(&conversation_id, &message_id)?;
+    let id_for_task = conversation_id.clone();
+    let msg_for_task = message_id.clone();
+    let message = tokio::task::spawn_blocking(move || {
+        storage::load_conversation_message(&id_for_task, &msg_for_task)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("conversation message task failed: {e}")))?
+    .map_err(ApiError)?;
     if message.is_none() {
         log::warn!(
             "server: load_conversation_message missing conversation_id={conversation_id} message_id={message_id}"
@@ -3589,7 +3742,14 @@ async fn load_conversation_messages_handler(
             around_message_id: q.around_message_id,
             include_scoped_sub_messages: q.include_scoped_sub_messages.unwrap_or(false),
         };
-        let page = storage::load_conversation_messages_page(&conversation_id, &opts)?;
+        // 消息分页是 sqlite 同步读，进阻塞池。
+        let id_for_task = conversation_id.clone();
+        let page = tokio::task::spawn_blocking(move || {
+            storage::load_conversation_messages_page(&id_for_task, &opts)
+        })
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("conversation messages task failed: {e}")))?
+        .map_err(ApiError)?;
         log::info!(
             "server: load_conversation_messages_page conversation_id={} returned {} rows total={}",
             conversation_id,
@@ -3598,7 +3758,13 @@ async fn load_conversation_messages_handler(
         );
         return Ok(Json(page).into_response());
     }
-    let messages = storage::load_conversation_messages(&conversation_id)?;
+    let id_for_task = conversation_id.clone();
+    let messages = tokio::task::spawn_blocking(move || {
+        storage::load_conversation_messages(&id_for_task)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("conversation messages task failed: {e}")))?
+    .map_err(ApiError)?;
     log::info!(
         "server: load_conversation_messages conversation_id={} returned {} rows",
         conversation_id,
@@ -3628,13 +3794,22 @@ async fn load_scoped_sub_messages_handler(
         .agent_instance_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let messages = storage::load_scoped_sub_messages_for_trace(
-        &conversation_id,
-        q.anchor_message_id.trim(),
-        q.trace_id.trim(),
-        instance,
-    )?;
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let anchor = q.anchor_message_id.trim().to_string();
+    let trace = q.trace_id.trim().to_string();
+    let id_for_task = conversation_id.clone();
+    let messages = tokio::task::spawn_blocking(move || {
+        storage::load_scoped_sub_messages_for_trace(
+            &id_for_task,
+            &anchor,
+            &trace,
+            instance.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("conversation messages task failed: {e}")))?
+    .map_err(ApiError)?;
     Ok(Json(messages).into_response())
 }
 
@@ -3648,7 +3823,12 @@ async fn save_conversation_meta(
         require_conversation_access(&state, &meta.id)?;
     }
     let platform_user_id = state.core.active_platform_auth().platform_user_id();
-    storage::save_conversation_meta_with_platform_user(&metas, platform_user_id.as_deref())?;
+    tokio::task::spawn_blocking(move || {
+        storage::save_conversation_meta_with_platform_user(&metas, platform_user_id.as_deref())
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("conversation meta task failed: {e}")))?
+    .map_err(ApiError)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3658,7 +3838,11 @@ async fn delete_conversation_handler(
 ) -> Result<StatusCode, ApiError> {
     require_platform_access(&state)?;
     require_conversation_access(&state, &conversation_id)?;
-    storage::delete_conversation(&conversation_id)?;
+    let id_for_task = conversation_id.clone();
+    tokio::task::spawn_blocking(move || storage::delete_conversation(&id_for_task))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("conversation delete task failed: {e}")))?
+        .map_err(ApiError)?;
     log::info!("server: deleted conversation id={conversation_id}");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3670,7 +3854,13 @@ async fn append_conversation_messages(
 ) -> Result<Json<Vec<pointer_core::conversation_store::AppendedMessageRow>>, ApiError> {
     require_platform_access(&state)?;
     require_conversation_access(&state, &conversation_id)?;
-    let appended = storage::append_conversation_messages(&conversation_id, &messages)?;
+    let id_for_task = conversation_id.clone();
+    let appended = tokio::task::spawn_blocking(move || {
+        storage::append_conversation_messages(&id_for_task, &messages)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("conversation append task failed: {e}")))?
+    .map_err(ApiError)?;
     Ok(Json(appended))
 }
 
@@ -5960,6 +6150,142 @@ mod cors_layer_tests {
             cors_layer_from_mode(&CorsMode::Allowlist(vec!["http://localhost:1420\n".into()]))
                 .unwrap_err();
         assert!(err.to_string().contains("invalid origin"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod runtime_isolation_tests {
+    //! 线上故障的回归测试：**同步阻塞代码不能占死 async worker**。
+    //!
+    //! `pointer-server-01` 的现场是 `TCP connect = 45ms`、`TTFB = 38s`：
+    //! 连接瞬间建立，但进程不接活——worker 全被同步 IO 占住了，连
+    //! `GET /api/health`（`get(|| async { "ok" })`）都要排队 20 多秒。
+    //! 这里把两条前提钉住：阻塞池满了不影响 async 路由；超时层不包流式路由。
+
+    use std::time::{Duration, Instant};
+
+    /// 阻塞线程池被占满时，`/api/health` 必须仍然秒回。
+    #[test]
+    fn health_responds_while_blocking_pool_is_saturated() {
+        let rt = pointer_contract::runtime::build_multi_thread(
+            pointer_contract::runtime::RuntimeTuning {
+                workers: 4,
+                blocking_threads: 2,
+            },
+            "pointer-health-test",
+            None,
+        )
+        .expect("runtime");
+
+        rt.block_on(async {
+            // 压满阻塞池：2 个线程各跑一个 1.5s 的任务，另外 2 个在队列里排着。
+            let mut hogs = Vec::new();
+            for _ in 0..4 {
+                hogs.push(tokio::task::spawn_blocking(|| {
+                    std::thread::sleep(Duration::from_millis(1500))
+                }));
+            }
+            // 让 spawn_blocking 真正占住线程。
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let app = axum::Router::new().route(
+                "/api/health",
+                axum::routing::get(|| async { "ok" }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("local_addr");
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).tcp_nodelay(true).await;
+            });
+
+            let started = Instant::now();
+            let response = http_get(addr, "/api/health").await;
+            let elapsed = started.elapsed();
+
+            server.abort();
+            for hog in hogs {
+                let _ = hog.await;
+            }
+
+            assert!(
+                response.starts_with("HTTP/1.1 200"),
+                "unexpected response: {response}"
+            );
+            assert!(response.contains("ok"), "body: {response}");
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "health 被阻塞池拖慢了 {elapsed:?}（应为毫秒级）"
+            );
+        });
+    }
+
+    /// SSE / WebSocket 的豁免全靠 axum 的这条语义：`Router::layer` 只包住
+    /// **已注册**的路由。生产装配里流式路由就是注册在 `TimeoutLayer` 之后的。
+    #[test]
+    fn routes_registered_after_timeout_layer_are_exempt() {
+        let rt = pointer_contract::runtime::build_multi_thread(
+            pointer_contract::runtime::RuntimeTuning::default(),
+            "pointer-timeout-test",
+            None,
+        )
+        .expect("runtime");
+
+        rt.block_on(async {
+            let app = axum::Router::new()
+                .route(
+                    "/api/slow",
+                    axum::routing::get(|| async {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        "slow"
+                    }),
+                )
+                .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+                    axum::http::StatusCode::REQUEST_TIMEOUT,
+                    Duration::from_millis(10),
+                ))
+                // 流式端点：注册在超时层之后 → 不受超时限制。
+                .route(
+                    "/api/stream",
+                    axum::routing::get(|| async {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        "stream"
+                    }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("local_addr");
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).tcp_nodelay(true).await;
+            });
+
+            let slow = http_get(addr, "/api/slow").await;
+            let stream = http_get(addr, "/api/stream").await;
+            server.abort();
+
+            assert!(
+                slow.starts_with("HTTP/1.1 408"),
+                "普通路由应被超时层掐断: {slow}"
+            );
+            assert!(
+                stream.starts_with("HTTP/1.1 200"),
+                "流式路由必须豁免超时: {stream}"
+            );
+        });
+    }
+
+    /// 最小 HTTP/1.1 客户端：发一个 GET，读到 EOF 或超时为止。
+    async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf)).await;
+        String::from_utf8_lossy(&buf).to_string()
     }
 }
 

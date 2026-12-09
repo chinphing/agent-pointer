@@ -4,9 +4,9 @@
 
 use anyhow::{anyhow, Result};
 use sqlx::any::AnyRow;
-use sqlx::{Any, Row};
+use sqlx::{Any, AnyConnection, Row};
 
-use crate::db::{now_ts, random_id, AdminStore};
+use crate::db::{now_ts, random_id, rewrite_placeholders, AdminStore, Backend};
 use crate::password;
 
 pub const STATUS_ACTIVE: &str = "active";
@@ -129,11 +129,26 @@ pub async fn find_by_username(
 }
 
 pub async fn get(store: &AdminStore, user_id: &str) -> Result<Option<User>> {
-    let sql = store.sql(&format!("SELECT {COLS} FROM users WHERE id = ?"));
-    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
-        .bind(user_id)
-        .fetch_optional(store.pool())
-        .await?;
+    let backend = store.backend();
+    let user_id = user_id.to_string();
+    store
+        .with_conn(move |conn| Box::pin(async move { get_conn(backend, conn, &user_id).await }))
+        .await
+}
+
+/// [`get`] 的显式连接版本：鉴权链上复用同一条连接。
+pub async fn get_conn(
+    backend: Backend,
+    conn: &mut AnyConnection,
+    user_id: &str,
+) -> Result<Option<User>> {
+    let sql = rewrite_placeholders(&format!("SELECT {COLS} FROM users WHERE id = ?"), backend);
+    let row = crate::trace::timed_sql(
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(user_id)
+            .fetch_optional(&mut *conn),
+    )
+    .await?;
     match row {
         Some(row) => Ok(Some(map_user(&row)?)),
         None => Ok(None),

@@ -1,4 +1,4 @@
-use super::path::{path_display_abs, resolve_writable_path};
+use super::path::{path_display_abs, path_display_rel, resolve_writable_path};
 use super::tool_env;
 use crate::text_diff::compute_diff_lines;
 use anyhow::{anyhow, Result};
@@ -69,6 +69,8 @@ pub(crate) fn execute_file_write_payload(
     );
     Ok(serde_json::json!({
         "path": display,
+        // UI 展示用相对路径：前端不做路径运算，见 `path_display_rel`。
+        "relPath": path_display_rel(ctx, &full),
         "bytesWritten": content.as_bytes().len(),
         "success": true,
         "created": created,

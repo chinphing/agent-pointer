@@ -85,8 +85,6 @@ skills_dir = "skills"
 #
 # Turn elapsed chip prefixes (optional). Default both: 工作 →「工作 N m SS s」
 # turn_elapsed_active = "任务处理中"
-# Turn elapsed chip prefixes (optional). Default both: 工作 →「工作 N m SS s」
-# turn_elapsed_active = "任务处理中"
 # turn_elapsed_done = "任务已完成"
 # Env: POINTER_SERVER_TURN_ELAPSED_ACTIVE / POINTER_SERVER_TURN_ELAPSED_DONE
 #
@@ -127,6 +125,47 @@ skills_dir = "skills"
 # (`http://localhost:1420` is not the same origin as `http://127.0.0.1:1420`).
 # cors_origins = ["http://localhost:1420"]
 # Env override: POINTER_SERVER_CORS_ORIGINS=*  or comma-separated origins
+#
+# ---- 线程池与请求超时（只认配置文件，没有环境变量；改完重启进程）--------------
+# 异步工作线程数（tokio worker）。默认 16，**固定值**——不随 CPU 核数变化：
+# 按核数取默认值的话，2 核机器只有 2 个 worker，被同步阻塞代码占死之后连
+# /api/health 都要排队几十秒。只在压测确认后才调大。
+# workers = 16
+# spawn_blocking 阻塞线程池上限。默认 64。同步文件 IO / sqlite / 子进程都走这个池，
+# 池满时新任务排队，不会占住 async worker。
+# blocking_threads = 64
+# 普通请求超时（秒）。默认 30。SSE（/api/chat/:id/stream、/api/runs/:id/events）、
+# WebSocket（/api/sandbox/desktop/ws）与文件下载 / 流式媒体端点不受此限。
+# request_timeout_secs = 30
+#
+# ---- 网页接管桌面（/api/sandbox/desktop/ws）的保活与判死 ----------------------
+# 桌面 WS 保活间隔（秒）。默认 20。用户不动鼠标时双向都是零字节，反代的
+# proxy_read_timeout / 云 LB 会把它当死连接回收，前端就显示「连接已断开」。
+# 每 N 秒发一次 Ping，浏览器自动回 Pong——那一个 Pong 就是「连接还活着」的凭证。
+# 0 = 关闭保活（不建议；同时关闭下面的空闲判死，退回纯转发）。
+# desktop_ws_keepalive_secs = 20
+# 桌面 WS 空闲判死（秒）。默认 60。这么久收不到任何帧（含 Pong）就关闭连接；
+# 判据是「收不到 Pong」而不是「发送失败」（断网 / 合盖时本地 send 照样成功）。
+# 0 / 缺省都落回默认值（要关就关保活，别把判死设成 0）。
+# desktop_ws_idle_close_secs = 60
+#
+# ---- 沙箱（用户容器）生命周期（仅 docker 后端生效）---------------------------
+# 服务端每 5 分钟跑一轮后台清扫，两阶段处置：空闲先 stop（容器与容器层都留着，
+# 用户回来 docker start 秒级恢复）；只有磁盘压力才 rm（只删已停止的容器）。
+# 空闲多少秒后 docker stop。默认 900（15 分钟）；0 / 缺省都落回默认值。
+# sandbox_idle_stop_secs = 900
+# 兜底强制 stop：空闲超过这条线就**无条件** stop，压过「接管页 pin / 有回合在跑 /
+# 终端开着」三条保留规则（这三条都可能僵死，僵死后容器永远不停）。
+# 默认 86400（24 小时）；**0 = 关闭这条兜底**（行为回到三条规则）。
+# sandbox_force_stop_secs = 86400
+# 磁盘高压线（已用百分比）。默认 90；0 / >100 视为写错，落回默认值。
+# sandbox_disk_high_water_percent = 90
+# 连续多少次采样都超高压线才动手删。默认 3；0 落回默认值
+# （0 次 = 只要超了就删，磁盘抖动会误删用户容器）。
+# sandbox_disk_high_water_samples = 3
+# 清理目标（已用百分比）：删到这条线以下即停。默认 70；必须**小于**高压线，
+# 否则回落 70 并告警一次（目标不低于触发线 = 永远删不到目标，每轮都会删光）。
+# sandbox_disk_reclaim_target_percent = 70
 #
 # Auth: pointer-server does NOT write auth.dat. Each browser gets its own
 # in-memory OAuth session via the HttpOnly cookie `pointer_web_session`.

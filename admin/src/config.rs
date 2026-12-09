@@ -32,6 +32,22 @@ pub struct AdminConfig {
     /// 登录是否必须过验证码。默认开；只有自动化测试/内网联调才关。
     /// 关掉时启动日志会打一条 WARN，避免悄悄跑在生产上。
     pub captcha_required: bool,
+    /// 异步工作线程数（`POINTER_ADMIN_WORKERS`）。默认 16，固定值，不随 CPU 核数变化。
+    pub workers: usize,
+    /// 阻塞线程池上限（`POINTER_ADMIN_BLOCKING_THREADS`）。默认 64。
+    pub blocking_threads: usize,
+    /// 普通请求超时（秒，`POINTER_ADMIN_REQUEST_TIMEOUT_SECS`）。默认 30。
+    pub request_timeout_secs: u64,
+    /// 慢请求阈值（毫秒，`POINTER_ADMIN_SLOW_REQUEST_MS`）。超过就走 INFO。
+    pub slow_request_ms: u64,
+    /// 鉴权结果进程内缓存的有效期（秒，`POINTER_ADMIN_AUTH_CACHE_SECS`）。
+    /// 默认 30；`0` 表示关闭缓存（每次请求都回库）。
+    pub auth_cache_secs: u64,
+    /// 取连接前是否 ping（`POINTER_ADMIN_POOL_TEST_BEFORE_ACQUIRE`）。
+    ///
+    /// 默认**关**：保活任务 + `wait_timeout` 已经兜住死连接，每次 acquire
+    /// 多一个网络往返对远程库是纯亏损（单次 250ms 级别）。
+    pub pool_test_before_acquire: bool,
 }
 
 impl Default for AdminConfig {
@@ -52,6 +68,12 @@ impl Default for AdminConfig {
             server_redirect_uris: vec![DEFAULT_SERVER_REDIRECT.to_string()],
             public_base: None,
             captcha_required: true,
+            workers: pointer_contract::runtime::DEFAULT_WORKERS,
+            blocking_threads: pointer_contract::runtime::DEFAULT_BLOCKING_THREADS,
+            request_timeout_secs: pointer_contract::runtime::DEFAULT_REQUEST_TIMEOUT_SECS,
+            slow_request_ms: crate::trace::DEFAULT_SLOW_REQUEST_MS,
+            auth_cache_secs: 30,
+            pool_test_before_acquire: false,
         }
     }
 }
@@ -81,6 +103,14 @@ fn env_i64(key: &str) -> Option<i64> {
 
 fn env_bool(key: &str) -> Option<bool> {
     env_str(key).map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+}
+
+/// 读布尔环境变量，缺省取 `default`。判定规则与 [`AdminConfig::from_env`] 一致。
+///
+/// 给 `db` 这类不持有 [`AdminConfig`] 的模块用（`AdminStore::connect` 先于
+/// 配置装配被调用）。
+pub fn env_flag(key: &str, default: bool) -> bool {
+    env_bool(key).unwrap_or(default)
 }
 
 impl AdminConfig {
@@ -134,6 +164,27 @@ impl AdminConfig {
         if let Some(v) = env_str("POINTER_ADMIN_CAPTCHA") {
             cfg.captcha_required = !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "disabled");
         }
+        // 线程池 / 超时：控制面没有 TOML 机制（`from_env` 是唯一入口），沿用环境变量。
+        // 0 / 非法值一律回落默认值——`worker_threads(0)` 会让 tokio 直接 panic。
+        if let Some(v) = env_i64("POINTER_ADMIN_WORKERS").filter(|n| *n > 0) {
+            cfg.workers = v as usize;
+        }
+        if let Some(v) = env_i64("POINTER_ADMIN_BLOCKING_THREADS").filter(|n| *n > 0) {
+            cfg.blocking_threads = v as usize;
+        }
+        if let Some(v) = env_i64("POINTER_ADMIN_REQUEST_TIMEOUT_SECS").filter(|n| *n > 0) {
+            cfg.request_timeout_secs = v as u64;
+        }
+        if let Some(v) = env_i64("POINTER_ADMIN_SLOW_REQUEST_MS").filter(|n| *n > 0) {
+            cfg.slow_request_ms = v as u64;
+        }
+        // 0 是合法值（关闭缓存），不能用 `filter(|n| *n > 0)` 挡掉。
+        if let Some(v) = env_i64("POINTER_ADMIN_AUTH_CACHE_SECS").filter(|n| *n >= 0) {
+            cfg.auth_cache_secs = v as u64;
+        }
+        if let Some(v) = env_bool("POINTER_ADMIN_POOL_TEST_BEFORE_ACQUIRE") {
+            cfg.pool_test_before_acquire = v;
+        }
         cfg
     }
 
@@ -153,6 +204,39 @@ mod tests {
         assert_eq!(cfg.cookie_name, "pointer_admin_session");
         assert!(!cfg.cookie_secure, "本地 http 默认不加 Secure");
         assert!(cfg.oauth_secret.is_none(), "未配置时必须显式为 None");
+    }
+
+    /// 线程池 / 超时默认值与 server 的 TOML 默认值一致：16 / 64 / 30。
+    #[test]
+    fn runtime_pool_defaults_match_server() {
+        let cfg = AdminConfig::default();
+        assert_eq!(cfg.workers, 16);
+        assert_eq!(cfg.blocking_threads, 64);
+        assert_eq!(cfg.request_timeout_secs, 30);
+    }
+
+    /// 控制面没有 TOML，只能走环境变量；0 / 非法值必须回落默认值。
+    #[test]
+    fn runtime_pool_reads_env_and_ignores_zero() {
+        std::env::set_var("POINTER_ADMIN_WORKERS", "4");
+        std::env::set_var("POINTER_ADMIN_BLOCKING_THREADS", "8");
+        std::env::set_var("POINTER_ADMIN_REQUEST_TIMEOUT_SECS", "7");
+        let cfg = AdminConfig::from_env();
+        assert_eq!(cfg.workers, 4);
+        assert_eq!(cfg.blocking_threads, 8);
+        assert_eq!(cfg.request_timeout_secs, 7);
+
+        std::env::set_var("POINTER_ADMIN_WORKERS", "0");
+        std::env::set_var("POINTER_ADMIN_BLOCKING_THREADS", "not-a-number");
+        std::env::set_var("POINTER_ADMIN_REQUEST_TIMEOUT_SECS", "0");
+        let cfg = AdminConfig::from_env();
+        assert_eq!(cfg.workers, 16);
+        assert_eq!(cfg.blocking_threads, 64);
+        assert_eq!(cfg.request_timeout_secs, 30);
+
+        std::env::remove_var("POINTER_ADMIN_WORKERS");
+        std::env::remove_var("POINTER_ADMIN_BLOCKING_THREADS");
+        std::env::remove_var("POINTER_ADMIN_REQUEST_TIMEOUT_SECS");
     }
 }
 

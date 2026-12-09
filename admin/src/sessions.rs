@@ -4,9 +4,9 @@
 //! 库里只存 token 的 sha256，DB 泄漏也换不到可用会话。
 
 use anyhow::Result;
-use sqlx::{Any, Row};
+use sqlx::{Any, AnyConnection, Row};
 
-use crate::db::{now_ts, sha256_hex, AdminStore};
+use crate::db::{now_ts, rewrite_placeholders, sha256_hex, AdminStore, Backend};
 
 pub const KIND_ADMIN: &str = "admin";
 pub const KIND_MEMBER: &str = "member";
@@ -62,12 +62,30 @@ pub async fn create(
 
 /// 查会话；过期则顺手删掉并返回 `None`。
 pub async fn lookup(store: &AdminStore, token: &str) -> Result<Option<Session>> {
+    let backend = store.backend();
+    let token = token.to_string();
+    store
+        .with_conn(move |conn| Box::pin(async move { lookup_conn(backend, conn, &token).await }))
+        .await
+}
+
+/// [`lookup`] 的显式连接版本：调用方已经借出一条连接，一次请求里复用。
+pub async fn lookup_conn(
+    backend: Backend,
+    conn: &mut AnyConnection,
+    token: &str,
+) -> Result<Option<Session>> {
     let id = token_id(token);
-    let sql = store.sql("SELECT user_id, kind, expires_at FROM sessions WHERE id = ?");
-    let row = sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
-        .bind(&id)
-        .fetch_optional(store.pool())
-        .await?;
+    let sql = rewrite_placeholders(
+        "SELECT user_id, kind, expires_at FROM sessions WHERE id = ?",
+        backend,
+    );
+    let row = crate::trace::timed_sql(
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(&id)
+            .fetch_optional(&mut *conn),
+    )
+    .await?;
 
     let Some(row) = row else { return Ok(None) };
     let session = Session {
@@ -78,8 +96,13 @@ pub async fn lookup(store: &AdminStore, token: &str) -> Result<Option<Session>> 
     if session.expires_at > now_ts() {
         return Ok(Some(session));
     }
-    let del = store.sql("DELETE FROM sessions WHERE id = ?");
-    sqlx::query::<Any>(sqlx::AssertSqlSafe(del.as_str())).bind(&id).execute(store.pool()).await?;
+    let del = rewrite_placeholders("DELETE FROM sessions WHERE id = ?", backend);
+    crate::trace::timed_sql(
+        sqlx::query::<Any>(sqlx::AssertSqlSafe(del.as_str()))
+            .bind(&id)
+            .execute(&mut *conn),
+    )
+    .await?;
     Ok(None)
 }
 

@@ -391,6 +391,9 @@
     "selectedCount": "已选 {count} 项",
     "selectedList": "已选择：{items}",
     "askUserBannerRemaining": "还有 {count} 条待回答",
+    "askUserQuestionsTitle": "需要你的确认",
+    "askUserPartialHint": "未答的可以稍后再补",
+    "askUserSubmit": "提交",
     "milestoneWithPreview": "里程碑 {preview}",
     "expandLines": "┄ 展开 {count} 行 ┄",
     "downloadFile": "下载 {name}",
@@ -460,7 +463,16 @@
     },
     "attachmentTooLarge": "「{fileName}」超过 {limitMb} MB 上限",
     "videoCompressConfirm": "视频「{fileName}」约 {sizeMb} MB。\n\n超过 {limitMb} MB 不能直接上传。Pointer 将启用压缩，把视频压缩到 {limitMb} MB 以下后再上传；视频的帧率和分辨率可能会降低。\n\n是否继续？",
-    "videoCompressing": "正在压缩并上传「{fileName}」…"
+    "videoCompressing": "正在压缩并上传「{fileName}」…",
+    "askUserOtherPlaceholder": "其他…（直接输入）",
+    "askUserLateHint": "已超时，答完会作为新消息发出",
+    "askUserProgress": "已填 {done}/{total}",
+    "askUserUnanswered": "未答",
+    "askUserOtherShort": "其他",
+    "askUserInputPlaceholder": "请输入",
+    "askFenceInvalid": "这张卡片的内容格式有误",
+    "askUserFenceHint": "答完作为新消息发出，未答的可稍后再补",
+    "askUserAsyncHint": "答完作为新消息发出"
   },
   "agents": {
     "general": "通用助手",

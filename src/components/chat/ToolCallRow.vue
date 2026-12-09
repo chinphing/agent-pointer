@@ -24,7 +24,7 @@ import ToolLiveSweepText from './ToolLiveSweepText.vue'
 import { openExternalUrl } from '../../lib/openExternalUrl'
 import { useMarkdownExternalLinks } from '../../composables/useMarkdownExternalLinks'
 import DiffView from './DiffView.vue'
-import AskUserOptions from './AskUserOptions.vue'
+import AskUserQuestions from './AskUserQuestions.vue'
 import {
   isCompleteToolCallArguments,
   parseCompleteToolCallArgumentsValue
@@ -482,7 +482,7 @@ function openSourceUrl(url: string) {
       >{{ t('chat.s_7d8ba7') }}</button>
     </div>
 
-    <AskUserOptions
+    <AskUserQuestions
       v-if="toolCall.name === 'ask_user'"
       :tool-call="toolCall"
     />

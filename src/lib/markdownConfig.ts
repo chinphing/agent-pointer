@@ -1,4 +1,5 @@
 import { marked, type Token } from 'marked'
+import { askHostHtml, isAskFenceLang } from './markdownAsk'
 import {
   encodeChartConfigAttr,
   isChartFenceLang,
@@ -533,6 +534,9 @@ marked.use({
         if (parseStreamingSvgs && incomplete) return STREAMING_SVG_HOST_HTML
         return svgHostHtml(raw, false)
       }
+      if (isAskFenceLang(langString)) {
+        return askHostHtml(text.replace(/\n$/, ''))
+      }
       if (isHtmlFenceLang(langString)) {
         // Render ```html as HTML (tables with colgroup widths, etc.) — not a code card.
         const fragment = sanitizeHtmlFence(text.replace(/\n$/, ''))
@@ -670,6 +674,17 @@ function rememberMarkdownParse(key: string, sourceChars: number, html: string): 
  * Results are cached per source + streaming flags (see the cache constants), so
  * re-rendering an unchanged message costs one `Map` lookup.
  */
+/**
+ * Inline-only markdown (bold, code, links) — no block wrappers.
+ *
+ * Used where a note has to sit on one line inside a form row: `parseMarkdown`
+ * would wrap the result in `<p>` and break the row layout.
+ */
+export function parseInlineMarkdown(src: string): string {
+  if (!src.trim()) return ''
+  return marked.parseInline(src) as string
+}
+
 export function parseMarkdown(src: string, options?: ParseMarkdownOptions): string {
   if (!src.trim()) return ''
   const streamingCharts = options?.streamingCharts === true

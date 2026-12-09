@@ -102,6 +102,7 @@ pub(super) async fn execute_tool_invocation(
                 trigger_source,
                 conversation_id,
                 message_id,
+                provider.settings.workspace_root.as_str(),
             )
             .await
         }

@@ -12,16 +12,155 @@ const DOC: &str = include_str!("prompts/ask_user.md");
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AskUserOption {
     pub label: String,
+    /// Machine value carried back with the answer. Defaults to `label` when
+    /// omitted, so plain option lists need no extra field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
 
+impl AskUserOption {
+    /// What the answer carries: `value` when set, otherwise the label.
+    pub fn answer_value(&self) -> &str {
+        self.value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&self.label)
+    }
+}
+
+/// What kind of input a question wants. Everything is a flat primitive so the
+/// answer is always a string on the wire; `kind` only decides which control the
+/// card renders.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AskUserKind {
+    /// Pick from `options` (radio when single, checkboxes when `multi_select`).
+    #[default]
+    Enum,
+    /// Free text.
+    String,
+    /// Numeric input; `unit` is shown next to the box.
+    Number,
+    /// Yes / no.
+    Boolean,
+    /// Date picker (`YYYY-MM-DD`).
+    Date,
+}
+
+/// One question inside a multi-question ask.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AskUserArgs {
-    pub question: String,
+pub struct AskUserQuestion {
+    /// Stable id, echoed back as the answer key (`M1`, `M3`, …).
+    #[serde(default)]
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub kind: AskUserKind,
+    #[serde(default)]
     pub options: Vec<AskUserOption>,
     #[serde(default)]
     pub multi_select: bool,
+    /// Enum questions accept free text unless this is explicitly `false`.
+    #[serde(default = "default_true")]
+    pub allow_other: bool,
+    /// Shown as a pre-filled value; the user may change or clear it. Matched
+    /// against an option's `value` first, then its label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// Suffix for `kind: number` (`元/天`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
+impl AskUserQuestion {
+    /// Answers are optional unless the caller marks the question required:
+    /// partial submits are the norm for a multi-item confirmation card.
+    pub fn is_answered(&self, value: &str) -> bool {
+        !value.trim().is_empty()
+    }
+
+    /// Resolve a submitted value (machine value or label) to the option it names.
+    pub fn option_for(&self, submitted: &str) -> Option<&AskUserOption> {
+        let needle = submitted.trim();
+        self.options
+            .iter()
+            .find(|option| option.answer_value() == needle)
+            .or_else(|| {
+                self.options
+                    .iter()
+                    .find(|option| option.label.eq_ignore_ascii_case(needle))
+            })
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AskUserArgs {
+    /// Card heading. Falls back to the legacy `question` or a default label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Markdown shown above / below the questions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intro: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outro: Option<String>,
+    /// Whole ask lives in a file: relative path or attachment id. Resolved by
+    /// the runtime before parsing; the file carries every other field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// Legacy single-question shape. Kept so existing callers and stored
+    /// transcripts keep working; folded into `questions` by `parse_args`.
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<AskUserOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+    /// How long the tool blocks waiting for an answer.
+    ///
+    /// - omitted → per-channel default (IM 600s, desktop waits until the user
+    ///   answers or the turn is cancelled)
+    /// - `0` → do not block at all: return `status: "asked"` immediately and
+    ///   let the turn end. The user answers whenever they want, and that reply
+    ///   arrives as a normal user message on a later turn.
+    /// - `N` → block at most N seconds, then return `timed_out: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// The only question shape. A single question is an array of one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<AskUserQuestion>,
+}
+
+impl AskUserArgs {
+    /// Flattened view of what will be asked, for the tool result and the IM
+    /// fallback text. Legacy single-question callers become one entry.
+    pub fn items(&self) -> Vec<(String, String)> {
+        self.questions
+            .iter()
+            .map(|q| (q.id.clone(), q.title.clone()))
+            .collect()
+    }
+
+    /// Card heading: explicit `title`, else the legacy `question`, else none.
+    pub fn heading(&self) -> Option<String> {
+        self.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let legacy = self.question.trim();
+                (!legacy.is_empty()).then(|| legacy.to_string())
+            })
+    }
 }
 
 /// Models sometimes stringify nested JSON (`options: "[{...}]"`). Coerce to an
@@ -120,14 +259,90 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
     let value = coerce_options_field(value)?;
     let mut args: AskUserArgs =
         serde_json::from_value(value).map_err(|e| anyhow!("ask_user 参数无效: {e}"))?;
+
+    args.title = normalize_text(args.title);
+    args.intro = normalize_text(args.intro);
+    args.outro = normalize_text(args.outro);
+    args.file = normalize_text(args.file);
     args.question = args.question.trim().to_string();
-    if args.question.is_empty() {
-        return Err(anyhow!("ask_user.question 不能为空"));
+
+    // Legacy single-question callers fold into the one shape: a question is
+    // always an entry in `questions`, even when there is only one.
+    if args.questions.is_empty() && !args.question.is_empty() {
+        args.questions.push(AskUserQuestion {
+            id: "Q1".to_string(),
+            title: args.question.clone(),
+            description: None,
+            kind: AskUserKind::Enum,
+            options: std::mem::take(&mut args.options),
+            multi_select: args.multi_select,
+            allow_other: true,
+            default: None,
+            unit: None,
+        });
     }
-    if !(2..=6).contains(&args.options.len()) {
-        return Err(anyhow!("ask_user.options 必须包含 2 到 6 个选项"));
+
+    if args.questions.is_empty() {
+        return Err(anyhow!("ask_user 需要至少一个问题（questions）"));
     }
-    for option in &mut args.options {
+    if args.questions.len() > 8 {
+        return Err(anyhow!("ask_user.questions 最多 8 个问题"));
+    }
+
+    let mut seen: Vec<String> = Vec::new();
+    for (index, question) in args.questions.iter_mut().enumerate() {
+        question.title = question.title.trim().to_string();
+        if question.title.is_empty() {
+            return Err(anyhow!("ask_user.questions[{index}].title 不能为空"));
+        }
+        question.id = question.id.trim().to_string();
+        if question.id.is_empty() {
+            question.id = format!("Q{}", index + 1);
+        }
+        if seen.contains(&question.id) {
+            return Err(anyhow!("ask_user.questions 的 id 不能重复: {}", question.id));
+        }
+        seen.push(question.id.clone());
+        question.description = normalize_text(question.description.take());
+        question.default = normalize_text(question.default.take());
+        question.unit = normalize_text(question.unit.take());
+
+        if question.kind == AskUserKind::Enum {
+            normalize_options(&mut question.options)?;
+            if !(2..=6).contains(&question.options.len()) {
+                return Err(anyhow!(
+                    "ask_user.questions[{index}].options 必须包含 2 到 6 个选项"
+                ));
+            }
+            // Duplicate machine values make the answer map ambiguous.
+            let mut values: Vec<&str> = Vec::new();
+            for option in &question.options {
+                let value = option.answer_value();
+                if values.contains(&value) {
+                    return Err(anyhow!(
+                        "ask_user.questions[{index}] 的选项值重复: {value}"
+                    ));
+                }
+                values.push(value);
+            }
+        } else {
+            // Non-enum kinds take no options; drop anything the model added.
+            question.options.clear();
+            question.multi_select = false;
+            question.allow_other = false;
+        }
+    }
+    Ok(args)
+}
+
+fn normalize_text(value: Option<String>) -> Option<String> {
+    value
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
+fn normalize_options(options: &mut [AskUserOption]) -> Result<()> {
+    for option in options.iter_mut() {
         option.label = option.label.trim().to_string();
         if option.label.is_empty() {
             return Err(anyhow!("ask_user 选项 label 不能为空"));
@@ -138,7 +353,7 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty());
     }
-    Ok(args)
+    Ok(())
 }
 
 pub fn register_all(reg: &ToolRegistry) {
@@ -150,25 +365,61 @@ pub fn register_all(reg: &ToolRegistry) {
     let schema = json!({
         "type": "object",
         "properties": {
-            "question": { "type": "string", "description": "The decision the user must make." },
-            "options": {
+            "title": { "type": "string", "description": "Card heading, one short line." },
+            "intro": { "type": "string", "description": "Markdown shown above the questions." },
+            "outro": { "type": "string", "description": "Markdown shown below the questions." },
+            "file": {
+                "type": "string",
+                "description": "Put the whole ask in a file (relative path or attachment id). Takes precedence over the inline fields."
+            },
+            "timeout_secs": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Omit for the channel default; 0 asks without blocking (the run ends and the user answers later)."
+            },
+            "questions": {
                 "type": "array",
-                "description": "JSON array of option objects (not a stringified JSON array).",
-                "minItems": 2,
-                "maxItems": 6,
+                "description": "The questions to ask. A single question is an array of one.",
+                "minItems": 1,
+                "maxItems": 8,
                 "items": {
                     "type": "object",
                     "properties": {
-                        "label": { "type": "string" },
-                        "description": { "type": "string" }
+                        "id": { "type": "string", "description": "Stable answer key, e.g. M1." },
+                        "title": { "type": "string" },
+                        "description": { "type": "string", "description": "Markdown shown under the title." },
+                        "kind": {
+                            "type": "string",
+                            "enum": ["enum", "string", "number", "boolean", "date"],
+                            "default": "enum"
+                        },
+                        "options": {
+                            "type": "array",
+                            "description": "For kind=enum only.",
+                            "minItems": 2,
+                            "maxItems": 6,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "label": { "type": "string", "description": "Text shown to the user." },
+                                    "value": { "type": "string", "description": "Machine value returned in the answer; defaults to label." },
+                                    "description": { "type": "string" }
+                                },
+                                "required": ["label"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "multi_select": { "type": "boolean", "default": false },
+                        "allow_other": { "type": "boolean", "default": true, "description": "Enum only: let the user type an answer not in the list." },
+                        "default": { "type": "string", "description": "Prefilled value; matched against option value first, then label." },
+                        "unit": { "type": "string", "description": "Suffix for kind=number." }
                     },
-                    "required": ["label"],
+                    "required": ["title"],
                     "additionalProperties": false
                 }
-            },
-            "multi_select": { "type": "boolean", "default": false }
+            }
         },
-        "required": ["question", "options"],
+        "required": [],
         "additionalProperties": false
     });
     reg.register(
@@ -189,8 +440,9 @@ mod tests {
             "options": [{"label": "SQLite"}, {"label": "Postgres", "description": "Shared server"}]
         }))
         .unwrap();
-        assert_eq!(args.options.len(), 2);
-        assert!(!args.multi_select);
+        assert_eq!(args.questions.len(), 1, "legacy call folds into one question");
+        assert_eq!(args.questions[0].options.len(), 2);
+        assert!(!args.questions[0].multi_select);
     }
 
     #[test]
@@ -210,8 +462,8 @@ mod tests {
             "options": "\n[{\"label\": \"Save only\"}, {\"label\": \"Skip\"}, {\"label\": \"Fix todos first\"}]\n"
         }))
         .unwrap();
-        assert_eq!(args.options.len(), 3);
-        assert_eq!(args.options[0].label, "Save only");
+        assert_eq!(args.questions[0].options.len(), 3);
+        assert_eq!(args.questions[0].options[0].label, "Save only");
     }
 
     #[test]
@@ -227,8 +479,8 @@ mod tests {
             "options": raw
         }))
         .unwrap();
-        assert_eq!(args.options.len(), 3);
-        assert_eq!(args.options[0].label, "仅保存签字意见，不送审");
+        assert_eq!(args.questions[0].options.len(), 3);
+        assert_eq!(args.questions[0].options[0].label, "仅保存签字意见，不送审");
     }
 
     #[test]
@@ -239,5 +491,84 @@ mod tests {
             reg.is_inheritable_to_subagent("ask_user"),
             "ask_user must survive retain_inheritable_subagent_tools for self forks"
         );
+    }
+
+    #[test]
+    fn timeout_secs_is_optional_and_zero_is_kept() {
+        let omitted = parse_args(json!({
+            "question": "选哪个？",
+            "options": [{ "label": "A" }, { "label": "B" }]
+        }))
+        .unwrap();
+        assert_eq!(omitted.timeout_secs, None, "omitted means channel default");
+
+        let zero = parse_args(json!({
+            "question": "选哪个？",
+            "options": [{ "label": "A" }, { "label": "B" }],
+            "timeout_secs": 0
+        }))
+        .unwrap();
+        assert_eq!(zero.timeout_secs, Some(0), "0 means ask then end the turn");
+
+        let finite = parse_args(json!({
+            "question": "选哪个？",
+            "options": [{ "label": "A" }, { "label": "B" }],
+            "timeout_secs": 30
+        }))
+        .unwrap();
+        assert_eq!(finite.timeout_secs, Some(30));
+    }
+
+    #[test]
+    fn parses_multi_question_shape_and_normalizes() {
+        let args = parse_args(json!({
+            "timeout_secs": 0,
+            "questions": [
+                { "title": "经费项目", "kind": "enum",
+                  "options": [{ "label": "A" }, { "label": "B" }] },
+                { "id": "M3", "title": "补贴申请", "kind": "enum",
+                  "options": [{ "label": "申请" }, { "label": "不申请" }],
+                  "default": "申请" },
+                { "id": "M4", "title": "每日标准", "kind": "number", "unit": "元/天" },
+                { "id": "M5", "title": "日期", "kind": "date" }
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(args.questions.len(), 4);
+        assert_eq!(args.questions[0].id, "Q1", "missing id is generated");
+        assert_eq!(args.questions[1].id, "M3");
+        assert_eq!(args.questions[1].default.as_deref(), Some("申请"));
+        assert_eq!(args.questions[2].unit.as_deref(), Some("元/天"));
+        assert!(args.questions[2].options.is_empty(), "non-enum drops options");
+        assert_eq!(args.timeout_secs, Some(0));
+        assert_eq!(args.items().len(), 4);
+        assert_eq!(args.items()[2].0, "M4");
+    }
+
+    #[test]
+    fn rejects_duplicate_question_ids_and_short_option_lists() {
+        let duplicate = parse_args(json!({
+            "questions": [
+                { "id": "M1", "title": "a", "kind": "enum",
+                  "options": [{ "label": "x" }, { "label": "y" }] },
+                { "id": "M1", "title": "b", "kind": "enum",
+                  "options": [{ "label": "x" }, { "label": "y" }] }
+            ]
+        }));
+        assert!(duplicate.is_err(), "duplicate ids must be rejected");
+
+        let short = parse_args(json!({
+            "questions": [
+                { "id": "M1", "title": "a", "kind": "enum", "options": [{ "label": "x" }] }
+            ]
+        }));
+        assert!(short.is_err(), "enum needs 2..=6 options");
+    }
+
+    #[test]
+    fn legacy_shape_still_requires_question_and_options() {
+        assert!(parse_args(json!({ "options": [{ "label": "A" }, { "label": "B" }] })).is_err());
+        assert!(parse_args(json!({ "question": "选？", "options": [{ "label": "A" }] })).is_err());
     }
 }

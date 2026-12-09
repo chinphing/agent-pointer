@@ -1,16 +1,30 @@
 import { describe, expect, it } from 'vitest'
-import { askUserQuestionIsDrawable, parseAskUserArgs, parseAskUserSelection, parseAskUserSummary } from './askUser'
+import {
+  askUserQuestionIsDrawable,
+  parseAskUserAnswers,
+  parseAskUserArgs,
+  parseAskUserSelection,
+  parseAskUserSummary
+} from './askUser'
 
 describe('askUser parsing', () => {
-  it('parses options and multi-select mode', () => {
-    expect(parseAskUserArgs(JSON.stringify({
+  it('folds the legacy single question into the one shape', () => {
+    const args = parseAskUserArgs(JSON.stringify({
       question: 'Choose targets',
       options: [{ label: 'App' }, { label: 'Web', description: 'Browser' }],
       multi_select: true
-    }))).toEqual({
-      question: 'Choose targets',
-      options: [{ label: 'App', description: undefined }, { label: 'Web', description: 'Browser' }],
-      multiSelect: true
+    }))
+    expect(args?.questions).toHaveLength(1)
+    expect(args?.questions[0]).toEqual({
+      id: 'Q1',
+      title: 'Choose targets',
+      kind: 'enum',
+      options: [
+        { label: 'App', value: undefined, description: undefined },
+        { label: 'Web', value: undefined, description: 'Browser' }
+      ],
+      multiSelect: true,
+      allowOther: true
     })
   })
 
@@ -19,29 +33,79 @@ describe('askUser parsing', () => {
       { label: '允许' },
       { label: '仅步骤', description: '不操作桌面' }
     ])
-    expect(parseAskUserArgs(JSON.stringify({
+    const args = parseAskUserArgs(JSON.stringify({
       question: '是否允许桌面控制？',
       options: `${options}]`
-    }))).toEqual({
-      question: '是否允许桌面控制？',
-      options: [
-        { label: '允许', description: undefined },
-        { label: '仅步骤', description: '不操作桌面' }
-      ],
-      multiSelect: false
-    })
+    }))
+    expect(args?.questions[0]?.options.map(option => option.label)).toEqual(['允许', '仅步骤'])
   })
 
   it('reads a display summary when arguments are empty', () => {
-    expect(parseAskUserSummary('是否允许桌面控制？\n1. 允许\n2. 仅步骤 - 不操作桌面')).toEqual({
-      question: '是否允许桌面控制？',
-      options: [
-        { label: '允许', description: undefined },
-        { label: '仅步骤', description: '不操作桌面' }
-      ],
-      multiSelect: false
-    })
+    const summary = parseAskUserSummary('是否允许桌面控制？\n1. 允许\n2. 仅步骤 - 不操作桌面')
+    expect(summary?.questions[0]?.title).toBe('是否允许桌面控制？')
+    expect(summary?.questions[0]?.options).toEqual([
+      { label: '允许', value: undefined, description: undefined },
+      { label: '仅步骤', value: undefined, description: '不操作桌面' }
+    ])
     expect(parseAskUserSummary('只有问题')).toBeNull()
+  })
+
+  it('parses the card shape with title, intro, outro and option values', () => {
+    const args = parseAskUserArgs(JSON.stringify({
+      title: '差旅报销有 4 项待确认',
+      intro: '## 汇总',
+      outro: '凭证补好后重跑',
+      questions: [
+        {
+          id: 'M1',
+          title: '经费项目',
+          kind: 'enum',
+          options: [
+            { label: '科研启动', value: 'BZ001' },
+            { label: '论文版面', value: 'BZ002' }
+          ]
+        },
+        { title: '每日标准', kind: 'number', unit: '元/天', default: '100' }
+      ]
+    }))
+    expect(args?.title).toBe('差旅报销有 4 项待确认')
+    expect(args?.intro).toBe('## 汇总')
+    expect(args?.outro).toBe('凭证补好后重跑')
+    expect(args?.questions[0]?.options[0]?.value).toBe('BZ001')
+    expect(args?.questions[1]?.id).toBe('Q2')
+    expect(args?.questions[1]?.allowOther).toBe(false)
+  })
+
+  it('honours allow_other: false', () => {
+    const args = parseAskUserArgs(JSON.stringify({
+      questions: [
+        {
+          id: 'M1',
+          title: 't',
+          kind: 'enum',
+          allow_other: false,
+          options: [{ label: 'A' }, { label: 'B' }]
+        }
+      ]
+    }))
+    expect(args?.questions[0]?.allowOther).toBe(false)
+  })
+
+  it('reads completed answers as label + value pairs', () => {
+    expect(parseAskUserAnswers(JSON.stringify({
+      answers: { M1: { label: '科研启动', value: 'BZ001' }, M3: { label: '不申请', value: '不申请' } },
+      unanswered: ['M4']
+    }))).toEqual({
+      M1: { label: '科研启动', value: 'BZ001' },
+      M3: { label: '不申请', value: '不申请' }
+    })
+    expect(parseAskUserAnswers('not json')).toEqual({})
+  })
+
+  it('reads multi-select answers as a list', () => {
+    expect(parseAskUserAnswers(JSON.stringify({
+      answers: { M2: [{ label: 'A', value: 'a' }, { label: 'B', value: 'b' }] }
+    }))).toEqual({ M2: [{ label: 'A', value: 'a' }, { label: 'B', value: 'b' }] })
   })
 
   it('rejects malformed questions', () => {
@@ -49,25 +113,14 @@ describe('askUser parsing', () => {
     expect(parseAskUserArgs(JSON.stringify({ question: 'Choose', options: [{ label: 'Only' }] }))).toBeNull()
   })
 
-  it('reads the completed selection', () => {
-    expect(parseAskUserSelection('{"selected":["App","Web"]}')).toEqual(['App', 'Web'])
-  })
-})
-
-describe('askUserQuestionIsDrawable', () => {
-  it('accepts complete arguments', () => {
-    expect(askUserQuestionIsDrawable({
-      arguments: JSON.stringify({ question: 'Q', options: [{ label: 'A' }, { label: 'B' }] })
-    })).toBe(true)
+  it('is drawable only when a question or the summary parses', () => {
+    expect(askUserQuestionIsDrawable({ arguments: JSON.stringify({
+      questions: [{ id: 'M1', title: 't', kind: 'string' }]
+    }) })).toBe(true)
+    expect(askUserQuestionIsDrawable({ arguments: '' })).toBe(false)
   })
 
-  it('accepts the backend summary when arguments are empty', () => {
-    expect(askUserQuestionIsDrawable({ arguments: '', displaySummary: 'Q\n1. A\n2. B' })).toBe(true)
-  })
-
-  it('rejects arguments that are still streaming', () => {
-    expect(askUserQuestionIsDrawable({ arguments: '{"question":"Q","opt' })).toBe(false)
-    expect(askUserQuestionIsDrawable({ arguments: '{"question":"Q","options":[]}' })).toBe(false)
-    expect(askUserQuestionIsDrawable({})).toBe(false)
+  it('reads the legacy selection result', () => {
+    expect(parseAskUserSelection(JSON.stringify({ selected: ['A', 1] }))).toEqual(['A'])
   })
 })

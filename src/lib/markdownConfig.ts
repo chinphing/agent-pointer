@@ -448,6 +448,9 @@ export function classifyMarkdownParagraph(
     .slice(tokens.indexOf(first) + 1)
     .map(t => t.raw ?? '')
     .join('')
+  // `**标题**：` 后面没有正文（正文在下面的列表里）：按标题渲染。
+  // 否则 `.md-lead` 是 `display: block`，冒号会被挤到单独一行。
+  if (!rest.replace(PARAGRAPH_LEAD_SEP_RE, '').trim()) return 'title'
   return PARAGRAPH_LEAD_SEP_RE.test(rest) ? 'lead' : null
 }
 

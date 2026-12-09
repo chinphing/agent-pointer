@@ -21,6 +21,26 @@ describe('markdown paragraph hierarchy', () => {
     expect(html).not.toContain('md-section-title')
   })
 
+  it('keeps a colon-only tail with its bold title', () => {
+    // `**调整情况**：` 后面没有正文（正文在下面的列表里）。`.md-lead` 是
+    // `display: block`，按 lead 渲染会把冒号挤到单独一行。
+    const html = parseMarkdown('**调整情况**：\n- ✅ 补贴天数已改为2天')
+    expect(html).toContain('<p class="md-section-title"><strong>调整情况</strong>：</p>')
+    expect(html).not.toContain('md-lead')
+  })
+
+  it('keeps a dash-only tail with its bold title', () => {
+    const html = parseMarkdown('**备注** —\n- 明细见附件')
+    expect(html).toContain('md-section-title')
+    expect(html).not.toContain('md-lead')
+  })
+
+  it('still splits a lead that has body text', () => {
+    const html = parseMarkdown('**结论**：这是一段正文')
+    expect(html).toContain('<span class="md-lead"><strong>结论</strong></span>')
+    expect(html).not.toContain('md-section-title')
+  })
+
   it('does not lift mid-sentence bold', () => {
     const html = parseMarkdown('短回复里的 **中间加粗** 不应拆行。')
     expect(html).toContain('<p>短回复里的 <strong>中间加粗</strong> 不应拆行。</p>')

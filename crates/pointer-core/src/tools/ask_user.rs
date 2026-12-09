@@ -50,6 +50,9 @@ pub enum AskUserKind {
     Date,
 }
 
+/// A card may carry a whole pending list; the limit only guards runaway input.
+const MAX_QUESTIONS: usize = 50;
+
 /// One question inside a multi-question ask.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AskUserQuestion {
@@ -285,8 +288,10 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
     if args.questions.is_empty() {
         return Err(anyhow!("ask_user 需要至少一个问题（questions）"));
     }
-    if args.questions.len() > 8 {
-        return Err(anyhow!("ask_user.questions 最多 8 个问题"));
+    if args.questions.len() > MAX_QUESTIONS {
+        return Err(anyhow!(
+            "ask_user.questions 最多 {MAX_QUESTIONS} 个问题"
+        ));
     }
 
     let mut seen: Vec<String> = Vec::new();
@@ -547,6 +552,22 @@ mod tests {
     }
 
     #[test]
+    fn accepts_a_long_pending_list() {
+        // A real reimbursement case carries 9 pending items; the ceiling is only
+        // there to stop runaway input, not to cap a legitimate list.
+        let questions: Vec<serde_json::Value> = (0..50)
+            .map(|i| json!({ "id": format!("M{i}"), "title": "备注", "kind": "string" }))
+            .collect();
+        let parsed = parse_args(json!({ "questions": questions })).expect("50 questions");
+        assert_eq!(parsed.items().len(), 50);
+
+        let too_many: Vec<serde_json::Value> = (0..51)
+            .map(|i| json!({ "id": format!("M{i}"), "title": "备注", "kind": "string" }))
+            .collect();
+        let err = parse_args(json!({ "questions": too_many })).unwrap_err();
+        assert!(err.to_string().contains("最多 50 个问题"));
+    }
+
     fn rejects_duplicate_question_ids_and_short_option_lists() {
         let duplicate = parse_args(json!({
             "questions": [

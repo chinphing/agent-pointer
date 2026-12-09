@@ -422,8 +422,6 @@ export function stabilizeStreamingMermaidFences(src: string): string {
 }
 
 /** After a leading `**…**`, these openers mean “title then body”. */
-const PARAGRAPH_LEAD_SEP_RE = /^\s*(?:[—–―−]|-{1,2}\s|：|:)/
-
 function significantParagraphTokens(tokens: Token[]): Token[] {
   return tokens.filter(t => {
     if (t.type === 'space') return false
@@ -433,25 +431,17 @@ function significantParagraphTokens(tokens: Token[]): Token[] {
 }
 
 /**
- * LLM markdown often uses a lone `**Section**` or `**Item** — body`
- * instead of ATX headings. Classify so CSS can open the hierarchy.
+ * A paragraph that is **only** bold (`**小节标题**` on its own line) is an LLM's
+ * stand-in for an ATX heading, so CSS gives it heading weight.
+ *
+ * Anything else stays a normal paragraph: markdown says bold is inline
+ * emphasis, so `**标题**：` or `**项** — 说明` must not introduce a line break
+ * the author did not write.
  */
-export function classifyMarkdownParagraph(
-  tokens: Token[]
-): 'title' | 'lead' | null {
+export function classifyMarkdownParagraph(tokens: Token[]): 'title' | null {
   const sig = significantParagraphTokens(tokens)
-  if (sig.length === 0) return null
-  if (sig[0]!.type !== 'strong') return null
-  if (sig.length === 1) return 'title'
-  const first = sig[0]!
-  const rest = tokens
-    .slice(tokens.indexOf(first) + 1)
-    .map(t => t.raw ?? '')
-    .join('')
-  // `**标题**：` 后面没有正文（正文在下面的列表里）：按标题渲染。
-  // 否则 `.md-lead` 是 `display: block`，冒号会被挤到单独一行。
-  if (!rest.replace(PARAGRAPH_LEAD_SEP_RE, '').trim()) return 'title'
-  return PARAGRAPH_LEAD_SEP_RE.test(rest) ? 'lead' : null
+  if (sig.length !== 1) return null
+  return sig[0]!.type === 'strong' ? 'title' : null
 }
 
 marked.use({
@@ -461,13 +451,6 @@ marked.use({
       const kind = classifyMarkdownParagraph(tokens)
       if (kind === 'title') {
         return `<p class="md-section-title">${html}</p>\n`
-      }
-      if (kind === 'lead') {
-        const wrapped = html.replace(
-          /^(<strong>[\s\S]*?<\/strong>)/,
-          '<span class="md-lead">$1</span>'
-        )
-        return `<p>${wrapped}</p>\n`
       }
       return `<p>${html}</p>\n`
     },

@@ -195,6 +195,10 @@ describe('mermaid host theme', () => {
     expect(mermaidInitializeConfig().htmlLabels).toBe(false)
     expect(mermaidInitializeConfig().flowchart.htmlLabels).toBe(false)
     expect(mermaidInitializeConfig().flowchart.padding).toBe(12)
+    // elkjs is aliased to a rejecting stub (1.4 MB, never wanted). Mermaid 12
+    // reaches for ELK when no layout is pinned, so every flowchart failed with
+    // 图示语法错误 until dagre was pinned here.
+    expect(mermaidInitializeConfig().flowchart.layout).toBe('dagre')
   })
 
   it('accepts the supported diagram type ids and rejects the rest', () => {

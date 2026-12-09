@@ -69,7 +69,9 @@ describe('applySvgMountLayout cropToContent', () => {
     expect(vb!.y).toBe(184)
     expect(vb!.width).toBe(432)
     expect(vb!.height).toBe(252)
-    expect(svg.style.maxWidth).toBe('432px')
+    // Cropped size is the preferred width; the 100% cap keeps it inside the card.
+    expect(svg.style.width).toBe('432px')
+    expect(svg.style.maxWidth).toBe('100%')
   })
 
   it('maps translated Mermaid groups into root user space before crop', () => {
@@ -136,5 +138,107 @@ describe('applySvgMountLayout cropToContent', () => {
     expect(vb!.y).toBe(164)
     expect(vb!.width).toBe(232)
     expect(vb!.height).toBe(152)
+  })
+})
+
+describe('bare <svg> blocks', () => {
+  it('routes a pasted bare <svg> block through the diagram host', async () => {
+    // Regression: raw SVG has a viewBox ratio but no intrinsic width, so CSS
+    // resolved `width: auto` against the container — the same as `width: 100%`.
+    // Inside a `w-fit` user bubble that contributed no max-content, so the
+    // diagram collapsed to a thumbnail.
+    const { parseMarkdown } = await import('./markdownConfig')
+    const html = parseMarkdown(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 120">' +
+        '<rect x="0" y="0" width="300" height="120" fill="#fff"/></svg>'
+    )
+    expect(html).toContain('class="md-svg group"')
+    expect(html).toContain('data-svg-config=')
+  })
+})
+
+describe('applySvgMountLayout default path trims dead canvas', () => {
+  const box = (x: number, y: number, width: number, height: number) =>
+    ({ x, y, width, height, top: y, left: x, right: x + width, bottom: y + height, toJSON: () => ({}) }) as DOMRect
+
+  it('trims a bloated pasted viewBox down to the drawing', () => {
+    // Real case: a diagram copied out of an older render carried
+    // viewBox="-16 -16 1632 1352" for a 1600x400 drawing, so the card painted a
+    // tall blank slab under the flowchart.
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    svg.setAttribute('viewBox', '-16 -16 1632 1352')
+    const bg = document.createElementNS('http://www.w3.org/2000/svg', 'rect')
+    bg.getBBox = () => box(0, 0, 1600, 400)
+    const g = document.createElementNS('http://www.w3.org/2000/svg', 'g')
+    g.getBBox = () => box(40, 150, 1520, 100)
+    svg.appendChild(bg)
+    svg.appendChild(g)
+    applySvgMountLayout(svg)
+    const vb = intrinsicSvgSizeFromViewBox(svg.getAttribute('viewBox'))
+    expect(vb).not.toBeNull()
+    expect(vb!.width).toBe(1632)
+    expect(vb!.height).toBe(432)
+  })
+
+  it('keeps the authored box when the gutter is just padding', () => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    svg.setAttribute('viewBox', '-16 -16 832 572')
+    const bg = document.createElementNS('http://www.w3.org/2000/svg', 'rect')
+    bg.getBBox = () => box(0, 0, 800, 540)
+    svg.appendChild(bg)
+    applySvgMountLayout(svg)
+    expect(svg.getAttribute('viewBox')).toBe('-16 -16 832 572')
+  })
+})
+
+describe('applySvgMountLayout viewBox growth', () => {
+  const NS = 'http://www.w3.org/2000/svg'
+  const rectBox = (x: number, y: number, width: number, height: number) =>
+    ({
+      x,
+      y,
+      width,
+      height,
+      top: y,
+      left: x,
+      right: x + width,
+      bottom: y + height,
+      toJSON: () => ({}),
+    }) as DOMRect
+
+  function svgWithBBox(bbox: DOMRect): SVGElement {
+    const svg = document.createElementNS(NS, 'svg') as SVGElement
+    svg.setAttribute('viewBox', '0 0 800 540')
+    const rect = document.createElementNS(NS, 'rect') as SVGGraphicsElement
+    rect.getBBox = () => bbox
+    svg.appendChild(rect)
+    return svg
+  }
+
+  it('keeps the authored viewBox when the content fits it exactly', () => {
+    // Regression: padding every edge unconditionally added 32px of height and
+    // shifted every diagram 16px down even when nothing overflowed.
+    const svg = svgWithBBox(rectBox(0, 0, 800, 540))
+    applySvgMountLayout(svg)
+    expect(svg.getAttribute('viewBox')).toBe('0 0 800 540')
+  })
+
+  it('ignores a getBBox that would grow the box far past the cap', () => {
+    // Regression: an unlaid-out node reports garbage (here 310px taller), and
+    // the expansion is permanent — the card kept ~300px of dead space.
+    const svg = svgWithBBox(rectBox(0, -50, 800, 850))
+    applySvgMountLayout(svg)
+    expect(svg.getAttribute('viewBox')).toBe('0 0 800 540')
+  })
+
+  it('pads only the edge the content crosses', () => {
+    const svg = svgWithBBox(rectBox(0, 0, 830, 540))
+    applySvgMountLayout(svg)
+    const vb = intrinsicSvgSizeFromViewBox(svg.getAttribute('viewBox'))
+    expect(vb).not.toBeNull()
+    expect(vb!.x).toBe(0)
+    expect(vb!.y).toBe(0)
+    expect(vb!.width).toBe(846)
+    expect(vb!.height).toBe(540)
   })
 })

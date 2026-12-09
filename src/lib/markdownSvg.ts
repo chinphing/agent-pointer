@@ -491,6 +491,80 @@ export function intrinsicSvgSizeFromViewBox(
 const VIEWBOX_FIT_PAD = 16
 
 /**
+ * Per-axis ceiling on how far a measurement may grow the authored `viewBox`.
+ *
+ * A real diagram can overshoot its box by a few dozen px (arrowheads, edge
+ * labels). `getBBox()` on a node that is not laid out yet (detached, offscreen
+ * virtual row, fonts not ready) reports garbage instead — hundreds of px — and
+ * the expansion is permanent, because the host only re-mounts when the fence
+ * text changes. Past the ceiling the measurement is not trustworthy, so the
+ * authored viewBox wins.
+ */
+function maxViewBoxGrowth(current: { width: number; height: number }): {
+  width: number
+  height: number
+} {
+  return {
+    width: Math.max(96, current.width * 0.4),
+    height: Math.max(96, current.height * 0.4),
+  }
+}
+
+/**
+ * Pad only the edges the content actually crosses, and refuse implausible
+ * growth.
+ *
+ * Padding every edge unconditionally added 32px of height and shifted every
+ * diagram 16px down even when the content fit the box exactly.
+ *
+ * Returns the grown box, or `null` when the authored viewBox should be kept.
+ */
+function growViewBoxToContent(
+  current: { x: number; y: number; width: number; height: number },
+  content: { minX: number; minY: number; maxX: number; maxY: number }
+): { x: number; y: number; width: number; height: number } | null {
+  const EPS = 0.5
+  const right = current.x + current.width
+  const bottom = current.y + current.height
+  const overLeft = current.x - content.minX
+  const overTop = current.y - content.minY
+  const overRight = content.maxX - right
+  const overBottom = content.maxY - bottom
+  if (
+    overLeft <= EPS &&
+    overTop <= EPS &&
+    overRight <= EPS &&
+    overBottom <= EPS
+  ) {
+    return null
+  }
+
+  const nextX =
+    overLeft > EPS ? Math.min(current.x, content.minX - VIEWBOX_FIT_PAD) : current.x
+  const nextY =
+    overTop > EPS ? Math.min(current.y, content.minY - VIEWBOX_FIT_PAD) : current.y
+  const nextRight =
+    overRight > EPS ? Math.max(right, content.maxX + VIEWBOX_FIT_PAD) : right
+  const nextBottom =
+    overBottom > EPS ? Math.max(bottom, content.maxY + VIEWBOX_FIT_PAD) : bottom
+  const next = {
+    x: nextX,
+    y: nextY,
+    width: nextRight - nextX,
+    height: nextBottom - nextY,
+  }
+
+  const cap = maxViewBoxGrowth(current)
+  if (
+    next.width - current.width > cap.width ||
+    next.height - current.height > cap.height
+  ) {
+    return null
+  }
+  return next
+}
+
+/**
  * Models often undersize `viewBox` (content drawn below the box → bottom clipped).
  * Expand the viewBox from common geometry attributes before mount.
  */
@@ -589,23 +663,10 @@ export function fitSvgViewBoxToAttributedContent(svg: string): string {
     }
   }
 
-  const nextX = Math.min(current.x, minX - VIEWBOX_FIT_PAD)
-  const nextY = Math.min(current.y, minY - VIEWBOX_FIT_PAD)
-  const nextMaxX = Math.max(current.x + current.width, maxX + VIEWBOX_FIT_PAD)
-  const nextMaxY = Math.max(current.y + current.height, maxY + VIEWBOX_FIT_PAD)
-  const nextW = nextMaxX - nextX
-  const nextH = nextMaxY - nextY
+  const next = growViewBoxToContent(current, { minX, minY, maxX, maxY })
+  if (!next) return svg
 
-  if (
-    nextW <= current.width + 0.5 &&
-    nextH <= current.height + 0.5 &&
-    nextX >= current.x - 0.5 &&
-    nextY >= current.y - 0.5
-  ) {
-    return svg
-  }
-
-  const nextVb = `${roundVb(nextX)} ${roundVb(nextY)} ${roundVb(nextW)} ${roundVb(nextH)}`
+  const nextVb = `${roundVb(next.x)} ${roundVb(next.y)} ${roundVb(next.width)} ${roundVb(next.height)}`
   return svg.replace(vbMatch[0], `viewBox=${vbMatch[1]}${nextVb}${vbMatch[1]}`)
 }
 
@@ -626,33 +687,33 @@ export function applySvgMountLayout(
 ): void {
   if (opts?.cropToContent) {
     cropSvgViewBoxToContentBBox(root)
-  } else {
+  } else if (!cropSvgViewBoxToContentBBox(root, { minSavedRatio: 0.2 })) {
+    // Trim dead canvas only when it is worth it (a viewBox carrying far more
+    // empty space than drawing). Pasted / exported SVGs often ship one: the
+    // drawing sits at the top and the rest of the box renders as a blank slab
+    // in the middle of the card. Below the threshold the authored padding is
+    // intentional, so leave it and only grow if content overflows.
     expandSvgViewBoxFromDomBBox(root)
   }
   const size = intrinsicSvgSizeFromViewBox(root.getAttribute('viewBox'))
-  // Authors may ship responsive sizing (e.g. Mermaid emits width="100%" plus
-  // `style="max-width: Npx"`). Forcing the raw viewBox pixel width then
-  // overflows narrow containers — the diagram gets pinned to the top-left
-  // corner and clipped on the right. Respect their responsive intent.
-  // (Bare width="100%" without a max-width cap still means "crush to container"
-  // — keep forcing the intrinsic pixel size for that case.)
-  const maxWidthCap = root.style.maxWidth
-  const hasMaxWidthCap =
-    maxWidthCap !== undefined && maxWidthCap !== '' && maxWidthCap !== 'none'
-  const responsive = root.getAttribute('width') === '100%' && hasMaxWidthCap
-  if (responsive) {
-    root.style.width = '100%'
-    root.style.height = 'auto'
-    // keep the author's max-width cap so wide diagrams scale down, not up
-    if (opts?.cropToContent && size) {
-      root.style.maxWidth = `${size.width}px`
-    }
-  } else if (size) {
+  // One sizing rule for every diagram, whoever authored it. Mermaid ships
+  // `width="100%"` plus `style="max-width: Npx"`; keeping that percentage meant
+  // the element contributed no intrinsic width, so a `w-fit` user bubble
+  // collapsed onto its text and the diagram rendered at the 300px replaced-
+  // element default. A pixel width plus `max-width: 100%` gives the same
+  // fit-to-card result everywhere and cannot overflow the card.
+  if (size) {
     root.setAttribute('width', String(size.width))
     root.setAttribute('height', String(size.height))
+    // Keep the pixel width rather than `width: 100%`: user-message bubbles are
+    // `w-fit` (shrink-to-fit), and a percentage width contributes no intrinsic
+    // size, so the bubble collapsed onto the text and the diagram shrank to a
+    // thumbnail. A pixel width feeds the bubble's max-content calculation; the
+    // bubble grows to hold it and `max-width: 100%` still shrinks it when the
+    // bubble hits its own cap (or the card is narrower than the diagram).
     root.style.width = `${size.width}px`
     root.style.height = 'auto'
-    root.style.maxWidth = 'none'
+    root.style.maxWidth = '100%'
   }
   if (!root.getAttribute('overflow')) {
     root.setAttribute('overflow', 'visible')
@@ -693,23 +754,11 @@ export function expandSvgViewBoxFromDomBBox(root: SVGElement): void {
   }
   if (!saw) return
 
-  const nextX = Math.min(current.x, minX - VIEWBOX_FIT_PAD)
-  const nextY = Math.min(current.y, minY - VIEWBOX_FIT_PAD)
-  const nextMaxX = Math.max(current.x + current.width, maxX + VIEWBOX_FIT_PAD)
-  const nextMaxY = Math.max(current.y + current.height, maxY + VIEWBOX_FIT_PAD)
-  const nextW = nextMaxX - nextX
-  const nextH = nextMaxY - nextY
-  if (
-    nextW <= current.width + 0.5 &&
-    nextH <= current.height + 0.5 &&
-    nextX >= current.x - 0.5 &&
-    nextY >= current.y - 0.5
-  ) {
-    return
-  }
+  const next = growViewBoxToContent(current, { minX, minY, maxX, maxY })
+  if (!next) return
   root.setAttribute(
     'viewBox',
-    `${roundVb(nextX)} ${roundVb(nextY)} ${roundVb(nextW)} ${roundVb(nextH)}`
+    `${roundVb(next.x)} ${roundVb(next.y)} ${roundVb(next.width)} ${roundVb(next.height)}`
   )
 }
 
@@ -809,12 +858,17 @@ function bboxInSvgUserSpace(
  * Shrink (or expand) viewBox to the rendered graph plus padding.
  * Mermaid often emits a tall/wide canvas with the flowchart sitting off-center.
  */
-export function cropSvgViewBoxToContentBBox(root: SVGElement): void {
+export function cropSvgViewBoxToContentBBox(
+  root: SVGElement,
+  opts?: { minSavedRatio?: number }
+): boolean {
   const current = intrinsicSvgSizeFromViewBox(root.getAttribute('viewBox'))
-  if (!current) return
-  if (!(root instanceof SVGSVGElement)) {
+  if (!current) return false
+  // `SVGSVGElement` is absent in node (non-DOM) runs, and these tests pass
+  // plain mocks; fall back to the grow-only path there.
+  if (typeof SVGSVGElement === 'undefined' || !(root instanceof SVGSVGElement)) {
     expandSvgViewBoxFromDomBBox(root)
-    return
+    return false
   }
 
   let minX = Number.POSITIVE_INFINITY
@@ -846,12 +900,12 @@ export function cropSvgViewBoxToContentBBox(root: SVGElement): void {
   } catch (err) {
     console.warn('[markdownSvg] getBBox viewBox crop skipped', err)
     expandSvgViewBoxFromDomBBox(root)
-    return
+    return false
   }
 
   if (!Number.isFinite(minX) || maxX - minX < 8 || maxY - minY < 8) {
     expandSvgViewBoxFromDomBBox(root)
-    return
+    return false
   }
 
   const nextX = minX - VIEWBOX_FIT_PAD
@@ -863,7 +917,14 @@ export function cropSvgViewBoxToContentBBox(root: SVGElement): void {
     && Math.abs(nextY - current.y) <= 0.5
     && Math.abs(nextW - current.width) <= 0.5
     && Math.abs(nextH - current.height) <= 0.5
-  if (unchanged) return
+  if (unchanged) return false
+
+  // How much blank canvas this drops. A diagram with a normal 16px gutter
+  // saves single digits; a pasted export with a stray canvas saves most of it.
+  const savedRatio =
+    1 - (nextW * nextH) / Math.max(1, current.width * current.height)
+  const minSaved = opts?.minSavedRatio ?? 0
+  if (savedRatio < minSaved) return false
 
   root.setAttribute(
     'viewBox',
@@ -873,4 +934,5 @@ export function cropSvgViewBoxToContentBBox(root: SVGElement): void {
     '[markdownSvg] cropped viewBox to content',
     `${roundVb(current.width)}x${roundVb(current.height)} → ${roundVb(nextW)}x${roundVb(nextH)}`
   )
+  return true
 }

@@ -308,6 +308,24 @@ function chartHostHtml(raw: string, valid: boolean): string {
   )
 }
 
+/**
+ * Turn a pasted `<svg>…</svg>` block into a diagram card, or `null` when the
+ * markup is not a standalone SVG.
+ *
+ * A bare SVG has a viewBox ratio but no intrinsic width, so CSS resolves its
+ * `width: auto` against the containing block — the same as `width: 100%`. That
+ * percentage contributes nothing to a `w-fit` user bubble's max-content, so the
+ * bubble collapsed onto its text and the diagram shrank to a thumbnail. Routing
+ * it through the same host as a ```svg fence gives it a pixel width, the card
+ * chrome and the zoom overlay.
+ */
+function bareSvgCard(markup: string): string | null {
+  const trimmed = markup.trim()
+  if (!/^<svg\b/i.test(trimmed) || !/<\/svg>$/i.test(trimmed)) return null
+  const parsed = tryParseSvgFence(trimmed)
+  return parsed.ok ? svgHostHtml(parsed.svg, true) : null
+}
+
 function svgHostHtml(raw: string, valid: boolean): string {
   const encoded = encodeSvgConfigAttr(raw.trim() || STREAMING_SVG_STUB)
   const stateClass = valid ? '' : ' md-svg--invalid'
@@ -448,6 +466,10 @@ marked.use({
   renderer: {
     paragraph({ tokens }) {
       const html = this.parser.parseInline(tokens)
+      // A single-line `<svg>…</svg>` parses as inline HTML inside a paragraph,
+      // so the block-level `html` renderer below never sees it.
+      const card = bareSvgCard(html)
+      if (card) return card
       const kind = classifyMarkdownParagraph(tokens)
       if (kind === 'title') {
         return `<p class="md-section-title">${html}</p>\n`
@@ -468,6 +490,20 @@ marked.use({
         body +
         '</tbody></table></div>'
       )
+    },
+    /**
+     * A pasted `<svg>…</svg>` block goes through the diagram pipeline instead of
+     * being dropped in as raw markup.
+     *
+     * A bare SVG has a viewBox ratio but no intrinsic width, so CSS resolves its
+     * `width: auto` against the containing block — exactly like `width: 100%`.
+     * That percentage contributes nothing to a `w-fit` user bubble's max-content,
+     * so the bubble collapsed onto its text and the diagram shrank to a
+     * thumbnail. Routing it through `svgHostHtml` gives it the same card, pixel
+     * width and zoom overlay as a ```svg fence.
+     */
+    html({ text }) {
+      return bareSvgCard(text) ?? text
     },
     code({ text, lang, escaped }) {
       const langString = (lang || '').match(/^\S*/)?.[0] || ''

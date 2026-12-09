@@ -116,7 +116,7 @@ describe('intrinsicSvgSizeFromViewBox / applySvgMountLayout', () => {
     expect(intrinsicSvgSizeFromViewBox(null)).toBeNull()
   })
 
-  it('sizes the root from viewBox and clears percentage width crush', () => {
+  it('fits the card: width 100% capped at the authored viewBox width', () => {
     const style: Record<string, string> = {}
     const attrs = new Map<string, string>([
       ['viewBox', '0 0 760 300'],
@@ -133,12 +133,14 @@ describe('intrinsicSvgSizeFromViewBox / applySvgMountLayout', () => {
     applySvgMountLayout(svg)
     expect(attrs.get('width')).toBe('760')
     expect(attrs.get('height')).toBe('300')
+    // Pixel width feeds a `w-fit` bubble's max-content; max-width caps it so
+    // the card never overflows.
     expect(style.width).toBe('760px')
-    expect(style.maxWidth).toBe('none')
+    expect(style.maxWidth).toBe('100%')
     expect(attrs.get('overflow')).toBe('visible')
   })
 
-  it('keeps responsive width/max-width for mermaid-style svg', () => {
+  it('sizes a mermaid-style svg the same way as any other diagram', () => {
     const style: Record<string, string> = { width: '', maxWidth: '2279.875px' }
     const attrs = new Map<string, string>([
       ['viewBox', '0 0 2279.875 480.8'],
@@ -153,10 +155,12 @@ describe('intrinsicSvgSizeFromViewBox / applySvgMountLayout', () => {
       querySelectorAll: () => [],
     } as unknown as SVGElement
     applySvgMountLayout(svg)
-    expect(attrs.get('width')).toBe('100%')
-    expect(attrs.has('height')).toBe(false)
-    expect(style.width).toBe('100%')
-    expect(style.maxWidth).toBe('2279.875px')
+    // Mermaid's own `width="100%"` used to survive, which made the element
+    // contribute no intrinsic width — fine in a block card, a thumbnail in a
+    // `w-fit` user bubble. Pixel width + 100% cap is the single rule now.
+    expect(attrs.get('width')).toBe('2279.875')
+    expect(style.width).toBe('2279.875px')
+    expect(style.maxWidth).toBe('100%')
     expect(attrs.get('overflow')).toBe('visible')
   })
 
@@ -183,9 +187,41 @@ describe('intrinsicSvgSizeFromViewBox / applySvgMountLayout', () => {
       expect(svb!.height).toBeGreaterThan(260)
     }
   })
+
+  it('keeps the authored viewBox when the attributed content fits it', () => {
+    const raw = `<svg viewBox="0 0 800 540" xmlns="http://www.w3.org/2000/svg">
+  <rect x="0" y="0" width="800" height="540" fill="#FFFFFF"/>
+  <text x="34" y="42" font-size="12">title</text>
+</svg>`
+    expect(fitSvgViewBoxToAttributedContent(raw)).toBe(raw)
+  })
+
+  it('pads only the edge the attributed content crosses', () => {
+    const raw = `<svg viewBox="0 0 400 200" xmlns="http://www.w3.org/2000/svg">
+  <rect x="0" y="0" width="400" height="200" fill="#FFFFFF"/>
+  <rect x="380" y="20" width="60" height="20" fill="#EEEEEE"/>
+</svg>`
+    const vb = intrinsicSvgSizeFromViewBox(
+      fitSvgViewBoxToAttributedContent(raw).match(/viewBox="([^"]+)"/)?.[1]
+    )
+    expect(vb).not.toBeNull()
+    expect(vb!.x).toBe(0)
+    expect(vb!.y).toBe(0)
+    expect(vb!.width).toBe(456)
+    expect(vb!.height).toBe(200)
+  })
+
+  it('ignores attributed content that would grow the box past the cap', () => {
+    const raw = `<svg viewBox="0 0 800 540" xmlns="http://www.w3.org/2000/svg">
+  <rect x="0" y="0" width="800" height="540" fill="#FFFFFF"/>
+  <rect x="0" y="900" width="10" height="10" fill="#EEEEEE"/>
+</svg>`
+    expect(fitSvgViewBoxToAttributedContent(raw)).toBe(raw)
+  })
 })
 
 describe('parseMarkdown svg fences', () => {
+
   it('emits an md-svg host for valid svg', () => {
     const src =
       '```svg\n' +

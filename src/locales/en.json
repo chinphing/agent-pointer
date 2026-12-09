@@ -391,6 +391,9 @@
     "selectedCount": "Selected {count}",
     "selectedList": "Selected: {items}",
     "askUserBannerRemaining": "{count} more waiting",
+    "askUserQuestionsTitle": "Needs your confirmation",
+    "askUserPartialHint": "You can answer the rest later",
+    "askUserSubmit": "Submit",
     "milestoneWithPreview": "Milestone {preview}",
     "expandLines": "┄ Expand {count} lines ┄",
     "downloadFile": "Download {name}",
@@ -460,7 +463,16 @@
     },
     "attachmentTooLarge": "\"{fileName}\" exceeds the {limitMb} MB limit",
     "videoCompressConfirm": "Video \"{fileName}\" is about {sizeMb} MB.\n\nFiles over {limitMb} MB cannot upload directly. Pointer will compress the video below {limitMb} MB before upload; frame rate and resolution may drop.\n\nContinue?",
-    "videoCompressing": "Compressing and uploading \"{fileName}\"…"
+    "videoCompressing": "Compressing and uploading \"{fileName}\"…",
+    "askUserOtherPlaceholder": "Other… (type it)",
+    "askUserLateHint": "Timed out — your answer is sent as a new message",
+    "askUserProgress": "{done}/{total} filled",
+    "askUserUnanswered": "Not answered",
+    "askUserOtherShort": "Other",
+    "askUserInputPlaceholder": "Type here",
+    "askFenceInvalid": "This card's content is malformed",
+    "askUserFenceHint": "Sent as a new message; you can fill the rest later",
+    "askUserAsyncHint": "Your answer arrives as a new message"
   },
   "agents": {
     "general": "General",

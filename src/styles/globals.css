@@ -788,11 +788,6 @@
   line-height: 1.3;
   letter-spacing: -0.02em;
 }
-.md-body .md-lead {
-  display: block;
-  margin-bottom: 0.2em;
-  line-height: 1.4;
-}
 .md-body blockquote {
   margin: 0.85em 0;
   padding: 0.1em 0 0.1em 0.85em;
@@ -1119,7 +1114,11 @@ html.light .token-keyword {
 .md-body .md-svg-frame,
 .md-body .md-mermaid-frame {
   @apply w-full px-3 pt-3 pb-2;
-  overflow: auto;
+  /* Diagrams are fit-to-card now (see applySvgMountLayout), so there is nothing
+     to scroll horizontally. `clip` on x also kills the phantom scrollbar that
+     sub-pixel widths produce when `overflow: auto` rounds up. */
+  overflow-x: clip;
+  overflow-y: visible;
   border-radius: inherit;
   /* Isolate from `.md-body` prose so inherited font-size / line-height /
      overflow-wrap do not change SVG text metrics vs the authored layout. */
@@ -1135,9 +1134,12 @@ html.light .token-keyword {
 .md-body .md-svg-frame > svg,
 .md-body .md-mermaid-frame > svg {
   display: block;
-  /* Prefer authored viewBox pixel width (set on mount); allow horizontal scroll
-     instead of crushing long labels with max-width: 100%. */
-  max-width: none;
+  /* Authored viewBox pixel width (set on mount) is the preferred size, but never
+     wider than the card. A pixel width (not `100%`) also feeds the max-content
+     of a `w-fit` user bubble, so the bubble grows to hold the diagram instead of
+     collapsing onto its text. Wide diagrams scale down; clicking opens the zoom
+     overlay at full size. */
+  max-width: 100%;
   height: auto;
   margin: 0 auto;
 }

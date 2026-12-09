@@ -1,4 +1,5 @@
 import { marked, type Token } from 'marked'
+import { askHostHtml, isAskFenceLang } from './markdownAsk'
 import {
   encodeChartConfigAttr,
   isChartFenceLang,
@@ -308,6 +309,24 @@ function chartHostHtml(raw: string, valid: boolean): string {
   )
 }
 
+/**
+ * Turn a pasted `<svg>…</svg>` block into a diagram card, or `null` when the
+ * markup is not a standalone SVG.
+ *
+ * A bare SVG has a viewBox ratio but no intrinsic width, so CSS resolves its
+ * `width: auto` against the containing block — the same as `width: 100%`. That
+ * percentage contributes nothing to a `w-fit` user bubble's max-content, so the
+ * bubble collapsed onto its text and the diagram shrank to a thumbnail. Routing
+ * it through the same host as a ```svg fence gives it a pixel width, the card
+ * chrome and the zoom overlay.
+ */
+function bareSvgCard(markup: string): string | null {
+  const trimmed = markup.trim()
+  if (!/^<svg\b/i.test(trimmed) || !/<\/svg>$/i.test(trimmed)) return null
+  const parsed = tryParseSvgFence(trimmed)
+  return parsed.ok ? svgHostHtml(parsed.svg, true) : null
+}
+
 function svgHostHtml(raw: string, valid: boolean): string {
   const encoded = encodeSvgConfigAttr(raw.trim() || STREAMING_SVG_STUB)
   const stateClass = valid ? '' : ' md-svg--invalid'
@@ -422,8 +441,6 @@ export function stabilizeStreamingMermaidFences(src: string): string {
 }
 
 /** After a leading `**…**`, these openers mean “title then body”. */
-const PARAGRAPH_LEAD_SEP_RE = /^\s*(?:[—–―−]|-{1,2}\s|：|:)/
-
 function significantParagraphTokens(tokens: Token[]): Token[] {
   return tokens.filter(t => {
     if (t.type === 'space') return false
@@ -433,38 +450,30 @@ function significantParagraphTokens(tokens: Token[]): Token[] {
 }
 
 /**
- * LLM markdown often uses a lone `**Section**` or `**Item** — body`
- * instead of ATX headings. Classify so CSS can open the hierarchy.
+ * A paragraph that is **only** bold (`**小节标题**` on its own line) is an LLM's
+ * stand-in for an ATX heading, so CSS gives it heading weight.
+ *
+ * Anything else stays a normal paragraph: markdown says bold is inline
+ * emphasis, so `**标题**：` or `**项** — 说明` must not introduce a line break
+ * the author did not write.
  */
-export function classifyMarkdownParagraph(
-  tokens: Token[]
-): 'title' | 'lead' | null {
+export function classifyMarkdownParagraph(tokens: Token[]): 'title' | null {
   const sig = significantParagraphTokens(tokens)
-  if (sig.length === 0) return null
-  if (sig[0]!.type !== 'strong') return null
-  if (sig.length === 1) return 'title'
-  const first = sig[0]!
-  const rest = tokens
-    .slice(tokens.indexOf(first) + 1)
-    .map(t => t.raw ?? '')
-    .join('')
-  return PARAGRAPH_LEAD_SEP_RE.test(rest) ? 'lead' : null
+  if (sig.length !== 1) return null
+  return sig[0]!.type === 'strong' ? 'title' : null
 }
 
 marked.use({
   renderer: {
     paragraph({ tokens }) {
       const html = this.parser.parseInline(tokens)
+      // A single-line `<svg>…</svg>` parses as inline HTML inside a paragraph,
+      // so the block-level `html` renderer below never sees it.
+      const card = bareSvgCard(html)
+      if (card) return card
       const kind = classifyMarkdownParagraph(tokens)
       if (kind === 'title') {
         return `<p class="md-section-title">${html}</p>\n`
-      }
-      if (kind === 'lead') {
-        const wrapped = html.replace(
-          /^(<strong>[\s\S]*?<\/strong>)/,
-          '<span class="md-lead">$1</span>'
-        )
-        return `<p>${wrapped}</p>\n`
       }
       return `<p>${html}</p>\n`
     },
@@ -482,6 +491,20 @@ marked.use({
         body +
         '</tbody></table></div>'
       )
+    },
+    /**
+     * A pasted `<svg>…</svg>` block goes through the diagram pipeline instead of
+     * being dropped in as raw markup.
+     *
+     * A bare SVG has a viewBox ratio but no intrinsic width, so CSS resolves its
+     * `width: auto` against the containing block — exactly like `width: 100%`.
+     * That percentage contributes nothing to a `w-fit` user bubble's max-content,
+     * so the bubble collapsed onto its text and the diagram shrank to a
+     * thumbnail. Routing it through `svgHostHtml` gives it the same card, pixel
+     * width and zoom overlay as a ```svg fence.
+     */
+    html({ text }) {
+      return bareSvgCard(text) ?? text
     },
     code({ text, lang, escaped }) {
       const langString = (lang || '').match(/^\S*/)?.[0] || ''
@@ -510,6 +533,9 @@ marked.use({
         const incomplete = !raw.includes('</svg>')
         if (parseStreamingSvgs && incomplete) return STREAMING_SVG_HOST_HTML
         return svgHostHtml(raw, false)
+      }
+      if (isAskFenceLang(langString)) {
+        return askHostHtml(text.replace(/\n$/, ''))
       }
       if (isHtmlFenceLang(langString)) {
         // Render ```html as HTML (tables with colgroup widths, etc.) — not a code card.
@@ -648,6 +674,17 @@ function rememberMarkdownParse(key: string, sourceChars: number, html: string): 
  * Results are cached per source + streaming flags (see the cache constants), so
  * re-rendering an unchanged message costs one `Map` lookup.
  */
+/**
+ * Inline-only markdown (bold, code, links) — no block wrappers.
+ *
+ * Used where a note has to sit on one line inside a form row: `parseMarkdown`
+ * would wrap the result in `<p>` and break the row layout.
+ */
+export function parseInlineMarkdown(src: string): string {
+  if (!src.trim()) return ''
+  return marked.parseInline(src) as string
+}
+
 export function parseMarkdown(src: string, options?: ParseMarkdownOptions): string {
   if (!src.trim()) return ''
   const streamingCharts = options?.streamingCharts === true

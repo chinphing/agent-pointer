@@ -10,7 +10,8 @@ import {
   resolveAskUserBannerView,
   type AskUserBannerLinger
 } from '../../lib/askUserBanner'
-import AskUserOptions from './AskUserOptions.vue'
+import AskUserQuestions from './AskUserQuestions.vue'
+
 
 /**
  * Pending `ask_user` surface for **sub-agents**, mounted by `Composer` above the input
@@ -112,8 +113,8 @@ onBeforeUnmount(clearLingerTimer)
     >
       {{ lingerText }}
     </p>
-    <AskUserOptions
-      v-else
+    <AskUserQuestions
+      v-if="view.kind !== 'linger'"
       :tool-call="view.toolCall"
       @submitted="onSubmitted"
     />

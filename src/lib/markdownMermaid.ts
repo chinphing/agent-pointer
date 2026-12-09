@@ -405,7 +405,13 @@ export function mermaidInitializeConfig() {
     // Pure SVG labels when possible. Also pin flowchart.htmlLabels: some
     // Mermaid 11 paths still read that flag and default it to true.
     htmlLabels: false,
-    flowchart: { htmlLabels: false, useMaxWidth: true, padding: 12 },
+    // Pin the layout engine. `elkjs` is aliased to `src/lib/elkStub.ts` (it is
+    // 1.4 MB and Pointer never wanted ELK), and `downgradeElkLayout` only
+    // rewrites a *source-level* `layout: elk`. Mermaid 12 reaches for ELK by
+    // default when no layout is pinned, hit the stub, rejected, and every
+    // flowchart rendered as 图示语法错误. Pinning dagre here is what actually
+    // keeps ELK out of the path.
+    flowchart: { htmlLabels: false, useMaxWidth: true, padding: 12, layout: 'dagre' },
     theme: 'base' as const,
     darkMode: mermaidThemeScheme() === 'dark',
     look: 'classic' as const,

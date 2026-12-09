@@ -803,11 +803,25 @@ mod tests {
             .send(TsMessage::Binary(vec![1, 1, 1]))
             .await
             .expect("send frame");
-        let echoed = tokio::time::timeout(Duration::from_secs(5), client.next())
-            .await
-            .expect("echo timeout")
-            .expect("echo stream ended")
-            .expect("echo error");
+        // 保活还在跑（50ms 一个 Ping），回显之前可能先收到 Ping/Pong 控制帧：
+        // 跳过它们再取 Binary，否则这条用例会随调度抖动偶发失败。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let echoed = loop {
+            let frame = tokio::time::timeout_at(deadline, client.next())
+                .await
+                .expect("echo timeout")
+                .expect("echo stream ended")
+                .expect("echo error");
+            let _ = client.flush().await;
+            let is_echo = matches!(&frame, TsMessage::Binary(bytes) if bytes == &vec![1u8, 1, 1]);
+            if is_echo {
+                break frame;
+            }
+            match &frame {
+                TsMessage::Ping(_) | TsMessage::Pong(_) => continue,
+                other => panic!("回显前收到意外帧: {other:?}"),
+            }
+        };
         assert_eq!(echoed, TsMessage::Binary(vec![1, 1, 1]));
 
         pointer_core::env::session_env::set_pinned(conv, false);

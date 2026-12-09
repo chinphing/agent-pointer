@@ -124,7 +124,7 @@ describe('AskUserBanner', () => {
     option.click()
     await flush()
 
-    expect(vi.mocked(submitAskUser)).toHaveBeenCalledWith('tc-deep', ['选项A'])
+    expect(vi.mocked(submitAskUser)).toHaveBeenCalledWith('tc-deep', ['Q1=选项A'])
     expect(host.querySelector('[data-ask-user-banner-linger]')).toBeTruthy()
 
     // The backend flips the tool call to success while the confirmation lingers.
@@ -272,8 +272,8 @@ describe('AskUserBanner', () => {
 
     const banner = host.querySelector('[data-ask-user-banner]') as HTMLElement
     // The card keeps its own header chrome — the banner must not restyle or wrap it.
-    expect(banner.querySelector('.fence-block')).toBeTruthy()
-    expect(banner.querySelector('.fence-block-header')).toBeTruthy()
+    expect(banner.querySelector('.ask-card')).toBeTruthy()
+    expect(banner.querySelector('.ask-card-header')).toBeTruthy()
     expect(banner.className).not.toContain('composer-companion')
     expect(banner.className).not.toContain('border')
   })

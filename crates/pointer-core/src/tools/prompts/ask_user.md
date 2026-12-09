@@ -1,39 +1,89 @@
 ### `ask_user`
 
-Ask the user to choose when required information
-cannot be inferred safely.
-The tool pauses the current run until the user
-submits a choice.
+Ask only when the answer cannot be read from the workspace.
 
-- Keep questions concise and decision-oriented.
-- Provide 2–6 mutually clear options.
-- `options` must be a **JSON array of objects**
-  (`[{ "label": "…" }, …]`), never a string that
-  contains JSON text.
-- The host always offers a free-text path
-  beyond those options; you do not need to
-  add an "Other" option yourself.
-- Use `multi_select` only when several choices
-  may be combined.
-- Do not use this tool for questions answerable
-  from the workspace.
+**One shape.** Every ask is a `questions[]` array; a single
+question is an array of one.
 
-**When to use**
+```json
+{
+  "title": "差旅报销有 4 项待确认",
+  "questions": [
+    {
+      "id": "M1",
+      "title": "经费项目",
+      "description": "Markdown under the title",
+      "kind": "enum",
+      "options": [
+        { "label": "科研启动经费", "value": "BZ2026001" },
+        { "label": "论文版面费", "value": "BZ2026031" }
+      ],
+      "allow_other": true,
+      "default": "BZ2026001"
+    },
+    { "id": "M4", "title": "每日标准", "kind": "number", "unit": "元/天" }
+  ],
+  "timeout_secs": 0
+}
+```
 
-- Consent before delegating desktop control
-  (`computer`): call this tool — do **not** ask
-  consent in plain assistant text.
-- Irreversible, security-sensitive, or
-  product-ambiguous choices that need a clear pick.
+- `kind`: `enum` | `string` | `number` | `boolean` | `date`.
+  Only `enum` takes `options` (2–6).
+- `label` is shown, `value` is returned. Set `value` when the
+  display text is not the machine key (budget id, card
+  number); values are unique per question.
+- `allow_other` (enum, default `true`) lets the user type an
+  answer outside the list.
+- `default` pre-selects, by `value` then by `label`.
+- `id` is the answer key — keep it stable (`M1`, `M3`…). Omit
+  it and the runtime assigns `Q1`, `Q2`…
+- `title`, `description`, `intro`, `outro` are Markdown.
+  Tables and long prose belong in the reply body, not `intro`.
 
-**When not to use**
+**Three ways to ask.**
 
-- The user already clearly asked you to control
-  the desktop for **this** task (that is consent).
-- Questions one workspace tool call can answer.
+| Form | Use when |
+|---|---|
+| tool call | you need the answer in this turn |
+| `ask` fence | the card sits between your own paragraphs |
+| `file` | the payload is long — pass a path or attachment id |
 
-**Computer-consent options (example shape)**
+````
+材料我核对完了，住宿那笔缺凭证：
 
-- Allow desktop control for this task
-- Instructions only (no desktop control)
-- Cancel
+```ask
+{ "title": "差旅报销有 4 项待确认", "questions": [ … ] }
+```
+
+凭证补好后我按你的选择重跑。
+````
+
+A fence is not a tool call: the turn does not wait, and the
+answer arrives as a user message. Ask once — never call
+`ask_user` and write a fence for the same questions.
+
+`file` carries the same fields; `timeout_secs` stays in the
+call and wins over the file:
+
+```json
+{ "file": "cases/916139/stage-5/ask.json", "timeout_secs": 0 }
+```
+
+**Answers.** Keyed by question id, carrying both forms:
+
+```json
+{ "answers": { "M1": { "label": "科研启动经费", "value": "BZ2026001" } },
+  "unanswered": ["M4"] }
+```
+
+Multi-select returns an array. Partial is normal: never
+invent a value for a skipped question — `unanswered` lists
+them.
+
+**`timeout_secs`.**
+
+- omit → channel default (IM 600s, desktop until answered)
+- `0` → return `{"status":"asked"}` and end the turn; the
+  reply arrives later as a user message. Do not re-ask,
+  assume, or continue.
+- `N` → block at most N seconds, then `{"timed_out": true}`.

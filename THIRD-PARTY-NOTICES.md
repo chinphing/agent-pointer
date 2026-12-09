@@ -984,7 +984,7 @@ Generated from 165 JavaScript package(s) and 948 Rust crate(s).
 - serde_core 1.0.228 — https://github.com/serde-rs/serde
 - serde_derive 1.0.228 — https://github.com/serde-rs/serde
 - serde_derive_internals 0.29.1 — https://github.com/serde-rs/serde
-- serde_json 1.0.151 — https://github.com/serde-rs/json
+- serde_json 1.0.157 — https://github.com/serde-rs/json
 - serde_path_to_error 0.1.20 — https://github.com/dtolnay/path-to-error
 - serde_repr 0.1.20 — https://github.com/dtolnay/serde-repr
 - serde_spanned 0.6.9 — https://github.com/toml-rs/toml

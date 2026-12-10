@@ -37,6 +37,7 @@ question is an array of one.
 - `id` is the answer key and shows on the card. Number them
   `Q1`, `Q2`, `Q3`… in order — no descriptive ids like `M1` or
   `budget`. Omit it and the runtime assigns the same thing.
+  Only when the user explicitly asks for an id format, use that.
 - `title`, `description`, `intro`, `outro` are Markdown.
   Tables and long prose belong in the reply body, not `intro`.
 

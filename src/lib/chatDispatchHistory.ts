@@ -61,27 +61,24 @@ export function messagesForChatDispatch(
     .map(cloneWithoutRawContent)
 }
 
-export interface MessagesForPersistAppendOptions {
-  /**
-   * Message ids already treated as on-disk for a hydrated conversation.
-   * When set, only non-persisted rows are deep-cloned for `append_conversation_messages`.
-   */
-  persistedIds?: ReadonlySet<string>
-}
-
 /**
  * Messages to ship on `persistAppend` (Done / trim / send failure).
  * Callers should strip ephemeral desktop notices and wire-only attachment fields first.
+ *
+ * `position` is the only proof a row is on disk. Anything else — a dispatch
+ * watermark, a status — can be true while the row still has no place in the
+ * transcript, so rows without a position are always sent. The backend skips
+ * ids it already has and reports their position back.
+ *
+ * Scoped sub-agent rows are filtered by the watermark before they get here
+ * (`scopedStore.listUnpersistedRows`): their read API does not carry positions,
+ * so they never gain one and would otherwise be re-sent forever.
  */
-export function messagesForPersistAppend(
-  messages: ChatMessage[],
-  options?: MessagesForPersistAppendOptions
-): ChatMessage[] {
-  const persisted = options?.persistedIds
+export function messagesForPersistAppend(messages: ChatMessage[]): ChatMessage[] {
   return messages
     .filter(m => {
       if (m.status === 'pending') return false
-      if (persisted?.has(m.id)) return false
+      if (m.position != null) return false
       return true
     })
     .map(cloneWithoutRawContent)

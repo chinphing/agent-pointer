@@ -132,19 +132,24 @@ fn meta_message_count(conversation_id: &str, working_len: u32) -> u32 {
 }
 
 /// Append rows missing from SQLite, then refresh meta. Preferred write entry.
+///
+/// The returned rows cover every id the caller sent — new writes and rows that
+/// were already on disk. Only real writes touch conversation meta, so a persist
+/// pass that re-reports positions stays cheap.
 pub fn append_missing(
     conversation_id: &str,
     messages: &[ChatMessage],
 ) -> Result<Vec<conversation_store::AppendedMessageRow>> {
     let store = conversation_store::global_store()?;
     let appended = store.append_missing_messages(conversation_id, messages)?;
-    if !appended.is_empty() {
+    let written = appended.iter().filter(|row| row.appended).count();
+    if written > 0 {
         let preview = conversation_preview(messages);
         store.flush_conversation_meta(conversation_id, &preview)?;
         // O(1) primary-key read; the column is trigger-maintained.
         let count = store.message_count(conversation_id)?;
         log::info!(
-            "conversation_session: append_missing conversation_id={conversation_id} written={} db_count={count}",
+            "conversation_session: append_missing conversation_id={conversation_id} written={written} reported={} db_count={count}",
             appended.len()
         );
     }
@@ -278,15 +283,16 @@ pub fn prepare_lead_history(conversation_id: &str, history: &mut Vec<ChatMessage
 
     let append_t = Instant::now();
     let appended = store.append_missing_messages(conversation_id, history)?;
+    let written = appended.iter().filter(|row| row.appended).count();
     crate::logging::log_phase_elapsed_extra(
         "lead_history_append_missing_messages",
         conversation_id,
         append_t.elapsed().as_millis(),
-        &format!("written={} incoming={}", appended.len(), history.len()),
+        &format!("written={written} reported={} incoming={}", appended.len(), history.len()),
     );
     let gen_after = transcript_generation(conversation_id);
 
-    if appended.is_empty() {
+    if written == 0 {
         if let Some(entry) = cached {
             if entry.generation == gen_before && entry.generation == gen_after {
                 let path_t = Instant::now();
@@ -340,7 +346,7 @@ pub fn prepare_lead_history(conversation_id: &str, history: &mut Vec<ChatMessage
             let count_t = Instant::now();
             let db_count = store
                 .message_count(conversation_id)
-                .unwrap_or(entry.db_count.saturating_add(appended.len() as u32));
+                .unwrap_or(entry.db_count.saturating_add(written as u32));
             crate::logging::log_phase_elapsed_extra(
                 "lead_history_message_count",
                 conversation_id,
@@ -353,7 +359,7 @@ pub fn prepare_lead_history(conversation_id: &str, history: &mut Vec<ChatMessage
                 "lead_history_path_incremental",
                 conversation_id,
                 path_t.elapsed().as_millis(),
-                &format!("written={} added_working={added}", appended.len()),
+                &format!("written={written} added_working={added}"),
             );
             crate::logging::log_phase_elapsed_extra(
                 "lead_history_branch",
@@ -362,8 +368,7 @@ pub fn prepare_lead_history(conversation_id: &str, history: &mut Vec<ChatMessage
                 "branch=incremental",
             );
             log::info!(
-                "conversation_session: working-set cache incremental conversation_id={conversation_id} written={} added_working={added} db_messages={db_count} working_history={}",
-                appended.len(),
+                "conversation_session: working-set cache incremental conversation_id={conversation_id} written={written} added_working={added} db_messages={db_count} working_history={}",
                 history.len()
             );
             return Ok(db_count);
@@ -391,7 +396,7 @@ pub fn prepare_lead_history(conversation_id: &str, history: &mut Vec<ChatMessage
         "lead_history_path_reload",
         conversation_id,
         reload_t.elapsed().as_millis(),
-        &format!("written={}", appended.len()),
+        &format!("written={written}"),
     );
     crate::logging::log_phase_elapsed_extra(
         "lead_history_branch",
@@ -400,11 +405,10 @@ pub fn prepare_lead_history(conversation_id: &str, history: &mut Vec<ChatMessage
         "branch=reload",
     );
     log::info!(
-        "conversation_session: working-set cache miss reload conversation_id={conversation_id} db_messages={} working_history={} generation={} written={}",
+        "conversation_session: working-set cache miss reload conversation_id={conversation_id} db_messages={} working_history={} generation={} written={written}",
         db_count,
         history.len(),
         transcript_generation(conversation_id),
-        appended.len()
     );
     Ok(db_count)
 }

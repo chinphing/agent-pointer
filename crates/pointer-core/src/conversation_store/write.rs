@@ -465,17 +465,73 @@ pub fn flush_conversation_meta_in_conn(
     Ok(())
 }
 
-/// One row actually written by [`append_missing_messages_in_conn`].
+/// One row touched by [`append_missing_messages_in_conn`].
 /// Wire-only: lets the frontend attach SQLite positions to in-memory messages
 /// after `persistAppend`, without persisting position into payloads.
+///
+/// Rows that were already on disk are reported too (`appended: false`). The
+/// frontend needs their position just as much: a reply is written by the
+/// backend mid-turn, so by the time the frontend persists it the id already
+/// exists — and without a position the row has no place in the transcript.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppendedMessageRow {
     pub message_id: String,
     pub position: i64,
+    pub appended: bool,
+}
+
+/// Positions of rows that already exist, keyed by message id.
+///
+/// Only called for the ids `append_missing` skipped, so this stays a short
+/// `IN` list. It reads `position`, so unlike [`existing_message_ids_for`] it
+/// does touch table rows — keep it off the hot path.
+fn existing_positions_for(
+    conn: &Connection,
+    conversation_id: &str,
+    message_ids: &[&str],
+) -> Result<std::collections::HashMap<String, i64>> {
+    let mut positions: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    if message_ids.is_empty() {
+        return Ok(positions);
+    }
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let unique: Vec<&str> = message_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(id))
+        .collect();
+    for chunk in unique.chunks(EXISTING_ID_LOOKUP_CHUNK) {
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT message_id, position FROM messages \
+             WHERE conversation_id = ?1 AND message_id IN ({placeholders})"
+        );
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        params.push(&conversation_id as &dyn rusqlite::ToSql);
+        for id in chunk {
+            params.push(id as &dyn rusqlite::ToSql);
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (id, pos) = row?;
+            positions.insert(id, pos);
+        }
+    }
+    Ok(positions)
 }
 
 /// P0: append messages whose ids are not yet in the DB.
+///
+/// Also reports the position of rows that were already there, so the caller can
+/// place every row it sent. The write loop is unchanged — duplicate ids inside
+/// one batch keep their existing behavior.
 pub fn append_missing_messages_in_conn(
     conn: &Connection,
     conversation_id: &str,
@@ -490,8 +546,10 @@ pub fn append_missing_messages_in_conn(
     let existing = existing_message_ids_for(conn, conversation_id, &candidate_ids)?;
     let mut pos = max_message_position(conn, conversation_id)?;
     let mut appended: Vec<AppendedMessageRow> = Vec::new();
+    let mut already_on_disk: Vec<&str> = Vec::new();
     for msg in messages {
         if existing.contains(&msg.id) {
+            already_on_disk.push(msg.id.as_str());
             continue;
         }
         pos += 1;
@@ -499,12 +557,24 @@ pub fn append_missing_messages_in_conn(
         appended.push(AppendedMessageRow {
             message_id: msg.id.clone(),
             position: pos,
+            appended: true,
         });
+    }
+    if !already_on_disk.is_empty() {
+        let known = existing_positions_for(conn, conversation_id, &already_on_disk)?;
+        // Keyed by id, so a duplicate id in one batch reports its position once.
+        for (message_id, position) in known {
+            appended.push(AppendedMessageRow {
+                message_id,
+                position,
+                appended: false,
+            });
+        }
     }
     if !appended.is_empty() {
         log::debug!(
             "conversation_store: append_missing conversation_id={conversation_id} new_messages={}",
-            appended.len()
+            appended.iter().filter(|r| r.appended).count()
         );
     }
     Ok(appended)
@@ -1280,15 +1350,22 @@ mod tests {
         );
         let first_position = rows[0].position;
 
-        // Existing ids are skipped and never reported; fresh rows continue after.
+        // Existing ids are reported with their stored position; fresh rows continue after.
         let m3 = super::super::persist::msg("m3", Role::User, "three", 103);
         let rows2 = store
             .append_missing_messages("c1", &[m1, m3.clone()])
             .unwrap();
-        assert_eq!(rows2.len(), 1, "duplicate id is skipped");
-        assert_eq!(rows2[0].message_id, "m3");
+        assert_eq!(rows2.len(), 2, "both a re-report and the fresh row are returned");
+        let fresh = rows2.iter().find(|r| r.message_id == "m3").unwrap();
+        assert!(fresh.appended, "m3 is new");
+        let replay = rows2.iter().find(|r| r.message_id == "m1").unwrap();
+        assert!(!replay.appended, "m1 was already on disk");
         assert_eq!(
-            rows2[0].position,
+            replay.position, first_position,
+            "a re-reported row keeps its stored position"
+        );
+        assert_eq!(
+            fresh.position,
             first_position + 2,
             "position continues after last row"
         );
@@ -1308,20 +1385,29 @@ mod tests {
         let rows = store
             .append_missing_messages("c1", &[fresh_a.clone(), stored_msg, fresh_b.clone()])
             .unwrap();
+        let written: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.appended)
+            .map(|r| r.message_id.as_str())
+            .collect();
         assert_eq!(
-            rows.iter()
-                .map(|r| r.message_id.as_str())
-                .collect::<Vec<_>>(),
+            written,
             vec!["m_a", "m_b"],
             "existing id is skipped; fresh ids keep batch order"
         );
-        assert!(rows[1].position > rows[0].position);
+        assert_eq!(rows.len(), 3, "the existing id is re-reported with its position");
+        assert!(rows.iter().any(|r| !r.appended));
 
-        // Idempotent: replaying the same batch writes nothing.
+        // Idempotent: replaying the same batch writes nothing, but still reports
+        // where those rows already live.
         let again = store
             .append_missing_messages("c1", &[fresh_a, fresh_b])
             .unwrap();
-        assert!(again.is_empty(), "already-stored ids are not re-reported");
+        assert!(
+            again.iter().all(|r| !r.appended),
+            "already-stored ids are not written again"
+        );
+        assert_eq!(again.len(), 2, "their positions are still reported");
     }
 
     #[test]
@@ -1399,15 +1485,20 @@ mod tests {
             batch.push(fresh);
         }
         let rows = store.append_missing_messages("c1", &batch).unwrap();
-        assert_eq!(rows.len(), 600, "only fresh ids are written");
+        let written: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.appended)
+            .map(|r| r.message_id.as_str())
+            .collect();
+        assert_eq!(written.len(), 600, "only fresh ids are written");
         assert_eq!(
-            rows.iter()
-                .map(|r| r.message_id.as_str())
-                .collect::<Vec<_>>(),
+            written,
             fresh_ids.iter().map(String::as_str).collect::<Vec<_>>(),
             "fresh ids are appended in batch order across chunks"
         );
-        assert!(rows.windows(2).all(|w| w[1].position > w[0].position));
+        let positions: Vec<i64> = rows.iter().filter(|r| r.appended).map(|r| r.position).collect();
+        assert!(positions.windows(2).all(|w| w[1] > w[0]));
+        assert_eq!(rows.len(), 1200, "stored ids are re-reported alongside the writes");
         assert_eq!(store.message_count("c1").unwrap(), 1200);
     }
 

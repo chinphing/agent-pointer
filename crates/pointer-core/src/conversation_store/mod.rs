@@ -808,7 +808,9 @@ impl ConversationStore {
         let appended = self.db.execute_write(|conn| {
             write::append_missing_messages_in_conn(conn, conversation_id, messages)
         })?;
-        if !appended.is_empty() {
+        // Only a real write invalidates the working-set cache; re-reporting the
+        // position of rows already on disk must stay a no-op.
+        if appended.iter().any(|row| row.appended) {
             crate::conversation_session::note_transcript_mutated(conversation_id);
         }
         Ok(appended)

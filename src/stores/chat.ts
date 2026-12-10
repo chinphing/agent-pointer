@@ -2762,10 +2762,7 @@ export const useChatStore = defineStore('chat', () => {
       ...stripped.messages,
       ...scopedStore.listUnpersistedRows(conversationId, persistedIds)
     ]
-    const messages = messagesForPersistAppend(
-      leadAndScoped,
-      persistedIds ? { persistedIds } : undefined
-    )
+    const messages = messagesForPersistAppend(leadAndScoped)
     if (messages.length === 0) {
       if (hydrated) {
         console.info(

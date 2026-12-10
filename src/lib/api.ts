@@ -87,10 +87,12 @@ export type ConversationMessagePage = {
   scoped?: Record<string, ChatMessage[]>
 }
 
-/** One row actually written by `append_conversation_messages` (wire-only). */
+/** One row touched by `append_conversation_messages` (wire-only). */
 export type AppendedMessageRow = {
   messageId: string
   position: number
+  /** `false` when the row was already on disk and only its position is reported. */
+  appended?: boolean
 }
 
 /** Default user-turn window for first paint / load-more / around. */

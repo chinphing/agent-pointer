@@ -10,7 +10,7 @@ question is an array of one.
   "title": "差旅报销有 4 项待确认",
   "questions": [
     {
-      "id": "M1",
+      "id": "Q1",
       "title": "经费项目",
       "description": "Markdown under the title",
       "kind": "enum",
@@ -21,7 +21,7 @@ question is an array of one.
       "allow_other": true,
       "default": "BZ2026001"
     },
-    { "id": "M4", "title": "每日标准", "kind": "number", "unit": "元/天" }
+    { "id": "Q2", "title": "每日标准", "kind": "number", "unit": "元/天" }
   ]
 }
 ```
@@ -34,8 +34,9 @@ question is an array of one.
 - `allow_other` (enum, default `true`) lets the user type an
   answer outside the list.
 - `default` pre-selects, by `value` then by `label`.
-- `id` is the answer key — keep it stable (`M1`, `M3`…). Omit
-  it and the runtime assigns `Q1`, `Q2`…
+- `id` is the answer key and shows on the card. Number them
+  `Q1`, `Q2`, `Q3`… in order — no descriptive ids like `M1` or
+  `budget`. Omit it and the runtime assigns the same thing.
 - `title`, `description`, `intro`, `outro` are Markdown.
   Tables and long prose belong in the reply body, not `intro`.
 
@@ -71,8 +72,8 @@ answer arrives as a user message. Ask once — never call
 **Answers.** Keyed by question id, carrying both forms:
 
 ```json
-{ "answers": { "M1": { "label": "科研启动经费", "value": "BZ2026001" } },
-  "unanswered": ["M4"] }
+{ "answers": { "Q1": { "label": "科研启动经费", "value": "BZ2026001" } },
+  "unanswered": ["Q2"] }
 ```
 
 Multi-select returns an array. Partial is normal: never

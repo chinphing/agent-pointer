@@ -527,6 +527,29 @@ impl OpenAIProvider {
         self
     }
 
+    /// 本次请求的 `reasoningInMessages`，并打一条来源日志（每次构建请求只打一次）。
+    ///
+    /// 取值完全委托 `effective_reasoning_in_messages`（两者同源，不会分叉）；
+    /// 日志用于区分「按 active provider 命中」与「回落到 `providers.first()`」，
+    /// 并给出 provider 级 / 模型级的原始值。
+    fn reasoning_in_messages_for_request(&self, phase: &str, dump_label: Option<&str>) -> bool {
+        let explain = crate::models::explain_reasoning_in_messages(&self.settings);
+        log::info!(
+            "reasoning_in_messages phase={} dump_label={:?} active_provider_id={:?} model={:?} value={} provider_match={} provider_id={:?} source={} provider_level={:?} model_level={:?}",
+            phase,
+            dump_label,
+            self.settings.active_provider_id,
+            self.settings.model,
+            explain.value,
+            explain.provider_match,
+            explain.provider_id,
+            explain.source,
+            explain.provider_level,
+            explain.model_level
+        );
+        explain.value
+    }
+
     fn dump_llm_round(
         &self,
         label: Option<&str>,
@@ -764,7 +787,7 @@ impl OpenAIProvider {
                 messages,
                 injected_tail,
                 system,
-                crate::models::effective_reasoning_in_messages(&self.settings),
+                self.reasoning_in_messages_for_request("chat_once", dump_label),
                 crate::models::qwen_explicit_system_cache_enabled(&self.settings),
                 crate::media::model_supports_vision(&self.settings),
                 history_scope,
@@ -1447,7 +1470,7 @@ impl OpenAIProvider {
             base_messages,
             injected_tail,
             system,
-            crate::models::effective_reasoning_in_messages(&self.settings),
+            self.reasoning_in_messages_for_request("stream_chat", dump_label),
             crate::models::qwen_explicit_system_cache_enabled(&self.settings),
             crate::media::model_supports_vision(&self.settings),
             history_scope,

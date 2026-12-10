@@ -728,10 +728,19 @@ fn sync_preserving_existing_positions(
         }
 
         let pos = if let Some(p) = insert_pos {
-            shift_positions_from(conn, conversation_id, p)?;
-            bump_positions_map(existing, p);
-            max_pos += 1;
-            p
+            if p > 0 {
+                // Share the slot of the row that must precede this one instead
+                // of pushing every later row down. `(position, id)` sorts the
+                // newer id second, which is exactly where this row belongs, and
+                // no position already reported to the UI goes stale.
+                p - 1
+            } else {
+                // Nothing precedes position 0, so there is no slot to share.
+                shift_positions_from(conn, conversation_id, p)?;
+                bump_positions_map(existing, p);
+                max_pos += 1;
+                p
+            }
         } else {
             max_pos += 1;
             max_pos
@@ -1276,7 +1285,7 @@ mod tests {
     }
 
     #[test]
-    fn short_list_sync_with_db_orphans_does_not_collide_positions() {
+    fn short_list_sync_seats_new_row_before_its_neighbour_without_moving_rows() {
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let mut conv = sample_conv("c1", "T", "hello");
@@ -1287,6 +1296,7 @@ mod tests {
             3,
         ));
         store.save_all(&[conv.clone()]).unwrap();
+        let before = positions_by_id(&dir);
 
         // Simulate post-drain short list that omits the first two rows.
         let short = vec![
@@ -1302,8 +1312,20 @@ mod tests {
             .sync_messages_ordered_with_meta("c1", &short, "p")
             .unwrap();
 
-        assert_eq!(store.count_duplicate_positions("c1").unwrap(), 0);
+        let after = positions_by_id(&dir);
+        // Rows already on disk keep their positions; the new row shares the
+        // slot of the row that must precede it.
+        for (id, pos) in &before {
+            assert_eq!(after.get(id), Some(pos), "row {id} changed position");
+        }
+        assert_eq!(after["ctx_new"], after[&conv.messages[1].id]);
         assert_eq!(store.message_count("c1").unwrap(), 4);
+
+        // And the shared slot still orders the new row ahead of its neighbour.
+        let loaded = store.load_messages("c1").unwrap();
+        let order: Vec<&str> = loaded.iter().map(|m| m.id.as_str()).collect();
+        let new_idx = order.iter().position(|id| *id == "ctx_new").unwrap();
+        assert_eq!(order[new_idx + 1], conv.messages[2].id.as_str());
     }
 
     #[test]

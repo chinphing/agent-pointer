@@ -79,6 +79,20 @@ export function insertMessageBeforeAnchor(
     insertBeforeMessageId,
     excludedMessageIds
   )
+  // Mirror the backend splice (`persist_context_compression_in_conn`): the
+  // summary takes the anchor's position and every row from there on shifts +1.
+  //
+  // Without this the in-memory positions go stale while SQLite's are already
+  // shifted, so the summary's real position ties with the anchor's old one and
+  // `createdAt` decides the tie — putting the summary *after* the row it
+  // precedes on the next re-sort (paging, hydrate merge).
+  const anchorPosition = conv.messages[insertAt]?.position
+  if (anchorPosition != null) {
+    message.position = anchorPosition
+    for (const m of conv.messages) {
+      if (m.position != null && m.position >= anchorPosition) m.position += 1
+    }
+  }
   conv.messages.splice(insertAt, 0, message)
 }
 

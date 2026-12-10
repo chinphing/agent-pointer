@@ -25,6 +25,7 @@ import {
   normalizeStaleEndedAssistantTurn,
   removeTrailingDiscardableEmptyAssistant,
   retainIncomingNewerMessages,
+  sortMessagesInTranscriptOrder,
   takeStaleErrorMessages,
   uid
 } from './helpers'
@@ -77,8 +78,35 @@ describe('chat helpers', () => {
     expect(c.messages.map(m => m.id)).toEqual(['u1', 'sum', 'a1'])
   })
 
-  it('insertMessageBeforeAnchor keeps the recorded tool-row anchor', () => {
-    const toolOnly: ChatMessage = {
+  it('insertMessageBeforeAnchor shifts positions so a re-sort keeps the summary before its anchor', () => {
+    const c = conv([
+      { id: 'u1', role: 'user', content: 'q', status: 'done', createdAt: 0, position: 10 },
+      { id: 'a1', role: 'assistant', content: '', status: 'done', createdAt: 0, position: 11, toolCalls: [] },
+      { id: 'u2', role: 'user', content: 'keep', status: 'done', createdAt: 1, position: 12 }
+    ])
+    insertMessageBeforeAnchor(c, 'u2', {
+      id: 'sum',
+      role: 'user',
+      content: '[Conversation summary (auto-compression)]\nbody',
+      status: 'done',
+      createdAt: 5
+    })
+    // Same splice the backend performs: summary takes the anchor's position and
+    // every row from there on shifts +1.
+    expect(c.messages.find(m => m.id === 'u1')?.position).toBe(10)
+    expect(c.messages.find(m => m.id === 'a1')?.position).toBe(11)
+    expect(c.messages.find(m => m.id === 'sum')?.position).toBe(12)
+    expect(c.messages.find(m => m.id === 'u2')?.position).toBe(13)
+    // The re-sort that paging / hydrate performs must keep the summary in place.
+    expect(sortMessagesInTranscriptOrder(c.messages).map(m => m.id)).toEqual([
+      'u1',
+      'a1',
+      'sum',
+      'u2'
+    ])
+  })
+
+  it('insertMessageBeforeAnchor keeps the recorded tool-row anchor', () => {    const toolOnly: ChatMessage = {
       id: 't1',
       role: 'assistant',
       content: '',

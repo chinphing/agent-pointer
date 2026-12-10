@@ -170,6 +170,26 @@ describe('handleDone', () => {
     expect(pruneOrder).toBeLessThan(persistOrder)
   })
 
+  it('被打断那次运行的 Done 被判定为残留时，仍然把它的行落库', () => {
+    // A stop sets the interrupt marker, and the stopped run's Done carries a
+    // `startedAtMs` older than it — so this branch always fires on a plain stop.
+    // Returning early skipped `persistAppend`, leaving the cancelled partial
+    // reply memory-only: no `position`, dropped by the next hydrate, and the
+    // turn rendered as an empty gap with no reply and no elapsed chip.
+    const conv = sampleConversation('conv-stale-done')
+    conv.messages = [
+      { id: 'u1', role: 'user', content: '输出1000字关于春节的作文', status: 'done', createdAt: 0, position: 8 },
+      { id: 'a1', role: 'assistant', content: '腊月二十三，灶糖的甜香……', status: 'done', createdAt: 1 }
+    ]
+    const ctx = createMockStreamHandlerContext([conv], {
+      consumeStaleDoneAfterInterrupt: () => true
+    })
+
+    handleDone(ctx, { kind: 'done', conversationId: conv.id, startedAtMs: 1 })
+
+    expect(ctx.persistAppend).toHaveBeenCalledWith(conv.id)
+  })
+
   it('成功完成时不动运行态报错条（后端失败也会发 Done）', () => {
     const conv = sampleConversation('conv-done-clear')
     conv.messages = [

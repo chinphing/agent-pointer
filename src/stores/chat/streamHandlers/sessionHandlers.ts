@@ -371,6 +371,12 @@ export function handleDone(ctx: StreamHandlerContext, e: Done) {
   // Force-send / interrupt: cancelled run's Done can arrive after the next turn started.
   if (convId && ctx.consumeStaleDoneAfterInterrupt(convId, e.startedAtMs)) {
     console.info('[chat] ignore stale Done after interrupt', { conversationId: convId })
+    // Turn bookkeeping belongs to the newer run, but the stopped run's rows are
+    // still ours to write. Skipping the append left a cancelled partial reply
+    // memory-only — no `position` — so the next hydrate dropped it and the turn
+    // rendered as nothing at all (no reply, no elapsed chip).
+    const staleConv = ctx.conversations.value.find(c => c.id === convId)
+    if (staleConv) ctx.persistAppend(convId)
     return
   }
 

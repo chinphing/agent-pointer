@@ -24,6 +24,7 @@ import {
   normalizeStaleEndedAssistantTurn,
   removeTrailingDiscardableEmptyAssistant,
   retainIncomingNewerMessages,
+  takeStaleErrorMessages,
   uid
 } from './helpers'
 
@@ -758,6 +759,37 @@ describe('chat helpers', () => {
       }
     ])
     expect(removeTrailingDiscardableEmptyAssistant(c)).toBe(true)
+    expect(c.messages).toHaveLength(0)
+  })
+
+  it('takeStaleErrorMessages drops error cards and reports their ids', () => {
+    const c = conv([
+      { id: 'u1', role: 'user', content: '发一下', status: 'done', createdAt: 0 },
+      { id: 'e1', role: 'assistant', content: '', status: 'error', createdAt: 0, errorMessage: 'boom' },
+      { id: 'a1', role: 'assistant', content: '好了', status: 'done', createdAt: 0 }
+    ])
+    expect(takeStaleErrorMessages(c)).toEqual(['e1'])
+    expect(c.messages.map(m => m.id)).toEqual(['u1', 'a1'])
+  })
+
+  it('takeStaleErrorMessages leaves the transcript alone when there is no error card', () => {
+    const c = conv([
+      { id: 'u1', role: 'user', content: '发一下', status: 'done', createdAt: 0 },
+      { id: 'a1', role: 'assistant', content: '好了', status: 'done', createdAt: 0 }
+    ])
+    const updatedAtBefore = c.updatedAt
+    expect(takeStaleErrorMessages(c)).toEqual([])
+    expect(c.messages.map(m => m.id)).toEqual(['u1', 'a1'])
+    expect(c.updatedAt).toBe(updatedAtBefore)
+  })
+
+  it('takeStaleErrorMessages removes every stacked error card', () => {
+    const c = conv([
+      { id: 'e1', role: 'assistant', content: '', status: 'error', createdAt: 0, errorMessage: 'a' },
+      { id: 'e2', role: 'assistant', content: '', status: 'error', createdAt: 0, errorMessage: 'b' },
+      { id: 'e3', role: 'assistant', content: '', status: 'error', createdAt: 0, errorMessage: 'c' }
+    ])
+    expect(takeStaleErrorMessages(c)).toEqual(['e1', 'e2', 'e3'])
     expect(c.messages).toHaveLength(0)
   })
 

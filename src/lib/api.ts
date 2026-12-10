@@ -396,6 +396,7 @@ export interface RuntimeApi {
     conversationId: string,
     messages: ChatMessage[]
   ): Promise<AppendedMessageRow[]>
+  deleteConversationMessages(conversationId: string, messageIds: string[]): Promise<number>
   onStream(
     handler: (e: StreamEvent) => void,
     conversationId?: string,
@@ -584,6 +585,7 @@ export const loadScopedSubMessagesForTrace = api.loadScopedSubMessagesForTrace
 export const saveConversationMeta = api.saveConversationMeta
 export const deleteConversation = api.deleteConversation
 export const appendConversationMessages = api.appendConversationMessages
+export const deleteConversationMessages = api.deleteConversationMessages
 export const onStream = api.onStream
 export const waitForChatStreamReady = isTauriRuntime()
   ? tauriApi.waitForChatStreamReady

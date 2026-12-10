@@ -359,6 +359,20 @@ export function removeTrailingDiscardableEmptyAssistant(conv: Conversation): boo
   return true
 }
 
+/**
+ * Drop every assistant error card from the transcript and return the removed
+ * ids. A failed turn leaves one card; once a later run completes, those cards
+ * are stale noise rather than history.
+ */
+export function takeStaleErrorMessages(conv: Conversation): string[] {
+  const stale = conv.messages.filter(m => m.role === 'assistant' && m.status === 'error')
+  if (stale.length === 0) return []
+  const drop = new Set(stale.map(m => m.id))
+  conv.messages = conv.messages.filter(m => !drop.has(m.id))
+  conv.updatedAt = Date.now()
+  return [...drop]
+}
+
 /** Close empty streaming shells that a later MessageStart replaced (overflow retry). */
 export function closeAbandonedEmptyAssistantShells(
   conv: Conversation,

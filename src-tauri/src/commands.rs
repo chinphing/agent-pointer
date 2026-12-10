@@ -1894,6 +1894,16 @@ pub fn append_conversation_messages(
     storage::append_conversation_messages(&conversation_id, &messages).map_err(|e| e.to_string())
 }
 
+/// Remove transient rows (a failed turn's error card) once a later turn succeeds.
+#[tauri::command]
+pub fn delete_conversation_messages(
+    conversation_id: String,
+    message_ids: Vec<String>,
+) -> Result<u32, String> {
+    storage::delete_conversation_messages(&conversation_id, &message_ids)
+        .map_err(|e| e.to_string())
+}
+
 // ---- Phase 5/6: cron jobs + webhook token config (desktop IPC) ----
 // These mirror the server HTTP endpoints so the frontend Automation panel
 // works identically on desktop (Tauri IPC) and web (HTTP).

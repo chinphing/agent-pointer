@@ -58,6 +58,7 @@ export function createMockStreamHandlerContext(
     persistMeta: vi.fn(),
     markMetaDirty: vi.fn(),
     persistAppend: vi.fn(),
+    pruneStaleErrorMessages: vi.fn(),
     rawContentCaptureEnabled: () => true,
     showUiToast: vi.fn(),
     patchRunState: noop,

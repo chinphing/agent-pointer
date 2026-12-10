@@ -510,6 +510,39 @@ pub fn append_missing_messages_in_conn(
     Ok(appended)
 }
 
+/// Drop a set of message rows from one conversation.
+///
+/// Used for transient rows that must not survive as history — a failed turn's
+/// error card, once a later turn proves the run works again. Positions are left
+/// untouched: later rows keep their order, and every paging cursor compares
+/// with `>` / `<`, so a gap is harmless.
+pub fn delete_messages_in_conn(
+    conn: &Connection,
+    conversation_id: &str,
+    message_ids: &[String],
+) -> Result<u32> {
+    if message_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut deleted = 0u32;
+    for id in message_ids {
+        deleted += conn.execute(
+            "DELETE FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
+            params![conversation_id, id],
+        )? as u32;
+    }
+    if deleted == 0 {
+        return Ok(0);
+    }
+    // Preview may have been built from a deleted row; rebuild from what is left.
+    let preview = stored_preview_in_conn(conn, conversation_id)?;
+    flush_conversation_meta_in_conn(conn, conversation_id, &preview)?;
+    log::info!(
+        "conversation_store: delete_messages conversation_id={conversation_id} deleted={deleted}"
+    );
+    Ok(deleted)
+}
+
 /// P0: upsert without reloading the full transcript for stats.
 pub fn upsert_message_no_refresh_in_conn(
     conn: &Connection,

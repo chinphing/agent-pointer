@@ -833,6 +833,13 @@ export async function appendConversationMessages(
   return await invoke<AppendedMessageRow[]>('append_conversation_messages', { conversationId, messages })
 }
 
+export async function deleteConversationMessages(
+  conversationId: string,
+  messageIds: string[]
+): Promise<number> {
+  return await invoke<number>('delete_conversation_messages', { conversationId, messageIds })
+}
+
 export async function onStream(
   handler: (e: StreamEvent) => void,
   _conversationId?: string,

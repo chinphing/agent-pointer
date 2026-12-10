@@ -1084,6 +1084,10 @@ async fn run() -> anyhow::Result<()> {
             post(append_conversation_messages),
         )
         .route(
+            "/api/conversations/:conversation_id/messages/delete",
+            post(delete_conversation_messages),
+        )
+        .route(
             "/api/chat/save-attachment",
             post(save_chat_attachment).layer(DefaultBodyLimit::max(
                 pointer_core::models::attachment_upload_http_body_limit(),
@@ -3862,6 +3866,24 @@ async fn append_conversation_messages(
     .map_err(|e| ApiError(anyhow::anyhow!("conversation append task failed: {e}")))?
     .map_err(ApiError)?;
     Ok(Json(appended))
+}
+
+/// Drop transient rows (a failed turn's error card) once a later turn succeeds.
+async fn delete_conversation_messages(
+    State(state): State<ServerState>,
+    axum::extract::Path(conversation_id): axum::extract::Path<String>,
+    Json(message_ids): Json<Vec<String>>,
+) -> Result<Json<u32>, ApiError> {
+    require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
+    let id_for_task = conversation_id.clone();
+    let deleted = tokio::task::spawn_blocking(move || {
+        storage::delete_conversation_messages(&id_for_task, &message_ids)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("conversation delete task failed: {e}")))?
+    .map_err(ApiError)?;
+    Ok(Json(deleted))
 }
 
 /// Build the `TriggerRequest` for `POST /api/chat`.

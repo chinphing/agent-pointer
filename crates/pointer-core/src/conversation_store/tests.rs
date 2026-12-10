@@ -3399,6 +3399,47 @@ mod tests {
         assert_count_invariant(&store, "c-count", 0);
     }
 
+    /// A failed turn's error card is transient: once a later run succeeds the
+    /// row must leave disk so it cannot reappear on reload.
+    #[test]
+    fn delete_messages_drops_error_rows_and_keeps_count_in_sync() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let conv = sample_conv("c-del", "T", "hello");
+        store.save_all(&[conv]).unwrap();
+        let extra = msg("e1", Role::Assistant, "", 5);
+        store
+            .append_missing_messages("c-del", &[extra])
+            .unwrap();
+        assert_count_invariant(&store, "c-del", 3);
+
+        let deleted = store
+            .delete_messages("c-del", &["e1".to_string()])
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert_count_invariant(&store, "c-del", 2);
+
+        // Idempotent: deleting a row that is already gone reports zero.
+        assert_eq!(
+            store
+                .delete_messages("c-del", &["e1".to_string()])
+                .unwrap(),
+            0
+        );
+        assert_count_invariant(&store, "c-del", 2);
+    }
+
+    /// Empty id list must not touch the transcript (no write, no meta flush).
+    #[test]
+    fn delete_messages_with_no_ids_is_a_noop() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let conv = sample_conv("c-del-empty", "T", "hello");
+        store.save_all(&[conv]).unwrap();
+        assert_eq!(store.delete_messages("c-del-empty", &[]).unwrap(), 0);
+        assert_count_invariant(&store, "c-del-empty", 2);
+    }
+
     #[test]
     fn message_count_column_counts_scoped_sub_agent_rows() {
         let dir = TempDir::new().unwrap();

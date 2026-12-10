@@ -814,6 +814,19 @@ impl ConversationStore {
         Ok(appended)
     }
 
+    /// Drop transient rows (a failed turn's error card) from the transcript.
+    ///
+    /// Crate-private: external crates must use [`crate::conversation_session`].
+    pub(crate) fn delete_messages(&self, conversation_id: &str, message_ids: &[String]) -> Result<u32> {
+        let deleted = self.db.execute_write(|conn| {
+            write::delete_messages_in_conn(conn, conversation_id, message_ids)
+        })?;
+        if deleted > 0 {
+            crate::conversation_session::note_transcript_mutated(conversation_id);
+        }
+        Ok(deleted)
+    }
+
     /// Ensure a dedicated cron session row exists for a cron job. Creates the
     /// `cron:{job_id}` conversation meta with the given title on first fire.
     /// Cron sessions are isolated from the user's interactive sessions: they are

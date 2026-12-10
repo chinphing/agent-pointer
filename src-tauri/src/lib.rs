@@ -641,6 +641,7 @@ pub fn run() {
             commands::delete_conversation,
             commands::save_conversation_meta,
             commands::append_conversation_messages,
+            commands::delete_conversation_messages,
             commands::list_cron_jobs,
             commands::list_cron_delivery_targets,
             commands::get_dispatcher_queue_snapshot,

@@ -151,6 +151,15 @@ pub fn append_missing(
     Ok(appended)
 }
 
+/// Delete transient transcript rows (failed-turn error cards).
+pub fn delete_messages(
+    conversation_id: &str,
+    message_ids: &[String],
+) -> Result<u32> {
+    let store = conversation_store::global_store()?;
+    store.delete_messages(conversation_id, message_ids)
+}
+
 /// Upsert one message and keep meta roughly in sync.
 pub fn upsert_message(conversation_id: &str, msg: &ChatMessage) -> Result<()> {
     let store = conversation_store::global_store()?;

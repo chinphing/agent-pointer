@@ -41,6 +41,11 @@ export interface StreamHandlerContext {
   persistMeta(): void
   markMetaDirty(id: string): void
   persistAppend(conversationId: string): void
+  /**
+   * Drop stale error cards once a run completes: a failed turn's card is
+   * transient noise, so it leaves both memory and disk.
+   */
+  pruneStaleErrorMessages(conversationId: string): void
   /** Live check: capture rawContent (debug wire data) only while the raw-content view is enabled. */
   rawContentCaptureEnabled(): boolean
   showUiToast(message: string, level: 'success' | 'warning' | 'error'): void

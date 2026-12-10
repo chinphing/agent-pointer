@@ -1162,6 +1162,17 @@ export async function appendConversationMessages(
   return appended ?? []
 }
 
+export async function deleteConversationMessages(
+  conversationId: string,
+  messageIds: string[]
+): Promise<number> {
+  const deleted = await request<number>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/messages/delete`,
+    { method: 'POST', body: JSON.stringify(messageIds) }
+  )
+  return deleted ?? 0
+}
+
 export interface PlatformSessionView {
   logged_in: boolean
   expires_at?: number | null

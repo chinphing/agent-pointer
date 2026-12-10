@@ -12,6 +12,7 @@ import {
   saveConversationMeta,
   deleteConversation as deleteConversationApi,
   appendConversationMessages,
+  deleteConversationMessages,
   saveChatAttachment,
   getDispatcherQueueSnapshot,
   loadProjects,
@@ -163,6 +164,7 @@ import {
   normalizeStaleEndedAssistantTurn,
   removeAssistantMessage,
   retainIncomingNewerMessages,
+  takeStaleErrorMessages,
   uid
 } from './chat/helpers'
 import {
@@ -2742,6 +2744,24 @@ export const useChatStore = defineStore('chat', () => {
       .catch(e => console.error('append messages error', e))
   }
 
+  /**
+   * A failed run leaves an error card in the transcript. Once a later run
+   * completes, that card is stale noise: drop it from memory and from disk so
+   * it does not reappear after reload.
+   */
+  function pruneStaleErrorMessages(conversationId: string) {
+    const conv = conversations.value.find(c => c.id === conversationId)
+    if (!conv) return
+    const staleIds = takeStaleErrorMessages(conv)
+    if (staleIds.length === 0) return
+    // Delete unconditionally: the persisted watermark is written before the
+    // append round-trip, so a row can be marked persisted without ever landing
+    // on disk — trusting the watermark would leak those rows back on reload.
+    void deleteConversationMessages(conversationId, staleIds).catch(e =>
+      console.warn('[chat] prune stale error messages failed', e)
+    )
+  }
+
   function nextConversationActivityAt(now: number): number {
     const latestActivityAt = conversations.value.reduce(
       (latest, conversation) => Math.max(latest, conversation.updatedAt),
@@ -3777,6 +3797,7 @@ export const useChatStore = defineStore('chat', () => {
       persistMeta,
       markMetaDirty,
       persistAppend,
+      pruneStaleErrorMessages,
       rawContentCaptureEnabled: () => useSettingsStore().settings.rawContentViewEnabled === true,
       showUiToast,
       patchRunState,

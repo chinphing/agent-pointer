@@ -345,6 +345,9 @@ export function handleDone(ctx: StreamHandlerContext, e: Done) {
     if (conv) {
       normalizeInterruptedAssistantStatuses([conv])
       removeTrailingDiscardableEmptyAssistant(conv)
+      // A completed run proves the failure was transient: earlier error cards
+      // are noise now, so drop them before the append pass can re-persist them.
+      ctx.pruneStaleErrorMessages(convId)
       if (e.toolRoundsUsedTotal != null) conv.toolRoundsUsed = e.toolRoundsUsedTotal
       ctx.persistAppend(convId)
       if (convId.startsWith('cron:') || convId.startsWith('webhook:')) {

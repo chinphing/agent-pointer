@@ -23,20 +23,15 @@ emit a fenced Chart.js JSON block (not HTML/`<script>`/CDN):
   do not redraw a dense table as a cluttered chart.
 - Keep chrome light: legend on top; subtle grid; `beginAtZero` when
   the metric is a count/share. Prefer `bar` / `line` / `pie` / `doughnut`.
-- **Colors (default):** omit series colors — the host applies a soft
-  palette (blue primary, warm peach contrast). Do not invent neon
-  red/purple/glow. Primary volume → first series; secondary / rate →
-  second series.
+- **Colors (default):** omit series colors — the host applies a fixed
+  palette you don't control. Don't guess specific hex values when asked;
+  say the host assigns them. Do not invent neon red/purple/glow.
+  Primary volume → first series; secondary / rate → second series.
 - **Colors (user-specified):** only when the user clearly asks for
   specific colors (e.g. brand red, green vs red), set root
   `"pointerPalette": false` and write those series colors
   (`borderColor` / `backgroundColor` / `fill`). Otherwise never set
   `pointerPalette`.
-- **Rendered colors in later turns:** when context includes
-  `<!-- pointer-chart-render -->` after a chart reply, that lists the
-  host-applied series colors (API-only). Prefer those values if you
-  refer to what the chart looked like — do not invent neon from the
-  fence JSON.
 - **Y scale:** omit `min`/`max`, or set `max` only ~10% above the real
   data max. Never set a tall axis (e.g. 0–3000) when series are ~100.
 - **App / Web:** interactive Chart.js from the fence — never emit CDN HTML

@@ -649,29 +649,22 @@ pub fn sync_messages_ordered_with_meta_in_conn(
 ) -> Result<()> {
     ensure_conversation_row(conn, conversation_id)?;
     let mut existing = message_positions(conn, conversation_id)?;
-    let hist_ids: std::collections::HashSet<&str> =
-        messages.iter().map(|m| m.id.as_str()).collect();
-    let has_db_only = existing.keys().any(|id| !hist_ids.contains(id.as_str()));
 
-    if has_db_only {
-        // Soft-excluded (or other) rows remain in DB but not in memory history.
-        // Remapping the short list to 0..n-1 would collide with those rows.
-        sync_preserving_existing_positions(conn, conversation_id, messages, &mut existing)?;
-    } else {
-        for (pos, msg) in messages.iter().enumerate() {
-            insert_message_at(conn, conversation_id, msg, pos as i64)?;
-        }
-    }
+    // Positions are immutable once assigned: a row keeps whatever it was born
+    // with, and new rows fill the slot before their next already-stored
+    // neighbour. Never remap the list to 0..n-1 — that collapses the gaps left
+    // by deletions and silently invalidates every position already reported to
+    // the UI, which is what reorders the transcript.
+    sync_preserving_existing_positions(conn, conversation_id, messages, &mut existing)?;
 
     // Trigger-maintained column; no `COUNT(*)` here. Logged for parity with the
     // old diagnostic line.
     let count = stored_message_count_in_conn(conn, conversation_id)?;
     flush_conversation_meta_in_conn(conn, conversation_id, preview)?;
     log::info!(
-        "conversation_store: sync_messages_ordered conversation_id={conversation_id} list={} db_count={} preserve={}",
+        "conversation_store: sync_messages_ordered conversation_id={conversation_id} list={} db_count={}",
         messages.len(),
-        count,
-        has_db_only
+        count
     );
     Ok(())
 }
@@ -749,8 +742,11 @@ fn sync_preserving_existing_positions(
     Ok(())
 }
 
-/// After the last excluded row (keep-window start). Never append at max+1
-/// just because the keep-window id is missing from this snapshot.
+/// Seat the summary on the last excluded row's own position instead of
+/// reserving a fresh slot. `(position, id)` then orders it after that row (its
+/// id is newer) and before everything the keep window starts at, with no row
+/// rewritten. Never append at max+1 just because the keep-window id is missing
+/// from this snapshot.
 fn insert_pos_after_excluded(
     positions: &std::collections::HashMap<String, i64>,
     excluded_messages: &[ChatMessage],
@@ -760,8 +756,7 @@ fn insert_pos_after_excluded(
     let after_excluded = excluded_messages
         .iter()
         .filter_map(|m| positions.get(&m.id).copied())
-        .max()
-        .map(|p| p + 1);
+        .max();
     let insert_pos = match after_excluded {
         Some(p) => p,
         None => {
@@ -771,14 +766,17 @@ fn insert_pos_after_excluded(
             max_message_position(conn, conversation_id)? + 1
         }
     };
-    shift_positions_from(conn, conversation_id, insert_pos)?;
     Ok(insert_pos)
 }
 
 /// Persist context compression without remapping the whole transcript:
 /// 1) upsert soft-excluded prefix payloads (positions unchanged)
-/// 2) shift rows at/after the cut point by +1
-/// 3) insert the summary at the cut-point position
+/// 2) seat the summary on the slot just before the cut point
+///
+/// No row other than the summary changes position. The summary ties with the
+/// row that must precede it (the last dropped row, or the last kept prefix row)
+/// and `(position, id)` — id ascending — places it after that row because its
+/// id is newer. That keeps every already-reported position valid.
 pub fn persist_context_compression_in_conn(
     conn: &Connection,
     conversation_id: &str,
@@ -806,8 +804,14 @@ pub fn persist_context_compression_in_conn(
     let insert_pos = if insert_before.is_empty() {
         insert_pos_after_excluded(&positions, excluded_messages, conn, conversation_id)?
     } else if let Some(&p) = positions.get(insert_before) {
-        shift_positions_from(conn, conversation_id, p)?;
-        p
+        if p > 0 {
+            p - 1
+        } else {
+            // Nothing precedes the cut point, so there is no slot to share.
+            // Keep the old shift so the summary still lands ahead of the anchor.
+            shift_positions_from(conn, conversation_id, p)?;
+            p
+        }
     } else {
         log::warn!(
             "conversation_store: compression insert_before missing id={} conversation_id={}; inserting after last excluded row",
@@ -1037,6 +1041,23 @@ mod tests {
     use crate::models::{ExcludedReason, MessageContextState, Role, ToolCall};
     use tempfile::TempDir;
 
+    /// Snapshot `(message_id -> position)` straight from the DB, so a test can
+    /// prove which rows moved and which did not.
+    fn positions_by_id(dir: &TempDir) -> std::collections::HashMap<String, i64> {
+        let conn = rusqlite::Connection::open(dir.path().join("conversations.db")).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT message_id, position FROM messages WHERE conversation_id = 'c1'")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows.into_iter().collect()
+    }
+
     #[test]
     fn meta_save_does_not_wipe_messages() {
         let dir = TempDir::new().unwrap();
@@ -1102,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn persist_compression_shifts_suffix_and_keeps_unique_positions() {
+    fn persist_compression_seats_summary_before_anchor_without_moving_rows() {
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let mut conv = sample_conv("c1", "T", "hello");
@@ -1132,6 +1153,8 @@ mod tests {
             999,
         );
 
+        let before = positions_by_id(&dir);
+
         store
             .persist_context_compression(
                 "c1",
@@ -1141,6 +1164,15 @@ mod tests {
                 "preview",
             )
             .unwrap();
+
+        let after = positions_by_id(&dir);
+        // Nothing that already existed may move: every reported position stays valid.
+        for (id, pos) in &before {
+            assert_eq!(after.get(id), Some(pos), "row {id} changed position");
+        }
+        // The summary shares the slot of the row that must precede it (the last
+        // dropped row); id order puts it after that row and before the anchor.
+        assert_eq!(after["ctx_test"], before[&conv.messages[1].id]);
 
         let loaded = store.load_messages("c1").unwrap();
         assert_eq!(loaded.len(), 4);
@@ -1152,7 +1184,6 @@ mod tests {
         assert_eq!(loaded[1].id, conv.messages[1].id);
         assert_eq!(loaded[2].id, "ctx_test");
         assert_eq!(loaded[3].id, "user_b");
-        assert_eq!(store.count_duplicate_positions("c1").unwrap(), 0);
     }
 
     #[test]
@@ -1199,7 +1230,49 @@ mod tests {
         assert_eq!(loaded.len(), 4);
         assert_eq!(loaded[2].id, "ctx_missing_anchor");
         assert_eq!(loaded[3].id, "user_b");
-        assert_eq!(store.count_duplicate_positions("c1").unwrap(), 0);
+        // No anchor id: the summary still shares the last excluded row's slot
+        // instead of reserving a new one past it.
+        let after = positions_by_id(&dir);
+        assert_eq!(
+            after["ctx_missing_anchor"],
+            after[&conv.messages[1].id],
+            "summary should tie with the last excluded row, not take a new slot"
+        );
+    }
+
+    #[test]
+    fn sync_does_not_collapse_positions_after_a_deletion_leaves_a_gap() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let mut conv = sample_conv("c1", "T", "hello");
+        conv.messages.push(super::super::persist::msg(
+            "user_b",
+            Role::User,
+            "continue",
+            3,
+        ));
+        store.save_all(&[conv.clone()]).unwrap();
+
+        // Drop the middle row: positions become 0 and 2, leaving a gap at 1.
+        store
+            .db
+            .execute_write(|conn| delete_messages_in_conn(conn, "c1", &[conv.messages[1].id.clone()]))
+            .unwrap();
+        let before = positions_by_id(&dir);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[&conv.messages[2].id], 2);
+
+        // A full sync of the surviving list must keep the gap, not remap to 0..n-1.
+        let surviving = vec![conv.messages[0].clone(), conv.messages[2].clone()];
+        store
+            .sync_messages_ordered_with_meta("c1", &surviving, "p")
+            .unwrap();
+
+        assert_eq!(
+            positions_by_id(&dir),
+            before,
+            "sync must not rewrite positions that were already reported"
+        );
     }
 
     #[test]

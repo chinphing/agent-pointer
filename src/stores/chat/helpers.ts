@@ -5,6 +5,7 @@ import {
 } from '../../lib/assistantMessageKind'
 import { recordTurnStatus } from '../../lib/turnStatus'
 import { leadThreadCompressionInsertIndex } from '../../lib/compressionLayout'
+import { isCompressionSummaryMessage } from '../../lib/compressionMessage'
 import { isBackgroundJobHost, isBackgroundJobHandleResult, isToolCallInProgress, isLiveBackgroundHostTool, backgroundHandleStatus, isBackgroundHandleInProgress } from '../../lib/toolCallDisplay'
 import {
   bindUnboundTracesToHosts,
@@ -80,18 +81,16 @@ export function insertMessageBeforeAnchor(
     excludedMessageIds
   )
   // Mirror the backend splice (`persist_context_compression_in_conn`): the
-  // summary takes the anchor's position and every row from there on shifts +1.
+  // summary shares the slot of the row it must follow — the anchor's slot minus
+  // one — and nothing else moves.
   //
-  // Without this the in-memory positions go stale while SQLite's are already
-  // shifted, so the summary's real position ties with the anchor's old one and
-  // `createdAt` decides the tie — putting the summary *after* the row it
-  // precedes on the next re-sort (paging, hydrate merge).
+  // Sharing a slot is safe because `(position, id)` orders the summary after
+  // that row (its id is newer) and before the anchor. Reserving a fresh slot
+  // would force the backend to shift every later row, which silently invalidates
+  // positions the UI already holds.
   const anchorPosition = conv.messages[insertAt]?.position
-  if (anchorPosition != null) {
-    message.position = anchorPosition
-    for (const m of conv.messages) {
-      if (m.position != null && m.position >= anchorPosition) m.position += 1
-    }
+  if (anchorPosition != null && anchorPosition > 0) {
+    message.position = anchorPosition - 1
   }
   conv.messages.splice(insertAt, 0, message)
 }
@@ -127,7 +126,17 @@ export function compareMessagesTranscriptOrder(a: ChatMessage, b: ChatMessage): 
   if (aPlaced !== bPlaced) return aPlaced ? -1 : 1
   const aPos = a.position
   const bPos = b.position
-  if (aPos != null && bPos != null && aPos !== bPos) return aPos - bPos
+  if (aPos != null && bPos != null) {
+    if (aPos !== bPos) return aPos - bPos
+    // A compression summary deliberately shares its slot with the row it must
+    // follow (the last dropped row, or the last kept prefix row). SQLite breaks
+    // that tie by rowid, which lands the newer summary second — match it here
+    // instead of letting `createdAt` or the id fallback decide, either of which
+    // can invert the pair.
+    const aSummary = isCompressionSummaryMessage(a)
+    const bSummary = isCompressionSummaryMessage(b)
+    if (aSummary !== bSummary) return aSummary ? 1 : -1
+  }
   const aAt = a.createdAt ?? 0
   const bAt = b.createdAt ?? 0
   if (aAt !== bAt) return aAt - bAt

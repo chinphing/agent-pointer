@@ -78,7 +78,7 @@ describe('chat helpers', () => {
     expect(c.messages.map(m => m.id)).toEqual(['u1', 'sum', 'a1'])
   })
 
-  it('insertMessageBeforeAnchor shifts positions so a re-sort keeps the summary before its anchor', () => {
+  it('insertMessageBeforeAnchor shares the anchor slot without moving any other row', () => {
     const c = conv([
       { id: 'u1', role: 'user', content: 'q', status: 'done', createdAt: 0, position: 10 },
       { id: 'a1', role: 'assistant', content: '', status: 'done', createdAt: 0, position: 11, toolCalls: [] },
@@ -91,18 +91,44 @@ describe('chat helpers', () => {
       status: 'done',
       createdAt: 5
     })
-    // Same splice the backend performs: summary takes the anchor's position and
-    // every row from there on shifts +1.
+    // Same splice the backend performs: the summary shares the slot one below
+    // the anchor, and every already-persisted row keeps the position it was
+    // born with — nothing the UI already reported goes stale.
     expect(c.messages.find(m => m.id === 'u1')?.position).toBe(10)
     expect(c.messages.find(m => m.id === 'a1')?.position).toBe(11)
-    expect(c.messages.find(m => m.id === 'sum')?.position).toBe(12)
-    expect(c.messages.find(m => m.id === 'u2')?.position).toBe(13)
+    expect(c.messages.find(m => m.id === 'sum')?.position).toBe(11)
+    expect(c.messages.find(m => m.id === 'u2')?.position).toBe(12)
     // The re-sort that paging / hydrate performs must keep the summary in place.
     expect(sortMessagesInTranscriptOrder(c.messages).map(m => m.id)).toEqual([
       'u1',
       'a1',
       'sum',
       'u2'
+    ])
+  })
+
+  it('compareMessagesTranscriptOrder puts a compression summary after the row sharing its slot', () => {
+    const dropped: ChatMessage = {
+      id: 'a_dropped',
+      role: 'assistant',
+      content: 'old',
+      status: 'done',
+      createdAt: 100,
+      position: 7
+    }
+    const summary: ChatMessage = {
+      id: 'ctx_sum',
+      role: 'user',
+      content: '[Conversation summary (auto-compression)]\nbody',
+      status: 'done',
+      createdAt: 100, // same millisecond: createdAt must not be the decider
+      position: 7
+    }
+    // `ctx_` sorts before `msg_`, so the id fallback would invert the pair —
+    // the explicit summary rule has to win.
+    expect(sortMessagesInTranscriptOrder([summary, dropped]).map(m => m.id)).toEqual([
+      'a_dropped',
+      'ctx_sum'
     ])
   })
 

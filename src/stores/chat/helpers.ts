@@ -90,14 +90,30 @@ export function removeAssistantMessage(conv: Conversation, messageId: string): b
   return true
 }
 
-/** Transcript order: SQLite `position`, then `createdAt`, then id. Missing position = in-flight → after persisted rows. */
+/**
+ * A row has a place in the transcript when it has a SQLite `position`, or when
+ * it already stopped generating and carries a `createdAt`.
+ *
+ * Only a row that is *still generating* is genuinely unplaced — it belongs at
+ * the bottom, past every persisted row. A row that already ended keeps a real
+ * `createdAt` even without a position: a cancelled turn's partial reply is
+ * never written back, so sinking it to the bottom teleported it past every
+ * later turn (a reply written before an `ask_user` card rendered *after* it).
+ */
+function hasTranscriptPlace(msg: ChatMessage): boolean {
+  if (msg.position != null) return true
+  if (messageIsLiveGenerating(msg)) return false
+  return (msg.createdAt ?? 0) > 0
+}
+
+/** Transcript order: SQLite `position`, then `createdAt`, then id. Only in-flight rows go last. */
 export function compareMessagesTranscriptOrder(a: ChatMessage, b: ChatMessage): number {
+  const aPlaced = hasTranscriptPlace(a)
+  const bPlaced = hasTranscriptPlace(b)
+  if (aPlaced !== bPlaced) return aPlaced ? -1 : 1
   const aPos = a.position
   const bPos = b.position
-  const aMissing = aPos == null
-  const bMissing = bPos == null
-  if (aMissing !== bMissing) return aMissing ? 1 : -1
-  if (!aMissing && !bMissing && aPos !== bPos) return aPos - bPos
+  if (aPos != null && bPos != null && aPos !== bPos) return aPos - bPos
   const aAt = a.createdAt ?? 0
   const bAt = b.createdAt ?? 0
   if (aAt !== bAt) return aAt - bAt

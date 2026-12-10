@@ -914,6 +914,68 @@ describe('chat helpers', () => {
     expect(computeHistoryTrimCutByViewedAt(few, fewViewed, now, staleMs)).toBe(0)
   })
 
+  it('keeps a cancelled partial reply before later turns without a position', () => {
+    // A cancelled turn's partial reply is never written back, so it has no
+    // SQLite position. It used to sink below every persisted row, which made a
+    // reply written before an `ask_user` card render *after* that card.
+    const ask: ChatMessage = {
+      id: 'ask',
+      role: 'user',
+      content: '写作文',
+      status: 'done',
+      createdAt: 100,
+      position: 8
+    }
+    const essay: ChatMessage = {
+      id: 'essay',
+      role: 'assistant',
+      content: '年味……',
+      status: 'done',
+      createdAt: 200
+    }
+    const nextAsk: ChatMessage = {
+      id: 'next-ask',
+      role: 'user',
+      content: '问我问题',
+      status: 'done',
+      createdAt: 300,
+      position: 13
+    }
+    const card: ChatMessage = {
+      id: 'card',
+      role: 'assistant',
+      content: '',
+      status: 'streaming',
+      createdAt: 400,
+      position: 14
+    }
+    const merged = mergeHydratedMessages(
+      [ask, essay, nextAsk, card],
+      [ask, nextAsk, card]
+    )
+    expect(merged.map(m => m.id)).toEqual(['ask', 'essay', 'next-ask', 'card'])
+  })
+
+  it('still sinks a row that is actively generating', () => {
+    const ask: ChatMessage = {
+      id: 'ask',
+      role: 'user',
+      content: '写作文',
+      status: 'done',
+      createdAt: 100,
+      position: 8
+    }
+    const streaming: ChatMessage = {
+      id: 'streaming',
+      role: 'assistant',
+      content: '年味……',
+      status: 'streaming',
+      createdAt: 200
+    }
+    const merged = mergeHydratedMessages([ask, streaming], [ask])
+    expect(merged.map(m => m.id)).toEqual(['ask', 'streaming'])
+  })
+
   it('mergeHydratedMessages keeps earlier live turns before the DB tail window', () => {
     const hello: ChatMessage = {
       id: 'hello',

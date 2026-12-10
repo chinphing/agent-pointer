@@ -24,7 +24,7 @@ describe('askUser parsing', () => {
         { label: 'Web', value: undefined }
       ],
       multiSelect: true,
-      allowOther: true
+      allowOther: false
     })
   })
 
@@ -74,19 +74,19 @@ describe('askUser parsing', () => {
     expect(args?.questions[1]?.allowOther).toBe(false)
   })
 
-  it('honours allow_other: false', () => {
-    const args = parseAskUserArgs(JSON.stringify({
-      questions: [
-        {
-          id: 'M1',
-          title: 't',
-          kind: 'enum',
-          allow_other: false,
-          options: [{ label: 'A' }, { label: 'B' }]
-        }
-      ]
+  it('keeps enum list-only unless the caller opts in', () => {
+    const base = {
+      id: 'M1',
+      title: 't',
+      kind: 'enum',
+      options: [{ label: 'A' }, { label: 'B' }]
+    }
+    const withoutFlag = parseAskUserArgs(JSON.stringify({ questions: [base] }))
+    expect(withoutFlag?.questions[0]?.allowOther).toBe(false)
+    const optedIn = parseAskUserArgs(JSON.stringify({
+      questions: [{ ...base, allow_other: true }]
     }))
-    expect(args?.questions[0]?.allowOther).toBe(false)
+    expect(optedIn?.questions[0]?.allowOther).toBe(true)
   })
 
   it('reads completed answers as label + value pairs', () => {

@@ -386,17 +386,20 @@ mod tests {
     }
 
     #[test]
-    fn allow_other_defaults_to_true_and_off_for_non_enum() {
+    fn allow_other_is_off_unless_the_caller_opts_in() {
         let args = parse_args(json!({
             "questions": [
                 { "id": "M1", "title": "a", "kind": "enum",
                   "options": [{ "label": "x" }, { "label": "y" }] },
-                { "id": "M2", "title": "b", "kind": "string" }
+                { "id": "M2", "title": "b", "kind": "enum", "allow_other": true,
+                  "options": [{ "label": "x" }, { "label": "y" }] },
+                { "id": "M3", "title": "c", "kind": "string", "allow_other": true }
             ]
         }))
         .unwrap();
-        assert!(args.questions[0].allow_other, "enum keeps the free-text path");
-        assert!(!args.questions[1].allow_other, "non-enum has no other");
+        assert!(!args.questions[0].allow_other, "enum is list-only by default");
+        assert!(args.questions[1].allow_other, "explicit true keeps the free-text path");
+        assert!(!args.questions[2].allow_other, "non-enum has no other");
     }
 
     #[test]

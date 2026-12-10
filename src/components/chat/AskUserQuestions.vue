@@ -402,7 +402,7 @@ async function submit() {
             <span
               v-for="answer in completedList(question)"
               :key="answer.label"
-              class="inline-flex max-w-full items-start gap-1 rounded-md bg-accent/10 px-2 py-0.5 text-[11.5px] leading-5 text-foreground"
+              class="inline-flex max-w-full items-start gap-1 rounded-md border border-accent bg-accent/10 px-2 py-0.5 text-[11.5px] leading-5 text-foreground"
             >
               <Check class="mt-[3px] h-3 w-3 shrink-0 text-accent" />
               <span class="min-w-0 whitespace-normal break-words">{{ answer.label }}</span>
@@ -414,10 +414,10 @@ async function submit() {
               v-for="option in rowsFor(question)"
               :key="optionValue(option)"
               type="button"
-              class="max-w-full whitespace-normal break-words rounded-md px-2 py-0.5 text-[11.5px] leading-5 transition-colors hover:bg-hover/50 disabled:cursor-default"
+              class="max-w-full whitespace-normal break-words rounded-md border px-2 py-0.5 text-[11.5px] leading-5 transition-colors disabled:cursor-default"
               :class="isPicked(question, optionValue(option))
-                ? 'bg-accent/12 text-foreground'
-                : 'text-foreground/80'"
+                ? 'border-accent bg-accent/10 text-accent'
+                : 'border-foreground/20 text-foreground/80 hover:border-foreground/35 hover:bg-hover/50'"
               :disabled="submitting || isCompleted"
               :title="option.label"
               @click="pick(question, optionValue(option))"
@@ -499,7 +499,7 @@ async function submit() {
               :key="optionValue(option)"
               type="button"
               class="flex w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-hover/50 disabled:cursor-default"
-              :class="isPicked(question, optionValue(option)) ? 'bg-accent/12' : ''"
+              :class="isPicked(question, optionValue(option)) ? 'bg-accent/10' : ''"
               :disabled="submitting || isCompleted"
               @click="pick(question, optionValue(option))"
             >
@@ -528,7 +528,7 @@ async function submit() {
             <label
               v-if="question.kind === 'enum' && question.allowOther"
               class="flex w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-1.5 transition-colors"
-              :class="isOtherPicked(question) ? 'bg-accent/12' : ''"
+              :class="isOtherPicked(question) ? 'bg-accent/10' : ''"
             >
               <span
                 class="flex h-3.5 w-3.5 shrink-0 items-center justify-center border transition-colors"

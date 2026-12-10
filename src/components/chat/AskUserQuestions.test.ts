@@ -412,6 +412,80 @@ describe('ask_user multi-question card', () => {
 })
 
 /**
+ * An unpicked chip used to be plain text — no border, no fill — so it read as
+ * part of the question label rather than as something you can click, and the
+ * picked state only added `bg-accent/12`, which Tailwind never emits (the bare
+ * opacity modifier only resolves on multiples of 5). Both halves of that are
+ * now covered: unpicked chips carry an outline, picked chips switch it to the
+ * accent colour and keep the same box so the row never reflows on click.
+ */
+describe('ask_user option affordance', () => {
+  const chip = (host: HTMLElement, label: string) =>
+    host.querySelector<HTMLButtonElement>(`button[title="${label}"]`)
+
+  it('outlines unpicked chips and switches the outline to accent when picked', async () => {
+    const host = mount(toolCall())
+    await flush()
+
+    const picked = chip(host, '科研启动')
+    const other = chip(host, '论文版面')
+    expect(picked).toBeTruthy()
+    expect(other).toBeTruthy()
+
+    expect(picked!.classList.contains('border-foreground/20')).toBe(true)
+    expect(picked!.classList.contains('border-accent')).toBe(false)
+
+    picked!.click()
+    await flush()
+
+    expect(picked!.classList.contains('border-accent')).toBe(true)
+    expect(picked!.classList.contains('bg-accent/10')).toBe(true)
+    expect(picked!.classList.contains('text-accent')).toBe(true)
+    expect(picked!.classList.contains('border-foreground/20')).toBe(false)
+
+    // The sibling keeps its unselected look — the state is per option.
+    expect(other!.classList.contains('border-foreground/20')).toBe(true)
+    expect(other!.classList.contains('border-accent')).toBe(false)
+
+    // Same box in both states: `border` is on the base class list, so toggling
+    // the colour cannot change the chip width and re-wrap the row.
+    expect(picked!.classList.contains('border')).toBe(true)
+    expect(other!.classList.contains('border')).toBe(true)
+    expect(picked!.classList.contains('font-medium')).toBe(false)
+  })
+
+  it('uses a fill opacity Tailwind actually emits for the stacked layout', async () => {
+    // Long labels force the stacked layout, which draws a radio instead of a
+    // chip. Its selected row relies on the fill alone, so `bg-accent/12` —
+    // silently dropped by the compiler — left the row looking untouched.
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          questions: [
+            {
+              id: 'G',
+              title: '按上面方案执行？',
+              kind: 'enum',
+              allow_other: false,
+              options: [{ label: '就这么办，我退出重开' }, { label: '先别改，我再想想' }]
+            }
+          ]
+        })
+      } as Partial<ToolCall>)
+    )
+    await flush()
+
+    const row = host.querySelector<HTMLButtonElement>('.ask-card-row button')
+    expect(row).toBeTruthy()
+    row!.click()
+    await flush()
+
+    expect(row!.className).toContain('bg-accent/10')
+    expect(row!.className).not.toContain('bg-accent/12')
+  })
+})
+
+/**
  * `bodyRef` used to be declared but never bound, so every markdown plugin
  * (`useMarkdownCodeCopy` / charts / svgs / mermaid / links) received `null` and
  * silently did nothing: an intro with a fenced block rendered bare `<pre>` with

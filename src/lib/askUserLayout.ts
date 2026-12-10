@@ -15,7 +15,11 @@ import type { AskUserOption, AskUserQuestion } from './askUser'
 /** Every compact control renders at `text-[11.5px]`; that is our `em`. */
 export const CHIP_FONT_PX = 11.5
 
-/** `px-2` on both sides of a chip = 16px, rounded up to leave headroom. */
+/**
+ * `px-2` on both sides of a chip = 16px, plus the 1px outline that makes an
+ * unselected chip read as clickable = 18px. Budget 1.7em (19.55px) so the
+ * border never flips a row from one line to two.
+ */
 const CHIP_PADDING_EM = 1.7
 
 /** `gap-1.5` between chips = 6px. */

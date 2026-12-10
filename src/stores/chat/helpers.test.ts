@@ -21,6 +21,7 @@ import {
   finalizeOrphanBackgroundHosts,
   repairBackgroundHostsFromChildOutcomes,
   normalizeInterruptedAssistantStatuses,
+  normalizeInterruptedMessages,
   normalizeStaleEndedAssistantTurn,
   removeTrailingDiscardableEmptyAssistant,
   retainIncomingNewerMessages,
@@ -298,6 +299,39 @@ describe('chat helpers', () => {
     normalizeInterruptedAssistantStatuses([c])
     expect(c.messages[0].status).toBe('done')
     expect(c.messages[0].contentStreaming).toBe(false)
+  })
+
+  it('normalizeInterruptedMessages leaves the live tail untouched', () => {
+    // Reproduces loadOlderMessages: only the prepended page is historical, so
+    // normalizing it must not finalize the run that is still blocked.
+    const live: ChatMessage = {
+      id: 'live',
+      role: 'assistant',
+      content: '',
+      status: 'streaming',
+      contentStreaming: false,
+      createdAt: 100,
+      toolCalls: [
+        { id: 'ask', name: 'ask_user', arguments: '{}', status: 'running' }
+      ]
+    }
+    const historical: ChatMessage = {
+      id: 'old',
+      role: 'assistant',
+      content: '',
+      status: 'streaming',
+      contentStreaming: true,
+      createdAt: 1,
+      toolCalls: [
+        { id: 't0', name: 'shell', arguments: '{}', status: 'running' }
+      ]
+    }
+    normalizeInterruptedMessages([historical])
+    expect(historical.status).toBe('done')
+    expect(historical.toolCalls![0].error).toBe('interrupted')
+    // The live tail was never handed to the normalizer, so it keeps running.
+    expect(live.status).toBe('streaming')
+    expect(live.toolCalls![0].status).toBe('running')
   })
 
   it('normalizeInterruptedAssistantStatuses finalizes stuck tool calls', () => {

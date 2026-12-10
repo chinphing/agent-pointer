@@ -92,6 +92,7 @@ import {
   resolveTurnElapsedMs,
   turnMessageCreatedAtSpan
 } from '../../lib/turnElapsed'
+import { turnStatus } from '../../lib/turnStatus'
 import { shouldStickActiveTaskBoard } from '../../lib/taskBoardSticky'
 import {
   countLlmInvocationRounds,
@@ -2260,6 +2261,16 @@ const turnSpawnPlans = computed(() => {
   return result
 })
 
+/**
+ * Stop caption for a turn the user cancelled. It lives on the turn, not on a
+ * row: a row-anchored caption drifted to whichever assistant message happened
+ * to be last, and keeping an empty shell around just to carry it replayed an
+ * empty assistant turn to the model.
+ */
+function turnCancelledLabel(turnId: string): string {
+  return turnStatus(chat.currentId, turnId) === 'cancelled' ? t('chat.stopped') : ''
+}
+
 function turnElapsedLabel(turnId: string): string {
   const conversationId = chat.currentId?.trim()
   // Running turn: render a live duration driven by the 1s ticker (reading
@@ -2905,6 +2916,16 @@ function entrySpacing(
             :expanded="changeSummaryExpanded(row.turn.id)"
             @toggle="toggleChangeSummary(row.turn.id)"
           />
+        </div>
+        <!-- Turn-level stop caption: sits at the end of the turn it belongs to,
+             so it cannot drift onto a later turn the way a row-anchored one did. -->
+        <div
+          v-if="turnCancelledLabel(row.turn.id)"
+          class="mt-1.5 px-3"
+        >
+          <div class="inline-flex items-center py-0.5 text-[11px] text-muted" role="status">
+            {{ turnCancelledLabel(row.turn.id) }}
+          </div>
         </div>
       </div>
     </div>

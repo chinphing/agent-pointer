@@ -80,6 +80,7 @@ import {
   recordTurnDone,
   recordTurnStart
 } from '../lib/turnElapsed'
+import { recordTurnStatus } from '../lib/turnStatus'
 import { isRealUserTaskMessage } from '../lib/threadLayoutGlue'
 import {
   clearAllTurnExpandUiState,
@@ -125,6 +126,7 @@ import { createDesktopNoticeScheduler } from './chat/desktopNotice'
 export type { ConversationTaskBoardState, TerminalLivePopup }
 import {
   isDiscardableEmptyAssistant,
+  isDiscardableEmptyAssistantOnCancel,
   isEphemeralDesktopNoticeMessage
 } from '../lib/assistantMessageKind'
 import {
@@ -161,6 +163,7 @@ import {
   repairBackgroundHostsFromChildOutcomes,
   liveBackgroundHostMessageIds,
   normalizeInterruptedAssistantStatuses,
+  normalizeInterruptedMessages,
   normalizeStaleEndedAssistantTurn,
   removeAssistantMessage,
   retainIncomingNewerMessages,
@@ -467,6 +470,9 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     // Close work-time for the interrupted turn before the next dispatch overwrites it.
+    // Capture the anchor first: `recordTurnDone` clears the active turn, and the
+    // stop caption is recorded against the turn, not against a message row.
+    const interruptedTurnId = peekActiveTurn(key)?.turnId ?? null
     if (hasActiveTurn(key)) {
       recordTurnDone(key)
     }
@@ -496,9 +502,9 @@ export const useChatStore = defineStore('chat', () => {
           // Soft cancel (结束等待 / 立即发送): sync turn ends; background keeps running.
           row.status = 'done'
           row.errorMessage = undefined
-        } else {
-          row.status = 'cancelled'
-          row.errorMessage = t('chat.stopped')
+        } else if (interruptedTurnId) {
+          // Hard cancel: the stop caption lives on the turn, not on this row.
+          recordTurnStatus(key, interruptedTurnId, 'cancelled')
         }
         for (const tc of row.toolCalls ?? []) {
           if (tc.status === 'pending_approval') {
@@ -520,6 +526,18 @@ export const useChatStore = defineStore('chat', () => {
             }
             tc.status = tc.result?.trim() ? 'success' : 'failed'
             if (tc.status === 'failed' && !tc.error) tc.error = 'interrupted'
+          }
+        }
+        if (!softKeepBackground) {
+          // Nothing is left for this row to carry once the caption moved to the
+          // turn. Keeping an empty shell replayed it to the model as an empty
+          // assistant turn, and it had no `position`, so paging re-sorted it to
+          // the bottom of the transcript.
+          if (isDiscardableEmptyAssistantOnCancel(row)) {
+            removeAssistantMessage(conv, row.id)
+          } else {
+            row.status = 'done'
+            row.errorMessage = undefined
           }
         }
         markMetaDirty(key)
@@ -2207,7 +2225,10 @@ export const useChatStore = defineStore('chat', () => {
         // Older pages are historical. Stuck streaming/pending rows would be
         // classified as active turns and skip collapse when「默认收缩」is off
         // (hiddenCount=0 → full process, no elapsed chip).
-        normalizeInterruptedAssistantStatuses([conv])
+        // Scope to the page just prepended: `[conv]` also rewrote the live tail,
+        // which finalizes a still-blocked tool (ask_user) into `interrupted`
+        // while the backend is still waiting.
+        normalizeInterruptedMessages(stripped)
         stampLoadedUserMessages(convId, stripped)
         applyMessagePageState(convId, {
           hasMoreOlder: page.hasMoreOlder,

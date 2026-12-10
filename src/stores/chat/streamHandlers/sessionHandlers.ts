@@ -1,8 +1,8 @@
-import { t } from '../../../i18n'
 import { isImConversation } from '../../../lib/channel-labels'
 import { maybeUpdateConversationTitle } from '../../../lib/conversationTitle'
 import { dedupeImInboundUserMessages } from '../../../lib/imMessageDedupe'
 import {
+  isDiscardableEmptyAssistantOnCancel,
   isEphemeralDesktopNoticeMessage,
   isGenerationCancelledMessage
 } from '../../../lib/assistantMessageKind'
@@ -20,6 +20,7 @@ import {
   recordTurnDone,
   recordTurnDoneWithSpan
 } from '../../../lib/turnElapsed'
+import { recordTurnStatus } from '../../../lib/turnStatus'
 import { useSkillsStore } from '../../skills'
 import { useSettingsStore } from '../../settings'
 import type { ChatMessage, StreamEvent } from '../../../types/chat'
@@ -279,10 +280,19 @@ export function handleStreamError(ctx: StreamHandlerContext, e: StreamError) {
     const r = ctx.findMessage(e.messageId, eventConvId || undefined)
     if (r) {
       if (cancelled) {
-        // Keep the row so the muted「已停止生成」caption remains visible.
-        r.msg.status = 'cancelled'
-        r.msg.errorMessage = t('chat.stopped')
-        r.msg.contentStreaming = false
+        // Cancellation is a turn outcome, not a message state. Stamping the row
+        // made the stop caption ride on whichever assistant row happened to be
+        // last, and an empty shell then replayed to the model as an empty
+        // assistant turn. Record it on the turn instead: the reply the model
+        // already produced stays as a normal reply, an empty shell is dropped.
+        const turnId = resolveFailedTurnUserId(r.conv, r.conv.id)
+        if (turnId) recordTurnStatus(r.conv.id, turnId, 'cancelled')
+        if (isDiscardableEmptyAssistantOnCancel(r.msg)) {
+          removeAssistantMessage(r.conv, r.msg.id)
+        } else {
+          r.msg.status = 'done'
+          r.msg.contentStreaming = false
+        }
       } else {
         // Failure never becomes a transcript row of its own. Body the model
         // already produced stays as a normal reply; an empty shell is dropped.
@@ -316,7 +326,7 @@ export function handleStreamError(ctx: StreamHandlerContext, e: StreamError) {
   } else if (cancelled) {
     const conv = ctx.conversations.value.find(c => c.id === fallbackConvId)
     if (conv) {
-      markTrailingAssistantCancelled(conv)
+      markTrailingAssistantCancelled(conv, resolveFailedTurnUserId(conv, conv.id))
       ctx.clearRunState(conv.id)
       affectedId = conv.id
     } else {

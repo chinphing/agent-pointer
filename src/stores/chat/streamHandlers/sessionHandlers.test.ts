@@ -1,8 +1,11 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { handleDone, handleStreamError, handleWorkspaceUpdated } from './sessionHandlers'
 import { createMockStreamHandlerContext, sampleConversation } from './testUtils'
+import { resetTurnStatusStateForTests, turnStatus } from '../../../lib/turnStatus'
 
 describe('handleStreamError', () => {
+  beforeEach(() => resetTurnStatusStateForTests())
+
   it('没有 messageId 时不往正文里塞报错卡，只写运行态', () => {
     const conv = sampleConversation('conv-err')
     conv.messages = [
@@ -75,7 +78,7 @@ describe('handleStreamError', () => {
     expect(setRunError).toHaveBeenCalledWith(conv.id, { text: 'boom', userMessageId: 'u1' })
   })
 
-  it('取消仍保留「已停止生成」行，不写运行态报错', () => {
+  it('取消丢掉空壳行，只把结局记在该轮上', () => {
     const conv = sampleConversation('conv-cancel')
     conv.messages = [
       { id: 'u1', role: 'user', content: '继续', status: 'done', createdAt: 0 },
@@ -91,8 +94,34 @@ describe('handleStreamError', () => {
       message: '已停止生成'
     })
 
+    // The empty shell used to survive as a `cancelled` row — a message row that
+    // replayed to the model as an empty assistant turn. The stop caption now
+    // lives on the turn, so the shell has nothing left to carry.
+    expect(conv.messages.map(m => m.id)).toEqual(['u1'])
+    expect(turnStatus(conv.id, 'u1')).toBe('cancelled')
+    expect(setRunError).not.toHaveBeenCalled()
+  })
+
+  it('取消保留已写出的正文，只把结局记在该轮上', () => {
+    const conv = sampleConversation('conv-cancel-body')
+    conv.messages = [
+      { id: 'u1', role: 'user', content: '继续', status: 'done', createdAt: 0 },
+      { id: 'a1', role: 'assistant', content: '写到一半', status: 'streaming', createdAt: 1 }
+    ]
+    const setRunError = vi.fn()
+    const ctx = createMockStreamHandlerContext([conv], { setRunError })
+
+    handleStreamError(ctx, {
+      kind: 'error',
+      conversationId: conv.id,
+      messageId: 'a1',
+      message: '已停止生成'
+    })
+
     expect(conv.messages).toHaveLength(2)
-    expect(conv.messages[1]!.status).toBe('cancelled')
+    expect(conv.messages[1]!.content).toBe('写到一半')
+    expect(conv.messages[1]!.status).toBe('done')
+    expect(turnStatus(conv.id, 'u1')).toBe('cancelled')
     expect(setRunError).not.toHaveBeenCalled()
   })
 

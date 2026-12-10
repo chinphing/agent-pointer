@@ -1,5 +1,9 @@
-import { t } from '../../i18n'
-import { isDiscardableEmptyAssistant, assistantHasUserFacingProgress } from '../../lib/assistantMessageKind'
+import {
+  isDiscardableEmptyAssistant,
+  isDiscardableEmptyAssistantOnCancel,
+  assistantHasUserFacingProgress
+} from '../../lib/assistantMessageKind'
+import { recordTurnStatus } from '../../lib/turnStatus'
 import { leadThreadCompressionInsertIndex } from '../../lib/compressionLayout'
 import { isBackgroundJobHost, isBackgroundJobHandleResult, isToolCallInProgress, isLiveBackgroundHostTool, backgroundHandleStatus, isBackgroundHandleInProgress } from '../../lib/toolCallDisplay'
 import {
@@ -409,16 +413,25 @@ export function closeAbandonedEmptyAssistantShells(
 }
 
 /**
- * After user stop without a messageId, keep the trailing assistant row and mark it
- * cancelled so the muted「已停止生成」caption remains visible.
+ * Stop caption for the turn that just ended, recorded on the turn rather than
+ * on a row. `turnId` is the turn's anchor user message id; the caller resolves
+ * it before the active-turn tracker is cleared.
+ *
+ * A trailing empty shell is dropped outright — it would otherwise replay to the
+ * model as an empty assistant turn. A row the model already wrote keeps its
+ * content and ends as a normal reply.
  */
-export function markTrailingAssistantCancelled(conv: Conversation): boolean {
+export function markTrailingAssistantCancelled(conv: Conversation, turnId: string): boolean {
+  if (turnId) recordTurnStatus(conv.id, turnId, 'cancelled')
   const last = conv.messages[conv.messages.length - 1]
-  if (!last || last.role !== 'assistant') return false
-  if (last.status === 'done' || last.status === 'error') return false
-  last.status = 'cancelled'
-  last.errorMessage = t('chat.stopped')
-  last.contentStreaming = false
+  if (!last || last.role !== 'assistant') return !!turnId
+  if (last.status === 'done' || last.status === 'error') return true
+  if (isDiscardableEmptyAssistantOnCancel(last)) {
+    conv.messages.pop()
+  } else {
+    last.status = 'done'
+    last.contentStreaming = false
+  }
   conv.updatedAt = Date.now()
   return true
 }
@@ -745,17 +758,26 @@ export function finalizeOrphanBackgroundHosts(conv: Conversation): number {
   return n
 }
 
+/**
+ * Normalize assistant rows that are known to be historical — one loaded page,
+ * not a live tail. A page never carries a run that is still streaming, so
+ * finalizing here cannot kill an in-flight tool.
+ */
+export function normalizeInterruptedMessages(messages: ChatMessage[]): void {
+  for (const m of messages) {
+    if (m.role !== 'assistant') continue
+    if (m.status === 'streaming' || m.status === 'pending') {
+      m.status = 'done'
+    }
+    m.contentStreaming = false
+    finalizeStuckToolCalls(m)
+    finalizeStuckAgentTraces(m)
+  }
+}
+
 /** After reload or stop, assistant rows must not stay `streaming`/`pending`. */
 export function normalizeInterruptedAssistantStatuses(conversations: Conversation[]): void {
   for (const conv of conversations) {
-    for (const m of conv.messages) {
-      if (m.role !== 'assistant') continue
-      if (m.status === 'streaming' || m.status === 'pending') {
-        m.status = 'done'
-      }
-      m.contentStreaming = false
-      finalizeStuckToolCalls(m)
-      finalizeStuckAgentTraces(m)
-    }
+    normalizeInterruptedMessages(conv.messages)
   }
 }

@@ -410,3 +410,54 @@ describe('ask_user multi-question card', () => {
     ).toEqual({ M1: { label: '科研启动', value: 'BZ001' } })
   })
 })
+
+/**
+ * `bodyRef` used to be declared but never bound, so every markdown plugin
+ * (`useMarkdownCodeCopy` / charts / svgs / mermaid / links) received `null` and
+ * silently did nothing: an intro with a fenced block rendered bare `<pre>` with
+ * no copy button and no chrome. It now sits on the wrapper, which also covers
+ * the outro — hence the tick source covers both blocks.
+ */
+describe('ask_user intro/outro markdown chrome', () => {
+  const withMarkdown = (extra: Record<string, unknown>) =>
+    toolCall({ arguments: JSON.stringify({ ...QUESTIONS, ...extra }) })
+
+  it('wires intro markdown into the shared code-block chrome', async () => {
+    const host = mount(withMarkdown({ intro: '看这段：\n\n```js\nconst a = 1\n```\n' }))
+    await flush()
+
+    const intro = host.querySelector('.ask-card-md')
+    expect(intro).toBeTruthy()
+    expect(intro?.classList.contains('md-body')).toBe(true)
+    expect(intro?.querySelector('.code-block')).toBeTruthy()
+    // The copy button is injected by useMarkdownCodeCopy — its presence is the
+    // proof that the ref resolved to a real element.
+    expect(intro?.querySelector('.code-copy-btn')).toBeTruthy()
+  })
+
+  it('covers the outro too, not just the intro', async () => {
+    const host = mount(withMarkdown({ outro: '收尾：\n\n```sh\nls -la\n```\n' }))
+    await flush()
+
+    const blocks = host.querySelectorAll('.ask-card-md')
+    expect(blocks).toHaveLength(1)
+    expect(blocks[0]?.classList.contains('md-body')).toBe(true)
+    expect(blocks[0]?.querySelector('.code-copy-btn')).toBeTruthy()
+  })
+
+  it('re-attaches when only the outro text changes', async () => {
+    const call = reactive(withMarkdown({}))
+    const host = mount(call)
+    await flush()
+    expect(host.querySelector('.code-copy-btn')).toBeNull()
+
+    call.arguments = JSON.stringify({
+      ...QUESTIONS,
+      outro: '```sh\nls\n```\n'
+    })
+    await flush()
+    await flush()
+
+    expect(host.querySelector('.code-copy-btn')).toBeTruthy()
+  })
+})

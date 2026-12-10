@@ -102,11 +102,18 @@ const markdownHtml = (text?: string) => (text ? parseMarkdown(text) : '')
 const introHtml = computed(() => markdownHtml(args.value?.intro))
 const outroHtml = computed(() => markdownHtml(args.value?.outro))
 
-useMarkdownCodeCopy(bodyRef, () => introHtml.value)
-useMarkdownCharts(bodyRef, () => introHtml.value)
-useMarkdownSvgs(bodyRef, () => introHtml.value)
-useMarkdownMermaid(bodyRef, () => introHtml.value)
-useMarkdownExternalLinks(bodyRef, () => introHtml.value)
+/**
+ * `bodyRef` covers the whole wrapper (intro + card + outro), so the tick source
+ * must cover both markdown blocks — an outro-only change would otherwise leave
+ * its hosts unprocessed.
+ */
+const markdownTick = () => `${introHtml.value}\u0000${outroHtml.value}`
+
+useMarkdownCodeCopy(bodyRef, markdownTick)
+useMarkdownCharts(bodyRef, markdownTick)
+useMarkdownSvgs(bodyRef, markdownTick)
+useMarkdownMermaid(bodyRef, markdownTick)
+useMarkdownExternalLinks(bodyRef, markdownTick)
 
 /**
  * Layout budget comes from the measured card width: a constant can only be
@@ -340,13 +347,19 @@ async function submit() {
 <template>
   <div
     v-if="questions.length > 0"
+    ref="bodyRef"
     class="ask-card-wrap mb-2 min-w-0 max-w-2xl"
     @click.stop
   >
-    <!-- intro reads as part of the message, not as a field inside the card -->
+    <!-- intro reads as part of the message, not as a field inside the card.
+         It gets its own surface so it stops looking like bare text dropped
+         between the tool row and the card: same fill as the card header, same
+         left edge as the card's inner text, still a separate block.
+         `md-body` opts it into the shared markdown chrome (code fences, tables,
+         charts, SVG, Mermaid) — without it those hosts render unstyled. -->
     <div
       v-if="introHtml"
-      class="ask-card-md mb-2 text-[13px] leading-6"
+      class="ask-card-md md-body mb-2 px-4 py-3 text-[13px] leading-6"
       v-html="introHtml"
     />
 
@@ -580,7 +593,7 @@ async function submit() {
 
     <div
       v-if="outroHtml"
-      class="ask-card-md mt-2 text-[13px] leading-6"
+      class="ask-card-md md-body mt-2 px-4 py-3 text-[13px] leading-6"
       v-html="outroHtml"
     />
   </div>

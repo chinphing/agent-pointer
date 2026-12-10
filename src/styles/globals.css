@@ -709,6 +709,36 @@
   }
 }
 
+/* ask_user intro/outro surface. The text sits on the chat canvas, not inside
+   the card, so a plain `bg-hover/40` composites over a different base than the
+   card header does — identical in light (canvas and card are both white),
+   ~4/255 darker in dark (canvas 8% vs card 11%). Paint the card fill first,
+   then the same hover@40 overlay the header uses, so both themes match. */
+.ask-card-md {
+  border-radius: 0.75rem;
+  background-color: hsl(var(--card));
+  background-image: linear-gradient(
+    hsl(var(--hover) / 0.4),
+    hsl(var(--hover) / 0.4)
+  );
+}
+
+/* `.ask-card-md` also carries `md-body` so code fences, tables and diagram hosts
+   get their chrome. `.md-body` lands after the utilities layer, so its
+   `text-[15px]` would beat the `text-[13px]` on the element — pull the scale
+   back to the card's own rhythm and drop the prose paragraph margins that
+   `.md-body p` adds. */
+.ask-card-md.md-body {
+  font-size: 13px;
+  line-height: 24px;
+}
+.ask-card-md.md-body > :first-child {
+  margin-top: 0;
+}
+.ask-card-md.md-body > :last-child {
+  margin-bottom: 0;
+}
+
 /* Markdown prose — heading scale, list rhythm, LLM bold-as-title.
    Keep sizes in `em` so compact hosts (`text-[12px]` tool rows) stay nested. */
 .md-body {

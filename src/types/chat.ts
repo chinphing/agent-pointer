@@ -1142,6 +1142,8 @@ export type StreamEvent =
       taskId: string
       spawnDepth: number
       agentInstanceId: string
+      /** Parent `run_subagent` tool-call id; absent on older backends. */
+      parentToolCallId?: string
     }
   | { kind: 'delta'; messageId: string; text: string }
   | { kind: 'raw_content_delta'; messageId: string; text: string; traceId?: string; scopedMessageId?: string }

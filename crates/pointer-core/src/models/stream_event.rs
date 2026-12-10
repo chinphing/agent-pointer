@@ -75,6 +75,15 @@ pub enum StreamEvent {
         spawn_depth: u32,
         #[serde(rename = "agentInstanceId")]
         agent_instance_id: String,
+        /// Parent `run_subagent` tool-call id. The UI nests this frame under that row;
+        /// carrying it here keeps the link alive when the first `agent_step` was never
+        /// seen (conversation switch, reconnect) — that event is not replayed.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "parentToolCallId"
+        )]
+        parent_tool_call_id: Option<String>,
     },
     Delta {
         #[serde(rename = "messageId")]
@@ -738,11 +747,32 @@ mod tests {
             task_id: "task".into(),
             spawn_depth: 1,
             agent_instance_id: "instance-current".into(),
+            parent_tool_call_id: Some("call-run-subagent".into()),
         };
 
         let value = serde_json::to_value(event).expect("serialize");
 
         assert_eq!(value["agentInstanceId"], "instance-current");
+        assert_eq!(value["parentToolCallId"], "call-run-subagent");
+    }
+
+    /// Older peers omit the key entirely; the UI must treat that as "no link yet",
+    /// not as an empty-string host row.
+    #[test]
+    fn sub_message_start_omits_parent_tool_call_id_when_absent() {
+        let event = StreamEvent::SubMessageStart {
+            conversation_id: "conversation".into(),
+            anchor_message_id: "anchor".into(),
+            scoped_message_id: "child".into(),
+            trace_id: "task:explore".into(),
+            task_id: "task".into(),
+            spawn_depth: 1,
+            agent_instance_id: "instance-current".into(),
+            parent_tool_call_id: None,
+        };
+
+        let value = serde_json::to_value(event).expect("serialize");
+        assert!(value.get("parentToolCallId").is_none());
     }
 
     #[test]

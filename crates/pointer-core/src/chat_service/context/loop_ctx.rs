@@ -45,6 +45,9 @@ pub struct SubAgentLoopContext<'a> {
     /// Explicit `run_subagent` performance tier (`None` = resolve from local settings).
     pub performance_mode: Option<&'a str>,
     pub instance_scope: AgentInstanceScope,
+    /// `run_subagent` tool-call id that spawned this worker. Stamped onto
+    /// `SubMessageStart` so the UI can nest the frame instead of guessing.
+    pub parent_tool_call_id: Option<&'a str>,
     pub sub_tool_budget: &'a mut SessionToolBudget,
     pub llm_stats: &'a mut ConversationLlmStats,
     /// Depth of this sub-agent run (lead's first child = 1).

@@ -317,6 +317,7 @@ async fn run_sub_agent_inner(
                 task_id: sub_linkage.task_id.clone(),
                 spawn_depth: sub_linkage.spawn_depth,
                 agent_instance_id: sub_linkage.agent_instance_id.clone(),
+                parent_tool_call_id: ctx.parent_tool_call_id.map(str::to_string),
             },
         );
 

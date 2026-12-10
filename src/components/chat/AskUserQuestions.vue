@@ -190,7 +190,12 @@ function optionValue(option: AskUserOption): string {
 }
 
 function isPicked(question: AskUserQuestion, value: string): boolean {
-  return valueOf(question) === value
+  const current = valueOf(question)
+  if (!current) return false
+  // A multi-select stores its picks joined by `\u0001`; comparing the whole
+  // string would uncheck the first option the moment a second one is added.
+  if (!question.multiSelect) return current === value
+  return current.split('\u0001').includes(value)
 }
 
 /** True when the current value is free text, i.e. not one of the listed options. */

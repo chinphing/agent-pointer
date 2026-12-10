@@ -467,6 +467,55 @@ describe('ask_user option affordance', () => {
     expect(picked!.classList.contains('font-medium')).toBe(false)
   })
 
+  it('moves the pick to the second chip instead of clearing both', async () => {
+    const host = mount(toolCall())
+    await flush()
+
+    const first = chip(host, '科研启动')!
+    const second = chip(host, '论文版面')!
+
+    first.click()
+    await flush()
+    expect(first.classList.contains('border-accent')).toBe(true)
+
+    second.click()
+    await flush()
+    expect(second.classList.contains('border-accent')).toBe(true)
+    expect(first.classList.contains('border-accent')).toBe(false)
+  })
+
+  it('keeps both chips checked when a multi-select takes a second pick', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          questions: [
+            {
+              id: 'M1',
+              title: '要哪几项',
+              kind: 'enum',
+              multi_select: true,
+              allow_other: false,
+              options: [{ label: '甲' }, { label: '乙' }]
+            }
+          ]
+        })
+      } as Partial<ToolCall>)
+    )
+    await flush()
+
+    const first = buttonByText(host, '甲')
+    const second = buttonByText(host, '乙')
+
+    first.click()
+    await flush()
+    expect(first.classList.contains('border-accent')).toBe(true)
+
+    second.click()
+    await flush()
+    expect(first.classList.contains('border-accent')).toBe(true)
+    expect(second.classList.contains('border-accent')).toBe(true)
+  })
+
   it('uses a fill opacity Tailwind actually emits for the stacked layout', async () => {
     // Long labels force the stacked layout, which draws a radio instead of a
     // chip. Its selected row relies on the fill alone, so `bg-accent/12` —

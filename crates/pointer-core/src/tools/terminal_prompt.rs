@@ -14,19 +14,25 @@ pub struct PromptState {
     pub input_class: InputClass,
 }
 
-const SECRET_PATTERNS: &[&str] = &[
-    "password:",
-    "password for",
-    "'s password:",
-    "passphrase:",
-    "enter pin",
-    "enter otp",
-    "one-time password",
+/// Words that name a credential. They only count when the **last** output line is
+/// shaped like a prompt (`…password:`), never as a bare substring in the tail:
+/// `test tools::terminal_secret::tests::…` used to match `secret:` and popped a
+/// password modal over a running `cargo test`.
+const SECRET_KEYWORDS: &[&str] = &[
+    "password",
+    "passphrase",
+    "passwd",
+    "passcode",
+    "pass code",
+    "pin",
+    "otp",
+    "one-time",
     "verification code",
-    "mfa code",
-    "sudo password",
-    "token:",
-    "secret:",
+    "mfa",
+    "2fa",
+    "token",
+    "secret",
+    "api key",
 ];
 
 const NORMAL_PROMPT_MARKERS: &[&str] = &[
@@ -48,6 +54,37 @@ const NORMAL_PROMPT_MARKERS: &[&str] = &[
     "input:",
 ];
 
+/// Whole-word match so `pin` does not fire on `pinned` / `spinner`.
+fn has_word(lower: &str, kw: &str) -> bool {
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(kw) {
+        let start = from + pos;
+        let end = start + kw.len();
+        if !lower[..start].ends_with(char::is_alphanumeric)
+            && !lower[end..].starts_with(char::is_alphanumeric)
+        {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// A credential prompt is the **last** line, ends with `:`, and names a secret:
+/// `Password: `, `[sudo] password for x: `, `root@h's password: `,
+/// `Enter passphrase for key '…': `, `Enter PIN for YubiKey:`.
+fn looks_like_secret_prompt(last_line: &str) -> bool {
+    let Some(body) = last_line.trim().strip_suffix(':') else {
+        return false;
+    };
+    let body = body.trim_end();
+    if body.is_empty() {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    SECRET_KEYWORDS.iter().any(|kw| has_word(&lower, kw))
+}
+
 /// Heuristic: trailing output looks like an interactive prompt.
 pub fn detect_prompt_state(combined_output: &str, _idle_ms: u64) -> PromptState {
     let cleaned = strip_ansi_escapes(combined_output);
@@ -68,22 +105,25 @@ pub fn detect_prompt_state(combined_output: &str, _idle_ms: u64) -> PromptState 
         };
     }
 
-    let lower = tail.to_ascii_lowercase();
-    let input_class = if SECRET_PATTERNS.iter().any(|p| lower.contains(p)) {
+    // Only the last line can be a prompt. Scanning the whole tail let ordinary
+    // output (`…terminal_secret::tests…`, `Using token: x`) look interactive and
+    // opened a modal while the command was still working.
+    let last_line = last_meaningful_line(&tail);
+    let lower_line = last_line.to_ascii_lowercase();
+
+    let input_class = if looks_like_secret_prompt(&last_line) {
         InputClass::Secret
     } else {
         InputClass::Normal
     };
 
-    let trimmed_end = lower.trim_end();
-    let last_line = last_meaningful_line(&tail);
     let needs_input_likely = input_class == InputClass::Secret
-        || NORMAL_PROMPT_MARKERS.iter().any(|m| lower.contains(m))
-        || trimmed_end.ends_with('?')
+        || NORMAL_PROMPT_MARKERS.iter().any(|m| lower_line.contains(m))
+        || lower_line.trim_end().ends_with('?')
         || looks_like_colon_prompt(&last_line);
 
     let input_hint = if needs_input_likely {
-        Some(last_meaningful_line(&tail))
+        Some(last_line)
     } else {
         None
     };
@@ -308,6 +348,57 @@ mod tests {
         assert!(state.needs_input_likely);
         assert_eq!(state.input_class, InputClass::Secret);
         assert!(agent_retry_forbidden(state.input_class));
+    }
+
+    /// 线上真实误判：`cargo test` 打印的模块路径 `terminal_secret::tests::…`
+    /// 含裸子串 `secret:`，整条编译输出被判成要密码，还带上了禁止重试。
+    #[test]
+    fn secret_word_inside_module_paths_is_not_a_prompt() {
+        let text = "test tools::terminal_secret::tests::scratch_dir_sits_under_the_writable_data_root ... ok\n\
+                    test tools::terminal_secret::tests::socket_delivery_round_trips_the_password ... ok\n\
+                    \n\
+                    test result: ok. 65 passed; 0 failed; 0 ignored; 0 measured; 3113 filtered out; finished in 2.29s\n\
+                    \n\
+                    === 守卫 ===";
+        let state = detect_prompt_state(text, 800);
+        assert!(!state.needs_input_likely);
+        assert_eq!(state.input_class, InputClass::Normal);
+    }
+
+    #[test]
+    fn secret_words_in_sentences_are_not_prompts() {
+        for text in [
+            "Using token: abc123\n",
+            "client_secret: s3cr3t\n",
+            "Password for user created successfully\n",
+            "verification code sent to +8613800000000\n",
+        ] {
+            let state = detect_prompt_state(text, 800);
+            assert!(!state.needs_input_likely, "{text:?} 不该判成等输入");
+        }
+    }
+
+    #[test]
+    fn secret_prompt_shapes_still_detected() {
+        for text in [
+            "Password: ",
+            "[sudo] password for starliu: ",
+            "root@1.2.3.4's password: ",
+            "Enter passphrase for key '/Users/x/.ssh/id_ed25519': ",
+            "Enter PIN for YubiKey: ",
+            "Verification code: ",
+        ] {
+            let state = detect_prompt_state(text, 800);
+            assert!(state.needs_input_likely, "{text:?}");
+            assert_eq!(state.input_class, InputClass::Secret, "{text:?}");
+        }
+    }
+
+    /// 提示只可能出现在最后一行；四行之前的 `Password:` 是历史输出。
+    #[test]
+    fn secret_prompt_several_lines_back_is_not_a_prompt() {
+        let state = detect_prompt_state("Password: \nline2\nline3\nline4\nline5\nDone.\n", 800);
+        assert!(!state.needs_input_likely);
     }
 
     #[test]

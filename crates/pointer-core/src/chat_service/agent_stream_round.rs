@@ -105,6 +105,7 @@ pub(super) enum ContentDeltaMode<'a> {
 pub(super) async fn drain_provider_events(
     rx: &mut tokio::sync::mpsc::Receiver<ProviderEvent>,
     state: &AppState,
+    workspace_root: &str,
     message_id: &str,
     _reasoning_in_messages: bool,
     content_mode: ContentDeltaMode<'_>,
@@ -243,6 +244,7 @@ pub(super) async fn drain_provider_events(
                     stream,
                     message_id,
                     state,
+                    workspace_root,
                     &tool_calls,
                     &mut streamed_tool_call_ids,
                     sub_trace_id,
@@ -290,6 +292,7 @@ pub(super) async fn drain_provider_events(
                     stream,
                     message_id,
                     state,
+                    workspace_root,
                     &tool_calls,
                     &mut streamed_tool_call_ids,
                     sub_trace_id,
@@ -302,10 +305,27 @@ pub(super) async fn drain_provider_events(
     }
 }
 
+/// Tools that resolve their own arguments (`ask_user` + `file`) need the same
+/// environment the dispatcher will use; the process context is that source.
+fn expand_tool_args(
+    state: &AppState,
+    name: &str,
+    args: &serde_json::Value,
+    workspace_root: &str,
+) -> Option<serde_json::Value> {
+    let env: std::sync::Arc<dyn crate::env::Environment> = crate::host::process_ctx()
+        .map(|ctx| ctx.env())
+        .unwrap_or_else(|_| std::sync::Arc::new(crate::env::LocalEnv::new(workspace_root)));
+    state
+        .tools
+        .expand_args_for(name, args, env.as_ref(), workspace_root)
+}
+
 fn emit_tool_starts(
     stream: &StreamTx,
     message_id: &str,
     state: &AppState,
+    workspace_root: &str,
     tool_calls: &[ToolCall],
     streamed_ids: &mut HashSet<String>,
     trace_id: Option<&str>,
@@ -318,7 +338,7 @@ fn emit_tool_starts(
             continue;
         }
         let mut t = tc.clone();
-        let args_v = parse_tool_call_arguments(&t.arguments);
+        let mut args_v = parse_tool_call_arguments(&t.arguments);
         log_tool_call_parsed_block(
             if is_new { "finalized" } else { "args_refresh" },
             message_id,
@@ -327,6 +347,12 @@ fn emit_tool_starts(
             &t.name,
             Some(&t.arguments),
         );
+        // `ask_user` may carry `{"file": ...}`. Expand it before emitting so the
+        // card is drawn from the same payload the tool will execute.
+        if let Some(expanded) = expand_tool_args(state, &t.name, &args_v, workspace_root) {
+            t.arguments = expanded.to_string();
+            args_v = expanded;
+        }
         let display = state
             .tools
             .format_display_for(&t.name, &args_v, state.ui_locale());

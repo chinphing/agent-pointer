@@ -745,6 +745,36 @@ impl ToolRegistry {
         self.format_display_for(raw_name, args, crate::i18n::current_ui_locale())
     }
 
+    /// Let a tool replace its own arguments before the UI ever sees them.
+    ///
+    /// `ask_user` accepts `{"file": "..."}` and only learns the questions when
+    /// the tool runs — which is *after* the tool call was emitted, so the card
+    /// had nothing to draw. Expanding here keeps the emitted arguments and the
+    /// executed arguments the same payload.
+    ///
+    /// Returns `None` when the payload needs no rewrite, so callers can leave
+    /// every other tool's raw argument text untouched.
+    pub fn expand_args_for(
+        &self,
+        raw_name: &str,
+        args: &serde_json::Value,
+        env: &dyn crate::env::Environment,
+        workspace_root: &str,
+    ) -> Option<serde_json::Value> {
+        if registry_tool_base_name(raw_name) != "ask_user" {
+            return None;
+        }
+        match crate::tools::ask_user::expand_file_args(args, env, workspace_root) {
+            Ok(expanded) => expanded,
+            Err(err) => {
+                // The tool reports this failure itself; the UI keeps the raw
+                // arguments so the error is not hidden behind a silent rewrite.
+                log::warn!("ask_user: 展开 file 失败，按原始参数发出: {err:#}");
+                None
+            }
+        }
+    }
+
     /// UI display label + parameter summary for an explicit UI locale.
     pub fn format_display_for(
         &self,

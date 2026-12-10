@@ -11,62 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-/// `file` carries the whole ask instead of inline fields. The spec is either a
-/// path (absolute, or relative to the workspace root) or an attachment id, which
-/// resolves to `<workspace>/attachments/<id>_<name>`.
-fn resolve_args_value(
-    value: Value,
-    env: &dyn crate::env::Environment,
-    workspace_root: &str,
-) -> anyhow::Result<Value> {
-    let Some(spec) = value
-        .get("file")
-        .and_then(|item| item.as_str())
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    else {
-        return Ok(value);
-    };
-    let mut loaded = resolve_ask_file(spec, env, workspace_root)?;
-    // The timeout is a runtime knob, not content: the outer call wins.
-    if let Some(timeout) = value.get("timeout_secs") {
-        loaded["timeout_secs"] = timeout.clone();
-    }
-    Ok(loaded)
-}
-
-fn resolve_ask_file(
-    spec: &str,
-    env: &dyn crate::env::Environment,
-    workspace_root: &str,
-) -> anyhow::Result<Value> {
-    let root = std::path::Path::new(workspace_root);
-    let path = if spec.contains('/') || spec.contains('\\') || spec.ends_with(".json") {
-        let candidate = std::path::Path::new(spec);
-        if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            root.join(candidate)
-        }
-    } else {
-        let prefix = format!("{spec}_");
-        let attachments = root.join("attachments");
-        let entries = env
-            .list_dir(&attachments)
-            .map_err(|e| anyhow::anyhow!("ask_user: 附件目录不可读 {spec}: {e}"))?;
-        entries
-            .into_iter()
-            .find(|entry| entry.name.starts_with(&prefix))
-            .map(|entry| entry.path)
-            .ok_or_else(|| anyhow::anyhow!("ask_user: 附件未找到 {spec}"))?
-    };
-    let text = env
-        .read_to_string(&path)
-        .map_err(|e| anyhow::anyhow!("ask_user: 内容文件读取失败 {}: {e}", path.display()))?;
-    serde_json::from_str(&text)
-        .map_err(|e| anyhow::anyhow!("ask_user: 内容文件解析失败 {}: {e}", path.display()))
-}
-
 /// How long this ask waits for a reply.
 ///
 /// `None` (field omitted) means the default, **never** "forever": a run blocked
@@ -136,7 +80,9 @@ pub(super) async fn dispatch_ask_user(
         .unwrap_or_else(|_| {
             std::sync::Arc::new(crate::env::LocalEnv::new(workspace_root))
         });
-    let args_value = resolve_args_value(args_value, env.as_ref(), workspace_root)?;
+    let args_value =
+        crate::tools::ask_user::expand_file_args(&args_value, env.as_ref(), workspace_root)?
+            .unwrap_or(args_value);
     let args = parse_args(args_value)?;
     let is_im = matches!(trigger_source, Some(TriggerSource::Im));
 
@@ -504,62 +450,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod file_tests {
-    use super::*;
-    use crate::env::LocalEnv;
-
-    fn temp_root(name: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("pointer-ask-{name}"));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    #[test]
-    fn loads_the_whole_ask_from_a_relative_file() {
-        let root = temp_root("relative");
-        std::fs::write(
-            root.join("ask.json"),
-            r#"{"title":"卡","questions":[{"id":"M1","title":"t","kind":"string"}]}"#,
-        )
-        .unwrap();
-        let env = LocalEnv::new(&root);
-        let value = resolve_args_value(
-            json!({ "file": "ask.json", "timeout_secs": 0 }),
-            &env,
-            root.to_str().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(value["title"], json!("卡"));
-        assert_eq!(value["timeout_secs"], json!(0), "outer timeout wins");
-        assert!(parse_args(value).is_ok());
-    }
-
-    #[test]
-    fn resolves_an_attachment_id() {
-        let root = temp_root("attachment");
-        let dir = root.join("attachments");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("att_9f31_ask.json"),
-            r#"{"questions":[{"id":"M1","title":"t","kind":"boolean"}]}"#,
-        )
-        .unwrap();
-        let env = LocalEnv::new(&root);
-        let value =
-            resolve_args_value(json!({ "file": "att_9f31" }), &env, root.to_str().unwrap())
-                .unwrap();
-        assert!(parse_args(value).is_ok());
-    }
-
-    #[test]
-    fn missing_file_is_a_clear_error() {
-        let root = temp_root("missing");
-        let env = LocalEnv::new(&root);
-        let err = resolve_args_value(json!({ "file": "nope.json" }), &env, root.to_str().unwrap())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("内容文件读取失败"), "{err}");
-    }
-}

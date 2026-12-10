@@ -164,6 +164,67 @@ impl AskUserArgs {
 
 /// Models sometimes stringify nested JSON (`options: "[{...}]"`). Coerce to an
 /// array before typed deserialize. Trailing junk after a balanced `[...]` is ignored.
+/// Expand an `ask_user` payload that carries `file` instead of inline fields.
+///
+/// The question card is drawn from the tool call's arguments, which are emitted
+/// before the tool runs. Resolving here — while the arguments are still ours to
+/// rewrite — keeps what the UI receives and what the tool executes identical.
+/// Returns `None` when the payload has no `file` to expand.
+pub fn expand_file_args(
+    value: &Value,
+    env: &dyn crate::env::Environment,
+    workspace_root: &str,
+) -> Result<Option<Value>> {
+    let Some(spec) = value
+        .get("file")
+        .and_then(|item| item.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return Ok(None);
+    };
+    let mut loaded = load_ask_file(spec, env, workspace_root)?;
+    // The timeout is a runtime knob, not content: the outer call wins.
+    if let Some(timeout) = value.get("timeout_secs") {
+        loaded["timeout_secs"] = timeout.clone();
+    }
+    Ok(Some(loaded))
+}
+
+/// The spec is either a path (absolute, or relative to the workspace root) or an
+/// attachment id, which resolves to `<workspace>/attachments/<id>_<name>`.
+fn load_ask_file(
+    spec: &str,
+    env: &dyn crate::env::Environment,
+    workspace_root: &str,
+) -> Result<Value> {
+    let root = std::path::Path::new(workspace_root);
+    let path = if spec.contains('/') || spec.contains('\\') || spec.ends_with(".json") {
+        let candidate = std::path::Path::new(spec);
+        if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            root.join(candidate)
+        }
+    } else {
+        let prefix = format!("{spec}_");
+        let attachments = root.join("attachments");
+        let entries = env
+            .list_dir(&attachments)
+            .map_err(|e| anyhow!("ask_user: 附件目录不可读 {spec}: {e}"))?;
+        entries
+            .into_iter()
+            .find(|entry| entry.name.starts_with(&prefix))
+            .map(|entry| entry.path)
+            .ok_or_else(|| anyhow!("ask_user: 附件未找到 {spec}"))?
+    };
+    let text = env
+        .read_to_string(&path)
+        .map_err(|e| anyhow!("ask_user: 内容文件读取失败 {}: {e}", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|e| anyhow!("ask_user: 内容文件解析失败 {}: {e}", path.display()))
+}
+
 fn coerce_options_field(mut value: Value) -> Result<Value> {
     let Some(obj) = value.as_object_mut() else {
         return Ok(value);
@@ -627,5 +688,73 @@ mod tests {
     fn legacy_shape_still_requires_question_and_options() {
         assert!(parse_args(json!({ "options": [{ "label": "A" }, { "label": "B" }] })).is_err());
         assert!(parse_args(json!({ "question": "选？", "options": [{ "label": "A" }] })).is_err());
+    }
+
+    fn temp_root(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("pointer-ask-{name}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn expands_a_relative_file_and_keeps_the_outer_timeout() {
+        let root = temp_root("relative");
+        std::fs::write(
+            root.join("ask.json"),
+            r#"{"title":"卡","questions":[{"id":"M1","title":"t","kind":"string"}]}"#,
+        )
+        .unwrap();
+        let env = crate::env::LocalEnv::new(&root);
+        let expanded = expand_file_args(
+            &json!({ "file": "ask.json", "timeout_secs": 0 }),
+            &env,
+            root.to_str().unwrap(),
+        )
+        .unwrap()
+        .expect("file payload expands");
+        assert_eq!(expanded["title"], json!("卡"));
+        assert_eq!(expanded["timeout_secs"], json!(0), "outer timeout wins");
+        assert!(parse_args(expanded).is_ok());
+    }
+
+    #[test]
+    fn resolves_an_attachment_id() {
+        let root = temp_root("attachment");
+        let dir = root.join("attachments");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("att_9f31_ask.json"),
+            r#"{"questions":[{"id":"M1","title":"t","kind":"boolean"}]}"#,
+        )
+        .unwrap();
+        let env = crate::env::LocalEnv::new(&root);
+        let expanded = expand_file_args(&json!({ "file": "att_9f31" }), &env, root.to_str().unwrap())
+            .unwrap()
+            .expect("attachment id expands");
+        assert!(parse_args(expanded).is_ok());
+    }
+
+    #[test]
+    fn missing_file_is_a_clear_error() {
+        let root = temp_root("missing");
+        let env = crate::env::LocalEnv::new(&root);
+        let err = expand_file_args(&json!({ "file": "nope.json" }), &env, root.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("内容文件读取失败"), "{err}");
+    }
+
+    #[test]
+    fn inline_payloads_need_no_expansion() {
+        let root = temp_root("inline");
+        let env = crate::env::LocalEnv::new(&root);
+        let value = json!({ "question": "q", "options": [{ "label": "a" }, { "label": "b" }] });
+        assert!(
+            expand_file_args(&value, &env, root.to_str().unwrap())
+                .unwrap()
+                .is_none(),
+            "no file key means nothing to rewrite"
+        );
     }
 }

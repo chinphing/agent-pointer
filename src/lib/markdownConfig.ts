@@ -284,6 +284,217 @@ export function ensureBlankLineAfterTableRow(src: string): string {
   return src.replace(/(\|[^\n]*\|\s*\n)(?=[^\s|])/g, '$1\n')
 }
 
+/** 裸 SVG 的块级起始行：行首（允许缩进）才是块级，行内出现的不处理。 */
+const BARE_SVG_OPEN_RE = /^[ \t]*<svg\b/i
+/** 裸 SVG 的结束行：`</svg>` 必须在行尾，避免把后面的正文一起吞进围栏。 */
+const BARE_SVG_CLOSE_RE = /<\/svg>[ \t]*$/i
+/** 围栏开/关标记（``` 或 ~~~，允许缩进）。 */
+const ANY_FENCE_RE = /^[ \t]*(`{3,}|~{3,})/
+
+/**
+ * 行首的 HTML 开标签（`<div>`、`<p>文字`…），会开启 CommonMark 的 HTML 块。
+ * 这种块里插入 ``` 只会变成可见文本，所以块内不动裸 SVG。
+ */
+const RAW_HTML_BLOCK_OPEN_RE = /^[ \t]*<([a-zA-Z][\w:-]*)\b/
+const RAW_HTML_BLOCK_TAGS = new Set([
+  'address', 'article', 'aside', 'base', 'basefont', 'blockquote', 'body', 'caption',
+  'center', 'col', 'colgroup', 'dd', 'details', 'dialog', 'dir', 'div', 'dl', 'dt',
+  'fieldset', 'figcaption', 'figure', 'footer', 'form', 'frame', 'frameset', 'h1',
+  'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'header', 'hr', 'html', 'iframe', 'legend',
+  'li', 'link', 'main', 'menu', 'menuitem', 'nav', 'noframes', 'ol', 'optgroup',
+  'option', 'p', 'param', 'pre', 'section', 'source', 'summary', 'table', 'tbody',
+  'td', 'tfoot', 'th', 'thead', 'title', 'tr', 'track', 'ul',
+])
+
+/**
+ * 把围栏外的裸 `<svg>…</svg>` 规范成 ```svg 围栏。
+ *
+ * CommonMark 的 HTML 块遇到空行就结束，而模型输出的裸 SVG 内部几乎总有空行，
+ * 于是 marked 把一张图切成两半：前半段是裸 `<svg>`（浏览器碰到后面的 `<p>` 就强制
+ * 闭合，只画出前几个元素），后半段变成 `<p>` 里的未知标签、文字漏到卡片外。
+ *
+ * 包成围栏后走 `tryParseSvgFence` 的既有校验和卡片挂载，裸 SVG 也能拿到卡片尺寸、
+ * 缩放和工具栏。已在围栏内的内容（用户手写的代码示例）原样透传；流式输出中尚未
+ * 闭合的裸 `<svg>` 也保持原样，避免把后续正文吞进围栏。
+ */
+export function fenceBareSvgBlocks(src: string): string {
+  if (!/<svg/i.test(src)) return src
+  const lines = src.split('\n')
+  const out: string[] = []
+  // 已收集、但还没见到 `</svg>` 的裸 SVG 行；到文末仍未闭合就原样吐回。
+  let pending: string[] | null = null
+  // 当前所在的用户围栏（``` 或 ~~~）：围栏内一律不处理。
+  let fenceChar = ''
+  let fenceLen = 0
+  // 是否处在用户手写的 HTML 块里（`<div>` 之类）：块内插围栏会漏成可见文本。
+  let inRawHtmlBlock = false
+
+  for (const line of lines) {
+    if (pending) {
+      pending.push(line)
+      if (BARE_SVG_CLOSE_RE.test(line)) {
+        out.push('```svg', ...pending, '```')
+        pending = null
+      }
+      continue
+    }
+
+    if (fenceChar) {
+      out.push(line)
+      const close = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(line)
+      if (close && close[1]!.charAt(0) === fenceChar && close[1]!.length >= fenceLen) {
+        fenceChar = ''
+        fenceLen = 0
+      }
+      continue
+    }
+
+    const fenceOpen = ANY_FENCE_RE.exec(line)
+    if (fenceOpen) {
+      fenceChar = fenceOpen[1]!.charAt(0)
+      fenceLen = fenceOpen[1]!.length
+      out.push(line)
+      continue
+    }
+
+    // 手写 HTML 块从开标签行开始，遇到空行结束（CommonMark 的 type-6 规则）。
+    if (inRawHtmlBlock) {
+      out.push(line)
+      if (!line.trim()) inRawHtmlBlock = false
+      continue
+    }
+
+    if (BARE_SVG_OPEN_RE.test(line)) {
+      if (BARE_SVG_CLOSE_RE.test(line)) {
+        // 单行 `<svg>…</svg>`：直接包一层围栏。
+        out.push('```svg', line, '```')
+      } else {
+        pending = [line]
+      }
+      continue
+    }
+
+    const htmlOpen = RAW_HTML_BLOCK_OPEN_RE.exec(line)
+    if (htmlOpen && RAW_HTML_BLOCK_TAGS.has(htmlOpen[1]!.toLowerCase())) {
+      inRawHtmlBlock = true
+      out.push(line)
+      continue
+    }
+
+    out.push(line)
+  }
+
+  // 收集到文末仍未闭合：保持原样，不能把后续正文吞进围栏。
+  if (pending) out.push(...pending)
+  return out.join('\n')
+}
+
+/** 围栏开启行：缩进 + 标记 + info string。 */
+const FENCE_OPEN_LINE_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/
+
+/** 围栏闭合行：与开启标记同字符、长度不短于开启，且行内没有其他内容。 */
+function isFenceCloseLine(line: string, marker: string): boolean {
+  const close = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(line)
+  return (
+    !!close &&
+    close[1]!.charAt(0) === marker.charAt(0) &&
+    close[1]!.length >= marker.length
+  )
+}
+
+/** 去掉首尾空行，保留行内内容与相对缩进。 */
+function trimBlankLines(text: string): string {
+  const lines = text.split('\n')
+  while (lines.length && !lines[0]!.trim()) lines.shift()
+  while (lines.length && !lines[lines.length - 1]!.trim()) lines.pop()
+  return lines.join('\n')
+}
+
+/** 围栏体切段：`svg` 段是一个完整的 `<svg>…</svg>`，其余按原顺序留作文本段。 */
+interface SvgFenceChunk {
+  kind: 'svg' | 'text'
+  text: string
+}
+
+function splitSvgFenceBody(body: string): SvgFenceChunk[] {
+  const chunks: SvgFenceChunk[] = []
+  const openRe = /<svg\b/gi
+  const closeRe = /<\/svg>/gi
+  let cursor = 0
+  while (cursor < body.length) {
+    openRe.lastIndex = cursor
+    const open = openRe.exec(body)
+    if (!open) break
+    // SVG 不允许嵌套根，起始后的第一个 `</svg>` 就是它的结尾。
+    closeRe.lastIndex = open.index + open[0].length
+    const close = closeRe.exec(body)
+    if (!close) break
+    if (open.index > cursor) chunks.push({ kind: 'text', text: body.slice(cursor, open.index) })
+    chunks.push({ kind: 'svg', text: body.slice(open.index, close.index + close[0].length) })
+    cursor = close.index + close[0].length
+  }
+  if (cursor < body.length) chunks.push({ kind: 'text', text: body.slice(cursor) })
+  return chunks
+}
+
+/**
+ * 把一个 ```svg 围栏里的多个 `<svg>` 根拆成各自独立的围栏。
+ *
+ * XML 只允许单一根节点。两个 `<svg>` 塞进同一个围栏时，`sanitizeSvgMarkup` 的
+ * 贪婪正则（`^\s*<svg\b[\s\S]*</\s*svg\s*>\s*$`）照样放行，但卡片挂载时的
+ * `DOMParser` 会报 “Extra content at the end of the document”，整张图退化成
+ * 「图示无效」。在围栏层拆开后，每个根走同一套校验，各自拿到一张卡片。
+ *
+ * 只处理语言为 `svg` 的围栏（大小写不敏感，允许 `svg title=…` 这类 info string）；
+ * 空语言围栏是代码块语义，一律不动。围栏体里的非 SVG 文本按原顺序留在围栏之间，
+ * 单根围栏与未闭合围栏逐字透传，避免重新拼装改掉空行与缩进。
+ */
+export function splitMultiRootSvgFences(src: string): string {
+  if (!/<svg/i.test(src)) return src
+  const lines = src.split('\n')
+  const out: string[] = []
+  let index = 0
+  while (index < lines.length) {
+    const open = FENCE_OPEN_LINE_RE.exec(lines[index]!)
+    if (!open) {
+      out.push(lines[index]!)
+      index += 1
+      continue
+    }
+    const indent = open[1]!
+    const marker = open[2]!
+    // info string 的首个词才是语言，`svg title=…` 仍算 svg 围栏。
+    const lang = (open[3]!.trim().split(/\s+/)[0] || '').toLowerCase()
+    let close = index + 1
+    while (close < lines.length && !isFenceCloseLine(lines[close]!, marker)) close += 1
+    if (close >= lines.length) {
+      // 流式输出中尚未闭合：整段原样透传，拆分只发生在完整的围栏上。
+      out.push(...lines.slice(index))
+      break
+    }
+    const body = lines.slice(index + 1, close).join('\n')
+    const chunks = isSvgFenceLang(lang) ? splitSvgFenceBody(body) : []
+    const svgCount = chunks.filter(chunk => chunk.kind === 'svg').length
+    if (svgCount < 2) {
+      // 单根 / 非 svg 围栏：逐字原样输出。
+      out.push(...lines.slice(index, close + 1))
+    } else {
+      const pieces: string[] = []
+      for (const chunk of chunks) {
+        if (chunk.kind === 'svg') {
+          pieces.push(`${indent}\`\`\`svg\n${chunk.text.trim()}\n${indent}\`\`\``)
+          continue
+        }
+        const text = trimBlankLines(chunk.text)
+        if (text) pieces.push(text)
+      }
+      out.push(...pieces.join('\n\n').split('\n'))
+    }
+    index = close + 1
+  }
+  return out.join('\n')
+}
+
 function tableAlignClass(align: string | null | undefined): string | null {
   if (align === 'right') return 'md-align-right'
   if (align === 'center') return 'md-align-center'
@@ -709,6 +920,9 @@ export function parseMarkdown(src: string, options?: ParseMarkdownOptions): stri
   try {
     if (perf) beginPerfActivity(PERF_ACTIVITY_MARKDOWN_PARSE_PREP)
     let prepared = src
+    prepared = fenceBareSvgBlocks(prepared)
+    // 裸 SVG 已变成单根围栏，这里再统一拆分手写的多根围栏。
+    prepared = splitMultiRootSvgFences(prepared)
     if (streamingCharts) prepared = stabilizeStreamingChartFences(prepared)
     if (streamingSvgs) prepared = stabilizeStreamingSvgFences(prepared)
     if (streamingMermaid) prepared = stabilizeStreamingMermaidFences(prepared)

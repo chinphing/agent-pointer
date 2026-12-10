@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest'
 import {
   STREAMING_SVG_HOST_HTML,
   STREAMING_SVG_STUB,
+  fenceBareSvgBlocks,
   parseMarkdown,
+  splitMultiRootSvgFences,
   stabilizeStreamingSvgFences,
 } from './markdownConfig'
 import {
@@ -392,5 +394,120 @@ describe('normalizeFlowArrows', () => {
       expect(parsed.svg).toContain('L325 72')
       expect(parsed.svg).toContain('L105 190')
     }
+  })
+})
+
+describe('fenceBareSvgBlocks', () => {
+  const countOf = (haystack: string, needle: string): number =>
+    haystack.split(needle).length - 1
+
+  // 裸 SVG 内部的空行会按 CommonMark 结束 HTML 块，marked 因此把图切成两半。
+  const BARE_SVG = `<svg viewBox="0 0 760 160" xmlns="http://www.w3.org/2000/svg">
+  <rect x="20" y="20" width="300" height="40" fill="#E6F1FB" stroke="#185FA5"/>
+
+  <text x="36" y="46" font-size="12">经费项目</text>
+
+  <line x1="20" y1="74" x2="700" y2="74" stroke="#E3E6EA"/>
+</svg>`
+
+  it('fences a bare svg containing blank lines so it renders as one card', () => {
+    const html = parseMarkdown(BARE_SVG)
+    expect(countOf(html, 'data-svg-config')).toBe(1)
+    // 卡片配置是 base64，正文里不该再残留裸 <svg> 或把后半段当段落输出。
+    expect(html.toLowerCase()).not.toContain('<svg')
+    expect(html).not.toContain('<p>')
+    expect(html).toContain('md-svg-frame')
+  })
+
+  it('fences two bare svgs and keeps the separator between them', () => {
+    const src = `${BARE_SVG}\n\n————————\n\n${BARE_SVG}`
+    const html = parseMarkdown(src)
+    expect(countOf(html, 'data-svg-config')).toBe(2)
+    expect(html.toLowerCase()).not.toContain('<svg')
+    expect(html).toContain('————————')
+  })
+
+  it('leaves content already inside a fence untouched', () => {
+    const fenced =
+      '说明如下：\n\n```svg\n' +
+      BARE_SVG +
+      '\n```\n\n```xml\n' +
+      BARE_SVG +
+      '\n```\n\n结束。\n'
+    expect(fenceBareSvgBlocks(fenced)).toBe(fenced)
+    // 二次包裹会让卡片变成 invalid / 代码块。
+    const html = parseMarkdown(fenced)
+    expect(countOf(html, 'data-svg-config')).toBe(1)
+    expect(html).toContain('code-block')
+  })
+
+  it('keeps an unclosed bare svg as-is while streaming', () => {
+    const open = '流程如下：\n\n<svg viewBox="0 0 760 160">\n  <rect x="20" y="20" width="300" height="40"/>\n'
+    expect(fenceBareSvgBlocks(open)).toBe(open)
+    // 不能把后续正文吞进围栏。
+    const withTail = `${open}\n后面还有说明文字。\n`
+    expect(fenceBareSvgBlocks(withTail)).toBe(withTail)
+  })
+
+  it('ignores an svg that is not at the start of a line', () => {
+    const inline = '图示：<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>\n'
+    expect(fenceBareSvgBlocks(inline)).toBe(inline)
+  })
+
+  it('does not fence an svg nested in a raw html block', () => {
+    // `<div>` 开启的 HTML 块里插入 ``` 只会漏成可见文本。
+    const nested =
+      '<div class="wrap">\n' +
+      '<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>\n' +
+      '</div>\n'
+    expect(fenceBareSvgBlocks(nested)).toBe(nested)
+  })
+})
+
+describe('splitMultiRootSvgFences', () => {
+  const countOf = (haystack: string, needle: string): number =>
+    haystack.split(needle).length - 1
+
+  // XML 只允许单根：两个根塞进同一个围栏，DOMParser 会报 Extra content。
+  const SVG_A = `<svg viewBox="0 0 120 60" xmlns="http://www.w3.org/2000/svg">
+  <rect x="10" y="10" width="100" height="40" rx="6" fill="#E6F1FB" stroke="#185FA5"/>
+  <text x="60" y="34" text-anchor="middle" font-size="12" fill="#0C447C">A</text>
+</svg>`
+  const SVG_B = `<svg viewBox="0 0 120 60" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="60" cy="30" r="20" fill="#E1F5EE" stroke="#0F6E56"/>
+</svg>`
+
+  it('splits two svg roots inside one fence into two cards', () => {
+    const src = '两个阶段：\n\n```svg\n' + SVG_A + '\n' + SVG_B + '\n```\n'
+    const html = parseMarkdown(src)
+    expect(countOf(html, 'data-svg-config')).toBe(2)
+    expect(html).not.toContain('md-svg--invalid')
+    expect(html).toContain('md-svg-frame')
+  })
+
+  it('leaves a single-root svg fence byte-identical', () => {
+    const fenced = '说明如下：\n\n```svg\n' + SVG_A + '\n```\n\n结束。\n'
+    expect(splitMultiRootSvgFences(fenced)).toBe(fenced)
+    expect(countOf(parseMarkdown(fenced), 'data-svg-config')).toBe(1)
+  })
+
+  it('keeps the prose between two roots outside the fences', () => {
+    const src = '```svg\n' + SVG_A + '\n中间的说明文字\n' + SVG_B + '\n```\n'
+    const html = parseMarkdown(src)
+    expect(countOf(html, 'data-svg-config')).toBe(2)
+    expect(html).not.toContain('md-svg--invalid')
+    expect(html).toContain('中间的说明文字')
+  })
+
+  it('does not touch a non-svg fence that only mentions svg markup', () => {
+    const fenced =
+      '```js\n' +
+      'const a = `<svg viewBox="0 0 10 10"></svg>`\n' +
+      'const b = `<svg viewBox="0 0 10 10"></svg>`\n' +
+      '```\n'
+    expect(splitMultiRootSvgFences(fenced)).toBe(fenced)
+    const html = parseMarkdown(fenced)
+    expect(html).toContain('code-block')
+    expect(html).not.toContain('md-svg')
   })
 })

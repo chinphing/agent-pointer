@@ -57,8 +57,14 @@ pub fn format_im_clarify_message(args: &AskUserArgs) -> String {
     lines.join("\n")
 }
 
-/// Default wait for an IM reply (Hermes gateway clarify timeout ≈ 600s).
-pub const IM_ASK_USER_TIMEOUT: Duration = Duration::from_secs(600);
+/// Default wait for a reply, desktop and IM alike (Hermes gateway clarify
+/// timeout ≈ 600s).
+///
+/// There is deliberately no "wait forever" case: a run that blocks on an
+/// unanswered ask leaves the conversation stuck in「生成中」with nothing to
+/// release it. The card stays usable after the wait expires, so the answer
+/// simply arrives as a new message on the next turn.
+pub const DEFAULT_ASK_USER_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone)]
 pub struct ImAskUserPending {

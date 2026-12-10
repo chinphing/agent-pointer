@@ -511,6 +511,51 @@ mod tests {
         assert_eq!(finite.timeout_secs, Some(30));
     }
 
+    /// The doc's JSON examples are the strongest signal the model gets about
+    /// `timeout_secs` — it copies whatever the example shows. Hardcoding `0`
+    /// there taught it to end every turn instead of waiting for the answer, so
+    /// the examples must keep it out and leave the prose to explain it.
+    #[test]
+    fn doc_examples_do_not_hardcode_timeout_secs() {
+        let fences: Vec<&str> = DOC.split("```json").skip(1).collect();
+        assert!(!fences.is_empty(), "ask_user.md must keep its JSON examples");
+        for fence in fences {
+            let body = fence.split("```").next().unwrap_or("");
+            assert!(
+                !body.contains("timeout_secs"),
+                "ask_user.md example must not set timeout_secs: {body}"
+            );
+            serde_json::from_str::<serde_json::Value>(body.trim())
+                .expect("ask_user.md JSON example must parse");
+        }
+        // Prose still documents the field, so the model can find it on purpose.
+        assert!(DOC.contains("**`timeout_secs`.**"));
+    }
+
+    /// Omitting `timeout_secs` must mean "the default", never "wait forever":
+    /// a run blocked on an unanswered ask sits in「生成中」with nothing to
+    /// release it. The doc is the model's only signal here, so it has to
+    /// promise a bounded wait and tell the model to stop rather than guess.
+    #[test]
+    fn doc_promises_a_bounded_default_wait() {
+        assert_eq!(
+            crate::im_ask_user::DEFAULT_ASK_USER_TIMEOUT,
+            std::time::Duration::from_secs(600)
+        );
+        assert!(
+            DOC.contains("wait up to 600s"),
+            "doc must state that the default wait is bounded"
+        );
+        assert!(
+            !DOC.contains("desktop until answered"),
+            "doc must not promise an unbounded desktop wait"
+        );
+        assert!(
+            DOC.contains("When the ask times out, stop"),
+            "doc must tell the model to stop instead of guessing an answer"
+        );
+    }
+
     #[test]
     fn parses_multi_question_shape_and_normalizes() {
         let args = parse_args(json!({

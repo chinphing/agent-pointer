@@ -3,7 +3,7 @@ use super::super::super::emit::emit;
 use super::super::super::StreamTx;
 use super::super::types::ToolExecResult;
 use crate::dispatcher::TriggerSource;
-use crate::im_ask_user::{format_im_clarify_message, IM_ASK_USER_TIMEOUT};
+use crate::im_ask_user::{format_im_clarify_message, DEFAULT_ASK_USER_TIMEOUT};
 use crate::models::{StreamEvent, ToolCall};
 use crate::tools::ask_user::{parse_args, AskUserArgs};
 use serde_json::{json, Value};
@@ -64,6 +64,18 @@ fn resolve_ask_file(
         .map_err(|e| anyhow::anyhow!("ask_user: 内容文件读取失败 {}: {e}", path.display()))?;
     serde_json::from_str(&text)
         .map_err(|e| anyhow::anyhow!("ask_user: 内容文件解析失败 {}: {e}", path.display()))
+}
+
+/// How long this ask waits for a reply.
+///
+/// `None` (field omitted) means the default, **never** "forever": a run blocked
+/// on an unanswered ask would sit in「生成中」with nothing to release it, and the
+/// user would have to stop it by hand. `timeout_secs: 0` never reaches here — it
+/// is the non-blocking mode handled before the waiter is registered.
+fn ask_wait_limit(timeout_secs: Option<u64>) -> std::time::Duration {
+    timeout_secs
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(DEFAULT_ASK_USER_TIMEOUT)
 }
 
 fn validate_answers(args: &AskUserArgs, selected: Vec<String>) -> anyhow::Result<Vec<(String, String)>> {
@@ -201,47 +213,37 @@ pub(super) async fn dispatch_ask_user(
         }
     };
 
-    // Blocking limit: explicit `timeout_secs` wins; otherwise IM waits the
-    // Hermes default and desktop waits until the user answers or cancels.
-    let limit = match args.timeout_secs {
-        Some(secs) => Some(std::time::Duration::from_secs(secs)),
-        None if is_im => Some(IM_ASK_USER_TIMEOUT),
-        None => None,
-    };
+    // `timeout_secs: 0` already returned above, so every path from here has a
+    // finite wait. Omitting the field means the default, not "forever": a run
+    // blocked on an unanswered ask would otherwise sit in「生成中」with nothing
+    // to release it. The card stays usable after the wait expires and the
+    // answer arrives as a new message, so timing out is recoverable.
+    let limit = ask_wait_limit(args.timeout_secs);
 
-    let selected = match limit {
-        Some(limit) => match tokio::time::timeout(limit, wait).await {
-            Ok(Ok(selected)) => selected,
-            Ok(Err(e)) => {
-                state.ask_user_pending.lock().remove(&tc.id);
-                state.im_ask_user.clear_for_desktop(conversation_id);
-                return Err(e);
-            }
-            Err(_) => {
-                state.ask_user_pending.lock().remove(&tc.id);
-                state.im_ask_user.clear_for_desktop(conversation_id);
-                log::warn!(
-                    "ask_user: timed out after {}s conversation_id={conversation_id}",
+    let selected = match tokio::time::timeout(limit, wait).await {
+        Ok(Ok(selected)) => selected,
+        Ok(Err(e)) => {
+            state.ask_user_pending.lock().remove(&tc.id);
+            state.im_ask_user.clear_for_desktop(conversation_id);
+            return Err(e);
+        }
+        Err(_) => {
+            state.ask_user_pending.lock().remove(&tc.id);
+            state.im_ask_user.clear_for_desktop(conversation_id);
+            log::warn!(
+                "ask_user: timed out after {}s conversation_id={conversation_id}",
+                limit.as_secs()
+            );
+            let result = json!({
+                "selected": null,
+                "timed_out": true,
+                "note": format!(
+                    "用户未在 {} 秒内回复选项。不要假设答案、也不要跳过这一项继续后续步骤；说明你在等这个答案，本轮到此为止。用户答复会作为新消息到达。",
                     limit.as_secs()
-                );
-                let result = json!({
-                    "selected": null,
-                    "timed_out": true,
-                    "note": format!(
-                        "用户未在 {} 秒内回复选项。可自行合理默认，或再次询问。",
-                        limit.as_secs()
-                    )
-                });
-                return Ok((result.to_string(), true, None));
-            }
-        },
-        None => match wait.await {
-            Ok(selected) => selected,
-            Err(e) => {
-                state.ask_user_pending.lock().remove(&tc.id);
-                return Err(e);
-            }
-        },
+                )
+            });
+            return Ok((result.to_string(), true, None));
+        }
     };
 
     state.im_ask_user.clear_for_desktop(conversation_id);
@@ -387,6 +389,14 @@ mod tests {
         .unwrap();
         assert!(args.questions[0].allow_other, "enum keeps the free-text path");
         assert!(!args.questions[1].allow_other, "non-enum has no other");
+    }
+
+    #[test]
+    fn omitting_timeout_still_gets_a_bounded_wait() {
+        // The regression: `None` used to mean "desktop waits until answered",
+        // so an unanswered ask left the run generating forever.
+        assert_eq!(ask_wait_limit(None), DEFAULT_ASK_USER_TIMEOUT);
+        assert_eq!(ask_wait_limit(Some(30)), std::time::Duration::from_secs(30));
     }
 }
 

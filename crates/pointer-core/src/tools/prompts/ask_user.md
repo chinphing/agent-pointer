@@ -22,8 +22,7 @@ question is an array of one.
       "default": "BZ2026001"
     },
     { "id": "M4", "title": "每日标准", "kind": "number", "unit": "元/天" }
-  ],
-  "timeout_secs": 0
+  ]
 }
 ```
 
@@ -62,11 +61,11 @@ A fence is not a tool call: the turn does not wait, and the
 answer arrives as a user message. Ask once — never call
 `ask_user` and write a fence for the same questions.
 
-`file` carries the same fields; `timeout_secs` stays in the
-call and wins over the file:
+`file` carries the same fields. If you do set
+`timeout_secs`, it stays in the call and wins over the file:
 
 ```json
-{ "file": "cases/916139/stage-5/ask.json", "timeout_secs": 0 }
+{ "file": "cases/916139/stage-5/ask.json" }
 ```
 
 **Answers.** Keyed by question id, carrying both forms:
@@ -80,10 +79,21 @@ Multi-select returns an array. Partial is normal: never
 invent a value for a skipped question — `unanswered` lists
 them.
 
-**`timeout_secs`.**
+**`timeout_secs`.** Leave it out. The default is what you
+want: the turn waits for the answer so you can keep working
+with it, and gives up after 10 minutes instead of hanging.
 
-- omit → channel default (IM 600s, desktop until answered)
-- `0` → return `{"status":"asked"}` and end the turn; the
-  reply arrives later as a user message. Do not re-ask,
-  assume, or continue.
-- `N` → block at most N seconds, then `{"timed_out": true}`.
+- omit → wait up to 600s, then `{"timed_out": true}`. The
+  card stays usable: the answer arrives later as a new
+  message, so timing out is not a dead end.
+- `0` → return `{"status":"asked"}` and end the turn without
+  waiting; the reply arrives later as a new message. Set it
+  only when the turn genuinely must not hold — you lose the
+  answer for this turn, so it is not a habit.
+- `N` → block at most N seconds.
+
+**When the ask times out, stop.** `timed_out: true` means
+nobody answered. Do not invent an answer, do not skip that
+step and carry on, and do not re-ask in the same turn — say
+what you are waiting for and end the turn. The user's reply
+opens the next turn, and you continue from there.

@@ -359,14 +359,16 @@ async function submit() {
       >
         <div class="flex items-center gap-4">
         <!-- label: id + title + note on one line -->
-        <div class="flex min-w-0 flex-1 items-center gap-2">
+        <div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
           <span class="shrink-0 text-[10px] font-medium tabular-nums text-accent">{{ question.id }}</span>
-          <span class="shrink-0 whitespace-nowrap text-[12.5px] font-medium leading-5 text-foreground">
-            {{ question.title }}
-          </span>
+          <!-- Title must shrink: a long title used to spill over the control column. -->
+          <span
+            class="min-w-0 shrink truncate text-[12.5px] font-medium leading-5 text-foreground"
+            :title="question.title"
+          >{{ question.title }}</span>
           <span
             v-if="question.description && !descriptionIsBlock(question)"
-            class="ask-card-md min-w-0 truncate text-[11.5px] leading-5 text-muted"
+            class="ask-card-md min-w-0 shrink-[3] truncate text-[11.5px] leading-5 text-muted"
             :title="plainDescription(question)"
             v-html="inlineDescriptionHtml(question)"
           />
@@ -375,7 +377,7 @@ async function submit() {
         <!-- compact: control sits on the same line, right aligned -->
         <div
           v-if="isInline(question)"
-          class="flex min-w-0 max-w-[52%] shrink-0 flex-wrap items-center justify-end gap-1.5"
+          class="flex min-w-0 max-w-[52%] shrink-0 flex-wrap items-center justify-end gap-1.5 overflow-hidden"
         >
           <template v-if="isCompleted">
             <span

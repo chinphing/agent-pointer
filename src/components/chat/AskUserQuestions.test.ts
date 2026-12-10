@@ -158,6 +158,116 @@ describe('ask_user multi-question card', () => {
     expect(hoisted.submit.mock.calls[0]?.[1]).toEqual(['M1=科研启动', 'M2=100'])
   })
 
+  it('prefills from an option index and from a boolean', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          questions: [
+            {
+              id: 'M1',
+              title: '开票类型',
+              kind: 'enum',
+              allow_other: false,
+              options: [{ label: '专票' }, { label: '普票' }],
+              default: 2
+            },
+            { id: 'M2', title: '确认', kind: 'boolean', default: true }
+          ]
+        })
+      } as Partial<ToolCall>)
+    )
+    await flush()
+
+    const picked = Array.from(host.querySelectorAll('button'))
+      .filter(node => node.className.includes('bg-accent/10'))
+      .map(node => node.textContent?.trim())
+    expect(picked).toEqual(['普票', '是'])
+  })
+
+  it('localizes the boolean labels but keeps the machine value', async () => {
+    i18n.global.locale.value = 'en'
+    try {
+      const host = mount(
+        toolCall({
+          arguments: JSON.stringify({
+            questions: [{ id: 'M1', title: 'Confirm', kind: 'boolean', default: true }]
+          })
+        } as Partial<ToolCall>)
+      )
+      await flush()
+
+      // The prefill is the machine value `是`; only the label follows the UI language.
+      const yes = buttonByText(host, 'Yes')
+      expect(yes.className).toContain('bg-accent/10')
+      expect(buttonByText(host, 'No')).toBeTruthy()
+
+      yes.click()
+      await flush()
+      expect(hoisted.submit.mock.calls[0]?.[1]).toEqual(['M1=是'])
+    } finally {
+      i18n.global.locale.value = 'zh-CN'
+    }
+  })
+
+  it('confirms a prefilled lone single-select on a second click', async () => {
+    // Without this the prefill would be unsubmittable: a lone single-select
+    // hides the submit button, and clicking the picked row used to clear it.
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          questions: [
+            {
+              id: 'M1',
+              title: '补贴申请',
+              kind: 'enum',
+              options: [{ label: '申请' }, { label: '不申请' }],
+              default: 1
+            }
+          ]
+        })
+      } as Partial<ToolCall>)
+    )
+    await flush()
+
+    buttonByText(host, '申请').click()
+    await flush()
+    expect(hoisted.submit).toHaveBeenCalledTimes(1)
+    expect(hoisted.submit.mock.calls[0]?.[1]).toEqual(['M1=申请'])
+  })
+
+  it('keeps detail collapsed until the toggle is used', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          questions: [
+            {
+              id: 'M1',
+              title: '补贴申请',
+              kind: 'enum',
+              options: [{ label: '申请' }, { label: '不申请' }],
+              detail: '**医保内**自付部分不在本单报销范围内。'
+            }
+          ]
+        })
+      } as Partial<ToolCall>)
+    )
+    await flush()
+
+    expect(host.querySelector('.ask-card-detail')).toBeNull()
+    const toggle = buttonByText(host, '详情')
+    // Text-only, and it wraps instead of stealing the title's width.
+    expect(toggle.querySelector('svg')).toBeNull()
+    expect(toggle.closest('.flex-wrap')).not.toBeNull()
+    toggle.click()
+    await flush()
+
+    const block = host.querySelector('.ask-card-detail')
+    expect(block?.textContent).toContain('医保内')
+    buttonByText(host, '收起').click()
+    await flush()
+    expect(host.querySelector('.ask-card-detail')).toBeNull()
+  })
+
   it('re-decides the row layout from the measured card width', async () => {
     const stub = stubResizeObserver()
     try {

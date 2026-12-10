@@ -739,6 +739,19 @@
   margin-bottom: 0;
 }
 
+/* The `detail` block reuses `.md-body` for code / table / diagram chrome but is
+   a footnote, not prose: keep it on the card's small type scale. */
+.ask-card-detail.md-body {
+  font-size: 11.5px;
+  line-height: 18px;
+}
+.ask-card-detail.md-body > :first-child {
+  margin-top: 0;
+}
+.ask-card-detail.md-body > :last-child {
+  margin-bottom: 0;
+}
+
 /* Markdown prose — heading scale, list rhythm, LLM bold-as-title.
    Keep sizes in `em` so compact hosts (`text-[12px]` tool rows) stay nested. */
 .md-body {

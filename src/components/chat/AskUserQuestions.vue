@@ -5,6 +5,8 @@ import { Check, Loader2 } from 'lucide-vue-next'
 import type { ToolCall } from '../../types/chat'
 import { submitAskUser } from '../../lib/api'
 import {
+  defaultText,
+  defaultValues,
   parseAskUserAnswers,
   parseAskUserArgs,
   parseAskUserSelection,
@@ -113,11 +115,32 @@ const introHtml = computed(() => markdownHtml(args.value?.intro))
 const outroHtml = computed(() => markdownHtml(args.value?.outro))
 
 /**
+ * `detail` is a footnote, not body copy: collapsed by default, and only the
+ * opened ones need their markdown processed. Keyed by question id and dropped
+ * on reload — the answer never depends on it.
+ */
+const openDetails = ref<string[]>([])
+const isDetailOpen = (question: AskUserQuestion) => openDetails.value.includes(question.id)
+function toggleDetail(question: AskUserQuestion) {
+  openDetails.value = isDetailOpen(question)
+    ? openDetails.value.filter(id => id !== question.id)
+    : [...openDetails.value, question.id]
+}
+const detailHtml = (question: AskUserQuestion) => markdownHtml(question.detail)
+const detailTick = computed(() =>
+  questions.value
+    .filter(question => question.detail && isDetailOpen(question))
+    .map(question => detailHtml(question))
+    .join('\u0000')
+)
+
+/**
  * `bodyRef` covers the whole wrapper (intro + card + outro), so the tick source
  * must cover both markdown blocks — an outro-only change would otherwise leave
- * its hosts unprocessed.
+ * its hosts unprocessed. An opened detail joins the same tick, otherwise its
+ * code-copy buttons and diagrams would mount unprocessed.
  */
-const markdownTick = () => `${introHtml.value}\u0000${outroHtml.value}`
+const markdownTick = () => `${introHtml.value}\u0000${outroHtml.value}\u0000${detailTick.value}`
 
 useMarkdownCodeCopy(bodyRef, markdownTick)
 useMarkdownCharts(bodyRef, markdownTick)
@@ -167,11 +190,9 @@ function isInline(question: AskUserQuestion): boolean {
 function ensureDefaults() {
   for (const question of questions.value) {
     if (values.value[question.id] !== undefined) continue
-    const preset = question.default ?? ''
-    const option = question.options.find(
-      item => (item.value ?? item.label) === preset || item.label === preset
-    )
-    values.value[question.id] = option ? (option.value ?? option.label) : preset
+    // One resolver covers every control: an index, a label, a boolean, or the
+    // array a multi-select needs.
+    values.value[question.id] = defaultValues(question).join('\u0001')
   }
 }
 ensureDefaults()
@@ -238,6 +259,12 @@ function pick(question: AskUserQuestion, value: string) {
     if (index >= 0) current.splice(index, 1)
     else current.push(value)
     next = current.join('\u0001')
+  } else if (isPicked(question, value) && questions.value.length === 1) {
+    // A lone single-select hides the submit button, so a second click on the
+    // picked row has to mean "confirm" — otherwise a prefilled `default` could
+    // never be submitted at all.
+    void submit()
+    return
   } else {
     next = isPicked(question, value) ? '' : value
   }
@@ -247,14 +274,21 @@ function pick(question: AskUserQuestion, value: string) {
 }
 
 /** Boolean questions reuse the option rows without carrying descriptions. */
+/**
+ * Boolean rows carry a fixed machine value and a localized label: what the user
+ * sees follows the UI language, what lands in the transcript does not.
+ */
 function rowsFor(question: AskUserQuestion): AskUserOption[] {
-  if (question.kind === 'boolean') return [{ label: '是' }, { label: '否' }]
-  return question.options
+  if (question.kind !== 'boolean') return question.options
+  return [
+    { label: t('chat.askUserBoolYes'), value: '是' },
+    { label: t('chat.askUserBoolNo'), value: '否' }
+  ]
 }
 
 /** Display text for a stored value: the matching option's label when known. */
 function displayFor(question: AskUserQuestion, value: string): string {
-  const option = question.options.find(item => optionValue(item) === value)
+  const option = rowsFor(question).find(item => optionValue(item) === value)
   return option ? option.label : value
 }
 
@@ -435,8 +469,9 @@ async function submit() {
         :class="index > 0 ? 'border-t border-border' : ''"
       >
         <div class="flex items-center gap-4">
-        <!-- label: id + title on one line -->
-        <div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+        <!-- label: id + title on one line; the detail toggle drops to its own
+             line rather than eating the title's width. -->
+        <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 overflow-hidden">
           <!-- The id only earns its space when several questions need telling apart. -->
           <span
             v-if="questions.length > 1"
@@ -447,6 +482,18 @@ async function submit() {
             class="min-w-0 shrink truncate text-[12.5px] font-medium leading-5 text-foreground"
             :title="question.title"
           >{{ question.title }}</span>
+          <!-- Only questions that carry a `detail` pay for this toggle. It wraps
+               to a second line instead of squeezing a long title. -->
+          <button
+            v-if="question.detail"
+            type="button"
+            class="shrink-0 whitespace-nowrap rounded text-[11px] leading-4 transition-colors"
+            :class="isDetailOpen(question) ? 'text-accent' : 'text-muted hover:text-foreground'"
+            :aria-expanded="isDetailOpen(question)"
+            @click.stop="toggleDetail(question)"
+          >
+            {{ isDetailOpen(question) ? t('chat.askUserDetailHide') : t('chat.askUserDetailShow') }}
+          </button>
         </div>
 
         <!-- compact: control sits on the same line, right aligned -->
@@ -509,7 +556,7 @@ async function submit() {
                 :type="question.kind === 'number' ? 'number' : 'text'"
                 class="min-w-0 flex-1 bg-transparent px-2 py-0.5 text-[11.5px] leading-5 text-foreground outline-none placeholder:text-muted/80"
                 :value="valueOf(question)"
-                :placeholder="question.default ?? t('chat.askUserInputPlaceholder')"
+                :placeholder="defaultText(question) || t('chat.askUserInputPlaceholder')"
                 :disabled="submitting || isCompleted"
                 @input="setValue(question, ($event.target as HTMLInputElement).value)"
               >
@@ -614,6 +661,13 @@ async function submit() {
             </label>
           </div>
         </div>
+
+        <!-- Sits under the whole row, so the control column never shifts. -->
+        <div
+          v-if="question.detail && isDetailOpen(question)"
+          class="ask-card-detail md-body mt-1.5 border-l-2 border-accent/30 pl-2 text-muted"
+          v-html="detailHtml(question)"
+        />
       </div>
 
     </div>

@@ -67,13 +67,21 @@ pub struct AskUserQuestion {
     /// Enum questions accept free text unless this is explicitly `false`.
     #[serde(default = "default_true")]
     pub allow_other: bool,
-    /// Shown as a pre-filled value; the user may change or clear it. Matched
-    /// against an option's `value` first, then its label.
+    /// Shown as a pre-filled value; the user may change or clear it.
+    ///
+    /// Deliberately untyped so every control can carry one: a string for text /
+    /// date / an option's value or label, a 1-based number for an option index,
+    /// a boolean for `kind: boolean`, or an array for `multi_select`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<String>,
+    pub default: Option<Value>,
     /// Suffix for `kind: number` (`元/天`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// Long-form explanation kept behind a toggle. The title (and `intro`) are
+    /// supposed to be enough; this is the escape hatch for the rare question
+    /// that cannot be made clear in one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl AskUserQuestion {
@@ -338,6 +346,7 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
             allow_other: true,
             default: None,
             unit: None,
+            detail: None,
         });
     }
 
@@ -364,7 +373,7 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
             return Err(anyhow!("ask_user.questions 的 id 不能重复: {}", question.id));
         }
         seen.push(question.id.clone());
-        question.default = normalize_text(question.default.take());
+        question.detail = normalize_text(question.detail.take());
         question.unit = normalize_text(question.unit.take());
 
         if question.kind == AskUserKind::Enum {
@@ -391,6 +400,11 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
             question.multi_select = false;
             question.allow_other = false;
         }
+
+        // Resolve last: an index only means something once the option list has
+        // been trimmed, validated and de-duplicated.
+        let resolved = resolve_default(question);
+        question.default = resolved;
     }
     Ok(args)
 }
@@ -399,6 +413,102 @@ fn normalize_text(value: Option<String>) -> Option<String> {
     value
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
+}
+
+/// Canonical form of `default`, resolved against the question's own options.
+///
+/// `None` means "no usable default": an out-of-range index or a label that
+/// matches nothing is dropped instead of failing the card. A prefill is a
+/// convenience, not a contract, and one typo should not cost the whole ask.
+fn resolve_default(question: &AskUserQuestion) -> Option<Value> {
+    let raw = question.default.as_ref()?;
+    match question.kind {
+        AskUserKind::Enum => {
+            let picked: Vec<String> = match raw {
+                Value::Array(items) => items.iter().filter_map(|item| enum_pick(question, item)).fold(
+                    Vec::new(),
+                    |mut acc, value| {
+                        if !acc.contains(&value) {
+                            acc.push(value);
+                        }
+                        acc
+                    },
+                ),
+                single => enum_pick(question, single).into_iter().collect(),
+            };
+            if picked.is_empty() {
+                return None;
+            }
+            if question.multi_select {
+                Some(Value::Array(picked.into_iter().map(Value::String).collect()))
+            } else {
+                picked.into_iter().next().map(Value::String)
+            }
+        }
+        AskUserKind::Boolean => match raw {
+            Value::Bool(flag) => Some(Value::String(bool_label(*flag).to_string())),
+            Value::String(text) => {
+                bool_label_from_text(text).map(|label| Value::String(label.to_string()))
+            }
+            _ => None,
+        },
+        AskUserKind::Number => match raw {
+            Value::Number(number) => Some(Value::Number(number.clone())),
+            Value::String(text) => normalize_text(Some(text.clone())).map(Value::String),
+            _ => None,
+        },
+        AskUserKind::String | AskUserKind::Date => match raw {
+            Value::String(text) => normalize_text(Some(text.clone())).map(Value::String),
+            Value::Number(number) => Some(Value::String(number.to_string())),
+            Value::Bool(flag) => Some(Value::String(flag.to_string())),
+            _ => None,
+        },
+    }
+}
+
+/// One element of a `default`: an option's value/label, or a 1-based index.
+fn enum_pick(question: &AskUserQuestion, raw: &Value) -> Option<String> {
+    let by_index = |index: i64| -> Option<String> {
+        if index < 1 {
+            return None;
+        }
+        question
+            .options
+            .get((index - 1) as usize)
+            .map(|option| option.answer_value().to_string())
+    };
+    match raw {
+        Value::Number(number) => by_index(number.as_i64()?),
+        Value::String(text) => {
+            let needle = text.trim();
+            if needle.is_empty() {
+                return None;
+            }
+            if let Some(option) = question.option_for(needle) {
+                return Some(option.answer_value().to_string());
+            }
+            // A bare integer is an index only when no option claims that text.
+            by_index(needle.parse().ok()?)
+        }
+        _ => None,
+    }
+}
+
+/// The card draws `是` / `否`; accept the usual spellings of both.
+fn bool_label(flag: bool) -> &'static str {
+    if flag {
+        "是"
+    } else {
+        "否"
+    }
+}
+
+fn bool_label_from_text(text: &str) -> Option<&'static str> {
+    match text.trim().to_lowercase().as_str() {
+        "是" | "true" | "yes" | "y" | "1" => Some("是"),
+        "否" | "false" | "no" | "n" | "0" => Some("否"),
+        _ => None,
+    }
 }
 
 fn normalize_options(options: &mut [AskUserOption]) -> Result<()> {
@@ -421,7 +531,7 @@ pub fn register_all(reg: &ToolRegistry) {
         "type": "object",
         "properties": {
             "title": { "type": "string", "description": "Card heading, one short line." },
-            "intro": { "type": "string", "description": "Markdown shown above the questions." },
+            "intro": { "type": "string", "description": "Markdown shown above the questions: explanations that fit in ~200 characters each. Anything longer belongs in that question's detail." },
             "outro": { "type": "string", "description": "Markdown shown below the questions." },
             "file": {
                 "type": "string",
@@ -441,7 +551,7 @@ pub fn register_all(reg: &ToolRegistry) {
                     "type": "object",
                     "properties": {
                         "id": { "type": "string", "description": "Stable answer key, e.g. M1." },
-                        "title": { "type": "string" },
+                        "title": { "type": "string", "description": "One line: keep it within ~20 Chinese characters (≈35 Latin), anything longer is truncated on the card." },
                         "kind": {
                             "type": "string",
                             "enum": ["enum", "string", "number", "boolean", "date"],
@@ -464,8 +574,17 @@ pub fn register_all(reg: &ToolRegistry) {
                         },
                         "multi_select": { "type": "boolean", "default": false },
                         "allow_other": { "type": "boolean", "default": true, "description": "Enum only: let the user type an answer not in the list." },
-                        "default": { "type": "string", "description": "Prefilled value; matched against option value first, then label." },
-                        "unit": { "type": "string", "description": "Suffix for kind=number." }
+                        "default": {
+                            "description": "Prefilled value, never auto-submitted. enum: an option's value, its label, or a 1-based index (2 = the second option); multi_select: an array of those; number: a number; boolean: true/false; date: YYYY-MM-DD. Unresolvable values are ignored.",
+                            "oneOf": [
+                                { "type": "string" },
+                                { "type": "number" },
+                                { "type": "boolean" },
+                                { "type": "array", "maxItems": 6, "items": { "type": ["string", "number"] } }
+                            ]
+                        },
+                        "unit": { "type": "string", "description": "Suffix for kind=number." },
+                        "detail": { "type": "string", "description": "Long-form Markdown behind a details toggle: one question's explanation running longer than ~200 characters, or a list of more than 5 items. Shorter goes to intro; one sentence goes to title." }
                     },
                     "required": ["title"],
                     "additionalProperties": false
@@ -640,12 +759,97 @@ mod tests {
         assert_eq!(args.questions.len(), 4);
         assert_eq!(args.questions[0].id, "Q1", "missing id is generated");
         assert_eq!(args.questions[1].id, "M3");
-        assert_eq!(args.questions[1].default.as_deref(), Some("申请"));
+        assert_eq!(
+            args.questions[1].default.as_ref().and_then(|value| value.as_str()),
+            Some("申请")
+        );
         assert_eq!(args.questions[2].unit.as_deref(), Some("元/天"));
         assert!(args.questions[2].options.is_empty(), "non-enum drops options");
         assert_eq!(args.timeout_secs, Some(0));
         assert_eq!(args.items().len(), 4);
         assert_eq!(args.items()[2].0, "M4");
+    }
+
+    #[test]
+    fn default_accepts_a_one_based_option_index() {
+        let args = parse_args(json!({
+            "questions": [{
+                "id": "M1", "title": "开票类型", "kind": "enum",
+                "options": [{ "label": "专票", "value": "VAT" }, { "label": "普票" }],
+                "default": 2
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            args.questions[0].default.as_ref().and_then(|value| value.as_str()),
+            Some("普票")
+        );
+    }
+
+    /// `"2"` is both a plausible index and a plausible label. The label wins so
+    /// an option literally named `2` is never shadowed by its position.
+    #[test]
+    fn default_string_prefers_a_real_option_over_its_index() {
+        let args = parse_args(json!({
+            "questions": [{
+                "title": "档位", "kind": "enum",
+                "options": [{ "label": "1" }, { "label": "2" }],
+                "default": "2"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            args.questions[0].default.as_ref().and_then(|value| value.as_str()),
+            Some("2")
+        );
+    }
+
+    /// A prefill is a convenience: a bad index must not cost the whole card.
+    #[test]
+    fn default_out_of_range_is_dropped_not_fatal() {
+        let args = parse_args(json!({
+            "questions": [{
+                "title": "档位", "kind": "enum",
+                "options": [{ "label": "A" }, { "label": "B" }],
+                "default": 9
+            }]
+        }))
+        .unwrap();
+        assert!(args.questions[0].default.is_none());
+    }
+
+    #[test]
+    fn default_covers_every_kind() {
+        let args = parse_args(json!({
+            "questions": [
+                { "id": "M1", "title": "随单材料", "kind": "enum", "multi_select": true,
+                  "options": [{ "label": "发票" }, { "label": "行程单" }, { "label": "水单" }],
+                  "default": [3, "发票"] },
+                { "id": "M2", "title": "确认", "kind": "boolean", "default": true },
+                { "id": "M3", "title": "金额", "kind": "number", "default": 100 },
+                { "id": "M4", "title": "日期", "kind": "date", "default": "2026-01-01" },
+                { "id": "M5", "title": "备注", "kind": "string", "default": "  " }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(args.questions[0].default, Some(json!(["水单", "发票"])));
+        assert_eq!(args.questions[1].default, Some(json!("是")));
+        assert_eq!(args.questions[2].default, Some(json!(100)));
+        assert_eq!(args.questions[3].default, Some(json!("2026-01-01")));
+        assert!(args.questions[4].default.is_none(), "blank text is no default");
+    }
+
+    #[test]
+    fn detail_is_trimmed_and_dropped_when_blank() {
+        let args = parse_args(json!({
+            "questions": [
+                { "title": "A", "kind": "string", "detail": "  **重要**  " },
+                { "title": "B", "kind": "string", "detail": "   " }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(args.questions[0].detail.as_deref(), Some("**重要**"));
+        assert!(args.questions[1].detail.is_none());
     }
 
     #[test]

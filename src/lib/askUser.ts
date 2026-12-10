@@ -7,6 +7,13 @@ export interface AskUserOption {
 /** Control the card draws for one question. */
 export type AskUserKind = 'enum' | 'string' | 'number' | 'boolean' | 'date'
 
+/**
+ * Prefill for one question. Deliberately untyped: a string for text / date /
+ * an option's value or label, a 1-based number for an option index, a boolean
+ * for `kind: boolean`, or an array for `multiSelect`.
+ */
+export type AskUserDefault = string | number | boolean | (string | number)[]
+
 export interface AskUserQuestion {
   id: string
   title: string
@@ -15,8 +22,10 @@ export interface AskUserQuestion {
   multiSelect: boolean
   /** Enum only: let the user type an answer that is not in the list. */
   allowOther: boolean
-  default?: string
+  default?: AskUserDefault
   unit?: string
+  /** Markdown kept behind a 详情 toggle; only when the title cannot carry it. */
+  detail?: string
 }
 
 export interface AskUserArgs {
@@ -93,6 +102,91 @@ function optionalText(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined
 }
 
+function defaultFromUnknown(raw: unknown): AskUserDefault | undefined {
+  if (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') return raw
+  if (Array.isArray(raw)) {
+    const list = raw.filter(
+      (item): item is string | number => typeof item === 'string' || typeof item === 'number'
+    )
+    return list.length > 0 ? list : undefined
+  }
+  return undefined
+}
+
+function optionValue(option: AskUserOption): string {
+  return option.value ?? option.label
+}
+
+/** Mirrors the runtime's `option_for`: machine value first, then the label. */
+function optionFor(question: AskUserQuestion, needle: string): AskUserOption | undefined {
+  const text = needle.trim()
+  if (!text) return undefined
+  const exact = question.options.find(option => optionValue(option) === text)
+  if (exact) return exact
+  const lower = text.toLowerCase()
+  return question.options.find(
+    option => option.label.toLowerCase() === lower || optionValue(option).toLowerCase() === lower
+  )
+}
+
+function indexPick(question: AskUserQuestion, index: number): string | null {
+  if (!Number.isInteger(index) || index < 1) return null
+  const option = question.options[index - 1]
+  return option ? optionValue(option) : null
+}
+
+/** One element of `default`: an option's value/label, or a 1-based index. */
+function pickFromDefault(question: AskUserQuestion, raw: string | number): string | null {
+  if (typeof raw === 'number') return indexPick(question, raw)
+  const option = optionFor(question, raw)
+  if (option) return optionValue(option)
+  // A bare integer is an index only when no option claims that text.
+  const text = raw.trim()
+  return /^\d+$/.test(text) ? indexPick(question, Number(text)) : null
+}
+
+/**
+ * The prefill a question actually gets, already resolved to answer values.
+ *
+ * Nothing here throws or warns: an unresolvable prefill simply yields `[]`.
+ * A convenience value must never be able to break the card.
+ */
+export function defaultValues(question: AskUserQuestion): string[] {
+  const raw = question.default
+  if (raw === undefined || raw === null) return []
+
+  if (question.kind === 'enum') {
+    const items = Array.isArray(raw) ? raw : [raw]
+    const picked: string[] = []
+    for (const item of items) {
+      if (typeof item !== 'string' && typeof item !== 'number') continue
+      const value = pickFromDefault(question, item)
+      if (value && !picked.includes(value)) picked.push(value)
+    }
+    return question.multiSelect ? picked : picked.slice(0, 1)
+  }
+
+  if (question.kind === 'boolean') {
+    if (typeof raw === 'boolean') return [raw ? '是' : '否']
+    if (typeof raw === 'string') {
+      const text = raw.trim().toLowerCase()
+      if (['是', 'true', 'yes', 'y', '1'].includes(text)) return ['是']
+      if (['否', 'false', 'no', 'n', '0'].includes(text)) return ['否']
+    }
+    return []
+  }
+
+  if (Array.isArray(raw) || typeof raw === 'boolean') return []
+  if (typeof raw === 'number') return [String(raw)]
+  const text = raw.trim()
+  return text ? [text] : []
+}
+
+/** First prefill, for input placeholders. */
+export function defaultText(question: AskUserQuestion): string {
+  return defaultValues(question)[0] ?? ''
+}
+
 function optionsFromUnknown(raw: unknown): AskUserOption[] {
   const list = coerceOptions(raw)
   if (!list) return []
@@ -125,8 +219,9 @@ function questionsFromUnknown(raw: unknown): AskUserQuestion[] {
       options: kind === 'enum' ? optionsFromUnknown(row.options) : [],
       multiSelect: kind === 'enum' && row.multi_select === true,
       allowOther: kind === 'enum' && row.allow_other !== false,
-      default: optionalText(row.default),
-      unit: optionalText(row.unit)
+      default: defaultFromUnknown(row.default),
+      unit: optionalText(row.unit),
+      detail: optionalText(row.detail)
     })
   })
   return out

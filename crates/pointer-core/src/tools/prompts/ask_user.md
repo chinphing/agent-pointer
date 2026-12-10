@@ -12,7 +12,6 @@ question is an array of one.
     {
       "id": "Q1",
       "title": "经费项目",
-      "description": "Markdown under the title",
       "kind": "enum",
       "options": [
         { "label": "科研启动经费", "value": "BZ2026001" },
@@ -33,12 +32,26 @@ question is an array of one.
   number); values are unique per question.
 - `allow_other` (enum, default `true`) lets the user type an
   answer outside the list.
-- `default` pre-selects, by `value` then by `label`.
+- `default` prefills without submitting. `enum`: an option's
+  `value`, its `label`, or its **1-based index** (`2` = the second
+  option) — prefer the index, a long label is easy to mistype.
+  `multi_select`: an array of those (`[1, 3]`). `boolean`:
+  `true`/`false`. `number`: a number. `date`/`string`: text.
+  A value that names no option is ignored, never an error.
+- Pick the smallest surface: one sentence → `title`. An
+  explanation that fits in ~200 characters goes to `intro`;
+  longer than that, or a list of more than 5 items, goes to that
+  question's `detail` (folded behind a details toggle). The 200 counts one
+  explanation, not the intro total.
+- `title` renders on one line and truncates: keep it within ~20
+  Chinese characters (≈35 Latin). Beyond that the card shows an
+  ellipsis, so the tail is lost — move the rest into `detail` or
+  split it into another question.
 - `id` is the answer key and shows on the card. Number them
   `Q1`, `Q2`, `Q3`… in order — no descriptive ids like `M1` or
   `budget`. Omit it and the runtime assigns the same thing.
   Only when the user explicitly asks for an id format, use that.
-- `title`, `description`, `intro`, `outro` are Markdown.
+- `title`, `detail`, `intro`, `outro` are Markdown.
   Tables and long prose belong in the reply body, not `intro`.
 
 **Three ways to ask.**

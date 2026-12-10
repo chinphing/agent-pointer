@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
   askUserQuestionIsDrawable,
+  defaultText,
+  defaultValues,
   parseAskUserAnswers,
   parseAskUserArgs,
   parseAskUserSelection,
-  parseAskUserSummary
+  parseAskUserSummary,
+  type AskUserQuestion
 } from './askUser'
 
 describe('askUser parsing', () => {
@@ -120,5 +123,69 @@ describe('askUser parsing', () => {
 
   it('reads the legacy selection result', () => {
     expect(parseAskUserSelection(JSON.stringify({ selected: ['A', 1] }))).toEqual(['A'])
+  })
+})
+
+describe('askUser default prefill', () => {
+  const q = (patch: Partial<AskUserQuestion>): AskUserQuestion => ({
+    id: 'M1',
+    title: 't',
+    kind: 'enum',
+    options: [],
+    multiSelect: false,
+    allowOther: true,
+    ...patch
+  })
+  const types = [{ label: '专票', value: 'VAT' }, { label: '普票' }]
+
+  it('takes a 1-based option index', () => {
+    expect(defaultValues(q({ options: types, default: 2 }))).toEqual(['普票'])
+    expect(defaultValues(q({ options: types, default: 1 }))).toEqual(['VAT'])
+  })
+
+  it('resolves a label or machine value to its answer value', () => {
+    expect(defaultValues(q({ options: types, default: '专票' }))).toEqual(['VAT'])
+    expect(defaultValues(q({ options: types, default: 'VAT' }))).toEqual(['VAT'])
+  })
+
+  // An option literally named `2` must not be shadowed by its own position.
+  it('prefers a real option over the index reading of the same text', () => {
+    const numbered = [{ label: '1' }, { label: '2' }]
+    expect(defaultValues(q({ options: numbered, default: '2' }))).toEqual(['2'])
+    expect(defaultValues(q({ options: numbered, default: 2 }))).toEqual(['2'])
+  })
+
+  it('drops an out-of-range index instead of failing the card', () => {
+    expect(defaultValues(q({ options: types, default: 9 }))).toEqual([])
+    expect(defaultValues(q({ options: types, default: 0 }))).toEqual([])
+  })
+
+  it('fills every picked item for a multi-select, de-duplicated', () => {
+    const options = [{ label: '发票' }, { label: '行程单' }, { label: '水单' }]
+    expect(defaultValues(q({ options, multiSelect: true, default: [3, '发票', '发票'] }))).toEqual([
+      '水单',
+      '发票'
+    ])
+    // Single select only ever keeps the first hit.
+    expect(defaultValues(q({ options, default: [2, 3] }))).toEqual(['行程单'])
+  })
+
+  it('prefills the non-enum controls', () => {
+    expect(defaultValues(q({ kind: 'boolean', default: true }))).toEqual(['是'])
+    expect(defaultValues(q({ kind: 'boolean', default: 'false' }))).toEqual(['否'])
+    expect(defaultValues(q({ kind: 'boolean', default: '随便' }))).toEqual([])
+    expect(defaultValues(q({ kind: 'number', default: 100 }))).toEqual(['100'])
+    expect(defaultValues(q({ kind: 'date', default: '2026-01-01' }))).toEqual(['2026-01-01'])
+    expect(defaultValues(q({ kind: 'string', default: '  备注  ' }))).toEqual(['备注'])
+    expect(defaultText(q({ kind: 'number', default: 100 }))).toBe('100')
+  })
+
+  it('carries detail through the parser', () => {
+    const args = parseAskUserArgs(
+      JSON.stringify({
+        questions: [{ id: 'M1', title: 't', kind: 'string', detail: '  见附件  ' }]
+      })
+    )
+    expect(args?.questions[0]?.detail).toBe('见附件')
   })
 })

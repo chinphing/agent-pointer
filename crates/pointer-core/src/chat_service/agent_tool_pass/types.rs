@@ -26,7 +26,9 @@ pub enum ToolPassResult {
     NoopExit,
     /// At least one tool produced results; caller should record a tool cycle and check budget.
     RanTools,
-    /// Deprecated: previously used for non-blocking IM `ask_user`. Kept for match exhaustiveness.
+    /// An `ask_user` timed out: nobody answered, so the run ends here rather
+    /// than letting the model guess. Lead maps this to `Finished`; a sub-agent
+    /// ends with its handoff.
     AskUserDeferred,
 }
 

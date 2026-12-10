@@ -94,8 +94,9 @@ with it, and gives up after 10 minutes instead of hanging.
   answer for this turn, so it is not a habit.
 - `N` → block at most N seconds.
 
-**When the ask times out, stop.** `timed_out: true` means
-nobody answered. Do not invent an answer, do not skip that
-step and carry on, and do not re-ask in the same turn — say
-what you are waiting for and end the turn. The user's reply
-opens the next turn, and you continue from there.
+**When the ask times out, the run is over.** `timed_out: true`
+means nobody answered, and the runtime ends the turn right
+there — no further tool calls are accepted. You do not need to
+say anything to close it out; the card shows the expired state
+and the user's reply opens the next turn. Do not invent an
+answer, do not skip that step and carry on, and do not re-ask.

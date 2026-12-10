@@ -7,6 +7,7 @@ use crate::im_ask_user::{format_im_clarify_message, DEFAULT_ASK_USER_TIMEOUT};
 use crate::models::{StreamEvent, ToolCall};
 use crate::tools::ask_user::{parse_args, AskUserArgs};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -128,6 +129,7 @@ pub(super) async fn dispatch_ask_user(
     conversation_id: &str,
     message_id: &str,
     workspace_root: &str,
+    ask_user_deferred: &AtomicBool,
 ) -> ToolExecResult {
     let env: std::sync::Arc<dyn crate::env::Environment> = crate::host::process_ctx()
         .map(|ctx| ctx.env())
@@ -234,11 +236,17 @@ pub(super) async fn dispatch_ask_user(
                 "ask_user: timed out after {}s conversation_id={conversation_id}",
                 limit.as_secs()
             );
+            // End the run here. The model gets no chance to guess an answer or
+            // to keep going past an unanswered question — that is the whole
+            // point of timing out. The result is persisted first (see
+            // `record_tool_exec_outcome`), so the card can show its expired
+            // state, and the note below is what the model reads next turn.
+            ask_user_deferred.store(true, Ordering::Relaxed);
             let result = json!({
                 "selected": null,
                 "timed_out": true,
                 "note": format!(
-                    "用户未在 {} 秒内回复选项。不要假设答案、也不要跳过这一项继续后续步骤；说明你在等这个答案，本轮到此为止。用户答复会作为新消息到达。",
+                    "用户未在 {} 秒内回复选项，本轮已结束。用户答复会作为新消息到达；不要假设答案，也不要重问。",
                     limit.as_secs()
                 )
             });
@@ -397,6 +405,102 @@ mod tests {
         // so an unanswered ask left the run generating forever.
         assert_eq!(ask_wait_limit(None), DEFAULT_ASK_USER_TIMEOUT);
         assert_eq!(ask_wait_limit(Some(30)), std::time::Duration::from_secs(30));
+    }
+
+    fn ask_call(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: "ask_user".into(),
+            arguments: String::new(),
+            status: "running".into(),
+            result: None,
+            error: None,
+            duration_ms: None,
+            risk_level: None,
+            display_label: None,
+            display_summary: None,
+        }
+    }
+
+    fn one_question(timeout: serde_json::Value) -> serde_json::Value {
+        json!({
+            "questions": [{ "id": "Q1", "title": "经费项目", "kind": "string" }],
+            "timeout_secs": timeout
+        })
+    }
+
+    #[tokio::test]
+    async fn timeout_defers_the_run_instead_of_letting_the_model_guess() {
+        // The regression: the timeout result used to be an ordinary successful
+        // tool result, so whether the run stopped depended on the model obeying
+        // the prompt. Now the timeout itself ends the run.
+        let _data = crate::test_support::isolate_app_data_dir();
+        let state = AppState::new();
+        let stream = crate::models::ChatStreamSender::unbound("conv-ask-timeout", "user-1");
+        let cancel = CancellationToken::new();
+        let deferred = AtomicBool::new(false);
+        let tc = ask_call("call-timeout");
+
+        let exec = dispatch_ask_user(
+            &stream,
+            &state,
+            &tc,
+            one_question(json!(1)),
+            &cancel,
+            &None,
+            "conv-ask-timeout",
+            "msg-1",
+            "/tmp",
+            &deferred,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            deferred.load(Ordering::Relaxed),
+            "超时后本轮必须结束，而不是把「停不停」交给模型自觉"
+        );
+        let value: Value = serde_json::from_str(&exec.0).unwrap();
+        assert_eq!(value["timed_out"], true, "卡片靠这个字段显示超时态");
+        assert!(exec.1, "超时仍是成功返回，卡片要能正常渲染");
+        assert!(
+            state.ask_user_pending.lock().is_empty(),
+            "超时后要摘掉 waiter，否则答案回来会投进一个没人等的槽位"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_blocking_ask_still_leaves_the_run_alone() {
+        // `timeout_secs: 0` is a deliberate "ask and go" — it must keep running
+        // the turn, otherwise the model could never do anything after asking.
+        let _data = crate::test_support::isolate_app_data_dir();
+        let state = AppState::new();
+        let stream = crate::models::ChatStreamSender::unbound("conv-ask-async", "user-1");
+        let cancel = CancellationToken::new();
+        let deferred = AtomicBool::new(false);
+        let tc = ask_call("call-async");
+
+        let exec = dispatch_ask_user(
+            &stream,
+            &state,
+            &tc,
+            one_question(json!(0)),
+            &cancel,
+            &None,
+            "conv-ask-async",
+            "msg-1",
+            "/tmp",
+            &deferred,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !deferred.load(Ordering::Relaxed),
+            "timeout_secs: 0 是主动放弃等待，不该顺带结束本轮"
+        );
+        let value: Value = serde_json::from_str(&exec.0).unwrap();
+        assert_eq!(value["status"], "asked");
     }
 }
 

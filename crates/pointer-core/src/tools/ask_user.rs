@@ -551,8 +551,12 @@ mod tests {
             "doc must not promise an unbounded desktop wait"
         );
         assert!(
-            DOC.contains("When the ask times out, stop"),
-            "doc must tell the model to stop instead of guessing an answer"
+            DOC.contains("the run is over"),
+            "doc must tell the model the timeout already ended the turn"
+        );
+        assert!(
+            !DOC.contains("say what you are waiting for and end the turn"),
+            "the model no longer closes the turn out by hand"
         );
     }
 

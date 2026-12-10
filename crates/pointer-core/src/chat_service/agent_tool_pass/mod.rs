@@ -528,9 +528,29 @@ pub(super) async fn run_agent_tool_pass(mut pass: ToolPassRequest<'_>) -> Result
     ));
 
     for wave in plan.waves {
+        // An `ask_user` that timed out ends the pass: nothing after it should
+        // run, or the model would still be working past an unanswered question.
+        if pass
+            .ctx
+            .ask_user_deferred
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            log::info!(
+                "tool_batch_exec: stopping after ask_user timed out conversation_id={}",
+                pass.ctx.session.conversation_id
+            );
+            break;
+        }
         match wave {
             ToolWave::Serial(indices) => {
                 for idx in indices {
+                    if pass
+                        .ctx
+                        .ask_user_deferred
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        break;
+                    }
                     if prepared_is_parallel_subagent(&prepared[idx]) {
                         run_self_fork_wave(
                             &mut pass,

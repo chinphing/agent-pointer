@@ -64,10 +64,8 @@ pub struct AskUserQuestion {
     pub options: Vec<AskUserOption>,
     #[serde(default)]
     pub multi_select: bool,
-    /// Enum questions accept free text only when the caller opts in. Off by
-    /// default: the option list is the answer space unless it is known to be
-    /// partial.
-    #[serde(default)]
+    /// Enum questions accept free text unless this is explicitly `false`.
+    #[serde(default = "default_true")]
     pub allow_other: bool,
     /// Shown as a pre-filled value; the user may change or clear it. Matched
     /// against an option's `value` first, then its label.
@@ -97,6 +95,10 @@ impl AskUserQuestion {
                     .find(|option| option.label.eq_ignore_ascii_case(needle))
             })
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -400,7 +402,7 @@ pub fn register_all(reg: &ToolRegistry) {
                             }
                         },
                         "multi_select": { "type": "boolean", "default": false },
-                        "allow_other": { "type": "boolean", "default": false, "description": "Enum only: let the user type an answer not in the list. Off by default; set true only when the list cannot be exhaustive." },
+                        "allow_other": { "type": "boolean", "default": true, "description": "Enum only: let the user type an answer not in the list." },
                         "default": { "type": "string", "description": "Prefilled value; matched against option value first, then label." },
                         "unit": { "type": "string", "description": "Suffix for kind=number." }
                     },

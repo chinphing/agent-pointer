@@ -287,7 +287,7 @@ mod tests {
         parse_args(json!({
             "title": "差旅报销",
             "questions": [
-                { "id": "M1", "title": "经费项目", "kind": "enum", "allow_other": true,
+                { "id": "M1", "title": "经费项目", "kind": "enum",
                   "options": [
                       { "label": "科研启动", "value": "BZ001" },
                       { "label": "论文版面", "value": "BZ002" }
@@ -343,11 +343,7 @@ mod tests {
         assert!(text.contains("1. 科研启动"), "{text}");
         assert!(text.contains("2) M3 补贴申请"), "{text}");
         assert!(text.contains("（回复数字，单位 元/天）"), "{text}");
-        assert_eq!(
-            text.matches("（也可以直接说你的答案）").count(),
-            1,
-            "only the opted-in question offers free text: {text}"
-        );
+        assert!(text.contains("（也可以直接说你的答案）"), "{text}");
         assert!(text.contains("请回复「问题=答案」"), "{text}");
     }
 

@@ -18,6 +18,7 @@ question is an array of one.
         { "label": "科研启动经费", "value": "BZ2026001" },
         { "label": "论文版面费", "value": "BZ2026031" }
       ],
+      "allow_other": true,
       "default": "BZ2026001"
     },
     { "id": "Q2", "title": "每日标准", "kind": "number", "unit": "元/天" }
@@ -30,10 +31,8 @@ question is an array of one.
 - `label` is shown, `value` is returned. Set `value` when the
   display text is not the machine key (budget id, card
   number); values are unique per question.
-- `allow_other` (enum, default `false`) lets the user type an
-  answer outside the list. Set it `true` only when the options
-  cannot be exhaustive; the typed text comes back verbatim as
-  both `label` and `value`.
+- `allow_other` (enum, default `true`) lets the user type an
+  answer outside the list.
 - `default` pre-selects, by `value` then by `label`.
 - `id` is the answer key and shows on the card. Number them
   `Q1`, `Q2`, `Q3`… in order — no descriptive ids like `M1` or

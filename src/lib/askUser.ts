@@ -124,7 +124,7 @@ function questionsFromUnknown(raw: unknown): AskUserQuestion[] {
       kind,
       options: kind === 'enum' ? optionsFromUnknown(row.options) : [],
       multiSelect: kind === 'enum' && row.multi_select === true,
-      allowOther: kind === 'enum' && row.allow_other === true,
+      allowOther: kind === 'enum' && row.allow_other !== false,
       default: optionalText(row.default),
       unit: optionalText(row.unit)
     })
@@ -144,7 +144,7 @@ function legacyQuestion(value: Record<string, unknown>): AskUserQuestion | null 
     kind: 'enum',
     options,
     multiSelect: value.multi_select === true,
-    allowOther: false
+    allowOther: true
   }
 }
 
@@ -199,7 +199,7 @@ export function parseAskUserSummary(raw?: string): AskUserArgs | null {
         kind: 'enum',
         options,
         multiSelect: false,
-        allowOther: false
+        allowOther: true
       }
     ]
   }

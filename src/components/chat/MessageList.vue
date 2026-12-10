@@ -9,6 +9,7 @@ import AssistantModelMessage from './message/assistant/AssistantModelMessage.vue
 import ContextCompressingMarker from './message/ContextCompressingMarker.vue'
 import TaskBoardPanel from './TaskBoardPanel.vue'
 import ChangeSummary from './ChangeSummary.vue'
+import RunErrorStrip from './RunErrorStrip.vue'
 import { useChatStore } from '../../stores/chat'
 import {
   buildCompressionProgressLabel,
@@ -1925,6 +1926,38 @@ function stopElapsedTicker() {
   document.removeEventListener('visibilitychange', onElapsedVisibilityChange)
 }
 
+/**
+ * The failure strip belongs to the turn that failed. It renders only while that
+ * turn is still the last one, so a late `Error` for an older run cannot surface
+ * under a newer turn.
+ */
+const runErrorForLastTurn = computed(() => {
+  const err = chat.runError
+  if (!err) return null
+  const anchor = err.userMessageId.trim()
+  // No user anchor (cron / webhook run): there is no later turn to confuse it with.
+  if (!anchor) return err
+  const turns = conversationTurns.value
+  const last = turns[turns.length - 1]
+  return last?.id === anchor ? err : null
+})
+
+/**
+ * The strip is appended after the virtual rows, so it lands below the fold.
+ * Reveal it when the reader is following output — but never yank the viewport
+ * away from someone who scrolled up to read history.
+ */
+watch(
+  () => runErrorForLastTurn.value?.text ?? null,
+  text => {
+    if (!text) return
+    if (!shouldFollowOutput()) return
+    void nextTick(() => {
+      stickScrollerToBottom()
+    })
+  }
+)
+
 function turnIsExpanded(turnId: string): boolean {
   if (manuallyCollapsedTurnIds.value.has(turnId)) return false
   return expandedTurnIds.value.has(turnId)
@@ -2875,6 +2908,12 @@ function entrySpacing(
         </div>
       </div>
     </div>
+
+    <RunErrorStrip
+      v-if="runErrorForLastTurn"
+      :text="runErrorForLastTurn.text"
+      :user-message-id="runErrorForLastTurn.userMessageId"
+    />
     </div>
   </div>
 

@@ -1,6 +1,125 @@
 import { describe, expect, it, vi } from 'vitest'
-import { handleDone, handleWorkspaceUpdated } from './sessionHandlers'
+import { handleDone, handleStreamError, handleWorkspaceUpdated } from './sessionHandlers'
 import { createMockStreamHandlerContext, sampleConversation } from './testUtils'
+
+describe('handleStreamError', () => {
+  it('没有 messageId 时不往正文里塞报错卡，只写运行态', () => {
+    const conv = sampleConversation('conv-err')
+    conv.messages = [
+      { id: 'u1', role: 'user', content: '继续', status: 'done', createdAt: 0 }
+    ]
+    const setRunError = vi.fn()
+    const ctx = createMockStreamHandlerContext([conv], { setRunError })
+
+    handleStreamError(ctx, {
+      kind: 'error',
+      conversationId: conv.id,
+      message: 'error sending request for url (https://api.deepseek.com/v1/chat/completions)'
+    })
+
+    // The bug: this used to push an empty `status: 'error'` card, so three
+    // failed retries stacked three identical「助手消息异常」cards in the thread.
+    expect(conv.messages).toHaveLength(1)
+    expect(setRunError).toHaveBeenCalledWith(conv.id, {
+      text: 'error sending request for url (https://api.deepseek.com/v1/chat/completions)',
+      userMessageId: 'u1'
+    })
+  })
+
+  it('命中空 assistant 壳时移除该行，不留下空错误卡', () => {
+    const conv = sampleConversation('conv-err-shell')
+    conv.messages = [
+      { id: 'u1', role: 'user', content: '继续', status: 'done', createdAt: 0 },
+      { id: 'a1', role: 'assistant', content: '', status: 'streaming', createdAt: 1 }
+    ]
+    const setRunError = vi.fn()
+    const ctx = createMockStreamHandlerContext([conv], { setRunError })
+
+    handleStreamError(ctx, {
+      kind: 'error',
+      conversationId: conv.id,
+      messageId: 'a1',
+      message: 'boom'
+    })
+
+    expect(conv.messages.map(m => m.id)).toEqual(['u1'])
+    expect(setRunError).toHaveBeenCalledWith(conv.id, { text: 'boom', userMessageId: 'u1' })
+  })
+
+  it('命中已有正文的 assistant 行时保留正文，不当成错误卡', () => {
+    const conv = sampleConversation('conv-err-body')
+    conv.messages = [
+      { id: 'u1', role: 'user', content: '继续', status: 'done', createdAt: 0 },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: '已经写了半截回答',
+        status: 'streaming',
+        createdAt: 1
+      }
+    ]
+    const setRunError = vi.fn()
+    const ctx = createMockStreamHandlerContext([conv], { setRunError })
+
+    handleStreamError(ctx, {
+      kind: 'error',
+      conversationId: conv.id,
+      messageId: 'a1',
+      message: 'boom'
+    })
+
+    // Body stays as a normal reply; failure surfaces as the strip instead.
+    expect(conv.messages).toHaveLength(2)
+    expect(conv.messages[1]!.status).toBe('done')
+    expect(conv.messages[1]!.content).toBe('已经写了半截回答')
+    expect(setRunError).toHaveBeenCalledWith(conv.id, { text: 'boom', userMessageId: 'u1' })
+  })
+
+  it('取消仍保留「已停止生成」行，不写运行态报错', () => {
+    const conv = sampleConversation('conv-cancel')
+    conv.messages = [
+      { id: 'u1', role: 'user', content: '继续', status: 'done', createdAt: 0 },
+      { id: 'a1', role: 'assistant', content: '', status: 'streaming', createdAt: 1 }
+    ]
+    const setRunError = vi.fn()
+    const ctx = createMockStreamHandlerContext([conv], { setRunError })
+
+    handleStreamError(ctx, {
+      kind: 'error',
+      conversationId: conv.id,
+      messageId: 'a1',
+      message: '已停止生成'
+    })
+
+    expect(conv.messages).toHaveLength(2)
+    expect(conv.messages[1]!.status).toBe('cancelled')
+    expect(setRunError).not.toHaveBeenCalled()
+  })
+
+  it('跳过合成 user 行，锚点落在真实用户回合上', () => {
+    const conv = sampleConversation('conv-err-synthetic')
+    conv.messages = [
+      { id: 'u1', role: 'user', content: '继续', status: 'done', createdAt: 0 },
+      {
+        id: 'env1',
+        role: 'user',
+        content: '【环境反馈】本回合模型输出异常，请重试',
+        status: 'done',
+        createdAt: 1
+      }
+    ]
+    const setRunError = vi.fn()
+    const ctx = createMockStreamHandlerContext([conv], { setRunError })
+
+    handleStreamError(ctx, {
+      kind: 'error',
+      conversationId: conv.id,
+      message: 'boom'
+    })
+
+    expect(setRunError).toHaveBeenCalledWith(conv.id, { text: 'boom', userMessageId: 'u1' })
+  })
+})
 
 describe('handleDone', () => {
   it('成功完成时清掉上一轮遗留的报错卡', () => {
@@ -20,6 +139,22 @@ describe('handleDone', () => {
     const pruneOrder = pruneStaleErrorMessages.mock.invocationCallOrder[0]!
     const persistOrder = (ctx.persistAppend as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!
     expect(pruneOrder).toBeLessThan(persistOrder)
+  })
+
+  it('成功完成时不动运行态报错条（后端失败也会发 Done）', () => {
+    const conv = sampleConversation('conv-done-clear')
+    conv.messages = [
+      { id: 'u1', role: 'user', content: '继续', status: 'done', createdAt: 0 },
+      { id: 'a1', role: 'assistant', content: '好了', status: 'streaming', createdAt: 0 }
+    ]
+    const setRunError = vi.fn()
+    const ctx = createMockStreamHandlerContext([conv], { setRunError })
+
+    handleDone(ctx, { kind: 'done', conversationId: conv.id })
+
+    // `run_chat` emits Done unconditionally, including `run_outcome=Err`.
+    // Clearing here would erase the strip before the user ever sees it.
+    expect(setRunError).not.toHaveBeenCalled()
   })
 })
 

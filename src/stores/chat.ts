@@ -270,6 +270,17 @@ interface ContextCompressingState {
   startedAt: number
 }
 
+interface RunErrorState {
+  /** Message shown to the user (provider text, or a friendly mapping). */
+  text: string
+  /**
+   * The user turn this failure belongs to. The strip only renders while that
+   * turn is still the last one, so a late `Error` for an older run cannot
+   * surface under the current turn.
+   */
+  userMessageId: string
+}
+
 interface ConversationRunState {
   generating: boolean
   /**
@@ -285,6 +296,12 @@ interface ConversationRunState {
    * environment binding). Never persisted; cleared when the turn settles.
    */
   runStatusText: string | null
+  /**
+   * Failure of the current turn. Never a transcript row: a failed run must not
+   * leave a message behind, or it outlives the turn it belongs to and piles up
+   * across retries. Rendered as a strip at the end of the turn it failed on.
+   */
+  runError: RunErrorState | null
 }
 
 export const useChatStore = defineStore('chat', () => {
@@ -956,7 +973,8 @@ export const useChatStore = defineStore('chat', () => {
         queued: false,
         activeMessageId: null,
         contextCompressing: null,
-        runStatusText: null
+        runStatusText: null,
+        runError: null
       }
     )
   }
@@ -1073,7 +1091,9 @@ export const useChatStore = defineStore('chat', () => {
       queued: false,
       activeMessageId: null,
       contextCompressing: null,
-      runStatusText: null
+      runStatusText: null,
+      // A new turn supersedes the previous failure; the strip must not outlive it.
+      runError: null
     })
     clearConversationAwaitingView(conv.id)
     await flushPersistMeta()
@@ -1527,6 +1547,15 @@ export const useChatStore = defineStore('chat', () => {
   const runStatusText = computed(() => {
     const id = currentId.value
     return id ? runStateFor(id).runStatusText : null
+  })
+
+  /**
+   * Current conversation's turn failure, shown as a strip at the end of the
+   * turn it belongs to. Empty when the run succeeded or a new turn started.
+   */
+  const runError = computed(() => {
+    const id = currentId.value
+    return id ? runStateFor(id).runError : null
   })
 
   function effectiveConversationLeadAgentId(conv?: Conversation | null): string {
@@ -2762,6 +2791,10 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
+  function setRunError(conversationId: string, error: RunErrorState) {
+    patchRunState(conversationId, { runError: error })
+  }
+
   function nextConversationActivityAt(now: number): number {
     const latestActivityAt = conversations.value.reduce(
       (latest, conversation) => Math.max(latest, conversation.updatedAt),
@@ -3798,6 +3831,7 @@ export const useChatStore = defineStore('chat', () => {
       markMetaDirty,
       persistAppend,
       pruneStaleErrorMessages,
+      setRunError,
       rawContentCaptureEnabled: () => useSettingsStore().settings.rawContentViewEnabled === true,
       showUiToast,
       patchRunState,
@@ -4042,6 +4076,24 @@ export const useChatStore = defineStore('chat', () => {
     return true
   }
 
+  /**
+   * Replay a turn by its user anchor. The run-state error strip knows exactly
+   * which turn failed, so it does not need the transcript scan that
+   * [`retryFailedTurn`] performs for a failed assistant row.
+   */
+  async function retryUserTurn(userMessageId: string): Promise<boolean> {
+    const conv = current.value
+    if (!conv) return false
+    if (isConversationGenerating(conv.id)) return false
+    const source = conv.messages.find(m => m.id === userMessageId && m.role === 'user')
+    if (!source) return false
+    const attachments = source.attachments ?? []
+    const content = source.content ?? ''
+    if (!content.trim() && attachments.length === 0) return false
+    await sendUserMessage(content, [...attachments])
+    return true
+  }
+
   async function stop() {
     if (!current.value) return
     await interruptActiveTurn(current.value.id, {
@@ -4268,7 +4320,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   return {
-    conversations, projects, currentId, current, currentOutboundQueue, isCurrentConversationHydrating, generating, activeGeneratingMessageId, contextCompressing, runStatusText, isConversationGenerating, isConversationQueued, isConversationBusy, hasBackgroundJobs, backgroundJobCount, backgroundJobItems, isConversationAwaitingView, outboundQueueItems, outboundQueueCount, removeOutboundQueueItem, forceSendOutbound, uiToast, taskBoards,
+    conversations, projects, currentId, current, currentOutboundQueue, isCurrentConversationHydrating, generating, activeGeneratingMessageId, contextCompressing, runStatusText, runError, isConversationGenerating, isConversationQueued, isConversationBusy, hasBackgroundJobs, backgroundJobCount, backgroundJobItems, isConversationAwaitingView, outboundQueueItems, outboundQueueCount, removeOutboundQueueItem, forceSendOutbound, uiToast, taskBoards,
     init, refreshProjects, loadMoreProjects, loadingMoreProjects, hasMoreProjects, projectById, ensureProjectLoaded, deleteProject, resetForPlatformLogout, newConversation, switchProject, openConversation, openCronConversation, openWebhookConversation, selectConversation, renameConversation, toggleConversationPin, deleteConversation,
     loadMoreConversations, loadProjectConversations, loadingMoreConversations, hasMoreConversations,
     ensureMessagesLoaded,
@@ -4283,7 +4335,7 @@ export const useChatStore = defineStore('chat', () => {
     messagePageByConv,
     pendingFocusMessage, clearPendingFocusMessage,
     visibleNavMessageId, setVisibleNavMessageId,
-    sendUserMessage, retryFailedTurn, stop, endWaitKeepBackground, abortTerminalOnly, cancelBackgroundJob, approve,
+    sendUserMessage, retryFailedTurn, retryUserTurn, stop, endWaitKeepBackground, abortTerminalOnly, cancelBackgroundJob, approve,
     refreshTaskBoard, refreshSubAgentTaskBoards, taskBoardForConversation, activeParentBoardDocument, activeParentBoardBinding, compactTaskBoardDocument, parentBoardsBoundToMessage,
     childBoardBindingForTrace, childBoardsForParent, lookupChildTaskBoard,
     setConversationWorkspace, setConversationProject, setConversationAgent,

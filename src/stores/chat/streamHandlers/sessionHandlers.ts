@@ -7,6 +7,8 @@ import {
   isGenerationCancelledMessage
 } from '../../../lib/assistantMessageKind'
 import { flushStreamDeltaBuffers } from '../../../lib/reasoningDeltaBatch'
+import { isRealUserTaskMessage } from '../../../lib/threadLayoutGlue'
+import { isScopedSubMessage } from '../../../lib/subAgentMessages'
 import { notifyChannelPairingPending } from '../../../lib/channelPairingPendingBus'
 import {
   disarmTaskCompleteAudio,
@@ -25,8 +27,7 @@ import {
   markTrailingAssistantCancelled,
   normalizeInterruptedAssistantStatuses,
   removeAssistantMessage,
-  removeTrailingDiscardableEmptyAssistant,
-  uid
+  removeTrailingDiscardableEmptyAssistant
 } from '../helpers'
 import type { StreamHandlerContext } from './types'
 
@@ -233,6 +234,35 @@ export function handleAssistantRoundScreen(ctx: StreamHandlerContext, e: Assista
   r.conv.updatedAt = Date.now()
 }
 
+/**
+ * The user turn a failure belongs to.
+ *
+ * The active turn tracker is authoritative (it records the real turn start),
+ * with a transcript scan as fallback for runs that never registered one.
+ * Synthetic rows — backend-injected retry notices like「【环境反馈】…」— are
+ * skipped: they are `role: user` on the wire but are not a user turn.
+ */
+function resolveFailedTurnUserId(
+  conv: { messages: readonly ChatMessage[] },
+  conversationId: string
+): string {
+  const activeTurnId = peekActiveTurn(conversationId)?.turnId
+  if (activeTurnId) return activeTurnId
+  for (let i = conv.messages.length - 1; i >= 0; i -= 1) {
+    const candidate = conv.messages[i]
+    if (candidate?.role !== 'user') continue
+    // Same boundary the transcript uses to open a turn (see
+    // `splitMessageTurnSegments`): synthetic rows and scoped sub-agent rows are
+    // not turn anchors, so anchoring on one would hide the strip entirely.
+    if (!isRealUserTaskMessage(candidate)) continue
+    if (isScopedSubMessage(candidate)) continue
+    return candidate.id
+  }
+  // No user anchor at all (e.g. cron / webhook run): the strip still shows,
+  // anchored to an empty id, because there is no later turn to confuse it with.
+  return ''
+}
+
 export function handleStreamError(ctx: StreamHandlerContext, e: StreamError) {
   flushStreamDeltaBuffers(e.messageId ?? undefined)
   const cancelled = isGenerationCancelledMessage(e.message)
@@ -254,13 +284,30 @@ export function handleStreamError(ctx: StreamHandlerContext, e: StreamError) {
         r.msg.errorMessage = t('chat.stopped')
         r.msg.contentStreaming = false
       } else {
-        r.msg.status = 'error'
-        r.msg.errorMessage = e.message
-        r.msg.contentStreaming = false
+        // Failure never becomes a transcript row of its own. Body the model
+        // already produced stays as a normal reply; an empty shell is dropped.
+        const hasBody = r.msg.content.trim().length > 0
+        if (hasBody) {
+          r.msg.status = 'done'
+          r.msg.contentStreaming = false
+        } else {
+          removeAssistantMessage(r.conv, r.msg.id)
+        }
+        ctx.setRunError(r.conv.id, {
+          text: e.message,
+          userMessageId: resolveFailedTurnUserId(r.conv, r.conv.id)
+        })
       }
       ctx.clearRunState(r.conv.id)
       affectedId = r.conv.id
     } else if (fallbackConvId) {
+      const conv = ctx.conversations.value.find(c => c.id === fallbackConvId)
+      if (conv && !cancelled) {
+        ctx.setRunError(conv.id, {
+          text: e.message,
+          userMessageId: resolveFailedTurnUserId(conv, fallbackConvId)
+        })
+      }
       if (ctx.isConversationGenerating(fallbackConvId)) {
         ctx.clearRunState(fallbackConvId)
       }
@@ -278,16 +325,13 @@ export function handleStreamError(ctx: StreamHandlerContext, e: StreamError) {
   } else {
     const conv = ctx.conversations.value.find(c => c.id === fallbackConvId)
     if (conv) {
-      conv.messages.push({
-        id: uid(),
-        role: 'assistant',
-        content: '',
-        status: 'error',
-        createdAt: Date.now(),
-        toolCalls: [],
-        errorMessage: e.message
+      // No row to fail on: the run died before any assistant message existed.
+      // Record it as run state only — pushing a card here is what stacked three
+      // identical「助手消息异常」cards above the next turn.
+      ctx.setRunError(conv.id, {
+        text: e.message,
+        userMessageId: resolveFailedTurnUserId(conv, conv.id)
       })
-      conv.updatedAt = Date.now()
       affectedId = conv.id
     }
     if (fallbackConvId) ctx.clearRunState(fallbackConvId)
@@ -348,6 +392,9 @@ export function handleDone(ctx: StreamHandlerContext, e: Done) {
       // A completed run proves the failure was transient: earlier error cards
       // are noise now, so drop them before the append pass can re-persist them.
       ctx.pruneStaleErrorMessages(convId)
+      // Deliberately NOT clearing runError here: the backend emits Done even
+      // when the run failed (`run_outcome=Err`), so clearing on Done would hide
+      // the strip the moment it appears. It lives until the next turn starts.
       if (e.toolRoundsUsedTotal != null) conv.toolRoundsUsed = e.toolRoundsUsedTotal
       ctx.persistAppend(convId)
       if (convId.startsWith('cron:') || convId.startsWith('webhook:')) {

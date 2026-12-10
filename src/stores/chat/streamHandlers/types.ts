@@ -46,6 +46,11 @@ export interface StreamHandlerContext {
    * transient noise, so it leaves both memory and disk.
    */
   pruneStaleErrorMessages(conversationId: string): void
+  /**
+   * Record a turn failure as run state instead of a transcript row. The strip
+   * lives and dies with the turn it belongs to.
+   */
+  setRunError(conversationId: string, error: { text: string; userMessageId: string }): void
   /** Live check: capture rawContent (debug wire data) only while the raw-content view is enabled. */
   rawContentCaptureEnabled(): boolean
   showUiToast(message: string, level: 'success' | 'warning' | 'error'): void

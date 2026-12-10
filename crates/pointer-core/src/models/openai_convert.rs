@@ -792,6 +792,7 @@ mod make_openai_messages_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         let out = make_openai_messages(
@@ -804,6 +805,41 @@ mod make_openai_messages_tests {
         );
         let tc = out[0]["tool_calls"].as_array().expect("tool_calls");
         assert_eq!(tc[0]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn resolved_arguments_stay_out_of_the_wire() {
+        let mut a = msg(Role::Assistant);
+        a.content = String::new();
+        a.tool_calls = Some(vec![ToolCall {
+            id: "call_ask".into(),
+            name: "ask_user".into(),
+            arguments: r#"{"file":"/tmp/pending.json"}"#.into(),
+            status: "pending".into(),
+            result: None,
+            error: None,
+            duration_ms: None,
+            risk_level: None,
+            display_label: Some("询问用户".into()),
+            resolved_arguments: Some(r#"{"questions":[]}"#.into()),
+            display_summary: None,
+        }]);
+        let out = make_openai_messages(
+            &[a],
+            &SystemPromptSections::default(),
+            false,
+            false,
+            false,
+            LEAD,
+        );
+        let tc = &out[0]["tool_calls"][0];
+        assert_eq!(
+            tc["function"]["arguments"],
+            r#"{"file":"/tmp/pending.json"}"#,
+            "the model's own call must reach the wire unchanged"
+        );
+        assert!(tc.get("resolvedArguments").is_none());
+        assert!(tc.get("displayLabel").is_none());
     }
 
     #[test]
@@ -820,6 +856,7 @@ mod make_openai_messages_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         let mut t = msg(Role::Tool);
@@ -857,6 +894,7 @@ mod make_openai_messages_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         let out = make_openai_messages(
@@ -912,6 +950,7 @@ mod make_openai_messages_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         let out = make_openai_messages(
@@ -941,6 +980,7 @@ mod make_openai_messages_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
 
@@ -972,6 +1012,7 @@ mod make_openai_messages_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         let mut orphan = msg(Role::Tool);
@@ -1036,6 +1077,7 @@ mod make_openai_messages_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         let mut tool = msg(Role::Tool);

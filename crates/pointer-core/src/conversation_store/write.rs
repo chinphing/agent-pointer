@@ -1615,6 +1615,7 @@ mod tests {
             duration_ms: Some(10),
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         conv.messages.push(host.clone());

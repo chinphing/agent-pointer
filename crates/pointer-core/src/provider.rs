@@ -453,6 +453,7 @@ fn parse_chat_once_tool_calls(raw: Option<&[ChatApiToolCall]>) -> Vec<ToolCall> 
                 duration_ms: None,
                 risk_level: None,
                 display_label: None,
+                resolved_arguments: None,
                 display_summary: None,
             })
         })
@@ -1969,6 +1970,7 @@ fn native_tool_calls_from_states(states: &BTreeMap<u32, NativeToolCallState>) ->
                 duration_ms: None,
                 risk_level: None,
                 display_label: None,
+                resolved_arguments: None,
                 display_summary: None,
             })
         })

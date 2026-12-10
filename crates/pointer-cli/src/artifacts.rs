@@ -969,6 +969,7 @@ mod tests {
             duration_ms: Some(5),
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         msg
@@ -1059,6 +1060,7 @@ mod tests {
             duration_ms: Some(1),
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         msg
@@ -1222,6 +1224,7 @@ mod tests {
             duration_ms: Some(1),
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         child_assistant.task_id = Some("call_sub_1".into());

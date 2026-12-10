@@ -37,6 +37,15 @@ pub struct ToolCall {
         skip_serializing_if = "Option::is_none"
     )]
     pub display_summary: Option<String>,
+    /// Arguments after host-side resolution (e.g. `ask_user` `file` → the loaded
+    /// card). UI-only: persisted so a reload can redraw the card, never sent to
+    /// the LLM — the wire keeps `arguments` exactly as the model wrote it.
+    #[serde(
+        default,
+        rename = "resolvedArguments",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resolved_arguments: Option<String>,
 }
 
 /// Sub-agent collapsed-header counters (frontend-only; persisted with conversations).

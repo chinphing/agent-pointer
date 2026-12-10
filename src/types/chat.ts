@@ -34,6 +34,11 @@ export interface ToolCall {
   displayLabel?: string
   /** UI-only short parameter summary from backend. */
   displaySummary?: string
+  /**
+   * UI-only arguments after host-side resolution (e.g. `ask_user` `file` → the
+   * loaded card). Persisted so a reload can redraw the card; never sent to the LLM.
+   */
+  resolvedArguments?: string
   /** Terminal tool is waiting for user input in a modal. */
   waitingForInput?: boolean
   /**

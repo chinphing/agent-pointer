@@ -1040,6 +1040,7 @@ mod openai_tools_schema_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }];
         assert!(reg.should_finalize_after_success(&one, "image_generate", true));
@@ -1566,6 +1567,7 @@ mod envelope_validation_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }
     }

@@ -1998,6 +1998,7 @@ mod self_fork_wave_tests {
                 duration_ms: None,
                 risk_level: None,
                 display_label: None,
+                resolved_arguments: None,
                 display_summary: None,
             })
             .collect();

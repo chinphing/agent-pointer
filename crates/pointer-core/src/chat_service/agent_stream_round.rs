@@ -219,6 +219,7 @@ pub(super) async fn drain_provider_events(
                                 .or(Some("low".into())),
                             display_label,
                             display_summary,
+                            resolved_arguments: None,
                         },
                         trace_id: trace_id_opt(sub_trace_id),
                         scoped_message_id: trace_id_opt(sub_scoped_message_id),
@@ -288,6 +289,10 @@ pub(super) async fn drain_provider_events(
                 // Always refresh starts on Finish so the UI replaces any polluted
                 // streamed `arguments` (e.g. trailing `}`) with the authoritative
                 // final payload used for tool execution.
+                // The persisted copy must carry the same resolved arguments as the
+                // emitted one, or a reload cannot redraw the `ask_user` card.
+                let tool_calls =
+                    resolve_tool_calls_for_display(state, workspace_root, tool_calls);
                 emit_tool_starts(
                     stream,
                     message_id,
@@ -321,6 +326,26 @@ fn expand_tool_args(
         .expand_args_for(name, args, env.as_ref(), workspace_root)
 }
 
+/// Same resolution `emit_tool_starts` applies, but for the persisted copy: a
+/// reload redraws the `ask_user` card from `resolved_arguments`, so it has to be
+/// stored next to the raw `arguments` the model wrote.
+fn resolve_tool_calls_for_display(
+    state: &AppState,
+    workspace_root: &str,
+    tool_calls: Vec<ToolCall>,
+) -> Vec<ToolCall> {
+    tool_calls
+        .into_iter()
+        .map(|mut t| {
+            let args_v = parse_tool_call_arguments(&t.arguments);
+            if let Some(expanded) = expand_tool_args(state, &t.name, &args_v, workspace_root) {
+                t.resolved_arguments = Some(expanded.to_string());
+            }
+            t
+        })
+        .collect()
+}
+
 fn emit_tool_starts(
     stream: &StreamTx,
     message_id: &str,
@@ -347,10 +372,11 @@ fn emit_tool_starts(
             &t.name,
             Some(&t.arguments),
         );
-        // `ask_user` may carry `{"file": ...}`. Expand it before emitting so the
-        // card is drawn from the same payload the tool will execute.
+        // `ask_user` may carry `{"file": ...}`. Resolve it for display only: the
+        // raw `arguments` stay exactly as the model wrote them (and go to the wire
+        // that way), while `resolved_arguments` carries what the card renders.
         if let Some(expanded) = expand_tool_args(state, &t.name, &args_v, workspace_root) {
-            t.arguments = expanded.to_string();
+            t.resolved_arguments = Some(expanded.to_string());
             args_v = expanded;
         }
         let display = state

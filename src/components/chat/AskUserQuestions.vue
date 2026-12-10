@@ -40,7 +40,11 @@ const props = defineProps<{
 const emit = defineEmits<{ submitted: [labels: string[]] }>()
 
 const args = computed(
-  () => props.args ?? (props.toolCall ? parseAskUserArgs(props.toolCall.arguments) : null)
+  () =>
+    props.args ??
+    (props.toolCall
+      ? parseAskUserArgs(props.toolCall.resolvedArguments ?? props.toolCall.arguments)
+      : null)
 )
 const questions = computed<AskUserQuestion[]>(() => args.value?.questions ?? [])
 

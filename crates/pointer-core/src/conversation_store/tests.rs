@@ -3126,6 +3126,7 @@ mod tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         let mut tool = msg("tool1", Role::Tool, "agentInstanceId: inst-9", 5);

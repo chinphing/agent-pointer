@@ -129,6 +129,19 @@ describe('ask_user multi-question card', () => {
     expect(legacy?.questions[0]?.options).toHaveLength(2)
   })
 
+  it('draws the card from resolvedArguments when the call only carried a file', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({ file: '/tmp/pending.json' }),
+        resolvedArguments: JSON.stringify(QUESTIONS)
+      })
+    )
+    await flush()
+
+    expect(host.textContent).toContain('经费项目')
+    expect(host.textContent).toContain('每日标准')
+  })
+
   it('prefills defaults and submits only answered questions', async () => {
     const host = mount(toolCall())
     await flush()

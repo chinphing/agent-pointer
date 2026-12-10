@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Check, Loader2 } from 'lucide-vue-next'
 import type { ToolCall } from '../../types/chat'
@@ -13,7 +13,12 @@ import {
   type AskUserOption,
   type AskUserQuestion
 } from '../../lib/askUser'
-import { parseInlineMarkdown, parseMarkdown } from '../../lib/markdownConfig'
+import { parseMarkdown } from '../../lib/markdownConfig'
+import {
+  DEFAULT_CONTROL_EM,
+  controlEmFromCardWidth,
+  isInlineQuestion
+} from '../../lib/askUserLayout'
 import { useMarkdownCodeCopy } from '../../composables/useMarkdownCodeCopy'
 import { useMarkdownCharts } from '../../composables/useMarkdownCharts'
 import { useMarkdownSvgs } from '../../composables/useMarkdownSvgs'
@@ -96,7 +101,6 @@ const bodyRef = ref<HTMLElement | null>(null)
 const markdownHtml = (text?: string) => (text ? parseMarkdown(text) : '')
 const introHtml = computed(() => markdownHtml(args.value?.intro))
 const outroHtml = computed(() => markdownHtml(args.value?.outro))
-const descriptionHtml = (question: AskUserQuestion) => markdownHtml(question.description)
 
 useMarkdownCodeCopy(bodyRef, () => introHtml.value)
 useMarkdownCharts(bodyRef, () => introHtml.value)
@@ -105,46 +109,41 @@ useMarkdownMermaid(bodyRef, () => introHtml.value)
 useMarkdownExternalLinks(bodyRef, () => introHtml.value)
 
 /**
- * Layout budget, in `em` of the 12.5px label font.
- *
- * A question stays on one line (label left, control right) only while the whole
- * option set still fits the control column. Chips are measured by their own
- * text plus padding and the gaps between them — a per-option limit would let
- * six short options overflow, and an aggregate limit on raw character count
- * would ignore that a CJK glyph is twice as wide as an ASCII one.
+ * Layout budget comes from the measured card width: a constant can only be
+ * right for one window size. See `lib/askUserLayout.ts` for the arithmetic.
  */
-const CONTROL_EM = 26
-const CHIP_PADDING_EM = 1.7
-const GAP_EM = 0.5
+const cardRef = ref<HTMLElement | null>(null)
+const cardWidth = ref(0)
+let cardObserver: ResizeObserver | null = null
 
-function textEm(text: string): number {
-  let total = 0
-  for (const char of text) {
-    total += /[\u1100-\u11ff\u2e80-\u9fff\ua960-\ua97f\uac00-\ud7ff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/.test(char)
-      ? 1
-      : 0.56
-  }
-  return total
-}
+const controlEm = computed(
+  () => controlEmFromCardWidth(cardWidth.value) ?? DEFAULT_CONTROL_EM
+)
 
-function chipCost(options: AskUserOption[]): number {
-  if (options.length === 0) return 0
-  const chips = options.reduce((sum, option) => sum + textEm(option.label) + CHIP_PADDING_EM, 0)
-  return chips + GAP_EM * (options.length - 1)
-}
+onMounted(() => {
+  const el = cardRef.value
+  if (!el) return
+  cardWidth.value = el.clientWidth
+  // Layout-less environments (and older webviews) simply keep the fallback.
+  if (typeof ResizeObserver === 'undefined') return
+  cardObserver = new ResizeObserver(entries => {
+    const entry = entries[0]
+    if (entry) cardWidth.value = entry.contentRect.width
+  })
+  cardObserver.observe(el)
+})
+
+onBeforeUnmount(() => {
+  cardObserver?.disconnect()
+  cardObserver = null
+})
 
 /** One line when the whole set fits the control column, otherwise stacked rows. */
 function isInline(question: AskUserQuestion): boolean {
-  if (isCompleted.value) {
-    // A read-only answer never truncates: long text drops to its own row.
-    const answers = completedList(question)
-    if (answers.length === 0) return true
-    const cost = answers.reduce((sum, item) => sum + textEm(item.label) + CHIP_PADDING_EM, 0)
-    return cost <= CONTROL_EM / 2
-  }
-  if (question.kind === 'boolean') return true
-  if (question.kind !== 'enum') return true
-  return chipCost(question.options) <= CONTROL_EM
+  return isInlineQuestion(question, {
+    controlEm: controlEm.value,
+    completedLabels: isCompleted.value ? completedList(question).map(item => item.label) : null
+  })
 }
 
 /** Prefill from `default` once, without stomping what the user typed. */
@@ -175,6 +174,37 @@ function optionValue(option: AskUserOption): string {
 
 function isPicked(question: AskUserQuestion, value: string): boolean {
   return valueOf(question) === value
+}
+
+/** True when the current value is free text, i.e. not one of the listed options. */
+function isOtherPicked(question: AskUserQuestion): boolean {
+  const value = valueOf(question)
+  if (!value) return false
+  const values = value.split('\u0001').filter(Boolean)
+  return values.some(item => !question.options.some(option => optionValue(option) === item))
+}
+
+/** Only the free-text portion, so the box does not echo a picked option. */
+function otherValue(question: AskUserQuestion): string {
+  return valueOf(question)
+    .split('\u0001')
+    .filter(item => item && !question.options.some(option => optionValue(option) === item))
+    .join(' ')
+}
+
+/**
+ * Typing replaces the free-text portion and keeps any picked options, so a
+ * multi-select can hold "选项A" and a typed answer at the same time.
+ */
+function setOther(question: AskUserQuestion, text: string) {
+  const picked = valueOf(question)
+    .split('\u0001')
+    .filter(item => item && question.options.some(option => optionValue(option) === item))
+  const typed = text.trim()
+  const next = question.multiSelect
+    ? (typed ? [...picked, text] : picked).join('\u0001')
+    : text
+  setValue(question, next)
 }
 
 function pick(question: AskUserQuestion, value: string) {
@@ -252,29 +282,7 @@ function composeMessage(): string {
     .join('\n')
 }
 
-/**
- * A note stays on the header line only when it is a single inline paragraph.
- * Lists, tables and line breaks need the block below the header.
- */
-function descriptionIsBlock(question: AskUserQuestion): boolean {
-  const text = (question.description ?? '').trim()
-  if (!text) return false
-  // Only structure forces a new line: one-line notes always stay on the header.
-  return /\n/.test(text) || /^(?:[-*+]\s|\d+\.\s|\||#{1,6}\s|>)/.test(text)
-}
-
 /** Inline markdown for the header note (bold / code / links, no block wrappers). */
-function inlineDescriptionHtml(question: AskUserQuestion): string {
-  return parseInlineMarkdown(question.description ?? '')
-}
-
-/** Plain text for the header note's tooltip. */
-function plainDescription(question: AskUserQuestion): string {
-  return (question.description ?? '')
-    .replace(/[*_`#>]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-}
 
 function completedList(question: AskUserQuestion): AskUserAnswer[] {
   const entry = completedAnswers.value[question.id]
@@ -342,7 +350,7 @@ async function submit() {
       v-html="introHtml"
     />
 
-  <div class="ask-card overflow-hidden rounded-xl border border-border bg-card">
+  <div ref="cardRef" class="ask-card overflow-hidden rounded-xl border border-border bg-card">
     <div class="ask-card-header flex items-baseline justify-between gap-3 border-b border-border bg-hover/40 px-4 py-2.5">
       <span class="min-w-0 whitespace-normal break-words text-[13px] font-semibold leading-5 text-foreground">
         {{ args?.title || t('chat.askUserQuestionsTitle') }}
@@ -358,7 +366,7 @@ async function submit() {
         :class="index > 0 ? 'border-t border-border' : ''"
       >
         <div class="flex items-center gap-4">
-        <!-- label: id + title + note on one line -->
+        <!-- label: id + title on one line -->
         <div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
           <span class="shrink-0 text-[10px] font-medium tabular-nums text-accent">{{ question.id }}</span>
           <!-- Title must shrink: a long title used to spill over the control column. -->
@@ -366,12 +374,6 @@ async function submit() {
             class="min-w-0 shrink truncate text-[12.5px] font-medium leading-5 text-foreground"
             :title="question.title"
           >{{ question.title }}</span>
-          <span
-            v-if="question.description && !descriptionIsBlock(question)"
-            class="ask-card-md min-w-0 shrink-[3] truncate text-[11.5px] leading-5 text-muted"
-            :title="plainDescription(question)"
-            v-html="inlineDescriptionHtml(question)"
-          />
         </div>
 
         <!-- compact: control sits on the same line, right aligned -->
@@ -404,17 +406,17 @@ async function submit() {
                 ? 'bg-accent/12 text-foreground'
                 : 'text-foreground/80'"
               :disabled="submitting || isCompleted"
-              :title="option.description"
+              :title="option.label"
               @click="pick(question, optionValue(option))"
             >{{ option.label }}</button>
             <input
               v-if="question.kind === 'enum' && question.allowOther"
               type="text"
               class="w-24 rounded-md border border-foreground/15 bg-background px-2 py-0.5 text-[11.5px] leading-5 text-foreground outline-none placeholder:text-muted/80 focus:border-accent"
-              :value="question.options.some(o => optionValue(o) === valueOf(question)) ? '' : valueOf(question)"
+              :value="otherValue(question)"
               :placeholder="t('chat.askUserOtherShort')"
               :disabled="submitting || isCompleted"
-              @input="setValue(question, ($event.target as HTMLInputElement).value)"
+              @input="setOther(question, ($event.target as HTMLInputElement).value)"
             >
           </template>
 
@@ -447,13 +449,6 @@ async function submit() {
         </div>
 
         </div>
-
-        <!-- block note: lists / tables / multi-line markdown need their own lines -->
-        <div
-          v-if="descriptionIsBlock(question)"
-          class="ask-card-md mt-1 text-[11.5px] leading-5 text-muted"
-          v-html="descriptionHtml(question)"
-        />
 
         <!-- expanded: control below the label, full width -->
         <div
@@ -513,14 +508,37 @@ async function submit() {
                   class="line-clamp-2 block whitespace-normal break-words text-[12px] leading-[18px] text-foreground"
                   :title="option.label"
                 >{{ option.label }}</span>
-                <span
-                  v-if="option.description"
-                  class="mt-0.5 block whitespace-normal break-words text-[11px] leading-4 text-muted"
-                >
-                  {{ option.description }}
-                </span>
               </span>
             </button>
+
+            <!-- The compact row carries "other" inline; the stacked layout owes it a row. -->
+            <label
+              v-if="question.kind === 'enum' && question.allowOther"
+              class="flex w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-1.5 transition-colors"
+              :class="isOtherPicked(question) ? 'bg-accent/12' : ''"
+            >
+              <span
+                class="flex h-3.5 w-3.5 shrink-0 items-center justify-center border transition-colors"
+                :class="[
+                  question.multiSelect ? 'rounded-[4px]' : 'rounded-full',
+                  isOtherPicked(question) ? 'border-accent' : 'border-foreground/45'
+                ]"
+              >
+                <span
+                  v-if="isOtherPicked(question)"
+                  class="bg-accent"
+                  :class="question.multiSelect ? 'h-2 w-2 rounded-[2px]' : 'h-1.5 w-1.5 rounded-full'"
+                />
+              </span>
+              <input
+                type="text"
+                class="w-48 min-w-0 rounded-md border border-foreground/15 bg-background px-2 py-1 text-[12px] leading-[18px] text-foreground outline-none placeholder:text-muted/80 focus:border-accent disabled:cursor-default"
+                :value="otherValue(question)"
+                :placeholder="t('chat.askUserOtherShort')"
+                :disabled="submitting || isCompleted"
+                @input="setOther(question, ($event.target as HTMLInputElement).value)"
+              >
+            </label>
           </div>
         </div>
       </div>

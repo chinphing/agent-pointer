@@ -65,6 +65,40 @@ async function flush() {
   for (let i = 0; i < 4; i += 1) await nextTick()
 }
 
+/**
+ * happy-dom does not lay out, so `clientWidth` is always 0 and the card falls
+ * back to the constant budget. Capture the observer callback so a test can hand
+ * it a real width and prove the measurement path actually re-decides.
+ */
+function stubResizeObserver() {
+  const original = globalThis.ResizeObserver
+  let callback: ResizeObserverCallback | null = null
+  class Stub {
+    constructor(cb: ResizeObserverCallback) {
+      callback = cb
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {
+      callback = null
+    }
+  }
+  globalThis.ResizeObserver = Stub as unknown as typeof ResizeObserver
+  return {
+    emit(width: number) {
+      callback?.([{ contentRect: { width } } as ResizeObserverEntry], {} as ResizeObserver)
+    },
+    restore() {
+      globalThis.ResizeObserver = original
+    }
+  }
+}
+
+/** The compact branch is the only one that constrains itself to 52% of the row. */
+function isCompact(host: HTMLElement): boolean {
+  return host.innerHTML.includes('max-w-[52%]')
+}
+
 function buttonByText(host: HTMLElement, text: string): HTMLButtonElement {
   const match = Array.from(host.querySelectorAll('button')).find(
     node => node.textContent?.trim() === text
@@ -111,6 +145,216 @@ describe('ask_user multi-question card', () => {
     expect(hoisted.submit.mock.calls[0]?.[1]).toEqual(['M1=科研启动', 'M2=100'])
   })
 
+  it('re-decides the row layout from the measured card width', async () => {
+    const stub = stubResizeObserver()
+    try {
+      // Three 5-char options cost ~21.1em: fits the 26em fallback budget, but
+      // not the ~18.5em a 440px card actually offers.
+      const host = mount(
+        toolCall({
+          arguments: JSON.stringify({
+            questions: [
+              {
+                id: 'M1',
+                title: '审批路径',
+                kind: 'enum',
+                allow_other: false,
+                options: [{ label: '退回补充材料' }, { label: '转上级审批' }, { label: '直接归档' }]
+              }
+            ]
+          })
+        } as Partial<ToolCall>)
+      )
+      await flush()
+      // No measurement yet: the constant budget keeps it compact.
+      expect(isCompact(host)).toBe(true)
+
+      stub.emit(440)
+      await flush()
+      expect(isCompact(host)).toBe(false)
+
+      // Widening the window puts it back on one line.
+      stub.emit(672)
+      await flush()
+      expect(isCompact(host)).toBe(true)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  it('stacks a long two-option card with "other" at any realistic width', async () => {
+    const stub = stubResizeObserver()
+    try {
+      const host = mount(
+        toolCall({
+          arguments: JSON.stringify({
+            questions: [
+              {
+                id: 'G',
+                title: '按上面方案执行？',
+                kind: 'enum',
+                allow_other: true,
+                options: [{ label: '就这么办，我退出重开' }, { label: '先别改，我再想想' }]
+              }
+            ]
+          })
+        } as Partial<ToolCall>)
+      )
+      await flush()
+
+      for (const width of [672, 600, 520, 440]) {
+        stub.emit(width)
+        await flush()
+        // ~30.8em of chips + "other" never fits a 52% column at these widths.
+        expect(isCompact(host)).toBe(false)
+      }
+    } finally {
+      stub.restore()
+    }
+  })
+
+  it('keeps the "other" input in the stacked layout too', async () => {
+    // The stacked branch used to render only `options`, so a card that flipped
+    // to it silently lost the free-text box that the compact row had.
+    const stub = stubResizeObserver()
+    try {
+      const host = mount(
+        toolCall({
+          arguments: JSON.stringify({
+            questions: [
+              {
+                id: 'G',
+                title: '按上面方案执行？',
+                kind: 'enum',
+                allow_other: true,
+                options: [{ label: '就这么办，我退出重开' }, { label: '先别改，我再想想' }]
+              }
+            ]
+          })
+        } as Partial<ToolCall>)
+      )
+      await flush()
+      stub.emit(672)
+      await flush()
+      expect(isCompact(host)).toBe(false)
+      // Both options render as rows AND the free-text box is still there.
+      expect(host.querySelectorAll('button').length).toBeGreaterThanOrEqual(2)
+      const input = host.querySelector('input[type="text"]') as HTMLInputElement | null
+      expect(input).not.toBeNull()
+      expect(input!.disabled).toBe(false)
+      // A full-width box swallowed the whole row; "other" is a field, not a form.
+      expect(input!.className).not.toContain('flex-1')
+      expect(input!.className).toContain('w-48')
+    } finally {
+      stub.restore()
+    }
+  })
+
+  it('submits a typed "other" answer from the stacked layout', async () => {
+    const stub = stubResizeObserver()
+    try {
+      const host = mount(
+        toolCall({
+          arguments: JSON.stringify({
+            questions: [
+              {
+                id: 'G',
+                title: '按上面方案执行？',
+                kind: 'enum',
+                allow_other: true,
+                options: [{ label: '就这么办，我退出重开' }, { label: '先别改，我再想想' }]
+              }
+            ]
+          })
+        } as Partial<ToolCall>)
+      )
+      await flush()
+      stub.emit(672)
+      await flush()
+
+      const input = host.querySelector('input[type="text"]') as HTMLInputElement
+      input.value = '先跑单元测试'
+      input.dispatchEvent(new Event('input'))
+      await flush()
+      buttonByText(host, '提交').click()
+      await flush()
+
+      expect(hoisted.submit).toHaveBeenCalledTimes(1)
+      expect(hoisted.submit.mock.calls[0]?.[1]).toEqual(['G=先跑单元测试'])
+    } finally {
+      stub.restore()
+    }
+  })
+
+  it('accepts a typed "other" answer in a lone single-select question', async () => {
+    // Picking an option in a lone single-select question submits immediately
+    // (pre-existing behaviour), so "other" must be typed before any pick.
+    const stub = stubResizeObserver()
+    try {
+      const host = mount(
+        toolCall({
+          arguments: JSON.stringify({
+            questions: [
+              {
+                id: 'G',
+                title: '按上面方案执行？',
+                kind: 'enum',
+                allow_other: true,
+                options: [{ label: '就这么办，我退出重开' }, { label: '先别改，我再想想' }]
+              }
+            ]
+          })
+        } as Partial<ToolCall>)
+      )
+      await flush()
+      stub.emit(672)
+      await flush()
+
+      const input = host.querySelector('input[type="text"]') as HTMLInputElement
+      input.value = '改成明天'
+      input.dispatchEvent(new Event('input'))
+      await flush()
+
+      buttonByText(host, '提交').click()
+      await flush()
+      expect(hoisted.submit.mock.calls[0]?.[1]).toEqual(['G=改成明天'])
+    } finally {
+      stub.restore()
+    }
+  })
+
+  it('submits as soon as an option is picked in a lone single-select question', async () => {
+    // Locked in so the "other" box above stays reachable: typing must not be
+    // the only path that still needs a second click.
+    const stub = stubResizeObserver()
+    try {
+      const host = mount(
+        toolCall({
+          arguments: JSON.stringify({
+            questions: [
+              {
+                id: 'G',
+                title: '按上面方案执行？',
+                kind: 'enum',
+                allow_other: true,
+                options: [{ label: '就这么办，我退出重开' }, { label: '先别改，我再想想' }]
+              }
+            ]
+          })
+        } as Partial<ToolCall>)
+      )
+      await flush()
+      stub.emit(672)
+      await flush()
+
+      buttonByText(host, '就这么办，我退出重开').click()
+      await flush()
+      expect(hoisted.submit.mock.calls[0]?.[1]).toEqual(['G=就这么办，我退出重开'])
+    } finally {
+      stub.restore()
+    }
+  })
+
   it('falls back to a user message when no waiter is registered', async () => {
     hoisted.submit.mockRejectedValueOnce(new Error('未找到待选择的 ask_user 请求'))
     const host = mount(toolCall())
@@ -127,22 +371,22 @@ describe('ask_user multi-question card', () => {
     expect(sent).toContain('每日标准：100')
   })
 
-  it('renders markdown in a question description', async () => {
+  it('ignores per-question description and keeps the card to title + options', async () => {
     const host = mount(
       toolCall({
         arguments: JSON.stringify({
+          intro: '根据**金额**自动推荐，可改。',
           questions: [
             {
               id: 'M1',
               title: '审批路径',
-              description: '根据**金额**自动推荐，可改。',
+              description: '这段应该被忽略',
               kind: 'enum',
               options: [{ label: 'A' }, { label: 'B' }]
             },
             {
               id: 'M2',
               title: '补充说明',
-              description: '注意：\n- 小于 2000 走默认\n- 超 2000 需 `院长` 审批',
               kind: 'string'
             }
           ]
@@ -151,11 +395,13 @@ describe('ask_user multi-question card', () => {
     )
     await flush()
 
-    // A long note drops below the header; a short one stays inline — both render markdown.
+    // intro 承载说明，照常渲染 markdown。
     expect(host.innerHTML).toContain('<strong>金额</strong>')
-    expect(host.innerHTML).toContain('<li>小于 2000 走默认</li>')
-    expect(host.innerHTML).toContain('<code>院长</code>')
-    expect(host.innerHTML).not.toContain('**金额**')
+    // 问题层的 description 不再是协议的一部分：传了也不渲染。
+    expect(host.innerHTML).not.toContain('这段应该被忽略')
+    // 卡片里只剩 id + 标题。
+    expect(host.innerHTML).toContain('审批路径')
+    expect(host.innerHTML).toContain('补充说明')
   })
 
   it('reads completed answers back from the tool result', () => {

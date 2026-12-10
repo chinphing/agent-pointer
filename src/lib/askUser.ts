@@ -2,7 +2,6 @@ export interface AskUserOption {
   label: string
   /** Machine value returned with the answer; defaults to `label`. */
   value?: string
-  description?: string
 }
 
 /** Control the card draws for one question. */
@@ -11,7 +10,6 @@ export type AskUserKind = 'enum' | 'string' | 'number' | 'boolean' | 'date'
 export interface AskUserQuestion {
   id: string
   title: string
-  description?: string
   kind: AskUserKind
   options: AskUserOption[]
   multiSelect: boolean
@@ -99,13 +97,12 @@ function optionsFromUnknown(raw: unknown): AskUserOption[] {
   const list = coerceOptions(raw)
   if (!list) return []
   return list
-    .filter((item): item is { label: string; value?: string; description?: string } =>
+    .filter((item): item is { label: string; value?: string } =>
       !!item && typeof item === 'object' && typeof (item as { label?: unknown }).label === 'string'
     )
     .map(item => ({
       label: item.label.trim(),
-      value: optionalText(item.value),
-      description: optionalText(item.description)
+      value: optionalText(item.value)
     }))
     .filter(item => item.label)
 }
@@ -124,7 +121,6 @@ function questionsFromUnknown(raw: unknown): AskUserQuestion[] {
     out.push({
       id,
       title,
-      description: optionalText(row.description),
       kind,
       options: kind === 'enum' ? optionsFromUnknown(row.options) : [],
       multiSelect: kind === 'enum' && row.multi_select === true,
@@ -175,7 +171,8 @@ export function parseAskUserArgs(raw?: string): AskUserArgs | null {
 
 /**
  * Backend display summary when arguments are still empty:
- * question, then `1. label` or `1. label - description`.
+ * question, then `1. label`. 旧记录里 label 后面还跟着 ` - description`，
+ * 那一段现在没有归属了，切掉只留 label。
  */
 export function parseAskUserSummary(raw?: string): AskUserArgs | null {
   const lines = (raw ?? '')
@@ -190,13 +187,8 @@ export function parseAskUserSummary(raw?: string): AskUserArgs | null {
     if (!match) continue
     const body = match[2]!.trim()
     const dash = body.indexOf(' - ')
-    if (dash > 0) {
-      const label = body.slice(0, dash).trim()
-      const description = body.slice(dash + 3).trim()
-      if (label) options.push({ label, description: description || undefined })
-    } else if (body) {
-      options.push({ label: body })
-    }
+    const label = dash > 0 ? body.slice(0, dash).trim() : body
+    if (label) options.push({ label })
   }
   if (!question || options.length < 2) return null
   return {

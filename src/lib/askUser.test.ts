@@ -11,7 +11,7 @@ describe('askUser parsing', () => {
   it('folds the legacy single question into the one shape', () => {
     const args = parseAskUserArgs(JSON.stringify({
       question: 'Choose targets',
-      options: [{ label: 'App' }, { label: 'Web', description: 'Browser' }],
+      options: [{ label: 'App' }, { label: 'Web' }],
       multi_select: true
     }))
     expect(args?.questions).toHaveLength(1)
@@ -20,8 +20,8 @@ describe('askUser parsing', () => {
       title: 'Choose targets',
       kind: 'enum',
       options: [
-        { label: 'App', value: undefined, description: undefined },
-        { label: 'Web', value: undefined, description: 'Browser' }
+        { label: 'App', value: undefined },
+        { label: 'Web', value: undefined }
       ],
       multiSelect: true,
       allowOther: true
@@ -29,10 +29,7 @@ describe('askUser parsing', () => {
   })
 
   it('coerces stringified options and ignores trailing junk', () => {
-    const options = JSON.stringify([
-      { label: '允许' },
-      { label: '仅步骤', description: '不操作桌面' }
-    ])
+    const options = JSON.stringify([{ label: '允许' }, { label: '仅步骤' }])
     const args = parseAskUserArgs(JSON.stringify({
       question: '是否允许桌面控制？',
       options: `${options}]`
@@ -41,11 +38,12 @@ describe('askUser parsing', () => {
   })
 
   it('reads a display summary when arguments are empty', () => {
+    // 旧记录的 summary 形如 `1. 仅步骤 - 不操作桌面`：` - ` 之后那段没有归属了，切掉。
     const summary = parseAskUserSummary('是否允许桌面控制？\n1. 允许\n2. 仅步骤 - 不操作桌面')
     expect(summary?.questions[0]?.title).toBe('是否允许桌面控制？')
     expect(summary?.questions[0]?.options).toEqual([
-      { label: '允许', value: undefined, description: undefined },
-      { label: '仅步骤', value: undefined, description: '不操作桌面' }
+      { label: '允许' },
+      { label: '仅步骤' }
     ])
     expect(parseAskUserSummary('只有问题')).toBeNull()
   })

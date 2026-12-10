@@ -2519,6 +2519,7 @@ function rowMemoDeps(row: {
     showElapsed,
     // Only read the 1 Hz clock when the chip is actually on screen.
     elapsedLabel: showElapsed ? turnElapsedLabel(turn.id) : '',
+    cancelLabel: turnCancelledLabel(turn.id),
     files: settings.userSettings.showTurnFileChanges !== false
       ? (turnFileChanges.value.get(turn.id) ?? null)
       : null,

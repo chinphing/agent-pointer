@@ -472,7 +472,14 @@ export const useChatStore = defineStore('chat', () => {
     // Close work-time for the interrupted turn before the next dispatch overwrites it.
     // Capture the anchor first: `recordTurnDone` clears the active turn, and the
     // stop caption is recorded against the turn, not against a message row.
-    const interruptedTurnId = peekActiveTurn(key)?.turnId ?? null
+    // Fallback to a transcript scan: a turn restored after a reload may never
+    // have re-armed the in-memory tracker.
+    const interruptedTurnId =
+      peekActiveTurn(key)?.turnId ??
+      [...(conv?.messages ?? [])]
+        .reverse()
+        .find(m => m.role === 'user' && isRealUserTaskMessage(m) && !isScopedSubMessage(m))?.id ??
+      null
     if (hasActiveTurn(key)) {
       recordTurnDone(key)
     }
@@ -487,6 +494,13 @@ export const useChatStore = defineStore('chat', () => {
       contextCompressing: null,
       runStatusText: null
     })
+
+    // Stop button = hard cancel. Record it on the turn unconditionally: the
+    // caption must not depend on an assistant row existing (a run cancelled
+    // before it emitted anything has none), nor on that row being findable.
+    if (cancelBackgroundJobs && interruptedTurnId) {
+      recordTurnStatus(key, interruptedTurnId, 'cancelled')
+    }
 
     if (conv && msgId) {
       const row = conv.messages.find(m => m.id === msgId)
@@ -503,7 +517,8 @@ export const useChatStore = defineStore('chat', () => {
           row.status = 'done'
           row.errorMessage = undefined
         } else if (interruptedTurnId) {
-          // Hard cancel: the stop caption lives on the turn, not on this row.
+          // Hard cancel without the stop-button flag (force-send with nothing
+          // running in the background): still a turn-level cancel.
           recordTurnStatus(key, interruptedTurnId, 'cancelled')
         }
         for (const tc of row.toolCalls ?? []) {

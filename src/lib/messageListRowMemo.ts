@@ -41,6 +41,8 @@ export type MessageRowMemoInput = {
   showElapsed: boolean
   /** Elapsed label — moves once per second while the turn is running. */
   elapsedLabel: string
+  /** Turn-level stop caption (「已停止生成」). Lives on the turn, not on a row. */
+  cancelLabel: string
   /** `turnFileChanges.get(turn.id)` — drives the ChangeSummary block. */
   files: unknown
   /** ChangeSummary expanded / collapsed. */
@@ -67,6 +69,7 @@ export function messageRowMemoDeps(input: MessageRowMemoInput): unknown[] {
     input.expanded,
     input.showElapsed,
     input.elapsedLabel,
+    input.cancelLabel,
     input.files,
     input.changeSummaryExpanded,
     input.spawnPlan,

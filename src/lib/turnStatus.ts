@@ -1,3 +1,5 @@
+import { shallowReactive } from 'vue'
+
 /**
  * Turn-level outcome of a cancelled run.
  *
@@ -11,10 +13,14 @@
  * Memory-only by design: after a reload the turn shows no stop caption, which is
  * the pre-existing behaviour and strictly less noise than a caption parked on
  * whatever row happened to be last.
+ *
+ * Reactive: the row-level `v-memo` in `MessageList` only repaints when its
+ * dependency vector moves, and the caption is part of that vector — a plain
+ * object here would record the status and then never repaint the row.
  */
 export type TurnStatus = 'cancelled'
 
-const state: Record<string, TurnStatus> = {}
+const state = shallowReactive<Record<string, TurnStatus>>({})
 
 function turnStatusKey(conversationId: string, turnId: string): string {
   return `${conversationId}\u0000${turnId}`

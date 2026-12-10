@@ -83,6 +83,38 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(questions[0]["unit"], "元/天")
         self.assertNotIn("unit", questions[1])
 
+    def test_detail_is_emitted_and_trimmed(self) -> None:
+        data = Ask().text("Q1", "备注", detail="  分两行写：\n1. 甲\n2. 乙  ").args()["questions"][0]
+        self.assertEqual(data["detail"], "分两行写：\n1. 甲\n2. 乙")
+
+    def test_blank_detail_is_dropped(self) -> None:
+        for detail in (None, "", "   \n "):
+            data = Ask().text("Q1", "备注", detail=detail).args()["questions"][0]
+            self.assertNotIn("detail", data)
+
+    def test_enum_default_accepts_index_value_and_label(self) -> None:
+        options = [("预发", "staging"), ("生产", "prod")]
+        for default in (1, "2", "staging", "生产"):
+            data = Ask().enum("Q1", "环境", options=options, default=default).args()["questions"][0]
+            self.assertEqual(data["default"], default, default)
+
+    def test_multi_select_default_emits_a_list(self) -> None:
+        card = Ask().enum(
+            "Q1", "章节", options=["概览", "明细", "附录"], multi=True, default=[1, "附录"]
+        )
+        self.assertEqual(card.args()["questions"][0]["default"], [1, "附录"])
+
+    def test_boolean_and_date_defaults(self) -> None:
+        card = Ask().boolean("Q1", "是否包含附件", default=True).date("Q2", "生效日期", default="2026-01-05")
+        first, second = card.args()["questions"]
+        self.assertIs(first["default"], True)
+        self.assertEqual(second["default"], "2026-01-05")
+
+    def test_number_default_keeps_numeric_type(self) -> None:
+        data = Ask().number("Q1", "每日标准", default=350).args()["questions"][0]
+        self.assertEqual(data["default"], 350)
+        self.assertIsInstance(data["default"], int)
+
 
 class RejectTest(unittest.TestCase):
     def assert_rejects(self, card: Ask, fragment: str) -> None:
@@ -118,7 +150,15 @@ class RejectTest(unittest.TestCase):
 
     def test_default_must_match_an_option(self) -> None:
         card = Ask().enum("Q1", "环境", options=["预发", "生产"], default="灰度")
-        self.assert_rejects(card, "不在选项中")
+        self.assert_rejects(card, "既不是选项值/标签")
+
+    def test_default_index_out_of_range(self) -> None:
+        card = Ask().enum("Q1", "环境", options=["预发", "生产"], default=3)
+        self.assert_rejects(card, "1–2 的序号")
+
+    def test_single_select_rejects_two_defaults(self) -> None:
+        card = Ask().enum("Q1", "环境", options=["预发", "生产"], default=["预发", "生产"])
+        self.assert_rejects(card, "单选只能预选 1 个")
 
     def test_unknown_kind(self) -> None:
         card = Ask().add(__import__("ask").Question(title="甲", kind="radio"))
@@ -148,6 +188,17 @@ class OutputTest(unittest.TestCase):
 
     def test_round_trip(self) -> None:
         original = sample()
+        rebuilt = from_dict(json.loads(original.json()))
+        self.assertEqual(rebuilt.args(), original.args())
+
+    def test_round_trip_keeps_detail_and_default(self) -> None:
+        # Spec files go through `from_dict`; a dropped field would silently
+        # un-prefill the card the CLI just validated.
+        original = (
+            Ask(title="确认")
+            .enum("Q1", "环境", options=["预发", "生产"], default=2, detail="只在生产发布时改")
+            .boolean("Q2", "含附件", default=False)
+        )
         rebuilt = from_dict(json.loads(original.json()))
         self.assertEqual(rebuilt.args(), original.args())
 

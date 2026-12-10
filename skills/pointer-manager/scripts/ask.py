@@ -10,9 +10,9 @@ than at call time in the app.
 
     card = (
         Ask(title="发布前有 3 项待确认")
-        .enum("Q1", "目标环境", options=[("预发", "staging"), ("生产", "prod")])
-        .boolean("Q2", "是否包含附件")
-        .date("Q3", "生效日期")
+        .enum("Q1", "目标环境", options=[("预发", "staging"), ("生产", "prod")], default=1)
+        .boolean("Q2", "是否包含附件", default=False)
+        .date("Q3", "生效日期", detail="填 YYYY-MM-DD；跨月发布才需要改")
     )
 
     card.args()      # dict — pass straight to the tool
@@ -72,7 +72,10 @@ class Question:
     options: list[Option] = field(default_factory=list)
     multi_select: bool = False
     allow_other: bool | None = None
-    default: str | None = None
+    # Any: enum takes value/label/1-based index (or a list when multi), number a
+    # number, boolean a bool. The runtime resolves it; see `normalize_default`.
+    default: Any = None
+    detail: str | None = None
     unit: str | None = None
 
     def to_dict(self, index: int) -> dict[str, Any]:
@@ -84,8 +87,12 @@ class Question:
             data["options"] = [option.to_dict() for option in self.options]
             data["multi_select"] = bool(self.multi_select)
             data["allow_other"] = True if self.allow_other is None else bool(self.allow_other)
-        if self.default not in (None, ""):
-            data["default"] = self.default
+        default = normalize_default(kind, self.default)
+        if default is not None:
+            data["default"] = default
+        detail = (self.detail or "").strip()
+        if detail:
+            data["detail"] = detail
         if kind == "number" and self.unit:
             data["unit"] = self.unit
         return data
@@ -113,7 +120,8 @@ class Ask:
         *,
         multi: bool = False,
         allow_other: bool | None = None,
-        default: str | None = None,
+        default: Any = None,
+        detail: str | None = None,
     ) -> "Ask":
         return self.add(
             Question(
@@ -124,11 +132,21 @@ class Ask:
                 multi_select=multi,
                 allow_other=allow_other,
                 default=default,
+                detail=detail,
             )
         )
 
-    def text(self, id: str | None, title: str, *, default: str | None = None) -> "Ask":
-        return self.add(Question(id=id, title=title, kind="string", default=default))
+    def text(
+        self,
+        id: str | None,
+        title: str,
+        *,
+        default: str | None = None,
+        detail: str | None = None,
+    ) -> "Ask":
+        return self.add(
+            Question(id=id, title=title, kind="string", default=default, detail=detail)
+        )
 
     def number(
         self,
@@ -136,15 +154,43 @@ class Ask:
         title: str,
         *,
         unit: str | None = None,
-        default: str | None = None,
+        default: int | float | str | None = None,
+        detail: str | None = None,
     ) -> "Ask":
-        return self.add(Question(id=id, title=title, kind="number", unit=unit, default=default))
+        return self.add(
+            Question(
+                id=id,
+                title=title,
+                kind="number",
+                unit=unit,
+                default=default,
+                detail=detail,
+            )
+        )
 
-    def boolean(self, id: str | None, title: str) -> "Ask":
-        return self.add(Question(id=id, title=title, kind="boolean"))
+    def boolean(
+        self,
+        id: str | None,
+        title: str,
+        *,
+        default: bool | str | None = None,
+        detail: str | None = None,
+    ) -> "Ask":
+        return self.add(
+            Question(id=id, title=title, kind="boolean", default=default, detail=detail)
+        )
 
-    def date(self, id: str | None, title: str) -> "Ask":
-        return self.add(Question(id=id, title=title, kind="date"))
+    def date(
+        self,
+        id: str | None,
+        title: str,
+        *,
+        default: str | None = None,
+        detail: str | None = None,
+    ) -> "Ask":
+        return self.add(
+            Question(id=id, title=title, kind="date", default=default, detail=detail)
+        )
 
     # ---- validating -----------------------------------------------------
 
@@ -184,12 +230,27 @@ class Ask:
                             f"答案 {option.answer!r} 与同题其它选项重复",
                         )
                     answers.add(option.answer)
-                if question.default not in (None, "") and not any(
-                    question.default in (option.answer, option.label) for option in question.options
-                ):
-                    _fail(f"{path}.default", f"{question.default!r} 不在选项中")
+                self._check_enum_default(path, question)
             elif question.options or question.multi_select:
                 _fail(path, "只有 enum 能带 options / multi_select")
+
+    def _check_enum_default(self, path: str, question: Question) -> None:
+        """`default` must name a real option, by value/label or 1-based index."""
+        if _is_blank_default(question.default):
+            return
+        raw = question.default
+        items = list(raw) if isinstance(raw, (list, tuple)) else [raw]
+        if not question.multi_select and len(items) > 1:
+            _fail(
+                f"{path}.default",
+                "单选只能预选 1 个；要预选多个请设 multi=True 并传列表",
+            )
+        for item in items:
+            if not _enum_default_ok(question, item):
+                _fail(
+                    f"{path}.default",
+                    f"{item!r} 既不是选项值/标签，也不是 1–{len(question.options)} 的序号",
+                )
 
     # ---- emitting -------------------------------------------------------
 
@@ -226,6 +287,51 @@ class Ask:
 
 
 # ---- helpers -----------------------------------------------------------
+
+
+def _is_blank_default(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip() == ""
+    if isinstance(value, (list, tuple)):
+        return len(value) == 0
+    return False
+
+
+def _enum_default_ok(question: Question, item: Any) -> bool:
+    """Mirror the runtime pick: option value, then label (case-insensitive), then 1-based index."""
+    if isinstance(item, bool):
+        return False
+    if isinstance(item, int):
+        return 1 <= item <= len(question.options)
+    text = str(item).strip()
+    if not text:
+        return False
+    if any(option.answer == text for option in question.options):
+        return True
+    if any(option.label.lower() == text.lower() for option in question.options):
+        return True
+    return text.isdigit() and 1 <= int(text) <= len(question.options)
+
+
+def normalize_default(kind: str, value: Any) -> Any:
+    """Shape `default` the way the runtime reads it. `None` means "omit"."""
+    if _is_blank_default(value):
+        return None
+    if isinstance(value, (list, tuple)):
+        items = [normalize_default(kind, item) for item in value]
+        return [item for item in items if item is not None]
+    if isinstance(value, bool):
+        # Only boolean questions take a real bool; elsewhere the runtime reads text.
+        return value if kind == "boolean" else str(value).lower()
+    if kind == "enum":
+        # An int is a 1-based index; keep it numeric so the runtime does not have
+        # to guess between an index and an option that happens to be "2".
+        return value if isinstance(value, int) else str(value).strip()
+    if kind == "number" and isinstance(value, (int, float)):
+        return value
+    return str(value).strip()
 
 
 def normalize_options(raw: Sequence[Any]) -> list[Option]:
@@ -266,6 +372,7 @@ def from_dict(spec: Mapping[str, Any]) -> Ask:
                 multi_select=bool(raw.get("multi_select")),
                 allow_other=raw.get("allow_other"),
                 default=raw.get("default"),
+                detail=raw.get("detail"),
                 unit=raw.get("unit"),
             )
         )

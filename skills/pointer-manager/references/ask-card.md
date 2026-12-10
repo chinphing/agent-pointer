@@ -15,9 +15,9 @@ from ask import Ask
 
 card = (
     Ask(title="发布前有 3 项待确认")
-    .enum("Q1", "目标环境", options=[("预发", "staging"), ("生产", "prod")])
-    .boolean("Q2", "是否包含附件")
-    .date("Q3", "生效日期")
+    .enum("Q1", "目标环境", options=[("预发", "staging"), ("生产", "prod")], default=1)
+    .boolean("Q2", "是否包含附件", default=False)
+    .date("Q3", "生效日期", detail="只在跨月发布时才改；格式 YYYY-MM-DD")
 )
 
 card.args()                    # dict，直接当工具参数
@@ -47,9 +47,26 @@ ask.py fence spec.json             # 打印围栏块
 | `options[].value` | 回传的机器值，缺省等于 label |
 | `multi_select` | 仅 enum，默认 false |
 | `allow_other` | 仅 enum，默认 true，允许用户自己填 |
-| `default` | 预选值，按 value 再按 label 匹配 |
+| `default` | 预选值，见下节「预填」 |
+| `detail` | 长说明，默认折叠在「详情」后。`intro` 装不下的内容放这里 |
 | `unit` | 仅 number，如 `元/天` |
 | `timeout_secs` | 见下 |
+
+## 预填 `default`
+
+按控件给不同的值。写错不报错，只是不预填——`ask.py` 会先拦一遍：
+
+| 控件 | 写法 | 例 |
+|---|---|---|
+| `enum` 单选 | 选项 `value`、`label`，或 1-based 序号 | `default=1`、`default="staging"` |
+| `enum` 多选（`multi=True`） | 数组，逐项同上 | `default=[1, "附录"]` |
+| `boolean` | `True` / `False` | `default=False` |
+| `number` | 数字 | `default=350` |
+| `date` / `string` | 文本 | `default="2026-01-05"` |
+
+匹配顺序：先比 `value`，再比 `label`（忽略大小写），最后才当序号。所以某个选项的
+值本身就是 `"2"` 时，写 `"2"` 选中的是那个选项，不是第 2 项。单选写数组时运行时只取
+第一个，`ask.py` 会直接拒掉，避免静默丢值。
 
 ## 三种问法
 
@@ -94,7 +111,7 @@ ask.py fence spec.json             # 打印围栏块
 - id 唯一；缺省自动编号
 - enum 选项 2–6 个，答案值同题内不重复
 - 非 enum 不能带 `options` / `multi_select`
-- `default` 必须在选项里（enum）
+- `default` 必须是选项值/标签，或 1–选项数 的序号；单选只收 1 个
 - `timeout_secs` 不能为负
 
 ## 示例
@@ -112,8 +129,19 @@ Ask(title="导出前确认").enum(
 
 ```python
 Ask(title="选择要包含的章节").enum(
-    "Q1", "章节", multi=True,
+    "Q1", "章节", multi=True, default=[1, 3],
     options=["概览", "明细", "附录"],
+)
+```
+
+### 预填 + 长说明
+
+```python
+Ask(title="发布前确认").enum(
+    "Q1", "目标环境",
+    options=[("预发", "staging"), ("生产", "prod")],
+    default="staging",
+    detail="预发验证 1 小时后才能上生产；\n回滚窗口 30 分钟，超时需重新走审批。",
 )
 ```
 

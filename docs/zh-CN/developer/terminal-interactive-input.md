@@ -21,12 +21,27 @@ for SSH / sudo prompts. Elevated + `blockUntilMs` is rejected.
 
 ## Paths
 
-| Scenario | How input is collected |
+口令投递按**档位**分三种，判据是「这条命令要不要交互」（`terminal_ssh::wants_interactive_ssh`，
+`ssh`/`scp`/`sftp`/`ssh-copy-id` 且没带 `BatchMode=yes` / `PasswordAuthentication=no` /
+`PreferredAuthentications=publickey`）：
+
+| 档位 / 场景 | 怎么拿到输入 |
 | --- | --- |
-| SSH / SCP / SFTP on **Unix** | Temporary **PTY** for host-key `yes/no`; **`SSH_ASKPASS` + `SSH_ASKPASS_REQUIRE=force`** for password / passphrase |
-| SSH on **Windows** (or askpass unavailable) | PTY + output heuristics; after the user already answered one prompt (e.g. host-key trust), a short-idle secret modal if `password:` is not clearly echoed |
-| `sudo` / `expect` | Temporary PTY; heuristics for prompts |
-| Non-PTY pipe with SSH (Unix) | `SSH_ASKPASS` only (no TTY for host-key confirm) |
+| **Local** · SSH / SCP / SFTP | 命令**启动前**建 askpass 桥：`SSH_ASKPASS` + `SSH_ASKPASS_REQUIRE=force`，helper 回连 unix socket；口令在弹框里输入后送进 socket。host-key `yes/no` 与 `sudo` / `expect` 走 PTY + 启发式 |
+| **Local** · PTY 打不开 | 同上，只有 askpass（没有 TTY，无法确认 host-key） |
+| **隔离档位（容器 / 桌面）** · 有 PTY | `Environment::pty_open` 开 PTY，输出喂启发式，口令经 `PtyHandle::write` 写回（等同本地 TTY） |
+| **隔离档位** · PTY 打不开（仅 ssh） | 先弹框要口令 → 写进环境里的口令文件 → `env.spawn` 注入 `SSH_ASKPASS` / `SSH_ASKPASS_REQUIRE=force` / `POINTER_ASKPASS_SECRET`；helper 轮询等文件出现（≤120s），口令晚到也不丢 |
+| **Windows / 没有 askpass** | PTY + 输出启发式；用户已答过一次（如信任 host-key）后，短静默的 secret 弹框兜底 |
+| `sudo` / `expect` | 临时 PTY；启发式判提示 |
+
+askpass 与启发式**不是二选一**：Local 档位对 ssh 一定建 askpass 桥，启发式 Secret 弹框先让路
+一个窗口（`ASKPASS_GRACE_MS`，默认 600ms），窗口内由 socket 连接触发弹框；窗口过了还没有连接
+（没有 python3、或 OpenSSH < 8.4 不认 `SSH_ASKPASS_REQUIRE`）就回落启发式弹框——否则用户
+永远等不到输入框，命令只能等到超时被杀。同一段输出答过一次就不再弹（`answered_len` 去重）。
+
+所有落点都问 `Environment::scratch_dir()`，不按宿主 `temp_dir()` 取位置——否则「写得进、删不掉」
+（路径表只放行会话的 home / data）。socket 路径受 `SUN_LEN`（macOS 104 字节）限制，
+会话数据目录太长时会退到宿主临时目录，由桥自己在析构时删。
 
 ## Timing
 
@@ -46,7 +61,10 @@ for SSH / sudo prompts. Elevated + `blockUntilMs` is rejected.
 
 ## Related code
 
-- `crates/pointer-core/src/tools/terminal.rs` — main loop
+- `crates/pointer-core/src/tools/terminal.rs` — main loop（档位分派、Local PTY、隔离档位 PTY / 管道）
 - `terminal_prompt.rs` — heuristics / post-interactive fallback
-- `terminal_askpass.rs` — Unix askpass bridge
-- `terminal_pty.rs` — PTY spawn and env
+- `terminal_ssh.rs` — 「这条命令要不要交互」的唯一判据
+- `terminal_askpass.rs` — Unix askpass 桥（socket 监听 + helper 脚本）
+- `terminal_secret.rs` — `SecretDelivery` 及其 file / socket 两个实现，守卫析构时回收
+- `terminal_pty.rs` — argv 组装、输出泵、子进程跟踪（PTY 由 `Environment::pty_open` 开）
+- `env/mod.rs` — `Environment::pty_open` / `scratch_dir`（Local 与容器各一份实现）

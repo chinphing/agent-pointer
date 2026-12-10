@@ -617,6 +617,27 @@ pub trait Environment: Send + Sync {
         Path::new("")
     }
 
+    /// 一次性暂存目录（scratch）：口令文件、helper 脚本这类「用完就删」的落盘放这里。
+    ///
+    /// 返回的是**该环境内部**的路径：调用方拿它配 `write_file` / `exec`，不要当宿主
+    /// 路径用——容器档位下宿主 `/tmp` 和 guest `/tmp` 是两处，拿错了就是「写得进、
+    /// 子进程读不到」或者「写不进、删不掉」。
+    ///
+    /// 默认落在 `data_root()/tmp`：`data_root` 一定在路径表的可写挂载内，写进去不会
+    /// 被越界检查拒。`data_root` 为空的档位（local 整机直通）退到 `/tmp`。
+    ///
+    /// 容器里**不用** `/dev/shm`：Docker 默认把它挂成 `noexec`，helper 脚本放进去
+    /// 执行会 `Permission denied`；tmpfs 省下的那点「口令不落盘」不值得换一个必然
+    /// 失败的分支。
+    fn scratch_dir(&self) -> PathBuf {
+        let data = self.data_root();
+        if data.as_os_str().is_empty() {
+            PathBuf::from("/tmp")
+        } else {
+            data.join("tmp")
+        }
+    }
+
     fn capabilities(&self) -> Capabilities;
 
     /// 宿主 ↔ 环境路径翻译表。local 为恒等。
@@ -2279,7 +2300,7 @@ mod tests {
         ("task_board/persistence/sqlite.rs", System, "`{app_data}/task_boards`", "任务看板库目录", "", 1),
         ("token_usage_store.rs", System, "`{app_data}/token_usage.db`、`{app_data}/token_usage_archives`", "用量统计库", "", 6),
         ("tools/file/path.rs", UserVolume, "`~`（宿主主目录兜底）、宿主主目录、`{config}`、`{cache}`、`~/Desktop|Documents|Downloads`", "**保留项**：`~` 与六个宿主标准目录是**宿主概念**——用户的真实主目录 / 桌面 / 文档 / 下载，只有宿主知道它们在哪；工作区相对路径与工作区根的规范化已经全部问 `ctx.io()`（`env_canonicalize` / `env_exists` / `env_is_dir`）", "要迁的话得先让 `Environment` 能回答「宿主标准目录在哪」（`dirs::*` 只能留在 `host::`），或者干脆不再把宿主标准目录列进可写根；工作区相对路径不再走宿主", 8),
-        ("tools/terminal_askpass.rs", System, "`host::temp` 下的口令桥接文件", "口令桥接仍在文件里，用户会话入口已拒绝", "", 1),
+        ("tools/terminal_askpass.rs", System, "`std::process::Command`（管道分支注入 askpass 环境变量）", "只剩这一处：socket / helper 都走 `Environment`（`scratch_dir` 落点、`process_io` 回收），不再按宿主 `temp_dir()` 写脚本", "只剩 `try_setup_ssh_askpass` 的 `&mut Command` 形参；命令本身由 `env.spawn` / `pty_open` 拉起", 1),
         ("ui_locale.rs", System, "宿主界面语言（`defaults`）", "读宿主语言", "", 1),
         ("unix_locale.rs", System, "宿主区域设置（`locale` / `defaults`）", "探测宿主区域设置", "", 2),
         ("user_data_paths.rs", UserVolume, "`{app_data}/users/{key}/home`（数据根是其中的 `.pointer`：`workspaces` / `attachments/{conv}` / `memories` …）", "**保留项**：用户卷路径的**定义处**——`users_root()` / `home` / `data` 的推导、建目录与跨用户拷贝是挂载表的输入，`env.home_root()` / `data_root()` 也由它给；消费方一律从环境取根，定义本身留在这里", "保留项：定义处不迁；迁的是消费方——本轮媒体尾巴（`media/*`、`webhook_attachment`、`media_generation/save`）与 `user_tree` 已全部改走环境（40）；main 的 `install_sources` 要区分「env 配了但目录不存在」（配错，WARN）与「一个都没找到」（正常，降级），目录存在与否只有宿主知道，再 +1 = 41；共享桶链接的摘除已交给 `skills/shared_link::remove_bucket_link`（junction 感知），本文件不再按平台分支；local 档位共用宿主目录（`host_layout` 读 `host_home_dir` / `app_data_dir`）与 `known_users` 补 local 操作者，再 +2 = 43；宿主布局复用启动建好的三桶时用 `symlink_metadata` 判「已存在」（断链也算，避免重指），再 +2 = 45；工作区路径的档位校验（`validate_workspace_for_tier`）必须 `canonicalize` 才能拦下 `..` 逃逸与指向范围外的软链——路径是 `home_root` 拼出来的（宿主档位是宿主家目录、容器档位是 `/home/pointer`），真实落点只有宿主知道，再 +2 = 47；默认工作区 `{home}/.pointer/workspaces/default` 必须由建布局时**真的建出来**（`default_workspace_host_path` 只做路径推导），再 +1 = 48", 48),

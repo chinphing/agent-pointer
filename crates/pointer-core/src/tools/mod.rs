@@ -20,6 +20,8 @@ mod terminal_askpass;
 mod terminal_elevated;
 pub mod terminal_prompt;
 mod terminal_pty;
+pub mod terminal_secret;
+pub mod terminal_ssh;
 pub mod tool_doc;
 pub mod tool_md;
 pub mod web_fetch;

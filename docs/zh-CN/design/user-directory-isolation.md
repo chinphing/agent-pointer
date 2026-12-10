@@ -180,7 +180,7 @@ Client 与 Web 走同一套 `pointer-core` 逻辑。
 - headless、desktop：现有容器，挂载 home（rw）+ data（rw）；并把安装树 `{app_data}/skills` 与企业 `{app_data}/org-skills` 叠到 `/home/pointer/.pointer/skills/{system,org}`（员工 `:ro`，admin 会话全部 rw 以便在 org 技能下创建 `.venv`）。`skills/user` 仍可写。Local 档位不走这条 bind，不额外限制。工作目录用 `data_root` 拼出的工作区，不再使用镜像里的 `/workspace`。
 - 本地档位的用户会话：同样不能用无限制的宿主 `Command`。Linux 上用现有容器或等价的目录沙箱。macOS 上用容器或 seatbelt。Windows 上有 Docker 时走同一份挂载表；没有可用沙箱时，终端、hook、MCP、git 返回错误，不退成整机进程。这一点做不到静默兼容，界面上要给出明确失败。
 - 管理员维护系统目录的入口使用服务进程自己的宿主 IO，不把这棵系统目录绑进聊天环境。管理员自己的会话仍只使用管理员的用户目录。
-- 用户会话不提供宿主提权。`terminal_elevated` 和 askpass 在用户会话里返回错误。
+- 用户会话不提供宿主提权，`terminal_elevated` 在用户会话里返回错误。SSH 口令不再一律拒绝，按档位选投递方式：Local 档位用 socket askpass（口令由弹框送进 socket，helper 回连读走）；隔离档位用 PTY 通道（口令经 `PtyHandle::write` 写回，等同本地 TTY）；PTY 打不开时用环境内的口令文件（helper 轮询等文件出现，口令可以晚于进程启动到达）。三条路都不经过宿主提权。
 
 远程环境没有本机文件。下载和预览由环境读出字节再写入响应，不先为了预览去启动一个容器。
 

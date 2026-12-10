@@ -273,7 +273,7 @@ pub fn post_interactive_ssh_secret_prompt(
     if !user_already_input || idle_ms < PROMPT_DETECT_IDLE_MS {
         return None;
     }
-    if !super::terminal_askpass::command_wants_ssh_askpass(command) {
+    if !super::terminal_ssh::wants_interactive_ssh(command) {
         return None;
     }
     let state = detect_prompt_state(combined_output, idle_ms);

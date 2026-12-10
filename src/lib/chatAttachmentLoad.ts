@@ -27,13 +27,15 @@ export async function resolveImagePreviewDataUrl(
 ): Promise<string | null> {
   if (isUsableAttachmentPreviewUrl(att.previewUrl)) return att.previewUrl!.trim()
 
+  // `storageRelPath` first: it is the app-data-relative location and resolves
+  // through the session environment. `localAbsPath` is a HOST absolute path —
+  // inside a sandbox it points at a file the environment cannot see, so using
+  // it first made sandboxed images fall back to a file chip.
   let preview
-  if (att.mediaRef && !att.storageRelPath) {
-    preview = await previewMediaRef(att.mediaRef, conversationId)
+  if (att.storageRelPath) {
+    preview = await previewChatMedia(att.storageRelPath, conversationId)
   } else if (att.localAbsPath) {
     preview = await previewMediaRef(att.localAbsPath, conversationId)
-  } else if (att.storageRelPath) {
-    preview = await previewChatMedia(att.storageRelPath, conversationId)
   } else if (att.mediaRef) {
     preview = await previewMediaRef(att.mediaRef, conversationId)
   } else {

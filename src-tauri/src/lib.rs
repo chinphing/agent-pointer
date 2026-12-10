@@ -397,6 +397,13 @@ pub fn run() {
             if let Err(err) = app_state.init_launch() {
                 log::warn!("plugin skill reconcile at startup failed: {err}");
             }
+            // 技能目录搬进三桶后，项目/会话里存的工作区路径会悬空（打开就报
+            // `workspaceRoot does not exist`）。必须在会话库就绪之后修，幂等。
+            if let Err(err) =
+                pointer_core::skills::migrate::repair_workspace_references_after_migration()
+            {
+                log::warn!("skills workspace remap failed: {err:#}");
+            }
             drop(_boot_operator);
             let auth = app_state.platform_auth.clone();
             let app_for_creds = app_state.clone();

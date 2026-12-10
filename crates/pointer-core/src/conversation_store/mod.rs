@@ -1168,6 +1168,57 @@ impl ConversationStore {
         Ok(flag.unwrap_or(0) != 0)
     }
 
+    /// 引用了 `prefix` 之下路径的全部工作区（projects + conversations 去重）。
+    ///
+    /// 技能目录搬家后要靠它找悬空引用：`workspace_root` 存的是绝对路径，个别
+    /// 历史行是 `~/` 契约形态，所以调用方按需传两种前缀各查一次。
+    pub fn workspace_roots_under(&self, prefix: &str) -> Result<Vec<String>> {
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.db.conn.lock();
+        let like = format!("{prefix}%");
+        let mut out = std::collections::BTreeSet::new();
+        for sql in [
+            "SELECT DISTINCT workspace_root FROM projects
+             WHERE workspace_root IS NOT NULL AND trim(workspace_root) != ''
+               AND (workspace_root = ?1 OR workspace_root LIKE ?2)",
+            "SELECT DISTINCT workspace_root FROM conversations
+             WHERE workspace_root IS NOT NULL AND trim(workspace_root) != ''
+               AND (workspace_root = ?1 OR workspace_root LIKE ?2)",
+        ] {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map(rusqlite::params![prefix, like], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for root in rows {
+                out.insert(root?);
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// 把两张表里等于 `from` 的工作区改成 `to`，返回改动行数。
+    ///
+    /// 只做等值替换：形态不对的行原样保留，交给调用方判断。
+    pub fn rewrite_workspace_root(&self, from: &str, to: &str) -> Result<usize> {
+        if from == to {
+            return Ok(0);
+        }
+        self.db.execute_write(|conn| {
+            let mut changed = conn.execute(
+                "UPDATE projects SET workspace_root = ?2 WHERE workspace_root = ?1",
+                rusqlite::params![from, to],
+            )?;
+            changed += conn.execute(
+                "UPDATE conversations SET workspace_root = ?2 WHERE workspace_root = ?1",
+                rusqlite::params![from, to],
+            )?;
+            Ok(changed)
+        })
+    }
+
     pub fn patch_session_agent(
         &self,
         conversation_id: &str,

@@ -16,8 +16,6 @@ pub struct AskUserOption {
     /// omitted, so plain option lists need no extra field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
 }
 
 impl AskUserOption {
@@ -60,8 +58,6 @@ pub struct AskUserQuestion {
     #[serde(default)]
     pub id: String,
     pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
     #[serde(default)]
     pub kind: AskUserKind,
     #[serde(default)]
@@ -275,7 +271,6 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
         args.questions.push(AskUserQuestion {
             id: "Q1".to_string(),
             title: args.question.clone(),
-            description: None,
             kind: AskUserKind::Enum,
             options: std::mem::take(&mut args.options),
             multi_select: args.multi_select,
@@ -308,7 +303,6 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
             return Err(anyhow!("ask_user.questions 的 id 不能重复: {}", question.id));
         }
         seen.push(question.id.clone());
-        question.description = normalize_text(question.description.take());
         question.default = normalize_text(question.default.take());
         question.unit = normalize_text(question.unit.take());
 
@@ -352,11 +346,6 @@ fn normalize_options(options: &mut [AskUserOption]) -> Result<()> {
         if option.label.is_empty() {
             return Err(anyhow!("ask_user 选项 label 不能为空"));
         }
-        option.description = option
-            .description
-            .take()
-            .map(|text| text.trim().to_string())
-            .filter(|text| !text.is_empty());
     }
     Ok(())
 }
@@ -392,7 +381,6 @@ pub fn register_all(reg: &ToolRegistry) {
                     "properties": {
                         "id": { "type": "string", "description": "Stable answer key, e.g. M1." },
                         "title": { "type": "string" },
-                        "description": { "type": "string", "description": "Markdown shown under the title." },
                         "kind": {
                             "type": "string",
                             "enum": ["enum", "string", "number", "boolean", "date"],
@@ -407,8 +395,7 @@ pub fn register_all(reg: &ToolRegistry) {
                                 "type": "object",
                                 "properties": {
                                     "label": { "type": "string", "description": "Text shown to the user." },
-                                    "value": { "type": "string", "description": "Machine value returned in the answer; defaults to label." },
-                                    "description": { "type": "string" }
+                                    "value": { "type": "string", "description": "Machine value returned in the answer; defaults to label." }
                                 },
                                 "required": ["label"],
                                 "additionalProperties": false
@@ -442,7 +429,7 @@ mod tests {
     fn parses_valid_options() {
         let args = parse_args(json!({
             "question": "Choose a database",
-            "options": [{"label": "SQLite"}, {"label": "Postgres", "description": "Shared server"}]
+            "options": [{"label": "SQLite"}, {"label": "Postgres（共享服务器）"}]
         }))
         .unwrap();
         assert_eq!(args.questions.len(), 1, "legacy call folds into one question");
@@ -475,7 +462,7 @@ mod tests {
     fn coerces_stringified_options_with_trailing_junk() {
         // Models sometimes emit an extra trailing `]` after a valid array.
         let raw = concat!(
-            r#"[{"label": "仅保存签字意见，不送审", "description": "停在送审前"},"#,
+            r#"[{"label": "仅保存签字意见，不送审"},"#,
             r#"{"label": "暂不写回"},"#,
             r#"{"label": "先处理送审前待办"}]}"#
         );

@@ -30,14 +30,6 @@ pub fn format_im_clarify_message(args: &AskUserArgs) -> String {
             format!("{} ", question.id)
         };
         lines.push(format!("{n}) {id}{}", question.title.trim()));
-        if let Some(desc) = question
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            lines.push(format!("   {desc}"));
-        }
         match question.kind {
             AskUserKind::Enum => {
                 for (j, opt) in question.options.iter().enumerate() {

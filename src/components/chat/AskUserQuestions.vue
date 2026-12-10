@@ -84,12 +84,18 @@ const answersViaMessage = computed(() => replyMode.value !== 'waiter')
 /**
  * Fence cards have no waiter at all — they are not "timed out", so they get
  * their own wording instead of the late-answer hint.
+ *
+ * A lone question never has a "rest to answer later", so the partial hint would
+ * be a lie there. The timeout and non-blocking variants still carry real
+ * information and stay.
  */
 const footerHint = computed(() => {
-  if (!props.toolCall) return t('chat.askUserFenceHint')
+  if (!props.toolCall) {
+    return isLone.value ? t('chat.askUserAsyncHint') : t('chat.askUserFenceHint')
+  }
   if (replyMode.value === 'late') return t('chat.askUserLateHint')
   if (replyMode.value === 'async') return t('chat.askUserAsyncHint')
-  return t('chat.askUserPartialHint')
+  return isLone.value ? '' : t('chat.askUserPartialHint')
 })
 
 const values = ref<Record<string, string>>({})
@@ -257,6 +263,43 @@ const canSubmit = computed(
   () => answeredCount() > 0 && !submitting.value && !submitted.value && !isCompleted.value
 )
 
+/**
+ * A lone question never has a "rest to answer later" to speak of, whatever its
+ * kind — that half of the partial hint is dead as soon as there is one question.
+ */
+const isLone = computed(() => questions.value.length === 1)
+
+/**
+ * A lone single-select question answers itself: `pick()` calls `submit()` right
+ * away, so the footer button can never be reached. Everything the multi-question
+ * card needs around that button — the `filled 1/1` counter, the "answer the rest
+ * later" hint — is noise here, because there is no rest.
+ */
+const autoSubmits = computed(() => {
+  if (!isLone.value) return false
+  const question = questions.value[0]
+  return !question.multiSelect && (question.kind === 'enum' || question.kind === 'boolean')
+})
+
+/**
+ * Typing into "other" goes through `setOther`, not `pick`, so it never fires the
+ * auto-submit. Hiding the button outright would strand that free-text path —
+ * keep it while "other" holds a value.
+ */
+const otherPending = computed(() => {
+  if (!autoSubmits.value) return false
+  const question = questions.value[0]
+  return question.kind === 'enum' && !!question.allowOther && otherValue(question).trim() !== ''
+})
+
+/** The button is only dead weight when the question can submit on its own. */
+const showSubmit = computed(() => !autoSubmits.value || otherPending.value)
+
+/** Keep the footer when either the button or the hint still says something. */
+const showFooter = computed(
+  () => !isCompleted.value && (showSubmit.value || footerHint.value !== '')
+)
+
 /** `M1=值` entries the runtime expects; a multi-select question repeats its id. */
 function answerEntries(): string[] {
   const out: string[] = []
@@ -368,7 +411,11 @@ async function submit() {
       <span class="min-w-0 whitespace-normal break-words text-[13px] font-semibold leading-5 text-foreground">
         {{ args?.title || t('chat.askUserQuestionsTitle') }}
       </span>
-      <span class="shrink-0 text-[11px] tabular-nums text-muted">{{ progress }}</span>
+      <!-- A lone question is either filled or not; `0/1` tells nobody anything. -->
+      <span
+        v-if="questions.length > 1"
+        class="shrink-0 text-[11px] tabular-nums text-muted"
+      >{{ progress }}</span>
     </div>
 
     <div class="ask-card-scroll">
@@ -381,7 +428,11 @@ async function submit() {
         <div class="flex items-center gap-4">
         <!-- label: id + title on one line -->
         <div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-          <span class="shrink-0 text-[10px] font-medium tabular-nums text-accent">{{ question.id }}</span>
+          <!-- The id only earns its space when several questions need telling apart. -->
+          <span
+            v-if="questions.length > 1"
+            class="shrink-0 text-[10px] font-medium tabular-nums text-accent"
+          >{{ question.id }}</span>
           <!-- Title must shrink: a long title used to spill over the control column. -->
           <span
             class="min-w-0 shrink truncate text-[12.5px] font-medium leading-5 text-foreground"
@@ -559,13 +610,17 @@ async function submit() {
     </div>
 
     <div
-      v-if="!isCompleted"
-      class="flex items-center gap-2 border-t border-border bg-hover/30 px-4 py-2"
+      v-if="showFooter"
+      class="flex items-center justify-end gap-2 border-t border-border bg-hover/30 px-4 py-2"
     >
-      <span class="mr-auto min-w-0 text-[11px] leading-4 text-muted">
+      <span
+        v-if="footerHint"
+        class="mr-auto min-w-0 text-[11px] leading-4 text-muted"
+      >
         {{ footerHint }}
       </span>
       <button
+        v-if="showSubmit"
         type="button"
         class="inline-flex shrink-0 items-center gap-1 rounded-md bg-accent px-3 py-1 text-[12px] font-medium text-accent-foreground transition-opacity disabled:opacity-40"
         :disabled="!canSubmit"

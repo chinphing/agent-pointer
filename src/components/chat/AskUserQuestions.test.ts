@@ -486,6 +486,125 @@ describe('ask_user option affordance', () => {
 })
 
 /**
+ * A lone single-select question answers itself: `pick()` calls `submit()` on
+ * click, so the submit button, the `filled 0/1` counter and the "answer the rest
+ * later" hint all describe a flow that never runs. They are dropped for that
+ * shape only — a lone multi-select or input question still needs the button, and
+ * typing into "other" brings it back, because free text goes through `setOther`
+ * and never fires the auto-submit.
+ */
+describe('ask_user lone-question chrome', () => {
+  const solo = (question: Record<string, unknown>) =>
+    toolCall({
+      arguments: JSON.stringify({ timeout_secs: 0, questions: [question] })
+    } as Partial<ToolCall>)
+
+  const submitButton = (host: HTMLElement) =>
+    Array.from(host.querySelectorAll('button')).find(node => node.textContent?.trim() === '提交')
+
+  it('drops the counter, the id chip and the whole footer when a lone enum answers itself', async () => {
+    const host = mount(
+      solo({
+        id: 'BASIC_FIELD_PENDING',
+        title: '支出类型：请确认',
+        kind: 'enum',
+        options: [{ label: '差旅费' }, { label: '会议费' }]
+      })
+    )
+    await flush()
+
+    expect(host.textContent).not.toContain('已填')
+    expect(host.textContent).not.toContain('BASIC_FIELD_PENDING')
+    expect(host.textContent).not.toContain('未答的可以稍后再补')
+    expect(submitButton(host)).toBeUndefined()
+  })
+
+  it('keeps the button for a lone input question, which cannot submit itself', async () => {
+    const host = mount(
+      solo({ id: 'DAILY_LIMIT', title: '每日标准', kind: 'number', unit: '元/天' })
+    )
+    await flush()
+
+    expect(host.textContent).not.toContain('已填')
+    expect(host.textContent).not.toContain('未答的可以稍后再补')
+    // Typing never fires `pick`, so this button is the only way out.
+    expect(submitButton(host)).toBeTruthy()
+  })
+
+  it('keeps the button for a lone multi-select question', async () => {
+    const host = mount(
+      solo({
+        id: 'PICK_MANY',
+        title: '选择要报销的单据',
+        kind: 'enum',
+        multi_select: true,
+        options: [{ label: '发票 A' }, { label: '发票 B' }]
+      })
+    )
+    await flush()
+
+    expect(submitButton(host)).toBeTruthy()
+  })
+
+  it('brings the button back once "other" holds text', async () => {
+    const host = mount(
+      solo({
+        id: 'G',
+        title: '按上面方案执行？',
+        kind: 'enum',
+        allow_other: true,
+        options: [{ label: '就这么办' }, { label: '先别改' }]
+      })
+    )
+    await flush()
+
+    // Nothing typed yet: picking an option is the whole interaction.
+    expect(submitButton(host)).toBeUndefined()
+
+    const input = host.querySelector('input[type="text"]') as HTMLInputElement
+    input.value = '改成明天'
+    input.dispatchEvent(new Event('input'))
+    await flush()
+
+    expect(submitButton(host)).toBeTruthy()
+  })
+
+  it('keeps the multi-question counter and id chips', async () => {
+    const host = mount(toolCall())
+    await flush()
+
+    expect(host.textContent).toContain('已填 1/3')
+    expect(host.textContent).toContain('M1')
+    expect(host.textContent).toContain('未答的可以稍后再补')
+    expect(submitButton(host)).toBeTruthy()
+  })
+
+  it('keeps the timeout hint but drops the button on a lone enum', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          timeout_secs: 0,
+          questions: [
+            {
+              id: 'G',
+              title: '按上面方案执行？',
+              kind: 'enum',
+              options: [{ label: '就这么办' }, { label: '先别改' }]
+            }
+          ]
+        }),
+        result: JSON.stringify({ timed_out: true })
+      } as Partial<ToolCall>)
+    )
+    await flush()
+
+    // The hint is the only thing telling the user what a pick will do now.
+    expect(host.textContent).toContain('已超时')
+    expect(submitButton(host)).toBeUndefined()
+  })
+})
+
+/**
  * `bodyRef` used to be declared but never bound, so every markdown plugin
  * (`useMarkdownCodeCopy` / charts / svgs / mermaid / links) received `null` and
  * silently did nothing: an intro with a fenced block rendered bare `<pre>` with

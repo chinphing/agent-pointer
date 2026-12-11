@@ -865,7 +865,7 @@
   /* 比正文（13px）大一档：它是这一块的唯一操作点，不该比说明文字还小。 */
   font-size: 14px;
   line-height: 20px;
-  color: hsl(var(--muted-foreground));
+  color: hsl(var(--muted));
 }
 .ask-intro-toggle:hover {
   color: hsl(var(--foreground));}
@@ -917,7 +917,7 @@
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
-  color: hsl(var(--muted-foreground));
+  color: hsl(var(--muted));
 }
 .ask-att-x:hover {
   color: hsl(var(--foreground));
@@ -929,7 +929,7 @@
   padding: 0 8px;
   font-size: 11.5px;
   line-height: 20px;
-  color: hsl(var(--muted-foreground));
+  color: hsl(var(--muted));
 }
 .ask-att-add:hover {
   border-color: hsl(var(--foreground) / 0.5);

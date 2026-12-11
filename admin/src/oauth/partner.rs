@@ -278,27 +278,14 @@ pub async fn token_usage(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // 自定义 provider（`source = "user"`）用的是用户自己的 key：平台没有费率，
-    // 也不该扣平台余额。只记用量、回 200，客户端据此出队，不再重试。
-    if body.source.as_deref().map(str::trim) == Some("user") {
-        usage::record(
-            &state.store,
-            &state.config.tenant_id,
-            &user.id,
-            body.model.trim(),
-            &day,
-            body.prompt_tokens,
-            body.completion_tokens,
-            body.thinking_tokens,
-            body.cached_tokens,
-        )
-        .await?;
-        return Ok(Json(
-            unbilled_usage_response(&state, &user.id, "self_provided_key", None).await?,
-        ));
-    }
+    // 所有上报走同一条路：先入账，再记用量。
+    //
+    // 用户自带 key（`source = "user"`）和模型漏配费率以前是提前 return 的，
+    // 绕过了 `wallet_ledger`，也就没有幂等键——客户端重发同一条上报时，
+    // 用量会被记两次。现在两者都按 0 元写一条 charge 流水，
+    // 重放由唯一索引 `uq_wallet_ledger_external` 挡住。
+    let is_user_source = body.source.as_deref().map(str::trim) == Some("user");
 
-    // 先扣费：幂等键命中时这里会告诉我们「这条上报已经处理过」。
     let charged = billing::charge_with_ref(
         &state.store,
         &state.config.tenant_id,
@@ -310,43 +297,16 @@ pub async fn token_usage(
             completion: body.completion_tokens,
         },
         request_id,
+        if is_user_source {
+            // 用户自己的 key：平台不扣钱，连费率都不用看。
+            billing::ChargePolicy::Free
+        } else {
+            // 漏配费率是管理端的问题，不是客户端上报有问题：记量不计费。
+            billing::ChargePolicy::AllowUnpriced
+        },
     )
-    .await;
-
-    let charged = match charged {
-        Ok(out) => out,
-        Err(err) => {
-            let msg = err.to_string();
-            // 扣不了费（比如没配单价）也要把用量记下来，否则管理端看不到
-            // 这个模型到底被调了多少——用量和钱是两件事。
-            usage::record(
-                &state.store,
-                &state.config.tenant_id,
-                &user.id,
-                body.model.trim(),
-                &day,
-                body.prompt_tokens,
-                body.completion_tokens,
-                body.thinking_tokens,
-                body.cached_tokens,
-            )
-            .await?;
-            if msg.contains("model_price_missing") {
-                // 漏配费率是管理端的问题，不是客户端上报有问题：记量不计费、回 200。
-                // 以前回 400 会让客户端把它当可重试失败，每轮首帧都重发一次。
-                log::warn!(
-                    "用量上报未计费（模型未配费率） user={} model={}: {msg}",
-                    user.id,
-                    body.model.trim()
-                );
-                return Ok(Json(
-                    unbilled_usage_response(&state, &user.id, "model_price_missing", Some(msg))
-                        .await?,
-                ));
-            }
-            return Err(ApiError::internal(err));
-        }
-    };
+    .await
+    .map_err(ApiError::internal)?;
 
     // 重复上报不再重复记用量，否则重试会把 token 数刷成两倍。
     if !charged.duplicated {
@@ -362,6 +322,36 @@ pub async fn token_usage(
             body.cached_tokens,
         )
         .await?;
+    }
+
+    if charged.unpriced && !charged.duplicated {
+        // 以前回 400 会让客户端把它当可重试失败，每轮首帧都重发一次。
+        log::warn!(
+            "用量上报未计费（模型未配费率） user={} model={}",
+            user.id,
+            body.model.trim()
+        );
+    }
+
+    // 这一次上报没有扣钱（重放 / 自带 key / 漏配费率）：回 200 并点明原因，
+    // 客户端据此出队，不再重试。
+    if charged.duplicated || is_user_source || charged.unpriced {
+        let reason = if charged.duplicated {
+            "duplicated"
+        } else if is_user_source {
+            "self_provided_key"
+        } else {
+            "model_price_missing"
+        };
+        // `warning` 只解释「这一次为什么没计费」：重放的原因已经是 duplicated 了。
+        let warning = if charged.unpriced && !charged.duplicated {
+            Some(billing::model_price_missing_message(body.model.trim()))
+        } else {
+            None
+        };
+        return Ok(Json(
+            unbilled_usage_response(&state, &user.id, reason, warning).await?,
+        ));
     }
 
     let balance = charged.balance;
@@ -588,6 +578,31 @@ mod tests {
 
     async fn state_with_user() -> (Shared, String) {
         state_with_user_in(std::path::PathBuf::from("admin/data")).await
+    }
+
+    /// 某个用户的扣费流水（金额 + 幂等键），按写入顺序。
+    ///
+    /// 0 元的上报也会留一条：`amount_micro = 0`，但幂等键在里面。
+    async fn charge_rows(state: &Shared, user_id: &str) -> Vec<(i64, Option<String>)> {
+        use sqlx::Row as _;
+        let rows = state
+            .store
+            .fetch_all(&format!(
+                "SELECT amount_micro, external_ref FROM wallet_ledger
+                  WHERE user_id = '{user_id}' AND kind = '{}'
+                  ORDER BY created_at, id",
+                crate::billing::KIND_CHARGE
+            ))
+            .await
+            .expect("ledger");
+        rows.into_iter()
+            .map(|row| {
+                (
+                    row.try_get(0).expect("amount"),
+                    row.try_get::<Option<String>, _>(1).expect("ref"),
+                )
+            })
+            .collect()
     }
 
     async fn state_with_user_in(data_dir: std::path::PathBuf) -> (Shared, String) {
@@ -1200,6 +1215,8 @@ mod tests {
     }
 
     /// 没配费率的模型：记量不计费，回 200（以前回 400，客户端会一直重试）。
+    ///
+    /// 0 元也要落一条 charge 流水：幂等键就落在那里，重发才不会被记两次用量。
     #[tokio::test]
     async fn usage_report_without_price_is_accepted_but_not_billed() {
         let (state, uid) = state_with_user().await;
@@ -1210,7 +1227,7 @@ mod tests {
             .await
             .expect("wallet");
 
-        let report = UsageReport {
+        let report = || UsageReport {
             model: "brand-new-model".into(),
             prompt_tokens: 10,
             completion_tokens: 5,
@@ -1225,7 +1242,7 @@ mod tests {
         let body = token_usage(
             State(state.clone()),
             bearer(&access),
-            json_report_request(&report),
+            json_report_request(&report()),
         )
         .await
         .expect("未配费率不能拒收");
@@ -1235,7 +1252,18 @@ mod tests {
         assert_eq!(body.0["reason"], "model_price_missing");
         assert!(body.0["warning"].as_str().is_some(), "要带上原因说明");
 
-        // 用量照记
+        // 同一条上报重发：记量不计费的路径也必须是幂等的
+        let replay = token_usage(
+            State(state.clone()),
+            bearer(&access),
+            json_report_request(&report()),
+        )
+        .await
+        .expect("重发也必须收下");
+        assert_eq!(replay.0["billed"], false);
+        assert_eq!(replay.0["reason"], "duplicated", "重发要标成重复");
+
+        // 用量照记，且只记一次
         let rows = usage::list(
             &state.store,
             DEFAULT_TENANT,
@@ -1246,20 +1274,26 @@ mod tests {
         .await
         .expect("list");
         let total: i64 = rows.iter().map(|r| r.total()).sum();
-        assert_eq!(total, 15, "记量不计费也要把 token 记下来");
+        assert_eq!(total, 15, "记量不计费也要把 token 记下来，重发不能翻倍");
 
-        // 余额不动、没有扣费流水
-        let (_, calls) = crate::billing::spend_in_range(&state.store, &uid, 0, i64::MAX)
-            .await
-            .expect("spend");
-        assert_eq!(calls, 0);
+        // 余额不动；0 元流水只有一条，幂等键落在里面
         let after = crate::billing::ensure_wallet(&state.store, DEFAULT_TENANT, &uid)
             .await
             .expect("wallet");
         assert_eq!(after, before, "未配费率不得扣钱");
+        let charges = charge_rows(&state, &uid).await;
+        assert_eq!(charges.len(), 1, "0 元也只会有一条流水：{charges:?}");
+        assert_eq!(charges[0].0, 0, "amount_micro 必须是 0");
+        assert_eq!(
+            charges[0].1.as_deref(),
+            Some("req-noprice-1"),
+            "幂等键要落库"
+        );
     }
 
     /// `source = user`（用户自己的 key）：即使配了价也不扣平台余额，只记用量。
+    ///
+    /// 和漏配费率一样走 0 元入账：`Free` 策略下连费率都不看。
     #[tokio::test]
     async fn self_provided_key_report_is_not_billed() {
         let (state, uid) = state_with_user().await;
@@ -1279,7 +1313,7 @@ mod tests {
             .await
             .expect("wallet");
 
-        let report = UsageReport {
+        let report = || UsageReport {
             model: "qwen".into(),
             prompt_tokens: 10,
             completion_tokens: 5,
@@ -1294,7 +1328,7 @@ mod tests {
         let body = token_usage(
             State(state.clone()),
             bearer(&access),
-            json_report_request(&report),
+            json_report_request(&report()),
         )
         .await
         .expect("自定义 key 上报必须收下");
@@ -1303,14 +1337,30 @@ mod tests {
         assert_eq!(body.0["billed"], false);
         assert_eq!(body.0["reason"], "self_provided_key");
 
-        let (_, calls) = crate::billing::spend_in_range(&state.store, &uid, 0, i64::MAX)
-            .await
-            .expect("spend");
-        assert_eq!(calls, 0, "自定义 key 不得产生扣费流水");
+        // 重发：以前这条路没有幂等键，用量会被记两次
+        let replay = token_usage(
+            State(state.clone()),
+            bearer(&access),
+            json_report_request(&report()),
+        )
+        .await
+        .expect("重发也必须收下");
+        assert_eq!(replay.0["billed"], false);
+        assert_eq!(replay.0["reason"], "duplicated", "重发要标成重复");
+
         let after = crate::billing::ensure_wallet(&state.store, DEFAULT_TENANT, &uid)
             .await
             .expect("wallet");
         assert_eq!(after, before, "余额不能动");
+
+        let charges = charge_rows(&state, &uid).await;
+        assert_eq!(charges.len(), 1, "0 元也只会有一条流水：{charges:?}");
+        assert_eq!(charges[0].0, 0, "自带 key 不得扣钱");
+        assert_eq!(
+            charges[0].1.as_deref(),
+            Some("req-user-1"),
+            "幂等键要落库"
+        );
 
         let rows = usage::list(
             &state.store,
@@ -1322,6 +1372,6 @@ mod tests {
         .await
         .expect("list");
         let total: i64 = rows.iter().map(|r| r.total()).sum();
-        assert_eq!(total, 15, "用量照记");
+        assert_eq!(total, 15, "用量照记，重发不能翻倍");
     }
 }

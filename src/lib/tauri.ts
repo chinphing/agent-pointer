@@ -868,6 +868,15 @@ export async function getLocalFileSize(path: string): Promise<number> {
   return await invoke<number>('get_local_file_size', { path })
 }
 
+/**
+ * 附件是原位引用，文件可能已经不在了。批量问一次，别一个附件一次往返。
+ * 返回**不存在**的那些路径（后端按 `is_file()` 判）。
+ */
+export async function missingLocalPaths(paths: string[]): Promise<string[]> {
+  if (!paths.length) return []
+  return await invoke<string[]>('missing_local_paths', { paths })
+}
+
 export async function readLocalFileForAttachment(
   path: string
 ): Promise<import('./api').LocalFileAttachmentPayload> {

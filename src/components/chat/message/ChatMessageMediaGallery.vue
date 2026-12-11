@@ -30,16 +30,32 @@ const chat = useChatStore()
 const {
   mediaSrc,
   filePath,
+  isMissing,
   onDownloadAttachment,
   copyFilePath,
   onRevealInFinder
-} = useChatAttachmentDisplay(() => props.attachments, () => chat.currentId)
+} = useChatAttachmentDisplay(
+  () => props.attachments,
+  () => chat.currentId,
+  reportAttachmentError
+)
+
+/**
+ * 后端会给出「文件不存在: /path」这种具体原因。缺文件是已经探测过的主路径
+ * （见 `isMissing`），走到这里基本是竞态，用本地化文案；其它错误原样透出。
+ */
+function reportAttachmentError(message: string) {
+  chat.showUiToast(
+    message.includes('文件不存在') ? t('chat.attachmentMissing') : message,
+    'error'
+  )
+}
 
 async function onOpenAttachment(att: RenderableAttachment) {
   try {
     await openAttachmentWithSystemDefault(att, mediaSrc(att), chat.currentId)
   } catch (e) {
-    console.warn('open attachment failed', e)
+    reportAttachmentError(e instanceof Error ? e.message : String(e))
   }
 }
 
@@ -49,6 +65,7 @@ async function onOpenAttachment(att: RenderableAttachment) {
  */
 const actionsFor = useAttachmentActions({
   filePath,
+  isMissing,
   onOpen: onOpenAttachment,
   onDownload: onDownloadAttachment,
   onCopyPath: copyFilePath,
@@ -142,6 +159,16 @@ function compactRowWidthClass(att: RenderableAttachment): string {
               :text="att.derivedText.trim()"
               :align="align === 'end' ? 'end' : 'start'"
             />
+          </div>
+          <!-- 文件已经不在了（原位引用被清理）：不再摆一个点了只会失败的按钮。 -->
+          <div
+            v-else-if="isMissing(att)"
+            class="inline-flex flex-1 min-w-0 items-center gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs text-muted"
+            :title="att.fileName"
+          >
+            <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
+            <span class="truncate">{{ att.fileName }}</span>
+            <span class="shrink-0">{{ t('chat.attachmentMissing') }}</span>
           </div>
           <button
             v-else-if="isOpenableFileAttachment(att.kind)"

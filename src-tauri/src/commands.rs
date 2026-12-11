@@ -1294,6 +1294,15 @@ fn mime_from_file_name(file_name: &str) -> String {
     .to_string()
 }
 
+/// 批量判断本机路径是否还存在。
+///
+/// 附件是原位引用，工作区文件被清理后路径仍在历史里：前端据此把「打开 / 显示
+/// 位置」收起来，只留「复制路径」，而不是让用户点了才发现没反应。
+#[tauri::command]
+pub fn missing_local_paths(paths: Vec<String>) -> Vec<String> {
+    pointer_core::media::access::missing_local_paths(&paths)
+}
+
 /// Open a local file with the OS default application.
 #[tauri::command]
 pub fn open_path_with_default_app(path: String) -> Result<(), String> {

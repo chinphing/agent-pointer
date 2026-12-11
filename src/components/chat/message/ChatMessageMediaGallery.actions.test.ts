@@ -15,6 +15,8 @@ const hoisted = vi.hoisted(() => ({
     throw new Error('沙箱里的媒体没有本机文件地址')
   }),
   writeClipboardText: vi.fn(async (_text: string) => true),
+  /** 后端说哪些本机路径已经不存在；默认「都还在」。 */
+  missingLocalPaths: vi.fn(async (_paths: string[]) => [] as string[]),
   revealInFinder: vi.fn(async (..._args: unknown[]) => {}),
   openPathWithDefaultApp: vi.fn(async (..._args: unknown[]) => {}),
   openChatMedia: vi.fn(async (..._args: unknown[]) => {}),
@@ -30,7 +32,8 @@ vi.mock('../../../lib/runtime', () => ({ isTauriRuntime: () => hoisted.tauri }))
 
 vi.mock('../../../lib/tauri', () => ({
   getChatMediaLocalPath: (rel: string, conv?: string | null) =>
-    hoisted.getChatMediaLocalPath(rel, conv)
+    hoisted.getChatMediaLocalPath(rel, conv),
+  missingLocalPaths: (paths: string[]) => hoisted.missingLocalPaths(paths)
 }))
 
 vi.mock('../../../lib/clipboardText', () => ({
@@ -120,6 +123,8 @@ beforeEach(() => {
   hoisted.chatState.currentId = 'c1'
   hoisted.chatState.showUiToast.mockClear()
   hoisted.tauri = true
+  hoisted.missingLocalPaths.mockReset()
+  hoisted.missingLocalPaths.mockImplementation(async () => [])
   hoisted.getChatMediaLocalPath.mockClear()
   hoisted.writeClipboardText.mockClear()
   hoisted.revealInFinder.mockClear()
@@ -322,5 +327,38 @@ describe('ChatMessageMediaGallery attachment actions', () => {
     reveal.click()
     await flush()
     expect(hoisted.revealInFinder).toHaveBeenCalledWith(HOST_PATH)
+  })
+
+  /**
+   * 附件是原位引用：工作区文件被清理后路径还在历史里。后端能报「文件不存在」，
+   * 但按钮还摆着就等于骗用户点——胶囊标出来，动作只留「复制路径」。
+   */
+  it('marks a vanished local file and keeps only the copy action', async () => {
+    hoisted.missingLocalPaths.mockImplementation(async (paths: string[]) => paths)
+    const host = mountGallery([
+      attachment({ kind: 'file', fileName: 'd.pdf', mimeType: 'application/pdf', localAbsPath: HOST_PATH })
+    ])
+    await flush()
+    await flush()
+
+    expect(host.textContent).toContain('文件已不存在')
+    const titles = actionTitles(hoverHost(host))
+    expect(titles).toHaveLength(1)
+    // 「打开」和「显示文件位置」都收起来了，只剩复制路径。
+    expect(titles[0]).not.toContain('Finder')
+    expect(hoisted.missingLocalPaths).toHaveBeenCalledWith([HOST_PATH])
+  })
+
+  /** 点了打不开时必须有反馈：后端已经把原因说清楚，别吞成 console.warn。 */
+  it('surfaces an open failure instead of swallowing it', async () => {
+    hoisted.openPathWithDefaultApp.mockRejectedValueOnce(new Error('文件不存在: /Users/me/a.png'))
+    const host = mountGallery([attachment({ localAbsPath: HOST_PATH })])
+    await flush()
+
+    const [open] = [...hoverHost(host)!.querySelectorAll('button')] as HTMLElement[]
+    open.click()
+    await flush()
+
+    expect(hoisted.chatState.showUiToast).toHaveBeenCalledWith('文件已不存在', 'error')
   })
 })

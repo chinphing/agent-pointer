@@ -610,6 +610,7 @@ pub fn run() {
             commands::save_chat_attachment_from_path,
             commands::save_bytes_to_path,
             commands::reveal_in_finder,
+            commands::missing_local_paths,
             commands::open_path_with_default_app,
             commands::open_chat_media,
             commands::read_local_file_for_attachment,

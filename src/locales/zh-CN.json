@@ -473,6 +473,7 @@
     "askUserDetailHide": "收起",
     "askUserIntroExpand": "↑ 展开前面 {n} 行",
     "askUserIntroCollapse": "收起",
+    "attachmentMissing": "文件已不存在",
     "askUserBoolYes": "是",
     "askUserBoolNo": "否",
     "askUserInputPlaceholder": "请输入",

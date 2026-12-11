@@ -782,6 +782,70 @@ pub fn save_attachment_from_path(
     save_attachment_from_path_in(env.as_ref(), conversation_id, source_path, file_name)
 }
 
+/// 会话附件目录里按短 id 找一个文件（存成 `<short_id>_<原名>`）。
+///
+/// 附件不一定要先进过某条消息：ask 卡片上传的文件只有 tool 返回里的字符串，
+/// 消息里没有 `attachments` 条目。按 `attachmentId` 解析时消息里查不到，就落到
+/// 这里——文件名的短 id 前缀本身就是索引。
+pub fn find_stored_attachment_in_conversation(
+    conversation_id: &str,
+    short_id: &str,
+) -> Result<Option<crate::models::MediaAttachment>> {
+    let id = short_id.trim().to_ascii_lowercase();
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let env = attachment_write_env(conversation_id)?;
+    let (dir, rel_base) = attachment_dir_in_env(env.as_ref(), conversation_id)?;
+    let io = crate::env::io_for_path(&dir)?;
+    if !io.exists(&dir) {
+        return Ok(None);
+    }
+    let prefix = format!("{id}_");
+    let Some(entry) = io
+        .list_dir(&dir)?
+        .into_iter()
+        .find(|entry| !entry.is_dir && entry.name.starts_with(&prefix))
+    else {
+        return Ok(None);
+    };
+    let file_name = entry
+        .name
+        .split_once('_')
+        .map(|(_, rest)| rest.to_string())
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or_else(|| entry.name.clone());
+    let size_bytes = io.metadata(&entry.path).map(|meta| meta.len).unwrap_or(0);
+    Ok(Some(crate::models::MediaAttachment {
+        id,
+        kind: attachment_kind_for_name(&file_name),
+        mime_type: mime_from_path(&entry.path),
+        file_name,
+        size_bytes,
+        storage_rel_path: Some(format!("{rel_base}/{}", entry.name)),
+        content_base64: None,
+        derived_text: None,
+        local_abs_path: Some(entry.path.to_string_lossy().to_string()),
+        remote_url: None,
+        oss_object_key: None,
+    }))
+}
+
+/// 粗分类型；`media_understand` 真正看的是 mime 和扩展名。
+fn attachment_kind_for_name(file_name: &str) -> String {
+    let lower = file_name.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    match ext {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "heic" | "heif" | "tiff" => "image",
+        "mp3" | "wav" | "m4a" | "aac" | "ogg" | "flac" | "opus" => "audio",
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "csv" | "json" => {
+            "document"
+        }
+        _ => "file",
+    }
+    .to_string()
+}
+
 /// 读取媒体字节。**不读线程身份**：先按「无 actor」解析，被拒后再走 unscoped
 /// （归属由 rel 自带的会话段决定），因此后台线程与回合线程结果一致。
 pub fn read_media_bytes(storage_rel_path: &str) -> Result<Vec<u8>> {

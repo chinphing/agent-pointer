@@ -64,6 +64,11 @@ pub fn format_im_clarify_message(args: &AskUserArgs) -> String {
                 lines.push(format!("   （默认：{text}）"));
             }
         }
+        // IM has no file picker. Say so here rather than letting the user pick
+        // 「上传材料」and silently end up with no attachment.
+        if question.accepts_files() {
+            lines.push("   （附件需要在桌面端或网页端上传）".into());
+        }
         lines.extend(detail_lines(question));
         lines.push(String::new());
     }
@@ -500,6 +505,31 @@ mod tests {
             parse_im_ask_user_reply(&args, "1=BZ002").unwrap(),
             vec!["M1=论文版面"],
             "replying with the option value resolves to its label"
+        );
+    }
+
+    /// IM cannot upload, and a silent no-op is worse than a sentence.
+    #[test]
+    fn mentions_that_files_need_a_real_client() {
+        let args = parse_args(json!({
+            "title": "报销材料待补",
+            "questions": [
+                { "id": "Q1", "title": "差旅费 · 缺高铁票", "kind": "enum",
+                  "options": [
+                      { "label": "上传材料", "value": "upload", "opens_upload": true },
+                      { "label": "已知晓", "value": "ack" }
+                  ] },
+                { "id": "Q2", "title": "会议费", "kind": "enum",
+                  "options": [{ "label": "已知晓", "value": "ack" }, { "label": "稍后", "value": "later" }] }
+            ]
+        }))
+        .unwrap();
+
+        let text = format_im_clarify_message(&args);
+        assert_eq!(
+            text.matches("附件需要在桌面端或网页端上传").count(),
+            1,
+            "只有能传文件的那一题才提附件:\n{text}"
         );
     }
 }

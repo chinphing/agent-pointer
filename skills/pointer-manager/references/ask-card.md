@@ -47,10 +47,31 @@ ask.py fence spec.json             # 打印围栏块
 | `options[].value` | 回传的机器值，缺省等于 label |
 | `multi_select` | 仅 enum，默认 false |
 | `allow_other` | 仅 enum，默认 true，允许用户自己填 |
+| `options[].opens_upload` | 选中就打开文件选择器——选项本身就是上传动作（「上传材料」） |
+| `allow_upload` | 题目级附件开关；已有 `opens_upload` 选项时不再画回形针 |
 | `default` | 预选值，见下节「预填」 |
 | `detail` | 长说明，默认折叠在「详情」后。`intro` 装不下的内容放这里 |
 | `unit` | 仅 number，如 `元/天` |
 | `timeout_secs` | 见下 |
+
+## 让用户传文件
+
+两种写法互斥，同一题只会有一个入口：
+
+```python
+# 选项自己就是上传动作：点「上传材料」直接开选择器
+.enum("Q1", "差旅费 · 缺高铁票", options=[
+    {"label": "上传材料", "value": "upload", "opens_upload": True},
+    {"label": "已知晓", "value": "ack"},
+])
+
+# 题目没有上传选项（「已重开 / 已知晓」），挂一个回形针
+.enum("Q1", "发票 · 抬头与公司不符",
+      options=[("已重开", "reissued"), ("已知晓", "ack")], allow_upload=True)
+```
+
+模型拿到的是 `files[题目 id]`，每项带 `name`、`size_bytes`、`ref`；`ref` 可直接交给
+`media_understand`。附件是逐题的——不要指望一个文件对应多题。
 
 ## 预填 `default`
 

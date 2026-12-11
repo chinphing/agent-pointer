@@ -188,4 +188,36 @@ describe('askUser default prefill', () => {
     )
     expect(args?.questions[0]?.detail).toBe('见附件')
   })
+
+  it('carries the upload flags through the parser', () => {
+    const args = parseAskUserArgs(
+      JSON.stringify({
+        questions: [
+          {
+            id: 'Q1',
+            title: '差旅费',
+            kind: 'enum',
+            options: [
+              { label: '上传材料', value: 'upload', opens_upload: true },
+              { label: '已知晓', value: 'ack' }
+            ]
+          },
+          {
+            id: 'Q2',
+            title: '发票',
+            kind: 'enum',
+            allow_upload: true,
+            options: [{ label: '已重开' }, { label: '已知晓' }]
+          }
+        ]
+      })
+    )
+    expect(args?.questions[0]?.options[0]?.opensUpload).toBe(true)
+    expect(
+      args?.questions[0]?.options[1]?.opensUpload,
+      '未声明就不带这个字段，省得每份载荷都多一个 false'
+    ).toBeUndefined()
+    expect(args?.questions[0]?.allowUpload).toBe(false)
+    expect(args?.questions[1]?.allowUpload).toBe(true)
+  })
 })

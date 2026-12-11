@@ -661,8 +661,13 @@ pub fn submit_ask_user(
     state: State<'_, Arc<AppState>>,
     tool_call_id: String,
     selected: Vec<String>,
+    files: Option<Vec<pointer_core::tools::ask_user::AskUserFile>>,
 ) -> Result<(), String> {
-    if state.submit_ask_user(&tool_call_id, selected) {
+    let submission = pointer_core::tools::ask_user::AskUserSubmission {
+        selected,
+        files: files.unwrap_or_default(),
+    };
+    if state.submit_ask_user(&tool_call_id, submission) {
         Ok(())
     } else {
         Err("未找到待选择的 ask_user 请求".into())

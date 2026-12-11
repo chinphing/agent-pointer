@@ -219,5 +219,45 @@ class OutputTest(unittest.TestCase):
             self.assertEqual(ask_module.main(["validate", str(bad)]), 1)
 
 
+class UploadTest(unittest.TestCase):
+    """附件入口：要么由选项自己打开选择器，要么给题目挂回形针，二选一。"""
+
+    def test_option_can_be_the_upload_action(self) -> None:
+        data = (
+            Ask()
+            .enum(
+                "Q1",
+                "差旅费 · 缺高铁票",
+                options=[
+                    {"label": "上传材料", "value": "upload", "opens_upload": True},
+                    {"label": "已知晓", "value": "ack"},
+                ],
+            )
+            .args()
+        )
+        options = data["questions"][0]["options"]
+        self.assertTrue(options[0]["opens_upload"])
+        self.assertNotIn("opens_upload", options[1], "没声明就不该出现在载荷里")
+        self.assertNotIn("allow_upload", data["questions"][0])
+
+    def test_question_level_upload_flag_survives_a_round_trip(self) -> None:
+        data = (
+            Ask()
+            .enum(
+                "Q1",
+                "发票 · 抬头与公司不符",
+                options=[("已重开", "reissued"), ("已知晓", "ack")],
+                allow_upload=True,
+            )
+            .args()
+        )
+        self.assertTrue(data["questions"][0]["allow_upload"])
+        rebuilt = from_dict(data).args()
+        self.assertTrue(
+            rebuilt["questions"][0]["allow_upload"],
+            "从 spec 文件重建后不能把附件能力丢掉",
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

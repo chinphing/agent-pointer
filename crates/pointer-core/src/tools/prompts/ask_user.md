@@ -32,6 +32,15 @@ question is an array of one.
   number); values are unique per question.
 - `allow_other` (enum, default `true`) lets the user type an
   answer outside the list.
+- `opens_upload` (option, default `false`): picking this option
+  opens a file picker, so the option *is* the upload action. Use it
+  for「上传材料」— do not also set `allow_upload` on that question,
+  one entry is enough.
+- `allow_upload` (question, default `false`) puts a paperclip on
+  the question for cases with no upload option (「已重开」/「已知晓」).
+  It is hidden when some option already sets `opens_upload`.
+  Attached files arrive as `files[question_id]`, each with `name`,
+  `size_bytes`, and a `ref` you can pass to `media_understand`.
 - `default` prefills without submitting. `enum`: an option's
   `value`, its `label`, or its **1-based index** (`2` = the second
   option) — prefer the index, a long label is easy to mistype.

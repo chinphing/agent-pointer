@@ -183,6 +183,17 @@ pub fn normalize_user_path(raw: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// 宿主上这个路径是不是文件。
+///
+/// 走 `process_io()`（宿主进程视图）而不是 `Path::is_file()`：附件是原位引用的
+/// 宿主路径，门禁要求文件系统访问经过环境抽象。
+fn host_is_file(path: &Path) -> bool {
+    crate::env::process_io()
+        .metadata(path)
+        .map(|meta| meta.is_file)
+        .unwrap_or(false)
+}
+
 /// 哪些路径在本机已经不存在。
 ///
 /// 附件的 `local_abs_path` 是**原位引用**（交付时不复制）：工作区里的文件被清理、
@@ -199,7 +210,7 @@ pub fn missing_local_paths(paths: &[String]) -> Vec<String> {
                 return false;
             }
             match normalize_user_path(trimmed) {
-                Ok(path) => !path.is_file(),
+                Ok(path) => !host_is_file(&path),
                 Err(_) => true,
             }
         })

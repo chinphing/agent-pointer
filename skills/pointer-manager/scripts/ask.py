@@ -52,15 +52,20 @@ def _fail(path: str, message: str) -> None:
 class Option:
     label: str
     value: str | None = None
+    #: Picking this option opens the file picker — the option *is* the upload
+    #: action ("上传材料"), so the card draws no separate paperclip for it.
+    opens_upload: bool = False
 
     @property
     def answer(self) -> str:
         return self.value if self.value not in (None, "") else self.label
 
-    def to_dict(self) -> dict[str, str]:
-        data = {"label": self.label}
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"label": self.label}
         if self.value not in (None, ""):
             data["value"] = self.value
+        if self.opens_upload:
+            data["opens_upload"] = True
         return data
 
 
@@ -77,6 +82,9 @@ class Question:
     default: Any = None
     detail: str | None = None
     unit: str | None = None
+    #: Let the user attach files. The card shows a paperclip only when no
+    #: option already sets `opens_upload` — one entry per question.
+    allow_upload: bool = False
 
     def to_dict(self, index: int) -> dict[str, Any]:
         question_id = self.id or f"{DEFAULT_ID_PREFIX}{index + 1}"
@@ -95,6 +103,8 @@ class Question:
             data["detail"] = detail
         if kind == "number" and self.unit:
             data["unit"] = self.unit
+        if self.allow_upload:
+            data["allow_upload"] = True
         return data
 
 
@@ -122,6 +132,7 @@ class Ask:
         allow_other: bool | None = None,
         default: Any = None,
         detail: str | None = None,
+        allow_upload: bool = False,
     ) -> "Ask":
         return self.add(
             Question(
@@ -133,6 +144,7 @@ class Ask:
                 allow_other=allow_other,
                 default=default,
                 detail=detail,
+                allow_upload=allow_upload,
             )
         )
 
@@ -347,7 +359,13 @@ def normalize_options(raw: Sequence[Any]) -> list[Option]:
             if not isinstance(label, str):
                 _fail(f"options[{index}]", "缺少 label")
             value = item.get("value")
-            options.append(Option(label=label, value=None if value is None else str(value)))
+            options.append(
+                Option(
+                    label=label,
+                    value=None if value is None else str(value),
+                    opens_upload=bool(item.get("opens_upload")),
+                )
+            )
         elif isinstance(item, (tuple, list)) and len(item) == 2:
             label, value = item
             options.append(Option(label=str(label), value=None if value is None else str(value)))
@@ -374,6 +392,7 @@ def from_dict(spec: Mapping[str, Any]) -> Ask:
                 default=raw.get("default"),
                 detail=raw.get("detail"),
                 unit=raw.get("unit"),
+                allow_upload=bool(raw.get("allow_upload")),
             )
         )
     return Ask(

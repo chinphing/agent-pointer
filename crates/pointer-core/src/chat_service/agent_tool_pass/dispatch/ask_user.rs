@@ -5,7 +5,7 @@ use super::super::types::ToolExecResult;
 use crate::dispatcher::TriggerSource;
 use crate::im_ask_user::{format_im_clarify_message, DEFAULT_ASK_USER_TIMEOUT};
 use crate::models::{StreamEvent, ToolCall};
-use crate::tools::ask_user::{parse_args, AskUserArgs};
+use crate::tools::ask_user::{parse_args, AskUserArgs, AskUserSubmission};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
@@ -168,8 +168,8 @@ pub(super) async fn dispatch_ask_user(
     // answer arrives as a new message, so timing out is recoverable.
     let limit = ask_wait_limit(args.timeout_secs);
 
-    let selected = match tokio::time::timeout(limit, wait).await {
-        Ok(Ok(selected)) => selected,
+    let submission = match tokio::time::timeout(limit, wait).await {
+        Ok(Ok(submission)) => submission,
         Ok(Err(e)) => {
             state.ask_user_pending.lock().remove(&tc.id);
             state.im_ask_user.clear_for_desktop(conversation_id);
@@ -201,7 +201,15 @@ pub(super) async fn dispatch_ask_user(
     };
 
     state.im_ask_user.clear_for_desktop(conversation_id);
-    let answers = validate_answers(&args, selected)?;
+    let AskUserSubmission { selected, files } = submission;
+    // Files alone are a valid submit: the paperclip path lets the user attach
+    // without picking an option. Otherwise an empty submit is a mistake, not a
+    // decision, and stays an error.
+    let answers = if selected.is_empty() && !files.is_empty() {
+        Vec::new()
+    } else {
+        validate_answers(&args, selected)?
+    };
     let mut by_question: serde_json::Map<String, Value> = serde_json::Map::new();
     for (id, submitted) in answers {
         let question = args.questions.iter().find(|q| q.id == id);
@@ -223,17 +231,37 @@ pub(super) async fn dispatch_ask_user(
             by_question.insert(id.clone(), entry);
         }
     }
+    // Files are keyed by question, not folded into `answers`: the answer entry
+    // stays a plain label/value pair, and the model can read "Q2 got two files"
+    // without having to parse a filename out of a string.
+    let mut files_by_question: serde_json::Map<String, Value> = serde_json::Map::new();
+    for file in files {
+        let question_id = file.question_id.trim();
+        if question_id.is_empty() || !args.questions.iter().any(|q| q.id == question_id) {
+            continue;
+        }
+        let entry = json!({
+            "name": file.name,
+            "size_bytes": file.size_bytes,
+            "ref": file.ref_uri,
+        });
+        files_by_question
+            .entry(question_id.to_string())
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .map(|list| list.push(entry));
+    }
     let unanswered: Vec<String> = args
         .items()
         .into_iter()
         .map(|(id, _)| id)
-        .filter(|id| !by_question.contains_key(id))
+        .filter(|id| !by_question.contains_key(id) && !files_by_question.contains_key(id))
         .collect();
-    Ok((
-        json!({ "answers": by_question, "unanswered": unanswered }).to_string(),
-        true,
-        None,
-    ))
+    let mut payload = json!({ "answers": by_question, "unanswered": unanswered });
+    if !files_by_question.is_empty() {
+        payload["files"] = Value::Object(files_by_question);
+    }
+    Ok((payload.to_string(), true, None))
 }
 
 #[cfg(test)]
@@ -417,8 +445,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_blocking_ask_still_leaves_the_run_alone() {
-        // `timeout_secs: 0` is a deliberate "ask and go" — it must keep running
+    async fn non_blocking_ask_still_leaves_the_run_alone() {        // `timeout_secs: 0` is a deliberate "ask and go" — it must keep running
         // the turn, otherwise the model could never do anything after asking.
         let _data = crate::test_support::isolate_app_data_dir();
         let state = AppState::new();
@@ -448,6 +475,143 @@ mod tests {
         );
         let value: Value = serde_json::from_str(&exec.0).unwrap();
         assert_eq!(value["status"], "asked");
+    }
+
+    /// A card whose option *is* the upload action ("上传材料").
+    fn upload_questions() -> serde_json::Value {
+        json!({
+            "questions": [
+                { "id": "Q1", "title": "差旅费 · 缺高铁票", "kind": "enum",
+                  "options": [
+                      { "label": "上传材料", "value": "upload", "opens_upload": true },
+                      { "label": "已知晓", "value": "ack" }
+                  ] },
+                { "id": "Q2", "title": "会议费 · 缺会议通知", "kind": "enum",
+                  "options": [
+                      { "label": "上传材料", "value": "upload", "opens_upload": true },
+                      { "label": "已知晓", "value": "ack" }
+                  ] }
+            ]
+        })
+    }
+
+    fn attached(name: &str) -> crate::tools::ask_user::AskUserFile {
+        crate::tools::ask_user::AskUserFile {
+            question_id: "Q1".into(),
+            name: name.into(),
+            size_bytes: 980,
+            ref_uri: "pointer-media://data:attachments/conv-ask-files/a.pdf".into(),
+        }
+    }
+
+    /// Answer while the ask is blocked, then hand the two halves to `join!`.
+    async fn answer(
+        state: &AppState,
+        tool_call_id: &str,
+        submission: crate::tools::ask_user::AskUserSubmission,
+    ) {
+        for _ in 0..500 {
+            if state.ask_user_pending.lock().contains_key(tool_call_id) {
+                state.submit_ask_user(tool_call_id, submission);
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("ask_user 没有登记 waiter");
+    }
+
+    #[tokio::test]
+    async fn attached_files_come_back_keyed_by_their_question() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let state = AppState::new();
+        let stream = crate::models::ChatStreamSender::unbound("conv-ask-files", "user-1");
+        let cancel = CancellationToken::new();
+        let deferred = AtomicBool::new(false);
+        let tc = ask_call("call-files");
+
+        let run = dispatch_ask_user(
+            &stream,
+            &state,
+            &tc,
+            upload_questions(),
+            &cancel,
+            &None,
+            "conv-ask-files",
+            "msg-1",
+            "/tmp",
+            &deferred,
+        );
+        let reply = answer(
+            &state,
+            "call-files",
+            crate::tools::ask_user::AskUserSubmission {
+                selected: vec!["Q1=upload".into()],
+                files: vec![attached("车票-0513.pdf")],
+            },
+        );
+        let (exec, ()) = tokio::join!(run, reply);
+        let value: Value = serde_json::from_str(&exec.unwrap().0).unwrap();
+
+        assert_eq!(value["answers"]["Q1"]["value"], "upload");
+        assert_eq!(
+            value["files"]["Q1"][0]["name"], "车票-0513.pdf",
+            "文件要按题挂在 files 下，模型才知道哪一份对应哪一题"
+        );
+        assert_eq!(value["files"]["Q1"][0]["size_bytes"], 980);
+        assert!(
+            value["files"]["Q2"].is_null(),
+            "没传文件的题不该出现空的 files 条目"
+        );
+        assert!(
+            value["unanswered"].as_array().unwrap().contains(&json!("Q2")),
+            "只答了一题，另一题仍算未答"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_alone_is_a_valid_answer() {
+        // The paperclip path lets the user attach without picking an option.
+        // Rejecting that submit would strand the files they just uploaded.
+        let _data = crate::test_support::isolate_app_data_dir();
+        let state = AppState::new();
+        let stream = crate::models::ChatStreamSender::unbound("conv-ask-only-files", "user-1");
+        let cancel = CancellationToken::new();
+        let deferred = AtomicBool::new(false);
+        let tc = ask_call("call-only-files");
+
+        let run = dispatch_ask_user(
+            &stream,
+            &state,
+            &tc,
+            upload_questions(),
+            &cancel,
+            &None,
+            "conv-ask-only-files",
+            "msg-1",
+            "/tmp",
+            &deferred,
+        );
+        let reply = answer(
+            &state,
+            "call-only-files",
+            crate::tools::ask_user::AskUserSubmission {
+                selected: Vec::new(),
+                files: vec![attached("车票-0513.pdf")],
+            },
+        );
+        let (exec, ()) = tokio::join!(run, reply);
+        let value: Value = serde_json::from_str(&exec.unwrap().0).unwrap();
+
+        assert_eq!(value["files"]["Q1"][0]["name"], "车票-0513.pdf");
+        assert_eq!(
+            value["answers"].as_object().map(|m| m.len()),
+            Some(0),
+            "没有选项就没有答案条目，文件走 files"
+        );
+        assert!(
+            !value["unanswered"].as_array().unwrap().contains(&json!("Q1")),
+            "只传了文件的题不算未答"
+        );
     }
 }
 

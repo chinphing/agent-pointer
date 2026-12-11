@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Check, Loader2 } from 'lucide-vue-next'
+import { Check, Loader2, Paperclip, X } from 'lucide-vue-next'
 import type { ToolCall } from '../../types/chat'
 import { submitAskUser } from '../../lib/api'
 import {
@@ -12,9 +12,15 @@ import {
   parseAskUserSelection,
   type AskUserAnswer,
   type AskUserArgs,
+  type AskUserFile,
   type AskUserOption,
   type AskUserQuestion
 } from '../../lib/askUser'
+import { storeAskUserFiles, type AskUserPick } from '../../lib/askUserUpload'
+import { isSupportedChatAttachmentFile } from '../../lib/attachmentSupport'
+import { isTauriRuntime } from '../../lib/runtime'
+import { getLocalFileSize } from '../../lib/tauri'
+import { usePlatformAuthStore } from '../../stores/platformAuth'
 import { parseMarkdown } from '../../lib/markdownConfig'
 import {
   DEFAULT_CONTROL_EM,
@@ -108,6 +114,37 @@ const values = ref<Record<string, string>>({})
 const submitting = ref(false)
 const submitted = ref(false)
 const error = ref('')
+
+/** Files attached to each question, keyed by question id. */
+const filesByQuestion = ref<Record<string, AskUserFile[]>>({})
+/** Question whose file picker is open right now; its option reads「选择文件…」. */
+const pickingFor = ref<string | null>(null)
+const fileError = ref('')
+
+/** Files already attached in a finished ask, read back from the tool result. */
+const completedFiles = computed<Record<string, AskUserFile[]>>(() => {
+  const raw = props.toolCall?.result
+  if (!raw?.trim()) return {}
+  try {
+    const parsed = JSON.parse(raw) as { files?: Record<string, AskUserFile[]> }
+    return parsed.files && typeof parsed.files === 'object' ? parsed.files : {}
+  } catch {
+    return {}
+  }
+})
+
+function filesFor(question: AskUserQuestion): AskUserFile[] {
+  if (isCompleted.value) return completedFiles.value[question.id] ?? []
+  return filesByQuestion.value[question.id] ?? []
+}
+
+/**
+ * The paperclip is the fallback entry. An `opens_upload` option already is one,
+ * and showing both would make the user guess which of the two does what.
+ */
+function needsPaperclip(question: AskUserQuestion): boolean {
+  return !!question.allowUpload && !question.options.some(option => option.opensUpload)
+}
 
 const bodyRef = ref<HTMLElement | null>(null)
 const markdownHtml = (text?: string) => (text ? parseMarkdown(text) : '')
@@ -354,7 +391,121 @@ function pick(question: AskUserQuestion, value: string) {
   if (next && questions.value.length === 1 && !question.multiSelect) void submit()
 }
 
-/** Boolean questions reuse the option rows without carrying descriptions. */
+/** One file the user picked, or a cancelled picker (empty list). */
+async function pickLocalFiles(): Promise<AskUserPick[]> {
+  const { open } = await import('@tauri-apps/plugin-dialog')
+  const selected = await open({ multiple: true })
+  if (!selected) return []
+  const paths = typeof selected === 'string' ? [selected] : selected
+  const picks: AskUserPick[] = []
+  for (const path of paths) {
+    const name = path.split(/[\\/]/).pop()?.trim() || 'file'
+    if (!isSupportedChatAttachmentFile({ name, size: 0, type: '' })) {
+      fileError.value = t('chat.askUserFileUnsupported', { name })
+      continue
+    }
+    const sizeBytes = await getLocalFileSize(path).catch(() => 0)
+    picks.push({ name, sizeBytes, path })
+  }
+  return picks
+}
+
+const webInput = ref<HTMLInputElement | null>(null)
+let resolveWebPick: ((files: File[]) => void) | null = null
+
+function pickWebFiles(): Promise<AskUserPick[]> {
+  const input = webInput.value
+  if (!input) return Promise.resolve([])
+  input.value = ''
+  return new Promise(resolve => {
+    resolveWebPick = files =>
+      resolve(files.map(file => ({ name: file.name, sizeBytes: file.size, file })))
+    // A cancelled dialog fires nothing at all; the window regaining focus is the
+    // only signal that it closed without a selection.
+    const onFocus = () => {
+      window.removeEventListener('focus', onFocus)
+      setTimeout(() => {
+        const done = resolveWebPick
+        if (!done) return
+        resolveWebPick = null
+        done([])
+      }, 300)
+    }
+    window.addEventListener('focus', onFocus)
+    input.click()
+  })
+}
+
+function onWebPickChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  const done = resolveWebPick
+  resolveWebPick = null
+  done?.(files)
+}
+
+function ensureConversationId(): string {
+  if (!chat.current) chat.newConversation()
+  const id = chat.current?.id?.trim()
+  if (!id) throw new Error(t('chat.cannotCreateConversation'))
+  return id
+}
+
+/**
+ * Open the picker for one question, then store what came back.
+ *
+ * Nothing is recorded until the files are in the store: cancelling the dialog
+ * must leave the card exactly as it was, and an option that says「上传材料」
+ * must never end up selected with no file behind it.
+ */
+async function pickFiles(question: AskUserQuestion, option?: AskUserOption) {
+  if (submitting.value || isCompleted.value || pickingFor.value) return
+  fileError.value = ''
+  pickingFor.value = question.id
+  try {
+    const picks = isTauriRuntime() ? await pickLocalFiles() : await pickWebFiles()
+    if (picks.length === 0) return
+    // Resolved here, not at setup: a card that never uploads should not need a
+    // platform session (nor a mounted store).
+    await usePlatformAuthStore().requireSession({
+      purpose: 'attachment',
+      onTransient: 'allow',
+      maxAgeMs: 60_000
+    })
+    const conversationId = ensureConversationId()
+    const stored = await storeAskUserFiles(conversationId, question.id, picks)
+    filesByQuestion.value = {
+      ...filesByQuestion.value,
+      [question.id]: [...(filesByQuestion.value[question.id] ?? []), ...stored]
+    }
+    if (option) setValue(question, optionValue(option))
+  } catch (cause) {
+    fileError.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    pickingFor.value = null
+  }
+}
+
+/** Choosing an option opens the picker when the option *is* the upload action. */
+function pickOption(question: AskUserQuestion, option: AskUserOption) {
+  if (option.opensUpload) {
+    void pickFiles(question, option)
+    return
+  }
+  pick(question, optionValue(option))
+}
+
+/** Drop one file; emptying the row clears the option that opened the picker. */
+function removeFile(question: AskUserQuestion, file: AskUserFile) {
+  if (submitting.value || isCompleted.value) return
+  const rest = (filesByQuestion.value[question.id] ?? []).filter(item => item !== file)
+  filesByQuestion.value = { ...filesByQuestion.value, [question.id]: rest }
+  const openedIt = question.options.some(
+    option => option.opensUpload && optionValue(option) === valueOf(question)
+  )
+  if (rest.length === 0 && openedIt) setValue(question, '')
+}
+
 /**
  * Boolean rows carry a fixed machine value and a localized label: what the user
  * sees follows the UI language, what lands in the transcript does not.
@@ -377,7 +528,7 @@ function answeredCount(): number {
   if (isCompleted.value) {
     return questions.value.filter(q => completedList(q).length > 0).length
   }
-  return questions.value.filter(q => valueOf(q).trim()).length
+  return questions.value.filter(q => valueOf(q).trim() || filesFor(q).length > 0).length
 }
 
 const progress = computed(() =>
@@ -439,7 +590,7 @@ function answerEntries(): string[] {
 
 /** Plain-text answer used when the ask is non-blocking (no waiter registered). */
 function composeMessage(): string {
-  return questions.value
+  const lines = questions.value
     .map(question => {
       const raw = valueOf(question).trim()
       if (!raw) return null
@@ -453,7 +604,12 @@ function composeMessage(): string {
       return `${question.title}：${parts.join('、')}`
     })
     .filter((line): line is string => line !== null)
-    .join('\n')
+  // No waiter means no file channel either — the message can only carry names.
+  const names = Object.values(filesByQuestion.value)
+    .flat()
+    .map(file => file.name)
+  if (names.length > 0) lines.push(`${t('chat.askUserAttached')}：${names.join('、')}`)
+  return lines.join('\n')
 }
 
 /** Inline markdown for the header note (bold / code / links, no block wrappers). */
@@ -467,7 +623,8 @@ function completedList(question: AskUserQuestion): AskUserAnswer[] {
 async function submit() {
   if (!canSubmit.value) return
   const entries = answerEntries()
-  if (entries.length === 0) return
+  const files = Object.values(filesByQuestion.value).flat()
+  if (entries.length === 0 && files.length === 0) return
   submitting.value = true
   error.value = ''
   try {
@@ -487,7 +644,7 @@ async function submit() {
     if (!props.toolCall) {
       throw new Error('ask_user: 缺少工具调用上下文')
     }
-    await submitAskUser(props.toolCall.id, entries)
+    await submitAskUser(props.toolCall.id, entries, files)
     submitted.value = true
     emit('submitted', entries)
   } catch (cause) {
@@ -628,13 +785,16 @@ async function submit() {
               :key="optionValue(option)"
               type="button"
               class="max-w-full whitespace-normal break-words rounded-md border px-2 py-0.5 text-[11.5px] leading-5 transition-colors disabled:cursor-default"
-              :class="isPicked(question, optionValue(option))
-                ? 'border-accent bg-accent/10 text-accent'
-                : 'border-foreground/20 text-foreground/80 hover:border-foreground/35 hover:bg-hover/50'"
-              :disabled="submitting || isCompleted"
+              :class="[
+                isPicked(question, optionValue(option))
+                  ? 'border-accent bg-accent/10 text-accent'
+                  : 'border-foreground/20 text-foreground/80 hover:border-foreground/35 hover:bg-hover/50',
+                option.opensUpload && pickingFor === question.id ? 'border-dashed' : ''
+              ]"
+              :disabled="submitting || isCompleted || (option.opensUpload && pickingFor === question.id)"
               :title="option.label"
-              @click="pick(question, optionValue(option))"
-            >{{ option.label }}</button>
+              @click="pickOption(question, option)"
+            >{{ option.opensUpload && pickingFor === question.id ? t('chat.askUserPicking') : option.label }}</button>
             <input
               v-if="question.kind === 'enum' && question.allowOther"
               type="text"
@@ -644,6 +804,17 @@ async function submit() {
               :disabled="submitting || isCompleted"
               @input="setOther(question, ($event.target as HTMLInputElement).value)"
             >
+            <!-- Fallback entry: this question has no option that opens the picker. -->
+            <button
+              v-if="needsPaperclip(question) && !isCompleted"
+              type="button"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-dashed border-foreground/30 text-muted transition-colors hover:border-foreground/50 hover:text-foreground disabled:cursor-default"
+              :disabled="submitting || pickingFor === question.id"
+              :title="t('chat.askUserAddFile')"
+              @click.stop="pickFiles(question)"
+            >
+              <Paperclip class="h-3 w-3" />
+            </button>
           </template>
 
           <template v-else-if="question.kind === 'date'">
@@ -713,8 +884,8 @@ async function submit() {
               type="button"
               class="flex w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-hover/50 disabled:cursor-default"
               :class="isPicked(question, optionValue(option)) ? 'bg-accent/10' : ''"
-              :disabled="submitting || isCompleted"
-              @click="pick(question, optionValue(option))"
+              :disabled="submitting || isCompleted || (option.opensUpload && pickingFor === question.id)"
+              @click="pickOption(question, option)"
             >
               <span
                 class="flex h-3.5 w-3.5 shrink-0 items-center justify-center border transition-colors"
@@ -733,8 +904,19 @@ async function submit() {
                 <span
                   class="line-clamp-2 block whitespace-normal break-words text-[12px] leading-[18px] text-foreground"
                   :title="option.label"
-                >{{ option.label }}</span>
+                >{{ option.opensUpload && pickingFor === question.id ? t('chat.askUserPicking') : option.label }}</span>
               </span>
+            </button>
+
+            <button
+              v-if="needsPaperclip(question) && !isCompleted"
+              type="button"
+              class="flex w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] leading-[18px] text-muted transition-colors hover:bg-hover/50 disabled:cursor-default"
+              :disabled="submitting || pickingFor === question.id"
+              @click.stop="pickFiles(question)"
+            >
+              <Paperclip class="h-3.5 w-3.5 shrink-0" />
+              {{ t('chat.askUserAddFile') }}
             </button>
 
             <!-- The compact row carries "other" inline; the stacked layout owes it a row. -->
@@ -768,6 +950,42 @@ async function submit() {
           </div>
         </div>
 
+        <!-- Files belong to this question, not to the card: the row sits inside
+             the question's own container and the next question's border-t closes
+             it off. The 2px rule repeats the `detail` idiom one level quieter so
+             "belongs to the row above" reads the same way in both places. -->
+        <div
+          v-if="filesFor(question).length > 0"
+          class="ask-att-row"
+        >
+          <span
+            v-for="file in filesFor(question)"
+            :key="file.ref_uri"
+            class="ask-att-chip"
+            :title="file.name"
+          >
+            <Paperclip class="h-2.5 w-2.5 shrink-0 text-muted" />
+            <span class="ask-att-name">{{ file.name }}</span>
+            <button
+              v-if="!isCompleted"
+              type="button"
+              class="ask-att-x"
+              :disabled="submitting"
+              :title="t('chat.askUserRemoveFile')"
+              @click.stop="removeFile(question, file)"
+            >
+              <X class="h-2.5 w-2.5" />
+            </button>
+          </span>
+          <button
+            v-if="!isCompleted"
+            type="button"
+            class="ask-att-add"
+            :disabled="submitting || pickingFor === question.id"
+            @click.stop="pickFiles(question)"
+          >{{ t('chat.askUserAddMore') }}</button>
+        </div>
+
         <!-- Sits under the whole row, so the control column never shifts. -->
         <div
           v-if="question.detail && isDetailOpen(question)"
@@ -776,6 +994,22 @@ async function submit() {
         />
       </div>
 
+    </div>
+
+    <!-- Web: one shared input, opened from JS so the option and the paperclip
+         both go through the same path. Desktop uses plugin-dialog instead. -->
+    <input
+      ref="webInput"
+      type="file"
+      multiple
+      class="hidden"
+      @change="onWebPickChange"
+    >
+    <div
+      v-if="fileError"
+      class="border-t border-border px-4 py-2 text-[11px] text-danger"
+    >
+      {{ fileError }}
     </div>
 
     <div

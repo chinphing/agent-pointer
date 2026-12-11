@@ -16,6 +16,11 @@ pub struct AskUserOption {
     /// omitted, so plain option lists need no extra field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// Picking this option opens the file picker instead of only recording the
+    /// choice: the option *is* the upload action ("上传材料"), so a separate
+    /// paperclip next to it would be two entries for one thing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opens_upload: bool,
 }
 
 impl AskUserOption {
@@ -82,9 +87,23 @@ pub struct AskUserQuestion {
     /// that cannot be made clear in one line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Allow attaching files to this question. The card shows a paperclip only
+    /// when no option already declares `opens_upload` — one entry per question.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_upload: bool,
 }
 
 impl AskUserQuestion {
+    /// Whether this question can take files at all.
+    pub fn accepts_files(&self) -> bool {
+        self.allow_upload || self.options.iter().any(|option| option.opens_upload)
+    }
+
+    /// True when the paperclip is the only way in (no option opens the picker).
+    pub fn needs_paperclip(&self) -> bool {
+        self.allow_upload && !self.options.iter().any(|option| option.opens_upload)
+    }
+
     /// Answers are optional unless the caller marks the question required:
     /// partial submits are the norm for a multi-item confirmation card.
     pub fn is_answered(&self, value: &str) -> bool {
@@ -103,6 +122,38 @@ impl AskUserQuestion {
                     .find(|option| option.label.eq_ignore_ascii_case(needle))
             })
     }
+}
+
+/// One file the user attached to a question. The bytes already live in the
+/// conversation's attachment store; this is only the reference the model gets.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AskUserFile {
+    /// Which question this file answers.
+    #[serde(default)]
+    pub question_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    /// `pointer-media://…` reference. This is the handle the model passes to
+    /// `media_understand`: these files never enter a chat message, so no
+    /// attachment manifest entry exists for them and an attachment id would
+    /// point at nothing.
+    #[serde(default)]
+    pub ref_uri: String,
+}
+
+/// What the card sends back: the selected answers plus any attached files.
+///
+/// Files ride alongside `selected` rather than inside it because the answer
+/// channel is `id=value` strings — a path containing `=` would be truncated by
+/// that split, and the model needs "which question" separate from "which file".
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AskUserSubmission {
+    #[serde(default)]
+    pub selected: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<AskUserFile>,
 }
 
 fn default_true() -> bool {
@@ -347,6 +398,7 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
             default: None,
             unit: None,
             detail: None,
+            allow_upload: false,
         });
     }
 
@@ -566,7 +618,12 @@ pub fn register_all(reg: &ToolRegistry) {
                                 "type": "object",
                                 "properties": {
                                     "label": { "type": "string", "description": "Text shown to the user." },
-                                    "value": { "type": "string", "description": "Machine value returned in the answer; defaults to label." }
+                                    "value": { "type": "string", "description": "Machine value returned in the answer; defaults to label." },
+                                    "opens_upload": {
+                                        "type": "boolean",
+                                        "default": false,
+                                        "description": "Picking this option opens the file picker: the option IS the upload action. Use it for「上传材料」so the card needs no separate paperclip."
+                                    }
                                 },
                                 "required": ["label"],
                                 "additionalProperties": false
@@ -584,7 +641,12 @@ pub fn register_all(reg: &ToolRegistry) {
                             ]
                         },
                         "unit": { "type": "string", "description": "Suffix for kind=number." },
-                        "detail": { "type": "string", "description": "Long-form Markdown behind a details toggle: one question's explanation running longer than ~200 characters, or a list of more than 5 items. Shorter goes to intro; one sentence goes to title." }
+                        "detail": { "type": "string", "description": "Long-form Markdown behind a details toggle: one question's explanation running longer than ~200 characters, or a list of more than 5 items. Shorter goes to intro; one sentence goes to title." },
+                        "allow_upload": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Let the user attach files to this question. Shown as a paperclip only when no option sets opens_upload."
+                        }
                     },
                     "required": ["title"],
                     "additionalProperties": false
@@ -960,5 +1022,49 @@ mod tests {
                 .is_none(),
             "no file key means nothing to rewrite"
         );
+    }
+
+    #[test]
+    fn upload_flags_parse_and_default_to_off() {
+        let args = parse_args(json!({
+            "questions": [{
+                "id": "Q1", "title": "差旅费 · 缺高铁票", "kind": "enum",
+                "options": [
+                    { "label": "上传材料", "value": "upload", "opens_upload": true },
+                    { "label": "已知晓", "value": "ack" }
+                ]
+            }]
+        }))
+        .unwrap();
+        let question = &args.questions[0];
+        assert!(question.options[0].opens_upload, "选项自己就是上传入口");
+        assert!(!question.options[1].opens_upload, "普通选项不带上传");
+        assert!(question.accepts_files());
+        assert!(
+            !question.needs_paperclip(),
+            "已经有 opens_upload 选项，再画回形针就是两个入口做同一件事"
+        );
+    }
+
+    #[test]
+    fn paperclip_is_only_for_questions_without_an_upload_option() {
+        let args = parse_args(json!({
+            "questions": [{
+                "id": "Q1", "title": "发票 · 抬头与公司不符", "kind": "enum",
+                "options": [{ "label": "已重开" }, { "label": "已知晓" }],
+                "allow_upload": true
+            }]
+        }))
+        .unwrap();
+        assert!(args.questions[0].needs_paperclip());
+
+        let plain = parse_args(json!({
+            "questions": [{
+                "id": "Q1", "title": "t", "kind": "enum",
+                "options": [{ "label": "a" }, { "label": "b" }]
+            }]
+        }))
+        .unwrap();
+        assert!(!plain.questions[0].accepts_files(), "没声明就收不了文件");
     }
 }

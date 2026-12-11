@@ -817,6 +817,64 @@
   margin-bottom: 0;
 }
 
+/* Files attached to one question. The row lives inside that question's own
+   container, indented to the option column, with a quiet left rule so it reads
+   as "belongs to the row above" — same idiom as `detail`, one level softer. */
+.ask-att-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 0 10px;
+  padding-left: 8px;
+  border-left: 2px solid hsl(var(--foreground) / 0.14);
+}
+.ask-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  border: 1px solid hsl(var(--border));
+  border-radius: 6px;
+  padding: 2px 6px 2px 7px;
+  font-size: 11.5px;
+  line-height: 20px;
+}
+.ask-att-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ask-att-x {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  color: hsl(var(--muted-foreground));
+}
+.ask-att-x:hover {
+  color: hsl(var(--foreground));
+}
+.ask-att-add {
+  flex-shrink: 0;
+  border: 1px dashed hsl(var(--foreground) / 0.3);
+  border-radius: 6px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  line-height: 20px;
+  color: hsl(var(--muted-foreground));
+}
+.ask-att-add:hover {
+  border-color: hsl(var(--foreground) / 0.5);
+  color: hsl(var(--foreground));
+}
+.ask-att-add:disabled,
+.ask-att-x:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
 /* Markdown prose — heading scale, list rhythm, LLM bold-as-title.
    Keep sizes in `em` so compact hosts (`text-[12px]` tool rows) stay nested. */
 .md-body {

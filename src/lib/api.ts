@@ -285,7 +285,11 @@ export interface RuntimeApi {
   resizeConsoleSession(sessionId: string, cols: number, rows: number): Promise<void>
   closeConsoleSession(sessionId: string): Promise<boolean>
   approveToolCall(conversationId: string, toolCallId: string, approved: boolean): Promise<void>
-  submitAskUser(toolCallId: string, selected: string[]): Promise<void>
+  submitAskUser(
+    toolCallId: string,
+    selected: string[],
+    files?: import('./askUser').AskUserFile[]
+  ): Promise<void>
   submitTerminalInput(requestId: string, text: string): Promise<void>
   dismissTerminalInput(requestId: string): Promise<void>
   getSettings(): Promise<EffectiveSettingsView>

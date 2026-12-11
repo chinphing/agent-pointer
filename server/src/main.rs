@@ -5387,6 +5387,8 @@ async fn approve_tool_call(
 #[derive(Deserialize)]
 struct AskUserPayload {
     selected: Vec<String>,
+    #[serde(default)]
+    files: Vec<pointer_core::tools::ask_user::AskUserFile>,
 }
 
 async fn submit_ask_user(
@@ -5395,7 +5397,11 @@ async fn submit_ask_user(
     Json(payload): Json<AskUserPayload>,
 ) -> Result<StatusCode, ApiError> {
     require_platform_access(&state)?;
-    if state.core.submit_ask_user(&tool_call_id, payload.selected) {
+    let submission = pointer_core::tools::ask_user::AskUserSubmission {
+        selected: payload.selected,
+        files: payload.files,
+    };
+    if state.core.submit_ask_user(&tool_call_id, submission) {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError(anyhow::anyhow!("未找到待选择的 ask_user 请求")))

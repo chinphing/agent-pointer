@@ -12,17 +12,31 @@ import { parseAskUserArgs, parseAskUserAnswers } from '../../lib/askUser'
 import AskUserQuestions from './AskUserQuestions.vue'
 
 const hoisted = vi.hoisted(() => ({
-  submit: vi.fn(async (_id: string, _entries: string[]) => {}),
+  submit: vi.fn(async (_id: string, _entries: string[], _files?: unknown[]) => {}),
   sendUserMessage: vi.fn(async (_text: string) => {})
 }))
 
 vi.mock('../../lib/api', () => ({
-  submitAskUser: (id: string, entries: string[]) => hoisted.submit(id, entries)
+  submitAskUser: (id: string, entries: string[], files?: unknown[]) =>
+    hoisted.submit(id, entries, files),
+  saveChatAttachment: async () => 'data:attachments/conv-1/att-1.pdf'
 }))
 
 vi.mock('../../stores/chat', () => ({
-  useChatStore: () => ({ sendUserMessage: hoisted.sendUserMessage })
+  useChatStore: () => ({
+    sendUserMessage: hoisted.sendUserMessage,
+    current: { id: 'conv-1' },
+    newConversation: () => {}
+  })
 }))
+
+// Uploads need a platform session and a runtime; the card only cares that both
+// answer, so the browser path is used and the desktop bits stay out of the way.
+vi.mock('../../stores/platformAuth', () => ({
+  usePlatformAuthStore: () => ({ requireSession: async () => {} })
+}))
+vi.mock('../../lib/runtime', () => ({ isTauriRuntime: () => false }))
+vi.mock('../../lib/tauri', () => ({ getLocalFileSize: async () => 0 }))
 
 const QUESTIONS = {
   timeout_secs: 0,
@@ -955,5 +969,178 @@ describe('ask_user intro collapse', () => {
 
     expect(host.querySelector('.ask-intro-lead')).toBeNull()
     expect(host.querySelector('.ask-intro-fold')?.textContent).toContain('后面一段')
+  })
+})
+
+/**
+ * Attachments belong to one question, not to the card. Two entries exist:
+ * an option that opens the picker (`opens_upload`), and a paperclip for
+ * questions with no such option. Never both — one question, one entry.
+ */
+describe('ask_user attachments', () => {
+  const UPLOAD = {
+    questions: [
+      {
+        id: 'Q1',
+        title: '差旅费 · 缺高铁票',
+        kind: 'enum',
+        options: [
+          { label: '上传材料', value: 'upload', opens_upload: true },
+          { label: '已知晓', value: 'ack' }
+        ]
+      },
+      {
+        id: 'Q2',
+        title: '会议费 · 缺会议通知',
+        kind: 'enum',
+        options: [
+          { label: '上传材料', value: 'upload', opens_upload: true },
+          { label: '已知晓', value: 'ack' }
+        ]
+      }
+    ]
+  }
+
+  function paperclipCount(host: HTMLElement): number {
+    const byTitle = host.querySelectorAll('button[title="添加文件"]').length
+    const byText = Array.from(host.querySelectorAll('button')).filter(
+      node => node.textContent?.trim() === '添加文件'
+    ).length
+    return byTitle + byText
+  }
+
+  /** Resolve the (mocked) browser picker with one file. */
+  async function pickFile(host: HTMLElement, name: string) {
+    const input = host.querySelector('input[type="file"]') as HTMLInputElement
+    Object.defineProperty(input, 'files', {
+      value: [new File(['x'], name, { type: 'application/pdf' })],
+      configurable: true
+    })
+    input.dispatchEvent(new Event('change'))
+    for (let i = 0; i < 8; i += 1) await nextTick()
+  }
+
+  it('opens the picker from the option, then submits the file with that question', async () => {
+    const host = mount(toolCall({ arguments: JSON.stringify(UPLOAD) }))
+    await flush()
+
+    buttonByText(host, '上传材料').click()
+    await flush()
+    await pickFile(host, '车票-0513.pdf')
+
+    expect(host.textContent).toContain('车票-0513.pdf')
+    expect(host.querySelector('.ask-att-row')).not.toBeNull()
+
+    buttonByText(host, '提交').click()
+    await flush()
+
+    expect(hoisted.submit).toHaveBeenCalledTimes(1)
+    const [, entries, files] = hoisted.submit.mock.calls[0]!
+    expect(entries).toEqual(['Q1=upload'])
+    expect(files).toEqual([
+      {
+        question_id: 'Q1',
+        name: '车票-0513.pdf',
+        size_bytes: 1,
+        ref_uri: 'pointer-media://data:attachments/conv-1/att-1.pdf'
+      }
+    ])
+  })
+
+  it('keeps the option unselected while the picker is open', async () => {
+    const host = mount(toolCall({ arguments: JSON.stringify(UPLOAD) }))
+    await flush()
+
+    buttonByText(host, '上传材料').click()
+    await flush()
+
+    // The waiting state replaces the label, so a second click is not invited.
+    expect(host.textContent).toContain('选择文件…')
+    const submit = buttonByText(host, '提交')
+    expect(submit.disabled).toBe(true)
+  })
+
+  it('clears the option again when the last file is removed', async () => {
+    const host = mount(toolCall({ arguments: JSON.stringify(UPLOAD) }))
+    await flush()
+
+    buttonByText(host, '上传材料').click()
+    await flush()
+    await pickFile(host, '车票-0513.pdf')
+
+    const remove = host.querySelector('button[title="移除"]') as HTMLButtonElement
+    remove.click()
+    await flush()
+
+    expect(host.textContent).not.toContain('车票-0513.pdf')
+    expect(buttonByText(host, '提交').disabled).toBe(true)
+  })
+
+  it('shows a paperclip only where no option opens the picker', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          questions: [
+            {
+              id: 'Q1',
+              title: '差旅费',
+              kind: 'enum',
+              options: [
+                { label: '上传材料', value: 'upload', opens_upload: true },
+                { label: '已知晓', value: 'ack' }
+              ]
+            },
+            {
+              id: 'Q2',
+              title: '发票 · 抬头与公司不符',
+              kind: 'enum',
+              allow_upload: true,
+              options: [
+                { label: '已重开', value: 'reissued' },
+                { label: '已知晓', value: 'ack' }
+              ]
+            },
+            {
+              id: 'Q3',
+              title: '会议费',
+              kind: 'enum',
+              options: [
+                { label: '已重开', value: 'reissued' },
+                { label: '已知晓', value: 'ack' }
+              ]
+            }
+          ]
+        })
+      })
+    )
+    await flush()
+
+    expect(paperclipCount(host)).toBe(1)
+  })
+
+  it('renders stored files read-only once the ask is answered', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify(UPLOAD),
+        result: JSON.stringify({
+          answers: { Q1: { label: '上传材料', value: 'upload' } },
+          files: {
+            Q1: [
+              {
+                name: '车票-0513.pdf',
+                size_bytes: 980,
+                ref: 'pointer-media://data:attachments/conv-1/att-1.pdf'
+              }
+            ]
+          },
+          unanswered: ['Q2']
+        })
+      })
+    )
+    await flush()
+
+    expect(host.textContent).toContain('车票-0513.pdf')
+    expect(host.querySelector('button[title="移除"]')).toBeNull()
+    expect(host.querySelector('button[title="添加文件"]')).toBeNull()
   })
 })

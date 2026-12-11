@@ -2,6 +2,11 @@ export interface AskUserOption {
   label: string
   /** Machine value returned with the answer; defaults to `label`. */
   value?: string
+  /**
+   * Picking this option opens the file picker: the option *is* the upload
+   * action ("上传材料"), so the card draws no separate paperclip next to it.
+   */
+  opensUpload?: boolean
 }
 
 /** Control the card draws for one question. */
@@ -26,6 +31,21 @@ export interface AskUserQuestion {
   unit?: string
   /** Markdown kept behind a 详情 toggle; only when the title cannot carry it. */
   detail?: string
+  /** Allow attaching files. The paperclip shows only when no option opens the picker. */
+  allowUpload?: boolean
+}
+
+/** One file attached to a question, already stored in the conversation. */
+export interface AskUserFile {
+  question_id: string
+  name: string
+  size_bytes: number
+  /**
+   * `pointer-media://…` reference — the handle the model passes to
+   * `media_understand`. These files never become a chat message, so there is no
+   * attachment manifest entry and an attachment id would resolve to nothing.
+   */
+  ref_uri: string
 }
 
 export interface AskUserArgs {
@@ -191,12 +211,13 @@ function optionsFromUnknown(raw: unknown): AskUserOption[] {
   const list = coerceOptions(raw)
   if (!list) return []
   return list
-    .filter((item): item is { label: string; value?: string } =>
+    .filter((item): item is { label: string; value?: string; opens_upload?: boolean } =>
       !!item && typeof item === 'object' && typeof (item as { label?: unknown }).label === 'string'
     )
     .map(item => ({
       label: item.label.trim(),
-      value: optionalText(item.value)
+      value: optionalText(item.value),
+      ...(item.opens_upload === true ? { opensUpload: true } : {})
     }))
     .filter(item => item.label)
 }
@@ -221,7 +242,8 @@ function questionsFromUnknown(raw: unknown): AskUserQuestion[] {
       allowOther: kind === 'enum' && row.allow_other !== false,
       default: defaultFromUnknown(row.default),
       unit: optionalText(row.unit),
-      detail: optionalText(row.detail)
+      detail: optionalText(row.detail),
+      allowUpload: row.allow_upload === true
     })
   })
   return out

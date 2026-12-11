@@ -77,7 +77,7 @@ async function resetOverride() {
           <h2 class="text-base font-semibold text-foreground truncate">{{ t('skills.configureForAgent', { name: agentName }) }}</h2>
           <p class="text-[11px] text-muted">
             {{ t('skills.enabledCount', { enabled: enabledCount, total: availableSkills.length }) }}
-            <span v-if="!skillsStore.hasAgentOverride(agent.id)">{{ t('skills.inheritGlobal') }}</span>
+            <span v-if="!skillsStore.hasAgentState(agent.id)">{{ t('skills.inheritGlobal') }}</span>
           </p>
           <p v-if="missingIds.length" class="text-[11px] text-amber-600">
             {{ t('skills.missingCount', { count: missingIds.length }) }}
@@ -87,7 +87,7 @@ async function resetOverride() {
         <button
           type="button"
           class="h-8 px-3 rounded-lg border border-border bg-card hover:bg-hover text-xs text-foreground flex items-center gap-1.5 transition-colors disabled:opacity-50"
-          :disabled="!skillsStore.hasAgentOverride(agent.id) || Boolean(savingId)"
+          :disabled="!skillsStore.hasAgentState(agent.id) || Boolean(savingId)"
           @click="resetOverride"
         >
           <RotateCcw class="w-3.5 h-3.5" />

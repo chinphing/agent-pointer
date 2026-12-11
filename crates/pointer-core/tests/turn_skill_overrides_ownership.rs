@@ -12,10 +12,10 @@
 //! 单独一个测试二进制：`POINTER_DEPLOYMENT_MODE` / `POINTER_APP_DATA_DIR` /
 //! `POINTER_HOME` 必须在 `OnceLock` 首次初始化前设置，且同一进程内 env 是全局的。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use pointer_core::chat_service::{resolve_turn_agent_skill_overrides, AppState};
-use pointer_core::models::UserSettings;
+use pointer_core::chat_service::{resolve_turn_agent_skill_state, AppState};
+use pointer_core::models::{SkillToggle, UserSettings};
 
 #[test]
 fn turn_overrides_come_from_conversation_owner_without_thread_identity() {
@@ -44,38 +44,46 @@ fn turn_overrides_come_from_conversation_owner_without_thread_identity() {
     // alice 配了 12 个技能。
     let ids: Vec<String> = (0..12).map(|i| format!("skill-{i}")).collect();
     let mut alice = UserSettings::default();
-    alice
-        .agent_skill_overrides
-        .insert("general".to_string(), ids.clone());
+    alice.agent_skill_state.insert(
+        "general".to_string(),
+        ids.iter()
+            .map(|id| (id.clone(), SkillToggle::On))
+            .collect(),
+    );
     pointer_core::storage::save_user_settings_for("alice", &alice).expect("save alice");
 
-    // 交互聊天请求不带 overrides → 必须读到 alice 的 12 个，而不是空表。
-    let resolved = resolve_turn_agent_skill_overrides(&state, "alice", &HashMap::new());
-    assert_eq!(
-        resolved.get("general"),
-        Some(&ids),
-        "无回合身份时未按会话行 uid 读到用户的 agentSkillOverrides"
+    // 交互聊天请求不带开关表 → 必须读到 alice 的 12 个，而不是空表。
+    let resolved = resolve_turn_agent_skill_state(&state, "alice", &HashMap::new());
+    let alice_toggles = resolved.get("general").cloned().unwrap_or_default();
+    assert_eq!(alice_toggles.len(), 12, "应读到 alice 的 12 个技能开关");
+    assert!(
+        ids.iter()
+            .all(|id| alice_toggles.get(id) == Some(&SkillToggle::On)),
+        "无回合身份时未按会话行 uid 读到用户的 agentSkillState：{alice_toggles:?}"
     );
 
     // bob 没配过 → 不得串到 alice。
-    let resolved_bob = resolve_turn_agent_skill_overrides(&state, "bob", &HashMap::new());
+    let resolved_bob = resolve_turn_agent_skill_state(&state, "bob", &HashMap::new());
     assert!(
         resolved_bob.get("general").is_none(),
         "不同用户之间串号：bob 读到了 {:?}",
         resolved_bob.get("general")
     );
 
-    // 请求显式带 overrides（接口 / 测试注入）→ 以请求为准。
+    // 请求显式带开关表（接口 / 测试注入）→ 以请求为准。
     let mut request = HashMap::new();
-    request.insert("general".to_string(), vec!["only-one".to_string()]);
-    let resolved_req = resolve_turn_agent_skill_overrides(&state, "alice", &request);
+    request.insert(
+        "general".to_string(),
+        BTreeMap::from([("only-one".to_string(), SkillToggle::On)]),
+    );
+    let resolved_req = resolve_turn_agent_skill_state(&state, "alice", &request);
     assert_eq!(
-        resolved_req.get("general"),
-        Some(&vec!["only-one".to_string()]),
-        "请求显式带 overrides 时应以请求为准"
+        resolved_req.get("general").and_then(|t| t.get("only-one")),
+        Some(&SkillToggle::On),
+        "请求显式带开关表时应以请求为准"
     );
 
-    // 端到端：同一份 overrides 进 build_plan，12 个必须全部出现在注入列表里。
+    // 端到端：同一份开关表进 build_plan，12 个必须全部出现在注入列表里。
     let skills = state.skills_for("alice");
     let agents = state.agents_for("alice");
     let tools = pointer_core::tools::ToolRegistry::new();
@@ -91,8 +99,15 @@ fn turn_overrides_come_from_conversation_owner_without_thread_identity() {
     );
     let mut expected = ids.clone();
     expected.sort();
-    assert_eq!(
-        plan.resolved_skill_ids, expected,
-        "配置 12 个技能，build_plan 必须解析出 12 个"
+    // 开关只加不减：12 个配置的技能必须在注入列表里，general 自带的默认技能也保留。
+    assert!(
+        expected.iter().all(|id| plan.resolved_skill_ids.contains(id)),
+        "配置 12 个技能，build_plan 必须解析出这 12 个：{:?}",
+        plan.resolved_skill_ids
+    );
+    assert!(
+        plan.resolved_skill_ids.iter().any(|id| id == "skill-manager"),
+        "默认技能不应被开关表挤掉：{:?}",
+        plan.resolved_skill_ids
     );
 }

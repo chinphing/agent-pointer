@@ -6,7 +6,6 @@ use crate::observability::{capture_truncate, CAPTURE_MAX_BYTES};
 use crate::provider::OpenAIProvider;
 use anyhow::Result;
 use std::backtrace::Backtrace;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -69,7 +68,7 @@ pub async fn run_chat(
     state: Arc<AppState>,
     conversation_id: String,
     mut history: Vec<ChatMessage>,
-    agent_skill_overrides: HashMap<String, Vec<String>>,
+    agent_skill_state: crate::models::AgentSkillState,
     lead_agent_id_override: Option<String>,
     performance_mode_override: Option<String>,
     tool_rounds_used_single_start: u32,
@@ -92,10 +91,10 @@ pub async fn run_chat(
     // Filled with the lead's resolved skill ids after build_plan (for inherit/import).
     let mut enabled_skill_ids: Vec<String> = Vec::new();
     log::info!(
-        "run_chat start conversation_id={} incoming_history_messages={} agent_skill_overrides={} lead_agent_id_override={:?} tool_rounds_used_single_start={} trigger_source={:?} im_auto_deliver={}",
+        "run_chat start conversation_id={} incoming_history_messages={} agent_skill_state={} lead_agent_id_override={:?} tool_rounds_used_single_start={} trigger_source={:?} im_auto_deliver={}",
         conversation_id,
         history.len(),
-        agent_skill_overrides.len(),
+        agent_skill_state.len(),
         lead_agent_id_override,
         tool_rounds_used_single_start,
         trigger_source,
@@ -167,7 +166,7 @@ pub async fn run_chat(
     let run_req = super::context::ChatRunRequest {
         lead_agent_id_override: lead_agent_id_override.clone(),
         performance_mode_override: performance_mode_override.clone(),
-        agent_skill_overrides: agent_skill_overrides.clone(),
+        agent_skill_state: agent_skill_state.clone(),
         tool_rounds_used_single_start,
         workspace_root: workspace_root.clone(),
         workspace_inherit_disabled,

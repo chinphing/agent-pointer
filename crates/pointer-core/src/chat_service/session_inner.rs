@@ -3,7 +3,9 @@
 use crate::agents::{delegatable_sub_agents_system_block, AgentOrchestrator};
 use crate::dispatcher::TriggerSource;
 use crate::llm_token_stats::ChatLlmTokenSession;
-use crate::models::{effective_reasoning_in_messages, ChatMessage, ModelSettings, StreamEvent};
+use crate::models::{
+    effective_reasoning_in_messages, AgentSkillState, ChatMessage, ModelSettings, StreamEvent,
+};
 use crate::provider::OpenAIProvider;
 use anyhow::{anyhow, Result};
 
@@ -11,26 +13,25 @@ use super::app_state::AppState;
 use super::emit::emit;
 use super::session_budget::SessionToolBudget;
 use super::session_model::prepare_session_llm_settings;
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
-/// 回合级技能启用解析：身份已由会话行确定，不再回落到进程级身份或默认值。
+/// 回合级技能开关解析：身份已由会话行确定，不再回落到进程级身份或默认值。
 ///
-/// 请求显式带 overrides 时优先（测试 / 接口注入），否则按该用户读设置。
-/// 这是 `agentSkillOverrides` 的**唯一读取点**：入口层（`run_chat`）在拿到会话行
+/// 请求显式带开关表时优先（测试 / 接口注入），否则按该用户读设置。
+/// 这是 `agentSkillState` 的**唯一读取点**：入口层（`run_chat`）在拿到会话行
 /// `session_user_id` 之前读，只会得到空表并静默落到 agent 的 `defaultSkillIds`。
-pub fn resolve_turn_agent_skill_overrides(
+pub fn resolve_turn_agent_skill_state(
     state: &AppState,
     session_user_id: &str,
-    request_overrides: &HashMap<String, Vec<String>>,
-) -> HashMap<String, Vec<String>> {
-    if !request_overrides.is_empty() {
-        return request_overrides.clone();
+    request_state: &AgentSkillState,
+) -> AgentSkillState {
+    if !request_state.is_empty() {
+        return request_state.clone();
     }
     state
         .load_user_settings_for(Some(session_user_id))
-        .agent_skill_overrides
+        .agent_skill_state
 }
 
 fn settings_have_llm_key(settings: &ModelSettings) -> bool {
@@ -525,8 +526,8 @@ async fn run_chat_turn(
     crate::storage::apply_user_runtime_overlay_to_model_settings(&mut settings, &session_user_id);
     // 技能启用的唯一解析入口。身份已由会话行确定，请求未显式带 overrides
     // （交互聊天、IM、cron 都是空）时按该用户读设置；测试可直接注入。
-    let agent_skill_overrides =
-        resolve_turn_agent_skill_overrides(&state, &session_user_id, &req.agent_skill_overrides);
+    let agent_skill_state =
+        resolve_turn_agent_skill_state(&state, &session_user_id, &req.agent_skill_state);
     if !effective_workspace.trim().is_empty() {
         settings.workspace_root = shown_workspace_real.trim().to_string();
     }
@@ -595,7 +596,7 @@ async fn run_chat_turn(
         turn_env.as_ref(),
         &state.tools,
         &[],
-        &agent_skill_overrides,
+        &agent_skill_state,
         lead_worker_id.as_deref(),
         crate::models::ComputerDelegation::from_settings(&settings.computer_delegation),
     );
@@ -708,7 +709,7 @@ async fn run_chat_turn(
         },
         history: ctx.history,
         enabled_skill_ids: ctx.enabled_skill_ids,
-        agent_skill_overrides: &agent_skill_overrides,
+        agent_skill_state: &agent_skill_state,
         agent_plan: &agent_plan,
         provider: &provider,
         settings: &settings,

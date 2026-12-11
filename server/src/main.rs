@@ -3920,7 +3920,7 @@ fn send_chat_trigger_request(
         trigger_meta: TriggerMeta::empty(),
         lane: None,
         messages: payload.messages,
-        agent_skill_overrides: payload.agent_skill_overrides,
+        agent_skill_state: payload.agent_skill_state,
         lead_agent_id: payload.lead_agent_id,
         performance_mode: payload.performance_mode,
         tool_rounds_used_single_start: payload.tool_rounds_used,
@@ -4607,7 +4607,7 @@ async fn webhook_ingress(
         lane: None,
         messages,
         // Empty → run_chat loads agentSkillOverrides from user_settings.
-        agent_skill_overrides: HashMap::new(),
+        agent_skill_state: HashMap::new(),
         lead_agent_id: body.lead_agent_id,
         performance_mode: None,
         tool_rounds_used_single_start: 0,

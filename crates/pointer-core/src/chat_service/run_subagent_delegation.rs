@@ -1,6 +1,5 @@
 //! Lead-agent `run_subagent` tool: validate target, spawn sub loop, emit trace steps.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -175,7 +174,7 @@ pub(crate) struct OwnedSubagentExecutionInput<'a> {
     pub source: OwnedSubagentSource,
     /// Lead-enabled skill ids (used by registered explore; ignored for self-fork snapshot).
     pub enabled_skill_ids: Vec<String>,
-    pub agent_skill_overrides: std::collections::HashMap<String, Vec<String>>,
+    pub agent_skill_state: crate::models::AgentSkillState,
     pub child_spawn_depth: u32,
     pub max_spawn_depth: u32,
     /// Owner chain of the agent that issued this spawn (empty = lead).
@@ -515,7 +514,7 @@ pub(super) async fn execute_owned_subagent(
         task,
         source,
         enabled_skill_ids,
-        agent_skill_overrides,
+        agent_skill_state,
         child_spawn_depth,
         max_spawn_depth,
         issuer_chain,
@@ -542,7 +541,7 @@ pub(super) async fn execute_owned_subagent(
         OwnedSubagentSource::Registered(def) => (
             super::sub_agent_prompt::SubAgentDefinitionSource::Registered(&task),
             enabled_skill_ids.as_slice(),
-            &agent_skill_overrides,
+            &agent_skill_state,
             def,
         ),
     };
@@ -607,7 +606,7 @@ pub(super) async fn execute_owned_subagent(
         message_id: &message_id,
         agent_trace: &mut child_trace,
         enabled_skill_ids: skill_ids,
-        agent_skill_overrides: overrides,
+        agent_skill_state: overrides,
         task: &task,
         definition_source,
         performance_mode: performance_mode.as_deref(),
@@ -775,7 +774,7 @@ pub(crate) struct BackgroundOwnedSpawn {
     pub task: AgentTask,
     pub source: OwnedSubagentSource,
     pub enabled_skill_ids: Vec<String>,
-    pub agent_skill_overrides: HashMap<String, Vec<String>>,
+    pub agent_skill_state: crate::models::AgentSkillState,
     pub child_spawn_depth: u32,
     pub max_spawn_depth: u32,
     pub host_trace_id: Option<String>,
@@ -1158,7 +1157,7 @@ async fn run_background_owned_subagent(job_id: String, mut spawn: BackgroundOwne
         task: spawn.task.clone(),
         source: spawn.source.clone(),
         enabled_skill_ids: spawn.enabled_skill_ids.clone(),
-        agent_skill_overrides: spawn.agent_skill_overrides.clone(),
+        agent_skill_state: spawn.agent_skill_state.clone(),
         child_spawn_depth: spawn.child_spawn_depth,
         max_spawn_depth: spawn.max_spawn_depth,
         issuer_chain: spawn.issuer_chain.clone(),
@@ -1886,7 +1885,7 @@ pub(super) async fn run_subagent_delegation(
                             task,
                             source: OwnedSubagentSource::Registered(def),
                             enabled_skill_ids: enabled_skill_ids.to_vec(),
-                            agent_skill_overrides: ctx.agent_skill_overrides.clone(),
+                            agent_skill_state: ctx.agent_skill_state.clone(),
                             child_spawn_depth,
                             max_spawn_depth,
                             host_trace_id: None,
@@ -2108,7 +2107,7 @@ pub(super) async fn run_subagent_delegation(
                         message_id,
                         agent_trace: &mut child_trace,
                         enabled_skill_ids,
-                        agent_skill_overrides: ctx.agent_skill_overrides,
+                        agent_skill_state: ctx.agent_skill_state,
                         task: &task,
                         definition_source,
                         performance_mode: performance_mode.as_deref(),
@@ -3055,7 +3054,7 @@ mod trace_tests {
             },
             source: OwnedSubagentSource::SelfFork(snapshot),
             enabled_skill_ids: vec![],
-            agent_skill_overrides: HashMap::new(),
+            agent_skill_state: HashMap::new(),
             child_spawn_depth: 1,
             max_spawn_depth: 2,
             issuer_chain: Vec::new(),
@@ -3152,7 +3151,7 @@ mod trace_tests {
                     },
                 ),
                 enabled_skill_ids: vec![],
-                agent_skill_overrides: HashMap::new(),
+                agent_skill_state: HashMap::new(),
                 child_spawn_depth: 1,
                 max_spawn_depth: 2,
                 issuer_chain: Vec::new(),

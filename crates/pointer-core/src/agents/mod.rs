@@ -1,4 +1,4 @@
-use crate::models::ComputerDelegation;
+use crate::models::{AgentSkillState, ComputerDelegation, SkillToggle};
 use crate::skills::SkillRegistry;
 use crate::tools::ToolRegistry;
 use anyhow::{anyhow, Result};
@@ -376,7 +376,7 @@ pub enum SkillsPolicy {
     /// Agent only uses its `default_skill_ids` — user/conv cannot add.
     #[serde(rename = "defaultsOnly")]
     DefaultsOnly,
-    /// Agent lets user configure skills (via `agentSkillOverrides`); falls back to defaults.
+    /// Agent lets user configure skills (via `agentSkillState`); falls back to defaults.
     #[serde(rename = "userConfigurable")]
     UserConfigurable,
     /// Sub-agent inherits its parent's resolved skill list.
@@ -769,7 +769,7 @@ impl AgentOrchestrator {
         env: &dyn crate::env::Environment,
         tools: &ToolRegistry,
         enabled_skill_ids: &[String],
-        agent_skill_overrides: &HashMap<String, Vec<String>>,
+        agent_skill_state: &AgentSkillState,
         lead_worker_id: Option<&str>,
         computer_delegation: ComputerDelegation,
     ) -> AgentPlan {
@@ -802,7 +802,7 @@ impl AgentOrchestrator {
         let session_skill_ids = resolve_skill_ids(
             &agent,
             enabled_skill_ids,
-            agent_skill_overrides,
+            agent_skill_state,
             &default_enabled_ids,
         );
         let (skill_prompts, session_tools, _missing_skills) =
@@ -1253,50 +1253,40 @@ pub fn sub_agent_inherits_session_skills(agent_id: &str) -> bool {
 pub fn sub_agent_skill_ids(
     agent: &AgentDef,
     parent_skill_ids: &[String],
-    lead_agent_skill_overrides: &HashMap<String, Vec<String>>,
+    agent_skill_state: &AgentSkillState,
     default_enabled_ids: &[String],
 ) -> Vec<String> {
     resolve_skill_ids(
         agent,
         parent_skill_ids,
-        lead_agent_skill_overrides,
+        agent_skill_state,
         default_enabled_ids,
     )
 }
 
 /// Resolve effective skill ids.
 ///
-/// `override[agent] ?? defaultSkillIds`，再并入企业 `activation = default_on` 的技能
-/// （该 agent 在 `_orgOptOut:<agentId>` 里显式关掉的除外）。没有第三种来源，也没有
-/// 隐式兜底：读不到 override 就落到 `defaultSkillIds`，缺的技能由注册表加载侧负责报告。
+/// 唯一规则：先按 policy 取 base，再应用用户开关（`off` 减、`on` 加）。
+/// - `Disabled` → 空（不可配置）
+/// - `DefaultsOnly` / `UserConfigurable` → `defaultSkillIds` + 企业 `activation = default_on`
+/// - `InheritsFromParent` → 父已解析的列表（原样；父为空则子也为空）
 ///
-/// `parent_skill_ids` 只用于 [`SkillsPolicy::InheritsFromParent`]（lead 已解析的列表），
-/// 且**原样继承**：父为空（员工全关 / 父禁用）时子 agent 也为空，不回落自己的默认值。
+/// 没有第三种来源，也没有隐式兜底：缺的技能由注册表加载侧负责报告。
 /// Legacy global `enabledSkillIds` 不是解析来源。
 /// `accessPolicy.allowSkills` / `denySkills` 是遗留字段，运行时不生效。
 pub(crate) fn resolve_skill_ids(
     agent: &AgentDef,
     parent_skill_ids: &[String],
-    agent_skill_overrides: &HashMap<String, Vec<String>>,
+    agent_skill_state: &AgentSkillState,
     default_enabled_ids: &[String],
 ) -> Vec<String> {
-    let opt_out_key = org_opt_out_key(&agent.id);
-    let opt_out: std::collections::HashSet<&str> = agent_skill_overrides
-        .get(&opt_out_key)
-        .map(|ids| ids.iter().map(|id| id.as_str()).collect())
-        .unwrap_or_default();
-
     let mut ids = match agent.skills_policy {
         SkillsPolicy::Disabled => return Vec::new(),
-        SkillsPolicy::DefaultsOnly => agent.default_skill_ids.clone(),
-        SkillsPolicy::UserConfigurable => {
-            let mut ids = agent_skill_overrides
-                .get(&agent.id)
-                .cloned()
-                .unwrap_or_else(|| agent.default_skill_ids.clone());
-            // 企业 `activation = default_on`：该 agent 没显式关掉就并入。
+        SkillsPolicy::DefaultsOnly | SkillsPolicy::UserConfigurable => {
+            let mut ids = agent.default_skill_ids.clone();
+            // 企业 `activation = default_on`：并进 base，用户要关就在开关表里写 `off`。
             for id in default_enabled_ids {
-                if !opt_out.contains(id.as_str()) && !ids.iter().any(|existing| existing == id) {
+                if !ids.iter().any(|existing| existing == id) {
                     ids.push(id.clone());
                 }
             }
@@ -1307,12 +1297,23 @@ pub(crate) fn resolve_skill_ids(
         // 上不生效。
         SkillsPolicy::InheritsFromParent => parent_skill_ids.to_vec(),
     };
+
+    // 用户开关：先减 `off`，再加 `on`。
+    if let Some(toggles) = agent_skill_state.get(&agent.id) {
+        ids.retain(|id| toggles.get(id) != Some(&SkillToggle::Off));
+        for (id, toggle) in toggles {
+            if *toggle == SkillToggle::On && !ids.iter().any(|existing| existing == id) {
+                ids.push(id.clone());
+            }
+        }
+    }
+
     finalize_skill_ids(&mut ids);
     log::debug!(
         "skill_resolve: agent={} policy={:?} source={} count={}",
         agent.id,
         agent.skills_policy,
-        if agent_skill_overrides.contains_key(&agent.id) {
+        if agent_skill_state.contains_key(&agent.id) {
             "override"
         } else {
             "default"
@@ -1320,19 +1321,6 @@ pub(crate) fn resolve_skill_ids(
         ids.len()
     );
     ids
-}
-
-/// `agentSkillOverrides` 里记录「员工显式关掉的企业技能」的保留键前缀。
-///
-/// 每个 agent 一条：`_orgOptOut:<agentId>` → 该 agent 关掉的企业 `default_on`
-/// 技能。只影响注入，不影响注册表可见性（关掉后仍能在设置里重新勾选）。
-/// 取「已启用集合」时必须跳过这类键（见
-/// `skills::org_sync::union_enabled_skill_ids`）。
-pub const ORG_OPT_OUT_PREFIX: &str = "_orgOptOut";
-
-/// 某个 agent 的 opt-out 保留键。
-pub fn org_opt_out_key(agent_id: &str) -> String {
-    format!("{ORG_OPT_OUT_PREFIX}:{agent_id}")
 }
 
 fn finalize_skill_ids(ids: &mut Vec<String>) {
@@ -1394,45 +1382,59 @@ mod builtin_agent_tests {
     use super::*;
 
     #[test]
-    fn resolve_skill_ids_uses_override_or_defaults_not_enabled_list() {
+    fn resolve_skill_ids_uses_defaults_plus_toggles() {
         let _data = crate::test_support::isolate_app_data_dir();
         let general = default_agent_def();
-        // Legacy enabled list is ignored when overrides are empty.
+        // Legacy enabled list is ignored.
         let ignored_enabled = vec!["my-skill".into()];
-        let from_defaults = resolve_skill_ids(&general, &ignored_enabled, &HashMap::new(), &[]);
+        let from_defaults =
+            resolve_skill_ids(&general, &ignored_enabled, &AgentSkillState::new(), &[]);
         assert!(from_defaults.iter().any(|id| id == "skill-manager"));
         assert!(!from_defaults.iter().any(|id| id == "my-skill"));
 
-        // Stale override 不再补 bundled 默认技能：有 override 就原样用。
-        let overrides = HashMap::from([(
+        // 开关表：`on` 加进来，`off` 从默认里减掉，其余默认保持不变。
+        let mut state = AgentSkillState::new();
+        state.insert(
             "general".to_string(),
-            vec!["pdf".to_string(), "docx".to_string()],
-        )]);
-        let resolved = resolve_skill_ids(&general, &[], &overrides, &[]);
-        assert_eq!(resolved, vec!["docx".to_string(), "pdf".to_string()]);
+            std::collections::BTreeMap::from([
+                ("pdf".to_string(), SkillToggle::On),
+                ("skill-manager".to_string(), SkillToggle::Off),
+            ]),
+        );
+        let resolved = resolve_skill_ids(&general, &[], &state, &[]);
+        assert!(resolved.iter().any(|id| id == "pdf"));
+        assert!(!resolved.iter().any(|id| id == "skill-manager"));
+        assert!(resolved.iter().any(|id| id == "find-skills"));
     }
 
     #[test]
-    fn resolve_skill_ids_merges_default_on_skills_except_opt_out() {
+    fn resolve_skill_ids_applies_toggles_over_default_on_skills() {
         let _data = crate::test_support::isolate_app_data_dir();
         let general = default_agent_def();
-        let overrides = HashMap::from([("general".to_string(), vec!["pdf".to_string()])]);
 
-        // 企业 activation=default_on：员工没关就并入。
-        let resolved = resolve_skill_ids(&general, &[], &overrides, &["travel".to_string()]);
-        assert_eq!(resolved, vec!["pdf".to_string(), "travel".to_string()]);
+        // 企业 activation=default_on：并进 base。
+        let resolved =
+            resolve_skill_ids(&general, &[], &AgentSkillState::new(), &["travel".to_string()]);
+        assert!(resolved.iter().any(|id| id == "travel"));
 
-        // 员工显式关掉（`_orgOptOut:general`）→ 不并入。
-        let mut opted_out = overrides.clone();
-        opted_out.insert(org_opt_out_key("general"), vec!["travel".to_string()]);
-        let resolved = resolve_skill_ids(&general, &[], &opted_out, &["travel".to_string()]);
-        assert_eq!(resolved, vec!["pdf".to_string()]);
+        // 员工关掉 → `off` 减掉，默认技能不受影响。
+        let mut state = AgentSkillState::new();
+        state.insert(
+            "general".to_string(),
+            std::collections::BTreeMap::from([("travel".to_string(), SkillToggle::Off)]),
+        );
+        let resolved = resolve_skill_ids(&general, &[], &state, &["travel".to_string()]);
+        assert!(!resolved.iter().any(|id| id == "travel"));
+        assert!(resolved.iter().any(|id| id == "skill-manager"));
 
-        // opt-out 按 agent 生效：关掉 coder 的不影响 general。
-        let mut other_agent = overrides.clone();
-        other_agent.insert(org_opt_out_key("coder"), vec!["travel".to_string()]);
+        // 开关按 agent 生效：关掉 coder 的不影响 general。
+        let mut other_agent = AgentSkillState::new();
+        other_agent.insert(
+            "coder".to_string(),
+            std::collections::BTreeMap::from([("travel".to_string(), SkillToggle::Off)]),
+        );
         let resolved = resolve_skill_ids(&general, &[], &other_agent, &["travel".to_string()]);
-        assert_eq!(resolved, vec!["pdf".to_string(), "travel".to_string()]);
+        assert!(resolved.iter().any(|id| id == "travel"));
     }
 
     /// 子 agent 以父列表为准：父把技能全关（解析为空）时子也为空，不回落自己的
@@ -1444,10 +1446,15 @@ mod builtin_agent_tests {
         sub.skills_policy = SkillsPolicy::InheritsFromParent;
         sub.default_skill_ids = vec!["own-default".into()];
 
-        let inherited = resolve_skill_ids(&sub, &["parent-skill".into()], &HashMap::new(), &[]);
+        let inherited = resolve_skill_ids(
+            &sub,
+            &["parent-skill".into()],
+            &AgentSkillState::new(),
+            &[],
+        );
         assert_eq!(inherited, vec!["parent-skill".to_string()]);
 
-        let empty = resolve_skill_ids(&sub, &[], &HashMap::new(), &[]);
+        let empty = resolve_skill_ids(&sub, &[], &AgentSkillState::new(), &[]);
         assert!(
             empty.is_empty(),
             "父列表为空时子 agent 不该回落到自己的默认技能"
@@ -1455,7 +1462,7 @@ mod builtin_agent_tests {
     }
 
     #[test]
-    fn lead_plan_captures_effective_state_from_overrides() {
+    fn lead_plan_captures_effective_state_from_toggles() {
         let _data = crate::test_support::isolate_app_data_dir();
         let agents = AgentRegistry::new();
         register_builtin_agents(&agents);
@@ -1463,15 +1470,18 @@ mod builtin_agent_tests {
         let tools = ToolRegistry::new();
         let store = std::sync::Arc::new(crate::task_board::TaskBoardStore::new());
         crate::tools::builtin::register_all(&tools, store);
-        let overrides =
-            HashMap::from([("general".to_string(), vec!["captured-skill".to_string()])]);
+        let mut state = AgentSkillState::new();
+        state.insert(
+            "general".to_string(),
+            std::collections::BTreeMap::from([("captured-skill".to_string(), SkillToggle::On)]),
+        );
         let plan = AgentOrchestrator::build_plan(
             &agents,
             &skills,
             crate::env::process_io().as_ref(),
             &tools,
             &[],
-            &overrides,
+            &state,
             Some("general"),
             ComputerDelegation::Confirm,
         );
@@ -1480,8 +1490,11 @@ mod builtin_agent_tests {
             .resolved_skill_ids
             .iter()
             .any(|id| id == "captured-skill"));
-        // override 有值时原样使用，不再把 bundled 默认技能补回来。
-        assert_eq!(plan.resolved_skill_ids, vec!["captured-skill".to_string()]);
+        // 开关只加不减：agent 自带的默认技能仍在。
+        assert!(plan
+            .resolved_skill_ids
+            .iter()
+            .any(|id| id == "skill-manager"));
         assert_eq!(
             plan.active_system_prompt,
             plan.system_prompts.first().cloned().unwrap()
@@ -2317,7 +2330,7 @@ mod builtin_agent_tests {
                 crate::env::process_io().as_ref(),
                 &tools,
                 &[],
-                &HashMap::new(),
+                &AgentSkillState::new(),
                 Some(lead),
                 mode,
             );
@@ -2433,7 +2446,7 @@ mod builtin_agent_tests {
                 crate::env::process_io().as_ref(),
                 &tools,
                 &[],
-                &HashMap::new(),
+                &AgentSkillState::new(),
                 Some(lead),
                 ComputerDelegation::Confirm,
             );
@@ -2448,7 +2461,7 @@ mod builtin_agent_tests {
                 crate::env::process_io().as_ref(),
                 &tools,
                 &[],
-                &HashMap::new(),
+                &AgentSkillState::new(),
                 Some(lead),
                 ComputerDelegation::Off,
             );
@@ -2601,7 +2614,12 @@ mod builtin_agent_tests {
         )
         .expect("load coder")
         .def;
-        let ids = sub_agent_skill_ids(&coder, &["find-skills".into()], &HashMap::new(), &[]);
+        let ids = sub_agent_skill_ids(
+            &coder,
+            &["find-skills".into()],
+            &AgentSkillState::new(),
+            &[],
+        );
         assert_eq!(
             ids,
             vec![
@@ -2709,7 +2727,7 @@ mod builtin_agent_tests {
         .expect("load coder")
         .def;
         assert!(agent_supports_skills(&coder));
-        let ids = resolve_skill_ids(&coder, &[], &HashMap::new(), &[]);
+        let ids = resolve_skill_ids(&coder, &[], &AgentSkillState::new(), &[]);
         assert_eq!(
             ids,
             vec![
@@ -2720,7 +2738,12 @@ mod builtin_agent_tests {
             ]
         );
         // Parent/enabled list is ignored for UserConfigurable leads.
-        let ids = resolve_skill_ids(&coder, &["find-skills".into()], &HashMap::new(), &[]);
+        let ids = resolve_skill_ids(
+            &coder,
+            &["find-skills".into()],
+            &AgentSkillState::new(),
+            &[],
+        );
         assert_eq!(ids.len(), 4);
         assert!(ids.iter().any(|id| id == "skill-manager"));
     }

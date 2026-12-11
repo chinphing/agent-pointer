@@ -2,7 +2,6 @@
 
 use crate::dispatcher::TriggerSource;
 use crate::models::ChatMessage;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -14,7 +13,7 @@ pub struct ChatRunRequest {
     pub lead_agent_id_override: Option<String>,
     /// Per-conversation performance tier override; `None` = global default.
     pub performance_mode_override: Option<String>,
-    pub agent_skill_overrides: HashMap<String, Vec<String>>,
+    pub agent_skill_state: crate::models::AgentSkillState,
     pub tool_rounds_used_single_start: u32,
     pub workspace_root: String,
     /// Frontend override; when `Some(true)` skip inheriting another conversation's workspace.

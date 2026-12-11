@@ -175,7 +175,7 @@ export interface GitStatusResponse {
 export interface SendChatPayload {
   conversationId: string
   messages: ChatMessage[]
-  agentSkillOverrides?: Record<string, string[]>
+  agentSkillState?: Record<string, Record<string, 'on' | 'off'>>
   /** Cumulative single-agent tool rounds before this send. */
   toolRoundsUsed?: number
   /** Per-conversation workspace root for this run. */

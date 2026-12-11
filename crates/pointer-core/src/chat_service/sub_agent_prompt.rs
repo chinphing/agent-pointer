@@ -209,7 +209,7 @@ pub(super) fn init_sub_agent_session(
     definition_source: &SubAgentDefinitionSource<'_>,
     instance_scope: &AgentInstanceScope,
     enabled_skill_ids: &[String],
-    agent_skill_overrides: &std::collections::HashMap<String, Vec<String>>,
+    agent_skill_state: &crate::models::AgentSkillState,
     spawn_depth: u32,
     max_spawn_depth: u32,
     agent_chain: &[String],
@@ -228,7 +228,7 @@ pub(super) fn init_sub_agent_session(
                 let skill_ids = crate::agents::sub_agent_skill_ids(
                     &def,
                     enabled_skill_ids,
-                    agent_skill_overrides,
+                    agent_skill_state,
                     &default_enabled_ids,
                 );
                 // 技能注入按会话显式查环境（给了 conversation_id，不是线程绑定）。

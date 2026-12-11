@@ -61,7 +61,7 @@ export interface ToolCall {
 export const DEFAULT_LEAD_AGENT_ID = 'general'
 
 /** Bundled skills enabled for new users when lead agent is `general`. Keep in sync with pointer-core `DEFAULT_ENABLED_SKILL_IDS`. */
-/** @deprecated Runtime uses agentSkillOverrides + agent defaultSkillIds. Kept for docs/sync. */
+/** @deprecated Runtime uses agentSkillState + agent defaultSkillIds. Kept for docs/sync. */
 export const DEFAULT_ENABLED_SKILL_IDS = [
   'find-skills',
   'dev-env-setup',
@@ -681,8 +681,8 @@ export interface UserSettings {
   /** UI language preference; default `system`. */
   uiLocale?: UiLocalePreference
   userNickname?: string
-  /** Per-agent enabled skill ids — sole runtime enablement source. */
-  agentSkillOverrides?: Record<string, string[]>
+  /** Per-agent skill toggles (`on` / `off`) — sole runtime enablement source. */
+  agentSkillState?: Record<string, Record<string, 'on' | 'off'>>
   /** Shrink app window to dock bar while computer agent is executing (default false). */
   computerAutoCompact?: boolean
   /** Play a short chime when a chat turn finishes (default true). */
@@ -1032,7 +1032,7 @@ export interface SkillDef {
 /**
  * 企业目录里「有、但本地还没下载」的平台技能（设置页「可启用」区）。
  *
- * `id` 与 `SkillDef.id` 同口径：勾选后写进 `agentSkillOverrides`，后端保存设置时
+ * `id` 与 `SkillDef.id` 同口径：勾选后写进 `agentSkillState`，后端保存设置时
  * 触发按需下载。
  */
 export interface AvailableOrgSkill {

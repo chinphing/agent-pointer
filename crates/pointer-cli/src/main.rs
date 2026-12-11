@@ -601,7 +601,7 @@ async fn run_async(args: RunArgs) -> Result<i32> {
         trigger_meta: TriggerMeta::default(),
         lane: None,
         messages: vec![ChatMessage::user_text(instruction.clone())],
-        agent_skill_overrides: std::collections::HashMap::new(),
+        agent_skill_state: std::collections::HashMap::new(),
         lead_agent_id: Some(args.agent_role.clone()),
         performance_mode: None,
         tool_rounds_used_single_start: 0,

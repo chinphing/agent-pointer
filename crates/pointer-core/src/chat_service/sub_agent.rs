@@ -157,7 +157,7 @@ async fn run_sub_agent_inner(
         &ctx.definition_source,
         &ctx.instance_scope,
         ctx.enabled_skill_ids,
-        ctx.agent_skill_overrides,
+        ctx.agent_skill_state,
         ctx.spawn_depth,
         ctx.max_spawn_depth,
         ctx.agent_chain,
@@ -712,7 +712,7 @@ async fn run_sub_agent_inner(
         let sub_cfg = SubToolPassConfig {
             task,
             allow_agents: &allow_agents,
-            agent_skill_overrides: ctx.agent_skill_overrides,
+            agent_skill_state: ctx.agent_skill_state,
             instance_scope: &instance_scope,
             agent_chain: ctx.agent_chain.to_vec(),
             agent_trace: ctx.agent_trace,

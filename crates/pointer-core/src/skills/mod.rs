@@ -75,7 +75,7 @@ impl SkillRegistry {
     ///
     /// 平台技能（目录缓存里的条目）进注册表需要满足其一：员工显式启用，或是
     /// `activation = default_on`。员工关掉某个 `default_on` 技能只影响注入
-    /// （`resolve_skill_ids` 读 `_orgOptOut:<agent>`），注册表仍保留它 —— 这样设置页
+    /// （`resolve_skill_ids` 读到该 agent 的 `off`），注册表仍保留它 —— 这样设置页
     /// 才能把它重新勾回来。员工自己导入的技能（不在目录里）与随包系统技能照旧。
     ///
     /// `default_enabled` 由 `external::manifest_to_skill` 按

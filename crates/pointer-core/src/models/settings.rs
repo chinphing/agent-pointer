@@ -1,6 +1,22 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+/// 单个技能的显式开关。
+///
+/// 只在用户动过这个技能时才有记录：`On` = 显式加进来，`Off` = 显式关掉
+/// （企业 `default_on` 与 agent 自带的 `defaultSkillIds` 都用 `Off` 表达）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillToggle {
+    On,
+    Off,
+}
+
+/// 每个 agent 的技能开关表：`agent_id -> skill_id -> on/off`。
+///
+/// 没有键 = 没配过，跟随 `defaultSkillIds` + 企业 `default_on`。
+pub type AgentSkillState = HashMap<String, BTreeMap<String, SkillToggle>>;
 
 /// Per-model overrides for runtime/API behavior. Unset fields inherit from the parent provider.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2933,9 +2949,10 @@ pub struct UserSettings {
     pub global_mcp_servers: Vec<crate::plugins::manifest::McpServerDecl>,
     #[serde(default, rename = "userNickname")]
     pub user_nickname: Option<String>,
-    /// Per-agent enabled skill ids. Runtime resolve: override ?? agent defaultSkillIds.
-    #[serde(default, rename = "agentSkillOverrides")]
-    pub agent_skill_overrides: HashMap<String, Vec<String>>,
+    /// 每个 agent 的技能开关表。运行时解析：base（`defaultSkillIds` + 企业
+    /// `default_on`）先减 `off` 再加 `on`；没有记录的技能跟随默认值。
+    #[serde(default, rename = "agentSkillState")]
+    pub agent_skill_state: AgentSkillState,
     #[serde(default = "default_memory_enabled", rename = "memoryEnabled")]
     pub memory_enabled: bool,
     #[serde(
@@ -3197,7 +3214,7 @@ impl Default for UserSettings {
             ui_locale: default_ui_locale(),
             user_nickname: None,
             global_mcp_servers: Vec::new(),
-            agent_skill_overrides: HashMap::new(),
+            agent_skill_state: HashMap::new(),
             memory_enabled: default_memory_enabled(),
             computer_paste_restore_delay_ms: default_computer_paste_restore_delay_ms(),
             computer_delegation: default_computer_delegation(),
@@ -6566,24 +6583,36 @@ mod effective_extra_body_tests {
     }
 
     #[test]
-    fn agent_skill_overrides_round_trip_and_default_empty() {
+    fn agent_skill_state_round_trip_and_default_empty() {
         let default_user = UserSettings::default();
-        assert!(default_user.agent_skill_overrides.is_empty());
+        assert!(default_user.agent_skill_state.is_empty());
 
         let user: UserSettings = serde_json::from_value(serde_json::json!({
-            "agentSkillOverrides": {
-                "coder": ["skill-manager"]
+            "agentSkillState": {
+                "coder": { "skill-manager": "on", "travel": "off" }
             }
         }))
         .unwrap();
         assert_eq!(
-            user.agent_skill_overrides.get("coder"),
-            Some(&vec!["skill-manager".to_string()])
+            user.agent_skill_state
+                .get("coder")
+                .and_then(|toggles| toggles.get("skill-manager")),
+            Some(&SkillToggle::On)
+        );
+        assert_eq!(
+            user.agent_skill_state
+                .get("coder")
+                .and_then(|toggles| toggles.get("travel")),
+            Some(&SkillToggle::Off)
         );
         let json = serde_json::to_value(user).unwrap();
         assert_eq!(
-            json["agentSkillOverrides"]["coder"],
-            serde_json::json!(["skill-manager"])
+            json["agentSkillState"]["coder"]["skill-manager"],
+            serde_json::json!("on")
+        );
+        assert_eq!(
+            json["agentSkillState"]["coder"]["travel"],
+            serde_json::json!("off")
         );
     }
 
@@ -7179,20 +7208,26 @@ mod web_search_tier_default_tests {
 mod legacy_user_settings_tests {
     use super::*;
 
-    /// 旧 `enabledSkillIds` 字段已从 `UserSettings` 删除：读到就忽略，下一次保存
-    /// 自然不再写回 —— 用户 settings.json 里的残留键由此一次性清掉。
+    /// 旧字段（`enabledSkillIds`、`agentSkillOverrides`、`_orgOptOut:*`）已从
+    /// `UserSettings` 删除：读到就忽略，下一次保存自然不再写回 —— 用户
+    /// settings.json 里的残留键由此一次性清掉。
     #[test]
-    fn legacy_enabled_skill_ids_is_ignored_and_dropped_on_rewrite() {
-        let raw = r#"{"enabledSkillIds":["pdf"],"agentSkillOverrides":{"general":["docx"]}}"#;
+    fn legacy_skill_fields_are_ignored_and_dropped_on_rewrite() {
+        let raw = r#"{"enabledSkillIds":["pdf"],"agentSkillOverrides":{"general":["docx"],"_orgOptOut:general":["travel"]}}"#;
         let parsed: UserSettings = serde_json::from_str(raw).expect("parse legacy settings");
-        assert_eq!(
-            parsed.agent_skill_overrides.get("general"),
-            Some(&vec!["docx".to_string()])
-        );
+        assert!(parsed.agent_skill_state.is_empty());
         let rewritten = serde_json::to_string(&parsed).expect("serialize");
         assert!(
             !rewritten.contains("enabledSkillIds"),
             "旧字段不应再写回: {rewritten}"
+        );
+        assert!(
+            !rewritten.contains("agentSkillOverrides"),
+            "旧的启用白名单不应再写回: {rewritten}"
+        );
+        assert!(
+            !rewritten.contains("_orgOptOut"),
+            "旧的 opt-out 键不应再写回: {rewritten}"
         );
     }
 }

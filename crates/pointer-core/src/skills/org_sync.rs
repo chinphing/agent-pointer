@@ -1082,7 +1082,7 @@ pub fn platform_skill_ids() -> HashSet<String> {
 /// 设置页「可启用」区的一条平台技能：目录缓存里有、本地还没下载。
 ///
 /// `id` 与 [`crate::models::SkillDef::id`] 同口径（技能 `name`，缺失时退回 slug）：
-/// 员工勾选后写进 `agentSkillOverrides`，由设置保存路径触发按需下载。
+/// 员工勾选后写进 `agentSkillState`，由设置保存路径触发按需下载。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct AvailableOrgSkill {
     pub id: String,
@@ -1157,16 +1157,17 @@ pub fn available_org_skills(
     available_from_catalog(read_catalog_cache(PackageKind::Skill), present, enabled)
 }
 
-/// 用户设置里各 agent 启用技能 id 的并集（`agentSkillOverrides`）。
+/// 用户设置里各 agent 显式 `on` 的技能 id 并集（`agentSkillState`）。
 ///
-/// 保留键（`_orgOptOut:<agentId>`）记录的是「显式关掉」，不是启用项，必须排除。
+/// 只看 `on`：`off` 是「减掉」，不算启用；企业 `default_on` 由
+/// [`enabled_skill_ids_for_user`] 另外并入。
 pub fn union_enabled_skill_ids(user: &crate::models::UserSettings) -> HashSet<String> {
     let mut out = HashSet::new();
-    for (agent, ids) in &user.agent_skill_overrides {
-        if agent.starts_with(crate::agents::ORG_OPT_OUT_PREFIX) {
-            continue;
-        }
-        for id in ids {
+    for toggles in user.agent_skill_state.values() {
+        for (id, toggle) in toggles {
+            if !matches!(toggle, crate::models::SkillToggle::On) {
+                continue;
+            }
             let id = id.trim();
             if !id.is_empty() {
                 out.insert(id.to_string());
@@ -1176,15 +1177,21 @@ pub fn union_enabled_skill_ids(user: &crate::models::UserSettings) -> HashSet<St
     out
 }
 
-/// 指定用户的已启用技能 id 并集。没有用户 / 读不到设置 → 空集合
-/// （平台技能默认不启用）。
+/// 指定用户的已启用技能 id 并集：显式 `on` ∪ 企业 `default_on`。
+///
+/// `default_on` 恒算启用：员工关掉只影响注入（`resolve_skill_ids` 的 `off`），
+/// 包不删 —— 否则设置页没法把它重新勾回来。没有用户 / 读不到设置 → 空集合。
 pub fn enabled_skill_ids_for_user(session_user_id: &str) -> HashSet<String> {
     let uid = session_user_id.trim();
     if uid.is_empty() {
         return HashSet::new();
     }
     match crate::storage::load_user_settings_for(uid) {
-        Ok(user) => union_enabled_skill_ids(&user),
+        Ok(user) => {
+            let mut out = union_enabled_skill_ids(&user);
+            out.extend(default_on_skill_ids());
+            out
+        }
         Err(err) => {
             log::warn!(
                 "org skills: read enabled set failed user={}: {err:#}",
@@ -1568,7 +1575,7 @@ pub fn forget_package(kind: PackageKind, key: &str) -> Result<()> {
 
 /// 后台同步用的「已启用集合」。
 ///
-/// 技能 = 该平台用户所有 agent 的启用技能并集（`agentSkillOverrides`）；
+/// 技能 = 该平台用户所有 agent 的启用技能并集（`agentSkillState`）；
 /// 插件 = 插件注册表里状态为 Enabled 的插件 id。两者都不看服务端 `activation`
 /// （那只是 UI 推荐标记）。
 fn enabled_install_keys(state: &crate::chat_service::AppState, kind: PackageKind) -> HashSet<String> {
@@ -2102,18 +2109,23 @@ mod tests {
     }
 
     #[test]
-    fn enabled_set_ignores_org_opt_out_key() {
+    fn enabled_set_counts_only_explicit_on() {
         let mut user = crate::models::UserSettings::default();
-        user.agent_skill_overrides
-            .insert("general".to_string(), vec!["travel".to_string()]);
-        user.agent_skill_overrides.insert(
-            "coder".to_string(),
-            vec!["expense".to_string(), "travel".to_string()],
+        user.agent_skill_state.insert(
+            "general".to_string(),
+            std::collections::BTreeMap::from([(
+                "travel".to_string(),
+                crate::models::SkillToggle::On,
+            )]),
         );
-        // 保留键记的是「显式关掉」，不能算启用。
-        user.agent_skill_overrides.insert(
-            crate::agents::org_opt_out_key("general"),
-            vec!["old-skill".to_string()],
+        user.agent_skill_state.insert(
+            "coder".to_string(),
+            std::collections::BTreeMap::from([
+                ("expense".to_string(), crate::models::SkillToggle::On),
+                ("travel".to_string(), crate::models::SkillToggle::On),
+                // `off` 是「减掉」，不算启用。
+                ("xlsx".to_string(), crate::models::SkillToggle::Off),
+            ]),
         );
 
         let ids = union_enabled_skill_ids(&user);
@@ -2514,16 +2526,21 @@ mod tests {
             registry.get("travel").is_none(),
             "未启用的平台技能不该进注册表"
         );
-        // 运行时的启用集合（agentSkillOverrides）也是空的 → 不注入 <available_skills>。
+        // 运行时的启用集合（agentSkillState）也是空的 → 不注入 <available_skills>。
         let ids: Vec<String> = enabled_skill_ids_for_user(uid).into_iter().collect();
         assert!(ids.is_empty());
         let (prompts, _tools, _missing) = registry.progressive_context(env.as_ref(), &ids);
         assert!(prompts.is_empty(), "没有启用项就不注入 <available_skills>");
 
-        // 员工勾选后（写进 agentSkillOverrides）才进注册表。
+        // 员工勾选后（写进 agentSkillState）才进注册表。
         let mut user = crate::models::UserSettings::default();
-        user.agent_skill_overrides
-            .insert("general".to_string(), vec!["travel".to_string()]);
+        user.agent_skill_state.insert(
+            "general".to_string(),
+            std::collections::BTreeMap::from([(
+                "travel".to_string(),
+                crate::models::SkillToggle::On,
+            )]),
+        );
         crate::storage::save_user_settings_for(uid, &user).expect("save settings");
 
         registry.reload_meta_for(uid, env.as_ref()).expect("reload2");
@@ -2576,9 +2593,12 @@ mod tests {
 
         // 员工在 general 里关掉 → 只影响注入，注册表仍保留（设置页能重新勾选）。
         let mut user = crate::models::UserSettings::default();
-        user.agent_skill_overrides.insert(
-            crate::agents::org_opt_out_key("general"),
-            vec!["travel".to_string()],
+        user.agent_skill_state.insert(
+            "general".to_string(),
+            std::collections::BTreeMap::from([(
+                "travel".to_string(),
+                crate::models::SkillToggle::Off,
+            )]),
         );
         crate::storage::save_user_settings_for(uid, &user).expect("save settings");
 

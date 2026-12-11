@@ -438,7 +438,7 @@ async fn client_syncs_skills_and_plugins_from_control_plane() {
     let auth = PlatformAuthManager::new();
     auth.set_partner_session(session);
 
-    // 平台包按需下发：启用集合由调用方给出（运行时来自 agentSkillOverrides /
+    // 平台包按需下发：启用集合由调用方给出（运行时来自 agentSkillState /
     // 插件注册表），这里显式给成员启用的那几项。
     let enabled_skills = std::collections::HashSet::from([skill_slug.clone()]);
     let enabled_plugins = std::collections::HashSet::from([auto_plugin_id.clone()]);

@@ -46,7 +46,7 @@ export const STREAM_EVENT = 'chat://stream'
 export interface SendChatPayload {
   conversationId: string
   messages: ChatMessage[]
-  agentSkillOverrides?: Record<string, string[]>
+  agentSkillState?: Record<string, Record<string, 'on' | 'off'>>
   toolRoundsUsed?: number
   workspaceRoot?: string
   workspaceInheritDisabled?: boolean

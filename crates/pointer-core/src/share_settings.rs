@@ -103,7 +103,7 @@ pub fn merge_share_slice(
 /// presence semantics as [`merge_share_slice`].
 ///
 /// `PUT {"theme":"light"}` used to reset `uiLocale` / `enabledSkillIds` /
-/// `agentSkillOverrides` / `globalMcpServers` to their defaults, because the
+/// `agentSkillState` / `globalMcpServers` to their defaults, because the
 /// deserialized `incoming` carries a default for every omitted key. Here an
 /// omitted key keeps the stored value, while an explicit `[]` / `null` / `""`
 /// still clears the field.
@@ -193,7 +193,7 @@ pub fn copy_personal_fields(from: &UserSettings, to: &mut UserSettings) {
     to.ui_locale = from.ui_locale.clone();
     to.user_nickname = from.user_nickname.clone();
     to.play_sound_on_finish = from.play_sound_on_finish;
-    to.agent_skill_overrides = from.agent_skill_overrides.clone();
+    to.agent_skill_state = from.agent_skill_state.clone();
     to.global_mcp_servers = from.global_mcp_servers.clone();
 }
 
@@ -546,9 +546,13 @@ mod tests {
         existing.theme = "dark".into();
         existing.ui_locale = "zh-CN".into();
         existing.user_nickname = Some("阿伟".into());
-        existing
-            .agent_skill_overrides
-            .insert("general".into(), vec!["docx".into()]);
+        existing.agent_skill_state.insert(
+            "general".into(),
+            std::collections::BTreeMap::from([(
+                "docx".into(),
+                crate::models::SkillToggle::On,
+            )]),
+        );
 
         let payload = serde_json::json!({ "theme": "light" });
         let incoming: UserSettings = serde_json::from_value(payload.clone()).unwrap();
@@ -559,8 +563,11 @@ mod tests {
         assert_eq!(personal.ui_locale, "zh-CN");
         assert_eq!(personal.user_nickname.as_deref(), Some("阿伟"));
         assert_eq!(
-            personal.agent_skill_overrides.get("general"),
-            Some(&vec!["docx".to_string()])
+            personal
+                .agent_skill_state
+                .get("general")
+                .and_then(|toggles| toggles.get("docx")),
+            Some(&crate::models::SkillToggle::On)
         );
         // 只取个人层：共享 / 特权字段仍是默认值。
         assert!(personal.providers.is_empty());
@@ -569,21 +576,25 @@ mod tests {
 
     /// 个人层：显式空值必须清得掉，其它字段不受影响。
     #[test]
-    fn personal_merge_honours_explicit_empty_skill_overrides() {
+    fn personal_merge_honours_explicit_empty_skill_state() {
         let mut existing = UserSettings::default();
         existing.ui_locale = "zh-CN".into();
-        existing
-            .agent_skill_overrides
-            .insert("general".into(), vec!["pdf".into()]);
+        existing.agent_skill_state.insert(
+            "general".into(),
+            std::collections::BTreeMap::from([(
+                "pdf".into(),
+                crate::models::SkillToggle::On,
+            )]),
+        );
 
-        let payload = serde_json::json!({ "agentSkillOverrides": { "general": [] } });
+        let payload = serde_json::json!({ "agentSkillState": {} });
         let incoming: UserSettings = serde_json::from_value(payload.clone()).unwrap();
         let keys = payload_keys(&payload);
 
         let personal = merge_personal_slice(&existing, &incoming, &keys);
-        assert_eq!(
-            personal.agent_skill_overrides.get("general"),
-            Some(&Vec::<String>::new())
+        assert!(
+            personal.agent_skill_state.is_empty(),
+            "显式空对象必须能清空开关表"
         );
         assert_eq!(personal.ui_locale, "zh-CN");
     }

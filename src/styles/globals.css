@@ -757,8 +757,10 @@
 /* 底部留一段空白给按钮：按钮绝对定位坐在那里，既不用额外占文档流高度，
    也不会压住下段第一行。 */
 .ask-intro-head {
-  /* 固定三行正文（3 × 33px）+ 按钮留白，不按块类型变。 */
-  max-height: 125px;
+  /* 固定三行正文（3 × 33px）+ 按钮留白，不按块类型变。
+     用 height 而不是 max-height：三段短文字只有 99px，max-height 会跟着缩，
+     和表格那种撑满 125px 的头部差出 27px，两个卡片的按钮就不在同一水平线上。 */
+  height: 125px;
   padding-bottom: 26px;
   overflow: hidden;
 }
@@ -802,19 +804,6 @@
 
 /* 首段常显：左侧一条 accent 细线把它和折叠区区分开，最多三行 —— 它只是前提，
    不该吃掉折叠区的高度预算。 */
-.ask-intro-lead {
-  border-left: 2px solid hsl(var(--accent) / 0.45);
-  padding-left: 0.625rem;
-  margin-bottom: 0.5rem;
-}
-.ask-intro-lead > :first-child {
-  margin-top: 0;
-  margin-bottom: 0;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
 
 .ask-intro-fold-wrap {
   position: relative;

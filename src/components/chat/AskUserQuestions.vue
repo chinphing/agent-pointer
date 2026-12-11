@@ -128,8 +128,21 @@ const completedFiles = computed<Record<string, AskUserFile[]>>(() => {
   const raw = props.toolCall?.result
   if (!raw?.trim()) return {}
   try {
-    const parsed = JSON.parse(raw) as { files?: Record<string, AskUserFile[]> }
-    return parsed.files && typeof parsed.files === 'object' ? parsed.files : {}
+    const parsed = JSON.parse(raw) as {
+      answers?: Record<string, unknown>
+      /** Older results kept the files in a sibling map. */
+      files?: Record<string, AskUserFile[]>
+    }
+    const out: Record<string, AskUserFile[]> = {}
+    for (const [id, entry] of Object.entries(parsed.answers ?? {})) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      const files = (entry as { files?: unknown }).files
+      if (Array.isArray(files) && files.length > 0) out[id] = files as AskUserFile[]
+    }
+    for (const [id, files] of Object.entries(parsed.files ?? {})) {
+      if (!out[id] && Array.isArray(files) && files.length > 0) out[id] = files
+    }
+    return out
   } catch {
     return {}
   }

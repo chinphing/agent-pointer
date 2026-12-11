@@ -43,9 +43,13 @@ export interface AskUserFile {
   /**
    * `pointer-media://…` reference — the handle the model passes to
    * `media_understand`. These files never become a chat message, so there is no
-   * attachment manifest entry and an attachment id would resolve to nothing.
+   * attachment manifest entry for them.
    */
   ref_uri: string
+  /** Short id of the stored file, same handle composer attachments carry. */
+  attachment_id?: string
+  /** Where the model's file tools can reach the file (host path). */
+  path?: string
 }
 
 export interface AskUserArgs {
@@ -379,7 +383,13 @@ function answerFromUnknown(raw: unknown): AskUserAnswer | null {
   return { label: label ?? value!, value: value ?? label! }
 }
 
-/** Runtime result: `{ answers: { M1: {label,value} }, unanswered: ["M3"] }`. */
+/**
+ * Runtime result: `{ answers: { M1: {label, value, files?} }, unanswered: ["M3"] }`.
+ *
+ * Multi-select carries arrays in the same object (`{label: [...], value: [...]}`),
+ * so one question's picks and its files live together. Older transcripts have the
+ * bare `{label, value}` / `[{label, value}]` shapes and still parse.
+ */
 export function parseAskUserAnswers(
   raw?: string
 ): Record<string, AskUserAnswer | AskUserAnswer[]> {
@@ -396,6 +406,11 @@ export function parseAskUserAnswers(
         if (list.length > 0) out[key] = list
         continue
       }
+      const multi = multiAnswerFromUnknown(entry)
+      if (multi) {
+        out[key] = multi
+        continue
+      }
       const single = answerFromUnknown(entry)
       if (single) out[key] = single
     }
@@ -403,4 +418,21 @@ export function parseAskUserAnswers(
   } catch {
     return {}
   }
+}
+
+/** `{label: [...], value: [...]}` — multi-select picks stored as arrays. */
+function multiAnswerFromUnknown(raw: unknown): AskUserAnswer[] | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const row = raw as Record<string, unknown>
+  if (!Array.isArray(row.value)) return null
+  const labels = Array.isArray(row.label) ? row.label : []
+  const list: AskUserAnswer[] = []
+  row.value.forEach((item, index) => {
+    const value = typeof item === 'string' ? item.trim() : ''
+    if (!value) return
+    const rawLabel = labels[index]
+    const label = typeof rawLabel === 'string' && rawLabel.trim() ? rawLabel.trim() : value
+    list.push({ label, value })
+  })
+  return list.length > 0 ? list : null
 }

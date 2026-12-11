@@ -262,3 +262,35 @@ describe('askUser upload capability', () => {
     expect(askUserHasUploadOption(q)).toBe(true)
   })
 })
+
+describe('askUser answers with files', () => {
+  it('reads multi-select picks stored as arrays', () => {
+    const out = parseAskUserAnswers(
+      JSON.stringify({
+        answers: {
+          Q1: { label: ['发票', '行程单'], value: ['inv', 'trip'], files: [{ name: 'a.pdf' }] }
+        }
+      })
+    )
+    expect(out.Q1).toEqual([
+      { label: '发票', value: 'inv' },
+      { label: '行程单', value: 'trip' }
+    ])
+  })
+
+  it('keeps a single answer a single object even when files ride along', () => {
+    const out = parseAskUserAnswers(
+      JSON.stringify({
+        answers: { Q1: { label: '上传材料', value: 'upload', files: [{ name: 'a.pdf' }] } }
+      })
+    )
+    expect(out.Q1).toEqual({ label: '上传材料', value: 'upload' })
+  })
+
+  it('still reads the older top-level files map', () => {
+    const out = parseAskUserAnswers(
+      JSON.stringify({ answers: { Q1: { label: 'A', value: 'a' } }, files: { Q1: [] } })
+    )
+    expect(out.Q1).toEqual({ label: 'A', value: 'a' })
+  })
+})

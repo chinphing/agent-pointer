@@ -1213,6 +1213,37 @@ describe('ask_user attachments', () => {
     expect(hoisted.submit).toHaveBeenCalledTimes(1)
   })
 
+  /** 新形状：文件跟答案在同一个对象里，不用去顶层 files 找。 */
+  it('renders files carried inside the answer entry', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify(UPLOAD),
+        result: JSON.stringify({
+          answers: {
+            Q1: {
+              label: '上传材料',
+              value: 'upload',
+              files: [
+                {
+                  name: '车票-0513.pdf',
+                  size_bytes: 980,
+                  ref: 'pointer-media://data:attachments/conv-1/att-1.pdf',
+                  attachment_id: 'att-1',
+                  path: '/tmp/conv-1/att-1.pdf'
+                }
+              ]
+            }
+          },
+          unanswered: ['Q2']
+        })
+      })
+    )
+    await flush()
+
+    expect(host.textContent).toContain('车票-0513.pdf')
+    expect(host.querySelector('button[title="移除"]')).toBeNull()
+  })
+
   it('renders stored files read-only once the ask is answered', async () => {
     const host = mount(
       toolCall({

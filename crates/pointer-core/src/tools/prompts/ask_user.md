@@ -39,8 +39,10 @@ question is an array of one.
 - `allow_upload` (question, default `false`) puts a paperclip on
   the question for cases with no upload option (「已重开」/「已知晓」).
   It is hidden when some option already sets `opens_upload`.
-  Attached files arrive as `files[question_id]`, each with `name`,
-  `size_bytes`, and a `ref` you can pass to `media_understand`.
+  Attached files come back inside that question's answer, each with
+  `name`, `size_bytes`, `ref`, `attachment_id`, and `path`. Use
+  `path` with your own file tools or a `MEDIA:` reply, `ref` with
+  `media_understand`.
 - `default` prefills without submitting. `enum`: an option's
   `value`, its `label`, or its **1-based index** (`2` = the second
   option) — prefer the index, a long label is easy to mistype.
@@ -99,9 +101,22 @@ answer arrives as a user message. Ask once — never call
   "unanswered": ["Q2"] }
 ```
 
-Multi-select returns an array. Partial is normal: never
-invent a value for a skipped question — `unanswered` lists
-them.
+Multi-select returns arrays in the same object (`{ "label": ["发票", "行程单"],
+"value": ["inv", "trip"] }`). Partial is normal: never invent a value for a
+skipped question — `unanswered` lists them.
+
+When the user attached files, they sit inside that question's answer:
+
+```json
+{ "answers": { "Q1": { "label": "上传材料", "value": "upload",
+                       "files": [ { "name": "车票-0513.pdf", "size_bytes": 1003520,
+                                    "ref": "pointer-media://data:attachments/<conv>/<id>_车票-0513.pdf",
+                                    "attachment_id": "<id>",
+                                    "path": "/…/attachments/<conv>/<id>_车票-0513.pdf" } ] } },
+  "unanswered": ["Q2"] }
+```
+
+A question answered only with files has no `label`/`value` — just `files`.
 
 **`timeout_secs`.** Leave it out. The default is what you
 want: the turn waits for the answer so you can keep working

@@ -70,7 +70,7 @@ ask.py fence spec.json             # 打印围栏块
       options=[("已重开", "reissued"), ("已知晓", "ack")], allow_upload=True)
 ```
 
-模型拿到的是 `files[题目 id]`，见下面「答案」一节。
+模型拿到的是该题答案里的 `files`，见下面「答案」一节。
 
 ## 预填 `default`
 
@@ -121,19 +121,24 @@ ask.py fence spec.json             # 打印围栏块
   "unanswered": ["Q3"] }
 ```
 
-多选返回数组。部分作答是正常的：跳过的问题不要编值，`unanswered` 里列着。
+多选在同一个对象里给数组：`{ "label": ["发票", "行程单"], "value": ["inv", "trip"] }`。
+部分作答是正常的：跳过的问题不要编值，`unanswered` 里列着。
 
-用户传了附件时多一个 `files`，按题目 id 归组；没有附件的题不出现。只有附件、没选选项
-的题不算 `unanswered`：
+用户传了附件时，文件就挂在那道题的答案里，不再单独一个 `files` 键。只有附件、没选选项
+的题只剩 `files`，也不算 `unanswered`：
 
 ```json
-{ "answers": { "Q1": { "label": "上传材料", "value": "upload" } },
-  "files": { "Q1": [ { "name": "车票-0513.pdf", "size_bytes": 1003520,
-                       "ref": "pointer-media://data:attachments/<会话>/<id>_车票-0513.pdf" } ] },
+{ "answers": { "Q1": { "label": "上传材料", "value": "upload",
+                       "files": [ { "name": "车票-0513.pdf", "size_bytes": 1003520,
+                                    "ref": "pointer-media://data:attachments/<会话>/<id>_车票-0513.pdf",
+                                    "attachment_id": "<id>",
+                                    "path": "/…/attachments/<会话>/<id>_车票-0513.pdf" } ] } },
   "unanswered": ["Q2"] }
 ```
 
-`ref` 直接传给 `media_understand` 的 `refs` 就能读。文件是逐题的，别指望一个文件对应多题。
+`path` 直接读文件、或写 `MEDIA:<path>` 发回给用户；`ref` 传给 `media_understand` 的 `refs`。
+`attachment_id` 与对话框附件同名同格式，但目前只有消息里的附件能按 id 解析，ask 卡片上传的
+文件请用 `path` 或 `ref`。文件是逐题的，别指望一个文件对应多题。
 
 ## 校验清单
 

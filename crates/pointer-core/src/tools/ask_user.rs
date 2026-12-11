@@ -137,10 +137,15 @@ pub struct AskUserFile {
     pub size_bytes: u64,
     /// `pointer-media://…` reference. This is the handle the model passes to
     /// `media_understand`: these files never enter a chat message, so no
-    /// attachment manifest entry exists for them and an attachment id would
-    /// point at nothing.
+    /// attachment manifest entry exists for them.
     #[serde(default)]
     pub ref_uri: String,
+    /// Short id of the stored file (`<id>_<name>`), the same handle composer
+    /// attachments carry as `attachmentId`. Lets the card answer read like a
+    /// message attachment; `media_understand` still resolves ask-card files by
+    /// `ref` or by path, since they have no message row to look up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
 }
 
 /// What the card sends back: the selected answers plus any attached files.

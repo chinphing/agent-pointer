@@ -210,58 +210,116 @@ pub(super) async fn dispatch_ask_user(
     } else {
         validate_answers(&args, selected)?
     };
-    let mut by_question: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut slots: std::collections::BTreeMap<String, AnswerSlot> = std::collections::BTreeMap::new();
     for (id, submitted) in answers {
         let question = args.questions.iter().find(|q| q.id == id);
-        let entry = match question.and_then(|q| q.option_for(&submitted)) {
-            Some(option) => json!({ "label": option.label, "value": option.answer_value() }),
-            None => json!({ "label": submitted, "value": submitted }),
+        let (label, value) = match question.and_then(|q| q.option_for(&submitted)) {
+            Some(option) => (option.label.clone(), option.answer_value().to_string()),
+            None => (submitted.clone(), submitted.clone()),
         };
         let multi = question.map(|q| q.multi_select).unwrap_or(false);
-        if multi {
-            let slot = by_question
-                .entry(id.clone())
-                .or_insert_with(|| json!([]));
-            if let Some(list) = slot.as_array_mut() {
-                if !list.contains(&entry) {
-                    list.push(entry);
-                }
-            }
-        } else {
-            by_question.insert(id.clone(), entry);
+        let slot = slots.entry(id).or_insert_with(|| AnswerSlot::new(multi));
+        if !slot.values.iter().any(|seen| seen == &value) {
+            slot.labels.push(label);
+            slot.values.push(value);
         }
     }
-    // Files are keyed by question, not folded into `answers`: the answer entry
-    // stays a plain label/value pair, and the model can read "Q2 got two files"
-    // without having to parse a filename out of a string.
-    let mut files_by_question: serde_json::Map<String, Value> = serde_json::Map::new();
+    // Files ride inside the answer they belong to: one object per question, so
+    // the model reads a question's picks and its attachments in one place
+    // instead of joining `answers` against a second map.
     for file in files {
         let question_id = file.question_id.trim();
         if question_id.is_empty() || !args.questions.iter().any(|q| q.id == question_id) {
             continue;
         }
-        let entry = json!({
-            "name": file.name,
-            "size_bytes": file.size_bytes,
-            "ref": file.ref_uri,
-        });
-        files_by_question
+        slots
             .entry(question_id.to_string())
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .map(|list| list.push(entry));
+            .or_default()
+            .files
+            .push(file_entry(file));
     }
+    let answered: std::collections::BTreeSet<String> = slots.keys().cloned().collect();
     let unanswered: Vec<String> = args
         .items()
         .into_iter()
         .map(|(id, _)| id)
-        .filter(|id| !by_question.contains_key(id) && !files_by_question.contains_key(id))
+        .filter(|id| !answered.contains(id))
         .collect();
-    let mut payload = json!({ "answers": by_question, "unanswered": unanswered });
-    if !files_by_question.is_empty() {
-        payload["files"] = Value::Object(files_by_question);
+    let mut by_question: serde_json::Map<String, Value> = serde_json::Map::new();
+    for (id, slot) in slots {
+        by_question.insert(id, slot.into_value());
     }
+    let payload = json!({ "answers": by_question, "unanswered": unanswered });
     Ok((payload.to_string(), true, None))
+}
+
+/// One question being assembled: its picks (one, or many for multi-select) and
+/// the files that came with it.
+#[derive(Default)]
+struct AnswerSlot {
+    multi: bool,
+    labels: Vec<String>,
+    values: Vec<String>,
+    files: Vec<Value>,
+}
+
+impl AnswerSlot {
+    fn new(multi: bool) -> Self {
+        Self {
+            multi,
+            ..Default::default()
+        }
+    }
+
+    /// `{label, value}` for a single pick, arrays for multi-select, `{files}`
+    /// alone when the user attached without picking an option.
+    fn into_value(self) -> Value {
+        let mut entry = if self.values.is_empty() {
+            json!({})
+        } else if self.multi || self.values.len() > 1 {
+            json!({ "label": self.labels, "value": self.values })
+        } else {
+            json!({
+                "label": self.labels.into_iter().next().unwrap_or_default(),
+                "value": self.values.into_iter().next().unwrap_or_default(),
+            })
+        };
+        if !self.files.is_empty() {
+            entry["files"] = json!(self.files);
+        }
+        entry
+    }
+}
+
+/// One attached file, shaped like the composer's attachment entry: `ref` for
+/// `media_understand`, `attachment_id` matching the stored file's short id, and
+/// `path` for the model's own file tools (and for `MEDIA:` replies).
+fn file_entry(file: crate::tools::ask_user::AskUserFile) -> Value {
+    let rel = file
+        .ref_uri
+        .trim()
+        .strip_prefix("pointer-media://")
+        .unwrap_or_else(|| file.ref_uri.trim())
+        .trim_start_matches('/');
+    let mut entry = json!({
+        "name": file.name,
+        "size_bytes": file.size_bytes,
+        "ref": file.ref_uri,
+    });
+    let id = file
+        .attachment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .or_else(|| crate::media::store::short_attachment_id_from_sandbox_rel(rel));
+    if let Some(id) = id {
+        entry["attachment_id"] = json!(id);
+    }
+    if let Ok(path) = crate::media::store::session_display_path(rel) {
+        entry["path"] = json!(path);
+    }
+    entry
 }
 
 #[cfg(test)]
@@ -500,7 +558,8 @@ mod tests {
             question_id: "Q1".into(),
             name: name.into(),
             size_bytes: 980,
-            ref_uri: "pointer-media://data:attachments/conv-ask-files/a.pdf".into(),
+            ref_uri: "pointer-media://data:attachments/conv-ask-files/65616119307b_a.pdf".into(),
+            attachment_id: None,
         }
     }
 
@@ -554,18 +613,84 @@ mod tests {
 
         assert_eq!(value["answers"]["Q1"]["value"], "upload");
         assert_eq!(
-            value["files"]["Q1"][0]["name"], "车票-0513.pdf",
-            "文件要按题挂在 files 下，模型才知道哪一份对应哪一题"
+            value["answers"]["Q1"]["files"][0]["name"], "车票-0513.pdf",
+            "文件要跟它那一题的答案放在一起，模型不用跨两个键拼"
         );
-        assert_eq!(value["files"]["Q1"][0]["size_bytes"], 980);
+        assert_eq!(value["answers"]["Q1"]["files"][0]["size_bytes"], 980);
+        assert_eq!(
+            value["answers"]["Q1"]["files"][0]["attachment_id"], "65616119307b",
+            "attachment_id 与落盘文件名的短 id 一致，和对话框附件同一个句柄"
+        );
+        assert_eq!(
+            value["answers"]["Q1"]["files"][0]["ref"],
+            "pointer-media://data:attachments/conv-ask-files/65616119307b_a.pdf"
+        );
+        // `path` 需要真实执行环境才能解析；能解析时必须指向同一个文件。
+        if let Some(path) = value["answers"]["Q1"]["files"][0]["path"].as_str() {
+            assert!(path.ends_with("65616119307b_a.pdf"), "path 指向附件本身: {path}");
+        }
         assert!(
-            value["files"]["Q2"].is_null(),
+            value["answers"]["Q2"].get("files").is_none(),
             "没传文件的题不该出现空的 files 条目"
+        );
+        assert!(
+            value.get("files").is_none(),
+            "顶层不再有 files：附件都进了各自那一题"
         );
         assert!(
             value["unanswered"].as_array().unwrap().contains(&json!("Q2")),
             "只答了一题，另一题仍算未答"
         );
+    }
+
+    /// 多选：选项收集成数组，文件仍然挂在这一题下面，形状和单选同一个对象。
+    #[tokio::test]
+    async fn multi_select_keeps_picks_as_arrays_beside_files() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let state = AppState::new();
+        let stream = crate::models::ChatStreamSender::unbound("conv-ask-multi", "user-1");
+        let cancel = CancellationToken::new();
+        let deferred = AtomicBool::new(false);
+        let tc = ask_call("call-multi-files");
+        let args = json!({
+            "questions": [{
+                "id": "Q1",
+                "title": "要补哪些材料",
+                "kind": "enum",
+                "multi_select": true,
+                "options": [
+                    { "label": "发票", "value": "inv" },
+                    { "label": "行程单", "value": "trip" }
+                ]
+            }]
+        });
+
+        let run = dispatch_ask_user(
+            &stream,
+            &state,
+            &tc,
+            args,
+            &cancel,
+            &None,
+            "conv-ask-multi",
+            "msg-1",
+            "/tmp",
+            &deferred,
+        );
+        let reply = answer(
+            &state,
+            "call-multi-files",
+            crate::tools::ask_user::AskUserSubmission {
+                selected: vec!["Q1=inv".into(), "Q1=trip".into()],
+                files: vec![attached("车票-0513.pdf")],
+            },
+        );
+        let (exec, ()) = tokio::join!(run, reply);
+        let value: Value = serde_json::from_str(&exec.unwrap().0).unwrap();
+
+        assert_eq!(value["answers"]["Q1"]["value"], json!(["inv", "trip"]));
+        assert_eq!(value["answers"]["Q1"]["label"], json!(["发票", "行程单"]));
+        assert_eq!(value["answers"]["Q1"]["files"][0]["name"], "车票-0513.pdf");
     }
 
     #[tokio::test]
@@ -602,11 +727,10 @@ mod tests {
         let (exec, ()) = tokio::join!(run, reply);
         let value: Value = serde_json::from_str(&exec.unwrap().0).unwrap();
 
-        assert_eq!(value["files"]["Q1"][0]["name"], "车票-0513.pdf");
-        assert_eq!(
-            value["answers"].as_object().map(|m| m.len()),
-            Some(0),
-            "没有选项就没有答案条目，文件走 files"
+        assert_eq!(value["answers"]["Q1"]["files"][0]["name"], "车票-0513.pdf");
+        assert!(
+            value["answers"]["Q1"].get("value").is_none(),
+            "没有选项就没有 label/value，只留 files"
         );
         assert!(
             !value["unanswered"].as_array().unwrap().contains(&json!("Q1")),

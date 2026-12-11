@@ -180,7 +180,26 @@ function toggleIntro() {
   if (!introExpanded.value) void nextTick(measureIntro)
 }
 
-onMounted(() => void nextTick(measureIntro))
+/**
+ * 可见高度取决于 `max-height` 里的 `70vh` 和内容自身的重排：窗口拉高拉矮、
+ * 图片加载完、字体换掉都会变。只靠 markdown tick 重测，窗口变化后按钮上的
+ * 「前面 N 行」就是旧数字，`scrollTop` 也不会重新贴底。
+ */
+let introObserver: ResizeObserver | null = null
+
+onMounted(() => {
+  void nextTick(measureIntro)
+  const el = introRef.value
+  if (!el || typeof ResizeObserver === 'undefined') return
+  introObserver = new ResizeObserver(() => measureIntro())
+  introObserver.observe(el)
+})
+
+onBeforeUnmount(() => {
+  introObserver?.disconnect()
+  introObserver = null
+})
+
 // Diagram / code-copy hosts mount after their markdown pass, which changes the
 // height — re-measure on every tick so the clamp follows the real content.
 watch(markdownTick, () => void nextTick(measureIntro))

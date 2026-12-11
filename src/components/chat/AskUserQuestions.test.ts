@@ -72,21 +72,24 @@ async function flush() {
  */
 function stubResizeObserver() {
   const original = globalThis.ResizeObserver
-  let callback: ResizeObserverCallback | null = null
+  // 组件会挂两个 observer（卡片宽度、intro 高度），回调都收着，`emit` 一起触发。
+  const callbacks: ResizeObserverCallback[] = []
   class Stub {
     constructor(cb: ResizeObserverCallback) {
-      callback = cb
+      callbacks.push(cb)
     }
     observe() {}
     unobserve() {}
     disconnect() {
-      callback = null
+      callbacks.length = 0
     }
   }
   globalThis.ResizeObserver = Stub as unknown as typeof ResizeObserver
   return {
     emit(width: number) {
-      callback?.([{ contentRect: { width } } as ResizeObserverEntry], {} as ResizeObserver)
+      for (const cb of [...callbacks]) {
+        cb([{ contentRect: { width } } as ResizeObserverEntry], {} as ResizeObserver)
+      }
     },
     restore() {
       globalThis.ResizeObserver = original
@@ -870,8 +873,7 @@ describe('ask_user intro collapse', () => {
     expect(toggle?.textContent).toContain('展开前面 77 行')
   })
 
-  it('expands on click and keeps a way back', async () => {
-    const call = reactive(withIntro('第一行\n\n第二行'))
+  it('expands on click and keeps a way back', async () => {    const call = reactive(withIntro('第一行\n\n第二行'))
     const host = mount(call)
     await flush()
 
@@ -888,5 +890,31 @@ describe('ask_user intro collapse', () => {
     // The cap is gone, so a fresh measure would report "fits" — the toggle has
     // to survive that, otherwise the block can never be collapsed again.
     expect(host.querySelector('.ask-intro-toggle')?.textContent).toContain('收起')
+  })
+
+  /**
+   * `max-height` 里有 `70vh`，内容也会随窗口重排：只在 markdown tick 时重测，
+   * 拉宽窗口后按钮上「前面 N 行」就是旧数字，`scrollTop` 也不会重新贴底。
+   */
+  it('re-measures when the box resizes', async () => {
+    const ro = stubResizeObserver()
+    try {
+      const host = mount(withIntro('第一行\n\n第二行'))
+      await flush()
+
+      const intro = host.querySelector('.ask-card-md') as HTMLElement
+      stubOverflow(intro, 1200, 480)
+      ro.emit(640)
+      await flush()
+      expect(host.querySelector('.ask-intro-toggle')?.textContent).toContain('展开前面 30 行')
+
+      // 窗口拉高：同样内容可见行数变多，隐藏行数要跟着少。
+      stubOverflow(intro, 1200, 720)
+      ro.emit(640)
+      await flush()
+      expect(host.querySelector('.ask-intro-toggle')?.textContent).toContain('展开前面 20 行')
+    } finally {
+      ro.restore()
+    }
   })
 })

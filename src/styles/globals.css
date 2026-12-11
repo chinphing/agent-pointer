@@ -745,9 +745,10 @@
    rather than overlaying a colour: `.ask-card-md` paints card fill + hover@40,
    so any hard-coded gradient stop would be off in one of the two themes. */
 .ask-intro-clamped {
-  /* 80 lines at the 24px card rhythm, but never taller than most of a window:
-     a 1920px block would just move the scroll problem one level down. */
-  max-height: min(calc(80 * 24px), 70vh);
+  /* 20 lines at the 24px card rhythm ≈ one screen ≈ 1000 CJK characters. The
+     old 80 was ~3900 characters: it never fired, so the block was never
+     collapsed at all. The `70vh` guard only bites on a very short window. */
+  max-height: min(calc(20 * 24px), 70vh);
   overflow: hidden;
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 64px);
   mask-image: linear-gradient(to bottom, transparent 0, #000 64px);

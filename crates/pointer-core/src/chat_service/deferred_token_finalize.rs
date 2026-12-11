@@ -64,20 +64,33 @@ impl DeferredTokenFinalizeStore {
     }
 }
 
+/// 轮末结算：先同步落库，再把补发上报甩到后台。
+///
+/// `Done` 事件是前端「状态按钮」和「完成提示音」的共同触发点，补发上报不得挡在它前面：
+/// 历史积压可能几十条，每条都要等平台响应（生产实测一次 3.39s，29 条全 400），
+/// 串行 await 会让状态按钮和提示音一起晚到。
 async fn finalize_and_flush(
     run_id: &str,
     conversation_id: &str,
     history: &[ChatMessage],
-    auth: &PlatformAuthManager,
+    auth: Arc<PlatformAuthManager>,
 ) {
+    // 同步落库：`Done` 依赖 token 用量已经写库，这一步只写库 + 归档，实测 0.2s。
     if let Err(e) = crate::token_usage_store::finalize_run(run_id, conversation_id, history) {
         log::warn!(
             "token_usage_store: finalize_run failed run_id={run_id} conversation_id={conversation_id}: {e}"
         );
     }
-    if let Err(e) = crate::token_usage_store::flush_unsent_reports(auth).await {
-        log::warn!("token_usage_store: flush after finalize failed run_id={run_id}: {e}");
-    }
+    // 补发放后台：Done 是状态按钮和提示音的共同触发点，补发不得挡在它前面。
+    // 失败只记日志，下轮开头（或下次轮末）还会再补。
+    let run_id = run_id.to_string();
+    tokio::spawn(async move {
+        if let Err(e) = crate::token_usage_store::flush_unsent_reports(auth.as_ref()).await {
+            log::warn!(
+                "token_usage_store: background flush after finalize failed run_id={run_id}: {e}"
+            );
+        }
+    });
 }
 
 /// Lead `run_chat` end: finalize now, or park until background jobs for `run_id` clear.
@@ -117,7 +130,7 @@ pub async fn on_parent_run_finished(
     };
 
     log::info!("token_usage_store: finalize_run immediate run_id={run_id} conversation_id={cid}");
-    finalize_and_flush(run_id, &cid, history, state.active_platform_auth().as_ref()).await;
+    finalize_and_flush(run_id, &cid, history, state.active_platform_auth()).await;
 }
 
 /// After a background job reaches a terminal status, finalize if parent already ended
@@ -133,13 +146,7 @@ pub async fn on_background_job_finished(state: &AppState, run_id: &str) {
         "token_usage_store: finalize_run after background idle run_id={run_id} conversation_id={conversation_id}"
     );
     // Deferred path: no lead history snapshot (billing does not require archive).
-    finalize_and_flush(
-        run_id,
-        &conversation_id,
-        &[],
-        state.active_platform_auth().as_ref(),
-    )
-    .await;
+    finalize_and_flush(run_id, &conversation_id, &[], state.active_platform_auth()).await;
 }
 
 /// `JobSupervisor::finish` then maybe finalize deferred token usage for that run.

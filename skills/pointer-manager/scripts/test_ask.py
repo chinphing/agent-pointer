@@ -258,6 +258,25 @@ class UploadTest(unittest.TestCase):
             "从 spec 文件重建后不能把附件能力丢掉",
         )
 
+    def test_two_upload_entries_on_one_question_is_rejected(self) -> None:
+        with self.assertRaises(AskError) as ctx:
+            Ask().enum(
+                "Q1",
+                "差旅费",
+                options=[
+                    {"label": "上传材料", "value": "upload", "opens_upload": True},
+                    {"label": "已知晓", "value": "ack"},
+                ],
+                allow_upload=True,
+            ).args()
+        self.assertIn("opens_upload", str(ctx.exception))
+
+    def test_allow_upload_alone_is_fine(self) -> None:
+        data = Ask().enum(
+            "Q1", "发票", options=[("已重开", "reissued"), ("已知晓", "ack")], allow_upload=True
+        ).args()
+        self.assertTrue(data["questions"][0]["allow_upload"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

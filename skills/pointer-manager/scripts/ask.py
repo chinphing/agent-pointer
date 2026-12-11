@@ -246,6 +246,14 @@ class Ask:
             elif question.options or question.multi_select:
                 _fail(path, "只有 enum 能带 options / multi_select")
 
+            # 两个入口都开着，卡片上会同时出现回形针和「上传材料」——同一件事
+            # 两个按钮，用户不知道该点哪个。留一个。
+            if question.allow_upload and any(o.opens_upload for o in question.options):
+                _fail(
+                    f"{path}.allow_upload",
+                    "这题已有 opens_upload 选项，不要再设 allow_upload（入口二选一）",
+                )
+
     def _check_enum_default(self, path: str, question: Question) -> None:
         """`default` must name a real option, by value/label or 1-based index."""
         if _is_blank_default(question.default):

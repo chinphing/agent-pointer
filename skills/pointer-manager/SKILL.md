@@ -127,6 +127,9 @@ card.write("out/ask.json")   # -> {"file": "out/ask.json"}
 - `id` 按顺序写 `Q1`、`Q2`、`Q3`，会显示在卡片上；不写也自动这么编。只有用户
   明确要求某种 id 格式时才改。
 - `timeout_secs` 不写就是默认（等 600 秒），别照抄 `0`。
+- 要让用户传文件（报销凭证、截图之类）：选项写成 `{"label": "上传材料", "opens_upload": True}`
+  ——点它直接开选择器；题目没有这种选项时用 `allow_upload=True` 挂回形针。二选一，别都写。
+  模型从 `files[题目 id]` 拿到 `name` / `size_bytes` / `ref`，`ref` 可直接喂 `media_understand`。
 - 字段、三种问法（工具调用 / 围栏 / file 指针）、答案结构：见 `references/ask-card.md`
 - 自测：`python3 scripts/test_ask.py`
 

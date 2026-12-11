@@ -70,8 +70,7 @@ ask.py fence spec.json             # 打印围栏块
       options=[("已重开", "reissued"), ("已知晓", "ack")], allow_upload=True)
 ```
 
-模型拿到的是 `files[题目 id]`，每项带 `name`、`size_bytes`、`ref`；`ref` 可直接交给
-`media_understand`。附件是逐题的——不要指望一个文件对应多题。
+模型拿到的是 `files[题目 id]`，见下面「答案」一节。
 
 ## 预填 `default`
 
@@ -124,6 +123,18 @@ ask.py fence spec.json             # 打印围栏块
 
 多选返回数组。部分作答是正常的：跳过的问题不要编值，`unanswered` 里列着。
 
+用户传了附件时多一个 `files`，按题目 id 归组；没有附件的题不出现。只有附件、没选选项
+的题不算 `unanswered`：
+
+```json
+{ "answers": { "Q1": { "label": "上传材料", "value": "upload" } },
+  "files": { "Q1": [ { "name": "车票-0513.pdf", "size_bytes": 1003520,
+                       "ref": "pointer-media://data:attachments/<会话>/<id>_车票-0513.pdf" } ] },
+  "unanswered": ["Q2"] }
+```
+
+`ref` 直接传给 `media_understand` 的 `refs` 就能读。文件是逐题的，别指望一个文件对应多题。
+
 ## 校验清单
 
 `ask.py` 会拦住这些，手写 JSON 时自己对照：
@@ -133,6 +144,7 @@ ask.py fence spec.json             # 打印围栏块
 - enum 选项 2–6 个，答案值同题内不重复
 - 非 enum 不能带 `options` / `multi_select`
 - `default` 必须是选项值/标签，或 1–选项数 的序号；单选只收 1 个
+- 附件入口二选一：有了 `opens_upload` 选项就不要再设 `allow_upload`
 - `timeout_secs` 不能为负
 
 ## 示例

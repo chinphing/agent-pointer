@@ -855,10 +855,9 @@ describe('ask_user intro collapse', () => {
   const withIntro = (intro: string) =>
     toolCall({ arguments: JSON.stringify({ ...QUESTIONS, intro }) })
 
-  function stubOverflow(el: HTMLElement, scrollHeight: number, clientHeight: number) {
-    Object.defineProperty(el, 'scrollHeight', { configurable: true, value: scrollHeight })
-    Object.defineProperty(el, 'clientHeight', { configurable: true, value: clientHeight })
-  }
+  // 固定切法：头 3 块、尾 5 块，块高不参与判断。
+  const longIntro = (n: number) =>
+    Array.from({ length: n }, (_, i) => `第 ${i + 1} 段。`).join('\n\n')
 
   it('leaves a short intro alone', async () => {
     const host = mount(withIntro('回滚窗口 30 分钟。'))
@@ -869,71 +868,84 @@ describe('ask_user intro collapse', () => {
     expect(host.querySelector('.ask-intro-clamped')).toBeNull()
   })
 
-  it('clamps a long intro to its tail and says how many lines are hidden', async () => {
-    const call = reactive(withIntro('第一行\n\n第二行'))
-    const host = mount(call)
+  it('collapses a long intro to its head and tail', async () => {
+    const host = mount(withIntro(longIntro(20)))
     await flush()
 
-    const intro = host.querySelector('.ask-intro-fold') as HTMLElement
-    // 2400 - 552 = 1848px of overflow at 24px per line → 77 lines above.
-    stubOverflow(intro, 2400, 552)
-    call.arguments = JSON.stringify({ ...QUESTIONS, intro: '第一行\n\n第二行\n\n第三行' })
-    await flush()
-
-    expect(intro.classList.contains('ask-intro-clamped')).toBe(true)
-    // Pinned to the bottom: the tail is what the user reads first.
-    expect(intro.scrollTop).toBeGreaterThan(0)
-    const toggle = host.querySelector('.ask-intro-toggle')
-    expect(toggle?.textContent).toContain('展开前面 77 行')
+    expect(host.querySelector('.ask-intro-clamped')).toBeTruthy()
+    const head = host.querySelector('.ask-intro-head') as HTMLElement
+    const tail = host.querySelector('.ask-intro-tail') as HTMLElement
+    // 头 3 块：第 2–4 段（第 1 段是常显的首段）。
+    expect(head.textContent).toContain('第 2 段')
+    expect(head.textContent).toContain('第 4 段')
+    expect(head.textContent).not.toContain('第 5 段')
+    // 尾 5 块：第 16–20 段。
+    expect(tail.textContent).toContain('第 16 段')
+    expect(tail.textContent).toContain('第 20 段')
+    expect(tail.textContent).not.toContain('第 15 段')
+    // 中间被收缩的那几块根本不渲染。
+    expect(host.querySelector('.ask-intro-fold')?.textContent).not.toContain('第 8 段')
+    expect(host.querySelector('.ask-intro-toggle')?.textContent).toContain('展开内容')
   })
 
-  it('expands on click and keeps a way back', async () => {
-    const call = reactive(withIntro('第一行\n\n第二行'))
-    const host = mount(call)
+  /** 全是表格：首块不是段落，没有「前提」可提，但头尾照样要折。 */
+  it('collapses an intro made only of tables', async () => {
+    const table = (n: number) =>
+      `| 列一 | 列二 |\n| --- | --- |\n| 第 ${n} 张 | 值 |\n| 第 ${n} 张 | 值 |\n| 第 ${n} 张 | 值 |`
+    const host = mount(withIntro([1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(table).join('\n\n')))
     await flush()
 
-    const intro = host.querySelector('.ask-intro-fold') as HTMLElement
-    stubOverflow(intro, 1200, 552)
-    call.arguments = JSON.stringify({ ...QUESTIONS, intro: '第一行\n\n第二行\n\n第三行' })
+    expect(host.querySelector('.ask-intro-toggle')).toBeTruthy()
+    expect(host.querySelector('.ask-intro-clamped')).toBeTruthy()
+    // 首段常显不生效（没有段落），但第一张和最后一张表格各留一处。
+    expect(host.querySelector('.ask-intro-lead')).toBeNull()
+    expect(host.querySelector('.ask-intro-head')?.textContent).toContain('第 1 张')
+    expect(host.querySelector('.ask-intro-tail')?.textContent).toContain('第 10 张')
+  })
+
+  /** 块数少但块高（列表 / 代码块）：按块数切会判成「不用折」，按高度才折得动。 */
+  it('collapses a mixed intro whose blocks are few but tall', async () => {
+    const intro = [
+      '首段前提。',
+      '## 一、测试目的',
+      '这一段说明测试目的。',
+      '## 二、观察点清单',
+      '1. 第一点\n2. 第二点\n3. 第三点\n4. 第四点\n5. 第五点',
+      '## 三、混排元素',
+      '这一段说明混排。',
+      '- 圆点一\n- 圆点二\n- 圆点三',
+      '> 引用块。',
+      '```text\n第一行缩进内容\n第二行缩进内容\n```'
+    ].join('\n\n')
+    const host = mount(withIntro(intro))
     await flush()
 
-    const toggle = host.querySelector('.ask-intro-toggle') as HTMLElement
-    toggle.click()
+    expect(host.querySelector('.ask-intro-toggle')).toBeTruthy()
+    expect(host.querySelector('.ask-intro-clamped')).toBeTruthy()
+    // 代码块是最底部的一块，必须完整留在 tail 里，不能被切半截。
+    const tail = host.querySelector('.ask-intro-tail') as HTMLElement
+    expect(tail.textContent).toContain('引用块')
+  })
+
+  it('expands to the whole intro and keeps a way back', async () => {
+    const host = mount(withIntro(longIntro(20)))
     await flush()
 
-    expect(intro.classList.contains('ask-intro-clamped')).toBe(false)
-    // The cap is gone, so a fresh measure would report "fits" — the toggle has
-    // to survive that, otherwise the block can never be collapsed again.
+    ;(host.querySelector('.ask-intro-toggle') as HTMLElement).click()
+    await flush()
+
+    const fold = host.querySelector('.ask-intro-fold') as HTMLElement
+    expect(fold.classList.contains('is-expanded')).toBe(true)
+    // 展开后回到完整内容，头尾容器不再存在。
+    expect(host.querySelector('.ask-intro-head')).toBeNull()
+    expect(host.querySelector('.ask-intro-tail')).toBeNull()
+    expect(fold.textContent).toContain('第 8 段')
+    expect(fold.textContent).toContain('第 20 段')
+
     const after = host.querySelector('.ask-intro-toggle') as HTMLElement
-    expect(after.textContent).toContain('收起')
+    expect(after.textContent).toContain('收起内容')
     // 展开后没有遮罩可坐，按钮要回到文档流，否则压住正文第一行。
     expect(after.classList.contains('is-expanded')).toBe(true)
-  })
-
-  /**
-   * `max-height` 里有 `70vh`，内容也会随窗口重排：只在 markdown tick 时重测，
-   * 拉宽窗口后按钮上「前面 N 行」就是旧数字，`scrollTop` 也不会重新贴底。
-   */
-  it('re-measures when the box resizes', async () => {
-    const ro = stubResizeObserver()
-    try {
-      const host = mount(withIntro('第一行\n\n第二行'))
-      await flush()
-
-      const intro = host.querySelector('.ask-intro-fold') as HTMLElement
-      stubOverflow(intro, 1200, 480)
-      ro.emit(640)
-      await flush()
-      expect(host.querySelector('.ask-intro-toggle')?.textContent).toContain('展开前面 30 行')
-
-      // 窗口拉高：同样内容可见行数变多，隐藏行数要跟着少。
-      stubOverflow(intro, 1200, 720)
-      ro.emit(640)
-      await flush()
-      expect(host.querySelector('.ask-intro-toggle')?.textContent).toContain('展开前面 20 行')
-    } finally {
-      ro.restore()
-    }
   })
 
   /**

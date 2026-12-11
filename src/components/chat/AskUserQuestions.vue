@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Check, Loader2, Paperclip, X } from 'lucide-vue-next'
 import type { ToolCall } from '../../types/chat'
@@ -177,30 +177,52 @@ const markdownHtml = (text?: string) => (text ? parseMarkdown(text) : '')
 const introHtml = computed(() => markdownHtml(args.value?.intro))
 const outroHtml = computed(() => markdownHtml(args.value?.outro))
 
+/** 折叠态固定显示：头部 3 块、尾部 5 块，中间不渲染。块高不参与判断。 */
+const INTRO_HEAD_BLOCKS = 3
+const INTRO_TAIL_BLOCKS = 5
+
 /**
- * 首段常显：折叠到尾部会把前提藏掉（「这次改动影响线上结算」），而那正是判断
- * 要不要继续的依据。首段只取**第一个 `<p>`** —— 表格 / 代码块 / 列表被截成三行
- * 没有意义，那种情况整块按原样折叠。
+ * 首段常显 + 头尾折叠：折叠态只渲染「内容最顶部 N 块」和「最底部 M 块」，
+ * 中间被收缩的部分直接不渲染，两端向中间的按钮渐隐 / 渐显。
+ *
+ * 首段只取**第一个 `<p>`**：表格 / 代码块 / 列表开头时没有「前提段落」可提，
+ * 但头尾照样按块数折，不受块类型影响。
  */
-function splitIntro(html: string): { lead: string; rest: string } {
-  const whole = { lead: '', rest: html }
+function splitIntro(html: string): { lead: string; head: string; tail: string; rest: string } {
+  const whole = { lead: '', head: '', tail: '', rest: html }
   if (!html || typeof DOMParser === 'undefined') return whole
   const doc = new DOMParser().parseFromString(
     `<div id="intro-root">${html}</div>`,
     'text/html'
   )
   const root = doc.getElementById('intro-root')
-  const first = root?.firstElementChild
-  // 只有一块就没得拆：拆了等于把整段提成「常显」，折叠区反而空了。
-  if (!root || !first || root.children.length < 2 || first.tagName !== 'P') return whole
-  const lead = first.outerHTML
-  first.remove()
-  return { lead, rest: root.innerHTML }
+  if (!root) return whole
+  const first = root.firstElementChild
+  // 首段常显只对 `<p>` 生效；表格 / 代码块开头时没有「前提段落」可提，
+  // 但头尾照样要折 —— 否则整张全是表格的 intro 就永远摊开。
+  const lead =
+    first && first.tagName === 'P' && root.children.length >= 2 ? first.outerHTML : ''
+  if (lead && first) first.remove()
+  const rest = root.innerHTML
+  const blocks = [...root.children]
+  const headN = Math.min(INTRO_HEAD_BLOCKS, blocks.length)
+  const tailN = Math.min(INTRO_TAIL_BLOCKS, blocks.length - headN)
+  // 头尾已经接上，中间没有可收缩的内容 —— 整段按原样显示，不出按钮。
+  if (headN + tailN >= blocks.length) {
+    return { lead, head: '', tail: '', rest }
+  }
+  const head = blocks.slice(0, headN).map(el => el.outerHTML).join('')
+  const tail = blocks.slice(blocks.length - tailN).map(el => el.outerHTML).join('')
+  return { lead, head, tail, rest }
 }
 
 const introParts = computed(() => splitIntro(introHtml.value))
 const introLeadHtml = computed(() => introParts.value.lead)
 const introRestHtml = computed(() => introParts.value.rest)
+const introHeadHtml = computed(() => introParts.value.head)
+const introTailHtml = computed(() => introParts.value.tail)
+/** 块数超过「头 + 尾」才折：否则中间没有可收缩的内容。 */
+const introFoldable = computed(() => introParts.value.head !== '')
 
 /**
  * `detail` is a footnote, not body copy: collapsed by default, and only the
@@ -237,60 +259,14 @@ useMarkdownMermaid(bodyRef, markdownTick)
 useMarkdownExternalLinks(bodyRef, markdownTick)
 
 /**
- * Long `intro` collapses to its last lines: the tail of a rule list is the
- * operative part, and the top mask makes the cut visible. `max-height` lives
- * in CSS (`.ask-intro-clamped`); this side only measures whether it bites and
- * keeps the box pinned to the bottom.
- *
- * `introOverflows` is sticky on purpose — expanding drops the cap, so a
- * re-measure would report "fits" and take away the 收起 button.
+ * 折叠态只渲染「头 N 块 + 尾 M 块」，中间不渲染 —— 所以折叠与否由块数决定，
+ * 不需要测量高度。`introExpanded` 只控制展开后回到完整内容。
  */
-const introRef = ref<HTMLElement | null>(null)
 const introExpanded = ref(false)
-const introOverflows = ref(false)
-const introHiddenLines = ref(0)
-/** `line-height` from `.ask-card-md.md-body`; used to phrase "前面 N 行". */
-const INTRO_LINE_PX = 24
-
-function measureIntro() {
-  const el = introRef.value
-  if (!el || introExpanded.value) return
-  const hidden = el.scrollHeight - el.clientHeight
-  introOverflows.value = hidden > 1
-  introHiddenLines.value = hidden > 1 ? Math.max(1, Math.round(hidden / INTRO_LINE_PX)) : 0
-  // `overflow: hidden` still scrolls programmatically — that is what puts the
-  // tail in view without turning the intro into a scroll box.
-  if (hidden > 1) el.scrollTop = el.scrollHeight
-}
 
 function toggleIntro() {
   introExpanded.value = !introExpanded.value
-  if (!introExpanded.value) void nextTick(measureIntro)
 }
-
-/**
- * 可见高度取决于 `max-height` 里的 `70vh` 和内容自身的重排：窗口拉高拉矮、
- * 图片加载完、字体换掉都会变。只靠 markdown tick 重测，窗口变化后按钮上的
- * 「前面 N 行」就是旧数字，`scrollTop` 也不会重新贴底。
- */
-let introObserver: ResizeObserver | null = null
-
-onMounted(() => {
-  void nextTick(measureIntro)
-  const el = introRef.value
-  if (!el || typeof ResizeObserver === 'undefined') return
-  introObserver = new ResizeObserver(() => measureIntro())
-  introObserver.observe(el)
-})
-
-onBeforeUnmount(() => {
-  introObserver?.disconnect()
-  introObserver = null
-})
-
-// Diagram / code-copy hosts mount after their markdown pass, which changes the
-// height — re-measure on every tick so the clamp follows the real content.
-watch(markdownTick, () => void nextTick(measureIntro))
 
 /**
  * Layout budget comes from the measured card width: a constant can only be
@@ -720,16 +696,25 @@ async function submit() {
       <!-- 前提常显：它决定用户要不要继续读，不能被折叠吃掉。 -->
       <div v-if="introLeadHtml" class="ask-intro-lead" v-html="introLeadHtml" />
       <div class="ask-intro-fold-wrap">
+        <!-- 折叠态：头 N 块 + 尾 M 块，中间不渲染。两端由 wrap 的伪元素做渐隐 / 渐显。 -->
         <div
-          ref="introRef"
+          v-if="introFoldable && !introExpanded"
+          class="ask-intro-fold ask-intro-clamped"
+        >
+          <div class="ask-intro-head" v-html="introHeadHtml" />
+          <div class="ask-intro-tail" v-html="introTailHtml" />
+        </div>
+        <!-- 展开态 / 短内容：完整渲染。 -->
+        <div
+          v-else
           class="ask-intro-fold"
-          :class="introOverflows && !introExpanded ? 'ask-intro-clamped' : ''"
+          :class="introExpanded ? 'is-expanded' : ''"
           v-html="introRestHtml"
         />
-        <!-- Sits above the mask, so it stays legible over faded text and does not
-             add height when it toggles. -->
+        <!-- Sits above the fade, so it stays legible over it and does not add
+             height when it toggles. -->
         <button
-          v-if="introOverflows"
+          v-if="introFoldable"
           type="button"
           class="ask-intro-toggle"
           :class="introExpanded ? 'is-expanded' : ''"
@@ -738,7 +723,7 @@ async function submit() {
           {{
             introExpanded
               ? t('chat.askUserIntroCollapse')
-              : t('chat.askUserIntroExpand', { n: introHiddenLines })
+              : t('chat.askUserIntroExpand')
           }}
         </button>
       </div>

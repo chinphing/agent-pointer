@@ -1,19 +1,35 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Check, Loader2 } from 'lucide-vue-next'
+import { Check, Loader2, Paperclip, X } from 'lucide-vue-next'
 import type { ToolCall } from '../../types/chat'
 import { submitAskUser } from '../../lib/api'
 import {
+  askUserAcceptsFiles,
+  askUserHasUploadOption,
+  defaultText,
+  defaultValues,
   parseAskUserAnswers,
   parseAskUserArgs,
   parseAskUserSelection,
   type AskUserAnswer,
+  type AskUserAnsweredFile,
   type AskUserArgs,
+  type AskUserFile,
   type AskUserOption,
   type AskUserQuestion
 } from '../../lib/askUser'
-import { parseInlineMarkdown, parseMarkdown } from '../../lib/markdownConfig'
+import { storeAskUserFiles, type AskUserPick } from '../../lib/askUserUpload'
+import { isSupportedChatAttachmentFile } from '../../lib/attachmentSupport'
+import { isTauriRuntime } from '../../lib/runtime'
+import { getLocalFileSize } from '../../lib/tauri'
+import { usePlatformAuthStore } from '../../stores/platformAuth'
+import { parseMarkdown } from '../../lib/markdownConfig'
+import {
+  DEFAULT_CONTROL_EM,
+  controlEmFromCardWidth,
+  isInlineQuestion
+} from '../../lib/askUserLayout'
 import { useMarkdownCodeCopy } from '../../composables/useMarkdownCodeCopy'
 import { useMarkdownCharts } from '../../composables/useMarkdownCharts'
 import { useMarkdownSvgs } from '../../composables/useMarkdownSvgs'
@@ -35,7 +51,11 @@ const props = defineProps<{
 const emit = defineEmits<{ submitted: [labels: string[]] }>()
 
 const args = computed(
-  () => props.args ?? (props.toolCall ? parseAskUserArgs(props.toolCall.arguments) : null)
+  () =>
+    props.args ??
+    (props.toolCall
+      ? parseAskUserArgs(props.toolCall.resolvedArguments ?? props.toolCall.arguments)
+      : null)
 )
 const questions = computed<AskUserQuestion[]>(() => args.value?.questions ?? [])
 
@@ -79,12 +99,18 @@ const answersViaMessage = computed(() => replyMode.value !== 'waiter')
 /**
  * Fence cards have no waiter at all — they are not "timed out", so they get
  * their own wording instead of the late-answer hint.
+ *
+ * A lone question never has a "rest to answer later", so the partial hint would
+ * be a lie there. The timeout and non-blocking variants still carry real
+ * information and stay.
  */
 const footerHint = computed(() => {
-  if (!props.toolCall) return t('chat.askUserFenceHint')
+  if (!props.toolCall) {
+    return isLone.value ? t('chat.askUserAsyncHint') : t('chat.askUserFenceHint')
+  }
   if (replyMode.value === 'late') return t('chat.askUserLateHint')
   if (replyMode.value === 'async') return t('chat.askUserAsyncHint')
-  return t('chat.askUserPartialHint')
+  return isLone.value ? '' : t('chat.askUserPartialHint')
 })
 
 const values = ref<Record<string, string>>({})
@@ -92,70 +118,201 @@ const submitting = ref(false)
 const submitted = ref(false)
 const error = ref('')
 
+/** Files attached to each question, keyed by question id. */
+const filesByQuestion = ref<Record<string, AskUserFile[]>>({})
+/** Question whose file picker is open right now; its option reads「选择文件…」. */
+const pickingFor = ref<string | null>(null)
+const fileError = ref('')
+
+/** Files already attached in a finished ask, read back from the tool result. */
+const completedFiles = computed<Record<string, AskUserAnsweredFile[]>>(() => {
+  const raw = props.toolCall?.result
+  if (!raw?.trim()) return {}
+  try {
+    const parsed = JSON.parse(raw) as {
+      answers?: Record<string, unknown>
+      /** Older results kept the files in a sibling map. */
+      files?: Record<string, AskUserAnsweredFile[]>
+    }
+    const out: Record<string, AskUserAnsweredFile[]> = {}
+    for (const [id, entry] of Object.entries(parsed.answers ?? {})) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      const files = (entry as { files?: unknown }).files
+      if (Array.isArray(files) && files.length > 0) out[id] = files as AskUserAnsweredFile[]
+    }
+    for (const [id, files] of Object.entries(parsed.files ?? {})) {
+      if (!out[id] && Array.isArray(files) && files.length > 0) out[id] = files
+    }
+    return out
+  } catch {
+    return {}
+  }
+})
+
+function filesFor(question: AskUserQuestion): (AskUserFile | AskUserAnsweredFile)[] {
+  if (isCompleted.value) return completedFiles.value[question.id] ?? []
+  return filesByQuestion.value[question.id] ?? []
+}
+
+/** Both shapes render here: the pending picker and the answered echo. */
+function fileNameOf(file: AskUserFile | AskUserAnsweredFile): string {
+  return 'fileName' in file ? file.fileName : file.name
+}
+
+function fileKeyOf(file: AskUserFile | AskUserAnsweredFile): string {
+  if ('ref' in file && file.ref) return file.ref
+  return 'ref_uri' in file ? file.ref_uri : fileNameOf(file)
+}
+
+/**
+ * The paperclip is the fallback entry. An `opens_upload` option already is one,
+ * and showing both would make the user guess which of the two does what.
+ */
+function needsPaperclip(question: AskUserQuestion): boolean {
+  return askUserAcceptsFiles(question) && !askUserHasUploadOption(question)
+}
+
 const bodyRef = ref<HTMLElement | null>(null)
 const markdownHtml = (text?: string) => (text ? parseMarkdown(text) : '')
 const introHtml = computed(() => markdownHtml(args.value?.intro))
 const outroHtml = computed(() => markdownHtml(args.value?.outro))
-const descriptionHtml = (question: AskUserQuestion) => markdownHtml(question.description)
 
-useMarkdownCodeCopy(bodyRef, () => introHtml.value)
-useMarkdownCharts(bodyRef, () => introHtml.value)
-useMarkdownSvgs(bodyRef, () => introHtml.value)
-useMarkdownMermaid(bodyRef, () => introHtml.value)
-useMarkdownExternalLinks(bodyRef, () => introHtml.value)
+/** 折叠态固定显示：头部 3 块、尾部 5 块，中间不渲染。块高不参与判断。 */
+const INTRO_HEAD_BLOCKS = 3
+const INTRO_TAIL_BLOCKS = 5
 
 /**
- * Layout budget, in `em` of the 12.5px label font.
+ * 首段常显 + 头尾折叠：折叠态只渲染「内容最顶部 N 块」和「最底部 M 块」，
+ * 中间被收缩的部分直接不渲染，两端向中间的按钮渐隐 / 渐显。
  *
- * A question stays on one line (label left, control right) only while the whole
- * option set still fits the control column. Chips are measured by their own
- * text plus padding and the gaps between them — a per-option limit would let
- * six short options overflow, and an aggregate limit on raw character count
- * would ignore that a CJK glyph is twice as wide as an ASCII one.
+ * 首段只取**第一个 `<p>`**：表格 / 代码块 / 列表开头时没有「前提段落」可提，
+ * 但头尾照样按块数折，不受块类型影响。
  */
-const CONTROL_EM = 26
-const CHIP_PADDING_EM = 1.7
-const GAP_EM = 0.5
-
-function textEm(text: string): number {
-  let total = 0
-  for (const char of text) {
-    total += /[\u1100-\u11ff\u2e80-\u9fff\ua960-\ua97f\uac00-\ud7ff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/.test(char)
-      ? 1
-      : 0.56
+function splitIntro(html: string): { lead: string; head: string; tail: string; rest: string } {
+  const whole = { lead: '', head: '', tail: '', rest: html }
+  if (!html || typeof DOMParser === 'undefined') return whole
+  const doc = new DOMParser().parseFromString(
+    `<div id="intro-root">${html}</div>`,
+    'text/html'
+  )
+  const root = doc.getElementById('intro-root')
+  if (!root) return whole
+  const first = root.firstElementChild
+  // 首段常显只对 `<p>` 生效；表格 / 代码块开头时没有「前提段落」可提，
+  // 但头尾照样要折 —— 否则整张全是表格的 intro 就永远摊开。
+  const lead =
+    first && first.tagName === 'P' && root.children.length >= 2 ? first.outerHTML : ''
+  if (lead && first) first.remove()
+  const rest = root.innerHTML
+  const blocks = [...root.children]
+  const headN = Math.min(INTRO_HEAD_BLOCKS, blocks.length)
+  const tailN = Math.min(INTRO_TAIL_BLOCKS, blocks.length - headN)
+  // 头尾已经接上，中间没有可收缩的内容 —— 整段按原样显示，不出按钮。
+  if (headN + tailN >= blocks.length) {
+    return { lead, head: '', tail: '', rest }
   }
-  return total
+  const head = blocks.slice(0, headN).map(el => el.outerHTML).join('')
+  const tail = blocks.slice(blocks.length - tailN).map(el => el.outerHTML).join('')
+  return { lead, head, tail, rest }
 }
 
-function chipCost(options: AskUserOption[]): number {
-  if (options.length === 0) return 0
-  const chips = options.reduce((sum, option) => sum + textEm(option.label) + CHIP_PADDING_EM, 0)
-  return chips + GAP_EM * (options.length - 1)
+const introParts = computed(() => splitIntro(introHtml.value))
+const introLeadHtml = computed(() => introParts.value.lead)
+const introRestHtml = computed(() => introParts.value.rest)
+const introHeadHtml = computed(() => introParts.value.head)
+const introTailHtml = computed(() => introParts.value.tail)
+/** 块数超过「头 + 尾」才折：否则中间没有可收缩的内容。 */
+const introFoldable = computed(() => introParts.value.head !== '')
+
+/**
+ * `detail` is a footnote, not body copy: collapsed by default, and only the
+ * opened ones need their markdown processed. Keyed by question id and dropped
+ * on reload — the answer never depends on it.
+ */
+const openDetails = ref<string[]>([])
+const isDetailOpen = (question: AskUserQuestion) => openDetails.value.includes(question.id)
+function toggleDetail(question: AskUserQuestion) {
+  openDetails.value = isDetailOpen(question)
+    ? openDetails.value.filter(id => id !== question.id)
+    : [...openDetails.value, question.id]
 }
+const detailHtml = (question: AskUserQuestion) => markdownHtml(question.detail)
+const detailTick = computed(() =>
+  questions.value
+    .filter(question => question.detail && isDetailOpen(question))
+    .map(question => detailHtml(question))
+    .join('\u0000')
+)
+
+/**
+ * `bodyRef` covers the whole wrapper (intro + card + outro), so the tick source
+ * must cover both markdown blocks — an outro-only change would otherwise leave
+ * its hosts unprocessed. An opened detail joins the same tick, otherwise its
+ * code-copy buttons and diagrams would mount unprocessed.
+ */
+const markdownTick = () => `${introHtml.value}\u0000${outroHtml.value}\u0000${detailTick.value}`
+
+useMarkdownCodeCopy(bodyRef, markdownTick)
+useMarkdownCharts(bodyRef, markdownTick)
+useMarkdownSvgs(bodyRef, markdownTick)
+useMarkdownMermaid(bodyRef, markdownTick)
+useMarkdownExternalLinks(bodyRef, markdownTick)
+
+/**
+ * 折叠态只渲染「头 N 块 + 尾 M 块」，中间不渲染 —— 所以折叠与否由块数决定，
+ * 不需要测量高度。`introExpanded` 只控制展开后回到完整内容。
+ */
+const introExpanded = ref(false)
+
+function toggleIntro() {
+  introExpanded.value = !introExpanded.value
+}
+
+/**
+ * Layout budget comes from the measured card width: a constant can only be
+ * right for one window size. See `lib/askUserLayout.ts` for the arithmetic.
+ */
+const cardRef = ref<HTMLElement | null>(null)
+const cardWidth = ref(0)
+let cardObserver: ResizeObserver | null = null
+
+const controlEm = computed(
+  () => controlEmFromCardWidth(cardWidth.value) ?? DEFAULT_CONTROL_EM
+)
+
+onMounted(() => {
+  const el = cardRef.value
+  if (!el) return
+  cardWidth.value = el.clientWidth
+  // Layout-less environments (and older webviews) simply keep the fallback.
+  if (typeof ResizeObserver === 'undefined') return
+  cardObserver = new ResizeObserver(entries => {
+    const entry = entries[0]
+    if (entry) cardWidth.value = entry.contentRect.width
+  })
+  cardObserver.observe(el)
+})
+
+onBeforeUnmount(() => {
+  cardObserver?.disconnect()
+  cardObserver = null
+})
 
 /** One line when the whole set fits the control column, otherwise stacked rows. */
 function isInline(question: AskUserQuestion): boolean {
-  if (isCompleted.value) {
-    // A read-only answer never truncates: long text drops to its own row.
-    const answers = completedList(question)
-    if (answers.length === 0) return true
-    const cost = answers.reduce((sum, item) => sum + textEm(item.label) + CHIP_PADDING_EM, 0)
-    return cost <= CONTROL_EM / 2
-  }
-  if (question.kind === 'boolean') return true
-  if (question.kind !== 'enum') return true
-  return chipCost(question.options) <= CONTROL_EM
+  return isInlineQuestion(question, {
+    controlEm: controlEm.value,
+    completedLabels: isCompleted.value ? completedList(question).map(item => item.label) : null
+  })
 }
 
 /** Prefill from `default` once, without stomping what the user typed. */
 function ensureDefaults() {
   for (const question of questions.value) {
     if (values.value[question.id] !== undefined) continue
-    const preset = question.default ?? ''
-    const option = question.options.find(
-      item => (item.value ?? item.label) === preset || item.label === preset
-    )
-    values.value[question.id] = option ? (option.value ?? option.label) : preset
+    // One resolver covers every control: an index, a label, a boolean, or the
+    // array a multi-select needs.
+    values.value[question.id] = defaultValues(question).join('\u0001')
   }
 }
 ensureDefaults()
@@ -174,7 +331,43 @@ function optionValue(option: AskUserOption): string {
 }
 
 function isPicked(question: AskUserQuestion, value: string): boolean {
-  return valueOf(question) === value
+  const current = valueOf(question)
+  if (!current) return false
+  // A multi-select stores its picks joined by `\u0001`; comparing the whole
+  // string would uncheck the first option the moment a second one is added.
+  if (!question.multiSelect) return current === value
+  return current.split('\u0001').includes(value)
+}
+
+/** True when the current value is free text, i.e. not one of the listed options. */
+function isOtherPicked(question: AskUserQuestion): boolean {
+  const value = valueOf(question)
+  if (!value) return false
+  const values = value.split('\u0001').filter(Boolean)
+  return values.some(item => !question.options.some(option => optionValue(option) === item))
+}
+
+/** Only the free-text portion, so the box does not echo a picked option. */
+function otherValue(question: AskUserQuestion): string {
+  return valueOf(question)
+    .split('\u0001')
+    .filter(item => item && !question.options.some(option => optionValue(option) === item))
+    .join(' ')
+}
+
+/**
+ * Typing replaces the free-text portion and keeps any picked options, so a
+ * multi-select can hold "选项A" and a typed answer at the same time.
+ */
+function setOther(question: AskUserQuestion, text: string) {
+  const picked = valueOf(question)
+    .split('\u0001')
+    .filter(item => item && question.options.some(option => optionValue(option) === item))
+  const typed = text.trim()
+  const next = question.multiSelect
+    ? (typed ? [...picked, text] : picked).join('\u0001')
+    : text
+  setValue(question, next)
 }
 
 function pick(question: AskUserQuestion, value: string) {
@@ -186,23 +379,150 @@ function pick(question: AskUserQuestion, value: string) {
     if (index >= 0) current.splice(index, 1)
     else current.push(value)
     next = current.join('\u0001')
+  } else if (isPicked(question, value) && autoSubmits.value) {
+    // A lone single-select hides the submit button, so a second click on the
+    // picked row has to mean "confirm" — otherwise a prefilled `default` could
+    // never be submitted at all.
+    void submit()
+    return
   } else {
     next = isPicked(question, value) ? '' : value
   }
   setValue(question, next)
   // A lone single-select question behaves like the old card: picking is answering.
-  if (next && questions.value.length === 1 && !question.multiSelect) void submit()
+  if (next && autoSubmits.value) void submit()
 }
 
-/** Boolean questions reuse the option rows without carrying descriptions. */
+/** One file the user picked, or a cancelled picker (empty list). */
+async function pickLocalFiles(): Promise<AskUserPick[]> {
+  const { open } = await import('@tauri-apps/plugin-dialog')
+  const selected = await open({ multiple: true })
+  if (!selected) return []
+  const paths = typeof selected === 'string' ? [selected] : selected
+  const picks: AskUserPick[] = []
+  for (const path of paths) {
+    const name = path.split(/[\\/]/).pop()?.trim() || 'file'
+    if (!isSupportedChatAttachmentFile({ name, size: 0, type: '' })) {
+      fileError.value = t('chat.askUserFileUnsupported', { name })
+      continue
+    }
+    const sizeBytes = await getLocalFileSize(path).catch(() => 0)
+    picks.push({ name, sizeBytes, path })
+  }
+  return picks
+}
+
+const webInput = ref<HTMLInputElement | null>(null)
+let resolveWebPick: ((files: File[]) => void) | null = null
+
+function pickWebFiles(): Promise<AskUserPick[]> {
+  const input = webInput.value
+  if (!input) return Promise.resolve([])
+  input.value = ''
+  return new Promise(resolve => {
+    resolveWebPick = files =>
+      resolve(files.map(file => ({ name: file.name, sizeBytes: file.size, file })))
+    // A cancelled dialog fires nothing at all; the window regaining focus is the
+    // only signal that it closed without a selection.
+    const onFocus = () => {
+      window.removeEventListener('focus', onFocus)
+      setTimeout(() => {
+        const done = resolveWebPick
+        if (!done) return
+        resolveWebPick = null
+        done([])
+      }, 300)
+    }
+    window.addEventListener('focus', onFocus)
+    input.click()
+  })
+}
+
+function onWebPickChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  const done = resolveWebPick
+  resolveWebPick = null
+  done?.(files)
+}
+
+function ensureConversationId(): string {
+  if (!chat.current) chat.newConversation()
+  const id = chat.current?.id?.trim()
+  if (!id) throw new Error(t('chat.cannotCreateConversation'))
+  return id
+}
+
+/**
+ * Open the picker for one question, then store what came back.
+ *
+ * Nothing is recorded until the files are in the store: cancelling the dialog
+ * must leave the card exactly as it was, and an option that says「上传材料」
+ * must never end up selected with no file behind it.
+ */
+async function pickFiles(question: AskUserQuestion, option?: AskUserOption) {
+  if (submitting.value || isCompleted.value || pickingFor.value) return
+  fileError.value = ''
+  pickingFor.value = question.id
+  try {
+    const picks = isTauriRuntime() ? await pickLocalFiles() : await pickWebFiles()
+    if (picks.length === 0) return
+    // Resolved here, not at setup: a card that never uploads should not need a
+    // platform session (nor a mounted store).
+    await usePlatformAuthStore().requireSession({
+      purpose: 'attachment',
+      onTransient: 'allow',
+      maxAgeMs: 60_000
+    })
+    const conversationId = ensureConversationId()
+    const stored = await storeAskUserFiles(conversationId, question.id, picks)
+    filesByQuestion.value = {
+      ...filesByQuestion.value,
+      [question.id]: [...(filesByQuestion.value[question.id] ?? []), ...stored]
+    }
+    if (option) setValue(question, optionValue(option))
+  } catch (cause) {
+    fileError.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    pickingFor.value = null
+  }
+}
+
+/** Choosing an option opens the picker when the option *is* the upload action. */
+function pickOption(question: AskUserQuestion, option: AskUserOption) {
+  if (option.opensUpload) {
+    void pickFiles(question, option)
+    return
+  }
+  pick(question, optionValue(option))
+}
+
+/** Drop one file; emptying the row clears the option that opened the picker. */
+function removeFile(question: AskUserQuestion, file: AskUserFile | AskUserAnsweredFile) {
+  if (submitting.value || isCompleted.value) return
+  const rest = (filesByQuestion.value[question.id] ?? []).filter(item => item !== file)
+  filesByQuestion.value = { ...filesByQuestion.value, [question.id]: rest }
+  const openedIt = question.options.some(
+    option => option.opensUpload && optionValue(option) === valueOf(question)
+  )
+  if (rest.length === 0 && openedIt) setValue(question, '')
+}
+
+/**
+ * Boolean rows carry a fixed machine value and a localized label: what the user
+ * sees follows the UI language, what lands in the transcript does not.
+ */
 function rowsFor(question: AskUserQuestion): AskUserOption[] {
-  if (question.kind === 'boolean') return [{ label: '是' }, { label: '否' }]
-  return question.options
+  if (question.kind !== 'boolean') return question.options
+  return [
+    { label: t('chat.askUserBoolYes'), value: '是' },
+    { label: t('chat.askUserBoolNo'), value: '否' }
+  ]
 }
 
 /** Display text for a stored value: the matching option's label when known. */
 function displayFor(question: AskUserQuestion, value: string): string {
-  const option = question.options.find(item => optionValue(item) === value)
+  const option = rowsFor(question).find(item => optionValue(item) === value)
   return option ? option.label : value
 }
 
@@ -210,7 +530,7 @@ function answeredCount(): number {
   if (isCompleted.value) {
     return questions.value.filter(q => completedList(q).length > 0).length
   }
-  return questions.value.filter(q => valueOf(q).trim()).length
+  return questions.value.filter(q => valueOf(q).trim() || filesFor(q).length > 0).length
 }
 
 const progress = computed(() =>
@@ -218,6 +538,49 @@ const progress = computed(() =>
 )
 const canSubmit = computed(
   () => answeredCount() > 0 && !submitting.value && !submitted.value && !isCompleted.value
+)
+
+/**
+ * A lone question never has a "rest to answer later" to speak of, whatever its
+ * kind — that half of the partial hint is dead as soon as there is one question.
+ */
+const isLone = computed(() => questions.value.length === 1)
+
+/**
+ * A lone single-select question answers itself: `pick()` calls `submit()` right
+ * away, so the footer button can never be reached. Everything the multi-question
+ * card needs around that button — the `filled 1/1` counter, the "answer the rest
+ * later" hint — is noise here, because there is no rest.
+ *
+ * Except when the question can take files: an upload option only opens the
+ * picker (it does not answer), so the card has to keep a button to submit with.
+ */
+const autoSubmits = computed(() => {
+  if (!isLone.value) return false
+  const question = questions.value[0]
+  if (question.multiSelect) return false
+  if (question.kind !== 'enum' && question.kind !== 'boolean') return false
+  if (askUserAcceptsFiles(question)) return false
+  return true
+})
+
+/**
+ * Typing into "other" goes through `setOther`, not `pick`, so it never fires the
+ * auto-submit. Hiding the button outright would strand that free-text path —
+ * keep it while "other" holds a value.
+ */
+const otherPending = computed(() => {
+  if (!autoSubmits.value) return false
+  const question = questions.value[0]
+  return question.kind === 'enum' && !!question.allowOther && otherValue(question).trim() !== ''
+})
+
+/** The button is only dead weight when the question can submit on its own. */
+const showSubmit = computed(() => !autoSubmits.value || otherPending.value)
+
+/** Keep the footer when either the button or the hint still says something. */
+const showFooter = computed(
+  () => !isCompleted.value && (showSubmit.value || footerHint.value !== '')
 )
 
 /** `M1=值` entries the runtime expects; a multi-select question repeats its id. */
@@ -235,7 +598,7 @@ function answerEntries(): string[] {
 
 /** Plain-text answer used when the ask is non-blocking (no waiter registered). */
 function composeMessage(): string {
-  return questions.value
+  const lines = questions.value
     .map(question => {
       const raw = valueOf(question).trim()
       if (!raw) return null
@@ -249,32 +612,15 @@ function composeMessage(): string {
       return `${question.title}：${parts.join('、')}`
     })
     .filter((line): line is string => line !== null)
-    .join('\n')
-}
-
-/**
- * A note stays on the header line only when it is a single inline paragraph.
- * Lists, tables and line breaks need the block below the header.
- */
-function descriptionIsBlock(question: AskUserQuestion): boolean {
-  const text = (question.description ?? '').trim()
-  if (!text) return false
-  // Only structure forces a new line: one-line notes always stay on the header.
-  return /\n/.test(text) || /^(?:[-*+]\s|\d+\.\s|\||#{1,6}\s|>)/.test(text)
+  // No waiter means no file channel either — the message can only carry names.
+  const names = Object.values(filesByQuestion.value)
+    .flat()
+    .map(file => file.name)
+  if (names.length > 0) lines.push(`${t('chat.askUserAttached')}：${names.join('、')}`)
+  return lines.join('\n')
 }
 
 /** Inline markdown for the header note (bold / code / links, no block wrappers). */
-function inlineDescriptionHtml(question: AskUserQuestion): string {
-  return parseInlineMarkdown(question.description ?? '')
-}
-
-/** Plain text for the header note's tooltip. */
-function plainDescription(question: AskUserQuestion): string {
-  return (question.description ?? '')
-    .replace(/[*_`#>]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-}
 
 function completedList(question: AskUserQuestion): AskUserAnswer[] {
   const entry = completedAnswers.value[question.id]
@@ -285,7 +631,8 @@ function completedList(question: AskUserQuestion): AskUserAnswer[] {
 async function submit() {
   if (!canSubmit.value) return
   const entries = answerEntries()
-  if (entries.length === 0) return
+  const files = Object.values(filesByQuestion.value).flat()
+  if (entries.length === 0 && files.length === 0) return
   submitting.value = true
   error.value = ''
   try {
@@ -305,7 +652,7 @@ async function submit() {
     if (!props.toolCall) {
       throw new Error('ask_user: 缺少工具调用上下文')
     }
-    await submitAskUser(props.toolCall.id, entries)
+    await submitAskUser(props.toolCall.id, entries, files)
     submitted.value = true
     emit('submitted', entries)
   } catch (cause) {
@@ -332,22 +679,66 @@ async function submit() {
 <template>
   <div
     v-if="questions.length > 0"
+    ref="bodyRef"
     class="ask-card-wrap mb-2 min-w-0 max-w-2xl"
     @click.stop
   >
-    <!-- intro reads as part of the message, not as a field inside the card -->
+    <!-- intro reads as part of the message, not as a field inside the card.
+         It gets its own surface so it stops looking like bare text dropped
+         between the tool row and the card: same fill as the card header, same
+         left edge as the card's inner text, still a separate block.
+         `md-body` opts it into the shared markdown chrome (code fences, tables,
+         charts, SVG, Mermaid) — without it those hosts render unstyled. -->
     <div
       v-if="introHtml"
-      class="ask-card-md mb-2 text-[13px] leading-6"
-      v-html="introHtml"
-    />
+      class="ask-intro-wrap ask-card-md md-body mb-2 px-4 py-3 text-[13px] leading-6"
+    >
+      <!-- 前提常显：它决定用户要不要继续读，不能被折叠吃掉。 -->
+      <div v-if="introLeadHtml" class="ask-intro-lead" v-html="introLeadHtml" />
+      <div class="ask-intro-fold-wrap">
+        <!-- 折叠态：头 N 块 + 尾 M 块，中间不渲染。两端由 wrap 的伪元素做渐隐 / 渐显。 -->
+        <div
+          v-if="introFoldable && !introExpanded"
+          class="ask-intro-fold ask-intro-clamped"
+        >
+          <div class="ask-intro-head" v-html="introHeadHtml" />
+          <div class="ask-intro-tail" v-html="introTailHtml" />
+        </div>
+        <!-- 展开态 / 短内容：完整渲染。 -->
+        <div
+          v-else
+          class="ask-intro-fold"
+          :class="introExpanded ? 'is-expanded' : ''"
+          v-html="introRestHtml"
+        />
+        <!-- Sits above the fade, so it stays legible over it and does not add
+             height when it toggles. -->
+        <button
+          v-if="introFoldable"
+          type="button"
+          class="ask-intro-toggle"
+          :class="introExpanded ? 'is-expanded' : ''"
+          @click.stop="toggleIntro"
+        >
+          {{
+            introExpanded
+              ? t('chat.askUserIntroCollapse')
+              : t('chat.askUserIntroExpand')
+          }}
+        </button>
+      </div>
+    </div>
 
-  <div class="ask-card overflow-hidden rounded-xl border border-border bg-card">
+  <div ref="cardRef" class="ask-card overflow-hidden rounded-xl border border-border bg-card">
     <div class="ask-card-header flex items-baseline justify-between gap-3 border-b border-border bg-hover/40 px-4 py-2.5">
       <span class="min-w-0 whitespace-normal break-words text-[13px] font-semibold leading-5 text-foreground">
         {{ args?.title || t('chat.askUserQuestionsTitle') }}
       </span>
-      <span class="shrink-0 text-[11px] tabular-nums text-muted">{{ progress }}</span>
+      <!-- A lone question is either filled or not; `0/1` tells nobody anything. -->
+      <span
+        v-if="questions.length > 1"
+        class="shrink-0 text-[11px] tabular-nums text-muted"
+      >{{ progress }}</span>
     </div>
 
     <div class="ask-card-scroll">
@@ -358,24 +749,37 @@ async function submit() {
         :class="index > 0 ? 'border-t border-border' : ''"
       >
         <div class="flex items-center gap-4">
-        <!-- label: id + title + note on one line -->
-        <div class="flex min-w-0 flex-1 items-center gap-2">
-          <span class="shrink-0 text-[10px] font-medium tabular-nums text-accent">{{ question.id }}</span>
-          <span class="shrink-0 whitespace-nowrap text-[12.5px] font-medium leading-5 text-foreground">
-            {{ question.title }}
-          </span>
+        <!-- label: id + title on one line; the detail toggle drops to its own
+             line rather than eating the title's width. -->
+        <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 overflow-hidden">
+          <!-- The id only earns its space when several questions need telling apart. -->
           <span
-            v-if="question.description && !descriptionIsBlock(question)"
-            class="ask-card-md min-w-0 truncate text-[11.5px] leading-5 text-muted"
-            :title="plainDescription(question)"
-            v-html="inlineDescriptionHtml(question)"
-          />
+            v-if="questions.length > 1"
+            class="shrink-0 text-[10px] font-medium tabular-nums text-accent"
+          >{{ question.id }}</span>
+          <!-- Title must shrink: a long title used to spill over the control column. -->
+          <span
+            class="min-w-0 shrink truncate text-[12.5px] font-medium leading-5 text-foreground"
+            :title="question.title"
+          >{{ question.title }}</span>
+          <!-- Only questions that carry a `detail` pay for this toggle. It wraps
+               to a second line instead of squeezing a long title. -->
+          <button
+            v-if="question.detail"
+            type="button"
+            class="shrink-0 whitespace-nowrap rounded text-[11px] leading-4 transition-colors"
+            :class="isDetailOpen(question) ? 'text-accent' : 'text-muted hover:text-foreground'"
+            :aria-expanded="isDetailOpen(question)"
+            @click.stop="toggleDetail(question)"
+          >
+            {{ isDetailOpen(question) ? t('chat.askUserDetailHide') : t('chat.askUserDetailShow') }}
+          </button>
         </div>
 
         <!-- compact: control sits on the same line, right aligned -->
         <div
           v-if="isInline(question)"
-          class="flex min-w-0 max-w-[52%] shrink-0 flex-wrap items-center justify-end gap-1.5"
+          class="flex min-w-0 max-w-[52%] shrink-0 flex-wrap items-center justify-end gap-1.5 overflow-hidden"
         >
           <template v-if="isCompleted">
             <span
@@ -385,7 +789,7 @@ async function submit() {
             <span
               v-for="answer in completedList(question)"
               :key="answer.label"
-              class="inline-flex max-w-full items-start gap-1 rounded-md bg-accent/10 px-2 py-0.5 text-[11.5px] leading-5 text-foreground"
+              class="inline-flex max-w-full items-start gap-1 rounded-md border border-accent bg-accent/10 px-2 py-0.5 text-[11.5px] leading-5 text-foreground"
             >
               <Check class="mt-[3px] h-3 w-3 shrink-0 text-accent" />
               <span class="min-w-0 whitespace-normal break-words">{{ answer.label }}</span>
@@ -397,23 +801,37 @@ async function submit() {
               v-for="option in rowsFor(question)"
               :key="optionValue(option)"
               type="button"
-              class="max-w-full whitespace-normal break-words rounded-md px-2 py-0.5 text-[11.5px] leading-5 transition-colors hover:bg-hover/50 disabled:cursor-default"
-              :class="isPicked(question, optionValue(option))
-                ? 'bg-accent/12 text-foreground'
-                : 'text-foreground/80'"
-              :disabled="submitting || isCompleted"
-              :title="option.description"
-              @click="pick(question, optionValue(option))"
-            >{{ option.label }}</button>
+              class="max-w-full whitespace-normal break-words rounded-md border px-2 py-0.5 text-[11.5px] leading-5 transition-colors disabled:cursor-default"
+              :class="[
+                isPicked(question, optionValue(option))
+                  ? 'border-accent bg-accent/10 text-accent'
+                  : 'border-foreground/20 text-foreground/80 hover:border-foreground/35 hover:bg-hover/50',
+                option.opensUpload && pickingFor === question.id ? 'border-dashed' : ''
+              ]"
+              :disabled="submitting || isCompleted || (option.opensUpload && pickingFor === question.id)"
+              :title="option.label"
+              @click="pickOption(question, option)"
+            >{{ option.opensUpload && pickingFor === question.id ? t('chat.askUserPicking') : option.label }}</button>
             <input
               v-if="question.kind === 'enum' && question.allowOther"
               type="text"
               class="w-24 rounded-md border border-foreground/15 bg-background px-2 py-0.5 text-[11.5px] leading-5 text-foreground outline-none placeholder:text-muted/80 focus:border-accent"
-              :value="question.options.some(o => optionValue(o) === valueOf(question)) ? '' : valueOf(question)"
+              :value="otherValue(question)"
               :placeholder="t('chat.askUserOtherShort')"
               :disabled="submitting || isCompleted"
-              @input="setValue(question, ($event.target as HTMLInputElement).value)"
+              @input="setOther(question, ($event.target as HTMLInputElement).value)"
             >
+            <!-- Fallback entry: this question has no option that opens the picker. -->
+            <button
+              v-if="needsPaperclip(question) && !isCompleted"
+              type="button"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-dashed border-foreground/30 text-muted transition-colors hover:border-foreground/50 hover:text-foreground disabled:cursor-default"
+              :disabled="submitting || pickingFor === question.id"
+              :title="t('chat.askUserAddFile')"
+              @click.stop="pickFiles(question)"
+            >
+              <Paperclip class="h-3 w-3" />
+            </button>
           </template>
 
           <template v-else-if="question.kind === 'date'">
@@ -432,7 +850,7 @@ async function submit() {
                 :type="question.kind === 'number' ? 'number' : 'text'"
                 class="min-w-0 flex-1 bg-transparent px-2 py-0.5 text-[11.5px] leading-5 text-foreground outline-none placeholder:text-muted/80"
                 :value="valueOf(question)"
-                :placeholder="question.default ?? t('chat.askUserInputPlaceholder')"
+                :placeholder="defaultText(question) || t('chat.askUserInputPlaceholder')"
                 :disabled="submitting || isCompleted"
                 @input="setValue(question, ($event.target as HTMLInputElement).value)"
               >
@@ -445,13 +863,6 @@ async function submit() {
         </div>
 
         </div>
-
-        <!-- block note: lists / tables / multi-line markdown need their own lines -->
-        <div
-          v-if="descriptionIsBlock(question)"
-          class="ask-card-md mt-1 text-[11.5px] leading-5 text-muted"
-          v-html="descriptionHtml(question)"
-        />
 
         <!-- expanded: control below the label, full width -->
         <div
@@ -489,9 +900,9 @@ async function submit() {
               :key="optionValue(option)"
               type="button"
               class="flex w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-hover/50 disabled:cursor-default"
-              :class="isPicked(question, optionValue(option)) ? 'bg-accent/12' : ''"
-              :disabled="submitting || isCompleted"
-              @click="pick(question, optionValue(option))"
+              :class="isPicked(question, optionValue(option)) ? 'bg-accent/10' : ''"
+              :disabled="submitting || isCompleted || (option.opensUpload && pickingFor === question.id)"
+              @click="pickOption(question, option)"
             >
               <span
                 class="flex h-3.5 w-3.5 shrink-0 items-center justify-center border transition-colors"
@@ -510,29 +921,126 @@ async function submit() {
                 <span
                   class="line-clamp-2 block whitespace-normal break-words text-[12px] leading-[18px] text-foreground"
                   :title="option.label"
-                >{{ option.label }}</span>
-                <span
-                  v-if="option.description"
-                  class="mt-0.5 block whitespace-normal break-words text-[11px] leading-4 text-muted"
-                >
-                  {{ option.description }}
-                </span>
+                >{{ option.opensUpload && pickingFor === question.id ? t('chat.askUserPicking') : option.label }}</span>
               </span>
             </button>
+
+            <button
+              v-if="needsPaperclip(question) && !isCompleted"
+              type="button"
+              class="flex w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] leading-[18px] text-muted transition-colors hover:bg-hover/50 disabled:cursor-default"
+              :disabled="submitting || pickingFor === question.id"
+              @click.stop="pickFiles(question)"
+            >
+              <Paperclip class="h-3.5 w-3.5 shrink-0" />
+              {{ t('chat.askUserAddFile') }}
+            </button>
+
+            <!-- The compact row carries "other" inline; the stacked layout owes it a row. -->
+            <label
+              v-if="question.kind === 'enum' && question.allowOther"
+              class="flex w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-1.5 transition-colors"
+              :class="isOtherPicked(question) ? 'bg-accent/10' : ''"
+            >
+              <span
+                class="flex h-3.5 w-3.5 shrink-0 items-center justify-center border transition-colors"
+                :class="[
+                  question.multiSelect ? 'rounded-[4px]' : 'rounded-full',
+                  isOtherPicked(question) ? 'border-accent' : 'border-foreground/45'
+                ]"
+              >
+                <span
+                  v-if="isOtherPicked(question)"
+                  class="bg-accent"
+                  :class="question.multiSelect ? 'h-2 w-2 rounded-[2px]' : 'h-1.5 w-1.5 rounded-full'"
+                />
+              </span>
+              <input
+                type="text"
+                class="w-48 min-w-0 rounded-md border border-foreground/15 bg-background px-2 py-1 text-[12px] leading-[18px] text-foreground outline-none placeholder:text-muted/80 focus:border-accent disabled:cursor-default"
+                :value="otherValue(question)"
+                :placeholder="t('chat.askUserOtherShort')"
+                :disabled="submitting || isCompleted"
+                @input="setOther(question, ($event.target as HTMLInputElement).value)"
+              >
+            </label>
           </div>
         </div>
+
+        <!-- Files belong to this question, not to the card: the row sits inside
+             the question's own container and the next question's border-t closes
+             it off. The 2px rule repeats the `detail` idiom one level quieter so
+             "belongs to the row above" reads the same way in both places. -->
+        <div
+          v-if="filesFor(question).length > 0"
+          class="ask-att-row"
+        >
+          <span
+            v-for="file in filesFor(question)"
+            :key="fileKeyOf(file)"
+            class="ask-att-chip"
+            :title="fileNameOf(file)"
+          >
+            <Paperclip class="h-2.5 w-2.5 shrink-0 text-muted" />
+            <span class="ask-att-name">{{ fileNameOf(file) }}</span>
+            <button
+              v-if="!isCompleted"
+              type="button"
+              class="ask-att-x"
+              :disabled="submitting"
+              :title="t('chat.askUserRemoveFile')"
+              @click.stop="removeFile(question, file)"
+            >
+              <X class="h-2.5 w-2.5" />
+            </button>
+          </span>
+          <button
+            v-if="!isCompleted"
+            type="button"
+            class="ask-att-add"
+            :disabled="submitting || pickingFor === question.id"
+            @click.stop="pickFiles(question)"
+          >{{ t('chat.askUserAddMore') }}</button>
+        </div>
+
+        <!-- Sits under the whole row, so the control column never shifts. -->
+        <div
+          v-if="question.detail && isDetailOpen(question)"
+          class="ask-card-detail md-body mt-1.5 border-l-2 border-accent/30 pl-2 text-muted"
+          v-html="detailHtml(question)"
+        />
       </div>
 
     </div>
 
-    <div
-      v-if="!isCompleted"
-      class="flex items-center gap-2 border-t border-border bg-hover/30 px-4 py-2"
+    <!-- Web: one shared input, opened from JS so the option and the paperclip
+         both go through the same path. Desktop uses plugin-dialog instead. -->
+    <input
+      ref="webInput"
+      type="file"
+      multiple
+      class="hidden"
+      @change="onWebPickChange"
     >
-      <span class="mr-auto min-w-0 text-[11px] leading-4 text-muted">
+    <div
+      v-if="fileError"
+      class="border-t border-border px-4 py-2 text-[11px] text-danger"
+    >
+      {{ fileError }}
+    </div>
+
+    <div
+      v-if="showFooter"
+      class="flex items-center justify-end gap-2 border-t border-border bg-hover/30 px-4 py-2"
+    >
+      <span
+        v-if="footerHint"
+        class="mr-auto min-w-0 text-[11px] leading-4 text-muted"
+      >
         {{ footerHint }}
       </span>
       <button
+        v-if="showSubmit"
         type="button"
         class="inline-flex shrink-0 items-center gap-1 rounded-md bg-accent px-3 py-1 text-[12px] font-medium text-accent-foreground transition-opacity disabled:opacity-40"
         :disabled="!canSubmit"
@@ -560,7 +1068,7 @@ async function submit() {
 
     <div
       v-if="outroHtml"
-      class="ask-card-md mt-2 text-[13px] leading-6"
+      class="ask-card-md md-body mt-2 px-4 py-3 text-[13px] leading-6"
       v-html="outroHtml"
     />
   </div>

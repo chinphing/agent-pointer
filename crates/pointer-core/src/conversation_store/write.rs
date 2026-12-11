@@ -465,17 +465,73 @@ pub fn flush_conversation_meta_in_conn(
     Ok(())
 }
 
-/// One row actually written by [`append_missing_messages_in_conn`].
+/// One row touched by [`append_missing_messages_in_conn`].
 /// Wire-only: lets the frontend attach SQLite positions to in-memory messages
 /// after `persistAppend`, without persisting position into payloads.
+///
+/// Rows that were already on disk are reported too (`appended: false`). The
+/// frontend needs their position just as much: a reply is written by the
+/// backend mid-turn, so by the time the frontend persists it the id already
+/// exists — and without a position the row has no place in the transcript.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppendedMessageRow {
     pub message_id: String,
     pub position: i64,
+    pub appended: bool,
+}
+
+/// Positions of rows that already exist, keyed by message id.
+///
+/// Only called for the ids `append_missing` skipped, so this stays a short
+/// `IN` list. It reads `position`, so unlike [`existing_message_ids_for`] it
+/// does touch table rows — keep it off the hot path.
+fn existing_positions_for(
+    conn: &Connection,
+    conversation_id: &str,
+    message_ids: &[&str],
+) -> Result<std::collections::HashMap<String, i64>> {
+    let mut positions: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    if message_ids.is_empty() {
+        return Ok(positions);
+    }
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let unique: Vec<&str> = message_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(id))
+        .collect();
+    for chunk in unique.chunks(EXISTING_ID_LOOKUP_CHUNK) {
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT message_id, position FROM messages \
+             WHERE conversation_id = ?1 AND message_id IN ({placeholders})"
+        );
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        params.push(&conversation_id as &dyn rusqlite::ToSql);
+        for id in chunk {
+            params.push(id as &dyn rusqlite::ToSql);
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (id, pos) = row?;
+            positions.insert(id, pos);
+        }
+    }
+    Ok(positions)
 }
 
 /// P0: append messages whose ids are not yet in the DB.
+///
+/// Also reports the position of rows that were already there, so the caller can
+/// place every row it sent. The write loop is unchanged — duplicate ids inside
+/// one batch keep their existing behavior.
 pub fn append_missing_messages_in_conn(
     conn: &Connection,
     conversation_id: &str,
@@ -490,8 +546,10 @@ pub fn append_missing_messages_in_conn(
     let existing = existing_message_ids_for(conn, conversation_id, &candidate_ids)?;
     let mut pos = max_message_position(conn, conversation_id)?;
     let mut appended: Vec<AppendedMessageRow> = Vec::new();
+    let mut already_on_disk: Vec<&str> = Vec::new();
     for msg in messages {
         if existing.contains(&msg.id) {
+            already_on_disk.push(msg.id.as_str());
             continue;
         }
         pos += 1;
@@ -499,15 +557,60 @@ pub fn append_missing_messages_in_conn(
         appended.push(AppendedMessageRow {
             message_id: msg.id.clone(),
             position: pos,
+            appended: true,
         });
+    }
+    if !already_on_disk.is_empty() {
+        let known = existing_positions_for(conn, conversation_id, &already_on_disk)?;
+        // Keyed by id, so a duplicate id in one batch reports its position once.
+        for (message_id, position) in known {
+            appended.push(AppendedMessageRow {
+                message_id,
+                position,
+                appended: false,
+            });
+        }
     }
     if !appended.is_empty() {
         log::debug!(
             "conversation_store: append_missing conversation_id={conversation_id} new_messages={}",
-            appended.len()
+            appended.iter().filter(|r| r.appended).count()
         );
     }
     Ok(appended)
+}
+
+/// Drop a set of message rows from one conversation.
+///
+/// Used for transient rows that must not survive as history — a failed turn's
+/// error card, once a later turn proves the run works again. Positions are left
+/// untouched: later rows keep their order, and every paging cursor compares
+/// with `>` / `<`, so a gap is harmless.
+pub fn delete_messages_in_conn(
+    conn: &Connection,
+    conversation_id: &str,
+    message_ids: &[String],
+) -> Result<u32> {
+    if message_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut deleted = 0u32;
+    for id in message_ids {
+        deleted += conn.execute(
+            "DELETE FROM messages WHERE conversation_id = ?1 AND message_id = ?2",
+            params![conversation_id, id],
+        )? as u32;
+    }
+    if deleted == 0 {
+        return Ok(0);
+    }
+    // Preview may have been built from a deleted row; rebuild from what is left.
+    let preview = stored_preview_in_conn(conn, conversation_id)?;
+    flush_conversation_meta_in_conn(conn, conversation_id, &preview)?;
+    log::info!(
+        "conversation_store: delete_messages conversation_id={conversation_id} deleted={deleted}"
+    );
+    Ok(deleted)
 }
 
 /// P0: upsert without reloading the full transcript for stats.
@@ -546,29 +649,22 @@ pub fn sync_messages_ordered_with_meta_in_conn(
 ) -> Result<()> {
     ensure_conversation_row(conn, conversation_id)?;
     let mut existing = message_positions(conn, conversation_id)?;
-    let hist_ids: std::collections::HashSet<&str> =
-        messages.iter().map(|m| m.id.as_str()).collect();
-    let has_db_only = existing.keys().any(|id| !hist_ids.contains(id.as_str()));
 
-    if has_db_only {
-        // Soft-excluded (or other) rows remain in DB but not in memory history.
-        // Remapping the short list to 0..n-1 would collide with those rows.
-        sync_preserving_existing_positions(conn, conversation_id, messages, &mut existing)?;
-    } else {
-        for (pos, msg) in messages.iter().enumerate() {
-            insert_message_at(conn, conversation_id, msg, pos as i64)?;
-        }
-    }
+    // Positions are immutable once assigned: a row keeps whatever it was born
+    // with, and new rows fill the slot before their next already-stored
+    // neighbour. Never remap the list to 0..n-1 — that collapses the gaps left
+    // by deletions and silently invalidates every position already reported to
+    // the UI, which is what reorders the transcript.
+    sync_preserving_existing_positions(conn, conversation_id, messages, &mut existing)?;
 
     // Trigger-maintained column; no `COUNT(*)` here. Logged for parity with the
     // old diagnostic line.
     let count = stored_message_count_in_conn(conn, conversation_id)?;
     flush_conversation_meta_in_conn(conn, conversation_id, preview)?;
     log::info!(
-        "conversation_store: sync_messages_ordered conversation_id={conversation_id} list={} db_count={} preserve={}",
+        "conversation_store: sync_messages_ordered conversation_id={conversation_id} list={} db_count={}",
         messages.len(),
-        count,
-        has_db_only
+        count
     );
     Ok(())
 }
@@ -632,10 +728,19 @@ fn sync_preserving_existing_positions(
         }
 
         let pos = if let Some(p) = insert_pos {
-            shift_positions_from(conn, conversation_id, p)?;
-            bump_positions_map(existing, p);
-            max_pos += 1;
-            p
+            if p > 0 {
+                // Share the slot of the row that must precede this one instead
+                // of pushing every later row down. `(position, id)` sorts the
+                // newer id second, which is exactly where this row belongs, and
+                // no position already reported to the UI goes stale.
+                p - 1
+            } else {
+                // Nothing precedes position 0, so there is no slot to share.
+                shift_positions_from(conn, conversation_id, p)?;
+                bump_positions_map(existing, p);
+                max_pos += 1;
+                p
+            }
         } else {
             max_pos += 1;
             max_pos
@@ -646,8 +751,11 @@ fn sync_preserving_existing_positions(
     Ok(())
 }
 
-/// After the last excluded row (keep-window start). Never append at max+1
-/// just because the keep-window id is missing from this snapshot.
+/// Seat the summary on the last excluded row's own position instead of
+/// reserving a fresh slot. `(position, id)` then orders it after that row (its
+/// id is newer) and before everything the keep window starts at, with no row
+/// rewritten. Never append at max+1 just because the keep-window id is missing
+/// from this snapshot.
 fn insert_pos_after_excluded(
     positions: &std::collections::HashMap<String, i64>,
     excluded_messages: &[ChatMessage],
@@ -657,8 +765,7 @@ fn insert_pos_after_excluded(
     let after_excluded = excluded_messages
         .iter()
         .filter_map(|m| positions.get(&m.id).copied())
-        .max()
-        .map(|p| p + 1);
+        .max();
     let insert_pos = match after_excluded {
         Some(p) => p,
         None => {
@@ -668,14 +775,17 @@ fn insert_pos_after_excluded(
             max_message_position(conn, conversation_id)? + 1
         }
     };
-    shift_positions_from(conn, conversation_id, insert_pos)?;
     Ok(insert_pos)
 }
 
 /// Persist context compression without remapping the whole transcript:
 /// 1) upsert soft-excluded prefix payloads (positions unchanged)
-/// 2) shift rows at/after the cut point by +1
-/// 3) insert the summary at the cut-point position
+/// 2) seat the summary on the slot just before the cut point
+///
+/// No row other than the summary changes position. The summary ties with the
+/// row that must precede it (the last dropped row, or the last kept prefix row)
+/// and `(position, id)` — id ascending — places it after that row because its
+/// id is newer. That keeps every already-reported position valid.
 pub fn persist_context_compression_in_conn(
     conn: &Connection,
     conversation_id: &str,
@@ -703,8 +813,14 @@ pub fn persist_context_compression_in_conn(
     let insert_pos = if insert_before.is_empty() {
         insert_pos_after_excluded(&positions, excluded_messages, conn, conversation_id)?
     } else if let Some(&p) = positions.get(insert_before) {
-        shift_positions_from(conn, conversation_id, p)?;
-        p
+        if p > 0 {
+            p - 1
+        } else {
+            // Nothing precedes the cut point, so there is no slot to share.
+            // Keep the old shift so the summary still lands ahead of the anchor.
+            shift_positions_from(conn, conversation_id, p)?;
+            p
+        }
     } else {
         log::warn!(
             "conversation_store: compression insert_before missing id={} conversation_id={}; inserting after last excluded row",
@@ -934,6 +1050,23 @@ mod tests {
     use crate::models::{ExcludedReason, MessageContextState, Role, ToolCall};
     use tempfile::TempDir;
 
+    /// Snapshot `(message_id -> position)` straight from the DB, so a test can
+    /// prove which rows moved and which did not.
+    fn positions_by_id(dir: &TempDir) -> std::collections::HashMap<String, i64> {
+        let conn = rusqlite::Connection::open(dir.path().join("conversations.db")).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT message_id, position FROM messages WHERE conversation_id = 'c1'")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows.into_iter().collect()
+    }
+
     #[test]
     fn meta_save_does_not_wipe_messages() {
         let dir = TempDir::new().unwrap();
@@ -999,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn persist_compression_shifts_suffix_and_keeps_unique_positions() {
+    fn persist_compression_seats_summary_before_anchor_without_moving_rows() {
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let mut conv = sample_conv("c1", "T", "hello");
@@ -1029,6 +1162,8 @@ mod tests {
             999,
         );
 
+        let before = positions_by_id(&dir);
+
         store
             .persist_context_compression(
                 "c1",
@@ -1038,6 +1173,15 @@ mod tests {
                 "preview",
             )
             .unwrap();
+
+        let after = positions_by_id(&dir);
+        // Nothing that already existed may move: every reported position stays valid.
+        for (id, pos) in &before {
+            assert_eq!(after.get(id), Some(pos), "row {id} changed position");
+        }
+        // The summary shares the slot of the row that must precede it (the last
+        // dropped row); id order puts it after that row and before the anchor.
+        assert_eq!(after["ctx_test"], before[&conv.messages[1].id]);
 
         let loaded = store.load_messages("c1").unwrap();
         assert_eq!(loaded.len(), 4);
@@ -1049,7 +1193,6 @@ mod tests {
         assert_eq!(loaded[1].id, conv.messages[1].id);
         assert_eq!(loaded[2].id, "ctx_test");
         assert_eq!(loaded[3].id, "user_b");
-        assert_eq!(store.count_duplicate_positions("c1").unwrap(), 0);
     }
 
     #[test]
@@ -1096,11 +1239,18 @@ mod tests {
         assert_eq!(loaded.len(), 4);
         assert_eq!(loaded[2].id, "ctx_missing_anchor");
         assert_eq!(loaded[3].id, "user_b");
-        assert_eq!(store.count_duplicate_positions("c1").unwrap(), 0);
+        // No anchor id: the summary still shares the last excluded row's slot
+        // instead of reserving a new one past it.
+        let after = positions_by_id(&dir);
+        assert_eq!(
+            after["ctx_missing_anchor"],
+            after[&conv.messages[1].id],
+            "summary should tie with the last excluded row, not take a new slot"
+        );
     }
 
     #[test]
-    fn short_list_sync_with_db_orphans_does_not_collide_positions() {
+    fn sync_does_not_collapse_positions_after_a_deletion_leaves_a_gap() {
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let mut conv = sample_conv("c1", "T", "hello");
@@ -1111,6 +1261,42 @@ mod tests {
             3,
         ));
         store.save_all(&[conv.clone()]).unwrap();
+
+        // Drop the middle row: positions become 0 and 2, leaving a gap at 1.
+        store
+            .db
+            .execute_write(|conn| delete_messages_in_conn(conn, "c1", &[conv.messages[1].id.clone()]))
+            .unwrap();
+        let before = positions_by_id(&dir);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[&conv.messages[2].id], 2);
+
+        // A full sync of the surviving list must keep the gap, not remap to 0..n-1.
+        let surviving = vec![conv.messages[0].clone(), conv.messages[2].clone()];
+        store
+            .sync_messages_ordered_with_meta("c1", &surviving, "p")
+            .unwrap();
+
+        assert_eq!(
+            positions_by_id(&dir),
+            before,
+            "sync must not rewrite positions that were already reported"
+        );
+    }
+
+    #[test]
+    fn short_list_sync_seats_new_row_before_its_neighbour_without_moving_rows() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        let mut conv = sample_conv("c1", "T", "hello");
+        conv.messages.push(super::super::persist::msg(
+            "user_b",
+            Role::User,
+            "continue",
+            3,
+        ));
+        store.save_all(&[conv.clone()]).unwrap();
+        let before = positions_by_id(&dir);
 
         // Simulate post-drain short list that omits the first two rows.
         let short = vec![
@@ -1126,8 +1312,20 @@ mod tests {
             .sync_messages_ordered_with_meta("c1", &short, "p")
             .unwrap();
 
-        assert_eq!(store.count_duplicate_positions("c1").unwrap(), 0);
+        let after = positions_by_id(&dir);
+        // Rows already on disk keep their positions; the new row shares the
+        // slot of the row that must precede it.
+        for (id, pos) in &before {
+            assert_eq!(after.get(id), Some(pos), "row {id} changed position");
+        }
+        assert_eq!(after["ctx_new"], after[&conv.messages[1].id]);
         assert_eq!(store.message_count("c1").unwrap(), 4);
+
+        // And the shared slot still orders the new row ahead of its neighbour.
+        let loaded = store.load_messages("c1").unwrap();
+        let order: Vec<&str> = loaded.iter().map(|m| m.id.as_str()).collect();
+        let new_idx = order.iter().position(|id| *id == "ctx_new").unwrap();
+        assert_eq!(order[new_idx + 1], conv.messages[2].id.as_str());
     }
 
     #[test]
@@ -1247,15 +1445,22 @@ mod tests {
         );
         let first_position = rows[0].position;
 
-        // Existing ids are skipped and never reported; fresh rows continue after.
+        // Existing ids are reported with their stored position; fresh rows continue after.
         let m3 = super::super::persist::msg("m3", Role::User, "three", 103);
         let rows2 = store
             .append_missing_messages("c1", &[m1, m3.clone()])
             .unwrap();
-        assert_eq!(rows2.len(), 1, "duplicate id is skipped");
-        assert_eq!(rows2[0].message_id, "m3");
+        assert_eq!(rows2.len(), 2, "both a re-report and the fresh row are returned");
+        let fresh = rows2.iter().find(|r| r.message_id == "m3").unwrap();
+        assert!(fresh.appended, "m3 is new");
+        let replay = rows2.iter().find(|r| r.message_id == "m1").unwrap();
+        assert!(!replay.appended, "m1 was already on disk");
         assert_eq!(
-            rows2[0].position,
+            replay.position, first_position,
+            "a re-reported row keeps its stored position"
+        );
+        assert_eq!(
+            fresh.position,
             first_position + 2,
             "position continues after last row"
         );
@@ -1275,20 +1480,29 @@ mod tests {
         let rows = store
             .append_missing_messages("c1", &[fresh_a.clone(), stored_msg, fresh_b.clone()])
             .unwrap();
+        let written: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.appended)
+            .map(|r| r.message_id.as_str())
+            .collect();
         assert_eq!(
-            rows.iter()
-                .map(|r| r.message_id.as_str())
-                .collect::<Vec<_>>(),
+            written,
             vec!["m_a", "m_b"],
             "existing id is skipped; fresh ids keep batch order"
         );
-        assert!(rows[1].position > rows[0].position);
+        assert_eq!(rows.len(), 3, "the existing id is re-reported with its position");
+        assert!(rows.iter().any(|r| !r.appended));
 
-        // Idempotent: replaying the same batch writes nothing.
+        // Idempotent: replaying the same batch writes nothing, but still reports
+        // where those rows already live.
         let again = store
             .append_missing_messages("c1", &[fresh_a, fresh_b])
             .unwrap();
-        assert!(again.is_empty(), "already-stored ids are not re-reported");
+        assert!(
+            again.iter().all(|r| !r.appended),
+            "already-stored ids are not written again"
+        );
+        assert_eq!(again.len(), 2, "their positions are still reported");
     }
 
     #[test]
@@ -1366,15 +1580,20 @@ mod tests {
             batch.push(fresh);
         }
         let rows = store.append_missing_messages("c1", &batch).unwrap();
-        assert_eq!(rows.len(), 600, "only fresh ids are written");
+        let written: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.appended)
+            .map(|r| r.message_id.as_str())
+            .collect();
+        assert_eq!(written.len(), 600, "only fresh ids are written");
         assert_eq!(
-            rows.iter()
-                .map(|r| r.message_id.as_str())
-                .collect::<Vec<_>>(),
+            written,
             fresh_ids.iter().map(String::as_str).collect::<Vec<_>>(),
             "fresh ids are appended in batch order across chunks"
         );
-        assert!(rows.windows(2).all(|w| w[1].position > w[0].position));
+        let positions: Vec<i64> = rows.iter().filter(|r| r.appended).map(|r| r.position).collect();
+        assert!(positions.windows(2).all(|w| w[1] > w[0]));
+        assert_eq!(rows.len(), 1200, "stored ids are re-reported alongside the writes");
         assert_eq!(store.message_count("c1").unwrap(), 1200);
     }
 
@@ -1396,6 +1615,7 @@ mod tests {
             duration_ms: Some(10),
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         conv.messages.push(host.clone());

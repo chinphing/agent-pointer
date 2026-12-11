@@ -21,9 +21,12 @@ import {
   finalizeOrphanBackgroundHosts,
   repairBackgroundHostsFromChildOutcomes,
   normalizeInterruptedAssistantStatuses,
+  normalizeInterruptedMessages,
   normalizeStaleEndedAssistantTurn,
   removeTrailingDiscardableEmptyAssistant,
   retainIncomingNewerMessages,
+  sortMessagesInTranscriptOrder,
+  takeStaleErrorMessages,
   uid
 } from './helpers'
 
@@ -75,8 +78,61 @@ describe('chat helpers', () => {
     expect(c.messages.map(m => m.id)).toEqual(['u1', 'sum', 'a1'])
   })
 
-  it('insertMessageBeforeAnchor keeps the recorded tool-row anchor', () => {
-    const toolOnly: ChatMessage = {
+  it('insertMessageBeforeAnchor shares the anchor slot without moving any other row', () => {
+    const c = conv([
+      { id: 'u1', role: 'user', content: 'q', status: 'done', createdAt: 0, position: 10 },
+      { id: 'a1', role: 'assistant', content: '', status: 'done', createdAt: 0, position: 11, toolCalls: [] },
+      { id: 'u2', role: 'user', content: 'keep', status: 'done', createdAt: 1, position: 12 }
+    ])
+    insertMessageBeforeAnchor(c, 'u2', {
+      id: 'sum',
+      role: 'user',
+      content: '[Conversation summary (auto-compression)]\nbody',
+      status: 'done',
+      createdAt: 5
+    })
+    // Same splice the backend performs: the summary shares the slot one below
+    // the anchor, and every already-persisted row keeps the position it was
+    // born with — nothing the UI already reported goes stale.
+    expect(c.messages.find(m => m.id === 'u1')?.position).toBe(10)
+    expect(c.messages.find(m => m.id === 'a1')?.position).toBe(11)
+    expect(c.messages.find(m => m.id === 'sum')?.position).toBe(11)
+    expect(c.messages.find(m => m.id === 'u2')?.position).toBe(12)
+    // The re-sort that paging / hydrate performs must keep the summary in place.
+    expect(sortMessagesInTranscriptOrder(c.messages).map(m => m.id)).toEqual([
+      'u1',
+      'a1',
+      'sum',
+      'u2'
+    ])
+  })
+
+  it('compareMessagesTranscriptOrder puts a compression summary after the row sharing its slot', () => {
+    const dropped: ChatMessage = {
+      id: 'a_dropped',
+      role: 'assistant',
+      content: 'old',
+      status: 'done',
+      createdAt: 100,
+      position: 7
+    }
+    const summary: ChatMessage = {
+      id: 'ctx_sum',
+      role: 'user',
+      content: '[Conversation summary (auto-compression)]\nbody',
+      status: 'done',
+      createdAt: 100, // same millisecond: createdAt must not be the decider
+      position: 7
+    }
+    // `ctx_` sorts before `msg_`, so the id fallback would invert the pair —
+    // the explicit summary rule has to win.
+    expect(sortMessagesInTranscriptOrder([summary, dropped]).map(m => m.id)).toEqual([
+      'a_dropped',
+      'ctx_sum'
+    ])
+  })
+
+  it('insertMessageBeforeAnchor keeps the recorded tool-row anchor', () => {    const toolOnly: ChatMessage = {
       id: 't1',
       role: 'assistant',
       content: '',
@@ -297,6 +353,39 @@ describe('chat helpers', () => {
     normalizeInterruptedAssistantStatuses([c])
     expect(c.messages[0].status).toBe('done')
     expect(c.messages[0].contentStreaming).toBe(false)
+  })
+
+  it('normalizeInterruptedMessages leaves the live tail untouched', () => {
+    // Reproduces loadOlderMessages: only the prepended page is historical, so
+    // normalizing it must not finalize the run that is still blocked.
+    const live: ChatMessage = {
+      id: 'live',
+      role: 'assistant',
+      content: '',
+      status: 'streaming',
+      contentStreaming: false,
+      createdAt: 100,
+      toolCalls: [
+        { id: 'ask', name: 'ask_user', arguments: '{}', status: 'running' }
+      ]
+    }
+    const historical: ChatMessage = {
+      id: 'old',
+      role: 'assistant',
+      content: '',
+      status: 'streaming',
+      contentStreaming: true,
+      createdAt: 1,
+      toolCalls: [
+        { id: 't0', name: 'shell', arguments: '{}', status: 'running' }
+      ]
+    }
+    normalizeInterruptedMessages([historical])
+    expect(historical.status).toBe('done')
+    expect(historical.toolCalls![0].error).toBe('interrupted')
+    // The live tail was never handed to the normalizer, so it keeps running.
+    expect(live.status).toBe('streaming')
+    expect(live.toolCalls![0].status).toBe('running')
   })
 
   it('normalizeInterruptedAssistantStatuses finalizes stuck tool calls', () => {
@@ -761,6 +850,37 @@ describe('chat helpers', () => {
     expect(c.messages).toHaveLength(0)
   })
 
+  it('takeStaleErrorMessages drops error cards and reports their ids', () => {
+    const c = conv([
+      { id: 'u1', role: 'user', content: '发一下', status: 'done', createdAt: 0 },
+      { id: 'e1', role: 'assistant', content: '', status: 'error', createdAt: 0, errorMessage: 'boom' },
+      { id: 'a1', role: 'assistant', content: '好了', status: 'done', createdAt: 0 }
+    ])
+    expect(takeStaleErrorMessages(c)).toEqual(['e1'])
+    expect(c.messages.map(m => m.id)).toEqual(['u1', 'a1'])
+  })
+
+  it('takeStaleErrorMessages leaves the transcript alone when there is no error card', () => {
+    const c = conv([
+      { id: 'u1', role: 'user', content: '发一下', status: 'done', createdAt: 0 },
+      { id: 'a1', role: 'assistant', content: '好了', status: 'done', createdAt: 0 }
+    ])
+    const updatedAtBefore = c.updatedAt
+    expect(takeStaleErrorMessages(c)).toEqual([])
+    expect(c.messages.map(m => m.id)).toEqual(['u1', 'a1'])
+    expect(c.updatedAt).toBe(updatedAtBefore)
+  })
+
+  it('takeStaleErrorMessages removes every stacked error card', () => {
+    const c = conv([
+      { id: 'e1', role: 'assistant', content: '', status: 'error', createdAt: 0, errorMessage: 'a' },
+      { id: 'e2', role: 'assistant', content: '', status: 'error', createdAt: 0, errorMessage: 'b' },
+      { id: 'e3', role: 'assistant', content: '', status: 'error', createdAt: 0, errorMessage: 'c' }
+    ])
+    expect(takeStaleErrorMessages(c)).toEqual(['e1', 'e2', 'e3'])
+    expect(c.messages).toHaveLength(0)
+  })
+
   it('computeHistoryTrimCutByViewedAt keeps recently viewed user messages', () => {
     const now = 1_000_000
     const staleMs = 3_600_000 // 1h
@@ -846,6 +966,68 @@ describe('chat helpers', () => {
     const few: ChatMessage[] = Array.from({ length: 6 }, (_, i) => user(i))
     const fewViewed = new Map(few.map(m => [m.id, now - 2 * staleMs]))
     expect(computeHistoryTrimCutByViewedAt(few, fewViewed, now, staleMs)).toBe(0)
+  })
+
+  it('keeps a cancelled partial reply before later turns without a position', () => {
+    // A cancelled turn's partial reply is never written back, so it has no
+    // SQLite position. It used to sink below every persisted row, which made a
+    // reply written before an `ask_user` card render *after* that card.
+    const ask: ChatMessage = {
+      id: 'ask',
+      role: 'user',
+      content: '写作文',
+      status: 'done',
+      createdAt: 100,
+      position: 8
+    }
+    const essay: ChatMessage = {
+      id: 'essay',
+      role: 'assistant',
+      content: '年味……',
+      status: 'done',
+      createdAt: 200
+    }
+    const nextAsk: ChatMessage = {
+      id: 'next-ask',
+      role: 'user',
+      content: '问我问题',
+      status: 'done',
+      createdAt: 300,
+      position: 13
+    }
+    const card: ChatMessage = {
+      id: 'card',
+      role: 'assistant',
+      content: '',
+      status: 'streaming',
+      createdAt: 400,
+      position: 14
+    }
+    const merged = mergeHydratedMessages(
+      [ask, essay, nextAsk, card],
+      [ask, nextAsk, card]
+    )
+    expect(merged.map(m => m.id)).toEqual(['ask', 'essay', 'next-ask', 'card'])
+  })
+
+  it('still sinks a row that is actively generating', () => {
+    const ask: ChatMessage = {
+      id: 'ask',
+      role: 'user',
+      content: '写作文',
+      status: 'done',
+      createdAt: 100,
+      position: 8
+    }
+    const streaming: ChatMessage = {
+      id: 'streaming',
+      role: 'assistant',
+      content: '年味……',
+      status: 'streaming',
+      createdAt: 200
+    }
+    const merged = mergeHydratedMessages([ask, streaming], [ask])
+    expect(merged.map(m => m.id)).toEqual(['ask', 'streaming'])
   })
 
   it('mergeHydratedMessages keeps earlier live turns before the DB tail window', () => {

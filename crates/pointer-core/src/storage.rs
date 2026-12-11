@@ -2196,6 +2196,11 @@ pub fn append_conversation_messages(
     crate::conversation_session::append_missing(conversation_id, messages)
 }
 
+/// Drop transient rows (a failed turn's error card) from one conversation.
+pub fn delete_conversation_messages(conversation_id: &str, message_ids: &[String]) -> Result<u32> {
+    crate::conversation_session::delete_messages(conversation_id, message_ids)
+}
+
 #[cfg(test)]
 mod platform_model_catalog_cache_tests {
     use super::*;

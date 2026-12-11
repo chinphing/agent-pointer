@@ -126,6 +126,116 @@ fn migrate_one(
     Ok(())
 }
 
+/// 技能目录搬进三桶后，纠正悬空的工作区引用。
+///
+/// `projects.workspace_root` / `conversations.workspace_root` 存的是技能目录的
+/// 绝对路径。迁移只搬目录、不搬引用，项目就会撞上 `workspaceRoot does not exist`。
+/// 这里按「目标桶里确实有同名技能」把引用改过去；桶里没有的（技能被删、只在别的
+/// 环境）保持原样——不做猜测，也不碰 sandbox / worktree 这类非技能工作区。
+///
+/// 幂等：源路径还在就跳过，第二次启动是 no-op。
+pub fn repair_workspace_references_after_migration() -> Result<()> {
+    let base = pointer_skills_dir()?;
+    let store = match crate::conversation_store::global_store() {
+        Ok(store) => store,
+        // 会话库还没就绪不算错误：下次启动再修。
+        Err(err) => {
+            log::debug!("skills migrate: skip workspace remap ({err:#})");
+            return Ok(());
+        }
+    };
+    let fixed = repair_workspace_references_in(crate::env::process_io().as_ref(), store.as_ref(), &base)?;
+    if fixed > 0 {
+        log::info!("skills migrate: remapped {fixed} workspace reference(s)");
+    }
+    Ok(())
+}
+
+/// [`repair_workspace_references_after_migration`] 的可注入版本：单测直接给库与根。
+fn repair_workspace_references_in(
+    io: &dyn crate::env::Environment,
+    store: &crate::conversation_store::ConversationStore,
+    base: &Path,
+) -> Result<usize> {
+    let org = base.join(ORG_BUCKET);
+    let mut prefixes = vec![base.to_string_lossy().into_owned()];
+    // 历史行有 `~/...` 契约形态；绝对前缀匹配不到，单独算一次。
+    if let Some(rel) = base.strip_prefix(user_home().as_path()).ok() {
+        prefixes.push(format!("~/{}", rel.to_string_lossy()));
+    }
+    let mut fixed = 0;
+    for prefix in prefixes {
+        for root in store.workspace_roots_under(&prefix)? {
+            let trimmed = root.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let source = expand_tilde(trimmed);
+            // 源路径还在：没搬过，或者用户自己又建了一个，都不动。
+            if io.exists(&source) {
+                continue;
+            }
+            let Ok(rel) = source.strip_prefix(base) else {
+                continue;
+            };
+            // 已经在桶里的（`user/`、`org/`、`system/`、`.archive/`）不重映射。
+            let first = rel
+                .components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if first.starts_with('.') || matches!(first.as_str(), USER_BUCKET | ORG_BUCKET | SYSTEM_BUCKET)
+            {
+                continue;
+            }
+            let target = org.join(rel);
+            if !io.exists(&target) {
+                // 桶里也没有：技能确实不在了，留着原样让用户自己决定。
+                continue;
+            }
+            let to = rebase_prefix(trimmed, &source, &target);
+            fixed += store.rewrite_workspace_root(trimmed, &to)?;
+            log::info!("skills migrate: workspace {trimmed} → {to}");
+        }
+    }
+    Ok(fixed)
+}
+
+/// 用户主目录（`~` 的落点）。取不到时退化成空路径（调用方按「不可用」处理）。
+fn user_home() -> PathBuf {
+    crate::storage::pointer_home_dir_no_create()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_default()
+}
+
+/// `~/x` → 绝对路径；其余原样返回。
+fn expand_tilde(raw: &str) -> PathBuf {
+    let Some(rest) = raw.strip_prefix("~/") else {
+        return PathBuf::from(raw);
+    };
+    let home = user_home();
+    if home.as_os_str().is_empty() {
+        return PathBuf::from(raw);
+    }
+    home.join(rest)
+}
+
+/// 按 `source` → `target` 的对应关系改写 `raw` 的前缀，保留原来的 `~/` 形态。
+fn rebase_prefix(raw: &str, source: &Path, target: &Path) -> String {
+    let suffix = expand_tilde(raw)
+        .strip_prefix(source)
+        .unwrap_or(Path::new(""))
+        .to_path_buf();
+    let rebased = target.join(suffix);
+    if raw.starts_with("~/") {
+        let home = user_home();
+        if let Ok(rel) = rebased.strip_prefix(&home) {
+            return format!("~/{}", rel.to_string_lossy());
+        }
+    }
+    rebased.to_string_lossy().into_owned()
+}
+
 /// `{app_data}/skills/<id>` 是否就是这个扁平目录的**同一份**内容（系统技能冗余副本）。
 ///
 /// 任何一侧读不到 / 算不出哈希都按「不是」处理：判不准就不归档，宁可进 `org`。
@@ -489,5 +599,122 @@ mod tests {
             base.join("server-skill").join("SKILL.md").is_file(),
             "服务端入口不得搬动扁平技能"
         );
+    }
+
+    /// 技能搬进 `org/` 后，指向老扁平路径的项目/会话工作区必须跟着改。
+    #[test]
+    fn dangling_skill_workspace_is_remapped_to_bucket() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("skills");
+        let org_skill = base.join(ORG_BUCKET).join("cwpt-demo");
+        write_skill(&org_skill, "cwpt-demo", "body");
+        // 迁移前的扁平路径：目录已经不在。
+        let stale = base.join("cwpt-demo");
+        assert!(!stale.exists());
+
+        let store = crate::conversation_store::ConversationStore::open_in_dir(dir.path())
+            .expect("open store");
+        store
+            .create_project("cwpt-demo", &stale.to_string_lossy(), "u-remap")
+            .expect("create project");
+        store
+            .save_meta_all(&[crate::models::ConversationMeta {
+                id: "conv-remap".into(),
+                title: "t".into(),
+                created_at: 1,
+                updated_at: 1,
+                is_pinned: false,
+                skill_ids: Vec::new(),
+                tool_rounds_used: 0,
+                computer_monitor_id: None,
+                project_id: None,
+                workspace_root: stale.to_string_lossy().into_owned(),
+                workspace_user_set: true,
+                workspace_inherit_disabled: false,
+                lead_agent_id: "general".into(),
+                performance_mode: None,
+                message_count: 0,
+                preview: String::new(),
+                session_user_id: "u-remap".into(),
+            }])
+            .expect("save meta");
+
+        let fixed = repair_workspace_references_in(crate::env::process_io().as_ref(), &store, &base).expect("repair");
+        assert_eq!(fixed, 2, "项目和会话各改一行");
+        assert!(
+            store
+                .workspace_roots_under(&stale.to_string_lossy())
+                .expect("query stale")
+                .is_empty(),
+            "老路径不该再有引用"
+        );
+        let moved = store
+            .workspace_roots_under(&org_skill.to_string_lossy())
+            .expect("query org");
+        assert_eq!(moved.len(), 1, "{moved:?}");
+    }
+
+    /// 老路径还在（没搬过 / 用户自己又建了）就不能动。
+    #[test]
+    fn live_workspace_is_not_remapped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("skills");
+        let live = base.join("still-here");
+        write_skill(&live, "still-here", "body");
+        // 桶里也有一份：光看「org 下有」不足以判定该改。
+        write_skill(&base.join(ORG_BUCKET).join("still-here"), "still-here", "body");
+
+        let store = crate::conversation_store::ConversationStore::open_in_dir(dir.path())
+            .expect("open store");
+        store
+            .create_project("still-here", &live.to_string_lossy(), "u-keep")
+            .expect("create project");
+
+        let fixed = repair_workspace_references_in(crate::env::process_io().as_ref(), &store, &base).expect("repair");
+        assert_eq!(fixed, 0, "源目录还在就不该动");
+    }
+
+    /// 桶里没有同名技能：技能确实不在了，保持原样，不做猜测。
+    #[test]
+    fn missing_bucket_target_is_left_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("skills");
+        fs::create_dir_all(&base).expect("mkdir base");
+        let stale = base.join("gone-forever");
+
+        let store = crate::conversation_store::ConversationStore::open_in_dir(dir.path())
+            .expect("open store");
+        store
+            .create_project("gone-forever", &stale.to_string_lossy(), "u-gone")
+            .expect("create project");
+
+        let fixed = repair_workspace_references_in(crate::env::process_io().as_ref(), &store, &base).expect("repair");
+        assert_eq!(fixed, 0, "桶里没有同名技能就不猜");
+        assert_eq!(
+            store
+                .workspace_roots_under(&stale.to_string_lossy())
+                .expect("query")
+                .len(),
+            1,
+            "原引用必须保留"
+        );
+    }
+
+    /// 沙箱工作区不在技能根下，任何情况下都不碰。
+    #[test]
+    fn sandbox_workspace_is_never_touched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("skills");
+        fs::create_dir_all(&base).expect("mkdir base");
+        let sandbox = dir.path().join("session-sandboxes").join("abc");
+
+        let store = crate::conversation_store::ConversationStore::open_in_dir(dir.path())
+            .expect("open store");
+        store
+            .create_project("sb", &sandbox.to_string_lossy(), "u-sb")
+            .expect("create project");
+
+        let fixed = repair_workspace_references_in(crate::env::process_io().as_ref(), &store, &base).expect("repair");
+        assert_eq!(fixed, 0, "沙箱工作区不在技能根下，不该被碰");
     }
 }

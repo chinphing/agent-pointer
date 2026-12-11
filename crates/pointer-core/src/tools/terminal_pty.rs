@@ -1,14 +1,12 @@
 //! Temporary PTY for commands that need a real TTY (SSH password, sudo, expect).
 //! One PTY per terminal tool call; destroyed when the command exits.
 
-use crate::dotenv::build_terminal_child_environment_for;
 use anyhow::{anyhow, Result};
-use log::{info, warn};
-use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use log::warn;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
 use std::process::ExitStatus as StdExitStatus;
 use std::sync::mpsc;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct UnifiedExitStatus {
@@ -24,21 +22,20 @@ impl UnifiedExitStatus {
     pub fn code(&self) -> Option<i32> {
         self.code
     }
+
+    /// 环境 PTY 只给退出码，没有 `ExitStatus` 结构。
+    fn from_code(code: i32) -> Self {
+        Self {
+            code: Some(code),
+            success: code == 0,
+        }
+    }
 }
 
 impl From<StdExitStatus> for UnifiedExitStatus {
     fn from(status: StdExitStatus) -> Self {
         Self {
             code: status.code(),
-            success: status.success(),
-        }
-    }
-}
-
-impl From<portable_pty::ExitStatus> for UnifiedExitStatus {
-    fn from(status: portable_pty::ExitStatus) -> Self {
-        Self {
-            code: Some(status.exit_code() as i32),
             success: status.success(),
         }
     }
@@ -51,7 +48,8 @@ impl From<portable_pty::ExitStatus> for UnifiedExitStatus {
 /// child out of the enum.
 pub enum ActiveChild {
     Process(Option<std::process::Child>),
-    Pty(Option<Box<dyn portable_pty::Child + Send + Sync>>),
+    /// 环境分配的 PTY（`Environment::pty_open`）：读写、等待、强杀都问环境。
+    EnvPty(Option<Arc<dyn crate::env::PtyHandle>>),
 }
 
 impl ActiveChild {
@@ -65,11 +63,11 @@ impl ActiveChild {
                 // Already reaped (see `release_child`); nothing left to observe.
                 None => return Ok(None),
             },
-            Self::Pty(slot) => match slot.as_mut() {
-                Some(child) => child
+            Self::EnvPty(slot) => match slot.as_ref() {
+                Some(handle) => handle
                     .try_wait()
-                    .map(|s| s.map(UnifiedExitStatus::from))
-                    .map_err(|e| anyhow!("pty wait failed: {e}"))?,
+                    .map(|code| code.map(UnifiedExitStatus::from_code))
+                    .map_err(|e| anyhow!("env pty wait failed: {e}"))?,
                 None => return Ok(None),
             },
         };
@@ -92,14 +90,24 @@ impl ActiveChild {
                     .map(UnifiedExitStatus::from)
                     .map_err(|e| anyhow!("wait failed: {e}"))?
             }
-            Self::Pty(slot) => {
-                let Some(child) = slot.as_mut() else {
+            Self::EnvPty(slot) => {
+                let Some(handle) = slot.as_ref() else {
                     return Err(anyhow!("terminal pty child already reaped"));
                 };
-                child
-                    .wait()
-                    .map(UnifiedExitStatus::from)
-                    .map_err(|e| anyhow!("pty wait failed: {e}"))?
+                // `PtyHandle` 只有非阻塞 `try_wait`：轮询到退出，超时按失败报。
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    if let Some(code) = handle
+                        .try_wait()
+                        .map_err(|e| anyhow!("env pty wait failed: {e}"))?
+                    {
+                        break UnifiedExitStatus::from_code(code);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(anyhow!("env pty wait timed out"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
             }
         };
         // Reaped: drop the handle so `Drop` does not wait twice.
@@ -113,19 +121,16 @@ impl ActiveChild {
                 super::terminal::kill_terminal_child_tree_best_effort(child)
             }
             Self::Process(None) => {}
-            Self::Pty(Some(child)) => {
-                // portable-pty spawns the command with `setsid()`, so the child is
-                // both session and process-group leader: signalling the group also
-                // reaps grandchildren, not just the direct child.
+            Self::EnvPty(Some(handle)) => {
+                // 与 portable-pty 一样：进程是 session / process-group leader，
+                // 先整组杀，再让句柄自己杀一次（幂等）。
                 #[cfg(unix)]
-                if let Some(pid) = child.process_id() {
-                    super::terminal::kill_unix_process_group(pid);
-                }
-                if let Err(e) = child.kill() {
+                super::terminal::kill_unix_process_group(handle.id());
+                if let Err(e) = handle.kill() {
                     warn!("terminal pty: kill failed: {e}");
                 }
             }
-            Self::Pty(None) => {}
+            Self::EnvPty(None) => {}
         }
     }
 
@@ -139,7 +144,7 @@ impl ActiveChild {
             Self::Process(slot) => {
                 slot.take();
             }
-            Self::Pty(slot) => {
+            Self::EnvPty(slot) => {
                 slot.take();
             }
         }
@@ -170,10 +175,20 @@ impl Drop for ActiveChild {
                     });
                 }
             }
-            Self::Pty(slot) => {
-                if let Some(mut child) = slot.take() {
+            Self::EnvPty(slot) => {
+                if let Some(handle) = slot.take() {
                     reap_detached(move || {
-                        let _ = child.wait();
+                        // 轮询回收：`PtyHandle` 没有阻塞 `wait`，但也要等它真的退出，
+                        // 否则杀掉之后留下僵尸。
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(10);
+                        while std::time::Instant::now() < deadline {
+                            match handle.try_wait() {
+                                Ok(Some(_)) => return,
+                                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                                Err(_) => return,
+                            }
+                        }
                     });
                 }
             }
@@ -197,10 +212,15 @@ fn reap_detached(reap: impl FnOnce() + Send + 'static) {
 /// Commands that should run under a temporary PTY when interactive UI hooks are active.
 pub fn command_wants_pty(command: &str) -> bool {
     let lower = command.trim().to_ascii_lowercase();
-    if super::terminal_askpass::command_wants_ssh_askpass(command) {
+    if super::terminal_ssh::wants_interactive_ssh(command) {
         return true;
     }
     if lower.contains("sudo ") || lower.starts_with("sudo ") {
+        return true;
+    }
+    // `expect` 自己驱动交互（`expect -c 'spawn ssh'`）。以前靠
+    // `contains("ssh ")` 顺带命中，判据收紧后要显式认它。
+    if lower.contains("expect ") {
         return true;
     }
     if lower.contains(" expect ") || lower.starts_with("expect ") {
@@ -250,16 +270,17 @@ impl PtyReaderState {
     }
 }
 
+/// 交互式命令的 shell 调用串（argv 形态）。
+///
+/// Local 档位把这段 argv 交给 [`crate::env::Environment::pty_open`]，PTY 由环境
+/// 自己组装（宿主用 portable_pty，沙箱用 envd）；这里只决定「命令怎么包成 shell 调用」。
 #[cfg(unix)]
-fn shell_command_builder(command: &str) -> CommandBuilder {
-    let mut builder = CommandBuilder::new("sh");
-    builder.arg("-lc");
-    builder.arg(command);
-    builder
+pub fn shell_argv(command: &str) -> Vec<String> {
+    vec!["sh".to_string(), "-lc".to_string(), command.to_string()]
 }
 
 #[cfg(windows)]
-fn shell_command_builder(command: &str) -> CommandBuilder {
+pub fn shell_argv(command: &str) -> Vec<String> {
     use super::terminal::{
         parse_direct_cmd_invocation, parse_direct_powershell_invocation,
         windows_command_uses_explicit_shell,
@@ -269,51 +290,55 @@ fn shell_command_builder(command: &str) -> CommandBuilder {
     };
 
     if let Some((flag, script)) = parse_direct_cmd_invocation(command) {
-        let mut builder = CommandBuilder::new("cmd.exe");
-        builder.arg(flag);
-        builder.arg(prefix_cmd_utf8_codepage(&script));
-        return builder;
+        return vec![
+            "cmd.exe".to_string(),
+            flag.to_string(),
+            prefix_cmd_utf8_codepage(&script),
+        ];
     }
     if let Some((exe, args)) = parse_direct_powershell_invocation(command) {
-        let mut builder = CommandBuilder::new(exe);
-        for arg in wrap_powershell_args_with_utf8(args) {
-            builder.arg(arg);
-        }
-        return builder;
+        let mut argv = vec![exe.to_string()];
+        argv.extend(wrap_powershell_args_with_utf8(args));
+        return argv;
     }
     if windows_command_uses_explicit_shell(command) {
-        let mut builder = CommandBuilder::new("cmd.exe");
-        builder.arg("/C");
-        builder.arg(prefix_cmd_utf8_codepage(command));
-        return builder;
+        return vec![
+            "cmd.exe".to_string(),
+            "/C".to_string(),
+            prefix_cmd_utf8_codepage(command),
+        ];
     }
-    let mut builder = CommandBuilder::new("powershell");
-    builder.arg("-ExecutionPolicy");
-    builder.arg("Bypass");
-    builder.arg("-Command");
-    builder.arg(wrap_powershell_command(command));
-    builder
+    vec![
+        "powershell".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-Command".to_string(),
+        wrap_powershell_command(command),
+    ]
 }
 
-fn apply_env_to_builder(
-    builder: &mut CommandBuilder,
-    env: &dyn crate::env::Environment,
-    env_files: &[PathBuf],
-    askpass_env: Option<&[(String, String)]>,
-    session_user_id: Option<&str>,
-) {
-    for (key, value) in build_terminal_child_environment_for(Some(env), env_files, session_user_id) {
-        builder.env(key, value);
+/// 把 [`crate::env::PtyHandle`] 包成 `Write`：终端循环的输入槽位只认 `Write`。
+///
+/// 换行仍由 [`TerminalInputSink::write_line`] 负责（PTY 里补 `\r`），这里只写字节。
+pub struct EnvPtySink(Arc<dyn crate::env::PtyHandle>);
+
+impl EnvPtySink {
+    pub fn new(handle: Arc<dyn crate::env::PtyHandle>) -> Self {
+        Self(handle)
     }
-    if let Some(pairs) = askpass_env {
-        for (key, value) in pairs {
-            builder.env(key, value);
-        }
-    } else {
-        // Clear inherited askpass so sudo/expect PTY sessions do not steal a
-        // parent SSH_ASKPASS. SSH interactive runs pass askpass_env explicitly.
-        builder.env("SSH_ASKPASS", "");
-        builder.env("SSH_ASKPASS_REQUIRE", "");
+}
+
+impl Write for EnvPtySink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .write(buf)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        // `PtyHandle::write` 自带 flush。
+        Ok(())
     }
 }
 
@@ -346,61 +371,75 @@ where
     });
 }
 
-pub fn try_spawn_terminal_pty(
-    command: &str,
-    cwd: &Path,
-    env: &dyn crate::env::Environment,
-    env_files: &[PathBuf],
-    askpass_env: Option<&[(String, String)]>,
-    session_user_id: Option<&str>,
-) -> Result<(
-    Box<dyn portable_pty::Child + Send + Sync>,
-    TerminalInputSink,
-    mpsc::Receiver<String>,
-)> {
-    // Win7 / Server 2012 没有 ConPTY：portable-pty 动态解析拿到空指针，
-    // openpty 会直接把进程 AV 掉。先问一句，明确拒绝。
-    crate::env::pty_support::ensure_pty_supported()?;
-    let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|e| anyhow!("openpty failed: {e}"))?;
-
-    let mut builder = shell_command_builder(command);
-    builder.cwd(cwd);
-    apply_env_to_builder(&mut builder, env, env_files, askpass_env, session_user_id);
-    builder.env("TERM", "xterm-256color");
-
-    let child = pair
-        .slave
-        .spawn_command(builder)
-        .map_err(|e| anyhow!("pty spawn failed: {e}"))?;
-    drop(pair.slave);
-
-    let reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|e| anyhow!("pty reader failed: {e}"))?;
-    let writer = pair
-        .master
-        .take_writer()
-        .map_err(|e| anyhow!("pty writer failed: {e}"))?;
-
+/// 把 PTY 输出流接到一条文本通道上：UTF-8 流式解码，跨块字符不会丢。
+pub fn spawn_pty_text_pump(reader: Box<dyn Read + Send>) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     spawn_pty_reader(reader, tx);
-    info!("terminal pty: spawned interactive session");
-
-    Ok((child, TerminalInputSink::Pty(writer), rx))
+    rx
 }
 
 #[cfg(test)]
+// 测试代码直接建宿主临时目录（clippy.toml 规定的例外写法）；生产路径一律走 `Environment`。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use super::command_wants_pty;
+
+    /// Local 档位迁到 `Environment::pty_open` 之后，PTY 这条链路要能真跑通：
+    /// 开 PTY → 输出泵 → 写回 → 取退出码。等价性靠这个用例兜底。
+    #[cfg(unix)]
+    #[test]
+    fn local_pty_open_streams_output_and_accepts_writes() {
+        use crate::env::{Environment, PtySpec};
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let _app = crate::test_support::isolate_app_data_dir();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let env = crate::env::LocalEnv::new(tmp.path());
+
+        // `cat` 既回显（PTY echo）也原样输出，一次覆盖「读」和「写」。
+        let handle = env
+            .pty_open(PtySpec {
+                argv: super::shell_argv("cat"),
+                cwd: Some(tmp.path().to_path_buf()),
+                env: Vec::new(),
+                cols: 80,
+                rows: 24,
+            })
+            .expect("pty_open");
+        // 与 `terminal.rs` 的 Local 分支一致：句柄进 `Arc`，读、写、kill 共用一份。
+        let handle: std::sync::Arc<dyn crate::env::PtyHandle> = std::sync::Arc::from(handle);
+        let reader = handle.take_reader().expect("reader");
+        let rx = super::spawn_pty_text_pump(reader);
+
+        let mut sink = super::EnvPtySink::new(handle.clone());
+        sink.write_all(b"ping-pty\n").expect("write");
+        sink.flush().expect("flush");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut text = String::new();
+        while Instant::now() < deadline && !text.contains("ping-pty") {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(chunk) => text.push_str(&chunk),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(text.contains("ping-pty"), "写回的内容要能读出来：{text:?}");
+
+        // 关掉输入（EOF）之后 cat 退出，退出码要能取到。
+        handle.kill().expect("kill");
+        let mut code = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(status) = handle.try_wait().expect("try_wait") {
+                code = Some(status);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(code.is_some(), "PTY 子进程退出后 try_wait 要有结果");
+    }
 
     #[test]
     fn pty_commands_include_ssh_and_sudo() {
@@ -408,6 +447,27 @@ mod tests {
         assert!(command_wants_pty("sudo apt update"));
         assert!(command_wants_pty("expect -c 'spawn ssh'"));
         assert!(!command_wants_pty("git status"));
+    }
+
+    /// 判据收紧之后：只是**提到** ssh 的普通命令不再占用 PTY，
+    /// 包在 `sh -c` 里的 ssh 仍然要 PTY。
+    #[test]
+    fn pty_judgement_follows_the_ssh_invocation_parser() {
+        assert!(!command_wants_pty("grep -r \"ssh \" ."));
+        assert!(!command_wants_pty("man ssh"));
+        assert!(!command_wants_pty("ssh-keygen -t ed25519"));
+        assert!(!command_wants_pty("ssh -o BatchMode=yes user@host"));
+        assert!(command_wants_pty("bash -lc \"ssh root@host\""));
+    }
+
+    /// Local 档位把 argv 交给 `Environment::pty_open`：unix 上必须是 `sh -lc`。
+    #[cfg(unix)]
+    #[test]
+    fn shell_argv_wraps_the_command_in_a_login_shell() {
+        assert_eq!(
+            super::shell_argv("echo hi"),
+            vec!["sh".to_string(), "-lc".to_string(), "echo hi".to_string()]
+        );
     }
 
     /// `kill(pid, 0)` probe: `true` while the pid exists (running **or** zombie),

@@ -8,15 +8,18 @@ use super::terminal_prompt::{
     post_interactive_ssh_secret_prompt, scrub_secret_echo, PROMPT_DETECT_IDLE_MS,
 };
 use super::terminal_pty::{
-    command_wants_pty, try_spawn_terminal_pty, ActiveChild, TerminalInputSink,
+    command_wants_pty, shell_argv, spawn_pty_text_pump, ActiveChild, EnvPtySink,
+    TerminalInputSink,
 };
+use super::terminal_secret::{FileSecretDelivery, SecretDelivery, SecretGuard};
 use super::{ToolEntry, ToolHandler, ToolRegistry};
 
 pub(crate) use super::terminal_elevated::terminal_requests_elevation;
 pub use super::terminal_prompt::InputClass;
 use crate::dotenv::{
-    apply_supplemental_env_files_for, default_user_env_file, parse_env_file_args,
-    resolve_env_file_path, sandbox_terminal_env_overlays,
+    apply_supplemental_env_files_for, build_terminal_child_environment_for,
+    default_user_env_file, parse_env_file_args, resolve_env_file_path,
+    sandbox_terminal_env_overlays,
 };
 use anyhow::{anyhow, bail, Result};
 use log::{info, warn};
@@ -39,6 +42,36 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const TERMINAL_DEFAULT_WAIT_FOR_INPUT_MS: u64 = 120_000;
 const TERMINAL_MAX_WAIT_FOR_INPUT_MS: u64 = 600_000;
+
+/// askpass 让路窗口（毫秒）。
+///
+/// Local 档位对交互式 ssh 一定建 askpass 守卫，启发式 Secret 弹框要让路给 socket
+/// （走 askpass 的 ssh 不打印 `password:`，弹框由连接触发），否则同一个提示会弹两次。
+/// 但让路不能无限期：helper 起不来（没有 python3）、或 OpenSSH < 8.4 不认
+/// `SSH_ASKPASS_REQUIRE` 时 socket 永远不来，一直让路就是**永久不弹框**、命令卡到超时。
+/// 所以只让路一个窗口，窗口过后回落启发式弹框。
+const ASKPASS_GRACE_MS: u64 = 600;
+
+#[cfg(test)]
+thread_local! {
+    /// 单测覆盖 [`ASKPASS_GRACE_MS`]：thread-local 是怕并行用例互相看到对方的窗口。
+    static ASKPASS_GRACE_OVERRIDE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 让路窗口的当前值：单测可以调小，生产固定 [`ASKPASS_GRACE_MS`]。
+fn askpass_grace_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(ms) = ASKPASS_GRACE_OVERRIDE.with(|cell| cell.get()) {
+        return ms;
+    }
+    ASKPASS_GRACE_MS
+}
+
+#[cfg(test)]
+fn set_askpass_grace_ms(ms: Option<u64>) {
+    ASKPASS_GRACE_OVERRIDE.with(|cell| cell.set(ms));
+}
 
 /// Ceiling for stdout/stderr returned to the model. Tool `maxOutputBytes` may only lower it.
 pub(crate) fn resolve_max_output_bytes(args: &serde_json::Value) -> usize {
@@ -381,9 +414,14 @@ pub fn run_terminal_command_streaming(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| anyhow!("缺少 command"))?;
-    if super::terminal_askpass::command_wants_ssh_askpass(command) {
-        warn!("terminal askpass: refused in a user session");
-        return Err(anyhow!("用户会话不提供宿主口令助手"));
+    // 闸门判的是**有没有交互通道**，不是「命令里有没有 ssh」：
+    // 没有 input_hooks（服务端 / 控制台 / 无 UI 的调用）时没人能输密码，提前拒绝；
+    // 有通道就往下走 PTY + 提示弹框（Local 用宿主 portable_pty，容器用 env 的 pty）。
+    if input_hooks.is_none() && super::terminal_ssh::wants_interactive_ssh(command) {
+        warn!("terminal: interactive ssh without an input channel; rejected");
+        return Err(anyhow!(
+            "终端没有可用的交互输入通道，无法输入 SSH 密码。请改用密钥并加 `-o BatchMode=yes` 重试，例如：`ssh -o BatchMode=yes -i ~/.ssh/id_ed25519 user@host`"
+        ));
     }
     let cwd = effective_terminal_cwd(
         ctx,
@@ -393,6 +431,11 @@ pub fn run_terminal_command_streaming(
     let timeout_ms = resolve_timeout_ms(&args);
     let wall_cap_ms = resolve_max_wall_ms(&args);
     let max_output_bytes = resolve_max_output_bytes(&args);
+    let wait_for_input_ms = args
+        .get("waitForInputMs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(TERMINAL_DEFAULT_WAIT_FOR_INPUT_MS)
+        .clamp(1_000, TERMINAL_MAX_WAIT_FOR_INPUT_MS);
     info!(
         "terminal: cwd={} max_output_bytes={}",
         cwd.display(),
@@ -407,6 +450,96 @@ pub fn run_terminal_command_streaming(
     if active_env.kind() != crate::env::EnvKind::Local {
         // 自愈在数据面出口（`EnvdBackedEnv`）统一做：这里只负责把命令跑起来。
         // 工具层不再判断「要不要再来一次」——流中断本来就不能重放。
+        //
+        // 交互式命令（ssh / sudo / expect）且有输入通道时，容器里也开 PTY：
+        // 输出喂给提示识别，密码经 `PtyHandle::write` 写回。PTY 打不开就退回
+        // 管道分支，命令照跑（只是没有弹框）。
+        if let Some(hooks) = input_hooks.as_ref().filter(|_| command_wants_pty(command)) {
+            // 只有「开 PTY」失败才回落管道；开起来之后的错误直接上抛，
+            // 避免同一条命令被跑第二次。
+            match open_sandbox_pty(
+                ctx,
+                active_env.as_ref(),
+                command,
+                &cwd,
+                &args,
+                session_user_id,
+            ) {
+                Ok(handle) => {
+                    return run_sandbox_pty_loop(
+                        handle.as_ref(),
+                        command,
+                        &args,
+                        timeout_ms,
+                        wall_cap_ms,
+                        max_output_bytes,
+                        cancel,
+                        run_abort,
+                        &on_output,
+                        hooks,
+                        wait_for_input_ms,
+                    );
+                }
+                Err(err) => {
+                    warn!("sandbox terminal pty: open failed, falling back to pipe: {err:#}");
+                    // PTY 打不开 = ssh 没有可写的终端。这时改用 file 投递：
+                    // 先把口令要过来，再把 SSH_ASKPASS 那套环境带给管道分支。
+                    if super::terminal_ssh::wants_interactive_ssh(command) {
+                        match prefetch_sandbox_ssh_secret(
+                            &active_env,
+                            hooks,
+                            command,
+                            wait_for_input_ms,
+                            cancel.as_ref(),
+                            run_abort.as_ref(),
+                        )? {
+                            SandboxSecretOutcome::Declined {
+                                cancelled: was_cancelled,
+                                waited_ms,
+                            } => {
+                                return Ok(sandbox_secret_declined_result(
+                                    was_cancelled,
+                                    waited_ms,
+                                    &on_output,
+                                ));
+                            }
+                            SandboxSecretOutcome::Prepared {
+                                guard,
+                                env_pairs,
+                                waited_ms,
+                            } => {
+                                let result = run_sandbox_terminal_streaming(
+                                    ctx,
+                                    active_env.as_ref(),
+                                    command,
+                                    &cwd,
+                                    &args,
+                                    session_user_id,
+                                    timeout_ms,
+                                    wall_cap_ms,
+                                    max_output_bytes,
+                                    cancel,
+                                    run_abort,
+                                    &on_output,
+                                    &env_pairs,
+                                );
+                                // 子进程已经退出，helper 与口令文件可以回收了。
+                                drop(guard);
+                                let mut result = result?;
+                                result.needs_input_likely = true;
+                                result.input_hint = Some("SSH password".to_string());
+                                result.input_class = InputClass::Secret;
+                                result.agent_retry_forbidden =
+                                    agent_retry_forbidden(InputClass::Secret);
+                                result.user_input_provided = true;
+                                result.waited_for_input_ms = waited_ms;
+                                return Ok(result);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return run_sandbox_terminal_streaming(
             ctx,
             active_env.as_ref(),
@@ -420,14 +553,9 @@ pub fn run_terminal_command_streaming(
             cancel,
             run_abort,
             &on_output,
+            &[],
         );
     }
-
-    let wait_for_input_ms = args
-        .get("waitForInputMs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(TERMINAL_DEFAULT_WAIT_FOR_INPUT_MS)
-        .clamp(1_000, TERMINAL_MAX_WAIT_FOR_INPUT_MS);
 
     let env_file_paths = resolve_terminal_env_files(ctx, &args, Some(cwd.as_path()))?;
 
@@ -449,7 +577,7 @@ pub fn run_terminal_command_streaming(
     let mut input_sink: Option<TerminalInputSink> = None;
     let mut stdin_piped = false;
     #[cfg(unix)]
-    let mut askpass_bridge: Option<super::terminal_askpass::AskpassBridge> = None;
+    let mut askpass_guard: Option<super::terminal_secret::SecretGuard> = None;
     #[cfg(not(unix))]
     let ssh_askpass_active = false;
     #[cfg(unix)]
@@ -458,43 +586,72 @@ pub fn run_terminal_command_streaming(
     let mut using_pty = false;
 
     let pty_spawn = if use_pty {
+        // askpass 桥要在命令启动前就建好（此时还没有口令）：helper + socket 先落地，
+        // 口令等弹框之后由下面的循环写进 socket。
         #[cfg(unix)]
-        let mut pty_askpass_pairs: Option<Vec<(String, String)>> = None;
-        #[cfg(unix)]
-        {
-            if let Some((bridge, helper)) = try_create_ssh_askpass(command, input_hooks.is_some()) {
-                pty_askpass_pairs = Some(bridge.env_pairs(&helper));
-                askpass_bridge = Some(bridge);
-                ssh_askpass_active = true;
-                info!("terminal askpass: enabled for OpenSSH PTY session");
-            }
+        if let Some(guard) = try_create_ssh_askpass(command, input_hooks.is_some(), &active_env) {
+            askpass_guard = Some(guard);
+            ssh_askpass_active = true;
+            info!("terminal askpass: enabled for OpenSSH PTY session");
         }
-        #[cfg(unix)]
-        let askpass_ref = pty_askpass_pairs.as_deref();
-        #[cfg(not(unix))]
-        let askpass_ref: Option<&[(String, String)]> = None;
 
-        match try_spawn_terminal_pty(command, &cwd, ctx.io(), &paths, askpass_ref, session_user_id) {
-            Ok((pty_child, sink, pty_rx)) => {
-                let tx_bridge = tx.clone();
-                thread::spawn(move || {
-                    while let Ok(text) = pty_rx.recv() {
-                        let _ = tx_bridge.send(TerminalPipeChunk {
-                            pipe: TerminalPipe::Stdout,
-                            text,
+        // 环境注入沿用管道分支的整套规则（env 文件 / 会话键 / UTF-8 locale），
+        // 再补 TERM 与 askpass。没走 askpass 时清掉继承来的 SSH_ASKPASS，
+        // 免得 sudo / expect 的 PTY 会话顺手用了父进程的口令助手。
+        #[cfg(unix)]
+        let askpass_pairs = askpass_guard.as_ref().map(|guard| guard.env_pairs());
+        #[cfg(not(unix))]
+        let askpass_pairs: Option<&[(String, String)]> = None;
+        let pty_env = local_pty_env(ctx.io(), &paths, session_user_id, askpass_pairs);
+
+        // 尺寸与旧实现一致（80x24）；cwd / HOME / 路径表校验交给环境自己做。
+        let spec = crate::env::PtySpec {
+            argv: shell_argv(command),
+            cwd: Some(cwd.clone()),
+            env: pty_env,
+            cols: 80,
+            rows: 24,
+        };
+        match active_env.pty_open(spec) {
+            Ok(handle) => {
+                let handle: Arc<dyn crate::env::PtyHandle> = Arc::from(handle);
+                match handle.take_reader() {
+                    Ok(reader) => {
+                        let pty_rx = spawn_pty_text_pump(reader);
+                        let tx_bridge = tx.clone();
+                        thread::spawn(move || {
+                            while let Ok(text) = pty_rx.recv() {
+                                let _ = tx_bridge.send(TerminalPipeChunk {
+                                    pipe: TerminalPipe::Stdout,
+                                    text,
+                                });
+                            }
                         });
+                        input_sink = Some(TerminalInputSink::Pty(Box::new(EnvPtySink::new(
+                            handle.clone(),
+                        ))));
+                        stdin_piped = true;
+                        using_pty = true;
+                        Some(ActiveChild::EnvPty(Some(handle)))
                     }
-                });
-                input_sink = Some(sink);
-                stdin_piped = true;
-                using_pty = true;
-                Some(ActiveChild::Pty(Some(pty_child)))
+                    Err(e) => {
+                        // PTY 已经起来了却拿不到输出流：先杀掉再回落管道，别留孤儿进程。
+                        warn!("terminal pty: reader failed, falling back to pipe: {e:#}");
+                        let _ = handle.kill();
+                        #[cfg(unix)]
+                        {
+                            askpass_guard = None;
+                            ssh_askpass_active = false;
+                        }
+                        None
+                    }
+                }
             }
             Err(e) => {
                 warn!("terminal pty: spawn failed, falling back to pipe: {e:#}");
                 #[cfg(unix)]
                 {
-                    askpass_bridge = None;
+                    askpass_guard = None;
                     ssh_askpass_active = false;
                 }
                 None
@@ -524,8 +681,9 @@ pub fn run_terminal_command_streaming(
         cmd.creation_flags(CREATE_NO_WINDOW);
         #[cfg(unix)]
         {
-            askpass_bridge = try_setup_ssh_askpass(command, input_hooks.is_some(), &mut cmd);
-            ssh_askpass_active = askpass_bridge.is_some();
+            askpass_guard =
+                try_setup_ssh_askpass(command, input_hooks.is_some(), &active_env, &mut cmd);
+            ssh_askpass_active = askpass_guard.is_some();
         }
         let mut process = cmd.spawn().map_err(|e| anyhow!("启动终端命令失败: {e}"))?;
         if want_stdin_pipe {
@@ -566,10 +724,17 @@ pub fn run_terminal_command_streaming(
     let mut input_dismissed = false;
     let mut waited_for_input_ms: u64 = 0;
     let mut last_secret_submitted: Option<String> = None;
+    // 已经答过的那段输出长度：同一段输出不再反复弹框（与容器循环的 `answered_len` 同义）。
+    let mut answered_len: usize = 0;
+    // 第一次看到 Secret 提示的时刻：askpass 让路窗口从这里开始算。
+    let mut secret_prompt_since: Option<Instant> = None;
+    let mut askpass_fallback_warned = false;
 
     let status = 'main: loop {
         while let Ok(chunk) = rx.try_recv() {
             last_output_at = Instant::now();
+            // 有新输出就是新的提示上下文：让路窗口重新计时。
+            secret_prompt_since = None;
             on_output(&chunk.text);
             match chunk.pipe {
                 TerminalPipe::Stdout => stdout_buf.push_str(&chunk.text),
@@ -607,8 +772,10 @@ pub fn run_terminal_command_streaming(
         }
 
         #[cfg(unix)]
-        if let Some(ref bridge) = askpass_bridge {
-            if let Some(askpass_stream) = bridge.try_accept_connection() {
+        if let Some(ref guard) = askpass_guard {
+            if let Some(askpass_stream) = guard.try_accept_askpass_connection() {
+                // socket 已经连上：走 askpass 通道，启发式让路窗口作废。
+                secret_prompt_since = None;
                 needs_input_likely = true;
                 input_class = InputClass::Secret;
                 input_hint = Some("SSH password".to_string());
@@ -673,6 +840,8 @@ pub fn run_terminal_command_streaming(
                                         warn!("terminal: askpass password delivery failed: {e:#}");
                                     }
                                 }
+                                // 这段输出已经答过了：同一个提示不再弹第二次。
+                                answered_len = stdout_buf.len() + stderr_buf.len();
                                 waited_for_input_ms += wait_started.elapsed().as_millis() as u64;
                                 last_output_at = Instant::now();
                                 continue 'main;
@@ -732,7 +901,9 @@ pub fn run_terminal_command_streaming(
             break status;
         }
 
-        if last_output_at.elapsed() >= Duration::from_millis(PROMPT_DETECT_IDLE_MS) {
+        if last_output_at.elapsed() >= Duration::from_millis(PROMPT_DETECT_IDLE_MS)
+            && stdout_buf.len() + stderr_buf.len() != answered_len
+        {
             let combined = format!("{}{}", stdout_buf, stderr_buf);
             let idle_ms = last_output_at.elapsed().as_millis() as u64;
             // Heuristic prompts (password:/y/n/…) after a short settle.
@@ -754,10 +925,35 @@ pub fn run_terminal_command_streaming(
                 }
             }
 
-            // With ASKPASS_REQUIRE=force, secret prompts are delivered via askpass.
-            // Skip heuristic Secret modals to avoid a second popup after askpass.
-            let open_heuristic_modal = prompt.needs_input_likely
-                && !(ssh_askpass_active && prompt.input_class == InputClass::Secret);
+            // askpass 让路窗口：走 askpass 的 ssh 不打印 `password:`，弹框由 socket 连接触发，
+            // 所以窗口内把启发式 Secret 弹框让给 socket，避免同一个提示弹两次。
+            // 窗口一过就说明 socket 不会来了（没有 python3 / OpenSSH 太老不认
+            // SSH_ASKPASS_REQUIRE），回落启发式——否则用户永远等不到输入框、命令卡到超时。
+            let askpass_defers = ssh_askpass_active
+                && prompt.needs_input_likely
+                && prompt.input_class == InputClass::Secret
+                && match secret_prompt_since {
+                    None => {
+                        secret_prompt_since = Some(Instant::now());
+                        true
+                    }
+                    Some(since) => {
+                        if since.elapsed() < Duration::from_millis(askpass_grace_ms()) {
+                            true
+                        } else {
+                            if !askpass_fallback_warned {
+                                warn!(
+                                    "terminal: askpass 未在 {}ms 内连上，回落终端提示框",
+                                    askpass_grace_ms()
+                                );
+                                askpass_fallback_warned = true;
+                            }
+                            false
+                        }
+                    }
+                };
+
+            let open_heuristic_modal = prompt.needs_input_likely && !askpass_defers;
 
             if prompt.needs_input_likely {
                 needs_input_likely = true;
@@ -849,6 +1045,9 @@ pub fn run_terminal_command_streaming(
                                         "terminal: modal input ignored (host TTY inherit); use the dev terminal"
                                     );
                                 }
+                                // 这段输出已经答过了：同一个提示不再弹第二次。
+                                answered_len = stdout_buf.len() + stderr_buf.len();
+                                secret_prompt_since = None;
                                 waited_for_input_ms += wait_started.elapsed().as_millis() as u64;
                                 last_output_at = Instant::now();
                                 continue 'main;
@@ -970,6 +1169,35 @@ impl TerminalPipeReaderState {
     fn finish(&mut self) -> String {
         crate::windows_shell_encoding::decode_utf8_finish(&mut self.carry)
     }
+}
+
+/// 清掉继承来的 askpass：sudo / expect 的 PTY 会话不该顺手用父进程的口令助手。
+fn clear_inherited_askpass(env: &mut Vec<(String, String)>) {
+    env.push(("SSH_ASKPASS".to_string(), String::new()));
+    env.push(("SSH_ASKPASS_REQUIRE".to_string(), String::new()));
+}
+
+/// Local 档位 PTY 的子进程环境。
+///
+/// 与管道分支同源（`build_terminal_child_environment_for`：宿主变量 + env 文件 +
+/// 会话键 + UTF-8 locale），再叠 askpass 与 `TERM`。没有 askpass 时清空继承的
+/// `SSH_ASKPASS*`，否则 `sudo` / `expect` 的 PTY 会话会用到父进程的口令助手。
+fn local_pty_env(
+    env: &dyn crate::env::Environment,
+    env_files: &[PathBuf],
+    session_user_id: Option<&str>,
+    askpass_pairs: Option<&[(String, String)]>,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> =
+        build_terminal_child_environment_for(Some(env), env_files, session_user_id)
+            .into_iter()
+            .collect();
+    match askpass_pairs {
+        Some(pairs) => out.extend(pairs.iter().cloned()),
+        None => clear_inherited_askpass(&mut out),
+    }
+    out.push(("TERM".to_string(), "xterm-256color".to_string()));
+    out
 }
 
 fn spawn_pipe_reader<R>(reader: R, pipe: TerminalPipe, tx: mpsc::Sender<TerminalPipeChunk>)
@@ -1317,6 +1545,467 @@ pub(crate) fn truncate_output(bytes: &[u8], max_bytes: usize) -> (String, bool) 
     (format!("{MARKER}{tail}"), true)
 }
 
+/// 容器档位的交互式终端：用**环境自己的 PTY** 跑命令，输出既转给 UI，
+/// 也喂给提示识别；用户在弹框里输入的密码经 `PtyHandle::write` 写回 PTY。
+///
+/// 只有「有输入通道 + 命令需要交互」才走到这里（其余一律走管道分支，
+/// 行为与之前完全一致）。`PtyHandle` 的读写都是 `&self`，所以整个循环只持
+/// 一个不可变句柄，取消 / 超时直接 `kill`。
+///
+/// 本函数只负责「开一个 PTY 跑 `command`」；驱动逻辑在 [`run_sandbox_pty_loop`]。
+///
+/// 调用方拿到 `Err` 就退回管道分支；PTY 已经开起来之后出错不能再重跑命令
+/// （那会执行两次），所以循环里的错误直接上抛。
+fn open_sandbox_pty(
+    ctx: &crate::session_ctx::SessionCtx,
+    env: &dyn crate::env::Environment,
+    command: &str,
+    cwd: &Path,
+    args: &serde_json::Value,
+    session_user_id: Option<&str>,
+) -> Result<Box<dyn crate::env::PtyHandle>> {
+    let env_file_paths = resolve_terminal_env_files(ctx, args, Some(cwd))?;
+    let paths: Vec<PathBuf> = env_file_paths.iter().map(PathBuf::from).collect();
+    let spawn_env: Vec<(String, String)> =
+        sandbox_terminal_env_overlays(Some(ctx.io()), &paths, session_user_id)
+            .into_iter()
+            .collect();
+    // `/bin/sh -lc` 与管道分支一致：登录 shell 才拿得到镜像里配好的 PATH。
+    let handle = env.pty_open(crate::env::PtySpec {
+        argv: vec![
+            "/bin/sh".to_string(),
+            "-lc".to_string(),
+            command.to_string(),
+        ],
+        cwd: Some(cwd.to_path_buf()),
+        env: spawn_env,
+        cols: 120,
+        rows: 32,
+    })?;
+    info!("sandbox terminal pty: opened pty_id={}", handle.id());
+    Ok(handle)
+}
+
+/// 预取结果：要么带着投递环境往下跑，要么用户没给口令。
+enum SandboxSecretOutcome {
+    Prepared {
+        guard: SecretGuard,
+        env_pairs: Vec<(String, String)>,
+        waited_ms: u64,
+    },
+    Declined {
+        cancelled: bool,
+        waited_ms: u64,
+    },
+}
+
+/// 容器里 PTY 打不开时的兜底：先弹框要口令，再用 file 投递把它交给 ssh。
+///
+/// 此刻还没有任何输出可参考，所以 `output_context` 留空；口令文件由 helper 轮询
+/// 等待，晚到也不会丢（见 [`super::terminal_secret`] 的 helper 脚本）。
+fn prefetch_sandbox_ssh_secret(
+    env: &Arc<dyn crate::env::Environment>,
+    hooks: &TerminalInputHooks,
+    command: &str,
+    wait_for_input_ms: u64,
+    cancel: Option<&CancellationToken>,
+    run_abort: Option<&Arc<AtomicBool>>,
+) -> Result<SandboxSecretOutcome> {
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(wait_for_input_ms);
+    let prompt = TerminalNeedsInputPrompt {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        command: command.to_string(),
+        output_context: None,
+        input_hint: Some("SSH password".to_string()),
+        input_class: InputClass::Secret,
+        wait_for_input_ms,
+    };
+    if hooks.prompt_tx.send(prompt).is_err() {
+        warn!("sandbox terminal: ssh password prompt channel closed");
+    }
+    loop {
+        let waited_ms = started.elapsed().as_millis() as u64;
+        if cancel.is_some_and(|c| c.is_cancelled())
+            || run_abort.is_some_and(|a| a.load(Ordering::SeqCst))
+        {
+            return Ok(SandboxSecretOutcome::Declined {
+                cancelled: true,
+                waited_ms,
+            });
+        }
+        match hooks.resolution_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(TerminalInputResolution::Submit(text)) => {
+                let guard = FileSecretDelivery.prepare(env.clone(), &text)?;
+                let env_pairs = guard.env_pairs().to_vec();
+                info!("sandbox terminal: file askpass prepared before spawn");
+                return Ok(SandboxSecretOutcome::Prepared {
+                    guard,
+                    env_pairs,
+                    waited_ms,
+                });
+            }
+            Ok(TerminalInputResolution::Dismiss) => {
+                return Ok(SandboxSecretOutcome::Declined {
+                    cancelled: false,
+                    waited_ms,
+                })
+            }
+            Ok(TerminalInputResolution::Cancelled) => {
+                return Ok(SandboxSecretOutcome::Declined {
+                    cancelled: true,
+                    waited_ms,
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // 通道断了说明 UI 已经不在了，别再等。
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Ok(SandboxSecretOutcome::Declined {
+                    cancelled: true,
+                    waited_ms,
+                })
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(SandboxSecretOutcome::Declined {
+                cancelled: false,
+                waited_ms,
+            });
+        }
+    }
+}
+
+/// 用户没给口令（取消 / 关掉弹框 / 超时）：命令不跑，把原因带回去。
+fn sandbox_secret_declined_result(
+    cancelled: bool,
+    waited_for_input_ms: u64,
+    on_output: &dyn Fn(&str),
+) -> TerminalStreamingResult {
+    let notice = if cancelled {
+        "\n进程已因会话取消被终止\n"
+    } else {
+        "\nSSH 密码输入已取消\n"
+    };
+    on_output(notice);
+    TerminalStreamingResult {
+        exit_code: None,
+        success: false,
+        timed_out: !cancelled,
+        cancelled,
+        run_aborted: false,
+        elevation_denied: false,
+        needs_input_likely: true,
+        input_hint: Some("SSH password".to_string()),
+        input_class: InputClass::Secret,
+        agent_retry_forbidden: agent_retry_forbidden(InputClass::Secret),
+        user_input_provided: false,
+        input_dismissed: !cancelled,
+        waited_for_input_ms,
+        duration_ms: waited_for_input_ms,
+        stdout: notice.trim_start_matches('\n').to_string(),
+        stderr: String::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+    }
+}
+
+/// PTY 开好之后的驱动循环：泵输出、识别提示、等弹框结果、写回输入。
+///
+/// 单独拆出来是为了让单测能用假 `PtyHandle` 直接驱动「弹框 + 写回」这段。
+#[allow(clippy::too_many_arguments)]
+fn run_sandbox_pty_loop(
+    handle: &dyn crate::env::PtyHandle,
+    command: &str,
+    args: &serde_json::Value,
+    timeout_ms: u64,
+    wall_cap_ms: u64,
+    max_output_bytes: usize,
+    cancel: Option<CancellationToken>,
+    run_abort: Option<Arc<AtomicBool>>,
+    on_output: &dyn Fn(&str),
+    hooks: &TerminalInputHooks,
+    wait_for_input_ms: u64,
+) -> Result<TerminalStreamingResult> {
+    let started = Instant::now();
+    let mut reader = handle.take_reader()?;
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    if let Some(stdin) = args.get("stdin").and_then(|v| v.as_str()) {
+        if !stdin.is_empty() {
+            let mut data = stdin.as_bytes().to_vec();
+            if !data.ends_with(b"\n") {
+                data.push(b'\n');
+            }
+            if let Err(e) = handle.write(&data) {
+                warn!("sandbox terminal pty: stdin write failed: {e:#}");
+            }
+        }
+    }
+
+    let mut last_output_at = started;
+    let mut out_buf: Vec<u8> = Vec::new();
+    let mut timed_out = false;
+    let mut idle_timed_out = false;
+    let mut cancelled = false;
+    let mut run_aborted = false;
+    let mut needs_input_likely = false;
+    let mut input_hint: Option<String> = None;
+    let mut input_class = InputClass::Normal;
+    let mut user_input_provided = false;
+    let mut input_dismissed = false;
+    let mut waited_for_input_ms: u64 = 0;
+    let mut last_secret_submitted: Option<String> = None;
+    // 已经回答过的那段输出长度：同一段输出不再反复弹框。
+    let mut answered_len: usize = 0;
+
+    let exit_code = 'main: loop {
+        while let Ok(chunk) = rx.try_recv() {
+            last_output_at = Instant::now();
+            let text = String::from_utf8_lossy(&chunk);
+            on_output(&text);
+            out_buf.extend_from_slice(&chunk);
+            if out_buf.len() > max_output_bytes.saturating_mul(2) {
+                // 只留工作缓冲；最终输出还要按 max_output_bytes 截尾。
+                let drop = out_buf.len() - max_output_bytes;
+                out_buf.drain(..drop);
+                answered_len = answered_len.saturating_sub(drop);
+            }
+        }
+
+        if let Some(code) = handle.try_wait()? {
+            drain_pty_chunks(&rx, &mut out_buf, on_output);
+            break code;
+        }
+
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            cancelled = true;
+            warn!("sandbox terminal pty: session cancelled; killing pty");
+            let _ = handle.kill();
+            drain_pty_chunks(&rx, &mut out_buf, on_output);
+            on_output("\n进程已因会话取消被终止\n");
+            break wait_pty_exit(handle);
+        }
+
+        if run_abort.as_ref().is_some_and(|a| a.load(Ordering::SeqCst)) {
+            run_aborted = true;
+            warn!("sandbox terminal pty: run-only abort; killing pty");
+            let _ = handle.kill();
+            drain_pty_chunks(&rx, &mut out_buf, on_output);
+            on_output("\n进程已由宿主仅终止当前终端命令\n");
+            break wait_pty_exit(handle);
+        }
+
+        if started.elapsed() >= Duration::from_millis(wall_cap_ms) {
+            timed_out = true;
+            let _ = handle.kill();
+            drain_pty_chunks(&rx, &mut out_buf, on_output);
+            on_output("\n进程已超时（达到墙钟上限），已终止执行\n");
+            break wait_pty_exit(handle);
+        }
+
+        // 输出停住之后先看是不是在等输入（ssh 的 `password:` 之后本来就没输出），
+        // 再判空闲超时——否则口令还没输就被 30s 空闲杀掉。
+        let idle_ms = last_output_at.elapsed().as_millis() as u64;
+        if idle_ms >= PROMPT_DETECT_IDLE_MS && out_buf.len() != answered_len {
+            let combined = String::from_utf8_lossy(&out_buf).to_string();
+            let prompt = detect_prompt_state(&combined, idle_ms);
+            if prompt.needs_input_likely {
+                needs_input_likely = true;
+                input_hint = prompt.input_hint.clone();
+                input_class = prompt.input_class;
+                info!(
+                    "sandbox terminal pty: prompt detected class={:?} idle_ms={idle_ms}",
+                    prompt.input_class
+                );
+                let wait_started = Instant::now();
+                let wait_deadline = wait_started + Duration::from_millis(wait_for_input_ms);
+                let request_id = uuid::Uuid::new_v4().to_string();
+                let wait_prompt = TerminalNeedsInputPrompt {
+                    request_id: request_id.clone(),
+                    command: command.to_string(),
+                    output_context: input_context_snippet(&combined),
+                    input_hint: prompt.input_hint.clone(),
+                    input_class: prompt.input_class,
+                    wait_for_input_ms,
+                };
+                if hooks.prompt_tx.send(wait_prompt).is_err() {
+                    warn!("sandbox terminal pty: prompt channel closed");
+                } else {
+                    info!("sandbox terminal pty: input prompt queued request_id={request_id}");
+                }
+                // 这段输出已经问过用户了：弹框期间不再按空闲判超时，
+                // 只在下面等 `resolution_rx`。
+                loop {
+                    while let Ok(chunk) = rx.try_recv() {
+                        let text = String::from_utf8_lossy(&chunk);
+                        on_output(&text);
+                        out_buf.extend_from_slice(&chunk);
+                    }
+
+                    if let Some(code) = handle.try_wait()? {
+                        waited_for_input_ms += wait_started.elapsed().as_millis() as u64;
+                        break 'main code;
+                    }
+
+                    if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                        cancelled = true;
+                        let _ = handle.kill();
+                        on_output("\n进程已因会话取消被终止\n");
+                        break 'main wait_pty_exit(handle);
+                    }
+
+                    if run_abort.as_ref().is_some_and(|a| a.load(Ordering::SeqCst)) {
+                        run_aborted = true;
+                        let _ = handle.kill();
+                        on_output("\n进程已由宿主仅终止当前终端命令\n");
+                        break 'main wait_pty_exit(handle);
+                    }
+
+                    match hooks.resolution_rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(TerminalInputResolution::Submit(text)) => {
+                            user_input_provided = true;
+                            if prompt.input_class == InputClass::Secret {
+                                last_secret_submitted = Some(text.clone());
+                            }
+                            // PTY 行规程要换行才算提交。
+                            let mut data = text.into_bytes();
+                            if !data.ends_with(b"\n") {
+                                data.push(b'\n');
+                            }
+                            let written = data.len();
+                            match handle.write(&data) {
+                                Ok(()) => {
+                                    info!("sandbox terminal pty: input written back bytes={written}")
+                                }
+                                Err(e) => {
+                                    warn!("sandbox terminal pty: write back failed: {e:#}")
+                                }
+                            }
+                            waited_for_input_ms += wait_started.elapsed().as_millis() as u64;
+                            last_output_at = Instant::now();
+                            answered_len = out_buf.len();
+                            continue 'main;
+                        }
+                        Ok(TerminalInputResolution::Dismiss) => {
+                            input_dismissed = true;
+                            timed_out = true;
+                            let _ = handle.kill();
+                            on_output("\n命令等待输入已取消\n");
+                            break 'main wait_pty_exit(handle);
+                        }
+                        Ok(TerminalInputResolution::Cancelled) => {
+                            cancelled = true;
+                            let _ = handle.kill();
+                            on_output("\n进程已因会话取消被终止\n");
+                            break 'main wait_pty_exit(handle);
+                        }
+                        Err(_) => {}
+                    }
+
+                    if Instant::now() >= wait_deadline {
+                        input_dismissed = true;
+                        timed_out = true;
+                        let _ = handle.kill();
+                        on_output("\n命令等待输入超时，已终止执行\n");
+                        break 'main wait_pty_exit(handle);
+                    }
+
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+
+        if idle_ms >= timeout_ms.max(1) {
+            timed_out = true;
+            idle_timed_out = true;
+            let _ = handle.kill();
+            drain_pty_chunks(&rx, &mut out_buf, on_output);
+            on_output("\n进程已超时（长时间无输出），已终止执行\n");
+            break wait_pty_exit(handle);
+        }
+
+        thread::sleep(Duration::from_millis(50));
+    };
+
+    drain_pty_chunks(&rx, &mut out_buf, on_output);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let mut stdout = String::from_utf8_lossy(&out_buf).to_string();
+    if input_class == InputClass::Secret {
+        if let Some(ref secret) = last_secret_submitted {
+            stdout = scrub_secret_echo(&stdout, secret);
+        }
+    }
+    let (stdout, stdout_truncated) = truncate_output(stdout.as_bytes(), max_output_bytes);
+    if timed_out {
+        info!(
+            "sandbox terminal pty: timed_out idle={idle_timed_out} duration_ms={duration_ms} timeout_ms={timeout_ms} wall_cap_ms={wall_cap_ms}"
+        );
+    }
+    Ok(TerminalStreamingResult {
+        exit_code: Some(exit_code),
+        success: exit_code == 0 && !timed_out && !cancelled && !run_aborted,
+        timed_out,
+        cancelled,
+        run_aborted,
+        elevation_denied: false,
+        needs_input_likely,
+        input_hint,
+        input_class,
+        agent_retry_forbidden: agent_retry_forbidden(input_class),
+        user_input_provided,
+        input_dismissed,
+        waited_for_input_ms,
+        duration_ms,
+        stdout,
+        stderr: String::new(),
+        stdout_truncated,
+        stderr_truncated: false,
+    })
+}
+
+/// 把 PTY 通道里剩下的输出收干净（进程已退出 / 已 kill 时调用）。
+fn drain_pty_chunks(
+    rx: &mpsc::Receiver<Vec<u8>>,
+    out_buf: &mut Vec<u8>,
+    on_output: &dyn Fn(&str),
+) {
+    while let Ok(chunk) = rx.try_recv() {
+        if chunk.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&chunk);
+        on_output(&text);
+        out_buf.extend_from_slice(&chunk);
+    }
+}
+
+/// `kill` 之后等 PTY 进程真正退出：envd 侧状态回传有延迟，`try_wait` 可能
+/// 先返回 `None`。最多等 2s，拿不到就用 -1（与管道分支的 `wait()` 失败一致）。
+fn wait_pty_exit(handle: &dyn crate::env::PtyHandle) -> i32 {
+    for _ in 0..100 {
+        match handle.try_wait() {
+            Ok(Some(code)) => return code,
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    -1
+}
+
 /// Sandbox terminal with Local-aligned timeouts: idle `timeout_ms`, wall `wall_cap_ms`.
 fn run_sandbox_terminal_streaming(
     ctx: &crate::session_ctx::SessionCtx,
@@ -1331,6 +2020,8 @@ fn run_sandbox_terminal_streaming(
     cancel: Option<CancellationToken>,
     run_abort: Option<Arc<AtomicBool>>,
     on_output: &dyn Fn(&str),
+    // 调用方额外注入的环境（目前只有 ssh 的 file 版 askpass）。
+    extra_env: &[(String, String)],
 ) -> Result<TerminalStreamingResult> {
     let started = Instant::now();
     let cancel_flag = Arc::new(AtomicBool::new(
@@ -1359,7 +2050,8 @@ fn run_sandbox_terminal_streaming(
     let env_file_paths = resolve_terminal_env_files(ctx, args, Some(cwd))?;
     let paths: Vec<PathBuf> = env_file_paths.iter().map(PathBuf::from).collect();
     let overlays = sandbox_terminal_env_overlays(Some(ctx.io()), &paths, session_user_id);
-    let spawn_env: Vec<(String, String)> = overlays.into_iter().collect();
+    let mut spawn_env: Vec<(String, String)> = overlays.into_iter().collect();
+    spawn_env.extend_from_slice(extra_env);
     let argv = vec![
         "/bin/sh".to_string(),
         "-lc".to_string(),
@@ -1961,5 +2653,734 @@ mod tests {
             strip_windows_extended_path_prefix("C:\\already\\normal".to_string()),
             "C:\\already\\normal"
         );
+    }
+}
+
+/// 容器分支的 PTY 驱动：用假 `PtyHandle` 跑「识别 ssh 口令提示 → 弹框 → 写回」。
+#[cfg(test)]
+// 测试代码直接建宿主临时目录（clippy.toml 规定的例外写法）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+mod local_pty_env_tests {
+    use super::*;
+
+    fn get<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        pairs
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// 没有 askpass 时：清掉继承的 SSH_ASKPASS，并补上 TERM。
+    #[test]
+    fn pty_env_keeps_term_and_clears_inherited_askpass() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let env = crate::env::LocalEnv::new(tmp.path());
+
+        let pairs = local_pty_env(&env, &[], None, None);
+        assert_eq!(get(&pairs, "TERM"), Some("xterm-256color"));
+        assert_eq!(get(&pairs, "SSH_ASKPASS"), Some(""));
+        assert_eq!(get(&pairs, "SSH_ASKPASS_REQUIRE"), Some(""));
+    }
+
+    /// 有 askpass 时：注入的四项覆盖继承值，TERM 仍然在。
+    #[test]
+    fn pty_env_prefers_the_askpass_pairs() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let env = crate::env::LocalEnv::new(tmp.path());
+        let askpass = vec![
+            ("SSH_ASKPASS".to_string(), "/tmp/helper.sh".to_string()),
+            ("SSH_ASKPASS_REQUIRE".to_string(), "force".to_string()),
+            ("POINTER_ASKPASS_SOCKET".to_string(), "/tmp/a.sock".to_string()),
+            ("DISPLAY".to_string(), ":0".to_string()),
+        ];
+
+        let pairs = local_pty_env(&env, &[], None, Some(&askpass));
+        assert_eq!(get(&pairs, "SSH_ASKPASS"), Some("/tmp/helper.sh"));
+        assert_eq!(get(&pairs, "SSH_ASKPASS_REQUIRE"), Some("force"));
+        assert_eq!(get(&pairs, "POINTER_ASKPASS_SOCKET"), Some("/tmp/a.sock"));
+        assert_eq!(get(&pairs, "TERM"), Some("xterm-256color"));
+    }
+}
+
+#[cfg(test)]
+// 测试代码直接建宿主临时目录（clippy.toml 规定的例外写法）。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+mod sandbox_secret_tests {
+    use super::*;
+
+    fn user_env(tmp: &Path) -> Arc<dyn crate::env::Environment> {
+        let home = tmp.join("home");
+        let data = tmp.join("data");
+        let workspace = tmp.join("workspace");
+        for dir in [&home, &data, &workspace] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        Arc::new(crate::env::LocalEnv::for_user(&home, &data, &workspace))
+    }
+
+    fn hooks_pair() -> (
+        TerminalInputHooks,
+        mpsc::Receiver<TerminalNeedsInputPrompt>,
+        mpsc::Sender<TerminalInputResolution>,
+    ) {
+        let (prompt_tx, prompt_rx) = mpsc::channel();
+        let (resolution_tx, resolution_rx) = mpsc::channel();
+        (
+            TerminalInputHooks {
+                prompt_tx,
+                resolution_rx,
+            },
+            prompt_rx,
+            resolution_tx,
+        )
+    }
+
+    /// 容器兜底：先弹框，再落地 file 投递环境；守卫析构回收口令文件。
+    #[test]
+    fn prefetch_asks_first_then_prepares_file_delivery() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let env = user_env(tmp.path());
+        let (hooks, prompt_rx, resolution_tx) = hooks_pair();
+        resolution_tx
+            .send(TerminalInputResolution::Submit("hunter2".into()))
+            .expect("send");
+
+        let outcome =
+            prefetch_sandbox_ssh_secret(&env, &hooks, "ssh root@host", 5_000, None, None)
+                .expect("prefetch");
+        let prompt = prompt_rx.try_recv().expect("应先弹框");
+        assert_eq!(prompt.input_class, InputClass::Secret);
+        assert!(prompt
+            .input_hint
+            .as_deref()
+            .unwrap_or_default()
+            .contains("password"));
+
+        let SandboxSecretOutcome::Prepared {
+            guard, env_pairs, ..
+        } = outcome
+        else {
+            panic!("应当拿到 file 投递环境");
+        };
+        let helper = env_pairs
+            .iter()
+            .find(|(k, _)| k == "SSH_ASKPASS")
+            .expect("SSH_ASKPASS")
+            .1
+            .clone();
+        let secret_path = env_pairs
+            .iter()
+            .find(|(k, _)| k == "POINTER_ASKPASS_SECRET")
+            .expect("口令文件路径")
+            .1
+            .clone();
+        assert!(env.exists(&PathBuf::from(&helper)), "helper 必须落地");
+        assert_eq!(
+            env.read_to_string(&PathBuf::from(&secret_path))
+                .expect("read secret"),
+            "hunter2"
+        );
+
+        drop(guard);
+        assert!(
+            !env.exists(&PathBuf::from(&secret_path)),
+            "守卫析构要回收口令文件"
+        );
+    }
+
+    /// 用户关掉弹框：不跑命令，返回「已取消」而不是超时。
+    #[test]
+    fn prefetch_reports_a_dismissed_modal() {
+        let _app = crate::test_support::isolate_app_data_dir();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let env = user_env(tmp.path());
+        let (hooks, _prompt_rx, resolution_tx) = hooks_pair();
+        resolution_tx
+            .send(TerminalInputResolution::Dismiss)
+            .expect("send");
+
+        let outcome =
+            prefetch_sandbox_ssh_secret(&env, &hooks, "ssh root@host", 5_000, None, None)
+                .expect("prefetch");
+        match outcome {
+            SandboxSecretOutcome::Declined { cancelled, .. } => assert!(!cancelled),
+            SandboxSecretOutcome::Prepared { .. } => panic!("关掉弹框不该拿到口令"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod sandbox_pty_tests {
+    use super::{run_sandbox_pty_loop, InputClass, TerminalInputHooks, TerminalInputResolution};
+    use crate::env::PtyHandle;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    /// 假 PTY：`take_reader` 吐出整段脚本输出，写过一次之后 `try_wait` 才报退出。
+    struct FakePty {
+        script: Mutex<Option<Vec<u8>>>,
+        written: Arc<Mutex<Vec<u8>>>,
+        killed: AtomicBool,
+    }
+
+    impl FakePty {
+        fn new(script: &str) -> Self {
+            Self {
+                script: Mutex::new(Some(script.as_bytes().to_vec())),
+                written: Arc::new(Mutex::new(Vec::new())),
+                killed: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl PtyHandle for FakePty {
+        fn id(&self) -> u32 {
+            1
+        }
+
+        fn write(&self, data: &[u8]) -> anyhow::Result<()> {
+            self.written.lock().unwrap().extend_from_slice(data);
+            Ok(())
+        }
+
+        fn resize(&self, _cols: u16, _rows: u16) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn take_reader(&self) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
+            let script = self.script.lock().unwrap().take().unwrap_or_default();
+            Ok(Box::new(Cursor::new(script)))
+        }
+
+        fn try_wait(&self) -> anyhow::Result<Option<i32>> {
+            if self.killed.load(Ordering::SeqCst) {
+                return Ok(Some(-9));
+            }
+            let written = !self.written.lock().unwrap().is_empty();
+            Ok(if written { Some(0) } else { None })
+        }
+
+        fn kill(&self) -> anyhow::Result<()> {
+            self.killed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// 容器里 ssh 等口令：输出停在 `password:`，弹框拿到 Secret 请求，
+    /// 用户提交的密码经 `PtyHandle::write` 写回（带换行）。
+    #[test]
+    fn ssh_password_prompt_pops_modal_and_writes_back() {
+        let pty = FakePty::new("root@10.0.0.2's password: ");
+        let written = pty.written.clone();
+        let (prompt_tx, prompt_rx) = mpsc::channel();
+        let (resolution_tx, resolution_rx) = mpsc::channel();
+        let hooks = TerminalInputHooks {
+            prompt_tx,
+            resolution_rx,
+        };
+
+        let runner = std::thread::spawn(move || {
+            run_sandbox_pty_loop(
+                &pty,
+                "ssh root@10.0.0.2",
+                &serde_json::json!({}),
+                30_000,
+                60_000,
+                4096,
+                None,
+                None,
+                &|_: &str| {},
+                &hooks,
+                5_000,
+            )
+        });
+
+        let prompt = prompt_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("ssh 口令提示应弹出输入框");
+        assert_eq!(prompt.input_class, InputClass::Secret);
+        assert!(
+            prompt
+                .output_context
+                .as_deref()
+                .is_some_and(|context| context.contains("password")),
+            "弹框要带上提示上下文：{:?}",
+            prompt.output_context
+        );
+        resolution_tx
+            .send(TerminalInputResolution::Submit("hunter2".to_string()))
+            .expect("resolution 通道");
+
+        let result = runner.join().expect("pty loop 线程").expect("pty loop");
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.user_input_provided);
+        assert!(result.needs_input_likely);
+        assert_eq!(&*written.lock().unwrap(), b"hunter2\n");
+        // 假 PTY 不回显；这条锁的是「最终输出里不出现口令」。
+        assert!(!result.stdout.contains("hunter2"));
+    }
+}
+
+/// 真 PTY 用例：Local 档位跑完整链路，容器循环也跑在真进程上。
+///
+/// 脚本经 `Environment::write_file` / `set_executable` 落地，不碰 `std::fs`，
+/// 架构守卫（`tool_and_media_layers_do_not_bypass_environment`）照样绿。
+#[cfg(all(test, unix))]
+// 测试代码直接建宿主临时目录（clippy.toml 规定的例外写法）；生产路径一律走 `Environment`。
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+mod real_pty_tests {
+    use super::{
+        run_sandbox_pty_loop, run_terminal_command_streaming, InputClass, TerminalInputHooks,
+        TerminalInputResolution, TerminalNeedsInputPrompt,
+    };
+    use crate::env::{Environment, LocalEnv, PtyHandle, PtySpec};
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use tokio_util::sync::CancellationToken;
+
+    /// 假 ssh（askpass 版）：有 `$SSH_ASKPASS` 就走 helper 回连 socket 取口令，
+    /// 没有就退回终端提示 + `read`。
+    ///
+    /// 真 ssh 会关掉回显；这里故意不关，顺手验证「回显出来的口令要被抹掉」。
+    const SHIM_SSH: &str = "#!/bin/sh\n\
+if [ -n \"$SSH_ASKPASS\" ]; then\n\
+  pw=$(\"$SSH_ASKPASS\" \"root@10.0.0.2's password: \")\n\
+else\n\
+  printf \"root@10.0.0.2's password: \"\n\
+  read -r pw\n\
+fi\n\
+if [ \"$pw\" = \"hunter2\" ]; then echo AUTH_OK; exit 0; fi\n\
+echo \"Permission denied\"\n\
+exit 255\n";
+
+    /// 老 OpenSSH（< 8.4，不认 `SSH_ASKPASS_REQUIRE`）的行为：**不调 helper**，
+    /// 只在 tty 上问口令。守卫照样建起来了，socket 却永远不会有连接。
+    const SHIM_SSH_TTY_ONLY: &str = "#!/bin/sh\n\
+printf \"root@10.0.0.2's password: \"\n\
+read -r pw\n\
+if [ \"$pw\" = \"hunter2\" ]; then echo AUTH_OK; exit 0; fi\n\
+echo \"Permission denied\"\n\
+exit 255\n";
+
+    /// Local 档位环境，并把假 `ssh` 落在工作区根目录（用 `./ssh` 调用，
+    /// 不跟 login shell 的 PATH 打架）。
+    fn shim_env(tmp: &Path, script: &str) -> Arc<dyn Environment> {
+        let env: Arc<dyn Environment> = Arc::new(LocalEnv::new(tmp));
+        let path = tmp.join("ssh");
+        env.write_file(&path, script.as_bytes()).expect("写假 ssh");
+        env.set_executable(&path).expect("假 ssh 可执行");
+        env
+    }
+
+    /// 真 PTY 句柄：`/bin/sh -c` 直接跑，不经过 login shell。
+    fn real_pty(env: &Arc<dyn Environment>, cwd: &Path, script: &str) -> Arc<dyn PtyHandle> {
+        let handle = env
+            .pty_open(PtySpec {
+                argv: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
+                cwd: Some(cwd.to_path_buf()),
+                env: Vec::new(),
+                cols: 80,
+                rows: 24,
+            })
+            .expect("pty_open");
+        Arc::from(handle)
+    }
+
+    /// 一对 hooks；`resolution_tx` 留在调用方手里，想应答就 `Submit`。
+    fn hooks_pair() -> (
+        TerminalInputHooks,
+        mpsc::Receiver<TerminalNeedsInputPrompt>,
+        mpsc::Sender<TerminalInputResolution>,
+    ) {
+        let (prompt_tx, prompt_rx) = mpsc::channel();
+        let (resolution_tx, resolution_rx) = mpsc::channel();
+        (
+            TerminalInputHooks {
+                prompt_tx,
+                resolution_rx,
+            },
+            prompt_rx,
+            resolution_tx,
+        )
+    }
+
+    /// askpass helper 是 python3 脚本；没有 python3 的机器跳过，不引入新依赖。
+    fn python3_available() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+    }
+
+    /// Local 档位端到端：真 PTY + 真进程 + 真 socket。
+    ///
+    /// 链路是：命令被判为交互式 ssh → 启动前建好 askpass 守卫（helper + socket）
+    /// → 假 ssh 调 `$SSH_ASKPASS` → helper 回连 socket → 终端循环 `accept` 到连接后
+    /// 弹 Secret 框 → 提交的口令写进 socket → 假 ssh 拿到 `hunter2` 打印 `AUTH_OK`。
+    ///
+    /// 顺带锁「两条通道都在时只弹一次框」：askpass 连接先到，启发式提示不再补一刀。
+    #[test]
+    fn local_ssh_askpass_round_trips_on_a_real_pty() {
+        let name = "local_ssh_askpass_round_trips_on_a_real_pty";
+        if crate::env::skip_test_without_posix_shell(name) {
+            return;
+        }
+        if !python3_available() {
+            eprintln!("skip {name}: 没有 python3，askpass helper 跑不起来");
+            return;
+        }
+        let _app = crate::test_support::isolate_app_data_dir();
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let env = shim_env(tmp.path(), SHIM_SSH);
+        let ctx = crate::session_ctx::SessionCtx::new(env, "test", "conv", tmp.path());
+        let (hooks, prompt_rx, resolution_tx) = hooks_pair();
+        let workspace = tmp.path().to_string_lossy().to_string();
+
+        // 让路窗口调小：真 ssh 走 askpass 时 socket 立刻连上，这条用例不靠窗口兜底。
+        let runner = thread::spawn(move || {
+            super::set_askpass_grace_ms(Some(120));
+            let result = run_terminal_command_streaming(
+                &ctx,
+                serde_json::json!({ "command": "./ssh root@10.0.0.2" }),
+                workspace,
+                |_| {},
+                None,
+                None,
+                Some(hooks),
+                None,
+            );
+            super::set_askpass_grace_ms(None);
+            result
+        });
+
+        // 弹框侧：真 ssh 走 askpass 时不打印提示，弹框由 socket 连接触发。
+        let started = Instant::now();
+        let prompt = prompt_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("askpass 连接应弹出输入框");
+        assert_eq!(prompt.input_class, InputClass::Secret);
+        assert_eq!(prompt.input_hint.as_deref(), Some("SSH password"));
+        resolution_tx
+            .send(TerminalInputResolution::Submit("hunter2".to_string()))
+            .expect("回填口令");
+
+        let result = runner.join().expect("终端调用线程").expect("终端调用");
+
+        // 两条通道都在（socket + 终端提示）时只弹一次框。
+        assert!(prompt_rx.try_recv().is_err(), "只应弹一次框");
+        assert!(result.stdout.contains("AUTH_OK"), "stdout={:?}", result.stdout);
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.user_input_provided, "要标记「口令是用户给的」");
+        assert!(result.needs_input_likely);
+        assert_eq!(result.input_class, InputClass::Secret);
+        // 口令是 askpass 拿到的：假 ssh 不该退回终端提示（`printf … password:`）。
+        assert!(
+            !result.stdout.contains("password:"),
+            "应当走 askpass，而不是终端提示：{:?}",
+            result.stdout
+        );
+        // 口令只走 socket，不能出现在终端输出里（回显也要抹掉）。
+        assert!(!result.stdout.contains("hunter2"), "stdout={:?}", result.stdout);
+        assert!(!result.stderr.contains("hunter2"), "stderr={:?}", result.stderr);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "单条用例要快：{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 回归：askpass 守卫建起来了，但 ssh **从不调用它**（老 OpenSSH / helper 起不来）。
+    ///
+    /// 修复前 `open_heuristic_modal` 里的 `ssh_askpass_active` 判断把启发式 Secret 弹框
+    /// 永久抑制：用户永远等不到输入框，命令一直挂到超时被杀。
+    /// 修复后让路窗口（测试里 120ms）一过就回落启发式弹框，口令经 PTY 写回。
+    #[test]
+    fn local_ssh_tty_only_shim_still_pops_the_modal() {
+        let name = "local_ssh_tty_only_shim_still_pops_the_modal";
+        if crate::env::skip_test_without_posix_shell(name) {
+            return;
+        }
+        let _app = crate::test_support::isolate_app_data_dir();
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let env = shim_env(tmp.path(), SHIM_SSH_TTY_ONLY);
+        let ctx = crate::session_ctx::SessionCtx::new(env, "test", "conv", tmp.path());
+        let (hooks, prompt_rx, resolution_tx) = hooks_pair();
+        let workspace = tmp.path().to_string_lossy().to_string();
+
+        let runner = thread::spawn(move || {
+            super::set_askpass_grace_ms(Some(120));
+            let result = run_terminal_command_streaming(
+                &ctx,
+                serde_json::json!({ "command": "./ssh root@10.0.0.2" }),
+                workspace,
+                |_| {},
+                None,
+                None,
+                Some(hooks),
+                None,
+            );
+            super::set_askpass_grace_ms(None);
+            result
+        });
+
+        let started = Instant::now();
+        let prompt = prompt_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("老 ssh 也必须弹出输入框（修复前这里会超时）");
+        assert_eq!(prompt.input_class, InputClass::Secret);
+        resolution_tx
+            .send(TerminalInputResolution::Submit("hunter2".to_string()))
+            .expect("回填口令");
+
+        let result = runner.join().expect("终端调用线程").expect("终端调用");
+
+        assert!(prompt_rx.try_recv().is_err(), "只应弹一次框");
+        assert!(result.stdout.contains("AUTH_OK"), "stdout={:?}", result.stdout);
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.user_input_provided);
+        assert!(result.needs_input_likely);
+        assert_eq!(result.input_class, InputClass::Secret);
+        // 口令经 PTY 写回时会回显，输出里必须已经抹掉。
+        assert!(!result.stdout.contains("hunter2"), "stdout={:?}", result.stdout);
+        // 总耗时远小于 timeoutMs / waitForInputMs：说明是弹框兜住的，不是靠超时结束。
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "单条用例要快：{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 容器循环跑真 PTY：输出停在 `password:` → 弹 Secret 框 → 口令经
+    /// `PtyHandle::write` 写回（行规程补换行）→ 假 ssh 认证成功。
+    ///
+    /// 这条替代的是 `FakePty` 版：真进程真 PTY，连回显抹除一起验。
+    #[test]
+    fn sandbox_loop_prompts_and_writes_back_on_a_real_pty() {
+        if crate::env::skip_test_without_posix_shell("sandbox_loop_prompts_and_writes_back") {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let env = shim_env(tmp.path(), SHIM_SSH);
+        let pty = real_pty(&env, tmp.path(), "./ssh root@10.0.0.2");
+        let (hooks, prompt_rx, resolution_tx) = hooks_pair();
+
+        let started = Instant::now();
+        let runner = thread::spawn(move || {
+            run_sandbox_pty_loop(
+                pty.as_ref(),
+                "ssh root@10.0.0.2",
+                &serde_json::json!({}),
+                30_000,
+                60_000,
+                8192,
+                None,
+                None,
+                &|_: &str| {},
+                &hooks,
+                10_000,
+            )
+        });
+
+        let prompt = prompt_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("ssh 口令提示应弹出输入框");
+        assert_eq!(prompt.input_class, InputClass::Secret);
+        assert!(
+            prompt
+                .output_context
+                .as_deref()
+                .is_some_and(|context| context.contains("password")),
+            "弹框要带上提示上下文：{:?}",
+            prompt.output_context
+        );
+        resolution_tx
+            .send(TerminalInputResolution::Submit("hunter2".to_string()))
+            .expect("resolution 通道");
+
+        let result = runner.join().expect("pty loop 线程").expect("pty loop");
+        assert!(result.stdout.contains("AUTH_OK"), "stdout={:?}", result.stdout);
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.user_input_provided);
+        assert!(!result.stdout.contains("hunter2"), "stdout={:?}", result.stdout);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "单条用例要快：{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 超时：`sleep 30` + 800ms 上限 → 返回 `timed_out`，进程真的被收掉（不留孤儿）。
+    #[test]
+    fn sandbox_loop_idle_timeout_kills_the_real_pty() {
+        if crate::env::skip_test_without_posix_shell("sandbox_loop_idle_timeout") {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let env: Arc<dyn Environment> = Arc::new(LocalEnv::new(tmp.path()));
+        let pty = real_pty(&env, tmp.path(), "sleep 30");
+        let (hooks, _prompt_rx, _resolution_tx) = hooks_pair();
+
+        let started = Instant::now();
+        let result = run_sandbox_pty_loop(
+            pty.as_ref(),
+            "sleep 30",
+            &serde_json::json!({}),
+            800,
+            60_000,
+            4096,
+            None,
+            None,
+            &|_: &str| {},
+            &hooks,
+            5_000,
+        )
+        .expect("pty loop");
+
+        assert!(
+            result.timed_out,
+            "应判超时：exit={:?} idle 上限没生效",
+            result.exit_code
+        );
+        assert!(!result.cancelled);
+        assert!(result.exit_code.is_some(), "kill 之后要能取到退出码");
+        assert!(
+            pty.try_wait().expect("try_wait").is_some(),
+            "进程必须已经退出，不能留孤儿"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "单条用例要快：{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 取消：cancel token 触发 → `cancelled`，PTY 被杀、进程被收掉。
+    #[test]
+    fn sandbox_loop_cancel_kills_the_real_pty() {
+        if crate::env::skip_test_without_posix_shell("sandbox_loop_cancel") {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let env: Arc<dyn Environment> = Arc::new(LocalEnv::new(tmp.path()));
+        let pty = real_pty(&env, tmp.path(), "sleep 30");
+        let (hooks, _prompt_rx, _resolution_tx) = hooks_pair();
+
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            cancel.cancel();
+        });
+
+        let started = Instant::now();
+        let result = run_sandbox_pty_loop(
+            pty.as_ref(),
+            "sleep 30",
+            &serde_json::json!({}),
+            60_000,
+            60_000,
+            4096,
+            Some(token),
+            None,
+            &|_: &str| {},
+            &hooks,
+            5_000,
+        )
+        .expect("pty loop");
+
+        assert!(
+            result.cancelled,
+            "应判取消：exit={:?} cancelled=false",
+            result.exit_code
+        );
+        assert!(result.exit_code.is_some(), "取消后要能取到退出码");
+        assert!(
+            pty.try_wait().expect("try_wait").is_some(),
+            "取消后进程必须已经退出"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "单条用例要快：{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 弹框没人应答：`wait_for_input_ms=500` 到点就返回，且不影响后续调用。
+    #[test]
+    fn sandbox_loop_dismissed_prompt_does_not_block_the_next_call() {
+        if crate::env::skip_test_without_posix_shell("sandbox_loop_dismissed_prompt") {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let env = shim_env(tmp.path(), SHIM_SSH);
+        let pty = real_pty(&env, tmp.path(), "./ssh root@10.0.0.2");
+        let (hooks, prompt_rx, _resolution_tx) = hooks_pair();
+
+        let started = Instant::now();
+        let result = run_sandbox_pty_loop(
+            pty.as_ref(),
+            "ssh root@10.0.0.2",
+            &serde_json::json!({}),
+            60_000,
+            60_000,
+            4096,
+            None,
+            None,
+            &|_: &str| {},
+            &hooks,
+            500,
+        )
+        .expect("pty loop");
+
+        assert!(
+            prompt_rx.try_recv().is_ok(),
+            "提示框应该已经发出去过（只是没人答）"
+        );
+        assert!(
+            result.input_dismissed,
+            "应判「输入被取消/超时」：exit={:?} dismissed=false",
+            result.exit_code
+        );
+        assert!(result.timed_out);
+        assert!(
+            pty.try_wait().expect("try_wait").is_some(),
+            "没人应答时要杀掉进程"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "没人应答不能拖住调用：{:?}",
+            started.elapsed()
+        );
+
+        // 后续调用照常：换一条普通命令，立刻跑完。
+        let pty2 = real_pty(&env, tmp.path(), "echo second-ok");
+        let (hooks2, _prompt_rx2, _resolution_tx2) = hooks_pair();
+        let second = run_sandbox_pty_loop(
+            pty2.as_ref(),
+            "echo second-ok",
+            &serde_json::json!({}),
+            30_000,
+            60_000,
+            4096,
+            None,
+            None,
+            &|_: &str| {},
+            &hooks2,
+            5_000,
+        )
+        .expect("第二条 pty loop");
+        assert!(second.stdout.contains("second-ok"), "{:?}", second.stdout);
+        assert_eq!(second.exit_code, Some(0));
+        assert!(!second.input_dismissed);
     }
 }

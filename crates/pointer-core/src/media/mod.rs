@@ -3,7 +3,6 @@ pub mod apply;
 pub mod attachment_lookup;
 pub mod audio;
 pub mod capabilities;
-pub mod chart_render_context;
 pub mod dashscope_audio;
 pub mod dashscope_video;
 pub mod delegation;
@@ -38,9 +37,6 @@ pub use attachment_lookup::{
     conversation_user_attachments, find_attachment_by_id, find_attachment_by_media_ref,
 };
 pub use capabilities::{model_supports_audio_transcription, model_supports_vision};
-pub use chart_render_context::{
-    append_chart_render_api_context, format_chart_render_api_manifest, CHART_RENDER_MARKER,
-};
 pub use delegation::{
     collect_recent_user_attachments, format_delegation_attachments_block,
     merge_attachments_into_context, parse_attachment_specs_from_args, resolve_attachment_specs,

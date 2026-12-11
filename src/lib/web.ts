@@ -495,10 +495,14 @@ export async function approveToolCall(
   })
 }
 
-export async function submitAskUser(toolCallId: string, selected: string[]): Promise<void> {
+export async function submitAskUser(
+  toolCallId: string,
+  selected: string[],
+  files: import('./askUser').AskUserFile[] = []
+): Promise<void> {
   await request(`/api/tools/${encodeURIComponent(toolCallId)}/ask-user`, {
     method: 'POST',
-    body: JSON.stringify({ selected })
+    body: JSON.stringify({ selected, files })
   })
 }
 
@@ -1160,6 +1164,17 @@ export async function appendConversationMessages(
     { method: 'POST', body: JSON.stringify(messages) }
   )
   return appended ?? []
+}
+
+export async function deleteConversationMessages(
+  conversationId: string,
+  messageIds: string[]
+): Promise<number> {
+  const deleted = await request<number>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/messages/delete`,
+    { method: 'POST', body: JSON.stringify(messageIds) }
+  )
+  return deleted ?? 0
 }
 
 export interface PlatformSessionView {

@@ -217,4 +217,55 @@ describe('chat loadOlderMessages self-heal', () => {
     expect(loadConversationMessagesPage).toHaveBeenCalledTimes(1)
     expect(store.messagePageState(conv.id)?.hasMoreOlder).toBe(false)
   })
+
+  it('keeps a still-blocked tool call when an older page is prepended', async () => {
+    // Regression: loadOlderMessages normalized the whole conversation, so a
+    // page load flipped the live ask_user card to `interrupted` while the
+    // backend was still waiting for the answer.
+    const store = useChatStore()
+    const conv = store.newConversation()
+    conv.messages = [
+      msg('m1', 1),
+      {
+        id: 'live',
+        role: 'assistant',
+        content: '',
+        status: 'streaming',
+        contentStreaming: false,
+        createdAt: 2,
+        toolCalls: [
+          { id: 'ask', name: 'ask_user', arguments: '{}', status: 'running' }
+        ]
+      }
+    ]
+    conv.messageCount = 200
+    store.messagePageByConv = {
+      ...store.messagePageByConv,
+      [conv.id]: {
+        hasMoreOlder: true,
+        hasMoreNewer: false,
+        oldestPosition: 2,
+        newestPosition: 2,
+        loadingOlder: false,
+        loadingNewer: false
+      }
+    }
+
+    loadConversationMessagesPage.mockResolvedValueOnce({
+      messages: [msg('old1', 1)],
+      positions: [1],
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      oldestPosition: 1,
+      newestPosition: 1,
+      messageCount: 200
+    })
+
+    await store.loadOlderMessages(conv.id)
+
+    const live = conv.messages.find(m => m.id === 'live')!
+    expect(live.status).toBe('streaming')
+    expect(live.toolCalls![0].status).toBe('running')
+    expect(live.toolCalls![0].error).toBeUndefined()
+  })
 })

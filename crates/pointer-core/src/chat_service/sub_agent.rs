@@ -317,6 +317,7 @@ async fn run_sub_agent_inner(
                 task_id: sub_linkage.task_id.clone(),
                 spawn_depth: sub_linkage.spawn_depth,
                 agent_instance_id: sub_linkage.agent_instance_id.clone(),
+                parent_tool_call_id: ctx.parent_tool_call_id.map(str::to_string),
             },
         );
 
@@ -788,8 +789,18 @@ async fn run_sub_agent_inner(
                     &instance_scope.agent_instance_id,
                 ));
             }
+            // The child asked the user something and nobody answered in time.
+            // Ending the run matches the lead: it must not keep working on an
+            // unanswered question, and its handoff says so.
+            ToolPassResult::AskUserDeferred => {
+                return Ok(sub_agent_run_result(
+                    &task.id,
+                    &def,
+                    sub_agent_handoff_content(&local_history, &content),
+                    &instance_scope.agent_instance_id,
+                ));
+            }
             ToolPassResult::RanTools => {}
-            ToolPassResult::AskUserDeferred => {}
         }
 
         if verify_host_active(&def.profile)

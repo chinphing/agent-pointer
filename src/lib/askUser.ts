@@ -2,23 +2,78 @@ export interface AskUserOption {
   label: string
   /** Machine value returned with the answer; defaults to `label`. */
   value?: string
-  description?: string
+  /**
+   * Picking this option opens the file picker: the option *is* the upload
+   * action ("上传材料"), so the card draws no separate paperclip next to it.
+   */
+  opensUpload?: boolean
 }
 
 /** Control the card draws for one question. */
 export type AskUserKind = 'enum' | 'string' | 'number' | 'boolean' | 'date'
 
+/**
+ * Prefill for one question. Deliberately untyped: a string for text / date /
+ * an option's value or label, a 1-based number for an option index, a boolean
+ * for `kind: boolean`, or an array for `multiSelect`.
+ */
+export type AskUserDefault = string | number | boolean | (string | number)[]
+
 export interface AskUserQuestion {
   id: string
   title: string
-  description?: string
   kind: AskUserKind
   options: AskUserOption[]
   multiSelect: boolean
   /** Enum only: let the user type an answer that is not in the list. */
   allowOther: boolean
-  default?: string
+  default?: AskUserDefault
   unit?: string
+  /** Markdown kept behind a 详情 toggle; only when the title cannot carry it. */
+  detail?: string
+  /** Allow attaching files. The paperclip shows only when no option opens the picker. */
+  allowUpload?: boolean
+}
+
+/** One file attached to a question, already stored in the conversation. */
+export interface AskUserFile {
+  question_id: string
+  name: string
+  size_bytes: number
+  /**
+   * `pointer-media://…` reference — the handle the model passes to
+   * `media_understand`. These files never become a chat message, so there is no
+   * attachment manifest entry for them.
+   */
+  ref_uri: string
+  /** Short id of the stored file, same handle composer attachments carry. */
+  attachment_id?: string
+  /**
+   * Inferred at upload time the same way the composer fills a
+   * `ComposerAttachment`; the backend echoes them instead of re-reading the
+   * stored file.
+   */
+  kind?: string
+  mime_type?: string
+  storage_rel_path?: string
+}
+
+/**
+ * A file echoed back inside an answer. Same shape as a composer attachment
+ * summary (`attachment_summary_json` in Rust), so the model sees one
+ * vocabulary for attachments whether they came from the composer or the card.
+ */
+export interface AskUserAnsweredFile {
+  attachmentId?: string
+  kind?: string
+  fileName: string
+  mimeType?: string
+  sizeBytes?: number
+  storageRelPath?: string
+  ref?: string
+  localPath?: string
+  remoteUrl?: string
+  derivedText?: string
 }
 
 export interface AskUserArgs {
@@ -95,17 +150,102 @@ function optionalText(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined
 }
 
+function defaultFromUnknown(raw: unknown): AskUserDefault | undefined {
+  if (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') return raw
+  if (Array.isArray(raw)) {
+    const list = raw.filter(
+      (item): item is string | number => typeof item === 'string' || typeof item === 'number'
+    )
+    return list.length > 0 ? list : undefined
+  }
+  return undefined
+}
+
+function optionValue(option: AskUserOption): string {
+  return option.value ?? option.label
+}
+
+/** Mirrors the runtime's `option_for`: machine value first, then the label. */
+function optionFor(question: AskUserQuestion, needle: string): AskUserOption | undefined {
+  const text = needle.trim()
+  if (!text) return undefined
+  const exact = question.options.find(option => optionValue(option) === text)
+  if (exact) return exact
+  const lower = text.toLowerCase()
+  return question.options.find(
+    option => option.label.toLowerCase() === lower || optionValue(option).toLowerCase() === lower
+  )
+}
+
+function indexPick(question: AskUserQuestion, index: number): string | null {
+  if (!Number.isInteger(index) || index < 1) return null
+  const option = question.options[index - 1]
+  return option ? optionValue(option) : null
+}
+
+/** One element of `default`: an option's value/label, or a 1-based index. */
+function pickFromDefault(question: AskUserQuestion, raw: string | number): string | null {
+  if (typeof raw === 'number') return indexPick(question, raw)
+  const option = optionFor(question, raw)
+  if (option) return optionValue(option)
+  // A bare integer is an index only when no option claims that text.
+  const text = raw.trim()
+  return /^\d+$/.test(text) ? indexPick(question, Number(text)) : null
+}
+
+/**
+ * The prefill a question actually gets, already resolved to answer values.
+ *
+ * Nothing here throws or warns: an unresolvable prefill simply yields `[]`.
+ * A convenience value must never be able to break the card.
+ */
+export function defaultValues(question: AskUserQuestion): string[] {
+  const raw = question.default
+  if (raw === undefined || raw === null) return []
+
+  if (question.kind === 'enum') {
+    const items = Array.isArray(raw) ? raw : [raw]
+    const picked: string[] = []
+    for (const item of items) {
+      if (typeof item !== 'string' && typeof item !== 'number') continue
+      const value = pickFromDefault(question, item)
+      if (value && !picked.includes(value)) picked.push(value)
+    }
+    return question.multiSelect ? picked : picked.slice(0, 1)
+  }
+
+  if (question.kind === 'boolean') {
+    if (typeof raw === 'boolean') return [raw ? '是' : '否']
+    if (typeof raw === 'string') {
+      const text = raw.trim().toLowerCase()
+      if (['是', 'true', 'yes', 'y', '1'].includes(text)) return ['是']
+      if (['否', 'false', 'no', 'n', '0'].includes(text)) return ['否']
+    }
+    return []
+  }
+
+  if (Array.isArray(raw) || typeof raw === 'boolean') return []
+  if (typeof raw === 'number') return [String(raw)]
+  const text = raw.trim()
+  return text ? [text] : []
+}
+
+/** First prefill, for input placeholders. */
+export function defaultText(question: AskUserQuestion): string {
+  return defaultValues(question)[0] ?? ''
+}
+
 function optionsFromUnknown(raw: unknown): AskUserOption[] {
   const list = coerceOptions(raw)
   if (!list) return []
   return list
-    .filter((item): item is { label: string; value?: string; description?: string } =>
+    .filter((item): item is { label: string; value?: string; opens_upload?: boolean } =>
       !!item && typeof item === 'object' && typeof (item as { label?: unknown }).label === 'string'
     )
     .map(item => ({
       label: item.label.trim(),
       value: optionalText(item.value),
-      description: optionalText(item.description)
+      ...(item.opens_upload === true ? { opensUpload: true } : {})
     }))
     .filter(item => item.label)
 }
@@ -124,13 +264,14 @@ function questionsFromUnknown(raw: unknown): AskUserQuestion[] {
     out.push({
       id,
       title,
-      description: optionalText(row.description),
       kind,
       options: kind === 'enum' ? optionsFromUnknown(row.options) : [],
       multiSelect: kind === 'enum' && row.multi_select === true,
       allowOther: kind === 'enum' && row.allow_other !== false,
-      default: optionalText(row.default),
-      unit: optionalText(row.unit)
+      default: defaultFromUnknown(row.default),
+      unit: optionalText(row.unit),
+      detail: optionalText(row.detail),
+      allowUpload: row.allow_upload === true
     })
   })
   return out
@@ -175,7 +316,8 @@ export function parseAskUserArgs(raw?: string): AskUserArgs | null {
 
 /**
  * Backend display summary when arguments are still empty:
- * question, then `1. label` or `1. label - description`.
+ * question, then `1. label`. 旧记录里 label 后面还跟着 ` - description`，
+ * 那一段现在没有归属了，切掉只留 label。
  */
 export function parseAskUserSummary(raw?: string): AskUserArgs | null {
   const lines = (raw ?? '')
@@ -190,13 +332,8 @@ export function parseAskUserSummary(raw?: string): AskUserArgs | null {
     if (!match) continue
     const body = match[2]!.trim()
     const dash = body.indexOf(' - ')
-    if (dash > 0) {
-      const label = body.slice(0, dash).trim()
-      const description = body.slice(dash + 3).trim()
-      if (label) options.push({ label, description: description || undefined })
-    } else if (body) {
-      options.push({ label: body })
-    }
+    const label = dash > 0 ? body.slice(0, dash).trim() : body
+    if (label) options.push({ label })
   }
   if (!question || options.length < 2) return null
   return {
@@ -211,6 +348,24 @@ export function parseAskUserSummary(raw?: string): AskUserArgs | null {
       }
     ]
   }
+}
+
+/**
+ * Whether this question can take files at all — either an option that *is* an
+ * upload action, or the paperclip for everything else.
+ *
+ * One definition on purpose: the card decides three things from it (whether to
+ * draw the paperclip, whether to keep a submit button on a lone question, and
+ * whether a picked option answers by itself). Missing one of them is what left
+ * an uploaded file with no way to submit it.
+ */
+export function askUserAcceptsFiles(question: AskUserQuestion): boolean {
+  return question.allowUpload === true || askUserHasUploadOption(question)
+}
+
+/** Whether one of the options opens the picker by itself. */
+export function askUserHasUploadOption(question: AskUserQuestion): boolean {
+  return question.options.some(option => option.opensUpload === true)
 }
 
 /**
@@ -252,7 +407,13 @@ function answerFromUnknown(raw: unknown): AskUserAnswer | null {
   return { label: label ?? value!, value: value ?? label! }
 }
 
-/** Runtime result: `{ answers: { M1: {label,value} }, unanswered: ["M3"] }`. */
+/**
+ * Runtime result: `{ answers: { M1: {label, value, files?} }, unanswered: ["M3"] }`.
+ *
+ * Multi-select carries arrays in the same object (`{label: [...], value: [...]}`),
+ * so one question's picks and its files live together. Older transcripts have the
+ * bare `{label, value}` / `[{label, value}]` shapes and still parse.
+ */
 export function parseAskUserAnswers(
   raw?: string
 ): Record<string, AskUserAnswer | AskUserAnswer[]> {
@@ -269,6 +430,11 @@ export function parseAskUserAnswers(
         if (list.length > 0) out[key] = list
         continue
       }
+      const multi = multiAnswerFromUnknown(entry)
+      if (multi) {
+        out[key] = multi
+        continue
+      }
       const single = answerFromUnknown(entry)
       if (single) out[key] = single
     }
@@ -276,4 +442,21 @@ export function parseAskUserAnswers(
   } catch {
     return {}
   }
+}
+
+/** `{label: [...], value: [...]}` — multi-select picks stored as arrays. */
+function multiAnswerFromUnknown(raw: unknown): AskUserAnswer[] | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const row = raw as Record<string, unknown>
+  if (!Array.isArray(row.value)) return null
+  const labels = Array.isArray(row.label) ? row.label : []
+  const list: AskUserAnswer[] = []
+  row.value.forEach((item, index) => {
+    const value = typeof item === 'string' ? item.trim() : ''
+    if (!value) return
+    const rawLabel = labels[index]
+    const label = typeof rawLabel === 'string' && rawLabel.trim() ? rawLabel.trim() : value
+    list.push({ label, value })
+  })
+  return list.length > 0 ? list : null
 }

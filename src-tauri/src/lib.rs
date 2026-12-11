@@ -398,6 +398,13 @@ pub fn run() {
             if let Err(err) = app_state.init_launch() {
                 log::warn!("plugin skill reconcile at startup failed: {err}");
             }
+            // 技能目录搬进三桶后，项目/会话里存的工作区路径会悬空（打开就报
+            // `workspaceRoot does not exist`）。必须在会话库就绪之后修，幂等。
+            if let Err(err) =
+                pointer_core::skills::migrate::repair_workspace_references_after_migration()
+            {
+                log::warn!("skills workspace remap failed: {err:#}");
+            }
             drop(_boot_operator);
             let auth = app_state.platform_auth.clone();
             let app_for_creds = app_state.clone();
@@ -604,6 +611,7 @@ pub fn run() {
             commands::save_chat_attachment_from_path,
             commands::save_bytes_to_path,
             commands::reveal_in_finder,
+            commands::missing_local_paths,
             commands::open_path_with_default_app,
             commands::open_chat_media,
             commands::read_local_file_for_attachment,
@@ -635,6 +643,7 @@ pub fn run() {
             commands::delete_conversation,
             commands::save_conversation_meta,
             commands::append_conversation_messages,
+            commands::delete_conversation_messages,
             commands::list_cron_jobs,
             commands::list_cron_delivery_targets,
             commands::get_dispatcher_queue_snapshot,

@@ -661,8 +661,13 @@ pub fn submit_ask_user(
     state: State<'_, Arc<AppState>>,
     tool_call_id: String,
     selected: Vec<String>,
+    files: Option<Vec<pointer_core::tools::ask_user::AskUserFile>>,
 ) -> Result<(), String> {
-    if state.submit_ask_user(&tool_call_id, selected) {
+    let submission = pointer_core::tools::ask_user::AskUserSubmission {
+        selected,
+        files: files.unwrap_or_default(),
+    };
+    if state.submit_ask_user(&tool_call_id, submission) {
         Ok(())
     } else {
         Err("未找到待选择的 ask_user 请求".into())
@@ -1294,6 +1299,15 @@ fn mime_from_file_name(file_name: &str) -> String {
     .to_string()
 }
 
+/// 批量判断本机路径是否还存在。
+///
+/// 附件是原位引用，工作区文件被清理后路径仍在历史里：前端据此把「打开 / 显示
+/// 位置」收起来，只留「复制路径」，而不是让用户点了才发现没反应。
+#[tauri::command]
+pub fn missing_local_paths(paths: Vec<String>) -> Vec<String> {
+    pointer_core::media::access::missing_local_paths(&paths)
+}
+
 /// Open a local file with the OS default application.
 #[tauri::command]
 pub fn open_path_with_default_app(path: String) -> Result<(), String> {
@@ -1370,10 +1384,15 @@ pub fn preview_media_ref(
     // 沙箱档位下媒体引用是环境内路径（`/data/...`），宿主上没有这个文件。
     // 这里只**取会话已建好的环境**（不新建沙箱）：会话在跑时一定在缓存里，
     // 取不到就按宿主读——与 Web 端 `/api/chat/media-ref-preview` 同一口径。
-    let env = conversation_id
+    let conversation = conversation_id
         .as_deref()
         .map(str::trim)
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.is_empty());
+    // 用户绝对路径的解析（`resolve_local_media_path` → `accept_host_media_path`）
+    // 读的是**线程绑定的会话**：命令线程默认没有绑定，任何绝对路径引用都会以
+    // 「媒体路径缺少当前用户的执行环境」失败。预览只重放缓存里的环境，不新建。
+    let _session = conversation.and_then(pointer_core::env::session_env::bind_cached);
+    let env = conversation
         .and_then(pointer_core::env::session_env::env_for_conversation);
     pointer_core::media::read_media_ref_preview_in_env(&media_ref, env.as_deref())
         .map_err(|e| format!("{e:#}"))
@@ -1887,6 +1906,16 @@ pub fn append_conversation_messages(
     messages: Vec<pointer_core::models::ChatMessage>,
 ) -> Result<Vec<pointer_core::conversation_store::AppendedMessageRow>, String> {
     storage::append_conversation_messages(&conversation_id, &messages).map_err(|e| e.to_string())
+}
+
+/// Remove transient rows (a failed turn's error card) once a later turn succeeds.
+#[tauri::command]
+pub fn delete_conversation_messages(
+    conversation_id: String,
+    message_ids: Vec<String>,
+) -> Result<u32, String> {
+    storage::delete_conversation_messages(&conversation_id, &message_ids)
+        .map_err(|e| e.to_string())
 }
 
 // ---- Phase 5/6: cron jobs + webhook token config (desktop IPC) ----

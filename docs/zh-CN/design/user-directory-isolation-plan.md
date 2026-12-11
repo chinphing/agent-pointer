@@ -111,7 +111,8 @@
 
 - `tools/file/mod.rs`、`tools/file/path.rs`：绝对路径先经路径表。两个根之外拒绝。去掉用户会话里 `host_env_at` 和 `ReadScope::Host` 放行任意绝对路径的分支。`tools/context.rs` 的生产入口保持必须已绑定；测试用的 `local_default` 不进入生产路径。
 - 用户会话的 `exec` / `spawn` / `pty` 只在两个根的视图里运行。headless、desktop 用只含这两个挂载的容器。本地用户会话在 Linux 上用容器或等价目录沙箱，在 macOS 上用容器或 seatbelt。Windows 没有可用沙箱时，终端返回错误，不启动宿主 `Command`。
-- `tools/terminal_elevated.rs`、`tools/terminal_askpass.rs`：用户会话返回错误。
+- `tools/terminal_elevated.rs`：用户会话返回错误（不提供宿主提权）。
+- `tools/terminal_askpass.rs`：不再一律返回错误，按档位投递口令——Local 建 socket askpass（`SocketSecretDelivery`），隔离档位走 PTY 通道，PTY 打不开时用环境内口令文件（`FileSecretDelivery`）。三者的落点都问 `Environment::scratch_dir()`，不再按宿主 `temp_dir()` 取位置。
 - `console_session.rs`、`workspace_read.rs`：去掉 `host_env` 回退，使用会话用户的环境。
 - `agents/coder/read_lints/detect.rs`：`probe_env` 使用当前会话环境。没有环境就报错。
 - `plugins/hooks.rs`、`plugins/mcp.rs`：进程只在该用户环境里启动。不复用进程启动时用宿主拉起的客户端。环境不存在就失败。

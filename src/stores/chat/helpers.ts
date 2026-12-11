@@ -1,6 +1,11 @@
-import { t } from '../../i18n'
-import { isDiscardableEmptyAssistant, assistantHasUserFacingProgress } from '../../lib/assistantMessageKind'
+import {
+  isDiscardableEmptyAssistant,
+  isDiscardableEmptyAssistantOnCancel,
+  assistantHasUserFacingProgress
+} from '../../lib/assistantMessageKind'
+import { recordTurnStatus } from '../../lib/turnStatus'
 import { leadThreadCompressionInsertIndex } from '../../lib/compressionLayout'
+import { isCompressionSummaryMessage } from '../../lib/compressionMessage'
 import { isBackgroundJobHost, isBackgroundJobHandleResult, isToolCallInProgress, isLiveBackgroundHostTool, backgroundHandleStatus, isBackgroundHandleInProgress } from '../../lib/toolCallDisplay'
 import {
   bindUnboundTracesToHosts,
@@ -75,6 +80,18 @@ export function insertMessageBeforeAnchor(
     insertBeforeMessageId,
     excludedMessageIds
   )
+  // Mirror the backend splice (`persist_context_compression_in_conn`): the
+  // summary shares the slot of the row it must follow — the anchor's slot minus
+  // one — and nothing else moves.
+  //
+  // Sharing a slot is safe because `(position, id)` orders the summary after
+  // that row (its id is newer) and before the anchor. Reserving a fresh slot
+  // would force the backend to shift every later row, which silently invalidates
+  // positions the UI already holds.
+  const anchorPosition = conv.messages[insertAt]?.position
+  if (anchorPosition != null && anchorPosition > 0) {
+    message.position = anchorPosition - 1
+  }
   conv.messages.splice(insertAt, 0, message)
 }
 
@@ -86,14 +103,40 @@ export function removeAssistantMessage(conv: Conversation, messageId: string): b
   return true
 }
 
-/** Transcript order: SQLite `position`, then `createdAt`, then id. Missing position = in-flight → after persisted rows. */
+/**
+ * A row has a place in the transcript when it has a SQLite `position`, or when
+ * it already stopped generating and carries a `createdAt`.
+ *
+ * Only a row that is *still generating* is genuinely unplaced — it belongs at
+ * the bottom, past every persisted row. A row that already ended keeps a real
+ * `createdAt` even without a position: a cancelled turn's partial reply is
+ * never written back, so sinking it to the bottom teleported it past every
+ * later turn (a reply written before an `ask_user` card rendered *after* it).
+ */
+function hasTranscriptPlace(msg: ChatMessage): boolean {
+  if (msg.position != null) return true
+  if (messageIsLiveGenerating(msg)) return false
+  return (msg.createdAt ?? 0) > 0
+}
+
+/** Transcript order: SQLite `position`, then `createdAt`, then id. Only in-flight rows go last. */
 export function compareMessagesTranscriptOrder(a: ChatMessage, b: ChatMessage): number {
+  const aPlaced = hasTranscriptPlace(a)
+  const bPlaced = hasTranscriptPlace(b)
+  if (aPlaced !== bPlaced) return aPlaced ? -1 : 1
   const aPos = a.position
   const bPos = b.position
-  const aMissing = aPos == null
-  const bMissing = bPos == null
-  if (aMissing !== bMissing) return aMissing ? 1 : -1
-  if (!aMissing && !bMissing && aPos !== bPos) return aPos - bPos
+  if (aPos != null && bPos != null) {
+    if (aPos !== bPos) return aPos - bPos
+    // A compression summary deliberately shares its slot with the row it must
+    // follow (the last dropped row, or the last kept prefix row). SQLite breaks
+    // that tie by rowid, which lands the newer summary second — match it here
+    // instead of letting `createdAt` or the id fallback decide, either of which
+    // can invert the pair.
+    const aSummary = isCompressionSummaryMessage(a)
+    const bSummary = isCompressionSummaryMessage(b)
+    if (aSummary !== bSummary) return aSummary ? 1 : -1
+  }
   const aAt = a.createdAt ?? 0
   const bAt = b.createdAt ?? 0
   if (aAt !== bAt) return aAt - bAt
@@ -359,6 +402,20 @@ export function removeTrailingDiscardableEmptyAssistant(conv: Conversation): boo
   return true
 }
 
+/**
+ * Drop every assistant error card from the transcript and return the removed
+ * ids. A failed turn leaves one card; once a later run completes, those cards
+ * are stale noise rather than history.
+ */
+export function takeStaleErrorMessages(conv: Conversation): string[] {
+  const stale = conv.messages.filter(m => m.role === 'assistant' && m.status === 'error')
+  if (stale.length === 0) return []
+  const drop = new Set(stale.map(m => m.id))
+  conv.messages = conv.messages.filter(m => !drop.has(m.id))
+  conv.updatedAt = Date.now()
+  return [...drop]
+}
+
 /** Close empty streaming shells that a later MessageStart replaced (overflow retry). */
 export function closeAbandonedEmptyAssistantShells(
   conv: Conversation,
@@ -395,16 +452,25 @@ export function closeAbandonedEmptyAssistantShells(
 }
 
 /**
- * After user stop without a messageId, keep the trailing assistant row and mark it
- * cancelled so the muted「已停止生成」caption remains visible.
+ * Stop caption for the turn that just ended, recorded on the turn rather than
+ * on a row. `turnId` is the turn's anchor user message id; the caller resolves
+ * it before the active-turn tracker is cleared.
+ *
+ * A trailing empty shell is dropped outright — it would otherwise replay to the
+ * model as an empty assistant turn. A row the model already wrote keeps its
+ * content and ends as a normal reply.
  */
-export function markTrailingAssistantCancelled(conv: Conversation): boolean {
+export function markTrailingAssistantCancelled(conv: Conversation, turnId: string): boolean {
+  if (turnId) recordTurnStatus(conv.id, turnId, 'cancelled')
   const last = conv.messages[conv.messages.length - 1]
-  if (!last || last.role !== 'assistant') return false
-  if (last.status === 'done' || last.status === 'error') return false
-  last.status = 'cancelled'
-  last.errorMessage = t('chat.stopped')
-  last.contentStreaming = false
+  if (!last || last.role !== 'assistant') return !!turnId
+  if (last.status === 'done' || last.status === 'error') return true
+  if (isDiscardableEmptyAssistantOnCancel(last)) {
+    conv.messages.pop()
+  } else {
+    last.status = 'done'
+    last.contentStreaming = false
+  }
   conv.updatedAt = Date.now()
   return true
 }
@@ -731,17 +797,26 @@ export function finalizeOrphanBackgroundHosts(conv: Conversation): number {
   return n
 }
 
+/**
+ * Normalize assistant rows that are known to be historical — one loaded page,
+ * not a live tail. A page never carries a run that is still streaming, so
+ * finalizing here cannot kill an in-flight tool.
+ */
+export function normalizeInterruptedMessages(messages: ChatMessage[]): void {
+  for (const m of messages) {
+    if (m.role !== 'assistant') continue
+    if (m.status === 'streaming' || m.status === 'pending') {
+      m.status = 'done'
+    }
+    m.contentStreaming = false
+    finalizeStuckToolCalls(m)
+    finalizeStuckAgentTraces(m)
+  }
+}
+
 /** After reload or stop, assistant rows must not stay `streaming`/`pending`. */
 export function normalizeInterruptedAssistantStatuses(conversations: Conversation[]): void {
   for (const conv of conversations) {
-    for (const m of conv.messages) {
-      if (m.role !== 'assistant') continue
-      if (m.status === 'streaming' || m.status === 'pending') {
-        m.status = 'done'
-      }
-      m.contentStreaming = false
-      finalizeStuckToolCalls(m)
-      finalizeStuckAgentTraces(m)
-    }
+    normalizeInterruptedMessages(conv.messages)
   }
 }

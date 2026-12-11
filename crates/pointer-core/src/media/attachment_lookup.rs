@@ -57,6 +57,10 @@ fn storage_basename_matches_id_prefix(att: &MediaAttachment, needle: &str) -> bo
         .is_some_and(|rest| rest.eq_ignore_ascii_case(needle))
 }
 
+/// 按 `attachmentId` 找附件：直接扫本会话的附件目录，文件名的短 id 前缀就是索引。
+///
+/// 消息里的 `attachments` 数组不再参与——它只覆盖「作为用户消息发出去的附件」，
+/// ask 卡片上传的文件根本不在里面。目录里两样都有，一条路就够。
 pub fn find_attachment_by_id(
     conversation_id: &str,
     attachment_id: &str,
@@ -65,7 +69,7 @@ pub fn find_attachment_by_id(
     if id.is_empty() {
         return Ok(None);
     }
-    find_attachment(conversation_id, id, "", |att| att.id == id)
+    crate::media::store::find_stored_attachment_in_conversation(conversation_id, id)
 }
 
 pub fn conversation_user_attachments(conversation_id: &str) -> Result<Vec<MediaAttachment>> {
@@ -81,4 +85,54 @@ fn find_attachment(
 ) -> Result<Option<MediaAttachment>> {
     let store = crate::conversation_store::global_store()?;
     store.find_user_attachment(conversation_id, needle, alt_needle, matches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ask 卡片上传的文件没有 `attachments` 条目；按短 id 必须还能解析到磁盘上那份。
+    #[test]
+    fn finds_a_file_that_never_entered_a_message() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let src_dir = std::env::temp_dir().join(format!("ask-att-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("ticket.pdf");
+        std::fs::write(&src, b"hello").unwrap();
+
+        let rel =
+            crate::media::store::save_attachment_from_path("conv-lookup-files", &src, "ticket.pdf")
+                .expect("附件落盘");
+        let short_id = crate::media::store::short_attachment_id_from_sandbox_rel(&rel)
+            .expect("文件名带短 id");
+
+        let found = find_attachment_by_id("conv-lookup-files", &short_id)
+            .unwrap()
+            .expect("消息里没有，也要能从附件目录找到");
+        assert_eq!(found.file_name, "ticket.pdf");
+        assert_eq!(found.size_bytes, 5);
+        assert_eq!(found.storage_rel_path.as_deref(), Some(rel.as_str()));
+        assert!(found.local_abs_path.is_some());
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn an_unknown_id_is_still_none() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        assert!(
+            find_attachment_by_id("conv-lookup-files", "ffffffffffff")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// 目录里没有、消息里也没有：明确返回 None，不 panic。
+    #[test]
+    fn rejects_non_hex_ids_without_touching_the_disk() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        assert!(find_attachment_by_id("conv-lookup-files", "../etc/passwd")
+            .unwrap()
+            .is_none());
+    }
 }

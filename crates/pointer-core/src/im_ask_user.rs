@@ -2,6 +2,7 @@
 
 use crate::channel_outbound::im_base_conversation_id;
 use crate::tools::ask_user::{AskUserArgs, AskUserKind, AskUserQuestion};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -30,18 +31,19 @@ pub fn format_im_clarify_message(args: &AskUserArgs) -> String {
             format!("{} ", question.id)
         };
         lines.push(format!("{n}) {id}{}", question.title.trim()));
-        if let Some(desc) = question
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            lines.push(format!("   {desc}"));
-        }
         match question.kind {
             AskUserKind::Enum => {
+                let picked = enum_defaults(question);
                 for (j, opt) in question.options.iter().enumerate() {
-                    lines.push(format!("   {}. {}", j + 1, opt.label));
+                    // IM has no highlight or checkmark: mark the pre-filled
+                    // option in the list itself, so the index to reply with
+                    // sits right next to the label the user just read.
+                    let mark = if picked.iter().any(|value| *value == opt.answer_value()) {
+                        "（默认）"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!("   {}. {}{mark}", j + 1, opt.label));
                 }
                 if question.allow_other {
                     lines.push("   （也可以直接说你的答案）".into());
@@ -55,6 +57,19 @@ pub fn format_im_clarify_message(args: &AskUserArgs) -> String {
             AskUserKind::Boolean => lines.push("   （回复 是 / 否）".into()),
             AskUserKind::Date => lines.push("   （回复日期，如 2026-12-03）".into()),
         }
+        // The card pre-fills the control itself; IM has no control, so a
+        // default outside the option list has to be spelled out.
+        if question.kind != AskUserKind::Enum {
+            if let Some(text) = scalar_default(question) {
+                lines.push(format!("   （默认：{text}）"));
+            }
+        }
+        // IM has no file picker. Say so here rather than letting the user pick
+        // 「上传材料」and silently end up with no attachment.
+        if question.accepts_files() {
+            lines.push("   （附件需要在桌面端或网页端上传）".into());
+        }
+        lines.extend(detail_lines(question));
         lines.push(String::new());
     }
     if let Some(outro) = args.outro.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -65,8 +80,71 @@ pub fn format_im_clarify_message(args: &AskUserArgs) -> String {
     lines.join("\n")
 }
 
-/// Default wait for an IM reply (Hermes gateway clarify timeout ≈ 600s).
-pub const IM_ASK_USER_TIMEOUT: Duration = Duration::from_secs(600);
+/// Pre-selected answers, already canonicalised by `parse_args` (option values,
+/// never labels or indices).
+fn enum_defaults(question: &AskUserQuestion) -> Vec<&str> {
+    match question.default.as_ref() {
+        Some(Value::String(text)) => vec![text.as_str()],
+        Some(Value::Array(items)) => items.iter().filter_map(|item| item.as_str()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `default` for the kinds that have no option list to mark.
+fn scalar_default(question: &AskUserQuestion) -> Option<String> {
+    match question.default.as_ref()? {
+        Value::String(text) => Some(text.trim().to_string()).filter(|text| !text.is_empty()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(if *flag { "是" } else { "否" }.to_string()),
+        _ => None,
+    }
+}
+
+/// IM has no details toggle, so `detail` is appended inline — indented under
+/// its question, line breaks kept (WeChat renders them), and capped so one
+/// long explanation cannot swallow the chat.
+const IM_DETAIL_MAX_CHARS: usize = 300;
+
+fn detail_lines(question: &AskUserQuestion) -> Vec<String> {
+    let detail = question
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
+    if detail.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut budget = IM_DETAIL_MAX_CHARS;
+    for raw in detail.lines() {
+        let text = raw.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let taken: String = text.chars().take(budget).collect();
+        budget = budget.saturating_sub(taken.chars().count());
+        if lines.is_empty() {
+            lines.push(format!("   详情：{taken}"));
+        } else {
+            // Align under the text after「详情：」(3 spaces + 3 chars).
+            lines.push(format!("         {taken}"));
+        }
+        if budget == 0 {
+            lines.push("         …".into());
+            break;
+        }
+    }
+    lines
+}
+
+/// Default wait for a reply, desktop and IM alike (Hermes gateway clarify
+/// timeout ≈ 600s).
+///
+/// There is deliberately no "wait forever" case: a run that blocks on an
+/// unanswered ask leaves the conversation stuck in「生成中」with nothing to
+/// release it. The card stays usable after the wait expires, so the answer
+/// simply arrives as a new message on the next turn.
+pub const DEFAULT_ASK_USER_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone)]
 pub struct ImAskUserPending {
@@ -349,6 +427,57 @@ mod tests {
         assert!(text.contains("请回复「问题=答案」"), "{text}");
     }
 
+    fn defaulted_sample() -> AskUserArgs {
+        parse_args(json!({
+            "title": "发布前确认",
+            "questions": [
+                { "id": "Q1", "title": "目标环境", "kind": "enum",
+                  "options": [
+                      { "label": "预发", "value": "staging" },
+                      { "label": "生产", "value": "prod" }
+                  ],
+                  "default": "staging",
+                  "detail": "预发验证 1 小时后才能上生产。\n回滚窗口 30 分钟。" },
+                { "id": "Q2", "title": "章节", "kind": "enum", "multi_select": true,
+                  "options": [{ "label": "概览" }, { "label": "明细" }, { "label": "附录" }],
+                  "default": [1, "附录"] },
+                { "id": "Q3", "title": "每日标准", "kind": "number", "unit": "元/天",
+                  "default": 350 },
+                { "id": "Q4", "title": "含附件", "kind": "boolean", "default": false }
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn format_marks_defaults_and_inlines_detail() {
+        let text = format_im_clarify_message(&defaulted_sample());
+        assert!(text.contains("1. 预发（默认）"), "{text}");
+        assert!(!text.contains("2. 生产（默认）"), "{text}");
+        assert!(text.contains("1. 概览（默认）"), "{text}");
+        assert!(!text.contains("2. 明细（默认）"), "{text}");
+        assert!(text.contains("3. 附录（默认）"), "{text}");
+        assert!(text.contains("（默认：350）"), "{text}");
+        assert!(text.contains("（默认：否）"), "{text}");
+        assert!(text.contains("详情：预发验证 1 小时后才能上生产。"), "{text}");
+        assert!(text.contains("回滚窗口 30 分钟。"), "{text}");
+    }
+
+    #[test]
+    fn detail_is_capped_and_skipped_when_blank() {
+        let args = parse_args(json!({
+            "questions": [
+                { "id": "Q1", "title": "备注", "kind": "string", "detail": "长".repeat(400) },
+                { "id": "Q2", "title": "补充", "kind": "string", "detail": "   " }
+            ]
+        }))
+        .unwrap();
+        let text = format_im_clarify_message(&args);
+        assert!(text.contains('…'), "{text}");
+        assert!(!text.contains(&"长".repeat(301)), "{text}");
+        assert_eq!(text.matches("详情：").count(), 1, "{text}");
+    }
+
     #[test]
     fn multi_question_reply_maps_index_and_partial() {
         let args = multi_sample();
@@ -376,6 +505,31 @@ mod tests {
             parse_im_ask_user_reply(&args, "1=BZ002").unwrap(),
             vec!["M1=论文版面"],
             "replying with the option value resolves to its label"
+        );
+    }
+
+    /// IM cannot upload, and a silent no-op is worse than a sentence.
+    #[test]
+    fn mentions_that_files_need_a_real_client() {
+        let args = parse_args(json!({
+            "title": "报销材料待补",
+            "questions": [
+                { "id": "Q1", "title": "差旅费 · 缺高铁票", "kind": "enum",
+                  "options": [
+                      { "label": "上传材料", "value": "upload", "opens_upload": true },
+                      { "label": "已知晓", "value": "ack" }
+                  ] },
+                { "id": "Q2", "title": "会议费", "kind": "enum",
+                  "options": [{ "label": "已知晓", "value": "ack" }, { "label": "稍后", "value": "later" }] }
+            ]
+        }))
+        .unwrap();
+
+        let text = format_im_clarify_message(&args);
+        assert_eq!(
+            text.matches("附件需要在桌面端或网页端上传").count(),
+            1,
+            "只有能传文件的那一题才提附件:\n{text}"
         );
     }
 }

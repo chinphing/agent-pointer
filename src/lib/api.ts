@@ -87,10 +87,12 @@ export type ConversationMessagePage = {
   scoped?: Record<string, ChatMessage[]>
 }
 
-/** One row actually written by `append_conversation_messages` (wire-only). */
+/** One row touched by `append_conversation_messages` (wire-only). */
 export type AppendedMessageRow = {
   messageId: string
   position: number
+  /** `false` when the row was already on disk and only its position is reported. */
+  appended?: boolean
 }
 
 /** Default user-turn window for first paint / load-more / around. */
@@ -283,7 +285,11 @@ export interface RuntimeApi {
   resizeConsoleSession(sessionId: string, cols: number, rows: number): Promise<void>
   closeConsoleSession(sessionId: string): Promise<boolean>
   approveToolCall(conversationId: string, toolCallId: string, approved: boolean): Promise<void>
-  submitAskUser(toolCallId: string, selected: string[]): Promise<void>
+  submitAskUser(
+    toolCallId: string,
+    selected: string[],
+    files?: import('./askUser').AskUserFile[]
+  ): Promise<void>
   submitTerminalInput(requestId: string, text: string): Promise<void>
   dismissTerminalInput(requestId: string): Promise<void>
   getSettings(): Promise<EffectiveSettingsView>
@@ -396,6 +402,7 @@ export interface RuntimeApi {
     conversationId: string,
     messages: ChatMessage[]
   ): Promise<AppendedMessageRow[]>
+  deleteConversationMessages(conversationId: string, messageIds: string[]): Promise<number>
   onStream(
     handler: (e: StreamEvent) => void,
     conversationId?: string,
@@ -584,6 +591,7 @@ export const loadScopedSubMessagesForTrace = api.loadScopedSubMessagesForTrace
 export const saveConversationMeta = api.saveConversationMeta
 export const deleteConversation = api.deleteConversation
 export const appendConversationMessages = api.appendConversationMessages
+export const deleteConversationMessages = api.deleteConversationMessages
 export const onStream = api.onStream
 export const waitForChatStreamReady = isTauriRuntime()
   ? tauriApi.waitForChatStreamReady

@@ -73,6 +73,7 @@ onBeforeUnmount(() => {
 <template>
   <!-- overlay：定位在附件右上角，不参与布局。inline：排在紧凑行右侧。 -->
   <div
+    v-if="actions.length"
     ref="rootRef"
     class="attachment-actions-root"
     :class="rootClass"

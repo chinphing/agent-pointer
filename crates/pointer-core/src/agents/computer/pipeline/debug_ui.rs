@@ -69,6 +69,7 @@ pub fn emit_pipeline_phase_tool_start(
                 duration_ms: None,
                 risk_level: Some("low".into()),
                 display_label: Some(display_label_for_phase(phase).into()),
+                resolved_arguments: None,
                 display_summary: Some(display_summary),
             },
             trace_id: None,

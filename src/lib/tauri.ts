@@ -290,8 +290,12 @@ export async function approveToolCall(
   await invoke('approve_tool_call', { toolCallId, approved })
 }
 
-export async function submitAskUser(toolCallId: string, selected: string[]): Promise<void> {
-  await invoke('submit_ask_user', { toolCallId, selected })
+export async function submitAskUser(
+  toolCallId: string,
+  selected: string[],
+  files: import('./askUser').AskUserFile[] = []
+): Promise<void> {
+  await invoke('submit_ask_user', { toolCallId, selected, files })
 }
 
 export async function submitTerminalInput(requestId: string, text: string): Promise<void> {
@@ -833,6 +837,13 @@ export async function appendConversationMessages(
   return await invoke<AppendedMessageRow[]>('append_conversation_messages', { conversationId, messages })
 }
 
+export async function deleteConversationMessages(
+  conversationId: string,
+  messageIds: string[]
+): Promise<number> {
+  return await invoke<number>('delete_conversation_messages', { conversationId, messageIds })
+}
+
 export async function onStream(
   handler: (e: StreamEvent) => void,
   _conversationId?: string,
@@ -859,6 +870,15 @@ export async function openChatMedia(storageRelPath: string): Promise<void> {
 
 export async function getLocalFileSize(path: string): Promise<number> {
   return await invoke<number>('get_local_file_size', { path })
+}
+
+/**
+ * 附件是原位引用，文件可能已经不在了。批量问一次，别一个附件一次往返。
+ * 返回**不存在**的那些路径（后端按 `is_file()` 判）。
+ */
+export async function missingLocalPaths(paths: string[]): Promise<string[]> {
+  if (!paths.length) return []
+  return await invoke<string[]>('missing_local_paths', { paths })
 }
 
 export async function readLocalFileForAttachment(

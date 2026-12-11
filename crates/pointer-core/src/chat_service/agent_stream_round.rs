@@ -105,6 +105,7 @@ pub(super) enum ContentDeltaMode<'a> {
 pub(super) async fn drain_provider_events(
     rx: &mut tokio::sync::mpsc::Receiver<ProviderEvent>,
     state: &AppState,
+    workspace_root: &str,
     message_id: &str,
     _reasoning_in_messages: bool,
     content_mode: ContentDeltaMode<'_>,
@@ -218,6 +219,7 @@ pub(super) async fn drain_provider_events(
                                 .or(Some("low".into())),
                             display_label,
                             display_summary,
+                            resolved_arguments: None,
                         },
                         trace_id: trace_id_opt(sub_trace_id),
                         scoped_message_id: trace_id_opt(sub_scoped_message_id),
@@ -243,6 +245,7 @@ pub(super) async fn drain_provider_events(
                     stream,
                     message_id,
                     state,
+                    workspace_root,
                     &tool_calls,
                     &mut streamed_tool_call_ids,
                     sub_trace_id,
@@ -286,10 +289,15 @@ pub(super) async fn drain_provider_events(
                 // Always refresh starts on Finish so the UI replaces any polluted
                 // streamed `arguments` (e.g. trailing `}`) with the authoritative
                 // final payload used for tool execution.
+                // The persisted copy must carry the same resolved arguments as the
+                // emitted one, or a reload cannot redraw the `ask_user` card.
+                let tool_calls =
+                    resolve_tool_calls_for_display(state, workspace_root, tool_calls);
                 emit_tool_starts(
                     stream,
                     message_id,
                     state,
+                    workspace_root,
                     &tool_calls,
                     &mut streamed_tool_call_ids,
                     sub_trace_id,
@@ -302,10 +310,47 @@ pub(super) async fn drain_provider_events(
     }
 }
 
+/// Tools that resolve their own arguments (`ask_user` + `file`) need the same
+/// environment the dispatcher will use; the process context is that source.
+fn expand_tool_args(
+    state: &AppState,
+    name: &str,
+    args: &serde_json::Value,
+    workspace_root: &str,
+) -> Option<serde_json::Value> {
+    let env: std::sync::Arc<dyn crate::env::Environment> = crate::host::process_ctx()
+        .map(|ctx| ctx.env())
+        .unwrap_or_else(|_| std::sync::Arc::new(crate::env::LocalEnv::new(workspace_root)));
+    state
+        .tools
+        .expand_args_for(name, args, env.as_ref(), workspace_root)
+}
+
+/// Same resolution `emit_tool_starts` applies, but for the persisted copy: a
+/// reload redraws the `ask_user` card from `resolved_arguments`, so it has to be
+/// stored next to the raw `arguments` the model wrote.
+fn resolve_tool_calls_for_display(
+    state: &AppState,
+    workspace_root: &str,
+    tool_calls: Vec<ToolCall>,
+) -> Vec<ToolCall> {
+    tool_calls
+        .into_iter()
+        .map(|mut t| {
+            let args_v = parse_tool_call_arguments(&t.arguments);
+            if let Some(expanded) = expand_tool_args(state, &t.name, &args_v, workspace_root) {
+                t.resolved_arguments = Some(expanded.to_string());
+            }
+            t
+        })
+        .collect()
+}
+
 fn emit_tool_starts(
     stream: &StreamTx,
     message_id: &str,
     state: &AppState,
+    workspace_root: &str,
     tool_calls: &[ToolCall],
     streamed_ids: &mut HashSet<String>,
     trace_id: Option<&str>,
@@ -318,7 +363,7 @@ fn emit_tool_starts(
             continue;
         }
         let mut t = tc.clone();
-        let args_v = parse_tool_call_arguments(&t.arguments);
+        let mut args_v = parse_tool_call_arguments(&t.arguments);
         log_tool_call_parsed_block(
             if is_new { "finalized" } else { "args_refresh" },
             message_id,
@@ -327,6 +372,13 @@ fn emit_tool_starts(
             &t.name,
             Some(&t.arguments),
         );
+        // `ask_user` may carry `{"file": ...}`. Resolve it for display only: the
+        // raw `arguments` stay exactly as the model wrote them (and go to the wire
+        // that way), while `resolved_arguments` carries what the card renders.
+        if let Some(expanded) = expand_tool_args(state, &t.name, &args_v, workspace_root) {
+            t.resolved_arguments = Some(expanded.to_string());
+            args_v = expanded;
+        }
         let display = state
             .tools
             .format_display_for(&t.name, &args_v, state.ui_locale());

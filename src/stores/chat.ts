@@ -12,6 +12,7 @@ import {
   saveConversationMeta,
   deleteConversation as deleteConversationApi,
   appendConversationMessages,
+  deleteConversationMessages,
   saveChatAttachment,
   getDispatcherQueueSnapshot,
   loadProjects,
@@ -79,6 +80,7 @@ import {
   recordTurnDone,
   recordTurnStart
 } from '../lib/turnElapsed'
+import { recordTurnStatus } from '../lib/turnStatus'
 import { isRealUserTaskMessage } from '../lib/threadLayoutGlue'
 import {
   clearAllTurnExpandUiState,
@@ -124,6 +126,7 @@ import { createDesktopNoticeScheduler } from './chat/desktopNotice'
 export type { ConversationTaskBoardState, TerminalLivePopup }
 import {
   isDiscardableEmptyAssistant,
+  isDiscardableEmptyAssistantOnCancel,
   isEphemeralDesktopNoticeMessage
 } from '../lib/assistantMessageKind'
 import {
@@ -160,9 +163,11 @@ import {
   repairBackgroundHostsFromChildOutcomes,
   liveBackgroundHostMessageIds,
   normalizeInterruptedAssistantStatuses,
+  normalizeInterruptedMessages,
   normalizeStaleEndedAssistantTurn,
   removeAssistantMessage,
   retainIncomingNewerMessages,
+  takeStaleErrorMessages,
   uid
 } from './chat/helpers'
 import {
@@ -268,6 +273,17 @@ interface ContextCompressingState {
   startedAt: number
 }
 
+interface RunErrorState {
+  /** Message shown to the user (provider text, or a friendly mapping). */
+  text: string
+  /**
+   * The user turn this failure belongs to. The strip only renders while that
+   * turn is still the last one, so a late `Error` for an older run cannot
+   * surface under the current turn.
+   */
+  userMessageId: string
+}
+
 interface ConversationRunState {
   generating: boolean
   /**
@@ -283,6 +299,12 @@ interface ConversationRunState {
    * environment binding). Never persisted; cleared when the turn settles.
    */
   runStatusText: string | null
+  /**
+   * Failure of the current turn. Never a transcript row: a failed run must not
+   * leave a message behind, or it outlives the turn it belongs to and piles up
+   * across retries. Rendered as a strip at the end of the turn it failed on.
+   */
+  runError: RunErrorState | null
 }
 
 export const useChatStore = defineStore('chat', () => {
@@ -448,6 +470,16 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     // Close work-time for the interrupted turn before the next dispatch overwrites it.
+    // Capture the anchor first: `recordTurnDone` clears the active turn, and the
+    // stop caption is recorded against the turn, not against a message row.
+    // Fallback to a transcript scan: a turn restored after a reload may never
+    // have re-armed the in-memory tracker.
+    const interruptedTurnId =
+      peekActiveTurn(key)?.turnId ??
+      [...(conv?.messages ?? [])]
+        .reverse()
+        .find(m => m.role === 'user' && isRealUserTaskMessage(m) && !isScopedSubMessage(m))?.id ??
+      null
     if (hasActiveTurn(key)) {
       recordTurnDone(key)
     }
@@ -463,6 +495,13 @@ export const useChatStore = defineStore('chat', () => {
       runStatusText: null
     })
 
+    // Stop button = hard cancel. Record it on the turn unconditionally: the
+    // caption must not depend on an assistant row existing (a run cancelled
+    // before it emitted anything has none), nor on that row being findable.
+    if (cancelBackgroundJobs && interruptedTurnId) {
+      recordTurnStatus(key, interruptedTurnId, 'cancelled')
+    }
+
     if (conv && msgId) {
       const row = conv.messages.find(m => m.id === msgId)
       if (row?.role === 'assistant') {
@@ -477,9 +516,10 @@ export const useChatStore = defineStore('chat', () => {
           // Soft cancel (结束等待 / 立即发送): sync turn ends; background keeps running.
           row.status = 'done'
           row.errorMessage = undefined
-        } else {
-          row.status = 'cancelled'
-          row.errorMessage = t('chat.stopped')
+        } else if (interruptedTurnId) {
+          // Hard cancel without the stop-button flag (force-send with nothing
+          // running in the background): still a turn-level cancel.
+          recordTurnStatus(key, interruptedTurnId, 'cancelled')
         }
         for (const tc of row.toolCalls ?? []) {
           if (tc.status === 'pending_approval') {
@@ -501,6 +541,18 @@ export const useChatStore = defineStore('chat', () => {
             }
             tc.status = tc.result?.trim() ? 'success' : 'failed'
             if (tc.status === 'failed' && !tc.error) tc.error = 'interrupted'
+          }
+        }
+        if (!softKeepBackground) {
+          // Nothing is left for this row to carry once the caption moved to the
+          // turn. Keeping an empty shell replayed it to the model as an empty
+          // assistant turn, and it had no `position`, so paging re-sorted it to
+          // the bottom of the transcript.
+          if (isDiscardableEmptyAssistantOnCancel(row)) {
+            removeAssistantMessage(conv, row.id)
+          } else {
+            row.status = 'done'
+            row.errorMessage = undefined
           }
         }
         markMetaDirty(key)
@@ -954,7 +1006,8 @@ export const useChatStore = defineStore('chat', () => {
         queued: false,
         activeMessageId: null,
         contextCompressing: null,
-        runStatusText: null
+        runStatusText: null,
+        runError: null
       }
     )
   }
@@ -1071,7 +1124,9 @@ export const useChatStore = defineStore('chat', () => {
       queued: false,
       activeMessageId: null,
       contextCompressing: null,
-      runStatusText: null
+      runStatusText: null,
+      // A new turn supersedes the previous failure; the strip must not outlive it.
+      runError: null
     })
     clearConversationAwaitingView(conv.id)
     await flushPersistMeta()
@@ -1525,6 +1580,15 @@ export const useChatStore = defineStore('chat', () => {
   const runStatusText = computed(() => {
     const id = currentId.value
     return id ? runStateFor(id).runStatusText : null
+  })
+
+  /**
+   * Current conversation's turn failure, shown as a strip at the end of the
+   * turn it belongs to. Empty when the run succeeded or a new turn started.
+   */
+  const runError = computed(() => {
+    const id = currentId.value
+    return id ? runStateFor(id).runError : null
   })
 
   function effectiveConversationLeadAgentId(conv?: Conversation | null): string {
@@ -2176,7 +2240,10 @@ export const useChatStore = defineStore('chat', () => {
         // Older pages are historical. Stuck streaming/pending rows would be
         // classified as active turns and skip collapse when「默认收缩」is off
         // (hiddenCount=0 → full process, no elapsed chip).
-        normalizeInterruptedAssistantStatuses([conv])
+        // Scope to the page just prepended: `[conv]` also rewrote the live tail,
+        // which finalizes a still-blocked tool (ask_user) into `interrupted`
+        // while the backend is still waiting.
+        normalizeInterruptedMessages(stripped)
         stampLoadedUserMessages(convId, stripped)
         applyMessagePageState(convId, {
           hasMoreOlder: page.hasMoreOlder,
@@ -2695,10 +2762,7 @@ export const useChatStore = defineStore('chat', () => {
       ...stripped.messages,
       ...scopedStore.listUnpersistedRows(conversationId, persistedIds)
     ]
-    const messages = messagesForPersistAppend(
-      leadAndScoped,
-      persistedIds ? { persistedIds } : undefined
-    )
+    const messages = messagesForPersistAppend(leadAndScoped)
     if (messages.length === 0) {
       if (hydrated) {
         console.info(
@@ -2740,6 +2804,28 @@ export const useChatStore = defineStore('chat', () => {
         }
       })
       .catch(e => console.error('append messages error', e))
+  }
+
+  /**
+   * A failed run leaves an error card in the transcript. Once a later run
+   * completes, that card is stale noise: drop it from memory and from disk so
+   * it does not reappear after reload.
+   */
+  function pruneStaleErrorMessages(conversationId: string) {
+    const conv = conversations.value.find(c => c.id === conversationId)
+    if (!conv) return
+    const staleIds = takeStaleErrorMessages(conv)
+    if (staleIds.length === 0) return
+    // Delete unconditionally: the persisted watermark is written before the
+    // append round-trip, so a row can be marked persisted without ever landing
+    // on disk — trusting the watermark would leak those rows back on reload.
+    void deleteConversationMessages(conversationId, staleIds).catch(e =>
+      console.warn('[chat] prune stale error messages failed', e)
+    )
+  }
+
+  function setRunError(conversationId: string, error: RunErrorState) {
+    patchRunState(conversationId, { runError: error })
   }
 
   function nextConversationActivityAt(now: number): number {
@@ -3777,6 +3863,8 @@ export const useChatStore = defineStore('chat', () => {
       persistMeta,
       markMetaDirty,
       persistAppend,
+      pruneStaleErrorMessages,
+      setRunError,
       rawContentCaptureEnabled: () => useSettingsStore().settings.rawContentViewEnabled === true,
       showUiToast,
       patchRunState,
@@ -4021,6 +4109,24 @@ export const useChatStore = defineStore('chat', () => {
     return true
   }
 
+  /**
+   * Replay a turn by its user anchor. The run-state error strip knows exactly
+   * which turn failed, so it does not need the transcript scan that
+   * [`retryFailedTurn`] performs for a failed assistant row.
+   */
+  async function retryUserTurn(userMessageId: string): Promise<boolean> {
+    const conv = current.value
+    if (!conv) return false
+    if (isConversationGenerating(conv.id)) return false
+    const source = conv.messages.find(m => m.id === userMessageId && m.role === 'user')
+    if (!source) return false
+    const attachments = source.attachments ?? []
+    const content = source.content ?? ''
+    if (!content.trim() && attachments.length === 0) return false
+    await sendUserMessage(content, [...attachments])
+    return true
+  }
+
   async function stop() {
     if (!current.value) return
     await interruptActiveTurn(current.value.id, {
@@ -4247,7 +4353,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   return {
-    conversations, projects, currentId, current, currentOutboundQueue, isCurrentConversationHydrating, generating, activeGeneratingMessageId, contextCompressing, runStatusText, isConversationGenerating, isConversationQueued, isConversationBusy, hasBackgroundJobs, backgroundJobCount, backgroundJobItems, isConversationAwaitingView, outboundQueueItems, outboundQueueCount, removeOutboundQueueItem, forceSendOutbound, uiToast, taskBoards,
+    conversations, projects, currentId, current, currentOutboundQueue, isCurrentConversationHydrating, generating, activeGeneratingMessageId, contextCompressing, runStatusText, runError, isConversationGenerating, isConversationQueued, isConversationBusy, hasBackgroundJobs, backgroundJobCount, backgroundJobItems, isConversationAwaitingView, outboundQueueItems, outboundQueueCount, removeOutboundQueueItem, forceSendOutbound, uiToast, taskBoards,
     init, refreshProjects, loadMoreProjects, loadingMoreProjects, hasMoreProjects, projectById, ensureProjectLoaded, deleteProject, resetForPlatformLogout, newConversation, switchProject, openConversation, openCronConversation, openWebhookConversation, selectConversation, renameConversation, toggleConversationPin, deleteConversation,
     loadMoreConversations, loadProjectConversations, loadingMoreConversations, hasMoreConversations,
     ensureMessagesLoaded,
@@ -4262,7 +4368,7 @@ export const useChatStore = defineStore('chat', () => {
     messagePageByConv,
     pendingFocusMessage, clearPendingFocusMessage,
     visibleNavMessageId, setVisibleNavMessageId,
-    sendUserMessage, retryFailedTurn, stop, endWaitKeepBackground, abortTerminalOnly, cancelBackgroundJob, approve,
+    sendUserMessage, retryFailedTurn, retryUserTurn, stop, endWaitKeepBackground, abortTerminalOnly, cancelBackgroundJob, approve,
     refreshTaskBoard, refreshSubAgentTaskBoards, taskBoardForConversation, activeParentBoardDocument, activeParentBoardBinding, compactTaskBoardDocument, parentBoardsBoundToMessage,
     childBoardBindingForTrace, childBoardsForParent, lookupChildTaskBoard,
     setConversationWorkspace, setConversationProject, setConversationAgent,

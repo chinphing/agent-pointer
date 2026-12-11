@@ -8,6 +8,11 @@
 //! - PTY SSH with `SSH_ASKPASS_REQUIRE=force`: host-key yes/no still uses the
 //!   PTY; password/passphrase is forced through askpass so the UI modal works
 //!   even when the PTY does not clearly echo `password:`
+//!
+//! 建桥与落 helper 都交给 [`super::terminal_secret::SocketSecretDelivery`]：
+//! 这里只保留「什么时候建」的判据和「把口令送进连接」的动作。
+//! 口令是弹框之后才有的，所以守卫在**命令启动前**就 `prepare` 出来（此时还没有
+//! 口令），拿到口令后由终端循环送进 socket。
 
 #[cfg(unix)]
 use anyhow::{anyhow, Result};
@@ -25,7 +30,15 @@ use std::process::Command;
 #[cfg(unix)]
 use std::sync::mpsc;
 #[cfg(unix)]
+use std::sync::Arc;
+#[cfg(unix)]
 use std::thread;
+
+#[cfg(unix)]
+use crate::env::Environment;
+
+#[cfg(unix)]
+use super::terminal_secret::{SecretDelivery, SecretGuard, SocketSecretDelivery};
 
 #[cfg(unix)]
 const ASKPASS_HELPER: &str = r#"#!/bin/sh
@@ -42,23 +55,11 @@ sys.stdout.write(data.decode("utf-8", errors="replace"))
 "#;
 
 /// True when OpenSSH is likely to need a GUI/askpass password (no BatchMode).
+///
+/// 判据本体在 [`super::terminal_ssh::wants_interactive_ssh`]：这里只保留旧名字，
+/// 避免桥接代码另立一套字符串匹配。
 pub fn command_wants_ssh_askpass(command: &str) -> bool {
-    let lower = command.trim().to_ascii_lowercase();
-    if !(lower.contains("ssh ")
-        || lower.starts_with("ssh ")
-        || lower.starts_with("ssh-copy-id")
-        || lower.contains(" ssh-copy-id ")
-        || lower.contains(" scp ")
-        || lower.starts_with("scp ")
-        || lower.contains(" sftp ")
-        || lower.starts_with("sftp "))
-    {
-        return false;
-    }
-    if lower.contains("batchmode=yes") {
-        return false;
-    }
-    true
+    super::terminal_ssh::wants_interactive_ssh(command)
 }
 
 #[cfg(unix)]
@@ -69,39 +70,51 @@ pub struct AskpassBridge {
 }
 
 #[cfg(unix)]
-#[allow(dead_code)] // 用户会话不再创建宿主口令桥。
 impl AskpassBridge {
-    pub fn start(ctx: &crate::session_ctx::SessionCtx) -> Result<Self> {
-        let dir = std::env::temp_dir().join("pointer-askpass");
-        let env = ctx.io_arc();
-        env.create_dir_all(&dir)?;
-        let socket_path = dir.join(format!("askpass-{}.sock", uuid::Uuid::new_v4()));
-        let _ = env.remove_file(&socket_path);
-        let listener = UnixListener::bind(&socket_path)
-            .map_err(|e| anyhow!("askpass: bind socket failed: {e}"))?;
-        let (connection_tx, connection_rx) = mpsc::channel();
-        let listener_thread = thread::spawn(move || {
-            for conn in listener.incoming().flatten() {
-                if connection_tx.send(conn).is_err() {
-                    break;
-                }
-            }
-        });
-        info!("terminal askpass: listening on {}", socket_path.display());
-        Ok(Self {
-            socket_path,
-            connection_rx,
-            _listener_thread: listener_thread,
-        })
-    }
-
-    pub fn apply_to_command(&self, cmd: &mut Command, helper_path: &Path) {
-        for (key, value) in self.env_pairs(helper_path) {
-            cmd.env(key, value);
+    /// 用调用方持有的环境建桥：socket 优先落在 `env.scratch_dir()` 下。
+    ///
+    /// Unix socket 路径有 `SUN_LEN` 上限（macOS 104 字节），而会话数据目录往往很长
+    /// （`…/Application Support/…/users/<uid>/data/tmp/…`）。所以用 8 位短名，并且
+    /// 第一次 bind 失败就退到宿主临时目录——两条都在宿主机上，本桥只在 local 档位建。
+    pub(crate) fn start_with_env(env: Arc<dyn Environment>) -> Result<Self> {
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let tag = &tag[..8];
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let scratch = env.scratch_dir().join("ap");
+        if env.create_dir_all(&scratch).is_ok() {
+            candidates.push(scratch.join(format!("{tag}.sock")));
         }
+        candidates.push(crate::host::temp().join(format!("pointer-ap-{tag}.sock")));
+
+        let mut failures: Vec<String> = Vec::new();
+        for socket_path in candidates {
+            match UnixListener::bind(&socket_path) {
+                Ok(listener) => {
+                    let (connection_tx, connection_rx) = mpsc::channel();
+                    let listener_thread = thread::spawn(move || {
+                        for conn in listener.incoming().flatten() {
+                            if connection_tx.send(conn).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    info!("terminal askpass: listening on {}", socket_path.display());
+                    return Ok(Self {
+                        socket_path,
+                        connection_rx,
+                        _listener_thread: listener_thread,
+                    });
+                }
+                Err(err) => failures.push(format!("{}: {err}", socket_path.display())),
+            }
+        }
+        Err(anyhow!(
+            "askpass: bind socket failed: {}",
+            failures.join("; ")
+        ))
     }
 
-    /// Env vars for portable-pty `CommandBuilder` (same contract as `apply_to_command`).
+    /// Env vars for portable-pty `CommandBuilder` / `std::process::Command`.
     pub fn env_pairs(&self, helper_path: &Path) -> Vec<(String, String)> {
         vec![
             ("SSH_ASKPASS".to_string(), helper_path.display().to_string()),
@@ -118,36 +131,69 @@ impl AskpassBridge {
     pub fn try_accept_connection(&self) -> Option<UnixStream> {
         self.connection_rx.try_recv().ok()
     }
+
+    /// 桥的 socket 路径：清理方（[`super::terminal_secret::SecretGuard`]）要按它删文件。
+    pub(crate) fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
 }
 
-/// Create askpass helper + listener without attaching to a process yet.
+#[cfg(unix)]
+impl Drop for AskpassBridge {
+    fn drop(&mut self) {
+        // socket 可能落在宿主临时目录（SUN_LEN 兜底），会话路径表管不到；
+        // 进程自身的 IO 视图（`process_io`）对宿主路径不设限。
+        if let Err(err) = crate::env::process_io().remove_file(&self.socket_path) {
+            warn!(
+                "terminal askpass: remove socket failed path={} err={err}",
+                self.socket_path.display()
+            );
+        }
+    }
+}
+
+/// 命令启动前就把 socket 通道准备好（helper + 监听 + 注入用的环境变量）。
+///
+/// 口令此刻还不知道：`SocketSecretDelivery` 建的是**空口令**的通道，口令等 UI
+/// 弹框之后由终端循环写进 socket（见 [`deliver_askpass_password`]）。
 #[cfg(unix)]
 pub fn try_create_ssh_askpass(
     command: &str,
     input_hooks_active: bool,
-) -> Option<(AskpassBridge, PathBuf)> {
+    env: &Arc<dyn Environment>,
+) -> Option<SecretGuard> {
     if !input_hooks_active || !command_wants_ssh_askpass(command) {
         return None;
     }
-    warn!("terminal askpass: refused in a user session");
-    None
+    match SocketSecretDelivery.prepare(env.clone(), "") {
+        Ok(guard) => {
+            info!("terminal askpass: socket delivery prepared");
+            Some(guard)
+        }
+        Err(err) => {
+            // 桥建不起来不致命：退回 PTY 提示识别（仍能弹框，只是不强制走 askpass）。
+            warn!("terminal askpass: prepare failed, falling back to pty prompt: {err:#}");
+            None
+        }
+    }
 }
 
+/// 把 socket 版 helper 脚本写进 `env.scratch_dir()`，返回它的路径。
+///
+/// 落点必须问调用方手里的环境：按宿主临时目录取路径会「写得进、删不掉」——
+/// 用户会话的路径表只放行 home / data，跨档位的删除会被拒。
 #[cfg(unix)]
-#[allow(dead_code)] // 用户会话不再写宿主口令脚本。
-pub fn ensure_askpass_helper_script(
-    ctx: &crate::session_ctx::SessionCtx,
-) -> Result<PathBuf> {
-    let path = std::env::temp_dir().join(format!("pointer-ssh-askpass-{}.sh", std::process::id()));
-    let env = ctx.io_arc();
+pub(crate) fn write_helper_script(env: &Arc<dyn Environment>) -> Result<PathBuf> {
+    let path = env
+        .scratch_dir()
+        .join(format!("pointer-ssh-askpass-{}.sh", uuid::Uuid::new_v4()));
     env.write_file(&path, ASKPASS_HELPER.as_bytes())?;
     env.set_executable(&path)?;
     Ok(path)
 }
 
 #[cfg(unix)]
-pub fn deliver_askpass_password(mut stream: UnixStream, password: &str) -> Result<()> {
-    stream
+pub fn deliver_askpass_password(mut stream: UnixStream, password: &str) -> Result<()> {    stream
         .write_all(password.as_bytes())
         .map_err(|e| anyhow!("askpass: write password failed: {e}"))?;
     stream
@@ -160,12 +206,15 @@ pub fn deliver_askpass_password(mut stream: UnixStream, password: &str) -> Resul
 pub fn try_setup_ssh_askpass(
     command: &str,
     input_hooks_active: bool,
+    env: &Arc<dyn Environment>,
     cmd: &mut Command,
-) -> Option<AskpassBridge> {
-    let (bridge, helper) = try_create_ssh_askpass(command, input_hooks_active)?;
-    bridge.apply_to_command(cmd, &helper);
+) -> Option<SecretGuard> {
+    let guard = try_create_ssh_askpass(command, input_hooks_active, env)?;
+    for (key, value) in guard.env_pairs() {
+        cmd.env(key, value);
+    }
     info!("terminal askpass: enabled for OpenSSH command");
-    Some(bridge)
+    Some(guard)
 }
 
 #[cfg(test)]

@@ -16,8 +16,11 @@ pub struct AskUserOption {
     /// omitted, so plain option lists need no extra field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    /// Picking this option opens the file picker instead of only recording the
+    /// choice: the option *is* the upload action ("上传材料"), so a separate
+    /// paperclip next to it would be two entries for one thing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opens_upload: bool,
 }
 
 impl AskUserOption {
@@ -50,6 +53,9 @@ pub enum AskUserKind {
     Date,
 }
 
+/// A card may carry a whole pending list; the limit only guards runaway input.
+const MAX_QUESTIONS: usize = 50;
+
 /// One question inside a multi-question ask.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AskUserQuestion {
@@ -57,8 +63,6 @@ pub struct AskUserQuestion {
     #[serde(default)]
     pub id: String,
     pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
     #[serde(default)]
     pub kind: AskUserKind,
     #[serde(default)]
@@ -68,16 +72,38 @@ pub struct AskUserQuestion {
     /// Enum questions accept free text unless this is explicitly `false`.
     #[serde(default = "default_true")]
     pub allow_other: bool,
-    /// Shown as a pre-filled value; the user may change or clear it. Matched
-    /// against an option's `value` first, then its label.
+    /// Shown as a pre-filled value; the user may change or clear it.
+    ///
+    /// Deliberately untyped so every control can carry one: a string for text /
+    /// date / an option's value or label, a 1-based number for an option index,
+    /// a boolean for `kind: boolean`, or an array for `multi_select`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<String>,
+    pub default: Option<Value>,
     /// Suffix for `kind: number` (`元/天`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// Long-form explanation kept behind a toggle. The title (and `intro`) are
+    /// supposed to be enough; this is the escape hatch for the rare question
+    /// that cannot be made clear in one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Allow attaching files to this question. The card shows a paperclip only
+    /// when no option already declares `opens_upload` — one entry per question.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_upload: bool,
 }
 
 impl AskUserQuestion {
+    /// Whether this question can take files at all.
+    pub fn accepts_files(&self) -> bool {
+        self.allow_upload || self.options.iter().any(|option| option.opens_upload)
+    }
+
+    /// True when the paperclip is the only way in (no option opens the picker).
+    pub fn needs_paperclip(&self) -> bool {
+        self.allow_upload && !self.options.iter().any(|option| option.opens_upload)
+    }
+
     /// Answers are optional unless the caller marks the question required:
     /// partial submits are the norm for a multi-item confirmation card.
     pub fn is_answered(&self, value: &str) -> bool {
@@ -96,6 +122,54 @@ impl AskUserQuestion {
                     .find(|option| option.label.eq_ignore_ascii_case(needle))
             })
     }
+}
+
+/// One file the user attached to a question. The bytes already live in the
+/// conversation's attachment store; this is only the reference the model gets.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AskUserFile {
+    /// Which question this file answers.
+    #[serde(default)]
+    pub question_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    /// `pointer-media://…` reference. This is the handle the model passes to
+    /// `media_understand`: these files never enter a chat message, so no
+    /// attachment manifest entry exists for them.
+    #[serde(default)]
+    pub ref_uri: String,
+    /// Short id of the stored file (`<id>_<name>`), the same handle composer
+    /// attachments carry as `attachmentId`. The attachment directory is the
+    /// record for these files, so `media_understand` resolves the id by
+    /// scanning it instead of a message row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
+    /// File type the card inferred (`image` / `document` / ...), the same value
+    /// a composer attachment carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// MIME type the card inferred: `File.type` on web, extension on desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// Stored relative path (`data:attachments/<conv>/<id>_<name>`) — the value
+    /// the attachment summary turns into `storageRelPath` + `ref`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_rel_path: Option<String>,
+}
+
+/// What the card sends back: the selected answers plus any attached files.
+///
+/// Files ride alongside `selected` rather than inside it because the answer
+/// channel is `id=value` strings — a path containing `=` would be truncated by
+/// that split, and the model needs "which question" separate from "which file".
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AskUserSubmission {
+    #[serde(default)]
+    pub selected: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<AskUserFile>,
 }
 
 fn default_true() -> bool {
@@ -165,6 +239,67 @@ impl AskUserArgs {
 
 /// Models sometimes stringify nested JSON (`options: "[{...}]"`). Coerce to an
 /// array before typed deserialize. Trailing junk after a balanced `[...]` is ignored.
+/// Expand an `ask_user` payload that carries `file` instead of inline fields.
+///
+/// The question card is drawn from the tool call's arguments, which are emitted
+/// before the tool runs. Resolving here — while the arguments are still ours to
+/// rewrite — keeps what the UI receives and what the tool executes identical.
+/// Returns `None` when the payload has no `file` to expand.
+pub fn expand_file_args(
+    value: &Value,
+    env: &dyn crate::env::Environment,
+    workspace_root: &str,
+) -> Result<Option<Value>> {
+    let Some(spec) = value
+        .get("file")
+        .and_then(|item| item.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return Ok(None);
+    };
+    let mut loaded = load_ask_file(spec, env, workspace_root)?;
+    // The timeout is a runtime knob, not content: the outer call wins.
+    if let Some(timeout) = value.get("timeout_secs") {
+        loaded["timeout_secs"] = timeout.clone();
+    }
+    Ok(Some(loaded))
+}
+
+/// The spec is either a path (absolute, or relative to the workspace root) or an
+/// attachment id, which resolves to `<workspace>/attachments/<id>_<name>`.
+fn load_ask_file(
+    spec: &str,
+    env: &dyn crate::env::Environment,
+    workspace_root: &str,
+) -> Result<Value> {
+    let root = std::path::Path::new(workspace_root);
+    let path = if spec.contains('/') || spec.contains('\\') || spec.ends_with(".json") {
+        let candidate = std::path::Path::new(spec);
+        if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            root.join(candidate)
+        }
+    } else {
+        let prefix = format!("{spec}_");
+        let attachments = root.join("attachments");
+        let entries = env
+            .list_dir(&attachments)
+            .map_err(|e| anyhow!("ask_user: 附件目录不可读 {spec}: {e}"))?;
+        entries
+            .into_iter()
+            .find(|entry| entry.name.starts_with(&prefix))
+            .map(|entry| entry.path)
+            .ok_or_else(|| anyhow!("ask_user: 附件未找到 {spec}"))?
+    };
+    let text = env
+        .read_to_string(&path)
+        .map_err(|e| anyhow!("ask_user: 内容文件读取失败 {}: {e}", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|e| anyhow!("ask_user: 内容文件解析失败 {}: {e}", path.display()))
+}
+
 fn coerce_options_field(mut value: Value) -> Result<Value> {
     let Some(obj) = value.as_object_mut() else {
         return Ok(value);
@@ -272,21 +407,24 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
         args.questions.push(AskUserQuestion {
             id: "Q1".to_string(),
             title: args.question.clone(),
-            description: None,
             kind: AskUserKind::Enum,
             options: std::mem::take(&mut args.options),
             multi_select: args.multi_select,
             allow_other: true,
             default: None,
             unit: None,
+            detail: None,
+            allow_upload: false,
         });
     }
 
     if args.questions.is_empty() {
         return Err(anyhow!("ask_user 需要至少一个问题（questions）"));
     }
-    if args.questions.len() > 8 {
-        return Err(anyhow!("ask_user.questions 最多 8 个问题"));
+    if args.questions.len() > MAX_QUESTIONS {
+        return Err(anyhow!(
+            "ask_user.questions 最多 {MAX_QUESTIONS} 个问题"
+        ));
     }
 
     let mut seen: Vec<String> = Vec::new();
@@ -303,8 +441,7 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
             return Err(anyhow!("ask_user.questions 的 id 不能重复: {}", question.id));
         }
         seen.push(question.id.clone());
-        question.description = normalize_text(question.description.take());
-        question.default = normalize_text(question.default.take());
+        question.detail = normalize_text(question.detail.take());
         question.unit = normalize_text(question.unit.take());
 
         if question.kind == AskUserKind::Enum {
@@ -331,6 +468,11 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
             question.multi_select = false;
             question.allow_other = false;
         }
+
+        // Resolve last: an index only means something once the option list has
+        // been trimmed, validated and de-duplicated.
+        let resolved = resolve_default(question);
+        question.default = resolved;
     }
     Ok(args)
 }
@@ -341,17 +483,108 @@ fn normalize_text(value: Option<String>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+/// Canonical form of `default`, resolved against the question's own options.
+///
+/// `None` means "no usable default": an out-of-range index or a label that
+/// matches nothing is dropped instead of failing the card. A prefill is a
+/// convenience, not a contract, and one typo should not cost the whole ask.
+fn resolve_default(question: &AskUserQuestion) -> Option<Value> {
+    let raw = question.default.as_ref()?;
+    match question.kind {
+        AskUserKind::Enum => {
+            let picked: Vec<String> = match raw {
+                Value::Array(items) => items.iter().filter_map(|item| enum_pick(question, item)).fold(
+                    Vec::new(),
+                    |mut acc, value| {
+                        if !acc.contains(&value) {
+                            acc.push(value);
+                        }
+                        acc
+                    },
+                ),
+                single => enum_pick(question, single).into_iter().collect(),
+            };
+            if picked.is_empty() {
+                return None;
+            }
+            if question.multi_select {
+                Some(Value::Array(picked.into_iter().map(Value::String).collect()))
+            } else {
+                picked.into_iter().next().map(Value::String)
+            }
+        }
+        AskUserKind::Boolean => match raw {
+            Value::Bool(flag) => Some(Value::String(bool_label(*flag).to_string())),
+            Value::String(text) => {
+                bool_label_from_text(text).map(|label| Value::String(label.to_string()))
+            }
+            _ => None,
+        },
+        AskUserKind::Number => match raw {
+            Value::Number(number) => Some(Value::Number(number.clone())),
+            Value::String(text) => normalize_text(Some(text.clone())).map(Value::String),
+            _ => None,
+        },
+        AskUserKind::String | AskUserKind::Date => match raw {
+            Value::String(text) => normalize_text(Some(text.clone())).map(Value::String),
+            Value::Number(number) => Some(Value::String(number.to_string())),
+            Value::Bool(flag) => Some(Value::String(flag.to_string())),
+            _ => None,
+        },
+    }
+}
+
+/// One element of a `default`: an option's value/label, or a 1-based index.
+fn enum_pick(question: &AskUserQuestion, raw: &Value) -> Option<String> {
+    let by_index = |index: i64| -> Option<String> {
+        if index < 1 {
+            return None;
+        }
+        question
+            .options
+            .get((index - 1) as usize)
+            .map(|option| option.answer_value().to_string())
+    };
+    match raw {
+        Value::Number(number) => by_index(number.as_i64()?),
+        Value::String(text) => {
+            let needle = text.trim();
+            if needle.is_empty() {
+                return None;
+            }
+            if let Some(option) = question.option_for(needle) {
+                return Some(option.answer_value().to_string());
+            }
+            // A bare integer is an index only when no option claims that text.
+            by_index(needle.parse().ok()?)
+        }
+        _ => None,
+    }
+}
+
+/// The card draws `是` / `否`; accept the usual spellings of both.
+fn bool_label(flag: bool) -> &'static str {
+    if flag {
+        "是"
+    } else {
+        "否"
+    }
+}
+
+fn bool_label_from_text(text: &str) -> Option<&'static str> {
+    match text.trim().to_lowercase().as_str() {
+        "是" | "true" | "yes" | "y" | "1" => Some("是"),
+        "否" | "false" | "no" | "n" | "0" => Some("否"),
+        _ => None,
+    }
+}
+
 fn normalize_options(options: &mut [AskUserOption]) -> Result<()> {
     for option in options.iter_mut() {
         option.label = option.label.trim().to_string();
         if option.label.is_empty() {
             return Err(anyhow!("ask_user 选项 label 不能为空"));
         }
-        option.description = option
-            .description
-            .take()
-            .map(|text| text.trim().to_string())
-            .filter(|text| !text.is_empty());
     }
     Ok(())
 }
@@ -366,7 +599,7 @@ pub fn register_all(reg: &ToolRegistry) {
         "type": "object",
         "properties": {
             "title": { "type": "string", "description": "Card heading, one short line." },
-            "intro": { "type": "string", "description": "Markdown shown above the questions." },
+            "intro": { "type": "string", "description": "Markdown shown above the questions: explanations that fit in ~200 characters each. Anything longer belongs in that question's detail." },
             "outro": { "type": "string", "description": "Markdown shown below the questions." },
             "file": {
                 "type": "string",
@@ -386,8 +619,7 @@ pub fn register_all(reg: &ToolRegistry) {
                     "type": "object",
                     "properties": {
                         "id": { "type": "string", "description": "Stable answer key, e.g. M1." },
-                        "title": { "type": "string" },
-                        "description": { "type": "string", "description": "Markdown shown under the title." },
+                        "title": { "type": "string", "description": "One line: keep it within ~20 Chinese characters (≈35 Latin), anything longer is truncated on the card." },
                         "kind": {
                             "type": "string",
                             "enum": ["enum", "string", "number", "boolean", "date"],
@@ -403,7 +635,11 @@ pub fn register_all(reg: &ToolRegistry) {
                                 "properties": {
                                     "label": { "type": "string", "description": "Text shown to the user." },
                                     "value": { "type": "string", "description": "Machine value returned in the answer; defaults to label." },
-                                    "description": { "type": "string" }
+                                    "opens_upload": {
+                                        "type": "boolean",
+                                        "default": false,
+                                        "description": "Picking this option opens the file picker: the option IS the upload action. Use it for「上传材料」so the card needs no separate paperclip."
+                                    }
                                 },
                                 "required": ["label"],
                                 "additionalProperties": false
@@ -411,8 +647,22 @@ pub fn register_all(reg: &ToolRegistry) {
                         },
                         "multi_select": { "type": "boolean", "default": false },
                         "allow_other": { "type": "boolean", "default": true, "description": "Enum only: let the user type an answer not in the list." },
-                        "default": { "type": "string", "description": "Prefilled value; matched against option value first, then label." },
-                        "unit": { "type": "string", "description": "Suffix for kind=number." }
+                        "default": {
+                            "description": "Prefilled value, never auto-submitted. enum: an option's value, its label, or a 1-based index (2 = the second option); multi_select: an array of those; number: a number; boolean: true/false; date: YYYY-MM-DD. Unresolvable values are ignored.",
+                            "oneOf": [
+                                { "type": "string" },
+                                { "type": "number" },
+                                { "type": "boolean" },
+                                { "type": "array", "maxItems": 6, "items": { "type": ["string", "number"] } }
+                            ]
+                        },
+                        "unit": { "type": "string", "description": "Suffix for kind=number." },
+                        "detail": { "type": "string", "description": "Long-form Markdown behind a details toggle: one question's explanation running longer than ~200 characters, or a list of more than 5 items. Shorter goes to intro; one sentence goes to title." },
+                        "allow_upload": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Let the user attach files to this question. Shown as a paperclip only when no option sets opens_upload."
+                        }
                     },
                     "required": ["title"],
                     "additionalProperties": false
@@ -437,7 +687,7 @@ mod tests {
     fn parses_valid_options() {
         let args = parse_args(json!({
             "question": "Choose a database",
-            "options": [{"label": "SQLite"}, {"label": "Postgres", "description": "Shared server"}]
+            "options": [{"label": "SQLite"}, {"label": "Postgres（共享服务器）"}]
         }))
         .unwrap();
         assert_eq!(args.questions.len(), 1, "legacy call folds into one question");
@@ -470,7 +720,7 @@ mod tests {
     fn coerces_stringified_options_with_trailing_junk() {
         // Models sometimes emit an extra trailing `]` after a valid array.
         let raw = concat!(
-            r#"[{"label": "仅保存签字意见，不送审", "description": "停在送审前"},"#,
+            r#"[{"label": "仅保存签字意见，不送审"},"#,
             r#"{"label": "暂不写回"},"#,
             r#"{"label": "先处理送审前待办"}]}"#
         );
@@ -519,6 +769,55 @@ mod tests {
         assert_eq!(finite.timeout_secs, Some(30));
     }
 
+    /// The doc's JSON examples are the strongest signal the model gets about
+    /// `timeout_secs` — it copies whatever the example shows. Hardcoding `0`
+    /// there taught it to end every turn instead of waiting for the answer, so
+    /// the examples must keep it out and leave the prose to explain it.
+    #[test]
+    fn doc_examples_do_not_hardcode_timeout_secs() {
+        let fences: Vec<&str> = DOC.split("```json").skip(1).collect();
+        assert!(!fences.is_empty(), "ask_user.md must keep its JSON examples");
+        for fence in fences {
+            let body = fence.split("```").next().unwrap_or("");
+            assert!(
+                !body.contains("timeout_secs"),
+                "ask_user.md example must not set timeout_secs: {body}"
+            );
+            serde_json::from_str::<serde_json::Value>(body.trim())
+                .expect("ask_user.md JSON example must parse");
+        }
+        // Prose still documents the field, so the model can find it on purpose.
+        assert!(DOC.contains("**`timeout_secs`.**"));
+    }
+
+    /// Omitting `timeout_secs` must mean "the default", never "wait forever":
+    /// a run blocked on an unanswered ask sits in「生成中」with nothing to
+    /// release it. The doc is the model's only signal here, so it has to
+    /// promise a bounded wait and tell the model to stop rather than guess.
+    #[test]
+    fn doc_promises_a_bounded_default_wait() {
+        assert_eq!(
+            crate::im_ask_user::DEFAULT_ASK_USER_TIMEOUT,
+            std::time::Duration::from_secs(600)
+        );
+        assert!(
+            DOC.contains("wait up to 600s"),
+            "doc must state that the default wait is bounded"
+        );
+        assert!(
+            !DOC.contains("desktop until answered"),
+            "doc must not promise an unbounded desktop wait"
+        );
+        assert!(
+            DOC.contains("the run is over"),
+            "doc must tell the model the timeout already ended the turn"
+        );
+        assert!(
+            !DOC.contains("say what you are waiting for and end the turn"),
+            "the model no longer closes the turn out by hand"
+        );
+    }
+
     #[test]
     fn parses_multi_question_shape_and_normalizes() {
         let args = parse_args(json!({
@@ -538,7 +837,10 @@ mod tests {
         assert_eq!(args.questions.len(), 4);
         assert_eq!(args.questions[0].id, "Q1", "missing id is generated");
         assert_eq!(args.questions[1].id, "M3");
-        assert_eq!(args.questions[1].default.as_deref(), Some("申请"));
+        assert_eq!(
+            args.questions[1].default.as_ref().and_then(|value| value.as_str()),
+            Some("申请")
+        );
         assert_eq!(args.questions[2].unit.as_deref(), Some("元/天"));
         assert!(args.questions[2].options.is_empty(), "non-enum drops options");
         assert_eq!(args.timeout_secs, Some(0));
@@ -547,6 +849,104 @@ mod tests {
     }
 
     #[test]
+    fn default_accepts_a_one_based_option_index() {
+        let args = parse_args(json!({
+            "questions": [{
+                "id": "M1", "title": "开票类型", "kind": "enum",
+                "options": [{ "label": "专票", "value": "VAT" }, { "label": "普票" }],
+                "default": 2
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            args.questions[0].default.as_ref().and_then(|value| value.as_str()),
+            Some("普票")
+        );
+    }
+
+    /// `"2"` is both a plausible index and a plausible label. The label wins so
+    /// an option literally named `2` is never shadowed by its position.
+    #[test]
+    fn default_string_prefers_a_real_option_over_its_index() {
+        let args = parse_args(json!({
+            "questions": [{
+                "title": "档位", "kind": "enum",
+                "options": [{ "label": "1" }, { "label": "2" }],
+                "default": "2"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            args.questions[0].default.as_ref().and_then(|value| value.as_str()),
+            Some("2")
+        );
+    }
+
+    /// A prefill is a convenience: a bad index must not cost the whole card.
+    #[test]
+    fn default_out_of_range_is_dropped_not_fatal() {
+        let args = parse_args(json!({
+            "questions": [{
+                "title": "档位", "kind": "enum",
+                "options": [{ "label": "A" }, { "label": "B" }],
+                "default": 9
+            }]
+        }))
+        .unwrap();
+        assert!(args.questions[0].default.is_none());
+    }
+
+    #[test]
+    fn default_covers_every_kind() {
+        let args = parse_args(json!({
+            "questions": [
+                { "id": "M1", "title": "随单材料", "kind": "enum", "multi_select": true,
+                  "options": [{ "label": "发票" }, { "label": "行程单" }, { "label": "水单" }],
+                  "default": [3, "发票"] },
+                { "id": "M2", "title": "确认", "kind": "boolean", "default": true },
+                { "id": "M3", "title": "金额", "kind": "number", "default": 100 },
+                { "id": "M4", "title": "日期", "kind": "date", "default": "2026-01-01" },
+                { "id": "M5", "title": "备注", "kind": "string", "default": "  " }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(args.questions[0].default, Some(json!(["水单", "发票"])));
+        assert_eq!(args.questions[1].default, Some(json!("是")));
+        assert_eq!(args.questions[2].default, Some(json!(100)));
+        assert_eq!(args.questions[3].default, Some(json!("2026-01-01")));
+        assert!(args.questions[4].default.is_none(), "blank text is no default");
+    }
+
+    #[test]
+    fn detail_is_trimmed_and_dropped_when_blank() {
+        let args = parse_args(json!({
+            "questions": [
+                { "title": "A", "kind": "string", "detail": "  **重要**  " },
+                { "title": "B", "kind": "string", "detail": "   " }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(args.questions[0].detail.as_deref(), Some("**重要**"));
+        assert!(args.questions[1].detail.is_none());
+    }
+
+    #[test]
+    fn accepts_a_long_pending_list() {
+        // A real reimbursement case carries 9 pending items; the ceiling is only
+        // there to stop runaway input, not to cap a legitimate list.
+        let questions: Vec<serde_json::Value> = (0..50)
+            .map(|i| json!({ "id": format!("M{i}"), "title": "备注", "kind": "string" }))
+            .collect();
+        let parsed = parse_args(json!({ "questions": questions })).expect("50 questions");
+        assert_eq!(parsed.items().len(), 50);
+
+        let too_many: Vec<serde_json::Value> = (0..51)
+            .map(|i| json!({ "id": format!("M{i}"), "title": "备注", "kind": "string" }))
+            .collect();
+        let err = parse_args(json!({ "questions": too_many })).unwrap_err();
+        assert!(err.to_string().contains("最多 50 个问题"));
+    }
+
     fn rejects_duplicate_question_ids_and_short_option_lists() {
         let duplicate = parse_args(json!({
             "questions": [
@@ -570,5 +970,117 @@ mod tests {
     fn legacy_shape_still_requires_question_and_options() {
         assert!(parse_args(json!({ "options": [{ "label": "A" }, { "label": "B" }] })).is_err());
         assert!(parse_args(json!({ "question": "选？", "options": [{ "label": "A" }] })).is_err());
+    }
+
+    fn temp_root(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("pointer-ask-{name}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn expands_a_relative_file_and_keeps_the_outer_timeout() {
+        let root = temp_root("relative");
+        std::fs::write(
+            root.join("ask.json"),
+            r#"{"title":"卡","questions":[{"id":"M1","title":"t","kind":"string"}]}"#,
+        )
+        .unwrap();
+        let env = crate::env::LocalEnv::new(&root);
+        let expanded = expand_file_args(
+            &json!({ "file": "ask.json", "timeout_secs": 0 }),
+            &env,
+            root.to_str().unwrap(),
+        )
+        .unwrap()
+        .expect("file payload expands");
+        assert_eq!(expanded["title"], json!("卡"));
+        assert_eq!(expanded["timeout_secs"], json!(0), "outer timeout wins");
+        assert!(parse_args(expanded).is_ok());
+    }
+
+    #[test]
+    fn resolves_an_attachment_id() {
+        let root = temp_root("attachment");
+        let dir = root.join("attachments");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("att_9f31_ask.json"),
+            r#"{"questions":[{"id":"M1","title":"t","kind":"boolean"}]}"#,
+        )
+        .unwrap();
+        let env = crate::env::LocalEnv::new(&root);
+        let expanded = expand_file_args(&json!({ "file": "att_9f31" }), &env, root.to_str().unwrap())
+            .unwrap()
+            .expect("attachment id expands");
+        assert!(parse_args(expanded).is_ok());
+    }
+
+    #[test]
+    fn missing_file_is_a_clear_error() {
+        let root = temp_root("missing");
+        let env = crate::env::LocalEnv::new(&root);
+        let err = expand_file_args(&json!({ "file": "nope.json" }), &env, root.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("内容文件读取失败"), "{err}");
+    }
+
+    #[test]
+    fn inline_payloads_need_no_expansion() {
+        let root = temp_root("inline");
+        let env = crate::env::LocalEnv::new(&root);
+        let value = json!({ "question": "q", "options": [{ "label": "a" }, { "label": "b" }] });
+        assert!(
+            expand_file_args(&value, &env, root.to_str().unwrap())
+                .unwrap()
+                .is_none(),
+            "no file key means nothing to rewrite"
+        );
+    }
+
+    #[test]
+    fn upload_flags_parse_and_default_to_off() {
+        let args = parse_args(json!({
+            "questions": [{
+                "id": "Q1", "title": "差旅费 · 缺高铁票", "kind": "enum",
+                "options": [
+                    { "label": "上传材料", "value": "upload", "opens_upload": true },
+                    { "label": "已知晓", "value": "ack" }
+                ]
+            }]
+        }))
+        .unwrap();
+        let question = &args.questions[0];
+        assert!(question.options[0].opens_upload, "选项自己就是上传入口");
+        assert!(!question.options[1].opens_upload, "普通选项不带上传");
+        assert!(question.accepts_files());
+        assert!(
+            !question.needs_paperclip(),
+            "已经有 opens_upload 选项，再画回形针就是两个入口做同一件事"
+        );
+    }
+
+    #[test]
+    fn paperclip_is_only_for_questions_without_an_upload_option() {
+        let args = parse_args(json!({
+            "questions": [{
+                "id": "Q1", "title": "发票 · 抬头与公司不符", "kind": "enum",
+                "options": [{ "label": "已重开" }, { "label": "已知晓" }],
+                "allow_upload": true
+            }]
+        }))
+        .unwrap();
+        assert!(args.questions[0].needs_paperclip());
+
+        let plain = parse_args(json!({
+            "questions": [{
+                "id": "Q1", "title": "t", "kind": "enum",
+                "options": [{ "label": "a" }, { "label": "b" }]
+            }]
+        }))
+        .unwrap();
+        assert!(!plain.questions[0].accepts_files(), "没声明就收不了文件");
     }
 }

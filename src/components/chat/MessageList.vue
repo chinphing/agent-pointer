@@ -9,6 +9,7 @@ import AssistantModelMessage from './message/assistant/AssistantModelMessage.vue
 import ContextCompressingMarker from './message/ContextCompressingMarker.vue'
 import TaskBoardPanel from './TaskBoardPanel.vue'
 import ChangeSummary from './ChangeSummary.vue'
+import RunErrorStrip from './RunErrorStrip.vue'
 import { useChatStore } from '../../stores/chat'
 import {
   buildCompressionProgressLabel,
@@ -91,6 +92,7 @@ import {
   resolveTurnElapsedMs,
   turnMessageCreatedAtSpan
 } from '../../lib/turnElapsed'
+import { turnStatus } from '../../lib/turnStatus'
 import { shouldStickActiveTaskBoard } from '../../lib/taskBoardSticky'
 import {
   countLlmInvocationRounds,
@@ -1925,6 +1927,38 @@ function stopElapsedTicker() {
   document.removeEventListener('visibilitychange', onElapsedVisibilityChange)
 }
 
+/**
+ * The failure strip belongs to the turn that failed. It renders only while that
+ * turn is still the last one, so a late `Error` for an older run cannot surface
+ * under a newer turn.
+ */
+const runErrorForLastTurn = computed(() => {
+  const err = chat.runError
+  if (!err) return null
+  const anchor = err.userMessageId.trim()
+  // No user anchor (cron / webhook run): there is no later turn to confuse it with.
+  if (!anchor) return err
+  const turns = conversationTurns.value
+  const last = turns[turns.length - 1]
+  return last?.id === anchor ? err : null
+})
+
+/**
+ * The strip is appended after the virtual rows, so it lands below the fold.
+ * Reveal it when the reader is following output — but never yank the viewport
+ * away from someone who scrolled up to read history.
+ */
+watch(
+  () => runErrorForLastTurn.value?.text ?? null,
+  text => {
+    if (!text) return
+    if (!shouldFollowOutput()) return
+    void nextTick(() => {
+      stickScrollerToBottom()
+    })
+  }
+)
+
 function turnIsExpanded(turnId: string): boolean {
   if (manuallyCollapsedTurnIds.value.has(turnId)) return false
   return expandedTurnIds.value.has(turnId)
@@ -2227,6 +2261,16 @@ const turnSpawnPlans = computed(() => {
   return result
 })
 
+/**
+ * Stop caption for a turn the user cancelled. It lives on the turn, not on a
+ * row: a row-anchored caption drifted to whichever assistant message happened
+ * to be last, and keeping an empty shell around just to carry it replayed an
+ * empty assistant turn to the model.
+ */
+function turnCancelledLabel(turnId: string): string {
+  return turnStatus(chat.currentId, turnId) === 'cancelled' ? t('chat.stopped') : ''
+}
+
 function turnElapsedLabel(turnId: string): string {
   const conversationId = chat.currentId?.trim()
   // Running turn: render a live duration driven by the 1s ticker (reading
@@ -2475,6 +2519,7 @@ function rowMemoDeps(row: {
     showElapsed,
     // Only read the 1 Hz clock when the chip is actually on screen.
     elapsedLabel: showElapsed ? turnElapsedLabel(turn.id) : '',
+    cancelLabel: turnCancelledLabel(turn.id),
     files: settings.userSettings.showTurnFileChanges !== false
       ? (turnFileChanges.value.get(turn.id) ?? null)
       : null,
@@ -2873,8 +2918,24 @@ function entrySpacing(
             @toggle="toggleChangeSummary(row.turn.id)"
           />
         </div>
+        <!-- Turn-level stop caption: sits at the end of the turn it belongs to,
+             so it cannot drift onto a later turn the way a row-anchored one did. -->
+        <div
+          v-if="turnCancelledLabel(row.turn.id)"
+          class="mt-1.5 px-3"
+        >
+          <div class="inline-flex items-center py-0.5 text-[11px] text-muted" role="status">
+            {{ turnCancelledLabel(row.turn.id) }}
+          </div>
+        </div>
       </div>
     </div>
+
+    <RunErrorStrip
+      v-if="runErrorForLastTurn"
+      :text="runErrorForLastTurn.text"
+      :user-message-id="runErrorForLastTurn.userMessageId"
+    />
     </div>
   </div>
 

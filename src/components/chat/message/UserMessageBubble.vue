@@ -65,10 +65,22 @@ const attachments = computed(() => attachmentsForMessageRender(props.message))
 const {
   mediaSrc,
   filePath,
+  isMissing,
   onDownloadAttachment,
   copyFilePath,
   onRevealInFinder
-} = useChatAttachmentDisplay(attachments, () => chat.currentId)
+} = useChatAttachmentDisplay(attachments, () => chat.currentId, reportAttachmentError)
+
+/**
+ * 缺文件是已经探测过的主路径（`isMissing`），走到这里基本是竞态，用本地化文案；
+ * 其它错误（权限、后端拒绝）原样透出，别把有用的原因吞掉。
+ */
+function reportAttachmentError(message: string) {
+  chat.showUiToast(
+    message.includes('文件不存在') ? t('chat.attachmentMissing') : message,
+    'error'
+  )
+}
 
 useMarkdownCodeCopy(bodyRef, () => html.value)
 useMarkdownCharts(bodyRef, () => html.value)
@@ -80,7 +92,7 @@ async function onOpenAttachment(att: RenderableAttachment) {
   try {
     await openAttachmentWithSystemDefault(att, mediaSrc(att), chat.currentId)
   } catch (e) {
-    console.warn('open attachment failed', e)
+    reportAttachmentError(e instanceof Error ? e.message : String(e))
   }
 }
 
@@ -90,6 +102,7 @@ async function onOpenAttachment(att: RenderableAttachment) {
  */
 const actionsFor = useAttachmentActions({
   filePath,
+  isMissing,
   onOpen: onOpenAttachment,
   onDownload: onDownloadAttachment,
   onCopyPath: copyFilePath,
@@ -192,6 +205,16 @@ function compactRowWidthClass(att: RenderableAttachment): string {
                   :text="att.derivedText.trim()"
                   align="end"
                 />
+              </div>
+              <!-- 文件已经不在了（原位引用被清理）：不再摆一个点了只会失败的按钮。 -->
+              <div
+                v-else-if="isMissing(att)"
+                class="inline-flex flex-1 min-w-0 items-center gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs text-muted"
+                :title="att.fileName"
+              >
+                <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
+                <span class="truncate">{{ att.fileName }}</span>
+                <span class="shrink-0">{{ t('chat.attachmentMissing') }}</span>
               </div>
               <button
                 v-else-if="isOpenableFileAttachment(att.kind)"

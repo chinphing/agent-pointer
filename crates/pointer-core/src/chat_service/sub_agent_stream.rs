@@ -85,6 +85,7 @@ pub(super) async fn run_sub_agent_stream_round(
     drain_provider_events(
         &mut rx,
         state,
+        provider.settings.workspace_root.as_str(),
         sub.message_id,
         reasoning_in_messages,
         ContentDeltaMode::SubAgentTrace {

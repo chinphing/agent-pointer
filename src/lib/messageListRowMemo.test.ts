@@ -14,6 +14,7 @@ const baseline: MessageRowMemoInput = {
   expanded: true,
   showElapsed: false,
   elapsedLabel: '',
+  cancelLabel: '',
   files: null,
   changeSummaryExpanded: false,
   spawnPlan: null,
@@ -39,6 +40,7 @@ const moved: Record<keyof MessageRowMemoInput, unknown> = {
   // 「工作」chip visibility + its 1 Hz label
   showElapsed: true,
   elapsedLabel: '12s',
+  cancelLabel: '已停止生成',
   // ChangeSummary
   files: [{ path: 'a.ts' }],
   changeSummaryExpanded: true,
@@ -65,6 +67,7 @@ describe('messageRowMemoDeps', () => {
       'activeBoardSticky',
       'activeSearchMessageId',
       'activeSearchToolCallId',
+      'cancelLabel',
       'changeSummaryExpanded',
       'conversationId',
       'elapsedLabel',

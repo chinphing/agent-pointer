@@ -124,7 +124,7 @@ describe('AskUserBanner', () => {
     option.click()
     await flush()
 
-    expect(vi.mocked(submitAskUser)).toHaveBeenCalledWith('tc-deep', ['Q1=选项A'])
+    expect(vi.mocked(submitAskUser)).toHaveBeenCalledWith('tc-deep', ['Q1=选项A'], [])
     expect(host.querySelector('[data-ask-user-banner-linger]')).toBeTruthy()
 
     // The backend flips the tool call to success while the confirmation lingers.

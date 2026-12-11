@@ -108,8 +108,9 @@ export function isDiscardableEmptyAssistant(message: ChatMessage): boolean {
 
 /**
  * Empty assistant with no visible progress (including still-streaming shells).
- * Historically used to drop cancel shells; cancel now keeps a `cancelled` row
- * so「已停止生成」stays visible — prefer that path over discarding.
+ * This is the cancel path: the stop caption lives on the turn
+ * (`lib/turnStatus`) instead of on a row, so an empty shell is discarded
+ * rather than kept — keeping it replayed an empty assistant turn to the model.
  */
 export function isDiscardableEmptyAssistantOnCancel(message: ChatMessage): boolean {
   if (message.role !== 'assistant') return false

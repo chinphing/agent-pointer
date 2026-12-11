@@ -183,6 +183,41 @@ pub fn normalize_user_path(raw: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// 宿主上这个路径是不是文件。
+///
+/// 走 `process_io()`（宿主进程视图）而不是 `Path::is_file()`：附件是原位引用的
+/// 宿主路径，门禁要求文件系统访问经过环境抽象。
+fn host_is_file(path: &Path) -> bool {
+    crate::env::process_io()
+        .metadata(path)
+        .map(|meta| meta.is_file)
+        .unwrap_or(false)
+}
+
+/// 哪些路径在本机已经不存在。
+///
+/// 附件的 `local_abs_path` 是**原位引用**（交付时不复制）：工作区里的文件被清理、
+/// 临时目录被删掉之后，路径还留在历史消息里。前端拿这个结果把「打开 / 显示位置」
+/// 收起来，只留「复制路径」，而不是让用户点了才发现没反应。
+///
+/// 空串跳过（不是「缺失」，是没填）；目录按缺失算 —— 附件是文件，打不开。
+pub fn missing_local_paths(paths: &[String]) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            match normalize_user_path(trimmed) {
+                Ok(path) => !host_is_file(&path),
+                Err(_) => true,
+            }
+        })
+        .cloned()
+        .collect()
+}
+
 /// 应用媒体预览的准入：文件存在且能规范化。
 ///
 /// `env` 是**这次预览**的执行环境（local 档位是用户卷的宿主视图，沙箱档位是容器环境）：
@@ -205,6 +240,36 @@ pub fn assert_app_media_preview_allowed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `local_abs_path` 是原位引用：工作区里的文件被清理后，路径还留在历史消息里。
+    /// 前端据此把「打开 / 显示位置」收起来，而不是等用户点了才报错。
+    #[test]
+    fn missing_local_paths_flags_only_absent_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let present = dir.path().join("shot.png");
+        std::fs::write(&present, b"x").unwrap();
+        let absent = dir.path().join("gone.png");
+
+        let out = missing_local_paths(&[
+            present.to_string_lossy().to_string(),
+            absent.to_string_lossy().to_string(),
+            "   ".to_string(),
+        ]);
+
+        assert_eq!(out, vec![absent.to_string_lossy().to_string()]);
+    }
+
+    /// 目录不算附件：`is_file()` 为假，跟删掉的图片一样不可打开。
+    #[test]
+    fn missing_local_paths_treats_directories_as_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+
+        let out = missing_local_paths(&[sub.to_string_lossy().to_string()]);
+
+        assert_eq!(out.len(), 1);
+    }
 
     #[test]
     fn tilde_desktop_is_user_filesystem_path() {

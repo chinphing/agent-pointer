@@ -651,7 +651,8 @@ pub struct AppState {
     pub terminal_run_abort: Mutex<HashMap<ToolExecutionScope, Arc<AtomicBool>>>,
     pub approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     /// Pending `ask_user` calls keyed by their tool call id.
-    pub ask_user_pending: Mutex<HashMap<String, oneshot::Sender<Vec<String>>>>,
+    pub ask_user_pending:
+        Mutex<HashMap<String, oneshot::Sender<crate::tools::ask_user::AskUserSubmission>>>,
     /// IM Hermes-style `ask_user`: base conversation → pending registration.
     pub im_ask_user: Arc<crate::im_ask_user::ImAskUserRegistry>,
     /// Blocks `run_subagent` → computer until the UI confirms monitor selection.
@@ -2471,7 +2472,13 @@ impl AppState {
         let Some(pending) = self.im_ask_user.take(base_conversation_id) else {
             return Ok(false);
         };
-        if self.submit_ask_user(&pending.tool_call_id, selected) {
+        if self.submit_ask_user(
+            &pending.tool_call_id,
+            crate::tools::ask_user::AskUserSubmission {
+                selected,
+                files: Vec::new(),
+            },
+        ) {
             log::info!(
                 "im_ask_user: resolved base_conv={base_conversation_id} tool={}",
                 pending.tool_call_id
@@ -2544,9 +2551,13 @@ impl AppState {
         }
     }
 
-    pub fn submit_ask_user(&self, tool_call_id: &str, selected: Vec<String>) -> bool {
+    pub fn submit_ask_user(
+        &self,
+        tool_call_id: &str,
+        submission: crate::tools::ask_user::AskUserSubmission,
+    ) -> bool {
         if let Some(tx) = self.ask_user_pending.lock().remove(tool_call_id) {
-            let _ = tx.send(selected);
+            let _ = tx.send(submission);
             true
         } else {
             false

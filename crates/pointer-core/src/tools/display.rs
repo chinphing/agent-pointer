@@ -39,6 +39,56 @@ fn str_field(args: &Value, keys: &[&str]) -> Option<String> {
 }
 
 fn format_ask_user_summary(args: &Value) -> String {
+    if let Some(questions) = args
+        .get("questions")
+        .and_then(|q| q.as_array())
+        .filter(|q| !q.is_empty())
+    {
+        return questions_summary(questions);
+    }
+    legacy_ask_user_summary(args)
+}
+
+/// One question: its title plus the option labels, since that is the whole
+/// decision. Several: titles only — the row is a glance, and a long pending
+/// list would bury the rest of the chat.
+fn questions_summary(questions: &[Value]) -> String {
+    const MAX_LISTED: usize = 5;
+    let single = questions.len() == 1;
+    let mut lines: Vec<String> = Vec::new();
+    for (index, question) in questions.iter().take(MAX_LISTED).enumerate() {
+        let title = question
+            .get("title")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim();
+        if title.is_empty() {
+            continue;
+        }
+        if single {
+            lines.push(title.to_string());
+        } else {
+            lines.push(format!("{}. {}", index + 1, title));
+        }
+        if !single {
+            continue;
+        }
+        if let Some(options) = question.get("options").and_then(|o| o.as_array()) {
+            for (i, opt) in options.iter().enumerate() {
+                let label = opt.get("label").and_then(|l| l.as_str()).unwrap_or("?");
+                lines.push(format!("{}. {}", i + 1, label));
+            }
+        }
+    }
+    if questions.len() > MAX_LISTED {
+        // Locale-neutral: the label above is localized, the count is not prose.
+        lines.push(format!("… (+{})", questions.len() - MAX_LISTED));
+    }
+    lines.join("\n")
+}
+
+/// Single-question payloads (`question` + `options`) from before `questions[]`.
+fn legacy_ask_user_summary(args: &Value) -> String {
     let question = str_field(args, &["question"]).unwrap_or_default();
     let mut lines: Vec<String> = vec![question];
     if let Some(options) = args.get("options").and_then(|o| o.as_array()) {
@@ -1139,6 +1189,36 @@ mod tests {
         );
         assert_eq!(d.label, "询问用户");
         assert_eq!(d.summary, "是否允许桌面控制？\n1. 允许\n2. 仅步骤");
+    }
+
+    #[test]
+    fn ask_user_summary_reads_the_questions_array() {
+        let d = zh(
+            "ask_user",
+            &json!({
+                "title": "发布前确认",
+                "questions": [{
+                    "id": "Q1",
+                    "title": "目标环境",
+                    "kind": "enum",
+                    "options": [{"label": "预发"}, {"label": "生产"}]
+                }]
+            }),
+        );
+        assert_eq!(d.label, "询问用户");
+        assert_eq!(d.summary, "目标环境\n1. 预发\n2. 生产");
+    }
+
+    #[test]
+    fn ask_user_summary_lists_titles_when_there_are_many() {
+        let questions: Vec<Value> = (1..=7)
+            .map(|i| json!({"id": format!("Q{i}"), "title": format!("问题{i}")}))
+            .collect();
+        let d = zh("ask_user", &json!({ "questions": questions }));
+        assert_eq!(
+            d.summary,
+            "1. 问题1\n2. 问题2\n3. 问题3\n4. 问题4\n5. 问题5\n… (+2)"
+        );
     }
 
     #[test]

@@ -10,9 +10,8 @@ question is an array of one.
   "title": "差旅报销有 4 项待确认",
   "questions": [
     {
-      "id": "M1",
+      "id": "Q1",
       "title": "经费项目",
-      "description": "Markdown under the title",
       "kind": "enum",
       "options": [
         { "label": "科研启动经费", "value": "BZ2026001" },
@@ -21,9 +20,8 @@ question is an array of one.
       "allow_other": true,
       "default": "BZ2026001"
     },
-    { "id": "M4", "title": "每日标准", "kind": "number", "unit": "元/天" }
-  ],
-  "timeout_secs": 0
+    { "id": "Q2", "title": "每日标准", "kind": "number", "unit": "元/天" }
+  ]
 }
 ```
 
@@ -34,10 +32,38 @@ question is an array of one.
   number); values are unique per question.
 - `allow_other` (enum, default `true`) lets the user type an
   answer outside the list.
-- `default` pre-selects, by `value` then by `label`.
-- `id` is the answer key — keep it stable (`M1`, `M3`…). Omit
-  it and the runtime assigns `Q1`, `Q2`…
-- `title`, `description`, `intro`, `outro` are Markdown.
+- `opens_upload` (option, default `false`): picking this option
+  opens a file picker, so the option *is* the upload action. Use it
+  for「上传材料」— do not also set `allow_upload` on that question,
+  one entry is enough.
+- `allow_upload` (question, default `false`) puts a paperclip on
+  the question for cases with no upload option (「已重开」/「已知晓」).
+  It is hidden when some option already sets `opens_upload`.
+  Attached files come back inside that question's answer, with the
+  same fields a composer attachment summary carries —
+  `attachmentId`, `fileName`, `kind`, `mimeType`, `sizeBytes`, `ref`,
+  and `localPath`. Use `localPath` with your own file tools or a
+  `MEDIA:` reply, `ref` with `media_understand`.
+- `default` prefills without submitting. `enum`: an option's
+  `value`, its `label`, or its **1-based index** (`2` = the second
+  option) — prefer the index, a long label is easy to mistype.
+  `multi_select`: an array of those (`[1, 3]`). `boolean`:
+  `true`/`false`. `number`: a number. `date`/`string`: text.
+  A value that names no option is ignored, never an error.
+- Pick the smallest surface: one sentence → `title`. An
+  explanation that fits in ~200 characters goes to `intro`;
+  longer than that, or a list of more than 5 items, goes to that
+  question's `detail` (folded behind a details toggle). The 200 counts one
+  explanation, not the intro total.
+- `title` renders on one line and truncates: keep it within ~20
+  Chinese characters (≈35 Latin). Beyond that the card shows an
+  ellipsis, so the tail is lost — move the rest into `detail` or
+  split it into another question.
+- `id` is the answer key and shows on the card. Number them
+  `Q1`, `Q2`, `Q3`… in order — no descriptive ids like `M1` or
+  `budget`. Omit it and the runtime assigns the same thing.
+  Only when the user explicitly asks for an id format, use that.
+- `title`, `detail`, `intro`, `outro` are Markdown.
   Tables and long prose belong in the reply body, not `intro`.
 
 **Three ways to ask.**
@@ -62,28 +88,57 @@ A fence is not a tool call: the turn does not wait, and the
 answer arrives as a user message. Ask once — never call
 `ask_user` and write a fence for the same questions.
 
-`file` carries the same fields; `timeout_secs` stays in the
-call and wins over the file:
+`file` carries the same fields. If you do set
+`timeout_secs`, it stays in the call and wins over the file:
 
 ```json
-{ "file": "cases/916139/stage-5/ask.json", "timeout_secs": 0 }
+{ "file": "cases/916139/stage-5/ask.json" }
 ```
 
 **Answers.** Keyed by question id, carrying both forms:
 
 ```json
-{ "answers": { "M1": { "label": "科研启动经费", "value": "BZ2026001" } },
-  "unanswered": ["M4"] }
+{ "answers": { "Q1": { "label": "科研启动经费", "value": "BZ2026001" } },
+  "unanswered": ["Q2"] }
 ```
 
-Multi-select returns an array. Partial is normal: never
-invent a value for a skipped question — `unanswered` lists
-them.
+Multi-select returns arrays in the same object (`{ "label": ["发票", "行程单"],
+"value": ["inv", "trip"] }`). Partial is normal: never invent a value for a
+skipped question — `unanswered` lists them.
 
-**`timeout_secs`.**
+When the user attached files, they sit inside that question's answer:
 
-- omit → channel default (IM 600s, desktop until answered)
-- `0` → return `{"status":"asked"}` and end the turn; the
-  reply arrives later as a user message. Do not re-ask,
-  assume, or continue.
-- `N` → block at most N seconds, then `{"timed_out": true}`.
+```json
+{ "answers": { "Q1": { "label": "上传材料", "value": "upload",
+                       "files": [ { "attachmentId": "<id>", "fileName": "车票-0513.pdf",
+                                    "kind": "document", "mimeType": "application/pdf",
+                                    "sizeBytes": 1003520,
+                                    "ref": "pointer-media://data:attachments/<conv>/<id>_车票-0513.pdf",
+                                    "localPath": "/…/attachments/<conv>/<id>_车票-0513.pdf" } ] } },
+  "unanswered": ["Q2"] }
+```
+
+These are the same fields a composer attachment summary carries, so a file
+reads the same whether it arrived through the card or the composer.
+
+A question answered only with files has no `label`/`value` — just `files`.
+
+**`timeout_secs`.** Leave it out. The default is what you
+want: the turn waits for the answer so you can keep working
+with it, and gives up after 10 minutes instead of hanging.
+
+- omit → wait up to 600s, then `{"timed_out": true}`. The
+  card stays usable: the answer arrives later as a new
+  message, so timing out is not a dead end.
+- `0` → return `{"status":"asked"}` and end the turn without
+  waiting; the reply arrives later as a new message. Set it
+  only when the turn genuinely must not hold — you lose the
+  answer for this turn, so it is not a habit.
+- `N` → block at most N seconds.
+
+**When the ask times out, the run is over.** `timed_out: true`
+means nobody answered, and the runtime ends the turn right
+there — no further tool calls are accepted. You do not need to
+say anything to close it out; the card shows the expired state
+and the user's reply opens the next turn. Do not invent an
+answer, do not skip that step and carry on, and do not re-ask.

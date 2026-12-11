@@ -43,30 +43,36 @@ describe('messagesForChatDispatch', () => {
 })
 
 describe('messagesForPersistAppend', () => {
-  it('when hydrated, only clones messages not yet persisted', () => {
+  it('only clones rows that have no position yet', () => {
     const messages: ChatMessage[] = [
-      { id: 'u1', role: 'user', content: 'old', status: 'done', createdAt: 1 },
-      { id: 'a1', role: 'assistant', content: 'reply', status: 'done', createdAt: 2 },
+      { id: 'u1', role: 'user', content: 'old', status: 'done', createdAt: 1, position: 0 },
+      { id: 'a1', role: 'assistant', content: 'reply', status: 'done', createdAt: 2, position: 1 },
       { id: 'u2', role: 'user', content: 'new', status: 'done', createdAt: 3 }
     ]
-    const out = messagesForPersistAppend(messages, {
-      persistedIds: new Set(['u1', 'a1'])
-    })
+    const out = messagesForPersistAppend(messages)
     expect(out.map(m => m.id)).toEqual(['u2'])
     expect(out[0]).not.toBe(messages[2])
   })
 
-  it('skips pending outbound rows and returns empty when everything is persisted', () => {
+  it('sends a persisted row that still has no position', () => {
+    // Regression: the dispatch watermark marked this row on-disk while the
+    // backend had not reported its position yet. Skipping it on the watermark
+    // left it unplaceable in the transcript forever.
     const messages: ChatMessage[] = [
-      { id: 'u1', role: 'user', content: 'a', status: 'done', createdAt: 1 },
-      { id: 'u2', role: 'user', content: 'q', status: 'pending', createdAt: 2 }
+      { id: 'u1', role: 'user', content: 'a', status: 'done', createdAt: 1 }
     ]
-    expect(
-      messagesForPersistAppend(messages, { persistedIds: new Set(['u1']) })
-    ).toEqual([])
+    expect(messagesForPersistAppend(messages).map(m => m.id)).toEqual(['u1'])
   })
 
-  it('without watermark clones all non-pending rows', () => {
+  it('skips pending outbound rows and returns empty when every row is placed', () => {
+    const messages: ChatMessage[] = [
+      { id: 'u1', role: 'user', content: 'a', status: 'done', createdAt: 1, position: 0 },
+      { id: 'u2', role: 'user', content: 'q', status: 'pending', createdAt: 2 }
+    ]
+    expect(messagesForPersistAppend(messages)).toEqual([])
+  })
+
+  it('without positions clones all non-pending rows', () => {
     const messages: ChatMessage[] = [
       { id: 'u1', role: 'user', content: 'a', status: 'done', createdAt: 1 },
       { id: 'u2', role: 'user', content: 'q', status: 'pending', createdAt: 2 }

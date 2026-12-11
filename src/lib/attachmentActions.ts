@@ -21,6 +21,11 @@ export interface ChatAttachmentAction {
 export interface AttachmentActionHandlers {
   /** 本机绝对路径；没有就整组「复制路径 / 显示文件位置」都不出现。 */
   filePath: (att: RenderableAttachment) => string | undefined
+  /**
+   * 文件已经不在了（原位引用被清理）。这类附件只留「复制路径」：打开和显示位置
+   * 都只会失败，摆在那里等于骗用户点。
+   */
+  isMissing?: (att: RenderableAttachment) => boolean
   onOpen: (att: RenderableAttachment) => void | Promise<void>
   onDownload: (att: RenderableAttachment) => void | Promise<void>
   onCopyPath: (att: RenderableAttachment) => Promise<boolean> | boolean
@@ -45,23 +50,27 @@ export function useAttachmentActions(handlers: AttachmentActionHandlers) {
 
   return function actionsFor(att: RenderableAttachment): ChatAttachmentAction[] {
     const desktop = isDesktop()
-    const actions: ChatAttachmentAction[] = [
-      desktop
-        ? {
-            key: 'open',
-            label: t('chat.open'),
-            title: t('chat.openFile', { name: att.fileName }),
-            icon: ExternalLink,
-            run: () => handlers.onOpen(att)
-          }
-        : {
-            key: 'download',
-            label: t('chat.s_f26ef9'),
-            title: t('chat.downloadFile', { name: att.fileName }),
-            icon: Download,
-            run: () => handlers.onDownload(att)
-          }
-    ]
+    const missing = handlers.isMissing?.(att) ?? false
+    // 文件已经不在：打开 / 下载 / 显示位置都只会失败，只留「复制路径」。
+    const actions: ChatAttachmentAction[] = missing
+      ? []
+      : [
+          desktop
+            ? {
+                key: 'open',
+                label: t('chat.open'),
+                title: t('chat.openFile', { name: att.fileName }),
+                icon: ExternalLink,
+                run: () => handlers.onOpen(att)
+              }
+            : {
+                key: 'download',
+                label: t('chat.s_f26ef9'),
+                title: t('chat.downloadFile', { name: att.fileName }),
+                icon: Download,
+                run: () => handlers.onDownload(att)
+              }
+        ]
     if (handlers.filePath(att)) {
       actions.push({
         key: 'copy-path',
@@ -72,7 +81,7 @@ export function useAttachmentActions(handlers: AttachmentActionHandlers) {
           if (!(await handlers.onCopyPath(att))) handlers.onCopyFailed()
         }
       })
-      if (desktop) {
+      if (desktop && !missing) {
         actions.push({
           key: 'reveal',
           label: t('workspace.revealInFinder'),

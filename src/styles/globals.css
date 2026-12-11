@@ -730,6 +730,217 @@
   }
 }
 
+/* ask_user intro/outro surface. The text sits on the chat canvas, not inside
+   the card, so a plain `bg-hover/40` composites over a different base than the
+   card header does — identical in light (canvas and card are both white),
+   ~4/255 darker in dark (canvas 8% vs card 11%). Paint the card fill first,
+   then the same hover@40 overlay the header uses, so both themes match. */
+.ask-card-md {
+  border-radius: 0.75rem;
+  background-color: hsl(var(--card));
+  background-image: linear-gradient(
+    hsl(var(--hover) / 0.4),
+    hsl(var(--hover) / 0.4)
+  );
+}
+
+/* `.ask-card-md` also carries `md-body` so code fences, tables and diagram hosts
+   get their chrome. `.md-body` lands after the utilities layer, so its
+   `text-[15px]` would beat the `text-[13px]` on the element — pull the scale
+   back to the card's own rhythm and drop the prose paragraph margins that
+   `.md-body p` adds. */
+.ask-card-md.md-body {
+  font-size: 13px;
+  line-height: 24px;
+}
+.ask-card-md.md-body > :first-child {
+  margin-top: 0;
+}
+.ask-card-md.md-body > :last-child {
+  margin-bottom: 0;
+}
+
+/* A long `intro` (rules, checklists) would push the questions out of view.
+   Collapsed it shows the **tail** — the closing lines are the operative ones —
+   and masks the top so the cut is visible. The mask fades the content itself
+   rather than overlaying a colour: `.ask-card-md` paints card fill + hover@40,
+   so any hard-coded gradient stop would be off in one of the two themes. */
+/* 折叠态 = 内容最顶部 3 块（约 100px）+ 最底部 8 块（330px），中间整段不渲染。
+   两段各自 `overflow: hidden`，由 wrap 的 `::before` / `::after` 做渐隐 / 渐显，
+   按钮坐在两段交界的那一行上。 */
+.ask-intro-fold {
+  overflow: hidden;
+}
+.ask-intro-fold.is-expanded {
+  max-height: none;
+  overflow: visible;
+}
+/* 底部留一段空白给按钮：按钮绝对定位坐在那里，既不用额外占文档流高度，
+   也不会压住下段第一行。 */
+.ask-intro-head {
+  /* 固定三行正文（3 × 33px）+ 按钮留白，不按块类型变。 */
+  max-height: 125px;
+  padding-bottom: 26px;
+  overflow: hidden;
+}
+/* 靠底对齐：尾部要保证的是「内容最末尾」，估算偏低时宁可裁掉靠近按钮的那几块，
+   也不能把最后一段裁掉 —— 那正是折叠后最该看见的东西。 */
+.ask-intro-tail {
+  max-height: 400px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+/* 两端的淡出用 `mask-image` 而不是盖一层卡片色：遮罩作用在文字自身，
+   每行内部的过渡由浏览器抗锯齿完成，不会出现「一行上半淡下半黑」的台阶，
+   也不用管卡片在浅色 / 深色主题下是什么底色。 */
+.ask-intro-head {
+  -webkit-mask-image: linear-gradient(to bottom, #000 33px, transparent 99px);
+  mask-image: linear-gradient(to bottom, #000 33px, transparent 99px);
+}
+/* 渐显挂在尾部**整段**的顶部，而不是第一块：内容超高时靠底对齐会把前面几块裁掉，
+   那时 `:first-child` 已经不在可视区，渐显就落空了。按固定高度取 15%（约 51px），
+   无论裁到第几块，接缝处都有过渡。 */
+.ask-intro-tail {
+  /* 固定像素而不是百分比：尾部高度随内容变（231px / 400px 都见过），
+     百分比会让过渡长度跟着跳。120px 约等于三行，视觉上够缓。 */
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 120px);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 120px);
+}
+/* flex 容器里相邻 margin 不再折叠，段间距会从 9px 变成 18px —— 压回原样。 */
+.ask-intro-tail > * {
+  margin-top: 0;
+  /* 关键：column flex 默认会把超高的子块等比压扁，表格会被压到只剩表头。
+     设成 0 让它保持原高，超出部分交给容器的 overflow: hidden 裁。 */
+  flex-shrink: 0;
+}
+
+.ask-intro-wrap {
+  position: relative;
+}
+
+/* 首段常显：左侧一条 accent 细线把它和折叠区区分开，最多三行 —— 它只是前提，
+   不该吃掉折叠区的高度预算。 */
+.ask-intro-lead {
+  border-left: 2px solid hsl(var(--accent) / 0.45);
+  padding-left: 0.625rem;
+  margin-bottom: 0.5rem;
+}
+.ask-intro-lead > :first-child {
+  margin-top: 0;
+  margin-bottom: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ask-intro-fold-wrap {
+  position: relative;
+}
+
+/* 展开后没有遮罩可坐，按钮留在原地就会压住正文第一行 —— 让它回到文档流末尾。 */
+.ask-intro-toggle.is-expanded {
+  position: static;
+  display: block;
+  width: fit-content;
+  margin: 8px auto 0;
+  transform: none;
+}
+
+.ask-intro-toggle {
+  position: absolute;
+  /* 坐在上段给按钮留出的那段空白里，不压住下段第一行。 */
+  top: 94px;
+  left: 50%;
+  transform: translateX(-50%);
+  /* 压住 `::before` 那层渐变（z-index: 1）。 */
+  z-index: 2;
+  padding: 4px 10px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 999px;
+  background-color: hsl(var(--card));
+  /* 比正文（13px）大一档：它是这一块的唯一操作点，不该比说明文字还小。 */
+  font-size: 14px;
+  line-height: 20px;
+  color: hsl(var(--muted-foreground));
+}
+.ask-intro-toggle:hover {
+  color: hsl(var(--foreground));}
+
+/* The `detail` block reuses `.md-body` for code / table / diagram chrome but is
+   a footnote, not prose: keep it on the card's small type scale. */
+.ask-card-detail.md-body {
+  font-size: 11.5px;
+  line-height: 18px;
+}
+.ask-card-detail.md-body > :first-child {
+  margin-top: 0;
+}
+.ask-card-detail.md-body > :last-child {
+  margin-bottom: 0;
+}
+
+/* Files attached to one question. The row lives inside that question's own
+   container, indented to the option column, with a quiet left rule so it reads
+   as "belongs to the row above" — same idiom as `detail`, one level softer. */
+.ask-att-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 0 10px;
+  padding-left: 8px;
+  border-left: 2px solid hsl(var(--foreground) / 0.14);
+}
+.ask-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  border: 1px solid hsl(var(--border));
+  border-radius: 6px;
+  padding: 2px 6px 2px 7px;
+  font-size: 11.5px;
+  line-height: 20px;
+}
+.ask-att-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ask-att-x {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  color: hsl(var(--muted-foreground));
+}
+.ask-att-x:hover {
+  color: hsl(var(--foreground));
+}
+.ask-att-add {
+  flex-shrink: 0;
+  border: 1px dashed hsl(var(--foreground) / 0.3);
+  border-radius: 6px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  line-height: 20px;
+  color: hsl(var(--muted-foreground));
+}
+.ask-att-add:hover {
+  border-color: hsl(var(--foreground) / 0.5);
+  color: hsl(var(--foreground));
+}
+.ask-att-add:disabled,
+.ask-att-x:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
 /* Markdown prose — heading scale, list rhythm, LLM bold-as-title.
    Keep sizes in `em` so compact hosts (`text-[12px]` tool rows) stay nested. */
 .md-body {

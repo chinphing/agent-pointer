@@ -386,7 +386,9 @@ pub fn make_openai_messages_with_inject(
                 }
                 Role::Assistant => {
                     // Keep wire `content` (including MEDIA lines) identical for model I/O.
-                    let api_content = crate::media::append_chart_render_api_context(&m.content);
+                    // No host-side notes are appended here: anything added to an assistant
+                    // turn reads back as the model's own words next round and gets reproduced.
+                    let api_content = m.content.clone();
                     let mut obj = serde_json::Map::new();
                     obj.insert("role".into(), "assistant".into());
                     obj.insert("content".into(), serde_json::Value::String(api_content));
@@ -736,9 +738,7 @@ mod make_openai_messages_tests {
     }
 
     #[test]
-    fn assistant_chart_fence_injects_render_note_on_wire_only() {
-        use crate::media::CHART_RENDER_MARKER;
-
+    fn assistant_chart_fence_is_sent_verbatim_without_render_note() {
         let mut a = msg(Role::Assistant);
         a.content = "trend:\n\n```chartjs\n{\"type\":\"bar\",\"data\":{\"labels\":[\"A\"],\"datasets\":[{\"label\":\"Count\",\"data\":[3]}]}}\n```\n".into();
         let out = make_openai_messages(
@@ -751,8 +751,10 @@ mod make_openai_messages_tests {
         );
         let content = out[0]["content"].as_str().expect("text content");
         assert!(content.contains("```chartjs"));
-        assert!(content.contains(CHART_RENDER_MARKER));
-        assert!(content.contains("#4C8DDA"));
+        // A host note appended to an assistant turn reads back as the model's own
+        // words next round and gets reproduced — it must never enter the wire.
+        assert!(!content.contains("pointer-chart-render"));
+        assert!(!content.contains("#4C8DDA"));
         assert!(content.contains("Count"));
     }
 
@@ -790,6 +792,7 @@ mod make_openai_messages_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         let out = make_openai_messages(
@@ -802,6 +805,41 @@ mod make_openai_messages_tests {
         );
         let tc = out[0]["tool_calls"].as_array().expect("tool_calls");
         assert_eq!(tc[0]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn resolved_arguments_stay_out_of_the_wire() {
+        let mut a = msg(Role::Assistant);
+        a.content = String::new();
+        a.tool_calls = Some(vec![ToolCall {
+            id: "call_ask".into(),
+            name: "ask_user".into(),
+            arguments: r#"{"file":"/tmp/pending.json"}"#.into(),
+            status: "pending".into(),
+            result: None,
+            error: None,
+            duration_ms: None,
+            risk_level: None,
+            display_label: Some("询问用户".into()),
+            resolved_arguments: Some(r#"{"questions":[]}"#.into()),
+            display_summary: None,
+        }]);
+        let out = make_openai_messages(
+            &[a],
+            &SystemPromptSections::default(),
+            false,
+            false,
+            false,
+            LEAD,
+        );
+        let tc = &out[0]["tool_calls"][0];
+        assert_eq!(
+            tc["function"]["arguments"],
+            r#"{"file":"/tmp/pending.json"}"#,
+            "the model's own call must reach the wire unchanged"
+        );
+        assert!(tc.get("resolvedArguments").is_none());
+        assert!(tc.get("displayLabel").is_none());
     }
 
     #[test]
@@ -818,6 +856,7 @@ mod make_openai_messages_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         let mut t = msg(Role::Tool);
@@ -855,6 +894,7 @@ mod make_openai_messages_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         let out = make_openai_messages(
@@ -910,6 +950,7 @@ mod make_openai_messages_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         let out = make_openai_messages(
@@ -939,6 +980,7 @@ mod make_openai_messages_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
 
@@ -970,6 +1012,7 @@ mod make_openai_messages_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         let mut orphan = msg(Role::Tool);
@@ -1034,6 +1077,7 @@ mod make_openai_messages_tests {
             duration_ms: None,
             risk_level: None,
             display_label: None,
+            resolved_arguments: None,
             display_summary: None,
         }]);
         let mut tool = msg(Role::Tool);

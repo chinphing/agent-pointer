@@ -346,6 +346,17 @@ impl Environment for LocalEnv {
         &self.data_root
     }
 
+    /// 整机直通（`LocalEnv::new`）用系统临时目录；用户会话（`for_user`）的写范围
+    /// 收在 home / data 两棵树里，宿主临时目录不在路径表内（`write_file` 会越界拒绝），
+    /// 所以落在 `data_root()/tmp`。
+    fn scratch_dir(&self) -> PathBuf {
+        if self.data_root.as_os_str().is_empty() {
+            std::env::temp_dir()
+        } else {
+            self.data_root.join("tmp")
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         self.capabilities
     }

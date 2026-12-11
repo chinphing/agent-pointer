@@ -367,21 +367,80 @@ pub struct MediaModelOverrides {
 /// override) explicitly opts in via `reasoningInMessages: true`. DeepSeek-style
 /// thinking models that require `reasoning_content` round-trip must set it explicitly.
 pub fn effective_reasoning_in_messages(settings: &ModelSettings) -> bool {
-    let provider = settings
+    explain_reasoning_in_messages(settings).value
+}
+
+/// 诊断用：解释 `effective_reasoning_in_messages` 的取值、来源与命中方式。
+///
+/// 只读 `settings`，不改变任何取值逻辑；`effective_reasoning_in_messages` 直接复用
+/// 本函数的结果，保证日志与实际取值永不分叉。
+#[derive(Debug, Clone)]
+pub struct ReasoningInMessagesExplain {
+    /// 最终生效值（与 `effective_reasoning_in_messages` 完全一致）。
+    pub value: bool,
+    /// provider 命中方式：`find`（按 `active_provider_id` 命中）、
+    /// `first-fallback`（回落 `providers.first()`）、`none`（无可用 provider）。
+    pub provider_match: &'static str,
+    /// 实际参与计算的 provider id；`none` 时为 `None`。
+    pub provider_id: Option<String>,
+    /// 取值来源：`model-override`（模型级显式值）、`provider-default`（provider 级显式值）、
+    /// `default-false`（两级都未配置，回落默认关）、`no-provider`（无可用 provider）。
+    pub source: &'static str,
+    /// provider 级原始值（`reasoningInMessages`）。
+    pub provider_level: Option<bool>,
+    /// 当前 `settings.model` 的模型级原始值（`modelConfigs[model].reasoningInMessages`）。
+    pub model_level: Option<bool>,
+}
+
+pub fn explain_reasoning_in_messages(settings: &ModelSettings) -> ReasoningInMessagesExplain {
+    let mut explain = ReasoningInMessagesExplain {
+        value: false,
+        provider_match: "none",
+        provider_id: None,
+        source: "no-provider",
+        provider_level: None,
+        model_level: None,
+    };
+    let provider = match settings
         .providers
         .iter()
         .find(|p| p.id == settings.active_provider_id)
-        .or_else(|| settings.providers.first());
-    let Some(p) = provider else {
-        return false;
+    {
+        Some(p) => {
+            explain.provider_match = "find";
+            p
+        }
+        None => match settings.providers.first() {
+            Some(p) => {
+                explain.provider_match = "first-fallback";
+                p
+            }
+            None => return explain,
+        },
     };
+    explain.provider_id = Some(provider.id.clone());
+    explain.provider_level = provider.reasoning_in_messages;
     let model = settings.model.trim();
-    if let Some(over) = p.model_configs.get(model) {
-        if let Some(v) = over.reasoning_in_messages {
-            return v;
+    explain.model_level = provider
+        .model_configs
+        .get(model)
+        .and_then(|over| over.reasoning_in_messages);
+    if let Some(v) = explain.model_level {
+        explain.value = v;
+        explain.source = "model-override";
+        return explain;
+    }
+    match provider.reasoning_in_messages {
+        Some(v) => {
+            explain.value = v;
+            explain.source = "provider-default";
+        }
+        None => {
+            explain.value = false;
+            explain.source = "default-false";
         }
     }
-    p.reasoning_in_messages.unwrap_or(false)
+    explain
 }
 
 pub const DEFAULT_MODEL_TEMPERATURE: f32 = 0.7;

@@ -18,7 +18,10 @@ export function handleSubMessageStart(ctx: StreamHandlerContext, e: SubMessageSt
   const trace = ensureSubTrace(anchor, e.agentInstanceId.trim() || e.traceId, {
     depth: e.spawnDepth,
     agentInstanceId: e.agentInstanceId,
-    taskId: e.taskId
+    taskId: e.taskId,
+    // Backend-stamped host row. Without it the frame is `unbound` until a later
+    // `agent_step` (or a reload) supplies the link — the banner users saw.
+    parentToolCallId: e.parentToolCallId
   })
   if (trace.session) {
     delete trace.session.thoughts

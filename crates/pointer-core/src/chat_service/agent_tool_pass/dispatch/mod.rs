@@ -79,7 +79,6 @@ pub(super) async fn execute_tool_invocation(
     tool_span_id: Option<&str>,
     state_arc: std::sync::Arc<AppState>,
 ) -> ToolExecResult {
-    let _ = ask_user_deferred;
     // 执行环境：tokio 换线程后 thread-local 绑定不会跟随。按当前用户重放；
     // 线程上残留的是另一个档位时，在这里切换，而不是留给后面的工具各自猜。
     let _env_guard = bind_dispatch_env(state, conversation_id, &provider.settings.workspace_root)?;
@@ -103,6 +102,7 @@ pub(super) async fn execute_tool_invocation(
                 conversation_id,
                 message_id,
                 provider.settings.workspace_root.as_str(),
+                ask_user_deferred,
             )
             .await
         }

@@ -115,6 +115,22 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(data["default"], 350)
         self.assertIsInstance(data["default"], int)
 
+    def test_placeholder_lands_on_free_form_controls(self) -> None:
+        card = (
+            Ask()
+            .text("Q1", "经费项目编号", placeholder="  如：BZ2026001  ")
+            .number("Q2", "每日标准", unit="元/天", placeholder="如 350")
+            .enum("Q3", "经费项目", options=[("甲", "a"), ("乙", "b")], placeholder="如：BZ2026003")
+        )
+        first, second, third = card.args()["questions"]
+        self.assertEqual(first["placeholder"], "如：BZ2026001")
+        self.assertEqual(second["placeholder"], "如 350")
+        self.assertEqual(third["placeholder"], "如：BZ2026003")
+
+    def test_blank_placeholder_is_dropped(self) -> None:
+        data = Ask().text("Q1", "备注", placeholder="   ").args()["questions"][0]
+        self.assertNotIn("placeholder", data)
+
 
 class RejectTest(unittest.TestCase):
     def assert_rejects(self, card: Ask, fragment: str) -> None:
@@ -172,6 +188,13 @@ class RejectTest(unittest.TestCase):
     def test_empty_title(self) -> None:
         self.assert_rejects(Ask().text("Q1", "   "), "title")
 
+    def test_placeholder_on_a_boxless_kind_is_rejected(self) -> None:
+        # Spec files bypass the builders, so the check has to live in validate():
+        # `boolean` has no box and a native date input drops placeholders.
+        for kind in ("boolean", "date"):
+            spec = {"questions": [{"title": "生效日期", "kind": kind, "placeholder": "2026-01-01"}]}
+            self.assert_rejects(from_dict(spec), "placeholder")
+
 
 class OutputTest(unittest.TestCase):
     def test_fence_wraps_the_payload(self) -> None:
@@ -190,6 +213,15 @@ class OutputTest(unittest.TestCase):
         original = sample()
         rebuilt = from_dict(json.loads(original.json()))
         self.assertEqual(rebuilt.args(), original.args())
+
+    def test_round_trip_keeps_placeholder(self) -> None:
+        original = Ask().text("Q1", "经费项目编号", placeholder="如：BZ2026001")
+        rebuilt = from_dict(json.loads(original.json()))
+        self.assertEqual(
+            rebuilt.args()["questions"][0]["placeholder"],
+            "如：BZ2026001",
+            "从 spec 文件重建后不能把输入提示丢掉",
+        )
 
     def test_round_trip_keeps_detail_and_default(self) -> None:
         # Spec files go through `from_dict`; a dropped field would silently

@@ -34,6 +34,9 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 KINDS = ("enum", "string", "number", "boolean", "date")
+#: 有自由输入框的控件：只有这几类会画 placeholder。boolean 没有输入框，
+#: 原生 date 控件会丢掉 placeholder，所以这两处设了也没用。
+PLACEHOLDER_KINDS = ("enum", "string", "number")
 MAX_QUESTIONS = 50
 MIN_OPTIONS = 2
 MAX_OPTIONS = 6
@@ -82,6 +85,9 @@ class Question:
     default: Any = None
     detail: str | None = None
     unit: str | None = None
+    #: 自由输入框的灰色提示：string / number，以及 enum 的「其他」框。
+    #: boolean 没有输入框、date 控件会丢 placeholder，所以那两类不接受。
+    placeholder: str | None = None
     #: Let the user attach files. The card shows a paperclip only when no
     #: option already sets `opens_upload` — one entry per question.
     allow_upload: bool = False
@@ -103,6 +109,9 @@ class Question:
             data["detail"] = detail
         if kind == "number" and self.unit:
             data["unit"] = self.unit
+        placeholder = (self.placeholder or "").strip()
+        if placeholder and kind in PLACEHOLDER_KINDS:
+            data["placeholder"] = placeholder
         if self.allow_upload:
             data["allow_upload"] = True
         return data
@@ -132,6 +141,7 @@ class Ask:
         allow_other: bool | None = None,
         default: Any = None,
         detail: str | None = None,
+        placeholder: str | None = None,
         allow_upload: bool = False,
     ) -> "Ask":
         return self.add(
@@ -144,6 +154,7 @@ class Ask:
                 allow_other=allow_other,
                 default=default,
                 detail=detail,
+                placeholder=placeholder,
                 allow_upload=allow_upload,
             )
         )
@@ -155,9 +166,17 @@ class Ask:
         *,
         default: str | None = None,
         detail: str | None = None,
+        placeholder: str | None = None,
     ) -> "Ask":
         return self.add(
-            Question(id=id, title=title, kind="string", default=default, detail=detail)
+            Question(
+                id=id,
+                title=title,
+                kind="string",
+                default=default,
+                detail=detail,
+                placeholder=placeholder,
+            )
         )
 
     def number(
@@ -168,6 +187,7 @@ class Ask:
         unit: str | None = None,
         default: int | float | str | None = None,
         detail: str | None = None,
+        placeholder: str | None = None,
     ) -> "Ask":
         return self.add(
             Question(
@@ -177,6 +197,7 @@ class Ask:
                 unit=unit,
                 default=default,
                 detail=detail,
+                placeholder=placeholder,
             )
         )
 
@@ -245,6 +266,13 @@ class Ask:
                 self._check_enum_default(path, question)
             elif question.options or question.multi_select:
                 _fail(path, "只有 enum 能带 options / multi_select")
+
+            if (question.placeholder or "").strip() and question.kind not in PLACEHOLDER_KINDS:
+                _fail(
+                    f"{path}.placeholder",
+                    "只有 enum / string / number 有自由输入框；"
+                    "boolean 没有输入框、date 控件会丢 placeholder",
+                )
 
             # 两个入口都开着，卡片上会同时出现回形针和「上传材料」——同一件事
             # 两个按钮，用户不知道该点哪个。留一个。
@@ -400,6 +428,7 @@ def from_dict(spec: Mapping[str, Any]) -> Ask:
                 default=raw.get("default"),
                 detail=raw.get("detail"),
                 unit=raw.get("unit"),
+                placeholder=raw.get("placeholder"),
                 allow_upload=bool(raw.get("allow_upload")),
             )
         )

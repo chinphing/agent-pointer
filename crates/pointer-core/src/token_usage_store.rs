@@ -1373,12 +1373,40 @@ async fn refresh_if_needed_for_flush(
     Ok(true)
 }
 
+/// 进程内「补发串行闸门」：同一时刻只允许一个 [`flush_unsent_reports`] 实例在跑。
+///
+/// 轮首（`chat_service::session_inner`）和轮末（`chat_service::deferred_token_finalize`）
+/// 各有一个后台 `tokio::spawn` 会进同一个函数；两处同时进入会把同一条 pending 记录
+/// POST 两次，而 `source=user` 的用量在平台侧没有幂等，重复上报就是重复记用量。
+static FLUSH_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 尝试拿闸门，**不排队**：拿不到返回 `None`，由调用方直接跳过。
+fn try_acquire_flush_gate() -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    FLUSH_GUARD.try_lock().ok()
+}
+
+/// 测试用：统计「因闸门被占用而跳过」的次数，让跳过路径可被断言（生产构建不编译）。
+#[cfg(test)]
+static FLUSH_BUSY_SKIPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 pub async fn flush_unsent_reports(
     auth: &crate::platform_auth::PlatformAuthManager,
 ) -> Result<usize> {
+    // 开关先判：standalone 默认禁用，这条路要足够便宜，禁用时连闸门都不碰。
     if !usage_report_enabled() {
         return Ok(0);
     }
+    // 串行闸门，**刻意不排队**（不用 `.lock().await`）：正在跑的实例已经把同一批
+    // pending 读走了，后到的排队只是白等一轮网络往返、再读到空队列；而这两次调用
+    // 都是后台 spawn，堆出来的等待毫无收益。直接跳过即可 —— 本次没发出去的记录仍是
+    // `pending`，下一轮首/轮末照常补。
+    let Some(_gate) = try_acquire_flush_gate() else {
+        #[cfg(test)]
+        FLUSH_BUSY_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        log::debug!("token_usage_store: skip flush — another flush is already running");
+        return Ok(0);
+    };
     let pending = {
         let guard = connection()?;
         let conn = guard.lock();
@@ -2011,5 +2039,76 @@ mod tests {
             )
             .expect("promote");
         assert_eq!(n, 1);
+    }
+
+    // ---- 补发串行闸门（`flush_unsent_reports`）----
+
+    /// 用例内临时打开上报开关：`POINTER_USAGE_REPORT_ENABLED` 是进程级 env，
+    /// 同一进程多线程跑用例，用模块锁串行，`Drop` 时恢复原值。
+    static REPORT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ReportEnabledGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<String>,
+    }
+
+    impl ReportEnabledGuard {
+        fn enable() -> Self {
+            let lock = REPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var(ENV_USAGE_REPORT_ENABLED).ok();
+            std::env::set_var(ENV_USAGE_REPORT_ENABLED, "1");
+            Self { _lock: lock, prev }
+        }
+    }
+
+    impl Drop for ReportEnabledGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var(ENV_USAGE_REPORT_ENABLED, v),
+                None => std::env::remove_var(ENV_USAGE_REPORT_ENABLED),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_gate_is_exclusive() {
+        // 闸门空闲时拿得到、被占用时拿不到 —— 这就是「并发调用直接跳过」的依据。
+        let held = FLUSH_GUARD.lock().await;
+        assert!(
+            try_acquire_flush_gate().is_none(),
+            "闸门被占用时不应再拿得到"
+        );
+        drop(held);
+        let free = try_acquire_flush_gate();
+        assert!(free.is_some(), "闸门释放后应可再次获取");
+    }
+
+    #[tokio::test]
+    async fn flush_unsent_reports_skips_when_gate_is_held() {
+        // 取锁顺序：先 env 锁，再 app data 锁（`test_support` 的约定）。
+        let env_guard = ReportEnabledGuard::enable();
+        let _data = crate::test_support::isolate_app_data_dir();
+        // 前置条件：开关必须是开的，否则会退化成「禁用早退 → Ok(0)」的假绿。
+        assert!(usage_report_enabled(), "前置条件：上报开关需处于开启状态");
+
+        let auth = crate::platform_auth::PlatformAuthManager::new();
+        // 模拟「已有一个实例在跑」。
+        let held = FLUSH_GUARD.lock().await;
+        let skips_before = FLUSH_BUSY_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
+        let flushed = flush_unsent_reports(&auth)
+            .await
+            .expect("busy flush must not error");
+        assert_eq!(flushed, 0, "已有实例在跑时应直接跳过，不重复上报");
+        assert!(
+            FLUSH_BUSY_SKIPS.load(std::sync::atomic::Ordering::Relaxed) > skips_before,
+            "本次调用必须走「闸门被占用」的跳过分支，而不是别的早退"
+        );
+        assert!(
+            try_acquire_flush_gate().is_none(),
+            "跳过路径不应把闸门提前放掉"
+        );
+        // 先恢复开关、再放闸门：否则别的用例的后台补发会撞上「开关开着 + 闸门空闲」的窗口。
+        drop(env_guard);
+        drop(held);
     }
 }

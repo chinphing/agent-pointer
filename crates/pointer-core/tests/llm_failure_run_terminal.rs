@@ -108,7 +108,6 @@ fn build_request(conv: &str, text: &str) -> TriggerRequest {
         lane: None,
         messages: vec![ChatMessage::user_text(text)],
         access_host: None,
-        enabled_skill_ids: vec![],
         agent_skill_overrides: std::collections::HashMap::new(),
         lead_agent_id: None,
         performance_mode: None,

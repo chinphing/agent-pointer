@@ -1532,6 +1532,7 @@
     "enabled": "已启用",
     "disabled": "未启用",
     "enabledCount": "已启用 {enabled} / {total}",
+    "missingCount": "其中 {count} 个技能本机没有（未下载或被企业策略隐藏），本回合不会注入",
     "scope": "应用范围",
     "searchPlaceholder": "搜索技能名、说明或标签",
     "searchDirectory": "搜索技能目录",

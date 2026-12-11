@@ -1097,6 +1097,9 @@ pub struct AvailableOrgSkill {
     pub size_bytes: i64,
     /// 该用户当前是否已启用：`true` 但不在注册表里 = 正在下载。
     pub enabled: bool,
+    /// 企业策略 `default_on`：没被员工显式关掉时默认启用。
+    #[serde(default, rename = "defaultEnabled")]
+    pub default_enabled: bool,
 }
 
 /// 目录条目在 UI 侧的启用键：技能用 `name`（注册表 `SkillDef.id` 口径），缺失时退回 slug。
@@ -1126,6 +1129,7 @@ pub fn available_from_catalog(
             let id = available_key(&item);
             let slug = item.slug.trim().to_string();
             let name = item.name.trim();
+            let default_enabled = item.is_default_on();
             AvailableOrgSkill {
                 enabled: enabled.contains(&id) || enabled.contains(slug.as_str()),
                 id,
@@ -1139,6 +1143,7 @@ pub fn available_from_catalog(
                 library: item.library.trim().to_string(),
                 version: item.version.trim().to_string(),
                 size_bytes: item.size_bytes,
+                default_enabled,
             }
         })
         .collect()
@@ -1154,11 +1159,11 @@ pub fn available_org_skills(
 
 /// 用户设置里各 agent 启用技能 id 的并集（`agentSkillOverrides`）。
 ///
-/// 保留键（`_orgOptOut`）记录的是「显式关掉」，不是启用项，必须排除。
+/// 保留键（`_orgOptOut:<agentId>`）记录的是「显式关掉」，不是启用项，必须排除。
 pub fn union_enabled_skill_ids(user: &crate::models::UserSettings) -> HashSet<String> {
     let mut out = HashSet::new();
     for (agent, ids) in &user.agent_skill_overrides {
-        if agent == crate::agents::ORG_OPT_OUT_KEY {
+        if agent.starts_with(crate::agents::ORG_OPT_OUT_PREFIX) {
             continue;
         }
         for id in ids {
@@ -2107,7 +2112,7 @@ mod tests {
         );
         // 保留键记的是「显式关掉」，不能算启用。
         user.agent_skill_overrides.insert(
-            crate::agents::ORG_OPT_OUT_KEY.to_string(),
+            crate::agents::org_opt_out_key("general"),
             vec!["old-skill".to_string()],
         );
 
@@ -2512,7 +2517,7 @@ mod tests {
         // 运行时的启用集合（agentSkillOverrides）也是空的 → 不注入 <available_skills>。
         let ids: Vec<String> = enabled_skill_ids_for_user(uid).into_iter().collect();
         assert!(ids.is_empty());
-        let (prompts, _tools) = registry.progressive_context(env.as_ref(), &ids);
+        let (prompts, _tools, _missing) = registry.progressive_context(env.as_ref(), &ids);
         assert!(prompts.is_empty(), "没有启用项就不注入 <available_skills>");
 
         // 员工勾选后（写进 agentSkillOverrides）才进注册表。
@@ -2526,10 +2531,69 @@ mod tests {
         let mut ids: Vec<String> = enabled_skill_ids_for_user(uid).into_iter().collect();
         ids.sort();
         assert_eq!(ids, vec!["travel".to_string()]);
-        let (prompts, _tools) = registry.progressive_context(env.as_ref(), &ids);
+        let (prompts, _tools, _missing) = registry.progressive_context(env.as_ref(), &ids);
         assert!(
             prompts.iter().any(|block| block.contains("<name>travel</name>")),
             "启用后应注入 <available_skills>"
+        );
+    }
+
+    /// 企业标了 `default_on` 的技能：员工没勾也进注册表，且条目带
+    /// `default_enabled = true`；员工关掉只影响注入，注册表保留（可重新勾选）。
+    #[test]
+    fn default_on_platform_skill_enters_registry_without_explicit_enable() {
+        let _guard = crate::storage::test_app_data_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(temp.path().to_path_buf());
+
+        let uid = "u-org-default-on";
+        let session = crate::env::SessionEnv::open_local(uid, "org-default-on").expect("session");
+        let env = session.environment();
+        let org_dir = env.home_root().join(".pointer").join("skills").join("org");
+        let pkg = org_dir.join("travel");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("SKILL.md"),
+            "---\nname: travel\ndescription: 企业差旅\n---\nbody\n",
+        )
+        .unwrap();
+        let cache = external::org_skills_cache_dir().unwrap();
+        write_catalog_cache(&cache, &catalog_with(vec![remote("travel", "h1")])).unwrap();
+        // 企业策略：travel 默认启用。
+        write_policy(&cache, vec!["travel".to_string()]).unwrap();
+
+        let registry = crate::skills::SkillRegistry::new();
+        let _bound = crate::env::EnvironmentGuard::enter(session);
+
+        registry.reload_meta_for(uid, env.as_ref()).expect("reload");
+        let skill = registry
+            .get("travel")
+            .expect("default_on 技能没勾选也应进注册表");
+        assert!(
+            skill.default_enabled,
+            "注册表条目应带 default_enabled=true（企业 activation=default_on）"
+        );
+
+        // 员工在 general 里关掉 → 只影响注入，注册表仍保留（设置页能重新勾选）。
+        let mut user = crate::models::UserSettings::default();
+        user.agent_skill_overrides.insert(
+            crate::agents::org_opt_out_key("general"),
+            vec!["travel".to_string()],
+        );
+        crate::storage::save_user_settings_for(uid, &user).expect("save settings");
+
+        registry.reload_meta_for(uid, env.as_ref()).expect("reload2");
+        assert!(
+            registry.get("travel").is_some(),
+            "关掉只影响注入；注册表保留才能重新勾选"
+        );
+        let (prompts, _tools, _missing) =
+            registry.progressive_context(env.as_ref(), &["other".to_string()]);
+        assert!(
+            !prompts
+                .iter()
+                .any(|block| block.contains("<name>travel</name>")),
+            "没进启用列表就不该注入 <available_skills>"
         );
     }
 

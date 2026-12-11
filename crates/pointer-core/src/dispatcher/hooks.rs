@@ -615,7 +615,6 @@ mod tests {
             trigger_meta: TriggerMeta::empty(),
             lane: None,
             messages: Vec::<ChatMessage>::new(),
-            enabled_skill_ids: vec![],
             agent_skill_overrides: std::collections::HashMap::new(),
             lead_agent_id: None,
             performance_mode: None,

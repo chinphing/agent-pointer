@@ -193,7 +193,6 @@ pub fn copy_personal_fields(from: &UserSettings, to: &mut UserSettings) {
     to.ui_locale = from.ui_locale.clone();
     to.user_nickname = from.user_nickname.clone();
     to.play_sound_on_finish = from.play_sound_on_finish;
-    to.enabled_skill_ids = from.enabled_skill_ids.clone();
     to.agent_skill_overrides = from.agent_skill_overrides.clone();
     to.global_mcp_servers = from.global_mcp_servers.clone();
 }
@@ -547,7 +546,6 @@ mod tests {
         existing.theme = "dark".into();
         existing.ui_locale = "zh-CN".into();
         existing.user_nickname = Some("阿伟".into());
-        existing.enabled_skill_ids = vec!["pdf".into()];
         existing
             .agent_skill_overrides
             .insert("general".into(), vec!["docx".into()]);
@@ -560,7 +558,6 @@ mod tests {
         assert_eq!(personal.theme, "light");
         assert_eq!(personal.ui_locale, "zh-CN");
         assert_eq!(personal.user_nickname.as_deref(), Some("阿伟"));
-        assert_eq!(personal.enabled_skill_ids, vec!["pdf".to_string()]);
         assert_eq!(
             personal.agent_skill_overrides.get("general"),
             Some(&vec!["docx".to_string()])
@@ -570,19 +567,24 @@ mod tests {
         assert!(!personal.debug_dump_llm_prompts);
     }
 
-    /// 个人层：显式 `"enabledSkillIds": []` 必须清得掉，其它字段不受影响。
+    /// 个人层：显式空值必须清得掉，其它字段不受影响。
     #[test]
-    fn personal_merge_honours_explicit_empty_skills() {
+    fn personal_merge_honours_explicit_empty_skill_overrides() {
         let mut existing = UserSettings::default();
         existing.ui_locale = "zh-CN".into();
-        existing.enabled_skill_ids = vec!["pdf".into()];
+        existing
+            .agent_skill_overrides
+            .insert("general".into(), vec!["pdf".into()]);
 
-        let payload = serde_json::json!({ "enabledSkillIds": [] });
+        let payload = serde_json::json!({ "agentSkillOverrides": { "general": [] } });
         let incoming: UserSettings = serde_json::from_value(payload.clone()).unwrap();
         let keys = payload_keys(&payload);
 
         let personal = merge_personal_slice(&existing, &incoming, &keys);
-        assert!(personal.enabled_skill_ids.is_empty());
+        assert_eq!(
+            personal.agent_skill_overrides.get("general"),
+            Some(&Vec::<String>::new())
+        );
         assert_eq!(personal.ui_locale, "zh-CN");
     }
 

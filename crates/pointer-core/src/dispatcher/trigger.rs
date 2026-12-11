@@ -195,8 +195,6 @@ pub struct TriggerRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<String>,
     pub messages: Vec<ChatMessage>,
-    #[serde(default)]
-    pub enabled_skill_ids: Vec<String>,
     #[serde(default, rename = "agentSkillOverrides")]
     pub agent_skill_overrides: HashMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

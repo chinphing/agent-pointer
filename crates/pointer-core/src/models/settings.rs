@@ -2766,13 +2766,6 @@ pub fn find_dashscope_provider(settings: &ModelSettings) -> Option<&ProviderConf
 
 // ── User / platform config split ─────────────────────────────────────────────
 
-fn default_enabled_skill_ids() -> Vec<String> {
-    crate::skills::DEFAULT_ENABLED_SKILL_IDS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect()
-}
-
 fn default_memory_enabled() -> bool {
     true
 }
@@ -2940,10 +2933,6 @@ pub struct UserSettings {
     pub global_mcp_servers: Vec<crate::plugins::manifest::McpServerDecl>,
     #[serde(default, rename = "userNickname")]
     pub user_nickname: Option<String>,
-    /// Legacy globally enabled skill ids. Not used for runtime resolve; kept for
-    /// migration into `agent_skill_overrides["general"]` on client startup.
-    #[serde(default = "default_enabled_skill_ids", rename = "enabledSkillIds")]
-    pub enabled_skill_ids: Vec<String>,
     /// Per-agent enabled skill ids. Runtime resolve: override ?? agent defaultSkillIds.
     #[serde(default, rename = "agentSkillOverrides")]
     pub agent_skill_overrides: HashMap<String, Vec<String>>,
@@ -3208,7 +3197,6 @@ impl Default for UserSettings {
             ui_locale: default_ui_locale(),
             user_nickname: None,
             global_mcp_servers: Vec::new(),
-            enabled_skill_ids: default_enabled_skill_ids(),
             agent_skill_overrides: HashMap::new(),
             memory_enabled: default_memory_enabled(),
             computer_paste_restore_delay_ms: default_computer_paste_restore_delay_ms(),
@@ -7184,6 +7172,28 @@ mod web_search_tier_default_tests {
         let second = ensure_model_ref_ids(&mut s);
         assert_eq!(second, report);
         assert_eq!(serde_json::to_value(&s).unwrap(), json);
+    }
+}
+
+#[cfg(test)]
+mod legacy_user_settings_tests {
+    use super::*;
+
+    /// 旧 `enabledSkillIds` 字段已从 `UserSettings` 删除：读到就忽略，下一次保存
+    /// 自然不再写回 —— 用户 settings.json 里的残留键由此一次性清掉。
+    #[test]
+    fn legacy_enabled_skill_ids_is_ignored_and_dropped_on_rewrite() {
+        let raw = r#"{"enabledSkillIds":["pdf"],"agentSkillOverrides":{"general":["docx"]}}"#;
+        let parsed: UserSettings = serde_json::from_str(raw).expect("parse legacy settings");
+        assert_eq!(
+            parsed.agent_skill_overrides.get("general"),
+            Some(&vec!["docx".to_string()])
+        );
+        let rewritten = serde_json::to_string(&parsed).expect("serialize");
+        assert!(
+            !rewritten.contains("enabledSkillIds"),
+            "旧字段不应再写回: {rewritten}"
+        );
     }
 }
 

@@ -1159,7 +1159,6 @@ export const useChatStore = defineStore('chat', () => {
             conversationId: conv.id,
             messages: history,
             // Skills resolve on the backend from user_settings.agentSkillOverrides.
-            enabledSkillIds: [],
             leadAgentId: effectiveConversationLeadAgentId(conv),
             performanceMode: effectiveConversationPerformanceMode(conv),
             toolRoundsUsed: 0,

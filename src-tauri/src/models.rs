@@ -169,8 +169,6 @@ pub struct SendChatPayload {
     #[serde(rename = "conversationId")]
     pub conversation_id: String,
     pub messages: Vec<ChatMessage>,
-    #[serde(default, rename = "enabledSkillIds")]
-    pub enabled_skill_ids: Vec<String>,
 }
 
 /// Frontend stream event payload (mirrors src/types/chat.ts StreamEvent)

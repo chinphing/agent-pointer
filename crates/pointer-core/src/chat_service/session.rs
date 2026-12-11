@@ -69,7 +69,6 @@ pub async fn run_chat(
     state: Arc<AppState>,
     conversation_id: String,
     mut history: Vec<ChatMessage>,
-    _enabled_skill_ids: Vec<String>,
     agent_skill_overrides: HashMap<String, Vec<String>>,
     lead_agent_id_override: Option<String>,
     performance_mode_override: Option<String>,
@@ -86,13 +85,10 @@ pub async fn run_chat(
     // `RunDispatcher`，只在 dispatcher 登记会漏掉。guard 随函数返回掉落
     // （正常结束 / early return / panic 都算）。
     let _turn = crate::run_activity::TurnGuard::enter(&conversation_id);
-    // Canonical skill source: user_settings.agentSkillOverrides (request overrides
-    // only when non-empty, e.g. tests). Legacy enabledSkillIds is ignored.
-    let agent_skill_overrides = if agent_skill_overrides.is_empty() {
-        state.default_run_agent_skill_overrides()
-    } else {
-        agent_skill_overrides
-    };
+    // 技能启用解析不在这里做：此刻线程槽和回合快照都还没有身份，读用户设置只会
+    // 落到「无归属默认值」。真正的解析在 `run_chat_turn` 拿到会话行
+    // `session_user_id` 之后（见 session_inner.rs）。这里只透传请求里的原始值，
+    // 交互聊天通常为空，测试可以直接注入。
     // Filled with the lead's resolved skill ids after build_plan (for inherit/import).
     let mut enabled_skill_ids: Vec<String> = Vec::new();
     log::info!(

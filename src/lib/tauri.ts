@@ -27,6 +27,7 @@ import type {
   SkillImportResult,
   ExternalSkillsProbeResult,
   StreamEvent,
+  EffectiveSkillIds,
   ToolDef,
   UserSettings,
   WorktreeInfo
@@ -45,7 +46,6 @@ export const STREAM_EVENT = 'chat://stream'
 export interface SendChatPayload {
   conversationId: string
   messages: ChatMessage[]
-  enabledSkillIds: string[]
   agentSkillOverrides?: Record<string, string[]>
   toolRoundsUsed?: number
   workspaceRoot?: string
@@ -347,6 +347,11 @@ export async function listSkills(): Promise<SkillDef[]> {
 
 export async function reloadSkillMeta(): Promise<SkillDef[]> {
   return await invoke<SkillDef[]>('reload_skill_meta')
+}
+
+/** 某 agent 的最终技能启用列表（后端解析，UI 与运行时同源）。 */
+export async function getEffectiveSkillIds(agentId: string): Promise<EffectiveSkillIds> {
+  return await invoke<EffectiveSkillIds>('get_effective_skill_ids', { agentId })
 }
 
 export async function listAvailableOrgSkills(): Promise<

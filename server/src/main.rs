@@ -976,6 +976,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/skills", get(list_skills).post(import_skill_zip))
         .route("/api/skills/reload-meta", post(reload_skill_meta))
         .route("/api/skills/available", get(list_available_skills))
+        .route("/api/skills/effective", get(get_effective_skill_ids))
         .route("/api/skills/external-probe", get(probe_external_skills))
         .route("/api/skills/import-external", post(import_external_skills))
         .route(
@@ -1443,6 +1444,20 @@ async fn list_available_skills(
         .await
         .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
     Ok(Json(skills))
+}
+
+/// 某 agent 的最终技能启用列表（与运行时 `build_plan` 同源）。
+async fn get_effective_skill_ids(
+    State(state): State<ServerState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<pointer_core::chat_service::EffectiveSkillIds>, ApiError> {
+    require_platform_access(&state)?;
+    let agent_id = params.get("agentId").cloned().unwrap_or_default();
+    let core = state.core.clone();
+    let result = tokio::task::spawn_blocking(move || core.effective_skill_ids_for_ui(&agent_id))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
+    Ok(Json(result))
 }
 
 async fn import_skill_zip(
@@ -3905,7 +3920,6 @@ fn send_chat_trigger_request(
         trigger_meta: TriggerMeta::empty(),
         lane: None,
         messages: payload.messages,
-        enabled_skill_ids: payload.enabled_skill_ids,
         agent_skill_overrides: payload.agent_skill_overrides,
         lead_agent_id: payload.lead_agent_id,
         performance_mode: payload.performance_mode,
@@ -4592,7 +4606,6 @@ async fn webhook_ingress(
         trigger_meta,
         lane: None,
         messages,
-        enabled_skill_ids: Vec::new(),
         // Empty → run_chat loads agentSkillOverrides from user_settings.
         agent_skill_overrides: HashMap::new(),
         lead_agent_id: body.lead_agent_id,

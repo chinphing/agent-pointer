@@ -224,14 +224,16 @@ pub(super) fn init_sub_agent_session(
                     .or_else(|| state.agents().get(DEFAULT_AGENT_ID))
                     .ok_or_else(|| anyhow!("未找到 Agent: {}", source_task.agent_id))?;
                 let def = agent.def().clone();
+                let default_enabled_ids = state.skills().default_enabled_ids();
                 let skill_ids = crate::agents::sub_agent_skill_ids(
                     &def,
                     enabled_skill_ids,
                     agent_skill_overrides,
+                    &default_enabled_ids,
                 );
                 // 技能注入按会话显式查环境（给了 conversation_id，不是线程绑定）。
                 let skill_env = crate::env::session_env::env_for_conversation(conversation_id);
-                let (skill_prompts, session_tools) = state
+                let (skill_prompts, session_tools, _missing_skills) = state
                     .skills()
                     .progressive_context(skill_env.as_deref().unwrap_or(crate::env::process_io().as_ref()), &skill_ids);
                 let allowed_tools = resolve_agent_tools(&def, &session_tools, &state.tools);

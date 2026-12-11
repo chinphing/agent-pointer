@@ -241,7 +241,6 @@ impl IdleJobPush {
             },
             lane: None,
             messages,
-            enabled_skill_ids: Vec::new(),
             agent_skill_overrides: HashMap::new(),
             lead_agent_id: meta.as_ref().map(|m| m.lead_agent_id.clone()),
             performance_mode: meta.as_ref().and_then(|m| m.performance_mode.clone()),

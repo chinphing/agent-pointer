@@ -1476,7 +1476,7 @@ mod tests {
         for skill in &loaded {
             registry.register(skill.clone());
         }
-        let (prompts, _tools) = registry.progressive_context(&env, &ids);
+        let (prompts, _tools, _missing) = registry.progressive_context(&env, &ids);
         let prompt = prompts.first().expect("available skills prompt");
         assert!(
             prompt.contains("<location>~/.pointer/skills/system/demo/SKILL.md</location>"),

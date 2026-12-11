@@ -516,7 +516,6 @@ pub(crate) fn trigger_request_from_payload(payload: SendChatPayload) -> TriggerR
         trigger_meta: TriggerMeta::empty(),
         lane: None,
         messages: payload.messages,
-        enabled_skill_ids: payload.enabled_skill_ids,
         agent_skill_overrides: payload.agent_skill_overrides,
         lead_agent_id: payload.lead_agent_id,
         performance_mode: payload.performance_mode,
@@ -771,6 +770,17 @@ pub fn list_skills(state: State<'_, Arc<AppState>>) -> Result<Vec<SkillDef>, Str
 #[tauri::command]
 pub fn reload_skill_meta(state: State<'_, Arc<AppState>>) -> Result<Vec<SkillDef>, String> {
     state.skills_for_ui(true).map_err(|e| e.to_string())
+}
+
+/// 某 agent 的最终技能启用列��（与运行时 `build_plan` 同源）。
+#[tauri::command]
+pub fn get_effective_skill_ids(
+    state: State<'_, Arc<AppState>>,
+    agent_id: String,
+) -> Result<pointer_core::chat_service::EffectiveSkillIds, String> {
+    state
+        .effective_skill_ids_for_ui(&agent_id)
+        .map_err(|e| e.to_string())
 }
 
 /// 企业目录里「有、但本地还没下载」的平台技能（设置页「可启用」区）。

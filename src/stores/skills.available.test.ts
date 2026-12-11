@@ -7,6 +7,7 @@ import type { AvailableOrgSkill } from '../types/chat'
 const listSkills = vi.hoisted(() => vi.fn())
 const reloadSkillMeta = vi.hoisted(() => vi.fn())
 const listAvailableOrgSkills = vi.hoisted(() => vi.fn())
+const getEffectiveSkillIds = vi.hoisted(() => vi.fn())
 const updateUserSettings = vi.hoisted(() => vi.fn())
 const ensureAgentsCatalog = vi.hoisted(() => vi.fn())
 
@@ -22,7 +23,8 @@ vi.mock('../lib/api', () => ({
   listSkills,
   reloadSkillMeta,
   importSkillZip: vi.fn(),
-  listAvailableOrgSkills
+  listAvailableOrgSkills,
+  getEffectiveSkillIds
 }))
 vi.mock('../composables/useAgentUi', () => ({
   agentsCache: { value: [] },
@@ -54,6 +56,12 @@ describe('skills store 可启用清单', () => {
     listSkills.mockResolvedValue([])
     reloadSkillMeta.mockResolvedValue([])
     listAvailableOrgSkills.mockResolvedValue([orgSkill()])
+    getEffectiveSkillIds.mockImplementation(async (agentId: string) => ({
+      agentId,
+      ids: [],
+      missing: [],
+      defaultEnabled: []
+    }))
     updateUserSettings.mockImplementation(async (patch: Record<string, unknown>) => {
       const settings = useSettingsStore()
       return {
@@ -69,6 +77,25 @@ describe('skills store 可启用清单', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('enabledIdsForAgent 读后端解析结果，不再本地合并企业默认技能', async () => {
+    const store = useSkillsStore()
+    const settings = useSettingsStore()
+    // 本地 override 有三个，后端只解析出一个：UI 必须显示后端结果。
+    settings.userSettings.agentSkillOverrides = { general: ['a', 'b', 'c'] }
+    getEffectiveSkillIds.mockResolvedValue({
+      agentId: 'general',
+      ids: ['pdf'],
+      missing: ['ghost'],
+      defaultEnabled: ['travel']
+    })
+
+    await store.loadEffectiveIds('general')
+
+    expect(store.enabledIdsForAgent('general')).toEqual(['pdf'])
+    expect(store.missingIdsForAgent('general')).toEqual(['ghost'])
+    expect(store.defaultEnabledIds('general')).toEqual(['travel'])
   })
 
   it('勾选未下载的企业技能会写进 agentSkillOverrides', async () => {
@@ -110,5 +137,53 @@ describe('skills store 可启用清单', () => {
     }
     expect(saved.agentSkillOverrides.general ?? []).not.toContain('travel')
     expect(store.isDownloading('travel')).toBe(false)
+  })
+
+  it('关掉企业默认技能只写该 agent 的 opt-out 键', async () => {
+    const store = useSkillsStore()
+    const settings = useSettingsStore()
+    settings.userSettings.agentSkillOverrides = { general: ['pdf', 'travel'] }
+    getEffectiveSkillIds.mockResolvedValue({
+      agentId: 'general',
+      ids: ['pdf', 'travel'],
+      missing: [],
+      defaultEnabled: ['travel']
+    })
+    await store.loadEffectiveIds('general')
+
+    await store.setAgentEnabledIds('general', ['pdf'])
+
+    const calls = updateUserSettings.mock.calls;
+    const saved = calls[calls.length - 1][0] as {
+      agentSkillOverrides: Record<string, string[]>
+    }
+    expect(saved.agentSkillOverrides['_orgOptOut:general']).toEqual(['travel'])
+    // 旧版全局保留键不再写入。
+    expect(saved.agentSkillOverrides._orgOptOut).toBeUndefined()
+  })
+
+  it('opt-out 为空时不落盘，并清掉旧的全局键', async () => {
+    const store = useSkillsStore()
+    const settings = useSettingsStore()
+    settings.userSettings.agentSkillOverrides = {
+      general: ['pdf', 'travel'],
+      _orgOptOut: ['travel']
+    }
+    getEffectiveSkillIds.mockResolvedValue({
+      agentId: 'general',
+      ids: ['pdf', 'travel'],
+      missing: [],
+      defaultEnabled: ['travel']
+    })
+    await store.loadEffectiveIds('general')
+
+    await store.setAgentEnabledIds('general', ['pdf', 'travel'])
+
+    const calls = updateUserSettings.mock.calls;
+    const saved = calls[calls.length - 1][0] as {
+      agentSkillOverrides: Record<string, string[]>
+    }
+    expect(saved.agentSkillOverrides['_orgOptOut:general']).toBeUndefined()
+    expect(saved.agentSkillOverrides._orgOptOut).toBeUndefined()
   })
 })

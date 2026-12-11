@@ -22,6 +22,20 @@ use crate::web_request_auth::WebSessionAuth;
 
 const TERMINAL_SCOPE_SEP: &str = "\u{1f}ptr_tool_scope\u{1f}";
 
+/// 某个 agent 的最终技能启用结果（UI 与运行时同源）。
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveSkillIds {
+    /// 实际解析的 agent id（请求的 agent 不存在时回落到默认 agent）。
+    pub agent_id: String,
+    /// 最终启用列表，已排序去重。
+    pub ids: Vec<String>,
+    /// 启用列表里注册表没有的 id：包没下载或被企业策略隐藏。
+    pub missing: Vec<String>,
+    /// 注册表里企业 `activation = default_on` 的技能 id。
+    pub default_enabled: Vec<String>,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ToolExecutionScope {
     pub conversation_id: String,
@@ -892,6 +906,51 @@ impl AppState {
             Some(uid) => self.agents_for(&uid),
             None => self.agents_for(""),
         }
+    }
+
+    /// 设置页 / UI 需要的「这个 agent 最终会用哪些技能」。
+    ///
+    /// 与 [`crate::agents::AgentOrchestrator::build_plan`] 共用
+    /// [`crate::agents::resolve_skill_ids`]：同一份 `agentSkillOverrides` +
+    /// `defaultSkillIds` + 企业 `default_on`，不允许 UI 与运行时各算一套。
+    pub fn effective_skill_ids_for(
+        &self,
+        session_user_id: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<EffectiveSkillIds> {
+        let settings = self.load_user_settings_for(Some(session_user_id));
+        let agents = self.agents_for(session_user_id);
+        let agent = agents
+            .get(agent_id)
+            .or_else(|| agents.get(crate::agents::DEFAULT_AGENT_ID))
+            .ok_or_else(|| anyhow::anyhow!("未找到 Agent: {agent_id}"))?;
+        let skills = self.skills_for(session_user_id);
+        let default_enabled = skills.default_enabled_ids();
+        let ids = crate::agents::resolve_skill_ids(
+            &agent.def(),
+            &[],
+            &settings.agent_skill_overrides,
+            &default_enabled,
+        );
+        let missing = ids
+            .iter()
+            .filter(|id| skills.get(id).is_none())
+            .cloned()
+            .collect();
+        Ok(EffectiveSkillIds {
+            agent_id: agent.def().id.clone(),
+            ids,
+            missing,
+            default_enabled,
+        })
+    }
+
+    /// 设置页入口：按当前绑定用户重扫注册表后解析，保证与列表同源。
+    pub fn effective_skill_ids_for_ui(&self, agent_id: &str) -> anyhow::Result<EffectiveSkillIds> {
+        let (env, _user_env) = self.settings_user_env()?;
+        self.scan_skills_for_ui(env.as_ref())?;
+        let uid = self.runtime_settings_user_id().unwrap_or_default();
+        self.effective_skill_ids_for(&uid, agent_id)
     }
 
     /// 按 PluginRegistry 当前状态装配已启用插件（幂等）：对每个 `Enabled` 插件
@@ -1782,12 +1841,6 @@ impl AppState {
     /// Resolved UI locale from `UserSettings.ui_locale` (same rules as frontend `resolveUiLocale`).
     pub fn ui_locale(&self) -> crate::i18n::UiLocale {
         crate::i18n::resolve_ui_locale(&self.load_user_settings().ui_locale)
-    }
-
-    /// Deprecated legacy field accessor. Skill resolve no longer uses
-    /// `enabledSkillIds`; prefer [`Self::default_run_agent_skill_overrides`].
-    pub fn default_run_enabled_skill_ids(&self) -> Vec<String> {
-        Vec::new()
     }
 
     /// Per-agent skill overrides for automated runs (IM, cron, webhook) and UI
@@ -3776,9 +3829,9 @@ mod active_main_task_board_tests {
 
     /// 用户层（个人字段）同样按 payload 的**键存在性**合并。
     ///
-    /// 现场故障：`PUT {"theme":"light"}` 让 `uiLocale` / `enabledSkillIds` /
-    /// `agentSkillOverrides` / `globalMcpServers` 全部回落到默认值（技能被重置、
-    /// 语言偏好被清）。现在只替换 payload 出现的键，显式 `[]` 仍然能清空。
+    /// 现场故障：`PUT {"theme":"light"}` 让 `uiLocale` / `agentSkillOverrides` /
+    /// `globalMcpServers` 全部回落到默认值（技能被重置、语言偏好被清）。现在只替换
+    /// payload 出现的键，显式 `[]` 仍然能清空。
     #[test]
     fn partial_settings_payload_keeps_personal_fields() {
         let _guard = isolate_app_data_dir();
@@ -3795,7 +3848,6 @@ mod active_main_task_board_tests {
         seed.ui_locale = "zh-CN".into();
         seed.user_nickname = Some("阿伟".into());
         seed.play_sound_on_finish = true;
-        seed.enabled_skill_ids = vec!["pdf".into()];
         seed.agent_skill_overrides
             .insert("general".into(), vec!["docx".into()]);
         seed.global_mcp_servers = vec![crate::plugins::manifest::McpServerDecl {
@@ -3825,33 +3877,23 @@ mod active_main_task_board_tests {
         assert_eq!(after.user_nickname.as_deref(), Some("阿伟"));
         assert!(after.play_sound_on_finish);
         assert_eq!(
-            after.enabled_skill_ids,
-            vec!["pdf".to_string()],
-            "未提供 enabledSkillIds 不得重置成默认技能列表"
-        );
-        assert_eq!(
             after.agent_skill_overrides.get("general"),
             Some(&vec!["docx".to_string()])
         );
         assert_eq!(after.global_mcp_servers.len(), 1);
         assert_eq!(after.global_mcp_servers[0].name, "local-db");
 
-        // 2. 显式 `"enabledSkillIds": []` 是主动清空 —— 只清这一个字段。
+        // 2. 显式 `"agentSkillOverrides": {}` 是主动清空 —— 只清这一个字段。
         state
-            .update_user_settings_from_json(&serde_json::json!({ "enabledSkillIds": [] }))
-            .expect("clear enabled skills");
+            .update_user_settings_from_json(&serde_json::json!({ "agentSkillOverrides": {} }))
+            .expect("clear agent skill overrides");
         let cleared = state.load_user_settings_for(Some(uid));
         assert!(
-            cleared.enabled_skill_ids.is_empty(),
-            "显式空数组必须能清空"
+            cleared.agent_skill_overrides.is_empty(),
+            "显式空对象必须能清空"
         );
         assert_eq!(cleared.theme, "light");
         assert_eq!(cleared.ui_locale, "zh-CN");
-        assert_eq!(
-            cleared.agent_skill_overrides.get("general"),
-            Some(&vec!["docx".to_string()]),
-            "未提供的 agentSkillOverrides 仍保留"
-        );
         assert_eq!(cleared.global_mcp_servers.len(), 1);
 
         // 3. 完整个人字段 payload：正常替换。
@@ -3861,7 +3903,6 @@ mod active_main_task_board_tests {
                 "uiLocale": "en",
                 "userNickname": "Bob",
                 "playSoundOnFinish": false,
-                "enabledSkillIds": ["xlsx"],
                 "agentSkillOverrides": { "general": ["pdf"] },
                 "globalMcpServers": []
             }))
@@ -3871,7 +3912,6 @@ mod active_main_task_board_tests {
         assert_eq!(replaced.ui_locale, "en");
         assert_eq!(replaced.user_nickname.as_deref(), Some("Bob"));
         assert!(!replaced.play_sound_on_finish);
-        assert_eq!(replaced.enabled_skill_ids, vec!["xlsx".to_string()]);
         assert_eq!(
             replaced.agent_skill_overrides.get("general"),
             Some(&vec!["pdf".to_string()])
@@ -5059,6 +5099,46 @@ mod skills_ui_bind_tests {
         assert!(
             listed.iter().any(|s| s.id == "ui-bind-demo"),
             "expected ui-bind-demo in {listed:?}"
+        );
+    }
+
+    /// IPC 与 build_plan 必须同源：UI 显示的启用列表 = 运行时实际注入的列表。
+    #[test]
+    fn effective_skill_ids_match_build_plan() {
+        let _guard = isolate_app_data_dir();
+        let uid = "effective-skills-user";
+        let state = desktop_state(uid);
+        let mut user = crate::models::UserSettings::default();
+        user.agent_skill_overrides.insert(
+            "general".to_string(),
+            vec!["pdf".to_string(), "docx".to_string()],
+        );
+        crate::storage::save_user_settings_for(uid, &user).expect("save settings");
+
+        let effective = state
+            .effective_skill_ids_for(uid, "general")
+            .expect("effective skill ids");
+        assert_eq!(effective.agent_id, "general");
+        assert_eq!(effective.ids, vec!["docx".to_string(), "pdf".to_string()]);
+
+        let agents = state.agents_for(uid);
+        let skills = state.skills_for(uid);
+        let tools = crate::tools::ToolRegistry::new();
+        let store = std::sync::Arc::new(crate::task_board::TaskBoardStore::new());
+        crate::tools::builtin::register_all(&tools, store);
+        let plan = crate::agents::AgentOrchestrator::build_plan(
+            &agents,
+            &skills,
+            crate::env::process_io().as_ref(),
+            &tools,
+            &[],
+            &user.agent_skill_overrides,
+            Some("general"),
+            crate::models::ComputerDelegation::Confirm,
+        );
+        assert_eq!(
+            effective.ids, plan.resolved_skill_ids,
+            "IPC 与 build_plan 必须给出同一份启用列表"
         );
     }
 

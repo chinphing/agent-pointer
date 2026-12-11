@@ -666,16 +666,21 @@ export interface AgentModelRef {
 /** How eagerly leads may delegate to the `computer` (desktop) agent. */
 export type ComputerDelegation = 'off' | 'confirm' | 'auto'
 
+/** 某 agent 的最终技能启用结果（与运行时 `build_plan` 同源，由后端解析）。 */
+export interface EffectiveSkillIds {
+  agentId: string
+  ids: string[]
+  /** 启用列表里注册表没有的 id：包没下载或被企业策略隐藏。 */
+  missing: string[]
+  /** 注册表里企业 `activation = default_on` 的技能 id。 */
+  defaultEnabled: string[]
+}
+
 export interface UserSettings {
   theme?: ThemePreference
   /** UI language preference; default `system`. */
   uiLocale?: UiLocalePreference
   userNickname?: string
-  /**
-   * Legacy globally enabled skill ids. Not used at runtime; migrated into
-   * `agentSkillOverrides.general` on startup when that override is absent.
-   */
-  enabledSkillIds?: string[]
   /** Per-agent enabled skill ids — sole runtime enablement source. */
   agentSkillOverrides?: Record<string, string[]>
   /** Shrink app window to dock bar while computer agent is executing (default false). */

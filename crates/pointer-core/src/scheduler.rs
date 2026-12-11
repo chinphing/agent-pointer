@@ -225,7 +225,6 @@ impl Scheduler {
             trigger_meta,
             lane: None,
             messages,
-            enabled_skill_ids: Vec::new(),
             // Empty → run_chat loads agentSkillOverrides from user_settings.
             agent_skill_overrides: std::collections::HashMap::new(),
             lead_agent_id: job.lead_agent_id.clone(),

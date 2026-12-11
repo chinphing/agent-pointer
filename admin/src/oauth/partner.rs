@@ -117,6 +117,10 @@ pub struct UsageReport {
     /// 拿它当扣费幂等键：响应丢失后的重发不会扣两次钱。
     #[serde(default, alias = "requestId")]
     pub request_id: Option<String>,
+    /// 客户端 metadata 里的来源：`platform` = 平台代理模型，`user` = 用户自己的 provider。
+    /// 自定义模型平台没有费率，服务端只记用量、不扣费。
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 impl UsageReport {
@@ -197,6 +201,38 @@ async fn parse_usage_request(
     Ok((report, archive))
 }
 
+/// 「记量不计费」的上报响应：自定义 key、模型未配费率都走这里。
+///
+/// 客户端只看 `billed` 与 `token_quota_exhausted`（决定是否进重试队列、是否提示额度），
+/// `balance_yuan` 缺了也能容忍，这里仍然给全。
+async fn unbilled_usage_response(
+    state: &Shared,
+    user_id: &str,
+    reason: &str,
+    warning: Option<String>,
+) -> ApiResult<Value> {
+    let balance = billing::ensure_wallet(&state.store, &state.config.tenant_id, user_id).await?;
+    let q = usage::quota_state(
+        &state.store,
+        &state.config.tenant_id,
+        user_id,
+        &month_prefix(now_ts()),
+    )
+    .await?;
+    let mut out = json!({
+        "id": user_id,
+        "received": true,
+        "billed": false,
+        "reason": reason,
+        "balance_yuan": billing::yuan_string(balance),
+        "token_quota_exhausted": balance <= 0 || q.blocks(),
+    });
+    if let Some(warning) = warning {
+        out["warning"] = json!(warning);
+    }
+    Ok(out)
+}
+
 pub async fn token_usage(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -242,6 +278,26 @@ pub async fn token_usage(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    // 自定义 provider（`source = "user"`）用的是用户自己的 key：平台没有费率，
+    // 也不该扣平台余额。只记用量、回 200，客户端据此出队，不再重试。
+    if body.source.as_deref().map(str::trim) == Some("user") {
+        usage::record(
+            &state.store,
+            &state.config.tenant_id,
+            &user.id,
+            body.model.trim(),
+            &day,
+            body.prompt_tokens,
+            body.completion_tokens,
+            body.thinking_tokens,
+            body.cached_tokens,
+        )
+        .await?;
+        return Ok(Json(
+            unbilled_usage_response(&state, &user.id, "self_provided_key", None).await?,
+        ));
+    }
+
     // 先扣费：幂等键命中时这里会告诉我们「这条上报已经处理过」。
     let charged = billing::charge_with_ref(
         &state.store,
@@ -255,20 +311,12 @@ pub async fn token_usage(
         },
         request_id,
     )
-    .await
-    .map_err(|e| {
-        // 缺单价是配置问题，不是服务端故障：用 400 明确告诉调用方去补价。
-        let msg = e.to_string();
-        if msg.contains("model_price_missing") {
-            ApiError::BadRequest(msg)
-        } else {
-            ApiError::internal(e)
-        }
-    });
+    .await;
 
     let charged = match charged {
         Ok(out) => out,
         Err(err) => {
+            let msg = err.to_string();
             // 扣不了费（比如没配单价）也要把用量记下来，否则管理端看不到
             // 这个模型到底被调了多少——用量和钱是两件事。
             usage::record(
@@ -283,7 +331,20 @@ pub async fn token_usage(
                 body.cached_tokens,
             )
             .await?;
-            return Err(err);
+            if msg.contains("model_price_missing") {
+                // 漏配费率是管理端的问题，不是客户端上报有问题：记量不计费、回 200。
+                // 以前回 400 会让客户端把它当可重试失败，每轮首帧都重发一次。
+                log::warn!(
+                    "用量上报未计费（模型未配费率） user={} model={}: {msg}",
+                    user.id,
+                    body.model.trim()
+                );
+                return Ok(Json(
+                    unbilled_usage_response(&state, &user.id, "model_price_missing", Some(msg))
+                        .await?,
+                ));
+            }
+            return Err(ApiError::internal(err));
         }
     };
 
@@ -936,6 +997,7 @@ mod tests {
                 total_tokens: None,
                 day: Some("2026-11-07".into()),
                 request_id: None,
+                source: Some("platform".into()),
             }),
         )
         .await
@@ -994,6 +1056,7 @@ mod tests {
             total_tokens: None,
             day: Some("2026-11-12".into()),
             request_id: Some("req-multipart-1".into()),
+            source: Some("platform".into()),
         };
 
         let _ = token_usage(
@@ -1079,6 +1142,7 @@ mod tests {
             total_tokens: None,
             day: Some("2026-11-07".into()),
             request_id: Some("req-dup-1".into()),
+            source: Some("platform".into()),
         };
 
         for _ in 0..2 {
@@ -1133,5 +1197,131 @@ mod tests {
         let legacy: UsageReport =
             serde_json::from_str(r#"{"model":"qwen3.8-flash"}"#).expect("legacy payload");
         assert_eq!(legacy.model, "qwen3.8-flash");
+    }
+
+    /// 没配费率的模型：记量不计费，回 200（以前回 400，客户端会一直重试）。
+    #[tokio::test]
+    async fn usage_report_without_price_is_accepted_but_not_billed() {
+        let (state, uid) = state_with_user().await;
+        let access = sessions::create(&state.store, &uid, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("access");
+        let before = crate::billing::ensure_wallet(&state.store, DEFAULT_TENANT, &uid)
+            .await
+            .expect("wallet");
+
+        let report = UsageReport {
+            model: "brand-new-model".into(),
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            thinking_tokens: 0,
+            cached_tokens: 0,
+            total_tokens: None,
+            day: Some("2026-11-07".into()),
+            request_id: Some("req-noprice-1".into()),
+            source: Some("platform".into()),
+        };
+
+        let body = token_usage(
+            State(state.clone()),
+            bearer(&access),
+            json_report_request(&report),
+        )
+        .await
+        .expect("未配费率不能拒收");
+
+        assert_eq!(body.0["received"], true);
+        assert_eq!(body.0["billed"], false);
+        assert_eq!(body.0["reason"], "model_price_missing");
+        assert!(body.0["warning"].as_str().is_some(), "要带上原因说明");
+
+        // 用量照记
+        let rows = usage::list(
+            &state.store,
+            DEFAULT_TENANT,
+            "2026-11-01",
+            "2026-11-30",
+            Some(&uid),
+        )
+        .await
+        .expect("list");
+        let total: i64 = rows.iter().map(|r| r.total()).sum();
+        assert_eq!(total, 15, "记量不计费也要把 token 记下来");
+
+        // 余额不动、没有扣费流水
+        let (_, calls) = crate::billing::spend_in_range(&state.store, &uid, 0, i64::MAX)
+            .await
+            .expect("spend");
+        assert_eq!(calls, 0);
+        let after = crate::billing::ensure_wallet(&state.store, DEFAULT_TENANT, &uid)
+            .await
+            .expect("wallet");
+        assert_eq!(after, before, "未配费率不得扣钱");
+    }
+
+    /// `source = user`（用户自己的 key）：即使配了价也不扣平台余额，只记用量。
+    #[tokio::test]
+    async fn self_provided_key_report_is_not_billed() {
+        let (state, uid) = state_with_user().await;
+        // 故意配一个价：证明跳过扣费靠的是 source，不是「缺费率」。
+        crate::billing::set_price(
+            &state.store,
+            DEFAULT_TENANT,
+            "qwen",
+            crate::billing::Ratio::from_ratio(1.0),
+        )
+        .await
+        .expect("price");
+        let access = sessions::create(&state.store, &uid, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("access");
+        let before = crate::billing::ensure_wallet(&state.store, DEFAULT_TENANT, &uid)
+            .await
+            .expect("wallet");
+
+        let report = UsageReport {
+            model: "qwen".into(),
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            thinking_tokens: 0,
+            cached_tokens: 0,
+            total_tokens: None,
+            day: Some("2026-11-07".into()),
+            request_id: Some("req-user-1".into()),
+            source: Some("user".into()),
+        };
+
+        let body = token_usage(
+            State(state.clone()),
+            bearer(&access),
+            json_report_request(&report),
+        )
+        .await
+        .expect("自定义 key 上报必须收下");
+
+        assert_eq!(body.0["received"], true);
+        assert_eq!(body.0["billed"], false);
+        assert_eq!(body.0["reason"], "self_provided_key");
+
+        let (_, calls) = crate::billing::spend_in_range(&state.store, &uid, 0, i64::MAX)
+            .await
+            .expect("spend");
+        assert_eq!(calls, 0, "自定义 key 不得产生扣费流水");
+        let after = crate::billing::ensure_wallet(&state.store, DEFAULT_TENANT, &uid)
+            .await
+            .expect("wallet");
+        assert_eq!(after, before, "余额不能动");
+
+        let rows = usage::list(
+            &state.store,
+            DEFAULT_TENANT,
+            "2026-11-01",
+            "2026-11-30",
+            Some(&uid),
+        )
+        .await
+        .expect("list");
+        let total: i64 = rows.iter().map(|r| r.total()).sum();
+        assert_eq!(total, 15, "用量照记");
     }
 }

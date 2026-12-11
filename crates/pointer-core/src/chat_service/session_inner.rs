@@ -174,11 +174,14 @@ async fn run_chat_turn(
     // Leftover pending from a previous turn whose end-of-run flush skipped
     // (expired access token, or refresh failed). Session is fresh now — do not
     // wait until this turn ends.
-    if let Err(e) =
-        crate::token_usage_store::flush_unsent_reports(&state.active_platform_auth()).await
-    {
-        log::warn!("token_usage_store: flush before chat failed: {e}");
-    }
+    // 补发历史积压放到后台：首轮首帧必须先发出去，不能被积压上报堵住。
+    // 失败只记日志，下轮开头（或本轮结束）还会再补。
+    let flush_auth = state.active_platform_auth();
+    tokio::spawn(async move {
+        if let Err(e) = crate::token_usage_store::flush_unsent_reports(&flush_auth).await {
+            log::warn!("token_usage_store: background flush before chat failed: {e}");
+        }
+    });
     let platform_logged_in = state.active_platform_auth().session_view().logged_in;
     let is_automation = req
         .trigger_source

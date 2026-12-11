@@ -875,10 +875,10 @@ describe('ask_user intro collapse', () => {
     expect(host.querySelector('.ask-intro-clamped')).toBeTruthy()
     const head = host.querySelector('.ask-intro-head') as HTMLElement
     const tail = host.querySelector('.ask-intro-tail') as HTMLElement
-    // 头 3 块：第 1–3 段。
+    // 头 5 块：第 1–5 段。
     expect(head.textContent).toContain('第 1 段')
-    expect(head.textContent).toContain('第 3 段')
-    expect(head.textContent).not.toContain('第 5 段')
+    expect(head.textContent).toContain('第 5 段')
+    expect(head.textContent).not.toContain('第 6 段')
     // 尾 5 块：第 16–20 段。
     expect(tail.textContent).toContain('第 16 段')
     expect(tail.textContent).toContain('第 20 段')
@@ -892,13 +892,13 @@ describe('ask_user intro collapse', () => {
   it('collapses an intro made only of tables', async () => {
     const table = (n: number) =>
       `| 列一 | 列二 |\n| --- | --- |\n| 第 ${n} 张 | 值 |\n| 第 ${n} 张 | 值 |\n| 第 ${n} 张 | 值 |`
-    const host = mount(withIntro([1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(table).join('\n\n')))
+    const host = mount(withIntro([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(table).join('\n\n')))
     await flush()
 
     expect(host.querySelector('.ask-intro-toggle')).toBeTruthy()
     expect(host.querySelector('.ask-intro-clamped')).toBeTruthy()
     expect(host.querySelector('.ask-intro-head')?.textContent).toContain('第 1 张')
-    expect(host.querySelector('.ask-intro-tail')?.textContent).toContain('第 10 张')
+    expect(host.querySelector('.ask-intro-tail')?.textContent).toContain('第 12 张')
   })
 
   /** 标题 + 列表 + 引用 + 代码块混排，块数过 8 就折。 */
@@ -913,7 +913,9 @@ describe('ask_user intro collapse', () => {
       '这一段说明混排。',
       '- 圆点一\n- 圆点二\n- 圆点三',
       '> 引用块。',
-      '```text\n第一行缩进内容\n第二行缩进内容\n```'
+      '```text\n第一行缩进内容\n第二行缩进内容\n```',
+      '## 四、补充',
+      '补充说明。'
     ].join('\n\n')
     const host = mount(withIntro(intro))
     await flush()

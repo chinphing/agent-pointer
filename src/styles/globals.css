@@ -757,10 +757,10 @@
 /* 底部留一段空白给按钮：按钮绝对定位坐在那里，既不用额外占文档流高度，
    也不会压住下段第一行。 */
 .ask-intro-head {
-  /* 固定三行正文（3 × 33px）+ 按钮留白，不按块类型变。
-     用 height 而不是 max-height：三段短文字只有 99px，max-height 会跟着缩，
-     和表格那种撑满 125px 的头部差出 27px，两个卡片的按钮就不在同一水平线上。 */
-  height: 125px;
+  /* 固定五行正文（5 × 24px 行高）+ 按钮留白，不按块类型变。
+     用 height 而不是 max-height：短文字内容不足时 max-height 会跟着缩，
+     和表格那种撑满的头部差出一截，两个卡片的按钮就不在同一水平线上。 */
+  height: 146px;
   padding-bottom: 26px;
   overflow: hidden;
 }
@@ -778,8 +778,8 @@
    每行内部的过渡由浏览器抗锯齿完成，不会出现「一行上半淡下半黑」的台阶，
    也不用管卡片在浅色 / 深色主题下是什么底色。 */
 .ask-intro-head {
-  -webkit-mask-image: linear-gradient(to bottom, #000 33px, transparent 99px);
-  mask-image: linear-gradient(to bottom, #000 33px, transparent 99px);
+  -webkit-mask-image: linear-gradient(to bottom, #000 40px, transparent 120px);
+  mask-image: linear-gradient(to bottom, #000 40px, transparent 120px);
 }
 /* 渐显挂在尾部**整段**的顶部，而不是第一块：内容超高时靠底对齐会把前面几块裁掉，
    那时 `:first-child` 已经不在可视区，渐显就落空了。按固定高度取 15%（约 51px），
@@ -821,7 +821,7 @@
 .ask-intro-toggle {
   position: absolute;
   /* 坐在上段给按钮留出的那段空白里，不压住下段第一行。 */
-  top: 94px;
+  top: 115px;
   left: 50%;
   transform: translateX(-50%);
   /* 压住 `::before` 那层渐变（z-index: 1）。 */

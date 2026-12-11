@@ -177,8 +177,8 @@ const markdownHtml = (text?: string) => (text ? parseMarkdown(text) : '')
 const introHtml = computed(() => markdownHtml(args.value?.intro))
 const outroHtml = computed(() => markdownHtml(args.value?.outro))
 
-/** 折叠态固定显示：头部 3 块、尾部 5 块，中间不渲染。块高不参与判断。 */
-const INTRO_HEAD_BLOCKS = 3
+/** 折叠态固定显示：头部 5 块、尾部 5 块，中间不渲染。块高不参与判断。 */
+const INTRO_HEAD_BLOCKS = 5
 const INTRO_TAIL_BLOCKS = 5
 
 /**

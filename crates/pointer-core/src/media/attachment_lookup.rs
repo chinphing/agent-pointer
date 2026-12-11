@@ -57,11 +57,10 @@ fn storage_basename_matches_id_prefix(att: &MediaAttachment, needle: &str) -> bo
         .is_some_and(|rest| rest.eq_ignore_ascii_case(needle))
 }
 
-/// 按 `attachmentId` 找附件。
+/// 按 `attachmentId` 找附件：直接扫本会话的附件目录，文件名的短 id 前缀就是索引。
 ///
-/// 先查消息里的附件记录（那里有 `derivedText` 等完整元数据）；查不到就按短 id
-/// 扫会话附件目录——ask 卡片上传的文件没有 `attachments` 条目，只有磁盘上的
-/// `<id>_<原名>`，文件名前缀就是索引。
+/// 消息里的 `attachments` 数组不再参与——它只覆盖「作为用户消息发出去的附件」，
+/// ask 卡片上传的文件根本不在里面。目录里两样都有，一条路就够。
 pub fn find_attachment_by_id(
     conversation_id: &str,
     attachment_id: &str,
@@ -69,9 +68,6 @@ pub fn find_attachment_by_id(
     let id = attachment_id.trim();
     if id.is_empty() {
         return Ok(None);
-    }
-    if let Some(att) = find_attachment(conversation_id, id, "", |att| att.id == id)? {
-        return Ok(Some(att));
     }
     crate::media::store::find_stored_attachment_in_conversation(conversation_id, id)
 }

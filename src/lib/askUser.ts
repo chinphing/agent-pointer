@@ -323,6 +323,24 @@ export function parseAskUserSummary(raw?: string): AskUserArgs | null {
 }
 
 /**
+ * Whether this question can take files at all — either an option that *is* an
+ * upload action, or the paperclip for everything else.
+ *
+ * One definition on purpose: the card decides three things from it (whether to
+ * draw the paperclip, whether to keep a submit button on a lone question, and
+ * whether a picked option answers by itself). Missing one of them is what left
+ * an uploaded file with no way to submit it.
+ */
+export function askUserAcceptsFiles(question: AskUserQuestion): boolean {
+  return question.allowUpload === true || askUserHasUploadOption(question)
+}
+
+/** Whether one of the options opens the picker by itself. */
+export function askUserHasUploadOption(question: AskUserQuestion): boolean {
+  return question.options.some(option => option.opensUpload === true)
+}
+
+/**
  * Whether the option card can actually draw this call.
  *
  * `ask_user` streams its arguments, and the backend `displaySummary` fallback only

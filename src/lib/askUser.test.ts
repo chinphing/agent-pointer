@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
+  askUserAcceptsFiles,
+  askUserHasUploadOption,
   askUserQuestionIsDrawable,
   defaultText,
   defaultValues,
@@ -219,5 +221,44 @@ describe('askUser default prefill', () => {
     ).toBeUndefined()
     expect(args?.questions[0]?.allowUpload).toBe(false)
     expect(args?.questions[1]?.allowUpload).toBe(true)
+  })
+})
+
+describe('askUser upload capability', () => {
+  const question = (row: Partial<AskUserQuestion>): AskUserQuestion =>
+    ({
+      id: 'Q1',
+      title: 't',
+      kind: 'enum',
+      multiSelect: false,
+      options: [],
+      ...row
+    }) as AskUserQuestion
+
+  it('is off when nothing mentions files', () => {
+    const q = question({ options: [{ label: 'A', value: 'a' }] })
+    expect(askUserAcceptsFiles(q)).toBe(false)
+    expect(askUserHasUploadOption(q)).toBe(false)
+  })
+
+  it('is on for the paperclip, without an upload option', () => {
+    const q = question({ allowUpload: true, options: [{ label: 'A', value: 'a' }] })
+    expect(askUserAcceptsFiles(q)).toBe(true)
+    expect(askUserHasUploadOption(q)).toBe(false)
+  })
+
+  it('is on for an upload option, without allow_upload', () => {
+    const q = question({ options: [{ label: '上传', value: 'up', opensUpload: true }] })
+    expect(askUserAcceptsFiles(q)).toBe(true)
+    expect(askUserHasUploadOption(q)).toBe(true)
+  })
+
+  it('treats both entries as one capability', () => {
+    const q = question({
+      allowUpload: true,
+      options: [{ label: '上传', value: 'up', opensUpload: true }]
+    })
+    expect(askUserAcceptsFiles(q)).toBe(true)
+    expect(askUserHasUploadOption(q)).toBe(true)
   })
 })

@@ -5,6 +5,8 @@ import { Check, Loader2, Paperclip, X } from 'lucide-vue-next'
 import type { ToolCall } from '../../types/chat'
 import { submitAskUser } from '../../lib/api'
 import {
+  askUserAcceptsFiles,
+  askUserHasUploadOption,
   defaultText,
   defaultValues,
   parseAskUserAnswers,
@@ -143,7 +145,7 @@ function filesFor(question: AskUserQuestion): AskUserFile[] {
  * and showing both would make the user guess which of the two does what.
  */
 function needsPaperclip(question: AskUserQuestion): boolean {
-  return !!question.allowUpload && !question.options.some(option => option.opensUpload)
+  return askUserAcceptsFiles(question) && !askUserHasUploadOption(question)
 }
 
 const bodyRef = ref<HTMLElement | null>(null)
@@ -558,7 +560,7 @@ const autoSubmits = computed(() => {
   const question = questions.value[0]
   if (question.multiSelect) return false
   if (question.kind !== 'enum' && question.kind !== 'boolean') return false
-  if (question.allowUpload || question.options.some(option => option.opensUpload)) return false
+  if (askUserAcceptsFiles(question)) return false
   return true
 })
 

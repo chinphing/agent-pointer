@@ -826,3 +826,67 @@ describe('ask_user intro/outro markdown chrome', () => {
     expect(host.querySelector('.code-copy-btn')).toBeTruthy()
   })
 })
+
+/**
+ * A rules-heavy `intro` used to push the questions off screen. Collapsed it now
+ * shows the **tail** with a top mask, because the closing lines are the ones
+ * that matter. happy-dom does not lay out, so the overflow is stubbed on the
+ * element; the re-measure is triggered through the markdown tick, which is the
+ * same path real content growth takes.
+ */
+describe('ask_user intro collapse', () => {
+  const withIntro = (intro: string) =>
+    toolCall({ arguments: JSON.stringify({ ...QUESTIONS, intro }) })
+
+  function stubOverflow(el: HTMLElement, scrollHeight: number, clientHeight: number) {
+    Object.defineProperty(el, 'scrollHeight', { configurable: true, value: scrollHeight })
+    Object.defineProperty(el, 'clientHeight', { configurable: true, value: clientHeight })
+  }
+
+  it('leaves a short intro alone', async () => {
+    const host = mount(withIntro('回滚窗口 30 分钟。'))
+    await flush()
+
+    expect(host.querySelector('.ask-card-md')).toBeTruthy()
+    expect(host.querySelector('.ask-intro-toggle')).toBeNull()
+    expect(host.querySelector('.ask-intro-clamped')).toBeNull()
+  })
+
+  it('clamps a long intro to its tail and says how many lines are hidden', async () => {
+    const call = reactive(withIntro('第一行\n\n第二行'))
+    const host = mount(call)
+    await flush()
+
+    const intro = host.querySelector('.ask-card-md') as HTMLElement
+    // 2400 - 552 = 1848px of overflow at 24px per line → 77 lines above.
+    stubOverflow(intro, 2400, 552)
+    call.arguments = JSON.stringify({ ...QUESTIONS, intro: '第一行\n\n第二行\n\n第三行' })
+    await flush()
+
+    expect(intro.classList.contains('ask-intro-clamped')).toBe(true)
+    // Pinned to the bottom: the tail is what the user reads first.
+    expect(intro.scrollTop).toBeGreaterThan(0)
+    const toggle = host.querySelector('.ask-intro-toggle')
+    expect(toggle?.textContent).toContain('展开前面 77 行')
+  })
+
+  it('expands on click and keeps a way back', async () => {
+    const call = reactive(withIntro('第一行\n\n第二行'))
+    const host = mount(call)
+    await flush()
+
+    const intro = host.querySelector('.ask-card-md') as HTMLElement
+    stubOverflow(intro, 1200, 552)
+    call.arguments = JSON.stringify({ ...QUESTIONS, intro: '第一行\n\n第二行\n\n第三行' })
+    await flush()
+
+    const toggle = host.querySelector('.ask-intro-toggle') as HTMLElement
+    toggle.click()
+    await flush()
+
+    expect(intro.classList.contains('ask-intro-clamped')).toBe(false)
+    // The cap is gone, so a fresh measure would report "fits" — the toggle has
+    // to survive that, otherwise the block can never be collapsed again.
+    expect(host.querySelector('.ask-intro-toggle')?.textContent).toContain('收起')
+  })
+})

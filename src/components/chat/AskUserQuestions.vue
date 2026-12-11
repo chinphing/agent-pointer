@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Check, Loader2 } from 'lucide-vue-next'
 import type { ToolCall } from '../../types/chat'
@@ -147,6 +147,43 @@ useMarkdownCharts(bodyRef, markdownTick)
 useMarkdownSvgs(bodyRef, markdownTick)
 useMarkdownMermaid(bodyRef, markdownTick)
 useMarkdownExternalLinks(bodyRef, markdownTick)
+
+/**
+ * Long `intro` collapses to its last lines: the tail of a rule list is the
+ * operative part, and the top mask makes the cut visible. `max-height` lives
+ * in CSS (`.ask-intro-clamped`); this side only measures whether it bites and
+ * keeps the box pinned to the bottom.
+ *
+ * `introOverflows` is sticky on purpose — expanding drops the cap, so a
+ * re-measure would report "fits" and take away the 收起 button.
+ */
+const introRef = ref<HTMLElement | null>(null)
+const introExpanded = ref(false)
+const introOverflows = ref(false)
+const introHiddenLines = ref(0)
+/** `line-height` from `.ask-card-md.md-body`; used to phrase "前面 N 行". */
+const INTRO_LINE_PX = 24
+
+function measureIntro() {
+  const el = introRef.value
+  if (!el || introExpanded.value) return
+  const hidden = el.scrollHeight - el.clientHeight
+  introOverflows.value = hidden > 1
+  introHiddenLines.value = hidden > 1 ? Math.max(1, Math.round(hidden / INTRO_LINE_PX)) : 0
+  // `overflow: hidden` still scrolls programmatically — that is what puts the
+  // tail in view without turning the intro into a scroll box.
+  if (hidden > 1) el.scrollTop = el.scrollHeight
+}
+
+function toggleIntro() {
+  introExpanded.value = !introExpanded.value
+  if (!introExpanded.value) void nextTick(measureIntro)
+}
+
+onMounted(() => void nextTick(measureIntro))
+// Diagram / code-copy hosts mount after their markdown pass, which changes the
+// height — re-measure on every tick so the clamp follows the real content.
+watch(markdownTick, () => void nextTick(measureIntro))
 
 /**
  * Layout budget comes from the measured card width: a constant can only be
@@ -445,9 +482,29 @@ async function submit() {
          charts, SVG, Mermaid) — without it those hosts render unstyled. -->
     <div
       v-if="introHtml"
-      class="ask-card-md md-body mb-2 px-4 py-3 text-[13px] leading-6"
-      v-html="introHtml"
-    />
+      class="ask-intro-wrap mb-2"
+    >
+      <div
+        ref="introRef"
+        class="ask-card-md md-body px-4 py-3 text-[13px] leading-6"
+        :class="introOverflows && !introExpanded ? 'ask-intro-clamped' : ''"
+        v-html="introHtml"
+      />
+      <!-- Sits above the mask, so it stays legible over faded text and does not
+           add height when it toggles. -->
+      <button
+        v-if="introOverflows"
+        type="button"
+        class="ask-intro-toggle"
+        @click.stop="toggleIntro"
+      >
+        {{
+          introExpanded
+            ? t('chat.askUserIntroCollapse')
+            : t('chat.askUserIntroExpand', { n: introHiddenLines })
+        }}
+      </button>
+    </div>
 
   <div ref="cardRef" class="ask-card overflow-hidden rounded-xl border border-border bg-card">
     <div class="ask-card-header flex items-baseline justify-between gap-3 border-b border-border bg-hover/40 px-4 py-2.5">

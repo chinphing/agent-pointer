@@ -739,6 +739,41 @@
   margin-bottom: 0;
 }
 
+/* A long `intro` (rules, checklists) would push the questions out of view.
+   Collapsed it shows the **tail** — the closing lines are the operative ones —
+   and masks the top so the cut is visible. The mask fades the content itself
+   rather than overlaying a colour: `.ask-card-md` paints card fill + hover@40,
+   so any hard-coded gradient stop would be off in one of the two themes. */
+.ask-intro-clamped {
+  /* 80 lines at the 24px card rhythm, but never taller than most of a window:
+     a 1920px block would just move the scroll problem one level down. */
+  max-height: min(calc(80 * 24px), 70vh);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 64px);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 64px);
+}
+
+.ask-intro-wrap {
+  position: relative;
+}
+
+.ask-intro-toggle {
+  position: absolute;
+  top: 2px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 10px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 999px;
+  background-color: hsl(var(--card));
+  font-size: 11.5px;
+  line-height: 16px;
+  color: hsl(var(--muted-foreground));
+}
+.ask-intro-toggle:hover {
+  color: hsl(var(--foreground));
+}
+
 /* The `detail` block reuses `.md-body` for code / table / diagram chrome but is
    a footnote, not prose: keep it on the card's small type scale. */
 .ask-card-detail.md-body {

@@ -860,7 +860,7 @@ describe('ask_user intro collapse', () => {
     const host = mount(call)
     await flush()
 
-    const intro = host.querySelector('.ask-card-md') as HTMLElement
+    const intro = host.querySelector('.ask-intro-fold') as HTMLElement
     // 2400 - 552 = 1848px of overflow at 24px per line → 77 lines above.
     stubOverflow(intro, 2400, 552)
     call.arguments = JSON.stringify({ ...QUESTIONS, intro: '第一行\n\n第二行\n\n第三行' })
@@ -873,11 +873,12 @@ describe('ask_user intro collapse', () => {
     expect(toggle?.textContent).toContain('展开前面 77 行')
   })
 
-  it('expands on click and keeps a way back', async () => {    const call = reactive(withIntro('第一行\n\n第二行'))
+  it('expands on click and keeps a way back', async () => {
+    const call = reactive(withIntro('第一行\n\n第二行'))
     const host = mount(call)
     await flush()
 
-    const intro = host.querySelector('.ask-card-md') as HTMLElement
+    const intro = host.querySelector('.ask-intro-fold') as HTMLElement
     stubOverflow(intro, 1200, 552)
     call.arguments = JSON.stringify({ ...QUESTIONS, intro: '第一行\n\n第二行\n\n第三行' })
     await flush()
@@ -889,7 +890,10 @@ describe('ask_user intro collapse', () => {
     expect(intro.classList.contains('ask-intro-clamped')).toBe(false)
     // The cap is gone, so a fresh measure would report "fits" — the toggle has
     // to survive that, otherwise the block can never be collapsed again.
-    expect(host.querySelector('.ask-intro-toggle')?.textContent).toContain('收起')
+    const after = host.querySelector('.ask-intro-toggle') as HTMLElement
+    expect(after.textContent).toContain('收起')
+    // 展开后没有遮罩可坐，按钮要回到文档流，否则压住正文第一行。
+    expect(after.classList.contains('is-expanded')).toBe(true)
   })
 
   /**
@@ -902,7 +906,7 @@ describe('ask_user intro collapse', () => {
       const host = mount(withIntro('第一行\n\n第二行'))
       await flush()
 
-      const intro = host.querySelector('.ask-card-md') as HTMLElement
+      const intro = host.querySelector('.ask-intro-fold') as HTMLElement
       stubOverflow(intro, 1200, 480)
       ro.emit(640)
       await flush()
@@ -916,5 +920,40 @@ describe('ask_user intro collapse', () => {
     } finally {
       ro.restore()
     }
+  })
+
+  /**
+   * 前提写在第一段，折叠到尾部会把它藏掉 —— 这正是首段常显要解决的问题。
+   */
+  it('keeps the first paragraph outside the fold', async () => {
+    const host = mount(
+      withIntro('这次改动影响线上结算。\n\n第二段细节。\n\n第三段细节。')
+    )
+    await flush()
+
+    const lead = host.querySelector('.ask-intro-lead')
+    expect(lead?.textContent).toContain('这次改动影响线上结算')
+
+    const fold = host.querySelector('.ask-intro-fold') as HTMLElement
+    expect(fold.textContent).not.toContain('这次改动影响线上结算')
+    expect(fold.textContent).toContain('第三段细节')
+  })
+
+  /** 只有一块时拆开等于把整段提成「常显」，折叠区反而空了。 */
+  it('does not split a single-paragraph intro', async () => {
+    const host = mount(withIntro('只有一段说明。'))
+    await flush()
+
+    expect(host.querySelector('.ask-intro-lead')).toBeNull()
+    expect(host.querySelector('.ask-intro-fold')?.textContent).toContain('只有一段说明')
+  })
+
+  /** 代码块 / 表格截成三行没有意义，这种情况整块按原样折叠。 */
+  it('does not promote a non-paragraph block to the lead', async () => {
+    const host = mount(withIntro('```\nconst a = 1\n```\n\n后面一段。'))
+    await flush()
+
+    expect(host.querySelector('.ask-intro-lead')).toBeNull()
+    expect(host.querySelector('.ask-intro-fold')?.textContent).toContain('后面一段')
   })
 })

@@ -115,6 +115,31 @@ const introHtml = computed(() => markdownHtml(args.value?.intro))
 const outroHtml = computed(() => markdownHtml(args.value?.outro))
 
 /**
+ * 首段常显：折叠到尾部会把前提藏掉（「这次改动影响线上结算」），而那正是判断
+ * 要不要继续的依据。首段只取**第一个 `<p>`** —— 表格 / 代码块 / 列表被截成三行
+ * 没有意义，那种情况整块按原样折叠。
+ */
+function splitIntro(html: string): { lead: string; rest: string } {
+  const whole = { lead: '', rest: html }
+  if (!html || typeof DOMParser === 'undefined') return whole
+  const doc = new DOMParser().parseFromString(
+    `<div id="intro-root">${html}</div>`,
+    'text/html'
+  )
+  const root = doc.getElementById('intro-root')
+  const first = root?.firstElementChild
+  // 只有一块就没得拆：拆了等于把整段提成「常显」，折叠区反而空了。
+  if (!root || !first || root.children.length < 2 || first.tagName !== 'P') return whole
+  const lead = first.outerHTML
+  first.remove()
+  return { lead, rest: root.innerHTML }
+}
+
+const introParts = computed(() => splitIntro(introHtml.value))
+const introLeadHtml = computed(() => introParts.value.lead)
+const introRestHtml = computed(() => introParts.value.rest)
+
+/**
  * `detail` is a footnote, not body copy: collapsed by default, and only the
  * opened ones need their markdown processed. Keyed by question id and dropped
  * on reload — the answer never depends on it.
@@ -501,28 +526,33 @@ async function submit() {
          charts, SVG, Mermaid) — without it those hosts render unstyled. -->
     <div
       v-if="introHtml"
-      class="ask-intro-wrap mb-2"
+      class="ask-intro-wrap ask-card-md md-body mb-2 px-4 py-3 text-[13px] leading-6"
     >
-      <div
-        ref="introRef"
-        class="ask-card-md md-body px-4 py-3 text-[13px] leading-6"
-        :class="introOverflows && !introExpanded ? 'ask-intro-clamped' : ''"
-        v-html="introHtml"
-      />
-      <!-- Sits above the mask, so it stays legible over faded text and does not
-           add height when it toggles. -->
-      <button
-        v-if="introOverflows"
-        type="button"
-        class="ask-intro-toggle"
-        @click.stop="toggleIntro"
-      >
-        {{
-          introExpanded
-            ? t('chat.askUserIntroCollapse')
-            : t('chat.askUserIntroExpand', { n: introHiddenLines })
-        }}
-      </button>
+      <!-- 前提常显：它决定用户要不要继续读，不能被折叠吃掉。 -->
+      <div v-if="introLeadHtml" class="ask-intro-lead" v-html="introLeadHtml" />
+      <div class="ask-intro-fold-wrap">
+        <div
+          ref="introRef"
+          class="ask-intro-fold"
+          :class="introOverflows && !introExpanded ? 'ask-intro-clamped' : ''"
+          v-html="introRestHtml"
+        />
+        <!-- Sits above the mask, so it stays legible over faded text and does not
+             add height when it toggles. -->
+        <button
+          v-if="introOverflows"
+          type="button"
+          class="ask-intro-toggle"
+          :class="introExpanded ? 'is-expanded' : ''"
+          @click.stop="toggleIntro"
+        >
+          {{
+            introExpanded
+              ? t('chat.askUserIntroCollapse')
+              : t('chat.askUserIntroExpand', { n: introHiddenLines })
+          }}
+        </button>
+      </div>
     </div>
 
   <div ref="cardRef" class="ask-card overflow-hidden rounded-xl border border-border bg-card">

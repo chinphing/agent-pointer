@@ -750,12 +750,42 @@
      collapsed at all. The `70vh` guard only bites on a very short window. */
   max-height: min(calc(20 * 24px), 70vh);
   overflow: hidden;
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 64px);
-  mask-image: linear-gradient(to bottom, transparent 0, #000 64px);
+  /* 前 32px 全透明：展开按钮就坐在这段空白上，不会压住半透明的文字。 */
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, transparent 32px, #000 76px);
+  mask-image: linear-gradient(to bottom, transparent 0, transparent 32px, #000 76px);
 }
 
 .ask-intro-wrap {
   position: relative;
+}
+
+/* 首段常显：左侧一条 accent 细线把它和折叠区区分开，最多三行 —— 它只是前提，
+   不该吃掉折叠区的高度预算。 */
+.ask-intro-lead {
+  border-left: 2px solid hsl(var(--accent) / 0.45);
+  padding-left: 0.625rem;
+  margin-bottom: 0.5rem;
+}
+.ask-intro-lead > :first-child {
+  margin-top: 0;
+  margin-bottom: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ask-intro-fold-wrap {
+  position: relative;
+}
+
+/* 展开后没有遮罩可坐，按钮留在原地就会压住正文第一行 —— 让它回到文档流末尾。 */
+.ask-intro-toggle.is-expanded {
+  position: static;
+  display: block;
+  width: fit-content;
+  margin: 8px auto 0;
+  transform: none;
 }
 
 .ask-intro-toggle {
@@ -772,8 +802,7 @@
   color: hsl(var(--muted-foreground));
 }
 .ask-intro-toggle:hover {
-  color: hsl(var(--foreground));
-}
+  color: hsl(var(--foreground));}
 
 /* The `detail` block reuses `.md-body` for code / table / diagram chrome but is
    a footnote, not prose: keep it on the card's small type scale. */

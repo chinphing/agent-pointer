@@ -185,11 +185,10 @@ const INTRO_TAIL_BLOCKS = 5
  * 首段常显 + 头尾折叠：折叠态只渲染「内容最顶部 N 块」和「最底部 M 块」，
  * 中间被收缩的部分直接不渲染，两端向中间的按钮渐隐 / 渐显。
  *
- * 首段只取**第一个 `<p>`**：表格 / 代码块 / 列表开头时没有「前提段落」可提，
- * 但头尾照样按块数折，不受块类型影响。
+ * 块类型不参与判断：表格 / 代码块 / 段落都按同一套块数切，头部高度因此一致。
  */
-function splitIntro(html: string): { lead: string; head: string; tail: string; rest: string } {
-  const whole = { lead: '', head: '', tail: '', rest: html }
+function splitIntro(html: string): { head: string; tail: string; rest: string } {
+  const whole = { head: '', tail: '', rest: html }
   if (!html || typeof DOMParser === 'undefined') return whole
   const doc = new DOMParser().parseFromString(
     `<div id="intro-root">${html}</div>`,
@@ -197,27 +196,20 @@ function splitIntro(html: string): { lead: string; head: string; tail: string; r
   )
   const root = doc.getElementById('intro-root')
   if (!root) return whole
-  const first = root.firstElementChild
-  // 首段常显只对 `<p>` 生效；表格 / 代码块开头时没有「前提段落」可提，
-  // 但头尾照样要折 —— 否则整张全是表格的 intro 就永远摊开。
-  const lead =
-    first && first.tagName === 'P' && root.children.length >= 2 ? first.outerHTML : ''
-  if (lead && first) first.remove()
   const rest = root.innerHTML
   const blocks = [...root.children]
   const headN = Math.min(INTRO_HEAD_BLOCKS, blocks.length)
   const tailN = Math.min(INTRO_TAIL_BLOCKS, blocks.length - headN)
   // 头尾已经接上，中间没有可收缩的内容 —— 整段按原样显示，不出按钮。
   if (headN + tailN >= blocks.length) {
-    return { lead, head: '', tail: '', rest }
+    return { head: '', tail: '', rest }
   }
   const head = blocks.slice(0, headN).map(el => el.outerHTML).join('')
   const tail = blocks.slice(blocks.length - tailN).map(el => el.outerHTML).join('')
-  return { lead, head, tail, rest }
+  return { head, tail, rest }
 }
 
 const introParts = computed(() => splitIntro(introHtml.value))
-const introLeadHtml = computed(() => introParts.value.lead)
 const introRestHtml = computed(() => introParts.value.rest)
 const introHeadHtml = computed(() => introParts.value.head)
 const introTailHtml = computed(() => introParts.value.tail)
@@ -693,8 +685,6 @@ async function submit() {
       v-if="introHtml"
       class="ask-intro-wrap ask-card-md md-body mb-2 px-4 py-3 text-[13px] leading-6"
     >
-      <!-- 前提常显：它决定用户要不要继续读，不能被折叠吃掉。 -->
-      <div v-if="introLeadHtml" class="ask-intro-lead" v-html="introLeadHtml" />
       <div class="ask-intro-fold-wrap">
         <!-- 折叠态：头 N 块 + 尾 M 块，中间不渲染。两端由 wrap 的伪元素做渐隐 / 渐显。 -->
         <div

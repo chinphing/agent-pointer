@@ -875,9 +875,9 @@ describe('ask_user intro collapse', () => {
     expect(host.querySelector('.ask-intro-clamped')).toBeTruthy()
     const head = host.querySelector('.ask-intro-head') as HTMLElement
     const tail = host.querySelector('.ask-intro-tail') as HTMLElement
-    // 头 3 块：第 2–4 段（第 1 段是常显的首段）。
-    expect(head.textContent).toContain('第 2 段')
-    expect(head.textContent).toContain('第 4 段')
+    // 头 3 块：第 1–3 段。
+    expect(head.textContent).toContain('第 1 段')
+    expect(head.textContent).toContain('第 3 段')
     expect(head.textContent).not.toContain('第 5 段')
     // 尾 5 块：第 16–20 段。
     expect(tail.textContent).toContain('第 16 段')
@@ -888,7 +888,7 @@ describe('ask_user intro collapse', () => {
     expect(host.querySelector('.ask-intro-toggle')?.textContent).toContain('展开内容')
   })
 
-  /** 全是表格：首块不是段落，没有「前提」可提，但头尾照样要折。 */
+  /** 全是表格：块类型不影响切分，头 3 张、尾 5 张。 */
   it('collapses an intro made only of tables', async () => {
     const table = (n: number) =>
       `| 列一 | 列二 |\n| --- | --- |\n| 第 ${n} 张 | 值 |\n| 第 ${n} 张 | 值 |\n| 第 ${n} 张 | 值 |`
@@ -897,14 +897,12 @@ describe('ask_user intro collapse', () => {
 
     expect(host.querySelector('.ask-intro-toggle')).toBeTruthy()
     expect(host.querySelector('.ask-intro-clamped')).toBeTruthy()
-    // 首段常显不生效（没有段落），但第一张和最后一张表格各留一处。
-    expect(host.querySelector('.ask-intro-lead')).toBeNull()
     expect(host.querySelector('.ask-intro-head')?.textContent).toContain('第 1 张')
     expect(host.querySelector('.ask-intro-tail')?.textContent).toContain('第 10 张')
   })
 
-  /** 块数少但块高（列表 / 代码块）：按块数切会判成「不用折」，按高度才折得动。 */
-  it('collapses a mixed intro whose blocks are few but tall', async () => {
+  /** 标题 + 列表 + 引用 + 代码块混排，块数过 8 就折。 */
+  it('collapses a mixed intro of headings, lists and code', async () => {
     const intro = [
       '首段前提。',
       '## 一、测试目的',
@@ -948,39 +946,12 @@ describe('ask_user intro collapse', () => {
     expect(after.classList.contains('is-expanded')).toBe(true)
   })
 
-  /**
-   * 前提写在第一段，折叠到尾部会把它藏掉 —— 这正是首段常显要解决的问题。
-   */
-  it('keeps the first paragraph outside the fold', async () => {
-    const host = mount(
-      withIntro('这次改动影响线上结算。\n\n第二段细节。\n\n第三段细节。')
-    )
-    await flush()
-
-    const lead = host.querySelector('.ask-intro-lead')
-    expect(lead?.textContent).toContain('这次改动影响线上结算')
-
-    const fold = host.querySelector('.ask-intro-fold') as HTMLElement
-    expect(fold.textContent).not.toContain('这次改动影响线上结算')
-    expect(fold.textContent).toContain('第三段细节')
-  })
-
-  /** 只有一块时拆开等于把整段提成「常显」，折叠区反而空了。 */
   it('does not split a single-paragraph intro', async () => {
     const host = mount(withIntro('只有一段说明。'))
     await flush()
 
-    expect(host.querySelector('.ask-intro-lead')).toBeNull()
+    expect(host.querySelector('.ask-intro-toggle')).toBeNull()
     expect(host.querySelector('.ask-intro-fold')?.textContent).toContain('只有一段说明')
-  })
-
-  /** 代码块 / 表格截成三行没有意义，这种情况整块按原样折叠。 */
-  it('does not promote a non-paragraph block to the lead', async () => {
-    const host = mount(withIntro('```\nconst a = 1\n```\n\n后面一段。'))
-    await flush()
-
-    expect(host.querySelector('.ask-intro-lead')).toBeNull()
-    expect(host.querySelector('.ask-intro-fold')?.textContent).toContain('后面一段')
   })
 })
 

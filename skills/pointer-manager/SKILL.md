@@ -99,40 +99,6 @@ df -h /data 2>/dev/null | tail -1            # 磁盘
 - **镜像名不是 digest**：规格指纹只 hash 镜像名字，`latest` 更新后老容器不会重建
 - **容器以非 root 运行**（`pointer`，uid 1000）：`apt` 要 `sudo`，`pip --user` / `npm` 不用
 
-## 给用户提问（ask 卡片）
-
-要让用户选、填、确认时用卡片，不要写成文字列表。结构只有一种：`questions[]`
-数组，单问题就是长度 1 的数组。
-
-**用 `scripts/ask.py` 生成，不要手写 JSON**——手写容易漏 `allow_other`、把
-`options` 塞给非 enum、或在两个选项上用同一个答案值，后端会直接拒。
-
-```python
-import sys, pathlib
-sys.path.insert(0, str(pathlib.Path.home() / ".pointer/skills/system/pointer-manager/scripts"))
-from ask import Ask
-
-card = (
-    Ask(title="发布前有 3 项待确认")
-    .enum("Q1", "目标环境", options=[("预发", "staging"), ("生产", "prod")])
-    .boolean("Q2", "是否包含附件")
-    .date("Q3", "生效日期")
-)
-
-card.args()                  # 直接当 ask_user 工具参数
-card.fence()                 # ```ask 块，贴进正文
-card.write("out/ask.json")   # -> {"file": "out/ask.json"}
-```
-
-- `id` 按顺序写 `Q1`、`Q2`、`Q3`，会显示在卡片上；不写也自动这么编。只有用户
-  明确要求某种 id 格式时才改。
-- `timeout_secs` 不写就是默认（等 600 秒），别照抄 `0`。
-- 要让用户传文件（报销凭证、截图之类）：选项写成 `{"label": "上传材料", "opens_upload": True}`
-  ——点它直接开选择器；题目没有这种选项时用 `allow_upload=True` 挂回形针。二选一，别都写。
-  模型从 `files[题目 id]` 拿到 `name` / `size_bytes` / `ref`，`ref` 可直接喂 `media_understand`。
-- 字段、三种问法（工具调用 / 围栏 / file 指针）、答案结构：见 `references/ask-card.md`
-- 自测：`python3 scripts/test_ask.py`
-
 ## 数据目录根路径
 
 | 平台 | `{data_dir}` |

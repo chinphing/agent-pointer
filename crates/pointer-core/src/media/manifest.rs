@@ -100,23 +100,6 @@ pub fn attachment_model_path(att: &MediaAttachment) -> Option<String> {
     }
 }
 
-fn attachment_sandbox_path(att: &MediaAttachment) -> Option<String> {
-    let rel = att
-        .storage_rel_path
-        .as_deref()?
-        .trim()
-        .trim_start_matches('/');
-    if let Ok(stored) = crate::user_data_paths::UserRelPath::decode(rel) {
-        let text = stored.rel.to_string_lossy().replace('\\', "/");
-        let rest = text.strip_prefix("attachments/")?;
-        let path = format!("attachments/{rest}");
-        return super::store::short_attachment_id_from_sandbox_rel(rel).map(|_| path);
-    }
-    let (_, sandbox_path) = rel.rsplit_once("/attachments/")?;
-    let path = format!("attachments/{sandbox_path}");
-    super::store::short_attachment_id_from_sandbox_rel(rel).map(|_| path)
-}
-
 /// JSON attachment summary for tools (`session_search`, etc.) — same fields as the API manifest.
 pub fn attachment_summary_json(att: &MediaAttachment) -> Value {
     let mut obj = json!({
@@ -140,9 +123,6 @@ pub fn attachment_summary_json(att: &MediaAttachment) -> Value {
     {
         obj["storageRelPath"] = json!(rel);
         obj["ref"] = json!(attachment_ref_uri(rel));
-    }
-    if let Some(path) = attachment_sandbox_path(att) {
-        obj["sandboxPath"] = json!(path);
     }
     if let Some(path) = attachment_model_path(att) {
         obj["localPath"] = json!(path);
@@ -197,9 +177,6 @@ fn format_attachment_entry(index: usize, att: &MediaAttachment) -> String {
     };
 
     let mut lines = vec![header, format!("   - attachmentId: {}", att.id)];
-    if let Some(path) = attachment_sandbox_path(att) {
-        lines.push(format!("   - sandboxPath: {path}"));
-    }
     if has_remote && kind == "video" {
         let url = att.remote_url.as_deref().unwrap_or("").trim();
         lines.push(format!("{size_line}   - remoteUrl: {url}"));
@@ -403,7 +380,7 @@ mod tests {
         };
         let manifest = format_user_attachments_api_manifest(&[att]);
         assert!(manifest.contains("attachmentId: 0a1b2c3d4e5f"));
-        assert!(manifest.contains("sandboxPath: attachments/0a1b2c3d4e5f_report.pdf"));
+        assert!(!manifest.contains("sandboxPath"), "sandboxPath 已移除");
     }
 
     #[test]

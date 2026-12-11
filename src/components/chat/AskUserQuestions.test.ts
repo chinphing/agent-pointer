@@ -1042,7 +1042,13 @@ describe('ask_user attachments', () => {
         question_id: 'Q1',
         name: '车票-0513.pdf',
         size_bytes: 1,
-        ref_uri: 'pointer-media://data:attachments/conv-1/att-1.pdf'
+        ref_uri: 'pointer-media://data:attachments/conv-1/att-1.pdf',
+        // Inferred at upload the way the composer does it, so the backend can
+        // echo these back without re-reading the stored file.
+        attachment_id: undefined,
+        kind: 'document',
+        mime_type: 'application/pdf',
+        storage_rel_path: 'data:attachments/conv-1/att-1.pdf'
       }
     ])
   })
@@ -1225,11 +1231,13 @@ describe('ask_user attachments', () => {
               value: 'upload',
               files: [
                 {
-                  name: '车票-0513.pdf',
-                  size_bytes: 980,
+                  attachmentId: 'att-1',
+                  kind: 'document',
+                  fileName: '车票-0513.pdf',
+                  mimeType: 'application/pdf',
+                  sizeBytes: 980,
                   ref: 'pointer-media://data:attachments/conv-1/att-1.pdf',
-                  attachment_id: 'att-1',
-                  path: '/tmp/conv-1/att-1.pdf'
+                  localPath: '/tmp/conv-1/att-1.pdf'
                 }
               ]
             }

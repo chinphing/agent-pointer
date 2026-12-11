@@ -36,7 +36,7 @@ when the user explicitly asks for that representation rather than the file itsel
   Paths may contain spaces; do not wrap unless needed.
 - After a successful delivery, later turns show the same `MEDIA:…?attachmentId=…`
   lines in history. Reuse that line to re-send; do **not** invent attachment
-  inventories, HTML comment blocks, or `attachmentId` / `sandboxPath` lists as
+  inventories, HTML comment blocks, or `attachmentId` / `localPath` lists as
   user-facing text.
 - The UI strips `MEDIA:` lines from the bubble and shows file chips instead.
 

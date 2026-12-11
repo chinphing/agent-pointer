@@ -99,7 +99,7 @@ process chatter already shown in tool rows / the task board.
 - **Delivered / prior MEDIA lines:** Assistant history may contain
   `MEDIA:<path>?attachmentId=<id>`. Those files were already shown to the user.
   Reuse the same line to re-deliver; do **not** paste inventories or invent
-  `attachmentId` / `sandboxPath` lists into user-facing **`content`**.
+  `attachmentId` / `localPath` lists into user-facing **`content`**.
   New delivery: emit a fresh `MEDIA:` line (host may add `?attachmentId=`).
 
 - **User-visible language (mandatory):** Use the language of the user's **latest**

@@ -13,6 +13,7 @@ import {
   parseAskUserArgs,
   parseAskUserSelection,
   type AskUserAnswer,
+  type AskUserAnsweredFile,
   type AskUserArgs,
   type AskUserFile,
   type AskUserOption,
@@ -124,20 +125,20 @@ const pickingFor = ref<string | null>(null)
 const fileError = ref('')
 
 /** Files already attached in a finished ask, read back from the tool result. */
-const completedFiles = computed<Record<string, AskUserFile[]>>(() => {
+const completedFiles = computed<Record<string, AskUserAnsweredFile[]>>(() => {
   const raw = props.toolCall?.result
   if (!raw?.trim()) return {}
   try {
     const parsed = JSON.parse(raw) as {
       answers?: Record<string, unknown>
       /** Older results kept the files in a sibling map. */
-      files?: Record<string, AskUserFile[]>
+      files?: Record<string, AskUserAnsweredFile[]>
     }
-    const out: Record<string, AskUserFile[]> = {}
+    const out: Record<string, AskUserAnsweredFile[]> = {}
     for (const [id, entry] of Object.entries(parsed.answers ?? {})) {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
       const files = (entry as { files?: unknown }).files
-      if (Array.isArray(files) && files.length > 0) out[id] = files as AskUserFile[]
+      if (Array.isArray(files) && files.length > 0) out[id] = files as AskUserAnsweredFile[]
     }
     for (const [id, files] of Object.entries(parsed.files ?? {})) {
       if (!out[id] && Array.isArray(files) && files.length > 0) out[id] = files
@@ -148,9 +149,19 @@ const completedFiles = computed<Record<string, AskUserFile[]>>(() => {
   }
 })
 
-function filesFor(question: AskUserQuestion): AskUserFile[] {
+function filesFor(question: AskUserQuestion): (AskUserFile | AskUserAnsweredFile)[] {
   if (isCompleted.value) return completedFiles.value[question.id] ?? []
   return filesByQuestion.value[question.id] ?? []
+}
+
+/** Both shapes render here: the pending picker and the answered echo. */
+function fileNameOf(file: AskUserFile | AskUserAnsweredFile): string {
+  return 'fileName' in file ? file.fileName : file.name
+}
+
+function fileKeyOf(file: AskUserFile | AskUserAnsweredFile): string {
+  if ('ref' in file && file.ref) return file.ref
+  return 'ref_uri' in file ? file.ref_uri : fileNameOf(file)
 }
 
 /**
@@ -511,7 +522,7 @@ function pickOption(question: AskUserQuestion, option: AskUserOption) {
 }
 
 /** Drop one file; emptying the row clears the option that opened the picker. */
-function removeFile(question: AskUserQuestion, file: AskUserFile) {
+function removeFile(question: AskUserQuestion, file: AskUserFile | AskUserAnsweredFile) {
   if (submitting.value || isCompleted.value) return
   const rest = (filesByQuestion.value[question.id] ?? []).filter(item => item !== file)
   filesByQuestion.value = { ...filesByQuestion.value, [question.id]: rest }
@@ -981,12 +992,12 @@ async function submit() {
         >
           <span
             v-for="file in filesFor(question)"
-            :key="file.ref_uri"
+            :key="fileKeyOf(file)"
             class="ask-att-chip"
-            :title="file.name"
+            :title="fileNameOf(file)"
           >
             <Paperclip class="h-2.5 w-2.5 shrink-0 text-muted" />
-            <span class="ask-att-name">{{ file.name }}</span>
+            <span class="ask-att-name">{{ fileNameOf(file) }}</span>
             <button
               v-if="!isCompleted"
               type="button"

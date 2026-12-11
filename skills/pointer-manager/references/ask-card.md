@@ -129,16 +129,17 @@ ask.py fence spec.json             # 打印围栏块
 
 ```json
 { "answers": { "Q1": { "label": "上传材料", "value": "upload",
-                       "files": [ { "name": "车票-0513.pdf", "size_bytes": 1003520,
+                       "files": [ { "attachmentId": "<id>", "fileName": "车票-0513.pdf",
+                                    "kind": "document", "mimeType": "application/pdf",
+                                    "sizeBytes": 1003520,
                                     "ref": "pointer-media://data:attachments/<会话>/<id>_车票-0513.pdf",
-                                    "attachment_id": "<id>",
-                                    "path": "/…/attachments/<会话>/<id>_车票-0513.pdf" } ] } },
+                                    "localPath": "/…/attachments/<会话>/<id>_车票-0513.pdf" } ] } },
   "unanswered": ["Q2"] }
 ```
 
-`path` 直接读文件、或写 `MEDIA:<path>` 发回给用户；`ref` 传给 `media_understand` 的 `refs`。
-`attachment_id` 与对话框附件同名同格式，但目前只有消息里的附件能按 id 解析，ask 卡片上传的
-文件请用 `path` 或 `ref`。文件是逐题的，别指望一个文件对应多题。
+字段和对话框附件摘要完全一致（`attachment_summary_json`），模型不用记两套名字。
+`localPath` 直接读文件、或写 `MEDIA:<path>` 发回给用户；`ref` 传给 `media_understand` 的 `refs`；
+`attachmentId` 与对话框附件同名同格式，也可以按 id 解析。文件是逐题的，别指望一个文件对应多题。
 
 ## 校验清单
 

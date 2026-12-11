@@ -48,8 +48,32 @@ export interface AskUserFile {
   ref_uri: string
   /** Short id of the stored file, same handle composer attachments carry. */
   attachment_id?: string
-  /** Where the model's file tools can reach the file (host path). */
-  path?: string
+  /**
+   * Inferred at upload time the same way the composer fills a
+   * `ComposerAttachment`; the backend echoes them instead of re-reading the
+   * stored file.
+   */
+  kind?: string
+  mime_type?: string
+  storage_rel_path?: string
+}
+
+/**
+ * A file echoed back inside an answer. Same shape as a composer attachment
+ * summary (`attachment_summary_json` in Rust), so the model sees one
+ * vocabulary for attachments whether they came from the composer or the card.
+ */
+export interface AskUserAnsweredFile {
+  attachmentId?: string
+  kind?: string
+  fileName: string
+  mimeType?: string
+  sizeBytes?: number
+  storageRelPath?: string
+  ref?: string
+  localPath?: string
+  remoteUrl?: string
+  derivedText?: string
 }
 
 export interface AskUserArgs {

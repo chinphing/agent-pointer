@@ -39,10 +39,11 @@ question is an array of one.
 - `allow_upload` (question, default `false`) puts a paperclip on
   the question for cases with no upload option (「已重开」/「已知晓」).
   It is hidden when some option already sets `opens_upload`.
-  Attached files come back inside that question's answer, each with
-  `name`, `size_bytes`, `ref`, `attachment_id`, and `path`. Use
-  `path` with your own file tools or a `MEDIA:` reply, `ref` with
-  `media_understand`.
+  Attached files come back inside that question's answer, with the
+  same fields a composer attachment summary carries —
+  `attachmentId`, `fileName`, `kind`, `mimeType`, `sizeBytes`, `ref`,
+  and `localPath`. Use `localPath` with your own file tools or a
+  `MEDIA:` reply, `ref` with `media_understand`.
 - `default` prefills without submitting. `enum`: an option's
   `value`, its `label`, or its **1-based index** (`2` = the second
   option) — prefer the index, a long label is easy to mistype.
@@ -109,12 +110,16 @@ When the user attached files, they sit inside that question's answer:
 
 ```json
 { "answers": { "Q1": { "label": "上传材料", "value": "upload",
-                       "files": [ { "name": "车票-0513.pdf", "size_bytes": 1003520,
+                       "files": [ { "attachmentId": "<id>", "fileName": "车票-0513.pdf",
+                                    "kind": "document", "mimeType": "application/pdf",
+                                    "sizeBytes": 1003520,
                                     "ref": "pointer-media://data:attachments/<conv>/<id>_车票-0513.pdf",
-                                    "attachment_id": "<id>",
-                                    "path": "/…/attachments/<conv>/<id>_车票-0513.pdf" } ] } },
+                                    "localPath": "/…/attachments/<conv>/<id>_车票-0513.pdf" } ] } },
   "unanswered": ["Q2"] }
 ```
+
+These are the same fields a composer attachment summary carries, so a file
+reads the same whether it arrived through the card or the composer.
 
 A question answered only with files has no `label`/`value` — just `files`.
 

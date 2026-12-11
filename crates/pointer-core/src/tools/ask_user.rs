@@ -141,11 +141,22 @@ pub struct AskUserFile {
     #[serde(default)]
     pub ref_uri: String,
     /// Short id of the stored file (`<id>_<name>`), the same handle composer
-    /// attachments carry as `attachmentId`. Lets the card answer read like a
-    /// message attachment; `media_understand` still resolves ask-card files by
-    /// `ref` or by path, since they have no message row to look up.
+    /// attachments carry as `attachmentId`. The attachment directory is the
+    /// record for these files, so `media_understand` resolves the id by
+    /// scanning it instead of a message row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_id: Option<String>,
+    /// File type the card inferred (`image` / `document` / ...), the same value
+    /// a composer attachment carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// MIME type the card inferred: `File.type` on web, extension on desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// Stored relative path (`data:attachments/<conv>/<id>_<name>`) — the value
+    /// the attachment summary turns into `storageRelPath` + `ref`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_rel_path: Option<String>,
 }
 
 /// What the card sends back: the selected answers plus any attached files.

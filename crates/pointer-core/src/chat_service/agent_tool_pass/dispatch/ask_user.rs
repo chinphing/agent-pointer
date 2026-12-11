@@ -236,7 +236,7 @@ pub(super) async fn dispatch_ask_user(
             .entry(question_id.to_string())
             .or_default()
             .files
-            .push(file_entry(file));
+            .push(file_entry(conversation_id, file));
     }
     let answered: std::collections::BTreeSet<String> = slots.keys().cloned().collect();
     let unanswered: Vec<String> = args
@@ -294,32 +294,53 @@ impl AnswerSlot {
 /// One attached file, shaped like the composer's attachment entry: `ref` for
 /// `media_understand`, `attachment_id` matching the stored file's short id, and
 /// `path` for the model's own file tools (and for `MEDIA:` replies).
-fn file_entry(file: crate::tools::ask_user::AskUserFile) -> Value {
+/// One answered-file entry: the same shape `session_search` and the composer
+/// manifest give the model. The card already carries the metadata the composer
+/// carries (`kind` / `mimeType` / `storageRelPath`); only a card that predates
+/// those fields falls back to reading the stored file.
+fn file_entry(conversation_id: &str, file: crate::tools::ask_user::AskUserFile) -> Value {
     let rel = file
-        .ref_uri
-        .trim()
-        .strip_prefix("pointer-media://")
-        .unwrap_or_else(|| file.ref_uri.trim())
-        .trim_start_matches('/');
-    let mut entry = json!({
-        "name": file.name,
-        "size_bytes": file.size_bytes,
-        "ref": file.ref_uri,
-    });
+        .storage_rel_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|rel| !rel.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            file.ref_uri
+                .trim()
+                .strip_prefix("pointer-media://")
+                .unwrap_or_else(|| file.ref_uri.trim())
+                .trim_start_matches('/')
+                .to_string()
+        });
     let id = file
         .attachment_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
-        .or_else(|| crate::media::store::short_attachment_id_from_sandbox_rel(rel));
-    if let Some(id) = id {
-        entry["attachment_id"] = json!(id);
+        .or_else(|| crate::media::store::short_attachment_id_from_sandbox_rel(&rel));
+    if file.kind.is_none() && file.mime_type.is_none() {
+        if let Some(id) = id.as_deref() {
+            if let Ok(Some(att)) = crate::media::find_attachment_by_id(conversation_id, id) {
+                return crate::media::manifest::attachment_summary_json(&att);
+            }
+        }
     }
-    if let Ok(path) = crate::media::store::session_display_path(rel) {
-        entry["path"] = json!(path);
-    }
-    entry
+    let att = crate::models::MediaAttachment {
+        id: id.unwrap_or_default(),
+        kind: file.kind.unwrap_or_default(),
+        mime_type: file.mime_type.unwrap_or_default(),
+        file_name: file.name,
+        size_bytes: file.size_bytes,
+        storage_rel_path: Some(rel),
+        content_base64: None,
+        derived_text: None,
+        local_abs_path: None,
+        remote_url: None,
+        oss_object_key: None,
+    };
+    crate::media::manifest::attachment_summary_json(&att)
 }
 
 #[cfg(test)]
@@ -560,6 +581,10 @@ mod tests {
             size_bytes: 980,
             ref_uri: "pointer-media://data:attachments/conv-ask-files/65616119307b_a.pdf".into(),
             attachment_id: None,
+            // The card infers these at upload time, exactly like the composer.
+            kind: Some("document".into()),
+            mime_type: Some("application/pdf".into()),
+            storage_rel_path: Some("data:attachments/conv-ask-files/65616119307b_a.pdf".into()),
         }
     }
 
@@ -613,21 +638,21 @@ mod tests {
 
         assert_eq!(value["answers"]["Q1"]["value"], "upload");
         assert_eq!(
-            value["answers"]["Q1"]["files"][0]["name"], "车票-0513.pdf",
+            value["answers"]["Q1"]["files"][0]["fileName"], "车票-0513.pdf",
             "文件要跟它那一题的答案放在一起，模型不用跨两个键拼"
         );
-        assert_eq!(value["answers"]["Q1"]["files"][0]["size_bytes"], 980);
+        assert_eq!(value["answers"]["Q1"]["files"][0]["sizeBytes"], 980);
         assert_eq!(
-            value["answers"]["Q1"]["files"][0]["attachment_id"], "65616119307b",
-            "attachment_id 与落盘文件名的短 id 一致，和对话框附件同一个句柄"
+            value["answers"]["Q1"]["files"][0]["attachmentId"], "65616119307b",
+            "attachmentId 与落盘文件名的短 id 一致，和对话框附件同一个句柄"
         );
         assert_eq!(
             value["answers"]["Q1"]["files"][0]["ref"],
             "pointer-media://data:attachments/conv-ask-files/65616119307b_a.pdf"
         );
-        // `path` 需要真实执行环境才能解析；能解析时必须指向同一个文件。
-        if let Some(path) = value["answers"]["Q1"]["files"][0]["path"].as_str() {
-            assert!(path.ends_with("65616119307b_a.pdf"), "path 指向附件本身: {path}");
+        // `localPath` 需要真实执行环境才能解析；能解析时必须指向同一个文件。
+        if let Some(path) = value["answers"]["Q1"]["files"][0]["localPath"].as_str() {
+            assert!(path.ends_with("65616119307b_a.pdf"), "localPath 指向附件本身: {path}");
         }
         assert!(
             value["answers"]["Q2"].get("files").is_none(),
@@ -690,7 +715,7 @@ mod tests {
 
         assert_eq!(value["answers"]["Q1"]["value"], json!(["inv", "trip"]));
         assert_eq!(value["answers"]["Q1"]["label"], json!(["发票", "行程单"]));
-        assert_eq!(value["answers"]["Q1"]["files"][0]["name"], "车票-0513.pdf");
+        assert_eq!(value["answers"]["Q1"]["files"][0]["fileName"], "车票-0513.pdf");
     }
 
     #[tokio::test]
@@ -727,7 +752,7 @@ mod tests {
         let (exec, ()) = tokio::join!(run, reply);
         let value: Value = serde_json::from_str(&exec.unwrap().0).unwrap();
 
-        assert_eq!(value["answers"]["Q1"]["files"][0]["name"], "车票-0513.pdf");
+        assert_eq!(value["answers"]["Q1"]["files"][0]["fileName"], "车票-0513.pdf");
         assert!(
             value["answers"]["Q1"].get("value").is_none(),
             "没有选项就没有 label/value，只留 files"
@@ -736,6 +761,116 @@ mod tests {
             !value["unanswered"].as_array().unwrap().contains(&json!("Q1")),
             "只传了文件的题不算未答"
         );
+    }
+
+    #[tokio::test]
+    async fn an_answered_file_carries_the_same_fields_as_a_composer_attachment() {
+        // The card infers kind/mime at upload time, exactly like the composer;
+        // the answer echoes them without reading the attachment directory.
+        let _data = crate::test_support::isolate_app_data_dir();
+
+        let state = AppState::new();
+        let stream = crate::models::ChatStreamSender::unbound("conv-ask-summary", "user-1");
+        let cancel = CancellationToken::new();
+        let deferred = AtomicBool::new(false);
+        let tc = ask_call("call-summary");
+        let run = dispatch_ask_user(
+            &stream,
+            &state,
+            &tc,
+            upload_questions(),
+            &cancel,
+            &None,
+            "conv-ask-summary",
+            "msg-1",
+            "/tmp",
+            &deferred,
+        );
+        let reply = answer(
+            &state,
+            "call-summary",
+            crate::tools::ask_user::AskUserSubmission {
+                selected: vec!["Q1=upload".into()],
+                files: vec![attached("车票-0513.pdf")],
+            },
+        );
+        let (exec, ()) = tokio::join!(run, reply);
+        let value: Value = serde_json::from_str(&exec.unwrap().0).unwrap();
+        let file = &value["answers"]["Q1"]["files"][0];
+
+        assert_eq!(file["attachmentId"], "65616119307b");
+        assert_eq!(file["fileName"], "车票-0513.pdf");
+        assert_eq!(file["kind"], "document");
+        assert_eq!(file["mimeType"], "application/pdf");
+        assert_eq!(file["sizeBytes"], 980);
+        assert!(
+            file["ref"].as_str().unwrap_or("").starts_with("pointer-media://"),
+            "ref 与对话框附件同一形态"
+        );
+        assert!(file.get("sandboxPath").is_none(), "sandboxPath 已移除");
+    }
+
+    #[tokio::test]
+    async fn a_card_without_metadata_still_reads_the_stored_file() {
+        // A card that predates kind/mimeType only sends name/size/ref; rebuild
+        // the rest from the stored file instead of echoing empty fields.
+        let _data = crate::test_support::isolate_app_data_dir();
+        let src_dir = std::env::temp_dir().join(format!("ask-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("车票-0513.pdf");
+        std::fs::write(&src, b"pdf-bytes").unwrap();
+        let rel =
+            crate::media::store::save_attachment_from_path("conv-ask-legacy", &src, "车票-0513.pdf")
+                .expect("附件落盘");
+
+        let state = AppState::new();
+        let stream = crate::models::ChatStreamSender::unbound("conv-ask-legacy", "user-1");
+        let cancel = CancellationToken::new();
+        let deferred = AtomicBool::new(false);
+        let tc = ask_call("call-legacy");
+        let run = dispatch_ask_user(
+            &stream,
+            &state,
+            &tc,
+            upload_questions(),
+            &cancel,
+            &None,
+            "conv-ask-legacy",
+            "msg-1",
+            "/tmp",
+            &deferred,
+        );
+        let reply = answer(
+            &state,
+            "call-legacy",
+            crate::tools::ask_user::AskUserSubmission {
+                selected: vec!["Q1=upload".into()],
+                files: vec![crate::tools::ask_user::AskUserFile {
+                    question_id: "Q1".into(),
+                    name: "车票-0513.pdf".into(),
+                    size_bytes: 9,
+                    ref_uri: format!("pointer-media://{rel}"),
+                    attachment_id: None,
+                    kind: None,
+                    mime_type: None,
+                    storage_rel_path: None,
+                }],
+            },
+        );
+        let (exec, ()) = tokio::join!(run, reply);
+        let value: Value = serde_json::from_str(&exec.unwrap().0).unwrap();
+        let file = &value["answers"]["Q1"]["files"][0];
+
+        assert_eq!(file["kind"], "document", "从落盘文件重建类型");
+        assert_eq!(file["mimeType"], "application/pdf");
+        assert_eq!(file["sizeBytes"], 9);
+        assert_eq!(
+            file["attachmentId"].as_str().unwrap_or("").len(),
+            12,
+            "短 id 仍从落盘文件名推出"
+        );
+
+        let _ = std::fs::remove_dir_all(&src_dir);
     }
 }
 

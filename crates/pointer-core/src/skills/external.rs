@@ -707,7 +707,7 @@ pub fn import_skill_zip_to(
 
     // Re-import replaces the user-library copy (same as directory import).
     // Skipping "already loaded" ids used to swallow auto_enable: the tool
-    // returned skipped-only, dispatch never wrote agentSkillOverrides.
+    // returned skipped-only, dispatch never wrote agentSkillState.
     let mut seen_in_zip = HashSet::new();
     let mut imported = Vec::new();
     let mut skipped = Vec::new();

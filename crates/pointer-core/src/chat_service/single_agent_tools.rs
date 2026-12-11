@@ -65,7 +65,7 @@ pub(super) async fn run_single_agent_tool_pass(
                 instance_scope: req.instance_scope,
                 allow_agents: req.allow_agents,
                 enabled_skill_ids: req.enabled_skill_ids,
-                agent_skill_overrides: req.agent_skill_overrides,
+                agent_skill_state: req.agent_skill_state,
                 agent_trace: req.agent_trace,
                 file_tool_lead_for_invoke: req.file_tool_lead_for_invoke,
                 lead_agent_id: req.lead_agent_id,

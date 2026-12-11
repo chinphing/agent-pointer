@@ -76,8 +76,6 @@ pub struct WebhookIngressBody {
     pub lead_agent_id: Option<String>,
     pub idempotency_key: Option<String>,
     #[serde(default)]
-    pub enabled_skill_ids: Vec<String>,
-    #[serde(default)]
     pub workspace_root: String,
     #[serde(default)]
     pub blocking: bool,

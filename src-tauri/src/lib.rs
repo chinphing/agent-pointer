@@ -580,6 +580,7 @@ pub fn run() {
             commands::list_skills,
             commands::list_available_org_skills,
             commands::reload_skill_meta,
+            commands::get_effective_skill_ids,
             commands::import_skill_zip,
             commands::probe_external_skills,
             commands::import_external_skills,

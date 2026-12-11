@@ -1532,6 +1532,7 @@
     "enabled": "On",
     "disabled": "Off",
     "enabledCount": "Enabled {enabled} / {total}",
+    "missingCount": "{count} enabled skill(s) are not on this machine (not downloaded or hidden by policy) and won't be injected",
     "scope": "Scope",
     "searchPlaceholder": "Search name, description, or tags",
     "searchDirectory": "Search skill directories",

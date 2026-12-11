@@ -375,8 +375,7 @@ impl DispatchService {
                 state.clone(),
                 desktop_conv_id.clone(),
                 history,
-                Vec::new(),
-                // Empty → run_chat loads agentSkillOverrides from user_settings.
+                // Empty → run_chat loads agentSkillState from user_settings.
                 std::collections::HashMap::new(),
                 lead_agent,
                 None,

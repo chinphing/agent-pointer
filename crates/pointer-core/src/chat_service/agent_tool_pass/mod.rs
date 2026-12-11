@@ -1085,7 +1085,7 @@ async fn run_self_fork_wave(
                     0u32,
                     lead.allow_agents.to_vec(),
                     lead.enabled_skill_ids.clone(),
-                    lead.agent_skill_overrides.clone(),
+                    lead.agent_skill_state.clone(),
                 )
             } else if let Some(sub) = pass.ctx.sub.as_ref() {
                 (
@@ -1094,7 +1094,7 @@ async fn run_self_fork_wave(
                     sub.spawn_depth,
                     sub.allow_agents.to_vec(),
                     Vec::new(),
-                    (*sub.agent_skill_overrides).clone(),
+                    (*sub.agent_skill_state).clone(),
                 )
             } else {
                 return Err(anyhow!(
@@ -1156,7 +1156,7 @@ async fn run_self_fork_wave(
                     task: invocation.task,
                     source: invocation.source,
                     enabled_skill_ids: enabled_skill_ids.clone(),
-                    agent_skill_overrides: skill_overrides.clone(),
+                    agent_skill_state: skill_overrides.clone(),
                     child_spawn_depth: invocation.child_spawn_depth,
                     max_spawn_depth: invocation.max_spawn_depth,
                     issuer_chain: pass
@@ -1318,7 +1318,7 @@ async fn run_self_fork_wave(
                             task: input.task.clone(),
                             source: input.source.clone(),
                             enabled_skill_ids: input.enabled_skill_ids.clone(),
-                            agent_skill_overrides: input.agent_skill_overrides.clone(),
+                            agent_skill_state: input.agent_skill_state.clone(),
                             child_spawn_depth: input.child_spawn_depth,
                             max_spawn_depth: input.max_spawn_depth,
                             host_trace_id: input.host_trace_id.clone(),

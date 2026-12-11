@@ -67,7 +67,7 @@ pub struct LeadToolPassConfig<'a> {
     pub instance_scope: &'a AgentInstanceScope,
     pub allow_agents: &'a [String],
     pub enabled_skill_ids: &'a mut Vec<String>,
-    pub agent_skill_overrides: &'a std::collections::HashMap<String, Vec<String>>,
+    pub agent_skill_state: &'a crate::models::AgentSkillState,
     pub agent_trace: &'a mut Vec<AgentTrace>,
     pub file_tool_lead_for_invoke: AgentProfile,
     pub lead_agent_id: &'a str,
@@ -77,7 +77,7 @@ pub struct LeadToolPassConfig<'a> {
 pub struct SubToolPassConfig<'a> {
     pub task: &'a AgentTask,
     pub allow_agents: &'a [String],
-    pub agent_skill_overrides: &'a std::collections::HashMap<String, Vec<String>>,
+    pub agent_skill_state: &'a crate::models::AgentSkillState,
     pub instance_scope: &'a AgentInstanceScope,
     /// This sub-agent's own owner chain (root-most ancestor first, ending with
     /// its own instance id). Empty = lead. Children spawned from here extend it.
@@ -142,7 +142,7 @@ pub struct LeadSingleToolPassRequest<'a> {
     pub history: &'a mut Vec<ChatMessage>,
     pub allow_agents: &'a [String],
     pub enabled_skill_ids: &'a mut Vec<String>,
-    pub agent_skill_overrides: &'a std::collections::HashMap<String, Vec<String>>,
+    pub agent_skill_state: &'a crate::models::AgentSkillState,
     pub provider: &'a OpenAIProvider,
     pub tool_approval_mode: &'a str,
     pub tool_budget: &'a mut SessionToolBudget,

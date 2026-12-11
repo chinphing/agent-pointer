@@ -22,6 +22,20 @@ use crate::web_request_auth::WebSessionAuth;
 
 const TERMINAL_SCOPE_SEP: &str = "\u{1f}ptr_tool_scope\u{1f}";
 
+/// 某个 agent 的最终技能启用结果（UI 与运行时同源）。
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveSkillIds {
+    /// 实际解析的 agent id（请求的 agent 不存在时回落到默认 agent）。
+    pub agent_id: String,
+    /// 最终启用列表，已排序去重。
+    pub ids: Vec<String>,
+    /// 启用列表里注册表没有的 id：包没下载或被企业策略隐藏。
+    pub missing: Vec<String>,
+    /// 注册表里企业 `activation = default_on` 的技能 id。
+    pub default_enabled: Vec<String>,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ToolExecutionScope {
     pub conversation_id: String,
@@ -531,7 +545,7 @@ fn restart_global_mcp_session(
     }
 }
 
-/// 把当前 Enabled 插件的注册技能幂等合并进 general 的 agentSkillOverrides（落盘）。
+/// 把当前 Enabled 插件的注册技能幂等合并进 general 的 agentSkillState（落盘）。
 /// 独立自由函数：`AppState::new` 阶段实例尚未构造完成，可直接基于 registry 调用。
 fn reconcile_enabled_plugin_skills(
     skills: &crate::skills::SkillRegistry,
@@ -556,13 +570,13 @@ fn reconcile_enabled_plugin_skills(
             .filter(|s| s.plugin_id.as_deref() == Some(plugin_id.as_str()))
             .map(|s| s.id.clone())
             .collect();
-        let overrides = user
-            .agent_skill_overrides
+        let toggles = user
+            .agent_skill_state
             .entry("general".to_string())
             .or_default();
         for id in &skill_ids {
-            if !overrides.contains(id) {
-                overrides.push(id.clone());
+            if toggles.get(id) != Some(&crate::models::SkillToggle::On) {
+                toggles.insert(id.clone(), crate::models::SkillToggle::On);
                 changed = true;
             }
         }
@@ -894,6 +908,51 @@ impl AppState {
         }
     }
 
+    /// 设置页 / UI 需要的「这个 agent 最终会用哪些技能」。
+    ///
+    /// 与 [`crate::agents::AgentOrchestrator::build_plan`] 共用
+    /// [`crate::agents::resolve_skill_ids`]：同一份 `agentSkillState` +
+    /// `defaultSkillIds` + 企业 `default_on`，不允许 UI 与运行时各算一套。
+    pub fn effective_skill_ids_for(
+        &self,
+        session_user_id: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<EffectiveSkillIds> {
+        let settings = self.load_user_settings_for(Some(session_user_id));
+        let agents = self.agents_for(session_user_id);
+        let agent = agents
+            .get(agent_id)
+            .or_else(|| agents.get(crate::agents::DEFAULT_AGENT_ID))
+            .ok_or_else(|| anyhow::anyhow!("未找到 Agent: {agent_id}"))?;
+        let skills = self.skills_for(session_user_id);
+        let default_enabled = skills.default_enabled_ids();
+        let ids = crate::agents::resolve_skill_ids(
+            &agent.def(),
+            &[],
+            &settings.agent_skill_state,
+            &default_enabled,
+        );
+        let missing = ids
+            .iter()
+            .filter(|id| skills.get(id).is_none())
+            .cloned()
+            .collect();
+        Ok(EffectiveSkillIds {
+            agent_id: agent.def().id.clone(),
+            ids,
+            missing,
+            default_enabled,
+        })
+    }
+
+    /// 设置页入口：按当前绑定用户重扫注册表后解析，保证与列表同源。
+    pub fn effective_skill_ids_for_ui(&self, agent_id: &str) -> anyhow::Result<EffectiveSkillIds> {
+        let (env, _user_env) = self.settings_user_env()?;
+        self.scan_skills_for_ui(env.as_ref())?;
+        let uid = self.runtime_settings_user_id().unwrap_or_default();
+        self.effective_skill_ids_for(&uid, agent_id)
+    }
+
     /// 按 PluginRegistry 当前状态装配已启用插件（幂等）：对每个 `Enabled` 插件
     /// 注册能力到 tools/skills/agents/extensions；其余状态先按 plugin_id 注销。
     /// enable/disable/uninstall 后调用（由 server/Tauri 命令层驱动）。
@@ -1148,7 +1207,7 @@ impl AppState {
         Ok(count)
     }
 
-    /// 遍历当前 Enabled 插件，把其注册技能幂等合并进 general 的 agentSkillOverrides。
+    /// 遍历当前 Enabled 插件，把其注册技能幂等合并进 general 的 agentSkillState。
     fn reconcile_enabled_plugin_skills(&self) -> anyhow::Result<()> {
         reconcile_enabled_plugin_skills(&self.skills(), &self.plugins, &bound_plugin_scope())
     }
@@ -1223,14 +1282,14 @@ impl AppState {
             return Ok(());
         }
         let mut user = self.load_user_settings();
-        let overrides = user
-            .agent_skill_overrides
+        let toggles = user
+            .agent_skill_state
             .entry("general".to_string())
             .or_default();
         let mut changed = false;
         for id in &skill_ids {
-            if !overrides.contains(id) {
-                overrides.push(id.clone());
+            if toggles.get(id) != Some(&crate::models::SkillToggle::On) {
+                toggles.insert(id.clone(), crate::models::SkillToggle::On);
                 changed = true;
             }
         }
@@ -1310,10 +1369,10 @@ impl AppState {
         }
         let mut user = self.load_user_settings();
         let mut changed = false;
-        for ids in user.agent_skill_overrides.values_mut() {
-            let before = ids.len();
-            ids.retain(|s| !skill_ids.contains(s));
-            if ids.len() != before {
+        for toggles in user.agent_skill_state.values_mut() {
+            let before = toggles.len();
+            toggles.retain(|id, _| !skill_ids.contains(id));
+            if toggles.len() != before {
                 changed = true;
             }
         }
@@ -1784,18 +1843,10 @@ impl AppState {
         crate::i18n::resolve_ui_locale(&self.load_user_settings().ui_locale)
     }
 
-    /// Deprecated legacy field accessor. Skill resolve no longer uses
-    /// `enabledSkillIds`; prefer [`Self::default_run_agent_skill_overrides`].
-    pub fn default_run_enabled_skill_ids(&self) -> Vec<String> {
-        Vec::new()
-    }
-
     /// Per-agent skill overrides for automated runs (IM, cron, webhook) and UI
     /// requests that omit an explicit override map.
-    pub fn default_run_agent_skill_overrides(
-        &self,
-    ) -> std::collections::HashMap<String, Vec<String>> {
-        self.load_user_settings().agent_skill_overrides
+    pub fn default_run_agent_skill_state(&self) -> crate::models::AgentSkillState {
+        self.load_user_settings().agent_skill_state
     }
 
     pub fn active_platform_auth(&self) -> Arc<crate::platform_auth::PlatformAuthManager> {
@@ -2129,7 +2180,7 @@ impl AppState {
 
         // Build the disk-bound user slice from role rules.
         // 个人字段同样按 payload 的**键存在性**合并：只发 `{"theme":...}` 时
-        // `uiLocale` / `enabledSkillIds` / `agentSkillOverrides` / `globalMcpServers`
+        // `uiLocale` / `enabledSkillIds` / `agentSkillState` / `globalMcpServers`
         // 保留现值，显式 `[]` / `null` / `""` 才清空（字段清单只有 `copy_personal_fields` 一份）。
         let mut to_user = existing.clone();
         match payload_keys {
@@ -3100,7 +3151,7 @@ mod active_main_task_board_tests {
         assert!(!disabled.enabled, "返回值应标记未启用");
     }
 
-    /// 插件启用后：其技能自动加入 general 的 agentSkillOverrides（落盘），
+    /// 插件启用后：其技能自动加入 general 的 agentSkillState（落盘），
     /// 且来源标注带 plugin_id（前端据此显示「插件 · superpowers」）。
     #[test]
     fn plugin_enable_auto_enables_plugin_skills() {
@@ -3127,28 +3178,29 @@ mod active_main_task_board_tests {
         // 自动加入 general 启用列表并落盘
         let user = state.load_user_settings();
         let general = user
-            .agent_skill_overrides
+            .agent_skill_state
             .get("general")
             .cloned()
             .unwrap_or_default();
-        assert!(
-            general.contains(&"demo-skill".to_string()),
+        assert_eq!(
+            general.get("demo-skill"),
+            Some(&crate::models::SkillToggle::On),
             "general={general:?}"
         );
 
-        // 再次 enable 幂等（不重复追加）
+        // 再次 enable 幂等（BTreeMap 天然去重）
         state.plugin_enable(plugin_id).expect("enable again");
         let user2 = state.load_user_settings();
         let general2 = user2
-            .agent_skill_overrides
+            .agent_skill_state
             .get("general")
             .cloned()
             .unwrap_or_default();
-        let count = general2
-            .iter()
-            .filter(|s| s.as_str() == "demo-skill")
-            .count();
-        assert_eq!(count, 1, "idempotent: general2={general2:?}");
+        assert_eq!(
+            general2.get("demo-skill"),
+            Some(&crate::models::SkillToggle::On),
+            "idempotent: general2={general2:?}"
+        );
     }
 
     /// 禁用后重新启用：技能再次注册回 registry，且仍处于启用状态（幂等恢复）。
@@ -3165,46 +3217,44 @@ mod active_main_task_board_tests {
         state.plugins.scan_bound().expect("scan");
         state.plugin_enable(plugin_id).expect("enable");
         assert!(state.skills().get("demo-skill").is_some());
-        assert!(state
-            .load_user_settings()
-            .agent_skill_overrides
-            .get("general")
-            .cloned()
-            .unwrap_or_default()
-            .contains(&"demo-skill".to_string()));
+        assert_eq!(
+            state
+                .load_user_settings()
+                .agent_skill_state
+                .get("general")
+                .and_then(|toggles| toggles.get("demo-skill")),
+            Some(&crate::models::SkillToggle::On)
+        );
 
-        // 禁用：技能从 registry 注销；启用列表保留（设计：禁用不清理）
+        // 禁用：技能从 registry 注销；开关表保留（设计：禁用不清理）
         state.plugin_disable(plugin_id).expect("disable");
         assert!(state.skills().get("demo-skill").is_none());
-        assert!(state
-            .load_user_settings()
-            .agent_skill_overrides
-            .get("general")
-            .cloned()
-            .unwrap_or_default()
-            .contains(&"demo-skill".to_string()));
+        assert_eq!(
+            state
+                .load_user_settings()
+                .agent_skill_state
+                .get("general")
+                .and_then(|toggles| toggles.get("demo-skill")),
+            Some(&crate::models::SkillToggle::On)
+        );
 
-        // 重新启用：技能恢复注册 + 仍在启用列表（幂等不重复）
+        // 重新启用：技能恢复注册 + 仍在开关表（幂等）
         state.plugin_enable(plugin_id).expect("enable again");
         assert!(state.skills().get("demo-skill").is_some());
         let general = state
             .load_user_settings()
-            .agent_skill_overrides
+            .agent_skill_state
             .get("general")
             .cloned()
             .unwrap_or_default();
-        assert!(
-            general.contains(&"demo-skill".to_string()),
+        assert_eq!(
+            general.get("demo-skill"),
+            Some(&crate::models::SkillToggle::On),
             "general={general:?}"
         );
-        let count = general
-            .iter()
-            .filter(|s| s.as_str() == "demo-skill")
-            .count();
-        assert_eq!(count, 1, "no dup: general={general:?}");
     }
 
-    /// 卸载插件后：其技能从所有 agent 的 agentSkillOverrides 移除（落盘），
+    /// 卸载插件后：其技能从所有 agent 的 agentSkillState 移除（落盘），
     /// 技能 registry 注销；重新安装启用可再次自动加入。
     #[test]
     fn plugin_uninstall_removes_plugin_skills_from_overrides() {
@@ -3222,19 +3272,17 @@ mod active_main_task_board_tests {
         // 预置：general 已有 demo-skill；给 coder 也手动加一个
         {
             let mut user = state.load_user_settings();
-            let overrides = user
-                .agent_skill_overrides
+            let general = user
+                .agent_skill_state
                 .entry("general".to_string())
                 .or_default();
-            if !overrides.contains(&"demo-skill".to_string()) {
-                overrides.push("demo-skill".to_string());
-            }
+            general.insert("demo-skill".to_string(), crate::models::SkillToggle::On);
             let coder = user
-                .agent_skill_overrides
+                .agent_skill_state
                 .entry("coder".to_string())
                 .or_default();
-            coder.push("demo-skill".to_string());
-            coder.push("other-skill".to_string());
+            coder.insert("demo-skill".to_string(), crate::models::SkillToggle::On);
+            coder.insert("other-skill".to_string(), crate::models::SkillToggle::On);
             state.save_user_settings(&user).expect("save");
         }
 
@@ -3246,27 +3294,24 @@ mod active_main_task_board_tests {
         // general / coder 中 demo-skill 均被移除，非插件技能保留
         let user = state.load_user_settings();
         let general = user
-            .agent_skill_overrides
+            .agent_skill_state
             .get("general")
             .cloned()
             .unwrap_or_default();
         assert!(
-            !general.contains(&"demo-skill".to_string()),
+            !general.contains_key("demo-skill"),
             "general={general:?}"
         );
         let coder = user
-            .agent_skill_overrides
+            .agent_skill_state
             .get("coder")
             .cloned()
             .unwrap_or_default();
         assert!(
-            !coder.contains(&"demo-skill".to_string()),
+            !coder.contains_key("demo-skill"),
             "coder={coder:?}"
         );
-        assert!(
-            coder.contains(&"other-skill".to_string()),
-            "coder={coder:?}"
-        );
+        assert!(coder.contains_key("other-skill"), "coder={coder:?}");
     }
 
     #[test]
@@ -3776,9 +3821,9 @@ mod active_main_task_board_tests {
 
     /// 用户层（个人字段）同样按 payload 的**键存在性**合并。
     ///
-    /// 现场故障：`PUT {"theme":"light"}` 让 `uiLocale` / `enabledSkillIds` /
-    /// `agentSkillOverrides` / `globalMcpServers` 全部回落到默认值（技能被重置、
-    /// 语言偏好被清）。现在只替换 payload 出现的键，显式 `[]` 仍然能清空。
+    /// 现场故障：`PUT {"theme":"light"}` 让 `uiLocale` / `agentSkillState` /
+    /// `globalMcpServers` 全部回落到默认值（技能被重置、语言偏好被清）。现在只替换
+    /// payload 出现的键，显式 `[]` 仍然能清空。
     #[test]
     fn partial_settings_payload_keeps_personal_fields() {
         let _guard = isolate_app_data_dir();
@@ -3795,9 +3840,13 @@ mod active_main_task_board_tests {
         seed.ui_locale = "zh-CN".into();
         seed.user_nickname = Some("阿伟".into());
         seed.play_sound_on_finish = true;
-        seed.enabled_skill_ids = vec!["pdf".into()];
-        seed.agent_skill_overrides
-            .insert("general".into(), vec!["docx".into()]);
+        seed.agent_skill_state.insert(
+            "general".into(),
+            std::collections::BTreeMap::from([(
+                "docx".into(),
+                crate::models::SkillToggle::On,
+            )]),
+        );
         seed.global_mcp_servers = vec![crate::plugins::manifest::McpServerDecl {
             name: "local-db".into(),
             transport: "stdio".into(),
@@ -3825,33 +3874,26 @@ mod active_main_task_board_tests {
         assert_eq!(after.user_nickname.as_deref(), Some("阿伟"));
         assert!(after.play_sound_on_finish);
         assert_eq!(
-            after.enabled_skill_ids,
-            vec!["pdf".to_string()],
-            "未提供 enabledSkillIds 不得重置成默认技能列表"
-        );
-        assert_eq!(
-            after.agent_skill_overrides.get("general"),
-            Some(&vec!["docx".to_string()])
+            after
+                .agent_skill_state
+                .get("general")
+                .and_then(|toggles| toggles.get("docx")),
+            Some(&crate::models::SkillToggle::On)
         );
         assert_eq!(after.global_mcp_servers.len(), 1);
         assert_eq!(after.global_mcp_servers[0].name, "local-db");
 
-        // 2. 显式 `"enabledSkillIds": []` 是主动清空 —— 只清这一个字段。
+        // 2. 显式 `"agentSkillState": {}` 是主动清空 —— 只清这一个字段。
         state
-            .update_user_settings_from_json(&serde_json::json!({ "enabledSkillIds": [] }))
-            .expect("clear enabled skills");
+            .update_user_settings_from_json(&serde_json::json!({ "agentSkillState": {} }))
+            .expect("clear agent skill state");
         let cleared = state.load_user_settings_for(Some(uid));
         assert!(
-            cleared.enabled_skill_ids.is_empty(),
-            "显式空数组必须能清空"
+            cleared.agent_skill_state.is_empty(),
+            "显式空对象必须能清空"
         );
         assert_eq!(cleared.theme, "light");
         assert_eq!(cleared.ui_locale, "zh-CN");
-        assert_eq!(
-            cleared.agent_skill_overrides.get("general"),
-            Some(&vec!["docx".to_string()]),
-            "未提供的 agentSkillOverrides 仍保留"
-        );
         assert_eq!(cleared.global_mcp_servers.len(), 1);
 
         // 3. 完整个人字段 payload：正常替换。
@@ -3861,8 +3903,7 @@ mod active_main_task_board_tests {
                 "uiLocale": "en",
                 "userNickname": "Bob",
                 "playSoundOnFinish": false,
-                "enabledSkillIds": ["xlsx"],
-                "agentSkillOverrides": { "general": ["pdf"] },
+                "agentSkillState": { "general": { "pdf": "on" } },
                 "globalMcpServers": []
             }))
             .expect("full personal save");
@@ -3871,10 +3912,12 @@ mod active_main_task_board_tests {
         assert_eq!(replaced.ui_locale, "en");
         assert_eq!(replaced.user_nickname.as_deref(), Some("Bob"));
         assert!(!replaced.play_sound_on_finish);
-        assert_eq!(replaced.enabled_skill_ids, vec!["xlsx".to_string()]);
         assert_eq!(
-            replaced.agent_skill_overrides.get("general"),
-            Some(&vec!["pdf".to_string()])
+            replaced
+                .agent_skill_state
+                .get("general")
+                .and_then(|toggles| toggles.get("pdf")),
+            Some(&crate::models::SkillToggle::On)
         );
         assert!(
             replaced.global_mcp_servers.is_empty(),
@@ -3926,8 +3969,13 @@ mod active_main_task_board_tests {
         .expect("catalog cache");
 
         let mut seed = UserSettings::default();
-        seed.agent_skill_overrides
-            .insert("general".into(), vec!["travel".into()]);
+        seed.agent_skill_state.insert(
+            "general".into(),
+            std::collections::BTreeMap::from([(
+                "travel".into(),
+                crate::models::SkillToggle::On,
+            )]),
+        );
         state
             .save_user_settings_for(Some(uid), &seed)
             .expect("seed settings");
@@ -3935,8 +3983,8 @@ mod active_main_task_board_tests {
         // 取消勾选：差集驱动后台删包。
         let mut cleared = seed.clone();
         cleared
-            .agent_skill_overrides
-            .insert("general".into(), Vec::new());
+            .agent_skill_state
+            .insert("general".into(), std::collections::BTreeMap::new());
         state
             .update_user_settings_for_payload(Some(uid), cleared, None)
             .expect("save without the skill");
@@ -5062,6 +5110,52 @@ mod skills_ui_bind_tests {
         );
     }
 
+    /// IPC 与 build_plan 必须同源：UI 显示的启用列表 = 运行时实际注入的列表。
+    #[test]
+    fn effective_skill_ids_match_build_plan() {
+        let _guard = isolate_app_data_dir();
+        let uid = "effective-skills-user";
+        let state = desktop_state(uid);
+        let mut user = crate::models::UserSettings::default();
+        user.agent_skill_state.insert(
+            "general".to_string(),
+            std::collections::BTreeMap::from([
+                ("pdf".to_string(), crate::models::SkillToggle::On),
+                ("docx".to_string(), crate::models::SkillToggle::On),
+            ]),
+        );
+        crate::storage::save_user_settings_for(uid, &user).expect("save settings");
+
+        let effective = state
+            .effective_skill_ids_for(uid, "general")
+            .expect("effective skill ids");
+        assert_eq!(effective.agent_id, "general");
+        // 开关只加不减：general 自带的默认技能仍在，pdf/docx 作为 `on` 追加。
+        assert!(effective.ids.iter().any(|id| id == "pdf"));
+        assert!(effective.ids.iter().any(|id| id == "docx"));
+        assert!(effective.ids.iter().any(|id| id == "skill-manager"));
+
+        let agents = state.agents_for(uid);
+        let skills = state.skills_for(uid);
+        let tools = crate::tools::ToolRegistry::new();
+        let store = std::sync::Arc::new(crate::task_board::TaskBoardStore::new());
+        crate::tools::builtin::register_all(&tools, store);
+        let plan = crate::agents::AgentOrchestrator::build_plan(
+            &agents,
+            &skills,
+            crate::env::process_io().as_ref(),
+            &tools,
+            &[],
+            &user.agent_skill_state,
+            Some("general"),
+            crate::models::ComputerDelegation::Confirm,
+        );
+        assert_eq!(
+            effective.ids, plan.resolved_skill_ids,
+            "IPC 与 build_plan 必须给出同一份启用列表"
+        );
+    }
+
     #[test]
     fn available_org_skills_for_ui_empty_catalog_is_empty() {
         let _guard = isolate_app_data_dir();
@@ -5127,8 +5221,13 @@ mod skills_ui_bind_tests {
 
         // 员工勾选过它：平台技能未启用就不进注册表（与运行时同一口径）。
         let mut user = crate::models::UserSettings::default();
-        user.agent_skill_overrides
-            .insert("general".to_string(), vec!["travel".to_string()]);
+        user.agent_skill_state.insert(
+            "general".to_string(),
+            std::collections::BTreeMap::from([(
+                "travel".to_string(),
+                crate::models::SkillToggle::On,
+            )]),
+        );
         crate::storage::save_user_settings_for(uid, &user).expect("save settings");
 
         // 先按沙箱档位建布局：宿主侧的桶必须是**空真实目录**，否则这条用例测不到 overlay。

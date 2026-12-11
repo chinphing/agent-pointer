@@ -430,6 +430,30 @@ pub struct ChargeResult {
     pub balance: i64,
     /// true = 这个 `external_ref` 之前已经入过账，本次没有扣钱。
     pub duplicated: bool,
+    /// true = 这个模型没配费率，本次按 0 元入账（只有 `AllowUnpriced` 才会出现）。
+    pub unpriced: bool,
+}
+
+/// 「算不出钱」时怎么办。
+///
+/// 三种情况共用后面同一条入账路径（扣钱 + 写 `wallet_ledger` + `external_ref` 幂等），
+/// 差别只在这里——所以用户自带 key、漏配费率的上报也能被唯一索引挡住重放。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChargePolicy {
+    /// 必须按费率扣费；没配费率就报错（管理端手工扣费走这个）。
+    Priced,
+    /// 没配费率时按 0 元入账：漏配是管理端的问题，不该让客户端一直重试。
+    AllowUnpriced,
+    /// 一律 0 元入账，不看费率（用户自带 key，平台不该扣钱）。
+    Free,
+}
+
+/// 缺费率的错误文案。`charge_with_ref` 的报错和上报响应的 `warning` 共用一份，
+/// 免得两处说法慢慢跑偏。
+pub fn model_price_missing_message(model: &str) -> String {
+    format!(
+        "model_price_missing: 模型 {model} 没有配置费率，已拒绝计费（先在管理端「计费」里填费率）"
+    )
 }
 
 pub async fn charge(
@@ -439,7 +463,16 @@ pub async fn charge(
     model: &str,
     tokens: UsageTokens,
 ) -> Result<(i64, i64)> {
-    let out = charge_with_ref(store, tenant_id, user_id, model, tokens, None).await?;
+    let out = charge_with_ref(
+        store,
+        tenant_id,
+        user_id,
+        model,
+        tokens,
+        None,
+        ChargePolicy::Priced,
+    )
+    .await?;
     Ok((out.cost, out.balance))
 }
 
@@ -471,6 +504,9 @@ async fn balance_for_ref(
 /// 命中时返回 `duplicated = true` 和当前余额，调用方按成功处理即可。
 ///
 /// 没有幂等键时行为与原来一致（照常扣费）。
+///
+/// `policy` 决定「算不出钱」时怎么走：**0 元也照常写一条 charge 流水**，
+/// 否则没写流水就等于没有幂等键，重放的用量会被重复记一次。
 pub async fn charge_with_ref(
     store: &AdminStore,
     tenant_id: &str,
@@ -478,14 +514,21 @@ pub async fn charge_with_ref(
     model: &str,
     tokens: UsageTokens,
     external_ref: Option<&str>,
+    policy: ChargePolicy,
 ) -> Result<ChargeResult> {
-    let ratio = price_for(store, tenant_id, model).await?.ok_or_else(|| {
-        anyhow!(
-            "model_price_missing: 模型 {model} 没有配置费率，已拒绝计费（先在管理端「计费」里填费率）"
-        )
-    })?;
-    let base = base_price_micro_per_mb(store).await?;
-    let cost = ratio.cost_micro(tokens.total, base);
+    let ratio = price_for(store, tenant_id, model).await?;
+    let (cost, unpriced) = match (policy, ratio) {
+        // 用户自带 key：连费率都不用看，一分不扣。
+        (ChargePolicy::Free, _) => (0, false),
+        (_, Some(ratio)) => {
+            let base = base_price_micro_per_mb(store).await?;
+            (ratio.cost_micro(tokens.total, base), false)
+        }
+        (ChargePolicy::AllowUnpriced, None) => (0, true),
+        (ChargePolicy::Priced, None) => {
+            return Err(anyhow!(model_price_missing_message(model)));
+        }
+    };
     ensure_wallet(store, tenant_id, user_id).await?;
 
     // 幂等：这次上报之前已经入过账，直接返回当时的结果，不再扣钱。
@@ -498,6 +541,7 @@ pub async fn charge_with_ref(
                 cost: 0,
                 balance,
                 duplicated: true,
+                unpriced,
             });
         }
     }
@@ -540,6 +584,7 @@ pub async fn charge_with_ref(
                     cost: 0,
                     balance,
                     duplicated: true,
+                    unpriced,
                 });
             }
         }
@@ -550,6 +595,7 @@ pub async fn charge_with_ref(
         cost,
         balance: next,
         duplicated: false,
+        unpriced,
     })
 }
 
@@ -664,6 +710,26 @@ mod tests {
 
     async fn store() -> AdminStore {
         AdminStore::connect_in_memory().await.expect("store")
+    }
+
+    /// 某个用户的扣费流水（金额 + 幂等键），按写入顺序。
+    async fn charge_rows(store: &AdminStore, user_id: &str) -> Vec<(i64, Option<String>)> {
+        let rows = store
+            .fetch_all(&format!(
+                "SELECT amount_micro, external_ref FROM wallet_ledger
+                  WHERE user_id = '{user_id}' AND kind = '{KIND_CHARGE}'
+                  ORDER BY created_at, id"
+            ))
+            .await
+            .expect("ledger");
+        rows.into_iter()
+            .map(|row| {
+                (
+                    row.try_get(0).expect("amount"),
+                    row.try_get::<Option<String>, _>(1).expect("ref"),
+                )
+            })
+            .collect()
     }
 
     /// 新用户第一次出现就有 10 元额度，并留下一条 grant 流水。
@@ -869,15 +935,31 @@ mod tests {
             completion: 0,
         };
 
-        let first = charge_with_ref(&store, DEFAULT_TENANT, "u1", "m", tokens, Some("req-1"))
-            .await
-            .expect("first");
+        let first = charge_with_ref(
+            &store,
+            DEFAULT_TENANT,
+            "u1",
+            "m",
+            tokens,
+            Some("req-1"),
+            ChargePolicy::Priced,
+        )
+        .await
+        .expect("first");
         assert!(!first.duplicated, "第一次必须真的扣费");
         assert!(first.cost > 0);
 
-        let again = charge_with_ref(&store, DEFAULT_TENANT, "u1", "m", tokens, Some("req-1"))
-            .await
-            .expect("replay");
+        let again = charge_with_ref(
+            &store,
+            DEFAULT_TENANT,
+            "u1",
+            "m",
+            tokens,
+            Some("req-1"),
+            ChargePolicy::Priced,
+        )
+        .await
+        .expect("replay");
         assert!(again.duplicated, "重放必须被认出来");
         assert_eq!(again.cost, 0, "重放不能扣钱");
         assert_eq!(again.balance, first.balance, "余额必须停在上次扣完的位置");
@@ -889,11 +971,108 @@ mod tests {
         );
 
         // 换一个 request_id 就是新的一次调用，照常扣费
-        let other = charge_with_ref(&store, DEFAULT_TENANT, "u1", "m", tokens, Some("req-2"))
-            .await
-            .expect("different ref");
+        let other = charge_with_ref(
+            &store,
+            DEFAULT_TENANT,
+            "u1",
+            "m",
+            tokens,
+            Some("req-2"),
+            ChargePolicy::Priced,
+        )
+        .await
+        .expect("different ref");
         assert!(!other.duplicated);
         assert_eq!(other.balance, first.balance - first.cost);
+    }
+
+    /// 没配费率的上报也要落一条 0 元 charge 流水。
+    ///
+    /// 0 元流水不是为了算钱，是为了给 `external_ref` 一个落点：唯一索引挡住重放，
+    /// 同一批 token 才不会被记两次用量。
+    #[tokio::test]
+    async fn unpriced_charge_is_recorded_as_zero_and_deduped() {
+        let store = store().await;
+        let balance = ensure_wallet(&store, DEFAULT_TENANT, "u1")
+            .await
+            .expect("wallet");
+        let tokens = UsageTokens {
+            total: 1_000_000,
+            prompt: 1_000_000,
+            completion: 0,
+        };
+
+        let first = charge_with_ref(
+            &store,
+            DEFAULT_TENANT,
+            "u1",
+            "no-such-model",
+            tokens,
+            Some("req-x"),
+            ChargePolicy::AllowUnpriced,
+        )
+        .await
+        .expect("漏配费率也要收下");
+        assert_eq!(first.cost, 0, "没费率就不该扣钱");
+        assert!(first.unpriced, "要告诉调用方这是缺费率");
+        assert!(!first.duplicated);
+        assert_eq!(first.balance, balance, "余额不能动");
+
+        let again = charge_with_ref(
+            &store,
+            DEFAULT_TENANT,
+            "u1",
+            "no-such-model",
+            tokens,
+            Some("req-x"),
+            ChargePolicy::AllowUnpriced,
+        )
+        .await
+        .expect("replay");
+        assert!(again.duplicated, "重放必须被唯一索引认出来");
+        assert_eq!(again.cost, 0);
+
+        let rows = charge_rows(&store, "u1").await;
+        assert_eq!(rows.len(), 1, "0 元也只会有一条流水：{rows:?}");
+        assert_eq!(rows[0].0, 0, "amount_micro 必须是 0");
+        assert_eq!(rows[0].1.as_deref(), Some("req-x"), "幂等键要落库");
+    }
+
+    /// 用户自带 key：配了价也一分不扣（`Free` 连费率都不看）。
+    #[tokio::test]
+    async fn free_policy_does_not_deduct_even_with_price() {
+        let store = store().await;
+        set_price(&store, DEFAULT_TENANT, "m", Ratio::from_ratio(1.0))
+            .await
+            .expect("price");
+        let balance = ensure_wallet(&store, DEFAULT_TENANT, "u1")
+            .await
+            .expect("wallet");
+        let tokens = UsageTokens {
+            total: 1_000_000,
+            prompt: 1_000_000,
+            completion: 0,
+        };
+
+        let out = charge_with_ref(
+            &store,
+            DEFAULT_TENANT,
+            "u1",
+            "m",
+            tokens,
+            Some("req-free"),
+            ChargePolicy::Free,
+        )
+        .await
+        .expect("free");
+        assert_eq!(out.cost, 0, "自带 key 不得扣平台余额");
+        assert!(!out.unpriced, "费率是有的，只是这次不收钱");
+        assert_eq!(out.balance, balance);
+
+        let rows = charge_rows(&store, "u1").await;
+        assert_eq!(rows.len(), 1, "仍然要留一条流水做幂等落点");
+        assert_eq!(rows[0].0, 0);
+        assert_eq!(rows[0].1.as_deref(), Some("req-free"));
     }
 
     /// 没有幂等键时保持原行为（每次都扣）。

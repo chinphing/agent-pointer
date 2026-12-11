@@ -16,7 +16,7 @@ pub mod store;
 
 pub use store::SkillRegistryStore;
 
-/// Bundled skills shipped under repository `skills/`. Keep in sync with frontend `DEFAULT_ENABLED_SKILL_IDS`.
+/// Bundled skills shipped under repository `skills/`. Keep in sync with the `skills/` tree.
 pub const BUNDLED_SKILL_IDS: &[&str] = &[
     "find-skills",
     "dev-env-setup",
@@ -24,9 +24,6 @@ pub const BUNDLED_SKILL_IDS: &[&str] = &[
     "pointer-manager",
     "agent-browser",
 ];
-
-/// Default enabled set for new users — all bundled system skills.
-pub const DEFAULT_ENABLED_SKILL_IDS: &[&str] = BUNDLED_SKILL_IDS;
 
 use crate::models::{SkillDef, SkillImportResult};
 use anyhow::{anyhow, Result};
@@ -76,9 +73,14 @@ impl SkillRegistry {
 
     /// 以目录缓存 + 已启用集合重建注册表。
     ///
-    /// 平台技能（目录缓存里的条目）只有**已启用且包目录存在**才进注册表：
-    /// 未启用的平台技能既不列出、也不注入 `<available_skills>`。员工自己导入的
-    /// 技能（不在目录里）与随包系统技能照旧。
+    /// 平台技能（目录缓存里的条目）进注册表需要满足其一：员工显式启用，或是
+    /// `activation = default_on`。员工关掉某个 `default_on` 技能只影响注入
+    /// （`resolve_skill_ids` 读到该 agent 的 `off`），注册表仍保留它 —— 这样设置页
+    /// 才能把它重新勾回来。员工自己导入的技能（不在目录里）与随包系统技能照旧。
+    ///
+    /// `default_enabled` 由 `external::manifest_to_skill` 按
+    /// `org_sync::is_default_on` 填好；`resolve_skill_ids` 靠它决定是否把企业技能
+    /// 并进 agent 的启用列表。
     fn reload_meta_with_enabled(
         &self,
         env: &dyn crate::env::Environment,
@@ -88,7 +90,11 @@ impl SkillRegistry {
         let platform = org_sync::platform_skill_ids();
         let external: Vec<_> = external
             .into_iter()
-            .filter(|skill| !platform.contains(&skill.id) || enabled.contains(&skill.id))
+            .filter(|skill| {
+                !platform.contains(&skill.id)
+                    || enabled.contains(&skill.id)
+                    || skill.default_enabled
+            })
             .collect();
         let count = external.len();
         let mut g = self.inner.write();
@@ -194,9 +200,22 @@ impl SkillRegistry {
         &self,
         env: &dyn crate::env::Environment,
         ids: &[String],
-    ) -> (Vec<String>, Vec<String>) {
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
         let g = self.inner.read();
-        let selected: Vec<_> = ids.iter().filter_map(|id| g.get(id)).collect();
+        let mut missing = Vec::new();
+        let selected: Vec<_> = ids
+            .iter()
+            .filter_map(|id| match g.get(id) {
+                Some(skill) => Some(skill),
+                None => {
+                    log::warn!(
+                        "skill_resolve: missing id={id}（注册表里没有：检查启用列表、企业默认启用或包是否下载）"
+                    );
+                    missing.push(id.clone());
+                    None
+                }
+            })
+            .collect();
         let mut prompts = Vec::new();
         if !ids.is_empty() {
             prompts.push(build_available_skills_prompt(env, &g, ids));
@@ -210,7 +229,19 @@ impl SkillRegistry {
                 }
             }
         }
-        (prompts, tools)
+        (prompts, tools, missing)
+    }
+
+    /// 注册表里企业标了 `activation = default_on` 的技能 id。
+    ///
+    /// `resolve_skill_ids` 用它把企业默认启用的技能并进各 agent 的启用列表。
+    pub fn default_enabled_ids(&self) -> Vec<String> {
+        self.inner
+            .read()
+            .values()
+            .filter(|skill| skill.default_enabled)
+            .map(|skill| skill.id.clone())
+            .collect()
     }
 
     /// Read skill content.
@@ -543,8 +574,9 @@ mod tests {
             plugin_id: None,
             default_enabled: false,
         });
-        let (prompts, tools) = reg.progressive_context(crate::env::process_io().as_ref(), &["demo".into()]);
+        let (prompts, tools, missing) = reg.progressive_context(crate::env::process_io().as_ref(), &["demo".into(), "ghost".into()]);
         assert_eq!(tools.len(), 2);
+        assert_eq!(missing, vec!["ghost".to_string()], "注册表缺失的 id 要透出");
         let block = &prompts[0];
         assert!(block.contains("<available_skills>"));
         assert!(block.contains("<name>demo</name>"));
@@ -812,8 +844,7 @@ mod tests {
         expected.sort();
         assert_eq!(
             dirs, expected,
-            "update BUNDLED_SKILL_IDS and frontend DEFAULT_ENABLED_SKILL_IDS when adding skills/"
+            "update BUNDLED_SKILL_IDS when adding skills/"
         );
-        assert_eq!(DEFAULT_ENABLED_SKILL_IDS, BUNDLED_SKILL_IDS);
     }
 }

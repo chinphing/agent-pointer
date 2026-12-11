@@ -6,7 +6,6 @@ use crate::dispatcher::TriggerSource;
 use crate::llm_token_stats::{ChatLlmTokenSession, ConversationLlmStats};
 use crate::models::{AgentTrace, ChatMessage, ModelSettings};
 use crate::provider::OpenAIProvider;
-use std::collections::HashMap;
 
 use super::super::session_budget::SessionToolBudget;
 use super::super::sub_agent_prompt::SubAgentDefinitionSource;
@@ -17,7 +16,7 @@ pub struct LeadAgentLoopContext<'a> {
     pub session: SessionRefsArc<'a>,
     pub history: &'a mut Vec<ChatMessage>,
     pub enabled_skill_ids: &'a mut Vec<String>,
-    pub agent_skill_overrides: &'a HashMap<String, Vec<String>>,
+    pub agent_skill_state: &'a crate::models::AgentSkillState,
     pub agent_plan: &'a AgentPlan,
     pub provider: &'a OpenAIProvider,
     pub settings: &'a ModelSettings,
@@ -39,7 +38,7 @@ pub struct SubAgentLoopContext<'a> {
     pub message_id: &'a str,
     pub agent_trace: &'a mut Vec<AgentTrace>,
     pub enabled_skill_ids: &'a [String],
-    pub agent_skill_overrides: &'a HashMap<String, Vec<String>>,
+    pub agent_skill_state: &'a crate::models::AgentSkillState,
     pub task: &'a AgentTask,
     pub definition_source: SubAgentDefinitionSource<'a>,
     /// Explicit `run_subagent` performance tier (`None` = resolve from local settings).
@@ -73,7 +72,7 @@ pub struct SubagentDelegationContext<'a> {
     pub allow_agents: &'a [String],
     pub current_agent_id: &'a str,
     pub enabled_skill_ids: &'a [String],
-    pub agent_skill_overrides: &'a HashMap<String, Vec<String>>,
+    pub agent_skill_state: &'a crate::models::AgentSkillState,
     pub agent_trace: &'a mut Vec<AgentTrace>,
     pub llm_stats: &'a mut ConversationLlmStats,
     pub tool_call_id: &'a str,

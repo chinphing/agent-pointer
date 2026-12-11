@@ -20,9 +20,8 @@ const savingId = ref<string | null>(null)
 
 const availableSkills = computed(() => skillsStore.skills)
 const enabledIds = computed(() => new Set(skillsStore.enabledIdsForAgent(props.agent.id)))
-const enabledCount = computed(() =>
-  availableSkills.value.filter(skill => enabledIds.value.has(skill.id)).length
-)
+const enabledCount = computed(() => enabledIds.value.size)
+const missingIds = computed(() => skillsStore.missingIdsForAgent(props.agent.id))
 const filteredSkills = computed(() => {
   const keyword = query.value.trim().toLowerCase()
   if (!keyword) return availableSkills.value
@@ -34,10 +33,10 @@ const filteredSkills = computed(() => {
 })
 
 onMounted(async () => {
-  if (skillsStore.loaded) return
-  loading.value = true
+  loading.value = !skillsStore.loaded
   try {
-    await skillsStore.load()
+    if (!skillsStore.loaded) await skillsStore.load()
+    await skillsStore.loadEffectiveIds(props.agent.id)
   } finally {
     loading.value = false
   }
@@ -78,14 +77,17 @@ async function resetOverride() {
           <h2 class="text-base font-semibold text-foreground truncate">{{ t('skills.configureForAgent', { name: agentName }) }}</h2>
           <p class="text-[11px] text-muted">
             {{ t('skills.enabledCount', { enabled: enabledCount, total: availableSkills.length }) }}
-            <span v-if="!skillsStore.hasAgentOverride(agent.id)">{{ t('skills.inheritGlobal') }}</span>
+            <span v-if="!skillsStore.hasAgentState(agent.id)">{{ t('skills.inheritGlobal') }}</span>
+          </p>
+          <p v-if="missingIds.length" class="text-[11px] text-amber-600">
+            {{ t('skills.missingCount', { count: missingIds.length }) }}
           </p>
         </div>
         <div class="flex-1" />
         <button
           type="button"
           class="h-8 px-3 rounded-lg border border-border bg-card hover:bg-hover text-xs text-foreground flex items-center gap-1.5 transition-colors disabled:opacity-50"
-          :disabled="!skillsStore.hasAgentOverride(agent.id) || Boolean(savingId)"
+          :disabled="!skillsStore.hasAgentState(agent.id) || Boolean(savingId)"
           @click="resetOverride"
         >
           <RotateCcw class="w-3.5 h-3.5" />

@@ -59,8 +59,7 @@ function defaultTimeoutMessage(timeoutMs: number): string {
 export interface SendChatPayload {
   conversationId: string
   messages: ChatMessage[]
-  enabledSkillIds: string[]
-  agentSkillOverrides?: Record<string, string[]>
+  agentSkillState?: Record<string, Record<string, 'on' | 'off'>>
   toolRoundsUsed?: number
   workspaceRoot?: string
   workspaceInheritDisabled?: boolean
@@ -569,6 +568,15 @@ export async function listAvailableOrgSkills(): Promise<
   import('../types/chat').AvailableOrgSkill[]
 > {
   return await request<import('../types/chat').AvailableOrgSkill[]>('/api/skills/available')
+}
+
+/** 某 agent 的最终技能启用列表（后端解析，UI 与运行时同源）。 */
+export async function getEffectiveSkillIds(
+  agentId: string
+): Promise<import('../types/chat').EffectiveSkillIds> {
+  return await request<import('../types/chat').EffectiveSkillIds>(
+    `/api/skills/effective?agentId=${encodeURIComponent(agentId)}`
+  )
 }
 
 export async function importSkillZip(file: File): Promise<SkillImportResult> {

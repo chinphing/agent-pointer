@@ -542,7 +542,7 @@ function openSourceUrl(url: string) {
             <span>{{ t('chat.s_c308cb') }}</span>
             <span v-if="terminalMeta" class="normal-case tracking-normal">{{ terminalMeta }}</span>
           </div>
-          <pre class="text-[12px] bg-[hsl(var(--code-bg))] rounded-lg p-2.5 border border-border overflow-x-auto text-foreground max-h-64">{{ terminalOutput || '—' }}</pre>
+          <pre class="text-[12px] bg-[hsl(var(--code-bg))] rounded-lg p-2.5 border border-border overflow-x-auto text-foreground font-mono max-h-64">{{ terminalOutput || '—' }}</pre>
         </div>
       </template>
 

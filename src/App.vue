@@ -139,7 +139,6 @@ onMounted(() => {
           return
         }
       }
-      skills.initEnabledFromUserSettings()
       await skills.load()
       await checkExternalSkillsOnBoot()
       await chat.init()

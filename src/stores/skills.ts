@@ -1,14 +1,21 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { importSkillZip, listAvailableOrgSkills, listSkills, reloadSkillMeta } from '../lib/api'
-import type { AvailableOrgSkill, SkillDef, SkillImportResult } from '../types/chat'
+import {
+  getEffectiveSkillIds,
+  importSkillZip,
+  listAvailableOrgSkills,
+  listSkills,
+  reloadSkillMeta
+} from '../lib/api'
+import type {
+  AvailableOrgSkill,
+  EffectiveSkillIds,
+  SkillDef,
+  SkillImportResult
+} from '../types/chat'
 import { GENERAL_AGENT_ID } from '../lib/agentUi'
 import { useSettingsStore } from './settings'
-import { agentsCache, ensureAgentsCatalog } from '../composables/useAgentUi'
-import { missingDefaultSystemSkillIds, missingSystemSkillIds, mergeOrgDefaultOn } from '../lib/skillEnablement'
-
-/** `agentSkillOverrides` 里记录「员工显式关掉的企业技能」的保留键（与 Rust 侧 ORG_OPT_OUT_KEY 一致）。 */
-const ORG_OPT_OUT_KEY = '_orgOptOut'
+import { agentsCache } from '../composables/useAgentUi'
 
 export const useSkillsStore = defineStore('skills', () => {
   const skills = ref<SkillDef[]>([])
@@ -17,29 +24,15 @@ export const useSkillsStore = defineStore('skills', () => {
   /** 正在等待后端下载完成的技能键（id → true），UI 用它显示 loading。 */
   const downloading = ref<Record<string, boolean>>({})
   const loaded = ref(false)
-
-  // ── init / migration ──
-
-  /** One-time migration: move legacy enabledSkillIds into agentSkillOverrides['general']. */
-  function initEnabledFromUserSettings() {
-    const user = useSettingsStore().userSettings
-    const legacy = user.enabledSkillIds
-    if (!legacy || legacy.length === 0) return
-    if (user.agentSkillOverrides?.[GENERAL_AGENT_ID]) return
-    const next = { ...(user.agentSkillOverrides ?? {}) }
-    next[GENERAL_AGENT_ID] = [...legacy]
-    console.info(
-      '[skills] initEnabledFromUserSettings: migrated legacy enabledSkillIds → general override',
-      legacy.length
-    )
-    void useSettingsStore().saveUser({ agentSkillOverrides: next })
-  }
+  /** 每个 agent 的最终启用结果：后端解析，UI 不再自己算。 */
+  const effective = ref<Record<string, EffectiveSkillIds>>({})
 
   // ── helpers ──
 
-  function agentOverrideIds(agentId: string): string[] | undefined {
-    const override = useSettingsStore().userSettings.agentSkillOverrides?.[agentId]
-    return override ? [...override] : undefined
+  /** 该 agent 的显式开关（`on` / `off`），没有记录返回 undefined。 */
+  function agentToggles(agentId: string): Record<string, 'on' | 'off'> | undefined {
+    const toggles = useSettingsStore().userSettings.agentSkillState?.[agentId]
+    return toggles ? { ...toggles } : undefined
   }
 
   /** Resolve the agent's default skill ids from its definition (from AGENT.md). */
@@ -48,43 +41,78 @@ export const useSkillsStore = defineStore('skills', () => {
     return agent ? [...agent.defaultSkillIds] : []
   }
 
-  /** UI effective list: override ?? defaults，再合并企业 `default_on`（员工显式关过的除外）。 */
+  /**
+   * UI effective list。
+   *
+   * 以后端解析结果为准（与运行时 `build_plan` 同一条规则）；IPC 还没回来时用
+   * 「默认 + 开关」顶上（`off` 减、`on` 加），避免首帧空白。不要在这里再合并
+   * 企业默认技能——那会让 UI 与运行时各算一套，正是「配了 12 个只注入 5 个」的来源。
+   */
   function enabledIdsForAgent(agentId: string): string[] {
-    const ids = agentOverrideIds(agentId) ?? agentDefaultSkillIds(agentId)
-    const defaultOn = skills.value.filter(s => s.defaultEnabled).map(s => s.id)
-    return mergeOrgDefaultOn(ids, defaultOn, orgOptOutIds())
+    const resolved = effective.value[agentId]
+    if (resolved) return [...resolved.ids]
+    const ids = new Set(agentDefaultSkillIds(agentId))
+    for (const [id, toggle] of Object.entries(agentToggles(agentId) ?? {})) {
+      if (toggle === 'off') ids.delete(id)
+      else ids.add(id)
+    }
+    return [...ids]
   }
 
-  /** 员工显式关掉的企业技能（存在保留键里，与运行时同一口径）。 */
-  function orgOptOutIds(): string[] {
-    return useSettingsStore().userSettings.agentSkillOverrides?.[ORG_OPT_OUT_KEY] ?? []
+  /** 启用列表里后端找不到的 id（包没下载 / 被策略隐藏）。 */
+  function missingIdsForAgent(agentId: string): string[] {
+    return effective.value[agentId]?.missing ?? []
   }
 
-  function hasAgentOverride(agentId: string): boolean {
+  /** 企业 `activation = default_on` 的技能 id（后端注册表口径）。 */
+  function defaultEnabledIds(agentId: string): string[] {
+    const resolved = effective.value[agentId]
+    if (resolved) return [...resolved.defaultEnabled]
+    return skills.value.filter(skill => skill.defaultEnabled).map(skill => skill.id)
+  }
+
+  function hasAgentState(agentId: string): boolean {
     return Object.prototype.hasOwnProperty.call(
-      useSettingsStore().userSettings.agentSkillOverrides ?? {},
+      useSettingsStore().userSettings.agentSkillState ?? {},
       agentId
     )
   }
 
+  /** 拉一次后端解析结果。失败保留旧值（旧值至少是上一次的正确结果）。 */
+  async function loadEffectiveIds(agentId: string) {
+    try {
+      const resolved = await getEffectiveSkillIds(agentId)
+      effective.value = { ...effective.value, [agentId]: resolved }
+    } catch (e) {
+      console.error('[skills] loadEffectiveIds failed', agentId, e)
+    }
+  }
+
   // ── mutation ──
 
+  /**
+   * 写入某 agent 的目标启用集合：只记「和默认不一致」的项。
+   *
+   * 默认集合 = agent 自带 `defaultSkillIds` + 企业 `default_on`。目标里缺的写 `off`，
+   * 目标里多出来的写 `on`，与默认一致的项不落键——settings.json 只留用户真正动过的。
+   */
   async function setAgentEnabledIds(agentId: string, ids: string[]) {
     const settings = useSettingsStore()
-    const overrides = { ...(settings.userSettings.agentSkillOverrides ?? {}) }
-    const next = [...new Set(ids)]
-    overrides[agentId] = next
-
-    // 企业 `default_on` 的技能被关掉时要记进 opt-out，否则下次合并又给开回来。
-    const optOut = new Set(orgOptOutIds())
-    for (const skill of skills.value) {
-      if (!skill.defaultEnabled) continue
-      if (next.includes(skill.id)) optOut.delete(skill.id)
-      else optOut.add(skill.id)
+    const state = { ...(settings.userSettings.agentSkillState ?? {}) }
+    const next = new Set(ids)
+    const base = new Set([...agentDefaultSkillIds(agentId), ...defaultEnabledIds(agentId)])
+    const toggles: Record<string, 'on' | 'off'> = {}
+    for (const id of base) {
+      if (!next.has(id)) toggles[id] = 'off'
     }
-    overrides[ORG_OPT_OUT_KEY] = [...optOut]
+    for (const id of next) {
+      if (!base.has(id)) toggles[id] = 'on'
+    }
+    if (Object.keys(toggles).length > 0) state[agentId] = toggles
+    else delete state[agentId]
 
-    await settings.saveUser({ agentSkillOverrides: overrides })
+    await settings.saveUser({ agentSkillState: state })
+    await loadEffectiveIds(agentId)
   }
 
   async function toggleForAgent(agentId: string, skillId: string) {
@@ -97,54 +125,11 @@ export const useSkillsStore = defineStore('skills', () => {
 
   async function resetAgentOverride(agentId: string) {
     const settings = useSettingsStore()
-    const overrides = { ...(settings.userSettings.agentSkillOverrides ?? {}) }
-    delete overrides[agentId]
-    await settings.saveUser({ agentSkillOverrides: overrides })
-  }
-
-  /**
-   * Persist missing bundled defaults into agentSkillOverrides so the picker matches
-   * runtime resolve (`override ?? defaults` + merge bundled defaults).
-   */
-  async function ensureSystemSkillsEnabled() {
-    const systemIds = skills.value
-      .filter(s => s.provenance === 'system')
-      .map(s => s.id)
-    if (systemIds.length === 0) return
-    const systemSet = new Set(systemIds)
-    const settings = useSettingsStore()
-    const overrides = { ...(settings.userSettings.agentSkillOverrides ?? {}) }
-    let changed = false
-
-    try {
-      await ensureAgentsCatalog()
-    } catch (e) {
-      console.warn('[skills] ensureSystemSkillsEnabled: agents catalog unavailable', e)
-      return
-    }
-
-    for (const agent of agentsCache.value) {
-      const defaults = agent.defaultSkillIds ?? []
-      if (defaults.length === 0) continue
-      if (!hasAgentOverride(agent.id) && agent.id !== GENERAL_AGENT_ID) continue
-      const current = enabledIdsForAgent(agent.id)
-      const missing =
-        agent.id === GENERAL_AGENT_ID
-          ? missingSystemSkillIds(systemIds, current)
-          : missingDefaultSystemSkillIds(defaults, systemSet, current)
-      if (missing.length === 0) continue
-      console.info(
-        '[skills] ensureSystemSkillsEnabled: merged default system skills into',
-        agent.id,
-        missing
-      )
-      overrides[agent.id] = [...current, ...missing]
-      changed = true
-    }
-
-    if (changed) {
-      await settings.saveUser({ agentSkillOverrides: overrides })
-    }
+    const state = { ...(settings.userSettings.agentSkillState ?? {}) }
+    // 重置 = 回到默认：整个 agent 键删掉，on/off 都不留。
+    delete state[agentId]
+    await settings.saveUser({ agentSkillState: state })
+    await loadEffectiveIds(agentId)
   }
 
   // ── lifecycle ──
@@ -152,7 +137,6 @@ export const useSkillsStore = defineStore('skills', () => {
   async function load(options?: { rescan?: boolean }) {
     try {
       skills.value = options?.rescan ? await reloadSkillMeta() : await listSkills()
-      await ensureSystemSkillsEnabled()
     } catch (e) {
       console.error('skills.load failed', e)
       skills.value = []
@@ -212,7 +196,7 @@ export const useSkillsStore = defineStore('skills', () => {
   /**
    * 勾选 / 取消勾选一条「可启用」技能。
    *
-   * 只走现有的用户设置保存接口：写 `agentSkillOverrides` 后，后端保存路径会
+   * 只走现有的用户设置保存接口：写 `agentSkillState` 后，后端保存路径会
    * 触发 `schedule_org_skill_reconcile`（启用→下载并物化，停用→删包）。
    *
    * 取消勾选要从**所有** agent 的启用列表里删：后端 `enabled` 是各 agent 并集，
@@ -252,17 +236,29 @@ export const useSkillsStore = defineStore('skills', () => {
     }
   }
 
-  /** 把技能从所有 agent 的启用列表里摘掉（保留键不动）。 */
+  /**
+   * 把技能从所有 agent 的启用列表里摘掉。
+   *
+   * 后端 `enabled` 是各 agent 并集，只关当前 agent 删不掉包；所以对每个「当前启用
+   * 了它」的 agent 写 `off`（企业 `default_on` 的也一并写，否则解析又给开回来）。
+   */
   async function disableAvailableForAllAgents(skillId: string) {
     const settings = useSettingsStore()
-    const overrides = { ...(settings.userSettings.agentSkillOverrides ?? {}) }
+    const state = { ...(settings.userSettings.agentSkillState ?? {}) }
+    const agentIds = new Set<string>([
+      ...Object.keys(state),
+      ...agentsCache.value.map(agent => agent.id)
+    ])
     let changed = false
-    for (const [agentId, ids] of Object.entries(overrides)) {
-      if (agentId === ORG_OPT_OUT_KEY || !ids.includes(skillId)) continue
-      overrides[agentId] = ids.filter(id => id !== skillId)
+    for (const agentId of agentIds) {
+      if (!enabledIdsForAgent(agentId).includes(skillId)) continue
+      state[agentId] = { ...(state[agentId] ?? {}), [skillId]: 'off' }
       changed = true
     }
-    if (changed) await settings.saveUser({ agentSkillOverrides: overrides })
+    if (changed) {
+      await settings.saveUser({ agentSkillState: state })
+      await Promise.all([...agentIds].map(id => loadEffectiveIds(id)))
+    }
   }
 
   async function importZip(file: File): Promise<SkillImportResult> {
@@ -289,17 +285,19 @@ export const useSkillsStore = defineStore('skills', () => {
     available,
     downloading,
     loaded,
+    effective,
     load,
     loadAvailable,
+    loadEffectiveIds,
     importZip,
-    agentOverrideIds,
+    agentToggles,
     enabledIdsForAgent,
-    hasAgentOverride,
+    missingIdsForAgent,
+    defaultEnabledIds,
+    hasAgentState,
     setAgentEnabledIds,
     toggleForAgent,
     resetAgentOverride,
-    initEnabledFromUserSettings,
-    ensureSystemSkillsEnabled,
     availableEnabled,
     isDownloading,
     setAvailableEnabled

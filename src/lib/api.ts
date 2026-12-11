@@ -175,8 +175,7 @@ export interface GitStatusResponse {
 export interface SendChatPayload {
   conversationId: string
   messages: ChatMessage[]
-  enabledSkillIds: string[]
-  agentSkillOverrides?: Record<string, string[]>
+  agentSkillState?: Record<string, Record<string, 'on' | 'off'>>
   /** Cumulative single-agent tool rounds before this send. */
   toolRoundsUsed?: number
   /** Per-conversation workspace root for this run. */
@@ -303,6 +302,8 @@ export interface RuntimeApi {
   reloadSkillMeta(): Promise<SkillDef[]>
   /** 企业目录里还没下载的平台技能（设置页「可启用」区）。 */
   listAvailableOrgSkills(): Promise<import('../types/chat').AvailableOrgSkill[]>
+  /** 某 agent 的最终技能启用列表（后端解析，UI 与运行时同源）。 */
+  getEffectiveSkillIds(agentId: string): Promise<import('../types/chat').EffectiveSkillIds>
   importSkillZip(file: File): Promise<SkillImportResult>
   probeExternalSkills(): Promise<import('../types/chat').ExternalSkillsProbeResult>
   importExternalSkills(sourceIds: string[]): Promise<SkillImportResult>
@@ -471,6 +472,7 @@ export const testConnection = api.testConnection
 export const listSkills = api.listSkills
 export const reloadSkillMeta = api.reloadSkillMeta
 export const listAvailableOrgSkills = api.listAvailableOrgSkills
+export const getEffectiveSkillIds = api.getEffectiveSkillIds
 export const importSkillZip = api.importSkillZip
 export const probeExternalSkills = api.probeExternalSkills
 export const importExternalSkills = api.importExternalSkills

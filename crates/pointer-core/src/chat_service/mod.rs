@@ -46,11 +46,13 @@ mod sub_agent_stream;
 mod sub_agent_task_prompt;
 pub(crate) mod sub_message;
 pub use crate::task_board::sub_agent_task_board_store_key;
+pub use session_inner::resolve_turn_agent_skill_state;
 mod util;
 mod worker_followup;
 
 pub type StreamTx = crate::models::ChatStreamSender;
 
 pub use app_state::AppState;
+pub use app_state::EffectiveSkillIds;
 pub use app_state::GlobalMcpView;
 pub use session::run_chat;

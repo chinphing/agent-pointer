@@ -3,7 +3,9 @@
 use crate::agents::{delegatable_sub_agents_system_block, AgentOrchestrator};
 use crate::dispatcher::TriggerSource;
 use crate::llm_token_stats::ChatLlmTokenSession;
-use crate::models::{effective_reasoning_in_messages, ChatMessage, ModelSettings, StreamEvent};
+use crate::models::{
+    effective_reasoning_in_messages, AgentSkillState, ChatMessage, ModelSettings, StreamEvent,
+};
 use crate::provider::OpenAIProvider;
 use anyhow::{anyhow, Result};
 
@@ -13,6 +15,24 @@ use super::session_budget::SessionToolBudget;
 use super::session_model::prepare_session_llm_settings;
 use std::path::Path;
 use std::time::Instant;
+
+/// 回合级技能开关解析：身份已由会话行确定，不再回落到进程级身份或默认值。
+///
+/// 请求显式带开关表时优先（测试 / 接口注入），否则按该用户读设置。
+/// 这是 `agentSkillState` 的**唯一读取点**：入口层（`run_chat`）在拿到会话行
+/// `session_user_id` 之前读，只会得到空表并静默落到 agent 的 `defaultSkillIds`。
+pub fn resolve_turn_agent_skill_state(
+    state: &AppState,
+    session_user_id: &str,
+    request_state: &AgentSkillState,
+) -> AgentSkillState {
+    if !request_state.is_empty() {
+        return request_state.clone();
+    }
+    state
+        .load_user_settings_for(Some(session_user_id))
+        .agent_skill_state
+}
 
 fn settings_have_llm_key(settings: &ModelSettings) -> bool {
     settings.has_key
@@ -174,11 +194,14 @@ async fn run_chat_turn(
     // Leftover pending from a previous turn whose end-of-run flush skipped
     // (expired access token, or refresh failed). Session is fresh now — do not
     // wait until this turn ends.
-    if let Err(e) =
-        crate::token_usage_store::flush_unsent_reports(&state.active_platform_auth()).await
-    {
-        log::warn!("token_usage_store: flush before chat failed: {e}");
-    }
+    // 补发历史积压放到后台：首轮首帧必须先发出去，不能被积压上报堵住。
+    // 失败只记日志，下轮开头（或本轮结束）还会再补。
+    let flush_auth = state.active_platform_auth();
+    tokio::spawn(async move {
+        if let Err(e) = crate::token_usage_store::flush_unsent_reports(&flush_auth).await {
+            log::warn!("token_usage_store: background flush before chat failed: {e}");
+        }
+    });
     let platform_logged_in = state.active_platform_auth().session_view().logged_in;
     let is_automation = req
         .trigger_source
@@ -501,6 +524,10 @@ async fn run_chat_turn(
     // 运行时设置按用户：这里按 uid 显式合并，不依赖 thread-local
     // （tokio 可能在 await 之间把 future 挪到别的线程）。
     crate::storage::apply_user_runtime_overlay_to_model_settings(&mut settings, &session_user_id);
+    // 技能启用的唯一解析入口。身份已由会话行确定，请求未显式带 overrides
+    // （交互聊天、IM、cron 都是空）时按该用户读设置；测试可直接注入。
+    let agent_skill_state =
+        resolve_turn_agent_skill_state(&state, &session_user_id, &req.agent_skill_state);
     if !effective_workspace.trim().is_empty() {
         settings.workspace_root = shown_workspace_real.trim().to_string();
     }
@@ -569,7 +596,7 @@ async fn run_chat_turn(
         turn_env.as_ref(),
         &state.tools,
         &[],
-        &req.agent_skill_overrides,
+        &agent_skill_state,
         lead_worker_id.as_deref(),
         crate::models::ComputerDelegation::from_settings(&settings.computer_delegation),
     );
@@ -682,7 +709,7 @@ async fn run_chat_turn(
         },
         history: ctx.history,
         enabled_skill_ids: ctx.enabled_skill_ids,
-        agent_skill_overrides: &req.agent_skill_overrides,
+        agent_skill_state: &agent_skill_state,
         agent_plan: &agent_plan,
         provider: &provider,
         settings: &settings,

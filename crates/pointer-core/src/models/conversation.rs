@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 use super::message::ChatMessage;
 
@@ -314,10 +313,8 @@ pub struct SendChatPayload {
     #[serde(rename = "conversationId")]
     pub conversation_id: String,
     pub messages: Vec<ChatMessage>,
-    #[serde(default, rename = "enabledSkillIds")]
-    pub enabled_skill_ids: Vec<String>,
-    #[serde(default, rename = "agentSkillOverrides")]
-    pub agent_skill_overrides: HashMap<String, Vec<String>>,
+    #[serde(default, rename = "agentSkillState")]
+    pub agent_skill_state: crate::models::AgentSkillState,
     /// Session cumulative tool rounds (single-agent mode) before this user message.
     #[serde(default, rename = "toolRoundsUsed")]
     pub tool_rounds_used: u32,

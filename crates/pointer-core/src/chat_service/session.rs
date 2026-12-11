@@ -6,7 +6,6 @@ use crate::observability::{capture_truncate, CAPTURE_MAX_BYTES};
 use crate::provider::OpenAIProvider;
 use anyhow::Result;
 use std::backtrace::Backtrace;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -69,8 +68,7 @@ pub async fn run_chat(
     state: Arc<AppState>,
     conversation_id: String,
     mut history: Vec<ChatMessage>,
-    _enabled_skill_ids: Vec<String>,
-    agent_skill_overrides: HashMap<String, Vec<String>>,
+    agent_skill_state: crate::models::AgentSkillState,
     lead_agent_id_override: Option<String>,
     performance_mode_override: Option<String>,
     tool_rounds_used_single_start: u32,
@@ -86,20 +84,17 @@ pub async fn run_chat(
     // `RunDispatcher`，只在 dispatcher 登记会漏掉。guard 随函数返回掉落
     // （正常结束 / early return / panic 都算）。
     let _turn = crate::run_activity::TurnGuard::enter(&conversation_id);
-    // Canonical skill source: user_settings.agentSkillOverrides (request overrides
-    // only when non-empty, e.g. tests). Legacy enabledSkillIds is ignored.
-    let agent_skill_overrides = if agent_skill_overrides.is_empty() {
-        state.default_run_agent_skill_overrides()
-    } else {
-        agent_skill_overrides
-    };
+    // 技能启用解析不在这里做：此刻线程槽和回合快照都还没有身份，读用户设置只会
+    // 落到「无归属默认值」。真正的解析在 `run_chat_turn` 拿到会话行
+    // `session_user_id` 之后（见 session_inner.rs）。这里只透传请求里的原始值，
+    // 交互聊天通常为空，测试可以直接注入。
     // Filled with the lead's resolved skill ids after build_plan (for inherit/import).
     let mut enabled_skill_ids: Vec<String> = Vec::new();
     log::info!(
-        "run_chat start conversation_id={} incoming_history_messages={} agent_skill_overrides={} lead_agent_id_override={:?} tool_rounds_used_single_start={} trigger_source={:?} im_auto_deliver={}",
+        "run_chat start conversation_id={} incoming_history_messages={} agent_skill_state={} lead_agent_id_override={:?} tool_rounds_used_single_start={} trigger_source={:?} im_auto_deliver={}",
         conversation_id,
         history.len(),
-        agent_skill_overrides.len(),
+        agent_skill_state.len(),
         lead_agent_id_override,
         tool_rounds_used_single_start,
         trigger_source,
@@ -171,7 +166,7 @@ pub async fn run_chat(
     let run_req = super::context::ChatRunRequest {
         lead_agent_id_override: lead_agent_id_override.clone(),
         performance_mode_override: performance_mode_override.clone(),
-        agent_skill_overrides: agent_skill_overrides.clone(),
+        agent_skill_state: agent_skill_state.clone(),
         tool_rounds_used_single_start,
         workspace_root: workspace_root.clone(),
         workspace_inherit_disabled,

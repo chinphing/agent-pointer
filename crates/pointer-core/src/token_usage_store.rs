@@ -26,6 +26,13 @@ const LEGACY_INSTANCE_PREFIX: &str = "legacy:";
 const REPORT_STATUS_ACCUMULATING: &str = "accumulating";
 const REPORT_STATUS_PENDING: &str = "pending";
 const REPORT_STATUS_SENT: &str = "sent";
+/// 平台明确拒收（4xx 参数/费率类）的终态：出队，不再重试。
+const REPORT_STATUS_FAILED: &str = "failed";
+/// 单次 flush 的防御上限：历史积压不得把一次补发拖成长尾。
+const REPORT_FLUSH_MAX_PER_RUN: usize = 100;
+/// 失败退避：30s 起翻倍，封顶 6h。
+const REPORT_BACKOFF_BASE_SECS: i64 = 30;
+const REPORT_BACKOFF_MAX_SECS: i64 = 21_600;
 
 const BILLING_MODE_TOKENS: &str = "tokens";
 const PLATFORM_AGENT_INSTANCE_NAMESPACE: Uuid =
@@ -283,6 +290,12 @@ fn migrate_schema(conn: &Connection) -> Result<()> {
             || !table_has_column(conn, "usage_accum", "source")?)
     {
         migrate_usage_accum_v5(conn)?;
+    }
+    if table_exists(conn, "usage_accum")?
+        && (!table_has_column(conn, "usage_accum", "attempt_count")?
+            || !table_has_column(conn, "usage_accum", "next_attempt_at")?)
+    {
+        migrate_usage_accum_v6(conn)?;
     }
     migrate_legacy_jsonl(conn)?;
     Ok(())
@@ -744,6 +757,25 @@ fn migrate_usage_accum_v5(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Upload retry bookkeeping: `attempt_count` + `next_attempt_at` (unix seconds).
+fn migrate_usage_accum_v6(conn: &Connection) -> Result<()> {
+    log::info!("token_usage_store: migrating usage_accum to attempt_count + next_attempt_at");
+    if !table_has_column(conn, "usage_accum", "attempt_count")? {
+        conn.execute(
+            "ALTER TABLE usage_accum ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "usage_accum", "next_attempt_at")? {
+        conn.execute(
+            "ALTER TABLE usage_accum ADD COLUMN next_attempt_at INTEGER",
+            [],
+        )?;
+    }
+    log::info!("token_usage_store: usage_accum v6 migration complete");
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LegacyPendingRow {
     request_id: String,
@@ -1003,6 +1035,15 @@ pub fn record_round(
 pub fn finalize_run(run_id: &str, conversation_id: &str, history: &[ChatMessage]) -> Result<()> {
     let guard = connection()?;
     let conn = guard.lock();
+    finalize_run_on(&conn, run_id, conversation_id, history)
+}
+
+fn finalize_run_on(
+    conn: &Connection,
+    run_id: &str,
+    conversation_id: &str,
+    history: &[ChatMessage],
+) -> Result<()> {
     let now = Utc::now().to_rfc3339();
 
     struct Row {
@@ -1093,6 +1134,9 @@ pub fn finalize_all_stale_accum() -> Result<usize> {
 }
 
 fn read_unsent_reports(conn: &Connection) -> Result<Vec<ReportRow>> {
+    // 取已到重试时间的 pending 行（含自定义模型：照常上报，计不计费由服务端定）；
+    // 单次上限防止历史积压把一次补发拖成长尾。
+    let now = Utc::now().timestamp();
     let mut stmt = conn.prepare(
         "SELECT run_id, request_id, conversation_id, agent_instance_id, agent_role_id,
                 model_name, prompt_tokens, completion_tokens, thinking_tokens, cached_tokens,
@@ -1100,40 +1144,110 @@ fn read_unsent_reports(conn: &Connection) -> Result<Vec<ReportRow>> {
                 period_start, period_end, history_archive_path
          FROM usage_accum
          WHERE report_status = ?1
-         ORDER BY created_at ASC",
+           AND (next_attempt_at IS NULL OR next_attempt_at <= ?2)
+         ORDER BY created_at ASC
+         LIMIT ?3",
     )?;
-    let rows = stmt.query_map(params![REPORT_STATUS_PENDING], |row| {
-        Ok(ReportRow {
-            run_id: row.get(0)?,
-            request_id: row.get(1)?,
-            conversation_id: row.get(2)?,
-            agent_instance_id: row.get(3)?,
-            agent_role_id: row.get(4)?,
-            model_name: row.get(5)?,
-            prompt_tokens: row.get(6)?,
-            completion_tokens: row.get(7)?,
-            thinking_tokens: row.get(8)?,
-            cached_tokens: row.get(9)?,
-            total_tokens: row.get(10)?,
-            llm_rounds: row.get(11)?,
-            billing_mode: row.get(12)?,
-            unit_count: row.get(13)?,
-            source: row.get(14)?,
-            period_start: row.get(15)?,
-            period_end: row.get(16)?,
-            history_archive_path: row.get(17)?,
-        })
-    })?;
+    let rows = stmt.query_map(
+        params![
+            REPORT_STATUS_PENDING,
+            now,
+            REPORT_FLUSH_MAX_PER_RUN as i64,
+        ],
+        |row| {
+            Ok(ReportRow {
+                run_id: row.get(0)?,
+                request_id: row.get(1)?,
+                conversation_id: row.get(2)?,
+                agent_instance_id: row.get(3)?,
+                agent_role_id: row.get(4)?,
+                model_name: row.get(5)?,
+                prompt_tokens: row.get(6)?,
+                completion_tokens: row.get(7)?,
+                thinking_tokens: row.get(8)?,
+                cached_tokens: row.get(9)?,
+                total_tokens: row.get(10)?,
+                llm_rounds: row.get(11)?,
+                billing_mode: row.get(12)?,
+                unit_count: row.get(13)?,
+                source: row.get(14)?,
+                period_start: row.get(15)?,
+                period_end: row.get(16)?,
+                history_archive_path: row.get(17)?,
+            })
+        },
+    )?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
-fn mark_report_sent(conn: &Connection, request_id: &str) -> Result<()> {
+fn mark_report_status(conn: &Connection, request_id: &str, status: &str) -> Result<()> {
     let now = Utc::now().to_rfc3339();
     conn.execute(
         "UPDATE usage_accum SET report_status = ?2, updated_at = ?3 WHERE request_id = ?1",
-        params![request_id, REPORT_STATUS_SENT, now],
+        params![request_id, status, now],
     )?;
     Ok(())
+}
+
+fn mark_report_sent(conn: &Connection, request_id: &str) -> Result<()> {
+    mark_report_status(conn, request_id, REPORT_STATUS_SENT)
+}
+
+/// How a failed upload should be treated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportFailure {
+    /// 平台明确拒收（参数 / 费率类 4xx）：重试也不会成功，出队。
+    Permanent,
+    /// 网络、超时、鉴权、5xx、费率未配置：退避后重试。
+    Transient,
+}
+
+/// 平台拒收的 4xx 视为终态（`model_price_missing` 除外，那是配置问题）；
+/// 其余（网络 / 超时 / 鉴权 / 5xx）都还值得重试。
+fn classify_report_error(message: &str) -> ReportFailure {
+    // `model_price_missing` 是服务端费率还没配：补上费率 / 升级服务端后就能发出去，
+    // 判死会让这条用量永远丢失，所以必须先于 4xx 判断，按可重试处理。
+    if message.contains("model_price_missing") {
+        return ReportFailure::Transient;
+    }
+    const PERMANENT_MARKERS: [&str; 3] = ["HTTP 400", "HTTP 404", "HTTP 422"];
+    if PERMANENT_MARKERS
+        .iter()
+        .any(|marker| message.contains(marker))
+    {
+        ReportFailure::Permanent
+    } else {
+        ReportFailure::Transient
+    }
+}
+
+/// 30s、60s、120s … 封顶 6h（`attempt` 为本次失败后的累计次数，从 1 起）。
+fn report_backoff_secs(attempt: u32) -> i64 {
+    let shift = attempt.saturating_sub(1).min(10);
+    (REPORT_BACKOFF_BASE_SECS << shift).min(REPORT_BACKOFF_MAX_SECS)
+}
+
+/// 可重试失败：累加 attempt_count 并排下一次重试。返回本次退避秒数。
+fn bump_report_attempt(conn: &Connection, request_id: &str) -> Result<i64> {
+    let attempt: u32 = conn.query_row(
+        "SELECT attempt_count FROM usage_accum WHERE request_id = ?1",
+        params![request_id],
+        |row| row.get(0),
+    )?;
+    let attempt = attempt.saturating_add(1);
+    let delay = report_backoff_secs(attempt);
+    let next_attempt_at = Utc::now().timestamp() + delay;
+    conn.execute(
+        "UPDATE usage_accum SET attempt_count = ?2, next_attempt_at = ?3, updated_at = ?4
+         WHERE request_id = ?1",
+        params![
+            request_id,
+            attempt,
+            next_attempt_at,
+            Utc::now().to_rfc3339()
+        ],
+    )?;
+    Ok(delay)
 }
 
 fn build_report_metadata(row: &ReportRow, platform_agent_id: Option<String>) -> serde_json::Value {
@@ -1259,12 +1373,40 @@ async fn refresh_if_needed_for_flush(
     Ok(true)
 }
 
+/// 进程内「补发串行闸门」：同一时刻只允许一个 [`flush_unsent_reports`] 实例在跑。
+///
+/// 轮首（`chat_service::session_inner`）和轮末（`chat_service::deferred_token_finalize`）
+/// 各有一个后台 `tokio::spawn` 会进同一个函数；两处同时进入会把同一条 pending 记录
+/// POST 两次，而 `source=user` 的用量在平台侧没有幂等，重复上报就是重复记用量。
+static FLUSH_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 尝试拿闸门，**不排队**：拿不到返回 `None`，由调用方直接跳过。
+fn try_acquire_flush_gate() -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    FLUSH_GUARD.try_lock().ok()
+}
+
+/// 测试用：统计「因闸门被占用而跳过」的次数，让跳过路径可被断言（生产构建不编译）。
+#[cfg(test)]
+static FLUSH_BUSY_SKIPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 pub async fn flush_unsent_reports(
     auth: &crate::platform_auth::PlatformAuthManager,
 ) -> Result<usize> {
+    // 开关先判：standalone 默认禁用，这条路要足够便宜，禁用时连闸门都不碰。
     if !usage_report_enabled() {
         return Ok(0);
     }
+    // 串行闸门，**刻意不排队**（不用 `.lock().await`）：正在跑的实例已经把同一批
+    // pending 读走了，后到的排队只是白等一轮网络往返、再读到空队列；而这两次调用
+    // 都是后台 spawn，堆出来的等待毫无收益。直接跳过即可 —— 本次没发出去的记录仍是
+    // `pending`，下一轮首/轮末照常补。
+    let Some(_gate) = try_acquire_flush_gate() else {
+        #[cfg(test)]
+        FLUSH_BUSY_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        log::debug!("token_usage_store: skip flush — another flush is already running");
+        return Ok(0);
+    };
     let pending = {
         let guard = connection()?;
         let conn = guard.lock();
@@ -1312,12 +1454,36 @@ pub async fn flush_unsent_reports(
                 sent += 1;
             }
             Err(e) => {
-                log::warn!(
-                    "token_usage_store: report failed run_id={} request_id={} agent_instance_id={}: {e}",
-                    row.run_id,
-                    row.request_id,
-                    row.agent_instance_id
-                );
+                let message = e.to_string();
+                // 锁只在同步块里持有：这一整段不能再出现 await。
+                let delay_secs = {
+                    let guard = connection()?;
+                    let conn = guard.lock();
+                    match classify_report_error(&message) {
+                        ReportFailure::Permanent => {
+                            // 平台明确拒收：重试也不会成功，出队，别每轮首帧都重发一次。
+                            mark_report_status(&conn, &row.request_id, REPORT_STATUS_FAILED)?;
+                            None
+                        }
+                        ReportFailure::Transient => {
+                            Some(bump_report_attempt(&conn, &row.request_id)?)
+                        }
+                    }
+                };
+                match delay_secs {
+                    None => log::warn!(
+                        "token_usage_store: dropped report run_id={} request_id={} agent_instance_id={} (permanent failure): {message}",
+                        row.run_id,
+                        row.request_id,
+                        row.agent_instance_id
+                    ),
+                    Some(secs) => log::warn!(
+                        "token_usage_store: report failed run_id={} request_id={} agent_instance_id={} — retry in {secs}s: {message}",
+                        row.run_id,
+                        row.request_id,
+                        row.agent_instance_id
+                    ),
+                }
             }
         }
     }
@@ -1351,6 +1517,28 @@ mod tests {
         total: i64,
         updated_at: &str,
     ) {
+        seed_usage_row_with(
+            conn,
+            run_id,
+            model,
+            total,
+            updated_at,
+            "platform",
+            REPORT_STATUS_SENT,
+        );
+    }
+
+    /// 同 `seed_usage_row`，但可以指定 `source` / `report_status`（补发队列测试用）。
+    #[allow(clippy::too_many_arguments)]
+    fn seed_usage_row_with(
+        conn: &Connection,
+        run_id: &str,
+        model: &str,
+        total: i64,
+        updated_at: &str,
+        source: &str,
+        report_status: &str,
+    ) {
         conn.execute(
             "INSERT INTO usage_accum (
                run_id, conversation_id, agent_instance_id, model_name, agent_role_id,
@@ -1359,9 +1547,17 @@ mod tests {
                period_start, period_end, report_status, request_id, history_archive_path,
                created_at, updated_at
              ) VALUES (?1, 'conv', 'inst', ?2, 'general',
-                       ?3, 0, 0, 0, ?3, 1, 'tokens', 0, 'platform',
-                       NULL, NULL, 'sent', ?4, NULL, ?5, ?5)",
-            params![run_id, model, total, format!("req-{run_id}"), updated_at],
+                       ?3, 0, 0, 0, ?3, 1, 'tokens', 0, ?6,
+                       NULL, NULL, ?7, ?4, NULL, ?5, ?5)",
+            params![
+                run_id,
+                model,
+                total,
+                format!("req-{run_id}"),
+                updated_at,
+                source,
+                report_status
+            ],
         )
         .expect("seed usage row");
     }
@@ -1618,6 +1814,144 @@ mod tests {
         );
     }
 
+    /// 自定义 provider（`source = user`）照常上报：服务端按 `source` 只记账不计费。
+    /// 所以 finalize 之后必须留在 pending，并且能被补发队列读到。
+    #[test]
+    fn user_source_row_stays_pending_and_is_reported() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let conn = open_migrated_db();
+        let now = Utc::now().to_rfc3339();
+        seed_usage_row_with(
+            &conn,
+            "run-user",
+            "my-local-llm",
+            42,
+            &now,
+            crate::llm_token_stats::PROVIDER_SOURCE_USER,
+            REPORT_STATUS_ACCUMULATING,
+        );
+
+        finalize_run_on(&conn, "run-user", "conv", &[]).expect("finalize");
+
+        let status: String = conn
+            .query_row(
+                "SELECT report_status FROM usage_accum WHERE run_id = 'run-user'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("status");
+        assert_eq!(status, REPORT_STATUS_PENDING);
+
+        let rows = read_unsent_reports(&conn).expect("read unsent");
+        assert_eq!(rows.len(), 1, "自定义模型也要进入补发队列");
+        assert_eq!(rows[0].request_id, "req-run-user");
+        assert_eq!(
+            rows[0].source,
+            crate::llm_token_stats::PROVIDER_SOURCE_USER,
+            "上报必须保留自定义来源，服务端据此不计费"
+        );
+    }
+
+    /// 可重试失败：attempt 累加、下一次重试排到未来，本轮补发不再重拿这一条。
+    #[test]
+    fn transient_failure_backs_off_before_next_flush() {
+        let conn = open_migrated_db();
+        let now = Utc::now().to_rfc3339();
+        seed_usage_row_with(
+            &conn,
+            "run-503",
+            "qwen",
+            10,
+            &now,
+            "platform",
+            REPORT_STATUS_PENDING,
+        );
+        assert_eq!(read_unsent_reports(&conn).expect("read").len(), 1);
+
+        let delay = bump_report_attempt(&conn, "req-run-503").expect("bump attempt");
+        assert_eq!(delay, REPORT_BACKOFF_BASE_SECS, "首次失败退避 30s");
+
+        let attempt: u32 = conn
+            .query_row(
+                "SELECT attempt_count FROM usage_accum WHERE request_id = 'req-run-503'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("attempt_count");
+        assert_eq!(attempt, 1);
+
+        let next_attempt_at: i64 = conn
+            .query_row(
+                "SELECT next_attempt_at FROM usage_accum WHERE request_id = 'req-run-503'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("next_attempt_at");
+        assert!(
+            next_attempt_at > Utc::now().timestamp(),
+            "退避时间必须排在未来"
+        );
+
+        assert!(
+            read_unsent_reports(&conn).expect("read after bump").is_empty(),
+            "退避期内不得再次补发"
+        );
+    }
+
+    /// 4xx 是终态（出队），费率未配置与网络 / 5xx 仍可重试。
+    #[test]
+    fn classify_report_error_splits_permanent_and_transient() {
+        assert_eq!(
+            classify_report_error("HTTP 400 Bad Request: model_price_missing"),
+            ReportFailure::Transient
+        );
+        assert_eq!(
+            classify_report_error("HTTP 400 Bad Request: invalid request_id"),
+            ReportFailure::Permanent
+        );
+        assert_eq!(
+            classify_report_error("HTTP 422 Unprocessable Entity"),
+            ReportFailure::Permanent
+        );
+        assert_eq!(
+            classify_report_error("HTTP 503 Service Unavailable"),
+            ReportFailure::Transient
+        );
+        assert_eq!(
+            classify_report_error("error sending request: connection reset"),
+            ReportFailure::Transient
+        );
+    }
+
+    /// 终态失败的行判 failed 之后，补发队列再也拿不到它。
+    #[test]
+    fn permanent_failure_drops_row_from_queue() {
+        let conn = open_migrated_db();
+        let now = Utc::now().to_rfc3339();
+        seed_usage_row_with(
+            &conn,
+            "run-400",
+            "qwen",
+            10,
+            &now,
+            "platform",
+            REPORT_STATUS_PENDING,
+        );
+        assert_eq!(read_unsent_reports(&conn).expect("read").len(), 1);
+
+        mark_report_status(&conn, "req-run-400", REPORT_STATUS_FAILED).expect("mark failed");
+
+        let status: String = conn
+            .query_row(
+                "SELECT report_status FROM usage_accum WHERE request_id = 'req-run-400'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("status");
+        assert_eq!(status, REPORT_STATUS_FAILED);
+        assert!(read_unsent_reports(&conn).expect("read after failed").is_empty());
+    }
+
     #[test]
     fn migrates_v2_model_totals_json_into_per_model_rows() {
         let conn = Connection::open_in_memory().expect("in-memory db");
@@ -1705,5 +2039,76 @@ mod tests {
             )
             .expect("promote");
         assert_eq!(n, 1);
+    }
+
+    // ---- 补发串行闸门（`flush_unsent_reports`）----
+
+    /// 用例内临时打开上报开关：`POINTER_USAGE_REPORT_ENABLED` 是进程级 env，
+    /// 同一进程多线程跑用例，用模块锁串行，`Drop` 时恢复原值。
+    static REPORT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ReportEnabledGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<String>,
+    }
+
+    impl ReportEnabledGuard {
+        fn enable() -> Self {
+            let lock = REPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var(ENV_USAGE_REPORT_ENABLED).ok();
+            std::env::set_var(ENV_USAGE_REPORT_ENABLED, "1");
+            Self { _lock: lock, prev }
+        }
+    }
+
+    impl Drop for ReportEnabledGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var(ENV_USAGE_REPORT_ENABLED, v),
+                None => std::env::remove_var(ENV_USAGE_REPORT_ENABLED),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_gate_is_exclusive() {
+        // 闸门空闲时拿得到、被占用时拿不到 —— 这就是「并发调用直接跳过」的依据。
+        let held = FLUSH_GUARD.lock().await;
+        assert!(
+            try_acquire_flush_gate().is_none(),
+            "闸门被占用时不应再拿得到"
+        );
+        drop(held);
+        let free = try_acquire_flush_gate();
+        assert!(free.is_some(), "闸门释放后应可再次获取");
+    }
+
+    #[tokio::test]
+    async fn flush_unsent_reports_skips_when_gate_is_held() {
+        // 取锁顺序：先 env 锁，再 app data 锁（`test_support` 的约定）。
+        let env_guard = ReportEnabledGuard::enable();
+        let _data = crate::test_support::isolate_app_data_dir();
+        // 前置条件：开关必须是开的，否则会退化成「禁用早退 → Ok(0)」的假绿。
+        assert!(usage_report_enabled(), "前置条件：上报开关需处于开启状态");
+
+        let auth = crate::platform_auth::PlatformAuthManager::new();
+        // 模拟「已有一个实例在跑」。
+        let held = FLUSH_GUARD.lock().await;
+        let skips_before = FLUSH_BUSY_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
+        let flushed = flush_unsent_reports(&auth)
+            .await
+            .expect("busy flush must not error");
+        assert_eq!(flushed, 0, "已有实例在跑时应直接跳过，不重复上报");
+        assert!(
+            FLUSH_BUSY_SKIPS.load(std::sync::atomic::Ordering::Relaxed) > skips_before,
+            "本次调用必须走「闸门被占用」的跳过分支，而不是别的早退"
+        );
+        assert!(
+            try_acquire_flush_gate().is_none(),
+            "跳过路径不应把闸门提前放掉"
+        );
+        // 先恢复开关、再放闸门：否则别的用例的后台补发会撞上「开关开着 + 闸门空闲」的窗口。
+        drop(env_guard);
+        drop(held);
     }
 }

@@ -111,7 +111,7 @@ export function handleComputerMonitorUpdated(ctx: StreamHandlerContext, e: Compu
 }
 
 export function handleSkillsUpdated(_ctx: StreamHandlerContext, _e: SkillsUpdated) {
-  // Backend already persisted agentSkillOverrides[lead]; refresh catalog + settings.
+  // Backend already persisted agentSkillState[lead]; refresh catalog + settings.
   void useSkillsStore().load({ rescan: true })
   void useSettingsStore().load()
 }

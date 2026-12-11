@@ -52,20 +52,18 @@ pub(super) fn dispatch_skill_import(
                 );
             } else {
                 let mut user = state.load_user_settings();
-                let entry = user
-                    .agent_skill_overrides
+                let toggles = user
+                    .agent_skill_state
                     .entry(lead_id.to_string())
-                    .or_insert_with(|| ids.clone());
+                    .or_default();
                 for id in &imported_ids {
-                    if !entry.iter().any(|existing| existing == id) {
-                        entry.push(id.clone());
-                    }
+                    toggles.insert(id.clone(), crate::models::SkillToggle::On);
                 }
                 if let Err(err) = state.save_user_settings(&user) {
-                    log::warn!("skill_import: persist agentSkillOverrides failed: {err}");
+                    log::warn!("skill_import: persist agentSkillState failed: {err}");
                 } else {
                     log::info!(
-                        "skill_import: enabled {} skill(s) on agentSkillOverrides[{lead_id}]",
+                        "skill_import: enabled {} skill(s) on agentSkillState[{lead_id}]",
                         imported_ids.len()
                     );
                 }

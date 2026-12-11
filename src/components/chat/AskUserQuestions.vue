@@ -377,7 +377,7 @@ function pick(question: AskUserQuestion, value: string) {
     if (index >= 0) current.splice(index, 1)
     else current.push(value)
     next = current.join('\u0001')
-  } else if (isPicked(question, value) && questions.value.length === 1) {
+  } else if (isPicked(question, value) && autoSubmits.value) {
     // A lone single-select hides the submit button, so a second click on the
     // picked row has to mean "confirm" — otherwise a prefilled `default` could
     // never be submitted at all.
@@ -388,7 +388,7 @@ function pick(question: AskUserQuestion, value: string) {
   }
   setValue(question, next)
   // A lone single-select question behaves like the old card: picking is answering.
-  if (next && questions.value.length === 1 && !question.multiSelect) void submit()
+  if (next && autoSubmits.value) void submit()
 }
 
 /** One file the user picked, or a cancelled picker (empty list). */
@@ -549,11 +549,17 @@ const isLone = computed(() => questions.value.length === 1)
  * away, so the footer button can never be reached. Everything the multi-question
  * card needs around that button — the `filled 1/1` counter, the "answer the rest
  * later" hint — is noise here, because there is no rest.
+ *
+ * Except when the question can take files: an upload option only opens the
+ * picker (it does not answer), so the card has to keep a button to submit with.
  */
 const autoSubmits = computed(() => {
   if (!isLone.value) return false
   const question = questions.value[0]
-  return !question.multiSelect && (question.kind === 'enum' || question.kind === 'boolean')
+  if (question.multiSelect) return false
+  if (question.kind !== 'enum' && question.kind !== 'boolean') return false
+  if (question.allowUpload || question.options.some(option => option.opensUpload)) return false
+  return true
 })
 
 /**

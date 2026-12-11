@@ -1118,6 +1118,101 @@ describe('ask_user attachments', () => {
     expect(paperclipCount(host)).toBe(1)
   })
 
+  /**
+   * A lone single-select question normally submits on pick, so it has no button.
+   * An upload option only opens the picker — keep the button, or the file can
+   * never be sent.
+   */
+  it('keeps a submit button on a lone question that takes files', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          questions: [
+            {
+              id: 'Q1',
+              title: '差旅审批表：还没登记，请上传',
+              kind: 'enum',
+              options: [
+                { label: '上传审批表', value: 'upload', opens_upload: true },
+                { label: '稍后处理', value: 'later' },
+                { label: '本笔无需审批表', value: 'none' }
+              ]
+            }
+          ]
+        })
+      })
+    )
+    await flush()
+
+    buttonByText(host, '上传审批表').click()
+    await flush()
+    await pickFile(host, '32x32.png')
+
+    const submit = buttonByText(host, '提交')
+    expect(submit.disabled).toBe(false)
+
+    submit.click()
+    await flush()
+
+    const [, entries, files] = hoisted.submit.mock.calls[0]!
+    expect(entries).toEqual(['Q1=upload'])
+    expect(files).toHaveLength(1)
+  })
+
+  /** 回形针那条路同样不提交，所以也要有按钮。 */
+  it('keeps the button when a lone question only has a paperclip', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          questions: [
+            {
+              id: 'Q1',
+              title: '差旅审批表',
+              kind: 'enum',
+              allow_upload: true,
+              options: [
+                { label: '稍后处理', value: 'later' },
+                { label: '本笔无需审批表', value: 'none' }
+              ]
+            }
+          ]
+        })
+      })
+    )
+    await flush()
+
+    expect(paperclipCount(host)).toBe(1)
+    expect(buttonByText(host, '提交').disabled).toBe(true)
+  })
+
+  /** 没有上传能力的单题保持原样：点选项就提交，不额外给按钮。 */
+  it('still hides the button on a lone question without uploads', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          questions: [
+            {
+              id: 'Q1',
+              title: '目标环境',
+              kind: 'enum',
+              options: [
+                { label: '预发', value: 'staging' },
+                { label: '生产', value: 'prod' }
+              ]
+            }
+          ]
+        })
+      })
+    )
+    await flush()
+
+    buttonByText(host, '预发').click()
+    await flush()
+
+    expect(Array.from(host.querySelectorAll('button')).some(n => n.textContent?.trim() === '提交')).toBe(false)
+    expect(hoisted.submit).toHaveBeenCalledTimes(1)
+  })
+
   it('renders stored files read-only once the ask is answered', async () => {
     const host = mount(
       toolCall({

@@ -298,6 +298,20 @@ function isInline(question: AskUserQuestion): boolean {
   })
 }
 
+/**
+ * Hint inside a free-form box. A tool-supplied `placeholder` wins over the
+ * prefill and the built-in text; `default` still wins in practice because a
+ * filled box hides its placeholder.
+ */
+function hintFor(question: AskUserQuestion, fallback: string): string {
+  return defaultText(question) || question.placeholder || fallback
+}
+
+/** The enum "other" box has no prefill, so only its own hint or the built-in one. */
+function otherHint(question: AskUserQuestion): string {
+  return question.placeholder || t('chat.askUserOtherShort')
+}
+
 /** Prefill from `default` once, without stomping what the user typed. */
 function ensureDefaults() {
   for (const question of questions.value) {
@@ -807,7 +821,7 @@ async function submit() {
               type="text"
               class="w-24 rounded-md border border-foreground/15 bg-background px-2 py-0.5 text-[11.5px] leading-5 text-foreground outline-none placeholder:text-muted/80 focus:border-accent"
               :value="otherValue(question)"
-              :placeholder="t('chat.askUserOtherShort')"
+              :placeholder="otherHint(question)"
               :disabled="submitting || isCompleted"
               @input="setOther(question, ($event.target as HTMLInputElement).value)"
             >
@@ -840,7 +854,7 @@ async function submit() {
                 :type="question.kind === 'number' ? 'number' : 'text'"
                 class="min-w-0 flex-1 bg-transparent px-2 py-0.5 text-[11.5px] leading-5 text-foreground outline-none placeholder:text-muted/80"
                 :value="valueOf(question)"
-                :placeholder="defaultText(question) || t('chat.askUserInputPlaceholder')"
+                :placeholder="hintFor(question, t('chat.askUserInputPlaceholder'))"
                 :disabled="submitting || isCompleted"
                 @input="setValue(question, ($event.target as HTMLInputElement).value)"
               >
@@ -949,7 +963,7 @@ async function submit() {
                 type="text"
                 class="w-48 min-w-0 rounded-md border border-foreground/15 bg-background px-2 py-1 text-[12px] leading-[18px] text-foreground outline-none placeholder:text-muted/80 focus:border-accent disabled:cursor-default"
                 :value="otherValue(question)"
-                :placeholder="t('chat.askUserOtherShort')"
+                :placeholder="otherHint(question)"
                 :disabled="submitting || isCompleted"
                 @input="setOther(question, ($event.target as HTMLInputElement).value)"
               >

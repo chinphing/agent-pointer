@@ -50,6 +50,11 @@ question is an array of one.
   `multi_select`: an array of those (`[1, 3]`). `boolean`:
   `true`/`false`. `number`: a number. `date`/`string`: text.
   A value that names no option is ignored, never an error.
+- `placeholder` (question) is the grey hint inside the free-form box:
+  `string` / `number`, and an `enum`'s「其他」box. `boolean` has no box
+  and a native date input drops placeholders, so leave it off there.
+  Blank is treated as unset; a `default` wins because the box already
+  shows a value. Use it to show the expected shape (「如：BZ2026001」).
 - Pick the smallest surface: one sentence → `title`. An
   explanation that fits in ~200 characters goes to `intro`;
   longer than that, or a list of more than 5 items, goes to that

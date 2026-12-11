@@ -191,6 +191,15 @@ describe('askUser default prefill', () => {
     expect(args?.questions[0]?.detail).toBe('见附件')
   })
 
+  it('carries placeholder through the parser', () => {
+    const args = parseAskUserArgs(
+      JSON.stringify({
+        questions: [{ id: 'M1', title: 't', kind: 'string', placeholder: '  如：BZ2026001  ' }]
+      })
+    )
+    expect(args?.questions[0]?.placeholder).toBe('如：BZ2026001')
+  })
+
   it('carries the upload flags through the parser', () => {
     const args = parseAskUserArgs(
       JSON.stringify({

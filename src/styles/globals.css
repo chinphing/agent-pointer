@@ -799,37 +799,20 @@
    每行内部的过渡由浏览器抗锯齿完成，不会出现「一行上半淡下半黑」的台阶，
    也不用管卡片在浅色 / 深色主题下是什么底色。
 
-   22px / 112px 是量出来的：22px 落在第一行文字的中心，112px 收在 Show more 胶囊
-   上沿（top: 115px）之前，四行正文（中心约 y=21 / 53 / 86 / 119）正好摊在这一段
-   斜坡上。原来从 40px 起坡，第一行到第二行只掉 0.11 —— 看着几乎一样黑，第二到
-   第三行再掉 0.41 —— 接缝处就是断崖；从 22px 起坡后四行约 1.00 / 0.70 / 0.34 /
-   0.07，三段步长 0.30 / 0.36 / 0.27，才是均匀的渐变。
-   颜色写 rgba() 而不是 `#000` / `transparent`：和下面尾部遮罩同一写法，压缩后
-   -webkit- 前缀那条仍保留 rgba()（esbuild 只把无前缀属性压成 #000 / #0000），
-   而 Chrome 63 读的正是这一条。 */
+   这一套是 macOS / 现代引擎的观感（= main 原值），别为了 Windows 去调它：
+   Chrome 63 需要更密的行距和更缓的斜坡，整套挪到下方 `html.no-flex-gap`
+   那一段，两套不共享数值。 */
 .ask-intro-head {
-  -webkit-mask-image: linear-gradient(
-    to bottom,
-    rgba(0, 0, 0, 1) 22px,
-    rgba(0, 0, 0, 0) 112px
-  );
-  mask-image: linear-gradient(
-    to bottom,
-    rgba(0, 0, 0, 1) 22px,
-    rgba(0, 0, 0, 0) 112px
-  );
+  -webkit-mask-image: linear-gradient(to bottom, #000 40px, transparent 120px);
+  mask-image: linear-gradient(to bottom, #000 40px, transparent 120px);
 }
 /* 渐显挂在尾部**整段**的顶部，而不是第一块：内容超高时靠底对齐会把前面几块裁掉，
    那时 `:first-child` 已经不在可视区，渐显就落空了。 */
 .ask-intro-tail {
-  /* 起点留一点透明度而不是纯透明：120px 的斜坡摊在 24px 行高上，第一块只有
-     0.09 —— 视觉上等于空行，第二块直接 0.35，接缝处就成了台阶。起点 0.14、
-     斜坡放到 150px 后，五块依次约 0.21 / 0.40 / 0.59 / 0.78 / 0.97。
-     仍用固定像素：尾部高度会变（210px / 400px 都见过），百分比会让过渡长度跟着跳。
-     这里必须用 rgba() 而不是 hsl()：颜色里没有 var() token，legacy 插件不会改写，
-     Chrome 63 会把空格分隔的 hsl() 整条丢弃。 */
-  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.14) 0, #000 150px);
-  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.14) 0, #000 150px);
+  /* 固定像素而不是百分比：尾部高度随内容变（231px / 400px 都见过），
+     百分比会让过渡长度跟着跳。120px 约等于三行，视觉上够缓。 */
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 120px);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 120px);
 }
 /* flex 容器里相邻 margin 不再折叠，段间距会从 9px 变成 18px —— 压回原样。 */
 .ask-intro-tail > * {
@@ -837,6 +820,31 @@
   /* 关键：column flex 默认会把超高的子块等比压扁，表格会被压到只剩表头。
      设成 0 让它保持原高，超出部分交给容器的 overflow: hidden 裁。 */
   flex-shrink: 0;
+}
+/* ---- Chrome 63 / Win7 专用的折叠预览：密排 + 重调遮罩 ----
+   为什么分两套：微软雅黑 13px 的笔画比 PingFang 细，同一个 alpha 下只留一条淡线，
+   0.28 的台阶就露出来了（macOS 用同一组数值看着还是渐变）。所以只在
+   `html.no-flex-gap` 下压行距、重铺斜坡：
+   · 行高 22px、段距 0 之后，146px 里从 3 块变 5 块，同一个斜坡摊到 5 块上步长
+     降到 0.2，尾部 9 块步长 0.12，才连成渐变。展开态不受影响
+     （限定 .ask-intro-clamped）。
+   · 尾部终点用百分比：尾部高度 110px / 400px 都见过，固定 120px 在矮尾部上铺不满，
+     最底下那行本该最实反而发灰。
+   约束：颜色必须写 rgba()，Chrome 63 不认空格分隔的 hsl()（整条声明会被丢弃）。
+   `html.no-flex-gap` 由 src/lib/legacyPolyfills.ts 在启动时 toggle，现代引擎不命中。 */
+html.no-flex-gap .ask-intro-clamped .ask-intro-head > *,
+html.no-flex-gap .ask-intro-clamped .ask-intro-tail > * {
+  line-height: 22px;
+  margin-top: 0;
+  margin-bottom: 0;
+}
+html.no-flex-gap .ask-intro-head {
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0,0,0,1) 8px, rgba(0,0,0,0) 116px);
+  mask-image: linear-gradient(to bottom, rgba(0,0,0,1) 8px, rgba(0,0,0,0) 116px);
+}
+html.no-flex-gap .ask-intro-tail {
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0,0,0,0.22) 0, #000 100%);
+  mask-image: linear-gradient(to bottom, rgba(0,0,0,0.22) 0, #000 100%);
 }
 
 .ask-intro-wrap {

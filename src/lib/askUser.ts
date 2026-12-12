@@ -29,6 +29,12 @@ export interface AskUserQuestion {
   allowOther: boolean
   default?: AskUserDefault
   unit?: string
+  /**
+   * Grey hint inside this question's free-form box (text / number, and an
+   * enum's「其他」input). Native date inputs drop placeholders, and `boolean`
+   * has no box, so those two ignore it.
+   */
+  placeholder?: string
   /** Markdown kept behind a 详情 toggle; only when the title cannot carry it. */
   detail?: string
   /** Allow attaching files. The paperclip shows only when no option opens the picker. */
@@ -270,6 +276,7 @@ function questionsFromUnknown(raw: unknown): AskUserQuestion[] {
       allowOther: kind === 'enum' && row.allow_other !== false,
       default: defaultFromUnknown(row.default),
       unit: optionalText(row.unit),
+      placeholder: optionalText(row.placeholder),
       detail: optionalText(row.detail),
       allowUpload: row.allow_upload === true
     })

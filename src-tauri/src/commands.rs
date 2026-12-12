@@ -45,6 +45,21 @@ fn panel_binding(
     conversation_id: Option<&str>,
     workspace_root: &str,
 ) -> Result<pointer_core::env::session_env::WorkspaceRequestEnv, String> {
+    panel_binding_for(conversation_id, workspace_root, "打开工作区")
+}
+
+/// 「会话环境还没建好」的提示。`action` 是用户点的那个动作，让文案和按钮对得上。
+fn missing_session_env_message(action: &str) -> String {
+    format!("会话环境还没有建立，无法{action}。请先发送一条消息。")
+}
+
+/// 同 [`panel_binding`]，失败文案里的动作名由调用方给（面板是「打开工作区」，
+/// 定位文件是「定位文件」）。
+fn panel_binding_for(
+    conversation_id: Option<&str>,
+    workspace_root: &str,
+    action: &str,
+) -> Result<pointer_core::env::session_env::WorkspaceRequestEnv, String> {
     let id = conversation_id.map(str::trim).filter(|id| !id.is_empty());
     if let Some(id) = id {
         if pointer_core::env::session_env::env_for_conversation(id).is_none() {
@@ -52,9 +67,7 @@ fn panel_binding(
             if let Ok(cfg) = cfg {
                 if let Ok(resolved) = cfg.resolve(None) {
                     if resolved.backend == pointer_core::env::provider::Backend::Docker {
-                        return Err(
-                            "会话环境还没有建立，无法打开工作区。请先发送一条消息。".to_string()
-                        );
+                        return Err(missing_session_env_message(action));
                     }
                 }
             }
@@ -1185,8 +1198,14 @@ pub fn save_bytes_to_path(path: String, content_base64: String) -> Result<(), St
 
 /// Reveal a local file in Finder (macOS) or file manager (other platforms).
 #[tauri::command]
-pub fn reveal_in_finder(path: String) -> Result<(), String> {
-    let path_buf = resolve_reveal_path(&path).map_err(|e| e.to_string())?;
+pub fn reveal_in_finder(
+    path: String,
+    conversation_id: Option<String>,
+    workspace_root: Option<String>,
+) -> Result<(), String> {
+    let path_buf =
+        resolve_reveal_path(&path, conversation_id.as_deref(), workspace_root.as_deref())
+            .map_err(|e| e.to_string())?;
     let display = path_buf.display().to_string();
     #[cfg(target_os = "macos")]
     {
@@ -1232,7 +1251,26 @@ pub fn reveal_in_finder(path: String) -> Result<(), String> {
     }
 }
 
-fn resolve_reveal_path(raw: &str) -> Result<std::path::PathBuf, String> {
+fn resolve_reveal_path(
+    raw: &str,
+    conversation_id: Option<&str>,
+    workspace_root: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    // 命令线程没有会话绑定（绑定只发生在分发点）：调用方把会话 id / 工作区根传进来，
+    // 这里按面板同一口径重放该会话的环境——`resolve_local_media_path` 读的正是
+    // 线程绑定，没有绑定就报「执行环境未绑定」。
+    let id = conversation_id.map(str::trim).filter(|id| !id.is_empty());
+    let root = workspace_root.map(str::trim).filter(|root| !root.is_empty());
+    // 有工作区根：与列表 / 预览同一条路（local 档位可现建，沙箱档位没建好就报错）。
+    let _panel = match (id, root) {
+        (Some(id), Some(root)) => Some(panel_binding_for(Some(id), root, "显示文件位置")?),
+        _ => None,
+    };
+    // 只有会话 id（聊天附件）：只重放已建好的环境，不新建沙箱。
+    let _cached = match (id, root) {
+        (Some(id), None) => pointer_core::env::session_env::bind_cached(id),
+        _ => None,
+    };
     pointer_core::media::resolve_local_media_path(raw).map_err(|e| e.to_string())
 }
 
@@ -2315,6 +2353,19 @@ mod desktop_tests {
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
+    }
+
+    /// 提示文案跟着用户点的动作走：面板是「打开工作区」，定位文件是「定位文件」。
+    #[test]
+    fn missing_session_env_message_names_the_action() {
+        assert_eq!(
+            missing_session_env_message("显示文件位置"),
+            "会话环境还没有建立，无法显示文件位置。请先发送一条消息。"
+        );
+        assert_eq!(
+            missing_session_env_message("打开工作区"),
+            "会话环境还没有建立，无法打开工作区。请先发送一条消息。"
+        );
     }
 
     /// 容器在跑时，`get_sandbox_desktop` 必须返回带 ws 地址的端点。

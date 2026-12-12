@@ -861,8 +861,17 @@ export async function onStream(
 /** Desktop has no SSE connect race — always ready. */
 export async function waitForChatStreamReady(_timeoutMs?: number): Promise<void> {}
 
-export async function revealInFinder(path: string): Promise<void> {
-  await invoke('reveal_in_finder', { path })
+export async function revealInFinder(
+  path: string,
+  conversationId?: string | null,
+  workspaceRoot?: string | null
+): Promise<void> {
+  // 命令线程没有会话绑定：带上会话 id / 工作区根，后端按面板同一口径重放环境。
+  await invoke('reveal_in_finder', {
+    path,
+    conversationId: conversationId?.trim() || null,
+    workspaceRoot: workspaceRoot?.trim() || null
+  })
 }
 
 export async function openPathWithDefaultApp(path: string): Promise<void> {

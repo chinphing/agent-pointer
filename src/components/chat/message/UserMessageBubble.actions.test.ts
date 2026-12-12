@@ -255,7 +255,8 @@ describe('UserMessageBubble attachment actions', () => {
 
     reveal.click()
     await flush()
-    expect(hoisted.revealInFinder).toHaveBeenCalledWith(HOST_PATH)
+    // 命令线程没有会话绑定：会话 id 必须一起传下去，后端才能重放环境。
+    expect(hoisted.revealInFinder).toHaveBeenCalledWith(HOST_PATH, 'c1')
   })
 
   it('shows the same action group as the assistant-side gallery', async () => {

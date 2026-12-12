@@ -393,7 +393,7 @@ export interface RuntimeApi {
     conversationId: string,
     opts: LoadScopedSubMessagesOpts
   ): Promise<ChatMessage[]>
-  revealInFinder(path: string): Promise<void>
+  revealInFinder(path: string, conversationId?: string | null, workspaceRoot?: string | null): Promise<void>
   openPathWithDefaultApp(path: string): Promise<void>
   openChatMedia(storageRelPath: string): Promise<void>
   readLocalFileForAttachment(path: string): Promise<LocalFileAttachmentPayload>

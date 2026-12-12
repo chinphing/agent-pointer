@@ -146,6 +146,22 @@ describe('ask_user multi-question card', () => {
     expect(legacy?.questions[0]?.options).toHaveLength(2)
   })
 
+  it('shows a tool-supplied placeholder on the free-form input', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          questions: [
+            { id: 'Q1', title: '经费项目编号', kind: 'string', placeholder: '如：BZ2026001' }
+          ]
+        })
+      })
+    )
+    await flush()
+
+    const input = host.querySelector('input[type="text"]') as HTMLInputElement
+    expect(input.placeholder).toBe('如：BZ2026001')
+  })
+
   it('draws the card from resolvedArguments when the call only carried a file', async () => {
     const host = mount(
       toolCall({

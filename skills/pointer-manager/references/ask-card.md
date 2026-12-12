@@ -52,6 +52,7 @@ ask.py fence spec.json             # 打印围栏块
 | `default` | 预选值，见下节「预填」 |
 | `detail` | 长说明，默认折叠在「详情」后。`intro` 装不下的内容放这里 |
 | `unit` | 仅 number，如 `元/天` |
+| `questions[].placeholder` | 自由输入框的灰色提示：`string` / `number`，以及 enum 的「其他」框。`boolean` 没有输入框、原生 date 控件会丢 placeholder，这两处设了 `ask.py` 直接拒 |
 | `timeout_secs` | 见下 |
 
 ## 让用户传文件
@@ -87,6 +88,21 @@ ask.py fence spec.json             # 打印围栏块
 匹配顺序：先比 `value`，再比 `label`（忽略大小写），最后才当序号。所以某个选项的
 值本身就是 `"2"` 时，写 `"2"` 选中的是那个选项，不是第 2 项。单选写数组时运行时只取
 第一个，`ask.py` 会直接拒掉，避免静默丢值。
+
+## 输入提示 `placeholder`
+
+框里没值时显示的灰字，用来说清「该填什么形状」。只对 `string` / `number`
+和 enum 的「其他」框生效：
+
+```python
+Ask(title="补两个字段").text(
+    "Q1", "经费项目编号", placeholder="如：BZ2026001",
+).number(
+    "Q2", "每日标准", unit="元/天", placeholder="如 350",
+)
+```
+
+有 `default` 时框里已经有值，placeholder 看不见——别拿它代替预填。
 
 ## 三种问法
 

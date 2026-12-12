@@ -82,6 +82,11 @@ pub struct AskUserQuestion {
     /// Suffix for `kind: number` (`元/天`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// Grey hint inside this question's free-form box: `kind: string` / `number`
+    /// and an `enum`'s "other" input. `boolean` has no box; a native date input
+    /// drops placeholders, so `kind: date` ignores it. Blank is treated as unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
     /// Long-form explanation kept behind a toggle. The title (and `intro`) are
     /// supposed to be enough; this is the escape hatch for the rare question
     /// that cannot be made clear in one line.
@@ -413,6 +418,7 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
             allow_other: true,
             default: None,
             unit: None,
+            placeholder: None,
             detail: None,
             allow_upload: false,
         });
@@ -443,6 +449,7 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
         seen.push(question.id.clone());
         question.detail = normalize_text(question.detail.take());
         question.unit = normalize_text(question.unit.take());
+        question.placeholder = normalize_text(question.placeholder.take());
 
         if question.kind == AskUserKind::Enum {
             normalize_options(&mut question.options)?;
@@ -657,6 +664,10 @@ pub fn register_all(reg: &ToolRegistry) {
                             ]
                         },
                         "unit": { "type": "string", "description": "Suffix for kind=number." },
+                        "placeholder": {
+                            "type": "string",
+                            "description": "Grey hint inside the free-form box: kind=string / number, and the enum \"other\" input. Ignored for boolean and date (native date inputs drop placeholders). Blank = unset; a `default` wins because the box already shows a value."
+                        },
                         "detail": { "type": "string", "description": "Long-form Markdown behind a details toggle: one question's explanation running longer than ~200 characters, or a list of more than 5 items. Shorter goes to intro; one sentence goes to title." },
                         "allow_upload": {
                             "type": "boolean",
@@ -931,6 +942,22 @@ mod tests {
     }
 
     #[test]
+    fn placeholder_is_trimmed_and_dropped_when_blank() {
+        let args = parse_args(json!({
+            "questions": [
+                { "title": "A", "kind": "string", "placeholder": "  如：BZ2026001  " },
+                { "title": "B", "kind": "number", "placeholder": "   " }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            args.questions[0].placeholder.as_deref(),
+            Some("如：BZ2026001")
+        );
+        assert!(args.questions[1].placeholder.is_none());
+    }
+
+    #[test]
     fn accepts_a_long_pending_list() {
         // A real reimbursement case carries 9 pending items; the ceiling is only
         // there to stop runaway input, not to cap a legitimate list.
@@ -947,6 +974,7 @@ mod tests {
         assert!(err.to_string().contains("最多 50 个问题"));
     }
 
+    #[test]
     fn rejects_duplicate_question_ids_and_short_option_lists() {
         let duplicate = parse_args(json!({
             "questions": [

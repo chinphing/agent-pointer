@@ -12,8 +12,11 @@ const apiMocks = vi.hoisted(() => ({
   listWorkspaceDirectory: vi.fn(async () => [
     { name: 'README.md', path: 'README.md', kind: 'file', sizeBytes: 64 }
   ]),
-  readWorkspaceFile: vi.fn()
+  readWorkspaceFile: vi.fn(),
+  revealInFinder: vi.fn(async () => undefined)
 }))
+/** 桌面端开关：`isTauriRuntime` 的替身，单测里按需打开（「显示文件位置」只在桌面端出现）。 */
+const runtimeState = vi.hoisted(() => ({ tauri: false }))
 const chatState = vi.hoisted(() => {
   const { reactive } = require('vue') as typeof import('vue')
   return reactive({
@@ -78,10 +81,9 @@ const rfbMock = vi.hoisted(() => {
 
 vi.mock('@novnc/novnc/lib/rfb.js', () => ({ default: rfbMock.MockRfb }))
 
-vi.mock('../../lib/runtime', () => ({ isTauriRuntime: () => false }))
+vi.mock('../../lib/runtime', () => ({ isTauriRuntime: () => runtimeState.tauri }))
 vi.mock('../../lib/api', () => ({
-  deleteWorkspacePath: vi.fn(async () => undefined),
-  getWorkspaceGitDiff: vi.fn(async () => ({
+  deleteWorkspacePath: vi.fn(async () => undefined),  getWorkspaceGitDiff: vi.fn(async () => ({
     path: '',
     mode: 'unstaged',
     diffLines: [],
@@ -98,7 +100,7 @@ vi.mock('../../lib/api', () => ({
   listWorkspaceDirectory: apiMocks.listWorkspaceDirectory,
   openPathWithDefaultApp: vi.fn(),
   readWorkspaceFile: apiMocks.readWorkspaceFile,
-  revealInFinder: vi.fn(),
+  revealInFinder: apiMocks.revealInFinder,
   // 接管面板（`defineAsyncComponent`，只有进接管页才加载）
   getSandboxDesktop: desktopApi.getSandboxDesktop,
   setSandboxDesktopActive: desktopApi.setSandboxDesktopActive,
@@ -166,6 +168,7 @@ beforeEach(() => {
   applyUiLocale('zh-CN')
   // `clearAllMocks` 只清调用记录、不还原实现：默认值在这里重置，避免用例之间互相污染。
   desktopApi.getSandboxDesktop.mockResolvedValue(null)
+  runtimeState.tauri = false
   rfbMock.instances.length = 0
 })
 
@@ -328,6 +331,33 @@ describe('WorkspacePanel refresh behavior', () => {
 
     expect(apiMocks.listWorkspaceDirectory).toHaveBeenCalledWith('/workspace', undefined, 'conversation-1')
     expect(apiMocks.getWorkspaceGitStatus).toHaveBeenCalledWith('/workspace', 'conversation-1')
+  })
+})
+
+describe('WorkspacePanel reveal action', () => {
+  /**
+   * 「显示文件位置」在 Tauri 命令线程里跑——那里没有会话绑定。面板必须把会话 id 和
+   * 工作区根一起传下去，后端才能重放该会话的环境（否则 local 档位报「执行环境未绑定」）。
+   */
+  it('passes the conversation id and workspace root so the command can bind its env', async () => {
+    runtimeState.tauri = true
+    const host = mountPanel({ workspaceRoot: '/w', conversationId: 'c1' })
+    await settle()
+    await waitFor(() => !!host.querySelector('[data-workspace-tree-path="README.md"]'))
+
+    const node = host.querySelector('[data-workspace-tree-path="README.md"]')!
+    node.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
+    await settle()
+
+    // 菜单 teleport 到 body，不能只在挂载容器里找。
+    const reveal = [...document.body.querySelectorAll('button')].find(button =>
+      button.textContent?.includes(t('workspace.revealInFinder'))
+    )
+    expect(reveal).toBeTruthy()
+    reveal!.click()
+    await settle()
+
+    expect(apiMocks.revealInFinder).toHaveBeenCalledWith('/w/README.md', 'c1', '/w')
   })
 })
 

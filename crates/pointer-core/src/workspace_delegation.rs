@@ -143,9 +143,10 @@ mod tests {
     }
 
     fn settings_with_workspace(ws: &str) -> ModelSettings {
-        let mut s = ModelSettings::default();
-        s.workspace_root = ws.to_string();
-        s
+        ModelSettings {
+            workspace_root: ws.to_string(),
+            ..Default::default()
+        }
     }
 
     #[test]

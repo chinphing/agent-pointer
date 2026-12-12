@@ -114,7 +114,6 @@ where
         let cancel = cancel.clone();
         let conversation_id = conversation_id.to_string();
         // `&JobSupervisor` is Copy — each task borrows the same supervisor.
-        let jobs = jobs;
         futures.push(async move {
             let wait_started = Instant::now();
             let held: Result<
@@ -820,7 +819,7 @@ pub(super) async fn run_agent_tool_pass(mut pass: ToolPassRequest<'_>) -> Result
                         )
                         .await;
                         let tool_failed =
-                            matches!(&exec, Err(_)) || matches!(&exec, Ok((_, false, _)));
+                            exec.is_err() || matches!(&exec, Ok((_, false, _)));
                         if tool_failed {
                             tool_span.set_error(
                                 "tool_failed",
@@ -1766,7 +1765,7 @@ async fn run_one_prepared(
     )
     .await;
 
-    let tool_failed = matches!(&exec, Err(_)) || matches!(&exec, Ok((_, false, _)));
+    let tool_failed = exec.is_err() || matches!(&exec, Ok((_, false, _)));
     if tool_failed {
         tool_span.set_error("tool_failed", "tool execution failed or reported not ok");
     }
@@ -1910,7 +1909,7 @@ fn emit_tool_failed(
 fn build_self_fork_running_event(
     stream: &super::StreamTx,
     state: &super::app_state::AppState,
-    history: &mut Vec<crate::models::ChatMessage>,
+    history: &mut [crate::models::ChatMessage],
     message_id: &str,
     tc: &ToolCall,
     args_value: &serde_json::Value,
@@ -1940,7 +1939,7 @@ fn build_self_fork_running_event(
 fn emit_tool_running(
     stream: &super::StreamTx,
     state: &super::app_state::AppState,
-    history: &mut Vec<crate::models::ChatMessage>,
+    history: &mut [crate::models::ChatMessage],
     message_id: &str,
     tc: &ToolCall,
     _tool_id: &str,
@@ -2027,8 +2026,10 @@ mod self_fork_wave_tests {
     }
 
     async fn observed_peak_for_setting(limit: u32) -> usize {
-        let mut settings = ModelSettings::default();
-        settings.max_parallel_sub_agents = Some(limit);
+        let settings = ModelSettings {
+            max_parallel_sub_agents: Some(limit),
+            ..Default::default()
+        };
         let limits = ParallelLimits::from_settings(&settings);
         let jobs = JobSupervisor::new();
         let active = Arc::new(AtomicUsize::new(0));

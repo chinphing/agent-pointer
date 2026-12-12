@@ -89,7 +89,7 @@ pub fn build_environment_system_prompt_slice(env: Option<&dyn Environment>) -> S
     let exec = execution_os_label(env);
     // 判据是环境类型，不是 OS 是否相同：同 OS 的容器照样不是宿主。
     let sandbox = env.map(|env| env.kind() != EnvKind::Local).unwrap_or(false);
-    environment_slice_for(&host, &exec, sandbox)
+    environment_slice_for(host, &exec, sandbox)
 }
 
 /// 纯函数形态：测试要能覆盖「宿主直跑」「沙箱」两形态，不受宿主平台影响。

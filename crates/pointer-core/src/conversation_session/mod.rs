@@ -520,7 +520,7 @@ mod tests {
         store
             .upsert_message_no_refresh("sess-bump", &conv.messages[0])
             .unwrap();
-        assert!(hub().lock().cache.get("sess-bump").is_none());
+        assert!(!hub().lock().cache.contains_key("sess-bump"));
         assert!(transcript_generation("sess-bump") > gen);
     }
 }

@@ -306,8 +306,10 @@ mod tests {
 
     #[test]
     fn explore_resolves_mode_llm_without_agent_allow_list() {
-        let mut settings = ModelSettings::default();
-        settings.agent_mode_llm = sample_mode_llm("explore", "standard", "explore-std");
+        let settings = ModelSettings {
+            agent_mode_llm: sample_mode_llm("explore", "standard", "explore-std"),
+            ..Default::default()
+        };
         // No hard-coded agent id: the entry itself makes the tier resolvable.
         let r = resolve_agent_mode_llm_config_for_mode(&settings, "explore", "standard").unwrap();
         assert_eq!(r.model, "explore-std");

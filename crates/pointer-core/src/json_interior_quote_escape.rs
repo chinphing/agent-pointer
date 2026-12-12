@@ -69,7 +69,7 @@ pub(crate) fn escape_unescaped_double_quotes_in_json_string_interior(s: &str) ->
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'"' {
-            if count_backslashes_before_quote(bytes, i) % 2 == 0 {
+            if count_backslashes_before_quote(bytes, i).is_multiple_of(2) {
                 out.push('\\');
             }
             out.push('"');

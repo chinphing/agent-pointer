@@ -306,7 +306,6 @@ pub fn remove_for_conversation_with_manager(
 }
 
 /// Fail-safe: an unreadable store keeps the checkout instead of deleting it.
-
 /// Sandbox-tier conversations must not create worktrees from a client-supplied
 /// host path. The source must later come from the Environment project path.
 ///

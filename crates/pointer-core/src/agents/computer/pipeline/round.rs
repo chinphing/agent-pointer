@@ -549,8 +549,8 @@ async fn run_verify_once(
     Ok(VerifyOnceBundle { output, meta })
 }
 
-fn find_root_desktop_tool<'a>(
-    calls: &'a [ToolCall],
+fn find_root_desktop_tool(
+    calls: &[ToolCall],
     tools: &ToolRegistry,
 ) -> Option<(String, Value)> {
     for tc in calls {
@@ -676,10 +676,10 @@ mod tests {
         let click = VerifyTarget::new("mouse_click_at", Value::Null, None);
         let input = VerifyTarget::new("input_at", Value::Null, None);
         assert_eq!(
-            batch_family(&[click.clone()]),
+            batch_family(std::slice::from_ref(&click)),
             OperationFamily::PointerClick
         );
-        assert_eq!(batch_family(&[input.clone()]), OperationFamily::Input);
+        assert_eq!(batch_family(std::slice::from_ref(&input)), OperationFamily::Input);
         assert_eq!(batch_family(&[click, input]), OperationFamily::Other);
     }
 

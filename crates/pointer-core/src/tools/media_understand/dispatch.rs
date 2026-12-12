@@ -433,7 +433,7 @@ async fn understand_audio(
         }
     });
     let prepared =
-        prepare_audio_bytes_for_asr_cached(env, &bytes, &mime, file_name, storage_ctx.as_ref())
+        prepare_audio_bytes_for_asr_cached(env, bytes, &mime, file_name, storage_ctx.as_ref())
             .context("prepare audio for ASR")?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&prepared.bytes);
     let audio_model = resolve_media_understanding_model(settings, "audio");

@@ -1011,7 +1011,7 @@ fn run_config_entry(
             combined.push_str(&String::from_utf8_lossy(&cap.stderr));
             parsers::parse_java_compile_output(&combined, &source)
         }
-        "text-on-failure" | _ => parsers::text_on_failure_diagnostic(
+        _ => parsers::text_on_failure_diagnostic(
             &root.display().to_string(),
             &entry.shell,
             &cap,
@@ -1216,7 +1216,7 @@ fn run_read_lints(ctx: &SessionCtx, args: Value) -> Result<String> {
 pub fn register_all(reg: &ToolRegistry) {
     const DOC_SOURCE: &str = "agents/coder/prompts/read_lints.md";
     let doc = include_str!("../prompts/read_lints.md").trim();
-    let h: ToolHandler = Arc::new(|ctx, args| run_read_lints(ctx, args));
+    let h: ToolHandler = Arc::new(run_read_lints);
     reg.register(ToolEntry::new(
         "read_lints",
         DOC_SOURCE,

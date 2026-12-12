@@ -1,4 +1,7 @@
 #[cfg(test)]
+// 文件模块本身就叫 `tests`（`mod tests;`），内部再包一层同名模块只为分组；
+// 重命名会牵动 4000+ 行缩进，故保留并显式放行。
+#[allow(clippy::module_inception)]
 mod tests {
     use crate::conversation_store::persist::{msg, sample_conv};
     use crate::conversation_store::{
@@ -1784,7 +1787,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         store
-            .sync_conversations(&vec![sample_conv("c1", "认证", "我们需要重构认证中间件")])
+            .sync_conversations(&[sample_conv("c1", "认证", "我们需要重构认证中间件")])
             .unwrap();
 
         let discover = store
@@ -3356,7 +3359,7 @@ mod tests {
         // ① a genuinely new row counts once.
         let extra = msg("m3", Role::User, "third", 4);
         store
-            .append_missing_messages("c-count", &[extra.clone()])
+            .append_missing_messages("c-count", std::slice::from_ref(&extra))
             .unwrap();
         assert_count_invariant(&store, "c-count", 3);
 
@@ -3473,7 +3476,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let conv = sample_conv("c-repl", "T", "hello");
-        store.save_all(&[conv.clone()]).unwrap();
+        store.save_all(std::slice::from_ref(&conv)).unwrap();
         assert_count_invariant(&store, "c-repl", 2);
 
         // P2 full replace: DELETE all rows + INSERT the shorter list. The manual
@@ -4229,7 +4232,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let conv = sample_conv("conv-payload", "Payload", "question");
-        store.save_all(&[conv.clone()]).unwrap();
+        store.save_all(std::slice::from_ref(&conv)).unwrap();
         assert!(store
             .set_turn_elapsed_ms("conv-payload", "msg_u1", 12_345)
             .unwrap());

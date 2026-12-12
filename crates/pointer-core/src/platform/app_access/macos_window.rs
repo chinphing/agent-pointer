@@ -199,6 +199,8 @@ mod tests {
     use super::*;
 
     #[test]
+    // 常量下限的守卫：改到不可用值时这条必须失败（float 比较无法放进 const 上下文）。
+    #[allow(clippy::assertions_on_constants)]
     fn min_visible_dimension_is_reasonable() {
         assert!(MIN_VISIBLE_DIMENSION >= 32.0);
     }

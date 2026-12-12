@@ -36,7 +36,7 @@ const REPORT_BACKOFF_MAX_SECS: i64 = 21_600;
 
 const BILLING_MODE_TOKENS: &str = "tokens";
 const PLATFORM_AGENT_INSTANCE_NAMESPACE: Uuid =
-    Uuid::from_u128(0x6ba7b8109dad11d1_80b4_00c04fd430c8);
+    Uuid::from_u128(0x6ba7_b810_9dad_11d1_80b4_00c0_4fd4_30c8);
 
 /// Partner API accepts request_id up to 128 chars; keep stable hash when longer.
 pub fn platform_request_id(raw: &str) -> String {
@@ -1068,7 +1068,7 @@ fn finalize_run_on(
     // 主会话判定靠 lead 实例 id：它是**会话**的属性，每次上报都带同一个值，
     // 所以上报乱序、重试、主会话漏报都不会让服务端判错。
     let lead_agent_instance_id = match crate::conversation_store::
-        mint_lead_agent_instance_if_empty(&conn, conversation_id)
+        mint_lead_agent_instance_if_empty(conn, conversation_id)
     {
         Ok(id) => id,
         Err(e) => {

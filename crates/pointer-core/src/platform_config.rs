@@ -73,7 +73,7 @@ pub fn effective_settings_global_for(uid: Option<&str>) -> ModelSettings {
     let platform = GLOBAL_PLATFORM_CONFIG
         .get()
         .map(|p| p.read().clone())
-        .unwrap_or_else(PlatformSettings::default);
+        .unwrap_or_default();
     finalize_merged_settings(merge_user_platform(&user, &platform))
 }
 
@@ -236,7 +236,7 @@ pub fn apply_login_credentials_to_model_settings(
 
 /// Inject OAuth-issued LLM credentials into provider list.
 pub fn apply_login_llm_credentials(
-    providers: &mut Vec<ProviderConfig>,
+    providers: &mut [ProviderConfig],
     api_key: Option<&str>,
     llm_provider: Option<&str>,
 ) {
@@ -400,7 +400,7 @@ pub fn apply_login_platform_providers(
 
 /// Inject per-provider OAuth-issued LLM credentials (provider id -> api key).
 pub fn apply_login_llm_provider_api_keys(
-    providers: &mut Vec<ProviderConfig>,
+    providers: &mut [ProviderConfig],
     provider_api_keys: &HashMap<String, String>,
 ) {
     if provider_api_keys.is_empty() {
@@ -427,9 +427,7 @@ pub fn apply_login_llm_provider_api_keys(
 fn parse_oss_region_from_endpoint(endpoint: &str) -> Option<String> {
     let lower = endpoint.trim().to_ascii_lowercase();
     let needle = "oss-";
-    let Some(start) = lower.find(needle) else {
-        return None;
-    };
+    let start = lower.find(needle)?;
     let rest = &lower[start + needle.len()..];
     let end = rest.find(".aliyuncs.com")?;
     let region = rest[..end].trim();

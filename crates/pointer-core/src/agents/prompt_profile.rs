@@ -214,7 +214,7 @@ mod tests {
         assert!(ov.is_active());
 
         let mut plan = test_plan();
-        assert!(plan.system_prompts.len() >= 1);
+        assert!(!plan.system_prompts.is_empty());
         assert_ne!(plan.system_prompts[0], MINIMAL_SYSTEM_PROMPT.trim());
 
         ov.apply(&mut plan);

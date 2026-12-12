@@ -90,7 +90,7 @@ fn workspace_inside_bounds(
 ) -> bool {
     match bounds {
         None => true,
-        Some(roots) if roots.is_empty() => false,
+        Some([]) => false,
         Some(roots) => roots.iter().any(|root| within_root(env, cwd, root)),
     }
 }

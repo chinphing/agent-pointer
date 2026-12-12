@@ -58,8 +58,10 @@ pub async fn run_locate_element(
     // file name — a collected run needs to say which round and which locate call
     // it came from, otherwise it cannot be joined back to the episode it belongs
     // to (the old `run_id`-only naming made every trace an orphan).
-    let mut cfg = LocateConfig::default();
-    cfg.trace_session = Some(conversation_id.to_string());
+    let mut cfg = LocateConfig {
+        trace_session: Some(conversation_id.to_string()),
+        ..Default::default()
+    };
     cfg.trace_round_seq = Some(computer_state.current_pipeline_round_seq(conversation_id));
     cfg.trace_msg_seq = Some(computer_state.next_msg_seq(conversation_id));
     let outcomes = locate_elements(&vision, &frame, &requests, &cfg, cancel).await?;
@@ -570,9 +572,9 @@ mod tests {
         assert!(results[1].get("box").is_none());
         // 冗余字段已删：ok / box / reason / what_i_saw / description
         // （rounds 保留，主模型用它判断定位可信度）
-        for i in 0..2 {
+        for item in results.iter().take(2) {
             for gone in ["ok", "box", "reason", "what_i_saw", "description"] {
-                assert!(results[i].get(gone).is_none(), "{gone} in {}", results[i]);
+                assert!(item.get(gone).is_none(), "{gone} in {item}");
             }
         }
         // rounds 两档都要给：成功 2 轮、失败 1 轮

@@ -209,9 +209,7 @@ pub fn media_marker_path_for_attachment(
             }
         }
     }
-    let Some(abs) = attachment_abs_path(att, env) else {
-        return None;
-    };
+    let abs = attachment_abs_path(att, env)?;
     match crate::media::store::model_visible_path_in(env, "", &abs.display().to_string()) {
         Ok(path) => {
             log::info!(

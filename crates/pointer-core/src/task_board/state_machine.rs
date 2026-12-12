@@ -8,12 +8,9 @@ pub fn validate_item_transition(from: ItemStatus, to: ItemStatus) -> Result<()> 
     if from == to {
         return Ok(());
     }
-    let ok = match (from, to) {
-        (ItemStatus::Done, ItemStatus::InProgress)
+    let ok = !matches!((from, to), (ItemStatus::Done, ItemStatus::InProgress)
         | (ItemStatus::Done, ItemStatus::Pending)
-        | (ItemStatus::Done, ItemStatus::Ready) => false,
-        _ => true,
-    };
+        | (ItemStatus::Done, ItemStatus::Ready));
     if ok {
         Ok(())
     } else {

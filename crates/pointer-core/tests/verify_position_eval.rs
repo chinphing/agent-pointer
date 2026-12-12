@@ -430,8 +430,10 @@ async fn eval_verify_fixture() -> Result<()> {
                 } else {
                     pointer_core::agents::computer::locate::types::MatchVerdict::No
                 };
-                let mut vv = VerifyVerdict::default();
-                vv.is_same = is_same;
+                let mut vv = VerifyVerdict {
+                    is_same,
+                    ..Default::default()
+                };
                 vv.notes = remark;
                 vv
             } else {

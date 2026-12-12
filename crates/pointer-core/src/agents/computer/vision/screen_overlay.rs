@@ -23,7 +23,6 @@ pub const SLOT_SCREEN_MARKED_AFTER_ACTION: &str = "[Marked screen after action]"
 /// Bottom bar / dock strip (after-action annotated frame).
 /// Pointer vicinity patch (after-action annotated frame).
 /// **4×** magnified **200×200 px** crop (±**100 px** radius) around the pointer on **`[Screen before action]`** — **authoritative** for **`Pointer:`** hotspot geometry.
-
 /// When false, skip drawing the synthetic pointer bitmap (for A/B against OS cursor in capture).
 pub const DRAW_SYNTHETIC_POINTER_OVERLAY: bool = true;
 
@@ -117,7 +116,7 @@ fn composite_pointer_crosshair(img: &mut RgbaImage, cx: i32, cy: i32) {
     let (dash, gap) = (16.0_f64.to_radians(), 8.0_f64.to_radians());
     let period = dash + gap;
     for (color, extra) in [(white, halo_w), (red, 0.0)] {
-        let t = core as f64 + extra;
+        let t = core + extra;
         let mut a = 0.0_f64;
         while a < std::f64::consts::TAU {
             if a % period <= dash {
@@ -188,7 +187,6 @@ fn set_px(img: &mut RgbaImage, x: i32, y: i32, c: Rgba<u8>) {
 }
 
 /// Vertices match Python fallback polygon / `cursor-pointer.svg` path.
-
 fn sample_luminance(img: &RgbaImage, cx: i32, cy: i32, radius: i32) -> f32 {
     let w = img.width() as i32;
     let h = img.height() as i32;

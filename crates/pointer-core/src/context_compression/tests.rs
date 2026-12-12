@@ -1075,8 +1075,10 @@ fn summary_validation_rejects_length_when_a_heading_is_missing() {
 
 #[test]
 fn remember_session_llm_roundtrip() {
-    let mut settings = crate::models::ModelSettings::default();
-    settings.active_provider_id = "deepseek".into();
+    let mut settings = crate::models::ModelSettings {
+        active_provider_id: "deepseek".into(),
+        ..Default::default()
+    };
     settings.model = "deepseek-v4-flash".into();
     remember_session_llm(
         "test-session-llm-roundtrip",
@@ -1162,8 +1164,10 @@ fn second_compress_allowed_when_local_estimate_still_over() {
 
 #[tokio::test]
 async fn empty_drop_window_does_not_emit_started_or_insert_summary() {
-    let mut settings = crate::models::ModelSettings::default();
-    settings.context_compression_enabled = true;
+    let mut settings = crate::models::ModelSettings {
+        context_compression_enabled: true,
+        ..Default::default()
+    };
     settings.context_budget_tokens = 1_000;
     settings.context_keep_recent_user_turns = 1;
     let provider = crate::provider::OpenAIProvider::new(settings.clone(), "sk-test".into());

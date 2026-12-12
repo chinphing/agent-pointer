@@ -119,10 +119,11 @@ pub fn find_existing_tool_index(
         if assistant_has_tool_call(&messages[a_idx], tool_call_id) {
             let start = a_idx + 1;
             let end = insert_after_tool_block(messages, a_idx);
-            for i in start..end {
-                if messages[i].tool_call_id.as_deref() == Some(tool_call_id) {
-                    return Some(i);
-                }
+            if let Some(offset) = messages[start..end]
+                .iter()
+                .position(|m| m.tool_call_id.as_deref() == Some(tool_call_id))
+            {
+                return Some(start + offset);
             }
         }
     }
@@ -132,10 +133,11 @@ pub fn find_existing_tool_index(
         }
         let start = i + 1;
         let end = insert_after_tool_block(messages, i);
-        for j in start..end {
-            if messages[j].tool_call_id.as_deref() == Some(tool_call_id) {
-                return Some(j);
-            }
+        if let Some(offset) = messages[start..end]
+            .iter()
+            .position(|m| m.tool_call_id.as_deref() == Some(tool_call_id))
+        {
+            return Some(start + offset);
         }
         break;
     }
@@ -180,6 +182,6 @@ pub fn reconcile_tool_messages(messages: &mut Vec<ChatMessage>) -> bool {
 
 pub fn maybe_update_preview(preview: &mut String, msg: &ChatMessage) {
     if preview.is_empty() {
-        *preview = crate::conversation_store::conversation_preview(&[msg.clone()]);
+        *preview = crate::conversation_store::conversation_preview(std::slice::from_ref(msg));
     }
 }

@@ -146,13 +146,13 @@ pub(crate) fn read_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
         ));
     }
     env.read_file(path)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, format!("{error:#}")))
+        .map_err(|error| std::io::Error::other(format!("{error:#}")))
 }
 
 /// Surface a missing git binding as an I/O error (the callers of the byte
 /// helpers are `std::io::Result` shaped).
 fn io_other(error: anyhow::Error) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, format!("{error:#}"))
+    std::io::Error::other(format!("{error:#}"))
 }
 
 /// Only the macOS branch of `worktree::paths` writes files through the session

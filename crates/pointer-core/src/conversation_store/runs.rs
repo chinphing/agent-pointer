@@ -181,7 +181,7 @@ pub fn list_non_terminal_by_conversation(
     conversation_id: &str,
     limit: usize,
 ) -> Result<Vec<RunRecord>> {
-    let limit = limit.max(1).min(50) as i64;
+    let limit = limit.clamp(1, 50) as i64;
     let mut stmt = conn.prepare(
         "SELECT run_id, conversation_id, trigger_source, trigger_meta_json,
                 idempotency_key, status, created_at_ms, started_at_ms,
@@ -211,7 +211,7 @@ pub fn list_non_terminal_by_conversation(
 
 /// List runs with the given status, oldest first (for queue observability UI).
 pub fn list_by_status(conn: &Connection, status: &str, limit: usize) -> Result<Vec<RunRecord>> {
-    let limit = limit.max(1).min(200) as i64;
+    let limit = limit.clamp(1, 200) as i64;
     let mut stmt = conn.prepare(
         "SELECT run_id, conversation_id, trigger_source, trigger_meta_json,
                 idempotency_key, status, created_at_ms, started_at_ms,

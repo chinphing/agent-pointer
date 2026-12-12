@@ -165,17 +165,11 @@ fn parse_intensity_value(raw: &str) -> Option<String> {
 /// `agentModeLlm[agentId][mode]` / `agentDefaultModels[agentId]` path as every
 /// other agent, resolved by `chat_service::session_model`.
 #[derive(Debug, Clone)]
+#[derive(Default)]
 pub struct ComputerModelConfig {
     pub pipeline_llm: ComputerPipelineLlmConfig,
 }
 
-impl Default for ComputerModelConfig {
-    fn default() -> Self {
-        Self {
-            pipeline_llm: ComputerPipelineLlmConfig::default(),
-        }
-    }
-}
 
 impl ComputerModelConfig {
     pub fn from_agent_registry(agents: &AgentRegistry) -> Self {
@@ -683,12 +677,11 @@ fn normalize_goal_text(s: &str) -> String {
         if c.is_ascii_alphanumeric() {
             out.push(c);
             prev_space = false;
-        } else if c.is_whitespace() {
-            if !prev_space && !out.is_empty() {
+        } else if c.is_whitespace()
+            && !prev_space && !out.is_empty() {
                 out.push(' ');
                 prev_space = true;
             }
-        }
     }
     out.trim().to_string()
 }

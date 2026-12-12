@@ -1158,7 +1158,7 @@ async fn computer_verify_e2e() -> Result<()> {
             verify_dataset_path()
                 .parent()
                 .map(Path::to_path_buf)
-                .unwrap_or_else(|| eval_data_root())
+                .unwrap_or_else(eval_data_root)
         });
     let concurrency: usize = std::env::var("POINTER_E2E_CONCURRENCY")
         .ok()

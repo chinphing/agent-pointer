@@ -176,8 +176,8 @@ impl VerifyConclusion {
                 None
             }
         };
-        if matches!(action_result, ActionResult::Pass | ActionResult::Fail) {
-            if out
+        if matches!(action_result, ActionResult::Pass | ActionResult::Fail)
+            && out
                 .step_summary
                 .as_ref()
                 .map(|s| s.trim())
@@ -189,7 +189,6 @@ impl VerifyConclusion {
                     action_result.as_history_str()
                 ));
             }
-        }
         Ok(Self {
             action_result,
             failure_cause,

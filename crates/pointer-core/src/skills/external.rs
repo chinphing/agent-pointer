@@ -1291,12 +1291,9 @@ pub fn manifest_path_in_dir(
         }
     }
     list_child_paths(env, dir).ok().and_then(|entries| {
-        for path in entries {
-            if path_is_file(env, &path) && is_manifest_file(&path) {
-                return Some(path);
-            }
-        }
-        None
+        entries
+            .into_iter()
+            .find(|path| path_is_file(env, path) && is_manifest_file(path))
     })
 }
 
@@ -1521,7 +1518,7 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = load_external_skills_from(crate::env::process_io().as_ref(), &[skills_root.clone()]).unwrap();
+        let loaded = load_external_skills_from(crate::env::process_io().as_ref(), std::slice::from_ref(&skills_root)).unwrap();
         let skill = loaded
             .iter()
             .find(|s| s.id == "agents-demo")
@@ -1530,7 +1527,7 @@ mod tests {
 
         // A directory without SKILL.md is skipped, not an error.
         fs::create_dir_all(skills_root.join("not-a-skill")).unwrap();
-        let loaded = load_external_skills_from(crate::env::process_io().as_ref(), &[skills_root.clone()]).unwrap();
+        let loaded = load_external_skills_from(crate::env::process_io().as_ref(), std::slice::from_ref(&skills_root)).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, "agents-demo");
 

@@ -10,11 +10,11 @@
 //! 协议：
 //! - 输入：stdin 写 `{"hook_event_name":"PreToolUse","tool_name":"…","tool_input":{…}}`；
 //! - 输出：stdout 写 `"allow"`、`{"decision":"allow"}` 或 `{"decision":"block","reason":"…"}`。
-//! 退出码 0 + 空输出视为 allow；非零退出码 / 超时 / 无法解析 → 默认记日志并放行
-//! （fail-open：插件已授权，脚本故障不应卡死用户工作流；block 仅在显式输出时生效）。
-//! PreToolUse entry 可配 `"fail_closed": true` 切换为 fail-closed：脚本失败 /
-//! 超时 / 无效输出时返回 `Reject`（阻断该工具调用并透出原因）。PostToolUse
-//! 是观察者，恒 fail-open（仅记日志）。
+//!   退出码 0 + 空输出视为 allow；非零退出码 / 超时 / 无法解析 → 默认记日志并放行
+//!   （fail-open：插件已授权，脚本故障不应卡死用户工作流；block 仅在显式输出时生效）。
+//!   PreToolUse entry 可配 `"fail_closed": true` 切换为 fail-closed：脚本失败 /
+//!   超时 / 无效输出时返回 `Reject`（阻断该工具调用并透出原因）。PostToolUse
+//!   是观察者，恒 fail-open（仅记日志）。
 
 use crate::chat_service::AppState;
 use crate::dispatcher::{
@@ -951,6 +951,10 @@ fn parse_hook_decision(stdout: &str, exit_code: i32) -> Result<HookDecision> {
 mod tests {
     // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    // 这些 `#[tokio::test]` 持有 `test_app_data_dir_lock()`（进程级 std Mutex）跨 await：
+    // 锁的作用就是串行化 app-data 目录隔离，缩窄作用域会破坏隔离本身；current_thread
+    // runtime 下也没有第二个任务会争用，故显式放行。
+    #![allow(clippy::await_holding_lock)]
     use super::*;
     use crate::plugins::registry::PluginRegistry;
     use crate::plugins::PluginScope;

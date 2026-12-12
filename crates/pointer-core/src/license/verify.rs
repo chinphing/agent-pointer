@@ -126,7 +126,7 @@ impl LicenseVerifier {
     pub fn from_base64_public_key(b64: &str) -> Result<Self> {
         let bytes = URL_SAFE_NO_PAD
             .decode(b64.trim())
-            .with_context(|| format!("decode license public key base64"))?;
+            .with_context(|| "decode license public key base64".to_string())?;
         let key_bytes: [u8; 32] = bytes
             .try_into()
             .map_err(|_| anyhow!("license public key must be 32 bytes"))?;

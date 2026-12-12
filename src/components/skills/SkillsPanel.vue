@@ -37,6 +37,7 @@ const sourceFilters = computed(() =>
       ['all', 'skills.sourceAll'],
       ['user', 'skills.sourceUser'],
       ['system', 'skills.sourceSystem'],
+      ['org', 'skills.sourceOrg'],
       ['external', 'skills.sourceExternal'],
       ['plugin', 'skills.sourcePlugin']
     ] as const

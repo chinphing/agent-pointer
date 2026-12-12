@@ -31,7 +31,7 @@ impl WebhookSessionMode {
         match raw.trim().to_lowercase().as_str() {
             "daily" => Ok(Self::Daily),
             "per_delivery" | "per-delivery" | "perdelivery" => Ok(Self::PerDelivery),
-            other if other.is_empty() => Ok(Self::default()),
+            "" => Ok(Self::default()),
             _ => anyhow::bail!("invalid webhook session_mode (use daily or per_delivery)"),
         }
     }
@@ -199,7 +199,7 @@ pub fn resolve_ingress_session_id(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| crate::webhook_config::new_delivery_id());
+                .unwrap_or_else(crate::webhook_config::new_delivery_id);
             resolve_per_delivery_ingress_session(conn, src, &delivery, now)
         }
     }

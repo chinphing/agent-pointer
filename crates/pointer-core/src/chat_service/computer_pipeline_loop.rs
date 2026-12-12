@@ -102,7 +102,7 @@ mod batch_gate_tests {
         // that would judge the launch and never look at the click.
         let launch = VerifyTarget::new("launch_app", Value::Null, None);
         let click = VerifyTarget::new("mouse_click_at", Value::Null, None);
-        assert_eq!(batch_family(&[launch.clone()]), OperationFamily::AppAccess);
+        assert_eq!(batch_family(std::slice::from_ref(&launch)), OperationFamily::AppAccess);
         assert_eq!(batch_family(&[launch, click]), OperationFamily::Other);
     }
 }
@@ -794,7 +794,7 @@ fn execution_summary_for_tool_card(
                     _ => {}
                 }
             }
-            return Some(line);
+            Some(line)
         }
         _ => {
             if let Some(t) = tool_text.map(str::trim).filter(|s| !s.is_empty()) {

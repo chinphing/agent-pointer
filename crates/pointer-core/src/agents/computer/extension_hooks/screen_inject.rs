@@ -175,9 +175,7 @@ pub fn build_cur_screen_preamble(
 }
 
 fn assemble_cur_screen_base64(cap: &ScreenCaptureResult) -> Vec<String> {
-    let mut out = Vec::with_capacity(1);
-    out.push(screen::encode_image_to_base64(&cap.screenshot_jpeg));
-    out
+    vec![screen::encode_image_to_base64(&cap.screenshot_jpeg)]
 }
 
 /// `(slot_labels, base64_images)` for the `[CUR_SCREEN]` message — same pair

@@ -40,25 +40,21 @@ pub fn compute_diff_lines(old: &str, new: &str) -> (Vec<serde_json::Value>, serd
             }
             let count = i - start;
             if count > COLLAPSE_THRESHOLD {
-                for j in start..start + 3 {
-                    folded.push(all[j].clone());
-                }
+                folded.extend(all[start..start + 3].iter().cloned());
                 let mut hidden: Vec<String> = Vec::new();
-                for j in start + 3..i - 3 {
-                    hidden.push(all[j]["text"].as_str().unwrap_or("").to_string());
-                }
+                hidden.extend(
+                    all[start + 3..i - 3]
+                        .iter()
+                        .map(|v| v["text"].as_str().unwrap_or("").to_string()),
+                );
                 folded.push(serde_json::json!({
                     "type": "collapse",
                     "text": hidden.len().to_string(),
                     "hidden": hidden,
                 }));
-                for j in i - 3..i {
-                    folded.push(all[j].clone());
-                }
+                folded.extend(all[i - 3..i].iter().cloned());
             } else {
-                for j in start..i {
-                    folded.push(all[j].clone());
-                }
+                folded.extend(all[start..i].iter().cloned());
             }
         } else {
             folded.push(all[i].clone());

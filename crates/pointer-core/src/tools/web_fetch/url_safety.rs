@@ -78,11 +78,10 @@ pub fn assert_url_safe(raw: &str) -> Result<Url> {
     if host.is_empty() {
         bail!("url missing host");
     }
-    if BLOCKED_HOSTS.iter().any(|h| host == *h) {
-        if !(loopback_allowed() && host == "localhost") {
+    if BLOCKED_HOSTS.iter().any(|h| host == *h)
+        && !(loopback_allowed() && host == "localhost") {
             bail!("host '{host}' is blocked");
         }
-    }
     if BLOCKED_HOST_SUFFIXES
         .iter()
         .any(|suffix| host.ends_with(suffix))

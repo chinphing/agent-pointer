@@ -321,8 +321,10 @@ mod tests {
     /// share 只管组织策略：`providers` / `activeProviderId` / `model` 不进共享层。
     #[test]
     fn share_slice_no_longer_owns_providers_or_model() {
-        let mut full = UserSettings::default();
-        full.model = "gpt-test".into();
+        let mut full = UserSettings {
+            model: "gpt-test".into(),
+            ..Default::default()
+        };
         full.active_provider_id = "p1".into();
         full.theme = "dark".into();
         full.temperature = 0.42;
@@ -357,8 +359,10 @@ mod tests {
     /// 管理员只带 `theme` 的 payload：组织策略原样保留，服务商不进共享层。
     #[test]
     fn merge_keeps_share_policy_absent_from_payload() {
-        let mut existing = UserSettings::default();
-        existing.temperature = 0.3;
+        let mut existing = UserSettings {
+            temperature: 0.3,
+            ..Default::default()
+        };
         existing.user_coding_rules = "org-rule".into();
         existing.providers.push(provider("deepseek", "sk-org"));
         existing.active_provider_id = "deepseek".into();
@@ -381,8 +385,10 @@ mod tests {
     /// 这是「share 只管组织策略」的硬约束：谁能写服务商只取决于它属于平台还是用户。
     #[test]
     fn share_ignores_providers_and_model_from_payload() {
-        let mut existing = UserSettings::default();
-        existing.temperature = 0.3;
+        let existing = UserSettings {
+            temperature: 0.3,
+            ..Default::default()
+        };
 
         let payload = serde_json::json!({
             "providers": [{
@@ -414,8 +420,10 @@ mod tests {
         share.active_provider_id = "qwen".into();
         share.model = "qwen-plus".into();
 
-        let mut user = UserSettings::default();
-        user.active_provider_id = "platform-llm".into();
+        let mut user = UserSettings {
+            active_provider_id: "platform-llm".into(),
+            ..Default::default()
+        };
         user.model = "platform-model".into();
 
         apply_share_onto_user(&mut user, &share);
@@ -542,8 +550,10 @@ mod tests {
     /// 个人层：只带 `theme` 的 payload 不得重置 locale / 技能 / MCP。
     #[test]
     fn personal_merge_keeps_fields_absent_from_payload() {
-        let mut existing = UserSettings::default();
-        existing.theme = "dark".into();
+        let mut existing = UserSettings {
+            theme: "dark".into(),
+            ..Default::default()
+        };
         existing.ui_locale = "zh-CN".into();
         existing.user_nickname = Some("阿伟".into());
         existing.agent_skill_state.insert(
@@ -577,8 +587,10 @@ mod tests {
     /// 个人层：显式空值必须清得掉，其它字段不受影响。
     #[test]
     fn personal_merge_honours_explicit_empty_skill_state() {
-        let mut existing = UserSettings::default();
-        existing.ui_locale = "zh-CN".into();
+        let mut existing = UserSettings {
+            ui_locale: "zh-CN".into(),
+            ..Default::default()
+        };
         existing.agent_skill_state.insert(
             "general".into(),
             std::collections::BTreeMap::from([(

@@ -307,12 +307,12 @@ mod tests {
             mounts.iter().all(|m| m.guest != Path::new(crate::workspace_resolve::SANDBOX_DATA_ROOT)),
             "数据根不单独挂载"
         );
-        let system = mounts.iter().find(|m| m.guest == PathBuf::from(GUEST_SYSTEM_SKILLS));
+        let system = mounts.iter().find(|m| m.guest == *GUEST_SYSTEM_SKILLS);
         if let Some(system) = system {
             assert!(system.read_only, "system skills overlay must be read-only");
             assert!(system.host.is_dir());
         }
-        let org = mounts.iter().find(|m| m.guest == PathBuf::from(GUEST_ORG_SKILLS));
+        let org = mounts.iter().find(|m| m.guest == *GUEST_ORG_SKILLS);
         if let Some(org) = org {
             assert!(org.read_only, "org skills overlay must be read-only");
             assert!(org.host.is_dir());
@@ -345,7 +345,7 @@ mod tests {
         assert!(mounts.iter().all(|m| !m.read_only), "admin: every mount rw");
         let org_m = mounts
             .iter()
-            .find(|m| m.guest == PathBuf::from(GUEST_ORG_SKILLS))
+            .find(|m| m.guest == *GUEST_ORG_SKILLS)
             .expect("org overlay");
         assert!(!org_m.read_only);
     }
@@ -386,7 +386,7 @@ mod tests {
         .unwrap();
         let org = member
             .iter()
-            .find(|m| m.guest == PathBuf::from(GUEST_ORG_SKILLS))
+            .find(|m| m.guest == *GUEST_ORG_SKILLS)
             .expect("org overlay");
         assert!(org.read_only, "普通用户：org 覆盖层只读");
 
@@ -488,7 +488,7 @@ mod tests {
         .unwrap();
         assert!(mounts
             .iter()
-            .all(|m| m.guest != PathBuf::from(GUEST_PLUGINS)));
+            .all(|m| m.guest != *GUEST_PLUGINS));
         assert_eq!(
             mounts.iter().filter(|m| !m.read_only).count(),
             1,

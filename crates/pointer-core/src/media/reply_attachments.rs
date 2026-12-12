@@ -333,7 +333,7 @@ mod tests {
     fn absolute_path_becomes_local_abs_path() {
         let _session = bind_tmp_home();
         let path = touch("/tmp/pointer_test_baby.jpg");
-        let atts = attachments_from_reply_paths(&[path.clone().into()]);
+        let atts = attachments_from_reply_paths(std::slice::from_ref(&path));
         assert_eq!(atts.len(), 1);
         // 解析出的路径是**规范化**的（macOS 上 `/tmp` → `/private/tmp`）。
         assert_eq!(
@@ -378,7 +378,7 @@ mod tests {
     fn html_path_becomes_document_attachment() {
         let _session = bind_tmp_home();
         let path = touch("/tmp/pointer_test_minesweeper.html");
-        let atts = attachments_from_reply_paths(&[path.into()]);
+        let atts = attachments_from_reply_paths(&[path]);
         assert_eq!(atts.len(), 1);
         assert_eq!(atts[0].kind, "document");
         assert_eq!(atts[0].mime_type, "text/html");
@@ -390,7 +390,7 @@ mod tests {
         // SVG must NOT be treated as an inline image: chat clients cannot
         // render it in an <img> preview, which shows a broken/question icon.
         let path = touch("/tmp/pointer_test_diagram.svg");
-        let atts = attachments_from_reply_paths(&[path.into()]);
+        let atts = attachments_from_reply_paths(&[path]);
         assert_eq!(atts.len(), 1);
         assert_eq!(atts[0].kind, "document");
         assert_eq!(atts[0].mime_type, "image/svg+xml");
@@ -401,7 +401,7 @@ mod tests {
         let _session = bind_tmp_home();
         let path = touch("/tmp/pointer_test_game.html");
         let uri = format!("file://{path}");
-        let atts = attachments_from_reply_paths(&[uri.into()]);
+        let atts = attachments_from_reply_paths(&[uri]);
         assert_eq!(atts.len(), 1);
         assert_eq!(
             atts[0].local_abs_path.as_deref(),
@@ -441,7 +441,7 @@ mod tests {
     fn valid_temp_file_is_included() {
         let _session = bind_tmp_home();
         let path = touch("/tmp/pointer_test_valid.png");
-        let atts = attachments_from_reply_paths(&[path.into()]);
+        let atts = attachments_from_reply_paths(&[path]);
         assert_eq!(atts.len(), 1);
         assert_eq!(atts[0].kind, "image");
         assert_eq!(atts[0].file_name, "pointer_test_valid.png");

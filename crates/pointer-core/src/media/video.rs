@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use base64::Engine;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::env::Environment;
@@ -30,7 +30,7 @@ pub fn max_raw_bytes_for_native_video_api(mime: &str) -> usize {
 pub fn video_data_url_encoded_len(mime: &str, raw_len: usize) -> usize {
     let mime = mime.trim();
     let mime = if mime.is_empty() { "video/mp4" } else { mime };
-    format!("data:{mime};base64,").len() + (raw_len + 2) / 3 * 4
+    format!("data:{mime};base64,").len() + raw_len.div_ceil(3) * 4
 }
 
 /// Download video bytes from an OSS/public HTTPS URL (ffmpeg fallback path).
@@ -472,7 +472,7 @@ pub fn shrink_video_to_max(
 
 fn ffmpeg_transcode_bytes(
     env: &Arc<dyn Environment>,
-    ffmpeg: &PathBuf,
+    ffmpeg: &Path,
     bytes: &[u8],
     file_name: &str,
     extra_args: &[&str],
@@ -806,7 +806,7 @@ fn video_suffix(file_name: &str) -> &'static str {
     }
 }
 
-fn probe_duration(env: &Arc<dyn Environment>, ffprobe: &PathBuf, path: &Path) -> Result<f64> {
+fn probe_duration(env: &Arc<dyn Environment>, ffprobe: &Path, path: &Path) -> Result<f64> {
     let program = ffprobe.to_string_lossy().into_owned();
     let args: Vec<String> = [
         "-v",

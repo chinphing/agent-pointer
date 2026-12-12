@@ -315,7 +315,7 @@ pub(super) fn init_sub_agent_session(
         &instance_scope.agent_instance_id,
     ));
     if spawn_capability == SubAgentSpawnCapability::Registered {
-        if let Some(block) = delegatable_sub_agents_system_block(&*state.agents(), &allow_agents) {
+        if let Some(block) = delegatable_sub_agents_system_block(&state.agents(), &allow_agents) {
             session_extras.push(block);
         }
         if let Some(block) = crate::agents::computer_delegation_block(
@@ -352,7 +352,7 @@ pub(super) fn init_sub_agent_session(
         anchor_message_id,
         task,
         &def,
-        &instance_scope,
+        instance_scope,
         spawn_depth,
         agent_chain,
     );

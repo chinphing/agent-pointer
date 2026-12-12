@@ -619,7 +619,7 @@ fn monitor_info_from_xcap(m: &Monitor) -> Result<MonitorInfo> {
 pub fn image_data_url_mime(bytes: &[u8]) -> &'static str {
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
         "image/jpeg"
-    } else if bytes.len() >= 8 && &bytes[0..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
+    } else if bytes.len() >= 8 && bytes[0..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
         "image/png"
     } else {
         "image/jpeg"

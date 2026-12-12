@@ -170,6 +170,15 @@ impl ComputerControl for LocalControl {
     }
 }
 
+impl Drop for LocalControl {
+    fn drop(&mut self) {
+        // Best effort: a dropped control must never leave keys or buttons held.
+        if let Ok(exec) = self.executor.lock() {
+            let _ = exec.release_stranded_input();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,14 +499,5 @@ mod tests {
             recorded.iter().any(|c| c.contains("LinearByPointCount")),
             "human_like off should plan a straight line, got: {recorded:?}"
         );
-    }
-}
-
-impl Drop for LocalControl {
-    fn drop(&mut self) {
-        // Best effort: a dropped control must never leave keys or buttons held.
-        if let Ok(exec) = self.executor.lock() {
-            let _ = exec.release_stranded_input();
-        }
     }
 }

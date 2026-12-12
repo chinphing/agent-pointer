@@ -5,7 +5,7 @@
 // 5-item confirmation card. Pinning that contract here, plus the prefill and the
 // non-blocking fallback to a user message.
 import { createApp, nextTick, reactive } from 'vue'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ToolCall } from '../../types/chat'
 import { i18n } from '../../i18n'
 import { parseAskUserArgs, parseAskUserAnswers } from '../../lib/askUser'
@@ -13,13 +13,15 @@ import AskUserQuestions from './AskUserQuestions.vue'
 
 const hoisted = vi.hoisted(() => ({
   submit: vi.fn(async (_id: string, _entries: string[], _files?: unknown[]) => {}),
-  sendUserMessage: vi.fn(async (_text: string) => {})
+  sendUserMessage: vi.fn(async (_text: string) => {}),
+  attachSeq: 0
 }))
 
 vi.mock('../../lib/api', () => ({
   submitAskUser: (id: string, entries: string[], files?: unknown[]) =>
     hoisted.submit(id, entries, files),
-  saveChatAttachment: async () => 'data:attachments/conv-1/att-1.pdf'
+  // 每次上传给一个不同的路径，多个文件才不会共用同一个 key。
+  saveChatAttachment: async () => `data:attachments/conv-1/att-${++hoisted.attachSeq}.pdf`
 }))
 
 vi.mock('../../stores/chat', () => ({
@@ -123,6 +125,10 @@ function buttonByText(host: HTMLElement, text: string): HTMLButtonElement {
   if (!match) throw new Error(`button not found: ${text}`)
   return match as HTMLButtonElement
 }
+
+beforeEach(() => {
+  hoisted.attachSeq = 0
+})
 
 afterEach(() => {
   for (const app of mountedApps.splice(0)) app.unmount()
@@ -1052,6 +1058,187 @@ describe('ask_user attachments', () => {
         storage_rel_path: 'data:attachments/conv-1/att-1.pdf'
       }
     ])
+  })
+
+  it('draws the file on the option that opened the picker, not at the bottom', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          questions: [
+            {
+              id: 'Q1',
+              title: '支付凭证缺发票：2 笔刷卡缺发票，请处理方式',
+              kind: 'enum',
+              options: [
+                { label: '补发票', value: 'upload', opens_upload: true },
+                { label: '只报有票部分，缺的本次不报', value: 'partial' },
+                { label: '整笔本次不报', value: 'none' },
+                { label: '缺发票那部分怎么处理', value: 'other' }
+              ]
+            }
+          ]
+        })
+      })
+    )
+    await flush()
+
+    buttonByText(host, '补发票').click()
+    await flush()
+    await pickFile(host, '发票-0513.pdf')
+
+    const inline = host.querySelector('.ask-att-inline')
+    expect(inline).not.toBeNull()
+    expect(inline!.textContent).toContain('发票-0513.pdf')
+    // 挂在「补发票」这一行后面，而不是整题末尾那一行。
+    expect(buttonByText(host, '补发票').parentElement!.contains(inline!)).toBe(true)
+    expect(host.querySelector('.ask-att-row')).toBeNull()
+
+    // 改选一个不带上传的选项后，材料仍钉在「补发票」那一行，并说明不会提交。
+    buttonByText(host, '整笔本次不报').click()
+    await flush()
+    const pinned = host.querySelector('.ask-att-inline')
+    expect(pinned).not.toBeNull()
+    expect(buttonByText(host, '补发票').parentElement!.contains(pinned!)).toBe(true)
+    expect(host.querySelector('.ask-att-row')).toBeNull()
+    expect(host.textContent).toContain('发票-0513.pdf')
+  })
+
+  it('drops the files of a question that was switched off its upload option', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          questions: [
+            {
+              id: 'Q1',
+              title: '差旅费 · 缺高铁票',
+              kind: 'enum',
+              options: [
+                { label: '补车票', value: 'upload', opens_upload: true },
+                { label: '已知晓', value: 'ack' }
+              ]
+            },
+            {
+              id: 'Q2',
+              title: '会议费 · 缺会议通知',
+              kind: 'enum',
+              options: [
+                { label: '补通知', value: 'upload', opens_upload: true },
+                { label: '稍后处理', value: 'later' }
+              ]
+            }
+          ]
+        })
+      })
+    )
+    await flush()
+
+    buttonByText(host, '补车票').click()
+    await flush()
+    await pickFile(host, '车票-0513.pdf')
+    buttonByText(host, '补通知').click()
+    await flush()
+    await pickFile(host, '会议通知.pdf')
+
+    expect(host.textContent).toContain('车票-0513.pdf')
+
+    // Q1 改选「已知晓」：材料还在卡片上，但已经不随本次提交走。
+    buttonByText(host, '已知晓').click()
+    await flush()
+
+    expect(host.textContent).toContain('车票-0513.pdf')
+
+    buttonByText(host, '提交').click()
+    await flush()
+
+    const [, entries, files] = hoisted.submit.mock.calls[0]!
+    expect(entries).toEqual(['Q1=ack', 'Q2=upload'])
+    expect((files as { name: string }[]).map(file => file.name)).toEqual(['会议通知.pdf'])
+  })
+
+  it('selects the upload option again without reopening the picker', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          questions: [
+            {
+              id: 'Q1',
+              title: '支付凭证缺发票：2 笔刷卡缺发票，请处理方式',
+              kind: 'enum',
+              options: [
+                { label: '补发票', value: 'upload', opens_upload: true },
+                { label: '只报有票部分，缺的本次不报', value: 'partial' },
+                { label: '整笔本次不报', value: 'none' }
+              ]
+            }
+          ]
+        })
+      })
+    )
+    await flush()
+
+    buttonByText(host, '补发票').click()
+    await flush()
+    await pickFile(host, '发票-0513.pdf')
+    expect(host.textContent).toContain('发票-0513.pdf')
+
+    buttonByText(host, '只报有票部分，缺的本次不报').click()
+    await flush()
+
+    // 选回「补发票」：材料跟着回来，且不再开一次选择器——否则取消一次就选不中。
+    buttonByText(host, '补发票').click()
+    await flush()
+    expect(host.textContent).not.toContain('选择文件…')
+    expect(host.querySelector('.ask-att-inline')!.textContent).toContain('发票-0513.pdf')
+
+    buttonByText(host, '提交').click()
+    await flush()
+
+    const [, entries, files] = hoisted.submit.mock.calls[0]!
+    expect(entries).toEqual(['Q1=upload'])
+    expect((files as { name: string }[]).map(file => file.name)).toEqual(['发票-0513.pdf'])
+  })
+
+  it('keeps three files on the row and folds the rest into +N', async () => {
+    const host = mount(
+      toolCall({
+        arguments: JSON.stringify({
+          questions: [
+            {
+              id: 'Q1',
+              title: '支付凭证缺发票：2 笔刷卡缺发票，请处理方式',
+              kind: 'enum',
+              options: [
+                { label: '补发票', value: 'upload', opens_upload: true },
+                { label: '只报有票部分，缺的本次不报', value: 'partial' },
+                { label: '整笔本次不报', value: 'none' },
+                { label: '缺发票那部分怎么处理', value: 'other' }
+              ]
+            }
+          ]
+        })
+      })
+    )
+    await flush()
+
+    // 每轮都从选项重新开一次选择器：传完一个之后标签会回到选项文案。
+    for (const name of ['a.pdf', 'b.pdf', 'c.pdf', 'd.pdf', 'e.pdf', 'f.pdf']) {
+      buttonByText(host, '补发票').click()
+      await flush()
+      await pickFile(host, name)
+    }
+
+    // 一行只摆 3 个（均分），第 4 个起收进 `+3`。
+    const inline = host.querySelector('.ask-att-inline')!
+    expect(inline.querySelectorAll('.ask-att-chip:not(.ask-att-more)').length).toBe(3)
+    expect(inline.textContent).toContain('c.pdf')
+    expect(inline.textContent).not.toContain('d.pdf')
+
+    buttonByText(host, '+3').click()
+    await flush()
+
+    const menu = host.querySelector('.ask-att-menu')!
+    expect(menu.textContent).toContain('f.pdf')
+    expect(menu.textContent).not.toContain('a.pdf')
   })
 
   it('keeps the option unselected while the picker is open', async () => {

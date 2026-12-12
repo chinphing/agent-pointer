@@ -1071,14 +1071,13 @@ impl JobSupervisor {
             return;
         }
         let now = Instant::now();
-        if job.last_progress_text.as_deref() == Some(text.as_str()) {
-            if job
+        if job.last_progress_text.as_deref() == Some(text.as_str())
+            && job
                 .last_progress_at
                 .is_some_and(|t| now.duration_since(t) < PROGRESS_THROTTLE)
             {
                 return;
             }
-        }
         job.last_progress_text = Some(text.clone());
         job.last_progress_at = Some(now);
         push_mail(job, JobMailKind::Progress, text);
@@ -2593,7 +2592,7 @@ mod tests {
         assert_eq!(outcome.hosts.len(), 1);
         assert_eq!(outcome.hosts[0].tool_call_id, "tc1");
         assert!(token.is_cancelled());
-        assert_eq!(sup.cancel_token(&id).unwrap().is_cancelled(), true);
+        assert!(sup.cancel_token(&id).unwrap().is_cancelled());
         // Cancel must clear occupancy even if the worker never observes the token.
         assert_eq!(sup.running_count_for_conversation("c1"), 0);
         assert!(sup.occupancy_items_for_conversation("c1").is_empty());
@@ -2830,7 +2829,7 @@ mod tests {
         assert!(sup.is_claimed(&done));
         assert!(sup.claim_pushable("c1").is_empty());
 
-        sup.unclaim(&[done.clone()]);
+        sup.unclaim(std::slice::from_ref(&done));
         assert!(!sup.is_claimed(&done));
         let again = sup.claim_pushable("c1");
         assert_eq!(again.len(), 1);
@@ -2853,7 +2852,7 @@ mod tests {
         assert_eq!(items.len(), 1, "peek 之后仍能被真正认领");
         assert!(!sup.has_pushable("c1"), "认领后不该再可推");
 
-        sup.unclaim(&[done.clone()]);
+        sup.unclaim(std::slice::from_ref(&done));
         assert!(sup.has_pushable("c1"), "unclaim 后重新可推");
     }
 
@@ -3445,7 +3444,7 @@ mod tests {
         );
 
         // Cancelling one job explicitly takes its whole subtree with it.
-        let outcome = sup.cancel_ids(conv, Some(&[parent.clone()]), JobCaller::Lead);
+        let outcome = sup.cancel_ids(conv, Some(std::slice::from_ref(&parent)), JobCaller::Lead);
         assert_eq!(outcome.cancelled.len(), 3);
         assert!(outcome.cancelled.contains(&parent));
         assert!(outcome.cancelled.contains(&child));

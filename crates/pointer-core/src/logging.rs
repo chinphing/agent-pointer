@@ -163,10 +163,7 @@ pub fn internal_runtime_log_enabled() -> bool {
     }
     #[cfg(debug_assertions)]
     {
-        match std::env::var("POINTER_INTERNAL_RUNTIME_LOG") {
-            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
-            _ => true,
-        }
+        !matches!(std::env::var("POINTER_INTERNAL_RUNTIME_LOG"), Ok(v) if v == "0" || v.eq_ignore_ascii_case("false"))
     }
     #[cfg(not(debug_assertions))]
     {
@@ -179,10 +176,7 @@ pub fn raw_llm_console_segments_enabled() -> bool {
     if !internal_runtime_log_enabled() {
         return false;
     }
-    match std::env::var("POINTER_STREAM_RAW_LLM_TO_STDOUT") {
-        Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
-        _ => true,
-    }
+    !matches!(std::env::var("POINTER_STREAM_RAW_LLM_TO_STDOUT"), Ok(v) if v == "0" || v.eq_ignore_ascii_case("false"))
 }
 
 /// Non-streaming pipeline LLM (Position / Verify): print reasoning + output to stderr

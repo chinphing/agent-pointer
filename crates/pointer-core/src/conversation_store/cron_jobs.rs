@@ -626,8 +626,8 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let mut rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-    while let Some(name) = rows.next() {
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in rows {
         if name? == column {
             return Ok(true);
         }

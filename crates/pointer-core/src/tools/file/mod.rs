@@ -1381,16 +1381,12 @@ mod tests {
             "content": "x"
         });
         let out = execute_file_write_payload(&test_ctx(), &args, root);
-        match out {
-            Ok(text) => {
-                let parsed: serde_json::Value = serde_json::from_str(&text).expect("json");
-                assert!(
-                    parsed.get("relPath").map(|v| v.is_null()).unwrap_or(true),
-                    "relPath must be null outside the workspace: {parsed}"
-                );
-            }
-            // 工作区外写入本来就可能被拒——那也满足「不给相对路径」。
-            Err(_) => {}
+        if let Ok(text) = out {
+            let parsed: serde_json::Value = serde_json::from_str(&text).expect("json");
+            assert!(
+                parsed.get("relPath").map(|v| v.is_null()).unwrap_or(true),
+                "relPath must be null outside the workspace: {parsed}"
+            );
         }
     }
 

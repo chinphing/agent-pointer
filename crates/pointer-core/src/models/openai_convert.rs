@@ -447,6 +447,8 @@ pub fn make_openai_messages_with_inject(
     out
 }
 
+pub type ToolMap = HashMap<String, ToolDef>;
+
 #[cfg(test)]
 mod make_openai_messages_tests {
     use super::*;
@@ -1112,5 +1114,3 @@ mod make_openai_messages_tests {
         assert_eq!(sub[1]["tool_call_id"], "call_save");
     }
 }
-
-pub type ToolMap = HashMap<String, ToolDef>;

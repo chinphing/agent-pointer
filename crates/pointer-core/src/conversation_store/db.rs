@@ -56,7 +56,7 @@ impl DbHandle {
             match self.try_write(&op) {
                 Ok(value) => {
                     let n = self.write_count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n % CHECKPOINT_EVERY_N_WRITES == 0 {
+                    if n.is_multiple_of(CHECKPOINT_EVERY_N_WRITES) {
                         self.try_wal_checkpoint();
                     }
                     return Ok(value);

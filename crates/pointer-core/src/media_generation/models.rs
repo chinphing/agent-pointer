@@ -36,10 +36,10 @@ pub fn find_volcengine_provider(settings: &ModelSettings) -> Option<&ProviderCon
     })
 }
 
-fn pick_override<'a>(
-    overrides: &'a MediaModelOverrides,
+fn pick_override(
+    overrides: &MediaModelOverrides,
     kind: GenerationKind,
-) -> Option<&'a AgentModelRef> {
+) -> Option<&AgentModelRef> {
     match kind {
         GenerationKind::Image => overrides
             .image_generation
@@ -337,49 +337,51 @@ mod tests {
     fn video_generation_uses_settings_not_tool_model() {
         use crate::models::{AgentModelRef, ProviderConfig};
 
-        let mut settings = ModelSettings::default();
-        settings.providers = vec![
-            ProviderConfig {
-                id: "qwen".into(),
-                name: "Qwen".into(),
-                api_key: "ds-key".into(),
-                base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
-                models: vec![],
-                reasoning_in_messages: None,
-                temperature: None,
-                top_p: None,
-                max_tokens: None,
-                context_budget_tokens: None,
-                model_configs: Default::default(),
-                enable_thinking: None,
-                thinking_budget: None,
-                reasoning_effort: None,
-                thinking_protocol: None,
-                thinking_intensity: None,
-                extra_body: None,
-                source: None,
-            },
-            ProviderConfig {
-                id: "doubao".into(),
-                name: "Doubao".into(),
-                api_key: "ark-key".into(),
-                base_url: "https://ark.cn-beijing.volces.com/api/v3".into(),
-                models: vec![],
-                reasoning_in_messages: None,
-                temperature: None,
-                top_p: None,
-                max_tokens: None,
-                context_budget_tokens: None,
-                model_configs: Default::default(),
-                enable_thinking: None,
-                thinking_budget: None,
-                reasoning_effort: None,
-                thinking_protocol: None,
-                thinking_intensity: None,
-                extra_body: None,
-                source: None,
-            },
-        ];
+        let mut settings = ModelSettings {
+            providers: vec![
+                        ProviderConfig {
+                            id: "qwen".into(),
+                            name: "Qwen".into(),
+                            api_key: "ds-key".into(),
+                            base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
+                            models: vec![],
+                            reasoning_in_messages: None,
+                            temperature: None,
+                            top_p: None,
+                            max_tokens: None,
+                            context_budget_tokens: None,
+                            model_configs: Default::default(),
+                            enable_thinking: None,
+                            thinking_budget: None,
+                            reasoning_effort: None,
+                            thinking_protocol: None,
+                            thinking_intensity: None,
+                            extra_body: None,
+                            source: None,
+                        },
+                        ProviderConfig {
+                            id: "doubao".into(),
+                            name: "Doubao".into(),
+                            api_key: "ark-key".into(),
+                            base_url: "https://ark.cn-beijing.volces.com/api/v3".into(),
+                            models: vec![],
+                            reasoning_in_messages: None,
+                            temperature: None,
+                            top_p: None,
+                            max_tokens: None,
+                            context_budget_tokens: None,
+                            model_configs: Default::default(),
+                            enable_thinking: None,
+                            thinking_budget: None,
+                            reasoning_effort: None,
+                            thinking_protocol: None,
+                            thinking_intensity: None,
+                            extra_body: None,
+                            source: None,
+                        },
+                    ],
+            ..Default::default()
+        };
         settings.media_model_overrides.video_generation = Some(AgentModelRef { provider_id: "doubao".into(), model: "doubao-seedance-2-0-fast-260128".into(), model_id: None });
         let cfg = resolve_generation_config(&settings, GenerationKind::Video).expect("config");
         assert_eq!(cfg.model, "doubao-seedance-2-0-fast-260128");
@@ -391,27 +393,29 @@ mod tests {
     fn qwen_happyhorse_settings_route_to_dashscope() {
         use crate::models::{AgentModelRef, ProviderConfig};
 
-        let mut settings = ModelSettings::default();
-        settings.providers = vec![ProviderConfig {
-            id: "qwen".into(),
-            name: "Qwen".into(),
-            api_key: "ds-key".into(),
-            base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
-            models: vec![],
-            reasoning_in_messages: None,
-            temperature: None,
-            top_p: None,
-            max_tokens: None,
-            context_budget_tokens: None,
-            model_configs: Default::default(),
-            enable_thinking: None,
-            thinking_budget: None,
-            reasoning_effort: None,
-            thinking_protocol: None,
-            thinking_intensity: None,
-            extra_body: None,
-            source: None,
-        }];
+        let mut settings = ModelSettings {
+            providers: vec![ProviderConfig {
+                        id: "qwen".into(),
+                        name: "Qwen".into(),
+                        api_key: "ds-key".into(),
+                        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
+                        models: vec![],
+                        reasoning_in_messages: None,
+                        temperature: None,
+                        top_p: None,
+                        max_tokens: None,
+                        context_budget_tokens: None,
+                        model_configs: Default::default(),
+                        enable_thinking: None,
+                        thinking_budget: None,
+                        reasoning_effort: None,
+                        thinking_protocol: None,
+                        thinking_intensity: None,
+                        extra_body: None,
+                        source: None,
+                    }],
+            ..Default::default()
+        };
         settings.media_model_overrides.video_generation = Some(AgentModelRef { provider_id: "qwen".into(), model: "happyhorse-1.0-t2v".into(), model_id: None });
         let cfg = resolve_generation_config(&settings, GenerationKind::Video).expect("config");
         assert_eq!(cfg.model, "happyhorse-1.0-t2v");

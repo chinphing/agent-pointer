@@ -516,7 +516,7 @@ async fn run_terminal_background(
             let body = item.content.unwrap_or_else(|| {
                 background_job_handle_json(
                     &job_id,
-                    status_from_wire(&item.status),
+                    status_from_wire(item.status),
                     "terminal",
                     None,
                     None,

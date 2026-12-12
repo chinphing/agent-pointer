@@ -591,9 +591,7 @@ fn docker_cmd_label(program: &str, args: &[&str]) -> String {
         args.windows(2).find(|w| w[0] == "--name").map(|w| w[1])
     } else {
         args.iter()
-            .skip(1)
-            .filter(|a| !a.starts_with('-') && !a.contains('{') && !a.contains('='))
-            .next_back()
+            .skip(1).rfind(|a| !a.starts_with('-') && !a.contains('{') && !a.contains('='))
             .copied()
     };
     match target {
@@ -2209,7 +2207,7 @@ mod tests {
 
         let headless = base_default_env(super::super::provider::Tier::Headless);
         assert_eq!(headless.get("HOME").map(String::as_str), Some("/home/pointer"));
-        assert!(headless.get("DISPLAY").is_none(), "无桌面档位不该有 DISPLAY");
+        assert!(!headless.contains_key("DISPLAY"), "无桌面档位不该有 DISPLAY");
     }
 
     #[test]

@@ -44,8 +44,10 @@ fn standalone_boot_without_identity_does_not_become_local() {
     );
 
     // 预先放一份 `local` 账号的设置：若还回落，就会读到这里。
-    let mut local_settings = UserSettings::default();
-    local_settings.theme = "local-account-theme".into();
+    let local_settings = UserSettings {
+        theme: "local-account-theme".into(),
+        ..Default::default()
+    };
     pointer_core::storage::save_user_settings_for("local", &local_settings).expect("save local");
 
     let seen = pointer_core::storage::load_user_settings().expect("load settings");
@@ -71,8 +73,10 @@ fn standalone_boot_without_identity_does_not_become_local() {
             state.runtime_settings_user_id().as_deref(),
             Some(pointer_core::platform_auth::LOCAL_USER_ID)
         );
-        let mut explicit = UserSettings::default();
-        explicit.theme = "explicit-operator-theme".into();
+        let explicit = UserSettings {
+            theme: "explicit-operator-theme".into(),
+            ..Default::default()
+        };
         pointer_core::storage::save_user_settings(&explicit).expect("save with explicit operator");
         assert_eq!(
             pointer_core::storage::load_user_settings()

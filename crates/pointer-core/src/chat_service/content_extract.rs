@@ -8,19 +8,17 @@ use serde_json::Value;
 /// UI strips `MEDIA:` for display; do not strip here.
 pub(crate) fn extract_assistant_persist_content(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if let Value::Object(ref obj) = v {
-            if obj.get("tool_name").and_then(|x| x.as_str()) == Some("response") {
-                return obj
-                    .get("tool_args")
-                    .and_then(|a| a.get("text"))
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-            }
-            return String::new();
+    if let Ok(Value::Object(ref obj)) = serde_json::from_str::<Value>(trimmed) {
+        if obj.get("tool_name").and_then(|x| x.as_str()) == Some("response") {
+            return obj
+                .get("tool_args")
+                .and_then(|a| a.get("text"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
         }
+        return String::new();
     }
     extract_user_visible_content_xml_legacy(raw)
 }
@@ -62,16 +60,14 @@ pub(crate) fn reply_attachments_from_assistant_raw(raw: &str) -> Option<Vec<Medi
 
 fn assistant_raw_media_source_owned(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if let Value::Object(ref obj) = v {
-            if obj.get("tool_name").and_then(|x| x.as_str()) == Some("response") {
-                return obj
-                    .get("tool_args")
-                    .and_then(|a| a.get("text"))
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .to_string();
-            }
+    if let Ok(Value::Object(ref obj)) = serde_json::from_str::<Value>(trimmed) {
+        if obj.get("tool_name").and_then(|x| x.as_str()) == Some("response") {
+            return obj
+                .get("tool_args")
+                .and_then(|a| a.get("text"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string();
         }
     }
     raw.to_string()

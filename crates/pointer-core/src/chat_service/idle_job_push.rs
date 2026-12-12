@@ -357,7 +357,7 @@ pub(crate) fn build_idle_push_user_text(items: &[IdlePushItem]) -> String {
             out.push_str(&format!("error: {err}\n"));
         }
         if let Some(content) = item.content.as_deref().filter(|s| !s.is_empty()) {
-            out.push_str("\n");
+            out.push('\n');
             out.push_str(content);
             out.push('\n');
         }

@@ -1927,9 +1927,7 @@ mod tests {
         let report = apply(&root, PackageKind::Skill, &plan2, &HashMap::new()).expect("apply");
         assert_eq!(report.removed, vec!["travel"]);
         assert!(!root.join("travel").exists());
-        assert!(read_manifest(cache_io().as_ref(), &root)
-            .get("travel")
-            .is_none());
+        assert!(!read_manifest(cache_io().as_ref(), &root).contains_key("travel"));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2009,8 +2007,7 @@ mod tests {
         assert_eq!(report.installed, vec!["com.example.demo"]);
         assert!(root.join("com.example.demo/pointer-plugin.toml").is_file());
         assert!(read_manifest(cache_io().as_ref(), &root)
-            .get("com.example.demo")
-            .is_some());
+            .contains_key("com.example.demo"));
 
         // 第二次：哈希不变 → 不重装
         let enabled = enabled_all(&catalog, PackageKind::Plugin);
@@ -2201,9 +2198,7 @@ mod tests {
         assert!(removed, "禁用一个已下载的包应真的删掉目录");
         assert!(!skill.exists(), "缓存里的包目录应被删除");
         assert!(
-            read_manifest(cache_io().as_ref(), &cache)
-                .get("travel")
-                .is_none(),
+            !read_manifest(cache_io().as_ref(), &cache).contains_key("travel"),
             "台账也要清掉"
         );
 

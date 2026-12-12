@@ -232,7 +232,7 @@ mod tests {
         }
         assert!(current_tool_context().is_none());
         // 退出后环境绑定也恢复：不会把上一个会话的环境留给线程复用的下一轮
-        assert_eq!(crate::env::current_env().is_none(), true);
+        assert!(crate::env::current_env().is_none());
     }
 
     #[test]

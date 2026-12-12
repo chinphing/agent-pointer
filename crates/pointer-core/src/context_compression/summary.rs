@@ -762,9 +762,7 @@ pub(crate) fn keep_length_output_fallback(
     conversation_id: &str,
     first_output: Option<String>,
 ) -> Option<String> {
-    let Some(text) = first_output else {
-        return None;
-    };
+    let text = first_output?;
     log::warn!(
         "context summary keeping length output conversation_id={} attempt=retry_length fallback=true chars={}",
         conversation_id,

@@ -108,39 +108,6 @@ impl GenerationUsage {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn dashscope_video_usage_uses_duration_seconds() {
-        let usage = GenerationUsage::from_dashscope_video_usage(
-            &json!({
-                "duration": 8,
-                "output_video_duration": 8,
-                "SR": 720
-            }),
-            5,
-        );
-        assert_eq!(usage.unit_count, 8);
-        assert_eq!(usage.billing_mode, GenerationBillingMode::PerVideoSecond);
-    }
-
-    #[test]
-    fn dashscope_image_usage_ignores_api_tokens_and_uses_image_count() {
-        let usage = GenerationUsage::from_dashscope_image_usage(&json!({
-            "image_count": 2,
-            "input_tokens": 10867,
-            "output_tokens": 2,
-            "total_tokens": 10869
-        }));
-        assert_eq!(usage.unit_count, 2);
-        assert_eq!(usage.billing_mode, GenerationBillingMode::PerImage);
-        assert_eq!(usage.total_tokens, 2 * PSEUDO_TOKENS_PER_IMAGE);
-    }
-}
-
 pub fn generation_instance_id(kind: GenerationKind, run_id: &str) -> String {
     let role = match kind {
         GenerationKind::Image => "media-image-generate",
@@ -201,5 +168,38 @@ pub fn record_generation_usage(
             usage.total_tokens,
             source
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dashscope_video_usage_uses_duration_seconds() {
+        let usage = GenerationUsage::from_dashscope_video_usage(
+            &json!({
+                "duration": 8,
+                "output_video_duration": 8,
+                "SR": 720
+            }),
+            5,
+        );
+        assert_eq!(usage.unit_count, 8);
+        assert_eq!(usage.billing_mode, GenerationBillingMode::PerVideoSecond);
+    }
+
+    #[test]
+    fn dashscope_image_usage_ignores_api_tokens_and_uses_image_count() {
+        let usage = GenerationUsage::from_dashscope_image_usage(&json!({
+            "image_count": 2,
+            "input_tokens": 10867,
+            "output_tokens": 2,
+            "total_tokens": 10869
+        }));
+        assert_eq!(usage.unit_count, 2);
+        assert_eq!(usage.billing_mode, GenerationBillingMode::PerImage);
+        assert_eq!(usage.total_tokens, 2 * PSEUDO_TOKENS_PER_IMAGE);
     }
 }

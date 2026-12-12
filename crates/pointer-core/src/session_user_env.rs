@@ -12,7 +12,7 @@ scoped_env_slot! {
     apply: apply_session_user_id,
     apply_to_command: apply_session_user_id_to_command,
     env_key: "SESSION_USER_ID",
-    fallback: || crate::env::session_snapshot::current_user_id(),
+    fallback: crate::env::session_snapshot::current_user_id,
 }
 
 /// 当前调用所属的会话身份（唯一入口）。

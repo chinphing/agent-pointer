@@ -939,6 +939,55 @@ impl ComputerState {
     }
 }
 
+/// Placeholder backend when enigo fails to initialize.
+struct FallbackBackend;
+
+impl actions::ActionBackend for FallbackBackend {
+    fn click(&self) -> anyhow::Result<actions::ActionResult> {
+        anyhow::bail!("enigo backend not available; computer actions are disabled")
+    }
+    fn double_click(&self) -> anyhow::Result<actions::ActionResult> {
+        anyhow::bail!("enigo backend not available; computer actions are disabled")
+    }
+    fn right_click(&self) -> anyhow::Result<actions::ActionResult> {
+        anyhow::bail!("enigo backend not available; computer actions are disabled")
+    }
+    fn move_to_with_profile(
+        &self,
+        _x: i32,
+        _y: i32,
+        _profile: MouseMoveProfile,
+    ) -> anyhow::Result<actions::ActionResult> {
+        anyhow::bail!("enigo backend not available; computer actions are disabled")
+    }
+    fn scroll(&self, _lines: i32) -> anyhow::Result<actions::ActionResult> {
+        anyhow::bail!("enigo backend not available; computer actions are disabled")
+    }
+    fn type_text(&self, _text: &str) -> anyhow::Result<actions::ActionResult> {
+        anyhow::bail!("enigo backend not available; computer actions are disabled")
+    }
+    fn hotkey(&self, _keys: &[&str]) -> anyhow::Result<actions::ActionResult> {
+        anyhow::bail!("enigo backend not available; computer actions are disabled")
+    }
+    fn get_position(&self) -> anyhow::Result<(i32, i32)> {
+        anyhow::bail!("enigo backend not available; computer actions are disabled")
+    }
+    fn key_phase(
+        &self,
+        _name: &str,
+        _phase: actions::KeyPhase,
+    ) -> anyhow::Result<actions::ActionResult> {
+        anyhow::bail!("enigo backend not available; computer actions are disabled")
+    }
+    fn mouse_phase(
+        &self,
+        _button: actions::MouseButton,
+        _phase: actions::KeyPhase,
+    ) -> anyhow::Result<actions::ActionResult> {
+        anyhow::bail!("enigo backend not available; computer actions are disabled")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1386,54 +1435,5 @@ mod tests {
             .unwrap()
             .selected_monitor
             .is_none());
-    }
-}
-
-/// Placeholder backend when enigo fails to initialize.
-struct FallbackBackend;
-
-impl actions::ActionBackend for FallbackBackend {
-    fn click(&self) -> anyhow::Result<actions::ActionResult> {
-        anyhow::bail!("enigo backend not available; computer actions are disabled")
-    }
-    fn double_click(&self) -> anyhow::Result<actions::ActionResult> {
-        anyhow::bail!("enigo backend not available; computer actions are disabled")
-    }
-    fn right_click(&self) -> anyhow::Result<actions::ActionResult> {
-        anyhow::bail!("enigo backend not available; computer actions are disabled")
-    }
-    fn move_to_with_profile(
-        &self,
-        _x: i32,
-        _y: i32,
-        _profile: MouseMoveProfile,
-    ) -> anyhow::Result<actions::ActionResult> {
-        anyhow::bail!("enigo backend not available; computer actions are disabled")
-    }
-    fn scroll(&self, _lines: i32) -> anyhow::Result<actions::ActionResult> {
-        anyhow::bail!("enigo backend not available; computer actions are disabled")
-    }
-    fn type_text(&self, _text: &str) -> anyhow::Result<actions::ActionResult> {
-        anyhow::bail!("enigo backend not available; computer actions are disabled")
-    }
-    fn hotkey(&self, _keys: &[&str]) -> anyhow::Result<actions::ActionResult> {
-        anyhow::bail!("enigo backend not available; computer actions are disabled")
-    }
-    fn get_position(&self) -> anyhow::Result<(i32, i32)> {
-        anyhow::bail!("enigo backend not available; computer actions are disabled")
-    }
-    fn key_phase(
-        &self,
-        _name: &str,
-        _phase: actions::KeyPhase,
-    ) -> anyhow::Result<actions::ActionResult> {
-        anyhow::bail!("enigo backend not available; computer actions are disabled")
-    }
-    fn mouse_phase(
-        &self,
-        _button: actions::MouseButton,
-        _phase: actions::KeyPhase,
-    ) -> anyhow::Result<actions::ActionResult> {
-        anyhow::bail!("enigo backend not available; computer actions are disabled")
     }
 }

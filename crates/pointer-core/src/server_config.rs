@@ -1201,7 +1201,7 @@ pub fn auth_provider_registry() -> Result<AuthProviderRegistry> {
 /// Reads `POINTER_SERVER_SSE_PADDING_ENABLED`; defaults to `false`.
 pub fn sse_padding_enabled() -> bool {
     std::env::var("POINTER_SERVER_SSE_PADDING_ENABLED")
-        .map(|v| v != "0" && v.to_ascii_lowercase() != "false")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(false)
 }
 
@@ -1218,7 +1218,7 @@ pub fn sse_padding_bytes() -> usize {
 /// Server-only (`pointer-server.toml` / env). Defaults to `false` (desktop never sets this).
 pub fn forbid_session_user_id_in_terminal() -> bool {
     std::env::var("POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL")
-        .map(|v| v != "0" && v.to_ascii_lowercase() != "false")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(false)
 }
 

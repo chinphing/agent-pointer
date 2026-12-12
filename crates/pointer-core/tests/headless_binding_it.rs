@@ -35,8 +35,7 @@ fn headless_binding_end_to_end() {
     // 技能根：默认指向干净的临时目录；外部已给 POINTER_SKILLS_DIR 时尊重它
     // （用来对真实技能库做验证）。真实库里若出现 token.txt，会被挂载前的凭证检查拦下
     // ——那是设计行为，不是测试缺陷。
-    let _skills_guard: Option<tempfile::TempDir>;
-    if std::env::var("POINTER_SKILLS_DIR")
+    let _skills_guard: Option<tempfile::TempDir> = if std::env::var("POINTER_SKILLS_DIR")
         .map(|v| v.trim().is_empty())
         .unwrap_or(true)
     {
@@ -44,10 +43,10 @@ fn headless_binding_end_to_end() {
         std::fs::create_dir_all(skills.path().join("demo")).unwrap();
         std::fs::write(skills.path().join("demo/SKILL.md"), "# demo\n").unwrap();
         std::env::set_var("POINTER_SKILLS_DIR", skills.path());
-        _skills_guard = Some(skills);
+        Some(skills)
     } else {
-        _skills_guard = None;
-    }
+        None
+    };
 
     // --- 1. 普通用户：绑到远端 ---------------------------------------
     let conv = "conv-headless-binding-it";

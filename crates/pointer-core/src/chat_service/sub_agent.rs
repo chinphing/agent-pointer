@@ -228,7 +228,7 @@ async fn run_sub_agent_inner(
                     crate::i18n::t(locale, "toast.subAgentStopped")
                 };
                 crate::stream_broadcast::publish_stream(
-                    &stream,
+                    stream,
                     StreamEvent::UiToast {
                         conversation_id: conversation_id.to_string(),
                         message: toast_msg,
@@ -642,16 +642,14 @@ async fn run_sub_agent_inner(
         );
 
         let last_msg = local_history.last();
-        if let Err(err) = agent_round_lifecycle::computer_round_complete_or_give_up(
+        agent_round_lifecycle::computer_round_complete_or_give_up(
             state,
             conversation_id,
             def.profile.clone(),
             last_msg.and_then(|m| m.thoughts.as_deref()),
             last_msg.and_then(|m| m.tool_calls.as_deref()),
             true,
-        ) {
-            return Err(err);
-        }
+        )?;
 
         let post_action = {
             let mut post_ctx = PostAssistantContext::new(
@@ -684,7 +682,7 @@ async fn run_sub_agent_inner(
                 ) {
                     let doc = state.task_board_store.document(&sub_task_board_key);
                     super::emit::emit_task_board_updated(
-                        &stream,
+                        stream,
                         conversation_id,
                         &sub_task_board_key,
                         Some(sub_linkage.trace_id.clone()),

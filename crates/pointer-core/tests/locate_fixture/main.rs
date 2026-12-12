@@ -1358,7 +1358,6 @@ async fn eastmoney_hint_disambiguates_same_name() -> Result<()> {
 // tests do not call a model, so they run without `--ignored`.
 
 /// Hotspot of the pointer bitmap — the pixel that means "here".
-
 fn sudoku_truth() -> Result<(TruthFile, PathBuf)> {
     let path = dir().join("truth").join("truth_sudoku.json");
     let truth = load_truth_file(&path)?;

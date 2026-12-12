@@ -399,14 +399,13 @@ fn patch_rows_on_slice(
             let mut incoming = merged.row;
             warnings.extend(merged.warnings);
             validate_item_transition(prev.status, incoming.status)?;
-            if matches!(incoming.status, ItemStatus::InProgress | ItemStatus::Done) {
-                if !dependencies_satisfied_rows(global_rows, &incoming) {
+            if matches!(incoming.status, ItemStatus::InProgress | ItemStatus::Done)
+                && !dependencies_satisfied_rows(global_rows, &incoming) {
                     return Err(anyhow!(
                         "task_board: dependencies not satisfied for id {}",
                         incoming.id
                     ));
                 }
-            }
             if incoming.retry_count >= 2
                 && matches!(incoming.status, ItemStatus::InProgress | ItemStatus::Failed)
             {
@@ -439,14 +438,13 @@ fn patch_rows_on_slice(
             let merged = merge_row_patch_with_warnings(&empty_prev, v);
             incoming = merged.row;
             warnings.extend(merged.warnings);
-            if matches!(incoming.status, ItemStatus::InProgress | ItemStatus::Done) {
-                if !dependencies_satisfied_rows(global_rows, &incoming) {
+            if matches!(incoming.status, ItemStatus::InProgress | ItemStatus::Done)
+                && !dependencies_satisfied_rows(global_rows, &incoming) {
                     return Err(anyhow!(
                         "task_board: dependencies not satisfied for new id {}",
                         incoming.id
                     ));
                 }
-            }
             maybe_warn_done_without_evidence(
                 &empty_prev,
                 &incoming,

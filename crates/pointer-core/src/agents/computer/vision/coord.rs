@@ -15,7 +15,7 @@ pub enum CoordinateSystem {
 
 impl CoordinateSystem {
     /// Parse a coordinate system from a string.
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "qwen" => Some(Self::Qwen),
             "kimi" => Some(Self::Kimi),
@@ -206,19 +206,13 @@ mod tests {
     }
 
     #[test]
-    fn test_coordinate_system_from_str() {
+    fn test_coordinate_system_parse() {
+        assert_eq!(CoordinateSystem::parse("qwen"), Some(CoordinateSystem::Qwen));
+        assert_eq!(CoordinateSystem::parse("kimi"), Some(CoordinateSystem::Kimi));
         assert_eq!(
-            CoordinateSystem::from_str("qwen"),
-            Some(CoordinateSystem::Qwen)
-        );
-        assert_eq!(
-            CoordinateSystem::from_str("kimi"),
-            Some(CoordinateSystem::Kimi)
-        );
-        assert_eq!(
-            CoordinateSystem::from_str("pixel"),
+            CoordinateSystem::parse("pixel"),
             Some(CoordinateSystem::Pixel)
         );
-        assert_eq!(CoordinateSystem::from_str("unknown"), None);
+        assert_eq!(CoordinateSystem::parse("unknown"), None);
     }
 }

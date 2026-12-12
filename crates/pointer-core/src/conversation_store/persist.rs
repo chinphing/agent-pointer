@@ -195,7 +195,6 @@ pub fn mint_lead_agent_instance_if_empty(
 
 /// Lead instance stays for the life of the conversation. Assistant identity is
 /// `lead_agent_id` and does not rotate this id. Compression does not rotate it either.
-
 pub fn stamp_new_lead_message(
     conn: &Connection,
     conversation_id: &str,
@@ -2497,63 +2496,6 @@ pub fn delete_conversation_from_conn(conn: &Connection, id: &str) -> Result<()> 
 }
 
 #[cfg(test)]
-mod message_index_tests {
-    use super::*;
-    use crate::models::{MediaAttachment, Role};
-
-    #[test]
-    fn index_includes_attachment_tokens_when_content_empty() {
-        let mut msg = msg("m1", Role::User, "", 0);
-        msg.attachments = Some(vec![MediaAttachment {
-            id: "a1".into(),
-            kind: "image".into(),
-            mime_type: "image/jpeg".into(),
-            file_name: "id-card.jpg".into(),
-            size_bytes: 1,
-            storage_rel_path: None,
-            content_base64: None,
-            derived_text: None,
-            local_abs_path: None,
-            remote_url: None,
-            oss_object_key: None,
-        }]);
-        assert_eq!(
-            message_index_content(&msg),
-            "[attachment image id-card.jpg]"
-        );
-    }
-
-    #[test]
-    fn session_search_tool_indexes_as_stub_not_body() {
-        let dump = r#"{"success":true,"mode":"discovery","query":"发票","results":[],"count":0}"#;
-        let mut tool = msg("t1", Role::Tool, dump, 0);
-        tool.tool_name = Some("session_search".into());
-        assert_eq!(message_index_content(&tool), SESSION_SEARCH_INDEX_STUB);
-        assert!(is_session_search_tool_body(dump));
-        assert!(is_session_search_tool_body(&format!("[tool] {dump}")));
-        assert!(!is_session_search_tool_body(
-            r#"{"exitCode":0,"success":true,"stdout":"ok"}"#
-        ));
-        let sorted_keys = format!(
-            r#"{{"count":1,"mode":"discovery","query":"q","results":[{{"content":"{}"}}],"success":true}}"#,
-            "x".repeat(8_000)
-        );
-        assert!(is_session_search_tool_body(&sorted_keys));
-        let other = msg("t2", Role::Tool, r#"{"exitCode":0}"#, 0);
-        assert!(message_index_content(&other).starts_with("[tool] "));
-        assert!(is_session_search_tool_name(Some("session_search")));
-        assert!(is_session_search_tool_name(Some("mcp.session_search")));
-        assert!(is_session_search_tool_name(Some("session_read")));
-        assert!(is_session_search_tool_name(Some("mcp.session_read")));
-        assert!(!is_session_search_tool_name(Some("file_read")));
-        assert!(!is_session_search_tool_name(None));
-        let mut named = msg("t3", Role::Tool, r#"{"exitCode":0}"#, 0);
-        named.tool_name = Some("plugin.session_search".into());
-        assert_eq!(persist_tool_name(&named).as_deref(), Some("session_search"));
-    }
-}
-
-#[cfg(test)]
 pub fn sample_conv(id: &str, title: &str, user_text: &str) -> Conversation {
     Conversation {
         id: id.to_string(),
@@ -2650,4 +2592,61 @@ pub fn set_last_lead_prompt_tokens_in_conn(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod message_index_tests {
+    use super::*;
+    use crate::models::{MediaAttachment, Role};
+
+    #[test]
+    fn index_includes_attachment_tokens_when_content_empty() {
+        let mut msg = msg("m1", Role::User, "", 0);
+        msg.attachments = Some(vec![MediaAttachment {
+            id: "a1".into(),
+            kind: "image".into(),
+            mime_type: "image/jpeg".into(),
+            file_name: "id-card.jpg".into(),
+            size_bytes: 1,
+            storage_rel_path: None,
+            content_base64: None,
+            derived_text: None,
+            local_abs_path: None,
+            remote_url: None,
+            oss_object_key: None,
+        }]);
+        assert_eq!(
+            message_index_content(&msg),
+            "[attachment image id-card.jpg]"
+        );
+    }
+
+    #[test]
+    fn session_search_tool_indexes_as_stub_not_body() {
+        let dump = r#"{"success":true,"mode":"discovery","query":"发票","results":[],"count":0}"#;
+        let mut tool = msg("t1", Role::Tool, dump, 0);
+        tool.tool_name = Some("session_search".into());
+        assert_eq!(message_index_content(&tool), SESSION_SEARCH_INDEX_STUB);
+        assert!(is_session_search_tool_body(dump));
+        assert!(is_session_search_tool_body(&format!("[tool] {dump}")));
+        assert!(!is_session_search_tool_body(
+            r#"{"exitCode":0,"success":true,"stdout":"ok"}"#
+        ));
+        let sorted_keys = format!(
+            r#"{{"count":1,"mode":"discovery","query":"q","results":[{{"content":"{}"}}],"success":true}}"#,
+            "x".repeat(8_000)
+        );
+        assert!(is_session_search_tool_body(&sorted_keys));
+        let other = msg("t2", Role::Tool, r#"{"exitCode":0}"#, 0);
+        assert!(message_index_content(&other).starts_with("[tool] "));
+        assert!(is_session_search_tool_name(Some("session_search")));
+        assert!(is_session_search_tool_name(Some("mcp.session_search")));
+        assert!(is_session_search_tool_name(Some("session_read")));
+        assert!(is_session_search_tool_name(Some("mcp.session_read")));
+        assert!(!is_session_search_tool_name(Some("file_read")));
+        assert!(!is_session_search_tool_name(None));
+        let mut named = msg("t3", Role::Tool, r#"{"exitCode":0}"#, 0);
+        named.tool_name = Some("plugin.session_search".into());
+        assert_eq!(persist_tool_name(&named).as_deref(), Some("session_search"));
+    }
 }

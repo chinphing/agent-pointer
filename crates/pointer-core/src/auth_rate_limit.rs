@@ -183,7 +183,7 @@ mod tests {
         }
         match limiter.check_start("203.0.113.7", now) {
             StartVerdict::RateLimited { retry_after_secs } => {
-                assert!(retry_after_secs >= 1 && retry_after_secs <= 60);
+                assert!((1..=60).contains(&retry_after_secs));
             }
             other => panic!("expected RateLimited, got {other:?}"),
         }

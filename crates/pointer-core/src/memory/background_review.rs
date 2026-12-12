@@ -271,8 +271,8 @@ async fn run_background_review(
             .unwrap_or_else(|e| json!({ "success": false, "error": e.to_string() }).to_string());
 
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&result) {
-                if v.get("success").and_then(|b| b.as_bool()) == Some(true) {
-                    if tc.name == MEMORY_TOOL {
+                if v.get("success").and_then(|b| b.as_bool()) == Some(true)
+                    && tc.name == MEMORY_TOOL {
                         let target = v.get("target").and_then(|t| t.as_str()).unwrap_or("memory");
                         let label = if target == "user" {
                             "User profile"
@@ -281,7 +281,6 @@ async fn run_background_review(
                         };
                         memory_actions.push(format!("{label} updated"));
                     }
-                }
             }
 
             messages.push(ChatMessage {
@@ -495,8 +494,10 @@ mod tests {
 
     #[test]
     fn memory_review_when_interval_matches() {
-        let mut settings = ModelSettings::default();
-        settings.lead_agent_id = "general".into();
+        let mut settings = ModelSettings {
+            lead_agent_id: "general".into(),
+            ..Default::default()
+        };
         settings.memory_nudge_interval = 2;
         settings.background_review_enabled = true;
         settings.memory_enabled = true;
@@ -510,8 +511,10 @@ mod tests {
 
     #[test]
     fn skill_review_disabled_after_patch_removal() {
-        let mut settings = ModelSettings::default();
-        settings.lead_agent_id = "general".into();
+        let mut settings = ModelSettings {
+            lead_agent_id: "general".into(),
+            ..Default::default()
+        };
         settings.skill_creation_nudge_interval = 10;
         settings.background_review_enabled = true;
         assert!(!skill_review_due_for(&settings, &["skill_read".into()], 10));

@@ -260,13 +260,13 @@ impl ActionBackend for EnigoBackend {
 
             for key in &enigo_keys {
                 enigo
-                    .key(key.clone(), Press)
+                    .key(*key, Press)
                     .map_err(|e| anyhow!("Hotkey press failed: {:?}", e))?;
             }
 
             for key in enigo_keys.iter().rev() {
                 enigo
-                    .key(key.clone(), Release)
+                    .key(*key, Release)
                     .map_err(|e| anyhow!("Hotkey release failed: {:?}", e))?;
             }
             Ok(())

@@ -194,7 +194,7 @@ fn push_discovered(
         return Ok(());
     }
     let raw = io.read_to_string(&manifest).unwrap_or_default();
-    let value: Value = serde_json::from_str(&raw).unwrap_or_else(|_| Value::Null);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     let (name, version, description) = match kind {
         PluginKind::Pointer => read_pointer_meta(&raw),
         _ => (
@@ -792,7 +792,7 @@ fn import_external_plugin_kind(
 /// - `source/.claude-plugin/plugin.json` 或 `source/.codex-plugin/plugin.json` → 插件根 = source；
 /// - `source/plugin.json` 且目录名是 `.claude-plugin` / `.codex-plugin`（用户选中了内部目录）→ 插件根 = 父目录；
 /// - `source/plugin.json` → 插件根 = source。
-/// `kind=None` 时按 Claude → Codex 顺序探测（兼容旧入口）。
+///   `kind=None` 时按 Claude → Codex 顺序探测（兼容旧入口）。
 fn find_external_plugin_root(
     io: &dyn crate::env::Environment,
     source: &Path,

@@ -451,7 +451,7 @@ mod agent_trace_persistence_tests {
             .expect("session persisted");
         assert_eq!(session.stats.mouse_count, 2);
         assert_eq!(session.stats.input_count, 1);
-        assert_eq!(session.collapsed, true);
+        assert!(session.collapsed);
         assert_eq!(
             back.messages[0].agent_trace.as_ref().unwrap()[0]
                 .agent_instance_id

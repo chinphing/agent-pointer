@@ -143,7 +143,7 @@ fn own_layer_traces(agent_trace: &[AgentTrace]) -> Vec<AgentTrace> {
 /// trace still has to land, and the persisted row can always take it.
 pub fn sync_anchor_agent_trace_index(
     conversation_id: &str,
-    history: &mut Vec<ChatMessage>,
+    history: &mut [ChatMessage],
     anchor_message_id: &str,
     agent_trace: &[AgentTrace],
 ) -> bool {

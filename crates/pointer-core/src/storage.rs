@@ -751,7 +751,7 @@ pub fn platform_model_catalog_cache_hash() -> Result<Option<String>> {
 /// This file deliberately does not share the user-settings write path.
 pub fn save_platform_model_catalog_cache_full(
     catalog: &HashMap<String, Vec<String>>,
-    providers: &Vec<crate::platform_auth::PlatformProviderTemplate>,
+    providers: &[crate::platform_auth::PlatformProviderTemplate],
     tier_defaults: &serde_json::Value,
     hash: Option<&str>,
 ) -> Result<()> {
@@ -765,7 +765,7 @@ pub fn save_platform_model_catalog_cache_full(
     let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
     let entry = PlatformModelCatalogCache {
         catalog: catalog.clone(),
-        providers: providers.clone(),
+        providers: providers.to_vec(),
         tier_defaults: tier_defaults.clone(),
         hash: hash.map(str::to_owned).or_else(|| {
             if !catalog.is_empty() {
@@ -2692,10 +2692,12 @@ mod user_overlay_tests {
             let _operator = crate::session_user_env::SessionUserIdGuard::enter(
                 crate::platform_auth::LOCAL_USER_ID.to_string(),
             );
-            let mut user = UserSettings::default();
-            user.terminal_env_overrides = [("PATH".to_string(), "/global/bin".to_string())]
-                .into_iter()
-                .collect();
+            let mut user = UserSettings {
+                terminal_env_overrides: [("PATH".to_string(), "/global/bin".to_string())]
+                                .into_iter()
+                                .collect(),
+                ..Default::default()
+            };
             user.max_parallel_tool_calls = Some(7);
             user.max_parallel_sub_agents = Some(3);
             save_user_settings(&user).expect("save");
@@ -2711,8 +2713,10 @@ mod user_overlay_tests {
     #[test]
     fn legacy_global_values_migrate_to_first_reader() {
         with_temp_data_dir(|| {
-            let mut user = UserSettings::default();
-            user.max_parallel_tool_calls = Some(5);
+            let mut user = UserSettings {
+                max_parallel_tool_calls: Some(5),
+                ..Default::default()
+            };
             user.terminal_env_overrides = [("LANG".to_string(), "C.UTF-8".to_string())]
                 .into_iter()
                 .collect();
@@ -2759,8 +2763,10 @@ mod user_overlay_tests {
     #[test]
     fn migration_clears_legacy_global_runtime_settings() {
         with_temp_data_dir(|| {
-            let mut legacy = UserSettings::default();
-            legacy.theme = "dark".into();
+            let mut legacy = UserSettings {
+                theme: "dark".into(),
+                ..Default::default()
+            };
             legacy.ui_locale = "en".into();
             legacy.max_parallel_tool_calls = Some(5);
             legacy.max_parallel_sub_agents = Some(4);
@@ -2817,8 +2823,10 @@ mod user_overlay_tests {
     #[test]
     fn second_user_gets_defaults_after_legacy_migration() {
         with_temp_data_dir(|| {
-            let mut legacy = UserSettings::default();
-            legacy.max_parallel_tool_calls = Some(5);
+            let mut legacy = UserSettings {
+                max_parallel_tool_calls: Some(5),
+                ..Default::default()
+            };
             legacy.max_parallel_sub_agents = Some(4);
             legacy.terminal_env_overrides = [("LANG".to_string(), "C.UTF-8".to_string())]
                 .into_iter()
@@ -2842,8 +2850,10 @@ mod user_overlay_tests {
     #[test]
     fn failed_overlay_write_keeps_legacy_global_runtime_settings() {
         with_temp_data_dir(|| {
-            let mut legacy = UserSettings::default();
-            legacy.max_parallel_tool_calls = Some(5);
+            let mut legacy = UserSettings {
+                max_parallel_tool_calls: Some(5),
+                ..Default::default()
+            };
             legacy.terminal_env_overrides = [("LANG".to_string(), "C.UTF-8".to_string())]
                 .into_iter()
                 .collect();
@@ -2939,8 +2949,10 @@ mod owner_identity_tests {
                 Some(crate::platform_auth::LOCAL_USER_ID)
             );
 
-            let mut user = UserSettings::default();
-            user.theme = "dark".into();
+            let user = UserSettings {
+                theme: "dark".into(),
+                ..Default::default()
+            };
             save_user_settings(&user).expect("save with explicit owner");
             assert_eq!(load_user_settings().expect("load").theme, "dark");
         });
@@ -2988,8 +3000,10 @@ mod share_settings_backup_tests {
     #[test]
     fn save_keeps_previous_share_file_as_backup() {
         with_temp_data_dir(|dir| {
-            let mut first = UserSettings::default();
-            first.user_coding_rules = "org-rule-1".into();
+            let mut first = UserSettings {
+                user_coding_rules: "org-rule-1".into(),
+                ..Default::default()
+            };
             first.temperature = 0.3;
             save_share_settings(&first).expect("first save");
             // 第一次保存时还没有文件 → 不产生备份。

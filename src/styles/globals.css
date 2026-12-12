@@ -875,9 +875,8 @@ html.no-flex-gap .ask-intro-tail {
   transform: translateX(-50%);
   z-index: 2;
   padding: 4px 10px;
-  /* 胶囊原来是不透明纯白（255）压在 card+hover@40 的面板（247）上，8 级亮差
-     加 1px 硬边框，正好落在渐隐最淡的一段上。半透明 + 同色羽化把边界化开。 */
-  border: 1px solid hsl(var(--border) / 0.7);
+  /* 胶囊不再描边：1px 硬边框正好落在渐隐最淡的一段上，反而把边界画出来。
+     现在只靠半透明底色（比 card+hover@40 的面板亮约 7 级）+ 同色羽化投影区分。 */
   border-radius: 999px;
   background-color: hsl(var(--card) / 0.86);
   box-shadow: 0 0 10px 6px hsl(var(--card) / 0.9);

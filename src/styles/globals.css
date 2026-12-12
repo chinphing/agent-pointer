@@ -797,10 +797,27 @@
 
 /* 两端的淡出用 `mask-image` 而不是盖一层卡片色：遮罩作用在文字自身，
    每行内部的过渡由浏览器抗锯齿完成，不会出现「一行上半淡下半黑」的台阶，
-   也不用管卡片在浅色 / 深色主题下是什么底色。 */
+   也不用管卡片在浅色 / 深色主题下是什么底色。
+
+   22px / 112px 是量出来的：22px 落在第一行文字的中心，112px 收在 Show more 胶囊
+   上沿（top: 115px）之前，四行正文（中心约 y=21 / 53 / 86 / 119）正好摊在这一段
+   斜坡上。原来从 40px 起坡，第一行到第二行只掉 0.11 —— 看着几乎一样黑，第二到
+   第三行再掉 0.41 —— 接缝处就是断崖；从 22px 起坡后四行约 1.00 / 0.70 / 0.34 /
+   0.07，三段步长 0.30 / 0.36 / 0.27，才是均匀的渐变。
+   颜色写 rgba() 而不是 `#000` / `transparent`：和下面尾部遮罩同一写法，压缩后
+   -webkit- 前缀那条仍保留 rgba()（esbuild 只把无前缀属性压成 #000 / #0000），
+   而 Chrome 63 读的正是这一条。 */
 .ask-intro-head {
-  -webkit-mask-image: linear-gradient(to bottom, #000 40px, transparent 120px);
-  mask-image: linear-gradient(to bottom, #000 40px, transparent 120px);
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 1) 22px,
+    rgba(0, 0, 0, 0) 112px
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 1) 22px,
+    rgba(0, 0, 0, 0) 112px
+  );
 }
 /* 渐显挂在尾部**整段**的顶部，而不是第一块：内容超高时靠底对齐会把前面几块裁掉，
    那时 `:first-child` 已经不在可视区，渐显就落空了。 */

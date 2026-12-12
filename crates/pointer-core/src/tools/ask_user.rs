@@ -692,6 +692,9 @@ pub fn register_all(reg: &ToolRegistry) {
 
 #[cfg(test)]
 mod tests {
+    // 测试在宿主临时目录里造 spec 夹具（`std::env::temp_dir` + `std::fs`），
+    // 不进入会话环境；用具名资源反而把被测的「读本地 spec 文件」路径换掉了。
+    #![allow(clippy::disallowed_methods)]
     use super::*;
 
     #[test]

@@ -974,6 +974,7 @@ mod tests {
         assert!(err.to_string().contains("最多 50 个问题"));
     }
 
+    #[test]
     fn rejects_duplicate_question_ids_and_short_option_lists() {
         let duplicate = parse_args(json!({
             "questions": [

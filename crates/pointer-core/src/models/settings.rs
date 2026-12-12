@@ -2213,7 +2213,7 @@ mod paste_restore_delay_tests {
         // webviews and iPhone Mirroring both pasted the previous clipboard at
         // 50 ms in a real session.
         assert_eq!(default_computer_paste_restore_delay_ms(), 100);
-        assert!(
+        const _: () = assert!(
             DEFAULT_COMPUTER_PASTE_RESTORE_DELAY_MS > FLOOR_COMPUTER_PASTE_RESTORE_DELAY_MS,
             "默认值必须高于 TextEdit 实测下限"
         );
@@ -2494,7 +2494,7 @@ pub fn clamp_max_children_per_agent(n: u32) -> u32 {
 pub fn effective_sub_agent_concurrency(max_parallel_sub_agents: Option<u32>) -> u32 {
     let resolved = max_parallel_sub_agents
         .map(|n| n.max(1))
-        .unwrap_or_else(|| reported_logical_cores().min(AUTO_PARALLEL_CORES_CAP).max(1));
+        .unwrap_or_else(|| reported_logical_cores().clamp(1, AUTO_PARALLEL_CORES_CAP));
     resolved.clamp(1, max_children_per_agent_ceiling())
 }
 
@@ -2529,8 +2529,10 @@ mod unified_sub_agent_concurrency_tests {
     #[test]
     fn legacy_max_children_per_agent_is_ignored() {
         // 旧文件：maxChildrenPerAgent=8（修复前强改的遗留值）+ maxParallelSubAgents=50
-        let mut legacy = ModelSettings::default();
-        legacy.max_children_per_agent = 8;
+        let mut legacy = ModelSettings {
+            max_children_per_agent: 8,
+            ..Default::default()
+        };
         legacy.max_parallel_sub_agents = Some(50);
         assert_eq!(
             legacy.max_children_per_agent, 8,
@@ -3883,8 +3885,10 @@ pub fn filter_openrouter_providers(providers: Vec<ProviderConfig>) -> Vec<Provid
 /// 测试用：带 qwen + deepseek 服务商的运行时设置（本地默认不再内置平台服务商）。
 #[cfg(test)]
 pub(crate) fn sample_settings() -> ModelSettings {
-    let mut s = ModelSettings::default();
-    s.active_provider_id = "qwen".into();
+    let mut s = ModelSettings {
+        active_provider_id: "qwen".into(),
+        ..Default::default()
+    };
     s.model = "qwen3.5-plus".into();
     s.providers.push(ProviderConfig {
         id: "qwen".into(),
@@ -4741,8 +4745,10 @@ mod qwen_explicit_cache_tests {
 
     #[test]
     fn disabled_for_deepseek_provider() {
-        let mut s = ModelSettings::default();
-        s.active_provider_id = "deepseek".into();
+        let mut s = ModelSettings {
+            active_provider_id: "deepseek".into(),
+            ..Default::default()
+        };
         s.model = "deepseek-v4-flash".into();
         assert!(!qwen_explicit_system_cache_enabled(&s));
     }
@@ -4927,7 +4933,7 @@ mod model_capability_vision_tests {
     }
 
     /// 1. 同名模型挂在不同服务商下（一个 platform、一个 user）能力各自独立，
-    /// 谁也不遮蔽谁。
+    ///    谁也不遮蔽谁。
     #[test]
     fn same_model_name_across_providers_keeps_capabilities_independent() {
         let mut s = sample_settings();
@@ -4982,7 +4988,7 @@ mod model_capability_vision_tests {
     }
 
     /// 2. 显式 `modelId` 优先；缺失时派生 id 稳定（同一 `(provider, name)`
-    /// 多次调用结果一致，且是 32 位小写 hex）。
+    ///    多次调用结果一致，且是 32 位小写 hex）。
     #[test]
     fn explicit_model_id_wins_and_derived_id_is_stable() {
         let derived = derived_model_id("qwen", "qwen3.5-plus");
@@ -5330,7 +5336,7 @@ mod user_settings_defaults_tests {
             "agent_mode_llm session placeholder should be removed"
         );
         assert!(
-            user.media_understanding.get("image").is_none(),
+            !user.media_understanding.contains_key("image"),
             "media_understanding session placeholder should be removed"
         );
         assert_ne!(user.computer_pipeline_llm.decision, "session-worker");
@@ -5414,18 +5420,14 @@ mod user_settings_defaults_tests {
 
     #[test]
     fn computer_mode_llm_is_not_locally_seeded() {
-        assert!(ModelSettings::default()
-            .agent_mode_llm
-            .get("computer")
-            .is_none());
-        assert!(UserSettings::default()
-            .agent_mode_llm
-            .get("computer")
-            .is_none());
+        assert!(!ModelSettings::default()
+            .agent_mode_llm.contains_key("computer"));
+        assert!(!UserSettings::default()
+            .agent_mode_llm.contains_key("computer"));
         let mut user = UserSettings::default();
         user.agent_mode_llm.clear();
         ensure_user_settings_defaults(&mut user);
-        assert!(user.agent_mode_llm.get("computer").is_none());
+        assert!(!user.agent_mode_llm.contains_key("computer"));
     }
 
     #[test]
@@ -5436,7 +5438,7 @@ mod user_settings_defaults_tests {
             .insert("computer".into(), legacy_builtin_computer_mode_llm());
         ensure_user_settings_defaults(&mut exact);
         assert!(
-            exact.agent_mode_llm.get("computer").is_none(),
+            !exact.agent_mode_llm.contains_key("computer"),
             "untouched builtin triple is removed so platform tierDefaults can fill it"
         );
 
@@ -5777,8 +5779,10 @@ mod user_settings_defaults_tests {
             extra_body: None,
             source: Some("platform".into()),
         });
-        let mut user = UserSettings::default();
-        user.active_provider_id = "vllm-local".into();
+        let mut user = UserSettings {
+            active_provider_id: "vllm-local".into(),
+            ..Default::default()
+        };
         user.model = "qwen3.6-27b".into();
 
         let merged = merge_user_platform(&user, &platform);
@@ -5904,8 +5908,10 @@ mod effective_web_search_model_tests {
     /// 联网搜索只有一个模型：配了就一定用它，legacy 字符串不能盖过它。
     #[test]
     fn single_model_beats_legacy_web_search_model_string() {
-        let mut settings = ModelSettings::default();
-        settings.web_search_model = "legacy-model".into();
+        let mut settings = ModelSettings {
+            web_search_model: "legacy-model".into(),
+            ..Default::default()
+        };
         settings.web_search_llm = single("qwen", "qwen3-max-2026-01-23");
         assert_eq!(
             effective_web_search_model(&settings, None),
@@ -5915,8 +5921,10 @@ mod effective_web_search_model_tests {
 
     #[test]
     fn empty_single_model_falls_back_to_legacy_string() {
-        let mut settings = ModelSettings::default();
-        settings.web_search_model = "from-legacy".into();
+        let settings = ModelSettings {
+            web_search_model: "from-legacy".into(),
+            ..Default::default()
+        };
         assert_eq!(effective_web_search_model(&settings, None), "from-legacy");
     }
 
@@ -5930,8 +5938,10 @@ mod effective_web_search_model_tests {
     /// 档位已经是历史概念：agentModeLlm 里的 web_search 不再影响结果。
     #[test]
     fn tier_map_no_longer_affects_the_model() {
-        let mut settings = ModelSettings::default();
-        settings.web_search_llm = single("qwen", "qwen3.7-flash");
+        let mut settings = ModelSettings {
+            web_search_llm: single("qwen", "qwen3.7-flash"),
+            ..Default::default()
+        };
         let mut tiers = std::collections::HashMap::new();
         tiers.insert("expert".into(), single("qwen", "should-be-ignored"));
         settings
@@ -6185,7 +6195,7 @@ mod effective_generation_tests {
         let p = &s.providers[0];
         assert!((p.temperature.unwrap() - 0.55).abs() < f32::EPSILON);
         assert_eq!(p.max_tokens.unwrap(), 3000);
-        assert!(p.model_configs.get("qwen3.5-plus").is_none());
+        assert!(!p.model_configs.contains_key("qwen3.5-plus"));
     }
 }
 
@@ -6288,8 +6298,10 @@ mod effective_extra_body_tests {
 
     #[test]
     fn flatten_extra_body_to_root_for_deepseek() {
-        let mut s = ModelSettings::default();
-        s.active_provider_id = "deepseek".into();
+        let mut s = ModelSettings {
+            active_provider_id: "deepseek".into(),
+            ..Default::default()
+        };
         s.model = "deepseek-v4-flash".into();
         assert!(chat_request_flattens_extra_body(&s));
         let body = serde_json::json!({
@@ -6313,8 +6325,10 @@ mod effective_extra_body_tests {
             .push(sample_settings().providers.remove(0));
         platform.providers[0].api_key = "sk-live-secret".into();
         platform.media_oss.access_key_secret = "oss-secret".into();
-        let mut user = UserSettings::default();
-        user.raw_content_view_enabled = true;
+        let mut user = UserSettings {
+            raw_content_view_enabled: true,
+            ..Default::default()
+        };
         user.debug_dump_llm_prompts = true;
         user.debug_menus_enabled = true;
         user.debug_save_computer_captures = true;
@@ -6351,8 +6365,10 @@ mod effective_extra_body_tests {
             .providers
             .push(sample_settings().providers.remove(0));
         platform.providers[0].api_key = "sk-live-secret".into();
-        let mut user = UserSettings::default();
-        user.debug_menus_enabled = true;
+        let mut user = UserSettings {
+            debug_menus_enabled: true,
+            ..Default::default()
+        };
         user.raw_content_view_enabled = true;
         user.agent_mode_llm = default_agent_mode_llm();
         let merged = merge_user_platform(&user, &platform);
@@ -6374,11 +6390,15 @@ mod effective_extra_body_tests {
 
     #[test]
     fn preserve_platform_debug_settings_in_model_keeps_server_values() {
-        let mut user = UserSettings::default();
-        user.raw_content_view_enabled = true;
+        let mut user = UserSettings {
+            raw_content_view_enabled: true,
+            ..Default::default()
+        };
         user.debug_menus_enabled = true;
-        let mut incoming = ModelSettings::default();
-        incoming.raw_content_view_enabled = false;
+        let mut incoming = ModelSettings {
+            raw_content_view_enabled: false,
+            ..Default::default()
+        };
         incoming.debug_menus_enabled = false;
         preserve_platform_debug_settings_in_model(&mut incoming, &user);
         assert!(incoming.raw_content_view_enabled);
@@ -6392,12 +6412,16 @@ mod effective_extra_body_tests {
     fn preserve_no_longer_reverts_the_delegation_caps() {
         let above_old_fixed_ceiling = MIN_CEILING_MAX_CHILDREN_PER_AGENT + 1;
 
-        let mut user = UserSettings::default();
-        user.max_sub_agent_spawn_depth = 2;
+        let mut user = UserSettings {
+            max_sub_agent_spawn_depth: 2,
+            ..Default::default()
+        };
         user.max_children_per_agent = 8;
 
-        let mut incoming_model = ModelSettings::default();
-        incoming_model.max_sub_agent_spawn_depth = 4;
+        let mut incoming_model = ModelSettings {
+            max_sub_agent_spawn_depth: 4,
+            ..Default::default()
+        };
         incoming_model.max_children_per_agent = above_old_fixed_ceiling;
         preserve_platform_debug_settings_in_model(&mut incoming_model, &user);
         assert_eq!(incoming_model.max_sub_agent_spawn_depth, 4);
@@ -6406,8 +6430,10 @@ mod effective_extra_body_tests {
             above_old_fixed_ceiling
         );
 
-        let mut incoming_user = UserSettings::default();
-        incoming_user.max_sub_agent_spawn_depth = 4;
+        let mut incoming_user = UserSettings {
+            max_sub_agent_spawn_depth: 4,
+            ..Default::default()
+        };
         incoming_user.max_children_per_agent = above_old_fixed_ceiling;
         preserve_platform_debug_settings_in_user(&mut incoming_user, &user);
         assert_eq!(incoming_user.max_sub_agent_spawn_depth, 4);
@@ -6423,8 +6449,10 @@ mod effective_extra_body_tests {
     #[test]
     fn non_admin_web_get_keeps_the_delegation_caps() {
         let platform = PlatformSettings::default();
-        let mut user = UserSettings::default();
-        user.max_sub_agent_spawn_depth = 3;
+        let mut user = UserSettings {
+            max_sub_agent_spawn_depth: 3,
+            ..Default::default()
+        };
         user.max_children_per_agent = MIN_CEILING_MAX_CHILDREN_PER_AGENT + 1;
         let merged = merge_user_platform(&user, &platform);
         let expected_children =
@@ -6466,8 +6494,10 @@ mod effective_extra_body_tests {
     /// incoming value.
     #[test]
     fn preserve_user_debug_keeps_stored_switches_but_incoming_scene_tier_maps() {
-        let mut existing = UserSettings::default();
-        existing.debug_menus_enabled = true;
+        let mut existing = UserSettings {
+            debug_menus_enabled: true,
+            ..Default::default()
+        };
         existing.raw_content_view_enabled = true;
         existing.debug_dump_llm_prompts = true;
         existing.debug_save_computer_captures = true;
@@ -6492,8 +6522,10 @@ mod effective_extra_body_tests {
             .collect(),
         );
 
-        let mut incoming = UserSettings::default();
-        incoming.debug_menus_enabled = false;
+        let mut incoming = UserSettings {
+            debug_menus_enabled: false,
+            ..Default::default()
+        };
         incoming.agent_mode_llm.insert(
             "general".into(),
             [
@@ -6790,15 +6822,17 @@ mod web_search_tier_default_tests {
             "https://dashscope.aliyuncs.com/compatible-mode/v1",
             &["qwen3.7-flash"],
         )];
-        let mut settings = ModelSettings::default();
-        settings.web_search_llm = ComputerTierLlmConfig {
-            provider_id: "qwen".into(),
-            model: "user-picked".into(),
-            model_id: None,
-            enable_thinking: false,
-            thinking_budget: None,
-            reasoning_effort: None,
-            thinking_intensity: None,
+        let mut settings = ModelSettings {
+            web_search_llm: ComputerTierLlmConfig {
+                        provider_id: "qwen".into(),
+                        model: "user-picked".into(),
+                        model_id: None,
+                        enable_thinking: false,
+                        thinking_budget: None,
+                        reasoning_effort: None,
+                        thinking_intensity: None,
+                    },
+            ..Default::default()
         };
         let defaults = serde_json::json!({
             "webSearchLlm": { "providerId": "qwen", "model": "qwen3.7-flash" }
@@ -6946,8 +6980,10 @@ mod web_search_tier_default_tests {
         for (name, model_id) in models {
             p.models.push((*name).to_string());
             if let Some(model_id) = model_id {
-                let mut over = ModelRuntimeOverrides::default();
-                over.model_id = Some((*model_id).to_string());
+                let over = ModelRuntimeOverrides {
+                    model_id: Some((*model_id).to_string()),
+                    ..Default::default()
+                };
                 p.model_configs.insert((*name).to_string(), over);
             }
         }

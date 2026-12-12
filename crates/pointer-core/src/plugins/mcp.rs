@@ -1695,9 +1695,7 @@ done
         std::thread::sleep(Duration::from_millis(300));
         let seen = seen.lock();
         let last_tools = seen
-            .iter()
-            .filter(|(_, _, b)| b.contains("\"tools/list\""))
-            .next_back()
+            .iter().rfind(|(_, _, b)| b.contains("\"tools/list\""))
             .unwrap();
         assert_eq!(
             last_tools.1.get("mcp-session-id").map(String::as_str),

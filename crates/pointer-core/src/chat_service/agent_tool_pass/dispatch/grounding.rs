@@ -508,8 +508,10 @@ mod tests {
 
     #[test]
     fn locate_verify_overrides_follow_locate_when_unset() {
-        let mut settings = crate::models::ModelSettings::default();
-        settings.model = "locate-model".into();
+        let mut settings = crate::models::ModelSettings {
+            model: "locate-model".into(),
+            ..Default::default()
+        };
         settings.active_provider_id = "qwen".into();
         settings.round_enable_thinking = Some(false);
         settings.round_thinking_budget = Some(0);
@@ -521,8 +523,10 @@ mod tests {
         assert_eq!(settings.round_enable_thinking, Some(false));
         assert_eq!(settings.round_thinking_budget, Some(0));
 
-        let mut cfg = crate::agents::computer::runtime::ComputerPipelineLlmConfig::default();
-        cfg.model_locate_verify = "verify-model".into();
+        let mut cfg = crate::agents::computer::runtime::ComputerPipelineLlmConfig {
+            model_locate_verify: "verify-model".into(),
+            ..Default::default()
+        };
         cfg.provider_locate_verify = "deepseek".into();
         cfg.thinking_intensity_locate_verify = Some("high".into());
         apply_locate_verify_overrides(&mut settings, &cfg);
@@ -532,8 +536,10 @@ mod tests {
         assert_eq!(settings.round_thinking_budget, Some(4096));
 
         // `off` = 显式关闭。
-        let mut cfg = crate::agents::computer::runtime::ComputerPipelineLlmConfig::default();
-        cfg.thinking_intensity_locate_verify = Some("off".into());
+        let cfg = crate::agents::computer::runtime::ComputerPipelineLlmConfig {
+            thinking_intensity_locate_verify: Some("off".into()),
+            ..Default::default()
+        };
         apply_locate_verify_overrides(&mut settings, &cfg);
         assert_eq!(settings.round_enable_thinking, Some(false));
         assert_eq!(settings.round_thinking_budget, None);

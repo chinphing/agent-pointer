@@ -695,7 +695,7 @@ async fn eval_action_verify() -> Result<()> {
                 if scale_failures.len() < 14 {
                     scale_failures.push(err);
                 }
-            } else if scale_stat.get(&o.family).is_some() || o.expect.is_some() {
+            } else if scale_stat.contains_key(&o.family) || o.expect.is_some() {
                 let e = scale_stat.entry(o.family.clone()).or_insert((0, 0));
                 e.0 += 1;
             }

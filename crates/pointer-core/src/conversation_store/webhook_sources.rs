@@ -31,7 +31,7 @@ impl WebhookSessionMode {
         match raw.trim().to_lowercase().as_str() {
             "daily" => Ok(Self::Daily),
             "per_delivery" | "per-delivery" | "perdelivery" => Ok(Self::PerDelivery),
-            other if other.is_empty() => Ok(Self::default()),
+            "" => Ok(Self::default()),
             _ => anyhow::bail!("invalid webhook session_mode (use daily or per_delivery)"),
         }
     }

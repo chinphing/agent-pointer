@@ -725,6 +725,8 @@ impl ChatStreamSender {
         self.session_user_id.trim()
     }
 
+    // `SendError<StreamEvent>` 是 tokio mpsc 的类型；装箱会改公开签名，故保留原样。
+    #[allow(clippy::result_large_err)]
     pub fn send(
         &self,
         ev: StreamEvent,

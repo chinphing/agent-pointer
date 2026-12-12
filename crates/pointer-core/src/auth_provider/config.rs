@@ -945,8 +945,10 @@ mod tests {
         assert_eq!(cfg.expires_at_path(), "/exp");
         assert_eq!(cfg.issued_at_path(), "/iat");
 
-        let mut custom = TokenLookupConfig::default();
-        custom.expires_at_path = "/claims/exp".to_string();
+        let mut custom = TokenLookupConfig {
+            expires_at_path: "/claims/exp".to_string(),
+            ..Default::default()
+        };
         custom.issued_at_path = "/claims/iat".to_string();
         assert_eq!(custom.expires_at_path(), "/claims/exp");
         assert_eq!(custom.issued_at_path(), "/claims/iat");

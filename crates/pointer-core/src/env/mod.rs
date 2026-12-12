@@ -391,7 +391,7 @@ pub struct WalkEntry {
 /// 约定：
 /// - 入参 `path` 是**宿主路径**（工具层已解析完成），provider 内部做 `to_host` / `to_agent`。
 /// - 返回错误用 `anyhow`，映射失败统一带 `PATH_NOT_MAPPED`。
-/// 常驻子进程的启动参数。
+///   常驻子进程的启动参数。
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOptions {
     pub cwd: Option<PathBuf>,

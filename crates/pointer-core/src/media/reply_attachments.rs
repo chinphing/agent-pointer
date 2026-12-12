@@ -333,7 +333,7 @@ mod tests {
     fn absolute_path_becomes_local_abs_path() {
         let _session = bind_tmp_home();
         let path = touch("/tmp/pointer_test_baby.jpg");
-        let atts = attachments_from_reply_paths(&[path.clone()]);
+        let atts = attachments_from_reply_paths(std::slice::from_ref(&path));
         assert_eq!(atts.len(), 1);
         // 解析出的路径是**规范化**的（macOS 上 `/tmp` → `/private/tmp`）。
         assert_eq!(

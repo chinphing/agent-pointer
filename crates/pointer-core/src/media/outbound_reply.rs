@@ -219,16 +219,14 @@ pub fn strip_outbound_media_markers(text: &str) -> String {
 /// Assistant raw output slice that may contain `MEDIA:` (plain text or response-tool JSON).
 pub fn reply_media_source(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if let Value::Object(ref obj) = v {
-            if obj.get("tool_name").and_then(|x| x.as_str()) == Some("response") {
-                return obj
-                    .get("tool_args")
-                    .and_then(|a| a.get("text"))
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .to_string();
-            }
+    if let Ok(Value::Object(ref obj)) = serde_json::from_str::<Value>(trimmed) {
+        if obj.get("tool_name").and_then(|x| x.as_str()) == Some("response") {
+            return obj
+                .get("tool_args")
+                .and_then(|a| a.get("text"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string();
         }
     }
     raw.to_string()

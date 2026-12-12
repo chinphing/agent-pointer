@@ -852,8 +852,10 @@ mod tests {
     fn build_terminal_child_environment_applies_terminal_env_overrides() {
         let _guard = env_test_guard();
         std::env::set_var("POINTER_OVERRIDE_BASE", "from_process");
-        let mut u = crate::models::UserSettings::default();
-        u.debug_menus_enabled = false;
+        let mut u = crate::models::UserSettings {
+            debug_menus_enabled: false,
+            ..Default::default()
+        };
         u.terminal_env_overrides
             .insert("POINTER_OVERRIDE_BASE".into(), "from_settings".into());
         u.terminal_env_overrides
@@ -1036,8 +1038,10 @@ mod tests {
         let _data = isolate_app_data_dir();
         let _uid = crate::session_user_env::SessionUserIdGuard::enter("session-uid".into());
         let _wd = crate::session_work_dir_env::SessionWorkDirGuard::enter("/session/work".into());
-        let mut u = crate::models::UserSettings::default();
-        u.debug_menus_enabled = false;
+        let mut u = crate::models::UserSettings {
+            debug_menus_enabled: false,
+            ..Default::default()
+        };
         u.terminal_env_overrides
             .insert("SESSION_USER_ID".into(), "override-uid".into());
         u.terminal_env_overrides
@@ -1060,8 +1064,10 @@ mod tests {
     #[test]
     fn build_terminal_child_environment_applies_overrides_when_debug_off() {
         let _guard = env_test_guard();
-        let mut u = crate::models::UserSettings::default();
-        u.debug_menus_enabled = false;
+        let mut u = crate::models::UserSettings {
+            debug_menus_enabled: false,
+            ..Default::default()
+        };
         u.terminal_env_overrides
             .insert("POINTER_OVERRIDE_NEW".into(), "added".into());
         crate::platform_config::replace_global_user_settings_for_test(u);

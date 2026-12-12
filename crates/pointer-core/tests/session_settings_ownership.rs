@@ -73,8 +73,10 @@ fn platform_mode_settings_ownership_does_not_fall_back_to_process_auth() {
     );
 
     // 存储侧对照（platform 档位应当已 fail-closed，用于防回退）：
-    let mut local_settings = pointer_core::models::UserSettings::default();
-    local_settings.theme = "local-account-theme".into();
+    let local_settings = pointer_core::models::UserSettings {
+        theme: "local-account-theme".into(),
+        ..Default::default()
+    };
     pointer_core::storage::save_user_settings_for("local", &local_settings).expect("save local");
     let seen = pointer_core::storage::load_user_settings().expect("load settings");
     assert_ne!(

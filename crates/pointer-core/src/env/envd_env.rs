@@ -1620,8 +1620,7 @@ fn join_walk_rel(root: &Path, rel: &Path) -> PathBuf {
 fn parse_find_nul(raw: &[u8]) -> Vec<(char, PathBuf)> {
     let mut parts = raw.split(|b| *b == 0);
     let mut out = Vec::new();
-    loop {
-        let Some(kind) = parts.next() else { break };
+    while let Some(kind) = parts.next() {
         if kind.is_empty() {
             break;
         }

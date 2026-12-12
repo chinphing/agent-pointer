@@ -1270,12 +1270,9 @@ pub fn manifest_path_in_dir(
         }
     }
     list_child_paths(env, dir).ok().and_then(|entries| {
-        for path in entries {
-            if path_is_file(env, &path) && is_manifest_file(&path) {
-                return Some(path);
-            }
-        }
-        None
+        entries
+            .into_iter()
+            .find(|path| path_is_file(env, path) && is_manifest_file(path))
     })
 }
 

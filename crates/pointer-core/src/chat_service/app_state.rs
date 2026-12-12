@@ -3570,8 +3570,10 @@ mod active_main_task_board_tests {
         // 断言的是**容器档位**的 per-user 目录与按用户隔离（local 档位共用宿主目录）。
         let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
         // 旧共享层：org 配好 deepseek + 密钥（落盘时加密，读回解密）。
-        let mut share = UserSettings::default();
-        share.providers = vec![provider_fixture("deepseek", "sk-share-org", None)];
+        let mut share = UserSettings {
+            providers: vec![provider_fixture("deepseek", "sk-share-org", None)],
+            ..Default::default()
+        };
         share.active_provider_id = "deepseek".into();
         share.model = "deepseek-chat".into();
         crate::storage::save_share_settings(&share).expect("save share settings");
@@ -3785,8 +3787,10 @@ mod active_main_task_board_tests {
             .set_session(admin_scope_session("ops-partial-save-1", true));
         assert!(state.is_admin_session(), "用例要求管理员会话");
 
-        let mut share = UserSettings::default();
-        share.user_coding_rules = "org-rule".into();
+        let mut share = UserSettings {
+            user_coding_rules: "org-rule".into(),
+            ..Default::default()
+        };
         share.temperature = 0.3;
         crate::storage::save_share_settings(&share).expect("seed share settings");
 
@@ -3835,8 +3839,10 @@ mod active_main_task_board_tests {
             .set_session(admin_scope_session(uid, false));
         assert!(!state.is_admin_session(), "用例要求非管理员会话");
 
-        let mut seed = UserSettings::default();
-        seed.theme = "dark".into();
+        let mut seed = UserSettings {
+            theme: "dark".into(),
+            ..Default::default()
+        };
         seed.ui_locale = "zh-CN".into();
         seed.user_nickname = Some("阿伟".into());
         seed.play_sound_on_finish = true;
@@ -4906,11 +4912,9 @@ mod user_runtime_settings_tests {
 
         let view = state.effective_settings_view();
         assert_eq!(view.user.max_parallel_tool_calls, None);
-        assert!(view
+        assert!(!view
             .user
-            .terminal_env_overrides
-            .get("POINTER_TEST")
-            .is_none());
+            .terminal_env_overrides.contains_key("POINTER_TEST"));
 
         let overlay = crate::storage::load_user_runtime_overlay("desk-user");
         assert_eq!(overlay.max_parallel_tool_calls, None);
@@ -4956,10 +4960,8 @@ mod user_runtime_settings_tests {
 
         // 别的用户拿不到
         let other = state.effective_settings_for(Some("someone-else"));
-        assert!(other
-            .terminal_env_overrides
-            .get("POINTER_CONV_USER")
-            .is_none());
+        assert!(!other
+            .terminal_env_overrides.contains_key("POINTER_CONV_USER"));
 
         // 无 uid：与 effective_settings() 逐字段一致（行为不变）
         let without = state.effective_settings_for(None);

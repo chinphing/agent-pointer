@@ -580,9 +580,7 @@ pub fn save_computer_capture_debug(
         return None;
     }
 
-    let Some((store, date, dir, ts)) = capture_dump_dir(conversation_id) else {
-        return None;
-    };
+    let (store, date, dir, ts) = capture_dump_dir(conversation_id)?;
     let conv_seg = sanitize_path_segment(conversation_id);
     let pfx = sanitize_path_segment(file_prefix);
 

@@ -244,12 +244,12 @@ fn extract_content(
     } else if looks_html {
         let (_title, body) = extract::extract_content(raw, content_type, extract_mode);
         (body, "html_text")
-    } else if ct.starts_with("text/") || ct.is_empty() {
-        (raw.to_string(), "text")
-    } else if raw
-        .chars()
-        .take(200)
-        .all(|c| !c.is_control() || c.is_whitespace())
+    } else if ct.starts_with("text/")
+        || ct.is_empty()
+        || raw
+            .chars()
+            .take(200)
+            .all(|c| !c.is_control() || c.is_whitespace())
     {
         (raw.to_string(), "text")
     } else {

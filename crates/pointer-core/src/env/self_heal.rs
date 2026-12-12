@@ -647,7 +647,7 @@ mod tests {
     }
 
     /// 4. 只有「请求没送达」才重试：`reset` / `timed out` / `broken pipe` / HTTP 非 2xx
-    /// 都不可重试——请求可能已经执行过。
+    ///    都不可重试——请求可能已经执行过。
     #[test]
     fn connection_level_classifier_splits_not_sent_from_already_sent() {
         // 没连上 → 可重试。
@@ -1033,7 +1033,7 @@ mod tests {
     }
 
     /// 14. 桌面写操作（`retryable=false`）在数据面出口：**不重放**，但 envd 判死后
-    /// 照样重建——否则缓存继续指着死 envd，之后每次点击都失败。
+    ///     照样重建——否则缓存继续指着死 envd，之后每次点击都失败。
     #[test]
     fn data_plane_exec_opt_out_recovers_without_replay() {
         let dead = fake_env(&closed_port_url());
@@ -1092,7 +1092,7 @@ mod tests {
     }
 
     /// 16. 连接级失败 + **没有恢复回调** → 错误文本追加「环境不可用」指引，
-    /// 且原文仍排在最前面（它才是排查依据）。
+    ///     且原文仍排在最前面（它才是排查依据）。
     #[test]
     fn unrecovered_connection_failure_without_recovery_hook_is_marked() {
         let env = fake_env(&closed_port_url());
@@ -1147,7 +1147,7 @@ mod tests {
     }
 
     /// 18. `retryable = false` + 恢复失败 → 不重放，但**要**追加指引
-    /// （这次点击确实失败了，而且环境换不掉）。
+    ///     （这次点击确实失败了，而且环境换不掉）。
     #[test]
     fn opt_out_with_failed_recovery_is_marked() {
         let env = fake_env(&closed_port_url());

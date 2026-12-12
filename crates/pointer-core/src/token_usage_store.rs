@@ -36,7 +36,7 @@ const REPORT_BACKOFF_MAX_SECS: i64 = 21_600;
 
 const BILLING_MODE_TOKENS: &str = "tokens";
 const PLATFORM_AGENT_INSTANCE_NAMESPACE: Uuid =
-    Uuid::from_u128(0x6ba7b8109dad11d1_80b4_00c04fd430c8);
+    Uuid::from_u128(0x6ba7_b810_9dad_11d1_80b4_00c0_4fd4_30c8);
 
 /// Partner API accepts request_id up to 128 chars; keep stable hash when longer.
 pub fn platform_request_id(raw: &str) -> String {

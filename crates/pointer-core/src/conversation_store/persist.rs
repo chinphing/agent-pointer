@@ -195,7 +195,6 @@ pub fn mint_lead_agent_instance_if_empty(
 
 /// Lead instance stays for the life of the conversation. Assistant identity is
 /// `lead_agent_id` and does not rotate this id. Compression does not rotate it either.
-
 pub fn stamp_new_lead_message(
     conn: &Connection,
     conversation_id: &str,

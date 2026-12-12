@@ -97,12 +97,10 @@ pub fn webhook_session_id_from_storage_segment(src: &str, segment: &str) -> Opti
     }
     let prefix = format!("{legacy_seg}_");
     let date = segment.strip_prefix(&prefix)?;
-    if date.len() == 8 && date.chars().all(|c| c.is_ascii_digit()) {
-        Some(format!("webhook:{src}:{date}"))
-    } else if !date.is_empty() {
-        Some(format!("webhook:{src}:{date}"))
-    } else {
+    if date.is_empty() {
         None
+    } else {
+        Some(format!("webhook:{src}:{date}"))
     }
 }
 

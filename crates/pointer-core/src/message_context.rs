@@ -219,12 +219,12 @@ pub fn concluding_assistant_index(msgs: &[ChatMessage], user_idx: usize) -> Opti
         .find(|&i| is_context_included(&msgs[i]) && matches!(msgs[i].role, Role::User))
         .unwrap_or(msgs.len());
     let mut last_asst = None;
-    for i in (user_idx + 1)..end {
-        if !is_context_included(&msgs[i]) {
+    for (offset, msg) in msgs[user_idx + 1..end].iter().enumerate() {
+        if !is_context_included(msg) {
             continue;
         }
-        if matches!(msgs[i].role, Role::Assistant) {
-            last_asst = Some(i);
+        if matches!(msg.role, Role::Assistant) {
+            last_asst = Some(user_idx + 1 + offset);
         }
     }
     let i = last_asst?;

@@ -1811,8 +1811,10 @@ impl OpenAIProvider {
         }
 
         let tool_calls = native_tool_calls_from_states(&tool_states);
-        let mut json_diag = JsonToolFinishDiagnostics::default();
-        json_diag.attempted_tool_json = !content_buf.trim().is_empty();
+        let mut json_diag = JsonToolFinishDiagnostics {
+            attempted_tool_json: !content_buf.trim().is_empty(),
+            ..Default::default()
+        };
         json_diag.fragment_complete = true;
         if tool_calls.is_empty() && content_buf.contains("\"tool_name\"") {
             json_diag.parse_error = Some(
@@ -1880,10 +1882,7 @@ fn log_stream_first_token(
 }
 
 fn stream_include_usage_enabled() -> bool {
-    match std::env::var("POINTER_STREAM_INCLUDE_USAGE") {
-        Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
-        _ => true,
-    }
+    !matches!(std::env::var("POINTER_STREAM_INCLUDE_USAGE"), Ok(v) if v == "0" || v.eq_ignore_ascii_case("false"))
 }
 
 fn thinking_enabled_for_wire_request(settings: &ModelSettings) -> bool {

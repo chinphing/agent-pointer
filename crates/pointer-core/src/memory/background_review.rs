@@ -494,8 +494,10 @@ mod tests {
 
     #[test]
     fn memory_review_when_interval_matches() {
-        let mut settings = ModelSettings::default();
-        settings.lead_agent_id = "general".into();
+        let mut settings = ModelSettings {
+            lead_agent_id: "general".into(),
+            ..Default::default()
+        };
         settings.memory_nudge_interval = 2;
         settings.background_review_enabled = true;
         settings.memory_enabled = true;
@@ -509,8 +511,10 @@ mod tests {
 
     #[test]
     fn skill_review_disabled_after_patch_removal() {
-        let mut settings = ModelSettings::default();
-        settings.lead_agent_id = "general".into();
+        let mut settings = ModelSettings {
+            lead_agent_id: "general".into(),
+            ..Default::default()
+        };
         settings.skill_creation_nudge_interval = 10;
         settings.background_review_enabled = true;
         assert!(!skill_review_due_for(&settings, &["skill_read".into()], 10));

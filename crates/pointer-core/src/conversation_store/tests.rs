@@ -1,4 +1,7 @@
 #[cfg(test)]
+// 文件模块本身就叫 `tests`（`mod tests;`），内部再包一层同名模块只为分组；
+// 重命名会牵动 4000+ 行缩进，故保留并显式放行。
+#[allow(clippy::module_inception)]
 mod tests {
     use crate::conversation_store::persist::{msg, sample_conv};
     use crate::conversation_store::{

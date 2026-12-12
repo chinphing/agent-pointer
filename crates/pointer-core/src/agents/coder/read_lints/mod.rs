@@ -1011,7 +1011,7 @@ fn run_config_entry(
             combined.push_str(&String::from_utf8_lossy(&cap.stderr));
             parsers::parse_java_compile_output(&combined, &source)
         }
-        "text-on-failure" | _ => parsers::text_on_failure_diagnostic(
+        _ => parsers::text_on_failure_diagnostic(
             &root.display().to_string(),
             &entry.shell,
             &cap,

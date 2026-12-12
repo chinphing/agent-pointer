@@ -2207,7 +2207,7 @@ mod tests {
 
         let headless = base_default_env(super::super::provider::Tier::Headless);
         assert_eq!(headless.get("HOME").map(String::as_str), Some("/home/pointer"));
-        assert!(headless.get("DISPLAY").is_none(), "无桌面档位不该有 DISPLAY");
+        assert!(!headless.contains_key("DISPLAY"), "无桌面档位不该有 DISPLAY");
     }
 
     #[test]

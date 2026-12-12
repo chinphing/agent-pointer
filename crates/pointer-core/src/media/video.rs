@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use base64::Engine;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::env::Environment;
@@ -472,7 +472,7 @@ pub fn shrink_video_to_max(
 
 fn ffmpeg_transcode_bytes(
     env: &Arc<dyn Environment>,
-    ffmpeg: &PathBuf,
+    ffmpeg: &Path,
     bytes: &[u8],
     file_name: &str,
     extra_args: &[&str],
@@ -806,7 +806,7 @@ fn video_suffix(file_name: &str) -> &'static str {
     }
 }
 
-fn probe_duration(env: &Arc<dyn Environment>, ffprobe: &PathBuf, path: &Path) -> Result<f64> {
+fn probe_duration(env: &Arc<dyn Environment>, ffprobe: &Path, path: &Path) -> Result<f64> {
     let program = ffprobe.to_string_lossy().into_owned();
     let args: Vec<String> = [
         "-v",

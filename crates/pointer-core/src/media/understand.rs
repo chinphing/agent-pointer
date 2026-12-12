@@ -591,9 +591,10 @@ mod tests {
     /// A realistic output cap, so these assertions exercise the budget arithmetic
     /// rather than a clamp.
     fn settings_with_large_output_cap() -> ModelSettings {
-        let mut s = ModelSettings::default();
-        s.max_tokens = MEDIA_ANSWER_MAX_TOKENS.saturating_mul(2);
-        s
+        ModelSettings {
+            max_tokens: MEDIA_ANSWER_MAX_TOKENS.saturating_mul(2),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -617,8 +618,11 @@ mod tests {
     /// answer with nothing.
     #[test]
     fn small_chat_output_cap_does_not_squeeze_media_budget() {
-        let mut s = ModelSettings::default(); // max_tokens defaults to the product's 16384
-        s.round_thinking_budget = Some(4096);
+        // max_tokens defaults to the product's 16384
+        let s = ModelSettings {
+            round_thinking_budget: Some(4096),
+            ..Default::default()
+        };
         assert_eq!(
             media_understand_max_tokens(&s),
             4096 + MEDIA_ANSWER_MAX_TOKENS

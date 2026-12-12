@@ -204,7 +204,7 @@ pub fn trim_history_first_user_and_tail(
 
 /// Soft-exclude prefix in `history` per task_board checkpoint policy. Returns `None` when no trim applied.
 pub fn trim_history_after_task_board(
-    history: &mut Vec<ChatMessage>,
+    history: &mut [ChatMessage],
     keep_last_n_users: usize,
 ) -> Option<TaskBoardTrimStats> {
     let keep = keep_last_n_users.max(1);
@@ -388,9 +388,9 @@ mod tests {
         assert!(!is_excluded(&hist[latest_screen_idx]));
         assert!(hist.iter().any(is_excluded));
         let tail_start = before_len.saturating_sub(10);
-        for i in tail_start..before_len {
+        for (i, msg) in hist.iter().enumerate().take(before_len).skip(tail_start) {
             assert!(
-                !is_excluded(&hist[i]),
+                !is_excluded(msg),
                 "tail index {i} should stay included"
             );
         }

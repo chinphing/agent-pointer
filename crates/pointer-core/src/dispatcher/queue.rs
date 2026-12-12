@@ -533,7 +533,7 @@ impl LaneRegistryInner {
             biased;
             _ = cancel.cancelled() => {
                 self.purge_cancelled_waiters(lane);
-                return Err(QueueError::Cancelled);
+                Err(QueueError::Cancelled)
             }
             res = rx => match res {
                 Ok(()) => {

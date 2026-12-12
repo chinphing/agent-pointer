@@ -65,7 +65,7 @@ fn turn_overrides_come_from_conversation_owner_without_thread_identity() {
     // bob 没配过 → 不得串到 alice。
     let resolved_bob = resolve_turn_agent_skill_state(&state, "bob", &HashMap::new());
     assert!(
-        resolved_bob.get("general").is_none(),
+        !resolved_bob.contains_key("general"),
         "不同用户之间串号：bob 读到了 {:?}",
         resolved_bob.get("general")
     );

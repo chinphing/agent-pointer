@@ -568,10 +568,7 @@ mod tests {
             return Ok(slice_page(rows, 0, rows.len(), false, false));
         }
 
-        let turn_idx = match anchors.iter().rposition(|&start| start <= anchor_row) {
-            Some(idx) => idx,
-            None => 0, // message sits in prelude before first user turn
-        };
+        let turn_idx = anchors.iter().rposition(|&start| start <= anchor_row).unwrap_or_default();
 
         let n = limit_turns.max(1) as usize;
         let before = n / 2;
@@ -959,9 +956,7 @@ mod tests {
             "oldest_position opts={opts:?}"
         );
         assert_eq!(
-            rows.iter()
-                .filter(|(pos, _)| { *pos >= window.start_position && *pos < window.end_position })
-                .next_back()
+            rows.iter().rfind(|(pos, _)| { *pos >= window.start_position && *pos < window.end_position })
                 .map(|(p, _)| *p),
             reference.newest_position,
             "newest_position opts={opts:?}"

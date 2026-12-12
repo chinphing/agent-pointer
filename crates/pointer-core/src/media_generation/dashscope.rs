@@ -259,7 +259,7 @@ pub async fn generate_image_dashscope(
         content.insert(0, json!({"image": url}));
     }
     let mut parameters = json!({
-        "n": req.n.max(1).min(4),
+        "n": req.n.clamp(1, 4),
         "watermark": false,
         "thinking_mode": true,
     });

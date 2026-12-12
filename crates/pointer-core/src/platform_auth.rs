@@ -326,6 +326,9 @@ impl PlatformAuthManager {
             log::warn!("platform_auth: clear auth.dat failed: {e}");
         }
         if let Some(rt) = refresh.filter(|s| !s.trim().is_empty()) {
+            // 现状：这里丢弃 future，撤销请求实际不会发出（本函数是同步上下文，没有
+            // runtime 可 spawn）。收敛 clippy 时不改运行时行为，只显式标注这一点。
+            #[allow(clippy::let_underscore_future)]
             let _ = tauri_fire_and_forget_revoke(rt);
         }
     }
@@ -2081,6 +2084,11 @@ pub type SharedPlatformAuth = Arc<PlatformAuthManager>;
 
 #[cfg(test)]
 mod tests {
+    // 这些 `#[tokio::test]` 持有 `test_app_data_dir_lock()`（进程级 std Mutex）跨 await：
+    // 锁的作用就是串行化 app-data 目录隔离，缩窄作用域会破坏隔离本身；current_thread
+    // runtime 下也没有第二个任务会争用，故显式放行。
+    #![allow(clippy::await_holding_lock)]
+
     use super::*;
 
     const LISTED_ADMIN: &str = "ops-listed-1";

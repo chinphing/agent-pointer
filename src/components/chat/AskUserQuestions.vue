@@ -129,6 +129,8 @@ const filesByQuestion = ref<Record<string, AskUserFile[]>>({})
 const fileHostByQuestion = ref<Record<string, string>>({})
 /** Question whose file picker is open right now; its option reads「选择文件…」. */
 const pickingFor = ref<string | null>(null)
+/** Question whose `+N` file menu is open; only one can be open at a time. */
+const openAttMenu = ref<string | null>(null)
 const fileError = ref('')
 
 /** Files already attached in a finished ask, read back from the tool result. */
@@ -164,6 +166,22 @@ function filesFor(question: AskUserQuestion): (AskUserFile | AskUserAnsweredFile
 /** Both shapes render here: the pending picker and the answered echo. */
 function fileNameOf(file: AskUserFile | AskUserAnsweredFile): string {
   return 'fileName' in file ? file.fileName : file.name
+}
+
+/**
+ * 一行最多摆 3 个文件名：再多就不加行了，剩下的收进 `+N`，点开列全部。
+ *
+ * 两个以上时宽度均分（`.ask-att-split`），排不下就压缩文件名（省略号）而不是
+ * 换行，所以这一行的高度永远是一行，不会把左边的选项文案撑歪。
+ */
+const INLINE_ATT_MAX = 3
+
+function visibleFiles(question: AskUserQuestion): (AskUserFile | AskUserAnsweredFile)[] {
+  return filesFor(question).slice(0, INLINE_ATT_MAX)
+}
+
+function overflowFiles(question: AskUserQuestion): (AskUserFile | AskUserAnsweredFile)[] {
+  return filesFor(question).slice(INLINE_ATT_MAX)
 }
 
 function fileKeyOf(file: AskUserFile | AskUserAnsweredFile): string {
@@ -530,6 +548,13 @@ async function pickFiles(question: AskUserQuestion, option?: AskUserOption) {
 /** Choosing an option opens the picker when the option *is* the upload action. */
 function pickOption(question: AskUserQuestion, option: AskUserOption) {
   if (option.opensUpload) {
+    const value = optionValue(option)
+    // 材料还在：选回来就行，不必再逼着过一遍选择器——取消一次就等于「选不中」。
+    // 已经选着它再点一次，才是「继续加」。
+    if (filesFor(question).length > 0 && valueOf(question) !== value) {
+      pick(question, value)
+      return
+    }
     void pickFiles(question, option)
     return
   }
@@ -960,7 +985,7 @@ async function submit() {
             <div
               v-for="option in rowsFor(question)"
               :key="optionValue(option)"
-              class="flex w-full min-w-0 items-center gap-1.5"
+              class="flex w-full min-w-0 items-stretch gap-1.5"
             >
               <button
                 type="button"
@@ -990,13 +1015,15 @@ async function submit() {
                 </span>
               </button>
 
-              <!-- 材料贴着选项显示：点哪个选项传的，就挂在那一行末尾。 -->
+              <!-- 材料贴着选项显示：点哪个选项传的，就挂在那一行末尾。
+                   一行最多 3 个且宽度均分，超出的收进 `+N`，点开列全部。 -->
               <div
                 v-if="inlineAttHost(question) === optionValue(option)"
                 class="ask-att-inline"
+                :class="{ 'ask-att-split': visibleFiles(question).length > 1 }"
               >
                 <span
-                  v-for="file in filesFor(question)"
+                  v-for="file in visibleFiles(question)"
                   :key="fileKeyOf(file)"
                   class="ask-att-chip"
                   :title="fileNameOf(file)"
@@ -1013,6 +1040,47 @@ async function submit() {
                   >
                     <X class="h-2.5 w-2.5" />
                   </button>
+                </span>
+                <span
+                  v-if="overflowFiles(question).length > 0"
+                  class="relative shrink-0"
+                >
+                  <button
+                    type="button"
+                    class="ask-att-chip ask-att-more"
+                    :aria-expanded="openAttMenu === question.id"
+                    @click.stop="openAttMenu = openAttMenu === question.id ? null : question.id"
+                  >+{{ overflowFiles(question).length }}</button>
+                  <template v-if="openAttMenu === question.id">
+                    <div
+                      class="fixed inset-0 z-20"
+                      @click.stop="openAttMenu = null"
+                    />
+                    <div
+                      class="ask-att-menu"
+                      @click.stop
+                    >
+                      <span
+                        v-for="file in overflowFiles(question)"
+                        :key="fileKeyOf(file)"
+                        class="ask-att-chip"
+                        :title="fileNameOf(file)"
+                      >
+                        <Paperclip class="h-2.5 w-2.5 shrink-0 text-muted" />
+                        <span class="ask-att-name">{{ fileNameOf(file) }}</span>
+                        <button
+                          v-if="!isCompleted"
+                          type="button"
+                          class="ask-att-x"
+                          :disabled="submitting"
+                          :title="t('chat.askUserRemoveFile')"
+                          @click.stop="removeFile(question, file)"
+                        >
+                          <X class="h-2.5 w-2.5" />
+                        </button>
+                      </span>
+                    </div>
+                  </template>
                 </span>
                 <button
                   v-if="!isCompleted"

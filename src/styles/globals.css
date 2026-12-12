@@ -865,16 +865,53 @@
 }
 /* Files drawn on the option row itself: the option that opened the picker keeps
    its chips at the end of that line, so the file never looks attached to some
-   other option further down. The option label keeps `flex-1 min-w-0`, so a long
-   name ellipsises instead of squeezing the label out. */
+   other option further down.
+
+   一行排完：`nowrap` + 每个 chip `flex: 0 1 auto`，排不下时压缩文件名（省略号）
+   而不是换行，行高恒定，左边选项的选中块不会被撑歪。第 4 个起由 `+N` 收进菜单。 */
 .ask-att-inline {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
   max-width: 62%;
+}
+.ask-att-inline > .ask-att-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+/* 两个以上就均分：3 个文件名宽度一致，读起来是一组而不是长短不齐。 */
+.ask-att-inline.ask-att-split > .ask-att-chip {
+  flex: 1 1 0;
+}
+/* `+N`：长得像 chip，但点开是剩下的文件列表。 */
+.ask-att-more {
+  flex-shrink: 0;
+  cursor: pointer;
+  color: hsl(var(--muted));
+}
+.ask-att-more:hover {
+  color: hsl(var(--foreground));
+}
+.ask-att-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 260px;
+  padding: 6px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 8px;
+  background: hsl(var(--card));
+  box-shadow: 0 8px 24px hsl(var(--foreground) / 0.12);
+}
+.ask-att-menu .ask-att-chip {
+  max-width: 100%;
 }
 .ask-att-chip {
   display: inline-flex;

@@ -777,11 +777,13 @@ pub async fn test_connection(state: State<'_, Arc<AppState>>) -> Result<u128, St
 
 #[tauri::command]
 pub fn list_skills(state: State<'_, Arc<AppState>>) -> Result<Vec<SkillDef>, String> {
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     state.skills_for_ui(false).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn reload_skill_meta(state: State<'_, Arc<AppState>>) -> Result<Vec<SkillDef>, String> {
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     state.skills_for_ui(true).map_err(|e| e.to_string())
 }
 
@@ -791,6 +793,9 @@ pub fn get_effective_skill_ids(
     state: State<'_, Arc<AppState>>,
     agent_id: String,
 ) -> Result<pointer_core::chat_service::EffectiveSkillIds, String> {
+    // 与 `update_user_settings` 同一套边界身份：设置是这条链的读侧，
+    // 少了 guard 就会按空身份读成默认值（写进去的 agentSkillState 看不到）。
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     state
         .effective_skill_ids_for_ui(&agent_id)
         .map_err(|e| e.to_string())
@@ -801,6 +806,7 @@ pub fn get_effective_skill_ids(
 pub fn list_available_org_skills(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<pointer_core::skills::org_sync::AvailableOrgSkill>, String> {
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     state
         .available_org_skills_for_ui()
         .map_err(|e| e.to_string())
@@ -811,6 +817,7 @@ pub fn import_skill_zip(
     state: State<'_, Arc<AppState>>,
     zip_data: Vec<u8>,
 ) -> Result<SkillImportResult, String> {
+    let _operator = crate::platform_auth_gate::enter_operator(state.inner());
     state
         .import_skill_zip_for_ui(&zip_data)
         .map_err(|e| e.to_string())

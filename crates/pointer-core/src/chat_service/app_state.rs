@@ -948,8 +948,11 @@ impl AppState {
     /// 设置页入口：按当前绑定用户重扫注册表后解析，保证与列表同源。
     pub fn effective_skill_ids_for_ui(&self, agent_id: &str) -> anyhow::Result<EffectiveSkillIds> {
         let (env, _user_env) = self.settings_user_env()?;
-        self.scan_skills_for_ui(env.as_ref())?;
-        let uid = self.runtime_settings_user_id().unwrap_or_default();
+        // 扫注册表与读设置必须和绑环境用**同一个** uid。这里不能再问线程身份：
+        // 桌面 IPC 线程没有身份，`runtime_settings_user_id()` 是 None，
+        // `unwrap_or_default()` 会把设置读成默认值（点启用永远不生效）。
+        let uid = self.settings_scope_uid()?;
+        self.scan_skills_for_ui(env.as_ref(), &uid)?;
         self.effective_skill_ids_for(&uid, agent_id)
     }
 
@@ -1411,6 +1414,24 @@ impl AppState {
         self.settings_user_env().map(|(_, guard)| guard)
     }
 
+    /// 设置页 / 技能页归属的 uid：**进程内当前登录用户**（`platform_user_id`）。
+    ///
+    /// 与 [`Self::runtime_settings_user_id`] 分工不同：后者是「本线程 / 本请求的归属」，
+    /// 拿不到即 fail-closed；这里是「设置页要绑哪一份用户树」，由登录态决定。
+    /// 设置页入口必须用**同一个** uid 绑环境、扫注册表、读设置——否则会出现
+    /// 「环境按登录用户绑、设置按空身份读」，读到的永远是 `UserSettings::default()`。
+    fn settings_scope_uid(&self) -> anyhow::Result<String> {
+        let uid = self
+            .active_platform_auth()
+            .platform_user_id()
+            .unwrap_or_default();
+        let uid = uid.trim();
+        if uid.is_empty() {
+            anyhow::bail!("请先登录后再管理技能与插件");
+        }
+        Ok(uid.to_string())
+    }
+
     /// 同 [`Self::bind_settings_user_env`]，同时交出这次绑定的环境。
     ///
     /// 需要往下传环境（装配插件、读用户树）的入口用它，而不是绑完再回头查线程绑定。
@@ -1426,14 +1447,8 @@ impl AppState {
         &self,
         materialize: bool,
     ) -> anyhow::Result<(Arc<dyn crate::env::Environment>, crate::env::EnvironmentGuard)> {
-        let uid = self
-            .active_platform_auth()
-            .platform_user_id()
-            .unwrap_or_default();
-        let uid = uid.trim();
-        if uid.is_empty() {
-            anyhow::bail!("请先登录后再管理技能与插件");
-        }
+        let uid = self.settings_scope_uid()?;
+        let uid = uid.as_str();
         // 桶形态按**该用户**的档位判：local → 软链（宿主侧看得见），容器档位 → 挂载点。
         let buckets = crate::env::skill_bucket_mode_for_user(uid);
         let layout = crate::user_data_paths::ensure_user_layout(uid, "settings", buckets)?;
@@ -1486,30 +1501,30 @@ impl AppState {
     /// Always rescan after bind for **this** user's catalog bucket.
     pub fn skills_for_ui(&self, rescan: bool) -> anyhow::Result<Vec<crate::models::SkillDef>> {
         let (env, _user_env) = self.settings_user_env()?;
+        let uid = self.settings_scope_uid()?;
         let _ = rescan;
-        self.scan_skills_for_ui(env.as_ref())
+        self.scan_skills_for_ui(env.as_ref(), &uid)
     }
 
     /// 在**已绑定的**用户环境上重扫技能注册表（调用方负责持有环境守卫）。
     fn scan_skills_for_ui(
         &self,
         env: &dyn crate::env::Environment,
+        uid: &str,
     ) -> anyhow::Result<Vec<crate::models::SkillDef>> {
-        let skills_reg = self.skills();
+        // 桶必须与 `effective_skill_ids_for(uid)` 用同一个：无身份时 `self.skills()`
+        // 落到 anon 桶，扫完再按 uid 去查就是空表（missing 全量）。
+        let skills_reg = self.skills_for(uid);
         log::info!("skills: ui list after bind, running reload_meta");
         skills_reg.reload_meta(Some(env))?;
         let mut skills = skills_reg.list();
         // Settings bind LocalEnv (host paths). In sandbox deployments expose guest
         // skill paths so "create project from skill" can pass container cwd checks.
-        let uid = self
-            .active_platform_auth()
-            .platform_user_id()
-            .unwrap_or_default();
-        if Self::deployment_is_sandbox_tier(uid.trim()) {
+        if Self::deployment_is_sandbox_tier(uid) {
             for skill in &mut skills {
                 if let Some(src) = skill.source.as_deref() {
                     if let Some(guest) =
-                        crate::workspace_resolve::map_host_skill_path_to_guest(uid.trim(), src)
+                        crate::workspace_resolve::map_host_skill_path_to_guest(uid, src)
                     {
                         skill.source = Some(guest);
                     }
@@ -1532,16 +1547,13 @@ impl AppState {
         &self,
     ) -> anyhow::Result<Vec<crate::skills::org_sync::AvailableOrgSkill>> {
         let (env, _user_env) = self.settings_user_env()?;
+        let uid = self.settings_scope_uid()?;
         let present: std::collections::HashSet<String> = self
-            .scan_skills_for_ui(env.as_ref())?
+            .scan_skills_for_ui(env.as_ref(), &uid)?
             .into_iter()
             .map(|skill| skill.id)
             .collect();
-        let uid = self
-            .active_platform_auth()
-            .platform_user_id()
-            .unwrap_or_default();
-        let enabled = crate::skills::org_sync::enabled_skill_ids_for_user(uid.trim());
+        let enabled = crate::skills::org_sync::enabled_skill_ids_for_user(&uid);
         Ok(crate::skills::org_sync::available_org_skills(
             &present, &enabled,
         ))
@@ -1553,7 +1565,8 @@ impl AppState {
         bytes: &[u8],
     ) -> anyhow::Result<crate::models::SkillImportResult> {
         let (env, _user_env) = self.settings_user_env()?;
-        self.skills().import_zip(env.as_ref(), bytes)
+        let uid = self.settings_scope_uid()?;
+        self.skills_for(&uid).import_zip(env.as_ref(), bytes)
     }
 
     /// 从目录批量导入插件（写入该用户 `home/.pointer/plugins/user/<id>/`），随后重新扫描并装配。
@@ -5109,6 +5122,42 @@ mod skills_ui_bind_tests {
         assert!(
             listed.iter().any(|s| s.id == "ui-bind-demo"),
             "expected ui-bind-demo in {listed:?}"
+        );
+    }
+
+    /// 设置页的「读」必须和「写」落在同一个用户上。
+    ///
+    /// 桌面 IPC 线程没有 `SessionUserIdGuard`：读侧若回落到空身份，就会拿
+    /// `UserSettings::default()`，写进去的 `agentSkillState` 永远看不到——
+    /// 表现就是「点启用没反应」。
+    #[test]
+    fn effective_skill_ids_for_ui_reads_logged_in_user_settings() {
+        let _guard = isolate_app_data_dir();
+        let uid = "ui-effective-skills-user";
+        let state = desktop_state(uid);
+        let mut user = crate::models::UserSettings::default();
+        user.agent_skill_state.insert(
+            "general".to_string(),
+            std::collections::BTreeMap::from([(
+                "pptx".to_string(),
+                crate::models::SkillToggle::On,
+            )]),
+        );
+        crate::storage::save_user_settings_for(uid, &user).expect("save settings");
+
+        // 模拟 Tauri IPC 线程：本线程没有任何身份绑定。
+        assert!(
+            crate::session_user_env::current_identity().is_none(),
+            "test must run without a thread-bound identity"
+        );
+
+        let effective = state
+            .effective_skill_ids_for_ui("general")
+            .expect("effective skill ids for ui");
+        assert!(
+            effective.ids.iter().any(|id| id == "pptx"),
+            "agentSkillState 里的 pptx 必须进有效列表: {:?}",
+            effective.ids
         );
     }
 

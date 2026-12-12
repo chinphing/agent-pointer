@@ -803,13 +803,16 @@
   mask-image: linear-gradient(to bottom, #000 40px, transparent 120px);
 }
 /* 渐显挂在尾部**整段**的顶部，而不是第一块：内容超高时靠底对齐会把前面几块裁掉，
-   那时 `:first-child` 已经不在可视区，渐显就落空了。按固定高度取 15%（约 51px），
-   无论裁到第几块，接缝处都有过渡。 */
+   那时 `:first-child` 已经不在可视区，渐显就落空了。 */
 .ask-intro-tail {
-  /* 固定像素而不是百分比：尾部高度随内容变（231px / 400px 都见过），
-     百分比会让过渡长度跟着跳。120px 约等于三行，视觉上够缓。 */
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 120px);
-  mask-image: linear-gradient(to bottom, transparent 0, #000 120px);
+  /* 起点留一点透明度而不是纯透明：120px 的斜坡摊在 24px 行高上，第一块只有
+     0.09 —— 视觉上等于空行，第二块直接 0.35，接缝处就成了台阶。起点 0.14、
+     斜坡放到 150px 后，五块依次约 0.21 / 0.40 / 0.59 / 0.78 / 0.97。
+     仍用固定像素：尾部高度会变（210px / 400px 都见过），百分比会让过渡长度跟着跳。
+     这里必须用 rgba() 而不是 hsl()：颜色里没有 var() token，legacy 插件不会改写，
+     Chrome 63 会把空格分隔的 hsl() 整条丢弃。 */
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.14) 0, #000 150px);
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.14) 0, #000 150px);
 }
 /* flex 容器里相邻 margin 不再折叠，段间距会从 9px 变成 18px —— 压回原样。 */
 .ask-intro-tail > * {
@@ -845,12 +848,14 @@
   top: 115px;
   left: 50%;
   transform: translateX(-50%);
-  /* 压住 `::before` 那层渐变（z-index: 1）。 */
   z-index: 2;
   padding: 4px 10px;
-  border: 1px solid hsl(var(--border));
+  /* 胶囊原来是不透明纯白（255）压在 card+hover@40 的面板（247）上，8 级亮差
+     加 1px 硬边框，正好落在渐隐最淡的一段上。半透明 + 同色羽化把边界化开。 */
+  border: 1px solid hsl(var(--border) / 0.7);
   border-radius: 999px;
-  background-color: hsl(var(--card));
+  background-color: hsl(var(--card) / 0.86);
+  box-shadow: 0 0 10px 6px hsl(var(--card) / 0.9);
   /* 比正文（13px）大一档：它是这一块的唯一操作点，不该比说明文字还小。 */
   font-size: 14px;
   line-height: 20px;

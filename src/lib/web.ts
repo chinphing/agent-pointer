@@ -749,7 +749,11 @@ export async function saveChatAttachment(
   return res.storageRelPath
 }
 
-export async function revealInFinder(_path: string): Promise<void> {
+export async function revealInFinder(
+  _path: string,
+  _conversationId?: string | null,
+  _workspaceRoot?: string | null
+): Promise<void> {
   // Web 端没有「显示文件位置」：本机路径只在桌面端存在。
   throw new Error('revealInFinder is not supported in web runtime')
 }

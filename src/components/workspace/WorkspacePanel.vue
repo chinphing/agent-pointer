@@ -862,7 +862,7 @@ function closeContextMenu() {
 async function runPathAction(path: string, action: 'copy-absolute' | 'copy-relative' | 'reveal') {
   const absolutePath = workspaceAbsolutePath(props.workspaceRoot, path)
   if (action === 'reveal') {
-    await revealInFinder(absolutePath)
+    await revealInFinder(absolutePath, props.conversationId, props.workspaceRoot)
     return
   }
   // 复制失败不抛给菜单的 catch：那里显示的是工作区错误，和剪贴板无关。

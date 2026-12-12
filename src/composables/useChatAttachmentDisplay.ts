@@ -102,7 +102,8 @@ export function useChatAttachmentDisplay(
     const path = filePath(att) ?? (await resolveAttachmentAbsPath(att))
     if (!path) return
     try {
-      await revealInFinder(path)
+      // 命令线程没有会话绑定：带上会话 id，后端重放该会话已建好的环境。
+      await revealInFinder(path, currentConversationId())
     } catch (e) {
       console.warn('reveal in finder failed', e)
       onError?.(errorText(e))

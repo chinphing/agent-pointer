@@ -863,6 +863,19 @@
   padding-left: 8px;
   border-left: 2px solid hsl(var(--foreground) / 0.14);
 }
+/* Files drawn on the option row itself: the option that opened the picker keeps
+   its chips at the end of that line, so the file never looks attached to some
+   other option further down. The option label keeps `flex-1 min-w-0`, so a long
+   name ellipsises instead of squeezing the label out. */
+.ask-att-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+  max-width: 62%;
+}
 .ask-att-chip {
   display: inline-flex;
   align-items: center;

@@ -120,6 +120,13 @@ const error = ref('')
 
 /** Files attached to each question, keyed by question id. */
 const filesByQuestion = ref<Record<string, AskUserFile[]>>({})
+/**
+ * 哪一行选项把材料叫出来的（key = question id, value = 选项的机器值）。
+ *
+ * 只为了“钉住位置”：用户传完再改选别的选项时，材料仍显示在当初那一行，
+ * 不会在选项列表里跳来跳去，也不会掉回整题末尾。
+ */
+const fileHostByQuestion = ref<Record<string, string>>({})
 /** Question whose file picker is open right now; its option reads「选择文件…」. */
 const pickingFor = ref<string | null>(null)
 const fileError = ref('')
@@ -170,6 +177,25 @@ function fileKeyOf(file: AskUserFile | AskUserAnsweredFile): string {
  */
 function needsPaperclip(question: AskUserQuestion): boolean {
   return askUserAcceptsFiles(question) && !askUserHasUploadOption(question)
+}
+
+/**
+ * 材料贴在哪一行：优先用 `fileHostByQuestion` 记下的那一行——用户点「补发票」
+ * 传的文件，改选「整笔本次不报」之后仍然显示在「补发票」那一行，位置不挪。
+ *
+ * 回形针题（没有上传选项）和单行（compact）模式没有可挂的行，返回 null，
+ * 由整题末尾那一行接手。
+ */
+function inlineAttHost(question: AskUserQuestion): string | null {
+  if (isCompleted.value || isInline(question) || filesFor(question).length === 0) return null
+  const host = fileHostByQuestion.value[question.id]
+  if (host && rowsFor(question).some(item => item.opensUpload && optionValue(item) === host)) {
+    return host
+  }
+  const value = valueOf(question).trim()
+  if (!value) return null
+  const option = rowsFor(question).find(item => optionValue(item) === value)
+  return option?.opensUpload ? value : null
 }
 
 const bodyRef = ref<HTMLElement | null>(null)
@@ -486,7 +512,14 @@ async function pickFiles(question: AskUserQuestion, option?: AskUserOption) {
       ...filesByQuestion.value,
       [question.id]: [...(filesByQuestion.value[question.id] ?? []), ...stored]
     }
-    if (option) setValue(question, optionValue(option))
+    if (option) {
+      setValue(question, optionValue(option))
+      // 记住是哪一行把它叫出来的：之后改选别的选项，材料也钉在这一行，不挪窝。
+      fileHostByQuestion.value = {
+        ...fileHostByQuestion.value,
+        [question.id]: optionValue(option)
+      }
+    }
   } catch (cause) {
     fileError.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -508,10 +541,30 @@ function removeFile(question: AskUserQuestion, file: AskUserFile | AskUserAnswer
   if (submitting.value || isCompleted.value) return
   const rest = (filesByQuestion.value[question.id] ?? []).filter(item => item !== file)
   filesByQuestion.value = { ...filesByQuestion.value, [question.id]: rest }
+  if (rest.length === 0 && fileHostByQuestion.value[question.id]) {
+    const hosts = { ...fileHostByQuestion.value }
+    delete hosts[question.id]
+    fileHostByQuestion.value = hosts
+  }
   const openedIt = question.options.some(
     option => option.opensUpload && optionValue(option) === valueOf(question)
   )
   if (rest.length === 0 && openedIt) setValue(question, '')
+}
+
+/**
+ * 这些材料算不算数：只有「答案仍然是那个打开选择器的选项」时才随提交一起走。
+ *
+ * 回形针题没有可挂的选项，文件本身就是答案，永远算数；答案为空时也算数
+ * —— 删到最后一张会连带清掉选项，这里再吞一次就等于凭空丢内容。
+ */
+function filesSkipped(question: AskUserQuestion): boolean {
+  if (filesFor(question).length === 0) return false
+  const uploads = question.options.filter(option => option.opensUpload)
+  if (uploads.length === 0) return false
+  const picked = valueOf(question).split('\u0001').filter(Boolean)
+  if (picked.length === 0) return false
+  return !uploads.some(option => picked.includes(optionValue(option)))
 }
 
 /**
@@ -619,8 +672,10 @@ function composeMessage(): string {
     })
     .filter((line): line is string => line !== null)
   // No waiter means no file channel either — the message can only carry names.
-  const names = Object.values(filesByQuestion.value)
-    .flat()
+  // 被改选淘汰的材料同样不算数，正文里也不列。
+  const names = questions.value
+    .filter(question => !filesSkipped(question))
+    .flatMap(question => filesByQuestion.value[question.id] ?? [])
     .map(file => file.name)
   if (names.length > 0) lines.push(`${t('chat.askUserAttached')}：${names.join('、')}`)
   return lines.join('\n')
@@ -637,7 +692,10 @@ function completedList(question: AskUserQuestion): AskUserAnswer[] {
 async function submit() {
   if (!canSubmit.value) return
   const entries = answerEntries()
-  const files = Object.values(filesByQuestion.value).flat()
+  // 只带「答案仍然是上传选项」那题的材料；改选之后还留着的文件不跟着走。
+  const files = questions.value
+    .filter(question => !filesSkipped(question))
+    .flatMap(question => filesByQuestion.value[question.id] ?? [])
   if (entries.length === 0 && files.length === 0) return
   submitting.value = true
   error.value = ''
@@ -899,35 +957,72 @@ async function submit() {
             v-else
             class="space-y-1"
           >
-            <button
+            <div
               v-for="option in rowsFor(question)"
               :key="optionValue(option)"
-              type="button"
-              class="flex w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-hover/50 disabled:cursor-default"
-              :class="isPicked(question, optionValue(option)) ? 'bg-accent/10' : ''"
-              :disabled="submitting || isCompleted || (option.opensUpload && pickingFor === question.id)"
-              @click="pickOption(question, option)"
+              class="flex w-full min-w-0 items-center gap-1.5"
             >
-              <span
-                class="flex h-3.5 w-3.5 shrink-0 items-center justify-center border transition-colors"
-                :class="[
-                  question.multiSelect ? 'rounded-[4px]' : 'rounded-full',
-                  isPicked(question, optionValue(option)) ? 'border-accent' : 'border-foreground/45'
-                ]"
+              <button
+                type="button"
+                class="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-hover/50 disabled:cursor-default"
+                :class="isPicked(question, optionValue(option)) ? 'bg-accent/10' : ''"
+                :disabled="submitting || isCompleted || (option.opensUpload && pickingFor === question.id)"
+                @click="pickOption(question, option)"
               >
                 <span
-                  v-if="isPicked(question, optionValue(option))"
-                  class="bg-accent"
-                  :class="question.multiSelect ? 'h-2 w-2 rounded-[2px]' : 'h-1.5 w-1.5 rounded-full'"
-                />
-              </span>
-              <span class="min-w-0 flex-1">
+                  class="flex h-3.5 w-3.5 shrink-0 items-center justify-center border transition-colors"
+                  :class="[
+                    question.multiSelect ? 'rounded-[4px]' : 'rounded-full',
+                    isPicked(question, optionValue(option)) ? 'border-accent' : 'border-foreground/45'
+                  ]"
+                >
+                  <span
+                    v-if="isPicked(question, optionValue(option))"
+                    class="bg-accent"
+                    :class="question.multiSelect ? 'h-2 w-2 rounded-[2px]' : 'h-1.5 w-1.5 rounded-full'"
+                  />
+                </span>
+                <span class="min-w-0 flex-1">
+                  <span
+                    class="line-clamp-2 block whitespace-normal break-words text-[12px] leading-[18px] text-foreground"
+                    :title="option.label"
+                  >{{ option.opensUpload && pickingFor === question.id ? t('chat.askUserPicking') : option.label }}</span>
+                </span>
+              </button>
+
+              <!-- 材料贴着选项显示：点哪个选项传的，就挂在那一行末尾。 -->
+              <div
+                v-if="inlineAttHost(question) === optionValue(option)"
+                class="ask-att-inline"
+              >
                 <span
-                  class="line-clamp-2 block whitespace-normal break-words text-[12px] leading-[18px] text-foreground"
-                  :title="option.label"
-                >{{ option.opensUpload && pickingFor === question.id ? t('chat.askUserPicking') : option.label }}</span>
-              </span>
-            </button>
+                  v-for="file in filesFor(question)"
+                  :key="fileKeyOf(file)"
+                  class="ask-att-chip"
+                  :title="fileNameOf(file)"
+                >
+                  <Paperclip class="h-2.5 w-2.5 shrink-0 text-muted" />
+                  <span class="ask-att-name">{{ fileNameOf(file) }}</span>
+                  <button
+                    v-if="!isCompleted"
+                    type="button"
+                    class="ask-att-x"
+                    :disabled="submitting"
+                    :title="t('chat.askUserRemoveFile')"
+                    @click.stop="removeFile(question, file)"
+                  >
+                    <X class="h-2.5 w-2.5" />
+                  </button>
+                </span>
+                <button
+                  v-if="!isCompleted"
+                  type="button"
+                  class="ask-att-add"
+                  :disabled="submitting || pickingFor === question.id"
+                  @click.stop="pickFiles(question)"
+                >{{ t('chat.askUserAddMore') }}</button>
+              </div>
+            </div>
 
             <button
               v-if="needsPaperclip(question) && !isCompleted"
@@ -974,9 +1069,15 @@ async function submit() {
         <!-- Files belong to this question, not to the card: the row sits inside
              the question's own container and the next question's border-t closes
              it off. The 2px rule repeats the `detail` idiom one level quieter so
-             "belongs to the row above" reads the same way in both places. -->
+             "belongs to the row above" reads the same way in both places.
+
+             Exception: when a file came from an `opens_upload` option, the chips
+             are drawn on that option's row instead (see `inlineAttHost`) — and
+             they stay there even if the answer is switched to another option.
+             This row then only carries what has no option to sit on:
+             paperclip-only questions and compact rows. -->
         <div
-          v-if="filesFor(question).length > 0"
+          v-if="filesFor(question).length > 0 && !inlineAttHost(question)"
           class="ask-att-row"
         >
           <span

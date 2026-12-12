@@ -374,7 +374,7 @@ pub(crate) type RecoveryFn = Arc<dyn Fn() -> Option<Arc<dyn Environment>> + Send
 
 thread_local! {
     /// 当前线程正在跑「重建后的那次重试」。
-    static RETRY_ATTEMPT: Cell<bool> = Cell::new(false);
+    static RETRY_ATTEMPT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// 当前调用是不是自愈后的那次重试（是 → 只跑一遍，不再探测 / 重建）。

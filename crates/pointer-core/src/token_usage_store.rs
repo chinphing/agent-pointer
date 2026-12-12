@@ -1068,7 +1068,7 @@ fn finalize_run_on(
     // 主会话判定靠 lead 实例 id：它是**会话**的属性，每次上报都带同一个值，
     // 所以上报乱序、重试、主会话漏报都不会让服务端判错。
     let lead_agent_instance_id = match crate::conversation_store::
-        mint_lead_agent_instance_if_empty(&conn, conversation_id)
+        mint_lead_agent_instance_if_empty(conn, conversation_id)
     {
         Ok(id) => id,
         Err(e) => {

@@ -233,7 +233,7 @@ pub fn resolve_media_oss_config(config: &MediaOssConfig) -> Option<ResolvedMedia
     let presign_expires_sec =
         env_first(&["OSS_PRESIGN_EXPIRES_SEC", "POINTER_OSS_PRESIGN_EXPIRES_SEC"])
             .and_then(|v| v.parse().ok())
-            .filter(|&n: &u32| n >= 1 && n <= 604_800)
+            .filter(|&n: &u32| (1..=604_800).contains(&n))
             .unwrap_or(config.presign_expires_sec.max(1).min(604_800));
 
     let delete_after_use = env_first(&["POINTER_OSS_DELETE_AFTER_USE"])

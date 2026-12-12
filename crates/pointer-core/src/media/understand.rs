@@ -120,7 +120,7 @@ impl MediaUnderstandPrompt<'_> {
             turn_elapsed_ms: None,
             id: self.message_id.into(),
             role: Role::User,
-            content: user_content_with_retry_note(&self.base, self.goal, note).into(),
+            content: user_content_with_retry_note(&self.base, self.goal, note),
             status: "done".into(),
             created_at: 0,
             tool_calls: None,

@@ -154,7 +154,7 @@ fn repair_workspace_references_in(
     let org = base.join(ORG_BUCKET);
     let mut prefixes = vec![base.to_string_lossy().into_owned()];
     // 历史行有 `~/...` 契约形态；绝对前缀匹配不到，单独算一次。
-    if let Some(rel) = base.strip_prefix(user_home().as_path()).ok() {
+    if let Ok(rel) = base.strip_prefix(user_home().as_path()) {
         prefixes.push(format!("~/{}", rel.to_string_lossy()));
     }
     let mut fixed = 0;

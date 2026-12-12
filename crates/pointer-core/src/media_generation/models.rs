@@ -36,10 +36,10 @@ pub fn find_volcengine_provider(settings: &ModelSettings) -> Option<&ProviderCon
     })
 }
 
-fn pick_override<'a>(
-    overrides: &'a MediaModelOverrides,
+fn pick_override(
+    overrides: &MediaModelOverrides,
     kind: GenerationKind,
-) -> Option<&'a AgentModelRef> {
+) -> Option<&AgentModelRef> {
     match kind {
         GenerationKind::Image => overrides
             .image_generation

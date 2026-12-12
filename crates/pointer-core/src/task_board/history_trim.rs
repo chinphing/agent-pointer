@@ -74,7 +74,7 @@ pub fn is_real_user_task_message(m: &ChatMessage) -> bool {
 }
 
 fn find_first_real_user_index(msgs: &[ChatMessage]) -> Option<usize> {
-    msgs.iter().position(|m| is_real_user_task_message(m))
+    msgs.iter().position(is_real_user_task_message)
 }
 
 fn find_index_by_message_id(msgs: &[ChatMessage], message_id: &str) -> Option<usize> {

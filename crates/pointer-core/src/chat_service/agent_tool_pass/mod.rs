@@ -820,7 +820,7 @@ pub(super) async fn run_agent_tool_pass(mut pass: ToolPassRequest<'_>) -> Result
                         )
                         .await;
                         let tool_failed =
-                            matches!(&exec, Err(_)) || matches!(&exec, Ok((_, false, _)));
+                            exec.is_err() || matches!(&exec, Ok((_, false, _)));
                         if tool_failed {
                             tool_span.set_error(
                                 "tool_failed",
@@ -1766,7 +1766,7 @@ async fn run_one_prepared(
     )
     .await;
 
-    let tool_failed = matches!(&exec, Err(_)) || matches!(&exec, Ok((_, false, _)));
+    let tool_failed = exec.is_err() || matches!(&exec, Ok((_, false, _)));
     if tool_failed {
         tool_span.set_error("tool_failed", "tool execution failed or reported not ok");
     }

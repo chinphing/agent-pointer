@@ -699,7 +699,7 @@ impl TokenLookupConfig {
         if lookup.is_some() && !self.signing.secret.trim().is_empty() {
             bail!("{what}: set either `lookup.url` or `signing.secret`, not both");
         }
-        if self.signing.secret_prev.trim().len() > 0 && self.signing.secret.trim().is_empty() {
+        if !self.signing.secret_prev.trim().is_empty() && self.signing.secret.trim().is_empty() {
             bail!("{what}.signing.secret_prev requires `signing.secret`");
         }
         if self.ticket_param().is_empty() {

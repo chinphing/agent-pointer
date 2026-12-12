@@ -39,6 +39,7 @@ pub struct MessagePage {
 }
 
 #[derive(Debug, Clone)]
+#[derive(Default)]
 pub struct LoadMessagesPageOpts {
     /// When set (and no around/before-only edge cases), limit to this many user turns.
     /// `None` or `0` means return the full transcript (legacy full hydrate).
@@ -54,17 +55,6 @@ pub struct LoadMessagesPageOpts {
     pub include_scoped_sub_messages: bool,
 }
 
-impl Default for LoadMessagesPageOpts {
-    fn default() -> Self {
-        Self {
-            limit_turns: None,
-            before_position: None,
-            after_position: None,
-            around_message_id: None,
-            include_scoped_sub_messages: false,
-        }
-    }
-}
 
 fn scoped_page_bucket_key(msg: &ChatMessage) -> String {
     if let Some(instance) = msg
@@ -971,7 +961,7 @@ mod tests {
         assert_eq!(
             rows.iter()
                 .filter(|(pos, _)| { *pos >= window.start_position && *pos < window.end_position })
-                .last()
+                .next_back()
                 .map(|(p, _)| *p),
             reference.newest_position,
             "newest_position opts={opts:?}"

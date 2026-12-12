@@ -71,7 +71,7 @@ pub(crate) fn execute_file_write_payload(
         "path": display,
         // UI 展示用相对路径：前端不做路径运算，见 `path_display_rel`。
         "relPath": path_display_rel(ctx, &full),
-        "bytesWritten": content.as_bytes().len(),
+        "bytesWritten": content.len(),
         "success": true,
         "created": created,
         "stats": stats,

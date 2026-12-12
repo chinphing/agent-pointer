@@ -334,7 +334,7 @@ impl FileToolLeadProfileGuard {
     pub fn enter(profile: AgentProfile) -> Self {
         let previous = FILE_TOOL_LEAD_PROFILE.with(|c| {
             let mut g = c.borrow_mut();
-            std::mem::replace(&mut *g, Some(profile))
+            (*g).replace(profile)
         });
         Self { previous }
     }
@@ -369,9 +369,11 @@ pub struct AccessPolicy {
 
 /// How an agent resolves its skill set.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default)]
 pub enum SkillsPolicy {
     /// Agent does not load any skills.
     #[serde(rename = "disabled")]
+    #[default]
     Disabled,
     /// Agent only uses its `default_skill_ids` — user/conv cannot add.
     #[serde(rename = "defaultsOnly")]
@@ -384,11 +386,6 @@ pub enum SkillsPolicy {
     InheritsFromParent,
 }
 
-impl Default for SkillsPolicy {
-    fn default() -> Self {
-        Self::Disabled
-    }
-}
 
 fn is_default_skills_policy(p: &SkillsPolicy) -> bool {
     *p == SkillsPolicy::Disabled
@@ -1375,6 +1372,32 @@ fn agent_prompt(agent: &AgentDef, prompt: Option<String>) -> String {
         agent.description,
         prompt.unwrap_or_else(|| format!("You are {}. {}", agent.name, agent.description))
     )
+}
+
+// 会话口径的路径判定：一律经调用方给的 `env`，不查线程绑定、不回落宿主。
+fn path_exists(env: &dyn crate::env::Environment, path: &Path) -> bool {
+    env.exists(path)
+}
+
+fn path_is_dir(env: &dyn crate::env::Environment, path: &Path) -> bool {
+    env.metadata(path).map(|m| m.is_dir).unwrap_or(false)
+}
+
+fn path_is_file(env: &dyn crate::env::Environment, path: &Path) -> bool {
+    env.metadata(path).map(|m| m.is_file).unwrap_or(false)
+}
+
+fn list_child_paths(
+    env: &dyn crate::env::Environment,
+    path: &Path,
+) -> Result<Vec<PathBuf>> {
+    let mut out: Vec<PathBuf> = env
+        .list_dir(path)?
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect();
+    out.sort();
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2885,30 +2908,4 @@ mod builtin_agent_tests {
             );
         }
     }
-}
-
-// 会话口径的路径判定：一律经调用方给的 `env`，不查线程绑定、不回落宿主。
-fn path_exists(env: &dyn crate::env::Environment, path: &Path) -> bool {
-    env.exists(path)
-}
-
-fn path_is_dir(env: &dyn crate::env::Environment, path: &Path) -> bool {
-    env.metadata(path).map(|m| m.is_dir).unwrap_or(false)
-}
-
-fn path_is_file(env: &dyn crate::env::Environment, path: &Path) -> bool {
-    env.metadata(path).map(|m| m.is_file).unwrap_or(false)
-}
-
-fn list_child_paths(
-    env: &dyn crate::env::Environment,
-    path: &Path,
-) -> Result<Vec<PathBuf>> {
-    let mut out: Vec<PathBuf> = env
-        .list_dir(path)?
-        .into_iter()
-        .map(|entry| entry.path)
-        .collect();
-    out.sort();
-    Ok(out)
 }

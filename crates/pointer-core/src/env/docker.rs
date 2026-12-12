@@ -591,9 +591,7 @@ fn docker_cmd_label(program: &str, args: &[&str]) -> String {
         args.windows(2).find(|w| w[0] == "--name").map(|w| w[1])
     } else {
         args.iter()
-            .skip(1)
-            .filter(|a| !a.starts_with('-') && !a.contains('{') && !a.contains('='))
-            .next_back()
+            .skip(1).rfind(|a| !a.starts_with('-') && !a.contains('{') && !a.contains('='))
             .copied()
     };
     match target {

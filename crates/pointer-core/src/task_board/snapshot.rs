@@ -499,12 +499,11 @@ fn compact_json(doc: &BoardDocument) -> String {
         if ready_added >= READY_HINT_COUNT {
             break;
         }
-        if item.status == ItemStatus::Pending || item.status == ItemStatus::Ready {
-            if dependencies_satisfied(doc, item) {
+        if (item.status == ItemStatus::Pending || item.status == ItemStatus::Ready)
+            && dependencies_satisfied(doc, item) {
                 board_out.push(item_full(item));
                 ready_added += 1;
             }
-        }
     }
     for item in &doc.global_milestones {
         if matches!(item.status, ItemStatus::Done | ItemStatus::Cancelled) {

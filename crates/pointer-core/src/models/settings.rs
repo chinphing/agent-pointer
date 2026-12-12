@@ -465,9 +465,9 @@ pub const DEFAULT_MODEL_MAX_TOKENS: u32 = 16_384;
 /// Qwen `thinking_budget` when deep thinking is enabled and no explicit budget is set.
 pub const DEFAULT_THINKING_BUDGET: u32 = 2048;
 
-pub(crate) fn active_provider_and_model<'a>(
-    settings: &'a ModelSettings,
-) -> Option<(&'a ProviderConfig, &'a str)> {
+pub(crate) fn active_provider_and_model(
+    settings: &ModelSettings,
+) -> Option<(&ProviderConfig, &str)> {
     let provider = settings
         .providers
         .iter()
@@ -517,7 +517,7 @@ pub fn json_number_max_2dp_f64(v: f64) -> serde_json::Value {
     let frac = abs % 100;
     let s = if frac == 0 {
         format!("{sign}{whole}")
-    } else if frac % 10 == 0 {
+    } else if frac.is_multiple_of(10) {
         format!("{sign}{whole}.{}", frac / 10)
     } else {
         format!("{sign}{whole}.{frac:02}")
@@ -1497,7 +1497,7 @@ pub fn absorb_legacy_extension_config(
         if let Some(s) = o
             .get("reasoning_effort")
             .and_then(|v| v.as_str())
-            .and_then(|s| normalize_reasoning_effort(s))
+            .and_then(normalize_reasoning_effort)
         {
             *reasoning_effort = Some(s);
         }
@@ -2007,7 +2007,7 @@ fn strip_session_placeholder_model_configs(user: &mut UserSettings) {
             .eq_ignore_ascii_case("session-provider")
             || cfg.model.trim().eq_ignore_ascii_case("session-worker")
     }
-    for (_, modes) in user.agent_mode_llm.iter_mut() {
+    for modes in user.agent_mode_llm.values_mut() {
         modes.retain(|_, cfg| !is_session_placeholder(cfg));
     }
     user.media_understanding

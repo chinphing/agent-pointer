@@ -31,7 +31,7 @@ pub fn register(reg: &ToolRegistry, store: Arc<ConversationStore>) {
             SESSION_RECALL_DOC_SOURCE,
             "low",
             false,
-            &family_doc(),
+            family_doc(),
             search_handler,
         )
         .with_schema(json!({
@@ -82,7 +82,7 @@ pub fn register(reg: &ToolRegistry, store: Arc<ConversationStore>) {
             SESSION_RECALL_DOC_SOURCE,
             "low",
             false,
-            &family_doc(),
+            family_doc(),
             read_handler,
         )
         .with_schema(json!({

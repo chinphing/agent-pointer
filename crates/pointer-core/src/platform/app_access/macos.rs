@@ -921,7 +921,7 @@ pub fn window_center_for_app(app: &str) -> Option<(i32, i32)> {
 
 fn window_center_for_app_on_main(app: &str) -> Option<(i32, i32)> {
     running_app_pid(app)
-        .and_then(|pid| macos_window::primary_window_center_top_left_for_pid(pid))
+        .and_then(macos_window::primary_window_center_top_left_for_pid)
         .or_else(|| {
             log::info!("launch_app macOS: falling back to frontmost window center for app={app}");
             macos_window::frontmost_window_center_top_left()

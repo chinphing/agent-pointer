@@ -157,7 +157,7 @@ fn sanitize_wire_messages_for_log(messages: &[serde_json::Value]) -> String {
         }
     }
 
-    let mut cloned: Vec<serde_json::Value> = messages.iter().cloned().collect();
+    let mut cloned: Vec<serde_json::Value> = messages.to_vec();
     for msg in &mut cloned {
         strip_image_base64(msg);
     }

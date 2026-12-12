@@ -8,7 +8,7 @@ pub fn monitor_id_for_frontmost_app() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        return super::macos::monitor_id_for_frontmost_app();
+        super::macos::monitor_id_for_frontmost_app()
     }
     #[cfg(target_os = "linux")]
     {
@@ -29,7 +29,7 @@ pub fn monitor_id_for_launched_app(app: &str) -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        return super::macos::monitor_id_for_launched_app(app);
+        super::macos::monitor_id_for_launched_app(app)
     }
     #[cfg(target_os = "linux")]
     {
@@ -51,7 +51,7 @@ pub fn window_center_for_app(app: &str) -> Option<(i32, i32)> {
     }
     #[cfg(target_os = "macos")]
     {
-        return super::macos::window_center_for_app(app);
+        super::macos::window_center_for_app(app)
     }
     #[cfg(target_os = "linux")]
     {

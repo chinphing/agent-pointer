@@ -112,7 +112,7 @@ fn conversation_from_capture_segments(rel: &str, under_captures: bool) -> Option
     } else {
         segments.as_slice()
     };
-    if segments.len() < 3 || segments.iter().any(|segment| *segment == "..") {
+    if segments.len() < 3 || segments.contains(&"..") {
         return None;
     }
     let date = segments[0].as_bytes();

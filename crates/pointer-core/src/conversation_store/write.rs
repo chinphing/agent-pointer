@@ -1072,7 +1072,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let conv = sample_conv("c1", "T", "hello");
-        store.save_all(&[conv.clone()]).unwrap();
+        store.save_all(std::slice::from_ref(&conv)).unwrap();
         let meta = ConversationMeta {
             id: "c1".into(),
             title: "Renamed".into(),
@@ -1416,7 +1416,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let conv = sample_conv("c1", "T", "hello");
-        store.save_all(&[conv.clone()]).unwrap();
+        store.save_all(std::slice::from_ref(&conv)).unwrap();
         store
             .replace_messages("c1", &[conv.messages[0].clone()])
             .unwrap();
@@ -1429,7 +1429,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let conv = sample_conv("c1", "T", "hello");
-        store.save_all(&[conv.clone()]).unwrap();
+        store.save_all(std::slice::from_ref(&conv)).unwrap();
 
         let m1 = super::super::persist::msg("m1", Role::User, "one", 101);
         let m2 = super::super::persist::msg("m2", Role::Assistant, "two", 102);

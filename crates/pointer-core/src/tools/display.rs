@@ -574,12 +574,7 @@ pub fn default_display_for(raw_name: &str, args: &Value, locale: UiLocale) -> To
                     args.get("offset").and_then(|v| {
                         if let Some(n) = v.as_i64() {
                             Some(tf(locale, "tools.messageN", &[("n", &n.to_string())]))
-                        } else if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
-                        {
-                            Some(tf(locale, "tools.messageN", &[("n", s)]))
-                        } else {
-                            None
-                        }
+                        } else { v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| tf(locale, "tools.messageN", &[("n", s)])) }
                     })
                 })
                 .or_else(|| str_field(args, &["conversation_id", "session_id"]))

@@ -1778,7 +1778,7 @@ pub(super) async fn run_subagent_delegation(
             let explicit_workspace_root = parsed.explicit_workspace_root().map(str::to_string);
             let agent_id = parsed.agent_id;
             match crate::tools::run_subagent::validate_run_subagent_target(
-                &*state.agents(),
+                &state.agents(),
                 allow_agents,
                 ctx.current_agent_id,
                 &agent_id,
@@ -2100,7 +2100,7 @@ pub(super) async fn run_subagent_delegation(
                             stream,
                             state,
                             conversation_id,
-                            cancel: &cancel,
+                            cancel,
                         },
                         provider: &sub_provider,
                         parent_task_board_store_key,
@@ -2793,7 +2793,7 @@ mod trace_tests {
 
     #[test]
     fn prepared_outcome_does_not_mutate_parent_before_commit() {
-        let history = vec![anchor_message()];
+        let history = [anchor_message()];
         let traces: Vec<crate::models::AgentTrace> = Vec::new();
         let stats = ConversationLlmStats {
             llm_rounds: 2,
@@ -3091,7 +3091,7 @@ mod trace_tests {
     async fn same_task_self_forks_are_isolated_until_owned_commit() {
         let (stream, mut events) = crate::models::ChatStreamSender::pair("conversation", "user");
         let state = std::sync::Arc::new(crate::chat_service::AppState::new());
-        let history = vec![anchor_message()];
+        let history = [anchor_message()];
         let traces: Vec<crate::models::AgentTrace> = Vec::new();
         let stats = ConversationLlmStats::default();
 

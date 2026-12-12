@@ -1071,8 +1071,8 @@ pub async fn maybe_compress_history(
         false,
     )
     .await;
-    if changed {
-        if ui.scope == CompressionScope::Main {
+    if changed
+        && ui.scope == CompressionScope::Main {
             clear_last_lead_prompt_tokens(conversation_id);
             if let Some(store) = memory_store {
                 if let Err(e) = store.reload_snapshot_for_conversation(conversation_id) {
@@ -1080,7 +1080,6 @@ pub async fn maybe_compress_history(
                 }
             }
         }
-    }
     changed
 }
 

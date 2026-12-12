@@ -20,5 +20,5 @@ scoped_env_slot! {
     env_key: "POINTER_ACCESS_HOST",
     // 请求级域名本身就是 task-local（`access_host_scope`）：线程槽没被重放时
     // 直接读作用域，不要在阻塞边界丢值。
-    fallback: || crate::access_host_scope::current(),
+    fallback: crate::access_host_scope::current,
 }

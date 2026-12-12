@@ -341,7 +341,7 @@ impl McpClient {
             // stdout 关闭：进程已退出，清理所有 pending 并置死标记（watchdog 据此重启）。
             alive.store(false, Ordering::SeqCst);
             let pending = pending.lock();
-            for (_, tx) in pending.iter() {
+            for tx in pending.values() {
                 let _ = tx.send(json!({"error": {"code": -32000, "message": "MCP server 已退出"}}));
             }
         });
@@ -1603,7 +1603,7 @@ done
         );
 
         // OpenAI tools 载荷：description 应保留 MCP 原始描述（模型识别工具用途的唯一依据）
-        let wire = tools.openai_tools(&[name.clone()]);
+        let wire = tools.openai_tools(std::slice::from_ref(name));
         assert_eq!(wire.len(), 1);
         let desc = wire[0]["function"]["description"].as_str().unwrap_or("");
         assert!(
@@ -1697,7 +1697,7 @@ done
         let last_tools = seen
             .iter()
             .filter(|(_, _, b)| b.contains("\"tools/list\""))
-            .last()
+            .next_back()
             .unwrap();
         assert_eq!(
             last_tools.1.get("mcp-session-id").map(String::as_str),

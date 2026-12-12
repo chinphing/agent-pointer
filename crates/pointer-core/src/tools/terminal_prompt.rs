@@ -480,7 +480,7 @@ mod tests {
     #[test]
     fn strip_ansi_before_password_detect() {
         let raw = "\u{1b}[?2004hroot@host's password: \u{1b}[?2004l";
-        let state = detect_prompt_state(&raw, 5000);
+        let state = detect_prompt_state(raw, 5000);
         assert!(state.needs_input_likely);
         assert_eq!(state.input_class, InputClass::Secret);
     }

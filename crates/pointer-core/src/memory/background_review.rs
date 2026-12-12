@@ -271,8 +271,8 @@ async fn run_background_review(
             .unwrap_or_else(|e| json!({ "success": false, "error": e.to_string() }).to_string());
 
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&result) {
-                if v.get("success").and_then(|b| b.as_bool()) == Some(true) {
-                    if tc.name == MEMORY_TOOL {
+                if v.get("success").and_then(|b| b.as_bool()) == Some(true)
+                    && tc.name == MEMORY_TOOL {
                         let target = v.get("target").and_then(|t| t.as_str()).unwrap_or("memory");
                         let label = if target == "user" {
                             "User profile"
@@ -281,7 +281,6 @@ async fn run_background_review(
                         };
                         memory_actions.push(format!("{label} updated"));
                     }
-                }
             }
 
             messages.push(ChatMessage {

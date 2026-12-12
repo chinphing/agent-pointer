@@ -203,7 +203,7 @@ pub fn looks_like_utf8_text_content(text: &str) -> bool {
             printable += 1;
             continue;
         }
-        if code < 32 || (code >= 0x7f && code <= 0x9f) {
+        if code < 32 || (0x7f..=0x9f).contains(&code) {
             control += 1;
             continue;
         }

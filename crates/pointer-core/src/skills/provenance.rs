@@ -224,9 +224,9 @@ pub fn mark_agent_created(
     skill_id: &str,
     imported_from: Option<&str>,
 ) {
-    let Ok(mut store) = (|| -> Result<UsageStore> { Ok(load_usage(env)) })() else {
-        return;
-    };
+    // `load_usage` 本身不失败（读不到就返回默认值），原来那层 `Ok(..) else return`
+    // 的 else 永远不执行，clippy 的等价化因此推断不出错误类型，直接摊平。
+    let mut store = load_usage(env);
     mark_in_store(&mut store, skill_id, imported_from);
     if let Err(e) = save_usage(env, &store) {
         log::warn!("provenance: save usage failed for {skill_id}: {e:#}");

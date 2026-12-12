@@ -73,7 +73,7 @@ pub fn effective_settings_global_for(uid: Option<&str>) -> ModelSettings {
     let platform = GLOBAL_PLATFORM_CONFIG
         .get()
         .map(|p| p.read().clone())
-        .unwrap_or_else(PlatformSettings::default);
+        .unwrap_or_default();
     finalize_merged_settings(merge_user_platform(&user, &platform))
 }
 

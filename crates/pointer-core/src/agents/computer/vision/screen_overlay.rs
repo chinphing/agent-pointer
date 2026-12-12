@@ -117,7 +117,7 @@ fn composite_pointer_crosshair(img: &mut RgbaImage, cx: i32, cy: i32) {
     let (dash, gap) = (16.0_f64.to_radians(), 8.0_f64.to_radians());
     let period = dash + gap;
     for (color, extra) in [(white, halo_w), (red, 0.0)] {
-        let t = core as f64 + extra;
+        let t = core + extra;
         let mut a = 0.0_f64;
         while a < std::f64::consts::TAU {
             if a % period <= dash {

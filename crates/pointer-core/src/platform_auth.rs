@@ -169,6 +169,12 @@ pub struct PlatformAuthManager {
     login_cancel: RwLock<Option<CancellationToken>>,
 }
 
+impl Default for PlatformAuthManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PlatformAuthManager {
     pub fn new() -> Self {
         Self {
@@ -2071,6 +2077,8 @@ pub fn is_local_operator_session(session_user_id: Option<&str>) -> bool {
     }
 }
 
+pub type SharedPlatformAuth = Arc<PlatformAuthManager>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3102,5 +3110,3 @@ mod tests {
         );
     }
 }
-
-pub type SharedPlatformAuth = Arc<PlatformAuthManager>;

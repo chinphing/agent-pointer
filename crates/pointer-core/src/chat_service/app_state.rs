@@ -1253,8 +1253,8 @@ impl AppState {
             .ok_or_else(|| anyhow::anyhow!("插件 {id} 不存在"))?;
         crate::plugins::activation::activate_plugin(
             &self.tools,
-            &*self.skills(),
-            &*self.agents(),
+            &self.skills(),
+            &self.agents(),
             &self.extensions,
             &self.hooks,
             &record,
@@ -1316,8 +1316,8 @@ impl AppState {
         self.plugins.disable(env.as_ref(), &scope, id)?;
         crate::plugins::activation::deactivate_plugin(
             &self.tools,
-            &*self.skills(),
-            &*self.agents(),
+            &self.skills(),
+            &self.agents(),
             &self.extensions,
             &self.hooks,
             id,
@@ -1345,8 +1345,8 @@ impl AppState {
         // uninstall 已把记录从 registry 删除，apply_plugins 遍历不到 → 显式注销能力
         crate::plugins::activation::deactivate_plugin(
             &self.tools,
-            &*self.skills(),
-            &*self.agents(),
+            &self.skills(),
+            &self.agents(),
             &self.extensions,
             &self.hooks,
             id,
@@ -4965,7 +4965,7 @@ mod user_runtime_settings_tests {
         let without = state.effective_settings_for(None);
         assert_eq!(
             serde_json::to_value(&without).expect("json"),
-            serde_json::to_value(&state.effective_settings()).expect("json")
+            serde_json::to_value(state.effective_settings()).expect("json")
         );
     }
 

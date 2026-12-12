@@ -34,7 +34,7 @@ pub(crate) fn filter_lead_working_history(
     messages
         .into_iter()
         .filter(|message| !crate::models::is_scoped_sub_message(message))
-        .filter(|message| crate::message_context::is_context_included(message))
+        .filter(crate::message_context::is_context_included)
         .collect()
 }
 

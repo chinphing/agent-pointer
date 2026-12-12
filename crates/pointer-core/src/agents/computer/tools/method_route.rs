@@ -152,19 +152,19 @@ fn infer_modified_click_operation(args: &Value) -> Result<String> {
 
 fn resolve_mouse_operation_label(args: &Value) -> Result<String> {
     explicit_operation_label(args)
-        .ok_or_else(|| ())
+        .ok_or(())
         .or_else(|_| infer_mouse_operation(args))
 }
 
 fn resolve_input_operation_label(args: &Value) -> Result<String> {
     explicit_operation_label(args)
-        .ok_or_else(|| ())
+        .ok_or(())
         .or_else(|_| infer_input_operation(args))
 }
 
 fn resolve_modified_click_operation_label(args: &Value) -> Result<String> {
     explicit_operation_label(args)
-        .ok_or_else(|| ())
+        .ok_or(())
         .or_else(|_| infer_modified_click_operation(args))
 }
 

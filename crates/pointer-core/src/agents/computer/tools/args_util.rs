@@ -227,7 +227,7 @@ pub fn parse_wait_seconds(arg: Option<&Value>) -> Result<f64> {
             .map_err(|_| anyhow!("invalid seconds string"))?,
         _ => return Err(anyhow!("seconds must be a number")),
     };
-    if sec < 0.0 || sec > 60.0 {
+    if !(0.0..=60.0).contains(&sec) {
         return Err(anyhow!("Seconds must be between 0 and 60."));
     }
     Ok(sec)

@@ -291,9 +291,7 @@ fn accept_host_media_path(
         Some(session) => session,
         None => {
             // 没有显式会话：用 env 层统一的「未绑定」错误文案（此时必然 Err）。
-            if let Err(error) = crate::env::require_session() {
-                return Err(error);
-            }
+            crate::env::require_session()?;
             anyhow::bail!("媒体路径缺少当前用户的执行环境");
         }
     };

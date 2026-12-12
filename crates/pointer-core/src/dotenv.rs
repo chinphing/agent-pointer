@@ -174,15 +174,12 @@ pub fn sandbox_terminal_env_overlays(
         }
     }
     for path in env_files {
-        match read_env_file(env, path) {
-            Ok(bytes) => {
-                for (k, _) in parse_dotenv_bytes(&bytes) {
-                    if !k.eq_ignore_ascii_case("PATH") {
-                        keep.insert(k);
-                    }
+        if let Ok(bytes) = read_env_file(env, path) {
+            for (k, _) in parse_dotenv_bytes(&bytes) {
+                if !k.eq_ignore_ascii_case("PATH") {
+                    keep.insert(k);
                 }
             }
-            Err(_) => {}
         }
     }
     let mut out: std::collections::BTreeMap<String, String> = full

@@ -28,7 +28,7 @@ pub use window_monitor::{
 pub fn list_apps(options: ListAppsOptions) -> anyhow::Result<Vec<ListedApp>> {
     #[cfg(target_os = "macos")]
     {
-        return macos::list_apps(options);
+        macos::list_apps(options)
     }
     #[cfg(windows)]
     {
@@ -115,7 +115,7 @@ pub fn launch_app(app: &str, options: AppOpenOptions) -> anyhow::Result<AppOpenR
     options.validate().map_err(anyhow::Error::msg)?;
     #[cfg(target_os = "macos")]
     {
-        return macos::launch_app(app, options);
+        macos::launch_app(app, options)
     }
     #[cfg(windows)]
     {

@@ -194,7 +194,7 @@ fn push_discovered(
         return Ok(());
     }
     let raw = io.read_to_string(&manifest).unwrap_or_default();
-    let value: Value = serde_json::from_str(&raw).unwrap_or_else(|_| Value::Null);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     let (name, version, description) = match kind {
         PluginKind::Pointer => read_pointer_meta(&raw),
         _ => (

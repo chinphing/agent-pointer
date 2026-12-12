@@ -537,14 +537,14 @@ impl LaneRegistryInner {
             }
             res = rx => match res {
                 Ok(()) => {
-                    return Ok(LaneSlotGuard {
+                    Ok(LaneSlotGuard {
                         lane: lane.to_string(),
                         run_id: meta.run_id,
                         force_released,
                         registry: Arc::clone(self),
-                    });
+                    })
                 }
-                Err(_) => return Err(QueueError::Closed),
+                Err(_) => Err(QueueError::Closed),
             },
         }
     }
@@ -772,7 +772,7 @@ mod tests {
             .acquire(r1, CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(q.session_has_activity("L"), true);
+        assert!(q.session_has_activity("L"));
 
         let q2 = q.clone();
         let h = tokio::spawn(async move {

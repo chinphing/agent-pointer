@@ -9,6 +9,12 @@ pub struct ConversationTranscriptRegistry {
     active: Mutex<HashMap<String, Arc<Mutex<ConversationTranscriptSession>>>>,
 }
 
+impl Default for ConversationTranscriptRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ConversationTranscriptRegistry {
     pub fn new() -> Self {
         Self {

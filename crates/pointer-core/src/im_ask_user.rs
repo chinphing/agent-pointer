@@ -272,7 +272,7 @@ fn parse_multi_question_reply(args: &AskUserArgs, text: &str) -> Vec<String> {
     let items = args.items();
     let mut answers: Vec<(String, String)> = Vec::new();
     let tokens: Vec<&str> = text
-        .split(|c: char| c == ',' || c == '，' || c == ';' || c == '；' || c == '\n')
+        .split([',', '，', ';', '；', '\n'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
@@ -336,7 +336,7 @@ fn parse_multi_question_reply(args: &AskUserArgs, text: &str) -> Vec<String> {
 fn resolve_option(question: &AskUserQuestion, token: &str) -> String {
     let trimmed = token
         .trim()
-        .trim_end_matches(|c: char| c == '.' || c == ')' || c == '、');
+        .trim_end_matches(['.', ')', '、']);
     if let Ok(n) = trimmed.parse::<usize>() {
         if (1..=question.options.len()).contains(&n) {
             return question.options[n - 1].label.clone();

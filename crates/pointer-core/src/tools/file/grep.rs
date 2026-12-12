@@ -114,7 +114,7 @@ impl Sink for GrepJsonSink<'_> {
         }
         let ln = mat
             .line_number()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "grep: missing line number"))?;
+            .ok_or_else(|| io::Error::other("grep: missing line number"))?;
         let text = self.bytes_to_line(mat.bytes());
         self.stanza.push((ln, text.clone()));
         self.pending_match_line = Some(ln);
@@ -128,7 +128,7 @@ impl Sink for GrepJsonSink<'_> {
         }
         let ln = ctx
             .line_number()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "grep: missing line number"))?;
+            .ok_or_else(|| io::Error::other("grep: missing line number"))?;
         let text = self.bytes_to_line(ctx.bytes());
         self.stanza.push((ln, text));
         Ok(true)

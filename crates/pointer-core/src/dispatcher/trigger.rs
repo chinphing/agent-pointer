@@ -90,8 +90,10 @@ impl TriggerMeta {
 /// from a single `on_run_finished` site (Phase 3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Default)]
 pub enum DeliverTarget {
     /// No external delivery; caller reads events from the bus / runs API.
+    #[default]
     None,
     /// IM channel reply target (channel + account + conversation key).
     Im {
@@ -104,11 +106,6 @@ pub enum DeliverTarget {
     Webhook { url: String },
 }
 
-impl Default for DeliverTarget {
-    fn default() -> Self {
-        DeliverTarget::None
-    }
-}
 
 /// Normalize a hermes-style deliver string. Empty / `"local"` → no IM push.
 pub fn normalize_deliver_spec(deliver: Option<&str>) -> Option<&str> {

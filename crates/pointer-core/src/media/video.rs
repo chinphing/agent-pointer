@@ -30,7 +30,7 @@ pub fn max_raw_bytes_for_native_video_api(mime: &str) -> usize {
 pub fn video_data_url_encoded_len(mime: &str, raw_len: usize) -> usize {
     let mime = mime.trim();
     let mime = if mime.is_empty() { "video/mp4" } else { mime };
-    format!("data:{mime};base64,").len() + (raw_len + 2) / 3 * 4
+    format!("data:{mime};base64,").len() + raw_len.div_ceil(3) * 4
 }
 
 /// Download video bytes from an OSS/public HTTPS URL (ffmpeg fallback path).

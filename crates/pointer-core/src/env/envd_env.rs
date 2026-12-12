@@ -449,10 +449,7 @@ impl Environment for EnvdEnv {
                 Some(secs) => script.push_str(&format!("exec timeout -s KILL {secs} \"$0\" \"$@\"")),
                 None => script.push_str("exec \"$0\" \"$@\""),
             }
-            match stdin_file.as_ref() {
-                Some(p) => script.push_str(&format!(" < {}", sh_quote(Path::new(p)))),
-                None => {}
-            }
+            if let Some(p) = stdin_file.as_ref() { script.push_str(&format!(" < {}", sh_quote(Path::new(p)))) }
             let mut a = vec!["-c".to_string(), script, argv[0].clone()];
             a.extend_from_slice(&argv[1..]);
             ("/bin/sh".to_string(), a)

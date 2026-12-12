@@ -199,7 +199,7 @@ pub fn resolve_ingress_session_id(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| crate::webhook_config::new_delivery_id());
+                .unwrap_or_else(crate::webhook_config::new_delivery_id);
             resolve_per_delivery_ingress_session(conn, src, &delivery, now)
         }
     }

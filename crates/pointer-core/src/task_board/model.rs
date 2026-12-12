@@ -26,7 +26,9 @@ pub enum BoardScope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum MetaStatus {
+    #[default]
     Running,
     Completed,
     Failed,
@@ -121,11 +123,6 @@ impl Default for BoardMeta {
     }
 }
 
-impl Default for MetaStatus {
-    fn default() -> Self {
-        Self::Running
-    }
-}
 
 impl MetaStatus {
     pub fn as_str(self) -> &'static str {
@@ -260,16 +257,10 @@ impl BoardItem {
         let depends_on = v
             .get("depends_on")
             .and_then(|x| {
-                if let Some(arr) = x.as_array() {
-                    Some(
-                        arr.iter()
+                x.as_array().map(|arr| arr.iter()
                             .filter_map(|e| e.as_str().map(str::trim).filter(|s| !s.is_empty()))
                             .map(str::to_string)
-                            .collect(),
-                    )
-                } else {
-                    None
-                }
+                            .collect())
             })
             .unwrap_or_default();
         let retry_count = v.get("retry_count").and_then(|x| x.as_u64()).unwrap_or(0) as u32;

@@ -254,8 +254,8 @@ mod tests {
         entries.sort_by_key(|e| e.file_name());
 
         eprintln!(
-            "{:<40} {:>6} {:>6}  {}",
-            "file", "pdfium", "poppler", "note"
+            "{:<40} {:>6} {:>6}  note",
+            "file", "pdfium", "poppler"
         );
         eprintln!("{}", "-".repeat(70));
 

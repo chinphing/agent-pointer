@@ -180,6 +180,6 @@ pub fn reconcile_tool_messages(messages: &mut Vec<ChatMessage>) -> bool {
 
 pub fn maybe_update_preview(preview: &mut String, msg: &ChatMessage) {
     if preview.is_empty() {
-        *preview = crate::conversation_store::conversation_preview(&[msg.clone()]);
+        *preview = crate::conversation_store::conversation_preview(std::slice::from_ref(msg));
     }
 }

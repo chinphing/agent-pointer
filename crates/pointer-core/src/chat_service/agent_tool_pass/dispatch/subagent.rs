@@ -109,7 +109,7 @@ pub(in crate::chat_service::agent_tool_pass) fn prepare_owned_subagent_invocatio
     let child_spawn_depth =
         crate::tools::run_subagent::validate_spawn_depth(parent_spawn_depth, max_spawn_depth)?;
     let target = crate::tools::run_subagent::validate_run_subagent_target(
-        &*state.agents(),
+        &state.agents(),
         allow_agents,
         &active.def.id,
         &task.agent_id,

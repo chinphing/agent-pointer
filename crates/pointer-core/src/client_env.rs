@@ -52,13 +52,13 @@ pub fn app_version() -> String {
 fn detect_os_version() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        return Command::new("sw_vers")
+        Command::new("sw_vers")
             .arg("-productVersion")
             .output()
             .ok()
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
     }
     #[cfg(target_os = "windows")]
     {

@@ -52,6 +52,12 @@ pub struct JsonToolParser {
     pub(crate) feed_lane_tail: String,
 }
 
+impl Default for JsonToolParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl JsonToolParser {
     pub fn new() -> Self {
         Self {

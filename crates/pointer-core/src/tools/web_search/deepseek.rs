@@ -470,10 +470,10 @@ pub(crate) async fn execute_deepseek_web_search(
     log_web_search_http_request(&url, &body, false);
     let started = Instant::now();
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(DEEPSEEK_SEARCH_TIMEOUT_SECS))
-        .build()
-        .context("failed to build HTTP client for DeepSeek search")?;
+    let client = crate::provider::shared_http_client(Duration::from_secs(
+        DEEPSEEK_SEARCH_TIMEOUT_SECS,
+    ))
+    .context("failed to build HTTP client for DeepSeek search")?;
 
     let send = client
         .post(&url)

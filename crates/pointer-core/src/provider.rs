@@ -39,11 +39,21 @@ pub fn set_llm_user_agent(value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Probe (`test()`) timeout; anything longer gets the main client.
+/// Probe (`test()`) timeout; anything shorter is a health check, not a chat round.
 const LLM_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Non-streaming request budget: connect → response body fully read.
+const LLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+/// Streaming ceiling. `.timeout()` counts the *whole* request, so the old 180s
+/// budget cut long streams mid-body (`operation timed out` while decoding the
+/// SSE). A stream gets a much longer ceiling; stalls are caught by the read
+/// timeout instead of by the total.
+const LLM_STREAM_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long a TCP connect may take before we give up. Without this a half-open connect
-/// sat on the request's 180s budget.
+/// sat on the request's budget.
 const LLM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle gap between body reads. reqwest resets it after every successful read,
+/// so it detects a stalled stream without capping total duration.
+const LLM_READ_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Shared clients, one per timeout class.
 ///
@@ -56,30 +66,52 @@ const LLM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `RwLock` (not `OnceLock`) because a connect failure clears the cache: the system proxy
 /// is resolved at build time, so after the user switches a proxy node / turns the proxy
 /// off, the next attempt must re-read it instead of reusing dead config.
-static LLM_CLIENT_MAIN: RwLock<Option<reqwest::Client>> = RwLock::new(None);
-static LLM_CLIENT_PROBE: RwLock<Option<reqwest::Client>> = RwLock::new(None);
+static LLM_CLIENTS: RwLock<Vec<(u64, reqwest::Client)>> = RwLock::new(Vec::new());
+/// Non-LLM endpoints (web search, media generation) share their own pool: they must not
+/// carry the LLM User-Agent, and a 600s image/video POST may sit silent for a long time,
+/// so they get no read timeout — their total budget already bounds them.
+static AUX_CLIENTS: RwLock<Vec<(u64, reqwest::Client)>> = RwLock::new(Vec::new());
+
+fn cached_client(
+    cell: &RwLock<Vec<(u64, reqwest::Client)>>,
+    total: Duration,
+) -> Option<reqwest::Client> {
+    let key = total.as_secs();
+    cell.read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(secs, _)| *secs == key)
+        .map(|(_, client)| client.clone())
+}
+
+fn store_client(
+    cell: &RwLock<Vec<(u64, reqwest::Client)>>,
+    total: Duration,
+    client: reqwest::Client,
+) -> reqwest::Client {
+    let key = total.as_secs();
+    let mut guard = cell.write().unwrap_or_else(|e| e.into_inner());
+    // A concurrent request may have won the race; keep the one already pooled.
+    if let Some((_, existing)) = guard.iter().find(|(secs, _)| *secs == key) {
+        return existing.clone();
+    }
+    guard.push((key, client.clone()));
+    client
+}
 
 fn llm_http_client(timeout: Duration) -> Result<reqwest::Client> {
-    let cell = if timeout <= LLM_PROBE_TIMEOUT {
-        &LLM_CLIENT_PROBE
-    } else {
-        &LLM_CLIENT_MAIN
-    };
-    if let Some(client) = cell.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        return Ok(client.clone());
+    if let Some(client) = cached_client(&LLM_CLIENTS, timeout) {
+        return Ok(client);
     }
     let client = build_llm_http_client(timeout)?;
-    Ok(cell
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert(client)
-        .clone())
+    Ok(store_client(&LLM_CLIENTS, timeout, client))
 }
 
 fn build_llm_http_client(timeout: Duration) -> Result<reqwest::Client> {
     let builder = reqwest::Client::builder()
         .timeout(timeout)
         .connect_timeout(LLM_CONNECT_TIMEOUT)
+        .read_timeout(LLM_READ_TIMEOUT)
         .tcp_keepalive(Duration::from_secs(60));
     let builder = if let Some(user_agent) = LLM_USER_AGENT.get() {
         builder.user_agent(user_agent)
@@ -89,15 +121,33 @@ fn build_llm_http_client(timeout: Duration) -> Result<reqwest::Client> {
     Ok(builder.build()?)
 }
 
+/// Shared client for non-LLM endpoints (web search, media generation).
+///
+/// Same pooling rationale as the LLM clients — one cached handle per total timeout —
+/// but no LLM User-Agent and no read timeout (see `AUX_CLIENTS`).
+pub(crate) fn shared_http_client(total: Duration) -> Result<reqwest::Client> {
+    if let Some(client) = cached_client(&AUX_CLIENTS, total) {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(total)
+        .connect_timeout(LLM_CONNECT_TIMEOUT)
+        .tcp_keepalive(Duration::from_secs(60))
+        .build()?;
+    Ok(store_client(&AUX_CLIENTS, total, client))
+}
+
 /// Drop the cached clients so the next request rebuilds them (re-reads the system proxy).
 ///
 /// Called when a request fails *before* any response arrived: that is the moment the
-/// cached proxy/route may have become stale, and the retry is about to run anyway.
+/// cached proxy/route may have become stale, and the retry is about to run anyway. The
+/// aux pool resolves the same system proxy at build time, so it is dropped too.
 fn reset_llm_http_clients() {
-    for cell in [&LLM_CLIENT_MAIN, &LLM_CLIENT_PROBE] {
-        if let Ok(mut slot) = cell.write() {
-            *slot = None;
-        }
+    if let Ok(mut clients) = LLM_CLIENTS.write() {
+        clients.clear();
+    }
+    if let Ok(mut clients) = AUX_CLIENTS.write() {
+        clients.clear();
     }
 }
 
@@ -640,7 +690,7 @@ impl OpenAIProvider {
             "stream": false,
             "max_tokens": 4
         });
-        let client = llm_http_client(Duration::from_secs(20))?;
+        let client = llm_http_client(LLM_PROBE_TIMEOUT)?;
         let resp = client
             .post(&url)
             .bearer_auth(&self.api_key)
@@ -878,7 +928,7 @@ impl OpenAIProvider {
             &url,
             &wire_body,
         );
-        let client = llm_http_client(Duration::from_secs(180))?;
+        let client = llm_http_client(LLM_REQUEST_TIMEOUT)?;
         // Keep the JSON body on the heap across the await (debug async state).
         let wire_body = Box::new(wire_body);
         let resp = tokio::select! {
@@ -949,7 +999,7 @@ impl OpenAIProvider {
         };
         let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
         let wire_body = chat_request_wire_json(&req, &self.settings);
-        let client = llm_http_client(Duration::from_secs(180))?;
+        let client = llm_http_client(LLM_REQUEST_TIMEOUT)?;
         let resp = tokio::select! {
             _ = cancel.cancelled() => return Err(anyhow!("cancelled")),
             r = client
@@ -1109,7 +1159,7 @@ impl OpenAIProvider {
         };
         let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
         let wire_body = chat_request_wire_json(&req, &self.settings);
-        let client = llm_http_client(Duration::from_secs(180))?;
+        let client = llm_http_client(LLM_REQUEST_TIMEOUT)?;
         let resp = tokio::select! {
             _ = cancel.cancelled() => return Err(anyhow!("cancelled")),
             r = client
@@ -1196,7 +1246,7 @@ impl OpenAIProvider {
             &url,
             &wire_body,
         );
-        let client = llm_http_client(Duration::from_secs(180))?;
+        let client = llm_http_client(LLM_STREAM_TIMEOUT)?;
         let resp = tokio::select! {
             _ = cancel.cancelled() => return Err(anyhow!("cancelled")),
             r = client
@@ -1347,7 +1397,7 @@ impl OpenAIProvider {
             &url,
             &wire_body,
         );
-        let client = llm_http_client(Duration::from_secs(180))?;
+        let client = llm_http_client(LLM_STREAM_TIMEOUT)?;
         let build_ms = t_start.elapsed().as_millis();
         let t_send = Instant::now();
         let resp = tokio::select! {
@@ -1654,7 +1704,7 @@ impl OpenAIProvider {
             system_prompt_block_count,
             ..
         } = wire;
-        let client = llm_http_client(Duration::from_secs(180))?;
+        let client = llm_http_client(LLM_STREAM_TIMEOUT)?;
 
         // Temporary diagnostic: dump the exact streaming request body so an eval
         // run can be diffed against a hand-built probe. Env-gated, no-op otherwise.
@@ -2241,40 +2291,82 @@ mod chat_wire_sampling_tests {
 mod llm_client_tests {
     use super::*;
 
-    /// Address of the cached handle — `OnceLock`-like stability lets us tell "reused" from
+    /// Both cases reset the global caches; serialize them or one wipes the other's slot.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Address of the cached handle — stable across clones lets us tell "reused" from
     /// "rebuilt" without reaching into reqwest internals.
-    fn cached_addr(timeout: Duration) -> Option<usize> {
-        let cell = if timeout <= LLM_PROBE_TIMEOUT {
-            &LLM_CLIENT_PROBE
-        } else {
-            &LLM_CLIENT_MAIN
-        };
-        let slot = cell.read().unwrap_or_else(|e| e.into_inner());
-        slot.as_ref()
-            .map(|client| client as *const reqwest::Client as usize)
+    fn cached_addr(
+        cell: &RwLock<Vec<(u64, reqwest::Client)>>,
+        total: Duration,
+    ) -> Option<usize> {
+        let guard = cell.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .find(|(secs, _)| *secs == total.as_secs())
+            .map(|(_, client)| client as *const reqwest::Client as usize)
     }
 
     #[test]
     fn llm_client_is_reused_and_reset_on_demand() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_llm_http_clients();
-        llm_http_client(Duration::from_secs(180)).expect("主链路 client 应能构建");
-        let main = cached_addr(Duration::from_secs(180)).expect("首次调用应缓存主链路 client");
+        llm_http_client(LLM_REQUEST_TIMEOUT).expect("请求档 client 应能构建");
+        let once = cached_addr(&LLM_CLIENTS, LLM_REQUEST_TIMEOUT)
+            .expect("首次调用应缓存请求档 client");
 
-        llm_http_client(Duration::from_secs(180)).expect("第二次调用");
+        llm_http_client(LLM_REQUEST_TIMEOUT).expect("第二次调用");
         assert_eq!(
-            cached_addr(Duration::from_secs(180)),
-            Some(main),
+            cached_addr(&LLM_CLIENTS, LLM_REQUEST_TIMEOUT),
+            Some(once),
             "第二次调用不应重建 client（连接池要被复用）"
         );
 
-        // 探针档（20s）与主链路档各自缓存，互不覆盖。
-        llm_http_client(Duration::from_secs(20)).expect("探针 client 应能构建");
-        assert!(cached_addr(Duration::from_secs(20)).is_some());
-        assert_eq!(cached_addr(Duration::from_secs(180)), Some(main));
+        // 三档各自缓存，互不覆盖：探针 / 非流式请求 / 流式。
+        llm_http_client(LLM_PROBE_TIMEOUT).expect("探针 client 应能构建");
+        llm_http_client(LLM_STREAM_TIMEOUT).expect("流式 client 应能构建");
+        assert!(cached_addr(&LLM_CLIENTS, LLM_PROBE_TIMEOUT).is_some());
+        assert!(cached_addr(&LLM_CLIENTS, LLM_STREAM_TIMEOUT).is_some());
+        assert_ne!(
+            cached_addr(&LLM_CLIENTS, LLM_STREAM_TIMEOUT),
+            Some(once),
+            "流式档不能复用非流式档的 client（超时不同）"
+        );
+        assert_eq!(cached_addr(&LLM_CLIENTS, LLM_REQUEST_TIMEOUT), Some(once));
 
         // 连接阶段失败会清空缓存，下次重新读取系统代理。
         reset_llm_http_clients();
-        assert_eq!(cached_addr(Duration::from_secs(180)), None);
-        assert_eq!(cached_addr(Duration::from_secs(20)), None);
+        assert_eq!(cached_addr(&LLM_CLIENTS, LLM_REQUEST_TIMEOUT), None);
+        assert_eq!(cached_addr(&LLM_CLIENTS, LLM_PROBE_TIMEOUT), None);
+        assert_eq!(cached_addr(&LLM_CLIENTS, LLM_STREAM_TIMEOUT), None);
+    }
+
+    #[test]
+    fn shared_http_client_pools_per_timeout_and_is_cleared_with_llm_clients() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_llm_http_clients();
+        let web = Duration::from_secs(600);
+        shared_http_client(web).expect("搜索档 client 应能构建");
+        let pooled = cached_addr(&AUX_CLIENTS, web).expect("首次调用应缓存");
+
+        shared_http_client(web).expect("第二次调用");
+        assert_eq!(
+            cached_addr(&AUX_CLIENTS, web),
+            Some(pooled),
+            "同一超时档应复用同一个连接池"
+        );
+
+        // 不同超时档各自缓存。
+        shared_http_client(Duration::from_secs(180)).expect("图片档 client 应能构建");
+        assert!(cached_addr(&AUX_CLIENTS, Duration::from_secs(180)).is_some());
+        assert_eq!(cached_addr(&AUX_CLIENTS, web), Some(pooled));
+
+        // 与 LLM 档完全隔离：不共用 User-Agent / 超时配置。
+        assert_eq!(cached_addr(&LLM_CLIENTS, web), None);
+
+        // 代理失效时和 LLM 档一起被清空（aux 也在构建期解析系统代理）。
+        reset_llm_http_clients();
+        assert_eq!(cached_addr(&AUX_CLIENTS, web), None);
+        assert_eq!(cached_addr(&AUX_CLIENTS, Duration::from_secs(180)), None);
     }
 }

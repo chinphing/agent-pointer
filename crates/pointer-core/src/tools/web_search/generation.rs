@@ -83,10 +83,10 @@ pub async fn execute_generation_web_search(
     log_web_search_http_request(&config.generation_url, &body, true);
     let started = Instant::now();
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(DEFAULT_WEB_SEARCH_TIMEOUT_SECS))
-        .build()
-        .context("failed to build HTTP client for web search")?;
+    let client = crate::provider::shared_http_client(Duration::from_secs(
+        DEFAULT_WEB_SEARCH_TIMEOUT_SECS,
+    ))
+    .context("failed to build HTTP client for web search")?;
 
     let send = client
         .post(&config.generation_url)

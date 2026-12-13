@@ -249,9 +249,7 @@ pub async fn generate_image_dashscope(
     req: &ImageGenerateRequest,
     cancel: CancellationToken,
 ) -> Result<GenerationArtifact> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(IMAGE_TIMEOUT_SECS))
-        .build()
+    let client = crate::provider::shared_http_client(Duration::from_secs(IMAGE_TIMEOUT_SECS))
         .context("build HTTP client")?;
     let mut content = vec![json!({"text": req.prompt})];
     if let Some(raw) = req.image_url.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -336,9 +334,7 @@ pub async fn generate_video_dashscope(
     req: &VideoGenerateRequest,
     cancel: CancellationToken,
 ) -> Result<GenerationArtifact> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(VIDEO_TIMEOUT_SECS))
-        .build()
+    let client = crate::provider::shared_http_client(Duration::from_secs(VIDEO_TIMEOUT_SECS))
         .context("build HTTP client")?;
     let mut req = req.clone();
     if let Some(raw) = req.image_url.as_deref().filter(|s| !s.trim().is_empty()) {

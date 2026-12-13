@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUpdated, ref } from 'vue'
+import { computed, onMounted, onUpdated, ref } from 'vue'
 import { bump, renderPerfEnabled } from '../../../../lib/renderPerf'
 
 // Dev-only render perf counters — one boolean check, no-op unless the HUD is on.
@@ -12,6 +12,8 @@ onUpdated(() => {
   bump('render:SubAgentContentBlock')
 })
 import { parseMarkdown } from '../../../../lib/markdownConfig'
+import { isCompressionSummaryContent } from '../../../../lib/compressionMessage'
+import CompressionSummaryBubble from '../CompressionSummaryBubble.vue'
 import { useThrottledMarkdown } from '../../../../composables/useThrottledMarkdown'
 import { useMarkdownCodeCopy } from '../../../../composables/useMarkdownCodeCopy'
 import { useMarkdownCharts } from '../../../../composables/useMarkdownCharts'
@@ -38,8 +40,24 @@ const props = defineProps<{
 
 const root = ref<HTMLElement | null>(null)
 
+/**
+ * A round whose text *is* an auto-compression summary renders the same collapsed chip as
+ * the lead thread — never the raw `[Conversation summary …]` header plus its
+ * `[REFERENCE ONLY]` preamble. Skipping the markdown parse also keeps summary-sized
+ * bodies off the per-chunk path.
+ */
+const isCompression = computed(() => isCompressionSummaryContent(props.content))
+
+const matchClass = computed(() =>
+  props.isActiveSearchMatch
+    ? 'rounded-lg ring-2 ring-accent/60 bg-accent/10'
+    : props.isSearchMatch
+      ? 'rounded-lg bg-accent/5'
+      : ''
+)
+
 const html = useThrottledMarkdown(
-  () => props.content,
+  () => (isCompression.value ? '' : props.content),
   () => props.streaming === true,
   src =>
     parseMarkdown(src, {
@@ -65,15 +83,19 @@ useMarkdownExternalLinks(root, () => html.value)
 
 <template>
   <div
-    v-if="html"
+    v-if="isCompression"
+    class="min-w-0 w-full max-w-full"
+    :data-sub-agent-content-id="messageId"
+    :class="matchClass"
+  >
+    <CompressionSummaryBubble :content="content" />
+  </div>
+  <div
+    v-else-if="html"
     ref="root"
     class="sub-agent-content md-body md-body-flow px-3 min-w-0 w-full max-w-full break-words overflow-x-hidden"
     :data-sub-agent-content-id="messageId"
-    :class="isActiveSearchMatch
-      ? 'rounded-lg ring-2 ring-accent/60 bg-accent/10'
-      : isSearchMatch
-        ? 'rounded-lg bg-accent/5'
-        : ''"
+    :class="matchClass"
     v-html="html"
   />
 </template>

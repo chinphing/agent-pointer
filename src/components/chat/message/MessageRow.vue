@@ -21,7 +21,7 @@ defineProps<{
 </script>
 
 <template>
-  <CompressionSummaryBubble v-if="isCompressionSummaryMessage(message)" :message="message" />
+  <CompressionSummaryBubble v-if="isCompressionSummaryMessage(message)" :content="message.content" />
   <TaskBoardTrimBubble v-else-if="isTaskBoardTrimMessage(message)" :message="message" />
   <UserMessageBubble v-else-if="message.role === 'user'" :message="message" />
   <AssistantMessage

@@ -3,6 +3,7 @@ import { applyUiLocale } from './uiLocale'
 import {
   buildCompressionNoticeContent,
   buildCompressionProgressLabel,
+  isCompressionSummaryContent,
   isInRunCompressionSummaryMessage,
   isParentThreadCompressionProgress,
   isPrefixCompressionSummaryMessage
@@ -16,6 +17,13 @@ beforeEach(() => {
 })
 
 describe('compression summary roles', () => {
+  it('matches the summary prefix on bare text (sub-agent rounds carry no message)', () => {
+    expect(isCompressionSummaryContent('[Conversation summary (auto-compression)]\nbody')).toBe(true)
+    expect(isCompressionSummaryContent('  [Conversation summary (auto-compression)\nbody')).toBe(true)
+    expect(isCompressionSummaryContent('## Progress\nbody')).toBe(false)
+    expect(isCompressionSummaryContent('')).toBe(false)
+  })
+
   it('treats user summaries as prefix and assistant summaries as in-run', () => {
     const prefix = {
       id: 'p',

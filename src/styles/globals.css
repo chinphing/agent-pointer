@@ -1081,6 +1081,33 @@
   background: transparent;
   color: inherit;
 }
+/* ```diff：每行一块，整行底色才铺得满。`code` 撑到最宽那一行（横向滚动交给 pre），
+   并把 `white-space` 交回 `normal`——行与行之间那个换行符是留给复制用的，
+   在这里必须塌掉，否则每两行之间会多出一条空行。 */
+.md-body .code-block code.diff-code {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+  white-space: normal;
+}
+.md-body .code-block .diff-line {
+  display: block;
+  min-height: 1.5rem;
+  white-space: pre;
+}
+.md-body .code-block .diff-add {
+  background: hsl(var(--success) / 0.14);
+}
+.md-body .code-block .diff-del {
+  background: hsl(var(--danger) / 0.13);
+}
+.md-body .code-block .diff-hunk {
+  background: hsl(var(--accent) / 0.1);
+  color: hsl(var(--accent));
+}
+.md-body .code-block .diff-meta {
+  color: hsl(var(--muted));
+}
 /* Lightweight syntax tokens — chat fences + workspace source preview share these. */
 .token-comment {
   @apply text-neutral-500 italic;

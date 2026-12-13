@@ -310,8 +310,11 @@ pub(super) async fn run_provider_stream_round(
             ctx.tool_budget.sync_out(ctx.consumed_single);
             state.computer_state.mark_cancelled(&conversation_id);
             // UI Error is emitted once from run_chat with this message_id.
+            // `{e:#}` keeps the source chain (`client error (Connect): …`) — a bare
+            // `to_string()` left both the user message and the `run_chat failed` log
+            // with nothing but `error sending request for url (…)`.
             return Err(super::emit::chat_run_err(
-                e.to_string(),
+                format!("{e:#}"),
                 Some(assistant_id.clone()),
             ));
         }

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -39,14 +39,66 @@ pub fn set_llm_user_agent(value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Probe (`test()`) timeout; anything longer gets the main client.
+const LLM_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a TCP connect may take before we give up. Without this a half-open connect
+/// sat on the request's 180s budget.
+const LLM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Shared clients, one per timeout class.
+///
+/// `reqwest::Client` *is* the connection pool: `Client { inner: Arc<ClientRef> }`, and a
+/// clone shares that pool, so one cached handle gives us keep-alive + reuse for free and
+/// concurrent requests just check a connection out — no lock contention, nothing to write
+/// ourselves. Building a client per request (the old shape) forced a fresh TCP + TLS
+/// handshake every round, which is exactly the hop that gets reset on cross-border links.
+///
+/// `RwLock` (not `OnceLock`) because a connect failure clears the cache: the system proxy
+/// is resolved at build time, so after the user switches a proxy node / turns the proxy
+/// off, the next attempt must re-read it instead of reusing dead config.
+static LLM_CLIENT_MAIN: RwLock<Option<reqwest::Client>> = RwLock::new(None);
+static LLM_CLIENT_PROBE: RwLock<Option<reqwest::Client>> = RwLock::new(None);
+
 fn llm_http_client(timeout: Duration) -> Result<reqwest::Client> {
-    let builder = reqwest::Client::builder().timeout(timeout);
+    let cell = if timeout <= LLM_PROBE_TIMEOUT {
+        &LLM_CLIENT_PROBE
+    } else {
+        &LLM_CLIENT_MAIN
+    };
+    if let Some(client) = cell.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return Ok(client.clone());
+    }
+    let client = build_llm_http_client(timeout)?;
+    Ok(cell
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert(client)
+        .clone())
+}
+
+fn build_llm_http_client(timeout: Duration) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(LLM_CONNECT_TIMEOUT)
+        .tcp_keepalive(Duration::from_secs(60));
     let builder = if let Some(user_agent) = LLM_USER_AGENT.get() {
         builder.user_agent(user_agent)
     } else {
         builder
     };
     Ok(builder.build()?)
+}
+
+/// Drop the cached clients so the next request rebuilds them (re-reads the system proxy).
+///
+/// Called when a request fails *before* any response arrived: that is the moment the
+/// cached proxy/route may have become stale, and the retry is about to run anyway.
+fn reset_llm_http_clients() {
+    for cell in [&LLM_CLIENT_MAIN, &LLM_CLIENT_PROBE] {
+        if let Ok(mut slot) = cell.write() {
+            *slot = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1634,7 +1686,15 @@ impl OpenAIProvider {
                 .post(&url)
                 .bearer_auth(&self.api_key)
                 .json(&wire_body)
-                .send() => r?,
+                .send() => match r {
+                Ok(resp) => resp,
+                Err(err) => {
+                    // 连接阶段就失败：缓存的 client 里可能留着已经作废的代理配置/连接池，
+                    // 丢掉它，让重试重新读取系统代理再建连。
+                    reset_llm_http_clients();
+                    return Err(err.into());
+                }
+            },
         };
         let http_until_headers_ms = t_http.elapsed().as_millis();
         log::info!(
@@ -2174,5 +2234,47 @@ mod chat_wire_sampling_tests {
         assert_eq!(top, "0.95");
         assert!(!temp.contains("999"));
         assert!(!top.contains("999"));
+    }
+}
+
+#[cfg(test)]
+mod llm_client_tests {
+    use super::*;
+
+    /// Address of the cached handle — `OnceLock`-like stability lets us tell "reused" from
+    /// "rebuilt" without reaching into reqwest internals.
+    fn cached_addr(timeout: Duration) -> Option<usize> {
+        let cell = if timeout <= LLM_PROBE_TIMEOUT {
+            &LLM_CLIENT_PROBE
+        } else {
+            &LLM_CLIENT_MAIN
+        };
+        let slot = cell.read().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref()
+            .map(|client| client as *const reqwest::Client as usize)
+    }
+
+    #[test]
+    fn llm_client_is_reused_and_reset_on_demand() {
+        reset_llm_http_clients();
+        llm_http_client(Duration::from_secs(180)).expect("主链路 client 应能构建");
+        let main = cached_addr(Duration::from_secs(180)).expect("首次调用应缓存主链路 client");
+
+        llm_http_client(Duration::from_secs(180)).expect("第二次调用");
+        assert_eq!(
+            cached_addr(Duration::from_secs(180)),
+            Some(main),
+            "第二次调用不应重建 client（连接池要被复用）"
+        );
+
+        // 探针档（20s）与主链路档各自缓存，互不覆盖。
+        llm_http_client(Duration::from_secs(20)).expect("探针 client 应能构建");
+        assert!(cached_addr(Duration::from_secs(20)).is_some());
+        assert_eq!(cached_addr(Duration::from_secs(180)), Some(main));
+
+        // 连接阶段失败会清空缓存，下次重新读取系统代理。
+        reset_llm_http_clients();
+        assert_eq!(cached_addr(Duration::from_secs(180)), None);
+        assert_eq!(cached_addr(Duration::from_secs(20)), None);
     }
 }

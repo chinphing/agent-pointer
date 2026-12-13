@@ -132,6 +132,35 @@ describe('buildTurnSpawnTree · I1 ownership is data', () => {
     expect(tree.unbound.map(node => node.trace?.id)).toEqual(['inst_second'])
   })
 
+  it('同一 spawn 的合成残片（裸 task:agent）不再进未关联组', () => {
+    const lead = leadMessage({
+      id: 'a1',
+      toolCalls: [spawnRow('call-sub')],
+      agentTrace: [
+        trace({
+          id: 'inst_uuid',
+          agentInstanceId: 'inst_uuid',
+          taskId: 'sub_task_1',
+          agentId: 'coder',
+          parentToolCallId: 'call-sub',
+          status: 'running'
+        }),
+        // 流事件拿不到 scoped 行时，用裸 traceId 建出来的第二份档案
+        trace({ id: 'sub_task_1:coder', status: 'running' })
+      ]
+    })
+    const tree = buildTurnSpawnTree({ messages: [lead] })
+    expect(tree.unbound).toHaveLength(0)
+
+    const plan = buildTurnSpawnPlan({
+      messages: [lead],
+      drawnRowIdsByMessage: new Map([['a1', ['call-sub']]])
+    })
+    const frames = framesForMessage(plan, lead)
+    expect(frames.unbound).toHaveLength(0)
+    expect(frames.byRow.get('call-sub')?.map(t => t.id)).toEqual(['inst_uuid'])
+  })
+
   it('reports spawn rows that have no trace yet', () => {
     const tree = buildTurnSpawnTree({
       messages: [leadMessage({ id: 'a1', toolCalls: [spawnRow('r1')] })]

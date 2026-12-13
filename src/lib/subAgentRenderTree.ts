@@ -2,6 +2,7 @@ import type { AgentTrace, ChatMessage, ToolCall } from '../types/chat'
 import { toolCallBaseName } from './messageTooling'
 import { isScopedSubMessage } from './subAgentMessages'
 import { subTracesForMessage } from './subAgentSession'
+import { resolveTraceAgentId, resolveTraceTaskId } from './subAgentStats'
 import { buildSubAgentTraceTree } from './subAgentTraceTree'
 
 /**
@@ -95,6 +96,56 @@ export interface TurnSpawnTree {
 
 function trimId(value: string | undefined | null): string {
   return (value ?? '').trim()
+}
+
+/**
+ * 「同一个 spawn」的身份键：task + agent。
+ *
+ * 一个 spawn 在内存里可能有两条档案 —— 一条带实例 id / 宿主行（`sub_message_start`、
+ * `agent_step` 建的），一条是流事件拿不到 scoped 行时用裸 `task:agent` 建出来的残片。
+ * 两者 id 不同，只能靠 task + agent 认成同一份；任一缺失就返回空串（不参与去重）。
+ */
+function spawnIdentityKey(trace: AgentTrace | null | undefined): string {
+  if (!trace) return ''
+  const task = resolveTraceTaskId(trace)
+  const agent = resolveTraceAgentId(trace)
+  return task && agent ? `${task}|${agent}` : ''
+}
+
+/** 合成残片的形状：没有宿主行、也没有实例 id（不是另一段独立运行）。 */
+function isSpawnFragment(trace: AgentTrace | null | undefined): boolean {
+  if (!trace) return false
+  return !trimId(trace.parentToolCallId) && !trimId(trace.agentInstanceId)
+}
+
+function duplicateFragmentOf(
+  trace: AgentTrace | null | undefined,
+  placedKeys: ReadonlySet<string>
+): boolean {
+  if (!isSpawnFragment(trace)) return false
+  const key = spawnIdentityKey(trace)
+  return !!key && placedKeys.has(key)
+}
+
+function placedSpawnKeysOf(nodes: readonly SpawnNode[]): Set<string> {
+  const keys = new Set<string>()
+  for (const node of nodes) {
+    if (node.unbound) continue
+    const key = spawnIdentityKey(node.trace)
+    if (key) keys.add(key)
+  }
+  return keys
+}
+
+/**
+ * 这条档案是不是「同一个 spawn 的第二份合成残片」——已经有一处挂好了，就别再报未关联。
+ * 渲染树（`tree.unbound`）和按消息取帧（`framesForMessage`）用同一判据。
+ */
+export function isDuplicateSpawnFragment(
+  tree: TurnSpawnTree,
+  trace: AgentTrace | null | undefined
+): boolean {
+  return duplicateFragmentOf(trace, placedSpawnKeysOf(tree.nodes))
 }
 
 function isSpawnRow(tc: ToolCall): boolean {
@@ -234,9 +285,16 @@ export function buildTurnSpawnTree(input: {
   const placedTraceIds = new Set(
     nodes.filter(node => !node.unbound).map(node => trimId(node.trace?.id))
   )
-  const unbound = nodes.filter(
-    node => node.unbound && !placedTraceIds.has(trimId(node.trace?.id))
-  )
+  // 残片的 id 形状是裸 `task:agent`（建它的时候拿不到实例 id），与已挂好的那份
+  // id 不同 ⇒ 上面的 id 去重拦不住。按「同一个 spawn」认：task + agent 相同即同一份。
+  const placedSpawnKeys = placedSpawnKeysOf(nodes)
+  const unbound = nodes.filter(node => {
+    if (!node.unbound) return false
+    const trace = node.trace
+    if (!trace) return true
+    if (placedTraceIds.has(trimId(trace.id))) return false
+    return !duplicateFragmentOf(trace, placedSpawnKeys)
+  })
   const pendingRows = rowOrder
     .map(rowId => rows.get(rowId)!)
     .filter(ref => !claimedRowIds.has(ref.rowId))
@@ -381,7 +439,10 @@ export function framesForMessage(plan: TurnSpawnPlan, message: ChatMessage): Mes
     const rowId = trimId(trace.parentToolCallId)
     const node = rowId ? plan.tree.nodeForRow(rowId) : null
     if (!node) {
-      // 没有宿主行：job 行 / 行不存在 / 重复认领 → 显式未关联组
+      // 没有宿主行：job 行 / 行不存在 / 重复认领 → 显式未关联组。
+      // 例外：同一个 spawn 的另一份合成残片（见 `isDuplicateSpawnFragment`）——
+      // 已经有一处挂好了，再报一次就变成同屏两份 + 橙色横幅。
+      if (isDuplicateSpawnFragment(plan.tree, trace)) continue
       unbound.push(trace)
       continue
     }

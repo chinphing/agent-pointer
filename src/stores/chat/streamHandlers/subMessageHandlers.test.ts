@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { handleSubMessageStart } from './subMessageHandlers'
+import { ensureSubTrace } from '../../../lib/subAgentSession'
 import {
   createMockStreamHandlerContext,
   sampleAssistantMessage,
@@ -48,6 +49,17 @@ describe('handleSubMessageStart · host row linkage', () => {
     handleSubMessageStart(ctx, event({ parentToolCallId: 'call-sub' }))
 
     expect(lead.agentTrace?.[0]?.parentToolCallId).toBe('call-sub')
+  })
+
+  it('同一 spawn 的无 patch 建帧复用已存在那条，不再多出裸 trace', () => {
+    const { lead, ctx } = setup()
+
+    handleSubMessageStart(ctx, event({ parentToolCallId: 'call-sub' }))
+    // 之后某个流事件拿不到 scoped 行，只会带着 traceId 回来 —— 不许再建一条。
+    ensureSubTrace(lead, 'task:coder')
+
+    expect(lead.agentTrace).toHaveLength(1)
+    expect(lead.agentTrace?.[0]?.agentId).toBe('coder')
   })
 
   it('keeps an existing link when the event omits the parent', () => {

@@ -741,7 +741,12 @@ async function submit() {
     if (!props.toolCall) {
       throw new Error('ask_user: 缺少工具调用上下文')
     }
-    await submitAskUser(props.toolCall.id, entries, files)
+    // The waiter lives in the conversation that issued the card — never create a
+    // new one here: a missing id means the user switched away, and the fallback
+    // below posts the answer as a message instead.
+    const conversationId = chat.currentId?.trim() || chat.current?.id?.trim()
+    if (!conversationId) throw new Error(t('chat.cannotCreateConversation'))
+    await submitAskUser(conversationId, props.toolCall.id, entries, files)
     submitted.value = true
     emit('submitted', entries)
   } catch (cause) {

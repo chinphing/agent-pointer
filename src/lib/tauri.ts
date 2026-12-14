@@ -283,19 +283,20 @@ export async function abortTerminalCommand(
 }
 
 export async function approveToolCall(
-  _conversationId: string,
+  conversationId: string,
   toolCallId: string,
   approved: boolean
 ): Promise<void> {
-  await invoke('approve_tool_call', { toolCallId, approved })
+  await invoke('approve_tool_call', { conversationId, toolCallId, approved })
 }
 
 export async function submitAskUser(
+  conversationId: string,
   toolCallId: string,
   selected: string[],
   files: import('./askUser').AskUserFile[] = []
 ): Promise<void> {
-  await invoke('submit_ask_user', { toolCallId, selected, files })
+  await invoke('submit_ask_user', { conversationId, toolCallId, selected, files })
 }
 
 export async function submitTerminalInput(requestId: string, text: string): Promise<void> {

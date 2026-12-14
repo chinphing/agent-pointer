@@ -121,7 +121,12 @@ pub(super) async fn dispatch_ask_user(
     }
 
     let (tx, rx) = oneshot::channel();
-    state.ask_user_pending.lock().insert(tc.id.clone(), tx);
+    crate::chat_service::app_state::insert_scoped_waiter(
+        &mut state.ask_user_pending.lock(),
+        conversation_id,
+        &tc.id,
+        tx,
+    );
 
     if is_im {
         state
@@ -171,12 +176,20 @@ pub(super) async fn dispatch_ask_user(
     let submission = match tokio::time::timeout(limit, wait).await {
         Ok(Ok(submission)) => submission,
         Ok(Err(e)) => {
-            state.ask_user_pending.lock().remove(&tc.id);
+            crate::chat_service::app_state::take_scoped_waiter(
+                &mut state.ask_user_pending.lock(),
+                conversation_id,
+                &tc.id,
+            );
             state.im_ask_user.clear_for_desktop(conversation_id);
             return Err(e);
         }
         Err(_) => {
-            state.ask_user_pending.lock().remove(&tc.id);
+            crate::chat_service::app_state::take_scoped_waiter(
+                &mut state.ask_user_pending.lock(),
+                conversation_id,
+                &tc.id,
+            );
             state.im_ask_user.clear_for_desktop(conversation_id);
             log::warn!(
                 "ask_user: timed out after {}s conversation_id={conversation_id}",
@@ -591,12 +604,19 @@ mod tests {
     /// Answer while the ask is blocked, then hand the two halves to `join!`.
     async fn answer(
         state: &AppState,
+        conversation_id: &str,
         tool_call_id: &str,
         submission: crate::tools::ask_user::AskUserSubmission,
     ) {
         for _ in 0..500 {
-            if state.ask_user_pending.lock().contains_key(tool_call_id) {
-                state.submit_ask_user(tool_call_id, submission);
+            let registered = state
+                .ask_user_pending
+                .lock()
+                .get(&crate::chat_service::app_state::wait_scope(conversation_id))
+                .map(|bucket| bucket.contains_key(tool_call_id))
+                .unwrap_or(false);
+            if registered {
+                state.submit_ask_user(conversation_id, tool_call_id, submission);
                 return;
             }
             tokio::task::yield_now().await;
@@ -627,6 +647,7 @@ mod tests {
         );
         let reply = answer(
             &state,
+            "conv-ask-files",
             "call-files",
             crate::tools::ask_user::AskUserSubmission {
                 selected: vec!["Q1=upload".into()],
@@ -704,6 +725,7 @@ mod tests {
         );
         let reply = answer(
             &state,
+            "conv-ask-multi",
             "call-multi-files",
             crate::tools::ask_user::AskUserSubmission {
                 selected: vec!["Q1=inv".into(), "Q1=trip".into()],
@@ -743,6 +765,7 @@ mod tests {
         );
         let reply = answer(
             &state,
+            "conv-ask-only-files",
             "call-only-files",
             crate::tools::ask_user::AskUserSubmission {
                 selected: Vec::new(),
@@ -788,6 +811,7 @@ mod tests {
         );
         let reply = answer(
             &state,
+            "conv-ask-summary",
             "call-summary",
             crate::tools::ask_user::AskUserSubmission {
                 selected: vec!["Q1=upload".into()],
@@ -842,6 +866,7 @@ mod tests {
         );
         let reply = answer(
             &state,
+            "conv-ask-legacy",
             "call-legacy",
             crate::tools::ask_user::AskUserSubmission {
                 selected: vec!["Q1=upload".into()],

@@ -12,14 +12,16 @@ import { parseAskUserArgs, parseAskUserAnswers } from '../../lib/askUser'
 import AskUserQuestions from './AskUserQuestions.vue'
 
 const hoisted = vi.hoisted(() => ({
-  submit: vi.fn(async (_id: string, _entries: string[], _files?: unknown[]) => {}),
+  submit: vi.fn(
+    async (_conversationId: string, _id: string, _entries: string[], _files?: unknown[]) => {}
+  ),
   sendUserMessage: vi.fn(async (_text: string) => {}),
   attachSeq: 0
 }))
 
 vi.mock('../../lib/api', () => ({
-  submitAskUser: (id: string, entries: string[], files?: unknown[]) =>
-    hoisted.submit(id, entries, files),
+  submitAskUser: (conversationId: string, id: string, entries: string[], files?: unknown[]) =>
+    hoisted.submit(conversationId, id, entries, files),
   // 每次上传给一个不同的路径，多个文件才不会共用同一个 key。
   saveChatAttachment: async () => `data:attachments/conv-1/att-${++hoisted.attachSeq}.pdf`
 }))
@@ -194,7 +196,10 @@ describe('ask_user multi-question card', () => {
     await flush()
 
     expect(hoisted.submit).toHaveBeenCalledTimes(1)
-    expect(hoisted.submit.mock.calls[0]?.[1]).toEqual(['M1=科研启动', 'M2=100'])
+    // 提交必须带上卡片所属会话：后端按「会话作用域 → 工具调用 id」存 waiter，
+    // 少这个参数就找不到自己那条，别的会话取消时也护不住。
+    expect(hoisted.submit.mock.calls[0]?.[0]).toBe('conv-1')
+    expect(hoisted.submit.mock.calls[0]?.[2]).toEqual(['M1=科研启动', 'M2=100'])
   })
 
   it('prefills from an option index and from a boolean', async () => {
@@ -242,7 +247,7 @@ describe('ask_user multi-question card', () => {
 
       yes.click()
       await flush()
-      expect(hoisted.submit.mock.calls[0]?.[1]).toEqual(['M1=是'])
+      expect(hoisted.submit.mock.calls[0]?.[2]).toEqual(['M1=是'])
     } finally {
       i18n.global.locale.value = 'zh-CN'
     }
@@ -271,7 +276,7 @@ describe('ask_user multi-question card', () => {
     buttonByText(host, '申请').click()
     await flush()
     expect(hoisted.submit).toHaveBeenCalledTimes(1)
-    expect(hoisted.submit.mock.calls[0]?.[1]).toEqual(['M1=申请'])
+    expect(hoisted.submit.mock.calls[0]?.[2]).toEqual(['M1=申请'])
   })
 
   it('keeps detail collapsed until the toggle is used', async () => {
@@ -442,7 +447,7 @@ describe('ask_user multi-question card', () => {
       await flush()
 
       expect(hoisted.submit).toHaveBeenCalledTimes(1)
-      expect(hoisted.submit.mock.calls[0]?.[1]).toEqual(['G=先跑单元测试'])
+      expect(hoisted.submit.mock.calls[0]?.[2]).toEqual(['G=先跑单元测试'])
     } finally {
       stub.restore()
     }
@@ -479,7 +484,7 @@ describe('ask_user multi-question card', () => {
 
       buttonByText(host, '提交').click()
       await flush()
-      expect(hoisted.submit.mock.calls[0]?.[1]).toEqual(['G=改成明天'])
+      expect(hoisted.submit.mock.calls[0]?.[2]).toEqual(['G=改成明天'])
     } finally {
       stub.restore()
     }
@@ -511,7 +516,7 @@ describe('ask_user multi-question card', () => {
 
       buttonByText(host, '就这么办，我退出重开').click()
       await flush()
-      expect(hoisted.submit.mock.calls[0]?.[1]).toEqual(['G=就这么办，我退出重开'])
+      expect(hoisted.submit.mock.calls[0]?.[2]).toEqual(['G=就这么办，我退出重开'])
     } finally {
       stub.restore()
     }
@@ -1042,7 +1047,7 @@ describe('ask_user attachments', () => {
     await flush()
 
     expect(hoisted.submit).toHaveBeenCalledTimes(1)
-    const [, entries, files] = hoisted.submit.mock.calls[0]!
+    const [, , entries, files] = hoisted.submit.mock.calls[0]!
     expect(entries).toEqual(['Q1=upload'])
     expect(files).toEqual([
       {
@@ -1150,7 +1155,7 @@ describe('ask_user attachments', () => {
     buttonByText(host, '提交').click()
     await flush()
 
-    const [, entries, files] = hoisted.submit.mock.calls[0]!
+    const [, , entries, files] = hoisted.submit.mock.calls[0]!
     expect(entries).toEqual(['Q1=ack', 'Q2=upload'])
     expect((files as { name: string }[]).map(file => file.name)).toEqual(['会议通知.pdf'])
   })
@@ -1193,7 +1198,7 @@ describe('ask_user attachments', () => {
     buttonByText(host, '提交').click()
     await flush()
 
-    const [, entries, files] = hoisted.submit.mock.calls[0]!
+    const [, , entries, files] = hoisted.submit.mock.calls[0]!
     expect(entries).toEqual(['Q1=upload'])
     expect((files as { name: string }[]).map(file => file.name)).toEqual(['发票-0513.pdf'])
   })
@@ -1348,7 +1353,7 @@ describe('ask_user attachments', () => {
     submit.click()
     await flush()
 
-    const [, entries, files] = hoisted.submit.mock.calls[0]!
+    const [, , entries, files] = hoisted.submit.mock.calls[0]!
     expect(entries).toEqual(['Q1=upload'])
     expect(files).toHaveLength(1)
   })

@@ -5377,7 +5377,9 @@ struct AbortTerminalPayload {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ApprovalPayload {
+    conversation_id: String,
     approved: bool,
 }
 
@@ -5387,10 +5389,11 @@ async fn approve_tool_call(
     Json(payload): Json<ApprovalPayload>,
 ) -> Result<StatusCode, ApiError> {
     require_platform_access(&state)?;
-    if state
-        .core
-        .approve_tool_call(&tool_call_id, payload.approved)
-    {
+    if state.core.approve_tool_call(
+        &payload.conversation_id,
+        &tool_call_id,
+        payload.approved,
+    ) {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError(anyhow::anyhow!("未找到待审批的工具调用")))
@@ -5398,7 +5401,9 @@ async fn approve_tool_call(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AskUserPayload {
+    conversation_id: String,
     selected: Vec<String>,
     #[serde(default)]
     files: Vec<pointer_core::tools::ask_user::AskUserFile>,
@@ -5414,7 +5419,10 @@ async fn submit_ask_user(
         selected: payload.selected,
         files: payload.files,
     };
-    if state.core.submit_ask_user(&tool_call_id, submission) {
+    if state
+        .core
+        .submit_ask_user(&payload.conversation_id, &tool_call_id, submission)
+    {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError(anyhow::anyhow!("未找到待选择的 ask_user 请求")))

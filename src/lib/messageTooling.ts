@@ -19,13 +19,17 @@ export function isPendingApprovalToolCall(tc: ToolCall): boolean {
   return tc.status === 'pending_approval'
 }
 
+/** Any `ask_user` call, whatever its status (pending / answered / timed out). */
+export function isAskUserToolCall(tc: ToolCall): boolean {
+  return toolCallBaseName(tc.name) === 'ask_user'
+}
+
 /**
  * Pending `ask_user` — surfaced by the top-of-chat banner (design doc §4), never
  * by keeping a frame / collapsed row alive.
  */
 export function isPendingAskUserToolCall(tc: ToolCall): boolean {
-  const base = toolCallBaseName(tc.name)
-  return base === 'ask_user'
+  return isAskUserToolCall(tc)
     && (tc.status === 'pending' || tc.status === 'running')
 }
 

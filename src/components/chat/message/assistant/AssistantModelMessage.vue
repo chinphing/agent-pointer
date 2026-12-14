@@ -44,6 +44,7 @@ const props = defineProps<{
   toolOnly?: boolean
   trailingToolGroups?: { id: string; toolCalls: ToolCall[]; message: ChatMessage }[]
   contentOnly?: boolean
+  tailAsk?: boolean
   /**
    * 回合级归属计划（P1）。有它时：子帧由**数据归属**决定（谁画宿主行，谁画子帧），
    * 与本消息的 `agentTrace` 数组无关；没有它时保持旧的「消息局部配对」行为。
@@ -244,6 +245,7 @@ const showSubAgentFrames = computed(() => {
       :tool-only="toolOnly"
       :trailing-tool-groups="trailingToolGroups"
       :content-only="contentOnly"
+      :tail-ask="tailAsk"
     >
       <template v-if="showSubAgentFrames" #after-tool="{ toolCall }">
         <SubAgentFrameHost

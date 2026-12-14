@@ -402,7 +402,7 @@ impl PlatformAuthManager {
                 model_catalog: parsed.model_catalog,
                 platform_providers: parsed.platform_providers,
                 tier_defaults: parsed.tier_defaults,
-                model_catalog_hash: None,
+                model_catalog_hash: parsed.model_catalog_hash,
                 media_oss,
             });
         }
@@ -945,7 +945,7 @@ impl PlatformAuthManager {
             model_catalog: parsed.model_catalog,
             platform_providers: parsed.platform_providers,
             tier_defaults: parsed.tier_defaults,
-            model_catalog_hash: None,
+            model_catalog_hash: parsed.model_catalog_hash,
             media_oss: Self::sanitize_media_oss(parsed.media_oss),
         };
         Ok((session, creds))
@@ -1203,12 +1203,11 @@ impl PlatformAuthManager {
         if crate::deployment_mode::is_standalone() || !self.session_view().logged_in {
             return Ok(None);
         }
-        if let Some((mut cached, age)) = self.cached_balance_if_usable() {
-            // Cache-hit turns deliberately skip the model-catalog probe: the chat
-            // owner only compares this hash with the locally cached one, and a
-            // stale hash here would re-fetch llm-credentials on every turn.
-            // Catalog updates therefore ride on live checks (<= BALANCE_CACHE_TTL).
-            cached.model_catalog_hash = None;
+        if let Some((cached, age)) = self.cached_balance_if_usable() {
+            // 缓存里的快照带着最近一次响应（含 token-usage 回传）里的目录哈希；
+            // 保留它，聊天侧每轮都能比对哈希并在平台目录变化时重拉凭证。
+            // 本地缓存文件存的就是服务端哈希（apply_login_credentials 写入），
+            // 所以哈希没变时不会重复触发重拉。
             log::info!(
                 "platform_auth: balance gate served from memory cache age_ms={}",
                 age.as_millis()
@@ -1261,7 +1260,10 @@ impl PlatformAuthManager {
         if creds.platform_providers.is_empty() {
             return Ok(None);
         }
-        creds.model_catalog_hash = Some(server_hash.to_owned());
+        // 优先用凭证响应自带的哈希（比余额快照更新）；旧服务端不带时回退到余额里的。
+        if creds.model_catalog_hash.is_none() {
+            creds.model_catalog_hash = Some(server_hash.to_owned());
+        }
         Ok(Some(creds))
     }
 
@@ -1425,6 +1427,8 @@ struct AppTokenResponse {
     platform_providers: Vec<PlatformProviderTemplate>,
     #[serde(default, rename = "tierDefaults", alias = "tier_defaults")]
     tier_defaults: serde_json::Value,
+    #[serde(default, rename = "modelCatalogHash", alias = "model_catalog_hash")]
+    model_catalog_hash: Option<String>,
     #[serde(default, rename = "mediaOss", alias = "media_oss")]
     media_oss: Option<PlatformMediaOssCredentials>,
 }
@@ -1474,6 +1478,8 @@ struct PartnerLlmCredentialResponse {
     platform_providers: Vec<PlatformProviderTemplate>,
     #[serde(default, rename = "tierDefaults", alias = "tier_defaults")]
     tier_defaults: serde_json::Value,
+    #[serde(default, rename = "modelCatalogHash", alias = "model_catalog_hash")]
+    model_catalog_hash: Option<String>,
     #[serde(default)]
     error_code: Option<String>,
     #[serde(default, rename = "included_tokens")]
@@ -2521,9 +2527,10 @@ mod tests {
             .expect("cached gate allows the turn");
         let payload = out.expect("cached payload");
         assert_eq!(payload.balance_yuan, "9.000");
-        assert!(
-            payload.model_catalog_hash.is_none(),
-            "cache hits skip the catalog probe to avoid re-fetching credentials"
+        assert_eq!(
+            payload.model_catalog_hash.as_deref(),
+            Some("catalog-hash-1"),
+            "缓存命中也保留快照里的目录哈希，聊天侧才能发现平台目录变化"
         );
     }
 
@@ -2546,6 +2553,139 @@ mod tests {
             .expect("balance snapshot");
         assert_eq!(snapshot.balance_yuan, "3.500");
         assert!(!snapshot.token_quota_exhausted);
+
+        let with_hash: PartnerTokenUsageReportResponse = serde_json::from_str(
+            r#"{"id":"00000000-0000-0000-0000-000000000003","received":true,"balance_yuan":"3.500","model_catalog_hash":"hash-9"}"#,
+        )
+        .expect("report body with hash parses");
+        let snapshot = PlatformAuthManager::balance_snapshot_from_report_body(with_hash)
+            .expect("balance snapshot");
+        assert_eq!(snapshot.model_catalog_hash.as_deref(), Some("hash-9"));
+    }
+
+    /// 凭证响应必须保留服务端下发的 `modelCatalogHash`：以前这里硬编码 `None`，
+    /// 缓存文件就退回本地 64 位哈希，服务端 16 位哈希永远比不上 → 哈希刷新永远失效。
+    #[test]
+    fn llm_credentials_response_keeps_model_catalog_hash() {
+        let parsed: PartnerLlmCredentialResponse = serde_json::from_str(
+            r#"{"ok":true,"modelCatalog":{"qwen":["m1"]},"modelCatalogHash":"creds-hash"}"#,
+        )
+        .expect("parse");
+        let creds = PlatformAuthManager::credentials_from_partner_response(parsed)
+            .expect("credentials");
+        assert_eq!(creds.model_catalog_hash.as_deref(), Some("creds-hash"));
+
+        // 旧服务端不带 hash：保持 None（兼容旧响应）
+        let legacy: PartnerLlmCredentialResponse =
+            serde_json::from_str(r#"{"ok":true,"modelCatalog":{"qwen":["m1"]}}"#).expect("parse");
+        let creds = PlatformAuthManager::credentials_from_partner_response(legacy)
+            .expect("credentials");
+        assert_eq!(creds.model_catalog_hash, None);
+    }
+
+    /// 哈希一路不丢：token 响应 → 凭证响应 → 刷新时以凭证响应自带的哈希为准 →
+    /// 落盘后同一哈希不再重复拉凭证。
+    #[tokio::test]
+    async fn model_catalog_hash_survives_token_credentials_and_refresh() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::storage::clear_test_app_data_dir();
+            }
+        }
+        let _dir = crate::storage::test_app_data_dir_lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        crate::storage::set_test_app_data_dir(tmp.path().to_path_buf());
+        let _cleanup = Cleanup;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/app/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "a",
+                "refresh_token": "r",
+                "expires_in": 3600,
+                "agent_id": "",
+                "user": { "id": "u" },
+                "modelCatalogHash": "tok-hash"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/auth/partner/llm-credentials"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "platformProviders": [{
+                    "id": "qwen",
+                    "name": "qwen",
+                    "baseUrl": "https://example.invalid/v1",
+                    "models": [{ "name": "m1" }]
+                }],
+                "modelCatalog": { "qwen": ["m1"] },
+                "modelCatalogHash": "creds-hash"
+            })))
+            .mount(&server)
+            .await;
+
+        let auth = PlatformAuthManager::new();
+        auth.set_request_base_for_test(server.uri());
+        auth.set_partner_session(session_fixture());
+
+        let (_session, creds) = auth
+            .post_token(serde_json::json!({ "grant_type": "refresh_token" }))
+            .await
+            .expect("token exchange");
+        assert_eq!(
+            creds.model_catalog_hash.as_deref(),
+            Some("tok-hash"),
+            "token 响应里的哈希不能丢"
+        );
+
+        let creds = auth
+            .fetch_llm_credentials()
+            .await
+            .expect("fetch")
+            .expect("credentials");
+        assert_eq!(
+            creds.model_catalog_hash.as_deref(),
+            Some("creds-hash"),
+            "llm-credentials 响应里的哈希不能丢"
+        );
+
+        let refreshed = auth
+            .refresh_llm_credentials_if_model_catalog_changed(Some("balance-hash"))
+            .await
+            .expect("refresh")
+            .expect("credentials");
+        assert_eq!(
+            refreshed.model_catalog_hash.as_deref(),
+            Some("creds-hash"),
+            "凭证响应自带的哈希比余额快照的新，不能被余额哈希覆盖"
+        );
+
+        crate::storage::save_platform_model_catalog_cache_full(
+            &refreshed.model_catalog,
+            &refreshed.platform_providers,
+            &refreshed.tier_defaults,
+            refreshed.model_catalog_hash.as_deref(),
+        )
+        .expect("save cache");
+        assert_eq!(
+            crate::storage::platform_model_catalog_cache_hash()
+                .expect("hash")
+                .as_deref(),
+            Some("creds-hash")
+        );
+        assert!(
+            auth.refresh_llm_credentials_if_model_catalog_changed(Some("creds-hash"))
+                .await
+                .expect("check")
+                .is_none(),
+            "哈希一致时不应重复拉凭证"
+        );
     }
 
     #[test]

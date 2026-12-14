@@ -5447,6 +5447,7 @@ name = "pointer-app"
 version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
+ "block2 0.6.2",
  "core-foundation 0.10.1",
  "env_logger",
  "log",

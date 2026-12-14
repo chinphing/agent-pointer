@@ -2,6 +2,7 @@ mod channel_commands;
 mod channel_monitor;
 mod cloud_commands;
 mod commands;
+mod escape_guard;
 mod platform_auth_gate;
 #[cfg(target_os = "macos")]
 mod macos_computer_permissions;
@@ -690,6 +691,7 @@ pub fn run() {
             macos_permission_commands::begin_macos_permission_drag_flow,
             #[cfg(target_os = "macos")]
             macos_permission_commands::dismiss_macos_permission_drag_guide,
+            escape_guard::set_escape_guard,
             window_chrome_commands::set_computer_compact_chrome,
             window_chrome_commands::begin_computer_compact_window,
             window_chrome_commands::restore_computer_compact_window,

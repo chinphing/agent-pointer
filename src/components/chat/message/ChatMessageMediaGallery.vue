@@ -130,68 +130,84 @@ function compactRowWidthClass(att: RenderableAttachment): string {
         <!-- 紧凑行（下载胶囊 / 音频 / 文件胶囊）：内容 + 右侧行内动作，文件类固定 280×38。 -->
         <div
           v-else
-          class="attachment-compact-row flex items-center gap-2 min-h-[38px]"
+          class="attachment-compact-row flex items-center min-h-[38px]"
           :class="compactRowWidthClass(att)"
         >
-          <button
-            v-if="showsWebDownloadOnly(att)"
-            type="button"
-            class="inline-flex flex-1 min-w-0 items-center gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs text-foreground cursor-pointer transition-colors hover:bg-muted/50"
-            :title="t('chat.downloadFile', { name: att.fileName })"
-            @click="onDownloadAttachment(att)"
-          >
-            <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
-            <span class="truncate">{{ att.fileName }}</span>
-            <Download class="h-3.5 w-3.5 shrink-0 text-muted" />
-            <span class="shrink-0 text-muted">{{ t('chat.s_f26ef9') }}</span>
-          </button>
           <div
-            v-else-if="att.kind === 'audio'"
-            class="flex flex-1 flex-col gap-1 max-w-sm"
-            :class="align === 'end' ? 'items-end' : 'items-start'"
+            v-if="att.kind === 'audio'"
+            class="flex flex-1 min-w-0 items-center gap-2"
           >
-            <ChatAudioPlayer
-              :variant="align === 'end' ? 'user' : 'default'"
-              :src="mediaSrc(att)"
-            />
-            <ChatAudioTranscript
-              v-if="att.derivedText?.trim()"
-              :text="att.derivedText.trim()"
-              :align="align === 'end' ? 'end' : 'start'"
+            <div
+              class="flex flex-1 flex-col gap-1 max-w-sm"
+              :class="align === 'end' ? 'items-end' : 'items-start'"
+            >
+              <ChatAudioPlayer
+                :variant="align === 'end' ? 'user' : 'default'"
+                :src="mediaSrc(att)"
+              />
+              <ChatAudioTranscript
+                v-if="att.derivedText?.trim()"
+                :text="att.derivedText.trim()"
+                :align="align === 'end' ? 'end' : 'start'"
+              />
+            </div>
+            <ChatAttachmentActions
+              :att="att"
+              :actions="actionsFor(att)"
+              variant="inline"
             />
           </div>
-          <!-- 文件已经不在了（原位引用被清理）：不再摆一个点了只会失败的按钮。 -->
-          <div
-            v-else-if="isMissing(att)"
-            class="inline-flex flex-1 min-w-0 items-center gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs text-muted"
-            :title="att.fileName"
-          >
-            <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
-            <span class="truncate">{{ att.fileName }}</span>
-            <span class="shrink-0">{{ t('chat.attachmentMissing') }}</span>
-          </div>
-          <button
-            v-else-if="isOpenableFileAttachment(att.kind)"
-            type="button"
-            class="inline-flex flex-1 min-w-0 items-center gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs text-foreground cursor-pointer transition-colors hover:bg-muted/50"
-            :title="t('chat.openFile', { name: att.fileName })"
-            @click="onOpenAttachment(att)"
-          >
-            <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
-            <span class="truncate">{{ att.fileName }}</span>
-          </button>
+          <!-- 文件胶囊：⋯ 嵌在胶囊内部，不单独占一列。 -->
           <div
             v-else
-            class="inline-flex flex-1 min-w-0 items-center gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2 text-xs text-foreground"
+            class="attachment-compact-file flex flex-1 min-w-0 items-center rounded-xl border border-border bg-muted/30 pr-1"
+            :class="showsWebDownloadOnly(att) || isOpenableFileAttachment(att.kind) ? 'transition-colors hover:bg-muted/50' : ''"
           >
-            <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
-            <span class="truncate" :title="att.fileName">{{ att.fileName }}</span>
+            <button
+              v-if="showsWebDownloadOnly(att)"
+              type="button"
+              class="inline-flex min-w-0 flex-1 items-center gap-2 py-2 pl-3 pr-1 text-xs text-foreground cursor-pointer"
+              :title="t('chat.downloadFile', { name: att.fileName })"
+              @click="onDownloadAttachment(att)"
+            >
+              <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
+              <span class="truncate">{{ att.fileName }}</span>
+              <Download class="h-3.5 w-3.5 shrink-0 text-muted" />
+              <span class="shrink-0 text-muted">{{ t('chat.s_f26ef9') }}</span>
+            </button>
+            <!-- 文件已经不在了（原位引用被清理）：不再摆一个点了只会失败的按钮。 -->
+            <div
+              v-else-if="isMissing(att)"
+              class="inline-flex min-w-0 flex-1 items-center gap-2 py-2 pl-3 pr-1 text-xs text-muted"
+              :title="att.fileName"
+            >
+              <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
+              <span class="truncate">{{ att.fileName }}</span>
+              <span class="shrink-0">{{ t('chat.attachmentMissing') }}</span>
+            </div>
+            <button
+              v-else-if="isOpenableFileAttachment(att.kind)"
+              type="button"
+              class="inline-flex min-w-0 flex-1 items-center gap-2 py-2 pl-3 pr-1 text-xs text-foreground cursor-pointer"
+              :title="t('chat.openFile', { name: att.fileName })"
+              @click="onOpenAttachment(att)"
+            >
+              <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
+              <span class="truncate">{{ att.fileName }}</span>
+            </button>
+            <div
+              v-else
+              class="inline-flex min-w-0 flex-1 items-center gap-2 py-2 pl-3 pr-1 text-xs text-foreground"
+            >
+              <AttachmentFileIcon :file-name="att.fileName" :mime-type="att.mimeType" />
+              <span class="truncate" :title="att.fileName">{{ att.fileName }}</span>
+            </div>
+            <ChatAttachmentActions
+              :att="att"
+              :actions="actionsFor(att)"
+              variant="inline"
+            />
           </div>
-          <ChatAttachmentActions
-            :att="att"
-            :actions="actionsFor(att)"
-            variant="inline"
-          />
         </div>
       </div>
     </template>

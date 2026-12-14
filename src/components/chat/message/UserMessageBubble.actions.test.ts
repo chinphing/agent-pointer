@@ -202,7 +202,7 @@ describe('UserMessageBubble attachment actions', () => {
     expect(trigger).not.toBeNull()
     trigger!.click()
     await flush()
-    expect(actionLabels(host.querySelector('.attachment-actions-sheet'))).toEqual([
+    expect(actionLabels(document.querySelector('.attachment-actions-sheet'))).toEqual([
       '打开',
       '复制文件路径',
       '显示文件位置'
@@ -218,7 +218,7 @@ describe('UserMessageBubble attachment actions', () => {
     touchTrigger(host)!.click()
     await flush()
 
-    const sheet = host.querySelector('.attachment-actions-sheet')
+    const sheet = document.querySelector('.attachment-actions-sheet')
     expect(sheet).not.toBeNull()
     expect(actionLabels(sheet)).toEqual(['打开', '复制文件路径', '显示文件位置'])
   })
@@ -239,7 +239,7 @@ describe('UserMessageBubble attachment actions', () => {
 
     touchTrigger(host)!.click()
     await flush()
-    expect(actionLabels(host.querySelector('.attachment-actions-sheet'))).toEqual(['打开'])
+    expect(actionLabels(document.querySelector('.attachment-actions-sheet'))).toEqual(['打开'])
   })
 
   it('uses the web download action instead of open on the web runtime', async () => {
@@ -251,7 +251,7 @@ describe('UserMessageBubble attachment actions', () => {
 
     touchTrigger(host)!.click()
     await flush()
-    expect(actionLabels(host.querySelector('.attachment-actions-sheet'))).toEqual([
+    expect(actionLabels(document.querySelector('.attachment-actions-sheet'))).toEqual([
       '下载',
       '复制文件路径'
     ])
@@ -267,7 +267,7 @@ describe('UserMessageBubble attachment actions', () => {
     const runAction = async (index: number) => {
       touchTrigger(host)!.click()
       await flush()
-      const sheet = host.querySelector('.attachment-actions-sheet')!
+      const sheet = document.querySelector('.attachment-actions-sheet')!
       ;(sheet.querySelectorAll('button')[index] as HTMLElement).click()
       await flush()
     }
@@ -294,9 +294,9 @@ describe('UserMessageBubble attachment actions', () => {
     touchTrigger(userHost)!.click()
     touchTrigger(galleryHost)!.click()
     await flush()
-    expect(actionLabels(userHost.querySelector('.attachment-actions-sheet'))).toEqual(
-      actionLabels(galleryHost.querySelector('.attachment-actions-sheet'))
-    )
+    const sheets = [...document.querySelectorAll('.attachment-actions-sheet')]
+    expect(sheets).toHaveLength(2)
+    expect(actionLabels(sheets[1]!)).toEqual(actionLabels(sheets[0]!))
   })
 
   it('keeps the video overlay and moves compact-row actions inline', async () => {
@@ -324,11 +324,13 @@ describe('UserMessageBubble attachment actions', () => {
     const fileRoot = row.querySelector('.attachment-actions-root') as HTMLElement
     expect(fileRoot.dataset.variant).toBe('inline')
     expect(fileRoot.className).not.toContain('absolute')
+    // ⋯ 嵌在文件胶囊内部，不再作为胶囊外的一列。
+    expect(row.querySelector('.attachment-compact-file .attachment-actions-root')).toBe(fileRoot)
     // 动作内容不随变体改变：还是同一组，只是收进了 ⋯ 菜单。
     expect(hoverHost(row)).toBeNull()
     touchTrigger(row)!.click()
     await flush()
-    expect(actionLabels(row.querySelector('.attachment-actions-sheet'))).toEqual([
+    expect(actionLabels(document.querySelector('.attachment-actions-sheet'))).toEqual([
       '打开',
       '复制文件路径',
       '显示文件位置'
@@ -346,6 +348,7 @@ describe('UserMessageBubble attachment actions', () => {
     // 播放器 220–280 自己撑开，固定 280 会把播放器挤掉。
     expect(rowTokens).toContain('min-w-[280px]')
     expect(rowTokens).not.toContain('w-[280px]')
+    expect(row.querySelector('.attachment-compact-file')).toBeNull()
   })
 })
 

@@ -5,6 +5,7 @@ const { t } = useI18n()
 
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { trackFullscreenExit } from '../../../lib/fullscreenTrack'
+import { holdEscape } from '../../../lib/escapeGuard'
 
 const props = defineProps<{
   src: string
@@ -21,15 +22,17 @@ const dragStartY = ref(0)
 const dragOriginX = ref(0)
 const dragOriginY = ref(0)
 let unlistenFullscreen: (() => void) | undefined
+let releaseEscape: (() => void) | undefined
 
 function openPreview() {
   open.value = true
   scale.value = 1
   translateX.value = 0
   translateY.value = 0
-  // On desktop, Esc while the OS-level window is fullscreen is consumed by the
-  // system to exit fullscreen (no DOM keydown) — close when the window leaves
-  // fullscreen so the user's Esc intent still dismisses the preview.
+  // Native Esc is swallowed while the guard is held, so closing the preview
+  // never leaves OS-level fullscreen.
+  releaseEscape = holdEscape(closePreview)
+  // Fallback when the window leaves fullscreen by other means.
   void trackFullscreenExit(closePreview).then(fn => {
     unlistenFullscreen = fn
   })
@@ -37,6 +40,8 @@ function openPreview() {
 
 function closePreview() {
   open.value = false
+  releaseEscape?.()
+  releaseEscape = undefined
   unlistenFullscreen?.()
   unlistenFullscreen = undefined
 }

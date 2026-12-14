@@ -1,4 +1,5 @@
 import { trackFullscreenExit } from './fullscreenTrack'
+import { holdEscape } from './escapeGuard'
 
 /**
  * Full-screen zoom overlay for rendered diagrams (Mermaid / SVG fence / Chart.js).
@@ -35,6 +36,7 @@ function parseViewBox(
 let activeClose: (() => void) | null = null
 let cloneSeq = 0
 let unlistenFullscreen: (() => void) | undefined
+let releaseEscape: (() => void) | undefined
 
 /** Close the open zoom overlay, if any. */
 export function closeDiagramZoom(): void {
@@ -259,6 +261,8 @@ export function openDiagramZoom(source: Element): () => void {
   function close() {
     overlay.remove()
     document.removeEventListener('keydown', onKeydown, true)
+    releaseEscape?.()
+    releaseEscape = undefined
     unlistenFullscreen?.()
     unlistenFullscreen = undefined
     if (activeClose === close) activeClose = null
@@ -275,10 +279,10 @@ export function openDiagramZoom(source: Element): () => void {
 
   document.body.appendChild(overlay)
   applyTransform()
-  // On desktop, Esc while the OS-level window is fullscreen is consumed by the
-  // system to exit fullscreen — the DOM keydown never reaches the page. Close
-  // the overlay when the window leaves fullscreen so the user's Esc intent
-  // still dismisses the zoom.
+  // Native Esc is swallowed while the guard is held, so closing the overlay
+  // never leaves OS-level fullscreen.
+  releaseEscape = holdEscape(close)
+  // Fallback when the window leaves fullscreen by other means.
   void trackFullscreenExit(close).then(fn => {
     unlistenFullscreen = fn
   })

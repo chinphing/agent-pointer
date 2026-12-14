@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Check, Loader2, Paperclip, X } from 'lucide-vue-next'
 import type { ToolCall } from '../../types/chat'
@@ -261,38 +261,50 @@ const introTailHtml = computed(() => introParts.value.tail)
 const introFoldable = computed(() => introParts.value.head !== '')
 
 /**
- * `detail` is a footnote, not body copy: collapsed by default, and only the
- * opened ones need their markdown processed. Keyed by question id and dropped
- * on reload — the answer never depends on it.
+ * `detail` opens in a modal (Teleport to body): long markdown, tables and
+ * diagrams don't push the question row around. At most one at a time; closed
+ * by the close button, the backdrop, or Escape. The answer never depends on it.
  */
-const openDetails = ref<string[]>([])
-const isDetailOpen = (question: AskUserQuestion) => openDetails.value.includes(question.id)
-function toggleDetail(question: AskUserQuestion) {
-  openDetails.value = isDetailOpen(question)
-    ? openDetails.value.filter(id => id !== question.id)
-    : [...openDetails.value, question.id]
-}
+const detailQuestion = ref<AskUserQuestion | null>(null)
+const detailModalRef = ref<HTMLElement | null>(null)
 const detailHtml = (question: AskUserQuestion) => markdownHtml(question.detail)
-const detailTick = computed(() =>
-  questions.value
-    .filter(question => question.detail && isDetailOpen(question))
-    .map(question => detailHtml(question))
-    .join('\u0000')
+const detailModalHtml = computed(() =>
+  detailQuestion.value ? detailHtml(detailQuestion.value) : ''
 )
+function openDetail(question: AskUserQuestion) {
+  detailQuestion.value = question
+}
+function closeDetail() {
+  detailQuestion.value = null
+}
+function onDetailKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') closeDetail()
+}
+watch(detailQuestion, question => {
+  if (question) document.addEventListener('keydown', onDetailKeydown)
+  else document.removeEventListener('keydown', onDetailKeydown)
+})
+onBeforeUnmount(() => document.removeEventListener('keydown', onDetailKeydown))
 
 /**
  * `bodyRef` covers the whole wrapper (intro + card + outro), so the tick source
  * must cover both markdown blocks — an outro-only change would otherwise leave
- * its hosts unprocessed. An opened detail joins the same tick, otherwise its
- * code-copy buttons and diagrams would mount unprocessed.
+ * its hosts unprocessed. The modal is teleported out of that wrapper, so it
+ * gets its own root ref + tick to mount code-copy buttons and diagrams.
  */
-const markdownTick = () => `${introHtml.value}\u0000${outroHtml.value}\u0000${detailTick.value}`
+const markdownTick = () => `${introHtml.value}\u0000${outroHtml.value}`
+const detailModalTick = () => detailModalHtml.value
 
 useMarkdownCodeCopy(bodyRef, markdownTick)
 useMarkdownCharts(bodyRef, markdownTick)
 useMarkdownSvgs(bodyRef, markdownTick)
 useMarkdownMermaid(bodyRef, markdownTick)
 useMarkdownExternalLinks(bodyRef, markdownTick)
+useMarkdownCodeCopy(detailModalRef, detailModalTick)
+useMarkdownCharts(detailModalRef, detailModalTick)
+useMarkdownSvgs(detailModalRef, detailModalTick)
+useMarkdownMermaid(detailModalRef, detailModalTick)
+useMarkdownExternalLinks(detailModalRef, detailModalTick)
 
 /**
  * 折叠态只渲染「头 N 块 + 尾 M 块」，中间不渲染 —— 所以折叠与否由块数决定，
@@ -859,12 +871,11 @@ async function submit() {
           <button
             v-if="question.detail"
             type="button"
-            class="shrink-0 whitespace-nowrap rounded text-[11px] leading-4 transition-colors"
-            :class="isDetailOpen(question) ? 'text-accent' : 'text-muted hover:text-foreground'"
-            :aria-expanded="isDetailOpen(question)"
-            @click.stop="toggleDetail(question)"
+            class="shrink-0 whitespace-nowrap rounded text-[11px] leading-4 text-muted transition-colors hover:text-foreground"
+            aria-haspopup="dialog"
+            @click.stop="openDetail(question)"
           >
-            {{ isDetailOpen(question) ? t('chat.askUserDetailHide') : t('chat.askUserDetailShow') }}
+            {{ t('chat.askUserDetailShow') }}
           </button>
         </div>
 
@@ -1181,12 +1192,6 @@ async function submit() {
           >{{ t('chat.askUserAddMore') }}</button>
         </div>
 
-        <!-- Sits under the whole row, so the control column never shifts. -->
-        <div
-          v-if="question.detail && isDetailOpen(question)"
-          class="ask-card-detail md-body mt-1.5 border-l-2 border-accent/30 pl-2 text-muted"
-          v-html="detailHtml(question)"
-        />
       </div>
 
     </div>
@@ -1249,5 +1254,38 @@ async function submit() {
       class="ask-card-md md-body mt-2 px-4 py-3 text-[13px] leading-6"
       v-html="outroHtml"
     />
+
+    <Teleport to="body">
+      <div
+        v-if="detailQuestion"
+        class="fixed inset-0 z-[220] flex items-center justify-center bg-foreground/32 p-4 backdrop-blur-sm"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="detailQuestion.title"
+        @click.self="closeDetail"
+      >
+        <div class="relative flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-border bg-[hsl(var(--card-elevated))] shadow-2xl">
+          <header class="flex items-start gap-3 border-b border-border px-5 py-3.5">
+            <h2 class="min-w-0 flex-1 break-words text-sm font-semibold leading-6 text-foreground">
+              {{ detailQuestion.title }}
+            </h2>
+            <button
+              type="button"
+              class="-mr-1 shrink-0 rounded-lg p-1.5 text-muted transition-colors hover:bg-hover hover:text-foreground"
+              :title="t('common.close')"
+              :aria-label="t('common.close')"
+              @click="closeDetail"
+            >
+              <X class="h-4 w-4" />
+            </button>
+          </header>
+          <div
+            ref="detailModalRef"
+            class="ask-detail-modal md-body min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[13px] leading-relaxed text-foreground"
+            v-html="detailModalHtml"
+          />
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>

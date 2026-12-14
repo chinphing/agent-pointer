@@ -279,7 +279,7 @@ describe('ask_user multi-question card', () => {
     expect(hoisted.submit.mock.calls[0]?.[2]).toEqual(['M1=申请'])
   })
 
-  it('keeps detail collapsed until the toggle is used', async () => {
+  it('opens detail in a modal instead of expanding the row', async () => {
     const host = mount(
       toolCall({
         arguments: JSON.stringify({
@@ -297,7 +297,8 @@ describe('ask_user multi-question card', () => {
     )
     await flush()
 
-    expect(host.querySelector('.ask-card-detail')).toBeNull()
+    const modalBody = () => document.body.querySelector('.ask-detail-modal')
+    expect(modalBody()).toBeNull()
     const toggle = buttonByText(host, '详情')
     // Text-only, and it wraps instead of stealing the title's width.
     expect(toggle.querySelector('svg')).toBeNull()
@@ -305,11 +306,23 @@ describe('ask_user multi-question card', () => {
     toggle.click()
     await flush()
 
-    const block = host.querySelector('.ask-card-detail')
-    expect(block?.textContent).toContain('医保内')
-    buttonByText(host, '收起').click()
-    await flush()
+    // Teleported to body: the row itself never grows a detail block.
     expect(host.querySelector('.ask-card-detail')).toBeNull()
+    const dialog = document.body.querySelector('[role="dialog"]')
+    expect(dialog?.textContent).toContain('补贴申请')
+    expect(modalBody()?.textContent).toContain('医保内')
+
+    // Escape closes it.
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flush()
+    expect(modalBody()).toBeNull()
+
+    // Reopen and close via the backdrop.
+    toggle.click()
+    await flush()
+    ;(document.body.querySelector('[role="dialog"]') as HTMLElement).click()
+    await flush()
+    expect(modalBody()).toBeNull()
   })
 
   it('re-decides the row layout from the measured card width', async () => {

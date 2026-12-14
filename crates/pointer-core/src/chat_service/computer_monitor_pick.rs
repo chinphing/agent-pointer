@@ -89,11 +89,14 @@ pub async fn ensure_computer_monitor_for_subagent(
     state
         .monitor_picks
         .lock()
-        .insert(conversation_id.to_string(), tx);
+        .insert(crate::chat_service::app_state::wait_scope(conversation_id), tx);
 
     let outcome = tokio::select! {
         _ = cancel.cancelled() => {
-            state.monitor_picks.lock().remove(conversation_id);
+            state
+                .monitor_picks
+                .lock()
+                .remove(&crate::chat_service::app_state::wait_scope(conversation_id));
             Err(anyhow!(crate::i18n::generation_stopped_msg()))
         }
         v = rx => match v {

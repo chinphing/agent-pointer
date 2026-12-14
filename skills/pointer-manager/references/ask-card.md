@@ -42,7 +42,7 @@ ask.py fence spec.json             # 打印围栏块
 | `questions[].id` | 答案键，会显示在卡片上。按顺序写 `Q1`、`Q2`、`Q3`；不写也自动这么编。只有用户明确要求某种 id 格式时才跟着改 |
 | `questions[].title` | 问题本身 |
 | `questions[].kind` | `enum` / `string` / `number` / `boolean` / `date` |
-| `questions[].options` | 仅 enum，2–6 个 |
+| `questions[].options` | 仅 enum，1–6 个（只有一个真实动作时写 1 项即可） |
 | `options[].label` | 用户看到的文字 |
 | `options[].value` | 回传的机器值，缺省等于 label |
 | `multi_select` | 仅 enum，默认 false |
@@ -163,7 +163,7 @@ Ask(title="补两个字段").text(
 
 - 问题 1–50 个（够装一整张待办清单）
 - id 唯一；缺省自动编号
-- enum 选项 2–6 个，答案值同题内不重复
+- enum 选项 1–6 个（1 项也行：输入框或 `opens_upload` 选项就是另一条路，别为了凑两个按钮补位），答案值同题内不重复
 - 非 enum 不能带 `options` / `multi_select`
 - `default` 必须是选项值/标签，或 1–选项数 的序号；单选只收 1 个
 - 附件入口二选一：有了 `opens_upload` 选项就不要再设 `allow_upload`

@@ -328,10 +328,19 @@ async fn run_chat_inner(
                     },
                 );
                 let (atx, arx) = oneshot::channel::<bool>();
-                state.approvals.lock().insert(tc.id.clone(), atx);
+                pointer_core::chat_service::app_state::insert_scoped_waiter(
+                    &mut state.approvals.lock(),
+                    conversation_id,
+                    &tc.id,
+                    atx,
+                );
                 let approved = tokio::select! {
                     _ = cancel.cancelled() => {
-                        state.approvals.lock().remove(&tc.id);
+                        pointer_core::chat_service::app_state::take_scoped_waiter(
+                            &mut state.approvals.lock(),
+                            conversation_id,
+                            &tc.id,
+                        );
                         false
                     }
                     v = arx => v.unwrap_or(false),

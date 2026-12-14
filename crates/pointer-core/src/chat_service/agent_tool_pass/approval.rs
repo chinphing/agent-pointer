@@ -64,14 +64,19 @@ pub(super) async fn run_approval_gate(
         },
     );
     let (atx, arx) = oneshot::channel::<bool>();
-    ctx.session
-        .state
-        .approvals
-        .lock()
-        .insert(tc.id.clone(), atx);
+    crate::chat_service::app_state::insert_scoped_waiter(
+        &mut ctx.session.state.approvals.lock(),
+        conversation_id,
+        &tc.id,
+        atx,
+    );
     let approved = tokio::select! {
         _ = ctx.session.cancel.cancelled() => {
-            ctx.session.state.approvals.lock().remove(&tc.id);
+            crate::chat_service::app_state::take_scoped_waiter(
+                &mut ctx.session.state.approvals.lock(),
+                conversation_id,
+                &tc.id,
+            );
             false
         }
         v = arx => v.unwrap_or(false),

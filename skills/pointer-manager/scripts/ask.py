@@ -38,7 +38,9 @@ KINDS = ("enum", "string", "number", "boolean", "date")
 #: 原生 date 控件会丢掉 placeholder，所以这两处设了也没用。
 PLACEHOLDER_KINDS = ("enum", "string", "number")
 MAX_QUESTIONS = 50
-MIN_OPTIONS = 2
+#: 选项是界面上的按钮，不是可答集合的白名单——`allow_other` 的题本来就有输入框
+#: 这条路，所以「一个选项 + 输入框」是完整的一题，下限只挡「一项都没有」。
+MIN_OPTIONS = 1
 MAX_OPTIONS = 6
 DEFAULT_ID_PREFIX = "Q"
 

@@ -285,6 +285,7 @@ export interface RuntimeApi {
   closeConsoleSession(sessionId: string): Promise<boolean>
   approveToolCall(conversationId: string, toolCallId: string, approved: boolean): Promise<void>
   submitAskUser(
+    conversationId: string,
     toolCallId: string,
     selected: string[],
     files?: import('./askUser').AskUserFile[]

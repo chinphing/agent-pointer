@@ -6,7 +6,6 @@ const { t } = useI18n()
 import { computed, ref } from 'vue'
 import { ChevronDown, ChevronRight } from 'lucide-vue-next'
 import { parseMarkdown } from '../../../lib/markdownConfig'
-import type { ChatMessage } from '../../../types/chat'
 import { compressionSummaryBody } from '../../../lib/compressionMessage'
 import { useMarkdownCodeCopy } from '../../../composables/useMarkdownCodeCopy'
 import { useMarkdownCharts } from '../../../composables/useMarkdownCharts'
@@ -14,12 +13,19 @@ import { useMarkdownSvgs } from '../../../composables/useMarkdownSvgs'
 import { useMarkdownMermaid } from '../../../composables/useMarkdownMermaid'
 import { useMarkdownExternalLinks } from '../../../composables/useMarkdownExternalLinks'
 
-const props = defineProps<{ message: ChatMessage }>()
+/**
+ * Collapsed chip for an auto-compression summary.
+ *
+ * Takes the raw summary text, not a message row: the same text shows up in the lead
+ * thread (`MessageRow`) and inside a sub-agent round (`SubAgentContentBlock`), and both
+ * places must collapse it the same way.
+ */
+const props = defineProps<{ content: string }>()
 
 const expanded = ref(false)
 const bodyRef = ref<HTMLElement | null>(null)
 
-const summaryBody = computed(() => compressionSummaryBody(props.message.content))
+const summaryBody = computed(() => compressionSummaryBody(props.content))
 
 const html = computed(() => parseMarkdown(summaryBody.value))
 

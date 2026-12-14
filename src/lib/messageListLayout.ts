@@ -843,9 +843,11 @@ function buildTurnsForEntries(
     isCancelled: entry => entryHasStatus(entry, ['cancelled'])
       || (entry.type === 'task_board' && entry.document.meta?.status === 'cancelled'),
     isSummary: entry =>
-      entryIsStickyChrome(entry)
-      || prefixChipIsTurnHeader(entry, entries)
-      || (entry.type === 'message' && isPrefixCompressionSummaryMessage(entry.message)),
+      // 下一回合的横幅（压缩摘要后面紧跟真实用户任务）保留：它属于下一回合的标题行，
+      // 收起上一回合不该把它带走。
+      // 回合中途的压缩摘要（后面没有真实用户任务）属于本回合的执行过程，收起时一并隐藏——
+      // 否则工具全收起了，只剩它漂在「工作 xm ys」外面。
+      entryIsStickyChrome(entry) || prefixChipIsTurnHeader(entry, entries),
     isDelivery: entryIsDelivery,
     isInteractive: entryIsInteractive
   }, {

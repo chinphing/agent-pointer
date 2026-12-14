@@ -22,6 +22,57 @@ use crate::web_request_auth::WebSessionAuth;
 
 const TERMINAL_SCOPE_SEP: &str = "\u{1f}ptr_tool_scope\u{1f}";
 
+/// 等待 UI 回话的 oneshot，按「会话作用域 → 工具调用 id」两层存放。
+///
+/// 会话是**容器**的一部分，不是 value 里的一个字段：取消一次运行就是摘掉自己那
+/// 一格，别的会话的 waiter 在类型上就不可能被顺手释放。扁平 `HashMap<tool_call_id,
+/// Sender>` 只能整表 `drain()`，那就是「停 A 会话把 B 会话的卡片判成已取消」的来源。
+pub type ScopedWaiters<T> = HashMap<String, HashMap<String, oneshot::Sender<T>>>;
+
+/// 归一化到 IM base 会话：桌面插入传 conv、IM 取消传 base，归一化后同一个 key。
+pub fn wait_scope(conversation_id: &str) -> String {
+    crate::channel_outbound::im_base_conversation_id(conversation_id).to_string()
+}
+
+/// 登记一个 waiter。
+pub fn insert_scoped_waiter<T>(
+    waiters: &mut ScopedWaiters<T>,
+    conversation_id: &str,
+    tool_call_id: &str,
+    tx: oneshot::Sender<T>,
+) {
+    waiters
+        .entry(wait_scope(conversation_id))
+        .or_default()
+        .insert(tool_call_id.to_string(), tx);
+}
+
+/// 取走一个 waiter（用户提交 / 审批）。只在本会话那格里找。
+pub fn take_scoped_waiter<T>(
+    waiters: &mut ScopedWaiters<T>,
+    conversation_id: &str,
+    tool_call_id: &str,
+) -> Option<oneshot::Sender<T>> {
+    let scope = wait_scope(conversation_id);
+    let bucket = waiters.get_mut(&scope)?;
+    let tx = bucket.remove(tool_call_id);
+    if bucket.is_empty() {
+        waiters.remove(&scope);
+    }
+    tx
+}
+
+/// 取消一次运行：摘掉整个作用域，不做键扫描。
+pub fn take_scope_waiters<T>(
+    waiters: &mut ScopedWaiters<T>,
+    conversation_id: &str,
+) -> Vec<oneshot::Sender<T>> {
+    waiters
+        .remove(&wait_scope(conversation_id))
+        .map(|bucket| bucket.into_values().collect())
+        .unwrap_or_default()
+}
+
 /// 某个 agent 的最终技能启用结果（UI 与运行时同源）。
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -663,13 +714,14 @@ pub struct AppState {
     pub cancels: Mutex<HashMap<String, CancellationToken>>,
     /// When set, the in-flight `terminal` tool for that conversation kills its subprocess (host-only; does not cancel the LLM turn).
     pub terminal_run_abort: Mutex<HashMap<ToolExecutionScope, Arc<AtomicBool>>>,
-    pub approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
-    /// Pending `ask_user` calls keyed by their tool call id.
-    pub ask_user_pending:
-        Mutex<HashMap<String, oneshot::Sender<crate::tools::ask_user::AskUserSubmission>>>,
+    /// 待审批的工具调用：会话作用域 → 工具调用 id → waiter。
+    pub approvals: Mutex<ScopedWaiters<bool>>,
+    /// 待回答的 `ask_user`：会话作用域 → 工具调用 id → waiter。
+    pub ask_user_pending: Mutex<ScopedWaiters<crate::tools::ask_user::AskUserSubmission>>,
     /// IM Hermes-style `ask_user`: base conversation → pending registration.
     pub im_ask_user: Arc<crate::im_ask_user::ImAskUserRegistry>,
     /// Blocks `run_subagent` → computer until the UI confirms monitor selection.
+    /// Keyed by [`wait_scope`], so cancel only touches its own conversation.
     pub monitor_picks: Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>,
     /// Pending terminal stdin submissions keyed by `request_id`.
     terminal_input_pending: Mutex<
@@ -2414,29 +2466,19 @@ impl AppState {
             }
         }
 
-        let approvals: Vec<_> = self.approvals.lock().drain().collect();
-        for (_, tx) in approvals {
+        // 三张等待表都按会话作用域存放：这里只摘掉本次取消那一格。
+        for tx in take_scope_waiters(&mut self.approvals.lock(), conversation_id) {
             let _ = tx.send(false);
         }
 
-        // Drop IM ask_user waiters for this session, then drain remaining oneshots
-        // (desktop cancel historically clears all pending ask_user).
-        let im_pending = self.im_ask_user.clear_matching(conversation_id);
-        {
-            let mut pending = self.ask_user_pending.lock();
-            for p in &im_pending {
-                if let Some(tx) = pending.remove(&p.tool_call_id) {
-                    drop(tx);
-                }
-            }
-            let rest: Vec<_> = pending.drain().collect();
-            for (_, tx) in rest {
-                drop(tx);
-            }
+        // IM 注册表是另一份记录（base 会话 → pending），跟着一起清；waiters 本身
+        // 已经在上面的作用域里，这里不需要再按 id 逐个摘。
+        let _ = self.im_ask_user.clear_matching(conversation_id);
+        for tx in take_scope_waiters(&mut self.ask_user_pending.lock(), conversation_id) {
+            drop(tx);
         }
 
-        let monitor_picks: Vec<_> = self.monitor_picks.lock().drain().collect();
-        for (_, tx) in monitor_picks {
+        if let Some(tx) = self.monitor_picks.lock().remove(&wait_scope(conversation_id)) {
             let _ = tx.send(Err(crate::i18n::generation_stopped_msg()));
         }
         let pending_inputs = {
@@ -2537,6 +2579,7 @@ impl AppState {
             return Ok(false);
         };
         if self.submit_ask_user(
+            base_conversation_id,
             &pending.tool_call_id,
             crate::tools::ask_user::AskUserSubmission {
                 selected,
@@ -2606,8 +2649,9 @@ impl AppState {
         }
     }
 
-    pub fn approve_tool_call(&self, tool_call_id: &str, approved: bool) -> bool {
-        if let Some(tx) = self.approvals.lock().remove(tool_call_id) {
+    pub fn approve_tool_call(&self, conversation_id: &str, tool_call_id: &str, approved: bool) -> bool {
+        if let Some(tx) = take_scoped_waiter(&mut self.approvals.lock(), conversation_id, tool_call_id)
+        {
             let _ = tx.send(approved);
             true
         } else {
@@ -2617,10 +2661,15 @@ impl AppState {
 
     pub fn submit_ask_user(
         &self,
+        conversation_id: &str,
         tool_call_id: &str,
         submission: crate::tools::ask_user::AskUserSubmission,
     ) -> bool {
-        if let Some(tx) = self.ask_user_pending.lock().remove(tool_call_id) {
+        if let Some(tx) = take_scoped_waiter(
+            &mut self.ask_user_pending.lock(),
+            conversation_id,
+            tool_call_id,
+        ) {
             let _ = tx.send(submission);
             true
         } else {
@@ -2629,7 +2678,7 @@ impl AppState {
     }
 
     pub fn confirm_computer_monitor_pick(&self, conversation_id: &str) -> bool {
-        if let Some(tx) = self.monitor_picks.lock().remove(conversation_id) {
+        if let Some(tx) = self.monitor_picks.lock().remove(&wait_scope(conversation_id)) {
             let _ = tx.send(Ok(()));
             true
         } else {
@@ -2638,7 +2687,7 @@ impl AppState {
     }
 
     pub fn cancel_computer_monitor_pick(&self, conversation_id: &str) -> bool {
-        if let Some(tx) = self.monitor_picks.lock().remove(conversation_id) {
+        if let Some(tx) = self.monitor_picks.lock().remove(&wait_scope(conversation_id)) {
             let _ = tx.send(Err("屏幕选择已取消".into()));
             true
         } else {
@@ -2831,7 +2880,10 @@ impl AppState {
 
 #[cfg(test)]
 mod active_main_task_board_tests {
-    use super::{AppState, FileWriteLockManager, ToolExecutionScope, bound_plugin_scope};
+    use super::{
+        bound_plugin_scope, insert_scoped_waiter, wait_scope, AppState, FileWriteLockManager,
+        ToolExecutionScope,
+    };
     use crate::models::{DebugSessionSettings, UserSettings};
     use crate::platform_auth::{PlatformSession, PlatformUserSummary};
     use crate::task_board::{
@@ -4560,9 +4612,56 @@ mod active_main_task_board_tests {
         assert!(abort_flag.load(Ordering::SeqCst));
     }
 
+    /// 取消一次运行只能释放**自己会话**的等待者。
+    ///
+    /// 回归：三张等待表曾经是扁平 map + 整表 `drain()`，停 A 会话会把 B 会话正在
+    /// 等的 ask_user 判成「已取消」、把 B 的审批弹窗判成拒绝、把 B 的屏幕选择判成
+    /// 已停止生成。
     #[tokio::test]
-    async fn file_write_locks_serialize_same_canonical_path() {
-        let manager = Arc::new(FileWriteLockManager::default());
+    async fn cancel_releases_only_its_own_conversation_waiters() {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let state = AppState::new();
+
+        let (a_ask_tx, mut a_ask_rx) = tokio::sync::oneshot::channel();
+        insert_scoped_waiter(&mut state.ask_user_pending.lock(), "conv-a", "tc-a", a_ask_tx);
+        let (b_ask_tx, mut b_ask_rx) = tokio::sync::oneshot::channel();
+        insert_scoped_waiter(&mut state.ask_user_pending.lock(), "conv-b", "tc-b", b_ask_tx);
+
+        let (a_approve_tx, mut a_approve_rx) = tokio::sync::oneshot::channel();
+        insert_scoped_waiter(&mut state.approvals.lock(), "conv-a", "tc-a", a_approve_tx);
+        let (b_approve_tx, mut b_approve_rx) = tokio::sync::oneshot::channel();
+        insert_scoped_waiter(&mut state.approvals.lock(), "conv-b", "tc-b", b_approve_tx);
+
+        let (a_pick_tx, mut a_pick_rx) = tokio::sync::oneshot::channel();
+        state.monitor_picks.lock().insert(wait_scope("conv-a"), a_pick_tx);
+        let (b_pick_tx, mut b_pick_rx) = tokio::sync::oneshot::channel();
+        state.monitor_picks.lock().insert(wait_scope("conv-b"), b_pick_tx);
+
+        state.cancel_with_options("conv-a", false);
+
+        // A 会话：三个等待者都被释放（ask_user 的 sender 被丢弃、审批判拒绝、屏幕选择判停止）。
+        assert!(matches!(a_ask_rx.try_recv(), Err(TryRecvError::Closed)));
+        assert_eq!(a_approve_rx.try_recv(), Ok(false));
+        assert!(a_pick_rx.try_recv().is_ok(), "A 会话的屏幕选择应被释放");
+
+        // B 会话：一个都不许动。
+        assert!(
+            matches!(b_ask_rx.try_recv(), Err(TryRecvError::Empty)),
+            "B 会话的 ask_user 不该被 A 的取消摘掉"
+        );
+        assert!(
+            matches!(b_approve_rx.try_recv(), Err(TryRecvError::Empty)),
+            "B 会话的审批不该被 A 的取消判成拒绝"
+        );
+        assert!(
+            matches!(b_pick_rx.try_recv(), Err(TryRecvError::Empty)),
+            "B 会话的屏幕选择不该被 A 的取消摘掉"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_write_locks_serialize_same_canonical_path() {        let manager = Arc::new(FileWriteLockManager::default());
         let tmp = tempfile::tempdir().expect("tmp");
         let path = tmp.path().join("same.txt");
         std::fs::write(&path, "seed").expect("seed");

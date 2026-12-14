@@ -42,7 +42,10 @@ pub(crate) fn chat_run_error_parts(err: &anyhow::Error) -> (String, Option<Strin
             return (e.message.clone(), e.message_id.clone());
         }
     }
-    (err.to_string(), None)
+    // 保留 source 链：`reqwest` 的传输失败外层只有 `error sending request for url (…)`，
+    // 真正原因（Connect reset / TLS EOF / 超时）在链里。只取 Display 会让 UI 和
+    // `run_chat failed` 日志同时失去线索。
+    (format!("{err:#}"), None)
 }
 
 /// Legacy registered-agent trace row id (`{taskId}:{agentId}`).
@@ -152,5 +155,18 @@ mod tests {
         let (msg2, id2) = chat_run_error_parts(&plain);
         assert_eq!(msg2, "plain");
         assert!(id2.is_none());
+    }
+
+    #[test]
+    fn chat_run_error_parts_keeps_the_source_chain() {
+        let err = anyhow::anyhow!("client error (Connect): Connection reset by peer (os error 54)")
+            .context("error sending request for url (https://api.deepseek.com/v1/chat/completions)");
+        let (msg, id) = chat_run_error_parts(&err);
+        assert!(id.is_none());
+        assert!(
+            msg.to_ascii_lowercase().contains("connection reset by peer"),
+            "传输层原因必须保留在用户可见文案里: {msg}"
+        );
+        assert!(msg.contains("error sending request"));
     }
 }

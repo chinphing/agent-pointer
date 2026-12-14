@@ -201,6 +201,32 @@ describe('SubAgentFrame round content', () => {
     expect(host.textContent).not.toContain('Assigned task')
   })
 
+  it('collapses a compression summary round into the lead-thread chip', async () => {
+    const summary =
+      '[Conversation summary (auto-compression)]\n'
+      + '[REFERENCE ONLY] Earlier turns were compressed into the summary below.'
+    useConversationScopedStore().ingestRows('c1', [
+      scopedRow('r1', { content: '第一轮结论', createdAt: 1 }),
+      scopedRow('r2', { content: summary, createdAt: 2 })
+    ])
+    const host = mountFrame(trace())
+    await flush()
+
+    // 压缩行不再是正文：只留一个收起状态的 chip，前缀行和 REFERENCE ONLY 前言都不露出来。
+    const chip = host.querySelector('[data-sub-agent-content-id="r2"]') as HTMLElement
+    expect(chip).not.toBeNull()
+    expect(chip.textContent).toContain('自动压缩摘要')
+    expect(chip.textContent).not.toContain('Conversation summary')
+    expect(chip.textContent).not.toContain('REFERENCE ONLY')
+
+    ;(chip.querySelector('button') as HTMLButtonElement).click()
+    await flush()
+    expect(chip.textContent).toContain('REFERENCE ONLY')
+    // 相邻普通轮次仍按 markdown 渲染。
+    expect(host.querySelector('[data-sub-agent-content-id="r1"]')?.innerHTML)
+      .toContain('第一轮结论')
+  })
+
   it('renders no content text while collapsed', async () => {
     useConversationScopedStore().ingestRows('c1', [
       scopedRow('r1', { content: '第一轮结论', createdAt: 1 }),

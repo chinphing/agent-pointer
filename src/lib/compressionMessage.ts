@@ -3,9 +3,14 @@ import { t } from '../i18n'
 
 export const COMPRESSION_SUMMARY_PREFIX = '[Conversation summary (auto-compression'
 
+/** Auto-compression summary text, whatever row carries it (lead thread or sub-agent). */
+export function isCompressionSummaryContent(content: string): boolean {
+  return content.trimStart().startsWith(COMPRESSION_SUMMARY_PREFIX)
+}
+
 /** Auto-compression summary chip (prefix user row, or in-run assistant row). */
 export function isCompressionSummaryMessage(message: ChatMessage): boolean {
-  return message.content.trimStart().startsWith(COMPRESSION_SUMMARY_PREFIX)
+  return isCompressionSummaryContent(message.content)
 }
 
 /** Prefix compression: user row before the next real question. */

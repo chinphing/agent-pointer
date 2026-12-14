@@ -156,9 +156,12 @@ class RejectTest(unittest.TestCase):
     def test_duplicate_ids(self) -> None:
         self.assert_rejects(Ask().text("Q1", "甲").text("Q1", "乙"), "重复的 id")
 
-    def test_enum_needs_two_to_six_options(self) -> None:
-        self.assert_rejects(Ask().enum("Q1", "环境", options=["只有一个"]), "需要 2–6 个选项")
-        self.assert_rejects(Ask().enum("Q1", "环境", options=[str(i) for i in range(7)]), "需要 2–6 个选项")
+    def test_enum_needs_one_to_six_options(self) -> None:
+        # 一项是合法的：另一条路是输入框（allow_other）或 opens_upload 选项。
+        single = Ask().enum("Q1", "环境", options=["只有一个"])
+        self.assertEqual(len(single.args()["questions"][0]["options"]), 1)
+        self.assert_rejects(Ask().enum("Q1", "环境", options=[]), "需要 1–6 个选项")
+        self.assert_rejects(Ask().enum("Q1", "环境", options=[str(i) for i in range(7)]), "需要 1–6 个选项")
 
     def test_duplicate_answer_values(self) -> None:
         card = Ask().enum("Q1", "环境", options=[("预发", "prod"), ("生产", "prod")])

@@ -110,7 +110,7 @@ describe('splitMessageTurnSegments', () => {
     )).toEqual(['u1', 'a2'])
   })
 
-  it('keeps a mid-turn prefix summary visible when the turn is collapsed', () => {
+  it('hides a mid-turn prefix summary when the turn is collapsed', () => {
     const summary: ChatMessage = {
       id: 'sum',
       role: 'user',
@@ -137,9 +137,10 @@ describe('splitMessageTurnSegments', () => {
       'sum',
       'a2'
     ])
+    // 回合中途的压缩摘要属于执行过程：收起后只留用户消息和交付，别再漂在外面。
     expect(layout.turns[0]!.collapsedEntries.map(e =>
       e.type === 'message' ? e.message.id : e.type
-    )).toEqual(['u1', 'sum', 'a2'])
+    )).toEqual(['u1', 'a2'])
   })
 
   it('does not anchor empty-response retry injects as a new turn', () => {

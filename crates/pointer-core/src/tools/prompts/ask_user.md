@@ -26,7 +26,9 @@ question is an array of one.
 ```
 
 - `kind`: `enum` | `string` | `number` | `boolean` | `date`.
-  Only `enum` takes `options` (2–6).
+  Only `enum` takes `options` (1–6). One option is fine when the
+  free-text box (or an `opens_upload` option) is the other path —
+  don't pad it with a filler just to reach two buttons.
 - `label` is shown, `value` is returned. Set `value` when the
   display text is not the machine key (budget id, card
   number); values are unique per question.

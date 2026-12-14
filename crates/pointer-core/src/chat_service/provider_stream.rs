@@ -9,8 +9,31 @@ const RATE_LIMIT_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(30),
 ];
 
+/// Every `Display` in the chain, joined and lowercased.
+///
+/// `reqwest` reports a transport failure as `error sending request for url (…)` and keeps
+/// the actual reason (`client error (Connect): Connection reset by peer`) in the *source*
+/// chain. Matching on `err.to_string()` alone never sees those words, so connect-phase
+/// failures were classified as non-retryable even though the pattern list already named
+/// `connection reset`.
+pub(crate) fn error_chain_text(err: &anyhow::Error) -> String {
+    let mut out = String::new();
+    for cause in err.chain() {
+        let text = cause.to_string();
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(": ");
+        }
+        out.push_str(text);
+    }
+    out.to_ascii_lowercase()
+}
+
 pub(crate) fn is_http_429(err: &anyhow::Error) -> bool {
-    let s = err.to_string().to_ascii_lowercase();
+    let s = error_chain_text(err);
     s.contains("http 429") || s.contains("too many requests") || s.contains("limit_burst_rate")
 }
 
@@ -31,11 +54,18 @@ pub(crate) fn rate_limit_retry_delay(
 
 /// Stream/HTTP failures where a retry might help (includes all HTTP gateway errors).
 pub(crate) fn is_recoverable_provider_stream_error(err: &anyhow::Error) -> bool {
-    let s = err.to_string().to_ascii_lowercase();
-    s.contains("decoding response body")
+    let s = error_chain_text(err);
+    // Connect-phase failures: the request never reached the server, so replaying the whole
+    // round is safe and is exactly what the retry budget is for. Cross-border TCP/TLS
+    // handshakes are the flakiest hop, and `reqwest` surfaces them as
+    // `error sending request for url (…)` with the real cause in the chain.
+    s.contains("error sending request for url")
+        || s.contains("connection reset")
+        || s.contains("tls handshake")
+        || s.contains("connection closed before message completed")
+        || s.contains("decoding response body")
         || s.contains("error decoding")
         || s.contains("unexpected eof")
-        || s.contains("connection reset")
         || s.contains("broken pipe")
         || s.contains("incomplete message")
         || s.contains("body completed")
@@ -48,7 +78,7 @@ pub(crate) fn is_recoverable_provider_stream_error(err: &anyhow::Error) -> bool 
 
 /// Gateway-level HTTP errors (upstream unreachable or misbehaving).
 pub(crate) fn is_gateway_error(err: &anyhow::Error) -> bool {
-    let s = err.to_string().to_ascii_lowercase();
+    let s = error_chain_text(err);
     s.contains("http 502") || s.contains("http 503") || s.contains("http 504")
 }
 
@@ -137,5 +167,53 @@ mod tests {
             rate_limit_retry_delay(&err, &[retry_message(), retry_message(), retry_message()]),
             None
         );
+    }
+
+    /// `reqwest` puts the cause in the source chain — the outer line alone is just
+    /// `error sending request for url (…)`, which is why connect resets used to be
+    /// classified as non-retryable.
+    #[test]
+    fn connect_failures_are_recoverable_through_the_source_chain() {
+        let io = std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "Connection reset by peer (os error 54)",
+        );
+        let err = anyhow::Error::new(io)
+            .context("client error (Connect)")
+            .context("error sending request for url (https://api.deepseek.com/v1/chat/completions)");
+        assert_eq!(
+            err.to_string(),
+            "error sending request for url (https://api.deepseek.com/v1/chat/completions)",
+            "外层文案不含原因，正是修复前匹配不到的原因"
+        );
+        assert!(is_recoverable_provider_stream_error(&err));
+        assert!(error_chain_text(&err).contains("connection reset"));
+    }
+
+    #[test]
+    fn bare_connect_failure_without_a_chain_is_still_recoverable() {
+        let err = anyhow::anyhow!("error sending request for url (https://api.deepseek.com/v1/chat/completions)");
+        assert!(is_recoverable_provider_stream_error(&err));
+    }
+
+    #[test]
+    fn non_transport_errors_stay_non_retryable() {
+        assert!(!is_recoverable_provider_stream_error(&anyhow::anyhow!(
+            "HTTP 400: invalid request"
+        )));
+        assert!(!is_recoverable_provider_stream_error(&anyhow::anyhow!(
+            "cancelled"
+        )));
+        assert!(!is_recoverable_provider_stream_error(&anyhow::anyhow!(
+            "账户余额已用尽，请前往 Pointer 官网余额页充值。"
+        )));
+    }
+
+    #[test]
+    fn gateway_errors_read_the_chain_too() {
+        let err = anyhow::anyhow!("HTTP 502 Bad Gateway: upstream")
+            .context("stream_chat: response");
+        assert!(is_gateway_error(&err));
+        assert!(!is_gateway_error(&anyhow::anyhow!("HTTP 400: bad request")));
     }
 }

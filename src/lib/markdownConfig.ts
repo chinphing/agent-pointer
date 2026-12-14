@@ -9,6 +9,7 @@ import {
   isHtmlFenceLang,
   sanitizeHtmlFence,
 } from './markdownHtml'
+import { diffFenceHtml, isDiffFenceLang } from './markdownDiff'
 import {
   isMermaidFenceLang,
   mermaidHostHtml,
@@ -747,6 +748,9 @@ marked.use({
       }
       if (isAskFenceLang(langString)) {
         return askHostHtml(text.replace(/\n$/, ''))
+      }
+      if (isDiffFenceLang(langString)) {
+        return diffFenceHtml(text)
       }
       if (isHtmlFenceLang(langString)) {
         // Render ```html as HTML (tables with colgroup widths, etc.) — not a code card.

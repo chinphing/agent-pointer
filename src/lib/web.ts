@@ -484,24 +484,25 @@ export async function abortTerminalCommand(
 }
 
 export async function approveToolCall(
-  _conversationId: string,
+  conversationId: string,
   toolCallId: string,
   approved: boolean
 ): Promise<void> {
   await request(`/api/tools/${encodeURIComponent(toolCallId)}/approve`, {
     method: 'POST',
-    body: JSON.stringify({ approved })
+    body: JSON.stringify({ conversationId, approved })
   })
 }
 
 export async function submitAskUser(
+  conversationId: string,
   toolCallId: string,
   selected: string[],
   files: import('./askUser').AskUserFile[] = []
 ): Promise<void> {
   await request(`/api/tools/${encodeURIComponent(toolCallId)}/ask-user`, {
     method: 'POST',
-    body: JSON.stringify({ selected, files })
+    body: JSON.stringify({ conversationId, selected, files })
   })
 }
 

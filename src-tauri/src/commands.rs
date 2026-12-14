@@ -658,10 +658,11 @@ pub fn abort_terminal_command(
 #[tauri::command]
 pub fn approve_tool_call(
     state: State<'_, Arc<AppState>>,
+    conversation_id: String,
     tool_call_id: String,
     approved: bool,
 ) -> Result<(), String> {
-    if state.approve_tool_call(&tool_call_id, approved) {
+    if state.approve_tool_call(&conversation_id, &tool_call_id, approved) {
         Ok(())
     } else {
         Err("未找到待审批的工具调用".into())
@@ -671,6 +672,7 @@ pub fn approve_tool_call(
 #[tauri::command]
 pub fn submit_ask_user(
     state: State<'_, Arc<AppState>>,
+    conversation_id: String,
     tool_call_id: String,
     selected: Vec<String>,
     files: Option<Vec<pointer_core::tools::ask_user::AskUserFile>>,
@@ -679,7 +681,7 @@ pub fn submit_ask_user(
         selected,
         files: files.unwrap_or_default(),
     };
-    if state.submit_ask_user(&tool_call_id, submission) {
+    if state.submit_ask_user(&conversation_id, &tool_call_id, submission) {
         Ok(())
     } else {
         Err("未找到待选择的 ask_user 请求".into())

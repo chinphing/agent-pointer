@@ -124,7 +124,7 @@ async function menuButtons(host: HTMLElement): Promise<HTMLElement[]> {
   expect(trigger).not.toBeNull()
   trigger!.click()
   await flush()
-  const sheet = host.querySelector('.attachment-actions-sheet') as HTMLElement | null
+  const sheet = document.querySelector('.attachment-actions-sheet') as HTMLElement | null
   expect(sheet).not.toBeNull()
   return [...sheet!.querySelectorAll('button')] as HTMLElement[]
 }
@@ -159,7 +159,7 @@ describe('ChatMessageMediaGallery attachment actions', () => {
     // 没有预览地址的图片 / 视频和音频 / 文件都落到紧凑行，动作收在常驻 ⋯ 菜单里。
     expect(hoverHost(host)).toBeNull()
     const buttons = await menuButtons(host)
-    expect(actionLabels(host.querySelector('.attachment-actions-sheet'))).toEqual([
+    expect(actionLabels(document.querySelector('.attachment-actions-sheet'))).toEqual([
       '打开',
       '复制文件路径',
       '显示文件位置'
@@ -233,13 +233,23 @@ describe('ChatMessageMediaGallery attachment actions', () => {
       expect(hoverHost(row)).toBeNull()
       const trigger = touchTrigger(row)
       expect(trigger).not.toBeNull()
+      // 文件胶囊：⋯ 嵌在胶囊内部；音频播放器不是胶囊，动作仍在其外侧。
+      if (kind === 'file') {
+        expect(row.querySelector('.attachment-compact-file .attachment-actions-root')).toBe(root)
+      } else {
+        expect(row.querySelector('.attachment-compact-file')).toBeNull()
+      }
       trigger!.click()
       await flush()
-      expect(actionLabels(row.querySelector('.attachment-actions-sheet'))).toEqual([
+      expect(actionLabels(document.querySelector('.attachment-actions-sheet'))).toEqual([
         '打开',
         '复制文件路径',
         '显示文件位置'
       ])
+      // 菜单 Teleport 到 body 并 fixed 定位，消息容器的 overflow 裁不到它。
+      const sheet = document.querySelector('.attachment-actions-sheet') as HTMLElement
+      expect(row.contains(sheet)).toBe(false)
+      expect(sheet.style.position).toBe('fixed')
     }
   )
 
@@ -301,18 +311,18 @@ describe('ChatMessageMediaGallery attachment actions', () => {
     const host = mountGallery([attachment({ localAbsPath: HOST_PATH })])
     await flush()
 
-    expect(host.querySelector('.attachment-actions-sheet')).toBeNull()
+    expect(document.querySelector('.attachment-actions-sheet')).toBeNull()
     touchTrigger(host)!.click()
     await flush()
 
-    const sheet = host.querySelector('.attachment-actions-sheet')
+    const sheet = document.querySelector('.attachment-actions-sheet')
     expect(sheet).not.toBeNull()
     expect(actionLabels(sheet)).toEqual(['打开', '复制文件路径', '显示文件位置'])
 
     // 选完一个动作就收起，不留悬空菜单。
     ;(sheet!.querySelectorAll('button')[1] as HTMLElement).click()
     await flush()
-    expect(host.querySelector('.attachment-actions-sheet')).toBeNull()
+    expect(document.querySelector('.attachment-actions-sheet')).toBeNull()
   })
 
   it('hides the menu actions when the attachment has no local path (sandbox conversation)', async () => {
@@ -321,7 +331,7 @@ describe('ChatMessageMediaGallery attachment actions', () => {
 
     // 容器档位：后端不给 localAbsPath，会话侧也拿不到本机地址 → 只剩「打开」。
     await menuButtons(host)
-    expect(actionLabels(host.querySelector('.attachment-actions-sheet'))).toEqual(['打开'])
+    expect(actionLabels(document.querySelector('.attachment-actions-sheet'))).toEqual(['打开'])
     expect(host.textContent).toContain('a.png')
   })
 
@@ -332,7 +342,7 @@ describe('ChatMessageMediaGallery attachment actions', () => {
 
     // 网页端：动作是「下载」，本机路径还在所以仍可复制，但没有 Finder。
     await menuButtons(host)
-    expect(actionLabels(host.querySelector('.attachment-actions-sheet'))).toEqual([
+    expect(actionLabels(document.querySelector('.attachment-actions-sheet'))).toEqual([
       '下载',
       '复制文件路径'
     ])
@@ -375,7 +385,7 @@ describe('ChatMessageMediaGallery attachment actions', () => {
     // 文件胶囊是紧凑行，动作在 ⋯ 菜单里。
     touchTrigger(host)!.click()
     await flush()
-    const labels = actionLabels(host.querySelector('.attachment-actions-sheet'))
+    const labels = actionLabels(document.querySelector('.attachment-actions-sheet'))
     expect(labels).toEqual(['复制文件路径'])
     // 「打开」和「显示文件位置」都收起来了，只剩复制路径。
     expect(labels[0]).not.toContain('Finder')

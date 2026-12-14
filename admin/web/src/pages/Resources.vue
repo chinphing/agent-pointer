@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useNotice } from '../lib/notice'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { api, errText } from '../api'
 import { humanSize, when } from '../lib/format'
@@ -13,6 +13,7 @@ import ModelForm from '../components/ModelForm.vue'
 
 const { t } = useI18n()
 const route = useRoute()
+const router = useRouter()
 const KINDS = [
   { key: 'provider', labelKey: 'kind.provider', read: 'provider:read' },
   { key: 'model', labelKey: 'kind.model', read: 'model:read' },
@@ -28,6 +29,8 @@ const items = ref<any[]>([])
 const loading = ref(true)
 const error = ref('')
 const { notice, flash: flashNotice, clear: clearNotice } = useNotice()
+/** 刚保存的模型服务里没配费率的模型（没费率不会下发给客户端），提醒管理员去配。 */
+const unpricedModels = ref<string[]>([])
 
 const roles = ref<any[]>([])
 const members = ref<any[]>([])
@@ -128,18 +131,20 @@ function toggleMenu(id: string) {
 }
 
 /** 建好但还没授权：直接打开授权面板，省一次翻找。 */
-async function onProviderCreated(id: string) {
+async function onProviderCreated(id: string, payload?: { unpriced?: string[] }) {
   creating.value = false
   editing.value = null
+  unpricedModels.value = payload?.unpriced ?? []
   await load()
   const row = items.value.find((r: any) => r.id === id)
   if (row) openGrants(row)
   else flashNotice(t('resources.created'))
 }
 
-async function onProviderSaved() {
+async function onProviderSaved(payload?: { unpriced?: string[] }) {
   creating.value = false
   editing.value = null
+  unpricedModels.value = payload?.unpriced ?? []
   flashNotice('模型服务已保存')
   await load()
 }
@@ -198,6 +203,7 @@ function switchKind(next: string) {
   kind.value = next
   // 换页签时把上一条成功提示收掉，免得看着像当前状态
   clearNotice()
+  unpricedModels.value = []
   load()
 }
 
@@ -558,6 +564,17 @@ onMounted(async () => {
 
   <div v-if="error" class="err" style="margin-top: 16px">{{ error }}</div>
   <div v-if="notice" class="okmsg" style="margin-top: 16px">{{ notice }}</div>
+  <div v-if="unpricedModels.length" class="warnmsg" style="margin-top: 16px">
+    <span>{{ t('resources.unpricedWarning', { models: unpricedModels.join(', ') }) }}</span>
+    <button
+      v-if="can('usage:read')"
+      class="tiny"
+      style="margin-left: 8px"
+      @click="router.push('/admin/billing')"
+    >
+      {{ t('resources.goPricing') }}
+    </button>
+  </div>
 
   <!-- 档位映射用矩阵编辑器，不走通用表格（设计图 08/09） -->
   <TierMatrix

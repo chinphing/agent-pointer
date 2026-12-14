@@ -144,6 +144,18 @@ td.actions .row, .actions-row { display: flex; align-items: center; gap: 6px; ju
   padding: 9px 12px;
   font-size: 13px;
 }
+.warnmsg {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border: 1px solid #ecd9a0;
+  border-radius: 8px;
+  padding: 9px 12px;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 0;
+}
 
 .modal-mask {
   position: fixed;

@@ -22,14 +22,15 @@ import {
   payloadToState,
 } from '../lib/modelPayload'
 import { FIELD_DEFAULTS, contextBudgetLabel } from '../lib/modelDefaults'
+import { unpricedModels } from '../lib/modelPricing'
 
 const props = defineProps<{ resource: any | null }>()
 const { t } = useI18n()
 const emit = defineEmits<{
-  (e: 'saved'): void
+  (e: 'saved', payload?: { unpriced: string[] }): void
   (e: 'cancel'): void
   /** 指定可见范围时，父组件拿 id 打开授权面板 */
-  (e: 'created', id: string): void
+  (e: 'created', id: string, payload?: { unpriced: string[] }): void
 }>()
 
 /**
@@ -278,6 +279,21 @@ function removeModel(slug: string) {
   modelList.value = modelList.value.filter((m) => m !== slug)
 }
 
+/**
+ * 没配费率的模型不会下发到客户端（控制面 `build_for_user` 的硬闸门）。
+ * 新建模型时管理端不配费率，保存后要把它们报给父组件提醒，避免静默丢失。
+ * 没有 usage:read 权限时读不到单价表，此时不做判断（不阻塞保存）。
+ */
+async function unpricedAmong(models: string[]): Promise<string[]> {
+  if (!models.length) return []
+  try {
+    const res = await api.get('/api/admin/model-prices')
+    return unpricedModels(res.items || [], models)
+  } catch {
+    return []
+  }
+}
+
 /** 保存前检查：被档位映射引用的模型不能直接删，否则客户端会拿到指向空模型的档位。 */
 async function modelsReferencedByTiers(slugs: string[]): Promise<string[]> {
   if (!slugs.length) return []
@@ -333,8 +349,10 @@ async function submit() {
       for (const slug of removed) {
         await api.del(`/api/admin/resources/${existingIds.value[slug]}`)
       }
+      const added: string[] = []
       for (const slug of modelList.value) {
         if (existingIds.value[slug]) continue
+        added.push(slug)
         await api.post('/api/admin/resources', {
           kind: 'model',
           slug,
@@ -344,7 +362,7 @@ async function submit() {
           payload: modelCreatePayload(slug),
         })
       }
-      emit('saved')
+      emit('saved', { unpriced: await unpricedAmong(added) })
       return
     }
 
@@ -366,12 +384,13 @@ async function submit() {
         payload: modelCreatePayload(slug),
       })
     }
+    const unpriced = await unpricedAmong(modelList.value)
     if (visibility.value === 'all') {
       await api.put(`/api/admin/resources/${created.id}/grants`, { items: [{ type: 'all' }] })
-      emit('saved')
+      emit('saved', { unpriced })
     } else {
       // 不给授权 = 谁都看不到，正好等管理员在授权面板里挑
-      emit('created', created.id)
+      emit('created', created.id, { unpriced })
     }
   } catch (e) {
     error.value = errText(e)

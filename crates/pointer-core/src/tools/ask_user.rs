@@ -56,6 +56,14 @@ pub enum AskUserKind {
 /// A card may carry a whole pending list; the limit only guards runaway input.
 const MAX_QUESTIONS: usize = 50;
 
+/// 选项数量的硬边界。
+///
+/// 下限只挡「一项都没有」：选项是界面上的按钮，不是可答集合的白名单——答案允许
+/// 任意文本（见 `validate_answers`），`allow_other` 的题本来就有输入框这条路。
+/// 所以「一个选项 + 输入框」是完整的一题，不该为了凑够两个按钮补一句「稍后处理」。
+const MIN_OPTIONS: usize = 1;
+const MAX_OPTIONS: usize = 6;
+
 /// One question inside a multi-question ask.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AskUserQuestion {
@@ -453,9 +461,9 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
 
         if question.kind == AskUserKind::Enum {
             normalize_options(&mut question.options)?;
-            if !(2..=6).contains(&question.options.len()) {
+            if !(MIN_OPTIONS..=MAX_OPTIONS).contains(&question.options.len()) {
                 return Err(anyhow!(
-                    "ask_user.questions[{index}].options 必须包含 2 到 6 个选项"
+                    "ask_user.questions[{index}].options 必须包含 {MIN_OPTIONS} 到 {MAX_OPTIONS} 个选项"
                 ));
             }
             // Duplicate machine values make the answer map ambiguous.
@@ -634,9 +642,9 @@ pub fn register_all(reg: &ToolRegistry) {
                         },
                         "options": {
                             "type": "array",
-                            "description": "For kind=enum only.",
-                            "minItems": 2,
-                            "maxItems": 6,
+                            "description": "For kind=enum only. One option is enough when the free-text box or an upload option is the other path.",
+                            "minItems": MIN_OPTIONS,
+                            "maxItems": MAX_OPTIONS,
                             "items": {
                                 "type": "object",
                                 "properties": {
@@ -710,13 +718,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_too_few_options() {
-        let err = parse_args(json!({
-            "question": "Choose",
-            "options": [{"label": "Only"}]
+    fn rejects_empty_options() {
+        // 下限只挡「一项都没有」。一项是合法的：另一条路是输入框或直接回消息。
+        let new_shape = parse_args(json!({
+            "questions": [{ "id": "Q1", "title": "Choose", "kind": "enum", "options": [] }]
         }))
         .unwrap_err();
-        assert!(err.to_string().contains("2 到 6"));
+        assert!(new_shape.to_string().contains("1 到 6"));
+
+        let legacy = parse_args(json!({
+            "question": "Choose",
+            "options": []
+        }))
+        .unwrap_err();
+        assert!(legacy.to_string().contains("1 到 6"));
     }
 
     #[test]
@@ -978,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_question_ids_and_short_option_lists() {
+    fn rejects_duplicate_question_ids() {
         let duplicate = parse_args(json!({
             "questions": [
                 { "id": "M1", "title": "a", "kind": "enum",
@@ -988,19 +1003,32 @@ mod tests {
             ]
         }));
         assert!(duplicate.is_err(), "duplicate ids must be rejected");
+    }
 
-        let short = parse_args(json!({
+    /// 一项的卡片：另一条路是输入框（`allow_other`）或文件选择器（`opens_upload`），
+    /// 不需要为了「至少两个按钮」补一句「稍后处理」。
+    #[test]
+    fn accepts_a_single_option() {
+        let parsed = parse_args(json!({
             "questions": [
-                { "id": "M1", "title": "a", "kind": "enum", "options": [{ "label": "x" }] }
+                { "id": "Q1", "title": "上传审批表", "kind": "enum",
+                  "options": [{ "label": "上传审批表", "opens_upload": true }] }
             ]
-        }));
-        assert!(short.is_err(), "enum needs 2..=6 options");
+        }))
+        .expect("one option is a complete question");
+        assert_eq!(parsed.questions[0].options.len(), 1);
+        assert!(parsed.questions[0].options[0].opens_upload);
+        assert!(parsed.questions[0].allow_other, "输入框仍是第二条路");
     }
 
     #[test]
     fn legacy_shape_still_requires_question_and_options() {
         assert!(parse_args(json!({ "options": [{ "label": "A" }, { "label": "B" }] })).is_err());
-        assert!(parse_args(json!({ "question": "选？", "options": [{ "label": "A" }] })).is_err());
+        assert!(parse_args(json!({ "question": "选？", "options": [] })).is_err());
+        // 老形状同样只挡空选项：一项折成一道题，输入框仍是第二条路。
+        let single = parse_args(json!({ "question": "选？", "options": [{ "label": "A" }] }))
+            .expect("legacy single option folds into one question");
+        assert_eq!(single.questions[0].options.len(), 1);
     }
 
     fn temp_root(name: &str) -> std::path::PathBuf {

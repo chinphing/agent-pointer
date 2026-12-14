@@ -50,5 +50,7 @@ objc2-app-kit = { version = "0.3", features = [
   "NSEvent",
   "NSPasteboard",
   "NSColor",
+  "block2",
 ] }
 objc2-foundation = "0.3"
+block2 = "0.6"

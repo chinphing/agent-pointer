@@ -575,6 +575,8 @@
     "optional": "Optional",
     "uploadHint": "After uploading the zip, click Publish so clients receive it. The package must contain SKILL.md.",
     "modelsWithProvider": "Models live with their provider — edit the provider under Providers to add or remove them",
+    "unpricedWarning": "These models have no rate configured and will not be distributed to clients: {models}. Set their rates under Billing → Model pricing.",
+    "goPricing": "Set rates",
     "needBaseUrl2": "Fill in baseUrl in the payload first",
     "deleteConfirm2": "Delete resource \"{name}\"? Grants are removed too.",
     "publishedV": "Published {v}",

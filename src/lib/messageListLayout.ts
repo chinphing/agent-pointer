@@ -14,6 +14,7 @@ import {
 } from './conversationTurns'
 import {
   agentTraceNeedsCollapsedSurface,
+  isAskUserToolCall,
   isCollapsedSurfaceToolCall,
   isPendingApprovalToolCall
 } from './messageTooling'
@@ -68,6 +69,8 @@ export type FlatEntry =
       compact?: boolean
       /** Collapsed projection: render reply body only (no process tools / thoughts). */
       contentOnly?: boolean
+      /** Collapsed projection: this entry is the turn's tail round and its `ask_user` card stays visible. */
+      tailAsk?: boolean
     }
   | { type: 'tool_run'; items: ToolRunItem[] }
   | {
@@ -563,7 +566,8 @@ function rebindFlatEntry(
       message,
       ...(trailingToolGroups ? { trailingToolGroups } : {}),
       ...(entry.compact ? { compact: true } : {}),
-      ...(entry.contentOnly ? { contentOnly: true } : {})
+      ...(entry.contentOnly ? { contentOnly: true } : {}),
+      ...(entry.tailAsk ? { tailAsk: true } : {})
     }
   }
   if (entry.type === 'tool_run') {
@@ -721,34 +725,78 @@ function entryIsInteractive(entry: FlatEntry): boolean {
   return false
 }
 
+function toolCallVisibleInCollapsed(
+  tc: ToolCall,
+  host: ChatMessage | undefined,
+  keepAsk: boolean
+): boolean {
+  return isCollapsedSurfaceToolCall(tc, host) || (keepAsk && isAskUserToolCall(tc))
+}
+
+function entryTailRoundHasAskUser(entry: FlatEntry): boolean {
+  if (entry.type === 'tool_run') {
+    for (let i = entry.items.length - 1; i >= 0; i -= 1) {
+      const item = entry.items[i]!
+      if (item.kind === 'tools') return item.group.toolCalls.some(isAskUserToolCall)
+    }
+    return false
+  }
+  if (entry.type !== 'message' || entry.message.role !== 'assistant') return false
+  const trailing = entry.trailingToolGroups ?? []
+  if (trailing.length > 0) {
+    return trailing[trailing.length - 1]!.toolCalls.some(isAskUserToolCall)
+  }
+  return (entry.message.toolCalls ?? []).some(isAskUserToolCall)
+}
+
+/** Turn's last assistant round, or null unless that round carries an `ask_user` call. */
+function turnTailAskEntry(entries: readonly FlatEntry[]): FlatEntry | null {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i]!
+    if (entry.type === 'task_board' || entry.type === 'context_compressing') continue
+    if (entry.type === 'message') {
+      const message = entry.message
+      if (entry.compact || message.role !== 'assistant') continue
+      if (isCompressionSummaryMessage(message)) continue
+      if (isEphemeralDesktopNoticeMessage(message)) continue
+      if (isToolRunContinuityGlue(message)) continue
+    }
+    return entryTailRoundHasAskUser(entry) ? entry : null
+  }
+  return null
+}
+
 function filterCollapsedSurfaceToolGroups(
-  groups: ToolRunGroup[] | undefined
+  groups: ToolRunGroup[] | undefined,
+  keepAsk = false
 ): ToolRunGroup[] | undefined {
   if (!groups?.length) return undefined
   const next = groups
     .map(group => ({
       ...group,
-      toolCalls: group.toolCalls.filter(tc => isCollapsedSurfaceToolCall(tc, group.message))
+      toolCalls: group.toolCalls.filter(tc => toolCallVisibleInCollapsed(tc, group.message, keepAsk))
     }))
     .filter(group => group.toolCalls.length > 0)
   return next.length > 0 ? next : undefined
 }
 
 /** True when projecting this kept entry will hide process UI (not just interactive tools). */
-function entryContributesHiddenProcess(entry: FlatEntry): boolean {
+function entryContributesHiddenProcess(entry: FlatEntry, keepAsk = false): boolean {
   if (entry.type === 'tool_run') {
     return entry.items.some(
       item => item.kind === 'tools'
-        && item.group.toolCalls.some(tc => !isCollapsedSurfaceToolCall(tc, item.group.message))
+        && item.group.toolCalls.some(tc => !toolCallVisibleInCollapsed(tc, item.group.message, keepAsk))
     )
   }
   if (entry.type !== 'message') return false
   if ((entry.trailingToolGroups ?? []).some(group =>
-    group.toolCalls.some(tc => !isCollapsedSurfaceToolCall(tc, group.message))
+    group.toolCalls.some(tc => !toolCallVisibleInCollapsed(tc, group.message, keepAsk))
   )) {
     return true
   }
-  if ((entry.message.toolCalls ?? []).some(tc => !isCollapsedSurfaceToolCall(tc, entry.message))) {
+  if ((entry.message.toolCalls ?? []).some(tc =>
+    !toolCallVisibleInCollapsed(tc, entry.message, keepAsk)
+  )) {
     return true
   }
   if ((entry.message.agentTrace?.length ?? 0) > 0) return true
@@ -763,7 +811,7 @@ function entryContributesHiddenProcess(entry: FlatEntry): boolean {
  * `run_subagent` hosts whose child still needs a surface (in-flight, or the
  * host already finished while the child is running / still asking).
  */
-function projectCollapsedEntry(entry: FlatEntry): FlatEntry {
+function projectCollapsedEntry(entry: FlatEntry, keepAsk = false): FlatEntry {
   if (entry.type === 'tool_run') {
     return {
       type: 'tool_run',
@@ -771,7 +819,7 @@ function projectCollapsedEntry(entry: FlatEntry): FlatEntry {
         .map(item => {
           if (item.kind !== 'tools') return item
           const toolCalls = item.group.toolCalls.filter(tc =>
-            isCollapsedSurfaceToolCall(tc, item.group.message)
+            toolCallVisibleInCollapsed(tc, item.group.message, keepAsk)
           )
           if (toolCalls.length === 0) return null
           return {
@@ -787,21 +835,26 @@ function projectCollapsedEntry(entry: FlatEntry): FlatEntry {
   if (entry.compact || isPrefixCompressionSummaryMessage(entry.message)) return entry
   if (isEphemeralDesktopNoticeMessage(entry.message)) return entry
 
-  const trailingToolGroups = filterCollapsedSurfaceToolGroups(entry.trailingToolGroups)
+  const trailingToolGroups = filterCollapsedSurfaceToolGroups(entry.trailingToolGroups, keepAsk)
   return {
     type: 'message',
     message: entry.message,
     contentOnly: true,
     ...(trailingToolGroups ? { trailingToolGroups } : {}),
-    ...(entry.compact ? { compact: true } : {})
+    ...(entry.compact ? { compact: true } : {}),
+    ...(keepAsk ? { tailAsk: true } : {})
   }
 }
 
-function projectCollapsedTurn(turn: ConversationTurn<FlatEntry>): ConversationTurn<FlatEntry> {
+function projectCollapsedTurn(
+  turn: ConversationTurn<FlatEntry>,
+  tailAsk: FlatEntry | null = null
+): ConversationTurn<FlatEntry> {
   let extraHidden = 0
   const collapsedEntries = turn.collapsedEntries.map(entry => {
-    if (entryContributesHiddenProcess(entry)) extraHidden += 1
-    return projectCollapsedEntry(entry)
+    const keepAsk = entry === tailAsk
+    if (entryContributesHiddenProcess(entry, keepAsk)) extraHidden += 1
+    return projectCollapsedEntry(entry, keepAsk)
   })
   // Drop tool_run shells that lost every tool after interactive filtering.
   const filtered = collapsedEntries.filter(entry =>
@@ -856,7 +909,16 @@ function buildTurnsForEntries(
   }).map(turn => {
     // Early-return full turns share the same array ref — leave them untouched.
     if (turn.collapsedEntries === turn.entries) return turn
-    return projectCollapsedTurn(turn)
+    const tailAsk = turnTailAskEntry(turn.entries)
+    if (!tailAsk) return projectCollapsedTurn(turn)
+    const collapsedEntries = turn.collapsedEntries.includes(tailAsk)
+      ? turn.collapsedEntries
+      : turn.entries.filter(entry => turn.collapsedEntries.includes(entry) || entry === tailAsk)
+    return projectCollapsedTurn({
+      ...turn,
+      collapsedEntries,
+      hiddenCount: turn.entries.length - collapsedEntries.length
+    }, tailAsk)
   })
 }
 

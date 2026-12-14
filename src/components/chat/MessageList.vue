@@ -18,7 +18,7 @@ import {
 } from '../../lib/compressionMessage'
 import { useSettingsStore } from '../../stores/settings'
 import { uiForMessageAgent, useAgentsCatalog } from '../../composables/useAgentUi'
-import { isCollapsedSurfaceToolCall, visibleToolCalls } from '../../lib/messageTooling'
+import { isAskUserToolCall, isCollapsedSurfaceToolCall, visibleToolCalls } from '../../lib/messageTooling'
 import {
   buildTurnSpawnPlan,
   scopedRowClosure,
@@ -2143,7 +2143,12 @@ const turnSpawnPlans = computed(() => {
         const rows = visibleToolsForMessage(entry.message, entry.message.toolCalls ?? [])
         addDrawn(
           entry.message.id,
-          entry.contentOnly ? rows.filter(tc => isCollapsedSurfaceToolCall(tc)) : rows
+          entry.contentOnly
+            ? rows.filter(tc =>
+                isCollapsedSurfaceToolCall(tc)
+                || (entry.tailAsk === true && isAskUserToolCall(tc))
+              )
+            : rows
         )
         for (const group of entry.trailingToolGroups ?? []) {
           addDrawn(group.message.id, visibleToolsForMessage(group.message, group.toolCalls))
@@ -2811,6 +2816,7 @@ function entrySpacing(
                 :message="entry.message"
                 :trailing-tool-groups="entry.trailingToolGroups"
                 :content-only="entry.contentOnly"
+                :tail-ask="entry.tailAsk"
                 :spawn-plan="turnSpawnPlans.get(row.turn.id) ?? null"
               />
             </div>

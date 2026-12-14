@@ -28,14 +28,11 @@ const rootClass = computed(() =>
 )
 
 /**
- * 行内变体用 invisible 而不是 hidden：按钮组的宽度一直占着，
- * hover 时只切换可见性，整行不会因为多出一排按钮而抖动。
+ * 只有 overlay 变体还有这层悬停按钮组。行内变体收成一个 ⋯ 菜单按钮：
+ * 一排按钮常驻占位（invisible）会吃掉 ~90px，胶囊只能拿到 280 里的一小半。
  */
-const hoverLayerClass = computed(() =>
-  props.variant === 'inline'
-    ? 'invisible group-hover/media-attachment:visible flex gap-1 bg-background/80 backdrop-blur-sm rounded-lg p-1 shadow border border-border'
-    : 'hidden group-hover/media-attachment:flex gap-1 bg-background/80 backdrop-blur-sm rounded-lg p-1 shadow border border-border'
-)
+const hoverLayerClass =
+  'hidden group-hover/media-attachment:flex gap-1 bg-background/80 backdrop-blur-sm rounded-lg p-1 shadow border border-border'
 
 /** 行内变体的菜单挂在行下方（绝对定位），不会把整行撑高。 */
 const sheetClass = computed(() =>
@@ -79,8 +76,9 @@ onBeforeUnmount(() => {
     :class="rootClass"
     :data-variant="variant"
   >
-    <!-- 桌面端：悬停浮层（与图片 / 视频原有的那层一致，触屏由样式隐藏）。 -->
+    <!-- overlay：桌面端悬停浮层（触屏由样式隐藏）。inline 不再摆一排按钮，只留下面的 ⋯。 -->
     <div
+      v-if="variant === 'overlay'"
       class="attachment-actions-hover"
       :class="hoverLayerClass"
     >
@@ -97,7 +95,7 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- 触屏 / 窄屏：没有可靠 hover，常驻 ⋯ 触发同一组动作。 -->
+    <!-- inline：常驻 ⋯ 菜单；overlay 只在触屏 / 窄屏显示（样式里切换）。 -->
     <button
       type="button"
       class="attachment-actions-trigger h-7 w-7 items-center justify-center rounded-lg border border-border bg-background/80 backdrop-blur-sm text-muted shadow transition-colors hover:text-foreground"
@@ -128,11 +126,16 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-/* 触屏 / 窄屏没有可靠的 hover：常驻悬停浮层会挡住附件本身，改成 ⋯ 触发。 */
+/* 紧凑行的动作只有 ⋯ 一个入口，桌面也常驻（占位从一排按钮的 ~90px 收到 28px）。 */
 .attachment-actions-trigger {
   display: none;
 }
 
+.attachment-actions-root[data-variant='inline'] .attachment-actions-trigger {
+  display: inline-flex;
+}
+
+/* 触屏 / 窄屏没有可靠的 hover：overlay 的悬停浮层会挡住附件本身，改成 ⋯ 触发。 */
 @media (hover: none), (pointer: coarse), (max-width: 767px) {
   .attachment-actions-hover {
     display: none !important;

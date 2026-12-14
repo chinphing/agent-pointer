@@ -21,6 +21,7 @@ const props = defineProps<{
   compact?: boolean
   trailingToolGroups?: { id: string; toolCalls: ToolCall[]; message: ChatMessage }[]
   contentOnly?: boolean
+  tailAsk?: boolean
   /** Turn-level spawn plan (P1): frames resolve by data ownership, not by this message. */
   spawnPlan?: TurnSpawnPlan | null
 }>()
@@ -76,6 +77,7 @@ const compactShell = computed(() => toolOnly.value || desktopNotice.value)
         :tool-only="toolOnly"
         :trailing-tool-groups="trailingToolGroups"
         :content-only="contentOnly"
+        :tail-ask="tailAsk"
         :spawn-plan="spawnPlan"
       />
     </div>

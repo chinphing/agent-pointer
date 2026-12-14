@@ -187,12 +187,26 @@ describe('UserMessageBubble attachment actions', () => {
     await flush()
 
     // 用户自己发的附件和助手侧一样，四类都挂同一组动作（以前音频 / 文件一个按钮都没有）。
-    expect(actionTitles(hoverHost(host))).toEqual([
-      `打开 ${kind.fileName}`,
+    if (hoverHost(host)) {
+      // 视频（以及有预览地址的图片）仍走 overlay 浮层。
+      expect(actionTitles(hoverHost(host))).toEqual([
+        `打开 ${kind.fileName}`,
+        '复制文件路径',
+        '显示文件位置'
+      ])
+      expect(touchTrigger(host)).not.toBeNull()
+      return
+    }
+    // 紧凑行只有一个常驻 ⋯ 菜单，桌面端不再摆一排 invisible 占位按钮。
+    const trigger = touchTrigger(host)
+    expect(trigger).not.toBeNull()
+    trigger!.click()
+    await flush()
+    expect(actionLabels(host.querySelector('.attachment-actions-sheet'))).toEqual([
+      '打开',
       '复制文件路径',
       '显示文件位置'
     ])
-    expect(touchTrigger(host)).not.toBeNull()
   })
 
   it('opens the same actions from the touch trigger', async () => {
@@ -223,7 +237,9 @@ describe('UserMessageBubble attachment actions', () => {
     )
     await flush()
 
-    expect(actionTitles(hoverHost(host))).toEqual(['打开 a.png'])
+    touchTrigger(host)!.click()
+    await flush()
+    expect(actionLabels(host.querySelector('.attachment-actions-sheet'))).toEqual(['打开'])
   })
 
   it('uses the web download action instead of open on the web runtime', async () => {
@@ -233,7 +249,12 @@ describe('UserMessageBubble attachment actions', () => {
     )
     await flush()
 
-    expect(actionTitles(hoverHost(host))).toEqual(['下载 a.png', '复制文件路径'])
+    touchTrigger(host)!.click()
+    await flush()
+    expect(actionLabels(host.querySelector('.attachment-actions-sheet'))).toEqual([
+      '下载',
+      '复制文件路径'
+    ])
   })
 
   it('runs the matching handler for each action', async () => {
@@ -242,19 +263,22 @@ describe('UserMessageBubble attachment actions', () => {
     )
     await flush()
 
-    const [open, copy, reveal] = [
-      ...hoverHost(host)!.querySelectorAll('button')
-    ] as HTMLElement[]
-    open.click()
-    await flush()
+    // 紧凑行的动作在 ⋯ 菜单里：每次点开菜单再点一项（选完会自动收起）。
+    const runAction = async (index: number) => {
+      touchTrigger(host)!.click()
+      await flush()
+      const sheet = host.querySelector('.attachment-actions-sheet')!
+      ;(sheet.querySelectorAll('button')[index] as HTMLElement).click()
+      await flush()
+    }
+
+    await runAction(0)
     expect(hoisted.openPathWithDefaultApp).toHaveBeenCalledWith(HOST_PATH)
 
-    copy.click()
-    await flush()
+    await runAction(1)
     expect(hoisted.writeClipboardText).toHaveBeenCalledWith(HOST_PATH)
 
-    reveal.click()
-    await flush()
+    await runAction(2)
     // 命令线程没有会话绑定：会话 id 必须一起传下去，后端才能重放环境。
     expect(hoisted.revealInFinder).toHaveBeenCalledWith(HOST_PATH, 'c1')
   })
@@ -267,7 +291,12 @@ describe('UserMessageBubble attachment actions', () => {
     await flush()
 
     // 两边都走 lib/attachmentActions 的同一份实现：动作、顺序、文案必须一致。
-    expect(actionTitles(hoverHost(userHost))).toEqual(actionTitles(hoverHost(galleryHost)))
+    touchTrigger(userHost)!.click()
+    touchTrigger(galleryHost)!.click()
+    await flush()
+    expect(actionLabels(userHost.querySelector('.attachment-actions-sheet'))).toEqual(
+      actionLabels(galleryHost.querySelector('.attachment-actions-sheet'))
+    )
   })
 
   it('keeps the video overlay and moves compact-row actions inline', async () => {
@@ -295,9 +324,12 @@ describe('UserMessageBubble attachment actions', () => {
     const fileRoot = row.querySelector('.attachment-actions-root') as HTMLElement
     expect(fileRoot.dataset.variant).toBe('inline')
     expect(fileRoot.className).not.toContain('absolute')
-    // 动作内容不随变体改变：还是同一组。
-    expect(actionTitles(hoverHost(row))).toEqual([
-      '打开 报表.xlsx',
+    // 动作内容不随变体改变：还是同一组，只是收进了 ⋯ 菜单。
+    expect(hoverHost(row)).toBeNull()
+    touchTrigger(row)!.click()
+    await flush()
+    expect(actionLabels(row.querySelector('.attachment-actions-sheet'))).toEqual([
+      '打开',
       '复制文件路径',
       '显示文件位置'
     ])

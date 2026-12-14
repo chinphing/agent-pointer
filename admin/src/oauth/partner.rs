@@ -73,6 +73,21 @@ pub async fn llm_credentials(
     Ok(Json(body))
 }
 
+/// 当前用户的目录哈希，与 `/auth/partner/llm-credentials` 下发的 `modelCatalogHash`
+/// 同源（同一个 `build_for_user` 计算），客户端据此判断「平台目录变了、要重拉凭证」。
+///
+/// 取不到时返回 `None`：余额 / 用量响应照常返回，不能因为算哈希失败把余额闸门
+/// 或计费上报打挂（旧客户端也容忍缺这个字段）。
+async fn catalog_hash_for(state: &Shared, user_id: &str) -> Option<String> {
+    match credentials::build_for_user(&state.store, &state.config.tenant_id, user_id).await {
+        Ok(creds) => creds.model_catalog_hash,
+        Err(err) => {
+            log::warn!("partner: model catalog hash unavailable user={user_id}: {err:#}");
+            None
+        }
+    }
+}
+
 pub async fn balance(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -87,10 +102,14 @@ pub async fn balance(
         &month_prefix(now_ts()),
     )
     .await?;
-    Ok(Json(json!({
+    let mut body = json!({
         "balance_yuan": billing::yuan_string(balance),
         "token_quota_exhausted": balance <= 0 || q.blocks(),
-    })))
+    });
+    if let Some(hash) = catalog_hash_for(&state, &user.id).await {
+        body["model_catalog_hash"] = json!(hash);
+    }
+    Ok(Json(body))
 }
 
 #[derive(Debug, Deserialize, serde::Serialize)]
@@ -227,6 +246,9 @@ async fn unbilled_usage_response(
         "balance_yuan": billing::yuan_string(balance),
         "token_quota_exhausted": balance <= 0 || q.blocks(),
     });
+    if let Some(hash) = catalog_hash_for(state, user_id).await {
+        out["model_catalog_hash"] = json!(hash);
+    }
     if let Some(warning) = warning {
         out["warning"] = json!(warning);
     }
@@ -364,12 +386,16 @@ pub async fn token_usage(
     )
     .await?;
 
-    Ok(Json(json!({
+    let mut body = json!({
         "id": user.id,
         "received": true,
         "balance_yuan": billing::yuan_string(balance),
         "token_quota_exhausted": balance <= 0 || q.blocks(),
-    })))
+    });
+    if let Some(hash) = catalog_hash_for(&state, &user.id).await {
+        body["model_catalog_hash"] = json!(hash);
+    }
+    Ok(Json(body))
 }
 
 /// `GET /auth/me`：给客户端展示「我是谁、还剩多少额度」。
@@ -680,6 +706,140 @@ mod tests {
         assert!(
             body.0.get("modelCatalog").is_some(),
             "modelCatalog 字段应保留"
+        );
+    }
+
+    /// 余额 / 用量上报响应都要带 `model_catalog_hash`（与 llm-credentials 的
+    /// `modelCatalogHash` 同一个值）：客户端每轮靠它判断平台目录有没有变。
+    ///
+    /// 全局环境锁故意持有到用例结束（跨 await）：解密依赖进程级环境变量，
+    /// 不这么做会和 crypto 用例互相污染；测试跑在 current_thread 上，clippy 这条是误报。
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn balance_and_usage_responses_carry_model_catalog_hash() {
+        use crate::grants::{self, Principal};
+        use crate::resources;
+
+        let _env = crate::test_support::env_lock();
+        let (state, uid) = state_with_user().await;
+        let access = sessions::create(&state.store, &uid, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("access");
+
+        let enc = crate::crypto::encrypt_secret("sk-test").expect("encrypt");
+        let provider = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_PROVIDER,
+            "qwen",
+            "通义",
+            "",
+            None,
+            r#"{"baseUrl":"https://example.invalid/v1"}"#,
+            Some(&enc),
+        )
+        .await
+        .expect("provider");
+        resources::set_enabled(&state.store, &provider.id, true)
+            .await
+            .expect("enable provider");
+        let model = resources::create(
+            &state.store,
+            DEFAULT_TENANT,
+            resources::KIND_MODEL,
+            "m1",
+            "m1",
+            "",
+            Some(&provider.id),
+            "{}",
+            None,
+        )
+        .await
+        .expect("model");
+        resources::set_enabled(&state.store, &model.id, true)
+            .await
+            .expect("enable model");
+        crate::billing::set_price(
+            &state.store,
+            DEFAULT_TENANT,
+            "m1",
+            crate::billing::Ratio::from_ratio(1.0),
+        )
+        .await
+        .expect("price");
+        grants::replace_grants(
+            &state.store,
+            &provider.id,
+            &[Principal::User(uid.clone())],
+        )
+        .await
+        .expect("grant");
+
+        let creds = llm_credentials(State(state.clone()), bearer(&access))
+            .await
+            .expect("credentials");
+        let hash = creds.0["modelCatalogHash"]
+            .as_str()
+            .expect("llm-credentials 必须带 modelCatalogHash")
+            .to_string();
+        assert_eq!(hash.len(), 16);
+
+        let bal = balance(State(state.clone()), bearer(&access))
+            .await
+            .expect("balance");
+        assert_eq!(
+            bal.0["model_catalog_hash"].as_str(),
+            Some(hash.as_str()),
+            "balance 响应必须带目录哈希"
+        );
+
+        // 未计费路径（自带 key）：走 unbilled_usage_response
+        let unbilled = token_usage(
+            State(state.clone()),
+            bearer(&access),
+            json_report_request(&UsageReport {
+                model: "m1".into(),
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                thinking_tokens: 0,
+                cached_tokens: 0,
+                total_tokens: None,
+                day: Some("2026-11-07".into()),
+                request_id: Some("req-hash-unbilled".into()),
+                source: Some("user".into()),
+            }),
+        )
+        .await
+        .expect("unbilled report");
+        assert_eq!(unbilled.0["billed"], false);
+        assert_eq!(
+            unbilled.0["model_catalog_hash"].as_str(),
+            Some(hash.as_str()),
+            "未计费的用量上报响应也必须带目录哈希"
+        );
+
+        // 正常计费路径
+        let paid = token_usage(
+            State(state.clone()),
+            bearer(&access),
+            json_report_request(&UsageReport {
+                model: "m1".into(),
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                thinking_tokens: 0,
+                cached_tokens: 0,
+                total_tokens: None,
+                day: Some("2026-11-07".into()),
+                request_id: Some("req-hash-paid".into()),
+                source: Some("platform".into()),
+            }),
+        )
+        .await
+        .expect("paid report");
+        assert_eq!(
+            paid.0["model_catalog_hash"].as_str(),
+            Some(hash.as_str()),
+            "计费成功的用量上报响应也必须带目录哈希"
         );
     }
 

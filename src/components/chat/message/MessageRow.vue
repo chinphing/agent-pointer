@@ -15,6 +15,8 @@ defineProps<{
   trailingToolGroups?: { id: string; toolCalls: ToolCall[]; message: ChatMessage }[]
   /** Collapsed turn: final reply body only (no process chrome). */
   contentOnly?: boolean
+  /** Collapsed turn: tail round is an `ask_user` call — keep its card visible. */
+  tailAsk?: boolean
   /** Turn-level spawn plan (P1): frames resolve by data ownership, not by this message. */
   spawnPlan?: TurnSpawnPlan | null
 }>()
@@ -30,6 +32,7 @@ defineProps<{
     :compact="compact"
     :trailing-tool-groups="trailingToolGroups"
     :content-only="contentOnly"
+    :tail-ask="tailAsk"
     :spawn-plan="spawnPlan"
   />
   <template v-else-if="message.role === 'tool'" />

@@ -118,6 +118,17 @@ function actionLabels(host: Element | null): string[] {
   )
 }
 
+/** 紧凑行：点开 ⋯ 菜单，返回菜单里的按钮（桌面 / 触屏同一条路径）。 */
+async function menuButtons(host: HTMLElement): Promise<HTMLElement[]> {
+  const trigger = touchTrigger(host)
+  expect(trigger).not.toBeNull()
+  trigger!.click()
+  await flush()
+  const sheet = host.querySelector('.attachment-actions-sheet') as HTMLElement | null
+  expect(sheet).not.toBeNull()
+  return [...sheet!.querySelectorAll('button')] as HTMLElement[]
+}
+
 beforeEach(() => {
   applyUiLocale('zh-CN')
   hoisted.chatState.currentId = 'c1'
@@ -145,11 +156,15 @@ describe('ChatMessageMediaGallery attachment actions', () => {
     await flush()
 
     // 四类附件同一组动作：打开（桌面端）/ 复制路径 / 显示文件位置。
-    expect(actionTitles(hoverHost(host))).toEqual([
-      `打开 ${kind.fileName}`,
+    // 没有预览地址的图片 / 视频和音频 / 文件都落到紧凑行，动作收在常驻 ⋯ 菜单里。
+    expect(hoverHost(host)).toBeNull()
+    const buttons = await menuButtons(host)
+    expect(actionLabels(host.querySelector('.attachment-actions-sheet'))).toEqual([
+      '打开',
       '复制文件路径',
       '显示文件位置'
     ])
+    expect(buttons).toHaveLength(3)
   })
 
   it('keeps the desktop overlay hover-only and always renders the touch trigger', async () => {
@@ -214,10 +229,17 @@ describe('ChatMessageMediaGallery attachment actions', () => {
       // 不再是绝对定位的浮层 —— 这正是文件名被盖住的原因。
       expect(root.className).not.toContain('absolute')
       expect(root.className).not.toContain('right-2')
-      // 按钮组的宽度一直占着，hover 只切可见性，整行不抖。
-      expect(hoverHost(row)!.classList.contains('invisible')).toBe(true)
-      expect(hoverHost(row)!.classList.contains('group-hover/media-attachment:visible')).toBe(true)
-      expect(touchTrigger(row)).not.toBeNull()
+      // 桌面端也只留一个 ⋯：不再有一排 invisible 占位按钮吃掉 ~90px。
+      expect(hoverHost(row)).toBeNull()
+      const trigger = touchTrigger(row)
+      expect(trigger).not.toBeNull()
+      trigger!.click()
+      await flush()
+      expect(actionLabels(row.querySelector('.attachment-actions-sheet'))).toEqual([
+        '打开',
+        '复制文件路径',
+        '显示文件位置'
+      ])
     }
   )
 
@@ -298,7 +320,8 @@ describe('ChatMessageMediaGallery attachment actions', () => {
     await flush()
 
     // 容器档位：后端不给 localAbsPath，会话侧也拿不到本机地址 → 只剩「打开」。
-    expect(actionTitles(hoverHost(host))).toEqual(['打开 a.png'])
+    await menuButtons(host)
+    expect(actionLabels(host.querySelector('.attachment-actions-sheet'))).toEqual(['打开'])
     expect(host.textContent).toContain('a.png')
   })
 
@@ -308,24 +331,30 @@ describe('ChatMessageMediaGallery attachment actions', () => {
     await flush()
 
     // 网页端：动作是「下载」，本机路径还在所以仍可复制，但没有 Finder。
-    expect(actionTitles(hoverHost(host))).toEqual(['下载 a.png', '复制文件路径'])
+    await menuButtons(host)
+    expect(actionLabels(host.querySelector('.attachment-actions-sheet'))).toEqual([
+      '下载',
+      '复制文件路径'
+    ])
   })
 
   it('runs the matching handler for each action', async () => {
     const host = mountGallery([attachment({ localAbsPath: HOST_PATH })])
     await flush()
 
-    const [open, copy, reveal] = [...hoverHost(host)!.querySelectorAll('button')] as HTMLElement[]
-    open.click()
-    await flush()
+    const runAction = async (index: number) => {
+      const buttons = await menuButtons(host)
+      buttons[index]!.click()
+      await flush()
+    }
+
+    await runAction(0)
     expect(hoisted.openPathWithDefaultApp).toHaveBeenCalledWith(HOST_PATH)
 
-    copy.click()
-    await flush()
+    await runAction(1)
     expect(hoisted.writeClipboardText).toHaveBeenCalledWith(HOST_PATH)
 
-    reveal.click()
-    await flush()
+    await runAction(2)
     // 命令线程没有会话绑定：会话 id 必须一起传下去，后端才能重放环境。
     expect(hoisted.revealInFinder).toHaveBeenCalledWith(HOST_PATH, 'c1')
   })
@@ -343,10 +372,13 @@ describe('ChatMessageMediaGallery attachment actions', () => {
     await flush()
 
     expect(host.textContent).toContain('文件已不存在')
-    const titles = actionTitles(hoverHost(host))
-    expect(titles).toHaveLength(1)
+    // 文件胶囊是紧凑行，动作在 ⋯ 菜单里。
+    touchTrigger(host)!.click()
+    await flush()
+    const labels = actionLabels(host.querySelector('.attachment-actions-sheet'))
+    expect(labels).toEqual(['复制文件路径'])
     // 「打开」和「显示文件位置」都收起来了，只剩复制路径。
-    expect(titles[0]).not.toContain('Finder')
+    expect(labels[0]).not.toContain('Finder')
     expect(hoisted.missingLocalPaths).toHaveBeenCalledWith([HOST_PATH])
   })
 
@@ -356,8 +388,8 @@ describe('ChatMessageMediaGallery attachment actions', () => {
     const host = mountGallery([attachment({ localAbsPath: HOST_PATH })])
     await flush()
 
-    const [open] = [...hoverHost(host)!.querySelectorAll('button')] as HTMLElement[]
-    open.click()
+    const [open] = await menuButtons(host)
+    open!.click()
     await flush()
 
     expect(hoisted.chatState.showUiToast).toHaveBeenCalledWith('文件已不存在', 'error')

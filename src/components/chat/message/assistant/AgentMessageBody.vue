@@ -13,7 +13,7 @@ import { useMarkdownSvgs } from '../../../../composables/useMarkdownSvgs'
 import { useMarkdownMermaid } from '../../../../composables/useMarkdownMermaid'
 import { useMarkdownExternalLinks } from '../../../../composables/useMarkdownExternalLinks'
 import { useMarkdownAsk } from '../../../../composables/useMarkdownAsk'
-import { isCollapsedSurfaceToolCall, visibleToolCalls, toolCallBaseName } from '../../../../lib/messageTooling'
+import { isAskUserToolCall, isCollapsedSurfaceToolCall, visibleToolCalls, toolCallBaseName } from '../../../../lib/messageTooling'
 import type { ResolvedAgentUi } from '../../../../lib/agentUi'
 import { isGenerationCancelledMessage, isMessageStreaming } from '../../../../lib/assistantMessageKind'
 import ModelThoughtPanels from './ModelThoughtPanels.vue'
@@ -52,6 +52,8 @@ const props = defineProps<{
   trailingToolGroups?: { id: string; toolCalls: ToolCall[]; message: ChatMessage }[]
   /** Collapsed turn: reply body only; hide process tools / thoughts / reasoning. */
   contentOnly?: boolean
+  /** Collapsed turn: tail round is an `ask_user` call — keep its card visible. */
+  tailAsk?: boolean
 }>()
 
 const bodyRef = ref<HTMLElement | null>(null)
@@ -200,7 +202,10 @@ const tools = computed(() => {
     props.messageUi.showNonSidecarToolCalls !== false
   )
   return props.contentOnly
-    ? visible.filter(tc => isCollapsedSurfaceToolCall(tc, props.leadMessage))
+    ? visible.filter(tc =>
+        isCollapsedSurfaceToolCall(tc, props.leadMessage)
+        || (props.tailAsk === true && isAskUserToolCall(tc))
+      )
     : visible
 })
 
@@ -289,7 +294,10 @@ function trailingToolsForGroup(group: { toolCalls: ToolCall[]; message: ChatMess
     props.messageUi.showNonSidecarToolCalls !== false
   )
   return props.contentOnly
-    ? visible.filter(tc => isCollapsedSurfaceToolCall(tc, group.message))
+    ? visible.filter(tc =>
+        isCollapsedSurfaceToolCall(tc, group.message)
+        || (props.tailAsk === true && isAskUserToolCall(tc))
+      )
     : visible
 }
 

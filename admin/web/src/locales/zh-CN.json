@@ -575,6 +575,8 @@
     "optional": "可选",
     "uploadHint": "上传 zip 后需要点「发布」，员工端才会拿到。包必须包含 SKILL.md，",
     "modelsWithProvider": "模型跟着服务商配 —— 到「模型服务」里编辑对应服务商即可增删",
+    "unpricedWarning": "以下模型还没配费率，不会下发给客户端：{models}。请到「计费 → 模型单价」设置费率。",
+    "goPricing": "去配单价",
     "needBaseUrl2": "先填 payload 里的 baseUrl",
     "deleteConfirm2": "删除资源「{name}」？授权关系会一并清除。",
     "publishedV": "已发布 {v}",

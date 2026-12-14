@@ -114,7 +114,7 @@
 
 ## 询问用户条（`AskUserBanner`）
 
-**子 Agent** 的 `ask_user` 不再靠「保留帧 / 宿主行」外显，改由**输入框上方的固定条**承载（与后台任务条 / 待发队列同一叠放区）。主 Agent 自己的询问**不进这条**：它的卡片本来就渲染在消息里、用户可见，再进条上就是重复。
+**子 Agent** 的 `ask_user` 不再靠「保留帧 / 宿主行」外显，改由**输入框上方的固定条**承载（与后台任务条 / 待发队列同一叠放区）。主 Agent 自己的询问**不进这条**：它的卡片本来就渲染在消息里、用户可见，再进条上就是重复。回合收起时，若**最后一轮**是 `ask_user` 调用，该条目像最终正文一样保留（`tailAsk`），询问卡片仍可见；中间轮次的 `ask_user` 随过程收起。
 
 - 挂载：`Composer.vue` 的 `chat-column` 内、`<BackgroundJobsPanel>` / `<OutboundQueuePanel>` 之上、输入框 shell 之上（D-C1 反转：不在消息区顶部）。`placement="inline"` 的欢迎页输入框同样生效；条自身只留 `mb-2`，宽度由 `chat-column` 决定。
 - 外框：**不额外套壳**——直接用 `AskUserOptions` 的标准 `ask_user` 卡片（`.fence-block` + `.fence-block-header`，与消息内卡片同一套头部样式，**头部样式不得改**）；条自身只留 `mb-2`，「还有 N 条待回答」/「已选择 X」是卡片上方的灰色小字，不带框。

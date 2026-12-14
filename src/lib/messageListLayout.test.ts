@@ -328,7 +328,7 @@ describe('collapsed turn projection', () => {
     expect(turn.hiddenCount).toBeGreaterThan(0)
   })
 
-  it('drops pending ask_user from the collapsed turn (the top banner owns it)', () => {
+  it('keeps a tail ask_user as the final body of the collapsed turn', () => {
     const ask: ChatMessage = {
       id: 'ask1',
       role: 'assistant',
@@ -355,13 +355,120 @@ describe('collapsed turn projection', () => {
     })
     const turn = result.turns[0]!
     expect(turn.state).toBe('active')
-    // ask_user is attached as trailingToolGroups on the preceding assistant row,
-    // but it no longer keeps that row (or its tool group) alive.
+    // ask_user is attached as trailingToolGroups on the preceding assistant row;
+    // that row is the turn's tail round, so it stays with the ask card visible.
     const host = turn.collapsedEntries.find(
       (e): e is Extract<typeof e, { type: 'message' }> =>
         e.type === 'message' && e.message.id === 'a1'
     )
-    expect(host?.trailingToolGroups ?? []).toEqual([])
+    expect(host?.contentOnly).toBe(true)
+    expect(host?.tailAsk).toBe(true)
+    expect(host?.trailingToolGroups?.map(g => g.toolCalls.map(tc => tc.name))).toEqual([['ask_user']])
+    expect(turn.hiddenCount).toBe(0)
+  })
+
+  it('keeps a tail ask_user inside a tool_run entry', () => {
+    const ask: ChatMessage = {
+      id: 'ask1',
+      role: 'assistant',
+      content: '',
+      status: 'done',
+      createdAt: 3,
+      toolCalls: [{
+        id: 'tc-ask',
+        name: 'ask_user',
+        status: 'pending',
+        arguments: '{"prompt":"选哪个？"}'
+      }]
+    }
+    const result = buildMessageListLayout({
+      conversationId: 'c1',
+      messages: [user('u1', '报销'), ask],
+      deps: emptyDeps,
+      cache: null,
+      collapseActiveTurns: true
+    })
+    const turn = result.turns[0]!
+    const run = turn.collapsedEntries.find(e => e.type === 'tool_run')
+    expect(run).toBeTruthy()
+    if (!run || run.type !== 'tool_run') return
+    expect(run.items.map(item =>
+      item.kind === 'tools' ? item.group.toolCalls.map(tc => tc.name) : 'glue'
+    )).toEqual([['ask_user']])
+    expect(turn.hiddenCount).toBe(0)
+  })
+
+  it('drops an ask_user that is not the last round of the collapsed turn', () => {
+    const ask: ChatMessage = {
+      id: 'ask1',
+      role: 'assistant',
+      content: '',
+      status: 'done',
+      createdAt: 3,
+      toolCalls: [{
+        id: 'tc-ask',
+        name: 'ask_user',
+        status: 'pending',
+        arguments: '{"prompt":"选哪个？"}'
+      }]
+    }
+    const result = buildMessageListLayout({
+      conversationId: 'c1',
+      messages: [
+        user('u1', '报销'),
+        assistant('a1', '请选择经费'),
+        ask,
+        assistant('a2', '好的，选 A')
+      ],
+      deps: emptyDeps,
+      cache: null,
+      collapseActiveTurns: true
+    })
+    const turn = result.turns[0]!
+    const hasAsk = turn.collapsedEntries.some(entry =>
+      entry.type === 'tool_run'
+        ? entry.items.some(i => i.kind === 'tools' && i.group.toolCalls.some(tc => tc.name === 'ask_user'))
+        : entry.type === 'message' && (
+            (entry.message.toolCalls ?? []).some(tc => tc.name === 'ask_user')
+            || (entry.trailingToolGroups ?? []).some(g => g.toolCalls.some(tc => tc.name === 'ask_user'))
+          )
+    )
+    expect(hasAsk).toBe(false)
+  })
+
+  it('keeps an answered tail ask_user on a completed collapsed turn', () => {
+    const ask: ChatMessage = {
+      id: 'ask1',
+      role: 'assistant',
+      content: '',
+      status: 'done',
+      createdAt: 3,
+      toolCalls: [{
+        id: 'tc-ask',
+        name: 'ask_user',
+        status: 'success',
+        arguments: '{"prompt":"选哪个？"}',
+        result: '{"answers":{"Q1":"A"}}'
+      }]
+    }
+    const result = buildMessageListLayout({
+      conversationId: 'c1',
+      messages: [
+        user('u1', '报销'),
+        assistant('a1', '请选择经费'),
+        ask
+      ],
+      deps: emptyDeps,
+      cache: null
+    })
+    const turn = result.turns[0]!
+    expect(turn.state).toBe('completed')
+    const host = turn.collapsedEntries.find(
+      (e): e is Extract<typeof e, { type: 'message' }> =>
+        e.type === 'message' && e.message.id === 'a1'
+    )
+    expect(host?.tailAsk).toBe(true)
+    expect(host?.trailingToolGroups?.map(g => g.toolCalls.map(tc => tc.name))).toEqual([['ask_user']])
   })
 
   it('keeps in-flight run_subagent so nested coder ask_user can surface when collapsed', () => {

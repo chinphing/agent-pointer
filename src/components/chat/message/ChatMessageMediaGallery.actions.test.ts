@@ -348,6 +348,44 @@ describe('ChatMessageMediaGallery attachment actions', () => {
     ])
   })
 
+  it('does not repeat download in a web file capsule menu', async () => {
+    hoisted.tauri = false
+    const host = mountGallery([
+      attachment({
+        kind: 'file',
+        fileName: 'upgrade.sh',
+        mimeType: 'application/x-sh',
+        localAbsPath: HOST_PATH
+      })
+    ])
+    await flush()
+
+    // 胶囊本身就是下载按钮，菜单里不再重复一个「下载」。
+    const capsule = host.querySelector('.attachment-compact-file button') as HTMLElement
+    expect(capsule.textContent).toContain('下载')
+    await menuButtons(host)
+    expect(actionLabels(document.querySelector('.attachment-actions-sheet'))).toEqual([
+      '复制文件路径'
+    ])
+  })
+
+  it('drops the menu trigger when a web capsule has no other action', async () => {
+    hoisted.tauri = false
+    const host = mountGallery([
+      attachment({
+        kind: 'file',
+        fileName: 'upgrade.sh',
+        mimeType: 'application/x-sh',
+        storageRelPath: 'conv/upgrade.sh'
+      })
+    ])
+    await flush()
+
+    const capsule = host.querySelector('.attachment-compact-file button') as HTMLElement
+    expect(capsule.textContent).toContain('下载')
+    expect(host.querySelector('.attachment-actions-trigger')).toBeNull()
+  })
+
   it('runs the matching handler for each action', async () => {
     const host = mountGallery([attachment({ localAbsPath: HOST_PATH })])
     await flush()

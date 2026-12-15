@@ -1313,6 +1313,42 @@ async fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 在阻塞线程里重入当前 Web 请求的会话作用域。
+///
+/// `spawn_blocking` 不继承 tokio task-local：不重入时 `effective_settings()`
+/// 读不到平台下发的 API Key（前端一直显示「未配置 Key」），`active_platform_auth()`
+/// 也会退回进程级未登录状态（插件/技能列表被跳过）。
+async fn spawn_blocking_web<T, F>(
+    state: &ServerState,
+    f: F,
+) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    spawn_blocking_web_with(&state.core.platform_auth, f).await
+}
+
+async fn spawn_blocking_web_with<T, F>(
+    platform_auth: &std::sync::Arc<pointer_core::platform_auth::PlatformAuthManager>,
+    f: F,
+) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let ctx = pointer_core::web_request_auth::capture_web_session_auth(platform_auth);
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || match ctx {
+        Some(ctx) => handle.block_on(pointer_core::web_request_auth::run_with_optional_web_session(
+            Some(ctx),
+            || async move { f() },
+        )),
+        None => f(),
+    })
+    .await
+}
+
 async fn get_settings(
     State(state): State<ServerState>,
 ) -> Result<Json<WebEffectiveSettingsView>, ApiError> {
@@ -1323,7 +1359,7 @@ async fn get_settings(
     // 并发打这个接口，占住 async worker 就会让 `/api/health` 一起排队——所以进阻塞池。
     let user_id = platform_session_user_id(&state);
     let core = state.core.clone();
-    let view = tokio::task::spawn_blocking(move || {
+    let view = spawn_blocking_web(&state, move || {
         // 会话身份是线程槽，`spawn_blocking` 不继承，必须在闭包里重入。
         let _user_guard = pointer_core::session_user_env::SessionUserIdGuard::enter(user_id);
         core.effective_settings_view()
@@ -1344,13 +1380,12 @@ async fn update_user_settings(
     // 传原始 JSON 而不是反序列化后的 `UserSettings`：管理员只发部分字段时，
     // 后端要按「键是否存在」决定共享层字段是保留还是清空。
     // 写盘 + 迁移是同步 IO，进阻塞池。
-    let view = tokio::task::spawn_blocking(move || {
+    let view = spawn_blocking_web(&state, move || {
         let _user_guard = pointer_core::session_user_env::SessionUserIdGuard::enter(user_id);
         core.update_user_settings_from_json(&payload)
     })
     .await
-    .map_err(|e| ApiError(anyhow::anyhow!("settings task failed: {e}")))?
-    .map_err(ApiError)?;
+    .map_err(|e| ApiError(anyhow::anyhow!("settings task failed: {e}")))??;
     Ok(Json(WebEffectiveSettingsView(view)))
 }
 
@@ -1370,7 +1405,7 @@ async fn update_debug_session_settings(
     require_platform_access(&state)?;
     let core = state.core.clone();
     // 调试设置同样落到用户设置文件（同步写盘），进阻塞池。
-    let view = tokio::task::spawn_blocking(move || {
+    let view = spawn_blocking_web(&state, move || {
         core.update_debug_session_settings(settings)
             .map_err(|error| {
                 log::warn!("debug_session_settings: web update failed: {error:#}");
@@ -1413,7 +1448,7 @@ async fn list_skills(State(state): State<ServerState>) -> Result<Json<Vec<SkillD
     require_platform_access(&state)?;
     // 技能装配要扫盘（内置 + 用户 + 插件目录），同步 IO，进阻塞池。
     let core = state.core.clone();
-    let skills = tokio::task::spawn_blocking(move || core.skills_for_ui(false))
+    let skills = spawn_blocking_web(&state, move || core.skills_for_ui(false))
         .await
         .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
     Ok(Json(skills))
@@ -1424,7 +1459,7 @@ async fn reload_skill_meta(
 ) -> Result<Json<Vec<SkillDef>>, ApiError> {
     require_platform_access(&state)?;
     let core = state.core.clone();
-    let skills = tokio::task::spawn_blocking(move || core.skills_for_ui(true))
+    let skills = spawn_blocking_web(&state, move || core.skills_for_ui(true))
         .await
         .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
     Ok(Json(skills))
@@ -1440,7 +1475,7 @@ async fn list_available_skills(
     require_platform_access(&state)?;
     let core = state.core.clone();
     // 远端目录 + 本地落盘对比，可能走网络，进阻塞池。
-    let skills = tokio::task::spawn_blocking(move || core.available_org_skills_for_ui())
+    let skills = spawn_blocking_web(&state, move || core.available_org_skills_for_ui())
         .await
         .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
     Ok(Json(skills))
@@ -1454,7 +1489,7 @@ async fn get_effective_skill_ids(
     require_platform_access(&state)?;
     let agent_id = params.get("agentId").cloned().unwrap_or_default();
     let core = state.core.clone();
-    let result = tokio::task::spawn_blocking(move || core.effective_skill_ids_for_ui(&agent_id))
+    let result = spawn_blocking_web(&state, move || core.effective_skill_ids_for_ui(&agent_id))
         .await
         .map_err(|e| ApiError(anyhow::anyhow!("skills task failed: {e}")))??;
     Ok(Json(result))
@@ -1513,7 +1548,7 @@ async fn list_plugins(State(state): State<ServerState>) -> Result<Json<Vec<Plugi
     require_platform_access(&state)?;
     // 插件列表要扫盘（用户目录 + 服务端作用域），同步 IO，进阻塞池。
     let core = state.core.clone();
-    let views = tokio::task::spawn_blocking(move || {
+    let views = spawn_blocking_web(&state, move || {
         // 服务端作用域插件只给管理员看（只读）：普通用户的插件列表里不出现。
         let is_admin = core.is_admin_session();
         let mut records = core.plugin_list();
@@ -6391,5 +6426,57 @@ mod api_error_status_tests {
         assert!(msg.contains("invalid performanceMode"), "got {msg}");
         assert!(msg.contains("fast, standard, expert"), "got {msg}");
         assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[cfg(test)]
+mod web_scope_blocking_tests {
+    use super::spawn_blocking_web_with;
+    use pointer_core::platform_auth::{
+        PlatformAuthManager, PlatformLoginCredentials, PlatformSession, PlatformUserSummary,
+    };
+    use pointer_core::web_request_auth::{
+        run_scoped, scoped_login_creds, try_scoped_auth, WebSessionAuthKind,
+    };
+    use std::sync::Arc;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_blocking_web_preserves_scoped_login_creds() {
+        let auth = Arc::new(PlatformAuthManager::new());
+        auth.set_session(PlatformSession {
+            access_token: "access-test".into(),
+            refresh_token: String::new(),
+            expires_at: i64::MAX,
+            agent_id: String::new(),
+            user: PlatformUserSummary {
+                id: "admin".into(),
+                nickname: Some("admin".into()),
+                is_platform_admin: false,
+                included_tokens: 0,
+                consumed_tokens: 0,
+                token_quota_exhausted: false,
+            },
+        });
+        let creds = PlatformLoginCredentials {
+            api_key: Some("sk-test".into()),
+            ..Default::default()
+        };
+        let seen = run_scoped(auth.clone(), creds, WebSessionAuthKind::Platform, || async {
+            spawn_blocking_web_with(&auth, || {
+                (
+                    scoped_login_creds().and_then(|creds| creds.api_key),
+                    try_scoped_auth().and_then(|auth| auth.platform_user_id()),
+                )
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+        assert_eq!(seen.0.as_deref(), Some("sk-test"));
+        assert_eq!(
+            seen.1.as_deref(),
+            Some("admin"),
+            "管理员判定依赖 scoped auth 的 platform_user_id，不能丢"
+        );
     }
 }

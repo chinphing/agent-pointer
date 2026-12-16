@@ -55,6 +55,14 @@ export interface CreateCronJobInput {
 }
 
 export interface UpdateCronJobInput {
+  /** Editable content fields. Omit to leave unchanged. */
+  label?: string
+  promptText?: string
+  /** Empty string clears the stored agent (falls back to the default). */
+  leadAgentId?: string | null
+  /** Friendly schedule string (preferred) or 6-field cron. */
+  schedule?: string
+  cronExpr?: string
   enabled?: boolean
   /** Optional Run → IM deliver spec. Pass empty string to clear. */
   deliver?: string | null

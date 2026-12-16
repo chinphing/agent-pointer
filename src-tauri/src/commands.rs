@@ -2150,6 +2150,18 @@ pub fn create_cron_job(
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCronJobArgs {
     pub enabled: Option<bool>,
+    /// Editable content fields. Omitted = leave unchanged.
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub prompt_text: Option<String>,
+    #[serde(default)]
+    pub lead_agent_id: Option<String>,
+    /// Friendly schedule string (preferred) or 6-field cron.
+    #[serde(default)]
+    pub schedule: Option<String>,
+    #[serde(default)]
+    pub cron_expr: Option<String>,
     /// Optional Run → IM deliver spec. Pass empty string to clear.
     pub deliver: Option<String>,
     /// Optional per-job model tier. Pass empty string to clear the override,
@@ -2164,6 +2176,27 @@ pub fn update_cron_job(
     job_id: String,
     args: UpdateCronJobArgs,
 ) -> Result<pointer_core::conversation_store::cron_jobs::CronJobView, String> {
+    if args.label.is_some()
+        || args.prompt_text.is_some()
+        || args.lead_agent_id.is_some()
+        || args.schedule.is_some()
+        || args.cron_expr.is_some()
+    {
+        let schedule = args.schedule.as_deref().or(args.cron_expr.as_deref());
+        let fields = pointer_core::conversation_store::cron_jobs::UpdateCronJob {
+            label: args.label.as_deref(),
+            prompt_text: args.prompt_text.as_deref(),
+            lead_agent_id: args.lead_agent_id.as_deref(),
+            schedule,
+        };
+        let ok = state
+            .session_index
+            .cron_jobs_update_job(&job_id, &fields)
+            .map_err(|e| e.to_string())?;
+        if !ok {
+            return Err(format!("cron job not found: {job_id}"));
+        }
+    }
     if let Some(enabled) = args.enabled {
         let ok = state
             .session_index

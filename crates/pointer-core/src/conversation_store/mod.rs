@@ -1565,6 +1565,15 @@ impl ConversationStore {
         cron_jobs::delete(&conn, id)
     }
 
+    pub fn cron_jobs_update_job(
+        &self,
+        id: &str,
+        fields: &cron_jobs::UpdateCronJob<'_>,
+    ) -> Result<bool> {
+        let conn = self.db.conn.lock();
+        cron_jobs::update_job(&conn, id, fields)
+    }
+
     pub fn cron_jobs_update_deliver(&self, id: &str, deliver: Option<&str>) -> Result<bool> {
         let conn = self.db.conn.lock();
         cron_jobs::update_deliver(&conn, id, deliver)

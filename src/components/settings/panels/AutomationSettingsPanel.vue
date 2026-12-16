@@ -31,6 +31,7 @@ import type { AgentDef } from '../../../types/chat'
 import type {
   CronJob,
   CreateCronJobInput,
+  UpdateCronJobInput,
   CronDeliveryTarget,
   WebhookConfig,
   WebhookSource,
@@ -95,11 +96,19 @@ const form = ref({
 const creating = ref(false)
 const formError = ref<string | null>(null)
 
-/** Inline edit of deliver for an existing job. */
-const editingDeliverJobId = ref<string | null>(null)
-const editPushIm = ref(false)
-const editDeliverChannels = ref<string[]>([])
-const savingDeliver = ref(false)
+/** Inline detail/edit panel for an existing job. */
+const editingJobId = ref<string | null>(null)
+const editForm = ref({
+  label: '',
+  cronExpr: '',
+  promptText: '',
+  agentId: DEFAULT_LEAD_AGENT_ID,
+  pushIm: false,
+  deliverChannels: [] as string[],
+  performanceMode: ''
+})
+const editError = ref<string | null>(null)
+const savingEdit = ref(false)
 /** Job whose tier select is mid-PATCH (disables that one dropdown). */
 const savingPerformanceJobId = ref<string | null>(null)
 
@@ -220,10 +229,10 @@ function toggleFormChannel(channel: string, checked: boolean) {
 }
 
 function toggleEditChannel(channel: string, checked: boolean) {
-  const set = new Set(editDeliverChannels.value)
+  const set = new Set(editForm.value.deliverChannels)
   if (checked) set.add(channel)
   else set.delete(channel)
-  editDeliverChannels.value = [...set]
+  editForm.value.deliverChannels = [...set]
 }
 
 async function refreshJobs() {
@@ -281,7 +290,8 @@ function openCreateForm() {
   }
   formError.value = null
   showForm.value = true
-  editingDeliverJobId.value = null
+  editingJobId.value = null
+  editError.value = null
 }
 
 async function submitCreate() {
@@ -331,38 +341,75 @@ async function toggleEnabled(job: CronJob, enabled: boolean) {
   }
 }
 
-function openEditDeliver(job: CronJob) {
+function isCompletedOnce(job: CronJob): boolean {
+  return job.scheduleKind === 'once' && !job.enabled && !job.nextRunAtMs && !!job.lastRunAtMs
+}
+
+/** Schedule string to seed the editor: friendly raw for one-shot, cron otherwise. */
+function scheduleValue(job: CronJob): string {
+  if (job.scheduleKind === 'once') {
+    return (job.scheduleRaw ?? '').trim() || job.cronExpr
+  }
+  return job.cronExpr || (job.scheduleRaw ?? '')
+}
+
+function openEditJob(job: CronJob) {
   showForm.value = false
+  editError.value = null
   const channels = deliverToChannels(job.deliver)
-  editingDeliverJobId.value = job.id
-  editPushIm.value = channels.length > 0 || !!(job.deliver && job.deliver.trim())
-  editDeliverChannels.value = channels.length
-    ? channels
-    : defaultDeliverChannels()
+  editingJobId.value = job.id
+  editForm.value = {
+    label: job.label,
+    cronExpr: scheduleValue(job),
+    promptText: job.promptText,
+    agentId: job.leadAgentId || DEFAULT_LEAD_AGENT_ID,
+    pushIm: channels.length > 0 || !!(job.deliver && job.deliver.trim()),
+    deliverChannels: channels.length ? channels : defaultDeliverChannels(),
+    performanceMode: performanceModeValue(job.performanceMode)
+  }
 }
 
-function cancelEditDeliver() {
-  editingDeliverJobId.value = null
-  editPushIm.value = false
-  editDeliverChannels.value = []
+function cancelEditJob() {
+  editingJobId.value = null
+  editError.value = null
 }
 
-async function saveEditDeliver(job: CronJob) {
-  if (editPushIm.value && editDeliverChannels.value.length === 0) {
-    jobsError.value = t('settings.automation.channelRequired')
+async function submitEdit(job: CronJob) {
+  const label = editForm.value.label.trim()
+  const promptText = editForm.value.promptText.trim()
+  if (!label) { editError.value = t('settings.automation.nameRequired'); return }
+  if (!promptText) { editError.value = t('settings.automation.promptRequired'); return }
+  if (editForm.value.pushIm && editForm.value.deliverChannels.length === 0) {
+    editError.value = t('settings.automation.channelRequired')
     return
   }
-  savingDeliver.value = true
-  jobsError.value = null
+  const scheduleLocked = isCompletedOnce(job)
+  const nextSchedule = editForm.value.cronExpr.trim()
+  if (!scheduleLocked && !nextSchedule) {
+    editError.value = t('settings.automation.cronRequired')
+    return
+  }
+  const input: UpdateCronJobInput = {
+    label,
+    promptText,
+    leadAgentId: editForm.value.agentId || DEFAULT_LEAD_AGENT_ID,
+    deliver: channelsToDeliver(editForm.value.pushIm, editForm.value.deliverChannels) ?? '',
+    performanceMode: performanceModeValue(editForm.value.performanceMode)
+  }
+  if (!scheduleLocked && nextSchedule !== scheduleValue(job).trim()) {
+    input.schedule = nextSchedule
+    input.cronExpr = nextSchedule
+  }
+  savingEdit.value = true
+  editError.value = null
   try {
-    const deliver = channelsToDeliver(editPushIm.value, editDeliverChannels.value)
-    await updateCronJob(job.id, { deliver: deliver ?? '' })
-    cancelEditDeliver()
+    await updateCronJob(job.id, input)
+    cancelEditJob()
     await refreshJobs()
   } catch (e) {
-    jobsError.value = (e as Error).message
+    editError.value = (e as Error).message
   } finally {
-    savingDeliver.value = false
+    savingEdit.value = false
   }
 }
 
@@ -691,8 +738,9 @@ onMounted(() => {
               </select>
               <button
                 class="h-7 w-7 rounded-md border border-border hover:bg-hover inline-flex items-center justify-center text-muted cursor-pointer shrink-0"
-                :title="job.deliver ? t('settings.automation.editDelivery') : t('settings.automation.setDelivery')"
-                @click="openEditDeliver(job)"
+                :title="t('settings.automation.editJob')"
+                :aria-label="t('settings.automation.editJob')"
+                @click="openEditJob(job)"
               >
                 <Pencil class="w-3.5 h-3.5" />
               </button>
@@ -735,55 +783,95 @@ onMounted(() => {
             {{ t('settings.automation.deliveryFail', { error: job.lastDeliveryError }) }}
           </p>
           <div
-            v-if="editingDeliverJobId === job.id"
-            class="pl-11 pr-1 pb-1 space-y-2"
+            v-if="editingJobId === job.id"
+            class="pl-11 pr-1 pb-1 space-y-3"
+            data-testid="cron-job-editor"
           >
-            <label class="flex items-center gap-2 text-[12px] text-foreground cursor-pointer">
-              <input v-model="editPushIm" type="checkbox" class="rounded border-border" />
-              {{ t('settings.automation.pushIm') }}
-              <span
-                class="inline-flex items-center text-muted hover:text-foreground transition-colors cursor-help"
-                :title="DELIVER_HINT"
-              >
-                <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
-              </span>
-            </label>
-            <div v-if="editPushIm" class="space-y-1.5">
-              <label
-                v-for="dt in deliveryTargets"
-                :key="dt.channel"
-                class="flex items-center gap-2 text-[12px]"
-                :class="dt.bound ? 'text-foreground cursor-pointer' : 'text-muted cursor-not-allowed'"
-              >
-                <input
-                  type="checkbox"
-                  class="rounded border-border"
-                  :disabled="!dt.bound"
-                  :checked="editDeliverChannels.includes(dt.channel)"
-                  @change="toggleEditChannel(dt.channel, ($event.target as HTMLInputElement).checked)"
-                />
-                <span>{{ dt.label }}</span>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <label class="block">
+                <span class="text-[11px] text-muted">{{ t('settings.automation.name') }}</span>
+                <input v-model="editForm.label" class="input-base mt-1" :placeholder="t('settings.automation.namePlaceholder')" />
               </label>
-              <p v-if="deliveryTargets.length === 0" class="text-[11px] text-muted">
-                {{ t('settings.automation.noImChannel') }}
-              </p>
-              <p v-else-if="boundDeliveryTargets.length === 0" class="text-[11px] text-muted">
-                {{ t('settings.automation.bindImFirst') }}
-              </p>
+              <label class="block">
+                <span class="text-[11px] text-muted">{{ t('settings.automation.agent') }}</span>
+                <select v-model="editForm.agentId" class="input-base mt-1">
+                  <option v-for="a in agentOptions" :key="a.id" :value="a.id">{{ a.label }}</option>
+                </select>
+              </label>
+              <label class="block">
+                <span class="text-[11px] text-muted">{{ t('settings.automation.performanceMode') }}</span>
+                <select v-model="editForm.performanceMode" class="input-base mt-1" :title="PERFORMANCE_MODE_HINT">
+                  <option v-for="opt in PERFORMANCE_MODE_CHOICES" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+                </select>
+              </label>
             </div>
+            <label class="block">
+              <span class="text-[11px] text-muted">{{ t('settings.automation.prompt') }}</span>
+              <textarea v-model="editForm.promptText" rows="3" class="input-base mt-1 resize-y" :placeholder="t('settings.automation.promptPlaceholder')" />
+            </label>
+            <CronSchedulePicker v-if="!isCompletedOnce(job)" v-model="editForm.cronExpr" />
+            <p v-else class="text-[11px] text-muted">
+              {{ t('settings.automation.onceScheduleLocked') }}
+            </p>
+            <div class="space-y-2">
+              <label class="flex items-center gap-2 text-[12px] text-foreground cursor-pointer">
+                <input v-model="editForm.pushIm" type="checkbox" class="rounded border-border" />
+                {{ t('settings.automation.pushIm') }}
+                <span
+                  class="inline-flex items-center text-muted hover:text-foreground transition-colors cursor-help"
+                  :title="DELIVER_HINT"
+                >
+                  <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
+                </span>
+              </label>
+              <div v-if="editForm.pushIm" class="space-y-1.5 pl-0.5">
+                <label
+                  v-for="dt in deliveryTargets"
+                  :key="dt.channel"
+                  class="flex items-center gap-2 text-[12px]"
+                  :class="dt.bound ? 'text-foreground cursor-pointer' : 'text-muted cursor-not-allowed'"
+                >
+                  <input
+                    type="checkbox"
+                    class="rounded border-border"
+                    :disabled="!dt.bound"
+                    :checked="editForm.deliverChannels.includes(dt.channel)"
+                    @change="toggleEditChannel(dt.channel, ($event.target as HTMLInputElement).checked)"
+                  />
+                  <span>{{ dt.label }}</span>
+                </label>
+                <p v-if="deliveryTargets.length === 0" class="text-[11px] text-muted">
+                  {{ t('settings.automation.noImChannel') }}
+                </p>
+                <p v-else-if="boundDeliveryTargets.length === 0" class="text-[11px] text-muted">
+                  {{ t('settings.automation.bindImFirst') }}
+                </p>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 border-t border-border pt-2 text-[11px] text-muted">
+              <div class="truncate">{{ t('settings.automation.jobId') }}: <span class="text-foreground">{{ job.id }}</span></div>
+              <div>{{ t('settings.automation.createdAt') }}: <span class="text-foreground">{{ fmtMs(job.createdAtMs) }}</span></div>
+              <div>{{ t('settings.automation.nextRun', { when: fmtMs(job.nextRunAtMs) }) }}</div>
+              <div>{{ t('settings.automation.lastRun', { when: fmtMs(job.lastRunAtMs) }) }}</div>
+              <div v-if="job.currentSessionId" class="truncate sm:col-span-2">{{ t('settings.automation.currentSession') }}: <span class="text-foreground">{{ job.currentSessionId }}</span></div>
+            </div>
+            <p v-if="job.lastDeliveryError" class="text-[11px] text-warning">
+              {{ t('settings.automation.deliveryFail', { error: job.lastDeliveryError }) }}
+            </p>
+            <p v-if="editError" class="text-xs text-danger">{{ editError }}</p>
             <div class="flex items-center justify-end gap-2">
               <button
                 class="h-7 px-3 rounded-md bg-hover hover:bg-hover text-xs text-foreground cursor-pointer"
-                @click="cancelEditDeliver"
+                @click="cancelEditJob"
               >
                 {{ t('settings.automation.cancel') }}
               </button>
               <button
                 class="h-7 px-3 rounded-md bg-accent text-accent-foreground text-xs font-medium hover:opacity-95 cursor-pointer disabled:opacity-50"
-                :disabled="savingDeliver"
-                @click="saveEditDeliver(job)"
+                :disabled="savingEdit"
+                @click="submitEdit(job)"
               >
-                {{ savingDeliver ? t('settings.automation.saving') : t('common.save') }}
+                {{ savingEdit ? t('settings.automation.saving') : t('common.save') }}
               </button>
             </div>
           </div>

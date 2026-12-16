@@ -926,7 +926,7 @@
     "models": {
       "customServices": "自定义服务",
       "customServicesHint": "自行接入的 OpenAI 兼容服务",
-      "standaloneHint": "本实例模型服务；参数与能力与客户端自定义服务相同",
+      "standaloneHint": "自定义模型服务；参数与能力与客户端自定义服务相同",
       "addService": "添加服务",
       "defaultGlobal": "默认全局服务商",
       "setDefault": "设为默认",
@@ -934,6 +934,7 @@
       "noCustomHint": "点击上方「添加服务」开始配置",
       "platformServices": "平台服务",
       "platformHint": "登录后由平台下发，统一管理",
+      "platformConfigHint": "由 pointer-server.toml 的 [[llm_providers]] 配置，重启生效",
       "readonly": "只读",
       "noPlatform": "暂无平台模型服务",
       "noPlatformHint": "登录后由平台下发",

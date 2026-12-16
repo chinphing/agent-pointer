@@ -364,7 +364,7 @@ app_data_dir = "/var/lib/pointer-server"
 
 ## 7. 模型配置
 
-登录后打开 **设置 → 模型配置**，添加自定义服务（地址、模型名单、API Key、上下文、思考强度、`extra_body` 等），与桌面客户端自定义服务相同。不要在 TOML 或环境变量里配置模型；旧 `[llm]` / `POINTER_LLM_ACTIVE_PROVIDER` 已废弃。
+管理员在 `pointer-server.toml` 的 `[[llm_providers]]` 配置实例级模型服务（`id`、`name`、`base_url`、`models`、`api_key`），启动时加载到 platform 层；界面只读，普通用户看不到模型设置分区，未显式选择服务商/模型时回落第一个带密钥的服务商及其首个模型。管理员仍可在 **设置 → 模型配置 → 自定义服务** 添加仅属于自己用户设置的模型服务（地址、模型名单、API Key、上下文、思考强度、`extra_body` 等）。环境变量不提供模型配置；旧 `[llm]` / `POINTER_LLM_ACTIVE_PROVIDER` 已废弃。
 
 ---
 

@@ -237,13 +237,23 @@ The old `admin_token` is deprecated and ignored.
 
 ## Model configuration
 
-After signing in, open **Settings → Models → Custom services** and add at least one provider with its API Key. As with the desktop client's custom services you can configure:
+Model services have two layers:
 
-- Provider ID, name, API address, model list, key
-- Context, maximum output, thinking effort, vision and other capabilities
-- The extra parameter `extra_body` (root-level sampling parameters for local / vLLM, etc.) and per-model overrides
+- **Instance-wide platform services**: the administrator configures `[[llm_providers]]` in `pointer-server.toml`; restart to apply. Every signed-in user can use them in chat. They are read-only in the UI; ordinary users do not see the model settings section, while the administrator can view them and set a default under **Settings → Models**.
+- **Custom services**: after signing in, the administrator opens **Settings → Models → Custom services** and adds a provider with its API Key. As with the desktop client's custom services you can configure provider ID, name, API address, model list, key, context, maximum output, thinking effort, vision and other capabilities, the extra parameter `extra_body` (root-level sampling parameters for local / vLLM, etc.) and per-model overrides. Saving writes to that administrator's user settings; the key is stored encrypted and is not shared with other users.
 
-Saving writes to this machine's user settings, and the key is stored encrypted. Do not put models or keys in `pointer-server.toml`; the old `[llm]` section is ignored.
+Instance-level example:
+
+```toml
+[[llm_providers]]
+id = "qwen"
+name = "Qwen"
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+api_key = "sk-..."
+models = ["qwen3.5-plus"]
+```
+
+`api_key` is plain text in the configuration file; restrict file permissions. The old `[llm]` section is ignored.
 
 More parameter details are in [`../../llm/model-thinking-api.md`](../../zh-CN/llm/model-thinking-api.md).
 
@@ -347,7 +357,7 @@ The Web session is not signed in under standalone. Open the page and sign in wit
 
 ### Q: After signing in I cannot chat / there is no model
 
-Add a custom service and fill in the API Key under **Settings → Models**. An `[llm]` section in the configuration file no longer takes effect.
+Ask the administrator to configure `[[llm_providers]]` in `pointer-server.toml` and restart, or add a custom service and fill in the API Key under **Settings → Models**. The old `[llm]` section no longer takes effect.
 
 ---
 

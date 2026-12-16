@@ -565,6 +565,9 @@ impl ComputerState {
         // 走到宿主截屏：只有 local 会话（或 standalone 无记录）才允许。
         // headless 等沙箱会话没有桌面，截到的宿主屏幕不属于它，必须拒绝。
         crate::env::ensure_host_execution_allowed(conversation_id, "屏幕截图")?;
+        crate::agents::computer::control::require_host_display(&format!(
+            "capture_screen conversation_id={conversation_id}"
+        ))?;
         let t = Instant::now();
         let monitor_id = self.selected_monitor_id_for_conversation(conversation_id);
         log::info!(

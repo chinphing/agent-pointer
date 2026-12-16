@@ -7,6 +7,7 @@ use image::DynamicImage;
 use std::any::Any;
 #[cfg(target_os = "macos")]
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Instant;
 use xcap::Monitor;
 
@@ -50,6 +51,29 @@ impl MonitorSelector {
             Monitor::from_point(x, y).map_err(|e| anyhow!("no monitor at ({x}, {y}): {e}"))?;
         let info = monitor_info_from_xcap(&monitor)?;
         Ok((monitor, info))
+    }
+}
+
+static HOST_DISPLAY_PROBE: OnceLock<Result<(), String>> = OnceLock::new();
+
+fn host_display_probe() -> &'static Result<(), String> {
+    HOST_DISPLAY_PROBE.get_or_init(|| match Monitor::all() {
+        Ok(monitors) if !monitors.is_empty() => Ok(()),
+        Ok(_) => Err("no displays found".to_string()),
+        Err(err) => Err(format!("list monitors: {err}")),
+    })
+}
+
+/// 宿主是否有可用显示器。探测一次并缓存；容器 / 无 X server 时返回 `false`。
+pub fn host_display_available() -> bool {
+    host_display_probe().is_ok()
+}
+
+/// 宿主显示器探测失败的技术原因（日志用，不要直接展示给用户）。
+pub fn host_display_probe_error() -> Option<&'static str> {
+    match host_display_probe() {
+        Ok(()) => None,
+        Err(err) => Some(err.as_str()),
     }
 }
 

@@ -32,6 +32,7 @@ const HOST_PATTERNS: &[&str] = &[
     // 宿主截图层本身（xcap / CGEvent / osascript）。容器会话的帧来自执行环境，
     // 任何一次走到这里都是把 Mac 当成容器桌面 —— 这正是本守卫要防的原始故障。
     "screen::list_monitors",
+    "screen::host_display_available",
     "screen::current_pointer",
     "screen::primary_monitor_id",
     "screen::screenshot_for_selection",

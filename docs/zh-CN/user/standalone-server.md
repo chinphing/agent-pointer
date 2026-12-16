@@ -230,13 +230,23 @@ curl -X POST 'http://localhost:8787/api/auth/login/finish?provider=local_passwor
 
 ## 模型配置
 
-登录后打开 **设置 → 模型配置 → 自定义服务**，添加至少一个服务商并填写 API Key。与桌面客户端自定义服务相同，可配置：
+模型服务分两层：
 
-- 服务 ID、名称、API 地址、模型名单、密钥
-- 上下文、最大输出、思考强度、视觉等能力
-- 扩展参数 `extra_body`（本地 / vLLM 等根级采样参数）和单模型覆盖
+- **实例级平台服务**：管理员在 `pointer-server.toml` 的 `[[llm_providers]]` 配置，重启生效。所有登录用户都能在对话里使用；界面只读，普通用户看不到模型设置分区，管理员可在 **设置 → 模型配置** 查看并设为默认。
+- **自定义服务**：管理员登录后打开 **设置 → 模型配置 → 自定义服务**，添加服务商并填写 API Key。与桌面客户端自定义服务相同，可配置服务 ID、名称、API 地址、模型名单、密钥，以及上下文、最大输出、思考强度、视觉等能力，扩展参数 `extra_body`（本地 / vLLM 等根级采样参数）和单模型覆盖。保存后写入该管理员的用户设置，密钥加密存储，不共享给其他用户。
 
-保存后写入本机用户设置，密钥加密存储。不要在 `pointer-server.toml` 里写模型或密钥；旧版 `[llm]` 段会被忽略。
+实例级配置示例：
+
+```toml
+[[llm_providers]]
+id = "qwen"
+name = "千问"
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+api_key = "sk-..."
+models = ["qwen3.5-plus"]
+```
+
+`api_key` 明文写在配置文件里，请限制文件权限。旧版 `[llm]` 段会被忽略。
 
 更多参数说明见 [`../llm/model-thinking-api.md`](../llm/model-thinking-api.md)。
 
@@ -342,7 +352,7 @@ Standalone 下未登录 Web 会话。打开页面用账号密码 + 验证码登�
 
 ### Q: 登录后无法对话 / 没有模型
 
-在 **设置 → 模型配置** 添加自定义服务并填写 API Key。配置文件里的 `[llm]` 不会再生效。
+让管理员在 `pointer-server.toml` 配置 `[[llm_providers]]` 后重启，或在 **设置 → 模型配置** 添加自定义服务并填写 API Key。旧 `[llm]` 段不会生效。
 
 ---
 

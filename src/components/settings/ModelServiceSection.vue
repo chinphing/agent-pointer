@@ -43,7 +43,6 @@ const isStandalone = computed(() => platformAuth.isStandalone)
 // 分组只看 source：platform 归「平台服务」，其余（含缺 source、用户 fork）为自定义。
 const isPlatformProvider = (provider: ProviderConfig) => provider.source === 'platform'
 const platformProviders = computed(() => {
-  if (isStandalone.value) return []
   // 用户编辑平台注入项 = fork 到 user 层（同 id）。此时平台那条要被**遮蔽**，
   // 否则同一个服务商会在列表里出现两次（一条带 key、一条没有）。
   const userIds = new Set(
@@ -52,9 +51,7 @@ const platformProviders = computed(() => {
   return s.settings.providers.filter(p => isPlatformProvider(p) && !userIds.has(p.id))
 })
 const customProviders = computed(() =>
-  isStandalone.value
-    ? s.settings.providers
-    : s.settings.providers.filter(provider => !isPlatformProvider(provider))
+  s.settings.providers.filter(provider => !isPlatformProvider(provider))
 )
 /** 常用的四个直接露出来，其余收进「更多服务商」里，避免一次铺满 15 个。 */
 const PRIMARY_TEMPLATE_IDS: ReadonlySet<ProviderTemplateId> = new Set<ProviderTemplateId>([
@@ -330,7 +327,7 @@ function setProviderTemplate(template: ProviderTemplateId) {
 }
 
 function canEditProvider(provider: ProviderConfig) {
-  return !isPlatformProvider(provider) || isStandalone.value
+  return !isPlatformProvider(provider)
 }
 
 function startEditProvider(provider: ProviderConfig) {
@@ -651,7 +648,7 @@ defineExpose({
                 <Wrench class="w-3.5 h-3.5 text-accent" />
               </button>
               <button
-                v-if="!isPlatformProvider(p) || isStandalone"
+                v-if="!isPlatformProvider(p)"
                 type="button"
                 class="p-1.5 rounded-lg hover:bg-hover cursor-pointer transition-colors"
                 :title="t('settings.models.deleteNamed', { name: p.name })"
@@ -681,14 +678,19 @@ defineExpose({
       </div>
     </section>
 
-    <!-- 平台服务（下）：连官网时只读。standalone 全部列在上方自定义服务。 -->
-    <section v-if="!isStandalone" class="rounded-xl border border-border bg-card p-5 space-y-3">
+    <!-- 平台服务（下）：连官网或 standalone 配置下发时只读。 -->
+    <section
+      v-if="!isStandalone || platformProviders.length > 0"
+      class="rounded-xl border border-border bg-card p-5 space-y-3"
+    >
       <div class="flex items-center justify-between gap-3">
         <div>
           <h4 class="text-sm font-medium text-foreground flex items-center gap-2">
             <Cloud class="w-4 h-4 text-accent" />{{ t('settings.models.platformServices') }}
           </h4>
-          <p class="mt-1 text-[11px] text-muted">{{ t('settings.models.platformHint') }}</p>
+          <p class="mt-1 text-[11px] text-muted">
+            {{ isStandalone ? t('settings.models.platformConfigHint') : t('settings.models.platformHint') }}
+          </p>
         </div>
         <span class="shrink-0 px-2 py-0.5 rounded-full bg-muted/50 text-[10px] text-muted font-medium">{{ t('settings.models.readonly') }}</span>
       </div>

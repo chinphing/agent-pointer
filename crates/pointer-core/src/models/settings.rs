@@ -3811,6 +3811,14 @@ pub struct PlatformSettings {
     pub tier_defaults: serde_json::Value,
     #[serde(default, rename = "mediaOss")]
     pub media_oss: MediaOssConfig,
+    /// Platform provider IDs loaded from standalone `[[llm_providers]]`.
+    /// In-memory only; never serialized or persisted.
+    #[serde(skip)]
+    pub configured_llm_provider_ids: std::collections::HashSet<String>,
+    /// Set when `update_debug_session_settings` replaces platform providers;
+    /// debug providers must not become automatic defaults.
+    #[serde(skip)]
+    pub debug_session_providers: bool,
 }
 
 /// Process-local debug model configuration. This DTO must never be persisted.
@@ -4036,6 +4044,8 @@ impl Default for PlatformSettings {
             model_catalog: HashMap::new(),
             tier_defaults: serde_json::Value::Null,
             media_oss: MediaOssConfig::default(),
+            configured_llm_provider_ids: std::collections::HashSet::new(),
+            debug_session_providers: false,
         }
     }
 }
@@ -4306,10 +4316,35 @@ pub fn merge_user_platform(user: &UserSettings, platform: &PlatformSettings) -> 
         p.source = Some("platform".into());
         providers.push(p);
     }
+    let mut active_provider_id = user.active_provider_id.clone();
+    let mut model = user.model.clone();
+    if crate::deployment_mode::is_standalone() && !platform.debug_session_providers {
+        let active_missing = active_provider_id.trim().is_empty()
+            || !providers.iter().any(|provider| provider.id == active_provider_id);
+        if active_missing {
+            if let Some(provider) = providers.iter().find(|provider| {
+                provider.source.as_deref() == Some("platform")
+                    && platform
+                        .configured_llm_provider_ids
+                        .contains(provider.id.trim())
+                    && !provider.api_key.trim().is_empty()
+            }) {
+                active_provider_id = provider.id.clone();
+                if let Some(first_model) = provider
+                    .models
+                    .iter()
+                    .map(|model| model.trim())
+                    .find(|model| !model.is_empty())
+                {
+                    model = first_model.to_string();
+                }
+            }
+        }
+    }
     let mut settings = ModelSettings {
         providers,
-        active_provider_id: user.active_provider_id.clone(),
-        model: user.model.clone(),
+        active_provider_id,
+        model,
         api_key: String::new(),
         temperature: user.temperature,
         max_tokens: user.max_tokens,

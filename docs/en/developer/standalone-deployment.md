@@ -243,11 +243,30 @@ curl -X POST http://localhost:8787/api/license/reload
 
 ## Model configuration
 
-Standalone does **not** read models, addresses or API keys from `pointer-server.toml`: the configuration parser has no `[llm]` field, and unknown sections are silently dropped by serde — **an old `[llm]` section neither takes effect nor reports an error or a warning**; the old `POINTER_LLM_ACTIVE_PROVIDER` variable is likewise no longer mapped. Model services are configured only in **Settings**; see [`../user/model-providers.md`](../user/model-providers.md).
+### Instance-wide sharing (administrator)
 
-After logging in, open **Settings → Model configuration → Custom services**, the same as custom services in the desktop client: add a provider (id, name, API address, model list, key), plus context, max output, thinking effort, capability checkboxes, `extra_body` and per-model overrides. Saving goes through `updateUserSettings` and writes `user_settings.json`; the key is stored encrypted on disk as `enc:v1:`.
+The administrator writes `[[llm_providers]]` in `pointer-server.toml`; **restart to apply**. At startup they are loaded into the platform layer and shown as read-only **Platform services**, usable by every signed-in user in chat. Ordinary users do not see the model settings section; only the administrator can view them and set a default under **Settings → Models**.
 
-No platform provider/model is built in locally any more (`activeProviderId` / `model` default to empty). Until you add a service in the UI and fill in a key, chat is unavailable.
+```toml
+[[llm_providers]]
+id = "qwen"
+name = "Qwen"
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+api_key = "sk-..."
+models = ["qwen3.5-plus", "qwen3.5-max"]
+```
+
+- `id`, `name`, `base_url`, and `models` are required. Fields match the platform-delivered template and also accept camelCase such as `baseUrl` / `apiKey`. A model may be a string or an object carrying `max_tokens`, `supports_vision`, and similar fields.
+- `api_key` is plain text — restrict the permissions of `pointer-server.toml`; it is never logged or written to user settings.
+- When the list is non-empty, existing platform providers not listed are removed from the platform layer.
+- If an ordinary user's `activeProviderId` / `model` is empty, the first configured provider with a key and its first model are selected automatically; an administrator's explicit choice in the UI is preserved.
+- Read-only in the UI: configured platform services cannot be edited or deleted; change the TOML and restart.
+
+### Custom services (per user)
+
+After signing in, the administrator opens **Settings → Models → Custom services**, the same as custom services in the desktop client: add a provider (id, name, API address, model list, key), plus context, max output, thinking effort, capability checkboxes, `extra_body` and per-model overrides. Saving goes through `updateUserSettings` and writes that user's settings; the key is stored encrypted on disk as `enc:v1:` and is not shared with other users.
+
+The old `[llm]` section and `POINTER_LLM_ACTIVE_PROVIDER` are still ignored (neither takes effect nor reports an error or warning). Chat is unavailable until `[[llm_providers]]` is configured or a custom service is added.
 
 ---
 

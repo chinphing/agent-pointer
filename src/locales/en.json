@@ -926,7 +926,7 @@
     "models": {
       "customServices": "Custom services",
       "customServicesHint": "Your OpenAI-compatible endpoints",
-      "standaloneHint": "This instance’s model services; same params and capabilities as client custom services",
+      "standaloneHint": "Custom model services; same params and capabilities as client custom services",
       "addService": "Add service",
       "defaultGlobal": "Default global provider",
       "setDefault": "Set as default",
@@ -934,6 +934,7 @@
       "noCustomHint": "Click Add service above to start",
       "platformServices": "Platform services",
       "platformHint": "Issued by the platform after sign-in",
+      "platformConfigHint": "Configured via [[llm_providers]] in pointer-server.toml; restart to apply",
       "readonly": "Read-only",
       "noPlatform": "No platform model services",
       "noPlatformHint": "Issued by the platform after sign-in",

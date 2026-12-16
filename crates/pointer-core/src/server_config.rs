@@ -201,6 +201,18 @@ struct WebhooksSection {
     bearer_token: String,
 }
 
+/// `[[llm_providers]]`：standalone 实例级模型服务商配置。
+///
+/// 复用平台下发模板结构（`PlatformProviderTemplate`），额外带 `api_key`；
+/// 启动时加载到 platform 层，普通用户只读使用。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ConfiguredLlmProvider {
+    #[serde(default, rename = "apiKey", alias = "api_key")]
+    pub api_key: String,
+    #[serde(flatten)]
+    pub template: crate::platform_auth::PlatformProviderTemplate,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ServerConfigToml {
     #[serde(default)]
@@ -235,6 +247,9 @@ struct ServerConfigToml {
     /// 服务端作用域插件：`[plugins]`。
     #[serde(default)]
     plugins: PluginsSection,
+    /// standalone 实例级模型服务商：`[[llm_providers]]`。
+    #[serde(default)]
+    llm_providers: Vec<ConfiguredLlmProvider>,
 }
 
 /// `[plugins]`：服务端作用域插件（运维投放，只读，不参与用户级扫描）。
@@ -312,6 +327,9 @@ struct EnvironmentSection {
 /// P2b：全局 MCP server 声明 + 配置文件所在目录（相对 command 的解析基准）。
 static PARSED_MCP: OnceLock<Option<(crate::plugins::manifest::McpServersDecl, PathBuf)>> =
     OnceLock::new();
+
+/// `[[llm_providers]]`：standalone 实例级模型服务商（含明文 api_key，绝不写日志）。
+static PARSED_LLM_PROVIDERS: OnceLock<Vec<ConfiguredLlmProvider>> = OnceLock::new();
 
 /// `[plugins] server_dir`：服务端作用域插件根（绝对路径）。缺省 `None`。
 static PARSED_PLUGINS_SERVER_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -655,7 +673,7 @@ pub fn load_server_config() -> Result<Option<ServerConfigLoadResult>> {
                         .map(PathBuf::from),
                 );
                 let _ = PARSED_MCP.set(Some((parsed.mcp_servers, base_dir.clone())));
-
+                let _ = PARSED_LLM_PROVIDERS.set(parsed.llm_providers.clone());
             }
         }
     }
@@ -1162,6 +1180,12 @@ pub fn reload_mcp_servers_config(
     let server_decls = parsed.mcp_servers.server.clone();
     let _ = PARSED_MCP.set(Some((parsed.mcp_servers, base_dir.clone())));
     Ok(Some((server_decls, base_dir)))
+}
+
+/// Standalone 实例级模型服务商（`[[llm_providers]]`）。
+/// 仅当 `load_server_config` 已执行时返回；不含密钥日志输出。
+pub fn configured_llm_providers() -> Vec<ConfiguredLlmProvider> {
+    PARSED_LLM_PROVIDERS.get().cloned().unwrap_or_default()
 }
 
 /// Providers declared in `pointer-server.toml` (`[auth.providers.<id>]`), before
@@ -2130,6 +2154,65 @@ models = ["ignored-model"]
         );
         assert!(!map.contains_key("POINTER_LLM_ACTIVE_PROVIDER"));
         assert!(!map.values().any(|v| v.contains("sk-should-not-apply")));
+    }
+
+    #[test]
+    fn toml_parses_llm_providers() {
+        let parsed: ServerConfigToml = toml::from_str(
+            r#"
+[[llm_providers]]
+id = "qwen"
+name = "Qwen"
+base_url = "https://example.invalid/v1"
+api_key = "sk-test"
+models = ["qwen3.5-plus", { name = "qwen3.5-max", max_tokens = 8192 }]
+
+[[llm_providers]]
+id = "local"
+name = "Local"
+baseUrl = "http://127.0.0.1:8000/v1"
+apiKey = "sk-local"
+models = ["local-model"]
+"#,
+        )
+        .expect("parse llm_providers");
+        assert_eq!(parsed.llm_providers.len(), 2);
+        let first = &parsed.llm_providers[0];
+        assert_eq!(first.template.id, "qwen");
+        assert_eq!(first.template.name, "Qwen");
+        assert_eq!(first.template.base_url, "https://example.invalid/v1");
+        assert_eq!(first.api_key, "sk-test");
+        assert_eq!(first.template.models.len(), 2);
+        assert_eq!(first.template.models[1].name, "qwen3.5-max");
+        assert_eq!(first.template.models[1].max_tokens, Some(8192));
+        let second = &parsed.llm_providers[1];
+        assert_eq!(second.template.base_url, "http://127.0.0.1:8000/v1");
+        assert_eq!(second.api_key, "sk-local");
+    }
+
+    #[test]
+    fn toml_llm_providers_do_not_emit_env_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+[deployment]
+mode = "standalone"
+
+[[llm_providers]]
+id = "qwen"
+name = "Qwen"
+base_url = "https://example.invalid/v1"
+api_key = "sk-should-not-leak"
+models = ["qwen3.5-plus"]
+"#,
+        )
+        .unwrap();
+        let pairs = parse_toml_file(&cfg, dir.path()).unwrap();
+        assert!(pairs.iter().all(|(key, value)| {
+            !key.contains("LLM_PROVIDER") && !value.contains("sk-should-not-leak")
+        }));
     }
 
     #[test]

@@ -90,6 +90,16 @@ fn headless_error(what: &str) -> anyhow::Error {
     anyhow!("computer feature disabled: {what} requires a display server (rebuild with `--features computer`)")
 }
 
+/// 无 `computer` feature 时没有宿主显示器。
+pub fn host_display_available() -> bool {
+    false
+}
+
+/// 宿主显示器探测失败的技术原因（日志用）。
+pub fn host_display_probe_error() -> Option<&'static str> {
+    Some("computer feature disabled: host display unavailable")
+}
+
 /// List all monitors for UI selection — unavailable without the `computer` feature.
 pub fn list_monitors() -> Result<Vec<ComputerMonitor>> {
     Err(headless_error("monitor discovery"))

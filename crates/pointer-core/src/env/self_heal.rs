@@ -441,7 +441,9 @@ pub(crate) fn with_self_heal<T>(
         Err(err) => err,
     };
     if !is_connection_level_failure(&err) {
-        log::info!("sandbox self-heal: no probe (not a connection failure) err={err:#}");
+        // 普通业务错误（文件不存在 / 路径被守卫拒绝 / HTTP 非 2xx）不是自愈事件；
+        // 错误本身会原样返回给调用方，这里只在 debug 留痕，避免 INFO 日志噪音。
+        log::debug!("sandbox self-heal: not a connection failure, skip probe err={err:#}");
         return Err(err);
     }
     log::warn!(
@@ -495,10 +497,19 @@ pub(crate) fn with_self_heal<T>(
         }
         Err(retry_err) => {
             super::session_env::surface_pending_rebuilds();
-            log::warn!(
-                "sandbox self-heal: replay failed rebuilt={} err={retry_err:#}",
-                rebuilt.is_some()
-            );
+            if is_connection_level_failure(&retry_err) {
+                log::warn!(
+                    "sandbox self-heal: replay failed after rebuild (connection-level) rebuilt={} err={retry_err:#}",
+                    rebuilt.is_some()
+                );
+            } else {
+                // 环境已经能连上，重放只是拿到了操作自身的业务错误（如 ENOENT）：
+                // 不是自愈失败，调用方会按原语义处理；不要记成 WARN 误导排查。
+                log::debug!(
+                    "sandbox self-heal: replay returned non-connection error after rebuild rebuilt={} err={retry_err:#}",
+                    rebuilt.is_some()
+                );
+            }
             Err(retry_err)
         }
     }

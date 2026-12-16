@@ -56,8 +56,8 @@ RUN curl -fsSL -o git.tar.xz \
 # ── 运行阶段 ─────────────────────────────────────────────────────────────
 FROM ${BASE_OS}
 ARG APT_MIRROR
-# 镜像默认语言（不指定时保持 C.UTF-8，建容器时由宿主 locale 注入，见 ui_locale.rs）。
-# docker/build.sh 从 POINTER_SANDBOX_LANG 派生：
+# 镜像默认语言：构建时定死，建容器（docker run）不再传语言变量。
+# docker/build.sh 从 POINTER_SANDBOX_LANG（缺省取构建机宿主语言）派生：
 #   SANDBOX_LANG       主语言，写进 LANG / LC_ALL（如 zh_CN.UTF-8）
 #   SANDBOX_LANGUAGES  要 locale-gen 的语言列表，逗号分隔（含主语言）
 #   SANDBOX_LANGUAGE   LANGUAGE（如 zh_CN）

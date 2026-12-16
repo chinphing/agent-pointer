@@ -13,11 +13,12 @@
 # 版本进 tag：镜像名一变，Pointer 的规格指纹就变，已有容器会自动重建，
 # 不需要再手动 bump SPEC_VERSION。
 #
-# POINTER_SANDBOX_LANG 不指定时保持镜像默认 C.UTF-8，建容器时按宿主语言注入
-# （见 crates/pointer-core/src/ui_locale.rs）。指定后写进镜像 ENV（LANG / LC_ALL /
-# LANGUAGE / POINTER_UI_LANG），宿主注入仍会在建容器时覆盖它。值写 POSIX locale
-# （zh_CN.UTF-8 / en_US.UTF-8，也接受 zh-CN / en-US 简写），逗号分隔可给多个，
-# 第一个是默认语言，其余一并 locale-gen。
+# 界面语言在**构建时**定死进镜像 ENV（LANG / LC_ALL / LANGUAGE / POINTER_UI_LANG），
+# 建容器（docker run）时不传任何语言变量。POINTER_SANDBOX_LANG 不指定时取构建机
+# 宿主语言（macOS 看 AppleLocale，其余看 LC_ALL / LC_MESSAGES / LANG），解析不出
+# （C / POSIX）就固定中文 zh_CN.UTF-8。值写 POSIX locale（zh_CN.UTF-8 /
+# en_US.UTF-8，也接受 zh-CN / en-US 简写），逗号分隔可给多个，第一个是默认语言，
+# 其余一并 locale-gen。
 set -euo pipefail
 
 # base 层要从 e2b-local 镜像里取 envd 二进制（`RUN --mount=type=bind,from=envd`），
@@ -35,9 +36,34 @@ APT_MIRROR="${APT_MIRROR:-mirrors.tuna.tsinghua.edu.cn}"
 # 容器内 envd 由镜像自带：base 层从这个镜像里取对应架构的静态二进制。
 # 离线环境可以先 `docker pull` 到本机，再用 ENVD_IMAGE=<本地 tag> 覆盖。
 ENVD_IMAGE="${ENVD_IMAGE:-ghcr.io/superduck-ai/e2b-local:latest}"
-SANDBOX_LANG_RAW="${POINTER_SANDBOX_LANG:-}"
 
-echo "version=${VERSION} apt_mirror=${APT_MIRROR} envd_image=${ENVD_IMAGE} lang=${SANDBOX_LANG_RAW:-<host-injected>}"
+# 构建机宿主语言：macOS 读 AppleLocale（zh_CN / en_US），其余看 LC_ALL /
+# LC_MESSAGES / LANG；去掉字符集和修饰符，C / POSIX 跳过。
+host_locale() {
+    local raw="" candidate
+    if [ "$(uname -s)" = "Darwin" ] && command -v defaults >/dev/null 2>&1; then
+        raw="$(defaults read -g AppleLocale 2>/dev/null || true)"
+    fi
+    for candidate in "$raw" "${LC_ALL:-}" "${LC_MESSAGES:-}" "${LANG:-}"; do
+        candidate="${candidate%%.*}"
+        candidate="${candidate%%@*}"
+        case "$candidate" in
+            ""|C|POSIX) continue ;;
+        esac
+        printf '%s' "$candidate"
+        return 0
+    done
+}
+
+# 显式指定优先，否则取宿主语言，解析不出就固定中文。
+if [ -n "${POINTER_SANDBOX_LANG:-}" ]; then
+    SANDBOX_LANG_RAW="${POINTER_SANDBOX_LANG}"
+else
+    SANDBOX_LANG_RAW="$(host_locale)"
+    SANDBOX_LANG_RAW="${SANDBOX_LANG_RAW:-zh_CN.UTF-8}"
+fi
+
+echo "version=${VERSION} apt_mirror=${APT_MIRROR} envd_image=${ENVD_IMAGE} lang=${SANDBOX_LANG_RAW}"
 
 # zh-CN / zh_CN → zh_CN.UTF-8；带字符集的原样返回（只规范化语言段，字符集里的 UTF-8 不动）。
 normalize_locale() {

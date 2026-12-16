@@ -184,15 +184,14 @@ const SPEC_VERSION: u32 = 20; // v18 起 x11vnc 带 -xrandr；v19 起 envd 由�
 /// Chrome 的 setuid sandbox 因此起不来。**只有探测证明容器内建不了 user namespace
 /// 才放开**——默认 profile 是安全边界，不能无脑去掉。
 ///
-/// `ui_locale` 是**宿主**界面语言（见 [`crate::ui_locale`]），容器创建时定死；
-/// `None` 表示解析不出来，那就一个环境变量都不注入。
+/// 界面语言不在这里管：语言在构建镜像时定死（`docker/base.Dockerfile` 的 ENV），
+/// 建容器时不传任何语言环境变量（见 `docker/build.sh` 的 `POINTER_SANDBOX_LANG`）。
 fn run_args(
     spec: &DockerSpec,
     fingerprint: &str,
     vnc_password: Option<&str>,
     include_disk_limit: bool,
     seccomp_unconfined: bool,
-    ui_locale: Option<&crate::ui_locale::UiLocale>,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "run".into(),
@@ -228,20 +227,8 @@ fn run_args(
             args.push(format!("POINTER_VNC_PASSWORD={password}"));
         }
     }
-    // 界面语言跟随宿主：镜像默认是 C.UTF-8（英文界面）。只在容器创建时注入，
-    // 已存在的容器不会变——重建容器才生效。
-    // 解析不出来就**不注入**：硬塞 en-US 会把中文宿主变成英文。
-    if let Some(locale) = ui_locale {
-        for (key, value) in [
-            ("LANG", locale.posix_utf8()),
-            ("LANGUAGE", locale.posix()),
-            ("LC_ALL", locale.posix_utf8()),
-            ("POINTER_UI_LANG", locale.bcp47().to_string()),
-        ] {
-            args.push("-e".into());
-            args.push(format!("{key}={value}"));
-        }
-    }
+    // 界面语言不注入：语言由镜像构建时写死（ENV LANG / LC_ALL / LANGUAGE /
+    // POINTER_UI_LANG），容器沿用镜像默认即可。
     // Skill trees under system/org are :ro — keep Python bytecode off those mounts.
     args.push("-e".into());
     args.push("PYTHONPYCACHEPREFIX=/home/pointer/.cache/pycache".into());
@@ -1484,19 +1471,13 @@ impl DockerEnv {
             // 探测（在容器内跑 `unshare --user true`）不支持才放开 seccomp。
             let seccomp_unconfined = relax_seccomp_for_userns(&spec, image_id.as_deref(), budget);
 
-            // 宿主界面语言只在这里读一次：注入后容器就固定了，重建才变。
-            let ui_locale = crate::ui_locale::host_ui_locale();
-            if let Some(locale) = &ui_locale {
-                log::info!("docker: container ui locale={}", locale.bcp47());
-            }
-
+            // 界面语言由镜像构建时定死（docker/base.Dockerfile 的 ENV），这里不注入。
             let mut args = run_args(
                 &spec,
                 &fingerprint,
                 vnc_password.as_deref(),
                 true,
                 seccomp_unconfined,
-                ui_locale.as_ref(),
             );
             let mut out = lifecycle_step(container, budget, &as_arg_refs(&args))?;
 
@@ -1513,7 +1494,6 @@ impl DockerEnv {
                         vnc_password.as_deref(),
                         false,
                         seccomp_unconfined,
-                        ui_locale.as_ref(),
                     );
                     out = lifecycle_step(container, budget, &as_arg_refs(&args))?;
                 }
@@ -2125,7 +2105,7 @@ mod tests {
     #[test]
     fn run_args_carry_limits_and_mounts() {
         let spec = spec_for_args();
-        let args = run_args(&spec, "abc123", None, true, false, None).join(" ");
+        let args = run_args(&spec, "abc123", None, true, false).join(" ");
         assert!(args.contains("-v /host/home:/home/pointer"), "{args}");
         assert!(args.contains("--cpus 2"), "{args}");
         assert!(args.contains("--memory 2048m"), "{args}");
@@ -2144,7 +2124,7 @@ mod tests {
     #[test]
     fn disk_limit_can_be_dropped_for_unsupported_platforms() {
         let spec = spec_for_args();
-        let args = run_args(&spec, "abc123", None, false, false, None).join(" ");
+        let args = run_args(&spec, "abc123", None, false, false).join(" ");
         assert!(!args.contains("--storage-opt"), "{args}");
         assert!(args.contains("--memory 2048m"), "{args}");
     }
@@ -2153,7 +2133,7 @@ mod tests {
     fn desktop_tier_publishes_vnc_with_password() {
         let mut spec = spec_for_args();
         spec.tier = super::super::provider::Tier::Desktop;
-        let args = run_args(&spec, "h", Some("abcd2345"), true, false, None).join(" ");
+        let args = run_args(&spec, "h", Some("abcd2345"), true, false).join(" ");
         assert!(args.contains("-p 127.0.0.1::5900"), "{args}");
         assert!(args.contains("-p 127.0.0.1::6080"), "{args}");
         assert!(args.contains("-e POINTER_VNC_PASSWORD=abcd2345"), "{args}");
@@ -2165,35 +2145,24 @@ mod tests {
     fn desktop_tier_does_not_publish_cdp() {
         let mut spec = spec_for_args();
         spec.tier = super::super::provider::Tier::Desktop;
-        let args = run_args(&spec, "h", None, true, false, None).join(" ");
+        let args = run_args(&spec, "h", None, true, false).join(" ");
         assert!(!args.contains("9222"), "{args}");
         assert!(!args.contains("0.0.0.0:9222"), "{args}");
 
         // 无桌面档位没有浏览器，同样不该出现 9222。
-        let headless = run_args(&spec_for_args(), "h", None, true, false, None).join(" ");
+        let headless = run_args(&spec_for_args(), "h", None, true, false).join(" ");
         assert!(!headless.contains("9222"), "{headless}");
     }
 
-    /// 宿主界面语言注入：容器里 Chrome 的 `--lang` 读 `POINTER_UI_LANG`，
-    /// 命令行工具读 `LANG` / `LC_ALL`。
+    /// 界面语言在构建镜像时定死（`docker/base.Dockerfile` 的 ENV），
+    /// 建容器不传任何语言环境变量——免得宿主 locale 盖掉镜像默认语言。
     #[test]
-    fn run_args_inject_host_ui_locale() {
+    fn run_args_do_not_inject_locale_env() {
         let spec = spec_for_args();
-        let locale = crate::ui_locale::UiLocale::parse("zh_CN.UTF-8").expect("zh_CN");
-        let args = run_args(&spec, "abc123", None, true, false, Some(&locale)).join(" ");
-        assert!(args.contains("-e LANG=zh_CN.UTF-8"), "{args}");
-        assert!(args.contains("-e LC_ALL=zh_CN.UTF-8"), "{args}");
-        assert!(args.contains("-e LANGUAGE=zh_CN"), "{args}");
-        assert!(args.contains("-e POINTER_UI_LANG=zh-CN"), "{args}");
-    }
-
-    /// 解析不出宿主语言时一个变量都不注入：硬塞 en-US 会把中文宿主变成英文。
-    #[test]
-    fn run_args_skip_locale_env_when_unknown() {
-        let spec = spec_for_args();
-        let args = run_args(&spec, "abc123", None, true, false, None).join(" ");
-        assert!(!args.contains("POINTER_UI_LANG"), "{args}");
-        assert!(!args.contains("-e LANG="), "{args}");
+        let args = run_args(&spec, "abc123", None, true, false).join(" ");
+        for key in ["LANG=", "LC_ALL=", "LANGUAGE=", "POINTER_UI_LANG="] {
+            assert!(!args.contains(key), "不该注入 {key}：{args}");
+        }
     }
 
     /// 桌面端点由 5900 / 6080 的宿主随机端口拼出来。
@@ -3175,13 +3144,13 @@ mod tests {
     fn run_args_add_seccomp_unconfined_only_when_probe_says_so() {
         let spec = spec_for_args();
 
-        let relaxed = run_args(&spec, "abc123", None, true, true, None).join(" ");
+        let relaxed = run_args(&spec, "abc123", None, true, true).join(" ");
         assert!(
             relaxed.contains("--security-opt seccomp=unconfined"),
             "{relaxed}"
         );
 
-        let default = run_args(&spec, "abc123", None, true, false, None).join(" ");
+        let default = run_args(&spec, "abc123", None, true, false).join(" ");
         assert!(!default.contains("--security-opt"), "{default}");
     }
 

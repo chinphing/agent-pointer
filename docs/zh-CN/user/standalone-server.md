@@ -244,9 +244,15 @@ name = "千问"
 base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 api_key = "sk-..."
 models = ["qwen3.5-plus"]
+# 可选：根级扩展参数（发请求时展平到 chat/completions 根级，与 temperature 同级）
+extra_body = { repetition_penalty = 1.1, top_p = 0.8 }
+
+# 可选：按模型覆盖（写入 modelConfigs[model].extraBody，与模板模型参数共存）
+[llm_providers.model_extra_body."qwen3.5-plus"]
+top_p = 0.9
 ```
 
-`api_key` 明文写在配置文件里，请限制文件权限。旧版 `[llm]` 段会被忽略。
+`extra_body` / `model_extra_body` 只接受非空对象；空对象或非对象视作未设置。`api_key` 明文写在配置文件里，请限制文件权限。旧版 `[llm]` 段会被忽略。
 
 更多参数说明见 [`../llm/model-thinking-api.md`](../llm/model-thinking-api.md)。
 

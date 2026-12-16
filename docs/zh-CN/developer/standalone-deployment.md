@@ -254,9 +254,16 @@ name = "千问"
 base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 api_key = "sk-..."
 models = ["qwen3.5-plus", "qwen3.5-max"]
+# 可选：根级扩展参数（发请求时展平到 chat/completions 根级）
+extra_body = { repetition_penalty = 1.1, top_p = 0.8 }
+
+# 可选：按模型覆盖（写入 modelConfigs[model].extraBody）
+[llm_providers.model_extra_body."qwen3.5-plus"]
+top_p = 0.9
 ```
 
 - `id`、`name`、`base_url`、`models` 必填；字段与平台下发模板一致，也接受 `baseUrl` / `apiKey` 等 camelCase 写法。模型可写成字符串，或对象以携带 `max_tokens`、`supports_vision` 等字段。
+- `extra_body` 可选，写入服务商 `ProviderConfig.extra_body`；`model_extra_body.<model>` 可选，写入该模型 `model_configs[model].extra_body`（与模板自带模型参数共存，模型名 trim 后为空跳过）。两者只接受非空 JSON 对象，空对象或非对象视作未设置。
 - `api_key` 是明文，请限制 `pointer-server.toml` 的文件权限；它不会写日志，也不会写入用户设置。
 - 配置非空时，platform 层里未列出的旧平台服务会被移除。
 - 普通用户的 `activeProviderId` / `model` 为空时，自动选中第一个带密钥的配置服务商及其首个模型；管理员在界面改过默认则保留。

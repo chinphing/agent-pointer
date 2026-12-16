@@ -251,9 +251,15 @@ name = "Qwen"
 base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 api_key = "sk-..."
 models = ["qwen3.5-plus"]
+# Optional: root-level extra parameters (flattened to the chat/completions root, same level as temperature)
+extra_body = { repetition_penalty = 1.1, top_p = 0.8 }
+
+# Optional: per-model overlay (written to modelConfigs[model].extraBody, coexisting with template model parameters)
+[llm_providers.model_extra_body."qwen3.5-plus"]
+top_p = 0.9
 ```
 
-`api_key` is plain text in the configuration file; restrict file permissions. The old `[llm]` section is ignored.
+`extra_body` / `model_extra_body` accept non-empty objects only; an empty object or non-object is treated as unset. `api_key` is plain text in the configuration file; restrict file permissions. The old `[llm]` section is ignored.
 
 More parameter details are in [`../../llm/model-thinking-api.md`](../../zh-CN/llm/model-thinking-api.md).
 

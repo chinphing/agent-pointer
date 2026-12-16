@@ -398,6 +398,47 @@ pub fn apply_login_platform_providers(
     }
 }
 
+/// Keep non-empty JSON objects only (same shape as runtime `ProviderConfig.extra_body`).
+fn normalize_llm_toml_extra_body(value: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    match value {
+        Some(serde_json::Value::Object(map)) if !map.is_empty() => {
+            Some(serde_json::Value::Object(map.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Apply `extra_body` / `model_extra_body` from `[[llm_providers]]` after the
+/// template has been applied, so template model parameters are preserved.
+fn apply_configured_llm_provider_extra_body(
+    provider: &mut ProviderConfig,
+    entry: &crate::server_config::ConfiguredLlmProvider,
+) {
+    provider.extra_body = normalize_llm_toml_extra_body(entry.extra_body.as_ref());
+    for (model, body) in &entry.model_extra_body {
+        let model = model.trim();
+        if model.is_empty() {
+            continue;
+        }
+        let Some(body) = normalize_llm_toml_extra_body(Some(body)) else {
+            continue;
+        };
+        let model_cfg = provider.model_configs.entry(model.to_string()).or_default();
+        model_cfg.extra_body = Some(body);
+        log::info!(
+            "server_config: applied model_extra_body provider={} model={}",
+            provider.id,
+            model
+        );
+    }
+    if provider.extra_body.is_some() {
+        log::info!(
+            "server_config: applied provider extra_body provider={}",
+            provider.id
+        );
+    }
+}
+
 /// Apply standalone `[[llm_providers]]` from `pointer-server.toml` to the
 /// platform layer. Non-empty config is authoritative: existing platform
 /// providers not listed are dropped by `apply_login_platform_providers`.
@@ -426,6 +467,7 @@ pub fn apply_configured_llm_providers(
             // Config is authoritative: an omitted key must not keep a stale
             // cached/previous key.
             provider.api_key = entry.api_key.trim().to_string();
+            apply_configured_llm_provider_extra_body(provider, entry);
         }
     }
     let configured_ids: HashSet<String> = configured
@@ -852,6 +894,7 @@ mod tests {
         let configured = vec![crate::server_config::ConfiguredLlmProvider {
             api_key: "sk-config".into(),
             template: qwen_template(),
+            ..Default::default()
         }];
         apply_configured_llm_providers(&mut platform, &configured);
 
@@ -866,9 +909,67 @@ mod tests {
         let without_key = vec![crate::server_config::ConfiguredLlmProvider {
             api_key: String::new(),
             template: qwen_template(),
+            ..Default::default()
         }];
         apply_configured_llm_providers(&mut platform, &without_key);
         assert!(platform.providers[0].api_key.is_empty());
+    }
+
+    #[test]
+    fn apply_configured_llm_providers_applies_extra_body_and_model_overrides() {
+        let mut platform = PlatformSettings::default();
+        let mut tpl = qwen_template();
+        tpl.models[0].max_tokens = Some(8192);
+        tpl.models[0].supports_vision = Some(true);
+        let configured = vec![crate::server_config::ConfiguredLlmProvider {
+            api_key: "sk-local".into(),
+            extra_body: Some(serde_json::json!({
+                "repetition_penalty": 1.1,
+                "top_p": 0.8
+            })),
+            model_extra_body: HashMap::from([
+                (
+                    " qwen3.5-plus ".to_string(),
+                    serde_json::json!({ "top_p": 0.9 }),
+                ),
+                ("   ".to_string(), serde_json::json!({ "top_p": 0.7 })),
+                (
+                    "empty-model".to_string(),
+                    serde_json::json!({}),
+                ),
+            ]),
+            template: tpl,
+            ..Default::default()
+        }];
+        apply_configured_llm_providers(&mut platform, &configured);
+
+        let qwen = &platform.providers[0];
+        assert_eq!(
+            qwen.extra_body,
+            Some(serde_json::json!({ "repetition_penalty": 1.1, "top_p": 0.8 }))
+        );
+        let model = qwen
+            .model_configs
+            .get("qwen3.5-plus")
+            .expect("model config");
+        assert_eq!(model.extra_body, Some(serde_json::json!({ "top_p": 0.9 })));
+        // Template model parameters coexist with the extra_body overlay.
+        assert_eq!(model.max_tokens, Some(8192));
+        assert_eq!(model.supports_vision, Some(true));
+        assert!(!qwen.model_configs.contains_key("   "));
+        assert!(!qwen.model_configs.contains_key("empty-model"));
+
+        // Empty object / omitted extra_body: treated as unset, stale value cleared.
+        let without_extra = vec![crate::server_config::ConfiguredLlmProvider {
+            api_key: "sk-local".into(),
+            extra_body: Some(serde_json::json!({})),
+            template: qwen_template(),
+            ..Default::default()
+        }];
+        apply_configured_llm_providers(&mut platform, &without_extra);
+        let qwen = &platform.providers[0];
+        assert_eq!(qwen.extra_body, None);
+        assert_eq!(qwen.model_configs["qwen3.5-plus"].extra_body, None);
     }
 
     #[test]
@@ -879,10 +980,12 @@ mod tests {
             crate::server_config::ConfiguredLlmProvider {
                 api_key: String::new(),
                 template: deepseek_template(),
+                ..Default::default()
             },
             crate::server_config::ConfiguredLlmProvider {
                 api_key: "sk-qwen".into(),
                 template: qwen_template(),
+                ..Default::default()
             },
         ];
         apply_configured_llm_providers(&mut platform, &configured);
@@ -906,10 +1009,12 @@ mod tests {
             crate::server_config::ConfiguredLlmProvider {
                 api_key: "sk-qwen".into(),
                 template: qwen_template(),
+                ..Default::default()
             },
             crate::server_config::ConfiguredLlmProvider {
                 api_key: "sk-ds".into(),
                 template: deepseek_template(),
+                ..Default::default()
             },
         ];
         apply_configured_llm_providers(&mut platform, &configured);

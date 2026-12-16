@@ -42,8 +42,20 @@
 # api_key = "sk-..."
 # models = ["qwen3.5-plus"]
 #
-# Per-user custom services (including extra_body) are configured in
-# 设置 → 模型配置 and stored in that user's settings.
+# # Hermes-style extra_body (flattened to chat/completions root, same level as temperature):
+# [[llm_providers]]
+# id = "local"
+# name = "Local"
+# base_url = "http://127.0.0.1:8000/v1"
+# api_key = "no-key"
+# models = ["Qwen3.6-27B-AWQ-INT4"]
+# extra_body = { repetition_penalty = 1.1, top_p = 0.8 }
+# # Optional per-model overlay (modelConfigs[model].extraBody):
+# [llm_providers.model_extra_body."Qwen3.6-27B-AWQ-INT4"]
+# top_p = 0.9
+#
+# Per-user custom services are configured in 设置 → 模型配置 and stored in
+# that user's settings.
 #
 # [license]
 # key = "BASE64_PAYLOAD.BASE64_SIGNATURE"

@@ -254,9 +254,16 @@ name = "Qwen"
 base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 api_key = "sk-..."
 models = ["qwen3.5-plus", "qwen3.5-max"]
+# Optional: root-level extra parameters (flattened to the chat/completions root)
+extra_body = { repetition_penalty = 1.1, top_p = 0.8 }
+
+# Optional: per-model overlay (written to modelConfigs[model].extraBody)
+[llm_providers.model_extra_body."qwen3.5-plus"]
+top_p = 0.9
 ```
 
 - `id`, `name`, `base_url`, and `models` are required. Fields match the platform-delivered template and also accept camelCase such as `baseUrl` / `apiKey`. A model may be a string or an object carrying `max_tokens`, `supports_vision`, and similar fields.
+- `extra_body` is optional and writes the provider's `ProviderConfig.extra_body`; `model_extra_body.<model>` is optional and writes that model's `model_configs[model].extra_body` (coexisting with template model parameters; model names are trimmed and blank names are skipped). Both accept non-empty JSON objects only; an empty object or non-object is treated as unset.
 - `api_key` is plain text — restrict the permissions of `pointer-server.toml`; it is never logged or written to user settings.
 - When the list is non-empty, existing platform providers not listed are removed from the platform layer.
 - If an ordinary user's `activeProviderId` / `model` is empty, the first configured provider with a key and its first model are selected automatically; an administrator's explicit choice in the UI is preserved.

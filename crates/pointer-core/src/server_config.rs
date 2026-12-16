@@ -209,6 +209,18 @@ struct WebhooksSection {
 pub struct ConfiguredLlmProvider {
     #[serde(default, rename = "apiKey", alias = "api_key")]
     pub api_key: String,
+    /// Hermes 风格自由扩展字段（发请求时展平到 chat/completions 根级）。
+    /// 示例：`extra_body = { repetition_penalty = 1.1, top_p = 0.8 }`
+    #[serde(default)]
+    pub extra_body: Option<serde_json::Value>,
+    /// 按模型覆盖的扩展字段（写入 `modelConfigs[model].extraBody`）。
+    /// 示例：
+    /// ```toml
+    /// [llm_providers.model_extra_body."Qwen3.6-27B-AWQ-INT4"]
+    /// top_p = 0.9
+    /// ```
+    #[serde(default)]
+    pub model_extra_body: HashMap<String, serde_json::Value>,
     #[serde(flatten)]
     pub template: crate::platform_auth::PlatformProviderTemplate,
 }
@@ -2188,6 +2200,48 @@ models = ["local-model"]
         let second = &parsed.llm_providers[1];
         assert_eq!(second.template.base_url, "http://127.0.0.1:8000/v1");
         assert_eq!(second.api_key, "sk-local");
+    }
+
+    #[test]
+    fn toml_parses_llm_providers_extra_body() {
+        let parsed: ServerConfigToml = toml::from_str(
+            r#"
+[[llm_providers]]
+id = "local"
+name = "Local"
+base_url = "http://127.0.0.1:8000/v1"
+api_key = "sk-local"
+models = ["Qwen3.6-27B-AWQ-INT4"]
+extra_body = { repetition_penalty = 1.1, top_p = 0.8 }
+
+[llm_providers.model_extra_body."Qwen3.6-27B-AWQ-INT4"]
+top_p = 0.9
+
+[[llm_providers]]
+id = "empty"
+name = "Empty"
+base_url = "https://example.invalid/v1"
+models = ["m"]
+extra_body = {}
+model_extra_body = { " m " = { top_p = 0.7 }, "" = { top_p = 0.5 } }
+"#,
+        )
+        .expect("parse llm_providers extra_body");
+        assert_eq!(parsed.llm_providers.len(), 2);
+
+        let local = &parsed.llm_providers[0];
+        let extra = local.extra_body.as_ref().expect("provider extra_body");
+        assert_eq!(extra["repetition_penalty"], serde_json::json!(1.1));
+        assert_eq!(extra["top_p"], serde_json::json!(0.8));
+        let model_body = local
+            .model_extra_body
+            .get("Qwen3.6-27B-AWQ-INT4")
+            .expect("model extra_body");
+        assert_eq!(model_body["top_p"], serde_json::json!(0.9));
+
+        let empty = &parsed.llm_providers[1];
+        assert_eq!(empty.extra_body, Some(serde_json::json!({})));
+        assert_eq!(empty.model_extra_body.len(), 2);
     }
 
     #[test]

@@ -178,6 +178,37 @@ impl EnvdEnv {
         super::self_heal::probe_health_with_retry(&self.envd_url).alive
     }
 
+    /// 只换 envd 端点（自愈重建后旧环境实例原地换到新容器）。
+    ///
+    /// 布局（工作区 / 路径表 / 能力）不变，只重建连接用的 HTTP client 与文件客户端。
+    pub(crate) fn with_envd_url(&self, envd_url: &str) -> Result<Self> {
+        let envd_url = envd_url.trim_end_matches('/').to_string();
+        let files = EnvdFs::new(&envd_url)?;
+        let http = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(None)
+            .build()
+            .context("build envd http client")?;
+        Ok(Self {
+            envd_url,
+            http,
+            files,
+            workspace_root: self.workspace_root.clone(),
+            skills_root: self.skills_root.clone(),
+            home_root: self.home_root.clone(),
+            data_root: self.data_root.clone(),
+            path_map: self.path_map.clone(),
+            kind: self.kind,
+            capabilities: self.capabilities,
+            enforce_guest_map: self.enforce_guest_map,
+            default_env: self.default_env.clone(),
+            has_rg: self.has_rg,
+            has_timeout: self.has_timeout,
+            guest_os_hint: self.guest_os_hint,
+            guest_os: self.guest_os.clone(),
+        })
+    }
+
     /// 只换工作区根（挂载不变时 Docker 复用容器）。
     pub(crate) fn with_workspace_root(&self, workspace_root: PathBuf) -> Self {
         Self {

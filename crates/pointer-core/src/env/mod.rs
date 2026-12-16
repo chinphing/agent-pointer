@@ -564,7 +564,9 @@ pub trait Environment: Send + Sync {
     /// envd 数据面地址（沙箱后端才有）。
     ///
     /// 自愈要用它探活；local 档位没有可探测的数据面，返回 `None`。
-    fn envd_url(&self) -> Option<&str> {
+    /// 返回 `String` 而非 `&str`：自愈后环境的数据面端点可原地替换，不能把
+    /// 借用绑在旧的内部存储上。
+    fn envd_url(&self) -> Option<String> {
         None
     }
 

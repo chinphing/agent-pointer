@@ -7,8 +7,13 @@
 //! **自愈也在这里。** 所有沙箱操作最终都经过 `exec` / `spawn` / `fs.*`，重试包在
 //! 这一层就覆盖全部工具；工具层不再各自判断「要不要再来一次」（判断只在
 //! [`super::self_heal`]，注入点只有 `session_env` 的 recovery 回调）。
+//!
+//! **自愈后原地换数据面**：旧实例（可能被回合快照 / 线程槽长期持有）在重建成功后
+//! 把数据面切到新 envd 端点，后续操作不再打到旧端口——否则每次操作都会再触发
+//! 一轮「探测旧端口 → 剔共享缓存 → 重建」的自愈循环。
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 
@@ -40,7 +45,11 @@ pub trait SandboxControl: Send + Sync + 'static {
 /// [`Environment`] 实现。
 pub struct EnvdBackedEnv<C: SandboxControl> {
     control: C,
-    dataplane: EnvdEnv,
+    /// 当前数据面。`Arc<RwLock<_>>` 让同一环境的副本（缓存 / 回合快照 / 线程槽）
+    /// 在自愈重建后一起看到新端点。
+    dataplane: Arc<RwLock<EnvdEnv>>,
+    /// 布局副本（路径 / 能力等不随重建变化），给返回引用的 getter 用。
+    layout: EnvdEnv,
     /// 自愈恢复回调（`session_env` 注入）：envd 判死时剔缓存 + 重建。
     /// `None` = 没人能重建（测试夹具 / 没有会话），失败就原样上抛。
     recovery: Option<RecoveryFn>,
@@ -48,9 +57,11 @@ pub struct EnvdBackedEnv<C: SandboxControl> {
 
 impl<C: SandboxControl> EnvdBackedEnv<C> {
     pub(crate) fn new(control: C, dataplane: EnvdEnv) -> Self {
+        let layout = dataplane.clone();
         Self {
             control,
-            dataplane,
+            dataplane: Arc::new(RwLock::new(dataplane)),
+            layout,
             recovery: None,
         }
     }
@@ -59,8 +70,12 @@ impl<C: SandboxControl> EnvdBackedEnv<C> {
         &self.control
     }
 
-    pub(crate) fn dataplane(&self) -> &EnvdEnv {
-        &self.dataplane
+    /// 当前数据面的副本（调用时取最新的，不缓存旧端点）。
+    pub(crate) fn dataplane(&self) -> EnvdEnv {
+        self.dataplane
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn destroy(&self) -> Result<()> {
@@ -86,23 +101,52 @@ impl<C: SandboxControl> EnvdBackedEnv<C> {
     where
         C: Clone,
     {
+        let layout = dataplane.clone();
         Self {
             control: self.control.clone(),
-            dataplane,
+            dataplane: Arc::new(RwLock::new(dataplane)),
+            layout,
             recovery: self.recovery.clone(),
         }
     }
 
     /// 数据面出口的统一自愈：连接级失败 → 探活 → 重试 / 重建后重试。
     ///
-    /// `op` 拿到的是**数据面**（不是外壳）：同一环境时落到 `self.dataplane`，
+    /// `op` 拿到的是**数据面**（不是外壳）：同一环境时落到当前数据面，
     /// 重建后落到新环境。判断逻辑全部在 [`super::self_heal::with_self_heal`]。
     fn heal<T>(&self, retryable: bool, op: impl Fn(&dyn Environment) -> Result<T>) -> Result<T> {
+        let current = self.dataplane();
+        // 包一层恢复回调：拿到新环境后顺手把本实例的数据面换到新端点，
+        // 让持有同一环境副本的后续操作不再打旧端口（否则会反复触发自愈）。
+        let recovery: Option<RecoveryFn> = self.recovery.as_ref().map(|inner| {
+            let inner = inner.clone();
+            let slot = self.dataplane.clone();
+            Arc::new(move || {
+                let recovered = inner()?;
+                if let Some(url) = recovered.envd_url() {
+                    let mut dp = slot
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match dp.with_envd_url(&url) {
+                        Ok(next) => {
+                            log::info!(
+                                "sandbox self-heal: adopted recovered envd endpoint url={url} (in-place)"
+                            );
+                            *dp = next;
+                        }
+                        Err(error) => log::warn!(
+                            "sandbox self-heal: failed to adopt recovered endpoint url={url}: {error:#}"
+                        ),
+                    }
+                }
+                Some(recovered)
+            }) as RecoveryFn
+        });
         super::self_heal::with_self_heal(
             retryable,
-            &self.dataplane,
+            &current,
             || self.is_alive_for_execution(),
-            self.recovery.as_ref(),
+            recovery.as_ref(),
             op,
         )
     }
@@ -113,6 +157,7 @@ impl<C: SandboxControl + Clone> Clone for EnvdBackedEnv<C> {
         Self {
             control: self.control.clone(),
             dataplane: self.dataplane.clone(),
+            layout: self.layout.clone(),
             recovery: self.recovery.clone(),
         }
     }
@@ -122,7 +167,7 @@ impl<C: SandboxControl + std::fmt::Debug> std::fmt::Debug for EnvdBackedEnv<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EnvdBackedEnv")
             .field("control", &self.control)
-            .field("dataplane", &self.dataplane)
+            .field("dataplane", &self.dataplane())
             .field("recovery", &self.recovery.is_some())
             .finish()
     }
@@ -130,7 +175,7 @@ impl<C: SandboxControl + std::fmt::Debug> std::fmt::Debug for EnvdBackedEnv<C> {
 
 impl<C: SandboxControl> Environment for EnvdBackedEnv<C> {
     fn kind(&self) -> EnvKind {
-        self.dataplane.kind()
+        self.layout.kind()
     }
     /// 存活由控制面决定：数据面（envd）活着不代表容器还在。
     ///
@@ -141,32 +186,32 @@ impl<C: SandboxControl> Environment for EnvdBackedEnv<C> {
     }
     /// 执行路径：容器在跑 **且** envd `/health` 探得通（3 次阶梯，单次 3s）。
     fn is_alive_for_execution(&self) -> bool {
-        self.control.is_alive() && self.dataplane.probe_health()
+        self.control.is_alive() && self.dataplane().probe_health()
     }
-    fn envd_url(&self) -> Option<&str> {
-        Some(self.dataplane.envd_url())
+    fn envd_url(&self) -> Option<String> {
+        Some(self.dataplane().envd_url().to_string())
     }
     /// 沙箱档位：提示词里的「命令环境」是 guest，不是宿主。
     fn guest_os(&self) -> Option<&str> {
-        Some(self.dataplane.guest_os())
+        Some(self.layout.guest_os())
     }
     fn workspace_root(&self) -> &Path {
-        self.dataplane.workspace_root()
+        self.layout.workspace_root()
     }
     fn skills_root(&self) -> &Path {
-        self.dataplane.skills_root()
+        self.layout.skills_root()
     }
     fn home_root(&self) -> &Path {
-        self.dataplane.home_root()
+        self.layout.home_root()
     }
     fn data_root(&self) -> &Path {
-        self.dataplane.data_root()
+        self.layout.data_root()
     }
     fn capabilities(&self) -> super::Capabilities {
-        self.dataplane.capabilities()
+        self.layout.capabilities()
     }
     fn path_map(&self) -> &PathMap {
-        self.dataplane.path_map()
+        self.layout.path_map()
     }
     fn desktop_endpoint(&self) -> Option<DesktopEndpoint> {
         self.control.desktop_endpoint()

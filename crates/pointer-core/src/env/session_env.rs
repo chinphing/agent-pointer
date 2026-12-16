@@ -1975,21 +1975,12 @@ pub fn adopt_docker_env(
     .ok()?;
     let recovery = self_heal_recovery(conversation_id, session_user_id, &spec.workdir);
     let env = Arc::new(
-        match crate::env::docker::DockerEnv::attach(spec.clone()) {
+        match crate::env::docker::DockerEnv::attach(spec) {
             Ok(Some(env)) => env,
-            // 容器在、但规格变了（换镜像 / 改配额）或已经停了。轮询走到这里说明
-            // 用户正想看桌面，按当前规格重建——否则升级镜像后入口会凭空消失，
-            // 要等下一次跑工具才回来。
-            _ => {
-                if !crate::env::docker::DockerEnv::exists(&spec.container) {
-                    return None;
-                }
-                log::info!(
-                    "sandbox stale (docker) conversation={conversation_id} container={} → 按当前规格重建",
-                    spec.container
-                );
-                crate::env::docker::DockerEnv::create(spec).ok()?
-            }
+            // 只收养已在跑且规格匹配的容器；规格不符 / 已停止 / 不存在都返回 None。
+            // 面板轮询会反复调用，这里不能创建或删除容器——重建必须留给真正取
+            // 环境的会话路径（否则会把其他会话正在用的同名容器删掉）。
+            _ => return None,
         }
         .with_recovery(recovery),
     );
@@ -2040,7 +2031,7 @@ pub fn desktop_env_for_conversation(
     }
     let cfg = ProviderConfig::from_env().ok()?;
     let resolved = cfg.resolve(None).ok()?;
-    if resolved.backend != Backend::Docker {
+    if resolved.backend != Backend::Docker || resolved.tier != Tier::Desktop {
         return None;
     }
     adopt_docker_env(&cfg, id, session_user_id, None)
@@ -2353,7 +2344,7 @@ fn acquire_remote(
                 conversation_id,
                 crate::env::sandbox_registry::Entry {
                     sandbox_id: env.sandbox_id().to_string(),
-                    envd_url: env.envd_url().to_string(),
+                    envd_url: env.envd_url(),
                     template: spec.template.clone(),
                 },
             );
@@ -3648,6 +3639,29 @@ mod tests {
         // 把容器建出来，这里就不再是「容器不存在」的场景了。
         let user = crate::test_support::unique_test_user_id("adopt-absent");
         assert!(adopt_docker_env(&cfg, "conv-adopt-absent", &user, None).is_none());
+    }
+
+    #[test]
+    fn desktop_endpoint_ignores_headless_docker_deployment() {
+        // 回归：headless 部署下桌面面板轮询不能进入收养/重建路径，
+        // 否则会把用户共用的 headless 容器删掉重建成 Desktop 规格。
+        let _lock = crate::test_support::path_env_lock();
+        let prev_provider = std::env::var_os("POINTER_SERVER_ENVIRONMENT_PROVIDER");
+        let prev_backend = std::env::var_os("POINTER_SERVER_ENVIRONMENT_BACKEND");
+        std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", "headless");
+        std::env::set_var("POINTER_SERVER_ENVIRONMENT_BACKEND", "docker");
+        let user = crate::test_support::unique_test_user_id("desktop-gate");
+        let id = format!("conv-desktop-gate-{user}");
+        let env = desktop_env_for_conversation(&id, &user);
+        match prev_provider {
+            Some(v) => std::env::set_var("POINTER_SERVER_ENVIRONMENT_PROVIDER", v),
+            None => std::env::remove_var("POINTER_SERVER_ENVIRONMENT_PROVIDER"),
+        }
+        match prev_backend {
+            Some(v) => std::env::set_var("POINTER_SERVER_ENVIRONMENT_BACKEND", v),
+            None => std::env::remove_var("POINTER_SERVER_ENVIRONMENT_BACKEND"),
+        }
+        assert!(env.is_none(), "headless 部署不应提供桌面接管入口");
     }
 
     #[test]

@@ -713,7 +713,7 @@ mod tests {
     fn retry_once_on_rebuilt_env_when_envd_dead() {
         let env = fake_env(&closed_port_url());
         let rebuilt_env: Arc<dyn Environment> = Arc::new(fake_env(&closed_port_url()));
-        let expected_url = rebuilt_env.envd_url().unwrap().to_string();
+        let expected_url = rebuilt_env.envd_url().unwrap();
         let calls = Cell::new(0u32);
         let recovered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw_rebuilt = Cell::new(false);
@@ -737,7 +737,7 @@ mod tests {
                 if calls.get() == 1 {
                     Err(anyhow::anyhow!("envd exec request failed: connection refused"))
                 } else {
-                    saw_rebuilt.set(current.envd_url() == Some(expected_url.as_str()));
+                    saw_rebuilt.set(current.envd_url().as_deref() == Some(expected_url.as_str()));
                     Ok("ok")
                 }
             },
@@ -1004,6 +1004,55 @@ mod tests {
         let out = result.expect("重建后必须重试成功");
         assert_eq!(out.status, 0, "假 envd 的 Start 流是 exit 0");
         assert_eq!(out.stdout_str(), "on branch main\n");
+    }
+
+    /// 11b. 自愈后**旧实例原地换到新端点**：同一环境的副本（回合快照 / 线程槽）
+    ///      后续操作直接走新 envd，不再反复探测旧端口 / 重建（自愈循环回归）。
+    #[test]
+    fn recovered_endpoint_is_adopted_in_place_for_later_calls() {
+        let env = fake_env(&closed_port_url());
+        let peer = env.clone();
+        let (url, hits) = spawn_fake_envd(FakeMode::Healthy);
+        let healed: Arc<dyn Environment> = Arc::new(fake_env(&url));
+        let recoveries = Arc::new(AtomicUsize::new(0));
+        let counter = recoveries.clone();
+
+        let env = env.with_recovery(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Some(healed.clone())
+        }));
+
+        let out = env
+            .exec(
+                &["git".to_string(), "status".to_string()],
+                crate::env::ExecOptions::new().with_cwd("/home/pointer/.pointer"),
+            )
+            .expect("重建后必须重试成功");
+        assert_eq!(out.status, 0);
+        assert_eq!(
+            env.envd_url().as_deref(),
+            Some(url.as_str()),
+            "旧实例必须原地切到新端点"
+        );
+        assert_eq!(
+            peer.envd_url().as_deref(),
+            Some(url.as_str()),
+            "同一环境的副本必须一起看到新端点"
+        );
+        assert_eq!(recoveries.load(Ordering::SeqCst), 1);
+
+        let hits_before = hits.load(Ordering::SeqCst);
+        env.exec(
+            &["git".to_string(), "status".to_string()],
+            crate::env::ExecOptions::new().with_cwd("/home/pointer/.pointer"),
+        )
+        .expect("后续操作应直接走新端点");
+        assert_eq!(
+            recoveries.load(Ordering::SeqCst),
+            1,
+            "后续操作不应再触发恢复（否则就是自愈循环）"
+        );
+        assert!(hits.load(Ordering::SeqCst) > hits_before);
     }
 
     /// 12. 数据面出口覆盖文件读：连接级失败 + 重建 → 重试成功。

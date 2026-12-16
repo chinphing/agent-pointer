@@ -334,11 +334,11 @@ fn lost_container_is_recreated_on_next_use() {
     remove_container(&name);
 }
 
-/// 容器还在、但规格变了（换镜像 / 改配额 / 升版本）时，收养必须把它重建，
-/// 而不是返回 None 让面板入口消失。
+/// 容器还在、但规格变了（换镜像 / 改配额 / 升版本）时，收养只返回 None，
+/// 不重建、不删除容器；面板轮询不能把其他会话正在用的容器换掉。
 #[test]
 #[ignore = "需要本机 docker"]
-fn stale_container_is_recreated_on_adopt() {
+fn stale_container_is_not_recreated_on_adopt() {
     pointer_core::deployment_mode::init_from_env();
 
     if !docker_available() {
@@ -383,8 +383,10 @@ fn stale_container_is_recreated_on_adopt() {
         .expect("docker run");
     assert!(started.status.success(), "准备陈旧容器失败");
 
-    let adopted = pointer_core::env::session_env::adopt_docker_env(&cfg, "it-stale", &user, None)
-        .expect("陈旧容器应被重建后返回");
+    assert!(
+        pointer_core::env::session_env::adopt_docker_env(&cfg, "it-stale", &user, None).is_none(),
+        "陈旧容器不应在收养路径被重建"
+    );
 
     let label = std::process::Command::new("docker")
         .args([
@@ -396,8 +398,10 @@ fn stale_container_is_recreated_on_adopt() {
         .output()
         .expect("inspect");
     let label = String::from_utf8_lossy(&label.stdout).trim().to_string();
-    assert_ne!(label, "stale-fingerprint", "容器没有被重建：{label}");
-    assert!(adopted.desktop_endpoint().is_some());
+    assert_eq!(
+        label, "stale-fingerprint",
+        "收养路径不应改动陈旧容器：{label}"
+    );
 
     remove_container(&name);
 }

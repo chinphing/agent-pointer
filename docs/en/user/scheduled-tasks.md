@@ -74,8 +74,10 @@ Each row, top to bottom:
 | Toggle on the left | Tooltip "Enabled (click to disable)" / "Disabled (click to enable)" |
 | Main line | `Name · Agent · Schedule`, plus the delivery channel when push is ticked |
 | Right side | "Next {time}" |
-| Actions | "Edit delivery target" ("Set delivery target" when never set), "View chat", delete |
+| Actions | "Edit task" (expand details and edit form), "View chat", delete |
 | Error | On a delivery failure, an extra line "Delivery failed: {reason}" |
+
+Clicking "Edit task" expands the full details and edit form inline: name, agent, tier, trigger prompt, schedule, delivery channels, plus task ID, creation time, next/last run, current chat, and last delivery error. Saving takes effect immediately; changing the schedule recomputes the next run time. Completed one-shot tasks keep the schedule read-only (other fields stay editable).
 
 Deleting takes **two steps**: click the bin once and the button turns red with the title "Confirm delete" and a "Cancel" beside it; click again to actually delete.
 

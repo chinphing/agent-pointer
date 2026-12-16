@@ -493,6 +493,124 @@ pub fn update_deliver(conn: &Connection, id: &str, deliver: Option<&str>) -> Res
     Ok(affected > 0)
 }
 
+/// Editable content fields for an existing cron job.
+///
+/// Every field is optional: `None` leaves the stored value untouched. A
+/// non-empty `schedule` replaces the schedule fields and recomputes
+/// `next_run_at_ms` (a completed one-shot job cannot be rescheduled).
+pub struct UpdateCronJob<'a> {
+    pub label: Option<&'a str>,
+    pub prompt_text: Option<&'a str>,
+    /// Empty string clears the stored agent id (falls back to the default).
+    pub lead_agent_id: Option<&'a str>,
+    /// Friendly schedule string or 6-field cron expression.
+    pub schedule: Option<&'a str>,
+}
+
+/// Update editable content fields (label / prompt / agent / schedule).
+///
+/// Deliver / performance mode / enabled remain separate single-field updates
+/// so callers can clear nullable values without overloading `Option`.
+pub fn update_job(conn: &Connection, id: &str, fields: &UpdateCronJob<'_>) -> Result<bool> {
+    let Some(current) = get(conn, id)? else {
+        return Ok(false);
+    };
+
+    let mut label = current.label.clone();
+    if let Some(v) = fields.label {
+        let v = v.trim();
+        if v.is_empty() {
+            anyhow::bail!("cron_jobs: label must not be empty");
+        }
+        label = v.to_string();
+    }
+
+    let prompt_text = match fields.prompt_text {
+        Some(v) => v.to_string(),
+        None => current.prompt_text.clone(),
+    };
+
+    let lead_agent_id = match fields.lead_agent_id {
+        Some(v) => Some(v.trim().to_string()).filter(|s| !s.is_empty()),
+        None => current.lead_agent_id.clone(),
+    };
+
+    let mut cron_expr = current.cron_expr.clone();
+    let mut schedule_kind = current.schedule_kind.clone();
+    let mut schedule_raw = current.schedule_raw.clone();
+    let mut next_run_at_ms = current.next_run_at_ms;
+
+    if let Some(raw) = fields.schedule {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            anyhow::bail!("cron_jobs: schedule must not be empty");
+        }
+        let completed_once = schedule_kind == SCHEDULE_KIND_ONCE
+            && next_run_at_ms.is_none()
+            && current.last_run_at_ms.is_some();
+        if completed_once {
+            anyhow::bail!(
+                "cron_jobs: completed one-shot job {} cannot be rescheduled",
+                id
+            );
+        }
+        let parsed = crate::tools::cron_job::schedule::parse_schedule(raw)?;
+        match parsed {
+            crate::tools::cron_job::schedule::ParsedSchedule::Recurring { cron_expr: expr } => {
+                let next = next_run_ms_now(&expr);
+                if next.is_none() {
+                    anyhow::bail!("cron_jobs: invalid cron expression: {expr}");
+                }
+                cron_expr = expr;
+                schedule_kind = SCHEDULE_KIND_CRON.to_string();
+                schedule_raw = Some(raw.to_string());
+                next_run_at_ms = if current.enabled { next } else { None };
+            }
+            crate::tools::cron_job::schedule::ParsedSchedule::Once { fire_at_ms } => {
+                cron_expr = crate::tools::cron_job::schedule::ONCE_CRON_PLACEHOLDER.to_string();
+                schedule_kind = SCHEDULE_KIND_ONCE.to_string();
+                schedule_raw = Some(raw.to_string());
+                next_run_at_ms = if current.enabled {
+                    Some(fire_at_ms)
+                } else {
+                    None
+                };
+            }
+        }
+    }
+
+    let affected = conn.execute(
+        "UPDATE cron_jobs
+            SET label = ?2,
+                prompt_text = ?3,
+                lead_agent_id = ?4,
+                cron_expr = ?5,
+                schedule_kind = ?6,
+                schedule_raw = ?7,
+                next_run_at_ms = ?8
+          WHERE id = ?1",
+        params![
+            id,
+            label,
+            prompt_text,
+            lead_agent_id,
+            cron_expr,
+            schedule_kind,
+            schedule_raw,
+            next_run_at_ms
+        ],
+    )?;
+    if affected > 0 {
+        log::info!(
+            "cron_jobs: id={} updated label={:?} schedule={:?}",
+            id,
+            fields.label,
+            fields.schedule
+        );
+    }
+    Ok(affected > 0)
+}
+
 /// Update the job's per-run model tier. `None` clears the override (the run
 /// follows the agent default chain); `Some` must already be a validated
 /// canonical tier (`fast` / `standard` / `expert`).
@@ -1139,5 +1257,165 @@ mod tests {
         assert_eq!(get(&conn, "u1").unwrap().unwrap().performance_mode, None);
         assert!(update_performance_mode(&conn, "u1", Some("standard")).unwrap());
         assert!(!update_performance_mode(&conn, "missing", Some("expert")).unwrap());
+    }
+
+    #[test]
+    fn update_job_edits_fields_and_recomputes_next() {
+        let conn = mem();
+        insert(
+            &conn,
+            &NewCronJob {
+                id: "edit1",
+                label: "old",
+                cron_expr: "0 * * * * *",
+                schedule_kind: SCHEDULE_KIND_CRON,
+                schedule_raw: Some("every_minute"),
+                next_run_at_ms: None,
+                conversation_id: "",
+                prompt_text: "old prompt",
+                lead_agent_id: Some("agent-a"),
+                enabled: true,
+                deliver: None,
+                owner_user_id: None,
+                performance_mode: None,
+            },
+        )
+        .unwrap();
+        let before = get(&conn, "edit1").unwrap().unwrap().next_run_at_ms;
+
+        assert!(update_job(
+            &conn,
+            "edit1",
+            &UpdateCronJob {
+                label: Some("  new label  "),
+                prompt_text: Some("new prompt"),
+                lead_agent_id: Some("agent-b"),
+                schedule: Some("0 30 9 * * *"),
+            },
+        )
+        .unwrap());
+
+        let rec = get(&conn, "edit1").unwrap().unwrap();
+        assert_eq!(rec.label, "new label");
+        assert_eq!(rec.prompt_text, "new prompt");
+        assert_eq!(rec.lead_agent_id.as_deref(), Some("agent-b"));
+        assert_eq!(rec.cron_expr, "0 30 9 * * *");
+        assert_eq!(rec.schedule_kind, SCHEDULE_KIND_CRON);
+        assert_eq!(rec.schedule_raw.as_deref(), Some("0 30 9 * * *"));
+        assert!(rec.next_run_at_ms.is_some());
+        assert_ne!(rec.next_run_at_ms, before);
+        assert!(!update_job(
+            &conn,
+            "missing",
+            &UpdateCronJob {
+                label: Some("x"),
+                prompt_text: None,
+                lead_agent_id: None,
+                schedule: None,
+            },
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn update_job_rejects_invalid_schedule() {
+        let conn = mem();
+        insert(
+            &conn,
+            &NewCronJob {
+                id: "bad1",
+                label: "bad",
+                cron_expr: "0 * * * * *",
+                schedule_kind: SCHEDULE_KIND_CRON,
+                schedule_raw: None,
+                next_run_at_ms: None,
+                conversation_id: "",
+                prompt_text: "p",
+                lead_agent_id: None,
+                enabled: true,
+                deliver: None,
+                owner_user_id: None,
+                performance_mode: None,
+            },
+        )
+        .unwrap();
+        let err = update_job(
+            &conn,
+            "bad1",
+            &UpdateCronJob {
+                label: None,
+                prompt_text: None,
+                lead_agent_id: None,
+                schedule: Some("not a schedule"),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("could not parse schedule"),
+            "got {err}"
+        );
+        let rec = get(&conn, "bad1").unwrap().unwrap();
+        assert_eq!(rec.cron_expr, "0 * * * * *");
+    }
+
+    #[test]
+    fn update_job_rejects_rescheduling_completed_once() {
+        let conn = mem();
+        let fire = Utc::now().timestamp_millis() - 1000;
+        insert(
+            &conn,
+            &NewCronJob {
+                id: "once-edit",
+                label: "once",
+                cron_expr: crate::tools::cron_job::schedule::ONCE_CRON_PLACEHOLDER,
+                schedule_kind: SCHEDULE_KIND_ONCE,
+                schedule_raw: Some("30m"),
+                next_run_at_ms: Some(fire),
+                conversation_id: "",
+                prompt_text: "p",
+                lead_agent_id: None,
+                enabled: true,
+                deliver: None,
+                owner_user_id: None,
+                performance_mode: None,
+            },
+        )
+        .unwrap();
+        mark_ran(&conn, "once-edit", Local::now()).unwrap();
+
+        let err = update_job(
+            &conn,
+            "once-edit",
+            &UpdateCronJob {
+                label: None,
+                prompt_text: None,
+                lead_agent_id: None,
+                schedule: Some("0 0 10 * * *"),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be rescheduled"),
+            "got {err}"
+        );
+        let rec = get(&conn, "once-edit").unwrap().unwrap();
+        assert_eq!(rec.cron_expr, crate::tools::cron_job::schedule::ONCE_CRON_PLACEHOLDER);
+
+        // Other content fields stay editable after completion.
+        assert!(update_job(
+            &conn,
+            "once-edit",
+            &UpdateCronJob {
+                label: Some("renamed"),
+                prompt_text: Some("new prompt"),
+                lead_agent_id: None,
+                schedule: None,
+            },
+        )
+        .unwrap());
+        let rec = get(&conn, "once-edit").unwrap().unwrap();
+        assert_eq!(rec.label, "renamed");
+        assert_eq!(rec.prompt_text, "new prompt");
+        assert_eq!(rec.schedule_kind, SCHEDULE_KIND_ONCE);
     }
 }

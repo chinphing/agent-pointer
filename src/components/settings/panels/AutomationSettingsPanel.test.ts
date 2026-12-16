@@ -185,3 +185,130 @@ describe('AutomationSettingsPanel 定时任务档位', () => {
     expect(payload.performanceMode).toBe('standard')
   })
 })
+
+describe('AutomationSettingsPanel 定时任务详情与编辑', () => {
+  it('打开编辑面板显示完整信息，保存时提交名称/提示词/档位/投递', async () => {
+    apiState.jobs = [
+      job({
+        id: 'cron-edit',
+        label: '旧名称',
+        promptText: '旧提示词',
+        leadAgentId: 'agent-x',
+        performanceMode: 'fast',
+        deliver: 'feishu',
+        createdAtMs: 1700000000000,
+        nextRunAtMs: 1700003600000
+      })
+    ]
+    const host = mountPanel()
+    await settle()
+
+    const editBtn = host.querySelector(
+      'button[aria-label="编辑任务"]'
+    ) as HTMLButtonElement
+    expect(editBtn).toBeTruthy()
+    editBtn.click()
+    await settle()
+
+    const editor = host.querySelector('[data-testid="cron-job-editor"]') as HTMLElement
+    expect(editor).toBeTruthy()
+    expect(editor.textContent).toContain('cron-edit')
+    expect(editor.textContent).toContain('创建时间')
+
+    const nameInput = editor.querySelector('input.input-base') as HTMLInputElement
+    const promptInput = editor.querySelector('textarea.input-base') as HTMLTextAreaElement
+    expect(nameInput.value).toBe('旧名称')
+    expect(promptInput.value).toBe('旧提示词')
+
+    setNativeValue(nameInput, '新名称')
+    setNativeValue(promptInput, '新提示词')
+    const editTier = [...editor.querySelectorAll('select')].find(s =>
+      [...s.options].some(o => o.value === 'expert')
+    ) as HTMLSelectElement
+    editTier.value = 'expert'
+    editTier.dispatchEvent(new Event('change'))
+    await settle()
+
+    buttonByText(editor, '保存').click()
+    await settle()
+
+    expect(apiState.updateCronJob).toHaveBeenCalledWith('cron-edit', {
+      label: '新名称',
+      promptText: '新提示词',
+      leadAgentId: 'agent-x',
+      deliver: 'feishu',
+      performanceMode: 'expert'
+    })
+  })
+
+  it('修改调度后保存会提交 schedule 与 cronExpr', async () => {
+    apiState.jobs = [
+      job({
+        id: 'cron-schedule',
+        label: '每日任务',
+        cronExpr: '0 0 9 * * *',
+        promptText: '跑一次'
+      })
+    ]
+    const host = mountPanel()
+    await settle()
+
+    ;(
+      host.querySelector('button[aria-label="编辑任务"]') as HTMLButtonElement
+    ).click()
+    await settle()
+
+    const editor = host.querySelector('[data-testid="cron-job-editor"]') as HTMLElement
+    const timeInput = editor.querySelector('input[type="time"]') as HTMLInputElement
+    expect(timeInput).toBeTruthy()
+    setNativeValue(timeInput, '10:30')
+    await settle()
+
+    buttonByText(editor, '保存').click()
+    await settle()
+
+    expect(apiState.updateCronJob).toHaveBeenCalledWith('cron-schedule', {
+      label: '每日任务',
+      promptText: '跑一次',
+      leadAgentId: 'general',
+      deliver: '',
+      performanceMode: '',
+      schedule: '0 30 10 * * *',
+      cronExpr: '0 30 10 * * *'
+    })
+  })
+
+  it('已完成的一次性任务锁定调度，保存不带调度字段', async () => {
+    apiState.jobs = [
+      job({
+        id: 'cron-once-done',
+        label: '一次性提醒',
+        scheduleKind: 'once',
+        scheduleRaw: '30m',
+        cronExpr: '@once',
+        enabled: false,
+        nextRunAtMs: null,
+        lastRunAtMs: 1700000000000,
+        promptText: '提醒我'
+      })
+    ]
+    const host = mountPanel()
+    await settle()
+
+    ;(
+      host.querySelector('button[aria-label="编辑任务"]') as HTMLButtonElement
+    ).click()
+    await settle()
+
+    const editor = host.querySelector('[data-testid="cron-job-editor"]') as HTMLElement
+    expect(editor.textContent).toContain('已完成的一次性任务不可修改调度')
+    expect(editor.querySelector('input[type="time"]')).toBeNull()
+
+    buttonByText(editor, '保存').click()
+    await settle()
+
+    const payload = apiState.updateCronJob.mock.calls[0][1] as Record<string, unknown>
+    expect(payload).not.toHaveProperty('schedule')
+    expect(payload).not.toHaveProperty('cronExpr')
+  })
+})

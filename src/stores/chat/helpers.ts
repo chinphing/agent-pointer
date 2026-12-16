@@ -8,11 +8,13 @@ import { leadThreadCompressionInsertIndex } from '../../lib/compressionLayout'
 import { isCompressionSummaryMessage } from '../../lib/compressionMessage'
 import { isBackgroundJobHost, isBackgroundJobHandleResult, isToolCallInProgress, isLiveBackgroundHostTool, backgroundHandleStatus, isBackgroundHandleInProgress } from '../../lib/toolCallDisplay'
 import {
+  agentInstanceIdFromHostTool,
   bindUnboundTracesToHosts,
   isScopedSubMessage,
   isSubAgentHostStubContent
 } from '../../lib/subAgentMessages'
 import { isSubAgentTraceTerminal } from '../../lib/subAgentSession'
+import { isPendingAskUserToolCall } from '../../lib/messageTooling'
 import { randomUuid } from '../../lib/randomUuid'
 import type { AgentTrace, ChatMessage, Conversation, ExcludedReason, ToolCall } from '../../types/chat'
 import { useConversationScopedStore, type SpawnLookup } from '../../lib/conversationScoped'
@@ -819,4 +821,50 @@ export function normalizeInterruptedAssistantStatuses(conversations: Conversatio
   for (const conv of conversations) {
     normalizeInterruptedMessages(conv.messages)
   }
+}
+
+/**
+ * Close scoped sub-agent `ask_user` calls whose waiter can no longer exist.
+ *
+ * `normalizeInterruptedMessages` only walks the lead page, so a scoped row's
+ * `ask_user` outlives its waiter (app quit, server restart, hard cancel) as
+ * `pending` in memory — and the top-of-composer banner keeps re-offering a
+ * question nobody is listening for. Rows whose background host is still live
+ * are left alone (that worker may really be waiting).
+ *
+ * Returns the rows it changed so the caller can refresh the scoped store.
+ */
+export function finalizeStuckScopedAskUser(
+  scopedRows: readonly ChatMessage[],
+  leadMessages: readonly ChatMessage[]
+): ChatMessage[] {
+  if (scopedRows.length === 0) return []
+  const liveSpawnIds = new Set<string>()
+  const liveHostIds = new Set<string>()
+  for (const m of [...leadMessages, ...scopedRows]) {
+    for (const tc of m.toolCalls ?? []) {
+      if (!isLiveBackgroundHostTool(tc)) continue
+      const hostId = (tc.id ?? '').trim()
+      if (hostId) liveHostIds.add(hostId)
+      const instance = agentInstanceIdFromHostTool(tc)
+      if (instance) liveSpawnIds.add(instance)
+    }
+  }
+  const changed: ChatMessage[] = []
+  for (const row of scopedRows) {
+    const pending = (row.toolCalls ?? []).filter(isPendingAskUserToolCall)
+    if (pending.length === 0) continue
+    const spawn = (row.agentInstanceId ?? '').trim()
+    if (spawn && liveSpawnIds.has(spawn)) continue
+    const traceId = (row.traceId ?? '').trim()
+    const hostId = (row.taskId ?? '').trim()
+      || (traceId.includes(':') ? traceId.slice(0, traceId.indexOf(':')).trim() : traceId)
+    if (hostId && liveHostIds.has(hostId)) continue
+    for (const tc of pending) {
+      tc.status = tc.result?.trim() ? 'success' : 'failed'
+      if (tc.status === 'failed' && !tc.error) tc.error = 'interrupted'
+    }
+    changed.push(row)
+  }
+  return changed
 }

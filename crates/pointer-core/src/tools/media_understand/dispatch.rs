@@ -28,9 +28,34 @@ use base64::Engine;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::env::Environment;
+
+/// Upper bound for local pdfium page count + page rendering.
+const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Await a PDF render future with cancellation and a hard timeout.
+async fn run_pdf_render_with_limits<T>(
+    file_name: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            log::info!("media_understand pdf {file_name}: page render cancelled");
+            return Err(anyhow!("pdf page render cancelled for {file_name}"));
+        }
+        res = tokio::time::timeout(timeout, fut) => res,
+    };
+    outcome.map_err(|_| {
+        log::warn!("media_understand pdf {file_name}: page render timed out after {timeout:?}");
+        anyhow!("pdf page render timed out after {timeout:?} for {file_name}")
+    })?
+}
 
 pub struct MediaUnderstandDispatchContext<'a> {
     pub settings: &'a ModelSettings,
@@ -576,20 +601,28 @@ async fn understand_pdf(
     token_ctx: &MediaTokenContext,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    // Pdfium is a single process-wide engine; page count + render must run on one thread.
-    let pdf_bytes = bytes.to_vec();
+    // Pdfium is a single process-wide worker; page count + render go through it in order.
+    let pdf_bytes: Arc<[u8]> = Arc::from(bytes);
     let pdf_name = file_name.to_string();
-    let (pages, page_range, total_pages) = tokio::task::spawn_blocking(move || {
-        use crate::media::pdf::{extract_pdf_page_images_base64_range, pdf_page_count};
+    let render = async {
+        use crate::media::pdf::{
+            extract_pdf_page_images_base64_range_async, pdf_page_count_async,
+        };
 
-        let total_pages = pdf_page_count(&pdf_bytes, &pdf_name)
+        let total_pages = pdf_page_count_async(pdf_bytes.clone(), pdf_name.clone())
+            .await
             .with_context(|| format!("read pdf page count for {pdf_name}"))?;
         let page_range = parse_pdf_page_range(&page_args, total_pages)?;
-        let pages = extract_pdf_page_images_base64_range(&pdf_bytes, &pdf_name, &page_range)?;
+        let pages = extract_pdf_page_images_base64_range_async(
+            pdf_bytes,
+            pdf_name.clone(),
+            page_range,
+        )
+        .await?;
         Ok::<_, anyhow::Error>((pages, page_range, total_pages))
-    })
-    .await
-    .context("pdf page render task failed")??;
+    };
+    let (pages, page_range, total_pages) =
+        run_pdf_render_with_limits(file_name, PDF_RENDER_TIMEOUT, cancel, render).await?;
 
     let notice = format_pdf_scope_notice(&page_range, total_pages);
     log::info!(
@@ -837,5 +870,41 @@ async fn dispatch_single_ref_media(
             .await
         }
         other => Err(anyhow!("unsupported media_understand mode: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pdf_render_limits_timeout() {
+        let cancel = CancellationToken::new();
+        let fut = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok::<(), anyhow::Error>(())
+        };
+        let err = run_pdf_render_with_limits("slow.pdf", Duration::from_millis(50), &cancel, fut)
+            .await
+            .expect_err("should time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn pdf_render_limits_cancel() {
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trigger.cancel();
+        });
+        let fut = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok::<(), anyhow::Error>(())
+        };
+        let err = run_pdf_render_with_limits("cancel.pdf", Duration::from_secs(5), &cancel, fut)
+            .await
+            .expect_err("should cancel");
+        assert!(err.to_string().contains("cancelled"), "{err}");
     }
 }

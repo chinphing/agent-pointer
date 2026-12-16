@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import type { ChatMessage, ToolCall } from '../types/chat'
+import type { AgentTrace, ChatMessage, ToolCall } from '../types/chat'
 import {
   ASK_USER_BANNER_LINGER_MS,
   createAskUserLinger,
@@ -96,6 +96,54 @@ describe('askUserBanner', () => {
     const rows = store.listRows('c1')
     expect(rows.map(r => r.id)).toEqual(['scoped-deep'])
     expect(pendingAskUserToolCalls([...[], ...rows]).map(tc => tc.id)).toEqual(['tc-deep'])
+  })
+
+  it('hides a pending ask_user whose owning sub-agent trace already ended', () => {
+    const scoped: ChatMessage = row('scoped-1', [askUser('tc-1')], {
+      anchorMessageId: 'lead-1',
+      agentInstanceId: 'inst-1',
+      traceId: 'task-1:coder'
+    })
+    const traces: AgentTrace[] = [
+      { id: 'inst-1', name: 'coder', role: 'coder', status: 'completed', agentInstanceId: 'inst-1' }
+    ]
+    expect(pendingAskUserToolCalls([scoped], traces)).toEqual([])
+  })
+
+  it('keeps a pending ask_user while its owning trace is still running', () => {
+    const scoped: ChatMessage = row('scoped-1', [askUser('tc-1')], {
+      anchorMessageId: 'lead-1',
+      agentInstanceId: 'inst-1'
+    })
+    const traces: AgentTrace[] = [
+      { id: 'inst-1', name: 'coder', role: 'coder', status: 'running', agentInstanceId: 'inst-1' }
+    ]
+    expect(pendingAskUserToolCalls([scoped], traces).map(tc => tc.id)).toEqual(['tc-1'])
+  })
+
+  it('keeps a pending ask_user when no trace owns the row (fail open)', () => {
+    const scoped: ChatMessage = row('scoped-1', [askUser('tc-1')], {
+      anchorMessageId: 'lead-1',
+      agentInstanceId: 'inst-missing'
+    })
+    const traces: AgentTrace[] = [
+      { id: 'inst-other', name: 'coder', role: 'coder', status: 'completed', agentInstanceId: 'inst-other' }
+    ]
+    expect(pendingAskUserToolCalls([scoped], traces).map(tc => tc.id)).toEqual(['tc-1'])
+  })
+
+  it('resolves a resumed spawn (shared trace.id) by its host run_subagent call', () => {
+    const scoped: ChatMessage = row('scoped-1', [askUser('tc-1')], {
+      anchorMessageId: 'lead-1',
+      agentInstanceId: 'inst-1',
+      traceId: 'task-2:coder',
+      taskId: 'task-2'
+    })
+    const traces: AgentTrace[] = [
+      { id: 'inst-1', name: 'coder', role: 'coder', status: 'completed', agentInstanceId: 'inst-1', parentToolCallId: 'task-1' },
+      { id: 'inst-1', name: 'coder', role: 'coder', status: 'running', agentInstanceId: 'inst-1', parentToolCallId: 'task-2' }
+    ]
+    expect(pendingAskUserToolCalls([scoped], traces).map(tc => tc.id)).toEqual(['tc-1'])
   })
 
   it('queues the earliest pending question and reports how many remain', () => {

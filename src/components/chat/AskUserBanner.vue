@@ -10,6 +10,7 @@ import {
   resolveAskUserBannerView,
   type AskUserBannerLinger
 } from '../../lib/askUserBanner'
+import { buildSubAgentTraceTree } from '../../lib/subAgentTraceTree'
 import AskUserQuestions from './AskUserQuestions.vue'
 
 
@@ -40,7 +41,11 @@ const pending = computed(() => {
     void scopedStore.getMembershipSignal(convId)
     void scopedStore.getAskUserRevision(convId)
   }
-  return pendingAskUserToolCalls(scopedRows)
+  // A sub-agent whose trace already ended cannot still be waiting on its ask_user:
+  // its waiter died with it (restart / hard cancel) and the row was never closed.
+  const leadTraces = (chat.current?.messages ?? []).flatMap(m => m.agentTrace ?? [])
+  const traces = buildSubAgentTraceTree({ leadTraces, scopedRows }).all
+  return pendingAskUserToolCalls(scopedRows, traces)
 })
 
 const view = computed(() => resolveAskUserBannerView(pending.value, linger.value, Date.now()))

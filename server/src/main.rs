@@ -4942,6 +4942,18 @@ async fn create_cron_job(
 struct UpdateCronJobBody {
     /// Toggles the job enabled flag.
     enabled: Option<bool>,
+    /// Editable content fields. Omitted = leave unchanged.
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default, rename = "promptText")]
+    prompt_text: Option<String>,
+    #[serde(default, rename = "leadAgentId")]
+    lead_agent_id: Option<String>,
+    /// Friendly schedule string (preferred) or 6-field cron.
+    #[serde(default)]
+    schedule: Option<String>,
+    #[serde(default, rename = "cronExpr")]
+    cron_expr: Option<String>,
     /// Optional Run → IM deliver spec. Pass empty string to clear.
     deliver: Option<String>,
     /// Optional per-job model tier. Pass empty string to clear the override,
@@ -4992,6 +5004,31 @@ async fn update_cron_job(
             StatusCode::NOT_FOUND,
             format!("cron job not found: {job_id}"),
         ));
+    }
+    if body.label.is_some()
+        || body.prompt_text.is_some()
+        || body.lead_agent_id.is_some()
+        || body.schedule.is_some()
+        || body.cron_expr.is_some()
+    {
+        let schedule = body.schedule.as_deref().or(body.cron_expr.as_deref());
+        let fields = pointer_core::conversation_store::cron_jobs::UpdateCronJob {
+            label: body.label.as_deref(),
+            prompt_text: body.prompt_text.as_deref(),
+            lead_agent_id: body.lead_agent_id.as_deref(),
+            schedule,
+        };
+        let ok = state
+            .core
+            .session_index
+            .cron_jobs_update_job(&job_id, &fields)
+            .map_err(ApiError::from)?;
+        if !ok {
+            return Ok(status_text(
+                StatusCode::NOT_FOUND,
+                format!("cron job not found: {job_id}"),
+            ));
+        }
     }
     if let Some(enabled) = body.enabled {
         let ok = state

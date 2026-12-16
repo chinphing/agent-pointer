@@ -696,7 +696,7 @@ function inferParentToolCallId(
   return host?.id
 }
 
-function agentInstanceIdFromHostTool(tc: ToolCall): string {
+export function agentInstanceIdFromHostTool(tc: ToolCall): string {
   const raw = tc.result?.trim()
   if (!raw) return ''
   try {

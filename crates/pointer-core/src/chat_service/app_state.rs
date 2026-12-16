@@ -3892,6 +3892,58 @@ mod active_main_task_board_tests {
         assert_eq!(after.user_coding_rules, "org-rule", "组织策略仍保留");
     }
 
+    /// 「默认收缩执行过程」是共享层字段，保存后必须落盘，重启后回读仍生效。
+    #[test]
+    fn collapse_process_by_default_persists_across_restart() {
+        let _guard = isolate_app_data_dir();
+        let uid = "ops-collapse-persist-1";
+        let _operator = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let state = AppState::new();
+        state
+            .platform_auth
+            .set_session(admin_scope_session(uid, true));
+        assert!(state.is_admin_session(), "用例要求管理员会话");
+
+        // 桌面端入口：前端发完整 UserSettings 快照。
+        state
+            .update_user_settings(UserSettings {
+                collapse_process_by_default: true,
+                ..Default::default()
+            })
+            .expect("save collapse setting");
+        assert!(crate::storage::load_share_settings().collapse_process_by_default);
+        let path = crate::storage::share_settings_path().expect("share path");
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read share file"))
+                .expect("parse share file");
+        assert_eq!(raw["collapseProcessByDefault"], serde_json::json!(true));
+
+        // 新实例模拟重启：不依赖旧 AppState 的内存状态。
+        let restarted = AppState::new();
+        assert!(
+            restarted
+                .load_user_settings_for(Some(uid))
+                .collapse_process_by_default,
+            "重启后应从 share_settings.json 回读到 true"
+        );
+
+        // Web 端入口：只带该字段的部分 payload；显式关闭也必须落盘
+        //（默认值也是 false，不能靠默认值假通过）。
+        restarted
+            .platform_auth
+            .set_session(admin_scope_session(uid, true));
+        restarted
+            .update_user_settings_from_json(&serde_json::json!({ "collapseProcessByDefault": false }))
+            .expect("save collapse off");
+        assert!(!crate::storage::load_share_settings().collapse_process_by_default);
+        let restarted_again = AppState::new();
+        assert!(
+            !restarted_again
+                .load_user_settings_for(Some(uid))
+                .collapse_process_by_default
+        );
+    }
+
     /// 用户层（个人字段）同样按 payload 的**键存在性**合并。
     ///
     /// 现场故障：`PUT {"theme":"light"}` 让 `uiLocale` / `agentSkillState` /

@@ -56,6 +56,16 @@ RUN curl -fsSL -o git.tar.xz \
 # ── 运行阶段 ─────────────────────────────────────────────────────────────
 FROM ${BASE_OS}
 ARG APT_MIRROR
+# 镜像默认语言（不指定时保持 C.UTF-8，建容器时由宿主 locale 注入，见 ui_locale.rs）。
+# docker/build.sh 从 POINTER_SANDBOX_LANG 派生：
+#   SANDBOX_LANG       主语言，写进 LANG / LC_ALL（如 zh_CN.UTF-8）
+#   SANDBOX_LANGUAGES  要 locale-gen 的语言列表，逗号分隔（含主语言）
+#   SANDBOX_LANGUAGE   LANGUAGE（如 zh_CN）
+#   SANDBOX_UI_LANG    Chrome --lang 用的 BCP-47（如 zh-CN）
+ARG SANDBOX_LANG=C.UTF-8
+ARG SANDBOX_LANGUAGES=
+ARG SANDBOX_LANGUAGE=
+ARG SANDBOX_UI_LANG=
 # arm64 走 ports.ubuntu.com/ubuntu-ports，x86 走 archive/security；两者都要换源，
 # 否则在 Apple Silicon 上构建会一直连境外源超时。
 RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \
@@ -88,9 +98,17 @@ RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \
 # （见 crates/pointer-core/src/ui_locale.rs）。Ubuntu 基础镜像只有 C / C.utf8，
 # 不生成的话 `locale`、`setlocale` 一路报 "Cannot set LC_ALL to default locale"，
 # 一些按 locale 选编码的程序会退回 ASCII。
-# 只生成产品支持的两门界面语言，其他语言的宿主靠 Chrome 的 `--lang` 翻译，
-# 但 glibc 那边会退回 C（可接受，见交接说明）。
-RUN locale-gen en_US.UTF-8 zh_CN.UTF-8
+# 默认生成产品支持的两门界面语言（中文、英文）；构建时用 POINTER_SANDBOX_LANG
+# 指定的语言（SANDBOX_LANG / SANDBOX_LANGUAGES）一并生成。其他语言的宿主靠
+# Chrome 的 `--lang` 翻译，glibc 那边会退回 C（可接受，见交接说明）。
+RUN set -eux; \
+    langs="en_US.UTF-8 zh_CN.UTF-8"; \
+    for l in ${SANDBOX_LANG} $(echo "${SANDBOX_LANGUAGES}" | tr ',' ' '); do \
+        case "$l" in ""|C|C.UTF-8|POSIX) continue ;; esac; \
+        case " ${langs} " in *" ${l} "*) continue ;; esac; \
+        langs="${langs} ${l}"; \
+    done; \
+    locale-gen ${langs}
 
 COPY --from=gitbuild /usr/local/bin/git /usr/local/bin/git
 COPY --from=gitbuild /usr/local/libexec/git-core /usr/local/libexec/git-core
@@ -120,7 +138,9 @@ RUN userdel -r ubuntu 2>/dev/null || true; \
  && chmod 0440 /etc/sudoers.d/pointer \
  && mkdir -p /workspace /skills && chown -R pointer:pointer /workspace /skills
 
-ENV LANG=C.UTF-8 \
-    LC_ALL=C.UTF-8
+ENV LANG=${SANDBOX_LANG} \
+    LC_ALL=${SANDBOX_LANG} \
+    LANGUAGE=${SANDBOX_LANGUAGE} \
+    POINTER_UI_LANG=${SANDBOX_UI_LANG}
 WORKDIR /workspace
 USER pointer

@@ -7,9 +7,17 @@
 #   ./docker/build.sh headless        # 只重建执行环境层（base 用现有 tag）
 #   ./docker/build.sh desktop         # 只重建桌面层（headless 用现有 tag）
 #   POINTER_SANDBOX_VERSION=2026.12 ./docker/build.sh
+#   POINTER_SANDBOX_LANG=zh_CN.UTF-8 ./docker/build.sh        # 固定镜像默认语言（中文）
+#   POINTER_SANDBOX_LANG=zh_CN.UTF-8,en_US.UTF-8 ./docker/build.sh  # 多语言：第一个为默认
 #
 # 版本进 tag：镜像名一变，Pointer 的规格指纹就变，已有容器会自动重建，
 # 不需要再手动 bump SPEC_VERSION。
+#
+# POINTER_SANDBOX_LANG 不指定时保持镜像默认 C.UTF-8，建容器时按宿主语言注入
+# （见 crates/pointer-core/src/ui_locale.rs）。指定后写进镜像 ENV（LANG / LC_ALL /
+# LANGUAGE / POINTER_UI_LANG），宿主注入仍会在建容器时覆盖它。值写 POSIX locale
+# （zh_CN.UTF-8 / en_US.UTF-8，也接受 zh-CN / en-US 简写），逗号分隔可给多个，
+# 第一个是默认语言，其余一并 locale-gen。
 set -euo pipefail
 
 # base 层要从 e2b-local 镜像里取 envd 二进制（`RUN --mount=type=bind,from=envd`），
@@ -27,15 +35,56 @@ APT_MIRROR="${APT_MIRROR:-mirrors.tuna.tsinghua.edu.cn}"
 # 容器内 envd 由镜像自带：base 层从这个镜像里取对应架构的静态二进制。
 # 离线环境可以先 `docker pull` 到本机，再用 ENVD_IMAGE=<本地 tag> 覆盖。
 ENVD_IMAGE="${ENVD_IMAGE:-ghcr.io/superduck-ai/e2b-local:latest}"
+SANDBOX_LANG_RAW="${POINTER_SANDBOX_LANG:-}"
 
-echo "version=${VERSION} apt_mirror=${APT_MIRROR} envd_image=${ENVD_IMAGE}"
+echo "version=${VERSION} apt_mirror=${APT_MIRROR} envd_image=${ENVD_IMAGE} lang=${SANDBOX_LANG_RAW:-<host-injected>}"
+
+# zh-CN / zh_CN → zh_CN.UTF-8；带字符集的原样返回（只规范化语言段，字符集里的 UTF-8 不动）。
+normalize_locale() {
+    local l="$1" base charset
+    l="$(printf '%s' "$l" | tr -d '[:space:]')"
+    [ -n "$l" ] || return 0
+    base="${l%%.*}"
+    base="${base//-/_}"
+    case "$l" in
+        *.*) charset=".${l#*.}" ;;
+        *) charset=".UTF-8" ;;
+    esac
+    printf '%s' "${base}${charset}"
+}
 
 build_base() {
+    local extra_args=()
+    if [ -n "${SANDBOX_LANG_RAW}" ]; then
+        local primary="" list="" l posix
+        local langs=()
+        IFS=',' read -r -a langs <<< "${SANDBOX_LANG_RAW}"
+        for l in "${langs[@]}"; do
+            l="$(normalize_locale "$l")"
+            [ -n "$l" ] || continue
+            if [ -z "$primary" ]; then
+                primary="$l"
+                list="$l"
+            else
+                list="${list},${l}"
+            fi
+        done
+        if [ -n "$primary" ]; then
+            posix="${primary%%.*}"
+            extra_args+=(
+                --build-arg "SANDBOX_LANG=${primary}"
+                --build-arg "SANDBOX_LANGUAGES=${list}"
+                --build-arg "SANDBOX_LANGUAGE=${posix}"
+                --build-arg "SANDBOX_UI_LANG=${posix//_/-}"
+            )
+        fi
+    fi
     echo "==> ${BASE_IMAGE}"
     docker build \
         -f docker/base.Dockerfile \
         --build-arg "APT_MIRROR=${APT_MIRROR}" \
         --build-arg "ENVD_IMAGE=${ENVD_IMAGE}" \
+        ${extra_args[@]+"${extra_args[@]}"} \
         -t "${BASE_IMAGE}" -t pointer-sandbox-base:latest .
 }
 

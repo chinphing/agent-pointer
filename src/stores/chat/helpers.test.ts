@@ -19,6 +19,7 @@ import {
   countRunningBackgroundSubagents,
   applyPersistedBackgroundHostOutcomes,
   finalizeOrphanBackgroundHosts,
+  finalizeStuckScopedAskUser,
   repairBackgroundHostsFromChildOutcomes,
   normalizeInterruptedAssistantStatuses,
   normalizeInterruptedMessages,
@@ -1449,5 +1450,64 @@ describe('chat helpers', () => {
     expect(
       messagesInCurrentPageWindow([mid, live], { hasMoreNewer: true, newestPosition: null }).map(m => m.id)
     ).toEqual(['mid', 'live'])
+  })
+
+  it('finalizeStuckScopedAskUser closes a scoped ask_user whose waiter is gone', () => {
+    const scoped: ChatMessage = {
+      id: 'scoped-1',
+      role: 'assistant',
+      content: '',
+      status: 'done',
+      createdAt: 1,
+      anchorMessageId: 'a1',
+      agentInstanceId: 'inst-1',
+      traceId: 'task-1:coder',
+      toolCalls: [{ id: 'ask-1', name: 'ask_user', arguments: '{"question":"Q","options":[{"label":"A"}]}', status: 'pending' }]
+    }
+    const changed = finalizeStuckScopedAskUser([scoped], [])
+    expect(changed.map(r => r.id)).toEqual(['scoped-1'])
+    expect(scoped.toolCalls![0].status).toBe('failed')
+    expect(scoped.toolCalls![0].error).toBe('interrupted')
+  })
+
+  it('finalizeStuckScopedAskUser leaves a spawn whose background host is still live', () => {
+    const lead: ChatMessage = {
+      id: 'a1',
+      role: 'assistant',
+      content: '',
+      status: 'done',
+      createdAt: 0,
+      toolCalls: [{
+        id: 'bg1',
+        name: 'run_subagent',
+        arguments: JSON.stringify({ agentId: 'coder', goal: 'x', background: true }),
+        status: 'running',
+        result: '{"jobId":"job_1","status":"running","kind":"subagent","agentInstanceId":"inst-live"}'
+      }]
+    }
+    const live: ChatMessage = {
+      id: 'scoped-live',
+      role: 'assistant',
+      content: '',
+      status: 'done',
+      createdAt: 1,
+      anchorMessageId: 'a1',
+      agentInstanceId: 'inst-live',
+      toolCalls: [{ id: 'ask-live', name: 'ask_user', arguments: '{"question":"Q","options":[{"label":"A"}]}', status: 'pending' }]
+    }
+    const dead: ChatMessage = {
+      id: 'scoped-dead',
+      role: 'assistant',
+      content: '',
+      status: 'done',
+      createdAt: 2,
+      anchorMessageId: 'a1',
+      agentInstanceId: 'inst-dead',
+      toolCalls: [{ id: 'ask-dead', name: 'ask_user', arguments: '{"question":"Q","options":[{"label":"A"}]}', status: 'pending' }]
+    }
+    const changed = finalizeStuckScopedAskUser([live, dead], [lead])
+    expect(changed.map(r => r.id)).toEqual(['scoped-dead'])
+    expect(live.toolCalls![0].status).toBe('pending')
+    expect(dead.toolCalls![0].status).toBe('failed')
   })
 })

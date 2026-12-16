@@ -160,6 +160,7 @@ import {
   applyPersistedBackgroundHostOutcomes,
   countRunningBackgroundSubagents,
   finalizeOrphanBackgroundHosts,
+  finalizeStuckScopedAskUser,
   repairBackgroundHostsFromChildOutcomes,
   liveBackgroundHostMessageIds,
   normalizeInterruptedAssistantStatuses,
@@ -575,6 +576,15 @@ export const useChatStore = defineStore('chat', () => {
         if (n > 0) {
           console.info('[chat] hard-stop finalized orphan background hosts', key, n)
           markMetaDirty(key)
+        }
+        // The stop dropped every ask_user waiter in this conversation (and aborted
+        // the background workers), so a scoped ask_user still pending here has no
+        // one left to answer it — close it instead of leaving the banner stuck.
+        const scopedRows = scopedStore.listRows(key)
+        const closed = finalizeStuckScopedAskUser(scopedRows, stopped.messages)
+        if (closed.length > 0) {
+          for (const row of closed) scopedStore.touchRow(key, row.id)
+          console.info('[chat] hard-stop closed stuck scoped ask_user rows', key, closed.length)
         }
       }
     }
@@ -1381,6 +1391,7 @@ export const useChatStore = defineStore('chat', () => {
         if (conv) {
           normalizeInterruptedAssistantStatuses([conv])
           finalizeOrphansIfOccupancyEmpty(conv)
+          finalizeStuckScopedAskUserIfIdle(conv)
         }
         clearedStaleIds.push(convId)
         console.info('[chat] syncRunStateFromDispatcherQueue: clear stale', convId)
@@ -1554,6 +1565,21 @@ export const useChatStore = defineStore('chat', () => {
       if (isConversationGenerating(conv.id)) return
     }
     normalizeInterruptedAssistantStatuses([conv])
+  }
+
+  /**
+   * Scoped sub-agent rows never pass through `normalizeInterruptedMessages`, so an
+   * `ask_user` whose waiter died stays pending and keeps the composer banner stuck.
+   * Close them once the conversation is known idle (no turn running, no live job).
+   */
+  function finalizeStuckScopedAskUserIfIdle(conv: Conversation) {
+    if (isConversationGenerating(conv.id)) return
+    const rows = scopedStore.listRows(conv.id)
+    if (rows.length === 0) return
+    const closed = finalizeStuckScopedAskUser(rows, conv.messages)
+    if (closed.length === 0) return
+    for (const row of closed) scopedStore.touchRow(conv.id, row.id)
+    console.info('[chat] closed stuck scoped ask_user rows', conv.id, closed.length)
   }
 
   const generating = computed(() => {
@@ -2110,6 +2136,7 @@ export const useChatStore = defineStore('chat', () => {
           applyPersistedBackgroundHostOutcomes(conv, stripped)
         }
         finalizeOrphansIfOccupancyEmpty(conv)
+        finalizeStuckScopedAskUserIfIdle(conv)
         // Load-time stamp so trim does not treat missing viewedAt as forever-keep.
         stampLoadedUserMessages(convId, next, { onlyMissing: true })
         hydratedIds.value.add(convId)
@@ -2369,6 +2396,7 @@ export const useChatStore = defineStore('chat', () => {
         addPersistedMessageIds(convId, persistedCandidateMessageIds(retained))
         normalizeSubAgentTraces([conv])
         normalizeInterruptedIfIdle(conv)
+        finalizeStuckScopedAskUserIfIdle(conv)
         stampLoadedUserMessages(convId, retained)
         applyMessagePageState(convId, {
           hasMoreOlder: state.hasMoreOlder,
@@ -2595,6 +2623,7 @@ export const useChatStore = defineStore('chat', () => {
           applyPersistedBackgroundHostOutcomes(conv, stripped)
         }
         finalizeOrphansIfOccupancyEmpty(conv)
+        finalizeStuckScopedAskUserIfIdle(conv)
         stampLoadedUserMessages(convId, next, { onlyMissing: true })
         hydratedIds.value.add(convId)
         console.info(
@@ -3282,6 +3311,7 @@ export const useChatStore = defineStore('chat', () => {
   ) {
     if (!scoped.length) return
     scopedStore.assignLoaded(conv.id, lookup, scoped)
+    finalizeStuckScopedAskUserIfIdle(conv)
   }
 
   async function ensureScopedMessagesForTrace(

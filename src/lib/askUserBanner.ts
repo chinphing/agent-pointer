@@ -1,6 +1,7 @@
-import type { ToolCall } from '../types/chat'
+import type { AgentTrace, ToolCall } from '../types/chat'
 import { askUserQuestionIsDrawable } from './askUser'
 import { isPendingAskUserToolCall } from './messageTooling'
+import { findSubTrace, isSubAgentTraceTerminal } from './subAgentSession'
 
 /**
  * Top-of-composer ask_user banner state (design doc §4).
@@ -29,7 +30,43 @@ export type AskUserBannerView =
   | { kind: 'ask'; toolCall: ToolCall; remaining: number }
 
 /** Rows that may carry ask_user tool calls (lead messages or scoped rows). */
-export type AskUserBannerRow = { toolCalls?: readonly ToolCall[] | undefined }
+export type AskUserBannerRow = {
+  toolCalls?: readonly ToolCall[] | undefined
+  /** Scoped-row linkage: the spawn that issued the ask_user (= `AgentTrace.id`). */
+  agentInstanceId?: string
+  traceId?: string
+  taskId?: string
+}
+
+/**
+ * Trace of the sub-agent spawn that owns `row`, or undefined when it cannot be tied
+ * to one.
+ *
+ * A resumed sub-agent shares `trace.id` across execution segments, so a multi-match
+ * only resolves through the row's host `run_subagent` call (`parentToolCallId`);
+ * ambiguous rows stay undefined and the caller must fail open (keep showing).
+ */
+function owningTrace(
+  row: AskUserBannerRow,
+  traces: readonly AgentTrace[]
+): AgentTrace | undefined {
+  const spawn = (row.agentInstanceId ?? '').trim()
+  const hint = (row.traceId ?? '').trim()
+  const pool = spawn
+    ? traces.filter(t => (t.agentInstanceId ?? '').trim() === spawn || (t.id ?? '').trim() === spawn)
+    : hint
+      ? traces.filter(t => (t.id ?? '').trim() === hint || (t.agentInstanceId ?? '').trim() === hint)
+      : []
+  if (pool.length === 1) return pool[0]
+  if (pool.length > 1) {
+    const hostId = (row.taskId ?? '').trim()
+      || (hint.includes(':') ? hint.slice(0, hint.indexOf(':')).trim() : hint)
+    if (!hostId) return undefined
+    return pool.find(t => (t.parentToolCallId ?? '').trim() === hostId)
+  }
+  if (!hint) return undefined
+  return findSubTrace([...traces], hint, spawn || undefined)
+}
 
 /**
  * Pending / running `ask_user` tool calls in display order, de-duplicated by id.
@@ -38,13 +75,22 @@ export type AskUserBannerRow = { toolCalls?: readonly ToolCall[] | undefined }
  * Only calls the option card can draw are queued: while `ask_user` streams its
  * arguments there is no question to render, and showing the shell anyway would put an
  * empty bar above the composer. The question appears as soon as it is parseable.
+ *
+ * When `traces` (the merged sub-agent trace tree) is given, a row whose owning
+ * sub-agent already ended is skipped: its waiter died with it (restart / hard
+ * cancel) and the row itself was never closed. Unknown owner → keep showing.
  */
 export function pendingAskUserToolCalls(
-  rows: readonly AskUserBannerRow[] | undefined
+  rows: readonly AskUserBannerRow[] | undefined,
+  traces?: readonly AgentTrace[]
 ): ToolCall[] {
   const out: ToolCall[] = []
   const seen = new Set<string>()
   for (const row of rows ?? []) {
+    if (traces?.length) {
+      const trace = owningTrace(row, traces)
+      if (trace && isSubAgentTraceTerminal(trace.status)) continue
+    }
     for (const tc of row.toolCalls ?? []) {
       if (!isPendingAskUserToolCall(tc)) continue
       if (!askUserQuestionIsDrawable(tc)) continue

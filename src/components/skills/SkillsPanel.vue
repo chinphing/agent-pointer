@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Download, Loader2, Search, Wrench, Upload } from 'lucide-vue-next'
 import { useSkillsStore } from '../../stores/skills'
@@ -47,6 +47,10 @@ const sourceFilters = computed(() =>
 onMounted(() => {
   void refreshSkills()
   void loadPluginNames()
+})
+
+watch(selectedAgentId, agentId => {
+  void skills.loadEffectiveIds(agentId)
 })
 
 async function loadPluginNames() {
@@ -115,6 +119,7 @@ async function refreshSkills() {
   loading.value = true
   try {
     await skills.load({ rescan: true })
+    await skills.loadEffectiveIds(currentAgentId.value)
   } finally {
     loading.value = false
   }

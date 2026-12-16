@@ -75,14 +75,24 @@ pub(super) async fn dispatch_ask_user(
     workspace_root: &str,
     ask_user_deferred: &AtomicBool,
 ) -> ToolExecResult {
-    let env: std::sync::Arc<dyn crate::env::Environment> = crate::host::process_ctx()
-        .map(|ctx| ctx.env())
-        .unwrap_or_else(|_| {
-            std::sync::Arc::new(crate::env::LocalEnv::new(workspace_root))
-        });
-    let args_value =
-        crate::tools::ask_user::expand_file_args(&args_value, env.as_ref(), workspace_root)?
-            .unwrap_or(args_value);
+    // `file` 的读取必须走本会话绑定的执行环境（沙箱档位下 workspace 是 guest 路径），
+    // 不能用进程级宿主环境直读。
+    let args_value = if args_value
+        .get("file")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|text| !text.is_empty())
+    {
+        let session = crate::env::require_session()?;
+        crate::tools::ask_user::expand_file_args(
+            &args_value,
+            session.environment().as_ref(),
+            workspace_root,
+        )?
+        .unwrap_or(args_value)
+    } else {
+        args_value
+    };
     let args = parse_args(args_value)?;
     let is_im = matches!(trigger_source, Some(TriggerSource::Im));
 
@@ -567,6 +577,49 @@ mod tests {
         );
         let value: Value = serde_json::from_str(&exec.0).unwrap();
         assert_eq!(value["status"], "asked");
+    }
+
+    /// `file` 必须按当前会话环境读取：guest workspace 路径在宿主上不存在。
+    #[tokio::test]
+    async fn file_payload_reads_through_the_bound_session_env() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let host = tempfile::tempdir().unwrap();
+        let env = crate::test_support::GuestMappedEnv::new(host.path());
+        let workspace = env.workspace_guest().to_string_lossy().into_owned();
+        let host_ws = host.path().join(".pointer/workspaces/demo");
+        std::fs::create_dir_all(&host_ws).unwrap();
+        std::fs::write(
+            host_ws.join("ask.json"),
+            r#"{"questions":[{"id":"M1","title":"会话内卡片","kind":"string"}]}"#,
+        )
+        .unwrap();
+        let _env = crate::env::EnvironmentGuard::enter(
+            env.into_session("user-1", "conv-ask-file"),
+        );
+        let state = AppState::new();
+        let stream = crate::models::ChatStreamSender::unbound("conv-ask-file", "user-1");
+        let cancel = CancellationToken::new();
+        let deferred = AtomicBool::new(false);
+        let tc = ask_call("call-file");
+
+        let exec = dispatch_ask_user(
+            &stream,
+            &state,
+            &tc,
+            json!({ "file": "ask.json", "timeout_secs": 0 }),
+            &cancel,
+            &None,
+            "conv-ask-file",
+            "msg-1",
+            &workspace,
+            &deferred,
+        )
+        .await
+        .unwrap();
+
+        let value: Value = serde_json::from_str(&exec.0).unwrap();
+        assert_eq!(value["status"], "asked", "{value}");
+        assert_eq!(value["pending"][0]["title"], "会话内卡片");
     }
 
     /// A card whose option *is* the upload action ("上传材料").

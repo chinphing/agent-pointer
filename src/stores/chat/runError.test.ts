@@ -144,6 +144,20 @@ describe('chat runError', () => {
     expect(store.runError).toBeNull()
   })
 
+  it('结构化取消事件不产生状态行', async () => {
+    const store = useChatStore()
+    await store.init()
+
+    await store.sendUserMessage('继续', [])
+    const conv = store.current!
+
+    feedStream({ kind: 'cancelled', conversationId: conv.id })
+    await flushAsync()
+
+    expect(store.runError).toBeNull()
+    expect(store.isConversationGenerating(conv.id)).toBe(false)
+  })
+
   it('成功的一轮不产生状态行', async () => {
     const store = useChatStore()
     await store.init()

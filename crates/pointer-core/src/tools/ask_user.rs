@@ -1076,6 +1076,45 @@ mod tests {
         assert!(parse_args(expanded).is_ok());
     }
 
+    /// 沙箱档位下 workspace 是 guest 路径，只有会话环境的路径表能翻到宿主。
+    #[test]
+    fn expands_relative_path_and_attachment_through_a_path_mapped_env() {
+        let host = tempfile::tempdir().unwrap();
+        let env = crate::test_support::GuestMappedEnv::new(host.path());
+        let workspace = env.workspace_guest().to_path_buf();
+        let host_ws = host.path().join(".pointer/workspaces/demo");
+        std::fs::create_dir_all(host_ws.join("attachments")).unwrap();
+        std::fs::write(
+            host_ws.join("ask.json"),
+            r#"{"title":"沙箱卡片","questions":[{"id":"M1","title":"t","kind":"string"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            host_ws.join("attachments/att_9f31_ask.json"),
+            r#"{"questions":[{"id":"M1","title":"t","kind":"boolean"}]}"#,
+        )
+        .unwrap();
+
+        let by_path = expand_file_args(
+            &json!({ "file": "ask.json" }),
+            &env,
+            workspace.to_str().unwrap(),
+        )
+        .unwrap()
+        .expect("relative path expands through the path map");
+        assert_eq!(by_path["title"], json!("沙箱卡片"));
+        assert!(parse_args(by_path).is_ok());
+
+        let by_id = expand_file_args(
+            &json!({ "file": "att_9f31" }),
+            &env,
+            workspace.to_str().unwrap(),
+        )
+        .unwrap()
+        .expect("attachment id resolves through the path map");
+        assert!(parse_args(by_id).is_ok());
+    }
+
     #[test]
     fn missing_file_is_a_clear_error() {
         let root = temp_root("missing");

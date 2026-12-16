@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { handleDone, handleStreamError, handleWorkspaceUpdated } from './sessionHandlers'
+import {
+  handleDone,
+  handleStreamCancelled,
+  handleStreamError,
+  handleWorkspaceUpdated
+} from './sessionHandlers'
 import { createMockStreamHandlerContext, sampleConversation } from './testUtils'
 import { resetTurnStatusStateForTests, turnStatus } from '../../../lib/turnStatus'
 
@@ -87,11 +92,10 @@ describe('handleStreamError', () => {
     const setRunError = vi.fn()
     const ctx = createMockStreamHandlerContext([conv], { setRunError })
 
-    handleStreamError(ctx, {
-      kind: 'error',
+    handleStreamCancelled(ctx, {
+      kind: 'cancelled',
       conversationId: conv.id,
-      messageId: 'a1',
-      message: '已停止生成'
+      messageId: 'a1'
     })
 
     // The empty shell used to survive as a `cancelled` row — a message row that
@@ -111,16 +115,34 @@ describe('handleStreamError', () => {
     const setRunError = vi.fn()
     const ctx = createMockStreamHandlerContext([conv], { setRunError })
 
-    handleStreamError(ctx, {
-      kind: 'error',
+    handleStreamCancelled(ctx, {
+      kind: 'cancelled',
       conversationId: conv.id,
-      messageId: 'a1',
-      message: '已停止生成'
+      messageId: 'a1'
     })
 
     expect(conv.messages).toHaveLength(2)
     expect(conv.messages[1]!.content).toBe('写到一半')
     expect(conv.messages[1]!.status).toBe('done')
+    expect(turnStatus(conv.id, 'u1')).toBe('cancelled')
+    expect(setRunError).not.toHaveBeenCalled()
+  })
+
+  it('无 messageId 的取消事件同样记录轮次并丢掉空壳', () => {
+    const conv = sampleConversation('conv-cancel-no-id')
+    conv.messages = [
+      { id: 'u1', role: 'user', content: '继续', status: 'done', createdAt: 0 },
+      { id: 'a1', role: 'assistant', content: '', status: 'streaming', createdAt: 1 }
+    ]
+    const setRunError = vi.fn()
+    const ctx = createMockStreamHandlerContext([conv], { setRunError })
+
+    handleStreamCancelled(ctx, {
+      kind: 'cancelled',
+      conversationId: conv.id
+    })
+
+    expect(conv.messages.map(m => m.id)).toEqual(['u1'])
     expect(turnStatus(conv.id, 'u1')).toBe('cancelled')
     expect(setRunError).not.toHaveBeenCalled()
   })

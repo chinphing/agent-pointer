@@ -129,3 +129,168 @@ pub(crate) fn sqlite_open_lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// 测试用「guest 路径 → 宿主目录」环境：`/home/pointer` 挂到 `host_home`。
+///
+/// 与真实沙箱一样，文件读写都按 `PathMap` 翻译；把 guest 路径直接交给宿主
+/// `LocalEnv` 会读不到（宿主上不存在 `/home/pointer`）。用来验证调用方拿的是
+/// 会话环境，而不是进程级宿主直通环境。
+pub(crate) struct GuestMappedEnv {
+    map: crate::env::PathMap,
+    host_home: PathBuf,
+}
+
+impl GuestMappedEnv {
+    pub(crate) fn new(host_home: &Path) -> Self {
+        let host_home = host_home
+            .canonicalize()
+            .unwrap_or_else(|_| host_home.to_path_buf());
+        let map = crate::env::PathMap::new(vec![crate::env::Mount::new(
+            &host_home,
+            "/home/pointer",
+            false,
+        )]);
+        Self { map, host_home }
+    }
+
+    pub(crate) fn workspace_guest(&self) -> &Path {
+        Path::new("/home/pointer/.pointer/workspaces/demo")
+    }
+
+    /// 把这份环境包成会话环境，供 `EnvironmentGuard::enter` 绑定到线程。
+    pub(crate) fn into_session(
+        self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> crate::env::SessionEnv {
+        let home_host = self.host_home.clone();
+        let scope = crate::env::SessionScope {
+            id: crate::env::SessionScope::id_for(user_id, conversation_id)
+                .expect("session scope id"),
+            data_host: home_host.join(".pointer"),
+            home_host,
+        };
+        let inner: std::sync::Arc<dyn crate::env::Environment> = std::sync::Arc::new(self);
+        crate::env::SessionEnv::try_new(inner, scope).expect("guest session env")
+    }
+}
+
+impl crate::env::Environment for GuestMappedEnv {
+    fn kind(&self) -> crate::env::EnvKind {
+        crate::env::EnvKind::Headless
+    }
+    fn workspace_root(&self) -> &Path {
+        self.workspace_guest()
+    }
+    fn skills_root(&self) -> &Path {
+        Path::new("/home/pointer/.pointer/skills")
+    }
+    fn home_root(&self) -> &Path {
+        Path::new("/home/pointer")
+    }
+    fn data_root(&self) -> &Path {
+        Path::new("/home/pointer/.pointer")
+    }
+    fn capabilities(&self) -> crate::env::Capabilities {
+        crate::env::Capabilities::headless()
+    }
+    fn path_map(&self) -> &crate::env::PathMap {
+        &self.map
+    }
+    fn exec(
+        &self,
+        _argv: &[String],
+        _opts: crate::env::ExecOptions,
+    ) -> anyhow::Result<crate::env::ExecOutput> {
+        anyhow::bail!("guest env: exec not used")
+    }
+    fn spawn(
+        &self,
+        _argv: &[String],
+        _opts: crate::env::SpawnOptions,
+    ) -> anyhow::Result<Box<dyn crate::env::ChildHandle>> {
+        anyhow::bail!("guest env: spawn not used")
+    }
+    fn read_file(&self, path: &Path) -> anyhow::Result<Vec<u8>> {
+        Ok(std::fs::read(self.map.to_host(path)?)?)
+    }
+    fn write_file(&self, path: &Path, data: &[u8]) -> anyhow::Result<()> {
+        let host = self.map.to_host(path)?;
+        if let Some(parent) = host.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(host, data)?;
+        Ok(())
+    }
+    fn create_new(&self, path: &Path, data: &[u8]) -> anyhow::Result<()> {
+        let host = self.map.to_host(path)?;
+        if let Some(parent) = host.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(host)?;
+        file.write_all(data)?;
+        Ok(())
+    }
+    fn list_dir(&self, path: &Path) -> anyhow::Result<Vec<crate::env::DirEntry>> {
+        let dir = self.map.to_host(path)?;
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let host = entry.path();
+            let file_type = entry.file_type()?;
+            entries.push(crate::env::DirEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                path: self.map.to_agent(&host)?,
+                is_dir: file_type.is_dir(),
+                is_symlink: file_type.is_symlink(),
+            });
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+    fn metadata(&self, path: &Path) -> anyhow::Result<crate::env::FileMetadata> {
+        let meta = std::fs::metadata(self.map.to_host(path)?)?;
+        Ok(crate::env::FileMetadata {
+            is_file: meta.is_file(),
+            is_dir: meta.is_dir(),
+            is_symlink: meta.file_type().is_symlink(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+    fn canonicalize(&self, path: &Path) -> anyhow::Result<PathBuf> {
+        Ok(path.to_path_buf())
+    }
+    fn create_dir_all(&self, path: &Path) -> anyhow::Result<()> {
+        std::fs::create_dir_all(self.map.to_host(path)?)?;
+        Ok(())
+    }
+    fn read_to_string(&self, path: &Path) -> anyhow::Result<String> {
+        Ok(String::from_utf8(self.read_file(path)?)?)
+    }
+    fn open_reader(&self, path: &Path) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
+        Ok(Box::new(std::io::Cursor::new(self.read_file(path)?)))
+    }
+    fn walk(
+        &self,
+        _root: &Path,
+        _opts: crate::env::WalkOptions,
+    ) -> anyhow::Result<Vec<crate::env::WalkEntry>> {
+        anyhow::bail!("guest env: walk not used")
+    }
+    fn remove_file(&self, path: &Path) -> anyhow::Result<()> {
+        std::fs::remove_file(self.map.to_host(path)?)?;
+        Ok(())
+    }
+    fn remove_dir_all(&self, path: &Path) -> anyhow::Result<()> {
+        std::fs::remove_dir_all(self.map.to_host(path)?)?;
+        Ok(())
+    }
+    fn set_executable(&self, _path: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+

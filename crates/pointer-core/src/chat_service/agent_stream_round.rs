@@ -105,6 +105,7 @@ pub(super) enum ContentDeltaMode<'a> {
 pub(super) async fn drain_provider_events(
     rx: &mut tokio::sync::mpsc::Receiver<ProviderEvent>,
     state: &AppState,
+    conversation_id: &str,
     workspace_root: &str,
     message_id: &str,
     _reasoning_in_messages: bool,
@@ -245,6 +246,7 @@ pub(super) async fn drain_provider_events(
                     stream,
                     message_id,
                     state,
+                    conversation_id,
                     workspace_root,
                     &tool_calls,
                     &mut streamed_tool_call_ids,
@@ -291,12 +293,17 @@ pub(super) async fn drain_provider_events(
                 // final payload used for tool execution.
                 // The persisted copy must carry the same resolved arguments as the
                 // emitted one, or a reload cannot redraw the `ask_user` card.
-                let tool_calls =
-                    resolve_tool_calls_for_display(state, workspace_root, tool_calls);
+                let tool_calls = resolve_tool_calls_for_display(
+                    state,
+                    conversation_id,
+                    workspace_root,
+                    tool_calls,
+                );
                 emit_tool_starts(
                     stream,
                     message_id,
                     state,
+                    conversation_id,
                     workspace_root,
                     &tool_calls,
                     &mut streamed_tool_call_ids,
@@ -311,16 +318,27 @@ pub(super) async fn drain_provider_events(
 }
 
 /// Tools that resolve their own arguments (`ask_user` + `file`) need the same
-/// environment the dispatcher will use; the process context is that source.
+/// session environment the dispatcher will use; the host process environment
+/// would read guest workspace paths as host paths.
 fn expand_tool_args(
     state: &AppState,
+    conversation_id: &str,
     name: &str,
     args: &serde_json::Value,
     workspace_root: &str,
 ) -> Option<serde_json::Value> {
-    let env: std::sync::Arc<dyn crate::env::Environment> = crate::host::process_ctx()
-        .map(|ctx| ctx.env())
-        .unwrap_or_else(|_| std::sync::Arc::new(crate::env::LocalEnv::new(workspace_root)));
+    if crate::tools::registry_tool_base_name(name) != "ask_user" {
+        return None;
+    }
+    let Some(env) = crate::env::current_session()
+        .map(|session| session.environment())
+        .or_else(|| crate::env::session_env::env_for_conversation(conversation_id))
+    else {
+        log::warn!(
+            "ask_user: 展开 file 需要会话环境，但 conversation={conversation_id} 没有绑定"
+        );
+        return None;
+    };
     state
         .tools
         .expand_args_for(name, args, env.as_ref(), workspace_root)
@@ -331,6 +349,7 @@ fn expand_tool_args(
 /// stored next to the raw `arguments` the model wrote.
 fn resolve_tool_calls_for_display(
     state: &AppState,
+    conversation_id: &str,
     workspace_root: &str,
     tool_calls: Vec<ToolCall>,
 ) -> Vec<ToolCall> {
@@ -338,7 +357,9 @@ fn resolve_tool_calls_for_display(
         .into_iter()
         .map(|mut t| {
             let args_v = parse_tool_call_arguments(&t.arguments);
-            if let Some(expanded) = expand_tool_args(state, &t.name, &args_v, workspace_root) {
+            if let Some(expanded) =
+                expand_tool_args(state, conversation_id, &t.name, &args_v, workspace_root)
+            {
                 t.resolved_arguments = Some(expanded.to_string());
             }
             t
@@ -350,6 +371,7 @@ fn emit_tool_starts(
     stream: &StreamTx,
     message_id: &str,
     state: &AppState,
+    conversation_id: &str,
     workspace_root: &str,
     tool_calls: &[ToolCall],
     streamed_ids: &mut HashSet<String>,
@@ -375,7 +397,9 @@ fn emit_tool_starts(
         // `ask_user` may carry `{"file": ...}`. Resolve it for display only: the
         // raw `arguments` stay exactly as the model wrote them (and go to the wire
         // that way), while `resolved_arguments` carries what the card renders.
-        if let Some(expanded) = expand_tool_args(state, &t.name, &args_v, workspace_root) {
+        if let Some(expanded) =
+            expand_tool_args(state, conversation_id, &t.name, &args_v, workspace_root)
+        {
             t.resolved_arguments = Some(expanded.to_string());
             args_v = expanded;
         }
@@ -439,4 +463,41 @@ fn log_tool_call_parsed_block(
         stage,
         args_text
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 展示/落盘用的参数展开也要读会话环境，不能拿宿主环境直读 guest 路径。
+    #[test]
+    fn ask_user_file_expands_through_the_bound_session_env() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let host = tempfile::tempdir().unwrap();
+        let env = crate::test_support::GuestMappedEnv::new(host.path());
+        let workspace = env.workspace_guest().to_string_lossy().into_owned();
+        let host_ws = host.path().join(".pointer/workspaces/demo");
+        std::fs::create_dir_all(&host_ws).unwrap();
+        std::fs::write(
+            host_ws.join("ask.json"),
+            r#"{"title":"沙箱卡片","questions":[{"id":"M1","title":"t","kind":"string"}]}"#,
+        )
+        .unwrap();
+        let _env = crate::env::EnvironmentGuard::enter(
+            env.into_session("user-1", "conv-ask-display"),
+        );
+        let state = AppState::new();
+
+        let expanded = expand_tool_args(
+            &state,
+            "conv-ask-display",
+            "ask_user",
+            &json!({ "file": "ask.json" }),
+            &workspace,
+        )
+        .expect("file expands through the session env");
+
+        assert_eq!(expanded["title"], json!("沙箱卡片"));
+    }
 }

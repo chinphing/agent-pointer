@@ -63,6 +63,13 @@ fn last_assistant_reply_content(history: &[ChatMessage]) -> Option<String> {
         .map(|m| m.content.clone())
 }
 
+/// How a lead chat run ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatRunOutcome {
+    Completed,
+    Cancelled,
+}
+
 pub async fn run_chat(
     stream: StreamTx,
     state: Arc<AppState>,
@@ -77,7 +84,7 @@ pub async fn run_chat(
     trigger_source: Option<TriggerSource>,
     im_auto_deliver: bool,
     run_id: Option<String>,
-) -> Result<()> {
+) -> Result<ChatRunOutcome> {
     // 本轮 AI 工作区间起点（排除前端 dispatch / 排队 / 网络传输），Done 事件携带。
     let run_started_at_ms = super::util::now_ms();
     // 空闲清扫要能看见「这一轮在跑」：IM 通道等入口直接调 `run_chat`、不经
@@ -341,6 +348,7 @@ pub async fn run_chat(
         super::conversation_persist::append_missing(&conversation_id, &history);
     }
 
+    let was_cancelled = cancel.is_cancelled();
     state.cancels.lock().remove(&conversation_id);
 
     // Idle: apply any precompress splice queued while this turn was active.
@@ -355,33 +363,58 @@ pub async fn run_chat(
         );
     }
 
-    if let Err(err) = &result {
-        // Root cause is in `err` (often an HTTP/API message). `Backtrace::capture()` here only
-        // shows the async poll point (e.g. chat_service + tokio), not the failing await site.
-        log::error!(
-            "run_chat failed conversation_id={} error={:#}",
-            conversation_id,
-            err
-        );
-        log::debug!(
-            "run_chat failure poll-point backtrace (for deep debugging):\n{}",
-            Backtrace::capture()
-        );
-        let (message, message_id) = super::emit::chat_run_error_parts(err);
-        emit(
-            &stream,
-            StreamEvent::Error {
-                conversation_id: conversation_id.clone(),
-                message_id,
-                message,
-            },
-        );
-        log::info!(
-            "run_chat emitted StreamEvent::Error conversation_id={} message_len_chars={}",
-            conversation_id,
-            err.to_string().chars().count(),
-        );
-    }
+    let outcome: Result<ChatRunOutcome> = match result {
+        Ok(()) => Ok(ChatRunOutcome::Completed),
+        Err(err) if was_cancelled => {
+            log::info!(
+                "run_chat cancelled conversation_id={} error={:#}",
+                conversation_id,
+                err
+            );
+            let (_, message_id) = super::emit::chat_run_error_parts(&err);
+            emit(
+                &stream,
+                StreamEvent::Cancelled {
+                    conversation_id: conversation_id.clone(),
+                    message_id,
+                },
+            );
+            log::info!(
+                "run_chat emitted StreamEvent::Cancelled conversation_id={}",
+                conversation_id
+            );
+            Ok(ChatRunOutcome::Cancelled)
+        }
+        Err(err) => {
+            // Root cause is in `err` (often an HTTP/API message). `Backtrace::capture()` here only
+            // shows the async poll point (e.g. chat_service + tokio), not the failing await site.
+            log::error!(
+                "run_chat failed conversation_id={} error={:#}",
+                conversation_id,
+                err
+            );
+            log::debug!(
+                "run_chat failure poll-point backtrace (for deep debugging):\n{}",
+                Backtrace::capture()
+            );
+            let (message, message_id) = super::emit::chat_run_error_parts(&err);
+            emit(
+                &stream,
+                StreamEvent::Error {
+                    conversation_id: conversation_id.clone(),
+                    message_id,
+                    message,
+                },
+            );
+            log::info!(
+                "run_chat emitted StreamEvent::Error conversation_id={} message_len_chars={}",
+                conversation_id,
+                err.to_string().chars().count(),
+            );
+            Err(err)
+        }
+    };
+    let run_completed = matches!(outcome, Ok(ChatRunOutcome::Completed));
     // 回合结束时快照可能已卸载，不能靠 thread-local / 快照取身份：
     // 用本会话的 owner 显式解析，否则拿到默认值（`maxToolRounds` 变 5000）。
     let max_tr = state
@@ -397,7 +430,7 @@ pub async fn run_chat(
     let main_store_key = state
         .get_active_main_task_board_key(&conversation_id)
         .unwrap_or_else(|| conversation_id.clone());
-    if result.is_ok()
+    if run_completed
         && crate::task_board::maybe_auto_finalize_if_complete(
             &state.task_board_store,
             &main_store_key,
@@ -434,10 +467,15 @@ pub async fn run_chat(
             ),
         }
     }
+    let run_outcome_label = match &outcome {
+        Ok(ChatRunOutcome::Completed) => "Completed",
+        Ok(ChatRunOutcome::Cancelled) => "Cancelled",
+        Err(_) => "Err",
+    };
     log::info!(
         "run_chat conversation end: emitting StreamEvent::Done conversation_id={} run_outcome={} history_messages_final={} consumed_this_run_single={} max_tool_rounds_attached={} started_at_ms={} finished_at_ms={} elapsed_ms={}",
         conversation_id,
-        if result.is_ok() { "Ok" } else { "Err" },
+        run_outcome_label,
         history.len(),
         consumed_single,
         max_tr,
@@ -463,16 +501,18 @@ pub async fn run_chat(
         },
     );
     log::info!(
-        "run_chat finished after Done emit final_result_is_ok={}",
-        result.is_ok(),
+        "run_chat finished after Done emit run_outcome={}",
+        run_outcome_label,
     );
     // Soft-threshold background compress while the user is idle / composing.
-    if result.is_ok() {
+    if run_completed {
         crate::context_compression::maybe_spawn_precompress(state.clone(), conversation_id);
     }
     if let Some(mut span) = run_span.take() {
-        if let Err(err) = &result {
-            span.set_error("run_failed", err.to_string());
+        match &outcome {
+            Err(err) => span.set_error("run_failed", err.to_string()),
+            Ok(ChatRunOutcome::Cancelled) => span.set_error("run_cancelled", "cancelled"),
+            Ok(ChatRunOutcome::Completed) => {}
         }
         if let Some(reply) = last_assistant_reply_content(&history) {
             span.output = Some(capture_truncate(
@@ -483,7 +523,7 @@ pub async fn run_chat(
         span.end();
         state.trace_bus.emit(span);
     }
-    result
+    outcome
 }
 
 #[cfg(test)]

@@ -28,6 +28,7 @@ import {
   handleInjectedAssistantMessageUpdate,
   handleInjectedUserMessage,
   handleSkillsUpdated,
+  handleStreamCancelled,
   handleStreamError,
   handleToolRoundsExhausted,
   handleUiToast,
@@ -161,6 +162,9 @@ export function dispatchStreamEvent(ctx: StreamHandlerContext, e: StreamEvent): 
       break
     case 'error':
       handleStreamError(ctx, e)
+      break
+    case 'cancelled':
+      handleStreamCancelled(ctx, e)
       break
     case 'done':
       handleDone(ctx, e)

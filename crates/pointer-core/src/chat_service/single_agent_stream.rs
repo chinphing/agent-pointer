@@ -95,6 +95,7 @@ pub(super) async fn run_provider_stream_round(
     drain_provider_events(
         &mut rx,
         state.as_ref(),
+        &conversation_id,
         ctx.provider.settings.workspace_root.as_str(),
         &assistant_id,
         reasoning_in_messages,

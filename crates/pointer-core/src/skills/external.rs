@@ -1062,7 +1062,13 @@ fn manifest_to_skill(
     let id = manifest.name.clone();
     let provenance = super::provenance::resolve_provenance_for_path(&id, dir);
     let mutable = super::provenance::is_mutable(env, &id, dir);
-    let default_enabled = super::org_sync::is_default_on(&id);
+    // standalone 没有控制面策略文件：`skills/org` 里的企业技能一律默认启用，
+    // 员工仍可在 agent 技能开关里显式关掉。平台模式继续只看控制面的 default_on；
+    // 残留目录缓存里的平台技能仍按启用策略过滤，不能因为档位误判成默认启用。
+    let default_enabled = super::org_sync::is_default_on(&id)
+        || (provenance == super::provenance::SkillProvenanceKind::Org
+            && crate::deployment_mode::is_standalone()
+            && !super::org_sync::platform_skill_ids().contains(&id));
     Ok(SkillDef {
         id,
         name: manifest.name,
@@ -2043,5 +2049,40 @@ mod tests {
         let expected_str = expected.to_string_lossy().into_owned();
         assert_eq!(child_env.get("PYTHONPYCACHEPREFIX"), Some(&expected_str));
         assert!(expected.is_dir(), "会话侧缓存目录必须被建出来");
+    }
+
+    /// standalone 没有控制面下发的 `.org_policy.json`，但 `skills/org` 里的企业
+    /// 技能也应默认进入各 agent 的启用列表；用户仍可用开关显式关闭。
+    #[test]
+    fn standalone_org_skill_defaults_enabled() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let _env_lock = crate::test_support::path_env_lock();
+        let prev = std::env::var("POINTER_DEPLOYMENT_MODE").ok();
+        std::env::set_var("POINTER_DEPLOYMENT_MODE", "standalone");
+        crate::deployment_mode::init_from_env();
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let workspace = tmp.path().join("workspace");
+        let skills_root = home.join(".pointer").join("skills");
+        let org_dir = skills_root.join("org").join("travel");
+        fs::create_dir_all(&org_dir).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(
+            org_dir.join("SKILL.md"),
+            "---\nname: travel\ndescription: 企业差旅\n---\nbody\n",
+        )
+        .unwrap();
+
+        let env = crate::env::LocalEnv::with_roots(&workspace, &skills_root, &home);
+        let skill = load_skill_from_dir(&env, &org_dir).expect("load org skill");
+        assert_eq!(skill.provenance, "org");
+        assert!(skill.default_enabled, "standalone 下企业技能应默认启用");
+
+        match prev {
+            Some(v) => std::env::set_var("POINTER_DEPLOYMENT_MODE", v),
+            None => std::env::remove_var("POINTER_DEPLOYMENT_MODE"),
+        }
+        crate::deployment_mode::init_from_env();
     }
 }

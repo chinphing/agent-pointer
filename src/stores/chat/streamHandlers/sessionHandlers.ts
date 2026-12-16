@@ -3,8 +3,7 @@ import { maybeUpdateConversationTitle } from '../../../lib/conversationTitle'
 import { dedupeImInboundUserMessages } from '../../../lib/imMessageDedupe'
 import {
   isDiscardableEmptyAssistantOnCancel,
-  isEphemeralDesktopNoticeMessage,
-  isGenerationCancelledMessage
+  isEphemeralDesktopNoticeMessage
 } from '../../../lib/assistantMessageKind'
 import { flushStreamDeltaBuffers } from '../../../lib/reasoningDeltaBatch'
 import { isRealUserTaskMessage } from '../../../lib/threadLayoutGlue'
@@ -47,6 +46,7 @@ type InjectedAssistantMessage = Extract<StreamEvent, { kind: 'injected_assistant
 type InjectedAssistantMessageUpdate = Extract<StreamEvent, { kind: 'injected_assistant_message_update' }>
 type AssistantRoundScreen = Extract<StreamEvent, { kind: 'assistant_round_screen' }>
 type StreamError = Extract<StreamEvent, { kind: 'error' }>
+type StreamCancelled = Extract<StreamEvent, { kind: 'cancelled' }>
 type Done = Extract<StreamEvent, { kind: 'done' }>
 type BackgroundJobs = Extract<StreamEvent, { kind: 'background_jobs' }>
 
@@ -264,13 +264,70 @@ function resolveFailedTurnUserId(
   return ''
 }
 
-export function handleStreamError(ctx: StreamHandlerContext, e: StreamError) {
+export function handleStreamCancelled(ctx: StreamHandlerContext, e: StreamCancelled) {
   flushStreamDeltaBuffers(e.messageId ?? undefined)
-  const cancelled = isGenerationCancelledMessage(e.message)
   const eventConvId = e.conversationId?.trim() || ''
   const fallbackConvId = eventConvId || ctx.currentId.value?.trim() || ''
-  // Cancelled run emits Error then Done. Force-send already started the next turn;
-  // this Error must not finalize that new turn at ~0s or clear its generating flag.
+  // Force-send already started the next turn; this cancel must not finalize
+  // that new turn at ~0s or clear its generating flag.
+  if (fallbackConvId && ctx.isStaleStreamAfterInterrupt(fallbackConvId)) {
+    console.info('[chat] ignore stale Cancelled after interrupt', {
+      conversationId: fallbackConvId
+    })
+    return
+  }
+  let affectedId: string | null = null
+  if (e.messageId) {
+    const r = ctx.findMessage(e.messageId, eventConvId || undefined)
+    if (r) {
+      // Cancellation is a turn outcome, not a message state. Stamping the row
+      // made the stop caption ride on whichever assistant row happened to be
+      // last, and an empty shell then replayed to the model as an empty
+      // assistant turn. Record it on the turn instead: the reply the model
+      // already produced stays as a normal reply, an empty shell is dropped.
+      const turnId = resolveFailedTurnUserId(r.conv, r.conv.id)
+      if (turnId) recordTurnStatus(r.conv.id, turnId, 'cancelled')
+      if (isDiscardableEmptyAssistantOnCancel(r.msg)) {
+        removeAssistantMessage(r.conv, r.msg.id)
+      } else {
+        r.msg.status = 'done'
+        r.msg.contentStreaming = false
+      }
+      ctx.clearRunState(r.conv.id)
+      affectedId = r.conv.id
+    } else if (fallbackConvId) {
+      if (ctx.isConversationGenerating(fallbackConvId)) {
+        ctx.clearRunState(fallbackConvId)
+      }
+      affectedId = fallbackConvId
+    }
+  } else {
+    const conv = ctx.conversations.value.find(c => c.id === fallbackConvId)
+    if (conv) {
+      markTrailingAssistantCancelled(conv, resolveFailedTurnUserId(conv, conv.id))
+      ctx.clearRunState(conv.id)
+      affectedId = conv.id
+    } else {
+      affectedId = fallbackConvId || null
+    }
+  }
+  if (affectedId) {
+    // Close turn timing here so a trailing StreamEvent::Done does not chime
+    // after cancel (docs: no sound on stop).
+    if (hasActiveTurn(affectedId)) {
+      recordTurnDone(affectedId)
+    }
+    disarmTaskCompleteAudio()
+    ctx.markMetaDirty(affectedId)
+  }
+}
+
+export function handleStreamError(ctx: StreamHandlerContext, e: StreamError) {
+  flushStreamDeltaBuffers(e.messageId ?? undefined)
+  const eventConvId = e.conversationId?.trim() || ''
+  const fallbackConvId = eventConvId || ctx.currentId.value?.trim() || ''
+  // Force-send already started the next turn; this Error must not finalize
+  // that new turn at ~0s or clear its generating flag.
   if (fallbackConvId && ctx.isStaleStreamAfterInterrupt(fallbackConvId)) {
     console.info('[chat] ignore stale Error after interrupt', { conversationId: fallbackConvId })
     return
@@ -279,40 +336,24 @@ export function handleStreamError(ctx: StreamHandlerContext, e: StreamError) {
   if (e.messageId) {
     const r = ctx.findMessage(e.messageId, eventConvId || undefined)
     if (r) {
-      if (cancelled) {
-        // Cancellation is a turn outcome, not a message state. Stamping the row
-        // made the stop caption ride on whichever assistant row happened to be
-        // last, and an empty shell then replayed to the model as an empty
-        // assistant turn. Record it on the turn instead: the reply the model
-        // already produced stays as a normal reply, an empty shell is dropped.
-        const turnId = resolveFailedTurnUserId(r.conv, r.conv.id)
-        if (turnId) recordTurnStatus(r.conv.id, turnId, 'cancelled')
-        if (isDiscardableEmptyAssistantOnCancel(r.msg)) {
-          removeAssistantMessage(r.conv, r.msg.id)
-        } else {
-          r.msg.status = 'done'
-          r.msg.contentStreaming = false
-        }
+      // Failure never becomes a transcript row of its own. Body the model
+      // already produced stays as a normal reply; an empty shell is dropped.
+      const hasBody = r.msg.content.trim().length > 0
+      if (hasBody) {
+        r.msg.status = 'done'
+        r.msg.contentStreaming = false
       } else {
-        // Failure never becomes a transcript row of its own. Body the model
-        // already produced stays as a normal reply; an empty shell is dropped.
-        const hasBody = r.msg.content.trim().length > 0
-        if (hasBody) {
-          r.msg.status = 'done'
-          r.msg.contentStreaming = false
-        } else {
-          removeAssistantMessage(r.conv, r.msg.id)
-        }
-        ctx.setRunError(r.conv.id, {
-          text: e.message,
-          userMessageId: resolveFailedTurnUserId(r.conv, r.conv.id)
-        })
+        removeAssistantMessage(r.conv, r.msg.id)
       }
+      ctx.setRunError(r.conv.id, {
+        text: e.message,
+        userMessageId: resolveFailedTurnUserId(r.conv, r.conv.id)
+      })
       ctx.clearRunState(r.conv.id)
       affectedId = r.conv.id
     } else if (fallbackConvId) {
       const conv = ctx.conversations.value.find(c => c.id === fallbackConvId)
-      if (conv && !cancelled) {
+      if (conv) {
         ctx.setRunError(conv.id, {
           text: e.message,
           userMessageId: resolveFailedTurnUserId(conv, fallbackConvId)
@@ -322,15 +363,6 @@ export function handleStreamError(ctx: StreamHandlerContext, e: StreamError) {
         ctx.clearRunState(fallbackConvId)
       }
       affectedId = fallbackConvId
-    }
-  } else if (cancelled) {
-    const conv = ctx.conversations.value.find(c => c.id === fallbackConvId)
-    if (conv) {
-      markTrailingAssistantCancelled(conv, resolveFailedTurnUserId(conv, conv.id))
-      ctx.clearRunState(conv.id)
-      affectedId = conv.id
-    } else {
-      affectedId = fallbackConvId || null
     }
   } else {
     const conv = ctx.conversations.value.find(c => c.id === fallbackConvId)
@@ -349,7 +381,7 @@ export function handleStreamError(ctx: StreamHandlerContext, e: StreamError) {
   }
   if (affectedId) {
     // Close turn timing here so a trailing StreamEvent::Done does not chime
-    // after cancel / error (docs: no sound on stop or failure).
+    // after error (docs: no sound on failure).
     if (hasActiveTurn(affectedId)) {
       recordTurnDone(affectedId)
     }

@@ -2,7 +2,7 @@ use anyhow::Result;
 use futures_util::future::FutureExt;
 use parking_lot::Mutex;
 use pointer_core::agents::DEFAULT_LEAD_AGENT_ID;
-use pointer_core::chat_service::{run_chat, AppState};
+use pointer_core::chat_service::{run_chat, AppState, ChatRunOutcome};
 use pointer_core::conversation_store::im_session::ImSessionState;
 use pointer_core::dispatcher::TriggerSource;
 use pointer_core::models::{ChatMessage, MediaAttachment, Role, StreamEvent};
@@ -423,6 +423,7 @@ impl DispatchService {
                         }
                         break;
                     }
+                    StreamEvent::Cancelled { .. } => break,
                     StreamEvent::Done { .. } => break,
                     _ => {}
                 }
@@ -446,12 +447,13 @@ impl DispatchService {
                 Err(anyhow::anyhow!("运行异常中断：{detail}"))
             }
         };
-        if let Err(e) = run_res {
-            if e.to_string().contains("已停止生成") {
+        match run_res {
+            Ok(ChatRunOutcome::Cancelled) => {
                 log::info!("channel dispatch run cancelled conv={conv_id}");
                 return Ok(());
             }
-            return Err(e);
+            Ok(ChatRunOutcome::Completed) => {}
+            Err(e) => return Err(e),
         }
 
         let reply_text = materialize_chartjs_fences_for_im(&reply_text);

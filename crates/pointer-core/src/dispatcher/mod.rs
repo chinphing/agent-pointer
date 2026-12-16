@@ -53,7 +53,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_events::{stream_event_to_agent_event, AgentEvent, AgentEventBus};
-use crate::chat_service::{run_chat, AppState};
+use crate::chat_service::{run_chat, AppState, ChatRunOutcome};
 use crate::conversation_store::runs::RunStatus;
 use crate::models::ChatMessage;
 
@@ -729,13 +729,28 @@ impl RunDispatcher {
         drop(permit);
 
         match result {
-            Ok(()) => {
+            Ok(ChatRunOutcome::Completed) => {
                 self.finalize_terminal(
                     &run_id,
                     &conversation_id,
                     RunStatus::Finished,
                     None,
                     AgentEvent::RunFinished {
+                        run_id: run_id.clone(),
+                        conversation_id: conversation_id.clone(),
+                        seq: 0,
+                        ts: 0,
+                    },
+                )
+                .await;
+            }
+            Ok(ChatRunOutcome::Cancelled) => {
+                self.finalize_terminal(
+                    &run_id,
+                    &conversation_id,
+                    RunStatus::Cancelled,
+                    None,
+                    AgentEvent::RunCancelled {
                         run_id: run_id.clone(),
                         conversation_id: conversation_id.clone(),
                         seq: 0,

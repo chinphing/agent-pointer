@@ -55,4 +55,4 @@ pub type StreamTx = crate::models::ChatStreamSender;
 pub use app_state::AppState;
 pub use app_state::EffectiveSkillIds;
 pub use app_state::GlobalMcpView;
-pub use session::run_chat;
+pub use session::{run_chat, ChatRunOutcome};

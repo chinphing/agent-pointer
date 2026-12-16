@@ -395,6 +395,15 @@ pub enum StreamEvent {
         message_id: Option<String>,
         message: String,
     },
+    /// User-initiated cancellation (stop button / host cancel). Terminal like
+    /// `Done`; emitted instead of `Error` so clients never infer cancellation
+    /// from localized message text.
+    Cancelled {
+        #[serde(rename = "conversationId")]
+        conversation_id: String,
+        #[serde(skip_serializing_if = "Option::is_none", rename = "messageId")]
+        message_id: Option<String>,
+    },
     Done {
         #[serde(rename = "conversationId")]
         conversation_id: String,
@@ -622,6 +631,9 @@ impl StreamEvent {
             | Self::Error {
                 conversation_id, ..
             }
+            | Self::Cancelled {
+                conversation_id, ..
+            }
             | Self::Done {
                 conversation_id, ..
             }
@@ -788,6 +800,19 @@ mod tests {
         assert_eq!(v["kind"], "error");
         assert_eq!(v["conversationId"], "conv-a");
         assert_eq!(v["message"], "boom");
+        assert!(v.get("messageId").is_none());
+    }
+
+    #[test]
+    fn cancelled_event_serializes_conversation_id_without_message() {
+        let ev = StreamEvent::Cancelled {
+            conversation_id: "conv-a".into(),
+            message_id: None,
+        };
+        let v = serde_json::to_value(&ev).expect("serialize");
+        assert_eq!(v["kind"], "cancelled");
+        assert_eq!(v["conversationId"], "conv-a");
+        assert!(v.get("message").is_none());
         assert!(v.get("messageId").is_none());
     }
 

@@ -1674,9 +1674,12 @@ impl AppState {
     ///
     /// 先绑定设置页用户环境；该 scope 尚未扫描时再扫一次。
     pub fn plugin_list(&self) -> Vec<crate::plugins::registry::PluginRecord> {
-        let Ok(_user_env) = self.bind_settings_user_env() else {
-            log::warn!("plugins: list skipped, cannot bind settings user env");
-            return Vec::new();
+        let _user_env = match self.bind_settings_user_env() {
+            Ok(guard) => guard,
+            Err(err) => {
+                log::warn!("plugins: list skipped, cannot bind settings user env: {err:#}");
+                return Vec::new();
+            }
         };
         if let Err(err) = self.plugins.scan_bound() {
             log::warn!("plugins: settings ensure_scanned failed: {err:#}");

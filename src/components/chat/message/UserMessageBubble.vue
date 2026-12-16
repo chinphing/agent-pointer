@@ -133,6 +133,12 @@ function layoutOf(att: RenderableAttachment): AttachmentLayout {
 function compactRowWidthClass(att: RenderableAttachment): string {
   return !showsWebDownloadOnly(att) && att.kind === 'audio' ? 'min-w-[280px]' : 'w-[280px]'
 }
+
+/** 网页端紧凑行的胶囊本身就是下载按钮，菜单里不再重复一个「下载」。 */
+function inlineActionsFor(att: RenderableAttachment) {
+  const actions = actionsFor(att)
+  return showsWebDownloadOnly(att) ? actions.filter(action => action.key !== 'download') : actions
+}
 </script>
 
 <template>
@@ -199,7 +205,7 @@ function compactRowWidthClass(att: RenderableAttachment): string {
                 </div>
                 <ChatAttachmentActions
                   :att="att"
-                  :actions="actionsFor(att)"
+                  :actions="inlineActionsFor(att)"
                   variant="inline"
                 />
               </div>
@@ -250,7 +256,7 @@ function compactRowWidthClass(att: RenderableAttachment): string {
                 </div>
                 <ChatAttachmentActions
                   :att="att"
-                  :actions="actionsFor(att)"
+                  :actions="inlineActionsFor(att)"
                   variant="inline"
                 />
               </div>

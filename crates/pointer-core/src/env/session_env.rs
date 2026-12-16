@@ -1352,7 +1352,13 @@ fn local_workspace(
     layout: &crate::user_data_paths::UserLayout,
     fallback: &Path,
 ) -> Result<PathBuf> {
-    Ok(match choose_workspace(fallback)? {
+    // 存储 / UI 契约形态是 `~/...`（默认项目就是 `~/.pointer/workspaces/default`）。
+    // 先按该用户的 home 展开再做 is_dir 判断，否则 `~` 是字面量，永远被当成不存在。
+    let expanded = crate::user_data_paths::expand_home(
+        &fallback.to_string_lossy(),
+        &layout.home,
+    );
+    Ok(match choose_workspace(&expanded)? {
         WorkspaceChoice::SelectedHost(path) => path,
         WorkspaceChoice::Guest(path) => {
             // guest 坐标：数据根是 `/home/pointer/.pointer`（= layout.data），
@@ -5703,6 +5709,29 @@ mod tests {
             format!("{error:#}").contains("无法获取数据目录"),
             "unexpected error: {error:#}"
         );
+    }
+
+    /// 契约形态 `~/...` 必须先展开再判 is_dir，否则默认项目会被误判不存在并打 WARN。
+    #[test]
+    fn local_workspace_expands_home_contract_before_checking_dir() {
+        let _app_lock = crate::storage::test_app_data_dir_lock();
+        let app = tempfile::tempdir().unwrap();
+        crate::storage::set_test_app_data_dir(app.path().to_path_buf());
+        let home = app.path().join("home");
+        let data = home.join(".pointer");
+        let default_ws = data.join("workspaces").join("default");
+        std::fs::create_dir_all(&default_ws).unwrap();
+        let layout = crate::user_data_paths::UserLayout {
+            home,
+            data,
+            created_home: false,
+            skills_copied: 0,
+            plugins_copied: 0,
+            agents_copied: 0,
+        };
+        let resolved =
+            local_workspace(&layout, Path::new("~/.pointer/workspaces/default")).unwrap();
+        assert_eq!(resolved, default_ws);
     }
 
     /// 按用户查环境：登记过才命中，登出清理后回到未命中（不回落宿主）。

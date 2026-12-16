@@ -1,4 +1,4 @@
-//! Production-shaped pdf path: page count + render in one spawn_blocking (no cross-thread pdfium).
+//! Production-shaped pdf path: page count + render through the process-wide pdfium worker.
 use pointer_core::media::pdf::{extract_pdf_page_images_base64_range, pdf_page_count};
 use pointer_core::tools::media_understand::parse_pdf_page_range;
 use serde_json::json;

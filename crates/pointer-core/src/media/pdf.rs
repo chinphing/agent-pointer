@@ -1,4 +1,5 @@
 use anyhow::Result;
+use std::sync::Arc;
 
 pub(crate) const PDF_RENDER_DPI: u32 = 150;
 pub(crate) const MAX_PDF_IMAGE_BYTES: usize = 6 * 1024 * 1024;
@@ -10,11 +11,20 @@ pub const DEFAULT_PDF_PAGE_END: usize = 10;
 /// Legacy alias — same as per-call page cap.
 pub const MAX_PDF_OCR_PAGES: usize = MAX_PDF_PAGES_PER_CALL;
 
-/// Page count for PDF vision pipeline (Pdfium; same engine as page rendering).
-/// Call only from the same blocking thread that renders — not from tokio workers while
-/// another thread is in pdfium.
+/// Page count for PDF vision pipeline (Pdfium; serialized through the process-wide
+/// pdfium worker thread).
 pub fn pdf_page_count(bytes: &[u8], file_name: &str) -> Result<usize> {
     let count = super::pdf_render::pdfium_page_count(bytes, file_name)?;
+    if count == 0 {
+        anyhow::bail!("pdf {file_name} has no pages");
+    }
+    Ok(count)
+}
+
+/// Async page count through the process-wide pdfium worker thread.
+pub async fn pdf_page_count_async(bytes: Arc<[u8]>, file_name: String) -> Result<usize> {
+    let count =
+        super::pdf_render::pdfium_page_count_async(bytes, file_name.clone()).await?;
     if count == 0 {
         anyhow::bail!("pdf {file_name} has no pages");
     }
@@ -113,6 +123,19 @@ pub fn extract_pdf_page_images_base64_range(
         range.end
     );
     super::pdf_render::render_pdf_pages_base64_range(bytes, file_name, range)
+}
+
+pub async fn extract_pdf_page_images_base64_range_async(
+    bytes: Arc<[u8]>,
+    file_name: String,
+    range: PdfPageRange,
+) -> Result<Vec<String>> {
+    log::info!(
+        "pdf {file_name}: rendering pages {}-{} to images via pdfium",
+        range.start,
+        range.end
+    );
+    super::pdf_render::render_pdf_pages_base64_range_async(bytes, file_name, range).await
 }
 
 #[cfg(test)]

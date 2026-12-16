@@ -693,6 +693,12 @@ pub fn ensure_user_layout_at(
 /// **必须建出 `workspaces/default`**：它是「没选工作区」时的唯一答案
 /// （[`default_workspace_host_path`] 只做路径推导、不建目录）。少了它，登录后第一次
 /// 开终端 / 跑回合会直接报「工作区目录不存在」。
+fn create_dir_all_tracked(path: &Path) -> Result<bool> {
+    let existed = std::fs::symlink_metadata(path).is_ok();
+    std::fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))?;
+    Ok(!existed)
+}
+
 fn ensure_layout_at_roots(
     home: PathBuf,
     data: PathBuf,
@@ -700,18 +706,26 @@ fn ensure_layout_at_roots(
     keep_existing_buckets: bool,
 ) -> Result<UserLayout> {
     let created_home = !home.exists();
-    std::fs::create_dir_all(home.join(".pointer").join("skills").join("user"))
-        .with_context(|| format!("create {}", home.display()))?;
+    let mut created_layout = false;
+    created_layout |= create_dir_all_tracked(
+        &home.join(".pointer").join("skills").join("user"),
+    )?;
     for name in ["system", "org", "user"] {
-        std::fs::create_dir_all(home.join(".pointer").join("plugins").join(name))?;
+        created_layout |= create_dir_all_tracked(
+            &home.join(".pointer").join("plugins").join(name),
+        )?;
     }
-    std::fs::create_dir_all(home.join(".pointer").join("agents").join("system"))?;
-    std::fs::create_dir_all(home.join(".pointer").join("plugin-data"))?;
+    created_layout |= create_dir_all_tracked(
+        &home.join(".pointer").join("agents").join("system"),
+    )?;
+    created_layout |= create_dir_all_tracked(&home.join(".pointer").join("plugin-data"))?;
+    created_layout |= crate::env::mounts::DATA_LAYOUT_DIRS
+        .iter()
+        .any(|rel| !data.join(rel).exists());
     ensure_data_layout(&data)?;
     let default_workspace =
         crate::workspace_resolve::default_workspace_under_data(&data);
-    std::fs::create_dir_all(&default_workspace)
-        .with_context(|| format!("create default workspace {}", default_workspace.display()))?;
+    created_layout |= create_dir_all_tracked(&default_workspace)?;
 
     // system / org: shared trees.
     // - Local / host: symlink to `{app_data}/skills` and `org-skills`.
@@ -721,9 +735,10 @@ fn ensure_layout_at_roots(
     //   LocalEnv PathMap overlay supply the shared content instead.
     let skills_system = home.join(".pointer").join("skills").join("system");
     let skills_org = home.join(".pointer").join("skills").join("org");
+    let mut layout_changed = created_layout;
     let skills_copied = if buckets.is_mount_point() {
-        ensure_real_skill_mount_point(&skills_system)?;
-        ensure_real_skill_mount_point(&skills_org)?;
+        layout_changed |= ensure_real_skill_mount_point(&skills_system)?;
+        layout_changed |= ensure_real_skill_mount_point(&skills_org)?;
         0
     } else if keep_existing_buckets {
         // 宿主布局（真实家目录）：三桶归**桌面壳启动**建与修，这里只复用，绝不重指。
@@ -739,22 +754,29 @@ fn ensure_layout_at_roots(
             } else {
                 link_org_skills_bucket(bucket)
             };
-            if let Err(err) = linked {
-                log::warn!(
-                    "user layout: shared skills bucket link failed ({err:#}); PathMap overlay will serve shared tree"
-                );
-                let _ = std::fs::create_dir_all(bucket);
+            match linked {
+                Ok(created) => layout_changed |= created,
+                Err(err) => {
+                    log::warn!(
+                        "user layout: shared skills bucket link failed ({err:#}); PathMap overlay will serve shared tree"
+                    );
+                    let _ = std::fs::create_dir_all(bucket);
+                }
             }
         }
         0
     } else {
         match link_system_skills_bucket(&skills_system) {
             Ok(created) => {
-                if let Err(err) = link_org_skills_bucket(&skills_org) {
-                    log::warn!(
-                        "user layout: org skills link failed ({err:#}); PathMap overlay will serve shared tree"
-                    );
-                    let _ = std::fs::create_dir_all(&skills_org);
+                layout_changed |= created;
+                match link_org_skills_bucket(&skills_org) {
+                    Ok(org_created) => layout_changed |= org_created,
+                    Err(err) => {
+                        log::warn!(
+                            "user layout: org skills link failed ({err:#}); PathMap overlay will serve shared tree"
+                        );
+                        let _ = std::fs::create_dir_all(&skills_org);
+                    }
                 }
                 usize::from(created)
             }
@@ -763,11 +785,14 @@ fn ensure_layout_at_roots(
                     "user layout: system skills link failed ({err:#}); falling back to copy when possible"
                 );
                 let _ = std::fs::create_dir_all(&skills_system);
-                if let Err(org_err) = link_org_skills_bucket(&skills_org) {
-                    log::warn!(
-                        "user layout: org skills link failed ({org_err:#}); PathMap overlay will serve shared tree"
-                    );
-                    let _ = std::fs::create_dir_all(&skills_org);
+                match link_org_skills_bucket(&skills_org) {
+                    Ok(org_created) => layout_changed |= org_created,
+                    Err(org_err) => {
+                        log::warn!(
+                            "user layout: org skills link failed ({org_err:#}); PathMap overlay will serve shared tree"
+                        );
+                        let _ = std::fs::create_dir_all(&skills_org);
+                    }
                 }
                 if skills_system.is_dir()
                     && !crate::skills::shared_link::is_symlink_to(
@@ -807,11 +832,24 @@ fn ensure_layout_at_roots(
         &home.join(".pointer").join("agents").join("system"),
     )?;
 
-    log::info!(
-        "user layout: created_home={created_home} skills_copied={skills_copied} plugins_copied={plugins_copied} agents_copied={agents_copied} home={} data={}",
-        home.display(),
-        data.display()
-    );
+    let changed = created_home
+        || layout_changed
+        || skills_copied > 0
+        || plugins_copied > 0
+        || agents_copied > 0;
+    if changed {
+        log::info!(
+            "user layout: created_home={created_home} skills_copied={skills_copied} plugins_copied={plugins_copied} agents_copied={agents_copied} home={} data={}",
+            home.display(),
+            data.display()
+        );
+    } else {
+        log::debug!(
+            "user layout: unchanged home={} data={}",
+            home.display(),
+            data.display()
+        );
+    }
     Ok(UserLayout {
         home,
         data,
@@ -873,7 +911,7 @@ fn link_org_skills_bucket(bucket: &Path) -> Result<bool> {
 
 /// Ensure `bucket` is a real directory suitable as a Docker overlay mount point.
 /// Replaces a leftover host→app_data link (symlink / Windows junction) from Local-style layout.
-fn ensure_real_skill_mount_point(bucket: &Path) -> Result<()> {
+fn ensure_real_skill_mount_point(bucket: &Path) -> Result<bool> {
     if let Ok(meta) = std::fs::symlink_metadata(bucket) {
         // junction 在 `symlink_metadata` 下也算链接，但摘法不同（Windows 只能
         // `remove_dir`，`remove_file` 对目录 reparse point 直接失败）——统一交给
@@ -886,7 +924,7 @@ fn ensure_real_skill_mount_point(bucket: &Path) -> Result<()> {
             crate::skills::shared_link::remove_bucket_link(bucket)
                 .with_context(|| format!("remove skills link {}", bucket.display()))?;
         } else if meta.is_dir() {
-            return Ok(());
+            return Ok(false);
         } else {
             anyhow::bail!(
                 "skills mount point exists and is not a directory/link: {}",
@@ -896,7 +934,7 @@ fn ensure_real_skill_mount_point(bucket: &Path) -> Result<()> {
     }
     std::fs::create_dir_all(bucket)
         .with_context(|| format!("create skills mount point {}", bucket.display()))?;
-    Ok(())
+    Ok(true)
 }
 
 fn install_sources(env_keys: &[&str], sibling_name: &str, deb_path: &str) -> Vec<PathBuf> {

@@ -465,7 +465,6 @@ fn user_overlay_path(uid: &str) -> Result<PathBuf> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    log::info!("user-settings: runtime overlay {}", path.display());
     Ok(path)
 }
 
@@ -508,6 +507,7 @@ pub fn save_user_runtime_overlay(
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
     }
+    log::info!("user-settings: saved runtime overlay {}", path.display());
     Ok(())
 }
 

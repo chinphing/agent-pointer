@@ -28,6 +28,50 @@ pub use local::LocalControl;
 pub use remote::{RemoteControl, RemoteTransport};
 pub use sandbox::SandboxControl;
 
+/// 用户可见的「宿主没有显示器」错误文案（面向最终用户，不放配置项或底层错误）。
+pub const HOST_DISPLAY_UNAVAILABLE_MESSAGE: &str =
+    "当前环境没有可用的显示器，无法执行桌面操作。请使用带桌面的环境，或联系管理员检查部署配置。";
+
+fn require_host_display_with(available: bool, detail: &str, context: &str) -> Result<()> {
+    if available {
+        return Ok(());
+    }
+    log::warn!(
+        "host display unavailable ({context}): {detail}; hint: container deployments should set environment.admin_tier=inherit or accounts.<uid>=desktop"
+    );
+    anyhow::bail!(HOST_DISPLAY_UNAVAILABLE_MESSAGE)
+}
+
+/// local 会话走宿主桌面前的准入：宿主没有可用显示器时给用户可读文案，
+/// 技术原因和配置建议只写日志。
+pub fn require_host_display(context: &str) -> Result<()> {
+    if crate::agents::computer::vision::screen::host_display_available() {
+        return Ok(());
+    }
+    let detail = crate::agents::computer::vision::screen::host_display_probe_error()
+        .unwrap_or("unknown host display probe failure");
+    require_host_display_with(false, detail, context)
+}
+
+fn control_for_conversation_with_host_display(
+    fallback: &std::sync::Arc<dyn ComputerControl>,
+    conversation_id: &str,
+    host_display_error: Option<&str>,
+) -> anyhow::Result<std::sync::Arc<dyn ComputerControl>> {
+    if let Some(control) = sandbox_desktop_for(conversation_id) {
+        return Ok(control);
+    }
+    crate::env::ensure_host_execution_allowed(conversation_id, "键鼠桌面操作")?;
+    if let Some(detail) = host_display_error {
+        require_host_display_with(
+            false,
+            detail,
+            &format!("control_for_conversation conversation_id={conversation_id}"),
+        )?;
+    }
+    Ok(fallback.clone())
+}
+
 /// 按会话挑控制后端：有桌面的执行环境走它自己的桌面，local 会话走宿主。
 ///
 /// 这一步必须按会话解析——同一个进程里可能一个会话在沙箱里跑、
@@ -39,11 +83,15 @@ pub fn control_for_conversation(
     fallback: &std::sync::Arc<dyn ComputerControl>,
     conversation_id: &str,
 ) -> anyhow::Result<std::sync::Arc<dyn ComputerControl>> {
-    if let Some(control) = sandbox_desktop_for(conversation_id) {
-        return Ok(control);
-    }
-    crate::env::ensure_host_execution_allowed(conversation_id, "键鼠桌面操作")?;
-    Ok(fallback.clone())
+    let host_display_error = if crate::agents::computer::vision::screen::host_display_available() {
+        None
+    } else {
+        Some(
+            crate::agents::computer::vision::screen::host_display_probe_error()
+                .unwrap_or("unknown host display probe failure"),
+        )
+    };
+    control_for_conversation_with_host_display(fallback, conversation_id, host_display_error)
 }
 
 /// 会话的桌面如果由**执行环境自己**提供（容器、远程沙箱），返回驱动它的控制后端。
@@ -289,9 +337,39 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         crate::env::session_env::remember_local_for_test(cid, dir.path());
         let fallback: std::sync::Arc<dyn ComputerControl> = std::sync::Arc::new(NoopControl);
-        let result = control_for_conversation(&fallback, cid);
+        let result = control_for_conversation_with_host_display(&fallback, cid, None);
         crate::env::session_env::release(cid);
         let picked = result.expect("local 会话应当放行到宿主 fallback");
         assert!(std::sync::Arc::ptr_eq(&picked, &fallback));
+    }
+
+    /// 负向：local 会话但宿主没有显示器时，用户只看到可读文案，技术细节只进日志。
+    #[test]
+    fn local_session_without_host_display_gets_user_facing_error() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let cid = "conv-local-control-no-display";
+        let dir = tempfile::tempdir().unwrap();
+        crate::env::session_env::remember_local_for_test(cid, dir.path());
+        let fallback: std::sync::Arc<dyn ComputerControl> = std::sync::Arc::new(NoopControl);
+        let result = control_for_conversation_with_host_display(
+            &fallback,
+            cid,
+            Some("list monitors: xcb connection closed"),
+        );
+        crate::env::session_env::release(cid);
+        let message = match result {
+            Ok(_) => panic!("无显示器的 local 会话必须被拒绝"),
+            Err(err) => err.to_string(),
+        };
+        assert_eq!(message, HOST_DISPLAY_UNAVAILABLE_MESSAGE);
+        assert!(!message.contains("admin_tier"));
+        assert!(!message.contains("xcb"));
+    }
+
+    #[test]
+    fn host_display_available_allows_host_path() {
+        assert!(require_host_display_with(true, "xcb connection closed", "test").is_ok());
+        let err = require_host_display_with(false, "xcb connection closed", "test").unwrap_err();
+        assert_eq!(err.to_string(), HOST_DISPLAY_UNAVAILABLE_MESSAGE);
     }
 }

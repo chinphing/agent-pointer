@@ -51,6 +51,9 @@ pub async fn ensure_computer_monitor_for_subagent(
             .computer_state
             .is_monitor_selection_done(conversation_id)
         {
+            crate::agents::computer::control::require_host_display(&format!(
+                "computer_monitor_pick conversation_id={conversation_id}"
+            ))?;
             let monitors = screen::list_monitors().map_err(|e| anyhow!("list monitors: {e}"))?;
             if monitors.len() == 1 {
                 let id = monitors[0].id.clone();
@@ -66,6 +69,9 @@ pub async fn ensure_computer_monitor_for_subagent(
         return Ok(());
     }
 
+    crate::agents::computer::control::require_host_display(&format!(
+        "computer_monitor_pick conversation_id={conversation_id}"
+    ))?;
     let monitors = screen::list_monitors().map_err(|e| anyhow!("list monitors: {e}"))?;
     if monitors.is_empty() {
         return Err(anyhow!("未检测到可用屏幕"));

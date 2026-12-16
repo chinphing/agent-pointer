@@ -721,6 +721,14 @@ async fn run() -> anyhow::Result<()> {
     // 不留到运行时变成「助手消息异常」。
     let provider_config = pointer_core::env::provider::ProviderConfig::from_env()?;
     provider_config.validate_deployment()?;
+    if provider_config.may_use_local_tier()
+        && !pointer_core::agents::computer::screen::host_display_available()
+    {
+        log::warn!(
+            "environment: local tier may be used but host display unavailable: {}; computer desktop operations will fail; hint: container deployments should set environment.admin_tier=inherit or accounts.<uid>=desktop",
+            pointer_core::agents::computer::screen::host_display_probe_error().unwrap_or("unknown")
+        );
+    }
     // 启动清理：只收掉上次进程留下的已退出 / 没起来的沙箱容器（`exited` / `created`）。
     // 仍在 running 的容器必须保留——服务端重启要复用，销毁会把用户状态全丢掉。
     // 清理失败只告警（`cleanup_docker_orphans` 内部吞掉错误），不阻塞启动。
@@ -2459,13 +2467,50 @@ async fn upload_composer_video_oss(
     }))
 }
 
+fn monitor_list_uses_host_display(tier: Option<pointer_core::env::provider::Tier>) -> bool {
+    matches!(tier, None | Some(pointer_core::env::provider::Tier::Local))
+}
+
+fn list_host_monitors_or_empty(
+    uid: &str,
+    lister: impl FnOnce() -> anyhow::Result<Vec<ComputerMonitor>>,
+) -> Vec<ComputerMonitor> {
+    match lister() {
+        Ok(monitors) => monitors,
+        Err(err) => {
+            log::warn!(
+                "list_computer_monitors: host monitor enumeration failed uid={uid}: {err:#}; returning empty list"
+            );
+            Vec::new()
+        }
+    }
+}
+
 async fn list_computer_monitors(
     State(state): State<ServerState>,
 ) -> Result<Json<Vec<ComputerMonitor>>, ApiError> {
     require_platform_access(&state)?;
-    Ok(Json(
-        pointer_core::agents::computer::screen::list_monitors().map_err(ApiError::from)?,
-    ))
+    let uid = platform_session_user_id(&state);
+    let tier = pointer_core::env::tier_for_user(&uid);
+    if !monitor_list_uses_host_display(tier) {
+        log::info!(
+            "list_computer_monitors: skip host enumeration uid={uid} tier={tier:?} (desktop comes from session environment)"
+        );
+        return Ok(Json(Vec::new()));
+    }
+    if !pointer_core::agents::computer::screen::host_display_available() {
+        log::warn!(
+            "list_computer_monitors: host display unavailable uid={uid} tier={tier:?}: {}; returning empty list; hint: container deployments should set environment.admin_tier=inherit or accounts.<uid>=desktop",
+            pointer_core::agents::computer::screen::host_display_probe_error().unwrap_or("unknown")
+        );
+        return Ok(Json(Vec::new()));
+    }
+    let monitors = tokio::task::spawn_blocking(move || {
+        list_host_monitors_or_empty(&uid, pointer_core::agents::computer::screen::list_monitors)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("list monitors task failed: {e}")))?;
+    Ok(Json(monitors))
 }
 
 #[derive(Deserialize)]
@@ -6478,5 +6523,44 @@ mod web_scope_blocking_tests {
             Some("admin"),
             "管理员判定依赖 scoped auth 的 platform_user_id，不能丢"
         );
+    }
+}
+
+#[cfg(test)]
+mod computer_monitor_list_tests {
+    use super::{list_host_monitors_or_empty, monitor_list_uses_host_display};
+    use pointer_core::env::provider::Tier;
+    use pointer_core::models::ComputerMonitor;
+
+    #[test]
+    fn only_local_tier_enumerates_host_displays() {
+        assert!(monitor_list_uses_host_display(Some(Tier::Local)));
+        assert!(monitor_list_uses_host_display(None));
+        assert!(!monitor_list_uses_host_display(Some(Tier::Headless)));
+        assert!(!monitor_list_uses_host_display(Some(Tier::Desktop)));
+    }
+
+    #[test]
+    fn host_monitor_enumeration_failure_falls_back_to_empty_list() {
+        let monitors = list_host_monitors_or_empty("test-user", || {
+            Err(anyhow::anyhow!("list monitors: xcb connection closed"))
+        });
+        assert!(monitors.is_empty());
+    }
+
+    #[test]
+    fn host_monitor_enumeration_success_is_preserved() {
+        let expected = ComputerMonitor {
+            id: "1".into(),
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            is_primary: true,
+            work_area: None,
+        };
+        let monitors = list_host_monitors_or_empty("test-user", || Ok(vec![expected.clone()]));
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].id, expected.id);
     }
 }

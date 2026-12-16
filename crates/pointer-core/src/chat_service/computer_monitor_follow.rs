@@ -52,6 +52,9 @@ pub fn ensure_primary_monitor_when_auto(
         );
         return Ok(());
     }
+    crate::agents::computer::control::require_host_display(&format!(
+        "ensure_primary_monitor_when_auto conversation_id={conversation_id}"
+    ))?;
     let id = screen::primary_monitor_id()?;
     state
         .computer_state

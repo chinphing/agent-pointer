@@ -4437,4 +4437,102 @@ mod tests {
             "a flagged database must not accept a replay"
         );
     }
+
+    fn stale_streaming_conv(id: &str) -> crate::models::Conversation {
+        let mut conv = sample_conv(id, "Stale", "hi");
+        let mut asst = msg("msg_a1", Role::Assistant, "working", 1_700_000_001_000);
+        asst.status = "streaming".into();
+        asst.tool_calls = Some(vec![ToolCall {
+            id: "tc1".into(),
+            name: "ask_user".into(),
+            arguments: "{}".into(),
+            status: "pending".into(),
+            result: None,
+            error: None,
+            duration_ms: None,
+            risk_level: None,
+            display_label: None,
+            display_summary: None,
+            resolved_arguments: None,
+        }]);
+        conv.messages = vec![
+            msg("msg_u1", Role::User, "hi", 1_700_000_000_000),
+            asst,
+        ];
+        conv
+    }
+
+    #[test]
+    fn reconcile_interrupted_finalizes_stale_streaming_messages() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        store.save_all(&[stale_streaming_conv("c-stale")]).unwrap();
+        store
+            .runs_insert_queued(
+                "run-1",
+                "c-stale",
+                crate::dispatcher::TriggerSource::Ipc,
+                "{}",
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(store.runs_reconcile_interrupted().unwrap(), 1);
+
+        let loaded = store.load_messages("c-stale").unwrap();
+        let asst = loaded.iter().find(|m| m.id == "msg_a1").unwrap();
+        assert_eq!(asst.status, "done");
+        let tc = asst.tool_calls.as_ref().unwrap().first().unwrap();
+        assert_eq!(tc.status, "failed");
+        assert_eq!(tc.error.as_deref(), Some("interrupted"));
+    }
+
+    #[test]
+    fn finalize_interrupted_messages_skips_conversation_with_live_run() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        store.save_all(&[stale_streaming_conv("c-live")]).unwrap();
+        store
+            .runs_insert_queued(
+                "run-live",
+                "c-live",
+                crate::dispatcher::TriggerSource::Ipc,
+                "{}",
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store
+                .finalize_interrupted_messages_for_conversation("c-live")
+                .unwrap(),
+            0
+        );
+        let loaded = store.load_messages("c-live").unwrap();
+        let asst = loaded.iter().find(|m| m.id == "msg_a1").unwrap();
+        assert_eq!(asst.status, "streaming");
+        assert_eq!(
+            asst.tool_calls.as_ref().unwrap()[0].status,
+            "pending",
+            "a live run's DB snapshot is legitimately streaming"
+        );
+    }
+
+    #[test]
+    fn finalize_interrupted_messages_for_conversation_repairs_after_cancel() {
+        let dir = TempDir::new().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        store.save_all(&[stale_streaming_conv("c-cancel")]).unwrap();
+
+        assert_eq!(
+            store
+                .finalize_interrupted_messages_for_conversation("c-cancel")
+                .unwrap(),
+            1
+        );
+        let loaded = store.load_messages("c-cancel").unwrap();
+        let asst = loaded.iter().find(|m| m.id == "msg_a1").unwrap();
+        assert_eq!(asst.status, "done");
+        assert_eq!(asst.tool_calls.as_ref().unwrap()[0].status, "failed");
+    }
 }

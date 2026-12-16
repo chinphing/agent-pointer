@@ -327,6 +327,14 @@ export const useChatStore = defineStore('chat', () => {
   const occupancyAuthoritative = new Set<string>()
   /** Full `backgroundJobs` snapshot applied; missing ids are 0. Do not seed from rows. */
   let occupancySnapshotApplied = false
+  /**
+   * Last dispatcher queue snapshot: conversation ids with live work (running or
+   * queued) on the server, and when it was fetched. Hydration uses it to tell a
+   * genuinely live turn from DB rows a dead process left `streaming`.
+   */
+  let lastQueueActiveIds: Set<string> | null = null
+  let lastQueueSnapshotAt = 0
+  const QUEUE_SNAPSHOT_FRESH_MS = 30_000
 
   /** FIFO outbound sends waiting while the session turn is still running (Hermes-style). */
   const outboundQueues = ref<Record<string, OutboundQueueItem[]>>({})
@@ -1379,6 +1387,8 @@ export const useChatStore = defineStore('chat', () => {
       const runningIds = runningConversationIdsFromQueueSnapshot(snapshot)
       const queuedIds = queuedConversationIdsFromQueueSnapshot(snapshot)
       const activeIds = activeConversationIdsFromQueueSnapshot(snapshot)
+      lastQueueActiveIds = activeIds
+      lastQueueSnapshotAt = Date.now()
       applyBackgroundJobOccupancyFromSnapshot(snapshot)
       const clearedStaleIds: string[] = []
 
@@ -1532,6 +1542,19 @@ export const useChatStore = defineStore('chat', () => {
     // collapse-chip clock — memory timing does not survive a full page reload.
     if (isConversationGenerating(convId)) {
       ensureLiveTurnTiming(conv)
+      return
+    }
+    // A fresh dispatcher queue snapshot says this conversation has no live run:
+    // DB rows still marked streaming / pending tool calls are leftovers of a
+    // dead process (server restart / crash), not a live turn. Finalize them in
+    // memory instead of reviving 「执行中」 — cancel cannot clear such a ghost
+    // (the server has no run to cancel) and every refresh would resurrect it.
+    if (
+      lastQueueActiveIds &&
+      Date.now() - lastQueueSnapshotAt <= QUEUE_SNAPSHOT_FRESH_MS &&
+      !lastQueueActiveIds.has(convId)
+    ) {
+      normalizeInterruptedMessages(conv.messages)
       return
     }
     for (let i = conv.messages.length - 1; i >= 0; i--) {

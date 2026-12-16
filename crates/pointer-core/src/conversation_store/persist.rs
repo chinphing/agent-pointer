@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::ListScope;
 use crate::models::{
     ChatMessage, Conversation, ConversationMeta, ConversationOutlineItem, Project, ProjectCursor,
-    ProjectPage, Role,
+    ProjectPage, Role, ToolCall,
 };
 
 /// Scalar anchor probe row for turn paging: only real user-turn anchors.
@@ -1588,6 +1588,205 @@ pub(crate) fn patch_agent_trace_json(
     Ok(n)
 }
 
+/// Conversations whose `runs` rows were reconciled after a process restart
+/// (`reconcile_interrupted` stamps `error = 'interrupted by server restart'`).
+///
+/// Scopes the startup message-row repair to conversations that actually had a
+/// run killed by the restart, avoiding a full scan of `messages`.
+pub(crate) fn interrupted_conversation_ids(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT conversation_id FROM runs
+         WHERE error LIKE 'interrupted by server restart%'",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Finalize assistant rows left looking live by a dead process.
+///
+/// A run killed mid-flight (server restart / crash) leaves the last persisted
+/// snapshot at `status: "streaming"` with `toolCalls[].status` pending/running
+/// (e.g. an `ask_user` whose waiter died with the process). Frontend hydration
+/// treats such rows as a live turn, so reloads keep showing 「执行中」, and
+/// cancel cannot clear them once the `runs` rows are already terminal.
+///
+/// Mirrors the frontend's `normalizeInterruptedMessages`: assistant
+/// `streaming`/`pending` → `done`, in-flight tool calls → `failed`
+/// (`error: "interrupted"`, `pending_approval` → `rejected`), agent traces →
+/// `completed`. Skips conversations that still have a non-terminal run (a live
+/// run's DB snapshot is legitimately streaming). Returns rows rewritten.
+pub(crate) fn finalize_interrupted_messages_in_conn(
+    conn: &Connection,
+    conversation_id: &str,
+) -> Result<u32> {
+    let live_run = conn
+        .query_row(
+            "SELECT 1 FROM runs
+             WHERE conversation_id = ?1 AND status IN ('queued', 'running')
+             LIMIT 1",
+            params![conversation_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if live_run {
+        return Ok(0);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT message_id, payload FROM messages
+         WHERE conversation_id = ?1
+           AND role = 'assistant'
+           AND json_valid(payload) = 1
+           AND (
+             json_extract(payload, '$.status') IN ('streaming', 'pending')
+             OR EXISTS (
+               SELECT 1 FROM json_each(payload, '$.toolCalls') AS tc
+               WHERE json_extract(tc.value, '$.status') IN ('pending', 'running', 'pending_approval')
+             )
+             OR EXISTS (
+               SELECT 1 FROM json_each(payload, '$.agentTrace') AS tr
+               WHERE json_extract(tr.value, '$.status') IN ('pending', 'running', 'streaming')
+             )
+           )",
+    )?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map(params![conversation_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut fixed = 0u32;
+    for (message_id, payload) in rows {
+        let Ok(mut msg) = serde_json::from_str::<ChatMessage>(&payload) else {
+            continue;
+        };
+        if !finalize_interrupted_assistant_message(&mut msg) {
+            continue;
+        }
+        let Ok(next) = msg.to_store_payload_json() else {
+            continue;
+        };
+        let n = conn.execute(
+            "UPDATE messages SET payload = ?1 WHERE conversation_id = ?2 AND message_id = ?3",
+            params![next, conversation_id, message_id],
+        )?;
+        fixed += n as u32;
+    }
+    if fixed > 0 {
+        log::info!(
+            "conversation_store: finalized {fixed} interrupted message row(s) conversation_id={conversation_id}"
+        );
+    }
+    Ok(fixed)
+}
+
+fn is_blank(s: &str) -> bool {
+    s.trim().is_empty()
+}
+
+fn finalize_interrupted_assistant_message(msg: &mut ChatMessage) -> bool {
+    let mut changed = false;
+    if msg.status == "streaming" || msg.status == "pending" {
+        msg.status = "done".into();
+        changed = true;
+    }
+    if let Some(tool_calls) = msg.tool_calls.as_mut() {
+        for tc in tool_calls {
+            changed |= finalize_interrupted_tool_call(tc);
+        }
+    }
+    if let Some(traces) = msg.agent_trace.as_mut() {
+        for trace in traces {
+            if matches!(trace.status.as_str(), "running" | "streaming" | "pending") {
+                trace.status = "completed".into();
+                changed = true;
+            }
+            if let Some(session) = trace.session.as_mut() {
+                if session.content_streaming {
+                    session.content_streaming = false;
+                    changed = true;
+                }
+                if let Some(tool_calls) = session.tool_calls.as_mut() {
+                    for tc in tool_calls {
+                        changed |= finalize_interrupted_tool_call(tc);
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Background job handle JSON carried as a tool result (`{jobId, kind, ...}`),
+/// mirroring `isBackgroundJobHandleResult` in `src/lib/toolCallDisplay.ts`.
+fn background_handle_status(tc: &ToolCall) -> Option<String> {
+    let result = tc.result.as_deref()?.trim();
+    if !result.starts_with('{') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(result).ok()?;
+    let obj = value.as_object()?;
+    let job_id = obj.get("jobId")?.as_str()?.trim();
+    if job_id.is_empty() {
+        return None;
+    }
+    let kind = obj.get("kind")?.as_str()?.trim();
+    if kind != "subagent" && kind != "terminal" {
+        return None;
+    }
+    if ["claimed", "stdout", "exitCode", "content"]
+        .iter()
+        .any(|key| obj.contains_key(*key))
+    {
+        return None;
+    }
+    obj.get("status")
+        .and_then(|s| s.as_str())
+        .map(|s| s.trim().to_lowercase())
+}
+
+fn finalize_interrupted_tool_call(tc: &mut ToolCall) -> bool {
+    let in_flight = matches!(
+        tc.status.as_str(),
+        "running" | "pending" | "pending_approval"
+    );
+    if !in_flight {
+        return false;
+    }
+    if tc.status == "pending_approval" {
+        tc.status = "rejected".into();
+        return true;
+    }
+    let handle = background_handle_status(tc);
+    if let Some(handle) = handle.as_deref() {
+        // Background job host (run_subagent background / terminal blockUntilMs):
+        // its JobSupervisor entry died with the process, so trust the handle's
+        // terminal state when it has one, otherwise mark it interrupted.
+        let (status, fallback_error) = match handle {
+            "completed" => ("success", None),
+            "failed" => ("failed", Some("failed")),
+            "cancelled" | "canceled" => ("failed", Some("cancelled")),
+            _ => ("failed", Some("interrupted")),
+        };
+        tc.status = status.into();
+        if status == "success" {
+            tc.error = None;
+        } else if tc.error.as_deref().map(is_blank).unwrap_or(true) {
+            tc.error = fallback_error.map(str::to_string);
+        }
+        return true;
+    }
+    let has_result = tc.result.as_deref().is_some_and(|r| !r.trim().is_empty());
+    tc.status = if has_result { "success" } else { "failed" }.into();
+    if tc.status == "failed" && tc.error.as_deref().map(is_blank).unwrap_or(true) {
+        tc.error = Some("interrupted".into());
+    }
+    true
+}
+
 /// Position of the first message row at or after `position` (any role). Used as
 /// the exclusive end bound of `before` windows so assistant/tool rows after the
 /// cursor are excluded too (the anchor probe only knows user rows).
@@ -2648,5 +2847,65 @@ mod message_index_tests {
         let mut named = msg("t3", Role::Tool, r#"{"exitCode":0}"#, 0);
         named.tool_name = Some("plugin.session_search".into());
         assert_eq!(persist_tool_name(&named).as_deref(), Some("session_search"));
+    }
+}
+
+#[cfg(test)]
+mod interrupted_message_tests {
+    use super::*;
+
+    fn tc(id: &str, name: &str, status: &str, result: Option<&str>) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: "{}".into(),
+            status: status.into(),
+            result: result.map(str::to_string),
+            error: None,
+            duration_ms: None,
+            risk_level: None,
+            display_label: None,
+            display_summary: None,
+            resolved_arguments: None,
+        }
+    }
+
+    #[test]
+    fn finalize_clears_streaming_and_in_flight_tools() {
+        let mut m = msg("a1", Role::Assistant, "partial", 0);
+        m.status = "streaming".into();
+        m.tool_calls = Some(vec![
+            tc("t1", "ask_user", "pending", None),
+            tc(
+                "t2",
+                "run_subagent",
+                "running",
+                Some(r#"{"jobId":"job-1","kind":"subagent","status":"running"}"#),
+            ),
+            tc(
+                "t3",
+                "run_subagent",
+                "pending",
+                Some(r#"{"jobId":"job-2","kind":"subagent","status":"completed"}"#),
+            ),
+            tc("t4", "file_write", "pending_approval", None),
+        ]);
+        assert!(finalize_interrupted_assistant_message(&mut m));
+        assert_eq!(m.status, "done");
+        let tcs = m.tool_calls.as_ref().unwrap();
+        assert_eq!(tcs[0].status, "failed");
+        assert_eq!(tcs[0].error.as_deref(), Some("interrupted"));
+        assert_eq!(tcs[1].status, "failed");
+        assert_eq!(tcs[1].error.as_deref(), Some("interrupted"));
+        assert_eq!(tcs[2].status, "success");
+        assert_eq!(tcs[3].status, "rejected");
+    }
+
+    #[test]
+    fn finalize_leaves_finished_message_untouched() {
+        let mut m = msg("a2", Role::Assistant, "ok", 0);
+        m.tool_calls = Some(vec![tc("t1", "file_read", "success", Some("done"))]);
+        assert!(!finalize_interrupted_assistant_message(&mut m));
+        assert_eq!(m.status, "done");
     }
 }

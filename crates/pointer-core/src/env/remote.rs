@@ -231,8 +231,8 @@ impl RemoteEnv {
         &self.control().sandbox_id
     }
 
-    pub fn envd_url(&self) -> &str {
-        self.dataplane().envd_url()
+    pub fn envd_url(&self) -> String {
+        self.dataplane().envd_url().to_string()
     }
 
     pub fn probe_alive(&self) -> bool {

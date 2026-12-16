@@ -931,6 +931,23 @@ impl RunDispatcher {
             });
         self.cancel_conversation(conversation_id, cancel_background_jobs);
         if runs.is_empty() {
+            // Nothing live to cancel (e.g. the run was already reconciled after
+            // a server restart). DB messages may still look live; finalize them
+            // so a reload does not revive the「执行中」state.
+            match self
+                .inner
+                .state
+                .session_index
+                .finalize_interrupted_messages_for_conversation(conversation_id)
+            {
+                Ok(n) if n > 0 => log::info!(
+                    "dispatch: cancel_conversation finalized {n} stale message row(s) conversation_id={conversation_id}"
+                ),
+                Ok(_) => {}
+                Err(e) => log::warn!(
+                    "dispatch: cancel_conversation finalize stale messages failed conversation_id={conversation_id}: {e:#}"
+                ),
+            }
             return;
         }
         let waits = runs.iter().map(|run| {

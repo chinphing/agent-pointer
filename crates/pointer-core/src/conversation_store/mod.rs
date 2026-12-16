@@ -1513,10 +1513,39 @@ impl ConversationStore {
         runs::list_non_terminal_by_conversation(&conn, conversation_id, limit)
     }
 
-    /// Cancel queued/running rows left over from a prior process (no live task).
+    /// Cancel queued/running rows left over from a prior process (no live task),
+    /// then finalize the assistant rows those dead runs left looking live
+    /// (`streaming` / pending tool calls), so reloads stop reviving 「执行中」.
     pub fn runs_reconcile_interrupted(&self) -> Result<u32> {
+        self.db.execute_write(|conn| {
+            let n = runs::reconcile_interrupted(conn)?;
+            let conv_ids = persist::interrupted_conversation_ids(conn)?;
+            let mut fixed = 0u32;
+            for conv_id in &conv_ids {
+                fixed += persist::finalize_interrupted_messages_in_conn(conn, conv_id)?;
+            }
+            if fixed > 0 {
+                log::info!(
+                    "conversation_store: finalized {fixed} interrupted message row(s) across {} conversation(s)",
+                    conv_ids.len()
+                );
+            }
+            Ok(n)
+        })
+    }
+
+    /// Finalize stale live-looking assistant rows for one conversation when no
+    /// run is active (e.g. cancel after a restart already reconciled `runs`).
+    pub fn finalize_interrupted_messages_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<u32> {
+        let id = conversation_id.trim();
+        if id.is_empty() {
+            return Ok(0);
+        }
         self.db
-            .execute_write(runs::reconcile_interrupted)
+            .execute_write(|conn| persist::finalize_interrupted_messages_in_conn(conn, id))
     }
 
     // ---- cron_jobs (Phase 5 scheduler) ----

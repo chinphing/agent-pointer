@@ -365,7 +365,7 @@ Environment variables can override the TOML (they take precedence), see section 
 
 ## 7. Model configuration
 
-After signing in, open **Settings → Models** and add a custom service (address, model list, API Key, context, thinking effort, `extra_body`, …), the same as a custom service in the desktop client. Do not configure models in the TOML or in environment variables; the old `[llm]` / `POINTER_LLM_ACTIVE_PROVIDER` are deprecated.
+The administrator configures instance-wide model services in `pointer-server.toml` under `[[llm_providers]]` (`id`, `name`, `base_url`, `models`, `api_key`); they are loaded into the platform layer at startup and are read-only in the UI. Ordinary users do not see the model settings section, and when no provider/model is explicitly selected, the first provider with a key and its first model are used. The administrator can still add custom services under **Settings → Models → Custom services** that belong only to their own user settings (address, model list, API Key, context, thinking effort, `extra_body`, …). Environment variables do not provide model configuration; the old `[llm]` / `POINTER_LLM_ACTIVE_PROVIDER` are deprecated.
 
 ---
 

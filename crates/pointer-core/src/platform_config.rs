@@ -398,6 +398,53 @@ pub fn apply_login_platform_providers(
     }
 }
 
+/// Apply standalone `[[llm_providers]]` from `pointer-server.toml` to the
+/// platform layer. Non-empty config is authoritative: existing platform
+/// providers not listed are dropped by `apply_login_platform_providers`.
+pub fn apply_configured_llm_providers(
+    platform: &mut PlatformSettings,
+    configured: &[crate::server_config::ConfiguredLlmProvider],
+) {
+    if configured.is_empty() {
+        return;
+    }
+    let templates: Vec<_> = configured
+        .iter()
+        .map(|entry| entry.template.clone())
+        .collect();
+    apply_login_platform_providers(&mut platform.providers, &templates);
+    for entry in configured {
+        let id = entry.template.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if let Some(provider) = platform
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == id && provider.source.as_deref() == Some("platform"))
+        {
+            // Config is authoritative: an omitted key must not keep a stale
+            // cached/previous key.
+            provider.api_key = entry.api_key.trim().to_string();
+        }
+    }
+    let configured_ids: HashSet<String> = configured
+        .iter()
+        .map(|entry| entry.template.id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    platform.configured_llm_provider_ids = platform
+        .providers
+        .iter()
+        .filter(|provider| {
+            provider.source.as_deref() == Some("platform")
+                && configured_ids.contains(provider.id.trim())
+        })
+        .map(|provider| provider.id.clone())
+        .collect();
+    platform.debug_session_providers = false;
+}
+
 /// Inject per-provider OAuth-issued LLM credentials (provider id -> api key).
 pub fn apply_login_llm_provider_api_keys(
     providers: &mut [ProviderConfig],
@@ -796,5 +843,80 @@ mod tests {
         let qwen = providers.iter().find(|p| p.id == "qwen").unwrap();
         assert!(qwen.model_configs["qwen3.5-plus"].model_id.is_none());
         assert!(qwen.model_configs["qwen-next"].model_id.is_none());
+    }
+
+    #[test]
+    fn apply_configured_llm_providers_injects_keys_and_drops_stale_platform() {
+        let mut platform = PlatformSettings::default();
+        apply_login_platform_providers(&mut platform.providers, &[deepseek_template()]);
+        let configured = vec![crate::server_config::ConfiguredLlmProvider {
+            api_key: "sk-config".into(),
+            template: qwen_template(),
+        }];
+        apply_configured_llm_providers(&mut platform, &configured);
+
+        assert_eq!(platform.providers.len(), 1);
+        let qwen = &platform.providers[0];
+        assert_eq!(qwen.id, "qwen");
+        assert_eq!(qwen.source.as_deref(), Some("platform"));
+        assert_eq!(qwen.api_key, "sk-config");
+        assert_eq!(qwen.models, vec!["qwen3.5-plus", "qwen-next"]);
+        assert!(platform.configured_llm_provider_ids.contains("qwen"));
+
+        let without_key = vec![crate::server_config::ConfiguredLlmProvider {
+            api_key: String::new(),
+            template: qwen_template(),
+        }];
+        apply_configured_llm_providers(&mut platform, &without_key);
+        assert!(platform.providers[0].api_key.is_empty());
+    }
+
+    #[test]
+    fn finalize_merged_settings_selects_first_keyed_provider_and_model_when_empty() {
+        let user = UserSettings::default();
+        let mut platform = PlatformSettings::default();
+        let configured = vec![
+            crate::server_config::ConfiguredLlmProvider {
+                api_key: String::new(),
+                template: deepseek_template(),
+            },
+            crate::server_config::ConfiguredLlmProvider {
+                api_key: "sk-qwen".into(),
+                template: qwen_template(),
+            },
+        ];
+        apply_configured_llm_providers(&mut platform, &configured);
+
+        let merged = finalize_merged_settings(merge_user_platform(&user, &platform));
+        assert_eq!(merged.active_provider_id, "qwen");
+        assert_eq!(merged.model, "qwen3.5-plus");
+        assert_eq!(merged.api_key, "sk-qwen");
+        assert!(merged.has_key);
+    }
+
+    #[test]
+    fn finalize_merged_settings_preserves_explicit_provider_and_model() {
+        let user = UserSettings {
+            active_provider_id: "deepseek".into(),
+            model: "deepseek-v4-flash".into(),
+            ..Default::default()
+        };
+        let mut platform = PlatformSettings::default();
+        let configured = vec![
+            crate::server_config::ConfiguredLlmProvider {
+                api_key: "sk-qwen".into(),
+                template: qwen_template(),
+            },
+            crate::server_config::ConfiguredLlmProvider {
+                api_key: "sk-ds".into(),
+                template: deepseek_template(),
+            },
+        ];
+        apply_configured_llm_providers(&mut platform, &configured);
+
+        let merged = finalize_merged_settings(merge_user_platform(&user, &platform));
+        assert_eq!(merged.active_provider_id, "deepseek");
+        assert_eq!(merged.model, "deepseek-v4-flash");
+        assert_eq!(merged.api_key, "sk-ds");
     }
 }

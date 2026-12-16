@@ -225,16 +225,30 @@ describe('ModelServiceSection', () => {
     expect(storeState.updateProvider).toHaveBeenCalled()
   })
 
-  it('lets standalone edit and delete all providers like custom services', async () => {
+  it('shows standalone configured providers as read-only platform services', async () => {
     platformAuthState.isStandalone.value = true
     const host = mountSection()
     await settle()
 
-    expect(host.textContent).toContain('本实例模型服务')
-    expect(host.textContent).not.toContain('只读')
-    expect(host.querySelector('[aria-label="删除 千问"]')).toBeTruthy()
-    expect(host.querySelector('[aria-label="编辑 千问"]')).toBeTruthy()
+    expect(host.textContent).toContain('平台服务')
+    expect(host.textContent).toContain('[[llm_providers]]')
+    expect(host.textContent).toContain('只读')
+    expect(host.querySelector('[aria-label="删除 千问"]')).toBeNull()
+    expect(host.querySelector('[aria-label="编辑 千问"]')).toBeNull()
+    expect(host.querySelector('[aria-label="删除 本地模型"]')).toBeTruthy()
     expect(host.querySelector('[aria-label="编辑 本地模型"]')).toBeTruthy()
+  })
+
+  it('hides the platform section in standalone when no provider is configured', async () => {
+    platformAuthState.isStandalone.value = true
+    storeState.settings.providers = [provider('local')]
+    storeState.settings.activeProviderId = 'local'
+    storeState.settings.model = 'local-model'
+    const host = mountSection()
+    await settle()
+
+    expect(host.textContent).not.toContain('平台服务')
+    expect(host.textContent).toContain('自定义服务')
   })
 
   it('leads with the API key and keeps preset URL and models out of the advanced fields', async () => {

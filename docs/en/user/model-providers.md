@@ -28,7 +28,7 @@ Managed in **Settings → Models**:
 
 Entries marked **Platform default** are the providers currently in effect.
 
-> In a standalone deployment, the "Platform services" slot shows "this instance's model services", with the same parameters and capabilities as custom services.
+> In a standalone deployment, instance-wide platform services are configured by the administrator via `[[llm_providers]]` in `pointer-server.toml` (read-only; restart to apply). Ordinary users do not see the Settings → Models section, but can use them directly in chat.
 
 ## Using your own models: add a custom service
 

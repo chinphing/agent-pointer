@@ -31,8 +31,19 @@
 # secret = "replace-with-shared-hmac-secret"
 # audience = "https://pointer.example.com"
 #
-# Models, API keys, and extra_body are configured in 设置 → 模型配置
-# (same as the desktop custom-provider editor). Do not put them in this file.
+# Shared model providers (standalone only): loaded at startup into the
+# platform layer, read-only in 设置 → 模型配置, and hidden from ordinary users.
+# Restart to apply. `api_key` is plain text; restrict file permissions.
+#
+# [[llm_providers]]
+# id = "qwen"
+# name = "Qwen"
+# base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+# api_key = "sk-..."
+# models = ["qwen3.5-plus"]
+#
+# Per-user custom services (including extra_body) are configured in
+# 设置 → 模型配置 and stored in that user's settings.
 #
 # [license]
 # key = "BASE64_PAYLOAD.BASE64_SIGNATURE"

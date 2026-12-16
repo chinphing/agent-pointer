@@ -243,11 +243,30 @@ curl -X POST http://localhost:8787/api/license/reload
 
 ## 模型配置
 
-Standalone **不从** `pointer-server.toml` 读取模型、地址或 API Key：配置解析器里没有 `[llm]` 字段，未知段被 serde 静默丢弃 —— **旧 `[llm]` 段既不生效，也不报错、不告警**；旧变量 `POINTER_LLM_ACTIVE_PROVIDER` 同样不再映射。模型服务只在**设置**里配，见 [`../user/model-providers.md`](../user/model-providers.md)。
+### 实例级共享（管理员）
 
-登录后打开 **设置 → 模型配置 → 自定义服务**，与桌面客户端自定义服务相同：添加服务商（id、名称、API 地址、模型名单、密钥），以及上下文、最大输出、思考强度、能力勾选、`extra_body` 和单模型覆盖。保存走 `updateUserSettings`，写入 `user_settings.json`；密钥以 `enc:v1:` 加密落盘。
+管理员在 `pointer-server.toml` 写 `[[llm_providers]]`，**重启生效**。启动时加载到 platform 层，作为只读「平台服务」展示，所有登录用户都能在对话里使用；普通用户看不到模型设置分区，只有管理员能在 **设置 → 模型配置** 查看并设为默认。
 
-本地默认不再内置任何平台服务商/模型（`activeProviderId` / `model` 默认为空）。未在界面添加服务并填写密钥时，对话不可用。
+```toml
+[[llm_providers]]
+id = "qwen"
+name = "千问"
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+api_key = "sk-..."
+models = ["qwen3.5-plus", "qwen3.5-max"]
+```
+
+- `id`、`name`、`base_url`、`models` 必填；字段与平台下发模板一致，也接受 `baseUrl` / `apiKey` 等 camelCase 写法。模型可写成字符串，或对象以携带 `max_tokens`、`supports_vision` 等字段。
+- `api_key` 是明文，请限制 `pointer-server.toml` 的文件权限；它不会写日志，也不会写入用户设置。
+- 配置非空时，platform 层里未列出的旧平台服务会被移除。
+- 普通用户的 `activeProviderId` / `model` 为空时，自动选中第一个带密钥的配置服务商及其首个模型；管理员在界面改过默认则保留。
+- 界面只读：不能编辑/删除配置的 platform 服务，修改需改 TOML 并重启。
+
+### 自定义服务（每用户）
+
+管理员登录后打开 **设置 → 模型配置 → 自定义服务**，与桌面客户端自定义服务相同：添加服务商（id、名称、API 地址、模型名单、密钥），以及上下文、最大输出、思考强度、能力勾选、`extra_body` 和单模型覆盖。保存走 `updateUserSettings`，写入该用户的用户设置；密钥以 `enc:v1:` 加密落盘，不共享给其他用户。
+
+旧 `[llm]` 段与 `POINTER_LLM_ACTIVE_PROVIDER` 仍被忽略（既不生效，也不报错、不告警）。未配置 `[[llm_providers]]` 且未添加自定义服务时，对话不可用。
 
 ---
 

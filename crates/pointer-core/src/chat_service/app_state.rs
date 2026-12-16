@@ -2130,6 +2130,7 @@ impl AppState {
             }
         }
         platform.providers = incoming.providers;
+        platform.debug_session_providers = true;
         let provider_count = platform.providers.len();
         drop(platform);
 

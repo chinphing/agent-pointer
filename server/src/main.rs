@@ -768,6 +768,24 @@ async fn run() -> anyhow::Result<()> {
     }
 
     let core = Arc::new(AppState::try_new()?);
+    if pointer_core::deployment_mode::is_standalone() {
+        let configured = pointer_core::server_config::configured_llm_providers();
+        if !configured.is_empty() {
+            let mut platform = core.platform_config.write();
+            pointer_core::platform_config::apply_configured_llm_providers(
+                &mut platform,
+                &configured,
+            );
+            let count = platform
+                .providers
+                .iter()
+                .filter(|provider| provider.source.as_deref() == Some("platform"))
+                .count();
+            log::info!(
+                "pointer-server: loaded {count} LLM provider(s) from [[llm_providers]]"
+            );
+        }
+    }
     // 启动兜底（统一入口）：把已启用插件的技能合并进 general 启用列表（旧代码启用过的插件也能自动恢复）。
     if let Err(e) = core.init_launch() {
         log::warn!("plugin skill reconcile at startup failed: {e:#}");

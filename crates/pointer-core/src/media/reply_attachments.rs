@@ -108,6 +108,11 @@ fn attachment_from_media_ref(raw: &str) -> Option<MediaAttachment> {
             }
         }
     }
+    if storage_rel_path.is_none() {
+        if let Some(rel) = copy_container_output_to_attachments(&resolved) {
+            storage_rel_path = Some(rel);
+        }
+    }
     let id = marker_id
         .filter(|s| !s.is_empty())
         .or_else(|| {
@@ -151,6 +156,56 @@ fn user_volume_media_rel_from_abs(resolved: &Path) -> Option<String> {
         Err(e) => {
             log::warn!(
                 "reply attachment: user volume rel {rel} for {} not readable: {e:#}",
+                resolved.display()
+            );
+            None
+        }
+    }
+}
+
+/// 容器内、用户卷之外的产物（如 `/tmp/...`）没有可编码的卷相对键：
+/// 复制进用户卷附件目录，Web / 后续回合才能按 `data:attachments/...` 读取。
+fn copy_container_output_to_attachments(resolved: &Path) -> Option<String> {
+    let ctx = crate::session_ctx::ctx_for_entry(resolved).ok()?;
+    if ctx.kind() == crate::env::EnvKind::Local {
+        return None;
+    }
+    let conversation_id = ctx.conversation_id().trim();
+    if conversation_id.is_empty() {
+        log::warn!(
+            "reply attachment: no conversation id to copy container output {}",
+            resolved.display()
+        );
+        return None;
+    }
+    let env = ctx.io();
+    // 卷内 guest 路径直接用；宿主路径翻回 guest；远端环境允许读挂载点外，
+    // 翻不动就按原路径交给环境（读失败会在下面返回 None，不会造坏附件）。
+    let guest = if env.path_map().contains_guest(resolved) {
+        resolved.to_path_buf()
+    } else {
+        env.path_map()
+            .to_agent(resolved)
+            .unwrap_or_else(|_| resolved.to_path_buf())
+    };
+    let bytes = env.read_file(&guest).ok()?;
+    let file_name = guest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("attachment");
+    match crate::media::store::save_attachment_bytes_in(env, conversation_id, "", &bytes, file_name)
+    {
+        Ok(rel) => {
+            log::info!(
+                "reply attachment: copied container output {} -> {rel}",
+                resolved.display()
+            );
+            Some(rel)
+        }
+        Err(e) => {
+            log::warn!(
+                "reply attachment: copy container output {} failed: {e:#}",
                 resolved.display()
             );
             None
@@ -556,6 +611,64 @@ mod tests {
         fn set_executable(&self, _path: &std::path::Path) -> anyhow::Result<()> {
             Ok(())
         }
+    }
+
+    /// 容器内、用户卷之外的图片（如 `/tmp/...`）在 Web 端没有可下载路径：
+    /// 附件必须把字节复制进用户卷附件目录，拿到 `data:attachments/...`。
+    #[tokio::test]
+    async fn container_output_outside_user_volume_is_copied_into_attachments() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home_host = tmp.path().join("users/u/home");
+        // 数据根已收敛到 home 下的 `.pointer`；容器只挂 home 一个卷。
+        let data_host = home_host.join(".pointer");
+        let container_tmp = tmp.path().join("container-tmp");
+        for dir in [&home_host, &data_host, &container_tmp] {
+            fs::create_dir_all(dir).expect("dir");
+        }
+        let inner = VolumeEnv {
+            map: crate::env::PathMap::new(vec![
+                crate::env::Mount::new(&home_host, "/home/pointer", false),
+                crate::env::Mount::new(&container_tmp, "/tmp", false),
+            ]),
+            home: PathBuf::from("/home/pointer"),
+            data: PathBuf::from("/home/pointer/.pointer"),
+            workspace: PathBuf::from("/home/pointer/.pointer/workspaces"),
+        };
+        let session = crate::env::SessionEnv::try_new(
+            std::sync::Arc::new(inner),
+            crate::env::SessionScope {
+                id: "u:u".into(),
+                home_host: home_host.clone(),
+                data_host: data_host.clone(),
+            },
+        )
+        .expect("session");
+        let snapshot = crate::env::session_snapshot::SessionSnapshot::from_session(
+            "conv-outside",
+            "u",
+            session,
+        );
+        crate::env::session_snapshot::run_scoped(snapshot, async {
+            fs::write(container_tmp.join("pic.png"), b"png-bytes").expect("write");
+            let atts = attachments_from_reply_paths(&["/tmp/pic.png".into()]);
+            assert_eq!(atts.len(), 1);
+            let rel = atts[0]
+                .storage_rel_path
+                .clone()
+                .expect("outside-volume container output must get a storage rel path");
+            assert!(
+                rel.starts_with("data:attachments/conv-outside/"),
+                "unexpected storage rel: {rel}"
+            );
+            let copied = crate::env::current_session()
+                .expect("session")
+                .environment()
+                .read_file(&crate::media::resolve_local_media_path(&rel).expect("rel resolves"))
+                .expect("read copied attachment");
+            assert_eq!(copied, b"png-bytes");
+            assert!(atts[0].local_abs_path.is_none());
+        })
+        .await;
     }
 
     /// S7：容器里写到 `~/.pointer/workspaces/...` 的产物要登记成 `data:` 相对键 + 短 ID，

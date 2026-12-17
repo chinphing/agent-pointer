@@ -250,20 +250,28 @@ impl MessageLoopPromptsAfterHook for ComputerScreenInject {
             DESKTOP_NOTICE_PROCESSING.to_string(),
         );
 
-        let capture = match ctx
+        let (capture, reused_action_after) = match ctx
             .computer_state
-            .fresh_pipeline_capture(ctx.conversation_id, CUR_SCREEN_CACHE_MAX_AGE)
+            .take_action_after_capture(ctx.conversation_id, CUR_SCREEN_CACHE_MAX_AGE)
         {
-            Some(cap) => Ok((cap, None)),
-            None => ctx.computer_state.capture_screen(ctx.conversation_id).await,
+            Some(cap) => (Ok((cap, None)), true),
+            None => (
+                ctx.computer_state.capture_screen(ctx.conversation_id).await,
+                false,
+            ),
         };
 
         match capture {
             Ok((cap, refreshed_monitor_id)) => {
-                // Hand this frame to the tool pass / verify so they do not shoot the
-                // same screen again. Bounded by `CUR_SCREEN_CACHE_MAX_AGE` above.
-                ctx.computer_state
-                    .store_pipeline_after_capture(ctx.conversation_id, cap.clone());
+                // A reused action-after frame was already downgraded to the
+                // current round's frame by `take_action_after_capture`; a fresh
+                // capture becomes the current round's frame here. Either way the
+                // tool pass / verify can reuse this exact frame, but the next
+                // round cannot reuse it unless verify stores a new action-after.
+                if !reused_action_after {
+                    ctx.computer_state
+                        .store_round_capture(ctx.conversation_id, cap.clone());
+                }
                 if let (Some(tx), Some(new_id)) = (ctx.stream, refreshed_monitor_id.as_ref()) {
                     let _ = tx.send(StreamEvent::ComputerMonitorUpdated {
                         conversation_id: ctx.conversation_id.to_string(),

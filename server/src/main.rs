@@ -1917,7 +1917,7 @@ async fn preview_chat_media(
     let env = chat_media_env(&state, q.conversation_id.as_deref())?;
     let storage_rel_path = q.storage_rel_path.clone();
     // 归属已由 `require_media_rel_access` 判过；守卫要求显式操作者，带进阻塞闭包。
-    let media_actor = platform_session_user_id(&state);
+    let media_actor = chat_media_user_id(&state, q.conversation_id.as_deref());
     let actor = media_actor.clone();
     let preview = tokio::task::spawn_blocking(move || {
         let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
@@ -1981,8 +1981,12 @@ fn chat_media_env(
     if let Some(env) = media_ref_env(state, conversation_id)? {
         return Ok(env);
     }
-    let user_id = platform_session_user_id(state);
-    pointer_core::env::session_env::user_host_view_env(&user_id).map_err(|error| {
+    let user_id = chat_media_user_id(state, conversation_id);
+    pointer_core::env::session_env::user_host_view_env_for(
+        &user_id,
+        conversation_id.unwrap_or(""),
+    )
+    .map_err(|error| {
         ApiError(anyhow::anyhow!(
             "聊天附件缺少可用的执行环境（user={user_id}）：{error:#}"
         ))
@@ -2183,7 +2187,7 @@ async fn download_chat_media(
     require_media_rel_access(&state, &q.storage_rel_path)?;
     let env = chat_media_env(&state, q.conversation_id.as_deref())?;
     let storage_rel_path = q.storage_rel_path.clone();
-    let media_actor = platform_session_user_id(&state);
+    let media_actor = chat_media_user_id(&state, q.conversation_id.as_deref());
     let actor = media_actor.clone();
     let (body, mime_type, stored_name) = tokio::task::spawn_blocking(move || {
         let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
@@ -2221,7 +2225,7 @@ async fn stream_chat_media(
     require_media_rel_access(&state, &q.storage_rel_path)?;
     let env = chat_media_env(&state, q.conversation_id.as_deref())?;
     let storage_rel_path = q.storage_rel_path.clone();
-    let media_actor = platform_session_user_id(&state);
+    let media_actor = chat_media_user_id(&state, q.conversation_id.as_deref());
     let actor = media_actor.clone();
     let (body, mime_type, stored_name) = tokio::task::spawn_blocking(move || {
         let _actor = pointer_core::session_user_env::SessionUserIdGuard::enter(media_actor);
@@ -2621,6 +2625,14 @@ pub(crate) fn platform_session_user_id(state: &ServerState) -> String {
         .active_platform_auth()
         .platform_user_id()
         .unwrap_or_default()
+}
+
+/// 聊天媒体按会话 owner 的用户树解析（`data:workspaces/...` 没有会话段）。
+fn chat_media_user_id(state: &ServerState, conversation_id: Option<&str>) -> String {
+    pointer_core::user_storage::media_actor_for_conversation(
+        &platform_session_user_id(state),
+        conversation_id,
+    )
 }
 
 /// Web 入口统一的会话归属校验。
@@ -3174,13 +3186,32 @@ mod conversation_access_tests {
         let end = body.find("\n}\n").map(|end| end + 3).unwrap_or(body.len());
         let body = &body[..end];
         assert!(
-            body.contains("user_host_view_env("),
-            "回落必须是用户数据卷的宿主视图（只挂该用户 home / data）"
+            body.contains("user_host_view_env_for("),
+            "回落必须是用户数据卷的宿主视图（只挂该用户 home，匿名会话按 conversation 隔离）"
         );
         assert!(
             !body.contains("get_or_create"),
             "回落不能建环境：容器档位下 `get_or_create` 报「还没有已创建的沙箱」→ 500"
         );
+    }
+
+    /// 聊天媒体的 `data:workspaces/...` 没有会话段，三个接口都必须按会话 owner
+    /// 解析用户树，不能直接用当前 Web 登录身份（`local-admin` / 管理员会读错树）。
+    #[test]
+    fn chat_media_handlers_resolve_actor_from_conversation_owner() {
+        let source = include_str!("main.rs");
+        for name in ["preview_chat_media", "download_chat_media", "stream_chat_media"] {
+            let start = source
+                .find(&format!("async fn {name}("))
+                .unwrap_or_else(|| panic!("{name} 不在 main.rs 里了"));
+            let body = &source[start..];
+            let end = body.find("\n}\n").map(|end| end + 3).unwrap_or(body.len());
+            let body = &body[..end];
+            assert!(
+                body.contains("chat_media_user_id(&state"),
+                "{name} 必须按会话 owner 解析媒体 actor"
+            );
+        }
     }
 
     #[test]

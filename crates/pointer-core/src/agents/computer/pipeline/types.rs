@@ -259,13 +259,29 @@ impl VerifyConclusion {
     }
 }
 
-/// Per-conversation pipeline cache (screenshot reuse + last verify).
+/// Where the cached frame came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PipelineCaptureOrigin {
+    /// The frame currently shown to the model this round. Written by
+    /// `[CUR_SCREEN]` after a fresh capture and after consuming an action-after
+    /// frame; never reused by the next round on its own.
+    #[default]
+    RoundFrame,
+    /// A post-action frame captured after a desktop action (verify / host
+    /// verify). Only the next round's `[CUR_SCREEN]` may reuse it, once.
+    ActionAfter,
+}
+
+/// Per-conversation pipeline cache (current-round frame + last verify).
 #[derive(Debug, Clone, Default)]
 pub struct AdvancedPipelineSession {
     pub cached_capture: Option<ScreenCaptureResult>,
-    /// When `cached_capture` was stored. Lets `[CUR_SCREEN]` reuse a frame the
-    /// verify step just captured instead of shooting the same screen twice, while
-    /// still refusing a frame that has gone stale (idle turn, long user pause).
+    /// What `cached_capture` represents. Only `ActionAfter` is eligible for
+    /// one-shot reuse by the next round's `[CUR_SCREEN]`.
+    pub cached_capture_origin: PipelineCaptureOrigin,
+    /// When an `ActionAfter` frame was stored. Lets `[CUR_SCREEN]` reuse the
+    /// post-action frame from the previous round instead of shooting the same
+    /// screen twice, while refusing a frame that has gone stale.
     pub cached_capture_at: Option<std::time::Instant>,
     pub last_verify: Option<VerifyConclusion>,
     pub last_operation_summary: Option<String>,

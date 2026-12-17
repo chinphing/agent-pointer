@@ -83,6 +83,9 @@ RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \
         procps \
         ripgrep \
         jq \
+        libgl1 \
+        libgomp1 \
+        libglib2.0-0 \
         file \
         unzip \
         tar \

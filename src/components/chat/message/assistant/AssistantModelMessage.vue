@@ -41,6 +41,10 @@ import ModelThoughtPanels from './ModelThoughtPanels.vue'
 
 const props = defineProps<{
   message: ChatMessage
+  /** tool_run 合并后的多轮工具列表；不传则用 message.toolCalls */
+  toolRunToolCalls?: ToolCall[]
+  /** tool_run 合并后的子 Agent 档案；不传则用 message.agentTrace */
+  toolRunAgentTrace?: AgentTrace[]
   toolOnly?: boolean
   trailingToolGroups?: { id: string; toolCalls: ToolCall[]; message: ChatMessage }[]
   contentOnly?: boolean
@@ -63,28 +67,39 @@ const messageUi = computed(() =>
   )
 )
 
+const effectiveToolCalls = computed(
+  () => props.toolRunToolCalls ?? props.message.toolCalls ?? []
+)
+const effectiveAgentTrace = computed(
+  () => props.toolRunAgentTrace ?? props.message.agentTrace
+)
+
 const showSubAgentTrace = computed(() =>
   shouldShowSubAgentTrace(
     messageUi.value,
-    props.message.agentTrace,
+    effectiveAgentTrace.value,
     settingsStore.settings,
     props.message.agentId
   )
 )
 
-const subTraces = computed(() => subTracesForMessage(props.message))
+const subTraces = computed(() =>
+  subTracesForMessage(props.message, effectiveAgentTrace.value)
+)
 
 /**
  * P1：回合级归属计划。有注入时，子帧由**数据归属**决定（谁画宿主行，谁画子帧），
  * 与本消息的 `agentTrace` 数组无关；没有注入时保持旧的「消息局部配对」行为。
  */
 const spawnFrames = computed(() =>
-  props.spawnPlan ? framesForMessage(props.spawnPlan, props.message) : null
+  props.spawnPlan
+    ? framesForMessage(props.spawnPlan, props.message, effectiveAgentTrace.value)
+    : null
 )
 
 const knownToolCallIds = computed(() => {
   const ids = new Set<string>()
-  for (const tc of props.message.toolCalls ?? []) {
+  for (const tc of effectiveToolCalls.value) {
     if (tc.id?.trim()) ids.add(tc.id.trim())
   }
   for (const group of props.trailingToolGroups ?? []) {
@@ -144,7 +159,12 @@ const requestedHostFetches = new Set<string>()
 watch(
   () =>
     props.spawnPlan
-      ? missingHostFetches(props.spawnPlan, props.message, requestedHostFetches)
+      ? missingHostFetches(
+          props.spawnPlan,
+          props.message,
+          requestedHostFetches,
+          effectiveAgentTrace.value
+        )
       : [],
   items => {
     for (const item of items) {
@@ -213,7 +233,6 @@ const leadBody = computed((): AgentMessageBodyModel => ({
   content: stripOutboundMediaMarkers(props.message.content ?? ''),
   rawContent: props.message.rawContent,
   contentStreaming: props.message.contentStreaming,
-  toolCalls: props.message.toolCalls,
   status: props.message.status,
   createdAt: props.message.createdAt,
   errorMessage: props.message.errorMessage
@@ -237,6 +256,7 @@ const showSubAgentFrames = computed(() => {
   >
     <AgentMessageBody
       :body="leadBody"
+      :tool-calls="effectiveToolCalls"
       :lead-message="message"
       :message-ui="messageUi"
       :thoughts-debug-enabled="thoughtsDebugEnabled"

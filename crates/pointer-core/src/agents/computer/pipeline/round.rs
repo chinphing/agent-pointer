@@ -359,7 +359,7 @@ pub async fn run_verify_phase(
     );
 
     computer_state.apply_pipeline_verify_result(conversation_id, &conclusion);
-    computer_state.store_pipeline_after_capture(conversation_id, after_for_cache);
+    computer_state.store_action_after_capture(conversation_id, after_for_cache);
     write_action_verify_sidecar(
         conversation_id,
         round_seq,

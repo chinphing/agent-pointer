@@ -20,6 +20,10 @@ import {
   renderPerfEnabled
 } from './renderPerf'
 
+export interface SubAgentBodyModel extends AgentMessageBodyModel {
+  toolCalls?: ToolCall[]
+}
+
 export function isScopedSubMessage(msg: ChatMessage): boolean {
   return !!msg.anchorMessageId?.trim()
 }
@@ -124,7 +128,7 @@ function dedupeToolCalls(messages: ChatMessage[]): ChatMessage['toolCalls'] {
 function mergeScopedAssistantMessagesForDisplay(
   messages: ChatMessage[],
   traceStatus?: string
-): AgentMessageBodyModel | null {
+): SubAgentBodyModel | null {
   if (messages.length === 0) return null
   const latest = messages[messages.length - 1]!
   const body = scopedMessageToBodyModel(latest, traceStatus)
@@ -171,7 +175,7 @@ export function subTraceHasVisibleActivityFromMessages(messages: ChatMessage[]):
 function scopedMessageToBodyModel(
   msg: ChatMessage,
   traceStatus?: string
-): AgentMessageBodyModel {
+): SubAgentBodyModel {
   const failed = traceStatus === 'failed'
   const streaming = msg.status === 'streaming' || msg.contentStreaming === true
   return {
@@ -195,7 +199,7 @@ export function buildSubAgentBodyModelsFromScoped(
   traceId: string,
   traceStatus?: string,
   agentInstanceId?: string
-): AgentMessageBodyModel[] {
+): SubAgentBodyModel[] {
   const scoped = scopedAssistantMessagesForTrace(
     messages,
     anchorMessageId,
@@ -270,7 +274,7 @@ export function buildSubAgentBodyModelsSplitAtCut(
   insertBeforeMessageId: string | undefined,
   traceStatus?: string,
   agentInstanceId?: string
-): { before: AgentMessageBodyModel[]; after: AgentMessageBodyModel[]; cutFound: boolean } {
+): { before: SubAgentBodyModel[]; after: SubAgentBodyModel[]; cutFound: boolean } {
   const all = sortedScopedMessagesForTrace(
     messages,
     anchorMessageId,
@@ -357,7 +361,7 @@ export function subAgentFrameOwnsCompression(
 export function latestSubAgentBodyModelFromSpawnRows(
   spawnRows: ChatMessage[],
   traceStatus?: string
-): AgentMessageBodyModel | null {
+): SubAgentBodyModel | null {
   const assistants = spawnRows
     .filter(m => m.role === 'assistant')
     .sort((a, b) => a.createdAt - b.createdAt)
@@ -370,7 +374,7 @@ export function latestSubAgentBodyModelFromScoped(
   traceId: string,
   traceStatus?: string,
   agentInstanceId?: string
-): AgentMessageBodyModel | null {
+): SubAgentBodyModel | null {
   const models = buildSubAgentBodyModelsFromScoped(
     messages,
     anchorMessageId,

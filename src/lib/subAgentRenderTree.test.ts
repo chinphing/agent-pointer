@@ -432,6 +432,20 @@ describe('missingHostFetches · P0.1 缺行补拉（父级）', () => {
     expect(missingHostFetches(plan, drifted)).toEqual([])
   })
 
+  it('传入合并后的 agentTrace 覆盖时按覆盖档案补拉（tool_run live host）', () => {
+    const { drifted, plan } = driftedNested()
+    const liveHost = leadMessage({ id: 'a2' })
+    expect(missingHostFetches(plan, liveHost, null, drifted.agentTrace)).toEqual([
+      {
+        key: 'a1\u0000inst_parent',
+        traceId: 'inst_parent',
+        anchorMessageId: 'a1',
+        agentInstanceId: 'inst_parent',
+        traceIds: ['inst_nested']
+      }
+    ])
+  })
+
   it('父 trace 不在本回合 → 不请求（拉自己那一份解析不出宿主行）', () => {
     const message = leadMessage({
       id: 'a1',

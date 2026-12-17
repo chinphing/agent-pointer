@@ -783,7 +783,7 @@ fn allow_shared_skill_roots(mounts: &mut Vec<super::Mount>, home: &Path, data: &
 /// 一棵共享技能根进路径表：宿主与 guest 是同一个路径（软链目标）。
 fn push_shared_skill_root(mounts: &mut Vec<super::Mount>, root: &Path, label: &str) {
     mounts.push(super::Mount::new(root, root, false));
-    log::info!(
+    log::debug!(
         "local_env: allow shared {label} {} (rw, symlink target)",
         root.display()
     );
@@ -813,7 +813,7 @@ fn overlay_shared_skill_bucket(
     let guest = home.join(".pointer").join("skills").join(name);
     if crate::skills::shared_link::is_symlink_to(&guest, &shared) {
         mounts.push(super::Mount::new(&shared, &guest, false));
-        log::info!(
+        log::debug!(
             "local_env: alias shared skills/{name} {} -> {} (rw, symlink)",
             shared.display(),
             guest.display()
@@ -826,7 +826,7 @@ fn overlay_shared_skill_bucket(
         return;
     }
     mounts.push(super::Mount::new(&shared, &guest, false));
-    log::info!(
+    log::debug!(
         "local_env: overlay shared skills/{name} {} -> {} (rw)",
         shared.display(),
         guest.display()

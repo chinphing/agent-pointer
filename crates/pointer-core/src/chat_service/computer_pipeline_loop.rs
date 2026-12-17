@@ -270,7 +270,7 @@ async fn apply_host_verify_shortcut(
         .await?;
     state
         .computer_state
-        .store_pipeline_after_capture(conversation_id, after_cap);
+        .store_action_after_capture(conversation_id, after_cap);
     state
         .computer_state
         .apply_pipeline_verify_result(conversation_id, conclusion);
@@ -528,7 +528,7 @@ async fn apply_failed_verify_fallback(
         .await?;
     state
         .computer_state
-        .store_pipeline_after_capture(conversation_id, after_cap);
+        .store_action_after_capture(conversation_id, after_cap);
     let closed = state.computer_state.apply_pipeline_skipped_verify(
         conversation_id,
         &format!("verify unavailable: {err}"),

@@ -32,7 +32,8 @@ import {
   computeSubAgentStatsFromMessages,
   latestSubAgentBodyModelFromSpawnRows,
   mergeSubAgentToolCalls,
-  subAgentFrameOwnsCompression
+  subAgentFrameOwnsCompression,
+  type SubAgentBodyModel
 } from '../../../../lib/subAgentMessages'
 import { traceSubtreeContainsSearchTarget } from '../../../../lib/subAgentSearch'
 import { useChatStore } from '../../../../stores/chat'
@@ -63,7 +64,6 @@ import { isPendingApprovalToolCall, isPendingAskUserToolCall, visibleToolCalls }
 import { buildTurnSpawnPlan, framesForLayer } from '../../../../lib/subAgentRenderTree'
 import { useSettingsStore } from '../../../../stores/settings'
 import { useAgentsCatalog } from '../../../../composables/useAgentUi'
-import type { AgentMessageBodyModel } from './AgentMessageBody.vue'
 import ContextCompressingMarker from '../ContextCompressingMarker.vue'
 import RawWirePanel from './RawWirePanel.vue'
 import TaskBoardPanel from '../../TaskBoardPanel.vue'
@@ -191,7 +191,7 @@ const compressionProgressLabel = computed(() => {
   })
 })
 
-const latestStreamBody = computed((): AgentMessageBodyModel | null => {
+const latestStreamBody = computed((): SubAgentBodyModel | null => {
   if (collapsed.value && !isRunning.value && scopedMessages.value.length === 0 && !legacySession.value) {
     return null
   }

@@ -6,7 +6,9 @@ use crate::agents::computer::input::actions::{self, ActionExecutor};
 use crate::agents::computer::input::enigo::EnigoBackend;
 use crate::agents::computer::input::mouse_move::MouseMoveProfile;
 use crate::agents::computer::input::timing::is_desktop_vision_log_tool;
-use crate::agents::computer::pipeline::types::{AdvancedPipelineSession, VerifyConclusion};
+use crate::agents::computer::pipeline::types::{
+    AdvancedPipelineSession, PipelineCaptureOrigin, VerifyConclusion,
+};
 use crate::agents::computer::pipeline::{verify_outcome_for_tier, verify_outcome_struct};
 use crate::agents::computer::runtime::{
     format_history_block, normalize_tool_record, ComputerModelConfig, ComputerRuntime,
@@ -243,13 +245,16 @@ impl ComputerState {
     }
 
     /// Clears give-up and stuck-loop state when the user sends new guidance.
+    ///
+    /// A new user turn is a fresh start: the previous turn's post-action frame
+    /// must not be reused by this turn's first `[CUR_SCREEN]`.
     pub fn reset_for_new_user_guidance(&self, conversation_id: &str) {
         let session = self.get_or_create_session(conversation_id);
-        session
-            .lock()
-            .unwrap()
-            .runtime
-            .reset_for_new_user_guidance();
+        let mut s = session.lock().unwrap();
+        s.runtime.reset_for_new_user_guidance();
+        s.pipeline.cached_capture = None;
+        s.pipeline.cached_capture_origin = PipelineCaptureOrigin::RoundFrame;
+        s.pipeline.cached_capture_at = None;
     }
 
     /// Per-phase model for host verify pipeline (Verify phase).
@@ -395,6 +400,7 @@ impl ComputerState {
             // 不清理的话模型切到 3 号屏、下一轮拿到的还是 1 号屏的画面，于是反复
             // 调 `use_screen` —— 每次宿主都答「已经在这块屏了」，看起来像切换无效。
             s.pipeline.cached_capture = None;
+            s.pipeline.cached_capture_origin = PipelineCaptureOrigin::RoundFrame;
             s.pipeline.cached_capture_at = None;
             s.last_capture = None;
             s.last_capture_pointer = None;
@@ -714,9 +720,12 @@ impl ComputerState {
     ) {
     }
 
-    /// Reuse the latest pipeline capture, or capture once when no cache exists.
+    /// Reuse the current round's frame, or capture once when none exists.
     ///
-    /// Used for Verify's before frame. Planning `[CUR_SCREEN]` captures on its own.
+    /// Used for verify's before frame and `locate_element`: both must judge the
+    /// exact frame `[CUR_SCREEN]` showed the model this round. An `ActionAfter`
+    /// frame is not accepted here — only `[CUR_SCREEN]` may consume it (and
+    /// downgrades it to `RoundFrame` first).
     pub async fn ensure_pipeline_capture(
         &self,
         conversation_id: &str,
@@ -724,50 +733,67 @@ impl ComputerState {
         {
             let session = self.get_or_create_session(conversation_id);
             let s = session.lock().unwrap();
-            if let Some(cap) = s.pipeline.cached_capture.clone() {
-                log::info!(
-                    "pipeline capture: reuse cached frame conversation_id={conversation_id} bytes={}",
-                    cap.screenshot_jpeg.len()
-                );
-                return Ok(cap);
+            if s.pipeline.cached_capture_origin == PipelineCaptureOrigin::RoundFrame {
+                if let Some(cap) = s.pipeline.cached_capture.clone() {
+                    log::info!(
+                        "pipeline capture: reuse current-round frame conversation_id={conversation_id} bytes={}",
+                        cap.screenshot_jpeg.len()
+                    );
+                    return Ok(cap);
+                }
             }
         }
         log::info!("pipeline capture: fresh OS screenshot conversation_id={conversation_id}");
         let (cap, _) = self.capture_screen(conversation_id).await?;
-        {
-            let session = self.get_or_create_session(conversation_id);
-            let mut s = session.lock().unwrap();
-            s.pipeline.cached_capture = Some(cap.clone());
-        }
+        self.store_round_capture(conversation_id, cap.clone());
         Ok(cap)
     }
 
-    pub fn store_pipeline_after_capture(&self, conversation_id: &str, cap: ScreenCaptureResult) {
+    /// Store the frame currently shown to the model this round.
+    ///
+    /// Never eligible for reuse by the next round's `[CUR_SCREEN]`.
+    pub fn store_round_capture(&self, conversation_id: &str, cap: ScreenCaptureResult) {
         let session = self.get_or_create_session(conversation_id);
         let mut s = session.lock().unwrap();
         s.pipeline.cached_capture = Some(cap);
+        s.pipeline.cached_capture_origin = PipelineCaptureOrigin::RoundFrame;
+        s.pipeline.cached_capture_at = None;
+    }
+
+    /// Store the post-action frame captured after a desktop action.
+    ///
+    /// Only the next round's `[CUR_SCREEN]` may reuse this frame, once; reading
+    /// it downgrades the slot to `RoundFrame` so it cannot be reused again.
+    pub fn store_action_after_capture(&self, conversation_id: &str, cap: ScreenCaptureResult) {
+        let session = self.get_or_create_session(conversation_id);
+        let mut s = session.lock().unwrap();
+        s.pipeline.cached_capture = Some(cap);
+        s.pipeline.cached_capture_origin = PipelineCaptureOrigin::ActionAfter;
         s.pipeline.cached_capture_at = Some(std::time::Instant::now());
     }
 
-    /// Latest pipeline capture when it is still younger than `max_age`.
+    /// Take the previous round's action-after frame for `[CUR_SCREEN]`, once.
     ///
-    /// `[CUR_SCREEN]` calls this before capturing: the verify step of the previous
-    /// round already shot exactly this frame, so re-shooting costs a full
-    /// `xcap` + resample + jpeg pass for identical pixels. Returns `None` when the
-    /// frame is missing or older than `max_age`, in which case the caller captures.
-    pub fn fresh_pipeline_capture(
+    /// Returns `Some` only when the slot holds an `ActionAfter` frame younger
+    /// than `max_age` from the current monitor. On hit the slot is downgraded
+    /// to `RoundFrame` (the frame stays available to this round's verify
+    /// before/locate) and the timestamp is not refreshed.
+    pub fn take_action_after_capture(
         &self,
         conversation_id: &str,
         max_age: std::time::Duration,
     ) -> Option<ScreenCaptureResult> {
         let session = self.get_or_create_session(conversation_id);
-        let s = session.lock().unwrap();
+        let mut s = session.lock().unwrap();
+        if s.pipeline.cached_capture_origin != PipelineCaptureOrigin::ActionAfter {
+            return None;
+        }
         let stored_at = s.pipeline.cached_capture_at?;
         let age = stored_at.elapsed();
         let cap = s.pipeline.cached_capture.clone()?;
         if age > max_age {
             log::info!(
-                "pipeline capture: cached frame too old ({age:?} > {max_age:?}) — recapture"
+                "pipeline capture: cached action-after frame too old ({age:?} > {max_age:?}) — recapture"
             );
             return None;
         }
@@ -776,14 +802,15 @@ impl ComputerState {
         if let Some(selected) = s.selected_monitor.as_deref() {
             if !selected.trim().is_empty() && cap.monitor_id.trim() != selected.trim() {
                 log::info!(
-                    "pipeline capture: cached frame is display {} but selection is {selected} — recapture",
+                    "pipeline capture: cached action-after frame is display {} but selection is {selected} — recapture",
                     cap.monitor_id
                 );
                 return None;
             }
         }
+        s.pipeline.cached_capture_origin = PipelineCaptureOrigin::RoundFrame;
         log::info!(
-            "pipeline capture: reuse verify frame for [CUR_SCREEN] bytes={} age={age:?}",
+            "pipeline capture: reuse action-after frame for [CUR_SCREEN] bytes={} age={age:?}",
             cap.screenshot_jpeg.len()
         );
         Some(cap)
@@ -1071,7 +1098,7 @@ mod tests {
     /// This is the only test for that round-trip. An integration-test copy in
     /// `tests/computer_close_loop.rs` used to exist; it went stale when the
     /// before frame moved off `ScreenCaptureResult`, and when rewritten against
-    /// the cache API it hung on macOS (`fresh_pipeline_capture` returned once,
+    /// the cache API it hung on macOS (`take_action_after_capture` returned once,
     /// then blocked on the second call inside an integration-test binary). This
     /// unit test exercises the same functions and finishes in a fraction of a
     /// second, so the integration copy was removed rather than kept as a hang.
@@ -1097,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_pipeline_capture_reuses_stored_frame() {
+    fn ensure_pipeline_capture_reuses_round_frame() {
         let state = make_state();
         let cap = ScreenCaptureResult {
             raw_unmarked_jpeg: vec![7],
@@ -1106,7 +1133,7 @@ mod tests {
             monitor_id: "xcap:0,0".into(),
             capture_px: (100, 100),
         };
-        state.store_pipeline_after_capture("reuse", cap);
+        state.store_round_capture("reuse", cap);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1118,7 +1145,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_pipeline_capture_returns_stored_frame_within_age() {
+    fn action_after_capture_is_reusable_once_within_age() {
         let state = make_state();
         let cap = ScreenCaptureResult {
             raw_unmarked_jpeg: vec![1],
@@ -1127,12 +1154,51 @@ mod tests {
             monitor_id: "xcap:0,0".into(),
             capture_px: (100, 100),
         };
-        state.store_pipeline_after_capture("fresh", cap);
+        state.store_action_after_capture("fresh", cap);
 
+        let stored_at = state
+            .get_or_create_session("fresh")
+            .lock()
+            .unwrap()
+            .pipeline
+            .cached_capture_at;
         let got = state
-            .fresh_pipeline_capture("fresh", Duration::from_secs(120))
-            .expect("frame is young enough");
+            .take_action_after_capture("fresh", Duration::from_secs(120))
+            .expect("action-after frame is young enough");
         assert_eq!(got.screenshot_jpeg, vec![9, 9, 9]);
+        let after_take_at = state
+            .get_or_create_session("fresh")
+            .lock()
+            .unwrap()
+            .pipeline
+            .cached_capture_at;
+        assert_eq!(stored_at, after_take_at, "reuse must not refresh the timestamp");
+        assert!(
+            state
+                .take_action_after_capture("fresh", Duration::from_secs(120))
+                .is_none(),
+            "action-after frame must only be reused once"
+        );
+    }
+
+    #[test]
+    fn round_frame_is_not_reused_as_action_after() {
+        let state = make_state();
+        let cap = ScreenCaptureResult {
+            raw_unmarked_jpeg: vec![1],
+            screenshot_jpeg: vec![9, 9, 9],
+            monitor: screen::MonitorInfo::new(0, 0, 100, 100),
+            monitor_id: "xcap:0,0".into(),
+            capture_px: (100, 100),
+        };
+        state.store_round_capture("round", cap);
+
+        assert!(
+            state
+                .take_action_after_capture("round", Duration::from_secs(120))
+                .is_none(),
+            "a [CUR_SCREEN] fresh capture must not become next round's reuse cache"
+        );
     }
 
     /// Full round-trip on a real screenshot, with no OS capture anywhere.
@@ -1183,10 +1249,10 @@ mod tests {
             "the overlay pass produced no image"
         );
 
-        state.store_pipeline_after_capture("real", cap.clone());
+        state.store_action_after_capture("real", cap.clone());
         let reused = state
-            .fresh_pipeline_capture("real", Duration::from_secs(120))
-            .expect("cached frame is fresh");
+            .take_action_after_capture("real", Duration::from_secs(120))
+            .expect("action-after frame is fresh");
         assert_eq!(
             reused.screenshot_jpeg.as_slice(),
             cap.screenshot_jpeg.as_slice(),
@@ -1223,18 +1289,19 @@ mod tests {
             ))
             .expect("capture");
         state.set_conversation_monitor("switch", Some("1".into()));
-        state.store_pipeline_after_capture("switch", cap);
+        state.store_action_after_capture("switch", cap.clone());
         assert!(
             state
-                .fresh_pipeline_capture("switch", Duration::from_secs(120))
+                .take_action_after_capture("switch", Duration::from_secs(120))
                 .is_some(),
             "同一块屏内应能复用"
         );
 
+        state.store_action_after_capture("switch", cap);
         state.set_conversation_monitor("switch", Some("3".into()));
         assert!(
             state
-                .fresh_pipeline_capture("switch", Duration::from_secs(120))
+                .take_action_after_capture("switch", Duration::from_secs(120))
                 .is_none(),
             "换屏后旧帧必须作废"
         );
@@ -1268,7 +1335,7 @@ mod tests {
             ))
             .expect("capture");
         state.set_conversation_monitor("mismatch", Some("1".into()));
-        state.store_pipeline_after_capture("mismatch", cap);
+        state.store_action_after_capture("mismatch", cap);
         // 直接把选择改掉但不走 set（模拟外部写入）
         {
             let session = state.get_or_create_session("mismatch");
@@ -1276,14 +1343,14 @@ mod tests {
         }
         assert!(
             state
-                .fresh_pipeline_capture("mismatch", Duration::from_secs(120))
+                .take_action_after_capture("mismatch", Duration::from_secs(120))
                 .is_none(),
             "别的屏的帧不能复用"
         );
     }
 
     #[test]
-    fn fresh_pipeline_capture_rejects_stale_frame() {
+    fn take_action_after_capture_rejects_stale_frame() {
         let state = make_state();
         let cap = ScreenCaptureResult {
             raw_unmarked_jpeg: vec![1],
@@ -1292,30 +1359,30 @@ mod tests {
             monitor_id: "xcap:0,0".into(),
             capture_px: (100, 100),
         };
-        state.store_pipeline_after_capture("stale", cap);
+        state.store_action_after_capture("stale", cap);
 
         // Zero max age: any elapsed time is already too old.
         assert!(
             state
-                .fresh_pipeline_capture("stale", Duration::from_millis(0))
+                .take_action_after_capture("stale", Duration::from_millis(0))
                 .is_none(),
             "a frame past its max age must not be reused"
         );
     }
 
     #[test]
-    fn fresh_pipeline_capture_none_without_store() {
+    fn take_action_after_capture_none_without_store() {
         let state = make_state();
         assert!(
             state
-                .fresh_pipeline_capture("empty", Duration::from_secs(120))
+                .take_action_after_capture("empty", Duration::from_secs(120))
                 .is_none(),
             "no stored frame means the caller must capture"
         );
     }
 
     #[test]
-    fn fresh_pipeline_capture_does_not_consume_cache() {
+    fn take_action_after_capture_downgrades_to_round_frame() {
         let state = make_state();
         let cap = ScreenCaptureResult {
             raw_unmarked_jpeg: vec![1],
@@ -1324,12 +1391,13 @@ mod tests {
             monitor_id: "xcap:0,0".into(),
             capture_px: (100, 100),
         };
-        state.store_pipeline_after_capture("keep", cap);
+        state.store_action_after_capture("keep", cap);
 
-        // [CUR_SCREEN] reads it, then verify's `ensure_pipeline_capture` needs the
-        // same frame as its before image — so reading must not clear the slot.
+        // [CUR_SCREEN] takes it, then verify's `ensure_pipeline_capture` needs the
+        // same frame as its before image — so taking must keep the frame as the
+        // current round's frame, while making it ineligible for another reuse.
         assert!(state
-            .fresh_pipeline_capture("keep", Duration::from_secs(120))
+            .take_action_after_capture("keep", Duration::from_secs(120))
             .is_some());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1339,6 +1407,32 @@ mod tests {
             .block_on(state.ensure_pipeline_capture("keep"))
             .expect("verify before frame");
         assert_eq!(got.screenshot_jpeg, vec![9, 9, 9]);
+        assert!(
+            state
+                .take_action_after_capture("keep", Duration::from_secs(120))
+                .is_none(),
+            "a downgraded round frame must not be reused again"
+        );
+    }
+
+    #[test]
+    fn reset_for_new_user_guidance_clears_action_after_capture() {
+        let state = make_state();
+        let cap = ScreenCaptureResult {
+            raw_unmarked_jpeg: vec![1],
+            screenshot_jpeg: vec![9, 9, 9],
+            monitor: screen::MonitorInfo::new(0, 0, 100, 100),
+            monitor_id: "xcap:0,0".into(),
+            capture_px: (100, 100),
+        };
+        state.store_action_after_capture("turn", cap);
+        state.reset_for_new_user_guidance("turn");
+        assert!(
+            state
+                .take_action_after_capture("turn", Duration::from_secs(120))
+                .is_none(),
+            "a new user turn must not reuse the previous turn's action-after frame"
+        );
     }
 
     #[test]

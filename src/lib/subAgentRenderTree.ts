@@ -416,7 +416,11 @@ export function buildTurnSpawnPlan(input: {
  * - `unplaced` / `unbound`：本消息携带、但**本回合任何地方都没画出来**的档案 → 进显式未关联组。
  *   宿主行已在别处画出来的档案不会进这里（避免重复渲染）。
  */
-export function framesForMessage(plan: TurnSpawnPlan, message: ChatMessage): MessageSpawnFrames {
+export function framesForMessage(
+  plan: TurnSpawnPlan,
+  message: ChatMessage,
+  agentTrace: AgentTrace[] | undefined = message.agentTrace
+): MessageSpawnFrames {
   const drawnHere = plan.drawnRowIdsByMessage.get(message.id) ?? EMPTY_ROW_IDS
   const ownRows = isScopedSubMessage(message) ? ownToolRowIds(message) : EMPTY_ROW_IDS
   const byRow = new Map<string, AgentTrace[]>()
@@ -435,7 +439,7 @@ export function framesForMessage(plan: TurnSpawnPlan, message: ChatMessage): Mes
   }
   const unplaced: AgentTrace[] = []
   const unbound: AgentTrace[] = []
-  for (const trace of subTracesForMessage(message)) {
+  for (const trace of subTracesForMessage(message, agentTrace)) {
     const rowId = trimId(trace.parentToolCallId)
     const node = rowId ? plan.tree.nodeForRow(rowId) : null
     if (!node) {
@@ -504,10 +508,11 @@ export type MissingHostFetch = {
 export function missingHostFetches(
   plan: TurnSpawnPlan,
   message: ChatMessage,
-  requested?: ReadonlySet<string> | null
+  requested?: ReadonlySet<string> | null,
+  agentTrace: AgentTrace[] | undefined = message.agentTrace
 ): MissingHostFetch[] {
   const byKey = new Map<string, MissingHostFetch>()
-  for (const trace of subTracesForMessage(message)) {
+  for (const trace of subTracesForMessage(message, agentTrace)) {
     const traceId = trimId(trace.id)
     if (!traceId) continue
     const rowId = trimId(trace.parentToolCallId)

@@ -2,7 +2,9 @@
 use super::terminal_askpass::{
     deliver_askpass_password, try_create_ssh_askpass, try_setup_ssh_askpass,
 };
-use super::terminal_elevated::run_terminal_command_elevated;
+use super::terminal_elevated::{
+    run_terminal_command_elevated, wrap_container_elevated_command,
+};
 use super::terminal_prompt::{
     agent_retry_forbidden, detect_prompt_state, input_context_snippet,
     post_interactive_ssh_secret_prompt, scrub_secret_echo, PROMPT_DETECT_IDLE_MS,
@@ -397,7 +399,11 @@ pub fn run_terminal_command_streaming(
         reject_session_user_id_keyword_in_terminal_args(&args)?;
     }
 
-    if terminal_requests_elevation(&args) {
+    // 宿主本地档位不提供提权：原样拒绝。容器档位（Headless / Desktop）不在这里
+    // 早退——命令在下面包成容器内 `sudo`，复用整套沙箱执行路径。
+    let active_env = ctx.io_arc();
+    let elevated = terminal_requests_elevation(&args);
+    if elevated && active_env.kind() == crate::env::EnvKind::Local {
         return run_terminal_command_elevated(
             args,
             session_workspace,
@@ -446,15 +452,27 @@ pub fn run_terminal_command_streaming(
     // 宿主 spawn 会把命令跑在本机（工作区在沙箱里根本不存在）。
     // 超时语义与 Local 对齐：timeoutMs = 空闲无输出；maxWall = 墙钟上限。
     // 旧路径把 timeoutMs 塞进 ExecOptions.timeout（墙钟），静默长命令 30s 就被杀。
-    let active_env = ctx.io_arc();
     if active_env.kind() != crate::env::EnvKind::Local {
+        // 容器档位 elevated：镜像给 pointer 配了免密 sudo，命令在容器内提权执行，
+        // 不弹宿主授权、不碰宿主进程；后续 PTY / 管道 / 超时 / 取消 / 输出全部复用。
+        // PTY 判定看原始命令：包装后的前缀是 `sudo -n`，会命中 `command_wants_pty`，
+        // 让 `apt-get install` 这类非交互命令无故走 PTY（合并 stderr、改行尾）。
+        let wants_pty = command_wants_pty(command);
+        let elevated_command;
+        let command: &str = if elevated {
+            info!("terminal: elevated via container sudo");
+            elevated_command = wrap_container_elevated_command(command);
+            &elevated_command
+        } else {
+            command
+        };
         // 自愈在数据面出口（`EnvdBackedEnv`）统一做：这里只负责把命令跑起来。
         // 工具层不再判断「要不要再来一次」——流中断本来就不能重放。
         //
         // 交互式命令（ssh / sudo / expect）且有输入通道时，容器里也开 PTY：
         // 输出喂给提示识别，密码经 `PtyHandle::write` 写回。PTY 打不开就退回
         // 管道分支，命令照跑（只是没有弹框）。
-        if let Some(hooks) = input_hooks.as_ref().filter(|_| command_wants_pty(command)) {
+        if let Some(hooks) = input_hooks.as_ref().filter(|_| wants_pty) {
             // 只有「开 PTY」失败才回落管道；开起来之后的错误直接上抛，
             // 避免同一条命令被跑第二次。
             match open_sandbox_pty(

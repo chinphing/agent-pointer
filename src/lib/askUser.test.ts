@@ -303,3 +303,69 @@ describe('askUser answers with files', () => {
     expect(out.Q1).toEqual({ label: 'A', value: 'a' })
   })
 })
+
+describe('askUser option fields', () => {
+  it('parses option fields with F-prefixed default ids', () => {
+    const args = parseAskUserArgs(
+      JSON.stringify({
+        questions: [
+          {
+            id: 'Q1',
+            title: '差旅补贴与用车',
+            kind: 'enum',
+            options: [
+              {
+                label: '申请补贴',
+                value: 'apply_subsidy',
+                fields: [
+                  { id: 'days', title: '申请天数', kind: 'number', unit: '天', default: 5 },
+                  { title: '是否派车', kind: 'boolean', default: false },
+                  { title: '备注', kind: 'string' }
+                ]
+              },
+              { label: '不申请', value: 'none' }
+            ]
+          }
+        ]
+      })
+    )
+    const fields = args?.questions[0]?.options[0]?.fields
+    expect(fields).toHaveLength(3)
+    expect(fields?.[0]).toMatchObject({
+      id: 'days',
+      title: '申请天数',
+      kind: 'number',
+      unit: '天',
+      default: 5
+    })
+    expect(fields?.[1]?.id).toBe('F2')
+    expect(fields?.[1]?.kind).toBe('boolean')
+    expect(fields?.[2]?.id).toBe('F3')
+    expect(args?.questions[0]?.options[1]?.fields).toBeUndefined()
+  })
+
+  it('reads attached field answers inside an answer entry', () => {
+    const out = parseAskUserAnswers(
+      JSON.stringify({
+        answers: {
+          Q1: {
+            label: '申请补贴',
+            value: 'apply_subsidy',
+            fields: {
+              days: { label: '5 天', value: '5', unit: '天' },
+              dispatch: { label: '否', value: '否' }
+            }
+          }
+        }
+      })
+    )
+    expect(out.Q1).toEqual({
+      label: '申请补贴',
+      value: 'apply_subsidy',
+      fields: {
+        days: { label: '5 天', value: '5' },
+        dispatch: { label: '否', value: '否' }
+      }
+    })
+  })
+})

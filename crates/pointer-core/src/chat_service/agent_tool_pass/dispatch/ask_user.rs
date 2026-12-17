@@ -5,7 +5,9 @@ use super::super::types::ToolExecResult;
 use crate::dispatcher::TriggerSource;
 use crate::im_ask_user::{format_im_clarify_message, DEFAULT_ASK_USER_TIMEOUT};
 use crate::models::{StreamEvent, ToolCall};
-use crate::tools::ask_user::{parse_args, AskUserArgs, AskUserSubmission};
+use crate::tools::ask_user::{
+    parse_args, AskUserArgs, AskUserKind, AskUserQuestion, AskUserSubmission,
+};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
@@ -228,25 +230,11 @@ pub(super) async fn dispatch_ask_user(
     // Files alone are a valid submit: the paperclip path lets the user attach
     // without picking an option. Otherwise an empty submit is a mistake, not a
     // decision, and stays an error.
-    let answers = if selected.is_empty() && !files.is_empty() {
-        Vec::new()
+    let mut slots = if selected.is_empty() && !files.is_empty() {
+        std::collections::BTreeMap::new()
     } else {
-        validate_answers(&args, selected)?
+        assemble_answer_slots(&args, selected)?
     };
-    let mut slots: std::collections::BTreeMap<String, AnswerSlot> = std::collections::BTreeMap::new();
-    for (id, submitted) in answers {
-        let question = args.questions.iter().find(|q| q.id == id);
-        let (label, value) = match question.and_then(|q| q.option_for(&submitted)) {
-            Some(option) => (option.label.clone(), option.answer_value().to_string()),
-            None => (submitted.clone(), submitted.clone()),
-        };
-        let multi = question.map(|q| q.multi_select).unwrap_or(false);
-        let slot = slots.entry(id).or_insert_with(|| AnswerSlot::new(multi));
-        if !slot.values.iter().any(|seen| seen == &value) {
-            slot.labels.push(label);
-            slot.values.push(value);
-        }
-    }
     // Files ride inside the answer they belong to: one object per question, so
     // the model reads a question's picks and its attachments in one place
     // instead of joining `answers` against a second map.
@@ -276,14 +264,96 @@ pub(super) async fn dispatch_ask_user(
     Ok((payload.to_string(), true, None))
 }
 
-/// One question being assembled: its picks (one, or many for multi-select) and
-/// the files that came with it.
+/// Assemble submitted `id=value` entries into per-question slots, including a
+/// picked option's attached `fields` (`Q1.days=5`). Missing fields fall back to
+/// their own default so a picked option's attributes always come back complete.
+fn assemble_answer_slots(
+    args: &AskUserArgs,
+    selected: Vec<String>,
+) -> anyhow::Result<std::collections::BTreeMap<String, AnswerSlot>> {
+    let answers = validate_answers(args, selected)?;
+    // `Q1.days=5` entries carry a picked option's attached field; keep them
+    // apart from the question picks (`Q1=apply_subsidy`).
+    let (field_entries, answers) = answers
+        .into_iter()
+        .partition::<Vec<_>, _>(|(id, _)| id.contains('.'));
+    let mut slots: std::collections::BTreeMap<String, AnswerSlot> =
+        std::collections::BTreeMap::new();
+    for (id, submitted) in answers {
+        let question = args.questions.iter().find(|q| q.id == id);
+        let (label, value) = match question.and_then(|q| q.option_for(&submitted)) {
+            Some(option) => (option.label.clone(), option.answer_value().to_string()),
+            None => (submitted.clone(), submitted.clone()),
+        };
+        let multi = question.map(|q| q.multi_select).unwrap_or(false);
+        let slot = slots.entry(id).or_insert_with(|| AnswerSlot::new(multi));
+        if !slot.values.iter().any(|seen| seen == &value) {
+            slot.labels.push(label);
+            slot.values.push(value);
+        }
+    }
+    for (dotted, submitted) in field_entries {
+        let (qid, fid) = dotted
+            .split_once('.')
+            .map(|(q, f)| (q.trim(), f.trim()))
+            .filter(|(q, f)| !q.is_empty() && !f.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("ask_user 属性键无效: {dotted}"))?;
+        let question = args
+            .questions
+            .iter()
+            .find(|q| q.id == qid)
+            .ok_or_else(|| anyhow::anyhow!("ask_user 属性没有对应题目: {dotted}"))?;
+        let slot = slots
+            .get_mut(qid)
+            .ok_or_else(|| anyhow::anyhow!("ask_user 属性缺少所选选项: {dotted}"))?;
+        let picked = match slot.values.as_slice() {
+            [only] => only.clone(),
+            _ => anyhow::bail!("ask_user 属性只能挂在单选选项上: {dotted}"),
+        };
+        let option = question
+            .option_for(&picked)
+            .ok_or_else(|| anyhow::anyhow!("ask_user 属性缺少所选选项: {dotted}"))?;
+        let field = option
+            .fields
+            .iter()
+            .find(|field| field.id == fid)
+            .ok_or_else(|| anyhow::anyhow!("ask_user 回答包含未知属性: {dotted}"))?;
+        slot.fields
+            .insert(field.id.clone(), field_answer_entry(field, &submitted));
+    }
+    for question in &args.questions {
+        let Some(slot) = slots.get_mut(&question.id) else {
+            continue;
+        };
+        let [picked] = slot.values.as_slice() else {
+            continue;
+        };
+        let Some(option) = question.option_for(picked) else {
+            continue;
+        };
+        for field in &option.fields {
+            if slot.fields.contains_key(&field.id) {
+                continue;
+            }
+            if let Some(default) = field.default_answer() {
+                slot.fields
+                    .insert(field.id.clone(), field_answer_entry(field, &default));
+            }
+        }
+    }
+    Ok(slots)
+}
+
+/// One question being assembled: its picks (one, or many for multi-select),
+/// the attached fields of the picked option, and the files that came with it.
 #[derive(Default)]
 struct AnswerSlot {
     multi: bool,
     labels: Vec<String>,
     values: Vec<String>,
     files: Vec<Value>,
+    /// `fields` of the picked option, keyed by field id.
+    fields: std::collections::BTreeMap<String, Value>,
 }
 
 impl AnswerSlot {
@@ -295,7 +365,8 @@ impl AnswerSlot {
     }
 
     /// `{label, value}` for a single pick, arrays for multi-select, `{files}`
-    /// alone when the user attached without picking an option.
+    /// alone when the user attached without picking an option. A picked option
+    /// that declares `fields` carries their answers in a `fields` map.
     fn into_value(self) -> Value {
         let mut entry = if self.values.is_empty() {
             json!({})
@@ -307,11 +378,28 @@ impl AnswerSlot {
                 "value": self.values.into_iter().next().unwrap_or_default(),
             })
         };
+        if !self.fields.is_empty() {
+            entry["fields"] = json!(self.fields);
+        }
         if !self.files.is_empty() {
             entry["files"] = json!(self.files);
         }
         entry
     }
+}
+
+/// One attached-field answer: `{label, value}` like a question answer; number
+/// fields also carry their unit and fold it into the label (`5 天`).
+fn field_answer_entry(field: &AskUserQuestion, submitted: &str) -> Value {
+    let (label, value) = field.answer_pair(submitted);
+    let mut entry = json!({ "label": label, "value": value });
+    if field.kind == AskUserKind::Number {
+        if let Some(unit) = field.unit.as_deref() {
+            entry["label"] = json!(format!("{label} {unit}"));
+            entry["unit"] = json!(unit);
+        }
+    }
+    entry
 }
 
 /// One attached file, shaped like the composer's attachment entry: `ref` for
@@ -949,6 +1037,91 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    fn subsidy_args() -> AskUserArgs {
+        parse_args(json!({
+            "questions": [{
+                "id": "Q1", "title": "差旅补贴与用车", "kind": "enum",
+                "options": [
+                    {
+                        "label": "申请补贴", "value": "apply_subsidy",
+                        "fields": [
+                            { "id": "days", "title": "申请天数", "kind": "number", "unit": "天", "default": 5 },
+                            { "id": "dispatch", "title": "是否派车", "kind": "boolean", "default": false },
+                            { "id": "note", "title": "备注", "kind": "string" }
+                        ]
+                    },
+                    { "label": "不申请", "value": "none" }
+                ]
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn answers_json(args: &AskUserArgs, selected: Vec<&str>) -> Value {
+        let slots =
+            assemble_answer_slots(args, selected.into_iter().map(str::to_string).collect())
+                .unwrap();
+        let by_question: serde_json::Map<String, Value> = slots
+            .into_iter()
+            .map(|(id, slot)| (id, slot.into_value()))
+            .collect();
+        json!({ "answers": by_question })
+    }
+
+    #[test]
+    fn option_fields_assemble_under_their_question() {
+        let value = answers_json(
+            &subsidy_args(),
+            vec!["Q1=apply_subsidy", "Q1.days=3", "Q1.dispatch=是", "Q1.note=带同事"],
+        );
+        let answer = &value["answers"]["Q1"];
+        assert_eq!(answer["label"], "申请补贴");
+        assert_eq!(answer["value"], "apply_subsidy");
+        assert_eq!(answer["fields"]["days"]["label"], "3 天");
+        assert_eq!(answer["fields"]["days"]["value"], "3");
+        assert_eq!(answer["fields"]["days"]["unit"], "天");
+        assert_eq!(answer["fields"]["dispatch"]["label"], "是");
+        assert_eq!(answer["fields"]["dispatch"]["value"], "是");
+        assert_eq!(answer["fields"]["note"]["value"], "带同事");
+    }
+
+    #[test]
+    fn omitted_fields_fall_back_to_their_defaults() {
+        let value = answers_json(&subsidy_args(), vec!["Q1=apply_subsidy"]);
+        let fields = &value["answers"]["Q1"]["fields"];
+        assert_eq!(fields["days"]["label"], "5 天");
+        assert_eq!(fields["days"]["value"], "5");
+        assert_eq!(fields["dispatch"]["value"], "否");
+        assert!(
+            fields.get("note").is_none(),
+            "no default means the field stays unanswered"
+        );
+    }
+
+    #[test]
+    fn options_without_fields_carry_no_fields_map() {
+        let value = answers_json(&subsidy_args(), vec!["Q1=none"]);
+        assert!(value["answers"]["Q1"].get("fields").is_none());
+    }
+
+    #[test]
+    fn field_entries_need_the_option_that_declares_them() {
+        let args = subsidy_args();
+        assert!(
+            assemble_answer_slots(&args, vec!["Q1=none".into(), "Q1.days=3".into()]).is_err(),
+            "a field not declared by the picked option is rejected"
+        );
+        assert!(
+            assemble_answer_slots(&args, vec!["Q1.days=3".into()]).is_err(),
+            "a field without its question answer is rejected"
+        );
+        assert!(
+            assemble_answer_slots(&args, vec!["Q1=apply_subsidy".into(), "Q1.nope=1".into()])
+                .is_err(),
+            "an unknown field id is rejected"
+        );
     }
 }
 

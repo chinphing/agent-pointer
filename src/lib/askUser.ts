@@ -7,6 +7,11 @@ export interface AskUserOption {
    * action ("上传材料"), so the card draws no separate paperclip next to it.
    */
   opensUpload?: boolean
+  /**
+   * Extra controls shown after picking this option ("附带属性"). Same shape as
+   * a question, one level only; submitted as `<questionId>.<fieldId>=<value>`.
+   */
+  fields?: AskUserQuestion[]
 }
 
 /** Control the card draws for one question. */
@@ -94,6 +99,8 @@ export interface AskUserArgs {
 export interface AskUserAnswer {
   label: string
   value: string
+  /** Attached-field answers of the picked option, keyed by field id. */
+  fields?: Record<string, AskUserAnswer>
 }
 
 const KINDS: AskUserKind[] = ['enum', 'string', 'number', 'boolean', 'date']
@@ -245,18 +252,25 @@ function optionsFromUnknown(raw: unknown): AskUserOption[] {
   const list = coerceOptions(raw)
   if (!list) return []
   return list
-    .filter((item): item is { label: string; value?: string; opens_upload?: boolean } =>
-      !!item && typeof item === 'object' && typeof (item as { label?: unknown }).label === 'string'
+    .filter(
+      (item): item is { label: string; value?: string; opens_upload?: boolean; fields?: unknown } =>
+        !!item &&
+        typeof item === 'object' &&
+        typeof (item as { label?: unknown }).label === 'string'
     )
-    .map(item => ({
-      label: item.label.trim(),
-      value: optionalText(item.value),
-      ...(item.opens_upload === true ? { opensUpload: true } : {})
-    }))
+    .map(item => {
+      const fields = questionsFromUnknown(item.fields, 'F')
+      return {
+        label: item.label.trim(),
+        value: optionalText(item.value),
+        ...(item.opens_upload === true ? { opensUpload: true } : {}),
+        ...(fields.length > 0 ? { fields } : {})
+      }
+    })
     .filter(item => item.label)
 }
 
-function questionsFromUnknown(raw: unknown): AskUserQuestion[] {
+function questionsFromUnknown(raw: unknown, idPrefix = 'Q'): AskUserQuestion[] {
   if (!Array.isArray(raw)) return []
   const out: AskUserQuestion[] = []
   raw.forEach((item, index) => {
@@ -266,7 +280,7 @@ function questionsFromUnknown(raw: unknown): AskUserQuestion[] {
     if (!title) return
     const kindRaw = optionalText(row.kind) ?? 'enum'
     const kind = (KINDS as string[]).includes(kindRaw) ? (kindRaw as AskUserKind) : 'enum'
-    const id = optionalText(row.id) ?? `Q${index + 1}`
+    const id = optionalText(row.id) ?? `${idPrefix}${index + 1}`
     out.push({
       id,
       title,
@@ -411,7 +425,16 @@ function answerFromUnknown(raw: unknown): AskUserAnswer | null {
   const label = optionalText(row.label)
   const value = optionalText(row.value)
   if (!label && !value) return null
-  return { label: label ?? value!, value: value ?? label! }
+  const answer: AskUserAnswer = { label: label ?? value!, value: value ?? label! }
+  if (row.fields && typeof row.fields === 'object' && !Array.isArray(row.fields)) {
+    const fields: Record<string, AskUserAnswer> = {}
+    for (const [key, item] of Object.entries(row.fields as Record<string, unknown>)) {
+      const parsed = answerFromUnknown(item)
+      if (parsed) fields[key] = parsed
+    }
+    if (Object.keys(fields).length > 0) answer.fields = fields
+  }
+  return answer
 }
 
 /**

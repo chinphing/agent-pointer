@@ -42,7 +42,10 @@ MAX_QUESTIONS = 50
 #: 这条路，所以「一个选项 + 输入框」是完整的一题，下限只挡「一项都没有」。
 MIN_OPTIONS = 1
 MAX_OPTIONS = 6
+#: 选项附带属性（fields）的数量上限。
+MAX_OPTION_FIELDS = 6
 DEFAULT_ID_PREFIX = "Q"
+FIELD_ID_PREFIX = "F"
 
 
 class AskError(ValueError):
@@ -60,6 +63,9 @@ class Option:
     #: Picking this option opens the file picker — the option *is* the upload
     #: action ("上传材料"), so the card draws no separate paperclip for it.
     opens_upload: bool = False
+    #: Extra controls shown after picking this option ("附带属性"): same shape
+    #: as a question, one level only. Submitted as `<questionId>.<fieldId>=值`.
+    fields: list["Question"] = field(default_factory=list)
 
     @property
     def answer(self) -> str:
@@ -71,6 +77,11 @@ class Option:
             data["value"] = self.value
         if self.opens_upload:
             data["opens_upload"] = True
+        if self.fields:
+            data["fields"] = [
+                item.to_dict(index, id_prefix=FIELD_ID_PREFIX, allow_fields=False)
+                for index, item in enumerate(self.fields)
+            ]
         return data
 
 
@@ -94,8 +105,8 @@ class Question:
     #: option already sets `opens_upload` — one entry per question.
     allow_upload: bool = False
 
-    def to_dict(self, index: int) -> dict[str, Any]:
-        question_id = self.id or f"{DEFAULT_ID_PREFIX}{index + 1}"
+    def to_dict(self, index: int, *, id_prefix: str = DEFAULT_ID_PREFIX, allow_fields: bool = True) -> dict[str, Any]:
+        question_id = self.id or f"{id_prefix}{index + 1}"
         kind = self.kind
         is_enum = kind == "enum"
         data: dict[str, Any] = {"id": question_id, "title": self.title, "kind": kind}
@@ -114,7 +125,8 @@ class Question:
         placeholder = (self.placeholder or "").strip()
         if placeholder and kind in PLACEHOLDER_KINDS:
             data["placeholder"] = placeholder
-        if self.allow_upload:
+        # 属性是嵌套题，不带附件入口（运行时同样会清掉）。
+        if self.allow_upload and allow_fields:
             data["allow_upload"] = True
         return data
 
@@ -246,43 +258,75 @@ class Ask:
             if question_id in seen:
                 _fail(f"{path}.id", f"重复的 id {question_id!r}")
             seen.add(question_id)
-            if question.kind not in KINDS:
-                _fail(f"{path}.kind", f"只能是 {'/'.join(KINDS)}")
+            self._validate_question(question, path, allow_fields=True)
 
-            if question.kind == "enum":
-                if not MIN_OPTIONS <= len(question.options) <= MAX_OPTIONS:
+    def _validate_question(self, question: Question, path: str, *, allow_fields: bool) -> None:
+        if question.kind not in KINDS:
+            _fail(f"{path}.kind", f"只能是 {'/'.join(KINDS)}")
+
+        if question.kind == "enum":
+            if not MIN_OPTIONS <= len(question.options) <= MAX_OPTIONS:
+                _fail(
+                    f"{path}.options",
+                    f"需要 {MIN_OPTIONS}–{MAX_OPTIONS} 个选项，收到 {len(question.options)}",
+                )
+            answers: set[str] = set()
+            for option_index, option in enumerate(question.options):
+                if not option.label.strip():
+                    _fail(f"{path}.options[{option_index}].label", "不能为空")
+                if option.answer in answers:
                     _fail(
-                        f"{path}.options",
-                        f"需要 {MIN_OPTIONS}–{MAX_OPTIONS} 个选项，收到 {len(question.options)}",
+                        f"{path}.options[{option_index}]",
+                        f"答案 {option.answer!r} 与同题其它选项重复",
                     )
-                answers: set[str] = set()
-                for option_index, option in enumerate(question.options):
-                    if not option.label.strip():
-                        _fail(f"{path}.options[{option_index}].label", "不能为空")
-                    if option.answer in answers:
-                        _fail(
-                            f"{path}.options[{option_index}]",
-                            f"答案 {option.answer!r} 与同题其它选项重复",
-                        )
-                    answers.add(option.answer)
-                self._check_enum_default(path, question)
-            elif question.options or question.multi_select:
-                _fail(path, "只有 enum 能带 options / multi_select")
+                answers.add(option.answer)
+            self._check_enum_default(path, question)
+            self._validate_option_fields(question, path, allow_fields=allow_fields)
+        elif question.options or question.multi_select:
+            _fail(path, "只有 enum 能带 options / multi_select")
 
-            if (question.placeholder or "").strip() and question.kind not in PLACEHOLDER_KINDS:
-                _fail(
-                    f"{path}.placeholder",
-                    "只有 enum / string / number 有自由输入框；"
-                    "boolean 没有输入框、date 控件会丢 placeholder",
-                )
+        if (question.placeholder or "").strip() and question.kind not in PLACEHOLDER_KINDS:
+            _fail(
+                f"{path}.placeholder",
+                "只有 enum / string / number 有自由输入框；"
+                "boolean 没有输入框、date 控件会丢 placeholder",
+            )
 
-            # 两个入口都开着，卡片上会同时出现回形针和「上传材料」——同一件事
-            # 两个按钮，用户不知道该点哪个。留一个。
-            if question.allow_upload and any(o.opens_upload for o in question.options):
+        # 两个入口都开着，卡片上会同时出现回形针和「上传材料」——同一件事
+        # 两个按钮，用户不知道该点哪个。留一个。
+        if question.allow_upload and any(o.opens_upload for o in question.options):
+            _fail(
+                f"{path}.allow_upload",
+                "这题已有 opens_upload 选项，不要再设 allow_upload（入口二选一）",
+            )
+
+    def _validate_option_fields(self, question: Question, path: str, *, allow_fields: bool) -> None:
+        """选项附带属性（fields）：只有单选、非上传选项能带，且不能再嵌套。"""
+        for option_index, option in enumerate(question.options):
+            if not option.fields:
+                continue
+            option_path = f"{path}.options[{option_index}].fields"
+            if not allow_fields:
+                _fail(option_path, "属性不支持再嵌套属性")
+            if question.multi_select:
+                _fail(option_path, "多选题的选项不能带 fields")
+            if option.opens_upload:
+                _fail(option_path, "上传选项不能带 fields")
+            if len(option.fields) > MAX_OPTION_FIELDS:
                 _fail(
-                    f"{path}.allow_upload",
-                    "这题已有 opens_upload 选项，不要再设 allow_upload（入口二选一）",
+                    option_path,
+                    f"最多 {MAX_OPTION_FIELDS} 个属性，收到 {len(option.fields)}",
                 )
+            field_ids: set[str] = set()
+            for field_index, field in enumerate(option.fields):
+                field_path = f"{option_path}[{field_index}]"
+                field_id = field.id or f"{FIELD_ID_PREFIX}{field_index + 1}"
+                if not field.title.strip():
+                    _fail(f"{field_path}.title", "不能为空")
+                if field_id in field_ids:
+                    _fail(f"{field_path}.id", f"重复的 id {field_id!r}")
+                field_ids.add(field_id)
+                self._validate_question(field, field_path, allow_fields=False)
 
     def _check_enum_default(self, path: str, question: Question) -> None:
         """`default` must name a real option, by value/label or 1-based index."""
@@ -397,11 +441,16 @@ def normalize_options(raw: Sequence[Any]) -> list[Option]:
             if not isinstance(label, str):
                 _fail(f"options[{index}]", "缺少 label")
             value = item.get("value")
+            fields = [
+                _question_from_raw(field, f"options[{index}].fields[{field_index}]")
+                for field_index, field in enumerate(item.get("fields") or [])
+            ]
             options.append(
                 Option(
                     label=label,
                     value=None if value is None else str(value),
                     opens_upload=bool(item.get("opens_upload")),
+                    fields=fields,
                 )
             )
         elif isinstance(item, (tuple, list)) and len(item) == 2:
@@ -412,28 +461,34 @@ def normalize_options(raw: Sequence[Any]) -> list[Option]:
     return options
 
 
+def _question_from_raw(raw: Any, path: str) -> Question:
+    """Build one `Question` from a spec dict (also used for option fields)."""
+    if isinstance(raw, Question):
+        return raw
+    if not isinstance(raw, Mapping):
+        _fail(path, "应为对象")
+    kind = raw.get("kind") or "enum"
+    return Question(
+        id=raw.get("id"),
+        title=str(raw.get("title") or ""),
+        kind=str(kind),
+        options=normalize_options(raw.get("options") or []),
+        multi_select=bool(raw.get("multi_select")),
+        allow_other=raw.get("allow_other"),
+        default=raw.get("default"),
+        detail=raw.get("detail"),
+        unit=raw.get("unit"),
+        placeholder=raw.get("placeholder"),
+        allow_upload=bool(raw.get("allow_upload")),
+    )
+
+
 def from_dict(spec: Mapping[str, Any]) -> Ask:
     """Rebuild an `Ask` from a spec file so it can be re-validated."""
-    questions: list[Question] = []
-    for index, raw in enumerate(spec.get("questions") or []):
-        if not isinstance(raw, Mapping):
-            _fail(f"questions[{index}]", "应为对象")
-        kind = raw.get("kind") or "enum"
-        questions.append(
-            Question(
-                id=raw.get("id"),
-                title=str(raw.get("title") or ""),
-                kind=str(kind),
-                options=normalize_options(raw.get("options") or []),
-                multi_select=bool(raw.get("multi_select")),
-                allow_other=raw.get("allow_other"),
-                default=raw.get("default"),
-                detail=raw.get("detail"),
-                unit=raw.get("unit"),
-                placeholder=raw.get("placeholder"),
-                allow_upload=bool(raw.get("allow_upload")),
-            )
-        )
+    questions: list[Question] = [
+        _question_from_raw(raw, f"questions[{index}]")
+        for index, raw in enumerate(spec.get("questions") or [])
+    ]
     return Ask(
         title=spec.get("title"),
         intro=spec.get("intro"),

@@ -38,6 +38,15 @@ question is an array of one.
   opens a file picker, so the option *is* the upload action. Use it
   for「上传材料」— do not also set `allow_upload` on that question,
   one entry is enough.
+- `fields` (option, 1–6): extra controls shown after picking this
+  option — same shape as a question (`id`, `title`, `kind`,
+  `options`, `unit`, `placeholder`, `default`). Use it when an option
+  needs follow-up parameters, e.g. option「导出全部」→ `limit`
+  (`number`, `default: 100`) and `compress` (`boolean`,
+  `default: false` → 否). Defaults are prefilled and editable; the
+  card asks for a 提交 click instead of auto-submitting. Not allowed
+  on `opens_upload` options or `multi_select` questions; one level
+  only (a field's options cannot carry `fields`).
 - `allow_upload` (question, default `false`) puts a paperclip on
   the question for cases with no upload option (「已重开」/「已知晓」).
   It is hidden when some option already sets `opens_upload`.

@@ -1484,3 +1484,154 @@ describe('ask_user attachments', () => {
     expect(host.querySelector('button[title="添加文件"]')).toBeNull()
   })
 })
+
+describe('ask_user option fields', () => {
+  const FIELD_QUESTIONS = {
+    questions: [
+      {
+        id: 'Q1',
+        title: '差旅补贴与用车',
+        kind: 'enum',
+        options: [
+          {
+            label: '申请补贴',
+            value: 'apply_subsidy',
+            fields: [
+              { id: 'days', title: '申请天数', kind: 'number', unit: '天', default: 5 },
+              { id: 'dispatch', title: '是否派车', kind: 'boolean', default: false }
+            ]
+          },
+          { label: '不申请', value: 'none' }
+        ]
+      }
+    ]
+  }
+
+  function fieldCall(overrides: Partial<ToolCall> = {}): ToolCall {
+    return toolCall({ arguments: JSON.stringify(FIELD_QUESTIONS), result: undefined, ...overrides })
+  }
+
+  it('opens the attached fields with defaults instead of auto-submitting', async () => {
+    const host = mount(fieldCall())
+    await flush()
+    expect(host.textContent).not.toContain('申请天数')
+
+    buttonByText(host, '申请补贴').click()
+    await flush()
+
+    expect(hoisted.submit).not.toHaveBeenCalled()
+    expect(host.textContent).toContain('申请天数')
+    expect(host.textContent).toContain('是否派车')
+    const days = host.querySelector('input[type="number"]') as HTMLInputElement
+    expect(days.value).toBe('5')
+    expect(host.textContent).toContain('天')
+
+    days.value = '3'
+    days.dispatchEvent(new Event('input'))
+    await flush()
+    buttonByText(host, '否').click()
+    await flush()
+    buttonByText(host, '是').click()
+    await flush()
+
+    buttonByText(host, '提交').click()
+    await flush()
+    expect(hoisted.submit).toHaveBeenCalledTimes(1)
+    expect(hoisted.submit.mock.calls[0]?.[2]).toEqual([
+      'Q1=apply_subsidy',
+      'Q1.days=3',
+      'Q1.dispatch=是'
+    ])
+  })
+
+  it('drops the fields and re-prefills them when the option changes', async () => {
+    const host = mount(fieldCall())
+    await flush()
+    buttonByText(host, '申请补贴').click()
+    await flush()
+    const days = host.querySelector('input[type="number"]') as HTMLInputElement
+    days.value = '2'
+    days.dispatchEvent(new Event('input'))
+    await flush()
+
+    buttonByText(host, '不申请').click()
+    await flush()
+    expect(host.textContent).not.toContain('申请天数')
+
+    buttonByText(host, '申请补贴').click()
+    await flush()
+    const again = host.querySelector('input[type="number"]') as HTMLInputElement
+    expect(again.value).toBe('5')
+  })
+
+  it('sits the fields directly under the picked option in the stacked layout', async () => {
+    const stub = stubResizeObserver()
+    try {
+      const host = mount(
+        toolCall({
+          arguments: JSON.stringify({
+            questions: [
+              {
+                id: 'Q1',
+                title: '导出方式选哪种？',
+                kind: 'enum',
+                allow_other: false,
+                options: [
+                  {
+                    label: '导出全部内容到本地文件并打包',
+                    value: 'all',
+                    fields: [
+                      { id: 'limit', title: '导出条数', kind: 'number', unit: '条', default: 100 }
+                    ]
+                  },
+                  { label: '只预览不导出任何内容', value: 'preview' }
+                ]
+              }
+            ]
+          }),
+          result: undefined
+        })
+      )
+      await flush()
+      stub.emit(440)
+      await flush()
+      expect(isCompact(host)).toBe(false)
+
+      buttonByText(host, '导出全部内容到本地文件并打包').click()
+      await flush()
+      const html = host.innerHTML
+      const picked = html.indexOf('导出全部内容到本地文件并打包')
+      const field = html.indexOf('导出条数')
+      const other = html.indexOf('只预览不导出任何内容')
+      expect(field).toBeGreaterThan(picked)
+      expect(field).toBeLessThan(other)
+    } finally {
+      stub.restore()
+    }
+  })
+
+  it('echoes the answered fields on a completed card', async () => {
+    const host = mount(
+      fieldCall({
+        result: JSON.stringify({
+          answers: {
+            Q1: {
+              label: '申请补贴',
+              value: 'apply_subsidy',
+              fields: {
+                days: { label: '3 天', value: '3', unit: '天' },
+                dispatch: { label: '否', value: '否' }
+              }
+            }
+          },
+          unanswered: []
+        })
+      })
+    )
+    await flush()
+    expect(host.textContent).toContain('申请补贴')
+    expect(host.textContent).toContain('申请天数：3 天')
+    expect(host.textContent).toContain('是否派车：否')
+    expect(host.querySelector('input[type="number"]')).toBeNull()
+  })
+})

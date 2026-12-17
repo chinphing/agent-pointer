@@ -48,6 +48,7 @@ ask.py fence spec.json             # 打印围栏块
 | `multi_select` | 仅 enum，默认 false |
 | `allow_other` | 仅 enum，默认 true，允许用户自己填 |
 | `options[].opens_upload` | 选中就打开文件选择器——选项本身就是上传动作（「上传材料」） |
+| `options[].fields` | 选项附带属性：选中后在该选项下方展开的一组控件（见下节「选项附带属性」） |
 | `allow_upload` | 题目级附件开关；已有 `opens_upload` 选项时不再画回形针 |
 | `default` | 预选值，见下节「预填」 |
 | `detail` | 长说明，默认折叠在「详情」后。`intro` 装不下的内容放这里 |
@@ -72,6 +73,30 @@ ask.py fence spec.json             # 打印围栏块
 ```
 
 模型拿到的是该题答案里的 `files`，见下面「答案」一节。
+
+## 选项附带属性 `fields`
+
+选项本身还能带一组附加控件：选中它后，属性紧贴在该选项下方展开（缩进在选项文字下），
+等用户填完再提交。适合「导出全部」→ 还要问导出条数、是否压缩这类情形：
+
+```python
+.enum("Q1", "导出方式", options=[
+    {
+        "label": "导出全部", "value": "all",
+        "fields": [
+            {"title": "导出条数", "kind": "number", "unit": "条", "default": 100},
+            {"title": "是否压缩打包", "kind": "boolean", "default": False},
+        ],
+    },
+    {"label": "只预览不导出", "value": "preview"},
+])
+```
+
+- `fields` 的每一项和 `questions[]` 同构（`title` / `kind` / `options` / `default` / `unit` / `placeholder` / `detail`），`id` 缺省 `F1`、`F2`…
+- 只能挂在**单选** `enum` 的选项上；`multi_select` 的选项、`opens_upload` 的选项都不能带
+- 一题选项最多 6 个属性，属性里不能再嵌套 `fields`，也没有附件入口（`allow_upload` 会被忽略）
+- 选了带属性的选项不会立刻提交：填完属性（或直接用默认值）点提交，回传 `Q1.<属性id>=<值>`
+- 属性漏传时按它的 `default` 补齐；没 `default` 的就不出现在答案里
 
 ## 预填 `default`
 
@@ -140,6 +165,16 @@ Ask(title="补两个字段").text(
 多选在同一个对象里给数组：`{ "label": ["发票", "行程单"], "value": ["inv", "trip"] }`。
 部分作答是正常的：跳过的问题不要编值，`unanswered` 里列着。
 
+选了带属性的选项时，属性挂在所选答案的 `fields` 里（键是属性 id，值同答案结构；
+number 带 `unit` 时 `label` 拼成「值 单位」并附 `unit`）：
+
+```json
+{ "answers": { "Q1": { "label": "导出全部", "value": "all",
+                       "fields": { "F1": { "label": "100 条", "value": "100", "unit": "条" },
+                                   "F2": { "label": "否", "value": "否" } } } },
+  "unanswered": [] }
+```
+
 用户传了附件时，文件就挂在那道题的答案里，不再单独一个 `files` 键。只有附件、没选选项
 的题只剩 `files`，也不算 `unanswered`：
 
@@ -167,6 +202,7 @@ Ask(title="补两个字段").text(
 - 非 enum 不能带 `options` / `multi_select`
 - `default` 必须是选项值/标签，或 1–选项数 的序号；单选只收 1 个
 - 附件入口二选一：有了 `opens_upload` 选项就不要再设 `allow_upload`
+- 选项的 `fields` 只限单选 enum 的非上传选项：1–6 个，不能再嵌套；属性 id 在选项内唯一（缺省 `F1`、`F2`…），`title` 不能为空
 - `timeout_secs` 不能为负
 
 ## 示例

@@ -313,5 +313,107 @@ class UploadTest(unittest.TestCase):
         self.assertTrue(data["questions"][0]["allow_upload"])
 
 
+class OptionFieldsTest(unittest.TestCase):
+    def _card(self, **option_extra: object) -> Ask:
+        return Ask().enum(
+            "Q1",
+            "导出方式",
+            options=[
+                {
+                    "label": "导出全部",
+                    "value": "all",
+                    "fields": [
+                        {"title": "导出条数", "kind": "number", "unit": "条", "default": 100},
+                        {"title": "是否压缩打包", "kind": "boolean", "default": False},
+                    ],
+                    **option_extra,
+                },
+                {"label": "只预览", "value": "preview"},
+            ],
+        )
+
+    def test_fields_serialize_under_their_option(self) -> None:
+        data = self._card().args()
+        option = data["questions"][0]["options"][0]
+        self.assertEqual([f["id"] for f in option["fields"]], ["F1", "F2"])
+        self.assertEqual(option["fields"][0]["title"], "导出条数")
+        self.assertEqual(option["fields"][0]["unit"], "条")
+        self.assertEqual(option["fields"][0]["default"], 100)
+        self.assertEqual(option["fields"][1]["kind"], "boolean")
+        self.assertIs(option["fields"][1]["default"], False)
+        self.assertNotIn("fields", data["questions"][0]["options"][1])
+        rebuilt = from_dict(data).args()
+        self.assertEqual(rebuilt, data)
+
+    def test_multi_select_options_cannot_carry_fields(self) -> None:
+        with self.assertRaises(AskError) as ctx:
+            Ask().enum(
+                "Q1",
+                "章节",
+                options=[{"label": "概览", "fields": [{"title": "页数", "kind": "number"}]}],
+                multi=True,
+            ).args()
+        self.assertIn("多选题", str(ctx.exception))
+
+    def test_upload_option_cannot_carry_fields(self) -> None:
+        with self.assertRaises(AskError) as ctx:
+            self._card(opens_upload=True).args()
+        self.assertIn("上传选项", str(ctx.exception))
+
+    def test_nested_fields_are_rejected(self) -> None:
+        with self.assertRaises(AskError) as ctx:
+            Ask().enum(
+                "Q1",
+                "导出方式",
+                options=[
+                    {
+                        "label": "导出全部",
+                        "fields": [
+                            {
+                                "title": "格式",
+                                "kind": "enum",
+                                "options": [
+                                    {"label": "CSV", "fields": [{"title": "分隔符", "kind": "string"}]}
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            ).args()
+        self.assertIn("嵌套", str(ctx.exception))
+
+    def test_duplicate_field_ids_are_rejected(self) -> None:
+        with self.assertRaises(AskError) as ctx:
+            Ask().enum(
+                "Q1",
+                "导出方式",
+                options=[
+                    {
+                        "label": "导出全部",
+                        "fields": [
+                            {"id": "F1", "title": "条数", "kind": "number"},
+                            {"id": "F1", "title": "格式", "kind": "string"},
+                        ],
+                    }
+                ],
+            ).args()
+        self.assertIn("重复", str(ctx.exception))
+
+    def test_more_than_six_fields_are_rejected(self) -> None:
+        with self.assertRaises(AskError):
+            Ask().enum(
+                "Q1",
+                "导出方式",
+                options=[
+                    {
+                        "label": "导出全部",
+                        "fields": [
+                            {"title": f"属性{index}", "kind": "string"} for index in range(7)
+                        ],
+                    }
+                ],
+            ).args()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

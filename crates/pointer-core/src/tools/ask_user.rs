@@ -21,6 +21,11 @@ pub struct AskUserOption {
     /// paperclip next to it would be two entries for one thing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub opens_upload: bool,
+    /// Extra controls shown after picking this option ("附带属性"): number /
+    /// boolean / enum / string / date. Same shape as a question, one level only
+    /// (a field's options cannot carry fields of their own).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<AskUserQuestion>,
 }
 
 impl AskUserOption {
@@ -63,6 +68,9 @@ const MAX_QUESTIONS: usize = 50;
 /// 所以「一个选项 + 输入框」是完整的一题，不该为了凑够两个按钮补一句「稍后处理」。
 const MIN_OPTIONS: usize = 1;
 const MAX_OPTIONS: usize = 6;
+
+/// 选项附带属性（fields）的数量上限。
+const MAX_OPTION_FIELDS: usize = 6;
 
 /// One question inside a multi-question ask.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -134,6 +142,35 @@ impl AskUserQuestion {
                     .iter()
                     .find(|option| option.label.eq_ignore_ascii_case(needle))
             })
+    }
+
+    /// `(label, value)` for one submitted answer to this control. Enum resolves
+    /// option labels, boolean folds the usual 是/否 spellings, free text comes
+    /// back as-is. Used by option `fields` (附带属性).
+    pub fn answer_pair(&self, submitted: &str) -> (String, String) {
+        let text = submitted.trim();
+        match self.kind {
+            AskUserKind::Enum => match self.option_for(text) {
+                Some(option) => (option.label.clone(), option.answer_value().to_string()),
+                None => (text.to_string(), text.to_string()),
+            },
+            AskUserKind::Boolean => {
+                let label = bool_label_from_text(text).unwrap_or(text);
+                (label.to_string(), label.to_string())
+            }
+            _ => (text.to_string(), text.to_string()),
+        }
+    }
+
+    /// Default answer text for an omitted field, taken from its resolved
+    /// `default` (parse_args already canonicalized it).
+    pub fn default_answer(&self) -> Option<String> {
+        match self.default.as_ref()? {
+            Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+            Value::Number(number) => Some(number.to_string()),
+            Value::Bool(flag) => Some(bool_label(*flag).to_string()),
+            _ => None,
+        }
     }
 }
 
@@ -455,41 +492,101 @@ pub fn parse_args(value: Value) -> Result<AskUserArgs> {
             return Err(anyhow!("ask_user.questions 的 id 不能重复: {}", question.id));
         }
         seen.push(question.id.clone());
-        question.detail = normalize_text(question.detail.take());
-        question.unit = normalize_text(question.unit.take());
-        question.placeholder = normalize_text(question.placeholder.take());
-
-        if question.kind == AskUserKind::Enum {
-            normalize_options(&mut question.options)?;
-            if !(MIN_OPTIONS..=MAX_OPTIONS).contains(&question.options.len()) {
-                return Err(anyhow!(
-                    "ask_user.questions[{index}].options 必须包含 {MIN_OPTIONS} 到 {MAX_OPTIONS} 个选项"
-                ));
-            }
-            // Duplicate machine values make the answer map ambiguous.
-            let mut values: Vec<&str> = Vec::new();
-            for option in &question.options {
-                let value = option.answer_value();
-                if values.contains(&value) {
-                    return Err(anyhow!(
-                        "ask_user.questions[{index}] 的选项值重复: {value}"
-                    ));
-                }
-                values.push(value);
-            }
-        } else {
-            // Non-enum kinds take no options; drop anything the model added.
-            question.options.clear();
-            question.multi_select = false;
-            question.allow_other = false;
-        }
-
-        // Resolve last: an index only means something once the option list has
-        // been trimmed, validated and de-duplicated.
-        let resolved = resolve_default(question);
-        question.default = resolved;
+        normalize_question_body(question, &format!("questions[{index}]"), true)?;
     }
     Ok(args)
+}
+
+/// Normalize and validate one question body (title/id already handled by the
+/// caller). `allow_fields` is true only at the top level: an option's `fields`
+/// reuse the question shape but must not nest another level of fields.
+fn normalize_question_body(
+    question: &mut AskUserQuestion,
+    path: &str,
+    allow_fields: bool,
+) -> Result<()> {
+    question.detail = normalize_text(question.detail.take());
+    question.unit = normalize_text(question.unit.take());
+    question.placeholder = normalize_text(question.placeholder.take());
+
+    if question.kind == AskUserKind::Enum {
+        normalize_options(&mut question.options)?;
+        if !(MIN_OPTIONS..=MAX_OPTIONS).contains(&question.options.len()) {
+            return Err(anyhow!(
+                "ask_user.{path}.options 必须包含 {MIN_OPTIONS} 到 {MAX_OPTIONS} 个选项"
+            ));
+        }
+        // Duplicate machine values make the answer map ambiguous.
+        let mut values: Vec<String> = Vec::new();
+        for option in &question.options {
+            let value = option.answer_value().to_string();
+            if values.contains(&value) {
+                return Err(anyhow!("ask_user.{path} 的选项值重复: {value}"));
+            }
+            values.push(value);
+        }
+        for (option_index, option) in question.options.iter_mut().enumerate() {
+            if option.fields.is_empty() {
+                continue;
+            }
+            if !allow_fields {
+                return Err(anyhow!(
+                    "ask_user.{path}.options[{option_index}].fields 不支持再嵌套属性"
+                ));
+            }
+            if question.multi_select {
+                return Err(anyhow!(
+                    "ask_user.{path} 是多选题，选项不能带 fields"
+                ));
+            }
+            if option.opens_upload {
+                return Err(anyhow!(
+                    "ask_user.{path}.options[{option_index}] 是上传选项，不能带 fields"
+                ));
+            }
+            if option.fields.len() > MAX_OPTION_FIELDS {
+                return Err(anyhow!(
+                    "ask_user.{path}.options[{option_index}].fields 最多 {MAX_OPTION_FIELDS} 个属性"
+                ));
+            }
+            let mut field_ids: Vec<String> = Vec::new();
+            for (field_index, field) in option.fields.iter_mut().enumerate() {
+                let field_path = format!("{path}.options[{option_index}].fields[{field_index}]");
+                field.title = field.title.trim().to_string();
+                if field.title.is_empty() {
+                    return Err(anyhow!("ask_user.{field_path}.title 不能为空"));
+                }
+                field.id = field.id.trim().to_string();
+                if field.id.is_empty() {
+                    field.id = format!("F{}", field_index + 1);
+                }
+                if field_ids.contains(&field.id) {
+                    return Err(anyhow!(
+                        "ask_user.{path}.options[{option_index}].fields 的 id 不能重复: {}",
+                        field.id
+                    ));
+                }
+                field_ids.push(field.id.clone());
+                // Attributes are inputs only: no upload, no nested fields.
+                field.allow_upload = false;
+                normalize_question_body(field, &field_path, false)?;
+                for nested in field.options.iter_mut() {
+                    nested.opens_upload = false;
+                }
+            }
+        }
+    } else {
+        // Non-enum kinds take no options; drop anything the model added.
+        question.options.clear();
+        question.multi_select = false;
+        question.allow_other = false;
+    }
+
+    // Resolve last: an index only means something once the option list has
+    // been trimmed, validated and de-duplicated.
+    let resolved = resolve_default(question);
+    question.default = resolved;
+    Ok(())
 }
 
 fn normalize_text(value: Option<String>) -> Option<String> {
@@ -610,7 +707,71 @@ pub fn register_all(reg: &ToolRegistry) {
             "ask_user is executed by the chat runtime, not synchronous invoke"
         ))
     });
+    let question_schema = json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string", "description": "Stable answer key, e.g. Q1." },
+            "title": { "type": "string", "description": "One line: keep it within ~20 Chinese characters (≈35 Latin), anything longer is truncated on the card." },
+            "kind": {
+                "type": "string",
+                "enum": ["enum", "string", "number", "boolean", "date"],
+                "default": "enum"
+            },
+            "options": {
+                "type": "array",
+                "description": "For kind=enum only. One option is enough when the free-text box or an upload option is the other path.",
+                "minItems": MIN_OPTIONS,
+                "maxItems": MAX_OPTIONS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "label": { "type": "string", "description": "Text shown to the user." },
+                        "value": { "type": "string", "description": "Machine value returned in the answer; defaults to label." },
+                        "opens_upload": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Picking this option opens the file picker: the option IS the upload action. Use it for「上传材料」so the card needs no separate paperclip."
+                        },
+                        "fields": {
+                            "type": "array",
+                            "description": "Extra controls shown after picking this option (附带属性): e.g. limit (number, default 100) and compress (boolean, default false). Each field reuses the question shape (id / title / kind / options / unit / placeholder / default). Not allowed on opens_upload options or multi_select questions.",
+                            "minItems": 1,
+                            "maxItems": MAX_OPTION_FIELDS,
+                            "items": { "$ref": "#/$defs/question" }
+                        }
+                    },
+                    "required": ["label"],
+                    "additionalProperties": false
+                }
+            },
+            "multi_select": { "type": "boolean", "default": false },
+            "allow_other": { "type": "boolean", "default": true, "description": "Enum only: let the user type an answer not in the list." },
+            "default": {
+                "description": "Prefilled value, never auto-submitted. enum: an option's value, its label, or a 1-based index (2 = the second option); multi_select: an array of those; number: a number; boolean: true/false; date: YYYY-MM-DD. Unresolvable values are ignored.",
+                "oneOf": [
+                    { "type": "string" },
+                    { "type": "number" },
+                    { "type": "boolean" },
+                    { "type": "array", "maxItems": 6, "items": { "type": ["string", "number"] } }
+                ]
+            },
+            "unit": { "type": "string", "description": "Suffix for kind=number." },
+            "placeholder": {
+                "type": "string",
+                "description": "Grey hint inside the free-form box: kind=string / number, and the enum \"other\" input. Ignored for boolean and date (native date inputs drop placeholders). Blank = unset; a `default` wins because the box already shows a value."
+            },
+            "detail": { "type": "string", "description": "Long-form Markdown behind a details toggle: one question's explanation running longer than ~200 characters, or a list of more than 5 items. Shorter goes to intro; one sentence goes to title." },
+            "allow_upload": {
+                "type": "boolean",
+                "default": false,
+                "description": "Let the user attach files to this question. Shown as a paperclip only when no option sets opens_upload."
+            }
+        },
+        "required": ["title"],
+        "additionalProperties": false
+    });
     let schema = json!({
+        "$defs": { "question": question_schema },
         "type": "object",
         "properties": {
             "title": { "type": "string", "description": "Card heading, one short line." },
@@ -630,62 +791,7 @@ pub fn register_all(reg: &ToolRegistry) {
                 "description": "The questions to ask. A single question is an array of one.",
                 "minItems": 1,
                 "maxItems": 8,
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "id": { "type": "string", "description": "Stable answer key, e.g. M1." },
-                        "title": { "type": "string", "description": "One line: keep it within ~20 Chinese characters (≈35 Latin), anything longer is truncated on the card." },
-                        "kind": {
-                            "type": "string",
-                            "enum": ["enum", "string", "number", "boolean", "date"],
-                            "default": "enum"
-                        },
-                        "options": {
-                            "type": "array",
-                            "description": "For kind=enum only. One option is enough when the free-text box or an upload option is the other path.",
-                            "minItems": MIN_OPTIONS,
-                            "maxItems": MAX_OPTIONS,
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "label": { "type": "string", "description": "Text shown to the user." },
-                                    "value": { "type": "string", "description": "Machine value returned in the answer; defaults to label." },
-                                    "opens_upload": {
-                                        "type": "boolean",
-                                        "default": false,
-                                        "description": "Picking this option opens the file picker: the option IS the upload action. Use it for「上传材料」so the card needs no separate paperclip."
-                                    }
-                                },
-                                "required": ["label"],
-                                "additionalProperties": false
-                            }
-                        },
-                        "multi_select": { "type": "boolean", "default": false },
-                        "allow_other": { "type": "boolean", "default": true, "description": "Enum only: let the user type an answer not in the list." },
-                        "default": {
-                            "description": "Prefilled value, never auto-submitted. enum: an option's value, its label, or a 1-based index (2 = the second option); multi_select: an array of those; number: a number; boolean: true/false; date: YYYY-MM-DD. Unresolvable values are ignored.",
-                            "oneOf": [
-                                { "type": "string" },
-                                { "type": "number" },
-                                { "type": "boolean" },
-                                { "type": "array", "maxItems": 6, "items": { "type": ["string", "number"] } }
-                            ]
-                        },
-                        "unit": { "type": "string", "description": "Suffix for kind=number." },
-                        "placeholder": {
-                            "type": "string",
-                            "description": "Grey hint inside the free-form box: kind=string / number, and the enum \"other\" input. Ignored for boolean and date (native date inputs drop placeholders). Blank = unset; a `default` wins because the box already shows a value."
-                        },
-                        "detail": { "type": "string", "description": "Long-form Markdown behind a details toggle: one question's explanation running longer than ~200 characters, or a list of more than 5 items. Shorter goes to intro; one sentence goes to title." },
-                        "allow_upload": {
-                            "type": "boolean",
-                            "default": false,
-                            "description": "Let the user attach files to this question. Shown as a paperclip only when no option sets opens_upload."
-                        }
-                    },
-                    "required": ["title"],
-                    "additionalProperties": false
-                }
+                "items": { "$ref": "#/$defs/question" }
             }
         },
         "required": [],
@@ -1180,5 +1286,100 @@ mod tests {
         }))
         .unwrap();
         assert!(!plain.questions[0].accepts_files(), "没声明就收不了文件");
+    }
+
+    #[test]
+    fn option_fields_parse_with_resolved_defaults() {
+        let args = parse_args(json!({
+            "questions": [{
+                "id": "Q1", "title": "差旅补贴与用车", "kind": "enum",
+                "options": [
+                    {
+                        "label": "申请补贴", "value": "apply_subsidy",
+                        "fields": [
+                            { "id": "days", "title": "申请天数", "kind": "number", "unit": "天", "default": 5 },
+                            { "id": "dispatch", "title": "是否派车", "kind": "boolean", "default": false },
+                            { "title": "备注", "kind": "string" }
+                        ]
+                    },
+                    { "label": "不申请", "value": "none" }
+                ]
+            }]
+        }))
+        .unwrap();
+        let fields = &args.questions[0].options[0].fields;
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].id, "days");
+        assert_eq!(fields[0].unit.as_deref(), Some("天"));
+        assert_eq!(fields[0].default, Some(json!(5)));
+        assert_eq!(fields[1].default, Some(json!("否")), "boolean default maps to 是/否");
+        assert_eq!(fields[2].id, "F3", "missing field id gets a positional default");
+        assert!(args.questions[0].options[1].fields.is_empty());
+    }
+
+    #[test]
+    fn rejects_fields_on_upload_option() {
+        let err = parse_args(json!({
+            "questions": [{
+                "id": "Q1", "title": "t", "kind": "enum",
+                "options": [{
+                    "label": "上传材料", "value": "upload", "opens_upload": true,
+                    "fields": [{ "id": "n", "title": "份数", "kind": "number" }]
+                }]
+            }]
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("上传选项"), "{err}");
+    }
+
+    #[test]
+    fn rejects_fields_on_multi_select() {
+        let err = parse_args(json!({
+            "questions": [{
+                "id": "Q1", "title": "t", "kind": "enum", "multi_select": true,
+                "options": [{
+                    "label": "A",
+                    "fields": [{ "id": "n", "title": "天数", "kind": "number" }]
+                }]
+            }]
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("多选题"), "{err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_or_nested_fields() {
+        let duplicate = parse_args(json!({
+            "questions": [{
+                "id": "Q1", "title": "t", "kind": "enum",
+                "options": [{
+                    "label": "A",
+                    "fields": [
+                        { "id": "days", "title": "天数", "kind": "number" },
+                        { "id": "days", "title": "又一天数", "kind": "number" }
+                    ]
+                }]
+            }]
+        }))
+        .unwrap_err();
+        assert!(duplicate.to_string().contains("id 不能重复"), "{duplicate}");
+
+        let nested = parse_args(json!({
+            "questions": [{
+                "id": "Q1", "title": "t", "kind": "enum",
+                "options": [{
+                    "label": "A",
+                    "fields": [{
+                        "id": "inner", "title": "子选项", "kind": "enum",
+                        "options": [{
+                            "label": "X",
+                            "fields": [{ "id": "deep", "title": "太深", "kind": "string" }]
+                        }]
+                    }]
+                }]
+            }]
+        }))
+        .unwrap_err();
+        assert!(nested.to_string().contains("不支持再嵌套属性"), "{nested}");
     }
 }

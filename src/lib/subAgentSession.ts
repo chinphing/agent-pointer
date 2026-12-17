@@ -178,8 +178,11 @@ export function toggleSubTraceExpanded(trace: AgentTrace): void {
   traceUiRevision.value += 1
 }
 
-export function subTracesForMessage(msg: ChatMessage): AgentTrace[] {
-  return (msg.agentTrace ?? []).filter(t => (t.depth ?? 0) > 0)
+export function subTracesForMessage(
+  msg: ChatMessage,
+  agentTrace: AgentTrace[] | undefined = msg.agentTrace
+): AgentTrace[] {
+  return (agentTrace ?? []).filter(t => (t.depth ?? 0) > 0)
 }
 
 /** Sub-agent frames nested under a specific parent `run_subagent` tool row. */

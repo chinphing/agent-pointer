@@ -33,7 +33,6 @@ export interface AgentMessageBodyModel {
   content?: string
   rawContent?: string
   contentStreaming?: boolean
-  toolCalls?: ToolCall[]
   status: MessageStatus
   createdAt: number
   errorMessage?: string
@@ -41,6 +40,8 @@ export interface AgentMessageBodyModel {
 
 const props = defineProps<{
   body: AgentMessageBodyModel
+  /** 工具列表独立传递，不随流式 body 对象重算 */
+  toolCalls: ToolCall[]
   leadMessage?: ChatMessage
   messageUi: ResolvedAgentUi
   hideResponse?: boolean
@@ -196,7 +197,7 @@ useMarkdownAsk(bodyRef, () => html.value)
 const tools = computed(() => {
   if (!props.messageUi.showToolCalls) return []
   const visible = visibleToolCalls(
-    props.body.toolCalls,
+    props.toolCalls,
     props.messageUi.hideToolNames,
     props.messageUi.showSidecarToolCalls === true,
     props.messageUi.showNonSidecarToolCalls !== false
@@ -215,7 +216,7 @@ const footerMessage = computed((): ChatMessage | undefined => {
     id: `body-${props.body.createdAt}`,
     role: 'assistant',
     content: props.body.content ?? '',
-    toolCalls: props.body.toolCalls,
+    toolCalls: props.toolCalls,
     createdAt: props.body.createdAt,
     status: props.body.status,
     reasoning: props.body.reasoning,

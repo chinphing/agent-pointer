@@ -1451,11 +1451,20 @@ function visibleToolsForGroups(groups: ToolRunGroup[]): ToolCall[] {
   return groups.flatMap(group => visibleToolsForMessage(group.message, group.toolCalls))
 }
 
-/** Merge tools + agentTrace onto the tool-run host so SubAgentFrame nests under hosts. */
-function buildToolRunAssistantMessage(groups: ToolRunGroup[]): ChatMessage | null {
-  const host = toolRunHostMessage(groups)
-  if (!host) return null
-  const tools = visibleToolsForGroups(groups)
+type ToolRunAssistantProps = {
+  /** Live host message from the store — keeps thoughts/content/status reactive. */
+  message: ChatMessage
+  /** Tools merged across the coalesced rounds. */
+  toolCalls: ToolCall[]
+  /** Sub-agent traces merged across the coalesced rounds. */
+  agentTrace?: ChatMessage['agentTrace']
+}
+
+/** Merge tools + agentTrace for the tool-run host without copying the host message. */
+function buildToolRunAssistantProps(groups: ToolRunGroup[]): ToolRunAssistantProps | null {
+  const message = toolRunHostMessage(groups)
+  if (!message) return null
+  const toolCalls = visibleToolsForGroups(groups)
   const tracesById = new Map<string, NonNullable<ChatMessage['agentTrace']>[number]>()
   for (const group of groups) {
     for (const trace of group.message.agentTrace ?? []) {
@@ -1463,29 +1472,24 @@ function buildToolRunAssistantMessage(groups: ToolRunGroup[]): ChatMessage | nul
       tracesById.set(trace.id, trace)
     }
   }
-  const agentTrace = tracesById.size > 0 ? rootTracesOf([...tracesById.values()]) : host.agentTrace
-  if (tools === host.toolCalls && agentTrace === host.agentTrace) return host
-  return {
-    ...host,
-    toolCalls: tools,
-    ...(agentTrace ? { agentTrace } : {})
-  }
+  const agentTrace = tracesById.size > 0 ? rootTracesOf([...tracesById.values()]) : message.agentTrace
+  return { message, toolCalls, agentTrace }
 }
 
 /**
- * Template-facing wrapper around {@link buildToolRunAssistantMessage}.
+ * Template-facing wrapper around {@link buildToolRunAssistantProps}.
  *
  * The template calls this once per tool-run block per render, so the perf HUD
  * counts the calls and their cost (fresh object per render is a jank suspect).
  * While the HUD is off this is one boolean check plus a direct call — no closure.
  */
-function toolRunAssistantMessage(groups: ToolRunGroup[]): ChatMessage | null {
-  if (!renderPerfEnabled()) return buildToolRunAssistantMessage(groups)
+function toolRunAssistantMessage(groups: ToolRunGroup[]): ToolRunAssistantProps | null {
+  if (!renderPerfEnabled()) return buildToolRunAssistantProps(groups)
   const startedAt = performance.now()
-  const message = buildToolRunAssistantMessage(groups)
+  const view = buildToolRunAssistantProps(groups)
   record('ms:toolRunAssistantMessage', performance.now() - startedAt)
   bump('call:toolRunAssistantMessage')
-  return message
+  return view
 }
 
 function toolRunBlockKey(block: ReturnType<typeof coalesceToolRunItems>[number]): string {
@@ -2158,9 +2162,9 @@ const turnSpawnPlans = computed(() => {
       if (entry.type === 'tool_run') {
         for (const block of coalesceToolRunItems(entry.items)) {
           if (block.kind === 'glue') continue
-          const display = toolRunAssistantMessage(block.groups)
-          if (!display) continue
-          addDrawn(display.id, visibleToolsForGroups(block.groups))
+          const host = toolRunHostMessage(block.groups)
+          if (!host) continue
+          addDrawn(host.id, visibleToolsForGroups(block.groups))
         }
       }
     }
@@ -2854,12 +2858,14 @@ function entrySpacing(
                     :data-message-id="group.message.id"
                   />
                   <template
-                    v-for="display in [toolRunAssistantMessage(block.groups)]"
-                    :key="display?.id ?? 'tools'"
+                    v-for="view in [toolRunAssistantMessage(block.groups)]"
+                    :key="view?.message.id ?? 'tools'"
                   >
                     <AssistantModelMessage
-                      v-if="display"
-                      :message="display"
+                      v-if="view"
+                      :message="view.message"
+                      :tool-run-tool-calls="view.toolCalls"
+                      :tool-run-agent-trace="view.agentTrace"
                       tool-only
                       :spawn-plan="turnSpawnPlans.get(row.turn.id) ?? null"
                     />

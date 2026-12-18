@@ -179,15 +179,14 @@ fn copy_container_output_to_attachments(resolved: &Path) -> Option<String> {
         return None;
     }
     let env = ctx.io();
-    // 卷内 guest 路径直接用；宿主路径翻回 guest；远端环境允许读挂载点外，
-    // 翻不动就按原路径交给环境（读失败会在下面返回 None，不会造坏附件）。
-    let guest = if env.path_map().contains_guest(resolved) {
-        resolved.to_path_buf()
-    } else {
-        env.path_map()
-            .to_agent(resolved)
-            .unwrap_or_else(|_| resolved.to_path_buf())
-    };
+    // 先按宿主挂载源翻回 guest（宿主路径可能恰好落在某个 guest 前缀下，
+    // 例如 Linux 的 `/tmp` 测试目录与挂载 guest `/tmp` 撞前缀）；
+    // 翻不动再认 guest 路径；远端环境允许读挂载点外，最后按原路径交给环境
+    //（读失败会在下面返回 None，不会造坏附件）。
+    let guest = env
+        .path_map()
+        .to_agent(resolved)
+        .unwrap_or_else(|_| resolved.to_path_buf());
     let bytes = env.read_file(&guest).ok()?;
     let file_name = guest
         .file_name()

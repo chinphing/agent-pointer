@@ -2124,7 +2124,7 @@ onBeforeUnmount(() => {
               <span class="flex min-w-0 flex-1 flex-col text-left" :title="entry.path">
                 <span class="truncate text-foreground">{{ splitDisplayPath(entry.path).name }}</span>
                 <!-- rtl + text-left：目录过长时从左侧截断，优先保留靠近文件名的后段路径 -->
-                <span v-if="splitDisplayPath(entry.path).dir" class="rtl truncate text-left text-[10.5px] text-muted">{{ splitDisplayPath(entry.path).dir }}</span>
+                <span v-if="splitDisplayPath(entry.path).dir" class="path-truncate-start truncate text-[10.5px] text-muted">{{ splitDisplayPath(entry.path).dir }}</span>
               </span>
             </button>
           </template>
@@ -2317,7 +2317,7 @@ onBeforeUnmount(() => {
                     <span class="flex min-w-0 flex-1 items-center gap-1 select-none">
                       <span
                         v-if="splitDisplayPath(row.entry.title).dir"
-                        class="rtl min-w-0 truncate text-left text-muted"
+                        class="path-truncate-start min-w-0 truncate text-muted"
                         :style="{ flexShrink: 4 }"
                       >{{ splitDisplayPath(row.entry.title).dir }}</span>
                       <span v-if="splitDisplayPath(row.entry.title).dir" class="shrink-0 text-muted">/</span>
@@ -2626,4 +2626,6 @@ onBeforeUnmount(() => {
 .workspace-context-menu button :deep(svg) { @apply w-3.5 h-3.5 text-accent; }
 .workspace-context-menu button.is-danger { @apply text-danger; }
 .workspace-context-menu button.is-danger :deep(svg) { @apply text-danger; }
+/* 路径从左侧截断：direction: rtl 让省略号落在行首，LTR 文本仍按原序显示（Tailwind 的 rtl 只是变体前缀，不是工具类）。 */
+.path-truncate-start { direction: rtl; text-align: left; }
 </style>

@@ -8,7 +8,7 @@ import {
   ChevronsLeft,
   Copy,
   ExternalLink,
-  FileCode2,
+  File,
   FileDiff,
   FolderOpen,
   GitBranch,
@@ -145,7 +145,7 @@ const terminalCount = computed(() =>
 )
 const WIDTH_STORAGE_KEY = 'pointer.workspacePanel.width'
 /** Activity rail width incl. its right margin (floating capsule, collapsed or expanded). */
-const RAIL_WIDTH = 52
+const RAIL_WIDTH = 40
 const CHANGES_REFRESH_TTL_MS = 1_500
 /** 后台刷新失败时的退避上限：1.5s → 3s → 6s → 12s → 24s → 30s。 */
 const CHANGES_REFRESH_MAX_TTL_MS = 30_000
@@ -1716,11 +1716,12 @@ onBeforeUnmount(() => {
 <template>
   <aside
     ref="panelRoot"
-    class="workspace-panel flex shrink-0 min-h-0 overflow-hidden border-l border-border shell-chat relative"
+    class="workspace-panel flex shrink-0 min-h-0 overflow-hidden border-l border-border shell-chat"
     data-workspace-panel
     :class="[
       resizing && 'is-resizing',
-      !open && 'is-collapsed',
+      // 收起态悬浮胶囊不占顶栏（项目行）的位置：脱离文档流，从顶栏下方开始。
+      !open ? 'is-collapsed absolute right-0 top-10 bottom-0 z-30' : 'relative',
       open && 'max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-40 max-lg:shadow-xl'
     ]"
     :style="panelStyle"
@@ -1764,7 +1765,7 @@ onBeforeUnmount(() => {
             @contextmenu.prevent="openTabContextMenu($event, previewTab.id)"
           >
             <component
-              :is="previewTab.kind === 'file' ? FileCode2 : FileDiff"
+              :is="previewTab.kind === 'file' ? File : FileDiff"
               class="w-3.5 h-3.5 shrink-0"
               :class="previewTab.kind === 'file' ? workspaceFileIconClass(previewTab.path) : 'text-warning'"
             />
@@ -1818,7 +1819,7 @@ onBeforeUnmount(() => {
               class="workspace-launcher-item"
               @click="selectLauncherEntry(entry)"
             >
-              <component :is="entry.kind === 'file' ? FileCode2 : FolderOpen" class="w-3.5 h-3.5 shrink-0 text-muted" />
+              <component :is="entry.kind === 'file' ? File : FolderOpen" class="w-3.5 h-3.5 shrink-0 text-muted" />
               <span class="truncate flex-1 text-left">{{ entry.path }}</span>
             </button>
           </template>
@@ -2124,7 +2125,7 @@ onBeforeUnmount(() => {
           @mousedown.stop
         >
           <template v-if="contextMenu.kind === 'tree'">
-            <button type="button" role="menuitem" @click="runTreeContextAction('preview')"><FileCode2 />{{ contextMenu.node.kind === 'directory' ? t('workspace.toggleExpand') : t('workspace.previewFile') }}</button>
+            <button type="button" role="menuitem" @click="runTreeContextAction('preview')"><File />{{ contextMenu.node.kind === 'directory' ? t('workspace.toggleExpand') : t('workspace.previewFile') }}</button>
             <button v-if="isDesktop && contextMenu.node.kind === 'file'" type="button" role="menuitem" @click="runTreeContextAction('open-system')"><ExternalLink />{{ t('workspace.openWithDefault') }}</button>
             <div class="workspace-context-separator" />
             <button type="button" role="menuitem" @click="runTreeContextAction('copy-absolute')"><Copy />{{ t('workspace.copyAbsolutePath') }}</button>
@@ -2137,7 +2138,7 @@ onBeforeUnmount(() => {
 
           <template v-else-if="contextMenu.kind === 'change'">
             <button type="button" role="menuitem" @click="runChangeContextAction('diff')"><FileDiff />{{ t('workspace.viewDiff') }}</button>
-            <button type="button" role="menuitem" @click="runChangeContextAction('preview')"><FileCode2 />{{ t('workspace.previewFile') }}</button>
+            <button type="button" role="menuitem" @click="runChangeContextAction('preview')"><File />{{ t('workspace.previewFile') }}</button>
             <div class="workspace-context-separator" />
             <button type="button" role="menuitem" @click="runChangeContextAction('copy-absolute')"><Copy />{{ t('workspace.copyAbsolutePath') }}</button>
             <button type="button" role="menuitem" @click="runChangeContextAction('copy-relative')"><Copy />{{ t('workspace.copyRelativePath') }}</button>

@@ -587,6 +587,9 @@ describe('WorkspacePanel Markdown references', () => {
     const closedPanel = closedHost.querySelector('.workspace-panel')
     expect(closedPanel?.classList.contains('hidden')).toBe(false)
     expect(closedPanel?.classList.contains('max-lg:absolute')).toBe(false)
+    // 收起态脱离文档流、从顶栏（h-10）下方开始，不占顶栏宽度
+    expect(closedPanel?.classList.contains('absolute')).toBe(true)
+    expect(closedPanel?.classList.contains('top-10')).toBe(true)
     expect(closedHost.querySelector('.workspace-rail')).toBeTruthy()
   })
 })

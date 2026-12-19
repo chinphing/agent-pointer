@@ -84,24 +84,24 @@ function isActive(view: WorkspacePrimaryView): boolean {
 /* Collapsed-panel entry: floating capsule pinned to the right edge (Cursor-style). */
 .workspace-rail {
   @apply flex shrink-0 flex-col items-center gap-0.5;
-  width: 44px;
-  margin: 12px 8px 12px 0;
-  padding: 6px 0;
+  width: 34px;
+  margin: 8px 6px 12px 0;
+  padding: 4px 0;
   align-self: flex-start;
   border: 1px solid hsl(var(--border));
-  border-radius: 14px;
+  border-radius: 12px;
   background: hsl(var(--card));
   box-shadow: 0 2px 8px hsl(var(--foreground) / 0.06);
 }
 .workspace-rail-btn {
-  @apply relative inline-flex h-9 w-9 items-center justify-center rounded-[10px] text-muted transition-colors hover:text-foreground;
+  @apply relative inline-flex h-7 w-7 items-center justify-center rounded-lg text-muted transition-colors hover:text-foreground;
 }
 /* Cursor-style: the active view only darkens the glyph — no tile/background. */
 .workspace-rail-btn.is-active {
   @apply text-foreground;
 }
 .workspace-rail-icon {
-  @apply h-[18px] w-[18px];
+  @apply h-4 w-4;
 }
 .workspace-rail-badge {
   @apply absolute right-0.5 top-0.5 min-w-3.5 rounded-full bg-hover px-1 text-center text-[9px] font-medium leading-[14px] tabular-nums text-muted;

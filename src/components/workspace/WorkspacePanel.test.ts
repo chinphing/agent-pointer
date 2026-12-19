@@ -195,7 +195,11 @@ function resetTestState() {
 let reviewHeightSpy: ReturnType<typeof vi.spyOn> | null = null
 function stubReviewViewport() {
   reviewHeightSpy = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
-    if (this.classList.contains('workspace-review-stream') || this.classList.contains('workspace-review-list')) return 600
+    if (
+      this.classList.contains('workspace-review-stream')
+      || this.classList.contains('workspace-review-list')
+      || this.classList.contains('workspace-review-list-scroll')
+    ) return 600
     if (this.classList.contains('review-row')) return 300
     if (this.classList.contains('change-row')) return 28
     return 0
@@ -856,6 +860,14 @@ describe('WorkspacePanel changes segments', () => {
     expect(host.querySelector('.workspace-review-summary')?.textContent)
       .toContain(t('workspace.changesSummary', { label: t('workspace.changesSegmentUnstaged'), count: 2 }))
     expect(host.querySelector('.workspace-review-summary')?.textContent).toContain('+2')
+
+    // 分段条 + 汇总行收进左列，右侧 Diff 流直接到顶（右上角不留空白）
+    const leftColumn = host.querySelector<HTMLElement>('.workspace-review-list')!
+    const stream = host.querySelector<HTMLElement>('.workspace-review-stream')!
+    expect(leftColumn.querySelector('.workspace-segments')).not.toBeNull()
+    expect(leftColumn.querySelector('.workspace-review-summary')).not.toBeNull()
+    expect(stream.contains(leftColumn)).toBe(false)
+    expect(stream.parentElement).toBe(leftColumn.parentElement)
 
     // 点左列表只联动滚动/高亮，不新开标签
     rows[1].click()

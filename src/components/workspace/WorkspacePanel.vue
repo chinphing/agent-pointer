@@ -284,6 +284,10 @@ const activeReviewKey = ref('')
 const reviewList = ref<HTMLDivElement | null>(null)
 const reviewStream = ref<HTMLDivElement | null>(null)
 const isWideReview = computed(() => panelWidth.value >= WORKSPACE_REVIEW_SPLIT_MIN_WIDTH)
+/** 宽面板且有可审阅内容时才分栏（分段条 + 汇总 + 列表收进左列，右侧 Diff 卡片到顶）；空态 / git 错误仍是单列。 */
+const isReviewSplit = computed(() =>
+  isWideReview.value && reviewEntries.value.length > 0 && !(gitError.value && changeSegment.value !== 'turn')
+)
 
 /** 当前分段标识：切分段 / 换轮次时重置滚动与懒加载窗口。 */
 const reviewSegmentKey = computed(() => {
@@ -2245,37 +2249,67 @@ onBeforeUnmount(() => {
       <div v-show="activeView === 'changes'" class="flex-1 min-h-0 flex flex-col p-2">
         <div v-if="loadingChanges" class="workspace-empty"><Loader2 class="w-4 h-4 animate-spin" /> {{ t('common.loading') }}</div>
         <template v-else>
-          <!-- 非 git 仓库也能看「本轮改动」；git 错误只在未暂存/已暂存段显示（含初始化入口）。 -->
-          <div class="workspace-segments" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              class="workspace-segment"
-              :class="changeSegment === 'turn' && 'is-active'"
-              :aria-selected="changeSegment === 'turn'"
-              @click="changeSegment = 'turn'"
-            >{{ t('workspace.changesSegmentTurn') }}<span class="workspace-segment-count">{{ turnChangeFiles.length }}</span></button>
-            <button
-              type="button"
-              role="tab"
-              class="workspace-segment"
-              :class="changeSegment === 'unstaged' && 'is-active'"
-              :aria-selected="changeSegment === 'unstaged'"
-              @click="changeSegment = 'unstaged'"
-            >{{ t('workspace.changesSegmentUnstaged') }}<span class="workspace-segment-count">{{ unstagedChanges.length }}</span></button>
-            <button
-              type="button"
-              role="tab"
-              class="workspace-segment"
-              :class="changeSegment === 'staged' && 'is-active'"
-              :aria-selected="changeSegment === 'staged'"
-              @click="changeSegment = 'staged'"
-            >{{ t('workspace.changesSegmentStaged') }}<span class="workspace-segment-count">{{ stagedChanges.length }}</span></button>
-          </div>
+          <!-- 宽面板分栏时，分段条 + 汇总行收进左列，右侧 Diff 卡片直接到顶（右上角不留空白）；窄面板 / 空态时占整行。 -->
+          <div class="flex flex-1 min-h-0 min-w-0" :class="isReviewSplit ? 'flex-row' : 'flex-col'">
+            <div
+              class="flex flex-col min-h-0"
+              :class="isReviewSplit ? 'workspace-review-list' : 'shrink-0'"
+            >
+              <!-- 非 git 仓库也能看「本轮改动」；git 错误只在未暂存/已暂存段显示（含初始化入口）。 -->
+              <div class="workspace-segments" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  class="workspace-segment"
+                  :class="changeSegment === 'turn' && 'is-active'"
+                  :aria-selected="changeSegment === 'turn'"
+                  @click="changeSegment = 'turn'"
+                >{{ t('workspace.changesSegmentTurn') }}<span class="workspace-segment-count">{{ turnChangeFiles.length }}</span></button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="workspace-segment"
+                  :class="changeSegment === 'unstaged' && 'is-active'"
+                  :aria-selected="changeSegment === 'unstaged'"
+                  @click="changeSegment = 'unstaged'"
+                >{{ t('workspace.changesSegmentUnstaged') }}<span class="workspace-segment-count">{{ unstagedChanges.length }}</span></button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="workspace-segment"
+                  :class="changeSegment === 'staged' && 'is-active'"
+                  :aria-selected="changeSegment === 'staged'"
+                  @click="changeSegment = 'staged'"
+                >{{ t('workspace.changesSegmentStaged') }}<span class="workspace-segment-count">{{ stagedChanges.length }}</span></button>
+              </div>
 
-          <div v-if="reviewSummary" class="workspace-review-summary">
-            {{ t('workspace.changesSummary', { label: reviewSegmentLabel, count: reviewSummary.count }) }}<template v-if="reviewSummary.statsKnown"> · <span class="text-success">+{{ reviewSummary.adds }}</span> <span class="text-danger">−{{ reviewSummary.dels }}</span></template>
-          </div>
+              <div v-if="reviewSummary" class="workspace-review-summary">
+                {{ t('workspace.changesSummary', { label: reviewSegmentLabel, count: reviewSummary.count }) }}<template v-if="reviewSummary.statsKnown"> · <span class="text-success">+{{ reviewSummary.adds }}</span> <span class="text-danger">−{{ reviewSummary.dels }}</span></template>
+              </div>
+
+              <div v-if="isReviewSplit" ref="reviewList" class="workspace-review-list-scroll relative min-h-0 flex-1 overflow-auto">
+                <div class="relative w-full" :style="{ height: `${reviewListVirtualizer.getTotalSize()}px` }">
+                  <button
+                    v-for="row in reviewListRows"
+                    :key="`list-${row.entry.key}`"
+                    type="button"
+                    class="change-row absolute inset-x-0 top-0"
+                    :style="{ transform: `translateY(${row.item.start}px)` }"
+                    :class="(activeReviewKey === row.entry.key || (row.entry.change && contextSelectedChangeKey === changeRowKey(row.entry.change))) && 'is-selected'"
+                    :title="row.entry.path"
+                    @click="scrollToReviewFile(row.entry)"
+                    @contextmenu.prevent="row.entry.change && openChangeContextMenu($event, row.entry.change)"
+                  >
+                    <span class="status-badge">{{ row.entry.badge }}</span>
+                    <span class="truncate flex-1 select-none">{{ row.entry.title }}</span>
+                    <span v-if="reviewEntryStats(row.entry).adds || reviewEntryStats(row.entry).dels" class="change-stats">
+                      <span class="text-success">+{{ reviewEntryStats(row.entry).adds }}</span>
+                      <span class="text-danger">−{{ reviewEntryStats(row.entry).dels }}</span>
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
 
           <div v-if="gitError && changeSegment !== 'turn'" class="workspace-empty flex-col text-center">
             <GitBranch class="w-4 h-4" />
@@ -2299,31 +2333,8 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- 变更审阅：宽面板左文件列表 + 右连续 Diff 流；窄面板单列连续滚。两端都虚拟滚动，文件上百个也只渲染视口附近。 -->
-          <div v-else class="flex flex-1 min-h-0 min-w-0">
-            <div v-if="isWideReview" ref="reviewList" class="workspace-review-list shrink-0 overflow-auto pr-1">
-              <div class="relative w-full" :style="{ height: `${reviewListVirtualizer.getTotalSize()}px` }">
-                <button
-                  v-for="row in reviewListRows"
-                  :key="`list-${row.entry.key}`"
-                  type="button"
-                  class="change-row absolute inset-x-0 top-0"
-                  :style="{ transform: `translateY(${row.item.start}px)` }"
-                  :class="(activeReviewKey === row.entry.key || (row.entry.change && contextSelectedChangeKey === changeRowKey(row.entry.change))) && 'is-selected'"
-                  :title="row.entry.path"
-                  @click="scrollToReviewFile(row.entry)"
-                  @contextmenu.prevent="row.entry.change && openChangeContextMenu($event, row.entry.change)"
-                >
-                  <span class="status-badge">{{ row.entry.badge }}</span>
-                  <span class="truncate flex-1 select-none">{{ row.entry.title }}</span>
-                  <span v-if="reviewEntryStats(row.entry).adds || reviewEntryStats(row.entry).dels" class="change-stats">
-                    <span class="text-success">+{{ reviewEntryStats(row.entry).adds }}</span>
-                    <span class="text-danger">−{{ reviewEntryStats(row.entry).dels }}</span>
-                  </span>
-                </button>
-              </div>
-            </div>
-
             <div
+              v-else
               ref="reviewStream"
               class="workspace-review-stream flex-1 min-h-0 min-w-0 overflow-auto"
               @scroll.passive="updateActiveReviewKey"
@@ -2559,11 +2570,11 @@ onBeforeUnmount(() => {
 .workspace-launcher-item { @apply flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-foreground hover:bg-hover; }
 .workspace-launcher-empty { @apply flex items-center justify-center gap-2 px-2 py-3 text-[11px] text-muted; }
 .workspace-kbd { @apply shrink-0 rounded border border-border px-1 font-mono text-[10px] text-muted; }
-.workspace-segments { @apply mb-1 flex items-center gap-1; }
+.workspace-segments { @apply mb-1 flex shrink-0 flex-wrap items-center gap-1; }
 .workspace-segment { @apply inline-flex h-6 items-center gap-1 rounded-lg px-2 text-[11.5px] text-muted transition-colors hover:text-foreground; }
 .workspace-segment.is-active { @apply bg-hover text-foreground; }
 .workspace-segment-count { @apply tabular-nums text-[10px] text-muted; }
-.workspace-review-summary { @apply mb-1 px-1 text-[11px] text-muted tabular-nums; }
+.workspace-review-summary { @apply mb-1 shrink-0 truncate px-1 text-[11px] text-muted tabular-nums; }
 .change-stats { @apply inline-flex shrink-0 items-center gap-1.5 font-mono text-[10px] tabular-nums; }
 .workspace-resize-handle { @apply absolute inset-y-0 -left-1 w-2 cursor-col-resize z-20; }
 .workspace-resize-handle:hover::after, .workspace-panel.is-resizing .workspace-resize-handle::after { content: ''; @apply absolute inset-y-0 left-1 w-px bg-accent; }

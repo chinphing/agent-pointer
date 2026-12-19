@@ -2366,7 +2366,7 @@ onBeforeUnmount(() => {
                         class="workspace-icon-btn"
                         :title="t('workspace.openDiffInTab')"
                         @click.stop="openReviewEntryInTab(row.entry)"
-                      ><ExternalLink /></button>
+                      ><ExternalLink class="w-3.5 h-3.5" /></button>
                     </header>
                     <template v-if="reviewDiffOf(row.entry.key)">
                       <div v-if="reviewDiffOf(row.entry.key)!.loading" class="workspace-empty"><Loader2 class="w-4 h-4 animate-spin" /> {{ t('workspace.loadingDiff') }}</div>

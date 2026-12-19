@@ -165,6 +165,7 @@
     "collapseProcess": "收起过程",
     "expandProcess": "展开过程",
     "modifiedFiles": "修改了 {count} 个文件",
+    "openTurnChanges": "查看本轮完整改动",
     "elapsed": "耗时 {time}",
     "approve": "批准",
     "reject": "拒绝",

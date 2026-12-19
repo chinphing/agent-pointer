@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ChevronDown, FileText } from 'lucide-vue-next'
+import { ChevronDown, FileDiff, FileText } from 'lucide-vue-next'
 import type { FileChangeSummary } from '../../lib/toolCallDisplay'
 import { workspaceRelativeDisplayPathWithFallbacks } from '../../lib/toolCallDisplay'
+import { lastTurnFileChanges } from '../../lib/lastTurnFileChanges'
 import { useChatStore } from '../../stores/chat'
 import { useWorkspacePanelStore } from '../../stores/workspacePanel'
 import { useCanOpenSettings } from '../../composables/useAppAdmin'
@@ -31,6 +32,10 @@ const displayRoots = computed(() => {
 })
 
 const singleFile = computed(() => (props.files.length === 1 ? props.files[0] : null))
+/** 「本轮改动」段只展示最后一条 lead turn，旧轮次的摘要不给这个入口。 */
+const isCurrentTurn = computed(() =>
+  lastTurnFileChanges(chat.current?.messages)?.turnId === props.turnId
+)
 
 const headerLabel = computed(() => {
   if (singleFile.value) {
@@ -83,6 +88,20 @@ function onHeaderClick(): void {
   }
   emit('toggle')
 }
+
+function openTurnChanges(): void {
+  const conversationId = chat.current?.id
+  const workspaceRoot = chat.current?.workspaceRoot?.trim()
+  if (!conversationId || !workspaceRoot) {
+    console.warn('[ChangeSummary] cannot open turn changes', {
+      conversationId,
+      hasWorkspace: Boolean(workspaceRoot)
+    })
+    return
+  }
+  if (!canOpenWorkspace()) return
+  workspacePanel.openTurnChanges({ conversationId })
+}
 </script>
 
 <template>
@@ -98,31 +117,43 @@ function onHeaderClick(): void {
         <span v-if="change.dels > 0">-{{ change.dels }}</span>
       </div>
     </div>
-    <button
-      type="button"
-      class="change-summary-header"
-      :aria-expanded="singleFile ? undefined : expanded"
-      :title="singleFile ? displayPath(singleFile) : undefined"
-      @click="onHeaderClick"
-    >
-      <FileText class="h-3.5 w-3.5 shrink-0 text-muted" />
-      <span class="ellipsis-start min-w-0 text-[13px] text-muted">
-        <span class="ellipsis-start-content">{{ headerLabel }}</span>
-      </span>
-      <span
-        v-if="totals.adds > 0"
-        class="shrink-0 text-[11px] tabular-nums text-green-500"
-      >+{{ totals.adds }}</span>
-      <span
-        v-if="totals.dels > 0"
-        class="shrink-0 text-[11px] tabular-nums text-red-500"
-      >-{{ totals.dels }}</span>
-      <ChevronDown
-        v-if="!singleFile"
-        class="ml-auto h-3.5 w-3.5 shrink-0 text-muted transition-transform duration-200"
-        :class="expanded ? 'rotate-180' : ''"
-      />
-    </button>
+    <div class="change-summary-header">
+      <button
+        type="button"
+        class="change-summary-header-main"
+        :aria-expanded="singleFile ? undefined : expanded"
+        :title="singleFile ? displayPath(singleFile) : undefined"
+        @click="onHeaderClick"
+      >
+        <FileText class="h-3.5 w-3.5 shrink-0 text-muted" />
+        <span class="ellipsis-start min-w-0 text-[13px] text-muted">
+          <span class="ellipsis-start-content">{{ headerLabel }}</span>
+        </span>
+        <span
+          v-if="totals.adds > 0"
+          class="shrink-0 text-[11px] tabular-nums text-green-500"
+        >+{{ totals.adds }}</span>
+        <span
+          v-if="totals.dels > 0"
+          class="shrink-0 text-[11px] tabular-nums text-red-500"
+        >-{{ totals.dels }}</span>
+        <ChevronDown
+          v-if="!singleFile"
+          class="ml-auto h-3.5 w-3.5 shrink-0 text-muted transition-transform duration-200"
+          :class="expanded ? 'rotate-180' : ''"
+        />
+      </button>
+      <button
+        v-if="isCurrentTurn"
+        type="button"
+        class="change-summary-open-turn"
+        :title="t('chat.openTurnChanges')"
+        :aria-label="t('chat.openTurnChanges')"
+        @click="openTurnChanges"
+      >
+        <FileDiff class="h-3.5 w-3.5" />
+      </button>
+    </div>
 
     <div
       v-if="!singleFile"
@@ -185,7 +216,15 @@ function onHeaderClick(): void {
   grid-column: 1;
   min-width: 0;
   min-height: 34px;
-  @apply flex w-full items-center gap-2 px-3 text-left transition-colors hover:bg-hover/40;
+  @apply flex w-full items-center transition-colors hover:bg-hover/40;
+}
+.change-summary-header-main {
+  min-width: 0;
+  min-height: 34px;
+  @apply flex flex-1 items-center gap-2 pl-3 pr-1 text-left;
+}
+.change-summary-open-turn {
+  @apply mr-1.5 flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted transition-colors hover:bg-hover hover:text-foreground/85;
 }
 .change-summary-files {
   grid-column: 1;

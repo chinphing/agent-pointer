@@ -282,6 +282,23 @@ const REVIEW_ROW_HEIGHT_PX = 28
 const REVIEW_BLOCK_ESTIMATE_PX = 280
 const reviewDiffCache = reactive<Record<string, ReviewDiffState>>({})
 const activeReviewKey = ref('')
+/** 本轮改动条目的缓存 key（与 reviewEntries 的 key 一致）。 */
+function turnReviewKey(turnId: string, path: string): string {
+  return `turn:${turnId}:${path}`
+}
+/**
+ * 本轮改动只反映这一轮相对轮前基线的实际差异：文件被撤回/还原后实时 diff 归零，
+ * 不再算作本轮改动（计数、列表、汇总统计一起消失）。
+ */
+const visibleTurnFiles = computed<FileChangeSummary[]>(() => {
+  const turn = turnChanges.value
+  if (!turn) return []
+  return turnChangeFiles.value.filter((file) => {
+    const state = reviewDiffCache[turnReviewKey(turn.turnId, file.path)]
+    if (!state?.loaded || state.error) return true
+    return state.diffStats.adds > 0 || state.diffStats.dels > 0
+  })
+})
 const reviewList = ref<HTMLDivElement | null>(null)
 const reviewStream = ref<HTMLDivElement | null>(null)
 const isWideReview = computed(() => panelWidth.value >= WORKSPACE_REVIEW_SPLIT_MIN_WIDTH)
@@ -304,8 +321,8 @@ const reviewEntries = computed<ReviewEntry[]>(() => {
   if (changeSegment.value === 'turn') {
     const turn = turnChanges.value
     if (!turn) return []
-    return turnChangeFiles.value.map(file => ({
-      key: `turn:${turn.turnId}:${file.path}`,
+    return visibleTurnFiles.value.map(file => ({
+      key: turnReviewKey(turn.turnId, file.path),
       path: file.path,
       title: file.relPath || file.path,
       badge: file.kind === 'write' ? 'A' : 'M',
@@ -376,13 +393,13 @@ function ltrTail(text: string): string {
   return `\u200E${text}`
 }
 
-/** 行内 +/− 统计：本轮改动自带 adds/dels；Git 段要等该文件 Diff 加载完才有 diffStats。 */
+/** 行内 +/− 统计：Diff 加载完后一律用实时 diffStats；本轮改动加载前先显示记录里的 adds/dels。 */
 function reviewEntryStats(entry: ReviewEntry): { adds: number; dels: number; known: boolean } {
-  if (entry.file) return { adds: entry.adds, dels: entry.dels, known: true }
   const state = reviewDiffCache[entry.key]
   if (state?.loaded && !state.error) {
     return { adds: state.diffStats.adds, dels: state.diffStats.dels, known: true }
   }
+  if (entry.file) return { adds: entry.adds, dels: entry.dels, known: true }
   return { adds: 0, dels: 0, known: false }
 }
 
@@ -391,11 +408,25 @@ function clearReviewDiffs() {
   activeReviewKey.value = ''
 }
 
+/** 作废本轮改动的 diff 缓存（工作区被外部改动后重新校验）。 */
+function clearTurnReviewDiffs() {
+  for (const key of Object.keys(reviewDiffCache)) {
+    if (key.startsWith('turn:')) delete reviewDiffCache[key]
+  }
+}
+
+/** 重新拉本轮改动：撤回/还原后的文件会因实时 diff 归零从列表和计数里消失。 */
+function refreshTurnReviewDiffs() {
+  clearTurnReviewDiffs()
+  if (activeView.value !== 'changes' || changeSegment.value !== 'turn') return
+  void nextTick(ensureVisibleReviewDiffs)
+}
+
 function reviewDiffOf(key: string): ReviewDiffState | undefined {
   return reviewDiffCache[key]
 }
 
-function ensureReviewDiff(entry: ReviewEntry) {
+function ensureReviewDiff(entry: Pick<ReviewEntry, 'key' | 'path' | 'file' | 'change'>) {
   if (reviewDiffCache[entry.key]) return
   const state: ReviewDiffState = reactive<ReviewDiffState>({
     loading: true,
@@ -451,9 +482,27 @@ function ensureReviewDiff(entry: ReviewEntry) {
     .finally(finish)
 }
 
+/** 本轮改动要整轮校验：全部文件的实时 diff 都拿到，计数和列表才可信。 */
+function ensureAllTurnDiffs() {
+  const turn = turnChanges.value
+  if (!turn) return
+  for (const file of turnChangeFiles.value) {
+    ensureReviewDiff({
+      key: turnReviewKey(turn.turnId, file.path),
+      path: file.path,
+      file,
+      change: null
+    })
+  }
+}
+
 /** 只给渲染窗口里的文件（含 overscan）拉 Diff：文件再多也不会一次性请求全部。 */
 function ensureVisibleReviewDiffs() {
   if (activeView.value !== 'changes') return
+  if (changeSegment.value === 'turn') {
+    ensureAllTurnDiffs()
+    return
+  }
   const entries = reviewEntries.value
   for (const item of reviewStreamItems.value) {
     const entry = entries[item.index]
@@ -513,6 +562,8 @@ function changeRowKey(change: GitChange): string {
 /** Drop stale async results when the user switches workspace / tabs quickly. */
 let rootLoadSeq = 0
 let changesLoadSeq = 0
+/** 上次 git 状态签名（status:path），用来发现工作区在别处被改（含本地撤回）。 */
+let lastChangesSignature = ''
 let changesRefreshInFlight: Promise<void> | null = null
 let changesRefreshStartedAt = 0
 let changesRefreshQueued = false
@@ -529,6 +580,15 @@ const sandboxDesktop = ref<{
   password: string | null
 } | null>(null)
 const desktopAvailable = computed(() => !!sandboxDesktop.value)
+
+/**
+ * 收起态是否显示右侧悬浮胶囊（文件图标）。
+ * 展开按钮本来就回到上次视图（默认 files），所以仅在它给不了一步直达时才值得显示：
+ * 有变更 / 终端 / 桌面入口，或上次停在非 files 视图（这时点文件图标可一步回文件树）。
+ */
+const showCollapsedRail = computed(() =>
+  changes.value.length > 0 || terminalCount.value > 0 || desktopAvailable.value || activeView.value !== 'files'
+)
 
 /**
  * 面板的重挂计数（拿它当 `:key`）。
@@ -714,6 +774,12 @@ async function loadChanges(options?: { silent?: boolean }): Promise<boolean | nu
     const result = await getWorkspaceGitStatus(workspaceRoot, props.conversationId)
     if (seq !== changesLoadSeq || props.workspaceRoot !== workspaceRoot) return null
     changes.value = result.changes
+    const signature = result.changes.map(change => `${change.status}:${change.path}`).join('|')
+    if (signature !== lastChangesSignature) {
+      lastChangesSignature = signature
+      // 工作区在别处被改（含本地撤回/还原）：重新校验本轮改动，避免旧 diff 挂在列表上。
+      if (!chat.generating) refreshTurnReviewDiffs()
+    }
     workspacePanelStore.setGitBranch(workspaceRoot, conversationId, result.branch?.trim() ?? '')
     gitError.value = result.error ?? null
     refreshWarning.value = ''
@@ -805,7 +871,7 @@ function activatePrimaryView(nextView: PrimaryView) {
   if (nextView === 'changes') {
     // Force-refresh only when entering Changes from another tab.
     if (switching) {
-      changeSegment.value = turnChangeFiles.value.length
+      changeSegment.value = visibleTurnFiles.value.length
         ? 'turn'
         : gitError.value
           ? 'unstaged'
@@ -865,6 +931,7 @@ function onWorkspaceFocusRefresh() {
   if (!hasWorkspace.value) return
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
   refreshChangesBadge()
+  refreshTurnReviewDiffs()
 }
 
 function onDocumentVisibilityRefresh() {
@@ -1018,6 +1085,7 @@ function refreshActiveTab() {
 function refreshWorkspaceAfterMutation() {
   void loadRoot({ silent: true })
   void refreshChangesBadge({ force: true })
+  refreshTurnReviewDiffs()
 }
 
 function selectFile(node: Pick<TreeNode, 'kind' | 'name' | 'path'> & { sizeBytes?: number }) {
@@ -1777,6 +1845,7 @@ function resetWorkspaceSurface(nextRoot: string, nextConversationId: string) {
   roots.value = []
   changes.value = []
   clearReviewDiffs()
+  lastChangesSignature = ''
   workspacePanelStore.setGitBranch(previousRoot, previousConversationId, '')
   workspacePanelStore.setGitBranch(nextRoot, nextConversationId, '')
   workspaceTransitioning.value = Boolean(nextRoot)
@@ -1806,6 +1875,7 @@ function onConversationChanged(nextConversationId: string) {
   viewTabs.value = ['files']
   activeView.value = 'files'
   clearReviewDiffs()
+  lastChangesSignature = ''
   closeContextMenu()
   closeLauncher()
   restoreConversationTabs(nextConversationId)
@@ -1860,6 +1930,18 @@ watch(
   }
 )
 
+// 对话区改动摘要的「查看本轮改动」入口：打开变更视图并落在本轮改动段。
+watch(
+  () => workspacePanelStore.pendingTurnChanges,
+  (request) => {
+    if (!request) return
+    const pending = workspacePanelStore.consumePendingTurnChanges()
+    if (!pending) return
+    changeSegment.value = 'turn'
+    openPrimaryView('changes')
+  }
+)
+
 watch(treeSearchQuery, query => {
   if (!treeSearchOpen.value) return
   scheduleTreeSearch(query)
@@ -1874,6 +1956,7 @@ watch(
   [changeSegment, reviewSegmentKey, activeView],
   ([, , view]) => {
     if (view !== 'changes') return
+    refreshTurnReviewDiffs()
     activeReviewKey.value = reviewEntries.value[0]?.key ?? ''
     void nextTick(() => {
       reviewStreamVirtualizer.value.scrollToOffset(0)
@@ -2138,11 +2221,11 @@ onBeforeUnmount(() => {
               <Monitor class="w-3.5 h-3.5 shrink-0 text-muted" />
               <span class="flex-1 text-left">{{ t('workspace.launcherDesktop') }}</span>
             </button>
-            <template v-if="turnChangeFiles.length">
+            <template v-if="visibleTurnFiles.length">
               <div class="workspace-context-separator" />
               <button type="button" class="workspace-launcher-item" @click="runLauncherAction('turn-changes')">
                 <FileDiff class="w-3.5 h-3.5 shrink-0 text-muted" />
-                <span class="flex-1 text-left">{{ t('workspace.launcherTurnChanges', { count: turnChangeFiles.length }) }}</span>
+                <span class="flex-1 text-left">{{ t('workspace.launcherTurnChanges', { count: visibleTurnFiles.length }) }}</span>
               </button>
             </template>
           </template>
@@ -2267,7 +2350,7 @@ onBeforeUnmount(() => {
                   :class="changeSegment === 'turn' && 'is-active'"
                   :aria-selected="changeSegment === 'turn'"
                   @click="changeSegment = 'turn'"
-                >{{ t('workspace.changesSegmentTurn') }}<span class="workspace-segment-count">{{ turnChangeFiles.length }}</span></button>
+                >{{ t('workspace.changesSegmentTurn') }}<span class="workspace-segment-count">{{ visibleTurnFiles.length }}</span></button>
                 <button
                   type="button"
                   role="tab"
@@ -2441,7 +2524,7 @@ onBeforeUnmount(() => {
     </div>
 
     <WorkspaceRail
-      v-if="!open"
+      v-if="!open && showCollapsedRail"
       :active-view="railActiveView"
       :changes-count="changes.length"
       :terminal-count="terminalCount"

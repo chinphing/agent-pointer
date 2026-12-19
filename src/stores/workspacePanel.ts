@@ -14,6 +14,10 @@ export type WorkspaceTurnDiffRequest = {
   path: string
 }
 
+export type WorkspaceTurnChangesRequest = {
+  conversationId: string
+}
+
 const OPEN_STORAGE_KEY = 'pointer.workspacePanel.open'
 
 function readStoredOpen(): boolean {
@@ -28,6 +32,7 @@ function readStoredTabs(): Record<string, WorkspaceConversationTabsState> {
 export const useWorkspacePanelStore = defineStore('workspacePanel', () => {
   const open = ref(readStoredOpen())
   const pendingTurnDiff = ref<WorkspaceTurnDiffRequest | null>(null)
+  const pendingTurnChanges = ref<WorkspaceTurnChangesRequest | null>(null)
   /** Per-conversation active view + open doc tabs (newest last). */
   const conversationTabs = ref<Record<string, WorkspaceConversationTabsState>>(readStoredTabs())
   /** 当前分支缓存（key = workspaceRoot + conversationId，worktree 会话按会话解析目录）；由常驻的 WorkspacePanel 写入。 */
@@ -95,9 +100,22 @@ export const useWorkspacePanelStore = defineStore('workspacePanel', () => {
     return next
   }
 
+  /** 打开工作区「变更文件」视图并落在「本轮改动」段。 */
+  function openTurnChanges(request: WorkspaceTurnChangesRequest) {
+    pendingTurnChanges.value = request
+    setOpen(true)
+  }
+
+  function consumePendingTurnChanges(): WorkspaceTurnChangesRequest | null {
+    const next = pendingTurnChanges.value
+    pendingTurnChanges.value = null
+    return next
+  }
+
   return {
     open,
     pendingTurnDiff,
+    pendingTurnChanges,
     conversationTabs,
     gitBranches,
     setGitBranch,
@@ -107,6 +125,8 @@ export const useWorkspacePanelStore = defineStore('workspacePanel', () => {
     readConversationTabs,
     saveConversationTabs,
     openTurnDiff,
-    consumePendingTurnDiff
+    consumePendingTurnDiff,
+    openTurnChanges,
+    consumePendingTurnChanges
   }
 })

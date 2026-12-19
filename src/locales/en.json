@@ -165,6 +165,7 @@
     "collapseProcess": "Collapse process",
     "expandProcess": "Expand process",
     "modifiedFiles": "Modified {count} files",
+    "openTurnChanges": "View full turn changes",
     "elapsed": "Took {time}",
     "approve": "Approve",
     "reject": "Reject",

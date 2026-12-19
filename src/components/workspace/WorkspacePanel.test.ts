@@ -32,7 +32,12 @@ const apiMocks = vi.hoisted(() => ({
     diffLines: [],
     diffStats: { adds: 0, dels: 0 }
   })),
-  getTurnFileDiff: vi.fn(async (): Promise<{
+  getTurnFileDiff: vi.fn(async (
+    _conversationId: string,
+    _turnId: string,
+    _workspaceRoot: string,
+    _path: string
+  ): Promise<{
     path: string
     baselineMissing: boolean
     created: boolean
@@ -135,16 +140,21 @@ vi.mock('../../stores/chat', () => ({
   useChatStore: () => chatState
 }))
 
-const workspacePanelStoreMock = vi.hoisted(() => ({
-  pendingTurnDiff: null as unknown,
-  consumePendingTurnDiff: () => null,
-  setOpen: vi.fn(),
-  toggleOpen: vi.fn(),
-  readConversationTabs: vi.fn((_id: string): { activeView: string; docTabs: unknown[] } | null => null),
-  saveConversationTabs: vi.fn(),
-  setGitBranch: vi.fn(),
-  gitBranchFor: vi.fn(() => '')
-}))
+const workspacePanelStoreMock = vi.hoisted(() => {
+  const { reactive } = require('vue') as typeof import('vue')
+  return reactive({
+    pendingTurnDiff: null as unknown,
+    pendingTurnChanges: null as unknown,
+    consumePendingTurnDiff: () => null as unknown,
+    consumePendingTurnChanges: vi.fn(() => null as unknown),
+    setOpen: vi.fn(),
+    toggleOpen: vi.fn(),
+    readConversationTabs: vi.fn((_id: string): { activeView: string; docTabs: unknown[] } | null => null),
+    saveConversationTabs: vi.fn(),
+    setGitBranch: vi.fn(),
+    gitBranchFor: vi.fn(() => '')
+  })
+})
 
 const consoleState = vi.hoisted(() => {
   const { reactive } = require('vue') as typeof import('vue')
@@ -233,6 +243,9 @@ beforeEach(() => {
   runtimeState.tauri = false
   rfbMock.instances.length = 0
   workspacePanelStoreMock.readConversationTabs.mockReturnValue(null)
+  workspacePanelStoreMock.pendingTurnDiff = null
+  workspacePanelStoreMock.pendingTurnChanges = null
+  workspacePanelStoreMock.consumePendingTurnChanges.mockReturnValue(null)
   apiMocks.getWorkspaceGitStatus.mockResolvedValue({ changes: [] })
   apiMocks.getWorkspaceGitDiff.mockResolvedValue({
     path: '',
@@ -451,20 +464,42 @@ describe('WorkspacePanel reveal action', () => {
 })
 
 describe('Workspace view pill + collapsed rail', () => {
-  it('shows the workspace name in the view pill and only Files in the rail when collapsed', async () => {
+  it('hides the collapsed rail when only Files is reachable, shows Files with changes', async () => {
+    // 无变更/终端/桌面且停在 files：展开按钮本身就能回到 files，胶囊不渲染
     const closed = mountPanel({ workspaceRoot: '/workspace', open: false })
     await settle()
-
-    const rail = closed.querySelector('[data-workspace-rail]')
-    expect(rail).toBeTruthy()
+    expect(closed.querySelector('[data-workspace-rail]')).toBeNull()
     expect(closed.querySelector('.workspace-panel-body')).toBeNull()
+
+    // 有变更 → 胶囊出现（Files + Changes），点 Files 仍是一步展开到文件视图
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({
+      changes: [{ path: 'a.ts', status: 'M.', staged: false }]
+    })
+    const withChanges = mountPanel({ workspaceRoot: '/workspace', open: false })
+    await settle()
+    const rail = withChanges.querySelector('[data-workspace-rail]')
+    expect(rail).toBeTruthy()
     const labels = [...rail!.querySelectorAll<HTMLButtonElement>('.workspace-rail-btn')]
       .map(btn => btn.getAttribute('aria-label'))
-    expect(labels).toEqual([t('workspace.filesTab')])
+    expect(labels).toEqual([t('workspace.filesTab'), t('workspace.changesTab')])
 
     rail!.querySelector<HTMLButtonElement>('.workspace-rail-btn')!.click()
     await settle()
     expect(workspacePanelStoreMock.setOpen).toHaveBeenCalledWith(true)
+  })
+
+  it('keeps the collapsed Files entry when the last active view is not files', async () => {
+    // 上次停在 changes：展开按钮会回到 changes，胶囊里的 Files 提供一步回文件树
+    workspacePanelStoreMock.readConversationTabs.mockImplementation((id: string) =>
+      id === 'conv-1' ? { activeView: 'changes', viewTabs: ['files', 'changes'], docTabs: [] } : null
+    )
+    const closed = mountPanel({ workspaceRoot: '/workspace', conversationId: 'conv-1', open: false })
+    await settle()
+    const rail = closed.querySelector('[data-workspace-rail]')
+    expect(rail).toBeTruthy()
+    const labels = [...rail!.querySelectorAll<HTMLButtonElement>('.workspace-rail-btn')]
+      .map(btn => btn.getAttribute('aria-label'))
+    expect(labels).toEqual([t('workspace.filesTab')])
   })
 
   it('rail terminal badge counts only live workspace sessions and refreshes on exit/close', async () => {
@@ -697,6 +732,7 @@ describe('WorkspacePanel Markdown references', () => {
     expect(openPanel?.classList.contains('hidden')).toBe(false)
     expect(openPanel?.classList.contains('max-lg:absolute')).toBe(true)
 
+    consoleState.tabs.push({ id: 't1', workspaceRoot: '/workspace', conversationId: '' })
     const closedHost = mountPanel({ workspaceRoot: '/workspace', open: false })
     await settle()
     const closedPanel = closedHost.querySelector('.workspace-panel')
@@ -857,6 +893,13 @@ describe('WorkspacePanel changes segments', () => {
       changes: [],
       error: { code: 'not_repository', message: 'not a git repository' }
     })
+    apiMocks.getTurnFileDiff.mockResolvedValue({
+      path: 'src/new.ts',
+      baselineMissing: false,
+      created: true,
+      diffLines: [{ type: 'ins', text: 'x' }],
+      diffStats: { adds: 1, dels: 0 }
+    })
     chatState.current = {
       id: 'conv-nogit',
       messages: [
@@ -899,6 +942,180 @@ describe('WorkspacePanel changes segments', () => {
     await settle()
     expect(host.textContent).toContain(t('workspace.notGitRepo'))
     expect(host.textContent).toContain(t('workspace.initGit'))
+  })
+
+  it('drops reverted turn files once their live diff is empty', async () => {
+    stubReviewViewport()
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({ changes: [] })
+    apiMocks.getTurnFileDiff.mockImplementation(async (
+      _conversationId: string,
+      _turnId: string,
+      _workspaceRoot: string,
+      path: string
+    ) => ({
+      path,
+      baselineMissing: false,
+      created: false,
+      diffLines: path === 'src/kept.ts'
+        ? [{ type: 'ins', text: 'x' }]
+        : [{ type: 'unchanged', text: 'same' }],
+      diffStats: path === 'src/kept.ts' ? { adds: 1, dels: 0 } : { adds: 0, dels: 0 }
+    }))
+    chatState.current = {
+      id: 'conv-revert',
+      messages: [
+        { id: 'turn-1', role: 'user', content: '改两个文件' },
+        {
+          id: 'assistant-1',
+          role: 'assistant',
+          content: '',
+          toolCalls: [
+            {
+              id: 'tool-1',
+              name: 'file_edit',
+              status: 'success',
+              arguments: '{"path":"src/kept.ts"}',
+              result: '{"success":true,"path":"src/kept.ts"}'
+            },
+            {
+              id: 'tool-2',
+              name: 'file_edit',
+              status: 'success',
+              arguments: '{"path":"src/back.ts"}',
+              result: '{"success":true,"path":"src/back.ts"}'
+            }
+          ]
+        }
+      ] as any
+    }
+    const host = mountPanel({ workspaceRoot: '/workspace', conversationId: 'conv-revert' })
+    await settle()
+
+    host.querySelector<HTMLButtonElement>('.workspace-tab-add')!.click()
+    await settle()
+    const turnItem = [...host.querySelectorAll<HTMLButtonElement>('.workspace-launcher-item')]
+      .find(item => item.textContent?.includes(t('workspace.launcherTurnChanges', { count: 2 })))!
+    expect(turnItem).toBeTruthy()
+    turnItem.click()
+    await settle()
+    await waitFor(() => {
+      const first = host.querySelector<HTMLButtonElement>('.workspace-segment')
+      return first?.textContent?.trim() === `${t('workspace.changesSegmentTurn')}1`
+    })
+
+    const segments = [...host.querySelectorAll<HTMLButtonElement>('.workspace-segment')]
+    expect(segments[0].textContent?.trim()).toBe(`${t('workspace.changesSegmentTurn')}1`)
+    const blocks = [...host.querySelectorAll<HTMLElement>('.workspace-review-stream .review-file')]
+    expect(blocks.map(block => block.textContent)).toEqual([expect.stringContaining('src/kept.ts')])
+    expect(blocks.some(block => block.textContent?.includes('src/back.ts'))).toBe(false)
+
+    // 剩下的文件也在别处被撤回：重新校验后本轮改动归零
+    apiMocks.getTurnFileDiff.mockResolvedValue({
+      path: '',
+      baselineMissing: false,
+      created: false,
+      diffLines: [],
+      diffStats: { adds: 0, dels: 0 }
+    })
+    window.dispatchEvent(new Event('focus'))
+    await settle()
+    await waitFor(() => {
+      const first = host.querySelector<HTMLButtonElement>('.workspace-segment')
+      return first?.textContent?.trim() === `${t('workspace.changesSegmentTurn')}0`
+    })
+    expect(host.querySelectorAll('.workspace-review-stream .review-file').length).toBe(0)
+  })
+
+  it('keeps outside change entries git-only when only turn changes exist', async () => {
+    stubReviewViewport()
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({ changes: [] })
+    apiMocks.getTurnFileDiff.mockResolvedValue({
+      path: 'src/a.ts',
+      baselineMissing: false,
+      created: false,
+      diffLines: [{ type: 'del', text: 'x' }],
+      diffStats: { adds: 0, dels: 2 }
+    })
+    chatState.current = {
+      id: 'conv-turn-only',
+      messages: [
+        { id: 'turn-1', role: 'user', content: '撤销全部更改' },
+        {
+          id: 'assistant-1',
+          role: 'assistant',
+          content: '',
+          toolCalls: [{
+            id: 'tool-1',
+            name: 'file_edit',
+            status: 'success',
+            arguments: '{"path":"src/a.ts"}',
+            result: '{"success":true,"path":"src/a.ts"}'
+          }]
+        }
+      ] as any
+    }
+
+    // 外面（chip / 徽标 / 收起态胶囊）只算 git 未提交变更：git 干净时不显示
+    const host = mountPanel({ workspaceRoot: '/workspace', conversationId: 'conv-turn-only' })
+    await settle()
+    expect(host.querySelector('.workspace-header-chip')).toBeNull()
+    const closed = mountPanel({ workspaceRoot: '/workspace', conversationId: 'conv-turn-only', open: false })
+    await settle()
+    expect(closed.querySelector('[data-workspace-rail]')).toBeNull()
+
+    // 面板里仍能看本轮改动
+    host.querySelector<HTMLButtonElement>('.workspace-tab-add')!.click()
+    await settle()
+    const turnItem = [...host.querySelectorAll<HTMLButtonElement>('.workspace-launcher-item')]
+      .find(item => item.textContent?.includes(t('workspace.launcherTurnChanges', { count: 1 })))!
+    expect(turnItem).toBeTruthy()
+  })
+
+  it('opens the changes view on the turn segment when a pendingTurnChanges request arrives', async () => {
+    stubReviewViewport()
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({ changes: [] })
+    apiMocks.getTurnFileDiff.mockResolvedValue({
+      path: 'src/a.ts',
+      baselineMissing: false,
+      created: false,
+      diffLines: [{ type: 'ins', text: 'x' }],
+      diffStats: { adds: 1, dels: 0 }
+    })
+    chatState.current = {
+      id: 'conv-turn-req',
+      messages: [
+        { id: 'turn-1', role: 'user', content: '改一下' },
+        {
+          id: 'assistant-1',
+          role: 'assistant',
+          content: '',
+          toolCalls: [{
+            id: 'tool-1',
+            name: 'file_edit',
+            status: 'success',
+            arguments: '{"path":"src/a.ts"}',
+            result: '{"success":true,"path":"src/a.ts"}'
+          }]
+        }
+      ] as any
+    }
+    const host = mountPanel({ workspaceRoot: '/workspace', conversationId: 'conv-turn-req' })
+    await settle()
+
+    const request = { conversationId: 'conv-turn-req' }
+    workspacePanelStoreMock.consumePendingTurnChanges.mockReturnValue(request)
+    workspacePanelStoreMock.pendingTurnChanges = request
+    await settle()
+    await waitFor(() => !!host.querySelector('.workspace-segment.is-active'))
+
+    expect(workspacePanelStoreMock.consumePendingTurnChanges).toHaveBeenCalled()
+    expect(host.querySelector('.workspace-view-tab.is-active')?.textContent).toContain(
+      t('workspace.changesTab')
+    )
+    expect(host.querySelector('.workspace-segment.is-active')?.textContent).toContain(
+      t('workspace.changesSegmentTurn')
+    )
+    expect(host.querySelectorAll('.workspace-review-stream .review-file').length).toBe(1)
   })
 
   it('places the new-tab button right after the tab strip, before the right-side chips', async () => {

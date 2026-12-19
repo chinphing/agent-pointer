@@ -2571,8 +2571,8 @@ onBeforeUnmount(() => {
 .workspace-launcher-item { @apply flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-foreground hover:bg-hover; }
 .workspace-launcher-empty { @apply flex items-center justify-center gap-2 px-2 py-3 text-[11px] text-muted; }
 .workspace-kbd { @apply shrink-0 rounded border border-border px-1 font-mono text-[10px] text-muted; }
-.workspace-segments { @apply mb-1 flex shrink-0 flex-wrap items-center gap-1; }
-.workspace-segment { @apply inline-flex h-6 items-center gap-1 rounded-lg px-2 text-[11.5px] text-muted transition-colors hover:text-foreground; }
+.workspace-segments { @apply mb-1 flex shrink-0 items-center gap-0.5 overflow-x-auto; scrollbar-width: none; }
+.workspace-segment { @apply inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-1.5 text-[11.5px] text-muted transition-colors hover:text-foreground; }
 .workspace-segment.is-active { @apply bg-hover text-foreground; }
 .workspace-segment-count { @apply tabular-nums text-[10px] text-muted; }
 .workspace-review-summary { @apply mb-1 shrink-0 truncate px-1 text-[11px] text-muted tabular-nums; }

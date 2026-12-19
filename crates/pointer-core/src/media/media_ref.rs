@@ -91,6 +91,45 @@ pub(crate) fn session_env_path(env: &dyn crate::env::Environment, path: &Path) -
     )
 }
 
+/// 把**已知是宿主侧**的路径翻成会话环境内路径。
+///
+/// 不能直接复用 [`session_env_path`]：宿主临时目录在 Linux 上就是 `/tmp/...`，
+/// 与容器的 guest `/tmp` 挂载词法前缀相同；先做 `contains_guest` 会把宿主路径
+/// 误认成 guest 路径（随后 `to_host` 又映射到容器 `/tmp`，读不到文件）。
+/// 宿主侧输入先走 `to_agent`，匹配到宿主挂载点就返回 guest 路径。
+pub(crate) fn session_env_path_from_host(
+    env: &dyn crate::env::Environment,
+    path: &Path,
+) -> Result<PathBuf> {
+    if env.path_map().is_host_passthrough() {
+        log::warn!(
+            "media: refuse passthrough environment for {}",
+            path.display()
+        );
+        anyhow::bail!("缺少当前用户的执行环境");
+    }
+    // LocalEnv::for_user 的 guest==host；宿主挂载表也能直接命中。
+    if let Ok(guest) = env.path_map().to_agent(path) {
+        return Ok(guest);
+    }
+    // 挂载表未 canonicalize、入参已 realpath（或相反）时再试一次。
+    if let Ok(canon) = env.canonicalize(path) {
+        if canon != path {
+            if let Ok(guest) = env.path_map().to_agent(&canon) {
+                return Ok(guest);
+            }
+        }
+    }
+    log::warn!(
+        "media: host path is outside the session home and data: {}",
+        path.display()
+    );
+    anyhow::bail!(
+        "PATH_NOT_MAPPED: 宿主路径不在当前用户的 home 或 data 内: {}",
+        path.display()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1056,4 +1056,27 @@ mod tests {
         })
         .await;
     }
+
+    #[test]
+    fn host_path_under_guest_tmp_prefix_maps_to_guest_home() {
+        // Linux CI 的 tempdir 在 `/tmp` 下，和容器 guest `/tmp` 挂载词法前缀相同；
+        // 宿主侧路径必须先按宿主挂载点翻成 guest，不能先被 contains_guest 截走。
+        let env = VolumeEnv {
+            map: crate::env::PathMap::new(vec![
+                crate::env::Mount::new("/tmp/pointer-host-home", "/home/pointer", false),
+                crate::env::Mount::new("/tmp/pointer-container-tmp", "/tmp", false),
+            ]),
+            home: PathBuf::from("/home/pointer"),
+            data: PathBuf::from("/home/pointer/.pointer"),
+            workspace: PathBuf::from("/home/pointer/.pointer/workspaces"),
+            export_tmp: None,
+        };
+        let host = Path::new("/tmp/pointer-host-home/.pointer/attachments/conv-outside/file.png");
+        let mapped = crate::media::media_ref::session_env_path_from_host(&env, host)
+            .expect("host path should map to guest");
+        assert_eq!(
+            mapped,
+            Path::new("/home/pointer/.pointer/attachments/conv-outside/file.png")
+        );
+    }
 }

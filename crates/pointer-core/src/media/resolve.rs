@@ -241,7 +241,10 @@ fn accept_stored_media_path(
     path: PathBuf,
 ) -> Result<PathBuf> {
     if let Some(session) = session {
-        return crate::media::media_ref::session_env_path(session.environment().as_ref(), &path);
+        return crate::media::media_ref::session_env_path_from_host(
+            session.environment().as_ref(),
+            &path,
+        );
     }
     Ok(path)
 }
@@ -298,7 +301,12 @@ fn accept_host_media_path(
             anyhow::bail!("媒体路径缺少当前用户的执行环境");
         }
     };
-    crate::media::media_ref::session_env_path(session.environment().as_ref(), &path)
+    let env = session.environment();
+    // 入参可能是宿主路径（含 Linux `/tmp/...`，与 guest `/tmp` 前缀撞车），也可能是
+    // 已经按 guest 坐标给出的绝对路径（如 `/home/pointer/...`）。先按宿主挂载点翻，
+    // 翻不到再按 guest 路径认。
+    crate::media::media_ref::session_env_path_from_host(env.as_ref(), &path)
+        .or_else(|_| crate::media::media_ref::session_env_path(env.as_ref(), &path))
 }
 
 #[cfg(test)]

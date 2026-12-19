@@ -83,7 +83,7 @@ function isActive(view: WorkspacePrimaryView): boolean {
 <style scoped>
 /* Collapsed-panel entry: floating capsule pinned to the right edge (Cursor-style). */
 .workspace-rail {
-  @apply flex shrink-0 flex-col items-center gap-0.5;
+  @apply pointer-events-auto flex shrink-0 flex-col items-center gap-0.5;
   width: 34px;
   margin: 0 6px 12px 0;
   padding: 4px 0;

@@ -2013,7 +2013,7 @@ onBeforeUnmount(() => {
     :class="[
       resizing && 'is-resizing',
       // 收起态悬浮胶囊不占顶栏（项目行）的位置：脱离文档流，从顶栏下方开始。
-      !open ? 'is-collapsed absolute right-0 top-10 bottom-0 z-30' : 'relative',
+      !open ? 'is-collapsed absolute right-0 top-10 bottom-0 z-30 pointer-events-none' : 'relative',
       open && 'max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-40 max-lg:shadow-xl'
     ]"
     :style="panelStyle"
@@ -2549,7 +2549,9 @@ onBeforeUnmount(() => {
   max-width: none;
   flex-shrink: 0;
 }
-.workspace-panel.is-collapsed { @apply border-l-transparent; }
+/* 收起态整条 aside 只作悬浮胶囊的定位容器：透明、不吃指针事件，
+   否则会盖住对话区右缘的会话导航（猫眼刻度）。 */
+.workspace-panel.is-collapsed { @apply border-l-transparent bg-transparent; }
 .workspace-scroll-area { scrollbar-width: thin; }
 .workspace-header { @apply flex h-11 shrink-0 min-w-0 items-center gap-1.5 border-b border-border px-2; }
 .workspace-view-tab { @apply gap-1.5 px-2 text-[12.5px] font-semibold text-muted; }

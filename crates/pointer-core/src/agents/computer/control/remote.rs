@@ -216,7 +216,7 @@ impl ComputerControl for RemoteControl {
         self.run(format!("pyautogui.doubleClick(x={x}, y={y})"))
     }
 
-    fn drag_to(&self, x: i32, y: i32) -> Result<()> {
+    fn drag_to(&self, x: i32, y: i32, _pre_jitter: bool) -> Result<()> {
         self.run(drag_to_script(x, y))
     }
 
@@ -543,7 +543,7 @@ mod tests {
     #[test]
     fn drag_to_uses_current_pointer_semantics() {
         let (c, s) = control();
-        c.drag_to(30, 40).unwrap();
+        c.drag_to(30, 40, true).unwrap();
         assert_eq!(
             only_script(&s),
             "pyautogui.dragTo(30, 40, duration=1.0, button='left', mouseDownUp=True)"
@@ -735,7 +735,7 @@ mod tests {
                 action: "DRAG_TO",
                 expected:
                     "pyautogui.dragTo(120, 240, duration=1.0, button='left', mouseDownUp=True)",
-                call: |c| c.drag_to(120, 240).unwrap(),
+                call: |c| c.drag_to(120, 240, true).unwrap(),
             },
             Row {
                 action: "SCROLL",

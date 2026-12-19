@@ -210,6 +210,9 @@ mouse_drag_from_to_at:
       minItems: 4
       maxItems: 4
       description: "Drop point box, [x1, y1, x2, y2] in screenshot pixels. See Locating targets."
+    pre_jitter:
+      type: boolean
+      description: "Human-like cursor jitter around the grab point right before moving. Default true. Set false if the jitter shifts the grab point or breaks the selection."
     wait:
       description: "Seconds to hold the next step back. Omit when the screen already shows the result."
       type: number

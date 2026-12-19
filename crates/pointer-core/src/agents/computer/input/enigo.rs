@@ -1,5 +1,5 @@
 use super::actions::{ActionBackend, ActionResult, KeyPhase, MouseButton};
-use super::mouse_move::{execute_move_plan, MouseMovePlanner, MouseMoveProfile};
+use super::mouse_move::{move_with_profile, MouseMoveProfile};
 use super::timing::DOUBLE_CLICK_INTERVAL_MS;
 use anyhow::{anyhow, Result};
 use enigo::{
@@ -104,32 +104,25 @@ impl ActionBackend for EnigoBackend {
             .location()
             .map_err(|e| anyhow!("Get current position before move failed: {:?}", e))?;
         let target = (x, y);
-        if from == target && !profile.exec.pre_jitter {
-            return Ok(ActionResult::success(format!(
-                "Move skipped (already at ({}, {}))",
-                x, y
-            )));
-        }
 
         let mut rng = rand::thread_rng();
-        let planner = MouseMovePlanner::from_profile(profile);
-        let exec_cfg = profile.exec;
-        let plan = planner.plan(from, target, &mut rng);
-
-        let move_result = execute_move_plan(
-            &plan,
+        let Some(plan) = move_with_profile(
             from,
             target,
-            &exec_cfg,
+            profile,
             |px, py| {
                 enigo
                     .move_mouse(px, py, enigo::Coordinate::Abs)
                     .map_err(|e| anyhow!("Move failed at ({px}, {py}): {:?}", e))
             },
             &mut rng,
-        );
-
-        move_result?;
+        )?
+        else {
+            return Ok(ActionResult::success(format!(
+                "Move skipped (already at ({}, {}))",
+                x, y
+            )));
+        };
 
         let total_secs: f64 = plan.timing.step_intervals_secs.iter().sum();
         if plan.path.points.is_empty() && !profile.exec.pre_jitter {

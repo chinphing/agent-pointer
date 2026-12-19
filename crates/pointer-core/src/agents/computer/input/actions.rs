@@ -323,6 +323,7 @@ impl ActionExecutor {
         x2: i32,
         y2: i32,
         human_like: bool,
+        pre_jitter: bool,
     ) -> Result<ActionResult> {
         if x1 == x2 && y1 == y2 {
             return Err(anyhow!("drag start and end must differ"));
@@ -337,8 +338,11 @@ impl ActionExecutor {
         std::thread::sleep(Duration::from_millis(50));
         self.mouse_phase_tracked(MouseButton::Left, KeyPhase::Press)?;
         std::thread::sleep(Duration::from_millis(50));
-        self.backend
-            .move_to_with_profile(x2, y2, MouseMoveProfile::drag_segment(human_like))?;
+        self.backend.move_to_with_profile(
+            x2,
+            y2,
+            MouseMoveProfile::drag_segment(human_like, pre_jitter),
+        )?;
         std::thread::sleep(Duration::from_millis(50));
         self.mouse_phase_tracked(MouseButton::Left, KeyPhase::Release)?;
         settle_after_mouse_button();
@@ -354,9 +358,10 @@ impl ActionExecutor {
         x: i32,
         y: i32,
         human_like: bool,
+        pre_jitter: bool,
     ) -> Result<ActionResult> {
         let (x0, y0) = self.backend.get_position()?;
-        self.drag_left_from_to(x0, y0, x, y, human_like)
+        self.drag_left_from_to(x0, y0, x, y, human_like, pre_jitter)
     }
 
     /// Drag with left button through multiple already-resolved screen-pixel waypoints.
@@ -364,6 +369,7 @@ impl ActionExecutor {
         &self,
         points: &[(i32, i32)],
         human_like: bool,
+        pre_jitter: bool,
     ) -> Result<ActionResult> {
         if points.len() < 2 {
             return Err(anyhow!("drag requires at least two points"));
@@ -380,8 +386,11 @@ impl ActionExecutor {
         self.mouse_phase_tracked(MouseButton::Left, KeyPhase::Press)?;
         std::thread::sleep(Duration::from_millis(50));
         for &(x, y) in &points[1..] {
-            self.backend
-                .move_to_with_profile(x, y, MouseMoveProfile::drag_segment(human_like))?;
+            self.backend.move_to_with_profile(
+                x,
+                y,
+                MouseMoveProfile::drag_segment(human_like, pre_jitter),
+            )?;
         }
         std::thread::sleep(Duration::from_millis(50));
         self.mouse_phase_tracked(MouseButton::Left, KeyPhase::Release)?;
@@ -1130,9 +1139,13 @@ mod tests {
         let backend = Box::new(MockBackend::default());
         let executor = ActionExecutor::new(backend);
         executor.move_to(5, 6, false).unwrap();
-        executor.drag_left_from_current_to(50, 60, false).unwrap();
+        executor
+            .drag_left_from_current_to(50, 60, false, true)
+            .unwrap();
         assert_eq!(executor.get_position().unwrap(), (50, 60));
         // Same start and end is still an error: nothing to drag.
-        assert!(executor.drag_left_from_current_to(50, 60, false).is_err());
+        assert!(executor
+            .drag_left_from_current_to(50, 60, false, true)
+            .is_err());
     }
 }

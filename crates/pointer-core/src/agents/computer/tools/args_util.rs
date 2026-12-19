@@ -29,6 +29,15 @@ pub fn human_like_from_args(args: &Value, default: bool) -> bool {
     }
 }
 
+/// Resolve `pre_jitter` for drag tools (default on; pass `false` to disable).
+pub fn drag_pre_jitter_from_args(args: &Value) -> bool {
+    if args.get("pre_jitter").is_some() {
+        json_bool_loose(args.get("pre_jitter"))
+    } else {
+        true
+    }
+}
+
 /// App settings `computerHumanLike`.
 pub fn effective_human_like_default() -> bool {
     crate::platform_config::effective_settings_global().computer_human_like
@@ -348,6 +357,14 @@ mod tests {
         use serde_json::json;
         assert!(human_like_from_args(&json!({"human_like": true}), false));
         assert!(!human_like_from_args(&json!({"human_like": false}), true));
+    }
+
+    #[test]
+    fn drag_pre_jitter_defaults_to_true_and_can_be_disabled() {
+        use serde_json::json;
+        assert!(drag_pre_jitter_from_args(&json!({"goal": "x"})));
+        assert!(!drag_pre_jitter_from_args(&json!({"pre_jitter": false})));
+        assert!(drag_pre_jitter_from_args(&json!({"pre_jitter": true})));
     }
 
     #[test]

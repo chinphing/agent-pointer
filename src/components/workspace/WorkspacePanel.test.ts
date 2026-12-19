@@ -712,7 +712,7 @@ describe('WorkspacePanel launcher', () => {
     const input = launcher!.querySelector<HTMLInputElement>('input')!
     input.value = 'README'
     input.dispatchEvent(new Event('input'))
-    await new Promise(resolve => setTimeout(resolve, 250))
+    await new Promise(resolve => setTimeout(resolve, 550))
     await settle()
     expect(apiMocks.searchWorkspaceEntries).toHaveBeenCalledWith('/workspace', 'README', 30, undefined)
 
@@ -736,7 +736,7 @@ describe('WorkspacePanel launcher', () => {
     const input = host.querySelector<HTMLInputElement>('.workspace-launcher input')!
     input.value = 'message'
     input.dispatchEvent(new Event('input'))
-    await new Promise(resolve => setTimeout(resolve, 250))
+    await new Promise(resolve => setTimeout(resolve, 550))
     await settle()
     const item = host.querySelector<HTMLButtonElement>('.workspace-launcher .workspace-launcher-item')!
     expect(item.querySelector('span[title]')?.getAttribute('title')).toBe('docs/ui/message-turn-very-long-name.md')

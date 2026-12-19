@@ -1941,7 +1941,7 @@ watch(launcherQuery, query => {
   launcherDebounce = setTimeout(() => {
     launcherDebounce = null
     void runLauncherSearch(query)
-  }, 200)
+  }, 500)
 })
 
 // A rail icon disappears when its condition is gone → leave that view for Files.

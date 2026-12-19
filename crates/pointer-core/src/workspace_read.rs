@@ -192,7 +192,9 @@ const SEARCH_SKIP_DIR_NAMES: &[&str] = &[
     ".next",
     "__pycache__",
     ".venv",
+    ".venv-token",
     "venv",
+    "site-packages",
     "vendor",
     ".turbo",
     ".cache",
@@ -233,16 +235,6 @@ pub fn search_entries(
             if out.len() >= limit {
                 break;
             }
-            let metadata = match env.metadata(&item.path) {
-                Ok(m) => m,
-                Err(err) => {
-                    log::warn!(
-                        "workspace_read: search skip metadata {}: {err}",
-                        item.path.display()
-                    );
-                    continue;
-                }
-            };
             let name = item.name.clone();
             let kind = if item.is_symlink {
                 WorkspaceEntryKind::Symlink
@@ -258,10 +250,19 @@ pub fn search_entries(
             let name_l = name.to_lowercase();
             let path_l = item_relative.to_lowercase();
             if name_l.contains(&needle) || path_l.contains(&needle) {
+                // 只在命中时取 size：全量遍历里逐条 metadata 是每个条目一次 lstat，开销明显。
+                let size_bytes = if kind == WorkspaceEntryKind::File {
+                    env.metadata(&item.path)
+                        .ok()
+                        .filter(|m| m.is_file)
+                        .map(|m| m.len)
+                } else {
+                    None
+                };
                 out.push(WorkspaceEntry {
                     name: name.clone(),
                     path: item_relative.clone(),
-                    size_bytes: metadata.is_file.then_some(metadata.len),
+                    size_bytes,
                     kind: kind.clone(),
                 });
             }
@@ -1188,6 +1189,25 @@ mod tests {
         let hits = search_entries(env.as_ref(), root.path(), "app", 50).unwrap();
         assert!(hits.iter().any(|e| e.path == "src/App.vue"));
         assert!(!hits.iter().any(|e| e.path.contains("node_modules")));
+        let app = hits.iter().find(|e| e.path == "src/App.vue").unwrap();
+        assert_eq!(app.size_bytes, Some(3));
+    }
+
+    #[test]
+    fn search_entries_skips_venv_token_and_site_packages() {
+        let root = tempfile::tempdir().unwrap();
+        let env = host(root.path());
+        fs::create_dir_all(root.path().join(".venv-token/lib/python3.13/site-packages")).unwrap();
+        fs::write(
+            root.path().join(".venv-token/lib/python3.13/site-packages/readme.md"),
+            b"x",
+        )
+        .unwrap();
+        fs::write(root.path().join("readme.md"), b"x").unwrap();
+
+        let hits = search_entries(env.as_ref(), root.path(), "readme", 50).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "readme.md");
     }
 
     #[test]

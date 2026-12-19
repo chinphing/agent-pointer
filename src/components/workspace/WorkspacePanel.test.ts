@@ -574,6 +574,21 @@ describe('WorkspacePanel Markdown references', () => {
     await settle()
     expect(panel?.classList.contains('is-resizing')).toBe(false)
   })
+
+  it('stays mounted on narrow viewports: overlays the chat while open, keeps the rail when collapsed', async () => {
+    const openHost = mountPanel({ workspaceRoot: '/workspace', open: true })
+    await settle()
+    const openPanel = openHost.querySelector('.workspace-panel')
+    expect(openPanel?.classList.contains('hidden')).toBe(false)
+    expect(openPanel?.classList.contains('max-lg:absolute')).toBe(true)
+
+    const closedHost = mountPanel({ workspaceRoot: '/workspace', open: false })
+    await settle()
+    const closedPanel = closedHost.querySelector('.workspace-panel')
+    expect(closedPanel?.classList.contains('hidden')).toBe(false)
+    expect(closedPanel?.classList.contains('max-lg:absolute')).toBe(false)
+    expect(closedHost.querySelector('.workspace-rail')).toBeTruthy()
+  })
 })
 
 describe('WorkspacePanel desktop reconnect', () => {

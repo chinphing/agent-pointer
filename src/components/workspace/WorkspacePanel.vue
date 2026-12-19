@@ -1716,9 +1716,13 @@ onBeforeUnmount(() => {
 <template>
   <aside
     ref="panelRoot"
-    class="workspace-panel hidden lg:flex shrink-0 min-h-0 overflow-hidden border-l border-border shell-chat relative"
+    class="workspace-panel flex shrink-0 min-h-0 overflow-hidden border-l border-border shell-chat relative"
     data-workspace-panel
-    :class="[resizing && 'is-resizing', !open && 'is-collapsed']"
+    :class="[
+      resizing && 'is-resizing',
+      !open && 'is-collapsed',
+      open && 'max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-40 max-lg:shadow-xl'
+    ]"
     :style="panelStyle"
   >
     <div
@@ -1786,8 +1790,8 @@ onBeforeUnmount(() => {
           :title="t('workspace.changesTab')"
           @click="openPrimaryView('changes')"
         >{{ t('workspace.changeCount', { count: changes.length }) }}</button>
-        <span v-if="gitBranch" class="workspace-header-chip" :title="t('workspace.branchLabel', { branch: gitBranch })">
-          <GitBranch class="w-3 h-3" />{{ gitBranch }}
+        <span v-if="gitBranch" class="workspace-header-chip max-w-32" :title="t('workspace.branchLabel', { branch: gitBranch })">
+          <GitBranch class="w-3 h-3 shrink-0" /><span class="truncate">{{ gitBranch }}</span>
         </span>
         <button class="workspace-icon-btn" :title="t('workspace.refresh')" type="button" @click="refreshActiveTab"><RefreshCw class="w-3.5 h-3.5" /></button>
         <button class="workspace-icon-btn" :title="t('workspace.collapseWorkspace')" :aria-label="t('workspace.collapseWorkspace')" type="button" @click="$emit('close')"><ChevronsLeft class="w-4 h-4" /></button>

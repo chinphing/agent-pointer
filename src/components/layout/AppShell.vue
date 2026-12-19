@@ -10,7 +10,6 @@ import {
   Check,
   X,
   PanelLeftClose,
-  PanelRightOpen,
   FolderGit2,
   FolderOpen,
   GitBranch,
@@ -911,7 +910,7 @@ watch(searchQuery, q => {
 
 <template>
   <div class="h-full w-full flex flex-col min-h-0">
-    <div class="flex flex-1 min-h-0">
+    <div class="relative flex flex-1 min-h-0">
       <aside
         class="app-sidebar shell-sidebar hidden md:flex shrink-0 flex-col border-r border-border transition-[width] duration-200 ease-out overflow-hidden"
         :class="sidebarCollapsed ? 'w-0 border-r-0' : 'w-[260px]'"
@@ -1608,16 +1607,6 @@ watch(searchQuery, q => {
           @new-task="newTask"
         >
           <template #actions>
-            <button
-              v-if="canOpenSettings && !workspacePanelOpen"
-              type="button"
-              class="chrome-icon-btn lg:hidden"
-              :title="t('shell.openWorkspace')"
-              :aria-label="t('shell.openWorkspace')"
-              @click="setWorkspacePanelOpen(true)"
-            >
-              <PanelRightOpen class="w-4 h-4" />
-            </button>
             <WindowControls
               v-if="useMainAreaWindowControls"
               class="window-controls-win"

@@ -434,7 +434,7 @@ onUnmounted(() => {
         class="chat-topbar-branch-chip"
         :title="t('workspace.branchLabel', { branch: gitBranch })"
       >
-        <GitBranch class="w-3 h-3 shrink-0" />
+        <GitBranch class="w-3.5 h-3.5 shrink-0 text-muted" />
         <span class="truncate max-w-[120px]">{{ gitBranch }}</span>
       </span>
     </template>
@@ -456,7 +456,7 @@ onUnmounted(() => {
 }
 
 .chat-topbar-branch-chip {
-  @apply ml-1 inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-hover px-1.5 text-[10.5px] leading-none text-muted;
+  @apply inline-flex shrink-0 items-center gap-1 py-1 text-[11px] text-muted;
   max-width: 148px;
 }
 

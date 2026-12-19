@@ -947,13 +947,14 @@ describe('WorkspacePanel changes segments', () => {
     await waitFor(() => host.querySelectorAll('.workspace-review-stream .diff-view-embedded').length === 2)
     expect(apiMocks.getWorkspaceGitDiff).toHaveBeenCalledTimes(2)
 
-    // 设计稿：行内 +/− 统计 + 分段汇总行（未加载完时只报文件数）
+    // 设计稿：行内 +/− 统计 + 分段汇总行（只报合计增删，不重复分段名与文件数）
     const statsRows = [...host.querySelectorAll<HTMLButtonElement>('.workspace-review-list .change-row')]
     expect(statsRows[0].textContent).toContain('+1')
     expect(statsRows[1].textContent).toContain('+1')
-    expect(host.querySelector('.workspace-review-summary')?.textContent)
-      .toContain(t('workspace.changesSummary', { label: t('workspace.changesSegmentUnstaged'), count: 2 }))
-    expect(host.querySelector('.workspace-review-summary')?.textContent).toContain('+2')
+    const summary = host.querySelector('.workspace-review-summary')
+    expect(summary?.textContent).toContain(t('workspace.changesSummary'))
+    expect(summary?.textContent).toContain('+2')
+    expect(summary?.textContent).not.toContain(t('workspace.changesSegmentUnstaged'))
 
     // 分段条 + 汇总行收进左列，右侧 Diff 流直接到顶（右上角不留空白）
     const leftColumn = host.querySelector<HTMLElement>('.workspace-review-list')!

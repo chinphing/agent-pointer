@@ -362,6 +362,14 @@ function setReviewBlockElement(node: Element | ComponentPublicInstance | null) {
   reviewStreamVirtualizer.value.measureElement(node instanceof HTMLDivElement ? node : null)
 }
 
+/** 拆出目录与文件名：窄列表/窄浮层里先省略目录，保住文件名本身不被截断。 */
+function splitDisplayPath(path: string): { dir: string; name: string } {
+  const normalized = path.replace(/\\/g, '/')
+  const index = normalized.lastIndexOf('/')
+  if (index < 0) return { dir: '', name: normalized }
+  return { dir: normalized.slice(0, index), name: normalized.slice(index + 1) }
+}
+
 /** 行内 +/− 统计：本轮改动自带 adds/dels；Git 段要等该文件 Diff 加载完才有 diffStats。 */
 function reviewEntryStats(entry: ReviewEntry): { adds: number; dels: number; known: boolean } {
   if (entry.file) return { adds: entry.adds, dels: entry.dels, known: true }
@@ -2113,7 +2121,14 @@ onBeforeUnmount(() => {
               @click="selectLauncherEntry(entry)"
             >
               <component :is="entry.kind === 'file' ? File : FolderOpen" class="w-3.5 h-3.5 shrink-0 text-muted" />
-              <span class="truncate flex-1 text-left">{{ entry.path }}</span>
+              <span class="flex min-w-0 flex-1 items-center gap-1 text-left" :title="entry.path">
+                <span
+                  v-if="splitDisplayPath(entry.path).dir"
+                  class="min-w-0 truncate text-muted"
+                  :style="{ flexShrink: 4 }"
+                >{{ splitDisplayPath(entry.path).dir }}/</span>
+                <span class="min-w-0 truncate">{{ splitDisplayPath(entry.path).name }}</span>
+              </span>
             </button>
           </template>
           <template v-else>
@@ -2302,7 +2317,14 @@ onBeforeUnmount(() => {
                     @contextmenu.prevent="row.entry.change && openChangeContextMenu($event, row.entry.change)"
                   >
                     <span class="status-badge">{{ row.entry.badge }}</span>
-                    <span class="truncate flex-1 select-none">{{ row.entry.title }}</span>
+                    <span class="flex min-w-0 flex-1 items-center gap-1 select-none">
+                      <span
+                        v-if="splitDisplayPath(row.entry.title).dir"
+                        class="min-w-0 truncate text-muted"
+                        :style="{ flexShrink: 4 }"
+                      >{{ splitDisplayPath(row.entry.title).dir }}/</span>
+                      <span class="min-w-0 truncate">{{ splitDisplayPath(row.entry.title).name }}</span>
+                    </span>
                     <span v-if="reviewEntryStats(row.entry).adds || reviewEntryStats(row.entry).dels" class="change-stats">
                       <span class="text-success">+{{ reviewEntryStats(row.entry).adds }}</span>
                       <span class="text-danger">−{{ reviewEntryStats(row.entry).dels }}</span>

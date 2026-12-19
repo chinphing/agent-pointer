@@ -724,6 +724,26 @@ describe('WorkspacePanel launcher', () => {
     expect(apiMocks.readWorkspaceFile).toHaveBeenCalledWith('/workspace', 'README.md', undefined)
     expect(host.querySelector('.workspace-preview-tab.is-active')?.textContent).toContain('README.md')
   })
+
+  it('keeps the file name visible in narrow search results by truncating the directory first', async () => {
+    apiMocks.searchWorkspaceEntries.mockResolvedValueOnce([
+      { name: 'message-turn-very-long-name.md', path: 'docs/ui/message-turn-very-long-name.md', kind: 'file', sizeBytes: 64 }
+    ])
+    const host = mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+    host.querySelector<HTMLButtonElement>('.workspace-tab-add')!.click()
+    await settle()
+    const input = host.querySelector<HTMLInputElement>('.workspace-launcher input')!
+    input.value = 'message'
+    input.dispatchEvent(new Event('input'))
+    await new Promise(resolve => setTimeout(resolve, 250))
+    await settle()
+    const item = host.querySelector<HTMLButtonElement>('.workspace-launcher .workspace-launcher-item')!
+    expect(item.querySelector('span[title]')?.getAttribute('title')).toBe('docs/ui/message-turn-very-long-name.md')
+    const texts = [...item.querySelectorAll('span')].map(span => span.textContent)
+    expect(texts).toContain('docs/ui/')
+    expect(texts).toContain('message-turn-very-long-name.md')
+  })
 })
 
 describe('WorkspacePanel changes segments', () => {

@@ -817,6 +817,16 @@ describe('WorkspacePanel changes segments', () => {
     expect(host.textContent).toContain(t('workspace.initGit'))
   })
 
+  it('places the new-tab button right after the tab strip, before the right-side chips', async () => {
+    const host = mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+    const strip = host.querySelector('.workspace-tab-strip')!
+    const add = host.querySelector('.workspace-tab-add')!
+    expect(strip.nextElementSibling).toBe(add)
+    // 加号与右侧状态 chip 之间有弹性占位，chip 仍贴右
+    expect(add.nextElementSibling?.classList.contains('flex-1')).toBe(true)
+  })
+
   it('splits the review into a file list + continuous diff stream on wide panels', async () => {
     stubReviewViewport()
     localStorage.setItem('pointer.workspacePanel.width', '700')

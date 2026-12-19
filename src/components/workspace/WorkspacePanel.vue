@@ -2076,6 +2076,7 @@ onBeforeUnmount(() => {
         >
           <Plus class="w-3.5 h-3.5" />
         </button>
+        <span class="flex-1 min-w-0" />
         <button
           v-if="changes.length && !viewTabs.includes('changes')"
           type="button"
@@ -2559,7 +2560,7 @@ onBeforeUnmount(() => {
 .workspace-view-tab-badge { @apply min-w-4 shrink-0 rounded-full bg-background px-1 text-center text-[10px] font-medium leading-4 tabular-nums text-muted; }
 .workspace-view-tab .tab-close { @apply opacity-0 transition-opacity; }
 .workspace-view-tab:hover .tab-close, .workspace-view-tab.is-active .tab-close { @apply opacity-100; }
-.workspace-tab-strip { @apply flex min-w-0 flex-1 items-center gap-1 overflow-x-auto; scrollbar-width: none; }
+.workspace-tab-strip { @apply flex min-w-0 items-center gap-1 overflow-x-auto; scrollbar-width: none; }
 .workspace-tab-strip > .workspace-tab { @apply shrink-0; }
 .workspace-tab-add { @apply inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-foreground; }
 .workspace-tab-add.is-active { @apply bg-hover text-foreground; }

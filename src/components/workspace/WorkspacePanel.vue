@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import {
@@ -48,7 +48,8 @@ import {
   clampWorkspacePanelWidth,
   readWorkspacePanelWidth,
   resolveWorkspaceMarkdownReference,
-  workspaceAbsolutePath
+  workspaceAbsolutePath,
+  WORKSPACE_REVIEW_SPLIT_MIN_WIDTH
 } from '../../lib/workspacePanel'
 import { openExternalUrl } from '../../lib/openExternalUrl'
 import {
@@ -252,6 +253,216 @@ function changeHasUnstaged(change: GitChange): boolean {
 }
 const unstagedChanges = computed(() => changes.value.filter(changeHasUnstaged))
 const stagedChanges = computed(() => changes.value.filter(changeHasStaged))
+
+/** 变更审阅：左侧文件列表的一行（当前分段的文件按顺序拼成一条连续 Diff 流）。 */
+type ReviewEntry = {
+  key: string
+  path: string
+  title: string
+  badge: string
+  adds: number
+  dels: number
+  file: FileChangeSummary | null
+  change: GitChange | null
+}
+type ReviewDiffState = {
+  loading: boolean
+  loaded: boolean
+  error: string
+  diffLines: DiffLine[]
+  diffStats: { adds: number; dels: number }
+}
+/** 首屏先拉前几个文件的 Diff，滚近底部再按批追加（文件多时不一次性请求）。 */
+const REVIEW_INITIAL_FILES = 2
+const REVIEW_LOAD_STEP = 2
+const REVIEW_SCROLL_THRESHOLD_PX = 320
+/** 滚动联动：文件头进入容器顶部这一带就算「当前文件」。 */
+const REVIEW_SPY_OFFSET_PX = 48
+const reviewDiffCache = reactive<Record<string, ReviewDiffState>>({})
+const activeReviewKey = ref('')
+const reviewStream = ref<HTMLElement | null>(null)
+const reviewLoadCount = ref(0)
+const isWideReview = computed(() => panelWidth.value >= WORKSPACE_REVIEW_SPLIT_MIN_WIDTH)
+
+/** 当前分段标识：切分段 / 换轮次时重置滚动与懒加载窗口。 */
+const reviewSegmentKey = computed(() => {
+  if (changeSegment.value === 'turn') {
+    const current = turnChanges.value
+    const conversationId = props.conversationId ?? chat.current?.id ?? ''
+    return current && conversationId ? `turn:${conversationId}:${current.turnId}` : 'turn:'
+  }
+  return `git:${changeSegment.value}`
+})
+
+const reviewEntries = computed<ReviewEntry[]>(() => {
+  if (changeSegment.value === 'turn') {
+    const turn = turnChanges.value
+    if (!turn) return []
+    return turnChangeFiles.value.map(file => ({
+      key: `turn:${turn.turnId}:${file.path}`,
+      path: file.path,
+      title: file.relPath || file.path,
+      badge: file.kind === 'write' ? 'A' : 'M',
+      adds: file.adds,
+      dels: file.dels,
+      file,
+      change: null
+    }))
+  }
+  const list = changeSegment.value === 'staged' ? stagedChanges.value : unstagedChanges.value
+  return list.map(change => ({
+    key: `${changeSegment.value}:${change.path}`,
+    path: change.path,
+    title: change.path,
+    badge: statusLabel(change),
+    adds: 0,
+    dels: 0,
+    file: null,
+    change
+  }))
+})
+
+function clearReviewDiffs() {
+  for (const key of Object.keys(reviewDiffCache)) delete reviewDiffCache[key]
+  reviewLoadCount.value = 0
+  activeReviewKey.value = ''
+}
+
+function reviewDiffOf(key: string): ReviewDiffState | undefined {
+  return reviewDiffCache[key]
+}
+
+function ensureReviewDiff(entry: ReviewEntry) {
+  if (reviewDiffCache[entry.key]) return
+  const state: ReviewDiffState = reactive<ReviewDiffState>({
+    loading: true,
+    loaded: false,
+    error: '',
+    diffLines: [],
+    diffStats: { adds: 0, dels: 0 }
+  })
+  reviewDiffCache[entry.key] = state
+  const workspaceRoot = props.workspaceRoot
+  const isCurrent = () => reviewDiffCache[entry.key] === state
+  const finish = () => {
+    if (!isCurrent()) return
+    state.loading = false
+    state.loaded = true
+  }
+  if (entry.file) {
+    const turn = turnChanges.value
+    const conversationId = props.conversationId ?? chat.current?.id ?? ''
+    if (!turn || !conversationId) {
+      finish()
+      return
+    }
+    void getTurnFileDiff(conversationId, turn.turnId, workspaceRoot, entry.path)
+      .then((result) => {
+        if (!isCurrent()) return
+        state.diffLines = (result.diffLines ?? []) as DiffLine[]
+        state.diffStats = { adds: result.diffStats?.adds ?? 0, dels: result.diffStats?.dels ?? 0 }
+        if (result.baselineMissing) state.error = t('workspace.snapshotMissing')
+      })
+      .catch((err) => {
+        if (!isCurrent()) return
+        state.error = err instanceof Error ? err.message : String(err)
+      })
+      .finally(finish)
+    return
+  }
+  const change = entry.change
+  if (!change) {
+    finish()
+    return
+  }
+  void getWorkspaceGitDiff(workspaceRoot, entry.path, change.status, props.conversationId)
+    .then((result) => {
+      if (!isCurrent()) return
+      state.diffLines = (result.diffLines ?? []) as DiffLine[]
+      state.diffStats = { adds: result.diffStats?.adds ?? 0, dels: result.diffStats?.dels ?? 0 }
+    })
+    .catch((err) => {
+      if (!isCurrent()) return
+      state.error = err instanceof Error ? err.message : String(err)
+    })
+    .finally(finish)
+}
+
+/** 拉取到第 count 个文件（已缓存的跳过；只在变更视图可见时请求）。 */
+function ensureReviewDiffs(count = REVIEW_INITIAL_FILES) {
+  if (activeView.value !== 'changes') return
+  const entries = reviewEntries.value
+  const target = Math.min(entries.length, Math.max(count, reviewLoadCount.value))
+  reviewLoadCount.value = target
+  for (let i = 0; i < target; i += 1) ensureReviewDiff(entries[i])
+}
+
+function reviewBlockElement(key: string): HTMLElement | null {
+  const stream = reviewStream.value
+  if (!stream) return null
+  for (const block of stream.querySelectorAll<HTMLElement>('[data-review-key]')) {
+    if (block.dataset.reviewKey === key) return block
+  }
+  return null
+}
+
+/** 左侧列表 / 文件头点击：右侧连续流滚到对应文件。 */
+function scrollToReviewFile(entry: ReviewEntry) {
+  activeReviewKey.value = entry.key
+  ensureReviewDiff(entry)
+  void nextTick(() => {
+    reviewBlockElement(entry.key)?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
+  })
+}
+
+/** 滚动联动：高亮当前在视口里的文件。 */
+function updateActiveReviewKey() {
+  const stream = reviewStream.value
+  if (!stream) return
+  const blocks = stream.querySelectorAll<HTMLElement>('[data-review-key]')
+  if (!blocks.length) return
+  const top = stream.getBoundingClientRect().top
+  let current = blocks[0].dataset.reviewKey ?? ''
+  for (const block of blocks) {
+    if (block.getBoundingClientRect().top <= top + REVIEW_SPY_OFFSET_PX) current = block.dataset.reviewKey ?? current
+    else break
+  }
+  activeReviewKey.value = current
+}
+
+/** 滚到视口附近（含下方缓冲）的文件才开始拉 Diff。 */
+function loadVisibleReviewDiffs() {
+  const stream = reviewStream.value
+  if (!stream) return
+  const limit = stream.getBoundingClientRect().bottom + REVIEW_SCROLL_THRESHOLD_PX
+  const entries = reviewEntries.value
+  for (const block of stream.querySelectorAll<HTMLElement>('[data-review-key]')) {
+    if (block.getBoundingClientRect().top > limit) break
+    const entry = entries.find(item => item.key === block.dataset.reviewKey)
+    if (entry) ensureReviewDiff(entry)
+  }
+}
+
+function onReviewStreamScroll() {
+  const stream = reviewStream.value
+  if (!stream) return
+  loadVisibleReviewDiffs()
+  if (stream.scrollTop + stream.clientHeight >= stream.scrollHeight - REVIEW_SCROLL_THRESHOLD_PX) {
+    if (reviewLoadCount.value < reviewEntries.value.length) {
+      ensureReviewDiffs(reviewLoadCount.value + REVIEW_LOAD_STEP)
+    }
+  }
+  updateActiveReviewKey()
+}
+
+/** 「在标签中打开」：沿用原来的单文件 Diff 标签入口。 */
+function openReviewEntryInTab(entry: ReviewEntry) {
+  if (entry.file) {
+    openTurnChange(entry.file)
+    return
+  }
+  if (entry.change) selectChange(entry.change)
+}
 
 /** Row kept highlighted while its context menu is open (hover alone disappears under the overlay). */
 const contextSelectedTreePath = computed(() =>
@@ -751,7 +962,11 @@ function refreshActiveTab() {
     void loadRoot()
     void refreshChangesBadge({ force: true })
   } else if (activeView.value === 'changes') {
+    // 审阅流里的 Diff 走独立缓存：手动刷新时一起作废重拉。
+    clearReviewDiffs()
+    activeReviewKey.value = reviewEntries.value[0]?.key ?? ''
     void loadChanges()
+    ensureReviewDiffs()
   } else if (activePreviewTab.value) {
     const previewTab = activePreviewTab.value
     if (previewTab.kind === 'file') {
@@ -1526,6 +1741,7 @@ function resetWorkspaceSurface(nextRoot: string, nextConversationId: string) {
   viewTabs.value = ['files']
   roots.value = []
   changes.value = []
+  clearReviewDiffs()
   gitBranch.value = ''
   workspaceTransitioning.value = Boolean(nextRoot)
   gitError.value = null
@@ -1553,6 +1769,7 @@ function onConversationChanged(nextConversationId: string) {
   previewTabs.value = []
   viewTabs.value = ['files']
   activeView.value = 'files'
+  clearReviewDiffs()
   closeContextMenu()
   closeLauncher()
   restoreConversationTabs(nextConversationId)
@@ -1615,6 +1832,33 @@ watch(treeSearchQuery, query => {
 watch(activeView, view => {
   if (view !== 'files' && treeSearchOpen.value) closeTreeSearch()
 })
+
+// 变更审阅：切分段 / 换轮次 / 进入变更视图时，重置滚动与懒加载窗口。
+watch(
+  [changeSegment, reviewSegmentKey, activeView],
+  ([, , view]) => {
+    if (view !== 'changes') return
+    reviewLoadCount.value = 0
+    activeReviewKey.value = reviewEntries.value[0]?.key ?? ''
+    void nextTick(() => {
+      reviewStream.value?.scrollTo?.({ top: 0 })
+    })
+    ensureReviewDiffs()
+  },
+  { immediate: true }
+)
+
+// 文件列表变化（轮询刷新 / 本轮新改动）：保持高亮有效并补拉前几个文件。
+watch(
+  () => reviewEntries.value.map(entry => entry.key).join('|'),
+  () => {
+    if (activeView.value !== 'changes') return
+    if (!reviewEntries.value.some(entry => entry.key === activeReviewKey.value)) {
+      activeReviewKey.value = reviewEntries.value[0]?.key ?? ''
+    }
+    ensureReviewDiffs()
+  }
+)
 
 // Persist the active view + doc tabs per conversation whenever the tab set changes.
 watch(
@@ -1956,7 +2200,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-show="activeView === 'changes'" class="workspace-scroll-area flex-1 min-h-0 overflow-auto p-2">
+      <div v-show="activeView === 'changes'" class="flex-1 min-h-0 flex flex-col p-2">
         <div v-if="loadingChanges" class="workspace-empty"><Loader2 class="w-4 h-4 animate-spin" /> {{ t('common.loading') }}</div>
         <template v-else>
           <!-- 非 git 仓库也能看「本轮改动」；git 错误只在未暂存/已暂存段显示（含初始化入口）。 -->
@@ -1987,26 +2231,7 @@ onBeforeUnmount(() => {
             >{{ t('workspace.changesSegmentStaged') }}<span class="workspace-segment-count">{{ stagedChanges.length }}</span></button>
           </div>
 
-          <template v-if="changeSegment === 'turn'">
-            <div v-if="!turnChangeFiles.length" class="workspace-empty">{{ t('workspace.changesSegmentEmptyTurn') }}</div>
-            <button
-              v-for="file in turnChangeFiles"
-              :key="file.path"
-              type="button"
-              class="change-row"
-              :title="file.path"
-              @click="openTurnChange(file)"
-            >
-              <span class="status-badge">{{ file.kind === 'write' ? 'A' : 'M' }}</span>
-              <span class="truncate flex-1 select-none">{{ file.relPath || file.path }}</span>
-              <span v-if="file.adds || file.dels" class="change-stats">
-                <span class="text-success">+{{ file.adds }}</span>
-                <span class="text-danger">−{{ file.dels }}</span>
-              </span>
-            </button>
-          </template>
-
-          <div v-else-if="gitError" class="workspace-empty flex-col text-center">
+          <div v-if="gitError && changeSegment !== 'turn'" class="workspace-empty flex-col text-center">
             <GitBranch class="w-4 h-4" />
             <span>{{ gitError.code === 'not_repository' ? t('workspace.notGitRepo') : gitError.code === 'git_not_installed' ? t('workspace.gitNotInstalled') : gitError.message }}</span>
             <button
@@ -2023,35 +2248,71 @@ onBeforeUnmount(() => {
             >{{ t('workspace.installGit') }}</button>
           </div>
 
-          <template v-else-if="changeSegment === 'unstaged'">
-            <div v-if="!unstagedChanges.length" class="workspace-empty">{{ t('workspace.changesSegmentEmptyUnstaged') }}</div>
-            <button
-              v-for="change in unstagedChanges"
-              :key="`unstaged-${change.path}`"
-              type="button"
-              class="change-row"
-              :class="contextSelectedChangeKey === changeRowKey(change) && 'is-selected'"
-              @click="selectChange(change)"
-              @contextmenu.prevent="openChangeContextMenu($event, change)"
-            >
-              <span class="status-badge">{{ statusLabel(change) }}</span><span class="truncate flex-1 select-none" :title="change.path">{{ change.path }}</span>
-            </button>
-          </template>
+          <div v-else-if="!reviewEntries.length" class="workspace-empty">
+            {{ changeSegment === 'turn' ? t('workspace.changesSegmentEmptyTurn') : changeSegment === 'unstaged' ? t('workspace.changesSegmentEmptyUnstaged') : t('workspace.changesSegmentEmptyStaged') }}
+          </div>
 
-          <template v-else>
-            <div v-if="!stagedChanges.length" class="workspace-empty">{{ t('workspace.changesSegmentEmptyStaged') }}</div>
-            <button
-              v-for="change in stagedChanges"
-              :key="`staged-${change.path}`"
-              type="button"
-              class="change-row"
-              :class="contextSelectedChangeKey === changeRowKey(change) && 'is-selected'"
-              @click="selectChange(change)"
-              @contextmenu.prevent="openChangeContextMenu($event, change)"
+          <!-- 变更审阅：宽面板左文件列表 + 右连续 Diff 流；窄面板单列连续滚。 -->
+          <div v-else class="flex flex-1 min-h-0 min-w-0">
+            <div v-if="isWideReview" class="workspace-review-list shrink-0 overflow-auto pr-1">
+              <button
+                v-for="entry in reviewEntries"
+                :key="`list-${entry.key}`"
+                type="button"
+                class="change-row"
+                :class="(activeReviewKey === entry.key || (entry.change && contextSelectedChangeKey === changeRowKey(entry.change))) && 'is-selected'"
+                :title="entry.path"
+                @click="scrollToReviewFile(entry)"
+                @contextmenu.prevent="entry.change && openChangeContextMenu($event, entry.change)"
+              >
+                <span class="status-badge">{{ entry.badge }}</span>
+                <span class="truncate flex-1 select-none">{{ entry.title }}</span>
+                <span v-if="entry.adds || entry.dels" class="change-stats">
+                  <span class="text-success">+{{ entry.adds }}</span>
+                  <span class="text-danger">−{{ entry.dels }}</span>
+                </span>
+              </button>
+            </div>
+
+            <div
+              ref="reviewStream"
+              class="workspace-review-stream flex-1 min-h-0 min-w-0 overflow-auto"
+              @scroll.passive="onReviewStreamScroll"
             >
-              <span class="status-badge">{{ statusLabel(change) }}</span><span class="truncate flex-1 select-none" :title="change.path">{{ change.path }}</span>
-            </button>
-          </template>
+              <section
+                v-for="entry in reviewEntries"
+                :key="entry.key"
+                class="review-file"
+                :class="activeReviewKey === entry.key && 'is-active'"
+                :data-review-key="entry.key"
+              >
+                <header class="review-file-head" @click="activeReviewKey = entry.key">
+                  <span class="status-badge">{{ entry.badge }}</span>
+                  <span class="truncate flex-1 select-none" :title="entry.path">{{ entry.title }}</span>
+                  <span v-if="entry.adds || entry.dels" class="change-stats">
+                    <span class="text-success">+{{ entry.adds }}</span>
+                    <span class="text-danger">−{{ entry.dels }}</span>
+                  </span>
+                  <button
+                    type="button"
+                    class="workspace-icon-btn"
+                    :title="t('workspace.openDiffInTab')"
+                    @click.stop="openReviewEntryInTab(entry)"
+                  ><ExternalLink /></button>
+                </header>
+                <template v-if="reviewDiffOf(entry.key)">
+                  <div v-if="reviewDiffOf(entry.key)!.loading" class="workspace-empty"><Loader2 class="w-4 h-4 animate-spin" /> {{ t('workspace.loadingDiff') }}</div>
+                  <div v-else-if="reviewDiffOf(entry.key)!.error && !reviewDiffOf(entry.key)!.diffLines.length" class="text-xs text-danger break-words p-2">{{ reviewDiffOf(entry.key)!.error }}</div>
+                  <template v-else>
+                    <p v-if="reviewDiffOf(entry.key)!.error" class="text-[11px] text-muted px-2 pb-1">{{ reviewDiffOf(entry.key)!.error }}</p>
+                    <DiffView v-if="reviewDiffOf(entry.key)!.diffLines.length" embedded :diff-lines="reviewDiffOf(entry.key)!.diffLines" />
+                    <div v-else class="workspace-empty">{{ t('workspace.noTextDiff') }}</div>
+                  </template>
+                </template>
+                <div v-else class="workspace-empty">{{ t('workspace.loadingDiff') }}</div>
+              </section>
+            </div>
+          </div>
         </template>
       </div>
 
@@ -2260,6 +2521,12 @@ onBeforeUnmount(() => {
 .change-row:hover { @apply bg-hover; }
 .change-row.is-selected { @apply bg-hover text-foreground; }
 .status-badge { @apply min-w-7 text-center font-mono text-[10px] text-accent; }
+.workspace-review-list { @apply mr-2 w-52 shrink-0 border-r border-border pr-1; }
+.workspace-review-stream { scrollbar-width: thin; }
+.review-file { @apply mb-2 overflow-hidden rounded-lg border border-border; }
+.review-file.is-active { @apply border-accent/50; }
+.review-file-head { @apply flex h-8 cursor-pointer items-center gap-1.5 bg-hover/50 px-2 text-xs; }
+.review-file-head:hover { @apply bg-hover; }
 .workspace-context-menu { @apply fixed z-[301] w-52 rounded-md border border-border bg-card p-1 shadow-xl select-none; }
 .workspace-context-separator { @apply my-1 border-t border-border; }
 .workspace-context-menu button { @apply w-full flex items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-foreground hover:bg-hover; }

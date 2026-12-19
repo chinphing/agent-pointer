@@ -5,6 +5,8 @@ export const WORKSPACE_PANEL_DEFAULT_WIDTH = 360
 // Keep the fixed cap deliberately above normal desktop widths. The actual limit
 // is viewport width minus the left-side chat/navigation area below.
 export const WORKSPACE_PANEL_MAX_WIDTH = 2_000
+/** 变更审阅视图在宽面板下切到「左文件列表 / 右连续 Diff」分栏的阈值。 */
+export const WORKSPACE_REVIEW_SPLIT_MIN_WIDTH = 640
 
 export function clampWorkspacePanelWidth(
   width: number,

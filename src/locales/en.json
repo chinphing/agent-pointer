@@ -1475,6 +1475,7 @@
     "cannotShowFile": "Cannot display this file",
     "loadingDiff": "Loading Diff…",
     "noTextDiff": "No text Diff to show for this file",
+    "openDiffInTab": "Open Diff in tab",
     "previewTabClosed": "Preview tab closed",
     "toggleExpand": "Expand / collapse",
     "previewFile": "Preview file",

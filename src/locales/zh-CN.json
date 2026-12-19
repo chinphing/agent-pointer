@@ -1475,6 +1475,7 @@
     "cannotShowFile": "无法显示该文件",
     "loadingDiff": "加载 Diff…",
     "noTextDiff": "该文件没有可显示的文本 Diff",
+    "openDiffInTab": "在标签中打开 Diff",
     "previewTabClosed": "预览标签已关闭",
     "toggleExpand": "展开/收起",
     "previewFile": "预览文件",

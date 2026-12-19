@@ -20,7 +20,31 @@ const apiMocks = vi.hoisted(() => ({
   revealInFinder: vi.fn(async () => undefined),
   searchWorkspaceEntries: vi.fn(async () => [
     { name: 'README.md', path: 'README.md', kind: 'file', sizeBytes: 64 }
-  ])
+  ]),
+  getWorkspaceGitDiff: vi.fn(async (): Promise<{
+    path: string
+    mode: string
+    diffLines: Array<{ type: 'unchanged' | 'del' | 'ins' | 'collapse'; text: string }>
+    diffStats: { adds: number; dels: number }
+  }> => ({
+    path: '',
+    mode: 'unstaged',
+    diffLines: [],
+    diffStats: { adds: 0, dels: 0 }
+  })),
+  getTurnFileDiff: vi.fn(async (): Promise<{
+    path: string
+    baselineMissing: boolean
+    created: boolean
+    diffLines: Array<{ type: 'unchanged' | 'del' | 'ins' | 'collapse'; text: string }>
+    diffStats: { adds: number; dels: number }
+  }> => ({
+    path: '',
+    baselineMissing: false,
+    created: false,
+    diffLines: [],
+    diffStats: { adds: 0, dels: 0 }
+  }))
 }))
 /** 桌面端开关：`isTauriRuntime` 的替身，单测里按需打开（「显示文件位置」只在桌面端出现）。 */
 const runtimeState = vi.hoisted(() => ({ tauri: false }))
@@ -90,20 +114,10 @@ vi.mock('@novnc/novnc/lib/rfb.js', () => ({ default: rfbMock.MockRfb }))
 
 vi.mock('../../lib/runtime', () => ({ isTauriRuntime: () => runtimeState.tauri }))
 vi.mock('../../lib/api', () => ({
-  deleteWorkspacePath: vi.fn(async () => undefined),  getWorkspaceGitDiff: vi.fn(async () => ({
-    path: '',
-    mode: 'unstaged',
-    diffLines: [],
-    diffStats: { adds: 0, dels: 0 }
-  })),
+  deleteWorkspacePath: vi.fn(async () => undefined),
+  getWorkspaceGitDiff: apiMocks.getWorkspaceGitDiff,
   getWorkspaceGitStatus: apiMocks.getWorkspaceGitStatus,
-  getTurnFileDiff: vi.fn(async () => ({
-    path: '',
-    baselineMissing: false,
-    created: false,
-    diffLines: [],
-    diffStats: { adds: 0, dels: 0 }
-  })),
+  getTurnFileDiff: apiMocks.getTurnFileDiff,
   listWorkspaceDirectory: apiMocks.listWorkspaceDirectory,
   openPathWithDefaultApp: vi.fn(),
   readWorkspaceFile: apiMocks.readWorkspaceFile,
@@ -192,6 +206,20 @@ beforeEach(() => {
   rfbMock.instances.length = 0
   workspacePanelStoreMock.readConversationTabs.mockReturnValue(null)
   apiMocks.getWorkspaceGitStatus.mockResolvedValue({ changes: [] })
+  apiMocks.getWorkspaceGitDiff.mockResolvedValue({
+    path: '',
+    mode: 'unstaged',
+    diffLines: [],
+    diffStats: { adds: 0, dels: 0 }
+  })
+  apiMocks.getTurnFileDiff.mockResolvedValue({
+    path: '',
+    baselineMissing: false,
+    created: false,
+    diffLines: [],
+    diffStats: { adds: 0, dels: 0 }
+  })
+  localStorage.removeItem('pointer.workspacePanel.width')
 })
 
 afterEach(() => {
@@ -679,7 +707,7 @@ describe('WorkspacePanel launcher', () => {
 })
 
 describe('WorkspacePanel changes segments', () => {
-  it('groups turn / unstaged / staged and opens a diff tab from a row', async () => {
+  it('groups turn / unstaged / staged into one continuous diff stream', async () => {
     apiMocks.getWorkspaceGitStatus.mockResolvedValue({
       changes: [
         { path: 'staged.ts', status: 'M.', staged: true },
@@ -703,16 +731,19 @@ describe('WorkspacePanel changes segments', () => {
 
     segments[1].click()
     await settle()
-    const rows = [...host.querySelectorAll<HTMLButtonElement>('.change-row')]
-    expect(rows.map(row => row.textContent)).toEqual([expect.stringContaining('work.ts')])
-    rows[0].click()
+    const blocks = [...host.querySelectorAll<HTMLElement>('.workspace-review-stream .review-file')]
+    expect(blocks.map(block => block.textContent)).toEqual([expect.stringContaining('work.ts')])
+    expect(apiMocks.getWorkspaceGitDiff).toHaveBeenCalledWith('/workspace', 'work.ts', '.M', undefined)
+
+    // 点文件头里的「在标签中打开」才开 diff 标签
+    blocks[0].querySelector<HTMLButtonElement>('.workspace-icon-btn')!.click()
     await settle()
     expect(host.querySelector('.workspace-preview-tab.is-active')?.textContent).toContain('work.ts')
 
     segments[2].click()
     await settle()
-    const stagedRows = [...host.querySelectorAll<HTMLButtonElement>('.change-row')]
-    expect(stagedRows.map(row => row.textContent)).toEqual([expect.stringContaining('staged.ts')])
+    const stagedBlocks = [...host.querySelectorAll<HTMLElement>('.workspace-review-stream .review-file')]
+    expect(stagedBlocks.map(block => block.textContent)).toEqual([expect.stringContaining('staged.ts')])
   })
 
   it('keeps turn changes reachable when the workspace is not a git repository', async () => {
@@ -749,9 +780,10 @@ describe('WorkspacePanel changes segments', () => {
     turnItem.click()
     await settle()
 
-    const rows = [...host.querySelectorAll<HTMLButtonElement>('.change-row')]
-    expect(rows.map(row => row.textContent)).toEqual([expect.stringContaining('src/new.ts')])
-    rows[0].click()
+    const blocks = [...host.querySelectorAll<HTMLElement>('.workspace-review-stream .review-file')]
+    expect(blocks.map(block => block.textContent)).toEqual([expect.stringContaining('src/new.ts')])
+    expect(apiMocks.getTurnFileDiff).toHaveBeenCalled()
+    blocks[0].querySelector<HTMLButtonElement>('.workspace-icon-btn')!.click()
     await settle()
     expect(host.querySelector('.workspace-preview-tab.is-active')?.textContent).toContain('new.ts')
 
@@ -761,6 +793,49 @@ describe('WorkspacePanel changes segments', () => {
     await settle()
     expect(host.textContent).toContain(t('workspace.notGitRepo'))
     expect(host.textContent).toContain(t('workspace.initGit'))
+  })
+
+  it('splits the review into a file list + continuous diff stream on wide panels', async () => {
+    localStorage.setItem('pointer.workspacePanel.width', '700')
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({
+      changes: [
+        { path: 'a.ts', status: '.M', staged: false },
+        { path: 'b.ts', status: '.M', staged: false }
+      ]
+    })
+    apiMocks.getWorkspaceGitDiff.mockResolvedValue({
+      path: 'a.ts',
+      mode: 'unstaged',
+      diffLines: [{ type: 'ins', text: 'const a = 1' }],
+      diffStats: { adds: 1, dels: 0 }
+    })
+    const host = mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+
+    const changesBtn = [...host.querySelectorAll<HTMLButtonElement>('.workspace-header-chip')]
+      .find(btn => btn.textContent?.includes(t('workspace.changeCount', { count: 2 })))!
+    changesBtn.click()
+    await settle()
+    const segments = [...host.querySelectorAll<HTMLButtonElement>('.workspace-segment')]
+    segments[1].click()
+    await settle()
+
+    const rows = [...host.querySelectorAll<HTMLButtonElement>('.workspace-review-list .change-row')]
+    expect(rows.map(row => row.textContent)).toEqual([
+      expect.stringContaining('a.ts'),
+      expect.stringContaining('b.ts')
+    ])
+    // 连续流：同一滚动容器里两个文件块，默认拉前两个文件的 Diff
+    expect(host.querySelectorAll('.workspace-review-stream .review-file').length).toBe(2)
+    await waitFor(() => host.querySelectorAll('.workspace-review-stream .diff-view-embedded').length === 2)
+    expect(apiMocks.getWorkspaceGitDiff).toHaveBeenCalledTimes(2)
+
+    // 点左列表只联动滚动/高亮，不新开标签
+    rows[1].click()
+    await settle()
+    expect(host.querySelector('.workspace-preview-tab.is-active')).toBeNull()
+    const freshRows = [...host.querySelectorAll<HTMLButtonElement>('.workspace-review-list .change-row')]
+    expect(freshRows[1].classList.contains('is-selected')).toBe(true)
   })
 })
 

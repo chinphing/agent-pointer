@@ -7,7 +7,6 @@ import { convertFileSrc } from '@tauri-apps/api/core'
 import {
   ArrowDown,
   ArrowUp,
-  ChevronsLeft,
   Copy,
   ExternalLink,
   File,
@@ -16,6 +15,7 @@ import {
   GitBranch,
   Loader2,
   Monitor,
+  PanelRightClose,
   Plus,
   RefreshCw,
   Search,
@@ -2085,7 +2085,8 @@ onBeforeUnmount(() => {
           @click="openPrimaryView('changes')"
         >{{ t('workspace.changeCount', { count: changes.length }) }}</button>
         <button class="workspace-icon-btn" :title="t('workspace.refresh')" type="button" @click="refreshActiveTab"><RefreshCw class="w-3.5 h-3.5" /></button>
-        <button class="workspace-icon-btn" :title="t('workspace.collapseWorkspace')" :aria-label="t('workspace.collapseWorkspace')" type="button" @click="$emit('close')"><ChevronsLeft class="w-4 h-4" /></button>
+        <!-- mr-0.5：与收起态右上角展开按钮同一位置（距右 10px），切换时不位移。 -->
+        <button class="workspace-icon-btn mr-0.5" :title="t('workspace.collapseWorkspace')" :aria-label="t('workspace.collapseWorkspace')" type="button" @click="$emit('close')"><PanelRightClose class="w-4 h-4" /></button>
         <div v-if="launcherOpen" class="fixed inset-0 z-[30]" @mousedown="closeLauncher" />
         <div v-if="launcherOpen" class="workspace-launcher" role="dialog" :aria-label="t('workspace.newTab')">
           <div class="workspace-launcher-search">

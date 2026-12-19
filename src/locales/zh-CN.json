@@ -1421,6 +1421,7 @@
     "refresh": "刷新",
     "closeWorkspace": "关闭工作区",
     "collapseWorkspace": "收起工作区",
+    "expandWorkspace": "展开工作区",
     "railLabel": "工作区视图",
     "branchLabel": "当前分支：{branch}",
     "changeCount": "{count} 处变更",

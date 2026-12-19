@@ -1421,6 +1421,7 @@
     "refresh": "Refresh",
     "closeWorkspace": "Close workspace",
     "collapseWorkspace": "Collapse workspace",
+    "expandWorkspace": "Expand workspace",
     "railLabel": "Workspace views",
     "branchLabel": "Current branch: {branch}",
     "changeCount": "{count} changes",

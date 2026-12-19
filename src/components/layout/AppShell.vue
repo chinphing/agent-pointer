@@ -10,6 +10,7 @@ import {
   Check,
   X,
   PanelLeftClose,
+  PanelRightOpen,
   FolderGit2,
   FolderOpen,
   GitBranch,
@@ -1635,6 +1636,18 @@ watch(searchQuery, q => {
         @install-git="chat.sendUserMessage(t('chat.installGitPrompt'))"
         @close="setWorkspacePanelOpen(false)"
       />
+      <!-- 收起态：在展开态 « 的同一位置保留展开按钮（Windows/Linux 让开右上角窗口按钮）。 -->
+      <button
+        v-if="canOpenSettings && !workspacePanelOpen"
+        type="button"
+        class="absolute top-2.5 z-40 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-foreground"
+        :class="useMainAreaWindowControls ? 'right-40' : 'right-[10px]'"
+        :title="t('workspace.expandWorkspace')"
+        :aria-label="t('workspace.expandWorkspace')"
+        @click="setWorkspacePanelOpen(true)"
+      >
+        <PanelRightOpen class="w-4 h-4" />
+      </button>
     </div>
     <Teleport to="body">
       <div

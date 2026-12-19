@@ -805,6 +805,14 @@ impl Environment for EnvdEnv {
         self.files.read_file(path)
     }
 
+    /// 复制链路（沙箱产物 → 用户卷附件目录）专用：跳过挂载表校验，只要求绝对路径。
+    fn read_export_source(&self, path: &Path) -> Result<Vec<u8>> {
+        if !path.is_absolute() {
+            bail!("envd 环境只接受绝对路径: {}", path.display());
+        }
+        self.files.read_file(path)
+    }
+
     fn write_file(&self, path: &Path, data: &[u8]) -> Result<()> {
         self.ensure_guest_mapped(path)?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {

@@ -666,6 +666,16 @@ pub trait Environment: Send + Sync {
     }
     fn read_file(&self, path: &Path) -> Result<Vec<u8>>;
 
+    /// 复制链路专用：读一个可能**不在挂载表内**的源文件（如容器 `/tmp/...`、`/var/...`）。
+    ///
+    /// 默认等同 [`Environment::read_file`]；`EnvdEnv` 覆写为跳过挂载表校验、只要求
+    /// 绝对路径——把沙箱产物复制进用户卷附件目录时，源文件本来就在挂载点外；容器本身
+    /// 是隔离的，读的是容器自己的文件，不涉及宿主。通用 `read_file` / `metadata` 的
+    /// 挂载校验保持不变。
+    fn read_export_source(&self, path: &Path) -> Result<Vec<u8>> {
+        self.read_file(path)
+    }
+
     /// 读文件但限制体积：超过 `max_bytes` 直接报错，而不是把大文件拉进内存。
     ///
     /// 媒体管线必须用它（设计文档 §7.2：5 GB 视频整段读入会撑爆宿主）。

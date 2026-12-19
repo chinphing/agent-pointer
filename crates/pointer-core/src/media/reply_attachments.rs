@@ -1,6 +1,6 @@
 //! Build persisted attachment metadata from assistant `MEDIA:` path references.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 
@@ -40,77 +40,117 @@ fn attachment_from_media_ref(raw: &str) -> Option<MediaAttachment> {
 
     let (mut storage_rel_path, local_abs_path) = classify_media_ref(rel);
 
+    // `~` 与容器家目录 `/home/pointer`（Local 档为真实 `~`）是同一处：按**会话环境**的
+    // 家目录展开，不能拿宿主 home 顶替（容器档下两者是两处）。
+    let home_expanded = expand_ref_home(rel);
+    let home_expanded_str = home_expanded.to_string_lossy().to_string();
+    let expanded_marker = (home_expanded_str != rel).then_some(home_expanded_str);
+
     // Prefer WORKING_DIR-aware resolve (absolute / pointer-media / relative).
     // 结果已经过会话口径判定（容器产物在宿主上不存在也算命中），不能再拿宿主
     // `is_file()` 复核一遍——那会把刚救回来的容器产物又丢掉。
-    let mut resolved = match resolve_media_marker_path(trimmed)
+    let resolved_direct = resolve_media_marker_path(trimmed)
         .or_else(|| resolve_media_marker_path(&path_only))
-    {
-        Some(p) => p,
-        _ => {
+        .or_else(|| expanded_marker.as_deref().and_then(resolve_media_marker_path))
+        .or_else(|| {
             let check_path = local_abs_path.as_deref().or(storage_rel_path.as_deref())?;
             match resolve_local_media_path(check_path) {
-                Ok(p) if resolved_is_file(&p) => p,
+                Ok(p) if resolved_is_file(&p) => Some(p),
                 Ok(p) => {
                     log::warn!(
                         "attachment_from_media_ref: not a file, skipping {} ({})",
                         check_path,
                         p.display()
                     );
-                    return None;
+                    None
                 }
                 Err(e) => {
                     log::warn!(
                         "attachment_from_media_ref: file not found, skipping {check_path}: {e:#}"
                     );
-                    return None;
+                    None
                 }
             }
+        });
+
+    // 常规解析不到、但引用是绝对路径（用户卷 `~` 之外，如 `/tmp/x.png`）：
+    // 复制进会话附件目录，拿到 `data:attachments/<conv>/...`。
+    let mut copied_bytes: Option<u64> = None;
+    let mut copied_file_name: Option<String> = None;
+    let mut resolved = match resolved_direct {
+        Some(p) => p,
+        None => {
+            let candidate = &home_expanded;
+            if !candidate.is_absolute() {
+                return None;
+            }
+            let (rel_key, bytes_len) = copy_source_to_attachments(candidate)?;
+            copied_file_name = candidate
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .map(str::to_string);
+            storage_rel_path = Some(rel_key.clone());
+            copied_bytes = Some(bytes_len);
+            resolve_local_media_path(&rel_key).unwrap_or_else(|e| {
+                log::warn!(
+                    "attachment_from_media_ref: resolve copied attachment {rel_key} failed: {e:#}"
+                );
+                candidate.to_path_buf()
+            })
         }
     };
 
-    if storage_rel_path
-        .as_deref()
-        .and_then(short_attachment_id_from_sandbox_rel)
-        .is_none()
-    {
-        // 用户卷（home / data）内的文件优先编码成 `home:` / `data:` 相对键：
-        // 容器产物落在用户卷里，历史 app-data 目录一个都认不出，只能退化成宿主绝对路径。
-        storage_rel_path = user_volume_media_rel_from_abs(&resolved)
-            .or_else(|| app_data_media_rel_from_abs(&resolved));
-    }
-    if storage_rel_path
-        .as_deref()
-        .and_then(short_attachment_id_from_sandbox_rel)
-        .is_none()
-    {
-        match register_sandbox_output_file(&resolved) {
-            Ok(Some(rel)) => match resolve_local_media_path(&rel) {
-                Ok(path) => {
-                    log::info!(
-                        "reply attachment: registered sandbox output {} -> {}",
-                        resolved.display(),
-                        rel
-                    );
-                    resolved = path;
-                    storage_rel_path = Some(rel);
-                }
+    if copied_bytes.is_none() {
+        if storage_rel_path
+            .as_deref()
+            .and_then(short_attachment_id_from_sandbox_rel)
+            .is_none()
+        {
+            // 用户卷（home / data）内的文件优先编码成 `home:` / `data:` 相对键：
+            // 容器产物落在用户卷里，历史 app-data 目录一个都认不出，只能退化成宿主绝对路径。
+            storage_rel_path = user_volume_media_rel_from_abs(&resolved)
+                .or_else(|| app_data_media_rel_from_abs(&resolved));
+        }
+        if storage_rel_path
+            .as_deref()
+            .and_then(short_attachment_id_from_sandbox_rel)
+            .is_none()
+        {
+            match register_sandbox_output_file(&resolved) {
+                Ok(Some(rel)) => match resolve_local_media_path(&rel) {
+                    Ok(path) => {
+                        log::info!(
+                            "reply attachment: registered sandbox output {} -> {}",
+                            resolved.display(),
+                            rel
+                        );
+                        resolved = path;
+                        storage_rel_path = Some(rel);
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "reply attachment: resolve registered sandbox output failed: {e:#}"
+                        );
+                    }
+                },
+                Ok(None) => {}
                 Err(e) => {
-                    log::warn!("reply attachment: resolve registered sandbox output failed: {e:#}");
+                    log::warn!(
+                        "reply attachment: register sandbox output {} failed: {e:#}",
+                        resolved.display()
+                    );
                 }
-            },
-            Ok(None) => {}
-            Err(e) => {
-                log::warn!(
-                    "reply attachment: register sandbox output {} failed: {e:#}",
-                    resolved.display()
-                );
             }
         }
-    }
-    if storage_rel_path.is_none() {
-        if let Some(rel) = copy_container_output_to_attachments(&resolved) {
-            storage_rel_path = Some(rel);
+        if storage_rel_path.is_none() {
+            if let Some((rel_key, bytes_len)) = copy_source_to_attachments(&resolved) {
+                if let Ok(path) = resolve_local_media_path(&rel_key) {
+                    resolved = path;
+                }
+                storage_rel_path = Some(rel_key);
+                copied_bytes = Some(bytes_len);
+            }
         }
     }
     let id = marker_id
@@ -123,10 +163,13 @@ fn attachment_from_media_ref(raw: &str) -> Option<MediaAttachment> {
         .unwrap_or_else(|| format!("reply-media-{}", Uuid::new_v4()));
     let local_abs_path = host_visible_media_path().then(|| resolved.display().to_string());
 
-    let file_name = file_name_from_ref(rel, local_abs_path.as_deref());
+    let file_name = match copied_file_name {
+        Some(name) => name,
+        None => file_name_from_ref(rel, local_abs_path.as_deref()),
+    };
     let kind = kind_from_file_name(&file_name);
     let mime_type = mime_from_file_name(&file_name);
-    let size_bytes = resolved_file_size(&resolved);
+    let size_bytes = copied_bytes.unwrap_or_else(|| resolved_file_size(&resolved));
 
     Some(MediaAttachment {
         id,
@@ -163,49 +206,89 @@ fn user_volume_media_rel_from_abs(resolved: &Path) -> Option<String> {
     }
 }
 
-/// 容器内、用户卷之外的产物（如 `/tmp/...`）没有可编码的卷相对键：
-/// 复制进用户卷附件目录，Web / 后续回合才能按 `data:attachments/...` 读取。
-fn copy_container_output_to_attachments(resolved: &Path) -> Option<String> {
-    let ctx = crate::session_ctx::ctx_for_entry(resolved).ok()?;
-    if ctx.kind() == crate::env::EnvKind::Local {
-        return None;
-    }
+/// 不在可下载范围（用户卷 `~` 之外，如 `/tmp`、`/var`）的源文件：
+/// 复制进会话附件目录，Web / 后续回合才能按 `data:attachments/<conv>/...` 读取。
+///
+/// 返回 `(附件存储键, 字节数)`。Local 档位读宿主文件（用户自己的机器，权限等同桌面端）；
+/// 沙箱档位经环境读容器内的绝对路径（[`crate::env::Environment::read_export_source`]，
+/// 允许挂载表外的源文件）。任何一步失败返回 `None`，不造坏附件。
+fn copy_source_to_attachments(source: &Path) -> Option<(String, u64)> {
+    let ctx = crate::session_ctx::ctx_for_entry(source).ok()?;
     let conversation_id = ctx.conversation_id().trim();
     if conversation_id.is_empty() {
         log::warn!(
-            "reply attachment: no conversation id to copy container output {}",
-            resolved.display()
+            "reply attachment: no conversation id to copy source {}",
+            source.display()
         );
         return None;
     }
     let env = ctx.io();
-    // 先按宿主挂载源翻回 guest（宿主路径可能恰好落在某个 guest 前缀下，
-    // 例如 Linux 的 `/tmp` 测试目录与挂载 guest `/tmp` 撞前缀）；
-    // 翻不动再认 guest 路径；远端环境允许读挂载点外，最后按原路径交给环境
-    //（读失败会在下面返回 None，不会造坏附件）。
-    let guest = env
-        .path_map()
-        .to_agent(resolved)
-        .unwrap_or_else(|_| resolved.to_path_buf());
-    let bytes = env.read_file(&guest).ok()?;
-    let file_name = guest
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("attachment");
-    match crate::media::store::save_attachment_bytes_in(env, conversation_id, "", &bytes, file_name)
+    let (bytes, file_name) = if ctx.kind() == crate::env::EnvKind::Local {
+        let io = crate::env::process_io();
+        let bytes = match io.read_file(source) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                log::warn!(
+                    "reply attachment: read host source {} failed: {e:#}",
+                    source.display()
+                );
+                return None;
+            }
+        };
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("attachment")
+            .to_string();
+        (bytes, name)
+    } else {
+        // 先按宿主挂载源翻回 guest（宿主路径可能恰好落在某个 guest 前缀下，
+        // 例如 Linux 的 `/tmp` 测试目录与挂载 guest `/tmp` 撞前缀）；
+        // 翻不动再认 guest 路径。
+        let guest = env
+            .path_map()
+            .to_agent(source)
+            .unwrap_or_else(|_| source.to_path_buf());
+        if !guest.is_absolute() {
+            log::warn!(
+                "reply attachment: sandbox copy source {} is not absolute: {}",
+                source.display(),
+                guest.display()
+            );
+            return None;
+        }
+        let bytes = match env.read_export_source(&guest) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                log::warn!(
+                    "reply attachment: read sandbox source {} failed: {e:#}",
+                    guest.display()
+                );
+                return None;
+            }
+        };
+        let name = guest
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("attachment")
+            .to_string();
+        (bytes, name)
+    };
+    match crate::media::store::save_attachment_bytes_in(env, conversation_id, "", &bytes, &file_name)
     {
         Ok(rel) => {
             log::info!(
-                "reply attachment: copied container output {} -> {rel}",
-                resolved.display()
+                "reply attachment: copied source {} -> {rel}",
+                source.display()
             );
-            Some(rel)
+            Some((rel, bytes.len() as u64))
         }
         Err(e) => {
             log::warn!(
-                "reply attachment: copy container output {} failed: {e:#}",
-                resolved.display()
+                "reply attachment: copy source {} failed: {e:#}",
+                source.display()
             );
             None
         }
@@ -261,6 +344,28 @@ fn host_visible_media_path() -> bool {
     crate::env::current_session()
         .map(|session| session.kind() == crate::env::EnvKind::Local)
         .unwrap_or(true)
+}
+
+/// `~/...` 展开：`~` 就是**会话环境**的家目录（容器档 `/home/pointer`，Local 档真实家目录），
+/// 与 `/home/pointer/...` 完全等同；不能拿宿主 home 顶替（容器档两者是两处）。
+/// 没有会话时退回宿主 home。
+fn expand_ref_home(rel: &str) -> PathBuf {
+    let rest = if rel == "~" {
+        ""
+    } else if let Some(rest) = rel.strip_prefix("~/").or_else(|| rel.strip_prefix("~\\")) {
+        rest
+    } else {
+        return PathBuf::from(rel);
+    };
+    let home = crate::env::current_session()
+        .map(|session| session.environment().home_root().to_path_buf())
+        .filter(|home| !home.as_os_str().is_empty())
+        .or_else(|| crate::media::access::expand_root("~").ok());
+    match home {
+        Some(home) if rest.is_empty() => home,
+        Some(home) => home.join(rest),
+        None => PathBuf::from(rel),
+    }
 }
 
 fn classify_media_ref(rel: &str) -> (Option<String>, Option<String>) {
@@ -507,6 +612,9 @@ mod tests {
         home: PathBuf,
         data: PathBuf,
         workspace: PathBuf,
+        /// 模拟 Docker 后端：`/tmp` 不在挂载表内，只有复制链路的 `read_export_source`
+        /// 能读到容器 `/tmp`（映射到该宿主目录）。
+        export_tmp: Option<PathBuf>,
     }
 
     impl crate::env::Environment for VolumeEnv {
@@ -547,6 +655,14 @@ mod tests {
         }
         fn read_file(&self, path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
             Ok(fs::read(self.map.to_host(path)?)?)
+        }
+        fn read_export_source(&self, path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+            if let Some(tmp_host) = &self.export_tmp {
+                if let Ok(rel) = path.strip_prefix("/tmp") {
+                    return Ok(fs::read(tmp_host.join(rel))?);
+                }
+            }
+            self.read_file(path)
         }
         fn write_file(&self, path: &std::path::Path, data: &[u8]) -> anyhow::Result<()> {
             let host = self.map.to_host(path)?;
@@ -632,6 +748,7 @@ mod tests {
             home: PathBuf::from("/home/pointer"),
             data: PathBuf::from("/home/pointer/.pointer"),
             workspace: PathBuf::from("/home/pointer/.pointer/workspaces"),
+            export_tmp: None,
         };
         let session = crate::env::SessionEnv::try_new(
             std::sync::Arc::new(inner),
@@ -689,6 +806,7 @@ mod tests {
             home: PathBuf::from("/home/pointer"),
             data: PathBuf::from("/home/pointer/.pointer"),
             workspace: PathBuf::from("/home/pointer/.pointer/workspaces"),
+            export_tmp: None,
         };
         let session = crate::env::SessionEnv::try_new(
             std::sync::Arc::new(inner),
@@ -736,5 +854,206 @@ mod tests {
             .read_file(&resolved)
             .expect("read");
         assert_eq!(read_back, bytes);
+    }
+
+    /// Local 档位：用户卷（`~` / `~/.pointer`）之外的文件（如 `/tmp`）复制进附件目录，
+    /// 拿到 `data:attachments/<conv>/...`，Web 端才能下载/预览。
+    #[tokio::test]
+    async fn local_output_outside_home_is_copied_into_attachments() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home_host = tmp.path().join("home");
+        let data_host = tmp.path().join("appdata");
+        let workspace = data_host.join("workspaces");
+        let outside = tmp.path().join("outside");
+        for dir in [&home_host, &data_host, &workspace, &outside] {
+            fs::create_dir_all(dir).expect("dir");
+        }
+        let scope_id = crate::env::SessionScope::id_for("u", "").expect("scope id");
+        let session =
+            crate::env::SessionEnv::open_roots(&scope_id, &home_host, &data_host, &workspace)
+                .expect("session");
+        let snapshot = crate::env::session_snapshot::SessionSnapshot::from_session(
+            "conv-local-outside",
+            "u",
+            session,
+        );
+        crate::env::session_snapshot::run_scoped(snapshot, async {
+            let src = outside.join("report.txt");
+            fs::write(&src, b"hello").expect("write");
+            let atts = attachments_from_reply_paths(&[src.display().to_string()]);
+            assert_eq!(atts.len(), 1);
+            let rel = atts[0]
+                .storage_rel_path
+                .clone()
+                .expect("outside-home file must get a storage rel path");
+            assert!(
+                rel.starts_with("data:attachments/conv-local-outside/"),
+                "unexpected storage rel: {rel}"
+            );
+            assert_eq!(atts[0].size_bytes, 5);
+            assert_eq!(atts[0].file_name, "report.txt");
+            assert_eq!(atts[0].kind, "document");
+            let host = crate::media::resolve_local_media_path(&rel).expect("rel resolves");
+            assert_eq!(fs::read(host).expect("read copied"), b"hello");
+        })
+        .await;
+    }
+
+    /// `~` 与容器家目录 `/home/pointer` 等同：两种写法都直接命中用户卷（`home:` 键），
+    /// 不触发复制。
+    #[tokio::test]
+    async fn tilde_and_container_home_are_the_same_user_volume() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home_host = tmp.path().join("users/u/home");
+        let data_host = home_host.join(".pointer");
+        for dir in [&home_host, &data_host] {
+            fs::create_dir_all(dir).expect("dir");
+        }
+        let inner = VolumeEnv {
+            map: crate::env::PathMap::new(vec![crate::env::Mount::new(
+                &home_host,
+                "/home/pointer",
+                false,
+            )]),
+            home: PathBuf::from("/home/pointer"),
+            data: PathBuf::from("/home/pointer/.pointer"),
+            workspace: PathBuf::from("/home/pointer/.pointer/workspaces"),
+            export_tmp: None,
+        };
+        let session = crate::env::SessionEnv::try_new(
+            std::sync::Arc::new(inner),
+            crate::env::SessionScope {
+                id: "u:u".into(),
+                home_host: home_host.clone(),
+                data_host: data_host.clone(),
+            },
+        )
+        .expect("session");
+        let snapshot = crate::env::session_snapshot::SessionSnapshot::from_session(
+            "conv-home-alias",
+            "u",
+            session,
+        );
+        crate::env::session_snapshot::run_scoped(snapshot, async {
+            fs::write(home_host.join("pic.png"), b"home-png").expect("write");
+            for raw in ["~/pic.png", "/home/pointer/pic.png"] {
+                let atts = attachments_from_reply_paths(&[raw.to_string()]);
+                assert_eq!(atts.len(), 1, "raw={raw}");
+                assert_eq!(
+                    atts[0].storage_rel_path.as_deref(),
+                    Some("home:pic.png"),
+                    "raw={raw}"
+                );
+                assert_eq!(atts[0].size_bytes, 8, "raw={raw}");
+                assert_eq!(atts[0].file_name, "pic.png", "raw={raw}");
+                assert!(atts[0].local_abs_path.is_none(), "raw={raw}");
+            }
+            assert!(
+                !data_host.join("attachments").exists(),
+                "user volume file must not be copied"
+            );
+        })
+        .await;
+    }
+
+    /// Local 档位：`~` 展开到**会话**家目录（不是进程 HOME），直接命中用户卷。
+    #[tokio::test]
+    async fn tilde_uses_session_home_in_local_tier() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home_host = tmp.path().join("home");
+        let data_host = tmp.path().join("appdata");
+        let workspace = data_host.join("workspaces");
+        for dir in [&home_host, &data_host, &workspace] {
+            fs::create_dir_all(dir).expect("dir");
+        }
+        let scope_id = crate::env::SessionScope::id_for("u", "").expect("scope id");
+        let session =
+            crate::env::SessionEnv::open_roots(&scope_id, &home_host, &data_host, &workspace)
+                .expect("session");
+        let snapshot = crate::env::session_snapshot::SessionSnapshot::from_session(
+            "conv-local-home",
+            "u",
+            session,
+        );
+        crate::env::session_snapshot::run_scoped(snapshot, async {
+            fs::write(home_host.join("report.txt"), b"hello").expect("write");
+            let atts = attachments_from_reply_paths(&["~/report.txt".into()]);
+            assert_eq!(atts.len(), 1);
+            assert_eq!(
+                atts[0].storage_rel_path.as_deref(),
+                Some("home:report.txt")
+            );
+            assert_eq!(atts[0].file_name, "report.txt");
+            assert_eq!(atts[0].size_bytes, 5);
+            assert!(
+                atts[0]
+                    .local_abs_path
+                    .as_deref()
+                    .is_some_and(|p| p.ends_with("home/report.txt")),
+                "unexpected local_abs_path: {:?}",
+                atts[0].local_abs_path
+            );
+            assert!(
+                !data_host.join("attachments").exists(),
+                "user volume file must not be copied"
+            );
+        })
+        .await;
+    }
+
+    /// 容器档位：挂载表外（`/tmp`）的产物通用 `metadata` / `read_file` 都拒
+    /// （PATH_NOT_MAPPED），复制链路经 `read_export_source` 仍能读出并复制进附件目录。
+    #[tokio::test]
+    async fn container_unmapped_source_is_copied_into_attachments() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home_host = tmp.path().join("users/u/home");
+        let data_host = home_host.join(".pointer");
+        let container_tmp = tmp.path().join("container-tmp");
+        for dir in [&home_host, &data_host, &container_tmp] {
+            fs::create_dir_all(dir).expect("dir");
+        }
+        let inner = VolumeEnv {
+            map: crate::env::PathMap::new(vec![crate::env::Mount::new(
+                &home_host,
+                "/home/pointer",
+                false,
+            )]),
+            home: PathBuf::from("/home/pointer"),
+            data: PathBuf::from("/home/pointer/.pointer"),
+            workspace: PathBuf::from("/home/pointer/.pointer/workspaces"),
+            export_tmp: Some(container_tmp.clone()),
+        };
+        let session = crate::env::SessionEnv::try_new(
+            std::sync::Arc::new(inner),
+            crate::env::SessionScope {
+                id: "u:u".into(),
+                home_host: home_host.clone(),
+                data_host: data_host.clone(),
+            },
+        )
+        .expect("session");
+        let snapshot = crate::env::session_snapshot::SessionSnapshot::from_session(
+            "conv-unmapped",
+            "u",
+            session,
+        );
+        crate::env::session_snapshot::run_scoped(snapshot, async {
+            fs::write(container_tmp.join("chart.png"), b"chart-bytes").expect("write");
+            let atts = attachments_from_reply_paths(&["/tmp/chart.png".into()]);
+            assert_eq!(atts.len(), 1);
+            let rel = atts[0]
+                .storage_rel_path
+                .clone()
+                .expect("unmapped container output must get a storage rel path");
+            assert!(
+                rel.starts_with("data:attachments/conv-unmapped/"),
+                "unexpected storage rel: {rel}"
+            );
+            assert_eq!(atts[0].size_bytes, 11);
+            assert_eq!(atts[0].file_name, "chart.png");
+            assert_eq!(atts[0].kind, "image");
+            assert!(atts[0].local_abs_path.is_none());
+        })
+        .await;
     }
 }

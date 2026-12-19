@@ -114,7 +114,10 @@ pub fn resolve_local_media_path(raw: &str) -> Result<PathBuf> {
         anyhow::bail!("media file not found under app data: {}", path.display());
     }
 
-    if is_storage_rel_path(trimmed) {
+    // 用户卷编码键（`home:` / `data:`）是存储相对路径，但顶层文件（如 `home:report.txt`）
+    // 没有 `/`——不能只靠 `is_storage_rel_path` 的斜杠形状判断。
+    let is_user_rel_key = crate::user_data_paths::UserRelPath::decode(trimmed).is_ok();
+    if is_user_rel_key || is_storage_rel_path(trimmed) {
         let rel = trimmed.trim_start_matches('/');
         // 用户卷编码（`home:` / `data:`）里没有会话段时（`workspaces/…`、`memories/…`），
         // 宿主侧推不出归属；只有当前会话的卷根能给出它。落在自己的卷里就认。

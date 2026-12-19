@@ -67,7 +67,10 @@ fn sandbox_usage(exec: &str) -> String {
         "- OS usage: Paths, shell syntax, package managers, on-screen windows, keyboard \
 shortcuts, and native apps all follow the **command environment** ({exec}): write commands and \
 paths for {exec}. The host's screen is not accessible from this session — screenshots and UI \
-actions target the sandbox desktop only."
+actions target the sandbox desktop only.\n\
+- File delivery: write files the user should receive under `~` (the sandbox home, which \
+includes the workspace) — only files under `~` can be downloaded or previewed by the user; \
+files elsewhere (e.g. `/tmp`) are not."
     )
 }
 
@@ -162,6 +165,12 @@ mod tests {
         // 宿主屏幕不可访问，截图与 UI 操作只针对沙箱桌面。
         assert!(
             slice.contains("The host's screen is not accessible from this session"),
+            "{slice}"
+        );
+        // 文件交付：只有 `~` 下的文件用户可下载/预览，其他路径（如 /tmp）不行。
+        assert!(slice.contains("File delivery"), "{slice}");
+        assert!(
+            slice.contains("only files under `~` can be downloaded or previewed"),
             "{slice}"
         );
         assert!(slice.contains("sandbox desktop only"), "{slice}");

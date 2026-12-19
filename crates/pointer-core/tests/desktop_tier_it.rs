@@ -202,6 +202,98 @@ fn desktop_tier_through_provider_config() {
     remove_container(&container_for(&user, "it-container-tier"));
 }
 
+/// envd 的 Process 与 `/files` 都必须以镜像里的 pointer(1000) 执行。
+///
+/// 回归：root 身份跑 agent-browser/终端会在 `/home/pointer` 留下 root-owned
+/// 文件；desktop 档位 Chrome 降权到 pointer 后无法创建 `SingletonLock`，
+/// 报 `Permission denied (13)` 并退出 21。
+#[test]
+#[ignore = "需要本机 docker"]
+fn envd_process_and_files_run_as_pointer() {
+    pointer_core::deployment_mode::init_from_env();
+
+    if !docker_available() {
+        eprintln!("skip: docker 不可用");
+        return;
+    }
+
+    let cfg = ProviderConfig {
+        tier: Some(Tier::Desktop),
+        backend: Some(Backend::Docker),
+        admin_tier: Default::default(),
+        sandbox_url: None,
+        volume_host_path: None,
+        template: Some("pointer-sandbox-desktop:latest".to_string()),
+        admins: Vec::new(),
+        accounts: Default::default(),
+        tier_backends: Default::default(),
+        platform: true,
+    };
+    let user = test_user("it-envd-user");
+    let env = resolve_session_env(&cfg, "it-envd-user", &user, None)
+        .expect("resolve")
+        .expect("docker 后端应返回环境");
+
+    let out = env
+        .exec(&["id".into(), "-u".into()], ExecOptions::new())
+        .expect("id -u");
+    assert_eq!(out.status, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "1000",
+        "envd Process 应以 pointer(1000) 运行"
+    );
+
+    let out = env
+        .exec(
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "mkdir -p /home/pointer/.config/chromium && touch /home/pointer/.config/chromium/SingletonLock && stat -c '%U %G' /home/pointer/.config/chromium/SingletonLock".into(),
+            ],
+            ExecOptions::new(),
+        )
+        .expect("profile lock");
+    assert_eq!(out.status, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "pointer pointer",
+        "profile 文件应归 pointer 所有"
+    );
+
+    // `/files` 也必须带 pointer 用户，而不是默认 root。
+    let probe = env.workspace_root().join("envd-user-test.txt");
+    env.write_file(&probe, b"pointer").expect("write_file");
+    let out = env
+        .exec(
+            &[
+                "stat".into(),
+                "-c".into(),
+                "%U %G".into(),
+                probe.display().to_string(),
+            ],
+            ExecOptions::new(),
+        )
+        .expect("stat");
+    assert_eq!(out.status, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "pointer pointer",
+        "/files 写入的文件应归 pointer 所有"
+    );
+
+    let out = env
+        .exec(&["sudo".into(), "-n".into(), "true".into()], ExecOptions::new())
+        .expect("sudo");
+    assert_eq!(
+        out.status, 0,
+        "pointer 仍需保留 sudo：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    remove_container(&container_for(&user, "it-envd-user"));
+}
+
 /// 应用重启后缓存为空时，必须能"收养"已在跑的容器，而不是当作没有桌面。
 ///
 /// 回归：`desktop_env` 只查缓存，重启后返回 None，面板接管入口消失，

@@ -5638,6 +5638,12 @@ async fn chat_stream(
     let mut rx = state.events.subscribe();
     let sse_padding_enabled = pointer_core::server_config::sse_padding_enabled();
     let sse_padding_bytes = pointer_core::server_config::sse_padding_bytes();
+    let sse_padding_periodic_bytes = pointer_core::server_config::sse_padding_periodic_bytes();
+    let sse_padding_interval_ms = pointer_core::server_config::sse_padding_interval_ms();
+    let periodic_padding_enabled = sse_padding_enabled
+        && sse_padding_bytes > 0
+        && sse_padding_periodic_bytes > 0
+        && sse_padding_interval_ms > 0;
     let stream = async_stream::stream! {
         // Always emit a tiny first frame so buffering proxies (Vite / nginx)
         // flush headers immediately. Without this, clients wait until the
@@ -5647,37 +5653,70 @@ async fn chat_stream(
         if sse_padding_enabled && sse_padding_bytes > 0 {
             yield Ok(Event::default().comment("x".repeat(sse_padding_bytes)));
         }
+        // Periodic padding: small SSE frames sit in buffering proxy buffers
+        // until enough bytes accumulate; a padding comment after real events
+        // forces them out. Only fires when this connection yielded a real
+        // frame since the previous padding (`dirty`), so idle streams stay quiet.
+        let mut padding_tick = periodic_padding_enabled.then(|| {
+            let mut tick = tokio::time::interval(Duration::from_millis(sse_padding_interval_ms));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick
+        });
+        if let Some(tick) = padding_tick.as_mut() {
+            // First tick resolves immediately; the initial padding above
+            // already covered connection setup.
+            tick.tick().await;
+        }
+        let mut dirty = false;
         loop {
-            match rx.recv().await {
-                Ok(frame) => {
-                    let belongs = pointer_core::stream_broadcast::sse_subscription_matches(
-                        &conversation_id,
-                        &viewer_uid,
-                        viewer_is_admin,
-                        frame.conversation_id.as_deref(),
-                        frame.session_user_id.as_deref(),
-                        &frame.event,
-                    );
-                    if belongs {
-                        let data = serde_json::to_string(&frame.event).unwrap_or_else(|_| "{}".into());
-                        yield Ok(Event::default().event("message").data(data));
+            tokio::select! {
+                frame = rx.recv() => {
+                    match frame {
+                        Ok(frame) => {
+                            let belongs = pointer_core::stream_broadcast::sse_subscription_matches(
+                                &conversation_id,
+                                &viewer_uid,
+                                viewer_is_admin,
+                                frame.conversation_id.as_deref(),
+                                frame.session_user_id.as_deref(),
+                                &frame.event,
+                            );
+                            if belongs {
+                                dirty = true;
+                                let data = serde_json::to_string(&frame.event).unwrap_or_else(|_| "{}".into());
+                                yield Ok(Event::default().event("message").data(data));
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            // Dropped events (often Done / deltas under weak networks).
+                            // Tell the browser to reload messages + reconcile run state.
+                            log::warn!(
+                                "chat_stream lagged conversation_id={} skipped≈{}",
+                                conversation_id,
+                                skipped
+                            );
+                            dirty = true;
+                            yield Ok(
+                                Event::default()
+                                    .event("resync")
+                                    .data(format!("{{\"skipped\":{skipped}}}")),
+                            );
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    // Dropped events (often Done / deltas under weak networks).
-                    // Tell the browser to reload messages + reconcile run state.
-                    log::warn!(
-                        "chat_stream lagged conversation_id={} skipped≈{}",
-                        conversation_id,
-                        skipped
-                    );
-                    yield Ok(
-                        Event::default()
-                            .event("resync")
-                            .data(format!("{{\"skipped\":{skipped}}}")),
-                    );
+                _ = async {
+                    if let Some(tick) = padding_tick.as_mut() {
+                        tick.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if dirty {
+                        dirty = false;
+                        yield Ok(Event::default().comment("x".repeat(sse_padding_periodic_bytes)));
+                    }
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     };

@@ -390,9 +390,11 @@ skills_dir = "skills"
 # brand_icon = "/branding/logo.png"            # env POINTER_SERVER_BRAND_ICON (shared by top-left / bottom-left)
 # (the in-progress collapse bar requires "collapse execution process by default" to be enabled in assistant settings; the server does not force it)
 
-# SSE first-frame padding comment frame (tunnels buffer-type firewalls; off by default)
-# sse_padding_enabled = false   # env POINTER_SERVER_SSE_PADDING_ENABLED
-# sse_padding_bytes = 10240    # env POINTER_SERVER_SSE_PADDING_BYTES
+# SSE padding comment frame (tunnels buffer-type firewalls; off by default). Initial frame on connect; periodic padding after real events
+# sse_padding_enabled = false        # env POINTER_SERVER_SSE_PADDING_ENABLED
+# sse_padding_bytes = 10240         # env POINTER_SERVER_SSE_PADDING_BYTES
+# sse_padding_periodic_bytes = 10240 # env POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES (unset → sse_padding_bytes)
+# sse_padding_interval_ms = 3000    # env POINTER_SERVER_SSE_PADDING_INTERVAL_MS (0 disables periodic padding)
 
 # Browser CORS (off by default, same-origin only). The desktop client goes through IPC and is unaffected.
 # cors_origins = ["http://localhost:1420"]   # env POINTER_SERVER_CORS_ORIGINS
@@ -443,8 +445,10 @@ skills_dir = "skills"
 | `brand_name` | `POINTER_SERVER_BRAND_NAME` | Product name in the sidebar / top bar | `Pointer` |
 | `brand_icon` | `POINTER_SERVER_BRAND_ICON` | Logo shared by the top-left and bottom-left corners | `/app-icon.png` |
 | `app_data_dir` | `POINTER_APP_DATA_DIR` | Runtime data root directory | OS default (the same rule as the desktop `PointerApp`) |
-| `sse_padding_enabled` | `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE first-frame padding | `false` |
-| `sse_padding_bytes` | `POINTER_SERVER_SSE_PADDING_BYTES` | Padding byte count | `10240` |
+| `sse_padding_enabled` | `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE padding: initial frame + periodic padding after real events | `false` |
+| `sse_padding_bytes` | `POINTER_SERVER_SSE_PADDING_BYTES` | Initial padding byte count | `10240` |
+| `sse_padding_periodic_bytes` | `POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES` | Periodic padding byte count (falls back to `sse_padding_bytes` when unset) | same as initial |
+| `sse_padding_interval_ms` | `POINTER_SERVER_SSE_PADDING_INTERVAL_MS` | Periodic padding interval in ms (`0` disables periodic padding) | `3000` |
 | `cors_origins` | `POINTER_SERVER_CORS_ORIGINS` | Origins allowed for browser CORS | off (same-origin only) |
 
 The "when unset" column quotes the built-in defaults verbatim — the parenthesised text translates the Chinese copy the product ships with. Behaviour and the frontend contract are in [`../ui/web-branding-welcome-elapsed.md`](../../zh-CN/ui/web-branding-welcome-elapsed.md). For local Vite development the same-named `VITE_*` variables override the meta (an empty `VITE_WEB_API_BASE` goes through the same-origin `/api` proxy, avoiding cross-site cookie loss).

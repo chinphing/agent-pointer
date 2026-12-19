@@ -119,6 +119,16 @@ struct ServerSection {
     /// Default 10_240 (10 KB). Ignored when padding is disabled or zero.
     #[serde(default)]
     sse_padding_bytes: Option<usize>,
+    /// Periodic SSE padding comment size in bytes (after real events).
+    /// Maps to `POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES`.
+    /// Unset → reuse `sse_padding_bytes`.
+    #[serde(default)]
+    sse_padding_periodic_bytes: Option<usize>,
+    /// Periodic SSE padding interval in milliseconds. Maps to
+    /// `POINTER_SERVER_SSE_PADDING_INTERVAL_MS`. Default 3000; 0 disables
+    /// periodic padding (initial padding still applies).
+    #[serde(default)]
+    sse_padding_interval_ms: Option<u64>,
     /// When true, Agent `terminal` rejects `command` / `stdin` containing the
     /// literal `SESSION_USER_ID` (blocks common env overrides). Desktop client
     /// ignores this — server-only. Maps to
@@ -1066,6 +1076,18 @@ fn parse_toml_file(path: &Path, base_dir: &Path) -> Result<Vec<(String, String)>
             bytes.to_string(),
         ));
     }
+    if let Some(bytes) = parsed.server.sse_padding_periodic_bytes {
+        pairs.push((
+            "POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES".to_string(),
+            bytes.to_string(),
+        ));
+    }
+    if let Some(ms) = parsed.server.sse_padding_interval_ms {
+        pairs.push((
+            "POINTER_SERVER_SSE_PADDING_INTERVAL_MS".to_string(),
+            ms.to_string(),
+        ));
+    }
     if let Some(enabled) = parsed.server.forbid_session_user_id_in_terminal {
         pairs.push((
             "POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL".to_string(),
@@ -1236,6 +1258,26 @@ pub fn sse_padding_bytes() -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(10_240)
+}
+
+/// Periodic SSE padding comment size in bytes.
+/// Reads `POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES`; unset / invalid →
+/// falls back to [`sse_padding_bytes`].
+pub fn sse_padding_periodic_bytes() -> usize {
+    std::env::var("POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(sse_padding_bytes)
+}
+
+/// Periodic SSE padding interval in milliseconds.
+/// Reads `POINTER_SERVER_SSE_PADDING_INTERVAL_MS`; defaults to `3_000`.
+/// `0` disables periodic padding.
+pub fn sse_padding_interval_ms() -> u64 {
+    std::env::var("POINTER_SERVER_SSE_PADDING_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3_000)
 }
 
 /// Whether Agent `terminal` rejects `command` / `stdin` containing `SESSION_USER_ID`.
@@ -1975,6 +2017,62 @@ forbid_session_user_id_in_terminal = true
         std::env::set_var("POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL", "false");
         assert!(!forbid_session_user_id_in_terminal());
         std::env::remove_var("POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL");
+    }
+
+    #[test]
+    fn toml_maps_sse_padding_periodic_to_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("pointer-server.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+[server]
+sse_padding_enabled = true
+sse_padding_bytes = 8192
+sse_padding_periodic_bytes = 4096
+sse_padding_interval_ms = 1500
+"#,
+        )
+        .unwrap();
+        let pairs = parse_toml_file(&cfg, dir.path()).unwrap();
+        let map: HashMap<_, _> = pairs.into_iter().collect();
+        assert_eq!(
+            map.get("POINTER_SERVER_SSE_PADDING_BYTES")
+                .map(String::as_str),
+            Some("8192")
+        );
+        assert_eq!(
+            map.get("POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES")
+                .map(String::as_str),
+            Some("4096")
+        );
+        assert_eq!(
+            map.get("POINTER_SERVER_SSE_PADDING_INTERVAL_MS")
+                .map(String::as_str),
+            Some("1500")
+        );
+    }
+
+    #[test]
+    fn sse_padding_periodic_bytes_falls_back_to_initial_bytes() {
+        let _guard = env_guard();
+        std::env::remove_var("POINTER_SERVER_SSE_PADDING_BYTES");
+        std::env::remove_var("POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES");
+        std::env::remove_var("POINTER_SERVER_SSE_PADDING_INTERVAL_MS");
+        assert_eq!(sse_padding_bytes(), 10_240);
+        assert_eq!(sse_padding_periodic_bytes(), 10_240);
+        assert_eq!(sse_padding_interval_ms(), 3_000);
+
+        std::env::set_var("POINTER_SERVER_SSE_PADDING_BYTES", "8192");
+        assert_eq!(sse_padding_periodic_bytes(), 8192);
+        std::env::set_var("POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES", "2048");
+        assert_eq!(sse_padding_periodic_bytes(), 2048);
+        std::env::set_var("POINTER_SERVER_SSE_PADDING_INTERVAL_MS", "0");
+        assert_eq!(sse_padding_interval_ms(), 0);
+
+        std::env::remove_var("POINTER_SERVER_SSE_PADDING_BYTES");
+        std::env::remove_var("POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES");
+        std::env::remove_var("POINTER_SERVER_SSE_PADDING_INTERVAL_MS");
     }
 
     #[test]

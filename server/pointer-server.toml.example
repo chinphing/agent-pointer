@@ -113,13 +113,19 @@ skills_dir = "skills"
 # allowed_user_ids = ["your-platform-user-id"]
 # require_allowed_users = true
 #
-# SSE 首帧 padding（chat_stream 连接建立后立即发送的注释帧）：
-# 用于穿透缓冲型防火墙/反向代理，避免 SSE 流长期 (pending) 不落地。
+# SSE padding 注释帧（chat_stream 发送的注释帧）：
+# 建连时发一次首帧 padding，用于穿透缓冲型防火墙/反向代理，避免 SSE 流长期 (pending) 不落地。
 # 默认关闭；需要时显式开启 sse_padding_enabled = true（10KB / 10240 字节），
 # 或调大/调小 bytes 匹配防火墙缓冲阈值（实验值，按需调整）。
+# 开启后还会定时补发 padding（默认每 3000ms，且仅在本连接刚写出过真实事件后），
+# 避免中途小 SSE 事件卡在代理缓冲区里；interval_ms = 0 关闭定时补发。
+# periodic_bytes 不设置时复用 sse_padding_bytes。
 # sse_padding_enabled = false
 # sse_padding_bytes = 10240
-# Env override: POINTER_SERVER_SSE_PADDING_ENABLED / POINTER_SERVER_SSE_PADDING_BYTES
+# sse_padding_periodic_bytes = 10240
+# sse_padding_interval_ms = 3000
+# Env override: POINTER_SERVER_SSE_PADDING_ENABLED / POINTER_SERVER_SSE_PADDING_BYTES /
+#   POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES / POINTER_SERVER_SSE_PADDING_INTERVAL_MS
 #
 # Agent `terminal` only: reject command/stdin that contain the literal
 # SESSION_USER_ID (blocks common SESSION_USER_ID=… overrides). Default off.

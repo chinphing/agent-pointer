@@ -16,7 +16,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use super::envd_fs::EnvdFs;
+use super::envd_fs::{EnvdFs, FILES_USER};
 use super::pathmap::PathMap;
 use super::{
     Capabilities, ChildHandle, DirEntry, EnvKind, Environment, ExecOptions, ExecOutput,
@@ -48,6 +48,8 @@ pub(crate) struct EnvdEnvSpec {
     pub guest_os_hint: Option<&'static str>,
     /// 每次 exec/spawn/pty 合并的默认环境（如桌面 `DISPLAY=:99`）。
     pub default_env: BTreeMap<String, String>,
+    /// envd Process / files 的执行用户；`None` = 沿用 envd 默认（root）。
+    pub guest_user: Option<String>,
 }
 
 /// envd 数据面：一份实现，Docker / Remote 各包一层控制面。
@@ -65,6 +67,7 @@ pub(crate) struct EnvdEnv {
     capabilities: Capabilities,
     enforce_guest_map: bool,
     default_env: BTreeMap<String, String>,
+    guest_user: Option<String>,
     has_rg: bool,
     has_timeout: bool,
     /// 已知的 guest OS 标签（Docker 常量）；`None` = 首次问的时候探测。
@@ -81,6 +84,7 @@ impl std::fmt::Debug for EnvdEnv {
             .field("workspace_root", &self.workspace_root)
             .field("kind", &self.kind)
             .field("enforce_guest_map", &self.enforce_guest_map)
+            .field("guest_user", &self.guest_user)
             .finish()
     }
 }
@@ -89,7 +93,11 @@ impl EnvdEnv {
     /// 测活用 stub（不探测、不等待）。
     #[cfg(test)]
     pub(crate) fn stub_for_tests(spec: EnvdEnvSpec) -> Self {
-        let files = EnvdFs::new(&spec.envd_url).expect("stub EnvdFs");
+        let files = EnvdFs::new(
+            &spec.envd_url,
+            spec.guest_user.as_deref().unwrap_or(FILES_USER),
+        )
+        .expect("stub EnvdFs");
         let http = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(1))
             .build()
@@ -107,6 +115,7 @@ impl EnvdEnv {
             capabilities: spec.capabilities,
             enforce_guest_map: spec.enforce_guest_map,
             default_env: spec.default_env,
+            guest_user: spec.guest_user,
             has_rg: false,
             has_timeout: false,
             guest_os_hint: spec.guest_os_hint,
@@ -117,7 +126,10 @@ impl EnvdEnv {
     /// 等 `/health`，探测 `rg` / `timeout`。
     pub(crate) fn connect(spec: EnvdEnvSpec) -> Result<Self> {
         let envd_url = spec.envd_url.trim_end_matches('/').to_string();
-        let files = EnvdFs::new(&envd_url)?;
+        let files = EnvdFs::new(
+            &envd_url,
+            spec.guest_user.as_deref().unwrap_or(FILES_USER),
+        )?;
         files.wait_ready(READY_WAIT)?;
         // `reqwest::blocking` 的 ClientBuilder **默认带 30 秒总超时**
         // （`Timeout(Some(30s))`，作用于整个请求，含读 body）。Process/Start 是
@@ -143,6 +155,7 @@ impl EnvdEnv {
             capabilities: spec.capabilities,
             enforce_guest_map: spec.enforce_guest_map,
             default_env: spec.default_env,
+            guest_user: spec.guest_user,
             has_rg: false,
             has_timeout: false,
             guest_os_hint: spec.guest_os_hint,
@@ -183,7 +196,10 @@ impl EnvdEnv {
     /// 布局（工作区 / 路径表 / 能力）不变，只重建连接用的 HTTP client 与文件客户端。
     pub(crate) fn with_envd_url(&self, envd_url: &str) -> Result<Self> {
         let envd_url = envd_url.trim_end_matches('/').to_string();
-        let files = EnvdFs::new(&envd_url)?;
+        let files = EnvdFs::new(
+            &envd_url,
+            self.guest_user.as_deref().unwrap_or(FILES_USER),
+        )?;
         let http = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(None)
@@ -202,6 +218,7 @@ impl EnvdEnv {
             capabilities: self.capabilities,
             enforce_guest_map: self.enforce_guest_map,
             default_env: self.default_env.clone(),
+            guest_user: self.guest_user.clone(),
             has_rg: self.has_rg,
             has_timeout: self.has_timeout,
             guest_os_hint: self.guest_os_hint,
@@ -224,6 +241,7 @@ impl EnvdEnv {
             capabilities: self.capabilities,
             enforce_guest_map: self.enforce_guest_map,
             default_env: self.default_env.clone(),
+            guest_user: self.guest_user.clone(),
             has_rg: self.has_rg,
             has_timeout: self.has_timeout,
             guest_os_hint: self.guest_os_hint,
@@ -309,6 +327,18 @@ impl EnvdEnv {
         out
     }
 
+    fn basic_auth(&self) -> Option<String> {
+        self.guest_user.as_deref().map(basic_auth_header)
+    }
+
+    fn process_post(&self, method: &str) -> reqwest::blocking::RequestBuilder {
+        let req = self
+            .http
+            .post(format!("{}/process.Process/{method}", self.envd_url))
+            .header("Connect-Protocol-Version", "1");
+        add_auth(req, self.basic_auth().as_deref())
+    }
+
     fn run_sh(&self, script: &str) -> Result<ExecOutput> {
         self.exec(
             &["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
@@ -372,17 +402,19 @@ impl EnvdEnv {
     fn send_signal(&self, pid: u32, signal: &str) -> Result<()> {
         let http = self.http.clone();
         let url = format!("{}/process.Process/SendSignal", self.envd_url);
+        let auth = self.basic_auth();
         let body = serde_json::to_vec(&json!({
             "process": { "pid": pid },
             "signal": signal
         }))?;
         super::run_blocking(move || {
-            let resp = http
+            let req = http
                 .post(&url)
                 .header("Content-Type", "application/json")
                 .header("Connect-Protocol-Version", "1")
                 .timeout(Duration::from_secs(30))
-                .body(body)
+                .body(body);
+            let resp = add_auth(req, auth.as_deref())
                 .send()
                 .map_err(|e| super::self_heal::transport_error("envd SendSignal 请求失败", e))?;
             let status = resp.status();
@@ -508,10 +540,8 @@ impl Environment for EnvdEnv {
         let payload = serde_json::to_vec(&json!({ "process": process }))?;
         let body = encode_connect_frame(&payload);
         let resp = self
-            .http
-            .post(format!("{}/process.Process/Start", self.envd_url))
+            .process_post("Start")
             .header("Content-Type", "application/connect+json")
-            .header("Connect-Protocol-Version", "1")
             .body(body)
             .send()
             .map_err(|e| super::self_heal::transport_error("envd exec request failed", e))?;
@@ -650,10 +680,8 @@ impl Environment for EnvdEnv {
         // Start 是 server-streaming：进程活着流就一直开着，所以这里**不设总超时**。
         let payload = serde_json::to_vec(&json!({ "process": process }))?;
         let resp = self
-            .http
-            .post(format!("{}/process.Process/Start", self.envd_url))
+            .process_post("Start")
             .header("Content-Type", "application/connect+json")
-            .header("Connect-Protocol-Version", "1")
             .body(encode_connect_frame(&payload))
             .send()
             .map_err(|e| super::self_heal::transport_error("envd spawn 请求失败", e))?;
@@ -693,6 +721,7 @@ impl Environment for EnvdEnv {
         Ok(Box::new(EnvdChild {
             http: self.http.clone(),
             envd_url: self.envd_url.clone(),
+            auth: self.basic_auth(),
             pid,
             stdout_rx: rx,
             exit,
@@ -729,10 +758,8 @@ impl Environment for EnvdEnv {
                 "pty": { "size": { "cols": spec.cols.max(1), "rows": spec.rows.max(1) } }
             }))?;
             let resp = self
-                .http
-                .post(format!("{}/process.Process/Start", self.envd_url))
+                .process_post("Start")
                 .header("Content-Type", "application/connect+json")
-                .header("Connect-Protocol-Version", "1")
                 .body(encode_connect_frame(&payload))
                 .send()
                 .map_err(|e| super::self_heal::transport_error("envd pty 请求失败", e))?;
@@ -763,6 +790,7 @@ impl Environment for EnvdEnv {
             Ok(Box::new(EnvdPty {
                 http: self.http.clone(),
                 envd_url: self.envd_url.clone(),
+                auth: self.basic_auth(),
                 pid,
                 rx: Mutex::new(Some(rx)),
                 exit,
@@ -1340,6 +1368,7 @@ impl std::io::Read for ChannelReader {
 struct EnvdChild {
     http: reqwest::blocking::Client,
     envd_url: String,
+    auth: Option<String>,
     pid: u32,
     stdout_rx: Receiver<Vec<u8>>,
     exit: Arc<Mutex<Option<i32>>>,
@@ -1350,6 +1379,7 @@ struct EnvdChild {
 struct EnvdPty {
     http: reqwest::blocking::Client,
     envd_url: String,
+    auth: Option<String>,
     pid: u32,
     rx: Mutex<Option<Receiver<Vec<u8>>>>,
     exit: Arc<Mutex<Option<i32>>>,
@@ -1362,15 +1392,17 @@ impl EnvdPty {
         // reqwest::blocking on a tokio worker.
         let http = self.http.clone();
         let url = format!("{}/process.Process/{}", self.envd_url, method);
+        let auth = self.auth.clone();
         let body = serde_json::to_vec(&body)?;
         let method = method.to_string();
         super::run_blocking(move || {
-            let resp = http
+            let req = http
                 .post(&url)
                 .header("Content-Type", "application/json")
                 .header("Connect-Protocol-Version", "1")
                 .timeout(Duration::from_secs(30))
-                .body(body)
+                .body(body);
+            let resp = add_auth(req, auth.as_deref())
                 .send()
                 .map_err(|e| {
                     super::self_heal::transport_error(&format!("envd pty {method} 请求失败"), e)
@@ -1442,15 +1474,17 @@ impl EnvdChild {
         // MCP / hooks / terminal may call ChildHandle from an async worker.
         let http = self.http.clone();
         let url = format!("{}/process.Process/{}", self.envd_url, method);
+        let auth = self.auth.clone();
         let body = serde_json::to_vec(&body)?;
         let method = method.to_string();
         super::run_blocking(move || {
-            let resp = http
+            let req = http
                 .post(&url)
                 .header("Content-Type", "application/json")
                 .header("Connect-Protocol-Version", "1")
                 .timeout(Duration::from_secs(30))
-                .body(body)
+                .body(body);
+            let resp = add_auth(req, auth.as_deref())
                 .send()
                 .map_err(|e| super::self_heal::transport_error(&format!("envd {method} 请求失败"), e))?;
             let status = resp.status();
@@ -1525,6 +1559,21 @@ impl ChildHandle for EnvdChild {
         )?;
         self.alive.store(false, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+fn basic_auth_header(user: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:"));
+    format!("Basic {encoded}")
+}
+
+fn add_auth(
+    req: reqwest::blocking::RequestBuilder,
+    auth: Option<&str>,
+) -> reqwest::blocking::RequestBuilder {
+    match auth {
+        Some(auth) => req.header("Authorization", auth),
+        None => req,
     }
 }
 
@@ -1717,6 +1766,12 @@ fn unique_suffix() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn basic_auth_header_encodes_guest_user() {
+        assert_eq!(basic_auth_header("pointer"), "Basic cG9pbnRlcjo=");
+        assert_eq!(basic_auth_header("root"), "Basic cm9vdDo=");
+    }
+
     /// 回归：探测 guest OS 失败必须兜底成 **Linux**，不能回落宿主。
     ///
     /// 场景是 macOS 宿主 + 远端 Linux 沙箱：`uname` 探测失败（envd 未就绪 / 网络
@@ -1738,6 +1793,7 @@ mod tests {
             // 远端镜像不固定：强制走探测，而不是拿常量短路。
             guest_os_hint: None,
             default_env: BTreeMap::new(),
+            guest_user: None,
         });
         assert_eq!(env.guest_os(), "Linux");
     }

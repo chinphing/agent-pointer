@@ -66,9 +66,12 @@ public_url = "https://pointer.example.com"
 # Brand name / logo (optional; top-left & bottom-left share brand_icon)
 # brand_name = "财务助手"
 # brand_icon = "/branding/logo.png"
-# SSE 首帧 padding 注释帧（穿透缓冲型防火墙/反向代理；默认关闭，需要时显式开启 sse_padding_enabled = true）
+# SSE padding 注释帧（穿透缓冲型防火墙/反向代理；默认关闭，需要时显式开启 sse_padding_enabled = true）
+# 建连发首帧 padding；开启后还会在有真实事件后定时补发（默认 3000ms，0 关闭），避免中途小事件卡在代理缓冲区
 # sse_padding_enabled = false
 # sse_padding_bytes = 10240
+# sse_padding_periodic_bytes = 10240   # 不设置时复用 sse_padding_bytes
+# sse_padding_interval_ms = 3000
 # Agent terminal：禁止 command/stdin 出现 SESSION_USER_ID（默认关闭）
 # forbid_session_user_id_in_terminal = true
 app_data_dir = "/var/lib/pointer"
@@ -324,8 +327,10 @@ models = ["qwen3.5-plus"]
 | `POINTER_SERVER_TURN_ELAPSED_DONE` | 已结束回合耗时前缀（可选） | `工作` |
 | `POINTER_SERVER_BRAND_NAME` | 侧栏/顶栏产品名（可选） | `Pointer` |
 | `POINTER_SERVER_BRAND_ICON` | 左上角与左下角共用 logo（可选） | `/app-icon.png` |
-| `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE 首帧 padding（穿透缓冲型反代） | `false` |
-| `POINTER_SERVER_SSE_PADDING_BYTES` | padding 字节数 | `10240` |
+| `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE padding（穿透缓冲型反代）：建连首帧 + 有真实事件后定时补发 | `false` |
+| `POINTER_SERVER_SSE_PADDING_BYTES` | 建连首帧 padding 字节数 | `10240` |
+| `POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES` | 定时 padding 字节数（不设置时复用 `POINTER_SERVER_SSE_PADDING_BYTES`） | 同首帧字节数 |
+| `POINTER_SERVER_SSE_PADDING_INTERVAL_MS` | 定时 padding 间隔（毫秒，`0` 关闭定时补发） | `3000` |
 | `POINTER_APP_DATA_DIR` | 数据目录 | OS 默认 |
 | `POINTER_SERVER_STATIC_DIR` | Web UI `dist/` 目录 | 自动探测（含 deb 的 `/usr/share/pointer-server/dist`） |
 | `POINTER_SERVER_SKILLS_DIR` | 内置 Skills 源目录 | 自动探测（含 deb 的 `/usr/share/pointer-server/skills`） |

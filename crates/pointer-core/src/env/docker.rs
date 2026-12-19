@@ -1821,6 +1821,7 @@ fn stub_dataplane(kind: EnvKind, capabilities: Capabilities) -> EnvdEnv {
         // 镜像固定为 Linux 沙箱，不必再探一次。
         guest_os_hint: Some("Linux"),
         default_env: BTreeMap::new(),
+        guest_user: Some("pointer".to_string()),
     })
 }
 
@@ -1868,6 +1869,7 @@ fn connect_dataplane(
             // 镜像固定为 Linux 沙箱，不必再探一次。
             guest_os_hint: Some("Linux"),
             default_env,
+            guest_user: Some("pointer".to_string()),
         })
     })
 }

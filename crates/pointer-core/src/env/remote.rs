@@ -177,6 +177,7 @@ impl RemoteEnv {
                 // 远端镜像不固定，第一次问的时候探测 `uname -s`。
                 guest_os_hint: None,
                 default_env: Default::default(),
+                guest_user: None,
             })?;
             dataplane.prepare_dirs()?;
             // 额外确认 Process 可跑（health 通过不等于 Start 可用）。
@@ -216,6 +217,7 @@ impl RemoteEnv {
             // 远端镜像不固定，第一次问的时候探测 `uname -s`。
             guest_os_hint: None,
             default_env: Default::default(),
+            guest_user: None,
         })?;
         Ok(EnvdBackedEnv::new(
             RemoteControl {

@@ -690,6 +690,8 @@
       "computerBehaviorHint": "Desktop action details; pick the starting tier under Agents → Scene tiers.",
       "humanLikeMouse": "Human-like mouse",
       "humanLikeMouseHint": "Curved path with micro-jitter; off uses straight uniform motion",
+      "humanLikeMouseFluctuation": "Path fluctuation",
+      "humanLikeMouseFluctuationHint": "Bend and jitter amplitude, default 2%; higher values make paths more irregular",
       "autoSwitchMonitor": "Follow active display",
       "autoSwitchMonitorHint": "Defaults to primary; follows the window’s display after opening apps",
       "autoCompact": "Collapse to status bar while running",

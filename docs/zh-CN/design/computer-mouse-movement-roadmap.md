@@ -16,7 +16,7 @@ Standalone, extensible mouse movement for the computer agent. Path geometry and 
 | `MouseMovePathPlanner` | `(from, to)` → waypoint list (geometry only) |
 | `MouseMoveTimingPlanner` | waypoint count → per-step sleep intervals |
 | `MouseMovePlanner` | composes path + timing + optional path jitter → `MouseMovePlan` |
-| `build_move_schedule` / `execute_schedule` | flatten a plan (pre-delay / pre-jitter / waypoints / target / post-delay) into steps with delays; host backends sleep on the host |
+| `build_move_schedule` / `execute_schedule` | flatten a plan (pre-delay / pre-jitter / waypoints / target / drag release pause) into steps with delays; host backends sleep on the host |
 | `execute_move_plan` | build schedule → `execute_schedule`; shared by host path |
 | `move_with_profile` | skip-if-same → plan → schedule → execute; shared by every backend |
 | `EnigoBackend::move_to_with_profile` | read position → `move_with_profile` via enigo (local tier) |
@@ -27,9 +27,9 @@ Standalone, extensible mouse movement for the computer agent. Path geometry and 
 | Profile | When | Path | Time |
 |---------|------|------|------|
 | `MouseMoveProfile::standard()` | Default (`human_like=false`) | Straight 10 pts | 0.5–1.5s ease-out (random) |
-| `MouseMoveProfile::human_like()` | `human_like=true` or `computerHumanLike` | Bézier ~10 pts，波动率 2%（控制点偏移 = 距离×2%，最小 1px，最大 60px）+ 同比例 jitter（下限 1px，2% 时 ±1px） | 0.5–1.5s ease-in-out (random，慢起步→加速→减速) + pre-jitter（2 steps，半径随波动率缩放，2% 时 ±2px，下限 1px）+ post_delay 随机 1–2s |
-| `drag_to_start` | Drag `human_like=true` move to start | Bézier | 0.35s ease-in-out |
-| `drag_segment(true, pre_jitter)` | Drag `human_like=true` while button held | 同 `human_like()` | 同 `human_like()`（复用 profile；`pre_jitter` 可由工具参数关闭） |
+| `MouseMoveProfile::human_like()` / `human_like_with_ratio(ratio)` | `human_like=true` or `computerHumanLike` | Bézier ~10 pts，波动率取 `computerMouseFluctuationPercent`（默认 2%，0–20%；控制点偏移 = 距离×波动率，最小 1px，最大 60px）+ 同比例 jitter（下限 1px） | 0.5–1.5s ease-in-out (random，慢起步→加速→减速) + pre-jitter（2 steps，半径随波动率缩放，2% 时 ±2px，下限 1px）；普通 move/click 无 drag release pause |
+| `drag_to_start()` / `drag_to_start_with_ratio(ratio)` | Drag `human_like=true` move to start | Bézier，波动率同设置 | 0.35s ease-in-out |
+| `drag_segment(true, pre_jitter)` / `drag_segment_with_ratio(...)` | Drag `human_like=true` while button held | 同 `human_like()`，波动率同设置 | 同 `human_like()`（复用 profile；`pre_jitter` 可由工具参数关闭）；仅拖拽最后一段在松开左键前加 drag release pause 随机 1–2s |
 
 ### Click / hover flow (`actions.rs`)
 
@@ -44,8 +44,9 @@ All absolute moves go through `move_to_with_profile`. Additional delays:
 ### Configuration
 
 - **Per tool call:** optional `human_like` (bool) in `tool_args` overrides default.
-- **Settings UI:** 设置 → 执行智能体 → Computer → **人性化鼠标移动**（`computerHumanLike`，默认关闭）。
+- **Settings UI:** 设置 → 执行智能体 → Computer → **人性化鼠标移动**（`computerHumanLike`）与其后的 **轨迹波动率**（`computerMouseFluctuationPercent`，默认 2%，范围 0–20%，共享设置）。
 - **Agent config (fallback):** `computerHumanLike: "true"` in [`AGENT.md`](../../../crates/pointer-core/src/agents/computer/AGENT.md) front matter when settings cannot be loaded.
+- **Ratio source:** `actions.rs::effective_fluctuation_ratio()` 读取 `effective_settings_global().computer_mouse_fluctuation_percent` 并除以 100，传入 `human_like_with_ratio` / `drag_to_start_with_ratio` / `drag_segment_with_ratio`；`computerHumanLike=false` 时仍走 `standard()`，不读取波动率。
 
 ### Backend
 

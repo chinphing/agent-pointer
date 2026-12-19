@@ -167,6 +167,20 @@ export function clampMaxChildrenPerAgent(raw?: number): number {
   return Math.min(maxChildrenPerAgentCeiling(), Math.max(MIN_MAX_CHILDREN_PER_AGENT, n))
 }
 
+export const DEFAULT_COMPUTER_MOUSE_FLUCTUATION_PERCENT = 2
+export const MIN_COMPUTER_MOUSE_FLUCTUATION_PERCENT = 0
+export const MAX_COMPUTER_MOUSE_FLUCTUATION_PERCENT = 20
+
+export function clampComputerMouseFluctuationPercent(raw?: number): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return DEFAULT_COMPUTER_MOUSE_FLUCTUATION_PERCENT
+  const rounded = Math.round(n * 10) / 10
+  return Math.min(
+    MAX_COMPUTER_MOUSE_FLUCTUATION_PERCENT,
+    Math.max(MIN_COMPUTER_MOUSE_FLUCTUATION_PERCENT, rounded)
+  )
+}
+
 /** 写盘前收敛引用槽：有显式 id 的只留 id（思考参数不动）。 */
 function compactRefSlot(
   target: Record<string, unknown>,
@@ -330,6 +344,9 @@ function normalizeMergedSettings(s: ModelSettings, activeId: string): ModelSetti
     taskBoardShowChildBoards: migrated.taskBoardShowChildBoards === true,
     agentTaskBoardHistoryTrim: { ...(s.agentTaskBoardHistoryTrim ?? {}) },
     computerHumanLike: s.computerHumanLike === true,
+    computerMouseFluctuationPercent: clampComputerMouseFluctuationPercent(
+      s.computerMouseFluctuationPercent
+    ),
     computerDelegation: normalizeComputerDelegation(s.computerDelegation),
     computerAutoSwitchMonitor: s.computerAutoSwitchMonitor !== false,
     theme: (s.theme as ThemePreference) ?? 'system',
@@ -642,6 +659,7 @@ export const useSettingsStore = defineStore('settings', () => {
     agentDefaultModels: {},
     agentTaskBoardHistoryTrim: {},
     computerHumanLike: true,
+    computerMouseFluctuationPercent: DEFAULT_COMPUTER_MOUSE_FLUCTUATION_PERCENT,
     computerDelegation: 'confirm',
     computerAutoSwitchMonitor: true,
     agentUiOverrides: {},
@@ -981,6 +999,11 @@ export const useSettingsStore = defineStore('settings', () => {
       ),
       toolApprovalMode: mergedIn.toolApprovalMode ?? user.toolApprovalMode ?? settings.value.toolApprovalMode,
       computerHumanLike: mergedIn.computerHumanLike ?? user.computerHumanLike ?? settings.value.computerHumanLike,
+      computerMouseFluctuationPercent: clampComputerMouseFluctuationPercent(
+        mergedIn.computerMouseFluctuationPercent
+        ?? user.computerMouseFluctuationPercent
+        ?? settings.value.computerMouseFluctuationPercent
+      ),
       computerDelegation: normalizeComputerDelegation(
         mergedIn.computerDelegation ?? user.computerDelegation ?? settings.value.computerDelegation
       ),

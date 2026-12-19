@@ -54,6 +54,7 @@ pub fn apply_share_onto_user(user: &mut UserSettings, share: &UserSettings) {
     user.agent_default_models = share.agent_default_models.clone();
     user.agent_task_board_history_trim = share.agent_task_board_history_trim.clone();
     user.computer_human_like = share.computer_human_like;
+    user.computer_mouse_fluctuation_percent = share.computer_mouse_fluctuation_percent;
     user.computer_delegation = share.computer_delegation.clone();
     user.computer_show_monitor_picker = share.computer_show_monitor_picker;
     user.computer_auto_switch_monitor = share.computer_auto_switch_monitor;
@@ -609,6 +610,27 @@ mod tests {
             "显式空对象必须能清空开关表"
         );
         assert_eq!(personal.ui_locale, "zh-CN");
+    }
+
+    #[test]
+    fn mouse_fluctuation_percent_is_share_owned() {
+        let full = UserSettings {
+            computer_mouse_fluctuation_percent: 7.5,
+            ..Default::default()
+        };
+
+        let share = extract_share_slice(&full);
+        assert_eq!(share.computer_mouse_fluctuation_percent, 7.5);
+
+        let mut user = UserSettings::default();
+        apply_share_onto_user(&mut user, &share);
+        assert_eq!(user.computer_mouse_fluctuation_percent, 7.5);
+
+        clear_share_fields(&mut user);
+        assert_eq!(
+            user.computer_mouse_fluctuation_percent,
+            crate::models::DEFAULT_COMPUTER_MOUSE_FLUCTUATION_PERCENT
+        );
     }
 
     fn payload_keys(payload: &serde_json::Value) -> std::collections::HashSet<String> {

@@ -1,4 +1,5 @@
 pub use super::mouse_move::MouseMoveProfile;
+use super::mouse_move::human_like_drag_release_pause_secs;
 use super::timing::{
     COMPOSITE_ACTION_STEP_GAP_MS, POST_MOUSE_BUTTON_SETTLE_MS, SCROLL_EVENT_GAP_MS,
     SCROLL_NOTCH_STEP, SETTLE_AFTER_ABSOLUTE_MOVE_MS,
@@ -328,8 +329,9 @@ impl ActionExecutor {
         if x1 == x2 && y1 == y2 {
             return Err(anyhow!("drag start and end must differ"));
         }
+        let ratio = effective_fluctuation_ratio();
         let to_start = if human_like {
-            MouseMoveProfile::drag_to_start()
+            MouseMoveProfile::drag_to_start_with_ratio(ratio)
         } else {
             MouseMoveProfile::standard()
         };
@@ -338,11 +340,12 @@ impl ActionExecutor {
         std::thread::sleep(Duration::from_millis(50));
         self.mouse_phase_tracked(MouseButton::Left, KeyPhase::Press)?;
         std::thread::sleep(Duration::from_millis(50));
-        self.backend.move_to_with_profile(
-            x2,
-            y2,
-            MouseMoveProfile::drag_segment(human_like, pre_jitter),
-        )?;
+        let mut segment =
+            MouseMoveProfile::drag_segment_with_ratio(human_like, pre_jitter, ratio);
+        if human_like {
+            segment.exec.drag_release_pause_secs = human_like_drag_release_pause_secs();
+        }
+        self.backend.move_to_with_profile(x2, y2, segment)?;
         std::thread::sleep(Duration::from_millis(50));
         self.mouse_phase_tracked(MouseButton::Left, KeyPhase::Release)?;
         settle_after_mouse_button();
@@ -375,8 +378,9 @@ impl ActionExecutor {
             return Err(anyhow!("drag requires at least two points"));
         }
         let (x1, y1) = points[0];
+        let ratio = effective_fluctuation_ratio();
         let to_start = if human_like {
-            MouseMoveProfile::drag_to_start()
+            MouseMoveProfile::drag_to_start_with_ratio(ratio)
         } else {
             MouseMoveProfile::standard()
         };
@@ -385,12 +389,14 @@ impl ActionExecutor {
         std::thread::sleep(Duration::from_millis(50));
         self.mouse_phase_tracked(MouseButton::Left, KeyPhase::Press)?;
         std::thread::sleep(Duration::from_millis(50));
-        for &(x, y) in &points[1..] {
-            self.backend.move_to_with_profile(
-                x,
-                y,
-                MouseMoveProfile::drag_segment(human_like, pre_jitter),
-            )?;
+        let last = points.len() - 1;
+        for (idx, &(x, y)) in points.iter().enumerate().skip(1) {
+            let mut segment =
+                MouseMoveProfile::drag_segment_with_ratio(human_like, pre_jitter, ratio);
+            if human_like && idx == last {
+                segment.exec.drag_release_pause_secs = human_like_drag_release_pause_secs();
+            }
+            self.backend.move_to_with_profile(x, y, segment)?;
         }
         std::thread::sleep(Duration::from_millis(50));
         self.mouse_phase_tracked(MouseButton::Left, KeyPhase::Release)?;
@@ -781,9 +787,16 @@ impl ActionExecutor {
 }
 
 #[inline]
+fn effective_fluctuation_ratio() -> f64 {
+    let percent = crate::platform_config::effective_settings_global()
+        .computer_mouse_fluctuation_percent;
+    crate::models::clamp_computer_mouse_fluctuation_percent(percent) / 100.0
+}
+
+#[inline]
 fn move_profile_for_human_like(human_like: bool) -> MouseMoveProfile {
     if human_like {
-        MouseMoveProfile::human_like()
+        MouseMoveProfile::human_like_with_ratio(effective_fluctuation_ratio())
     } else {
         MouseMoveProfile::standard()
     }
@@ -830,8 +843,8 @@ mod tests {
             profile: MouseMoveProfile,
         ) -> Result<ActionResult> {
             self.record(format!(
-                "move_to_with_profile({},{},{:?})",
-                x, y, profile.path.strategy
+                "move_to_with_profile({},{},{:?},drag_release_pause={:.3})",
+                x, y, profile.path.strategy, profile.exec.drag_release_pause_secs
             ));
             *self.position.lock().unwrap() = (x, y);
             Ok(ActionResult::success("moved"))
@@ -1147,5 +1160,80 @@ mod tests {
         assert!(executor
             .drag_left_from_current_to(50, 60, false, true)
             .is_err());
+    }
+
+    fn drag_release_pause_of(record: &str) -> f64 {
+        record
+            .rsplit("drag_release_pause=")
+            .next()
+            .unwrap()
+            .trim_end_matches(')')
+            .parse::<f64>()
+            .unwrap()
+    }
+
+    #[test]
+    fn human_like_click_has_no_drag_release_pause() {
+        let backend = MockBackend::default();
+        let calls = backend.actions.clone();
+        let executor = ActionExecutor::new(Box::new(backend));
+        executor.click_at(10, 20, true).unwrap();
+        let calls = calls.lock().unwrap();
+        let moves: Vec<&String> = calls
+            .iter()
+            .filter(|s| s.starts_with("move_to_with_profile"))
+            .collect();
+        assert_eq!(moves.len(), 1, "{calls:?}");
+        assert_eq!(drag_release_pause_of(moves[0]), 0.0, "{calls:?}");
+    }
+
+    #[test]
+    fn human_like_drag_release_pause_only_before_release() {
+        let backend = MockBackend::default();
+        let calls = backend.actions.clone();
+        let executor = ActionExecutor::new(Box::new(backend));
+        executor.drag_left_from_to(10, 10, 100, 100, true, false).unwrap();
+        let calls = calls.lock().unwrap();
+        let moves: Vec<&String> = calls
+            .iter()
+            .filter(|s| s.starts_with("move_to_with_profile"))
+            .collect();
+        assert_eq!(moves.len(), 2, "{calls:?}");
+        assert_eq!(drag_release_pause_of(moves[0]), 0.0, "移到起点不应停顿：{calls:?}");
+        assert!(
+            (1.0..=2.0).contains(&drag_release_pause_of(moves[1])),
+            "拖拽最后一段松开前应有 1–2s drag release pause：{calls:?}"
+        );
+        let release = calls
+            .iter()
+            .position(|s| s == "mouse_phase(Left,Release)")
+            .unwrap();
+        let last_move = calls
+            .iter()
+            .rposition(|s| s.starts_with("move_to_with_profile"))
+            .unwrap();
+        assert!(last_move < release, "drag release pause 应在松开左键前：{calls:?}");
+    }
+
+    #[test]
+    fn human_like_multi_point_drag_release_pause_only_on_last_segment() {
+        let backend = MockBackend::default();
+        let calls = backend.actions.clone();
+        let executor = ActionExecutor::new(Box::new(backend));
+        executor
+            .drag_left_through_points(&[(10, 10), (50, 50), (100, 100)], true, false)
+            .unwrap();
+        let calls = calls.lock().unwrap();
+        let moves: Vec<&String> = calls
+            .iter()
+            .filter(|s| s.starts_with("move_to_with_profile"))
+            .collect();
+        assert_eq!(moves.len(), 3, "{calls:?}");
+        assert_eq!(drag_release_pause_of(moves[0]), 0.0, "{calls:?}");
+        assert_eq!(drag_release_pause_of(moves[1]), 0.0, "{calls:?}");
+        assert!(
+            (1.0..=2.0).contains(&drag_release_pause_of(moves[2])),
+            "只有最后一段加 drag release pause：{calls:?}"
+        );
     }
 }

@@ -104,6 +104,6 @@ function isActive(view: WorkspacePrimaryView): boolean {
   @apply h-4 w-4;
 }
 .workspace-rail-badge {
-  @apply absolute right-0.5 top-0.5 min-w-3.5 rounded-full bg-hover px-1 text-center text-[9px] font-medium leading-[14px] tabular-nums text-muted;
+  @apply absolute -right-[3px] -top-[3px] min-w-3.5 rounded-full bg-hover px-1 text-center text-[9px] font-medium leading-[14px] tabular-nums text-muted;
 }
 </style>

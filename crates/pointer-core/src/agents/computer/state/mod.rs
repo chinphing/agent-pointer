@@ -265,13 +265,19 @@ impl ComputerState {
         settings: &crate::models::ModelSettings,
     ) -> crate::models::ModelSettings {
         let cfg = self.effective_pipeline_config();
-        let model = cfg.pipeline_llm.model_for_phase(phase).to_string();
-        let provider = cfg.pipeline_llm.provider_for_phase(phase).to_string();
+        let model = cfg.pipeline_llm.model_for_phase(phase).trim().to_string();
+        let provider = cfg.pipeline_llm.provider_for_phase(phase).trim().to_string();
         let mut s = settings.clone();
-        if !provider.trim().is_empty() {
-            s.active_provider_id = provider.trim().to_string();
+        // 空模型 = 跟随本轮主模型：不能把 settings.model 覆盖成空串，否则
+        // verify 会带着空模型名请求（HTTP 400），并伪装成「校验跳过」。
+        // 只有阶段自己配了模型时才覆盖模型，并同时套用它的 provider；
+        // 模型为空时 provider 也沿用本轮，避免拿主模型去请求别的服务商。
+        if !model.is_empty() {
+            s.model = model;
+            if !provider.is_empty() {
+                s.active_provider_id = provider;
+            }
         }
-        s.model = model;
         // Decision keeps the round thinking that the shared session-model path
         // already applied from `agentModeLlm[agentId][mode]`; Position / Verify /
         // Locate override it with their own budget (0 = thinking off).
@@ -1121,6 +1127,50 @@ mod tests {
         assert_eq!(s.round_enable_thinking, Some(false));
         assert_eq!(s.round_thinking_budget, None);
         assert_eq!(s.round_thinking_intensity.as_deref(), Some("off"));
+    }
+
+    /// Verify 未单独配模型时必须跟随本轮主模型；旧实现会把 model 覆盖成空串，
+    /// 请求直接 400，然后被记成「verify skipped」。
+    #[test]
+    fn verify_phase_empty_model_inherits_main_model() {
+        let state = make_state();
+        let main = crate::models::ModelSettings {
+            model: "deepseek-flash".into(),
+            active_provider_id: "deepseek".into(),
+            ..Default::default()
+        };
+
+        let got = state.apply_pipeline_phase_settings(
+            "conv-verify-inherit",
+            PipelineLlmPhase::Verify,
+            &main,
+        );
+        assert_eq!(got.model, "deepseek-flash");
+        assert_eq!(got.active_provider_id, "deepseek");
+        // 默认 verify 思考强度为 off：即使模型跟随主模型，也要显式锁关思考。
+        assert!(got.round_thinking_locked);
+        assert_eq!(got.round_enable_thinking, Some(false));
+        assert_eq!(got.round_thinking_intensity.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn verify_phase_configured_model_overrides_main_model() {
+        let mut state = make_state();
+        state.pipeline_config.pipeline_llm.model_verify = "qwen3.7-flash".into();
+        state.pipeline_config.pipeline_llm.provider_verify = "qwen".into();
+        let main = crate::models::ModelSettings {
+            model: "deepseek-flash".into(),
+            active_provider_id: "deepseek".into(),
+            ..Default::default()
+        };
+
+        let got = state.apply_pipeline_phase_settings(
+            "conv-verify-own",
+            PipelineLlmPhase::Verify,
+            &main,
+        );
+        assert_eq!(got.model, "qwen3.7-flash");
+        assert_eq!(got.active_provider_id, "qwen");
     }
 
     #[test]

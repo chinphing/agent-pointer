@@ -182,7 +182,7 @@ fn build_xdotool_move_argv(schedule: &MouseMoveSchedule) -> Vec<String> {
         argv.push(step.y.to_string());
         push_sleep(&mut argv, step.delay_after_secs);
     }
-    push_sleep(&mut argv, schedule.post_delay_secs);
+    push_sleep(&mut argv, schedule.drag_release_pause_secs);
     argv
 }
 
@@ -845,7 +845,7 @@ mod tests {
             p.timing.use_random_total_duration = false;
             p.timing.total_duration_secs = 0.0;
             p.exec.pre_delay_secs = 0.0;
-            p.exec.post_delay_secs = 0.0;
+            p.exec.drag_release_pause_secs = 0.0;
             p.exec.pre_jitter_sleep_min_secs = 0.0;
             p.exec.pre_jitter_sleep_max_secs = 0.0;
             p
@@ -901,7 +901,7 @@ mod tests {
         profile.timing.use_random_total_duration = false;
         profile.timing.total_duration_secs = 0.3;
         profile.exec.pre_delay_secs = 0.05;
-        profile.exec.post_delay_secs = 0.02;
+        profile.exec.drag_release_pause_secs = 0.02;
         backend.move_to_with_profile(700, 500, profile).unwrap();
 
         let recorded = calls.lock().unwrap().clone();

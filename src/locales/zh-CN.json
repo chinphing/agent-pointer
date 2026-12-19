@@ -690,6 +690,8 @@
       "computerBehaviorHint": "桌面自动化的操作行为细节；起始档位在「智能体 → 场景档位」中选择。",
       "humanLikeMouse": "人性化鼠标移动",
       "humanLikeMouseHint": "曲线轨迹与微抖动；关闭时为直线匀速移动",
+      "humanLikeMouseFluctuation": "轨迹波动率",
+      "humanLikeMouseFluctuationHint": "曲线弯曲与微抖动的幅度，默认 2%；数值越大轨迹越不规则",
       "autoSwitchMonitor": "自动切换屏幕",
       "autoSwitchMonitorHint": "默认主屏，打开应用后跟随窗口所在显示器",
       "autoCompact": "执行时收缩为状态条",

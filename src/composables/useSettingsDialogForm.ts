@@ -36,7 +36,10 @@ import { sortComposerAgents } from '../lib/agentIcons'
 import { listAgents } from '../lib/api'
 import { usePlatformAuthStore } from '../stores/platformAuth'
 import { useChatStore } from '../stores/chat'
-import { useSettingsStore } from '../stores/settings'
+import {
+  clampComputerMouseFluctuationPercent,
+  useSettingsStore
+} from '../stores/settings'
 import { splitProviderModelValue } from '../lib/modelSelectValue'
 import {
   modelRefValue,
@@ -627,6 +630,7 @@ function createSettingsDialogForm(deps: {
   const terminalEnvRows = ref<Array<{ id: string; key: string; value: string }>>([])
   const taskBoardShowChildBoards = ref(false)
   const computerHumanLike = ref(false)
+  const computerMouseFluctuationPercent = ref(2)
   const computerDelegation = ref<ComputerDelegation>('confirm')
   const computerAutoSwitchMonitor = ref(true)
   const computerAutoCompact = ref(false)
@@ -835,6 +839,9 @@ function createSettingsDialogForm(deps: {
   }))
   taskBoardShowChildBoards.value = s.settings.taskBoardShowChildBoards === true
   computerHumanLike.value = s.settings.computerHumanLike === true
+  computerMouseFluctuationPercent.value = clampComputerMouseFluctuationPercent(
+    s.settings.computerMouseFluctuationPercent
+  )
   computerDelegation.value = s.settings.computerDelegation ?? 'confirm'
   computerAutoSwitchMonitor.value = s.settings.computerAutoSwitchMonitor !== false
   computerAutoCompact.value = s.userSettings.computerAutoCompact === true
@@ -1080,6 +1087,9 @@ function createSettingsDialogForm(deps: {
     userCodingRules: userCodingRules.value.trim(),
     toolApprovalMode: toolApprovalMode.value,
     computerHumanLike: computerHumanLike.value,
+    computerMouseFluctuationPercent: clampComputerMouseFluctuationPercent(
+      computerMouseFluctuationPercent.value
+    ),
     computerDelegation: computerDelegation.value,
     computerAutoSwitchMonitor: computerAutoSwitchMonitor.value,
     parallelToolExecutionEnabled: parallelToolExecutionEnabled.value,
@@ -1136,6 +1146,7 @@ function createSettingsDialogForm(deps: {
     s.settings.toolApprovalMode = payload.toolApprovalMode
     s.settings.agentPerformanceModes = { ...payload.agentPerformanceModes }
     s.settings.computerHumanLike = payload.computerHumanLike
+    s.settings.computerMouseFluctuationPercent = payload.computerMouseFluctuationPercent
     s.settings.computerDelegation = payload.computerDelegation
     s.settings.computerAutoSwitchMonitor = payload.computerAutoSwitchMonitor
     s.settings.fileReadMaxBytes = payload.fileReadMaxBytes
@@ -1165,6 +1176,7 @@ function createSettingsDialogForm(deps: {
     s.userSettings.toolApprovalMode = payload.toolApprovalMode
     s.userSettings.agentPerformanceModes = { ...payload.agentPerformanceModes }
     s.userSettings.computerHumanLike = payload.computerHumanLike
+    s.userSettings.computerMouseFluctuationPercent = payload.computerMouseFluctuationPercent
     s.userSettings.computerDelegation = payload.computerDelegation
     s.userSettings.computerAutoSwitchMonitor = payload.computerAutoSwitchMonitor
     s.userSettings.fileReadMaxBytes = payload.fileReadMaxBytes
@@ -1278,6 +1290,7 @@ function createSettingsDialogForm(deps: {
       parallelToolExecutionEnabled,
       maxConcurrentRuns,
       computerHumanLike,
+      computerMouseFluctuationPercent,
       computerDelegation,
       computerAutoSwitchMonitor,
       computerAutoCompact,
@@ -1350,6 +1363,7 @@ function createSettingsDialogForm(deps: {
     saveTerminalEnvRows,
     taskBoardShowChildBoards,
     computerHumanLike,
+    computerMouseFluctuationPercent,
     computerDelegation,
     computerAutoSwitchMonitor,
     computerAutoCompact,

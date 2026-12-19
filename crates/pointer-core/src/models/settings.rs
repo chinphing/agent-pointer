@@ -1722,6 +1722,12 @@ pub struct ModelSettings {
     /// When true, computer agent uses Bézier / jitter mouse paths by default (`human_like` preset).
     #[serde(default = "default_computer_human_like", rename = "computerHumanLike")]
     pub computer_human_like: bool,
+    /// Mouse path fluctuation percent for `human_like` (0–20, default 2).
+    #[serde(
+        default = "default_computer_mouse_fluctuation_percent",
+        rename = "computerMouseFluctuationPercent"
+    )]
+    pub computer_mouse_fluctuation_percent: f64,
     /// When true, Composer shows the monitor picker for the computer agent.
     #[serde(
         default = "default_computer_show_monitor_picker",
@@ -1904,6 +1910,24 @@ fn default_computer_human_like() -> bool {
     true
 }
 
+pub const DEFAULT_COMPUTER_MOUSE_FLUCTUATION_PERCENT: f64 = 2.0;
+pub const MIN_COMPUTER_MOUSE_FLUCTUATION_PERCENT: f64 = 0.0;
+pub const MAX_COMPUTER_MOUSE_FLUCTUATION_PERCENT: f64 = 20.0;
+
+fn default_computer_mouse_fluctuation_percent() -> f64 {
+    DEFAULT_COMPUTER_MOUSE_FLUCTUATION_PERCENT
+}
+
+pub fn clamp_computer_mouse_fluctuation_percent(n: f64) -> f64 {
+    if !n.is_finite() {
+        return DEFAULT_COMPUTER_MOUSE_FLUCTUATION_PERCENT;
+    }
+    n.clamp(
+        MIN_COMPUTER_MOUSE_FLUCTUATION_PERCENT,
+        MAX_COMPUTER_MOUSE_FLUCTUATION_PERCENT,
+    )
+}
+
 /// `computer` delegation strength. Global, not per-agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComputerDelegation {
@@ -1969,6 +1993,8 @@ pub fn ensure_user_settings_defaults(user: &mut UserSettings) {
         clamp_attachment_upload_max_bytes(user.attachment_upload_max_bytes);
     user.max_sub_agent_tool_rounds =
         normalize_max_sub_agent_tool_rounds(user.max_sub_agent_tool_rounds);
+    user.computer_mouse_fluctuation_percent =
+        clamp_computer_mouse_fluctuation_percent(user.computer_mouse_fluctuation_percent);
 }
 
 /// Older clients wrote a fixed qwen/deepseek triple into `agentModeLlm.computer`.
@@ -2697,6 +2723,7 @@ impl Default for ModelSettings {
             agent_default_models: HashMap::new(),
             agent_task_board_history_trim: HashMap::new(),
             computer_human_like: true,
+            computer_mouse_fluctuation_percent: default_computer_mouse_fluctuation_percent(),
             computer_show_monitor_picker: default_computer_show_monitor_picker(),
             computer_auto_switch_monitor: default_computer_auto_switch_monitor(),
             computer_paste_restore_delay_ms: default_computer_paste_restore_delay_ms(),
@@ -3142,6 +3169,11 @@ pub struct UserSettings {
     pub agent_task_board_history_trim: HashMap<String, bool>,
     #[serde(default = "default_computer_human_like", rename = "computerHumanLike")]
     pub computer_human_like: bool,
+    #[serde(
+        default = "default_computer_mouse_fluctuation_percent",
+        rename = "computerMouseFluctuationPercent"
+    )]
+    pub computer_mouse_fluctuation_percent: f64,
     #[serde(default = "default_computer_delegation", rename = "computerDelegation")]
     pub computer_delegation: String,
     #[serde(
@@ -3267,6 +3299,7 @@ impl Default for UserSettings {
             agent_default_models: default_platform_agent_models(),
             agent_task_board_history_trim: HashMap::new(),
             computer_human_like: true,
+            computer_mouse_fluctuation_percent: default_computer_mouse_fluctuation_percent(),
             computer_show_monitor_picker: default_computer_show_monitor_picker(),
             computer_auto_switch_monitor: default_computer_auto_switch_monitor(),
             agent_ui_overrides: HashMap::new(),
@@ -4385,6 +4418,9 @@ pub fn merge_user_platform(user: &UserSettings, platform: &PlatformSettings) -> 
         agent_default_models: user.agent_default_models.clone(),
         agent_task_board_history_trim: user.agent_task_board_history_trim.clone(),
         computer_human_like: user.computer_human_like,
+        computer_mouse_fluctuation_percent: clamp_computer_mouse_fluctuation_percent(
+            user.computer_mouse_fluctuation_percent,
+        ),
         computer_delegation: user.computer_delegation.clone(),
         computer_show_monitor_picker: user.computer_show_monitor_picker,
         computer_auto_switch_monitor: user.computer_auto_switch_monitor,
@@ -7282,6 +7318,32 @@ mod legacy_user_settings_tests {
     /// 旧字段（`enabledSkillIds`、`agentSkillOverrides`、`_orgOptOut:*`）已从
     /// `UserSettings` 删除：读到就忽略，下一次保存自然不再写回 —— 用户
     /// settings.json 里的残留键由此一次性清掉。
+    #[test]
+    fn mouse_fluctuation_percent_defaults_clamps_and_round_trips() {
+        let parsed: UserSettings = serde_json::from_str("{}").expect("parse defaults");
+        assert_eq!(
+            parsed.computer_mouse_fluctuation_percent,
+            DEFAULT_COMPUTER_MOUSE_FLUCTUATION_PERCENT
+        );
+
+        let mut user: UserSettings =
+            serde_json::from_str(r#"{"computerMouseFluctuationPercent":99}"#).unwrap();
+        ensure_user_settings_defaults(&mut user);
+        assert_eq!(user.computer_mouse_fluctuation_percent, 20.0);
+
+        let mut user: UserSettings =
+            serde_json::from_str(r#"{"computerMouseFluctuationPercent":-5}"#).unwrap();
+        ensure_user_settings_defaults(&mut user);
+        assert_eq!(user.computer_mouse_fluctuation_percent, 0.0);
+
+        let user = UserSettings {
+            computer_mouse_fluctuation_percent: 7.5,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&user).unwrap();
+        assert_eq!(json["computerMouseFluctuationPercent"], 7.5);
+    }
+
     #[test]
     fn legacy_skill_fields_are_ignored_and_dropped_on_rewrite() {
         let raw = r#"{"enabledSkillIds":["pdf"],"agentSkillOverrides":{"general":["docx"],"_orgOptOut:general":["travel"]}}"#;

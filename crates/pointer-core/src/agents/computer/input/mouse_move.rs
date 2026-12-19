@@ -24,11 +24,24 @@ pub const DEFAULT_PRE_JITTER_SLEEP_MAX_SECS: f64 = 0.5;
 pub const DEFAULT_PATH_JITTER_MAX_PX: f64 = 2.0;
 pub const DEFAULT_INTERVAL_PERTURB_FACTOR: f64 = 0.2;
 
+/// 拖拽最后一段结束、松开左键前的拟人停顿（1–2s）。
+pub fn human_like_drag_release_pause_secs() -> f64 {
+    1.0 + rand::thread_rng().gen::<f64>()
+}
+
 /// 波动率 → pre_jitter 半径（px）：以 12% ↔ 10px 为基准等比缩放，最低 1px。
 pub fn pre_jitter_radius_px_for_ratio(ratio: f64) -> i32 {
     let scaled = DEFAULT_PRE_JITTER_RADIUS_PX as f64
         * (ratio.max(0.0) / BASELINE_FLUCTUATION_RATIO);
     scaled.max(1.0).round() as i32
+}
+
+fn normalize_fluctuation_ratio(ratio: f64) -> f64 {
+    if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_FLUCTUATION_RATIO
+    }
 }
 
 /// Planned movement geometry only (excludes the current cursor point).
@@ -122,7 +135,7 @@ impl Default for MouseMoveTimingConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct MouseMoveExecConfig {
     pub pre_delay_secs: f64,
-    pub post_delay_secs: f64,
+    pub drag_release_pause_secs: f64,
     pub pre_jitter: bool,
     pub pre_jitter_steps: u32,
     pub pre_jitter_radius_px: i32,
@@ -136,7 +149,7 @@ impl Default for MouseMoveExecConfig {
     fn default() -> Self {
         Self {
             pre_delay_secs: 0.0,
-            post_delay_secs: 0.0,
+            drag_release_pause_secs: 0.0,
             pre_jitter: false,
             pre_jitter_steps: 2,
             pre_jitter_radius_px: pre_jitter_radius_px_for_ratio(DEFAULT_FLUCTUATION_RATIO),
@@ -168,8 +181,13 @@ impl MouseMoveProfile {
 
     /// Human-like move (Python `MouseHelper.move_to_position(human_like=True)`).
     pub fn human_like() -> Self {
-        let jitter = jitter_px_for_ratio(DEFAULT_FLUCTUATION_RATIO);
-        let post_delay_secs = 1.0 + rand::thread_rng().gen::<f64>();
+        Self::human_like_with_ratio(DEFAULT_FLUCTUATION_RATIO)
+    }
+
+    /// Human-like move with an explicit fluctuation ratio (0.02 = 2%).
+    pub fn human_like_with_ratio(fluctuation_ratio: f64) -> Self {
+        let ratio = normalize_fluctuation_ratio(fluctuation_ratio);
+        let jitter = jitter_px_for_ratio(ratio);
         Self {
             path: MouseMovePathConfig {
                 strategy: MouseMoveStrategy::Bezier,
@@ -177,7 +195,7 @@ impl MouseMoveProfile {
                 bezier: BezierPathConfig {
                     num_points: MOUSE_MOVE_DEFAULT_POINT_COUNT,
                     curvature: 1.0,
-                    fluctuation_ratio: DEFAULT_FLUCTUATION_RATIO,
+                    fluctuation_ratio: ratio,
                     bend_sign: None,
                     bend_pixels: None,
                     control_jitter_px: Some(jitter),
@@ -193,10 +211,9 @@ impl MouseMoveProfile {
             exec: MouseMoveExecConfig {
                 pre_jitter: true,
                 pre_jitter_steps: 2,
-                pre_jitter_radius_px: pre_jitter_radius_px_for_ratio(DEFAULT_FLUCTUATION_RATIO),
+                pre_jitter_radius_px: pre_jitter_radius_px_for_ratio(ratio),
                 path_jitter: true,
                 path_jitter_max_px: jitter,
-                post_delay_secs,
                 ..Default::default()
             },
         }
@@ -204,11 +221,20 @@ impl MouseMoveProfile {
 
     /// Drag: move to start (Python `drag_from_to` first segment).
     pub fn drag_to_start() -> Self {
+        Self::drag_to_start_with_ratio(DEFAULT_FLUCTUATION_RATIO)
+    }
+
+    /// Drag: move to start with an explicit fluctuation ratio.
+    pub fn drag_to_start_with_ratio(fluctuation_ratio: f64) -> Self {
+        let ratio = normalize_fluctuation_ratio(fluctuation_ratio);
         Self {
             path: MouseMovePathConfig {
                 strategy: MouseMoveStrategy::Bezier,
                 point_count: MOUSE_MOVE_DEFAULT_POINT_COUNT,
-                bezier: BezierPathConfig::default(),
+                bezier: BezierPathConfig {
+                    fluctuation_ratio: ratio,
+                    ..Default::default()
+                },
             },
             timing: MouseMoveTimingConfig {
                 duration_mode: DurationMode::Total,
@@ -231,8 +257,17 @@ impl MouseMoveProfile {
     /// toggles its pre-move jitter so callers can turn it off while the button
     /// is held.
     pub fn drag_segment(human_like: bool, pre_jitter: bool) -> Self {
+        Self::drag_segment_with_ratio(human_like, pre_jitter, DEFAULT_FLUCTUATION_RATIO)
+    }
+
+    /// Drag segment with an explicit fluctuation ratio.
+    pub fn drag_segment_with_ratio(
+        human_like: bool,
+        pre_jitter: bool,
+        fluctuation_ratio: f64,
+    ) -> Self {
         if human_like {
-            let mut profile = Self::human_like();
+            let mut profile = Self::human_like_with_ratio(fluctuation_ratio);
             profile.exec.pre_jitter = pre_jitter;
             profile
         } else {
@@ -367,7 +402,7 @@ pub struct MouseMoveStep {
 
 /// Flattened execution order of one profiled move: optional pre-delay, then
 /// pre-jitter points + path waypoints + final target, each with its post-move
-/// delay, then optional post-delay.
+/// delay, then optional drag release pause.
 ///
 /// Host backends execute this with [`execute_schedule`] (sleeping on the host
 /// between moves); backends that pay a per-call round trip (container
@@ -376,7 +411,7 @@ pub struct MouseMoveStep {
 pub struct MouseMoveSchedule {
     pub pre_delay_secs: f64,
     pub steps: Vec<MouseMoveStep>,
-    pub post_delay_secs: f64,
+    pub drag_release_pause_secs: f64,
 }
 
 fn positive_or_zero(secs: f64) -> f64 {
@@ -460,7 +495,7 @@ pub fn build_move_schedule(
     MouseMoveSchedule {
         pre_delay_secs: positive_or_zero(exec.pre_delay_secs),
         steps,
-        post_delay_secs: positive_or_zero(exec.post_delay_secs),
+        drag_release_pause_secs: positive_or_zero(exec.drag_release_pause_secs),
     }
 }
 
@@ -478,8 +513,8 @@ pub fn execute_schedule<E>(
             std::thread::sleep(Duration::from_secs_f64(step.delay_after_secs));
         }
     }
-    if schedule.post_delay_secs > 0.0 {
-        std::thread::sleep(Duration::from_secs_f64(schedule.post_delay_secs));
+    if schedule.drag_release_pause_secs > 0.0 {
+        std::thread::sleep(Duration::from_secs_f64(schedule.drag_release_pause_secs));
     }
     Ok(())
 }
@@ -787,32 +822,49 @@ mod tests {
                 profile.exec.pre_jitter_radius_px, expected_pre_jitter_radius,
                 "pre_jitter 半径应随波动率缩放"
             );
-            assert!(
-                (1.0..=2.0).contains(&profile.exec.post_delay_secs),
-                "human_like post_delay 应在 1–2s 随机范围：{}",
-                profile.exec.post_delay_secs
+            assert_eq!(
+                profile.exec.drag_release_pause_secs, 0.0,
+                "普通 move/click 不应带 drag release pause"
             );
         }
     }
 
     #[test]
-    fn human_like_post_delay_is_random_between_one_and_two_seconds() {
+    fn custom_fluctuation_ratio_scales_profile_jitter_and_pre_jitter() {
+        let ratio = 0.10;
+        for profile in [
+            MouseMoveProfile::human_like_with_ratio(ratio),
+            MouseMoveProfile::drag_segment_with_ratio(true, false, ratio),
+        ] {
+            assert!((profile.path.bezier.fluctuation_ratio - ratio).abs() < 1e-9);
+            let expected_jitter = jitter_px_for_ratio(ratio);
+            assert!((profile.path.bezier.control_jitter_px.unwrap() - expected_jitter).abs() < 1e-9);
+            assert!((profile.exec.path_jitter_max_px - expected_jitter).abs() < 1e-9);
+            assert_eq!(
+                profile.exec.pre_jitter_radius_px,
+                pre_jitter_radius_px_for_ratio(ratio)
+            );
+        }
+
+        let drag_start = MouseMoveProfile::drag_to_start_with_ratio(ratio);
+        assert!((drag_start.path.bezier.fluctuation_ratio - ratio).abs() < 1e-9);
+    }
+
+    #[test]
+    fn human_like_drag_release_pause_is_random_between_one_and_two_seconds() {
         for _ in 0..20 {
-            let p = MouseMoveProfile::human_like();
+            let delay = human_like_drag_release_pause_secs();
             assert!(
-                (1.0..=2.0).contains(&p.exec.post_delay_secs),
-                "post_delay 应在 1–2s：{}",
-                p.exec.post_delay_secs
+                (1.0..=2.0).contains(&delay),
+                "drag release pause 应在 1–2s：{delay}"
             );
         }
     }
 
     #[test]
     fn drag_segment_human_like_reuses_human_like_profile() {
-        let mut human = MouseMoveProfile::human_like();
-        let mut drag = MouseMoveProfile::drag_segment(true, true);
-        human.exec.post_delay_secs = 0.0;
-        drag.exec.post_delay_secs = 0.0;
+        let human = MouseMoveProfile::human_like();
+        let drag = MouseMoveProfile::drag_segment(true, true);
         assert_eq!(format!("{:?}", drag), format!("{:?}", human));
     }
 
@@ -820,9 +872,7 @@ mod tests {
     fn drag_segment_pre_jitter_can_be_disabled() {
         let mut expected = MouseMoveProfile::human_like();
         expected.exec.pre_jitter = false;
-        expected.exec.post_delay_secs = 0.0;
-        let mut actual = MouseMoveProfile::drag_segment(true, false);
-        actual.exec.post_delay_secs = 0.0;
+        let actual = MouseMoveProfile::drag_segment(true, false);
         assert_eq!(format!("{:?}", actual), format!("{:?}", expected));
         assert!(MouseMoveProfile::drag_segment(true, true).exec.pre_jitter);
     }
@@ -908,7 +958,7 @@ mod tests {
         };
         let exec = MouseMoveExecConfig {
             pre_delay_secs: 0.05,
-            post_delay_secs: 0.02,
+            drag_release_pause_secs: 0.02,
             pre_jitter: true,
             pre_jitter_steps: 2,
             pre_jitter_radius_px: 1,
@@ -919,7 +969,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(7);
         let schedule = build_move_schedule(&plan, (0, 0), (4, 4), &exec, &mut rng);
         assert_eq!(schedule.pre_delay_secs, 0.05);
-        assert_eq!(schedule.post_delay_secs, 0.02);
+        assert_eq!(schedule.drag_release_pause_secs, 0.02);
         // 2 个预抖动点 + 3 个路径点 + 终点
         assert_eq!(schedule.steps.len(), 6);
         assert!((schedule.steps[0].delay_after_secs - 0.01).abs() < 1e-9);

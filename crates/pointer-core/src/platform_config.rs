@@ -694,6 +694,22 @@ mod tests {
         assert!(!settings.computer_human_like);
     }
 
+    #[test]
+    fn effective_settings_global_applies_share_mouse_fluctuation_percent() {
+        let _guard = settings_test_lock();
+        replace_global_user_settings_for_test(UserSettings::default());
+        let share = UserSettings {
+            computer_mouse_fluctuation_percent: 7.5,
+            ..Default::default()
+        };
+        replace_global_share_settings_for_test(Some(share));
+
+        let settings = effective_settings_global();
+
+        replace_global_share_settings_for_test(None);
+        assert_eq!(settings.computer_mouse_fluctuation_percent, 7.5);
+    }
+
     /// 显式传入 uid 时必须读该用户自己的设置，不能退回到线程身份/默认值。
     #[test]
     fn effective_settings_global_for_uses_explicit_uid() {

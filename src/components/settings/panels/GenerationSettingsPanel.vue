@@ -8,7 +8,7 @@ import { getDispatcherQueueSnapshot } from '../../../lib/api'
 import { laneQueueLabel, shortId, triggerSourceLabel } from '../../../lib/dispatcherQueueLabels'
 import { isSameTierRef, platformMediaGenerationDefault } from '../../../lib/platformTierDefaults'
 import { resolveModelRef } from '../../../lib/modelCatalog'
-import { useSettingsStore } from '../../../stores/settings'
+import { clampComputerMouseFluctuationPercent, useSettingsStore } from '../../../stores/settings'
 
 const { t } = useI18n()
 
@@ -49,6 +49,7 @@ const {
   showTurnFileChanges,
   taskBoardShowChildBoards,
   computerHumanLike,
+  computerMouseFluctuationPercent,
   computerAutoSwitchMonitor,
   mediaImageGenerationModel,
   mediaVideoGenerationModel,
@@ -314,6 +315,26 @@ onUnmounted(() => {
               />
               <div class="settings-toggle-track" />
             </label>
+          </div>
+
+          <div class="flex items-start justify-between gap-4 py-3">
+            <div class="min-w-0">
+              <p class="text-[12px] font-medium text-foreground">{{ t('settings.desktop.humanLikeMouseFluctuation') }}</p>
+              <p class="text-[11px] text-muted mt-0.5">{{ t('settings.desktop.humanLikeMouseFluctuationHint') }}</p>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0 mt-0.5">
+              <input
+                v-model.number="computerMouseFluctuationPercent"
+                type="number"
+                min="0"
+                max="20"
+                step="0.1"
+                class="w-20 h-9 px-2 rounded-lg bg-card border border-border text-sm tabular-nums text-foreground outline-none focus:border-accent/50 transition-colors disabled:opacity-50"
+                :disabled="!computerHumanLike"
+                @blur="computerMouseFluctuationPercent = clampComputerMouseFluctuationPercent(computerMouseFluctuationPercent)"
+              />
+              <span class="text-[12px] text-muted">%</span>
+            </div>
           </div>
 
           <div class="flex items-start justify-between gap-4 py-3">

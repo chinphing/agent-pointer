@@ -746,6 +746,8 @@ export interface UserSettings {
   agentDefaultModels?: Record<string, AgentModelRef>
   agentTaskBoardHistoryTrim?: Record<string, boolean>
   computerHumanLike?: boolean
+  /** Mouse path fluctuation percent for human_like (0–20, default 2). */
+  computerMouseFluctuationPercent?: number
   /** off | confirm (default) | auto — global desktop delegation tier */
   computerDelegation?: ComputerDelegation
   computerAutoSwitchMonitor?: boolean
@@ -984,6 +986,8 @@ export interface ModelSettings {
   agentTaskBoardHistoryTrim?: Record<string, boolean>
   /** Computer agent: default human-like mouse movement (Bézier path + jitter) */
   computerHumanLike?: boolean
+  /** Mouse path fluctuation percent for human_like (0–20, default 2). */
+  computerMouseFluctuationPercent?: number
   /** off | confirm (default) | auto — global desktop delegation tier */
   computerDelegation?: ComputerDelegation
   /** Computer agent: starting tier for new conversations */

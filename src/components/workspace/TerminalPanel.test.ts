@@ -82,7 +82,8 @@ describe('TerminalPanel multi-terminal', () => {
     await settle()
     expect(panel.host.querySelectorAll('.console-tab').length).toBe(1)
     // 后端回传展开后的绝对路径时，tab 仍应归属当前工作区（否则 kill/restart 按钮禁用、新建被清理）
-    const killBtn = [...panel.host.querySelectorAll<HTMLButtonElement>('.terminal-action')].at(-1)!
+    const actions = [...panel.host.querySelectorAll<HTMLButtonElement>('.terminal-action')]
+    const killBtn = actions[actions.length - 1]!
     expect(killBtn.disabled).toBe(false)
 
     panel.host.querySelector<HTMLButtonElement>('.console-new-tab')!.click()
@@ -105,7 +106,8 @@ describe('TerminalPanel multi-terminal', () => {
     expect(panel.host.querySelectorAll('.console-tab').length).toBe(1)
     const before = panel.host.querySelector('.split-stub')!.textContent
 
-    const restartBtn = [...panel.host.querySelectorAll<HTMLButtonElement>('.terminal-action')].at(-2)!
+    const restartActions = [...panel.host.querySelectorAll<HTMLButtonElement>('.terminal-action')]
+    const restartBtn = restartActions[restartActions.length - 2]!
     restartBtn.click()
     await settle()
     await settle()
@@ -126,7 +128,8 @@ describe('TerminalPanel multi-terminal', () => {
     await settle()
     expect(panel.host.querySelector('.split-stub')!.textContent!.split(',').length).toBe(2)
 
-    const killBtn = [...panel.host.querySelectorAll<HTMLButtonElement>('.terminal-action')].at(-1)!
+    const killActions = [...panel.host.querySelectorAll<HTMLButtonElement>('.terminal-action')]
+    const killBtn = killActions[killActions.length - 1]!
     killBtn.click()
     await settle()
     await settle()

@@ -740,9 +740,10 @@ describe('WorkspacePanel launcher', () => {
     await settle()
     const item = host.querySelector<HTMLButtonElement>('.workspace-launcher .workspace-launcher-item')!
     expect(item.querySelector('span[title]')?.getAttribute('title')).toBe('docs/ui/message-turn-very-long-name.md')
+    // 前置 LRM 防止 direction: rtl 下开头的点号/字符被 bidi 重排到行尾
     const texts = [...item.querySelectorAll('span')].map(span => span.textContent)
-    expect(texts).toContain('docs/ui')
-    expect(texts).toContain('message-turn-very-long-name.md')
+    expect(texts).toContain('\u200Edocs/ui')
+    expect(texts).toContain('\u200Emessage-turn-very-long-name.md')
   })
 })
 

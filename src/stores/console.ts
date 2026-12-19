@@ -76,10 +76,21 @@ export const useConsoleStore = defineStore('workspaceConsole', () => {
       return
     }
     if (event.kind === 'console_session_exited') {
-      // Flush any buffered bytes before marking exited so the final frame shows.
+      // shell 自己退出（如输入 exit）= 终端关掉：摘掉 tab，面板/角标随之清理。
       flushPendingOutput()
-      const tab = tabs.value.find(item => item.id === event.sessionId)
-      if (tab) tab.exited = true
+      removeTab(event.sessionId)
+    }
+  }
+
+  /** 从 tabs 摘掉一条会话并修正激活会话（幂等：已被摘掉时什么都不做）。 */
+  function removeTab(sessionId: string) {
+    const index = tabs.value.findIndex(item => item.id === sessionId)
+    if (index < 0) return
+    pendingOutput.delete(sessionId)
+    writeChains.delete(sessionId)
+    tabs.value = tabs.value.filter(item => item.id !== sessionId)
+    if (activeSessionId.value === sessionId) {
+      activeSessionId.value = tabs.value[index]?.id ?? tabs.value[index - 1]?.id ?? ''
     }
   }
 
@@ -141,11 +152,7 @@ export const useConsoleStore = defineStore('workspaceConsole', () => {
       // 后端关闭失败也要把 tab 摘掉，否则角标/终端面板永远挂着一条死会话。
       console.warn('[console] close session failed', err)
     }
-    const index = tabs.value.findIndex(item => item.id === sessionId)
-    tabs.value = tabs.value.filter(item => item.id !== sessionId)
-    if (activeSessionId.value === sessionId) {
-      activeSessionId.value = tabs.value[index]?.id ?? tabs.value[index - 1]?.id ?? ''
-    }
+    removeTab(sessionId)
   }
 
   async function closeWorkspace(workspaceRoot: string) {

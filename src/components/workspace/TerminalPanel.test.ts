@@ -7,7 +7,9 @@ import { i18n } from '../../i18n'
 
 const apiMocks = vi.hoisted(() => {
   let seq = 0
+  const streamHandlers: Array<(event: unknown) => void> = []
   return {
+    streamHandlers,
     createConsoleSession: vi.fn(async (input: { workspaceRoot: string; conversationId: string }) => {
       seq += 1
       return {
@@ -21,13 +23,17 @@ const apiMocks = vi.hoisted(() => {
     closeConsoleSession: vi.fn(async () => true),
     writeConsoleSession: vi.fn(async () => undefined),
     resizeConsoleSession: vi.fn(async () => undefined),
-    onStream: vi.fn(async () => () => undefined)
+    onStream: vi.fn(async (handler: (event: unknown) => void) => {
+      streamHandlers.push(handler)
+      return () => undefined
+    })
   }
 })
 
 vi.mock('../../lib/api', () => apiMocks)
 
 import TerminalPanel from './TerminalPanel.vue'
+import { useConsoleStore } from '../../stores/console'
 
 /** TerminalPane 会动态加载 xterm，单测里用空壳替代，只验证分组/tab 行为。 */
 vi.mock('./TerminalSplitPane.vue', async () => {
@@ -71,6 +77,7 @@ describe('TerminalPanel multi-terminal', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    apiMocks.streamHandlers.length = 0
   })
   afterEach(() => {
     document.body.innerHTML = ''
@@ -169,6 +176,45 @@ describe('TerminalPanel multi-terminal', () => {
     const stubs = [...panel.host.querySelectorAll('.split-stub')]
     expect(stubs.length).toBe(1)
     expect(stubs[0]!.textContent!.split(',').filter(Boolean).length).toBe(2)
+    panel.unmount()
+  })
+
+  it('closes the tab when the shell exits (typing exit)', async () => {
+    const panel = mountPanel({ workspaceRoot: WORKSPACE_ROOT, conversationId: 'conv-1', active: true })
+    await settle()
+    await settle()
+    expect(panel.host.querySelectorAll('.console-tab').length).toBe(1)
+    const store = useConsoleStore()
+    const sessionId = store.tabs[0]!.id
+
+    const handler = apiMocks.streamHandlers[apiMocks.streamHandlers.length - 1]!
+    handler({ kind: 'console_session_exited', sessionId, workspaceRoot: WORKSPACE_ROOT, cwd: '/tmp' })
+    await settle()
+    await settle()
+    expect(store.tabs).toHaveLength(0)
+    expect(panel.host.querySelectorAll('.console-tab').length).toBe(0)
+    expect(panel.host.querySelector('.console-create-first')).toBeTruthy()
+    panel.unmount()
+  })
+
+  it('closes only the exited pane in a split and keeps the other pane alive', async () => {
+    const panel = mountPanel({ workspaceRoot: WORKSPACE_ROOT, conversationId: 'conv-1', active: true })
+    await settle()
+    await settle()
+    panel.host.querySelector<HTMLButtonElement>('.terminal-action')!.click()
+    await settle()
+    await settle()
+    const store = useConsoleStore()
+    expect(store.tabs).toHaveLength(2)
+    const exitedId = store.tabs[1]!.id
+
+    const handler = apiMocks.streamHandlers[apiMocks.streamHandlers.length - 1]!
+    handler({ kind: 'console_session_exited', sessionId: exitedId, workspaceRoot: WORKSPACE_ROOT, cwd: '/tmp' })
+    await settle()
+    await settle()
+    expect(store.tabs).toHaveLength(1)
+    expect(panel.host.querySelectorAll('.console-tab').length).toBe(1)
+    expect(panel.host.querySelector('.split-stub')!.textContent!.split(',').filter(Boolean).length).toBe(1)
     panel.unmount()
   })
 })

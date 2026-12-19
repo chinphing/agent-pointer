@@ -85,7 +85,7 @@ function isActive(view: WorkspacePrimaryView): boolean {
 .workspace-rail {
   @apply flex shrink-0 flex-col items-center gap-0.5;
   width: 34px;
-  margin: 8px 6px 12px 0;
+  margin: 0 6px 12px 0;
   padding: 4px 0;
   align-self: flex-start;
   border: 1px solid hsl(var(--border));

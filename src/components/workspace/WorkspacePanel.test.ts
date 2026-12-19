@@ -741,7 +741,7 @@ describe('WorkspacePanel launcher', () => {
     const item = host.querySelector<HTMLButtonElement>('.workspace-launcher .workspace-launcher-item')!
     expect(item.querySelector('span[title]')?.getAttribute('title')).toBe('docs/ui/message-turn-very-long-name.md')
     const texts = [...item.querySelectorAll('span')].map(span => span.textContent)
-    expect(texts).toContain('docs/ui/')
+    expect(texts).toContain('docs/ui')
     expect(texts).toContain('message-turn-very-long-name.md')
   })
 })

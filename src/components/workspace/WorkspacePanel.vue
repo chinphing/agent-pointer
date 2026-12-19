@@ -2117,17 +2117,13 @@ onBeforeUnmount(() => {
               v-for="entry in launcherResults"
               :key="entry.path"
               type="button"
-              class="workspace-launcher-item"
+              class="workspace-launcher-item workspace-launcher-result"
               @click="selectLauncherEntry(entry)"
             >
-              <component :is="entry.kind === 'file' ? File : FolderOpen" class="w-3.5 h-3.5 shrink-0 text-muted" />
-              <span class="flex min-w-0 flex-1 items-center gap-1 text-left" :title="entry.path">
-                <span
-                  v-if="splitDisplayPath(entry.path).dir"
-                  class="min-w-0 truncate text-muted"
-                  :style="{ flexShrink: 4 }"
-                >{{ splitDisplayPath(entry.path).dir }}/</span>
-                <span class="min-w-0 truncate">{{ splitDisplayPath(entry.path).name }}</span>
+              <component :is="entry.kind === 'file' ? File : FolderOpen" class="mt-0.5 w-3.5 h-3.5 shrink-0 text-muted" />
+              <span class="flex min-w-0 flex-1 flex-col text-left" :title="entry.path">
+                <span class="truncate text-foreground">{{ splitDisplayPath(entry.path).name }}</span>
+                <span v-if="splitDisplayPath(entry.path).dir" class="truncate text-[10.5px] text-muted">{{ splitDisplayPath(entry.path).dir }}</span>
               </span>
             </button>
           </template>
@@ -2589,8 +2585,9 @@ onBeforeUnmount(() => {
 .workspace-icon-btn { @apply inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-foreground; }
 .workspace-header-chip { @apply inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-hover px-1.5 text-[10.5px] leading-none text-muted transition-colors; }
 .workspace-launcher { @apply absolute left-2 top-full z-[31] mt-1 max-h-80 w-64 max-w-[calc(100%-1rem)] overflow-auto rounded-lg border border-border bg-card p-1 shadow-xl; }
-.workspace-launcher-search { @apply mb-1 flex items-center gap-1.5 rounded-md border border-border px-2 py-1.5; }
+.workspace-launcher-search { @apply -mx-1 -mt-1 mb-1 flex items-center gap-1.5 border-b border-border px-2.5 py-2; }
 .workspace-launcher-item { @apply flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-foreground hover:bg-hover; }
+.workspace-launcher-result { @apply items-start; }
 .workspace-launcher-empty { @apply flex items-center justify-center gap-2 px-2 py-3 text-[11px] text-muted; }
 .workspace-kbd { @apply shrink-0 rounded border border-border px-1 font-mono text-[10px] text-muted; }
 .workspace-segments { @apply mb-1 flex shrink-0 items-center gap-0.5 overflow-x-auto; scrollbar-width: none; }

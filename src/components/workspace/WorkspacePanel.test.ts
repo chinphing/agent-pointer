@@ -146,9 +146,16 @@ const workspacePanelStoreMock = vi.hoisted(() => ({
 
 const consoleState = vi.hoisted(() => {
   const { reactive } = require('vue') as typeof import('vue')
-  return reactive({
-    tabs: [] as Array<{ workspaceRoot: string; conversationId: string }>
+  const state = reactive({
+    tabs: [] as Array<{ id: string; workspaceRoot: string; conversationId: string; exited?: boolean }>,
+    closedIds: [] as string[],
+    close: async (id: string) => {
+      state.closedIds.push(id)
+      const index = state.tabs.findIndex(tab => tab.id === id)
+      if (index >= 0) state.tabs.splice(index, 1)
+    }
   })
+  return state
 })
 
 vi.mock('../../stores/workspacePanel', () => ({
@@ -186,6 +193,7 @@ function resetTestState() {
   chatState.generating = false
   chatState.current = null
   consoleState.tabs.length = 0
+  consoleState.closedIds.length = 0
 }
 
 /**
@@ -446,6 +454,50 @@ describe('Workspace view pill + collapsed rail', () => {
     rail!.querySelector<HTMLButtonElement>('.workspace-rail-btn')!.click()
     await settle()
     expect(workspacePanelStoreMock.setOpen).toHaveBeenCalledWith(true)
+  })
+
+  it('rail terminal badge counts only live workspace sessions and refreshes on exit/close', async () => {
+    consoleState.tabs.push({ id: 't1', workspaceRoot: '/workspace', conversationId: '' })
+    const host = mountPanel({ workspaceRoot: '/workspace', open: false })
+    await settle()
+    const terminalBtn = () =>
+      [...host.querySelectorAll<HTMLButtonElement>('.workspace-rail-btn')]
+        .find(btn => btn.getAttribute('aria-label') === t('workspace.debugTerminal'))
+    expect(terminalBtn()?.querySelector('.workspace-rail-badge')?.textContent).toBe('1')
+
+    // shell 自己退出（exited）→ 不再计入数字，胶囊上终端图标消失
+    consoleState.tabs[0]!.exited = true
+    await settle()
+    expect(terminalBtn()).toBeUndefined()
+
+    // 恢复存活 → 数字回来；关掉 tab → 数字消失
+    consoleState.tabs[0]!.exited = false
+    await settle()
+    expect(terminalBtn()?.querySelector('.workspace-rail-badge')?.textContent).toBe('1')
+    consoleState.tabs.splice(0, 1)
+    await settle()
+    expect(terminalBtn()).toBeUndefined()
+  })
+
+  it('closing the terminal view tab also closes the workspace console sessions', async () => {
+    consoleState.tabs.push({ id: 't1', workspaceRoot: '/workspace', conversationId: '' })
+    const host = mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+    host.querySelector<HTMLButtonElement>('.workspace-tab-add')!.click()
+    await settle()
+    const terminalItem = [...host.querySelectorAll<HTMLButtonElement>('.workspace-launcher-item')]
+      .find(el => el.textContent?.includes(t('workspace.launcherTerminal')))!
+    terminalItem.click()
+    await settle()
+
+    const terminalTab = [...host.querySelectorAll<HTMLButtonElement>('.workspace-view-tab')]
+      .find(tab => tab.textContent?.includes(t('workspace.debugTerminal')))!
+    terminalTab.querySelector<SVGElement>('.tab-close')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await settle()
+    expect(consoleState.closedIds).toContain('t1')
+    expect(consoleState.tabs).toHaveLength(0)
+    expect([...host.querySelectorAll<HTMLButtonElement>('.workspace-view-tab')]
+      .some(tab => tab.textContent?.includes(t('workspace.debugTerminal')))).toBe(false)
   })
 
   it('keeps Changes and Terminal as separate view tabs opened from the + launcher', async () => {

@@ -138,14 +138,16 @@ const { t } = useI18n()
 const chat = useChatStore()
 const consoleStore = useConsoleStore()
 
-/** 当前工作区+会话下已开启的终端会话数（与 TerminalPanel 的 workspaceTabs 口径一致）。 */
-const terminalCount = computed(() =>
+/** 当前工作区+会话下的终端会话 tab（含已退出、留给用户看输出/重启的；与 TerminalPanel 的 workspaceTabs 口径一致）。 */
+const workspaceConsoleTabs = computed(() =>
   consoleStore.tabs.filter(
     tab =>
       tab.workspaceRoot === props.workspaceRoot &&
       tab.conversationId === (props.conversationId ?? '')
-  ).length
+  )
 )
+/** 角标数字 = 还活着的终端会话数；shell 已退出的 tab 不再计数。 */
+const terminalCount = computed(() => workspaceConsoleTabs.value.filter(tab => !tab.exited).length)
 const WIDTH_STORAGE_KEY = 'pointer.workspacePanel.width'
 /** Activity rail width incl. its right margin (floating capsule, collapsed or expanded). */
 const RAIL_WIDTH = 40
@@ -804,6 +806,11 @@ function closeViewTab(view: WorkspacePrimaryView) {
   const index = viewTabs.value.indexOf(view)
   if (index < 0) return
   removeViewTab(view)
+  // 关「调试终端」视图 tab = 关终端：连同该工作区+会话的终端会话一起关掉，
+  // 否则会话留在后台活着，收起态胶囊上的终端数字/图标永远消不掉。
+  if (view === 'terminal') {
+    for (const tab of workspaceConsoleTabs.value) void consoleStore.close(tab.id)
+  }
   if (activeView.value === view) {
     const neighbor = viewTabs.value[index - 1] ?? viewTabs.value[index] ?? 'files'
     activatePrimaryView(neighbor)
@@ -1954,12 +1961,17 @@ watch(
     }
   }
 )
-watch(terminalCount, (next, previous) => {
-  if (previous > 0 && next === 0) {
-    if (activeView.value === 'terminal') activeView.value = 'files'
-    removeViewTab('terminal')
+// 终端 tab 全部关掉 → 收起调试终端视图 tab。
+// 用「所有终端 tab 数」而不是角标数：shell 自己退出（exited）时 tab 还留着看输出，视图不能跟着被摘掉。
+watch(
+  () => workspaceConsoleTabs.value.length,
+  (next, previous) => {
+    if (previous > 0 && next === 0) {
+      if (activeView.value === 'terminal') activeView.value = 'files'
+      removeViewTab('terminal')
+    }
   }
-})
+)
 watch(desktopAvailable, (available, wasAvailable) => {
   if (wasAvailable && !available) {
     if (activeView.value === 'desktop') activeView.value = 'files'

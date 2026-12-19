@@ -135,7 +135,12 @@ export const useConsoleStore = defineStore('workspaceConsole', () => {
     if (!tab) return
     pendingOutput.delete(sessionId)
     writeChains.delete(sessionId)
-    await closeConsoleSession(sessionId)
+    try {
+      await closeConsoleSession(sessionId)
+    } catch (err) {
+      // 后端关闭失败也要把 tab 摘掉，否则角标/终端面板永远挂着一条死会话。
+      console.warn('[console] close session failed', err)
+    }
     const index = tabs.value.findIndex(item => item.id === sessionId)
     tabs.value = tabs.value.filter(item => item.id !== sessionId)
     if (activeSessionId.value === sessionId) {

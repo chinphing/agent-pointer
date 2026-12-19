@@ -82,9 +82,17 @@ pub(super) async fn run_provider_stream_round(
     drop(input.injected_tail);
     drop(input.system_prompts);
 
+    // 新 task 不会继承 task-local 回合快照；流式任务里的日志/调试开关会读设置，
+    // 丢了身份就会回落到默认值。
+    let turn_snapshot = crate::env::session_snapshot::current();
     let send_handle = tokio::spawn(async move {
-        prov.stream_chat_wired(wire, tx, cancel_clone, Some(dump_lbl.as_str()))
-            .await
+        let run = prov.stream_chat_wired(wire, tx, cancel_clone, Some(dump_lbl.as_str()));
+        match turn_snapshot {
+            Some(snapshot) => {
+                crate::env::session_snapshot::run_scoped((*snapshot).clone(), run).await
+            }
+            None => run.await,
+        }
     });
 
     let mut buffers = StreamRoundBuffers::default();

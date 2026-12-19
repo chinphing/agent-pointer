@@ -66,8 +66,20 @@ pub fn effective_settings_global_for(uid: Option<&str>) -> ModelSettings {
     {
         storage::forbid_settings_read("platform_config::effective_settings_global_for");
     }
-    let mut user = test_user_settings_or_default();
-    if let Some(uid) = uid.map(str::trim).filter(|uid| !uid.is_empty()) {
+    let uid = uid.map(str::trim).filter(|uid| !uid.is_empty());
+    // 显式传入的 uid 必须参与基座用户设置加载；只叠 runtime overlay 会让后台
+    // 线程拿到默认值（历史上 maxToolRounds 变 5000、computerHumanLike 失效都源于此）。
+    let mut user = match uid {
+        Some(uid) => storage::load_user_settings_for(uid).unwrap_or_else(|err| {
+            log::warn!("user-settings: load {uid} failed: {err:#}");
+            UserSettings::default()
+        }),
+        None => test_user_settings_or_default(),
+    };
+    if let Some(share) = effective_share_settings_for_global() {
+        crate::share_settings::apply_share_onto_user(&mut user, &share);
+    }
+    if let Some(uid) = uid {
         storage::apply_user_runtime_overlay(&mut user, uid);
     }
     let platform = GLOBAL_PLATFORM_CONFIG
@@ -77,8 +89,33 @@ pub fn effective_settings_global_for(uid: Option<&str>) -> ModelSettings {
     finalize_merged_settings(merge_user_platform(&user, &platform))
 }
 
+/// 组织共享层（`share_settings.json`）覆盖到全局有效设置。
+///
+/// 工具调用常跑在没有会话身份的后台线程上，`storage::load_user_settings()`
+/// 会退回默认值；共享层是组织策略的唯一事实源，必须在这里叠加，否则界面
+/// 管理员改的 `computerHumanLike` 等字段会被默认值悄悄覆盖。
+fn effective_share_settings_for_global() -> Option<UserSettings> {
+    #[cfg(test)]
+    {
+        GLOBAL_SHARE_SETTINGS_FOR_TEST
+            .get()
+            .and_then(|g| g.read().clone())
+    }
+    #[cfg(not(test))]
+    {
+        if storage::share_settings_seeded() {
+            Some(storage::load_share_settings())
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 static GLOBAL_USER_SETTINGS_FOR_TEST: OnceLock<RwLock<UserSettings>> = OnceLock::new();
+
+#[cfg(test)]
+static GLOBAL_SHARE_SETTINGS_FOR_TEST: OnceLock<RwLock<Option<UserSettings>>> = OnceLock::new();
 
 /// Serialize tests that mutate process-global user settings / platform config
 /// (terminalEnvOverrides etc.). Tests that write these globals must hold this
@@ -98,6 +135,15 @@ pub fn replace_global_user_settings_for_test(user: UserSettings) {
         return;
     }
     let _ = GLOBAL_USER_SETTINGS_FOR_TEST.set(RwLock::new(user));
+}
+
+#[cfg(test)]
+pub fn replace_global_share_settings_for_test(share: Option<UserSettings>) {
+    if let Some(g) = GLOBAL_SHARE_SETTINGS_FOR_TEST.get() {
+        *g.write() = share;
+        return;
+    }
+    let _ = GLOBAL_SHARE_SETTINGS_FOR_TEST.set(RwLock::new(share));
 }
 
 #[cfg(test)]
@@ -629,6 +675,43 @@ fn resolve_llm_provider_id(
 mod tests {
     use super::*;
     use crate::models::UserSettings;
+
+    /// 界面管理员关闭 `computerHumanLike` 后写到 share 层；工具线程没有会话身份，
+    /// 全局有效设置也必须拿到 share 的 false，而不是用户层默认的 true。
+    #[test]
+    fn effective_settings_global_applies_share_human_like() {
+        let _guard = settings_test_lock();
+        replace_global_user_settings_for_test(UserSettings::default());
+        let share = UserSettings {
+            computer_human_like: false,
+            ..Default::default()
+        };
+        replace_global_share_settings_for_test(Some(share));
+
+        let settings = effective_settings_global();
+
+        replace_global_share_settings_for_test(None);
+        assert!(!settings.computer_human_like);
+    }
+
+    /// 显式传入 uid 时必须读该用户自己的设置，不能退回到线程身份/默认值。
+    #[test]
+    fn effective_settings_global_for_uses_explicit_uid() {
+        let _guard = settings_test_lock();
+        let _data = crate::test_support::isolate_app_data_dir();
+        let _tier = crate::env::TestTierOverride::set(crate::env::provider::Tier::Headless);
+        replace_global_user_settings_for_test(UserSettings::default());
+        replace_global_share_settings_for_test(None);
+
+        let user = UserSettings {
+            debug_menus_enabled: true,
+            ..Default::default()
+        };
+        crate::storage::save_user_settings_for("alice", &user).expect("save user settings");
+
+        let settings = effective_settings_global_for(Some("alice"));
+        assert!(settings.debug_menus_enabled);
+    }
 
     fn qwen_template() -> crate::platform_auth::PlatformProviderTemplate {
         crate::platform_auth::PlatformProviderTemplate {

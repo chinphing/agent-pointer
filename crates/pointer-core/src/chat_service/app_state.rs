@@ -2033,12 +2033,13 @@ impl AppState {
     pub fn effective_settings_view_for(&self, uid: Option<&str>) -> EffectiveSettingsView {
         let mut user = self.load_user_settings_for(uid);
         let platform = self.platform_config.read().clone();
-        let mut merged = self.effective_settings();
+        // `merged` 必须和 `user` 用同一个显式 uid；走 `effective_settings()`
+        // 会在后台线程退回 thread-local 身份，读成默认值。
+        let merged = self.effective_settings_for(uid);
         // 运行时设置按用户覆盖：读取和保存同源。uid 由调用方显式给出，
         // 后台线程 / 桌面命令线程上不再靠 thread-local 或进程级登录态猜。
         if let Some(uid) = uid.map(str::trim).filter(|uid| !uid.is_empty()) {
             storage::apply_user_runtime_overlay(&mut user, uid);
-            storage::apply_user_runtime_overlay_to_model_settings(&mut merged, uid);
         }
         // 两个身份各自独立：平台管理员只认会话票，本地管理员看入口 / 名单 /
         // standalone 运维会话。`can_edit_platform` 是写入闸门，取两者之或。

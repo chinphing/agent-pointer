@@ -16,8 +16,11 @@ Standalone, extensible mouse movement for the computer agent. Path geometry and 
 | `MouseMovePathPlanner` | `(from, to)` → waypoint list (geometry only) |
 | `MouseMoveTimingPlanner` | waypoint count → per-step sleep intervals |
 | `MouseMovePlanner` | composes path + timing + optional path jitter → `MouseMovePlan` |
-| `execute_move_plan` | pre-delay / pre-jitter → waypoint moves + sleeps → final `move_abs` at target |
-| `EnigoBackend::move_to_with_profile` | read position → plan → execute via enigo |
+| `build_move_schedule` / `execute_schedule` | flatten a plan (pre-delay / pre-jitter / waypoints / target / post-delay) into steps with delays; host backends sleep on the host |
+| `execute_move_plan` | build schedule → `execute_schedule`; shared by host path |
+| `move_with_profile` | skip-if-same → plan → schedule → execute; shared by every backend |
+| `EnigoBackend::move_to_with_profile` | read position → `move_with_profile` via enigo (local tier) |
+| `SandboxActionBackend::move_to_with_profile` | read container pointer → `plan_move_with_profile` → whole schedule as one `xdotool mousemove … sleep …` command (container tier) |
 
 ### Profiles
 
@@ -25,7 +28,8 @@ Standalone, extensible mouse movement for the computer agent. Path geometry and 
 |---------|------|------|------|
 | `MouseMoveProfile::standard()` | Default (`human_like=false`) | Straight 10 pts | 0.5–1.5s ease-out (random) |
 | `MouseMoveProfile::human_like()` | `human_like=true` or `computerHumanLike` | Bézier ~10 pts + path jitter | 0.5–1.5s ease-out (random) + pre-jitter (2 steps) |
-| `drag_to_start` / `drag_segment` | Drag with `human_like` | Bézier | 0.35s / 0.45s ease-in-out (+ perturb on drag segment) |
+| `drag_to_start` | Drag `human_like=true` move to start | Bézier | 0.35s ease-in-out |
+| `drag_segment(true, pre_jitter)` | Drag `human_like=true` while button held | 同 `human_like()` | 同 `human_like()`（复用 profile；`pre_jitter` 可由工具参数关闭） |
 
 ### Click / hover flow (`actions.rs`)
 
@@ -45,7 +49,9 @@ All absolute moves go through `move_to_with_profile`. Additional delays:
 
 ### Backend
 
-- **enigo** `move_mouse(Abs)` on macOS / Windows / Linux (HID-level synthetic events).
+- **enigo** `move_mouse(Abs)` on macOS / Windows / Linux (HID-level synthetic events) — local tier (`LocalControl`).
+- **容器 desktop 档位** (`SandboxControl`) 的鼠标动作走同一个 `ActionExecutor`：`SandboxActionBackend` 把整条移动时间表拼成一条 `xdotool mousemove … sleep …` 命令一次提交（不按 waypoint 逐次 exec），轨迹 / 节拍 / 拖拽 `pre_jitter` 与 local 完全一致（`human_like` 取 `computerHumanLike` 设置）。
+- **remote** (`RemoteControl`, OSWorld) 直接发 pyautogui 脚本，不使用这套 profile。
 - Prompt `human_like` is wired in `tool_mouse`, `tool_composite`, `tool_modified_click`.
 
 ## Tunables (`timing.rs` / `mouse_move.rs`)

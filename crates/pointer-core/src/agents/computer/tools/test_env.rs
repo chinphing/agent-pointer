@@ -12,7 +12,7 @@ use crate::env::{
 };
 use anyhow::Result;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// 镜像里两个真实存在的条目：`google-chrome`（声明 `StartupWMClass=google-chrome`，
 /// `Exec` 指向 `/usr/bin/chromium`）与 `xterm`（声明 `StartupWMClass=XTerm`）。
@@ -36,6 +36,9 @@ pub(crate) struct ContainerTestEnv {
     home: PathBuf,
     data: PathBuf,
     skills: PathBuf,
+    /// 每次 `exec` 收到的 argv（按调用顺序）。鼠标轨迹类用例据此断言
+    /// 容器里实际跑了哪些 `xdotool` 命令。
+    calls: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 impl ContainerTestEnv {
@@ -47,7 +50,13 @@ impl ContainerTestEnv {
             home: PathBuf::from("/home/pointer"),
             data: PathBuf::from("/home/pointer/.pointer"),
             skills: PathBuf::from("/skills"),
+            calls: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// 已执行的 `exec` 调用记录（共享句柄，可随时读取）。
+    pub(crate) fn calls(&self) -> Arc<Mutex<Vec<Vec<String>>>> {
+        self.calls.clone()
     }
 
     /// 登记成某个会话的执行环境（容器档位）。
@@ -107,6 +116,7 @@ impl Environment for ContainerTestEnv {
     /// 按整条 argv 匹配而不是最后一段：`getmouselocation --shell` 的最后一段是
     /// `--shell`，只看最后一段会漏。
     fn exec(&self, argv: &[String], _opts: ExecOptions) -> Result<ExecOutput> {
+        self.calls.lock().unwrap().push(argv.to_vec());
         let cmdline = argv.join(" ");
         if cmdline.contains("getdisplaygeometry") {
             return Ok(Self::ok(DISPLAY_GEOMETRY));

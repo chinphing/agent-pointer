@@ -88,9 +88,9 @@ impl ComputerControl for LocalControl {
         Ok(())
     }
 
-    fn drag_to(&self, x: i32, y: i32) -> Result<()> {
+    fn drag_to(&self, x: i32, y: i32, pre_jitter: bool) -> Result<()> {
         self.exec()
-            .drag_left_from_current_to(x, y, self.human_like)?;
+            .drag_left_from_current_to(x, y, self.human_like, pre_jitter)?;
         Ok(())
     }
 
@@ -355,7 +355,7 @@ mod tests {
     fn drag_to_starts_from_the_current_pointer() {
         let (c, calls) = control();
         c.move_to(100, 200).unwrap();
-        c.drag_to(300, 400).unwrap();
+        c.drag_to(300, 400, true).unwrap();
         let log = recorded(&calls);
         assert!(log.contains(&"move_to(100,200)".to_string()));
         assert!(log.contains(&"mouse_down(left)".to_string()));

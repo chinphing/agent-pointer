@@ -207,24 +207,16 @@ impl MouseMoveProfile {
     }
 
     /// Drag: segment while button held.
-    pub fn drag_segment(human_like: bool) -> Self {
+    ///
+    /// With `human_like` on, this is the standard [`Self::human_like`] profile
+    /// (same path, timing, and jitter as a normal human-like move); `pre_jitter`
+    /// toggles its pre-move jitter so callers can turn it off while the button
+    /// is held.
+    pub fn drag_segment(human_like: bool, pre_jitter: bool) -> Self {
         if human_like {
-            Self {
-                path: MouseMovePathConfig {
-                    strategy: MouseMoveStrategy::Bezier,
-                    point_count: MOUSE_MOVE_DEFAULT_POINT_COUNT,
-                    bezier: BezierPathConfig::default(),
-                },
-                timing: MouseMoveTimingConfig {
-                    duration_mode: DurationMode::TotalPerturb,
-                    total_duration_secs: 0.45,
-                    use_random_total_duration: false,
-                    ease_in_out: true,
-                    interval_perturb_factor: 0.15,
-                    ..Default::default()
-                },
-                exec: MouseMoveExecConfig::default(),
-            }
+            let mut profile = Self::human_like();
+            profile.exec.pre_jitter = pre_jitter;
+            profile
         } else {
             Self {
                 path: MouseMovePathConfig {
@@ -346,6 +338,134 @@ impl MouseMovePlanner {
     }
 }
 
+/// One absolute pointer move in a flattened schedule.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MouseMoveStep {
+    pub x: i32,
+    pub y: i32,
+    /// Seconds to wait after issuing this move.
+    pub delay_after_secs: f64,
+}
+
+/// Flattened execution order of one profiled move: optional pre-delay, then
+/// pre-jitter points + path waypoints + final target, each with its post-move
+/// delay, then optional post-delay.
+///
+/// Host backends execute this with [`execute_schedule`] (sleeping on the host
+/// between moves); backends that pay a per-call round trip (container
+/// `xdotool`) can translate the whole schedule into a single command instead.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MouseMoveSchedule {
+    pub pre_delay_secs: f64,
+    pub steps: Vec<MouseMoveStep>,
+    pub post_delay_secs: f64,
+}
+
+fn positive_or_zero(secs: f64) -> f64 {
+    if secs.is_finite() && secs > 0.0 {
+        secs
+    } else {
+        0.0
+    }
+}
+
+/// Generate the pre-jitter points (with their post-move sleeps) in RNG order.
+pub fn pre_jitter_schedule(
+    current: (i32, i32),
+    jitter_radius_px: i32,
+    steps: u32,
+    sleep_min: f64,
+    sleep_max: f64,
+    rng: &mut impl Rng,
+) -> Vec<MouseMoveStep> {
+    let radius = jitter_radius_px.max(1);
+    let count = steps.max(1);
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let dx: i32 = rng.gen_range(-radius..=radius);
+        let dy: i32 = rng.gen_range(-radius..=radius);
+        let sleep_secs = if sleep_max > sleep_min {
+            sleep_min + rng.gen::<f64>() * (sleep_max - sleep_min)
+        } else {
+            sleep_min
+        };
+        out.push(MouseMoveStep {
+            x: current.0 + dx,
+            y: current.1 + dy,
+            delay_after_secs: positive_or_zero(sleep_secs),
+        });
+    }
+    out
+}
+
+/// Flatten a movement plan into the exact sequence [`execute_move_plan`] runs.
+pub fn build_move_schedule(
+    plan: &MouseMovePlan,
+    from: (i32, i32),
+    target: (i32, i32),
+    exec: &MouseMoveExecConfig,
+    rng: &mut impl Rng,
+) -> MouseMoveSchedule {
+    debug_assert_eq!(
+        plan.path.points.len(),
+        plan.timing.step_intervals_secs.len()
+    );
+    let mut steps = Vec::new();
+    if exec.pre_jitter {
+        steps.extend(pre_jitter_schedule(
+            from,
+            exec.pre_jitter_radius_px,
+            exec.pre_jitter_steps,
+            exec.pre_jitter_sleep_min_secs,
+            exec.pre_jitter_sleep_max_secs,
+            rng,
+        ));
+    }
+    for ((x, y), dt) in plan
+        .path
+        .points
+        .iter()
+        .copied()
+        .zip(plan.timing.step_intervals_secs.iter().copied())
+    {
+        steps.push(MouseMoveStep {
+            x,
+            y,
+            delay_after_secs: positive_or_zero(dt),
+        });
+    }
+    steps.push(MouseMoveStep {
+        x: target.0,
+        y: target.1,
+        delay_after_secs: 0.0,
+    });
+    MouseMoveSchedule {
+        pre_delay_secs: positive_or_zero(exec.pre_delay_secs),
+        steps,
+        post_delay_secs: positive_or_zero(exec.post_delay_secs),
+    }
+}
+
+/// Execute a flattened schedule by sleeping on the host between moves.
+pub fn execute_schedule<E>(
+    schedule: &MouseMoveSchedule,
+    mut move_abs: impl FnMut(i32, i32) -> Result<(), E>,
+) -> Result<(), E> {
+    if schedule.pre_delay_secs > 0.0 {
+        std::thread::sleep(Duration::from_secs_f64(schedule.pre_delay_secs));
+    }
+    for step in &schedule.steps {
+        move_abs(step.x, step.y)?;
+        if step.delay_after_secs > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(step.delay_after_secs));
+        }
+    }
+    if schedule.post_delay_secs > 0.0 {
+        std::thread::sleep(Duration::from_secs_f64(schedule.post_delay_secs));
+    }
+    Ok(())
+}
+
 /// Execute a movement plan with optional pre-jitter / delays.
 pub fn execute_move_plan<E>(
     plan: &MouseMovePlan,
@@ -355,49 +475,63 @@ pub fn execute_move_plan<E>(
     mut move_abs: impl FnMut(i32, i32) -> Result<(), E>,
     rng: &mut impl Rng,
 ) -> Result<(), E> {
-    if exec.pre_delay_secs > 0.0 {
-        std::thread::sleep(Duration::from_secs_f64(exec.pre_delay_secs));
-    }
-    if exec.pre_jitter {
-        pre_jitter_near_cursor_from(
-            from,
-            exec.pre_jitter_radius_px,
-            exec.pre_jitter_steps,
-            exec.pre_jitter_sleep_min_secs,
-            exec.pre_jitter_sleep_max_secs,
-            &mut move_abs,
-            rng,
-        )?;
-    }
-
-    debug_assert_eq!(
-        plan.path.points.len(),
-        plan.timing.step_intervals_secs.len()
-    );
-    for ((x, y), dt) in plan
-        .path
-        .points
-        .iter()
-        .copied()
-        .zip(plan.timing.step_intervals_secs.iter().copied())
-    {
-        move_abs(x, y)?;
-        if dt.is_finite() && dt > 0.0 {
-            std::thread::sleep(Duration::from_secs_f64(dt));
-        }
-    }
-    move_abs(target.0, target.1)?;
+    let schedule = build_move_schedule(plan, from, target, exec, rng);
+    execute_schedule(&schedule, &mut move_abs)?;
     debug!(
         "mouse move: final perception event at ({}, {}) ({} path points)",
         target.0,
         target.1,
         plan.path.points.len()
     );
-
-    if exec.post_delay_secs > 0.0 {
-        std::thread::sleep(Duration::from_secs_f64(exec.post_delay_secs));
-    }
     Ok(())
+}
+
+/// Plan one profiled move and flatten it into an executable schedule.
+///
+/// Returns `None` when the pointer already sits on `target` and the profile has
+/// no pre-jitter (nothing to do).
+pub fn plan_move_with_profile(
+    from: (i32, i32),
+    target: (i32, i32),
+    profile: MouseMoveProfile,
+    rng: &mut impl Rng,
+) -> Option<(MouseMovePlan, MouseMoveSchedule)> {
+    if from == target && !profile.exec.pre_jitter {
+        return None;
+    }
+    let planner = MouseMovePlanner::from_profile(profile);
+    let exec_cfg = profile.exec;
+    let plan = planner.plan(from, target, rng);
+    let schedule = build_move_schedule(&plan, from, target, &exec_cfg, rng);
+    Some((plan, schedule))
+}
+
+/// Plan and execute one profiled pointer move from `from` to `target`.
+///
+/// Returns `None` when the pointer already sits on `target` and the profile has
+/// no pre-jitter (nothing to do); otherwise the plan that was executed.
+///
+/// Every backend that can issue an absolute pointer move (host enigo, container
+/// xdotool) goes through this so path geometry, easing, jitter and timing stay
+/// identical across tiers.
+pub fn move_with_profile<E>(
+    from: (i32, i32),
+    target: (i32, i32),
+    profile: MouseMoveProfile,
+    mut move_abs: impl FnMut(i32, i32) -> Result<(), E>,
+    rng: &mut impl Rng,
+) -> Result<Option<MouseMovePlan>, E> {
+    let Some((plan, schedule)) = plan_move_with_profile(from, target, profile, rng) else {
+        return Ok(None);
+    };
+    execute_schedule(&schedule, &mut move_abs)?;
+    debug!(
+        "mouse move: final perception event at ({}, {}) ({} path points)",
+        target.0,
+        target.1,
+        plan.path.points.len()
+    );
+    Ok(Some(plan))
 }
 
 /// Random normal-offset jitter on interior path points (Python `_add_path_jitter`).
@@ -481,20 +615,17 @@ pub fn pre_jitter_near_cursor_from<E>(
     mut move_abs: impl FnMut(i32, i32) -> Result<(), E>,
     rng: &mut impl Rng,
 ) -> Result<(), E> {
-    let radius = jitter_radius_px.max(1);
-    for _ in 0..steps.max(1) {
-        let dx: i32 = rng.gen_range(-radius..=radius);
-        let dy: i32 = rng.gen_range(-radius..=radius);
-        let cx = current.0 + dx;
-        let cy = current.1 + dy;
-        move_abs(cx, cy)?;
-        let sleep_secs = if sleep_max > sleep_min {
-            sleep_min + rng.gen::<f64>() * (sleep_max - sleep_min)
-        } else {
-            sleep_min
-        };
-        if sleep_secs > 0.0 {
-            std::thread::sleep(Duration::from_secs_f64(sleep_secs));
+    for step in pre_jitter_schedule(
+        current,
+        jitter_radius_px,
+        steps,
+        sleep_min,
+        sleep_max,
+        rng,
+    ) {
+        move_abs(step.x, step.y)?;
+        if step.delay_after_secs > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(step.delay_after_secs));
         }
     }
     Ok(())
@@ -607,6 +738,25 @@ mod tests {
     }
 
     #[test]
+    fn drag_segment_human_like_reuses_human_like_profile() {
+        assert_eq!(
+            format!("{:?}", MouseMoveProfile::drag_segment(true, true)),
+            format!("{:?}", MouseMoveProfile::human_like())
+        );
+    }
+
+    #[test]
+    fn drag_segment_pre_jitter_can_be_disabled() {
+        let mut expected = MouseMoveProfile::human_like();
+        expected.exec.pre_jitter = false;
+        assert_eq!(
+            format!("{:?}", MouseMoveProfile::drag_segment(true, false)),
+            format!("{:?}", expected)
+        );
+        assert!(MouseMoveProfile::drag_segment(true, true).exec.pre_jitter);
+    }
+
+    #[test]
     fn standard_profile_ten_linear_waypoints() {
         let mut rng = StdRng::seed_from_u64(1);
         let planner = MouseMovePlanner::from_profile(MouseMoveProfile::standard());
@@ -641,6 +791,44 @@ mod tests {
         let out = add_path_jitter(&points, 3.0, &mut rng);
         assert_eq!(out.first(), Some(&(0, 0)));
         assert_eq!(out.last(), Some(&(100, 0)));
+    }
+
+    #[test]
+    fn schedule_flattens_pre_jitter_waypoints_final_target_and_delays() {
+        let plan = MouseMovePlan {
+            path: MouseMovePath {
+                points: vec![(1, 1), (2, 2), (3, 3)],
+            },
+            timing: MouseMoveTimingPlan {
+                step_intervals_secs: vec![0.1, 0.2, 0.0],
+            },
+        };
+        let exec = MouseMoveExecConfig {
+            pre_delay_secs: 0.05,
+            post_delay_secs: 0.02,
+            pre_jitter: true,
+            pre_jitter_steps: 2,
+            pre_jitter_radius_px: 1,
+            pre_jitter_sleep_min_secs: 0.01,
+            pre_jitter_sleep_max_secs: 0.01,
+            ..Default::default()
+        };
+        let mut rng = StdRng::seed_from_u64(7);
+        let schedule = build_move_schedule(&plan, (0, 0), (4, 4), &exec, &mut rng);
+        assert_eq!(schedule.pre_delay_secs, 0.05);
+        assert_eq!(schedule.post_delay_secs, 0.02);
+        // 2 个预抖动点 + 3 个路径点 + 终点
+        assert_eq!(schedule.steps.len(), 6);
+        assert!((schedule.steps[0].delay_after_secs - 0.01).abs() < 1e-9);
+        assert!((schedule.steps[1].delay_after_secs - 0.01).abs() < 1e-9);
+        assert_eq!((schedule.steps[2].x, schedule.steps[2].y), (1, 1));
+        assert!((schedule.steps[2].delay_after_secs - 0.1).abs() < 1e-9);
+        assert_eq!((schedule.steps[3].x, schedule.steps[3].y), (2, 2));
+        assert!((schedule.steps[3].delay_after_secs - 0.2).abs() < 1e-9);
+        assert_eq!((schedule.steps[4].x, schedule.steps[4].y), (3, 3));
+        assert_eq!(schedule.steps[4].delay_after_secs, 0.0);
+        assert_eq!((schedule.steps[5].x, schedule.steps[5].y), (4, 4));
+        assert_eq!(schedule.steps[5].delay_after_secs, 0.0);
     }
 
     #[test]

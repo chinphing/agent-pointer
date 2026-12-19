@@ -161,7 +161,10 @@ pub trait ComputerControl: Send + Sync {
     fn double_click(&self, x: i32, y: i32) -> Result<()>;
 
     /// `DRAG_TO` — drag from the current pointer to `(x, y)`.
-    fn drag_to(&self, x: i32, y: i32) -> Result<()>;
+    ///
+    /// `pre_jitter` toggles the human-like pre-move cursor jitter on the held
+    /// segment; backends without human-like movement ignore it.
+    fn drag_to(&self, x: i32, y: i32, pre_jitter: bool) -> Result<()>;
 
     /// `SCROLL` — horizontal `dx`, vertical `dy`.
     fn scroll(&self, dx: i32, dy: i32) -> Result<()>;
@@ -273,7 +276,7 @@ mod tests {
         fn double_click(&self, _x: i32, _y: i32) -> Result<()> {
             Ok(())
         }
-        fn drag_to(&self, _x: i32, _y: i32) -> Result<()> {
+        fn drag_to(&self, _x: i32, _y: i32, _pre_jitter: bool) -> Result<()> {
             Ok(())
         }
         fn scroll(&self, _dx: i32, _dy: i32) -> Result<()> {

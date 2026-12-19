@@ -56,7 +56,9 @@ and same-named elements confuse it).
 - **`mouse_drag_from_to_at`** takes **two** pairs, because a drag has two ends:
   `from_target_desc` + `from_bbox` (what to grab) and `to_target_desc` +
   `to_bbox` (where to drop). Both ends are grounded separately, so both must be
-  described — a bare point is not enough.
+  described — a bare point is not enough. Optional **`pre_jitter`** (default
+  **`true`**) adds a small cursor jitter around the grab point before the drag;
+  pass **`false`** when it shifts the grab point or breaks the selection.
 
   ```json
   {"from_target_desc": "report.pdf on the desktop", "from_bbox": [62, 278, 99, 333],

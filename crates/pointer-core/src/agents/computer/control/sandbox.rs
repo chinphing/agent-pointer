@@ -8,22 +8,35 @@
 //! 这里 `xdotool getdisplaygeometry` 与 `import -window root` 都取自同一个
 //! X screen，天然对齐。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 
-use super::super::input::actions::MouseButton;
+use super::super::input::actions::{
+    ActionBackend, ActionExecutor, ActionResult, KeyPhase, MouseButton,
+};
+use super::super::input::mouse_move::{
+    plan_move_with_profile, MouseMoveProfile, MouseMoveSchedule,
+};
 use super::ComputerControl;
+use crate::agents::computer::tools::args_util::effective_human_like_default;
 use crate::env::{Environment, ExecOptions};
 
 /// 通过执行环境自己的 `exec` 驱动那块桌面的控制后端。
 ///
 /// 不绑定 Docker：任何 `capabilities().desktop == true` 的环境（本地容器、
 /// 将来的远程沙箱）都走这里；环境差异只在 `exec` 的实现里。
+///
+/// 鼠标动作与宿主走同一套 [`ActionExecutor`]（拟人轨迹、点击节拍、拖拽
+/// `pre_jitter`），底层由 [`SandboxActionBackend`] 把整条移动轨迹拼成一条
+/// 容器内的 `xdotool mousemove … sleep …` 命令一次提交。键盘/剪贴板仍走容器
+/// 自己的 `xdotool` / `xclip`。
 pub struct SandboxControl {
     env: Arc<dyn Environment>,
     display: String,
+    executor: Arc<Mutex<ActionExecutor>>,
+    human_like: bool,
 }
 
 /// 桌面档位每条 `exec` 的兜底超时。
@@ -66,42 +79,241 @@ fn parse_root_window_id(raw: &[u8]) -> Option<u64> {
     u64::from_str_radix(hex, 16).ok()
 }
 
-impl SandboxControl {
-    pub fn new(env: Arc<dyn Environment>) -> Self {
-        Self {
-            env,
-            display: ":99".to_string(),
+/// 跑一条容器内命令，非零退出码转成错误（带上 stderr）。
+///
+/// `retryable` 决定数据面自愈能不能在「请求没送达」时重放这次调用。桌面**写**
+/// 操作必须传 `false`：连接级失败本来没执行过，重放没有副作用问题；但重建后
+/// 桌面是**新的**，把点击重放到空白桌面等于对着空气乱点——用户看到的是「点了
+/// 没反应」，比直接报错更难查。读操作（截图 / 取几何 / 取焦点窗口）照常可重试。
+fn sandbox_run_with(env: &dyn Environment, argv: &[&str], retryable: bool) -> Result<Vec<u8>> {
+    let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    let mut opts = ExecOptions::new().with_timeout(DESKTOP_OP_TIMEOUT);
+    if !retryable {
+        opts = opts.without_retry();
+    }
+    let out = env.exec(&argv, opts)?;
+    if out.timed_out {
+        bail!(
+            "容器内命令超时（{:?}，多半是后台进程握着管道或 X 无响应）：{}",
+            DESKTOP_OP_TIMEOUT,
+            argv.join(" ")
+        );
+    }
+    if out.status != 0 {
+        bail!(
+            "容器内命令失败（{}）: {}",
+            argv.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out.stdout)
+}
+
+/// 读操作：允许自愈重试。
+fn sandbox_run(env: &dyn Environment, argv: &[&str]) -> Result<Vec<u8>> {
+    sandbox_run_with(env, argv, true)
+}
+
+/// 写操作：禁止自愈重试（重建后桌面是新的）。
+fn sandbox_run_write(env: &dyn Environment, argv: &[&str]) -> Result<Vec<u8>> {
+    sandbox_run_with(env, argv, false)
+}
+
+fn sandbox_run_ok_write(env: &dyn Environment, argv: &[&str]) -> Result<()> {
+    sandbox_run_write(env, argv).map(|_| ())
+}
+
+/// 读容器桌面的指针位置（`xdotool getmouselocation --shell`）。
+fn sandbox_read_cursor_position(env: &dyn Environment) -> Result<(i32, i32)> {
+    let out = sandbox_run(env, &["xdotool", "getmouselocation", "--shell"])?;
+    let text = String::from_utf8_lossy(&out);
+    let mut x = None;
+    let mut y = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("X=") {
+            x = v.trim().parse().ok();
+        } else if let Some(v) = line.strip_prefix("Y=") {
+            y = v.trim().parse().ok();
+        }
+    }
+    match (x, y) {
+        (Some(x), Some(y)) => Ok((x, y)),
+        _ => bail!("getmouselocation 输出无法解析: {text}"),
+    }
+}
+
+fn button_number(button: MouseButton) -> &'static str {
+    match button {
+        MouseButton::Left => "1",
+        MouseButton::Right => "3",
+        MouseButton::Middle => "2",
+    }
+}
+
+/// `ActionBackend` 的容器实现：把 [`ActionExecutor`] 的鼠标原语翻成 `xdotool`。
+///
+/// 轨迹（Bézier / 直线 / 抖动）和节拍全部由 [`ActionExecutor`] 与
+/// [`super::super::input::mouse_move`] 决定，这里只负责把整条时间表翻成一条
+/// `xdotool mousemove … sleep …` 命令（一次 exec，省掉逐点往返）。
+/// 键盘不走这里——[`SandboxControl`] 自己直接驱动 `xdotool`（焦点校验、剪贴板
+/// 粘贴非 ASCII）。
+struct SandboxActionBackend {
+    env: Arc<dyn Environment>,
+}
+
+/// 把一条移动时间表拼成单条 `xdotool` 链式命令：
+/// `xdotool [sleep pre] mousemove x y sleep dt mousemove … [sleep post]`。
+///
+/// `xdotool` 按顺序执行链上的子命令，`sleep` 支持小数秒；整条轨迹只走一次
+/// `env.exec`，不再按 waypoint 往返。
+fn build_xdotool_move_argv(schedule: &MouseMoveSchedule) -> Vec<String> {
+    fn push_sleep(argv: &mut Vec<String>, secs: f64) {
+        if secs > 0.0 {
+            argv.push("sleep".to_string());
+            argv.push(format!("{secs:.6}"));
         }
     }
 
-    /// 跑一条容器内命令，非零退出码转成错误（带上 stderr）。
-    ///
-    /// `retryable` 决定数据面自愈能不能在「请求没送达」时重放这次调用。桌面**写**
-    /// 操作必须传 `false`：连接级失败本来没执行过，重放没有副作用问题；但重建后
-    /// 桌面是**新的**，把点击重放到空白桌面等于对着空气乱点——用户看到的是「点了
-    /// 没反应」，比直接报错更难查。读操作（截图 / 取几何 / 取焦点窗口）照常可重试。
+    let mut argv = vec!["xdotool".to_string()];
+    push_sleep(&mut argv, schedule.pre_delay_secs);
+    for step in &schedule.steps {
+        argv.push("mousemove".to_string());
+        argv.push(step.x.to_string());
+        argv.push(step.y.to_string());
+        push_sleep(&mut argv, step.delay_after_secs);
+    }
+    push_sleep(&mut argv, schedule.post_delay_secs);
+    argv
+}
+
+impl SandboxActionBackend {
+    fn click_button(&self, button: MouseButton) -> Result<ActionResult> {
+        sandbox_run_ok_write(
+            self.env.as_ref(),
+            &["xdotool", "click", button_number(button)],
+        )?;
+        Ok(ActionResult::success("click"))
+    }
+
+    fn wheel_clicks(&self, button: &str, notches: i32) -> Result<ActionResult> {
+        for _ in 0..notches.unsigned_abs() {
+            sandbox_run_ok_write(self.env.as_ref(), &["xdotool", "click", button])?;
+        }
+        Ok(ActionResult::success(format!("scrolled {notches} notches")))
+    }
+}
+
+impl ActionBackend for SandboxActionBackend {
+    fn click(&self) -> Result<ActionResult> {
+        self.click_button(MouseButton::Left)
+    }
+
+    fn double_click(&self) -> Result<ActionResult> {
+        sandbox_run_ok_write(
+            self.env.as_ref(),
+            &["xdotool", "click", "--repeat", "2", "1"],
+        )?;
+        Ok(ActionResult::success("double-click"))
+    }
+
+    fn right_click(&self) -> Result<ActionResult> {
+        self.click_button(MouseButton::Right)
+    }
+
+    fn move_to_with_profile(
+        &self,
+        x: i32,
+        y: i32,
+        profile: MouseMoveProfile,
+    ) -> Result<ActionResult> {
+        let from = self.get_position()?;
+        let target = (x, y);
+        let mut rng = rand::thread_rng();
+        let Some((plan, schedule)) = plan_move_with_profile(from, target, profile, &mut rng)
+        else {
+            return Ok(ActionResult::success(format!(
+                "Move skipped (already at ({}, {}))",
+                x, y
+            )));
+        };
+        let argv = build_xdotool_move_argv(&schedule);
+        let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        sandbox_run_ok_write(self.env.as_ref(), &argv_refs)?;
+        let total_secs: f64 = plan.timing.step_intervals_secs.iter().sum();
+        Ok(ActionResult::success(format!(
+            "Moved to ({}, {}) with {} points over {:.2}s",
+            x,
+            y,
+            plan.path.points.len(),
+            total_secs
+        )))
+    }
+
+    /// X11 滚轮：4/5 上下，6/7 左右。正数 = 上/右（与 pyautogui 一致）。
+    fn scroll(&self, lines: i32) -> Result<ActionResult> {
+        let button = if lines >= 0 { "4" } else { "5" };
+        self.wheel_clicks(button, lines)
+    }
+
+    fn scroll_horizontal(&self, lines: i32) -> Result<ActionResult> {
+        let button = if lines >= 0 { "7" } else { "6" };
+        self.wheel_clicks(button, lines)
+    }
+
+    /// 容器键盘由 [`SandboxControl`] 直接驱动（焦点校验 / 剪贴板粘贴），不经
+    /// `ActionExecutor`；调用到说明走错路径，报错而不是静默丢弃。
+    fn type_text(&self, _text: &str) -> Result<ActionResult> {
+        bail!("容器键盘不走 ActionBackend（由 SandboxControl 直接驱动 xdotool）")
+    }
+
+    fn hotkey(&self, _keys: &[&str]) -> Result<ActionResult> {
+        bail!("容器键盘不走 ActionBackend（由 SandboxControl 直接驱动 xdotool）")
+    }
+
+    fn get_position(&self) -> Result<(i32, i32)> {
+        sandbox_read_cursor_position(self.env.as_ref())
+    }
+
+    fn key_phase(&self, _name: &str, _phase: KeyPhase) -> Result<ActionResult> {
+        bail!("容器键盘不走 ActionBackend（由 SandboxControl 直接驱动 xdotool）")
+    }
+
+    fn mouse_phase(&self, button: MouseButton, phase: KeyPhase) -> Result<ActionResult> {
+        let verb = match phase {
+            KeyPhase::Press => "mousedown",
+            KeyPhase::Release => "mouseup",
+        };
+        sandbox_run_ok_write(
+            self.env.as_ref(),
+            &["xdotool", verb, button_number(button)],
+        )?;
+        Ok(ActionResult::success(format!("{verb} {}", button.as_str())))
+    }
+}
+
+impl SandboxControl {
+    pub fn new(env: Arc<dyn Environment>) -> Self {
+        Self::with_human_like(env, effective_human_like_default())
+    }
+
+    /// 指定 `human_like` 的构造入口（与宿主 `LocalControl::new(executor, human_like)`
+    /// 同义；生产由 [`Self::new`] 从设置读取）。
+    pub fn with_human_like(env: Arc<dyn Environment>, human_like: bool) -> Self {
+        let backend = SandboxActionBackend { env: env.clone() };
+        Self {
+            env,
+            display: ":99".to_string(),
+            executor: Arc::new(Mutex::new(ActionExecutor::new(Box::new(backend)))),
+            human_like,
+        }
+    }
+
+    fn exec(&self) -> std::sync::MutexGuard<'_, ActionExecutor> {
+        self.executor.lock().unwrap()
+    }
+
     fn run_with(&self, argv: &[&str], retryable: bool) -> Result<Vec<u8>> {
-        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-        let mut opts = ExecOptions::new().with_timeout(DESKTOP_OP_TIMEOUT);
-        if !retryable {
-            opts = opts.without_retry();
-        }
-        let out = self.env.exec(&argv, opts)?;
-        if out.timed_out {
-            bail!(
-                "容器内命令超时（{:?}，多半是后台进程握着管道或 X 无响应）：{}",
-                DESKTOP_OP_TIMEOUT,
-                argv.join(" ")
-            );
-        }
-        if out.status != 0 {
-            bail!(
-                "容器内命令失败（{}）: {}",
-                argv.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(out.stdout)
+        sandbox_run_with(self.env.as_ref(), argv, retryable)
     }
 
     /// 读操作：允许自愈重试。
@@ -181,19 +393,12 @@ impl SandboxControl {
         };
         Ok(mapped.to_string())
     }
-
-    fn button_number(button: MouseButton) -> &'static str {
-        match button {
-            MouseButton::Left => "1",
-            MouseButton::Right => "3",
-            MouseButton::Middle => "2",
-        }
-    }
 }
 
 impl ComputerControl for SandboxControl {
     fn move_to(&self, x: i32, y: i32) -> Result<()> {
-        self.run_ok_write(&["xdotool", "mousemove", &x.to_string(), &y.to_string()])
+        self.exec().move_to(x, y, self.human_like)?;
+        Ok(())
     }
 
     fn click(
@@ -203,27 +408,27 @@ impl ComputerControl for SandboxControl {
         y: Option<i32>,
         clicks: u32,
     ) -> Result<()> {
-        if !(1..=2).contains(&clicks) {
-            bail!("容器桌面只支持单击/双击（收到 clicks={clicks}）");
+        let exec = self.exec();
+        match (x, y) {
+            (Some(x), Some(y)) => {
+                exec.click_button_at(button, x, y, clicks, self.human_like)?;
+            }
+            (None, None) => {
+                exec.click_button_here(button, clicks)?;
+            }
+            _ => return Err(anyhow!("click needs both x and y, or neither")),
         }
-        if let (Some(x), Some(y)) = (x, y) {
-            self.move_to(x, y)?;
-        }
-        self.run_ok_write(&[
-            "xdotool",
-            "click",
-            "--repeat",
-            &clicks.to_string(),
-            Self::button_number(button),
-        ])
+        Ok(())
     }
 
     fn mouse_down(&self, button: MouseButton) -> Result<()> {
-        self.run_ok_write(&["xdotool", "mousedown", Self::button_number(button)])
+        self.exec().mouse_phase(button, KeyPhase::Press)?;
+        Ok(())
     }
 
     fn mouse_up(&self, button: MouseButton) -> Result<()> {
-        self.run_ok_write(&["xdotool", "mouseup", Self::button_number(button)])
+        self.exec().mouse_phase(button, KeyPhase::Release)?;
+        Ok(())
     }
 
     fn release_stranded_input(&self) -> Result<()> {
@@ -238,30 +443,23 @@ impl ComputerControl for SandboxControl {
     }
 
     fn right_click(&self, x: i32, y: i32) -> Result<()> {
-        self.click(MouseButton::Right, Some(x), Some(y), 1)
+        self.exec().right_click_at(x, y, self.human_like)?;
+        Ok(())
     }
 
     fn double_click(&self, x: i32, y: i32) -> Result<()> {
-        self.click(MouseButton::Left, Some(x), Some(y), 2)
+        self.exec().double_click_at(x, y, self.human_like)?;
+        Ok(())
     }
 
-    fn drag_to(&self, x: i32, y: i32) -> Result<()> {
-        self.mouse_down(MouseButton::Left)?;
-        let moved = self.move_to(x, y);
-        let released = self.mouse_up(MouseButton::Left);
-        moved.and(released)
+    fn drag_to(&self, x: i32, y: i32, pre_jitter: bool) -> Result<()> {
+        self.exec()
+            .drag_left_from_current_to(x, y, self.human_like, pre_jitter)?;
+        Ok(())
     }
 
     fn scroll(&self, dx: i32, dy: i32) -> Result<()> {
-        // X11 滚轮：4/5 上下，6/7 左右。每格一次 click。
-        for _ in 0..dy.unsigned_abs() {
-            let button = if dy > 0 { "4" } else { "5" };
-            self.run_ok_write(&["xdotool", "click", button])?;
-        }
-        for _ in 0..dx.unsigned_abs() {
-            let button = if dx > 0 { "7" } else { "6" };
-            self.run_ok_write(&["xdotool", "click", button])?;
-        }
+        self.exec().scroll_at_current_notches(dx, dy)?;
         Ok(())
     }
 
@@ -399,21 +597,7 @@ impl ComputerControl for SandboxControl {
     }
 
     fn cursor_position(&self) -> Result<(i32, i32)> {
-        let out = self.run(&["xdotool", "getmouselocation", "--shell"])?;
-        let text = String::from_utf8_lossy(&out);
-        let mut x = None;
-        let mut y = None;
-        for line in text.lines() {
-            if let Some(v) = line.strip_prefix("X=") {
-                x = v.trim().parse().ok();
-            } else if let Some(v) = line.strip_prefix("Y=") {
-                y = v.trim().parse().ok();
-            }
-        }
-        match (x, y) {
-            (Some(x), Some(y)) => Ok((x, y)),
-            _ => bail!("getmouselocation 输出无法解析: {text}"),
-        }
+        sandbox_read_cursor_position(self.env.as_ref())
     }
 
     /// 容器桌面只有一块虚拟屏：编号固定，尺寸取自 X screen 本身。
@@ -437,6 +621,7 @@ impl ComputerControl for SandboxControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::computer::tools::test_env::ContainerTestEnv;
     use crate::env::LocalEnv;
 
     #[test]
@@ -633,5 +818,169 @@ mod tests {
             Some(0x21f)
         );
         assert_eq!(parse_root_window_id(b""), None);
+    }
+
+    /// 从一条 `xdotool` 链式命令里解析出所有 `mousemove x y` 点。
+    fn xdotool_moves(argv: &[String]) -> Vec<(i32, i32)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < argv.len() {
+            if argv[i] == "mousemove" && i + 2 < argv.len() {
+                out.push((argv[i + 1].parse().unwrap(), argv[i + 2].parse().unwrap()));
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// 容器里的拟人移动复用宿主的轨迹规划：整条轨迹（逐点 waypoint，不是一步
+    /// 跳到终点）合并成**一次** `xdotool` 链式命令提交；`pre_jitter` 开关正好
+    /// 多出/少掉 `pre_jitter_steps` 个预抖动点。
+    #[test]
+    fn sandbox_backend_uses_the_shared_human_like_planner() {
+        fn instant(profile: MouseMoveProfile) -> MouseMoveProfile {
+            let mut p = profile;
+            p.timing.use_random_total_duration = false;
+            p.timing.total_duration_secs = 0.0;
+            p.exec.pre_delay_secs = 0.0;
+            p.exec.post_delay_secs = 0.0;
+            p.exec.pre_jitter_sleep_min_secs = 0.0;
+            p.exec.pre_jitter_sleep_max_secs = 0.0;
+            p
+        }
+
+        let moves = |pre_jitter: bool| {
+            let env = Arc::new(ContainerTestEnv::new());
+            let calls = env.calls();
+            let backend = SandboxActionBackend { env };
+            let mut profile = instant(MouseMoveProfile::human_like());
+            profile.exec.pre_jitter = pre_jitter;
+            backend.move_to_with_profile(700, 500, profile).unwrap();
+            let recorded = calls.lock().unwrap().clone();
+            let move_calls: Vec<&Vec<String>> = recorded
+                .iter()
+                .filter(|argv| argv.iter().any(|arg| arg == "mousemove"))
+                .collect();
+            assert_eq!(
+                move_calls.len(),
+                1,
+                "整条轨迹必须合并成一次 exec，不能逐点发：{recorded:?}"
+            );
+            assert!(
+                !move_calls[0].iter().any(|arg| arg == "sleep"),
+                "instant profile 不该带 sleep：{move_calls:?}"
+            );
+            xdotool_moves(move_calls[0])
+        };
+
+        let plain = moves(false);
+        let jittered = moves(true);
+        assert!(
+            plain.len() > 3,
+            "必须逐点移动而不是一步跳到终点：{plain:?}"
+        );
+        assert_eq!(plain.last(), Some(&(700, 500)));
+        assert_eq!(jittered.last(), Some(&(700, 500)));
+        assert_eq!(
+            jittered.len(),
+            plain.len() + MouseMoveProfile::human_like().exec.pre_jitter_steps as usize,
+            "pre_jitter 开启应多出预抖动点"
+        );
+    }
+
+    /// 有耗时的移动把每个 waypoint 后的等待写成同一条 xdotool 命令里的
+    /// `sleep <secs>`，总时长与原规划一致（不在宿主逐点 sleep）。
+    #[test]
+    fn sandbox_move_batches_waypoint_sleeps_into_one_command() {
+        let env = Arc::new(ContainerTestEnv::new());
+        let calls = env.calls();
+        let backend = SandboxActionBackend { env };
+        let mut profile = MouseMoveProfile::standard();
+        profile.timing.use_random_total_duration = false;
+        profile.timing.total_duration_secs = 0.3;
+        profile.exec.pre_delay_secs = 0.05;
+        profile.exec.post_delay_secs = 0.02;
+        backend.move_to_with_profile(700, 500, profile).unwrap();
+
+        let recorded = calls.lock().unwrap().clone();
+        let move_calls: Vec<&Vec<String>> = recorded
+            .iter()
+            .filter(|argv| argv.iter().any(|arg| arg == "mousemove"))
+            .collect();
+        assert_eq!(move_calls.len(), 1, "整条轨迹必须一次提交：{recorded:?}");
+        let argv = move_calls[0];
+        let moves = xdotool_moves(argv);
+        assert_eq!(moves.len(), 11, "10 个直线点 + 终点：{moves:?}");
+        assert_eq!(moves.last(), Some(&(700, 500)));
+        let sleeps: Vec<f64> = argv
+            .windows(2)
+            .filter(|pair| pair[0] == "sleep")
+            .map(|pair| pair[1].parse::<f64>().unwrap())
+            .collect();
+        // pre 0.05 + 10 个点间隔（合计 0.3）+ post 0.02
+        assert_eq!(sleeps.len(), 12, "sleep 数不对：{argv:?}");
+        assert!((sleeps[0] - 0.05).abs() < 1e-5);
+        let total: f64 = sleeps.iter().sum();
+        assert!(
+            (total - 0.37).abs() < 1e-3,
+            "批内 sleep 总时长应等于规划时长：{total}"
+        );
+    }
+
+    /// 容器档位的拖拽与宿主同一套 `ActionExecutor`：按下 → 拟人轨迹（复用
+    /// `drag_segment` 的 human_like profile，`pre_jitter=false` 时不抖）→ 松开；
+    /// 移到起点和按住拖拽各自都是**一条**批量命令。
+    #[test]
+    fn sandbox_drag_uses_the_shared_human_like_profile() {
+        let env = Arc::new(ContainerTestEnv::new());
+        let calls = env.calls();
+        let control = SandboxControl::with_human_like(env, true);
+        control.drag_to(700, 500, false).unwrap();
+
+        let recorded = calls.lock().unwrap().clone();
+        let down = recorded
+            .iter()
+            .position(|argv| argv.get(1).map(String::as_str) == Some("mousedown"))
+            .expect("拖拽必须先按下左键");
+        let up = recorded
+            .iter()
+            .position(|argv| argv.get(1).map(String::as_str) == Some("mouseup"))
+            .expect("拖拽结束必须松开左键");
+        assert_eq!(recorded[down], vec!["xdotool", "mousedown", "1"]);
+        assert_eq!(recorded[up], vec!["xdotool", "mouseup", "1"]);
+
+        // 测试环境的 getmouselocation 固定返回 (412,233)，所以「移到起点」
+        // 会命中 skip-if-same；若发了也只能是一条批量命令，不能逐点。
+        let before_down: Vec<&Vec<String>> = recorded[..down]
+            .iter()
+            .filter(|argv| argv.iter().any(|arg| arg == "mousemove"))
+            .collect();
+        assert!(
+            before_down.len() <= 1,
+            "移到起点若发生应一次提交：{:?}",
+            &recorded[..down]
+        );
+
+        let between: Vec<&Vec<String>> = recorded[down + 1..up]
+            .iter()
+            .filter(|argv| argv.iter().any(|arg| arg == "mousemove"))
+            .collect();
+        assert_eq!(
+            between.len(),
+            1,
+            "按住拖拽段应一次提交：{:?}",
+            &recorded[down + 1..up]
+        );
+        // drag_segment(human_like=true, pre_jitter=false)：10 个贝塞尔点 + 终点
+        // 修正事件，没有预抖动点（开启会再多 2 个）。
+        let moves = xdotool_moves(between[0]);
+        assert_eq!(
+            moves.len(),
+            11,
+            "拖拽按住段应走完整拟人轨迹：{moves:?}"
+        );
+        assert_eq!(moves.last(), Some(&(700, 500)));
     }
 }

@@ -1,6 +1,7 @@
 use super::args_util::{
-    click_count_from_args, mouse_button_from_args, require_non_empty_str, required_f32_arg,
-    scroll_notches_from_args, ScrollNotches, SCROLL_NOTCHES_MAX,
+    click_count_from_args, drag_pre_jitter_from_args, mouse_button_from_args,
+    require_non_empty_str, required_f32_arg, scroll_notches_from_args, ScrollNotches,
+    SCROLL_NOTCHES_MAX,
 };
 use super::method_route::MouseBackend;
 use crate::agents::computer::control::ComputerControl;
@@ -153,8 +154,9 @@ impl MouseAtTool {
         // `move_to` is idempotent on the backend (enigo skips the move when the
         // pointer is already there), so the `drag_to` that follows re-entering
         // the same coordinate costs nothing.
+        let pre_jitter = drag_pre_jitter_from_args(args);
         self.control.move_to(px1, py1)?;
-        self.control.drag_to(px2, py2)?;
+        self.control.drag_to(px2, py2, pre_jitter)?;
         let (rx1, ry1) = self.report_xy(px1, py1)?;
         let (rx2, ry2) = self.report_xy(px2, py2)?;
         Ok(format!(
@@ -272,6 +274,7 @@ mod tests {
     struct RecordingBackend {
         calls: Arc<Mutex<Vec<String>>>,
         position: Arc<Mutex<(i32, i32)>>,
+        pre_jitter: Arc<Mutex<Vec<bool>>>,
     }
 
     impl RecordingBackend {
@@ -297,9 +300,10 @@ mod tests {
             &self,
             x: i32,
             y: i32,
-            _profile: MouseMoveProfile,
+            profile: MouseMoveProfile,
         ) -> Result<ActionResult> {
             self.record(format!("move_to({x},{y})"));
+            self.pre_jitter.lock().unwrap().push(profile.exec.pre_jitter);
             *self.position.lock().unwrap() = (x, y);
             Ok(ActionResult::success("move_to"))
         }
@@ -341,17 +345,23 @@ mod tests {
     }
 
     fn tool() -> (MouseTool, Arc<Mutex<Vec<String>>>) {
+        let (tool, calls, _pre_jitter) = tool_with_pre_jitter();
+        (tool, calls)
+    }
+
+    fn tool_with_pre_jitter() -> (MouseTool, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<bool>>>) {
         let backend = RecordingBackend::default();
         let calls = backend.calls.clone();
+        let pre_jitter = backend.pre_jitter.clone();
         let executor = Arc::new(Mutex::new(ActionExecutor::new(Box::new(backend))));
         let mut vision = VisionState::new();
         vision.set_coordinate_system(CoordinateSystem::Pixel);
         vision.set_screen_bbox(MonitorInfo::new(0, 0, 1280, 800));
         let vision = Arc::new(Mutex::new(vision));
         let control: Arc<dyn ComputerControl> = Arc::new(
-            crate::agents::computer::control::LocalControl::new(executor.clone(), false),
+            crate::agents::computer::control::LocalControl::new(executor.clone(), true),
         );
-        (MouseTool::new(control, vision), calls)
+        (MouseTool::new(control, vision), calls, pre_jitter)
     }
 
     fn recorded(calls: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
@@ -466,6 +476,26 @@ mod tests {
         let to_end = log.iter().position(|c| c == "move_to(300,400)").unwrap();
         let up = log.iter().position(|c| c == "mouse_up(left)").unwrap();
         assert!(down < to_end && to_end < up, "{log:?}");
+    }
+
+    #[test]
+    fn drag_from_to_pre_jitter_defaults_on_and_can_be_disabled() {
+        for (args, expected) in [
+            (
+                json!({"goal": "drag", "x1": 10, "y1": 20, "x2": 300, "y2": 400}),
+                true,
+            ),
+            (
+                json!({"goal": "drag", "x1": 10, "y1": 20, "x2": 300, "y2": 400, "pre_jitter": false}),
+                false,
+            ),
+        ] {
+            let (t, _calls, pre_jitter) = tool_with_pre_jitter();
+            t.execute_with(MouseBackend::At, "drag_from_to", &args)
+                .unwrap();
+            let flags = pre_jitter.lock().unwrap().clone();
+            assert_eq!(flags.last().copied(), Some(expected), "{flags:?}");
+        }
     }
 
     #[test]

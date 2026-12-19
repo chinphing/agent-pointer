@@ -485,10 +485,14 @@ B5 只回答后者。且**从未比较过 B5 与 SoM 谁更好**——ScreenSpot
 | `keyboard_type` | `typing` |
 | `hotkey` | `hotkey` |
 
-**`human_like` 归属**：它是本地执行器的渲染细节（模拟人类轨迹），
-**不属于 control 抽象**，也不在 trait 签名里。`LocalControl` 在构造时接收一次
-（来自 `effective_human_like_default()`），所有动作统一使用。
-OSWorld 远程路径天然不需要这一步——`RemoteControl` 直接发 pyautogui 脚本。
+**`human_like` 归属**：它是执行器的渲染细节（模拟人类轨迹），
+**不属于 control 抽象**，也不在 trait 签名里。`LocalControl` 与
+`SandboxControl`（容器 desktop 档位）在构造时各接收一次
+（来自 `effective_human_like_default()`），所有鼠标动作统一走同一个
+`ActionExecutor`：容器侧由 `SandboxActionBackend` 把 `move_to_with_profile`
+的整条移动时间表拼成一条 `xdotool mousemove … sleep …` 命令一次提交，
+轨迹、节拍与拖拽 `pre_jitter` 和宿主一致。OSWorld 远程路径天然不需要这一步——
+`RemoteControl` 直接发 pyautogui 脚本。
 
 **尚未迁移（4 处）**：
 

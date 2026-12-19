@@ -2572,7 +2572,7 @@ onBeforeUnmount(() => {
 .workspace-launcher-empty { @apply flex items-center justify-center gap-2 px-2 py-3 text-[11px] text-muted; }
 .workspace-kbd { @apply shrink-0 rounded border border-border px-1 font-mono text-[10px] text-muted; }
 .workspace-segments { @apply mb-1 flex shrink-0 items-center gap-0.5 overflow-x-auto; scrollbar-width: none; }
-.workspace-segment { @apply inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-1.5 text-[11.5px] text-muted transition-colors hover:text-foreground; }
+.workspace-segment { @apply inline-flex h-6 shrink-0 items-center gap-0.5 whitespace-nowrap rounded-lg px-1.5 text-[11.5px] text-muted transition-colors hover:text-foreground; }
 .workspace-segment.is-active { @apply bg-hover text-foreground; }
 .workspace-segment-count { @apply tabular-nums text-[10px] text-muted; }
 .workspace-review-summary { @apply mb-1 shrink-0 truncate px-1 text-[11px] text-muted tabular-nums; }
@@ -2592,7 +2592,7 @@ onBeforeUnmount(() => {
 .change-row:hover { @apply bg-hover; }
 .change-row.is-selected { @apply bg-hover text-foreground; }
 .status-badge { @apply min-w-7 text-center font-mono text-[10px] text-accent; }
-.workspace-review-list { @apply mr-2 w-52 shrink-0 border-r border-border pr-1; }
+.workspace-review-list { @apply mr-2 w-56 shrink-0 border-r border-border pr-1; }
 .workspace-review-stream { scrollbar-width: thin; }
 .review-row { @apply pb-2; }
 .review-file { @apply overflow-hidden rounded-lg border border-border; }

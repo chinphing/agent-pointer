@@ -830,6 +830,14 @@ describe('WorkspacePanel changes segments', () => {
     await waitFor(() => host.querySelectorAll('.workspace-review-stream .diff-view-embedded').length === 2)
     expect(apiMocks.getWorkspaceGitDiff).toHaveBeenCalledTimes(2)
 
+    // 设计稿：行内 +/− 统计 + 分段汇总行（未加载完时只报文件数）
+    const statsRows = [...host.querySelectorAll<HTMLButtonElement>('.workspace-review-list .change-row')]
+    expect(statsRows[0].textContent).toContain('+1')
+    expect(statsRows[1].textContent).toContain('+1')
+    expect(host.querySelector('.workspace-review-summary')?.textContent)
+      .toContain(t('workspace.changesSummary', { label: t('workspace.changesSegmentUnstaged'), count: 2 }))
+    expect(host.querySelector('.workspace-review-summary')?.textContent).toContain('+2')
+
     // 点左列表只联动滚动/高亮，不新开标签
     rows[1].click()
     await settle()

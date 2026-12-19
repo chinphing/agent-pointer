@@ -322,6 +322,42 @@ const reviewEntries = computed<ReviewEntry[]>(() => {
   }))
 })
 
+/** 行内 +/− 统计：本轮改动自带 adds/dels；Git 段要等该文件 Diff 加载完才有 diffStats。 */
+function reviewEntryStats(entry: ReviewEntry): { adds: number; dels: number; known: boolean } {
+  if (entry.file) return { adds: entry.adds, dels: entry.dels, known: true }
+  const state = reviewDiffCache[entry.key]
+  if (state?.loaded && !state.error) {
+    return { adds: state.diffStats.adds, dels: state.diffStats.dels, known: true }
+  }
+  return { adds: 0, dels: 0, known: false }
+}
+
+/** 分段汇总行：`本轮改动 · 3 个文件 · +42 −18`；统计还没全部加载时只报文件数。 */
+const reviewSummary = computed(() => {
+  const entries = reviewEntries.value
+  if (!entries.length) return null
+  let adds = 0
+  let dels = 0
+  let statsKnown = true
+  for (const entry of entries) {
+    const stats = reviewEntryStats(entry)
+    if (!stats.known) {
+      statsKnown = false
+      continue
+    }
+    adds += stats.adds
+    dels += stats.dels
+  }
+  return { count: entries.length, adds, dels, statsKnown }
+})
+
+const reviewSegmentLabel = computed(() => {
+  if (changeSegment.value === 'turn') return t('workspace.changesSegmentTurn')
+  return changeSegment.value === 'staged'
+    ? t('workspace.changesSegmentStaged')
+    : t('workspace.changesSegmentUnstaged')
+})
+
 function clearReviewDiffs() {
   for (const key of Object.keys(reviewDiffCache)) delete reviewDiffCache[key]
   reviewLoadCount.value = 0
@@ -2231,6 +2267,10 @@ onBeforeUnmount(() => {
             >{{ t('workspace.changesSegmentStaged') }}<span class="workspace-segment-count">{{ stagedChanges.length }}</span></button>
           </div>
 
+          <div v-if="reviewSummary" class="workspace-review-summary">
+            {{ t('workspace.changesSummary', { label: reviewSegmentLabel, count: reviewSummary.count }) }}<template v-if="reviewSummary.statsKnown"> · <span class="text-success">+{{ reviewSummary.adds }}</span> <span class="text-danger">−{{ reviewSummary.dels }}</span></template>
+          </div>
+
           <div v-if="gitError && changeSegment !== 'turn'" class="workspace-empty flex-col text-center">
             <GitBranch class="w-4 h-4" />
             <span>{{ gitError.code === 'not_repository' ? t('workspace.notGitRepo') : gitError.code === 'git_not_installed' ? t('workspace.gitNotInstalled') : gitError.message }}</span>
@@ -2267,9 +2307,9 @@ onBeforeUnmount(() => {
               >
                 <span class="status-badge">{{ entry.badge }}</span>
                 <span class="truncate flex-1 select-none">{{ entry.title }}</span>
-                <span v-if="entry.adds || entry.dels" class="change-stats">
-                  <span class="text-success">+{{ entry.adds }}</span>
-                  <span class="text-danger">−{{ entry.dels }}</span>
+                <span v-if="reviewEntryStats(entry).adds || reviewEntryStats(entry).dels" class="change-stats">
+                  <span class="text-success">+{{ reviewEntryStats(entry).adds }}</span>
+                  <span class="text-danger">−{{ reviewEntryStats(entry).dels }}</span>
                 </span>
               </button>
             </div>
@@ -2289,9 +2329,9 @@ onBeforeUnmount(() => {
                 <header class="review-file-head" @click="activeReviewKey = entry.key">
                   <span class="status-badge">{{ entry.badge }}</span>
                   <span class="truncate flex-1 select-none" :title="entry.path">{{ entry.title }}</span>
-                  <span v-if="entry.adds || entry.dels" class="change-stats">
-                    <span class="text-success">+{{ entry.adds }}</span>
-                    <span class="text-danger">−{{ entry.dels }}</span>
+                  <span v-if="reviewEntryStats(entry).adds || reviewEntryStats(entry).dels" class="change-stats">
+                    <span class="text-success">+{{ reviewEntryStats(entry).adds }}</span>
+                    <span class="text-danger">−{{ reviewEntryStats(entry).dels }}</span>
                   </span>
                   <button
                     type="button"
@@ -2505,6 +2545,7 @@ onBeforeUnmount(() => {
 .workspace-segment { @apply inline-flex h-6 items-center gap-1 rounded-lg px-2 text-[11.5px] text-muted transition-colors hover:text-foreground; }
 .workspace-segment.is-active { @apply bg-hover text-foreground; }
 .workspace-segment-count { @apply tabular-nums text-[10px] text-muted; }
+.workspace-review-summary { @apply mb-1 px-1 text-[11px] text-muted tabular-nums; }
 .change-stats { @apply inline-flex shrink-0 items-center gap-1.5 font-mono text-[10px] tabular-nums; }
 .workspace-resize-handle { @apply absolute inset-y-0 -left-1 w-2 cursor-col-resize z-20; }
 .workspace-resize-handle:hover::after, .workspace-panel.is-resizing .workspace-resize-handle::after { content: ''; @apply absolute inset-y-0 left-1 w-px bg-accent; }

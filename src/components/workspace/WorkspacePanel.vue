@@ -386,25 +386,6 @@ function reviewEntryStats(entry: ReviewEntry): { adds: number; dels: number; kno
   return { adds: 0, dels: 0, known: false }
 }
 
-/** 分段汇总行：`合计 +42 −18`（分段名和文件数已在上方分段 tab 上，这里不再重复）；统计还没全部加载时整行不显示。 */
-const reviewSummary = computed(() => {
-  const entries = reviewEntries.value
-  if (!entries.length) return null
-  let adds = 0
-  let dels = 0
-  let statsKnown = true
-  for (const entry of entries) {
-    const stats = reviewEntryStats(entry)
-    if (!stats.known) {
-      statsKnown = false
-      continue
-    }
-    adds += stats.adds
-    dels += stats.dels
-  }
-  return { adds, dels, statsKnown }
-})
-
 function clearReviewDiffs() {
   for (const key of Object.keys(reviewDiffCache)) delete reviewDiffCache[key]
   activeReviewKey.value = ''
@@ -2270,7 +2251,7 @@ onBeforeUnmount(() => {
       <div v-show="activeView === 'changes'" class="flex-1 min-h-0 flex flex-col p-2">
         <div v-if="loadingChanges" class="workspace-empty"><Loader2 class="w-4 h-4 animate-spin" /> {{ t('common.loading') }}</div>
         <template v-else>
-          <!-- 宽面板分栏时，分段条 + 汇总行收进左列，右侧 Diff 卡片直接到顶（右上角不留空白）；窄面板 / 空态时占整行。 -->
+          <!-- 宽面板分栏时，分段条收进左列，右侧 Diff 卡片直接到顶（右上角不留空白）；窄面板 / 空态时占整行。 -->
           <div class="flex flex-1 min-h-0 min-w-0" :class="isReviewSplit ? 'flex-row' : 'flex-col'">
             <div
               class="flex flex-col min-h-0"
@@ -2302,12 +2283,6 @@ onBeforeUnmount(() => {
                   :aria-selected="changeSegment === 'staged'"
                   @click="changeSegment = 'staged'"
                 >{{ t('workspace.changesSegmentStaged') }}<span class="workspace-segment-count">{{ stagedChanges.length }}</span></button>
-              </div>
-
-              <div v-if="reviewSummary?.statsKnown" class="workspace-review-summary">
-                <span>{{ t('workspace.changesSummary') }}</span>
-                <span class="text-success">+{{ reviewSummary.adds }}</span>
-                <span class="text-danger">−{{ reviewSummary.dels }}</span>
               </div>
 
               <div v-if="isReviewSplit" ref="reviewList" class="workspace-review-list-scroll relative min-h-0 flex-1 overflow-auto">
@@ -2598,7 +2573,6 @@ onBeforeUnmount(() => {
 .workspace-segment { @apply inline-flex h-6 shrink-0 items-center gap-0.5 whitespace-nowrap rounded-lg px-1.5 text-[11.5px] text-muted transition-colors hover:text-foreground; }
 .workspace-segment.is-active { @apply bg-hover text-foreground; }
 .workspace-segment-count { @apply tabular-nums text-[10px] text-muted; }
-.workspace-review-summary { @apply mb-1 flex shrink-0 items-center gap-1.5 px-1 text-[11px] text-muted tabular-nums; }
 .change-stats { @apply inline-flex shrink-0 items-center gap-1.5 font-mono text-[10px] tabular-nums; }
 .workspace-resize-handle { @apply absolute inset-y-0 -left-1 w-2 cursor-col-resize z-20; }
 .workspace-resize-handle:hover::after, .workspace-panel.is-resizing .workspace-resize-handle::after { content: ''; @apply absolute inset-y-0 left-1 w-px bg-accent; }

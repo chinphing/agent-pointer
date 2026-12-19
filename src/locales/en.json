@@ -1435,7 +1435,6 @@
     "changesSegmentTurn": "This turn",
     "changesSegmentUnstaged": "Unstaged",
     "changesSegmentStaged": "Staged",
-    "changesSummary": "Total",
     "changesSegmentEmptyTurn": "No files changed this turn",
     "changesSegmentEmptyUnstaged": "No unstaged changes",
     "changesSegmentEmptyStaged": "No staged changes",

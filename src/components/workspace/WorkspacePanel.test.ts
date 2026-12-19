@@ -947,20 +947,16 @@ describe('WorkspacePanel changes segments', () => {
     await waitFor(() => host.querySelectorAll('.workspace-review-stream .diff-view-embedded').length === 2)
     expect(apiMocks.getWorkspaceGitDiff).toHaveBeenCalledTimes(2)
 
-    // 设计稿：行内 +/− 统计 + 分段汇总行（只报合计增删，不重复分段名与文件数）
+    // 行内 +/− 统计（合计汇总行已去掉）
     const statsRows = [...host.querySelectorAll<HTMLButtonElement>('.workspace-review-list .change-row')]
     expect(statsRows[0].textContent).toContain('+1')
     expect(statsRows[1].textContent).toContain('+1')
-    const summary = host.querySelector('.workspace-review-summary')
-    expect(summary?.textContent).toContain(t('workspace.changesSummary'))
-    expect(summary?.textContent).toContain('+2')
-    expect(summary?.textContent).not.toContain(t('workspace.changesSegmentUnstaged'))
+    expect(host.querySelector('.workspace-review-summary')).toBeNull()
 
-    // 分段条 + 汇总行收进左列，右侧 Diff 流直接到顶（右上角不留空白）
+    // 分段条收进左列，右侧 Diff 流直接到顶（右上角不留空白）
     const leftColumn = host.querySelector<HTMLElement>('.workspace-review-list')!
     const stream = host.querySelector<HTMLElement>('.workspace-review-stream')!
     expect(leftColumn.querySelector('.workspace-segments')).not.toBeNull()
-    expect(leftColumn.querySelector('.workspace-review-summary')).not.toBeNull()
     expect(stream.contains(leftColumn)).toBe(false)
     expect(stream.parentElement).toBe(leftColumn.parentElement)
 

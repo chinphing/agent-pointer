@@ -1435,7 +1435,6 @@
     "changesSegmentTurn": "本轮改动",
     "changesSegmentUnstaged": "未暂存",
     "changesSegmentStaged": "已暂存",
-    "changesSummary": "合计",
     "changesSegmentEmptyTurn": "本轮没有改动文件",
     "changesSegmentEmptyUnstaged": "没有未暂存的改动",
     "changesSegmentEmptyStaged": "没有已暂存的改动",

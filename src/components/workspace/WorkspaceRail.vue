@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
-import { FolderOpen, GitBranch, Monitor, SquareTerminal } from 'lucide-vue-next'
+import { File, GitBranch, Monitor, SquareTerminal } from 'lucide-vue-next'
 import type { WorkspacePrimaryView } from '../../lib/workspaceTabs'
 
 const props = defineProps<{
@@ -37,7 +37,7 @@ function isActive(view: WorkspacePrimaryView): boolean {
       :aria-pressed="isActive('files')"
       @click="emit('select', 'files')"
     >
-      <FolderOpen class="workspace-rail-icon" />
+      <File class="workspace-rail-icon" />
     </button>
     <button
       v-if="changesCount > 0"

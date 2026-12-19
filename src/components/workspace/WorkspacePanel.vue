@@ -591,7 +591,7 @@ function viewTabMeta(view: WorkspacePrimaryView) {
     case 'desktop':
       return { icon: Monitor, label: t('workspace.desktopTab') }
     default:
-      return { icon: FolderOpen, label: workspaceName.value || t('workspace.title') }
+      return { icon: File, label: workspaceName.value || t('workspace.title') }
   }
 }
 

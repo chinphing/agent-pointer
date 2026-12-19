@@ -432,6 +432,7 @@ onUnmounted(() => {
       <span
         v-if="showProjectPicker && gitBranch"
         class="chat-topbar-branch-chip"
+        :class="workspaceLocked ? 'opacity-60' : ''"
         :title="t('workspace.branchLabel', { branch: gitBranch })"
       >
         <GitBranch class="w-3.5 h-3.5 shrink-0 text-muted" />

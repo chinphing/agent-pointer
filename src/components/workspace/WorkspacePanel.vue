@@ -2566,7 +2566,7 @@ onBeforeUnmount(() => {
 .workspace-tab-add.is-active { @apply bg-hover text-foreground; }
 .workspace-icon-btn { @apply inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-foreground; }
 .workspace-header-chip { @apply inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-hover px-1.5 text-[10.5px] leading-none text-muted transition-colors; }
-.workspace-launcher { @apply absolute left-2 right-2 top-full z-[31] mt-1 max-h-80 overflow-auto rounded-lg border border-border bg-card p-1 shadow-xl; }
+.workspace-launcher { @apply absolute left-2 top-full z-[31] mt-1 max-h-80 w-80 max-w-[calc(100%-1rem)] overflow-auto rounded-lg border border-border bg-card p-1 shadow-xl; }
 .workspace-launcher-search { @apply mb-1 flex items-center gap-1.5 rounded-md border border-border px-2 py-1.5; }
 .workspace-launcher-item { @apply flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-foreground hover:bg-hover; }
 .workspace-launcher-empty { @apply flex items-center justify-center gap-2 px-2 py-3 text-[11px] text-muted; }

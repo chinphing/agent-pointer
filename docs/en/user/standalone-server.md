@@ -66,9 +66,12 @@ public_url = "https://pointer.example.com"
 # Brand name / logo (optional; top-left & bottom-left share brand_icon)
 # brand_name = "Finance Assistant"
 # brand_icon = "/branding/logo.png"
-# SSE first-frame padding comment frame (to traverse buffering firewalls / reverse proxies; off by default, explicitly enable it with sse_padding_enabled = true when needed)
+# SSE padding comment frame (to traverse buffering firewalls / reverse proxies; off by default, explicitly enable it with sse_padding_enabled = true when needed)
+# Sends an initial padding frame on connect, then periodic padding after real events (default 3000ms; 0 disables) so mid-stream small events don't sit in proxy buffers
 # sse_padding_enabled = false
 # sse_padding_bytes = 10240
+# sse_padding_periodic_bytes = 10240   # falls back to sse_padding_bytes when unset
+# sse_padding_interval_ms = 3000
 # Agent terminal: forbid SESSION_USER_ID in command/stdin (off by default)
 # forbid_session_user_id_in_terminal = true
 app_data_dir = "/var/lib/pointer"
@@ -335,8 +338,10 @@ More parameter details are in [`../../llm/model-thinking-api.md`](../../zh-CN/ll
 | `POINTER_SERVER_TURN_ELAPSED_DONE` | Prefix of the elapsed chip for a finished turn (optional) | `Work` |
 | `POINTER_SERVER_BRAND_NAME` | Product name in the sidebar / top bar (optional) | `Pointer` |
 | `POINTER_SERVER_BRAND_ICON` | Shared logo for top-left and bottom-left (optional) | `/app-icon.png` |
-| `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE first-frame padding (buffering reverse proxies) | `false` |
-| `POINTER_SERVER_SSE_PADDING_BYTES` | Number of padding bytes | `10240` |
+| `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE padding (buffering reverse proxies): initial frame + periodic padding after real events | `false` |
+| `POINTER_SERVER_SSE_PADDING_BYTES` | Initial padding byte count | `10240` |
+| `POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES` | Periodic padding byte count (falls back to `POINTER_SERVER_SSE_PADDING_BYTES` when unset) | same as initial |
+| `POINTER_SERVER_SSE_PADDING_INTERVAL_MS` | Periodic padding interval in ms (`0` disables periodic padding) | `3000` |
 | `POINTER_APP_DATA_DIR` | Data directory | OS default |
 | `POINTER_SERVER_STATIC_DIR` | Web UI `dist/` directory | auto-detected (including the deb's `/usr/share/pointer-server/dist`) |
 | `POINTER_SERVER_SKILLS_DIR` | Bundled Skills source directory | auto-detected (including the deb's `/usr/share/pointer-server/skills`) |

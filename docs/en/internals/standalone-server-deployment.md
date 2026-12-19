@@ -339,9 +339,11 @@ app_data_dir = "/var/lib/pointer-server"
 # turn_elapsed_done = "Reimbursement form filled in"
 # brand_name = "Finance Assistant"
 # brand_icon = "/branding/logo.png"   # shared by top-left and bottom-left
-# SSE first-frame padding (enable as needed behind a buffering reverse proxy)
+# SSE padding (enable as needed behind a buffering reverse proxy). Initial frame on connect; periodic padding after real events
 # sse_padding_enabled = false
 # sse_padding_bytes = 10240
+# sse_padding_periodic_bytes = 10240   # falls back to sse_padding_bytes when unset
+# sse_padding_interval_ms = 3000       # 0 disables periodic padding
 
 # Under standalone mode the [pointer] section takes no part in OAuth and can be omitted.
 # If kept, it does not affect the main standalone flow:
@@ -470,8 +472,10 @@ Default connection mode per channel (set to `websocket` automatically after scan
 | `POINTER_SERVER_TURN_ELAPSED_DONE` | Prefix of the elapsed chip for a finished turn (optional) | `Work` |
 | `POINTER_SERVER_BRAND_NAME` | Product name in the sidebar / top bar (optional) | `Pointer` |
 | `POINTER_SERVER_BRAND_ICON` | Shared logo for top-left and bottom-left (optional) | `/app-icon.png` |
-| `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE first-frame padding | `false` |
-| `POINTER_SERVER_SSE_PADDING_BYTES` | Number of padding bytes | `10240` |
+| `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE padding: initial frame + periodic padding after real events | `false` |
+| `POINTER_SERVER_SSE_PADDING_BYTES` | Initial padding byte count | `10240` |
+| `POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES` | Periodic padding byte count (falls back to `POINTER_SERVER_SSE_PADDING_BYTES` when unset) | same as initial |
+| `POINTER_SERVER_SSE_PADDING_INTERVAL_MS` | Periodic padding interval in ms (`0` disables periodic padding) | `3000` |
 | `POINTER_USAGE_REPORT_ENABLED` | Usage reporting | `false` |
 | `POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL` | Agent `terminal` forbids `SESSION_USER_ID` in command/stdin (TOML `[server].forbid_session_user_id_in_terminal`) | off by default; set `true` when needed |
 | `POINTER_SERVER_CORS_ORIGINS` | Browser CORS Origin list (TOML `[server].cors_origins`; `*` mirrors any origin) | off by default (same-origin only); turn it on for a split frontend/backend or when `web:dev` calls the API directly |

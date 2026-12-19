@@ -25,6 +25,30 @@ pub fn session_user_id_for_conversation(conversation_id: &str) -> anyhow::Result
     crate::conversation_store::global_store()?.session_user_id(conversation_id)
 }
 
+/// 解析聊天媒体应落到哪个用户树。
+///
+/// `data:workspaces/...`、`home:...` 这类用户卷路径没有会话段，不能从路径
+/// 本身推出归属；而 Web 请求的登录身份可能是管理员 / `local-admin`，不一定是
+/// 会话 owner。优先按会话行里的 `session_user_id` 解析，查不到再回退请求身份。
+pub fn media_actor_for_conversation(
+    request_user_id: &str,
+    conversation_id: Option<&str>,
+) -> String {
+    let request = request_user_id.trim();
+    let Some(conversation_id) = conversation_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return request.to_string();
+    };
+    match session_user_id_for_conversation(conversation_id) {
+        Ok(owner) => owner.trim().to_string(),
+        Err(error) => {
+            log::warn!(
+                "media actor: conversation owner lookup failed conv={conversation_id}: {error:#}"
+            );
+            request.to_string()
+        }
+    }
+}
+
 pub fn memories_root_dir() -> anyhow::Result<PathBuf> {
     Ok(crate::storage::pointer_home_dir()?.join("memories"))
 }

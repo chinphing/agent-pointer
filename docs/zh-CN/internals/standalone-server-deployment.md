@@ -338,9 +338,11 @@ app_data_dir = "/var/lib/pointer-server"
 # turn_elapsed_done = "报销单已填写"
 # brand_name = "财务助手"
 # brand_icon = "/branding/logo.png"   # 左上角与左下角共用
-# SSE 首帧 padding（穿透缓冲型反代时按需开启）
+# SSE padding（穿透缓冲型反代时按需开启）。建连发首帧；开启后在有真实事件后定时补发
 # sse_padding_enabled = false
 # sse_padding_bytes = 10240
+# sse_padding_periodic_bytes = 10240   # 不设置时复用 sse_padding_bytes
+# sse_padding_interval_ms = 3000       # 0 关闭定时补发
 
 # standalone 模式下 [pointer] 段不参与 OAuth，可省略。
 # 若保留，不影响 standalone 主流程：
@@ -468,8 +470,10 @@ Standalone server 支持 Webhook 与 WSS 长连接。扫码注册流程：
 | `POINTER_SERVER_TURN_ELAPSED_DONE` | 已结束回合耗时前缀（可选） | `工作` |
 | `POINTER_SERVER_BRAND_NAME` | 侧栏/顶栏产品名（可选） | `Pointer` |
 | `POINTER_SERVER_BRAND_ICON` | 左上角与左下角共用 logo（可选） | `/app-icon.png` |
-| `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE 首帧 padding | `false` |
-| `POINTER_SERVER_SSE_PADDING_BYTES` | padding 字节数 | `10240` |
+| `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE padding：建连首帧 + 有真实事件后定时补发 | `false` |
+| `POINTER_SERVER_SSE_PADDING_BYTES` | 建连首帧 padding 字节数 | `10240` |
+| `POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES` | 定时 padding 字节数（不设置时复用 `POINTER_SERVER_SSE_PADDING_BYTES`） | 同首帧字节数 |
+| `POINTER_SERVER_SSE_PADDING_INTERVAL_MS` | 定时 padding 间隔（毫秒，`0` 关闭定时补发） | `3000` |
 | `POINTER_USAGE_REPORT_ENABLED` | 用量上报 | `false` |
 | `POINTER_SERVER_FORBID_SESSION_USER_ID_IN_TERMINAL` | Agent `terminal` 禁止 command/stdin 含 `SESSION_USER_ID`（TOML `[server].forbid_session_user_id_in_terminal`） | 默认关闭；需要时 `true` |
 | `POINTER_SERVER_CORS_ORIGINS` | 浏览器 CORS Origin 列表（TOML `[server].cors_origins`；`*` 镜像任意来源） | 默认关闭（仅同源）；前后端分离或 `web:dev` 直连 API 时再开 |

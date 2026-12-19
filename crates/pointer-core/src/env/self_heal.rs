@@ -1322,6 +1322,7 @@ mod tests {
                 enforce_guest_map: false,
                 guest_os_hint: Some("Linux"),
                 default_env: std::collections::BTreeMap::new(),
+                guest_user: None,
             }),
         )
     }

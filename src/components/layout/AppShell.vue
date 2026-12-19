@@ -911,7 +911,7 @@ watch(searchQuery, q => {
 
 <template>
   <div class="h-full w-full flex flex-col min-h-0">
-    <div class="flex flex-1 min-h-0">
+    <div class="relative flex flex-1 min-h-0">
       <aside
         class="app-sidebar shell-sidebar hidden md:flex shrink-0 flex-col border-r border-border transition-[width] duration-200 ease-out overflow-hidden"
         :class="sidebarCollapsed ? 'w-0 border-r-0' : 'w-[260px]'"
@@ -1608,16 +1608,6 @@ watch(searchQuery, q => {
           @new-task="newTask"
         >
           <template #actions>
-            <button
-              v-if="canOpenSettings && !workspacePanelOpen"
-              type="button"
-              class="chrome-icon-btn"
-              :title="t('shell.openWorkspace')"
-              :aria-label="t('shell.openWorkspace')"
-              @click="setWorkspacePanelOpen(true)"
-            >
-              <PanelRightOpen class="w-4 h-4" />
-            </button>
             <WindowControls
               v-if="useMainAreaWindowControls"
               class="window-controls-win"
@@ -1635,14 +1625,29 @@ watch(searchQuery, q => {
         </WindowDragRegion>
       </div>
 
+      <!-- Always mounted while signed in: the activity rail stays on the right
+           edge when the panel is collapsed. `open` controls the panel body. -->
       <WorkspacePanel
-        v-if="canOpenSettings && workspacePanelOpen"
+        v-if="canOpenSettings"
+        :open="workspacePanelOpen"
         :workspace-root="chat.current?.workspaceRoot ?? ''"
         :conversation-id="chat.current?.id ?? ''"
         @initialize-git="chat.sendUserMessage(GIT_INITIALIZATION_TASK)"
         @install-git="chat.sendUserMessage(t('chat.installGitPrompt'))"
         @close="setWorkspacePanelOpen(false)"
       />
+      <!-- 收起态：在展开态 « 的同一位置保留展开按钮（Windows/Linux 让开右上角窗口按钮）。 -->
+      <button
+        v-if="canOpenSettings && !workspacePanelOpen"
+        type="button"
+        class="absolute top-2.5 z-40 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-foreground"
+        :class="useMainAreaWindowControls ? 'right-40' : 'right-[10px]'"
+        :title="t('workspace.expandWorkspace')"
+        :aria-label="t('workspace.expandWorkspace')"
+        @click="setWorkspacePanelOpen(true)"
+      >
+        <PanelRightOpen class="w-4 h-4" />
+      </button>
     </div>
     <Teleport to="body">
       <div

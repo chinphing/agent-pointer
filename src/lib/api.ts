@@ -170,6 +170,8 @@ export interface GitErrorInfo {
 export interface GitStatusResponse {
   changes: GitChange[]
   error?: GitErrorInfo
+  /** Current branch name (absent when detached / not a repository). */
+  branch?: string
 }
 
 export interface SendChatPayload {

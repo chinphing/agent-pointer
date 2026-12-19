@@ -23,9 +23,12 @@ const props = withDefaults(defineProps<{
   diffStats?: { adds: number; dels: number }
   fillHeight?: boolean
   showGitLineNumbers?: boolean
+  /** 嵌入连续滚动的审阅流：去掉自带工具栏与纵向滚动，高度随内容撑开。 */
+  embedded?: boolean
 }>(), {
   fillHeight: false,
-  showGitLineNumbers: false
+  showGitLineNumbers: false,
+  embedded: false
 })
 
 // Track which collapse sections are expanded
@@ -166,11 +169,12 @@ function lineSign(type: DiffLine['type']): string {
     class="diff-view"
     :class="[
       fillHeight && 'diff-view-fill',
+      embedded && 'diff-view-embedded',
       maximized && 'diff-view-maximized',
       !wrapLines && 'diff-view-nowrap'
     ]"
   >
-    <div v-if="fillHeight" class="diff-toolbar">
+    <div v-if="fillHeight && !embedded" class="diff-toolbar">
       <label class="diff-search">
         <Search />
         <input v-model="searchQuery" type="search" :placeholder="t('chat.diff_235b75')" @keydown.enter="onSearchEnter" @compositionstart="searchComposing = true" @compositionend="onSearchCompositionEnd" />
@@ -191,7 +195,7 @@ function lineSign(type: DiffLine['type']): string {
 
     <div
       ref="scrollElement"
-      :class="fillHeight ? 'diff-scroll flex-1 min-h-0 overflow-y-auto' : 'overflow-x-hidden max-h-96'"
+      :class="embedded ? 'diff-scroll' : fillHeight ? 'diff-scroll flex-1 min-h-0 overflow-y-auto' : 'overflow-x-hidden max-h-96'"
     >
       <div class="diff-table">
         <template v-for="(line, idx) in diffLines" :key="idx">
@@ -252,6 +256,10 @@ function lineSign(type: DiffLine['type']): string {
 }
 .diff-view-fill {
   @apply h-full min-h-0 flex flex-col;
+}
+.diff-view-embedded {
+  @apply rounded-none;
+  border: 0;
 }
 .diff-view-maximized {
   @apply fixed inset-4 z-[350] h-auto max-h-none rounded-xl shadow-2xl;

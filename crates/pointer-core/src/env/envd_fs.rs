@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 
 /// envd 默认数据面端口（容器内）。
 pub const ENVD_PORT: u16 = 49983;
-/// 文件接口用户：沙箱内 agent 以 root 跑。
+/// 文件接口默认用户（Remote / 未指定 guest_user 时沿用 envd 的默认值）。
 pub const FILES_USER: &str = "root";
 /// `open_reader` 每次 Range 块大小。
 const READER_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
@@ -21,24 +21,30 @@ const READER_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) struct EnvdFs {
     http: reqwest::blocking::Client,
     envd_url: String,
+    user: String,
 }
 
 impl std::fmt::Debug for EnvdFs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EnvdFs")
             .field("envd_url", &self.envd_url)
+            .field("user", &self.user)
             .finish()
     }
 }
 
 impl EnvdFs {
-    pub(crate) fn new(envd_url: impl Into<String>) -> Result<Self> {
+    pub(crate) fn new(envd_url: impl Into<String>, user: impl Into<String>) -> Result<Self> {
         let envd_url = envd_url.into().trim_end_matches('/').to_string();
         let http = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .build()
             .context("build envd http client")?;
-        Ok(Self { http, envd_url })
+        Ok(Self {
+            http,
+            envd_url,
+            user: user.into(),
+        })
     }
 
     /// 轮询 `/health`，直到就绪或超时。
@@ -79,7 +85,7 @@ impl EnvdFs {
             "{}/files?path={}&username={}",
             self.envd_url,
             urlencode(&p),
-            FILES_USER
+            urlencode(&self.user)
         ))
     }
 
@@ -259,5 +265,15 @@ mod tests {
     #[test]
     fn rejects_relative_path() {
         assert!(path_to_str(Path::new("rel")).is_err());
+    }
+
+    #[test]
+    fn files_url_uses_configured_user() {
+        let fs = EnvdFs::new("http://127.0.0.1:49983", "pointer").unwrap();
+        let url = fs.files_url(Path::new("/home/pointer/a b")).unwrap();
+        assert_eq!(
+            url,
+            "http://127.0.0.1:49983/files?path=/home/pointer/a%20b&username=pointer"
+        );
     }
 }

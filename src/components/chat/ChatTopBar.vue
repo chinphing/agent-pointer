@@ -5,6 +5,7 @@ import { useI18n } from 'vue-i18n'
 import { Check, FolderOpen, FolderPlus, GitBranch, PanelLeftOpen, Plus } from 'lucide-vue-next'
 
 import { useChatStore } from '../../stores/chat'
+import { useWorkspacePanelStore } from '../../stores/workspacePanel'
 import { isTauriRuntime } from '../../lib/runtime'
 import { createProject } from '../../lib/api'
 import { applyProjectCreationResult, projectNameFromWorkspaceRoot } from '../../lib/projectCreation'
@@ -64,6 +65,12 @@ const projectDropdownMaxHeight = ref<number | null>(null)
 /** Worktree description for the open conversation (null when it is a plain folder). */
 const worktreeInfo = computed(() => chat.worktreeInfoForConversation(chat.current?.id))
 const isWorktree = computed(() => !!worktreeInfo.value)
+
+/** 当前分支名（由常驻 WorkspacePanel 写入共享 store；非 git 目录 / detached 时为空串）。 */
+const workspacePanel = useWorkspacePanelStore()
+const gitBranch = computed(() =>
+  workspacePanel.gitBranchFor(chat.current?.workspaceRoot ?? '', chat.current?.id ?? '')
+)
 
 /**
  * Repository a new worktree would be cut from: the project folder, or the
@@ -422,6 +429,15 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
+      <span
+        v-if="showProjectPicker && gitBranch"
+        class="chat-topbar-branch-chip"
+        :class="workspaceLocked ? 'opacity-60' : ''"
+        :title="t('workspace.branchLabel', { branch: gitBranch })"
+      >
+        <GitBranch class="w-3.5 h-3.5 shrink-0 text-muted" />
+        <span class="truncate max-w-[120px]">{{ gitBranch }}</span>
+      </span>
     </template>
     <div class="ml-auto hidden md:flex shrink-0 items-center">
       <slot name="actions" />
@@ -438,6 +454,11 @@ onUnmounted(() => {
 <style scoped>
 .composer-project-dropdown {
   width: min(200px, calc(100vw - 2rem));
+}
+
+.chat-topbar-branch-chip {
+  @apply inline-flex shrink-0 items-center gap-1 py-1 text-[11px] text-muted;
+  max-width: 148px;
 }
 
 .chat-topbar-worktree-badge {

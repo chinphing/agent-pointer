@@ -1,18 +1,22 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import type { ComponentPublicInstance } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useVirtualizer } from '@tanstack/vue-virtual'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import {
   ArrowDown,
   ArrowUp,
   Copy,
   ExternalLink,
-  FileCode2,
+  File,
   FileDiff,
   FolderOpen,
   GitBranch,
   Loader2,
   Monitor,
+  PanelRightClose,
+  Plus,
   RefreshCw,
   Search,
   SquareTerminal,
@@ -40,13 +44,14 @@ import { nextPollDelayMs } from '../../lib/pollBackoff'
 import { useChatStore } from '../../stores/chat'
 import { useConsoleStore } from '../../stores/console'
 import { useWorkspacePanelStore } from '../../stores/workspacePanel'
-import { workspaceRelativeDisplayPath } from '../../lib/toolCallDisplay'
+import { workspaceRelativeDisplayPath, type FileChangeSummary } from '../../lib/toolCallDisplay'
 import {
   clampContextMenuPosition,
   clampWorkspacePanelWidth,
   readWorkspacePanelWidth,
   resolveWorkspaceMarkdownReference,
-  workspaceAbsolutePath
+  workspaceAbsolutePath,
+  WORKSPACE_REVIEW_SPLIT_MIN_WIDTH
 } from '../../lib/workspacePanel'
 import { openExternalUrl } from '../../lib/openExternalUrl'
 import {
@@ -54,10 +59,13 @@ import {
   WORKSPACE_IFRAME_FREEZE_WIDTH_VAR
 } from '../../lib/workspaceHtmlPreview'
 import {
-  filterPreviewTabsForConversation,
+  isWorkspacePrimaryView,
   workspaceActiveAfterClose,
   workspacePreviewTabId,
+  workspaceRailActiveView,
   workspaceTabIdsToClose,
+  type PersistedWorkspaceDocTab,
+  type WorkspacePrimaryView,
   type WorkspaceTabCloseAction
 } from '../../lib/workspaceTabs'
 import {
@@ -67,17 +75,21 @@ import {
 } from '../../lib/workspaceTree'
 import DiffView from '../chat/DiffView.vue'
 import WorkspaceFilePreview from './WorkspaceFilePreview.vue'
+import WorkspaceRail from './WorkspaceRail.vue'
 import WorkspaceTreeNode from './WorkspaceTreeNode.vue'
+import { workspaceFileIconClass } from '../../lib/workspaceFileIcon'
 import type { WorkspaceTreeNodeModel } from './WorkspaceTreeNode.vue'
 
 const TerminalPanel = defineAsyncComponent(() => import('./TerminalPanel.vue'))
 const SandboxDesktopPanel = defineAsyncComponent(() => import('./SandboxDesktopPanel.vue'))
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   workspaceRoot: string
-  /** Active conversation id — used to drop stale turn-diff tabs on switch. */
+  /** Active conversation id — keys the persisted doc tabs / active view. */
   conversationId?: string
-}>()
+  /** Panel body expanded; when false only the activity rail is rendered. */
+  open?: boolean
+}>(), { open: true })
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'initialize-git'): void
@@ -126,15 +138,19 @@ const { t } = useI18n()
 const chat = useChatStore()
 const consoleStore = useConsoleStore()
 
-/** 当前工作区+会话下已开启的终端会话数（与 TerminalPanel 的 workspaceTabs 口径一致）。 */
-const terminalCount = computed(() =>
+/** 当前工作区+会话下的终端会话 tab（含已退出、留给用户看输出/重启的；与 TerminalPanel 的 workspaceTabs 口径一致）。 */
+const workspaceConsoleTabs = computed(() =>
   consoleStore.tabs.filter(
     tab =>
       tab.workspaceRoot === props.workspaceRoot &&
       tab.conversationId === (props.conversationId ?? '')
-  ).length
+  )
 )
+/** 角标数字 = 还活着的终端会话数；shell 已退出的 tab 不再计数。 */
+const terminalCount = computed(() => workspaceConsoleTabs.value.filter(tab => !tab.exited).length)
 const WIDTH_STORAGE_KEY = 'pointer.workspacePanel.width'
+/** Activity rail width incl. its right margin (floating capsule, collapsed or expanded). */
+const RAIL_WIDTH = 40
 const CHANGES_REFRESH_TTL_MS = 1_500
 /** 后台刷新失败时的退避上限：1.5s → 3s → 6s → 12s → 24s → 30s。 */
 const CHANGES_REFRESH_MAX_TTL_MS = 30_000
@@ -144,7 +160,12 @@ const ROOT_RENDER_INITIAL = 200
 const ROOT_RENDER_STEP = 200
 const ROOT_RENDER_SCROLL_THRESHOLD_PX = 240
 const activeView = ref<PrimaryView | string>('files')
+/** View tabs shown in the header tab strip; `files` is pinned first, others open on demand. */
+const viewTabs = ref<WorkspacePrimaryView[]>(['files'])
+const tabStrip = ref<HTMLElement | null>(null)
 const previewTabs = ref<PreviewTab[]>([])
+type ChangeSegment = 'turn' | 'unstaged' | 'staged'
+const changeSegment = ref<ChangeSegment>('turn')
 const roots = ref<TreeNode[]>([])
 /** 根目录分批渲染：当前渲染的根节点数量（首屏 ROOT_RENDER_INITIAL，滚动增量）。 */
 const visibleRootCount = ref(ROOT_RENDER_INITIAL)
@@ -200,13 +221,326 @@ function isMediaFile(path: string): 'image' | 'pdf' | null {
 const hasWorkspace = computed(() => !!props.workspaceRoot.trim())
 const workspaceName = computed(() => props.workspaceRoot.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || props.workspaceRoot)
 const panelStyle = computed(() => ({
-  width: `${panelWidth.value}px`,
+  width: `${props.open ? panelWidth.value : RAIL_WIDTH}px`,
   ...(iframeFreezeWidthPx.value != null
     ? { [WORKSPACE_IFRAME_FREEZE_WIDTH_VAR]: `${iframeFreezeWidthPx.value}px` }
     : {}),
   ...(isFullscreen.value ? { paddingBottom: `${FULLSCREEN_BOTTOM_PAD_PX}px` } : {})
 }))
 const activePreviewTab = computed(() => previewTabs.value.find(item => item.id === activeView.value) ?? null)
+const railActiveView = computed<WorkspacePrimaryView>(() =>
+  workspaceRailActiveView(activeView.value, previewTabs.value)
+)
+/** Messages of the conversation this panel is bound to (turn changes only apply then). */
+const currentConversationMessages = computed(() => {
+  const current = chat.current
+  if (!current || !props.workspaceRoot.trim()) return null
+  if (props.conversationId && current.id !== props.conversationId) return null
+  return current.messages
+})
+const turnChanges = computed(() => {
+  const messages = currentConversationMessages.value
+  if (!messages) return null
+  return lastTurnFileChanges(messages)
+})
+const turnChangeFiles = computed<FileChangeSummary[]>(() => turnChanges.value?.files ?? [])
+/** Porcelain v2 status is `XY` — `MM` files have both staged and unstaged edits. */
+function changeHasStaged(change: GitChange): boolean {
+  const x = change.status[0] ?? '.'
+  return x !== '.' && x !== '?'
+}
+function changeHasUnstaged(change: GitChange): boolean {
+  if (change.status.startsWith('??') || change.status.startsWith('u')) return true
+  const y = change.status[1] ?? '.'
+  return y !== '.'
+}
+const unstagedChanges = computed(() => changes.value.filter(changeHasUnstaged))
+const stagedChanges = computed(() => changes.value.filter(changeHasStaged))
+
+/** 变更审阅：左侧文件列表的一行（当前分段的文件按顺序拼成一条连续 Diff 流）。 */
+type ReviewEntry = {
+  key: string
+  path: string
+  title: string
+  badge: string
+  adds: number
+  dels: number
+  file: FileChangeSummary | null
+  change: GitChange | null
+}
+type ReviewDiffState = {
+  loading: boolean
+  loaded: boolean
+  error: string
+  diffLines: DiffLine[]
+  diffStats: { adds: number; dels: number }
+}
+/** 滚动联动：文件头进入容器顶部这一带就算「当前文件」。 */
+const REVIEW_SPY_OFFSET_PX = 48
+/** 虚拟滚动的行高估算：文件列表固定 28px；Diff 块按首屏估算，挂载后按真实高度测量。 */
+const REVIEW_ROW_HEIGHT_PX = 28
+const REVIEW_BLOCK_ESTIMATE_PX = 280
+const reviewDiffCache = reactive<Record<string, ReviewDiffState>>({})
+const activeReviewKey = ref('')
+/** 本轮改动条目的缓存 key（与 reviewEntries 的 key 一致）。 */
+function turnReviewKey(turnId: string, path: string): string {
+  return `turn:${turnId}:${path}`
+}
+/**
+ * 本轮改动只反映这一轮相对轮前基线的实际差异：文件被撤回/还原后实时 diff 归零，
+ * 不再算作本轮改动（计数、列表、汇总统计一起消失）。
+ */
+const visibleTurnFiles = computed<FileChangeSummary[]>(() => {
+  const turn = turnChanges.value
+  if (!turn) return []
+  return turnChangeFiles.value.filter((file) => {
+    const state = reviewDiffCache[turnReviewKey(turn.turnId, file.path)]
+    if (!state?.loaded || state.error) return true
+    return state.diffStats.adds > 0 || state.diffStats.dels > 0
+  })
+})
+const reviewList = ref<HTMLDivElement | null>(null)
+const reviewStream = ref<HTMLDivElement | null>(null)
+const isWideReview = computed(() => panelWidth.value >= WORKSPACE_REVIEW_SPLIT_MIN_WIDTH)
+/** 宽面板且有可审阅内容时才分栏（分段条 + 汇总 + 列表收进左列，右侧 Diff 卡片到顶）；空态 / git 错误仍是单列。 */
+const isReviewSplit = computed(() =>
+  isWideReview.value && reviewEntries.value.length > 0 && !(gitError.value && changeSegment.value !== 'turn')
+)
+
+/** 当前分段标识：切分段 / 换轮次时重置滚动与懒加载窗口。 */
+const reviewSegmentKey = computed(() => {
+  if (changeSegment.value === 'turn') {
+    const current = turnChanges.value
+    const conversationId = props.conversationId ?? chat.current?.id ?? ''
+    return current && conversationId ? `turn:${conversationId}:${current.turnId}` : 'turn:'
+  }
+  return `git:${changeSegment.value}`
+})
+
+const reviewEntries = computed<ReviewEntry[]>(() => {
+  if (changeSegment.value === 'turn') {
+    const turn = turnChanges.value
+    if (!turn) return []
+    return visibleTurnFiles.value.map(file => ({
+      key: turnReviewKey(turn.turnId, file.path),
+      path: file.path,
+      title: file.relPath || file.path,
+      badge: file.kind === 'write' ? 'A' : 'M',
+      adds: file.adds,
+      dels: file.dels,
+      file,
+      change: null
+    }))
+  }
+  const list = changeSegment.value === 'staged' ? stagedChanges.value : unstagedChanges.value
+  return list.map(change => ({
+    key: `${changeSegment.value}:${change.path}`,
+    path: change.path,
+    title: change.path,
+    badge: statusLabel(change),
+    adds: 0,
+    dels: 0,
+    file: null,
+    change
+  }))
+})
+
+/**
+ * 变更审阅虚拟滚动：文件上百个时只渲染视口附近的列表行与 Diff 块。
+ * 左侧列表行高固定 28px；右侧 Diff 块高度不定，先按估算占位，挂载后测量真实高度。
+ */
+const reviewListVirtualizer = useVirtualizer<HTMLDivElement, HTMLButtonElement>(computed(() => ({
+  count: isWideReview.value ? reviewEntries.value.length : 0,
+  getScrollElement: () => reviewList.value,
+  estimateSize: () => REVIEW_ROW_HEIGHT_PX,
+  getItemKey: index => reviewEntries.value[index]?.key ?? index,
+  overscan: 6
+})))
+
+const reviewStreamVirtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>(computed(() => ({
+  count: reviewEntries.value.length,
+  getScrollElement: () => reviewStream.value,
+  estimateSize: () => REVIEW_BLOCK_ESTIMATE_PX,
+  getItemKey: index => reviewEntries.value[index]?.key ?? index,
+  overscan: 2
+})))
+
+const reviewListItems = computed(() => reviewListVirtualizer.value.getVirtualItems())
+const reviewStreamItems = computed(() => reviewStreamVirtualizer.value.getVirtualItems())
+const reviewListRows = computed(() => reviewListItems.value.flatMap(item => {
+  const entry = reviewEntries.value[item.index]
+  return entry ? [{ item, entry }] : []
+}))
+const reviewStreamRows = computed(() => reviewStreamItems.value.flatMap(item => {
+  const entry = reviewEntries.value[item.index]
+  return entry ? [{ item, entry }] : []
+}))
+
+function setReviewBlockElement(node: Element | ComponentPublicInstance | null) {
+  reviewStreamVirtualizer.value.measureElement(node instanceof HTMLDivElement ? node : null)
+}
+
+/** 拆出目录与文件名：窄列表/窄浮层里先省略目录，保住文件名本身不被截断。 */
+function splitDisplayPath(path: string): { dir: string; name: string } {
+  const normalized = path.replace(/\\/g, '/')
+  const index = normalized.lastIndexOf('/')
+  if (index < 0) return { dir: '', name: normalized }
+  return { dir: normalized.slice(0, index), name: normalized.slice(index + 1) }
+}
+
+/** 配合 `.path-truncate-start`（direction: rtl）使用：前置 LRM，避免开头的点号（如 `.venv-token`）被 bidi 重排到行尾。 */
+function ltrTail(text: string): string {
+  return `\u200E${text}`
+}
+
+/** 行内 +/− 统计：Diff 加载完后一律用实时 diffStats；本轮改动加载前先显示记录里的 adds/dels。 */
+function reviewEntryStats(entry: ReviewEntry): { adds: number; dels: number; known: boolean } {
+  const state = reviewDiffCache[entry.key]
+  if (state?.loaded && !state.error) {
+    return { adds: state.diffStats.adds, dels: state.diffStats.dels, known: true }
+  }
+  if (entry.file) return { adds: entry.adds, dels: entry.dels, known: true }
+  return { adds: 0, dels: 0, known: false }
+}
+
+function clearReviewDiffs() {
+  for (const key of Object.keys(reviewDiffCache)) delete reviewDiffCache[key]
+  activeReviewKey.value = ''
+}
+
+/** 作废本轮改动的 diff 缓存（工作区被外部改动后重新校验）。 */
+function clearTurnReviewDiffs() {
+  for (const key of Object.keys(reviewDiffCache)) {
+    if (key.startsWith('turn:')) delete reviewDiffCache[key]
+  }
+}
+
+/** 重新拉本轮改动：撤回/还原后的文件会因实时 diff 归零从列表和计数里消失。 */
+function refreshTurnReviewDiffs() {
+  clearTurnReviewDiffs()
+  if (activeView.value !== 'changes' || changeSegment.value !== 'turn') return
+  void nextTick(ensureVisibleReviewDiffs)
+}
+
+function reviewDiffOf(key: string): ReviewDiffState | undefined {
+  return reviewDiffCache[key]
+}
+
+function ensureReviewDiff(entry: Pick<ReviewEntry, 'key' | 'path' | 'file' | 'change'>) {
+  if (reviewDiffCache[entry.key]) return
+  const state: ReviewDiffState = reactive<ReviewDiffState>({
+    loading: true,
+    loaded: false,
+    error: '',
+    diffLines: [],
+    diffStats: { adds: 0, dels: 0 }
+  })
+  reviewDiffCache[entry.key] = state
+  const workspaceRoot = props.workspaceRoot
+  const isCurrent = () => reviewDiffCache[entry.key] === state
+  const finish = () => {
+    if (!isCurrent()) return
+    state.loading = false
+    state.loaded = true
+  }
+  if (entry.file) {
+    const turn = turnChanges.value
+    const conversationId = props.conversationId ?? chat.current?.id ?? ''
+    if (!turn || !conversationId) {
+      finish()
+      return
+    }
+    void getTurnFileDiff(conversationId, turn.turnId, workspaceRoot, entry.path)
+      .then((result) => {
+        if (!isCurrent()) return
+        state.diffLines = (result.diffLines ?? []) as DiffLine[]
+        state.diffStats = { adds: result.diffStats?.adds ?? 0, dels: result.diffStats?.dels ?? 0 }
+        if (result.baselineMissing) state.error = t('workspace.snapshotMissing')
+      })
+      .catch((err) => {
+        if (!isCurrent()) return
+        state.error = err instanceof Error ? err.message : String(err)
+      })
+      .finally(finish)
+    return
+  }
+  const change = entry.change
+  if (!change) {
+    finish()
+    return
+  }
+  void getWorkspaceGitDiff(workspaceRoot, entry.path, change.status, props.conversationId)
+    .then((result) => {
+      if (!isCurrent()) return
+      state.diffLines = (result.diffLines ?? []) as DiffLine[]
+      state.diffStats = { adds: result.diffStats?.adds ?? 0, dels: result.diffStats?.dels ?? 0 }
+    })
+    .catch((err) => {
+      if (!isCurrent()) return
+      state.error = err instanceof Error ? err.message : String(err)
+    })
+    .finally(finish)
+}
+
+/** 本轮改动要整轮校验：全部文件的实时 diff 都拿到，计数和列表才可信。 */
+function ensureAllTurnDiffs() {
+  const turn = turnChanges.value
+  if (!turn) return
+  for (const file of turnChangeFiles.value) {
+    ensureReviewDiff({
+      key: turnReviewKey(turn.turnId, file.path),
+      path: file.path,
+      file,
+      change: null
+    })
+  }
+}
+
+/** 只给渲染窗口里的文件（含 overscan）拉 Diff：文件再多也不会一次性请求全部。 */
+function ensureVisibleReviewDiffs() {
+  if (activeView.value !== 'changes') return
+  if (changeSegment.value === 'turn') {
+    ensureAllTurnDiffs()
+    return
+  }
+  const entries = reviewEntries.value
+  for (const item of reviewStreamItems.value) {
+    const entry = entries[item.index]
+    if (entry) ensureReviewDiff(entry)
+  }
+}
+
+/** 左侧列表点击：右侧连续流滚到对应文件（虚拟列表未挂载的项也能定位）。 */
+function scrollToReviewFile(entry: ReviewEntry) {
+  const index = reviewEntries.value.findIndex(item => item.key === entry.key)
+  if (index < 0) return
+  activeReviewKey.value = entry.key
+  ensureReviewDiff(entry)
+  reviewStreamVirtualizer.value.scrollToIndex(index, { align: 'start', behavior: 'smooth' })
+}
+
+/** 滚动联动：高亮当前在视口顶部的文件。 */
+function updateActiveReviewKey() {
+  const items = reviewStreamItems.value
+  if (!items.length) return
+  const offset = (reviewStreamVirtualizer.value.scrollOffset ?? 0) + REVIEW_SPY_OFFSET_PX
+  let active = items[0]
+  for (const item of items) {
+    if (item.start <= offset) active = item
+    else break
+  }
+  const entry = reviewEntries.value[active.index]
+  if (entry) activeReviewKey.value = entry.key
+}
+
+/** 「在标签中打开」：沿用原来的单文件 Diff 标签入口。 */
+function openReviewEntryInTab(entry: ReviewEntry) {
+  if (entry.file) {
+    openTurnChange(entry.file)
+    return
+  }
+  if (entry.change) selectChange(entry.change)
+}
 
 /** Row kept highlighted while its context menu is open (hover alone disappears under the overlay). */
 const contextSelectedTreePath = computed(() =>
@@ -228,6 +562,8 @@ function changeRowKey(change: GitChange): string {
 /** Drop stale async results when the user switches workspace / tabs quickly. */
 let rootLoadSeq = 0
 let changesLoadSeq = 0
+/** 上次 git 状态签名（status:path），用来发现工作区在别处被改（含本地撤回）。 */
+let lastChangesSignature = ''
 let changesRefreshInFlight: Promise<void> | null = null
 let changesRefreshStartedAt = 0
 let changesRefreshQueued = false
@@ -244,6 +580,15 @@ const sandboxDesktop = ref<{
   password: string | null
 } | null>(null)
 const desktopAvailable = computed(() => !!sandboxDesktop.value)
+
+/**
+ * 收起态是否显示右侧悬浮胶囊（文件图标）。
+ * 展开按钮本来就回到上次视图（默认 files），所以仅在它给不了一步直达时才值得显示：
+ * 有变更 / 终端 / 桌面入口，或上次停在非 files 视图（这时点文件图标可一步回文件树）。
+ */
+const showCollapsedRail = computed(() =>
+  changes.value.length > 0 || terminalCount.value > 0 || desktopAvailable.value || activeView.value !== 'files'
+)
 
 /**
  * 面板的重挂计数（拿它当 `:key`）。
@@ -301,9 +646,9 @@ async function refreshDesktopAvailability(): Promise<boolean> {
     sandboxDesktop.value = null
     ok = false
   }
-  // 之前停在接管页但容器没了：退回终端，别留一个连不上的黑屏。
+  // 之前停在接管页但容器没了：退回文件，别留一个连不上的黑屏。
   if (!sandboxDesktop.value && activeView.value === 'desktop') {
-    activeView.value = 'terminal'
+    activeView.value = 'files'
   }
   return ok
 }
@@ -312,6 +657,7 @@ async function refreshDesktopAvailability(): Promise<boolean> {
 async function activateDesktopView() {
   if (!sandboxDesktop.value) await refreshDesktopAvailability()
   if (!sandboxDesktop.value) return
+  if (!props.open) workspacePanelStore.setOpen(true)
   activatePrimaryView('desktop')
 }
 
@@ -411,8 +757,10 @@ async function loadChanges(options?: { silent?: boolean }): Promise<boolean | nu
   const silent = options?.silent === true
   const seq = ++changesLoadSeq
   const workspaceRoot = props.workspaceRoot
+  const conversationId = props.conversationId ?? ''
   if (!hasWorkspace.value) {
     changes.value = []
+    workspacePanelStore.setGitBranch(workspaceRoot, conversationId, '')
     gitError.value = null
     return true
   }
@@ -426,6 +774,13 @@ async function loadChanges(options?: { silent?: boolean }): Promise<boolean | nu
     const result = await getWorkspaceGitStatus(workspaceRoot, props.conversationId)
     if (seq !== changesLoadSeq || props.workspaceRoot !== workspaceRoot) return null
     changes.value = result.changes
+    const signature = result.changes.map(change => `${change.status}:${change.path}`).join('|')
+    if (signature !== lastChangesSignature) {
+      lastChangesSignature = signature
+      // 工作区在别处被改（含本地撤回/还原）：重新校验本轮改动，避免旧 diff 挂在列表上。
+      if (!chat.generating) refreshTurnReviewDiffs()
+    }
+    workspacePanelStore.setGitBranch(workspaceRoot, conversationId, result.branch?.trim() ?? '')
     gitError.value = result.error ?? null
     refreshWarning.value = ''
     return true
@@ -437,6 +792,7 @@ async function loadChanges(options?: { silent?: boolean }): Promise<boolean | nu
       refreshWarning.value = t('workspace.gitRefreshFailed')
     } else {
       changes.value = []
+      workspacePanelStore.setGitBranch(workspaceRoot, conversationId, '')
       error.value = message
     }
     return false
@@ -475,7 +831,34 @@ function refreshChangesBadge(options?: { force?: boolean }) {
 }
 
 /** Switch primary nav immediately; do not reload the file tree (keeps scroll + expanded folders). */
+function ensureViewTab(view: WorkspacePrimaryView) {
+  if (!viewTabs.value.includes(view)) viewTabs.value = [...viewTabs.value, view]
+}
+
+function removeViewTab(view: WorkspacePrimaryView) {
+  if (view === 'files') return
+  if (viewTabs.value.includes(view)) viewTabs.value = viewTabs.value.filter(item => item !== view)
+}
+
+/** Close a view tab (changes / terminal / desktop); the active one hands focus to its neighbour. */
+function closeViewTab(view: WorkspacePrimaryView) {
+  if (view === 'files') return
+  const index = viewTabs.value.indexOf(view)
+  if (index < 0) return
+  removeViewTab(view)
+  // 关「调试终端」视图 tab = 关终端：连同该工作区+会话的终端会话一起关掉，
+  // 否则会话留在后台活着，收起态胶囊上的终端数字/图标永远消不掉。
+  if (view === 'terminal') {
+    for (const tab of workspaceConsoleTabs.value) void consoleStore.close(tab.id)
+  }
+  if (activeView.value === view) {
+    const neighbor = viewTabs.value[index - 1] ?? viewTabs.value[index] ?? 'files'
+    activatePrimaryView(neighbor)
+  }
+}
+
 function activatePrimaryView(nextView: PrimaryView) {
+  ensureViewTab(nextView)
   const switching = activeView.value !== nextView
   activeView.value = nextView
   if (nextView === 'files') {
@@ -487,9 +870,60 @@ function activatePrimaryView(nextView: PrimaryView) {
   }
   if (nextView === 'changes') {
     // Force-refresh only when entering Changes from another tab.
-    if (switching) void refreshChangesBadge({ force: true })
+    if (switching) {
+      changeSegment.value = visibleTurnFiles.value.length
+        ? 'turn'
+        : gitError.value
+          ? 'unstaged'
+          : unstagedChanges.value.length
+            ? 'unstaged'
+            : stagedChanges.value.length ? 'staged' : 'turn'
+      void refreshChangesBadge({ force: true })
+    }
     return
   }
+}
+
+/** Open a fixed view (from the rail / launcher / shortcut); expands the panel if collapsed. */
+function openPrimaryView(view: WorkspacePrimaryView) {
+  if (view === 'desktop' && !desktopAvailable.value) return
+  if (!props.open) workspacePanelStore.setOpen(true)
+  if (view === 'desktop') {
+    void activateDesktopView()
+    return
+  }
+  activatePrimaryView(view)
+}
+
+/** Icon + label of a header view tab (Cursor-style tab). */
+function viewTabMeta(view: WorkspacePrimaryView) {
+  switch (view) {
+    case 'changes':
+      return { icon: GitBranch, label: t('workspace.changesTab') }
+    case 'terminal':
+      return { icon: SquareTerminal, label: t('workspace.debugTerminal') }
+    case 'desktop':
+      return { icon: Monitor, label: t('workspace.desktopTab') }
+    default:
+      return { icon: File, label: workspaceName.value || t('workspace.title') }
+  }
+}
+
+/** Rail click: active icon collapses the panel, any other icon expands to that view. */
+function onRailSelect(view: WorkspacePrimaryView) {
+  if (view === 'desktop' && !desktopAvailable.value) return
+  if (props.open && activeView.value === view) {
+    emit('close')
+    return
+  }
+  openPrimaryView(view)
+}
+
+function openTurnChange(file: FileChangeSummary) {
+  const current = turnChanges.value
+  const conversationId = props.conversationId ?? chat.current?.id ?? ''
+  if (!current || !conversationId) return
+  openTurnDiff(conversationId, current.turnId, file.path)
 }
 
 /** Window/tab regained focus — silent badge refresh (respects 1.5s TTL). */
@@ -497,6 +931,7 @@ function onWorkspaceFocusRefresh() {
   if (!hasWorkspace.value) return
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
   refreshChangesBadge()
+  refreshTurnReviewDiffs()
 }
 
 function onDocumentVisibilityRefresh() {
@@ -629,7 +1064,11 @@ function refreshActiveTab() {
     void loadRoot()
     void refreshChangesBadge({ force: true })
   } else if (activeView.value === 'changes') {
+    // 审阅流里的 Diff 走独立缓存：手动刷新时一起作废重拉。
+    clearReviewDiffs()
+    activeReviewKey.value = reviewEntries.value[0]?.key ?? ''
     void loadChanges()
+    void nextTick(ensureVisibleReviewDiffs)
   } else if (activePreviewTab.value) {
     const previewTab = activePreviewTab.value
     if (previewTab.kind === 'file') {
@@ -646,6 +1085,7 @@ function refreshActiveTab() {
 function refreshWorkspaceAfterMutation() {
   void loadRoot({ silent: true })
   void refreshChangesBadge({ force: true })
+  refreshTurnReviewDiffs()
 }
 
 function selectFile(node: Pick<TreeNode, 'kind' | 'name' | 'path'> & { sizeBytes?: number }) {
@@ -997,6 +1437,10 @@ function handleDocumentKeydown(event: KeyboardEvent) {
     if (!deletingPath.value) pendingDelete.value = null
     return
   }
+  if (launcherOpen.value) {
+    closeLauncher()
+    return
+  }
   if (treeSearchOpen.value) {
     closeTreeSearch()
     return
@@ -1138,6 +1582,129 @@ function onTreeSearchKeydown(event: KeyboardEvent) {
   }
 }
 
+// ---- ＋ launcher (search files + jump to fixed views) ----
+const launcherOpen = ref(false)
+const launcherQuery = ref('')
+const launcherInput = ref<HTMLInputElement | null>(null)
+const launcherResults = ref<WorkspaceEntry[]>([])
+const launcherLoading = ref(false)
+let launcherSeq = 0
+let launcherDebounce: ReturnType<typeof setTimeout> | null = null
+
+function openLauncher() {
+  launcherOpen.value = true
+  launcherQuery.value = ''
+  launcherResults.value = []
+  void nextTick(() => {
+    launcherInput.value?.focus()
+    launcherInput.value?.select()
+  })
+}
+
+function closeLauncher() {
+  launcherOpen.value = false
+  launcherQuery.value = ''
+  launcherResults.value = []
+  launcherLoading.value = false
+  if (launcherDebounce != null) {
+    clearTimeout(launcherDebounce)
+    launcherDebounce = null
+  }
+}
+
+function toggleLauncher() {
+  if (launcherOpen.value) closeLauncher()
+  else openLauncher()
+}
+
+function openLauncherWithSearch() {
+  if (!props.open) workspacePanelStore.setOpen(true)
+  openLauncher()
+}
+
+async function runLauncherSearch(query: string) {
+  const q = query.trim()
+  const seq = ++launcherSeq
+  if (!q || !hasWorkspace.value) {
+    launcherResults.value = []
+    launcherLoading.value = false
+    return
+  }
+  launcherLoading.value = true
+  try {
+    const hits = await searchWorkspaceEntries(props.workspaceRoot, q, 30, props.conversationId)
+    if (seq !== launcherSeq) return
+    launcherResults.value = hits
+  } catch (err) {
+    if (seq !== launcherSeq) return
+    console.warn('[WorkspacePanel] launcher search failed', err)
+    launcherResults.value = []
+  } finally {
+    if (seq === launcherSeq) launcherLoading.value = false
+  }
+}
+
+function selectLauncherEntry(entry: WorkspaceEntry) {
+  closeLauncher()
+  if (entry.kind === 'file') {
+    selectFile(entry)
+    return
+  }
+  openPrimaryView('files')
+  void ensureTreePathVisible(entry.path)
+}
+
+function runLauncherAction(action: 'files' | 'changes' | 'terminal' | 'desktop' | 'turn-changes') {
+  closeLauncher()
+  if (action === 'turn-changes') {
+    changeSegment.value = 'turn'
+    openPrimaryView('changes')
+    return
+  }
+  openPrimaryView(action)
+}
+
+/** Global workspace shortcuts: ⌘⇧B toggle, ⌘P launcher, ⌘E changes, ⌘J terminal, ⌘W close doc tab. */
+function onGlobalWorkspaceShortcut(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.altKey) return
+  if (!event.metaKey && !event.ctrlKey) return
+  const key = event.key.toLocaleLowerCase()
+  if (key === 'b' && event.shiftKey) {
+    event.preventDefault()
+    event.stopPropagation()
+    workspacePanelStore.toggleOpen()
+    return
+  }
+  if (event.shiftKey) return
+  if (key === 'p') {
+    event.preventDefault()
+    event.stopPropagation()
+    openLauncherWithSearch()
+    return
+  }
+  if (key === 'e') {
+    event.preventDefault()
+    event.stopPropagation()
+    openPrimaryView(changes.value.length ? 'changes' : 'files')
+    return
+  }
+  if (key === 'j') {
+    event.preventDefault()
+    event.stopPropagation()
+    openPrimaryView('terminal')
+    return
+  }
+  if (key === 'w') {
+    if (!props.open) return
+    const active = activeView.value
+    if (!isWorkspacePrimaryView(active) && previewTabs.value.some(tab => tab.id === active)) {
+      event.preventDefault()
+      event.stopPropagation()
+      closePreviewTabs(active, 'close')
+    }
+  }
+}
+
 function isWorkspaceFilesFindTarget(event: KeyboardEvent): boolean {
   if (activeView.value !== 'files' || !hasWorkspace.value) return false
   const panel = panelRoot.value
@@ -1172,13 +1739,115 @@ const normalizedConversationId = computed(() => props.conversationId?.trim() ?? 
 let loadedWorkspaceRoot = ''
 let loadedConversationId = ''
 
+/** Lightweight doc-tab snapshot persisted per conversation (content reloads on restore). */
+function snapshotPreviewTabs(): PersistedWorkspaceDocTab[] {
+  return previewTabs.value.map((tab) => {
+    if (tab.kind === 'file') {
+      return { id: tab.id, kind: 'file', path: tab.path, title: tab.title }
+    }
+    if (tab.kind === 'diff') {
+      return { id: tab.id, kind: 'diff', path: tab.path, title: tab.title, change: { ...tab.change } }
+    }
+    return {
+      id: tab.id,
+      kind: 'turn-diff',
+      path: tab.path,
+      title: tab.title,
+      conversationId: tab.conversationId,
+      turnId: tab.turnId
+    }
+  })
+}
+
+function persistConversationTabs(conversationId: string) {
+  const id = conversationId.trim()
+  if (!id) return
+  workspacePanelStore.saveConversationTabs(id, {
+    activeView: activeView.value,
+    viewTabs: [...viewTabs.value],
+    docTabs: snapshotPreviewTabs()
+  })
+}
+
+function restoreConversationTabs(conversationId: string) {
+  const state = workspacePanelStore.readConversationTabs(conversationId)
+  if (!state) {
+    previewTabs.value = []
+    viewTabs.value = ['files']
+    activeView.value = 'files'
+    return
+  }
+  const restored: PreviewTab[] = []
+  for (const saved of state.docTabs) {
+    if (saved.kind === 'file') {
+      restored.push({
+        id: saved.id,
+        kind: 'file',
+        path: saved.path,
+        title: saved.title,
+        loading: false,
+        error: '',
+        preview: null
+      })
+    } else if (saved.kind === 'diff' && saved.change) {
+      restored.push({
+        id: saved.id,
+        kind: 'diff',
+        path: saved.path,
+        title: saved.title,
+        loading: false,
+        error: '',
+        change: {
+          path: saved.change.path,
+          status: saved.change.status,
+          staged: saved.change.staged,
+          ...(saved.change.originalPath ? { originalPath: saved.change.originalPath } : {})
+        },
+        mode: '',
+        diffLines: [],
+        diffStats: { adds: 0, dels: 0 }
+      })
+    } else if (saved.kind === 'turn-diff' && saved.turnId && saved.conversationId) {
+      restored.push({
+        id: saved.id,
+        kind: 'turn-diff',
+        path: saved.path,
+        title: saved.title,
+        loading: false,
+        error: '',
+        conversationId: saved.conversationId,
+        turnId: saved.turnId,
+        diffLines: [],
+        diffStats: { adds: 0, dels: 0 },
+        baselineMissing: false,
+        created: false
+      })
+    }
+  }
+  previewTabs.value = restored
+  viewTabs.value = state.viewTabs?.length ? [...state.viewTabs] : ['files']
+  const wanted = state.activeView
+  const validTab = restored.some(tab => tab.id === wanted)
+  const validPrimary = isWorkspacePrimaryView(wanted) && (wanted !== 'desktop' || desktopAvailable.value)
+  activeView.value = validTab || validPrimary ? wanted : 'files'
+  if (isWorkspacePrimaryView(activeView.value)) ensureViewTab(activeView.value)
+  for (const tab of previewTabs.value) reloadPreviewTab(tab)
+}
+
 function resetWorkspaceSurface(nextRoot: string, nextConversationId: string) {
   const previousRoot = loadedWorkspaceRoot
+  const previousConversationId = loadedConversationId
+  if (previousConversationId) persistConversationTabs(previousConversationId)
   loadedWorkspaceRoot = nextRoot
   loadedConversationId = nextConversationId
   previewTabs.value = []
+  viewTabs.value = ['files']
   roots.value = []
   changes.value = []
+  clearReviewDiffs()
+  lastChangesSignature = ''
+  workspacePanelStore.setGitBranch(previousRoot, previousConversationId, '')
+  workspacePanelStore.setGitBranch(nextRoot, nextConversationId, '')
   workspaceTransitioning.value = Boolean(nextRoot)
   gitError.value = null
   error.value = ''
@@ -1186,30 +1855,30 @@ function resetWorkspaceSurface(nextRoot: string, nextConversationId: string) {
   activeView.value = 'files'
   closeTreeSearch()
   closeContextMenu()
+  closeLauncher()
   // 换工作区 = 换后端状态：退避清零，新工作区仍按正常节奏刷新。
   changesRefreshTtlMs = CHANGES_REFRESH_TTL_MS
   desktopPollMissingMs = DESKTOP_POLL_MISSING_MS
   // Invalidate in-flight loads from the previous workspace.
   rootLoadSeq++
   changesLoadSeq++
+  if (nextConversationId) restoreConversationTabs(nextConversationId)
   void loadRoot({ silent: true })
   void refreshChangesBadge({ force: true })
 }
 
 function onConversationChanged(nextConversationId: string) {
   const previousId = loadedConversationId
+  if (previousId) persistConversationTabs(previousId)
   loadedConversationId = nextConversationId
-  // Turn-diff tabs are conversation-scoped; keep file/git tabs for the same workspace.
-  previewTabs.value = filterPreviewTabsForConversation(previewTabs.value, nextConversationId)
-  if (
-    activeView.value !== 'terminal'
-    && activeView.value !== 'files'
-    && activeView.value !== 'changes'
-    && !previewTabs.value.some(tab => tab.id === activeView.value)
-  ) {
-    activeView.value = 'terminal'
-  }
+  previewTabs.value = []
+  viewTabs.value = ['files']
+  activeView.value = 'files'
+  clearReviewDiffs()
+  lastChangesSignature = ''
   closeContextMenu()
+  closeLauncher()
+  restoreConversationTabs(nextConversationId)
   // Hydration can open the panel with workspaceRoot before conversationId.
   // Headless/docker rejects workspace APIs without conversationId — reload once id arrives.
   if (hasWorkspace.value && nextConversationId && !previousId) {
@@ -1261,6 +1930,18 @@ watch(
   }
 )
 
+// 对话区改动摘要的「查看本轮改动」入口：打开变更视图并落在本轮改动段。
+watch(
+  () => workspacePanelStore.pendingTurnChanges,
+  (request) => {
+    if (!request) return
+    const pending = workspacePanelStore.consumePendingTurnChanges()
+    if (!pending) return
+    changeSegment.value = 'turn'
+    openPrimaryView('changes')
+  }
+)
+
 watch(treeSearchQuery, query => {
   if (!treeSearchOpen.value) return
   scheduleTreeSearch(query)
@@ -1268,6 +1949,92 @@ watch(treeSearchQuery, query => {
 
 watch(activeView, view => {
   if (view !== 'files' && treeSearchOpen.value) closeTreeSearch()
+})
+
+// 变更审阅：切分段 / 换轮次 / 进入变更视图时，回到流顶部并重置高亮。
+watch(
+  [changeSegment, reviewSegmentKey, activeView],
+  ([, , view]) => {
+    if (view !== 'changes') return
+    refreshTurnReviewDiffs()
+    activeReviewKey.value = reviewEntries.value[0]?.key ?? ''
+    void nextTick(() => {
+      reviewStreamVirtualizer.value.scrollToOffset(0)
+      ensureVisibleReviewDiffs()
+    })
+  },
+  { immediate: true }
+)
+
+// 渲染窗口变化（滚动 / 列表增删）：给窗口内文件补拉 Diff，并同步左侧高亮。
+watch(reviewStreamItems, () => {
+  ensureVisibleReviewDiffs()
+  updateActiveReviewKey()
+})
+
+// 文件列表变化（轮询刷新 / 本轮新改动）：保持高亮有效并补拉窗口内文件。
+watch(
+  () => reviewEntries.value.map(entry => entry.key).join('|'),
+  () => {
+    if (activeView.value !== 'changes') return
+    if (!reviewEntries.value.some(entry => entry.key === activeReviewKey.value)) {
+      activeReviewKey.value = reviewEntries.value[0]?.key ?? ''
+    }
+    void nextTick(ensureVisibleReviewDiffs)
+  }
+)
+
+// Persist the active view + doc tabs per conversation whenever the tab set changes.
+watch(
+  [() => previewTabs.value.map(tab => tab.id).join('|'), activeView],
+  () => {
+    if (!loadedConversationId) return
+    persistConversationTabs(loadedConversationId)
+  }
+)
+
+// Keep the active tab visible when the strip overflows horizontally.
+watch(activeView, async () => {
+  await nextTick()
+  const active = tabStrip.value?.querySelector('.workspace-tab.is-active')
+  active?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+})
+
+watch(launcherQuery, query => {
+  if (!launcherOpen.value) return
+  if (launcherDebounce != null) clearTimeout(launcherDebounce)
+  launcherDebounce = setTimeout(() => {
+    launcherDebounce = null
+    void runLauncherSearch(query)
+  }, 500)
+})
+
+// A rail icon disappears when its condition is gone → leave that view for Files.
+watch(
+  () => changes.value.length,
+  (next, previous) => {
+    if (previous > 0 && next === 0) {
+      if (activeView.value === 'changes') activeView.value = 'files'
+      removeViewTab('changes')
+    }
+  }
+)
+// 终端 tab 全部关掉 → 收起调试终端视图 tab。
+// 用「所有终端 tab 数」而不是角标数：shell 自己退出（exited）时 tab 还留着看输出，视图不能跟着被摘掉。
+watch(
+  () => workspaceConsoleTabs.value.length,
+  (next, previous) => {
+    if (previous > 0 && next === 0) {
+      if (activeView.value === 'terminal') activeView.value = 'files'
+      removeViewTab('terminal')
+    }
+  }
+)
+watch(desktopAvailable, (available, wasAvailable) => {
+  if (wasAvailable && !available) {
+    if (activeView.value === 'desktop') activeView.value = 'files'
+    removeViewTab('desktop')
+  }
 })
 
 async function refreshFullscreenState() {
@@ -1297,6 +2064,7 @@ onMounted(() => {
   window.addEventListener('scroll', closeContextMenu, true)
   document.addEventListener('keydown', handleDocumentKeydown)
   window.addEventListener('keydown', onGlobalTreeFindShortcut, true)
+  window.addEventListener('keydown', onGlobalWorkspaceShortcut, true)
   window.addEventListener('focus', onWorkspaceFocusRefresh)
   document.addEventListener('visibilitychange', onDocumentVisibilityRefresh)
   const pending = workspacePanelStore.consumePendingTurnDiff()
@@ -1304,6 +2072,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (loadedConversationId) persistConversationTabs(loadedConversationId)
   stopDesktopPoll()
   finishResize()
   unlistenFullscreenResize?.()
@@ -1311,104 +2080,157 @@ onBeforeUnmount(() => {
   window.removeEventListener('scroll', closeContextMenu, true)
   document.removeEventListener('keydown', handleDocumentKeydown)
   window.removeEventListener('keydown', onGlobalTreeFindShortcut, true)
+  window.removeEventListener('keydown', onGlobalWorkspaceShortcut, true)
   window.removeEventListener('focus', onWorkspaceFocusRefresh)
   document.removeEventListener('visibilitychange', onDocumentVisibilityRefresh)
   if (treeSearchDebounce != null) clearTimeout(treeSearchDebounce)
+  if (launcherDebounce != null) clearTimeout(launcherDebounce)
 })
 </script>
 
 <template>
   <aside
     ref="panelRoot"
-    class="workspace-panel hidden lg:flex shrink-0 flex-col min-h-0 overflow-hidden border-l border-border shell-chat relative"
+    class="workspace-panel flex shrink-0 min-h-0 overflow-hidden border-l border-border shell-chat"
     data-workspace-panel
-    :class="resizing && 'is-resizing'"
+    :class="[
+      resizing && 'is-resizing',
+      // 收起态悬浮胶囊不占顶栏（项目行）的位置：脱离文档流，从顶栏下方开始。
+      !open ? 'is-collapsed absolute right-0 top-10 bottom-0 z-30 pointer-events-none' : 'relative',
+      open && 'max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-40 max-lg:shadow-xl'
+    ]"
     :style="panelStyle"
-    @pointerenter="pointerOverPanel = true"
-    @pointerleave="pointerOverPanel = false"
   >
-    <div class="workspace-resize-handle" :title="t('workspace.resizeWidth')" @mousedown="beginResize" />
+    <div
+      v-if="open"
+      class="workspace-panel-body flex flex-1 min-w-0 min-h-0 flex-col"
+      @pointerenter="pointerOverPanel = true"
+      @pointerleave="pointerOverPanel = false"
+    >
+      <div class="workspace-resize-handle" :title="t('workspace.resizeWidth')" @mousedown="beginResize" />
 
-    <header class="h-10 shrink-0 flex items-center gap-2 px-3 border-b border-border">
-      <FolderOpen class="w-4 h-4 text-muted" />
-      <span class="text-xs font-semibold truncate flex-1" :title="workspaceRoot">{{ workspaceName || t('workspace.title') }}</span>
-      <button
-        v-if="desktopAvailable"
-        class="chrome-icon-btn"
-        :title="t('workspace.desktopTab')"
-        type="button"
-        @click="activateDesktopView"
-      >
-        <Monitor class="w-4 h-4" />
-      </button>
-      <button class="chrome-icon-btn" :title="t('workspace.closeWorkspace')" type="button" @click="$emit('close')"><X class="w-4 h-4" /></button>
-    </header>
-
-    <div class="workspace-tabs-bar">
-      <button
-        type="button"
-        class="workspace-tab workspace-tab-icon shrink-0"
-        :class="activeView === 'files' && 'is-active'"
-        :title="t('workspace.filesTab')"
-        :aria-label="t('workspace.filesTab')"
-        @click="activatePrimaryView('files')"
-      >
-        <FolderOpen class="w-3.5 h-3.5" />
-      </button>
-      <button
-        type="button"
-        class="workspace-tab workspace-tab-icon shrink-0"
-        :class="activeView === 'changes' && 'is-active'"
-        :title="t('workspace.changesTab')"
-        :aria-label="t('workspace.changesTab')"
-        @click="activatePrimaryView('changes')"
-      >
-        <GitBranch class="w-3.5 h-3.5" />
-        <span v-if="changes.length" class="workspace-tab-badge">{{ changes.length }}</span>
-      </button>
-      <button
-        type="button"
-        class="workspace-tab workspace-tab-icon shrink-0"
-        :class="activeView === 'terminal' && 'is-active'"
-        :title="t('workspace.debugTerminal')"
-        :aria-label="t('workspace.debugTerminal')"
-        @click="activatePrimaryView('terminal')"
-      >
-        <SquareTerminal class="w-3.5 h-3.5" />
-        <span v-if="terminalCount" class="workspace-tab-badge">{{ terminalCount }}</span>
-      </button>
-      <button
-        v-if="desktopAvailable"
-        type="button"
-        class="workspace-tab workspace-tab-icon shrink-0"
-        :class="activeView === 'desktop' && 'is-active'"
-        :title="t('workspace.desktopTab')"
-        :aria-label="t('workspace.desktopTab')"
-        @click="activateDesktopView"
-      >
-        <Monitor class="w-3.5 h-3.5" />
-      </button>
-      <div class="workspace-preview-tabs">
+      <header class="workspace-header relative">
+        <div ref="tabStrip" class="workspace-tab-strip">
+          <button
+            v-for="view in viewTabs"
+            :key="view"
+            type="button"
+            class="workspace-tab workspace-view-tab"
+            :class="activeView === view && 'is-active'"
+            :title="view === 'files' ? workspaceRoot : viewTabMeta(view).label"
+            :aria-pressed="activeView === view"
+            @click="openPrimaryView(view)"
+          >
+            <component :is="viewTabMeta(view).icon" class="w-3.5 h-3.5 shrink-0" />
+            <span class="truncate max-w-24">{{ viewTabMeta(view).label }}</span>
+            <span v-if="view === 'changes' && changes.length" class="workspace-view-tab-badge">{{ changes.length }}</span>
+            <X v-if="view !== 'files'" class="tab-close w-3 h-3 shrink-0" @click.stop="closeViewTab(view)" />
+          </button>
+          <button
+            v-for="previewTab in previewTabs"
+            :key="previewTab.id"
+            type="button"
+            class="workspace-tab workspace-preview-tab"
+            :class="[
+              activeView === previewTab.id && 'is-active',
+              contextSelectedTabId === previewTab.id && 'is-context-selected'
+            ]"
+            :title="previewTab.path"
+            @click="activatePreviewTab(previewTab.id)"
+            @contextmenu.prevent="openTabContextMenu($event, previewTab.id)"
+          >
+            <component
+              :is="previewTab.kind === 'file' ? File : FileDiff"
+              class="w-3.5 h-3.5 shrink-0"
+              :class="previewTab.kind === 'file' ? workspaceFileIconClass(previewTab.path) : 'text-warning'"
+            />
+            <span class="truncate max-w-24">{{ previewTab.title }}</span>
+            <X class="tab-close w-3 h-3 shrink-0" @click.stop="closePreviewTabs(previewTab.id)" />
+          </button>
+        </div>
         <button
-          v-for="previewTab in previewTabs"
-          :key="previewTab.id"
           type="button"
-          class="workspace-tab workspace-preview-tab"
-          :class="[
-            activeView === previewTab.id && 'is-active',
-            contextSelectedTabId === previewTab.id && 'is-context-selected'
-          ]"
-          :title="previewTab.path"
-          @click="activatePreviewTab(previewTab.id)"
-          @contextmenu.prevent="openTabContextMenu($event, previewTab.id)"
+          class="workspace-tab-add shrink-0"
+          :class="launcherOpen && 'is-active'"
+          :title="t('workspace.newTab')"
+          :aria-label="t('workspace.newTab')"
+          :aria-expanded="launcherOpen"
+          @click="toggleLauncher"
         >
-          <component :is="previewTab.kind === 'file' ? FileCode2 : FileDiff" class="w-3 h-3 shrink-0" />
-          <span class="truncate max-w-24">{{ previewTab.title }}</span>
-          <X class="w-3 h-3 shrink-0" @click.stop="closePreviewTabs(previewTab.id)" />
+          <Plus class="w-3.5 h-3.5" />
         </button>
-      </div>
-      <button type="button" class="ml-auto px-3 text-muted hover:text-foreground shrink-0" :title="t('workspace.refresh')" @click="refreshActiveTab"><RefreshCw class="w-3.5 h-3.5" /></button>
-    </div>
+        <span class="flex-1 min-w-0" />
+        <button
+          v-if="changes.length && !viewTabs.includes('changes')"
+          type="button"
+          class="workspace-header-chip hover:text-foreground"
+          :title="t('workspace.changesTab')"
+          @click="openPrimaryView('changes')"
+        >{{ t('workspace.changeCount', { count: changes.length }) }}</button>
+        <button class="workspace-icon-btn" :title="t('workspace.refresh')" type="button" @click="refreshActiveTab"><RefreshCw class="w-3.5 h-3.5" /></button>
+        <!-- mr-0.5：与收起态右上角展开按钮同一位置（距右 10px），切换时不位移。 -->
+        <button class="workspace-icon-btn mr-0.5" :title="t('workspace.collapseWorkspace')" :aria-label="t('workspace.collapseWorkspace')" type="button" @click="$emit('close')"><PanelRightClose class="w-4 h-4" /></button>
+        <div v-if="launcherOpen" class="fixed inset-0 z-[30]" @mousedown="closeLauncher" />
+        <div v-if="launcherOpen" class="workspace-launcher" role="dialog" :aria-label="t('workspace.newTab')">
+          <div class="workspace-launcher-search">
+            <Search class="w-3.5 h-3.5 shrink-0 text-muted" />
+            <input
+              ref="launcherInput"
+              v-model="launcherQuery"
+              type="text"
+              class="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted"
+              :placeholder="t('workspace.launcherSearchPlaceholder')"
+              :aria-label="t('workspace.launcherSearchPlaceholder')"
+            />
+          </div>
+          <template v-if="launcherQuery.trim()">
+            <div v-if="launcherLoading" class="workspace-launcher-empty"><Loader2 class="h-3 w-3 animate-spin" /></div>
+            <div v-else-if="!launcherResults.length" class="workspace-launcher-empty">{{ t('workspace.launcherNoResults') }}</div>
+            <button
+              v-for="entry in launcherResults"
+              :key="entry.path"
+              type="button"
+              class="workspace-launcher-item workspace-launcher-result"
+              @click="selectLauncherEntry(entry)"
+            >
+              <component :is="entry.kind === 'file' ? File : FolderOpen" class="mt-0.5 w-3.5 h-3.5 shrink-0 text-muted" />
+              <span class="flex min-w-0 flex-1 flex-col text-left" :title="entry.path">
+                <span class="path-truncate-start truncate text-foreground">{{ ltrTail(splitDisplayPath(entry.path).name) }}</span>
+                <!-- rtl + text-left：目录过长时从左侧截断，优先保留靠近文件名的后段路径 -->
+                <span v-if="splitDisplayPath(entry.path).dir" class="path-truncate-start truncate text-[10.5px] text-muted">{{ ltrTail(splitDisplayPath(entry.path).dir) }}</span>
+              </span>
+            </button>
+          </template>
+          <template v-else>
+            <button type="button" class="workspace-launcher-item" @click="runLauncherAction('files')">
+              <FolderOpen class="w-3.5 h-3.5 shrink-0 text-muted" />
+              <span class="flex-1 text-left">{{ t('workspace.launcherFiles') }}</span>
+              <kbd class="workspace-kbd">⌘P</kbd>
+            </button>
+            <button type="button" class="workspace-launcher-item" @click="runLauncherAction('changes')">
+              <GitBranch class="w-3.5 h-3.5 shrink-0 text-muted" />
+              <span class="flex-1 text-left">{{ t('workspace.launcherChanges') }}</span>
+              <kbd class="workspace-kbd">⌘E</kbd>
+            </button>
+            <button type="button" class="workspace-launcher-item" @click="runLauncherAction('terminal')">
+              <SquareTerminal class="w-3.5 h-3.5 shrink-0 text-muted" />
+              <span class="flex-1 text-left">{{ t('workspace.launcherTerminal') }}</span>
+              <kbd class="workspace-kbd">⌘J</kbd>
+            </button>
+            <button v-if="desktopAvailable" type="button" class="workspace-launcher-item" @click="runLauncherAction('desktop')">
+              <Monitor class="w-3.5 h-3.5 shrink-0 text-muted" />
+              <span class="flex-1 text-left">{{ t('workspace.launcherDesktop') }}</span>
+            </button>
+            <template v-if="visibleTurnFiles.length">
+              <div class="workspace-context-separator" />
+              <button type="button" class="workspace-launcher-item" @click="runLauncherAction('turn-changes')">
+                <FileDiff class="w-3.5 h-3.5 shrink-0 text-muted" />
+                <span class="flex-1 text-left">{{ t('workspace.launcherTurnChanges', { count: visibleTurnFiles.length }) }}</span>
+              </button>
+            </template>
+          </template>
+        </div>
+      </header>
 
     <div v-if="!hasWorkspace" class="flex-1 grid place-items-center p-6 text-center text-xs text-muted">
       {{ t('workspace.emptyHint') }}
@@ -1510,36 +2332,139 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-show="activeView === 'changes'" class="workspace-scroll-area flex-1 min-h-0 overflow-auto p-2">
+      <div v-show="activeView === 'changes'" class="flex-1 min-h-0 flex flex-col p-2">
         <div v-if="loadingChanges" class="workspace-empty"><Loader2 class="w-4 h-4 animate-spin" /> {{ t('common.loading') }}</div>
-        <div v-else-if="gitError" class="workspace-empty flex-col text-center">
-          <GitBranch class="w-4 h-4" />
-          <span>{{ gitError.code === 'not_repository' ? t('workspace.notGitRepo') : gitError.code === 'git_not_installed' ? t('workspace.gitNotInstalled') : gitError.message }}</span>
-          <button
-            v-if="gitError.code === 'not_repository'"
-            type="button"
-            class="workspace-action-btn"
-            @click="emit('initialize-git')"
-          >{{ t('workspace.initGit') }}</button>
-          <button
-            v-else-if="gitError.code === 'git_not_installed'"
-            type="button"
-            class="workspace-action-btn"
-            @click="emit('install-git')"
-          >{{ t('workspace.installGit') }}</button>
-        </div>
-        <div v-else-if="!changes.length" class="workspace-empty"><GitBranch class="w-4 h-4" /> {{ t('workspace.noGitChanges') }}</div>
-        <button
-          v-for="change in changes"
-          :key="`${change.staged}-${change.path}`"
-          type="button"
-          class="change-row"
-          :class="contextSelectedChangeKey === changeRowKey(change) && 'is-selected'"
-          @click="selectChange(change)"
-          @contextmenu.prevent="openChangeContextMenu($event, change)"
-        >
-          <span class="status-badge">{{ statusLabel(change) }}</span><span class="truncate select-none" :title="change.path">{{ change.path }}</span>
-        </button>
+        <template v-else>
+          <!-- 宽面板分栏时，分段条收进左列，右侧 Diff 卡片直接到顶（右上角不留空白）；窄面板 / 空态时占整行。 -->
+          <div class="flex flex-1 min-h-0 min-w-0" :class="isReviewSplit ? 'flex-row' : 'flex-col'">
+            <div
+              class="flex flex-col min-h-0"
+              :class="isReviewSplit ? 'workspace-review-list' : 'shrink-0'"
+            >
+              <!-- 非 git 仓库也能看「本轮改动」；git 错误只在未暂存/已暂存段显示（含初始化入口）。 -->
+              <div class="workspace-segments" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  class="workspace-segment"
+                  :class="changeSegment === 'turn' && 'is-active'"
+                  :aria-selected="changeSegment === 'turn'"
+                  @click="changeSegment = 'turn'"
+                >{{ t('workspace.changesSegmentTurn') }}<span class="workspace-segment-count">{{ visibleTurnFiles.length }}</span></button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="workspace-segment"
+                  :class="changeSegment === 'unstaged' && 'is-active'"
+                  :aria-selected="changeSegment === 'unstaged'"
+                  @click="changeSegment = 'unstaged'"
+                >{{ t('workspace.changesSegmentUnstaged') }}<span class="workspace-segment-count">{{ unstagedChanges.length }}</span></button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="workspace-segment"
+                  :class="changeSegment === 'staged' && 'is-active'"
+                  :aria-selected="changeSegment === 'staged'"
+                  @click="changeSegment = 'staged'"
+                >{{ t('workspace.changesSegmentStaged') }}<span class="workspace-segment-count">{{ stagedChanges.length }}</span></button>
+              </div>
+
+              <div v-if="isReviewSplit" ref="reviewList" class="workspace-review-list-scroll relative min-h-0 flex-1 overflow-auto">
+                <div class="relative w-full" :style="{ height: `${reviewListVirtualizer.getTotalSize()}px` }">
+                  <button
+                    v-for="row in reviewListRows"
+                    :key="`list-${row.entry.key}`"
+                    type="button"
+                    class="change-row absolute inset-x-0 top-0"
+                    :style="{ transform: `translateY(${row.item.start}px)` }"
+                    :class="(activeReviewKey === row.entry.key || (row.entry.change && contextSelectedChangeKey === changeRowKey(row.entry.change))) && 'is-selected'"
+                    :title="row.entry.path"
+                    @click="scrollToReviewFile(row.entry)"
+                    @contextmenu.prevent="row.entry.change && openChangeContextMenu($event, row.entry.change)"
+                  >
+                    <span class="status-badge">{{ row.entry.badge }}</span>
+                    <span class="path-truncate-start min-w-0 flex-1 truncate select-none">{{ ltrTail(row.entry.title) }}</span>
+                    <span v-if="reviewEntryStats(row.entry).adds || reviewEntryStats(row.entry).dels" class="change-stats">
+                      <span class="text-success">+{{ reviewEntryStats(row.entry).adds }}</span>
+                      <span class="text-danger">−{{ reviewEntryStats(row.entry).dels }}</span>
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+          <div v-if="gitError && changeSegment !== 'turn'" class="workspace-empty flex-col text-center">
+            <GitBranch class="w-4 h-4" />
+            <span>{{ gitError.code === 'not_repository' ? t('workspace.notGitRepo') : gitError.code === 'git_not_installed' ? t('workspace.gitNotInstalled') : gitError.message }}</span>
+            <button
+              v-if="gitError.code === 'not_repository'"
+              type="button"
+              class="workspace-action-btn"
+              @click="emit('initialize-git')"
+            >{{ t('workspace.initGit') }}</button>
+            <button
+              v-else-if="gitError.code === 'git_not_installed'"
+              type="button"
+              class="workspace-action-btn"
+              @click="emit('install-git')"
+            >{{ t('workspace.installGit') }}</button>
+          </div>
+
+          <div v-else-if="!reviewEntries.length" class="workspace-empty">
+            {{ changeSegment === 'turn' ? t('workspace.changesSegmentEmptyTurn') : changeSegment === 'unstaged' ? t('workspace.changesSegmentEmptyUnstaged') : t('workspace.changesSegmentEmptyStaged') }}
+          </div>
+
+          <!-- 变更审阅：宽面板左文件列表 + 右连续 Diff 流；窄面板单列连续滚。两端都虚拟滚动，文件上百个也只渲染视口附近。 -->
+            <div
+              v-else
+              ref="reviewStream"
+              class="workspace-review-stream flex-1 min-h-0 min-w-0 overflow-auto"
+              @scroll.passive="updateActiveReviewKey"
+            >
+              <div class="relative w-full" :style="{ height: `${reviewStreamVirtualizer.getTotalSize()}px` }">
+                <div
+                  v-for="row in reviewStreamRows"
+                  :key="row.entry.key"
+                  :ref="setReviewBlockElement"
+                  :data-index="row.item.index"
+                  class="review-row absolute inset-x-0 top-0"
+                  :style="{ transform: `translateY(${row.item.start}px)` }"
+                >
+                  <section
+                    class="review-file"
+                    :class="activeReviewKey === row.entry.key && 'is-active'"
+                    :data-review-key="row.entry.key"
+                  >
+                    <header class="review-file-head" @click="activeReviewKey = row.entry.key">
+                      <span class="status-badge">{{ row.entry.badge }}</span>
+                      <span class="truncate flex-1 select-none" :title="row.entry.path">{{ row.entry.title }}</span>
+                      <span v-if="reviewEntryStats(row.entry).adds || reviewEntryStats(row.entry).dels" class="change-stats">
+                        <span class="text-success">+{{ reviewEntryStats(row.entry).adds }}</span>
+                        <span class="text-danger">−{{ reviewEntryStats(row.entry).dels }}</span>
+                      </span>
+                      <button
+                        type="button"
+                        class="workspace-icon-btn"
+                        :title="t('workspace.openDiffInTab')"
+                        @click.stop="openReviewEntryInTab(row.entry)"
+                      ><ExternalLink class="w-3.5 h-3.5" /></button>
+                    </header>
+                    <template v-if="reviewDiffOf(row.entry.key)">
+                      <div v-if="reviewDiffOf(row.entry.key)!.loading" class="workspace-empty"><Loader2 class="w-4 h-4 animate-spin" /> {{ t('workspace.loadingDiff') }}</div>
+                      <div v-else-if="reviewDiffOf(row.entry.key)!.error && !reviewDiffOf(row.entry.key)!.diffLines.length" class="text-xs text-danger break-words p-2">{{ reviewDiffOf(row.entry.key)!.error }}</div>
+                      <template v-else>
+                        <p v-if="reviewDiffOf(row.entry.key)!.error" class="text-[11px] text-muted px-2 pb-1">{{ reviewDiffOf(row.entry.key)!.error }}</p>
+                        <DiffView v-if="reviewDiffOf(row.entry.key)!.diffLines.length" embedded :diff-lines="reviewDiffOf(row.entry.key)!.diffLines" />
+                        <div v-else class="workspace-empty">{{ t('workspace.noTextDiff') }}</div>
+                      </template>
+                    </template>
+                    <div v-else class="workspace-empty">{{ t('workspace.loadingDiff') }}</div>
+                  </section>
+                </div>
+              </div>
+            </div>
+          </div>
+        </template>
       </div>
 
       <!-- Preview tabs stay mounted (v-show) so switching between open previews
@@ -1570,10 +2495,6 @@ onBeforeUnmount(() => {
           <div v-else-if="previewTab.error && !previewTab.diffLines.length" class="text-xs text-danger break-words p-2">{{ previewTab.error }}</div>
           <template v-else>
             <p v-if="previewTab.error" class="text-[11px] text-muted px-1 pb-1">{{ previewTab.error }}</p>
-            <p
-              v-else-if="previewTab.created"
-              class="text-[11px] text-muted px-1 pb-1"
-            >{{ t('workspace.turnFileCreated') }}</p>
             <DiffView
               v-if="previewTab.diffLines.length"
               fill-height
@@ -1596,10 +2517,20 @@ onBeforeUnmount(() => {
         </template>
       </div>
       <div
-        v-if="!previewTabs.length && activeView !== 'terminal' && activeView !== 'files' && activeView !== 'changes'"
+        v-if="!previewTabs.length && activeView !== 'terminal' && activeView !== 'files' && activeView !== 'changes' && activeView !== 'desktop'"
         class="workspace-empty"
       >{{ t('workspace.previewTabClosed') }}</div>
     </template>
+    </div>
+
+    <WorkspaceRail
+      v-if="!open && showCollapsedRail"
+      :active-view="railActiveView"
+      :changes-count="changes.length"
+      :terminal-count="terminalCount"
+      :desktop-available="desktopAvailable"
+      @select="onRailSelect"
+    />
 
     <Teleport to="body">
       <div v-if="contextMenu" class="fixed inset-0 z-[300]" @mousedown="closeContextMenu" @contextmenu.prevent="closeContextMenu">
@@ -1610,7 +2541,7 @@ onBeforeUnmount(() => {
           @mousedown.stop
         >
           <template v-if="contextMenu.kind === 'tree'">
-            <button type="button" role="menuitem" @click="runTreeContextAction('preview')"><FileCode2 />{{ contextMenu.node.kind === 'directory' ? t('workspace.toggleExpand') : t('workspace.previewFile') }}</button>
+            <button type="button" role="menuitem" @click="runTreeContextAction('preview')"><File />{{ contextMenu.node.kind === 'directory' ? t('workspace.toggleExpand') : t('workspace.previewFile') }}</button>
             <button v-if="isDesktop && contextMenu.node.kind === 'file'" type="button" role="menuitem" @click="runTreeContextAction('open-system')"><ExternalLink />{{ t('workspace.openWithDefault') }}</button>
             <div class="workspace-context-separator" />
             <button type="button" role="menuitem" @click="runTreeContextAction('copy-absolute')"><Copy />{{ t('workspace.copyAbsolutePath') }}</button>
@@ -1623,7 +2554,7 @@ onBeforeUnmount(() => {
 
           <template v-else-if="contextMenu.kind === 'change'">
             <button type="button" role="menuitem" @click="runChangeContextAction('diff')"><FileDiff />{{ t('workspace.viewDiff') }}</button>
-            <button type="button" role="menuitem" @click="runChangeContextAction('preview')"><FileCode2 />{{ t('workspace.previewFile') }}</button>
+            <button type="button" role="menuitem" @click="runChangeContextAction('preview')"><File />{{ t('workspace.previewFile') }}</button>
             <div class="workspace-context-separator" />
             <button type="button" role="menuitem" @click="runChangeContextAction('copy-absolute')"><Copy />{{ t('workspace.copyAbsolutePath') }}</button>
             <button type="button" role="menuitem" @click="runChangeContextAction('copy-relative')"><Copy />{{ t('workspace.copyRelativePath') }}</button>
@@ -1702,31 +2633,61 @@ onBeforeUnmount(() => {
   max-width: none;
   flex-shrink: 0;
 }
-.workspace-scroll-area { scrollbar-gutter: stable; }
-.workspace-tabs-bar { @apply flex shrink-0 min-w-0 border-b border-border; }
-.workspace-preview-tabs { @apply flex min-w-0 flex-1 overflow-x-auto; scrollbar-width: thin; }
-.workspace-preview-tab { @apply min-w-0 shrink-0 flex items-center gap-1; }
+/* 收起态整条 aside 只作悬浮胶囊的定位容器：透明、不吃指针事件，
+   否则会盖住对话区右缘的会话导航（猫眼刻度）。 */
+.workspace-panel.is-collapsed { @apply border-l-transparent bg-transparent; }
+.workspace-scroll-area { scrollbar-width: thin; }
+.workspace-header { @apply flex h-11 shrink-0 min-w-0 items-center gap-1.5 border-b border-border px-2; }
+.workspace-view-tab { @apply gap-1.5 px-2 text-[12.5px] font-semibold text-muted; }
+.workspace-view-tab.is-active { @apply bg-hover text-foreground; }
+.workspace-view-tab-badge { @apply min-w-4 shrink-0 rounded-full bg-background px-1 text-center text-[10px] font-medium leading-4 tabular-nums text-muted; }
+.workspace-view-tab .tab-close { @apply opacity-0 transition-opacity; }
+.workspace-view-tab:hover .tab-close, .workspace-view-tab.is-active .tab-close { @apply opacity-100; }
+.workspace-tab-strip { @apply flex min-w-0 items-center gap-1 overflow-x-auto; scrollbar-width: none; }
+.workspace-tab-strip > .workspace-tab { @apply shrink-0; }
+.workspace-tab-add { @apply inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-foreground; }
+.workspace-tab-add.is-active { @apply bg-hover text-foreground; }
+.workspace-icon-btn { @apply inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-foreground; }
+.workspace-header-chip { @apply inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-hover px-1.5 text-[10.5px] leading-none text-muted transition-colors; }
+.workspace-launcher { @apply absolute left-2 top-full z-[31] mt-1 max-h-80 w-64 max-w-[calc(100%-1rem)] overflow-auto rounded-lg border border-border bg-card p-1 shadow-xl; }
+.workspace-launcher-search { @apply -mx-1 -mt-1 mb-1 flex items-center gap-1.5 border-b border-border px-2.5 py-2; }
+.workspace-launcher-item { @apply flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-foreground hover:bg-hover; }
+.workspace-launcher-result { @apply items-start; }
+.workspace-launcher-empty { @apply flex items-center justify-center gap-2 px-2 py-3 text-[11px] text-muted; }
+.workspace-kbd { @apply shrink-0 rounded border border-border px-1 font-mono text-[10px] text-muted; }
+.workspace-segments { @apply mb-1 flex shrink-0 items-center gap-0.5 overflow-x-auto; scrollbar-width: none; }
+.workspace-segment { @apply inline-flex h-6 shrink-0 items-center gap-0.5 whitespace-nowrap rounded-lg px-1.5 text-[11.5px] text-muted transition-colors hover:text-foreground; }
+.workspace-segment.is-active { @apply bg-hover text-foreground; }
+.workspace-segment-count { @apply tabular-nums text-[10px] text-muted; }
+.change-stats { @apply inline-flex shrink-0 items-center gap-1.5 font-mono text-[10px] tabular-nums; }
 .workspace-resize-handle { @apply absolute inset-y-0 -left-1 w-2 cursor-col-resize z-20; }
 .workspace-resize-handle:hover::after, .workspace-panel.is-resizing .workspace-resize-handle::after { content: ''; @apply absolute inset-y-0 left-1 w-px bg-accent; }
-.workspace-tab { @apply px-3 py-2 text-xs text-muted border-b-2 border-transparent; }
-.workspace-tab.is-active { @apply text-foreground border-accent; }
-.workspace-tab.is-context-selected { @apply bg-accent/10 text-foreground; }
-.workspace-tab-icon {
-  @apply relative inline-flex items-center justify-center px-2.5;
-}
-.workspace-tab-badge {
-  @apply absolute -right-0.5 -top-0.5 min-w-3.5 rounded-full bg-accent px-1 text-[9px] leading-3 text-accent-foreground;
-}
+.workspace-tab { @apply inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-xs text-muted transition-colors; }
+.workspace-tab:hover { @apply bg-hover text-foreground; }
+.workspace-tab.is-active { @apply bg-hover text-foreground; }
+.workspace-tab.is-context-selected { @apply text-foreground ring-1 ring-accent/40; }
+.workspace-preview-tab .tab-close { @apply opacity-0 transition-opacity; }
+.workspace-preview-tab:hover .tab-close, .workspace-preview-tab.is-active .tab-close { @apply opacity-100; }
 .workspace-empty { @apply p-4 text-xs text-muted flex items-center justify-center gap-2; }
 .workspace-refresh-warning { @apply shrink-0 border-b border-warning/30 bg-warning/10 px-3 py-1.5 text-[11px] text-warning; }
 .workspace-action-btn { @apply rounded border border-border px-2.5 py-1.5 text-xs text-foreground hover:bg-hover disabled:opacity-50; }
-.change-row { @apply w-full flex items-center gap-1.5 px-3 py-1.5 text-left text-xs hover:bg-hover; }
-.change-row.is-selected { @apply bg-accent/10 text-foreground; }
+.change-row { @apply w-full flex items-center gap-1.5 px-2 h-7 rounded-lg text-left text-xs transition-colors; }
+.change-row:hover { @apply bg-hover; }
+.change-row.is-selected { @apply bg-hover text-foreground; }
 .status-badge { @apply min-w-7 text-center font-mono text-[10px] text-accent; }
+.workspace-review-list { @apply mr-2 w-56 shrink-0 border-r border-border pr-1; }
+.workspace-review-stream { scrollbar-width: thin; }
+.review-row { @apply pb-2; }
+.review-file { @apply overflow-hidden rounded-lg border border-border; }
+.review-file.is-active { @apply border-accent/50; }
+.review-file-head { @apply flex h-8 cursor-pointer items-center gap-1.5 bg-hover/50 px-2 text-xs; }
+.review-file-head:hover { @apply bg-hover; }
 .workspace-context-menu { @apply fixed z-[301] w-52 rounded-md border border-border bg-card p-1 shadow-xl select-none; }
 .workspace-context-separator { @apply my-1 border-t border-border; }
 .workspace-context-menu button { @apply w-full flex items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-foreground hover:bg-hover; }
 .workspace-context-menu button :deep(svg) { @apply w-3.5 h-3.5 text-accent; }
 .workspace-context-menu button.is-danger { @apply text-danger; }
 .workspace-context-menu button.is-danger :deep(svg) { @apply text-danger; }
+/* 路径从左侧截断：direction: rtl 让省略号落在行首，LTR 文本仍按原序显示（Tailwind 的 rtl 只是变体前缀，不是工具类）。 */
+.path-truncate-start { direction: rtl; text-align: left; }
 </style>

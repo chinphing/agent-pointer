@@ -76,10 +76,21 @@ export const useConsoleStore = defineStore('workspaceConsole', () => {
       return
     }
     if (event.kind === 'console_session_exited') {
-      // Flush any buffered bytes before marking exited so the final frame shows.
+      // shell 自己退出（如输入 exit）= 终端关掉：摘掉 tab，面板/角标随之清理。
       flushPendingOutput()
-      const tab = tabs.value.find(item => item.id === event.sessionId)
-      if (tab) tab.exited = true
+      removeTab(event.sessionId)
+    }
+  }
+
+  /** 从 tabs 摘掉一条会话并修正激活会话（幂等：已被摘掉时什么都不做）。 */
+  function removeTab(sessionId: string) {
+    const index = tabs.value.findIndex(item => item.id === sessionId)
+    if (index < 0) return
+    pendingOutput.delete(sessionId)
+    writeChains.delete(sessionId)
+    tabs.value = tabs.value.filter(item => item.id !== sessionId)
+    if (activeSessionId.value === sessionId) {
+      activeSessionId.value = tabs.value[index]?.id ?? tabs.value[index - 1]?.id ?? ''
     }
   }
 
@@ -90,7 +101,15 @@ export const useConsoleStore = defineStore('workspaceConsole', () => {
   async function create(workspaceRoot: string, conversationId: string, cols: number, rows: number, cwd?: string) {
     await ensureStream()
     const info = await createConsoleSession({ workspaceRoot, conversationId, cwd, cols, rows })
-    const tab: WorkspaceConsoleTab = { ...info, output: '', exited: false, error: '' }
+    // 后端会把 `~/...` 展开成绝对路径回传；tab 归属统一用调用方传入的原始根路径，
+    // 否则面板按 `tab.workspaceRoot === props.workspaceRoot` 过滤永远匹配不上（多终端/分屏全失效）。
+    const tab: WorkspaceConsoleTab = {
+      ...info,
+      workspaceRoot,
+      output: '',
+      exited: false,
+      error: ''
+    }
     tabs.value.push(tab)
     activeSessionId.value = tab.id
     return tab
@@ -127,12 +146,13 @@ export const useConsoleStore = defineStore('workspaceConsole', () => {
     if (!tab) return
     pendingOutput.delete(sessionId)
     writeChains.delete(sessionId)
-    await closeConsoleSession(sessionId)
-    const index = tabs.value.findIndex(item => item.id === sessionId)
-    tabs.value = tabs.value.filter(item => item.id !== sessionId)
-    if (activeSessionId.value === sessionId) {
-      activeSessionId.value = tabs.value[index]?.id ?? tabs.value[index - 1]?.id ?? ''
+    try {
+      await closeConsoleSession(sessionId)
+    } catch (err) {
+      // 后端关闭失败也要把 tab 摘掉，否则角标/终端面板永远挂着一条死会话。
+      console.warn('[console] close session failed', err)
     }
+    removeTab(sessionId)
   }
 
   async function closeWorkspace(workspaceRoot: string) {

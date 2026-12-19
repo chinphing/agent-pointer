@@ -113,21 +113,30 @@ pub async fn list_workspace_directory(
 }
 
 #[tauri::command]
-pub fn search_workspace_entries(
+pub async fn search_workspace_entries(
     conversation_id: Option<String>,
     workspace_root: String,
     query: String,
     limit: Option<u32>,
 ) -> Result<Vec<pointer_core::workspace_read::WorkspaceEntry>, String> {
-    let limit = limit.unwrap_or(80).clamp(1, 200) as usize;
-    let bound = panel_binding(conversation_id.as_deref(), &workspace_root)?;
-    pointer_core::workspace_read::search_entries(
-        bound.env(),
-        Path::new(&workspace_root),
-        &query,
-        limit,
-    )
-    .map_err(|e| e.to_string())
+    let session = {
+        let bound = panel_binding(conversation_id.as_deref(), &workspace_root)?;
+        bound.session()
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = pointer_core::env::EnvironmentGuard::enter(session.clone());
+        let limit = limit.unwrap_or(80).clamp(1, 200) as usize;
+        pointer_core::workspace_read::search_entries(
+            &*session,
+            Path::new(&workspace_root),
+            &query,
+            limit,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?;
+    result
 }
 
 #[tauri::command]

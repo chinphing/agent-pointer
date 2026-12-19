@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ChevronDown, ChevronRight, File, Folder, FolderOpen, Loader2 } from 'lucide-vue-next'
 import type { WorkspaceEntry } from '../../lib/api'
+import { workspaceFileIconClass } from '../../lib/workspaceFileIcon'
 
 export type WorkspaceTreeNodeModel = WorkspaceEntry & {
   children?: WorkspaceTreeNodeModel[]
@@ -43,22 +44,30 @@ function openContextMenu(event: MouseEvent, node: WorkspaceTreeNodeModel) {
     <button
       class="tree-row"
       :class="highlightedPath === node.path && 'is-selected'"
-      :style="{ paddingLeft: `${12 + (depth ?? 0) * 16}px` }"
+      :style="{ paddingLeft: `${4 + (depth ?? 0) * 16}px` }"
       type="button"
       :data-workspace-tree-path="node.path"
       @click="activate(node)"
       @contextmenu.prevent="openContextMenu($event, node)"
     >
+      <span
+        v-for="level in (depth ?? 0)"
+        :key="level"
+        class="tree-guide"
+        :style="{ left: `${(level - 1) * 16 + 11}px` }"
+        aria-hidden="true"
+      />
       <component
         :is="node.loading ? Loader2 : node.expanded ? ChevronDown : ChevronRight"
         v-if="node.kind === 'directory'"
         class="w-3.5 h-3.5 shrink-0"
-        :class="node.loading && 'animate-spin'"
+        :class="node.loading ? 'animate-spin' : 'text-muted'"
       />
       <span v-else class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
       <component
         :is="node.kind === 'directory' ? (node.expanded ? FolderOpen : Folder) : File"
-        class="w-3.5 h-3.5 shrink-0 text-muted"
+        class="w-4 h-4 shrink-0"
+        :class="node.kind === 'directory' ? 'text-muted' : workspaceFileIconClass(node.name)"
       />
       <span class="truncate">{{ node.name }}</span>
     </button>
@@ -76,6 +85,8 @@ function openContextMenu(event: MouseEvent, node: WorkspaceTreeNodeModel) {
 </template>
 
 <style scoped>
-.tree-row { @apply w-full flex items-center gap-1.5 pr-3 py-1.5 text-left text-xs hover:bg-hover disabled:cursor-default select-none; }
-.tree-row.is-selected { @apply bg-hover text-foreground; }
+.tree-row { @apply relative w-full flex items-center gap-1 pr-2 h-7 rounded-lg text-left text-[13px] text-foreground disabled:cursor-default select-none; }
+.tree-row:hover { @apply bg-hover; }
+.tree-row.is-selected { @apply bg-hover; }
+.tree-guide { @apply pointer-events-none absolute inset-y-0 w-px; background: hsl(var(--border)); }
 </style>

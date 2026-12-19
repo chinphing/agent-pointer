@@ -36,6 +36,7 @@ import { useMarkdownSvgs } from '../../composables/useMarkdownSvgs'
 import { useMarkdownMermaid } from '../../composables/useMarkdownMermaid'
 import { useMarkdownExternalLinks } from '../../composables/useMarkdownExternalLinks'
 import { useChatStore } from '../../stores/chat'
+import AskUserFields from './AskUserFields.vue'
 
 const { t } = useI18n()
 const chat = useChatStore()
@@ -60,7 +61,7 @@ const args = computed(
 const questions = computed<AskUserQuestion[]>(() => args.value?.questions ?? [])
 
 /** New results carry `{label, value}`; old transcripts only carry labels. */
-const completedAnswers = computed(() => {
+const completedAnswers = computed<Record<string, AskUserAnswer | AskUserAnswer[]>>(() => {
   const parsed = parseAskUserAnswers(props.toolCall?.result)
   if (Object.keys(parsed).length > 0) return parsed
   const legacy = parseAskUserSelection(props.toolCall?.result)
@@ -114,6 +115,8 @@ const footerHint = computed(() => {
 })
 
 const values = ref<Record<string, string>>({})
+/** Attached-field values of the picked option, keyed by `<questionId>.<fieldId>`. */
+const fieldValues = ref<Record<string, string>>({})
 const submitting = ref(false)
 const submitted = ref(false)
 const error = ref('')
@@ -371,13 +374,66 @@ function otherHint(question: AskUserQuestion): string {
 /** Prefill from `default` once, without stomping what the user typed. */
 function ensureDefaults() {
   for (const question of questions.value) {
-    if (values.value[question.id] !== undefined) continue
-    // One resolver covers every control: an index, a label, a boolean, or the
-    // array a multi-select needs.
-    values.value[question.id] = defaultValues(question).join('\u0001')
+    if (values.value[question.id] === undefined) {
+      // One resolver covers every control: an index, a label, a boolean, or the
+      // array a multi-select needs.
+      values.value[question.id] = defaultValues(question).join('\u0001')
+    }
+    ensureFieldDefaults(question)
   }
 }
 ensureDefaults()
+
+/** The option currently picked for a single-select question (fields live on options). */
+function pickedOption(question: AskUserQuestion): AskUserOption | undefined {
+  if (question.multiSelect) return undefined
+  const value = valueOf(question).trim()
+  if (!value) return undefined
+  return rowsFor(question).find(option => optionValue(option) === value)
+}
+
+/** Attached controls of the picked option; empty for options without fields. */
+function activeFields(question: AskUserQuestion): AskUserQuestion[] {
+  return pickedOption(question)?.fields ?? []
+}
+
+function fieldKey(question: AskUserQuestion, field: AskUserQuestion): string {
+  return `${question.id}.${field.id}`
+}
+
+function fieldValueOf(question: AskUserQuestion, field: AskUserQuestion): string {
+  return fieldValues.value[fieldKey(question, field)] ?? ''
+}
+
+function setFieldValue(question: AskUserQuestion, field: AskUserQuestion, value: string) {
+  fieldValues.value = { ...fieldValues.value, [fieldKey(question, field)]: value }
+}
+
+/** Prefill the picked option's fields once, without stomping typed values. */
+function ensureFieldDefaults(question: AskUserQuestion) {
+  const fields = activeFields(question)
+  if (fields.length === 0) return
+  const next = { ...fieldValues.value }
+  let changed = false
+  for (const field of fields) {
+    const key = fieldKey(question, field)
+    if (next[key] !== undefined) continue
+    next[key] = defaultValues(field).join('\u0001')
+    changed = true
+  }
+  if (changed) fieldValues.value = next
+}
+
+/** Switching options drops the previous option's field values and re-prefills. */
+function resetFieldDefaults(question: AskUserQuestion) {
+  const prefix = `${question.id}.`
+  const next: Record<string, string> = {}
+  for (const [key, value] of Object.entries(fieldValues.value)) {
+    if (!key.startsWith(prefix)) next[key] = value
+  }
+  fieldValues.value = next
+  ensureFieldDefaults(question)
+}
 
 function valueOf(question: AskUserQuestion): string {
   return values.value[question.id] ?? ''
@@ -441,18 +497,22 @@ function pick(question: AskUserQuestion, value: string) {
     if (index >= 0) current.splice(index, 1)
     else current.push(value)
     next = current.join('\u0001')
-  } else if (isPicked(question, value) && autoSubmits.value) {
+  } else if (isPicked(question, value) && autoSubmits.value && activeFields(question).length === 0) {
     // A lone single-select hides the submit button, so a second click on the
     // picked row has to mean "confirm" — otherwise a prefilled `default` could
-    // never be submitted at all.
+    // never be submitted at all. An option with attached fields keeps its
+    // submit button, so a second click deselects as usual.
     void submit()
     return
   } else {
     next = isPicked(question, value) ? '' : value
   }
   setValue(question, next)
+  if (!question.multiSelect) resetFieldDefaults(question)
   // A lone single-select question behaves like the old card: picking is answering.
-  if (next && autoSubmits.value) void submit()
+  // An option that opens attached fields needs a look at them first, so it waits
+  // for the submit button instead.
+  if (next && autoSubmits.value && activeFields(question).length === 0) void submit()
 }
 
 /** One file the user picked, or a cancelled picker (empty list). */
@@ -671,15 +731,32 @@ const otherPending = computed(() => {
   return question.kind === 'enum' && !!question.allowOther && otherValue(question).trim() !== ''
 })
 
+/**
+ * A picked option that opens attached fields needs the submit button: the
+ * defaults are a starting point the user can edit, not the final answer.
+ */
+const fieldsPending = computed(() => {
+  if (!isLone.value) return false
+  return activeFields(questions.value[0]).length > 0
+})
+
 /** The button is only dead weight when the question can submit on its own. */
-const showSubmit = computed(() => !autoSubmits.value || otherPending.value)
+const showSubmit = computed(() => !autoSubmits.value || otherPending.value || fieldsPending.value)
 
 /** Keep the footer when either the button or the hint still says something. */
 const showFooter = computed(
   () => !isCompleted.value && (showSubmit.value || footerHint.value !== '')
 )
 
-/** `M1=值` entries the runtime expects; a multi-select question repeats its id. */
+/** Display text for an attached field's stored value. */
+function fieldDisplayFor(field: AskUserQuestion, value: string): string {
+  const option = rowsFor(field).find(item => optionValue(item) === value)
+  const label = option ? option.label : value
+  return field.kind === 'number' && field.unit ? `${label} ${field.unit}` : label
+}
+
+/** `M1=值` entries the runtime expects; a multi-select question repeats its id.
+ *  A picked option's attached fields follow as `M1.<fieldId>=<value>`. */
 function answerEntries(): string[] {
   const out: string[] = []
   for (const question of questions.value) {
@@ -687,6 +764,10 @@ function answerEntries(): string[] {
     if (!raw) continue
     for (const value of raw.split('\u0001').filter(Boolean)) {
       out.push(`${question.id}=${value}`)
+    }
+    for (const field of activeFields(question)) {
+      const value = fieldValueOf(question, field).trim()
+      if (value) out.push(`${question.id}.${field.id}=${value}`)
     }
   }
   return out
@@ -705,7 +786,14 @@ function composeMessage(): string {
           const label = displayFor(question, value)
           return label === value ? label : `${label}（${value}）`
         })
-      return `${question.title}：${parts.join('、')}`
+      const fields = activeFields(question)
+        .map(field => {
+          const value = fieldValueOf(question, field).trim()
+          return value ? `${field.title} ${fieldDisplayFor(field, value)}` : ''
+        })
+        .filter(Boolean)
+      const base = `${question.title}：${parts.join('、')}`
+      return fields.length > 0 ? `${base}（${fields.join('，')}）` : base
     })
     .filter((line): line is string => line !== null)
   // No waiter means no file channel either — the message can only carry names.
@@ -724,6 +812,20 @@ function completedList(question: AskUserQuestion): AskUserAnswer[] {
   const entry = completedAnswers.value[question.id]
   if (!entry) return []
   return Array.isArray(entry) ? entry : [entry]
+}
+
+/** Answered attached fields of the picked option, for the completed echo. */
+function completedFieldRows(question: AskUserQuestion): { title: string; label: string }[] {
+  const rows: { title: string; label: string }[] = []
+  for (const answer of completedList(question)) {
+    if (!answer.fields) continue
+    const option = question.options.find(item => optionValue(item) === answer.value)
+    for (const [id, fieldAnswer] of Object.entries(answer.fields)) {
+      const field = option?.fields?.find(item => item.id === id)
+      rows.push({ title: field?.title ?? id, label: fieldAnswer.label })
+    }
+  }
+  return rows
 }
 
 async function submit() {
@@ -998,9 +1100,11 @@ async function submit() {
             v-else
             class="space-y-1"
           >
-            <div
+            <template
               v-for="option in rowsFor(question)"
               :key="optionValue(option)"
+            >
+            <div
               class="flex w-full min-w-0 items-stretch gap-1.5"
             >
               <button
@@ -1108,6 +1212,18 @@ async function submit() {
               </div>
             </div>
 
+            <!-- 属性紧贴声明它的选项：缩进到选项文字下方，归属一眼可见。 -->
+            <AskUserFields
+              v-if="isPicked(question, optionValue(option)) && activeFields(question).length > 0"
+              :question="question"
+              :fields="activeFields(question)"
+              :values="fieldValues"
+              :disabled="submitting"
+              class="ml-8 mr-2.5 my-1 border-l-2 border-foreground/15 pl-2"
+              @set="(field, value) => setFieldValue(question, field, value)"
+            />
+            </template>
+
             <button
               v-if="needsPaperclip(question) && !isCompleted"
               type="button"
@@ -1148,6 +1264,31 @@ async function submit() {
               >
             </label>
           </div>
+        </div>
+
+        <!-- Compact layout draws its options on one line, so the picked option's
+             attached fields sit right below that line. The stacked layout puts
+             them directly under the picked option instead (see the option loop). -->
+        <AskUserFields
+          v-if="!isCompleted && isInline(question) && activeFields(question).length > 0"
+          :question="question"
+          :fields="activeFields(question)"
+          :values="fieldValues"
+          :disabled="submitting"
+          class="mt-1.5 ml-[10px] border-l-2 border-foreground/15 pl-2"
+          @set="(field, value) => setFieldValue(question, field, value)"
+        />
+
+        <!-- Completed echo of the picked option's attached fields. -->
+        <div
+          v-if="isCompleted && completedFieldRows(question).length > 0"
+          class="mt-1.5 ml-[10px] space-y-0.5 border-l-2 border-foreground/15 pl-2"
+        >
+          <div
+            v-for="row in completedFieldRows(question)"
+            :key="row.title"
+            class="text-[11.5px] leading-5 text-muted"
+          >{{ row.title }}：{{ row.label }}</div>
         </div>
 
         <!-- Files belong to this question, not to the card: the row sits inside

@@ -391,9 +391,11 @@ skills_dir = "skills"
 # brand_icon = "/branding/logo.png"            # env POINTER_SERVER_BRAND_ICON（左上/左下共用）
 # （进行中收起条需在助手设置打开「默认收缩执行过程」，server 不强制）
 
-# SSE 首帧 padding 注释帧（穿透缓冲型防火墙；默认关闭）
-# sse_padding_enabled = false   # env POINTER_SERVER_SSE_PADDING_ENABLED
-# sse_padding_bytes = 10240    # env POINTER_SERVER_SSE_PADDING_BYTES
+# SSE padding 注释帧（穿透缓冲型防火墙；默认关闭）。建连发首帧；开启后在有真实事件后定时补发
+# sse_padding_enabled = false        # env POINTER_SERVER_SSE_PADDING_ENABLED
+# sse_padding_bytes = 10240         # env POINTER_SERVER_SSE_PADDING_BYTES
+# sse_padding_periodic_bytes = 10240 # env POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES（不设复用 sse_padding_bytes）
+# sse_padding_interval_ms = 3000    # env POINTER_SERVER_SSE_PADDING_INTERVAL_MS（0 关闭定时补发）
 
 # Browser CORS（默认关闭，仅同源）。桌面客户端走 IPC，不受影响。
 # cors_origins = ["http://localhost:1420"]   # env POINTER_SERVER_CORS_ORIGINS
@@ -438,8 +440,10 @@ skills_dir = "skills"
 | `brand_name` | `POINTER_SERVER_BRAND_NAME` | 侧栏/顶栏产品名 | `Pointer` |
 | `brand_icon` | `POINTER_SERVER_BRAND_ICON` | 左上角与左下角共用 logo | `/app-icon.png` |
 | `app_data_dir` | `POINTER_APP_DATA_DIR` | 运行时数据根目录 | OS 默认（与桌面 `PointerApp` 同源规则） |
-| `sse_padding_enabled` | `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE 首帧 padding | `false` |
-| `sse_padding_bytes` | `POINTER_SERVER_SSE_PADDING_BYTES` | padding 字节数 | `10240` |
+| `sse_padding_enabled` | `POINTER_SERVER_SSE_PADDING_ENABLED` | SSE padding：建连首帧 + 有真实事件后定时补发 | `false` |
+| `sse_padding_bytes` | `POINTER_SERVER_SSE_PADDING_BYTES` | 建连首帧 padding 字节数 | `10240` |
+| `sse_padding_periodic_bytes` | `POINTER_SERVER_SSE_PADDING_PERIODIC_BYTES` | 定时 padding 字节数（不设置时复用 `sse_padding_bytes`） | 同首帧字节数 |
+| `sse_padding_interval_ms` | `POINTER_SERVER_SSE_PADDING_INTERVAL_MS` | 定时 padding 间隔（毫秒，`0` 关闭定时补发） | `3000` |
 | `cors_origins` | `POINTER_SERVER_CORS_ORIGINS` | 浏览器 CORS 允许的 Origin | 关闭（仅同源） |
 
 行为与前端约定见 [`../ui/web-branding-welcome-elapsed.md`](../ui/web-branding-welcome-elapsed.md)。本地 Vite 联调可用同名 `VITE_*` 覆盖 meta（空 `VITE_WEB_API_BASE` 走 `/api` 同源代理，避免跨站丢 cookie）。

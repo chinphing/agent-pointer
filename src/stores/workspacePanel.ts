@@ -1,10 +1,21 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
+import {
+  parseWorkspaceTabsStore,
+  serializeWorkspaceTabsStore,
+  WORKSPACE_TABS_MAX_CONVERSATIONS,
+  WORKSPACE_TABS_STORAGE_KEY,
+  type WorkspaceConversationTabsState
+} from '../lib/workspaceTabs'
 
 export type WorkspaceTurnDiffRequest = {
   conversationId: string
   turnId: string
   path: string
+}
+
+export type WorkspaceTurnChangesRequest = {
+  conversationId: string
 }
 
 const OPEN_STORAGE_KEY = 'pointer.workspacePanel.open'
@@ -13,14 +24,68 @@ function readStoredOpen(): boolean {
   return typeof localStorage !== 'undefined' && localStorage.getItem(OPEN_STORAGE_KEY) === 'true'
 }
 
+function readStoredTabs(): Record<string, WorkspaceConversationTabsState> {
+  if (typeof localStorage === 'undefined') return {}
+  return parseWorkspaceTabsStore(localStorage.getItem(WORKSPACE_TABS_STORAGE_KEY))
+}
+
 export const useWorkspacePanelStore = defineStore('workspacePanel', () => {
   const open = ref(readStoredOpen())
   const pendingTurnDiff = ref<WorkspaceTurnDiffRequest | null>(null)
+  const pendingTurnChanges = ref<WorkspaceTurnChangesRequest | null>(null)
+  /** Per-conversation active view + open doc tabs (newest last). */
+  const conversationTabs = ref<Record<string, WorkspaceConversationTabsState>>(readStoredTabs())
+  /** 当前分支缓存（key = workspaceRoot + conversationId，worktree 会话按会话解析目录）；由常驻的 WorkspacePanel 写入。 */
+  const gitBranches = ref<Record<string, string>>({})
+
+  function branchScopeKey(workspaceRoot: string, conversationId: string): string {
+    return `${workspaceRoot}\u0000${conversationId}`
+  }
+
+  function setGitBranch(workspaceRoot: string, conversationId: string, branch: string) {
+    if (!workspaceRoot) return
+    const key = branchScopeKey(workspaceRoot, conversationId)
+    const nextBranch = branch.trim()
+    if ((gitBranches.value[key] ?? '') === nextBranch) return
+    const next = { ...gitBranches.value }
+    if (nextBranch) next[key] = nextBranch
+    else delete next[key]
+    gitBranches.value = next
+  }
+
+  function gitBranchFor(workspaceRoot: string, conversationId: string): string {
+    if (!workspaceRoot) return ''
+    return gitBranches.value[branchScopeKey(workspaceRoot, conversationId)] ?? ''
+  }
 
   function setOpen(next: boolean) {
     open.value = next
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(OPEN_STORAGE_KEY, String(next))
+    }
+  }
+
+  function toggleOpen() {
+    setOpen(!open.value)
+  }
+
+  function readConversationTabs(conversationId: string): WorkspaceConversationTabsState | null {
+    const key = conversationId.trim()
+    if (!key) return null
+    return conversationTabs.value[key] ?? null
+  }
+
+  function saveConversationTabs(conversationId: string, state: WorkspaceConversationTabsState | null) {
+    const key = conversationId.trim()
+    if (!key) return
+    const next = { ...conversationTabs.value }
+    delete next[key]
+    if (state) next[key] = state
+    const keys = Object.keys(next)
+    while (keys.length > WORKSPACE_TABS_MAX_CONVERSATIONS) delete next[keys.shift()!]
+    conversationTabs.value = next
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(WORKSPACE_TABS_STORAGE_KEY, serializeWorkspaceTabsStore(next))
     }
   }
 
@@ -35,11 +100,33 @@ export const useWorkspacePanelStore = defineStore('workspacePanel', () => {
     return next
   }
 
+  /** 打开工作区「变更文件」视图并落在「本轮改动」段。 */
+  function openTurnChanges(request: WorkspaceTurnChangesRequest) {
+    pendingTurnChanges.value = request
+    setOpen(true)
+  }
+
+  function consumePendingTurnChanges(): WorkspaceTurnChangesRequest | null {
+    const next = pendingTurnChanges.value
+    pendingTurnChanges.value = null
+    return next
+  }
+
   return {
     open,
     pendingTurnDiff,
+    pendingTurnChanges,
+    conversationTabs,
+    gitBranches,
+    setGitBranch,
+    gitBranchFor,
     setOpen,
+    toggleOpen,
+    readConversationTabs,
+    saveConversationTabs,
     openTurnDiff,
-    consumePendingTurnDiff
+    consumePendingTurnDiff,
+    openTurnChanges,
+    consumePendingTurnChanges
   }
 })

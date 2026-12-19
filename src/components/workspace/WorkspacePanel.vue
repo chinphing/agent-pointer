@@ -2122,7 +2122,7 @@ onBeforeUnmount(() => {
             >
               <component :is="entry.kind === 'file' ? File : FolderOpen" class="mt-0.5 w-3.5 h-3.5 shrink-0 text-muted" />
               <span class="flex min-w-0 flex-1 flex-col text-left" :title="entry.path">
-                <span class="truncate text-foreground">{{ splitDisplayPath(entry.path).name }}</span>
+                <span class="path-truncate-start truncate text-foreground">{{ splitDisplayPath(entry.path).name }}</span>
                 <!-- rtl + text-left：目录过长时从左侧截断，优先保留靠近文件名的后段路径 -->
                 <span v-if="splitDisplayPath(entry.path).dir" class="path-truncate-start truncate text-[10.5px] text-muted">{{ splitDisplayPath(entry.path).dir }}</span>
               </span>
@@ -2314,15 +2314,7 @@ onBeforeUnmount(() => {
                     @contextmenu.prevent="row.entry.change && openChangeContextMenu($event, row.entry.change)"
                   >
                     <span class="status-badge">{{ row.entry.badge }}</span>
-                    <span class="flex min-w-0 flex-1 items-center gap-1 select-none">
-                      <span
-                        v-if="splitDisplayPath(row.entry.title).dir"
-                        class="path-truncate-start min-w-0 truncate text-muted"
-                        :style="{ flexShrink: 4 }"
-                      >{{ splitDisplayPath(row.entry.title).dir }}</span>
-                      <span v-if="splitDisplayPath(row.entry.title).dir" class="shrink-0 text-muted">/</span>
-                      <span class="min-w-0 truncate">{{ splitDisplayPath(row.entry.title).name }}</span>
-                    </span>
+                    <span class="path-truncate-start min-w-0 flex-1 truncate select-none">{{ row.entry.title }}</span>
                     <span v-if="reviewEntryStats(row.entry).adds || reviewEntryStats(row.entry).dels" class="change-stats">
                       <span class="text-success">+{{ reviewEntryStats(row.entry).adds }}</span>
                       <span class="text-danger">−{{ reviewEntryStats(row.entry).dels }}</span>

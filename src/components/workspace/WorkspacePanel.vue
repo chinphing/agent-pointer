@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import type { ComponentPublicInstance } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useVirtualizer } from '@tanstack/vue-virtual'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import {
   ArrowDown,
@@ -272,16 +274,15 @@ type ReviewDiffState = {
   diffLines: DiffLine[]
   diffStats: { adds: number; dels: number }
 }
-/** 首屏先拉前几个文件的 Diff，滚近底部再按批追加（文件多时不一次性请求）。 */
-const REVIEW_INITIAL_FILES = 2
-const REVIEW_LOAD_STEP = 2
-const REVIEW_SCROLL_THRESHOLD_PX = 320
 /** 滚动联动：文件头进入容器顶部这一带就算「当前文件」。 */
 const REVIEW_SPY_OFFSET_PX = 48
+/** 虚拟滚动的行高估算：文件列表固定 28px；Diff 块按首屏估算，挂载后按真实高度测量。 */
+const REVIEW_ROW_HEIGHT_PX = 28
+const REVIEW_BLOCK_ESTIMATE_PX = 280
 const reviewDiffCache = reactive<Record<string, ReviewDiffState>>({})
 const activeReviewKey = ref('')
-const reviewStream = ref<HTMLElement | null>(null)
-const reviewLoadCount = ref(0)
+const reviewList = ref<HTMLDivElement | null>(null)
+const reviewStream = ref<HTMLDivElement | null>(null)
 const isWideReview = computed(() => panelWidth.value >= WORKSPACE_REVIEW_SPLIT_MIN_WIDTH)
 
 /** 当前分段标识：切分段 / 换轮次时重置滚动与懒加载窗口。 */
@@ -322,6 +323,41 @@ const reviewEntries = computed<ReviewEntry[]>(() => {
   }))
 })
 
+/**
+ * 变更审阅虚拟滚动：文件上百个时只渲染视口附近的列表行与 Diff 块。
+ * 左侧列表行高固定 28px；右侧 Diff 块高度不定，先按估算占位，挂载后测量真实高度。
+ */
+const reviewListVirtualizer = useVirtualizer<HTMLDivElement, HTMLButtonElement>(computed(() => ({
+  count: isWideReview.value ? reviewEntries.value.length : 0,
+  getScrollElement: () => reviewList.value,
+  estimateSize: () => REVIEW_ROW_HEIGHT_PX,
+  getItemKey: index => reviewEntries.value[index]?.key ?? index,
+  overscan: 6
+})))
+
+const reviewStreamVirtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>(computed(() => ({
+  count: reviewEntries.value.length,
+  getScrollElement: () => reviewStream.value,
+  estimateSize: () => REVIEW_BLOCK_ESTIMATE_PX,
+  getItemKey: index => reviewEntries.value[index]?.key ?? index,
+  overscan: 2
+})))
+
+const reviewListItems = computed(() => reviewListVirtualizer.value.getVirtualItems())
+const reviewStreamItems = computed(() => reviewStreamVirtualizer.value.getVirtualItems())
+const reviewListRows = computed(() => reviewListItems.value.flatMap(item => {
+  const entry = reviewEntries.value[item.index]
+  return entry ? [{ item, entry }] : []
+}))
+const reviewStreamRows = computed(() => reviewStreamItems.value.flatMap(item => {
+  const entry = reviewEntries.value[item.index]
+  return entry ? [{ item, entry }] : []
+}))
+
+function setReviewBlockElement(node: Element | ComponentPublicInstance | null) {
+  reviewStreamVirtualizer.value.measureElement(node instanceof HTMLDivElement ? node : null)
+}
+
 /** 行内 +/− 统计：本轮改动自带 adds/dels；Git 段要等该文件 Diff 加载完才有 diffStats。 */
 function reviewEntryStats(entry: ReviewEntry): { adds: number; dels: number; known: boolean } {
   if (entry.file) return { adds: entry.adds, dels: entry.dels, known: true }
@@ -360,7 +396,6 @@ const reviewSegmentLabel = computed(() => {
 
 function clearReviewDiffs() {
   for (const key of Object.keys(reviewDiffCache)) delete reviewDiffCache[key]
-  reviewLoadCount.value = 0
   activeReviewKey.value = ''
 }
 
@@ -424,71 +459,37 @@ function ensureReviewDiff(entry: ReviewEntry) {
     .finally(finish)
 }
 
-/** 拉取到第 count 个文件（已缓存的跳过；只在变更视图可见时请求）。 */
-function ensureReviewDiffs(count = REVIEW_INITIAL_FILES) {
+/** 只给渲染窗口里的文件（含 overscan）拉 Diff：文件再多也不会一次性请求全部。 */
+function ensureVisibleReviewDiffs() {
   if (activeView.value !== 'changes') return
   const entries = reviewEntries.value
-  const target = Math.min(entries.length, Math.max(count, reviewLoadCount.value))
-  reviewLoadCount.value = target
-  for (let i = 0; i < target; i += 1) ensureReviewDiff(entries[i])
-}
-
-function reviewBlockElement(key: string): HTMLElement | null {
-  const stream = reviewStream.value
-  if (!stream) return null
-  for (const block of stream.querySelectorAll<HTMLElement>('[data-review-key]')) {
-    if (block.dataset.reviewKey === key) return block
-  }
-  return null
-}
-
-/** 左侧列表 / 文件头点击：右侧连续流滚到对应文件。 */
-function scrollToReviewFile(entry: ReviewEntry) {
-  activeReviewKey.value = entry.key
-  ensureReviewDiff(entry)
-  void nextTick(() => {
-    reviewBlockElement(entry.key)?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
-  })
-}
-
-/** 滚动联动：高亮当前在视口里的文件。 */
-function updateActiveReviewKey() {
-  const stream = reviewStream.value
-  if (!stream) return
-  const blocks = stream.querySelectorAll<HTMLElement>('[data-review-key]')
-  if (!blocks.length) return
-  const top = stream.getBoundingClientRect().top
-  let current = blocks[0].dataset.reviewKey ?? ''
-  for (const block of blocks) {
-    if (block.getBoundingClientRect().top <= top + REVIEW_SPY_OFFSET_PX) current = block.dataset.reviewKey ?? current
-    else break
-  }
-  activeReviewKey.value = current
-}
-
-/** 滚到视口附近（含下方缓冲）的文件才开始拉 Diff。 */
-function loadVisibleReviewDiffs() {
-  const stream = reviewStream.value
-  if (!stream) return
-  const limit = stream.getBoundingClientRect().bottom + REVIEW_SCROLL_THRESHOLD_PX
-  const entries = reviewEntries.value
-  for (const block of stream.querySelectorAll<HTMLElement>('[data-review-key]')) {
-    if (block.getBoundingClientRect().top > limit) break
-    const entry = entries.find(item => item.key === block.dataset.reviewKey)
+  for (const item of reviewStreamItems.value) {
+    const entry = entries[item.index]
     if (entry) ensureReviewDiff(entry)
   }
 }
 
-function onReviewStreamScroll() {
-  const stream = reviewStream.value
-  if (!stream) return
-  loadVisibleReviewDiffs()
-  if (stream.scrollTop + stream.clientHeight >= stream.scrollHeight - REVIEW_SCROLL_THRESHOLD_PX) {
-    if (reviewLoadCount.value < reviewEntries.value.length) {
-      ensureReviewDiffs(reviewLoadCount.value + REVIEW_LOAD_STEP)
-    }
+/** 左侧列表点击：右侧连续流滚到对应文件（虚拟列表未挂载的项也能定位）。 */
+function scrollToReviewFile(entry: ReviewEntry) {
+  const index = reviewEntries.value.findIndex(item => item.key === entry.key)
+  if (index < 0) return
+  activeReviewKey.value = entry.key
+  ensureReviewDiff(entry)
+  reviewStreamVirtualizer.value.scrollToIndex(index, { align: 'start', behavior: 'smooth' })
+}
+
+/** 滚动联动：高亮当前在视口顶部的文件。 */
+function updateActiveReviewKey() {
+  const items = reviewStreamItems.value
+  if (!items.length) return
+  const offset = (reviewStreamVirtualizer.value.scrollOffset ?? 0) + REVIEW_SPY_OFFSET_PX
+  let active = items[0]
+  for (const item of items) {
+    if (item.start <= offset) active = item
+    else break
   }
-  updateActiveReviewKey()
+  const entry = reviewEntries.value[active.index]
+  if (entry) activeReviewKey.value = entry.key
 }
 
 /** 「在标签中打开」：沿用原来的单文件 Diff 标签入口。 */
@@ -1002,7 +1003,7 @@ function refreshActiveTab() {
     clearReviewDiffs()
     activeReviewKey.value = reviewEntries.value[0]?.key ?? ''
     void loadChanges()
-    ensureReviewDiffs()
+    void nextTick(ensureVisibleReviewDiffs)
   } else if (activePreviewTab.value) {
     const previewTab = activePreviewTab.value
     if (previewTab.kind === 'file') {
@@ -1869,22 +1870,27 @@ watch(activeView, view => {
   if (view !== 'files' && treeSearchOpen.value) closeTreeSearch()
 })
 
-// 变更审阅：切分段 / 换轮次 / 进入变更视图时，重置滚动与懒加载窗口。
+// 变更审阅：切分段 / 换轮次 / 进入变更视图时，回到流顶部并重置高亮。
 watch(
   [changeSegment, reviewSegmentKey, activeView],
   ([, , view]) => {
     if (view !== 'changes') return
-    reviewLoadCount.value = 0
     activeReviewKey.value = reviewEntries.value[0]?.key ?? ''
     void nextTick(() => {
-      reviewStream.value?.scrollTo?.({ top: 0 })
+      reviewStreamVirtualizer.value.scrollToOffset(0)
+      ensureVisibleReviewDiffs()
     })
-    ensureReviewDiffs()
   },
   { immediate: true }
 )
 
-// 文件列表变化（轮询刷新 / 本轮新改动）：保持高亮有效并补拉前几个文件。
+// 渲染窗口变化（滚动 / 列表增删）：给窗口内文件补拉 Diff，并同步左侧高亮。
+watch(reviewStreamItems, () => {
+  ensureVisibleReviewDiffs()
+  updateActiveReviewKey()
+})
+
+// 文件列表变化（轮询刷新 / 本轮新改动）：保持高亮有效并补拉窗口内文件。
 watch(
   () => reviewEntries.value.map(entry => entry.key).join('|'),
   () => {
@@ -1892,7 +1898,7 @@ watch(
     if (!reviewEntries.value.some(entry => entry.key === activeReviewKey.value)) {
       activeReviewKey.value = reviewEntries.value[0]?.key ?? ''
     }
-    ensureReviewDiffs()
+    void nextTick(ensureVisibleReviewDiffs)
   }
 )
 
@@ -2292,65 +2298,77 @@ onBeforeUnmount(() => {
             {{ changeSegment === 'turn' ? t('workspace.changesSegmentEmptyTurn') : changeSegment === 'unstaged' ? t('workspace.changesSegmentEmptyUnstaged') : t('workspace.changesSegmentEmptyStaged') }}
           </div>
 
-          <!-- 变更审阅：宽面板左文件列表 + 右连续 Diff 流；窄面板单列连续滚。 -->
+          <!-- 变更审阅：宽面板左文件列表 + 右连续 Diff 流；窄面板单列连续滚。两端都虚拟滚动，文件上百个也只渲染视口附近。 -->
           <div v-else class="flex flex-1 min-h-0 min-w-0">
-            <div v-if="isWideReview" class="workspace-review-list shrink-0 overflow-auto pr-1">
-              <button
-                v-for="entry in reviewEntries"
-                :key="`list-${entry.key}`"
-                type="button"
-                class="change-row"
-                :class="(activeReviewKey === entry.key || (entry.change && contextSelectedChangeKey === changeRowKey(entry.change))) && 'is-selected'"
-                :title="entry.path"
-                @click="scrollToReviewFile(entry)"
-                @contextmenu.prevent="entry.change && openChangeContextMenu($event, entry.change)"
-              >
-                <span class="status-badge">{{ entry.badge }}</span>
-                <span class="truncate flex-1 select-none">{{ entry.title }}</span>
-                <span v-if="reviewEntryStats(entry).adds || reviewEntryStats(entry).dels" class="change-stats">
-                  <span class="text-success">+{{ reviewEntryStats(entry).adds }}</span>
-                  <span class="text-danger">−{{ reviewEntryStats(entry).dels }}</span>
-                </span>
-              </button>
+            <div v-if="isWideReview" ref="reviewList" class="workspace-review-list shrink-0 overflow-auto pr-1">
+              <div class="relative w-full" :style="{ height: `${reviewListVirtualizer.getTotalSize()}px` }">
+                <button
+                  v-for="row in reviewListRows"
+                  :key="`list-${row.entry.key}`"
+                  type="button"
+                  class="change-row absolute inset-x-0 top-0"
+                  :style="{ transform: `translateY(${row.item.start}px)` }"
+                  :class="(activeReviewKey === row.entry.key || (row.entry.change && contextSelectedChangeKey === changeRowKey(row.entry.change))) && 'is-selected'"
+                  :title="row.entry.path"
+                  @click="scrollToReviewFile(row.entry)"
+                  @contextmenu.prevent="row.entry.change && openChangeContextMenu($event, row.entry.change)"
+                >
+                  <span class="status-badge">{{ row.entry.badge }}</span>
+                  <span class="truncate flex-1 select-none">{{ row.entry.title }}</span>
+                  <span v-if="reviewEntryStats(row.entry).adds || reviewEntryStats(row.entry).dels" class="change-stats">
+                    <span class="text-success">+{{ reviewEntryStats(row.entry).adds }}</span>
+                    <span class="text-danger">−{{ reviewEntryStats(row.entry).dels }}</span>
+                  </span>
+                </button>
+              </div>
             </div>
 
             <div
               ref="reviewStream"
               class="workspace-review-stream flex-1 min-h-0 min-w-0 overflow-auto"
-              @scroll.passive="onReviewStreamScroll"
+              @scroll.passive="updateActiveReviewKey"
             >
-              <section
-                v-for="entry in reviewEntries"
-                :key="entry.key"
-                class="review-file"
-                :class="activeReviewKey === entry.key && 'is-active'"
-                :data-review-key="entry.key"
-              >
-                <header class="review-file-head" @click="activeReviewKey = entry.key">
-                  <span class="status-badge">{{ entry.badge }}</span>
-                  <span class="truncate flex-1 select-none" :title="entry.path">{{ entry.title }}</span>
-                  <span v-if="reviewEntryStats(entry).adds || reviewEntryStats(entry).dels" class="change-stats">
-                    <span class="text-success">+{{ reviewEntryStats(entry).adds }}</span>
-                    <span class="text-danger">−{{ reviewEntryStats(entry).dels }}</span>
-                  </span>
-                  <button
-                    type="button"
-                    class="workspace-icon-btn"
-                    :title="t('workspace.openDiffInTab')"
-                    @click.stop="openReviewEntryInTab(entry)"
-                  ><ExternalLink /></button>
-                </header>
-                <template v-if="reviewDiffOf(entry.key)">
-                  <div v-if="reviewDiffOf(entry.key)!.loading" class="workspace-empty"><Loader2 class="w-4 h-4 animate-spin" /> {{ t('workspace.loadingDiff') }}</div>
-                  <div v-else-if="reviewDiffOf(entry.key)!.error && !reviewDiffOf(entry.key)!.diffLines.length" class="text-xs text-danger break-words p-2">{{ reviewDiffOf(entry.key)!.error }}</div>
-                  <template v-else>
-                    <p v-if="reviewDiffOf(entry.key)!.error" class="text-[11px] text-muted px-2 pb-1">{{ reviewDiffOf(entry.key)!.error }}</p>
-                    <DiffView v-if="reviewDiffOf(entry.key)!.diffLines.length" embedded :diff-lines="reviewDiffOf(entry.key)!.diffLines" />
-                    <div v-else class="workspace-empty">{{ t('workspace.noTextDiff') }}</div>
-                  </template>
-                </template>
-                <div v-else class="workspace-empty">{{ t('workspace.loadingDiff') }}</div>
-              </section>
+              <div class="relative w-full" :style="{ height: `${reviewStreamVirtualizer.getTotalSize()}px` }">
+                <div
+                  v-for="row in reviewStreamRows"
+                  :key="row.entry.key"
+                  :ref="setReviewBlockElement"
+                  :data-index="row.item.index"
+                  class="review-row absolute inset-x-0 top-0"
+                  :style="{ transform: `translateY(${row.item.start}px)` }"
+                >
+                  <section
+                    class="review-file"
+                    :class="activeReviewKey === row.entry.key && 'is-active'"
+                    :data-review-key="row.entry.key"
+                  >
+                    <header class="review-file-head" @click="activeReviewKey = row.entry.key">
+                      <span class="status-badge">{{ row.entry.badge }}</span>
+                      <span class="truncate flex-1 select-none" :title="row.entry.path">{{ row.entry.title }}</span>
+                      <span v-if="reviewEntryStats(row.entry).adds || reviewEntryStats(row.entry).dels" class="change-stats">
+                        <span class="text-success">+{{ reviewEntryStats(row.entry).adds }}</span>
+                        <span class="text-danger">−{{ reviewEntryStats(row.entry).dels }}</span>
+                      </span>
+                      <button
+                        type="button"
+                        class="workspace-icon-btn"
+                        :title="t('workspace.openDiffInTab')"
+                        @click.stop="openReviewEntryInTab(row.entry)"
+                      ><ExternalLink /></button>
+                    </header>
+                    <template v-if="reviewDiffOf(row.entry.key)">
+                      <div v-if="reviewDiffOf(row.entry.key)!.loading" class="workspace-empty"><Loader2 class="w-4 h-4 animate-spin" /> {{ t('workspace.loadingDiff') }}</div>
+                      <div v-else-if="reviewDiffOf(row.entry.key)!.error && !reviewDiffOf(row.entry.key)!.diffLines.length" class="text-xs text-danger break-words p-2">{{ reviewDiffOf(row.entry.key)!.error }}</div>
+                      <template v-else>
+                        <p v-if="reviewDiffOf(row.entry.key)!.error" class="text-[11px] text-muted px-2 pb-1">{{ reviewDiffOf(row.entry.key)!.error }}</p>
+                        <DiffView v-if="reviewDiffOf(row.entry.key)!.diffLines.length" embedded :diff-lines="reviewDiffOf(row.entry.key)!.diffLines" />
+                        <div v-else class="workspace-empty">{{ t('workspace.noTextDiff') }}</div>
+                      </template>
+                    </template>
+                    <div v-else class="workspace-empty">{{ t('workspace.loadingDiff') }}</div>
+                  </section>
+                </div>
+              </div>
             </div>
           </div>
         </template>
@@ -2564,7 +2582,8 @@ onBeforeUnmount(() => {
 .status-badge { @apply min-w-7 text-center font-mono text-[10px] text-accent; }
 .workspace-review-list { @apply mr-2 w-52 shrink-0 border-r border-border pr-1; }
 .workspace-review-stream { scrollbar-width: thin; }
-.review-file { @apply mb-2 overflow-hidden rounded-lg border border-border; }
+.review-row { @apply pb-2; }
+.review-file { @apply overflow-hidden rounded-lg border border-border; }
 .review-file.is-active { @apply border-accent/50; }
 .review-file-head { @apply flex h-8 cursor-pointer items-center gap-1.5 bg-hover/50 px-2 text-xs; }
 .review-file-head:hover { @apply bg-hover; }

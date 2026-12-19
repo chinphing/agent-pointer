@@ -188,6 +188,20 @@ function resetTestState() {
   consoleState.tabs.length = 0
 }
 
+/**
+ * 变更审阅是虚拟滚动（@tanstack/vue-virtual 读 offsetHeight）：happy-dom 里所有元素尺寸都是 0，
+ * 虚拟列表算不出可视窗口。这里给滚动容器 / 文件块 / 列表行补上固定高度，让窗口计算和真实浏览器一致。
+ */
+let reviewHeightSpy: ReturnType<typeof vi.spyOn> | null = null
+function stubReviewViewport() {
+  reviewHeightSpy = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+    if (this.classList.contains('workspace-review-stream') || this.classList.contains('workspace-review-list')) return 600
+    if (this.classList.contains('review-row')) return 300
+    if (this.classList.contains('change-row')) return 28
+    return 0
+  })
+}
+
 function mountPanel(props: Record<string, unknown>) {
   const host = document.createElement('div')
   document.body.append(host)
@@ -224,6 +238,8 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const app of mountedApps.splice(0)) app.unmount()
+  reviewHeightSpy?.mockRestore()
+  reviewHeightSpy = null
   document.body.innerHTML = ''
   vi.clearAllMocks()
   resetTestState()
@@ -708,6 +724,7 @@ describe('WorkspacePanel launcher', () => {
 
 describe('WorkspacePanel changes segments', () => {
   it('groups turn / unstaged / staged into one continuous diff stream', async () => {
+    stubReviewViewport()
     apiMocks.getWorkspaceGitStatus.mockResolvedValue({
       changes: [
         { path: 'staged.ts', status: 'M.', staged: true },
@@ -747,6 +764,7 @@ describe('WorkspacePanel changes segments', () => {
   })
 
   it('keeps turn changes reachable when the workspace is not a git repository', async () => {
+    stubReviewViewport()
     apiMocks.getWorkspaceGitStatus.mockResolvedValue({
       changes: [],
       error: { code: 'not_repository', message: 'not a git repository' }
@@ -796,6 +814,7 @@ describe('WorkspacePanel changes segments', () => {
   })
 
   it('splits the review into a file list + continuous diff stream on wide panels', async () => {
+    stubReviewViewport()
     localStorage.setItem('pointer.workspacePanel.width', '700')
     apiMocks.getWorkspaceGitStatus.mockResolvedValue({
       changes: [
@@ -844,6 +863,43 @@ describe('WorkspacePanel changes segments', () => {
     expect(host.querySelector('.workspace-preview-tab.is-active')).toBeNull()
     const freshRows = [...host.querySelectorAll<HTMLButtonElement>('.workspace-review-list .change-row')]
     expect(freshRows[1].classList.contains('is-selected')).toBe(true)
+  })
+
+  it('only renders the visible window when a segment has hundreds of files', async () => {
+    stubReviewViewport()
+    localStorage.setItem('pointer.workspacePanel.width', '700')
+    const changes = Array.from({ length: 120 }, (_, index) => ({
+      path: `src/file-${String(index).padStart(3, '0')}.ts`,
+      status: '.M',
+      staged: false
+    }))
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({ changes })
+    const host = mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+
+    const changesBtn = [...host.querySelectorAll<HTMLButtonElement>('.workspace-header-chip')]
+      .find(btn => btn.textContent?.includes(t('workspace.changeCount', { count: 120 })))!
+    changesBtn.click()
+    await settle()
+    const segments = [...host.querySelectorAll<HTMLButtonElement>('.workspace-segment')]
+    segments[1].click()
+    await settle()
+
+    const stream = host.querySelector<HTMLDivElement>('.workspace-review-stream')!
+    const list = host.querySelector<HTMLDivElement>('.workspace-review-list')!
+    await waitFor(() => stream.querySelectorAll('.review-row').length > 0)
+    // 120 个文件，只渲染视口附近几块 + 少量 overscan，左侧列表同理
+    expect(stream.querySelectorAll('.review-row').length).toBeLessThan(12)
+    expect(list.querySelectorAll('.change-row').length).toBeLessThan(50)
+    expect(apiMocks.getWorkspaceGitDiff.mock.calls.length).toBeLessThan(12)
+
+    // 滚到后段：渲染窗口跟着换，依然不是全量渲染
+    stream.scrollTop = 300 * 80
+    stream.dispatchEvent(new Event('scroll'))
+    await waitFor(() => stream.querySelectorAll('.review-row').length > 0
+      && [...stream.querySelectorAll('.review-row')].some(row => row.textContent?.includes('file-08')))
+    expect(stream.querySelectorAll('.review-row').length).toBeLessThan(12)
+    expect(stream.textContent).not.toContain('file-000.ts')
   })
 })
 

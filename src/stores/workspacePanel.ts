@@ -30,6 +30,28 @@ export const useWorkspacePanelStore = defineStore('workspacePanel', () => {
   const pendingTurnDiff = ref<WorkspaceTurnDiffRequest | null>(null)
   /** Per-conversation active view + open doc tabs (newest last). */
   const conversationTabs = ref<Record<string, WorkspaceConversationTabsState>>(readStoredTabs())
+  /** 当前分支缓存（key = workspaceRoot + conversationId，worktree 会话按会话解析目录）；由常驻的 WorkspacePanel 写入。 */
+  const gitBranches = ref<Record<string, string>>({})
+
+  function branchScopeKey(workspaceRoot: string, conversationId: string): string {
+    return `${workspaceRoot}\u0000${conversationId}`
+  }
+
+  function setGitBranch(workspaceRoot: string, conversationId: string, branch: string) {
+    if (!workspaceRoot) return
+    const key = branchScopeKey(workspaceRoot, conversationId)
+    const nextBranch = branch.trim()
+    if ((gitBranches.value[key] ?? '') === nextBranch) return
+    const next = { ...gitBranches.value }
+    if (nextBranch) next[key] = nextBranch
+    else delete next[key]
+    gitBranches.value = next
+  }
+
+  function gitBranchFor(workspaceRoot: string, conversationId: string): string {
+    if (!workspaceRoot) return ''
+    return gitBranches.value[branchScopeKey(workspaceRoot, conversationId)] ?? ''
+  }
 
   function setOpen(next: boolean) {
     open.value = next
@@ -77,6 +99,9 @@ export const useWorkspacePanelStore = defineStore('workspacePanel', () => {
     open,
     pendingTurnDiff,
     conversationTabs,
+    gitBranches,
+    setGitBranch,
+    gitBranchFor,
     setOpen,
     toggleOpen,
     readConversationTabs,

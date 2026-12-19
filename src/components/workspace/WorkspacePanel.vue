@@ -166,7 +166,6 @@ const tabStrip = ref<HTMLElement | null>(null)
 const previewTabs = ref<PreviewTab[]>([])
 type ChangeSegment = 'turn' | 'unstaged' | 'staged'
 const changeSegment = ref<ChangeSegment>('turn')
-const gitBranch = ref('')
 const roots = ref<TreeNode[]>([])
 /** 根目录分批渲染：当前渲染的根节点数量（首屏 ROOT_RENDER_INITIAL，滚动增量）。 */
 const visibleRootCount = ref(ROOT_RENDER_INITIAL)
@@ -724,9 +723,10 @@ async function loadChanges(options?: { silent?: boolean }): Promise<boolean | nu
   const silent = options?.silent === true
   const seq = ++changesLoadSeq
   const workspaceRoot = props.workspaceRoot
+  const conversationId = props.conversationId ?? ''
   if (!hasWorkspace.value) {
     changes.value = []
-    gitBranch.value = ''
+    workspacePanelStore.setGitBranch(workspaceRoot, conversationId, '')
     gitError.value = null
     return true
   }
@@ -740,7 +740,7 @@ async function loadChanges(options?: { silent?: boolean }): Promise<boolean | nu
     const result = await getWorkspaceGitStatus(workspaceRoot, props.conversationId)
     if (seq !== changesLoadSeq || props.workspaceRoot !== workspaceRoot) return null
     changes.value = result.changes
-    gitBranch.value = result.branch?.trim() ?? ''
+    workspacePanelStore.setGitBranch(workspaceRoot, conversationId, result.branch?.trim() ?? '')
     gitError.value = result.error ?? null
     refreshWarning.value = ''
     return true
@@ -752,7 +752,7 @@ async function loadChanges(options?: { silent?: boolean }): Promise<boolean | nu
       refreshWarning.value = t('workspace.gitRefreshFailed')
     } else {
       changes.value = []
-      gitBranch.value = ''
+      workspacePanelStore.setGitBranch(workspaceRoot, conversationId, '')
       error.value = message
     }
     return false
@@ -1803,7 +1803,8 @@ function resetWorkspaceSurface(nextRoot: string, nextConversationId: string) {
   roots.value = []
   changes.value = []
   clearReviewDiffs()
-  gitBranch.value = ''
+  workspacePanelStore.setGitBranch(previousRoot, previousConversationId, '')
+  workspacePanelStore.setGitBranch(nextRoot, nextConversationId, '')
   workspaceTransitioning.value = Boolean(nextRoot)
   gitError.value = null
   error.value = ''
@@ -2109,9 +2110,6 @@ onBeforeUnmount(() => {
           :title="t('workspace.changesTab')"
           @click="openPrimaryView('changes')"
         >{{ t('workspace.changeCount', { count: changes.length }) }}</button>
-        <span v-if="gitBranch" class="workspace-header-chip max-w-32" :title="t('workspace.branchLabel', { branch: gitBranch })">
-          <GitBranch class="w-3 h-3 shrink-0" /><span class="truncate">{{ gitBranch }}</span>
-        </span>
         <button class="workspace-icon-btn" :title="t('workspace.refresh')" type="button" @click="refreshActiveTab"><RefreshCw class="w-3.5 h-3.5" /></button>
         <button class="workspace-icon-btn" :title="t('workspace.collapseWorkspace')" :aria-label="t('workspace.collapseWorkspace')" type="button" @click="$emit('close')"><ChevronsLeft class="w-4 h-4" /></button>
         <div v-if="launcherOpen" class="fixed inset-0 z-[30]" @mousedown="closeLauncher" />

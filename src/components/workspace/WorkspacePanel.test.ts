@@ -141,7 +141,9 @@ const workspacePanelStoreMock = vi.hoisted(() => ({
   setOpen: vi.fn(),
   toggleOpen: vi.fn(),
   readConversationTabs: vi.fn((_id: string): { activeView: string; docTabs: unknown[] } | null => null),
-  saveConversationTabs: vi.fn()
+  saveConversationTabs: vi.fn(),
+  setGitBranch: vi.fn(),
+  gitBranchFor: vi.fn(() => '')
 }))
 
 const consoleState = vi.hoisted(() => {
@@ -258,6 +260,15 @@ afterEach(() => {
 })
 
 describe('WorkspacePanel refresh behavior', () => {
+  it('publishes the branch to the shared store instead of rendering it in the workspace header', async () => {
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({ changes: [], branch: 'main' })
+    const host = mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+    expect(workspacePanelStoreMock.setGitBranch).toHaveBeenCalledWith('/workspace', '', 'main')
+    const header = host.querySelector('.workspace-header')
+    expect(header?.textContent ?? '').not.toContain('main')
+  })
+
   it('force-refreshes Git status when entering Changes, not when already there', async () => {
     apiMocks.getWorkspaceGitStatus.mockResolvedValue({
       changes: [{ path: 'a.ts', status: 'modified', staged: false }]

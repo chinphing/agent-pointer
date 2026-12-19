@@ -87,6 +87,9 @@ pub struct GitErrorInfo {
 pub struct GitStatusResponse {
     pub changes: Vec<GitChange>,
     pub error: Option<GitErrorInfo>,
+    /// Current branch name (`# branch.head`); absent for detached HEAD / non-repos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug)]
@@ -503,13 +506,38 @@ pub fn git_status(
     env: &dyn crate::env::Environment,
     workspace_root: &Path,
 ) -> Result<Vec<GitChange>> {
+    git_status_with_branch(env, workspace_root).map(|(changes, _)| changes)
+}
+
+/// `git status --porcelain=v2 --branch -z` → (changes, current branch).
+/// `--branch` adds `# branch.head <name>` header records to the same output.
+fn git_status_with_branch(
+    env: &dyn crate::env::Environment,
+    workspace_root: &Path,
+) -> Result<(Vec<GitChange>, Option<String>)> {
     let root = panel_root(env, workspace_root)?;
     let output = run_git(
         env,
         &root,
-        ["status", "--porcelain=v2", "-z", "--untracked-files=all"],
+        [
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+        ],
     )?;
-    Ok(parse_git_status(&output))
+    Ok((parse_git_status(&output), parse_git_branch(&output)))
+}
+
+fn parse_git_branch(output: &[u8]) -> Option<String> {
+    output
+        .split(|b| *b == 0)
+        .filter_map(|field| std::str::from_utf8(field).ok())
+        .find_map(|record| record.strip_prefix("# branch.head "))
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty() && *branch != "(detached)")
+        .map(str::to_string)
 }
 
 /// Short-lived cache for `git status` results keyed by **host** workspace root.
@@ -522,7 +550,7 @@ pub fn git_status(
 /// 只缓存 `local` 档位：沙箱档位下多个会话的默认 `workspace_root()` 可能相同
 /// （如 `~/.pointer/workspaces`），按路径做键会让不同会话的 git 状态互相串。
 const GIT_STATUS_CACHE_TTL: Duration = Duration::from_secs(2);
-static GIT_STATUS_CACHE: Mutex<Option<HashMap<String, (Instant, Vec<GitChange>)>>> =
+static GIT_STATUS_CACHE: Mutex<Option<HashMap<String, (Instant, Vec<GitChange>, Option<String>)>>> =
     Mutex::new(None);
 
 pub fn git_status_response(
@@ -536,31 +564,34 @@ pub fn git_status_response(
     if let Some(key) = cache_key.as_deref() {
         let cache = GIT_STATUS_CACHE.lock().unwrap();
         if let Some(entries) = cache.as_ref() {
-            if let Some((at, changes)) = entries.get(key) {
+            if let Some((at, changes, branch)) = entries.get(key) {
                 if at.elapsed() < GIT_STATUS_CACHE_TTL {
                     return Ok(GitStatusResponse {
                         changes: changes.clone(),
                         error: None,
+                        branch: branch.clone(),
                     });
                 }
             }
         }
     }
-    let result = git_status(env, workspace_root);
-    if let (Some(key), Ok(changes)) = (cache_key, &result) {
+    let result = git_status_with_branch(env, workspace_root);
+    if let (Some(key), Ok((changes, branch))) = (cache_key, &result) {
         let mut cache = GIT_STATUS_CACHE.lock().unwrap();
         let entries = cache.get_or_insert_with(HashMap::new);
-        entries.insert(key, (Instant::now(), changes.clone()));
+        entries.insert(key, (Instant::now(), changes.clone(), branch.clone()));
     }
     match result {
-        Ok(changes) => Ok(GitStatusResponse {
+        Ok((changes, branch)) => Ok(GitStatusResponse {
             changes,
             error: None,
+            branch,
         }),
         Err(error) => match error.downcast_ref::<GitCommandError>() {
             Some(error) => Ok(GitStatusResponse {
                 changes: Vec::new(),
                 error: Some(error.0.clone()),
+                branch: None,
             }),
             None => Err(error),
         },
@@ -1257,6 +1288,14 @@ mod tests {
         assert_eq!(status.len(), 1);
         assert_eq!(status[0].status, "MM");
         assert!(status[0].staged);
+
+        // --branch header: the current branch name rides along in the response.
+        let response = git_status_response(env, root.path()).unwrap();
+        assert_eq!(response.changes, status);
+        assert!(response
+            .branch
+            .as_deref()
+            .is_some_and(|branch| !branch.is_empty() && branch != "(detached)"));
 
         // MM prefers unstaged: index ("two") → worktree ("three")
         let unstaged = git_diff(env, root.path(), "a.txt", Some("MM")).unwrap();

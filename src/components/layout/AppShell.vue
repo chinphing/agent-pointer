@@ -1611,7 +1611,7 @@ watch(searchQuery, q => {
             <button
               v-if="canOpenSettings && !workspacePanelOpen"
               type="button"
-              class="chrome-icon-btn"
+              class="chrome-icon-btn lg:hidden"
               :title="t('shell.openWorkspace')"
               :aria-label="t('shell.openWorkspace')"
               @click="setWorkspacePanelOpen(true)"
@@ -1635,8 +1635,11 @@ watch(searchQuery, q => {
         </WindowDragRegion>
       </div>
 
+      <!-- Always mounted while signed in: the activity rail stays on the right
+           edge when the panel is collapsed. `open` controls the panel body. -->
       <WorkspacePanel
-        v-if="canOpenSettings && workspacePanelOpen"
+        v-if="canOpenSettings"
+        :open="workspacePanelOpen"
         :workspace-root="chat.current?.workspaceRoot ?? ''"
         :conversation-id="chat.current?.id ?? ''"
         @initialize-git="chat.sendUserMessage(GIT_INITIALIZATION_TASK)"

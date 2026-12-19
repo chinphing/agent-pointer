@@ -260,15 +260,16 @@ async function restartActiveTab() {
   loading.value = true
   try {
     const fresh = await consoleStore.create(props.workspaceRoot, props.conversationId, 80, 24, tab.cwd)
-    await consoleStore.close(tab.id)
-    // 同步重新绑定：workspaceTabs 的失效清理 watch 之后才跑，此时 leaf.tabId
-    // 已指向新会话，不会被当作失效窗格删除。
+    // 先把叶子重绑到新会话，再关旧会话：反过来的话 close 会触发 workspaceTabs
+    // 的失效清理 watch（微任务先于 await 续体），把旧叶当死窗格摘掉，整组被删。
     const target = group.layout ? findLeaf(group.layout, leaf.id) : null
     if (target) {
-      setGroupLayout(groupsState.value, group.id, setLeafTabId(group.layout, target.id, fresh.id))
+      setGroupLayout(groupsState.value, group.id, setLeafTabId(group.layout!, target.id, fresh.id))
+      await consoleStore.close(tab.id)
       focusPane(target.id)
     } else {
       // 兜底：原窗格已不存在，作为新组全屏显示
+      await consoleStore.close(tab.id)
       const freshGroup = addGroup(groupsState.value, nextGroupId(), fresh.id)
       focusGroupPane(freshGroup)
     }

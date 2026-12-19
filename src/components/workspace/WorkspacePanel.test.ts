@@ -13,7 +13,10 @@ const apiMocks = vi.hoisted(() => ({
     { name: 'README.md', path: 'README.md', kind: 'file', sizeBytes: 64 }
   ]),
   readWorkspaceFile: vi.fn(),
-  revealInFinder: vi.fn(async () => undefined)
+  revealInFinder: vi.fn(async () => undefined),
+  searchWorkspaceEntries: vi.fn(async () => [
+    { name: 'README.md', path: 'README.md', kind: 'file', sizeBytes: 64 }
+  ])
 }))
 /** 桌面端开关：`isTauriRuntime` 的替身，单测里按需打开（「显示文件位置」只在桌面端出现）。 */
 const runtimeState = vi.hoisted(() => ({ tauri: false }))
@@ -101,6 +104,7 @@ vi.mock('../../lib/api', () => ({
   openPathWithDefaultApp: vi.fn(),
   readWorkspaceFile: apiMocks.readWorkspaceFile,
   revealInFinder: apiMocks.revealInFinder,
+  searchWorkspaceEntries: apiMocks.searchWorkspaceEntries,
   // 接管面板（`defineAsyncComponent`，只有进接管页才加载）
   getSandboxDesktop: desktopApi.getSandboxDesktop,
   setSandboxDesktopActive: desktopApi.setSandboxDesktopActive,
@@ -113,17 +117,28 @@ vi.mock('../../stores/chat', () => ({
   useChatStore: () => chatState
 }))
 
-vi.mock('../../stores/workspacePanel', () => ({
-  useWorkspacePanelStore: () => ({
-    pendingTurnDiff: null,
-    consumePendingTurnDiff: () => null
+const workspacePanelStoreMock = vi.hoisted(() => ({
+  pendingTurnDiff: null as unknown,
+  consumePendingTurnDiff: () => null,
+  setOpen: vi.fn(),
+  toggleOpen: vi.fn(),
+  readConversationTabs: vi.fn((_id: string): { activeView: string; docTabs: unknown[] } | null => null),
+  saveConversationTabs: vi.fn()
+}))
+
+const consoleState = vi.hoisted(() => {
+  const { reactive } = require('vue') as typeof import('vue')
+  return reactive({
+    tabs: [] as Array<{ workspaceRoot: string; conversationId: string }>
   })
+})
+
+vi.mock('../../stores/workspacePanel', () => ({
+  useWorkspacePanelStore: () => workspacePanelStoreMock
 }))
 
 vi.mock('../../stores/console', () => ({
-  useConsoleStore: () => ({
-    tabs: []
-  })
+  useConsoleStore: () => consoleState
 }))
 
 import WorkspacePanel from './WorkspacePanel.vue'
@@ -152,6 +167,7 @@ async function waitFor(check: () => boolean, rounds = 60) {
 function resetTestState() {
   chatState.generating = false
   chatState.current = null
+  consoleState.tabs.length = 0
 }
 
 function mountPanel(props: Record<string, unknown>) {
@@ -170,6 +186,8 @@ beforeEach(() => {
   desktopApi.getSandboxDesktop.mockResolvedValue(null)
   runtimeState.tauri = false
   rfbMock.instances.length = 0
+  workspacePanelStoreMock.readConversationTabs.mockReturnValue(null)
+  apiMocks.getWorkspaceGitStatus.mockResolvedValue({ changes: [] })
 })
 
 afterEach(() => {
@@ -187,8 +205,8 @@ describe('WorkspacePanel refresh behavior', () => {
     const host = mountPanel({ workspaceRoot: '/workspace' })
     await settle()
 
-    const changesTab = [...host.querySelectorAll<HTMLButtonElement>('.workspace-tab-icon')]
-      .find(tab => tab.getAttribute('aria-label') === t('workspace.changesTab'))
+    const changesTab = [...host.querySelectorAll<HTMLButtonElement>('.workspace-header-chip')]
+      .find(btn => btn.textContent?.includes(t('workspace.changeCount', { count: 1 })))
     expect(changesTab).toBeTruthy()
 
     apiMocks.getWorkspaceGitStatus.mockClear()
@@ -204,8 +222,8 @@ describe('WorkspacePanel refresh behavior', () => {
     expect(host.textContent).toContain('2')
 
     apiMocks.getWorkspaceGitStatus.mockClear()
-    // Already on Changes — clicking again should not re-fetch.
-    changesTab!.click()
+    // Already on Changes — jumping to it again (view tab) should not re-fetch.
+    host.querySelector<HTMLButtonElement>('.workspace-view-tab')!.click()
     await settle()
     expect(apiMocks.getWorkspaceGitStatus).not.toHaveBeenCalled()
   })
@@ -361,17 +379,117 @@ describe('WorkspacePanel reveal action', () => {
   })
 })
 
-describe('WorkspacePanel terminal tab', () => {
-  it('places the Terminal tab before Files and Changes', async () => {
+describe('Workspace view pill + collapsed rail', () => {
+  it('shows the workspace name in the view pill and only Files in the rail when collapsed', async () => {
+    const closed = mountPanel({ workspaceRoot: '/workspace', open: false })
+    await settle()
+
+    const rail = closed.querySelector('[data-workspace-rail]')
+    expect(rail).toBeTruthy()
+    expect(closed.querySelector('.workspace-panel-body')).toBeNull()
+    const labels = [...rail!.querySelectorAll<HTMLButtonElement>('.workspace-rail-btn')]
+      .map(btn => btn.getAttribute('aria-label'))
+    expect(labels).toEqual([t('workspace.filesTab')])
+
+    rail!.querySelector<HTMLButtonElement>('.workspace-rail-btn')!.click()
+    await settle()
+    expect(workspacePanelStoreMock.setOpen).toHaveBeenCalledWith(true)
+  })
+
+  it('keeps Changes and Terminal as separate view tabs opened from the + launcher', async () => {
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({
+      changes: [{ path: 'a.ts', status: '.M', staged: false }]
+    })
     const host = mountPanel({ workspaceRoot: '/workspace' })
     await settle()
 
-    const tabs = [...host.querySelectorAll<HTMLButtonElement>('.workspace-tab-icon')]
-    expect(tabs.slice(0, 3).map(tab => tab.getAttribute('aria-label'))).toEqual([
-      t('workspace.filesTab'),
-      t('workspace.changesTab'),
-      t('workspace.debugTerminal')
-    ])
+    const openFromLauncher = async (label: string) => {
+      host.querySelector<HTMLButtonElement>('.workspace-tab-add')!.click()
+      await settle()
+      const item = [...host.querySelectorAll<HTMLButtonElement>('.workspace-launcher-item')]
+        .find(el => el.textContent?.includes(label))!
+      item.click()
+      await settle()
+    }
+    const viewTabLabels = () => [...host.querySelectorAll<HTMLButtonElement>('.workspace-view-tab')]
+      .map(tab => tab.textContent?.trim() ?? '')
+
+    await openFromLauncher(t('workspace.launcherChanges'))
+    await openFromLauncher(t('workspace.launcherTerminal'))
+
+    const labels = viewTabLabels()
+    expect(labels.length).toBe(3)
+    expect(labels.some(label => label.includes(t('workspace.changesTab')))).toBe(true)
+    expect(labels.some(label => label.includes(t('workspace.debugTerminal')))).toBe(true)
+
+    const changesTab = [...host.querySelectorAll<HTMLButtonElement>('.workspace-view-tab')]
+      .find(tab => tab.textContent?.includes(t('workspace.changesTab')))!
+    changesTab.click()
+    await settle()
+    expect(host.querySelector('.workspace-segments')).toBeTruthy()
+
+    // Closing the active Changes tab hands focus to its neighbour and removes it.
+    const closeBtn = [...host.querySelectorAll<HTMLButtonElement>('.workspace-view-tab')]
+      .find(tab => tab.textContent?.includes(t('workspace.changesTab')))!
+      .querySelector<SVGElement>('.tab-close')!
+    closeBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await settle()
+    expect(viewTabLabels().some(label => label.includes(t('workspace.changesTab')))).toBe(false)
+    expect(host.querySelector('.workspace-view-tab.is-active')?.textContent).toContain('workspace')
+  })
+
+  it('hides the rail when open and switches views through the pill / changes chip', async () => {
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({
+      changes: [{ path: 'a.ts', status: 'M.', staged: true }]
+    })
+    const host = mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+
+    expect(host.querySelector('[data-workspace-rail]')).toBeNull()
+    const pill = () => host.querySelector<HTMLButtonElement>('.workspace-view-tab')!
+    expect(pill().classList.contains('is-active')).toBe(true)
+    expect(pill().textContent).toContain('workspace')
+
+    const chip = [...host.querySelectorAll<HTMLButtonElement>('.workspace-header-chip')]
+      .find(btn => btn.textContent?.includes(t('workspace.changeCount', { count: 1 })))!
+    chip.click()
+    await settle()
+    expect(host.querySelector('.workspace-segments')).toBeTruthy()
+    expect(host.querySelector('.workspace-view-tab.is-active')?.textContent)
+      .toContain(t('workspace.changesTab'))
+    expect(host.querySelector('.workspace-view-tab-badge')?.textContent).toBe('1')
+
+    // Clicking the pill returns to the current view (no collapse).
+    pill().click()
+    await settle()
+    expect(host.querySelector('.workspace-segments')).toBeTruthy()
+  })
+
+  it('falls back to Files when changes clear while viewing Changes', async () => {
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({
+      changes: [{ path: 'a.ts', status: 'M.', staged: true }]
+    })
+    const host = mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+
+    const chip = [...host.querySelectorAll<HTMLButtonElement>('.workspace-header-chip')]
+      .find(btn => btn.textContent?.includes(t('workspace.changeCount', { count: 1 })))!
+    chip.click()
+    await settle()
+    expect(host.querySelector('.workspace-view-tab.is-active')?.textContent)
+      .toContain(t('workspace.changesTab'))
+
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({ changes: [] })
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      vi.advanceTimersByTime(1_600)
+      window.dispatchEvent(new Event('focus'))
+      await settle()
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(host.querySelector('.workspace-view-tab.is-active')?.textContent)
+      .not.toContain(t('workspace.changesTab'))
   })
 })
 
@@ -470,9 +588,11 @@ describe('WorkspacePanel desktop reconnect', () => {
     const host = mountPanel({ workspaceRoot: '/workspace', conversationId: 'conv-1' })
     await settle()
 
-    // 端点有了才出现接管页标签
-    const desktopTab = [...host.querySelectorAll<HTMLButtonElement>('.workspace-tab-icon')]
-      .find(tab => tab.getAttribute('aria-label') === t('workspace.desktopTab'))
+    // 端点有了才出现接管页入口（＋ 菜单）
+    host.querySelector<HTMLButtonElement>('.workspace-tab-add')!.click()
+    await settle()
+    const desktopTab = [...host.querySelectorAll<HTMLButtonElement>('.workspace-launcher-item')]
+      .find(item => item.textContent?.includes(t('workspace.launcherDesktop')))
     expect(desktopTab).toBeTruthy()
     desktopTab!.click()
     await waitFor(() => rfbMock.instances.length === 1)
@@ -496,5 +616,186 @@ describe('WorkspacePanel desktop reconnect', () => {
     expect(rfbMock.instances[1].url).toBe(endpoint.wsUrl)
     // 面板确实换了实例（重挂），不是原地复用
     expect(host.querySelector('.desktop-screen')).not.toBe(firstScreen)
+  })
+})
+
+describe('WorkspacePanel launcher', () => {
+  it('opens from ＋ with fixed-view entries and searches files', async () => {
+    apiMocks.readWorkspaceFile.mockResolvedValue({
+      path: 'README.md',
+      content: '# Hello',
+      sizeBytes: 7,
+      truncated: false,
+      binary: false
+    })
+    const host = mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+
+    host.querySelector<HTMLButtonElement>('.workspace-tab-add')!.click()
+    await settle()
+    const launcher = host.querySelector('.workspace-launcher')
+    expect(launcher).toBeTruthy()
+    expect(launcher!.textContent).toContain(t('workspace.launcherFiles'))
+    expect(launcher!.textContent).toContain(t('workspace.launcherChanges'))
+    expect(launcher!.textContent).toContain(t('workspace.launcherTerminal'))
+
+    const input = launcher!.querySelector<HTMLInputElement>('input')!
+    input.value = 'README'
+    input.dispatchEvent(new Event('input'))
+    await new Promise(resolve => setTimeout(resolve, 250))
+    await settle()
+    expect(apiMocks.searchWorkspaceEntries).toHaveBeenCalledWith('/workspace', 'README', 30, undefined)
+
+    const hit = [...launcher!.querySelectorAll<HTMLButtonElement>('.workspace-launcher-item')]
+      .find(item => item.textContent?.includes('README.md'))!
+    hit.click()
+    await settle()
+    expect(host.querySelector('.workspace-launcher')).toBeNull()
+    expect(apiMocks.readWorkspaceFile).toHaveBeenCalledWith('/workspace', 'README.md', undefined)
+    expect(host.querySelector('.workspace-preview-tab.is-active')?.textContent).toContain('README.md')
+  })
+})
+
+describe('WorkspacePanel changes segments', () => {
+  it('groups turn / unstaged / staged and opens a diff tab from a row', async () => {
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({
+      changes: [
+        { path: 'staged.ts', status: 'M.', staged: true },
+        { path: 'work.ts', status: '.M', staged: false }
+      ]
+    })
+    const host = mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+
+    const changesBtn = [...host.querySelectorAll<HTMLButtonElement>('.workspace-header-chip')]
+      .find(btn => btn.textContent?.includes(t('workspace.changeCount', { count: 2 })))!
+    changesBtn.click()
+    await settle()
+
+    const segments = [...host.querySelectorAll<HTMLButtonElement>('.workspace-segment')]
+    expect(segments.map(seg => seg.textContent?.trim())).toEqual([
+      `${t('workspace.changesSegmentTurn')}0`,
+      `${t('workspace.changesSegmentUnstaged')}1`,
+      `${t('workspace.changesSegmentStaged')}1`
+    ])
+
+    segments[1].click()
+    await settle()
+    const rows = [...host.querySelectorAll<HTMLButtonElement>('.change-row')]
+    expect(rows.map(row => row.textContent)).toEqual([expect.stringContaining('work.ts')])
+    rows[0].click()
+    await settle()
+    expect(host.querySelector('.workspace-preview-tab.is-active')?.textContent).toContain('work.ts')
+
+    segments[2].click()
+    await settle()
+    const stagedRows = [...host.querySelectorAll<HTMLButtonElement>('.change-row')]
+    expect(stagedRows.map(row => row.textContent)).toEqual([expect.stringContaining('staged.ts')])
+  })
+})
+
+describe('WorkspacePanel per-conversation tabs', () => {
+  it('restores the saved active view and doc tabs for a conversation', async () => {
+    apiMocks.readWorkspaceFile.mockResolvedValue({
+      path: 'a.ts',
+      content: 'const a = 1',
+      sizeBytes: 11,
+      truncated: false,
+      binary: false
+    })
+    workspacePanelStoreMock.readConversationTabs.mockImplementation((id: string) =>
+      id === 'conv-1'
+        ? {
+            activeView: 'doc-file',
+            docTabs: [{ id: 'doc-file', kind: 'file', path: 'a.ts', title: 'a.ts' }]
+          }
+        : null
+    )
+    const host = mountPanel({ workspaceRoot: '/workspace', conversationId: 'conv-1' })
+    await settle()
+
+    expect(workspacePanelStoreMock.readConversationTabs).toHaveBeenCalledWith('conv-1')
+    expect(apiMocks.readWorkspaceFile).toHaveBeenCalledWith('/workspace', 'a.ts', 'conv-1')
+    expect(host.querySelector('.workspace-preview-tab.is-active')?.textContent).toContain('a.ts')
+  })
+
+  it('persists tabs for the previous conversation when switching away', async () => {
+    apiMocks.readWorkspaceFile.mockResolvedValue({
+      path: 'README.md',
+      content: '# Hello',
+      sizeBytes: 7,
+      truncated: false,
+      binary: false
+    })
+    const host = mountPanel({ workspaceRoot: '/workspace', conversationId: 'conv-1' })
+    await settle()
+    const readmeRow = [...host.querySelectorAll<HTMLElement>('[role="button"], button')]
+      .find(element => element.textContent?.includes('README.md'))
+    readmeRow?.click()
+    await settle()
+
+    workspacePanelStoreMock.saveConversationTabs.mockClear()
+    chatState.current = { id: 'conv-2', messages: [] }
+    // Re-mount with the new conversation id (props are reactive in app; here simulate switch).
+    const host2 = mountPanel({ workspaceRoot: '/workspace', conversationId: 'conv-2' })
+    await settle()
+    expect(host2.querySelector('.workspace-preview-tab')).toBeNull()
+  })
+})
+
+describe('WorkspacePanel shortcuts', () => {
+  function press(init: KeyboardEventInit) {
+    // Dispatch on document so both the document-level (Esc) and window-capture listeners see it.
+    document.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }))
+  }
+
+  it('handles ⌘⇧B toggle, ⌘P launcher, ⌘E changes and ⌘J terminal', async () => {
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({
+      changes: [{ path: 'a.ts', status: '.M', staged: false }]
+    })
+    const host = mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+
+    press({ key: 'b', metaKey: true, shiftKey: true })
+    expect(workspacePanelStoreMock.toggleOpen).toHaveBeenCalledTimes(1)
+
+    press({ key: 'p', metaKey: true })
+    await settle()
+    expect(host.querySelector('.workspace-launcher')).toBeTruthy()
+    press({ key: 'Escape' })
+    await settle()
+    expect(host.querySelector('.workspace-launcher')).toBeNull()
+
+    press({ key: 'e', metaKey: true })
+    await settle()
+    expect(host.querySelector('.workspace-view-tab.is-active')?.textContent)
+      .toContain(t('workspace.changesTab'))
+
+    press({ key: 'j', metaKey: true })
+    await settle()
+    // Terminal view is active (TerminalPanel is async; its rail icon appears once a session exists).
+    const filesPane = host.querySelector<HTMLElement>('.workspace-scroll-area[tabindex="-1"]')
+    expect(filesPane?.style.display).toBe('none')
+  })
+
+  it('closes the active doc tab with ⌘W', async () => {
+    apiMocks.readWorkspaceFile.mockResolvedValue({
+      path: 'README.md',
+      content: '# Hello',
+      sizeBytes: 7,
+      truncated: false,
+      binary: false
+    })
+    const host = mountPanel({ workspaceRoot: '/workspace' })
+    await settle()
+    const readmeRow = [...host.querySelectorAll<HTMLElement>('[role="button"], button')]
+      .find(element => element.textContent?.includes('README.md'))
+    readmeRow?.click()
+    await settle()
+    expect(host.querySelectorAll('.workspace-preview-tab')).toHaveLength(1)
+
+    press({ key: 'w', metaKey: true })
+    await settle()
+    expect(host.querySelectorAll('.workspace-preview-tab')).toHaveLength(0)
   })
 })

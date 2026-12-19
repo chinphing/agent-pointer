@@ -5,6 +5,7 @@ import { convertFileSrc } from '@tauri-apps/api/core'
 import {
   ArrowDown,
   ArrowUp,
+  ChevronsLeft,
   Copy,
   ExternalLink,
   FileCode2,
@@ -13,6 +14,7 @@ import {
   GitBranch,
   Loader2,
   Monitor,
+  Plus,
   RefreshCw,
   Search,
   SquareTerminal,
@@ -40,7 +42,7 @@ import { nextPollDelayMs } from '../../lib/pollBackoff'
 import { useChatStore } from '../../stores/chat'
 import { useConsoleStore } from '../../stores/console'
 import { useWorkspacePanelStore } from '../../stores/workspacePanel'
-import { workspaceRelativeDisplayPath } from '../../lib/toolCallDisplay'
+import { workspaceRelativeDisplayPath, type FileChangeSummary } from '../../lib/toolCallDisplay'
 import {
   clampContextMenuPosition,
   clampWorkspacePanelWidth,
@@ -54,10 +56,13 @@ import {
   WORKSPACE_IFRAME_FREEZE_WIDTH_VAR
 } from '../../lib/workspaceHtmlPreview'
 import {
-  filterPreviewTabsForConversation,
+  isWorkspacePrimaryView,
   workspaceActiveAfterClose,
   workspacePreviewTabId,
+  workspaceRailActiveView,
   workspaceTabIdsToClose,
+  type PersistedWorkspaceDocTab,
+  type WorkspacePrimaryView,
   type WorkspaceTabCloseAction
 } from '../../lib/workspaceTabs'
 import {
@@ -67,17 +72,21 @@ import {
 } from '../../lib/workspaceTree'
 import DiffView from '../chat/DiffView.vue'
 import WorkspaceFilePreview from './WorkspaceFilePreview.vue'
+import WorkspaceRail from './WorkspaceRail.vue'
 import WorkspaceTreeNode from './WorkspaceTreeNode.vue'
+import { workspaceFileIconClass } from '../../lib/workspaceFileIcon'
 import type { WorkspaceTreeNodeModel } from './WorkspaceTreeNode.vue'
 
 const TerminalPanel = defineAsyncComponent(() => import('./TerminalPanel.vue'))
 const SandboxDesktopPanel = defineAsyncComponent(() => import('./SandboxDesktopPanel.vue'))
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   workspaceRoot: string
-  /** Active conversation id — used to drop stale turn-diff tabs on switch. */
+  /** Active conversation id — keys the persisted doc tabs / active view. */
   conversationId?: string
-}>()
+  /** Panel body expanded; when false only the activity rail is rendered. */
+  open?: boolean
+}>(), { open: true })
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'initialize-git'): void
@@ -135,6 +144,8 @@ const terminalCount = computed(() =>
   ).length
 )
 const WIDTH_STORAGE_KEY = 'pointer.workspacePanel.width'
+/** Activity rail width incl. its right margin (floating capsule, collapsed or expanded). */
+const RAIL_WIDTH = 52
 const CHANGES_REFRESH_TTL_MS = 1_500
 /** 后台刷新失败时的退避上限：1.5s → 3s → 6s → 12s → 24s → 30s。 */
 const CHANGES_REFRESH_MAX_TTL_MS = 30_000
@@ -144,7 +155,13 @@ const ROOT_RENDER_INITIAL = 200
 const ROOT_RENDER_STEP = 200
 const ROOT_RENDER_SCROLL_THRESHOLD_PX = 240
 const activeView = ref<PrimaryView | string>('files')
+/** View tabs shown in the header tab strip; `files` is pinned first, others open on demand. */
+const viewTabs = ref<WorkspacePrimaryView[]>(['files'])
+const tabStrip = ref<HTMLElement | null>(null)
 const previewTabs = ref<PreviewTab[]>([])
+type ChangeSegment = 'turn' | 'unstaged' | 'staged'
+const changeSegment = ref<ChangeSegment>('turn')
+const gitBranch = ref('')
 const roots = ref<TreeNode[]>([])
 /** 根目录分批渲染：当前渲染的根节点数量（首屏 ROOT_RENDER_INITIAL，滚动增量）。 */
 const visibleRootCount = ref(ROOT_RENDER_INITIAL)
@@ -200,13 +217,41 @@ function isMediaFile(path: string): 'image' | 'pdf' | null {
 const hasWorkspace = computed(() => !!props.workspaceRoot.trim())
 const workspaceName = computed(() => props.workspaceRoot.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || props.workspaceRoot)
 const panelStyle = computed(() => ({
-  width: `${panelWidth.value}px`,
+  width: `${props.open ? panelWidth.value : RAIL_WIDTH}px`,
   ...(iframeFreezeWidthPx.value != null
     ? { [WORKSPACE_IFRAME_FREEZE_WIDTH_VAR]: `${iframeFreezeWidthPx.value}px` }
     : {}),
   ...(isFullscreen.value ? { paddingBottom: `${FULLSCREEN_BOTTOM_PAD_PX}px` } : {})
 }))
 const activePreviewTab = computed(() => previewTabs.value.find(item => item.id === activeView.value) ?? null)
+const railActiveView = computed<WorkspacePrimaryView>(() =>
+  workspaceRailActiveView(activeView.value, previewTabs.value)
+)
+/** Messages of the conversation this panel is bound to (turn changes only apply then). */
+const currentConversationMessages = computed(() => {
+  const current = chat.current
+  if (!current || !props.workspaceRoot.trim()) return null
+  if (props.conversationId && current.id !== props.conversationId) return null
+  return current.messages
+})
+const turnChanges = computed(() => {
+  const messages = currentConversationMessages.value
+  if (!messages) return null
+  return lastTurnFileChanges(messages)
+})
+const turnChangeFiles = computed<FileChangeSummary[]>(() => turnChanges.value?.files ?? [])
+/** Porcelain v2 status is `XY` — `MM` files have both staged and unstaged edits. */
+function changeHasStaged(change: GitChange): boolean {
+  const x = change.status[0] ?? '.'
+  return x !== '.' && x !== '?'
+}
+function changeHasUnstaged(change: GitChange): boolean {
+  if (change.status.startsWith('??') || change.status.startsWith('u')) return true
+  const y = change.status[1] ?? '.'
+  return y !== '.'
+}
+const unstagedChanges = computed(() => changes.value.filter(changeHasUnstaged))
+const stagedChanges = computed(() => changes.value.filter(changeHasStaged))
 
 /** Row kept highlighted while its context menu is open (hover alone disappears under the overlay). */
 const contextSelectedTreePath = computed(() =>
@@ -301,9 +346,9 @@ async function refreshDesktopAvailability(): Promise<boolean> {
     sandboxDesktop.value = null
     ok = false
   }
-  // 之前停在接管页但容器没了：退回终端，别留一个连不上的黑屏。
+  // 之前停在接管页但容器没了：退回文件，别留一个连不上的黑屏。
   if (!sandboxDesktop.value && activeView.value === 'desktop') {
-    activeView.value = 'terminal'
+    activeView.value = 'files'
   }
   return ok
 }
@@ -312,6 +357,7 @@ async function refreshDesktopAvailability(): Promise<boolean> {
 async function activateDesktopView() {
   if (!sandboxDesktop.value) await refreshDesktopAvailability()
   if (!sandboxDesktop.value) return
+  if (!props.open) workspacePanelStore.setOpen(true)
   activatePrimaryView('desktop')
 }
 
@@ -413,6 +459,7 @@ async function loadChanges(options?: { silent?: boolean }): Promise<boolean | nu
   const workspaceRoot = props.workspaceRoot
   if (!hasWorkspace.value) {
     changes.value = []
+    gitBranch.value = ''
     gitError.value = null
     return true
   }
@@ -426,6 +473,7 @@ async function loadChanges(options?: { silent?: boolean }): Promise<boolean | nu
     const result = await getWorkspaceGitStatus(workspaceRoot, props.conversationId)
     if (seq !== changesLoadSeq || props.workspaceRoot !== workspaceRoot) return null
     changes.value = result.changes
+    gitBranch.value = result.branch?.trim() ?? ''
     gitError.value = result.error ?? null
     refreshWarning.value = ''
     return true
@@ -437,6 +485,7 @@ async function loadChanges(options?: { silent?: boolean }): Promise<boolean | nu
       refreshWarning.value = t('workspace.gitRefreshFailed')
     } else {
       changes.value = []
+      gitBranch.value = ''
       error.value = message
     }
     return false
@@ -475,7 +524,29 @@ function refreshChangesBadge(options?: { force?: boolean }) {
 }
 
 /** Switch primary nav immediately; do not reload the file tree (keeps scroll + expanded folders). */
+function ensureViewTab(view: WorkspacePrimaryView) {
+  if (!viewTabs.value.includes(view)) viewTabs.value = [...viewTabs.value, view]
+}
+
+function removeViewTab(view: WorkspacePrimaryView) {
+  if (view === 'files') return
+  if (viewTabs.value.includes(view)) viewTabs.value = viewTabs.value.filter(item => item !== view)
+}
+
+/** Close a view tab (changes / terminal / desktop); the active one hands focus to its neighbour. */
+function closeViewTab(view: WorkspacePrimaryView) {
+  if (view === 'files') return
+  const index = viewTabs.value.indexOf(view)
+  if (index < 0) return
+  removeViewTab(view)
+  if (activeView.value === view) {
+    const neighbor = viewTabs.value[index - 1] ?? viewTabs.value[index] ?? 'files'
+    activatePrimaryView(neighbor)
+  }
+}
+
 function activatePrimaryView(nextView: PrimaryView) {
+  ensureViewTab(nextView)
   const switching = activeView.value !== nextView
   activeView.value = nextView
   if (nextView === 'files') {
@@ -487,9 +558,58 @@ function activatePrimaryView(nextView: PrimaryView) {
   }
   if (nextView === 'changes') {
     // Force-refresh only when entering Changes from another tab.
-    if (switching) void refreshChangesBadge({ force: true })
+    if (switching) {
+      changeSegment.value = turnChangeFiles.value.length
+        ? 'turn'
+        : unstagedChanges.value.length
+          ? 'unstaged'
+          : stagedChanges.value.length ? 'staged' : 'turn'
+      void refreshChangesBadge({ force: true })
+    }
     return
   }
+}
+
+/** Open a fixed view (from the rail / launcher / shortcut); expands the panel if collapsed. */
+function openPrimaryView(view: WorkspacePrimaryView) {
+  if (view === 'desktop' && !desktopAvailable.value) return
+  if (!props.open) workspacePanelStore.setOpen(true)
+  if (view === 'desktop') {
+    void activateDesktopView()
+    return
+  }
+  activatePrimaryView(view)
+}
+
+/** Icon + label of a header view tab (Cursor-style tab). */
+function viewTabMeta(view: WorkspacePrimaryView) {
+  switch (view) {
+    case 'changes':
+      return { icon: GitBranch, label: t('workspace.changesTab') }
+    case 'terminal':
+      return { icon: SquareTerminal, label: t('workspace.debugTerminal') }
+    case 'desktop':
+      return { icon: Monitor, label: t('workspace.desktopTab') }
+    default:
+      return { icon: FolderOpen, label: workspaceName.value || t('workspace.title') }
+  }
+}
+
+/** Rail click: active icon collapses the panel, any other icon expands to that view. */
+function onRailSelect(view: WorkspacePrimaryView) {
+  if (view === 'desktop' && !desktopAvailable.value) return
+  if (props.open && activeView.value === view) {
+    emit('close')
+    return
+  }
+  openPrimaryView(view)
+}
+
+function openTurnChange(file: FileChangeSummary) {
+  const current = turnChanges.value
+  const conversationId = props.conversationId ?? chat.current?.id ?? ''
+  if (!current || !conversationId) return
+  openTurnDiff(conversationId, current.turnId, file.path)
 }
 
 /** Window/tab regained focus — silent badge refresh (respects 1.5s TTL). */
@@ -997,6 +1117,10 @@ function handleDocumentKeydown(event: KeyboardEvent) {
     if (!deletingPath.value) pendingDelete.value = null
     return
   }
+  if (launcherOpen.value) {
+    closeLauncher()
+    return
+  }
   if (treeSearchOpen.value) {
     closeTreeSearch()
     return
@@ -1138,6 +1262,129 @@ function onTreeSearchKeydown(event: KeyboardEvent) {
   }
 }
 
+// ---- ＋ launcher (search files + jump to fixed views) ----
+const launcherOpen = ref(false)
+const launcherQuery = ref('')
+const launcherInput = ref<HTMLInputElement | null>(null)
+const launcherResults = ref<WorkspaceEntry[]>([])
+const launcherLoading = ref(false)
+let launcherSeq = 0
+let launcherDebounce: ReturnType<typeof setTimeout> | null = null
+
+function openLauncher() {
+  launcherOpen.value = true
+  launcherQuery.value = ''
+  launcherResults.value = []
+  void nextTick(() => {
+    launcherInput.value?.focus()
+    launcherInput.value?.select()
+  })
+}
+
+function closeLauncher() {
+  launcherOpen.value = false
+  launcherQuery.value = ''
+  launcherResults.value = []
+  launcherLoading.value = false
+  if (launcherDebounce != null) {
+    clearTimeout(launcherDebounce)
+    launcherDebounce = null
+  }
+}
+
+function toggleLauncher() {
+  if (launcherOpen.value) closeLauncher()
+  else openLauncher()
+}
+
+function openLauncherWithSearch() {
+  if (!props.open) workspacePanelStore.setOpen(true)
+  openLauncher()
+}
+
+async function runLauncherSearch(query: string) {
+  const q = query.trim()
+  const seq = ++launcherSeq
+  if (!q || !hasWorkspace.value) {
+    launcherResults.value = []
+    launcherLoading.value = false
+    return
+  }
+  launcherLoading.value = true
+  try {
+    const hits = await searchWorkspaceEntries(props.workspaceRoot, q, 30, props.conversationId)
+    if (seq !== launcherSeq) return
+    launcherResults.value = hits
+  } catch (err) {
+    if (seq !== launcherSeq) return
+    console.warn('[WorkspacePanel] launcher search failed', err)
+    launcherResults.value = []
+  } finally {
+    if (seq === launcherSeq) launcherLoading.value = false
+  }
+}
+
+function selectLauncherEntry(entry: WorkspaceEntry) {
+  closeLauncher()
+  if (entry.kind === 'file') {
+    selectFile(entry)
+    return
+  }
+  openPrimaryView('files')
+  void ensureTreePathVisible(entry.path)
+}
+
+function runLauncherAction(action: 'files' | 'changes' | 'terminal' | 'desktop' | 'turn-changes') {
+  closeLauncher()
+  if (action === 'turn-changes') {
+    changeSegment.value = 'turn'
+    openPrimaryView('changes')
+    return
+  }
+  openPrimaryView(action)
+}
+
+/** Global workspace shortcuts: ⌘⇧B toggle, ⌘P launcher, ⌘E changes, ⌘J terminal, ⌘W close doc tab. */
+function onGlobalWorkspaceShortcut(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.altKey) return
+  if (!event.metaKey && !event.ctrlKey) return
+  const key = event.key.toLocaleLowerCase()
+  if (key === 'b' && event.shiftKey) {
+    event.preventDefault()
+    event.stopPropagation()
+    workspacePanelStore.toggleOpen()
+    return
+  }
+  if (event.shiftKey) return
+  if (key === 'p') {
+    event.preventDefault()
+    event.stopPropagation()
+    openLauncherWithSearch()
+    return
+  }
+  if (key === 'e') {
+    event.preventDefault()
+    event.stopPropagation()
+    openPrimaryView(changes.value.length ? 'changes' : 'files')
+    return
+  }
+  if (key === 'j') {
+    event.preventDefault()
+    event.stopPropagation()
+    openPrimaryView('terminal')
+    return
+  }
+  if (key === 'w') {
+    if (!props.open) return
+    const active = activeView.value
+    if (!isWorkspacePrimaryView(active) && previewTabs.value.some(tab => tab.id === active)) {
+      event.preventDefault()
+      event.stopPropagation()
+      closePreviewTabs(active, 'close')
+    }
+  }
+}
+
 function isWorkspaceFilesFindTarget(event: KeyboardEvent): boolean {
   if (activeView.value !== 'files' || !hasWorkspace.value) return false
   const panel = panelRoot.value
@@ -1172,13 +1419,112 @@ const normalizedConversationId = computed(() => props.conversationId?.trim() ?? 
 let loadedWorkspaceRoot = ''
 let loadedConversationId = ''
 
+/** Lightweight doc-tab snapshot persisted per conversation (content reloads on restore). */
+function snapshotPreviewTabs(): PersistedWorkspaceDocTab[] {
+  return previewTabs.value.map((tab) => {
+    if (tab.kind === 'file') {
+      return { id: tab.id, kind: 'file', path: tab.path, title: tab.title }
+    }
+    if (tab.kind === 'diff') {
+      return { id: tab.id, kind: 'diff', path: tab.path, title: tab.title, change: { ...tab.change } }
+    }
+    return {
+      id: tab.id,
+      kind: 'turn-diff',
+      path: tab.path,
+      title: tab.title,
+      conversationId: tab.conversationId,
+      turnId: tab.turnId
+    }
+  })
+}
+
+function persistConversationTabs(conversationId: string) {
+  const id = conversationId.trim()
+  if (!id) return
+  workspacePanelStore.saveConversationTabs(id, {
+    activeView: activeView.value,
+    viewTabs: [...viewTabs.value],
+    docTabs: snapshotPreviewTabs()
+  })
+}
+
+function restoreConversationTabs(conversationId: string) {
+  const state = workspacePanelStore.readConversationTabs(conversationId)
+  if (!state) {
+    previewTabs.value = []
+    viewTabs.value = ['files']
+    activeView.value = 'files'
+    return
+  }
+  const restored: PreviewTab[] = []
+  for (const saved of state.docTabs) {
+    if (saved.kind === 'file') {
+      restored.push({
+        id: saved.id,
+        kind: 'file',
+        path: saved.path,
+        title: saved.title,
+        loading: false,
+        error: '',
+        preview: null
+      })
+    } else if (saved.kind === 'diff' && saved.change) {
+      restored.push({
+        id: saved.id,
+        kind: 'diff',
+        path: saved.path,
+        title: saved.title,
+        loading: false,
+        error: '',
+        change: {
+          path: saved.change.path,
+          status: saved.change.status,
+          staged: saved.change.staged,
+          ...(saved.change.originalPath ? { originalPath: saved.change.originalPath } : {})
+        },
+        mode: '',
+        diffLines: [],
+        diffStats: { adds: 0, dels: 0 }
+      })
+    } else if (saved.kind === 'turn-diff' && saved.turnId && saved.conversationId) {
+      restored.push({
+        id: saved.id,
+        kind: 'turn-diff',
+        path: saved.path,
+        title: saved.title,
+        loading: false,
+        error: '',
+        conversationId: saved.conversationId,
+        turnId: saved.turnId,
+        diffLines: [],
+        diffStats: { adds: 0, dels: 0 },
+        baselineMissing: false,
+        created: false
+      })
+    }
+  }
+  previewTabs.value = restored
+  viewTabs.value = state.viewTabs?.length ? [...state.viewTabs] : ['files']
+  const wanted = state.activeView
+  const validTab = restored.some(tab => tab.id === wanted)
+  const validPrimary = isWorkspacePrimaryView(wanted) && (wanted !== 'desktop' || desktopAvailable.value)
+  activeView.value = validTab || validPrimary ? wanted : 'files'
+  if (isWorkspacePrimaryView(activeView.value)) ensureViewTab(activeView.value)
+  for (const tab of previewTabs.value) reloadPreviewTab(tab)
+}
+
 function resetWorkspaceSurface(nextRoot: string, nextConversationId: string) {
   const previousRoot = loadedWorkspaceRoot
+  const previousConversationId = loadedConversationId
+  if (previousConversationId) persistConversationTabs(previousConversationId)
   loadedWorkspaceRoot = nextRoot
   loadedConversationId = nextConversationId
   previewTabs.value = []
+  viewTabs.value = ['files']
   roots.value = []
   changes.value = []
+  gitBranch.value = ''
   workspaceTransitioning.value = Boolean(nextRoot)
   gitError.value = null
   error.value = ''
@@ -1186,30 +1532,28 @@ function resetWorkspaceSurface(nextRoot: string, nextConversationId: string) {
   activeView.value = 'files'
   closeTreeSearch()
   closeContextMenu()
+  closeLauncher()
   // 换工作区 = 换后端状态：退避清零，新工作区仍按正常节奏刷新。
   changesRefreshTtlMs = CHANGES_REFRESH_TTL_MS
   desktopPollMissingMs = DESKTOP_POLL_MISSING_MS
   // Invalidate in-flight loads from the previous workspace.
   rootLoadSeq++
   changesLoadSeq++
+  if (nextConversationId) restoreConversationTabs(nextConversationId)
   void loadRoot({ silent: true })
   void refreshChangesBadge({ force: true })
 }
 
 function onConversationChanged(nextConversationId: string) {
   const previousId = loadedConversationId
+  if (previousId) persistConversationTabs(previousId)
   loadedConversationId = nextConversationId
-  // Turn-diff tabs are conversation-scoped; keep file/git tabs for the same workspace.
-  previewTabs.value = filterPreviewTabsForConversation(previewTabs.value, nextConversationId)
-  if (
-    activeView.value !== 'terminal'
-    && activeView.value !== 'files'
-    && activeView.value !== 'changes'
-    && !previewTabs.value.some(tab => tab.id === activeView.value)
-  ) {
-    activeView.value = 'terminal'
-  }
+  previewTabs.value = []
+  viewTabs.value = ['files']
+  activeView.value = 'files'
   closeContextMenu()
+  closeLauncher()
+  restoreConversationTabs(nextConversationId)
   // Hydration can open the panel with workspaceRoot before conversationId.
   // Headless/docker rejects workspace APIs without conversationId — reload once id arrives.
   if (hasWorkspace.value && nextConversationId && !previousId) {
@@ -1270,6 +1614,54 @@ watch(activeView, view => {
   if (view !== 'files' && treeSearchOpen.value) closeTreeSearch()
 })
 
+// Persist the active view + doc tabs per conversation whenever the tab set changes.
+watch(
+  [() => previewTabs.value.map(tab => tab.id).join('|'), activeView],
+  () => {
+    if (!loadedConversationId) return
+    persistConversationTabs(loadedConversationId)
+  }
+)
+
+// Keep the active tab visible when the strip overflows horizontally.
+watch(activeView, async () => {
+  await nextTick()
+  const active = tabStrip.value?.querySelector('.workspace-tab.is-active')
+  active?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+})
+
+watch(launcherQuery, query => {
+  if (!launcherOpen.value) return
+  if (launcherDebounce != null) clearTimeout(launcherDebounce)
+  launcherDebounce = setTimeout(() => {
+    launcherDebounce = null
+    void runLauncherSearch(query)
+  }, 200)
+})
+
+// A rail icon disappears when its condition is gone → leave that view for Files.
+watch(
+  () => changes.value.length,
+  (next, previous) => {
+    if (previous > 0 && next === 0) {
+      if (activeView.value === 'changes') activeView.value = 'files'
+      removeViewTab('changes')
+    }
+  }
+)
+watch(terminalCount, (next, previous) => {
+  if (previous > 0 && next === 0) {
+    if (activeView.value === 'terminal') activeView.value = 'files'
+    removeViewTab('terminal')
+  }
+})
+watch(desktopAvailable, (available, wasAvailable) => {
+  if (wasAvailable && !available) {
+    if (activeView.value === 'desktop') activeView.value = 'files'
+    removeViewTab('desktop')
+  }
+})
+
 async function refreshFullscreenState() {
   if (!isTauriRuntime()) return
   try {
@@ -1297,6 +1689,7 @@ onMounted(() => {
   window.addEventListener('scroll', closeContextMenu, true)
   document.addEventListener('keydown', handleDocumentKeydown)
   window.addEventListener('keydown', onGlobalTreeFindShortcut, true)
+  window.addEventListener('keydown', onGlobalWorkspaceShortcut, true)
   window.addEventListener('focus', onWorkspaceFocusRefresh)
   document.addEventListener('visibilitychange', onDocumentVisibilityRefresh)
   const pending = workspacePanelStore.consumePendingTurnDiff()
@@ -1304,6 +1697,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (loadedConversationId) persistConversationTabs(loadedConversationId)
   stopDesktopPoll()
   finishResize()
   unlistenFullscreenResize?.()
@@ -1311,104 +1705,149 @@ onBeforeUnmount(() => {
   window.removeEventListener('scroll', closeContextMenu, true)
   document.removeEventListener('keydown', handleDocumentKeydown)
   window.removeEventListener('keydown', onGlobalTreeFindShortcut, true)
+  window.removeEventListener('keydown', onGlobalWorkspaceShortcut, true)
   window.removeEventListener('focus', onWorkspaceFocusRefresh)
   document.removeEventListener('visibilitychange', onDocumentVisibilityRefresh)
   if (treeSearchDebounce != null) clearTimeout(treeSearchDebounce)
+  if (launcherDebounce != null) clearTimeout(launcherDebounce)
 })
 </script>
 
 <template>
   <aside
     ref="panelRoot"
-    class="workspace-panel hidden lg:flex shrink-0 flex-col min-h-0 overflow-hidden border-l border-border shell-chat relative"
+    class="workspace-panel hidden lg:flex shrink-0 min-h-0 overflow-hidden border-l border-border shell-chat relative"
     data-workspace-panel
-    :class="resizing && 'is-resizing'"
+    :class="[resizing && 'is-resizing', !open && 'is-collapsed']"
     :style="panelStyle"
-    @pointerenter="pointerOverPanel = true"
-    @pointerleave="pointerOverPanel = false"
   >
-    <div class="workspace-resize-handle" :title="t('workspace.resizeWidth')" @mousedown="beginResize" />
+    <div
+      v-if="open"
+      class="workspace-panel-body flex flex-1 min-w-0 min-h-0 flex-col"
+      @pointerenter="pointerOverPanel = true"
+      @pointerleave="pointerOverPanel = false"
+    >
+      <div class="workspace-resize-handle" :title="t('workspace.resizeWidth')" @mousedown="beginResize" />
 
-    <header class="h-10 shrink-0 flex items-center gap-2 px-3 border-b border-border">
-      <FolderOpen class="w-4 h-4 text-muted" />
-      <span class="text-xs font-semibold truncate flex-1" :title="workspaceRoot">{{ workspaceName || t('workspace.title') }}</span>
-      <button
-        v-if="desktopAvailable"
-        class="chrome-icon-btn"
-        :title="t('workspace.desktopTab')"
-        type="button"
-        @click="activateDesktopView"
-      >
-        <Monitor class="w-4 h-4" />
-      </button>
-      <button class="chrome-icon-btn" :title="t('workspace.closeWorkspace')" type="button" @click="$emit('close')"><X class="w-4 h-4" /></button>
-    </header>
-
-    <div class="workspace-tabs-bar">
-      <button
-        type="button"
-        class="workspace-tab workspace-tab-icon shrink-0"
-        :class="activeView === 'files' && 'is-active'"
-        :title="t('workspace.filesTab')"
-        :aria-label="t('workspace.filesTab')"
-        @click="activatePrimaryView('files')"
-      >
-        <FolderOpen class="w-3.5 h-3.5" />
-      </button>
-      <button
-        type="button"
-        class="workspace-tab workspace-tab-icon shrink-0"
-        :class="activeView === 'changes' && 'is-active'"
-        :title="t('workspace.changesTab')"
-        :aria-label="t('workspace.changesTab')"
-        @click="activatePrimaryView('changes')"
-      >
-        <GitBranch class="w-3.5 h-3.5" />
-        <span v-if="changes.length" class="workspace-tab-badge">{{ changes.length }}</span>
-      </button>
-      <button
-        type="button"
-        class="workspace-tab workspace-tab-icon shrink-0"
-        :class="activeView === 'terminal' && 'is-active'"
-        :title="t('workspace.debugTerminal')"
-        :aria-label="t('workspace.debugTerminal')"
-        @click="activatePrimaryView('terminal')"
-      >
-        <SquareTerminal class="w-3.5 h-3.5" />
-        <span v-if="terminalCount" class="workspace-tab-badge">{{ terminalCount }}</span>
-      </button>
-      <button
-        v-if="desktopAvailable"
-        type="button"
-        class="workspace-tab workspace-tab-icon shrink-0"
-        :class="activeView === 'desktop' && 'is-active'"
-        :title="t('workspace.desktopTab')"
-        :aria-label="t('workspace.desktopTab')"
-        @click="activateDesktopView"
-      >
-        <Monitor class="w-3.5 h-3.5" />
-      </button>
-      <div class="workspace-preview-tabs">
+      <header class="workspace-header relative">
+        <div ref="tabStrip" class="workspace-tab-strip">
+          <button
+            v-for="view in viewTabs"
+            :key="view"
+            type="button"
+            class="workspace-tab workspace-view-tab"
+            :class="activeView === view && 'is-active'"
+            :title="view === 'files' ? workspaceRoot : viewTabMeta(view).label"
+            :aria-pressed="activeView === view"
+            @click="openPrimaryView(view)"
+          >
+            <component :is="viewTabMeta(view).icon" class="w-3.5 h-3.5 shrink-0" />
+            <span class="truncate max-w-24">{{ viewTabMeta(view).label }}</span>
+            <span v-if="view === 'changes' && changes.length" class="workspace-view-tab-badge">{{ changes.length }}</span>
+            <X v-if="view !== 'files'" class="tab-close w-3 h-3 shrink-0" @click.stop="closeViewTab(view)" />
+          </button>
+          <button
+            v-for="previewTab in previewTabs"
+            :key="previewTab.id"
+            type="button"
+            class="workspace-tab workspace-preview-tab"
+            :class="[
+              activeView === previewTab.id && 'is-active',
+              contextSelectedTabId === previewTab.id && 'is-context-selected'
+            ]"
+            :title="previewTab.path"
+            @click="activatePreviewTab(previewTab.id)"
+            @contextmenu.prevent="openTabContextMenu($event, previewTab.id)"
+          >
+            <component
+              :is="previewTab.kind === 'file' ? FileCode2 : FileDiff"
+              class="w-3.5 h-3.5 shrink-0"
+              :class="previewTab.kind === 'file' ? workspaceFileIconClass(previewTab.path) : 'text-warning'"
+            />
+            <span class="truncate max-w-24">{{ previewTab.title }}</span>
+            <X class="tab-close w-3 h-3 shrink-0" @click.stop="closePreviewTabs(previewTab.id)" />
+          </button>
+        </div>
         <button
-          v-for="previewTab in previewTabs"
-          :key="previewTab.id"
           type="button"
-          class="workspace-tab workspace-preview-tab"
-          :class="[
-            activeView === previewTab.id && 'is-active',
-            contextSelectedTabId === previewTab.id && 'is-context-selected'
-          ]"
-          :title="previewTab.path"
-          @click="activatePreviewTab(previewTab.id)"
-          @contextmenu.prevent="openTabContextMenu($event, previewTab.id)"
+          class="workspace-tab-add shrink-0"
+          :class="launcherOpen && 'is-active'"
+          :title="t('workspace.newTab')"
+          :aria-label="t('workspace.newTab')"
+          :aria-expanded="launcherOpen"
+          @click="toggleLauncher"
         >
-          <component :is="previewTab.kind === 'file' ? FileCode2 : FileDiff" class="w-3 h-3 shrink-0" />
-          <span class="truncate max-w-24">{{ previewTab.title }}</span>
-          <X class="w-3 h-3 shrink-0" @click.stop="closePreviewTabs(previewTab.id)" />
+          <Plus class="w-3.5 h-3.5" />
         </button>
-      </div>
-      <button type="button" class="ml-auto px-3 text-muted hover:text-foreground shrink-0" :title="t('workspace.refresh')" @click="refreshActiveTab"><RefreshCw class="w-3.5 h-3.5" /></button>
-    </div>
+        <button
+          v-if="changes.length && !viewTabs.includes('changes')"
+          type="button"
+          class="workspace-header-chip hover:text-foreground"
+          :title="t('workspace.changesTab')"
+          @click="openPrimaryView('changes')"
+        >{{ t('workspace.changeCount', { count: changes.length }) }}</button>
+        <span v-if="gitBranch" class="workspace-header-chip" :title="t('workspace.branchLabel', { branch: gitBranch })">
+          <GitBranch class="w-3 h-3" />{{ gitBranch }}
+        </span>
+        <button class="workspace-icon-btn" :title="t('workspace.refresh')" type="button" @click="refreshActiveTab"><RefreshCw class="w-3.5 h-3.5" /></button>
+        <button class="workspace-icon-btn" :title="t('workspace.collapseWorkspace')" :aria-label="t('workspace.collapseWorkspace')" type="button" @click="$emit('close')"><ChevronsLeft class="w-4 h-4" /></button>
+        <div v-if="launcherOpen" class="fixed inset-0 z-[30]" @mousedown="closeLauncher" />
+        <div v-if="launcherOpen" class="workspace-launcher" role="dialog" :aria-label="t('workspace.newTab')">
+          <div class="workspace-launcher-search">
+            <Search class="w-3.5 h-3.5 shrink-0 text-muted" />
+            <input
+              ref="launcherInput"
+              v-model="launcherQuery"
+              type="text"
+              class="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted"
+              :placeholder="t('workspace.launcherSearchPlaceholder')"
+              :aria-label="t('workspace.launcherSearchPlaceholder')"
+            />
+          </div>
+          <template v-if="launcherQuery.trim()">
+            <div v-if="launcherLoading" class="workspace-launcher-empty"><Loader2 class="h-3 w-3 animate-spin" /></div>
+            <div v-else-if="!launcherResults.length" class="workspace-launcher-empty">{{ t('workspace.launcherNoResults') }}</div>
+            <button
+              v-for="entry in launcherResults"
+              :key="entry.path"
+              type="button"
+              class="workspace-launcher-item"
+              @click="selectLauncherEntry(entry)"
+            >
+              <component :is="entry.kind === 'file' ? FileCode2 : FolderOpen" class="w-3.5 h-3.5 shrink-0 text-muted" />
+              <span class="truncate flex-1 text-left">{{ entry.path }}</span>
+            </button>
+          </template>
+          <template v-else>
+            <button type="button" class="workspace-launcher-item" @click="runLauncherAction('files')">
+              <FolderOpen class="w-3.5 h-3.5 shrink-0 text-muted" />
+              <span class="flex-1 text-left">{{ t('workspace.launcherFiles') }}</span>
+              <kbd class="workspace-kbd">⌘P</kbd>
+            </button>
+            <button type="button" class="workspace-launcher-item" @click="runLauncherAction('changes')">
+              <GitBranch class="w-3.5 h-3.5 shrink-0 text-muted" />
+              <span class="flex-1 text-left">{{ t('workspace.launcherChanges') }}</span>
+              <kbd class="workspace-kbd">⌘E</kbd>
+            </button>
+            <button type="button" class="workspace-launcher-item" @click="runLauncherAction('terminal')">
+              <SquareTerminal class="w-3.5 h-3.5 shrink-0 text-muted" />
+              <span class="flex-1 text-left">{{ t('workspace.launcherTerminal') }}</span>
+              <kbd class="workspace-kbd">⌘J</kbd>
+            </button>
+            <button v-if="desktopAvailable" type="button" class="workspace-launcher-item" @click="runLauncherAction('desktop')">
+              <Monitor class="w-3.5 h-3.5 shrink-0 text-muted" />
+              <span class="flex-1 text-left">{{ t('workspace.launcherDesktop') }}</span>
+            </button>
+            <template v-if="turnChangeFiles.length">
+              <div class="workspace-context-separator" />
+              <button type="button" class="workspace-launcher-item" @click="runLauncherAction('turn-changes')">
+                <FileDiff class="w-3.5 h-3.5 shrink-0 text-muted" />
+                <span class="flex-1 text-left">{{ t('workspace.launcherTurnChanges', { count: turnChangeFiles.length }) }}</span>
+              </button>
+            </template>
+          </template>
+        </div>
+      </header>
 
     <div v-if="!hasWorkspace" class="flex-1 grid place-items-center p-6 text-center text-xs text-muted">
       {{ t('workspace.emptyHint') }}
@@ -1528,18 +1967,83 @@ onBeforeUnmount(() => {
             @click="emit('install-git')"
           >{{ t('workspace.installGit') }}</button>
         </div>
-        <div v-else-if="!changes.length" class="workspace-empty"><GitBranch class="w-4 h-4" /> {{ t('workspace.noGitChanges') }}</div>
-        <button
-          v-for="change in changes"
-          :key="`${change.staged}-${change.path}`"
-          type="button"
-          class="change-row"
-          :class="contextSelectedChangeKey === changeRowKey(change) && 'is-selected'"
-          @click="selectChange(change)"
-          @contextmenu.prevent="openChangeContextMenu($event, change)"
-        >
-          <span class="status-badge">{{ statusLabel(change) }}</span><span class="truncate select-none" :title="change.path">{{ change.path }}</span>
-        </button>
+        <template v-else>
+          <div class="workspace-segments" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              class="workspace-segment"
+              :class="changeSegment === 'turn' && 'is-active'"
+              :aria-selected="changeSegment === 'turn'"
+              @click="changeSegment = 'turn'"
+            >{{ t('workspace.changesSegmentTurn') }}<span class="workspace-segment-count">{{ turnChangeFiles.length }}</span></button>
+            <button
+              type="button"
+              role="tab"
+              class="workspace-segment"
+              :class="changeSegment === 'unstaged' && 'is-active'"
+              :aria-selected="changeSegment === 'unstaged'"
+              @click="changeSegment = 'unstaged'"
+            >{{ t('workspace.changesSegmentUnstaged') }}<span class="workspace-segment-count">{{ unstagedChanges.length }}</span></button>
+            <button
+              type="button"
+              role="tab"
+              class="workspace-segment"
+              :class="changeSegment === 'staged' && 'is-active'"
+              :aria-selected="changeSegment === 'staged'"
+              @click="changeSegment = 'staged'"
+            >{{ t('workspace.changesSegmentStaged') }}<span class="workspace-segment-count">{{ stagedChanges.length }}</span></button>
+          </div>
+
+          <template v-if="changeSegment === 'turn'">
+            <div v-if="!turnChangeFiles.length" class="workspace-empty">{{ t('workspace.changesSegmentEmptyTurn') }}</div>
+            <button
+              v-for="file in turnChangeFiles"
+              :key="file.path"
+              type="button"
+              class="change-row"
+              :title="file.path"
+              @click="openTurnChange(file)"
+            >
+              <span class="status-badge">{{ file.kind === 'write' ? 'A' : 'M' }}</span>
+              <span class="truncate flex-1 select-none">{{ file.relPath || file.path }}</span>
+              <span v-if="file.adds || file.dels" class="change-stats">
+                <span class="text-success">+{{ file.adds }}</span>
+                <span class="text-danger">−{{ file.dels }}</span>
+              </span>
+            </button>
+          </template>
+
+          <template v-else-if="changeSegment === 'unstaged'">
+            <div v-if="!unstagedChanges.length" class="workspace-empty">{{ t('workspace.changesSegmentEmptyUnstaged') }}</div>
+            <button
+              v-for="change in unstagedChanges"
+              :key="`unstaged-${change.path}`"
+              type="button"
+              class="change-row"
+              :class="contextSelectedChangeKey === changeRowKey(change) && 'is-selected'"
+              @click="selectChange(change)"
+              @contextmenu.prevent="openChangeContextMenu($event, change)"
+            >
+              <span class="status-badge">{{ statusLabel(change) }}</span><span class="truncate flex-1 select-none" :title="change.path">{{ change.path }}</span>
+            </button>
+          </template>
+
+          <template v-else>
+            <div v-if="!stagedChanges.length" class="workspace-empty">{{ t('workspace.changesSegmentEmptyStaged') }}</div>
+            <button
+              v-for="change in stagedChanges"
+              :key="`staged-${change.path}`"
+              type="button"
+              class="change-row"
+              :class="contextSelectedChangeKey === changeRowKey(change) && 'is-selected'"
+              @click="selectChange(change)"
+              @contextmenu.prevent="openChangeContextMenu($event, change)"
+            >
+              <span class="status-badge">{{ statusLabel(change) }}</span><span class="truncate flex-1 select-none" :title="change.path">{{ change.path }}</span>
+            </button>
+          </template>
+        </template>
       </div>
 
       <!-- Preview tabs stay mounted (v-show) so switching between open previews
@@ -1570,10 +2074,6 @@ onBeforeUnmount(() => {
           <div v-else-if="previewTab.error && !previewTab.diffLines.length" class="text-xs text-danger break-words p-2">{{ previewTab.error }}</div>
           <template v-else>
             <p v-if="previewTab.error" class="text-[11px] text-muted px-1 pb-1">{{ previewTab.error }}</p>
-            <p
-              v-else-if="previewTab.created"
-              class="text-[11px] text-muted px-1 pb-1"
-            >{{ t('workspace.turnFileCreated') }}</p>
             <DiffView
               v-if="previewTab.diffLines.length"
               fill-height
@@ -1596,10 +2096,20 @@ onBeforeUnmount(() => {
         </template>
       </div>
       <div
-        v-if="!previewTabs.length && activeView !== 'terminal' && activeView !== 'files' && activeView !== 'changes'"
+        v-if="!previewTabs.length && activeView !== 'terminal' && activeView !== 'files' && activeView !== 'changes' && activeView !== 'desktop'"
         class="workspace-empty"
       >{{ t('workspace.previewTabClosed') }}</div>
     </template>
+    </div>
+
+    <WorkspaceRail
+      v-if="!open"
+      :active-view="railActiveView"
+      :changes-count="changes.length"
+      :terminal-count="terminalCount"
+      :desktop-available="desktopAvailable"
+      @select="onRailSelect"
+    />
 
     <Teleport to="body">
       <div v-if="contextMenu" class="fixed inset-0 z-[300]" @mousedown="closeContextMenu" @contextmenu.prevent="closeContextMenu">
@@ -1702,26 +2212,44 @@ onBeforeUnmount(() => {
   max-width: none;
   flex-shrink: 0;
 }
-.workspace-scroll-area { scrollbar-gutter: stable; }
-.workspace-tabs-bar { @apply flex shrink-0 min-w-0 border-b border-border; }
-.workspace-preview-tabs { @apply flex min-w-0 flex-1 overflow-x-auto; scrollbar-width: thin; }
-.workspace-preview-tab { @apply min-w-0 shrink-0 flex items-center gap-1; }
+.workspace-panel.is-collapsed { @apply border-l-transparent; }
+.workspace-scroll-area { scrollbar-width: thin; }
+.workspace-header { @apply flex h-11 shrink-0 min-w-0 items-center gap-1.5 border-b border-border px-2; }
+.workspace-view-tab { @apply gap-1.5 px-2 text-[12.5px] font-semibold text-muted; }
+.workspace-view-tab.is-active { @apply bg-hover text-foreground; }
+.workspace-view-tab-badge { @apply min-w-4 shrink-0 rounded-full bg-background px-1 text-center text-[10px] font-medium leading-4 tabular-nums text-muted; }
+.workspace-view-tab .tab-close { @apply opacity-0 transition-opacity; }
+.workspace-view-tab:hover .tab-close, .workspace-view-tab.is-active .tab-close { @apply opacity-100; }
+.workspace-tab-strip { @apply flex min-w-0 flex-1 items-center gap-1 overflow-x-auto; scrollbar-width: none; }
+.workspace-tab-strip > .workspace-tab { @apply shrink-0; }
+.workspace-tab-add { @apply inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-foreground; }
+.workspace-tab-add.is-active { @apply bg-hover text-foreground; }
+.workspace-icon-btn { @apply inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-foreground; }
+.workspace-header-chip { @apply inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-hover px-1.5 text-[10.5px] leading-none text-muted transition-colors; }
+.workspace-launcher { @apply absolute left-2 right-2 top-full z-[31] mt-1 max-h-80 overflow-auto rounded-lg border border-border bg-card p-1 shadow-xl; }
+.workspace-launcher-search { @apply mb-1 flex items-center gap-1.5 rounded-md border border-border px-2 py-1.5; }
+.workspace-launcher-item { @apply flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-foreground hover:bg-hover; }
+.workspace-launcher-empty { @apply flex items-center justify-center gap-2 px-2 py-3 text-[11px] text-muted; }
+.workspace-kbd { @apply shrink-0 rounded border border-border px-1 font-mono text-[10px] text-muted; }
+.workspace-segments { @apply mb-1 flex items-center gap-1; }
+.workspace-segment { @apply inline-flex h-6 items-center gap-1 rounded-lg px-2 text-[11.5px] text-muted transition-colors hover:text-foreground; }
+.workspace-segment.is-active { @apply bg-hover text-foreground; }
+.workspace-segment-count { @apply tabular-nums text-[10px] text-muted; }
+.change-stats { @apply inline-flex shrink-0 items-center gap-1.5 font-mono text-[10px] tabular-nums; }
 .workspace-resize-handle { @apply absolute inset-y-0 -left-1 w-2 cursor-col-resize z-20; }
 .workspace-resize-handle:hover::after, .workspace-panel.is-resizing .workspace-resize-handle::after { content: ''; @apply absolute inset-y-0 left-1 w-px bg-accent; }
-.workspace-tab { @apply px-3 py-2 text-xs text-muted border-b-2 border-transparent; }
-.workspace-tab.is-active { @apply text-foreground border-accent; }
-.workspace-tab.is-context-selected { @apply bg-accent/10 text-foreground; }
-.workspace-tab-icon {
-  @apply relative inline-flex items-center justify-center px-2.5;
-}
-.workspace-tab-badge {
-  @apply absolute -right-0.5 -top-0.5 min-w-3.5 rounded-full bg-accent px-1 text-[9px] leading-3 text-accent-foreground;
-}
+.workspace-tab { @apply inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-xs text-muted transition-colors; }
+.workspace-tab:hover { @apply bg-hover text-foreground; }
+.workspace-tab.is-active { @apply bg-hover text-foreground; }
+.workspace-tab.is-context-selected { @apply text-foreground ring-1 ring-accent/40; }
+.workspace-preview-tab .tab-close { @apply opacity-0 transition-opacity; }
+.workspace-preview-tab:hover .tab-close, .workspace-preview-tab.is-active .tab-close { @apply opacity-100; }
 .workspace-empty { @apply p-4 text-xs text-muted flex items-center justify-center gap-2; }
 .workspace-refresh-warning { @apply shrink-0 border-b border-warning/30 bg-warning/10 px-3 py-1.5 text-[11px] text-warning; }
 .workspace-action-btn { @apply rounded border border-border px-2.5 py-1.5 text-xs text-foreground hover:bg-hover disabled:opacity-50; }
-.change-row { @apply w-full flex items-center gap-1.5 px-3 py-1.5 text-left text-xs hover:bg-hover; }
-.change-row.is-selected { @apply bg-accent/10 text-foreground; }
+.change-row { @apply w-full flex items-center gap-1.5 px-2 h-7 rounded-lg text-left text-xs transition-colors; }
+.change-row:hover { @apply bg-hover; }
+.change-row.is-selected { @apply bg-hover text-foreground; }
 .status-badge { @apply min-w-7 text-center font-mono text-[10px] text-accent; }
 .workspace-context-menu { @apply fixed z-[301] w-52 rounded-md border border-border bg-card p-1 shadow-xl select-none; }
 .workspace-context-separator { @apply my-1 border-t border-border; }

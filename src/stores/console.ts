@@ -90,7 +90,15 @@ export const useConsoleStore = defineStore('workspaceConsole', () => {
   async function create(workspaceRoot: string, conversationId: string, cols: number, rows: number, cwd?: string) {
     await ensureStream()
     const info = await createConsoleSession({ workspaceRoot, conversationId, cwd, cols, rows })
-    const tab: WorkspaceConsoleTab = { ...info, output: '', exited: false, error: '' }
+    // 后端会把 `~/...` 展开成绝对路径回传；tab 归属统一用调用方传入的原始根路径，
+    // 否则面板按 `tab.workspaceRoot === props.workspaceRoot` 过滤永远匹配不上（多终端/分屏全失效）。
+    const tab: WorkspaceConsoleTab = {
+      ...info,
+      workspaceRoot,
+      output: '',
+      exited: false,
+      error: ''
+    }
     tabs.value.push(tab)
     activeSessionId.value = tab.id
     return tab

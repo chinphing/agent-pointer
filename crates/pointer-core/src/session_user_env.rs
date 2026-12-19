@@ -22,7 +22,8 @@ scoped_env_slot! {
 /// 不要 `unwrap_or_default()` 静默落到匿名桶。
 pub fn current_identity() -> Option<String> {
     crate::tools::context::current_tool_context()
-        .map(|ctx| ctx.session_user_id().to_string())
+        .map(|ctx| ctx.session_user_id().trim().to_string())
+        .filter(|uid| !uid.is_empty())
         .or_else(current_session_user_id)
         .map(|uid| uid.trim().to_string())
         .filter(|uid| !uid.is_empty())
@@ -63,5 +64,24 @@ mod tests {
         assert_eq!(current_session_user_id().as_deref(), Some("bob"));
         drop(guard);
         assert!(current_session_user_id().is_none());
+    }
+
+    /// ToolContext 里的用户为空串时，不能把后面的回合快照短路掉。
+    #[tokio::test]
+    async fn empty_tool_context_user_falls_back_to_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = session(dir.path(), "alice");
+        let snapshot = SessionSnapshot::new("conv-1", "alice", session.clone(), dir.path());
+        session_snapshot::run_scoped(snapshot, async {
+            let ctx = crate::tools::context::ToolContext::new(
+                "conv-1",
+                "",
+                session,
+                dir.path(),
+            );
+            let _guard = crate::tools::context::ToolContextGuard::enter(ctx);
+            assert_eq!(current_identity().as_deref(), Some("alice"));
+        })
+        .await;
     }
 }

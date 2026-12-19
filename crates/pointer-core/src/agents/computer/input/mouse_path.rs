@@ -2,16 +2,26 @@
 
 use rand::Rng;
 
-const CURVATURE_BASE_RATIO: f64 = 0.12;
-const MIN_BEND_PX: f64 = 5.0;
+/// 统一波动率：弯曲控制点偏移 = 距离 × ratio；同时按比例缩放 jitter。
+pub const DEFAULT_FLUCTUATION_RATIO: f64 = 0.02;
+/// 标定基准：12% 波动率对应原来的 ±2px jitter。
+pub const BASELINE_FLUCTUATION_RATIO: f64 = 0.12;
+const MIN_BEND_PX: f64 = 1.0;
 const MAX_BEND_PX: f64 = 60.0;
 pub const DEFAULT_CONTROL_JITTER_PX: f64 = 2.0;
+
+/// 波动率 → jitter 幅度（px）：以 12% ↔ 2px 为基准等比缩放，最低 1px。
+pub fn jitter_px_for_ratio(ratio: f64) -> f64 {
+    (DEFAULT_CONTROL_JITTER_PX * (ratio.max(0.0) / BASELINE_FLUCTUATION_RATIO)).max(1.0)
+}
 
 /// Geometry tunables for one segment (Python `mouse_path` / `mouse_path_spline` args).
 #[derive(Debug, Clone, Copy)]
 pub struct BezierPathConfig {
     pub num_points: usize,
     pub curvature: f64,
+    /// 波动率：弯曲控制点偏移 = 距离 × fluctuation_ratio。
+    pub fluctuation_ratio: f64,
     /// `None` = random ±1 per segment; `Some(1)` / `Some(-1)` fixes bend side.
     pub bend_sign: Option<i32>,
     pub bend_pixels: Option<f64>,
@@ -23,9 +33,10 @@ impl Default for BezierPathConfig {
         Self {
             num_points: 10,
             curvature: 1.0,
+            fluctuation_ratio: DEFAULT_FLUCTUATION_RATIO,
             bend_sign: None,
             bend_pixels: None,
-            control_jitter_px: Some(DEFAULT_CONTROL_JITTER_PX),
+            control_jitter_px: None,
         }
     }
 }
@@ -69,7 +80,7 @@ fn segment_control_points(
     } else if config.curvature <= 0.0 {
         0.0
     } else {
-        let base = (CURVATURE_BASE_RATIO * l).clamp(MIN_BEND_PX, MAX_BEND_PX);
+        let base = (config.fluctuation_ratio * l).clamp(MIN_BEND_PX, MAX_BEND_PX);
         let mag = config.curvature * base;
         let sign_f = match config.bend_sign {
             Some(s) if s > 0 => 1.0,
@@ -92,7 +103,7 @@ fn segment_control_points(
 
     let j = config
         .control_jitter_px
-        .unwrap_or(DEFAULT_CONTROL_JITTER_PX);
+        .unwrap_or_else(|| jitter_px_for_ratio(config.fluctuation_ratio));
     if j > 0.0 {
         let a1 = j * (2.0 * rng.gen::<f64>() - 1.0);
         let b1 = j * (2.0 * rng.gen::<f64>() - 1.0);
@@ -171,10 +182,54 @@ mod tests {
             curvature: 1.0,
             num_points: 10,
             bend_pixels: Some(30.0),
+            ..Default::default()
         };
         let path = bezier_path((0.0, 0.0), (200.0, 0.0), cfg, &mut rng);
         let mid = path[path.len() / 2];
         assert!(mid.1.abs() > 2, "expected visible bend, got {:?}", mid);
+    }
+
+    #[test]
+    fn fluctuation_ratio_two_percent_keeps_270px_midpoint_under_five_px() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let cfg = BezierPathConfig {
+            bend_sign: Some(1),
+            control_jitter_px: Some(0.0),
+            fluctuation_ratio: 0.02,
+            num_points: 10,
+            ..Default::default()
+        };
+        let path = bezier_path((0.0, 0.0), (270.0, 0.0), cfg, &mut rng);
+        let max_dev = path.iter().map(|p| p.1.abs()).max().unwrap();
+        assert!(
+            (3..=5).contains(&max_dev),
+            "2% of 270px should peak around 4px, got {max_dev}"
+        );
+    }
+
+    #[test]
+    fn min_bend_one_px_honors_two_percent_on_short_moves() {
+        let mut rng = StdRng::seed_from_u64(12);
+        let cfg = BezierPathConfig {
+            bend_sign: Some(1),
+            control_jitter_px: Some(0.0),
+            fluctuation_ratio: 0.02,
+            num_points: 10,
+            ..Default::default()
+        };
+        let path = bezier_path((0.0, 0.0), (50.0, 0.0), cfg, &mut rng);
+        let max_dev = path.iter().map(|p| p.1.abs()).max().unwrap();
+        assert!(
+            max_dev <= 2,
+            "50px * 2% = 1px control offset; old 5px min would give ~4px, got {max_dev}"
+        );
+    }
+
+    #[test]
+    fn jitter_scales_with_fluctuation_ratio() {
+        assert!((jitter_px_for_ratio(0.02) - 1.0).abs() < 1e-9);
+        assert!((jitter_px_for_ratio(0.12) - 2.0).abs() < 1e-9);
+        assert!((jitter_px_for_ratio(0.0) - 1.0).abs() < 1e-9);
     }
 
     #[test]

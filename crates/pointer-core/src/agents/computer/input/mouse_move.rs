@@ -5,7 +5,10 @@
 //!
 //! See `docs/zh-CN/design/computer-mouse-movement-roadmap.md`.
 
-use super::mouse_path::{bezier_path, BezierPathConfig, DEFAULT_CONTROL_JITTER_PX};
+use super::mouse_path::{
+    bezier_path, jitter_px_for_ratio, BezierPathConfig, BASELINE_FLUCTUATION_RATIO,
+    DEFAULT_FLUCTUATION_RATIO,
+};
 use super::timing::{
     MOUSE_MOVE_DEFAULT_POINT_COUNT, MOUSE_MOVE_TOTAL_DURATION_MAX_SECS,
     MOUSE_MOVE_TOTAL_DURATION_MIN_SECS, MOUSE_MOVE_TOTAL_DURATION_SECS,
@@ -20,6 +23,13 @@ pub const DEFAULT_PRE_JITTER_SLEEP_MIN_SECS: f64 = 0.2;
 pub const DEFAULT_PRE_JITTER_SLEEP_MAX_SECS: f64 = 0.5;
 pub const DEFAULT_PATH_JITTER_MAX_PX: f64 = 2.0;
 pub const DEFAULT_INTERVAL_PERTURB_FACTOR: f64 = 0.2;
+
+/// 波动率 → pre_jitter 半径（px）：以 12% ↔ 10px 为基准等比缩放，最低 1px。
+pub fn pre_jitter_radius_px_for_ratio(ratio: f64) -> i32 {
+    let scaled = DEFAULT_PRE_JITTER_RADIUS_PX as f64
+        * (ratio.max(0.0) / BASELINE_FLUCTUATION_RATIO);
+    scaled.max(1.0).round() as i32
+}
 
 /// Planned movement geometry only (excludes the current cursor point).
 #[derive(Debug, Clone)]
@@ -129,7 +139,7 @@ impl Default for MouseMoveExecConfig {
             post_delay_secs: 0.0,
             pre_jitter: false,
             pre_jitter_steps: 2,
-            pre_jitter_radius_px: DEFAULT_PRE_JITTER_RADIUS_PX,
+            pre_jitter_radius_px: pre_jitter_radius_px_for_ratio(DEFAULT_FLUCTUATION_RATIO),
             pre_jitter_sleep_min_secs: DEFAULT_PRE_JITTER_SLEEP_MIN_SECS,
             pre_jitter_sleep_max_secs: DEFAULT_PRE_JITTER_SLEEP_MAX_SECS,
             path_jitter: false,
@@ -158,6 +168,8 @@ impl MouseMoveProfile {
 
     /// Human-like move (Python `MouseHelper.move_to_position(human_like=True)`).
     pub fn human_like() -> Self {
+        let jitter = jitter_px_for_ratio(DEFAULT_FLUCTUATION_RATIO);
+        let post_delay_secs = 1.0 + rand::thread_rng().gen::<f64>();
         Self {
             path: MouseMovePathConfig {
                 strategy: MouseMoveStrategy::Bezier,
@@ -165,20 +177,26 @@ impl MouseMoveProfile {
                 bezier: BezierPathConfig {
                     num_points: MOUSE_MOVE_DEFAULT_POINT_COUNT,
                     curvature: 1.0,
+                    fluctuation_ratio: DEFAULT_FLUCTUATION_RATIO,
                     bend_sign: None,
                     bend_pixels: None,
-                    control_jitter_px: Some(DEFAULT_CONTROL_JITTER_PX),
+                    control_jitter_px: Some(jitter),
                 },
             },
             timing: MouseMoveTimingConfig {
                 duration_mode: DurationMode::Total,
-                ease_in_out: false,
+                // 人拖动是钟形速度曲线：慢起步 → 加速到峰值 → 减速收尾。
+                // 只用 ease_out 会一上来就是最高速，缺起步加速段。
+                ease_in_out: true,
                 ..Default::default()
             },
             exec: MouseMoveExecConfig {
                 pre_jitter: true,
                 pre_jitter_steps: 2,
+                pre_jitter_radius_px: pre_jitter_radius_px_for_ratio(DEFAULT_FLUCTUATION_RATIO),
                 path_jitter: true,
+                path_jitter_max_px: jitter,
+                post_delay_secs,
                 ..Default::default()
             },
         }
@@ -671,12 +689,12 @@ pub fn ease_in_out_intervals(n: usize, total_time: f64) -> Vec<f64> {
         .collect()
 }
 
+/// Inverse of the cosine ease-in-out position curve: maps distance fraction
+/// `p` to time fraction. Slow at both ends, fast in the middle — so per-step
+/// intervals are large at start/end and small in the middle (bell-shaped speed).
 fn progress_to_ease_in_out(p: f64) -> f64 {
-    if p <= 0.5 {
-        2.0 * p * p
-    } else {
-        1.0 - 2.0 * (1.0 - p) * (1.0 - p)
-    }
+    let p = p.clamp(0.0, 1.0);
+    (1.0 - 2.0 * p).acos() / std::f64::consts::PI
 }
 
 fn plan_linear_by_point_count(
@@ -738,21 +756,74 @@ mod tests {
     }
 
     #[test]
+    fn pre_jitter_radius_scales_with_fluctuation_ratio() {
+        assert_eq!(pre_jitter_radius_px_for_ratio(0.02), 2);
+        assert_eq!(pre_jitter_radius_px_for_ratio(0.12), 10);
+        assert_eq!(pre_jitter_radius_px_for_ratio(0.0), 1);
+    }
+
+    #[test]
+    fn human_like_and_drag_segment_use_unified_two_percent_fluctuation() {
+        let expected_jitter = jitter_px_for_ratio(DEFAULT_FLUCTUATION_RATIO);
+        let expected_pre_jitter_radius = pre_jitter_radius_px_for_ratio(DEFAULT_FLUCTUATION_RATIO);
+        for profile in [
+            MouseMoveProfile::human_like(),
+            MouseMoveProfile::drag_segment(true, false),
+        ] {
+            assert!(
+                (profile.path.bezier.fluctuation_ratio - DEFAULT_FLUCTUATION_RATIO).abs() < 1e-9,
+                "波动率应统一为 2%：{:?}",
+                profile.path.bezier.fluctuation_ratio
+            );
+            assert!(
+                (profile.path.bezier.control_jitter_px.unwrap() - expected_jitter).abs() < 1e-9,
+                "控制点 jitter 应随波动率缩放"
+            );
+            assert!(
+                (profile.exec.path_jitter_max_px - expected_jitter).abs() < 1e-9,
+                "路径 jitter 应随波动率缩放"
+            );
+            assert_eq!(
+                profile.exec.pre_jitter_radius_px, expected_pre_jitter_radius,
+                "pre_jitter 半径应随波动率缩放"
+            );
+            assert!(
+                (1.0..=2.0).contains(&profile.exec.post_delay_secs),
+                "human_like post_delay 应在 1–2s 随机范围：{}",
+                profile.exec.post_delay_secs
+            );
+        }
+    }
+
+    #[test]
+    fn human_like_post_delay_is_random_between_one_and_two_seconds() {
+        for _ in 0..20 {
+            let p = MouseMoveProfile::human_like();
+            assert!(
+                (1.0..=2.0).contains(&p.exec.post_delay_secs),
+                "post_delay 应在 1–2s：{}",
+                p.exec.post_delay_secs
+            );
+        }
+    }
+
+    #[test]
     fn drag_segment_human_like_reuses_human_like_profile() {
-        assert_eq!(
-            format!("{:?}", MouseMoveProfile::drag_segment(true, true)),
-            format!("{:?}", MouseMoveProfile::human_like())
-        );
+        let mut human = MouseMoveProfile::human_like();
+        let mut drag = MouseMoveProfile::drag_segment(true, true);
+        human.exec.post_delay_secs = 0.0;
+        drag.exec.post_delay_secs = 0.0;
+        assert_eq!(format!("{:?}", drag), format!("{:?}", human));
     }
 
     #[test]
     fn drag_segment_pre_jitter_can_be_disabled() {
         let mut expected = MouseMoveProfile::human_like();
         expected.exec.pre_jitter = false;
-        assert_eq!(
-            format!("{:?}", MouseMoveProfile::drag_segment(true, false)),
-            format!("{:?}", expected)
-        );
+        expected.exec.post_delay_secs = 0.0;
+        let mut actual = MouseMoveProfile::drag_segment(true, false);
+        actual.exec.post_delay_secs = 0.0;
+        assert_eq!(format!("{:?}", actual), format!("{:?}", expected));
         assert!(MouseMoveProfile::drag_segment(true, true).exec.pre_jitter);
     }
 
@@ -773,6 +844,38 @@ mod tests {
         assert_eq!(intervals.len(), 10);
         let sum: f64 = intervals.iter().sum();
         assert!((sum - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ease_in_out_intervals_slow_start_fast_middle_slow_end() {
+        let intervals = ease_in_out_intervals(10, 1.0);
+        assert_eq!(intervals.len(), 10);
+        let sum: f64 = intervals.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6);
+        assert!(
+            intervals[0] > intervals[5],
+            "起步应比中段慢（单步耗时应更长）：{intervals:?}"
+        );
+        assert!(
+            intervals[9] > intervals[5],
+            "收尾应比中段慢（单步耗时应更长）：{intervals:?}"
+        );
+    }
+
+    #[test]
+    fn human_like_profile_starts_and_ends_slow() {
+        let mut profile = MouseMoveProfile::human_like();
+        profile.timing.use_random_total_duration = false;
+        profile.timing.total_duration_secs = 1.0;
+        let mut rng = StdRng::seed_from_u64(99);
+        let planner = MouseMovePlanner::from_profile(profile);
+        let plan = planner.plan((0, 0), (300, 0), &mut rng);
+        let iv = &plan.timing.step_intervals_secs;
+        let mid = iv.len() / 2;
+        assert!(
+            iv[0] > iv[mid] && iv[iv.len() - 1] > iv[mid],
+            "human_like 应为钟形速度曲线：{iv:?}"
+        );
     }
 
     #[test]

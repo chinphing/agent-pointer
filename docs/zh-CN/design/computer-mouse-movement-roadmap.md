@@ -27,7 +27,7 @@ Standalone, extensible mouse movement for the computer agent. Path geometry and 
 | Profile | When | Path | Time |
 |---------|------|------|------|
 | `MouseMoveProfile::standard()` | Default (`human_like=false`) | Straight 10 pts | 0.5–1.5s ease-out (random) |
-| `MouseMoveProfile::human_like()` | `human_like=true` or `computerHumanLike` | Bézier ~10 pts + path jitter | 0.5–1.5s ease-out (random) + pre-jitter (2 steps) |
+| `MouseMoveProfile::human_like()` | `human_like=true` or `computerHumanLike` | Bézier ~10 pts，波动率 2%（控制点偏移 = 距离×2%，最小 1px，最大 60px）+ 同比例 jitter（下限 1px，2% 时 ±1px） | 0.5–1.5s ease-in-out (random，慢起步→加速→减速) + pre-jitter（2 steps，半径随波动率缩放，2% 时 ±2px，下限 1px）+ post_delay 随机 1–2s |
 | `drag_to_start` | Drag `human_like=true` move to start | Bézier | 0.35s ease-in-out |
 | `drag_segment(true, pre_jitter)` | Drag `human_like=true` while button held | 同 `human_like()` | 同 `human_like()`（复用 profile；`pre_jitter` 可由工具参数关闭） |
 
@@ -89,7 +89,7 @@ POST_MOUSE_BUTTON_SETTLE_MS         = 50
 | Aspect | Python (`human_like=True`) | Rust (`human_like=True`) |
 |--------|---------------------------|-------------------------|
 | Path | Bézier ~10 points | Bézier ~10 points |
-| Time | 0.5–1.5s ease-out total (random) | 0.5–1.5s ease-out total (random) |
+| Time | 0.5–1.5s ease-out total (random) | 0.5–1.5s ease-in-out total (random) |
 | Pre-click settle | 100ms | 100ms |
 
 | Aspect | Python (`human_like=False`) | Rust (`human_like=False`) |

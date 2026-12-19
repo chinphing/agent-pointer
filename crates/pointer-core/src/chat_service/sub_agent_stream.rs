@@ -71,9 +71,16 @@ pub(super) async fn run_sub_agent_stream_round(
     drop(input.injected_tail);
     drop(input.system_prompts);
 
+    // 同 lead 流任务：新 task 需要显式重放回合快照，否则流内设置读取落到默认值。
+    let turn_snapshot = crate::env::session_snapshot::current();
     let handle = tokio::spawn(async move {
-        prov.stream_chat_wired(wire, tx, cancel_clone, Some(dump_lbl.as_str()))
-            .await
+        let run = prov.stream_chat_wired(wire, tx, cancel_clone, Some(dump_lbl.as_str()));
+        match turn_snapshot {
+            Some(snapshot) => {
+                crate::env::session_snapshot::run_scoped((*snapshot).clone(), run).await
+            }
+            None => run.await,
+        }
     });
 
     let mut buffers = StreamRoundBuffers::default();

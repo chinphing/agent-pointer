@@ -561,9 +561,11 @@ function activatePrimaryView(nextView: PrimaryView) {
     if (switching) {
       changeSegment.value = turnChangeFiles.value.length
         ? 'turn'
-        : unstagedChanges.value.length
+        : gitError.value
           ? 'unstaged'
-          : stagedChanges.value.length ? 'staged' : 'turn'
+          : unstagedChanges.value.length
+            ? 'unstaged'
+            : stagedChanges.value.length ? 'staged' : 'turn'
       void refreshChangesBadge({ force: true })
     }
     return
@@ -1956,23 +1958,8 @@ onBeforeUnmount(() => {
 
       <div v-show="activeView === 'changes'" class="workspace-scroll-area flex-1 min-h-0 overflow-auto p-2">
         <div v-if="loadingChanges" class="workspace-empty"><Loader2 class="w-4 h-4 animate-spin" /> {{ t('common.loading') }}</div>
-        <div v-else-if="gitError" class="workspace-empty flex-col text-center">
-          <GitBranch class="w-4 h-4" />
-          <span>{{ gitError.code === 'not_repository' ? t('workspace.notGitRepo') : gitError.code === 'git_not_installed' ? t('workspace.gitNotInstalled') : gitError.message }}</span>
-          <button
-            v-if="gitError.code === 'not_repository'"
-            type="button"
-            class="workspace-action-btn"
-            @click="emit('initialize-git')"
-          >{{ t('workspace.initGit') }}</button>
-          <button
-            v-else-if="gitError.code === 'git_not_installed'"
-            type="button"
-            class="workspace-action-btn"
-            @click="emit('install-git')"
-          >{{ t('workspace.installGit') }}</button>
-        </div>
         <template v-else>
+          <!-- 非 git 仓库也能看「本轮改动」；git 错误只在未暂存/已暂存段显示（含初始化入口）。 -->
           <div class="workspace-segments" role="tablist">
             <button
               type="button"
@@ -2018,6 +2005,23 @@ onBeforeUnmount(() => {
               </span>
             </button>
           </template>
+
+          <div v-else-if="gitError" class="workspace-empty flex-col text-center">
+            <GitBranch class="w-4 h-4" />
+            <span>{{ gitError.code === 'not_repository' ? t('workspace.notGitRepo') : gitError.code === 'git_not_installed' ? t('workspace.gitNotInstalled') : gitError.message }}</span>
+            <button
+              v-if="gitError.code === 'not_repository'"
+              type="button"
+              class="workspace-action-btn"
+              @click="emit('initialize-git')"
+            >{{ t('workspace.initGit') }}</button>
+            <button
+              v-else-if="gitError.code === 'git_not_installed'"
+              type="button"
+              class="workspace-action-btn"
+              @click="emit('install-git')"
+            >{{ t('workspace.installGit') }}</button>
+          </div>
 
           <template v-else-if="changeSegment === 'unstaged'">
             <div v-if="!unstagedChanges.length" class="workspace-empty">{{ t('workspace.changesSegmentEmptyUnstaged') }}</div>

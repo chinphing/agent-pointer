@@ -8,7 +8,11 @@ import { applyUiLocale } from '../../lib/uiLocale'
 import type { GitChange } from '../../lib/api'
 
 const apiMocks = vi.hoisted(() => ({
-  getWorkspaceGitStatus: vi.fn(async (): Promise<{ changes: GitChange[] }> => ({ changes: [] })),
+  getWorkspaceGitStatus: vi.fn(async (): Promise<{
+    changes: GitChange[]
+    branch?: string
+    error?: { code: string; message: string } | null
+  }> => ({ changes: [] })),
   listWorkspaceDirectory: vi.fn(async () => [
     { name: 'README.md', path: 'README.md', kind: 'file', sizeBytes: 64 }
   ]),
@@ -709,6 +713,54 @@ describe('WorkspacePanel changes segments', () => {
     await settle()
     const stagedRows = [...host.querySelectorAll<HTMLButtonElement>('.change-row')]
     expect(stagedRows.map(row => row.textContent)).toEqual([expect.stringContaining('staged.ts')])
+  })
+
+  it('keeps turn changes reachable when the workspace is not a git repository', async () => {
+    apiMocks.getWorkspaceGitStatus.mockResolvedValue({
+      changes: [],
+      error: { code: 'not_repository', message: 'not a git repository' }
+    })
+    chatState.current = {
+      id: 'conv-nogit',
+      messages: [
+        { id: 'turn-1', role: 'user', content: '生成文件' },
+        {
+          id: 'assistant-1',
+          role: 'assistant',
+          content: '',
+          toolCalls: [{
+            id: 'tool-1',
+            name: 'file_write',
+            status: 'success',
+            arguments: '{"path":"src/new.ts"}',
+            result: '{"success":true,"path":"src/new.ts"}'
+          }]
+        }
+      ] as any
+    }
+    const host = mountPanel({ workspaceRoot: '/workspace', conversationId: 'conv-nogit' })
+    await settle()
+
+    host.querySelector<HTMLButtonElement>('.workspace-tab-add')!.click()
+    await settle()
+    const turnItem = [...host.querySelectorAll<HTMLButtonElement>('.workspace-launcher-item')]
+      .find(item => item.textContent?.includes(t('workspace.launcherTurnChanges', { count: 1 })))!
+    expect(turnItem).toBeTruthy()
+    turnItem.click()
+    await settle()
+
+    const rows = [...host.querySelectorAll<HTMLButtonElement>('.change-row')]
+    expect(rows.map(row => row.textContent)).toEqual([expect.stringContaining('src/new.ts')])
+    rows[0].click()
+    await settle()
+    expect(host.querySelector('.workspace-preview-tab.is-active')?.textContent).toContain('new.ts')
+
+    // 未暂存/已暂存段才显示 git 错误与初始化入口
+    const segments = [...host.querySelectorAll<HTMLButtonElement>('.workspace-segment')]
+    segments[1].click()
+    await settle()
+    expect(host.textContent).toContain(t('workspace.notGitRepo'))
+    expect(host.textContent).toContain(t('workspace.initGit'))
   })
 })
 

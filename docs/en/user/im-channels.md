@@ -6,8 +6,11 @@ Connect Feishu, DingTalk, WeCom and WeChat under **Settings → IM channels** to
 
 ## Per-user isolation and switch
 
+> This section applies to multi-user Web / standalone deployments. The desktop client is a single-user local admin and does not show the **Allow ordinary users to use IM** switch; it also has no inbound Webhook route, so **Advanced (Webhook fallback)** and **Public base URL** are hidden there.
+
 - Each Pointer user sees and manages only their own IM channel configuration, credentials, pairing approvals and delivery targets; administrators cannot see other users' channel configurations either.
-- Ordinary users cannot see IM channel settings by default. An administrator can enable **Allow ordinary users to use IM channels** under **Settings → IM channels**; once enabled, ordinary users can configure their own channels. When disabled, ordinary users' channel API calls are rejected.
+- Ordinary users cannot see IM channel settings by default. An administrator can enable **Allow ordinary users to use IM** (tick **Allow ordinary users**) under **Settings → IM channels → Shared settings**; once enabled, ordinary users can configure their own channels. When disabled, ordinary users' channel API calls are rejected.
+- **Public base URL** is a deployment-wide setting visible only to admins; ordinary users do not see the input.
 - Colleagues in the same enterprise keep using the same bot: direct messages isolate conversations by sender, and whether group chats share a conversation is controlled by `dynamicAgents.groupEnabled`.
 
 ## Recommended: long connections

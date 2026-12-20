@@ -23,6 +23,8 @@ Only when a channel uses **Webhook mode**:
 2. Fill in `publicBaseUrl` under Settings → **IM channels**
 3. Put the generated Webhook URL into the platform's admin console
 
+> The desktop client has no inbound IM Webhook route and hides **Advanced (Webhook fallback)** and **Public base URL** in settings; Webhook mode is for Web / standalone deployments only.
+
 ## Feishu (WSS long connection · recommended)
 
 ### One-click creation by QR scan (recommended)
@@ -297,7 +299,7 @@ By default, after **60 minutes** (1 hour) without a new message, the next inboun
 ## Configuration storage
 
 - Channel config: `{data_dir}/PointerApp/channels/<owner>/channels_config.json` (isolated per Pointer user)
-- Global channel settings: `{data_dir}/PointerApp/channel_global.json` (`publicBaseUrl`, `allowOrdinaryUsers`; administrator-writable only)
+- Global channel settings: `{data_dir}/PointerApp/channel_global.json` (`publicBaseUrl`, `allowOrdinaryUsers`; administrator-writable only; in the settings UI `publicBaseUrl` is visible only to Web / standalone admins, `allowOrdinaryUsers` lives in Web / standalone **Shared settings**, and the desktop client does not expose that switch)
 - Credentials: `{data_dir}/PointerApp/channel_credentials/<owner>/` (encrypted)
 - Pairing and activation state: `{data_dir}/PointerApp/channel_pairing/<owner>/`
 - Conversation history and IM metadata: `{data_dir}/PointerApp/conversations.db` (shared with desktop conversations)

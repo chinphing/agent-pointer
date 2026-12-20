@@ -1041,7 +1041,7 @@
       "setupReady": "Configured; tap Connect",
       "running": "Running; messaging is live",
       "notConnected": "Not connected; tap Connect",
-      "footerHint": "Scan success connects automatically; manual credentials need Connect. Channel changes save automatically. Feishu / WeCom use WSS; DingTalk uses Stream.",
+      "footerHint": "Scanning connects automatically; manual credentials need Connect. Changes save automatically.",
       "enabled": "Enabled",
       "scanConnect": "Scan to connect",
       "weixinDesktopOnly": "WeChat QR login needs the desktop app",

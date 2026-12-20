@@ -23,6 +23,8 @@ Pointer 通过 `pointer-channels` crate 以 **长连接优先、纯 Rust** 方�
 2. 在设置 → **IM 通道** 填写 `publicBaseUrl`
 3. 将生成的 Webhook URL 填入各平台管理后台
 
+> 桌面客户端没有 IM Webhook 入站路由，设置页也不显示「高级设置（Webhook 备选）」和「公网 Base URL」；Webhook 模式仅适用于 Web / standalone 部署。
+
 ## 飞书（WSS 长连接 · 推荐）
 
 ### 扫码一键创建（推荐）
@@ -297,7 +299,7 @@ App / Web 交互卡在给定选项外提供「其他」自由输入；后端与 
 ## 配置存储
 
 - 通道配置：`{data_dir}/PointerApp/channels/<owner>/channels_config.json`（按 Pointer 用户隔离）
-- 全局通道设置：`{data_dir}/PointerApp/channel_global.json`（`publicBaseUrl`、`allowOrdinaryUsers`，仅管理员可写）
+- 全局通道设置：`{data_dir}/PointerApp/channel_global.json`（`publicBaseUrl`、`allowOrdinaryUsers`，仅管理员可写；设置页里 `publicBaseUrl` 仅 Web / standalone 管理员可见，`allowOrdinaryUsers` 位于 Web / standalone 的「通用设置」，桌面端不暴露该开关）
 - 凭证：`{data_dir}/PointerApp/channel_credentials/<owner>/`（加密）
 - 配对与激活状态：`{data_dir}/PointerApp/channel_pairing/<owner>/`
 - 会话历史与 IM 元数据：`{data_dir}/PointerApp/conversations.db`（与桌面会话共用）

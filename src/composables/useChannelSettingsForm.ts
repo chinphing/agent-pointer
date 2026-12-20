@@ -132,7 +132,7 @@ export function useChannelSettingsForm() {
     for (const ch of ['feishu', 'dingtalk', 'wecom'] as const) {
       const acc = config.value[ch]?.default
       if (acc) {
-        acc.connectionMode = normalizeConnectionMode(acc.connectionMode)
+        acc.connectionMode = tauriMode ? 'websocket' : normalizeConnectionMode(acc.connectionMode)
       }
     }
   }
@@ -296,9 +296,9 @@ export function useChannelSettingsForm() {
     const feishuAcc = { ...defaultFeishu(), ...loaded.feishu?.default }
     const dingtalkAcc = { ...defaultDingtalk(), ...loaded.dingtalk?.default }
     const wecomAcc = { ...defaultWecom(), ...loaded.wecom?.default }
-    const feishuMode = preferConnectionMode('feishu', feishuAcc)
-    const dingtalkMode = preferConnectionMode('dingtalk', dingtalkAcc)
-    const wecomMode = preferConnectionMode('wecom', wecomAcc)
+    const feishuMode = tauriMode ? 'websocket' : preferConnectionMode('feishu', feishuAcc)
+    const dingtalkMode = tauriMode ? 'websocket' : preferConnectionMode('dingtalk', dingtalkAcc)
+    const wecomMode = tauriMode ? 'websocket' : preferConnectionMode('wecom', wecomAcc)
 
     config.value = {
       meta: {

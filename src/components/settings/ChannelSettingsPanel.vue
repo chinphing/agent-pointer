@@ -63,27 +63,6 @@ defineExpose({ save })
       {{ pairingSuccess }}
     </div>
 
-    <div
-      v-if="isChannelAdmin"
-      class="rounded-xl border border-border bg-[hsl(var(--card-elevated))] px-4 py-3"
-    >
-      <div class="flex items-center justify-between gap-3">
-        <div class="min-w-0">
-          <h3 class="text-sm font-medium">{{ t('settings.channels.ordinaryUsersTitle') }}</h3>
-          <p class="mt-0.5 text-xs text-muted">{{ t('settings.channels.ordinaryUsersHint') }}</p>
-        </div>
-        <label class="flex items-center gap-2 text-xs shrink-0">
-          <input
-            type="checkbox"
-            :checked="allowOrdinaryUsers"
-            :disabled="updatingGlobalSettings"
-            @change="setAllowOrdinaryUsers(($event.target as HTMLInputElement).checked)"
-          />
-          <span>{{ t('settings.channels.ordinaryUsersToggle') }}</span>
-        </label>
-      </div>
-    </div>
-
     <div class="channel-tabs" role="tablist">
       <button
         v-for="tab in CHANNEL_TABS"
@@ -246,7 +225,7 @@ defineExpose({ save })
           </div>
         </details>
 
-        <details class="manual-section mt-3">
+        <details v-if="!tauriMode" class="manual-section mt-3">
           <summary class="manual-summary">
             <span>{{ t('settings.channels.advancedWebhook') }}</span>
             <ChevronDown class="w-4 h-4 summary-chevron" />
@@ -332,7 +311,7 @@ defineExpose({ save })
           type="button"
           class="field-help"
           :title="COMMON_SETTINGS_HELP"
-          aria-label="{{ t('settings.channels.commonSettingsHelp') }}"
+          :aria-label="t('settings.channels.commonSettingsHelp')"
           @click.stop
         >
           <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
@@ -340,7 +319,10 @@ defineExpose({ save })
       </div>
 
       <section class="common-block">
-        <div class="common-settings-grid">
+        <div
+          class="common-settings-grid"
+          :class="{ 'common-settings-grid-three': tauriMode || !isChannelAdmin }"
+        >
           <div class="common-settings-cell">
             <div class="common-block-head">
               <h4 class="common-block-title">{{ t('settings.channels.imOutbound') }}</h4>
@@ -348,7 +330,7 @@ defineExpose({ save })
                 type="button"
                 class="field-help"
                 :title="IM_OUTBOUND_HELP"
-                aria-label="{{ t('settings.channels.imOutboundHelpAria') }}"
+                :aria-label="t('settings.channels.imOutboundHelpAria')"
                 @click.stop
               >
                 <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
@@ -372,7 +354,7 @@ defineExpose({ save })
                 type="button"
                 class="field-help"
                 :title="SESSION_RESET_HELP"
-                aria-label="{{ t('settings.channels.sessionResetHelpAria') }}"
+                :aria-label="t('settings.channels.sessionResetHelpAria')"
                 @click.stop
               >
                 <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
@@ -390,14 +372,17 @@ defineExpose({ save })
               <span class="common-unit">{{ t('settings.channels.minutes') }}</span>
             </div>
           </div>
-          <div class="common-settings-cell common-settings-cell-split">
+          <div
+            v-if="!tauriMode && isChannelAdmin"
+            class="common-settings-cell common-settings-cell-split"
+          >
             <div class="common-block-head">
               <h4 class="common-block-title">{{ t('settings.channels.publicBaseUrl') }}</h4>
               <button
                 type="button"
                 class="field-help"
                 :title="PUBLIC_BASE_URL_HELP"
-                aria-label="{{ t('settings.channels.publicBaseUrlHelpAria') }}"
+                :aria-label="t('settings.channels.publicBaseUrlHelpAria')"
                 @click.stop
               >
                 <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
@@ -409,24 +394,47 @@ defineExpose({ save })
               placeholder="https://pointer.example.com"
             />
           </div>
-          <div class="common-settings-cell common-settings-cell-aside common-settings-cell-split">
+          <div
+            class="common-settings-cell common-settings-cell-aside"
+            :class="{ 'common-settings-cell-split': !tauriMode && isChannelAdmin }"
+          >
             <div class="common-block-head">
               <h4 class="common-block-title">{{ t('settings.channels.pairing') }}</h4>
               <button
                 type="button"
                 class="field-help"
                 :title="PAIRING_HELP"
-                aria-label="{{ t('settings.channels.pairingHelpAria') }}"
+                :aria-label="t('settings.channels.pairingHelpAria')"
                 @click.stop
               >
                 <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
               </button>
             </div>
             <div class="common-aside-controls common-pair-controls">
-              <input v-model="pairingCode" placeholder="{{ t('settings.channels.pairingCode') }}" class="field min-w-0 flex-1" />
+              <input v-model="pairingCode" :placeholder="t('settings.channels.pairingCode')" class="field min-w-0 flex-1" />
               <button type="button" class="btn-primary btn-compact shrink-0" @click="approvePairingAuto">
                 {{ t('settings.channels.approve') }}
               </button>
+            </div>
+          </div>
+          <div
+            v-if="isChannelAdmin && !tauriMode"
+            class="common-settings-cell common-settings-cell-wide common-settings-cell-split"
+          >
+            <div class="common-block-head">
+              <h4 class="common-block-title">{{ t('settings.channels.ordinaryUsersTitle') }}</h4>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <p class="min-w-0 text-xs text-muted">{{ t('settings.channels.ordinaryUsersHint') }}</p>
+              <label class="common-check shrink-0">
+                <input
+                  type="checkbox"
+                  :checked="allowOrdinaryUsers"
+                  :disabled="updatingGlobalSettings"
+                  @change="setAllowOrdinaryUsers(($event.target as HTMLInputElement).checked)"
+                />
+                <span>{{ t('settings.channels.ordinaryUsersToggle') }}</span>
+              </label>
             </div>
           </div>
         </div>
@@ -517,6 +525,14 @@ defineExpose({ save })
 
 .common-settings-grid {
   @apply grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-x-0 sm:gap-y-0;
+}
+
+.common-settings-grid-three {
+  @apply sm:grid-cols-3;
+}
+
+.common-settings-cell-wide {
+  @apply sm:col-span-2;
 }
 
 .common-settings-cell {

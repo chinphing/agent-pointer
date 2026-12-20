@@ -17,6 +17,7 @@ import {
   updateChannelsConfig
 } from '../lib/channels'
 import { isTauriRuntime } from '../lib/runtime'
+import { useChannelAccessStore } from '../stores/channelAccess'
 import { t } from '../i18n'
 import { writeClipboardText } from '../lib/clipboardText'
 import {
@@ -28,12 +29,29 @@ import {
 } from '../lib/channel-setup-status'
 
 export function useChannelSettingsForm() {
+  const channelAccess = useChannelAccessStore()
   const loading = ref(false)
   const saving = ref(false)
   const connecting = ref(false)
+  const updatingGlobalSettings = ref(false)
   const error = ref('')
   const pairingCode = ref('')
   const pairingSuccess = ref('')
+
+  const isChannelAdmin = computed(() => channelAccess.isAdmin)
+  const allowOrdinaryUsers = computed(() => channelAccess.allowOrdinaryUsers)
+
+  async function setAllowOrdinaryUsers(value: boolean) {
+    updatingGlobalSettings.value = true
+    error.value = ''
+    try {
+      await channelAccess.update({ allowOrdinaryUsers: value })
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : String(e)
+    } finally {
+      updatingGlobalSettings.value = false
+    }
+  }
 
   const CHANNEL_TABS = computed(() => [
     { id: 'weixin' as ChannelTab, label: t('settings.channels.brands.weixin') },
@@ -114,7 +132,7 @@ export function useChannelSettingsForm() {
     for (const ch of ['feishu', 'dingtalk', 'wecom'] as const) {
       const acc = config.value[ch]?.default
       if (acc) {
-        acc.connectionMode = normalizeConnectionMode(acc.connectionMode)
+        acc.connectionMode = tauriMode ? 'websocket' : normalizeConnectionMode(acc.connectionMode)
       }
     }
   }
@@ -278,9 +296,9 @@ export function useChannelSettingsForm() {
     const feishuAcc = { ...defaultFeishu(), ...loaded.feishu?.default }
     const dingtalkAcc = { ...defaultDingtalk(), ...loaded.dingtalk?.default }
     const wecomAcc = { ...defaultWecom(), ...loaded.wecom?.default }
-    const feishuMode = preferConnectionMode('feishu', feishuAcc)
-    const dingtalkMode = preferConnectionMode('dingtalk', dingtalkAcc)
-    const wecomMode = preferConnectionMode('wecom', wecomAcc)
+    const feishuMode = tauriMode ? 'websocket' : preferConnectionMode('feishu', feishuAcc)
+    const dingtalkMode = tauriMode ? 'websocket' : preferConnectionMode('dingtalk', dingtalkAcc)
+    const wecomMode = tauriMode ? 'websocket' : preferConnectionMode('wecom', wecomAcc)
 
     config.value = {
       meta: {
@@ -336,7 +354,11 @@ export function useChannelSettingsForm() {
     error.value = ''
     refreshingConfig = true
     try {
-      const [loaded, status] = await Promise.all([getChannelsConfig(), listChannelStatus()])
+      const [loaded, status] = await Promise.all([
+        getChannelsConfig(),
+        listChannelStatus(),
+        channelAccess.load(true)
+      ])
       mergeConfig(loaded)
       const nextConn: Partial<Record<ChannelTab, boolean>> = {}
       for (const item of status.channels) {
@@ -676,6 +698,10 @@ export function useChannelSettingsForm() {
     loading,
     saving,
     connecting,
+    updatingGlobalSettings,
+    isChannelAdmin,
+    allowOrdinaryUsers,
+    setAllowOrdinaryUsers,
     error,
     pairingCode,
     pairingSuccess,

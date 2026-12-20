@@ -284,7 +284,7 @@ impl ChannelOutboundAdapter for DingTalkOutbound {
     }
 
     async fn send_text(&self, ctx: OutboundContext, text: &str) -> anyhow::Result<()> {
-        let cfg = crate::config::load_channels_config()?;
+        let cfg = crate::config::load_channels_config(&ctx.owner)?;
         let account = cfg
             .account("dingtalk", &ctx.account_id)
             .ok_or_else(|| anyhow::anyhow!("dingtalk account missing"))?;
@@ -314,7 +314,7 @@ impl ChannelOutboundAdapter for DingTalkOutbound {
         caption: Option<&str>,
         media: OutboundMedia,
     ) -> anyhow::Result<()> {
-        let cfg = crate::config::load_channels_config()?;
+        let cfg = crate::config::load_channels_config(&ctx.owner)?;
         let account = cfg
             .account("dingtalk", &ctx.account_id)
             .ok_or_else(|| anyhow::anyhow!("dingtalk account missing"))?;

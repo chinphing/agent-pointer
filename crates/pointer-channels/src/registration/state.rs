@@ -1,9 +1,12 @@
 use anyhow::Result;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use crate::config::OwnerId;
 use crate::gateway::ChannelGateway;
 use crate::monitor_supervisor::MonitorSupervisor;
 
@@ -23,15 +26,23 @@ impl RegistrationCompletion {
         Self { gateway, monitors }
     }
 
-    fn on_success(&self, channel: &str, account_id: &str, session: &RegistrationSession) {
+    fn on_success(
+        &self,
+        owner: &OwnerId,
+        channel: &str,
+        account_id: &str,
+        session: &RegistrationSession,
+    ) {
         if let Err(e) = self.gateway.persist_registration_and_restart(
+            owner,
             channel,
             account_id,
             session,
             self.monitors.as_ref(),
         ) {
             log::error!(
-                "channel registration persist/restart failed channel={channel} account={account_id}: {e:#}"
+                "channel registration persist/restart failed owner={} channel={channel} account={account_id}: {e:#}",
+                owner.as_str()
             );
         }
     }
@@ -81,8 +92,13 @@ impl ChannelRegistrationState {
         }
     }
 
-    pub async fn start(&self, channel: &str, account_id: &str) -> Result<RegistrationSession> {
-        let key = session_key(channel, account_id);
+    pub async fn start(
+        &self,
+        owner: &OwnerId,
+        channel: &str,
+        account_id: &str,
+    ) -> Result<RegistrationSession> {
+        let key = session_key(owner, channel, account_id);
         let (qr_url, poll_ctx) = match channel {
             "feishu" => {
                 let begin = feishu::begin_registration().await?;
@@ -156,8 +172,13 @@ impl ChannelRegistrationState {
         Ok(session)
     }
 
-    pub async fn get(&self, channel: &str, account_id: &str) -> Option<RegistrationSession> {
-        let key = session_key(channel, account_id);
+    pub async fn get(
+        &self,
+        owner: &OwnerId,
+        channel: &str,
+        account_id: &str,
+    ) -> Option<RegistrationSession> {
+        let key = session_key(owner, channel, account_id);
         self.sessions.read().await.get(&key).cloned()
     }
 }
@@ -168,7 +189,7 @@ async fn poll_until_done(
     ctx: PollContext,
     completion: Option<RegistrationCompletion>,
 ) -> Result<()> {
-    let (channel, account_id) = parse_session_key(key)
+    let (owner, channel, account_id) = parse_session_key(key)
         .ok_or_else(|| anyhow::anyhow!("invalid registration session key {key}"))?;
 
     let poll_result: Result<()> = match ctx.channel.as_str() {
@@ -193,7 +214,7 @@ async fn poll_until_done(
                         }
                     };
                     if let Some(c) = &completion {
-                        c.on_success(channel, account_id, &session_snapshot);
+                        c.on_success(&owner, channel, account_id, &session_snapshot);
                     }
                     log::info!("feishu registration success key={key}");
                     Ok(())
@@ -223,7 +244,7 @@ async fn poll_until_done(
                         }
                     };
                     if let Some(c) = &completion {
-                        c.on_success(channel, account_id, &session_snapshot);
+                        c.on_success(&owner, channel, account_id, &session_snapshot);
                     }
                     log::info!("dingtalk registration success key={key}");
                     Ok(())
@@ -253,7 +274,7 @@ async fn poll_until_done(
                         }
                     };
                     if let Some(c) = &completion {
-                        c.on_success(channel, account_id, &session_snapshot);
+                        c.on_success(&owner, channel, account_id, &session_snapshot);
                     }
                     log::info!("wecom registration success key={key}");
                     Ok(())
@@ -284,10 +305,14 @@ async fn poll_until_done(
     Ok(())
 }
 
-fn session_key(channel: &str, account_id: &str) -> String {
-    format!("{channel}:{account_id}")
+fn session_key(owner: &OwnerId, channel: &str, account_id: &str) -> String {
+    format!("{}:{channel}:{account_id}", owner.path_segment())
 }
 
-fn parse_session_key(key: &str) -> Option<(&str, &str)> {
-    key.split_once(':')
+fn parse_session_key(key: &str) -> Option<(OwnerId, &str, &str)> {
+    let (owner_segment, rest) = key.split_once(':')?;
+    let (channel, account_id) = rest.split_once(':')?;
+    let bytes = URL_SAFE_NO_PAD.decode(owner_segment.as_bytes()).ok()?;
+    let owner = String::from_utf8(bytes).ok()?;
+    Some((OwnerId::new(owner), channel, account_id))
 }

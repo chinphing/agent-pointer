@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 
 use super::ilink_client::{GetConfigContextToken, ILinkClient};
+use crate::config::OwnerId;
 
 /// Proactively refresh via `getconfig` when the cached token is older than this.
 pub const CONTEXT_TOKEN_MAX_AGE_MS: i64 = 45_000;
@@ -27,13 +28,18 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-pub fn set(account_id: &str, user_id: &str, token: &str) {
+fn scoped_account_key(owner: &OwnerId, account_id: &str) -> String {
+    format!("{}:{}", owner.path_segment(), account_id)
+}
+
+pub fn set(owner: &OwnerId, account_id: &str, user_id: &str, token: &str) {
     if token.trim().is_empty() {
         return;
     }
+    let account_key = scoped_account_key(owner, account_id);
     store()
         .lock()
-        .entry(account_id.to_string())
+        .entry(account_key)
         .or_default()
         .insert(
             user_id.to_string(),
@@ -44,17 +50,19 @@ pub fn set(account_id: &str, user_id: &str, token: &str) {
         );
 }
 
-pub fn get(account_id: &str, user_id: &str) -> Option<String> {
+pub fn get(owner: &OwnerId, account_id: &str, user_id: &str) -> Option<String> {
+    let account_key = scoped_account_key(owner, account_id);
     store()
         .lock()
-        .get(account_id)?
+        .get(&account_key)?
         .get(user_id)
         .map(|e| e.token.clone())
 }
 
-fn token_age_ms(account_id: &str, user_id: &str) -> Option<i64> {
+fn token_age_ms(owner: &OwnerId, account_id: &str, user_id: &str) -> Option<i64> {
+    let account_key = scoped_account_key(owner, account_id);
     let guard = store().lock();
-    let entry = guard.get(account_id)?.get(user_id)?;
+    let entry = guard.get(&account_key)?.get(user_id)?;
     Some(now_ms().saturating_sub(entry.cached_at_ms))
 }
 
@@ -64,10 +72,11 @@ pub fn is_stale_session_send_error(err: &anyhow::Error) -> bool {
     msg.contains("sendmessage ret=-2") && msg.contains("errmsg=unknown")
 }
 
-fn touch(account_id: &str, user_id: &str) {
+fn touch(owner: &OwnerId, account_id: &str, user_id: &str) {
+    let account_key = scoped_account_key(owner, account_id);
     let mut guard = store().lock();
     if let Some(entry) = guard
-        .get_mut(account_id)
+        .get_mut(&account_key)
         .and_then(|users| users.get_mut(user_id))
     {
         entry.cached_at_ms = now_ms();
@@ -143,22 +152,24 @@ pub async fn refresh_via_getconfig(
 
 async fn maybe_refresh_stale_token(
     client: &ILinkClient,
+    owner: &OwnerId,
     account_id: &str,
     user_id: &str,
     token: &str,
 ) -> Result<String> {
-    let age_ms = token_age_ms(account_id, user_id).unwrap_or(0);
+    let age_ms = token_age_ms(owner, account_id, user_id).unwrap_or(0);
     if age_ms < CONTEXT_TOKEN_MAX_AGE_MS {
         return Ok(token.to_string());
     }
     log::info!(
         "weixin context_token proactive refresh account={account_id} user={user_id} age_ms={age_ms}"
     );
-    apply_refresh(client, account_id, user_id, token).await
+    apply_refresh(client, owner, account_id, user_id, token).await
 }
 
 async fn apply_refresh(
     client: &ILinkClient,
+    owner: &OwnerId,
     account_id: &str,
     user_id: &str,
     token: &str,
@@ -174,14 +185,14 @@ async fn apply_refresh(
                     "weixin context_token getconfig returned same token account={account_id} user={user_id}"
                 );
             }
-            set(account_id, user_id, &new_token);
+            set(owner, account_id, user_id, &new_token);
             Ok(new_token)
         }
         Ok(None) => {
             log::info!(
                 "weixin context_token getconfig returned no token account={account_id} user={user_id}"
             );
-            touch(account_id, user_id);
+            touch(owner, account_id, user_id);
             Ok(token.to_string())
         }
         Err(e) => {
@@ -194,36 +205,39 @@ async fn apply_refresh(
 }
 
 pub fn resolve_token(
+    owner: &OwnerId,
     account_id: &str,
     user_id: &str,
     reply_context_token: Option<&str>,
 ) -> Result<String> {
     if let Some(from_reply) = reply_context_token.filter(|s| !s.trim().is_empty()) {
-        if get(account_id, user_id).as_deref() != Some(from_reply) {
-            set(account_id, user_id, from_reply);
+        if get(owner, account_id, user_id).as_deref() != Some(from_reply) {
+            set(owner, account_id, user_id, from_reply);
         }
         return Ok(from_reply.to_string());
     }
-    get(account_id, user_id).context(
+    get(owner, account_id, user_id).context(
         "weixin sendmessage requires context_token (user must message the bot first)",
     )
 }
 
 pub async fn resolve_token_for_send(
     client: &ILinkClient,
+    owner: &OwnerId,
     account_id: &str,
     user_id: &str,
     reply_context_token: Option<&str>,
 ) -> Result<String> {
-    let token = resolve_token(account_id, user_id, reply_context_token)?;
-    if get(account_id, user_id).is_none() {
-        set(account_id, user_id, &token);
+    let token = resolve_token(owner, account_id, user_id, reply_context_token)?;
+    if get(owner, account_id, user_id).is_none() {
+        set(owner, account_id, user_id, &token);
     }
-    maybe_refresh_stale_token(client, account_id, user_id, &token).await
+    maybe_refresh_stale_token(client, owner, account_id, user_id, &token).await
 }
 
 async fn retry_after_stale_token<F, Fut>(
     client: &ILinkClient,
+    owner: &OwnerId,
     account_id: &str,
     user_id: &str,
     token: &str,
@@ -244,7 +258,7 @@ where
                     "weixin context_token stale (ret=-2); getconfig did not return a token"
                 ));
             };
-            set(account_id, user_id, &new_token);
+            set(owner, account_id, user_id, &new_token);
             send(new_token).await
         }
         Err(e) => Err(e),
@@ -253,15 +267,16 @@ where
 
 pub async fn send_text_resilient(
     client: &ILinkClient,
+    owner: &OwnerId,
     account_id: &str,
     user_id: &str,
     text: &str,
     reply_context_token: Option<&str>,
 ) -> Result<()> {
     let token =
-        resolve_token_for_send(client, account_id, user_id, reply_context_token).await?;
+        resolve_token_for_send(client, owner, account_id, user_id, reply_context_token).await?;
     let text = text.to_string();
-    retry_after_stale_token(client, account_id, user_id, &token, |token| {
+    retry_after_stale_token(client, owner, account_id, user_id, &token, |token| {
         let client = client.clone();
         let user_id = user_id.to_string();
         let text = text.clone();
@@ -272,15 +287,16 @@ pub async fn send_text_resilient(
 
 pub async fn send_message_items_resilient(
     client: &ILinkClient,
+    owner: &OwnerId,
     account_id: &str,
     user_id: &str,
     item_list: &mut [serde_json::Value],
     reply_context_token: Option<&str>,
 ) -> Result<()> {
     let token =
-        resolve_token_for_send(client, account_id, user_id, reply_context_token).await?;
+        resolve_token_for_send(client, owner, account_id, user_id, reply_context_token).await?;
     let items = item_list.to_vec();
-    retry_after_stale_token(client, account_id, user_id, &token, |token| {
+    retry_after_stale_token(client, owner, account_id, user_id, &token, |token| {
         let client = client.clone();
         let user_id = user_id.to_string();
         let items = items.clone();
@@ -308,17 +324,19 @@ mod tests {
 
     #[test]
     fn store_set_get_and_age() {
-        set("acct", "user@im.wechat", "tok-a");
-        assert_eq!(get("acct", "user@im.wechat"), Some("tok-a".into()));
-        assert!(token_age_ms("acct", "user@im.wechat").unwrap_or(-1) >= 0);
+        let owner = OwnerId::local_admin();
+        set(&owner, "acct", "user@im.wechat", "tok-a");
+        assert_eq!(get(&owner, "acct", "user@im.wechat"), Some("tok-a".into()));
+        assert!(token_age_ms(&owner, "acct", "user@im.wechat").unwrap_or(-1) >= 0);
     }
 
     #[test]
     fn resolve_prefers_reply_context_over_cache() {
-        set("acct2", "u@im.wechat", "cached");
-        let got = resolve_token("acct2", "u@im.wechat", Some("from-reply")).unwrap();
+        let owner = OwnerId::local_admin();
+        set(&owner, "acct2", "u@im.wechat", "cached");
+        let got = resolve_token(&owner, "acct2", "u@im.wechat", Some("from-reply")).unwrap();
         assert_eq!(got, "from-reply");
-        assert_eq!(get("acct2", "u@im.wechat"), Some("from-reply".into()));
+        assert_eq!(get(&owner, "acct2", "u@im.wechat"), Some("from-reply".into()));
     }
 
     #[test]

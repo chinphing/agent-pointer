@@ -197,7 +197,7 @@
     "cannotAttachNoKey": "请先在设置中配置 API Key",
     "cannotAttach": "当前无法添加附件",
     "uploadFailed": "上传失败",
-    "retryingUpload": "重试中 {attempt}/3…",
+    "retryingUpload": "重试中（第 {attempt} 次）…",
     "cannotAddAttachment": "无法添加附件：{name}",
     "videoViaPaperclip": "请使用附件按钮（回形针）选择视频文件",
     "videoOssRequired": "视频上传需要平台 OSS 配置，请登录 Pointer 账户或联系管理员在官网配置 OSS",
@@ -1041,7 +1041,7 @@
       "setupReady": "已配置，点击连接",
       "running": "运行中，可正常收发消息",
       "notConnected": "未连接，请点击「连接」",
-      "footerHint": "扫码授权成功后会自动连接；手填凭证需点「连接」。通道配置改动即自动保存。飞书 / 企微为 WSS 长连接，钉钉为 Stream 长连接。",
+      "footerHint": "扫码成功后会自动连接；手填凭证需点「连接」。配置改动自动保存。",
       "enabled": "启用",
       "scanConnect": "扫码连接",
       "weixinDesktopOnly": "微信扫码登录仅支持桌面客户端",
@@ -1076,7 +1076,10 @@
       "laterEsc": "稍后处理 (Esc)",
       "later": "稍后处理",
       "codePlaceholder": "8 位配对码",
-      "pairingOkAskResend": "配对成功（{label}），请让对方重新发送消息"
+      "pairingOkAskResend": "配对成功（{label}），请让对方重新发送消息",
+      "ordinaryUsersTitle": "普通用户使用 IM",
+      "ordinaryUsersHint": "开启后，所有登录用户都可以配置自己的 IM 通道；关闭后仅管理员可用。",
+      "ordinaryUsersToggle": "允许普通用户配置"
     },
     "mcp": {
       "statusHealthy": "正常",
@@ -1695,7 +1698,7 @@
     "network": "网络错误",
     "unauthorized": "未授权",
     "uploadAborted": "上传已取消",
-    "uploadTimeout": "上传超时（>{seconds}s）",
+    "uploadTimeout": "上传超时（>{seconds}s 无进度）",
     "uploadFailed": "上传失败 ({status})",
     "uploadParseFailed": "解析上传响应失败",
     "uploadNetworkFailed": "网络错误，上传失败"

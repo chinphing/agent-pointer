@@ -164,6 +164,7 @@ pub struct WebhookContext<'a> {
 
 #[derive(Debug, Clone)]
 pub struct OutboundContext {
+    pub owner: crate::config::OwnerId,
     pub channel: String,
     pub account_id: String,
     pub conversation_key: String,
@@ -197,7 +198,12 @@ pub trait ChannelWebhookAdapter: Send + Sync {
 
     async fn handle_webhook(&self, ctx: WebhookContext<'_>) -> anyhow::Result<WebhookResponse>;
 
-    fn parse_inbound(&self, event: &serde_json::Value, account_id: &str) -> Option<InboundMessage>;
+    fn parse_inbound(
+        &self,
+        owner: &crate::config::OwnerId,
+        event: &serde_json::Value,
+        account_id: &str,
+    ) -> Option<InboundMessage>;
 }
 
 #[async_trait::async_trait]

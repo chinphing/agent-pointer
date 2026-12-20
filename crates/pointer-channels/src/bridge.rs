@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use pointer_core::tools::ToolRegistry;
 
+use crate::config::OwnerId;
 use crate::gateway::ChannelGateway;
 use crate::im_delivery;
 use crate::im_send;
@@ -19,10 +20,18 @@ use crate::im_send;
 pub fn install_channel_outbound_bridge(gateway: Arc<ChannelGateway>, tools: Arc<ToolRegistry>) {
     im_send::register(&tools, gateway.clone());
     let gw = gateway.clone();
-    pointer_core::tools::cron_job::set_deliver_validator(Some(Arc::new(move |deliver| {
-        let cfg = gw.config().clone();
-        im_delivery::validate_deliver_spec(deliver, &cfg)
-    })));
+    pointer_core::tools::cron_job::set_deliver_validator(Some(Arc::new(
+        move |conversation_id, user_id, deliver| {
+            let owner = im_delivery::owner_from_conversation_id(conversation_id)
+                .or_else(|| {
+                    let uid = user_id.trim();
+                    (!uid.is_empty()).then(|| OwnerId::new(uid))
+                })
+                .ok_or_else(|| "cron deliver: missing owner context".to_string())?;
+            let cfg = gw.config_for(&owner);
+            im_delivery::validate_deliver_spec(deliver, &owner, &cfg)
+        },
+    )));
     log::info!(
         "IM outbound: im_send tool registered; cron_job deliver validator installed; static delivery via ImDeliverHook (host-registered)"
     );

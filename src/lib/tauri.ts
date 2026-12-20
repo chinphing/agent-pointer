@@ -489,7 +489,7 @@ export async function previewMediaRef(
 export async function saveChatAttachment(
   payload: import('./api').SaveChatAttachmentPayload,
   onProgress?: (p: import('./api').AttachmentUploadProgress) => void,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; onRetry?: (attempt: number) => void }
 ): Promise<string> {
   if (options?.signal?.aborted) {
     throw new Error('上传已取消')

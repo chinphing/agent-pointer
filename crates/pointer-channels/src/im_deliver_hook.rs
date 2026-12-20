@@ -18,9 +18,11 @@ use pointer_core::dispatcher::hooks::{HookIdentity, OnRunFinishedHook, RunFinish
 use pointer_core::dispatcher::TriggerMeta;
 
 use crate::chart_outbound::materialize_chartjs_fences_for_im;
+use crate::config::OwnerId;
 use crate::gateway::ChannelGateway;
 use crate::im_delivery::{
-    is_silence_narration, resolve_delivery_targets, truncate_for_platform, MAX_PLATFORM_OUTPUT,
+    is_silence_narration, owner_from_conversation_id, resolve_delivery_targets,
+    truncate_for_platform, MAX_PLATFORM_OUTPUT,
 };
 use crate::im_mirror::mirror_delivery_to_im_session;
 use crate::outbound_reply::split_reply_media;
@@ -123,8 +125,32 @@ impl ImDeliverHook {
             visible
         };
 
-        let cfg = self.gateway.config().clone();
-        let targets = resolve_delivery_targets(deliver, &cfg);
+        let owner = meta
+            .extra
+            .as_ref()
+            .and_then(|v| v.get("ownerId").or_else(|| v.get("owner_id")))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(OwnerId::new)
+            .or_else(|| owner_from_conversation_id(&ctx.conversation_id))
+            .or_else(|| {
+                ctx.state
+                    .session_index
+                    .session_user_id(&ctx.conversation_id)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(OwnerId::new)
+            });
+        let Some(owner) = owner else {
+            let msg = "deliver owner could not be resolved".to_string();
+            log::warn!("im_deliver_hook: run_id={} {msg}", ctx.run_id);
+            set_cron_delivery_error(&ctx.state, meta.job_id.as_deref(), Some(&msg));
+            return Ok(());
+        };
+        let cfg = self.gateway.config_for(&owner);
+        let targets = resolve_delivery_targets(deliver, &owner, &cfg);
         if targets.is_empty() {
             let msg = format!("deliver={deliver:?} resolved no targets");
             log::warn!("im_deliver_hook: run_id={} {msg}", ctx.run_id);

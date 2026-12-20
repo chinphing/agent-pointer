@@ -20,7 +20,12 @@ impl ChannelWebhookAdapter for WeixinWebhook {
         })
     }
 
-    fn parse_inbound(&self, _event: &Value, _account_id: &str) -> Option<InboundMessage> {
+    fn parse_inbound(
+        &self,
+        _owner: &crate::config::OwnerId,
+        _event: &Value,
+        _account_id: &str,
+    ) -> Option<InboundMessage> {
         None
     }
 }

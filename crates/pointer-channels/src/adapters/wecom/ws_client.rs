@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
+use crate::config::{OwnerId, ScopedAccountKey};
 use crate::connection_state;
 use crate::adapters::wecom::parse::parse_ws_inbound;
 
@@ -34,6 +35,7 @@ pub fn generate_req_id(prefix: &str) -> String {
 }
 
 pub struct WeComWsConfig {
+    pub owner: OwnerId,
     pub account_id: String,
     pub bot_id: String,
     pub secret: String,
@@ -195,9 +197,10 @@ async fn run_single_connection(
                 if let Some((body, req_id)) = inbound {
                     if let Some(msg) = parse_ws_inbound(&body, &cfg.account_id, &req_id) {
                         let gw = gateway.clone();
+                        let owner = cfg.owner.clone();
                         let account_id = cfg.account_id.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = gw.process_inbound(msg).await {
+                            if let Err(e) = gw.process_inbound(&owner, msg).await {
                                 log::error!(
                                     "wecom ws process_inbound failed account={account_id}: {e:#}"
                                 );
@@ -246,11 +249,17 @@ async fn run_single_connection(
                         if !was_authenticated && authenticated {
                             if connected_guard.is_none() {
                                 connected_guard = Some(connection_state::ConnectionGuard::connect(
+                                    &cfg.owner,
                                     "wecom",
                                     &cfg.account_id,
                                 ));
                             }
-                            let ns = format!("wecom:{}", cfg.account_id);
+                            let ns = ScopedAccountKey::new(
+                                cfg.owner.clone(),
+                                "wecom",
+                                cfg.account_id.clone(),
+                            )
+                            .namespace();
                             gateway.dedup.clear_namespace(&ns);
                             log::info!(
                                 "wecom ws authenticated account={} flushing {} buffered outbound(s)",

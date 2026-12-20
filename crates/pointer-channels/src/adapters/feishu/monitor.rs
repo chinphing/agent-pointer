@@ -3,15 +3,17 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use super::ws_client::{run_feishu_ws_loop, FeishuWsConfig};
+use crate::config::OwnerId;
 use crate::gateway::ChannelGateway;
 
 pub async fn run_feishu_monitor(
     gateway: Arc<ChannelGateway>,
+    owner: OwnerId,
     account_id: String,
     cancel: CancellationToken,
 ) -> Result<()> {
     let account = {
-        let cfg = gateway.config();
+        let cfg = gateway.config_for(&owner);
         match cfg.feishu.get(&account_id) {
             Some(a) if a.enabled => a.clone(),
             _ => {
@@ -34,6 +36,7 @@ pub async fn run_feishu_monitor(
     }
 
     let ws_cfg = FeishuWsConfig {
+        owner,
         account_id: account_id.clone(),
         app_id: account.app_id.clone(),
         app_secret: account.app_secret.clone(),

@@ -4,6 +4,8 @@ use std::sync::OnceLock;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
+use crate::config::{OwnerId, ScopedAccountKey};
+
 #[derive(Debug)]
 pub enum WsOutboundCmd {
     StreamReply {
@@ -31,13 +33,19 @@ pub enum WsOutboundCmd {
 
 #[derive(Clone)]
 pub struct WeComWsSession {
+    pub owner: OwnerId,
     pub account_id: String,
     outbound_tx: mpsc::UnboundedSender<WsOutboundCmd>,
 }
 
 impl WeComWsSession {
-    pub fn new(account_id: String, outbound_tx: mpsc::UnboundedSender<WsOutboundCmd>) -> Self {
+    pub fn new(
+        owner: OwnerId,
+        account_id: String,
+        outbound_tx: mpsc::UnboundedSender<WsOutboundCmd>,
+    ) -> Self {
         Self {
+            owner,
             account_id,
             outbound_tx,
         }
@@ -107,20 +115,23 @@ fn sessions() -> &'static Mutex<HashMap<String, WeComWsSession>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn session_key(owner: &OwnerId, account_id: &str) -> String {
+    ScopedAccountKey::new(owner.clone(), "wecom", account_id).namespace()
+}
+
 pub fn register_session(session: WeComWsSession) {
-    sessions()
-        .lock()
-        .insert(session.account_id.clone(), session);
+    let key = session_key(&session.owner, &session.account_id);
+    sessions().lock().insert(key, session);
 }
 
-pub fn unregister_session(account_id: &str) {
-    sessions().lock().remove(account_id);
+pub fn unregister_session(owner: &OwnerId, account_id: &str) {
+    sessions().lock().remove(&session_key(owner, account_id));
 }
 
-pub fn get_session(account_id: &str) -> Option<WeComWsSession> {
-    sessions().lock().get(account_id).cloned()
+pub fn get_session(owner: &OwnerId, account_id: &str) -> Option<WeComWsSession> {
+    sessions().lock().get(&session_key(owner, account_id)).cloned()
 }
 
-pub fn is_connected(account_id: &str) -> bool {
-    sessions().lock().contains_key(account_id)
+pub fn is_connected(owner: &OwnerId, account_id: &str) -> bool {
+    sessions().lock().contains_key(&session_key(owner, account_id))
 }

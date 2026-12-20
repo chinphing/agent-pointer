@@ -15,6 +15,7 @@ struct ParsedContent {
 }
 
 pub fn parse_weixin_message(
+    owner: &crate::config::OwnerId,
     msg: &Value,
     account_id: &str,
     tokens: &mut HashMap<String, String>,
@@ -36,7 +37,7 @@ pub fn parse_weixin_message(
     }
     if let Some(token) = msg.get("context_token").and_then(|v| v.as_str()) {
         tokens.insert(from.to_string(), token.to_string());
-        super::context_token::set(account_id, from, token);
+        super::context_token::set(owner, account_id, from, token);
     }
     let message_id = msg
         .get("message_id")
@@ -263,12 +264,18 @@ fn extract_text_item(it: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::OwnerId;
     use serde_json::json;
+
+    fn owner() -> OwnerId {
+        OwnerId::new("u1")
+    }
 
     #[test]
     fn parse_text_message() {
         let mut tokens = HashMap::new();
         let inbound = parse_weixin_message(
+            &owner(),
             &json!({
                 "message_id": 9812451782375u64,
                 "from_user_id": "user@im.wechat",
@@ -288,6 +295,7 @@ mod tests {
     fn parse_voice_with_asr_and_attachment() {
         let mut tokens = HashMap::new();
         let inbound = parse_weixin_message(
+            &owner(),
             &json!({
                 "message_id": "v1",
                 "from_user_id": "user@im.wechat",
@@ -322,6 +330,7 @@ mod tests {
     fn parse_image_attachment() {
         let mut tokens = HashMap::new();
         let inbound = parse_weixin_message(
+            &owner(),
             &json!({
                 "message_id": "img1",
                 "from_user_id": "user@im.wechat",
@@ -350,6 +359,7 @@ mod tests {
     fn parse_video_attachment_uses_file_name() {
         let mut tokens = HashMap::new();
         let inbound = parse_weixin_message(
+            &owner(),
             &json!({
                 "message_id": "vid1",
                 "from_user_id": "user@im.wechat",
@@ -378,6 +388,7 @@ mod tests {
     fn drops_bot_sender_even_without_message_type() {
         let mut tokens = HashMap::new();
         let inbound = parse_weixin_message(
+            &owner(),
             &json!({
                 "message_id": "bot1",
                 "from_user_id": "hex@im.bot",

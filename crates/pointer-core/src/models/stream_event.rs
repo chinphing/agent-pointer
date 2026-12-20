@@ -494,6 +494,8 @@ pub enum StreamEvent {
     },
     /// IM DM pairing code issued; UI may prompt admin approval (no continuous idle poll).
     ChannelPairingPending {
+        #[serde(rename = "ownerId")]
+        owner_id: String,
         channel: String,
         #[serde(rename = "accountId")]
         account_id: String,

@@ -66,6 +66,14 @@ pub fn dingtalk_sign(timestamp: &str, secret: &str) -> String {
     B64.encode(mac.finalize().into_bytes())
 }
 
+/// DingTalk robot HTTP callback signature:
+/// `Base64(HMAC-SHA256(secret, timestamp + "\n" + secret))`.
+pub fn dingtalk_callback_signature(timestamp: &str, secret: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(format!("{timestamp}\n{secret}").as_bytes());
+    B64.encode(mac.finalize().into_bytes())
+}
+
 pub fn sha1_hex(data: &[u8]) -> String {
     let mut hasher = Sha1::new();
     hasher.update(data);
@@ -99,8 +107,10 @@ pub fn wecom_decrypt(
     }
     let msg = std::str::from_utf8(&plain[20..end]).context("utf8 msg")?;
     let from_corp = std::str::from_utf8(&plain[end..]).unwrap_or("");
-    if !corp_id.is_empty() && !from_corp.is_empty() && from_corp != corp_id {
-        log::warn!("wecom decrypt corp mismatch expected={corp_id} got={from_corp}");
+    if !corp_id.is_empty() && from_corp != corp_id {
+        return Err(anyhow!(
+            "wecom decrypt corp mismatch expected={corp_id} got={from_corp}"
+        ));
     }
     Ok(msg.to_string())
 }
@@ -119,6 +129,7 @@ pub fn wecom_encrypt(
     let cipher = Aes128CbcEnc::new_from_slices(&key[..16], iv).context("cbc enc")?;
     let msg_len = msg.len();
     let mut buf = msg;
+    buf.resize(msg_len + 16, 0);
     let enc = cipher
         .encrypt_padded_mut::<Pkcs7>(&mut buf, msg_len)
         .map_err(|e| anyhow!("encrypt: {e}"))?;
@@ -332,5 +343,22 @@ mod tests {
         let plain =
             feishu_decrypt_payload(encrypt_key, &encrypted_b64).expect("decrypt");
         assert!(plain.contains("abc123"));
+    }
+
+    #[test]
+    fn wecom_decrypt_rejects_corp_mismatch() {
+        let key = B64.encode([0u8; 32]);
+        let key = key.trim_end_matches('=');
+        let encrypted = wecom_encrypt(key, "corp-a", "hello").expect("encrypt");
+        let plain = wecom_decrypt(key, "corp-a", &encrypted).expect("decrypt");
+        assert_eq!(plain, "hello");
+        let err = wecom_decrypt(key, "corp-b", &encrypted).expect_err("corp mismatch");
+        assert!(err.to_string().contains("corp mismatch"), "{err:#}");
+    }
+
+    #[test]
+    fn dingtalk_callback_signature_matches_known_vector() {
+        let sig = dingtalk_callback_signature("1577262236757", "this is a secret");
+        assert_eq!(sig, "DJrE6qdyVGCQz9z5r2MDuNcNAhwYnuAkyj13cx169CA=");
     }
 }

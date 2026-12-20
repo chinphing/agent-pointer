@@ -5,26 +5,28 @@ use tokio_util::sync::CancellationToken;
 
 use super::ilink_client::{ILinkClient, WeixinCredentials};
 use super::parse::parse_weixin_message;
+use crate::config::OwnerId;
 use crate::connection_state;
 use crate::credentials::load_encrypted_json;
 use crate::gateway::ChannelGateway;
 
 pub async fn run_weixin_monitor(
     gateway: Arc<ChannelGateway>,
+    owner: OwnerId,
     account_id: String,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let creds: WeixinCredentials = match load_encrypted_json("weixin", &account_id)? {
+    let creds: WeixinCredentials = match load_encrypted_json(&owner, "weixin", &account_id)? {
         Some(c) => c,
         None => {
             log::warn!("weixin monitor skipped: no credentials account={account_id}");
             return Ok(());
         }
     };
-    let client = ILinkClient::new(account_id.clone(), creds);
+    let client = ILinkClient::new(owner.clone(), account_id.clone(), creds);
     let mut context_tokens: HashMap<String, String> = HashMap::new();
     log::info!("weixin monitor started account={account_id}");
-    let _connected = connection_state::ConnectionGuard::connect("weixin", &account_id);
+    let _connected = connection_state::ConnectionGuard::connect(&owner, "weixin", &account_id);
 
     loop {
         if cancel.is_cancelled() {
@@ -51,7 +53,7 @@ pub async fn run_weixin_monitor(
             );
         }
         for msg in msgs {
-            match parse_weixin_message(&msg, &account_id, &mut context_tokens) {
+            match parse_weixin_message(&owner, &msg, &account_id, &mut context_tokens) {
                 Some(inbound) => {
                     log::info!(
                         "weixin inbound sender={} text_len={} attachments={}",
@@ -59,7 +61,7 @@ pub async fn run_weixin_monitor(
                         inbound.text.chars().count(),
                         inbound.attachments.len()
                     );
-                    if let Err(e) = gateway.process_inbound(inbound).await {
+                    if let Err(e) = gateway.process_inbound(&owner, inbound).await {
                         log::error!("weixin process_inbound failed: {e:#}");
                     }
                 }

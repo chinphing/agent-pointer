@@ -61,6 +61,7 @@ export function handleUiToast(ctx: StreamHandlerContext, e: UiToast) {
 export function handleChannelPairingPending(e: ChannelPairingPending) {
   notifyChannelPairingPending({
     channel: e.channel,
+    accountId: e.accountId,
     code: e.code,
     senderId: e.senderId,
     issuedAt: e.issuedAt

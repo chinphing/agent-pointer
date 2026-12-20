@@ -602,6 +602,7 @@ impl ConversationStore {
         &self,
         channel: &str,
         account_id: &str,
+        owner_segment: Option<&str>,
         peer_user_id: &str,
     ) -> Result<Option<(String, String)>> {
         let conn = self.db.conn.lock();
@@ -609,6 +610,7 @@ impl ConversationStore {
             &conn,
             channel,
             account_id,
+            owner_segment,
             peer_user_id,
         )
     }

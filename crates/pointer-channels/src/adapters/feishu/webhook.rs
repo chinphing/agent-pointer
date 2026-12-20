@@ -8,6 +8,7 @@ use crate::adapters::feishu::parse::parse_feishu_event;
 use crate::traits::{
     ChannelWebhookAdapter, WebhookContext, WebhookResponse,
 };
+use crate::webhook::guards::{is_timestamp_fresh_secs, MAX_TIMESTAMP_SKEW_SECS};
 
 pub struct FeishuWebhook;
 
@@ -26,6 +27,13 @@ impl ChannelWebhookAdapter for FeishuWebhook {
             let signature = header_str(ctx.headers, "x-lark-signature");
             if timestamp.is_empty() || nonce.is_empty() || signature.is_empty() {
                 return Ok(json_response(401, r#"{"error":"missing signature headers"}"#));
+            }
+            if !is_timestamp_fresh_secs(&timestamp, MAX_TIMESTAMP_SKEW_SECS) {
+                log::warn!(
+                    "feishu webhook stale timestamp account={} timestamp={timestamp}",
+                    ctx.account_id
+                );
+                return Ok(json_response(401, r#"{"error":"stale timestamp"}"#));
             }
             let computed = feishu_webhook_signature(&timestamp, &nonce, encrypt_key, raw);
             if !constant_time_eq(&computed, &signature) {
@@ -58,7 +66,12 @@ impl ChannelWebhookAdapter for FeishuWebhook {
         Ok(text_response(200, "ok"))
     }
 
-    fn parse_inbound(&self, event: &Value, account_id: &str) -> Option<crate::traits::InboundMessage> {
+    fn parse_inbound(
+        &self,
+        _owner: &crate::config::OwnerId,
+        event: &Value,
+        account_id: &str,
+    ) -> Option<crate::traits::InboundMessage> {
         parse_feishu_event(event, account_id)
     }
 }

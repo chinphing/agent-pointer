@@ -153,20 +153,23 @@ describe('privileged surfaces', () => {
     expect(sfc).toContain('s.isLocalAdmin')
   })
 
-  it('keeps the platform connection shortcut on the platform-admin signal', () => {
+  it('gates the connection shortcut on server-approved channel access', () => {
     const sfc = readFileSync(
       new URL('../components/layout/AppShell.vue', import.meta.url),
       'utf8'
     )
-    expect(sfc).toContain('useIsPlatformAdmin()')
+    expect(sfc).toContain('useCanManageChannels()')
+    expect(sfc).toContain('canManageChannels')
+    expect(sfc).not.toContain('useIsPlatformAdmin()')
   })
 })
 
 describe('admin-only sections', () => {
-  it('marks share and debug sections', () => {
+  it('marks privileged sections and leaves channels to server access', () => {
     expect(isAdminOnlySettingsSection('models')).toBe(true)
     expect(isAdminOnlySettingsSection('debug')).toBe(true)
     expect(isAdminOnlySettingsSection('preferences')).toBe(false)
     expect(isAdminOnlySettingsSection('automation')).toBe(false)
+    expect(isAdminOnlySettingsSection('channels')).toBe(false)
   })
 })

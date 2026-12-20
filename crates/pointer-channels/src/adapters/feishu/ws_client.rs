@@ -8,6 +8,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::config::{OwnerId, ScopedAccountKey};
 use crate::connection_state;
 use crate::adapters::feishu::parse::parse_feishu_event;
 use crate::gateway::ChannelGateway;
@@ -28,6 +29,7 @@ const RECONNECT_BASE_MS: u64 = 1_000;
 const RECONNECT_MAX_MS: u64 = 30_000;
 
 pub struct FeishuWsConfig {
+    pub owner: OwnerId,
     pub account_id: String,
     pub app_id: String,
     pub app_secret: String,
@@ -121,8 +123,10 @@ async fn run_single_connection(
     let (mut write, mut read) = ws.split();
     log::info!("feishu ws connected account={}", cfg.account_id);
     *reconnect_attempt = 0;
-    let _connected = connection_state::ConnectionGuard::connect("feishu", &cfg.account_id);
-    let dedup_ns = format!("feishu:{}", cfg.account_id);
+    let _connected =
+        connection_state::ConnectionGuard::connect(&cfg.owner, "feishu", &cfg.account_id);
+    let dedup_ns = ScopedAccountKey::new(cfg.owner.clone(), "feishu", cfg.account_id.clone())
+        .namespace();
     gateway.dedup.clear_namespace(&dedup_ns);
     log::info!("feishu ws dedup cleared on connect account={}", cfg.account_id);
 
@@ -169,8 +173,13 @@ async fn run_single_connection(
                             if let Some(inbound) =
                                 parse_feishu_event(&root, &cfg.account_id)
                             {
-                                wait_process_inbound(gateway.clone(), inbound, &cfg.account_id)
-                                    .await;
+                                wait_process_inbound(
+                                    gateway.clone(),
+                                    cfg.owner.clone(),
+                                    inbound,
+                                    &cfg.account_id,
+                                )
+                                .await;
                             }
                         }
                         let response = json!({ "code": 200, "headers": {}, "data": [] });
@@ -244,12 +253,13 @@ fn header_value(headers: &[Header], key: &str) -> Option<String> {
 /// 尽量在 ack 前完成处理；超时后后台继续，避免重连时 dedup 误杀重投消息。
 async fn wait_process_inbound(
     gateway: std::sync::Arc<ChannelGateway>,
+    owner: OwnerId,
     inbound: InboundMessage,
     account_id: &str,
 ) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let result = gateway.process_inbound(inbound).await;
+        let result = gateway.process_inbound(&owner, inbound).await;
         let _ = tx.send(result);
     });
     match tokio::time::timeout(INBOUND_PROCESS_TIMEOUT, rx).await {

@@ -5,6 +5,8 @@ export type RetryOptions = {
   maxAttempts?: number
   /** Delay before attempt 2; doubles each time (default 800ms). */
   baseDelayMs?: number
+  /** Fraction of the delay to subtract randomly (0–0.9, default 0.25). */
+  jitterRatio?: number
   shouldRetry?: (err: unknown, attempt: number) => boolean
   onRetry?: (err: unknown, nextAttempt: number, delayMs: number) => void
 }
@@ -37,6 +39,7 @@ export async function withRetries<T>(
 ): Promise<T> {
   const maxAttempts = Math.max(1, options.maxAttempts ?? 3)
   const baseDelayMs = Math.max(0, options.baseDelayMs ?? 800)
+  const jitterRatio = Math.min(0.9, Math.max(0, options.jitterRatio ?? 0.25))
   const shouldRetry = options.shouldRetry ?? ((err, _attempt) => defaultShouldRetry(err))
 
   let lastErr: unknown
@@ -47,7 +50,11 @@ export async function withRetries<T>(
       lastErr = err
       const willRetry = attempt < maxAttempts && shouldRetry(err, attempt)
       if (!willRetry) throw err
-      const delayMs = baseDelayMs * 2 ** (attempt - 1)
+      const rawDelayMs = baseDelayMs * 2 ** (attempt - 1)
+      const delayMs =
+        jitterRatio > 0
+          ? Math.round(rawDelayMs * (1 - jitterRatio * Math.random()))
+          : rawDelayMs
       console.warn('[retry] attempt failed, will retry', {
         attempt,
         maxAttempts,

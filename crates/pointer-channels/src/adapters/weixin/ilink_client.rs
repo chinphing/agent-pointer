@@ -4,6 +4,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::config::OwnerId;
 use crate::credentials::{load_sync_cursor, save_sync_cursor};
 use crate::http_client::HttpClient;
 
@@ -70,14 +71,16 @@ pub struct WeixinCredentials {
 #[derive(Clone)]
 pub struct ILinkClient {
     http: HttpClient,
+    owner: OwnerId,
     creds: WeixinCredentials,
     channel_account_id: String,
 }
 
 impl ILinkClient {
-    pub fn new(channel_account_id: String, creds: WeixinCredentials) -> Self {
+    pub fn new(owner: OwnerId, channel_account_id: String, creds: WeixinCredentials) -> Self {
         Self {
             http: HttpClient::default(),
+            owner,
             creds,
             channel_account_id,
         }
@@ -102,7 +105,8 @@ impl ILinkClient {
     }
 
     pub async fn get_updates(&self, _timeout_secs: u64) -> Result<Value> {
-        let buf = load_sync_cursor("weixin", &self.channel_account_id)?.unwrap_or_default();
+        let buf = load_sync_cursor(&self.owner, "weixin", &self.channel_account_id)?
+            .unwrap_or_default();
         let url = format!("{}/ilink/bot/getupdates", self.base());
         let body = json!({
             "get_updates_buf": buf,
@@ -113,7 +117,7 @@ impl ILinkClient {
         let resp = self.http.post_json(&url, &headers, &body).await?;
         check_ilink_ret(&resp, "getupdates")?;
         if let Some(next) = resp.get("get_updates_buf").and_then(|v| v.as_str()) {
-            save_sync_cursor("weixin", &self.channel_account_id, next)?;
+            save_sync_cursor(&self.owner, "weixin", &self.channel_account_id, next)?;
         }
         Ok(resp)
     }

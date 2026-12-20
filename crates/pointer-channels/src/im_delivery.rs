@@ -21,7 +21,7 @@
 //! WSS `send_markdown`) are absorbed here so the delivery hook and the
 //! `im_send` tool only call `send_outbound_explicit`.
 
-use crate::config::ChannelsConfig;
+use crate::config::{ChannelsConfig, OwnerId};
 use crate::session::build_conversation_key;
 use crate::traits::{InboundReplyContext, OutboundContext};
 
@@ -94,6 +94,16 @@ pub struct DeliveryTargetInfo {
     pub display_name: Option<String>,
 }
 
+/// Resolve the channel owner from an IM conversation id. Legacy unscoped
+/// conversations belong to the local admin (migration rule).
+pub fn owner_from_conversation_id(conversation_id: &str) -> Option<OwnerId> {
+    let parts = pointer_core::channel_outbound::parse_im_conversation_parts(conversation_id)?;
+    match parts.owner_segment.as_deref() {
+        Some(segment) => OwnerId::from_path_segment(segment),
+        None => Some(OwnerId::local_admin()),
+    }
+}
+
 fn channel_ui_name(channel: &str) -> String {
     match channel {
         "feishu" => "飞书".to_string(),
@@ -156,8 +166,8 @@ pub fn list_home_delivery_targets(cfg: &ChannelsConfig) -> Vec<DeliveryTargetInf
 }
 
 /// Whether the channel has at least one enabled account with a non-empty home.
-pub fn channel_is_bound(channel: &str, cfg: &ChannelsConfig) -> bool {
-    resolve_home_channel(channel, cfg).is_some()
+pub fn channel_is_bound(owner: &OwnerId, channel: &str, cfg: &ChannelsConfig) -> bool {
+    resolve_home_channel(owner, channel, cfg).is_some()
 }
 
 /// Normalize a user/tool deliver string for storage: trim, lowercase channel-name
@@ -192,7 +202,11 @@ pub fn normalize_deliver_spec(deliver: &str) -> Option<String> {
 /// Validate that every channel named in `deliver` has a home binding.
 /// Empty / `None` is ok (no IM push). Explicit `channel:id` forms skip the
 /// binding check (advanced compatibility).
-pub fn validate_deliver_spec(deliver: Option<&str>, cfg: &ChannelsConfig) -> Result<(), String> {
+pub fn validate_deliver_spec(
+    deliver: Option<&str>,
+    owner: &OwnerId,
+    cfg: &ChannelsConfig,
+) -> Result<(), String> {
     let Some(raw) = deliver.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
@@ -228,7 +242,7 @@ pub fn validate_deliver_spec(deliver: Option<&str>, cfg: &ChannelsConfig) -> Res
     if saw_all {
         let any_bound = ["feishu", "dingtalk", "wecom", "weixin"]
             .iter()
-            .any(|ch| channel_is_bound(ch, cfg));
+            .any(|ch| channel_is_bound(owner, ch, cfg));
         if !any_bound {
             return Err(
                 "No IM channel is bound yet. Open Feishu/DingTalk/WeCom/Weixin and send Pointer a private message first."
@@ -238,7 +252,7 @@ pub fn validate_deliver_spec(deliver: Option<&str>, cfg: &ChannelsConfig) -> Res
     }
 
     for ch in named {
-        if !channel_is_bound(ch, cfg) {
+        if !channel_is_bound(owner, ch, cfg) {
             return Err(format!(
                 "Channel '{ch}' has no deliver binding yet. Send Pointer a private message on that channel first, then retry."
             ));
@@ -250,7 +264,11 @@ pub fn validate_deliver_spec(deliver: Option<&str>, cfg: &ChannelsConfig) -> Res
 /// Parse a `deliver` spec into a list of outbound targets. Unknown channels /
 /// accounts are skipped with a warning log (best-effort: one bad target does
 /// not abort the others). Returns an empty vec when nothing resolves.
-pub fn resolve_delivery_targets(deliver: &str, cfg: &ChannelsConfig) -> Vec<OutboundContext> {
+pub fn resolve_delivery_targets(
+    deliver: &str,
+    owner: &OwnerId,
+    cfg: &ChannelsConfig,
+) -> Vec<OutboundContext> {
     let deliver = deliver.trim();
     if deliver.is_empty() {
         return Vec::new();
@@ -263,7 +281,7 @@ pub fn resolve_delivery_targets(deliver: &str, cfg: &ChannelsConfig) -> Vec<Outb
         }
         if token.eq_ignore_ascii_case("all") {
             for channel in ["feishu", "dingtalk", "wecom", "weixin"] {
-                if let Some(ctx) = resolve_home_channel(channel, cfg) {
+                if let Some(ctx) = resolve_home_channel(owner, channel, cfg) {
                     out.push(ctx);
                 }
             }
@@ -271,7 +289,7 @@ pub fn resolve_delivery_targets(deliver: &str, cfg: &ChannelsConfig) -> Vec<Outb
         }
         match parse_token(token) {
             Some(ParsedTarget::Home(channel)) => {
-                if let Some(ctx) = resolve_home_channel(&channel, cfg) {
+                if let Some(ctx) = resolve_home_channel(owner, &channel, cfg) {
                     out.push(ctx);
                 } else {
                     log::warn!(
@@ -284,7 +302,7 @@ pub fn resolve_delivery_targets(deliver: &str, cfg: &ChannelsConfig) -> Vec<Outb
                 recipient,
                 is_group,
             }) => {
-                if let Some(ctx) = resolve_explicit(&channel, &recipient, is_group, cfg) {
+                if let Some(ctx) = resolve_explicit(owner, &channel, &recipient, is_group, cfg) {
                     out.push(ctx);
                 } else {
                     log::warn!(
@@ -348,13 +366,18 @@ fn parse_token(token: &str) -> Option<ParsedTarget> {
 
 /// Resolve a channel's home channel (first enabled account with
 /// `home_recipient_id` set). Returns `None` if no account qualifies.
-fn resolve_home_channel(channel: &str, cfg: &ChannelsConfig) -> Option<OutboundContext> {
+fn resolve_home_channel(
+    owner: &OwnerId,
+    channel: &str,
+    cfg: &ChannelsConfig,
+) -> Option<OutboundContext> {
     for (account_id, account) in enabled_accounts(channel, cfg) {
         let home = account.home_recipient_id.trim();
         if home.is_empty() {
             continue;
         }
         return Some(build_context(
+            owner,
             channel,
             account_id,
             home,
@@ -368,13 +391,14 @@ fn resolve_home_channel(channel: &str, cfg: &ChannelsConfig) -> Option<OutboundC
 /// enabled account on the channel (the recipient id is platform-global, so
 /// any enabled account's credentials can address it).
 fn resolve_explicit(
+    owner: &OwnerId,
     channel: &str,
     recipient: &str,
     is_group: bool,
     cfg: &ChannelsConfig,
 ) -> Option<OutboundContext> {
     let (account_id, _) = enabled_accounts(channel, cfg).next()?;
-    Some(build_context(channel, account_id, recipient, is_group))
+    Some(build_context(owner, channel, account_id, recipient, is_group))
 }
 
 /// Iterate enabled accounts on a channel as `(account_id, config)` pairs.
@@ -405,7 +429,13 @@ fn enabled_accounts<'a>(
 ///   from `recipient_id`, so no reply_context is needed.
 /// - Weixin: relies on a cached `context_token` for the recipient; no
 ///   reply_context is needed here (the adapter resolves the token itself).
-fn build_context(channel: &str, account_id: &str, recipient: &str, is_group: bool) -> OutboundContext {
+fn build_context(
+    owner: &OwnerId,
+    channel: &str,
+    account_id: &str,
+    recipient: &str,
+    is_group: bool,
+) -> OutboundContext {
     let conversation_key = build_conversation_key(channel, recipient, is_group);
     let reply_context = if is_group && matches!(channel, "dingtalk" | "wecom") {
         Some(InboundReplyContext {
@@ -416,6 +446,7 @@ fn build_context(channel: &str, account_id: &str, recipient: &str, is_group: boo
         None
     };
     OutboundContext {
+        owner: owner.clone(),
         channel: channel.to_string(),
         account_id: account_id.to_string(),
         conversation_key,
@@ -428,7 +459,22 @@ fn build_context(channel: &str, account_id: &str, recipient: &str, is_group: boo
 mod tests {
     use super::*;
     use crate::config::{ChannelAccountConfig, ChannelsConfig};
+    use crate::traits::OutboundContext;
     use std::collections::HashMap;
+
+    fn owner() -> OwnerId {
+        OwnerId::new("test-owner")
+    }
+
+    // Test-local wrappers keep the existing assertions focused on delivery
+    // behavior while every production call carries an explicit owner.
+    fn resolve_delivery_targets(deliver: &str, cfg: &ChannelsConfig) -> Vec<OutboundContext> {
+        super::resolve_delivery_targets(deliver, &owner(), cfg)
+    }
+
+    fn validate_deliver_spec(deliver: Option<&str>, cfg: &ChannelsConfig) -> Result<(), String> {
+        super::validate_deliver_spec(deliver, &owner(), cfg)
+    }
 
     fn account(home: &str, is_group: bool) -> ChannelAccountConfig {
         let mut a = ChannelAccountConfig::default();
@@ -617,5 +663,24 @@ mod tests {
         let out = truncate_for_platform(&long);
         assert!(out.ends_with("... [truncated, full output in the run transcript]"));
         assert!(out.chars().count() <= MAX_PLATFORM_OUTPUT + 100);
+    }
+
+    #[test]
+    fn resolved_targets_carry_explicit_owner() {
+        let cfg = cfg_with_feishu("ou_home", false);
+        let out = super::resolve_delivery_targets("feishu", &OwnerId::new("owner-x"), &cfg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].owner, OwnerId::new("owner-x"));
+    }
+
+    #[test]
+    fn owner_from_conversation_id_reads_scoped_and_legacy_ids() {
+        let owner = OwnerId::new("alice@x");
+        let seg = owner.path_segment();
+        let scoped = format!("feishu:{seg}~default:feishu:dm:alice");
+        assert_eq!(owner_from_conversation_id(&scoped), Some(owner));
+        let legacy = "feishu:default:feishu:dm:alice";
+        assert_eq!(owner_from_conversation_id(legacy), Some(OwnerId::local_admin()));
+        assert_eq!(owner_from_conversation_id("not-an-im-id"), None);
     }
 }

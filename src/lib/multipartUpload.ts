@@ -8,7 +8,7 @@ export type MultipartUploadProgress = {
 }
 
 export type MultipartUploadOptions = {
-  /** Abort after this many ms (default: no client abort). */
+  /** Abort after this many ms without upload progress (default: no client abort). */
   timeoutMs?: number
   onProgress?: (p: MultipartUploadProgress) => void
   /** Abort in-flight XHR (user cancel / remove chip). */
@@ -69,31 +69,54 @@ export function postMultipartJson<T>(
     xhr.open('POST', url)
     xhr.withCredentials = true
     let timeoutId: number | undefined
-    if (options.timeoutMs != null && options.timeoutMs > 0) {
+    let settled = false
+    let onAbortSignal: () => void = () => {}
+    let lastLoaded = 0
+    let lastTotal = 0
+
+    const clearTimer = () => {
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId)
+        timeoutId = undefined
+      }
+    }
+    const cleanup = () => {
+      clearTimer()
+      options.signal?.removeEventListener('abort', onAbortSignal)
+    }
+    const succeed = (value: T) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(value)
+    }
+    const fail = (err: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+    const timeoutError = () =>
+      new Error(
+        t('errors.uploadTimeout', {
+          seconds: Math.round((options.timeoutMs ?? 0) / 1000)
+        })
+      )
+    const armTimeout = () => {
+      clearTimer()
+      if (options.timeoutMs == null || options.timeoutMs <= 0) return
       timeoutId = window.setTimeout(() => {
+        const err = timeoutError()
+        fail(err)
         xhr.abort()
-        reject(
-          new Error(
-            t('errors.uploadTimeout', {
-              seconds: Math.round(options.timeoutMs! / 1000)
-            })
-          )
-        )
       }, options.timeoutMs)
     }
-    const clearTimer = () => {
-      if (timeoutId !== undefined) window.clearTimeout(timeoutId)
-    }
-    const onAbortSignal = () => {
-      clearTimer()
+    onAbortSignal = () => {
+      fail(new Error(UPLOAD_ABORTED_CODE))
       xhr.abort()
     }
     options.signal?.addEventListener('abort', onAbortSignal, { once: true })
-    const cleanupSignal = () => {
-      options.signal?.removeEventListener('abort', onAbortSignal)
-    }
-    let lastLoaded = 0
-    let lastTotal = 0
+
     const reportTransfer = (loaded: number, total: number) => {
       if (!options.onProgress) return
       lastLoaded = loaded
@@ -106,10 +129,13 @@ export function postMultipartJson<T>(
     }
     xhr.upload.onprogress = ev => {
       if (!ev.lengthComputable) return
+      // Progress keeps the connection alive; only a stall hits timeoutMs.
+      armTimeout()
       reportTransfer(ev.loaded, ev.total)
     }
     // Bytes fully sent; UI stays at 100% while waiting for the response body.
     xhr.upload.onload = () => {
+      armTimeout()
       if (lastTotal > 0) {
         reportTransfer(lastTotal, lastTotal)
       } else {
@@ -117,45 +143,41 @@ export function postMultipartJson<T>(
       }
     }
     xhr.onload = () => {
-      clearTimer()
-      cleanupSignal()
+      if (settled) return
       if (options.signal?.aborted) {
-        reject(new Error(UPLOAD_ABORTED_CODE))
+        fail(new Error(UPLOAD_ABORTED_CODE))
         return
       }
       if (xhr.status < 200 || xhr.status >= 300) {
         const body = (xhr.responseText || '').trim()
         if (body.includes('platform_login_required') || xhr.status === 401) {
-          reject(new Error('platform_login_required'))
+          fail(new Error('platform_login_required'))
           return
         }
         if (body.includes('local_login_required')) {
-          reject(new Error('local_login_required'))
+          fail(new Error('local_login_required'))
           return
         }
-        reject(new Error(body || t('errors.uploadFailed', { status: xhr.status })))
+        fail(new Error(body || t('errors.uploadFailed', { status: xhr.status })))
         return
       }
       if (!xhr.responseText?.trim()) {
-        resolve(undefined as T)
+        succeed(undefined as T)
         return
       }
       try {
-        resolve(JSON.parse(xhr.responseText) as T)
+        succeed(JSON.parse(xhr.responseText) as T)
       } catch (e) {
-        reject(e instanceof Error ? e : new Error(t('errors.uploadParseFailed')))
+        fail(e instanceof Error ? e : new Error(t('errors.uploadParseFailed')))
       }
     }
     xhr.onerror = () => {
-      clearTimer()
-      cleanupSignal()
-      reject(new Error(t('errors.uploadNetworkFailed')))
+      fail(new Error(t('errors.uploadNetworkFailed')))
     }
     xhr.onabort = () => {
-      clearTimer()
-      cleanupSignal()
-      reject(new Error(UPLOAD_ABORTED_CODE))
+      fail(new Error(UPLOAD_ABORTED_CODE))
     }
+    armTimeout()
     xhr.send(form)
   })
 }

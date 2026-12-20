@@ -123,13 +123,14 @@ impl DispatchService {
 
     pub async fn handle_inbound(
         &self,
+        owner: &crate::config::OwnerId,
         state: Arc<AppState>,
         plugin: &ChannelPlugin,
         account: &ChannelAccountConfig,
         idle_minutes: u32,
         msg: InboundMessage,
     ) -> Result<()> {
-        let conv_id = conversation_id(&msg, Some(&account.dynamic_agents));
+        let conv_id = conversation_id(owner, &msg, Some(&account.dynamic_agents));
         let conv_mutex = self.conv_lock(&conv_id);
         let _conv_guard = conv_mutex.lock().await;
         log::info!(
@@ -162,6 +163,7 @@ impl DispatchService {
         }
 
         let outbound = OutboundContext {
+            owner: owner.clone(),
             channel: msg.channel.clone(),
             account_id: msg.account_id.clone(),
             conversation_key: msg.conversation_key.clone(),
@@ -358,7 +360,7 @@ impl DispatchService {
             workspace_user_set,
         )?;
 
-        let channels_cfg = crate::config::load_channels_config().unwrap_or_default();
+        let channels_cfg = crate::config::load_channels_config(owner).unwrap_or_default();
         let im_outbound_cfg = channels_cfg.meta.im_outbound.clone();
 
         let (tx, mut rx) =

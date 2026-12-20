@@ -45,11 +45,12 @@ Not everyone has every section — if you cannot see one it is not broken, it ju
 
 | Section / button | Appears when |
 | --- | --- |
-| **Agents / Models / System / Connections / Debug** | Admin. **Local admin**: desktop shell is always local admin, or `[auth] admins` allowlist hit, or standalone local operator. **Platform admin**: session ticket only. The two are independent and may both hold. SSO members stay ordinary members on server and Web |
+| **Agents / Models / System / Debug** | Admin. **Local admin**: desktop shell is always local admin, or `[auth] admins` allowlist hit, or standalone local operator. **Platform admin**: session ticket only. The two are independent and may both hold. SSO members stay ordinary members on server and Web |
+| **Connections** | Admins; on Web / standalone, ordinary users also get access after an admin enables **Allow ordinary users to use IM** under Connections (they can manage only their own channels). The desktop client is always the local admin |
 | **Preferences** | Any signed-in user (language, theme, nickname, completion sound) |
 | **About → "Check for updates"** | **Desktop** on a **managed** build; other builds only show the version number |
 
-The web build is missing one more thing: **webhook triggers** only appear on the server / web, and the desktop's **Automation** does not have them (see [scheduled-tasks.md](scheduled-tasks.md)).
+The web build is missing one more thing: **webhook triggers** only appear on the server / web, and the desktop's **Automation** does not have them (see [scheduled-tasks.md](scheduled-tasks.md)). Likewise, the IM **Webhook fallback** and **Public base URL** only appear on Web / standalone and are hidden on desktop.
 
 ## Agents
 
@@ -118,13 +119,15 @@ Content returned from a tool to the AI is capped — past the cap only the trunc
 
 ## Connections
 
+> The desktop client is a single-user local admin and does not show the **Allow ordinary users to use IM** switch; it also has no inbound Webhook route, so **Advanced (Webhook fallback)** and **Public base URL** are hidden there. On Web / standalone, **Public base URL** is visible to admins only; ordinary users do not see it.
+
 Four tabs: **WeChat / Feishu / WeCom / DingTalk**. For each channel, tick **Enabled** first, then pick a connection method:
 
 | Method | Description |
 | --- | --- |
 | **Scan to connect** | Confirm by scanning with the matching app (WeChat QR login only works on desktop) |
 | **Enter credentials** | Feishu: App ID / App Secret; WeCom: Bot ID / Bot Secret / WSS URL; DingTalk: Client ID (AppKey) / Client Secret; WeChat has no manual entry, QR only |
-| **Advanced (Webhook fallback)** | Feishu / WeCom / DingTalk can switch to Webhook callback mode (needs the public base URL below) |
+| **Advanced (Webhook fallback)** | Web / standalone only; Feishu / WeCom / DingTalk can switch to Webhook callback mode (needs the public base URL below). Hidden on desktop |
 
 "Shared settings" apply to every channel:
 
@@ -132,8 +135,9 @@ Four tabs: **WeChat / Feishu / WeCom / DingTalk**. For each channel, tick **Enab
 | --- | --- |
 | **IM outbound** | Controls messages pushed to IM while the agent runs; the final reply is always sent, and tool progress only announces "started" |
 | **Session reset (min)** | How long idle before a new session starts, **default 60**, `0` disables it; you can also start a new one by hand in IM with `/new`, `/reset` or "new chat" |
-| **Public base URL** | Used to build the platform callback URL when a channel uses Webhook mode |
-| **Pairing approval** | With the pairing DM policy, strangers get a pairing code; enter and approve it here |
+| **Public base URL** | Used to build the platform callback URL when a channel uses Webhook mode; Web / standalone admins only, hidden on desktop and for ordinary users |
+| **Allow ordinary users to use IM** | In **Shared settings**; Web / standalone admins only; off by default. When enabled, ordinary users can also see and configure their own IM channels. Hidden on desktop |
+| **Pairing approval** | With the pairing DM policy, the first direct-message sender gets a pairing code; the channel owner enters and approves it here, activating the whole channel |
 
 ## Skills, plugins, MCP
 

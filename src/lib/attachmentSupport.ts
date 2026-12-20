@@ -1,4 +1,5 @@
 import { t } from '../i18n'
+import type { ComposerAttachment } from '../types/chat'
 
 /** No MIME filter — user may attach from any folder and any file type. */
 export const CHAT_ATTACHMENT_ACCEPT = '*/*'
@@ -118,6 +119,31 @@ export function dataUrlToBase64(dataUrl: string): string {
 
 export function isLargeComposerVideo(sizeBytes: number): boolean {
   return sizeBytes > COMPOSER_VIDEO_ADVISORY_BYTES
+}
+
+/** Whether a composer attachment has a persisted source and can be sent. */
+export function isComposerAttachmentSendable(
+  att: Pick<
+    ComposerAttachment,
+    'kind' | 'uploadState' | 'remoteUrl' | 'storageRelPath' | 'localSourcePath'
+  >
+): boolean {
+  if (
+    att.uploadState === 'compressing' ||
+    att.uploadState === 'uploading' ||
+    att.uploadState === 'pending' ||
+    att.uploadState === 'error'
+  ) {
+    return false
+  }
+  if (att.kind === 'video') {
+    return !!(
+      att.remoteUrl?.trim() ||
+      att.storageRelPath?.trim() ||
+      att.localSourcePath?.trim()
+    )
+  }
+  return !!att.storageRelPath?.trim()
 }
 
 /** Confirm dialog when video exceeds advisory size — user must agree before code compress + upload. */

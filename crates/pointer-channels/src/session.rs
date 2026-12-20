@@ -1,15 +1,23 @@
-use crate::config::DynamicAgentsConfig;
+use crate::config::{DynamicAgentsConfig, OwnerId};
 use crate::traits::InboundMessage;
 
 pub const SESSION_PEER_MAIN: &str = "_main";
 pub const SESSION_PEER_GROUP: &str = "_group";
 
-pub fn conversation_id(msg: &InboundMessage, dynamic: Option<&DynamicAgentsConfig>) -> String {
+/// Account segment in an IM conversation id: `<ownerSegment>~<accountId>`.
+/// Legacy ids (before owner isolation) have no `~`.
+pub fn scoped_account_segment(owner: &OwnerId, account_id: &str) -> String {
+    format!("{}~{}", owner.path_segment(), account_id)
+}
+
+pub fn conversation_id(
+    owner: &OwnerId,
+    msg: &InboundMessage,
+    dynamic: Option<&DynamicAgentsConfig>,
+) -> String {
     let peer = resolve_session_peer(msg, dynamic);
-    format!(
-        "{}:{}:{}:{}",
-        msg.channel, msg.account_id, msg.conversation_key, peer
-    )
+    let account = scoped_account_segment(owner, &msg.account_id);
+    format!("{}:{}:{}:{}", msg.channel, account, msg.conversation_key, peer)
 }
 
 pub fn resolve_session_peer(msg: &InboundMessage, dynamic: Option<&DynamicAgentsConfig>) -> String {
@@ -111,10 +119,14 @@ mod tests {
         }
     }
 
+    fn owner() -> OwnerId {
+        OwnerId::new("u1")
+    }
+
     #[test]
     fn legacy_group_session_is_per_sender() {
         let msg = sample_msg(true, "user_a", "chat1");
-        let id = conversation_id(&msg, None);
+        let id = conversation_id(&owner(), &msg, None);
         assert!(id.ends_with(":user_a"));
     }
 
@@ -122,25 +134,29 @@ mod tests {
     fn dynamic_group_session_is_shared() {
         let msg = sample_msg(true, "user_a", "chat1");
         let cfg = dynamic_cfg();
-        let id = conversation_id(&msg, Some(&cfg));
+        let id = conversation_id(&owner(), &msg, Some(&cfg));
         assert!(id.ends_with(":_group"));
         let msg_b = sample_msg(true, "user_b", "chat1");
-        assert_eq!(conversation_id(&msg, Some(&cfg)), conversation_id(&msg_b, Some(&cfg)));
+        assert_eq!(
+            conversation_id(&owner(), &msg, Some(&cfg)),
+            conversation_id(&owner(), &msg_b, Some(&cfg))
+        );
     }
 
     #[test]
     fn dynamic_dm_session_is_per_user() {
         let cfg = dynamic_cfg();
-        let a = conversation_id(&sample_msg(false, "u1", "u1"), Some(&cfg));
-        let b = conversation_id(&sample_msg(false, "u2", "u2"), Some(&cfg));
+        let a = conversation_id(&owner(), &sample_msg(false, "u1", "u1"), Some(&cfg));
+        let b = conversation_id(&owner(), &sample_msg(false, "u2", "u2"), Some(&cfg));
         assert_ne!(a, b);
     }
 
     #[test]
     fn dynamic_admin_uses_main_session() {
         let cfg = dynamic_cfg();
-        let admin = conversation_id(&sample_msg(true, "admin1", "chat1"), Some(&cfg));
-        let dm_admin = conversation_id(&sample_msg(false, "admin1", "admin1"), Some(&cfg));
+        let admin = conversation_id(&owner(), &sample_msg(true, "admin1", "chat1"), Some(&cfg));
+        let dm_admin =
+            conversation_id(&owner(), &sample_msg(false, "admin1", "admin1"), Some(&cfg));
         assert!(admin.ends_with(":_main"));
         assert!(dm_admin.ends_with(":_main"));
     }
@@ -163,5 +179,15 @@ mod tests {
         let cfg = dynamic_cfg();
         let msg = sample_msg(false, "user_a", "user_a");
         assert_eq!(im_session_user_id(&msg, &cfg), "user_a");
+    }
+
+    #[test]
+    fn conversation_id_is_isolated_per_owner() {
+        let msg = sample_msg(false, "user_a", "user_a");
+        let a = conversation_id(&OwnerId::new("owner-a"), &msg, None);
+        let b = conversation_id(&OwnerId::new("owner-b"), &msg, None);
+        assert_ne!(a, b);
+        assert!(a.contains(&OwnerId::new("owner-a").path_segment()));
+        assert!(b.contains(&OwnerId::new("owner-b").path_segment()));
     }
 }

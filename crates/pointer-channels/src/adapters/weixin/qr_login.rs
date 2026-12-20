@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use super::ilink_client::{parse_login_info, ILinkClient, WeixinCredentials};
+use crate::config::{OwnerId, ScopedAccountKey};
 use crate::credentials::save_encrypted_json;
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,8 +29,9 @@ impl QrLoginState {
         }
     }
 
-    pub async fn start(&self, account_id: &str) -> Result<QrLoginSession> {
+    pub async fn start(&self, owner: &OwnerId, account_id: &str) -> Result<QrLoginSession> {
         let client = ILinkClient::new(
+            owner.clone(),
             account_id.to_string(),
             WeixinCredentials {
                 bot_token: String::new(),
@@ -56,32 +58,44 @@ impl QrLoginState {
             qrcode_png_base64: png_b64,
             status: "pending".into(),
         };
+        let key = session_key(owner, account_id);
         self.sessions
             .write()
             .await
-            .insert(account_id.to_string(), session.clone());
+            .insert(key, session.clone());
 
         let sessions = self.sessions.clone();
+        let owner = owner.clone();
         let aid = account_id.to_string();
         tokio::spawn(async move {
-            if let Err(e) = poll_until_done(sessions, &aid, &qrcode_token).await {
+            if let Err(e) = poll_until_done(sessions, owner, &aid, &qrcode_token).await {
                 log::error!("weixin qr poll failed account={aid}: {e:#}");
             }
         });
         Ok(session)
     }
 
-    pub async fn get(&self, account_id: &str) -> Option<QrLoginSession> {
-        self.sessions.read().await.get(account_id).cloned()
+    pub async fn get(&self, owner: &OwnerId, account_id: &str) -> Option<QrLoginSession> {
+        self.sessions
+            .read()
+            .await
+            .get(&session_key(owner, account_id))
+            .cloned()
     }
+}
+
+fn session_key(owner: &OwnerId, account_id: &str) -> String {
+    ScopedAccountKey::new(owner.clone(), "weixin", account_id).namespace()
 }
 
 async fn poll_until_done(
     sessions: Arc<RwLock<HashMap<String, QrLoginSession>>>,
+    owner: OwnerId,
     account_id: &str,
     qrcode: &str,
 ) -> Result<()> {
     let client = ILinkClient::new(
+        owner.clone(),
         account_id.to_string(),
         WeixinCredentials {
             bot_token: String::new(),
@@ -99,24 +113,27 @@ async fn poll_until_done(
             .unwrap_or("wait");
         if status == "confirmed" {
             let creds = parse_login_info(&resp)?;
-            save_encrypted_json("weixin", account_id, &creds)?;
+            save_encrypted_json(&owner, "weixin", account_id, &creds)?;
+            let key = session_key(&owner, account_id);
             let mut guard = sessions.write().await;
-            if let Some(s) = guard.get_mut(account_id) {
+            if let Some(s) = guard.get_mut(&key) {
                 s.status = "confirmed".into();
             }
             log::info!("weixin login confirmed account={account_id}");
             return Ok(());
         }
         if status == "scaned" {
+            let key = session_key(&owner, account_id);
             let mut guard = sessions.write().await;
-            if let Some(s) = guard.get_mut(account_id) {
+            if let Some(s) = guard.get_mut(&key) {
                 s.status = "scanned".into();
             }
             continue;
         }
         if status == "expired" || status == "failed" {
+            let key = session_key(&owner, account_id);
             let mut guard = sessions.write().await;
-            if let Some(s) = guard.get_mut(account_id) {
+            if let Some(s) = guard.get_mut(&key) {
                 s.status = status.into();
             }
             return Err(anyhow::anyhow!("qr login {status}"));

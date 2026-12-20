@@ -1,6 +1,7 @@
 ﻿//! Mirror agent stream events to IM customers during a channel dispatch run.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use anyhow::Result;
 use pointer_core::models::StreamEvent;
@@ -9,8 +10,8 @@ use crate::chart_outbound::materialize_chartjs_fences_for_im;
 use crate::config::ImOutboundConfig;
 use crate::outbound_reply::{im_outbound_reply_source, split_reply_media};
 use crate::outbound_resolve::{
-    format_im_download_link_message, outbound_media_env, resolve_im_outbound_media,
-    try_im_download_link_for_path, ImOutboundMediaDelivery,
+    format_im_download_link_message, outbound_media_env, outbound_media_snapshot,
+    resolve_im_outbound_media, try_im_download_link_for_path, ImOutboundMediaDelivery,
 };
 use crate::traits::{ChannelPlugin, OutboundContext};
 
@@ -20,7 +21,8 @@ pub struct ImStreamOutbound<'a> {
     plugin: &'a ChannelPlugin,
     outbound: OutboundContext,
     cfg: ImOutboundConfig,
-    conv_id: String,
+    desktop_conv_id: String,
+    workspace_root: PathBuf,
     sent_message_ids: HashSet<String>,
     sent_media: HashSet<String>,
     /// Dedup start notifications per tool_call_id.
@@ -34,13 +36,15 @@ impl<'a> ImStreamOutbound<'a> {
         plugin: &'a ChannelPlugin,
         outbound: OutboundContext,
         cfg: ImOutboundConfig,
-        conv_id: String,
+        desktop_conv_id: String,
+        workspace_root: PathBuf,
     ) -> Self {
         Self {
             plugin,
             outbound,
             cfg,
-            conv_id,
+            desktop_conv_id,
+            workspace_root,
             sent_message_ids: HashSet::new(),
             sent_media: HashSet::new(),
             tool_started_notified: HashSet::new(),
@@ -81,6 +85,19 @@ impl<'a> ImStreamOutbound<'a> {
 
     /// Send any reply text/media not already pushed during the stream.
     pub async fn finish(&mut self, reply_text: &str) -> Result<bool> {
+        if let Some(snapshot) =
+            outbound_media_snapshot(&self.desktop_conv_id, &self.workspace_root)
+        {
+            let reply_text = reply_text.to_string();
+            return pointer_core::env::session_snapshot::run_scoped(snapshot, async move {
+                self.finish_inner(&reply_text).await
+            })
+            .await;
+        }
+        self.finish_inner(reply_text).await
+    }
+
+    async fn finish_inner(&mut self, reply_text: &str) -> Result<bool> {
         let reply_text = materialize_chartjs_fences_for_im(reply_text);
         let (visible_text, media_refs) = split_reply_media(&reply_text);
         let mut sent_any = false;
@@ -182,6 +199,19 @@ impl<'a> ImStreamOutbound<'a> {
     }
 
     async fn send_visible_chunk(&mut self, raw: &str) -> Result<bool> {
+        if let Some(snapshot) =
+            outbound_media_snapshot(&self.desktop_conv_id, &self.workspace_root)
+        {
+            let raw = raw.to_string();
+            return pointer_core::env::session_snapshot::run_scoped(snapshot, async move {
+                self.send_visible_chunk_inner(&raw).await
+            })
+            .await;
+        }
+        self.send_visible_chunk_inner(raw).await
+    }
+
+    async fn send_visible_chunk_inner(&mut self, raw: &str) -> Result<bool> {
         let raw = materialize_chartjs_fences_for_im(raw);
         let (visible, media_refs) = split_reply_media(&raw);
         let mut sent_any = false;
@@ -202,7 +232,7 @@ impl<'a> ImStreamOutbound<'a> {
     async fn send_media_refs(&mut self, media_refs: &[String]) -> Result<bool> {
         // 出站媒体的读取面按**会话**解析（沙箱档位下附件在容器里）；解析不到会话
         // 才用宿主环境——IM 出站是系统功能，见 `outbound_media_env`。
-        let env = outbound_media_env(Some(self.conv_id.as_str()));
+        let env = outbound_media_env(Some(self.desktop_conv_id.as_str()));
         let mut sent_any = false;
         for raw_path in media_refs {
             if !self.sent_media.insert(raw_path.clone()) {
@@ -218,7 +248,7 @@ impl<'a> ImStreamOutbound<'a> {
                     {
                         log::error!(
                             "channel outbound media failed conv={} path={raw_path}: {e:#}",
-                            self.conv_id
+                            self.desktop_conv_id
                         );
                         if let Ok(ImOutboundMediaDelivery::DownloadLink {
                             url,
@@ -237,14 +267,14 @@ impl<'a> ImStreamOutbound<'a> {
                                 Ok(()) => {
                                     log::info!(
                                         "channel outbound media fell back to download link conv={} path={raw_path}",
-                                        self.conv_id
+                                        self.desktop_conv_id
                                     );
                                     sent_any = true;
                                 }
                                 Err(link_err) => {
                                     log::error!(
                                         "channel outbound download-link fallback failed conv={} path={raw_path}: {link_err:#}",
-                                        self.conv_id
+                                        self.desktop_conv_id
                                     );
                                 }
                             }
@@ -267,7 +297,7 @@ impl<'a> ImStreamOutbound<'a> {
                     {
                         log::error!(
                             "channel outbound download-link failed conv={} path={raw_path}: {e:#}",
-                            self.conv_id
+                            self.desktop_conv_id
                         );
                     } else {
                         sent_any = true;
@@ -276,7 +306,7 @@ impl<'a> ImStreamOutbound<'a> {
                 Err(e) => {
                     log::error!(
                         "channel outbound media resolve failed conv={} path={raw_path}: {e:#}",
-                        self.conv_id
+                        self.desktop_conv_id
                     );
                 }
             }

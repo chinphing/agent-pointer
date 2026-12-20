@@ -14,6 +14,8 @@ const MAX_PENDING_OUTPUT_CHARS = 256_000
 
 export type WorkspaceConsoleTab = ConsoleSessionInfo & {
   output: string
+  /** `output[0]` 在整条会话输出流中的绝对字符偏移（输出被截断时递增）。 */
+  outputBaseOffset: number
   exited: boolean
   error: string
 }
@@ -48,7 +50,10 @@ export const useConsoleStore = defineStore('workspaceConsole', () => {
       if (!text) continue
       const tab = tabs.value.find(item => item.id === sessionId)
       if (!tab) continue
-      tab.output = trimOutput(`${tab.output}${text}`)
+      const combined = `${tab.output}${text}`
+      const next = trimOutput(combined)
+      tab.outputBaseOffset += combined.length - next.length
+      tab.output = next
     }
   }
 
@@ -107,6 +112,7 @@ export const useConsoleStore = defineStore('workspaceConsole', () => {
       ...info,
       workspaceRoot,
       output: '',
+      outputBaseOffset: 0,
       exited: false,
       error: ''
     }

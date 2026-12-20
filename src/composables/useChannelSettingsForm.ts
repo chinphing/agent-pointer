@@ -54,13 +54,13 @@ export function useChannelSettingsForm() {
   }
 
   const CHANNEL_TABS = computed(() => [
-    { id: 'weixin' as ChannelTab, label: t('settings.channels.brands.weixin') },
     { id: 'feishu' as ChannelTab, label: t('settings.channels.brands.feishu') },
     { id: 'wecom' as ChannelTab, label: t('settings.channels.brands.wecom') },
-    { id: 'dingtalk' as ChannelTab, label: t('settings.channels.brands.dingtalk') }
+    { id: 'dingtalk' as ChannelTab, label: t('settings.channels.brands.dingtalk') },
+    { id: 'weixin' as ChannelTab, label: t('settings.channels.brands.weixin') }
   ])
 
-  const activeTab = ref<ChannelTab>('weixin')
+  const activeTab = ref<ChannelTab>('feishu')
 
   const weixinQr = ref('')
   const weixinLoginStatus = ref('')
@@ -669,7 +669,10 @@ export function useChannelSettingsForm() {
     if (!pairingCode.value.trim()) return
     pairingSuccess.value = ''
     try {
-      const channel = await approveChannelPairingAny('default', pairingCode.value.trim())
+      const channel = await approveChannelPairingAny(
+        'default',
+        pairingCode.value.trim()
+      )
       pairingCode.value = ''
       error.value = ''
       const label = CHANNEL_TABS.value.find(tab => tab.id === channel)?.label ?? channel

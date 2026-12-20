@@ -340,6 +340,14 @@ mod tests {
     }
 
     #[test]
+    fn resolve_falls_back_to_cached_token_without_reply_context() {
+        let owner = OwnerId::local_admin();
+        set(&owner, "acct3", "u3@im.wechat", "cached-token");
+        let got = resolve_token(&owner, "acct3", "u3@im.wechat", None).unwrap();
+        assert_eq!(got, "cached-token");
+    }
+
+    #[test]
     fn token_from_getconfig_response_reads_alternate_shapes() {
         use serde_json::json;
 

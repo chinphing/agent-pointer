@@ -26,6 +26,7 @@ use crate::im_delivery::{
 };
 use crate::im_mirror::mirror_delivery_to_im_session;
 use crate::outbound_reply::split_reply_media;
+use crate::outbound_resolve::outbound_media_snapshot;
 
 /// Hook id / ordering. Sorts after the builtin lifecycle log hook
 /// (`_10_lifecycle_log`) so the run-finished log line precedes delivery logs.
@@ -120,7 +121,21 @@ impl ImDeliverHook {
         }
 
         let content = materialize_chartjs_fences_for_im(&content);
-        let (visible, media_refs) = split_reply_media(&content);
+        let workspace_root = ctx
+            .state
+            .session_index
+            .workspace_root(&ctx.conversation_id)
+            .unwrap_or_default();
+        let snapshot =
+            outbound_media_snapshot(&ctx.conversation_id, std::path::Path::new(&workspace_root));
+        let (visible, media_refs) = if let Some(snapshot) = snapshot.clone() {
+            pointer_core::env::session_snapshot::run_scoped(snapshot, async {
+                split_reply_media(&content)
+            })
+            .await
+        } else {
+            split_reply_media(&content)
+        };
         if visible.trim().is_empty() && media_refs.is_empty() {
             log::info!(
                 "im_deliver_hook: run_id={} empty reply after media split; skipping",
@@ -175,11 +190,19 @@ impl ImDeliverHook {
             let channel = ctx_out.channel.clone();
             let account = ctx_out.account_id.clone();
             let recipient = ctx_out.recipient_id.clone();
-            match self
-                .gateway
-                .send_outbound_explicit(&ctx_out, Some(&visible), &media_refs)
+            let send_result = if let Some(snapshot) = snapshot.clone() {
+                pointer_core::env::session_snapshot::run_scoped(snapshot, async {
+                    self.gateway
+                        .send_outbound_explicit(&ctx_out, Some(&visible), &media_refs)
+                        .await
+                })
                 .await
-            {
+            } else {
+                self.gateway
+                    .send_outbound_explicit(&ctx_out, Some(&visible), &media_refs)
+                    .await
+            };
+            match send_result {
                 Ok(()) => {
                     ok += 1;
                     log::info!(

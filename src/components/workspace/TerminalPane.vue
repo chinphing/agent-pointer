@@ -44,7 +44,8 @@ let resizeObserver: ResizeObserver | null = null
 let themeObserver: MutationObserver | null = null
 let opening: Promise<void> | null = null
 let renderedSessionId = ''
-let renderedOutputLength = 0
+/** 已写入 xterm 的绝对字符偏移（与 tab.outputBaseOffset 同一坐标系）。 */
+let renderedOutputOffset = 0
 let removeSelectionGuard: (() => void) | null = null
 let imeGuard: TerminalImeGuard | null = null
 /** True between primary-button mousedown and mouseup on the terminal. */
@@ -270,18 +271,25 @@ async function renderTab() {
     // any pending writes from the old tab.
     terminal.write('\x1b[2J\x1b[3J\x1b[H')
     renderedSessionId = ''
-    renderedOutputLength = 0
+    renderedOutputOffset = 0
     return
   }
-  if (renderedSessionId !== current.id || renderedOutputLength > current.output.length) {
+  if (renderedSessionId !== current.id) {
     terminal.write('\x1b[2J\x1b[3J\x1b[H')
     renderedSessionId = current.id
-    renderedOutputLength = 0
+    renderedOutputOffset = 0
   }
-  const pending = current.output.slice(renderedOutputLength)
+  // output 是滚动窗口，头部截断只推进 outputBaseOffset，不影响已渲染的绝对偏移。
+  // 若渲染落后到已丢弃区间，从当前窗口开头补写；否则只写尚未渲染的增量。
+  const relativeStart = Math.max(0, renderedOutputOffset - current.outputBaseOffset)
+  if (relativeStart >= current.output.length) {
+    renderedOutputOffset = current.outputBaseOffset + current.output.length
+    return
+  }
+  const pending = current.output.slice(relativeStart)
   if (!pending) return
   terminal.write(pending)
-  renderedOutputLength = current.output.length
+  renderedOutputOffset = current.outputBaseOffset + current.output.length
 }
 
 async function boot() {
@@ -300,10 +308,9 @@ async function boot() {
         cleanedSessionIds.add(current.id)
         if (paneVisible.value) {
           await waitForOutputSettled(current)
-          const baseLen = current.output.length
           terminal.write('\x1b[2J\x1b[3J\x1b[H')
           renderedSessionId = current.id
-          renderedOutputLength = baseLen
+          renderedOutputOffset = current.outputBaseOffset + current.output.length
           await consoleStore.write(current.id, '\x0c')
         }
       }
@@ -348,7 +355,7 @@ watch(() => props.tabId, async (next) => {
     terminal.write('\x1b[2J\x1b[3J\x1b[H')
   }
   renderedSessionId = ''
-  renderedOutputLength = 0
+  renderedOutputOffset = 0
 })
 watch(() => paneVisible.value, async (visible) => {
   if (!visible || !props.tabId) return

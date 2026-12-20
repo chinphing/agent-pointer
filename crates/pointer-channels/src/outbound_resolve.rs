@@ -2,6 +2,8 @@
 
 use anyhow::{Context, Result};
 use pointer_core::env::{Environment, EnvKind};
+use pointer_core::env::session_snapshot::SessionSnapshot;
+use pointer_core::media::media_marker::split_attachment_id_query;
 use pointer_core::media::path_hint::MEDIA_URI_SCHEME;
 use pointer_core::media::public_download::{
     configured_ttl_secs, issue_download_token, PUBLIC_DOWNLOAD_MAX_BYTES,
@@ -244,14 +246,61 @@ trait OutboundMediaIo {
 /// 出站媒体该用哪个环境：**调用方显式解析**，不在读取层按线程本地猜。
 ///
 /// 有会话就按会话环境（沙箱档位下附件在容器里，宿主 `std::fs` 读不到）；没有会话
-/// 用宿主环境——IM 出站是系统功能（webhook 入站回复 / 手动 API / 定时任务），
-/// 不属于任何回合，附件落在宿主应用数据目录。理由写在调用点，不藏在读取层。
+/// 优先使用显式会话快照（IM 出站 / cron 交付会 `run_scoped` 恢复）；没有快照时
+/// 再按 conversation_id 找会话环境，最后回落到宿主环境。
 pub fn outbound_media_env(conversation_id: Option<&str>) -> Arc<dyn Environment> {
+    if let Some(session) = pointer_core::env::current_session() {
+        return session.environment();
+    }
     conversation_id
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .and_then(pointer_core::env::session_env::env_for_conversation)
         .unwrap_or_else(pointer_core::env::host_env)
+}
+
+/// 为 IM 出站恢复会话快照，让 `MEDIA:` 解析和媒体读取都能按会话环境执行。
+///
+/// IM 回合出站（`collect` / `finish`）和 cron 交付跑在回合快照之外；没有快照时
+/// `split_reply_media` 会把 guest 路径判成不可解析，原样当文本发出去。
+pub fn outbound_media_snapshot(
+    conversation_id: &str,
+    workspace_root: &Path,
+) -> Option<SessionSnapshot> {
+    let conversation_id = conversation_id.trim();
+    if conversation_id.is_empty() {
+        return None;
+    }
+    let session = pointer_core::env::session_env::session_env_for_conversation(conversation_id)?;
+    let workspace_root = if workspace_root.as_os_str().is_empty() {
+        session.workspace_root().to_path_buf()
+    } else {
+        workspace_root.to_path_buf()
+    };
+    Some(SessionSnapshot::new(
+        conversation_id,
+        "",
+        session,
+        workspace_root,
+    ))
+}
+
+/// 用工具上下文构造快照，供 `block_in_place` 之后仍需要会话环境的出站调用使用。
+pub fn outbound_media_snapshot_from_ctx(
+    ctx: &pointer_core::session_ctx::SessionCtx,
+) -> Option<SessionSnapshot> {
+    let session = pointer_core::env::SessionEnv::wrap(
+        ctx.user_id(),
+        ctx.conversation_id(),
+        ctx.io_arc(),
+    )
+    .ok()?;
+    Some(SessionSnapshot::new(
+        ctx.conversation_id(),
+        ctx.user_id(),
+        session,
+        ctx.workspace(),
+    ))
 }
 
 /// 生产实现：**按环境档位**选读取面，不按路径长相猜。
@@ -319,10 +368,11 @@ fn resolve_outbound_target(raw: &str) -> Result<(String, PathBuf)> {
         .strip_prefix(MEDIA_URI_SCHEME)
         .map(str::trim)
         .unwrap_or(trimmed);
+    let (rel, _) = split_attachment_id_query(rel);
 
-    let path = resolve_local_media_path(rel)
+    let path = resolve_local_media_path(&rel)
         .with_context(|| format!("resolve outbound media {trimmed}"))?;
-    Ok((rel.to_string(), path))
+    Ok((rel, path))
 }
 
 /// 读取已解析的出站文件：目录检查、可投递性、字节、MIME。
@@ -1060,6 +1110,59 @@ mod tests {
 
         let _ = fs::remove_file(&file);
         let _ = fs::remove_dir_all(root.join(format!("{GENERATED_MEDIA_PREFIX}_token_test")));
+    }
+
+    /// IM 出站没有线程会话时，显式 `SessionSnapshot` 应让 guest MEDIA 路径可解析，
+    /// 并剥离 `?attachmentId=`。
+    #[tokio::test]
+    async fn snapshot_resolves_guest_media_and_strips_attachment_id() {
+        use pointer_core::env::{Mount, SessionEnv, SessionScope};
+
+        let app_data = app_data_dir().expect("app data dir");
+        let key = "_outbound_snapshot_test";
+        let data_host = app_data.join("users").join(key).join("data");
+        let workspace = "/home/pointer/.pointer/workspaces/default";
+        let guest = format!("{workspace}/hello.txt");
+        fs::create_dir_all(&data_host).expect("create data host");
+        let env = FakeSandboxEnv::with_mounts(PathMap::new(vec![Mount::new(
+            data_host.clone(),
+            "/home/pointer/.pointer",
+            false,
+        )]));
+        env.write_file(Path::new(&guest), b"hello").expect("write guest file");
+
+        let session = SessionEnv::try_new(
+            env.as_env(),
+            SessionScope {
+                id: "c:conv-snapshot".into(),
+                home_host: data_host.join("home"),
+                data_host: data_host.clone(),
+            },
+        )
+        .expect("session env");
+        let session_env = session.environment();
+        let snapshot = SessionSnapshot::new("conv-snapshot", "", session, workspace);
+        let raw = format!("{guest}?attachmentId=abc");
+        let (visible, refs) = pointer_core::env::session_snapshot::run_scoped(
+            snapshot.clone(),
+            async { pointer_core::media::outbound_reply::split_reply_media(&format!("MEDIA:{raw}")) },
+        )
+        .await;
+        assert_eq!(visible, "", "resolved MEDIA marker must be removed from visible text");
+        assert_eq!(refs, vec![raw.clone()]);
+        let resolved = pointer_core::env::session_snapshot::run_scoped(snapshot, async {
+            resolve_im_outbound_media(&raw, &session_env)
+        })
+        .await
+        .expect("snapshot resolves guest media");
+        match resolved {
+            ImOutboundMediaDelivery::Direct(media) => {
+                assert_eq!(media.bytes, b"hello");
+                assert_eq!(media.file_name, "hello.txt");
+            }
+            other => panic!("unexpected delivery: {other:?}"),
+        }
+        let _ = fs::remove_dir_all(app_data.join("users").join(key));
     }
 
     /// 为什么不用 `data:` / `home:` 会话相对路径签 token：签发端那条分支要求当前

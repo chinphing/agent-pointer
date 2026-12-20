@@ -30,7 +30,7 @@ Two storage layers: `share_settings.json` (shared; admin-maintained, includes AP
 | **Models** | Providers and tier mapping | Platform services and custom services, parameters and capabilities. See [Configuring model services](model-providers.md) |
 | **System** | UI, desktop, and runtime | Display, notifications, desktop automation, media generation, runtime, execution, tool permissions |
 | **Automation** | Schedules and webhooks | The scheduled task list and creation; webhook sources. See [scheduled-tasks.md](scheduled-tasks.md) |
-| **Connections** | WeChat / Feishu / WeCom / DingTalk | IM channel QR or manual setup, session reset, public URL, pairing approval |
+| **Connections** | Feishu / WeCom / DingTalk / WeChat | IM channel QR or manual setup, session reset, public URL, pairing approval |
 | **Skills** | Enable and manage skills | Enable/disable skills per agent, filter by source, import a zip |
 | **Plugins** | Manage Pointer plugins | Enable, authorize, uninstall, import from a folder or ZIP |
 | **MCP** | External tool servers | Adding, editing and deleting external MCP services, tool list, refresh and restart |
@@ -121,7 +121,7 @@ Content returned from a tool to the AI is capped — past the cap only the trunc
 
 > The desktop client is a single-user local admin and does not show the **Allow ordinary users to use IM** switch; it also has no inbound Webhook route, so **Advanced (Webhook fallback)** and **Public base URL** are hidden there. On Web / standalone, **Public base URL** is visible to admins only; ordinary users do not see it.
 
-Four tabs: **WeChat / Feishu / WeCom / DingTalk**. For each channel, tick **Enabled** first, then pick a connection method:
+Four tabs: **Feishu / WeCom / DingTalk / WeChat**. For each channel, tick **Enabled** first, then pick a connection method:
 
 | Method | Description |
 | --- | --- |

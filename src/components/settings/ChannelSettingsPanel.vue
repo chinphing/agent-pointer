@@ -410,8 +410,12 @@ defineExpose({ save })
                 <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
               </button>
             </div>
-            <div class="common-aside-controls common-pair-controls">
-              <input v-model="pairingCode" :placeholder="t('settings.channels.pairingCode')" class="field min-w-0 flex-1" />
+            <div class="flex flex-wrap items-center gap-2">
+              <input
+                v-model="pairingCode"
+                :placeholder="t('settings.channels.pairingCode')"
+                class="field min-w-0 flex-1"
+              />
               <button type="button" class="btn-primary btn-compact shrink-0" @click="approvePairingAuto">
                 {{ t('settings.channels.approve') }}
               </button>

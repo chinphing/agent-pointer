@@ -30,6 +30,7 @@ use crate::config::OwnerId;
 use crate::gateway::ChannelGateway;
 use crate::im_delivery::resolve_delivery_targets;
 use crate::outbound_reply::split_reply_media;
+use crate::outbound_resolve::outbound_media_snapshot_from_ctx;
 
 const IM_SEND_MD: &str = include_str!("prompts/im_send.md");
 const IM_SEND_DOC_SOURCE: &str = "tools/im_send/prompts/im_send.md";
@@ -122,16 +123,26 @@ fn dispatch(
             )
         })
         .collect();
+    let snapshot = outbound_media_snapshot_from_ctx(ctx);
     let outcome = tokio::task::block_in_place(|| {
         tokio::runtime::Handle::current().block_on(async move {
             let total = targets_clone.len();
             let mut ok = 0usize;
             let mut errors: Vec<String> = Vec::new();
             for (channel, account, ctx, body, media) in targets_clone {
-                match gateway
-                    .send_outbound_explicit(&ctx, Some(&body), &media)
+                let send_result = if let Some(snapshot) = snapshot.clone() {
+                    pointer_core::env::session_snapshot::run_scoped(snapshot, async {
+                        gateway
+                            .send_outbound_explicit(&ctx, Some(&body), &media)
+                            .await
+                    })
                     .await
-                {
+                } else {
+                    gateway
+                        .send_outbound_explicit(&ctx, Some(&body), &media)
+                        .await
+                };
+                match send_result {
                     Ok(()) => {
                         ok += 1;
                         log::info!(

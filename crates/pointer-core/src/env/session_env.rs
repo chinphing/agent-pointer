@@ -849,6 +849,18 @@ pub fn env_for_conversation(conversation_id: &str) -> Option<Arc<dyn Environment
     cached_docker_hit(&cache_id).map(|hit| hit as Arc<dyn Environment>)
 }
 
+/// 按会话查已建好的 [`SessionEnv`]（不依赖线程局部）。
+///
+/// 给需要显式恢复会话作用域的入口用（IM 出站、cron 交付等）：
+/// 这些入口跑在回合快照之外，但会话环境仍在缓存里。
+pub fn session_env_for_conversation(conversation_id: &str) -> Option<SessionEnv> {
+    if let Some(local) = cached_local(conversation_id) {
+        return Some(local);
+    }
+    let env = env_for_conversation(conversation_id)?;
+    SessionEnv::wrap("", conversation_id, env).ok()
+}
+
 /// 只查不碰：命中不刷新 `last_used`。
 ///
 /// 给面板轮询用——面板每隔几秒问一次"有没有桌面"，如果按普通查询算活跃，

@@ -234,6 +234,11 @@ pub struct ChannelAccountConfig {
     /// Empty when unknown; used only for UI labels.
     #[serde(default, rename = "homeDisplayName")]
     pub home_display_name: String,
+    /// The channel owner's own private-chat sender id (e.g. Feishu open_id).
+    /// Only this sender's DM session maps to the Pointer owner account; other
+    /// senders keep their own isolated sessions. Empty = no owner mapping.
+    #[serde(default, rename = "ownerSenderId")]
+    pub owner_sender_id: String,
     /// Opaque per-account webhook route token. New webhook URLs use
     /// `/webhooks/<channel>/<webhookToken>` and never expose owner/account ids.
     #[serde(default, rename = "webhookToken")]
@@ -751,6 +756,15 @@ mod tests {
         assert!(cfg.dm_create_agent);
         assert!(cfg.group_enabled);
         assert!(cfg.admin_users.is_empty());
+    }
+
+    #[test]
+    fn owner_sender_id_roundtrips_camel_case() {
+        let cfg: ChannelAccountConfig =
+            serde_json::from_str(r#"{"ownerSenderId":"ou_owner"}"#).unwrap();
+        assert_eq!(cfg.owner_sender_id, "ou_owner");
+        let value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(value["ownerSenderId"], "ou_owner");
     }
 
     #[test]

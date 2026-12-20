@@ -163,11 +163,15 @@ pub fn ctx_for_entry(path: &Path) -> Result<SessionCtx> {
         .or_else(|| snapshot.as_ref().map(|s| s.session().clone()))
     {
         if crate::env::session_env::session_env_matches_user(&session, &session_user_id) {
+            let workspace = snapshot
+                .as_ref()
+                .map(|s| s.workspace_root().to_path_buf())
+                .unwrap_or_else(|| session.workspace_root().to_path_buf());
             return Ok(SessionCtx::new(
                 session.environment(),
                 session_user_id,
                 conversation_id,
-                session.workspace_root(),
+                workspace,
             ));
         }
         log::info!(

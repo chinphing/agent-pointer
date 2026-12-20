@@ -113,6 +113,18 @@ describe('IM 设置页的 Web / 桌面差异', () => {
     expect(host.querySelector('input[placeholder="配对码"]')).not.toBeNull()
   })
 
+  it('通道 Tab 顺序为飞书、企微、钉钉、微信，默认选中飞书', async () => {
+    runtimeState.tauri = false
+    const host = mountPanel()
+    await settle()
+
+    const tabs = [...host.querySelectorAll('.channel-tabs button')].map(el =>
+      el.textContent?.trim()
+    )
+    expect(tabs).toEqual(['飞书', '企微', '钉钉', '微信'])
+    expect(host.querySelector('.channel-tabs button.active')?.textContent?.trim()).toBe('飞书')
+  })
+
   it('顶部提示不展示协议细节', async () => {
     runtimeState.tauri = false
     const host = mountPanel()
@@ -134,5 +146,26 @@ describe('IM 设置页的 Web / 桌面差异', () => {
     expect(host.textContent).toContain('会话重置')
     expect(host.textContent).toContain('配对审批')
     expect(host.querySelector('.common-settings-grid-three')).not.toBeNull()
+  })
+
+  it('配对审批不需要额外绑定动作', async () => {
+    runtimeState.tauri = false
+    apiState.approveChannelPairingAny.mockResolvedValueOnce('feishu')
+    const host = mountPanel()
+    await settle()
+
+    expect(host.textContent).not.toContain('绑定为我的账号')
+    expect(host.textContent).not.toContain('账号归属')
+    const input = host.querySelector('input[placeholder="配对码"]') as HTMLInputElement
+    input.value = 'ABC123'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await settle()
+    const button = [...host.querySelectorAll('button')].find(el => el.textContent?.trim() === '批准')
+    expect(button).not.toBeUndefined()
+    button!.click()
+    await settle()
+
+    expect(apiState.approveChannelPairingAny).toHaveBeenCalledWith('default', 'ABC123')
+    expect(host.textContent).toContain('配对成功（飞书）')
   })
 })

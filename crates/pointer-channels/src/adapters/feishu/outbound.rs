@@ -6,6 +6,15 @@ use crate::http_client::HttpClient;
 use crate::outbound_format::feishu_post_md_content;
 use crate::traits::{ChannelOutboundAdapter, OutboundContext, OutboundMedia};
 
+fn check_feishu_response(resp: &serde_json::Value) -> anyhow::Result<()> {
+    let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+    if code != 0 {
+        let msg = resp.get("msg").and_then(|v| v.as_str()).unwrap_or("");
+        anyhow::bail!("feishu api error code={code} msg={msg}");
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct FeishuOutbound {
     http: HttpClient,
@@ -47,6 +56,7 @@ impl FeishuOutbound {
             ),
         ];
         let resp = self.http.post_multipart(url, &headers, parts).await?;
+        check_feishu_response(&resp)?;
         let key = resp
             .get("data")
             .and_then(|d| d.get("image_key"))
@@ -74,6 +84,7 @@ impl FeishuOutbound {
             ),
         ];
         let resp = self.http.post_multipart(url, &headers, parts).await?;
+        check_feishu_response(&resp)?;
         let key = resp
             .get("data")
             .and_then(|d| d.get("file_key"))
@@ -100,7 +111,8 @@ impl FeishuOutbound {
         });
         let auth = auth_header(token);
         let headers = [("Authorization", auth.as_str())];
-        self.http.post_json(&url, &headers, &body).await?;
+        let resp = self.http.post_json(&url, &headers, &body).await?;
+        check_feishu_response(&resp)?;
         Ok(())
     }
 
@@ -242,5 +254,28 @@ impl ChannelOutboundAdapter for FeishuOutbound {
             media.file_name
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_feishu_response_accepts_zero_code() {
+        let resp = serde_json::json!({"code": 0, "msg": "success"});
+        assert!(check_feishu_response(&resp).is_ok());
+    }
+
+    #[test]
+    fn check_feishu_response_rejects_nonzero_code() {
+        let resp = serde_json::json!({
+            "code": 230001,
+            "msg": "invalid file_type"
+        });
+        let err = check_feishu_response(&resp).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("230001"), "{message}");
+        assert!(message.contains("invalid file_type"), "{message}");
     }
 }

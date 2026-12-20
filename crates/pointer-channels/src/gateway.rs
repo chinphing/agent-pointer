@@ -49,6 +49,17 @@ impl ChannelGateway {
         configs
             .entry(legacy_owner.as_str().to_string())
             .or_insert_with(ChannelsConfig::default);
+        let migrated = apply_owner_sender_migration(&mut configs, &pairing);
+        for owner in migrated {
+            if let Some(cfg) = configs.get(owner.as_str()) {
+                if let Err(e) = save_channels_config(&owner, cfg) {
+                    log::warn!(
+                        "owner sender migration save failed owner={}: {e:#}",
+                        owner.as_str()
+                    );
+                }
+            }
+        }
         Ok(Self {
             registry,
             configs: RwLock::new(configs),
@@ -258,6 +269,66 @@ impl ChannelGateway {
         Ok(true)
     }
 
+    /// Bind the owner's own private-chat sender for this channel account.
+    /// Only that sender's DM session is mapped to the Pointer owner account.
+    pub fn set_owner_sender(
+        &self,
+        owner: &OwnerId,
+        channel: &str,
+        account_id: &str,
+        sender_id: &str,
+    ) -> Result<bool> {
+        let sender = sender_id.trim();
+        if sender.is_empty() || sender.eq_ignore_ascii_case("unknown") {
+            return Ok(false);
+        }
+        let mut cfg = self.config_for(owner);
+        let Some(account) = cfg.account_mut(channel, account_id) else {
+            return Ok(false);
+        };
+        if account.owner_sender_id.trim() == sender {
+            return Ok(false);
+        }
+        account.owner_sender_id = sender.to_string();
+        self.update_config(owner, cfg)?;
+        log::info!(
+            "im owner binding: owner={} channel={channel} account={account_id} sender={sender}",
+            owner.as_str()
+        );
+        Ok(true)
+    }
+
+    /// Approve a pairing code. The first approved pairing sender becomes the
+    /// channel owner's private identity automatically; later approvals never
+    /// overwrite an existing owner mapping.
+    pub fn approve_pairing(
+        &self,
+        owner: &OwnerId,
+        channel: &str,
+        account_id: &str,
+        code: &str,
+    ) -> Result<bool> {
+        let ok = self
+            .pairing
+            .approve(owner, channel, account_id, code)?;
+        if !ok {
+            return Ok(false);
+        }
+        let existing_owner = self
+            .config_for(owner)
+            .account(channel, account_id)
+            .map(|account| account.owner_sender_id.clone())
+            .unwrap_or_default();
+        let sender = self
+            .pairing
+            .activation(owner, channel, account_id)
+            .activated_sender_id;
+        if let Some(sender) = owner_sender_to_bind(&existing_owner, sender.as_deref()) {
+            self.set_owner_sender(owner, channel, account_id, &sender)?;
+        }
+        Ok(true)
+    }
+
     pub fn update_config_and_restart(
         self: &Arc<Self>,
         owner: &OwnerId,
@@ -335,7 +406,9 @@ impl ChannelGateway {
             msg.account_id.clone(),
         )
         .namespace();
-        if self.dedup.is_seen(&namespace, &msg.dedup_key()) {
+        // Claim before dispatch so a redelivery that arrives while this message
+        // is still running is dropped instead of queued as a second turn.
+        if !self.dedup.claim(&namespace, &msg.dedup_key()) {
             log::info!("channel dedup drop id={}", msg.dedup_key());
             return Ok(());
         }
@@ -724,6 +797,82 @@ impl ChannelGateway {
     }
 }
 
+/// The first pairing approval binds its sender as owner, but an existing
+/// owner mapping is never overwritten by later approvals.
+fn owner_sender_to_bind(
+    existing_owner_sender_id: &str,
+    activated_sender_id: Option<&str>,
+) -> Option<String> {
+    if !existing_owner_sender_id.trim().is_empty() {
+        return None;
+    }
+    let sender = activated_sender_id?.trim();
+    if sender.is_empty() || sender.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    Some(sender.to_string())
+}
+
+/// Existing accounts predate `ownerSenderId`. Prefer the first approved pairing
+/// sender, then the last recorded private home peer for legacy records that
+/// never stored an activation sender.
+fn migration_owner_sender(
+    account: &ChannelAccountConfig,
+    activation: &crate::pairing::ActivationState,
+) -> Option<String> {
+    let activated = activation
+        .activated_sender_id
+        .as_deref()
+        .unwrap_or("")
+        .trim();
+    let home = if account.home_is_group {
+        ""
+    } else {
+        account.home_recipient_id.trim()
+    };
+    let candidate = if !activated.is_empty() {
+        activated
+    } else {
+        home
+    };
+    if candidate.is_empty() || candidate.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    Some(candidate.to_string())
+}
+
+fn apply_owner_sender_migration(
+    configs: &mut HashMap<String, ChannelsConfig>,
+    pairing: &PairingStore,
+) -> Vec<OwnerId> {
+    let mut changed = Vec::new();
+    for (owner_key, cfg) in configs.iter_mut() {
+        let owner = OwnerId::new(owner_key.clone());
+        let mut owner_changed = false;
+        for (channel, accounts) in [
+            ("feishu", &mut cfg.feishu),
+            ("dingtalk", &mut cfg.dingtalk),
+            ("wecom", &mut cfg.wecom),
+            ("weixin", &mut cfg.weixin),
+        ] {
+            for (account_id, account) in accounts.iter_mut() {
+                if !account.owner_sender_id.trim().is_empty() {
+                    continue;
+                }
+                let activation = pairing.activation(&owner, channel, account_id);
+                if let Some(sender) = migration_owner_sender(account, &activation) {
+                    account.owner_sender_id = sender;
+                    owner_changed = true;
+                }
+            }
+        }
+        if owner_changed {
+            changed.push(owner);
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,5 +1107,55 @@ mod tests {
             cc.feishu["one"].webhook_token,
             cc.feishu["two"].webhook_token
         );
+    }
+
+    #[test]
+    fn first_pairing_binds_activated_sender_only_when_unbound() {
+        assert_eq!(
+            owner_sender_to_bind("", Some("alice")).as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            owner_sender_to_bind("  ", Some(" alice ")).as_deref(),
+            Some("alice")
+        );
+        assert_eq!(owner_sender_to_bind("ou_owner", Some("bob")), None);
+        assert_eq!(owner_sender_to_bind("", None), None);
+        assert_eq!(owner_sender_to_bind("", Some("unknown")), None);
+    }
+
+    #[test]
+    fn upgrade_migration_prefers_activation_sender_then_home_peer() {
+        let owner = OwnerId::new("owner-migrate");
+        let pairing = PairingStore::new_in_memory();
+        let (code, _) = pairing.issue_code(&owner, "weixin", "default", "wx_owner");
+        assert!(pairing.approve(&owner, "weixin", "default", &code).unwrap());
+
+        let mut cfg = ChannelsConfig::default();
+        let mut feishu = ChannelAccountConfig::default();
+        feishu.home_recipient_id = "ou_home_owner".to_string();
+        cfg.feishu.insert("default".to_string(), feishu);
+        let mut weixin = ChannelAccountConfig::default();
+        weixin.home_recipient_id = "colleague".to_string();
+        cfg.weixin.insert("default".to_string(), weixin);
+        let mut wecom = ChannelAccountConfig::default();
+        wecom.home_is_group = true;
+        wecom.home_recipient_id = "group-chat".to_string();
+        wecom.owner_sender_id = "existing-owner".to_string();
+        cfg.wecom.insert("default".to_string(), wecom);
+        let mut dingtalk = ChannelAccountConfig::default();
+        dingtalk.home_is_group = true;
+        dingtalk.home_recipient_id = "group-chat".to_string();
+        cfg.dingtalk.insert("default".to_string(), dingtalk);
+
+        let mut configs = HashMap::new();
+        configs.insert(owner.as_str().to_string(), cfg);
+        let changed = apply_owner_sender_migration(&mut configs, &pairing);
+        assert_eq!(changed, vec![owner.clone()]);
+        let cfg = &configs[owner.as_str()];
+        assert_eq!(cfg.feishu["default"].owner_sender_id, "ou_home_owner");
+        assert_eq!(cfg.weixin["default"].owner_sender_id, "wx_owner");
+        assert_eq!(cfg.wecom["default"].owner_sender_id, "existing-owner");
+        assert!(cfg.dingtalk["default"].owner_sender_id.is_empty());
     }
 }

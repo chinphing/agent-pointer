@@ -13,7 +13,6 @@ use crate::traits::ChannelWebhookAdapter;
 const OPEN_URL: &str = "https://api.dingtalk.com/v1.0/gateway/connections/open";
 const BOT_MSG_TOPIC: &str = "/v1.0/im/bot/messages/get";
 const HEARTBEAT_INTERVAL_MS: u64 = 30_000;
-const INBOUND_PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECT_BASE_MS: u64 = 1_000;
 const RECONNECT_MAX_MS: u64 = 30_000;
 
@@ -128,7 +127,7 @@ async fn run_single_connection(
                     Message::Text(text) => {
                         let envelope: Value = serde_json::from_str(&text)
                             .context("dingtalk stream json")?;
-                        if let Some(resp) = handle_envelope(&envelope, cfg, gateway.clone()).await {
+                        if let Some(resp) = handle_envelope(&envelope, cfg, gateway.clone()) {
                             let body = serde_json::to_string(&resp)?;
                             if let Err(e) = write.send(Message::Text(body)).await {
                                 log::error!(
@@ -193,7 +192,7 @@ fn should_disconnect(envelope: &Value) -> bool {
             == Some("disconnect")
 }
 
-async fn handle_envelope(
+fn handle_envelope(
     envelope: &Value,
     cfg: &DingTalkStreamConfig,
     gateway: std::sync::Arc<ChannelGateway>,
@@ -227,13 +226,16 @@ async fn handle_envelope(
                             &cfg.account_id,
                         )
                     {
-                        wait_process_inbound(
-                            gateway.clone(),
-                            cfg.owner.clone(),
-                            inbound,
-                            &cfg.account_id,
-                        )
-                        .await;
+                        let gateway = gateway.clone();
+                        let owner = cfg.owner.clone();
+                        let account_id = cfg.account_id.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = gateway.process_inbound(&owner, inbound).await {
+                                log::error!(
+                                    "dingtalk stream process_inbound failed account={account_id}: {e:#}"
+                                );
+                            }
+                        });
                     }
                 }
             }
@@ -265,36 +267,6 @@ fn stream_ack(code: u16, message_id: &str, data: Value) -> Value {
         },
         "data": serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
     })
-}
-
-async fn wait_process_inbound(
-    gateway: std::sync::Arc<ChannelGateway>,
-    owner: OwnerId,
-    inbound: crate::traits::InboundMessage,
-    account_id: &str,
-) {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let result = gateway.process_inbound(&owner, inbound).await;
-        let _ = tx.send(result);
-    });
-    match tokio::time::timeout(INBOUND_PROCESS_TIMEOUT, rx).await {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(e))) => {
-            log::error!(
-                "dingtalk stream process_inbound failed account={account_id}: {e:#}"
-            );
-        }
-        Ok(Err(_)) => {
-            log::warn!("dingtalk stream process_inbound channel closed account={account_id}");
-        }
-        Err(_) => {
-            log::warn!(
-                "dingtalk stream process_inbound still running after {}s account={account_id}",
-                INBOUND_PROCESS_TIMEOUT.as_secs()
-            );
-        }
-    }
 }
 
 fn reconnect_delay(attempt: u32) -> u64 {

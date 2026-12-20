@@ -160,25 +160,28 @@ impl PairingStore {
 
     fn parse_pairing_file(raw: &str) -> (HashSet<String>, ActivationState) {
         if let Ok(file) = serde_json::from_str::<PairingFile>(raw) {
+            let first_approved = file.approved.first().cloned();
             let approved: HashSet<String> = file.approved.into_iter().collect();
             let mut activation = file.activation;
             if !activation.activated && !approved.is_empty() {
                 // Legacy approved sender records predate channel activation:
                 // treat an existing approval as an already activated channel.
+                // The first approved sender is the one who paired first.
                 activation.activated = true;
-                activation.activated_sender_id = approved.iter().next().cloned();
+                activation.activated_sender_id = first_approved;
                 activation.activated_at = Some(Self::now_ts());
             }
             return (approved, activation);
         }
         if let Ok(approved) = serde_json::from_str::<Vec<String>>(raw) {
+            let first_approved = approved.first().cloned();
             let set: HashSet<String> = approved.into_iter().collect();
             let activation = if set.is_empty() {
                 ActivationState::default()
             } else {
                 ActivationState {
                     activated: true,
-                    activated_sender_id: set.iter().next().cloned(),
+                    activated_sender_id: first_approved,
                     activated_at: Some(Self::now_ts()),
                 }
             };
@@ -660,6 +663,12 @@ mod tests {
         assert!(approved.contains("alice"));
         assert!(activation.activated);
         assert_eq!(activation.activated_sender_id.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn legacy_approved_array_keeps_first_sender_as_owner() {
+        let (_, activation) = PairingStore::parse_pairing_file(r#"["owner","colleague"]"#);
+        assert_eq!(activation.activated_sender_id.as_deref(), Some("owner"));
     }
 
     #[test]

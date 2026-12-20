@@ -8,9 +8,9 @@ use zip::{CompressionMethod, ZipWriter};
 
 use crate::traits::OutboundMedia;
 
-const OAPI_FILE_EXTENSIONS: &[&str] = &[
-    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "zip", "pdf", "rar",
-];
+/// `sampleFile` 消息模板实际支持的文件类型；`media/upload` 虽能上传 xls/ppt/pptx，
+/// 但 `sampleFile` 的 `fileType` 不接受它们，因此统一按不支持处理并打包为 zip。
+const OAPI_FILE_EXTENSIONS: &[&str] = &["doc", "docx", "xlsx", "zip", "pdf", "rar"];
 
 /// DingTalk oapi often returns HTTP 200 with `errcode != 0`.
 pub fn check_oapi_errcode(resp: &Value, step: &str) -> Result<()> {
@@ -172,6 +172,27 @@ mod tests {
         assert!(prepared.zipped);
         assert_eq!(prepared.file_name, "minesweeper.zip");
         assert!(prepared.bytes.starts_with(b"PK"));
+    }
+
+    #[test]
+    fn txt_video_and_legacy_office_files_are_wrapped_as_zip() {
+        for (file_name, mime_type) in [
+            ("note.txt", "text/plain"),
+            ("clip.mp4", "video/mp4"),
+            ("legacy.xls", "application/vnd.ms-excel"),
+        ] {
+            let media = OutboundMedia {
+                file_name: file_name.into(),
+                mime_type: mime_type.into(),
+                bytes: b"payload".to_vec(),
+                local_path: None,
+            };
+            let prepared = prepare_oapi_file_upload(&media).unwrap();
+            assert!(prepared.zipped, "{file_name} should be zipped");
+            assert!(prepared.file_name.ends_with(".zip"));
+            assert_eq!(sample_file_type(&prepared.file_name), "zip");
+            assert!(prepared.bytes.starts_with(b"PK"));
+        }
     }
 
     #[test]

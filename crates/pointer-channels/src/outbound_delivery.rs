@@ -19,8 +19,8 @@ pub async fn deliver_outbound_explicit(
     if let Some(t) = text.filter(|s| !s.trim().is_empty()) {
         plugin.outbound.send_text(ctx.clone(), t).await?;
     }
-    // 手动 / API 出站不属于任何回合（这里没有会话 id）：媒体读取面显式用宿主
-    // 环境——IM 出站是系统功能，附件落在宿主应用数据目录。见 `outbound_media_env`。
+    // 调用方若用 `run_scoped` 恢复了会话快照，`outbound_media_env` 会优先使用该
+    // 会话环境；没有快照时（手动 / API 出站）再回落到宿主环境。
     let env = outbound_media_env(None);
     for raw in media_paths {
         match resolve_im_outbound_media(raw, &env) {

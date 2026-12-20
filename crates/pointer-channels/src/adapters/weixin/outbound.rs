@@ -52,11 +52,10 @@ impl ChannelOutboundAdapter for WeixinOutbound {
         media: OutboundMedia,
     ) -> anyhow::Result<()> {
         let client = load_client(&ctx.owner, &ctx.account_id)?;
-        let context_token = reply_context_token(&ctx).ok_or_else(|| {
-            anyhow::anyhow!(
-                "weixin send media requires context_token (send a user message first to refresh session)"
-            )
-        })?;
+        // 回合内优先用 inbound 的 reply_context token；cron / im_send 没有
+        // reply_context 时，`send_message_items_resilient` 会回退到该用户最近的
+        // context_token 缓存（并要求用户先给机器人发过消息）。
+        let context_token = reply_context_token(&ctx);
 
         let uploaded = upload_weixin_media(
             &client,
@@ -91,7 +90,7 @@ impl ChannelOutboundAdapter for WeixinOutbound {
                 &ctx.account_id,
                 &ctx.recipient_id,
                 &mut batch,
-                Some(context_token),
+                context_token,
             )
             .await?;
         }

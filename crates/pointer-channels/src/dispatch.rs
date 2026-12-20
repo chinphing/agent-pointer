@@ -348,7 +348,12 @@ impl DispatchService {
         sync_im_desktop_session_agent(&*store, &desktop_conv_id, &im_session);
         broadcast_im_session_agent(&desktop_conv_id, &conv_id, &im_session);
 
-        let im_user_id = crate::session::im_session_user_id(&msg, &account.dynamic_agents);
+        let im_user_id = crate::session::im_session_user_id(
+            &msg,
+            &account.dynamic_agents,
+            owner,
+            &account.owner_sender_id,
+        );
         if let Err(e) = store.set_session_user_id(&desktop_conv_id, &im_user_id) {
             log::warn!("channel set session_user_id failed desktop={desktop_conv_id}: {e:#}");
         }
@@ -366,8 +371,13 @@ impl DispatchService {
         let (tx, mut rx) =
             pointer_core::models::ChatStreamSender::pair(&desktop_conv_id, &im_user_id);
         let mut reply_text = String::new();
-        let mut stream_out =
-            ImStreamOutbound::new(plugin, outbound.clone(), im_outbound_cfg, conv_id.clone());
+        let mut stream_out = ImStreamOutbound::new(
+            plugin,
+            outbound.clone(),
+            im_outbound_cfg,
+            desktop_conv_id.clone(),
+            std::path::PathBuf::from(&workspace_root),
+        );
 
         let automation_auth = state.automation_execution_auth();
         let lead_agent = lead_agent_override(&im_session);

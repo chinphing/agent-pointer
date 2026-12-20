@@ -437,8 +437,7 @@ pub async fn approve_channel_pairing(
     let owner = require_channels_access(&state)?;
     let ok = state
         .channel_gateway
-        .pairing
-        .approve(&owner, &channel, &account_id, &payload.code)
+        .approve_pairing(&owner, &channel, &account_id, &payload.code)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if ok {
         Ok(StatusCode::NO_CONTENT)

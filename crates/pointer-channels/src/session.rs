@@ -77,9 +77,24 @@ pub fn build_conversation_key(channel: &str, chat_id: &str, is_group: bool) -> S
 }
 
 /// Resolve the persisted `session_user_id` for an IM inbound message.
-pub fn im_session_user_id(msg: &InboundMessage, dynamic: &DynamicAgentsConfig) -> String {
+///
+/// Only the owner's own **private-chat** sender is mapped to the Pointer owner
+/// account. Other senders keep their own isolated session identity, and group
+/// sessions never use the owner mapping.
+pub fn im_session_user_id(
+    msg: &InboundMessage,
+    dynamic: &DynamicAgentsConfig,
+    owner: &OwnerId,
+    owner_sender_id: &str,
+) -> String {
     if msg.is_group && dynamic.enabled && dynamic.group_enabled {
         return msg.conversation_key.clone();
+    }
+    if !msg.is_group {
+        let owner_sender = owner_sender_id.trim();
+        if !owner_sender.is_empty() && msg.sender_id.trim() == owner_sender {
+            return owner.as_str().to_string();
+        }
     }
     msg.sender_id.clone()
 }
@@ -171,14 +186,46 @@ mod tests {
     fn im_session_user_id_group_uses_conversation_key() {
         let cfg = dynamic_cfg();
         let msg = sample_msg(true, "user_a", "chat1");
-        assert_eq!(im_session_user_id(&msg, &cfg), "wecom:group:chat1");
+        assert_eq!(
+            im_session_user_id(&msg, &cfg, &owner(), "user_a"),
+            "wecom:group:chat1"
+        );
     }
 
     #[test]
     fn im_session_user_id_dm_uses_sender() {
         let cfg = dynamic_cfg();
         let msg = sample_msg(false, "user_a", "user_a");
-        assert_eq!(im_session_user_id(&msg, &cfg), "user_a");
+        assert_eq!(
+            im_session_user_id(&msg, &cfg, &owner(), "someone_else"),
+            "user_a"
+        );
+    }
+
+    #[test]
+    fn im_session_user_id_owner_dm_maps_to_owner_account() {
+        let cfg = dynamic_cfg();
+        let msg = sample_msg(false, "owner_sender", "owner_sender");
+        assert_eq!(
+            im_session_user_id(&msg, &cfg, &OwnerId::new("pointer-user"), "owner_sender"),
+            "pointer-user"
+        );
+        // Other private senders stay independent even when an owner is bound.
+        let colleague = sample_msg(false, "colleague", "colleague");
+        assert_eq!(
+            im_session_user_id(&colleague, &cfg, &OwnerId::new("pointer-user"), "owner_sender"),
+            "colleague"
+        );
+    }
+
+    #[test]
+    fn im_session_user_id_group_never_maps_to_owner_account() {
+        let cfg = DynamicAgentsConfig::default();
+        let msg = sample_msg(true, "owner_sender", "chat1");
+        assert_eq!(
+            im_session_user_id(&msg, &cfg, &OwnerId::new("pointer-user"), "owner_sender"),
+            "owner_sender"
+        );
     }
 
     #[test]

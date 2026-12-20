@@ -201,8 +201,7 @@ pub fn approve_channel_pairing(
         code.trim()
     );
     let ok = gateway
-        .pairing
-        .approve(&desktop_owner(), &channel, &account_id, &code)
+        .approve_pairing(&desktop_owner(), &channel, &account_id, &code)
         .map_err(|e| format!("配对审批失败: {e:#}"))?;
     if ok {
         Ok(())

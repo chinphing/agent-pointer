@@ -34,6 +34,12 @@ export interface ChannelAccountConfig {
   allowFrom?: string[]
   groupAllowFrom?: string[]
   dynamicAgents?: DynamicAgentsConfig
+  /** Last DM peer used as the channel's delivery home. */
+  homeRecipientId?: string
+  homeIsGroup?: boolean
+  homeDisplayName?: string
+  /** Owner's own private-chat sender id; only this sender maps to the Pointer account. */
+  ownerSenderId?: string
 }
 
 export interface ImOutboundConfig {

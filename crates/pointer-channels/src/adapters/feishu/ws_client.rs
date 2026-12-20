@@ -13,7 +13,6 @@ use crate::connection_state;
 use crate::adapters::feishu::parse::parse_feishu_event;
 use crate::gateway::ChannelGateway;
 use crate::http_client::HttpClient;
-use crate::traits::InboundMessage;
 
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/pbbp2.rs"));
@@ -24,7 +23,6 @@ use proto::{Frame, Header};
 /// 与 larksuite/oapi-sdk-go `GenEndpointUri` 一致：`FeishuBaseUrl + "/callback/ws/endpoint"`
 const ENDPOINT_PATH: &str = "https://open.feishu.cn/callback/ws/endpoint";
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(120);
-const INBOUND_PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECT_BASE_MS: u64 = 1_000;
 const RECONNECT_MAX_MS: u64 = 30_000;
 
@@ -173,13 +171,18 @@ async fn run_single_connection(
                             if let Some(inbound) =
                                 parse_feishu_event(&root, &cfg.account_id)
                             {
-                                wait_process_inbound(
-                                    gateway.clone(),
-                                    cfg.owner.clone(),
-                                    inbound,
-                                    &cfg.account_id,
-                                )
-                                .await;
+                                let gateway = gateway.clone();
+                                let owner = cfg.owner.clone();
+                                let account_id = cfg.account_id.clone();
+                                tokio::spawn(async move {
+                                    if let Err(e) =
+                                        gateway.process_inbound(&owner, inbound).await
+                                    {
+                                        log::error!(
+                                            "feishu ws process_inbound failed account={account_id}: {e:#}"
+                                        );
+                                    }
+                                });
                             }
                         }
                         let response = json!({ "code": 200, "headers": {}, "data": [] });
@@ -248,37 +251,6 @@ fn header_value(headers: &[Header], key: &str) -> Option<String> {
         .iter()
         .find(|h| h.key == key)
         .map(|h| h.value.clone())
-}
-
-/// 尽量在 ack 前完成处理；超时后后台继续，避免重连时 dedup 误杀重投消息。
-async fn wait_process_inbound(
-    gateway: std::sync::Arc<ChannelGateway>,
-    owner: OwnerId,
-    inbound: InboundMessage,
-    account_id: &str,
-) {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let result = gateway.process_inbound(&owner, inbound).await;
-        let _ = tx.send(result);
-    });
-    match tokio::time::timeout(INBOUND_PROCESS_TIMEOUT, rx).await {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(e))) => {
-            log::error!(
-                "feishu ws process_inbound failed account={account_id}: {e:#}"
-            );
-        }
-        Ok(Err(_)) => {
-            log::warn!("feishu ws process_inbound channel closed account={account_id}");
-        }
-        Err(_) => {
-            log::warn!(
-                "feishu ws process_inbound still running after {}s account={account_id}",
-                INBOUND_PROCESS_TIMEOUT.as_secs()
-            );
-        }
-    }
 }
 
 fn reconnect_delay(attempt: u32) -> u64 {

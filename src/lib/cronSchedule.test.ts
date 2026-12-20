@@ -4,6 +4,7 @@ import {
   buildCron,
   describeCron,
   parseCron,
+  resolveCronViewSessionId,
   type CronPreset
 } from './cronSchedule'
 
@@ -128,5 +129,23 @@ describe('describeCron', () => {
 
   it('custom', () => {
     expect(describeCron('0 0 0 1 1 *')).toBe('自定义：0 0 0 1 1 *')
+  })
+})
+
+describe('resolveCronViewSessionId', () => {
+  it('prefers the origin conversation over the cron session', () => {
+    expect(
+      resolveCronViewSessionId({
+        id: 'cron-a',
+        originConversationId: 'conv-origin',
+        currentSessionId: 'cron:cron-a:20260101'
+      })
+    ).toBe('conv-origin')
+    expect(
+      resolveCronViewSessionId({
+        id: 'cron-a',
+        currentSessionId: 'cron:cron-a:20260101'
+      })
+    ).toBe('cron:cron-a:20260101')
   })
 })

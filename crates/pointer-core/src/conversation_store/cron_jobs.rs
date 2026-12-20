@@ -28,6 +28,11 @@ pub struct CronJobRecord {
     /// Original user/model schedule string (for display / audit).
     pub schedule_raw: Option<String>,
     pub conversation_id: String,
+    /// Optional user conversation this job is bound to. When set, the
+    /// scheduler runs the job directly in this conversation (continuing its
+    /// transcript / context) instead of creating an isolated `cron:{job_id}`
+    /// session. `None` keeps the legacy isolated-session behaviour.
+    pub origin_conversation_id: Option<String>,
     /// Active cron session id (`cron:{job_id}:{yyyymmdd}`, the reset-day label).
     /// `None` until the scheduler first fires the job; advanced on each daily
     /// rollover. The transcript lives under this id in the `messages` table;
@@ -78,6 +83,10 @@ pub struct NewCronJob<'a> {
     /// from `cron_expr`).
     pub next_run_at_ms: Option<i64>,
     pub conversation_id: &'a str,
+    /// Optional user conversation to bind the job to. When set, each firing
+    /// runs in this conversation (continuing its transcript) instead of an
+    /// isolated `cron:{job_id}` session.
+    pub origin_conversation_id: Option<&'a str>,
     pub prompt_text: &'a str,
     pub lead_agent_id: Option<&'a str>,
     pub enabled: bool,
@@ -208,12 +217,16 @@ pub fn insert(conn: &Connection, job: &NewCronJob<'_>) -> Result<bool> {
         .performance_mode
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let origin_conversation_id = job
+        .origin_conversation_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let affected = conn.execute(
         "INSERT OR IGNORE INTO cron_jobs
            (id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, prompt_text,
             lead_agent_id, enabled, next_run_at_ms, created_at_ms, deliver, owner_user_id,
-            performance_mode)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            performance_mode, origin_conversation_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             job.id,
             job.label,
@@ -229,6 +242,7 @@ pub fn insert(conn: &Connection, job: &NewCronJob<'_>) -> Result<bool> {
             job.deliver,
             owner_user_id,
             performance_mode,
+            origin_conversation_id,
         ],
     )?;
     if affected == 0 {
@@ -252,7 +266,7 @@ pub fn list_due(conn: &Connection, now_ms: i64) -> Result<Vec<CronJobRecord>> {
         "SELECT id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, current_session_id,
                 prompt_text, lead_agent_id, enabled, last_run_at_ms,
                 next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
-                performance_mode
+                performance_mode, origin_conversation_id
            FROM cron_jobs
           WHERE enabled = 1
             AND (next_run_at_ms IS NULL OR next_run_at_ms <= ?1)",
@@ -269,7 +283,7 @@ pub fn list_all(conn: &Connection) -> Result<Vec<CronJobRecord>> {
         "SELECT id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, current_session_id,
                 prompt_text, lead_agent_id, enabled, last_run_at_ms,
                 next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
-                performance_mode
+                performance_mode, origin_conversation_id
            FROM cron_jobs
           ORDER BY created_at_ms ASC",
     )?;
@@ -285,7 +299,7 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<CronJobRecord>> {
             "SELECT id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, current_session_id,
                     prompt_text, lead_agent_id, enabled, last_run_at_ms,
                     next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
-                    performance_mode
+                    performance_mode, origin_conversation_id
                FROM cron_jobs WHERE id = ?1",
             params![id],
             row_to_record,
@@ -400,6 +414,7 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<CronJobRecord> {
         last_delivery_error: r.get(14)?,
         owner_user_id: r.get(15)?,
         performance_mode: r.get(16)?,
+        origin_conversation_id: r.get(17)?,
     })
 }
 
@@ -415,6 +430,9 @@ pub struct CronJobView {
     pub schedule_kind: String,
     pub schedule_raw: Option<String>,
     pub conversation_id: String,
+    /// Optional user conversation this job is bound to (origin). When set, the
+    /// scheduler runs in this conversation instead of an isolated cron session.
+    pub origin_conversation_id: Option<String>,
     /// Active cron session id under which the current transcript lives. `None`
     /// until the scheduler first fires the job. The frontend's "查看会话" entry
     /// opens this id; prior ids (after a daily rollover) remain on disk but are
@@ -465,6 +483,7 @@ impl CronJobView {
             schedule_kind: r.schedule_kind.clone(),
             schedule_raw: r.schedule_raw.clone(),
             conversation_id: r.conversation_id.clone(),
+            origin_conversation_id: r.origin_conversation_id.clone(),
             current_session_id: Self::resolve_view_session_id(r),
             prompt_text: r.prompt_text.clone(),
             lead_agent_id: r.lead_agent_id.clone(),
@@ -491,6 +510,92 @@ pub fn update_deliver(conn: &Connection, id: &str, deliver: Option<&str>) -> Res
         log::info!("cron_jobs: id={} deliver updated to {:?}", id, deliver);
     }
     Ok(affected > 0)
+}
+
+/// Update the job's origin conversation binding. Pass `None` / empty to clear
+/// (the job returns to the isolated `cron:{job_id}` session model).
+pub fn update_origin_conversation_id(
+    conn: &Connection,
+    id: &str,
+    origin_conversation_id: Option<&str>,
+) -> Result<bool> {
+    let origin = origin_conversation_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let affected = conn.execute(
+        "UPDATE cron_jobs SET origin_conversation_id = ?2 WHERE id = ?1",
+        params![id, origin],
+    )?;
+    if affected > 0 {
+        log::info!(
+            "cron_jobs: id={} origin_conversation_id updated to {:?}",
+            id,
+            origin
+        );
+    }
+    Ok(affected > 0)
+}
+
+/// Whether a `deliver` spec includes the `origin` token (case-insensitive).
+pub fn deliver_has_origin(deliver: Option<&str>) -> bool {
+    deliver
+        .map(|d| {
+            d.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("origin"))
+        })
+        .unwrap_or(false)
+}
+
+/// Keep the `origin` token in a `deliver` spec in sync with the job's origin
+/// conversation binding. When `origin` is set the token is placed first so the
+/// spec reads naturally (`origin`, `origin,feishu`); when cleared it is
+/// removed. All other tokens keep their original order/casing.
+pub fn sync_origin_deliver_token(
+    deliver: Option<&str>,
+    origin_conversation_id: Option<&str>,
+) -> Option<String> {
+    let mut tokens: Vec<String> = deliver
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("origin"))
+        .map(str::to_string)
+        .collect();
+    if origin_conversation_id
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        tokens.insert(0, "origin".to_string());
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(","))
+    }
+}
+
+/// Look up a job by its active session id or stable `cron:{job_id}` key.
+/// Used when a cron run creates another job: the child inherits the parent
+/// job's origin conversation instead of pointing at the transient cron session.
+pub fn find_by_session_id(conn: &Connection, session_id: &str) -> Result<Option<CronJobRecord>> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Ok(None);
+    }
+    let row = conn
+        .query_row(
+            "SELECT id, label, cron_expr, schedule_kind, schedule_raw, conversation_id, current_session_id,
+                    prompt_text, lead_agent_id, enabled, last_run_at_ms,
+                    next_run_at_ms, created_at_ms, deliver, last_delivery_error, owner_user_id,
+                    performance_mode, origin_conversation_id
+               FROM cron_jobs
+              WHERE current_session_id = ?1 OR conversation_id = ?1
+              LIMIT 1",
+            params![session_id],
+            row_to_record,
+        )
+        .optional()?;
+    Ok(row)
 }
 
 /// Editable content fields for an existing cron job.
@@ -671,13 +776,15 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
            deliver TEXT,
            last_delivery_error TEXT,
            owner_user_id TEXT,
-           performance_mode TEXT
+           performance_mode TEXT,
+           origin_conversation_id TEXT
          );
          CREATE INDEX IF NOT EXISTS idx_cron_jobs_by_conv
            ON cron_jobs(conversation_id);",
     )?;
     migrate_owner_user_id(conn)?;
     migrate_performance_mode(conn)?;
+    migrate_origin_conversation_id(conn)?;
     Ok(())
 }
 
@@ -728,6 +835,17 @@ fn migrate_performance_mode(conn: &Connection) -> Result<()> {
     }
     super::add_column_if_missing(conn, "cron_jobs", "performance_mode", "TEXT")?;
     log::info!("conversation_store: added cron_jobs.performance_mode");
+    Ok(())
+}
+
+/// Add the `origin_conversation_id` column to databases created before it
+/// existed. Existing rows stay NULL (= legacy isolated cron session).
+fn migrate_origin_conversation_id(conn: &Connection) -> Result<()> {
+    if table_has_column(conn, "cron_jobs", "origin_conversation_id")? {
+        return Ok(());
+    }
+    super::add_column_if_missing(conn, "cron_jobs", "origin_conversation_id", "TEXT")?;
+    log::info!("conversation_store: added cron_jobs.origin_conversation_id");
     Ok(())
 }
 
@@ -793,6 +911,7 @@ mod tests {
             schedule_raw: Some("every_minute"),
             next_run_at_ms: None,
             conversation_id: "c1",
+            origin_conversation_id: None,
             prompt_text: "ping",
             lead_agent_id: None,
             enabled: true,
@@ -822,6 +941,7 @@ mod tests {
                 schedule_raw: None,
                 next_run_at_ms: None,
                 conversation_id: "c2",
+                origin_conversation_id: None,
                 prompt_text: "x",
                 lead_agent_id: None,
                 enabled: false,
@@ -850,6 +970,7 @@ mod tests {
                 schedule_raw: None,
                 next_run_at_ms: None,
                 conversation_id: "c3",
+                origin_conversation_id: None,
                 prompt_text: "y",
                 lead_agent_id: None,
                 enabled: true,
@@ -882,6 +1003,7 @@ mod tests {
                 schedule_raw: Some("30m"),
                 next_run_at_ms: Some(fire),
                 conversation_id: "",
+                origin_conversation_id: None,
                 prompt_text: "ping me",
                 lead_agent_id: None,
                 enabled: true,
@@ -963,6 +1085,7 @@ mod tests {
             schedule_kind: SCHEDULE_KIND_CRON.into(),
             schedule_raw: None,
             conversation_id: "cron:job1".into(),
+            origin_conversation_id: None,
             current_session_id: None,
             prompt_text: "hi".into(),
             lead_agent_id: None,
@@ -1063,6 +1186,7 @@ mod tests {
                     schedule_raw: None,
                     next_run_at_ms: None,
                     conversation_id: "",
+                    origin_conversation_id: None,
                     prompt_text: "p",
                     lead_agent_id: None,
                     enabled: true,
@@ -1112,6 +1236,7 @@ mod tests {
                     schedule_raw: None,
                     next_run_at_ms: None,
                     conversation_id: "",
+                    origin_conversation_id: None,
                     prompt_text: "p",
                     lead_agent_id: None,
                     enabled: true,
@@ -1190,6 +1315,7 @@ mod tests {
                     schedule_raw: None,
                     next_run_at_ms: None,
                     conversation_id: "",
+                    origin_conversation_id: None,
                     prompt_text: "p",
                     lead_agent_id: None,
                     enabled: true,
@@ -1238,6 +1364,7 @@ mod tests {
                 schedule_raw: None,
                 next_run_at_ms: None,
                 conversation_id: "",
+                origin_conversation_id: None,
                 prompt_text: "p",
                 lead_agent_id: None,
                 enabled: true,
@@ -1272,6 +1399,7 @@ mod tests {
                 schedule_raw: Some("every_minute"),
                 next_run_at_ms: None,
                 conversation_id: "",
+                origin_conversation_id: None,
                 prompt_text: "old prompt",
                 lead_agent_id: Some("agent-a"),
                 enabled: true,
@@ -1330,6 +1458,7 @@ mod tests {
                 schedule_raw: None,
                 next_run_at_ms: None,
                 conversation_id: "",
+                origin_conversation_id: None,
                 prompt_text: "p",
                 lead_agent_id: None,
                 enabled: true,
@@ -1372,6 +1501,7 @@ mod tests {
                 schedule_raw: Some("30m"),
                 next_run_at_ms: Some(fire),
                 conversation_id: "",
+                origin_conversation_id: None,
                 prompt_text: "p",
                 lead_agent_id: None,
                 enabled: true,
@@ -1417,5 +1547,91 @@ mod tests {
         assert_eq!(rec.label, "renamed");
         assert_eq!(rec.prompt_text, "new prompt");
         assert_eq!(rec.schedule_kind, SCHEDULE_KIND_ONCE);
+    }
+
+    #[test]
+    fn insert_and_update_origin_conversation_id() {
+        let conn = mem();
+        insert(
+            &conn,
+            &NewCronJob {
+                id: "origin1",
+                label: "origin",
+                cron_expr: "0 * * * * *",
+                schedule_kind: SCHEDULE_KIND_CRON,
+                schedule_raw: None,
+                next_run_at_ms: None,
+                conversation_id: "",
+                origin_conversation_id: Some("  conv-origin  "),
+                prompt_text: "p",
+                lead_agent_id: None,
+                enabled: true,
+                deliver: Some("origin,feishu"),
+                owner_user_id: Some("admin"),
+                performance_mode: None,
+            },
+        )
+        .unwrap();
+
+        let rec = get(&conn, "origin1").unwrap().unwrap();
+        assert_eq!(rec.origin_conversation_id.as_deref(), Some("conv-origin"));
+        let all = list_all(&conn).unwrap();
+        assert_eq!(
+            all.iter()
+                .find(|r| r.id == "origin1")
+                .unwrap()
+                .origin_conversation_id
+                .as_deref(),
+            Some("conv-origin")
+        );
+        let due = list_due(&conn, i64::MAX).unwrap();
+        assert_eq!(
+            due.iter()
+                .find(|r| r.id == "origin1")
+                .unwrap()
+                .origin_conversation_id
+                .as_deref(),
+            Some("conv-origin")
+        );
+        let view = CronJobView::from_record(&rec);
+        assert_eq!(view.origin_conversation_id.as_deref(), Some("conv-origin"));
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["originConversationId"].as_str(), Some("conv-origin"));
+
+        assert!(update_origin_conversation_id(&conn, "origin1", Some("conv-2")).unwrap());
+        assert_eq!(
+            get(&conn, "origin1")
+                .unwrap()
+                .unwrap()
+                .origin_conversation_id
+                .as_deref(),
+            Some("conv-2")
+        );
+        assert!(update_origin_conversation_id(&conn, "origin1", Some("   ")).unwrap());
+        assert_eq!(
+            get(&conn, "origin1").unwrap().unwrap().origin_conversation_id,
+            None
+        );
+        assert!(!update_origin_conversation_id(&conn, "missing", Some("x")).unwrap());
+    }
+
+    #[test]
+    fn deliver_origin_token_helpers() {
+        assert!(deliver_has_origin(Some("origin")));
+        assert!(deliver_has_origin(Some("feishu, ORIGIN")));
+        assert!(!deliver_has_origin(Some("feishu,dingtalk")));
+        assert!(!deliver_has_origin(None));
+
+        assert_eq!(
+            sync_origin_deliver_token(Some("feishu"), Some("conv-1")).as_deref(),
+            Some("origin,feishu")
+        );
+        assert_eq!(
+            sync_origin_deliver_token(Some("origin,feishu"), None).as_deref(),
+            Some("feishu")
+        );
+        assert_eq!(sync_origin_deliver_token(Some("origin"), None), None);
+        assert_eq!(sync_origin_deliver_token(None, Some("conv-1")).as_deref(), Some("origin"));
+        assert_eq!(sync_origin_deliver_token(None, None), None);
     }
 }

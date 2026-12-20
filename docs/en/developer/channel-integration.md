@@ -326,15 +326,16 @@ A delivery target is described by one string, stored in `trigger_meta.extra.deli
 | `weixin:wxid` | WeChat iLink DM (the user must have sent a message to the bot before; only a `context_token` cache hit can push) |
 | `a,b,c` | Comma-separated multiple targets |
 | `all` | All channels with a configured home channel |
+| `origin` | Continue in the origin conversation (not an IM channel; combine with IM targets, e.g. `origin,feishu`) |
 
 Resolution happens in `pointer-channels/src/im_delivery.rs::resolve_delivery_targets`; per-channel differences are absorbed in the resolution layer, and hooks and the `im_send` tool only call `ChannelGateway::send_outbound_explicit`.
 
 ### Static path (Cron)
 
-1. The `cron_jobs.deliver` column stores the deliver string (filled in when creating a job with the `cron_job` tool / the Automation panel in settings).
-2. `scheduler.rs dispatch_job` injects `job.deliver` into `TriggerRequest.trigger_meta.extra.deliver` and sets the `DeliverTarget::Im` marker bit; the user message is prefixed by `build_cron_user_prompt` with a Hermes-style `[IMPORTANT…]` (do not use `im_send` / `[SILENT]`), and **no** cron system block is injected any more.
-3. When the run ends → `ImDeliverHook` (`OnRunFinishedHook`) reads `trigger_meta.extra.deliver`, loads the last assistant reply, splits media / skips silent narration / truncates to 4000 characters, and pushes to each target; a failure is written back to `cron_jobs.last_delivery_error`.
-4. **Conversation continuity (default)**: after each DM target is pushed successfully, the visible body is mirrored into that peer's active IM desktop transcript (prefixed `【定时投递】` (Scheduled delivery), as an assistant message + `InjectedAssistantMessage`). The conversation is looked up by `session_user_id` (tolerating Feishu chat_id ≠ open_id); groups / direct-message conversations without history are skipped. `im_send` does not mirror for now.
+1. The `cron_jobs.deliver` column stores the deliver string, and `cron_jobs.origin_conversation_id` stores the origin conversation id. The `cron_job` tool binds origin automatically from the current conversation (a job created inside a `cron:` run inherits the parent job's origin); HTTP/Tauri create accepts `originConversationId`. `sync_origin_deliver_token` keeps the `origin` token in `deliver` in sync with origin.
+2. `scheduler.rs dispatch_job` resolves origin first: it validates that the conversation exists and belongs to the current owner (stamping an empty owner). On failure it logs a warning and falls back to `cron:{id}:{date}`. A valid origin runs directly in that conversation (no new / rolled-over cron session; `run_chat` loads its history); `job.deliver` is injected into `TriggerRequest.trigger_meta.extra.deliver`, `extra.originConversationId` is written, and the `DeliverTarget::Im` marker bit is set. The user message is prefixed by `build_cron_user_prompt` with a Hermes-style `[IMPORTANT…]` (do not use `im_send` / `[SILENT]`), and **no** cron system block is injected any more.
+3. When the run ends → `ImDeliverHook` (`OnRunFinishedHook`) reads `trigger_meta.extra.deliver`; the `origin` token is not resolved as an IM target, and origin-only specs succeed immediately and clear the error. Other targets load the last assistant reply, split media / skip silent narration / truncate to 4000 characters, and push to each target; a failure is written back to `cron_jobs.last_delivery_error`.
+4. **Conversation continuity (default)**: after each DM target is pushed successfully, the visible body is mirrored into that peer's active IM desktop transcript (prefixed `【定时投递】` (Scheduled delivery), as an assistant message + `InjectedAssistantMessage`). The conversation is looked up by `session_user_id` (tolerating Feishu chat_id ≠ open_id); groups / direct-message conversations without history are skipped; if the target IM conversation is the origin conversation of this run, mirroring is skipped to avoid duplicate entries. `im_send` does not mirror for now.
 
 > `[SILENT]` / silent narration: when the reply is `[SILENT]` (case-insensitive) or matches the broad silent regex, that push is skipped, for "nothing new to report this time".
 
@@ -359,8 +360,8 @@ The `im_send` tool lets the agent push any message to a specified IM target duri
 `ChannelAccountConfig` uses `homeRecipientId` / `homeIsGroup` / `homeDisplayName`.
 
 - **Automatic**: when a user **direct-messages** Pointer on a channel, that account's binding is updated to the current peer (last direct message wins); group messages do not change the binding.
-- **Scheduled tasks**: the main `deliver` path writes only the channel name (`feishu` / `dingtalk` / … / `all`); the settings page offers "Push to IM" + a channel multi-select.
-- If the channel is specified but nothing is bound, creating/updating the job fails and prompts you to send a direct message first.
+- **Scheduled tasks**: the settings page offers two independent options — "Continue in original chat" and "Push to IM" + a channel multi-select; both compose into one `deliver` spec (e.g. `origin`, `origin,feishu`, `origin,all`). Origin does not require an IM binding.
+- If an IM channel is specified but nothing is bound, creating/updating the job fails and prompts you to send a direct message first.
 
 You can still hand-edit the current owner's `channels_config.json`; an explicit `feishu:ou_xxx` is still parsed for compatibility, but it is not the main path for beginners.
 
@@ -385,4 +386,5 @@ At server / Tauri startup: first create the `ChannelGateway` → call `install_c
 - **Phase 2 (implemented)**: HTTP Runs API / Webhook ingress injecting `deliver`; `last_delivery_error` tracking; `GET /api/cron-jobs/delivery-targets` + frontend dropdown / delivery editing; broad silent-filter regex.
 - **Phase 3a (implemented)**: one delivery binding per channel; direct messages bind "the last person" automatically; scheduled tasks / `cron_job` specify the push by channel name; settings "Push to IM" + channel multi-select; if unbound, creation fails and prompts you to send a direct message first.
 - **Phase 3b (planned)**: show the binding status on the channel settings page; richer display-name caching (Feishu and other APIs).
-- **Phase 3c (planned)**: explicit group binding, advanced custom deliver, setting the binding in the conversation UI; `DeliverTarget::Webhook`; `"origin"` delivery.
+- **Origin continuation (implemented)**: cron jobs bind `origin_conversation_id` and continue in the origin conversation with its context; combinable with IM push; settings offers "Continue in original chat" + "Push to IM"; ownership validation and IM mirror dedup.
+- **Phase 3c (planned)**: explicit group binding, advanced custom deliver, setting the binding in the conversation UI; `DeliverTarget::Webhook`.

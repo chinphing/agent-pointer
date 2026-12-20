@@ -1610,6 +1610,50 @@ impl ConversationStore {
         cron_jobs::update_deliver(&conn, id, deliver)
     }
 
+    pub fn cron_jobs_update_origin_conversation_id(
+        &self,
+        id: &str,
+        origin_conversation_id: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.db.conn.lock();
+        cron_jobs::update_origin_conversation_id(&conn, id, origin_conversation_id)
+    }
+
+    pub fn cron_jobs_find_by_session_id(&self, session_id: &str) -> Result<Option<cron_jobs::CronJobRecord>> {
+        let conn = self.db.conn.lock();
+        cron_jobs::find_by_session_id(&conn, session_id)
+    }
+
+    /// Validate that `conversation_id` can be used as a cron job's origin
+    /// conversation. The row must exist; when both the conversation and the
+    /// caller carry an owner identity they must match, and a missing owner on
+    /// the conversation is stamped with the caller's identity (first-wins).
+    pub fn cron_jobs_validate_origin_conversation(
+        &self,
+        conversation_id: &str,
+        owner_user_id: Option<&str>,
+    ) -> Result<String> {
+        let id = conversation_id.trim();
+        if id.is_empty() {
+            anyhow::bail!("origin conversation id is empty");
+        }
+        if !self.conversation_exists(id)? {
+            anyhow::bail!("origin conversation not found: {id}");
+        }
+        let owner = owner_user_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(owner) = owner {
+            let existing = self.session_user_id(id)?;
+            let existing = existing.trim();
+            if !existing.is_empty() && existing != owner {
+                anyhow::bail!("origin conversation {id} belongs to another user");
+            }
+            if existing.is_empty() {
+                self.ensure_session_user_id(id, owner)?;
+            }
+        }
+        Ok(id.to_string())
+    }
+
     pub fn cron_jobs_update_performance_mode(
         &self,
         id: &str,
@@ -2346,6 +2390,10 @@ fn migrate_schema_columns(conn: &Connection) -> Result<()> {
     add_column_if_missing(conn, "cron_jobs", "deliver", "TEXT")?;
     // v18: track last IM delivery failure for cron jobs (cleared on success).
     add_column_if_missing(conn, "cron_jobs", "last_delivery_error", "TEXT")?;
+    // origin conversation binding: when set, scheduled runs execute in this
+    // user conversation (continuing context) instead of an isolated cron
+    // session. NULL keeps the legacy behaviour.
+    add_column_if_missing(conn, "cron_jobs", "origin_conversation_id", "TEXT")?;
     // v19: one-shot schedules (Hermes-aligned soft-complete).
     add_column_if_missing(
         conn,

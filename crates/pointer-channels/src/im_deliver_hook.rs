@@ -21,8 +21,8 @@ use crate::chart_outbound::materialize_chartjs_fences_for_im;
 use crate::config::OwnerId;
 use crate::gateway::ChannelGateway;
 use crate::im_delivery::{
-    is_silence_narration, owner_from_conversation_id, resolve_delivery_targets,
-    truncate_for_platform, MAX_PLATFORM_OUTPUT,
+    deliver_has_im_targets, is_silence_narration, owner_from_conversation_id,
+    resolve_delivery_targets, truncate_for_platform, MAX_PLATFORM_OUTPUT,
 };
 use crate::im_mirror::mirror_delivery_to_im_session;
 use crate::outbound_reply::split_reply_media;
@@ -86,6 +86,16 @@ impl ImDeliverHook {
             .unwrap_or("")
             .trim();
         if deliver.is_empty() {
+            return Ok(());
+        }
+        if !deliver_has_im_targets(deliver) {
+            // `origin`-only delivery is fulfilled by the scheduler executing in
+            // the origin conversation; there is no IM target to push.
+            log::info!(
+                "im_deliver_hook: run_id={} deliver={deliver:?} has no IM targets; skipping",
+                ctx.run_id
+            );
+            clear_cron_delivery_error(&ctx.state, meta.job_id.as_deref());
             return Ok(());
         }
 
@@ -179,12 +189,18 @@ impl ImDeliverHook {
                         account,
                         recipient
                     );
+                    let origin_conversation_id = meta
+                        .extra
+                        .as_ref()
+                        .and_then(|v| v.get("originConversationId"))
+                        .and_then(|v| v.as_str());
                     mirror_delivery_to_im_session(
                         &ctx.state.session_index,
                         &ctx_out,
                         &visible,
                         &ctx.run_id,
                         meta.job_id.as_deref(),
+                        origin_conversation_id,
                     );
                 }
                 Err(e) => {

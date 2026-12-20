@@ -23,10 +23,16 @@ export interface CronJob {
   createdAtMs: number
   /**
    * Optional Run → IM delivery spec (e.g. "feishu", "feishu:ou_xxx",
-   * "feishu:group:oc_xxx", comma-separated, "all"). Empty / null = no IM push
-   * after the run; the cron session still records the transcript.
+   * "feishu:group:oc_xxx", comma-separated, "all", or "origin" to continue in
+   * the origin conversation). Empty / null = no push after the run.
    */
   deliver?: string | null
+  /**
+   * Conversation where the job was created. When set, the job fires directly
+   * in this conversation (keeping its transcript/context) instead of a
+   * dedicated `cron:{id}` session.
+   */
+  originConversationId?: string | null
   /** Last IM delivery error; cleared when a later delivery succeeds. */
   lastDeliveryError?: string | null
   /**
@@ -50,6 +56,8 @@ export interface CreateCronJobInput {
   enabled?: boolean
   /** Optional Run → IM delivery spec. See `CronJob.deliver`. */
   deliver?: string | null
+  /** Bind the job to an existing conversation to continue in on each fire. */
+  originConversationId?: string | null
   /** Optional per-job model tier. Empty / null = follow the agent default. */
   performanceMode?: string | null
 }
@@ -66,6 +74,8 @@ export interface UpdateCronJobInput {
   enabled?: boolean
   /** Optional Run → IM deliver spec. Pass empty string to clear. */
   deliver?: string | null
+  /** Origin conversation to continue in; pass empty string to clear. */
+  originConversationId?: string | null
   /** Optional per-job model tier. Pass empty string to clear the override. */
   performanceMode?: string | null
 }

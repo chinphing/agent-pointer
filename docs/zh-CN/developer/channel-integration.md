@@ -326,15 +326,16 @@ App / Web 交互卡在给定选项外提供「其他」自由输入；后端与 
 | `weixin:wxid` | 微信 iLink DM（需该用户曾向 bot 发过消息，`context_token` 缓存命中才可推送） |
 | `a,b,c` | 逗号分隔多目标 |
 | `all` | 所有已配置 home channel 的通道 |
+| `origin` | 在原会话续跑（不是 IM 通道；可与 IM 通道逗号组合，如 `origin,feishu`） |
 
 解析在 `pointer-channels/src/im_delivery.rs::resolve_delivery_targets`，各通道差异在解析层吸收，hook 与 `im_send` 工具只调 `ChannelGateway::send_outbound_explicit`。
 
 ### 静态路径（Cron）
 
-1. `cron_jobs.deliver` 列存 deliver 字符串（`cron_job` 工具 / 设置页 Automation 面板创建时填写）。
-2. `scheduler.rs dispatch_job` 把 `job.deliver` 注入 `TriggerRequest.trigger_meta.extra.deliver`，置 `DeliverTarget::Im` 标记位；用户消息经 `build_cron_user_prompt` 前缀 Hermes 式 `[IMPORTANT…]`（勿用 `im_send` / `[SILENT]`），**不**再注入 cron system 块。
-3. run 结束 → `ImDeliverHook`（`OnRunFinishedHook`）读取 `trigger_meta.extra.deliver`，加载最后一条 assistant 回复，拆媒体 / 跳过静默叙述 / 截断到 4000 字，逐目标推送；失败写回 `cron_jobs.last_delivery_error`。
-4. **会话连贯（默认）**：每个 DM 目标推送成功后，把可见正文 mirror 进该 peer 的活跃 IM 桌面 transcript（前缀 `【定时投递】`，assistant 消息 + `InjectedAssistantMessage`）。按 `session_user_id` 查找会话（兼容飞书 chat_id ≠ open_id）；群 / 无历史私聊会话则跳过。`im_send` 暂不 mirror。
+1. `cron_jobs.deliver` 列存 deliver 字符串，`cron_jobs.origin_conversation_id` 存原会话 id。`cron_job` 工具创建时自动取当前会话作为 origin（在 `cron:` 会话内创建则继承父任务 origin）；HTTP/Tauri 创建可传 `originConversationId`。origin 与 `deliver` 中的 `origin` token 由 `sync_origin_deliver_token` 同步。
+2. `scheduler.rs dispatch_job` 先解析 origin：校验会话存在且归属当前 owner（空 owner 自动补写）；校验失败时 warn 并回落到 `cron:{id}:{date}`。origin 有效时直接在 origin 会话执行（不新建 / 不换日 cron 会话，`run_chat` 从该会话加载历史）；同时把 `job.deliver` 注入 `TriggerRequest.trigger_meta.extra.deliver`，写 `extra.originConversationId`，置 `DeliverTarget::Im` 标记位。用户消息经 `build_cron_user_prompt` 前缀 Hermes 式 `[IMPORTANT…]`（勿用 `im_send` / `[SILENT]`），**不**再注入 cron system 块。
+3. run 结束 → `ImDeliverHook`（`OnRunFinishedHook`）读取 `trigger_meta.extra.deliver`；`origin` token 不解析为 IM 目标，只有 `origin` 时直接成功返回并清错。其余目标加载最后一条 assistant 回复，拆媒体 / 跳过静默叙述 / 截断到 4000 字，逐目标推送；失败写回 `cron_jobs.last_delivery_error`。
+4. **会话连贯（默认）**：每个 DM 目标推送成功后，把可见正文 mirror 进该 peer 的活跃 IM 桌面 transcript（前缀 `【定时投递】`，assistant 消息 + `InjectedAssistantMessage`）。按 `session_user_id` 查找会话（兼容飞书 chat_id ≠ open_id）；群 / 无历史私聊会话则跳过；若目标 IM 会话正是本次 origin 会话，跳过 mirror（避免同一回复重复写入）。`im_send` 暂不 mirror。
 
 > `[SILENT]` / 静默叙述：回复为 `[SILENT]`（大小写不敏感）或匹配宽口径静默正则时跳过当次推送，用于「本次无新内容可报」。
 
@@ -359,8 +360,8 @@ App / Web 交互卡在给定选项外提供「其他」自由输入；后端与 
 `ChannelAccountConfig` 使用 `homeRecipientId` / `homeIsGroup` / `homeDisplayName`。
 
 - **自动**：用户在某通道**私聊** Pointer 时，将该账号绑定更新为当前对方（最后一次私聊获胜）；群消息不改绑定。
-- **定时任务**：`deliver` 主路径只写通道名（`feishu` / `dingtalk` / … / `all`）；设置页为「推送到 IM」+ 通道多选。
-- 未绑定却指定该通道时，创建/更新任务会失败并提示先私聊。
+- **定时任务**：设置页提供两个独立选项——「在原会话中续跑」与「推送到 IM」+ 通道多选；底层拼成同一个 `deliver`（如 `origin`、`origin,feishu`、`origin,all`）。origin 不依赖 IM 绑定。
+- 未绑定却指定该 IM 通道时，创建/更新任务会失败并提示先私聊。
 
 仍可手编当前 owner 的 `channels_config.json`；显式 `feishu:ou_xxx` 仍兼容解析，但不作为小白主路径。
 
@@ -385,4 +386,5 @@ server / Tauri 启动时：先建 `ChannelGateway` → 调 `install_channel_outb
 - **Phase 2（已实现）**：HTTP Runs API / Webhook ingress 注入 `deliver`；`last_delivery_error` 跟踪；`GET /api/cron-jobs/delivery-targets` + 前端下拉 / 编辑投递；宽口径静默过滤正则。
 - **Phase 3a（已实现）**：每通道一条投递绑定；私聊自动绑「最后一人」；定时任务 / `cron_job` 以通道名指定推送；设置页「推送到 IM」+ 通道多选；未绑定则创建失败并提示先私聊。
 - **Phase 3b（计划）**：通道设置页绑定状态展示；显示名缓存增强（飞书等 API）。
-- **Phase 3c（计划）**：显式绑群、进阶自定义 deliver、会话 UI 设绑定；`DeliverTarget::Webhook`；`"origin"` 投递。
+- **Origin 续跑（已实现）**：定时任务绑定 `origin_conversation_id`，到期直接在原会话续跑并保留上下文；可与 IM 推送组合；设置页「在原会话中续跑」+「推送到 IM」；origin 会话归属校验与 IM mirror 去重。
+- **Phase 3c（计划）**：显式绑群、进阶自定义 deliver、会话 UI 设绑定；`DeliverTarget::Webhook`。

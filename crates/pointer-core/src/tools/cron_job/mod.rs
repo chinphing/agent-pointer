@@ -81,7 +81,7 @@ pub fn register(reg: &ToolRegistry, store: Arc<ConversationStore>) {
                     },
                     "deliver": {
                         "type": "string",
-                        "description": "Optional IM push after each run. Prefer channel names only: feishu, dingtalk, wecom, weixin, comma-separated, or all. The channel must already be bound (user sent a private message to Pointer on that channel). Omit / empty = no push."
+                        "description": "Optional delivery after each run. `origin` continues in the conversation where the job was created (preserving its context); IM channel names (feishu, dingtalk, wecom, weixin, comma-separated, or all) push a notification to bound channels. Combine them with commas, e.g. `origin,feishu`. Omit / empty = no push."
                     },
                     "performance_mode": {
                         "type": "string",
@@ -192,6 +192,13 @@ fn create_job(
         .map(|s| s.to_string())
         .unwrap_or_else(|| auto_label(prompt));
 
+    // Owner = the user whose session created the job. 身份来自显式来源
+    // （`ToolContext` → 同步紧作用域 → 回合快照），不直接读 thread-local。
+    // 拿不到身份就报错：定时任务会以 owner 身份运行，落成 NULL 等于变成
+    // 进程级任务，之后谁都可能读到别人的结果。
+    let owner_user_id = crate::session_user_env::current_identity()
+        .ok_or_else(|| anyhow!("cron 工具缺少会话身份（session_user_id），拒绝创建无主任务"))?;
+
     let deliver = args
         .get("deliver")
         .and_then(|v| v.as_str())
@@ -200,6 +207,24 @@ fn create_job(
         .map(|s| s.to_string());
     validate_deliver_arg(conversation_id, user_id, deliver.as_deref())?;
     let deliver = deliver.map(|d| normalize_deliver_local(&d));
+
+    let raw_origin = resolve_origin_conversation(store, conversation_id)?;
+    if cron_jobs::deliver_has_origin(deliver.as_deref()) && raw_origin.is_none() {
+        return Err(anyhow!(
+            "deliver includes 'origin' but no origin conversation is available (create this job from a chat conversation)"
+        ));
+    }
+    let origin_conversation_id = match raw_origin {
+        Some(id) => Some(
+            store
+                .cron_jobs_validate_origin_conversation(&id, Some(owner_user_id.as_str()))?,
+        ),
+        None => None,
+    };
+    let deliver = cron_jobs::sync_origin_deliver_token(
+        deliver.as_deref(),
+        origin_conversation_id.as_deref(),
+    );
 
     // Per-job model tier. Reject unknown values instead of silently
     // downgrading; store the canonical form so the scheduler and the
@@ -226,13 +251,7 @@ fn create_job(
     let label_ref = label.as_str();
     let lead_ref = lead_agent_id.as_str();
     let deliver_ref = deliver.as_deref();
-
-    // Owner = the user whose session created the job. 身份来自显式来源
-    // （`ToolContext` → 同步紧作用域 → 回合快照），不直接读 thread-local。
-    // 拿不到身份就报错：定时任务会以 owner 身份运行，落成 NULL 等于变成
-    // 进程级任务，之后谁都可能读到别人的结果。
-    let owner_user_id = crate::session_user_env::current_identity()
-        .ok_or_else(|| anyhow!("cron 工具缺少会话身份（session_user_id），拒绝创建无主任务"))?;
+    let origin_ref = origin_conversation_id.as_deref();
 
     let new = NewCronJob {
         id: job_id_ref,
@@ -242,6 +261,7 @@ fn create_job(
         schedule_raw: Some(schedule_raw),
         next_run_at_ms: next_override,
         conversation_id: "",
+        origin_conversation_id: origin_ref,
         prompt_text: prompt,
         lead_agent_id: Some(lead_ref),
         enabled: true,
@@ -368,6 +388,29 @@ fn require_job_id(args: &Value) -> Result<String> {
         .ok_or_else(|| anyhow!("job_id is required for this action"))
 }
 
+/// Resolve the conversation that should own this job's origin binding.
+///
+/// A job created from a normal chat points at that chat. A job created from
+/// inside a cron run must not point at the transient `cron:{job}:{date}`
+/// session — inherit the parent job's origin conversation instead (if any).
+fn resolve_origin_conversation(
+    store: &ConversationStore,
+    conversation_id: &str,
+) -> Result<Option<String>> {
+    let id = conversation_id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    if id.starts_with("cron:") {
+        let parent = store.cron_jobs_find_by_session_id(id)?;
+        return Ok(parent
+            .and_then(|rec| rec.origin_conversation_id)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()));
+    }
+    Ok(Some(id.to_string()))
+}
+
 fn resolve_agent_defaults(store: &ConversationStore, conv_id: &str) -> String {
     const DEFAULT_LEAD: &str = crate::agents::DEFAULT_LEAD_AGENT_ID;
     if conv_id.is_empty() {
@@ -472,6 +515,127 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
         assert!(v.get("job").is_some());
+    }
+
+    fn seed_conversation(store: &ConversationStore, id: &str, owner: Option<&str>) {
+        let meta = crate::models::ConversationMeta {
+            id: id.to_string(),
+            title: "origin chat".into(),
+            created_at: 1_000,
+            updated_at: 1_000,
+            is_pinned: false,
+            skill_ids: vec![],
+            tool_rounds_used: 0,
+            computer_monitor_id: None,
+            project_id: None,
+            workspace_root: String::new(),
+            workspace_user_set: false,
+            workspace_inherit_disabled: false,
+            lead_agent_id: crate::agents::DEFAULT_LEAD_AGENT_ID.to_string(),
+            performance_mode: None,
+            message_count: 0,
+            preview: String::new(),
+            session_user_id: owner.unwrap_or("").to_string(),
+        };
+        store.save_meta_all(&[meta]).unwrap();
+    }
+
+    #[test]
+    fn create_from_chat_binds_origin_conversation() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let _owner = bind_owner();
+        let dir = tempdir().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        seed_conversation(&store, "conv-origin", Some("test-owner"));
+
+        let out = dispatch(
+            &store,
+            "conv-origin",
+            "test-owner",
+            &json!({
+                "action": "create",
+                "prompt_text": "Daily digest",
+                "schedule": "daily@8:00",
+                "deliver": "origin"
+            }),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let id = v["job"]["id"].as_str().unwrap().to_string();
+        let rec = store.cron_jobs_get(&id).unwrap().unwrap();
+        assert_eq!(rec.origin_conversation_id.as_deref(), Some("conv-origin"));
+        assert_eq!(rec.deliver.as_deref(), Some("origin"));
+        assert_eq!(
+            v["job"]["originConversationId"].as_str(),
+            Some("conv-origin")
+        );
+
+        // A job created from inside a cron run inherits the parent job's
+        // origin instead of binding to the transient cron session.
+        store
+            .cron_jobs_set_current_session_id(&id, "cron:parent:20261220")
+            .unwrap();
+        let child = dispatch(
+            &store,
+            "cron:parent:20261220",
+            "test-owner",
+            &json!({
+                "action": "create",
+                "prompt_text": "Follow-up",
+                "schedule": "daily@9:00"
+            }),
+        )
+        .unwrap();
+        let child_v: Value = serde_json::from_str(&child).unwrap();
+        let child_id = child_v["job"]["id"].as_str().unwrap();
+        assert_eq!(
+            store
+                .cron_jobs_get(child_id)
+                .unwrap()
+                .unwrap()
+                .origin_conversation_id
+                .as_deref(),
+            Some("conv-origin")
+        );
+    }
+
+    #[test]
+    fn create_rejects_origin_owned_by_another_user_or_missing() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let _owner = bind_owner();
+        let dir = tempdir().unwrap();
+        let store = ConversationStore::open_in_dir(dir.path()).unwrap();
+        seed_conversation(&store, "conv-other", Some("someone-else"));
+
+        let err = dispatch(
+            &store,
+            "conv-other",
+            "test-owner",
+            &json!({
+                "action": "create",
+                "prompt_text": "Nope",
+                "schedule": "daily@8:00"
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("belongs to another user"), "got {err}");
+
+        let err = dispatch(
+            &store,
+            "",
+            "test-owner",
+            &json!({
+                "action": "create",
+                "prompt_text": "Nope",
+                "schedule": "daily@8:00",
+                "deliver": "origin"
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no origin conversation"), "got {err}");
+        assert!(store.cron_jobs_list_all().unwrap().is_empty());
     }
 
     #[test]

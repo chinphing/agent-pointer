@@ -2,8 +2,8 @@
 import { useI18n } from 'vue-i18n'
 const { t } = useI18n()
 
-import { computed, onMounted, ref } from 'vue'
-import { Clock, Plus, Trash2, Webhook, ShieldCheck, AlertTriangle, AlertCircle, RefreshCw, MessagesSquare, CircleHelp, X, Copy, Check, Pencil } from 'lucide-vue-next'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { Clock, Plus, Trash2, Webhook, ShieldCheck, AlertTriangle, AlertCircle, RefreshCw, MessagesSquare, CircleHelp, X, Copy, Check, Pencil, ChevronDown } from 'lucide-vue-next'
 import { useChatStore } from '../../../stores/chat'
 import {
   listCronJobs,
@@ -78,8 +78,9 @@ const agentOptions = computed(() => {
   return sortComposerAgents(list).map(a => ({ id: a.id, label: composerAgentLabel(a) }))
 })
 
-// Create-form state. No target-session picker: each cron job owns a dedicated
-// isolated `cron:{id}` session (OpenClaw model), created lazily on first fire.
+// Create-form state. Origin binding defaults to the active chat conversation
+// when available; otherwise the job uses its dedicated isolated `cron:{id}`
+// session (OpenClaw model), created lazily on first fire.
 const showForm = ref(false)
 const form = ref({
   id: '',
@@ -88,6 +89,8 @@ const form = ref({
   promptText: '',
   agentId: DEFAULT_LEAD_AGENT_ID,
   enabled: true,
+  continueOrigin: false,
+  originConversationId: '',
   pushIm: false,
   deliverChannels: [] as string[],
   /** '' = follow the agent default tier. */
@@ -103,6 +106,8 @@ const editForm = ref({
   cronExpr: '',
   promptText: '',
   agentId: DEFAULT_LEAD_AGENT_ID,
+  continueOrigin: false,
+  originConversationId: '',
   pushIm: false,
   deliverChannels: [] as string[],
   performanceMode: ''
@@ -113,6 +118,137 @@ const savingEdit = ref(false)
 const savingPerformanceJobId = ref<string | null>(null)
 
 const isDesktop = isTauriRuntime()
+
+/** Active chat conversation that a new job can bind to as its origin. */
+const originChatId = computed(() => {
+  const id = (chat.currentId ?? '').trim()
+  return id && !id.startsWith('cron:') && !id.startsWith('webhook:') ? id : ''
+})
+
+function conversationTitle(id: string | null | undefined): string {
+  const key = (id ?? '').trim()
+  if (!key) return ''
+  if (chat.current?.id === key) {
+    const title = (chat.current.title ?? '').trim()
+    if (title) return title
+  }
+  const conv = (chat.conversations ?? []).find(c => c.id === key)
+  return (conv?.title ?? '').trim() || key
+}
+
+function conversationUpdatedAt(id: string): number {
+  const key = (id ?? '').trim()
+  if (!key) return 0
+  const conv = (chat.conversations ?? []).find(c => c.id === key)
+  if (conv) return conv.updatedAt ?? 0
+  if (chat.current?.id === key) return chat.current.updatedAt ?? 0
+  return 0
+}
+
+interface OriginOption {
+  id: string
+  title: string
+  updatedAt: number
+}
+
+const sortOriginOptions = (options: OriginOption[]) =>
+  [...options].sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))
+
+/** Recent user conversations selectable as the origin chat. */
+const selectableOriginOptions = computed(() => {
+  const list: OriginOption[] = []
+  const seen = new Set<string>()
+  const add = (id: string | null | undefined) => {
+    const key = (id ?? '').trim()
+    if (!key || key.startsWith('cron:') || key.startsWith('webhook:') || seen.has(key)) return
+    seen.add(key)
+    list.push({ id: key, title: conversationTitle(key), updatedAt: conversationUpdatedAt(key) })
+  }
+  add(originChatId.value)
+  for (const conv of chat.conversations ?? []) add(conv.id)
+  return sortOriginOptions(list)
+})
+
+function withSelectedOrigin(
+  options: OriginOption[],
+  selected: string | null | undefined
+): OriginOption[] {
+  const key = (selected ?? '').trim()
+  if (!key || options.some(o => o.id === key)) return options
+  return sortOriginOptions([
+    { id: key, title: conversationTitle(key), updatedAt: conversationUpdatedAt(key) },
+    ...options
+  ])
+}
+
+/** Target options shown inline after the origin checkbox (create form). */
+const createOriginOptions = computed(() =>
+  withSelectedOrigin(
+    selectableOriginOptions.value,
+    form.value.originConversationId || originChatId.value
+  )
+)
+/** Target options shown inline after the origin checkbox (edit form). */
+const editOriginOptions = computed(() =>
+  withSelectedOrigin(
+    selectableOriginOptions.value,
+    editForm.value.originConversationId || originChatId.value
+  )
+)
+const originBindAvailable = computed(() => createOriginOptions.value.length > 0)
+
+const originPicker = ref<'create' | 'edit' | null>(null)
+const originQuery = ref('')
+const originSearchInput = ref<HTMLInputElement | null>(null)
+
+function filterOriginOptions(options: OriginOption[], query: string): OriginOption[] {
+  const q = query.trim().toLowerCase()
+  if (!q) return options
+  return options.filter(
+    o => o.title.toLowerCase().includes(q) || o.id.toLowerCase().includes(q)
+  )
+}
+const createFilteredOriginOptions = computed(() =>
+  filterOriginOptions(createOriginOptions.value, originQuery.value)
+)
+const editFilteredOriginOptions = computed(() =>
+  filterOriginOptions(editOriginOptions.value, originQuery.value)
+)
+
+const createSelectedOriginTitle = computed(() => {
+  const id = (form.value.originConversationId || originChatId.value).trim()
+  return id ? conversationTitle(id) : t('settings.automation.originUnavailableShort')
+})
+const editSelectedOriginTitle = computed(() => {
+  const id = (editForm.value.originConversationId || originChatId.value).trim()
+  return id ? conversationTitle(id) : t('settings.automation.originUnavailableShort')
+})
+
+function toggleOriginPicker(kind: 'create' | 'edit') {
+  originPicker.value = originPicker.value === kind ? null : kind
+  originQuery.value = ''
+  if (originPicker.value) {
+    void nextTick(() => originSearchInput.value?.focus())
+  }
+}
+function closeOriginPicker() {
+  originPicker.value = null
+  originQuery.value = ''
+}
+function pickCreateOrigin(id: string) {
+  form.value.originConversationId = id
+  closeOriginPicker()
+}
+function pickEditOrigin(id: string) {
+  editForm.value.originConversationId = id
+  closeOriginPicker()
+}
+function loadMoreOriginOptions() {
+  if (!chat.hasMoreConversations || chat.loadingMoreConversations) return
+  void chat.loadMoreConversations()
+}
+const ORIGIN_HINT = computed(() => t('settings.automation.originHint'))
+const ORIGIN_UNAVAILABLE = computed(() => t('settings.automation.originUnavailable'))
 
 const CRON_SECTION_DESC = computed(() => t('settings.automation.cronDesc'))
 const WEBHOOK_SECTION_DESC = computed(() => t('settings.automation.webhookDesc'))
@@ -190,15 +326,19 @@ function defaultDeliverChannels(): string[] {
 }
 
 function deliverToChannels(deliver: string | null | undefined): string[] {
-  const d = (deliver ?? '').trim()
-  if (!d) return []
-  if (d === 'all') {
-    return boundDeliveryTargets.value.map(t => t.channel)
-  }
-  return d
+  const tokens = (deliver ?? '')
     .split(',')
     .map(s => s.trim().toLowerCase())
-    .filter(ch => ['feishu', 'dingtalk', 'wecom', 'weixin'].includes(ch))
+    .filter(Boolean)
+  if (!tokens.length) return []
+  const channels = new Set<string>()
+  if (tokens.includes('all')) {
+    for (const t of boundDeliveryTargets.value) channels.add(t.channel)
+  }
+  for (const token of tokens) {
+    if (['feishu', 'dingtalk', 'wecom', 'weixin'].includes(token)) channels.add(token)
+  }
+  return [...channels]
 }
 
 function channelsToDeliver(pushIm: boolean, channels: string[]): string | null {
@@ -212,13 +352,28 @@ function channelsToDeliver(pushIm: boolean, channels: string[]): string | null {
   return unique.join(',')
 }
 
+function composeDeliver(
+  continueOrigin: boolean,
+  pushIm: boolean,
+  channels: string[]
+): string | null {
+  const im = channelsToDeliver(pushIm, channels)
+  const parts: string[] = []
+  if (continueOrigin) parts.push('origin')
+  if (im === 'all') parts.push('all')
+  else if (im) parts.push(...im.split(','))
+  return parts.length ? parts.join(',') : null
+}
+
 function formatDeliverLabel(deliver: string | null | undefined): string {
-  const channels = deliverToChannels(deliver)
-  if (!channels.length) {
-    const d = (deliver ?? '').trim()
-    return d || ''
-  }
-  return channels.map(channelLabel).join('、')
+  const d = (deliver ?? '').trim()
+  if (!d) return ''
+  const tokens = d.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+  const parts: string[] = []
+  if (tokens.includes('origin')) parts.push(t('settings.automation.originShort'))
+  const channels = deliverToChannels(d)
+  if (channels.length) parts.push(...channels.map(channelLabel))
+  return parts.length ? parts.join('、') : d
 }
 
 function toggleFormChannel(channel: string, checked: boolean) {
@@ -277,6 +432,7 @@ async function loadAgentsList() {
 }
 
 function openCreateForm() {
+  const originId = originChatId.value
   form.value = {
     id: genId(),
     label: '',
@@ -284,6 +440,8 @@ function openCreateForm() {
     promptText: '',
     agentId: DEFAULT_LEAD_AGENT_ID,
     enabled: true,
+    continueOrigin: !!originId,
+    originConversationId: originId,
     pushIm: false,
     deliverChannels: [],
     performanceMode: ''
@@ -302,6 +460,13 @@ async function submitCreate() {
     formError.value = t('settings.automation.channelRequired')
     return
   }
+  const originId = form.value.continueOrigin
+    ? (form.value.originConversationId.trim() || originChatId.value)
+    : ''
+  if (form.value.continueOrigin && !originId) {
+    formError.value = t('settings.automation.originRequired')
+    return
+  }
   creating.value = true
   formError.value = null
   try {
@@ -314,7 +479,8 @@ async function submitCreate() {
       promptText: form.value.promptText.trim(),
       leadAgentId: form.value.agentId || DEFAULT_LEAD_AGENT_ID,
       enabled: form.value.enabled,
-      deliver: channelsToDeliver(form.value.pushIm, form.value.deliverChannels),
+      deliver: composeDeliver(!!originId, form.value.pushIm, form.value.deliverChannels),
+      originConversationId: originId || null,
       performanceMode: performanceModeValue(form.value.performanceMode) || null
     }
     await createCronJob(input)
@@ -363,10 +529,23 @@ function openEditJob(job: CronJob) {
     cronExpr: scheduleValue(job),
     promptText: job.promptText,
     agentId: job.leadAgentId || DEFAULT_LEAD_AGENT_ID,
-    pushIm: channels.length > 0 || !!(job.deliver && job.deliver.trim()),
+    continueOrigin: !!job.originConversationId?.trim(),
+    originConversationId: job.originConversationId?.trim() ?? '',
+    pushIm: channels.length > 0,
     deliverChannels: channels.length ? channels : defaultDeliverChannels(),
     performanceMode: performanceModeValue(job.performanceMode)
   }
+}
+
+function toggleEditContinueOrigin(checked: boolean) {
+  editForm.value.continueOrigin = checked
+  if (checked && !editForm.value.originConversationId.trim()) {
+    editForm.value.originConversationId = originChatId.value
+  }
+}
+
+function editOriginAvailable(job: CronJob): boolean {
+  return !!(job.originConversationId?.trim() || editOriginOptions.value.length > 0)
 }
 
 function cancelEditJob() {
@@ -383,6 +562,15 @@ async function submitEdit(job: CronJob) {
     editError.value = t('settings.automation.channelRequired')
     return
   }
+  const originId = editForm.value.continueOrigin
+    ? (editForm.value.originConversationId.trim() ||
+      job.originConversationId?.trim() ||
+      originChatId.value)
+    : ''
+  if (editForm.value.continueOrigin && !originId) {
+    editError.value = t('settings.automation.originRequired')
+    return
+  }
   const scheduleLocked = isCompletedOnce(job)
   const nextSchedule = editForm.value.cronExpr.trim()
   if (!scheduleLocked && !nextSchedule) {
@@ -393,7 +581,8 @@ async function submitEdit(job: CronJob) {
     label,
     promptText,
     leadAgentId: editForm.value.agentId || DEFAULT_LEAD_AGENT_ID,
-    deliver: channelsToDeliver(editForm.value.pushIm, editForm.value.deliverChannels) ?? '',
+    deliver: composeDeliver(!!originId, editForm.value.pushIm, editForm.value.deliverChannels) ?? '',
+    originConversationId: originId || '',
     performanceMode: performanceModeValue(editForm.value.performanceMode)
   }
   if (!scheduleLocked && nextSchedule !== scheduleValue(job).trim()) {
@@ -456,7 +645,8 @@ function cronJobTitle(job: CronJob): string {
   })
 }
 
-// Open the cron job's active isolated session in the main panel.
+// Open the job's conversation: the origin chat when bound, else its isolated
+// active cron session.
 function viewSession(job: CronJob) {
   const sessionId = cronViewSessionId(job)
   if (!sessionId) {
@@ -464,7 +654,12 @@ function viewSession(job: CronJob) {
     return
   }
   jobsError.value = null
-  chat.openCronConversation(sessionId, job.label, job.leadAgentId)
+  const originId = job.originConversationId?.trim()
+  if (originId) {
+    chat.selectConversation(originId)
+  } else {
+    chat.openCronConversation(sessionId, job.label, job.leadAgentId)
+  }
   // Close the settings dialog so the user actually sees the conversation they
   // just opened — otherwise the dialog stays on top and the click appears to
   // do nothing.
@@ -637,11 +832,15 @@ async function clearLegacyToken() {
 }
 
 onMounted(() => {
+  document.addEventListener('click', closeOriginPicker)
   refreshJobs()
   refreshDeliveryTargets()
   loadAgentsList()
   // Webhook 仅 web/server 端可用；桌面端无 HTTP 入口，跳过状态加载。
   if (!isDesktop) refreshWebhook()
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('click', closeOriginPicker)
 })
 </script>
 
@@ -814,38 +1013,126 @@ onMounted(() => {
               {{ t('settings.automation.onceScheduleLocked') }}
             </p>
             <div class="space-y-2">
-              <label class="flex items-center gap-2 text-[12px] text-foreground cursor-pointer">
-                <input v-model="editForm.pushIm" type="checkbox" class="rounded border-border" />
-                {{ t('settings.automation.pushIm') }}
-                <span
-                  class="inline-flex items-center text-muted hover:text-foreground transition-colors cursor-help"
-                  :title="DELIVER_HINT"
-                >
-                  <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
-                </span>
-              </label>
-              <div v-if="editForm.pushIm" class="space-y-1.5 pl-0.5">
+              <div class="flex items-center gap-2 text-[12px] min-w-0">
                 <label
-                  v-for="dt in deliveryTargets"
-                  :key="dt.channel"
-                  class="flex items-center gap-2 text-[12px]"
-                  :class="dt.bound ? 'text-foreground cursor-pointer' : 'text-muted cursor-not-allowed'"
+                  class="flex shrink-0 items-center gap-2"
+                  :class="editOriginAvailable(job) ? 'text-foreground cursor-pointer' : 'text-muted cursor-not-allowed'"
+                  :title="editOriginAvailable(job) ? ORIGIN_HINT : ORIGIN_UNAVAILABLE"
                 >
                   <input
                     type="checkbox"
                     class="rounded border-border"
-                    :disabled="!dt.bound"
-                    :checked="editForm.deliverChannels.includes(dt.channel)"
-                    @change="toggleEditChannel(dt.channel, ($event.target as HTMLInputElement).checked)"
+                    :checked="editForm.continueOrigin"
+                    :disabled="!editOriginAvailable(job)"
+                    @change="toggleEditContinueOrigin(($event.target as HTMLInputElement).checked)"
                   />
-                  <span>{{ dt.label }}</span>
+                  <span class="shrink-0">{{ t('settings.automation.continueOrigin') }}</span>
+                  <span
+                    class="inline-flex shrink-0 items-center text-muted hover:text-foreground transition-colors cursor-help"
+                    :title="ORIGIN_HINT"
+                  >
+                    <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
+                  </span>
                 </label>
-                <p v-if="deliveryTargets.length === 0" class="text-[11px] text-muted">
-                  {{ t('settings.automation.noImChannel') }}
-                </p>
-                <p v-else-if="boundDeliveryTargets.length === 0" class="text-[11px] text-muted">
-                  {{ t('settings.automation.bindImFirst') }}
-                </p>
+                <div
+                  v-if="editForm.continueOrigin && editOriginOptions.length > 0"
+                  class="relative min-w-0"
+                >
+                  <button
+                    type="button"
+                    class="flex h-7 min-w-0 max-w-[220px] items-center justify-between gap-2 rounded-md border border-border bg-card px-2 text-[12px] text-foreground hover:bg-hover cursor-pointer"
+                    data-testid="edit-origin-trigger"
+                    :title="editSelectedOriginTitle"
+                    @click.stop="toggleOriginPicker('edit')"
+                  >
+                    <span class="min-w-0 truncate">{{ editSelectedOriginTitle }}</span>
+                    <ChevronDown class="h-3.5 w-3.5 shrink-0 text-muted" />
+                  </button>
+                  <div
+                    v-if="originPicker === 'edit'"
+                    class="absolute left-0 top-full z-30 mt-1 w-72 max-w-[calc(100vw-2rem)] rounded-lg border border-border bg-card p-2 shadow-xl"
+                    data-testid="edit-origin-picker"
+                    @click.stop
+                  >
+                    <input
+                      ref="originSearchInput"
+                      v-model="originQuery"
+                      type="search"
+                      class="input-base h-7 text-[12px]"
+                      :placeholder="t('shell.searchConversations')"
+                      data-testid="edit-origin-search"
+                      @keydown.esc="closeOriginPicker"
+                    />
+                    <div class="mt-1 max-h-56 overflow-y-auto">
+                      <button
+                        v-for="opt in editFilteredOriginOptions"
+                        :key="opt.id"
+                        type="button"
+                        class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] cursor-pointer"
+                        :class="opt.id === editForm.originConversationId ? 'bg-accent/10 text-accent' : 'text-foreground hover:bg-hover'"
+                        @click="pickEditOrigin(opt.id)"
+                      >
+                        <span class="min-w-0 truncate">{{ opt.title }}</span>
+                        <Check v-if="opt.id === editForm.originConversationId" class="ml-auto h-3.5 w-3.5 shrink-0" />
+                      </button>
+                      <p v-if="editFilteredOriginOptions.length === 0" class="px-2 py-1.5 text-[11px] text-muted">
+                        {{ t('shell.noMatchingConversations') }}
+                      </p>
+                      <button
+                        v-if="chat.hasMoreConversations"
+                        type="button"
+                        class="mt-1 flex w-full items-center justify-center rounded-md px-2 py-1.5 text-[11px] text-accent hover:bg-hover cursor-pointer disabled:opacity-50"
+                        :disabled="chat.loadingMoreConversations"
+                        @click="loadMoreOriginOptions"
+                      >
+                        {{ chat.loadingMoreConversations ? t('shell.loadingEllipsis') : t('shell.loadMore') }}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <span
+                  v-else-if="editForm.continueOrigin || !editOriginAvailable(job)"
+                  class="min-w-0 truncate text-muted"
+                >{{ t('settings.automation.originTarget', { title: t('settings.automation.originUnavailableShort') }) }}</span>
+              </div>
+              <div class="flex items-center gap-2 text-[12px] min-w-0">
+                <label class="flex shrink-0 items-center gap-2 text-foreground cursor-pointer">
+                  <input v-model="editForm.pushIm" type="checkbox" class="rounded border-border" />
+                  <span>{{ t('settings.automation.pushIm') }}</span>
+                  <span
+                    class="inline-flex items-center text-muted hover:text-foreground transition-colors cursor-help"
+                    :title="DELIVER_HINT"
+                  >
+                    <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
+                  </span>
+                </label>
+                <template v-if="editForm.pushIm">
+                  <label
+                    v-for="dt in deliveryTargets"
+                    :key="dt.channel"
+                    class="flex shrink-0 items-center gap-1.5 text-[12px]"
+                    :class="dt.bound ? 'text-foreground cursor-pointer' : 'text-muted cursor-not-allowed'"
+                  >
+                    <input
+                      type="checkbox"
+                      class="rounded border-border"
+                      :disabled="!dt.bound"
+                      :checked="editForm.deliverChannels.includes(dt.channel)"
+                      @change="toggleEditChannel(dt.channel, ($event.target as HTMLInputElement).checked)"
+                    />
+                    <span>{{ dt.label }}</span>
+                  </label>
+                  <span
+                    v-if="deliveryTargets.length === 0"
+                    class="min-w-0 truncate text-[11px] text-muted"
+                    :title="t('settings.automation.noImChannel')"
+                  >{{ t('settings.automation.noImChannel') }}</span>
+                  <span
+                    v-else-if="boundDeliveryTargets.length === 0"
+                    class="min-w-0 truncate text-[11px] text-muted"
+                    :title="t('settings.automation.bindImFirst')"
+                  >{{ t('settings.automation.bindImFirst') }}</span>
+                </template>
               </div>
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 border-t border-border pt-2 text-[11px] text-muted">
@@ -904,38 +1191,125 @@ onMounted(() => {
         </label>
         <CronSchedulePicker v-model="form.cronExpr" />
         <div class="space-y-2">
-          <label class="flex items-center gap-2 text-[12px] text-foreground cursor-pointer">
-            <input v-model="form.pushIm" type="checkbox" class="rounded border-border" />
-            {{ t('settings.automation.pushIm') }}
-            <span
-              class="inline-flex items-center text-muted hover:text-foreground transition-colors cursor-help"
-              :title="DELIVER_HINT"
-            >
-              <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
-            </span>
-          </label>
-          <div v-if="form.pushIm" class="space-y-1.5 pl-0.5">
+          <div class="flex items-center gap-2 text-[12px] min-w-0">
             <label
-              v-for="dt in deliveryTargets"
-              :key="dt.channel"
-              class="flex items-center gap-2 text-[12px]"
-              :class="dt.bound ? 'text-foreground cursor-pointer' : 'text-muted cursor-not-allowed'"
+              class="flex shrink-0 items-center gap-2"
+              :class="originBindAvailable ? 'text-foreground cursor-pointer' : 'text-muted cursor-not-allowed'"
+              :title="originBindAvailable ? ORIGIN_HINT : ORIGIN_UNAVAILABLE"
             >
               <input
+                v-model="form.continueOrigin"
                 type="checkbox"
                 class="rounded border-border"
-                :disabled="!dt.bound"
-                :checked="form.deliverChannels.includes(dt.channel)"
-                @change="toggleFormChannel(dt.channel, ($event.target as HTMLInputElement).checked)"
+                :disabled="!originBindAvailable"
               />
-              <span>{{ dt.label }}</span>
+              <span class="shrink-0">{{ t('settings.automation.continueOrigin') }}</span>
+              <span
+                class="inline-flex shrink-0 items-center text-muted hover:text-foreground transition-colors cursor-help"
+                :title="ORIGIN_HINT"
+              >
+                <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
+              </span>
             </label>
-            <p v-if="deliveryTargets.length === 0" class="text-[11px] text-muted">
-              {{ t('settings.automation.noImChannel') }}
-            </p>
-            <p v-else-if="boundDeliveryTargets.length === 0" class="text-[11px] text-muted">
-              {{ t('settings.automation.bindImFirst') }}
-            </p>
+            <div
+              v-if="form.continueOrigin && createOriginOptions.length > 0"
+              class="relative min-w-0"
+            >
+              <button
+                type="button"
+                class="flex h-7 min-w-0 max-w-[220px] items-center justify-between gap-2 rounded-md border border-border bg-card px-2 text-[12px] text-foreground hover:bg-hover cursor-pointer"
+                data-testid="create-origin-trigger"
+                :title="createSelectedOriginTitle"
+                @click.stop="toggleOriginPicker('create')"
+              >
+                <span class="min-w-0 truncate">{{ createSelectedOriginTitle }}</span>
+                <ChevronDown class="h-3.5 w-3.5 shrink-0 text-muted" />
+              </button>
+              <div
+                v-if="originPicker === 'create'"
+                class="absolute left-0 top-full z-30 mt-1 w-72 max-w-[calc(100vw-2rem)] rounded-lg border border-border bg-card p-2 shadow-xl"
+                data-testid="create-origin-picker"
+                @click.stop
+              >
+                <input
+                  ref="originSearchInput"
+                  v-model="originQuery"
+                  type="search"
+                  class="input-base h-7 text-[12px]"
+                  :placeholder="t('shell.searchConversations')"
+                  data-testid="create-origin-search"
+                  @keydown.esc="closeOriginPicker"
+                />
+                <div class="mt-1 max-h-56 overflow-y-auto">
+                  <button
+                    v-for="opt in createFilteredOriginOptions"
+                    :key="opt.id"
+                    type="button"
+                    class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] cursor-pointer"
+                    :class="opt.id === form.originConversationId ? 'bg-accent/10 text-accent' : 'text-foreground hover:bg-hover'"
+                    @click="pickCreateOrigin(opt.id)"
+                  >
+                    <span class="min-w-0 truncate">{{ opt.title }}</span>
+                    <Check v-if="opt.id === form.originConversationId" class="ml-auto h-3.5 w-3.5 shrink-0" />
+                  </button>
+                  <p v-if="createFilteredOriginOptions.length === 0" class="px-2 py-1.5 text-[11px] text-muted">
+                    {{ t('shell.noMatchingConversations') }}
+                  </p>
+                  <button
+                    v-if="chat.hasMoreConversations"
+                    type="button"
+                    class="mt-1 flex w-full items-center justify-center rounded-md px-2 py-1.5 text-[11px] text-accent hover:bg-hover cursor-pointer disabled:opacity-50"
+                    :disabled="chat.loadingMoreConversations"
+                    @click="loadMoreOriginOptions"
+                  >
+                    {{ chat.loadingMoreConversations ? t('shell.loadingEllipsis') : t('shell.loadMore') }}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <span
+              v-else-if="form.continueOrigin || !originBindAvailable"
+              class="min-w-0 truncate text-muted"
+            >{{ t('settings.automation.originTarget', { title: t('settings.automation.originUnavailableShort') }) }}</span>
+          </div>
+          <div class="flex items-center gap-2 text-[12px] min-w-0">
+            <label class="flex shrink-0 items-center gap-2 text-foreground cursor-pointer">
+              <input v-model="form.pushIm" type="checkbox" class="rounded border-border" />
+              <span>{{ t('settings.automation.pushIm') }}</span>
+              <span
+                class="inline-flex items-center text-muted hover:text-foreground transition-colors cursor-help"
+                :title="DELIVER_HINT"
+              >
+                <CircleHelp class="w-3.5 h-3.5 pointer-events-none" />
+              </span>
+            </label>
+            <template v-if="form.pushIm">
+              <label
+                v-for="dt in deliveryTargets"
+                :key="dt.channel"
+                class="flex shrink-0 items-center gap-1.5 text-[12px]"
+                :class="dt.bound ? 'text-foreground cursor-pointer' : 'text-muted cursor-not-allowed'"
+              >
+                <input
+                  type="checkbox"
+                  class="rounded border-border"
+                  :disabled="!dt.bound"
+                  :checked="form.deliverChannels.includes(dt.channel)"
+                  @change="toggleFormChannel(dt.channel, ($event.target as HTMLInputElement).checked)"
+                />
+                <span>{{ dt.label }}</span>
+              </label>
+              <span
+                v-if="deliveryTargets.length === 0"
+                class="min-w-0 truncate text-[11px] text-muted"
+                :title="t('settings.automation.noImChannel')"
+              >{{ t('settings.automation.noImChannel') }}</span>
+              <span
+                v-else-if="boundDeliveryTargets.length === 0"
+                class="min-w-0 truncate text-[11px] text-muted"
+                :title="t('settings.automation.bindImFirst')"
+              >{{ t('settings.automation.bindImFirst') }}</span>
+            </template>
           </div>
         </div>
         <p v-if="formError" class="text-xs text-danger">{{ formError }}</p>

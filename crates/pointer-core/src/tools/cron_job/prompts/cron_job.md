@@ -1,5 +1,7 @@
 Manage **scheduled agent runs** (cron jobs). Each job fires on a timer and runs
-your **prompt_text** in a dedicated cron session (separate from this chat).
+your **prompt_text**. A job created from a chat conversation is bound to that
+origin conversation and continues there (keeping its transcript/context); a
+job without an origin uses a dedicated `cron:{id}` session.
 
 WHEN TO USE
 
@@ -30,17 +32,26 @@ the auto-generated short name.
 
 DELIVER (optional)
 
-Pass **deliver** to push the run's final reply to IM after it finishes.
-Omit / empty = no push (the cron session still records the transcript).
+Pass **deliver** to choose delivery targets for the run's final reply.
+Omit / empty = no IM push (an origin-bound job still continues in its origin
+conversation and records the transcript there).
 
-Use **channel names only** (one binding per channel — the last person who
-privately messaged Pointer on that channel):
+`origin` means "continue in the origin conversation". Jobs created from a chat
+are bound to that chat automatically, and `origin` is kept in `deliver`; you
+can combine it with IM channels, e.g. `origin,feishu` or `origin,all`. `origin`
+alone is valid and does not require an IM binding. A job created inside a cron
+run inherits the parent job's origin instead of pointing at the transient
+`cron:` session.
 
+Use **channel names only** for IM targets (one binding per channel — the last
+person who privately messaged Pointer on that channel):
+
+- `origin` — continue in the origin conversation (automatic from a chat)
 - `feishu` / `dingtalk` / `wecom` / `weixin`
-- comma-separated for several, e.g. `feishu,dingtalk`
+- comma-separated for several, e.g. `origin,feishu,dingtalk`
 - `all` — every channel that already has a binding
 
-If a channel is not bound yet, create fails — tell the user to send Pointer
+If an IM channel is not bound yet, create fails — tell the user to send Pointer
 a private message on that channel first, then retry.
 
 If the run reply is just `[SILENT]`, no message is pushed.

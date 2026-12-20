@@ -275,9 +275,12 @@ export function currentCronSessionId(jobId: string, at: Date = new Date()): stri
 /** Resolve the session id the UI should open for a cron job row. */
 export function resolveCronViewSessionId(job: {
   id: string
+  originConversationId?: string | null
   currentSessionId?: string | null
   lastRunAtMs?: number | null
 }): string | null {
+  const origin = job.originConversationId?.trim()
+  if (origin) return origin
   const persisted = job.currentSessionId?.trim()
   if (persisted) return persisted
   if (job.lastRunAtMs) {

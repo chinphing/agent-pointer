@@ -199,6 +199,15 @@ pub fn normalize_deliver_spec(deliver: &str) -> Option<String> {
     }
 }
 
+/// Whether a `deliver` spec contains at least one IM target (i.e. anything
+/// besides the scheduler-handled `origin` token).
+pub fn deliver_has_im_targets(deliver: &str) -> bool {
+    deliver
+        .split(',')
+        .map(str::trim)
+        .any(|token| !token.is_empty() && !token.eq_ignore_ascii_case("origin"))
+}
+
 /// Validate that every channel named in `deliver` has a home binding.
 /// Empty / `None` is ok (no IM push). Explicit `channel:id` forms skip the
 /// binding check (advanced compatibility).
@@ -225,6 +234,11 @@ pub fn validate_deliver_spec(
             saw_all = true;
             continue;
         }
+        if token == "origin" {
+            // Origin conversation continuation is handled by the scheduler;
+            // it does not require an IM channel binding.
+            continue;
+        }
         if token.contains(':') {
             // Explicit target — do not require home binding.
             continue;
@@ -233,7 +247,7 @@ pub fn validate_deliver_spec(
             "feishu" | "dingtalk" | "wecom" | "weixin" => named.push(token),
             other => {
                 return Err(format!(
-                    "Unknown deliver channel '{other}'. Use feishu, dingtalk, wecom, weixin, or all."
+                    "Unknown deliver channel '{other}'. Use origin, feishu, dingtalk, wecom, weixin, or all."
                 ));
             }
         }
@@ -277,6 +291,11 @@ pub fn resolve_delivery_targets(
     for token in deliver.split(',') {
         let token = token.trim();
         if token.is_empty() {
+            continue;
+        }
+        if token.eq_ignore_ascii_case("origin") {
+            // Handled by the scheduler (execute in the origin conversation),
+            // not an IM outbound target.
             continue;
         }
         if token.eq_ignore_ascii_case("all") {
@@ -637,6 +656,27 @@ mod tests {
         assert!(validate_deliver_spec(Some("dingtalk"), &cfg).is_err());
         // Explicit ID skips binding check.
         assert!(validate_deliver_spec(Some("feishu:ou_x"), &ChannelsConfig::default()).is_ok());
+    }
+
+    #[test]
+    fn origin_token_validates_without_binding_and_is_skipped_in_targets() {
+        let cfg = ChannelsConfig::default();
+        assert!(validate_deliver_spec(Some("origin"), &cfg).is_ok());
+        assert!(validate_deliver_spec(Some("ORIGIN"), &cfg).is_ok());
+        assert!(validate_deliver_spec(Some("origin,feishu"), &cfg).is_err());
+
+        let cfg = cfg_with_feishu("ou_1", false);
+        assert!(validate_deliver_spec(Some("origin,feishu"), &cfg).is_ok());
+        let out = resolve_delivery_targets("origin,feishu", &cfg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].channel, "feishu");
+        assert!(resolve_delivery_targets("origin", &cfg).is_empty());
+
+        assert!(deliver_has_im_targets("origin,feishu"));
+        assert!(deliver_has_im_targets("all,origin"));
+        assert!(!deliver_has_im_targets("origin"));
+        assert!(!deliver_has_im_targets("  ORIGIN  "));
+        assert!(!deliver_has_im_targets(""));
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub fn mirror_delivery_to_im_session(
     visible: &str,
     run_id: &str,
     job_id: Option<&str>,
+    origin_conversation_id: Option<&str>,
 ) {
     let visible = visible.trim();
     if visible.is_empty() {
@@ -59,6 +60,17 @@ pub fn mirror_delivery_to_im_session(
         );
         return;
     };
+    if origin_conversation_id
+        .map(str::trim)
+        .is_some_and(|origin| !origin.is_empty() && origin == desktop_id)
+    {
+        // The run itself already executed in this IM conversation (origin-bound
+        // job); mirroring would duplicate the same reply in the transcript.
+        log::info!(
+            "im_deliver mirror: skip duplicate desktop={desktop_id} (origin conversation)"
+        );
+        return;
+    }
 
     let job_part = job_id
         .map(str::trim)
@@ -130,6 +142,7 @@ mod tests {
             "该喝水了",
             "run-1",
             Some("cron-abc"),
+            None,
         );
         let msgs = store.load_messages(&base).unwrap();
         assert_eq!(msgs.len(), 1);
@@ -137,6 +150,36 @@ mod tests {
         assert!(msgs[0].content.contains("该喝水了"));
         assert!(msgs[0].content.starts_with(MIRROR_PREFIX));
         assert_eq!(msgs[0].id, "cron-deliver:cron-abc:run-1");
+    }
+
+    #[test]
+    fn mirror_skips_when_origin_is_the_target_im_conversation() {
+        pointer_core::deployment_mode::init_from_env();
+        let (_dir, store) = open_store();
+        let owner = crate::config::OwnerId::new("u1");
+        let owner_segment = owner.path_segment();
+        let base = format!("feishu:{owner_segment}~default:feishu:dm:oc_chat123:ou_user1");
+        store.set_session_user_id(&base, "ou_user1").unwrap();
+        let out = OutboundContext {
+            owner,
+            channel: "feishu".into(),
+            account_id: "default".into(),
+            conversation_key: "feishu:dm:ou_user1".into(),
+            recipient_id: "ou_user1".into(),
+            reply_context: None,
+        };
+        mirror_delivery_to_im_session(
+            &store,
+            &out,
+            "该喝水了",
+            "run-origin",
+            Some("cron-abc"),
+            Some(&base),
+        );
+        assert!(
+            store.load_messages(&base).unwrap().is_empty(),
+            "origin-bound run already wrote the reply into this IM transcript"
+        );
     }
 
     #[test]
@@ -152,7 +195,7 @@ mod tests {
             recipient_id: "ou_nobody".into(),
             reply_context: None,
         };
-        mirror_delivery_to_im_session(&store, &out, "hello", "run-2", None);
+        mirror_delivery_to_im_session(&store, &out, "hello", "run-2", None, None);
         assert!(store
             .find_im_desktop_for_channel_peer(
                 "feishu",
@@ -179,7 +222,7 @@ mod tests {
             recipient_id: "ou_user1".into(),
             reply_context: None,
         };
-        mirror_delivery_to_im_session(&store, &out, "群提醒", "run-3", None);
+        mirror_delivery_to_im_session(&store, &out, "群提醒", "run-3", None, None);
         assert!(store.load_messages(&base).unwrap().is_empty());
     }
 }

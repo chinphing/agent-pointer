@@ -143,46 +143,57 @@ impl Scheduler {
         // active id is persisted on the cron_jobs row so a process restart
         // resumes the same session within the day.
         let now_local = chrono::Local::now();
-        let expected_session_id =
-            crate::conversation_store::cron_jobs::current_cron_session_id(&job.id, &now_local);
-        let needs_new_session = job.current_session_id.as_deref() != Some(&expected_session_id);
-        if needs_new_session {
-            if let Err(e) = self
-                .state
-                .session_index
-                .cron_jobs_set_current_session_id(&job.id, &expected_session_id)
-            {
-                log::warn!(
-                    "scheduler: set_current_session_id failed id={}: {e:#}",
-                    job.id
-                );
-            }
+        let (expected_session_id, origin_bound) = resolve_cron_execution_session(
+            &self.state.session_index,
+            job,
+            &now_local,
+        );
+        if origin_bound {
             log::info!(
-                "scheduler: cron session {} id={} session={}",
-                if job.current_session_id.is_none() {
-                    "first-fire"
-                } else {
-                    "rollover"
-                },
+                "scheduler: dispatching job id={} in origin conversation={}",
                 job.id,
                 expected_session_id
             );
-        }
-        // Ownership: the cron session row inherits the job creator's
-        // `session_user_id` (created here on first fire / rollover) so the run
-        // resolves the creator's environment tier, runtime settings, memory and
-        // workspace instead of the deployment default.
-        if let Err(e) = ensure_cron_session_owner(
-            &self.state.session_index,
-            &expected_session_id,
-            &job.label,
-            job.owner_user_id.as_deref(),
-            &job.id,
-        ) {
-            log::warn!(
-                "scheduler: cron session owner stamp failed id={}: {e:#}",
-                job.id
-            );
+        } else {
+            let needs_new_session = job.current_session_id.as_deref() != Some(&expected_session_id);
+            if needs_new_session {
+                if let Err(e) = self
+                    .state
+                    .session_index
+                    .cron_jobs_set_current_session_id(&job.id, &expected_session_id)
+                {
+                    log::warn!(
+                        "scheduler: set_current_session_id failed id={}: {e:#}",
+                        job.id
+                    );
+                }
+                log::info!(
+                    "scheduler: cron session {} id={} session={}",
+                    if job.current_session_id.is_none() {
+                        "first-fire"
+                    } else {
+                        "rollover"
+                    },
+                    job.id,
+                    expected_session_id
+                );
+            }
+            // Ownership: the cron session row inherits the job creator's
+            // `session_user_id` (created here on first fire / rollover) so the run
+            // resolves the creator's environment tier, runtime settings, memory and
+            // workspace instead of the deployment default.
+            if let Err(e) = ensure_cron_session_owner(
+                &self.state.session_index,
+                &expected_session_id,
+                &job.label,
+                job.owner_user_id.as_deref(),
+                &job.id,
+            ) {
+                log::warn!(
+                    "scheduler: cron session owner stamp failed id={}: {e:#}",
+                    job.id
+                );
+            }
         }
         // Hermes-aligned: cron execution guidance is prepended to the user
         // message (`build_cron_user_prompt`), not injected as a system block.
@@ -220,6 +231,7 @@ impl Scheduler {
             &job.id,
             job.deliver.as_deref(),
             job.owner_user_id.as_deref(),
+            origin_bound.then_some(expected_session_id.as_str()),
         );
         let req = TriggerRequest {
             run_id: None,
@@ -250,6 +262,41 @@ impl Scheduler {
             Err(e) => log::error!("scheduler: dispatch failed job id={}: {e:#}", job.id),
         }
     }
+}
+
+/// Resolve which conversation a cron tick should execute in.
+///
+/// An origin-bound job runs directly in its bound user conversation
+/// (`origin_bound = true`) so the transcript and context continue across
+/// ticks. If the bound conversation is missing or belongs to another user we
+/// fall back to the legacy isolated `cron:{job_id}:{yyyymmdd}` session rather
+/// than crossing users or failing the job.
+fn resolve_cron_execution_session(
+    store: &ConversationStore,
+    job: &CronJobRecord,
+    now_local: &chrono::DateTime<chrono::Local>,
+) -> (String, bool) {
+    let origin = job
+        .origin_conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(origin) = origin {
+        match store.cron_jobs_validate_origin_conversation(origin, job.owner_user_id.as_deref()) {
+            Ok(id) => return (id, true),
+            Err(e) => {
+                log::warn!(
+                    "scheduler: origin conversation unavailable id={} origin={} err={e:#}; falling back to isolated cron session",
+                    job.id,
+                    origin
+                );
+            }
+        }
+    }
+    (
+        crate::conversation_store::cron_jobs::current_cron_session_id(&job.id, now_local),
+        false,
+    )
 }
 
 /// Ensure the cron session row exists and carries the job creator's identity.
@@ -354,20 +401,32 @@ fn build_trigger_meta(
     job_id: &str,
     deliver: Option<&str>,
     owner_user_id: Option<&str>,
+    origin_conversation_id: Option<&str>,
 ) -> TriggerMeta {
     let mut meta = TriggerMeta {
         job_id: Some(job_id.to_string()),
         ..TriggerMeta::empty()
     };
     let _ = crate::dispatcher::apply_deliver_string(&mut meta, deliver);
-    if let Some(owner) = owner_user_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut extra = meta.extra.take().unwrap_or_else(|| serde_json::json!({}));
-        if let Some(obj) = extra.as_object_mut() {
+    let mut extra = meta.extra.take().unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = extra.as_object_mut() {
+        if let Some(owner) = owner_user_id.map(str::trim).filter(|s| !s.is_empty()) {
             obj.insert(
                 "ownerId".to_string(),
                 serde_json::Value::String(owner.to_string()),
             );
         }
+        if let Some(origin) = origin_conversation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert(
+                "originConversationId".to_string(),
+                serde_json::Value::String(origin.to_string()),
+            );
+        }
+    }
+    if extra.as_object().is_some_and(|o| !o.is_empty()) {
         meta.extra = Some(extra);
     }
     meta
@@ -426,6 +485,7 @@ mod tests {
                 schedule_raw: Some("daily@9:00"),
                 next_run_at_ms: None,
                 conversation_id: "",
+                origin_conversation_id: None,
                 prompt_text: "report",
                 lead_agent_id: None,
                 enabled: true,
@@ -434,6 +494,127 @@ mod tests {
                 performance_mode: None,
             })
             .unwrap());
+    }
+
+    fn seed_conversation(store: &ConversationStore, id: &str, owner: Option<&str>) {
+        let meta = crate::models::ConversationMeta {
+            id: id.to_string(),
+            title: "origin chat".into(),
+            created_at: 1_000,
+            updated_at: 1_000,
+            is_pinned: false,
+            skill_ids: vec![],
+            tool_rounds_used: 0,
+            computer_monitor_id: None,
+            project_id: None,
+            workspace_root: String::new(),
+            workspace_user_set: false,
+            workspace_inherit_disabled: false,
+            lead_agent_id: crate::agents::DEFAULT_LEAD_AGENT_ID.to_string(),
+            performance_mode: None,
+            message_count: 0,
+            preview: String::new(),
+            session_user_id: owner.unwrap_or("").to_string(),
+        };
+        store.save_meta_all(&[meta]).unwrap();
+    }
+
+    fn insert_origin_job(
+        store: &ConversationStore,
+        id: &str,
+        owner: Option<&str>,
+        origin: Option<&str>,
+        deliver: Option<&str>,
+    ) {
+        assert!(store
+            .cron_jobs_insert(&NewCronJob {
+                id,
+                label: "nightly",
+                cron_expr: "0 0 9 * * *",
+                schedule_kind: SCHEDULE_KIND_CRON,
+                schedule_raw: Some("daily@9:00"),
+                next_run_at_ms: None,
+                conversation_id: "",
+                origin_conversation_id: origin,
+                prompt_text: "report",
+                lead_agent_id: None,
+                enabled: true,
+                deliver,
+                owner_user_id: owner,
+                performance_mode: None,
+            })
+            .unwrap());
+    }
+
+    #[test]
+    fn origin_job_executes_in_bound_conversation_without_rollover() {
+        let (_dir, store) = test_store();
+        seed_conversation(&store, "conv-origin", Some("admin"));
+        insert_origin_job(&store, "job-origin", Some("admin"), Some("conv-origin"), Some("origin"));
+        let rec = store.cron_jobs_get("job-origin").unwrap().unwrap();
+
+        let day1 = chrono::Local
+            .with_ymd_and_hms(2026, 6, 28, 10, 0, 0)
+            .single()
+            .unwrap();
+        let day2 = chrono::Local
+            .with_ymd_and_hms(2026, 6, 29, 10, 0, 0)
+            .single()
+            .unwrap();
+        let (s1, bound1) = resolve_cron_execution_session(&store, &rec, &day1);
+        let (s2, bound2) = resolve_cron_execution_session(&store, &rec, &day2);
+        assert_eq!(s1, "conv-origin");
+        assert_eq!(s2, "conv-origin", "origin jobs must not roll over daily");
+        assert!(bound1 && bound2);
+        assert_eq!(rec.current_session_id, None);
+        let legacy = cron_jobs::current_cron_session_id(&rec.id, &day1);
+        assert!(!store.conversation_exists(&legacy).unwrap());
+    }
+
+    #[test]
+    fn origin_job_stamps_missing_owner_on_conversation() {
+        let (_dir, store) = test_store();
+        seed_conversation(&store, "conv-unowned", None);
+        insert_origin_job(&store, "job-stamp", Some("admin"), Some("conv-unowned"), Some("origin"));
+        let rec = store.cron_jobs_get("job-stamp").unwrap().unwrap();
+        let (session, bound) =
+            resolve_cron_execution_session(&store, &rec, &chrono::Local::now());
+        assert_eq!(session, "conv-unowned");
+        assert!(bound);
+        assert_eq!(store.session_user_id("conv-unowned").unwrap(), "admin");
+    }
+
+    #[test]
+    fn origin_job_falls_back_when_conversation_missing_or_foreign() {
+        let (_dir, store) = test_store();
+        insert_origin_job(&store, "job-missing", Some("admin"), Some("conv-gone"), Some("origin"));
+        let rec = store.cron_jobs_get("job-missing").unwrap().unwrap();
+        let now = chrono::Local::now();
+        let (session, bound) = resolve_cron_execution_session(&store, &rec, &now);
+        assert!(!bound);
+        assert!(session.starts_with("cron:job-missing:"), "got {session}");
+
+        seed_conversation(&store, "conv-foreign", Some("other"));
+        insert_origin_job(&store, "job-foreign", Some("admin"), Some("conv-foreign"), Some("origin"));
+        let rec = store.cron_jobs_get("job-foreign").unwrap().unwrap();
+        let (session, bound) = resolve_cron_execution_session(&store, &rec, &now);
+        assert!(!bound);
+        assert!(session.starts_with("cron:job-foreign:"), "got {session}");
+        assert_eq!(store.session_user_id("conv-foreign").unwrap(), "other");
+    }
+
+    #[test]
+    fn origin_job_trigger_meta_carries_origin_and_im_deliver() {
+        let meta = build_trigger_meta(
+            "job-1",
+            Some("origin,feishu"),
+            Some("admin"),
+            Some("conv-origin"),
+        );
+        let extra = meta.extra.expect("extra");
+        assert_eq!(extra["deliver"].as_str(), Some("origin,feishu"));
+        assert_eq!(extra["ownerId"].as_str(), Some("admin"));
+        assert_eq!(extra["originConversationId"].as_str(), Some("conv-origin"));
     }
 
     /// Deployment default `headless` + admin list containing `admin`, mirroring
@@ -564,6 +745,7 @@ mod tests {
                 schedule_raw: Some("daily@9:00"),
                 next_run_at_ms: None,
                 conversation_id: "",
+                origin_conversation_id: None,
                 prompt_text: "report",
                 lead_agent_id: None,
                 enabled: true,

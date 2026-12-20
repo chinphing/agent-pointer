@@ -2024,6 +2024,10 @@ pub struct CreateCronJobArgs {
     /// the wire for backward compatibility with older frontends.
     #[serde(default)]
     pub conversation_id: String,
+    /// Optional user conversation to bind the job to (origin). When set, the
+    /// scheduler runs each firing in this conversation, continuing its context.
+    #[serde(default)]
+    pub origin_conversation_id: Option<String>,
     pub prompt_text: String,
     #[serde(default)]
     pub lead_agent_id: Option<String>,
@@ -2103,6 +2107,34 @@ pub fn create_cron_job(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|s| pointer_channels::im_delivery::normalize_deliver_spec(s));
+    let owner_user_id = state
+        .active_platform_auth()
+        .platform_user_id()
+        .map(|uid| uid.trim().to_string())
+        .filter(|uid| !uid.is_empty());
+    let origin_conversation_id = match args
+        .origin_conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => Some(
+            state
+                .session_index
+                .cron_jobs_validate_origin_conversation(id, owner_user_id.as_deref())
+                .map_err(|e| e.to_string())?,
+        ),
+        None => None,
+    };
+    if pointer_core::conversation_store::cron_jobs::deliver_has_origin(deliver.as_deref())
+        && origin_conversation_id.is_none()
+    {
+        return Err("deliver includes 'origin' but originConversationId is missing".into());
+    }
+    let deliver = pointer_core::conversation_store::cron_jobs::sync_origin_deliver_token(
+        deliver.as_deref(),
+        origin_conversation_id.as_deref(),
+    );
     let channel_owner = pointer_channels::config::OwnerId::local_admin();
     let channel_cfg = channel_gateway.config_for(&channel_owner);
     pointer_channels::im_delivery::validate_deliver_spec(
@@ -2111,11 +2143,6 @@ pub fn create_cron_job(
         &channel_cfg,
     )?;
     let performance_mode = parse_cron_performance_mode(args.performance_mode.as_deref())?;
-    let owner_user_id = state
-        .active_platform_auth()
-        .platform_user_id()
-        .map(|uid| uid.trim().to_string())
-        .filter(|uid| !uid.is_empty());
     let new = pointer_core::conversation_store::cron_jobs::NewCronJob {
         id: &args.id,
         label: &args.label,
@@ -2124,6 +2151,7 @@ pub fn create_cron_job(
         schedule_raw: Some(schedule_input),
         next_run_at_ms: next_override,
         conversation_id: &args.conversation_id,
+        origin_conversation_id: origin_conversation_id.as_deref(),
         prompt_text: &args.prompt_text,
         lead_agent_id: args.lead_agent_id.as_deref(),
         enabled: args.enabled,
@@ -2176,6 +2204,10 @@ pub struct UpdateCronJobArgs {
     pub cron_expr: Option<String>,
     /// Optional Run → IM deliver spec. Pass empty string to clear.
     pub deliver: Option<String>,
+    /// Optional origin conversation binding. Omit to leave unchanged; pass
+    /// empty string to clear (back to isolated cron sessions).
+    #[serde(default)]
+    pub origin_conversation_id: Option<String>,
     /// Optional per-job model tier. Pass empty string to clear the override,
     /// a tier name to change it, or omit the field to leave it untouched.
     pub performance_mode: Option<String>,
@@ -2188,6 +2220,11 @@ pub fn update_cron_job(
     job_id: String,
     args: UpdateCronJobArgs,
 ) -> Result<pointer_core::conversation_store::cron_jobs::CronJobView, String> {
+    let job_rec = state
+        .session_index
+        .cron_jobs_get(&job_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("cron job not found: {job_id}"))?;
     if args.label.is_some()
         || args.prompt_text.is_some()
         || args.lead_agent_id.is_some()
@@ -2218,12 +2255,42 @@ pub fn update_cron_job(
             return Err(format!("cron job not found: {job_id}"));
         }
     }
-    if let Some(ref deliver) = args.deliver {
-        let deliver = if deliver.trim().is_empty() {
-            None
-        } else {
-            pointer_channels::im_delivery::normalize_deliver_spec(deliver)
+    if args.deliver.is_some() || args.origin_conversation_id.is_some() {
+        let owner_user_id = state
+            .active_platform_auth()
+            .platform_user_id()
+            .map(|uid| uid.trim().to_string())
+            .filter(|uid| !uid.is_empty());
+        let target_origin = match args.origin_conversation_id.as_deref() {
+            Some(raw) => {
+                let id = raw.trim();
+                if id.is_empty() {
+                    None
+                } else {
+                    Some(
+                        state
+                            .session_index
+                            .cron_jobs_validate_origin_conversation(id, owner_user_id.as_deref())
+                            .map_err(|e| e.to_string())?,
+                    )
+                }
+            }
+            None => job_rec.origin_conversation_id.clone(),
         };
+        let base_deliver = match args.deliver.as_deref() {
+            Some(raw) if raw.trim().is_empty() => None,
+            Some(raw) => pointer_channels::im_delivery::normalize_deliver_spec(raw),
+            None => job_rec.deliver.clone(),
+        };
+        if pointer_core::conversation_store::cron_jobs::deliver_has_origin(base_deliver.as_deref())
+            && target_origin.is_none()
+        {
+            return Err("deliver includes 'origin' but originConversationId is missing".into());
+        }
+        let deliver = pointer_core::conversation_store::cron_jobs::sync_origin_deliver_token(
+            base_deliver.as_deref(),
+            target_origin.as_deref(),
+        );
         let channel_owner = pointer_channels::config::OwnerId::local_admin();
         let channel_cfg = channel_gateway.config_for(&channel_owner);
         pointer_channels::im_delivery::validate_deliver_spec(
@@ -2231,6 +2298,15 @@ pub fn update_cron_job(
             &channel_owner,
             &channel_cfg,
         )?;
+        if args.origin_conversation_id.is_some() {
+            let ok = state
+                .session_index
+                .cron_jobs_update_origin_conversation_id(&job_id, target_origin.as_deref())
+                .map_err(|e| e.to_string())?;
+            if !ok {
+                return Err(format!("cron job not found: {job_id}"));
+            }
+        }
         let ok = state
             .session_index
             .cron_jobs_update_deliver(&job_id, deliver.as_deref())

@@ -15,6 +15,7 @@ Cron / Run `deliver` 推到 IM 后，把同一正文 **mirror** 进对应 IM 桌
 3. `upsert` 一条 **assistant** 消息：`【定时投递】\n{可见正文}`
 4. 广播 `InjectedAssistantMessage`（侧栏即时可见）
 5. `touch_im_interaction(base)` 刷新空闲计时
+6. 若目标 IM 桌面会话正是本次 run 的 origin 会话（origin 续跑任务同时配了 IM 推送），跳过 mirror，避免同一回复在 transcript 中重复
 
 无匹配会话时：跳过并打 info（用户须曾私聊过 bot）。
 
@@ -24,6 +25,7 @@ Cron / Run `deliver` 推到 IM 后，把同一正文 **mirror** 进对应 IM 桌
 |------|--------|
 | Home / 显式 **DM** | 是（默认） |
 | **群** | MVP 跳过（peer 依赖入站 sender，不稳定） |
+| Origin 会话本身 | 跳过（避免重复） |
 | `[SILENT]` / 投递失败 | 不 mirror |
 
 `im_send` 本期不改（可后做）。

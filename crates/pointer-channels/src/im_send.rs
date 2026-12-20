@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use pointer_core::tools::{ToolEntry, ToolHandler, ToolRegistry};
 
 use crate::chart_outbound::materialize_chartjs_fences_for_im;
+use crate::config::OwnerId;
 use crate::gateway::ChannelGateway;
 use crate::im_delivery::resolve_delivery_targets;
 use crate::outbound_reply::split_reply_media;
@@ -37,8 +38,8 @@ const IM_SEND_DOC_SOURCE: &str = "tools/im_send/prompts/im_send.md";
 pub fn register(reg: &ToolRegistry, gateway: Arc<ChannelGateway>) {
     let doc = IM_SEND_MD.trim();
     let gw = gateway.clone();
-    let handler: ToolHandler = Arc::new(move |_ctx, args: Value| -> Result<String> {
-        dispatch(gw.clone(), &args)
+    let handler: ToolHandler = Arc::new(move |ctx, args: Value| -> Result<String> {
+        dispatch(gw.clone(), ctx, &args)
     });
 
     reg.register(
@@ -61,7 +62,22 @@ pub fn register(reg: &ToolRegistry, gateway: Arc<ChannelGateway>) {
     );
 }
 
-fn dispatch(gateway: Arc<ChannelGateway>, args: &Value) -> Result<String> {
+fn owner_from_ctx(ctx: &pointer_core::session_ctx::SessionCtx) -> Result<OwnerId> {
+    if let Some(owner) = crate::im_delivery::owner_from_conversation_id(ctx.conversation_id()) {
+        return Ok(owner);
+    }
+    let user_id = ctx.user_id().trim();
+    if user_id.is_empty() {
+        return Err(anyhow!("im_send: missing owner context"));
+    }
+    Ok(OwnerId::new(user_id))
+}
+
+fn dispatch(
+    gateway: Arc<ChannelGateway>,
+    ctx: &pointer_core::session_ctx::SessionCtx,
+    args: &Value,
+) -> Result<String> {
     let to = args
         .get("to")
         .and_then(|v| v.as_str())
@@ -75,8 +91,9 @@ fn dispatch(gateway: Arc<ChannelGateway>, args: &Value) -> Result<String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("im_send: `text` is required"))?;
 
-    let cfg = gateway.config().clone();
-    let targets = resolve_delivery_targets(to, &cfg);
+    let owner = owner_from_ctx(ctx)?;
+    let cfg = gateway.config_for(&owner);
+    let targets = resolve_delivery_targets(to, &owner, &cfg);
     if targets.is_empty() {
         return Err(anyhow!(
             "im_send: no IM targets resolved for {to:?} (check channel config / home recipient)"

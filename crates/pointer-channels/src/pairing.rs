@@ -1,4 +1,6 @@
 use anyhow::Result;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use parking_lot::Mutex;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -6,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::config::OwnerId;
 
 const PAIRING_CHANNELS: &[&str] = &["feishu", "dingtalk", "wecom", "weixin"];
 
@@ -18,15 +22,49 @@ struct PendingRecord {
     issued_at: i64,
 }
 
+/// Channel-level activation state. Once the owner approves the first pairing
+/// request, the whole channel account is active for all colleagues.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivationState {
+    #[serde(default)]
+    pub activated: bool,
+    #[serde(default)]
+    pub activated_sender_id: Option<String>,
+    #[serde(default)]
+    pub activated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairingFile {
+    #[serde(default)]
+    approved: Vec<String>,
+    #[serde(default)]
+    activation: ActivationState,
+}
+
 #[derive(Default)]
 pub struct PairingStore {
     approved: Mutex<HashMap<String, HashSet<String>>>,
     pending: Mutex<HashMap<String, HashMap<String, PendingRecord>>>,
+    activation: Mutex<HashMap<String, ActivationState>>,
+    in_memory: bool,
 }
 
 impl PairingStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Test-only store that keeps pairing state in memory without touching
+    /// the real app-data directory.
+    #[cfg(test)]
+    pub fn new_in_memory() -> Self {
+        Self {
+            in_memory: true,
+            ..Self::default()
+        }
     }
 
     fn dir() -> Result<PathBuf> {
@@ -37,12 +75,35 @@ impl PairingStore {
         Ok(dir)
     }
 
-    fn path(channel: &str, account_id: &str) -> Result<PathBuf> {
+    fn owner_dir(owner: &OwnerId) -> Result<PathBuf> {
+        if owner.is_empty() {
+            anyhow::bail!("pairing owner is empty");
+        }
+        let dir = Self::dir()?.join(owner.path_segment());
+        if !dir.exists() {
+            fs::create_dir_all(&dir)?;
+        }
+        Ok(dir)
+    }
+
+    fn path(owner: &OwnerId, channel: &str, account_id: &str) -> Result<PathBuf> {
+        Ok(Self::owner_dir(owner)?.join(format!("{channel}_{account_id}.json")))
+    }
+
+    fn pending_path(owner: &OwnerId, channel: &str, account_id: &str) -> Result<PathBuf> {
+        Ok(Self::owner_dir(owner)?.join(format!("{channel}_{account_id}.pending.json")))
+    }
+
+    fn legacy_path(channel: &str, account_id: &str) -> Result<PathBuf> {
         Ok(Self::dir()?.join(format!("{channel}_{account_id}.json")))
     }
 
-    fn pending_path(channel: &str, account_id: &str) -> Result<PathBuf> {
+    fn legacy_pending_path(channel: &str, account_id: &str) -> Result<PathBuf> {
         Ok(Self::dir()?.join(format!("{channel}_{account_id}.pending.json")))
+    }
+
+    fn key(owner: &OwnerId, channel: &str, account_id: &str) -> String {
+        format!("{}:{}:{}", owner.path_segment(), channel, account_id)
     }
 
     fn now_ts() -> i64 {
@@ -97,17 +158,54 @@ impl PairingStore {
         before.saturating_sub(map.len())
     }
 
-    pub fn load(&self, channel: &str, account_id: &str) -> Result<()> {
-        let path = Self::path(channel, account_id)?;
-        if path.exists() {
-            let raw = fs::read_to_string(path)?;
-            let approved: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-            let key = format!("{channel}:{account_id}");
-            self.approved
-                .lock()
-                .insert(key, approved.into_iter().collect());
+    fn parse_pairing_file(raw: &str) -> (HashSet<String>, ActivationState) {
+        if let Ok(file) = serde_json::from_str::<PairingFile>(raw) {
+            let approved: HashSet<String> = file.approved.into_iter().collect();
+            let mut activation = file.activation;
+            if !activation.activated && !approved.is_empty() {
+                // Legacy approved sender records predate channel activation:
+                // treat an existing approval as an already activated channel.
+                activation.activated = true;
+                activation.activated_sender_id = approved.iter().next().cloned();
+                activation.activated_at = Some(Self::now_ts());
+            }
+            return (approved, activation);
         }
-        self.load_pending(channel, account_id)
+        if let Ok(approved) = serde_json::from_str::<Vec<String>>(raw) {
+            let set: HashSet<String> = approved.into_iter().collect();
+            let activation = if set.is_empty() {
+                ActivationState::default()
+            } else {
+                ActivationState {
+                    activated: true,
+                    activated_sender_id: set.iter().next().cloned(),
+                    activated_at: Some(Self::now_ts()),
+                }
+            };
+            return (set, activation);
+        }
+        (HashSet::new(), ActivationState::default())
+    }
+
+    pub fn load(&self, owner: &OwnerId, channel: &str, account_id: &str) -> Result<()> {
+        if self.in_memory {
+            return Ok(());
+        }
+        let mut path = Self::path(owner, channel, account_id)?;
+        if !path.exists() && *owner == OwnerId::local_admin() {
+            let legacy = Self::legacy_path(channel, account_id)?;
+            if legacy.exists() {
+                path = legacy;
+            }
+        }
+        if path.exists() {
+            let raw = fs::read_to_string(&path)?;
+            let (approved, activation) = Self::parse_pairing_file(&raw);
+            let key = Self::key(owner, channel, account_id);
+            self.approved.lock().insert(key.clone(), approved);
+            self.activation.lock().insert(key, activation);
+        }
+        self.load_pending(owner, channel, account_id)
     }
 
     /// Load all pairing files from disk once (call at gateway startup).
@@ -116,12 +214,84 @@ impl PairingStore {
         if !dir.exists() {
             return Ok(());
         }
-        let mut stems = HashSet::new();
-        for entry in fs::read_dir(dir)? {
+        let mut targets: Vec<(OwnerId, String, String)> = Vec::new();
+        for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
                 continue;
             };
+            let path = entry.path();
+            if path.is_dir() {
+                let Ok(bytes) = URL_SAFE_NO_PAD.decode(name.as_bytes()) else {
+                    log::warn!("pairing load_all skipped undecodable owner dir={name}");
+                    continue;
+                };
+                let Ok(owner) = String::from_utf8(bytes) else {
+                    log::warn!("pairing load_all skipped non-utf8 owner dir={name}");
+                    continue;
+                };
+                let owner = OwnerId::new(owner);
+                let mut stems = HashSet::new();
+                for child in fs::read_dir(&path)? {
+                    let child = child?;
+                    let Some(file_name) = child.file_name().to_str().map(|s| s.to_string()) else {
+                        continue;
+                    };
+                    if let Some(stem) = file_name.strip_suffix(".pending.json") {
+                        stems.insert(stem.to_string());
+                    } else if let Some(stem) = file_name.strip_suffix(".json") {
+                        stems.insert(stem.to_string());
+                    }
+                }
+                for stem in stems {
+                    let Some((channel, account_id)) = parse_pairing_stem(&stem) else {
+                        log::warn!("pairing load_all skipped unknown file stem={stem}");
+                        continue;
+                    };
+                    targets.push((owner.clone(), channel, account_id));
+                }
+            } else {
+                let stem = if let Some(stem) = name.strip_suffix(".pending.json") {
+                    stem.to_string()
+                } else if let Some(stem) = name.strip_suffix(".json") {
+                    stem.to_string()
+                } else {
+                    continue;
+                };
+                let Some((channel, account_id)) = parse_pairing_stem(&stem) else {
+                    log::warn!("pairing load_all skipped unknown file stem={stem}");
+                    continue;
+                };
+                targets.push((OwnerId::local_admin(), channel, account_id));
+            }
+        }
+        for (owner, channel, account_id) in targets {
+            if let Err(e) = self.load(&owner, &channel, &account_id) {
+                log::warn!(
+                    "pairing load_all failed owner={} channel={channel} account={account_id}: {e:#}",
+                    owner.as_str()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Move legacy root-level pairing files into a specific owner namespace.
+    /// Called when a legacy config is migrated to an administrator owner.
+    pub fn migrate_legacy_to(&self, owner: &OwnerId) -> Result<()> {
+        if owner.is_empty() {
+            return Ok(());
+        }
+        let dir = Self::dir()?;
+        let mut stems = HashSet::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                continue;
+            };
+            if entry.path().is_dir() {
+                continue;
+            }
             if let Some(stem) = name.strip_suffix(".pending.json") {
                 stems.insert(stem.to_string());
             } else if let Some(stem) = name.strip_suffix(".json") {
@@ -130,26 +300,45 @@ impl PairingStore {
         }
         for stem in stems {
             let Some((channel, account_id)) = parse_pairing_stem(&stem) else {
-                log::warn!("pairing load_all skipped unknown file stem={stem}");
                 continue;
             };
-            if let Err(e) = self.load(&channel, &account_id) {
-                log::warn!(
-                    "pairing load_all failed channel={channel} account={account_id}: {e:#}"
-                );
+            let target = Self::path(owner, &channel, &account_id)?;
+            if target.exists() {
+                continue;
             }
+            let legacy = Self::legacy_path(&channel, &account_id)?;
+            if legacy.exists() {
+                fs::copy(&legacy, &target)?;
+            }
+            let legacy_pending = Self::legacy_pending_path(&channel, &account_id)?;
+            if legacy_pending.exists() {
+                let target_pending = Self::pending_path(owner, &channel, &account_id)?;
+                if !target_pending.exists() {
+                    fs::copy(&legacy_pending, &target_pending)?;
+                }
+            }
+            self.load(owner, &channel, &account_id)?;
         }
         Ok(())
     }
 
-    pub fn load_pending(&self, channel: &str, account_id: &str) -> Result<()> {
-        let path = Self::pending_path(channel, account_id)?;
+    pub fn load_pending(&self, owner: &OwnerId, channel: &str, account_id: &str) -> Result<()> {
+        if self.in_memory {
+            return Ok(());
+        }
+        let mut path = Self::pending_path(owner, channel, account_id)?;
+        if !path.exists() && *owner == OwnerId::local_admin() {
+            let legacy = Self::legacy_pending_path(channel, account_id)?;
+            if legacy.exists() {
+                path = legacy;
+            }
+        }
         if !path.exists() {
             return Ok(());
         }
         let raw = fs::read_to_string(&path)?;
         let mut pending = Self::parse_pending_file(&raw);
-        let key = format!("{channel}:{account_id}");
+        let key = Self::key(owner, channel, account_id);
         let approved = self
             .approved
             .lock()
@@ -159,7 +348,8 @@ impl PairingStore {
         let removed = Self::prune_pending_map(&mut pending, &approved);
         if removed > 0 {
             log::info!(
-                "pairing pending pruned channel={channel} account={account_id} removed={removed}"
+                "pairing pending pruned owner={} channel={channel} account={account_id} removed={removed}",
+                owner.as_str()
             );
         }
         if pending.is_empty() {
@@ -173,23 +363,41 @@ impl PairingStore {
         Ok(())
     }
 
-    pub fn save(&self, channel: &str, account_id: &str) -> Result<()> {
-        let key = format!("{channel}:{account_id}");
+    pub fn save(&self, owner: &OwnerId, channel: &str, account_id: &str) -> Result<()> {
+        if self.in_memory {
+            return Ok(());
+        }
+        let key = Self::key(owner, channel, account_id);
         let set = self.approved.lock().get(&key).cloned().unwrap_or_default();
-        let list: Vec<_> = set.into_iter().collect();
-        fs::write(Self::path(channel, account_id)?, serde_json::to_string_pretty(&list)?)?;
+        let activation = self
+            .activation
+            .lock()
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let file = PairingFile {
+            approved: set.into_iter().collect(),
+            activation,
+        };
+        fs::write(
+            Self::path(owner, channel, account_id)?,
+            serde_json::to_string_pretty(&file)?,
+        )?;
         Ok(())
     }
 
-    fn save_pending(&self, channel: &str, account_id: &str) -> Result<()> {
-        let key = format!("{channel}:{account_id}");
+    fn save_pending(&self, owner: &OwnerId, channel: &str, account_id: &str) -> Result<()> {
+        if self.in_memory {
+            return Ok(());
+        }
+        let key = Self::key(owner, channel, account_id);
         let pending = self
             .pending
             .lock()
             .get(&key)
             .cloned()
             .unwrap_or_default();
-        let path = Self::pending_path(channel, account_id)?;
+        let path = Self::pending_path(owner, channel, account_id)?;
         if pending.is_empty() {
             if path.exists() {
                 fs::remove_file(path)?;
@@ -200,43 +408,81 @@ impl PairingStore {
         Ok(())
     }
 
+    pub fn activation(&self, owner: &OwnerId, channel: &str, account_id: &str) -> ActivationState {
+        let key = Self::key(owner, channel, account_id);
+        self.activation
+            .lock()
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn is_allowed(
         &self,
+        owner: &OwnerId,
         channel: &str,
         account_id: &str,
         sender_id: &str,
         dm_policy: &str,
         allow_from: &[String],
+        is_group: bool,
     ) -> PairingDecision {
-        if dm_policy == "open" || allow_from.iter().any(|x| x == "*") {
-            return PairingDecision::Allow;
-        }
         if dm_policy == "disabled" {
             return PairingDecision::Deny;
         }
-        let key = format!("{channel}:{account_id}");
-        let approved = self.approved.lock();
-        if let Some(set) = approved.get(&key) {
-            if set.contains(sender_id) || allow_from.iter().any(|x| x == sender_id) {
+        let explicitly_allowed = allow_from.iter().any(|x| x == "*" || x == sender_id);
+        if is_group {
+            if dm_policy == "open" || explicitly_allowed {
                 return PairingDecision::Allow;
             }
+            if dm_policy == "allowlist" {
+                return PairingDecision::Deny;
+            }
+            let key = Self::key(owner, channel, account_id);
+            let activated = self
+                .activation
+                .lock()
+                .get(&key)
+                .map(|a| a.activated)
+                .unwrap_or(false);
+            return if activated {
+                PairingDecision::Allow
+            } else {
+                PairingDecision::Deny
+            };
         }
-        if allow_from.iter().any(|x| x == sender_id) {
+        if dm_policy == "open" || explicitly_allowed {
             return PairingDecision::Allow;
         }
         if dm_policy == "allowlist" {
             return PairingDecision::Deny;
         }
+        let key = Self::key(owner, channel, account_id);
+        let activated = self
+            .activation
+            .lock()
+            .get(&key)
+            .map(|a| a.activated)
+            .unwrap_or(false);
+        if activated {
+            return PairingDecision::Allow;
+        }
         PairingDecision::NeedPairing
     }
 
-    pub fn issue_code(&self, channel: &str, account_id: &str, sender_id: &str) -> (String, i64) {
+    pub fn issue_code(
+        &self,
+        owner: &OwnerId,
+        channel: &str,
+        account_id: &str,
+        sender_id: &str,
+    ) -> (String, i64) {
         let code: String = rand::thread_rng()
             .sample_iter(&rand::distributions::Alphanumeric)
             .take(8)
             .map(char::from)
             .collect();
-        let key = format!("{channel}:{account_id}");
+        let key = Self::key(owner, channel, account_id);
         let now = Self::now_ts();
         let approved = self.approved.lock().get(&key).cloned().unwrap_or_default();
         {
@@ -252,18 +498,28 @@ impl PairingStore {
                 },
             );
         }
-        if let Err(e) = self.save_pending(channel, account_id) {
-            log::warn!("pairing pending save failed channel={channel} account={account_id}: {e:#}");
+        if let Err(e) = self.save_pending(owner, channel, account_id) {
+            log::warn!(
+                "pairing pending save failed owner={} channel={channel} account={account_id}: {e:#}",
+                owner.as_str()
+            );
         }
         log::info!(
-            "pairing issued channel={channel} account={account_id} sender={sender_id} code={code}"
+            "pairing issued owner={} channel={channel} account={account_id} sender={sender_id} code={code}",
+            owner.as_str()
         );
         (code, now)
     }
 
-    pub fn approve(&self, channel: &str, account_id: &str, code: &str) -> Result<bool> {
-        self.load_pending(channel, account_id)?;
-        let key = format!("{channel}:{account_id}");
+    pub fn approve(
+        &self,
+        owner: &OwnerId,
+        channel: &str,
+        account_id: &str,
+        code: &str,
+    ) -> Result<bool> {
+        self.load_pending(owner, channel, account_id)?;
+        let key = Self::key(owner, channel, account_id);
         let normalized = code.trim();
         let matched = {
             let pending = self.pending.lock();
@@ -281,7 +537,8 @@ impl PairingStore {
                 .map(|m| m.len())
                 .unwrap_or(0);
             log::warn!(
-                "pairing approve miss channel={channel} account={account_id} code={normalized} pending_count={count}"
+                "pairing approve miss owner={} channel={channel} account={account_id} code={normalized} pending_count={count}",
+                owner.as_str()
             );
             return Ok(false);
         };
@@ -293,30 +550,48 @@ impl PairingStore {
         {
             let mut guard = self.pending.lock();
             if let Some(map) = guard.get_mut(&key) {
-                map.retain(|_, record| record.sender_id != sender);
+                map.clear();
             }
         }
-        self.save(channel, account_id)?;
-        if let Err(e) = self.save_pending(channel, account_id) {
-            log::warn!("pairing pending save failed channel={channel} account={account_id}: {e:#}");
+        self.activation.lock().insert(
+            key,
+            ActivationState {
+                activated: true,
+                activated_sender_id: Some(sender.clone()),
+                activated_at: Some(Self::now_ts()),
+            },
+        );
+        self.save(owner, channel, account_id)?;
+        if let Err(e) = self.save_pending(owner, channel, account_id) {
+            log::warn!(
+                "pairing pending save failed owner={} channel={channel} account={account_id}: {e:#}",
+                owner.as_str()
+            );
         }
         log::info!(
-            "pairing approved channel={channel} account={account_id} sender={sender} code={matched_code}"
+            "pairing approved owner={} channel={channel} account={account_id} sender={sender} code={matched_code}",
+            owner.as_str()
         );
         Ok(true)
     }
 
-    pub fn list_pending(&self, channel: &str, account_id: &str) -> Vec<(String, String, i64)> {
-        let key = format!("{channel}:{account_id}");
+    pub fn list_pending(
+        &self,
+        owner: &OwnerId,
+        channel: &str,
+        account_id: &str,
+    ) -> Vec<(String, String, i64)> {
+        let key = Self::key(owner, channel, account_id);
         let approved = self.approved.lock().get(&key).cloned().unwrap_or_default();
         let mut guard = self.pending.lock();
         let map = guard.entry(key).or_default();
         let removed = Self::prune_pending_map(map, &approved);
         if removed > 0 {
             log::info!(
-                "pairing pending pruned on list channel={channel} account={account_id} removed={removed}"
+                "pairing pending pruned on list owner={} channel={channel} account={account_id} removed={removed}",
+                owner.as_str()
             );
-            let _ = self.save_pending(channel, account_id);
+            let _ = self.save_pending(owner, channel, account_id);
         }
         map.iter()
             .map(|(code, record)| (code.clone(), record.sender_id.clone(), record.issued_at))
@@ -324,6 +599,7 @@ impl PairingStore {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum PairingDecision {
     Allow,
     Deny,
@@ -376,5 +652,111 @@ mod tests {
     #[test]
     fn parse_pairing_stem_unknown() {
         assert_eq!(parse_pairing_stem("unknown_default"), None);
+    }
+
+    #[test]
+    fn legacy_approved_array_activates_channel() {
+        let (approved, activation) = PairingStore::parse_pairing_file(r#"["alice"]"#);
+        assert!(approved.contains("alice"));
+        assert!(activation.activated);
+        assert_eq!(activation.activated_sender_id.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn empty_pairing_file_is_not_activated() {
+        let (approved, activation) = PairingStore::parse_pairing_file("[]");
+        assert!(approved.is_empty());
+        assert!(!activation.activated);
+    }
+
+    #[test]
+    fn first_dm_pairs_then_whole_channel_is_active() {
+        let store = PairingStore::new_in_memory();
+        let owner = OwnerId::new("owner-a");
+        let (channel, account) = ("feishu", "default");
+
+        assert_eq!(
+            store.is_allowed(&owner, channel, account, "alice", "pairing", &[], false),
+            PairingDecision::NeedPairing
+        );
+        let (code, _) = store.issue_code(&owner, channel, account, "alice");
+        assert!(store.approve(&owner, channel, account, &code).unwrap());
+        assert!(store.activation(&owner, channel, account).activated);
+
+        // Once activated, other colleagues' DMs and group messages need no pairing.
+        assert_eq!(
+            store.is_allowed(&owner, channel, account, "bob", "pairing", &[], false),
+            PairingDecision::Allow
+        );
+        assert_eq!(
+            store.is_allowed(&owner, channel, account, "bob", "pairing", &[], true),
+            PairingDecision::Allow
+        );
+    }
+
+    #[test]
+    fn group_never_triggers_pairing_before_activation() {
+        let store = PairingStore::new_in_memory();
+        let owner = OwnerId::new("owner-a");
+        assert_eq!(
+            store.is_allowed(&owner, "feishu", "default", "alice", "pairing", &[], true),
+            PairingDecision::Deny
+        );
+        assert!(store.list_pending(&owner, "feishu", "default").is_empty());
+    }
+
+    #[test]
+    fn allowlist_is_not_bypassed_by_activation() {
+        let store = PairingStore::new_in_memory();
+        let owner = OwnerId::new("owner-a");
+        let (code, _) = store.issue_code(&owner, "feishu", "default", "alice");
+        assert!(store.approve(&owner, "feishu", "default", &code).unwrap());
+
+        assert_eq!(
+            store.is_allowed(&owner, "feishu", "default", "bob", "allowlist", &[], false),
+            PairingDecision::Deny
+        );
+        assert_eq!(
+            store.is_allowed(
+                &owner,
+                "feishu",
+                "default",
+                "bob",
+                "allowlist",
+                &["bob".to_string()],
+                false
+            ),
+            PairingDecision::Allow
+        );
+    }
+
+    #[test]
+    fn pairing_state_is_isolated_per_owner() {
+        let store = PairingStore::new_in_memory();
+        let owner_a = OwnerId::new("owner-a");
+        let owner_b = OwnerId::new("owner-b");
+        let (code, _) = store.issue_code(&owner_a, "feishu", "default", "alice");
+        assert!(store.approve(&owner_a, "feishu", "default", &code).unwrap());
+
+        assert!(store.activation(&owner_a, "feishu", "default").activated);
+        assert!(!store.activation(&owner_b, "feishu", "default").activated);
+        assert_eq!(
+            store.is_allowed(&owner_b, "feishu", "default", "bob", "pairing", &[], false),
+            PairingDecision::NeedPairing
+        );
+    }
+
+    #[test]
+    fn open_and_disabled_policies() {
+        let store = PairingStore::new_in_memory();
+        let owner = OwnerId::new("owner-a");
+        assert_eq!(
+            store.is_allowed(&owner, "feishu", "default", "alice", "open", &[], false),
+            PairingDecision::Allow
+        );
+        assert_eq!(
+            store.is_allowed(&owner, "feishu", "default", "alice", "disabled", &[], false),
+            PairingDecision::Deny
+        );
     }
 }

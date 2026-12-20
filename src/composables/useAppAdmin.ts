@@ -1,6 +1,7 @@
 import { computed } from 'vue'
 import { usePlatformAuthStore } from '../stores/platformAuth'
 import { useSettingsStore } from '../stores/settings'
+import { useChannelAccessStore } from '../stores/channelAccess'
 
 /**
  * 平台管理员：只认平台身份（会话票 / 后端 `isPlatformAdmin`）。
@@ -59,12 +60,20 @@ export function shouldShowAdminDebugSection(input: {
   return input.settingsAdmin || input.sessionAdmin
 }
 
-/** Sections visible only to admins (share + privileged). */
+/**
+ * Channels are not admin-only anymore: the server enables them for ordinary
+ * users when the deployment-wide switch is on.
+ */
+export function useCanManageChannels() {
+  const channelAccess = useChannelAccessStore()
+  return computed(() => channelAccess.canManageChannels)
+}
+
+/** Sections visible only to admins (privileged). */
 export const ADMIN_ONLY_SETTINGS_SECTIONS = new Set([
   'assistant',
   'models',
   'generation',
-  'channels',
   'debug'
 ])
 

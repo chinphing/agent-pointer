@@ -51,7 +51,7 @@ import {
   resolveBrandName
 } from '../../lib/webBranding'
 import { OpenSettingsKey } from '../../lib/settingsDialogKey'
-import { useCanOpenSettings, useIsPlatformAdmin } from '../../composables/useAppAdmin'
+import { useCanManageChannels, useCanOpenSettings } from '../../composables/useAppAdmin'
 import type { Project } from '../../types/chat'
 
 /** Lazy: DiffView + markdown preview stay out of the first paint. */
@@ -91,9 +91,9 @@ if (isDevBuild && typeof document !== 'undefined') {
   document.title = 'Pointer Dev · AI 工作台'
 }
 const brandIcon = resolveBrandIcon()
-/** Settings + workspace: any logged-in user (or admin). Connections: platform admin only. */
+/** Settings + workspace: any logged-in user (or admin). Connections: server-approved channel access. */
 const canOpenSettings = useCanOpenSettings()
-const isPlatformAdmin = useIsPlatformAdmin()
+const canManageChannels = useCanManageChannels()
 
 provide(OpenSettingsKey, (section?: string) => {
   if (!canOpenSettings.value) {
@@ -995,7 +995,7 @@ watch(searchQuery, q => {
               {{ t('shell.skills') }}
             </button>
             <button
-              v-if="isPlatformAdmin"
+              v-if="canManageChannels"
               type="button"
               class="sidebar-workbench-link"
               @click="emit('open-settings', 'channels')"

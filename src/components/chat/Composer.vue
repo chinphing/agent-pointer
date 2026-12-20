@@ -41,6 +41,7 @@ import {
   composerAttachmentTooLargeMessage,
   composerAttachmentUploadMaxBytes,
   dataUrlToBase64,
+  isComposerAttachmentSendable,
   isLargeComposerVideo,
   isSupportedChatAttachmentFile,
   isVideoAttachmentFile,
@@ -216,18 +217,7 @@ const currentAgentIcon = computed(() => iconForAgent(selectedWorker.value, sessi
 
 const canSend = computed(() => {
   const attachments = composerAttachments.value
-  const uploadBlocked = attachments.some(a => {
-    if (
-      a.uploadState === 'compressing' ||
-      a.uploadState === 'uploading' ||
-      a.uploadState === 'pending' ||
-      a.uploadState === 'error'
-    ) {
-      return true
-    }
-    if (a.kind === 'video') return !a.remoteUrl?.trim()
-    return !a.storageRelPath?.trim()
-  })
+  const uploadBlocked = attachments.some(a => !isComposerAttachmentSendable(a))
   return (
     ((composerText.value.length > 0 && composerText.value.trim().length > 0) ||
       attachments.length > 0) &&
@@ -460,7 +450,7 @@ async function persistComposerAttachment(
   source: { file?: File; contentBase64?: string; sourcePath?: string }
 ) {
   const row = composerAttachments.value.find(a => a.id === attachmentId)
-  if (!row || row.kind === 'video') return
+  if (!row || (row.kind === 'video' && isTauriRuntime())) return
   const signal = beginAttachmentUpload(attachmentId)
   updateComposerAttachment(attachmentId, {
     uploadState: 'pending',
@@ -512,9 +502,21 @@ async function persistComposerAttachment(
                 uploadError: undefined
               })
             },
-            { signal }
+            {
+              signal,
+              onRetry: nextAttempt => {
+                if (signal.aborted) return
+                updateComposerAttachment(attachmentId, {
+                  uploadState: 'uploading',
+                  uploadError: t('chat.retryingUpload', { attempt: nextAttempt })
+                })
+              }
+            }
           ),
         {
+          maxAttempts: 5,
+          baseDelayMs: 1000,
+          jitterRatio: 0.25,
           onRetry: (_err, nextAttempt, _delayMs) => {
             if (signal.aborted) return
             updateComposerAttachment(attachmentId, {
@@ -781,14 +783,15 @@ async function addVideoAttachment(file: File, localPath?: string) {
   attachmentHint.value = null
 
   const uploadFile = file.size > 0 ? file : new File([], fileName)
+  const needsUpload = !isTauriRuntime()
   const attachment: ComposerAttachment = {
     id: uid(),
     kind: 'video',
     mimeType: file.type || 'video/mp4',
     fileName,
     sizeBytes,
-    uploadState: 'done',
-    uploadProgress: 100,
+    uploadState: needsUpload ? 'pending' : 'done',
+    uploadProgress: needsUpload ? 0 : 100,
     ...(localPath?.trim() ? { localSourcePath: localPath.trim() } : {})
   }
   const previewFromPath = await resolveComposerVideoPreviewUrl(undefined, localPath)
@@ -797,6 +800,9 @@ async function addVideoAttachment(file: File, localPath?: string) {
     ...registered,
     ...(previewFromPath ? { previewUrl: previewFromPath } : {})
   })
+  if (needsUpload) {
+    void persistComposerAttachment(attachment.id, { file: uploadFile })
+  }
 }
 
 function cancelComposerAttachmentUpload(attachmentId: string) {

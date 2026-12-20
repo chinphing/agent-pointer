@@ -180,13 +180,13 @@ impl ChannelOutboundAdapter for WeComOutbound {
     }
 
     async fn send_text(&self, ctx: OutboundContext, text: &str) -> anyhow::Result<()> {
-        let cfg = crate::config::load_channels_config()?;
+        let cfg = crate::config::load_channels_config(&ctx.owner)?;
         let account = cfg
             .account("wecom", &ctx.account_id)
             .ok_or_else(|| anyhow::anyhow!("wecom account missing"))?;
 
-        if account.connection_mode == "websocket" && is_connected(&ctx.account_id) {
-            if let Some(session) = get_session(&ctx.account_id) {
+        if account.connection_mode == "websocket" && is_connected(&ctx.owner, &ctx.account_id) {
+            if let Some(session) = get_session(&ctx.owner, &ctx.account_id) {
                 if let Some(reply) = &ctx.reply_context {
                     if let Some(req_id) = &reply.wecom_req_id {
                         let stream_id = uuid::Uuid::new_v4().to_string();
@@ -220,14 +220,14 @@ impl ChannelOutboundAdapter for WeComOutbound {
         caption: Option<&str>,
         media: OutboundMedia,
     ) -> anyhow::Result<()> {
-        let cfg = crate::config::load_channels_config()?;
+        let cfg = crate::config::load_channels_config(&ctx.owner)?;
         let account = cfg
             .account("wecom", &ctx.account_id)
             .ok_or_else(|| anyhow::anyhow!("wecom account missing"))?;
         let media_type = Self::wecom_media_type(&media);
 
-        if account.connection_mode == "websocket" && is_connected(&ctx.account_id) {
-            if let Some(session) = get_session(&ctx.account_id) {
+        if account.connection_mode == "websocket" && is_connected(&ctx.owner, &ctx.account_id) {
+            if let Some(session) = get_session(&ctx.owner, &ctx.account_id) {
                 if let Some(text) = caption.filter(|s| !s.trim().is_empty()) {
                     if let Some(reply) = &ctx.reply_context {
                         if let Some(req_id) = &reply.wecom_req_id {

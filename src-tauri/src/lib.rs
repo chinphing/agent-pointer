@@ -661,6 +661,8 @@ pub fn run() {
             channel_commands::update_channels_config,
             channel_commands::list_channel_status,
             channel_commands::get_channel_webhook_url,
+            channel_commands::get_channel_global_settings,
+            channel_commands::update_channel_global_settings,
             channel_commands::start_weixin_login,
             channel_commands::get_weixin_login_status,
             channel_commands::has_weixin_credentials,

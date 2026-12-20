@@ -96,6 +96,7 @@ pub fn find_im_desktop_for_channel_peer_in_conn(
     conn: &Connection,
     channel: &str,
     account_id: &str,
+    owner_segment: Option<&str>,
     peer_user_id: &str,
 ) -> Result<Option<(String, String)>> {
     let peer = normalize_session_user_id(peer_user_id);
@@ -107,7 +108,10 @@ pub fn find_im_desktop_for_channel_peer_in_conn(
     if channel.is_empty() || account_id.is_empty() {
         return Ok(None);
     }
-    let prefix = format!("{channel}:{account_id}:");
+    let prefix = match owner_segment.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(owner) => format!("{channel}:{owner}~{account_id}:"),
+        None => format!("{channel}:{account_id}:"),
+    };
     let like = format!("{prefix}%");
     let mut stmt = conn.prepare(
         "SELECT id FROM conversations
@@ -136,6 +140,11 @@ pub fn find_im_desktop_for_channel_peer_in_conn(
         }
         if parts.account_id != account_id {
             continue;
+        }
+        if let Some(owner) = owner_segment.map(str::trim).filter(|s| !s.is_empty()) {
+            if parts.owner_segment.as_deref() != Some(owner) {
+                continue;
+            }
         }
         let base = crate::channel_outbound::im_base_conversation_id(&id);
         let state = super::im_session::load_im_session_in_conn(conn, &base)?;

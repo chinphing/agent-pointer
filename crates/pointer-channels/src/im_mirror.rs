@@ -39,6 +39,7 @@ pub fn mirror_delivery_to_im_session(
     let found = match store.find_im_desktop_for_channel_peer(
         &out.channel,
         &out.account_id,
+        Some(out.owner.path_segment().as_str()),
         peer,
     ) {
         Ok(v) => v,
@@ -108,12 +109,15 @@ mod tests {
         // 档位不在首次读取时定型：本 crate 的测试没有启动引导，先显式定型。
         pointer_core::deployment_mode::init_from_env();
         let (_dir, store) = open_store();
+        let owner = crate::config::OwnerId::new("u1");
+        let owner_segment = owner.path_segment();
         // Feishu inbound uses chat_id in conversation_key; home binding uses open_id.
-        let base = "feishu:default:feishu:dm:oc_chat123:ou_user1";
+        let base = format!("feishu:{owner_segment}~default:feishu:dm:oc_chat123:ou_user1");
         store
-            .set_session_user_id(base, "ou_user1")
+            .set_session_user_id(&base, "ou_user1")
             .unwrap();
         let out = OutboundContext {
+            owner,
             channel: "feishu".into(),
             account_id: "default".into(),
             conversation_key: "feishu:dm:ou_user1".into(),
@@ -127,7 +131,7 @@ mod tests {
             "run-1",
             Some("cron-abc"),
         );
-        let msgs = store.load_messages(base).unwrap();
+        let msgs = store.load_messages(&base).unwrap();
         assert_eq!(msgs.len(), 1);
         assert!(matches!(msgs[0].role, Role::Assistant));
         assert!(msgs[0].content.contains("该喝水了"));
@@ -138,7 +142,10 @@ mod tests {
     #[test]
     fn mirror_skips_when_no_prior_im_session() {
         let (_dir, store) = open_store();
+        let owner = crate::config::OwnerId::new("u1");
+        let owner_segment = owner.path_segment();
         let out = OutboundContext {
+            owner,
             channel: "feishu".into(),
             account_id: "default".into(),
             conversation_key: "feishu:dm:ou_nobody".into(),
@@ -147,7 +154,12 @@ mod tests {
         };
         mirror_delivery_to_im_session(&store, &out, "hello", "run-2", None);
         assert!(store
-            .find_im_desktop_for_channel_peer("feishu", "default", "ou_nobody")
+            .find_im_desktop_for_channel_peer(
+                "feishu",
+                "default",
+                Some(owner_segment.as_str()),
+                "ou_nobody"
+            )
             .unwrap()
             .is_none());
     }
@@ -155,9 +167,12 @@ mod tests {
     #[test]
     fn mirror_skips_group_targets() {
         let (_dir, store) = open_store();
-        let base = "feishu:default:feishu:group:oc_g1:ou_user1";
-        store.set_session_user_id(base, "ou_user1").unwrap();
+        let owner = crate::config::OwnerId::new("u1");
+        let owner_segment = owner.path_segment();
+        let base = format!("feishu:{owner_segment}~default:feishu:group:oc_g1:ou_user1");
+        store.set_session_user_id(&base, "ou_user1").unwrap();
         let out = OutboundContext {
+            owner,
             channel: "feishu".into(),
             account_id: "default".into(),
             conversation_key: "feishu:group:oc_g1".into(),
@@ -165,6 +180,6 @@ mod tests {
             reply_context: None,
         };
         mirror_delivery_to_im_session(&store, &out, "群提醒", "run-3", None);
-        assert!(store.load_messages(base).unwrap().is_empty());
+        assert!(store.load_messages(&base).unwrap().is_empty());
     }
 }

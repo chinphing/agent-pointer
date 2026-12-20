@@ -3,11 +3,16 @@ import { computed, nextTick, onErrorCaptured, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ArrowLeft, Bug, Sparkles, Bot, Cpu, MessageSquare, Clock, Info, Settings, Puzzle, Plug, Gauge, SlidersHorizontal } from 'lucide-vue-next'
 import { useWindowChrome } from '../../composables/useWindowChrome'
-import { shouldShowAdminDebugSection, useIsAppAdmin } from '../../composables/useAppAdmin'
+import {
+  shouldShowAdminDebugSection,
+  useCanManageChannels,
+  useIsAppAdmin
+} from '../../composables/useAppAdmin'
 import WindowDragRegion from '../layout/WindowDragRegion.vue'
 import WindowControls from '../layout/WindowControls.vue'
 import { useSettingsStore } from '../../stores/settings'
 import { usePlatformAuthStore } from '../../stores/platformAuth'
+import { useChannelAccessStore } from '../../stores/channelAccess'
 import { provideSettingsDialogForm } from '../../composables/useSettingsDialogForm'
 import ChannelSettingsPanel from './ChannelSettingsPanel.vue'
 import AssistantSettingsPanel from './panels/AssistantSettingsPanel.vue'
@@ -35,9 +40,12 @@ const props = withDefaults(defineProps<{
 
 const s = useSettingsStore()
 const platformAuth = usePlatformAuthStore()
-// 特权分区（assistant / models / generation / channels / debug）是本机特权面：
-// 平台管理员与本地管理员都可见。平台连接入口另见 AppShell 的 `useIsPlatformAdmin`。
+const channelAccess = useChannelAccessStore()
+// 特权分区（assistant / models / generation / debug）是本机特权面：
+// 平台管理员与本地管理员都可见。通道分区由服务端下发的
+// `canManageChannels`（管理员或全局开关打开）决定，见 `useCanManageChannels`。
 const isAppAdmin = useIsAppAdmin()
+const canManageChannels = useCanManageChannels()
 
 const activeSection = ref(props.initialSection)
 const mainEl = ref<HTMLElement | null>(null)
@@ -140,7 +148,7 @@ const sections = computed<SidebarGroup[]>(() => {
   }
 
   const mid: SidebarItem[] = [byId('preferences'), byId('automation')]
-  if (admin) mid.push(byId('channels'))
+  if (canManageChannels.value) mid.push(byId('channels'))
   mid.push(byId('skills'), byId('plugins'), byId('mcp'))
   groups.push({ items: mid })
 
@@ -162,10 +170,10 @@ const sections = computed<SidebarGroup[]>(() => {
 })
 
 watch(
-  () => [props.initialSection, isAppAdmin.value] as const,
-  ([section, admin]) => {
-    const adminOnly = new Set(['assistant', 'models', 'generation', 'channels', 'debug'])
-    if (adminOnly.has(section) && !admin) {
+  () => [props.initialSection, isAppAdmin.value, canManageChannels.value] as const,
+  ([section, admin, channelsAllowed]) => {
+    const adminOnly = new Set(['assistant', 'models', 'generation', 'debug'])
+    if ((adminOnly.has(section) && !admin) || (section === 'channels' && !channelsAllowed)) {
       activeSection.value = 'preferences'
       return
     }
@@ -175,6 +183,7 @@ watch(
 )
 
 onMounted(() => {
+  void channelAccess.load()
   initFormFromStore()
 })
 </script>

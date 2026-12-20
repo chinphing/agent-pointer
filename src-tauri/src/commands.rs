@@ -2103,9 +2103,12 @@ pub fn create_cron_job(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|s| pointer_channels::im_delivery::normalize_deliver_spec(s));
+    let channel_owner = pointer_channels::config::OwnerId::local_admin();
+    let channel_cfg = channel_gateway.config_for(&channel_owner);
     pointer_channels::im_delivery::validate_deliver_spec(
         deliver.as_deref(),
-        &channel_gateway.config(),
+        &channel_owner,
+        &channel_cfg,
     )?;
     let performance_mode = parse_cron_performance_mode(args.performance_mode.as_deref())?;
     let owner_user_id = state
@@ -2221,9 +2224,12 @@ pub fn update_cron_job(
         } else {
             pointer_channels::im_delivery::normalize_deliver_spec(deliver)
         };
+        let channel_owner = pointer_channels::config::OwnerId::local_admin();
+        let channel_cfg = channel_gateway.config_for(&channel_owner);
         pointer_channels::im_delivery::validate_deliver_spec(
             deliver.as_deref(),
-            &channel_gateway.config(),
+            &channel_owner,
+            &channel_cfg,
         )?;
         let ok = state
             .session_index
@@ -2256,7 +2262,8 @@ pub fn update_cron_job(
 pub fn list_cron_delivery_targets(
     channel_gateway: State<'_, Arc<pointer_channels::ChannelGateway>>,
 ) -> Result<Vec<pointer_channels::im_delivery::DeliveryTargetInfo>, String> {
-    let cfg = channel_gateway.config().clone();
+    let owner = pointer_channels::config::OwnerId::local_admin();
+    let cfg = channel_gateway.config_for(&owner);
     Ok(pointer_channels::im_delivery::list_home_delivery_targets(
         &cfg,
     ))

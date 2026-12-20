@@ -197,7 +197,7 @@
     "cannotAttachNoKey": "Configure an API Key in Settings first",
     "cannotAttach": "Cannot add attachments right now",
     "uploadFailed": "Upload failed",
-    "retryingUpload": "Retrying {attempt}/3…",
+    "retryingUpload": "Retrying (attempt {attempt})…",
     "cannotAddAttachment": "Cannot attach: {name}",
     "videoViaPaperclip": "Use the paperclip button to choose a video file",
     "videoOssRequired": "Video upload needs platform OSS. Sign in to Pointer or ask an admin to configure OSS",
@@ -1076,7 +1076,10 @@
       "laterEsc": "Later (Esc)",
       "later": "Later",
       "codePlaceholder": "8-digit pairing code",
-      "pairingOkAskResend": "Paired ({label}). Ask them to resend the message."
+      "pairingOkAskResend": "Paired ({label}). Ask them to resend the message.",
+      "ordinaryUsersTitle": "Allow ordinary users to use IM",
+      "ordinaryUsersHint": "When on, every signed-in user can configure their own IM channels; when off, only admins can.",
+      "ordinaryUsersToggle": "Allow ordinary users"
     },
     "mcp": {
       "statusHealthy": "Healthy",
@@ -1695,7 +1698,7 @@
     "network": "Network error",
     "unauthorized": "Unauthorized",
     "uploadAborted": "Upload cancelled",
-    "uploadTimeout": "Upload timed out (>{seconds}s)",
+    "uploadTimeout": "Upload timed out (>{seconds}s without progress)",
     "uploadFailed": "Upload failed ({status})",
     "uploadParseFailed": "Failed to parse upload response",
     "uploadNetworkFailed": "Network error; upload failed"

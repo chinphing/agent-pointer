@@ -6,15 +6,17 @@ use tokio_util::sync::CancellationToken;
 
 use super::ws_client::{run_wecom_ws_loop, WeComWsConfig};
 use super::ws_state::{register_session, unregister_session, WeComWsSession};
+use crate::config::OwnerId;
 use crate::gateway::ChannelGateway;
 
 pub async fn run_wecom_monitor(
     gateway: Arc<ChannelGateway>,
+    owner: OwnerId,
     account_id: String,
     cancel: CancellationToken,
 ) -> Result<()> {
     let account = {
-        let cfg = gateway.config();
+        let cfg = gateway.config_for(&owner);
         match cfg.wecom.get(&account_id) {
             Some(a) if a.enabled => a.clone(),
             _ => {
@@ -36,9 +38,10 @@ pub async fn run_wecom_monitor(
     let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<(Value, String)>();
 
-    register_session(WeComWsSession::new(account_id.clone(), outbound_tx));
+    register_session(WeComWsSession::new(owner.clone(), account_id.clone(), outbound_tx));
 
     let ws_cfg = WeComWsConfig {
+        owner: owner.clone(),
         account_id: account_id.clone(),
         bot_id: account.bot_id.clone(),
         secret: account.secret.clone(),
@@ -55,7 +58,7 @@ pub async fn run_wecom_monitor(
         ws_cancel,
     )
     .await;
-    unregister_session(&account_id);
+    unregister_session(&owner, &account_id);
 
     if let Err(e) = ws_result {
         log::error!("wecom ws monitor stopped account={account_id}: {e:#}");

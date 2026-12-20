@@ -16,7 +16,10 @@ const CRON_JOB_DOC_SOURCE: &str = "tools/cron_job/prompts/cron_job.md";
 
 /// Optional deliver-spec validator installed by the IM outbound bridge
 /// (reads live channel bindings). When unset, create skips binding checks.
-type DeliverValidator = Arc<dyn Fn(Option<&str>) -> Result<(), String> + Send + Sync>;
+/// The first two arguments are the caller's conversation id and Pointer user
+/// id so the validator can resolve the channel owner without a global lookup.
+type DeliverValidator =
+    Arc<dyn Fn(&str, &str, Option<&str>) -> Result<(), String> + Send + Sync>;
 
 static DELIVER_VALIDATOR: RwLock<Option<DeliverValidator>> = RwLock::new(None);
 
@@ -31,19 +34,24 @@ pub fn set_deliver_validator(validator: Option<DeliverValidator>) {
     }
 }
 
-fn validate_deliver_arg(deliver: Option<&str>) -> Result<()> {
+fn validate_deliver_arg(
+    conversation_id: &str,
+    user_id: &str,
+    deliver: Option<&str>,
+) -> Result<()> {
     let guard = DELIVER_VALIDATOR.read();
     let Some(v) = guard.as_ref() else {
         return Ok(());
     };
-    v(deliver).map_err(|e| anyhow!(e))
+    v(conversation_id, user_id, deliver).map_err(|e| anyhow!(e))
 }
 
 pub fn register(reg: &ToolRegistry, store: Arc<ConversationStore>) {
     let doc = CRON_JOB_MD.trim();
     let st = store.clone();
-    let handler: ToolHandler =
-        Arc::new(move |_ctx, args: Value| -> Result<String> { dispatch(&st, &args) });
+    let handler: ToolHandler = Arc::new(move |ctx, args: Value| -> Result<String> {
+        dispatch(&st, ctx.conversation_id(), ctx.user_id(), &args)
+    });
 
     reg.register(
         ToolEntry::new("cron_job", CRON_JOB_DOC_SOURCE, "low", false, doc, handler)
@@ -90,10 +98,15 @@ pub fn plan_includes_cron_job(allowed_tool_names: &[String]) -> bool {
     allowed_tool_names.iter().any(|n| n == "cron_job")
 }
 
-fn dispatch(store: &ConversationStore, args: &Value) -> Result<String> {
+fn dispatch(
+    store: &ConversationStore,
+    conversation_id: &str,
+    user_id: &str,
+    args: &Value,
+) -> Result<String> {
     let action = infer_action(args);
     match action.as_str() {
-        "create" => create_job(store, args),
+        "create" => create_job(store, conversation_id, user_id, args),
         "list" => list_jobs(store),
         "enable" => set_enabled(store, args, true),
         "disable" => set_enabled(store, args, false),
@@ -130,7 +143,12 @@ fn infer_action(args: &Value) -> String {
     }
 }
 
-fn create_job(store: &ConversationStore, args: &Value) -> Result<String> {
+fn create_job(
+    store: &ConversationStore,
+    conversation_id: &str,
+    user_id: &str,
+    args: &Value,
+) -> Result<String> {
     let prompt = args
         .get("prompt_text")
         .and_then(|v| v.as_str())
@@ -180,7 +198,7 @@ fn create_job(store: &ConversationStore, args: &Value) -> Result<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
-    validate_deliver_arg(deliver.as_deref())?;
+    validate_deliver_arg(conversation_id, user_id, deliver.as_deref())?;
     let deliver = deliver.map(|d| normalize_deliver_local(&d));
 
     // Per-job model tier. Reject unknown values instead of silently
@@ -442,6 +460,8 @@ mod tests {
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let out = dispatch(
             &store,
+            "",
+            "test-owner",
             &json!({
                 "action": "create",
                 "prompt_text": "Summarize inbox",
@@ -462,6 +482,8 @@ mod tests {
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let out = dispatch(
             &store,
+            "",
+            "test-owner",
             &json!({
                 "action": "create",
                 "prompt_text": "Remind me to stretch",
@@ -493,6 +515,8 @@ mod tests {
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let out = dispatch(
             &store,
+            "",
+            "test-owner",
             &json!({
                 "action": "create",
                 "prompt_text": "Deep dive",
@@ -512,8 +536,10 @@ mod tests {
         assert_eq!(rec.performance_mode.as_deref(), Some("expert"));
 
         // list output carries the same field (via CronJobView).
-        let listed: Value = serde_json::from_str(&dispatch(&store, &json!({"action": "list"})).unwrap())
-            .unwrap();
+        let listed: Value = serde_json::from_str(
+            &dispatch(&store, "", "test-owner", &json!({"action": "list"})).unwrap(),
+        )
+        .unwrap();
         let row = listed["jobs"]
             .as_array()
             .unwrap()
@@ -525,6 +551,8 @@ mod tests {
         // No tier → NULL (follow the agent default chain).
         let out = dispatch(
             &store,
+            "",
+            "test-owner",
             &json!({
                 "action": "create",
                 "prompt_text": "Plain job",
@@ -548,6 +576,8 @@ mod tests {
         let store = ConversationStore::open_in_dir(dir.path()).unwrap();
         let err = dispatch(
             &store,
+            "",
+            "test-owner",
             &json!({
                 "action": "create",
                 "prompt_text": "Nope",

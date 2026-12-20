@@ -11,7 +11,7 @@ use axum::{
 use futures_util::Stream;
 use pointer_channels::{
     adapters::register_builtin_channels, adapters::weixin::qr_login::QrLoginState,
-    gateway::ChannelGateway, monitor_supervisor::MonitorSupervisor,
+    config::OwnerId, gateway::ChannelGateway, monitor_supervisor::MonitorSupervisor,
     registration::ChannelRegistrationState, registry::ChannelRegistry,
 };
 use pointer_core::{
@@ -38,6 +38,7 @@ use pointer_core::{
     workspace_read::WorkspaceMediaBody,
 };
 mod access_host;
+mod attachment_upload;
 mod auth_doctor;
 mod auth_pending;
 mod auth_routes;
@@ -51,9 +52,10 @@ mod web_session;
 use web_session::WebSessionStore;
 
 use channels::{
-    approve_channel_pairing, channel_registration_status, channel_webhook, get_channel_webhook_url,
-    get_channels_config, list_channel_pairing_pending, list_channels, start_channel_registration,
-    start_weixin_login, update_channels, weixin_login_status,
+    approve_channel_pairing, channel_registration_status, channel_webhook,
+    get_channel_global_settings, get_channel_webhook_url, get_channels_config,
+    list_channel_pairing_pending, list_channels, start_channel_registration, start_weixin_login,
+    update_channel_global_settings, update_channels, weixin_login_status,
 };
 use serde::Deserialize;
 use tower_http::{
@@ -873,6 +875,23 @@ async fn run() -> anyhow::Result<()> {
         );
     }
 
+    // 清理上次进程遗留的分片上传临时文件（正常完成的会自行删除）。
+    match tokio::task::spawn_blocking(|| {
+        attachment_upload::cleanup_stale(
+            &attachment_upload::temp_root(),
+            std::time::Duration::from_secs(24 * 60 * 60),
+        )
+    })
+    .await
+    {
+        Ok(Ok(removed)) if removed > 0 => {
+            log::info!("server: removed {removed} stale attachment upload temp files");
+        }
+        Ok(Err(err)) => log::warn!("server: attachment upload temp cleanup failed: {err:#}"),
+        Err(err) => log::warn!("server: attachment upload temp cleanup task failed: {err}"),
+        _ => {}
+    }
+
     let state = ServerState {
         core: core.clone(),
         dispatcher: Arc::new(core.build_dispatcher_with_extra_finished_hooks(vec![
@@ -1201,10 +1220,14 @@ async fn run() -> anyhow::Result<()> {
             post(dismiss_terminal_input),
         )
         .route(
-            "/webhooks/:channel/:account_id",
+            "/webhooks/:channel/:token",
             post(channel_webhook).get(channel_webhook),
         )
         .route("/api/channels", get(list_channels).put(update_channels))
+        .route(
+            "/api/channels/global-settings",
+            get(get_channel_global_settings).put(update_channel_global_settings),
+        )
         .route("/api/channels/config", get(get_channels_config))
         .route(
             "/api/channels/:channel/:account_id/webhook-url",
@@ -2257,12 +2280,16 @@ async fn stream_chat_media(
 
 #[derive(serde::Serialize)]
 struct SaveChatAttachmentResponse {
-    #[serde(rename = "storageRelPath")]
-    storage_rel_path: String,
+    #[serde(rename = "storageRelPath", skip_serializing_if = "Option::is_none")]
+    storage_rel_path: Option<String>,
+    #[serde(rename = "nextOffset", skip_serializing_if = "Option::is_none")]
+    next_offset: Option<u64>,
 }
 
 /// `POST /api/chat/save-attachment` — multipart fields:
 /// `conversationId`, `attachmentId`, `fileName` (optional if file has filename), `file`.
+/// Chunked mode adds `offset`, `totalSize`, `isLast`; non-final chunks return
+/// `{ "nextOffset": N }`, the final chunk returns `{ "storageRelPath": "..." }`.
 async fn save_chat_attachment(
     State(state): State<ServerState>,
     mut multipart: Multipart,
@@ -2272,6 +2299,9 @@ async fn save_chat_attachment(
     let mut attachment_id = String::new();
     let mut file_name = String::new();
     let mut file_bytes: Option<Vec<u8>> = None;
+    let mut chunk_offset: Option<u64> = None;
+    let mut chunk_total_size: Option<u64> = None;
+    let mut chunk_is_last: Option<bool> = None;
 
     while let Some(field) = multipart
         .next_field()
@@ -2303,6 +2333,38 @@ async fn save_chat_attachment(
                     .trim()
                     .to_string();
             }
+            Some("offset") => {
+                let text = field
+                    .text()
+                    .await
+                    .map_err(|e| ApiError(anyhow::anyhow!("offset: {e}")))?;
+                chunk_offset = Some(
+                    text.trim()
+                        .parse::<u64>()
+                        .map_err(|e| ApiError(anyhow::anyhow!("invalid offset: {e}")))?,
+                );
+            }
+            Some("totalSize") => {
+                let text = field
+                    .text()
+                    .await
+                    .map_err(|e| ApiError(anyhow::anyhow!("totalSize: {e}")))?;
+                chunk_total_size = Some(
+                    text.trim()
+                        .parse::<u64>()
+                        .map_err(|e| ApiError(anyhow::anyhow!("invalid totalSize: {e}")))?,
+                );
+            }
+            Some("isLast") => {
+                let text = field
+                    .text()
+                    .await
+                    .map_err(|e| ApiError(anyhow::anyhow!("isLast: {e}")))?;
+                chunk_is_last = Some(matches!(
+                    text.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                ));
+            }
             Some("file") => {
                 if file_name.is_empty() {
                     if let Some(name) = field.file_name().map(str::to_string) {
@@ -2333,34 +2395,149 @@ async fn save_chat_attachment(
         )));
     }
     let bytes = file_bytes.ok_or_else(|| ApiError(anyhow::anyhow!("file field required")))?;
-    pointer_core::media::ensure_composer_attachment_size(bytes.len() as u64, &file_name)
-        .map_err(ApiError::from)?;
     let uid = state
         .core
         .active_platform_auth()
         .platform_user_id()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ApiError(anyhow::anyhow!("platform_login_required")))?;
+
+    let chunk_mode =
+        chunk_offset.is_some() || chunk_total_size.is_some() || chunk_is_last.is_some();
+    if !chunk_mode {
+        pointer_core::media::ensure_composer_attachment_size(bytes.len() as u64, &file_name)
+            .map_err(ApiError::from)?;
+        state
+            .core
+            .session_index
+            .ensure_session_user_id(&conversation_id, &uid)
+            .map_err(ApiError::from)?;
+        log::info!(
+            "save-attachment multipart conv={} id={} name={} bytes={}",
+            conversation_id,
+            attachment_id,
+            file_name,
+            bytes.len()
+        );
+        let storage_rel_path = pointer_core::media::save_attachment_bytes(
+            &conversation_id,
+            &attachment_id,
+            &bytes,
+            &file_name,
+        )
+        .map_err(ApiError::from)?;
+        return Ok(Json(SaveChatAttachmentResponse {
+            storage_rel_path: Some(storage_rel_path),
+            next_offset: None,
+        }));
+    }
+
+    let (Some(offset), Some(total_size), Some(is_last)) =
+        (chunk_offset, chunk_total_size, chunk_is_last)
+    else {
+        return Err(ApiError(anyhow::anyhow!(
+            "offset, totalSize and isLast are required for chunked upload"
+        )));
+    };
+    if offset > 0 {
+        let root = attachment_upload::temp_root();
+        let check_conv = conversation_id.clone();
+        let check_att = attachment_id.clone();
+        let completed = tokio::task::spawn_blocking(move || {
+            attachment_upload::completed_upload(&root, &check_conv, &check_att)
+        })
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("join upload check: {e}")))?
+        .map_err(ApiError::from)?;
+        if let Some(storage_rel_path) = completed {
+            return Ok(Json(SaveChatAttachmentResponse {
+                storage_rel_path: Some(storage_rel_path),
+                next_offset: None,
+            }));
+        }
+    }
+    pointer_core::media::ensure_composer_attachment_size(total_size, &file_name)
+        .map_err(ApiError::from)?;
+    let end = offset
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(|| ApiError(anyhow::anyhow!("upload offset overflow")))?;
+    if end > total_size {
+        return Err(ApiError(anyhow::anyhow!(
+            "upload_offset_invalid: chunk end {end} exceeds total {total_size}"
+        )));
+    }
+    if is_last && end != total_size {
+        return Err(ApiError(anyhow::anyhow!(
+            "upload_size_mismatch: last chunk ends at {end}, want {total_size}"
+        )));
+    }
     state
         .core
         .session_index
         .ensure_session_user_id(&conversation_id, &uid)
         .map_err(ApiError::from)?;
+
+    let root = attachment_upload::temp_root();
+    let next_offset = {
+        let append_root = root.clone();
+        let append_conv = conversation_id.clone();
+        let append_att = attachment_id.clone();
+        tokio::task::spawn_blocking(move || {
+            attachment_upload::append_chunk(
+                &append_root,
+                &append_conv,
+                &append_att,
+                offset,
+                total_size,
+                &bytes,
+            )
+        })
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("join upload append: {e}")))?
+        .map_err(ApiError::from)?
+    };
+    let finalize = is_last || next_offset >= total_size;
+    if !finalize {
+        log::info!(
+            "save-attachment chunk conv={} id={} offset={} next={} total={}",
+            conversation_id,
+            attachment_id,
+            offset,
+            next_offset,
+            total_size
+        );
+        return Ok(Json(SaveChatAttachmentResponse {
+            storage_rel_path: None,
+            next_offset: Some(next_offset),
+        }));
+    }
+    let finalize_root = root.clone();
+    let finalize_conv = conversation_id.clone();
+    let finalize_att = attachment_id.clone();
+    let finalize_name = file_name.clone();
+    let storage_rel_path = tokio::task::spawn_blocking(move || {
+        attachment_upload::finalize_upload(
+            &finalize_root,
+            &finalize_conv,
+            &finalize_att,
+            &finalize_name,
+            total_size,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("join upload finalize: {e}")))?
+    .map_err(ApiError::from)?;
     log::info!(
-        "save-attachment multipart conv={} id={} name={} bytes={}",
+        "save-attachment chunked conv={} id={} name={} bytes={}",
         conversation_id,
         attachment_id,
         file_name,
-        bytes.len()
+        total_size
     );
-    let storage_rel_path = pointer_core::media::save_attachment_bytes(
-        &conversation_id,
-        &attachment_id,
-        &bytes,
-        &file_name,
-    )
-    .map_err(ApiError::from)?;
-    Ok(Json(SaveChatAttachmentResponse { storage_rel_path }))
+    Ok(Json(SaveChatAttachmentResponse {
+        storage_rel_path: Some(storage_rel_path),
+        next_offset: None,
+    }))
 }
 
 #[derive(serde::Serialize)]
@@ -4908,16 +5085,17 @@ async fn create_cron_job(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|s| pointer_channels::im_delivery::normalize_deliver_spec(s));
-    if let Err(e) = pointer_channels::im_delivery::validate_deliver_spec(
-        deliver.as_deref(),
-        &state.channel_gateway.config(),
-    ) {
-        return Err(ApiError(anyhow::anyhow!(e)));
-    }
     // Owner = the logged-in browser session user. The scheduler copies it onto
     // the job's cron session row so the run executes with the creator's
     // environment tier / settings / memory.
     let owner_user_id = platform_session_user_id(&state);
+    let owner = OwnerId::new(owner_user_id.clone());
+    let cfg = state.channel_gateway.config_for(&owner);
+    if let Err(e) =
+        pointer_channels::im_delivery::validate_deliver_spec(deliver.as_deref(), &owner, &cfg)
+    {
+        return Err(ApiError(anyhow::anyhow!(e)));
+    }
     let performance_mode = parse_cron_performance_mode(body.performance_mode.as_deref())?;
     let new = pointer_core::conversation_store::cron_jobs::NewCronJob {
         id: &body.id,
@@ -4998,7 +5176,8 @@ async fn list_cron_delivery_targets(
     State(state): State<ServerState>,
 ) -> Result<Json<Vec<pointer_channels::im_delivery::DeliveryTargetInfo>>, ApiError> {
     require_platform_access(&state)?;
-    let cfg = state.channel_gateway.config().clone();
+    let owner = OwnerId::new(platform_session_user_id(&state));
+    let cfg = state.channel_gateway.config_for(&owner);
     Ok(Json(
         pointer_channels::im_delivery::list_home_delivery_targets(&cfg),
     ))
@@ -5007,20 +5186,31 @@ async fn list_cron_delivery_targets(
 /// Management-API guard for id-addressed cron endpoints. A job the caller may
 /// not see is reported as not found (never "forbidden") so its existence does
 /// not leak across users.
-fn cron_job_visible(state: &ServerState, job_id: &str) -> Result<bool, ApiError> {
+fn visible_cron_job(
+    state: &ServerState,
+    job_id: &str,
+) -> Result<Option<pointer_core::conversation_store::cron_jobs::CronJobRecord>, ApiError> {
     let Some(rec) = state
         .core
         .session_index
         .cron_jobs_get(job_id)
         .map_err(ApiError::from)?
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(pointer_core::conversation_store::cron_jobs::is_visible_to(
+    if pointer_core::conversation_store::cron_jobs::is_visible_to(
         &rec,
         &platform_session_user_id(state),
         state.core.is_admin_session(),
-    ))
+    ) {
+        Ok(Some(rec))
+    } else {
+        Ok(None)
+    }
+}
+
+fn cron_job_visible(state: &ServerState, job_id: &str) -> Result<bool, ApiError> {
+    Ok(visible_cron_job(state, job_id)?.is_some())
 }
 
 /// `PATCH /api/cron-jobs/:id` — toggle enable/disable and/or update deliver.
@@ -5030,12 +5220,12 @@ async fn update_cron_job(
     Json(body): Json<UpdateCronJobBody>,
 ) -> Result<axum::response::Response, ApiError> {
     require_platform_access(&state)?;
-    if !cron_job_visible(&state, &job_id)? {
+    let Some(job_rec) = visible_cron_job(&state, &job_id)? else {
         return Ok(status_text(
             StatusCode::NOT_FOUND,
             format!("cron job not found: {job_id}"),
         ));
-    }
+    };
     if body.label.is_some()
         || body.prompt_text.is_some()
         || body.lead_agent_id.is_some()
@@ -5080,10 +5270,20 @@ async fn update_cron_job(
         } else {
             pointer_channels::im_delivery::normalize_deliver_spec(deliver)
         };
-        if let Err(e) = pointer_channels::im_delivery::validate_deliver_spec(
-            deliver.as_deref(),
-            &state.channel_gateway.config(),
-        ) {
+        // Validate against the job's owner, not the current viewer: an admin
+        // editing someone else's job must not validate against their own
+        // channel bindings.
+        let owner = job_rec
+            .owner_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(OwnerId::new)
+            .unwrap_or_else(|| OwnerId::new(platform_session_user_id(&state)));
+        let cfg = state.channel_gateway.config_for(&owner);
+        if let Err(e) =
+            pointer_channels::im_delivery::validate_deliver_spec(deliver.as_deref(), &owner, &cfg)
+        {
             return Err(ApiError(anyhow::anyhow!(e)));
         }
         let ok = state

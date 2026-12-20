@@ -9,7 +9,7 @@ Pointer connects to Feishu, DingTalk, WeCom and WeChat through the `pointer-chan
 ## Architecture
 
 - Inbound (default): Feishu WSS, DingTalk Stream, WeCom Bot WSS, WeChat iLink long polling
-- Inbound (fallback): Feishu / DingTalk / WeCom HTTP → `POST /webhooks/{channel}/{account_id}`
+- Inbound (fallback): Feishu / DingTalk / WeCom HTTP → `POST /webhooks/{channel}/{webhookToken}` (`webhookToken` is generated per owner account in settings)
 - Outbound: each platform's Open API / sessionWebhook active push (text + image/file)
 - Orchestration: inbound message → `run_chat` → parse the `MEDIA:` markers in the reply → push text and media back separately
 
@@ -42,7 +42,7 @@ Only when a channel uses **Webhook mode**:
 
 ### Feishu Webhook fallback
 
-Callback URL: `{publicBaseUrl}/webhooks/feishu/default`; `encryptKey` must be filled in.
+Callback URL: `{publicBaseUrl}/webhooks/feishu/{webhookToken}` (use the full URL generated in settings); `encryptKey` must be filled in.
 
 ## DingTalk (Stream long connection · recommended)
 
@@ -61,7 +61,7 @@ Callback URL: `{publicBaseUrl}/webhooks/feishu/default`; `encryptKey` must be fi
 
 ### DingTalk HTTP fallback
 
-Callback URL: `{publicBaseUrl}/webhooks/dingtalk/default`
+Callback URL: `{publicBaseUrl}/webhooks/dingtalk/{webhookToken}` (use the full URL generated in settings)
 
 ## WeCom
 
@@ -86,18 +86,18 @@ As with Feishu/DingTalk: the backend calls WeCom `/ai/qc/gen` to obtain the auth
 ### HTTP callback (custom app Agent)
 
 1. Custom app → Receive messages → set the callback URL
-2. URL: `{publicBaseUrl}/webhooks/wecom/default`
+2. URL: `{publicBaseUrl}/webhooks/wecom/{webhookToken}` (use the full URL generated in settings)
 3. Configure `corpId`, `agentId`, `secret`, `token`, `encodingAesKey`
 
 ### Group @ and dynamic agents (WeCom)
 
 **Group @**: in Bot WSS mode the WeCom platform pushes a message only when the user @-mentions the bot; Pointer strips the `@bot name` prefix from the message. In Agent HTTP callback mode this is decided by whether the text starts with `@`; when `requireMention: true` is set, group messages without an @-mention are dropped.
 
-**Dynamic agents** (`dynamicAgents`, enabled by default):
+**Dynamic agents** (`dynamicAgents`, disabled by default; when enabled, routing follows these rules):
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `enabled` | `true` | Enable dynamic conversation routing |
+| `enabled` | `false` | Enable dynamic conversation routing |
 | `dmCreateAgent` | `true` | Isolate direct-message conversations per user |
 | `groupEnabled` | `true` | Share one conversation per group chat (not per sender) |
 | `adminUsers` | `[]` | userids in the list use the main conversation `_main` and are not isolated |
@@ -122,7 +122,7 @@ When a group chat shares one conversation, inbound messages automatically get a 
 
 1. Click "Scan QR to log in" in settings
 2. Scan with the **WeChat app** (the QR code content is the liteapp link returned by `qrcode_img_content`, not the polling token)
-3. After confirmation on the phone, the credentials are stored encrypted locally under `channel_credentials/`
+3. After confirmation on the phone, the credentials are stored encrypted locally under `channel_credentials/<owner>/`
 4. Tick "Enable" and save; the desktop then automatically starts the iLink `getupdates` long-polling monitor
 5. The first direct message requires pairing by default (`dmPolicy: pairing`), or approve the pairing code in settings
 
@@ -233,9 +233,14 @@ curl -X POST http://127.0.0.1:8787/api/channels/feishu/default/send \
 
 DingTalk requires `sessionWebhook`; WeChat requires `contextToken`; a WeCom Bot passive reply may carry `wecomReqId`.
 
-## Pairing
+## Pairing and activation
 
-The DM policy defaults to `pairing`. Unknown users receive a pairing code, which an administrator approves by entering it in settings.
+Activation state is isolated per owner + channel account and stored as `activation { activated, activatedSenderId, activatedAt }`.
+
+- `dmPolicy=pairing` (default): while a channel is inactive, the first direct message triggers a pairing code and pushes `ChannelPairingPending` only to that channel's owner; once the owner approves in settings, the whole channel becomes active and all colleagues can use direct messages/groups without pairing. Group messages never trigger pairing before activation and are dropped.
+- `dmPolicy=open` allows all; `allowlist` only allows `allowFrom` (activation does not bypass it); `disabled` rejects all.
+- Only the channel owner can approve; administrators do not view or approve other users' channels.
+- Legacy channels with approved records are treated as active after migration; those without records re-activate on the first direct message.
 
 The desktop/web client does **not** poll the pending API continuously while idle: it polls for a short time (about 4s) only when a pairing code is issued (stream event `channel_pairing_pending`) or when unexpired pending entries are found at startup; polling stops when pending is empty or the backend TTL (5 minutes) is exceeded.
 
@@ -278,7 +283,7 @@ A manual reset does **not** backfill history messages from the channel API.
 
 ### Idle auto-reset
 
-All IM channels share one global setting (`channels_config.json` → `meta`):
+All IM channels of the same owner share one setting (`channels/<owner>/channels_config.json` → `meta`):
 
 ```json
 "meta": {
@@ -291,8 +296,10 @@ By default, after **60 minutes** (1 hour) without a new message, the next inboun
 
 ## Configuration storage
 
-- Channel config: `{data_dir}/PointerApp/channels_config.json`
-- Credentials: `{data_dir}/PointerApp/channel_credentials/` (encrypted)
+- Channel config: `{data_dir}/PointerApp/channels/<owner>/channels_config.json` (isolated per Pointer user)
+- Global channel settings: `{data_dir}/PointerApp/channel_global.json` (`publicBaseUrl`, `allowOrdinaryUsers`; administrator-writable only)
+- Credentials: `{data_dir}/PointerApp/channel_credentials/<owner>/` (encrypted)
+- Pairing and activation state: `{data_dir}/PointerApp/channel_pairing/<owner>/`
 - Conversation history and IM metadata: `{data_dir}/PointerApp/conversations.db` (shared with desktop conversations)
 - IM thread state (`sessionEpoch`, `activeConversationId`, the `updatedAt` used for idle) is stored in the `conversations` table fields of the base conversation row
 - The legacy `channel_histories/` is renamed to `channel_histories.deprecated/` on first startup (only the `activeConversationId` metadata inside it is imported)
@@ -307,7 +314,7 @@ A delivery target is described by one string, stored in `trigger_meta.extra.deli
 
 | Form | Meaning |
 |------|------|
-| `feishu` | The Feishu account's home channel (requires `homeRecipientId` in `channels_config.json`) |
+| `feishu` | The Feishu account's home channel (requires `homeRecipientId` in the current owner's channel config) |
 | `feishu:ou_xxx` | Feishu DM (by open_id) |
 | `feishu:group:oc_xxx` | Feishu group (by chat_id; the `oc_` prefix is recognized automatically) |
 | `dingtalk:userId` | DingTalk DM (via `oToMessages/batchSend`) |
@@ -353,7 +360,7 @@ The `im_send` tool lets the agent push any message to a specified IM target duri
 - **Scheduled tasks**: the main `deliver` path writes only the channel name (`feishu` / `dingtalk` / … / `all`); the settings page offers "Push to IM" + a channel multi-select.
 - If the channel is specified but nothing is bound, creating/updating the job fails and prompts you to send a direct message first.
 
-You can still hand-edit `channels_config.json`; an explicit `feishu:ou_xxx` is still parsed for compatibility, but it is not the main path for beginners.
+You can still hand-edit the current owner's `channels_config.json`; an explicit `feishu:ou_xxx` is still parsed for compatibility, but it is not the main path for beginners.
 
 ### Channel active-push compatibility
 

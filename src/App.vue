@@ -15,6 +15,7 @@ import { useChatStore } from './stores/chat'
 import { usePlatformAuthStore } from './stores/platformAuth'
 import { useSettingsStore } from './stores/settings'
 import { useSkillsStore } from './stores/skills'
+import { useChannelAccessStore } from './stores/channelAccess'
 import { isTauriRuntime } from './lib/runtime'
 import { initPlatformWebBase } from './lib/platformUrls'
 import { migrateLegacyTurnElapsedOnce } from './lib/turnElapsedMigration'
@@ -78,6 +79,7 @@ const { terminalInputRequest } = storeToRefs(chat)
 const platformAuth = usePlatformAuthStore()
 const settings = useSettingsStore()
 const skills = useSkillsStore()
+const channelAccess = useChannelAccessStore()
 
 const showSettings = ref(false)
 const canOpenSettings = useCanOpenSettings()
@@ -139,6 +141,7 @@ onMounted(() => {
           return
         }
       }
+      await channelAccess.load()
       await skills.load()
       await checkExternalSkillsOnBoot()
       await chat.init()
@@ -164,7 +167,11 @@ onMounted(() => {
           leaveLoginPage()
           return
         }
+        if (loggedIn && !wasLoggedIn) {
+          void channelAccess.load(true)
+        }
         if (wasLoggedIn && !loggedIn) {
+          channelAccess.reset()
           chat.resetForPlatformLogout()
           goToLogin()
         }
@@ -179,8 +186,10 @@ function openSettings(section = 'preferences') {
     return
   }
   const admin = platformAuth.isPlatformAdmin || settings.isPlatformAdmin || settings.isLocalAdmin
-  settingsInitialSection.value =
-    isAdminOnlySettingsSection(section) && !admin ? 'preferences' : section
+  const sectionAllowed =
+    (isAdminOnlySettingsSection(section) && !admin) ||
+    (section === 'channels' && !channelAccess.canManageChannels)
+  settingsInitialSection.value = sectionAllowed ? 'preferences' : section
   showSettings.value = true
 }
 

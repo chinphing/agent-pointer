@@ -1,12 +1,13 @@
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::crypto::{wecom_decrypt, wecom_msg_signature};
+use crate::crypto::{constant_time_eq, wecom_decrypt, wecom_msg_signature};
 use crate::session::build_conversation_key;
 use crate::traits::{
     ChannelWebhookAdapter, InboundMediaRef, InboundMessage, InboundReplyContext, WebhookContext,
     WebhookResponse,
 };
+use crate::webhook::guards::{is_timestamp_fresh_secs, MAX_TIMESTAMP_SKEW_SECS};
 
 use super::media::WECOM_AGENT_MEDIA_PREFIX;
 use super::mention::apply_wecom_mention;
@@ -23,15 +24,16 @@ impl ChannelWebhookAdapter for WeComWebhook {
         if ctx.method == "GET" {
             return Ok(self.handle_url_verify(ctx));
         }
-        Ok(WebhookResponse {
-            status: 200,
-            content_type: "text/plain".into(),
-            body: b"success".to_vec(),
-        })
+        Ok(self.handle_message_callback(ctx))
     }
 
-    fn parse_inbound(&self, event: &Value, account_id: &str) -> Option<InboundMessage> {
-        let cfg = crate::config::load_channels_config().ok()?;
+    fn parse_inbound(
+        &self,
+        owner: &crate::config::OwnerId,
+        event: &Value,
+        account_id: &str,
+    ) -> Option<InboundMessage> {
+        let cfg = crate::config::load_channels_config(owner).ok()?;
         let account = cfg.account("wecom", account_id)?;
         let xml_text = if event.get("Encrypt").is_some() {
             let enc = event.get("Encrypt")?.as_str()?;
@@ -50,27 +52,95 @@ impl WeComWebhook {
         let timestamp = parse_query(query, "timestamp");
         let nonce = parse_query(query, "nonce");
         let echostr = parse_query(query, "echostr");
-        let token = ctx.account.token.as_str();
-        let sign = wecom_msg_signature(token, &timestamp, &nonce, &echostr);
-        if sign != msg_signature {
-            return WebhookResponse {
-                status: 401,
-                content_type: "text/plain".into(),
-                body: b"invalid signature".to_vec(),
-            };
+        let token = ctx.account.token.trim();
+        if token.is_empty()
+            || msg_signature.is_empty()
+            || !is_timestamp_fresh_secs(&timestamp, MAX_TIMESTAMP_SKEW_SECS)
+        {
+            return text_response(401, "invalid signature");
         }
-        let plain = wecom_decrypt(
+        let sign = wecom_msg_signature(token, &timestamp, &nonce, &echostr);
+        if !constant_time_eq(&sign, &msg_signature) {
+            log::warn!("wecom url verify invalid signature account={}", ctx.account_id);
+            return text_response(401, "invalid signature");
+        }
+        let plain = match wecom_decrypt(
             &ctx.account.encoding_aes_key,
             &ctx.account.corp_id,
             &echostr,
-        )
-        .unwrap_or(echostr);
+        ) {
+            Ok(plain) => plain,
+            Err(e) => {
+                log::warn!(
+                    "wecom url verify decrypt failed account={}: {e:#}",
+                    ctx.account_id
+                );
+                return text_response(401, "invalid payload");
+            }
+        };
         WebhookResponse {
             status: 200,
             content_type: "text/plain".into(),
             body: plain.into_bytes(),
         }
     }
+
+    fn handle_message_callback(&self, ctx: WebhookContext<'_>) -> WebhookResponse {
+        let query = ctx.query;
+        let msg_signature = parse_query(query, "msg_signature");
+        let timestamp = parse_query(query, "timestamp");
+        let nonce = parse_query(query, "nonce");
+        let token = ctx.account.token.trim();
+        let encrypt = extract_encrypt_from_body(ctx.raw_body);
+        if token.is_empty()
+            || msg_signature.is_empty()
+            || timestamp.is_empty()
+            || nonce.is_empty()
+            || encrypt.is_empty()
+            || !is_timestamp_fresh_secs(&timestamp, MAX_TIMESTAMP_SKEW_SECS)
+        {
+            log::warn!(
+                "wecom webhook rejected missing/invalid signature metadata account={}",
+                ctx.account_id
+            );
+            return text_response(401, "invalid signature");
+        }
+        let expected = wecom_msg_signature(token, &timestamp, &nonce, &encrypt);
+        if !constant_time_eq(&expected, &msg_signature) {
+            log::warn!(
+                "wecom webhook invalid signature account={}",
+                ctx.account_id
+            );
+            return text_response(401, "invalid signature");
+        }
+        text_response(200, "success")
+    }
+}
+
+fn text_response(status: u16, body: &str) -> WebhookResponse {
+    WebhookResponse {
+        status,
+        content_type: "text/plain".into(),
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+fn extract_encrypt_from_body(body: &[u8]) -> String {
+    let raw = std::str::from_utf8(body).unwrap_or("");
+    if let Some(start) = raw.find("<Encrypt>") {
+        let rest = &raw[start + "<Encrypt>".len()..];
+        if let Some(end) = rest.find("</Encrypt>") {
+            return strip_cdata(rest[..end].trim());
+        }
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(raw) {
+        for key in ["Encrypt", "encrypt"] {
+            if let Some(s) = value.get(key).and_then(|v| v.as_str()) {
+                return s.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 fn parse_query(query: &str, key: &str) -> String {
@@ -285,5 +355,63 @@ mod tests {
         let msg = parse_wecom_xml(xml, "default").expect("parse");
         assert!(msg.mentioned_bot);
         assert_eq!(msg.text, "这是今日的测试情况");
+    }
+
+    fn wecom_test_account() -> crate::config::ChannelAccountConfig {
+        let mut account = crate::config::ChannelAccountConfig::default();
+        account.token = "tok".into();
+        account
+    }
+
+    #[test]
+    fn wecom_message_callback_verifies_signature() {
+        let account = wecom_test_account();
+        let headers = axum::http::HeaderMap::new();
+        let body = br#"<xml><Encrypt><![CDATA[enc-body]]></Encrypt></xml>"#;
+        let timestamp = chrono::Utc::now().timestamp().to_string();
+        let sign = wecom_msg_signature("tok", &timestamp, "nonce1", "enc-body");
+        let query = format!("msg_signature={sign}&timestamp={timestamp}&nonce=nonce1");
+        let ctx = WebhookContext {
+            channel: "wecom",
+            account_id: "default",
+            account: &account,
+            headers: &headers,
+            raw_body: body,
+            method: "POST",
+            query: &query,
+        };
+        assert_eq!(WeComWebhook.handle_message_callback(ctx).status, 200);
+
+        let bad_query = format!("msg_signature=bad&timestamp={timestamp}&nonce=nonce1");
+        let bad_ctx = WebhookContext {
+            channel: "wecom",
+            account_id: "default",
+            account: &account,
+            headers: &headers,
+            raw_body: body,
+            method: "POST",
+            query: &bad_query,
+        };
+        assert_eq!(WeComWebhook.handle_message_callback(bad_ctx).status, 401);
+    }
+
+    #[test]
+    fn wecom_message_callback_rejects_stale_timestamp() {
+        let account = wecom_test_account();
+        let headers = axum::http::HeaderMap::new();
+        let body = br#"<xml><Encrypt><![CDATA[enc-body]]></Encrypt></xml>"#;
+        let stale = (chrono::Utc::now().timestamp() - MAX_TIMESTAMP_SKEW_SECS - 5).to_string();
+        let sign = wecom_msg_signature("tok", &stale, "nonce1", "enc-body");
+        let query = format!("msg_signature={sign}&timestamp={stale}&nonce=nonce1");
+        let ctx = WebhookContext {
+            channel: "wecom",
+            account_id: "default",
+            account: &account,
+            headers: &headers,
+            raw_body: body,
+            method: "POST",
+            query: &query,
+        };
+        assert_eq!(WeComWebhook.handle_message_callback(ctx).status, 401);
     }
 }

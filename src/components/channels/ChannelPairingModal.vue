@@ -48,7 +48,10 @@ async function approve() {
   busy.value = true
   error.value = ''
   try {
-    const channel = await approveChannelPairingAny('default', code)
+    const channel = await approveChannelPairingAny(
+      props.pending?.accountId ?? 'default',
+      code
+    )
     chat.showUiToast(
       t('settings.channels.pairingOkAskResend', { label: channelLabel(channel) }),
       'success'

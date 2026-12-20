@@ -1,8 +1,98 @@
 use anyhow::Result;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use rand::distributions::Alphanumeric;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Pointer user who owns a channel account / its credentials and delivery binding.
+///
+/// Empty owner ids are rejected by the storage layer; legacy unscoped data is
+/// migrated explicitly to an owner instead of being served implicitly.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(transparent)]
+pub struct OwnerId(pub String);
+
+impl OwnerId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.trim()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_str().is_empty()
+    }
+
+    /// Owner used by the single-user desktop/local-admin surface.
+    pub fn local_admin() -> Self {
+        Self("local-admin".into())
+    }
+
+    /// Filesystem-safe, collision-free encoding for owner-scoped paths.
+    pub fn path_segment(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.as_str().as_bytes())
+    }
+
+    /// Reverse of [`Self::path_segment`] for owner segments embedded in
+    /// scoped IM conversation ids.
+    pub fn from_path_segment(segment: &str) -> Option<Self> {
+        let bytes = URL_SAFE_NO_PAD.decode(segment).ok()?;
+        let raw = String::from_utf8(bytes).ok()?;
+        let raw = raw.trim();
+        if raw.is_empty() {
+            None
+        } else {
+            Some(Self(raw.to_string()))
+        }
+    }
+}
+
+/// Canonical identity for one owner's channel account. Entry points resolve
+/// this once; below the entry point we pass owner + channel + account together
+/// instead of a bare `(channel, account_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedAccountKey {
+    pub owner: OwnerId,
+    pub channel: String,
+    pub account_id: String,
+}
+
+impl ScopedAccountKey {
+    pub fn new(owner: OwnerId, channel: impl Into<String>, account_id: impl Into<String>) -> Self {
+        Self {
+            owner,
+            channel: channel.into(),
+            account_id: account_id.into(),
+        }
+    }
+
+    pub fn namespace(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.owner.path_segment(),
+            self.channel,
+            self.account_id
+        )
+    }
+}
+
+/// Deployment-wide channel settings. These are shared by all owners and are
+/// writable only by an administrator.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelGlobalSettings {
+    #[serde(default)]
+    pub public_base_url: String,
+    #[serde(default)]
+    pub allow_ordinary_users: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,6 +234,10 @@ pub struct ChannelAccountConfig {
     /// Empty when unknown; used only for UI labels.
     #[serde(default, rename = "homeDisplayName")]
     pub home_display_name: String,
+    /// Opaque per-account webhook route token. New webhook URLs use
+    /// `/webhooks/<channel>/<webhookToken>` and never expose owner/account ids.
+    #[serde(default, rename = "webhookToken")]
+    pub webhook_token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -224,17 +318,102 @@ impl ChannelsConfig {
         }
     }
 
-    pub fn webhook_url(&self, channel: &str, account_id: &str) -> String {
-        let base = self.meta.public_base_url.trim_end_matches('/');
-        if base.is_empty() {
-            return format!("/webhooks/{channel}/{account_id}");
+    /// Find the account that owns a webhook route token.
+    pub fn find_by_webhook_token<'a>(
+        &'a self,
+        channel: &str,
+        token: &str,
+    ) -> Option<(&'a String, &'a ChannelAccountConfig)> {
+        let token = token.trim();
+        if token.is_empty() {
+            return None;
         }
-        format!("{base}/webhooks/{channel}/{account_id}")
+        let mut iter: Box<dyn Iterator<Item = (&String, &ChannelAccountConfig)>> = match channel {
+            "feishu" => Box::new(self.feishu.iter()),
+            "dingtalk" => Box::new(self.dingtalk.iter()),
+            "wecom" => Box::new(self.wecom.iter()),
+            "weixin" => Box::new(self.weixin.iter()),
+            _ => return None,
+        };
+        iter.find(|(_, a)| !a.webhook_token.is_empty() && a.webhook_token == token)
+    }
+
+    /// New webhook URL: `/webhooks/<channel>/<webhookToken>`.
+    /// The token is opaque; owner/account ids never appear in the public path.
+    pub fn webhook_url(&self, channel: &str, account_id: &str) -> String {
+        let token = self
+            .account(channel, account_id)
+            .map(|a| a.webhook_token.trim())
+            .unwrap_or("");
+        if token.is_empty() {
+            return String::new();
+        }
+        let base = resolve_im_public_base_url()
+            .or_else(|| {
+                let meta = self.meta.public_base_url.trim().trim_end_matches('/');
+                if meta.is_empty() {
+                    None
+                } else {
+                    Some(meta.to_string())
+                }
+            })
+            .unwrap_or_default();
+        if base.is_empty() {
+            return format!("/webhooks/{channel}/{token}");
+        }
+        format!("{base}/webhooks/{channel}/{token}")
     }
 }
 
-fn config_path() -> Result<PathBuf> {
+fn owner_config_dir(owner: &OwnerId) -> Result<PathBuf> {
+    let dir = pointer_core::storage::app_data_dir()?
+        .join("channels")
+        .join(owner.path_segment());
+    if !dir.exists() {
+        fs::create_dir_all(&dir)?;
+    }
+    Ok(dir)
+}
+
+fn config_path(owner: &OwnerId) -> Result<PathBuf> {
+    Ok(owner_config_dir(owner)?.join("channels_config.json"))
+}
+
+/// Legacy pre-isolation global config path. Only read by the explicit
+/// migration helper; normal reads/writes always go through an [`OwnerId`].
+pub fn legacy_config_path() -> Result<PathBuf> {
     Ok(pointer_core::storage::app_data_dir()?.join("channels_config.json"))
+}
+
+fn global_settings_path() -> Result<PathBuf> {
+    Ok(pointer_core::storage::app_data_dir()?.join("channel_global.json"))
+}
+
+fn load_global_settings_from(path: &Path) -> Result<ChannelGlobalSettings> {
+    if !path.exists() {
+        return Ok(ChannelGlobalSettings::default());
+    }
+    let raw = fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&raw).unwrap_or_default())
+}
+
+fn save_global_settings_to(path: &Path, settings: &ChannelGlobalSettings) -> Result<()> {
+    let mut settings = settings.clone();
+    if is_placeholder_url(&settings.public_base_url) {
+        settings.public_base_url.clear();
+    }
+    fs::write(path, serde_json::to_string_pretty(&settings)?)?;
+    Ok(())
+}
+
+pub fn load_global_settings() -> Result<ChannelGlobalSettings> {
+    let path = global_settings_path()?;
+    load_global_settings_from(&path)
+}
+
+pub fn save_global_settings(settings: &ChannelGlobalSettings) -> Result<()> {
+    let path = global_settings_path()?;
+    save_global_settings_to(&path, settings)
 }
 
 fn prefer_connection_mode(channel: &str, account: &mut ChannelAccountConfig) -> bool {
@@ -316,6 +495,22 @@ fn sanitize_account(account: &mut ChannelAccountConfig) -> bool {
     changed
 }
 
+pub(crate) fn generate_webhook_token() -> String {
+    rand::thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(32)
+        .map(char::from)
+        .collect()
+}
+
+fn ensure_webhook_token(account: &mut ChannelAccountConfig) -> bool {
+    if !account.webhook_token.trim().is_empty() {
+        return false;
+    }
+    account.webhook_token = generate_webhook_token();
+    true
+}
+
 fn sanitize_config(cfg: &mut ChannelsConfig) -> bool {
     let mut changed = false;
     for account in cfg.feishu.values_mut() {
@@ -361,19 +556,59 @@ fn normalize_config(cfg: &mut ChannelsConfig) -> bool {
     let mut migrated = false;
     for account in cfg.feishu.values_mut() {
         migrated |= prefer_connection_mode("feishu", account);
+        migrated |= ensure_webhook_token(account);
     }
     for account in cfg.dingtalk.values_mut() {
         migrated |= prefer_connection_mode("dingtalk", account);
+        migrated |= ensure_webhook_token(account);
     }
     for account in cfg.wecom.values_mut() {
         migrated |= prefer_connection_mode("wecom", account);
+        migrated |= ensure_webhook_token(account);
+    }
+    for account in cfg.weixin.values_mut() {
+        migrated |= ensure_webhook_token(account);
     }
     migrated |= migrate_session_reset(cfg);
     migrated
 }
 
-pub fn load_channels_config() -> Result<ChannelsConfig> {
-    let path = config_path()?;
+/// Load every owner-scoped config directory under `app_data_dir/channels`.
+/// Used by the gateway at startup and when monitors are restarted.
+pub fn load_all_owner_configs() -> Result<Vec<(OwnerId, ChannelsConfig)>> {
+    let root = pointer_core::storage::app_data_dir()?.join("channels");
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        let Ok(bytes) = URL_SAFE_NO_PAD.decode(name.as_bytes()) else {
+            log::warn!("channels config: skip undecodable owner dir={name}");
+            continue;
+        };
+        let Ok(owner_str) = String::from_utf8(bytes) else {
+            log::warn!("channels config: skip non-utf8 owner dir={name}");
+            continue;
+        };
+        let owner = OwnerId::new(owner_str);
+        let cfg = load_channels_config(&owner)?;
+        out.push((owner, cfg));
+    }
+    Ok(out)
+}
+
+pub fn load_channels_config(owner: &OwnerId) -> Result<ChannelsConfig> {
+    if owner.is_empty() {
+        anyhow::bail!("channels config owner is empty");
+    }
+    let path = config_path(owner)?;
     if !path.exists() {
         return Ok(ChannelsConfig::default());
     }
@@ -382,36 +617,94 @@ pub fn load_channels_config() -> Result<ChannelsConfig> {
     let mut changed = sanitize_config(&mut cfg);
     changed |= normalize_config(&mut cfg);
     if changed {
-        if let Err(e) = save_channels_config(&cfg) {
-            log::warn!("failed to persist channels config cleanup: {e:#}");
+        if let Err(e) = save_channels_config(owner, &cfg) {
+            log::warn!("failed to persist channels config cleanup owner={}: {e:#}", owner.as_str());
         }
     }
     Ok(cfg)
 }
 
-/// Prefer `POINTER_SERVER_PUBLIC_URL`, then channels `publicBaseUrl`.
+/// One-time migration of the pre-isolation global config into an owner.
+/// Returns true when a legacy file was moved.
+pub fn migrate_legacy_config_to(owner: &OwnerId) -> Result<bool> {
+    let root = pointer_core::storage::app_data_dir()?;
+    migrate_legacy_config_at(owner, &root)
+}
+
+fn migrate_legacy_config_at(owner: &OwnerId, root: &Path) -> Result<bool> {
+    if owner.is_empty() {
+        anyhow::bail!("migrate legacy channels config owner is empty");
+    }
+    let owner_dir = root.join("channels").join(owner.path_segment());
+    let target = owner_dir.join("channels_config.json");
+    if target.exists() {
+        return Ok(false);
+    }
+    let legacy = root.join("channels_config.json");
+    if !legacy.exists() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(&legacy)?;
+    let mut cfg: ChannelsConfig = serde_json::from_str(&raw).unwrap_or_default();
+    sanitize_config(&mut cfg);
+    normalize_config(&mut cfg);
+    let legacy_public_base_url = cfg.meta.public_base_url.trim().to_string();
+    fs::create_dir_all(&owner_dir)?;
+    fs::write(&target, serde_json::to_string_pretty(&cfg)?)?;
+    if !legacy_public_base_url.is_empty() && !is_placeholder_url(&legacy_public_base_url) {
+        let global_path = root.join("channel_global.json");
+        if let Ok(mut global) = load_global_settings_from(&global_path) {
+            if global.public_base_url.trim().is_empty() {
+                global.public_base_url = legacy_public_base_url;
+                if let Err(e) = save_global_settings_to(&global_path, &global) {
+                    log::warn!(
+                        "failed to migrate legacy publicBaseUrl to global channel settings: {e:#}"
+                    );
+                }
+            }
+        }
+    }
+    let migrated = legacy.with_extension("json.migrated");
+    let _ = fs::rename(&legacy, &migrated);
+    log::info!(
+        "channels config migrated legacy file to owner={} archived={}",
+        owner.as_str(),
+        migrated.display()
+    );
+    Ok(true)
+}
+
+/// Prefer `POINTER_SERVER_PUBLIC_URL`, then global channel settings, then legacy meta.
 pub fn resolve_im_public_base_url() -> Option<String> {
     if let Some(u) = pointer_core::media::public_download_base_url() {
         return Some(u);
     }
-    match load_channels_config() {
-        Ok(cfg) => {
-            let base = cfg.meta.public_base_url.trim().trim_end_matches('/');
-            if base.is_empty() || is_placeholder_url(base) {
-                None
-            } else {
-                Some(base.to_string())
-            }
-        }
-        Err(e) => {
-            log::warn!("resolve_im_public_base_url: load channels config failed: {e:#}");
-            None
+    if let Ok(global) = load_global_settings() {
+        let base = global.public_base_url.trim().trim_end_matches('/');
+        if !base.is_empty() && !is_placeholder_url(base) {
+            return Some(base.to_string());
         }
     }
+    if let Ok(path) = legacy_config_path() {
+        if path.exists() {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(cfg) = serde_json::from_str::<ChannelsConfig>(&raw) {
+                    let base = cfg.meta.public_base_url.trim().trim_end_matches('/');
+                    if !base.is_empty() && !is_placeholder_url(base) {
+                        return Some(base.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
-pub fn save_channels_config(cfg: &ChannelsConfig) -> Result<()> {
-    let path = config_path()?;
+pub fn save_channels_config(owner: &OwnerId, cfg: &ChannelsConfig) -> Result<()> {
+    if owner.is_empty() {
+        anyhow::bail!("channels config owner is empty");
+    }
+    let path = config_path(owner)?;
     let mut cfg = cfg.clone();
     sanitize_config(&mut cfg);
     normalize_config(&mut cfg);
@@ -459,9 +752,64 @@ mod tests {
         assert!(cfg.group_enabled);
         assert!(cfg.admin_users.is_empty());
     }
+
+    #[test]
+    fn migrate_legacy_config_copies_public_base_url_to_global_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut legacy = ChannelsConfig::default();
+        legacy.meta.public_base_url = "https://im.acme.internal".to_string();
+        fs::write(
+            dir.path().join("channels_config.json"),
+            serde_json::to_string_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let owner = OwnerId::local_admin();
+        assert!(migrate_legacy_config_at(&owner, dir.path()).unwrap());
+        assert!(!dir.path().join("channels_config.json").exists());
+        assert_eq!(
+            load_global_settings_from(&dir.path().join("channel_global.json"))
+                .unwrap()
+                .public_base_url,
+            "https://im.acme.internal"
+        );
+        let target = dir
+            .path()
+            .join("channels")
+            .join(owner.path_segment())
+            .join("channels_config.json");
+        let migrated: ChannelsConfig =
+            serde_json::from_str(&fs::read_to_string(target).unwrap()).unwrap();
+        assert_eq!(
+            migrated.meta.public_base_url,
+            "https://im.acme.internal"
+        );
+    }
+
+    #[test]
+    fn owner_path_segment_roundtrips_and_keeps_lossy_aliases_apart() {
+        let a = OwnerId::new("alice@x");
+        let b = OwnerId::new("alice_x");
+        assert_ne!(a.path_segment(), b.path_segment());
+        assert_eq!(
+            OwnerId::from_path_segment(&a.path_segment()),
+            Some(OwnerId::new("alice@x"))
+        );
+        assert_eq!(OwnerId::from_path_segment(""), None);
+        assert_eq!(OwnerId::from_path_segment("not-base64!!"), None);
+    }
+
+    #[test]
+    fn scoped_account_key_namespace_is_owner_specific() {
+        let a = ScopedAccountKey::new(OwnerId::new("u1"), "feishu", "default");
+        let b = ScopedAccountKey::new(OwnerId::new("u2"), "feishu", "default");
+        assert_ne!(a.namespace(), b.namespace());
+        assert!(a.namespace().contains(&OwnerId::new("u1").path_segment()));
+    }
 }
 
 pub fn account_runtime_connected(
+    owner: &OwnerId,
     channel: &str,
     account_id: &str,
     account: &ChannelAccountConfig,
@@ -474,5 +822,5 @@ pub fn account_runtime_connected(
     {
         return false;
     }
-    crate::connection_state::is_connected(channel, account_id)
+    crate::connection_state::is_connected(owner, channel, account_id)
 }

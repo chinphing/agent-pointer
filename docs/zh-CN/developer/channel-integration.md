@@ -9,7 +9,7 @@ Pointer 通过 `pointer-channels` crate 以 **长连接优先、纯 Rust** 方�
 ## 架构
 
 - 入站（默认）：飞书 WSS、钉钉 Stream、企微 Bot WSS、微信 iLink 长轮询
-- 入站（备选）：飞书 / 钉钉 / 企微 HTTP → `POST /webhooks/{channel}/{account_id}`
+- 入站（备选）：飞书 / 钉钉 / 企微 HTTP → `POST /webhooks/{channel}/{webhookToken}`（`webhookToken` 由设置页生成，按用户账号隔离）
 - 出站：各平台 Open API / sessionWebhook 主动推送（文本 + 图片/文件）
 - 编排：入站消息 → `run_chat` → 解析回复中的 `MEDIA:` 标记 → 文本与媒体分别回推
 
@@ -42,7 +42,7 @@ Pointer 通过 `pointer-channels` crate 以 **长连接优先、纯 Rust** 方�
 
 ### 飞书 Webhook 备选
 
-回调地址：`{publicBaseUrl}/webhooks/feishu/default`，需填写 `encryptKey`。
+回调地址：`{publicBaseUrl}/webhooks/feishu/{webhookToken}`（使用设置页生成的完整 URL），需填写 `encryptKey`。
 
 ## 钉钉（Stream 长连接 · 推荐）
 
@@ -61,7 +61,7 @@ Pointer 通过 `pointer-channels` crate 以 **长连接优先、纯 Rust** 方�
 
 ### 钉钉 HTTP 备选
 
-回调 URL：`{publicBaseUrl}/webhooks/dingtalk/default`
+回调 URL：`{publicBaseUrl}/webhooks/dingtalk/{webhookToken}`（使用设置页生成的完整 URL）
 
 ## 企微
 
@@ -86,18 +86,18 @@ Pointer 通过 `pointer-channels` crate 以 **长连接优先、纯 Rust** 方�
 ### HTTP 回调（自建应用 Agent）
 
 1. 自建应用 → 接收消息 → 设置回调 URL
-2. URL：`{publicBaseUrl}/webhooks/wecom/default`
+2. URL：`{publicBaseUrl}/webhooks/wecom/{webhookToken}`（使用设置页生成的完整 URL）
 3. 配置 `corpId`、`agentId`、`secret`、`token`、`encodingAesKey`
 
 ### 群 @ 与动态 Agent（企微）
 
 **群 @**：Bot WSS 模式下，企微平台仅在用户 @ 机器人时推送消息；Pointer 会剥离消息中的 `@机器人名` 前缀。Agent HTTP 回调模式下，通过文本是否以 `@` 开头判断；`requireMention: true` 时未 @ 的群消息会被丢弃。
 
-**动态 Agent**（`dynamicAgents`，默认启用）：
+**动态 Agent**（`dynamicAgents`，默认关闭；启用后按以下规则路由）：
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `enabled` | `true` | 启用动态会话路由 |
+| `enabled` | `false` | 启用动态会话路由 |
 | `dmCreateAgent` | `true` | 私信按用户隔离会话 |
 | `groupEnabled` | `true` | 群聊按群共享一个会话（非按发送者） |
 | `adminUsers` | `[]` | 列表内 userid 走主会话 `_main`，不隔离 |
@@ -122,7 +122,7 @@ Pointer 通过 `pointer-channels` crate 以 **长连接优先、纯 Rust** 方�
 
 1. 在设置中点击「扫码登录」
 2. 使用**微信 App** 扫描（二维码内容为 `qrcode_img_content` 返回的 liteapp 链接，非轮询令牌）
-3. 手机端确认后凭证加密存储于本地 `channel_credentials/`
+3. 手机端确认后凭证加密存储于本地 `channel_credentials/<owner>/`
 4. 勾选「启用」并保存，桌面端自动启动 iLink `getupdates` 长轮询 monitor
 5. 首次私聊默认需配对（`dmPolicy: pairing`），或在设置里批准配对码
 
@@ -233,9 +233,14 @@ curl -X POST http://127.0.0.1:8787/api/channels/feishu/default/send \
 
 钉钉需附带 `sessionWebhook`；微信需 `contextToken`；企微 Bot 被动回复可带 `wecomReqId`。
 
-## 配对
+## 配对与激活
 
-DM 策略默认为 `pairing`。未知用户会收到配对码，管理员在设置中输入配对码批准。
+激活状态按 owner + 通道账号隔离，字段为 `activation { activated, activatedSenderId, activatedAt }`。
+
+- `dmPolicy=pairing`（默认）：通道未激活时，首个私聊触发配对码，只向该通道 owner 推送 `ChannelPairingPending`；owner 在设置中批准后整通道激活，之后所有同事私聊/群聊免配对。群消息激活前不触发配对，直接丢弃。
+- `dmPolicy=open` 直接可用；`allowlist` 仅放行 `allowFrom`（激活不会绕过）；`disabled` 全拒。
+- 审批只属于通道 owner；管理员不查看/审批其他用户通道。
+- 已有批准记录的旧通道迁移后视为已激活；无记录则首次私聊重新激活。
 
 桌面/网页端**不会**空闲常轮询 pending 接口：仅在签发配对码（流事件 `channel_pairing_pending`）或启动时发现仍有未过期 pending 时，才短时轮询（约 4s）；pending 清空或超过后端 TTL（5 分钟）后停止。
 
@@ -278,7 +283,7 @@ App / Web 交互卡在给定选项外提供「其他」自由输入；后端与 
 
 ### 空闲自动重置
 
-所有 IM 通道共用一项全局配置（`channels_config.json` → `meta`）：
+同一 owner 的所有 IM 通道共用一项配置（`channels/<owner>/channels_config.json` → `meta`）：
 
 ```json
 "meta": {
@@ -291,8 +296,10 @@ App / Web 交互卡在给定选项外提供「其他」自由输入；后端与 
 
 ## 配置存储
 
-- 通道配置：`{data_dir}/PointerApp/channels_config.json`
-- 凭证：`{data_dir}/PointerApp/channel_credentials/`（加密）
+- 通道配置：`{data_dir}/PointerApp/channels/<owner>/channels_config.json`（按 Pointer 用户隔离）
+- 全局通道设置：`{data_dir}/PointerApp/channel_global.json`（`publicBaseUrl`、`allowOrdinaryUsers`，仅管理员可写）
+- 凭证：`{data_dir}/PointerApp/channel_credentials/<owner>/`（加密）
+- 配对与激活状态：`{data_dir}/PointerApp/channel_pairing/<owner>/`
 - 会话历史与 IM 元数据：`{data_dir}/PointerApp/conversations.db`（与桌面会话共用）
 - IM 线程状态（`sessionEpoch`、`activeConversationId`、idle 用的 `updatedAt`）保存在 base 会话行的 `conversations` 表字段中
 - 旧版 `channel_histories/` 首次启动时会改名为 `channel_histories.deprecated/`（仅尝试导入其中的 `activeConversationId` 元数据）
@@ -307,7 +314,7 @@ App / Web 交互卡在给定选项外提供「其他」自由输入；后端与 
 
 | 写法 | 含义 |
 |------|------|
-| `feishu` | 飞书账号的 home channel（需在 `channels_config.json` 配 `homeRecipientId`） |
+| `feishu` | 飞书账号的 home channel（需在当前 owner 的通道配置里配 `homeRecipientId`） |
 | `feishu:ou_xxx` | 飞书 DM（按 open_id） |
 | `feishu:group:oc_xxx` | 飞书群（按 chat_id，`oc_` 前缀自动识别） |
 | `dingtalk:userId` | 钉钉 DM（走 `oToMessages/batchSend`） |
@@ -353,7 +360,7 @@ App / Web 交互卡在给定选项外提供「其他」自由输入；后端与 
 - **定时任务**：`deliver` 主路径只写通道名（`feishu` / `dingtalk` / … / `all`）；设置页为「推送到 IM」+ 通道多选。
 - 未绑定却指定该通道时，创建/更新任务会失败并提示先私聊。
 
-仍可手编 `channels_config.json`；显式 `feishu:ou_xxx` 仍兼容解析，但不作为小白主路径。
+仍可手编当前 owner 的 `channels_config.json`；显式 `feishu:ou_xxx` 仍兼容解析，但不作为小白主路径。
 
 ### 通道主动推送兼容性
 

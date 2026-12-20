@@ -216,7 +216,11 @@ impl Scheduler {
         // `trigger_meta.extra.deliver`, which is persisted to `runs.trigger_meta_json`
         // and read back by `ImDeliverHook` on run finish (survives restarts).
         let deliver_marker = crate::dispatcher::resolve_deliver_marker(job.deliver.as_deref());
-        let trigger_meta = build_trigger_meta(&job.id, job.deliver.as_deref());
+        let trigger_meta = build_trigger_meta(
+            &job.id,
+            job.deliver.as_deref(),
+            job.owner_user_id.as_deref(),
+        );
         let req = TriggerRequest {
             run_id: None,
             idempotency_key: Some(idempotency_key),
@@ -346,12 +350,26 @@ fn job_performance_mode(job: &CronJobRecord) -> Option<String> {
 /// Build the `TriggerMeta` for a cron tick. `job_id` is always set so the
 /// delivery hook can correlate the run back to its cron job; `extra.deliver`
 /// carries the authoritative delivery spec (persisted to `runs.trigger_meta_json`).
-fn build_trigger_meta(job_id: &str, deliver: Option<&str>) -> TriggerMeta {
+fn build_trigger_meta(
+    job_id: &str,
+    deliver: Option<&str>,
+    owner_user_id: Option<&str>,
+) -> TriggerMeta {
     let mut meta = TriggerMeta {
         job_id: Some(job_id.to_string()),
         ..TriggerMeta::empty()
     };
     let _ = crate::dispatcher::apply_deliver_string(&mut meta, deliver);
+    if let Some(owner) = owner_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut extra = meta.extra.take().unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = extra.as_object_mut() {
+            obj.insert(
+                "ownerId".to_string(),
+                serde_json::Value::String(owner.to_string()),
+            );
+        }
+        meta.extra = Some(extra);
+    }
     meta
 }
 

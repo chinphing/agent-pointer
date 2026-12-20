@@ -9,6 +9,10 @@ const {
   error,
   pairingSuccess,
   pairingCode,
+  updatingGlobalSettings,
+  isChannelAdmin,
+  allowOrdinaryUsers,
+  setAllowOrdinaryUsers,
   CHANNEL_TABS,
   activeTab,
   config,
@@ -57,6 +61,27 @@ defineExpose({ save })
     </div>
     <div v-if="pairingSuccess" class="rounded-lg border border-success/30 bg-success/5 px-3 py-2 text-sm text-success">
       {{ pairingSuccess }}
+    </div>
+
+    <div
+      v-if="isChannelAdmin"
+      class="rounded-xl border border-border bg-[hsl(var(--card-elevated))] px-4 py-3"
+    >
+      <div class="flex items-center justify-between gap-3">
+        <div class="min-w-0">
+          <h3 class="text-sm font-medium">{{ t('settings.channels.ordinaryUsersTitle') }}</h3>
+          <p class="mt-0.5 text-xs text-muted">{{ t('settings.channels.ordinaryUsersHint') }}</p>
+        </div>
+        <label class="flex items-center gap-2 text-xs shrink-0">
+          <input
+            type="checkbox"
+            :checked="allowOrdinaryUsers"
+            :disabled="updatingGlobalSettings"
+            @change="setAllowOrdinaryUsers(($event.target as HTMLInputElement).checked)"
+          />
+          <span>{{ t('settings.channels.ordinaryUsersToggle') }}</span>
+        </label>
+      </div>
     </div>
 
     <div class="channel-tabs" role="tablist">

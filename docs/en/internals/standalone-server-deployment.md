@@ -432,10 +432,10 @@ sign-in misbehaves; it exits 1 when a check FAILs.
 A standalone server supports Webhook and WSS long connections. The scan-to-register flow:
 
 1. Web UI → Settings → IM channels → pick a channel and scan
-2. On success the server **automatically** writes `channels_config.json` and restarts the WSS monitor
+2. On success the server **automatically** writes the current owner's `channels/<owner>/channels_config.json` and restarts the WSS monitor
 3. No need to restart the whole pointer-server process
 
-Configuration file location: `{app_data_dir}/channels_config.json`
+Configuration file location: `{app_data_dir}/channels/<owner>/channels_config.json` (global channel settings: `{app_data_dir}/channel_global.json`)
 
 Default connection mode per channel (set to `websocket` automatically after scan-to-register):
 
@@ -551,7 +551,8 @@ public_url = "https://pointer.acme-corp.com"
 | Token usage | `{app_data_dir}/token_usage.db` |
 | Task boards | `{app_data_dir}/task_boards.db` |
 | Work items | `{app_data_dir}/work_items.db` |
-| IM channel configuration | `{app_data_dir}/channels_config.json` |
+| IM channel configuration | `{app_data_dir}/channels/<owner>/channels_config.json` |
+| IM channel global settings | `{app_data_dir}/channel_global.json` |
 | Session logs | `{app_data_dir}/logs/` |
 | Attachment media | `{app_data_dir}/conversation-media/` |
 | Memory | `{app_data_dir}/memories/` |

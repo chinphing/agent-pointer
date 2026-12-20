@@ -1,9 +1,10 @@
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   listAllChannelPairingPending,
   type PairingPendingItem
 } from '../lib/channels'
 import { onChannelPairingPending } from '../lib/channelPairingPendingBus'
+import { useChannelAccessStore } from '../stores/channelAccess'
 
 const PAIRING_POLL_MS = 4_000
 /** Match backend pending TTL (5 min). */
@@ -12,7 +13,7 @@ const PAIRING_TTL_SECS = 5 * 60
 const PAIRING_FRESH_SECS = 5 * 60
 
 function pairingKey(item: PairingPendingItem): string {
-  return `${item.channel}:${item.code}`
+  return `${item.channel}:${item.accountId}:${item.code}`
 }
 
 function isFreshPending(item: PairingPendingItem): boolean {
@@ -29,6 +30,7 @@ function deadlineMsForItem(item: PairingPendingItem): number {
 }
 
 export function useChannelPairingPrompt() {
+  const channelAccess = useChannelAccessStore()
   const open = ref(false)
   const pendingItem = ref<PairingPendingItem | null>(null)
   const dismissedKeys = new Set<string>()
@@ -61,6 +63,7 @@ export function useChannelPairingPrompt() {
   }
 
   function maybeOpenModal(item: PairingPendingItem) {
+    if (!channelAccess.canManageChannels) return
     if (open.value) return
     if (!isFreshPending(item)) return
     const key = pairingKey(item)
@@ -71,6 +74,10 @@ export function useChannelPairingPrompt() {
   }
 
   async function pollTick() {
+    if (!channelAccess.canManageChannels) {
+      stopPolling('no-access')
+      return
+    }
     if (pollDeadlineMs > 0 && Date.now() > pollDeadlineMs) {
       stopPolling('ttl')
       if (open.value) {
@@ -128,26 +135,43 @@ export function useChannelPairingPrompt() {
     void pollTick()
   }
 
+  async function checkPendingOnBoot() {
+    if (!channelAccess.canManageChannels) return
+    try {
+      const pending = await listAllChannelPairingPending('default')
+      const fresh = pending.filter(p => isFreshPending(p))
+      if (fresh.length === 0) return
+      for (const item of fresh) armForItem(item)
+      const next = fresh.find(
+        p => !dismissedKeys.has(pairingKey(p)) && !promptedKeys.has(pairingKey(p))
+      )
+      if (next) maybeOpenModal(next)
+    } catch (e) {
+      console.warn('[pairing] boot pending check failed', e)
+    }
+  }
+
+  watch(
+    () => channelAccess.canManageChannels,
+    allowed => {
+      if (!allowed) {
+        stopPolling('no-access')
+        if (open.value) {
+          open.value = false
+          pendingItem.value = null
+        }
+        return
+      }
+      void checkPendingOnBoot()
+    },
+    { immediate: true }
+  )
+
   onMounted(() => {
     unsubIssued = onChannelPairingPending(item => {
       armForItem(item)
       maybeOpenModal(item)
     })
-    // Boot: only arm polling when a fresh pending code already exists.
-    void (async () => {
-      try {
-        const pending = await listAllChannelPairingPending('default')
-        const fresh = pending.filter(p => isFreshPending(p))
-        if (fresh.length === 0) return
-        for (const item of fresh) armForItem(item)
-        const next = fresh.find(
-          p => !dismissedKeys.has(pairingKey(p)) && !promptedKeys.has(pairingKey(p))
-        )
-        if (next) maybeOpenModal(next)
-      } catch (e) {
-        console.warn('[pairing] boot pending check failed', e)
-      }
-    })()
   })
 
   onUnmounted(() => {

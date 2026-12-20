@@ -430,10 +430,10 @@ curl -X POST 'http://127.0.0.1:8787/api/auth/login/finish?provider=local_passwor
 Standalone server 支持 Webhook 与 WSS 长连接。扫码注册流程：
 
 1. Web UI → 设置 → IM 通道 → 选择通道扫码
-2. 注册成功后 server **自动**写入 `channels_config.json` 并重启 WSS monitor
+2. 注册成功后 server **自动**写入当前 owner 的 `channels/<owner>/channels_config.json` 并重启 WSS monitor
 3. 无需重启整个 pointer-server 进程
 
-配置文件位置：`{app_data_dir}/channels_config.json`
+配置文件位置：`{app_data_dir}/channels/<owner>/channels_config.json`（全局通道设置：`{app_data_dir}/channel_global.json`）
 
 各通道默认连接模式（扫码注册后自动设为 `websocket`）：
 
@@ -607,7 +607,8 @@ public_url = "https://pointer.acme-corp.com"
 | Token 用量 | `{app_data_dir}/token_usage.db` |
 | 任务板 | `{app_data_dir}/task_boards.db` |
 | 工作项 | `{app_data_dir}/work_items.db` |
-| IM 通道配置 | `{app_data_dir}/channels_config.json` |
+| IM 通道配置 | `{app_data_dir}/channels/<owner>/channels_config.json` |
+| IM 通道全局设置 | `{app_data_dir}/channel_global.json` |
 | 会话日志 | `{app_data_dir}/logs/` |
 | 附件媒体 | `{app_data_dir}/conversation-media/` |
 | Memory | `{app_data_dir}/memories/` |

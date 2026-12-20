@@ -39,11 +39,17 @@ import type {
 
 import { WEB_API_BASE } from './runtime'
 import { summarizeErrorResponse } from './httpError'
+import { withRetries } from './retry'
 
 /** Windows 上连接未监听端口时，fetch 可能长时间挂起；超时后尽快失败以便界面可用。 */
 const REQUEST_TIMEOUT_MS = 12_000
-/** 大附件 base64 JSON 上传 / 含附件的发消息体，避免误用短超时。 */
+/** 大附件上传 / 含附件的发消息体，避免误用短超时。 */
 const UPLOAD_TIMEOUT_MS = 120_000
+/** Web 附件超过此大小时改走分片续传。 */
+const ATTACHMENT_CHUNK_THRESHOLD_BYTES = 8 * 1024 * 1024
+const ATTACHMENT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024
+const ATTACHMENT_CHUNK_TIMEOUT_MS = 60_000
+const ATTACHMENT_CHUNK_MAX_ATTEMPTS = 5
 
 type WebRequestInit = RequestInit & {
   /** Override default 12s abort; use for large body uploads. */
@@ -723,22 +729,112 @@ export async function previewMediaRef(
   return await request<ChatMediaPreview>(`/api/chat/media-ref-preview?${q}`)
 }
 
+type SaveChatAttachmentResponse = {
+  storageRelPath?: string
+  nextOffset?: number
+}
+
+async function uploadChatAttachmentInChunks(
+  payload: import('./api').SaveChatAttachmentPayload,
+  file: File,
+  fileName: string,
+  onProgress?: (p: import('./api').AttachmentUploadProgress) => void,
+  options?: { signal?: AbortSignal; onRetry?: (attempt: number) => void }
+): Promise<string> {
+  const totalSize = file.size
+  let offset = 0
+  const { postMultipartJson, mapUploadTransferPercent } = await import('./multipartUpload')
+  while (offset < totalSize) {
+    const chunkStart = offset
+    const chunkEnd = Math.min(chunkStart + ATTACHMENT_CHUNK_SIZE_BYTES, totalSize)
+    const chunk = file.slice(chunkStart, chunkEnd)
+    const isLast = chunkEnd >= totalSize
+    const response = await withRetries(
+      async () => {
+        const form = new FormData()
+        form.append('conversationId', payload.conversationId)
+        form.append('attachmentId', payload.attachmentId)
+        form.append('fileName', fileName)
+        form.append('offset', String(chunkStart))
+        form.append('totalSize', String(totalSize))
+        form.append('isLast', isLast ? 'true' : 'false')
+        form.append('file', chunk, fileName)
+        return await postMultipartJson<SaveChatAttachmentResponse>(
+          '/api/chat/save-attachment',
+          form,
+          {
+            timeoutMs: ATTACHMENT_CHUNK_TIMEOUT_MS,
+            onProgress: p => {
+              if (!onProgress) return
+              const loaded = chunkStart + p.loaded
+              onProgress({
+                loaded,
+                total: totalSize,
+                percent: mapUploadTransferPercent(loaded, totalSize)
+              })
+            },
+            signal: options?.signal
+          }
+        )
+      },
+      {
+        maxAttempts: ATTACHMENT_CHUNK_MAX_ATTEMPTS,
+        baseDelayMs: 1000,
+        jitterRatio: 0.25,
+        onRetry: (_err, nextAttempt) => {
+          if (options?.signal?.aborted) return
+          options?.onRetry?.(nextAttempt)
+        }
+      }
+    )
+    if (response.storageRelPath) {
+      onProgress?.({
+        loaded: totalSize,
+        total: totalSize,
+        percent: mapUploadTransferPercent(totalSize, totalSize)
+      })
+      return response.storageRelPath
+    }
+    const nextOffset = response.nextOffset
+    if (
+      typeof nextOffset !== 'number' ||
+      !Number.isFinite(nextOffset) ||
+      nextOffset <= chunkStart ||
+      nextOffset > totalSize
+    ) {
+      throw new Error('save-attachment chunk response missing nextOffset')
+    }
+    offset = nextOffset
+    onProgress?.({
+      loaded: offset,
+      total: totalSize,
+      percent: mapUploadTransferPercent(offset, totalSize)
+    })
+  }
+  throw new Error('save-attachment chunk upload did not finalize')
+}
+
 export async function saveChatAttachment(
   payload: import('./api').SaveChatAttachmentPayload,
   onProgress?: (p: import('./api').AttachmentUploadProgress) => void,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; onRetry?: (attempt: number) => void }
 ): Promise<string> {
-  if (!payload.file) {
+  const file = payload.file
+  if (!file) {
     throw new Error('web saveChatAttachment requires File (multipart)')
+  }
+  const fileName = payload.fileName || file.name
+  if (file.size > ATTACHMENT_CHUNK_THRESHOLD_BYTES) {
+    return await uploadChatAttachmentInChunks(payload, file, fileName, onProgress, options)
   }
   const form = new FormData()
   form.append('conversationId', payload.conversationId)
   form.append('attachmentId', payload.attachmentId)
-  form.append('fileName', payload.fileName || payload.file.name)
-  form.append('file', payload.file, payload.fileName || payload.file.name)
+  form.append('fileName', fileName)
+  form.append('file', file, fileName)
 
   const { postMultipartJson } = await import('./multipartUpload')
-  const res = await postMultipartJson<{ storageRelPath: string }>(
+  const res = await postMultipartJson<SaveChatAttachmentResponse>(
     '/api/chat/save-attachment',
     form,
     {
@@ -747,6 +843,9 @@ export async function saveChatAttachment(
       signal: options?.signal
     }
   )
+  if (!res.storageRelPath) {
+    throw new Error('save-attachment response missing storageRelPath')
+  }
   return res.storageRelPath
 }
 

@@ -31,6 +31,8 @@ pub fn im_visible_workers(registry: &AgentRegistry) -> Vec<AgentDef> {
 pub struct ImConversationParts {
     pub channel: String,
     pub account_id: String,
+    /// Owner segment (`<base64url(owner)>~<accountId>`); `None` for legacy ids.
+    pub owner_segment: Option<String>,
     pub conversation_key: String,
     pub sender_id: String,
     pub is_group: bool,
@@ -88,9 +90,14 @@ pub fn parse_im_conversation_parts(conversation_id: &str) -> Option<ImConversati
     let sender_id = parts.last()?.to_string();
     let conversation_key = parts[2..parts.len() - 1].join(":");
     let is_group = conversation_key.contains(":group:");
+    let (owner_segment, account_id) = match parts[1].split_once('~') {
+        Some((owner, account)) => (Some(owner.to_string()), account.to_string()),
+        None => (None, parts[1].to_string()),
+    };
     Some(ImConversationParts {
         channel: parts[0].to_string(),
-        account_id: parts[1].to_string(),
+        account_id,
+        owner_segment,
         conversation_key,
         sender_id,
         is_group,

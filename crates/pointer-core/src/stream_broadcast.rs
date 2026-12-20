@@ -119,6 +119,15 @@ pub fn sse_subscription_matches(
         .or_else(|| event.conversation_id_for_sse().map(str::to_string));
     let owner = nonempty(envelope_session_user_id.unwrap_or(""));
     let sub = subscription.trim();
+    // Pairing prompts belong to the channel owner only; an administrator must
+    // not see another user's pending pairing.
+    if let StreamEvent::ChannelPairingPending { owner_id, .. } = event {
+        if sub != "global" {
+            return false;
+        }
+        let owner = owner_id.trim();
+        return !owner.is_empty() && viewer_session_user_id.trim() == owner;
+    }
     if sub == "global" {
         return match conv {
             None => true,
@@ -185,6 +194,7 @@ mod tests {
     #[test]
     fn global_keeps_process_wide_events() {
         let pairing = StreamEvent::ChannelPairingPending {
+            owner_id: "user-a".into(),
             channel: "wecom".into(),
             account_id: "acc".into(),
             code: "1".into(),
@@ -194,7 +204,10 @@ mod tests {
         assert!(sse_subscription_matches(
             "global", "user-a", false, None, None, &pairing
         ));
-        assert!(sse_subscription_matches(
+        assert!(!sse_subscription_matches(
+            "global", "user-b", false, None, None, &pairing
+        ));
+        assert!(!sse_subscription_matches(
             "global", "", false, None, None, &pairing
         ));
         assert!(!sse_subscription_matches(

@@ -10,10 +10,13 @@ use crate::traits::{ChannelOutboundAdapter, OutboundContext, OutboundMedia};
 #[derive(Default)]
 pub struct WeixinOutbound;
 
-fn load_client(account_id: &str) -> anyhow::Result<ILinkClient> {
-    let creds: WeixinCredentials = load_encrypted_json("weixin", account_id)?
+fn load_client(
+    owner: &crate::config::OwnerId,
+    account_id: &str,
+) -> anyhow::Result<ILinkClient> {
+    let creds: WeixinCredentials = load_encrypted_json(owner, "weixin", account_id)?
         .ok_or_else(|| anyhow::anyhow!("weixin credentials missing"))?;
-    Ok(ILinkClient::new(account_id.to_string(), creds))
+    Ok(ILinkClient::new(owner.clone(), account_id.to_string(), creds))
 }
 
 fn reply_context_token(ctx: &OutboundContext) -> Option<&str> {
@@ -30,9 +33,10 @@ impl ChannelOutboundAdapter for WeixinOutbound {
     }
 
     async fn send_text(&self, ctx: OutboundContext, text: &str) -> anyhow::Result<()> {
-        let client = load_client(&ctx.account_id)?;
+        let client = load_client(&ctx.owner, &ctx.account_id)?;
         send_text_resilient(
             &client,
+            &ctx.owner,
             &ctx.account_id,
             &ctx.recipient_id,
             text,
@@ -47,7 +51,7 @@ impl ChannelOutboundAdapter for WeixinOutbound {
         caption: Option<&str>,
         media: OutboundMedia,
     ) -> anyhow::Result<()> {
-        let client = load_client(&ctx.account_id)?;
+        let client = load_client(&ctx.owner, &ctx.account_id)?;
         let context_token = reply_context_token(&ctx).ok_or_else(|| {
             anyhow::anyhow!(
                 "weixin send media requires context_token (send a user message first to refresh session)"
@@ -83,6 +87,7 @@ impl ChannelOutboundAdapter for WeixinOutbound {
             let mut batch = [item.clone()];
             send_message_items_resilient(
                 &client,
+                &ctx.owner,
                 &ctx.account_id,
                 &ctx.recipient_id,
                 &mut batch,

@@ -5,6 +5,7 @@ use std::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
+use crate::config::{OwnerId, ScopedAccountKey};
 use crate::connection_state;
 use crate::gateway::ChannelGateway;
 use crate::http_client::HttpClient;
@@ -17,6 +18,7 @@ const RECONNECT_BASE_MS: u64 = 1_000;
 const RECONNECT_MAX_MS: u64 = 30_000;
 
 pub struct DingTalkStreamConfig {
+    pub owner: OwnerId,
     pub account_id: String,
     pub client_id: String,
     pub client_secret: String,
@@ -87,8 +89,10 @@ async fn run_single_connection(
     let (mut write, mut read) = ws.split();
     log::info!("dingtalk stream connected account={}", cfg.account_id);
     *reconnect_attempt = 0;
-    let _connected = connection_state::ConnectionGuard::connect("dingtalk", &cfg.account_id);
-    let dedup_ns = format!("dingtalk:{}", cfg.account_id);
+    let _connected =
+        connection_state::ConnectionGuard::connect(&cfg.owner, "dingtalk", &cfg.account_id);
+    let dedup_ns = ScopedAccountKey::new(cfg.owner.clone(), "dingtalk", cfg.account_id.clone())
+        .namespace();
     gateway.dedup.clear_namespace(&dedup_ns);
     log::info!(
         "dingtalk stream dedup cleared on connect account={}",
@@ -217,9 +221,19 @@ async fn handle_envelope(
             if let Some(data_raw) = envelope.get("data").and_then(|v| v.as_str()) {
                 if let Ok(event) = serde_json::from_str::<Value>(data_raw) {
                     if let Some(inbound) =
-                        super::webhook::DingTalkWebhook.parse_inbound(&event, &cfg.account_id)
+                        super::webhook::DingTalkWebhook.parse_inbound(
+                            &cfg.owner,
+                            &event,
+                            &cfg.account_id,
+                        )
                     {
-                        wait_process_inbound(gateway.clone(), inbound, &cfg.account_id).await;
+                        wait_process_inbound(
+                            gateway.clone(),
+                            cfg.owner.clone(),
+                            inbound,
+                            &cfg.account_id,
+                        )
+                        .await;
                     }
                 }
             }
@@ -255,12 +269,13 @@ fn stream_ack(code: u16, message_id: &str, data: Value) -> Value {
 
 async fn wait_process_inbound(
     gateway: std::sync::Arc<ChannelGateway>,
+    owner: OwnerId,
     inbound: crate::traits::InboundMessage,
     account_id: &str,
 ) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let result = gateway.process_inbound(inbound).await;
+        let result = gateway.process_inbound(&owner, inbound).await;
         let _ = tx.send(result);
     });
     match tokio::time::timeout(INBOUND_PROCESS_TIMEOUT, rx).await {

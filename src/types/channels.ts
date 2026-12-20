@@ -69,6 +69,18 @@ export interface ChannelsStatusResponse {
   channels: ChannelStatusItem[]
 }
 
+export interface ChannelGlobalSettingsView {
+  publicBaseUrl: string
+  allowOrdinaryUsers: boolean
+  isAdmin: boolean
+  canManageChannels: boolean
+}
+
+export interface UpdateChannelGlobalSettingsPayload {
+  allowOrdinaryUsers?: boolean
+  publicBaseUrl?: string
+}
+
 export interface WeixinQrLoginSession {
   accountId: string
   qrcode: string

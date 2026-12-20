@@ -2,7 +2,7 @@ use axum::body::Bytes;
 use serde_json::Value;
 use std::sync::Arc;
 
-use crate::config::ChannelAccountConfig;
+use crate::config::{ChannelAccountConfig, OwnerId};
 use crate::crypto::feishu_decode_event_body;
 use crate::traits::{ChannelPlugin, InboundMessage};
 
@@ -24,6 +24,7 @@ pub fn decode_webhook_event(
 }
 
 pub fn parse_inbound_payload(
+    owner: &OwnerId,
     channel: &str,
     body: &Bytes,
     account_id: &str,
@@ -38,16 +39,17 @@ pub fn parse_inbound_payload(
                 Value::from(serde_json::json!({ "Encrypt": enc }))
             } else {
                 return plugin.webhook.parse_inbound(
+                    owner,
                     &serde_json::json!({ "xml": raw }),
                     account_id,
                 );
             };
-            return plugin.webhook.parse_inbound(&event, account_id);
+            return plugin.webhook.parse_inbound(owner, &event, account_id);
         }
     }
 
     let event = decode_webhook_event(channel, body, account)?;
-    plugin.webhook.parse_inbound(&event, account_id)
+    plugin.webhook.parse_inbound(owner, &event, account_id)
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {

@@ -45,7 +45,8 @@ Not everyone has every section — if you cannot see one it is not broken, it ju
 
 | Section / button | Appears when |
 | --- | --- |
-| **Agents / Models / System / Connections / Debug** | Admin. **Local admin**: desktop shell is always local admin, or `[auth] admins` allowlist hit, or standalone local operator. **Platform admin**: session ticket only. The two are independent and may both hold. SSO members stay ordinary members on server and Web |
+| **Agents / Models / System / Debug** | Admin. **Local admin**: desktop shell is always local admin, or `[auth] admins` allowlist hit, or standalone local operator. **Platform admin**: session ticket only. The two are independent and may both hold. SSO members stay ordinary members on server and Web |
+| **Connections** | Admins, or ordinary users after an admin enables **Allow ordinary users to use IM channels** under Connections; ordinary users can manage only their own channels |
 | **Preferences** | Any signed-in user (language, theme, nickname, completion sound) |
 | **About → "Check for updates"** | **Desktop** on a **managed** build; other builds only show the version number |
 
@@ -133,7 +134,8 @@ Four tabs: **WeChat / Feishu / WeCom / DingTalk**. For each channel, tick **Enab
 | **IM outbound** | Controls messages pushed to IM while the agent runs; the final reply is always sent, and tool progress only announces "started" |
 | **Session reset (min)** | How long idle before a new session starts, **default 60**, `0` disables it; you can also start a new one by hand in IM with `/new`, `/reset` or "new chat" |
 | **Public base URL** | Used to build the platform callback URL when a channel uses Webhook mode |
-| **Pairing approval** | With the pairing DM policy, strangers get a pairing code; enter and approve it here |
+| **Allow ordinary users to use IM channels** | Admin-only; off by default. When enabled, ordinary users can also see and configure their own IM channels |
+| **Pairing approval** | With the pairing DM policy, the first direct-message sender gets a pairing code; the channel owner enters and approves it here, activating the whole channel |
 
 ## Skills, plugins, MCP
 

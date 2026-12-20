@@ -340,7 +340,7 @@ export interface RuntimeApi {
   saveChatAttachment(
     payload: SaveChatAttachmentPayload,
     onProgress?: (p: AttachmentUploadProgress) => void,
-    options?: { signal?: AbortSignal }
+    options?: { signal?: AbortSignal; onRetry?: (attempt: number) => void }
   ): Promise<string>
   listComputerMonitors(): Promise<ComputerMonitor[]>
   setComputerCompactChrome(compact: boolean): Promise<void>

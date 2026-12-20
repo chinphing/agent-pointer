@@ -1,8 +1,10 @@
 import { invoke } from '@tauri-apps/api/core'
 import type {
+  ChannelGlobalSettingsView,
   ChannelRegistrationSession,
   ChannelsConfig,
   ChannelsStatusResponse,
+  UpdateChannelGlobalSettingsPayload,
   WeixinQrLoginSession
 } from '../types/channels'
 import { isTauriRuntime, WEB_API_BASE } from './runtime'
@@ -56,6 +58,28 @@ export async function listChannelStatus(): Promise<ChannelsStatusResponse> {
     return invoke<ChannelsStatusResponse>('list_channel_status')
   }
   return webRequest<ChannelsStatusResponse>('/api/channels')
+}
+
+export async function getChannelGlobalSettings(): Promise<ChannelGlobalSettingsView> {
+  if (isTauriRuntime()) {
+    return invoke<ChannelGlobalSettingsView>('get_channel_global_settings')
+  }
+  return webRequest<ChannelGlobalSettingsView>('/api/channels/global-settings')
+}
+
+export async function updateChannelGlobalSettings(
+  patch: UpdateChannelGlobalSettingsPayload
+): Promise<ChannelGlobalSettingsView> {
+  if (isTauriRuntime()) {
+    return invoke<ChannelGlobalSettingsView>('update_channel_global_settings', {
+      allowOrdinaryUsers: patch.allowOrdinaryUsers ?? null,
+      publicBaseUrl: patch.publicBaseUrl ?? null
+    })
+  }
+  return webRequest<ChannelGlobalSettingsView>('/api/channels/global-settings', {
+    method: 'PUT',
+    body: JSON.stringify(patch)
+  })
 }
 
 export async function updateChannelsConfig(
@@ -164,6 +188,7 @@ export async function approveChannelPairing(
 
 export interface PairingPendingItem {
   channel: string
+  accountId: string
   code: string
   senderId: string
   /** Unix seconds; 0 = legacy / invalid */
@@ -179,7 +204,7 @@ export async function listAllChannelPairingPending(
   for (const channel of PAIRING_CHANNELS) {
     const pending = await listChannelPairingPending(channel, accountId)
     for (const item of pending) {
-      all.push({ ...item, channel })
+      all.push({ ...item, channel, accountId })
     }
   }
   return all
@@ -219,6 +244,7 @@ export async function listChannelPairingPending(
   )
   return res.pending.map(item => ({
     channel,
+    accountId,
     code: item.code,
     senderId: item.senderId,
     issuedAt: item.issuedAt

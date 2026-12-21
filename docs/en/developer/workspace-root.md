@@ -8,11 +8,10 @@ The **workspace root** is the directory used by `file`, `terminal`, `read_lints`
 
 When a chat run starts, the backend resolves the effective workspace in this order:
 
-1. **User cleared workspace** — Composer ✕ / `workspaceInheritDisabled` → default workspace (see below). Does not inherit another conversation's folder.
-2. **Non-empty payload** — Client sends an absolute existing directory → use it (user project folder).
-3. **Persisted user pick** — `workspace_user_set` is true and stored path is a non-sandbox directory on disk → use it.
-4. **Persisted legacy sandbox path** — Stored path is under `{app_data}/session-sandboxes/` and not a user pick → the default workspace for this run. The legacy tree is **not** recreated.
-5. **Default workspace** — Create or reuse:
+1. **Non-empty payload** — Client sends an existing directory → use it (user project folder, raw directory, or worktree).
+2. **Persisted `workspaceRoot`** — The conversation row has a non-empty, non-legacy-sandbox directory → use it as-is.
+3. **Persisted legacy sandbox path** — Stored path is under `{app_data}/session-sandboxes/` → the default workspace for this run. The legacy tree is **not** recreated.
+4. **Default workspace** — Create or reuse:
    - `{app_data}/users/{user_key}/data/workspaces/default` when `session_user_id` is non-empty
    - `{app_data}/users/anon/{sanitize(conversation_id)}/data/workspaces/default` when it is empty
    - `/data/workspaces/default` inside a sandbox Environment (the mounted form of the same tree)
@@ -20,6 +19,8 @@ When a chat run starts, the backend resolves the effective workspace in this ord
 Single source: `user_data_paths::default_session_workspace` (`default_user_workspace` for the logged-in case).
 
 **No cross-conversation inheritance.** The old `latest_other_workspace_root` behavior is removed.
+
+`workspaceRoot` is the single source of truth: once a conversation has a non-empty root, later runs keep it. Clearing the composer before the first message just leaves `workspaceRoot` empty so the first run can fill the default. Legacy DB columns `workspace_user_set` / `workspace_inherit_disabled` are kept for compatibility but are no longer read or written.
 
 Implementation: `chat_service/session_inner.rs` (`resolve_run_workspace`, `ensure_workspace_at_run_start`).
 
@@ -70,7 +71,7 @@ See [pointer-run-subagent.md](pointer-run-subagent.md).
 
 ## IM channels
 
-IM sessions use the same rules. Polluted non-user stored paths (pre-fix inherit bug) are ignored; see `channel_outbound::resolve_im_run_workspace`.
+IM sessions use the same rules: a non-empty stored `workspaceRoot` is used as-is; only an unset session falls back to the default workspace. See `channel_outbound::resolve_im_run_workspace`.
 
 ## Cleanup
 

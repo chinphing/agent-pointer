@@ -82,12 +82,12 @@ flowchart TD
   D --> E["bind_thread: pointer-thread.json"]
   E --> F["prune: 只留最新 15<br>会话仍存在的不删"]
   F --> G["返回 cwd"]
-  G --> H["前端把 workspaceRoot 指向 cwd<br>workspaceUserSet=true"]
+  G --> H["前端把 workspaceRoot 指向 cwd"]
   H --> I["run_chat 解析链命中 payload<br>三处注入同一路径"]
   I --> J["file_* / terminal / 子 agent 都读写 worktree"]
 ```
 
-要点：**没有新增 DB 列**。`conversations.workspace_root` 本来就存任意绝对路径，`workspace_user_set=true` 会阻止 `syncConversationProjectWorkspace` 用项目路径覆写；`ensure_workspace_at_run_start` 只处理沙盒路径，worktree 路径原样透传。
+要点：**没有新增 DB 列**。`conversations.workspace_root` 本来就存任意绝对路径，非空 `workspaceRoot` 是单一事实源，`syncConversationProjectWorkspace` 不会用项目路径覆写；`ensure_workspace_at_run_start` 只处理沙盒路径，worktree 路径原样透传。
 
 ### 5.3 判定与展示
 
@@ -112,7 +112,7 @@ flowchart TD
 | 已绑项目的**空白**会话 | 可开 | **可用** | 置灰（保持项目归属） |
 | 已有消息 | 不可开 | 不可达 | 不可用 |
 
-即 `workspaceLocked = 有消息`、`projectLocked = 已绑项目或有消息`。已绑项目的空白会话仍能切检出（`workspaceUserSet=true` 后 `syncConversationProjectWorkspace` 不会把工作区拉回项目根），但不能再换项目。
+即 `workspaceLocked = 有消息`、`projectLocked = 已绑项目或有消息`。已绑项目的空白会话仍能切检出（非空 `workspaceRoot` 是单一事实源，`syncConversationProjectWorkspace` 不会把工作区拉回项目根），但不能再换项目。
 
 ### 5.5 清理语义
 

@@ -386,10 +386,6 @@ export interface Conversation {
   pendingProjectId?: string
   /** Per-conversation workspace for coder/file tools (set in composer). */
   workspaceRoot?: string
-  /** User explicitly picked workspaceRoot in composer (not auto sandbox). */
-  workspaceUserSet?: boolean
-  /** User cleared workspace; prefer session sandbox over inherit. */
-  workspaceInheritDisabled?: boolean
   /** Per-conversation lead worker. */
   leadAgentId?: string
   /** Per-conversation performance tier override (Composer picker); unset = global default. */
@@ -411,8 +407,6 @@ export type ConversationMetaBase = Pick<
   | 'computerMonitorId'
   | 'projectId'
   | 'workspaceRoot'
-  | 'workspaceUserSet'
-  | 'workspaceInheritDisabled'
   | 'leadAgentId'
   | 'performanceMode'
 >

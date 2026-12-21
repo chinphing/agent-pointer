@@ -68,7 +68,6 @@ export interface SendChatPayload {
   agentSkillState?: Record<string, Record<string, 'on' | 'off'>>
   toolRoundsUsed?: number
   workspaceRoot?: string
-  workspaceInheritDisabled?: boolean
   performanceMode?: PerformanceMode
 }
 

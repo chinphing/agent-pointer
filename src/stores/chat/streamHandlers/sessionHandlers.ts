@@ -73,16 +73,25 @@ export function handleToolRoundsExhausted(_ctx: StreamHandlerContext, _e: ToolRo
   // on the assistant row; do not insert a second 【提示】 bubble.
 }
 
+function isLegacySandboxWorkspace(path: string): boolean {
+  const normalized = path.replace(/\\/g, '/')
+  return normalized.includes('/session-sandboxes/') || normalized.includes('/coder-sandboxes/')
+}
+
 export function handleWorkspaceUpdated(ctx: StreamHandlerContext, e: WorkspaceUpdated) {
   // 临时工作区（本次回落到默认目录）不提示、也不改会话状态：
-  // 项目工作区是配置一次就固定的，没有「让用户去换一个」的动作可做；
-  // 而 `workspaceInheritDisabled` 一旦落库，会话会被永久标成「已清空工作区」，
-  // 界面上工作区一栏永远是空的。
+  // 项目工作区是配置一次就固定的，没有「让用户去换一个」的动作可做。
   if (e.isEphemeralSandbox) {
     return
   }
   const conv = ctx.conversations.value.find(c => c.id === e.conversationId)
   if (!conv || isImConversation(e.conversationId)) {
+    return
+  }
+  // 非空工作区是权威值，不随后端事件改写；旧 sandbox 路径例外，
+  // 它需要接收后端回落的默认工作区。
+  const current = conv.workspaceRoot?.trim() ?? ''
+  if (current && !isLegacySandboxWorkspace(current)) {
     return
   }
   conv.workspaceRoot = e.workspaceRoot

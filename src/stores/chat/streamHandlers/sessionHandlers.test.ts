@@ -233,8 +233,6 @@ describe('handleWorkspaceUpdated', () => {
   it('临时工作区不提示、不改会话状态', () => {
     const conv = sampleConversation('conv-ephemeral')
     conv.workspaceRoot = ''
-    conv.workspaceInheritDisabled = false
-    conv.workspaceUserSet = false
     const markMetaDirty = vi.fn()
     const showUiToast = vi.fn()
     const ctx = createMockStreamHandlerContext([conv], { markMetaDirty, showUiToast })
@@ -246,8 +244,7 @@ describe('handleWorkspaceUpdated', () => {
       isEphemeralSandbox: true
     })
 
-    expect(conv.workspaceInheritDisabled).toBe(false)
-    expect(conv.workspaceUserSet).toBe(false)
+    expect(conv.workspaceRoot).toBe('')
     expect(markMetaDirty).not.toHaveBeenCalled()
     expect(showUiToast).not.toHaveBeenCalled()
   })
@@ -263,6 +260,36 @@ describe('handleWorkspaceUpdated', () => {
       isEphemeralSandbox: false
     })
     expect(conv.workspaceRoot).toBe('/data/workspaces/projx')
+    expect(markMetaDirty).toHaveBeenCalledWith(conv.id)
+  })
+
+  it('已有非空工作区不被后端事件改写', () => {
+    const conv = sampleConversation('conv-worktree')
+    conv.workspaceRoot = '/workspace/worktree'
+    const markMetaDirty = vi.fn()
+    const ctx = createMockStreamHandlerContext([conv], { markMetaDirty })
+    handleWorkspaceUpdated(ctx, {
+      kind: 'workspace_updated',
+      conversationId: conv.id,
+      workspaceRoot: '/data/workspaces/default',
+      isEphemeralSandbox: false
+    })
+    expect(conv.workspaceRoot).toBe('/workspace/worktree')
+    expect(markMetaDirty).not.toHaveBeenCalled()
+  })
+
+  it('旧 sandbox 路径仍接受后端回落的默认工作区', () => {
+    const conv = sampleConversation('conv-legacy-sandbox')
+    conv.workspaceRoot = '/tmp/pointer/session-sandboxes/conv-legacy/workspace'
+    const markMetaDirty = vi.fn()
+    const ctx = createMockStreamHandlerContext([conv], { markMetaDirty })
+    handleWorkspaceUpdated(ctx, {
+      kind: 'workspace_updated',
+      conversationId: conv.id,
+      workspaceRoot: '/data/workspaces/default',
+      isEphemeralSandbox: false
+    })
+    expect(conv.workspaceRoot).toBe('/data/workspaces/default')
     expect(markMetaDirty).toHaveBeenCalledWith(conv.id)
   })
 })

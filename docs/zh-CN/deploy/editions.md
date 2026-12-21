@@ -74,8 +74,7 @@ npm run tauri:build
 # 方式 B：一次性导出（CI / 临时；键名与 pointer.local.env.example 一致）
 POINTER_EDITION=managed \
   POINTER_API_BASE=https://pointer-api.example.com \
-  \
-  VITE_  POINTER_DOWNLOAD_URL=https://pointer.example.com/download \
+  POINTER_DOWNLOAD_URL=https://pointer.example.com/download \
   TAURI_SIGNING_PRIVATE_KEY_PATH=~/.tauri/pointer-updater.key \
   npm run tauri:build
 ```
@@ -124,7 +123,7 @@ src-tauri/target/release/bundle/
 
 - 控制面地址可达（`POINTER_API_BASE`，企业用内网域名）。
 - updater 私钥。私钥旁边有 `.pub` 时，这次构建嵌这把公钥，不改 `src-tauri/tauri.conf.json`。没有 `.pub` 时用仓库里的 `plugins.updater.pubkey`，必须和私钥配对。
-- 发版：安装包 + updater 压缩包 + `.sig` 走控制台「客户端发布」。
+- 发版：安装包 + updater 压缩包 + `.sig` 走控制台「应用更新」。
 
 ### 3.6 本地快速启动
 
@@ -158,17 +157,15 @@ npm run server:build
 
 # 方式 B：一次性导出（CI / 临时；键名与 pointer.local.env.example 一致）
 POINTER_EDITION=managed \
-\
-POINTER_API_BASE=https://pointer-api.example.com \
-\
-VITE_npm run server:build
+  POINTER_API_BASE=https://pointer-api.example.com \
+  npm run server:build
 ```
 
 `server:build` = Vue 同源构建（`VITE_WEB_API_BASE` 置空）→ `cargo build -p pointer-server --release` → **校验两半口味一致** → 打 zip；Linux 上有 `dpkg-deb` 时再加 `.deb`。`--package-only` / `--deb-only` 不重新编译，但同样校验已有产物。
 
 ### 4.2 需要的变量
 
-**构建期**（上表 3 个域名 + 口味；写进 `pointer.local.env` 或显式导出）：
+**构建期**（`POINTER_EDITION` + `POINTER_API_BASE`；写进 `pointer.local.env` 或显式导出）：
 
 | 变量 | 必需 | 说明 |
 | --- | --- | --- |
@@ -181,7 +178,7 @@ VITE_npm run server:build
 | --- | --- |
 | `[pointer].api_base` | 控制面 API（环境变量 `POINTER_API_BASE` 优先）。留空则退回构建期烧入值 |
 | ~~`[pointer].oauth_client_secret`~~ | **已移除**：平台登录是 PKCE 公共客户端（`client_id` + `code_verifier`），不需要与控制面共享密钥。老配置里保留这个键会被忽略 |
-| `[server].public_url` | 浏览器可达根 URL；OAuth 回调 `{public_url}/api/auth/oauth/callback` 需登记到控制面 `POINTER_APP_REDIRECT_URIS` |
+| `[server].public_url` | 浏览器可达根 URL；OAuth 回调 `{public_url}/api/auth/oauth/callback` 需登记到控制面 `POINTER_ADMIN_SERVER_REDIRECT` |
 | `[deployment].mode` | 留空即可：已绑定控制面 ⇒ 自动 `platform`；也可显式写 `platform` |
 | `[license]` | **不需要**：platform 模式跳过 License 校验（日志 `license: skipped (platform deployment mode)`） |
 
@@ -342,7 +339,7 @@ curl -s http://127.0.0.1:8787/api/license/status  # 自建 notConfigured；官�
 
 - `.github/workflows/release.yml` 在同一次 tag 里打社区版和官方版的客户端与 server，三端都上传到 Draft Release。文件名带 `community` 或 `official`。官方版注入 readflowai 域名；客户端签名用仓库密钥 `TAURI_SIGNING_PRIVATE_KEY` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
 - 企业内网域名的 managed 包仍在本地或企业 CI 打（照 [4.1](#managed-server) 抄）。`scripts/build-server.mjs` 会把 `pointer.local.env` 或 CI 环境变量同时交给两半，并在打包前校验。
-- 官方版客户端的安装包、updater 压缩包和 `.sig` 会出现在 GitHub Release 上，同时仍可走控制台「客户端发布」。
+- 官方版客户端的安装包、updater 压缩包和 `.sig` 会出现在 GitHub Release 上，同时仍可走控制台「应用更新」。
 
 ---
 

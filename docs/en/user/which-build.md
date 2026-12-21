@@ -21,6 +21,7 @@ The installers on [GitHub Releases](https://github.com/chinphing/agent-pointer/r
 - Unbound to a control plane by default: no automatic updates and no usage reporting
 - A self-hosted `pointer-server` does not need a License from the issuer
 - No cloud host entry — that section only appears on the **desktop** and when it is **not a standalone deployment**
+- Enterprises can build the **managed flavour** from the same source (bound to a self-hosted control plane, with auto-update and unified model delivery); see [Enterprise internal deployment](../deploy/enterprise.md)
 
 ## How to choose
 

@@ -37,7 +37,7 @@
     <tr>
       <td>企业特性</td>
       <td>开源多半是命令行，按席位收费，技能各管各的</td>
-      <td><strong><a href="https://github.com/chinphing/agent-pointer/blob/main/LICENSE">Apache 2.0</a></strong>，可商用、可自行修改。<strong>桌面客户端和 Web 同一套能力。</strong>技能统一管理和开发</td>
+      <td><strong><a href="https://github.com/chinphing/agent-pointer/blob/main/LICENSE">Apache 2.0</a></strong>，可商用、可自行修改。内置<strong>自建企业控制面</strong>：本地账号与角色权限、统一模型 Key 与模型目录、技能/插件下发、用量配额与审计。<strong>桌面客户端和 Web 同一套能力。</strong>技能统一管理和开发</td>
     </tr>
     <tr>
       <td rowspan="3">资源占用</td>

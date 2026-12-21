@@ -16,7 +16,7 @@
 
 ## 为什么选择 Pointer
 
-数字员工要在真实办公环境里干活：协议能商用，桌面客户端和 Web 同一套能力，资源占用低，只靠截图和鼠标就能操作屏幕，一场对话也可以一直接着聊。
+数字员工要在真实办公环境里干活：协议能商用，整套能装在自己的内网里，桌面客户端和 Web 同一套能力，资源占用低，只靠截图和鼠标就能操作屏幕，一场对话也可以一直接着聊。
 
 <table>
   <thead>
@@ -28,9 +28,13 @@
   </thead>
   <tbody>
     <tr>
-      <td>企业特性</td>
-      <td>开源多半是命令行，按席位收费，技能各管各的</td>
-      <td><strong><a href="LICENSE">Apache 2.0</a></strong>，可商用、可自行修改。<strong>桌面客户端和 Web 同一套能力。</strong>技能统一管理和开发</td>
+      <td rowspan="2">企业特性</td>
+      <td>只能连厂商云，按席位收费；开源多半是命令行，成员和技能各管各的</td>
+      <td><strong>整套都能部署在自己的内网</strong>：控制面、桌面客户端、服务端，账号、模型 Key、技能和会话数据都留在自己环境里。<strong><a href="LICENSE">Apache 2.0</a></strong>，可商用、可自行修改；自建控制面统一管理成员与角色、模型目录与 Key、技能/插件下发、用量配额与审计；<strong>桌面客户端和 Web 同一套能力</strong>，技能统一管理和开发</td>
+    </tr>
+    <tr>
+      <td>工具直接在宿主机执行，多用户之间没有隔离</td>
+      <td><strong>容器隔离</strong>：服务端可启用沙箱执行环境，每个会话的命令、文件和浏览器都在独立容器里跑（默认 2 核 / 4 GB，空闲 30 分钟回收）；多用户互不可信时可上 envd + Cube，每人独立内核</td>
     </tr>
     <tr>
       <td rowspan="3">资源占用</td>
@@ -79,7 +83,7 @@ Pointer 不只是一个跑 Skill 的运行时。它开发业务系统，把人�
 | 技能与扩展 | [Skills](docs/zh-CN/user/skills.md)、[插件](docs/zh-CN/user/plugins.md)、用户 Rules；外部工具接 [MCP](docs/zh-CN/user/mcp.md) |
 | 调度与触发 | 定时任务、[Webhook](docs/zh-CN/user/webhook.md)、IM 入站，经统一调度进对话 |
 | 多入口 | 桌面端、Web 端，以及[飞书、钉钉、企业微信、微信](docs/zh-CN/user/im-channels.md) |
-| 模型接入 | OpenAI 兼容接口。内置千问、深度求索，也可接豆包、Kimi、智谱、OpenRouter 等，不绑死一家 |
+| 模型接入 | OpenAI 兼容接口。内置千问、深度求索，也可接豆包、Kimi、智谱、OpenRouter 等，不绑死一家；企业控制面可统一配置模型与 Key，按角色下发 |
 
 ### 为 Skill 开发与测试补上的能力
 
@@ -164,8 +168,9 @@ npm run web:dev
 | --- | --- |
 | 自己用，或给同事发**自己构建**的客户端 | [standalone × 客户端](docs/zh-CN/deploy/README.md#standalone-client) |
 | 自己搭一台服务器给团队用 | [standalone × 服务端](docs/zh-CN/deploy/README.md#standalone-server) |
+| 企业：部署内网控制面（账号、权限、模型与技能下发） | [企业内网部署](docs/zh-CN/deploy/enterprise.md) |
 | 企业：客户端连**内网**控制面 | [managed × 客户端](docs/zh-CN/deploy/README.md#managed-client) |
-| 企业：部署内网控制面服务端 | [managed × 服务端](docs/zh-CN/deploy/README.md#managed-server) |
+| 企业：服务端（模型网关）连**内网**控制面 | [managed × 服务端](docs/zh-CN/deploy/README.md#managed-server) |
 
 四格完整清单（构建命令 / 变量 / 产物 / 验证 / 外部依赖）：[docs/zh-CN/deploy/README.md](docs/zh-CN/deploy/README.md)。
 三平台打包：[docs/contributing/cross-platform-build.md](docs/zh-CN/contributing/cross-platform-build.md)。

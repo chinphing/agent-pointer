@@ -4,7 +4,7 @@ English | [简体中文](../../zh-CN/deploy/enterprise.md)
 
 This page covers **deploying the whole set together**: the control plane plus the client (or the server).
 
-Enterprise internal deployment is not "install one program". It is making three things recognise each other — the control plane owns accounts and releases, the client is what people use daily, and the server (optional) shares a model gateway across the team. Skip any one of them and you get a half-working state: you can log in but updates never arrive, or you can chat but the balance link goes nowhere.
+Enterprise internal deployment is not "install one program". It is making three things recognise each other — the control plane owns accounts, permissions, model/skill distribution, usage billing and releases, the client is what people use daily, and the server (optional) shares a model gateway across the team. Skip any one of them and you get a half-working state: you can log in but updates never arrive, or you can chat but the balance link goes nowhere.
 
 To build a single artifact, see [Packaging and Deployment](README.md). This page is about wiring them together.
 
@@ -29,11 +29,11 @@ To build a single artifact, see [Packaging and Deployment](README.md). This page
 
 | Role | What it does | Who runs it |
 |---|---|---|
-| **Control plane** | Login, permissions, quotas, audit, releases, download listing | IT / ops |
-| **Client** | What employees use; takes identity from the control plane | IT builds once and distributes |
+| **Control plane** | Login, permissions, model/skill/plugin distribution, usage quotas, billing, audit, releases, download page | IT / ops |
+| **Client** | What employees use; takes identity and models from the control plane | IT builds once and distributes |
 | **Server** | Shared model gateway for the team (optional) | IT / ops |
 
-**The control plane is required; the server is optional.** The control plane alone is usable — each employee brings their own model API key.
+**The control plane is required; the server is optional.** The control plane alone is usable — each employee brings their own model API key, or you configure a unified model catalog in the console (see §7).
 
 ---
 
@@ -45,24 +45,30 @@ To build a single artifact, see [Packaging and Deployment](README.md). This page
 
 - One Linux host (2 cores / 2 GB is plenty to start)
 - A domain with a valid certificate (cookie auth and the OAuth callback both require it)
-- A database: SQLite by default, PostgreSQL recommended in production
+- A database: SQLite by default, PostgreSQL recommended in production; MySQL is also supported
 
 ### 2.2 Environment variables
 
 | Variable | Default | Notes |
 |---|---|---|
 | `POINTER_ADMIN_ADDR` | `127.0.0.1:8788` | Listen address. Keep it on loopback behind a reverse proxy; do not expose it directly |
-| `POINTER_ADMIN_DB_URL` | `sqlite:pointer-admin.db` | Database connection string |
+| `POINTER_ADMIN_DB_URL` | `sqlite:pointer-admin.db` | Database connection string; SQLite / PostgreSQL / MySQL |
 | `POINTER_ADMIN_STATIC_DIR` | none | Frontend build output; must point at `admin/web/dist` |
-| `POINTER_ADMIN_DATA_DIR` | none | Runtime data (uploaded installers, model-catalog cache) |
-| `POINTER_ADMIN_PUBLIC_BASE` | none | Public URL, e.g. `https://admin.example.com` |
+| `POINTER_ADMIN_DATA_DIR` | none | Runtime data (skill/plugin packages, conversation snapshots, uploaded installers) |
+| `POINTER_ADMIN_PUBLIC_BASE` | none | Public URL, e.g. `https://admin.example.com`; used to build download links in the update manifest |
 | `POINTER_ADMIN_OAUTH_SECRET` | none | OAuth client secret, **required**, see §2.4 |
-| `POINTER_ADMIN_SERVER_REDIRECT` | `http://127.0.0.1:8787/auth/callback` | Server callback; only change it when you deploy the server |
+| `POINTER_ADMIN_SERVER_REDIRECT` | `http://127.0.0.1:8787/auth/callback` | Server callbacks; **multiple allowed** (comma or newline separated) |
 | `POINTER_ADMIN_TENANT` | default tenant | For multi-tenant deployments |
-| `POINTER_ADMIN_COOKIE_SECURE` | see source | Must be true when serving over HTTPS |
-| `POINTER_ADMIN_CAPTCHA` | see source | Can be disabled on an intranet; keep it on for public exposure |
+| `POINTER_ADMIN_MASTER_KEY` | none | Master key for encrypting model-provider keys. **Required for multi-instance / migration**; without it keys are bound to this machine |
+| `POINTER_ADMIN_COOKIE_NAME` | `pointer_admin_session` | Admin session cookie name |
+| `POINTER_ADMIN_COOKIE_SECURE` | `false` | Must be true when serving over HTTPS |
+| `POINTER_ADMIN_CAPTCHA` | `true` | Can be disabled on an intranet; keep it on for public exposure |
 
-Session lifetimes: `POINTER_ADMIN_SESSION_TTL`, `POINTER_ADMIN_ACCESS_TTL`, `POINTER_ADMIN_REFRESH_TTL`.
+Session lifetimes: `POINTER_ADMIN_SESSION_TTL`, `POINTER_ADMIN_ACCESS_TTL`, `POINTER_ADMIN_REFRESH_TTL` (defaults 12h / 1h / 30d, in seconds).
+
+Runtime tuning (rarely changed): `POINTER_ADMIN_WORKERS` (16), `POINTER_ADMIN_BLOCKING_THREADS` (64), `POINTER_ADMIN_REQUEST_TIMEOUT_SECS` (30), `POINTER_ADMIN_SLOW_REQUEST_MS` (150), `POINTER_ADMIN_AUTH_CACHE_SECS` (30, `0` disables), `POINTER_ADMIN_POOL_TEST_BEFORE_ACQUIRE` (off by default).
+
+Environment variables can also live in `.env` (in the working directory, or via `POINTER_ADMIN_ENV_FILE`); **OS environment wins, the file only fills gaps**.
 
 ### 2.3 The bootstrap account
 
@@ -153,6 +159,26 @@ npm run admin:start / admin:status / admin:stop / admin:restart
 
 For boot-time start and crash restarts, hand it to systemd (`pointer-admin.sh` works as `ExecStart` with `Type=forking` + `PIDFile`, or point `ExecStart` at the binary with `Type=simple`).
 
+### 2.8 What you do in the console
+
+After signing in you land in the console. The admin panel has 9 pages; the personal centre has 4:
+
+| Page | What it does |
+|---|---|
+| Overview | Member, resource and usage summary |
+| Members | Create accounts, CSV import, enable/disable, reset password, assign roles, view wallet |
+| Roles | 4 built-in roles (`super_admin` / `admin` / `viewer` / `member`) + custom roles, 28 permissions |
+| Resources | Providers, models, skills, plugins, MCP (reserved), tier profiles; grant to everyone / role / member; upload and publish skill/plugin versions |
+| App updates | Upload installers and updater packages, publish a release (see §6) |
+| Usage | Usage by user/model/day, monthly quotas (`warn` / `block`) |
+| Billing | Model unit prices and base price, wallet grant/top-up/charge ledger |
+| Conversations | View conversation snapshots reported by clients (needs `conversation:read`) |
+| Audit | Admin operation log |
+
+Personal centre: My account, Billing, Usage details, Settings (change password).
+
+**To let employees sign in without entering their own key**: add a provider (with API key) and a model under Resources, and set a price for the model — **models without a price are not delivered**; then grant it to everyone, a role, or a member. The four model capabilities (vision / audio / image generation / video generation) are required when creating a model. Clients pull 15 seconds after launch and then every 6 hours, so changes take effect on the next pull.
+
 ---
 
 <a id="client"></a>
@@ -176,16 +202,16 @@ Automatic updates need a signing key pair:
 
 ```bash
 # generate (keep the private key safe; never commit it)
-npm run tauri signer generate -- -w ~/.pointer/updater.key
+npm run tauri signer generate -w ~/.tauri/pointer-updater.key
 ```
 
-A `.pub` file is written next to the private key. **When a `.pub` sits beside the private key at build time, the build embeds that public key** — no edit to `src-tauri/tauri.conf.json` needed.
+A `.pub` file is written next to the private key (`~/.tauri/pointer-updater.key.pub`). **When a `.pub` sits beside the private key at build time, the build embeds that public key** — no edit to `src-tauri/tauri.conf.json` needed.
 
 > Without the `.pub`, the build falls back to the repository's public key. Your signed packages then fail verification and **updates silently stop working** — no error, it just always says "up to date".
 
 ---
 
-## 4. Step two: deploy the server
+## 4. Step three: deploy the server
 
 <a id="server"></a>
 
@@ -200,11 +226,11 @@ npm run server:build
 
 The server callback must line up with the control plane's `POINTER_ADMIN_SERVER_REDIRECT`, or the OAuth token exchange fails.
 
-If you do not need a shared gateway, skip this section — employees enter their own model API keys in the client.
+To actually run commands, read/write files and open a browser, the server also needs a **sandbox runtime**: enable Docker container isolation (one container per conversation), or envd + Cube (a separate kernel per user) when users are mutually untrusted. Backend choice, images and Cube installation: [Sandbox runtime deployment](sandbox-backend.md).
 
 ---
 
-## 5. Step three: verify the wiring
+## 5. Step four: verify the wiring
 
 Check these four things after deploying. **Actually observe each result**; do not infer from "the service started".
 
@@ -223,20 +249,30 @@ Steps 3 and 4 matter most — they prove the baked address took effect. If you l
 
 The control plane serves `GET /api/updates/latest?target=…&arch=…&current_version=…`, and the client reads its update manifest from there.
 
+Artifacts come in two kinds — do not mix them up:
+
+- **Updater packages** (Tauri updater artifacts, e.g. `.tar.gz`): go into the update manifest and **must carry the full `.sig`** or the upload is rejected; the manifest also skips unsigned artifacts.
+- **Installers** (`.dmg` / `.msi` / `.nsis` / `.deb` / `.AppImage`): appear on the public `/download` page and rely on the OS's own signing, so `.sig` is not required.
+
 Two prerequisites:
 
-1. **Installers must be signed.** The manifest skips unsigned artifacts, so an unsigned upload does not count.
-2. **The public key must match.** The key embedded in the client must pair with the private key that signed the package.
+1. **The public key must match.** The key embedded in the client must pair with the private key that signed the updater package.
+2. **`POINTER_ADMIN_PUBLIC_BASE` must be set.** Both the update manifest and download links are built from it; without it the URLs are not downloadable.
 
-Upload from the releases page in the console; it requires `release:write`.
+Upload from the "App updates" page in the console; it requires `release:write`. After publishing, clients see the new version within 6 hours (or after a restart).
 
 ---
 
-## 7. Model catalog
+## 7. Model catalog and unified keys
 
-**A self-hosted control plane serves no platform model catalog.** After signing in, employees see an empty catalog and enter their own provider API keys.
+The control plane supports a **unified model catalog**: admins add providers (with API keys) and models under Resources in the console, and employees receive those models after signing in — **no key to enter themselves**.
 
-This is by design: the open-source build ships no vendor credentials. Centralised model procurement is a private-extension concern, out of scope for this repository.
+- Grants are scoped to everyone / role / member; a model inherits the visibility of its provider.
+- **A model must have a price configured to be delivered** (set on the Billing page, per model or via the base price); unpriced models are invisible to employees.
+- The four model capabilities (vision / audio / image generation / video generation) are required when creating a model.
+- Tier profiles (`tier_profile`) decide the default tier per role, resolved as "direct user grant > role > everyone".
+
+If no models are configured in the console, employees see an empty catalog and enter their own provider API keys. The open-source build ships no vendor credentials — bring your own API key and configure it in the console.
 
 ---
 
@@ -246,13 +282,17 @@ This is by design: the open-source build ships no vendor credentials. Centralise
 - [ ] `POINTER_ADMIN_OAUTH_SECRET` set and identical to the client build's value
 - [ ] `POINTER_ADMIN_BOOTSTRAP_USER` / `PASSWORD` set, account can log in
 - [ ] `POINTER_ADMIN_STATIC_DIR` points at the frontend output, home page renders
-- [ ] `POINTER_ADMIN_DATA_DIR` writable (installer uploads need it)
-- [ ] Backup strategy for the database (single SQLite file / regular PG backups)
+- [ ] `POINTER_ADMIN_DATA_DIR` writable (skill/plugin packages, conversation snapshots, installer uploads)
+- [ ] `POINTER_ADMIN_PUBLIC_BASE` set (update manifest and download links need it)
+- [ ] `POINTER_ADMIN_MASTER_KEY` set and identical across instances when running multiple instances or planning a migration
+- [ ] Backup strategy for the database (single SQLite file / regular PG or MySQL backups)
 - [ ] Client build log shows `POINTER_EDITION=managed` with the domain baked
 - [ ] A `.pub` sits next to the signing key, so the build embeds your own public key
-- [ ] At least one **signed** installer uploaded
+- [ ] At least one **signed (`.sig`) updater package** and one installer uploaded
 - [ ] Client login redirects to your control-plane domain
 - [ ] Client "Balance" link points at your control plane
+- [ ] If using the unified catalog: providers/models granted, and models priced
+- [ ] If the server needs isolation: a sandbox runtime is configured (Docker container isolation, or envd + Cube for a separate kernel per user)
 - [ ] Unneeded features disabled (captcha can be off on an intranet)
 
 ---
@@ -265,8 +305,10 @@ This is by design: the open-source build ships no vendor credentials. Centralise
 | Service is up but nobody can log in | Was the bootstrap account set; does the log contain the warning |
 | Logged in, then immediately dropped | `POINTER_ADMIN_COOKIE_SECURE` versus HTTPS; is the proxy forwarding `X-Forwarded-Proto` |
 | Client login goes to the vendor domain | `POINTER_API_BASE` did not apply at build time; check the build log |
-| Always says "up to date" | Signing public key mismatch, or the installer is unsigned |
+| Always says "up to date" | Signing public key mismatch, or the updater package has no `.sig` |
 | Client reports a token-exchange failure | The control plane's `OAUTH_SECRET` does not match the client's |
+| Employees cannot see enterprise models | Are the provider/model granted, is the model priced, is it enabled |
+| Model keys fail to decrypt after migration or a new instance | Is `POINTER_ADMIN_MASTER_KEY` identical; without it keys only decrypt on the original machine |
 
 ---
 

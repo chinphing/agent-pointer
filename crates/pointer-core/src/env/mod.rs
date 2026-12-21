@@ -537,6 +537,15 @@ pub fn user_tier_is_local(session_user_id: &str) -> bool {
 pub trait Environment: Send + Sync {
     fn kind(&self) -> EnvKind;
 
+    /// 后端默认进程环境里是否已有某个变量（例如 envd 的 `default_env` 里的
+    /// `LANG`）。local / 没有默认环境的后端返回 `false`。
+    ///
+    /// 控制台 PTY 用它判断是否还需要补 `LANG=C.UTF-8`：容器镜像已经带了
+    /// locale 就不要再覆盖；Remote 等默认环境为空的后端仍保留兜底。
+    fn has_default_env(&self, _key: &str) -> bool {
+        false
+    }
+
     /// **便宜**的存活检查：后端资源还在不在（容器类后端 = 容器还在跑）。
     ///
     /// 只做一次 `docker inspect`（5 秒缓存），**不发任何网络请求**。执行前检查与

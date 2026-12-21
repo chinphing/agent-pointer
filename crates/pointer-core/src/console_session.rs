@@ -582,7 +582,15 @@ fn spawn_console_session(
         }
     }
     spec.env.push(("TERM".to_string(), "xterm-256color".to_string()));
-    if env.kind() != crate::env::EnvKind::Local {
+    // 容器镜像已有 locale 就沿用；只有 default_env 和本次 overlay 都没有 LANG
+    // 时才补 UTF-8 兜底（Remote / 旧镜像）。
+    if env.kind() != crate::env::EnvKind::Local
+        && !env.has_default_env("LANG")
+        && !spec
+            .env
+            .iter()
+            .any(|(key, value)| key == "LANG" && !value.is_empty())
+    {
         spec.env.push(("LANG".to_string(), "C.UTF-8".to_string()));
     }
     let pty = env.pty_open(spec)?;
@@ -717,6 +725,147 @@ mod tests {
     /// 显式宿主环境：单测不依赖部署档位配置（真实解析见 `console_env_plan` 用例）。
     fn host_env(root: &Path) -> Arc<dyn crate::env::Environment> {
         Arc::new(crate::env::LocalEnv::new(root.to_path_buf()))
+    }
+
+    /// 捕获 `pty_open` 收到的 PtySpec 的非 Local 环境替身。
+    struct CapturePtyEnv {
+        inner: Arc<dyn crate::env::Environment>,
+        default_env_has_lang: bool,
+        captured: Arc<std::sync::Mutex<Option<crate::env::PtySpec>>>,
+    }
+
+    impl CapturePtyEnv {
+        fn new(
+            default_env_has_lang: bool,
+        ) -> (Self, Arc<std::sync::Mutex<Option<crate::env::PtySpec>>>) {
+            let captured = Arc::new(std::sync::Mutex::new(None));
+            (
+                Self {
+                    inner: crate::env::test_denied_env(),
+                    default_env_has_lang,
+                    captured: captured.clone(),
+                },
+                captured,
+            )
+        }
+    }
+
+    impl crate::env::Environment for CapturePtyEnv {
+        fn kind(&self) -> crate::env::EnvKind {
+            crate::env::EnvKind::Headless
+        }
+
+        fn has_default_env(&self, key: &str) -> bool {
+            key == "LANG" && self.default_env_has_lang
+        }
+
+        fn workspace_root(&self) -> &Path {
+            self.inner.workspace_root()
+        }
+
+        fn skills_root(&self) -> &Path {
+            self.inner.skills_root()
+        }
+
+        fn home_root(&self) -> &Path {
+            self.inner.home_root()
+        }
+
+        fn data_root(&self) -> &Path {
+            self.inner.data_root()
+        }
+
+        fn capabilities(&self) -> crate::env::Capabilities {
+            self.inner.capabilities()
+        }
+
+        fn path_map(&self) -> &crate::env::PathMap {
+            self.inner.path_map()
+        }
+
+        fn exec(
+            &self,
+            argv: &[String],
+            opts: crate::env::ExecOptions,
+        ) -> anyhow::Result<crate::env::ExecOutput> {
+            self.inner.exec(argv, opts)
+        }
+
+        fn spawn(
+            &self,
+            argv: &[String],
+            opts: crate::env::SpawnOptions,
+        ) -> anyhow::Result<Box<dyn crate::env::ChildHandle>> {
+            self.inner.spawn(argv, opts)
+        }
+
+        fn read_file(&self, path: &Path) -> anyhow::Result<Vec<u8>> {
+            self.inner.read_file(path)
+        }
+
+        fn write_file(&self, path: &Path, data: &[u8]) -> anyhow::Result<()> {
+            self.inner.write_file(path, data)
+        }
+
+        fn create_new(&self, path: &Path, data: &[u8]) -> anyhow::Result<()> {
+            self.inner.create_new(path, data)
+        }
+
+        fn list_dir(&self, path: &Path) -> anyhow::Result<Vec<crate::env::DirEntry>> {
+            self.inner.list_dir(path)
+        }
+
+        fn metadata(&self, path: &Path) -> anyhow::Result<crate::env::FileMetadata> {
+            self.inner.metadata(path)
+        }
+
+        fn canonicalize(&self, path: &Path) -> anyhow::Result<std::path::PathBuf> {
+            self.inner.canonicalize(path)
+        }
+
+        fn create_dir_all(&self, path: &Path) -> anyhow::Result<()> {
+            self.inner.create_dir_all(path)
+        }
+
+        fn read_to_string(&self, path: &Path) -> anyhow::Result<String> {
+            self.inner.read_to_string(path)
+        }
+
+        fn open_reader(&self, path: &Path) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
+            self.inner.open_reader(path)
+        }
+
+        fn walk(
+            &self,
+            root: &Path,
+            opts: crate::env::WalkOptions,
+        ) -> anyhow::Result<Vec<crate::env::WalkEntry>> {
+            self.inner.walk(root, opts)
+        }
+
+        fn remove_file(&self, path: &Path) -> anyhow::Result<()> {
+            self.inner.remove_file(path)
+        }
+
+        fn remove_dir_all(&self, path: &Path) -> anyhow::Result<()> {
+            self.inner.remove_dir_all(path)
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> anyhow::Result<()> {
+            self.inner.rename(from, to)
+        }
+
+        fn set_executable(&self, path: &Path) -> anyhow::Result<()> {
+            self.inner.set_executable(path)
+        }
+
+        fn pty_open(
+            &self,
+            spec: crate::env::PtySpec,
+        ) -> anyhow::Result<Box<dyn crate::env::PtyHandle>> {
+            *self.captured.lock().expect("capture pty spec") = Some(spec);
+            anyhow::bail!("capture pty spec: stop before spawning a real shell")
+        }
     }
 
     /// 沙箱部署配置（desktop + docker），`[auth] admins = ["admin"]`。
@@ -1056,6 +1205,93 @@ mod tests {
         );
         // 已经移除 → close 幂等返回 false。
         assert!(!manager.close(&info.id));
+    }
+
+    /// 控制台 PTY 的 locale：default_env 已有 LANG（容器镜像 locale）时沿用；
+    /// default_env 为空（Remote / 旧镜像）时才补 `LANG=C.UTF-8` 兜底。
+    #[test]
+    fn console_pty_spec_only_falls_back_to_utf8_when_lang_missing() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let dir = tempfile::tempdir().expect("workspace");
+        let info = || ConsoleSessionInfo {
+            id: "locale-test".into(),
+            workspace_root: dir.path().to_str().expect("utf8 path").into(),
+            cwd: dir.path().to_str().expect("utf8 path").into(),
+            label: "locale-test".into(),
+            conversation_id: format!("conv-console-locale-{}", uuid::Uuid::new_v4()),
+        };
+
+        let (env, captured) = CapturePtyEnv::new(true);
+        let err = match spawn_console_session(Arc::new(env), info(), "test-user", 100, 40) {
+            Ok(_) => panic!("fake pty 应返回捕获错误"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("capture pty spec"), "{err:#}");
+        let spec = captured
+            .lock()
+            .expect("captured spec")
+            .take()
+            .expect("pty spec");
+        assert!(
+            !spec.env.iter().any(|(key, _)| key == "LANG"),
+            "default_env 已有 LANG 时不该再补 C.UTF-8: {:?}",
+            spec.env
+        );
+
+        let (env, captured) = CapturePtyEnv::new(false);
+        let err = match spawn_console_session(Arc::new(env), info(), "test-user", 100, 40) {
+            Ok(_) => panic!("fake pty 应返回捕获错误"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("capture pty spec"), "{err:#}");
+        let spec = captured
+            .lock()
+            .expect("captured spec")
+            .take()
+            .expect("pty spec");
+        assert!(
+            spec.env
+                .iter()
+                .any(|(key, value)| key == "LANG" && value == "C.UTF-8"),
+            "default_env 没有 LANG 时应补 C.UTF-8: {:?}",
+            spec.env
+        );
+
+        // 用户 terminalEnvOverrides 里的 LANG 也不能被兜底覆盖。
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert("LANG".to_string(), "zh_CN.UTF-8".to_string());
+        let overlay = crate::models::UserRuntimeOverlay {
+            terminal_env_overrides: Some(overrides),
+            ..Default::default()
+        };
+        crate::storage::save_user_runtime_overlay("test-user", &overlay)
+            .expect("save user runtime overlay");
+        let (env, captured) = CapturePtyEnv::new(false);
+        let err = match spawn_console_session(Arc::new(env), info(), "test-user", 100, 40) {
+            Ok(_) => panic!("fake pty 应返回捕获错误"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("capture pty spec"), "{err:#}");
+        let spec = captured
+            .lock()
+            .expect("captured spec")
+            .take()
+            .expect("pty spec");
+        assert!(
+            spec.env
+                .iter()
+                .any(|(key, value)| key == "LANG" && value == "zh_CN.UTF-8"),
+            "用户覆盖的 LANG 应保留: {:?}",
+            spec.env
+        );
+        assert!(
+            !spec
+                .env
+                .iter()
+                .any(|(key, value)| key == "LANG" && value == "C.UTF-8"),
+            "用户覆盖 LANG 时不该再补 C.UTF-8: {:?}",
+            spec.env
+        );
     }
 
     /// Verifies the PTY input path accepts UTF-8 CJK: write a Chinese echo and

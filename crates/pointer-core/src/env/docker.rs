@@ -1794,7 +1794,14 @@ fn tier_kind(tier: super::provider::Tier) -> EnvKind {
 /// envd 以 root 启动，子进程沿用它的 `HOME=/root`，但命令实际以 `pointer`
 /// 身份执行（文件属主是 pointer）。不显式给 HOME，`~` 就指向 /root，
 /// 用户级缓存（npm / pip / git config）全会写到容器层，重建即丢。
-fn base_default_env(tier: super::provider::Tier) -> BTreeMap<String, String> {
+///
+/// 另外 envd 的 `Process/Start` 只用请求里的 `envs`，**不继承容器 ENV**：
+/// 镜像里构建时写死的 `LANG` / `LC_ALL` / `LANGUAGE` / `POINTER_UI_LANG`
+/// 必须由调用方透传进来，否则终端里的命令会退回 POSIX/C locale。
+fn base_default_env(
+    tier: super::provider::Tier,
+    locale_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), crate::env::mounts::GUEST_HOME.to_string());
     env.insert("USER".to_string(), "pointer".to_string());
@@ -1802,7 +1809,58 @@ fn base_default_env(tier: super::provider::Tier) -> BTreeMap<String, String> {
     if tier == super::provider::Tier::Desktop {
         env.insert("DISPLAY".to_string(), ":99".to_string());
     }
+    for key in LOCALE_ENV_KEYS {
+        if let Some(value) = locale_env.get(key).filter(|v| !v.is_empty()) {
+            env.insert(key.to_string(), value.clone());
+        }
+    }
     env
+}
+
+const LOCALE_ENV_KEYS: [&str; 4] = ["LANG", "LC_ALL", "LANGUAGE", "POINTER_UI_LANG"];
+
+/// 从 `docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}'`
+/// 的输出里挑出 locale 变量；空值不传（避免覆盖 envd 默认行为）。
+fn parse_locale_env(stdout: &str) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for line in stdout.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        if LOCALE_ENV_KEYS.contains(&key) && !value.is_empty() {
+            env.insert(key.to_string(), value.to_string());
+        }
+    }
+    env
+}
+
+/// 读取容器 `Config.Env` 里的 locale（镜像构建时由 `POINTER_SANDBOX_LANG`
+/// 写进 `ENV`）。失败只告警并返回空表：不能因为读不到语言变量就阻断连接。
+fn container_locale_env(program: &str, name: &str, timeout: Duration) -> BTreeMap<String, String> {
+    let out = match run_docker_cmd(
+        program,
+        &[
+            "inspect",
+            "-f",
+            "{{range .Config.Env}}{{println .}}{{end}}",
+            name,
+        ],
+        timeout,
+    ) {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            log::warn!(
+                "docker: 读取容器 {name} 的 locale 失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            return BTreeMap::new();
+        }
+        Err(error) => {
+            log::warn!("docker: 读取容器 {name} 的 locale 失败：{error:#}");
+            return BTreeMap::new();
+        }
+    };
+    parse_locale_env(&String::from_utf8_lossy(&out.stdout))
 }
 
 #[cfg(test)]
@@ -1850,7 +1908,11 @@ fn connect_dataplane(
         })?;
         let url = format!("http://127.0.0.1:{port}");
         log::info!("docker: connecting envd dataplane container={container} url={url}");
-        let default_env = base_default_env(tier);
+        let locale_env = container_locale_env(&program, &container, port_timeout);
+        if !locale_env.is_empty() {
+            log::info!("docker: container locale env={locale_env:?}");
+        }
+        let default_env = base_default_env(tier, &locale_env);
         let kind = tier_kind(tier);
         let capabilities = match tier {
             super::provider::Tier::Desktop => Capabilities::desktop(),
@@ -2171,14 +2233,63 @@ mod tests {
     /// 命令以 pointer 身份跑，`HOME` 必须是它的 home，不能是 envd 的 /root。
     #[test]
     fn base_default_env_points_home_at_the_sandbox_user() {
-        let desktop = base_default_env(super::super::provider::Tier::Desktop);
+        let locale = BTreeMap::new();
+        let desktop = base_default_env(super::super::provider::Tier::Desktop, &locale);
         assert_eq!(desktop.get("HOME").map(String::as_str), Some("/home/pointer"));
         assert_eq!(desktop.get("USER").map(String::as_str), Some("pointer"));
         assert_eq!(desktop.get("DISPLAY").map(String::as_str), Some(":99"));
 
-        let headless = base_default_env(super::super::provider::Tier::Headless);
+        let headless = base_default_env(super::super::provider::Tier::Headless, &locale);
         assert_eq!(headless.get("HOME").map(String::as_str), Some("/home/pointer"));
         assert!(!headless.contains_key("DISPLAY"), "无桌面档位不该有 DISPLAY");
+    }
+
+    /// envd 不继承容器 ENV：镜像构建时写死的 locale 必须显式透传进默认环境。
+    #[test]
+    fn base_default_env_passes_through_image_locale() {
+        let mut locale = BTreeMap::new();
+        locale.insert("LANG".into(), "zh_CN.UTF-8".into());
+        locale.insert("LC_ALL".into(), "zh_CN.UTF-8".into());
+        locale.insert("LANGUAGE".into(), "zh_CN".into());
+        locale.insert("POINTER_UI_LANG".into(), "zh-CN".into());
+
+        let env = base_default_env(super::super::provider::Tier::Headless, &locale);
+        assert_eq!(env.get("LANG").map(String::as_str), Some("zh_CN.UTF-8"));
+        assert_eq!(env.get("LC_ALL").map(String::as_str), Some("zh_CN.UTF-8"));
+        assert_eq!(env.get("LANGUAGE").map(String::as_str), Some("zh_CN"));
+        assert_eq!(env.get("POINTER_UI_LANG").map(String::as_str), Some("zh-CN"));
+    }
+
+    #[test]
+    fn parse_locale_env_keeps_only_non_empty_locale_vars() {
+        let parsed = parse_locale_env(
+            "PATH=/usr/bin\nLANG=zh_CN.UTF-8\nLC_ALL=\nLANGUAGE=zh_CN\nPOINTER_UI_LANG=zh-CN\nHOME=/home/pointer\n",
+        );
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.get("LANG").map(String::as_str), Some("zh_CN.UTF-8"));
+        assert_eq!(parsed.get("LANGUAGE").map(String::as_str), Some("zh_CN"));
+        assert_eq!(parsed.get("POINTER_UI_LANG").map(String::as_str), Some("zh-CN"));
+        assert!(!parsed.contains_key("LC_ALL"));
+        assert!(!parsed.contains_key("PATH"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn container_locale_env_reads_docker_inspect_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker_script(
+            dir.path(),
+            "printf 'PATH=/usr/bin\\nLANG=zh_CN.UTF-8\\nLC_ALL=zh_CN.UTF-8\\nLANGUAGE=zh_CN\\nPOINTER_UI_LANG=zh-CN\\n'",
+        );
+        let env = container_locale_env(
+            docker.to_str().unwrap(),
+            "pointer-sbx-test",
+            DOCKER_LIFECYCLE_TIMEOUT,
+        );
+        assert_eq!(env.get("LANG").map(String::as_str), Some("zh_CN.UTF-8"));
+        assert_eq!(env.get("LC_ALL").map(String::as_str), Some("zh_CN.UTF-8"));
+        assert_eq!(env.get("LANGUAGE").map(String::as_str), Some("zh_CN"));
+        assert_eq!(env.get("POINTER_UI_LANG").map(String::as_str), Some("zh-CN"));
     }
 
     #[test]

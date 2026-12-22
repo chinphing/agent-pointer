@@ -125,6 +125,13 @@ export const ROUTES: AdminRoute[] = [
     order: 40,
   },
   {
+    path: '/me/tokens',
+    titleKey: 'nav.meTokens',
+    component: () => import('./pages/me/Tokens.vue'),
+    section: 'account',
+    order: 50,
+  },
+  {
     path: '/admin/overview',
     titleKey: 'nav.overview',
     component: Overview,

@@ -48,7 +48,7 @@ pub struct Resource {
     pub current_version_id: Option<String>,
     /// `optional`（默认）/ `default_on`：下发后客户端是否默认启用。
     pub activation: String,
-    /// 技能落盘库：`org`（企业共享只读，默认）/ `user`（员工个人可写）。
+    /// 技能落盘库：`user`（员工个人可写，默认）/ `org`（企业共享只读）。
     ///
     /// 列名是 `skill_library`：`library` 在 MySQL 9 是保留字，做不了列名。
     pub skill_library: String,
@@ -87,7 +87,7 @@ fn map_resource(row: &AnyRow) -> Result<Resource> {
 pub const ACTIVATION_OPTIONAL: &str = "optional";
 pub const ACTIVATION_DEFAULT_ON: &str = "default_on";
 
-/// Skill library：`org`（默认，企业共享只读）/ `user`（下发到员工可写库）。
+/// Skill library：`user`（默认，下发到员工可写库）/ `org`（企业共享只读）。
 pub const LIBRARY_ORG: &str = "org";
 pub const LIBRARY_USER: &str = "user";
 
@@ -103,10 +103,10 @@ pub fn normalize_activation(raw: &str) -> Result<String> {
 
 pub fn normalize_library(raw: &str) -> Result<String> {
     match raw.trim() {
-        "" | LIBRARY_ORG => Ok(LIBRARY_ORG.to_string()),
-        LIBRARY_USER => Ok(LIBRARY_USER.to_string()),
+        "" | LIBRARY_USER => Ok(LIBRARY_USER.to_string()),
+        LIBRARY_ORG => Ok(LIBRARY_ORG.to_string()),
         other => Err(anyhow!(
-            "library 只能是 {LIBRARY_ORG} 或 {LIBRARY_USER}，收到 {other}"
+            "library 只能是 {LIBRARY_USER} 或 {LIBRARY_ORG}，收到 {other}"
         )),
     }
 }
@@ -217,10 +217,17 @@ pub async fn create(
 
     let id = random_id();
     let now = now_ts();
+    // 技能落盘库默认 `user`；其他类型该列无意义，保持旧值 `org`。
+    let library = if kind == KIND_SKILL {
+        LIBRARY_USER
+    } else {
+        LIBRARY_ORG
+    };
     let sql = store.sql(
         "INSERT INTO resources (id, tenant_id, kind, slug, name, description, parent_id,
-                                enabled, payload_json, secret_enc, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                                enabled, payload_json, secret_enc, created_at, updated_at,
+                                skill_library)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
     );
     sqlx::query::<Any>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&id)
@@ -234,6 +241,7 @@ pub async fn create(
         .bind(secret.map(|s| s.as_str().to_string()))
         .bind(now)
         .bind(now)
+        .bind(library)
         .execute(store.pool())
         .await?;
 
@@ -644,22 +652,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn library_defaults_org_and_is_validated() {
+    async fn library_defaults_user_and_is_validated() {
         let store = store().await;
         let skill = create_skill(&store, "notes").await;
-        assert_eq!(skill.skill_library, LIBRARY_ORG);
+        assert_eq!(skill.skill_library, LIBRARY_USER);
 
-        set_library(&store, &skill.id, LIBRARY_USER)
+        set_library(&store, &skill.id, LIBRARY_ORG)
             .await
             .expect("set");
         let reloaded = get(&store, &skill.id).await.expect("get").expect("some");
-        assert_eq!(reloaded.skill_library, LIBRARY_USER);
+        assert_eq!(reloaded.skill_library, LIBRARY_ORG);
 
         let err = set_library(&store, &skill.id, "shared")
             .await
             .expect_err("shared 不支持");
         assert!(err.to_string().contains("library"));
-        assert_eq!(normalize_library("").expect("empty"), LIBRARY_ORG);
+        assert_eq!(normalize_library("").expect("empty"), LIBRARY_USER);
+        assert_eq!(normalize_library(" org ").expect("org"), LIBRARY_ORG);
     }
 
     async fn create_skill(store: &AdminStore, slug: &str) -> Resource {

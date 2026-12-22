@@ -483,7 +483,7 @@ async fn list_packages(
             "description": description,
             "pluginId": plugin_id,
             "activation": resource.activation,
-            // Skills only; plugins ignore. Default `org` for older rows.
+            // Skills only; plugins ignore. Older rows may still carry `org`.
             "library": if kind == KIND_SKILL {
                 resource.skill_library.clone()
             } else {

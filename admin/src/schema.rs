@@ -15,7 +15,7 @@ use sqlx::{Any, Row};
 use crate::db::{now_ts, AdminStore, Backend};
 use crate::rbac;
 
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 pub const DEFAULT_TENANT: &str = "default";
 
 const DDL_V1: &[&str] = &[
@@ -354,12 +354,35 @@ const DDL_V15: &[&str] = &[
 /// 每次上报都带同一个值，所以先到后到、重试、丢包都不会影响判定。
 ///
 /// 产品决定不做历史兼容，旧表直接丢弃。
-/// v17：技能「落盘库」——`org`（共享只读，默认）/ `user`（员工可写个人库）。
+/// v17：技能「落盘库」——`user`（员工可写个人库，新建默认）/ `org`（共享只读）。
+///
+/// 列默认值保持 `org`：v16 老库补列时不能改动已有行的落盘库；
+/// 新建技能由 `resources::create` 显式写入 `user`。
 ///
 /// 列名不能用 `library`：MySQL 9 把它列进 `information_schema.KEYWORDS`
 /// （`RESERVED = 1`），`ADD COLUMN library …` 直接报 1064 语法错误。
 const DDL_V17: &[&str] = &[
     "ALTER TABLE resources ADD COLUMN skill_library VARCHAR(16) NOT NULL DEFAULT 'org'",
+];
+
+/// v19：API 令牌（控制台之外的脚本 / CI 用 Bearer 调发布接口）。
+///
+/// 库里只存 sha256(明文) 与可辨认的前缀，明文只在创建时返回一次。
+const DDL_V19: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS api_tokens (
+        id           VARCHAR(64) PRIMARY KEY,
+        tenant_id    VARCHAR(64) NOT NULL DEFAULT 'default',
+        user_id      VARCHAR(64) NOT NULL,
+        name         VARCHAR(128) NOT NULL,
+        token_prefix VARCHAR(32) NOT NULL DEFAULT '',
+        token_hash   VARCHAR(64) NOT NULL,
+        scopes       TEXT$1024 NOT NULL DEFAULT '[]',
+        created_at   BIGINT NOT NULL,
+        expires_at   BIGINT,
+        last_used_at BIGINT,
+        CONSTRAINT uq_api_tokens_hash UNIQUE (token_hash),
+        CONSTRAINT fk_api_tokens_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )",
 ];
 
 const DDL_V16: &[&str] = &[
@@ -662,6 +685,16 @@ pub async fn migrate(store: &AdminStore) -> Result<()> {
                 .context("apply admin schema v18: rename resources.library -> skill_library")?;
         }
         write_version(store, 18).await?;
+    }
+
+    if read_version(store).await? < 19 {
+        for stmt in DDL_V19 {
+            store
+                .exec(&adapt(stmt, store.backend))
+                .await
+                .with_context(|| format!("apply admin schema v19: {}", first_line(stmt)))?;
+        }
+        write_version(store, 19).await?;
     }
 
     // 私有仓的迁移段：版本号从 9000 起，与开源仓的 1..n 互不干扰。

@@ -86,16 +86,16 @@ async fn smoke_against_configured_backend() {
     )
     .await
     .expect("create skill resource");
-    // 建行时不写这一列，取的是列默认值。
-    assert_eq!(skill.skill_library, resources::LIBRARY_ORG);
-    resources::set_library(&store, &skill.id, resources::LIBRARY_USER)
+    // 新建技能默认落到 user 库。
+    assert_eq!(skill.skill_library, resources::LIBRARY_USER);
+    resources::set_library(&store, &skill.id, resources::LIBRARY_ORG)
         .await
         .expect("set skill library");
     let reloaded = resources::get(&store, &skill.id)
         .await
         .expect("get skill")
         .expect("skill row");
-    assert_eq!(reloaded.skill_library, resources::LIBRARY_USER);
+    assert_eq!(reloaded.skill_library, resources::LIBRARY_ORG);
 
     // 老库模拟（一）：已经升到 v17 的库（SQLite / PostgreSQL 才可能），列名还是
     // `library`。迁移要按「列是否存在」判定并改名，且不丢数据。
@@ -118,7 +118,7 @@ async fn smoke_against_configured_backend() {
             .expect("skill row after rename");
         assert_eq!(
             migrated.skill_library,
-            resources::LIBRARY_USER,
+            resources::LIBRARY_ORG,
             "改名后取值不变"
         );
         assert_eq!(

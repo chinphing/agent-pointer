@@ -6,8 +6,10 @@ pub mod conversations;
 pub mod error;
 pub mod guard;
 pub mod insight;
+pub mod market;
 pub mod resources;
 pub mod roles;
+pub mod tokens;
 pub mod users;
 
 use axum::extract::DefaultBodyLimit;
@@ -30,6 +32,23 @@ pub fn router(state: Shared) -> Router<Shared> {
         .route(
             "/api/admin/me/password",
             post(auth::change_my_password).login_only(&state),
+        )
+        .route(
+            "/api/admin/tokens",
+            get(tokens::list_tokens)
+                .post(tokens::create_token)
+                .login_only(&state),
+        )
+        .route(
+            "/api/admin/tokens/:id",
+            delete(tokens::revoke_token).login_only(&state),
+        )
+        .route(
+            "/api/admin/market/publish",
+            // 技能 / 插件包上限 20 MiB，额外留 1 MiB 给 multipart 边界与表单字段。
+            post(market::publish).login_only(&state).layer(DefaultBodyLimit::max(
+                crate::versions::MAX_ZIP_BYTES + 1024 * 1024,
+            )),
         )
         .route(
             "/api/admin/users",

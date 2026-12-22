@@ -359,6 +359,7 @@ mod tests {
             },
             permissions: perms.iter().map(|p| p.to_string()).collect::<HashSet<_>>(),
             roles: Vec::new(),
+            via_token: None,
         }
     }
 

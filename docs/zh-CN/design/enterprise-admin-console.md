@@ -397,7 +397,7 @@ M2 需要「不同部门不同档位」时，改成多条 + `resource_grants`，
 档位改动同样参与 `model_catalog_hash`，员工下一轮对话生效。
 
 技能下发复用同一模式（M1）：`resources` 的 `skill` 行 + `dir_hash` + `library`
-（`org` 默认 / `user`）→ 员工端拉取 zip →
+（`user` 默认 / `org`）→ 员工端拉取 zip →
 `library=org` 写入 `{app_data}/org-skills/`（Docker `:ro` 叠挂 guest `skills/org`；
 Local 物化到用户树）→ provenance `Org`；
 `library=user` 写入 `{app_data}/user-skills-dist/` 再物化到 `skills/user`
@@ -665,8 +665,8 @@ MySQL → `VARCHAR(n)`，SQLite / PostgreSQL → `TEXT`（不引入长度上限�
 - 技能另有「落盘库」字段（JSON 字段 `library`；库列 `skill_library`，schema v17 建列、v18 改名）：
   | `library` | 语义 |
   | --- | --- |
-  | `org`（默认） | 企业共享只读桶（容器叠挂 / Local 物化到 `skills/org`） |
-  | `user` | 下发到员工可写个人库 `skills/user` |
+  | `user`（默认） | 下发到员工可写个人库 `skills/user` |
+  | `org` | 企业共享只读桶（容器叠挂 / Local 物化到 `skills/org`） |
   客户端落地：`sync` 写 `.org_policy.json`（`defaultOn` 列表），`manifest_to_skill` 标记
   `defaultEnabled`，`resolve_skill_ids` 在**没有 override** 时把默认启用项补进列表；
   前端 `agentDefaultSkillIds` 用同一规则，保证界面与运行时一致。

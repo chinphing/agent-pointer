@@ -163,6 +163,52 @@ fn normalize_version(raw: &str) -> Result<String> {
     Ok(version.to_string())
 }
 
+/// 解析严格的 X.Y.Z 版本号；非三段数字（或带前导 0）返回 None。
+fn parse_semver_parts(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.');
+    let major = parse_semver_part(parts.next()?)?;
+    let minor = parse_semver_part(parts.next()?)?;
+    let patch = parse_semver_part(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn parse_semver_part(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // 拒绝 `01` 这类非规范写法，避免把旧数据当成另一个版本参与比较。
+    if raw.len() > 1 && raw.starts_with('0') {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+/// 下一个 patch 版本号：新资源从 `1.0.0` 起；否则取现有 X.Y.Z 数值最大者，
+/// patch 位 +1（若候选已存在则继续 +1）。非 X.Y.Z 版本号忽略。
+pub fn next_patch_version(existing: &[String]) -> String {
+    let max = existing
+        .iter()
+        .filter_map(|v| parse_semver_parts(v.trim()))
+        .max();
+    let Some((major, minor, patch)) = max else {
+        return "1.0.0".to_string();
+    };
+    let mut next_patch = patch;
+    loop {
+        let Some(bumped) = next_patch.checked_add(1) else {
+            return format!("{major}.{minor}.{next_patch}");
+        };
+        next_patch = bumped;
+        let candidate = format!("{major}.{minor}.{next_patch}");
+        if !existing.iter().any(|v| v.trim() == candidate) {
+            return candidate;
+        }
+    }
+}
+
 fn blob_rel_path(resource_id: &str, version: &str) -> String {
     format!("skills/{resource_id}/{version}.zip")
 }
@@ -474,6 +520,36 @@ mod tests {
         assert_eq!(summary.size_bytes, zip.len() as i64);
         assert_eq!(summary.dir_hash.len(), 64);
         assert_eq!(summary.dir_hash, sha256_hex(&zip));
+    }
+
+    #[test]
+    fn next_patch_version_starts_at_one_zero_zero() {
+        assert_eq!(next_patch_version(&[]), "1.0.0");
+        // 非 X.Y.Z 版本号不参与计算
+        let only_weird = vec!["v2".to_string(), "latest".to_string(), "1.0".to_string()];
+        assert_eq!(next_patch_version(&only_weird), "1.0.0");
+    }
+
+    #[test]
+    fn next_patch_version_bumps_max_patch_and_skips_taken() {
+        let existing = vec!["1.0.0".to_string()];
+        assert_eq!(next_patch_version(&existing), "1.0.1");
+
+        let mixed = vec![
+            "1.0.9".to_string(),
+            "1.2.3".to_string(),
+            "1.1.9".to_string(),
+            "v9.9.9".to_string(),
+        ];
+        assert_eq!(next_patch_version(&mixed), "1.2.4");
+
+        // 候选已存在（如历史里跳着传过）时继续 +1
+        let gap = vec![
+            "1.0.0".to_string(),
+            "1.0.1".to_string(),
+            "1.0.2".to_string(),
+        ];
+        assert_eq!(next_patch_version(&gap), "1.0.3");
     }
 
     #[test]

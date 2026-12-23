@@ -1824,6 +1824,8 @@ pub fn release_for_deleted_conversation(conversation_id: &str) {
     if cid.is_empty() {
         return;
     }
+    // 会话结束：清掉该会话在内存里的 deferred 工具已加载集合。
+    crate::tools::clear_loaded_for_deleted_conversation(cid);
     match binding_for(cid) {
         Some(cache_id) if cache_id.starts_with("u:") => detach_conversation(cid),
         _ => release(cid),

@@ -36,11 +36,20 @@ fn expand_tool_messages_for_openai_request(msgs: &[ChatMessage]) -> Vec<ChatMess
                         j += 1;
                     }
                     let following = &msgs[(i + 1)..j];
-                    let mut by_id: HashMap<String, String> = HashMap::new();
+                    // 工具结果行可能带 MCP 图片（`images_base64`），重放时一并保留。
+                    type ToolReplayEntry = (String, Option<Vec<String>>, Option<Vec<String>>);
+                    let mut by_id: HashMap<String, ToolReplayEntry> = HashMap::new();
                     for tm in following {
                         if let Some(id) = &tm.tool_call_id {
                             if !id.is_empty() {
-                                by_id.insert(id.clone(), tm.content.clone());
+                                by_id.insert(
+                                    id.clone(),
+                                    (
+                                        tm.content.clone(),
+                                        tm.images_base64.clone(),
+                                        tm.image_slot_labels.clone(),
+                                    ),
+                                );
                             }
                         }
                     }
@@ -50,10 +59,10 @@ fn expand_tool_messages_for_openai_request(msgs: &[ChatMessage]) -> Vec<ChatMess
                         if tool_registry_base_name(&tc.name) == "response" {
                             continue;
                         }
-                        let content = by_id
+                        let (content, images_base64, image_slot_labels) = by_id
                             .get(tc.id.as_str())
                             .cloned()
-                            .unwrap_or_else(|| synthetic_tool_content_for_replay(tc));
+                            .unwrap_or_else(|| (synthetic_tool_content_for_replay(tc), None, None));
                         out.push(ChatMessage {
                             turn_elapsed_ms: None,
                             id: format!("tool_{}", uuid::Uuid::new_v4().simple()),
@@ -74,8 +83,8 @@ fn expand_tool_messages_for_openai_request(msgs: &[ChatMessage]) -> Vec<ChatMess
                             agent_instance_id: None,
                             agent_name: None,
                             agent_trace: None,
-                            image_slot_labels: None,
-                            images_base64: None,
+                            image_slot_labels,
+                            images_base64,
                             computer_round_screen_rel_path: None,
                             ui_bindings: None,
                             context_state: None,
@@ -427,11 +436,51 @@ pub fn make_openai_messages_with_inject(
                     }
                     out.push(serde_json::Value::Object(obj));
                 }
-                Role::Tool => out.push(serde_json::json!({
-                    "role": "tool",
-                    "tool_call_id": m.tool_call_id.clone().unwrap_or_default(),
-                    "content": m.content
-                })),
+                Role::Tool => {
+                    let tool_call_id = m.tool_call_id.clone().unwrap_or_default();
+                    let imgs = m.images_base64.as_deref().filter(|v| !v.is_empty());
+                    match imgs {
+                        Some(imgs) if inline_vision => {
+                            let mut parts: Vec<serde_json::Value> = Vec::new();
+                            if !m.content.trim().is_empty() {
+                                parts.push(serde_json::json!({
+                                    "type": "text",
+                                    "text": m.content
+                                }));
+                            }
+                            for b64 in imgs {
+                                let mime = crate::agents::computer::vision::screen::image_data_url_mime_from_base64(b64);
+                                parts.push(serde_json::json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": format!("data:{mime};base64,{b64}") }
+                                }));
+                            }
+                            out.push(serde_json::json!({
+                                "role": "tool",
+                                "tool_call_id": tool_call_id,
+                                "content": parts
+                            }));
+                        }
+                        Some(_) => {
+                            log::warn!(
+                                "make_openai_messages: stripping {} inline tool image(s); model does not support vision",
+                                m.images_base64.as_ref().map(|v| v.len()).unwrap_or(0)
+                            );
+                            let mut flat = m.content.clone();
+                            flat = append_stripped_user_images_note(m, &mut flat);
+                            out.push(serde_json::json!({
+                                "role": "tool",
+                                "tool_call_id": tool_call_id,
+                                "content": flat
+                            }));
+                        }
+                        None => out.push(serde_json::json!({
+                            "role": "tool",
+                            "tool_call_id": tool_call_id,
+                            "content": m.content
+                        })),
+                    }
+                }
             }
         }
         if chunk_i == 0 && explicit_system_cache && out.len() > history_start {
@@ -1112,5 +1161,116 @@ mod make_openai_messages_tests {
         assert_eq!(sub[0]["role"], "assistant");
         assert_eq!(sub[1]["role"], "tool");
         assert_eq!(sub[1]["tool_call_id"], "call_save");
+    }
+
+    fn assistant_with_call(call_id: &str) -> ChatMessage {
+        let mut a = msg(Role::Assistant);
+        a.content = String::new();
+        a.tool_calls = Some(vec![ToolCall {
+            id: call_id.into(),
+            name: "mcp__srv__shot".into(),
+            arguments: "{}".into(),
+            status: "success".into(),
+            result: None,
+            error: None,
+            duration_ms: None,
+            risk_level: None,
+            display_label: None,
+            display_summary: None,
+            resolved_arguments: None,
+        }]);
+        a
+    }
+
+    fn tool_row(call_id: &str, content: &str) -> ChatMessage {
+        let mut t = msg(Role::Tool);
+        t.content = content.into();
+        t.tool_call_id = Some(call_id.into());
+        t.tool_name = Some("mcp__srv__shot".into());
+        t
+    }
+
+    #[test]
+    fn tool_message_with_images_uses_multipart_content() {
+        let assistant = assistant_with_call("call_img");
+        let mut tool = tool_row("call_img", "shot ok");
+        tool.images_base64 = Some(vec!["iVBORw0KGgo=".into()]);
+        tool.image_slot_labels = Some(vec!["[MCP image 1 (image/png)]".into()]);
+        let out = make_openai_messages(
+            &[assistant, tool],
+            &SystemPromptSections::default(),
+            false,
+            false,
+            true,
+            SUB_LOOP,
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1]["role"], "tool");
+        assert_eq!(out[1]["tool_call_id"], "call_img");
+        let content = out[1]["content"].as_array().expect("multipart tool content");
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "shot ok");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(
+            content[1]["image_url"]["url"].as_str().unwrap(),
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+    }
+
+    #[test]
+    fn tool_message_with_images_and_empty_text_only_has_image_parts() {
+        let assistant = assistant_with_call("call_img_only");
+        let mut tool = tool_row("call_img_only", "");
+        tool.images_base64 = Some(vec!["iVBORw0KGgo=".into()]);
+        let out = make_openai_messages(
+            &[assistant, tool],
+            &SystemPromptSections::default(),
+            false,
+            false,
+            true,
+            SUB_LOOP,
+        );
+        let content = out[1]["content"].as_array().expect("multipart tool content");
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "image_url");
+    }
+
+    #[test]
+    fn tool_message_without_vision_appends_stripped_note() {
+        let assistant = assistant_with_call("call_img_flat");
+        let mut tool = tool_row("call_img_flat", "shot ok");
+        tool.images_base64 = Some(vec!["iVBORw0KGgo=".into()]);
+        tool.image_slot_labels = Some(vec!["[MCP image 1 (image/png)]".into()]);
+        let out = make_openai_messages(
+            &[assistant, tool],
+            &SystemPromptSections::default(),
+            false,
+            false,
+            false,
+            SUB_LOOP,
+        );
+        assert_eq!(out[1]["role"], "tool");
+        let content = out[1]["content"].as_str().expect("string tool content");
+        assert!(content.contains("shot ok"), "{content}");
+        assert!(content.contains("[MCP image 1 (image/png)]"), "{content}");
+        assert!(content.contains("does not support vision"), "{content}");
+        assert!(!content.contains("iVBORw0KGgo="), "{content}");
+        assert!(out[1]["content"].as_array().is_none());
+    }
+
+    #[test]
+    fn tool_message_without_images_stays_plain_string() {
+        let assistant = assistant_with_call("call_plain");
+        let tool = tool_row("call_plain", "plain result");
+        let out = make_openai_messages(
+            &[assistant, tool],
+            &SystemPromptSections::default(),
+            false,
+            false,
+            true,
+            SUB_LOOP,
+        );
+        assert_eq!(out[1]["content"], "plain result");
     }
 }

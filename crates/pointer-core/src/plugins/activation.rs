@@ -16,7 +16,7 @@ use crate::skills::{external::load_skill_from_dir, SkillRegistry};
 use crate::tools::ToolRegistry;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 /// 插件规则注入 hook 的 override_key 前缀（每插件一个，可被重复注册替换）。
@@ -40,7 +40,11 @@ pub fn activate_plugin(
 ) -> Result<()> {
     deactivate_plugin(tools, skills, agents, extensions, hook_registry, &record.id);
     activate_tools(tools, record, env)?;
-    activate_skills(skills, record, env)?;
+    // 专家自带技能不进入全局常规技能集合：只在会话召唤时由
+    // `activate_plugin_catalog` 加载进回合 overlay。普通插件仍保持全局装配。
+    if !record.is_expert() {
+        activate_skills(skills, record, env)?;
+    }
     activate_agents(agents, record, env)?;
     activate_rules(extensions, record, env)?;
     crate::plugins::hooks::register_plugin_hooks(Some(env.as_ref()), hook_registry, record)?;
@@ -73,6 +77,20 @@ pub fn deactivate_plugin(
     );
 }
 
+/// 会话级召唤用：只把插件的 skills / agents 加载进**调用方给的**注册表。
+///
+/// 不改全局注册表，也不装配 tools / rules / hooks —— 插件的全局启用状态不受影响。
+pub fn activate_plugin_catalog(
+    skills: &SkillRegistry,
+    agents: &AgentRegistry,
+    record: &PluginRecord,
+    env: &Arc<dyn crate::env::Environment>,
+) -> Result<()> {
+    activate_skills(skills, record, env)?;
+    activate_agents_with(agents, record, env, true)?;
+    Ok(())
+}
+
 /// 注册 `[[tools.tool]]` 声明的 sidecar 工具。
 fn activate_tools(
     tools: &ToolRegistry,
@@ -96,7 +114,7 @@ fn activate_skills(
     let Some(dir_ref) = &record.manifest.skills else {
         return Ok(());
     };
-    let root = plugin_dir_in_env(env, record, &dir_ref.path);
+    let root = crate::plugins::plugin_dir_in_env(env.as_ref(), record, &dir_ref.path);
     if !env.exists(&root) {
         log::warn!(
             "plugin {}: skills 目录不存在: {}",
@@ -134,10 +152,22 @@ fn activate_agents(
     record: &PluginRecord,
     env: &Arc<dyn crate::env::Environment>,
 ) -> Result<()> {
+    activate_agents_with(agents, record, env, false)
+}
+
+/// 同上；`session_catalog = true` 时（会话级召唤）把未声明 skillsPolicy 的
+/// 插件 agent 放开为 `UserConfigurable`，好让召唤选中的技能能被 `build_plan` 注入。
+/// 只作用于调用方给的回合专用注册表，不影响全局注册表里的同一插件。
+fn activate_agents_with(
+    agents: &AgentRegistry,
+    record: &PluginRecord,
+    env: &Arc<dyn crate::env::Environment>,
+    session_catalog: bool,
+) -> Result<()> {
     let Some(dir_ref) = &record.manifest.agents else {
         return Ok(());
     };
-    let root = plugin_dir_in_env(env, record, &dir_ref.path);
+    let root = crate::plugins::plugin_dir_in_env(env.as_ref(), record, &dir_ref.path);
     if !env.exists(&root) {
         log::warn!(
             "plugin {}: agents 目录不存在: {}",
@@ -154,6 +184,14 @@ fn activate_agents(
         match crate::agents::load_agent_from_dir(env.as_ref(), &path) {
             Ok(mut agent) => {
                 agent.def.plugin_id = Some(record.id.clone());
+                if session_catalog
+                    && matches!(
+                        agent.def.skills_policy,
+                        crate::agents::SkillsPolicy::Disabled
+                    )
+                {
+                    agent.def.skills_policy = crate::agents::SkillsPolicy::UserConfigurable;
+                }
                 agents.register(agent);
             }
             Err(err) => {
@@ -177,7 +215,7 @@ fn activate_rules(
     let Some(dir_ref) = &record.manifest.rules else {
         return Ok(());
     };
-    let root = plugin_dir_in_env(env, record, &dir_ref.path);
+    let root = crate::plugins::plugin_dir_in_env(env.as_ref(), record, &dir_ref.path);
     if !env.exists(&root) {
         log::warn!("plugin {}: rules 目录不存在: {}", record.id, root.display());
         return Ok(());
@@ -194,21 +232,6 @@ fn activate_rules(
     };
     extensions.register_message_loop_prompts_after(Arc::new(hook));
     Ok(())
-}
-
-/// 能力目录的路径，翻到 `env` 自己那一侧（`record.dir` 可能是宿主视图或环境视图）。
-fn plugin_dir_in_env(
-    env: &Arc<dyn crate::env::Environment>,
-    record: &PluginRecord,
-    rel: &str,
-) -> PathBuf {
-    let dir = crate::plugins::env_view_path(env.as_ref(), &record.dir);
-    let p = Path::new(rel);
-    if p.is_absolute() {
-        crate::plugins::env_view_path(env.as_ref(), p)
-    } else {
-        dir.join(p)
-    }
 }
 
 fn collect_rule_files(
@@ -315,7 +338,7 @@ impl MessageLoopPromptsAfterHook for PluginRulesHook {
 // 测试代码在宿主临时目录（`tempfile::tempdir`）里造夹具，不进入会话环境。
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #[cfg(test)]
-pub(crate) fn write_example_plugin(root: &Path, plugin_id: &str) -> Result<PathBuf> {
+pub(crate) fn write_example_plugin(root: &Path, plugin_id: &str) -> Result<std::path::PathBuf> {
     use std::fs;
     let dir = root.join(plugin_id);
     fs::create_dir_all(dir.join("skills/demo-skill"))?;
@@ -386,6 +409,7 @@ mod tests {
     use crate::models::ChatMessage;
     use crate::plugins::registry::{PluginRegistry, PluginStatus};
     use crate::plugins::PluginScope;
+    use std::path::PathBuf;
 
     fn build_registries() -> (
         ToolRegistry,
@@ -505,6 +529,49 @@ mod tests {
         assert!(removed, "rules hook should be registered");
         // 再次移除应为 false（幂等）
         assert!(!extensions.remove_message_loop_prompts_after(&key));
+    }
+
+    #[test]
+    fn expert_plugin_skills_are_loaded_only_into_session_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (reg, plugin_dir, _env, env) = registry_fixture(&tmp);
+        let manifest_path = plugin_dir.join("pointer-plugin.toml");
+        let manifest = std::fs::read_to_string(&manifest_path).unwrap().replace(
+            "description = \"P1 验收示例插件\"",
+            "description = \"P1 验收示例插件\"\n\n[metadata]\nsource = \"workbuddy-expert\"",
+        );
+        std::fs::write(&manifest_path, manifest).unwrap();
+
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        reg.authorize(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.enable(crate::env::process_io().as_ref(), &scope(), "com.example.demo").unwrap();
+        reg.scan_roots(&scope(), &[(plugin_dir.clone(), PluginScope::User)]).unwrap();
+        let record = reg.get(&scope(), "com.example.demo").unwrap();
+        assert!(record.is_expert());
+
+        let (tools, skills, agents, extensions, hook_registry) = build_registries();
+        activate_plugin(
+            &tools,
+            &skills,
+            &agents,
+            &extensions,
+            &hook_registry,
+            &record,
+            &env,
+        )
+        .unwrap();
+        assert!(
+            skills.get("demo-skill").is_none(),
+            "专家技能不能进入全局常规技能注册表"
+        );
+
+        let session_skills = SkillRegistry::new();
+        let session_agents = AgentRegistry::new();
+        activate_plugin_catalog(&session_skills, &session_agents, &record, &env).unwrap();
+        let skill = session_skills
+            .get("demo-skill")
+            .expect("召唤目录仍应加载专家技能");
+        assert_eq!(skill.plugin_id.as_deref(), Some("com.example.demo"));
     }
 
     #[test]

@@ -299,6 +299,13 @@ export interface RuntimeApi {
   setApiKey(key: string): Promise<void>
   clearApiKey(): Promise<void>
   testConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }>
+  /** 会话级召唤状态（专家插件 + 技能选择，内存态）。 */
+  getConversationSummons(conversationId: string): Promise<import('../types/chat').SessionSummons>
+  /** 写入会话级召唤；空召唤等价清除。 */
+  setConversationSummons(
+    conversationId: string,
+    summons: import('../types/chat').SessionSummons
+  ): Promise<import('../types/chat').SessionSummons>
   listSkills(): Promise<SkillDef[]>
   reloadSkillMeta(): Promise<SkillDef[]>
   /** 企业目录里还没下载的平台技能（设置页「可启用」区）。 */
@@ -485,6 +492,8 @@ export const updatePlatformSettings = api.updatePlatformSettings
 export const setApiKey = api.setApiKey
 export const clearApiKey = api.clearApiKey
 export const testConnection = api.testConnection
+export const getConversationSummons = api.getConversationSummons
+export const setConversationSummons = api.setConversationSummons
 export const listSkills = api.listSkills
 export const reloadSkillMeta = api.reloadSkillMeta
 export const listAvailableOrgSkills = api.listAvailableOrgSkills

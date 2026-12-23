@@ -17,7 +17,9 @@
  * write back) remains only as the fallback for callers with no mirror.
  */
 
-export const COMPOSER_TEXTAREA_MIN_HEIGHT_PX = 36
+export const COMPOSER_TEXTAREA_MIN_HEIGHT_PX = 52
+/** Mobile composer: one 20px line + 8px top/bottom padding. */
+export const COMPOSER_TEXTAREA_MOBILE_MIN_HEIGHT_PX = 36
 export const COMPOSER_TEXTAREA_MAX_HEIGHT_PX = 250
 
 /** The slice of the textarea element the resize logic touches. */

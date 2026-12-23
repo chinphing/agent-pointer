@@ -12,6 +12,7 @@ pub mod org_sync;
 pub mod provenance;
 pub mod runtime_dirs;
 pub mod shared_link;
+pub mod slash;
 pub mod store;
 
 pub use store::SkillRegistryStore;
@@ -43,6 +44,16 @@ impl SkillRegistry {
 
     pub fn register(&self, def: SkillDef) {
         self.inner.write().insert(def.id.clone(), def);
+    }
+
+    /// 复制一份注册表快照。
+    ///
+    /// 会话级召唤（专家插件技能）加载到副本里，不动用户的基表；副本与基表互不影响。
+    pub fn fork(&self) -> SkillRegistry {
+        let g = self.inner.read();
+        SkillRegistry {
+            inner: RwLock::new(g.clone()),
+        }
     }
 
     /// Rescan skill directories and refresh external skill metadata in the registry.
@@ -261,7 +272,11 @@ impl SkillRegistry {
             ));
         }
         if external::is_skill_manifest_path(path) {
-            self.load_instructions(env, id)
+            let mut out = self.load_instructions(env, id)?;
+            if let Some(hint) = self.missing_env_hint(id) {
+                out.push_str(&hint);
+            }
+            Ok(out)
         } else {
             self.read_resource(env, id, path)
         }
@@ -302,7 +317,39 @@ impl SkillRegistry {
             .as_deref()
             .map(|dir| substitute_base_dir_in_skill_body(&body, Path::new(dir)))
             .unwrap_or(body);
-        Ok(format!("【Skill：{}】\n{}", name, body))
+        let dir_line = skill_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(|d| format!("技能目录：{d}\n"))
+            .unwrap_or_default();
+        Ok(format!("【Skill：{}】\n{}{}", name, dir_line, body))
+    }
+
+    /// P0-10：`requires.env` / `primaryEnv` 中缺失的环境变量提示（不阻断读取）。
+    fn missing_env_hint(&self, id: &str) -> Option<String> {
+        let skill = self.get(id)?;
+        let mut required: Vec<String> = skill.requires_env.clone();
+        if let Some(primary) = &skill.primary_env {
+            if !required.iter().any(|n| n == primary) {
+                required.push(primary.clone());
+            }
+        }
+        if required.is_empty() {
+            return None;
+        }
+        let uid = crate::session_user_env::current_identity();
+        let missing: Vec<String> = required
+            .into_iter()
+            .filter(|name| !skill_env_available(uid.as_deref(), &skill.id, name))
+            .collect();
+        if missing.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "\n\n[凭证提示] 该技能声明需要环境变量 {}，当前未检测到（请配置后重试；读取内容不受影响）。",
+            missing.join("、")
+        ))
     }
 
     fn read_resource(
@@ -460,6 +507,9 @@ fn build_available_skills_prompt(
     let mut installed: Vec<_> = ids
         .iter()
         .filter_map(|id| registry.get(id).map(|s| (id.as_str(), s)))
+        // P0-10：`disable-model-invocation` 与 `user-invocable=false` 的技能
+        // 不进模型可见的 available_skills 提示；注册表条目保留，仍可显式 skill_read。
+        .filter(|(_, s)| !s.disable_model_invocation && s.user_invocable)
         .collect();
     installed.sort_by(|a, b| a.1.name.cmp(&b.1.name));
 
@@ -503,6 +553,33 @@ fn build_available_skills_prompt(
 fn substitute_base_dir_in_skill_body(body: &str, skill_dir: &Path) -> String {
     let base = skill_dir.to_string_lossy();
     body.replace("{baseDir}", base.as_ref())
+        .replace("${POINTER_SKILL_DIR}", base.as_ref())
+        .replace("$POINTER_SKILL_DIR", base.as_ref())
+}
+
+/// 环境变量是否可用：进程环境非空，或当前身份下 secret_store 有值
+/// （scope 取技能 id 或 `skill:<id>`）。读不到只当缺失，不报错。
+fn skill_env_available(uid: Option<&str>, skill_id: &str, name: &str) -> bool {
+    if std::env::var(name)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let Some(uid) = uid.map(str::trim).filter(|u| !u.is_empty()) else {
+        return false;
+    };
+    let scoped = format!("skill:{skill_id}");
+    for scope in [skill_id, scoped.as_str()] {
+        if crate::secret_store::get_secret(uid, scope, name)
+            .ok()
+            .flatten()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -548,6 +625,7 @@ mod tests {
             mutable: false,
             plugin_id: None,
             default_enabled: false,
+            ..Default::default()
         };
         assert_eq!(
             skill_manifest_path(crate::env::process_io().as_ref(), &skill).map(|p| p.to_string_lossy().into_owned()),
@@ -573,6 +651,7 @@ mod tests {
             mutable: false,
             plugin_id: None,
             default_enabled: false,
+            ..Default::default()
         });
         let (prompts, tools, missing) = reg.progressive_context(crate::env::process_io().as_ref(), &["demo".into(), "ghost".into()]);
         assert_eq!(tools.len(), 2);
@@ -616,6 +695,7 @@ mod tests {
             mutable: true,
             plugin_id: None,
             default_enabled: false,
+            ..Default::default()
         });
 
         let out = reg
@@ -684,6 +764,7 @@ mod tests {
             mutable: false,
             plugin_id: None,
             default_enabled: false,
+            ..Default::default()
         });
 
         let out = reg
@@ -720,6 +801,7 @@ mod tests {
             mutable: true,
             plugin_id: None,
             default_enabled: false,
+            ..Default::default()
         });
 
         let err = reg
@@ -755,6 +837,7 @@ mod tests {
             mutable: true,
             plugin_id: None,
             default_enabled: false,
+            ..Default::default()
         });
 
         let out1 = reg.read(crate::env::process_io().as_ref(), "live-skill", "SKILL.md").expect("read v1");
@@ -798,6 +881,7 @@ mod tests {
             mutable: false,
             plugin_id: None,
             default_enabled: false,
+            ..Default::default()
         });
         let out = reg.read(crate::env::process_io().as_ref(), "vid", "SKILL.md").expect("read");
         let expected = format!("{}/scripts/frame.sh", skill_dir.display());
@@ -822,6 +906,7 @@ mod tests {
             mutable: false,
             plugin_id: None,
             default_enabled: false,
+            ..Default::default()
         });
         let err = reg.read(crate::env::process_io().as_ref(), "vid", "  ").expect_err("empty path");
         assert!(err.to_string().contains("缺少 path"));
@@ -846,5 +931,158 @@ mod tests {
             dirs, expected,
             "update BUNDLED_SKILL_IDS when adding skills/"
         );
+    }
+
+    // ── P0-10：调用开关 / 目录变量 / requires.env 提示 ──
+
+    #[test]
+    fn progressive_context_skips_hidden_and_non_invocable_skills() {
+        let reg = SkillRegistry::new();
+        reg.register(SkillDef {
+            id: "hidden".into(),
+            name: "hidden".into(),
+            description: "hidden from model".into(),
+            disable_model_invocation: true,
+            ..Default::default()
+        });
+        reg.register(SkillDef {
+            id: "private".into(),
+            name: "private".into(),
+            description: "not user invocable".into(),
+            user_invocable: false,
+            ..Default::default()
+        });
+        reg.register(SkillDef {
+            id: "visible".into(),
+            name: "visible".into(),
+            description: "visible".into(),
+            ..Default::default()
+        });
+        let (prompts, _tools, missing) = reg.progressive_context(
+            crate::env::process_io().as_ref(),
+            &["hidden".into(), "private".into(), "visible".into()],
+        );
+        let joined = prompts.join("\n");
+        assert!(joined.contains("<name>visible</name>"), "{joined}");
+        assert!(!joined.contains("<name>hidden</name>"), "{joined}");
+        assert!(!joined.contains("<name>private</name>"), "{joined}");
+        assert!(missing.is_empty(), "missing: {missing:?}");
+        // 注册表条目保留，显式读取仍可用。
+        assert!(reg.get("hidden").is_some());
+        assert!(reg.get("private").is_some());
+    }
+
+    #[test]
+    fn skill_read_appends_missing_env_hint_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill_dir = dir.path().join("needs-env");
+        fs::create_dir_all(&skill_dir).expect("mkdir");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: needs-env\ndescription: d\n---\nbody here\n",
+        )
+        .expect("write manifest");
+        let reg = SkillRegistry::new();
+        reg.register(SkillDef {
+            id: "needs-env".into(),
+            name: "needs-env".into(),
+            description: "d".into(),
+            source: Some(skill_dir.to_string_lossy().into_owned()),
+            requires_env: vec!["POINTER_P0_10_MISSING_ENV".into()],
+            primary_env: Some("POINTER_P0_10_PRIMARY_ENV".into()),
+            ..Default::default()
+        });
+        let out = reg
+            .read(crate::env::process_io().as_ref(), "needs-env", "SKILL.md")
+            .expect("read");
+        assert!(out.contains("body here"), "读取不被阻断: {out}");
+        assert!(out.contains("凭证提示"), "{out}");
+        assert!(out.contains("POINTER_P0_10_MISSING_ENV"), "{out}");
+        assert!(out.contains("POINTER_P0_10_PRIMARY_ENV"), "{out}");
+    }
+
+    #[test]
+    fn skill_read_env_hint_satisfied_by_process_env_or_secret_store() {
+        let _data = crate::test_support::isolate_app_data_dir();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill_dir = dir.path().join("has-env");
+        fs::create_dir_all(&skill_dir).expect("mkdir");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: has-env\ndescription: d\n---\nbody\n",
+        )
+        .expect("write manifest");
+        let reg = SkillRegistry::new();
+        reg.register(SkillDef {
+            id: "has-env".into(),
+            name: "has-env".into(),
+            description: "d".into(),
+            source: Some(skill_dir.to_string_lossy().into_owned()),
+            requires_env: vec!["POINTER_P0_10_SECRET_ENV".into()],
+            ..Default::default()
+        });
+        // 无身份、无 secret：提示缺失。
+        let before = reg
+            .read(crate::env::process_io().as_ref(), "has-env", "SKILL.md")
+            .expect("read");
+        assert!(before.contains("凭证提示"), "{before}");
+
+        // secret_store 当前身份下有值：不再提示。
+        let uid = "p0-10-skill-env-user";
+        crate::secret_store::put_secret(uid, "has-env", "POINTER_P0_10_SECRET_ENV", "v")
+            .expect("put secret");
+        let _identity = crate::session_user_env::SessionUserIdGuard::enter(uid.to_string());
+        let after = reg
+            .read(crate::env::process_io().as_ref(), "has-env", "SKILL.md")
+            .expect("read");
+        assert!(!after.contains("凭证提示"), "{after}");
+
+        // 进程环境变量也算可用（skill:<id> scope 同样识别）。
+        drop(_identity);
+        std::env::set_var("POINTER_P0_10_PROC_ENV", "1");
+        let reg2 = SkillRegistry::new();
+        reg2.register(SkillDef {
+            id: "proc-env".into(),
+            name: "proc-env".into(),
+            description: "d".into(),
+            source: Some(skill_dir.to_string_lossy().into_owned()),
+            requires_env: vec!["POINTER_P0_10_PROC_ENV".into()],
+            ..Default::default()
+        });
+        let out = reg2
+            .read(crate::env::process_io().as_ref(), "proc-env", "SKILL.md")
+            .expect("read");
+        std::env::remove_var("POINTER_P0_10_PROC_ENV");
+        assert!(!out.contains("凭证提示"), "{out}");
+    }
+
+    #[test]
+    fn skill_body_substitutes_pointer_skill_dir_variables() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill_dir = dir.path().join("vid");
+        fs::create_dir_all(&skill_dir).expect("mkdir");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: vid\ndescription: d\n---\nA $POINTER_SKILL_DIR/scripts/a.sh\nB ${POINTER_SKILL_DIR}/b.sh\nC {baseDir}/c.sh\n",
+        )
+        .expect("write manifest");
+        let reg = SkillRegistry::new();
+        reg.register(SkillDef {
+            id: "vid".into(),
+            name: "vid".into(),
+            description: "d".into(),
+            source: Some(skill_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        let out = reg
+            .read(crate::env::process_io().as_ref(), "vid", "SKILL.md")
+            .expect("read");
+        let base = skill_dir.display().to_string();
+        assert!(out.contains(&format!("{base}/scripts/a.sh")), "{out}");
+        assert!(out.contains(&format!("{base}/b.sh")), "{out}");
+        assert!(out.contains(&format!("{base}/c.sh")), "{out}");
+        assert!(out.contains(&format!("技能目录：{base}")), "{out}");
+        assert!(!out.contains("$POINTER_SKILL_DIR"), "{out}");
+        assert!(!out.contains("${POINTER_SKILL_DIR}"), "{out}");
     }
 }

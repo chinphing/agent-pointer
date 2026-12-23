@@ -4780,6 +4780,57 @@ pub struct SkillDef {
     /// 企业策略 `default_on`：没被员工显式关掉时，默认进入各 agent 的启用列表。
     #[serde(default, rename = "defaultEnabled")]
     pub default_enabled: bool,
+    /// 技能声明 `disable-model-invocation`：为 true 时不进模型可见技能列表
+    /// （用户仍可显式 `skill_read` 读取）。
+    #[serde(default, rename = "disableModelInvocation")]
+    pub disable_model_invocation: bool,
+    /// 技能声明 `user-invocable`（默认 true）：为 false 时不进“可调用”提示，
+    /// 但注册表仍保留条目供显式读取。
+    #[serde(default = "default_skill_user_invocable", rename = "userInvocable")]
+    pub user_invocable: bool,
+    /// 技能声明 `requires.env`：运行该技能所需的环境变量名。
+    #[serde(
+        default,
+        rename = "requiresEnv",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub requires_env: Vec<String>,
+    /// 技能声明 `primaryEnv`：主凭证对应的环境变量名。
+    #[serde(
+        default,
+        rename = "primaryEnv",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub primary_env: Option<String>,
+}
+
+fn default_skill_user_invocable() -> bool {
+    true
+}
+
+impl Default for SkillDef {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            description: String::new(),
+            tags: Vec::new(),
+            system_prompt: String::new(),
+            tool_names: Vec::new(),
+            scenario: String::new(),
+            builtin: false,
+            resource_files: Vec::new(),
+            source: None,
+            provenance: default_skill_provenance(),
+            mutable: default_skill_mutable(),
+            plugin_id: None,
+            default_enabled: false,
+            disable_model_invocation: false,
+            user_invocable: true,
+            requires_env: Vec::new(),
+            primary_env: None,
+        }
+    }
 }
 
 fn default_skill_provenance() -> String {

@@ -97,6 +97,43 @@ fn find_assistant_tool_call_mut<'a>(
     tcs.iter_mut().find(|t| t.id == tool_call_id)
 }
 
+/// 从 MCP 工具结果字符串拆出（纯文本, `images_base64`, `image_slot_labels`）。
+/// 标记只用于内部传递图片，绝不进入 UI / DB 的 content。
+pub(crate) fn split_mcp_tool_images(
+    content: &str,
+) -> (String, Option<Vec<String>>, Option<Vec<String>>) {
+    let (clean, images) = crate::plugins::mcp::split_mcp_images(content);
+    if images.is_empty() {
+        return (clean, None, None);
+    }
+    let data: Vec<String> = images.iter().map(|(_, d)| d.clone()).collect();
+    let labels: Vec<String> = images
+        .iter()
+        .enumerate()
+        .map(|(i, (mime, _))| format!("[MCP image {} ({mime})]", i + 1))
+        .collect();
+    (clean, Some(data), Some(labels))
+}
+
+/// 把 MCP 图片挂到对应 tool row（按 `tool_call_id` 定位）。
+pub(crate) fn apply_tool_row_images(
+    history: &mut [ChatMessage],
+    tool_call_id: &str,
+    images_base64: Option<Vec<String>>,
+    image_slot_labels: Option<Vec<String>>,
+) {
+    let Some(imgs) = images_base64 else {
+        return;
+    };
+    if let Some(row) = history
+        .iter_mut()
+        .find(|m| m.tool_call_id.as_deref() == Some(tool_call_id))
+    {
+        row.images_base64 = Some(imgs);
+        row.image_slot_labels = image_slot_labels;
+    }
+}
+
 pub(crate) fn push_tool_result(
     history: &mut Vec<ChatMessage>,
     conversation_id: &str,
@@ -105,6 +142,7 @@ pub(crate) fn push_tool_result(
     content: &str,
     persist: &TranscriptPersist,
 ) {
+    let (clean, images, labels) = split_mcp_tool_images(content);
     match persist {
         TranscriptPersist::Main => {
             crate::conversation_transcript::record_tool_result(
@@ -112,17 +150,21 @@ pub(crate) fn push_tool_result(
                 history,
                 hint_message_id,
                 tool_call_id,
-                content,
+                &clean,
             );
+            // 后续 flush 会连同 images_base64 一起持久化。
+            apply_tool_row_images(history, tool_call_id, images, labels);
         }
         TranscriptPersist::SubLinked(linkage) => {
+            let images = images.map(|imgs| (imgs, labels));
             sub_message::push_sub_tool_result(
                 history,
                 conversation_id,
                 hint_message_id,
                 tool_call_id,
-                content,
+                &clean,
                 linkage,
+                images,
             );
         }
     }
@@ -190,5 +232,94 @@ pub(crate) fn desktop_tool_failure_note(
         Some("failed".into())
     } else {
         Some(parts.join(" | "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat_service::context::TranscriptPersist;
+    use crate::models::{Role, ToolCall};
+
+    fn assistant_calling(call_id: &str) -> ChatMessage {
+        let mut a = ChatMessage::user_text("calling");
+        a.role = Role::Assistant;
+        a.tool_calls = Some(vec![ToolCall {
+            id: call_id.into(),
+            name: "mcp__srv__shot".into(),
+            arguments: "{}".into(),
+            status: "success".into(),
+            result: None,
+            error: None,
+            duration_ms: None,
+            risk_level: None,
+            display_label: None,
+            display_summary: None,
+            resolved_arguments: None,
+        }]);
+        a
+    }
+
+    #[test]
+    fn split_mcp_tool_images_returns_none_without_marker() {
+        let (clean, imgs, labels) = split_mcp_tool_images("plain");
+        assert_eq!(clean, "plain");
+        assert!(imgs.is_none());
+        assert!(labels.is_none());
+    }
+
+    #[test]
+    fn push_tool_result_strips_mcp_image_marker_and_attaches_images() {
+        let mut history = vec![assistant_calling("call_p0_6")];
+        let hint = history[0].id.clone();
+        let images = vec![("image/png".to_string(), "QUJD".to_string())];
+        let encoded = crate::plugins::mcp::encode_mcp_images("shot ok", &images);
+        push_tool_result(
+            &mut history,
+            "conv-test-p0-6",
+            &hint,
+            "call_p0_6",
+            &encoded,
+            &TranscriptPersist::Main,
+        );
+        let row = history
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("call_p0_6"))
+            .expect("tool row");
+        assert_eq!(row.content, "shot ok");
+        assert!(
+            !row.content.contains(crate::plugins::mcp::MCP_IMAGES_MARKER),
+            "content 不应包含图片标记: {}",
+            row.content
+        );
+        assert_eq!(
+            row.images_base64.as_deref(),
+            Some(&["QUJD".to_string()][..])
+        );
+        assert_eq!(
+            row.image_slot_labels.as_deref(),
+            Some(&["[MCP image 1 (image/png)]".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn push_tool_result_plain_content_leaves_images_unset() {
+        let mut history = vec![assistant_calling("call_plain_p0_6")];
+        let hint = history[0].id.clone();
+        push_tool_result(
+            &mut history,
+            "conv-test-p0-6",
+            &hint,
+            "call_plain_p0_6",
+            "plain",
+            &TranscriptPersist::Main,
+        );
+        let row = history
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("call_plain_p0_6"))
+            .expect("tool row");
+        assert_eq!(row.content, "plain");
+        assert!(row.images_base64.is_none());
+        assert!(row.image_slot_labels.is_none());
     }
 }

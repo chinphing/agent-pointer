@@ -1,0 +1,63 @@
+<svg viewBox="0 0 900 600" xmlns="http://www.w3.org/2000/svg" role="img" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">
+  <title>M5 我的专家：新建/编辑专家</title>
+  <rect x="0" y="0" width="900" height="600" fill="#FAFAF8"/>
+
+  <text x="24" y="34" font-size="15" font-weight="600" fill="#2C2C2A">M5：我的专家（新建 / 编辑）</text>
+
+  <rect x="24" y="54" width="852" height="510" rx="12" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="48" y="88" font-size="14" font-weight="600" fill="#2C2C2A">新建专家</text>
+  <text x="784" y="88" font-size="13" fill="#888780">取消</text>
+  <rect x="808" y="70" width="48" height="26" rx="8" fill="#185FA5"/>
+  <text x="832" y="87" text-anchor="middle" font-size="11" fill="#FFFFFF">保存</text>
+
+  <!-- left form -->
+  <text x="48" y="128" font-size="11.5" fill="#5F5E5A">名称</text>
+  <rect x="48" y="138" width="360" height="34" rx="8" fill="#F7F6F2" stroke="#E4E2D9"/>
+  <text x="60" y="160" font-size="12" fill="#2C2C2A">差旅报销专家</text>
+
+  <text x="48" y="196" font-size="11.5" fill="#5F5E5A">职业 / 副标题</text>
+  <rect x="48" y="206" width="360" height="34" rx="8" fill="#F7F6F2" stroke="#E4E2D9"/>
+  <text x="60" y="228" font-size="12" fill="#2C2C2A">财务专家</text>
+
+  <text x="48" y="264" font-size="11.5" fill="#5F5E5A">简介</text>
+  <rect x="48" y="274" width="360" height="60" rx="8" fill="#F7F6F2" stroke="#E4E2D9"/>
+  <text x="60" y="296" font-size="12" fill="#2C2C2A">核对差旅报销单据，检查发票、行程单与住宿凭证。</text>
+
+  <text x="48" y="360" font-size="11.5" fill="#5F5E5A">开场建议语（defaultInitPrompt）</text>
+  <rect x="48" y="370" width="360" height="34" rx="8" fill="#F7F6F2" stroke="#E4E2D9"/>
+  <text x="60" y="392" font-size="12" fill="#2C2C2A">帮我审一张差旅报销单</text>
+
+  <text x="48" y="428" font-size="11.5" fill="#5F5E5A">角色提示词（可空，空则用绑定 agent 的提示词）</text>
+  <rect x="48" y="438" width="360" height="90" rx="8" fill="#F7F6F2" stroke="#E4E2D9"/>
+  <text x="60" y="460" font-size="12" fill="#5F5E5A">你是差旅报销专家，按差旅报销规则核对单据…</text>
+
+  <!-- right bindings -->
+  <text x="448" y="128" font-size="11.5" fill="#5F5E5A">绑定对象</text>
+
+  <rect x="448" y="138" width="404" height="52" rx="8" fill="#E6F1FB" stroke="#185FA5"/>
+  <text x="462" y="160" font-size="12" font-weight="600" fill="#0C447C">技能</text>
+  <text x="462" y="178" font-size="11.5" fill="#185FA5">trip-reimburse</text>
+  <rect x="784" y="152" width="54" height="24" rx="12" fill="#FFFFFF" stroke="#185FA5"/>
+  <text x="811" y="169" text-anchor="middle" font-size="10.5" fill="#0C447C">已选</text>
+
+  <rect x="448" y="198" width="404" height="52" rx="8" fill="#F7F6F2" stroke="#E4E2D9"/>
+  <text x="462" y="220" font-size="12" fill="#2C2C2A">Agent</text>
+  <text x="462" y="238" font-size="11.5" fill="#888780">未选择（默认使用 general）</text>
+
+  <rect x="448" y="258" width="404" height="52" rx="8" fill="#F7F6F2" stroke="#E4E2D9"/>
+  <text x="462" y="280" font-size="12" fill="#2C2C2A">插件</text>
+  <text x="462" y="298" font-size="11.5" fill="#888780">未绑定</text>
+
+  <rect x="448" y="318" width="404" height="52" rx="8" fill="#F7F6F2" stroke="#E4E2D9"/>
+  <text x="462" y="340" font-size="12" fill="#2C2C2A">团队</text>
+  <text x="462" y="358" font-size="11.5" fill="#888780">未选择</text>
+
+  <rect x="448" y="386" width="404" height="54" rx="8" fill="#FFF7E6" stroke="#E0C98A"/>
+  <text x="462" y="408" font-size="11.5" fill="#6B5316">专家只影响选中它的会话；</text>
+  <text x="462" y="426" font-size="11.5" fill="#6B5316">不会写全局默认启用表。</text>
+
+  <text x="448" y="474" font-size="11.5" fill="#888780">头像</text>
+  <rect x="448" y="484" width="40" height="40" rx="20" fill="#185FA5"/>
+  <text x="468" y="509" text-anchor="middle" font-size="12" fill="#FFFFFF">差</text>
+  <text x="500" y="510" font-size="11.5" fill="#185FA5">更换头像</text>
+</svg>

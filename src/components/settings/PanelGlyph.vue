@@ -6,6 +6,7 @@ const props = withDefaults(
     name: string
     seed?: string
     size?: 'lg' | 'md' | 'sm'
+    src?: string | null
   }>(),
   { size: 'lg' }
 )
@@ -32,6 +33,8 @@ function hashKey(value: string): number {
 
 const color = computed(() => PALETTE[hashKey(props.seed || props.name) % PALETTE.length])
 
+const imageSrc = computed(() => (props.src ?? '').trim())
+
 const initial = computed(() => {
   const ch = [...props.name.trim()][0]
   return ch ? ch.toUpperCase() : '?'
@@ -45,7 +48,17 @@ const boxClass = computed(() => {
 </script>
 
 <template>
+  <img
+    v-if="imageSrc"
+    :src="imageSrc"
+    alt=""
+    class="shrink-0 object-cover"
+    :class="boxClass"
+    draggable="false"
+    aria-hidden="true"
+  />
   <span
+    v-else
     class="inline-flex shrink-0 select-none items-center justify-center font-semibold leading-none"
     :class="boxClass"
     :style="{ backgroundColor: color.bg, color: color.fg }"

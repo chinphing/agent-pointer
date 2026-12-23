@@ -41,6 +41,25 @@ describe('PluginsPanel 列表条件', () => {
   })
 })
 
+describe('PluginsPanel 专家插件动作文案', () => {
+  it('未启用的专家插件按钮显示「召唤」，普通插件仍显示「启用」', () => {
+    expect(sfc).toContain('detailPlugin.isExpert')
+    expect(sfc).toContain("t('common.summon')")
+    expect(sfc).toContain("t('common.enable')")
+    // 已启用仍显示停用，不新增会话级状态。
+    expect(sfc).toContain("t('common.disable')")
+  })
+})
+
+describe('PluginsPanel 专家详情技能展示', () => {
+  it('直接使用插件视图里的专家技能摘要，不再从常规技能目录反查', () => {
+    expect(sfc).toContain('detailPluginSkills')
+    expect(sfc).toContain('return p.skills ?? []')
+    expect(sfc).toContain("t('settings.plugins.includedSkills')")
+    expect(sfc).not.toContain('skill.pluginId === p.pluginId')
+  })
+})
+
 describe('PluginsPanel 导入菜单稳定性', () => {
   it('触发按钮阻止冒泡，点击不会被全局 click 监听立即关掉', () => {
     expect(sfc).toContain('@click.stop="toggleImportMenu"')

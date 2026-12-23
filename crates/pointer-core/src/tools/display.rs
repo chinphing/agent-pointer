@@ -599,6 +599,32 @@ pub fn default_display_for(raw_name: &str, args: &Value, locale: UiLocale) -> To
             });
             (t(locale, "tools.webFetch"), truncate(&u, SUMMARY_MAX))
         }
+        "ToolSearch" => {
+            let summary = str_field(args, &["query"])
+                .or_else(|| {
+                    args.get("tool_names")
+                        .or_else(|| args.get("toolNames"))
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                })
+                .unwrap_or_default();
+            (
+                t(locale, "tools.toolSearch"),
+                truncate(&summary, SUMMARY_MAX),
+            )
+        }
+        "DeferExecuteTool" => {
+            let name = str_field(args, &["tool_name", "toolName"]).unwrap_or_default();
+            (
+                t(locale, "tools.deferExecute"),
+                truncate(&name, SUMMARY_MAX),
+            )
+        }
         "media_understand" => {
             let goal = str_field(args, &["label", "goal", "question"]).unwrap_or_default();
             (

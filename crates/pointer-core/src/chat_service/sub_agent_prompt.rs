@@ -339,8 +339,20 @@ pub(super) fn init_sub_agent_session(
     ));
 
     let tools_prep = Instant::now();
-    let tools_system_appendix =
-        crate::tools_system_appendix::generate_tools_system_appendix(&state.tools, &allowed_tools);
+    // 组装工具说明前先刷新收到 list_changed 的 MCP 工具（失败只 warn）。
+    state.tools.refresh_mcp_tools_if_changed();
+    let loaded_key = crate::tools::ToolRegistry::session_loaded_key(
+        conversation_id,
+        Some(instance_scope.agent_instance_id.as_str()),
+    );
+    let loaded = state.tools.loaded_for(&loaded_key);
+    let visible_allowed = state
+        .tools
+        .filter_visible_tool_names(&allowed_tools, &loaded);
+    let tools_system_appendix = crate::tools_system_appendix::generate_tools_system_appendix(
+        &state.tools,
+        &visible_allowed,
+    );
     crate::logging::log_phase_elapsed_extra(
         "sub_agent_tools_appendix",
         conversation_id,

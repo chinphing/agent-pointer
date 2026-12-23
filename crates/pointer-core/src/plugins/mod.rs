@@ -77,7 +77,6 @@ impl PluginScope {
 }
 
 use anyhow::{anyhow, Result};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// `~/.pointer` 共享主目录（与 skills 同一 home）。
@@ -149,6 +148,21 @@ pub(crate) fn env_view_path(
             );
             path.to_path_buf()
         }
+    }
+}
+
+/// 能力目录的路径，翻到 `env` 自己那一侧（`record.dir` 可能是宿主视图或环境视图）。
+pub(crate) fn plugin_dir_in_env(
+    env: &dyn crate::env::Environment,
+    record: &registry::PluginRecord,
+    rel: &str,
+) -> PathBuf {
+    let dir = env_view_path(env, &record.dir);
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        env_view_path(env, p)
+    } else {
+        dir.join(p)
     }
 }
 
@@ -226,37 +240,6 @@ pub fn discover_server_plugin_dirs(server_dir: &Path) -> Result<Vec<PathBuf>> {
     }
     out.sort();
     Ok(out)
-}
-
-/// 递归收集插件目录下全部文件（相对路径 → 内容哈希），用于授权留痕。
-pub fn fingerprint_plugin_files(
-    env: &dyn crate::env::Environment,
-    plugin_dir: &Path,
-) -> Result<HashMap<String, String>> {
-    let mut out = HashMap::new();
-    collect_dir_fingerprint(env, plugin_dir, plugin_dir, &mut out)?;
-    Ok(out)
-}
-
-fn collect_dir_fingerprint(
-    env: &dyn crate::env::Environment,
-    base: &Path,
-    dir: &Path,
-    out: &mut HashMap<String, String>,
-) -> Result<()> {
-    for path in list_child_paths(env, dir)? {
-        if path_is_dir(env, &path) {
-            collect_dir_fingerprint(env, base, &path, out)?;
-        } else if path_is_file(env, &path) {
-            let rel = path
-                .strip_prefix(base)
-                .map_err(|e| anyhow!("插件文件路径异常: {e}"))?;
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let bytes = env.read_file(&path)?;
-            out.insert(rel_str, sha256_hex(&bytes));
-        }
-    }
-    Ok(())
 }
 
 /// SHA-256 hex（用于 manifest / 文件清单哈希留痕）。

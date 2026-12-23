@@ -1,20 +1,16 @@
 ---
 name: pointer-manager
 description: >-
-  Pointer in-app settings, local data directory, and server deployment: connections (WeChat,
-  Feishu, WeCom, DingTalk), agent tiers/models, system options, automation, skills/plugins/MCP;
-  PointerApp data directory, logs, debug artifacts; sandbox execution environment for the
-  server (docker image build/registry/offline tar, Cube/envd install and multi-node, tier vs
-  backend choice, POINTER_SERVER_ENVIRONMENT_* variables, resource sizing, sandbox start
-  failures); publishing skills/plugins to the Pointer admin console (market publish, upload
-  skill/plugin package, API tokens / pointer admin token). Use Computer for settings UI;
-  file/terminal for directory tasks with user consent.
-  Use when the user mentions Pointer settings, connect/configure IM channels, data directory,
-  log location, clear logs, Application Support PointerApp, deploy Pointer server, prepare
-  sandbox runtime, install Cube, execution environment not bound, 上传技能、发布技能、上传插件、
-  发布插件、上传连接器、发布连接器、API 令牌、pointer admin token、发布到官网控制面—not generic WeChat Open Platform or
-  unrelated app config. When matched, call skill_read first; do not answer from the skills
-  index alone.
+  Pointer in-app settings, local data directory, and server deployment: IM connections (WeChat, Feishu, WeCom, DingTalk),
+  agent tiers/models, system options, automation, skills/plugins/MCP; PointerApp data directory, logs, debug artifacts;
+  server sandbox runtime (docker image build/registry/offline tar, Cube/envd install and multi-node, tier vs backend,
+  POINTER_SERVER_ENVIRONMENT_* vars, resource sizing, sandbox start failures); publishing skills/plugins/connectors to
+  Pointer admin console (market publish, upload package, API token / pointer admin token).
+  Use Computer for settings UI; file/terminal for directory tasks with consent.
+  Use when user mentions Pointer settings, IM channels, data directory, logs, Application Support PointerApp,
+  deploy Pointer server, sandbox runtime, Cube, execution environment not bound,
+  上传技能、发布技能、上传插件、发布插件、上传连接器、发布连接器、API 令牌、pointer admin token、发布到官网控制面—not generic WeChat Open Platform.
+  When matched, call skill_read first; do not answer from the skills index alone.
 tags:
   - pointer
   - settings
@@ -115,6 +111,8 @@ df -h /data 2>/dev/null | tail -1            # 磁盘
 - **打包**：技能根有 `SKILL.md`、插件根有 `pointer-plugin.toml`、连接器根有 `mcp.json` 或 `cli.json`；zip ≤ 20 MiB、条目 ≤ 2000、技能单文件 ≤ 5 MiB、插件/连接器单文件 ≤ 20 MiB
 - **版本**：不传 `--version` 时自动取下一个 patch 版本（新资源 `1.0.0`）；同版本号重复发布返回 400
 - **更新**：同 slug 发新版本号 = 更新并发布
+- **插件 pluginId**：发布 `plugin` 时脚本从包内 `pointer-plugin.toml` 读 `[plugin].id`，发布后自动 `PUT /api/admin/resources/{id}` 把 `pluginId` 写进资源 `payload`（控制面下发插件目录靠它，缺了会拒绝下发）
+- **WorkBuddy 转换**：`scripts/convert_workbuddy.py` 把 WorkBuddy 专家包（`.codebuddy-plugin/plugin.json`）转成 Pointer 插件；批量用 `--all --source-root <父目录> --out <输出目录> --report <报告.json>`
 - **执行**：`scripts/publish_package.py`；先 `--dry-run` 校验，再去掉 `--dry-run` 正式发布
 
 ## 数据目录根路径

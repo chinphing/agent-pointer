@@ -287,6 +287,7 @@ pub fn push_sub_tool_result(
     tool_call_id: &str,
     content: &str,
     linkage: &SubMessageLinkage,
+    images: Option<(Vec<String>, Option<Vec<String>>)>,
 ) {
     crate::conversation_transcript::insert_tool_result_in_history(
         history,
@@ -295,12 +296,17 @@ pub fn push_sub_tool_result(
         content,
     );
     let Some(tool_row) = history
-        .iter()
+        .iter_mut()
         .find(|m| m.tool_call_id.as_deref() == Some(tool_call_id))
     else {
         log::warn!("sub_message: tool result row missing after insert tool_call_id={tool_call_id}");
         return;
     };
+    // 图片必须在 persist 之前挂到 tool row，避免 DB 只存文本。
+    if let Some((imgs, labels)) = images {
+        tool_row.images_base64 = Some(imgs);
+        tool_row.image_slot_labels = labels;
+    }
     persist_sub_message(conversation_id, linkage, tool_row);
 }
 

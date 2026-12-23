@@ -195,7 +195,6 @@ async fn run_sub_agent_inner(
     };
     let max_cap = ctx.sub_tool_budget.cap();
     let tools_appendix_enabled = !tools_system_appendix.is_empty();
-    let native_tools = state.tools.openai_tools(&allowed_tools);
     let budget_scope = ToolBudgetExhaustionScope::sub_agent(max_cap, instance_scope.clone());
     let mut content = String::new();
 
@@ -217,6 +216,18 @@ async fn run_sub_agent_inner(
     let work_items_enabled = is_computer;
 
     loop {
+        // 每轮按子智能体自己的 loaded 集合重算可见工具（不继承父级已加载集合）。
+        // 组装前先刷新收到 list_changed 的 MCP 工具（失败只 warn）。
+        state.tools.refresh_mcp_tools_if_changed();
+        let loaded_key = crate::tools::ToolRegistry::session_loaded_key(
+            conversation_id,
+            Some(instance_scope.agent_instance_id.as_str()),
+        );
+        let loaded = state.tools.loaded_for(&loaded_key);
+        let visible_allowed = state
+            .tools
+            .filter_visible_tool_names(&allowed_tools, &loaded);
+        let native_tools = state.tools.openai_tools(&visible_allowed);
         match agent_round_lifecycle::check_loop_guards(&cancel, ctx.sub_tool_budget) {
             agent_round_lifecycle::LoopGuardOutcome::Continue => {}
             agent_round_lifecycle::LoopGuardOutcome::Cancelled => {
@@ -723,7 +734,8 @@ async fn run_sub_agent_inner(
                 system_prompt: &system_prompt,
                 skill_ids: &skill_ids,
                 skill_prompts: &skill_prompts,
-                allowed_tools: &allowed_tools,
+                allowed_tools: &visible_allowed,
+                full_allowed_tools: &allowed_tools,
             },
             background_job_id: ctx.background_job_id.as_deref(),
         };

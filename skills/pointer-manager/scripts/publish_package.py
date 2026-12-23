@@ -11,6 +11,10 @@
 不传 `--version` 时由服务端自动取下一个 patch 版本（新资源为 1.0.0）；
 也可以显式传 `--version 1.2.0`。
 
+发布插件（`--kind plugin`）时，脚本还会从包内 `pointer-plugin.toml` 读 `[plugin].id`，
+发布成功后 `PUT /api/admin/resources/{id}` 把 `pluginId` 写进资源 `payload`——
+控制面下发插件目录时靠它定位安装目录，缺了会被拒绝。
+
 先加 `--dry-run` 只校验并打印将要上传的字段与包大小，不发请求。
 令牌默认读环境变量 `POINTER_ADMIN_TOKEN`（写在 `~/.pointer/.env`），
 地址默认读 `POINTER_ADMIN_URL`；任何输出都不会打印令牌。
@@ -21,8 +25,10 @@ import argparse
 import io
 import json
 import os
+import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -38,6 +44,8 @@ MANIFESTS = {
     "connector": ("mcp.json", "cli.json"),
 }
 PUBLISH_PATH = "/api/admin/market/publish"
+RESOURCES_PATH = "/api/admin/resources"
+PLUGIN_MANIFEST = "pointer-plugin.toml"
 #: 本地运行产生的缓存目录，不打进包里。
 SKIP_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".git"}
 
@@ -222,6 +230,82 @@ def pack_package(kind: str, source: Path, slug: str) -> tuple[bytes, int]:
     raise PublishError("--path 必须是目录或 .zip 文件")
 
 
+def parse_plugin_id(text: str) -> str:
+    """从 `pointer-plugin.toml` 文本读 `[plugin].id`（宽松解析，不引入 toml 库）。
+
+    只认 `[plugin]` 段里的 `id`；为了让精简清单也能用，退而求其次接受顶层
+    `id = ...`。都没有就返回空串，由调用方报错。
+    """
+    section = ""
+    top_level_id = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line.strip("[]").strip()
+            continue
+        if section not in ("", "plugin"):
+            continue
+        match = re.match(r"^id\s*=\s*(.*)$", line)
+        if not match:
+            continue
+        raw = match.group(1).strip()
+        if raw[:1] in ("'", '"'):
+            quote = raw[0]
+            end = raw.find(quote, 1)
+            value = raw[1:end] if end > 0 else raw[1:]
+        else:
+            value = raw.split("#", 1)[0]
+        value = value.strip()
+        if not value:
+            continue
+        if section == "plugin":
+            return value
+        top_level_id = top_level_id or value
+    return top_level_id
+
+
+def read_plugin_id(source: Path) -> str:
+    """从插件目录或 zip 里读 `pointer-plugin.toml` 的 `[plugin].id`。"""
+    if source.is_dir():
+        manifest = source / PLUGIN_MANIFEST
+        if not manifest.is_file():
+            raise PublishError(f"插件目录根必须包含 {PLUGIN_MANIFEST}：{source}")
+        return parse_plugin_id(manifest.read_text(encoding="utf-8", errors="replace"))
+    try:
+        archive = zipfile.ZipFile(source)
+    except zipfile.BadZipFile as exc:
+        raise PublishError(f"不是合法的 zip：{exc}") from exc
+    with archive:
+        names = sorted(
+            (
+                name
+                for name in archive.namelist()
+                if name.rsplit("/", 1)[-1] == PLUGIN_MANIFEST
+            ),
+            key=lambda name: (name.count("/"), name),
+        )
+        for name in names:
+            text = archive.read(name).decode("utf-8", "replace")
+            plugin_id = parse_plugin_id(text)
+            if plugin_id:
+                return plugin_id
+    return ""
+
+
+def plugin_id_for_source(kind: str, source: Path) -> str:
+    """插件发布前取 `[plugin].id`；非插件返回空串，插件缺 id 直接报错。"""
+    if kind != "plugin":
+        return ""
+    plugin_id = read_plugin_id(source).strip()
+    if not plugin_id:
+        raise PublishError(
+            f"插件清单 {PLUGIN_MANIFEST} 缺少 [plugin].id，无法写入资源 payload.pluginId"
+        )
+    return plugin_id
+
+
 def build_fields(
     kind: str,
     slug: str,
@@ -287,7 +371,7 @@ def build_multipart(
     return content_type, b"".join(parts)
 
 
-def _server_message(status: int, raw: str) -> str:
+def _server_message(status: int, raw: str, action: str = "发布") -> str:
     message = ""
     try:
         parsed = json.loads(raw)
@@ -297,7 +381,7 @@ def _server_message(status: int, raw: str) -> str:
         pass
     if not message:
         message = raw.strip()[:500] or f"HTTP {status}"
-    return f"发布失败（HTTP {status}）：{message}"
+    return f"{action}失败（HTTP {status}）：{message}"
 
 
 def publish(base_url: str, token: str, content_type: str, body: bytes) -> dict:
@@ -318,6 +402,41 @@ def publish(base_url: str, token: str, content_type: str, body: bytes) -> dict:
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", "replace")
         raise PublishError(_server_message(exc.code, raw)) from exc
+    except urllib.error.URLError as exc:
+        raise PublishError(f"无法连接 {url}：{exc.reason}") from exc
+
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"raw": raw}
+    return parsed if isinstance(parsed, dict) else {"data": parsed}
+
+
+def update_resource_payload(
+    base_url: str, token: str, resource_id: str, payload: dict
+) -> dict:
+    """`PUT /api/admin/resources/{id}` 写资源 payload（插件补 pluginId 用）。"""
+    quoted = urllib.parse.quote(resource_id, safe="")
+    url = f"{base_url.rstrip('/')}{RESOURCES_PATH}/{quoted}"
+    body = json.dumps({"payload": payload}, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=body,
+        method="PUT",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            raw = response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        raise PublishError(_server_message(exc.code, raw, "更新插件 payload")) from exc
     except urllib.error.URLError as exc:
         raise PublishError(f"无法连接 {url}：{exc.reason}") from exc
 
@@ -395,19 +514,25 @@ def main(argv: list[str] | None = None) -> int:
             library=args.library,
             visibility=args.visibility,
         )
-        data, entries = pack_package(kind, Path(args.path), slug)
+        source = Path(args.path)
+        data, entries = pack_package(kind, source, slug)
+        # 插件必须把清单里的 [plugin].id 写进资源 payload.pluginId，
+        # 控制面下发目录时靠它定安装目录；缺失在发布前就拦下。
+        plugin_id = plugin_id_for_source(kind, source)
 
         if args.dry_run:
             report = {
                 "dryRun": True,
                 "fields": fields,
                 "package": {
-                    "source": str(Path(args.path)),
+                    "source": str(source),
                     "filename": f"{slug}.zip",
                     "bytes": len(data),
                     "entries": entries,
                 },
             }
+            if plugin_id:
+                report["pluginId"] = plugin_id
             if version is None:
                 # 版本号由服务端自动递增（新资源 1.0.0，已有资源 patch +1）。
                 report["version"] = "auto"
@@ -423,7 +548,29 @@ def main(argv: list[str] | None = None) -> int:
 
         content_type, body = build_multipart(fields, "package", f"{slug}.zip", data)
         result = publish(base_url, token, content_type, body)
-        print(json.dumps(summarize(result), ensure_ascii=False, indent=2))
+
+        summary = summarize(result)
+        if plugin_id:
+            resource = result.get("resource") if isinstance(result, dict) else None
+            resource_id = ""
+            if isinstance(resource, dict):
+                resource_id = str(resource.get("id") or "").strip()
+            if not resource_id:
+                raise PublishError(
+                    "发布响应缺少 resource.id，无法写入插件资源 payload.pluginId"
+                )
+            existing = resource.get("payload") if isinstance(resource, dict) else None
+            payload = dict(existing) if isinstance(existing, dict) else {}
+            payload["pluginId"] = plugin_id
+            updated = update_resource_payload(base_url, token, resource_id, payload)
+            applied = updated.get("payload")
+            if isinstance(applied, dict) and applied.get("pluginId") != plugin_id:
+                raise PublishError(
+                    f"资源 payload.pluginId 未生效（期望 {plugin_id}，服务端返回 {applied.get('pluginId')!r}）"
+                )
+            summary = {**summary, "pluginId": plugin_id}
+
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
     except PublishError as exc:
         print(f"错误：{exc}", file=sys.stderr)

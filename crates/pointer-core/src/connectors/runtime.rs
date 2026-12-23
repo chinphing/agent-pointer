@@ -9,8 +9,11 @@
 //!   `timeout` 透传到 `tools/call`。
 
 use super::manifest::{ConnectorMcpServer, ConnectorPackage};
-use crate::plugins::manifest::McpServerDecl;
-use crate::plugins::mcp::{McpClient, McpToolInfo};
+use crate::plugins::manifest::{McpServerDecl, McpToolPolicy};
+use crate::plugins::mcp::{
+    filter_mcp_tools, resolve_mcp_tool_needs_approval, resolve_mcp_tool_risk, truncate_mcp_output,
+    McpClient, McpToolInfo,
+};
 use crate::tools::{ToolEntry, ToolHandler, ToolRegistry};
 use anyhow::{anyhow, Result};
 use parking_lot::RwLock;
@@ -235,6 +238,14 @@ pub struct PreparedConnectorMcp {
     /// stdio 子进程环境（已解析）。
     pub process_env: Vec<(String, String)>,
     pub disabled_tools: HashSet<String>,
+    /// 工具白名单（原始工具名；非空时只保留名单内工具）。
+    pub enabled_tools: Vec<String>,
+    /// server 默认审批模式。
+    pub default_tools_approval_mode: Option<String>,
+    /// per-tool 策略（原始工具名 → 策略）。
+    pub tools: HashMap<String, McpToolPolicy>,
+    /// 工具输出 token 上限（约 4 字符/token）。
+    pub output_token_limit: Option<usize>,
     pub timeout: Option<Duration>,
 }
 
@@ -284,6 +295,18 @@ pub fn prepare_connector_mcp(
     let mut process_env: Vec<(String, String)> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     process_env.sort();
 
+    let disabled_tools: HashSet<String> = server
+        .disabled_tools
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let enabled_tools: Vec<String> = server
+        .enabled_tools
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     let decl = McpServerDecl {
         name: server_key.to_string(),
         transport: transport.to_string(),
@@ -296,13 +319,13 @@ pub fn prepare_connector_mcp(
         } else {
             Some(headers)
         },
+        enabled_tools: enabled_tools.clone(),
+        disabled_tools: disabled_tools.iter().cloned().collect(),
+        default_tools_approval_mode: server.default_tools_approval_mode.clone(),
+        tools: server.tools.clone(),
+        output_token_limit: server.output_token_limit,
+        timeout: server.timeout,
     };
-    let disabled_tools: HashSet<String> = server
-        .disabled_tools
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
     let timeout = server.timeout.map(Duration::from_millis);
     Ok(PreparedConnectorMcp {
         connector_id: connector_id.to_string(),
@@ -310,6 +333,10 @@ pub fn prepare_connector_mcp(
         decl,
         process_env,
         disabled_tools,
+        enabled_tools,
+        default_tools_approval_mode: server.default_tools_approval_mode.clone(),
+        tools: server.tools.clone(),
+        output_token_limit: server.output_token_limit,
         timeout,
     })
 }
@@ -319,10 +346,148 @@ pub fn filter_enabled_tools(
     tools: Vec<McpToolInfo>,
     disabled: &HashSet<String>,
 ) -> Vec<McpToolInfo> {
-    tools
-        .into_iter()
-        .filter(|t| !disabled.contains(t.name.trim()))
-        .collect()
+    let disabled: Vec<String> = disabled.iter().cloned().collect();
+    filter_mcp_tools(tools, &[], &disabled, &HashMap::new())
+}
+
+/// 连接器 MCP 刷新钩子 key：`connector:{user_key}:{connector_id}:{server}`。
+pub fn connector_mcp_refresh_hook_key(
+    session_user_id: &str,
+    connector_id: &str,
+    server: &str,
+) -> String {
+    format!(
+        "connector:{}:{}:{}",
+        crate::user_key::user_key(session_user_id),
+        connector_id,
+        server
+    )
+}
+
+/// 按当前用户注册过滤后的连接器 MCP 工具（激活与 `list_changed` 刷新共用）。
+fn register_connector_tools(
+    tools: &ToolRegistry,
+    session_user_id: &str,
+    prepared: &PreparedConnectorMcp,
+    enabled: Vec<McpToolInfo>,
+) {
+    let call_timeout = prepared
+        .timeout
+        .unwrap_or(Duration::from_millis(DEFAULT_CONNECTOR_CALL_TIMEOUT_MS));
+    let output_token_limit = prepared.output_token_limit;
+    for info in enabled {
+        if info.name.trim().is_empty() {
+            continue;
+        }
+        let original = info.name.clone();
+        let wire_name = connector_tool_name(&prepared.connector_id, &original);
+        let doc_source: std::borrow::Cow<'static, str> = std::borrow::Cow::Owned(format!(
+            "{}:mcp:{}:{}",
+            connector_session_key(&prepared.connector_id),
+            prepared.server_key,
+            original
+        ));
+        let description = if info.description.trim().is_empty() {
+            format!("{original}（MCP {}）", prepared.server_key)
+        } else {
+            info.description.trim().to_string()
+        };
+        let aliases = vec![
+            original.clone(),
+            format!("mcp.{}.{}", prepared.connector_id, original),
+            format!("mcp.{}.{}", prepared.server_key, original),
+        ];
+        let policy = prepared.tools.get(original.trim());
+        let risk_level = resolve_mcp_tool_risk(&info, policy);
+        let needs_approval = resolve_mcp_tool_needs_approval(
+            &info,
+            policy,
+            prepared.default_tools_approval_mode.as_deref(),
+        );
+        let connector_id = prepared.connector_id.clone();
+        let server_key = prepared.server_key.clone();
+        let tool_name = original.clone();
+        let plugin_id = connector_session_key(&prepared.connector_id);
+        let handler: ToolHandler = Arc::new(move |ctx, args| {
+            let uid = crate::tools::context::current_tool_context()
+                .map(|tc| tc.session_user_id().to_string())
+                .unwrap_or_else(|| ctx.user_id().to_string());
+            let key = client_registry_key(
+                &connector_session_key_for(&uid, &connector_id),
+                &server_key,
+            );
+            let client = connector_clients()
+                .read()
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow!("连接器 `{connector_id}` 在当前会话未启用或 MCP 会话尚未就绪")
+                })?;
+            let out = client.call_tool_with_timeout(&tool_name, args, call_timeout)?;
+            Ok(truncate_mcp_output(out, output_token_limit))
+        });
+        let mut entry = ToolEntry::new(
+            wire_name,
+            doc_source,
+            risk_level,
+            needs_approval,
+            description,
+            handler,
+        )
+        .with_plugin_id(plugin_id)
+        .with_force_approval(needs_approval);
+        if let Some(schema) = info.input_schema {
+            entry = entry.with_schema(schema);
+        }
+        tools.register_connector_tool_deferred(entry, session_user_id, &aliases);
+    }
+}
+
+/// `notifications/tools/list_changed` 后的连接器 MCP server 刷新：
+///
+/// 只重新拉取并替换「当前用户 + 当前连接器 + 当前 server」的工具，其他用户
+/// （以及同用户其他 server）的工具与 `connector_owners` 归属保持不变；
+/// 失败只 warn，保留现有工具。
+pub fn refresh_connector_mcp_server_tools(
+    tools: &ToolRegistry,
+    session_user_id: &str,
+    prepared: &PreparedConnectorMcp,
+    client: &Arc<McpClient>,
+) {
+    if !client.take_tools_changed() {
+        return;
+    }
+    let all_tools = match client.list_tools() {
+        Ok(t) => t,
+        Err(e) => {
+            log::warn!(
+                "connector {}: server `{}` 刷新 tools/list 失败，保留现有工具: {e:#}",
+                prepared.connector_id,
+                prepared.server_key
+            );
+            return;
+        }
+    };
+    let disabled_vec: Vec<String> = prepared.disabled_tools.iter().cloned().collect();
+    let enabled = filter_mcp_tools(
+        all_tools,
+        &prepared.enabled_tools,
+        &disabled_vec,
+        &prepared.tools,
+    );
+    tools.unregister_connector_server_by_user(
+        session_user_id,
+        &prepared.connector_id,
+        &prepared.server_key,
+    );
+    let session_key = connector_session_key_for(session_user_id, &prepared.connector_id);
+    register_connector_client(&session_key, &prepared.server_key, client.clone());
+    register_connector_tools(tools, session_user_id, prepared, enabled);
+    log::info!(
+        "connector {}: server `{}` 工具列表已刷新（用户 {session_user_id}）",
+        prepared.connector_id,
+        prepared.server_key
+    );
 }
 
 /// 连接一个连接器 MCP server、列出工具并注册到 `ToolRegistry`。
@@ -352,56 +517,30 @@ pub fn activate_prepared_connector_mcp(
         )
     }?;
     let all_tools = client.list_tools()?;
-    let enabled = filter_enabled_tools(all_tools, &prepared.disabled_tools);
+    let disabled_vec: Vec<String> = prepared.disabled_tools.iter().cloned().collect();
+    let enabled = filter_mcp_tools(
+        all_tools,
+        &prepared.enabled_tools,
+        &disabled_vec,
+        &prepared.tools,
+    );
     register_connector_client(&session_key, &prepared.server_key, client.clone());
-    let call_timeout = prepared
-        .timeout
-        .unwrap_or(Duration::from_millis(DEFAULT_CONNECTOR_CALL_TIMEOUT_MS));
-    for info in enabled {
-        if info.name.trim().is_empty() {
-            continue;
-        }
-        let original = info.name.clone();
-        let wire_name = connector_tool_name(&prepared.connector_id, &original);
-        let doc_source: std::borrow::Cow<'static, str> = std::borrow::Cow::Owned(format!(
-            "{}:mcp:{}:{}",
-            connector_session_key(&prepared.connector_id),
-            prepared.server_key,
-            original
-        ));
-        let description = if info.description.trim().is_empty() {
-            format!("{original}（MCP {}）", prepared.server_key)
-        } else {
-            info.description.trim().to_string()
-        };
-        let connector_id = prepared.connector_id.clone();
-        let server_key = prepared.server_key.clone();
-        let tool_name = original.clone();
-        let plugin_id = connector_session_key(&prepared.connector_id);
-        let handler: ToolHandler = Arc::new(move |ctx, args| {
-            let uid = crate::tools::context::current_tool_context()
-                .map(|tc| tc.session_user_id().to_string())
-                .unwrap_or_else(|| ctx.user_id().to_string());
-            let key = client_registry_key(
-                &connector_session_key_for(&uid, &connector_id),
-                &server_key,
-            );
-            let client = connector_clients()
-                .read()
-                .get(&key)
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow!("连接器 `{connector_id}` 在当前会话未启用或 MCP 会话尚未就绪")
-                })?;
-            client.call_tool_with_timeout(&tool_name, args, call_timeout)
-        });
-        let mut entry = ToolEntry::new(wire_name, doc_source, "low", false, description, handler)
-            .with_plugin_id(plugin_id);
-        if let Some(schema) = info.input_schema {
-            entry = entry.with_schema(schema);
-        }
-        tools.register_connector_tool(entry, session_user_id);
-    }
+    register_connector_tools(tools, session_user_id, prepared, enabled);
+    // 注册刷新钩子：该用户该 server 的 client 收到 list_changed 后刷新自身工具。
+    let hook_key = connector_mcp_refresh_hook_key(
+        session_user_id,
+        &prepared.connector_id,
+        &prepared.server_key,
+    );
+    let hook_prepared = prepared.clone();
+    let hook_client = client.clone();
+    let hook_user = session_user_id.to_string();
+    tools.set_mcp_refresh_hook(
+        hook_key,
+        Arc::new(move |tools| {
+            refresh_connector_mcp_server_tools(tools, &hook_user, &hook_prepared, &hook_client);
+        }),
+    );
     Ok(vec![client])
 }
 
@@ -560,17 +699,51 @@ mod tests {
                 name: "keep_me".into(),
                 description: String::new(),
                 input_schema: None,
+                annotations: None,
             },
             McpToolInfo {
                 name: "lebao_drop".into(),
                 description: String::new(),
                 input_schema: None,
+                annotations: None,
             },
         ];
         let disabled: HashSet<String> = ["lebao_drop".to_string()].into_iter().collect();
         let kept = filter_enabled_tools(tools, &disabled);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].name, "keep_me");
+    }
+
+    #[test]
+    fn prepare_passes_tool_policy_and_output_limit_through() {
+        let server: ConnectorMcpServer = serde_json::from_str(
+            r#"{
+                "type":"streamableHttp",
+                "url":"https://example.test/mcp",
+                "enabledTools":["echo","write"],
+                "disabledTools":["drop"],
+                "defaultToolsApprovalMode":"prompt",
+                "outputTokenLimit":800,
+                "timeout":12000,
+                "tools":{"echo":{"approvalMode":"auto","riskLevel":"medium","enabled":true}}
+            }"#,
+        )
+        .unwrap();
+        let r = resolver(&[]);
+        let prepared = prepare_connector_mcp("demo", "srv", &server, &r, None).unwrap();
+        assert_eq!(
+            prepared.enabled_tools,
+            vec!["echo".to_string(), "write".to_string()]
+        );
+        assert_eq!(prepared.default_tools_approval_mode.as_deref(), Some("prompt"));
+        assert_eq!(prepared.output_token_limit, Some(800));
+        assert_eq!(prepared.timeout, Some(Duration::from_millis(12000)));
+        assert_eq!(prepared.decl.timeout, Some(12000));
+        assert_eq!(prepared.decl.output_token_limit, Some(800));
+        assert_eq!(
+            prepared.tools.get("echo").unwrap().risk_level.as_deref(),
+            Some("medium")
+        );
     }
 
     fn spawn_connector_http_mock(label: &'static str) -> String {
@@ -719,5 +892,275 @@ mod tests {
         forget_connector_clients(&key_a);
         assert!(tools.connector_tool_names_for("alice").is_empty());
         assert!(tools.get_def(&name).is_none());
+    }
+
+    #[test]
+    fn activate_connector_applies_filter_risk_approval_and_output_limit() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let Ok(text) = String::from_utf8(buf) else {
+                    continue;
+                };
+                let mut lines = text.split("\r\n");
+                let _method = lines.next().unwrap_or_default();
+                let mut content_length = 0usize;
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let body_start = text
+                    .find("\r\n\r\n")
+                    .map(|i| i + 4)
+                    .unwrap_or(text.len())
+                    .min(text.len());
+                let body = text[body_start..]
+                    .chars()
+                    .take(content_length)
+                    .collect::<String>();
+                let v: serde_json::Value =
+                    serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                let m = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                let resp_body = match m {
+                    "initialize" => r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"}}}"#.to_string(),
+                    "tools/list" => r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"echo","inputSchema":{"type":"object"},"annotations":{"destructiveHint":true}},{"name":"read","description":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},{"name":"hidden","description":"hidden","inputSchema":{"type":"object"}},{"name":"drop","description":"drop","inputSchema":{"type":"object"}}]}}"#.to_string(),
+                    "tools/call" => {
+                        let long = "y".repeat(200);
+                        format!(r#"{{"jsonrpc":"2.0","id":3,"result":{{"content":[{{"type":"text","text":"{long}"}}]}}}}"#)
+                    }
+                    _ => String::new(),
+                };
+                let status = if resp_body.is_empty() { 202 } else { 200 };
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let server: ConnectorMcpServer = serde_json::from_value(serde_json::json!({
+            "type": "streamableHttp",
+            "url": format!("http://{addr}/mcp"),
+            "enabledTools": ["echo", "read", "hidden", "drop"],
+            "disabledTools": ["drop"],
+            "outputTokenLimit": 5,
+            "tools": {"hidden": {"enabled": false}}
+        }))
+        .unwrap();
+        let prepared = prepare_connector_mcp("demo", "srv", &server, &resolver(&[]), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let env: Arc<dyn crate::env::Environment> = Arc::new(crate::env::LocalEnv::with_roots(
+            dir.path().join("workspace"),
+            dir.path().join("skills"),
+            dir.path(),
+        ));
+        let tools = ToolRegistry::new();
+        let clients =
+            activate_prepared_connector_mcp(&tools, "alice", &prepared, &env).unwrap();
+
+        let mut names = tools.connector_tool_names_for("alice");
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "mcp__demo__echo".to_string(),
+                "mcp__demo__read".to_string()
+            ]
+        );
+        // destructiveHint → high + 强制审批。
+        assert_eq!(
+            tools.tool_risk_level("mcp__demo__echo").as_deref(),
+            Some("high")
+        );
+        assert!(tools.tool_forces_approval("mcp__demo__echo"));
+        // readOnlyHint=false → medium，不强制审批。
+        assert_eq!(
+            tools.tool_risk_level("mcp__demo__read").as_deref(),
+            Some("medium")
+        );
+        assert!(!tools.tool_forces_approval("mcp__demo__read"));
+
+        let session =
+            crate::env::SessionEnv::open_roots("alice", dir.path(), dir.path(), dir.path())
+                .unwrap();
+        let ctx = crate::tools::context::ToolContext::new(
+            "conv-x",
+            "alice",
+            session,
+            dir.path(),
+        );
+        let out = tools
+            .invoke(&ctx, "mcp__demo__echo", serde_json::json!({}))
+            .unwrap();
+        assert!(out.starts_with(&"y".repeat(20)), "out={out}");
+        assert!(out.contains("output_token_limit=5"), "out={out}");
+
+        tools.unregister_connector_by_user("alice", "demo");
+        forget_connector_clients(&connector_session_key_for("alice", "demo"));
+        drop(clients);
+    }
+
+    /// 第一次 `tools/list` 返回 `echo`，之后返回 `echo2`（模拟 list_changed 后工具变化）。
+    /// 返回 (url, tools/list 调用次数)。
+    fn spawn_connector_http_mock_dynamic(
+        label: &'static str,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let list_calls_c = list_calls.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let Ok(text) = String::from_utf8(buf) else {
+                    continue;
+                };
+                let mut lines = text.split("\r\n");
+                let _method = lines.next().unwrap_or_default();
+                let mut content_length = 0usize;
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let body_start = text
+                    .find("\r\n\r\n")
+                    .map(|i| i + 4)
+                    .unwrap_or(text.len())
+                    .min(text.len());
+                let body = text[body_start..]
+                    .chars()
+                    .take(content_length)
+                    .collect::<String>();
+                let v: serde_json::Value =
+                    serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                let m = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                let resp_body = match m {
+                    "initialize" => {
+                        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"}}}"#
+                            .to_string()
+                    }
+                    "tools/list" => {
+                        let n = list_calls_c.fetch_add(1, Ordering::SeqCst);
+                        let tool = if n == 0 { "echo" } else { "echo2" };
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"{tool}","description":"{tool}","inputSchema":{{"type":"object"}}}}]}}}}"#
+                        )
+                    }
+                    "tools/call" => format!(
+                        r#"{{"jsonrpc":"2.0","id":3,"result":{{"content":[{{"type":"text","text":"from-{label}"}}]}}}}"#
+                    ),
+                    _ => String::new(),
+                };
+                let status = if resp_body.is_empty() { 202 } else { 200 };
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://{addr}/mcp"), list_calls)
+    }
+
+    #[test]
+    fn list_changed_refresh_is_isolated_per_user_and_cleans_hooks() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let env: Arc<dyn crate::env::Environment> = Arc::new(crate::env::LocalEnv::with_roots(
+            dir.path().join("workspace"),
+            dir.path().join("skills"),
+            dir.path(),
+        ));
+        let tools = ToolRegistry::new();
+        let (url_a, calls_a) = spawn_connector_http_mock_dynamic("A");
+        let prepared_a = http_prepared("dynnote", url_a);
+        let prepared_b = http_prepared("dynnote", spawn_connector_http_mock("B"));
+        let clients_a =
+            activate_prepared_connector_mcp(&tools, "carol", &prepared_a, &env).unwrap();
+        let _clients_b =
+            activate_prepared_connector_mcp(&tools, "dave", &prepared_b, &env).unwrap();
+
+        let echo = "mcp__dynnote__echo".to_string();
+        let echo2 = "mcp__dynnote__echo2".to_string();
+        assert_eq!(tools.connector_tool_names_for("carol"), vec![echo.clone()]);
+        assert_eq!(tools.connector_tool_names_for("dave"), vec![echo.clone()]);
+        assert_eq!(tools.mcp_refresh_hook_keys().len(), 2);
+        let hook_a = connector_mcp_refresh_hook_key("carol", "dynnote", "getnote");
+        let hook_b = connector_mcp_refresh_hook_key("dave", "dynnote", "getnote");
+        assert!(tools.mcp_refresh_hook_keys().contains(&hook_a));
+        assert!(tools.mcp_refresh_hook_keys().contains(&hook_b));
+
+        // 无通知：不重新拉取。
+        tools.refresh_mcp_tools_if_changed();
+        assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+
+        // carol 的 client 收到 list_changed：只刷新 carol，dave 保持不变。
+        clients_a[0].mark_tools_changed();
+        tools.refresh_mcp_tools_if_changed();
+        assert_eq!(calls_a.load(Ordering::SeqCst), 2);
+        assert_eq!(tools.connector_tool_names_for("carol"), vec![echo2.clone()]);
+        assert_eq!(tools.connector_tool_names_for("dave"), vec![echo.clone()]);
+        // 共享 wire 名条目：dave 仍引用 echo，carol 新增 echo2。
+        assert!(tools.get_def(&echo).is_some());
+        assert!(tools.get_def(&echo2).is_some());
+        // 刷新后钩子仍在。
+        assert!(tools.mcp_refresh_hook_keys().contains(&hook_a));
+
+        // 禁用 carol：只移除 carol 的钩子与归属，dave 不受影响。
+        tools.unregister_connector_by_user("carol", "dynnote");
+        assert_eq!(tools.mcp_refresh_hook_keys(), vec![hook_b.clone()]);
+        assert!(tools.connector_tool_names_for("carol").is_empty());
+        assert_eq!(tools.connector_tool_names_for("dave"), vec![echo]);
+
+        tools.unregister_connector_by_user("dave", "dynnote");
+        assert!(tools.mcp_refresh_hook_keys().is_empty());
+        forget_connector_clients(&connector_session_key_for("carol", "dynnote"));
+        forget_connector_clients(&connector_session_key_for("dave", "dynnote"));
+        drop(clients_a);
     }
 }

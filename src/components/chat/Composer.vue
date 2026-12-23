@@ -3,22 +3,27 @@ import { ref, computed, inject, onMounted, onUnmounted, nextTick, watch } from '
 import { useI18n } from 'vue-i18n'
 import type { Component } from 'vue'
 import { storeToRefs } from 'pinia'
-import { Check, ChevronDown, Gauge, Paperclip, Rocket, Send, Settings2, Square, Zap } from 'lucide-vue-next'
+import { Check, ChevronDown, Gauge, Plus, Rocket, Send, Settings2, Square, Zap } from 'lucide-vue-next'
 import { useChatStore } from '../../stores/chat'
 import { usePlatformAuthStore } from '../../stores/platformAuth'
 import { useSettingsStore } from '../../stores/settings'
+import { useSkillsStore } from '../../stores/skills'
 import PlatformLoginActions from '../auth/PlatformLoginActions.vue'
 import { resolveAgentUi, resolveLeadAgentUi, composerAgentLabel } from '../../lib/agentUi'
 import { iconForAgent, sortComposerAgents } from '../../lib/agentIcons'
 import { hasAnyProviderKey } from '../../lib/providerKeys'
 import { useAgentsCatalog } from '../../composables/useAgentUi'
-import type { AgentDef, ComputerMonitor, ComputerMonitorPickRequest, ComposerAttachment, PerformanceMode } from '../../types/chat'
+import type { AgentDef, ComputerMonitor, ComputerMonitorPickRequest, ComposerAttachment, PerformanceMode, SessionSummons } from '../../types/chat'
+import type { PluginView } from '../../types/plugin'
 import { DEFAULT_LEAD_AGENT_ID, PERFORMANCE_MODE_OPTIONS } from '../../types/chat'
 import {
+  getConversationSummons,
   getMacosComputerPermissions,
   listComputerMonitors,
+  listPlugins,
   saveChatAttachment,
   setComputerConversationMonitor,
+  setConversationSummons,
   confirmComputerMonitorPick,
   cancelComputerMonitorPick
 } from '../../lib/api'
@@ -72,6 +77,8 @@ import type { MacosComputerPermissionsStatus } from '../../types/macosPermission
 import ComputerScreenPickerModal from './ComputerScreenPickerModal.vue'
 import { resolveSendMonitorId } from '../../lib/computerMonitorLayout'
 import AttachmentChip from './AttachmentChip.vue'
+import ComposerAddMenu from './ComposerAddMenu.vue'
+import SummonChip from './SummonChip.vue'
 import MacosComputerPermissionsModal from './MacosComputerPermissionsModal.vue'
 import { OpenSettingsKey } from '../../lib/settingsDialogKey'
 import { resolveComposerPlaceholder } from '../../lib/webBranding'
@@ -79,6 +86,7 @@ import { randomUuid } from '../../lib/randomUuid'
 import {
   COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
   COMPOSER_TEXTAREA_MIN_HEIGHT_PX,
+  COMPOSER_TEXTAREA_MOBILE_MIN_HEIGHT_PX,
   createComposerTextareaResizeState,
   resizeComposerTextarea
 } from '../../lib/composerTextareaResize'
@@ -92,6 +100,26 @@ import {
   composerTextareaFrameHtml,
   readComposerTextareaFramePaint
 } from '../../lib/composerTextareaFrame'
+import {
+  clampSlashMenuIndex,
+  detectSlashTrigger,
+  filterSlashSkills,
+  moveSlashMenuIndex,
+  type SlashMenuSkill,
+  type SlashTrigger
+} from '../../lib/composerSlashMenu'
+import {
+  fromSessionSummons,
+  localizedPrompt,
+  normalizeSummonSelection,
+  readSummonUsage,
+  recordSummonUsage,
+  summonExpertsFromPlugins,
+  summonSkillsFromCatalog,
+  toSessionSummons,
+  type SummonUsage
+} from '../../lib/summonCatalog'
+import { expertAvatarSrc, skillAvatarInitial, skillAvatarStyle } from '../../lib/summonAvatars'
 import {
   PERF_ACTIVITY_COMPOSER_INPUT,
   PERF_ACTIVITY_COMPOSER_RESIZE,
@@ -113,10 +141,11 @@ const props = withDefaults(
   { placement: 'footer' }
 )
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const chat = useChatStore()
 const platformAuth = usePlatformAuthStore()
 const settings = useSettingsStore()
+const skillsStore = useSkillsStore()
 const { composerPrefill, composerText, composerAttachments, generating, currentOutboundQueue } = storeToRefs(chat)
 
 const tokenQuotaBlocked = computed(() => platformAuth.tokenQuotaExhausted)
@@ -181,6 +210,8 @@ const leadUi = computed(() => resolveLeadAgentUi(sessionAgentSettings.value, age
 
 const workers = computed(() => {
   const list = agents.value.filter(a => {
+    // 专家插件自带的 agent 走会话级召唤（输入框专家 chip），不混进执行智能体选择器。
+    if (a.pluginId) return false
     if (a.role !== 'worker' || !a.enabled) return false
     return resolveAgentUi(a, settings.settings).userSelectable
   })
@@ -231,6 +262,12 @@ const canSend = computed(() => {
 })
 
 const outboundQueueList = currentOutboundQueue
+
+const isComposerBusy = computed(() =>
+  !!generating.value ||
+  chat.isConversationQueued(chat.current?.id ?? '') ||
+  chat.hasBackgroundJobs(chat.current?.id ?? '')
+)
 
 async function onPlatformLogin() {
   try {
@@ -298,6 +335,14 @@ function send() {
   void sendWithOptionalComputerScreenPick()
 }
 
+function onPrimaryAction() {
+  if (isComposerBusy.value) {
+    void stopAndSendNow()
+    return
+  }
+  send()
+}
+
 function hasComposerDraft(): boolean {
   return (
     (composerText.value.length > 0 && composerText.value.trim().length > 0) ||
@@ -318,6 +363,7 @@ async function stopAndSendNow() {
 
   if (hasComposerDraft()) {
     if (!canSend.value) return
+    await ensureSummonsSavedForSend()
     // Bypass screen-pick flow: stop-and-send must interrupt immediately like Cursor.
     const text = composerText.value
     const attachments = cloneComposerAttachmentsForSend(composerAttachments.value)
@@ -339,11 +385,370 @@ async function stopAndSendNow() {
   }
 }
 
+// ── 输入框 `/` 技能菜单 ──
+
+const slashTrigger = ref<SlashTrigger | null>(null)
+const slashActiveIndex = ref(0)
+const slashMenuSkills = computed(() =>
+  filterSlashSkills(skillsStore.skills, slashTrigger.value?.query ?? '')
+)
+
+function slashTriggerKey(trigger: SlashTrigger | null): string {
+  return trigger ? `${trigger.start}:${trigger.end}:${trigger.query}` : ''
+}
+
+function refreshSlashTrigger() {
+  const el = textareaRef.value
+  const next = el ? detectSlashTrigger(el.value, el.selectionStart ?? el.value.length) : null
+  if (slashTriggerKey(next) !== slashTriggerKey(slashTrigger.value)) {
+    slashActiveIndex.value = 0
+  }
+  slashTrigger.value = next
+  if (next) showAddMenu.value = false
+  if (next && !skillsStore.loaded) void skillsStore.load()
+  if (next) void ensureExpertsLoaded()
+}
+
+function closeSlashMenu() {
+  slashTrigger.value = null
+  slashActiveIndex.value = 0
+}
+
+function applySlashSkill(skill: SlashMenuSkill) {
+  const trigger = slashTrigger.value
+  if (!trigger) return
+  const el = textareaRef.value
+  const current = el?.value ?? composerText.value
+  const before = current.slice(0, trigger.start)
+  const after = current.slice(trigger.end)
+  const nextText = before + after
+  const caret = before.length
+  composerText.value = nextText
+  if (el) {
+    el.value = nextText
+    el.focus()
+    el.setSelectionRange(caret, caret)
+  }
+  closeSlashMenu()
+  addSummonSkill(skill.id)
+  nextTick(() => autoResize())
+}
+
+// ── 输入框加号菜单：技能 / 专家召唤 ──
+
+const showAddMenu = ref(false)
+const addMenuRef = ref<InstanceType<typeof ComposerAddMenu> | null>(null)
+const addMenuUsage = ref<SummonUsage>(readSummonUsage())
+const expertPlugins = ref<PluginView[]>([])
+const expertsLoaded = ref(false)
+const summonSkillIds = ref<string[]>([])
+const summonExpertId = ref<string | null>(null)
+const summonsDirty = ref(false)
+const summonsSavedConversationId = ref<string | null>(null)
+let summonsLoadSeq = 0
+let summonsEditSeq = 0
+let summonsWriteChain: Promise<unknown> = Promise.resolve()
+let summonsWriteTargetId: string | null = null
+
+const slashAvatarDark = ref(
+  typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+)
+const slashAvatarBroken = ref<Record<string, boolean>>({})
+let slashThemeObserver: MutationObserver | null = null
+
+function slashSkillAvatar(s: SlashMenuSkill): string | null {
+  if (!s.pluginId || slashAvatarBroken.value[s.id]) return null
+  const plugin = expertPlugins.value.find(p => p.pluginId === s.pluginId)
+  return expertAvatarSrc(s.pluginId, plugin?.avatar ?? null)
+}
+
+function slashSkillInitial(s: SlashMenuSkill): string {
+  return skillAvatarInitial(s.name || s.id)
+}
+
+function slashSkillAvatarStyle(s: SlashMenuSkill): Record<string, string> {
+  return skillAvatarStyle(s.name || s.id, slashAvatarDark.value)
+}
+
+function onSlashAvatarError(id: string) {
+  slashAvatarBroken.value = { ...slashAvatarBroken.value, [id]: true }
+}
+
+onMounted(() => {
+  slashAvatarDark.value = document.documentElement.classList.contains('dark')
+  if (typeof MutationObserver !== 'undefined') {
+    slashThemeObserver = new MutationObserver(() => {
+      slashAvatarDark.value = document.documentElement.classList.contains('dark')
+    })
+    slashThemeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class']
+    })
+  }
+})
+
+onUnmounted(() => {
+  slashThemeObserver?.disconnect()
+  slashThemeObserver = null
+})
+
+const summonSkillCatalog = computed(() => summonSkillsFromCatalog(skillsStore.skills))
+const summonExpertCatalog = computed(() => summonExpertsFromPlugins(expertPlugins.value))
+const summonChipSkills = computed(() =>
+  summonSkillIds.value.map(id => ({
+    id,
+    name: skillsStore.skills.find(s => s.id === id)?.name || id
+  }))
+)
+const summonExpertChip = computed(() => {
+  const id = summonExpertId.value
+  if (!id) return null
+  const found = expertPlugins.value.find(p => p.pluginId === id)
+  return { id, name: found?.name || id, avatar: found?.avatar ?? null }
+})
+const hasSummonChips = computed(
+  () => summonChipSkills.value.length > 0 || summonExpertChip.value !== null
+)
+
+async function ensureExpertsLoaded() {
+  if (expertsLoaded.value) return
+  try {
+    expertPlugins.value = await listPlugins()
+  } catch (e) {
+    console.error('[composer] load expert plugins failed', e)
+  } finally {
+    expertsLoaded.value = true
+  }
+}
+
+function ensureSummonCatalogLoaded() {
+  if (!skillsStore.loaded) void skillsStore.load()
+  void ensureExpertsLoaded()
+}
+
+function openAddMenu() {
+  showAddMenu.value = true
+  showAgentPicker.value = false
+  modePickerOpen.value = false
+  closeSlashMenu()
+  ensureSummonCatalogLoaded()
+}
+
+function toggleAddMenu() {
+  if (showAddMenu.value) showAddMenu.value = false
+  else openAddMenu()
+}
+
+function openAddMenuForExperts() {
+  openAddMenu()
+  nextTick(() => addMenuRef.value?.showExperts())
+}
+
+function clearSummonSelection() {
+  summonSkillIds.value = []
+  summonExpertId.value = null
+  summonsDirty.value = false
+  summonsSavedConversationId.value = null
+  summonsWriteTargetId = null
+}
+
+async function loadSummonsForConversation(conversationId: string) {
+  const seq = ++summonsLoadSeq
+  try {
+    const summons = await getConversationSummons(conversationId)
+    if (seq !== summonsLoadSeq) return
+    if ((chat.current?.id?.trim() ?? '') !== conversationId) return
+    const selection = fromSessionSummons(summons)
+    summonSkillIds.value = selection.skillIds
+    summonExpertId.value = selection.expertId
+    summonsDirty.value = false
+    summonsSavedConversationId.value = conversationId
+    if (selection.skillIds.length > 0 && !skillsStore.loaded) void skillsStore.load()
+    if (selection.expertId) void ensureExpertsLoaded()
+  } catch (e) {
+    console.error('[composer] load summons failed', conversationId, e)
+    if (seq !== summonsLoadSeq) return
+    if ((chat.current?.id?.trim() ?? '') !== conversationId) return
+    clearSummonSelection()
+  }
+}
+
+function persistSummons(): Promise<boolean> {
+  const conversationId = chat.current?.id?.trim() ?? ''
+  if (!conversationId) {
+    // 还没有会话：先记为待保存，首个会话创建后由 watch / 发送前补写。
+    summonsEditSeq++
+    summonsDirty.value = true
+    return Promise.resolve(false)
+  }
+  const payload: SessionSummons = toSessionSummons({
+    expertId: summonExpertId.value,
+    skillIds: summonSkillIds.value
+  })
+  const seq = ++summonsEditSeq
+  summonsDirty.value = true
+  summonsWriteTargetId = conversationId
+  const run = async (): Promise<boolean> => {
+    try {
+      await setConversationSummons(conversationId, payload)
+      if (seq === summonsEditSeq) {
+        summonsDirty.value = false
+        summonsSavedConversationId.value = conversationId
+      }
+      return true
+    } catch (e) {
+      console.error('[composer] save summons failed', conversationId, e)
+      if (seq === summonsEditSeq) summonsDirty.value = true
+      return false
+    }
+  }
+  const next = summonsWriteChain.then(run, run)
+  summonsWriteChain = next.catch(() => false)
+  return next
+}
+
+async function ensureSummonsSavedForSend() {
+  const conversationId = chat.current?.id?.trim() ?? ''
+  if (!conversationId) return
+  if (!summonsDirty.value && summonsSavedConversationId.value === conversationId) return
+  if (!summonsDirty.value && !hasSummonChips.value) return
+  await persistSummons()
+}
+
+function consumeAddMenuSearchQuery() {
+  if (addMenuRef.value?.isSearchActive()) composerText.value = ''
+}
+
+function addSummonSkill(id: string) {
+  const next = summonSkillIds.value.includes(id)
+    ? summonSkillIds.value
+    : [...summonSkillIds.value, id]
+  summonSkillIds.value = normalizeSummonSelection({
+    expertId: summonExpertId.value,
+    skillIds: next
+  }).skillIds
+  addMenuUsage.value = recordSummonUsage('skill', id)
+  void persistSummons()
+}
+
+function selectSummonSkill(id: string) {
+  const next = summonSkillIds.value.includes(id)
+    ? summonSkillIds.value.filter(x => x !== id)
+    : [...summonSkillIds.value, id]
+  summonSkillIds.value = normalizeSummonSelection({
+    expertId: summonExpertId.value,
+    skillIds: next
+  }).skillIds
+  addMenuUsage.value = recordSummonUsage('skill', id)
+  consumeAddMenuSearchQuery()
+  void persistSummons()
+  showAddMenu.value = false
+}
+
+function removeSummonSkill(id: string) {
+  summonSkillIds.value = summonSkillIds.value.filter(x => x !== id)
+  void persistSummons()
+}
+
+function selectSummonExpert(id: string) {
+  const wasSearch = addMenuRef.value?.isSearchActive() ?? false
+  const next = summonExpertId.value === id ? null : id
+  summonExpertId.value = next
+  addMenuUsage.value = recordSummonUsage('expert', id)
+  consumeAddMenuSearchQuery()
+  void persistSummons()
+  showAddMenu.value = false
+  if (next && (wasSearch || !composerText.value.trim())) {
+    const expert = summonExpertCatalog.value.find(e => e.id === next)
+    const prompt =
+      localizedPrompt(expert?.defaultInitPrompt, locale.value) ||
+      localizedPrompt(expert?.quickPrompts?.[0], locale.value)
+    if (prompt) chat.composerPrefill = prompt
+  }
+}
+
+function removeSummonExpert() {
+  summonExpertId.value = null
+  void persistSummons()
+}
+
+function onAddMenuUploadFile() {
+  showAddMenu.value = false
+  void openAttachmentPicker()
+}
+
+function onAddMenuOpenConnectors() {
+  showAddMenu.value = false
+  openSettings?.('connectors')
+}
+
+watch(
+  () => chat.current?.id,
+  (newId, oldId) => {
+    showAddMenu.value = false
+    const id = newId?.trim() ?? ''
+    if (!id) {
+      summonsLoadSeq++
+      clearSummonSelection()
+      return
+    }
+    if (summonsDirty.value && !oldId) {
+      // 没有会话时就已选中技能/专家：首个会话创建后把它写进该会话。
+      summonsLoadSeq++
+      if (summonsWriteTargetId !== id) void persistSummons()
+      return
+    }
+    clearSummonSelection()
+    void loadSummonsForConversation(id)
+  },
+  { immediate: true }
+)
+
 function onKeydown(e: KeyboardEvent) {
   // Dev-only input-latency probe (see `markPerfInput`): one boolean read while
   // the HUD is off, and the reader is a module-level function — no closure.
   if (renderPerfEnabled()) markPerfInput('keydown', readComposerInputPerfSample)
   if (e.isComposing || composing.value) return
+  if (showAddMenu.value) {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      showAddMenu.value = false
+      return
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      addMenuRef.value?.selectFirstVisible()
+      return
+    }
+  }
+  if (slashTrigger.value) {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      closeSlashMenu()
+      return
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      const count = slashMenuSkills.value.length
+      if (count > 0) {
+        slashActiveIndex.value = moveSlashMenuIndex(
+          slashActiveIndex.value,
+          e.key === 'ArrowDown' ? 1 : -1,
+          count
+        )
+      }
+      return
+    }
+    if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) {
+      const options = slashMenuSkills.value
+      const chosen = options[clampSlashMenuIndex(slashActiveIndex.value, options.length)]
+      if (chosen) {
+        e.preventDefault()
+        applySlashSkill(chosen)
+        return
+      }
+    }
+  }
   if (e.key !== 'Enter' || e.shiftKey) return
 
   // Cursor: Cmd/Ctrl+Enter → stop current turn and send immediately.
@@ -1103,6 +1508,8 @@ async function sendWithOptionalComputerScreenPick() {
   const v = composerText.value
   if (!v.trim() && composerAttachments.value.length === 0) return
 
+  await ensureSummonsSavedForSend()
+
   if (showComputerMonitorPicker.value && isMacDesktop.value) {
     try {
       const perms = await getMacosComputerPermissions()
@@ -1314,14 +1721,24 @@ let textareaBoxObserver: ResizeObserver | null = null
  * transcript viewport. It stays at the minimum until a measurement says the
  * text actually needs more.
  */
-const composerSlotHeightPx = ref(COMPOSER_TEXTAREA_MIN_HEIGHT_PX)
+function composerTextareaMinHeightPx(): number {
+  const desktop =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(min-width: 768px)').matches
+  return desktop
+    ? COMPOSER_TEXTAREA_MIN_HEIGHT_PX
+    : COMPOSER_TEXTAREA_MOBILE_MIN_HEIGHT_PX
+}
+
+const composerSlotHeightPx = ref(composerTextareaMinHeightPx())
 let warnedIgnoredSlotHeight = false
 
 function publishComposerSlotHeight(height: number): void {
   const next = Math.round(height)
   // 0 is the box before the first layout, not a bad measurement.
   if (!Number.isFinite(next) || next <= 0) return
-  if (next < COMPOSER_TEXTAREA_MIN_HEIGHT_PX) {
+  if (next < composerTextareaMinHeightPx()) {
     if (!warnedIgnoredSlotHeight) {
       warnedIgnoredSlotHeight = true
       console.warn('[composer] textarea slot height ignored', height)
@@ -1400,12 +1817,20 @@ function onComposerInput() {
   }
   try {
     autoResize()
+    refreshSlashTrigger()
   } finally {
     if (perf) {
       endPerfActivity(PERF_ACTIVITY_COMPOSER_INPUT)
       record(PERF_MS_COMPOSER_INPUT, performance.now() - startedAt)
     }
   }
+}
+
+function onComposerCursorMove(event: Event) {
+  const key = (event as KeyboardEvent).key
+  if (key === 'Escape' || key === 'Enter' || key === 'Tab') return
+  if (composing.value) return
+  refreshSlashTrigger()
 }
 
 /**
@@ -1451,7 +1876,7 @@ function autoResize(force = false) {
 /** The measure/write pass of one `autoResize` frame (see `autoResize`). */
 function resizeTextareaForContent(el: HTMLTextAreaElement, force: boolean) {
   const max = COMPOSER_TEXTAREA_MAX_HEIGHT_PX
-  const min = COMPOSER_TEXTAREA_MIN_HEIGHT_PX
+  const min = composerTextareaMinHeightPx()
 
   // Native path (Chromium / recent WebKit): let the engine size to content.
   // CSS already declares field-sizing: content (globals.css), so only apply
@@ -1459,13 +1884,17 @@ function resizeTextareaForContent(el: HTMLTextAreaElement, force: boolean) {
   // marks the textarea style-dirty and forces a layout pass, which can flush
   // pending virtualizer row measurements mid-stream → visible list jump.
   if (typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content')) {
-    if (el.dataset.fieldSizingApplied !== '1') {
+    if (
+      el.dataset.fieldSizingApplied !== '1' ||
+      el.dataset.fieldSizingMin !== String(min)
+    ) {
       el.style.setProperty('field-sizing', 'content')
       el.style.height = 'auto'
       el.style.minHeight = `${min}px`
       el.style.maxHeight = `${max}px`
       el.style.overflowY = 'auto'
       el.dataset.fieldSizingApplied = '1'
+      el.dataset.fieldSizingMin = String(min)
     }
     return
   }
@@ -1479,6 +1908,7 @@ function resizeTextareaForContent(el: HTMLTextAreaElement, force: boolean) {
   }
   composerTextareaResize = resizeComposerTextarea(el, composerTextareaResize, {
     force,
+    min,
     // Measure the content in the hidden mirror instead of the destructive
     // shrink probe: a delete that leaves the height unchanged then writes no
     // style at all (and no style write means no style recalc + no second layout
@@ -1561,12 +1991,35 @@ function handleClickOutside(e: MouseEvent) {
       modePickerOpen.value = false
     }
   }
+  if (
+    slashTrigger.value &&
+    composerDropZoneRef.value &&
+    !composerDropZoneRef.value.contains(target)
+  ) {
+    closeSlashMenu()
+  }
+  const inComposerInput =
+    target === textareaFrameRef.value || textareaFrameRef.value?.contains(target)
+  if (
+    showAddMenu.value &&
+    !target.closest?.('[data-composer-add-root]') &&
+    !inComposerInput
+  ) {
+    showAddMenu.value = false
+  }
 }
 
 function handleDocumentKeydown(e: KeyboardEvent) {
-  if (e.key !== 'Escape' || !modePickerOpen.value) return
-  e.preventDefault()
-  modePickerOpen.value = false
+  if (e.key !== 'Escape') return
+  if (showAddMenu.value) {
+    e.preventDefault()
+    showAddMenu.value = false
+  }
+  if (modePickerOpen.value) {
+    e.preventDefault()
+    modePickerOpen.value = false
+  }
+  if (slashTrigger.value) closeSlashMenu()
 }
 
 let textareaFrameReady = false
@@ -1615,6 +2068,8 @@ function onFrameDrop(event: Event) {
 function onFramePointerDown() {
   showAgentPicker.value = false
   modePickerOpen.value = false
+  // Keep the add menu open while the user types in the composer: the menu
+  // reuses the composer text as its search query.
 }
 
 /** Leaving the frame document clears the web drop highlight. Desktop drops do not use this path. */
@@ -1641,11 +2096,15 @@ function watchTextareaFramePaint() {
     attributeFilter: ['class']
   })
   const media = window.matchMedia('(min-width: 768px)')
-  media.addEventListener('change', apply)
+  const onMediaChange = () => {
+    apply()
+    autoResize(true)
+  }
+  media.addEventListener('change', onMediaChange)
   textareaFramePaint = {
     disconnect() {
       classObserver.disconnect()
-      media.removeEventListener('change', apply)
+      media.removeEventListener('change', onMediaChange)
     }
   }
 }
@@ -1689,6 +2148,8 @@ function openComposerTextareaFrame() {
   listenOnTextareaFrame(el, 'compositionstart', onCompositionStart as EventListener)
   listenOnTextareaFrame(el, 'compositionend', onCompositionEnd as EventListener)
   listenOnTextareaFrame(el, 'pointerdown', onFramePointerDown)
+  listenOnTextareaFrame(el, 'keyup', onComposerCursorMove)
+  listenOnTextareaFrame(el, 'click', onComposerCursorMove)
   const frameDoc = el.ownerDocument
   listenOnTextareaFrame(frameDoc, 'dragenter', onFrameDragEnter)
   listenOnTextareaFrame(frameDoc, 'dragover', onFrameDragOver)
@@ -1712,12 +2173,15 @@ watch(composerPrefill, (draft) => {
     autoResize()
     textareaRef.value?.focus()
   })
-})
+}, { immediate: true })
 
 // Draft restore / clear from the store does not always emit textarea input.
 watch(composerText, (value) => {
   const el = textareaRef.value
-  if (el && el.value !== value) el.value = value
+  if (el && el.value !== value) {
+    el.value = value
+    closeSlashMenu()
+  }
   nextTick(autoResize)
 })
 
@@ -1832,7 +2296,7 @@ onUnmounted(() => {
       <!-- Web: HTML5 file drop on this zone. Desktop: drag highlight only; file intake is setupTauriComposerDragDrop. -->
       <div
         ref="composerDropZoneRef"
-        class="composer-shell rounded-2xl overflow-visible px-2 transition-colors"
+        class="composer-shell relative rounded-2xl overflow-visible px-2 transition-colors"
         :class="isComposerDragOver ? 'border-accent/50 bg-accent-muted/15' : ''"
         @dragenter.capture="onComposerDragEnter"
         @dragover.capture="onComposerDragOver"
@@ -1848,7 +2312,73 @@ onUnmounted(() => {
           @change="onAttachmentFiles"
         />
         <div
-          v-if="composerAttachments.length"
+          v-if="slashTrigger"
+          class="composer-dropdown composer-dropdown--up composer-slash-menu flex flex-col"
+          role="listbox"
+          :aria-label="t('chat.slashSkills')"
+        >
+          <div class="px-2 py-1.5 border-b border-border">
+            <div class="text-[11px] text-muted font-medium whitespace-nowrap">{{ t('chat.slashSkills') }}</div>
+          </div>
+          <div class="p-1 space-y-0.5 max-h-60 overflow-y-auto">
+            <button
+              v-for="(s, idx) in slashMenuSkills"
+              :key="s.id"
+              type="button"
+              class="composer-dropdown-item composer-dropdown-item--compact cursor-pointer"
+              :class="idx === slashActiveIndex ? 'composer-dropdown-item-active' : ''"
+              role="option"
+              :aria-selected="idx === slashActiveIndex"
+              @mouseenter="slashActiveIndex = idx"
+              @mousedown.prevent
+              @click="applySlashSkill(s)"
+            >
+              <img
+                v-if="slashSkillAvatar(s)"
+                :src="slashSkillAvatar(s)!"
+                alt=""
+                class="h-5 w-5 shrink-0 rounded-full object-cover"
+                draggable="false"
+                @error="onSlashAvatarError(s.id)"
+              />
+              <span
+                v-else
+                class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[10px] font-semibold"
+                :style="slashSkillAvatarStyle(s)"
+                aria-hidden="true"
+              >
+                {{ slashSkillInitial(s) }}
+              </span>
+              <span class="font-medium whitespace-nowrap">/{{ s.id }}</span>
+              <span
+                v-if="s.pluginId"
+                class="shrink-0 rounded bg-hover px-1 py-0.5 text-[10px] text-muted whitespace-nowrap"
+              >{{ t('chat.slashPluginTag') }}</span>
+              <span class="min-w-0 flex-1 truncate text-muted">{{ s.description || s.name }}</span>
+            </button>
+            <div
+              v-if="slashMenuSkills.length === 0"
+              class="px-2 py-2 text-[11px] text-muted"
+            >{{ t('chat.slashNoMatch') }}</div>
+          </div>
+        </div>
+        <ComposerAddMenu
+          v-if="showAddMenu"
+          ref="addMenuRef"
+          data-composer-add-root
+          :skills="summonSkillCatalog"
+          :experts="summonExpertCatalog"
+          :usage="addMenuUsage"
+          :query="composerText"
+          :selected-skill-ids="summonSkillIds"
+          :selected-expert-id="summonExpertId"
+          @upload-file="onAddMenuUploadFile"
+          @select-skill="selectSummonSkill"
+          @select-expert="selectSummonExpert"
+          @open-connectors="onAddMenuOpenConnectors"
+        />
+        <div
+          v-if="composerAttachments.length || hasSummonChips"
           class="flex flex-wrap gap-2 px-3 pb-2 pt-2 md:pt-0"
         >
           <AttachmentChip
@@ -1858,6 +2388,23 @@ onUnmounted(() => {
             @remove="removePendingAttachment(att.id)"
             @cancel="cancelComposerAttachmentUpload(att.id)"
             @retry="retryComposerAttachmentUpload(att.id)"
+          />
+          <SummonChip
+            v-if="summonExpertChip"
+            kind="expert"
+            :label="summonExpertChip.name"
+            :title="summonExpertChip.name"
+            :avatar-src="expertAvatarSrc(summonExpertChip.id, summonExpertChip.avatar)"
+            @remove="removeSummonExpert"
+            @activate="openAddMenuForExperts"
+          />
+          <SummonChip
+            v-for="skill in summonChipSkills"
+            :key="`summon-skill-${skill.id}`"
+            kind="skill"
+            :label="skill.name"
+            :title="skill.name"
+            @remove="removeSummonSkill(skill.id)"
           />
         </div>
         <p
@@ -1869,11 +2416,13 @@ onUnmounted(() => {
         <div class="composer-body flex items-end gap-1 md:flex-col md:items-stretch md:gap-0">
           <button
             type="button"
+            data-composer-add-root
             class="composer-agent-trigger mb-0.5 shrink-0 self-end cursor-pointer md:hidden"
-            :title="t('chat.addAttachment')"
-            @click="openAttachmentPicker"
+            :title="t('chat.composerAdd')"
+            :aria-expanded="showAddMenu"
+            @click="toggleAddMenu"
           >
-            <Paperclip class="w-3.5 h-3.5 shrink-0 text-muted" />
+            <Plus class="w-4 h-4 shrink-0 text-muted" />
           </button>
           <div
             class="composer-textarea-slot min-w-0 flex-1 md:w-full md:flex-none"
@@ -1888,14 +2437,16 @@ onUnmounted(() => {
             />
           </div>
           <div class="flex shrink-0 items-end gap-2 self-end md:w-full md:items-center md:self-auto">
-            <div class="relative hidden min-w-0 flex-1 items-center gap-x-3 px-1 md:flex md:flex-wrap md:gap-y-0">
+            <div class="relative hidden min-w-0 flex-1 items-center gap-x-1.5 px-1 md:flex md:flex-nowrap">
               <button
                 type="button"
+                data-composer-add-root
                 class="composer-agent-trigger cursor-pointer"
-                :title="t('chat.addAttachment')"
-                @click="openAttachmentPicker"
+                :title="t('chat.composerAdd')"
+                :aria-expanded="showAddMenu"
+                @click="toggleAddMenu"
               >
-                <Paperclip class="w-3 h-3 shrink-0 text-muted" />
+                <Plus class="w-4 h-4 shrink-0 text-muted" />
               </button>
               <div class="relative">
                 <button
@@ -1904,9 +2455,9 @@ onUnmounted(() => {
                   class="composer-agent-trigger cursor-pointer"
                   @click="showAgentPicker = !showAgentPicker"
                 >
-                  <component :is="currentAgentIcon" class="w-3 h-3 shrink-0 text-muted" />
+                  <component :is="currentAgentIcon" class="w-4 h-4 shrink-0 text-muted" />
                   <span class="whitespace-nowrap">{{ currentAgentLabel }}</span>
-                  <ChevronDown class="w-3 h-3 shrink-0 text-muted" />
+                  <ChevronDown class="w-3.5 h-3.5 shrink-0 text-muted" />
                 </button>
 
                 <div
@@ -1927,7 +2478,7 @@ onUnmounted(() => {
                       :class="isLeadAgentSelected(w.id) ? 'composer-dropdown-item-active' : ''"
                       @click="selectWorkerAgent(w)"
                     >
-                      <component :is="iconForAgent(w, settings.settings)" class="w-3 h-3 shrink-0" />
+                      <component :is="iconForAgent(w, settings.settings)" class="w-3.5 h-3.5 shrink-0" />
                       <span class="whitespace-nowrap">{{ composerAgentLabel(w, settings.settings) }}</span>
                     </button>
                   </div>
@@ -1942,9 +2493,9 @@ onUnmounted(() => {
                   :title="t('chat.modeSettingsTitle')"
                   @click="modePickerOpen = !modePickerOpen"
                 >
-                  <component :is="performanceModeIcon" class="w-3 h-3 shrink-0 text-muted" />
+                  <component :is="performanceModeIcon" class="w-4 h-4 shrink-0 text-muted" />
                   <span class="whitespace-nowrap">{{ performanceModeLabel }}</span>
-                  <ChevronDown class="w-3 h-3 shrink-0 text-muted" />
+                  <ChevronDown class="w-3.5 h-3.5 shrink-0 text-muted" />
                 </button>
                 <div
                   v-if="modePickerOpen"
@@ -1973,9 +2524,9 @@ onUnmounted(() => {
                       :class="m.value === performanceMode ? 'composer-dropdown-item-active' : ''"
                       @click="selectMode(m.value)"
                     >
-                      <component :is="PERFORMANCE_MODE_ICONS[m.value]" class="w-3 h-3 shrink-0" />
+                      <component :is="PERFORMANCE_MODE_ICONS[m.value]" class="w-3.5 h-3.5 shrink-0" />
                       <span class="flex-1 whitespace-nowrap">{{ t(m.value === 'fast' ? 'chat.modeFast' : m.value === 'expert' ? 'chat.modeExpert' : 'chat.modeStandard') }}</span>
-                      <Check v-if="m.value === performanceMode" class="h-3 w-3 shrink-0 text-muted" />
+                      <Check v-if="m.value === performanceMode" class="h-3.5 w-3.5 shrink-0 text-muted" />
                     </button>
                   </div>
                 </div>
@@ -1983,22 +2534,23 @@ onUnmounted(() => {
             </div>
 
             <button
-              v-if="generating || chat.isConversationQueued(chat.current?.id ?? '') || chat.hasBackgroundJobs(chat.current?.id ?? '')"
-              class="h-9 w-9 shrink-0 rounded-xl bg-danger/20 hover:bg-danger/30 text-danger flex items-center justify-center cursor-pointer transition md:h-10 md:w-10"
+              v-if="isComposerBusy && !canSend"
+              class="h-10 w-10 shrink-0 rounded-xl bg-danger/20 hover:bg-danger/30 text-danger flex items-center justify-center cursor-pointer transition"
               @click="chat.stop()"
               :title="t('chat.stopTurn')"
-            ><Square class="w-4 h-4" /></button>
+            ><Square class="h-[18px] w-[18px]" /></button>
             <button
-              class="h-9 w-9 shrink-0 rounded-xl flex items-center justify-center transition md:h-10 md:w-10"
+              v-else
+              class="h-10 w-10 shrink-0 rounded-xl flex items-center justify-center transition"
               :class="canSend
                 ? 'bg-accent text-accent-foreground hover:opacity-90 cursor-pointer'
                 : 'bg-hover text-muted cursor-not-allowed'"
               :disabled="!canSend"
-              :title="generating
-                ? (isMacOs ? t('chat.queueSendMac') : t('chat.queueSendWin'))
+              :title="isComposerBusy
+                ? (isMacOs ? t('chat.stopAndSendMac') : t('chat.stopAndSendWin'))
                 : (isMacOs ? t('chat.sendMac') : t('chat.sendWin'))"
-              @click="send"
-            ><Send class="w-4 h-4" /></button>
+              @click="onPrimaryAction"
+            ><Send class="h-[18px] w-[18px]" /></button>
           </div>
         </div>
       </div>
@@ -2020,5 +2572,9 @@ onUnmounted(() => {
 <style scoped>
 .composer-project-dropdown {
   width: min(200px, calc(100vw - 2rem));
+}
+.composer-slash-menu {
+  left: 0.5rem;
+  right: 0.5rem;
 }
 </style>

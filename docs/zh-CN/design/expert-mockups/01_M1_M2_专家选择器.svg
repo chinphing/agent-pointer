@@ -1,0 +1,58 @@
+<svg viewBox="0 0 900 600" xmlns="http://www.w3.org/2000/svg" role="img" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">
+  <title>M1/M2 专家选择器：专家与团队分组</title>
+  <rect x="0" y="0" width="900" height="600" fill="#FAFAF8"/>
+
+  <text x="24" y="34" font-size="15" font-weight="600" fill="#2C2C2A">M1/M2：Composer 的 agent 下拉升级为「专家」选择器</text>
+
+  <!-- modal -->
+  <rect x="120" y="52" width="660" height="520" rx="14" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="144" y="86" font-size="15" font-weight="600" fill="#2C2C2A">选择专家</text>
+  <text x="744" y="86" font-size="14" fill="#888780">×</text>
+
+  <!-- tabs -->
+  <text x="144" y="118" font-size="12" font-weight="600" fill="#185FA5">专家</text>
+  <text x="200" y="118" font-size="12" fill="#888780">团队</text>
+  <text x="254" y="118" font-size="12" fill="#888780">我的专家</text>
+  <line x1="144" y1="128" x2="756" y2="128" stroke="#EDEBE4"/>
+  <line x1="144" y1="128" x2="176" y2="128" stroke="#185FA5" stroke-width="2"/>
+
+  <!-- search / source -->
+  <rect x="144" y="142" width="360" height="34" rx="8" fill="#F7F6F2" stroke="#E4E2D9"/>
+  <text x="158" y="164" font-size="11.5" fill="#B4B2A9">搜索专家名称、职业或描述</text>
+  <text x="536" y="164" font-size="11.5" fill="#185FA5">内置</text>
+  <text x="580" y="164" font-size="11.5" fill="#888780">企业</text>
+  <text x="700" y="164" font-size="11.5" fill="#888780">推荐 ▾</text>
+
+  <!-- card 1 selected -->
+  <rect x="144" y="192" width="612" height="92" rx="10" fill="#E6F1FB" stroke="#185FA5"/>
+  <rect x="160" y="208" width="44" height="44" rx="22" fill="#185FA5"/>
+  <text x="182" y="236" text-anchor="middle" font-size="13" fill="#FFFFFF">差</text>
+  <text x="218" y="224" font-size="14" font-weight="600" fill="#0C447C">差旅报销专家</text>
+  <text x="218" y="244" font-size="11.5" fill="#185FA5">财务专家 · 技能型</text>
+  <text x="218" y="264" font-size="11.5" fill="#185FA5">引用：trip-reimburse 技能</text>
+  <rect x="676" y="208" width="64" height="24" rx="12" fill="#FFFFFF" stroke="#185FA5"/>
+  <text x="708" y="225" text-anchor="middle" font-size="11" fill="#0C447C">选中</text>
+
+  <!-- card 2 -->
+  <rect x="144" y="298" width="612" height="92" rx="10" fill="#F7F6F2" stroke="#E4E2D9"/>
+  <rect x="160" y="314" width="44" height="44" rx="22" fill="#0F6E56"/>
+  <text x="182" y="342" text-anchor="middle" font-size="13" fill="#FFFFFF">文</text>
+  <text x="218" y="330" font-size="14" font-weight="600" fill="#2C2C2A">文档排版专家</text>
+  <text x="218" y="350" font-size="11.5" fill="#5F5E5A">文档专家 · 插件型</text>
+  <text x="218" y="370" font-size="11.5" fill="#5F5E5A">绑定插件：docx-plugin</text>
+  <rect x="676" y="314" width="64" height="24" rx="12" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="708" y="331" text-anchor="middle" font-size="11" fill="#5F5E5A">选择</text>
+
+  <!-- card 3 -->
+  <rect x="144" y="404" width="612" height="92" rx="10" fill="#F7F6F2" stroke="#E4E2D9"/>
+  <rect x="160" y="420" width="44" height="44" rx="22" fill="#8A6A16"/>
+  <text x="182" y="448" text-anchor="middle" font-size="13" fill="#FFFFFF">研</text>
+  <text x="218" y="436" font-size="14" font-weight="600" fill="#2C2C2A">研发交付团队</text>
+  <text x="218" y="456" font-size="11.5" fill="#5F5E5A">团队 · 4 成员 · lead: coder</text>
+  <text x="218" y="476" font-size="11.5" fill="#5F5E5A">引用：coder / explore / general</text>
+  <rect x="676" y="420" width="64" height="24" rx="12" fill="#FFFFFF" stroke="#D3D1C7"/>
+  <text x="708" y="437" text-anchor="middle" font-size="11" fill="#5F5E5A">选择</text>
+
+  <text x="144" y="532" font-size="11.5" fill="#888780">选中后仅当前会话生效；切回普通 agent 或换专家会回收上一个专家的能力</text>
+  <text x="144" y="552" font-size="11.5" fill="#888780">「团队」页展示 lead + 成员；插件自带的专家会标注「插件」来源</text>
+</svg>

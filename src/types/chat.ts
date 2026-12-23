@@ -222,6 +222,8 @@ export interface AgentDef {
   /** Worker ids this lead may pass to `run_subagent` (AGENT.md frontmatter). */
   allowAgents?: string[]
   source?: string
+  /** 插件提供的 agent 归属插件 id（专家插件自带 agent，不进执行智能体选择器）。 */
+  pluginId?: string | null
   resourceFiles: string[]
   ui?: AgentUiConfig
 }
@@ -1005,6 +1007,15 @@ export interface ModelSettings {
   maxConcurrentRuns?: number
 }
 
+/**
+ * 会话级召唤状态（内存态，按 conversationId 存）。
+ * 空召唤（expertId 为空且 skillIds 为空）等价清除。
+ */
+export interface SessionSummons {
+  expertId?: string | null
+  skillIds: string[]
+}
+
 export interface SkillDef {
   id: string
   name: string
@@ -1025,6 +1036,10 @@ export interface SkillDef {
   mutable?: boolean
   /** Set when the skill is provided by a plugin (P1). */
   pluginId?: string
+  /** `user-invocable`（默认 true）：为 false 时不出现在输入框 `/` 技能菜单。 */
+  userInvocable?: boolean
+  /** `disable-model-invocation`：为 true 时不进模型可见技能列表。 */
+  disableModelInvocation?: boolean
 }
 
 /**

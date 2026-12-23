@@ -25,6 +25,33 @@ pub(super) fn resolve_workspace_root(
     )
 }
 
+/// P0-10：调用期白名单校验（lead 与 sub 共用）。
+///
+/// 非 `terminal` 工具走精确 / 别名 / 家族匹配；`terminal` 按技能声明的
+/// `Bash(pattern)` 校验命令（`*` 任意，后缀 `*` 前缀通配，否则精确）。
+pub(super) fn ensure_tool_call_allowed(
+    allowed_tools: &[String],
+    tool_id: &str,
+    args_value: &serde_json::Value,
+) -> anyhow::Result<()> {
+    if crate::tools::tool_call_allowed_by_entries(allowed_tools, tool_id, args_value) {
+        return Ok(());
+    }
+    let base = crate::tools::registry_tool_base_name(tool_id);
+    let err = if base == "terminal" {
+        let command = args_value
+            .get("command")
+            .or_else(|| args_value.get("cmd"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let preview: String = command.chars().take(160).collect();
+        format!("Agent 不允许调用工具: {tool_id}（命令 `{preview}` 不匹配技能声明的 Bash 权限模式）")
+    } else {
+        format!("Agent 不允许调用工具: {tool_id}")
+    };
+    Err(anyhow::anyhow!(err))
+}
+
 pub(super) async fn dispatch_registry_invoke(
     state: &AppState,
     conversation_id: &str,
@@ -41,6 +68,10 @@ pub(super) async fn dispatch_registry_invoke(
         .map(|l| l.file_tool_lead_for_invoke.clone())
         .or_else(|| sub.map(|s| s.active.def.profile.clone()))
         .unwrap_or(AgentProfile::General);
+    let allowed_tools: &[String] = lead
+        .map(|l| l.active.full_allowed_tools)
+        .or_else(|| sub.map(|s| s.active.full_allowed_tools))
+        .unwrap_or(&[]);
     dispatch_registry_invoke_with_profile(
         state,
         conversation_id,
@@ -48,6 +79,7 @@ pub(super) async fn dispatch_registry_invoke(
         args_value,
         workspace_root,
         file_profile,
+        allowed_tools,
         execution_scope,
         run_id,
         parent_span_id,
@@ -55,6 +87,7 @@ pub(super) async fn dispatch_registry_invoke(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch_registry_invoke_with_profile(
     state: &AppState,
     conversation_id: &str,
@@ -62,10 +95,13 @@ pub(super) async fn dispatch_registry_invoke_with_profile(
     args_value: serde_json::Value,
     workspace_root: &str,
     file_profile: AgentProfile,
+    allowed_tools: &[String],
     execution_scope: ToolExecutionScope,
     run_id: Option<&str>,
     parent_span_id: Option<&str>,
 ) -> ToolExecResult {
+    // P0-10：调用期统一白名单校验（lead 与 sub 共用）。
+    ensure_tool_call_allowed(allowed_tools, tool_id, &args_value)?;
     let session_user_id = state
         .session_index
         .session_user_id(conversation_id)
@@ -106,7 +142,9 @@ pub(super) async fn dispatch_registry_invoke_with_profile(
         conversation_id,
         &session_user_id,
         tool_workspace,
-    )?;
+    )?
+    .with_agent_instance_id(execution_scope.agent_instance_id.clone())
+    .with_allowed_tools(allowed_tools.to_vec());
     // 写锁的路径解析要会话环境：ctx 由分发点构造一次，这里直接用（不再查线程绑定）。
     let session_ctx = tool_ctx.to_session_ctx();
     let _write_guard = if matches!(tool_id, "file_write" | "file_edit") {
@@ -172,4 +210,41 @@ pub(super) async fn dispatch_registry_invoke_with_profile(
         );
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ensure_tool_call_allowed_rejects_tool_outside_allow_list() {
+        let allowed = vec!["file_read".to_string()];
+        let err = ensure_tool_call_allowed(&allowed, "file_write", &json!({}))
+            .expect_err("file_write not allowed");
+        assert!(
+            err.to_string().contains("Agent 不允许调用工具: file_write"),
+            "{err}"
+        );
+        assert!(ensure_tool_call_allowed(&allowed, "file_read", &json!({})).is_ok());
+    }
+
+    #[test]
+    fn ensure_tool_call_allowed_enforces_bash_pattern_for_terminal() {
+        let allowed = vec!["terminal(browser-use:*)".to_string()];
+        assert!(ensure_tool_call_allowed(
+            &allowed,
+            "terminal",
+            &json!({"command": "browser-use: navigate"})
+        )
+        .is_ok());
+        let err = ensure_tool_call_allowed(&allowed, "terminal", &json!({"command": "rm -rf /"}))
+            .expect_err("command must match Bash pattern");
+        let msg = err.to_string();
+        assert!(msg.contains("Agent 不允许调用工具: terminal"), "{msg}");
+        assert!(msg.contains("Bash 权限模式"), "{msg}");
+        // 别名条目同样放行对应工具。
+        let alias = vec!["Read".to_string()];
+        assert!(ensure_tool_call_allowed(&alias, "file_read", &json!({})).is_ok());
+    }
 }

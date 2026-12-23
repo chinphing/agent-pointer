@@ -95,6 +95,34 @@ python3 scripts/publish_package.py \
 | `--token` | 否 | API 令牌，默认读 `POINTER_ADMIN_TOKEN` |
 | `--dry-run` | 否 | 只校验并打印字段与包大小，不发请求 |
 
+### 插件发布与 `payload.pluginId`
+
+发布 `--kind plugin` 时，脚本会：
+
+1. 发布前从包内 `pointer-plugin.toml` 读 `[plugin].id`（zip 包按最浅层同名文件读）；缺失直接报错，不发请求
+2. `POST /api/admin/market/publish` 成功后再 `PUT /api/admin/resources/{id}`，body 为 `{"payload": {...原 payload..., "pluginId": "<id>"}}`（同令牌认证）
+
+控制面下发插件目录时用 `payload.pluginId` 定安装目录，缺了会被拒绝下发，所以这一步不能省。`--dry-run` 输出里的 `pluginId` 就是将要写入的值；正式发布的摘要里也会带 `pluginId`。
+
+### 从 WorkBuddy 专家包转换插件
+
+`scripts/convert_workbuddy.py` 把 WorkBuddy 专家包（含 `.codebuddy-plugin/plugin.json` 的目录）转成 Pointer 原生插件，输出到 `<out>/workbuddy.<slug>/`：
+
+```bash
+# 单个专家包
+python3 scripts/convert_workbuddy.py --source /path/to/expert --out /path/to/out
+
+# 批量：父目录下每个专家包都转，并写 JSON 报告
+python3 scripts/convert_workbuddy.py --all \
+  --source-root /path/to/experts/plugins \
+  --out /path/to/out \
+  --report /path/to/report.json
+```
+
+产物：`pointer-plugin.toml`（`[plugin] id = "workbuddy.<slug>"`，按实际内容写 `[skills]` / `[agents]` / `[rules]` / `[hooks]` / `[[mcp_servers.server]]` / `[metadata]`）、`skills/<dir>/SKILL.md`（frontmatter 规范化，工具名映射到 Pointer 工具）、`agents/<id>/AGENT.md`（`role = "worker"`、`defaultSkillIds`）、`hooks/hooks.json`，其余文件原样拷贝；`.mcp.json` 转成 `[[mcp_servers.server]]`。脚本只依赖标准库。
+
+转换完再按上面的 `publish_package.py --kind plugin --path <out>/workbuddy.<slug> --slug workbuddy.<slug>` 发布（插件 id 会自动写进 `payload.pluginId`）。
+
 ### 版本与更新
 
 - **不传 `--version`** = 自动版本号：新资源 `1.0.0`，已有资源取现有最大 `X.Y.Z` 的 patch +1（非 `X.Y.Z` 版本号忽略）
@@ -114,6 +142,8 @@ python3 scripts/publish_package.py \
   "version": { "id": "...", "version": "1.0.0", "hash": "...", "sizeBytes": 12345 }
 }
 ```
+
+发布插件时摘要还会多一个 `pluginId` 字段，表示已写进资源 `payload.pluginId` 的插件 id。
 
 也可以到控制台 **控制面板 → 资源 → 技能 / 插件 / 连接器** 查看该资源与版本历史，确认当前版本已发布、授权范围正确。
 

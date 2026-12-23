@@ -29,6 +29,7 @@ import type {
   DebugSessionSettings,
   EffectiveSettingsView,
   PlatformSettings,
+  SessionSummons,
   SkillDef,
   SkillImportResult,
   ExternalSkillsProbeResult,
@@ -590,6 +591,25 @@ export async function getEffectiveSkillIds(
 ): Promise<import('../types/chat').EffectiveSkillIds> {
   return await request<import('../types/chat').EffectiveSkillIds>(
     `/api/skills/effective?agentId=${encodeURIComponent(agentId)}`
+  )
+}
+
+export async function getConversationSummons(conversationId: string): Promise<SessionSummons> {
+  return await request<SessionSummons>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/summons`
+  )
+}
+
+export async function setConversationSummons(
+  conversationId: string,
+  summons: SessionSummons
+): Promise<SessionSummons> {
+  return await request<SessionSummons>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/summons`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(summons)
+    }
   )
 }
 
@@ -1812,5 +1832,5 @@ export async function listOrgPlugins(): Promise<import('../types/plugin').OrgPlu
 }
 
 export async function installOrgPlugin(): Promise<void> {
-  throw new Error('企业插件下发仅在桌面端可用')
+  throw new Error('企业专家下发仅在桌面端可用')
 }

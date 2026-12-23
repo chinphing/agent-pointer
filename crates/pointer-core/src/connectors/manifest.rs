@@ -7,6 +7,7 @@
 //!   `unAuth`），命令按 `darwin` / `linux` / `win32` 选择，`auth` 可为单条命令或步骤数组。
 
 use crate::env::Environment;
+use crate::plugins::manifest::McpToolPolicy;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -165,6 +166,22 @@ pub struct ConnectorMcpServer {
     /// 需要从工具面剔除的原始工具名。
     #[serde(default, rename = "disabledTools")]
     pub disabled_tools: Vec<String>,
+    /// 工具白名单（原始工具名；非空时只保留名单内工具）。
+    #[serde(default, rename = "enabledTools", skip_serializing_if = "Vec::is_empty")]
+    pub enabled_tools: Vec<String>,
+    /// server 默认审批模式（per-tool 未指定时使用）。
+    #[serde(
+        default,
+        rename = "defaultToolsApprovalMode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub default_tools_approval_mode: Option<String>,
+    /// per-tool 策略（原始工具名 → 策略）。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tools: HashMap<String, McpToolPolicy>,
+    /// 工具输出 token 上限（约 4 字符/token，超限截断）。
+    #[serde(default, rename = "outputTokenLimit", skip_serializing_if = "Option::is_none")]
+    pub output_token_limit: Option<usize>,
     /// OAuth 配置（对象，透传保留；缺省由 401 发现决定）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<serde_json::Value>,
@@ -523,6 +540,28 @@ pub fn load_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_tool_filter_and_policy_fields() {
+        let raw = r#"{"mcpServers":{"demo":{"type":"streamableHttp","url":"https://example.com/mcp","enabledTools":["echo","write"],"disabledTools":["drop"],"defaultToolsApprovalMode":"prompt","outputTokenLimit":1500,"tools":{"echo":{"approvalMode":"auto","riskLevel":"medium","enabled":true},"write":{"approvalMode":"prompt","riskLevel":"high","enabled":false}}}}}"#;
+        let cfg = parse_mcp_config(raw).unwrap();
+        let server = cfg.mcp_servers.get("demo").unwrap();
+        assert_eq!(
+            server.enabled_tools,
+            vec!["echo".to_string(), "write".to_string()]
+        );
+        assert_eq!(server.disabled_tools, vec!["drop".to_string()]);
+        assert_eq!(server.default_tools_approval_mode.as_deref(), Some("prompt"));
+        assert_eq!(server.output_token_limit, Some(1500));
+        let echo = server.tools.get("echo").unwrap();
+        assert_eq!(echo.approval_mode.as_deref(), Some("auto"));
+        assert_eq!(echo.risk_level.as_deref(), Some("medium"));
+        assert_eq!(echo.enabled, Some(true));
+        let write = server.tools.get("write").unwrap();
+        assert_eq!(write.approval_mode.as_deref(), Some("prompt"));
+        assert_eq!(write.risk_level.as_deref(), Some("high"));
+        assert_eq!(write.enabled, Some(false));
+    }
 
     #[test]
     fn parses_getnote_mcp_config() {

@@ -28,6 +28,10 @@ pub struct ToolContext {
     session_user_id: String,
     env: SessionEnv,
     workspace_root: PathBuf,
+    /// 当前 agent 实例 id（`ToolSearch` / `DeferExecuteTool` 的 loaded 集合 key 用）。
+    agent_instance_id: Option<String>,
+    /// 当前 agent 的完整 allow 列表（含 deferred；`ToolSearch` 只能加载被允许的工具）。
+    allowed_tools: Vec<String>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -53,7 +57,37 @@ impl ToolContext {
             session_user_id: session_user_id.into(),
             env,
             workspace_root: workspace_root.into(),
+            agent_instance_id: None,
+            allowed_tools: Vec::new(),
         }
+    }
+
+    pub fn with_agent_instance_id(mut self, agent_instance_id: Option<String>) -> Self {
+        self.agent_instance_id = agent_instance_id.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    pub fn with_allowed_tools(mut self, allowed_tools: Vec<String>) -> Self {
+        self.allowed_tools = allowed_tools;
+        self
+    }
+
+    pub fn with_conversation(mut self, conversation_id: impl Into<String>) -> Self {
+        self.conversation_id = conversation_id.into();
+        self
+    }
+
+    pub fn with_session_user(mut self, session_user_id: impl Into<String>) -> Self {
+        self.session_user_id = session_user_id.into();
+        self
+    }
+
+    pub fn agent_instance_id(&self) -> Option<&str> {
+        self.agent_instance_id.as_deref()
+    }
+
+    pub fn allowed_tools(&self) -> &[String] {
+        &self.allowed_tools
     }
 
     /// 按会话解析上下文：先用档位相符的线程绑定，其次用该会话已建好的环境。

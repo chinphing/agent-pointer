@@ -16,7 +16,7 @@ pub(in crate::chat_service::agent_tool_pass) fn build_active_self_fork_snapshot(
         active.system_prompt,
         active.skill_ids,
         active.skill_prompts,
-        active.allowed_tools,
+        active.full_allowed_tools,
         allow_agents,
         workspace_root,
         &state.tools,
@@ -263,6 +263,7 @@ mod self_fork_preparation_tests {
             skill_ids: &skill_ids,
             skill_prompts: &skill_prompts,
             allowed_tools: &allowed_tools,
+            full_allowed_tools: &allowed_tools,
         };
         mutable_enabled_ids.clear();
         mutable_enabled_ids.push("changed-after-plan".into());
@@ -299,6 +300,7 @@ mod self_fork_preparation_tests {
             skill_ids: &skill_ids,
             skill_prompts: &skill_prompts,
             allowed_tools: &allowed_tools,
+            full_allowed_tools: &allowed_tools,
         };
 
         for (call_id, goal) in [("call-1", "first"), ("call-2", "second")] {
@@ -346,6 +348,7 @@ mod self_fork_preparation_tests {
             skill_ids: &skill_ids,
             skill_prompts: &skill_prompts,
             allowed_tools: &allowed_tools,
+            full_allowed_tools: &allowed_tools,
         };
 
         let error = match prepare_owned_subagent_invocation(
@@ -393,6 +396,7 @@ mod self_fork_preparation_tests {
             skill_ids: &skill_ids,
             skill_prompts: &skill_prompts,
             allowed_tools: &allowed_tools,
+            full_allowed_tools: &allowed_tools,
         };
         let mut args = serde_json::json!({
             "agentId": "coder",
@@ -443,6 +447,7 @@ mod self_fork_preparation_tests {
             skill_ids: &skill_ids,
             skill_prompts: &skill_prompts,
             allowed_tools: &allowed_tools,
+            full_allowed_tools: &allowed_tools,
         };
         let allow = vec!["explore".to_string()];
 

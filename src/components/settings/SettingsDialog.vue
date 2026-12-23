@@ -287,7 +287,7 @@ onMounted(() => {
             </section>
 
             <section v-else-if="activeSection === 'plugins'" class="min-h-full flex flex-col">
-              <PluginsPanel />
+              <PluginsPanel @summoned="emit('close')" />
             </section>
 
             <section v-else-if="activeSection === 'mcp'" class="min-h-full flex flex-col">

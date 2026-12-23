@@ -398,7 +398,7 @@ pub fn run() {
                     return Err(format!("Pointer 启动失败：会话库不可用：{err:#}").into());
                 }
             };
-            // 启动兜底（统一入口）：把已启用插件的技能合并进 general 启用列表（旧代码启用过的插件也能自动恢复）。
+            // 启动兜底（统一入口）：把已启用普通插件的技能合并进 general 启用列表（专家技能只走召唤）。
             if let Err(err) = app_state.init_launch() {
                 log::warn!("plugin skill reconcile at startup failed: {err}");
             }
@@ -659,6 +659,8 @@ pub fn run() {
             commands::load_conversation_messages_page,
             commands::load_scoped_sub_messages_for_trace,
             commands::load_conversation_meta,
+            commands::get_conversation_summons,
+            commands::set_conversation_summons,
             commands::delete_conversation,
             commands::save_conversation_meta,
             commands::append_conversation_messages,

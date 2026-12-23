@@ -63,6 +63,17 @@ function orgSkill(): SkillDef {
   }
 }
 
+function pluginSkill(): SkillDef {
+  return {
+    ...orgSkill(),
+    id: 'expert-skill',
+    name: 'expert-skill',
+    description: '专家自带技能',
+    provenance: 'external',
+    pluginId: 'expert-1'
+  }
+}
+
 function mountPanel(): HTMLElement {
   const host = document.createElement('div')
   document.body.append(host)
@@ -132,6 +143,17 @@ describe('SkillsPanel 统一有效启用列表', () => {
 
     expect(apiState.getEffectiveSkillIds).toHaveBeenCalledWith('coder')
     expect(skillSwitch(host)?.getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('专家自带技能不进入常规技能列表，也不显示「专家」来源页签', async () => {
+    apiState.skills = [orgSkill(), pluginSkill()]
+    const host = mountPanel()
+    await settle()
+
+    expect(skillRow(host)).toBeTruthy()
+    expect(host.querySelector('[data-skill-card="expert-skill"]')).toBeNull()
+    const tabTexts = [...host.querySelectorAll('button')].map(b => (b.textContent ?? '').trim())
+    expect(tabTexts).not.toContain('专家')
   })
 
   it('智能体标签显示 Pointer 自带头像图标且文字不变', async () => {

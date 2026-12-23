@@ -37,7 +37,7 @@ describe('composer textarea slot', () => {
   })
 
   it('gives the frame document a definite textarea height', () => {
-    expect(frame).toContain('height: 36px')
+    expect(frame).toContain('height: 52px')
     expect(frame).toContain('field-sizing: content')
     expect(frame).toContain('max-height: 250px')
   })

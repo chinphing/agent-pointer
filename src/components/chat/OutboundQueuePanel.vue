@@ -54,7 +54,7 @@ async function forceSend(itemId: string) {
 <template>
   <div
     v-if="count > 0"
-    class="composer-companion mb-2 overflow-hidden rounded-2xl border border-border bg-[hsl(var(--composer-bg))]"
+    class="composer-companion mb-2 overflow-hidden rounded-2xl border border-[hsl(var(--composer-border))] bg-[hsl(var(--composer-bg))]"
   >
     <button
       type="button"

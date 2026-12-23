@@ -881,10 +881,7 @@ pub fn list_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<PluginView>, 
         }
         records.extend(state.plugins.list_server());
     }
-    Ok(records
-        .iter()
-        .map(|r| state.plugin_view(&r.id, r))
-        .collect())
+    Ok(state.plugin_views(&records))
 }
 
 // ---- 企业下发插件（按需安装）----
@@ -1945,6 +1942,25 @@ pub fn load_conversation_meta(
 ) -> Result<Option<pointer_core::models::ConversationMeta>, String> {
     let scope = platform_list_scope(&state);
     storage::load_conversation_meta(&scope, &conversation_id).map_err(|e| e.to_string())
+}
+
+/// 会话级召唤状态（专家插件 + 技能，内存态）。
+#[tauri::command]
+pub fn get_conversation_summons(
+    state: State<'_, Arc<AppState>>,
+    conversation_id: String,
+) -> Result<pointer_core::chat_service::SessionSummons, String> {
+    Ok(state.session_summons(&conversation_id))
+}
+
+/// 写入会话级召唤；空召唤等价清除。
+#[tauri::command]
+pub fn set_conversation_summons(
+    state: State<'_, Arc<AppState>>,
+    conversation_id: String,
+    summons: pointer_core::chat_service::SessionSummons,
+) -> Result<pointer_core::chat_service::SessionSummons, String> {
+    Ok(state.set_session_summons(&conversation_id, summons))
 }
 
 #[tauri::command]

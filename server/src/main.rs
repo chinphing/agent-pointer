@@ -788,7 +788,7 @@ async fn run() -> anyhow::Result<()> {
             );
         }
     }
-    // 启动兜底（统一入口）：把已启用插件的技能合并进 general 启用列表（旧代码启用过的插件也能自动恢复）。
+    // 启动兜底（统一入口）：把已启用普通插件的技能合并进 general 启用列表（专家技能只走召唤）。
     if let Err(e) = core.init_launch() {
         log::warn!("plugin skill reconcile at startup failed: {e:#}");
     }
@@ -1031,6 +1031,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/plugins", get(list_plugins).post(import_plugin))
         .route("/api/plugins/import-zip", post(import_plugin_zip))
         .route("/api/plugins/discover", post(discover_plugins))
+        .route("/api/plugins/:plugin_id/avatar", get(plugin_avatar))
         .route("/api/plugins/:plugin_id/enable", post(enable_plugin))
         .route("/api/plugins/:plugin_id/disable", post(disable_plugin))
         .route("/api/plugins/:plugin_id/uninstall", post(uninstall_plugin))
@@ -1119,6 +1120,10 @@ async fn run() -> anyhow::Result<()> {
         .route(
             "/api/conversations/:conversation_id/meta",
             get(load_conversation_meta_handler),
+        )
+        .route(
+            "/api/conversations/:conversation_id/summons",
+            get(get_conversation_summons).put(set_conversation_summons),
         )
         .route(
             "/api/conversations/meta",
@@ -1654,10 +1659,7 @@ async fn list_plugins(State(state): State<ServerState>) -> Result<Json<Vec<Plugi
             }
             records.extend(core.plugins.list_server());
         }
-        records
-            .iter()
-            .map(|r| core.plugin_view(&r.id, r))
-            .collect::<Vec<PluginView>>()
+        core.plugin_views(&records)
     })
     .await
     .map_err(|e| ApiError(anyhow::anyhow!("plugins task failed: {e}")))?;
@@ -1939,6 +1941,49 @@ async fn discover_plugins(
     require_platform_access(&state)?;
     let dir = std::path::PathBuf::from(body.dir.trim());
     Ok(Json(state.core.plugin_discover(&dir)?))
+}
+
+/// 插件头像（专家包 `avatars/*.png` / `assets/avatar.png`）。
+async fn plugin_avatar(
+    State(state): State<ServerState>,
+    Path(plugin_id): Path<String>,
+) -> Result<Response, ApiError> {
+    require_platform_access(&state)?;
+    let core = state.core.clone();
+    let path = spawn_blocking_web(&state, move || {
+        let is_admin = core.is_admin_session();
+        let mut records = core.plugin_list();
+        if is_admin {
+            if let Err(err) = core.plugins.ensure_server_scanned() {
+                log::warn!("plugins: server scope scan failed: {err:#}");
+            }
+            records.extend(core.plugins.list_server());
+        }
+        records
+            .into_iter()
+            .find(|r| r.id == plugin_id)
+            .and_then(|r| pointer_core::plugins::registry::plugin_avatar_path(&r.dir))
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("plugins task failed: {e}")))?;
+    let Some(path) = path else {
+        return Err(ApiError(anyhow::anyhow!("plugin avatar not found")));
+    };
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("read plugin avatar failed: {e}")))?;
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("svg") => "image/svg+xml",
+        Some("webp") => "image/webp",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        _ => "image/png",
+    };
+    Ok(media_bytes_response(bytes, mime, "avatar.png", true))
 }
 
 async fn enable_plugin(
@@ -3701,6 +3746,29 @@ struct ConversationMetasQuery {
     limit: Option<i64>,
 }
 
+/// `GET /api/conversations/:id/summons` — 会话级召唤状态（专家插件 + 技能，内存态）。
+async fn get_conversation_summons(
+    State(state): State<ServerState>,
+    Path(conversation_id): Path<String>,
+) -> Result<Json<pointer_core::chat_service::SessionSummons>, ApiError> {
+    require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
+    Ok(Json(state.core.session_summons(&conversation_id)))
+}
+
+/// `PUT /api/conversations/:id/summons` — 写入会话级召唤；空召唤等价清除。
+async fn set_conversation_summons(
+    State(state): State<ServerState>,
+    Path(conversation_id): Path<String>,
+    Json(summons): Json<pointer_core::chat_service::SessionSummons>,
+) -> Result<Json<pointer_core::chat_service::SessionSummons>, ApiError> {
+    require_platform_access(&state)?;
+    require_conversation_access(&state, &conversation_id)?;
+    Ok(Json(
+        state.core.set_session_summons(&conversation_id, summons),
+    ))
+}
+
 /// `GET /api/conversations/:id/meta` — single conversation meta (ListScope-aware).
 /// Returns `null` when missing or outside the caller's sidebar visibility scope.
 async fn load_conversation_meta_handler(
@@ -4413,6 +4481,8 @@ async fn delete_conversation_handler(
         .await
         .map_err(|e| ApiError(anyhow::anyhow!("conversation delete task failed: {e}")))?
         .map_err(ApiError)?;
+    // 会话删了，内存态的召唤状态一并清掉（不留孤儿）。
+    state.core.clear_session_summons(&conversation_id);
     log::info!("server: deleted conversation id={conversation_id}");
     Ok(StatusCode::NO_CONTENT)
 }

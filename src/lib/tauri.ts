@@ -31,6 +31,7 @@ import type {
   DebugSessionSettings,
   EffectiveSettingsView,
   PlatformSettings,
+  SessionSummons,
   SkillDef,
   SkillImportResult,
   ExternalSkillsProbeResult,
@@ -360,6 +361,17 @@ export async function reloadSkillMeta(): Promise<SkillDef[]> {
 /** 某 agent 的最终技能启用列表（后端解析，UI 与运行时同源）。 */
 export async function getEffectiveSkillIds(agentId: string): Promise<EffectiveSkillIds> {
   return await invoke<EffectiveSkillIds>('get_effective_skill_ids', { agentId })
+}
+
+export async function getConversationSummons(conversationId: string): Promise<SessionSummons> {
+  return await invoke<SessionSummons>('get_conversation_summons', { conversationId })
+}
+
+export async function setConversationSummons(
+  conversationId: string,
+  summons: SessionSummons
+): Promise<SessionSummons> {
+  return await invoke<SessionSummons>('set_conversation_summons', { conversationId, summons })
 }
 
 export async function listAvailableOrgSkills(): Promise<

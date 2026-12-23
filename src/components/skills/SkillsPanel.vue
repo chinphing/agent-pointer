@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Loader2, Plus, Wrench } from 'lucide-vue-next'
+import { Loader2, Plus } from 'lucide-vue-next'
 import PanelHeader from '../settings/PanelHeader.vue'
 import PanelGlyph from '../settings/PanelGlyph.vue'
 import PanelSearch from '../settings/PanelSearch.vue'
 import PanelTabs from '../settings/PanelTabs.vue'
 import { useSkillsStore } from '../../stores/skills'
-import { listPlugins } from '../../lib/api'
 import { iconForAgentAvatar } from '../../lib/agentIcons'
 import type { AvailableOrgSkill, SkillDef } from '../../types/chat'
 
@@ -27,10 +26,8 @@ const importing = ref(false)
 const loading = ref(false)
 const importMessage = ref('')
 const selectedAgentId = ref<string>('general')
-/** Source filter: all / user / system / org / external / plugin */
+/** Source filter: all / user / system / org / external */
 const sourceFilter = ref<string>('all')
-/** plugin id → display name for source badges. */
-const pluginNames = ref<Record<string, string>>({})
 
 const currentAgentId = computed(() => selectedAgentId.value)
 
@@ -49,40 +46,21 @@ const sourceFilters = computed(() =>
       ['user', 'skills.sourceUser'],
       ['system', 'skills.sourceSystem'],
       ['org', 'skills.sourceOrg'],
-      ['external', 'skills.sourceExternal'],
-      ['plugin', 'skills.sourcePlugin']
+      ['external', 'skills.sourceExternal']
     ] as const
   ).map(([id, key]) => ({ id, label: t(key) }))
 )
 
 onMounted(() => {
   void refreshSkills()
-  void loadPluginNames()
 })
 
 watch(selectedAgentId, agentId => {
   void skills.loadEffectiveIds(agentId)
 })
 
-async function loadPluginNames() {
-  try {
-    const plugins = await listPlugins()
-    pluginNames.value = Object.fromEntries(plugins.map(p => [p.pluginId, p.name]))
-  } catch {
-    pluginNames.value = {}
-  }
-}
-
-/** Source badge: plugin > built-in > external > user. */
+/** Source badge: built-in > external > user. */
 function skillSource(skill: SkillDef): { label: string; kind: string; title: string } {
-  if (skill.pluginId) {
-    const name = pluginNames.value[skill.pluginId] ?? skill.pluginId
-    return {
-      label: t('skills.sourcePluginLabel', { name }),
-      kind: 'plugin',
-      title: t('skills.sourcePluginTitle', { id: skill.pluginId })
-    }
-  }
   if (skill.builtin || skill.provenance === 'system') {
     return {
       label: t('skills.sourceSystem'),
@@ -113,7 +91,6 @@ function skillSource(skill: SkillDef): { label: string; kind: string; title: str
 
 function sourceClass(kind: string): string {
   switch (kind) {
-    case 'plugin':
     case 'org':
       return 'bg-[#EEF5FF] text-[#1677FF]'
     default:
@@ -131,9 +108,12 @@ async function refreshSkills() {
   }
 }
 
+/** 常规技能列表不包含专家插件自带的技能；那些技能在专家详情里展示。 */
+const visibleSkills = computed(() => skills.skills.filter(skill => !skill.pluginId))
+
 const filtered = computed(() => {
   const keyword = q.value.trim().toLowerCase()
-  return skills.skills.filter(skill => {
+  return visibleSkills.value.filter(skill => {
     if (sourceFilter.value !== 'all' && skillSource(skill).kind !== sourceFilter.value) return false
     if (!keyword) return true
     return (
@@ -149,20 +129,15 @@ function skillEnabled(skillId: string): boolean {
 }
 
 function sourceCount(id: string): number {
-  if (id === 'all') return skills.skills.length
-  return skills.skills.filter(s => skillSource(s).kind === id).length
+  if (id === 'all') return visibleSkills.value.length
+  return visibleSkills.value.filter(s => skillSource(s).kind === id).length
 }
 
 const sourceTabs = computed(() =>
   sourceFilters.value.map(f => ({ id: f.id, label: f.label, count: sourceCount(f.id) }))
 )
 
-function isPluginSkill(skill: SkillDef): boolean {
-  return !!skill.pluginId
-}
-
 function toggleSkill(skill: SkillDef) {
-  if (isPluginSkill(skill)) return
   skills.toggleForAgent(currentAgentId.value, skill.id)
 }
 
@@ -343,58 +318,31 @@ async function onImportFile(event: Event) {
         :data-skill-card="skill.id"
         role="button"
         tabindex="0"
-        :aria-disabled="isPluginSkill(skill)"
-        :title="isPluginSkill(skill) ? t('skills.pluginManaged') : undefined"
-        class="flex flex-col rounded-2xl border border-border bg-card p-[18px] text-left transition-colors"
-        :class="isPluginSkill(skill) ? 'cursor-default' : 'cursor-pointer hover:bg-hover/40'"
+        class="flex cursor-pointer items-center gap-3 rounded-xl border border-border bg-card px-3.5 py-3 text-left transition-colors hover:bg-hover/40"
         @click="toggleSkill(skill)"
         @keydown.enter.prevent="toggleSkill(skill)"
       >
-        <div class="flex items-start justify-between gap-3">
-          <div class="flex min-w-0 items-start gap-3">
-            <PanelGlyph :name="skill.name" :seed="skill.id" />
-            <div class="min-w-0">
-              <p class="truncate text-[16px] font-semibold text-foreground">{{ skill.name }}</p>
-              <span
-                class="mt-1 inline-flex rounded-md px-1.5 py-0.5 text-[10.5px] font-medium"
-                :class="sourceClass(skillSource(skill).kind)"
-                :title="skillSource(skill).title"
-              >
-                {{ skillSource(skill).label }}
-              </span>
-            </div>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            class="relative mt-0.5 inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
-            :class="skillEnabled(skill.id) ? 'bg-[#1677FF]' : 'bg-[#E5E5EA]'"
-            :aria-checked="skillEnabled(skill.id)"
-            :aria-label="skill.name"
-            :disabled="isPluginSkill(skill)"
-            :title="isPluginSkill(skill) ? t('skills.pluginManaged') : undefined"
-            @click.stop="toggleSkill(skill)"
-          >
-            <span
-              class="inline-block h-[18px] w-[18px] rounded-full bg-white shadow-sm transition-transform"
-              :class="skillEnabled(skill.id) ? 'translate-x-[18px]' : 'translate-x-[2px]'"
-            />
-          </button>
+        <PanelGlyph :name="skill.name" :seed="skill.id" size="sm" />
+        <div class="min-w-0 flex-1">
+          <p class="truncate text-[13.5px] font-semibold leading-5 text-foreground" :title="skill.name">{{ skill.name }}</p>
+          <p class="mt-0.5 truncate text-[11.5px] leading-4 text-muted" :title="`${skillSource(skill).label} · ${skill.description}`">
+            {{ skill.description }}
+          </p>
         </div>
-        <p class="mt-3 line-clamp-2 min-h-[40px] text-[12.5px] leading-5 text-muted">{{ skill.description }}</p>
-        <div v-if="skill.tags.length" class="mt-2 flex flex-wrap gap-1.5">
+        <button
+          type="button"
+          role="switch"
+          class="relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+          :class="skillEnabled(skill.id) ? 'bg-[#1677FF]' : 'bg-[#E5E5EA]'"
+          :aria-checked="skillEnabled(skill.id)"
+          :aria-label="skill.name"
+          @click.stop="toggleSkill(skill)"
+        >
           <span
-            v-for="tag in skill.tags"
-            :key="tag"
-            class="rounded-md bg-[#F4F4F7] px-2 py-0.5 text-[10.5px] font-medium text-[#5E5E66]"
-          >
-            {{ tag }}
-          </span>
-        </div>
-        <div v-if="skill.toolNames.length" class="mt-2 flex min-w-0 items-center gap-1 text-[11px] text-muted">
-          <Wrench class="h-3 w-3 shrink-0 text-accent" aria-hidden="true" />
-          <span class="truncate">{{ skill.toolNames.join(' · ') }}</span>
-        </div>
+            class="inline-block h-[18px] w-[18px] rounded-full bg-white shadow-sm transition-transform"
+            :class="skillEnabled(skill.id) ? 'translate-x-[18px]' : 'translate-x-[2px]'"
+          />
+        </button>
       </div>
       <div v-if="!filtered.length" class="py-12 text-center text-sm text-muted lg:col-span-3">
         {{ t('skills.noMatch') }}

@@ -72,6 +72,52 @@ struct PreparedTool {
     task_board_store_key: String,
 }
 
+/// 把一次 `DeferExecuteTool` 调用解析成真实内层工具 + 内层参数。
+///
+/// 校验：内层工具存在、在当前 agent 完整 allow 列表内、若为 deferred 则已被当前
+/// `(conversation_id, agent_instance_id)` 加载。失败直接返回给模型可读的错误。
+fn resolve_defer_execute_rewrite(
+    tools: &crate::tools::ToolRegistry,
+    ctx: &ToolPassContext<'_>,
+    args_value: &serde_json::Value,
+) -> Result<(String, serde_json::Value), String> {
+    let raw_name = args_value
+        .get("tool_name")
+        .or_else(|| args_value.get("toolName"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "DeferExecuteTool 缺少 tool_name".to_string())?;
+    let inner_args = crate::tools::defer_execute::parse_inner_arguments(args_value)
+        .map_err(|e| e.to_string())?;
+    let inner = crate::tools::defer_execute::resolve_inner_tool_name(tools, raw_name)
+        .map_err(|e| e.to_string())?;
+    let (allowed_tools, instance_id): (&[String], Option<&str>) =
+        if let Some(lead) = ctx.lead.as_ref() {
+            (
+                lead.active.full_allowed_tools,
+                Some(lead.instance_scope.agent_instance_id.as_str()),
+            )
+        } else if let Some(sub) = ctx.sub.as_ref() {
+            (
+                sub.active.full_allowed_tools,
+                Some(sub.instance_scope.agent_instance_id.as_str()),
+            )
+        } else {
+            (&[], None)
+        };
+    let loaded_key = crate::tools::ToolRegistry::session_loaded_key(
+        ctx.session.conversation_id,
+        instance_id,
+    );
+    crate::tools::defer_execute::check_inner_tool_allowed_and_loaded(
+        tools,
+        allowed_tools,
+        &loaded_key,
+        &inner,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((inner, inner_args))
+}
+
 struct SelfForkWaveItem<I> {
     index: usize,
     task_id: String,
@@ -263,7 +309,41 @@ pub(super) async fn run_agent_tool_pass(mut pass: ToolPassRequest<'_>) -> Result
                 continue;
             }
         };
-        let (tool_id, mut args_value) = normalize_tool_invoke_name(&tc.name, args_value);
+        let (mut tool_id, mut args_value) = normalize_tool_invoke_name(&tc.name, args_value);
+        // `DeferExecuteTool` 在审批 / 并行规划 / 分发之前解析成真实内层工具：
+        // 审批与风险按内层工具判定，执行仍用当前 SessionCtx（连接器多用户路由不变）。
+        if tool_id == crate::tools::defer_execute::DEFER_EXECUTE_NAME {
+            match resolve_defer_execute_rewrite(
+                pass.ctx.state_arc.tools.as_ref(),
+                &pass.ctx,
+                &args_value,
+            ) {
+                Ok((inner, inner_args)) => {
+                    tool_id = inner;
+                    args_value = inner_args;
+                }
+                Err(err) => {
+                    emit_tool_failed(
+                        pass.ctx.session.stream,
+                        &pass.ctx.message_id,
+                        tc,
+                        sub_trace_id.as_deref(),
+                        sub_scoped_id.as_deref(),
+                        &err,
+                    );
+                    super::util::push_tool_result(
+                        pass.ctx.transcript.history,
+                        pass.ctx.session.conversation_id,
+                        &pass.ctx.message_id,
+                        &tc.id,
+                        &format!("ERROR: {err}"),
+                        &pass.ctx.persist,
+                    );
+                    any_executed = true;
+                    continue;
+                }
+            }
+        }
         // `goal` 已并入 `action`：模型只发 `action`，但执行层（各工具的参数
         // 校验、卡片标题、`[Recent desktop tool calls]`）都还在读 `goal`。
         // 在入口补一次，下游一行都不用改；旧会话的历史行本来就带 `goal`。

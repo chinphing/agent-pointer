@@ -39,6 +39,12 @@ RUN sed -i "s|ports.ubuntu.com|${APT_MIRROR}|g; \
         python3-venv \
         python3-pip \
         fonts-noto-cjk \
+        libreoffice \
+        pandoc \
+        ffmpeg \
+        tesseract-ocr \
+        imagemagick \
+        poppler-utils \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -V && command -v python3
 
@@ -62,6 +68,13 @@ RUN set -eux; \
     tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner; \
     rm -f /tmp/node.tar.xz; \
     node -v; npm -v; npx -v
+
+# npm 全局前缀放到用户可写目录（技能自带的 `setup.sh` 装的 CLI 落在这里），
+# 并把它的 bin 排到 PATH 最前，后续 terminal 能直接调用；不写 /usr/local。
+ENV NPM_CONFIG_PREFIX=/home/pointer/.pointer/npm-global
+ENV PATH=/home/pointer/.pointer/npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RUN mkdir -p /home/pointer/.pointer/npm-global/bin \
+ && chown -R pointer:pointer /home/pointer/.pointer/npm-global
 
 USER pointer
 WORKDIR /workspace

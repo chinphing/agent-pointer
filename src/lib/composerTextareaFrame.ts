@@ -27,8 +27,8 @@ const FRAME_STYLE = `
     box-sizing: border-box;
     display: block;
     width: 100%;
-    height: 36px;
-    min-height: 36px;
+    height: 52px;
+    min-height: 52px;
     max-height: 250px;
     margin: 0;
     border: 0;
@@ -109,11 +109,12 @@ export function applyComposerTextareaFramePaint(
   }
   const padding = paint.desktop ? '3px 12px 8px' : '8px'
   const lineHeight = paint.desktop ? 'normal' : '20px'
+  const minHeight = paint.desktop ? 52 : 36
   const color = composerFrameCssValue(paint.color)
   const placeholder = composerFrameCssValue(paint.placeholderColor)
   const background = composerFrameCssValue(paint.backgroundColor)
   const fontFamily = composerFrameCssValue(paint.fontFamily)
-  style.textContent = `html,body{background:${background}}textarea.composer-textarea{color:${color};caret-color:${color};font-family:${fontFamily};padding:${padding};line-height:${lineHeight};background:transparent}textarea.composer-textarea::placeholder{color:${placeholder}}`
+  style.textContent = `html,body{background:${background}}textarea.composer-textarea{color:${color};caret-color:${color};font-family:${fontFamily};height:auto;min-height:${minHeight}px;padding:${padding};line-height:${lineHeight};background:transparent}textarea.composer-textarea::placeholder{color:${placeholder}}`
   frameDoc.documentElement.style.colorScheme = paint.colorScheme
 }
 

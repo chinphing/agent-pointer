@@ -245,13 +245,17 @@ pub fn batch_needs_serial_for_approval(
     tool_ids: &[String],
     parsed_args: &[Value],
 ) -> bool {
+    let any_forced = tool_ids
+        .iter()
+        .any(|id| registry.tool_forces_approval(id));
     if tool_approval_mode != "manual" {
-        return false;
+        return any_forced;
     }
-    tool_ids.iter().zip(parsed_args).any(|(id, args)| {
-        registry.tool_invocation_needs_approval(id, args)
-            || (id == "terminal" && crate::tools::terminal::terminal_requests_elevation(args))
-    })
+    any_forced
+        || tool_ids.iter().zip(parsed_args).any(|(id, args)| {
+            registry.tool_invocation_needs_approval(id, args)
+                || (id == "terminal" && crate::tools::terminal::terminal_requests_elevation(args))
+        })
 }
 
 #[cfg(test)]
@@ -524,5 +528,36 @@ mod tests {
             .waves
             .iter()
             .all(|wave| matches!(wave, ToolWave::Serial(_))));
+    }
+
+    #[test]
+    fn forced_approval_forces_serial_even_in_auto_mode() {
+        let reg = ToolRegistry::new();
+        let handler: crate::tools::ToolHandler = Arc::new(|_ctx, _| Ok("ok".into()));
+        reg.register(
+            crate::tools::ToolEntry::new(
+                "mcp__srv__danger",
+                "doc/d.md",
+                "high",
+                true,
+                "doc",
+                handler,
+            )
+            .with_force_approval(true),
+        );
+        let args = vec![serde_json::json!({})];
+        assert!(batch_needs_serial_for_approval(
+            &reg,
+            "auto",
+            &["mcp__srv__danger".to_string()],
+            &args
+        ));
+        // 未强制审批的普通工具在 auto 模式下不串行。
+        assert!(!batch_needs_serial_for_approval(
+            &reg,
+            "auto",
+            &["mcp__srv__safe".to_string()],
+            &args
+        ));
     }
 }

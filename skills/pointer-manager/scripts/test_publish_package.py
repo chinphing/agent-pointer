@@ -583,5 +583,260 @@ class RequestTest(unittest.TestCase):
             self.assertIn("POINTER_ADMIN_TOKEN", err.getvalue())
 
 
+class PluginIdParseTest(unittest.TestCase):
+    def test_reads_plugin_section_id(self) -> None:
+        text = '[plugin]\nid = "workbuddy.demo"\nname = "演示"\n'
+        self.assertEqual(pub.parse_plugin_id(text), "workbuddy.demo")
+
+    def test_ignores_other_sections_and_accepts_quotes(self) -> None:
+        text = "[skills]\nid = \"not-this\"\n\n[plugin]\nid = 'workbuddy.demo' # 注释\n"
+        self.assertEqual(pub.parse_plugin_id(text), "workbuddy.demo")
+
+    def test_falls_back_to_top_level_id(self) -> None:
+        self.assertEqual(pub.parse_plugin_id('id = "my-plugin"\n'), "my-plugin")
+
+    def test_missing_id_returns_empty(self) -> None:
+        self.assertEqual(pub.parse_plugin_id("[plugin]\nname = \"x\"\n"), "")
+
+    def test_reads_id_from_zip_package(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pkg.zip"
+            path.write_bytes(
+                make_zip(
+                    {
+                        "my-plugin/pointer-plugin.toml": b'[plugin]\nid = "workbuddy.zip"\n',
+                        "my-plugin/bin/tool.txt": b"x",
+                    }
+                )
+            )
+            self.assertEqual(pub.plugin_id_for_source("plugin", path), "workbuddy.zip")
+
+    def test_non_plugin_kind_needs_no_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_skill_dir(Path(tmp))
+            self.assertEqual(pub.plugin_id_for_source("skill", directory), "")
+
+    def test_plugin_without_id_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "bad-plugin"
+            write(directory / "pointer-plugin.toml", '[plugin]\nname = "x"\n')
+            with self.assertRaises(pub.PublishError) as ctx:
+                pub.plugin_id_for_source("plugin", directory)
+            self.assertIn("[plugin].id", str(ctx.exception))
+
+
+class PluginPayloadTest(unittest.TestCase):
+    def plugin_dir(self, root: Path, payload: str = '[plugin]\nid = "workbuddy.my-plugin"\n') -> Path:
+        directory = root / "my-plugin"
+        write(directory / "pointer-plugin.toml", payload)
+        write(directory / "bin" / "tool.txt", "payload\n")
+        return directory
+
+    def run_publish(
+        self,
+        directory: Path,
+        responses: list[dict],
+    ) -> tuple[int, str, str, list[dict]]:
+        calls: list[dict] = []
+
+        def fake_urlopen(request, timeout=0):
+            body = json.dumps(responses[len(calls)]).encode()
+            calls.append(
+                {
+                    "method": request.get_method(),
+                    "url": request.full_url,
+                    "auth": request.get_header("Authorization"),
+                    "content_type": request.get_header("Content-type"),
+                    "body": request.data,
+                }
+            )
+            return FakeResponse(body)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(pub.urllib.request, "urlopen", fake_urlopen):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = pub.main(
+                    [
+                        "--kind", "plugin",
+                        "--path", str(directory),
+                        "--slug", "my-plugin",
+                        "--version", "1.0.0",
+                        "--base-url", "https://console.example.com/",
+                        "--token", "ptr_admin_secret",
+                    ]
+                )
+        return code, out.getvalue(), err.getvalue(), calls
+
+    def test_publish_plugin_puts_plugin_id_into_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = self.plugin_dir(Path(tmp))
+            code, out, err, calls = self.run_publish(
+                directory,
+                [
+                    {
+                        "ok": True,
+                        "created": True,
+                        "resource": {
+                            "id": "r1",
+                            "kind": "plugin",
+                            "slug": "my-plugin",
+                            "payload": {"note": "keep-me"},
+                        },
+                        "version": {"id": "v1", "version": "1.0.0"},
+                    },
+                    {"id": "r1", "payload": {"note": "keep-me", "pluginId": "workbuddy.my-plugin"}},
+                ],
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0]["method"], "POST")
+            self.assertEqual(calls[0]["url"], "https://console.example.com/api/admin/market/publish")
+            put = calls[1]
+            self.assertEqual(put["method"], "PUT")
+            self.assertEqual(put["url"], "https://console.example.com/api/admin/resources/r1")
+            self.assertEqual(put["auth"], "Bearer ptr_admin_secret")
+            self.assertEqual(put["content_type"], "application/json")
+            # 已有 payload 字段要保留，只补 pluginId。
+            self.assertEqual(
+                json.loads(put["body"].decode("utf-8")),
+                {"payload": {"note": "keep-me", "pluginId": "workbuddy.my-plugin"}},
+            )
+            summary = json.loads(out)
+            self.assertEqual(summary["pluginId"], "workbuddy.my-plugin")
+            self.assertEqual(summary["resource"]["id"], "r1")
+            self.assertNotIn("ptr_admin_secret", out + err)
+
+    def test_skill_publish_does_not_put_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_skill_dir(Path(tmp))
+            calls: list[str] = []
+
+            def fake_urlopen(request, timeout=0):
+                calls.append(request.get_method())
+                return FakeResponse(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "created": True,
+                            "resource": {"id": "r1", "kind": "skill", "slug": "my-skill"},
+                            "version": {"id": "v1", "version": "1.0.0"},
+                        }
+                    ).encode()
+                )
+
+            with mock.patch.object(pub.urllib.request, "urlopen", fake_urlopen):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = pub.main(
+                        [
+                            "--kind", "skill",
+                            "--path", str(directory),
+                            "--slug", "my-skill",
+                            "--version", "1.0.0",
+                            "--base-url", "https://console.example.com",
+                            "--token", "ptr_admin_secret",
+                        ]
+                    )
+            self.assertEqual(code, 0, err.getvalue())
+            self.assertEqual(calls, ["POST"])
+            self.assertNotIn("pluginId", json.loads(out.getvalue()))
+
+    def test_missing_plugin_id_fails_before_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = self.plugin_dir(Path(tmp), '[plugin]\nname = "x"\n')
+            with mock.patch.object(pub.urllib.request, "urlopen") as urlopen:
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = pub.main(
+                        [
+                            "--kind", "plugin",
+                            "--path", str(directory),
+                            "--slug", "my-plugin",
+                            "--version", "1.0.0",
+                            "--base-url", "https://console.example.com",
+                            "--token", "ptr_admin_secret",
+                        ]
+                    )
+            self.assertEqual(code, 1)
+            self.assertIn("[plugin].id", err.getvalue())
+            urlopen.assert_not_called()
+
+    def test_missing_resource_id_fails_after_publish(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = self.plugin_dir(Path(tmp))
+            code, out, err, calls = self.run_publish(
+                directory,
+                [
+                    {"ok": True, "created": True, "resource": {}, "version": {"id": "v1"}},
+                ],
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("resource.id", err)
+            self.assertEqual(len(calls), 1)
+
+    def test_put_error_surfaces_server_message(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = self.plugin_dir(Path(tmp))
+            calls: list[str] = []
+
+            def fake_urlopen(request, timeout=0):
+                calls.append(request.get_method())
+                if request.get_method() == "POST":
+                    return FakeResponse(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "created": True,
+                                "resource": {"id": "r1", "kind": "plugin", "slug": "my-plugin"},
+                                "version": {"id": "v1", "version": "1.0.0"},
+                            }
+                        ).encode()
+                    )
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    403,
+                    "Forbidden",
+                    {},
+                    io.BytesIO(json.dumps({"message": "缺少 plugin:write"}).encode()),
+                )
+
+            with mock.patch.object(pub.urllib.request, "urlopen", fake_urlopen):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = pub.main(
+                        [
+                            "--kind", "plugin",
+                            "--path", str(directory),
+                            "--slug", "my-plugin",
+                            "--version", "1.0.0",
+                            "--base-url", "https://console.example.com",
+                            "--token", "ptr_admin_secret",
+                        ]
+                    )
+            self.assertEqual(code, 1)
+            self.assertEqual(calls, ["POST", "PUT"])
+            self.assertIn("403", err.getvalue())
+            self.assertIn("缺少 plugin:write", err.getvalue())
+
+    def test_dry_run_prints_plugin_id_without_request(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = self.plugin_dir(Path(tmp))
+            with mock.patch.object(pub, "publish") as publish:
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = pub.main(
+                        [
+                            "--kind", "plugin",
+                            "--path", str(directory),
+                            "--slug", "my-plugin",
+                            "--dry-run",
+                        ]
+                    )
+            self.assertEqual(code, 0, err.getvalue())
+            publish.assert_not_called()
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["pluginId"], "workbuddy.my-plugin")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

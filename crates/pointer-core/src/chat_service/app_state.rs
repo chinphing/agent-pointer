@@ -596,7 +596,8 @@ fn restart_global_mcp_session(
     }
 }
 
-/// 把当前 Enabled 插件的注册技能幂等合并进 general 的 agentSkillState（落盘）。
+/// 把当前 Enabled 的**普通插件**技能幂等合并进 general 的 agentSkillState（落盘）。
+/// 专家自带技能只在会话召唤时加载，不参与这里的自动启用。
 /// 独立自由函数：`AppState::new` 阶段实例尚未构造完成，可直接基于 registry 调用。
 fn reconcile_enabled_plugin_skills(
     skills: &crate::skills::SkillRegistry,
@@ -606,7 +607,10 @@ fn reconcile_enabled_plugin_skills(
     let enabled_ids: Vec<String> = plugins
         .list(scope)
         .iter()
-        .filter(|r| r.status == crate::plugins::registry::PluginStatus::Enabled)
+        // 专家技能只在召唤会话的 overlay 里加载，不自动并入 general。
+        .filter(|r| {
+            r.status == crate::plugins::registry::PluginStatus::Enabled && !r.is_expert()
+        })
         .map(|r| r.id.clone())
         .collect();
     if enabled_ids.is_empty() {
@@ -705,6 +709,72 @@ fn connector_cli_action_key(session_user_id: &str, connector_id: &str) -> String
     format!("{}:{connector_id}", crate::user_key::user_key(session_user_id))
 }
 
+/// 会话级召唤：按会话生效的专家插件 + 技能选择（内存态，不落库，不改全局插件启用状态）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummons {
+    /// 被召唤的专家插件 id（`None` = 本会话不召唤专家）。
+    #[serde(default)]
+    pub expert_id: Option<String>,
+    /// 本会话额外注入的技能 id（用户选中的技能）。
+    #[serde(default)]
+    pub skill_ids: Vec<String>,
+}
+
+impl SessionSummons {
+    /// 去空白 / 去重后的规范化形态；空字符串视作未设置。
+    fn normalized(mut self) -> Self {
+        self.expert_id = self
+            .expert_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        self.skill_ids = self
+            .skill_ids
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        self.skill_ids.sort();
+        self.skill_ids.dedup();
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.expert_id.is_none() && self.skill_ids.is_empty()
+    }
+}
+
+/// 本回合生效的会话召唤：回合专用注册表 + 专家 lead + 要注入的技能。
+pub struct TurnSummons {
+    pub skills: Arc<SkillRegistry>,
+    pub agents: Arc<crate::agents::AgentRegistry>,
+    /// 专家插件只有一个可用 worker agent 时，本回合 lead 用它（覆盖 request/global lead）。
+    pub lead_agent_id: Option<String>,
+    /// 写入本回合 lead 的 `On` 开关的技能（专家插件技能 + 会话选中技能）。
+    pub skill_ids: Vec<String>,
+}
+
+impl TurnSummons {
+    /// 把召唤技能写成 lead 的 `On` 开关，交给 `build_plan` 解析并注入提示词。
+    pub fn apply_skill_toggles(
+        &self,
+        agent_skill_state: &mut crate::models::AgentSkillState,
+        lead_agent_id: Option<&str>,
+    ) {
+        if self.skill_ids.is_empty() {
+            return;
+        }
+        let lead = lead_agent_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(crate::agents::DEFAULT_LEAD_AGENT_ID);
+        let toggles = agent_skill_state.entry(lead.to_string()).or_default();
+        for id in &self.skill_ids {
+            toggles.insert(id.clone(), crate::models::SkillToggle::On);
+        }
+    }
+}
+
 pub struct AppState {
     pub tools: Arc<ToolRegistry>,
     /// Per-user skill catalogs (keyed by `user_key`). Prefer [`Self::skills_for`] /
@@ -712,6 +782,8 @@ pub struct AppState {
     pub skill_store: Arc<crate::skills::SkillRegistryStore>,
     /// Per-user agent catalogs (builtins seeded per bucket).
     pub agent_store: Arc<crate::agents::AgentRegistryStore>,
+    /// 会话级召唤（conversation_id → 专家插件 + 技能选择）；内存态，不落库。
+    pub session_summons: Mutex<HashMap<String, SessionSummons>>,
     pub computer_state: Arc<crate::agents::computer::ComputerState>,
     pub platform_auth: SharedPlatformAuth,
     pub platform_config: SharedPlatformConfig,
@@ -856,6 +928,15 @@ impl AppState {
         }
 
         let tools = Arc::new(ToolRegistry::new());
+        {
+            // 会话被删除时清理该会话的 deferred 已加载集合（store 层拿不到 AppState）。
+            let weak = Arc::downgrade(&tools);
+            crate::tools::register_conversation_cleanup_hook(Arc::new(move |cid| {
+                if let Some(reg) = weak.upgrade() {
+                    reg.clear_loaded_for_conversation(cid);
+                }
+            }));
+        }
         let task_board_store = match crate::task_board::open_default_persistence() {
             Some(db) => {
                 std::sync::Arc::new(crate::task_board::TaskBoardStore::with_persistence(db))
@@ -952,6 +1033,7 @@ impl AppState {
             tools,
             skill_store,
             agent_store,
+            session_summons: Mutex::new(HashMap::new()),
             computer_state,
             platform_auth,
             platform_config,
@@ -1045,6 +1127,125 @@ impl AppState {
         match self.runtime_settings_user_id() {
             Some(uid) => self.agents_for(&uid),
             None => self.agents_for(""),
+        }
+    }
+
+    /// 读一个会话的召唤状态（没有记录 → 空）。
+    pub fn session_summons(&self, conversation_id: &str) -> SessionSummons {
+        let cid = conversation_id.trim();
+        if cid.is_empty() {
+            return SessionSummons::default();
+        }
+        self.session_summons
+            .lock()
+            .get(cid)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 写一个会话的召唤状态；规范化后为空等价清除。返回落库后的值。
+    pub fn set_session_summons(
+        &self,
+        conversation_id: &str,
+        summons: SessionSummons,
+    ) -> SessionSummons {
+        let cid = conversation_id.trim();
+        let normalized = summons.normalized();
+        if cid.is_empty() {
+            return normalized;
+        }
+        let mut g = self.session_summons.lock();
+        if normalized.is_empty() {
+            g.remove(cid);
+        } else {
+            g.insert(cid.to_string(), normalized.clone());
+        }
+        normalized
+    }
+
+    /// 清除一个会话的召唤状态。
+    pub fn clear_session_summons(&self, conversation_id: &str) {
+        let cid = conversation_id.trim();
+        if cid.is_empty() {
+            return;
+        }
+        self.session_summons.lock().remove(cid);
+    }
+
+    /// 按会话召唤构造**本回合专用**的 skills / agents 注册表。
+    ///
+    /// - 没有召唤专家 → 原样返回基表，并清掉该会话的 skill overlay；
+    /// - 命中专家插件 → fork 基表后只加载该插件的 skills / agents（不改全局注册表、
+    ///   不改插件启用状态），并把该快照登记为会话 overlay 供 `skill_read` 读取。
+    /// - 插件只有一个可用 worker agent 时，把它作为本回合 lead。
+    /// - 注入技能 = 插件技能 + 会话选中的 `skill_ids`。
+    pub fn apply_session_summons(
+        &self,
+        conversation_id: &str,
+        base_skills: Arc<SkillRegistry>,
+        base_agents: Arc<crate::agents::AgentRegistry>,
+        env: &Arc<dyn crate::env::Environment>,
+    ) -> TurnSummons {
+        let summons = self.session_summons(conversation_id);
+        let fallback = |skills: Arc<SkillRegistry>, agents: Arc<crate::agents::AgentRegistry>| {
+            self.skill_store.clear_conversation_overlay(conversation_id);
+            TurnSummons {
+                skills,
+                agents,
+                lead_agent_id: None,
+                skill_ids: summons.skill_ids.clone(),
+            }
+        };
+        let Some(expert_id) = summons.expert_id.clone() else {
+            return fallback(base_skills, base_agents);
+        };
+        let scope = self.plugin_scope();
+        let Some(record) = self.plugins.get(&scope, &expert_id) else {
+            log::warn!(
+                "session summons: expert plugin {expert_id} not found conversation_id={conversation_id} scope={scope}"
+            );
+            return fallback(base_skills, base_agents);
+        };
+        let skills = Arc::new(base_skills.fork());
+        let agents = Arc::new(base_agents.fork());
+        if let Err(err) =
+            crate::plugins::activation::activate_plugin_catalog(&skills, &agents, &record, env)
+        {
+            log::warn!("session summons: load expert plugin {expert_id} failed: {err:#}");
+        }
+        let mut skill_ids: Vec<String> = skills
+            .list()
+            .into_iter()
+            .filter(|skill| skill.plugin_id.as_deref() == Some(expert_id.as_str()))
+            .map(|skill| skill.id)
+            .collect();
+        let plugin_agent_ids: Vec<String> = agents
+            .list()
+            .into_iter()
+            .filter(|agent| {
+                agent.plugin_id.as_deref() == Some(expert_id.as_str())
+                    && agent.enabled
+                    && agent.role == "worker"
+            })
+            .map(|agent| agent.id)
+            .collect();
+        let lead_agent_id = if plugin_agent_ids.len() == 1 {
+            plugin_agent_ids.into_iter().next()
+        } else {
+            None
+        };
+        for id in &summons.skill_ids {
+            if !skill_ids.iter().any(|existing| existing == id) {
+                skill_ids.push(id.clone());
+            }
+        }
+        self.skill_store
+            .set_conversation_overlay(conversation_id, skills.clone());
+        TurnSummons {
+            skills,
+            agents,
+            lead_agent_id,
+            skill_ids,
         }
     }
 
@@ -1161,6 +1362,9 @@ impl AppState {
             &scope,
             Some(&env),
         );
+        if let Err(err) = self.cleanup_expert_skill_overrides(&scope, env.as_ref()) {
+            log::warn!("plugins: cleanup stale expert skill overrides failed: {err:#}");
+        }
         Ok(scanned)
     }
 
@@ -1385,12 +1589,12 @@ impl AppState {
         Ok(count)
     }
 
-    /// 遍历当前 Enabled 插件，把其注册技能幂等合并进 general 的 agentSkillState。
+    /// 遍历当前 Enabled 的普通插件，把其注册技能幂等合并进 general 的 agentSkillState。
     fn reconcile_enabled_plugin_skills(&self) -> anyhow::Result<()> {
         reconcile_enabled_plugin_skills(&self.skills(), &self.plugins, &bound_plugin_scope())
     }
 
-    /// 授权并启用插件（一次性完成授权 + enable + 装配 + 自动启用其技能）。
+    /// 授权并启用插件（一次性完成授权 + enable + 装配；普通插件自动启用其技能，专家技能仅召唤时加载）。
     /// 粒度化：只装配目标插件，避免全量重装配影响其他插件。
     ///
     /// 返回**装配后的插件记录**：调用方（命令层 / HTTP 层）用返回值构造视图，
@@ -1439,16 +1643,28 @@ impl AppState {
             &env,
         )?;
         sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
-        self.auto_enable_plugin_skills(id)?;
+        self.auto_enable_plugin_skills(id, record.is_expert())?;
         Ok(record)
     }
 
-    /// 插件启用后，把该插件注册的技能自动加入通用助手的启用列表并落盘，
+    /// 普通插件启用后，把其注册的技能自动加入通用助手的启用列表并落盘，
     /// 使技能面板显示「已启用」且会话默认加载。
-    /// 插件技能只能由插件 enable/disable 生命周期管理（UI 不可手动切换），
+    /// 专家自带技能不走这里（只在会话召唤时进入回合 overlay）。
+    /// 普通插件技能只能由插件 enable/disable 生命周期管理（UI 不可手动切换），
     /// 因此这里只追加不删除；卸载时由 `remove_plugin_skills_from_overrides` 清理。
     /// 幂等：仅追加不删除；插件技能未启用时也允许（如只有工具/规则）。
-    fn auto_enable_plugin_skills(&self, plugin_id: &str) -> anyhow::Result<()> {
+    fn auto_enable_plugin_skills(
+        &self,
+        plugin_id: &str,
+        is_expert: bool,
+    ) -> anyhow::Result<()> {
+        if is_expert {
+            log::info!(
+                "plugin {}: 专家自带技能不并入 general（仅召唤时加载）",
+                plugin_id
+            );
+            return Ok(());
+        }
         let skill_ids: Vec<String> = self
             .skills()
             .list()
@@ -1491,6 +1707,17 @@ impl AppState {
     ) -> anyhow::Result<crate::plugins::registry::PluginRecord> {
         let (env, _user_env) = self.bind_plugin_user_env()?;
         let scope = bound_plugin_scope();
+        let expert_skill_ids = self
+            .plugins
+            .get(&scope, id)
+            .filter(|r| r.is_expert())
+            .map(|r| {
+                crate::plugins::registry::plugin_skill_views(&r, env.as_ref())
+                    .into_iter()
+                    .map(|s| s.id)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         self.plugins.disable(env.as_ref(), &scope, id)?;
         crate::plugins::activation::deactivate_plugin(
             &self.tools,
@@ -1501,6 +1728,9 @@ impl AppState {
             id,
         );
         sync_mcp_sessions(&self.tools, &self.plugins, &self.mcp_sessions, &scope);
+        if !expert_skill_ids.is_empty() {
+            self.remove_plugin_skills_from_overrides(id, &expert_skill_ids)?;
+        }
         // 仍在 guard 有效期内取记录：禁用只改状态，记录本身保留。
         self.plugins
             .get(&scope, id)
@@ -2398,14 +2628,27 @@ impl AppState {
     pub fn plugin_uninstall(&self, id: &str) -> anyhow::Result<()> {
         let (env, _user_env) = self.bind_plugin_user_env()?;
         let scope = bound_plugin_scope();
-        // 卸载前收集该插件注册的技能 id（卸载后 registry 已注销，取不到）
-        let plugin_skill_ids: Vec<String> = self
-            .skills()
-            .list()
-            .iter()
-            .filter(|s| s.plugin_id.as_deref() == Some(id))
-            .map(|s| s.id.clone())
-            .collect();
+        // 卸载前收集该插件的技能 id：专家技能已不进全局注册表，要从插件目录读取；
+        // 普通插件仍从注册表收集（卸载后 registry 已注销，取不到）。
+        let mut plugin_skill_ids: Vec<String> = self
+            .plugins
+            .get(&scope, id)
+            .map(|r| {
+                crate::plugins::registry::plugin_skill_views(&r, env.as_ref())
+                    .into_iter()
+                    .map(|s| s.id)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        plugin_skill_ids.extend(
+            self.skills()
+                .list()
+                .iter()
+                .filter(|s| s.plugin_id.as_deref() == Some(id))
+                .map(|s| s.id.clone()),
+        );
+        plugin_skill_ids.sort();
+        plugin_skill_ids.dedup();
         self.plugins.uninstall(env.as_ref(), &scope, id)?;
         // uninstall 已把记录从 registry 删除，apply_plugins 遍历不到 → 显式注销能力
         crate::plugins::activation::deactivate_plugin(
@@ -2421,14 +2664,29 @@ impl AppState {
         Ok(())
     }
 
-    /// 卸载插件后，把该插件的技能 id 从所有 agent 的启用列表移除并落盘，
-    /// 避免残留 id 出现在 `<available_skills>` 注入占位。
-    /// 幂等：仅移除不新增；插件技能为空时也允许。
-    fn remove_plugin_skills_from_overrides(
+    /// 登录装配后清理历史版本写入的专家技能开关：专家技能不再进常规技能集合，
+    /// 残留的 `On` 会变成 missing id。
+    fn cleanup_expert_skill_overrides(
         &self,
-        plugin_id: &str,
-        skill_ids: &[String],
+        scope: &str,
+        env: &dyn crate::env::Environment,
     ) -> anyhow::Result<()> {
+        let mut skill_ids = Vec::new();
+        for record in self.plugins.list(scope).iter().filter(|r| r.is_expert()) {
+            skill_ids.extend(
+                crate::plugins::registry::plugin_skill_views(record, env)
+                    .into_iter()
+                    .map(|s| s.id),
+            );
+        }
+        if skill_ids.is_empty() {
+            return Ok(());
+        }
+        self.remove_skill_ids_from_overrides(&skill_ids)
+    }
+
+    /// 从所有 agent 的启用列表移除指定技能 id 并落盘（幂等）。
+    fn remove_skill_ids_from_overrides(&self, skill_ids: &[String]) -> anyhow::Result<()> {
         if skill_ids.is_empty() {
             return Ok(());
         }
@@ -2444,6 +2702,21 @@ impl AppState {
         if changed {
             self.save_user_settings(&user)?;
         }
+        Ok(())
+    }
+
+    /// 卸载插件后，把该插件的技能 id 从所有 agent 的启用列表移除并落盘，
+    /// 避免残留 id 出现在 `<available_skills>` 注入占位。
+    /// 幂等：仅移除不新增；插件技能为空时也允许。
+    fn remove_plugin_skills_from_overrides(
+        &self,
+        plugin_id: &str,
+        skill_ids: &[String],
+    ) -> anyhow::Result<()> {
+        if skill_ids.is_empty() {
+            return Ok(());
+        }
+        self.remove_skill_ids_from_overrides(skill_ids)?;
         log::info!(
             "plugin {}: 从启用列表移除 {} 个技能",
             plugin_id,
@@ -2707,10 +2980,48 @@ impl AppState {
         plugin_id: &str,
         record: &crate::plugins::registry::PluginRecord,
     ) -> crate::plugins::registry::PluginView {
-        crate::plugins::registry::PluginView::from_record_with_degraded(
+        let skills = match self.bind_plugin_user_env() {
+            Ok((env, _guard)) => {
+                crate::plugins::registry::plugin_skill_views(record, env.as_ref())
+            }
+            Err(err) => {
+                log::warn!("plugins: load skill views for {plugin_id} failed: {err:#}");
+                Vec::new()
+            }
+        };
+        crate::plugins::registry::PluginView::from_record_with_skills(
             record,
             self.mcp_sessions.is_degraded(plugin_id),
+            skills,
         )
+    }
+
+    /// 批量构造插件视图：只绑定一次用户环境，避免列表页为每个专家重复绑环境。
+    pub fn plugin_views(
+        &self,
+        records: &[crate::plugins::registry::PluginRecord],
+    ) -> Vec<crate::plugins::registry::PluginView> {
+        let bound = self.bind_plugin_user_env();
+        let env = match &bound {
+            Ok((env, _guard)) => Some(env.as_ref()),
+            Err(err) => {
+                log::warn!("plugins: batch skill views skipped, cannot bind env: {err:#}");
+                None
+            }
+        };
+        records
+            .iter()
+            .map(|r| {
+                let skills = env
+                    .map(|e| crate::plugins::registry::plugin_skill_views(r, e))
+                    .unwrap_or_default();
+                crate::plugins::registry::PluginView::from_record_with_skills(
+                    r,
+                    self.mcp_sessions.is_degraded(&r.id),
+                    skills,
+                )
+            })
+            .collect()
     }
 
     /// 探测本机外部插件来源（Claude Code / Codex），供「导入」入口列出可导入项。
@@ -4231,6 +4542,196 @@ mod active_main_task_board_tests {
         assert!(!disabled.enabled, "返回值应标记未启用");
     }
 
+    /// 会话召唤读写：按会话隔离，规范化去重，空召唤等价清除。
+    #[test]
+    fn session_summons_roundtrip_is_per_conversation() {
+        let _guard = isolate_app_data_dir();
+        let state = AppState::new();
+        assert!(state.session_summons("conv-1").is_empty());
+
+        let saved = state.set_session_summons(
+            "conv-1",
+            crate::chat_service::app_state::SessionSummons {
+                expert_id: Some("  workbuddy.demo  ".into()),
+                skill_ids: vec![" b ".into(), "a".into(), "a".into(), "".into()],
+            },
+        );
+        assert_eq!(saved.expert_id.as_deref(), Some("workbuddy.demo"));
+        assert_eq!(saved.skill_ids, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(state.session_summons("conv-1"), saved);
+        assert!(state.session_summons("conv-2").is_empty());
+
+        // 空召唤等价清除。
+        state.set_session_summons(
+            "conv-1",
+            crate::chat_service::app_state::SessionSummons::default(),
+        );
+        assert!(state.session_summons("conv-1").is_empty());
+
+        state.set_session_summons("conv-1", saved);
+        state.clear_session_summons("conv-1");
+        assert!(state.session_summons("conv-1").is_empty());
+    }
+
+    /// 会话召唤专家插件：skills/agents 只进本回合 fork 出来的注册表，全局基表
+    /// 和插件启用状态不变；`skill_read` 的会话 overlay 只在被召唤的会话可见。
+    #[test]
+    fn session_summons_loads_expert_catalog_into_turn_registries_only() {
+        let _guard = isolate_app_data_dir();
+        let _plugins_home = isolate_plugins_home();
+        let state = AppState::new();
+        let env = crate::env::require_session()
+            .expect("bound session")
+            .environment();
+        let plugins_dir = crate::plugins::user_plugins_dir(env.as_ref()).expect("plugins dir");
+        let plugin_id = "com.example.session-expert";
+        crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id)
+            .expect("write example plugin");
+        state.plugins.scan_bound().expect("scan");
+        // 未启用：全局注册表里没有该插件的技能 / agent。
+        assert!(state.skills().get("demo-skill").is_none());
+        assert!(state.agents().get("demo-agent").is_none());
+
+        state.set_session_summons(
+            "conv-expert",
+            crate::chat_service::app_state::SessionSummons {
+                expert_id: Some(plugin_id.to_string()),
+                skill_ids: vec!["extra-skill".to_string()],
+            },
+        );
+        let base_skills = state.skills();
+        let base_agents = state.agents();
+        let applied = state.apply_session_summons(
+            "conv-expert",
+            base_skills.clone(),
+            base_agents.clone(),
+            &env,
+        );
+
+        assert_eq!(applied.lead_agent_id.as_deref(), Some("demo-agent"));
+        let expert_skill = applied.skills.get("demo-skill").expect("expert skill loaded");
+        assert_eq!(expert_skill.plugin_id.as_deref(), Some(plugin_id));
+        let expert_agent = applied.agents.get("demo-agent").expect("expert agent loaded");
+        assert_eq!(expert_agent.def().plugin_id.as_deref(), Some(plugin_id));
+        assert!(applied.skill_ids.contains(&"demo-skill".to_string()));
+        assert!(applied.skill_ids.contains(&"extra-skill".to_string()));
+
+        // 全局基表未被污染，插件也没有被自动启用。
+        assert!(base_skills.get("demo-skill").is_none());
+        assert!(base_agents.get("demo-agent").is_none());
+        assert!(state.plugins.get(&state.plugin_scope(), plugin_id).is_some());
+        assert!(!state.plugin_list().iter().any(|p| p.id == plugin_id && p.enabled));
+
+        // skill_read 的会话 overlay：只有被召唤的会话能读到专家技能。
+        let uid = crate::platform_auth::LOCAL_USER_ID;
+        assert!(state
+            .skill_store
+            .for_conversation(uid, "conv-expert")
+            .get("demo-skill")
+            .is_some());
+        assert!(state
+            .skill_store
+            .for_conversation(uid, "conv-other")
+            .get("demo-skill")
+            .is_none());
+
+        // build_plan：专家 agent 作为本回合 lead，召唤技能进入 resolved_skill_ids。
+        let mut agent_skill_state = crate::models::AgentSkillState::new();
+        applied.apply_skill_toggles(&mut agent_skill_state, applied.lead_agent_id.as_deref());
+        let plan = crate::agents::AgentOrchestrator::build_plan(
+            &applied.agents,
+            &applied.skills,
+            env.as_ref(),
+            &state.tools,
+            &[],
+            &agent_skill_state,
+            applied.lead_agent_id.as_deref(),
+            crate::models::ComputerDelegation::Confirm,
+        );
+        assert_eq!(plan.lead_agent_id, "demo-agent");
+        assert!(
+            plan.resolved_skill_ids.contains(&"demo-skill".to_string()),
+            "resolved={:?}",
+            plan.resolved_skill_ids
+        );
+
+        // 下一回合不再召唤 → overlay 清掉，注册表回到基表。
+        state.clear_session_summons("conv-expert");
+        let applied = state.apply_session_summons(
+            "conv-expert",
+            base_skills.clone(),
+            base_agents.clone(),
+            &env,
+        );
+        assert!(applied.lead_agent_id.is_none());
+        assert!(applied.skills.get("demo-skill").is_none());
+        assert!(state
+            .skill_store
+            .for_conversation(uid, "conv-expert")
+            .get("demo-skill")
+            .is_none());
+    }
+
+    #[test]
+    fn plugin_enable_expert_keeps_skill_out_of_base_and_general_overrides() {
+        let _guard = isolate_app_data_dir();
+        let _plugins_home = isolate_plugins_home();
+        let state = AppState::new();
+        let env = crate::env::require_session()
+            .expect("bound session")
+            .environment();
+        let plugins_dir = crate::plugins::user_plugins_dir(env.as_ref()).expect("plugins dir");
+        let plugin_id = "com.example.expert-enable";
+        let dir = crate::plugins::activation::write_example_plugin(&plugins_dir, plugin_id)
+            .expect("write example plugin");
+        let manifest_path = dir.join("pointer-plugin.toml");
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .expect("read manifest")
+            .replace(
+                "description = \"P1 验收示例插件\"",
+                "description = \"P1 验收示例插件\"\n\n[metadata]\nsource = \"workbuddy-expert\"",
+            );
+        std::fs::write(&manifest_path, manifest).expect("write expert manifest");
+
+        state.plugins.scan_bound().expect("scan");
+        let record = state.plugin_enable(plugin_id).expect("enable");
+        assert!(record.is_expert());
+        assert!(
+            state.skills().get("demo-skill").is_none(),
+            "专家启用后技能不能进全局常规技能集合"
+        );
+        let user = state.load_user_settings();
+        let general = user
+            .agent_skill_state
+            .get("general")
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !general.contains_key("demo-skill"),
+            "专家技能不能自动写进 general: {general:?}"
+        );
+
+        let view = state.plugin_view(plugin_id, &record);
+        assert_eq!(view.skills.len(), 1);
+        assert_eq!(view.skills[0].id, "demo-skill");
+
+        state.set_session_summons(
+            "conv-expert-enable",
+            crate::chat_service::app_state::SessionSummons {
+                expert_id: Some(plugin_id.to_string()),
+                skill_ids: vec![],
+            },
+        );
+        let applied = state.apply_session_summons(
+            "conv-expert-enable",
+            state.skills(),
+            state.agents(),
+            &env,
+        );
+        assert!(applied.skills.get("demo-skill").is_some());
+        assert!(applied.skill_ids.contains(&"demo-skill".to_string()));
+    }
+
     /// 插件启用后：其技能自动加入 general 的 agentSkillState（落盘），
     /// 且来源标注带 plugin_id（前端据此显示「插件 · superpowers」）。
     #[test]
@@ -4993,6 +5494,7 @@ mod active_main_task_board_tests {
             env: Default::default(),
             url: None,
             headers: None,
+            ..Default::default()
         }];
         state
             .save_user_settings_for(Some(uid), &seed)
@@ -6515,6 +7017,7 @@ mod skills_ui_bind_tests {
             mutable: false,
             plugin_id: None,
             default_enabled: false,
+            ..Default::default()
         });
         assert!(crate::env::current_env().is_none());
         let kept = state.skills().reload_meta(None).expect("skip wipe");

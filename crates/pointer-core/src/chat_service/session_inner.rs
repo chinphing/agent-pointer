@@ -461,6 +461,17 @@ async fn run_chat_turn(
     if let Err(error) = state.plugins.scan_bound() {
         log::warn!("plugins: scan for user={session_user_id} failed: {error:#}");
     }
+    // 会话级召唤：按会话把专家插件的 skills / agents 加载到**本回合专用**的
+    // registry（fork 基表，不改全局注册表与插件启用状态）；没召唤时清掉该会话
+    // 的 skill overlay，避免跨回合 / 跨会话泄漏。
+    let turn_summons = state.apply_session_summons(
+        conversation_id,
+        session_skills.clone(),
+        session_agents.clone(),
+        &turn_env,
+    );
+    let session_skills = turn_summons.skills.clone();
+    let session_agents = turn_summons.agents.clone();
     // 这里**不要**再进 `SessionWorkDirGuard` / `SessionUserIdGuard` /
     // `AccessHostGuard` 这类线程槽。它们会在整个回合的数百个 await
     // 之间持有 thread-local：future 一旦被调度到别的 worker 线程，guard 和读取点
@@ -511,24 +522,29 @@ async fn run_chat_turn(
     crate::storage::apply_user_runtime_overlay_to_model_settings(&mut settings, &session_user_id);
     // 技能启用的唯一解析入口。身份已由会话行确定，请求未显式带 overrides
     // （交互聊天、IM、cron 都是空）时按该用户读设置；测试可直接注入。
-    let agent_skill_state =
+    let mut agent_skill_state =
         resolve_turn_agent_skill_state(&state, &session_user_id, &req.agent_skill_state);
     if !effective_workspace.trim().is_empty() {
         settings.workspace_root = shown_workspace_real.trim().to_string();
     }
     let tool_approval_mode = settings.tool_approval_mode.clone();
-    let lead_worker_id: Option<String> = request_lead_agent_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .or_else(|| {
-            let id = settings.lead_agent_id.trim();
-            if id.is_empty() {
-                None
-            } else {
-                Some(id.to_string())
-            }
-        });
+    // 会话召唤的专家 lead 覆盖 request / 全局 lead。
+    let lead_worker_id: Option<String> = turn_summons.lead_agent_id.clone().or_else(|| {
+        request_lead_agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                let id = settings.lead_agent_id.trim();
+                if id.is_empty() {
+                    None
+                } else {
+                    Some(id.to_string())
+                }
+            })
+    });
+    // 会话召唤技能：写到本回合 lead 的 `On` 开关，由 `build_plan` 注入技能提示词。
+    turn_summons.apply_skill_toggles(&mut agent_skill_state, lead_worker_id.as_deref());
     let api_key = prepare_session_llm_settings(
         &mut settings,
         lead_worker_id.as_deref(),
@@ -592,6 +608,39 @@ async fn run_chat_turn(
     let prompt_override = crate::agents::LeadPromptOverride::from_env();
     prompt_override.apply(&mut agent_plan);
     let minimal_profile = agent_plan.prompt_profile.is_minimal();
+    // 用户斜杠技能：最新真实用户消息以 `/` 开头且命中可调用技能时，把技能说明
+    // 作为回合级系统块注入（不改写用户消息 / 历史）。
+    let mut slash_skill_id: Option<String> = None;
+    if let Some((_id, content)) = latest_real_user_turn(ctx.history) {
+        if let Some(block) = crate::skills::slash::slash_skill_system_block(
+            session_skills.as_ref(),
+            turn_env.as_ref(),
+            content,
+        ) {
+            agent_plan.system_prompts.push(block);
+            slash_skill_id = crate::skills::slash::parse_slash_command(content)
+                .and_then(|(cmd, _)| {
+                    crate::skills::slash::find_slash_skill(session_skills.as_ref(), cmd)
+                })
+                .map(|skill| skill.id);
+        }
+    }
+    // 会话召唤的技能（加号菜单 / 斜杠菜单选中的 chip）：同样把 SKILL.md 作为
+    // 回合级系统块注入，保证 chip 与 `/技能` 的调用效果一致。
+    for skill_id in state.session_summons(conversation_id).skill_ids {
+        if slash_skill_id.as_deref() == Some(skill_id.as_str()) {
+            continue;
+        }
+        let Some(skill) = session_skills.get(&skill_id) else {
+            continue;
+        };
+        let Ok(body) = session_skills.read(turn_env.as_ref(), &skill_id, "SKILL.md") else {
+            continue;
+        };
+        agent_plan
+            .system_prompts
+            .push(crate::skills::slash::format_summoned_skill_block(&skill, &body));
+    }
     // Effective list for inherit / skill_import persistence (not a resolve input).
     *ctx.enabled_skill_ids = agent_plan.resolved_skill_ids.clone();
     if crate::channel_outbound::is_im_conversation(conversation_id) {

@@ -76,7 +76,7 @@ onBeforeUnmount(disarmCancel)
 <template>
   <div
     v-if="visible"
-    class="composer-companion mb-2 overflow-hidden rounded-2xl border border-border bg-[hsl(var(--composer-bg))]"
+    class="composer-companion mb-2 overflow-hidden rounded-2xl border border-[hsl(var(--composer-border))] bg-[hsl(var(--composer-bg))]"
     role="status"
   >
     <div class="flex items-center gap-1 pl-3 pr-2 py-1">

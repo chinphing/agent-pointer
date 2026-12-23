@@ -433,6 +433,7 @@ pub(super) async fn invoke_prepared_parallel(
                 lead_profile
                     .or(sub_profile)
                     .unwrap_or(AgentProfile::General),
+                &[],
                 execution_scope,
                 lead_run_id.or(sub_run_id),
                 tool_span_id.as_deref(),

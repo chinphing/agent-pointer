@@ -40,3 +40,22 @@ describe('PluginsPanel 列表条件', () => {
     )
   })
 })
+
+describe('PluginsPanel 导入菜单稳定性', () => {
+  it('触发按钮阻止冒泡，点击不会被全局 click 监听立即关掉', () => {
+    expect(sfc).toContain('@click.stop="toggleImportMenu"')
+  })
+
+  it('打开瞬间的 scroll 事件不会立刻关闭菜单', () => {
+    expect(sfc).toContain('importMenuOpenedAt')
+    const start = sfc.indexOf('const onGlobalScroll')
+    expect(start).toBeGreaterThan(-1)
+    const body = sfc.slice(start, start + 200)
+    expect(body).toContain('Date.now() - importMenuOpenedAt.value < 300')
+  })
+
+  it('菜单仍保留目录与 zip 两个导入选项', () => {
+    expect(sfc).toContain('settings.plugins.importDir')
+    expect(sfc).toContain('settings.plugins.importZip')
+  })
+})

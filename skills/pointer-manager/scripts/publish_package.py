@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把本地技能 / 插件目录（或 zip）发布到 Pointer 官网控制面。
+"""把本地技能 / 插件 / 连接器目录（或 zip）发布到 Pointer 官网控制面。
 
 只依赖 Python 3 标准库。流程：本地校验 → 打包（目录会加 `<slug>/` 顶层目录）
 → multipart/form-data 上传到 `POST {base_url}/api/admin/market/publish`。
@@ -32,7 +32,11 @@ MAX_ZIP_BYTES = 20 * 1024 * 1024
 MAX_ENTRIES = 2_000
 MAX_SKILL_ENTRY_BYTES = 5 * 1024 * 1024
 MAX_PLUGIN_ENTRY_BYTES = 20 * 1024 * 1024
-MANIFESTS = {"skill": "SKILL.md", "plugin": "pointer-plugin.toml"}
+MANIFESTS = {
+    "skill": ("SKILL.md",),
+    "plugin": ("pointer-plugin.toml",),
+    "connector": ("mcp.json", "cli.json"),
+}
 PUBLISH_PATH = "/api/admin/market/publish"
 #: 本地运行产生的缓存目录，不打进包里。
 SKIP_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".git"}
@@ -42,14 +46,20 @@ class PublishError(ValueError):
     """本地校验或上传失败；消息可直接给用户看。"""
 
 
-def manifest_name(kind: str) -> str:
+def manifest_names(kind: str) -> tuple[str, ...]:
     if kind not in MANIFESTS:
-        raise PublishError(f"kind 只能是 skill 或 plugin，收到 {kind!r}")
+        raise PublishError(f"kind 只能是 skill、plugin 或 connector，收到 {kind!r}")
     return MANIFESTS[kind]
 
 
+def manifest_label(kind: str) -> str:
+    return " 或 ".join(manifest_names(kind))
+
+
 def max_entry_bytes(kind: str) -> int:
-    return MAX_PLUGIN_ENTRY_BYTES if kind == "plugin" else MAX_SKILL_ENTRY_BYTES
+    if kind in ("plugin", "connector"):
+        return MAX_PLUGIN_ENTRY_BYTES
+    return MAX_SKILL_ENTRY_BYTES
 
 
 def validate_slug(raw: str) -> str:
@@ -74,7 +84,7 @@ def validate_version(raw: str) -> str:
 
 def _check_zip_bytes(kind: str, data: bytes) -> int:
     """按服务端口径校验 zip 字节，返回文件条目数。"""
-    manifest = manifest_name(kind)
+    manifests = manifest_names(kind)
     max_entry = max_entry_bytes(kind)
 
     if not data:
@@ -97,29 +107,37 @@ def _check_zip_bytes(kind: str, data: bytes) -> int:
         has_manifest = False
         for info in files:
             name = info.filename.replace("\\", "/")
+            while name.startswith("./"):
+                name = name[2:]
             if name.startswith("/") or any(part == ".." for part in name.split("/")):
                 raise PublishError(f"zip 内含非法路径：{info.filename}")
             if info.file_size > max_entry:
                 raise PublishError(
                     f"条目 {info.filename} 超过 {max_entry // 1024 // 1024} MiB 上限"
                 )
-            if name.rsplit("/", 1)[-1] == manifest:
+            if kind == "connector":
+                # 服务端要求连接器清单直接位于 zip 根目录。
+                if name in manifests:
+                    has_manifest = True
+            elif name.rsplit("/", 1)[-1] in manifests:
                 has_manifest = True
 
     if not has_manifest:
-        raise PublishError(f"包内必须包含 {manifest}")
+        raise PublishError(f"包内必须包含 {manifest_label(kind)}")
     return len(files)
 
 
 def pack_directory(kind: str, directory: Path, slug: str) -> tuple[bytes, int]:
-    """把目录打成 zip，顶层加 `<slug>/` 目录。"""
-    manifest = manifest_name(kind)
+    """把目录打成 zip；技能/插件顶层加 `<slug>/`，连接器保持根目录结构。"""
+    manifests = manifest_names(kind)
     max_entry = max_entry_bytes(kind)
 
     if not directory.is_dir():
         raise PublishError(f"目录不存在：{directory}")
-    if not (directory / manifest).is_file():
-        raise PublishError(f"{kind} 目录根必须包含 {manifest}：{directory}")
+    if not any((directory / name).is_file() for name in manifests):
+        raise PublishError(
+            f"{kind} 目录根必须包含 {manifest_label(kind)}：{directory}"
+        )
 
     # 跳过本地运行产生的缓存垃圾，包保持干净。
     files = sorted(
@@ -142,18 +160,52 @@ def pack_directory(kind: str, directory: Path, slug: str) -> tuple[bytes, int]:
                 f"条目 {path.relative_to(directory)} 超过 {max_entry // 1024 // 1024} MiB 上限"
             )
 
+    prefix = "" if kind == "connector" else f"{slug}/"
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in files:
             rel = path.relative_to(directory).as_posix()
-            archive.write(path, arcname=f"{slug}/{rel}")
+            archive.write(path, arcname=f"{prefix}{rel}")
     return buffer.getvalue(), len(files)
+
+
+def _flatten_connector_zip(data: bytes) -> bytes:
+    """连接器 zip 只有单个顶层目录时去掉该层，保证 mcp.json/cli.json 在根目录。"""
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        return data
+    with archive:
+        files = [info for info in archive.infolist() if not info.is_dir()]
+        names = [info.filename.replace("\\", "/") for info in files]
+        if any(name in MANIFESTS["connector"] for name in names):
+            return data
+        tops = {name.split("/", 1)[0] for name in names if "/" in name}
+        if len(tops) != 1:
+            return data
+        top = next(iter(tops))
+        if any(not name.startswith(top + "/") for name in names):
+            return data
+        if not any(
+            name == f"{top}/{manifest}"
+            for name in names
+            for manifest in MANIFESTS["connector"]
+        ):
+            return data
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as out:
+            for info, name in zip(files, names):
+                stripped = name[len(top) + 1 :]
+                out.writestr(stripped, archive.read(info))
+        return buffer.getvalue()
 
 
 def read_zip_package(kind: str, zip_path: Path) -> tuple[bytes, int]:
     if not zip_path.is_file():
         raise PublishError(f"文件不存在：{zip_path}")
     data = zip_path.read_bytes()
+    if kind == "connector":
+        data = _flatten_connector_zip(data)
     entries = _check_zip_bytes(kind, data)
     return data, entries
 
@@ -292,10 +344,10 @@ def summarize(data: dict) -> dict:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="发布技能 / 插件到 Pointer 官网控制面（POST /api/admin/market/publish）"
+        description="发布技能 / 插件 / 连接器到 Pointer 官网控制面（POST /api/admin/market/publish）"
     )
-    parser.add_argument("--kind", required=True, choices=["skill", "plugin"])
-    parser.add_argument("--path", required=True, help="技能 / 插件目录，或已打好的 zip")
+    parser.add_argument("--kind", required=True, choices=["skill", "plugin", "connector"])
+    parser.add_argument("--path", required=True, help="技能 / 插件 / 连接器目录，或已打好的 zip")
     parser.add_argument("--slug", required=True, help="资源标识（同 slug 再次发布即更新）")
     parser.add_argument(
         "--version",

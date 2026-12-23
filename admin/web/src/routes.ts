@@ -68,6 +68,7 @@ const RESOURCE_READ_PERMS = [
   'model:read',
   'skill:read',
   'plugin:read',
+  'connector:read',
   'mcp:read',
 ]
 

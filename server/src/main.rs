@@ -1036,6 +1036,53 @@ async fn run() -> anyhow::Result<()> {
         .route("/api/plugins/:plugin_id/uninstall", post(uninstall_plugin))
         .route("/api/plugins/external-probe", get(probe_external_plugins))
         .route("/api/plugins/import-external", post(import_external_plugin))
+        .route("/api/connectors", get(list_connectors))
+        .route("/api/connectors/rescan", post(rescan_connectors))
+        .route("/api/connectors/market", get(list_connector_market))
+        .route(
+            "/api/connectors/market/:slug/install",
+            post(install_connector_market),
+        )
+        .route(
+            "/api/connectors/import-local",
+            post(import_local_connector),
+        )
+        .route(
+            "/api/connectors/:connector_id/enable",
+            post(enable_connector),
+        )
+        .route(
+            "/api/connectors/:connector_id/disable",
+            post(disable_connector),
+        )
+        .route(
+            "/api/connectors/:connector_id/authorize",
+            post(authorize_connector),
+        )
+        .route(
+            "/api/connectors/:connector_id/cli/status",
+            post(connector_cli_status),
+        )
+        .route(
+            "/api/connectors/:connector_id/cli/install",
+            post(connector_cli_install),
+        )
+        .route(
+            "/api/connectors/:connector_id/cli/auth",
+            post(connector_cli_auth),
+        )
+        .route(
+            "/api/connectors/:connector_id/cli/auth/cancel",
+            post(connector_cli_auth_cancel),
+        )
+        .route(
+            "/api/connectors/:connector_id/cli/install/cancel",
+            post(connector_cli_install_cancel),
+        )
+        .route(
+            "/api/connectors/:connector_id/cli/logout",
+            post(connector_cli_logout),
+        )
         .route("/api/mcp", get(list_global_mcp).put(save_global_mcp))
         .route("/api/mcp/reload", post(reload_global_mcp))
         .route("/api/mcp/restart", post(restart_global_mcp))
@@ -1615,6 +1662,204 @@ async fn list_plugins(State(state): State<ServerState>) -> Result<Json<Vec<Plugi
     .await
     .map_err(|e| ApiError(anyhow::anyhow!("plugins task failed: {e}")))?;
     Ok(Json(views))
+}
+
+// ---- Connector management API ----
+
+async fn list_connectors(
+    State(state): State<ServerState>,
+) -> Result<Json<Vec<pointer_core::connectors::registry::ConnectorView>>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let views = spawn_blocking_web(&state, move || core.connector_views(&uid))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("connectors task failed: {e}")))?
+        .map_err(ApiError::from)?;
+    Ok(Json(views))
+}
+
+/// 连接器：重新扫描包目录，返回扫描到的连接器数量（`POST /api/connectors/rescan`）。
+async fn rescan_connectors(State(state): State<ServerState>) -> Result<Json<usize>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let count = spawn_blocking_web(&state, move || core.connector_rescan(&uid))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("connector rescan task failed: {e}")))?
+        .map_err(ApiError::from)?;
+    Ok(Json(count))
+}
+
+/// 连接器市场：拉取远端目录并叠加当前用户的安装/启用状态。
+async fn list_connector_market(
+    State(state): State<ServerState>,
+) -> Result<Json<pointer_core::connectors::market::ConnectorMarketCatalog>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let catalog = state
+        .core
+        .connector_market_catalog(&uid)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(catalog))
+}
+
+/// 连接器市场：按 slug 下载并安装远端包。
+async fn install_connector_market(
+    State(state): State<ServerState>,
+    Path(slug): Path<String>,
+) -> Result<Json<pointer_core::connectors::registry::ConnectorView>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let view = state
+        .core
+        .connector_market_install(&uid, &slug)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(view))
+}
+
+#[derive(serde::Deserialize)]
+struct ImportLocalConnectorBody {
+    path: String,
+}
+
+/// 连接器：导入本地目录包（JSON `{ "path": "..." }`）。
+async fn import_local_connector(
+    State(state): State<ServerState>,
+    Json(body): Json<ImportLocalConnectorBody>,
+) -> Result<Json<pointer_core::connectors::registry::ConnectorView>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let view = spawn_blocking_web(&state, move || core.connector_import_local(&uid, &body.path))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("connector import task failed: {e}")))?
+        .map_err(ApiError::from)?;
+    Ok(Json(view))
+}
+
+async fn enable_connector(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Json<pointer_core::connectors::registry::ConnectorView>, ApiError> {
+    connector_set_enabled_handler(state, connector_id, true).await
+}
+
+async fn disable_connector(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Json<pointer_core::connectors::registry::ConnectorView>, ApiError> {
+    connector_set_enabled_handler(state, connector_id, false).await
+}
+
+async fn connector_set_enabled_handler(
+    state: ServerState,
+    connector_id: String,
+    enabled: bool,
+) -> Result<Json<pointer_core::connectors::registry::ConnectorView>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let cid = connector_id.clone();
+    let view = spawn_blocking_web(&state, move || -> anyhow::Result<_> {
+        core.connector_set_enabled(&uid, &cid, enabled)?;
+        core.connector_view(&uid, &cid)
+    })
+    .await
+    .map_err(|e| ApiError(anyhow::anyhow!("connector task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    Ok(Json(view))
+}
+
+/// 发起连接器 OAuth 授权：立即返回授权 URL + state，后台等待 loopback 回调并同步。
+async fn authorize_connector(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Json<pointer_core::connectors::oauth::ConnectorAuthorizeStart>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let start = state
+        .core
+        .connector_authorize_spawn(&uid, &connector_id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(start))
+}
+
+/// 连接器 CLI：同步查询连接状态与版本（5s 超时）。
+async fn connector_cli_status(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Json<pointer_core::connectors::cli::CliStatusView>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let view = spawn_blocking_web(&state, move || core.connector_cli_status(&uid, &connector_id))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("connector cli status task failed: {e}")))?
+        .map_err(ApiError::from)?;
+    Ok(Json(view))
+}
+
+/// 连接器 CLI：后台安装（立即返回 started，避免 30s 路由超时）。
+async fn connector_cli_install(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Json<pointer_core::connectors::cli::CliActionStarted>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let started = state.core.connector_cli_install_spawn(&uid, &connector_id)?;
+    Ok(Json(started))
+}
+
+/// 连接器 CLI：后台登录（立即返回 started），成功后同步连接器会话。
+async fn connector_cli_auth(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Json<pointer_core::connectors::cli::CliActionStarted>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let started = state.core.connector_cli_auth_spawn(&uid, &connector_id)?;
+    Ok(Json(started))
+}
+
+/// 连接器 CLI：取消运行中的登录（幂等，没有运行中的任务返回 started=false）。
+async fn connector_cli_auth_cancel(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Json<pointer_core::connectors::cli::CliActionStarted>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let started = state.core.connector_cli_auth_cancel(&uid, &connector_id)?;
+    Ok(Json(started))
+}
+
+/// 连接器 CLI：取消运行中的安装（幂等）。
+async fn connector_cli_install_cancel(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Json<pointer_core::connectors::cli::CliActionStarted>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let started = state.core.connector_cli_install_cancel(&uid, &connector_id)?;
+    Ok(Json(started))
+}
+
+/// 连接器 CLI：同步登出并返回执行结果。
+async fn connector_cli_logout(
+    State(state): State<ServerState>,
+    Path(connector_id): Path<String>,
+) -> Result<Json<pointer_core::connectors::cli::CliCommandResult>, ApiError> {
+    require_platform_access(&state)?;
+    let uid = platform_session_user_id(&state);
+    let core = state.core.clone();
+    let out = spawn_blocking_web(&state, move || core.connector_cli_logout(&uid, &connector_id))
+        .await
+        .map_err(|e| ApiError(anyhow::anyhow!("connector cli logout task failed: {e}")))?
+        .map_err(ApiError::from)?;
+    Ok(Json(out))
 }
 
 // ---- Global MCP management API (P2b) ----

@@ -26,6 +26,10 @@ pub const ALLOWED_SCOPES: &[&str] = &[
     "plugin:write",
     "plugin:publish",
     "plugin:delete",
+    "connector:read",
+    "connector:write",
+    "connector:publish",
+    "connector:delete",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

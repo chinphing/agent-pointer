@@ -15,6 +15,10 @@ pub(crate) fn resolve_agent_tools(
     // 全局 MCP 工具默认对所有 agent 可见（用户主动添加的外部服务，注册即生效；
     // 可通过 denyTools 排除）。
     names.extend(tools.global_mcp_tool_names());
+    // 连接器 MCP 工具按当前会话用户过滤（多用户隔离：只暴露该用户启用的连接器工具）。
+    if let Some(uid) = crate::session_user_env::current_identity() {
+        names.extend(tools.connector_tool_names_for(&uid));
+    }
     names.sort();
     names.dedup();
     let available: HashSet<_> = tools.list_defs().into_iter().map(|t| t.name).collect();

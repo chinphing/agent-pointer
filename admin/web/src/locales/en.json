@@ -309,6 +309,7 @@
     "model": "Models",
     "skill": "Skills",
     "plugin": "Plugins",
+    "connector": "Connectors",
     "mcp": "MCP",
     "usage": "Usage & quota",
     "audit": "Audit log",
@@ -355,6 +356,7 @@
     "model": "Model",
     "skill": "Skill",
     "plugin": "Plugin",
+    "connector": "Connector",
     "mcp": "MCP",
     "tier_profile": "Tier profile"
   },
@@ -572,6 +574,8 @@
     "activation": "Activation",
     "activationOptional": "optional — employees decide (default)",
     "activationDefaultOn": "default_on — enabled by default, employees can turn it off",
+
+    "activationHintConnector": "Connectors set to default_on are enabled automatically after download; OAuth / CLI sign-in is still completed by the user.",
     "library": "Library",
     "libraryOrg": "org — shared enterprise (read-only)",
     "libraryUser": "user — employee library (writable)",
@@ -620,6 +624,7 @@
     "optional": "Optional",
     "uploadHint": "After uploading the zip, click Publish so clients receive it. The package must contain SKILL.md.",
     "uploadHintPlugin": "After uploading the zip, click Publish so clients receive it. The package must contain pointer-plugin.toml; up to 20 MB total and 20 MB per file.",
+    "uploadHintConnector": "After uploading the zip, click Publish so clients receive it. The package root must contain mcp.json or cli.json; up to 20 MB total and 20 MB per file.",
     "modelsWithProvider": "Models live with their provider — edit the provider under Providers to add or remove them",
     "unpricedWarning": "These models have no rate configured and will not be distributed to clients: {models}. Set their rates under Billing → Model pricing.",
     "goPricing": "Set rates",

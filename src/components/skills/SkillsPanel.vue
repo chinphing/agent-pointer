@@ -1,23 +1,33 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Download, Loader2, Search, Wrench, Upload } from 'lucide-vue-next'
+import { Loader2, Plus, Wrench } from 'lucide-vue-next'
+import PanelHeader from '../settings/PanelHeader.vue'
+import PanelGlyph from '../settings/PanelGlyph.vue'
+import PanelSearch from '../settings/PanelSearch.vue'
+import PanelTabs from '../settings/PanelTabs.vue'
 import { useSkillsStore } from '../../stores/skills'
 import { listPlugins } from '../../lib/api'
+import { iconForAgentAvatar } from '../../lib/agentIcons'
 import type { AvailableOrgSkill, SkillDef } from '../../types/chat'
 
 const { t } = useI18n()
 
 const AGENT_TAB_IDS = ['general', 'coder', 'computer'] as const
 
+const AGENT_LABEL_KEYS: Record<(typeof AGENT_TAB_IDS)[number], string> = {
+  general: 'skills.agentGeneral',
+  coder: 'skills.agentCoder',
+  computer: 'skills.agentComputer'
+}
+
 const skills = useSkillsStore()
 const q = ref('')
 const importing = ref(false)
 const loading = ref(false)
 const importMessage = ref('')
-const fileInput = ref<HTMLInputElement | null>(null)
 const selectedAgentId = ref<string>('general')
-/** Source filter: all / user / system / external / plugin */
+/** Source filter: all / user / system / org / external / plugin */
 const sourceFilter = ref<string>('all')
 /** plugin id → display name for source badges. */
 const pluginNames = ref<Record<string, string>>({})
@@ -27,7 +37,8 @@ const currentAgentId = computed(() => selectedAgentId.value)
 const agentTabs = computed(() =>
   AGENT_TAB_IDS.map(id => ({
     id,
-    label: t(`agents.${id === 'general' ? 'general' : id}`)
+    label: t(AGENT_LABEL_KEYS[id]),
+    icon: iconForAgentAvatar(id)
   }))
 )
 
@@ -103,15 +114,10 @@ function skillSource(skill: SkillDef): { label: string; kind: string; title: str
 function sourceClass(kind: string): string {
   switch (kind) {
     case 'plugin':
-      return 'bg-accent/15 text-accent'
-    case 'system':
-      return 'bg-[hsl(var(--code-bg))] text-muted'
-    case 'external':
-      return 'bg-[hsl(var(--code-bg))] text-foreground/80'
     case 'org':
-      return 'bg-accent/15 text-accent'
+      return 'bg-[#EEF5FF] text-[#1677FF]'
     default:
-      return 'bg-[hsl(var(--code-bg))] text-accent'
+      return 'bg-[#F2F2F5] text-[#6E6E76]'
   }
 }
 
@@ -142,12 +148,14 @@ function skillEnabled(skillId: string): boolean {
   return skills.enabledIdsForAgent(currentAgentId.value).includes(skillId)
 }
 
-const enabledCount = computed(() => filtered.value.filter(skill => skillEnabled(skill.id)).length)
-
 function sourceCount(id: string): number {
   if (id === 'all') return skills.skills.length
   return skills.skills.filter(s => skillSource(s).kind === id).length
 }
+
+const sourceTabs = computed(() =>
+  sourceFilters.value.map(f => ({ id: f.id, label: f.label, count: sourceCount(f.id) }))
+)
 
 function isPluginSkill(skill: SkillDef): boolean {
   return !!skill.pluginId
@@ -227,20 +235,24 @@ async function onImportFile(event: Event) {
 
 <template>
   <div class="space-y-5">
-    <div class="flex items-start justify-end gap-4">
-      <input ref="fileInput" type="file" accept=".zip,application/zip" class="hidden" @change="onImportFile" />
-      <button
-        type="button"
-        class="h-9 shrink-0 rounded-lg border border-border bg-card px-3 text-sm text-foreground hover:bg-hover cursor-pointer transition-colors disabled:opacity-50"
-        :disabled="importing"
-        @click="fileInput?.click()"
+    <PanelHeader :title="t('skills.title')" :subtitle="t('skills.subtitle')">
+      <PanelSearch v-model="q" :placeholder="t('skills.searchPlaceholder')" />
+      <label
+        class="relative inline-flex h-9 shrink-0 items-center gap-1.5 overflow-hidden rounded-[10px] bg-[#1677FF] px-3.5 text-[13px] font-medium text-white hover:opacity-90 cursor-pointer transition-opacity"
+        :class="importing ? 'opacity-50 pointer-events-none' : ''"
       >
-        <span class="inline-flex items-center gap-1.5">
-          <Upload class="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-          {{ importing ? t('skills.importing') : t('skills.importZip') }}
-        </span>
-      </button>
-    </div>
+        <input
+          type="file"
+          accept=".zip,application/zip"
+          class="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+          :disabled="importing"
+          :aria-label="t('skills.importZip')"
+          @change="onImportFile"
+        />
+        <Plus class="h-4 w-4" aria-hidden="true" />
+        {{ importing ? t('skills.importing') : t('skills.importZip') }}
+      </label>
+    </PanelHeader>
 
     <div
       v-if="importMessage"
@@ -249,150 +261,132 @@ async function onImportFile(event: Event) {
       {{ importMessage }}
     </div>
 
-    <div class="rounded-2xl border border-border panel p-5">
-      <div class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-        <div class="w-full sm:max-w-md">
-          <p class="mb-2 text-xs font-medium uppercase tracking-wide text-muted">{{ t('skills.scope') }}</p>
-          <div class="flex items-center gap-1 rounded-xl bg-[hsl(var(--code-bg))] p-0.5">
-            <button
-              v-for="tab in agentTabs"
-              :key="tab.id"
-              type="button"
-              class="h-9 flex-1 rounded-lg text-sm font-medium transition-colors"
-              :class="selectedAgentId === tab.id
-                ? 'bg-card text-foreground shadow-sm'
-                : 'text-muted hover:text-foreground'"
-              @click="selectedAgentId = tab.id"
-            >
-              {{ tab.label }}
-            </button>
-          </div>
-        </div>
-        <p class="text-sm text-muted tabular-nums">{{ t('skills.enabledCount', { enabled: enabledCount, total: filtered.length }) }}</p>
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="min-w-0 flex-1">
+        <PanelTabs v-model="sourceFilter" :tabs="sourceTabs" />
       </div>
-
-      <div class="mt-3 flex flex-wrap items-center gap-2">
+      <div class="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[hsl(var(--code-bg))] p-1">
         <button
-          v-for="f in sourceFilters"
-          :key="f.id"
+          v-for="tab in agentTabs"
+          :key="tab.id"
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] transition-colors cursor-pointer"
-          :class="sourceFilter === f.id
-            ? 'bg-accent/15 text-accent'
-            : 'text-muted hover:bg-hover hover:text-foreground'"
-          @click="sourceFilter = f.id"
+          class="inline-flex h-8 items-center gap-1.5 rounded-lg px-4 text-[13px] font-medium transition-colors cursor-pointer"
+          :class="selectedAgentId === tab.id
+            ? 'bg-card text-foreground shadow-sm'
+            : 'text-muted hover:text-foreground'"
+          :aria-pressed="selectedAgentId === tab.id"
+          @click="selectedAgentId = tab.id"
         >
-          {{ f.label }}
-          <span class="tabular-nums">{{ sourceCount(f.id) }}</span>
+          <component :is="tab.icon" class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>{{ tab.label }}</span>
         </button>
-      </div>
-
-      <div class="mt-4 flex h-10 items-center gap-2 rounded-xl border border-border bg-card px-3">
-        <Search class="h-4 w-4 shrink-0 text-muted" aria-hidden="true" />
-        <input
-          v-model="q"
-          type="text"
-          :placeholder="t('skills.searchPlaceholder')"
-          class="flex-1 border-0 bg-transparent text-sm text-foreground outline-none placeholder:text-muted"
-        />
       </div>
     </div>
 
-    <!-- 企业目录里还没下载的技能：勾选即下载并启用（已下载的在下方列表里）。 -->
-    <div v-if="filteredAvailable.length" class="rounded-2xl border border-border panel p-5">
+    <!-- 企业目录里还没下载的技能：下载即启用（已下载的在下方列表里）。 -->
+    <div v-if="filteredAvailable.length" class="space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <p class="inline-flex items-center gap-1.5 text-sm font-semibold text-foreground">
-          <Download class="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-          {{ t('skills.availableTitle') }}
-          <span class="rounded-full bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent tabular-nums">
+        <div class="flex items-center gap-2">
+          <h3 class="text-[13px] font-medium text-muted">{{ t('skills.availableTitle') }}</h3>
+          <span class="rounded-md bg-accent/10 px-1.5 py-0.5 text-[11px] font-medium text-accent tabular-nums">
             {{ filteredAvailable.length }}
           </span>
-        </p>
-        <p class="text-xs text-muted">{{ t('skills.availableHint') }}</p>
+        </div>
+        <p class="text-[12px] text-muted">{{ t('skills.availableHint') }}</p>
       </div>
-      <div class="mt-3 grid grid-cols-1 gap-3 xl:grid-cols-2">
-        <button
+      <div class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+        <div
           v-for="item in filteredAvailable"
           :key="item.id"
-          type="button"
-          class="rounded-xl border p-4 text-left transition-all"
-          :class="[
-            availableBusy(item) ? 'cursor-wait' : 'cursor-pointer',
-            availableEnabled(item)
-              ? 'border-accent/30 bg-accent/5'
-              : 'border-dashed border-border bg-card hover:bg-hover'
-          ]"
-          :aria-busy="availableBusy(item)"
-          @click="toggleAvailable(item)"
+          class="flex items-start justify-between gap-3 rounded-2xl border border-border bg-card p-4"
         >
-          <div class="flex items-center gap-2 min-w-0">
-            <span class="truncate text-[15px] font-semibold text-foreground">{{ item.name }}</span>
-            <span class="shrink-0 rounded px-1.5 py-0.5 text-[10px] bg-accent/15 text-accent">
-              {{ t('skills.sourceOrg') }}
-            </span>
-            <span v-if="formatSize(item.sizeBytes)" class="shrink-0 text-[10px] text-muted tabular-nums">
-              {{ formatSize(item.sizeBytes) }}
-            </span>
-            <span
-              class="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px]"
-              :class="availableEnabled(item) ? 'bg-accent/15 text-accent' : 'bg-[hsl(var(--code-bg))] text-muted'"
-            >
-              <Loader2 v-if="availableBusy(item)" class="h-3 w-3 animate-spin" aria-hidden="true" />
-              {{
-                availableBusy(item)
-                  ? t('skills.downloading')
-                  : availableEnabled(item)
-                    ? t('skills.enabled')
-                    : t('skills.notDownloaded')
-              }}
-            </span>
+          <div class="flex min-w-0 items-start gap-3">
+            <PanelGlyph :name="item.name" :seed="item.id" size="md" />
+            <div class="min-w-0">
+              <p class="truncate text-[15px] font-semibold text-foreground">{{ item.name }}</p>
+              <p class="mt-1 line-clamp-2 text-[12.5px] leading-5 text-muted">
+                {{ item.description || item.slug }}
+              </p>
+              <p v-if="formatSize(item.sizeBytes)" class="mt-1.5 text-[11px] text-muted tabular-nums">
+                {{ formatSize(item.sizeBytes) }}
+              </p>
+            </div>
           </div>
-          <p class="mt-1.5 line-clamp-3 text-[12px] leading-5 text-muted">
-            {{ item.description || item.slug }}
-          </p>
-        </button>
+          <button
+            type="button"
+            class="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer disabled:cursor-wait disabled:opacity-60"
+            :class="availableEnabled(item)
+              ? 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647]'
+              : 'border-border bg-card text-foreground hover:bg-hover'"
+            :disabled="availableBusy(item)"
+            :aria-busy="availableBusy(item)"
+            @click="toggleAvailable(item)"
+          >
+            <Loader2 v-if="availableBusy(item)" class="h-3 w-3 animate-spin" aria-hidden="true" />
+            {{
+              availableBusy(item)
+                ? t('skills.downloading')
+                : availableEnabled(item)
+                  ? t('skills.enabled')
+                  : t('skills.download')
+            }}
+          </button>
+        </div>
       </div>
     </div>
 
     <div v-if="loading" class="py-12 text-center text-sm text-muted">{{ t('skills.refreshing') }}</div>
-    <div v-else class="grid grid-cols-1 gap-3 xl:grid-cols-2">
-      <button
+    <div v-else class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+      <div
         v-for="skill in filtered"
         :key="skill.id"
-        type="button"
+        :data-skill-card="skill.id"
+        role="button"
+        tabindex="0"
         :aria-disabled="isPluginSkill(skill)"
         :title="isPluginSkill(skill) ? t('skills.pluginManaged') : undefined"
-        class="rounded-xl border p-4 text-left transition-all"
-        :class="[
-          isPluginSkill(skill) ? 'cursor-default' : 'cursor-pointer',
-          skillEnabled(skill.id)
-            ? 'border-accent/30 bg-accent/5'
-            : 'border-border bg-card hover:bg-hover'
-        ]"
+        class="flex flex-col rounded-2xl border border-border bg-card p-[18px] text-left transition-colors"
+        :class="isPluginSkill(skill) ? 'cursor-default' : 'cursor-pointer hover:bg-hover/40'"
         @click="toggleSkill(skill)"
+        @keydown.enter.prevent="toggleSkill(skill)"
       >
-        <div class="flex items-center gap-2 min-w-0">
-          <span class="truncate text-[15px] font-semibold text-foreground">{{ skill.name }}</span>
-          <span
-            class="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
-            :class="sourceClass(skillSource(skill).kind)"
-            :title="skillSource(skill).title"
+        <div class="flex items-start justify-between gap-3">
+          <div class="flex min-w-0 items-start gap-3">
+            <PanelGlyph :name="skill.name" :seed="skill.id" />
+            <div class="min-w-0">
+              <p class="truncate text-[16px] font-semibold text-foreground">{{ skill.name }}</p>
+              <span
+                class="mt-1 inline-flex rounded-md px-1.5 py-0.5 text-[10.5px] font-medium"
+                :class="sourceClass(skillSource(skill).kind)"
+                :title="skillSource(skill).title"
+              >
+                {{ skillSource(skill).label }}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            class="relative mt-0.5 inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+            :class="skillEnabled(skill.id) ? 'bg-[#1677FF]' : 'bg-[#E5E5EA]'"
+            :aria-checked="skillEnabled(skill.id)"
+            :aria-label="skill.name"
+            :disabled="isPluginSkill(skill)"
+            :title="isPluginSkill(skill) ? t('skills.pluginManaged') : undefined"
+            @click.stop="toggleSkill(skill)"
           >
-            {{ skillSource(skill).label }}
-          </span>
-          <span
-            class="ml-auto shrink-0 rounded-full px-2 py-0.5 text-[10px]"
-            :class="skillEnabled(skill.id) ? 'bg-accent/15 text-accent' : 'bg-[hsl(var(--code-bg))] text-muted'"
-          >
-            {{ skillEnabled(skill.id) ? t('skills.enabled') : t('skills.disabled') }}
-          </span>
+            <span
+              class="inline-block h-[18px] w-[18px] rounded-full bg-white shadow-sm transition-transform"
+              :class="skillEnabled(skill.id) ? 'translate-x-[18px]' : 'translate-x-[2px]'"
+            />
+          </button>
         </div>
-        <p class="mt-1.5 line-clamp-3 text-[12px] leading-5 text-muted">{{ skill.description }}</p>
+        <p class="mt-3 line-clamp-2 min-h-[40px] text-[12.5px] leading-5 text-muted">{{ skill.description }}</p>
         <div v-if="skill.tags.length" class="mt-2 flex flex-wrap gap-1.5">
           <span
             v-for="tag in skill.tags"
             :key="tag"
-            class="rounded bg-[hsl(var(--code-bg))] px-1.5 py-0.5 text-[10px] text-foreground/80"
+            class="rounded-md bg-[#F4F4F7] px-2 py-0.5 text-[10.5px] font-medium text-[#5E5E66]"
           >
             {{ tag }}
           </span>
@@ -401,8 +395,8 @@ async function onImportFile(event: Event) {
           <Wrench class="h-3 w-3 shrink-0 text-accent" aria-hidden="true" />
           <span class="truncate">{{ skill.toolNames.join(' · ') }}</span>
         </div>
-      </button>
-      <div v-if="!filtered.length" class="py-12 text-center text-sm text-muted xl:col-span-2">
+      </div>
+      <div v-if="!filtered.length" class="py-12 text-center text-sm text-muted lg:col-span-3">
         {{ t('skills.noMatch') }}
       </div>
     </div>

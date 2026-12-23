@@ -815,6 +815,16 @@ fn ensure_layout_at_roots(
             }
         }
     };
+    // Connectors dual buckets: `connectors/user` real dir; `connectors/org` shared link
+    // (or real mount point in container tier), same rules as skills buckets above.
+    match crate::connectors::registry::ensure_connector_buckets(
+        &home,
+        buckets.is_mount_point(),
+        keep_existing_buckets,
+    ) {
+        Ok(changed) => layout_changed |= changed,
+        Err(err) => log::warn!("user layout: connector buckets failed ({err:#})"),
+    }
     let plugins_copied = copy_missing_children(
         &install_sources(
             &["POINTER_SERVER_PLUGINS_DIR"],

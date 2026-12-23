@@ -14,6 +14,7 @@ pub const KIND_PROVIDER: &str = "provider";
 pub const KIND_MODEL: &str = "model";
 pub const KIND_SKILL: &str = "skill";
 pub const KIND_PLUGIN: &str = "plugin";
+pub const KIND_CONNECTOR: &str = "connector";
 pub const KIND_MCP: &str = "mcp";
 pub const KIND_TIER_PROFILE: &str = "tier_profile";
 
@@ -22,6 +23,7 @@ pub const KNOWN_KINDS: &[&str] = &[
     KIND_MODEL,
     KIND_SKILL,
     KIND_PLUGIN,
+    KIND_CONNECTOR,
     KIND_MCP,
     KIND_TIER_PROFILE,
 ];

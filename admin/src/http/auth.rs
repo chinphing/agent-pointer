@@ -26,7 +26,8 @@ pub struct AdminAuth {
     pub user: User,
     pub permissions: HashSet<String>,
     pub roles: Vec<String>,
-    /// 通过 API 令牌鉴权时为令牌 id；Cookie 会话为 `None`。
+    /// 非 Cookie 会话鉴权时的凭据标识：`ptr_admin_…` 令牌为令牌 id，
+    /// 平台 OAuth access token 为 `"platform-access"`；Cookie 会话为 `None`。
     ///
     /// 令牌不能用来管理令牌（创建 / 列表 / 吊销），handler 见到 `Some` 直接 403。
     pub via_token: Option<String>,
@@ -156,7 +157,9 @@ async fn resolve_token_auth_db(
 ) -> anyhow::Result<Option<AdminAuth>> {
     let tenant_id = state.config.tenant_id.as_str();
     let Some(token) = tokens::lookup(&state.store, tenant_id, plaintext).await? else {
-        return Ok(None);
+        // 不是手动 API 令牌：再按平台 OAuth access token（`kind = access`）查一次。
+        // 复用同一套平台登录态，不要求用户再创建 `ptr_admin_…` 令牌。
+        return resolve_platform_access_token_db(state, plaintext).await;
     };
     let Some(user) = users::get(&state.store, &token.user_id).await? else {
         return Ok(None);
@@ -182,6 +185,41 @@ async fn resolve_token_auth_db(
         via_token: Some(token.id),
     }))
 }
+
+/// 按平台 OAuth access token 解析管理端身份（Bearer 头兜底）。
+///
+/// 只接受 `sessions.kind = access`：网页会话（`admin` / `member`）与刷新令牌
+/// （`refresh`）一律 401。用户必须处于 active；权限来自其 admin RBAC 角色，
+/// 没有管理端角色时权限集合为空，后续 `require(…)` 自然 403。
+async fn resolve_platform_access_token_db(
+    state: &Shared,
+    plaintext: &str,
+) -> anyhow::Result<Option<AdminAuth>> {
+    let Some(session) = sessions::lookup(&state.store, plaintext).await? else {
+        return Ok(None);
+    };
+    if session.kind != sessions::KIND_ACCESS {
+        return Ok(None);
+    }
+    let Some(user) = users::get(&state.store, &session.user_id).await? else {
+        return Ok(None);
+    };
+    if !user.is_active() {
+        return Ok(None);
+    }
+    let authz = rbac::authz_for_user(&state.store, &user.id).await?;
+    Ok(Some(AdminAuth {
+        user,
+        permissions: authz.permissions,
+        roles: authz.roles,
+        // 平台 access token 是 Bearer 凭据：不能管理 `ptr_admin_…` 令牌，
+        // 与手动 API 令牌同样由 `tokens::reject_token_auth` 403 拒绝。
+        via_token: Some(PLATFORM_ACCESS_VIA_TOKEN.to_string()),
+    }))
+}
+
+/// `AdminAuth::via_token` 中代表「平台 OAuth access token」的哨兵值。
+pub const PLATFORM_ACCESS_VIA_TOKEN: &str = "platform-access";
 
 /// 回库解析身份。`None` 表示「这个 token 不该放行」。
 ///
@@ -882,6 +920,104 @@ mod tests {
 
         assert!(matches!(
             current_auth(&state, &bearer_headers(&plaintext))
+                .await
+                .unwrap_err(),
+            ApiError::Unauthorized
+        ));
+    }
+
+    /// 平台 OAuth access token（`kind = access`）可以直接作为 Bearer 调管理端：
+    /// 复用同一套平台登录态，不再要求用户创建 `ptr_admin_…` 令牌。
+    #[tokio::test]
+    async fn platform_access_token_resolves_admin_permissions() {
+        let state = state().await;
+        let user = users::create(&state.store, DEFAULT_TENANT, "pt", "平台管理员", "pw-123456")
+            .await
+            .expect("user");
+        rbac::assign_role(&state.store, DEFAULT_TENANT, &user.id, rbac::SUPER_ADMIN)
+            .await
+            .expect("role");
+        let access = sessions::create(&state.store, &user.id, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("session");
+
+        let auth = current_auth(&state, &bearer_headers(&access))
+            .await
+            .expect("platform access token should authenticate");
+        assert_eq!(auth.user.id, user.id);
+        assert!(auth.is_super_admin());
+        assert!(auth.has("user:write"));
+        assert_eq!(
+            auth.via_token.as_deref(),
+            Some(PLATFORM_ACCESS_VIA_TOKEN),
+            "平台 access token 是 Bearer 凭据，不能绕过令牌管理限制"
+        );
+    }
+
+    /// 没有管理端角色的平台用户：身份成立但权限为空，后续 `require(…)` 403。
+    #[tokio::test]
+    async fn platform_access_token_without_admin_role_has_no_permissions() {
+        let state = state().await;
+        let user = users::create(&state.store, DEFAULT_TENANT, "plain", "普通用户", "pw-123456")
+            .await
+            .expect("user");
+        let access = sessions::create(&state.store, &user.id, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("session");
+
+        let auth = current_auth(&state, &bearer_headers(&access))
+            .await
+            .expect("active user with platform access token");
+        assert_eq!(auth.user.id, user.id);
+        assert!(auth.permissions.is_empty(), "无管理端角色时权限集合为空");
+        assert!(matches!(
+            auth.require("user:read").unwrap_err(),
+            ApiError::Forbidden(_)
+        ));
+    }
+
+    /// 刷新令牌 / 网页会话不能当 Bearer 调管理端（只认 `kind = access`）。
+    #[tokio::test]
+    async fn non_access_session_as_bearer_is_unauthorized() {
+        let state = state().await;
+        let user = users::create(&state.store, DEFAULT_TENANT, "pt2", "U", "pw-123456")
+            .await
+            .expect("user");
+        for kind in [sessions::KIND_REFRESH, sessions::KIND_ADMIN, sessions::KIND_MEMBER] {
+            let token = sessions::create(&state.store, &user.id, kind, 3600)
+                .await
+                .expect("session");
+            assert!(
+                matches!(
+                    current_auth(&state, &bearer_headers(&token))
+                        .await
+                        .unwrap_err(),
+                    ApiError::Unauthorized
+                ),
+                "kind={kind} 不能作为 Bearer 通过"
+            );
+        }
+    }
+
+    /// 平台 access token 对应的账号被停用后必须 401。
+    #[tokio::test]
+    async fn disabled_user_platform_access_token_is_unauthorized() {
+        let state = state().await;
+        let user = users::create(&state.store, DEFAULT_TENANT, "pt3", "U", "pw-123456")
+            .await
+            .expect("user");
+        rbac::assign_role(&state.store, DEFAULT_TENANT, &user.id, rbac::SUPER_ADMIN)
+            .await
+            .expect("role");
+        let access = sessions::create(&state.store, &user.id, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("session");
+        users::set_status(&state.store, &user.id, users::STATUS_DISABLED)
+            .await
+            .expect("disable");
+
+        assert!(matches!(
+            current_auth(&state, &bearer_headers(&access))
                 .await
                 .unwrap_err(),
             ApiError::Unauthorized

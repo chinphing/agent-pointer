@@ -373,6 +373,10 @@ pub fn run() {
             if let Err(err) = pointer_core::skills::external::ensure_host_skill_buckets() {
                 log::warn!("ensure host skill buckets failed: {err:#}");
             }
+            // 连接器双桶：`{home}/.pointer/connectors/{user,org}`（`org` 软链到共享市场包目录）。
+            if let Err(err) = pointer_core::connectors::registry::ensure_host_connector_buckets() {
+                log::warn!("ensure host connector buckets failed: {err:#}");
+            }
             // 升级后的一次性迁移：扁平 `{pointer_home}/skills/<id>` 搬进三桶（幂等）。
             // 必须在建桶之后：`org` / `system` 软链此时才在，落点才对。
             if let Err(err) = pointer_core::skills::migrate::migrate_flat_skills_into_buckets() {
@@ -600,6 +604,20 @@ pub fn run() {
             commands::save_mcp_servers,
             commands::reload_mcp_servers,
             commands::restart_mcp_server,
+            commands::list_connectors,
+            commands::rescan_connectors,
+            commands::enable_connector,
+            commands::disable_connector,
+            commands::connector_market_catalog,
+            commands::connector_market_install,
+            commands::connector_import_local,
+            commands::authorize_connector,
+            commands::connector_cli_status,
+            commands::connector_cli_install,
+            commands::connector_cli_auth,
+            commands::connector_cli_auth_cancel,
+            commands::connector_cli_install_cancel,
+            commands::connector_cli_logout,
             commands::list_tools,
             commands::list_agents,
             commands::get_task_board_snapshot,

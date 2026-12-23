@@ -35,5 +35,10 @@ pub fn router() -> Router<Shared> {
             "/auth/partner/plugins/:slug/:version/download",
             get(partner::download_plugin),
         )
+        .route("/auth/partner/connectors", get(partner::connectors))
+        .route(
+            "/auth/partner/connectors/:slug/:version/download",
+            get(partner::download_connector),
+        )
         .route("/auth/me", get(partner::me))
 }

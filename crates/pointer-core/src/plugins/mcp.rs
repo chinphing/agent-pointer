@@ -126,19 +126,7 @@ impl McpClient {
             ));
         }
         let command_path = Self::resolve_command(env.as_ref(), plugin_dir, &decl.command)?;
-        let command_path =
-            if env.kind() == crate::env::EnvKind::Local || env.path_map().is_host_passthrough() {
-                command_path
-            } else {
-                env.path_map().to_agent(&command_path).map_err(|error| {
-                    anyhow!(
-                        "MCP 命令不在会话环境可见范围内（{}）：{error:#}",
-                        command_path.display()
-                    )
-                })?
-            };
-        let mut argv = vec![command_path.to_string_lossy().into_owned()];
-        argv.extend(decl.args.iter().cloned());
+        let command_path = Self::map_command_path(env, &command_path)?;
         // 身份由调用方显式给出（工具上下文 / 回合快照 / 进程级 None）：
         // 阻塞线程与后台任务上的 thread-local 是空的或残留的，不能读。
         let uid = match session_user_id {
@@ -177,11 +165,78 @@ impl McpClient {
             }
             Err(e) => log::warn!("mcp: plugin process env unavailable: {e:#}"),
         }
+        Self::spawn_stdio_and_handshake(plugin_id, &command_path, decl, env, process_env)
+    }
+
+    /// 把命令路径映射到会话环境可见路径（本地档位原样返回）。
+    fn map_command_path(
+        env: &Arc<dyn crate::env::Environment>,
+        command_path: &Path,
+    ) -> Result<std::path::PathBuf> {
+        if env.kind() == crate::env::EnvKind::Local || env.path_map().is_host_passthrough() {
+            Ok(command_path.to_path_buf())
+        } else {
+            env.path_map().to_agent(command_path).map_err(|error| {
+                anyhow!(
+                    "MCP 命令不在会话环境可见范围内（{}）：{error:#}",
+                    command_path.display()
+                )
+            })
+        }
+    }
+
+    /// 连接器运行时入口：启动已由连接器侧解析好的 stdio MCP 命令。
+    ///
+    /// 与 [`Self::connect_stdio_in`] 的差别：
+    /// - 命令可以是 PATH 中的裸命令名（如 `npx`），绝对路径原样使用，带路径分隔符的相对路径拒绝；
+    /// - `process_env` 由调用方按连接器占位符规则解析（fail-closed），这里不再注入插件私有环境变量。
+    pub fn connect_stdio_prepared(
+        plugin_id: &str,
+        command: &str,
+        decl: &McpServerDecl,
+        env: &Arc<dyn crate::env::Environment>,
+        process_env: Vec<(String, String)>,
+    ) -> Result<Arc<McpClient>> {
+        if decl.transport != "stdio" {
+            return Err(anyhow!(
+                "MCP server {}: transport `{}` 暂不支持（仅 stdio）",
+                decl.name,
+                decl.transport
+            ));
+        }
+        let command = command.trim();
+        if command.is_empty() {
+            anyhow::bail!("MCP server `{}` 缺少启动命令", decl.name);
+        }
+        let path = Path::new(command);
+        let command_path = if path.is_absolute() {
+            path.to_path_buf()
+        } else if command.contains('/') || command.contains('\\') {
+            anyhow::bail!(
+                "连接器 MCP 命令必须是绝对路径或 PATH 中的可执行名: `{command}`"
+            );
+        } else {
+            path.to_path_buf()
+        };
+        let command_path = Self::map_command_path(env, &command_path)?;
+        Self::spawn_stdio_and_handshake(plugin_id, &command_path, decl, env, process_env)
+    }
+
+    /// 启动 stdio 子进程并完成 initialize 握手（`connect_stdio_in` / `connect_stdio_prepared` 共用）。
+    fn spawn_stdio_and_handshake(
+        plugin_id: &str,
+        command_path: &Path,
+        decl: &McpServerDecl,
+        env: &Arc<dyn crate::env::Environment>,
+        process_env: Vec<(String, String)>,
+    ) -> Result<Arc<McpClient>> {
+        let mut argv = vec![command_path.to_string_lossy().into_owned()];
+        argv.extend(decl.args.iter().cloned());
         let opts = SpawnOptions {
             cwd: None,
             env: process_env,
         };
-        let mut child = spawn_stdio_child(&command_path, &argv, opts, env)?;
+        let mut child = spawn_stdio_child(command_path, &argv, opts, env)?;
         let stdout = child
             .reader()
             .map_err(|e| anyhow!("无法读取 MCP server stdout: {e}"))?;
@@ -689,10 +744,24 @@ impl McpClient {
 
     /// 调用 MCP 工具，返回文本内容（拼接 content[].text）。
     pub fn call_tool(&self, tool_name: &str, args: Value) -> Result<String> {
+        self.call_tool_with_timeout(
+            tool_name,
+            args,
+            Duration::from_millis(DEFAULT_MCP_CALL_TIMEOUT_MS),
+        )
+    }
+
+    /// 带调用超时的 `tools/call`（连接器 `mcp.json` 的 `timeout` 透传用）。
+    pub fn call_tool_with_timeout(
+        &self,
+        tool_name: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> Result<String> {
         let resp = self.request(
             "tools/call",
             json!({ "name": tool_name, "arguments": args }),
-            Duration::from_millis(DEFAULT_MCP_CALL_TIMEOUT_MS),
+            timeout,
         )?;
         if resp
             .get("isError")
@@ -1050,7 +1119,6 @@ fn register_mcp_tool(
     if info.name.trim().is_empty() {
         return;
     }
-    let client = client.clone();
     let tool_name = info.name.clone();
     // 格式 `plugin:{id}:mcp:{server}:{tool}`：`:mcp:` 标识 MCP 工具（重启时
     // 精确注销），server 供 McpRequest Span 埋点解析。
@@ -1058,11 +1126,6 @@ fn register_mcp_tool(
         "plugin:{plugin_id}:mcp:{}:{}",
         decl.name, tool_name
     ));
-    let description = if info.description.trim().is_empty() {
-        format!("{tool_name}（MCP {server}）", server = decl.name)
-    } else {
-        info.description.trim().to_string()
-    };
     // 全局 MCP 用 `mcp.<server>.<tool>` 前缀命名（与插件裸名区分；计划 §6.1），
     // 但必须转成 OpenAI 兼容的 wire 名（`^[a-zA-Z0-9_-]+$`，禁止点号/中文）。
     let entry_name = if plugin_id == GLOBAL_MCP_KEY {
@@ -1070,10 +1133,50 @@ fn register_mcp_tool(
     } else {
         tool_name.clone()
     };
+    register_mcp_tool_with(
+        tools,
+        plugin_id,
+        plugin_dir,
+        decl,
+        client,
+        info,
+        entry_name,
+        doc_source,
+        None,
+    );
+}
+
+/// 自定义工具名 / doc_source / 调用超时的 MCP 工具注册（连接器运行时复用）。
+///
+/// `entry_name` 由调用方保证是 OpenAI 合法 wire 名；handler 仍用 `info.name`
+/// 原始工具名调用 MCP server。`call_timeout` 为 `None` 时用默认超时。
+#[allow(clippy::too_many_arguments)]
+pub fn register_mcp_tool_with(
+    tools: &crate::tools::ToolRegistry,
+    plugin_id: &str,
+    plugin_dir: &Path,
+    decl: &McpServerDecl,
+    client: &Arc<McpClient>,
+    info: McpToolInfo,
+    entry_name: String,
+    doc_source: std::borrow::Cow<'static, str>,
+    call_timeout: Option<Duration>,
+) {
+    if info.name.trim().is_empty() {
+        return;
+    }
+    let client = client.clone();
+    let tool_name = info.name.clone();
+    let description = if info.description.trim().is_empty() {
+        format!("{tool_name}（MCP {server}）", server = decl.name)
+    } else {
+        info.description.trim().to_string()
+    };
     let plugin_dir = plugin_dir.to_path_buf();
     let session_decl = decl.clone();
     let plugin_id_owned = plugin_id.to_string();
     let stdio = client.is_stdio();
+    let call_timeout = call_timeout.unwrap_or(Duration::from_millis(DEFAULT_MCP_CALL_TIMEOUT_MS));
     // 宿主上的 stdio 进程只给本地档位用。沙箱会话在自己的环境里另起一份，
     // 不能借宿主进程执行命令。HTTP MCP 连的是远端服务，不经过宿主进程。
     // 环境由工具分发点给出的 `&SessionCtx` 显式提供：这里不再查线程绑定，
@@ -1094,12 +1197,12 @@ fn register_mcp_tool(
             );
             let session =
                 McpClient::connect_stdio_in(&plugin_id_owned, &plugin_dir, &session_decl, &env, Some(&session_user_id))?;
-            return session.call_tool(&tool_name, args);
+            return session.call_tool_with_timeout(&tool_name, args, call_timeout);
         }
         if stdio {
             crate::env::ensure_host_execution_allowed(&cid, "MCP 工具调用")?;
         }
-        client.call_tool(&tool_name, args)
+        client.call_tool_with_timeout(&tool_name, args, call_timeout)
     });
 
     let mut entry = ToolEntry::new(entry_name, doc_source, "low", false, description, handler)

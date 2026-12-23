@@ -4,6 +4,14 @@ import type { AppendedMessageRow } from './api'
 import type { ImportReport, PluginView, DiscoveredPlugin, ExternalPluginsProbeResult } from '../types/plugin'
 import type { GlobalMcpView, McpServerDecl } from '../types/mcp'
 import type {
+  ConnectorView,
+  ConnectorAuthorizeStart,
+  ConnectorCliStatusView,
+  ConnectorCliActionStarted,
+  ConnectorCliCommandResult,
+  ConnectorMarketCatalog
+} from '../types/connector'
+import type {
   AgentDef,
   ChatMessage,
   ComputerAnnotatedPreview,
@@ -429,6 +437,69 @@ export async function reloadMcpServers(): Promise<GlobalMcpView> {
 
 export async function restartMcpServer(): Promise<GlobalMcpView> {
   return await invoke<GlobalMcpView>('restart_mcp_server')
+}
+
+// ---- Connectors ----
+
+export async function listConnectors(): Promise<ConnectorView[]> {
+  return await invoke<ConnectorView[]>('list_connectors')
+}
+
+/** 重新扫描连接器包目录：运行中新导入的包重扫后才会出现在列表里。返回扫描到的数量。 */
+export async function rescanConnectors(): Promise<number> {
+  return await invoke<number>('rescan_connectors')
+}
+
+export async function enableConnector(connectorId: string): Promise<ConnectorView> {
+  return await invoke<ConnectorView>('enable_connector', { connectorId })
+}
+
+export async function disableConnector(connectorId: string): Promise<ConnectorView> {
+  return await invoke<ConnectorView>('disable_connector', { connectorId })
+}
+
+export async function authorizeConnector(connectorId: string): Promise<ConnectorAuthorizeStart> {
+  return await invoke<ConnectorAuthorizeStart>('authorize_connector', { connectorId })
+}
+
+export async function connectorCliStatus(connectorId: string): Promise<ConnectorCliStatusView> {
+  return await invoke<ConnectorCliStatusView>('connector_cli_status', { connectorId })
+}
+
+export async function connectorCliInstall(connectorId: string): Promise<ConnectorCliActionStarted> {
+  return await invoke<ConnectorCliActionStarted>('connector_cli_install', { connectorId })
+}
+
+export async function connectorCliAuth(connectorId: string): Promise<ConnectorCliActionStarted> {
+  return await invoke<ConnectorCliActionStarted>('connector_cli_auth', { connectorId })
+}
+
+export async function connectorCliAuthCancel(
+  connectorId: string
+): Promise<ConnectorCliActionStarted> {
+  return await invoke<ConnectorCliActionStarted>('connector_cli_auth_cancel', { connectorId })
+}
+
+export async function connectorCliInstallCancel(
+  connectorId: string
+): Promise<ConnectorCliActionStarted> {
+  return await invoke<ConnectorCliActionStarted>('connector_cli_install_cancel', { connectorId })
+}
+
+export async function connectorCliLogout(connectorId: string): Promise<ConnectorCliCommandResult> {
+  return await invoke<ConnectorCliCommandResult>('connector_cli_logout', { connectorId })
+}
+
+export async function listConnectorMarket(): Promise<ConnectorMarketCatalog> {
+  return await invoke<ConnectorMarketCatalog>('connector_market_catalog')
+}
+
+export async function installConnectorFromMarket(slug: string): Promise<ConnectorView> {
+  return await invoke<ConnectorView>('connector_market_install', { slug })
+}
+
+export async function importConnectorLocal(path: string): Promise<ConnectorView> {
+  return await invoke<ConnectorView>('connector_import_local', { path })
 }
 
 export async function listTools(): Promise<ToolDef[]> {

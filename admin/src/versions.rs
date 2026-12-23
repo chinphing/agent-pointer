@@ -13,7 +13,7 @@ use sqlx::{Any, Row};
 use zip::ZipArchive;
 
 use crate::db::{now_ts, random_id, sha256_hex, AdminStore};
-use crate::resources::{self, KIND_PLUGIN, KIND_SKILL};
+use crate::resources::{self, KIND_CONNECTOR, KIND_PLUGIN, KIND_SKILL};
 
 pub const MAX_ZIP_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_ENTRY_BYTES: u64 = 5 * 1024 * 1024;
@@ -23,6 +23,8 @@ pub const MAX_ENTRIES: usize = 2_000;
 pub const MANIFEST_NAME: &str = "SKILL.md";
 /// 插件包的必备清单（与客户端 `PLUGIN_MANIFEST_FILE` 一致）。
 pub const PLUGIN_MANIFEST_NAME: &str = "pointer-plugin.toml";
+/// 连接器包的必备清单：zip 根目录至少命中其中一个。
+pub const CONNECTOR_MANIFEST_NAMES: &[&str] = &["mcp.json", "cli.json"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillVersion {
@@ -56,7 +58,9 @@ fn normalize_entry(name: &str) -> String {
 ///
 /// `kind` 决定「必备清单文件」与「单条目上限」：
 /// - 技能：必须有 `SKILL.md`，单条目 ≤ 5 MiB（纯文本 + 脚本）；
-/// - 插件：必须有 `pointer-plugin.toml`，单条目 ≤ 20 MiB（可能带二进制/MCP sidecar）。
+/// - 插件：必须有 `pointer-plugin.toml`，单条目 ≤ 20 MiB（可能带二进制/MCP sidecar）；
+/// - 连接器：zip 根目录至少含 `mcp.json` 或 `cli.json`，单条目上限沿用插件口径
+///   （连接器可带 CLI 依赖/二进制资源）。
 pub fn inspect_zip(bytes: &[u8], kind: &str) -> Result<ZipSummary> {
     if bytes.is_empty() {
         return Err(anyhow!("zip 为空"));
@@ -68,10 +72,20 @@ pub fn inspect_zip(bytes: &[u8], kind: &str) -> Result<ZipSummary> {
         ));
     }
 
-    let (manifest_name, max_entry) = if kind == KIND_PLUGIN {
-        (PLUGIN_MANIFEST_NAME, MAX_PLUGIN_ENTRY_BYTES)
+    let is_connector = kind == KIND_CONNECTOR;
+    let manifest_name = if kind == KIND_PLUGIN {
+        PLUGIN_MANIFEST_NAME
+    } else if is_connector {
+        // 连接器没有单一清单文件：下面按根目录 `mcp.json` / `cli.json` 判定。
+        ""
     } else {
-        (MANIFEST_NAME, MAX_ENTRY_BYTES)
+        MANIFEST_NAME
+    };
+    // 连接器与插件共用放宽后的单条目上限（可能带 sidecar / CLI 资源）。
+    let max_entry = if kind == KIND_PLUGIN || is_connector {
+        MAX_PLUGIN_ENTRY_BYTES
+    } else {
+        MAX_ENTRY_BYTES
     };
 
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| anyhow!("不是合法的 zip：{e}"))?;
@@ -122,7 +136,12 @@ pub fn inspect_zip(bytes: &[u8], kind: &str) -> Result<ZipSummary> {
             return Err(anyhow!("条目 {entry_name} 解压后超限"));
         }
 
-        if safe_path
+        if is_connector {
+            // 连接器清单必须直接位于 zip 根目录（`sub/mcp.json` 不算）。
+            if CONNECTOR_MANIFEST_NAMES.contains(&normalized.as_str()) {
+                has_manifest = true;
+            }
+        } else if safe_path
             .file_name()
             .map(|n| n.to_string_lossy() == manifest_name)
             .unwrap_or(false)
@@ -136,6 +155,12 @@ pub fn inspect_zip(bytes: &[u8], kind: &str) -> Result<ZipSummary> {
         return Err(anyhow!("zip 里没有文件"));
     }
     if !has_manifest {
+        if is_connector {
+            return Err(anyhow!(
+                "连接器包根目录必须至少包含 {}",
+                CONNECTOR_MANIFEST_NAMES.join(" 或 ")
+            ));
+        }
         return Err(anyhow!("包内必须包含 {manifest_name}"));
     }
 
@@ -227,8 +252,11 @@ pub async fn add_version(
     let resource = resources::get(store, resource_id)
         .await?
         .ok_or_else(|| anyhow!("资源不存在：{resource_id}"))?;
-    if resource.kind != KIND_SKILL && resource.kind != KIND_PLUGIN {
-        return Err(anyhow!("只有技能或插件资源可以上传版本"));
+    if resource.kind != KIND_SKILL
+        && resource.kind != KIND_PLUGIN
+        && resource.kind != KIND_CONNECTOR
+    {
+        return Err(anyhow!("只有技能、插件或连接器资源可以上传版本"));
     }
 
     let summary = inspect_zip(bytes, &resource.kind)?;
@@ -599,6 +627,67 @@ mod tests {
         let zip = build_zip_with_entries(&[("readme.txt", "hi")]);
         let err = inspect_zip(&zip, KIND_SKILL).expect_err("no manifest");
         assert!(err.to_string().contains("SKILL.md"), "got: {err}");
+    }
+
+    #[test]
+    fn connector_zip_accepts_mcp_or_cli_at_root() {
+        let mcp = build_zip_with_entries(&[(
+            "mcp.json",
+            r#"{"mcpServers":{"demo":{"type":"streamableHttp","url":"https://example.com/mcp"}}}"#,
+        )]);
+        inspect_zip(&mcp, KIND_CONNECTOR).expect("根目录 mcp.json 应被接受");
+
+        let cli = build_zip_with_entries(&[("cli.json", r#"{"init":[]}"#)]);
+        inspect_zip(&cli, KIND_CONNECTOR).expect("根目录 cli.json 应被接受");
+
+        let both = build_zip_with_entries(&[
+            ("mcp.json", "{}"),
+            ("cli.json", "{}"),
+            ("skills/demo/SKILL.md", "# demo"),
+        ]);
+        inspect_zip(&both, KIND_CONNECTOR).expect("两者都有也应被接受");
+
+        // 技能包没有 mcp.json / cli.json，不能当连接器上传。
+        let skill_zip = build_test_zip("# demo", &[]);
+        let err = inspect_zip(&skill_zip, KIND_CONNECTOR).expect_err("技能包缺连接器清单");
+        assert!(err.to_string().contains("mcp.json"), "got: {err}");
+    }
+
+    #[test]
+    fn connector_zip_requires_manifest_at_root() {
+        // 清单藏在子目录里不算：客户端只认包根目录。
+        let nested = build_zip_with_entries(&[("demo/mcp.json", "{}")]);
+        let err = inspect_zip(&nested, KIND_CONNECTOR).expect_err("根目录缺清单应拒绝");
+        assert!(err.to_string().contains("mcp.json"), "got: {err}");
+
+        let unrelated = build_zip_with_entries(&[("readme.md", "hi")]);
+        assert!(inspect_zip(&unrelated, KIND_CONNECTOR).is_err());
+    }
+
+    #[tokio::test]
+    async fn connector_resource_accepts_version_upload() {
+        let store = store().await;
+        let data_dir = temp_data_dir("connector");
+        let rid = resources::create(
+            &store,
+            DEFAULT_TENANT,
+            KIND_CONNECTOR,
+            "feishu",
+            "飞书",
+            "",
+            None,
+            "{}",
+            None,
+        )
+        .await
+        .expect("connector")
+        .id;
+        let zip = build_zip_with_entries(&[("cli.json", r#"{"init":[]}"#)]);
+        let version = add_version(&store, &data_dir, &rid, "1.0.0", &zip, None)
+            .await
+            .expect("connector version");
+        publish(&store, &rid, &version.id).await.expect("publish");
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[test]

@@ -1,12 +1,13 @@
 /**
  * 资源行「更多」菜单里是否显示「版本历史」。
  *
- * 只有带版本的资源（技能 / 插件）才有入口，权限按资源域判断：
- * 技能看 skill:read，插件看 plugin:read。
+ * 只有带版本的资源（技能 / 插件 / 连接器）才有入口，权限按资源域判断：
+ * 技能看 skill:read，插件看 plugin:read，连接器看 connector:read。
  */
 export function canViewVersions(kind: string, can: (permission: string) => boolean): boolean {
   if (kind === 'skill') return can('skill:read')
   if (kind === 'plugin') return can('plugin:read')
+  if (kind === 'connector') return can('connector:read')
   return false
 }
 

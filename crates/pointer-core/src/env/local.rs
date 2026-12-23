@@ -102,7 +102,9 @@ impl LocalEnv {
             "org",
             crate::skills::external::org_skills_cache_dir,
         );
+        overlay_shared_connector_bucket(&mut mounts, &home);
         allow_shared_skill_roots(&mut mounts, &home, &data);
+        allow_shared_connector_root(&mut mounts, &home, &data);
         Self {
             skills_root: home.join(".pointer").join("skills"),
             home_root: home,
@@ -829,6 +831,51 @@ fn overlay_shared_skill_bucket(
         shared.display(),
         guest.display()
     );
+}
+
+/// Map `{home}/.pointer/connectors/org` onto the shared connector packages tree
+/// (local tier symlink) so the session view reads the org bucket through the env.
+fn overlay_shared_connector_bucket(mounts: &mut Vec<super::Mount>, home: &Path) {
+    let Ok(shared) = crate::connectors::registry::shared_org_packages_dir() else {
+        return;
+    };
+    let shared = existing_canonical(shared);
+    if !shared.is_dir() {
+        return;
+    }
+    let guest = crate::connectors::registry::org_packages_dir_in_home(home);
+    if crate::skills::shared_link::is_symlink_to(&guest, &shared) {
+        mounts.push(super::Mount::new(&shared, &guest, false));
+        log::debug!(
+            "local_env: alias shared connectors/org {} -> {} (rw, symlink)",
+            shared.display(),
+            guest.display()
+        );
+        return;
+    }
+    let _ = std::fs::create_dir_all(&guest);
+    let guest = existing_canonical(guest);
+    if guest == shared {
+        return;
+    }
+    mounts.push(super::Mount::new(&shared, &guest, false));
+    log::debug!(
+        "local_env: overlay shared connectors/org {} -> {} (rw)",
+        shared.display(),
+        guest.display()
+    );
+}
+
+/// Allow PathMap to follow the `connectors/org` symlink out of the user home.
+fn allow_shared_connector_root(mounts: &mut Vec<super::Mount>, home: &Path, data: &Path) {
+    let Ok(shared) = crate::connectors::registry::shared_org_packages_dir() else {
+        return;
+    };
+    let shared = existing_canonical(shared);
+    if !shared.is_dir() || path_is_under(&shared, home) || path_is_under(&shared, data) {
+        return;
+    }
+    push_shared_skill_root(mounts, &shared, "org-connectors");
 }
 
 /// 共享技能根（系统 / 企业）：标签只用于日志。

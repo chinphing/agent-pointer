@@ -42,6 +42,13 @@ def make_plugin_dir(root: Path) -> Path:
     return directory
 
 
+def make_connector_dir(root: Path, manifest: str = "mcp.json") -> Path:
+    directory = root / "my-connector"
+    write(directory / manifest, '{"mcpServers":{}}\n')
+    write(directory / "skills" / "helper" / "SKILL.md", "---\nname: helper\n---\n")
+    return directory
+
+
 def zip_names(data: bytes) -> list[str]:
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         return sorted(info.filename for info in archive.infolist() if not info.is_dir())
@@ -85,6 +92,53 @@ class PackDirectoryTest(unittest.TestCase):
                 zip_names(data),
                 ["my-plugin/bin/tool.txt", "my-plugin/pointer-plugin.toml"],
             )
+
+    def test_connector_directory_keeps_root_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_connector_dir(Path(tmp))
+            data, entries = pub.pack_package("connector", directory, "my-connector")
+            self.assertEqual(entries, 2)
+            self.assertEqual(
+                zip_names(data),
+                ["mcp.json", "skills/helper/SKILL.md"],
+            )
+
+    def test_connector_directory_accepts_cli_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_connector_dir(Path(tmp), "cli.json")
+            data, entries = pub.pack_package("connector", directory, "my-connector")
+            self.assertEqual(entries, 2)
+            self.assertIn("cli.json", zip_names(data))
+
+    def test_connector_directory_requires_root_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "bad"
+            write(directory / "sub" / "mcp.json", "{}\n")
+            with self.assertRaises(pub.PublishError) as ctx:
+                pub.pack_package("connector", directory, "bad")
+            self.assertIn("mcp.json", str(ctx.exception))
+
+    def test_connector_zip_single_top_dir_is_flattened(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = make_zip(
+                {
+                    "my-connector/mcp.json": b"{}\n",
+                    "my-connector/skills/helper/SKILL.md": b"---\nname: helper\n---\n",
+                }
+            )
+            path = Path(tmp) / "pkg.zip"
+            path.write_bytes(raw)
+            data, entries = pub.pack_package("connector", path, "my-connector")
+            self.assertEqual(entries, 2)
+            self.assertEqual(zip_names(data), ["mcp.json", "skills/helper/SKILL.md"])
+
+    def test_connector_zip_requires_root_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pkg.zip"
+            path.write_bytes(make_zip({"a/b/mcp.json": b"{}\n"}))
+            with self.assertRaises(pub.PublishError) as ctx:
+                pub.pack_package("connector", path, "x")
+            self.assertIn("mcp.json", str(ctx.exception))
 
     def test_skill_directory_requires_root_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -159,6 +213,14 @@ class LimitsTest(unittest.TestCase):
             # 6 字节在技能上限下会超，但插件上限是 20 MiB，不应报错。
             with mock.patch.object(pub, "MAX_SKILL_ENTRY_BYTES", 4):
                 data, entries = pub.pack_package("plugin", directory, "my-plugin")
+            self.assertEqual(entries, 2)
+            self.assertGreater(len(data), 0)
+
+    def test_connector_uses_plugin_entry_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_connector_dir(Path(tmp))
+            with mock.patch.object(pub, "MAX_SKILL_ENTRY_BYTES", 4):
+                data, entries = pub.pack_package("connector", directory, "my-connector")
             self.assertEqual(entries, 2)
             self.assertGreater(len(data), 0)
 
@@ -292,6 +354,45 @@ class DryRunTest(unittest.TestCase):
             report = json.loads(out)
             self.assertEqual(report["fields"]["kind"], "plugin")
             self.assertEqual(report["package"]["entries"], 2)
+
+    def test_connector_dry_run_prints_fields_and_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_connector_dir(Path(tmp))
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+                pub, "publish"
+            ) as publish:
+                code, out, err = self.run_main(
+                    [
+                        "--kind", "connector",
+                        "--path", str(directory),
+                        "--slug", "my-connector",
+                        "--version", "1.0.0",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(code, 0, err)
+            publish.assert_not_called()
+            report = json.loads(out)
+            self.assertEqual(report["fields"]["kind"], "connector")
+            self.assertEqual(report["fields"]["slug"], "my-connector")
+            self.assertNotIn("library", report["fields"])
+            self.assertEqual(report["package"]["entries"], 2)
+
+    def test_connector_rejects_library(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = make_connector_dir(Path(tmp))
+            code, out, err = self.run_main(
+                [
+                    "--kind", "connector",
+                    "--path", str(directory),
+                    "--slug", "my-connector",
+                    "--version", "1.0.0",
+                    "--library", "org",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("library", err)
 
     def test_dry_run_reports_missing_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

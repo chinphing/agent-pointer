@@ -20,6 +20,7 @@ const KINDS = [
   { key: 'model', labelKey: 'kind.model', read: 'model:read' },
   { key: 'skill', labelKey: 'kind.skill', read: 'skill:read' },
   { key: 'plugin', labelKey: 'kind.plugin', read: 'plugin:read' },
+  { key: 'connector', labelKey: 'kind.connector', read: 'connector:read' },
   // MCP 暂不露出：库里能存，但契约和 partner 都没有下发通道，客户端拿不到。
   // 与其摆一个不生效的页签，不如等真接了分发再加回来。
   { key: 'tier_profile', labelKey: 'kind.tier_profile', read: 'model:read' },
@@ -178,8 +179,13 @@ const versionError = ref('')
 
 const visibleKinds = computed(() => KINDS.filter((k) => can(k.read)))
 const canWrite = computed(() => can(`${kind.value === 'tier_profile' ? 'model' : kind.value}:write`))
-// 版本弹窗按资源 kind 判定权限：插件走 plugin:*，技能走 skill:*。
-const versionDomain = computed(() => (versionsFor.value?.kind === 'plugin' ? 'plugin' : 'skill'))
+// 版本弹窗按资源 kind 判定权限：插件走 plugin:*，连接器走 connector:*，技能走 skill:*。
+const versionDomain = computed(() => {
+  const k = versionsFor.value?.kind
+  if (k === 'plugin') return 'plugin'
+  if (k === 'connector') return 'connector'
+  return 'skill'
+})
 const canVersionWrite = computed(() => can(`${versionDomain.value}:write`))
 const canVersionPublish = computed(() => can(`${versionDomain.value}:publish`))
 
@@ -790,13 +796,16 @@ onMounted(async () => {
         <span class="small">{{ t('resources.enableNow') }}</span>
       </label>
 
-      <label v-if="kind === 'skill' || kind === 'plugin'">{{ t('resources.activation') }}</label>
-      <select v-if="kind === 'skill' || kind === 'plugin'" v-model="form.activation">
+      <label v-if="kind === 'skill' || kind === 'plugin' || kind === 'connector'">{{ t('resources.activation') }}</label>
+      <select v-if="kind === 'skill' || kind === 'plugin' || kind === 'connector'" v-model="form.activation">
         <option value="optional">{{ t('resources.activationOptional') }}</option>
         <option value="default_on">{{ t('resources.activationDefaultOn') }}</option>
       </select>
-      <p v-if="kind === 'skill' || kind === 'plugin'" class="small muted" style="margin: 4px 0 0">
+      <p v-if="kind === 'plugin'" class="small muted" style="margin: 4px 0 0">
         插件即使设为 default_on 也只落盘、不自动激活（插件带工具与 MCP，需显式授权）。
+      </p>
+      <p v-else-if="kind === 'connector'" class="small muted" style="margin: 4px 0 0">
+        {{ t('resources.activationHintConnector') }}
       </p>
 
       <label v-if="kind === 'skill'">{{ t('resources.library') }}</label>
@@ -913,6 +922,9 @@ onMounted(async () => {
       <h2>{{ t('resources.versions', { name: versionsFor.name }) }}</h2>
       <p v-if="versionsFor.kind === 'plugin'" class="muted small">
         {{ t('resources.uploadHintPlugin') }}
+      </p>
+      <p v-else-if="versionsFor.kind === 'connector'" class="muted small">
+        {{ t('resources.uploadHintConnector') }}
       </p>
       <p v-else class="muted small">
         {{ t('resources.uploadHint') }} <span class="mono">SKILL.md</span>，

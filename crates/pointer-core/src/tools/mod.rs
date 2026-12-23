@@ -512,6 +512,9 @@ pub struct XmlToolDescriptor {
 #[derive(Default)]
 pub struct ToolRegistry {
     inner: RwLock<HashMap<String, ToolEntry>>,
+    /// 连接器工具按 wire 名共享一个条目（模型可见名稳定），这里记录每个工具
+    /// 被哪些会话用户（`user_key`）启用；注销只移除当前用户归属，空集合才删条目。
+    connector_owners: RwLock<HashMap<String, std::collections::HashSet<String>>>,
 }
 
 impl ToolRegistry {
@@ -519,8 +522,73 @@ impl ToolRegistry {
         Self::default()
     }
 
+    fn user_owner_key(session_user_id: &str) -> String {
+        crate::user_key::user_key(session_user_id)
+    }
+
     pub fn register(&self, entry: ToolEntry) {
         self.inner.write().insert(entry.def.name.clone(), entry);
+    }
+
+    /// 注册连接器 MCP 工具：同名 wire 名共享一个条目，追加当前用户的启用归属。
+    ///
+    /// handler 按当前调用的会话用户路由到各自 MCP client，因此多用户同时启用同一
+    /// 连接器时不需要（也不能）让后注册者覆盖条目。
+    pub fn register_connector_tool(&self, entry: ToolEntry, session_user_id: &str) {
+        let owner = Self::user_owner_key(session_user_id);
+        let name = entry.def.name.clone();
+        let mut g = self.inner.write();
+        g.insert(name.clone(), entry);
+        self.connector_owners
+            .write()
+            .entry(name)
+            .or_default()
+            .insert(owner);
+    }
+
+    /// 注销某用户对某连接器的工具归属；只移除该用户，其他用户仍可见时保留条目。
+    /// 返回该用户失去可见性的工具数。
+    pub fn unregister_connector_by_user(&self, session_user_id: &str, connector_id: &str) -> usize {
+        let owner = Self::user_owner_key(session_user_id);
+        let plugin_id = crate::connectors::runtime::connector_session_key(connector_id);
+        let mut g = self.inner.write();
+        let names: Vec<String> = g
+            .values()
+            .filter(|e| e.plugin_id.as_deref() == Some(plugin_id.as_str()))
+            .filter(|e| e.doc_source.as_ref().contains(":mcp:"))
+            .map(|e| e.def.name.clone())
+            .collect();
+        let mut owners = self.connector_owners.write();
+        let mut removed_for_user = 0;
+        for name in names {
+            let mut entry_removed = false;
+            if let Some(set) = owners.get_mut(&name) {
+                if set.remove(&owner) {
+                    removed_for_user += 1;
+                }
+                if set.is_empty() {
+                    owners.remove(&name);
+                    entry_removed = true;
+                }
+            } else {
+                // 兼容没有归属记录的旧条目：仅当 plugin_id 与当前用户 scoped key 匹配时移除。
+                let scoped = crate::connectors::runtime::connector_session_key_for(
+                    session_user_id,
+                    connector_id,
+                );
+                if g.get(&name)
+                    .and_then(|e| e.plugin_id.as_deref())
+                    .is_some_and(|id| id == scoped)
+                {
+                    entry_removed = true;
+                    removed_for_user += 1;
+                }
+            }
+            if entry_removed {
+                g.remove(&name);
+            }
+        }
+        removed_for_user
     }
 
     /// Remove a tool by exact registry name. Returns whether it was present.
@@ -566,9 +634,9 @@ impl ToolRegistry {
         let g = self.inner.read();
         let entry = g.get(name)?;
         let doc = entry.doc_source.as_ref();
-        // 格式：plugin:{id}:mcp:{server}:{tool}
+        // 格式：plugin:{id}:mcp:{server}:{tool} 或 connector:{id}:mcp:{server}:{tool}
         let mut parts = doc.split(':');
-        if parts.next() != Some("plugin") {
+        if !matches!(parts.next(), Some("plugin") | Some("connector")) {
             return None;
         }
         let plugin_id = parts.next()?.to_string();
@@ -614,6 +682,78 @@ impl ToolRegistry {
             .filter(|e| e.plugin_id.as_deref() == Some(crate::plugins::mcp::GLOBAL_MCP_KEY))
             .map(|e| e.def.name.clone())
             .collect()
+    }
+
+    /// 连接器 MCP 工具名（全部用户；`plugin_id` 以 `connector:` 开头）。
+    ///
+    /// 对话 / agent 的默认可见性必须用 [`Self::connector_tool_names_for`] 按当前会话用户过滤；
+    /// 本方法只用于管理端展示与测试。
+    pub fn connector_tool_names(&self) -> Vec<String> {
+        self.inner
+            .read()
+            .values()
+            .filter(|e| {
+                e.plugin_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(crate::connectors::runtime::CONNECTOR_PLUGIN_PREFIX))
+            })
+            .map(|e| e.def.name.clone())
+            .collect()
+    }
+
+    /// 某个会话用户可见的连接器 MCP 工具名。
+    ///
+    /// 共享条目按 `connector_owners` 判断归属；另兼容直接以用户 scoped `plugin_id`
+    /// 注册的连接器工具（内置 `pointer-admin`）。
+    pub fn connector_tool_names_for(&self, session_user_id: &str) -> Vec<String> {
+        let owner = Self::user_owner_key(session_user_id);
+        let prefix = crate::connectors::runtime::connector_plugin_prefix_for(session_user_id);
+        let inner = self.inner.read();
+        let owners = self.connector_owners.read();
+        inner
+            .values()
+            .filter(|e| {
+                owners
+                    .get(&e.def.name)
+                    .is_some_and(|set| set.contains(&owner))
+                    || e.plugin_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with(&prefix))
+            })
+            .map(|e| e.def.name.clone())
+            .collect()
+    }
+
+    /// 某个会话用户在某连接器下可见的工具名（连接器视图用）。
+    pub fn connector_tool_names_for_connector(
+        &self,
+        session_user_id: &str,
+        connector_id: &str,
+    ) -> Vec<String> {
+        let owner = Self::user_owner_key(session_user_id);
+        let plugin_id = crate::connectors::runtime::connector_session_key(connector_id);
+        let scoped = crate::connectors::runtime::connector_session_key_for(
+            session_user_id,
+            connector_id,
+        );
+        let inner = self.inner.read();
+        let owners = self.connector_owners.read();
+        let mut names: Vec<String> = inner
+            .values()
+            .filter(|e| {
+                let pid = e.plugin_id.as_deref();
+                let same_connector =
+                    pid == Some(plugin_id.as_str()) || pid == Some(scoped.as_str());
+                same_connector
+                    && (owners
+                        .get(&e.def.name)
+                        .is_some_and(|set| set.contains(&owner))
+                        || pid == Some(scoped.as_str()))
+            })
+            .map(|e| e.def.name.clone())
+            .collect();
+        names.sort();
+        names
     }
 
     pub fn is_parallel_eligible(&self, raw_name: &str) -> bool {
@@ -1622,5 +1762,96 @@ mod envelope_validation_tests {
             tc("c", "task_board_patch"),
         ];
         assert!(validate_envelope_tool_batch(&tools, &batch).is_err());
+    }
+}
+
+#[cfg(test)]
+mod connector_registry_tests {
+    // 测试代码在宿主临时目录造夹具，不进入会话环境。
+    #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    use super::*;
+
+    fn connector_entry() -> ToolEntry {
+        let clients: std::collections::HashMap<&'static str, &'static str> =
+            [("alice", "client-a"), ("bob", "client-b")]
+                .into_iter()
+                .collect();
+        let handler: ToolHandler = Arc::new(move |ctx, _| {
+            let uid = crate::tools::context::current_tool_context()
+                .map(|tc| tc.session_user_id().to_string())
+                .unwrap_or_else(|| ctx.user_id().to_string());
+            Ok(clients.get(uid.as_str()).copied().unwrap_or("missing").to_string())
+        });
+        ToolEntry::new(
+            "mcp__getnote__search_notes",
+            "connector:getnote:mcp:getnote:search_notes",
+            "low",
+            false,
+            "search notes",
+            handler,
+        )
+        .with_plugin_id("connector:getnote")
+    }
+
+    #[test]
+    fn two_users_sharing_connector_tool_keep_owner_and_route_by_session_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolRegistry::new();
+        tools.register_connector_tool(connector_entry(), "alice");
+        tools.register_connector_tool(connector_entry(), "bob");
+
+        let name = "mcp__getnote__search_notes".to_string();
+        assert_eq!(tools.connector_tool_names_for("alice"), vec![name.clone()]);
+        assert_eq!(tools.connector_tool_names_for("bob"), vec![name.clone()]);
+        assert_eq!(
+            tools.connector_tool_names_for_connector("alice", "getnote"),
+            vec![name.clone()]
+        );
+        assert_eq!(
+            tools.connector_tool_names_for_connector("bob", "getnote"),
+            vec![name.clone()]
+        );
+        assert_eq!(tools.tool_names_by_plugin("connector:getnote"), vec![name.clone()]);
+
+        let session_a =
+            crate::env::SessionEnv::open_roots("alice", dir.path(), dir.path(), dir.path())
+                .unwrap();
+        let session_b =
+            crate::env::SessionEnv::open_roots("bob", dir.path(), dir.path(), dir.path())
+                .unwrap();
+        let ctx_a = crate::tools::context::ToolContext::new(
+            "conv-a",
+            "alice",
+            session_a,
+            dir.path(),
+        );
+        let ctx_b =
+            crate::tools::context::ToolContext::new("conv-b", "bob", session_b, dir.path());
+        assert_eq!(
+            tools.invoke(&ctx_a, &name, serde_json::json!({})).unwrap(),
+            "client-a"
+        );
+        assert_eq!(
+            tools.invoke(&ctx_b, &name, serde_json::json!({})).unwrap(),
+            "client-b"
+        );
+
+        // B 禁用只移除 B 的归属，A 仍可见且可调用。
+        assert_eq!(tools.unregister_connector_by_user("bob", "getnote"), 1);
+        assert!(tools.connector_tool_names_for("bob").is_empty());
+        assert_eq!(tools.connector_tool_names_for("alice"), vec![name.clone()]);
+        assert_eq!(
+            tools.connector_tool_names_for_connector("bob", "getnote"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            tools.invoke(&ctx_a, &name, serde_json::json!({})).unwrap(),
+            "client-a"
+        );
+
+        // A 禁用后条目才真正移除。
+        assert_eq!(tools.unregister_connector_by_user("alice", "getnote"), 1);
+        assert!(tools.connector_tool_names_for("alice").is_empty());
+        assert!(tools.get_def(&name).is_none());
     }
 }

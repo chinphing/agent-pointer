@@ -72,11 +72,15 @@ pub async fn publish_core(
     bytes: &[u8],
 ) -> ApiResult<Value> {
     let kind = input.kind.trim();
-    if kind != resources::KIND_SKILL && kind != resources::KIND_PLUGIN {
+    if kind != resources::KIND_SKILL
+        && kind != resources::KIND_PLUGIN
+        && kind != resources::KIND_CONNECTOR
+    {
         return Err(ApiError::BadRequest(format!(
-            "kind 只能是 {} 或 {}",
+            "kind 只能是 {}、{} 或 {}",
             resources::KIND_SKILL,
-            resources::KIND_PLUGIN
+            resources::KIND_PLUGIN,
+            resources::KIND_CONNECTOR
         )));
     }
     let slug = input.slug.trim();
@@ -542,6 +546,55 @@ mod tests {
         assert_eq!(out["created"], true);
         assert_eq!(out["resource"]["kind"], KIND_PLUGIN);
         assert_eq!(out["resource"]["enabled"], true);
+    }
+
+    #[tokio::test]
+    async fn connector_publish_requires_connector_permissions() {
+        let state = state().await;
+        let connector_zip =
+            versions::build_zip_with_entries(&[("cli.json", r#"{"init":[]}"#)]);
+        let connector_input = PublishInput {
+            kind: resources::KIND_CONNECTOR.to_string(),
+            slug: "feishu".to_string(),
+            version: "1.0.0".to_string(),
+            name: Some("飞书".to_string()),
+            ..Default::default()
+        };
+
+        // 只有技能权限 → 403
+        let skill_only = auth(&state, &["skill:write", "skill:publish"]).await;
+        let err = publish_core(&state, &skill_only, connector_input.clone(), &connector_zip)
+            .await
+            .expect_err("连接器发布需要 connector 权限");
+        assert!(matches!(err, ApiError::Forbidden(_)), "{err:?}");
+
+        // 有 connector:write 但没有 connector:publish → 403
+        let no_publish = auth(&state, &["connector:write"]).await;
+        let err = publish_core(&state, &no_publish, connector_input.clone(), &connector_zip)
+            .await
+            .expect_err("缺少 connector:publish 应 403");
+        assert!(matches!(err, ApiError::Forbidden(_)), "{err:?}");
+
+        // 连接器不支持 library
+        let with_library = auth(&state, &["connector:write", "connector:publish"]).await;
+        let bad_input = PublishInput {
+            library: Some("user".to_string()),
+            ..connector_input.clone()
+        };
+        let err = publish_core(&state, &with_library, bad_input, &connector_zip)
+            .await
+            .expect_err("连接器不支持 library");
+        assert!(matches!(err, ApiError::BadRequest(_)), "{err:?}");
+
+        // 两者都有 → 成功
+        let out = publish_core(&state, &with_library, connector_input, &connector_zip)
+            .await
+            .expect("publish connector");
+        assert_eq!(out["created"], true);
+        assert_eq!(out["resource"]["kind"], resources::KIND_CONNECTOR);
+        assert_eq!(out["resource"]["enabled"], true);
+        assert_eq!(out["resource"]["activation"], "optional");
+        assert_eq!(out["version"]["version"], "1.0.0");
     }
 
     #[tokio::test]

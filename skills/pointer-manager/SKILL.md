@@ -12,7 +12,7 @@ description: >-
   Use when the user mentions Pointer settings, connect/configure IM channels, data directory,
   log location, clear logs, Application Support PointerApp, deploy Pointer server, prepare
   sandbox runtime, install Cube, execution environment not bound, 上传技能、发布技能、上传插件、
-  发布插件、API 令牌、pointer admin token、发布到官网控制面—not generic WeChat Open Platform or
+  发布插件、上传连接器、发布连接器、API 令牌、pointer admin token、发布到官网控制面—not generic WeChat Open Platform or
   unrelated app config. When matched, call skill_read first; do not answer from the skills
   index alone.
 tags:
@@ -106,13 +106,13 @@ df -h /data 2>/dev/null | tail -1            # 磁盘
 - **镜像名不是 digest**：规格指纹只 hash 镜像名字，`latest` 更新后老容器不会重建
 - **容器以非 root 运行**（`pointer`，uid 1000）：`apt` 要 `sudo`，`pip --user` / `npm` 不用
 
-### D. 发布技能 / 插件到官网控制面（admin）
+### D. 发布技能 / 插件 / 连接器到官网控制面（admin）
 
-用 API 令牌调用控制面接口，把本地技能目录或插件目录打成 zip 并一键发布（建资源 / 传版本 / 发布 / 授权）。
+用 API 令牌调用控制面接口，把本地技能、插件或连接器目录打成 zip 并一键发布（建资源 / 传版本 / 发布 / 授权）。
 完整步骤与参数见 `references/market-publish.md`。
 
-- **令牌**：控制台 → 个人中心 → API 令牌 → 新建令牌 → 勾选技能发布 / 插件发布 → 复制 `ptr_admin_…`（只显示一次）；存 `~/.pointer/.env`
-- **打包**：技能根有 `SKILL.md`、插件根有 `pointer-plugin.toml`；zip ≤ 20 MiB、条目 ≤ 2000、技能单文件 ≤ 5 MiB、插件单文件 ≤ 20 MiB
+- **令牌**：控制台 → 个人中心 → API 令牌 → 新建令牌 → 勾选技能发布 / 插件发布 / 连接器发布 → 复制 `ptr_admin_…`（只显示一次）；存 `~/.pointer/.env`
+- **打包**：技能根有 `SKILL.md`、插件根有 `pointer-plugin.toml`、连接器根有 `mcp.json` 或 `cli.json`；zip ≤ 20 MiB、条目 ≤ 2000、技能单文件 ≤ 5 MiB、插件/连接器单文件 ≤ 20 MiB
 - **版本**：不传 `--version` 时自动取下一个 patch 版本（新资源 `1.0.0`）；同版本号重复发布返回 400
 - **更新**：同 slug 发新版本号 = 更新并发布
 - **执行**：`scripts/publish_package.py`；先 `--dry-run` 校验，再去掉 `--dry-run` 正式发布

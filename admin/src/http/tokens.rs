@@ -1,7 +1,8 @@
 //! API 令牌管理：创建 / 列表 / 吊销。
 //!
-//! 令牌只能通过 Cookie 会话管理：Bearer 令牌调这三个接口一律 403
-//! （`via_token` 为 `Some`），避免泄露的令牌给自己续命或再签新令牌。
+//! 令牌只能通过 Cookie 会话管理：Bearer 凭据（`ptr_admin_…` 令牌或平台 OAuth
+//! access token）调这三个接口一律 403（`via_token` 为 `Some`），避免泄露的凭据
+//! 给自己续命或再签新令牌。
 
 use axum::extract::{Path, State};
 use axum::Extension;
@@ -31,7 +32,7 @@ fn view(token: &Token) -> Value {
 fn reject_token_auth(auth: &AdminAuth) -> ApiResult<()> {
     if auth.via_token.is_some() {
         return Err(ApiError::Forbidden(
-            "API 令牌不能管理令牌，请使用登录会话".to_string(),
+            "当前 Bearer 凭据不能管理 API 令牌，请使用网页登录会话".to_string(),
         ));
     }
     Ok(())
@@ -405,6 +406,66 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// 平台 OAuth access token 也是 Bearer 凭据：同样不能管理 `ptr_admin_…` 令牌，
+    /// 而同一用户的网页 Cookie 会话仍可管理。
+    #[tokio::test]
+    async fn platform_access_token_cannot_manage_tokens() {
+        let state = state().await;
+        let (uid, cookie) = super_admin(&state).await;
+        let app = app(state.clone());
+
+        let (status, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/admin/tokens",
+            Some(&cookie),
+            None,
+            r#"{"name":"ci","scopes":["skill:write","skill:publish"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "Cookie 会话创建令牌失败：{body}");
+        let parsed: Value = serde_json::from_str(&body).expect("json");
+        let token_id = parsed["item"]["id"].as_str().expect("id").to_string();
+
+        // 同一用户的平台 access token（kind=access）。
+        let access = sessions::create(&state.store, &uid, sessions::KIND_ACCESS, 3600)
+            .await
+            .expect("access session");
+
+        for (method, path, body) in [
+            (Method::GET, "/api/admin/tokens".to_string(), None),
+            (
+                Method::POST,
+                "/api/admin/tokens".to_string(),
+                Some(r#"{"name":"again","scopes":["skill:write"]}"#),
+            ),
+            (
+                Method::DELETE,
+                format!("/api/admin/tokens/{token_id}"),
+                None,
+            ),
+        ] {
+            let (status, text) = match body {
+                Some(b) => send_json(&app, method.clone(), &path, None, Some(&access), b).await,
+                None => send(&app, method.clone(), &path, None, Some(&access)).await,
+            };
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "平台 access token 应 403：{method} {path} -> {text}"
+            );
+            assert!(
+                text.contains("不能管理 API 令牌"),
+                "拒绝文案应说明 Bearer 凭据不能管理令牌：{text}"
+            );
+        }
+
+        // 网页 Cookie 会话仍可管理令牌。
+        let (status, body) =
+            send(&app, Method::GET, "/api/admin/tokens", Some(&cookie), None).await;
+        assert_eq!(status, StatusCode::OK, "Cookie 会话应仍可列出令牌：{body}");
     }
 
     #[tokio::test]

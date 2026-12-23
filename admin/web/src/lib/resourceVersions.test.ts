@@ -14,6 +14,11 @@ describe('canViewVersions', () => {
     expect(canViewVersions('plugin', only('skill:read'))).toBe(false)
   })
 
+  it('连接器行按 connector:read 判断', () => {
+    expect(canViewVersions('connector', only('connector:read'))).toBe(true)
+    expect(canViewVersions('connector', only('plugin:read'))).toBe(false)
+  })
+
   it('其他资源类型没有版本历史入口', () => {
     expect(canViewVersions('model', only('model:read', 'skill:read', 'plugin:read'))).toBe(false)
     expect(canViewVersions('provider', only('provider:read'))).toBe(false)

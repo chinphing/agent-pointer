@@ -1346,6 +1346,10 @@ pub fn resolve_tools(
     // 全局 MCP 工具默认对所有 agent 可见（用户主动添加的外部服务，注册即生效；
     // 可通过 denyTools 排除）。
     names.extend(tools.global_mcp_tool_names());
+    // 连接器 MCP 工具按当前会话用户过滤（多用户隔离：只暴露该用户启用的连接器工具）。
+    if let Some(uid) = crate::session_user_env::current_identity() {
+        names.extend(tools.connector_tool_names_for(&uid));
+    }
     names.sort();
     names.dedup();
     let available: HashSet<_> = tools.list_defs().into_iter().map(|t| t.name).collect();
@@ -1550,6 +1554,50 @@ mod builtin_agent_tests {
         assert!(
             !names.contains(&"response".to_string()),
             "response must not appear in resolved tool list"
+        );
+    }
+
+    #[test]
+    fn resolve_tools_includes_connector_mcp_tools_by_default() {
+        let _user = crate::session_user_env::SessionUserIdGuard::enter("alice".into());
+        let tools = crate::tools::ToolRegistry::new();
+        let handler: crate::tools::ToolHandler = Arc::new(|_ctx, _| Ok("ok".to_string()));
+        tools.register_connector_tool(
+            crate::tools::ToolEntry::new(
+                "mcp__getnote__search_notes",
+                "connector:getnote:mcp:getnote:search_notes",
+                "low",
+                false,
+                "search notes",
+                handler,
+            )
+            .with_plugin_id(crate::connectors::runtime::connector_session_key("getnote")),
+            "alice",
+        );
+        // 默认 agent（allow_tools 为空）与显式白名单都应包含连接器工具。
+        let names = resolve_tools(&AccessPolicy::default(), &[], &tools);
+        assert!(
+            names.contains(&"mcp__getnote__search_notes".to_string()),
+            "连接器工具应默认可见，got: {names:?}"
+        );
+        let policy = AccessPolicy {
+            allow_tools: vec!["terminal".into()],
+            ..Default::default()
+        };
+        let names = resolve_tools(&policy, &[], &tools);
+        assert!(names.contains(&"mcp__getnote__search_notes".to_string()));
+        // mcp_tool_meta 能解析连接器 doc_source。
+        let meta = tools.mcp_tool_meta("mcp__getnote__search_notes").expect("meta");
+        assert_eq!(meta.plugin_id, "getnote");
+        assert_eq!(meta.server, "getnote");
+        assert_eq!(meta.tool, "search_notes");
+        assert_eq!(
+            tools.connector_tool_names_for("alice"),
+            vec!["mcp__getnote__search_notes".to_string()]
+        );
+        assert!(
+            tools.connector_tool_names_for("bob").is_empty(),
+            "B 用户不应看到 A 的连接器工具"
         );
     }
 

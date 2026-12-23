@@ -1,0 +1,1303 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { LoaderCircle, Plus, RefreshCw, X } from 'lucide-vue-next'
+import PanelHeader from '../PanelHeader.vue'
+import PanelGlyph from '../PanelGlyph.vue'
+import PanelSearch from '../PanelSearch.vue'
+import PanelTabs from '../PanelTabs.vue'
+import { openExternalUrl } from '../../../lib/openExternalUrl'
+import { isTauriRuntime } from '../../../lib/runtime'
+import {
+  listConnectors,
+  rescanConnectors,
+  enableConnector,
+  disableConnector,
+  authorizeConnector,
+  connectorCliStatus,
+  connectorCliInstall,
+  connectorCliAuth,
+  connectorCliAuthCancel,
+  connectorCliInstallCancel,
+  listConnectorMarket,
+  installConnectorFromMarket,
+  importConnectorLocal
+} from '../../../lib/api'
+import type {
+  ConnectorView,
+  ConnectorCliStatusView,
+  ConnectorMarketCatalog,
+  ConnectorMarketItem
+} from '../../../types/connector'
+
+const { t } = useI18n()
+
+const isDesktop = isTauriRuntime()
+
+const POLL_INTERVAL_MS = 2000
+/** OAuth 后台等待 loopback 回调的最长时间（与后端 180s 超时对齐）。 */
+const OAUTH_WAIT_MS = 180_000
+/** CLI 安装 / 登录后台任务的轮询上限（与后端 300s 超时对齐）。 */
+const CLI_WAIT_MS = 300_000
+
+const connectors = ref<ConnectorView[]>([])
+const loading = ref(false)
+const message = ref('')
+const error = ref('')
+const q = ref('')
+const statusFilter = ref<'all' | 'connected' | 'disconnected'>('all')
+/** 详情弹窗中的连接器 id。 */
+const detailId = ref('')
+/** CLI 设备码授权弹窗中的连接器 id。 */
+const authModalId = ref('')
+
+/** 自定义连接器弹窗（本地包 / 连接器市场）。 */
+const customModalOpen = ref(false)
+const customTab = ref<'local' | 'market'>('local')
+const localPath = ref('')
+const localImporting = ref(false)
+const localError = ref('')
+const marketLoading = ref(false)
+const marketError = ref('')
+const marketCatalog = ref<ConnectorMarketCatalog | null>(null)
+const installingSlug = ref('')
+
+/** 当前连接器正在进行的同步动作（防重复点击）。 */
+const busy = reactive<Record<string, string>>({})
+/** CLI 连接器的最近一次状态查询结果。 */
+const cliStatuses = reactive<Record<string, ConnectorCliStatusView>>({})
+/** OAuth 授权等待中（后台等回调）。 */
+const oauthWaiting = reactive<Record<string, boolean>>({})
+/** CLI 后台任务进行中：install / auth。 */
+const cliRunning = reactive<Record<string, 'install' | 'auth' | ''>>({})
+/** CLI 授权链接：每个 URL 只自动打开一次。 */
+const openedAuthUrl = reactive<Record<string, string>>({})
+/** 用户主动发起登录的连接器：只有这些才允许自动打开浏览器。 */
+const autoOpenAuth = new Set<string>()
+/** 用户主动发起「连接」的 CLI 连接器：安装 / 登录完成后自动继续下一步并启用。 */
+const cliAutoConnect = new Set<string>()
+
+const timers = new Map<string, ReturnType<typeof setTimeout>>()
+const pollGen = new Map<string, number>()
+
+function nextGen(key: string): number {
+  const g = (pollGen.get(key) ?? 0) + 1
+  pollGen.set(key, g)
+  return g
+}
+
+function cancelPoll(key: string) {
+  const timer = timers.get(key)
+  if (timer) {
+    clearTimeout(timer)
+    timers.delete(key)
+  }
+  nextGen(key)
+}
+
+function cancelAllPolls() {
+  for (const timer of timers.values()) clearTimeout(timer)
+  timers.clear()
+  for (const key of Object.keys(pollGen)) nextGen(key)
+}
+
+function schedule(key: string, gen: number, fn: () => void | Promise<void>) {
+  const timer = setTimeout(() => {
+    timers.delete(key)
+    if (pollGen.get(key) === gen) void fn()
+  }, POLL_INTERVAL_MS)
+  timers.set(key, timer)
+}
+
+onUnmounted(() => {
+  cancelAllPolls()
+})
+
+const KIND_LABEL = computed<Record<string, string>>(() => ({
+  'mcp-oauth': 'MCP OAuth',
+  'mcp-server-side': t('settings.connectors.kindMcpServerSide'),
+  'mcp-stdio-cli': t('settings.connectors.kindMcpStdioCli'),
+  'cli-only': t('settings.connectors.kindCliOnly'),
+  'builtin-admin': t('settings.connectors.kindBuiltinAdmin')
+}))
+
+const AUTH_MODE_LABEL = computed<Record<string, string>>(() => ({
+  oauth: t('settings.connectors.authModeOAuth'),
+  'server-side': t('settings.connectors.authModeServerSide'),
+  cli: t('settings.connectors.authModeCli'),
+  platform: t('settings.connectors.authModePlatform')
+}))
+
+function isCli(c: ConnectorView): boolean {
+  return c.authMode === 'cli'
+}
+
+function isOAuth(c: ConnectorView): boolean {
+  // server-side 的 HTTP MCP 连接器（qcc-company / fbs-connector）同样走 OAuth 授权流程。
+  return c.authMode === 'oauth' || c.kind === 'mcp-server-side'
+}
+
+/** 已连接 = 已启用且凭据 / CLI 登录态就绪。 */
+function isConnected(c: ConnectorView): boolean {
+  if (isCli(c)) return c.enabled && cliStatuses[c.connectorId]?.status === 'connected'
+  if (isOAuth(c)) return c.enabled && (c.status === 'authorized' || c.status === 'enabled')
+  return c.enabled && (c.status === 'enabled' || c.status === 'authorized')
+}
+
+/** 连接进行中（授权等待 / CLI 安装登录 / 启用请求）。 */
+function isConnecting(c: ConnectorView): boolean {
+  if (isCli(c)) return !!cliRunning[c.connectorId] || busy[c.connectorId] === 'connect'
+  if (isOAuth(c)) return !!oauthWaiting[c.connectorId] || busy[c.connectorId] === 'connect'
+  return busy[c.connectorId] === 'connect'
+}
+
+function detailStatusLabel(c: ConnectorView): string {
+  if (isConnecting(c)) return t('settings.connectors.connecting')
+  return isConnected(c)
+    ? t('settings.connectors.statusConnected')
+    : t('settings.connectors.statusNotConnected')
+}
+
+function detailStatusClass(c: ConnectorView): string {
+  if (isConnecting(c)) return 'border-[#F79009]/30 bg-[#FFF3E8] text-[#B54708]'
+  return isConnected(c)
+    ? 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647]'
+    : 'border-border bg-hover text-muted'
+}
+
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
+
+function replaceConnector(updated: ConnectorView) {
+  const idx = connectors.value.findIndex(c => c.connectorId === updated.connectorId)
+  if (idx >= 0) connectors.value[idx] = updated
+  else connectors.value.push(updated)
+}
+
+async function reloadConnectors() {
+  try {
+    connectors.value = await listConnectors()
+  } catch {
+    /* 轮询期间的瞬时失败忽略，下次再试 */
+  }
+}
+
+async function refresh() {
+  loading.value = true
+  error.value = ''
+  try {
+    try {
+      // 先重扫包目录：运行期间新导入的连接器包需要重扫后才会进入缓存。
+      await rescanConnectors()
+    } catch (e) {
+      // 重扫失败不阻断列表刷新，仍尝试拉取当前缓存列表并保留错误提示。
+      error.value = t('settings.connectors.rescanFailed', { error: errText(e) })
+    }
+    connectors.value = await listConnectors()
+    for (const c of connectors.value) {
+      if (isCli(c)) void fetchCliStatus(c.connectorId, true)
+    }
+  } catch (e) {
+    connectors.value = []
+    error.value = t('settings.connectors.loadFailed', { error: errText(e) })
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(() => {
+  void refresh()
+})
+
+function applyCliStatus(id: string, st: ConnectorCliStatusView) {
+  cliStatuses[id] = st
+  if (st.authUrl && openedAuthUrl[id] !== st.authUrl) {
+    openedAuthUrl[id] = st.authUrl
+    // 仅在用户主动点击登录后的流程中自动打开浏览器；
+    // 进入面板、刷新或恢复后台已有登录时不自动跳转。
+    if (autoOpenAuth.has(id)) {
+      autoOpenAuth.delete(id)
+      void openExternalUrl(st.authUrl).catch(() => {
+        /* 自动打开失败时仍可点击面板里的链接手动打开 */
+      })
+    }
+  }
+}
+
+async function fetchCliStatus(id: string, silent = false) {
+  if (!silent) {
+    busy[id] = 'status'
+    error.value = ''
+  }
+  try {
+    const st = await connectorCliStatus(id)
+    applyCliStatus(id, st)
+    // 页面刷新后若后台仍在登录 / 安装，恢复轮询与取消入口。
+    if (st.authState === 'running' && !cliRunning[id]) {
+      cliRunning[id] = 'auth'
+      startCliPoll(id, 'auth')
+    } else if (st.installState === 'running' && !cliRunning[id]) {
+      cliRunning[id] = 'install'
+      startCliPoll(id, 'install')
+    }
+  } catch (e) {
+    if (!silent) error.value = t('settings.connectors.cliStatusFailed', { error: errText(e) })
+  } finally {
+    if (!silent) delete busy[id]
+  }
+}
+
+function cliInstalled(c: ConnectorView): boolean {
+  const st = cliStatuses[c.connectorId]
+  if (!st) return false
+  return st.installed === true || st.versionOk === true
+}
+
+function openCliAuthUrl(id: string) {
+  const url = cliStatuses[id]?.authUrl
+  if (url) void openExternalUrl(url)
+}
+
+/** 启用连接器（连接动作的最后一步）：成功后刷新为「已连接」。 */
+async function enableConnectorById(id: string) {
+  busy[id] = 'connect'
+  message.value = ''
+  error.value = ''
+  try {
+    const updated = await enableConnector(id)
+    replaceConnector(updated)
+    message.value = t('settings.connectors.connectSuccess', { name: updated.name })
+  } catch (e) {
+    error.value = t('settings.connectors.actionFailed', { error: errText(e) })
+  } finally {
+    delete busy[id]
+  }
+}
+
+/** 断开连接：关闭连接器并刷新视图（保留已有凭据，下次连接无需重新授权）。 */
+async function disconnectConnector(c: ConnectorView) {
+  if (busy[c.connectorId]) return
+  busy[c.connectorId] = 'disconnect'
+  message.value = ''
+  error.value = ''
+  cancelPoll(c.connectorId)
+  oauthWaiting[c.connectorId] = false
+  cliAutoConnect.delete(c.connectorId)
+  try {
+    const updated = await disableConnector(c.connectorId)
+    replaceConnector(updated)
+    if (isCli(c)) await fetchCliStatus(c.connectorId, true)
+  } catch (e) {
+    error.value = t('settings.connectors.actionFailed', { error: errText(e) })
+  } finally {
+    delete busy[c.connectorId]
+  }
+}
+
+/** 卡片 / 详情共用的唯一入口：按连接器类型走对应的连接流程。 */
+async function connectConnector(c: ConnectorView) {
+  if (busy[c.connectorId] || isConnecting(c)) return
+  if (isCli(c)) {
+    await connectCli(c)
+    return
+  }
+  if (isOAuth(c)) {
+    await connectOAuth(c)
+    return
+  }
+  await enableConnectorById(c.connectorId)
+}
+
+/** 进行中的连接动作可取消：OAuth 停止等待，CLI 取消安装 / 登录。 */
+function cancelConnect(c: ConnectorView) {
+  const id = c.connectorId
+  if (isCli(c)) {
+    if (cliRunning[id] === 'install') void cancelCliInstall(c)
+    else if (cliRunning[id] === 'auth') void cancelCliAuth(c)
+    return
+  }
+  if (isOAuth(c)) cancelOAuthWait(id)
+}
+
+// ---- OAuth ----
+
+async function connectOAuth(c: ConnectorView) {
+  const id = c.connectorId
+  if (busy[id] || oauthWaiting[id]) return
+  message.value = ''
+  error.value = ''
+  // 已有 token（已授权但未启用）：直接启用，无需重新授权。
+  if (c.status === 'authorized' || c.status === 'enabled') {
+    await enableConnectorById(id)
+    return
+  }
+  busy[id] = 'connect'
+  try {
+    const start = await authorizeConnector(id)
+    await openExternalUrl(start.authorizeUrl)
+    oauthWaiting[id] = true
+    message.value = t('settings.connectors.oauthStarted', { name: c.name })
+    startOAuthPoll(id)
+  } catch (e) {
+    error.value = t('settings.connectors.actionFailed', { error: errText(e) })
+  } finally {
+    delete busy[id]
+  }
+}
+
+function cancelOAuthWait(id: string) {
+  cancelPoll(id)
+  oauthWaiting[id] = false
+}
+
+function startOAuthPoll(id: string) {
+  cancelPoll(id)
+  const gen = nextGen(id)
+  const deadline = Date.now() + OAUTH_WAIT_MS
+  const tick = async () => {
+    try {
+      const list = await listConnectors()
+      if (pollGen.get(id) !== gen) return
+      connectors.value = list
+      const cur = list.find(c => c.connectorId === id)
+      if (cur && (cur.status === 'authorized' || cur.status === 'enabled')) {
+        oauthWaiting[id] = false
+        // 授权成功后后端会启用；未启用时在前端补一次启用，保证「连接」一步到位。
+        if (cur.enabled) {
+          message.value = t('settings.connectors.connectSuccess', { name: cur.name })
+        } else {
+          await enableConnectorById(id)
+        }
+        return
+      }
+    } catch {
+      /* 轮询期间瞬时失败忽略 */
+    }
+    if (pollGen.get(id) !== gen) return
+    if (Date.now() >= deadline) {
+      oauthWaiting[id] = false
+      error.value = t('settings.connectors.oauthTimeout')
+      return
+    }
+    schedule(id, gen, tick)
+  }
+  schedule(id, gen, tick)
+}
+
+// ---- CLI ----
+
+/** CLI 连接：未安装 → 安装；未登录 → 登录；已登录 → 启用（由 cliAutoConnect 串联）。 */
+async function connectCli(c: ConnectorView) {
+  const id = c.connectorId
+  message.value = ''
+  error.value = ''
+  cliAutoConnect.add(id)
+  busy[id] = 'connect'
+  try {
+    await fetchCliStatus(id, true)
+    const st = cliStatuses[id]
+    if (cliRunning[id]) return // 后端已有进行中的安装 / 登录，轮询已恢复
+    delete busy[id]
+    if (!st) {
+      cliAutoConnect.delete(id)
+      return
+    }
+    if (st.status === 'connected') {
+      cliAutoConnect.delete(id)
+      await enableConnectorById(id)
+      return
+    }
+    if (st.installed === true || st.versionOk === true) {
+      await runCliAuth(c)
+    } else {
+      await runCliInstall(c)
+    }
+  } catch (e) {
+    cliAutoConnect.delete(id)
+    error.value = t('settings.connectors.actionFailed', { error: errText(e) })
+  } finally {
+    delete busy[id]
+  }
+}
+
+async function runCliInstall(c: ConnectorView) {
+  if (busy[c.connectorId] || cliRunning[c.connectorId]) return
+  busy[c.connectorId] = 'install'
+  message.value = ''
+  error.value = ''
+  try {
+    await connectorCliInstall(c.connectorId)
+    cliRunning[c.connectorId] = 'install'
+    message.value = t('settings.connectors.cliInstallStarted')
+    startCliPoll(c.connectorId, 'install')
+  } catch (e) {
+    cliAutoConnect.delete(c.connectorId)
+    error.value = t('settings.connectors.actionFailed', { error: errText(e) })
+  } finally {
+    delete busy[c.connectorId]
+  }
+}
+
+async function runCliAuth(c: ConnectorView) {
+  if (busy[c.connectorId] || cliRunning[c.connectorId]) return
+  busy[c.connectorId] = 'auth'
+  message.value = ''
+  error.value = ''
+  openedAuthUrl[c.connectorId] = ''
+  try {
+    await connectorCliAuth(c.connectorId)
+    autoOpenAuth.add(c.connectorId)
+    cliRunning[c.connectorId] = 'auth'
+    authModalId.value = c.connectorId
+    message.value = t('settings.connectors.cliAuthStarted')
+    startCliPoll(c.connectorId, 'auth')
+  } catch (e) {
+    cliAutoConnect.delete(c.connectorId)
+    error.value = t('settings.connectors.actionFailed', { error: errText(e) })
+  } finally {
+    delete busy[c.connectorId]
+  }
+}
+
+async function cancelCliAuth(c: ConnectorView) {
+  if (busy[c.connectorId]) return
+  busy[c.connectorId] = 'cancel'
+  message.value = ''
+  error.value = ''
+  autoOpenAuth.delete(c.connectorId)
+  cliAutoConnect.delete(c.connectorId)
+  try {
+    await connectorCliAuthCancel(c.connectorId)
+    message.value = t('settings.connectors.cliCancelling')
+  } catch (e) {
+    error.value = t('settings.connectors.actionFailed', { error: errText(e) })
+  } finally {
+    delete busy[c.connectorId]
+  }
+}
+
+async function cancelCliInstall(c: ConnectorView) {
+  if (busy[c.connectorId]) return
+  busy[c.connectorId] = 'cancel'
+  message.value = ''
+  error.value = ''
+  cliAutoConnect.delete(c.connectorId)
+  try {
+    await connectorCliInstallCancel(c.connectorId)
+    message.value = t('settings.connectors.cliCancelling')
+  } catch (e) {
+    error.value = t('settings.connectors.actionFailed', { error: errText(e) })
+  } finally {
+    delete busy[c.connectorId]
+  }
+}
+
+function startCliPoll(id: string, mode: 'install' | 'auth') {
+  cancelPoll(id)
+  const gen = nextGen(id)
+  const deadline = Date.now() + CLI_WAIT_MS
+  const tick = async () => {
+    try {
+      const st = await connectorCliStatus(id)
+      if (pollGen.get(id) !== gen) return
+      applyCliStatus(id, st)
+      if (mode === 'auth') {
+        if (st.authState === 'succeeded' || st.status === 'connected') {
+          autoOpenAuth.delete(id)
+          cliRunning[id] = ''
+          authModalId.value = ''
+          message.value = t('settings.connectors.cliAuthDone')
+          await reloadConnectors()
+          // 用户主动连接的串联流程：登录成功后自动启用。
+          if (cliAutoConnect.has(id)) {
+            cliAutoConnect.delete(id)
+            await enableConnectorById(id)
+          }
+          return
+        }
+        if (st.authState === 'failed') {
+          autoOpenAuth.delete(id)
+          cliAutoConnect.delete(id)
+          cliRunning[id] = ''
+          error.value = t('settings.connectors.cliAuthFailed', {
+            detail: st.authError || t('settings.connectors.cliStatusUnknown')
+          })
+          return
+        }
+        if (st.authState === 'cancelled') {
+          autoOpenAuth.delete(id)
+          cliAutoConnect.delete(id)
+          cliRunning[id] = ''
+          authModalId.value = ''
+          message.value = t('settings.connectors.cliAuthCancelled')
+          return
+        }
+      } else {
+        const done =
+          st.installState === 'succeeded' || st.versionOk === true || st.installed === true
+        if (done) {
+          cliRunning[id] = ''
+          message.value = t('settings.connectors.cliInstallDone')
+          await reloadConnectors()
+          // 用户主动连接的串联流程：安装完成后自动进入登录。
+          if (cliAutoConnect.has(id)) {
+            const cur = connectors.value.find(c => c.connectorId === id)
+            if (cur) await runCliAuth(cur)
+            else cliAutoConnect.delete(id)
+          }
+          return
+        }
+        if (st.installState === 'failed') {
+          cliAutoConnect.delete(id)
+          cliRunning[id] = ''
+          error.value = t('settings.connectors.cliInstallFailed', {
+            detail: st.installError || t('settings.connectors.cliStatusUnknown')
+          })
+          return
+        }
+        if (st.installState === 'cancelled') {
+          cliAutoConnect.delete(id)
+          cliRunning[id] = ''
+          message.value = t('settings.connectors.cliInstallCancelled')
+          return
+        }
+      }
+    } catch {
+      /* 轮询期间瞬时失败忽略 */
+    }
+    if (pollGen.get(id) !== gen) return
+    if (Date.now() >= deadline) {
+      cliAutoConnect.delete(id)
+      cliRunning[id] = ''
+      error.value = t('settings.connectors.cliPollTimeout')
+      return
+    }
+    schedule(id, gen, tick)
+  }
+  // 立即查询一次，尽快拿到授权链接 / 输出。
+  void tick()
+}
+
+function cliStatusText(c: ConnectorView): string {
+  const st = cliStatuses[c.connectorId]
+  if (!st) return t('settings.connectors.cliStatusUnknown')
+  if (st.versionOk === false) return t('settings.connectors.cliVersionOutdated')
+  if (st.status === 'connected') return t('settings.connectors.cliStatusConnected')
+  if (st.status === 'disconnected') {
+    return cliInstalled(c)
+      ? t('settings.connectors.cliHintNotLoggedIn')
+      : t('settings.connectors.cliHintDisconnected')
+  }
+  return t('settings.connectors.cliStatusUnknown')
+}
+
+function cliStatusClass(c: ConnectorView): string {
+  const st = cliStatuses[c.connectorId]
+  if (!st) return 'text-muted'
+  if (st.versionOk === false) return 'text-amber-600'
+  if (st.status === 'connected') return 'text-emerald-600'
+  if (st.status === 'disconnected') return 'text-amber-600'
+  return 'text-muted'
+}
+
+// ---- 自定义连接器（本地包 / 连接器市场） ----
+
+function openCustomModal() {
+  customModalOpen.value = true
+  customTab.value = 'local'
+  localPath.value = ''
+  localError.value = ''
+  localImporting.value = false
+  marketError.value = ''
+  marketCatalog.value = null
+  marketLoading.value = false
+  installingSlug.value = ''
+}
+
+function closeCustomModal() {
+  if (localImporting.value || installingSlug.value) return
+  customModalOpen.value = false
+}
+
+function switchCustomTab(tab: 'local' | 'market') {
+  customTab.value = tab
+  if (tab === 'market' && !marketCatalog.value && !marketLoading.value) {
+    void loadMarketCatalog()
+  }
+}
+
+async function loadMarketCatalog() {
+  marketLoading.value = true
+  marketError.value = ''
+  try {
+    marketCatalog.value = await listConnectorMarket()
+  } catch (e) {
+    marketError.value = t('settings.connectors.marketLoadFailed', { error: errText(e) })
+  } finally {
+    marketLoading.value = false
+  }
+}
+
+async function pickLocalDir() {
+  if (localImporting.value) return
+  localError.value = ''
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog')
+    const selected = await open({
+      directory: true,
+      title: t('settings.connectors.pickDirTitle')
+    })
+    if (typeof selected === 'string' && selected) localPath.value = selected
+  } catch (e) {
+    localError.value = t('settings.connectors.pickDirFailed', { error: errText(e) })
+  }
+}
+
+async function submitLocalImport() {
+  const path = localPath.value.trim()
+  if (!path || localImporting.value) return
+  localImporting.value = true
+  localError.value = ''
+  message.value = ''
+  error.value = ''
+  try {
+    const imported = await importConnectorLocal(path)
+    customModalOpen.value = false
+    message.value = t('settings.connectors.localImportDone', {
+      name: imported.name || path
+    })
+    await refresh()
+  } catch (e) {
+    localError.value = t('settings.connectors.localImportFailed', { error: errText(e) })
+  } finally {
+    localImporting.value = false
+  }
+}
+
+async function submitMarketInstall(item: ConnectorMarketItem) {
+  if (item.installed || installingSlug.value) return
+  installingSlug.value = item.slug
+  marketError.value = ''
+  message.value = ''
+  error.value = ''
+  try {
+    const installed = await installConnectorFromMarket(item.slug)
+    customModalOpen.value = false
+    message.value = t('settings.connectors.marketInstallDone', {
+      name: installed.name || item.name || item.slug
+    })
+    await refresh()
+  } catch (e) {
+    marketError.value = t('settings.connectors.marketInstallFailed', { error: errText(e) })
+  } finally {
+    installingSlug.value = ''
+  }
+}
+
+function marketInstallLabel(item: ConnectorMarketItem): string {
+  if (item.installed) return t('settings.connectors.marketInstalled')
+  if (installingSlug.value === item.slug) return t('settings.connectors.marketInstalling')
+  return item.activation === 'default_on'
+    ? t('settings.connectors.marketDownloadEnable')
+    : t('settings.connectors.marketDownload')
+}
+
+// ---- 卡片 / 弹窗视图 ----
+
+const statusTabs = computed(() => [
+  { id: 'all', label: t('settings.connectors.tabAll'), count: connectors.value.length },
+  { id: 'connected', label: t('settings.connectors.tabConnected'), count: connectors.value.filter(c => isConnected(c)).length },
+  { id: 'disconnected', label: t('settings.connectors.tabDisconnected'), count: connectors.value.filter(c => !isConnected(c)).length }
+])
+
+const filteredConnectors = computed(() => {
+  const keyword = q.value.trim().toLowerCase()
+  return connectors.value.filter(c => {
+    if (statusFilter.value === 'connected' && !isConnected(c)) return false
+    if (statusFilter.value === 'disconnected' && isConnected(c)) return false
+    if (!keyword) return true
+    return `${c.name} ${c.description} ${c.connectorId}`.toLowerCase().includes(keyword)
+  })
+})
+
+const detailConnector = computed(
+  () => connectors.value.find(c => c.connectorId === detailId.value) ?? null
+)
+
+const authConnector = computed(
+  () => connectors.value.find(c => c.connectorId === authModalId.value) ?? null
+)
+
+const showAddCard = computed(() => statusFilter.value === 'all' && !q.value.trim())
+
+function connectorTypeLabel(c: ConnectorView): string {
+  if (c.kind === 'builtin-admin') return t('settings.connectors.typeBuiltin')
+  return c.kind === 'cli-only'
+    ? t('settings.connectors.typeCli')
+    : t('settings.connectors.typeMcp')
+}
+
+function statusDotClass(c: ConnectorView): string {
+  if (isConnected(c)) return 'bg-[#12B76A]'
+  if (isConnecting(c)) return 'bg-[#F79009]'
+  return 'bg-[#98A2B3]'
+}
+
+type CardActionKey = 'connect' | 'connecting' | 'connected'
+
+function cardActionKey(c: ConnectorView): CardActionKey {
+  if (isConnected(c)) return 'connected'
+  if (isConnecting(c)) return 'connecting'
+  return 'connect'
+}
+
+function cardActionLabel(c: ConnectorView): string {
+  switch (cardActionKey(c)) {
+    case 'connecting':
+      return t('settings.connectors.connecting')
+    case 'connected':
+      return t('settings.connectors.statusConnected')
+    default:
+      return t('settings.connectors.connect')
+  }
+}
+
+function cardActionClass(c: ConnectorView): string {
+  const key = cardActionKey(c)
+  if (key === 'connected') {
+    return 'border-[#ABEFC6] bg-[#ECFDF3] text-[#067647] cursor-default'
+  }
+  if (key === 'connect') {
+    return 'border-transparent bg-[#1677FF] text-white hover:opacity-90 cursor-pointer'
+  }
+  return 'border-border bg-card text-foreground hover:bg-hover cursor-pointer'
+}
+
+function onCardAction(c: ConnectorView) {
+  switch (cardActionKey(c)) {
+    case 'connect':
+      void connectConnector(c)
+      break
+    case 'connecting':
+      cancelConnect(c)
+      break
+    default:
+      break
+  }
+}
+
+/** 详情里的唯一主操作：未连接「连接」、进行中「连接中…」、已连接「断开连接」。 */
+function primaryActionLabel(c: ConnectorView): string {
+  if (isConnecting(c)) return t('settings.connectors.connecting')
+  return isConnected(c)
+    ? t('settings.connectors.disconnect')
+    : t('settings.connectors.connect')
+}
+
+function onPrimaryAction(c: ConnectorView) {
+  if (isConnecting(c)) {
+    cancelConnect(c)
+    return
+  }
+  if (isConnected(c)) {
+    void disconnectConnector(c)
+    return
+  }
+  void connectConnector(c)
+}
+
+function openDetail(c: ConnectorView) {
+  detailId.value = c.connectorId
+  // CLI 连接器进入详情时静默刷新一次状态，避免展示过期状态。
+  if (isCli(c)) void fetchCliStatus(c.connectorId, true)
+}
+
+function closeDetail() {
+  detailId.value = ''
+}
+
+function closeAuthModal() {
+  authModalId.value = ''
+}
+</script>
+
+<template>
+  <div class="space-y-5">
+    <PanelHeader :title="t('settings.connectors.title')" :subtitle="t('settings.connectors.subtitle')">
+      <PanelSearch v-model="q" :placeholder="t('settings.connectors.searchPlaceholder')" />
+      <button
+        type="button"
+        class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-border bg-card text-muted hover:bg-hover hover:text-foreground cursor-pointer transition-colors disabled:opacity-50"
+        :disabled="loading"
+        :title="t('settings.connectors.rescanTitle')"
+        :aria-label="t('settings.connectors.rescanTitle')"
+        @click="refresh"
+      >
+        <RefreshCw class="h-4 w-4" aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[10px] bg-[#1677FF] px-3.5 text-[13px] font-medium text-white hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50"
+        :disabled="loading"
+        :title="t('settings.connectors.customConnector')"
+        :aria-label="t('settings.connectors.customConnector')"
+        @click="openCustomModal"
+      >
+        <Plus class="h-4 w-4" aria-hidden="true" />
+        {{ t('settings.connectors.customConnector') }}
+      </button>
+    </PanelHeader>
+
+    <div v-if="message" class="rounded-xl border border-border bg-accent-muted/50 px-3 py-2 text-sm text-foreground">
+      {{ message }}
+    </div>
+    <div v-if="error" class="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-sm text-danger">
+      {{ error }}
+    </div>
+
+    <PanelTabs v-model="statusFilter" :tabs="statusTabs" />
+
+    <div v-if="loading && !connectors.length" class="text-sm text-muted">
+      {{ t('settings.connectors.loading') }}
+    </div>
+
+    <div
+      v-else-if="!connectors.length"
+      class="rounded-2xl border border-border panel p-5 text-sm text-muted"
+    >
+      {{ t('settings.connectors.empty') }}
+    </div>
+
+    <div v-else class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+      <div
+        v-for="c in filteredConnectors"
+        :key="c.connectorId"
+        :data-connector-card="c.connectorId"
+        role="button"
+        tabindex="0"
+        class="flex cursor-pointer flex-col rounded-2xl border border-border bg-card p-[18px] text-left transition-colors hover:bg-hover/40"
+        @click="openDetail(c)"
+        @keydown.enter.prevent="openDetail(c)"
+      >
+        <div class="flex items-start justify-between gap-3">
+          <div class="flex min-w-0 items-start gap-3">
+            <PanelGlyph :name="c.name" :seed="c.connectorId" />
+            <div class="min-w-0">
+              <div class="flex min-w-0 items-center gap-1.5">
+                <span class="h-[7px] w-[7px] shrink-0 rounded-full" :class="statusDotClass(c)" />
+                <p class="truncate text-[16px] font-semibold text-foreground">{{ c.name }}</p>
+              </div>
+              <p class="mt-1 line-clamp-2 text-[12.5px] leading-5 text-muted">{{ c.description }}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="inline-flex h-7 shrink-0 items-center justify-center rounded-lg border px-3 text-[11.5px] font-semibold transition-colors disabled:opacity-70"
+            :class="cardActionClass(c)"
+            :disabled="cardActionKey(c) === 'connected'"
+            @click.stop="onCardAction(c)"
+          >
+            {{ cardActionLabel(c) }}
+          </button>
+        </div>
+
+        <div class="mt-4 flex flex-wrap items-center gap-2">
+          <span class="inline-flex h-5 items-center rounded-md bg-[#EEF5FF] px-1.5 text-[10.5px] font-semibold text-[#1677FF]">
+            {{ connectorTypeLabel(c) }}
+          </span>
+          <span v-if="c.skills.length || c.tools.length" class="text-[11.5px] text-muted">
+            {{ t('settings.connectors.capabilities', { skills: c.skills.length, tools: c.tools.length }) }}
+          </span>
+        </div>
+        <p v-if="isCli(c)" class="mt-2 text-[11px]" :class="cliStatusClass(c)">
+          {{ cliStatusText(c) }}
+        </p>
+      </div>
+
+      <button
+        v-if="showAddCard"
+        type="button"
+        class="flex min-h-[136px] flex-col items-center justify-center gap-1 rounded-2xl border border-dashed border-border bg-card/60 px-4 py-5 text-center transition-colors hover:bg-hover/40 cursor-pointer"
+        :title="t('settings.connectors.customConnector')"
+        @click="openCustomModal"
+      >
+        <span class="mb-1 inline-flex h-9 w-9 items-center justify-center rounded-full border border-border bg-card text-muted">
+          <Plus class="h-4 w-4" aria-hidden="true" />
+        </span>
+        <span class="text-[14px] font-semibold text-foreground">{{ t('settings.connectors.addCustomConnector') }}</span>
+        <span class="text-[12px] text-muted">{{ t('settings.connectors.addCustomConnectorHint') }}</span>
+      </button>
+    </div>
+
+    <div
+      v-if="connectors.length && !filteredConnectors.length && statusFilter === 'all' && q.trim()"
+      class="py-10 text-center text-sm text-muted"
+    >
+      {{ t('settings.connectors.noMatch') }}
+    </div>
+
+    <!-- 连接器详情弹窗：完整信息与全部操作 -->
+    <Teleport to="body">
+      <div
+        v-if="detailConnector"
+        class="pointer-events-auto fixed inset-0 z-[10002] flex items-center justify-center bg-foreground/26 p-4"
+        role="presentation"
+        @click.self="closeDetail"
+      >
+        <div
+          class="max-h-[86vh] w-[540px] max-w-full overflow-y-auto rounded-2xl border border-border bg-card p-6 shadow-xl"
+          role="dialog"
+          aria-modal="true"
+          :aria-label="t('settings.connectors.detailTitle')"
+        >
+          <div class="flex items-start justify-between gap-3">
+            <div class="flex min-w-0 items-start gap-3">
+              <PanelGlyph :name="detailConnector.name" :seed="detailConnector.connectorId" />
+              <div class="min-w-0">
+                <h3 class="truncate text-[16px] font-semibold text-foreground">{{ detailConnector.name }}</h3>
+                <p class="mt-0.5 truncate font-mono text-[11px] text-muted">{{ detailConnector.connectorId }}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-muted hover:bg-hover hover:text-foreground cursor-pointer"
+              :aria-label="t('common.close')"
+              @click="closeDetail"
+            >
+              <X class="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          <p v-if="detailConnector.description" class="mt-3 text-[13px] leading-5 text-muted">
+            {{ detailConnector.description }}
+          </p>
+
+          <div class="mt-4 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span class="rounded-md bg-[#EEF5FF] px-1.5 py-0.5 font-semibold text-[#1677FF]">
+              {{ connectorTypeLabel(detailConnector) }}
+            </span>
+            <span class="rounded-md bg-hover px-1.5 py-0.5 text-muted">
+              {{ KIND_LABEL[detailConnector.kind] ?? detailConnector.kind }}
+            </span>
+            <span class="rounded-md bg-hover px-1.5 py-0.5 text-muted">
+              {{ AUTH_MODE_LABEL[detailConnector.authMode] ?? detailConnector.authMode }}
+            </span>
+            <span
+              class="rounded-md border px-1.5 py-0.5"
+              :class="detailStatusClass(detailConnector)"
+            >
+              {{ detailStatusLabel(detailConnector) }}
+            </span>
+            <span v-if="detailConnector.skills.length || detailConnector.tools.length" class="text-muted">
+              {{ t('settings.connectors.capabilities', { skills: detailConnector.skills.length, tools: detailConnector.tools.length }) }}
+            </span>
+          </div>
+
+          <template v-if="isCli(detailConnector)">
+            <p class="mt-3 text-[12px]" :class="cliStatusClass(detailConnector)">
+              {{ cliStatusText(detailConnector) }}
+            </p>
+            <div
+              v-if="cliStatuses[detailConnector.connectorId]?.authError"
+              class="mt-2 rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
+            >
+              {{ t('settings.connectors.cliAuthFailed', { detail: cliStatuses[detailConnector.connectorId]?.authError }) }}
+            </div>
+            <div
+              v-if="cliStatuses[detailConnector.connectorId]?.installError"
+              class="mt-2 rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
+            >
+              {{ t('settings.connectors.cliInstallFailed', { detail: cliStatuses[detailConnector.connectorId]?.installError }) }}
+            </div>
+            <pre
+              v-if="cliStatuses[detailConnector.connectorId]?.authOutput"
+              class="mt-2 max-h-[60vh] overflow-auto rounded-xl border border-border bg-hover px-3 py-2 font-mono text-[9px] leading-[10px] text-foreground whitespace-pre"
+            >{{ cliStatuses[detailConnector.connectorId]?.authOutput }}</pre>
+            <pre
+              v-if="cliStatuses[detailConnector.connectorId]?.installOutput"
+              class="mt-2 max-h-40 overflow-auto rounded-xl border border-border bg-hover px-3 py-2 text-[11px] leading-tight text-foreground whitespace-pre"
+            >{{ cliStatuses[detailConnector.connectorId]?.installOutput }}</pre>
+          </template>
+
+          <div class="mt-5 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="inline-flex h-9 items-center gap-1.5 rounded-lg border px-3.5 text-[13px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+              :class="isConnected(detailConnector)
+                ? 'border-border bg-card text-foreground hover:bg-hover'
+                : 'border-transparent bg-[#1677FF] text-white hover:opacity-90'"
+              :disabled="!!busy[detailConnector.connectorId] && !isConnecting(detailConnector)"
+              @click="onPrimaryAction(detailConnector)"
+            >
+              <LoaderCircle
+                v-if="isConnecting(detailConnector)"
+                class="h-3.5 w-3.5 animate-spin"
+                aria-hidden="true"
+              />
+              {{ primaryActionLabel(detailConnector) }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- CLI 设备码授权弹窗 -->
+    <Teleport to="body">
+      <div
+        v-if="authConnector"
+        class="pointer-events-auto fixed inset-0 z-[10003] flex items-center justify-center bg-foreground/26 p-4"
+        role="presentation"
+        @click.self="closeAuthModal"
+      >
+        <div
+          class="max-h-[90vh] w-[680px] max-w-[calc(100vw-32px)] overflow-y-auto rounded-[14px] border border-border bg-card p-6 shadow-xl"
+          role="dialog"
+          aria-modal="true"
+          :aria-label="t('settings.connectors.authTitle', { name: authConnector.name })"
+        >
+          <div class="flex items-start justify-between gap-3">
+            <div class="flex min-w-0 items-center gap-2.5">
+              <PanelGlyph :name="authConnector.name" :seed="authConnector.connectorId" size="sm" />
+              <h3 class="truncate text-[14px] font-semibold text-foreground">
+                {{ t('settings.connectors.authTitle', { name: authConnector.name }) }}
+              </h3>
+            </div>
+            <button
+              type="button"
+              class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-muted hover:bg-hover hover:text-foreground cursor-pointer"
+              :aria-label="t('common.close')"
+              @click="closeAuthModal"
+            >
+              <X class="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          <p class="mt-5 text-center text-[13px] text-muted">
+            {{ t('settings.connectors.authScanHint', { name: authConnector.name }) }}
+          </p>
+
+          <div class="mx-auto mt-4 w-full max-w-[560px] rounded-xl border border-border bg-white p-3">
+            <pre
+              v-if="cliStatuses[authConnector.connectorId]?.authOutput"
+              class="max-h-[50vh] overflow-auto whitespace-pre font-mono text-[9px] leading-[10px] text-[#1B1B1F]"
+            >{{ cliStatuses[authConnector.connectorId]?.authOutput }}</pre>
+            <div v-else class="flex h-[160px] items-center justify-center text-center text-[12px] text-muted">
+              {{ t('settings.connectors.authNoOutput') }}
+            </div>
+          </div>
+
+          <div v-if="cliStatuses[authConnector.connectorId]?.authUrl" class="mt-4">
+            <p class="mb-1.5 text-center text-[11px] text-muted">{{ t('settings.connectors.cliAuthUrl') }}</p>
+            <button
+              type="button"
+              class="flex h-11 w-full items-center rounded-[10px] border border-border bg-[hsl(var(--code-bg))] px-3 text-left font-mono text-[12px] text-[#1677FF] cursor-pointer"
+              :title="cliStatuses[authConnector.connectorId]?.authUrl ?? ''"
+              @click="openCliAuthUrl(authConnector.connectorId)"
+            >
+              <span class="truncate">{{ cliStatuses[authConnector.connectorId]?.authUrl }}</span>
+            </button>
+          </div>
+
+          <div
+            v-if="cliStatuses[authConnector.connectorId]?.authError"
+            class="mt-3 rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
+          >
+            {{ t('settings.connectors.cliAuthFailed', { detail: cliStatuses[authConnector.connectorId]?.authError }) }}
+          </div>
+
+          <div class="mt-4 flex items-center gap-3">
+            <button
+              type="button"
+              class="inline-flex h-[38px] flex-1 items-center justify-center rounded-[10px] border border-border bg-card px-4 text-[13px] font-medium text-foreground hover:bg-hover cursor-pointer transition-colors disabled:opacity-50"
+              :disabled="!!busy[authConnector.connectorId]"
+              @click="cancelCliAuth(authConnector)"
+            >
+              {{ t('settings.connectors.cliCancelAuth') }}
+            </button>
+            <button
+              type="button"
+              class="inline-flex h-[38px] flex-1 items-center justify-center rounded-[10px] bg-[#1677FF] px-4 text-[13px] font-semibold text-white hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50"
+              :disabled="!cliStatuses[authConnector.connectorId]?.authUrl"
+              @click="openCliAuthUrl(authConnector.connectorId)"
+            >
+              {{ t('settings.connectors.authOpenBrowser') }}
+            </button>
+          </div>
+
+          <p class="mt-4 text-center text-[12px] text-muted">
+            {{ t('settings.connectors.authWaiting') }}
+          </p>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- 自定义连接器弹窗：本地包导入 + 连接器市场 -->
+    <Teleport to="body">
+      <div
+        v-if="customModalOpen"
+        class="pointer-events-auto fixed inset-0 z-[10004] flex items-center justify-center bg-foreground/26 p-4"
+        role="presentation"
+        @click.self="closeCustomModal"
+      >
+        <div
+          class="max-h-[90vh] w-[680px] max-w-[calc(100vw-32px)] overflow-y-auto rounded-[14px] border border-border bg-card p-6 shadow-xl"
+          role="dialog"
+          aria-modal="true"
+          :aria-label="t('settings.connectors.customModalTitle')"
+        >
+          <div class="flex items-start justify-between gap-3">
+            <h3 class="text-[14px] font-semibold text-foreground">
+              {{ t('settings.connectors.customModalTitle') }}
+            </h3>
+            <button
+              type="button"
+              class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-muted hover:bg-hover hover:text-foreground cursor-pointer"
+              :aria-label="t('common.close')"
+              @click="closeCustomModal"
+            >
+              <X class="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div class="mt-4 flex gap-1 rounded-[10px] border border-border bg-hover/40 p-1">
+            <button
+              type="button"
+              class="flex-1 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer"
+              :class="customTab === 'local' ? 'bg-card text-foreground shadow-sm' : 'text-muted hover:text-foreground'"
+              @click="switchCustomTab('local')"
+            >
+              {{ t('settings.connectors.tabLocalPackage') }}
+            </button>
+            <button
+              type="button"
+              class="flex-1 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer"
+              :class="customTab === 'market' ? 'bg-card text-foreground shadow-sm' : 'text-muted hover:text-foreground'"
+              @click="switchCustomTab('market')"
+            >
+              {{ t('settings.connectors.tabMarket') }}
+            </button>
+          </div>
+
+          <div v-if="customTab === 'local'" class="mt-4 space-y-3">
+            <p class="text-[12.5px] text-muted">
+              {{ isDesktop ? t('settings.connectors.localHint') : t('settings.connectors.localHintWeb') }}
+            </p>
+
+            <div v-if="isDesktop" class="flex items-center gap-2">
+              <button
+                type="button"
+                class="inline-flex h-[36px] shrink-0 items-center justify-center rounded-[10px] border border-border bg-card px-4 text-[13px] font-medium text-foreground hover:bg-hover cursor-pointer transition-colors disabled:opacity-50"
+                :disabled="localImporting"
+                @click="pickLocalDir"
+              >
+                {{ t('settings.connectors.pickDir') }}
+              </button>
+              <span class="min-w-0 flex-1 truncate text-[12px] text-muted" :title="localPath">
+                {{ localPath || t('settings.connectors.noDirPicked') }}
+              </span>
+            </div>
+            <input
+              v-else
+              v-model="localPath"
+              type="text"
+              class="h-[38px] w-full rounded-[10px] border border-border bg-card px-3 text-[13px] text-foreground outline-none focus:border-[#1677FF]"
+              :placeholder="t('settings.connectors.localPathPlaceholder')"
+              :disabled="localImporting"
+            />
+
+            <div
+              v-if="localError"
+              class="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
+            >
+              {{ localError }}
+            </div>
+
+            <div class="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                class="inline-flex h-[38px] items-center justify-center rounded-[10px] border border-border bg-card px-4 text-[13px] font-medium text-foreground hover:bg-hover cursor-pointer transition-colors disabled:opacity-50"
+                :disabled="localImporting"
+                @click="closeCustomModal"
+              >
+                {{ t('common.cancel') }}
+              </button>
+              <button
+                type="button"
+                class="inline-flex h-[38px] items-center justify-center gap-1.5 rounded-[10px] bg-[#1677FF] px-4 text-[13px] font-semibold text-white hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50"
+                :disabled="!localPath.trim() || localImporting"
+                @click="submitLocalImport"
+              >
+                <LoaderCircle v-if="localImporting" class="h-4 w-4 animate-spin" aria-hidden="true" />
+                {{ localImporting ? t('settings.connectors.importing') : t('settings.connectors.importLocal') }}
+              </button>
+            </div>
+          </div>
+
+          <div v-else class="mt-4 space-y-3">
+            <div v-if="marketLoading" class="py-8 text-center text-sm text-muted">
+              {{ t('settings.connectors.marketLoading') }}
+            </div>
+            <template v-else>
+              <div
+                v-if="marketError"
+                class="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
+              >
+                {{ marketError }}
+              </div>
+
+              <div v-if="!marketCatalog" class="flex justify-center py-4">
+                <button
+                  type="button"
+                  class="inline-flex h-[36px] items-center justify-center rounded-[10px] border border-border bg-card px-4 text-[13px] font-medium text-foreground hover:bg-hover cursor-pointer transition-colors"
+                  @click="loadMarketCatalog"
+                >
+                  {{ t('settings.connectors.marketRetry') }}
+                </button>
+              </div>
+
+              <div v-else-if="!marketCatalog.connectors.length" class="py-8 text-center text-sm text-muted">
+                {{ t('settings.connectors.marketEmpty') }}
+              </div>
+
+              <div v-else class="space-y-2">
+                <div
+                  v-for="item in marketCatalog.connectors"
+                  :key="item.slug"
+                  class="flex items-start justify-between gap-3 rounded-xl border border-border bg-card p-3"
+                >
+                  <div class="min-w-0">
+                    <div class="flex min-w-0 items-center gap-2">
+                      <span class="truncate text-[13px] font-semibold text-foreground">{{ item.name }}</span>
+                      <span class="shrink-0 text-[11px] text-muted">v{{ item.version }}</span>
+                    </div>
+                    <p class="mt-1 text-[12px] leading-5 text-muted">{{ item.description }}</p>
+                    <p v-if="item.installed" class="mt-1 text-[11px] text-emerald-600">
+                      {{ t('settings.connectors.marketInstalledVersion', { version: item.installedVersion || item.version }) }}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    class="inline-flex h-[32px] shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 text-[12px] font-semibold transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-default"
+                    :class="item.installed
+                      ? 'border-border bg-hover text-muted'
+                      : 'border-[#1677FF]/30 bg-[#EEF5FF] text-[#1677FF] hover:bg-[#E0EEFF]'"
+                    :disabled="item.installed || !!installingSlug"
+                    @click="submitMarketInstall(item)"
+                  >
+                    <LoaderCircle
+                      v-if="installingSlug === item.slug"
+                      class="h-3.5 w-3.5 animate-spin"
+                      aria-hidden="true"
+                    />
+                    {{ marketInstallLabel(item) }}
+                  </button>
+                </div>
+              </div>
+            </template>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+  </div>
+</template>

@@ -327,6 +327,21 @@ export interface RuntimeApi {
   saveMcpServers(servers: import('../types/mcp').McpServerDecl[]): Promise<import('../types/mcp').GlobalMcpView>
   reloadMcpServers(): Promise<import('../types/mcp').GlobalMcpView>
   restartMcpServer(): Promise<import('../types/mcp').GlobalMcpView>
+  listConnectors(): Promise<import('../types/connector').ConnectorView[]>
+  /** 重新扫描连接器包目录，返回扫描到的数量。 */
+  rescanConnectors(): Promise<number>
+  enableConnector(connectorId: string): Promise<import('../types/connector').ConnectorView>
+  disableConnector(connectorId: string): Promise<import('../types/connector').ConnectorView>
+  authorizeConnector(connectorId: string): Promise<import('../types/connector').ConnectorAuthorizeStart>
+  connectorCliStatus(connectorId: string): Promise<import('../types/connector').ConnectorCliStatusView>
+  connectorCliInstall(connectorId: string): Promise<import('../types/connector').ConnectorCliActionStarted>
+  connectorCliAuth(connectorId: string): Promise<import('../types/connector').ConnectorCliActionStarted>
+  connectorCliAuthCancel(connectorId: string): Promise<import('../types/connector').ConnectorCliActionStarted>
+  connectorCliInstallCancel(connectorId: string): Promise<import('../types/connector').ConnectorCliActionStarted>
+  connectorCliLogout(connectorId: string): Promise<import('../types/connector').ConnectorCliCommandResult>
+  listConnectorMarket(): Promise<import('../types/connector').ConnectorMarketCatalog>
+  installConnectorFromMarket(slug: string): Promise<import('../types/connector').ConnectorView>
+  importConnectorLocal(path: string): Promise<import('../types/connector').ConnectorView>
   listTools(): Promise<ToolDef[]>
   listAgents(): Promise<AgentDef[]>
   getTaskBoardSnapshot(conversationId: string, taskId?: string): Promise<import('../types/chat').TaskBoardDocument>
@@ -493,6 +508,20 @@ export const listMcpServers = api.listMcpServers
 export const saveMcpServers = api.saveMcpServers
 export const reloadMcpServers = api.reloadMcpServers
 export const restartMcpServer = api.restartMcpServer
+export const listConnectors = api.listConnectors
+export const rescanConnectors = api.rescanConnectors
+export const enableConnector = api.enableConnector
+export const disableConnector = api.disableConnector
+export const authorizeConnector = api.authorizeConnector
+export const connectorCliStatus = api.connectorCliStatus
+export const connectorCliInstall = api.connectorCliInstall
+export const connectorCliAuth = api.connectorCliAuth
+export const connectorCliAuthCancel = api.connectorCliAuthCancel
+export const connectorCliInstallCancel = api.connectorCliInstallCancel
+export const connectorCliLogout = api.connectorCliLogout
+export const listConnectorMarket = api.listConnectorMarket
+export const installConnectorFromMarket = api.installConnectorFromMarket
+export const importConnectorLocal = api.importConnectorLocal
 export const listTools = api.listTools
 export const listAgents = api.listAgents
 export const getTaskBoardSnapshot = api.getTaskBoardSnapshot

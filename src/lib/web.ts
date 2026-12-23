@@ -2,6 +2,14 @@ import type { AppendedMessageRow } from './api'
 import type { ImportReport, PluginView, DiscoveredPlugin, ExternalPluginsProbeResult } from '../types/plugin'
 import type { GlobalMcpView, McpServerDecl } from '../types/mcp'
 import type {
+  ConnectorView,
+  ConnectorAuthorizeStart,
+  ConnectorCliStatusView,
+  ConnectorCliActionStarted,
+  ConnectorCliCommandResult,
+  ConnectorMarketCatalog
+} from '../types/connector'
+import type {
   AgentDef,
   ChatMessage,
   ComputerAnnotatedPreview,
@@ -678,6 +686,98 @@ export async function reloadMcpServers(): Promise<GlobalMcpView> {
 
 export async function restartMcpServer(): Promise<GlobalMcpView> {
   return await request<GlobalMcpView>('/api/mcp/restart', { method: 'POST' })
+}
+
+// ---- Connectors ----
+
+function connectorPath(connectorId: string, suffix = ''): string {
+  return `/api/connectors/${encodeURIComponent(connectorId)}${suffix}`
+}
+
+export async function listConnectors(): Promise<ConnectorView[]> {
+  return await request<ConnectorView[]>('/api/connectors')
+}
+
+/** 重新扫描连接器包目录：运行中新导入的包重扫后才会出现在列表里。返回扫描到的数量。 */
+export async function rescanConnectors(): Promise<number> {
+  return await request<number>('/api/connectors/rescan', { method: 'POST' })
+}
+
+export async function enableConnector(connectorId: string): Promise<ConnectorView> {
+  return await request<ConnectorView>(connectorPath(connectorId, '/enable'), { method: 'POST' })
+}
+
+export async function disableConnector(connectorId: string): Promise<ConnectorView> {
+  return await request<ConnectorView>(connectorPath(connectorId, '/disable'), { method: 'POST' })
+}
+
+export async function authorizeConnector(connectorId: string): Promise<ConnectorAuthorizeStart> {
+  return await request<ConnectorAuthorizeStart>(connectorPath(connectorId, '/authorize'), {
+    method: 'POST',
+    timeoutMs: 60_000
+  })
+}
+
+export async function connectorCliStatus(connectorId: string): Promise<ConnectorCliStatusView> {
+  return await request<ConnectorCliStatusView>(connectorPath(connectorId, '/cli/status'), {
+    method: 'POST',
+    timeoutMs: 30_000
+  })
+}
+
+export async function connectorCliInstall(connectorId: string): Promise<ConnectorCliActionStarted> {
+  return await request<ConnectorCliActionStarted>(connectorPath(connectorId, '/cli/install'), {
+    method: 'POST'
+  })
+}
+
+export async function connectorCliAuth(connectorId: string): Promise<ConnectorCliActionStarted> {
+  return await request<ConnectorCliActionStarted>(connectorPath(connectorId, '/cli/auth'), {
+    method: 'POST'
+  })
+}
+
+export async function connectorCliAuthCancel(
+  connectorId: string
+): Promise<ConnectorCliActionStarted> {
+  return await request<ConnectorCliActionStarted>(connectorPath(connectorId, '/cli/auth/cancel'), {
+    method: 'POST'
+  })
+}
+
+export async function connectorCliInstallCancel(
+  connectorId: string
+): Promise<ConnectorCliActionStarted> {
+  return await request<ConnectorCliActionStarted>(
+    connectorPath(connectorId, '/cli/install/cancel'),
+    { method: 'POST' }
+  )
+}
+
+export async function connectorCliLogout(connectorId: string): Promise<ConnectorCliCommandResult> {
+  return await request<ConnectorCliCommandResult>(connectorPath(connectorId, '/cli/logout'), {
+    method: 'POST',
+    timeoutMs: 60_000
+  })
+}
+
+export async function listConnectorMarket(): Promise<ConnectorMarketCatalog> {
+  return await request<ConnectorMarketCatalog>('/api/connectors/market')
+}
+
+export async function installConnectorFromMarket(slug: string): Promise<ConnectorView> {
+  return await request<ConnectorView>(
+    `/api/connectors/market/${encodeURIComponent(slug)}/install`,
+    { method: 'POST', timeoutMs: 120_000 }
+  )
+}
+
+export async function importConnectorLocal(path: string): Promise<ConnectorView> {
+  return await request<ConnectorView>('/api/connectors/import-local', {
+    method: 'POST',
+    body: JSON.stringify({ path }),
+    timeoutMs: 120_000
+  })
 }
 
 export async function listTools(): Promise<ToolDef[]> {

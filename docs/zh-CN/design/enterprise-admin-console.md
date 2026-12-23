@@ -114,7 +114,7 @@ action 取值：`read` / `write` / `publish` / `delete` / `reveal`。
 
 - `PlatformLoginCredentials`（`pointer-contract/src/credentials.rs`）里没有 mcp 字段
 - `admin/src/credentials.rs` 只组装 provider / model / tier，没有读 `kind='mcp'`
-- `admin/src/oauth/partner.rs` 只有 skills / plugins 的 `list-packages` 与 `download-package`
+- `admin/src/oauth/partner.rs` 只有 skills / plugins / connectors 的 `list-packages` 与 `download-package`
 
 技能和插件是通的（客户端 `skills/org_sync.rs` 会去拉），MCP 不通。所以界面上
 留一个 MCP 页签等于让管理员配一个客户端永远收不到的东西 —— 先隐藏，等确定
@@ -642,6 +642,8 @@ MySQL → `VARCHAR(n)`，SQLite / PostgreSQL → `TEXT`（不引入长度上限�
 | 配额拦截 | **完成**：`over_action=block` 超限 → `token_quota_exhausted=true`，客户端 `ensure_llm_allowed` 已有 gate | `admin/src/oauth/partner.rs` |
 | 插件包下发（控制面侧） | **完成**：插件资源可传版本 + `GET /auth/partner/plugins` | `admin/src/oauth/partner.rs` |
 | 插件包下发（客户端侧） | **完成**：cache `{app_data}/org-plugins` → 物化 `home/.../plugins/org`（按 `pluginId`），只下发不激活 | `crates/pointer-core/src/skills/org_sync.rs` |
+| 连接器包下发（控制面侧） | **完成**：`kind=connector` 资源可传版本 + `GET /auth/partner/connectors`，zip 根目录需含 `mcp.json` 或 `cli.json` | `admin/src/versions.rs`、`admin/src/oauth/partner.rs` |
+| 连接器包下发（客户端侧） | **完成**：下载安装到 `{app_data}/connectors-marketplace/connectors/<slug>/`，写 `connector.json` 并重扫；`default_on` 自动启用 | `crates/pointer-core/src/connectors/market.rs` |
 
 已知取舍：
 

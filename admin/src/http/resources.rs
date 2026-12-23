@@ -23,6 +23,7 @@ fn perms_for(kind: &str) -> (&'static str, &'static str, &'static str) {
         }
         resources::KIND_SKILL => ("skill:read", "skill:write", "skill:delete"),
         resources::KIND_PLUGIN => ("plugin:read", "plugin:write", "plugin:delete"),
+        resources::KIND_CONNECTOR => ("connector:read", "connector:write", "connector:delete"),
         resources::KIND_MCP => ("mcp:read", "mcp:write", "mcp:write"),
         _ => ("system:read", "system:read", "system:read"),
     }
@@ -537,7 +538,7 @@ fn version_view(v: &crate::versions::SkillVersion) -> Value {
     })
 }
 
-/// 版本类操作按资源类型落到不同权限域（技能 / 插件），并返回资源（审计用真实 kind）。
+/// 版本类操作按资源类型落到不同权限域（技能 / 插件 / 连接器），并返回资源（审计用真实 kind）。
 async fn version_perms(
     state: &Shared,
     auth: &AdminAuth,
@@ -545,10 +546,10 @@ async fn version_perms(
     action: &str,
 ) -> ApiResult<Resource> {
     let resource = load(state, resource_id).await?;
-    let domain = if resource.kind == resources::KIND_PLUGIN {
-        "plugin"
-    } else {
-        "skill"
+    let domain = match resource.kind.as_str() {
+        resources::KIND_PLUGIN => "plugin",
+        resources::KIND_CONNECTOR => "connector",
+        _ => "skill",
     };
     auth.require(&format!("{domain}:{action}"))?;
     Ok(resource)

@@ -282,6 +282,25 @@ where
 ///
 /// 不销毁容器——沙箱归会话生命周期（`session_env::release` / 空闲淘汰）管，登出时
 /// 可能还有会话在跑；这里只保证「下一个请求不会拿到上一个登录态留下的 ctx」。
+/// 测试用：清空所有用户环境缓存（`isolate_app_data_dir` 切换数据目录后调用，
+/// 避免固定测试用户复用上一个临时目录的环境）。
+#[cfg(test)]
+pub(crate) fn clear_cache_for_tests() {
+    let keys: Vec<String> = ctx_cache()
+        .lock()
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default();
+    for key in keys {
+        crate::env::session_env::forget_user_env(&key);
+    }
+    if let Ok(mut map) = ctx_cache().lock() {
+        map.clear();
+    }
+    if let Ok(mut map) = creation_locks().lock() {
+        map.clear();
+    }
+}
+
 pub fn evict(user_id: &str) {
     let uid = user_id.trim();
     if uid.is_empty() {

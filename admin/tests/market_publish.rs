@@ -162,6 +162,41 @@ async fn token_can_publish_skill_and_plugin_over_multipart() {
 }
 
 #[tokio::test]
+async fn token_can_publish_connector_over_multipart() {
+    let state = state().await;
+    let token = bearer_token(&state).await;
+    let app = app(state);
+
+    let connector_zip = versions::build_zip_with_entries(&[("cli.json", r#"{"init":[]}"#)]);
+    let (status, body) = publish(
+        &app,
+        &token,
+        &[
+            ("kind", "connector"),
+            ("slug", "feishu"),
+            ("version", "1.0.0"),
+            ("name", "飞书"),
+        ],
+        ("package", "feishu.zip", &connector_zip),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "连接器发布失败：{body}");
+    assert!(body.contains("\"kind\":\"connector\""), "{body}");
+    assert!(body.contains("\"enabled\":true"), "{body}");
+
+    // 根目录没有 mcp.json / cli.json → 400
+    let bad_zip = versions::build_zip_with_entries(&[("readme.md", "hi")]);
+    let (status, body) = publish(
+        &app,
+        &token,
+        &[("kind", "connector"), ("slug", "bad"), ("version", "1.0.0")],
+        ("package", "bad.zip", &bad_zip),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
 async fn bearer_token_still_rejected_on_token_management() {
     let state = state().await;
     let token = bearer_token(&state).await;

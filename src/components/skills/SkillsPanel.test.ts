@@ -3,6 +3,7 @@
 // 设置页技能面板必须消费后端统一解析结果（/api/skills/effective）：
 // 挂载后按 `effective` 展示启用状态，切换 agent 时重新拉取。
 // 回归：曾只走 `agentDefaultSkillIds + agentToggles` 兜底，企业默认技能显示成未启用。
+import { readFileSync } from 'node:fs'
 import { createApp, nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -80,10 +81,12 @@ async function settle() {
   }
 }
 
-function skillRow(host: HTMLElement): HTMLButtonElement | undefined {
-  return [...host.querySelectorAll('button')].find(b =>
-    (b.textContent ?? '').includes('travel')
-  ) as HTMLButtonElement | undefined
+function skillRow(host: HTMLElement): HTMLElement | null {
+  return host.querySelector('[data-skill-card="travel"]')
+}
+
+function skillSwitch(host: HTMLElement): HTMLButtonElement | null {
+  return skillRow(host)?.querySelector('button[role="switch"]') ?? null
 }
 
 beforeEach(() => {
@@ -108,9 +111,7 @@ describe('SkillsPanel 统一有效启用列表', () => {
 
     expect(apiState.reloadSkillMeta).toHaveBeenCalled()
     expect(apiState.getEffectiveSkillIds).toHaveBeenCalledWith('general')
-    const row = skillRow(host)
-    expect(row?.textContent).toContain('已启用')
-    expect(row?.textContent).not.toContain('未启用')
+    expect(skillSwitch(host)?.getAttribute('aria-checked')).toBe('true')
   })
 
   it('切换 agent 标签会重新拉取该 agent 的 effective 结果', async () => {
@@ -120,16 +121,51 @@ describe('SkillsPanel 统一有效启用列表', () => {
     }
     const host = mountPanel()
     await settle()
-    expect(skillRow(host)?.textContent).toContain('未启用')
+    expect(skillSwitch(host)?.getAttribute('aria-checked')).toBe('false')
 
     const coderTab = [...host.querySelectorAll('button')].find(
-      b => (b.textContent ?? '').trim() === '氛围编程'
+      b => (b.textContent ?? '').trim() === '编码'
     )
     expect(coderTab).toBeTruthy()
     coderTab!.dispatchEvent(new Event('click'))
     await settle()
 
     expect(apiState.getEffectiveSkillIds).toHaveBeenCalledWith('coder')
-    expect(skillRow(host)?.textContent).toContain('已启用')
+    expect(skillSwitch(host)?.getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('智能体标签显示 Pointer 自带头像图标且文字不变', async () => {
+    const host = mountPanel()
+    await settle()
+
+    const tabs = [...host.querySelectorAll('button')].filter(b =>
+      ['通用', '编码', '电脑'].includes((b.textContent ?? '').trim())
+    )
+    expect(tabs.map(b => (b.textContent ?? '').trim())).toEqual(['通用', '编码', '电脑'])
+    expect(tabs.map(b => b.querySelector('svg')?.getAttribute('class') ?? '')).toEqual([
+      expect.stringContaining('lucide-bot'),
+      expect.stringContaining('lucide-code'),
+      expect.stringContaining('lucide-monitor')
+    ])
+  })
+})
+
+describe('SkillsPanel 导入入口结构', () => {
+  // macOS Tauri 的 WKWebView 下 display:none 的 file input 调 .click() 可能不弹选择器：
+  // 改用 label 包裹透明覆盖的 input，由原生点击链路打开文件选择器。
+  const sfc = readFileSync('src/components/skills/SkillsPanel.vue', 'utf8')
+
+  it('用 label 包裹覆盖式 file input，而不是 hidden input + click()', () => {
+    expect(sfc).not.toContain('class="hidden"')
+    expect(sfc).not.toContain('fileInput?.click()')
+    expect(sfc).toContain('<label')
+    expect(sfc).toContain('absolute inset-0 h-full w-full cursor-pointer opacity-0')
+    expect(sfc).toContain('type="file"')
+    expect(sfc).toContain('accept=".zip,application/zip"')
+    expect(sfc).toContain('@change="onImportFile"')
+  })
+
+  it('导入中仍保持禁用状态', () => {
+    expect(sfc).toContain(':disabled="importing"')
   })
 })

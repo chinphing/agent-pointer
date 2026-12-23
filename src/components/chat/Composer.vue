@@ -40,8 +40,10 @@ import {
   composerVideoCompressHint,
   composerAttachmentTooLargeMessage,
   composerAttachmentUploadMaxBytes,
+  collectPastedImageFiles,
   dataUrlToBase64,
   isComposerAttachmentSendable,
+  isEmptyImageAttachmentFile,
   isLargeComposerVideo,
   isSupportedChatAttachmentFile,
   isVideoAttachmentFile,
@@ -583,6 +585,7 @@ async function persistComposerAttachment(
       if (!uploadFile) throw new Error(t('chat.missingAttachmentContent'))
       const dataUrl = await readFileAsDataUrl(uploadFile)
       contentBase64 = dataUrlToBase64(dataUrl)
+      if (!contentBase64.trim()) throw new Error(t('chat.emptyAttachmentContent'))
     }
     if (signal.aborted) throw new Error(UPLOAD_ABORTED_MESSAGE)
     const b64 = contentBase64
@@ -661,6 +664,11 @@ async function addAttachmentFile(file: File) {
   if (!isSupportedChatAttachmentFile(file)) {
     attachmentHint.value = t('chat.cannotAddAttachment', { name: file.name })
     console.warn('unsupported attachment', file.name, file.type)
+    return
+  }
+  if (isEmptyImageAttachmentFile(file)) {
+    attachmentHint.value = t('chat.emptyAttachmentContent')
+    console.warn('empty image attachment', file.name, file.type)
     return
   }
   if (isVideoAttachmentFile(file)) {
@@ -1058,14 +1066,15 @@ async function openAttachmentPicker() {
 async function onPasteAttachments(e: ClipboardEvent) {
   const items = e.clipboardData?.items
   if (!items?.length) return
-  const files: File[] = []
-  for (const item of items) {
-    if (item.kind !== 'file' || !item.type.startsWith('image/')) continue
-    const file = item.getAsFile()
-    if (!file) continue
-    files.push(file)
+  const { files, sawEmptyImage } = collectPastedImageFiles(items)
+  if (!files.length) {
+    if (sawEmptyImage) {
+      console.warn('paste image has no bytes')
+      e.preventDefault()
+      attachmentHint.value = t('chat.emptyPastedImage')
+    }
+    return
   }
-  if (!files.length) return
   if (!canAcceptComposerAttachments()) {
     e.preventDefault()
     attachmentHint.value = composerAttachmentBlockedHint()

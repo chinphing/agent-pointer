@@ -101,4 +101,24 @@ describe('outboundMedia 带空格路径的剥离', () => {
     const text = ['代码：', '```js', 'const a = 1', '```'].join('\n')
     expect(stripOutboundMediaMarkers(text)).toBe(text)
   })
+
+  it('keeps inline code spans that mention MEDIA markers', () => {
+    const text = [
+      '## 1. `present_files` 改成 `MEDIA:` 交付',
+      '',
+      '- 转换脚本把 `present_files(files=[...])` 改写成最终回复里的 `MEDIA:<path>` 列表。'
+    ].join('\n')
+    expect(stripOutboundMediaMarkers(text)).toBe(text)
+    expect(extractOutboundMediaPaths(text)).toEqual([])
+
+    const doubleTick = '说明 ``MEDIA:`` 示例'
+    expect(stripOutboundMediaMarkers(doubleTick)).toBe(doubleTick)
+    expect(extractOutboundMediaPaths(doubleTick)).toEqual([])
+  })
+
+  it('still strips a real inline marker after a code span', () => {
+    const line = '说明 `MEDIA:`，实际交付 MEDIA:/tmp/a.png'
+    expect(extractOutboundMediaPaths(line)).toEqual(['/tmp/a.png'])
+    expect(stripOutboundMediaMarkers(line)).toBe('说明 `MEDIA:`，实际交付')
+  })
 })

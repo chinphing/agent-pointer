@@ -8,6 +8,7 @@ import {
   isStreamingMermaidStub,
   isSupportedMermaidSource,
   mermaidHostHtml,
+  splitMermaidDiagrams,
   mermaidInitializeConfig,
   mermaidThemeCacheKey,
   mermaidThemeScheme,
@@ -88,6 +89,57 @@ describe('mermaidHostHtml', () => {
     expect(html).toContain('md-mermaid-frame')
     expect(html).toContain('md-mermaid-source')
   })
+
+  it('emits one host per diagram when a fence has multiple diagrams', () => {
+    const multi = [
+      'flowchart LR',
+      '  A --> B',
+      'flowchart TD',
+      '  C --> D',
+      'sequenceDiagram',
+      '  Alice->>Bob: hi',
+    ].join('\n')
+    const html = mermaidHostHtml(multi)
+    const configs = [...html.matchAll(/data-mermaid-config="([^"]+)"/g)].map(m =>
+      decodeSvgConfigAttr(m[1]!)
+    )
+    expect(configs).toEqual([
+      'flowchart LR\n  A --> B',
+      'flowchart TD\n  C --> D',
+      'sequenceDiagram\n  Alice->>Bob: hi',
+    ])
+    expect((html.match(/<div class="md-mermaid group"/g) || []).length).toBe(3)
+  })
+})
+
+describe('splitMermaidDiagrams', () => {
+  it('keeps a single diagram intact', () => {
+    expect(splitMermaidDiagrams(SAMPLE)).toEqual([SAMPLE])
+  })
+
+  it('splits at diagram headers, not inside node labels', () => {
+    const source = [
+      'flowchart TD',
+      '  A["flowchart LR"] --> B',
+      '  B --> C',
+    ].join('\n')
+    expect(splitMermaidDiagrams(source)).toEqual([source])
+  })
+
+  it('drops dash separator lines between diagrams', () => {
+    const multi = [
+      'flowchart LR',
+      '  A --> B',
+      '——————',
+      'flowchart TD',
+      '  C --> D',
+      '——————',
+    ].join('\n')
+    expect(splitMermaidDiagrams(multi)).toEqual([
+      'flowchart LR\n  A --> B',
+      'flowchart TD\n  C --> D',
+    ])
+  })
 })
 
 describe('isStreamingMermaidStub', () => {
@@ -105,6 +157,16 @@ describe('parseMarkdown mermaid fences', () => {
     const encoded = html.match(/data-mermaid-config="([^"]+)"/)?.[1]
     expect(encoded).toBeTruthy()
     expect(decodeSvgConfigAttr(encoded!)).toBe(SAMPLE)
+  })
+
+  it('renders multiple diagrams in one fence as separate hosts', () => {
+    const multi = 'flowchart LR\n  A --> B\nflowchart TD\n  C --> D'
+    const html = parseMarkdown('```mermaid\n' + multi + '\n```')
+    expect((html.match(/<div class="md-mermaid group"/g) || []).length).toBe(2)
+    const configs = [...html.matchAll(/data-mermaid-config="([^"]+)"/g)].map(m =>
+      decodeSvgConfigAttr(m[1]!)
+    )
+    expect(configs).toEqual(['flowchart LR\n  A --> B', 'flowchart TD\n  C --> D'])
   })
 
   it('emits the pending host for the streaming stub', () => {

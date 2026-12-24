@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Cable, Check, ChevronRight, Paperclip, Search, Sparkles, UserRound, Zap } from 'lucide-vue-next'
 import PanelGlyph from '../settings/PanelGlyph.vue'
@@ -29,6 +29,19 @@ import {
 } from '../../lib/connectorAddMenu'
 import type { ConnectorView } from '../../types/connector'
 import type { ConnectorAuthPhase } from '../../lib/connectorAddMenuAuth'
+import type { PerformanceMode } from '../../types/chat'
+
+interface AddMenuAgentOption {
+  id: string
+  label: string
+  icon: Component
+}
+
+interface AddMenuModeOption {
+  value: PerformanceMode
+  label: string
+  icon: Component
+}
 
 const props = defineProps<{
   skills: readonly SummonItem[]
@@ -41,6 +54,12 @@ const props = defineProps<{
   usage: SummonUsage
   selectedSkillIds: readonly string[]
   selectedExpertId: string | null
+  /** 移动端左侧菜单的「执行智能体」可选项；桌面端底部已有独立选择器。 */
+  agentOptions?: readonly AddMenuAgentOption[]
+  selectedAgentId?: string
+  /** 移动端左侧菜单的「模式」可选项。 */
+  modeOptions?: readonly AddMenuModeOption[]
+  selectedMode?: PerformanceMode
 }>()
 
 const emit = defineEmits<{
@@ -50,6 +69,8 @@ const emit = defineEmits<{
   toggleConnector: [id: string]
   authorizeConnector: [id: string]
   openConnectors: []
+  selectAgent: [id: string]
+  selectMode: [mode: PerformanceMode]
 }>()
 
 const { t } = useI18n()
@@ -58,7 +79,7 @@ const menuRef = ref<HTMLDivElement | null>(null)
 const leftPanelRef = ref<HTMLDivElement | null>(null)
 const listRef = ref<HTMLDivElement | null>(null)
 const searchInputRef = ref<HTMLInputElement | null>(null)
-type AddMenuPanel = SummonItemKind | 'connector'
+type AddMenuPanel = SummonItemKind | 'connector' | 'agent' | 'mode'
 const kindFilter = ref<'all' | AddMenuPanel>('all')
 /** 面板内搜索框的搜索词；只由面板搜索框维护，与聊天输入框完全解耦。 */
 const searchQuery = ref('')
@@ -156,6 +177,7 @@ const allEntries = computed(() =>
 )
 const scopedEntries = computed(() => {
   if (kindFilter.value === 'connector') return []
+  if (kindFilter.value === 'agent' || kindFilter.value === 'mode') return []
   if (kindFilter.value === 'all') return allEntries.value
   return allEntries.value.filter(entry => entry.kind === kindFilter.value)
 })
@@ -246,6 +268,12 @@ function selectKind(kind: AddMenuPanel, focusSearch = false) {
   enterKind(kind, focusSearch)
 }
 
+/** 悬停「上传文件」时退出当前板块：清空选中态与面板搜索词，flyout 随之关闭。 */
+function resetKind() {
+  searchQuery.value = ''
+  kindFilter.value = 'all'
+}
+
 function showSkills() {
   enterKind('skill', true)
 }
@@ -259,9 +287,23 @@ function onSearchInput(event: Event) {
 }
 
 const showFlyout = computed(() => kindFilter.value !== 'all')
+const agentChoices = computed(() => props.agentOptions ?? [])
+const modeChoices = computed(() => props.modeOptions ?? [])
+/** 左侧「执行智能体 / 模式」入口图标跟随当前选中项。 */
+const agentRowIcon = computed(
+  () => agentChoices.value.find(option => option.id === props.selectedAgentId)?.icon ?? Sparkles
+)
+const modeRowIcon = computed(
+  () => modeChoices.value.find(option => option.value === props.selectedMode)?.icon ?? Zap
+)
+/** 仅移动端出现的单选面板（执行智能体 / 模式），无搜索框、按内容自适应高度。 */
+const isChoiceFlyout = computed(() => kindFilter.value === 'agent' || kindFilter.value === 'mode')
 /** 可搜索面板与左侧菜单等高：顶部/底部对齐，结果增减只滚动列表。 */
 const FLYOUT_HEIGHT_PX = 480
 const flyoutStyle = computed(() => {
+  if (isChoiceFlyout.value) {
+    return maxHeight.value ? { maxHeight: `${maxHeight.value}px` } : undefined
+  }
   const baseHeight = leftPanelHeight.value ?? FLYOUT_HEIGHT_PX
   const height = Math.min(baseHeight, maxHeight.value ?? baseHeight)
   return { height: `${height}px` }
@@ -350,6 +392,7 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
     class="composer-add-menu absolute bottom-full left-0 z-50 mb-2 flex items-end gap-2"
     role="menu"
     :aria-label="t('chat.composerAdd')"
+    @mouseleave="resetKind"
   >
     <div
       ref="leftPanelRef"
@@ -361,6 +404,7 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
           type="button"
           class="composer-dropdown-item gap-2.5 px-3 py-2.5 text-[13px] font-medium"
           role="menuitem"
+          @mouseenter="resetKind"
           @click="emit('uploadFile')"
         >
           <Paperclip class="h-4 w-4 shrink-0 text-muted" />
@@ -402,11 +446,37 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
           <span class="flex-1 whitespace-nowrap">{{ t('chat.addMenuConnectors') }}</span>
           <ChevronRight class="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
         </button>
+        <!-- 移动端底部工具栏隐藏了智能体/档位按钮，这里补上入口；桌面端不显示。 -->
+        <div class="mt-0.5 space-y-0.5 border-t border-border pt-0.5 md:hidden">
+          <button
+            type="button"
+            class="composer-dropdown-item gap-2.5 px-3 py-2.5 text-[13px] font-medium"
+            :class="kindFilter === 'agent' ? 'composer-dropdown-item-active' : ''"
+            role="menuitem"
+            @click="selectKind('agent')"
+          >
+            <component :is="agentRowIcon" class="h-4 w-4 shrink-0 text-muted" />
+            <span class="flex-1 whitespace-nowrap">{{ t('chat.executionAgent') }}</span>
+            <ChevronRight class="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            class="composer-dropdown-item gap-2.5 px-3 py-2.5 text-[13px] font-medium"
+            :class="kindFilter === 'mode' ? 'composer-dropdown-item-active' : ''"
+            role="menuitem"
+            @click="selectKind('mode')"
+          >
+            <component :is="modeRowIcon" class="h-4 w-4 shrink-0 text-muted" />
+            <span class="flex-1 whitespace-nowrap">{{ t('chat.mode') }}</span>
+            <ChevronRight class="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       <div v-if="recentEntries.length" class="flex min-h-0 flex-1 flex-col border-t border-border">
         <div
           class="composer-add-menu-recent min-h-0 max-h-64 flex-1 space-y-0.5 overflow-y-auto p-1.5"
+          @mouseenter="resetKind"
           @scroll.passive="onRecentScroll"
         >
           <button
@@ -468,7 +538,7 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
       class="composer-add-menu-flyout flex min-h-0 flex-col overflow-hidden rounded-2xl border border-border bg-[hsl(var(--card-elevated))] shadow-lg"
       :style="flyoutStyle"
     >
-      <div class="shrink-0 border-b border-border p-2">
+      <div v-if="!isChoiceFlyout" class="shrink-0 border-b border-border p-2">
         <div
           class="flex items-center gap-2 rounded-lg border border-border bg-[hsl(var(--code-bg))] px-2.5 py-1.5 transition-colors focus-within:border-accent/50"
         >
@@ -552,6 +622,44 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
           >
             <Cable class="h-4 w-4 shrink-0 text-muted" />
             <span class="min-w-0 flex-1 truncate font-medium">{{ t('chat.addMenuManageConnectors') }}</span>
+          </button>
+        </div>
+      </template>
+
+      <template v-else-if="kindFilter === 'agent'">
+        <div class="composer-add-menu-list min-h-0 space-y-0.5 overflow-y-auto p-1.5">
+          <button
+            v-for="option in agentChoices"
+            :key="`agent-${option.id}`"
+            type="button"
+            class="composer-dropdown-item gap-2.5 px-2.5 py-2 text-[13px]"
+            :class="option.id === selectedAgentId ? 'composer-dropdown-item-active' : ''"
+            role="menuitemradio"
+            :aria-checked="option.id === selectedAgentId"
+            @click="emit('selectAgent', option.id)"
+          >
+            <component :is="option.icon" class="h-3.5 w-3.5 shrink-0" />
+            <span class="min-w-0 flex-1 truncate font-medium">{{ option.label }}</span>
+            <Check v-if="option.id === selectedAgentId" class="h-3.5 w-3.5 shrink-0 text-muted" />
+          </button>
+        </div>
+      </template>
+
+      <template v-else-if="kindFilter === 'mode'">
+        <div class="composer-add-menu-list min-h-0 space-y-0.5 overflow-y-auto p-1.5">
+          <button
+            v-for="option in modeChoices"
+            :key="`mode-${option.value}`"
+            type="button"
+            class="composer-dropdown-item gap-2.5 px-2.5 py-2 text-[13px]"
+            :class="option.value === selectedMode ? 'composer-dropdown-item-active' : ''"
+            role="menuitemradio"
+            :aria-checked="option.value === selectedMode"
+            @click="emit('selectMode', option.value)"
+          >
+            <component :is="option.icon" class="h-3.5 w-3.5 shrink-0" />
+            <span class="min-w-0 flex-1 truncate font-medium">{{ option.label }}</span>
+            <Check v-if="option.value === selectedMode" class="h-3.5 w-3.5 shrink-0 text-muted" />
           </button>
         </div>
       </template>
@@ -642,9 +750,9 @@ defineExpose({ showSkills, showExperts, showAll, selectFirstVisible })
   left: 0.5rem;
 }
 .composer-add-menu-left {
-  width: 236px;
+  width: 196px;
 }
 .composer-add-menu-flyout {
-  width: min(280px, calc(100vw - 16rem));
+  width: min(280px, calc(100vw - 13.5rem));
 }
 </style>
